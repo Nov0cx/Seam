@@ -41,9 +41,29 @@ Seam is built in seven phases. Each phase only depends on earlier ones, so every
 
 Typed notes and `#compiles` sit in phase 2 because phase 3 already relies on them: `#where`, `@creates` / `@destroys` and the interface tests use them.
 
+### Compiler stages
+
+The language phases say what Seam has. The compiler stages say which compiler implements them and in which order. The Odin compiler implements phases 1 to 4. Then the compiler moves to Seam. The x86-64 backend and phases 5 to 7 are written only in the Seam compiler, so no work is done two times.
+
+| Stage | Compiler | Work | Done when |
+| --- | --- | --- | --- |
+| A. Base | Odin | Lexer, parser, diagnostics, Seam IR, IR interpreter, LLVM backend (`.ll` text with debug metadata), test runner | A small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info. |
+| B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
+| C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
+| D. Swap | Seam | The Seam compiler becomes the only compiler in development. The Odin compiler is frozen and gets only fixes that the bootstrap needs. | New compiler work goes into the Seam compiler only |
+| E. x86-64 backend | Seam | Encoder, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the x86-64 backend. All tests pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
+| F. Phases 5 to 7 | Seam | Language phases 5 to 7 | Each phase as in the table above, tested on both backends |
+
+**Notes**
+
+- The IR interpreter comes in stage A, before stage B needs it for `#run`. It is also the first test oracle for the LLVM backend.
+- Until the x86-64 backend exists, debug builds use the LLVM backend at `-O0`. The LLVM backend writes debug metadata from stage A, so the bootstrap compiler output can be debugged.
+- The x86-64 backend comes before phases 5 to 7, so that work gets fast debug builds and every new feature is tested on both backends from the start.
+- The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `llvm` impl. Stage E adds an `x64` impl. The compiler is then a user of its own main feature.
+
 ## Compiler architecture
 
-The bootstrap compiler is written in Odin. The frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that writes IR as text.
+The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that writes IR as text. The bootstrap compiler has only the interpreter and the LLVM backend. The x86-64 backend is written after the swap, in the self-hosted compiler.
 
 &#91;embedded content: compiler pipeline · one IR, three consumers\]
 
@@ -54,7 +74,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | Frontend | Parse, resolve, typecheck, bind interfaces | Also drives the build metaprogram and its message loop |
 | Seam IR | The one format every consumer reads | No LLVM or x64 types in it; designed to be easy to interpret |
 | IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs (needs libffi, dyncall or assembly thunks) |
-| x86-64 backend | Fast debug builds | Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
+| x86-64 backend | Fast debug builds | Self-hosted compiler only. Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
 | LLVM backend | Optimized release builds | Writes `.ll` text, compiled by `clang` / `llc`; one pinned LLVM version, no LLVM libraries linked |
 
 **Consequences of this choice**
@@ -747,7 +767,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#insert` in interfaces | Allowed, declarations only |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes, with `#plugin_size(N)` |
-| Bootstrap compiler | Odin; Seam IR with an interpreter, a custom x86-64 backend, and LLVM IR as text |
+| Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
+| Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
+| x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
 
 **Open**
@@ -757,3 +779,4 @@ The forms differ when the interface changes: a changed signature is a compile er
 - [ ] Impl initialization: are `#init` / `#deinit` hooks needed for impl-global state under static binding?
 - [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI), B (checked lifecycle notes) and C (guarded optional calls).
 - [ ] Language name and file extensions: final choice.
+- [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.

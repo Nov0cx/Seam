@@ -9,6 +9,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - No compiler exists yet. The repository has the design document and `seam-sketch/`.
 - `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
+- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the x86-64 backend, then phases 5 to 7.
 
 ## Layout
 
@@ -31,7 +32,8 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 ## Compiler (when it starts)
 
-- Written in Odin. Frontend, Seam IR, IR interpreter for `#run`, custom x86-64 backend (COFF/ELF, CodeView/DWARF, unwind info), LLVM backend that writes `.ll` text. Read "Compiler architecture" first.
+- Bootstrap compiler in Odin: frontend, Seam IR, IR interpreter for `#run`, LLVM backend that writes `.ll` text. Read "Compiler architecture" first.
+- The custom x86-64 backend (COFF/ELF, CodeView/DWARF, unwind info) is written only in the self-hosted Seam compiler, after the swap. Do not add it to the Odin compiler.
 - Seam IR has no LLVM or x86-64 types.
 - `#run` executes only in the interpreter. It never depends on a backend.
 - Use LLVM tools as test oracles: `llvm-mc --show-encoding` for encoder bytes, `llvm-objdump` and `llvm-readobj` for objects.
