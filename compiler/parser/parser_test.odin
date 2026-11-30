@@ -68,6 +68,8 @@ procedures :: proc(t: ^testing.T) {
     expect_tree(t, "g :: (cb: (x: int) -> int, y: int);", "(:: (g) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))")
     expect_tree(t, "lerp :: (a: $T) -> T #modify { return true; } { return a; }", "(:: (lerp) _ (proc ((a $T)) -> ((_ T)) (#modify (block\n    (return true))) (block\n    (return a))))")
     expect_tree(t, "f :: (x: s32) -> s32 #force_inline { return x; }", "(:: (f) _ (proc ((x s32)) -> ((_ s32)) (#force_inline) (block\n    (return x))))")
+    expect_tree(t, "y := #force_inline f(x) + 1;", "(:= (y) _ (+ (#force_inline (call f x)) 1))")
+    expect_tree(t, "#force_inline a.f();", "(#force_inline (call (. a f)))")
     expect_tree(t, "f :: (x: u64) -> *void #foreign libc \"malloc\";", "(:: (f) _ (proc-type ((x u64)) -> ((_ (* void))) (#foreign libc \"malloc\")))")
 }
 
@@ -116,6 +118,7 @@ errors :: proc(t: ^testing.T) {
     expect_error_lines(t, "x := #nope 1;", 1)
     expect_error_lines(t, "case 1;", 1)
     expect_error_lines(t, "for i: 0..n {}", 1)
+    expect_error_lines(t, "x := #force_inline y;", 1)
     expect_error_lines(t, "f :: () {", 1)
 }
 

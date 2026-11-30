@@ -179,6 +179,13 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
     case "dynamic":
         d.operand = parse_unary(p)
 
+    case "force_inline":
+        // At a call site: #force_inline f(x)
+        d.operand = parse_unary(p)
+        if _, ok := d.operand.derived.(^ast.Call); !ok {
+            error_at(p, d.operand.span, "expected a call after '#force_inline'")
+        }
+
     case "fill", "signature":
         d.block = parse_block(p)
 
