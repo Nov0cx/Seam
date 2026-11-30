@@ -78,6 +78,8 @@ conversions :: proc(t: ^testing.T) {
     expect_error_lines(t, "f :: () -> s32 {\n a: u8;\n b: s32;\n return a + b;\n}", 4)
     expect_ok(t, "f :: () { p: *s32 = null; q: *u8 = cast(*u8) p; }")
     expect_error_lines(t, "f :: () {\n p := null;\n}", 2)
+    expect_ok(t, "g :: (p: *void) {}\nf :: () { a: s32; p: *void = *a; g(*a); q := cast(*s32) p; }")
+    expect_error_lines(t, "f :: () {\n p: *void;\n q: *s32 = p;\n}", 3)
     expect_error_lines(t, "f :: () {\n x := 1 + 2.5;\n y: int = x;\n}", 3)
 }
 
@@ -140,6 +142,7 @@ structs_and_enums :: proc(t: ^testing.T) {
     expect_error_lines(t, "E :: enum u8 {\n A :: 255;\n B;\n}", 3)
     expect_error_lines(t, "E :: enum { A; }\nf :: () {\n x: s64 = E.A;\n}", 3)
     expect_ok(t, "E :: enum { A; }\nf :: () { x := cast(s64) E.A; }")
+    expect_ok(t, "Empty :: struct {}\nS :: struct { a: u8; e: Empty; b: u8; }\nf :: () { e: Empty; s := S.{1, e, 2}; }")
 }
 
 @(test)

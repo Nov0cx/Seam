@@ -286,6 +286,8 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
         return to.kind == .Int && to.signed == from.signed && to.size > from.size
     case .Float:
         return to.kind == .Float && to.size > from.size
+    case .Pointer:
+        return to.kind == .Pointer && to.elem == t_void
     case .Untyped_Null:
         return to.kind == .Pointer || to.kind == .Proc
     }
