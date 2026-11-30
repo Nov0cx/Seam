@@ -6,7 +6,9 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 ## Current state
 
-- No compiler exists yet. The repository has the design document and `seam-sketch/`.
+- The Odin bootstrap compiler is in `compiler/`. It has a lexer and a parser for the full draft syntax (stage A, first part). No semantic checks, no IR yet.
+- Build: `odin build compiler -collection:seam=. -out:build/seam.exe -debug`. Test: `odin test compiler/lexer -collection:seam=.` and the same for `compiler/parser`. The Thor tasks in `.thor/tasks.lua` run these.
+- `seam tokens <file>`, `seam parse <file>` and `seam check <file|dir>`. `seam check seam-sketch` must report no errors.
 - `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
 - The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the x86-64 backend, then phases 5 to 7.
