@@ -2,7 +2,6 @@
 package main
 
 import "core:fmt"
-// thor:ignore vet/unused-import
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:os"
@@ -12,6 +11,7 @@ import "core:strings"
 import "seam:compiler/ast"
 import "seam:compiler/check"
 import "seam:compiler/diag"
+import "seam:compiler/interp"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
 import "seam:compiler/lower"
@@ -26,6 +26,7 @@ commands:
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
     typecheck <file>    parse and type check one file
     ir <file>           print the Seam IR of one file
+    run <file>          run the main procedure in the interpreter
 `
 
 main :: proc() {
@@ -104,6 +105,14 @@ run :: proc(args: []string) -> int {
                 fmt.print(ir.to_string(lower.lower_file(file, checked)))
             }
         }
+    case "run":
+        file, ok := load(path)
+        if !ok {
+            return 1
+        }
+        if !run_file(file, &diags) {
+            return 1
+        }
     case "check":
         if !check_files(path, &diags) {
             return 1
@@ -115,6 +124,52 @@ run :: proc(args: []string) -> int {
 
     diag.write_all(os.to_stream(os.stderr), &diags)
     return diags.error_count > 0 ? 1 : 0
+}
+
+// Parses, checks, lowers and interprets 'main' with one arena per phase.
+run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
+    parse_arena: vmem.Arena
+    if vmem.arena_init_growing(&parse_arena) != nil {
+        fmt.eprintln("error: out of memory")
+        return false
+    }
+    parse_alive := true
+    defer if parse_alive {
+        vmem.arena_destroy(&parse_arena)
+    }
+
+    root := parser.parse_file(file, diags, vmem.arena_allocator(&parse_arena))
+    if diags.error_count > 0 {
+        return true
+    }
+
+    check_arena: vmem.Arena
+    if vmem.arena_init_growing(&check_arena) != nil {
+        fmt.eprintln("error: out of memory")
+        return false
+    }
+    defer vmem.arena_destroy(&check_arena)
+
+    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena))
+    if diags.error_count > 0 {
+        return true
+    }
+
+    ir_arena: vmem.Arena
+    if vmem.arena_init_growing(&ir_arena) != nil {
+        fmt.eprintln("error: out of memory")
+        return false
+    }
+    defer vmem.arena_destroy(&ir_arena)
+
+    m := lower.lower_file(file, checked, vmem.arena_allocator(&ir_arena))
+
+    // The syntax tree is no longer needed once the IR is built.
+    vmem.arena_destroy(&parse_arena)
+    parse_alive = false
+
+    interp.run_main(m, diags, os.to_stream(os.stdout))
+    return true
 }
 
 // Parses one file or every .sm and .smi file below a directory.

@@ -1,0 +1,612 @@
+package interp
+
+import "core:strings"
+import "core:testing"
+
+import "seam:compiler/check"
+import "seam:compiler/diag"
+import "seam:compiler/ir"
+import "seam:compiler/lower"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+@(private = "file")
+run_source :: proc(t: ^testing.T, text: string, opts := Options{}, loc := #caller_location) -> (output: string, diags: diag.Diagnostics, ok: bool) {
+    file := source.make_file("test.sm", text)
+    diag.init(&diags)
+    root := parser.parse_file(file, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    m := lower.lower_file(file, checked)
+    if err, valid := ir.verify(m); !valid {
+        testing.fail_now(t, err, loc)
+    }
+    b := strings.builder_make()
+    ok = run_main(m, &diags, strings.to_writer(&b), opts)
+    return strings.to_string(b), diags, ok
+}
+
+@(private = "file")
+expect_output :: proc(t: ^testing.T, text: string, expected: string, opts := Options{}, loc := #caller_location) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    output, diags, ok := run_source(t, text, opts, loc)
+    if !ok {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    testing.expect_value(t, output, expected, loc)
+}
+
+@(private = "file")
+expect_runtime_error :: proc(t: ^testing.T, text: string, expected_line: int, substr: string, opts := Options{}, loc := #caller_location) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    _, diags, ok := run_source(t, text, opts, loc)
+    if ok {
+        testing.fail_now(t, "expected a runtime error, but execution succeeded", loc)
+    }
+    if len(diags.list) == 0 {
+        testing.fail_now(t, "expected a diagnostic for the runtime error", loc)
+    }
+    d  := diags.list[0]
+    lc := source.line_col(d.file, d.span.lo)
+    testing.expect_value(t, lc.line, expected_line, loc)
+    if !strings.contains(d.message, substr) {
+        testing.expectf(t, false, "expected error containing %q, got %q", substr, d.message, loc = loc)
+    }
+}
+
+// Arithmetic wrapping at 8/16/32/64-bit widths, signed/unsigned div/rem including min / -1,
+// bitwise ops and shifts.
+@(test)
+integer_arithmetic_and_wrapping :: proc(t: ^testing.T) {
+    expect_output(
+        t,
+        `add_s8  :: (a: s8, b: s8) -> s8   { return a + b; }
+sub_s8  :: (a: s8, b: s8) -> s8   { return a - b; }
+neg_s8  :: (a: s8) -> s8          { return -a; }
+add_u8  :: (a: u8, b: u8) -> u8   { return a + b; }
+sub_u8  :: (a: u8, b: u8) -> u8   { return a - b; }
+mul_u16 :: (a: u16, b: u16) -> u16 { return a * b; }
+div_s8  :: (a: s8, b: s8) -> s8, s8 { return a / b, a % b; }
+div_s64 :: (a: s64, b: s64) -> s64, s64 { return a / b, a % b; }
+div_u8  :: (a: u8, b: u8) -> u8, u8 { return a / b, a % b; }
+
+main :: () {
+    print("%s %s %s\n", add_s8(127, 1), sub_s8(-128, 1), neg_s8(-128));
+    print("%s %s %s\n", add_u8(255, 1), sub_u8(0, 1), mul_u16(256, 256));
+
+    q1, r1 := div_s8(-7, 2);
+    q2, r2 := div_s8(-128, -1);
+    min64: s64 = -9223372036854775807 - 1;
+    q3, r3 := div_s64(min64, -1);
+    q4, r4 := div_u8(250, 7);
+    print("%s,%s %s,%s %s,%s %s,%s\n", q1, r1, q2, r2, q3 == min64, r3, q4, r4);
+
+    a: u8 = 0xF0;
+    b: u8 = 0x3C;
+    c: u8 = 0;
+    s: s8 = -16;
+    sh: u8 = 2;
+    big: u8 = 8;
+    print("%s %s %s %s\n", a & b, a | b, a ^ b, ~c);
+    print("%s %s %s %s %s\n", a << sh, a >> sh, s >> sh, a << big, s >> big);
+}
+`,
+        `-128 127 -128
+0 255 0
+-3,-1 -128,0 true,0 35,5
+48 252 204 255
+192 60 -4 0 -1
+`,
+    )
+}
+
+// Float arithmetic, conversions across int/float/pointer widths, and all comparison kinds.
+@(test)
+floats_conversions_and_compares :: proc(t: ^testing.T) {
+    expect_output(
+        t,
+        `main :: () {
+    a: f32 = 1.5;
+    b: f32 = 2.0;
+    d: f64 = a;
+    d = (d + 0.5) * 3.0 / 2.0;
+    back: f32 = cast(f32) d;
+    print("%s %s %s %s\n", a + b, -a, d, back);
+
+    s8_val: s8 = -5;
+    u8_val: u8 = 200;
+    w_s: s64 = s8_val;
+    w_u: u64 = u8_val;
+    tr_u: u8 = cast(u8) (w_s + 261); // 256 -> 0
+    tr_s: s8 = cast(s8) u8_val;      // 200 -> -56
+    print("%s %s %s %s\n", w_s, w_u, tr_u, tr_s);
+
+    fs: f64 = cast(f64) s8_val;
+    fu: f32 = cast(f32) u8_val;
+    is: s32 = cast(s32) (-12.75);
+    iu: u16 = cast(u16) 42.9;
+    print("%s %s %s %s\n", fs, fu, is, iu);
+
+    // Signed vs unsigned compares on identical bit patterns.
+    s_neg: s8 = -1;
+    s_pos: s8 = 1;
+    u_hi:  u8 = 255;
+    u_lo:  u8 = 1;
+    print("%s %s %s %s %s\n", s_neg < s_pos, u_hi < u_lo, a < b, d >= 3.0, !false);
+}
+`,
+        `3.5 -1.5 3 3
+-5 200 0 -56
+-5 200 -12 42
+true false true true true
+`,
+    )
+}
+
+// Host memory layout: C struct padding, real host pointers, ptr <-> int casts,
+// byte-level inspection, aggregate value copies, and zero-size types.
+@(test)
+memory_layout_and_pointers :: proc(t: ^testing.T) {
+    expect_output(
+        t,
+        `Padded :: struct {
+    a: u8;
+    b: s32;
+    c: u8;
+    d: s64;
+}
+
+Empty :: struct {}
+
+inc :: (p: *s32) { p.* += 1; }
+
+main :: () {
+    // Verify C struct field offsets in real host memory.
+    p: Padded = .{a = 0x11, b = 0x04030201, c = 0x22, d = 123456789};
+    base := cast(u64) *p;
+    off_a := (cast(u64) *p.a) - base;
+    off_b := (cast(u64) *p.b) - base;
+    off_c := (cast(u64) *p.c) - base;
+    off_d := (cast(u64) *p.d) - base;
+    print("%s %s %s %s\n", off_a, off_b, off_c, off_d);
+
+    // Inspect raw little-endian bytes of p.b through a *void -> *u8 cast.
+    vp: *void = *p.b;
+    bp := cast(*u8) vp;
+    print("%s %s %s %s\n", bp.*, (bp + 1).*, (bp + 2).*, (bp + 3).*);
+
+    // Ptr_To_Int -> Int_To_Ptr round-trip mutates the real stack slot.
+    addr := cast(u64) *p.b;
+    pb := cast(*s32) addr;
+    pb.* = 41;
+    inc(pb);
+    print("%s\n", p.b);
+
+    // Aggregate copy by value is independent of the source.
+    copy := p;
+    copy.d = 999;
+    print("%s %s\n", p.d, copy.d);
+
+    // Zero-size slots get distinct non-null host addresses.
+    e1: Empty;
+    e2: Empty;
+    pe1 := *e1;
+    pe2 := *e2;
+    e1 = e2;
+    print("%s %s %s\n", pe1 != null, pe2 != null, pe1 != pe2);
+}
+`,
+        `0 4 8 16
+1 2 3 4
+42
+123456789 999
+true true true
+`,
+    )
+}
+
+// Globals, strings, slices constructed via .data/.count, pointer arithmetic,
+// and all for-loop forms including inclusive u8 max and reverse ranges.
+@(test)
+globals_slices_strings_and_loops :: proc(t: ^testing.T) {
+    expect_output(
+        t,
+        `Counter: s64 = 10;
+Greeting := "Seam";
+Empty_Str := "";
+
+bump :: (n: s64) { Counter += n; }
+
+main :: () {
+    bump(5);
+    print("%s:%s:%s:%s:%s\n", Greeting, Greeting.count, Greeting[0], Empty_Str.count, Counter);
+
+    arr: [4] s32 = .[10, 20, 30, 40];
+    // Mutate elements through for *
+    for * arr  it.* += 1;
+
+    // Build a slice pointing into arr and mutate through it.
+    s: [] s32;
+    s.data = arr.data + 1;
+    s.count = 2;
+    s[0] += 100;
+
+    for x, i: s  print("%s=%s ", i, x);
+    print("| ");
+    for < x, i: s  print("%s=%s ", i, x);
+    print("| %s\n", arr[1]);
+
+    // Inclusive u8 loop ending at type max (255) and reverse inclusive ending at 0.
+    count: s64 = 0;
+    for i: cast(u8) 253 ..= cast(u8) 255 {
+        count += 1;
+    }
+    sum: s64 = 0;
+    for < i: cast(u8) 0 ..= cast(u8) 3 {
+        sum = sum * 10 + cast(s64) i;
+    }
+    rev_excl: s64 = 0;
+    for < i: 1..<4 {
+        rev_excl = rev_excl * 10 + i;
+    }
+    print("%s %s %s\n", count, sum, rev_excl);
+
+    // Condition loop with break and continue.
+    n := 0;
+    total := 0;
+    for n < 6 {
+        n += 1;
+        if n == 3  continue;
+        if n == 5  break;
+        total += n;
+    }
+    print("%s\n", total);
+}
+`,
+        `Seam:4:83:0:15
+0=121 1=31 | 1=31 0=121 | 121
+3 3210 321
+7
+`,
+    )
+}
+
+// Direct calls with defaults, indirect calls through procedure values,
+// multi-return tuples with aggregates, recursion, short-circuiting, ifx, defer.
+@(test)
+calls_tuples_proc_values_and_defers :: proc(t: ^testing.T) {
+    expect_output(
+        t,
+        `Pair :: struct {
+    label: string;
+    value: s64;
+}
+
+Color :: enum u8 { Red; Green :: 5; Blue; }
+
+add :: (a: s64, b: s64 = 10) -> s64 { return a + b; }
+mul :: (a: s64, b: s64) -> s64      { return a * b; }
+
+apply :: (fn: (a: s64, b: s64) -> s64, x: s64, y: s64) -> s64 {
+    return fn(x, y);
+}
+
+make_pair :: (x: s64) -> Pair, bool {
+    return .{label = "sum", value = x}, x > 0;
+}
+
+fib :: (n: s64) -> s64 {
+    if n <= 1  return n;
+    return fib(n - 1) + fib(n - 2);
+}
+
+rec_pair :: (n: s64) -> Pair {
+    if n <= 0  return .{label = "rec", value = 0};
+    prev := rec_pair(n - 1);
+    return .{label = prev.label, value = prev.value + n};
+}
+
+defer_return :: () -> s64 {
+    x := 10;
+    defer {
+        x = 99;
+        print("D");
+    }
+    {
+        defer print("A");
+        defer print("B");
+    }
+    for 0..<3 {
+        defer print("L");
+        if it == 1  break;
+    }
+    return x;
+}
+
+main :: () {
+    // Direct call with default argument and indirect calls via proc values.
+    fn: (a: s64, b: s64) -> s64 = add;
+    null_fn: (a: s64, b: s64) -> s64 = null;
+    print("%s %s %s %s\n", add(5), apply(fn, 3, 4), apply(mul, 3, 4), fn != null_fn && fn == add);
+
+    // Multi-return tuple containing an aggregate struct with a string.
+    p, ok := make_pair(fib(7));
+    rp := rec_pair(5);
+    print("%s=%s(%s) %s=%s\n", p.label, p.value, ok, rp.label, rp.value);
+
+    // Parallel swap and ifx.
+    a, b := 1, 2;
+    a, b = b, a;
+    m := ifx a > b then a else b;
+    print("%s %s %s\n", a, b, m);
+
+    // Short-circuit && and || must not evaluate a dividing-by-zero right side.
+    z := 0;
+    c1 := false && (10 / z == 1);
+    c2 := true || (10 / z == 1);
+    print("%s %s\n", c1, c2);
+
+    // Defer order and return value computed before defer runs.
+    res := defer_return();
+    print(" %s\n", res);
+
+    // Enum printing (declared member and cast value), null pointer, %%.
+    np: *s32 = null;
+    print("%s %s %s 100%%\n", Color.Green, cast(Color) 99, np);
+}
+`,
+        `15 7 12 true
+sum=13(true) rec=15
+2 1 2
+false true
+BALLD 10
+Green 99 null 100%
+`,
+    )
+}
+
+// Many calls returning large aggregates rewind the stack arena without growing memory;
+// string/slice field mutation, nested procedures, proc values in structs, and float NaN compares.
+@(test)
+stack_rewind_nested_procs_and_edge_cases :: proc(t: ^testing.T) {
+    expect_output(
+        t,
+        `Big :: struct {
+    data: [64] s64;
+}
+
+Holder :: struct {
+    fn: (x: s64) -> s64;
+}
+
+make_big :: (v: s64) -> Big {
+    b: Big;
+    b.data[0] = v;
+    b.data[63] = v * 2;
+    return b;
+}
+
+main :: () {
+    // Nested procedure and procedure value stored in a struct field.
+    inc :: (x: s64) -> s64 { return x + 1; }
+    h: Holder = .{fn = inc};
+    print("%s\n", h.fn(41));
+
+    // Repeated calls returning a 512-byte struct exercise stack frame reuse.
+    acc: s64 = 0;
+    for i: 0..<500 {
+        b := make_big(i);
+        acc += b.data[0] + b.data[63];
+    }
+    print("%s\n", acc);
+
+    // Mutate string fields in place via Field_Addr (advance past first byte).
+    s := "hello";
+    s.data += 1;
+    s.count -= 1;
+    print("%s %s\n", s, s.count);
+
+    // Float NaN comparisons (f32 and f64).
+    z32: f32 = 0.0;
+    nan32 := z32 / z32;
+    z64: f64 = 0.0;
+    nan64 := z64 / z64;
+    print("%s %s %s %s\n", nan32 == nan32, nan32 != nan32, nan64 < 0.0, nan64 >= 0.0);
+}
+`,
+        `42
+374250
+ello 4
+false true false false
+`,
+    )
+}
+
+// Runtime error: signed division by zero points at the dividing line.
+@(test)
+error_div_by_zero_signed :: proc(t: ^testing.T) {
+    expect_runtime_error(
+        t,
+        `main :: () {
+    a := 10;
+    b := 0;
+    c := a / b;
+    print("%s\n", c);
+}
+`,
+        4,
+        "division by zero",
+    )
+}
+
+// Runtime error: unsigned division and signed/unsigned remainder by zero.
+@(test)
+error_div_and_rem_by_zero :: proc(t: ^testing.T) {
+    expect_runtime_error(
+        t,
+        `main :: () {
+    a: u32 = 10;
+    b: u32 = 0;
+    c := a / b;
+    print("%s\n", c);
+}
+`,
+        4,
+        "division by zero",
+    )
+
+    expect_runtime_error(
+        t,
+        `main :: () {
+    a: s32 = 10;
+    b: s32 = 0;
+    c := a % b;
+    print("%s\n", c);
+}
+`,
+        4,
+        "division by zero",
+    )
+
+    expect_runtime_error(
+        t,
+        `main :: () {
+    a: u64 = 10;
+    b: u64 = 0;
+    c := a % b;
+    print("%s\n", c);
+}
+`,
+        4,
+        "division by zero",
+    )
+}
+
+// Runtime error: call depth limit exceeded points at the recursive call site.
+@(test)
+error_call_depth_limit :: proc(t: ^testing.T) {
+    expect_runtime_error(
+        t,
+        `recurse :: (n: s64) -> s64 {
+    return recurse(n + 1);
+}
+main :: () {
+    recurse(0);
+}
+`,
+        2,
+        "call depth limit",
+        Options{max_call_depth = 16},
+    )
+
+    expect_runtime_error(
+        t,
+        `recurse :: (n: s64) -> s64 {
+    return recurse(n + 1);
+}
+main :: () {
+    recurse(0);
+}
+`,
+        2,
+        "call depth limit",
+    )
+}
+
+// Runtime error: calling a null procedure value and dereferencing a null pointer.
+@(test)
+error_null_call_and_deref :: proc(t: ^testing.T) {
+    expect_runtime_error(
+        t,
+        `main :: () {
+    fn: () = null;
+    fn();
+}
+`,
+        3,
+        "null procedure",
+    )
+
+    expect_runtime_error(
+        t,
+        `main :: () {
+    p: *s64 = null;
+    x := p.*;
+    print("%s\n", x);
+}
+`,
+        3,
+        "null pointer dereference",
+    )
+
+    expect_runtime_error(
+        t,
+        `S :: struct { a: s64; b: s64; }
+main :: () {
+    p: *S = null;
+    p.b = 1;
+}
+`,
+        4,
+        "null pointer dereference",
+    )
+}
+
+// Runtime error: executing an unreachable instruction reports its source location.
+@(test)
+error_unreachable :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := "main :: () {\n    bad();\n}\n"
+    file := source.make_file("test.sm", text)
+    table: types.Table
+    types.init(&table)
+    m := ir.Module{
+        file = file,
+    }
+    p, ref := ir.make_proc(&m, "main", types.proc_type(&table, nil, nil))
+    ir.emit(p, 0, {op = .Unreachable, span = {17, 22}})
+
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    b  := strings.builder_make()
+    ok := run_proc(&m, ref, &diags, strings.to_writer(&b))
+    testing.expect(t, !ok)
+    if len(diags.list) == 0 {
+        testing.fail_now(t, "expected a diagnostic for unreachable")
+    }
+    lc := source.line_col(diags.list[0].file, diags.list[0].span.lo)
+    testing.expect_value(t, lc.line, 2)
+    testing.expect(t, strings.contains(diags.list[0].message, "unreachable"))
+}
+
+// run_main reports missing or invalid main procedure.
+@(test)
+error_invalid_main :: proc(t: ^testing.T) {
+    expect_runtime_error(
+        t,
+        `helper :: () {}
+`,
+        1,
+        "no 'main' procedure",
+    )
+
+    expect_runtime_error(
+        t,
+        `main :: (x: s64) {
+    print("%s\n", x);
+}
+`,
+        1,
+        "'main' must have no parameters",
+    )
+}

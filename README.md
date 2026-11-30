@@ -18,9 +18,11 @@ build/seam.exe tokens <file>        print the tokens of a file
 build/seam.exe parse <file>         print the syntax tree of a file
 build/seam.exe check <file|dir>     parse files and report errors
 build/seam.exe typecheck <file>     parse and type check one file
+build/seam.exe ir <file>            print the Seam IR of one file
+build/seam.exe run <file>           run the main procedure in the interpreter
 ```
 
-The compiler has a lexer, a parser and a type checker for a core subset now. It does not compile programs yet.
+The compiler has a lexer, parser, type checker, IR lowering and IR interpreter for a core subset of one file. It does not generate native binaries yet.
 
 ## Test
 
@@ -30,6 +32,8 @@ odin test compiler/parser -collection:seam=.
 odin test compiler/types -collection:seam=.
 odin test compiler/check -collection:seam=.
 odin test compiler/ir -collection:seam=.
+odin test compiler/lower -collection:seam=.
+odin test compiler/interp -collection:seam=.
 build/seam.exe check seam-sketch
 ```
 

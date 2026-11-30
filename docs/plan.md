@@ -43,9 +43,9 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `check` | Names, types, constants | Core subset of one file |
 | `ir` | Seam IR definition and text printer | Done for the core subset |
 | `lower` | Checked tree to Seam IR | Core subset |
-| `interp` | IR interpreter | Not started |
+| `interp` | IR interpreter | Done for the core subset |
 | `llvm` | LLVM `.ll` writer | Not started |
-| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir` |
+| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run` |
 
 ## Stage A: Base (Odin)
 
@@ -104,13 +104,13 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
   - [x] Each register is written once and used only in blocks its block dominates
   - [x] Operand types agree with the instruction type; `Store` and `Load` types agree with the slot
   - [x] Run after lowering in debug builds and in all tests
-- [ ] IR interpreter (`compiler/interp`)
-  - [ ] Memory model: slots, globals and strings live in real host memory with the layout from `types`, so pointers are real addresses (needed later for `#foreign` calls from `#run`)
-  - [ ] Frames: a register array per call; parameters are the first registers
-  - [ ] All instructions: arithmetic with wrap at the type width, conversions, compares, `Load` / `Store` of aggregates, `Field_Addr`, `Index_Addr`, `Extract`, `Call` (direct and through a procedure value), `Print`
-  - [ ] Runtime errors with the source location of the instruction: division by zero, call depth limit
-  - [ ] `seam run <file>`: check, lower, interpret `main`
-  - [ ] Tests
+- [x] IR interpreter (`compiler/interp`)
+  - [x] Memory model: slots, globals and strings live in real host memory with the layout from `types`, so pointers are real addresses (needed later for `#foreign` calls from `#run`)
+  - [x] Frames: a register array per call; parameters are the first registers
+  - [x] All instructions: arithmetic with wrap at the type width, conversions, compares, `Load` / `Store` of aggregates, `Field_Addr`, `Index_Addr`, `Extract`, `Call` (direct and through a procedure value), `Print`
+  - [x] Runtime errors with the source location of the instruction: division by zero, call depth limit
+  - [x] `seam run <file>`: check, lower, interpret `main`
+  - [x] Tests
 - [ ] LLVM backend (`compiler/llvm`)
   - [ ] Pin the LLVM version (see open issues); find `clang` on `PATH` or from a flag
   - [ ] Types: integers, floats, pointers (opaque `ptr`), arrays, structs with explicit padding, string and slice as `{ ptr, i64 }`, tuples as literal structs

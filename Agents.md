@@ -6,9 +6,9 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 ## Current state
 
-- The Odin bootstrap compiler is in `compiler/`. It has a lexer and a parser for the full draft syntax, and a type checker (`compiler/check`) for a core subset of one file (no imports, no generics, no directives). Constructs outside the subset get a "not supported yet" error. `compiler/ir` defines the Seam IR and prints it. `compiler/lower` lowers a checked file to Seam IR. Nothing executes the IR yet.
-- Build: `odin build compiler -collection:seam=. -out:build/seam.exe -debug`. Test: `odin test compiler/lexer -collection:seam=.` and the same for `compiler/parser`, `compiler/types`, `compiler/check`, `compiler/ir` and `compiler/lower`. The Thor tasks in `.thor/tasks.lua` run these.
-- `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only) `seam typecheck <file>` and `seam ir <file>`. `seam check seam-sketch` must report no errors.
+- The Odin bootstrap compiler is in `compiler/`. It has a lexer and a parser for the full draft syntax, and a type checker (`compiler/check`) for a core subset of one file (no imports, no generics, no directives). Constructs outside the subset get a "not supported yet" error. `compiler/ir` defines, verifies and prints Seam IR. `compiler/lower` lowers a checked file to Seam IR. `compiler/interp` interprets Seam IR.
+- Build: `odin build compiler -collection:seam=. -out:build/seam.exe -debug`. Test: `odin test compiler/lexer -collection:seam=.` and the same for `compiler/parser`, `compiler/types`, `compiler/check`, `compiler/ir`, `compiler/lower` and `compiler/interp`. The Thor tasks in `.thor/tasks.lua` run these.
+- `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>` and `seam run <file>`. `seam check seam-sketch` must report no errors.
 - `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
 - The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the x86-64 backend, then phases 5 to 7.

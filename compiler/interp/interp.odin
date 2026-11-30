@@ -1,0 +1,1031 @@
+// Seam IR interpreter. Slots, globals and strings live in real host memory
+// with the layout from types, so pointers are real host addresses.
+package interp
+
+import "core:fmt"
+import "core:io"
+import "core:mem"
+import vmem "core:mem/virtual"
+
+import "seam:compiler/diag"
+import "seam:compiler/ir"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+DEFAULT_MAX_CALL_DEPTH :: 1024
+
+Options :: struct {
+    max_call_depth: int, // 0 uses DEFAULT_MAX_CALL_DEPTH
+}
+
+@(private = "file")
+Raw_Slice :: struct {
+    data:  uintptr,
+    count: i64,
+}
+#assert(size_of(Raw_Slice) == 16)
+#assert(offset_of(Raw_Slice, data) == 0)
+#assert(offset_of(Raw_Slice, count) == 8)
+
+@(private = "file")
+Reg_Value :: struct {
+    bits:  u64,
+    bytes: []byte,
+    tuple: []Reg_Value,
+}
+
+@(private = "file")
+Tuple_Layout :: struct {
+    reg:          ir.Reg,
+    elem_offsets: []int, // byte offset in frame's reg_buf; -1 when not an aggregate
+}
+
+@(private = "file")
+Proc_Layout :: struct {
+    slot_offsets: []int,
+    slots_size:   int,
+    slots_align:  int,
+    reg_offsets:  []int, // byte offset in frame's reg_buf; -1 when not an aggregate
+    reg_buf_size: int,
+    tuples:       []Tuple_Layout,
+}
+
+@(private = "file")
+Frame :: struct {
+    p:        ^ir.Proc,
+    regs:     []Reg_Value,
+    slots:    []uintptr,
+    block:    ir.Block_Id,
+    pc:       int,
+    mark:     vmem.Arena_Temp,
+    out_dst:  ^Reg_Value,
+    out_type: ^types.Type,
+}
+
+@(private = "file")
+Interp :: struct {
+    m:              ^ir.Module,
+    diags:          ^diag.Diagnostics,
+    out:            io.Writer,
+    max_call_depth: int,
+    data_arena:     vmem.Arena,
+    stack_arena:    vmem.Arena,
+    globals:        []uintptr,
+    string_ptrs:    []uintptr,
+    layouts:        []Proc_Layout,
+    frames:         [dynamic]Frame,
+}
+
+// Finds and runs 'main' in m. Output from Print goes to out.
+// Runtime errors are added to diags.
+run_main :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, out: io.Writer, opts := Options{}) -> bool {
+    for p, i in m.procs {
+        if p.name != "main" {
+            continue
+        }
+        if len(p.type.params) != 0 || len(p.type.results) != 0 {
+            diag.error(diags, m.file, p.span, "'main' must have no parameters and no return values")
+            return false
+        }
+        return run_proc(m, ir.Proc_Ref(i), diags, out, opts)
+    }
+    diag.error(diags, m.file, {0, 0}, "no 'main' procedure found")
+    return false
+}
+
+// Runs a parameterless procedure in m. Output from Print goes to out.
+// Runtime errors are added to diags.
+run_proc :: proc(m: ^ir.Module, ref: ir.Proc_Ref, diags: ^diag.Diagnostics, out: io.Writer, opts := Options{}) -> bool {
+    interp := Interp{
+        m              = m,
+        diags          = diags,
+        out            = out,
+        max_call_depth = opts.max_call_depth > 0 ? opts.max_call_depth : DEFAULT_MAX_CALL_DEPTH,
+    }
+    if vmem.arena_init_growing(&interp.data_arena) != nil {
+        diag.error(diags, m.file, {0, 0}, "out of memory")
+        return false
+    }
+    defer vmem.arena_destroy(&interp.data_arena)
+
+    if vmem.arena_init_growing(&interp.stack_arena) != nil {
+        diag.error(diags, m.file, {0, 0}, "out of memory")
+        return false
+    }
+    defer vmem.arena_destroy(&interp.stack_arena)
+
+    if !init_module(&interp) {
+        return false
+    }
+    interp.frames = make([dynamic]Frame, 0, min(interp.max_call_depth, 64), vmem.arena_allocator(&interp.data_arena))
+    if !push_frame(&interp, ref, nil, nil, nil, nil, m.procs[ref].span) {
+        return false
+    }
+    return exec_loop(&interp)
+}
+
+@(private = "file")
+init_module :: proc(interp: ^Interp) -> bool {
+    m     := interp.m
+    alloc := vmem.arena_allocator(&interp.data_arena)
+
+    // String constants in real host memory.
+    interp.string_ptrs = make([]uintptr, len(m.strings), alloc)
+    for s, i in m.strings {
+        if len(s) == 0 {
+            continue
+        }
+        buf, err := mem.alloc_bytes(len(s), 1, alloc)
+        if err != nil {
+            diag.error(interp.diags, m.file, {0, 0}, "out of memory")
+            return false
+        }
+        copy(buf, s)
+        interp.string_ptrs[i] = uintptr(raw_data(buf))
+    }
+
+    // Pass 1: lay out all globals in real host memory so forward references resolve.
+    interp.globals = make([]uintptr, len(m.globals), alloc)
+    if len(m.globals) > 0 {
+        offsets := make([]int, len(m.globals), alloc)
+        offset  := 0
+        align   := 1
+        for g, i in m.globals {
+            a := max(g.type.align, 1)
+            offset = types.align_forward(offset, a)
+            offsets[i] = offset
+            offset += max(g.type.size, 1)
+            align = max(align, a)
+        }
+        buf, err := mem.alloc_bytes(offset, align, alloc)
+        if err != nil {
+            diag.error(interp.diags, m.file, {0, 0}, "out of memory")
+            return false
+        }
+        base := uintptr(raw_data(buf))
+        for off, i in offsets {
+            interp.globals[i] = base + uintptr(off)
+        }
+    }
+
+    // Pass 2: write global initializers.
+    for g, i in m.globals {
+        if g.value == nil || g.type.size == 0 {
+            continue
+        }
+        addr := interp.globals[i]
+        switch x in g.value {
+        case ir.Zero:
+            // Memory from the arena is already zeroed.
+        case ir.String_Ref:
+            raw := Raw_Slice{interp.string_ptrs[x], i64(len(m.strings[x]))}
+            mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
+        case ir.Const_Int, ir.Const_Float, ir.Global, ir.Proc_Ref:
+            v := eval_scalar(interp, nil, g.value, g.type)
+            mem.copy(rawptr(addr), &v, g.type.size)
+        case ir.Reg, ir.Slot:
+            unreachable()
+        }
+    }
+
+    // Precompute frame layouts for all procedures.
+    interp.layouts = make([]Proc_Layout, len(m.procs), alloc)
+    for p, i in m.procs {
+        interp.layouts[i] = build_proc_layout(p, alloc)
+    }
+    return true
+}
+
+@(private = "file")
+build_proc_layout :: proc(p: ^ir.Proc, alloc: mem.Allocator) -> Proc_Layout {
+    layout := Proc_Layout{
+        slot_offsets = make([]int, len(p.slots), alloc),
+        slots_align  = 1,
+        reg_offsets  = make([]int, len(p.reg_types), alloc),
+    }
+    for i in 0 ..< len(layout.reg_offsets) {
+        layout.reg_offsets[i] = -1
+    }
+
+    offset := 0
+    for s, i in p.slots {
+        a := max(s.type.align, 1)
+        offset = types.align_forward(offset, a)
+        layout.slot_offsets[i] = offset
+        offset += max(s.type.size, 1)
+        layout.slots_align = max(layout.slots_align, a)
+    }
+    layout.slots_size = offset
+
+    reg_buf := 0
+    for t, i in p.type.params {
+        if is_aggregate(t) && t.size > 0 {
+            reg_buf = types.align_forward(reg_buf, max(t.align, 1))
+            layout.reg_offsets[i] = reg_buf
+            reg_buf += t.size
+        }
+    }
+
+    tuples := make([dynamic]Tuple_Layout, alloc)
+    for block in p.blocks {
+        for instr in block.instrs {
+            if instr.dst == ir.NO_REG || instr.op == .Field_Addr || instr.op == .Index_Addr {
+                continue
+            }
+            r := int(instr.dst)
+            t := p.reg_types[r]
+            if t.kind == .Tuple {
+                elem_offsets := make([]int, len(t.results), alloc)
+                for rt, j in t.results {
+                    if is_aggregate(rt) && rt.size > 0 {
+                        reg_buf = types.align_forward(reg_buf, max(rt.align, 1))
+                        elem_offsets[j] = reg_buf
+                        reg_buf += rt.size
+                    } else {
+                        elem_offsets[j] = -1
+                    }
+                }
+                append(&tuples, Tuple_Layout{reg = instr.dst, elem_offsets = elem_offsets})
+            } else if is_aggregate(t) && t.size > 0 {
+                reg_buf = types.align_forward(reg_buf, max(t.align, 1))
+                layout.reg_offsets[r] = reg_buf
+                reg_buf += t.size
+            }
+        }
+    }
+    layout.reg_buf_size = reg_buf
+    layout.tuples = tuples[:]
+    return layout
+}
+
+@(private = "file")
+push_frame :: proc(interp: ^Interp, ref: ir.Proc_Ref, caller: ^Frame, call_args: []ir.Value, out_dst: ^Reg_Value, out_type: ^types.Type, call_span: source.Span) -> bool {
+    if len(interp.frames) >= interp.max_call_depth {
+        return runtime_error(interp, call_span, "call depth limit exceeded")
+    }
+
+    mark        := vmem.arena_temp_begin(&interp.stack_arena)
+    p           := interp.m.procs[ref]
+    layout      := &interp.layouts[ref]
+    stack_alloc := vmem.arena_allocator(&interp.stack_arena)
+
+    frame := Frame{
+        p        = p,
+        regs     = make([]Reg_Value, len(p.reg_types), stack_alloc),
+        slots    = make([]uintptr, len(p.slots), stack_alloc),
+        mark     = mark,
+        out_dst  = out_dst,
+        out_type = out_type,
+    }
+
+    if layout.slots_size > 0 {
+        raw, err := mem.alloc_bytes(layout.slots_size, layout.slots_align, stack_alloc)
+        if err != nil {
+            vmem.arena_temp_end(mark)
+            return runtime_error(interp, call_span, "out of memory")
+        }
+        base := uintptr(raw_data(raw))
+        for off, i in layout.slot_offsets {
+            frame.slots[i] = base + uintptr(off)
+        }
+    }
+
+    reg_buf: []byte
+    if layout.reg_buf_size > 0 {
+        err: mem.Allocator_Error
+        reg_buf, err = mem.alloc_bytes(layout.reg_buf_size, 8, stack_alloc)
+        if err != nil {
+            vmem.arena_temp_end(mark)
+            return runtime_error(interp, call_span, "out of memory")
+        }
+        for off, i in layout.reg_offsets {
+            if off >= 0 {
+                frame.regs[i].bytes = reg_buf[off : off + p.reg_types[i].size]
+            }
+        }
+    }
+    for tl in layout.tuples {
+        tt    := p.reg_types[tl.reg]
+        tuple := make([]Reg_Value, len(tt.results), stack_alloc)
+        for off, j in tl.elem_offsets {
+            if off >= 0 {
+                tuple[j].bytes = reg_buf[off : off + tt.results[j].size]
+            }
+        }
+        frame.regs[tl.reg].tuple = tuple
+    }
+
+    // Parameters are the first registers of the frame.
+    if caller != nil {
+        for arg, i in call_args {
+            write_reg(interp, caller, &frame.regs[i], arg, p.type.params[i])
+        }
+    }
+
+    append(&interp.frames, frame)
+    return true
+}
+
+@(private = "file")
+exec_loop :: proc(interp: ^Interp) -> bool {
+    for len(interp.frames) > 0 {
+        frame := &interp.frames[len(interp.frames) - 1]
+        instr := frame.p.blocks[frame.block].instrs[frame.pc]
+        frame.pc += 1
+
+        switch instr.op {
+        case .Add, .Sub, .Mul, .Div_S, .Div_U, .Div_F, .Rem_S, .Rem_U, .And, .Or, .Xor, .Shl, .Shr_S, .Shr_U:
+            res, ok := exec_binary(interp, frame, instr)
+            if !ok {
+                return false
+            }
+            frame.regs[instr.dst].bits = res
+
+        case .Neg:
+            base := int_base(instr.type)
+            a    := eval_scalar(interp, frame, instr.args[0], instr.type)
+            if base.kind == .Float {
+                if base.size == 4 {
+                    frame.regs[instr.dst].bits = u64(transmute(u32)(-transmute(f32)u32(a)))
+                } else {
+                    frame.regs[instr.dst].bits = transmute(u64)(-transmute(f64)a)
+                }
+            } else {
+                frame.regs[instr.dst].bits = (0 - a) & mask_for_size(base.size)
+            }
+
+        case .Not:
+            a := eval_scalar(interp, frame, instr.args[0], instr.type)
+            if instr.type.kind == .Bool {
+                frame.regs[instr.dst].bits = a == 0 ? 1 : 0
+            } else {
+                frame.regs[instr.dst].bits = (~a) & mask_for_size(int_base(instr.type).size)
+            }
+
+        case .Cmp:
+            frame.regs[instr.dst].bits = exec_cmp(interp, frame, instr) ? 1 : 0
+
+        case .Trunc, .Zext, .Sext, .F_Trunc, .F_Ext, .S_To_F, .U_To_F, .F_To_S, .F_To_U, .Ptr_To_Int, .Int_To_Ptr, .Ptr_Cast:
+            frame.regs[instr.dst].bits = exec_conv(interp, frame, instr)
+
+        case .Load:
+            addr := eval_addr(interp, frame, instr.args[0])
+            if addr == 0 {
+                return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            t := instr.type
+            if t.size == 0 {
+                // Nothing to read for zero-size types.
+            } else if is_aggregate(t) {
+                mem.copy(raw_data(frame.regs[instr.dst].bytes), rawptr(addr), t.size)
+            } else {
+                v: u64 = 0
+                mem.copy(&v, rawptr(addr), t.size)
+                frame.regs[instr.dst].bits = v
+            }
+
+        case .Store:
+            addr := eval_addr(interp, frame, instr.args[0])
+            if addr == 0 {
+                return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            t := instr.type
+            if t.size == 0 {
+                // Nothing to write for zero-size types.
+            } else if is_aggregate(t) {
+                store_aggregate(interp, frame, addr, instr.args[1], t)
+            } else {
+                v := eval_scalar(interp, frame, instr.args[1], t)
+                mem.copy(rawptr(addr), &v, t.size)
+            }
+
+        case .Field_Addr:
+            base_addr := eval_addr(interp, frame, instr.args[0])
+            if base_addr == 0 {
+                return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            base_type := address_pointee(interp, frame, instr.args[0])
+            offset    := field_offset(base_type, instr.index)
+            frame.regs[instr.dst].bits = u64(base_addr + uintptr(offset))
+
+        case .Index_Addr:
+            base_addr := eval_addr(interp, frame, instr.args[0])
+            idx       := to_signed(eval_scalar(interp, frame, instr.args[1], types.t_s64), 8)
+            byte_off  := idx * i64(instr.type.size)
+            frame.regs[instr.dst].bits = u64(base_addr + uintptr(byte_off))
+
+        case .Extract:
+            exec_extract(interp, frame, instr)
+
+        case .Call:
+            bits := eval_proc_bits(frame, instr.args[0])
+            if bits == 0 {
+                return runtime_error(interp, instr.span, "call to null procedure")
+            }
+            callee_ref := ir.Proc_Ref(bits - 1)
+            dst        := instr.dst != ir.NO_REG ? &frame.regs[instr.dst] : nil
+            if !push_frame(interp, callee_ref, frame, instr.args[1:], dst, instr.type, instr.span) {
+                return false
+            }
+
+        case .Print:
+            if !exec_print(interp, frame, instr) {
+                return false
+            }
+
+        case .Br:
+            frame.block = instr.then_block
+            frame.pc = 0
+
+        case .Br_If:
+            cond := eval_scalar(interp, frame, instr.args[0], types.t_bool)
+            frame.block = cond != 0 ? instr.then_block : instr.else_block
+            frame.pc = 0
+
+        case .Ret:
+            if frame.out_dst != nil {
+                if frame.out_type.kind == .Tuple {
+                    for arg, i in instr.args {
+                        write_reg(interp, frame, &frame.out_dst.tuple[i], arg, frame.out_type.results[i])
+                    }
+                } else {
+                    write_reg(interp, frame, frame.out_dst, instr.args[0], frame.out_type)
+                }
+            }
+            mark := frame.mark
+            pop(&interp.frames)
+            vmem.arena_temp_end(mark)
+
+        case .Unreachable:
+            return runtime_error(interp, instr.span, "reached unreachable code")
+        }
+    }
+    return true
+}
+
+@(private = "file")
+exec_binary :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> (u64, bool) {
+    base := int_base(instr.type)
+    a    := eval_scalar(interp, frame, instr.args[0], instr.type)
+    b    := eval_scalar(interp, frame, instr.args[1], instr.type)
+
+    if base.kind == .Float {
+        if base.size == 4 {
+            fa := transmute(f32)u32(a)
+            fb := transmute(f32)u32(b)
+            res: f32
+            #partial switch instr.op {
+            case .Add:
+                res = fa + fb
+            case .Sub:
+                res = fa - fb
+            case .Mul:
+                res = fa * fb
+            case .Div_F:
+                res = fa / fb
+            }
+            return u64(transmute(u32)res), true
+        }
+        fa := transmute(f64)a
+        fb := transmute(f64)b
+        res: f64
+        #partial switch instr.op {
+        case .Add:
+            res = fa + fb
+        case .Sub:
+            res = fa - fb
+        case .Mul:
+            res = fa * fb
+        case .Div_F:
+            res = fa / fb
+        }
+        return transmute(u64)res, true
+    }
+
+    size := base.size
+    mask := mask_for_size(size)
+    bits := u64(size * 8)
+
+    #partial switch instr.op {
+    case .Add:
+        return (a + b) & mask, true
+    case .Sub:
+        return (a - b) & mask, true
+    case .Mul:
+        return (a * b) & mask, true
+    case .Div_S:
+        sa := to_signed(a, size)
+        sb := to_signed(b, size)
+        if sb == 0 {
+            return 0, runtime_error(interp, instr.span, "division by zero")
+        }
+        if sb == -1 && sa == min_signed(size) {
+            return from_signed(sa, size), true
+        }
+        return from_signed(sa / sb, size), true
+    case .Div_U:
+        ua := a & mask
+        ub := b & mask
+        if ub == 0 {
+            return 0, runtime_error(interp, instr.span, "division by zero")
+        }
+        return (ua / ub) & mask, true
+    case .Rem_S:
+        sa := to_signed(a, size)
+        sb := to_signed(b, size)
+        if sb == 0 {
+            return 0, runtime_error(interp, instr.span, "division by zero")
+        }
+        if sb == -1 && sa == min_signed(size) {
+            return 0, true
+        }
+        return from_signed(sa % sb, size), true
+    case .Rem_U:
+        ua := a & mask
+        ub := b & mask
+        if ub == 0 {
+            return 0, runtime_error(interp, instr.span, "division by zero")
+        }
+        return (ua % ub) & mask, true
+    case .And:
+        return (a & b) & mask, true
+    case .Or:
+        return (a | b) & mask, true
+    case .Xor:
+        return (a ~ b) & mask, true
+    case .Shl:
+        ua := a & mask
+        ub := b & mask
+        if ub >= bits {
+            return 0, true
+        }
+        return (ua << uint(ub)) & mask, true
+    case .Shr_U:
+        ua := a & mask
+        ub := b & mask
+        if ub >= bits {
+            return 0, true
+        }
+        return ua >> uint(ub), true
+    case .Shr_S:
+        sa := to_signed(a, size)
+        ub := b & mask
+        if ub >= bits {
+            return sa < 0 ? mask : 0, true
+        }
+        return from_signed(sa >> uint(ub), size), true
+    }
+    unreachable()
+}
+
+@(private = "file")
+exec_cmp :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
+    base := int_base(instr.type)
+    a    := eval_scalar(interp, frame, instr.args[0], instr.type)
+    b    := eval_scalar(interp, frame, instr.args[1], instr.type)
+
+    if base.kind == .Float {
+        if base.size == 4 {
+            fa := transmute(f32)u32(a)
+            fb := transmute(f32)u32(b)
+            #partial switch instr.cmp {
+            case .Eq:
+                return fa == fb
+            case .Ne:
+                return fa != fb
+            case .Lt_F:
+                return fa < fb
+            case .Le_F:
+                return fa <= fb
+            case .Gt_F:
+                return fa > fb
+            case .Ge_F:
+                return fa >= fb
+            }
+            unreachable()
+        }
+        fa := transmute(f64)a
+        fb := transmute(f64)b
+        #partial switch instr.cmp {
+        case .Eq:
+            return fa == fb
+        case .Ne:
+            return fa != fb
+        case .Lt_F:
+            return fa < fb
+        case .Le_F:
+            return fa <= fb
+        case .Gt_F:
+            return fa > fb
+        case .Ge_F:
+            return fa >= fb
+        }
+        unreachable()
+    }
+
+    #partial switch instr.cmp {
+    case .Eq:
+        return a == b
+    case .Ne:
+        return a != b
+    case .Lt_S:
+        return to_signed(a, base.size) < to_signed(b, base.size)
+    case .Le_S:
+        return to_signed(a, base.size) <= to_signed(b, base.size)
+    case .Gt_S:
+        return to_signed(a, base.size) > to_signed(b, base.size)
+    case .Ge_S:
+        return to_signed(a, base.size) >= to_signed(b, base.size)
+    case .Lt_U:
+        return a < b
+    case .Le_U:
+        return a <= b
+    case .Gt_U:
+        return a > b
+    case .Ge_U:
+        return a >= b
+    }
+    unreachable()
+}
+
+@(private = "file")
+exec_conv :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> u64 {
+    arg := instr.args[0]
+    to  := int_base(instr.type)
+
+    #partial switch instr.op {
+    case .Trunc:
+        return eval_int_bits(frame, arg) & mask_for_size(to.size)
+    case .Zext:
+        // Registers are already stored masked to their source width.
+        return eval_int_bits(frame, arg) & mask_for_size(to.size)
+    case .Sext:
+        return from_signed(eval_int_signed(frame, arg), to.size)
+    case .F_Trunc:
+        return u64(transmute(u32)f32(eval_float_as_f64(frame, arg)))
+    case .F_Ext:
+        if c, is_const := arg.(ir.Const_Float); is_const {
+            return transmute(u64)f64(f32(c.value))
+        }
+        return transmute(u64)eval_float_as_f64(frame, arg)
+    case .S_To_F:
+        sa := eval_int_signed(frame, arg)
+        if to.size == 4 {
+            return u64(transmute(u32)f32(sa))
+        }
+        return transmute(u64)f64(sa)
+    case .U_To_F:
+        ua := eval_int_bits(frame, arg)
+        if to.size == 4 {
+            return u64(transmute(u32)f32(ua))
+        }
+        return transmute(u64)f64(ua)
+    case .F_To_S:
+        f := eval_float_as_f64(frame, arg)
+        return from_signed(i64(f), to.size)
+    case .F_To_U:
+        f := eval_float_as_f64(frame, arg)
+        return u64(f) & mask_for_size(to.size)
+    case .Ptr_To_Int:
+        return u64(eval_addr(interp, frame, arg)) & mask_for_size(to.size)
+    case .Int_To_Ptr:
+        return eval_int_bits(frame, arg)
+    case .Ptr_Cast:
+        return u64(eval_addr(interp, frame, arg))
+    }
+    unreachable()
+}
+
+@(private = "file")
+exec_extract :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) {
+    dst := &frame.regs[instr.dst]
+    t   := instr.type
+
+    #partial switch x in instr.args[0] {
+    case ir.String_Ref:
+        if instr.index == 0 {
+            dst.bits = u64(interp.string_ptrs[x])
+        } else {
+            dst.bits = u64(len(interp.m.strings[x]))
+        }
+    case ir.Zero:
+        if is_aggregate(t) {
+            if t.size > 0 {
+                mem.zero(raw_data(dst.bytes), t.size)
+            }
+        } else {
+            dst.bits = 0
+        }
+    case ir.Reg:
+        base := frame.p.reg_types[x]
+        if base.kind == .Tuple {
+            elem := &frame.regs[x].tuple[instr.index]
+            if is_aggregate(t) {
+                if t.size > 0 {
+                    mem.copy(raw_data(dst.bytes), raw_data(elem.bytes), t.size)
+                }
+            } else {
+                dst.bits = elem.bits
+            }
+        } else {
+            // String or Slice: {data, count} at offsets 0 and 8.
+            offset := instr.index == 0 ? 0 : 8
+            v: u64 = 0
+            mem.copy(&v, raw_data(frame.regs[x].bytes[offset:]), 8)
+            dst.bits = v
+        }
+    case:
+        unreachable()
+    }
+}
+
+@(private = "file")
+exec_print :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
+    t := instr.type
+    #partial switch t.kind {
+    case .String:
+        raw: Raw_Slice
+        #partial switch x in instr.args[0] {
+        case ir.String_Ref:
+            raw = {interp.string_ptrs[x], i64(len(interp.m.strings[x]))}
+        case ir.Zero:
+            raw = {}
+        case ir.Reg:
+            mem.copy(&raw, raw_data(frame.regs[x].bytes), size_of(Raw_Slice))
+        case:
+            unreachable()
+        }
+        if raw.count > 0 {
+            if raw.data == 0 {
+                return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            io.write(interp.out, ([^]byte)(raw.data)[:raw.count])
+        }
+    case .Bool:
+        v := eval_scalar(interp, frame, instr.args[0], t)
+        io.write_string(interp.out, v != 0 ? "true" : "false")
+    case .Int:
+        v := eval_scalar(interp, frame, instr.args[0], t)
+        if t.signed {
+            fmt.wprintf(interp.out, "%d", to_signed(v, t.size))
+        } else {
+            fmt.wprintf(interp.out, "%d", v & mask_for_size(t.size))
+        }
+    case .Float:
+        v := eval_scalar(interp, frame, instr.args[0], t)
+        if t.size == 4 {
+            fmt.wprintf(interp.out, "%g", transmute(f32)u32(v))
+        } else {
+            fmt.wprintf(interp.out, "%g", transmute(f64)v)
+        }
+    case .Enum:
+        backing := t.elem
+        v       := eval_scalar(interp, frame, instr.args[0], t)
+        ival    := backing.signed ? i128(to_signed(v, backing.size)) : i128(v & mask_for_size(backing.size))
+        found   := false
+        for member in t.members {
+            if member.value == ival {
+                io.write_string(interp.out, member.name)
+                found = true
+                break
+            }
+        }
+        if !found {
+            fmt.wprintf(interp.out, "%v", ival)
+        }
+    case .Pointer:
+        v := eval_scalar(interp, frame, instr.args[0], t)
+        if v == 0 {
+            io.write_string(interp.out, "null")
+        } else {
+            fmt.wprintf(interp.out, "0x%x", v)
+        }
+    case:
+        unreachable()
+    }
+    return true
+}
+
+@(private = "file")
+write_reg :: proc(interp: ^Interp, src_frame: ^Frame, dst: ^Reg_Value, val: ir.Value, t: ^types.Type) {
+    if is_aggregate(t) {
+        if t.size == 0 {
+            return
+        }
+        store_aggregate(interp, src_frame, uintptr(raw_data(dst.bytes)), val, t)
+    } else {
+        dst.bits = eval_scalar(interp, src_frame, val, t)
+    }
+}
+
+@(private = "file")
+store_aggregate :: proc(interp: ^Interp, frame: ^Frame, addr: uintptr, val: ir.Value, t: ^types.Type) {
+    #partial switch x in val {
+    case ir.Zero:
+        mem.zero(rawptr(addr), t.size)
+    case ir.String_Ref:
+        raw := Raw_Slice{interp.string_ptrs[x], i64(len(interp.m.strings[x]))}
+        mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
+    case ir.Reg:
+        mem.copy(rawptr(addr), raw_data(frame.regs[x].bytes), t.size)
+    case:
+        unreachable()
+    }
+}
+
+@(private = "file")
+eval_scalar :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value, t: ^types.Type) -> u64 {
+    switch x in val {
+    case ir.Reg:
+        return frame.regs[x].bits
+    case ir.Const_Int:
+        if t.kind == .Bool {
+            return x.value != 0 ? 1 : 0
+        }
+        if t.kind == .Pointer || t.kind == .Proc {
+            return 0
+        }
+        return u64(x.value) & mask_for_size(int_base(t).size)
+    case ir.Const_Float:
+        if t.size == 4 {
+            return u64(transmute(u32)f32(x.value))
+        }
+        return transmute(u64)x.value
+    case ir.Zero:
+        return 0
+    case ir.Slot:
+        return u64(frame.slots[x])
+    case ir.Global:
+        return u64(interp.globals[x])
+    case ir.Proc_Ref:
+        return u64(x) + 1
+    case ir.String_Ref:
+        unreachable()
+    }
+    return 0
+}
+
+@(private = "file")
+eval_addr :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> uintptr {
+    #partial switch x in val {
+    case ir.Slot:
+        return frame.slots[x]
+    case ir.Global:
+        return interp.globals[x]
+    case ir.Reg:
+        return uintptr(frame.regs[x].bits)
+    case ir.Const_Int, ir.Zero:
+        return 0
+    }
+    unreachable()
+}
+
+@(private = "file")
+eval_proc_bits :: proc(frame: ^Frame, val: ir.Value) -> u64 {
+    #partial switch x in val {
+    case ir.Proc_Ref:
+        return u64(x) + 1
+    case ir.Reg:
+        return frame.regs[x].bits
+    case ir.Const_Int, ir.Zero:
+        return 0
+    }
+    unreachable()
+}
+
+@(private = "file")
+eval_int_bits :: proc(frame: ^Frame, val: ir.Value) -> u64 {
+    #partial switch x in val {
+    case ir.Reg:
+        return frame.regs[x].bits
+    case ir.Const_Int:
+        return u64(x.value)
+    case ir.Zero:
+        return 0
+    }
+    unreachable()
+}
+
+@(private = "file")
+eval_int_signed :: proc(frame: ^Frame, val: ir.Value) -> i64 {
+    #partial switch x in val {
+    case ir.Reg:
+        return to_signed(frame.regs[x].bits, int_base(frame.p.reg_types[x]).size)
+    case ir.Const_Int:
+        return i64(x.value)
+    case ir.Zero:
+        return 0
+    }
+    unreachable()
+}
+
+@(private = "file")
+eval_float_as_f64 :: proc(frame: ^Frame, val: ir.Value) -> f64 {
+    #partial switch x in val {
+    case ir.Reg:
+        ft := frame.p.reg_types[x]
+        if ft.size == 4 {
+            return f64(transmute(f32)u32(frame.regs[x].bits))
+        }
+        return transmute(f64)frame.regs[x].bits
+    case ir.Const_Float:
+        return x.value
+    case ir.Zero:
+        return 0
+    }
+    unreachable()
+}
+
+// Pointee type of a Field_Addr base address (Struct, String or Slice).
+@(private = "file")
+address_pointee :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> ^types.Type {
+    #partial switch x in val {
+    case ir.Slot:
+        return frame.p.slots[x].type
+    case ir.Global:
+        return interp.m.globals[x].type
+    case ir.Reg:
+        t := frame.p.reg_types[x]
+        return t.kind == .Pointer ? t.elem : t
+    }
+    unreachable()
+}
+
+@(private = "file")
+field_offset :: proc(base: ^types.Type, index: int) -> int {
+    if base.kind == .Struct {
+        return base.fields[index].offset
+    }
+    // String and Slice: data at 0, count at 8.
+    return index == 0 ? 0 : 8
+}
+
+@(private = "file")
+runtime_error :: proc(interp: ^Interp, span: source.Span, format: string, args: ..any) -> bool {
+    diag.error(interp.diags, interp.m.file, span, format, ..args)
+    return false
+}
+
+@(private = "file")
+int_base :: proc(t: ^types.Type) -> ^types.Type {
+    return t.kind == .Enum ? t.elem : t
+}
+
+@(private = "file")
+is_aggregate :: proc(t: ^types.Type) -> bool {
+    #partial switch t.kind {
+    case .Struct, .Array, .String, .Slice:
+        return true
+    }
+    return false
+}
+
+@(private = "file")
+mask_for_size :: proc(size: int) -> u64 {
+    switch size {
+    case 1:
+        return 0xFF
+    case 2:
+        return 0xFFFF
+    case 4:
+        return 0xFFFF_FFFF
+    case 8:
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    unreachable()
+}
+
+@(private = "file")
+to_signed :: proc(v: u64, size: int) -> i64 {
+    switch size {
+    case 1:
+        return i64(i8(u8(v)))
+    case 2:
+        return i64(i16(u16(v)))
+    case 4:
+        return i64(i32(u32(v)))
+    case 8:
+        return i64(v)
+    }
+    unreachable()
+}
+
+@(private = "file")
+from_signed :: proc(v: i64, size: int) -> u64 {
+    return u64(v) & mask_for_size(size)
+}
+
+@(private = "file")
+min_signed :: proc(size: int) -> i64 {
+    switch size {
+    case 1:
+        return i64(min(i8))
+    case 2:
+        return i64(min(i16))
+    case 4:
+        return i64(min(i32))
+    case 8:
+        return min(i64)
+    }
+    unreachable()
+}
