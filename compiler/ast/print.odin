@@ -186,17 +186,6 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
             write(p, c, depth + 1)
         }
         str(p, ")")
-    case ^Lambda:
-        str(p, "(=> (")
-        for param, i in v.params {
-            if i > 0 {
-                str(p, " ")
-            }
-            str(p, param.name)
-        }
-        str(p, ")")
-        item(p, v.body, depth)
-        str(p, ")")
     case ^Proc_Lit:
         str(p, "(proc")
         write_proc_type(p, v.type, depth)
@@ -316,11 +305,6 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         str(p, "(case")
         group(p, v.values, depth)
         stmts(p, v.body, depth)
-        str(p, ")")
-    case ^While:
-        str(p, "(while")
-        item(p, v.cond, depth)
-        item(p, v.body, depth)
         str(p, ")")
     case ^For:
         str(p, "(for")

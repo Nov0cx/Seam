@@ -26,8 +26,9 @@ Token_Kind :: enum u8 {
     Colon_Eq,
     Dot,
     Dot_Dot,
-    Arrow,     // ->
-    Fat_Arrow, // =>
+    Dot_Dot_Lt, // ..<
+    Dot_Dot_Eq, // ..=
+    Arrow,      // ->
     Dollar,
     Backtick,
 
@@ -70,7 +71,6 @@ Token_Kind :: enum u8 {
     Then,
     Ifx,
     For,
-    While,
     Return,
     Defer,
     Case,
@@ -107,8 +107,6 @@ keyword_kind :: proc(text: string) -> (Token_Kind, bool) {
         return .Ifx, true
     case "for":
         return .For, true
-    case "while":
-        return .While, true
     case "return":
         return .Return, true
     case "defer":
@@ -168,8 +166,9 @@ token_kind_string := [Token_Kind]string{
     .Colon_Eq      = ":=",
     .Dot           = ".",
     .Dot_Dot       = "..",
+    .Dot_Dot_Lt    = "..<",
+    .Dot_Dot_Eq    = "..=",
     .Arrow         = "->",
-    .Fat_Arrow     = "=>",
     .Dollar        = "$",
     .Backtick      = "`",
     .Eq            = "=",
@@ -208,7 +207,6 @@ token_kind_string := [Token_Kind]string{
     .Then          = "then",
     .Ifx           = "ifx",
     .For           = "for",
-    .While         = "while",
     .Return        = "return",
     .Defer         = "defer",
     .Case          = "case",

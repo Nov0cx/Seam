@@ -46,8 +46,9 @@ numbers :: proc(t: ^testing.T) {
     expect_kinds(t, "1_000_000 0xEDB8_8320 0b1010 0o17", .Int, .Int, .Int, .Int)
     expect_kinds(t, "0.5 9.81 1e-3 2E+8", .Float, .Float, .Float, .Float)
     // A range is not a float.
-    expect_kinds(t, "0..n", .Int, .Dot_Dot, .Ident)
-    expect_kinds(t, "0..255", .Int, .Dot_Dot, .Int)
+    expect_kinds(t, "0..<n", .Int, .Dot_Dot_Lt, .Ident)
+    expect_kinds(t, "0..=255", .Int, .Dot_Dot_Eq, .Int)
+    expect_kinds(t, "f(..args) [..] T", .Ident, .Open_Paren, .Dot_Dot, .Ident, .Close_Paren, .Open_Bracket, .Dot_Dot, .Close_Bracket, .Ident)
     expect_kinds(t, "x.0", .Ident, .Dot, .Int)
     expect_error_at(t, "a := 12abc;", 5)
     expect_error_at(t, "0x;", 0)
@@ -61,14 +62,14 @@ operators :: proc(t: ^testing.T) {
     expect_kinds(t, "a := b", .Ident, .Colon_Eq, .Ident)
     expect_kinds(t, "x <<= 1 >>= <= <<", .Ident, .Shl_Eq, .Int, .Shr_Eq, .Lt_Eq, .Shl)
     expect_kinds(t, "p.* = .{}", .Ident, .Dot, .Star, .Eq, .Dot, .Open_Brace, .Close_Brace)
-    expect_kinds(t, "a => -> ..", .Ident, .Fat_Arrow, .Arrow, .Dot_Dot)
+    expect_kinds(t, "a -> ..", .Ident, .Arrow, .Dot_Dot)
     expect_kinds(t, "`ok $T", .Backtick, .Ident, .Dollar, .Ident)
     expect_error_at(t, "a ? b", 2)
 }
 
 @(test)
 identifiers_and_keywords :: proc(t: ^testing.T) {
-    expect_kinds(t, "if ifx enum_flags proc push_context", .If, .Ifx, .Enum_Flags, .Ident, .Push_Context)
+    expect_kinds(t, "if ifx enum_flags proc while push_context", .If, .Ifx, .Enum_Flags, .Ident, .Ident, .Push_Context)
     expect_kinds(t, "größe_1 :: 2;", .Ident, .Colon_Colon, .Int, .Semicolon)
     defer free_all(context.temp_allocator)
     r := lex("#import @creates(x)")

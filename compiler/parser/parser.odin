@@ -14,7 +14,7 @@ MAX_ERRORS :: 20
 // Flags that depend on where an expression is. Parens, brackets and blocks reset them.
 @(private)
 Expr_Ctx :: struct {
-    no_trailing:  bool, // in an if/while/for header "x {" starts the body, not a trailing block
+    no_trailing:  bool, // in an if/for header "x {" starts the body, not a trailing block
     allow_switch: bool, // "x == {" starts a switch
     no_compound:  bool, // in "[N] T.{}" the literal belongs to the array type
     in_list:      bool, // in a list a "," never continues the results of a proc type
@@ -265,13 +265,6 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Node {
     case .If:
         next(p)
         return parse_if(p, lo, false)
-    case .While:
-        next(p)
-        cond := parse_header(p)
-        body := parse_body(p)
-        n    := new_node(p, ast.While, lo)
-        n.cond, n.body = cond, body
-        return n
     case .For:
         return parse_for(p)
     case .Return:
@@ -441,7 +434,7 @@ parse_block :: proc(p: ^Parser) -> ^ast.Block {
     return n
 }
 
-// Body of if, while and for: a block, "then stmt" or one statement.
+// Body of if and for: a block, "then stmt" or one statement.
 @(private)
 parse_body :: proc(p: ^Parser) -> ^ast.Node {
     if at(p, .Open_Brace) {
@@ -451,7 +444,7 @@ parse_body :: proc(p: ^Parser) -> ^ast.Node {
     return parse_stmt(p)
 }
 
-// Condition of if, while, for and push_context.
+// Condition of if, for and push_context.
 @(private)
 parse_header :: proc(p: ^Parser, allow_switch := false) -> ^ast.Node {
     saved := p.ctx
@@ -574,7 +567,7 @@ parse_expr :: proc(p: ^Parser) -> ^ast.Node {
 @(private)
 binary_precedence :: proc(kind: lexer.Token_Kind) -> int {
     #partial switch kind {
-    case .Dot_Dot:
+    case .Dot_Dot_Lt, .Dot_Dot_Eq, .Dot_Dot:
         return 1
     case .Pipe_Pipe:
         return 2
@@ -598,14 +591,17 @@ parse_binary :: proc(p: ^Parser, min_prec: int) -> ^ast.Node {
         if prec == 0 || prec < min_prec {
             return left
         }
-        op := p.tok.kind
+        op := p.tok
+        if op.kind == .Dot_Dot {
+            error(p, op, "a range needs '..<' (end excluded) or '..=' (end included)")
+        }
         next(p)
-        if op == .Eq_Eq && p.ctx.allow_switch && at(p, .Open_Brace) {
+        if op.kind == .Eq_Eq && p.ctx.allow_switch && at(p, .Open_Brace) {
             return parse_switch(p, left)
         }
         right := parse_binary(p, prec + 1)
         n     := new_node(p, ast.Binary, left.span.lo)
-        n.op, n.left, n.right = op, left, right
+        n.op, n.left, n.right = op.kind, left, right
         left = n
     }
 }
@@ -831,7 +827,7 @@ parse_args :: proc(p: ^Parser, open, close: lexer.Token_Kind) -> []^ast.Node {
     return list[:]
 }
 
-// x, name = x, ..x, a => x. In #insert(break = break) the name and the value
+// x, name = x, ..x. In #insert(break = break) the name and the value
 // can be "break" or "continue".
 @(private)
 parse_arg :: proc(p: ^Parser) -> ^ast.Node {
@@ -855,16 +851,6 @@ parse_arg :: proc(p: ^Parser) -> ^ast.Node {
             n     := new_node(p, ast.Field_Value, lo)
             n.name, n.value = name, value
             return n
-        case .Fat_Arrow:
-            if at(p, .Ident) {
-                params := make([]^ast.Ident, 1, p.allocator)
-                params[0] = ident(p)
-                next(p)
-                body := parse_expr(p)
-                n    := new_node(p, ast.Lambda, lo)
-                n.params, n.body = params, body
-                return n
-            }
         }
     }
     return parse_arg_value(p)

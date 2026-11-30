@@ -30,7 +30,6 @@ Any_Node :: union {
     ^Cast,
     ^Ifx,
     ^Switch,
-    ^Lambda,
     ^Proc_Lit,
     ^Proc_Type,
     ^Struct_Type,
@@ -47,7 +46,6 @@ Any_Node :: union {
     ^Assign,
     ^If,
     ^Case_Clause,
-    ^While,
     ^For,
     ^Return,
     ^Defer,
@@ -178,13 +176,6 @@ Switch :: struct {
     cases:      []^Case_Clause,
 }
 
-// a => expr
-Lambda :: struct {
-    using node: Node,
-    params:     []^Ident,
-    body:       ^Node,
-}
-
 Proc_Lit :: struct {
     using node: Node,
     type:       ^Proc_Type,
@@ -289,12 +280,6 @@ Case_Clause :: struct {
     using node: Node,
     values:     []^Node,
     body:       []^Node,
-}
-
-While :: struct {
-    using node: Node,
-    cond:       ^Node,
-    body:       ^Node,
 }
 
 For :: struct {

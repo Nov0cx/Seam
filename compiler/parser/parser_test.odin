@@ -50,7 +50,8 @@ precedence :: proc(t: ^testing.T) {
     expect_tree(t, "x := -p.y;", "(:= (x) _ (- (. p y)))")
     expect_tree(t, "x := a & b == c;", "(:= (x) _ (== (& a b) c))")
     expect_tree(t, "x := cast(*u8) p + n;", "(:= (x) _ (+ (cast (* u8) p) n))")
-    expect_tree(t, "for 0..n - 1 {}", "(for (.. 0 (- n 1)) (block))")
+    expect_tree(t, "for 0..<n - 1 {}", "(for (..< 0 (- n 1)) (block))")
+    expect_tree(t, "for i: 1..=n {}", "(for (i) (..= 1 n) (block))")
     expect_tree(t, "c = ifx a then b + 1 else c;", "(= (c) ((ifx a (+ b 1) c)))")
 }
 
@@ -75,7 +76,7 @@ trailing_blocks :: proc(t: ^testing.T) {
     expect_tree(t, "with_allocator(temp) { a(); }", "(call with_allocator temp (block\n    (call a)))")
     // In a header, "x {" is the body.
     expect_tree(t, "if x { a(); }", "(if x (block\n    (call a)))")
-    expect_tree(t, "while f(x) { a(); }", "(while (call f x) (block\n    (call a)))")
+    expect_tree(t, "for running { a(); }", "(for running (block\n    (call a)))")
     expect_tree(t, "for items { a(); }", "(for items (block\n    (call a)))")
     expect_tree(t, "f :: () -> Buffer { return b; }", "(:: (f) _ (proc () -> ((_ Buffer)) (block\n    (return b))))")
 }
@@ -113,6 +114,7 @@ errors :: proc(t: ^testing.T) {
     expect_error_lines(t, "main :: () {\n    x := 1 +;\n    y := (2;\n    z := 3\n}\nok :: 1;\nbad :: ;", 2, 3, 5, 7)
     expect_error_lines(t, "x := #nope 1;", 1)
     expect_error_lines(t, "case 1;", 1)
+    expect_error_lines(t, "for i: 0..n {}", 1)
     expect_error_lines(t, "f :: () {", 1)
 }
 

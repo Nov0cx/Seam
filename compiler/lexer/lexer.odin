@@ -198,7 +198,16 @@ scan_operator :: proc(l: ^Lexer) -> Token_Kind {
             kind = .Colon_Eq
         }
     case '.':
-        if n == '.' do kind = .Dot_Dot
+        if n == '.' {
+            switch n2 {
+            case '<':
+                kind, width = .Dot_Dot_Lt, 3
+            case '=':
+                kind, width = .Dot_Dot_Eq, 3
+            case:
+                kind = .Dot_Dot
+            }
+        }
     case '-':
         switch n {
         case '>':
@@ -207,12 +216,7 @@ scan_operator :: proc(l: ^Lexer) -> Token_Kind {
             kind = .Minus_Eq
         }
     case '=':
-        switch n {
-        case '=':
-            kind = .Eq_Eq
-        case '>':
-            kind = .Fat_Arrow
-        }
+        if n == '=' do kind = .Eq_Eq
     case '!':
         if n == '=' do kind = .Not_Eq
     case '<':
