@@ -225,8 +225,7 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 **Formatting.** `print`, `tprint` and the other procedures with a format parameter (`log`, `assert`, ...) take a format string and values. Each `%s` in the format is replaced by the next value, written in the default format of its type. `%%` writes one `%`. When the format is a constant, the compiler checks that the number of `%s` is the number of values.
 
 ```
-print("%s of %s files, 100%%
-", done, total);
+print("%s of %s files, 100%%\n", done, total);
 ```
 
 ## Interface files
