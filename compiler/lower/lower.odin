@@ -1,6 +1,7 @@
 // Lowering: a checked file to Seam IR.
 package lower
 
+import "base:runtime"
 import "core:fmt"
 
 import "seam:compiler/ast"
@@ -34,6 +35,7 @@ Lowerer :: struct {
 
 // Lowers a file without errors. The module lives in allocator.
 lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allocator := context.allocator) -> ^ir.Module {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
     context.allocator = allocator
     m := new(ir.Module)
     m.file = file
