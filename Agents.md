@@ -57,7 +57,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 ## License
 
 - Compiler source (Odin) and compiler tools: Apache License 2.0 (`LICENSE`).
-- Everything else (runtime, standard modules, examples, `seam-sketch/`, docs): MIT (`LICENSE-MIT`).
+- Everything else (runtime, standard modules, examples, `seam-sketch/`, docs): zlib (`LICENSE-ZLIB`).
 - Put new files in the correct category. Do not copy code from one category into the other without the user.
 
 ## Tests
