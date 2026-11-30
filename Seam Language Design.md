@@ -119,9 +119,36 @@ main :: () {
 | 5 | `==` `!=` `<` `<=` `>` `>=` |
 | 6 | `&&` |
 | 7 | `\|\|` |
-| 8 (lowest) | `..` (range) |
+| 8 (lowest) | `..<` `..=` (range) |
 
 `ifx` and `#if ... then ... else` take everything to their right, so they have the lowest precedence.
+
+**Loops.** `for` is the only loop keyword. There is no `while`.
+
+| Form | Meaning |
+| --- | --- |
+| `for i: 0..<n { }` | `i` from 0 to n - 1. `..<` excludes the end |
+| `for i: 1..=n { }` | `i` from 1 to n. `..=` includes the end |
+| `for 0..<n { }` | The same with the counter named `it` |
+| `for items { }` | Each element as `it`, its index as `it_index` |
+| `for x, i: items { }` | Named element and index |
+| `for * items { }` | `it` is a pointer to the element |
+| `for < items { }` | Reverse order |
+| `for <=COND items { }` | Reverse order when the constant `COND` is true. For `for_expansion` macros that forward their flags |
+| `for cond { }` | `cond` is a `bool`: loop while it is true. Other types are not tested for zero: write `for p != null { }` |
+
+A range always includes its start. It must use `..<` or `..=`; `a..b` is an error. A lone `..` only spreads arguments (`f(..args)`), marks variadic parameters (`args: ..Any`) and dynamic arrays (`[..] T`).
+
+**Other forms**
+
+| Form | Meaning |
+| --- | --- |
+| `ifx c then a else b` | `a` if `c` is true, else `b` |
+| `ifx a else b` | `a` if `a` is not zero, null or empty, else `b` |
+| `#type,distinct T` | A new type with the layout of `T`. No implicit conversion to or from `T` |
+| `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro |
+
+**Procedures are definitions.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure. There is no short lambda syntax. Until closures are decided (see "Open"), a procedure literal cannot use the local variables of the procedure around it.
 
 **Files**
 
@@ -477,7 +504,7 @@ release  :: (base: *void, size: u64);
 **Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `temp` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame.
 
 ```
-while running {
+for running {
     label := tprint("fps: %", fps);           // temp
     path  := temp_c_string(file_name);        // temp
     draw_frame();
@@ -595,7 +622,7 @@ read_or_return :: (path: string) #expand {
 
 ```
 for_expansion :: (set: *Sparse_Set($T), body: Code, flags: For_Flags) #expand {
-    for i: 0..set.dense.count - 1 {
+    for i: 0..<set.dense.count {
         `it       := *set.dense[i];
         `it_index := set.entities[i];
         #insert(remove = { remove_at(set, i); }) body;
@@ -610,7 +637,7 @@ with_allocator(arena_allocator(arena)) {
     names := NewArray(64, string);    // allocated in the arena
 }
 
-unroll { for i: 0..3  r += a[i] * b[i]; }
+unroll { for i: 0..<4  r += a[i] * b[i]; }
 
 checked_math {
     for items  sum += it.price * it.count;
@@ -766,6 +793,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 | --- | --- |
 | Name | Seam (working name); `.sm` / `.smi` |
 | Operator precedence | Odin levels; table in "Syntax and module system" |
+| Loops | `for` only, no `while`; `for cond` needs a `bool` |
+| Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |
+| Anonymous procedures | Procedure literals only; no lambda syntax |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
@@ -795,4 +825,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 - [ ] Impl initialization: are `#init` / `#deinit` hooks needed for impl-global state under static binding?
 - [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI), B (checked lifecycle notes) and C (guarded optional calls).
 - [ ] Language name and file extensions: final choice.
+- [ ] Closures. Options:
+  - A. None. A procedure literal captures nothing. Callbacks take an explicit data parameter (`data: *void` or a polymorphic `$T`), as `Allocator` does. Macros cover the inline cases.
+  - B. Non-escaping closures. A procedure literal can use the locals of the procedure around it by reference, but only when it is passed to a parameter marked as scoped. The compiler checks that the value is not stored or returned. It is passed as procedure + frame pointer, with no allocation.
+  - C. Explicit captures with explicit storage. `[x, *y] (a: s32) -> s32 { ... }` makes a `Closure` value (procedure + data). Captured values are copied into memory from an allocator the caller names, so a closure can escape and its cost is visible.
+  - D. B and C together: B for callbacks during a call, C for stored callbacks.
 - [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.
