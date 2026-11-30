@@ -84,6 +84,17 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - `#run` never depends on a backend: it runs in the interpreter, so compile-time code behaves the same whichever backend builds the program.
 - LLVM's tools stay as test oracles: the encoder's bytes are checked against llvm-mc --show-encoding, and objects are checked with llvm-objdump and llvm-readobj. The backend can also print its output as assembly text for reading and diffing against the LLVM path.
 
+### Seam IR
+
+- A module holds procedures, globals and string constants.
+- A procedure holds stack slots and basic blocks. Each local variable and parameter has a stack slot. Code reads and writes it with `load` and `store`.
+- An instruction writes at most one typed virtual register. Each register is written by one instruction only. There are no phi nodes: a value that crosses a block goes through a stack slot.
+- The last instruction of a block is a terminator: `br`, `br_if`, `ret` or `unreachable`.
+- Each instruction has a source location for line info.
+- Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
+
+The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it.
+
 ## Syntax and module system
 
 Syntax and modules follow Jai. Declarations use `::` for constants and `:=` for variables; directives start with `#`.
@@ -179,6 +190,32 @@ modules/Gfx/
         vulkan.sm    impl "vulkan", #loads the rest of the folder
         vk_memory.sm
 ```
+
+## Core types
+
+| Type | Meaning |
+| --- | --- |
+| `s8` `s16` `s32` `s64` | Signed integers |
+| `u8` `u16` `u32` `u64` | Unsigned integers |
+| `int` | The same type as `s64` |
+| `f32` `f64` | Floating point |
+| `float` | The same type as `f32` |
+| `bool` | `true` or `false`, 1 byte |
+| `string` | `struct { data: *u8; count: s64; }`. Not zero terminated |
+| `void` | No value |
+| `*T` | Pointer to `T`. `null` is the zero value |
+| `[N] T` | Fixed array of `N` elements, stored inline |
+| `[] T` | Slice: `struct { data: *T; count: s64; }` |
+
+**Constants.** A literal is an untyped constant: untyped int, float, bool or string. An untyped constant converts implicitly to every type that holds its value. The compiler checks the range: `x: u8 = 300;` is an error. An untyped float converts to an int type only when it has no fraction part. A constant expression of untyped operands stays untyped. When nothing gives a type, an untyped constant gets its default type: `int`, `float`, `bool` or `string`.
+
+**Implicit conversions.** Only these conversions are implicit:
+
+- A smaller integer to a larger integer of the same sign: `u8` to `u32`, `s16` to `s64`.
+- `f32` to `f64`.
+- `null` to every pointer type.
+
+All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that the context expects. Between signed and unsigned types, or to a smaller type, there is no implicit conversion.
 
 ## Interface files
 
@@ -829,6 +866,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
+| Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
+| Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
 
 **Open**
