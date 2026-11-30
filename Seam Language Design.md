@@ -875,6 +875,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes, with `#plugin_size(N)` |
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
+| LLVM version | Pinned to LLVM 23 (major version 23) |
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |

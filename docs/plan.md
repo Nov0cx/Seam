@@ -19,7 +19,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | `#run` | Runs only in the IR interpreter, never in a backend |
 | Backends | LLVM `.ll` text (bootstrap and release); x86-64 written only in the Seam compiler |
-| LLVM | One pinned version; no LLVM libraries linked; LLVM tools are test oracles |
+| LLVM | Pinned to LLVM 23 (major version 23); no LLVM libraries linked; LLVM tools are test oracles |
 | Format strings | `%s` for each value; `%%` for a percent sign |
 
 **Pipeline**
@@ -130,7 +130,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 
 ### Stage A open issues
 
-- [ ] LLVM version: pick the version to pin (the installed clang is the candidate) and record it in "Decided".
+- [x] LLVM version: pick the version to pin (the installed clang is the candidate) and record it in "Decided".
 - [ ] `a.count` on an array is a constant, so in `mk().b.count` the call `mk()` is never evaluated. Decide if the expression must still run.
 - [ ] Bounds checks for array, slice and string index are not emitted. Decide the rule (always, debug only, `#no_bounds_check`) before stage B code depends on it.
 - [ ] Shift by a count at or above the bit width has no defined result in the IR. Decide: mask the count, or a runtime error in debug builds.

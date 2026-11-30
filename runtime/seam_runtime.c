@@ -1,0 +1,66 @@
+// Seam runtime for stage A (zlib license, see LICENSE-ZLIB).
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    uint64_t    value;
+    const char *name;
+    int64_t     name_len;
+} Seam_Enum_Member;
+
+void __seam_print_str(const char *data, int64_t count) {
+    if (count > 0 && data != NULL) {
+        fwrite(data, 1, (size_t)count, stdout);
+    }
+}
+
+void __seam_print_bool(uint8_t value) {
+    fputs(value ? "true" : "false", stdout);
+}
+
+void __seam_print_s64(int64_t value) {
+    printf("%" PRId64, value);
+}
+
+void __seam_print_u64(uint64_t value) {
+    printf("%" PRIu64, value);
+}
+
+void __seam_print_f32(float value) {
+    printf("%g", (double)value);
+}
+
+void __seam_print_f64(double value) {
+    printf("%g", value);
+}
+
+void __seam_print_ptr(const void *value) {
+    if (value == NULL) {
+        fputs("null", stdout);
+    } else {
+        printf("0x%" PRIxPTR, (uintptr_t)value);
+    }
+}
+
+void __seam_print_enum_s64(int64_t value, const Seam_Enum_Member *members, int64_t count) {
+    uint64_t bits = (uint64_t)value;
+    for (int64_t i = 0; i < count; i++) {
+        if (members[i].value == bits) {
+            __seam_print_str(members[i].name, members[i].name_len);
+            return;
+        }
+    }
+    __seam_print_s64(value);
+}
+
+void __seam_print_enum_u64(uint64_t value, const Seam_Enum_Member *members, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        if (members[i].value == value) {
+            __seam_print_str(members[i].name, members[i].name_len);
+            return;
+        }
+    }
+    __seam_print_u64(value);
+}
