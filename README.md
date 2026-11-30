@@ -20,9 +20,10 @@ build/seam.exe check <file|dir>     parse files and report errors
 build/seam.exe typecheck <file>     parse and type check one file
 build/seam.exe ir <file>            print the Seam IR of one file
 build/seam.exe run <file>           run the main procedure in the interpreter
+build/seam.exe build <file> -o <exe>  compile one file through LLVM 23 (clang)
 ```
 
-The compiler has a lexer, parser, type checker, IR lowering and IR interpreter for a core subset of one file. It does not generate native binaries yet.
+The compiler has a lexer, parser, type checker, IR lowering, IR interpreter and LLVM backend for a core subset of one file.
 
 ## Test
 
@@ -34,6 +35,7 @@ odin test compiler/check -collection:seam=.
 odin test compiler/ir -collection:seam=.
 odin test compiler/lower -collection:seam=.
 odin test compiler/interp -collection:seam=.
+odin test compiler/llvm -collection:seam=.
 build/seam.exe check seam-sketch
 ```
 

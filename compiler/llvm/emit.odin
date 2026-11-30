@@ -1,0 +1,1246 @@
+// LLVM IR text emitter for Seam IR (pinned to LLVM 23).
+package llvm
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+
+import "seam:compiler/diag"
+import "seam:compiler/ir"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+PINNED_LLVM_MAJOR :: 23
+
+Debug_Format :: enum u8 {
+    Default, // CodeView on Windows, DWARF elsewhere
+    CodeView,
+    DWARF,
+}
+
+Emit_Options :: struct {
+    emit_entry_point: bool, // generate C main() calling Seam main()
+    emit_debug:       bool, // emit DICompileUnit, DIFile, DISubprogram, DILocation
+    release:          bool, // sets isOptimized in DICompileUnit
+    debug_format:     Debug_Format,
+}
+
+DEFAULT_EMIT_OPTIONS :: Emit_Options{
+    emit_entry_point = true,
+    emit_debug       = true,
+}
+
+@(private = "file")
+Struct_Entry :: struct {
+    type:          ^types.Type,
+    name:          string,
+    field_indices: []int, // Seam field index -> LLVM packed struct element index
+}
+
+@(private = "file")
+Enum_Entry :: struct {
+    type: ^types.Type,
+    id:   int,
+}
+
+@(private = "file")
+Loc_Key :: struct {
+    sp_id: int,
+    line:  int,
+    col:   int,
+}
+
+@(private = "file")
+Loc_Entry :: struct {
+    id:    int,
+    sp_id: int,
+    line:  int,
+    col:   int,
+}
+
+@(private = "file")
+Emitter :: struct {
+    m:             ^ir.Module,
+    opts:          Emit_Options,
+    b:             strings.Builder,
+    structs:       [dynamic]Struct_Entry,
+    struct_map:    map[^types.Type]int,
+    struct_names:  map[string]int,
+    print_enums:   [dynamic]Enum_Entry,
+    print_enum_id: map[^types.Type]int,
+    // Debug metadata state.
+    debug_enabled: bool,
+    next_md:       int,
+    cu_id:         int,
+    file_id:       int,
+    sub_type_id:   int,
+    empty_md_id:   int,
+    proc_sp_ids:   []int,
+    loc_map:       map[Loc_Key]int,
+    locs:          [dynamic]Loc_Entry,
+    // Per-procedure state.
+    p:             ^ir.Proc,
+    next_temp:     int,
+    cur_dbg_id:    int, // 0 when no !dbg attachment
+}
+
+// Emits LLVM IR text for m. Returns ok == false if entry point checks fail.
+emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMIT_OPTIONS, allocator := context.allocator) -> (ir_text: string, ok: bool) {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+
+    main_ref := ir.Proc_Ref(0)
+    if opts.emit_entry_point {
+        found := false
+        for p, i in m.procs {
+            if p.name != "main" {
+                continue
+            }
+            if len(p.type.params) != 0 || len(p.type.results) != 0 {
+                diag.error(diags, m.file, p.span, "'main' must have no parameters and no return values")
+                return "", false
+            }
+            main_ref = ir.Proc_Ref(i)
+            found = true
+            break
+        }
+        if !found {
+            diag.error(diags, m.file, {0, 0}, "no 'main' procedure found")
+            return "", false
+        }
+    }
+
+    e := Emitter{
+        m             = m,
+        opts          = opts,
+        b             = strings.builder_make(allocator),
+        structs       = make([dynamic]Struct_Entry, context.temp_allocator),
+        struct_map    = make(map[^types.Type]int, context.temp_allocator),
+        struct_names  = make(map[string]int, context.temp_allocator),
+        print_enums   = make([dynamic]Enum_Entry, context.temp_allocator),
+        print_enum_id = make(map[^types.Type]int, context.temp_allocator),
+        debug_enabled = opts.emit_debug && m.file != nil,
+        loc_map       = make(map[Loc_Key]int, context.temp_allocator),
+        locs          = make([dynamic]Loc_Entry, context.temp_allocator),
+    }
+
+    collect_module_info(&e)
+    if e.debug_enabled {
+        init_debug_ids(&e)
+    }
+
+    // Header.
+    if m.file != nil {
+        strings.write_string(&e.b, "source_filename = \"")
+        write_escaped(&e.b, m.file.path)
+        strings.write_string(&e.b, "\"\n\n")
+    }
+
+    emit_struct_types(&e)
+    emit_runtime_decls(&e)
+    emit_strings(&e)
+    emit_enum_tables(&e)
+    emit_globals(&e)
+
+    for p, i in m.procs {
+        emit_proc(&e, p, i)
+    }
+
+    if opts.emit_entry_point {
+        emit_entry_point(&e, main_ref)
+    }
+
+    if e.debug_enabled {
+        emit_debug_metadata(&e)
+    }
+
+    return strings.to_string(e.b), true
+}
+
+@(private = "file")
+collect_module_info :: proc(e: ^Emitter) {
+    m := e.m
+    for g in m.globals {
+        collect_type(e, g.type)
+    }
+    for p in m.procs {
+        collect_type(e, p.type)
+        for s in p.slots {
+            collect_type(e, s.type)
+        }
+        for rt in p.reg_types {
+            collect_type(e, rt)
+        }
+        for block in p.blocks {
+            for instr in block.instrs {
+                if instr.type != nil {
+                    collect_type(e, instr.type)
+                    if instr.op == .Print && instr.type.kind == .Enum && len(instr.type.members) > 0 {
+                        if _, exists := e.print_enum_id[instr.type]; !exists {
+                            id := len(e.print_enums)
+                            e.print_enum_id[instr.type] = id
+                            append(&e.print_enums, Enum_Entry{type = instr.type, id = id})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@(private = "file")
+collect_type :: proc(e: ^Emitter, t: ^types.Type) {
+    if t == nil {
+        return
+    }
+    #partial switch t.kind {
+    case .Pointer, .Array, .Slice:
+        collect_type(e, t.elem)
+    case .Proc:
+        for pt in t.params {
+            collect_type(e, pt)
+        }
+        for rt in t.results {
+            collect_type(e, rt)
+        }
+    case .Tuple:
+        for rt in t.results {
+            collect_type(e, rt)
+        }
+    case .Struct:
+        if _, exists := e.struct_map[t]; exists {
+            return
+        }
+        base := t.name != "" ? t.name : "anon"
+        name: string
+        if n, used := e.struct_names[base]; used {
+            e.struct_names[base] = n + 1
+            name = fmt.tprintf("%%struct.%s.%d", base, n + 1)
+        } else {
+            e.struct_names[base] = 0
+            name = fmt.tprintf("%%struct.%s", base)
+        }
+
+        // Compute LLVM packed struct field indices with explicit padding.
+        field_indices := make([]int, len(t.fields), context.temp_allocator)
+        cur_off       := 0
+        ll_idx        := 0
+        for f, i in t.fields {
+            if f.offset > cur_off {
+                ll_idx += 1
+                cur_off = f.offset
+            }
+            field_indices[i] = ll_idx
+            ll_idx += 1
+            cur_off += f.type.size
+        }
+
+        idx := len(e.structs)
+        e.struct_map[t] = idx
+        append(&e.structs, Struct_Entry{type = t, name = name, field_indices = field_indices})
+
+        for f in t.fields {
+            collect_type(e, f.type)
+        }
+    }
+}
+
+@(private = "file")
+emit_struct_types :: proc(e: ^Emitter) {
+    if len(e.structs) == 0 {
+        return
+    }
+    for entry in e.structs {
+        s := entry.type
+        fmt.sbprintf(&e.b, "%s = type <{{", entry.name)
+        cur_off := 0
+        first   := true
+        for f in s.fields {
+            if f.offset > cur_off {
+                if !first {
+                    strings.write_string(&e.b, ", ")
+                } else {
+                    strings.write_byte(&e.b, ' ')
+                }
+                fmt.sbprintf(&e.b, "[%d x i8]", f.offset - cur_off)
+                first = false
+                cur_off = f.offset
+            }
+            if !first {
+                strings.write_string(&e.b, ", ")
+            } else {
+                strings.write_byte(&e.b, ' ')
+            }
+            write_type(e, f.type)
+            first = false
+            cur_off += f.type.size
+        }
+        if s.size > cur_off {
+            if !first {
+                strings.write_string(&e.b, ", ")
+            } else {
+                strings.write_byte(&e.b, ' ')
+            }
+            fmt.sbprintf(&e.b, "[%d x i8]", s.size - cur_off)
+            first = false
+        }
+        if !first {
+            strings.write_byte(&e.b, ' ')
+        }
+        strings.write_string(&e.b, "}>\n")
+    }
+    strings.write_byte(&e.b, '\n')
+}
+
+@(private = "file")
+emit_runtime_decls :: proc(e: ^Emitter) {
+    strings.write_string(&e.b, `declare void @__seam_print_str(ptr, i64)
+declare void @__seam_print_bool(i8)
+declare void @__seam_print_s64(i64)
+declare void @__seam_print_u64(i64)
+declare void @__seam_print_f32(float)
+declare void @__seam_print_f64(double)
+declare void @__seam_print_ptr(ptr)
+declare void @__seam_print_enum_s64(i64, ptr, i64)
+declare void @__seam_print_enum_u64(i64, ptr, i64)
+
+`)
+}
+
+@(private = "file")
+emit_strings :: proc(e: ^Emitter) {
+    wrote := false
+    for s, i in e.m.strings {
+        if len(s) == 0 {
+            continue
+        }
+        fmt.sbprintf(&e.b, "@.str.%d = private unnamed_addr constant [%d x i8] c\"", i, len(s))
+        write_escaped(&e.b, s)
+        strings.write_string(&e.b, "\", align 1\n")
+        wrote = true
+    }
+    if wrote {
+        strings.write_byte(&e.b, '\n')
+    }
+}
+
+@(private = "file")
+emit_enum_tables :: proc(e: ^Emitter) {
+    if len(e.print_enums) == 0 {
+        return
+    }
+    for entry in e.print_enums {
+        t       := entry.type
+        backing := t.elem
+        for member, j in t.members {
+            if len(member.name) == 0 {
+                continue
+            }
+            fmt.sbprintf(&e.b, "@.enum.%d.name.%d = private unnamed_addr constant [%d x i8] c\"", entry.id, j, len(member.name))
+            write_escaped(&e.b, member.name)
+            strings.write_string(&e.b, "\", align 1\n")
+        }
+        fmt.sbprintf(&e.b, "@.enum.%d.table = private unnamed_addr constant [%d x {{ i64, ptr, i64 }}] [", entry.id, len(t.members))
+        for member, j in t.members {
+            if j > 0 {
+                strings.write_string(&e.b, ", ")
+            }
+            val_bits := enum_member_bits(member.value, backing)
+            if len(member.name) == 0 {
+                fmt.sbprintf(&e.b, "{{ i64, ptr, i64 }} {{ i64 %d, ptr null, i64 0 }}", val_bits)
+            } else {
+                fmt.sbprintf(&e.b, "{{ i64, ptr, i64 }} {{ i64 %d, ptr @.enum.%d.name.%d, i64 %d }}", val_bits, entry.id, j, len(member.name))
+            }
+        }
+        strings.write_string(&e.b, "], align 8\n")
+    }
+    strings.write_byte(&e.b, '\n')
+}
+
+@(private = "file")
+emit_globals :: proc(e: ^Emitter) {
+    if len(e.m.globals) == 0 {
+        return
+    }
+    for g, i in e.m.globals {
+        write_global_name(&e.b, i, g.name)
+        strings.write_string(&e.b, " = internal global ")
+        if g.type.size == 0 {
+            // Allocate 1 byte so zero-size globals have distinct addresses.
+            strings.write_string(&e.b, "i8 0, align 1\n")
+            continue
+        }
+        write_type(e, g.type)
+        strings.write_byte(&e.b, ' ')
+        if g.value == nil {
+            strings.write_string(&e.b, "zeroinitializer")
+        } else {
+            write_value(e, g.value, g.type)
+        }
+        fmt.sbprintf(&e.b, ", align %d\n", max(g.type.align, 1))
+    }
+    strings.write_byte(&e.b, '\n')
+}
+
+@(private = "file")
+emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
+    e.p = p
+    e.next_temp = 0
+    e.cur_dbg_id = 0
+
+    strings.write_string(&e.b, "define internal ")
+    write_proc_return_type(e, p.type)
+    strings.write_byte(&e.b, ' ')
+    write_proc_name(&e.b, p.name)
+    strings.write_byte(&e.b, '(')
+    for pt, i in p.type.params {
+        if i > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        write_type(e, pt)
+        fmt.sbprintf(&e.b, " %%r%d", i)
+    }
+    strings.write_string(&e.b, ") uwtable")
+    if e.debug_enabled {
+        fmt.sbprintf(&e.b, " !dbg !%d", e.proc_sp_ids[proc_idx])
+    }
+    strings.write_string(&e.b, " {\n")
+
+    // Dedicated entry block holds one alloca per stack slot.
+    strings.write_string(&e.b, "entry:\n")
+    for s, i in p.slots {
+        if s.type.size == 0 {
+            // Allocate 1 byte so zero-size slots get distinct stack addresses.
+            fmt.sbprintf(&e.b, "    %%s%d = alloca i8, align 1\n", i)
+        } else {
+            fmt.sbprintf(&e.b, "    %%s%d = alloca ", i)
+            write_type(e, s.type)
+            fmt.sbprintf(&e.b, ", align %d\n", max(s.type.align, 1))
+        }
+    }
+    strings.write_string(&e.b, "    br label %b0\n")
+
+    for block, bi in p.blocks {
+        fmt.sbprintf(&e.b, "b%d:\n", bi)
+        for instr in block.instrs {
+            if e.debug_enabled {
+                e.cur_dbg_id = get_loc_id(e, e.proc_sp_ids[proc_idx], instr.span)
+            }
+            emit_instr(e, instr)
+        }
+    }
+    strings.write_string(&e.b, "}\n\n")
+}
+
+@(private = "file")
+emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
+    strings.write_string(&e.b, "define dso_local i32 @main() uwtable {\n")
+    strings.write_string(&e.b, "entry:\n")
+    strings.write_string(&e.b, "    call void ")
+    write_proc_name(&e.b, e.m.procs[main_ref].name)
+    strings.write_string(&e.b, "()\n")
+    strings.write_string(&e.b, "    ret i32 0\n")
+    strings.write_string(&e.b, "}\n")
+}
+
+@(private = "file")
+emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
+    switch instr.op {
+    case .Add, .Sub, .Mul, .Div_S, .Div_U, .Div_F, .Rem_S, .Rem_U, .And, .Or, .Xor, .Shl, .Shr_S, .Shr_U:
+        emit_binary(e, instr)
+    case .Neg:
+        base := int_base(instr.type)
+        fmt.sbprintf(&e.b, "    %%r%d = ", instr.dst)
+        if base.kind == .Float {
+            strings.write_string(&e.b, "fneg ")
+            write_type(e, instr.type)
+            strings.write_byte(&e.b, ' ')
+            write_value(e, instr.args[0], instr.type)
+        } else {
+            strings.write_string(&e.b, "sub ")
+            write_type(e, instr.type)
+            strings.write_string(&e.b, " 0, ")
+            write_value(e, instr.args[0], instr.type)
+        }
+        write_dbg_end(e)
+    case .Not:
+        fmt.sbprintf(&e.b, "    %%r%d = xor ", instr.dst)
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[0], instr.type)
+        strings.write_string(&e.b, instr.type.kind == .Bool ? ", 1" : ", -1")
+        write_dbg_end(e)
+    case .Cmp:
+        emit_cmp(e, instr)
+    case .Trunc, .Zext, .Sext, .F_Trunc, .F_Ext, .S_To_F, .U_To_F, .F_To_S, .F_To_U, .Ptr_To_Int, .Int_To_Ptr, .Ptr_Cast:
+        emit_conv(e, instr)
+    case .Load:
+        fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
+        write_type(e, instr.type)
+        strings.write_string(&e.b, ", ptr ")
+        write_addr(e, instr.args[0])
+        fmt.sbprintf(&e.b, ", align %d", max(instr.type.align, 1))
+        write_dbg_end(e)
+    case .Store:
+        strings.write_string(&e.b, "    store ")
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[1], instr.type)
+        strings.write_string(&e.b, ", ptr ")
+        write_addr(e, instr.args[0])
+        fmt.sbprintf(&e.b, ", align %d", max(instr.type.align, 1))
+        write_dbg_end(e)
+    case .Field_Addr:
+        base := address_pointee(e, instr.args[0])
+        fmt.sbprintf(&e.b, "    %%r%d = getelementptr ", instr.dst)
+        write_type(e, base)
+        strings.write_string(&e.b, ", ptr ")
+        write_addr(e, instr.args[0])
+        if base.kind == .Struct {
+            entry := e.structs[e.struct_map[base]]
+            fmt.sbprintf(&e.b, ", i32 0, i32 %d", entry.field_indices[instr.index])
+        } else {
+            fmt.sbprintf(&e.b, ", i32 0, i32 %d", instr.index)
+        }
+        write_dbg_end(e)
+    case .Index_Addr:
+        fmt.sbprintf(&e.b, "    %%r%d = getelementptr ", instr.dst)
+        write_type(e, instr.type)
+        strings.write_string(&e.b, ", ptr ")
+        write_addr(e, instr.args[0])
+        strings.write_string(&e.b, ", i64 ")
+        write_value(e, instr.args[1], types.t_s64)
+        write_dbg_end(e)
+    case .Extract:
+        base := value_type(e, instr.args[0])
+        fmt.sbprintf(&e.b, "    %%r%d = extractvalue ", instr.dst)
+        write_type(e, base)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[0], base)
+        fmt.sbprintf(&e.b, ", %d", instr.index)
+        write_dbg_end(e)
+    case .Call:
+        emit_call(e, instr)
+    case .Print:
+        emit_print(e, instr)
+    case .Br:
+        fmt.sbprintf(&e.b, "    br label %%b%d", instr.then_block)
+        write_dbg_end(e)
+    case .Br_If:
+        emit_br_if(e, instr)
+    case .Ret:
+        emit_ret(e, instr)
+    case .Unreachable:
+        strings.write_string(&e.b, "    unreachable")
+        write_dbg_end(e)
+    }
+}
+
+@(private = "file")
+emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
+    base  := int_base(instr.type)
+    float := base.kind == .Float
+    op: string
+    #partial switch instr.op {
+    case .Add:
+        op = float ? "fadd" : "add"
+    case .Sub:
+        op = float ? "fsub" : "sub"
+    case .Mul:
+        op = float ? "fmul" : "mul"
+    case .Div_S:
+        op = "sdiv"
+    case .Div_U:
+        op = "udiv"
+    case .Div_F:
+        op = "fdiv"
+    case .Rem_S:
+        op = "srem"
+    case .Rem_U:
+        op = "urem"
+    case .And:
+        op = "and"
+    case .Or:
+        op = "or"
+    case .Xor:
+        op = "xor"
+    case .Shl:
+        op = "shl"
+    case .Shr_S:
+        op = "ashr"
+    case .Shr_U:
+        op = "lshr"
+    }
+    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
+    write_type(e, instr.type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[0], instr.type)
+    strings.write_string(&e.b, ", ")
+    write_value(e, instr.args[1], instr.type)
+    write_dbg_end(e)
+}
+
+@(private = "file")
+emit_cmp :: proc(e: ^Emitter, instr: ir.Instr) {
+    base := int_base(instr.type)
+    tmp  := next_tmp(e)
+    if base.kind == .Float {
+        pred: string
+        #partial switch instr.cmp {
+        case .Eq:
+            pred = "oeq"
+        case .Ne:
+            pred = "une"
+        case .Lt_F:
+            pred = "olt"
+        case .Le_F:
+            pred = "ole"
+        case .Gt_F:
+            pred = "ogt"
+        case .Ge_F:
+            pred = "oge"
+        }
+        fmt.sbprintf(&e.b, "    %%t%d = fcmp %s ", tmp, pred)
+    } else {
+        pred: string
+        #partial switch instr.cmp {
+        case .Eq:
+            pred = "eq"
+        case .Ne:
+            pred = "ne"
+        case .Lt_S:
+            pred = "slt"
+        case .Le_S:
+            pred = "sle"
+        case .Gt_S:
+            pred = "sgt"
+        case .Ge_S:
+            pred = "sge"
+        case .Lt_U:
+            pred = "ult"
+        case .Le_U:
+            pred = "ule"
+        case .Gt_U:
+            pred = "ugt"
+        case .Ge_U:
+            pred = "uge"
+        }
+        fmt.sbprintf(&e.b, "    %%t%d = icmp %s ", tmp, pred)
+    }
+    write_type(e, instr.type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[0], instr.type)
+    strings.write_string(&e.b, ", ")
+    write_value(e, instr.args[1], instr.type)
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    %%r%d = zext i1 %%t%d to i8", instr.dst, tmp)
+    write_dbg_end(e)
+}
+
+@(private = "file")
+emit_conv :: proc(e: ^Emitter, instr: ir.Instr) {
+    arg := instr.args[0]
+    if instr.op == .Ptr_Cast {
+        fmt.sbprintf(&e.b, "    %%r%d = bitcast ptr ", instr.dst)
+        write_addr(e, arg)
+        strings.write_string(&e.b, " to ptr")
+        write_dbg_end(e)
+        return
+    }
+    if instr.op == .Ptr_To_Int {
+        fmt.sbprintf(&e.b, "    %%r%d = ptrtoint ptr ", instr.dst)
+        write_addr(e, arg)
+        strings.write_string(&e.b, " to ")
+        write_type(e, instr.type)
+        write_dbg_end(e)
+        return
+    }
+
+    // Constant integer operand to trunc/zext/sext has no source register width;
+    // fold into a width-matched identity add.
+    if _, is_ci := arg.(ir.Const_Int); is_ci && (instr.op == .Trunc || instr.op == .Zext || instr.op == .Sext) {
+        fmt.sbprintf(&e.b, "    %%r%d = add ", instr.dst)
+        write_type(e, instr.type)
+        strings.write_string(&e.b, " 0, ")
+        write_value(e, arg, instr.type)
+        write_dbg_end(e)
+        return
+    }
+
+    from := conv_source_type(e, instr)
+    op: string
+    #partial switch instr.op {
+    case .Trunc:
+        op = "trunc"
+    case .Zext:
+        op = "zext"
+    case .Sext:
+        op = "sext"
+    case .F_Trunc:
+        op = "fptrunc"
+    case .F_Ext:
+        op = "fpext"
+    case .S_To_F:
+        op = "sitofp"
+    case .U_To_F:
+        op = "uitofp"
+    case .F_To_S:
+        op = "fptosi"
+    case .F_To_U:
+        op = "fptoui"
+    case .Int_To_Ptr:
+        op = "inttoptr"
+    }
+    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
+    write_type(e, from)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, arg, from)
+    strings.write_string(&e.b, " to ")
+    write_type(e, instr.type)
+    write_dbg_end(e)
+}
+
+@(private = "file")
+conv_source_type :: proc(e: ^Emitter, instr: ir.Instr) -> ^types.Type {
+    if r, is_reg := instr.args[0].(ir.Reg); is_reg {
+        return e.p.reg_types[r]
+    }
+    #partial switch instr.op {
+    case .F_Trunc, .F_To_S, .F_To_U:
+        return types.t_f64
+    case .F_Ext:
+        return types.t_f32
+    case .S_To_F, .Int_To_Ptr:
+        return types.t_s64
+    case .U_To_F:
+        return types.t_u64
+    }
+    return types.t_s64
+}
+
+@(private = "file")
+emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
+    callee_type := value_type(e, instr.args[0])
+    strings.write_string(&e.b, "    ")
+    if instr.dst != ir.NO_REG {
+        fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
+    }
+    strings.write_string(&e.b, "call ")
+    write_proc_return_type(e, callee_type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[0], callee_type)
+    strings.write_byte(&e.b, '(')
+    for arg, i in instr.args[1:] {
+        if i > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        pt := callee_type.params[i]
+        write_type(e, pt)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, arg, pt)
+    }
+    strings.write_byte(&e.b, ')')
+    write_dbg_end(e)
+}
+
+@(private = "file")
+emit_print :: proc(e: ^Emitter, instr: ir.Instr) {
+    t   := instr.type
+    arg := instr.args[0]
+    #partial switch t.kind {
+    case .String:
+        #partial switch x in arg {
+        case ir.String_Ref:
+            s := e.m.strings[x]
+            if len(s) == 0 {
+                strings.write_string(&e.b, "    call void @__seam_print_str(ptr null, i64 0)")
+            } else {
+                fmt.sbprintf(&e.b, "    call void @__seam_print_str(ptr @.str.%d, i64 %d)", x, len(s))
+            }
+            write_dbg_end(e)
+        case ir.Zero:
+            strings.write_string(&e.b, "    call void @__seam_print_str(ptr null, i64 0)")
+            write_dbg_end(e)
+        case ir.Reg:
+            t_ptr := next_tmp(e)
+            t_len := next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 0", t_ptr, x)
+            write_dbg_end(e)
+            fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 1", t_len, x)
+            write_dbg_end(e)
+            fmt.sbprintf(&e.b, "    call void @__seam_print_str(ptr %%t%d, i64 %%t%d)", t_ptr, t_len)
+            write_dbg_end(e)
+        }
+    case .Bool:
+        strings.write_string(&e.b, "    call void @__seam_print_bool(i8 ")
+        write_value(e, arg, t)
+        strings.write_byte(&e.b, ')')
+        write_dbg_end(e)
+    case .Int:
+        v64 := emit_widen_to_i64(e, arg, t, t.signed)
+        fn  := t.signed ? "@__seam_print_s64" : "@__seam_print_u64"
+        fmt.sbprintf(&e.b, "    call void %s(i64 %s)", fn, v64)
+        write_dbg_end(e)
+    case .Float:
+        if t.size == 4 {
+            strings.write_string(&e.b, "    call void @__seam_print_f32(float ")
+        } else {
+            strings.write_string(&e.b, "    call void @__seam_print_f64(double ")
+        }
+        write_value(e, arg, t)
+        strings.write_byte(&e.b, ')')
+        write_dbg_end(e)
+    case .Pointer:
+        strings.write_string(&e.b, "    call void @__seam_print_ptr(ptr ")
+        write_addr(e, arg)
+        strings.write_byte(&e.b, ')')
+        write_dbg_end(e)
+    case .Enum:
+        backing := t.elem
+        v64     := emit_widen_to_i64(e, arg, backing, backing.signed)
+        if len(t.members) == 0 {
+            fn := backing.signed ? "@__seam_print_s64" : "@__seam_print_u64"
+            fmt.sbprintf(&e.b, "    call void %s(i64 %s)", fn, v64)
+        } else {
+            eid := e.print_enum_id[t]
+            fn  := backing.signed ? "@__seam_print_enum_s64" : "@__seam_print_enum_u64"
+            fmt.sbprintf(&e.b, "    call void %s(i64 %s, ptr @.enum.%d.table, i64 %d)", fn, v64, eid, len(t.members))
+        }
+        write_dbg_end(e)
+    }
+}
+
+@(private = "file")
+emit_widen_to_i64 :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type, signed: bool) -> string {
+    #partial switch x in val {
+    case ir.Zero:
+        return "0"
+    case ir.Const_Int:
+        bits := enum_member_bits(x.value, t)
+        return fmt.tprintf("%d", bits)
+    case ir.Reg:
+        if t.size == 8 {
+            return fmt.tprintf("%%r%d", x)
+        }
+        tmp := next_tmp(e)
+        op  := signed ? "sext" : "zext"
+        fmt.sbprintf(&e.b, "    %%t%d = %s ", tmp, op)
+        write_type(e, t)
+        fmt.sbprintf(&e.b, " %%r%d to i64", x)
+        write_dbg_end(e)
+        return fmt.tprintf("%%t%d", tmp)
+    }
+    unreachable()
+}
+
+@(private = "file")
+emit_br_if :: proc(e: ^Emitter, instr: ir.Instr) {
+    #partial switch x in instr.args[0] {
+    case ir.Reg:
+        tmp := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = trunc i8 %%r%d to i1", tmp, x)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%b%d, label %%b%d", tmp, instr.then_block, instr.else_block)
+        write_dbg_end(e)
+    case ir.Const_Int:
+        cond := x.value != 0 ? "true" : "false"
+        fmt.sbprintf(&e.b, "    br i1 %s, label %%b%d, label %%b%d", cond, instr.then_block, instr.else_block)
+        write_dbg_end(e)
+    case ir.Zero:
+        fmt.sbprintf(&e.b, "    br i1 false, label %%b%d, label %%b%d", instr.then_block, instr.else_block)
+        write_dbg_end(e)
+    }
+}
+
+@(private = "file")
+emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
+    results := e.p.type.results
+    switch len(results) {
+    case 0:
+        strings.write_string(&e.b, "    ret void")
+        write_dbg_end(e)
+    case 1:
+        strings.write_string(&e.b, "    ret ")
+        write_type(e, results[0])
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[0], results[0])
+        write_dbg_end(e)
+    case:
+        prev := -1
+        for rt, i in results {
+            cur := next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", cur)
+            write_proc_return_type(e, e.p.type)
+            if prev < 0 {
+                strings.write_string(&e.b, " poison, ")
+            } else {
+                fmt.sbprintf(&e.b, " %%t%d, ", prev)
+            }
+            write_type(e, rt)
+            strings.write_byte(&e.b, ' ')
+            write_value(e, instr.args[i], rt)
+            fmt.sbprintf(&e.b, ", %d", i)
+            write_dbg_end(e)
+            prev = cur
+        }
+        strings.write_string(&e.b, "    ret ")
+        write_proc_return_type(e, e.p.type)
+        fmt.sbprintf(&e.b, " %%t%d", prev)
+        write_dbg_end(e)
+    }
+}
+
+@(private = "file")
+write_type :: proc(e: ^Emitter, t: ^types.Type) {
+    #partial switch t.kind {
+    case .Void:
+        strings.write_string(&e.b, "void")
+    case .Bool:
+        strings.write_string(&e.b, "i8")
+    case .Int:
+        fmt.sbprintf(&e.b, "i%d", t.size * 8)
+    case .Enum:
+        fmt.sbprintf(&e.b, "i%d", t.elem.size * 8)
+    case .Float:
+        strings.write_string(&e.b, t.size == 4 ? "float" : "double")
+    case .Pointer, .Proc:
+        strings.write_string(&e.b, "ptr")
+    case .String, .Slice:
+        strings.write_string(&e.b, "{ ptr, i64 }")
+    case .Array:
+        fmt.sbprintf(&e.b, "[%d x ", t.len)
+        write_type(e, t.elem)
+        strings.write_byte(&e.b, ']')
+    case .Struct:
+        strings.write_string(&e.b, e.structs[e.struct_map[t]].name)
+    case .Tuple:
+        write_tuple_type(e, t.results)
+    case:
+        unreachable()
+    }
+}
+
+@(private = "file")
+write_proc_return_type :: proc(e: ^Emitter, pt: ^types.Type) {
+    switch len(pt.results) {
+    case 0:
+        strings.write_string(&e.b, "void")
+    case 1:
+        write_type(e, pt.results[0])
+    case:
+        write_tuple_type(e, pt.results)
+    }
+}
+
+@(private = "file")
+write_tuple_type :: proc(e: ^Emitter, elems: []^types.Type) {
+    strings.write_string(&e.b, "{ ")
+    for rt, i in elems {
+        if i > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        write_type(e, rt)
+    }
+    strings.write_string(&e.b, " }")
+}
+
+@(private = "file")
+write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
+    switch x in val {
+    case ir.Reg:
+        fmt.sbprintf(&e.b, "%%r%d", x)
+    case ir.Slot:
+        fmt.sbprintf(&e.b, "%%s%d", x)
+    case ir.Global:
+        write_global_name(&e.b, int(x), e.m.globals[x].name)
+    case ir.Proc_Ref:
+        write_proc_name(&e.b, e.m.procs[x].name)
+    case ir.String_Ref:
+        s := e.m.strings[x]
+        if len(s) == 0 {
+            strings.write_string(&e.b, "zeroinitializer")
+        } else {
+            fmt.sbprintf(&e.b, "{{ ptr @.str.%d, i64 %d }}", x, len(s))
+        }
+    case ir.Zero:
+        #partial switch t.kind {
+        case .Pointer, .Proc:
+            strings.write_string(&e.b, "null")
+        case .Int, .Enum, .Bool:
+            strings.write_byte(&e.b, '0')
+        case .Float:
+            strings.write_string(&e.b, "0.0")
+        case:
+            strings.write_string(&e.b, "zeroinitializer")
+        }
+    case ir.Const_Int:
+        write_const_int(&e.b, x.value, t)
+    case ir.Const_Float:
+        write_const_float(&e.b, x.value, t)
+    }
+}
+
+@(private = "file")
+write_addr :: proc(e: ^Emitter, val: ir.Value) {
+    #partial switch x in val {
+    case ir.Slot:
+        fmt.sbprintf(&e.b, "%%s%d", x)
+    case ir.Global:
+        write_global_name(&e.b, int(x), e.m.globals[x].name)
+    case ir.Reg:
+        fmt.sbprintf(&e.b, "%%r%d", x)
+    case ir.Proc_Ref:
+        write_proc_name(&e.b, e.m.procs[x].name)
+    case ir.Zero:
+        strings.write_string(&e.b, "null")
+    case ir.Const_Int:
+        if x.value == 0 {
+            strings.write_string(&e.b, "null")
+        } else {
+            fmt.sbprintf(&e.b, "inttoptr (i64 %d to ptr)", i64(u64(x.value)))
+        }
+    case:
+        unreachable()
+    }
+}
+
+@(private = "file")
+write_const_int :: proc(b: ^strings.Builder, value: i128, t: ^types.Type) {
+    if t.kind == .Bool {
+        strings.write_byte(b, value != 0 ? '1' : '0')
+        return
+    }
+    if t.kind == .Pointer || t.kind == .Proc {
+        if value == 0 {
+            strings.write_string(b, "null")
+        } else {
+            fmt.sbprintf(b, "inttoptr (i64 %d to ptr)", i64(u64(value)))
+        }
+        return
+    }
+    base := int_base(t)
+    if base.signed {
+        switch base.size {
+        case 1:
+            fmt.sbprintf(b, "%d", i8(u8(value)))
+        case 2:
+            fmt.sbprintf(b, "%d", i16(u16(value)))
+        case 4:
+            fmt.sbprintf(b, "%d", i32(u32(value)))
+        case 8:
+            fmt.sbprintf(b, "%d", i64(u64(value)))
+        }
+    } else {
+        switch base.size {
+        case 1:
+            fmt.sbprintf(b, "%d", u8(value))
+        case 2:
+            fmt.sbprintf(b, "%d", u16(value))
+        case 4:
+            fmt.sbprintf(b, "%d", u32(value))
+        case 8:
+            fmt.sbprintf(b, "%d", u64(value))
+        }
+    }
+}
+
+@(private = "file")
+write_const_float :: proc(b: ^strings.Builder, value: f64, t: ^types.Type) {
+    bits: u64
+    if t.size == 4 {
+        bits = transmute(u64)f64(f32(value))
+    } else {
+        bits = transmute(u64)value
+    }
+    fmt.sbprintf(b, "0x%016X", bits)
+}
+
+@(private = "file")
+enum_member_bits :: proc(value: i128, backing: ^types.Type) -> i64 {
+    if backing.signed {
+        switch backing.size {
+        case 1:
+            return i64(i8(u8(value)))
+        case 2:
+            return i64(i16(u16(value)))
+        case 4:
+            return i64(i32(u32(value)))
+        case 8:
+            return i64(u64(value))
+        }
+    }
+    switch backing.size {
+    case 1:
+        return i64(u8(value))
+    case 2:
+        return i64(u16(value))
+    case 4:
+        return i64(u32(value))
+    case 8:
+        return i64(u64(value))
+    }
+    unreachable()
+}
+
+@(private = "file")
+address_pointee :: proc(e: ^Emitter, val: ir.Value) -> ^types.Type {
+    #partial switch x in val {
+    case ir.Slot:
+        return e.p.slots[x].type
+    case ir.Global:
+        return e.m.globals[x].type
+    case ir.Reg:
+        t := e.p.reg_types[x]
+        return t.kind == .Pointer ? t.elem : t
+    }
+    unreachable()
+}
+
+@(private = "file")
+value_type :: proc(e: ^Emitter, val: ir.Value) -> ^types.Type {
+    #partial switch x in val {
+    case ir.Reg:
+        return e.p.reg_types[x]
+    case ir.Proc_Ref:
+        return e.m.procs[x].type
+    case ir.String_Ref:
+        return types.t_string
+    }
+    unreachable()
+}
+
+@(private = "file")
+int_base :: proc(t: ^types.Type) -> ^types.Type {
+    return t.kind == .Enum ? t.elem : t
+}
+
+@(private = "file")
+next_tmp :: proc(e: ^Emitter) -> int {
+    id := e.next_temp
+    e.next_temp += 1
+    return id
+}
+
+@(private = "file")
+write_proc_name :: proc(b: ^strings.Builder, name: string) {
+    fmt.sbprintf(b, "@seam.%s", name)
+}
+
+@(private = "file")
+write_global_name :: proc(b: ^strings.Builder, idx: int, name: string) {
+    fmt.sbprintf(b, "@seam.g.%d.%s", idx, name)
+}
+
+@(private = "file")
+write_escaped :: proc(b: ^strings.Builder, s: string) {
+    for i in 0 ..< len(s) {
+        ch := s[i]
+        if ch == '\\' {
+            strings.write_string(b, "\\\\")
+        } else if ch >= 0x20 && ch <= 0x7E && ch != '"' {
+            strings.write_byte(b, ch)
+        } else {
+            fmt.sbprintf(b, "\\%02X", ch)
+        }
+    }
+}
+
+@(private = "file")
+write_dbg_end :: proc(e: ^Emitter) {
+    if e.cur_dbg_id > 0 {
+        fmt.sbprintf(&e.b, ", !dbg !%d\n", e.cur_dbg_id)
+    } else {
+        strings.write_byte(&e.b, '\n')
+    }
+}
+
+@(private = "file")
+init_debug_ids :: proc(e: ^Emitter) {
+    // Fixed IDs:
+    // !0 = DICompileUnit
+    // !1 = DIFile
+    // !2 = Debug format module flag (CodeView or Dwarf Version)
+    // !3 = Debug Info Version
+    // !4 = uwtable module flag
+    // !5 = DISubroutineType (empty)
+    // !6 = empty metadata tuple !{}
+    e.cu_id = 0
+    e.file_id = 1
+    e.sub_type_id = 5
+    e.empty_md_id = 6
+    e.next_md = 7
+
+    e.proc_sp_ids = make([]int, len(e.m.procs), context.temp_allocator)
+    for i in 0 ..< len(e.m.procs) {
+        e.proc_sp_ids[i] = e.next_md
+        e.next_md += 1
+    }
+}
+
+@(private = "file")
+get_loc_id :: proc(e: ^Emitter, sp_id: int, span: source.Span) -> int {
+    lc  := source.line_col(e.m.file, span.lo)
+    key := Loc_Key{sp_id = sp_id, line = lc.line, col = lc.col}
+    if id, exists := e.loc_map[key]; exists {
+        return id
+    }
+    id := e.next_md
+    e.next_md += 1
+    e.loc_map[key] = id
+    append(&e.locs, Loc_Entry{id = id, sp_id = sp_id, line = lc.line, col = lc.col})
+    return id
+}
+
+@(private = "file")
+emit_debug_metadata :: proc(e: ^Emitter) {
+    file_path := e.m.file.path
+    if os.exists(file_path) {
+        if abs, err := os.get_absolute_path(file_path, context.temp_allocator); err == nil {
+            file_path = abs
+        }
+    }
+    dir, name := os.split_path(file_path)
+    if dir == "" {
+        dir = "."
+    }
+    // Strip trailing separator from dir unless it is a root like "/" or "C:\".
+    if len(dir) > 1 && (dir[len(dir) - 1] == '/' || dir[len(dir) - 1] == '\\') {
+        if !(len(dir) == 3 && dir[1] == ':') {
+            dir = dir[:len(dir) - 1]
+        }
+    }
+
+    use_codeview := e.opts.debug_format == .CodeView || (e.opts.debug_format == .Default && ODIN_OS == .Windows)
+
+    strings.write_string(&e.b, "\n!llvm.dbg.cu = !{!0}\n")
+    strings.write_string(&e.b, "!llvm.module.flags = !{!2, !3, !4}\n\n")
+    fmt.sbprintf(&e.b, "!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: \"seam\", isOptimized: %s, runtimeVersion: 0, emissionKind: FullDebug)\n", e.opts.release ? "true" : "false")
+    strings.write_string(&e.b, "!1 = !DIFile(filename: \"")
+    write_escaped(&e.b, name)
+    strings.write_string(&e.b, "\", directory: \"")
+    write_escaped(&e.b, dir)
+    strings.write_string(&e.b, "\")\n")
+    if use_codeview {
+        strings.write_string(&e.b, "!2 = !{i32 2, !\"CodeView\", i32 1}\n")
+    } else {
+        strings.write_string(&e.b, "!2 = !{i32 7, !\"Dwarf Version\", i32 5}\n")
+    }
+    strings.write_string(&e.b, "!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n")
+    strings.write_string(&e.b, "!4 = !{i32 7, !\"uwtable\", i32 2}\n")
+    strings.write_string(&e.b, "!5 = !DISubroutineType(types: !6)\n")
+    strings.write_string(&e.b, "!6 = !{}\n")
+
+    for p, i in e.m.procs {
+        lc := source.line_col(e.m.file, p.span.lo)
+        fmt.sbprintf(&e.b, "!%d = distinct !DISubprogram(name: \"", e.proc_sp_ids[i])
+        write_escaped(&e.b, p.name)
+        strings.write_string(&e.b, "\", linkageName: \"seam.")
+        write_escaped(&e.b, p.name)
+        fmt.sbprintf(&e.b, "\", scope: !1, file: !1, line: %d, type: !5, scopeLine: %d, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0, retainedNodes: !6)\n", lc.line, lc.line)
+    }
+
+    for loc in e.locs {
+        fmt.sbprintf(&e.b, "!%d = !DILocation(line: %d, column: %d, scope: !%d)\n", loc.id, loc.line, loc.col, loc.sp_id)
+    }
+}

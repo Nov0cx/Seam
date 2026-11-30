@@ -44,8 +44,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `ir` | Seam IR definition and text printer | Done for the core subset |
 | `lower` | Checked tree to Seam IR | Core subset |
 | `interp` | IR interpreter | Done for the core subset |
-| `llvm` | LLVM `.ll` writer | Not started |
-| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run` |
+| `llvm` | LLVM `.ll` writer | Done for the core subset |
+| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run`, `build` |
 
 ## Stage A: Base (Odin)
 
@@ -111,16 +111,16 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
   - [x] Runtime errors with the source location of the instruction: division by zero, call depth limit
   - [x] `seam run <file>`: check, lower, interpret `main`
   - [x] Tests
-- [ ] LLVM backend (`compiler/llvm`)
-  - [ ] Pin the LLVM version (see open issues); find `clang` on `PATH` or from a flag
-  - [ ] Types: integers, floats, pointers (opaque `ptr`), arrays, structs with explicit padding, string and slice as `{ ptr, i64 }`, tuples as literal structs
-  - [ ] One `alloca` per slot in the entry block; instructions map one to one; `zero` is `zeroinitializer`
-  - [ ] Globals and string constants (`private unnamed_addr constant`)
-  - [ ] Entry point: the generated C `main` calls Seam `main`
-  - [ ] Runtime support: `print` of each type through a small C runtime (`runtime/`, zlib), compiled once by clang and cached
-  - [ ] Debug metadata: `DICompileUnit`, `DIFile`, `DISubprogram`, `DILocation` per instruction. Locals and types follow in stage B
-  - [ ] `seam build <file> -o <exe>`: write `.ll`, run clang (`-O0` debug, `-O2` release), link
-  - [ ] Check: break in a debugger (RemedyBG / Visual Studio on Windows, gdb or lldb on Linux) at a source line and step
+- [x] LLVM backend (`compiler/llvm`)
+  - [x] Pin the LLVM version (see open issues); find `clang` on `PATH` or from a flag
+  - [x] Types: integers, floats, pointers (opaque `ptr`), arrays, structs with explicit padding, string and slice as `{ ptr, i64 }`, tuples as literal structs
+  - [x] One `alloca` per slot in the entry block; instructions map one to one; `zero` is `zeroinitializer`
+  - [x] Globals and string constants (`private unnamed_addr constant`)
+  - [x] Entry point: the generated C `main` calls Seam `main`
+  - [x] Runtime support: `print` of each type through a small C runtime (`runtime/`, zlib), compiled once by clang and cached
+  - [x] Debug metadata: `DICompileUnit`, `DIFile`, `DISubprogram`, `DILocation` per instruction. Locals and types follow in stage B
+  - [x] `seam build <file> -o <exe>`: write `.ll`, run clang (`-O0` debug, `-O2` release), link
+  - [x] Check: break in a debugger (RemedyBG / Visual Studio on Windows, gdb or lldb on Linux) at a source line and step
 - [ ] Test runner
   - [ ] `tests/run/*.sm`: programs with the expected output in a comment block at the end of the file
   - [ ] Each program runs in the interpreter and as an LLVM build; both outputs must equal the expected output
@@ -149,7 +149,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 
 - [x] Procedures that return allocated memory take `allocator := context.allocator` last
 - [x] Tracking allocator in debug builds; a leak is a bug
-- [ ] Per-phase arenas in the driver when more than one phase runs (`run`, `build`)
+- [x] Per-phase arenas in the driver when more than one phase runs (`run`, `build`)
 
 ## Stage B: Language phases 1 to 4 (Odin)
 

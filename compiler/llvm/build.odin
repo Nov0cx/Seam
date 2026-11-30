@@ -1,0 +1,277 @@
+// Clang discovery, LLVM version pin check, C runtime cache, and executable linking.
+package llvm
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+
+import "seam:compiler/diag"
+import "seam:compiler/ir"
+
+Clang_Version :: struct {
+    major: int,
+    minor: int,
+    patch: int,
+    raw:   string,
+}
+
+Build_Options :: struct {
+    output_path: string,
+    clang_path:  string, // empty searches PATH
+    runtime_c:   string, // empty searches next to the compiler and in the working directory
+    cache_dir:   string, // empty uses a directory inside the OS temp directory
+    release:     bool,   // false: -O0 with debug info, true: -O2
+    keep_ll:     bool,   // keep the generated .ll file next to output_path
+}
+
+// Finds clang from clang_path or PATH and checks that it matches PINNED_LLVM_MAJOR.
+find_clang :: proc(clang_path := "", allocator := context.allocator) -> (resolved: string, version: Clang_Version, err_msg: string) {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+    candidate := clang_path != "" ? clang_path : "clang"
+
+    state, stdout, stderr, exec_err := os.process_exec({command = {candidate, "--version"}}, context.temp_allocator)
+    if exec_err != nil || state.exit_code != 0 {
+        if clang_path != "" {
+            return "", {}, fmt.aprintf("cannot run clang at '%s'", clang_path, allocator = allocator)
+        }
+        return "", {}, strings.clone("clang not found on PATH; install LLVM 23 or pass -clang <path>", allocator)
+    }
+
+    parsed, ok := parse_clang_version(string(stdout))
+    if !ok {
+        parsed, ok = parse_clang_version(string(stderr))
+    }
+    if !ok {
+        return "", {}, fmt.aprintf("cannot parse clang version from '%s --version'", candidate, allocator = allocator)
+    }
+    if parsed.major != PINNED_LLVM_MAJOR {
+        return "", {}, fmt.aprintf("expected clang version %d.x (pinned LLVM %d), found %s", PINNED_LLVM_MAJOR, PINNED_LLVM_MAJOR, parsed.raw, allocator = allocator)
+    }
+
+    parsed.raw = strings.clone(parsed.raw, allocator)
+    return strings.clone(candidate, allocator), parsed, ""
+}
+
+// Parses "clang version X.Y.Z" from `clang --version` output.
+parse_clang_version :: proc(output: string) -> (version: Clang_Version, ok: bool) {
+    marker :: "clang version "
+    idx := strings.index(output, marker)
+    if idx < 0 {
+        return {}, false
+    }
+    rest := output[idx + len(marker):]
+    end  := 0
+    for end < len(rest) && (rest[end] >= '0' && rest[end] <= '9' || rest[end] == '.') {
+        end += 1
+    }
+    if end == 0 {
+        return {}, false
+    }
+    raw   := rest[:end]
+    parts := strings.split(raw, ".", context.temp_allocator)
+    if len(parts) < 1 {
+        return {}, false
+    }
+    major, maj_ok := strconv.parse_int(parts[0])
+    if !maj_ok {
+        return {}, false
+    }
+    minor := 0
+    if len(parts) >= 2 {
+        minor, _ = strconv.parse_int(parts[1])
+    }
+    patch := 0
+    if len(parts) >= 3 {
+        patch, _ = strconv.parse_int(parts[2])
+    }
+    return Clang_Version{major = major, minor = minor, patch = patch, raw = raw}, true
+}
+
+// Emits LLVM IR for m, compiles and caches the C runtime, and links an executable with clang.
+// Returns an empty error string on success, or a diagnostic/build error message.
+// Compiler errors on m (such as a missing or invalid main) are added to diags.
+build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Options, allocator := context.allocator) -> (err_msg: string, ok: bool) {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+
+    if opts.output_path == "" {
+        return strings.clone("missing output path", allocator), false
+    }
+
+    clang_exe, _, clang_err := find_clang(opts.clang_path, context.temp_allocator)
+    if clang_err != "" {
+        return strings.clone(clang_err, allocator), false
+    }
+
+    ir_text, emit_ok := emit_module(m, diags, Emit_Options{
+        emit_entry_point = true,
+        emit_debug       = !opts.release,
+        release          = opts.release,
+    }, context.temp_allocator)
+    if !emit_ok {
+        return "", false
+    }
+
+    runtime_c, rt_err := locate_runtime_c(opts.runtime_c, context.temp_allocator)
+    if rt_err != "" {
+        return strings.clone(rt_err, allocator), false
+    }
+
+    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, context.temp_allocator)
+    if cache_err != "" {
+        return strings.clone(cache_err, allocator), false
+    }
+
+    out_dir := os.dir(opts.output_path)
+    if out_dir != "" && out_dir != "." {
+        if mk_err := os.make_directory_all(out_dir); mk_err != nil {
+            return fmt.aprintf("cannot create output directory '%s': %v", out_dir, mk_err, allocator = allocator), false
+        }
+    }
+
+    ll_path := ll_path_for_output(opts.output_path, context.temp_allocator)
+    if write_err := os.write_entire_file(ll_path, transmute([]byte)ir_text); write_err != nil {
+        return fmt.aprintf("cannot write '%s': %v", ll_path, write_err, allocator = allocator), false
+    }
+    defer if !opts.keep_ll {
+        os.remove(ll_path)
+    }
+
+    cmd := make([dynamic]string, 0, 12, context.temp_allocator)
+    append(&cmd, clang_exe)
+    append(&cmd, opts.release ? "-O2" : "-O0")
+    if !opts.release {
+        append(&cmd, "-g")
+    }
+    append(&cmd, "-Wno-override-module")
+    append(&cmd, ll_path)
+    append(&cmd, runtime_obj)
+    append(&cmd, "-o")
+    append(&cmd, opts.output_path)
+
+    state, _, stderr, exec_err := os.process_exec({command = cmd[:]}, context.temp_allocator)
+    if exec_err != nil {
+        return fmt.aprintf("failed to start clang: %v", exec_err, allocator = allocator), false
+    }
+    if state.exit_code != 0 {
+        msg := strings.trim_space(string(stderr))
+        if msg != "" {
+            return fmt.aprintf("clang failed (exit %d):\n%s", state.exit_code, msg, allocator = allocator), false
+        }
+        return fmt.aprintf("clang failed (exit %d)", state.exit_code, allocator = allocator), false
+    }
+    return "", true
+}
+
+@(private = "file")
+locate_runtime_c :: proc(explicit_path: string, allocator := context.allocator) -> (path: string, err_msg: string) {
+    if explicit_path != "" {
+        if os.exists(explicit_path) {
+            return strings.clone(explicit_path, allocator), ""
+        }
+        return "", fmt.aprintf("runtime source not found at '%s'", explicit_path, allocator = allocator)
+    }
+
+    // Check next to the compiler binary (e.g. build/seam.exe -> ../runtime/seam_runtime.c).
+    if exe_path, err := os.get_executable_path(context.temp_allocator); err == nil {
+        exe_dir := os.dir(exe_path)
+        if cand, jerr := os.join_path({exe_dir, "..", "runtime", "seam_runtime.c"}, context.temp_allocator); jerr == nil && os.exists(cand) {
+            return strings.clone(cand, allocator), ""
+        }
+        if cand, jerr := os.join_path({exe_dir, "runtime", "seam_runtime.c"}, context.temp_allocator); jerr == nil && os.exists(cand) {
+            return strings.clone(cand, allocator), ""
+        }
+    }
+
+    // Fallback to the current working directory.
+    if cand, jerr := os.join_path({"runtime", "seam_runtime.c"}, context.temp_allocator); jerr == nil && os.exists(cand) {
+        return strings.clone(cand, allocator), ""
+    }
+
+    return "", strings.clone("cannot find runtime/seam_runtime.c", allocator)
+}
+
+@(private = "file")
+ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, release: bool, allocator := context.allocator) -> (obj_path: string, err_msg: string) {
+    cache_dir := cache_dir_opt
+    if cache_dir == "" {
+        tmp, err := os.temp_directory(context.temp_allocator)
+        if err != nil {
+            return "", fmt.aprintf("cannot find temp directory: %v", err, allocator = allocator)
+        }
+        jdir, jerr := os.join_path({tmp, "seam-cache"}, context.temp_allocator)
+        if jerr != nil {
+            return "", strings.clone("out of memory", allocator)
+        }
+        cache_dir = jdir
+    }
+
+    if mk_err := os.make_directory_all(cache_dir); mk_err != nil {
+        return "", fmt.aprintf("cannot create runtime cache directory '%s': %v", cache_dir, mk_err, allocator = allocator)
+    }
+
+    ext       := ODIN_OS == .Windows ? "obj" : "o"
+    opt_tag   := release ? "O2" : "O0"
+    obj_name  := fmt.tprintf("seam_runtime_llvm%d_%s.%s", PINNED_LLVM_MAJOR, opt_tag, ext)
+    obj, jerr := os.join_path({cache_dir, obj_name}, context.temp_allocator)
+    if jerr != nil {
+        return "", strings.clone("out of memory", allocator)
+    }
+
+    // Reuse the cached object when it is at least as new as seam_runtime.c.
+    src_info, src_err := os.stat(runtime_c, context.temp_allocator)
+    if src_err != nil {
+        return "", fmt.aprintf("cannot stat '%s': %v", runtime_c, src_err, allocator = allocator)
+    }
+    if obj_info, obj_err := os.stat(obj, context.temp_allocator); obj_err == nil {
+        if obj_info.size > 0 && time.diff(src_info.modification_time, obj_info.modification_time) >= 0 {
+            return strings.clone(obj, allocator), ""
+        }
+    }
+
+    opt_flag       := release ? "-O2" : "-O0"
+    tmp_name       := fmt.tprintf("seam_runtime_%d_%d.%s", os.get_pid(), time.now()._nsec, ext)
+    tmp_obj, tjerr := os.join_path({cache_dir, tmp_name}, context.temp_allocator)
+    if tjerr != nil {
+        return "", strings.clone("out of memory", allocator)
+    }
+    state, _, stderr, exec_err := os.process_exec({command = {clang_exe, "-c", opt_flag, runtime_c, "-o", tmp_obj}}, context.temp_allocator)
+    if exec_err != nil {
+        os.remove(tmp_obj)
+        return "", fmt.aprintf("failed to compile runtime with clang: %v", exec_err, allocator = allocator)
+    }
+    if state.exit_code != 0 {
+        os.remove(tmp_obj)
+        msg := strings.trim_space(string(stderr))
+        if msg != "" {
+            return "", fmt.aprintf("failed to compile runtime '%s':\n%s", runtime_c, msg, allocator = allocator)
+        }
+        return "", fmt.aprintf("failed to compile runtime '%s' (exit %d)", runtime_c, state.exit_code, allocator = allocator)
+    }
+
+    if ren_err := os.rename(tmp_obj, obj); ren_err != nil {
+        // Another concurrent build may have created obj; replace stale obj or reuse fresh one.
+        if obj_info, stat_err := os.stat(obj, context.temp_allocator); stat_err == nil && obj_info.size > 0 && time.diff(src_info.modification_time, obj_info.modification_time) >= 0 {
+            os.remove(tmp_obj)
+        } else {
+            os.remove(obj)
+            if ren_err2 := os.rename(tmp_obj, obj); ren_err2 != nil {
+                os.remove(tmp_obj)
+                return "", fmt.aprintf("cannot write cached runtime '%s': %v", obj, ren_err2, allocator = allocator)
+            }
+        }
+    }
+
+    return strings.clone(obj, allocator), ""
+}
+
+@(private = "file")
+ll_path_for_output :: proc(output_path: string, allocator := context.allocator) -> string {
+    ext := os.ext(output_path)
+    if ext == ".exe" || ext == ".out" {
+        return fmt.aprintf("%s.ll", output_path[:len(output_path) - len(ext)], allocator = allocator)
+    }
+    return fmt.aprintf("%s.ll", output_path, allocator = allocator)
+}

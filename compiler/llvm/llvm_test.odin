@@ -1,0 +1,600 @@
+package llvm
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+
+import "seam:compiler/check"
+import "seam:compiler/diag"
+import "seam:compiler/interp"
+import "seam:compiler/ir"
+import "seam:compiler/lower"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+
+@(private = "file")
+compile_to_ir :: proc(t: ^testing.T, text: string, filename := "test.sm", loc := #caller_location) -> ^ir.Module {
+    file := source.make_file(filename, text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root := parser.parse_file(file, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    m := lower.lower_file(file, checked)
+    if err, valid := ir.verify(m); !valid {
+        testing.fail_now(t, err, loc)
+    }
+    return m
+}
+
+@(private = "file")
+make_test_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> string {
+    tmp, err := os.temp_directory(context.temp_allocator)
+    if err != nil {
+        testing.fail_now(t, "cannot get temp directory", loc)
+    }
+    dir, jerr := os.join_path({tmp, fmt.tprintf("seam-llvm-test-%s", name)}, context.temp_allocator)
+    if jerr != nil {
+        testing.fail_now(t, "out of memory", loc)
+    }
+    os.remove_all(dir)
+    if mk_err := os.make_directory_all(dir); mk_err != nil {
+        testing.fail_now(t, "cannot create test directory", loc)
+    }
+    return dir
+}
+
+// Builds and runs text via LLVM (both -O0 debug and -O2 release) and asserts that
+// both outputs match the IR interpreter and expected output.
+@(private = "file")
+expect_same_as_interp :: proc(t: ^testing.T, name: string, text: string, expected: string, loc := #caller_location) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    m := compile_to_ir(t, text, fmt.tprintf("%s.sm", name), loc)
+
+    // Interpreter oracle.
+    interp_diags: diag.Diagnostics
+    diag.init(&interp_diags)
+    interp_out := strings.builder_make()
+    if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out)) {
+        testing.fail_now(t, diag.to_string(&interp_diags), loc)
+    }
+    testing.expect_value(t, strings.to_string(interp_out), expected, loc)
+
+    // Skip native compilation only when pinned clang is unavailable.
+    _, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+
+    dir := make_test_dir(t, name, loc)
+    defer os.remove_all(dir)
+
+    ext := ODIN_OS == .Windows ? ".exe" : ""
+    for release in ([?]bool{false, true}) {
+        mode        := release ? "rel" : "dbg"
+        exe_path, _ := os.join_path({dir, fmt.tprintf("%s_%s%s", name, mode, ext)}, context.temp_allocator)
+
+        diags: diag.Diagnostics
+        diag.init(&diags)
+        err_msg, ok := build_module(m, &diags, Build_Options{
+            output_path = exe_path,
+            release     = release,
+        })
+        if !ok {
+            if diags.error_count > 0 {
+                testing.fail_now(t, diag.to_string(&diags), loc)
+            }
+            testing.fail_now(t, err_msg, loc)
+        }
+
+        state, stdout, stderr, exec_err := os.process_exec({command = {exe_path}}, context.temp_allocator)
+        if exec_err != nil {
+            testing.fail_now(t, fmt.tprintf("failed to run %s: %v", exe_path, exec_err), loc)
+        }
+        if state.exit_code != 0 {
+            testing.fail_now(t, fmt.tprintf("%s exited with %d: %s", exe_path, state.exit_code, string(stderr)), loc)
+        }
+        // Normalize Windows CRLF from C stdio if present.
+        actual, _ := strings.replace_all(string(stdout), "\r\n", "\n", context.temp_allocator)
+        testing.expect_value(t, actual, expected, loc)
+    }
+}
+
+// Clang version string parsing and pinned version validation.
+@(test)
+clang_version_parsing :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    v1, ok1 := parse_clang_version("clang version 23.1.4 (https://github.com/llvm/llvm-project abc)\nTarget: x86_64-pc-windows-msvc\n")
+    testing.expect(t, ok1)
+    testing.expect_value(t, v1.major, 23)
+    testing.expect_value(t, v1.minor, 1)
+    testing.expect_value(t, v1.patch, 4)
+    testing.expect_value(t, v1.raw, "23.1.4")
+
+    v2, ok2 := parse_clang_version("Ubuntu clang version 23.0.0-1ubuntu1")
+    testing.expect(t, ok2)
+    testing.expect_value(t, v2.major, 23)
+    testing.expect_value(t, v2.minor, 0)
+    testing.expect_value(t, v2.patch, 0)
+
+    _, ok3 := parse_clang_version("gcc (GCC) 14.2.0")
+    testing.expect(t, !ok3)
+
+    _, _, err := find_clang("nonexistent_clang_binary_seam_test")
+    testing.expect(t, strings.contains(err, "cannot run clang"))
+}
+
+// Emitted LLVM IR structure: explicit struct padding, opaque pointers, string constants,
+// entry-block allocas, C main entry point, and debug metadata.
+@(test)
+emitted_ir_structure_and_debug_metadata :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    m := compile_to_ir(t, `Padded :: struct {
+    a: u8;
+    b: s32;
+    c: u8;
+}
+
+main :: () {
+    p: Padded;
+    print("hi %s\n", p.b);
+}
+`, "pad.sm")
+
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .CodeView})
+    testing.expect(t, ok)
+
+    // Explicit padding between a (u8) and b (s32), plus trailing padding after c (u8) to align 4 -> size 12.
+    testing.expect(t, strings.contains(ll, "%struct.Padded = type <{ i8, [3 x i8], i32, i8, [3 x i8] }>"))
+    testing.expect(t, strings.contains(ll, "private unnamed_addr constant"))
+    testing.expect(t, strings.contains(ll, "alloca %struct.Padded, align 4"))
+    testing.expect(t, strings.contains(ll, "zeroinitializer"))
+    testing.expect(t, strings.contains(ll, "define dso_local i32 @main()"))
+    testing.expect(t, strings.contains(ll, "call void @seam.main()"))
+    testing.expect(t, strings.contains(ll, "!DICompileUnit("))
+    testing.expect(t, strings.contains(ll, "!DIFile(filename: \"pad.sm\""))
+    testing.expect(t, strings.contains(ll, "!DISubprogram(name: \"main\""))
+    testing.expect(t, strings.contains(ll, "!DILocation("))
+    testing.expect(t, strings.contains(ll, "!\"CodeView\", i32 1"))
+
+    ll_dwarf, ok_d := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .DWARF})
+    testing.expect(t, ok_d)
+    testing.expect(t, strings.contains(ll_dwarf, "!\"Dwarf Version\", i32 5"))
+}
+
+// Missing or invalid main procedure reports diagnostics.
+@(test)
+invalid_main_reports_error :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    m1 := compile_to_ir(t, "helper :: () {}\n")
+    d1: diag.Diagnostics
+    diag.init(&d1)
+    _, ok1 := emit_module(m1, &d1)
+    testing.expect(t, !ok1)
+    testing.expect(t, d1.error_count == 1)
+    testing.expect(t, strings.contains(d1.list[0].message, "no 'main' procedure"))
+
+    m2 := compile_to_ir(t, "main :: (x: s64) { print(\"%s\", x); }\n")
+    d2: diag.Diagnostics
+    diag.init(&d2)
+    _, ok2 := emit_module(m2, &d2)
+    testing.expect(t, !ok2)
+    testing.expect(t, d2.error_count == 1)
+    testing.expect(t, strings.contains(d2.list[0].message, "'main' must have no parameters"))
+}
+
+// Integer arithmetic with wrapping, bitwise ops, shifts, floats, NaN compares, and conversions.
+@(test)
+arithmetic_floats_and_conversions :: proc(t: ^testing.T) {
+    expect_same_as_interp(
+        t,
+        "arith_floats",
+        `add_s8  :: (a: s8, b: s8) -> s8   { return a + b; }
+sub_s8  :: (a: s8, b: s8) -> s8   { return a - b; }
+neg_s8  :: (a: s8) -> s8          { return -a; }
+add_u8  :: (a: u8, b: u8) -> u8   { return a + b; }
+sub_u8  :: (a: u8, b: u8) -> u8   { return a - b; }
+mul_u16 :: (a: u16, b: u16) -> u16 { return a * b; }
+div_s8  :: (a: s8, b: s8) -> s8, s8 { return a / b, a % b; }
+div_u8  :: (a: u8, b: u8) -> u8, u8 { return a / b, a % b; }
+
+main :: () {
+    print("%s %s %s\n", add_s8(127, 1), sub_s8(-128, 1), neg_s8(-128));
+    print("%s %s %s\n", add_u8(255, 1), sub_u8(0, 1), mul_u16(256, 256));
+
+    q1, r1 := div_s8(-7, 2);
+    q2, r2 := div_u8(250, 7);
+    print("%s,%s %s,%s\n", q1, r1, q2, r2);
+
+    a: u8 = 0xF0;
+    b: u8 = 0x3C;
+    c: u8 = 0;
+    s: s8 = -16;
+    sh: u8 = 2;
+    print("%s %s %s %s %s %s %s\n", a & b, a | b, a ^ b, ~c, a << sh, a >> sh, s >> sh);
+
+    fa: f32 = 1.5;
+    fb: f32 = 2.0;
+    d: f64 = fa;
+    d = (d + 0.5) * 3.0 / 2.0;
+    back: f32 = cast(f32) d;
+    print("%s %s %s %s\n", fa + fb, -fa, d, back);
+
+    s8_val: s8 = -5;
+    u8_val: u8 = 200;
+    w_s: s64 = s8_val;
+    w_u: u64 = u8_val;
+    tr_u: u8 = cast(u8) (w_s + 261);
+    tr_s: s8 = cast(s8) u8_val;
+    print("%s %s %s %s\n", w_s, w_u, tr_u, tr_s);
+
+    fs: f64 = cast(f64) s8_val;
+    fu: f32 = cast(f32) u8_val;
+    is: s32 = cast(s32) (-12.75);
+    iu: u16 = cast(u16) 42.9;
+    print("%s %s %s %s\n", fs, fu, is, iu);
+
+    // Extreme integer print values (min s64, max u64).
+    min64: s64 = -9223372036854775807 - 1;
+    max_u64: u64 = 18446744073709551615;
+    print("%s %s\n", min64, max_u64);
+
+    // Signed/unsigned compares and NaN compares.
+    s_neg: s8 = -1;
+    s_pos: s8 = 1;
+    u_hi: u8 = 255;
+    u_lo: u8 = 1;
+    z32: f32 = 0.0;
+    nan32 := z32 / z32;
+    z64: f64 = 0.0;
+    nan64 := z64 / z64;
+    print("%s %s %s %s %s\n", s_neg < s_pos, u_hi < u_lo, !false, nan32 == nan32, nan32 != nan32);
+    print("%s %s\n", nan64 < 0.0, nan64 >= 0.0);
+}
+`,
+        `-128 127 -128
+0 255 0
+-3,-1 35,5
+48 252 204 255 192 60 -4
+3.5 -1.5 3 3
+-5 200 0 -56
+-5 200 -12 42
+-9223372036854775808 18446744073709551615
+true false true false true
+false false
+`,
+    )
+}
+
+// Explicit struct padding, nested structs, arrays of padded structs, byte-level pointer casts,
+// zero-size structs and fields, and duplicate struct names in separate scopes.
+@(test)
+structs_padding_memory_and_zero_size :: proc(t: ^testing.T) {
+    expect_same_as_interp(
+        t,
+        "structs_mem",
+        `Padded :: struct {
+    a: u8;
+    b: s32;
+    c: u8;
+    d: s64;
+}
+
+Tail_Pad :: struct {
+    x: s64;
+    y: u8;
+}
+
+Empty :: struct {}
+
+With_Empty :: struct {
+    e: Empty;
+    v: s32;
+}
+
+Node :: struct {
+    next: *Node;
+    val: s64;
+}
+
+inc :: (p: *s32) { p.* += 1; }
+
+main :: () {
+    p: Padded = .{a = 0x11, b = 0x04030201, c = 0x22, d = 123456789};
+    base := cast(u64) *p;
+    print("%s %s %s %s\n", (cast(u64) *p.a) - base, (cast(u64) *p.b) - base, (cast(u64) *p.c) - base, (cast(u64) *p.d) - base);
+
+    // Array of structs with trailing padding: stride must be 16.
+    arr: [2] Tail_Pad;
+    arr[0].x = 11;
+    arr[0].y = 1;
+    arr[1].x = 22;
+    arr[1].y = 2;
+    stride := (cast(u64) *arr[1]) - (cast(u64) *arr[0]);
+    print("%s %s %s\n", stride, arr[0].x + arr[1].x, arr[1].y);
+
+    // Inspect raw little-endian bytes via *void -> *u8 cast.
+    vp: *void = *p.b;
+    bp := cast(*u8) vp;
+    print("%s %s %s %s\n", bp.*, (bp + 1).*, (bp + 2).*, (bp + 3).*);
+
+    // Ptr_To_Int -> Int_To_Ptr round-trip mutates the stack slot.
+    addr := cast(u64) *p.b;
+    pb := cast(*s32) addr;
+    pb.* = 41;
+    inc(pb);
+    print("%s\n", p.b);
+
+    // Aggregate value copy is independent.
+    copy := p;
+    copy.d = 999;
+    print("%s %s\n", p.d, copy.d);
+
+    // Zero-size slots get distinct non-null addresses; zero-size field adds no offset.
+    e1: Empty;
+    e2: Empty;
+    pe1 := *e1;
+    pe2 := *e2;
+    e1 = e2;
+    we: With_Empty = .{v = 77};
+    we_off := (cast(u64) *we.v) - (cast(u64) *we);
+    print("%s %s %s %s %s\n", pe1 != null, pe2 != null, pe1 != pe2, we_off, we.v);
+
+    // Self-referential pointer struct.
+    n2: Node = .{next = null, val = 20};
+    n1: Node = .{next = *n2, val = 10};
+    print("%s\n", n1.val + n1.next.val);
+}
+`,
+        `0 4 8 16
+16 33 2
+1 2 3 4
+42
+123456789 999
+true true true 0 77
+30
+`,
+    )
+}
+
+// Globals (including string, proc value, pointer), slices, strings with escapes,
+// loops (forward, reverse, inclusive u8 max, cond, break/continue), and string extraction.
+@(test)
+globals_strings_slices_and_loops :: proc(t: ^testing.T) {
+    expect_same_as_interp(
+        t,
+        "globals_loops",
+        `Counter: s64 = 10;
+Greeting := "Seam";
+Empty_Str := "";
+Escaped := "a\tb\"\\";
+Fn_Global: (x: s64) -> s64;
+
+double_it :: (x: s64) -> s64 { return x * 2; }
+bump :: (n: s64) { Counter += n; }
+
+main :: () {
+    Fn_Global = double_it;
+    bump(5);
+    print("%s:%s:%s:%s:%s:%s\n", Greeting, Greeting.count, Greeting[0], Empty_Str.count, Counter, Fn_Global(7));
+    print("%s|%s\n", Escaped, ("xyz")[1]);
+
+    // Mutate string fields in place via Field_Addr.
+    ms := "hello";
+    ms.data += 1;
+    ms.count -= 1;
+    print("%s %s\n", ms, ms.count);
+
+    arr: [4] s32 = .[10, 20, 30, 40];
+    for * arr  it.* += 1;
+
+    s: [] s32;
+    s.data = arr.data + 1;
+    s.count = 2;
+    s[0] += 100;
+
+    for x, i: s  print("%s=%s ", i, x);
+    print("| ");
+    for < x, i: s  print("%s=%s ", i, x);
+    print("| %s\n", arr[1]);
+
+    // Inclusive u8 loop ending at max (255) and reverse inclusive ending at 0.
+    count: s64 = 0;
+    for i: cast(u8) 253 ..= cast(u8) 255 {
+        count += 1;
+    }
+    sum: s64 = 0;
+    for < i: cast(u8) 0 ..= cast(u8) 3 {
+        sum = sum * 10 + cast(s64) i;
+    }
+    rev_excl: s64 = 0;
+    for < i: 1..<4 {
+        rev_excl = rev_excl * 10 + i;
+    }
+    print("%s %s %s\n", count, sum, rev_excl);
+
+    n := 0;
+    total := 0;
+    for n < 6 {
+        n += 1;
+        if n == 3  continue;
+        if n == 5  break;
+        total += n;
+    }
+    print("%s\n", total);
+}
+`,
+        `Seam:4:83:0:15:14
+a	b"\|121
+ello 4
+0=121 1=31 | 1=31 0=121 | 121
+3 3210 321
+7
+`,
+    )
+}
+
+// Calls with defaults, indirect calls, multi-return tuples with aggregates, large struct returns,
+// short-circuit &&/||, ifx, defer order, enums (signed & unsigned), and null pointer printing.
+@(test)
+calls_tuples_defers_and_enums :: proc(t: ^testing.T) {
+    expect_same_as_interp(
+        t,
+        "calls_tuples",
+        `Pair :: struct {
+    label: string;
+    value: s64;
+}
+
+Big :: struct {
+    data: [64] s64;
+}
+
+Holder :: struct {
+    fn: (x: s64) -> s64;
+}
+
+Color :: enum u8 { Red; Green :: 5; Blue; }
+Sign  :: enum s16 { Neg :: -10; Zero :: 0; Pos :: 10; }
+
+add :: (a: s64, b: s64 = 10) -> s64 { return a + b; }
+mul :: (a: s64, b: s64) -> s64      { return a * b; }
+
+apply :: (fn: (a: s64, b: s64) -> s64, x: s64, y: s64) -> s64 {
+    return fn(x, y);
+}
+
+make_pair :: (x: s64) -> Pair, bool {
+    return .{label = "sum", value = x}, x > 0;
+}
+
+make_big :: (v: s64) -> Big {
+    b: Big;
+    b.data[0] = v;
+    b.data[63] = v * 2;
+    return b;
+}
+
+fib :: (n: s64) -> s64 {
+    if n <= 1  return n;
+    return fib(n - 1) + fib(n - 2);
+}
+
+defer_return :: () -> s64 {
+    x := 10;
+    defer {
+        x = 99;
+        print("D");
+    }
+    {
+        defer print("A");
+        defer print("B");
+    }
+    for 0..<3 {
+        defer print("L");
+        if it == 1  break;
+    }
+    return x;
+}
+
+main :: () {
+    inc :: (x: s64) -> s64 { return x + 1; }
+    h: Holder = .{fn = inc};
+    fn: (a: s64, b: s64) -> s64 = add;
+    null_fn: (a: s64, b: s64) -> s64 = null;
+    print("%s %s %s %s %s\n", h.fn(41), add(5), apply(fn, 3, 4), apply(mul, 3, 4), fn != null_fn && fn == add);
+
+    p, ok := make_pair(fib(7));
+    b := make_big(10);
+    print("%s=%s(%s) %s\n", p.label, p.value, ok, b.data[0] + b.data[63]);
+
+    a, bv := 1, 2;
+    a, bv = bv, a;
+    m := ifx a > bv then a else bv;
+    print("%s %s %s\n", a, bv, m);
+
+    z := 0;
+    c1 := false && (10 / z == 1);
+    c2 := true || (10 / z == 1);
+    print("%s %s\n", c1, c2);
+
+    res := defer_return();
+    print(" %s\n", res);
+
+    np: *s32 = null;
+    print("%s %s %s %s %s 100%%\n", Color.Green, cast(Color) 99, Sign.Neg, cast(Sign) -42, np);
+}
+`,
+        `42 15 7 12 true
+sum=13(true) 30
+2 1 2
+false true
+BALLD 10
+Green 99 Neg -42 null 100%
+`,
+    )
+}
+
+// Runtime object is compiled once by clang and reused from cache on subsequent builds.
+@(test)
+runtime_object_is_cached :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    _, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+
+    dir := make_test_dir(t, "rt_cache")
+    defer os.remove_all(dir)
+
+    cache_dir, _ := os.join_path({dir, "cache"}, context.temp_allocator)
+    ext          := ODIN_OS == .Windows ? ".exe" : ""
+    exe1, _      := os.join_path({dir, fmt.tprintf("a%s", ext)}, context.temp_allocator)
+    exe2, _      := os.join_path({dir, fmt.tprintf("b%s", ext)}, context.temp_allocator)
+
+    m := compile_to_ir(t, "main :: () { print(\"ok\\n\"); }\n", "cache.sm")
+    diags: diag.Diagnostics
+    diag.init(&diags)
+
+    err1, ok1 := build_module(m, &diags, Build_Options{output_path = exe1, cache_dir = cache_dir})
+    if !ok1 {
+        testing.fail_now(t, err1)
+    }
+
+    obj_ext          := ODIN_OS == .Windows ? "obj" : "o"
+    obj_path, _      := os.join_path({cache_dir, fmt.tprintf("seam_runtime_llvm%d_O0.%s", PINNED_LLVM_MAJOR, obj_ext)}, context.temp_allocator)
+    info1, stat_err1 := os.stat(obj_path, context.temp_allocator)
+    if stat_err1 != nil {
+        testing.fail_now(t, "expected cached runtime object to exist")
+    }
+    testing.expect(t, info1.size > 0)
+
+    err2, ok2 := build_module(m, &diags, Build_Options{output_path = exe2, cache_dir = cache_dir})
+    if !ok2 {
+        testing.fail_now(t, err2)
+    }
+
+    info2, stat_err2 := os.stat(obj_path, context.temp_allocator)
+    if stat_err2 != nil {
+        testing.fail_now(t, "expected cached runtime object to still exist")
+    }
+    testing.expect_value(t, info2.modification_time._nsec, info1.modification_time._nsec)
+}

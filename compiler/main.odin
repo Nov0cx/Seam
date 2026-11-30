@@ -14,11 +14,12 @@ import "seam:compiler/diag"
 import "seam:compiler/interp"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
+import "seam:compiler/llvm"
 import "seam:compiler/lower"
 import "seam:compiler/parser"
 import "seam:compiler/source"
 
-USAGE :: `usage: seam <command> <path>
+USAGE :: `usage: seam <command> [args]
 
 commands:
     tokens <file>       print the tokens of a file
@@ -27,6 +28,8 @@ commands:
     typecheck <file>    parse and type check one file
     ir <file>           print the Seam IR of one file
     run <file>          run the main procedure in the interpreter
+    build <file>        compile one file through LLVM to an executable
+                        flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll
 `
 
 main :: proc() {
@@ -51,11 +54,11 @@ main :: proc() {
 }
 
 run :: proc(args: []string) -> int {
-    if len(args) != 3 {
+    if len(args) < 3 {
         fmt.eprint(USAGE)
         return 2
     }
-    command, path := args[1], args[2]
+    command := args[1]
 
     // Source text and diagnostics live until the end of the run.
     arena: vmem.Arena
@@ -68,6 +71,29 @@ run :: proc(args: []string) -> int {
 
     diags: diag.Diagnostics
     diag.init(&diags)
+
+    if command == "build" {
+        path, opts, ok := parse_build_args(args[2:])
+        if !ok {
+            return 2
+        }
+        file, loaded := load(path)
+        if !loaded {
+            return 1
+        }
+        if !build_file(file, &diags, opts) {
+            diag.write_all(os.to_stream(os.stderr), &diags)
+            return 1
+        }
+        diag.write_all(os.to_stream(os.stderr), &diags)
+        return diags.error_count > 0 ? 1 : 0
+    }
+
+    if len(args) != 3 {
+        fmt.eprint(USAGE)
+        return 2
+    }
+    path := args[2]
 
     switch command {
     case "tokens":
@@ -169,6 +195,111 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
     parse_alive = false
 
     interp.run_main(m, diags, os.to_stream(os.stdout))
+    return true
+}
+
+parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, ok: bool) {
+    for i := 0; i < len(args); i += 1 {
+        a := args[i]
+        switch a {
+        case "-o":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -o requires an output path")
+                return "", {}, false
+            }
+            i += 1
+            opts.output_path = args[i]
+        case "-clang":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -clang requires a path")
+                return "", {}, false
+            }
+            i += 1
+            opts.clang_path = args[i]
+        case "-release", "-O2":
+            opts.release = true
+        case "-O0":
+            opts.release = false
+        case "-keep-ll":
+            opts.keep_ll = true
+        case:
+            if strings.has_prefix(a, "-") {
+                fmt.eprintfln("error: unknown build flag '%s'", a)
+                return "", {}, false
+            }
+            if path != "" {
+                fmt.eprintln("error: expected only one input file")
+                return "", {}, false
+            }
+            path = a
+        }
+    }
+    if path == "" {
+        fmt.eprintln("error: build requires an input file")
+        return "", {}, false
+    }
+    if opts.output_path == "" {
+        base := os.base(path)
+        ext  := os.ext(base)
+        stem := ext != "" ? base[:len(base) - len(ext)] : base
+        when ODIN_OS == .Windows {
+            opts.output_path = fmt.aprintf("%s.exe", stem)
+        } else {
+            opts.output_path = stem
+        }
+    }
+    return path, opts, true
+}
+
+// Parses, checks, lowers and builds an executable with one arena per phase.
+build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options) -> bool {
+    parse_arena: vmem.Arena
+    if vmem.arena_init_growing(&parse_arena) != nil {
+        fmt.eprintln("error: out of memory")
+        return false
+    }
+    parse_alive := true
+    defer if parse_alive {
+        vmem.arena_destroy(&parse_arena)
+    }
+
+    root := parser.parse_file(file, diags, vmem.arena_allocator(&parse_arena))
+    if diags.error_count > 0 {
+        return true
+    }
+
+    check_arena: vmem.Arena
+    if vmem.arena_init_growing(&check_arena) != nil {
+        fmt.eprintln("error: out of memory")
+        return false
+    }
+    defer vmem.arena_destroy(&check_arena)
+
+    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena))
+    if diags.error_count > 0 {
+        return true
+    }
+
+    ir_arena: vmem.Arena
+    if vmem.arena_init_growing(&ir_arena) != nil {
+        fmt.eprintln("error: out of memory")
+        return false
+    }
+    defer vmem.arena_destroy(&ir_arena)
+
+    m := lower.lower_file(file, checked, vmem.arena_allocator(&ir_arena))
+
+    // The syntax tree is no longer needed once the IR is built.
+    vmem.arena_destroy(&parse_arena)
+    parse_alive = false
+
+    err_msg, ok := llvm.build_module(m, diags, opts)
+    if !ok {
+        if err_msg != "" {
+            fmt.eprintfln("error: %s", err_msg)
+        }
+        return false
+    }
     return true
 }
 
