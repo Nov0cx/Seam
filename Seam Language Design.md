@@ -202,7 +202,7 @@ modules/Gfx/
 | `float` | The same type as `f32` |
 | `bool` | `true` or `false`, 1 byte |
 | `string` | `struct { data: *u8; count: s64; }`. Not zero terminated |
-| `void` | No value |
+| `void` | No value. `size_of(void)` is 0 |
 | `*T` | Pointer to `T`. `null` is the zero value |
 | `[N] T` | Fixed array of `N` elements, stored inline |
 | `[] T` | Slice: `struct { data: *T; count: s64; }` |
@@ -214,8 +214,11 @@ modules/Gfx/
 - A smaller integer to a larger integer of the same sign: `u8` to `u32`, `s16` to `s64`.
 - `f32` to `f64`.
 - `null` to every pointer type.
+- `*T` to `*void`. The other direction needs a cast.
 
 All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that the context expects. Between signed and unsigned types, or to a smaller type, there is no implicit conversion.
+
+**Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
 ## Interface files
 
@@ -867,6 +870,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
+| Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
+| Zero-size types | A struct without fields has size 0; `size_of(void)` is 0 |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
 
