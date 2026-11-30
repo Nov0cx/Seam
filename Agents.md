@@ -54,6 +54,12 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - Use `@Tag` comments for todo items: `@Incomplete`, `@Investigate`, `@Bug`, `@Speed`. Add more tags when necessary. Do not use `@Tag` in documentation comments.
 - Every compiler error has a source location and a clear message. Errors that come from user code point at the user code (`#caller_location`).
 
+## License
+
+- Compiler source (Odin) and compiler tools: Apache License 2.0 (`LICENSE`).
+- Everything else (runtime, standard modules, examples, `seam-sketch/`, docs): MIT (`LICENSE-MIT`).
+- Put new files in the correct category. Do not copy code from one category into the other without the user.
+
 ## Tests
 
 Before a test is written, list realistic inputs and usages. Test only cases that can break. No tests for trivial code.
