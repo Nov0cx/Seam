@@ -12,7 +12,9 @@ import "core:strings"
 import "seam:compiler/ast"
 import "seam:compiler/check"
 import "seam:compiler/diag"
+import "seam:compiler/ir"
 import "seam:compiler/lexer"
+import "seam:compiler/lower"
 import "seam:compiler/parser"
 import "seam:compiler/source"
 
@@ -23,6 +25,7 @@ commands:
     parse <file>        print the syntax tree of a file
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
     typecheck <file>    parse and type check one file
+    ir <file>           print the Seam IR of one file
 `
 
 main :: proc() {
@@ -88,6 +91,18 @@ run :: proc(args: []string) -> int {
         root := parser.parse_file(file, &diags)
         if diags.error_count == 0 {
             check.check_file(file, root, &diags)
+        }
+    case "ir":
+        file, ok := load(path)
+        if !ok {
+            return 1
+        }
+        root := parser.parse_file(file, &diags)
+        if diags.error_count == 0 {
+            checked := check.check_file(file, root, &diags)
+            if diags.error_count == 0 {
+                fmt.print(ir.to_string(lower.lower_file(file, checked)))
+            }
         }
     case "check":
         if !check_files(path, &diags) {
