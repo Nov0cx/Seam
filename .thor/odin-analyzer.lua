@@ -9,7 +9,7 @@ return {
     enable_rename = true,
     diagnostics = {
         ["vet/style"] = "warning",
-        ["vet/tabs"] = "warning",
+        ["vet/tabs"] = "off",
         ["mem/leak"] = "hint",
     },
 }
