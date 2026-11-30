@@ -92,6 +92,8 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - The last instruction of a block is a terminator: `br`, `br_if`, `ret` or `unreachable`.
 - Each instruction has a source location for line info.
 - Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
+- `zero` is the zero value of every type, also of structs and arrays.
+- `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 
 The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it.
 

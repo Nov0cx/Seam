@@ -21,11 +21,15 @@ Const_Float :: struct {
     value: f64,
 }
 
+// The zero value of the instruction type. Also for structs, arrays, strings and slices.
+Zero :: struct {}
+
 // A null pointer is Const_Int 0 with a pointer type.
 Value :: union {
     Reg,
     Const_Int,
     Const_Float,
+    Zero,
     Slot,
     Global,
     Proc_Ref,
@@ -71,14 +75,19 @@ Op :: enum u8 {
     Ptr_Cast,
 
     // Memory. Aggregates load and store as one value.
+    // A string and a slice [] T are {data, count}: field index 0 and 1.
     Load,       // args[0] address
     Store,      // args[0] address, args[1] value; type is the stored type
     Field_Addr, // args[0] address of a struct, field index in index; type is the field type
     Index_Addr, // args[0] address of the first element, args[1] index; type is the element type
-    Extract,    // args[0] tuple, index in index
+    Extract,    // args[0] tuple, string or slice, index in index
 
     // Calls. args[0] is the callee; the result is a tuple for more than one result.
     Call,
+
+    // Writes args[0] to the standard output; type is its type.
+    // @Incomplete: remove when print is a module procedure with ..Any.
+    Print,
 
     // Terminators.
     Br,    // to then_block
@@ -199,7 +208,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

@@ -109,6 +109,8 @@ write_value :: proc(b: ^strings.Builder, m: ^Module, v: Value) {
         fmt.sbprintf(b, "%d", x.value)
     case Const_Float:
         fmt.sbprintf(b, "%v", x.value)
+    case Zero:
+        strings.write_string(b, "zero")
     case Slot:
         fmt.sbprintf(b, "s%d", x)
     case Global:
@@ -156,6 +158,7 @@ op_names := [Op]string{
     .Index_Addr  = "index_addr",
     .Extract     = "extract",
     .Call        = "call",
+    .Print       = "print",
     .Br          = "br",
     .Br_If       = "br_if",
     .Ret         = "ret",
