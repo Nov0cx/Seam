@@ -1,0 +1,100 @@
+// src/main.sm
+//
+// Binding happens at the import. RENDERER / TRACE come from build.sm via
+// add_build_string, so the command line still chooses the backend.
+
+#import "Basic";
+
+Platform :: #import "Platform"(impl = #if OS == .WINDOWS then "win32" else "linux_x11");
+
+#if TRACE {
+    Inner :: #import "Gfx"(impl = RENDERER, P = Platform, DEBUG_LABELS = true);
+    Gfx   :: #import "Gfx"(impl = "trace",  P = Platform, inner = Inner);
+} else {
+    Gfx   :: #import "Gfx"(impl = RENDERER, P = Platform);
+}
+
+// Baked at compile time by the bound impl's toolchain (SPIR-V for vulkan, DXIL for d3d12, ...).
+// A syntax error in the shader is reported at THIS line, via #caller_location.
+TRIANGLE_VS :: #run Gfx.compile_shader(#string SLANG
+    struct VOut { float4 pos : SV_Position; float4 color : COLOR; };
+    VOut main(float3 pos : POSITION, float4 color : COLOR) { VOut o; o.pos = float4(pos, 1); o.color = color; return o; }
+SLANG, .VERTEX);
+
+Vertex :: struct {
+    pos:   [3] f32;
+    color: [4] f32;
+}
+
+Push :: struct { time: f32; tint: Gfx.Color; }
+
+main :: () {
+    // Debug builds: every heap allocation in the program is tracked.
+    #if DEBUG {
+        tracker: Tracking_Allocator;
+        tracking_init(*tracker, heap);
+        push_allocator(tracking_allocator(*tracker));
+        defer if tracking_report(*tracker)  log_error("leaks found, see above");
+    }
+
+    // Long-lived renderer objects share one arena, freed when main returns.
+    gpu_arena: Arena;
+    arena_init(*gpu_arena, chunk_size = 256 * KiB);
+    defer arena_free(*gpu_arena);
+
+    window := Platform.create_window("hello triangle", 1280, 720);
+    defer Platform.destroy_window(window);
+
+    device: *Gfx.Device;
+    ok: bool;
+    with_allocator(arena_allocator(*gpu_arena)) {
+        device, ok = Gfx.create_device(window);    // the impl's New(Device) lands in the arena
+    }
+    if !ok { log_error("no GPU device"); return; }
+    defer Gfx.destroy_device(device);
+
+    vertices := Vertex.[
+        .{ .[ 0.0, -0.5, 0], .[1, 0, 0, 1] },
+        .{ .[ 0.5,  0.5, 0], .[0, 1, 0, 1] },
+        .{ .[-0.5,  0.5, 0], .[0, 0, 1, 1] },
+    ];
+
+    // Polymorphic #default proc: T is inferred as Vertex.
+    vbuf := Gfx.create_typed_buffer(device, vertices);    // Gfx.Typed_Buffer(Vertex)
+    defer Gfx.destroy_buffer(device, *vbuf.raw);
+
+    print("renderer: %, % vertices, % bytes\n", Gfx.IMPL_NAME, vbuf.count, vbuf.size);
+    // vbuf.handle   -> ERROR: Gfx.Buffer has no member 'handle' (impl fields are sealed)
+
+    t := 0.0;
+    running := true;
+    while running {
+        while true {
+            event, has := Platform.poll_event(window);
+            if !has break;
+            if event == {
+                case .Quit;     running = false;
+                case .Key_Down; if event.Key_Down.key == .ESCAPE  running = false;
+            }
+        }
+
+        frame := Gfx.begin_frame(device);
+        Gfx.clear(frame, .{0.1, 0.1, 0.12, 1});
+        Gfx.set_push_constants(frame, Push.{ t, .{1, 1, 1, 1} });   // polymorphic required proc
+        // Gfx.set_push_constants(frame, [64] u64.{});  -> ERROR: push constants max 128 bytes
+        Gfx.draw_typed(frame, *vbuf);
+
+        #if Gfx.SUPPORTS_MESH_SHADERS {
+            Gfx.draw_mesh_tasks(frame, 1, 1, 1);
+        }
+
+        Gfx.end_frame(device, frame);
+
+        // per-frame scratch: tprint, temp_c_string, with_temp_mark ... all freed here
+        title := tprint("hello triangle | % | t = %", Gfx.IMPL_NAME, t);
+        Platform.set_window_title(window, title);
+        reset_temporary_storage();
+
+        t += 1.0 / 60.0;
+    }
+}

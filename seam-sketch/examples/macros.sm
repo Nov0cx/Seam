@@ -1,0 +1,166 @@
+// examples/macros.sm
+//
+// Macros, Jai style: `#expand` procs are inlined at the call site, hygienic
+// by default. A backtick (`name) reaches into the CALLER's scope on purpose.
+// `Code` params are AST nodes, constant at compile time, and get pasted with #insert.
+
+#import "Basic";
+#import "Compiler";
+
+// ---------------------------------------------------------------------------
+// 1. Scope macro: the backtick-defer runs when the CALLER's scope ends.
+// ---------------------------------------------------------------------------
+
+profile_scope :: (name := "", loc := #caller_location) #expand {
+    __start := get_time();
+    `defer record_zone(ifx name else #procedure_name(-1), get_time() - __start, loc);
+    //                                 ^ NEW: -1 = name of the caller's procedure
+}
+
+load_level :: (path: string) {
+    profile_scope();                  // zone "load_level", closes at end of proc
+    {
+        profile_scope("parse");       // closes at end of this block
+        // ...
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Macros that declare variables in the caller.
+// ---------------------------------------------------------------------------
+
+read_or_return :: (path: string) #expand {
+    `data, `ok := read_entire_file(path);
+    if !`ok {
+        log_error("couldn't read %", path);
+        `return;                      // returns from the CALLER
+    }
+}
+
+load_config :: () {
+    read_or_return("config.txt");     // declares `data` and `ok` here
+    parse_config(cast(string) data);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Custom iteration: `for` over any type with a for_expansion macro.
+// ---------------------------------------------------------------------------
+
+Sparse_Set :: struct ($T: Type) {
+    dense:    [..] T;
+    entities: [..] u32;
+    sparse:   [..] s32;
+}
+
+for_expansion :: (set: *Sparse_Set($T), body: Code, flags: For_Flags) #expand {
+    BY_POINTER :: cast(bool)(flags & .POINTER);
+    REVERSE    :: cast(bool)(flags & .REVERSE);
+
+    #if REVERSE  range_start, range_end := set.dense.count - 1, 0;
+    else         range_start, range_end := 0, set.dense.count - 1;
+
+    for <=REVERSE i: range_start..range_end {
+        #if BY_POINTER  `it := *set.dense[i];
+        else            `it :=  set.dense[i];
+        `it_index := set.entities[i];          // index = entity id, not array slot
+        #insert(remove = { remove_at(set, i); }) body;
+    }
+}
+
+update_velocities :: (velocities: *Sparse_Set(Vector3), dt: float) {
+    for * velocities {
+        it.y -= 9.81 * dt;
+        if it_index == PLAYER && it.y < -50  remove;   // custom `remove` from #insert(remove=...)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. AST-inspecting macro: `check` walks its argument's code tree and, for a
+//    comparison, prints BOTH operands' values on failure.
+//    This version generates a STRING. examples/code_ast.sm shows the same
+//    macro returning Code (the preferred style).
+// ---------------------------------------------------------------------------
+
+check :: (condition: Code, loc := #caller_location) #expand {
+    if !(#insert condition) {
+        print("%:%: check failed: %\n", loc.fully_pathed_filename, loc.line_number,
+              #run code_to_string(condition));
+        #insert #run explain_operands(condition);
+        debug_break();
+    }
+}
+
+explain_operands :: (condition: Code) -> string #compile_time {
+    root := compiler_get_nodes(condition);
+    if root.kind != .BINARY_OPERATOR  return "";
+    op := cast(*Code_Binary_Operator) root;
+    if !is_comparison(op.operator_type)  return "";
+    l := code_to_string(op.left);
+    r := code_to_string(op.right);
+    // generates e.g.:  print("    left:  hp = %\n", hp);
+    return tprint(#string DONE
+        print("    left:  % = %%\n", %);
+        print("    right: % = %%\n", %);
+    DONE, l, l, r, r);
+}
+
+test_check :: () {
+    hp := 90;
+    max_hp := 80;
+    check(hp <= max_hp);
+    // examples/macros.sm:<line>: check failed: hp <= max_hp
+    //     left:  hp = 90
+    //     right: max_hp = 80
+}
+
+// ---------------------------------------------------------------------------
+// 5. Trailing-block syntax ("allocator blocks"). If a macro's LAST param is
+//    `body: Code` (or `Typed_Code`), it can be called with a block after the
+//    parens. Sugar for passing `#code { ... }`. With no other args the parens
+//    can be dropped:  unroll { ... }
+// ---------------------------------------------------------------------------
+
+// (the real with_allocator lives in modules/Memory/memory.sm)
+with_allocator :: (a: Allocator, body: Code) #expand {
+    __old := context.allocator;
+    context.allocator = a;
+    defer context.allocator = __old;
+    #insert body;
+}
+
+retry :: (times: int, body: Code) #expand {
+    for 1..times {
+        `attempt := it;
+        #insert(break = break) body;
+    }
+}
+
+build_frame :: (arena: *Arena) {
+    with_allocator(arena_allocator(arena)) {
+        names := NewArray(64, string);     // goes into the arena
+        // ...
+    }
+
+    retry(3) {
+        if connect("server:4000")  break;
+        log("attempt % failed", attempt);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Macros + interfaces: a macro can take an interface instance.
+//    Pairs begin/end calls of whatever Gfx instance you hand it.
+// ---------------------------------------------------------------------------
+
+Gfx_I :: #interface "Gfx";
+
+frame_scope :: ($G: Gfx_I, device: *G.Device) #expand {
+    `frame := G.begin_frame(device);
+    `defer G.end_frame(device, `frame);
+}
+
+// usage:
+//   frame_scope(Gfx, device);
+//   Gfx.clear(frame, .{0, 0, 0, 1});
+//   Gfx.draw(frame, 3);
+//   // end_frame runs automatically

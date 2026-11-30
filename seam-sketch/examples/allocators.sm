@@ -1,0 +1,246 @@
+// examples/allocators.sm
+//
+// The implicit context and the built-in allocators in use.
+// Everything here comes from modules/Memory (imported implicitly by the runtime).
+
+#import "Basic";
+
+// ---------------------------------------------------------------------------
+// 1. The implicit context: callees allocate with whatever the caller set.
+// ---------------------------------------------------------------------------
+
+split_words :: (s: string) -> [] string {
+    words: [..] string;                         // [..] grows with context.allocator
+    for part: split(s, " ")  if part  array_add(*words, part);
+    return words;
+}
+
+context_demo :: () {
+    a := split_words("the quick brown fox");    // heap (the default)
+    defer array_free(a);
+
+    with_allocator(temp) {
+        b := split_words("jumps over the lazy dog");   // temp: no free needed
+        print("% words\n", b.count);
+    }
+
+    push_allocator(temp);                       // rest of THIS scope uses temp
+    c := split_words("all temp from here on");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Extending the context: any module can add fields.
+// ---------------------------------------------------------------------------
+
+#add_context frame_index: u64 = 0;
+#add_context log_prefix:  string = "";
+
+log_line :: (msg: string) {
+    print("[%] %frame %: %\n", context.thread_index, context.log_prefix, context.frame_index, msg);
+}
+
+with_log_prefix :: (prefix: string, body: Code) #expand {
+    __old := context.log_prefix;
+    context.log_prefix = prefix;
+    defer context.log_prefix = __old;
+    #insert body;
+}
+
+prefix_demo :: () {
+    with_log_prefix("[audio] ") {
+        log_line("device opened");             // [0] [audio] frame 0: device opened
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Arena: one lifetime for a whole phase, freed in one go.
+// ---------------------------------------------------------------------------
+
+Level :: struct {
+    name:     string;
+    entities: [] Entity;
+    nav_mesh: *Nav_Mesh;
+}
+
+level_arena: Arena;
+
+load_level :: (path: string) -> *Level {
+    arena_reset(*level_arena);                  // drop the previous level, keep the chunks
+    with_allocator(arena_allocator(*level_arena)) {
+        level := New(Level);
+        src   := read_entire_file(path);        // into the arena too
+        level.name     = copy_string(path);
+        level.entities = parse_entities(src);
+        level.nav_mesh = build_nav_mesh(level.entities);
+        return level;                           // valid until the next load_level
+    }
+}
+
+compile_demo :: (src: string) {
+    arena: Arena;
+    arena_init(*arena, chunk_size = 4 * MiB);
+    defer arena_free(*arena);
+
+    with_allocator(arena_allocator(*arena)) {
+        tokens := tokenize(src);
+        mark := arena_mark(*arena);
+        ast := parse(tokens);
+        if !ast  arena_rewind(*arena, mark);    // parse failed: drop its partial tree, keep tokens
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Virtual arena: huge reservation, pages committed on demand, never moves.
+//    Good for "append forever, free all at the end" data where stable
+//    pointers matter (no reallocation means pointers into it stay valid).
+// ---------------------------------------------------------------------------
+
+Entity :: struct { id: u32; pos: [3] f32; parent: *Entity; }
+
+World :: struct {
+    storage:  Virtual_Arena;
+    entities: [..] Entity;          // grows in place: RESIZE on the last block never moves
+}
+
+world_init :: (w: *World) -> bool {
+    if !virtual_arena_init(*w.storage, reserve = 32 * GiB)  return false;
+    w.entities.allocator = virtual_arena_allocator(*w.storage);
+    return true;
+}
+
+spawn :: (w: *World, parent: *Entity) -> *Entity {
+    e := array_add(*w.entities);    // may grow the array...
+    e.parent = parent;              // ...but `parent` is still valid: STABLE_ADDRESSES
+    return e;
+}
+
+world_free :: (w: *World) {
+    virtual_arena_release(*w.storage);   // one call, all pages back to the OS
+}
+
+#assert caps(virtual_arena_allocator(null)) & .STABLE_ADDRESSES;
+
+// ---------------------------------------------------------------------------
+// 5. Temp allocator: per-thread scratch, reset once per frame.
+// ---------------------------------------------------------------------------
+
+frame :: (fps: float, file_name: string) {
+    label := tprint("fps: %", fps);             // temp
+    path  := temp_c_string(file_name);          // temp, for a C call
+    c_open(path);
+    draw_text(label);
+
+    // nested scratch that should not survive even until the frame ends
+    with_temp_mark {
+        histogram := NewArray(65_536, u32, allocator = temp);
+        build_histogram(histogram);
+        draw_histogram(histogram);
+    }                                           // rewound: the 256 KiB are reused next time
+}
+
+main_loop :: () {
+    while running {
+        frame(fps, "save.dat");
+        reset_temporary_storage();              // all temp data from this frame is gone
+        context.frame_index += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Tracking allocator: find leaks with their call sites (debug builds).
+// ---------------------------------------------------------------------------
+
+leak_check_demo :: () {
+    tracker: Tracking_Allocator;
+    tracking_init(*tracker);                    // wraps the current allocator (heap)
+
+    with_allocator(tracking_allocator(*tracker)) {
+        a := NewArray(100, u8);
+        b := New(Entity);
+        free(a.data);
+        // b is never freed
+    }
+
+    leaks := tracking_report(*tracker);
+    // leak: 32 bytes from examples/allocators.sm:<line of New(Entity)>
+    assert(leaks == 1);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Writing your own allocator: a fixed-size pool.
+// ---------------------------------------------------------------------------
+
+Pool :: struct {
+    memory:     [] u8;
+    block_size: s64;
+    free_list:  *Pool_Free;
+}
+Pool_Free :: struct { next: *Pool_Free; }
+
+pool_init :: (p: *Pool, block_size: s64, count: s64, backing := context.allocator) {
+    p.block_size = max(block_size, size_of(Pool_Free));
+    p.memory = NewArray(p.block_size * count, u8, backing);
+    for i: 0..count - 1 {
+        node := cast(*Pool_Free) (p.memory.data + i * p.block_size);
+        node.next = p.free_list;
+        p.free_list = node;
+    }
+}
+
+pool_allocator :: (p: *Pool) -> Allocator { return .{ pool_proc, p }; }
+
+pool_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, alignment: s64, data: *void) -> *void {
+    p := cast(*Pool) data;
+    if mode == {
+        case .ALLOCATE;
+            assert(size <= p.block_size, "pool block is % bytes, asked for %", p.block_size, size);
+            node := p.free_list;
+            if !node  return null;
+            p.free_list = node.next;
+            memset(node, 0, p.block_size);
+            return node;
+        case .FREE;
+            node := cast(*Pool_Free) old;
+            node.next = p.free_list;
+            p.free_list = node;
+            return null;
+        case .CAPS;
+            return cast(*void) cast(u64) (Allocator_Caps.FREE | .STABLE_ADDRESSES);
+    }
+    return null;     // RESIZE, FREE_ALL, MARK, REWIND unsupported
+}
+
+// ---------------------------------------------------------------------------
+// 8. C callbacks: no context in #c_call, so restore one.
+// ---------------------------------------------------------------------------
+
+saved_context: Context;
+
+install_callbacks :: () {
+    saved_context = context;                    // capture allocators, logger, temp storage
+    c_library_set_callback(on_c_event);
+}
+
+on_c_event :: (code: s32, user: *void) #c_call {
+    push_context saved_context {
+        log_line(tprint("C event %", code));   // allocator, temp and logger work again
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Interfaces and the context: impl code sees the caller's context too.
+// ---------------------------------------------------------------------------
+
+Platform :: #import "Platform"(impl = "win32");
+Gfx      :: #import "Gfx"(impl = "vulkan", P = Platform);
+
+gfx_demo :: (window: *Platform.Window) {
+    // Gfx.vulkan's create_device does `New(Device)`: with this, the Device
+    // struct lands in the arena instead of on the heap.
+    renderer_arena: Arena;
+    arena_init(*renderer_arena);
+    defer arena_free(*renderer_arena);          // destroy_device's free() is a no-op in an arena
+    with_allocator(arena_allocator(*renderer_arena)) {
+        device, ok := Gfx.create_device(window);
+    }
+}

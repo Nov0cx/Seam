@@ -1,0 +1,154 @@
+// examples/code_ast.sm
+//
+// Working with Code as a TREE, not strings. Both remain legal for #insert:
+//   #insert "x := 1;"       string: quick, parsed in place
+//   #insert some_code       Code:   built and changed as nodes
+//
+// Building blocks:
+//   #code expr  /  #code { stmts }   quasi-quote: produces a Code value
+//   #unquote(x)                              unquote inside #code: splices a Code or
+//                                     a constant (number, string, Type, ident)
+//   compiler_get_nodes(code)          Code -> *Code_Node tree (read)
+//   code_rewrite(code, visitor)       returns a NEW Code with nodes replaced
+//   make_ident / make_call / ...      build single nodes by hand
+//
+// Hygiene follows Jai macros: identifiers in a quasi-quote resolve where the
+// #code is WRITTEN, unless backticked (`name) to resolve at the insertion site.
+
+#import "Basic";
+#import "Compiler";
+
+// ---------------------------------------------------------------------------
+// 1. Quasi-quote basics: generate accessors.
+// ---------------------------------------------------------------------------
+
+make_getter :: (T: Type, field: string) -> Code #compile_time {
+    name := tprint("get_%", field);
+    F    := type_of_member(T, field);
+    return #code {
+        `#unquote(make_ident(name)) :: (self: *#unquote(T)) -> #unquote(F) {
+            return self.#unquote(make_ident(field));
+        }
+    };
+}
+
+Player :: struct { hp: s32; name: string; }
+#insert #run make_getter(Player, "hp");       // get_hp :: (self: *Player) -> s32
+#insert #run make_getter(Player, "name");     // get_name :: (self: *Player) -> string
+
+// ---------------------------------------------------------------------------
+// 2. `check` again, now returning Code instead of formatting strings.
+// ---------------------------------------------------------------------------
+
+check :: (condition: Code, loc := #caller_location) #expand {
+    if !(#insert condition) {
+        print("%:%: check failed: %\n", loc.fully_pathed_filename, loc.line_number,
+              #run code_to_string(condition));
+        #insert #run explain(condition);
+        debug_break();
+    }
+}
+
+explain :: (condition: Code) -> Code #compile_time {
+    root := compiler_get_nodes(condition);
+    if root.kind != .BINARY_OPERATOR  return #code {};
+    op := cast(*Code_Binary_Operator) root;
+
+    l, r := compiler_get_code(op.left), compiler_get_code(op.right);
+    return #code {
+        print("    left:  % = %\n", #unquote(code_to_string(l)), #unquote(l));
+        print("    right: % = %\n", #unquote(code_to_string(r)), #unquote(r));
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 3. SYNTACTIC rewrite: unroll a constant-range for loop.
+//    The body is copied N times with `it` replaced by a literal.
+// ---------------------------------------------------------------------------
+
+unroll :: (body: Code) #expand {
+    #insert #run unroll_loop(body);
+}
+
+unroll_loop :: (body: Code) -> Code #compile_time {
+    loop := compiler_get_nodes(body);
+    assert(loop.kind == .FOR, "unroll expects a for loop");
+    f := cast(*Code_For) loop;
+    lo, hi := constant_int(f.range_start), constant_int(f.range_end);   // compile error if not constant
+
+    out: [..] Code;
+    for i: lo..hi {
+        array_add(*out, code_rewrite(compiler_get_code(f.block), (n: *Code_Node) -> *Code_Node {
+            if is_ident(n, f.iterator_name)  return make_literal(i);
+            return n;                                     // unchanged
+        }));
+    }
+    return make_block(out);
+}
+
+dot4 :: (a: [4] f32, b: [4] f32) -> f32 {
+    r: f32;
+    unroll { for i: 0..3  r += a[i] * b[i]; }      // trailing-block call (see macros.sm)
+    // becomes: r += a[0]*b[0]; r += a[1]*b[1]; r += a[2]*b[2]; r += a[3]*b[3];
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// 4. TYPED rewrite: checked integer math in a block.
+//    `typed_body: Typed_Code` is typechecked in the caller's scope BEFORE the
+//    macro sees it, so nodes carry .type. Then + - * on integers are rewritten
+//    into overflow-checked calls. Floats stay as they are.
+// ---------------------------------------------------------------------------
+
+checked_math :: (body: Typed_Code, loc := #caller_location) #expand {
+    #insert #run make_checked(body);
+}
+
+make_checked :: (body: Typed_Code) -> Code #compile_time {
+    return code_rewrite(body, (n: *Code_Node) -> *Code_Node {
+        if n.kind != .BINARY_OPERATOR  return n;
+        op := cast(*Code_Binary_Operator) n;
+        if !is_integer(op.type)  return n;
+
+        fn := ifx op.operator_type == {
+            case #char "+"; "add_checked";
+            case #char "-"; "sub_checked";
+            case #char "*"; "mul_checked";
+            case;           "";
+        };
+        if !fn  return n;
+        // add_checked(a, b, loc) traps with the source location on overflow
+        return compiler_get_nodes(#code #unquote(make_ident(fn))(#unquote(op.left), #unquote(op.right), `loc));
+    });
+}
+
+total_cost :: (items: [] Item) -> u32 {
+    sum: u32;
+    with_allocator(temp) {          // allocator block (trailing-block sugar)
+        checked_math {
+            for items  sum += it.price * it.count;    // both ops checked
+        }
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Code across the build: the message loop can rewrite whole procedures.
+//    build.sm example: every proc marked @hot gets profiling inserted at
+//    its top, without the author touching the body.
+//
+//   case .TYPECHECKED;
+//     for tc.procedure_bodies {
+//       if !has_note(it.expression.header, "hot")  continue;
+//       body := it.expression.block;
+//       new_body := #code {
+//           profile_scope(#unquote(it.expression.header.name));
+//           #unquote(compiler_get_code(body));
+//       };
+//       compiler_modify_procedure(it.expression, new_body);   // re-typechecks
+//     }
+// ---------------------------------------------------------------------------
+
+simulate :: (world: *World, dt: f32) @hot {
+    // gets profile_scope("simulate"); injected by build.sm
+}

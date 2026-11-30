@@ -1,0 +1,72 @@
+# Seam
+
+A systems programming language with Jai/Odin syntax, Jai metaprogramming and one new feature: interface files (`.smi`) with implementations (`.sm`) that are bound at the import, statically or at runtime.
+
+Read `Seam Language Design.md` before any work. It is the specification. All syntax in it is a draft.
+
+## Current state
+
+- No compiler exists yet. The repository has the design document and `seam-sketch/`.
+- `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
+- The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
+
+## Layout
+
+- `Seam Language Design.md`: the specification, roadmap, compiler architecture, review proposals, decisions and open questions.
+- `seam-sketch/build.sm`: build metaprogram (Jai style message loop, `.INTERFACE_INSTANCE` messages, `@test` collection).
+- `seam-sketch/modules/<Name>/`: one module per folder. `<name>.smi` is the interface. `<impl>.sm` or `<impl>/<impl>.sm` is an implementation. The impl name is the file or folder name.
+- `seam-sketch/src/`: user programs (`main.sm` static binding, `main_dynamic.sm` `#dynamic` binding).
+- `seam-sketch/examples/`: one file per language feature (allocators, C interop, code trees, macros, meta).
+- `seam-sketch/tests/`, `seam-sketch/tools/`: test and tool programs written in Seam.
+
+## Design rules
+
+- The design document is the source of truth. When a sketch and the document do not agree, the document is correct. Update the sketch, or propose a change to the document.
+- A syntax or semantics change goes into the document first, then into the sketches. Update every sketch file that uses the changed construct.
+- Record each decision in the "Decided" table. Close the item in "Open" when it is decided. Do not decide an open question without the user.
+- Protect the type rules for interfaces: instance identity for opaque and partial types, shared types identical across instances, no implicit conversions between instances.
+- No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
+- Static and `#dynamic` binding use the same user code. A feature that breaks this needs a reason in the document.
+- Sketch code must be correct under the current design: only declared members, correct `#where` gates, `@creates` / `@destroys` on interface procs that create or destroy objects.
+
+## Compiler (when it starts)
+
+- Written in Odin. Frontend, Seam IR, IR interpreter for `#run`, custom x86-64 backend (COFF/ELF, CodeView/DWARF, unwind info), LLVM backend that writes `.ll` text. Read "Compiler architecture" first.
+- Seam IR has no LLVM or x86-64 types.
+- `#run` executes only in the interpreter. It never depends on a backend.
+- Use LLVM tools as test oracles: `llvm-mc --show-encoding` for encoder bytes, `llvm-objdump` and `llvm-readobj` for objects.
+- One pinned LLVM version. Do not link LLVM libraries.
+
+### Memory
+
+- Procs that return allocated memory take `allocator := context.allocator` as the last parameter.
+- Pick the allocator from the lifetime of the data. One arena per compiler phase or per work unit. `context.temp_allocator` memory never outlives its scope.
+- Debug builds use a tracking allocator. A leak is a bug.
+
+### Code style
+
+- Use Odin core and vendor library code when it gives the necessary function. Do not write your own version.
+- In chained conditions, put the fast and likely condition first.
+- Do not be overprotective.
+- 4 spaces indent.
+- Format Odin with Thor: `thor fmt -w <file or dir>`. The settings are in `.thor/odin-formatter.lua`.
+- Comments are short and precise. Describe only the current state of the code. No storytelling.
+- Use `@Tag` comments for todo items: `@Incomplete`, `@Investigate`, `@Bug`, `@Speed`. Add more tags when necessary. Do not use `@Tag` in documentation comments.
+- Every compiler error has a source location and a clear message. Errors that come from user code point at the user code (`#caller_location`).
+
+## Tests
+
+Before a test is written, list realistic inputs and usages. Test only cases that can break. No tests for trivial code.
+
+## English
+
+- Use ASD-STE100 Simplified Technical English.
+- Do not use em dashes.
+- Do not use adjectives that are not necessary.
+- Do not over-document. Write a guide only after its feature works.
+
+## Git
+
+- Work on `master`. Do not create branches.
+- Do not add Claude or any agent as a co-author. No `Co-Authored-By` line.
+- Commit in small, logical chunks with short and precise messages.

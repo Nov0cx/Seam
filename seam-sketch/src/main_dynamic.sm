@@ -1,0 +1,137 @@
+// src/main_dynamic.sm
+//
+// RUNTIME binding: all listed backends are compiled in; one is picked at startup.
+// Same interface, same user code. The differences are marked with <-- below.
+
+#import "Basic";
+
+Platform :: #import "Platform"(impl = "win32");
+Gfx      :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform);   // <--
+
+// The compiler generates for a #dynamic instance:
+//   Gfx.Impl         :: enum { D3D12; VULKAN; NULL; }    // from the file names
+//   Gfx.available    :: () -> [] Gfx.Impl                // impls whose #probe passed
+//   Gfx.select       :: (impl: Gfx.Impl) -> bool          // false if #probe fails
+//   Gfx.selected     :: () -> Gfx.Impl
+//   Gfx.impl(.X)     :: compile-time only: the static instance behind entry X,
+//                       for layout checks. Not callable at runtime (impls stay sealed).
+//
+// Calling any Gfx proc before a successful select() ALWAYS crashes (debug and
+// release) with a message like:
+//
+//   main_dynamic.sm:31: Gfx.create_device called before Gfx.select().
+//   Gfx is a #dynamic instance (main_dynamic.sm:9) of: d3d12, vulkan, null.
+//
+// Calling select() while an impl is selected also crashes. To switch, call
+// Gfx.unselect() first:
+//
+//   Gfx.unselect :: ()
+//     1. Checks the live-object counts kept by the dispatcher (from the
+//        @creates / @destroys notes in gfx.smi). If anything is still alive it
+//        ALWAYS crashes, listing what leaked and where it was created:
+//
+//          Gfx.unselect(): 2 objects from impl 'vulkan' still alive:
+//            Buffer  created at editor.sm:88  (create_typed_buffer)
+//            Shader  created at main_dynamic.sm:57
+//
+//        Creation sites are recorded in debug builds; release builds only
+//        report counts per type.
+//     2. Runs the impl's optional `#on_unselect` hook (drop global state,
+//        unload the driver library, ...).
+//     3. Returns to the "nothing selected" state. Any Gfx call now crashes
+//        until the next select().
+//
+// Interfaces whose create/destroy procs lack the notes still allow unselect(),
+// but it can't check for leaks; the compiler warns at the #dynamic import.
+
+// #run under #dynamic: compiled for every impl in the list, stored as a table.
+// Indexing by the selected impl happens automatically when you pass it on.
+TRIANGLE_VS :: #run Gfx.compile_shader(#string SLANG
+    float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, 1); }
+SLANG, .VERTEX);
+
+main :: () {
+    args := get_command_line_arguments();
+
+    choice := Gfx.Impl.D3D12;
+    if args.count > 1  choice = enum_from_string(Gfx.Impl, args[1]);
+
+    if !Gfx.select(choice) {                                    // <--
+        print("% unavailable, falling back\n", choice);
+        Gfx.select(Gfx.available()[0]);
+    }
+
+    window := Platform.create_window("dynamic", 1280, 720);
+    device, ok := Gfx.create_device(window);
+    if !ok return;
+
+    print("renderer: %\n", Gfx.IMPL_NAME);   // a runtime value now
+
+    // `#if Gfx.SUPPORTS_MESH_SHADERS`  -> ERROR: constant is runtime under #dynamic binding
+    if Gfx.SUPPORTS_MESH_SHADERS {                              // <--
+        // Allowed: the dispatcher for an #optional proc checks the selected
+        // impl and crashes with a message if the proc is missing.
+    }
+
+    vs := Gfx.create_shader(device, TRIANGLE_VS);   // picks the blob for the selected impl
+
+    // Gfx.set_push_constants(frame, x)
+    //   -> ERROR: required polymorphic proc 'set_push_constants' can't be called
+    //      through a #dynamic instance. Mark it #default in gfx.smi, or use a static import.
+
+    // Default polymorphic procs DO work: compiled once on the interface side.
+    data := float.[1, 2, 3, 4];
+    buf  := Gfx.create_typed_buffer(device, data, .UNIFORM);   // by value, max-size layout
+    defer Gfx.destroy_buffer(device, *buf.raw);
+    copy := buf;                                               // plain copy, same as static
+    #assert size_of(Gfx.Buffer) == max(size_of(Gfx.impl(.D3D12).Buffer),
+                                       size_of(Gfx.impl(.VULKAN).Buffer),
+                                       size_of(Gfx.impl(.NULL).Buffer));
+}
+
+// ---------------------------------------------------------------------------
+// Editor: hot-swap the renderer from a menu.
+// The app owns its GPU objects in one struct, so a swap is:
+// destroy everything -> unselect -> select -> recreate.
+// ---------------------------------------------------------------------------
+
+Gpu_State :: struct {
+    device: *Gfx.Device;
+    vs:     *Gfx.Shader;
+    quad:   Gfx.Typed_Buffer(Vertex2);
+}
+
+Vertex2 :: struct { pos: [2] f32; }
+
+create_gpu_state :: (window: *Platform.Window) -> Gpu_State, ok: bool {
+    s: Gpu_State;
+    ok: bool;
+    s.device, ok = Gfx.create_device(window);
+    if !ok  return s, false;
+    s.vs   = Gfx.create_shader(s.device, TRIANGLE_VS);
+    s.quad = Gfx.create_typed_buffer(s.device, Vertex2.[ .{.[0,0]}, .{.[1,0]}, .{.[1,1]}, .{.[0,1]} ]);
+    return s, true;
+}
+
+destroy_gpu_state :: (s: *Gpu_State) {
+    Gfx.destroy_buffer(s.device, *s.quad.raw);
+    Gfx.destroy_shader(s.device, s.vs);
+    Gfx.destroy_device(s.device);
+    s.* = .{};
+}
+
+switch_renderer :: (s: *Gpu_State, window: *Platform.Window, to: Gfx.Impl) -> bool {
+    if to == Gfx.selected()  return true;
+    from := Gfx.selected();
+
+    destroy_gpu_state(s);
+    Gfx.unselect();                 // crashes with a leak list if we forgot something
+
+    if !Gfx.select(to) {
+        log_error("% unavailable, staying on %", to, from);
+        Gfx.select(from);
+    }
+    new_state, ok := create_gpu_state(window);
+    s.* = new_state;
+    return ok;
+}

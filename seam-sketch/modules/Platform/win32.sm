@@ -1,0 +1,62 @@
+// modules/Platform/win32.sm
+
+#implements Platform, "win32";
+#where OS == .WINDOWS;
+
+#import "Windows";
+
+Window :: struct {
+    hwnd:        HWND;
+    width:       u32;
+    height:      u32;
+    event_queue: [..] Event;
+}
+
+create_window :: (title: string, width: u32, height: u32) -> *Window {
+    w := New(Window);
+    w.width, w.height = width, height;
+    w.hwnd = CreateWindowExW(0, CLASS_NAME, utf8_to_wide(title), WS_OVERLAPPEDWINDOW,
+                             CW_USEDEFAULT, CW_USEDEFAULT, xx width, xx height,
+                             null, null, GetModuleHandleW(null), w);
+    ShowWindow(w.hwnd, SW_SHOW);
+    return w;
+}
+
+destroy_window :: (window: *Window) { DestroyWindow(window.hwnd); free(window); }
+
+poll_event :: (window: *Window) -> Event, has_event: bool {
+    msg: MSG;
+    while PeekMessageW(*msg, null, 0, 0, PM_REMOVE) {
+        TranslateMessage(*msg);
+        DispatchMessageW(*msg);      // wndproc pushes into window.event_queue
+    }
+    if !window.event_queue.count  return .{}, false;
+    return pop_front(*window.event_queue), true;
+}
+
+window_size :: (window: *Window) -> u32, u32 { return window.width, window.height; }
+
+set_window_title :: (window: *Window, title: string) {
+    with_temp_mark {
+        SetWindowTextW(window.hwnd, utf8_to_wide(title, allocator = temp));   // wide copy is scratch
+    }
+}
+
+now_seconds :: () -> f64 {
+    counter: s64;
+    QueryPerformanceCounter(*counter);
+    return cast(f64) counter / cast(f64) perf_frequency;
+}
+
+read_entire_file :: (path: string, allocator := context.allocator) -> [] u8, bool { /* CreateFileW ... */ }
+
+// optional hooks this impl chooses to provide
+win32_hwnd :: (window: *Window) -> *void { return window.hwnd; }
+
+vulkan_create_surface :: (window: *Window, instance: *void) -> *void {
+    // vkCreateWin32SurfaceKHR(...)
+}
+
+#scope_file
+CLASS_NAME     :: #run utf8_to_wide("seam_window");
+perf_frequency: s64;     // set in an impl-level #init block (see open questions)

@@ -1,0 +1,53 @@
+// modules/Gfx/trace.sm
+//
+// A WRAPPER impl, written once and working for any inner impl.
+// Impls can take their own parameters, and a parameter can itself be an
+// interface instance. The body is generated from the interface's type info.
+//
+//   Inner :: #import "Gfx"(impl = "vulkan", P = Plat);
+//   Gfx   :: #import "Gfx"(impl = "trace", P = Plat, inner = Inner);
+
+#implements Gfx, "trace"(inner: Gfx);    // `inner` must be an instance of Gfx
+#where inner.P == P;                      // and must use the same Platform instance
+
+#import "Basic";
+#import "Compiler";
+
+// Forward all constants and types from inner. (`#forward` copies constants,
+// and makes opaque/partial types aliases of inner's.)
+#forward inner;
+
+// Generate one logging wrapper per interface procedure, including polymorphic
+// ones (the generated wrapper is polymorphic too).
+#insert #run generate_wrappers(type_info(#interface "Gfx"));
+
+// Returns Code (AST), built with quasi-quotes. See examples/code_ast.sm.
+generate_wrappers :: (iface: *Type_Info_Interface) -> Code #compile_time {
+    procs: [..] Code;
+    for proc: iface.procedures {
+        name := make_ident(proc.name);
+
+        if proc.kind == .DEFAULT  continue;    // defaults route through wrapped procs already
+        if proc.kind == .COMPILE_TIME {        // nothing to trace at runtime: forward directly
+            array_add(*procs, #code { `#unquote(name) :: inner.#unquote(name); });
+            continue;
+        }
+        if proc.kind == .OPTIONAL {
+            // only define the wrapper if the inner impl has the proc
+            array_add(*procs, #code {
+                #if #exists(inner.#unquote(name))  `#unquote(name) :: inner.#unquote(name);   // forward, untraced
+            });
+            continue;
+        }
+
+        args := param_idents(proc.type);       // [] Code
+        body := #code {
+            log("[gfx:%] %", inner.IMPL_NAME, #unquote(proc.name));
+            return inner.#unquote(name)(#unquote(..args));
+        };
+        // make_procedure copies the signature, including polymorph $T params
+        // and #modify blocks, so polymorphic procs wrap correctly.
+        array_add(*procs, make_procedure(proc.name, proc.type, body));
+    }
+    return make_block(procs, scope = .ENCLOSING);
+}

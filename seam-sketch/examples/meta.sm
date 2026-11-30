@@ -1,0 +1,168 @@
+// examples/meta.sm
+//
+// Compile-time metaprogramming, Jai style:
+//   #run         execute any code at compile time
+//   #insert      paste a string or Code into the program
+//   type_info    full reflection, including @notes
+//   #modify      run code on polymorph parameters (constraints, rewriting)
+//   #compile_time  procs that can only run inside the compiler
+
+#import "Basic";
+#import "Compiler";
+#import "Math";
+
+// ---------------------------------------------------------------------------
+// 1. Baking data with #run. The result is constant data in the binary.
+// ---------------------------------------------------------------------------
+
+CRC32_TABLE :: #run -> [256] u32 {
+    t: [256] u32;
+    for i: 0..255 {
+        c := cast(u32) i;
+        for 0..7  c = ifx c & 1 then 0xEDB88320 ^ (c >> 1) else c >> 1;
+        t[i] = c;
+    }
+    return t;
+}
+
+// Embed a file at compile time (asset path is relative to this file).
+FONT_DATA :: #run read_entire_file_or_fail(#filepath + "../assets/font.ttf");
+
+// ---------------------------------------------------------------------------
+// 2. Generating struct members: struct-of-arrays from any struct.
+// ---------------------------------------------------------------------------
+
+SOA :: struct ($T: Type, $N: int) {
+    #insert #run generate_soa_fields(T, N);
+}
+
+generate_soa_fields :: (T: Type, N: int) -> string #compile_time {
+    b: String_Builder;
+    info := cast(*Type_Info_Struct) type_info(T);
+    for info.members
+        print(*b, "%: [%] %;\n", it.name, N, type_to_string(it.type));
+    return builder_to_string(*b);
+}
+
+Particle :: struct { pos: Vector3; vel: Vector3; life: float; }
+particles: SOA(Particle, 4096);      // has .pos: [4096] Vector3, .vel: ..., .life: ...
+
+// ---------------------------------------------------------------------------
+// 3. Notes + reflection: one annotation drives serialization AND an editor UI.
+// ---------------------------------------------------------------------------
+
+Light :: struct {
+    color:     Vector3 @color @save;
+    intensity: float   @range(0, 100) @save;
+    radius:    float   @range(0.1, 50) @save;
+    shadow:    bool    @save;
+    dirty:     bool;                          // no @save: transient
+}
+
+// NEW: notes can take arguments, parsed as constant expressions,
+// instead of raw strings as in Jai.
+//   it.notes: [] Note  where  Note :: struct { name: string; args: [] Any; }
+
+save :: (b: *String_Builder, value: $T) {
+    #insert #run generate_save(T);
+}
+
+generate_save :: (T: Type) -> string #compile_time {
+    b: String_Builder;
+    for (cast(*Type_Info_Struct) type_info(T)).members {
+        if !has_note(it, "save")  continue;
+        print(*b, "write_field(b, \"%\", value.%);\n", it.name, it.name);
+    }
+    return builder_to_string(*b);
+}
+
+inspect :: (value: *$T) {
+    #insert #run generate_inspector(T);
+}
+
+generate_inspector :: (T: Type) -> string #compile_time {
+    b: String_Builder;
+    for (cast(*Type_Info_Struct) type_info(T)).members {
+        if      has_note(it, "color")  print(*b, "ui_color(\"%\", *value.%);\n", it.name, it.name);
+        else if has_note(it, "range") {
+            lo, hi := note_args(it, "range", float, float);
+            print(*b, "ui_slider(\"%\", *value.%, %, %);\n", it.name, it.name, lo, hi);
+        }
+        else if it.type.type == .BOOL  print(*b, "ui_checkbox(\"%\", *value.%);\n", it.name, it.name);
+    }
+    return builder_to_string(*b);
+}
+
+// ---------------------------------------------------------------------------
+// 4. #modify: constraints and rewriting of polymorph parameters.
+// ---------------------------------------------------------------------------
+
+lerp :: (a: $T, b: T, t: float) -> T
+#modify {
+    ti := cast(*Type_Info) T;
+    if ti.type == .FLOAT  return true;
+    if ti.type == .STRUCT && has_operator(T, "*", float) && has_operator(T, "+", T)  return true;
+    return false, tprint("lerp: % has no * float / + operators", T);
+}
+{
+    return a * (1 - t) + b * t;
+}
+
+// Rewriting: any integer type is widened to s64 so only one instance is generated.
+sum :: (values: [] $T) -> s64
+#modify { if (cast(*Type_Info) T).type == .INTEGER  T = s64; return true; }
+{ r: s64; for values r += it; return r; }
+
+// ---------------------------------------------------------------------------
+// 5. Metaprogramming over INTERFACES.
+// ---------------------------------------------------------------------------
+
+Gfx_I :: #interface "Gfx";
+
+// 5a. type_info on an interface: procs, constants, types, kinds, notes.
+//     Example: generate a Markdown API reference at compile time.
+#run write_entire_file("docs/gfx.md", generate_interface_docs(type_info(Gfx_I)));
+
+generate_interface_docs :: (iface: *Type_Info_Interface) -> string #compile_time {
+    b: String_Builder;
+    print(*b, "# %\n\n", iface.name);
+    for iface.parameters  print(*b, "- param `%: %`\n", it.name, type_to_string(it.type));
+    for iface.procedures {
+        tag := ifx it.kind == {
+            case .REQUIRED;     "";
+            case .DEFAULT;      " *(default)*";
+            case .OPTIONAL;     " *(optional)*";
+            case .COMPILE_TIME; " *(compile-time)*";
+        };
+        print(*b, "## `%`%\n```\n%\n```\n", it.name, tag, it.signature_text);
+    }
+    print(*b, "\nImplementations: %\n", iface.implementations);   // from file names
+    return builder_to_string(*b);
+}
+
+// 5b. type_info on an INSTANCE adds what the impl decided.
+#run {
+    Plat :: #import "Platform"(impl = "linux_x11");
+    VK   :: #import "Gfx"(impl = "vulkan", P = Plat);
+    info := type_info(VK);                               // Type_Info_Interface_Instance
+    print("% binds %, Buffer is % bytes, mesh shaders: %\n",
+          info.interface.name, info.impl_name, size_of(VK.Buffer), VK.SUPPORTS_MESH_SHADERS);
+}
+
+// 5c. Generic code that adapts to whatever an instance supports.
+draw_scene :: ($G: Gfx_I, frame: *G.Frame, scene: *Scene) {
+    #if #exists(G.draw_mesh_tasks) {
+        for scene.meshlets  G.draw_mesh_tasks(frame, it.groups, 1, 1);
+    } else {
+        for scene.meshes    { G.bind_vertex_buffer(frame, *it.vbuf); G.draw(frame, it.count); }
+    }
+}
+
+// 5d. NEW: generating an interface. `#interface` contents can come from
+//     #insert like anything else. Example: an RPC interface derived from a
+//     plain struct of procedure types. Impls: "local" (direct call),
+//     "remote" (serialize over a socket).
+//
+//   // modules/Game_Api/game_api.smi
+//   #interface Game_Api;
+//   #insert #run interface_from_proc_struct(Game_Api_Procs);

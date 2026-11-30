@@ -1,0 +1,64 @@
+// modules/Api_Gen/api_gen.sm
+//
+// Generators used by Game_Api. They return Code (the AST option), built with
+// quasi-quotes. See examples/code_ast.sm.
+
+#import "Basic";
+#import "Compiler";
+
+interface_from_spec :: (Spec: Type) -> Code #compile_time {
+    decls: [..] Code;
+    for member: struct_members(Spec) {
+        P := member.type;                      // a procedure type
+        array_add(*decls, #code {
+            `#unquote(make_ident(member.name)) :: #unquote(P);    // declaration with no body = required proc
+        });
+    }
+    return make_block(decls, scope = .ENCLOSING);   // declarations land in the interface's scope
+}
+
+call_id_enum :: (Spec: Type) -> Code #compile_time {
+    names: [..] Code;
+    for struct_members(Spec)  array_add(*names, make_ident(to_upper(it.name)));
+    return #code { `Call_Id :: enum u16 { #unquote(..names); } };   // #unquote(..x) splices a list
+}
+
+remote_impl_from_spec :: (Spec: Type) -> Code #compile_time {
+    procs: [..] Code;
+    for member: struct_members(Spec) {
+        info  := cast(*Type_Info_Procedure) member.type;
+        id    := make_ident(to_upper(member.name));
+        args  := param_idents(info);           // [] Code: one ident per param
+        mode  := ifx has_note(member, "unreliable") then #code .UNRELIABLE else #code .RELIABLE;
+
+        send := #code {
+            w := `Net.begin_message(#unquote(mode));
+            write(w, `Call_Id.#unquote(id));
+            #unquote(..map(args, a => #code write(w, #unquote(a));));
+        };
+
+        body: Code;
+        if !info.return_types.count {
+            body = #code { #unquote(send); `Net.send(w); };
+        } else {
+            R := info.return_types[0];
+            body = #code { #unquote(send); r := `Net.call_and_wait(w); return read(r, #unquote(R)); };
+        }
+
+        if has_note(member, "cached") {
+            frames := note_arg(member, "cached", "frames", int);
+            body = wrap_with_cache(member.name, args, frames, body);
+        }
+        if has_note(member, "rate_limit") {
+            per_s := note_arg(member, "rate_limit", "per_second", int);
+            body = #code { if !rate_ok(#unquote(member.name), #unquote(per_s)) return; #unquote(body); };
+        }
+
+        array_add(*procs, make_procedure(member.name, info, body));
+    }
+    return make_block(procs, scope = .ENCLOSING);
+}
+
+spec_hash :: (Spec: Type) -> u32 #compile_time {
+    return hash(type_to_string_full(Spec));    // includes notes
+}

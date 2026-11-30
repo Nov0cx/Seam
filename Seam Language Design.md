@@ -1,0 +1,759 @@
+# Seam Language Design
+
+Nov 30, 2026 · @Niklas
+
+## Overview
+
+Seam is a systems programming language with Jai/Odin-style syntax, Jai's metaprogramming and module system, and one new idea: **interface files**. An interface file (`.smi`) declares types, constants and procedures; one or more implementation files (`.sm`) provide them. Which implementation is used is chosen at the import, either at compile time (zero cost) or at runtime (generated dispatch).
+
+The point is to make platform layers, renderer backends and similar seams first-class: checked by the compiler, swappable per build or at startup, and invisible to user code.
+
+**Goals**
+
+- Platform and API-specific code behind a checked contract, with no `#if OS` scattered through user code
+- Zero overhead for compile-time binding: direct calls, real struct layouts
+- The same user code works for compile-time and runtime binding
+- Full compile-time metaprogramming that also understands interfaces
+- First-class C interop
+
+**Non-goals**
+
+- Runtime polymorphism as a general object system (no classes, no per-object vtables)
+- Hiding allocations or costs from the programmer
+
+**Influences:** Jai (syntax, `#run`, `#insert`, macros, build metaprogram, module parameters), Odin (simplicity, C interop), OCaml (`.ml`/`.mli` split), ML functors (instantiable modules).
+
+Seam is a working name. All syntax in this document is a draft.
+
+## Roadmap
+
+Seam is built in seven phases. Each phase only depends on earlier ones, so every phase ends with a usable language.
+
+| Phase | Features |
+| --- | --- |
+| 1. Core | Types, procedures, structs, pointers, arrays, generics, basic modules, implicit context, allocators (heap, arena, virtual arena, temp), C interop |
+| 2. Compile-time | `#run`, reflection, `#modify`, compile-time evaluation, typed notes, `#compiles` |
+| 3. Interfaces | `.smi`, `.sm`, static binding, instance identity, interface parameters |
+| 4. Metaprogramming | `#insert`, syntax trees, typed code, macros |
+| 5. Dynamic interfaces | Dispatch tables, selection, partial-type layout, lifecycle checks |
+| 6. Advanced interfaces | Wrappers, `#forward`, generated interfaces, runtime plugins |
+| 7. Ecosystem | C header parser, tooling, debugger, formatter, package and build ecosystem |
+
+Typed notes and `#compiles` sit in phase 2 because phase 3 already relies on them: `#where`, `@creates` / `@destroys` and the interface tests use them.
+
+## Compiler architecture
+
+The bootstrap compiler is written in Odin. The frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that writes IR as text.
+
+&#91;embedded content: compiler pipeline · one IR, three consumers\]
+
+The interpreter's results flow back into the frontend, which is how #insert and #modify shape the program before either backend sees it.
+
+| Part | Role | Notes |
+| --- | --- | --- |
+| Frontend | Parse, resolve, typecheck, bind interfaces | Also drives the build metaprogram and its message loop |
+| Seam IR | The one format every consumer reads | No LLVM or x64 types in it; designed to be easy to interpret |
+| IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs (needs libffi, dyncall or assembly thunks) |
+| x86-64 backend | Fast debug builds | Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
+| LLVM backend | Optimized release builds | Writes `.ll` text, compiled by `clang` / `llc`; one pinned LLVM version, no LLVM libraries linked |
+
+**Consequences of this choice**
+
+- The custom backend targets x86-64 only; other targets go through LLVM. An ARM64 backend would be a second encoder reading the same Seam IR.
+- The backend writes its own object files and debug info: COFF with CodeView sections (.debug$S, .debug$T) on Windows, ELF with DWARF on Linux. Line info comes first; locals and types follow. It also writes unwind info (.pdata / .xdata on Windows, .eh\_frame on Linux), which debuggers, profilers and crash handlers need to walk the stack.
+- `#run` never depends on a backend: it runs in the interpreter, so compile-time code behaves the same whichever backend builds the program.
+- LLVM's tools stay as test oracles: the encoder's bytes are checked against llvm-mc --show-encoding, and objects are checked with llvm-objdump and llvm-readobj. The backend can also print its output as assembly text for reading and diffing against the LLVM path.
+
+## Syntax and module system
+
+Syntax and modules follow Jai. Declarations use `::` for constants and `:=` for variables; directives start with `#`.
+
+```
+Vertex :: struct { pos: [3] f32; color: [4] f32; }
+
+add :: (a: s32, b: s32) -> s32 { return a + b; }
+
+main :: () {
+    x := 5;
+    defer print("bye\n");
+}
+```
+
+| Construct | Meaning |
+| --- | --- |
+| `#import "X"` | Import module X into this scope |
+| `X :: #import "X"` | Import into a named namespace |
+| `#import "X"(P = v)` | Module parameters, as in Jai |
+| `#load "file.sm"` | Pull another file into the current module |
+| `#run expr` | Execute at compile time |
+| `#scope_file` | Following declarations are file-private |
+
+**Files**
+
+| Extension | Contains |
+| --- | --- |
+| `.sm` | Ordinary source and implementations |
+| `.smi` | Interface files |
+
+**Module layout.** A module folder holds its interface and its implementations. Implementations are found by file name: `null.sm` is impl `"null"`, and a folder `vulkan/` with `vulkan.sm` inside is impl `"vulkan"` (for multi-file impls).
+
+```
+modules/Gfx/
+    gfx.smi          interface
+    null.sm          impl "null"
+    trace.sm         impl "trace" (wrapper)
+    vulkan/
+        vulkan.sm    impl "vulkan", #loads the rest of the folder
+        vk_memory.sm
+```
+
+## Interface files
+
+An interface file declares everything user code may touch; implementations are sealed behind it. It starts with `#interface Name(params);`. Parameters work like Jai module parameters and are visible to both the interface and every impl.
+
+```
+Platform :: #interface "Platform";      // the interface itself, not an instance
+
+#interface Gfx(P: Platform, DEBUG_LABELS := false, MAX_VERTEX_STREAMS := 4);
+```
+
+**Member kinds**
+
+| Kind | Written in the interface | Impl must | User code |
+| --- | --- | --- | --- |
+| Shared type | Full definition | Nothing | Full access; same type across all instances |
+| Opaque type | `Device :: struct #opaque;` | Define the whole struct | Pointer only |
+| Partial type | Public fields + `#impl;` slot | Append fields with `#fill` | Public fields only; by value |
+| Required constant | `MAX_FRAMES :: u32;` | Give a value | Constant at compile time (static binding) |
+| Required proc | Signature, no body | Provide a body with an exact match | Call |
+| Default proc | Body marked `#default` | May override | Call |
+| Optional proc | `#optional`, optionally `#required_if FLAG` | May omit (must provide if FLAG) | Must guard with `#if #exists(...)` |
+| Compile-time proc | `#compile_time` | Provide a body | Only inside `#run` |
+
+```
+Buffer :: struct {
+    size:  u64;
+    usage: Buffer_Usage;
+    #if DEBUG_LABELS  label: string;   // params can shape types
+    #impl;                               // impl fields go here
+}
+
+create_buffer  :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer  @creates;
+destroy_buffer :: (device: *Device, buffer: *Buffer)                           @destroys(buffer);
+
+create_typed_buffer :: (device: *Device, data: [] $T) -> Typed_Buffer(T) #default { ... }
+
+draw_mesh_tasks :: (frame: *Frame, x: u32, y: u32, z: u32) #optional #required_if SUPPORTS_MESH_SHADERS;
+
+compile_shader :: (source: string, stage: Shader_Stage) -> Shader_Blob #compile_time;
+```
+
+**Rules**
+
+- Default procs may only use interface members, never impl internals.
+- Compile-time procs let each impl bring its own toolchain: `#run Gfx.compile_shader(...)` produces SPIR-V, DXIL or MSL depending on the bound impl.
+- Interface files may use `#insert`, but only to produce declarations (see Metaprogramming).
+
+**Dependencies between interfaces are explicit.** An interface that needs another one takes it as a parameter. There is no implicit "the program's Platform".
+
+```
+Plat :: #import "Platform"(impl = "win32");
+Gfx  :: #import "Gfx"(impl = "vulkan", P = Plat);
+```
+
+## Implementations
+
+An implementation file starts with `#implements Interface, "name";`, where the name must match its file or folder name. It defines every required member with exactly the interface's signatures. Anything else in the file is private: users cannot reach impl fields or helper procs, and there is no escape hatch.
+
+```
+#implements Gfx, "vulkan";
+#where OS == .WINDOWS || OS == .LINUX;          // compile-time gate
+#where #exists(P.vulkan_create_surface);        // requirement on the Platform instance
+
+#import "Vulkan";                               // private to this impl
+
+IMPL_NAME             :: "vulkan";
+SUPPORTS_MESH_SHADERS :: true;
+
+Device :: struct { instance: VkInstance; logical: VkDevice; /* ... */ }
+Buffer :: #fill { handle: VkBuffer; allocation: Vk_Allocation; }
+
+create_buffer :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer { ... }
+```
+
+**Directives**
+
+| Directive | Purpose |
+| --- | --- |
+| `#where cond` | Compile error if bound where cond is false (OS, required hooks on dependencies) |
+| `#fill { ... }` | Fields appended to a partial type |
+| `#probe () -> bool` | Runtime availability check, used by `Gfx.available()` and `Gfx.select()` |
+| `#on_unselect ()` | Runs on `Gfx.unselect()`, after the leak check |
+| `#forward inner` | Wrapper impls: copy constants and alias types from another instance |
+
+**Impl parameters.** An impl can take its own parameters, including another instance of the same interface. This allows generic wrapper impls:
+
+```
+#implements Gfx, "trace"(inner: Gfx);
+#where inner.P == P;
+#forward inner;
+#insert #run generate_wrappers(type_info(#interface "Gfx"));   // one logging wrapper per proc
+```
+
+Impls may also satisfy procs directly with foreign C symbols (see C interop).
+
+## Binding: static and dynamic
+
+An interface is bound at the import, through the implicit `impl` parameter. One name binds statically; `#dynamic` with a list binds at runtime. User code is the same in both cases, apart from `select()` and `#if` on impl constants.
+
+```
+// static: direct calls, zero cost
+Gfx :: #import "Gfx"(impl = "vulkan", P = Platform);
+
+// chosen by the build (RENDERER comes from build.sm via add_build_string)
+Gfx :: #import "Gfx"(impl = RENDERER, P = Platform);
+
+// runtime: all listed impls compiled in, one picked at startup
+Gfx :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform);
+```
+
+**Static vs dynamic**
+
+| Aspect | Static | `#dynamic` |
+| --- | --- | --- |
+| Calls | Direct, inlinable | Through a generated dispatch table |
+| Impl constants | Compile-time; `#if` works | Read-only runtime values; `#if` is an error |
+| Partial types | Exact impl layout | Max-size layout (below) |
+| Required polymorphic procs | Allowed | Compile error; defaults still work |
+| `#compile_time` procs | Run once for the bound impl | Run once per listed impl; result is a per-impl table |
+| Optional procs | `#if #exists(...)` | Runtime check; crashes if missing |
+| `@creates` / `@destroys` | Ignored | Live-object counts for `unselect()` |
+
+**Generated API for `#dynamic` instances**
+
+| Name | Meaning |
+| --- | --- |
+| `Gfx.Impl` | Enum of the listed impls, from their file names |
+| `Gfx.available()` | Impls whose `#probe` passed |
+| `Gfx.select(impl) -> bool` | Activate an impl; false if `#probe` fails |
+| `Gfx.selected()` | The active impl |
+| `Gfx.unselect()` | Leak check, `#on_unselect`, back to nothing selected |
+| `Gfx.impl(.X)` | Compile-time only: the static instance behind entry X, for layout checks |
+
+**Select rules (always enforced, debug and release)**
+
+- Any interface call with nothing selected crashes with a message naming the proc, the call site, the import line and the impl list.
+- `select()` while an impl is selected crashes. Switching requires `unselect()` first.
+- `unselect()` crashes if objects created through the current impl are still alive. Debug builds list each object with its creation site; release builds give counts per type. Liveness comes from `@creates` / `@destroys` notes in the interface; without them `unselect()` cannot check leaks and the compiler warns at the import.
+
+&#91;embedded content: #dynamic instance lifecycle · 3 states, 3 crash paths\]
+
+The only legal path from one impl to another runs through unselect(), and only when every object from the old impl has been destroyed.
+
+```
+Gfx.unselect(): 2 objects from impl 'vulkan' still alive:
+  Buffer  created at editor.sm:88  (create_typed_buffer)
+  Shader  created at main_dynamic.sm:57
+```
+
+**Max-size layout.** Under `#dynamic`, a partial type such as `Gfx.Buffer` takes the largest size and alignment of all listed impls. Public fields keep the same offsets in every impl. The `#fill` area is a fixed block that each impl reads with its own layout. Value semantics stay the same as static binding: no boxing, no hidden allocation, copies are copies. The compiler reports the result:
+
+```
+note: Gfx.Buffer (#dynamic at main_dynamic.sm:9)
+      d3d12 64 B | vulkan 48 B | null 32 B  ->  64 B, align 8
+```
+
+Opaque types are pointer-only in both modes and need no special layout.
+
+## Multiple instances and type identity
+
+An interface can be imported several times, with different impls or parameters, the same way a Jai module can be loaded more than once. Each import is its own namespace.
+
+```
+Ref  :: #import "Gfx"(impl = "null",   P = Platform);
+Real :: #import "Gfx"(impl = "vulkan", P = Platform, DEBUG_LABELS = true);
+```
+
+**Type identity**
+
+| Type | Identity | Example |
+| --- | --- | --- |
+| Shared types | One per interface | `Ref.Color == Real.Color` |
+| Opaque and partial types | One per instance | `Ref.Buffer != Real.Buffer` |
+| Polymorphic types over instance types | One per instance | `Ref.Typed_Buffer(V) != Real.Typed_Buffer(V)` |
+
+Passing a `Ref.Buffer` to a `Real` proc is a compile error, so objects from different backends cannot be mixed by accident.
+
+**Generic over instances.** `#interface "Gfx"` names the interface itself. Used as a constraint, `$G: Gfx` accepts any instance and is instantiated once per instance:
+
+```
+Gfx :: #interface "Gfx";
+
+run :: ($G: Gfx, device: *G.Device, buf: *G.Typed_Buffer($T), color: Gfx.Color) {
+    frame := G.begin_frame(device);
+    G.clear(frame, color);
+    G.draw_typed(frame, buf);
+    G.end_frame(device, frame);
+}
+```
+
+**Principles to protect.** The type system around interfaces is the part of the design to protect most.
+
+- Instance-specific identity for opaque and partial types prevents a subtle class of bugs: passing a resource from one backend into another.
+- Shared types stay identical across instances, so plain data such as `Color` needs no conversion.
+- There are no implicit conversions between instances, ever.
+- `$G: Gfx` constraints give abstraction over backends without inheritance, classes or a trait system.
+
+**What counts as the same instance.** An instance is identified by its interface, its impl and every argument. Two imports with identical arguments are the same instance, even in different files. Otherwise every file that imports `Gfx` would get its own incompatible `Gfx.Buffer`, and passing a buffer between two files of one program would fail to compile. To get a separate instance with the same arguments on purpose, mark the import: `#import "Gfx"(impl = "vulkan", P = Plat) #distinct`.
+
+## Generics
+
+Generics are Jai polymorphs: `$T` introduces a type parameter that is inferred at the call site, and each distinct `T` gets its own instance. `#modify` runs compile-time code on the parameters, either to reject them with a message or to rewrite them.
+
+```
+lerp :: (a: $T, b: T, t: float) -> T
+#modify {
+    if (cast(*Type_Info) T).type == .FLOAT  return true;
+    return false, tprint("lerp: % has no * float / + operators", T);
+}
+{ return a * (1 - t) + b * t; }
+
+// rewrite: every integer type shares one s64 instance
+sum :: (values: [] $T) -> s64
+#modify { if (cast(*Type_Info) T).type == .INTEGER  T = s64; return true; }
+{ r: s64; for values r += it; return r; }
+```
+
+**Generics in interfaces**
+
+| Member | Static binding | `#dynamic` binding |
+| --- | --- | --- |
+| Polymorphic struct, e.g. `Typed_Buffer($T)` | Yes | Yes |
+| Required polymorphic proc | Yes; each impl is instantiated per `T`; `#modify` is inherited by impls | Compile error at the call: an endless family of procs cannot go in a dispatch table |
+| Polymorphic `#default` proc | Yes | Yes: compiled on the interface side, calling only non-polymorphic members |
+| `$G: Gfx` instance parameter | Yes | Yes |
+
+```
+// required polymorphic proc with an inherited constraint
+set_push_constants :: (frame: *Frame, value: $T)
+    #modify { return size_of(T) <= 128, "push constants max 128 bytes"; };
+```
+
+## Context and allocators
+
+Every Seam procedure receives an implicit `context`, as in Jai and Odin. It carries the allocator, the temp allocator, the logger and other per-thread state. Code that allocates uses `context.allocator` unless told otherwise, so the caller decides where memory comes from without threading an allocator through every call.
+
+### The context
+
+```
+Context :: struct {
+    allocator:          Allocator;            // default for New, NewArray, array_add, ...
+    temporary_storage:  *Temporary_Storage;   // per-thread temp arena
+    logger:             Logger;
+    assertion_failed:   Assertion_Proc;
+    thread_index:       u32;
+    // + fields added with #add_context
+}
+```
+
+| Rule | Detail |
+| --- | --- |
+| Passing | A hidden pointer parameter on every Seam procedure; one register, no copying |
+| Scope | `push_context c { ... }` swaps the whole context for a block; `push_allocator(a)` swaps just the allocator |
+| Extension | `#add_context name: T = default;` in any module adds a field, as in Jai |
+| Threads | A new thread starts from a copy of the parent's context with its own temp storage |
+| C | `#c_call` procs have no context; callbacks from C restore one with `push_context` |
+| Exported instances | Entry points made by `#export_instance` create a default context on entry, so C callers need nothing extra |
+| Compile time | `#run` code gets a compile-time context whose allocators belong to the interpreter |
+
+```
+load_level :: (path: string) -> Level {
+    // everything allocated in here, by any callee, goes into the level arena
+    with_allocator(arena_allocator(*level_arena)) {
+        return parse_level(path);
+    }
+}
+```
+
+### The allocator protocol
+
+An allocator is a value: a procedure plus a data pointer. That makes it different from an interface instance, which is chosen per import, not per value. Several arenas of the same kind live side by side.
+
+```
+Allocator_Mode :: enum u8 { ALLOCATE; RESIZE; FREE; FREE_ALL; MARK; REWIND; CAPS; }
+
+Allocator_Proc :: #type (mode: Allocator_Mode, size: s64, old_size: s64,
+                         old_memory: *void, alignment: s64, data: *void) -> *void;
+
+Allocator :: struct { proc: Allocator_Proc; data: *void; }
+```
+
+`CAPS` reports what an allocator supports (individual `FREE`, `MARK` / `REWIND`, stable addresses), so code can check instead of assuming.
+
+### Built-in allocators
+
+| Allocator | Backing | Free one | Free all | Addresses stable | Use |
+| --- | --- | --- | --- | --- | --- |
+| Heap | OS / malloc | Yes | No | Yes | Default `context.allocator` |
+| Arena | Fixed buffer or growing chunks | No | Yes, plus mark / rewind | Yes | Per-level, per-request, per-phase data |
+| Virtual arena | One reserved address range, pages committed on demand | No | Yes, plus mark / rewind | Yes, never moves | Big or unbounded data with one lifetime |
+| Temp | Per-thread virtual arena | No | Yes, `reset_temporary_storage()` | Until reset | Scratch data for one frame or one call |
+| Tracking | Wraps another allocator | As the wrapped one | As the wrapped one | As the wrapped one | Debug: leaks and double frees with call sites |
+
+**Arena**
+
+```
+arena: Arena;
+arena_init(*arena, chunk_size = 1 * MiB, backing = context.allocator);   // grows in chunks
+defer arena_free(*arena);
+
+with_allocator(arena_allocator(*arena)) {
+    mark := arena_mark(*arena);
+    tokens := tokenize(src);           // into the arena
+    ast    := parse(tokens);
+    arena_rewind(*arena, mark);        // drop both at once
+}
+```
+
+**Virtual arena.** It reserves a large address range up front and commits memory page by page as it grows. Nothing is ever copied or moved, so pointers into it stay valid for its whole life, and growth needs no chunk list.
+
+```
+va: Virtual_Arena;
+virtual_arena_init(*va, reserve = 64 * GiB, commit_step = 64 * KiB);   // reserves, commits nothing yet
+defer virtual_arena_release(*va);
+
+entities := NewArray(1_000_000, Entity, allocator = virtual_arena_allocator(*va));
+// only the touched pages are committed; the array never moves
+```
+
+The page operations come from an interface, so the virtual arena is itself an example of Seam's interfaces:
+
+```
+// modules/Os_Memory/os_memory.smi
+#interface Os_Memory;
+PAGE_SIZE :: u64;
+reserve  :: (size: u64) -> *void;
+commit   :: (base: *void, size: u64) -> bool;
+decommit :: (base: *void, size: u64);
+release  :: (base: *void, size: u64);
+// impls: win32.sm (VirtualAlloc / VirtualFree), posix.sm (mmap / mprotect / munmap)
+```
+
+**Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `temp` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame.
+
+```
+while running {
+    label := tprint("fps: %", fps);           // temp
+    path  := temp_c_string(file_name);        // temp
+    draw_frame();
+    reset_temporary_storage();                // everything from this frame is gone
+}
+
+// scoped: allocate freely, rewind at the end of the block
+with_temp_mark {
+    big := NewArray(100_000, u8, allocator = temp);
+    process(big);
+}                                            // rewound here, earlier temp data survives
+```
+
+**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`. Debug builds can install it as the default for the whole program, the same way the `@creates` notes track interface objects.
+
+## Metaprogramming
+
+Any Seam code can run at compile time, and its results can become data, declarations or whole procedures. The base is Jai's model; the additions are typed notes, code built as syntax trees, and interface awareness.
+
+**Building blocks**
+
+| Feature | Purpose |
+| --- | --- |
+| `#run expr` | Execute at compile time; result is baked into the binary |
+| `#insert "string"` | Paste source text, parsed in place |
+| `#insert code` | Paste a `Code` value (syntax tree) |
+| `type_info(T)` | Full reflection, including notes |
+| `@note(args)` | Typed notes on declarations and fields; args are constant expressions |
+| `#modify` | Run code on polymorph parameters |
+| `#compile_time` | Procs that may only run inside the compiler |
+| `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
+| `#caller_location` | Source location of the caller; used for errors that point at the user's code |
+
+```
+CRC32_TABLE :: #run -> [256] u32 { ... };
+
+Light :: struct {
+    color:     Vector3 @color @save;
+    intensity: float   @range(0, 100) @save;
+    dirty:     bool;                         // no @save: transient
+}
+
+save    :: (b: *String_Builder, value: $T) { #insert #run generate_save(T); }
+inspect :: (value: *$T)                    { #insert #run generate_inspector(T); }
+```
+
+**Code as syntax trees.** `Code` values can be read, built and changed, not just pasted as strings.
+
+| Tool | Purpose |
+| --- | --- |
+| `#code expr` / `#code { ... }` | Quasi-quote: produces a `Code` value |
+| `#unquote(x)` | Inside `#code`: splice a `Code`, constant, `Type` or identifier |
+| `#unquote(..list)` | Splice a list |
+| `compiler_get_nodes(code)` | Read the tree |
+| `code_rewrite(code, visitor)` | Return a new `Code` with nodes replaced |
+| `make_ident`, `make_call`, `make_procedure`, `make_block` | Build nodes directly |
+| `Typed_Code` parameter | Typechecked in the caller's scope first, so nodes carry `.type` |
+
+Identifiers in a quasi-quote resolve where the `#code` is written, unless backticked to resolve at the insertion site (Jai macro hygiene).
+
+```
+make_checked :: (body: Typed_Code) -> Code #compile_time {
+    return code_rewrite(body, (n: *Code_Node) -> *Code_Node {
+        if n.kind != .BINARY_OPERATOR  return n;
+        op := cast(*Code_Binary_Operator) n;
+        if !is_integer(op.type) || op.operator_type != #char "+"  return n;
+        return compiler_get_nodes(#code add_checked(#unquote(op.left), #unquote(op.right), `loc));
+    });
+}
+```
+
+**Interfaces in metaprogramming**
+
+- `type_info(#interface "Gfx")` lists parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name.
+- `type_info(instance)` adds what the bound impl decided: name, constant values, sizes.
+- `#compile_time` interface procs let each impl bring its own toolchain, such as shader compilers.
+- Generated wrapper impls (`trace.sm`) are built from interface type info.
+
+**Generated interfaces.** An `.smi` may use `#insert`, limited to declarations. Generation runs before any impl is checked, and `seam --expand file.smi` prints the expanded interface. Example: one spec struct produces the interface, a call-ID enum and the network impl.
+
+```
+// spec.sm
+Api_Spec :: struct {
+    spawn:   (kind: Entity_Kind, pos: Vector3) -> Entity_Id;
+    get_pos: (id: Entity_Id) -> Vector3            @cached(frames = 1);
+    set_pos: (id: Entity_Id, pos: Vector3)         @unreliable;
+}
+
+// game_api.smi
+#interface Game_Api(Net: #interface "Net");
+#load "spec.sm";
+#insert #run interface_from_spec(Api_Spec);
+#insert #run call_id_enum(Api_Spec);
+```
+
+**Build metaprogram.** `build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.INTERFACE_INSTANCE`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `check_all_implementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
+
+## Macros
+
+Macros are Jai macros: `#expand` procs are inlined at the call site and are hygienic. A backtick (`` `name ``) reaches into the caller's scope on purpose: to declare variables there, `defer` until the caller's scope ends, or `return` from the caller.
+
+```
+profile_scope :: (name := "", loc := #caller_location) #expand {
+    __start := get_time();
+    `defer record_zone(ifx name else #procedure_name(-1), get_time() - __start, loc);
+}
+
+read_or_return :: (path: string) #expand {
+    `data, `ok := read_entire_file(path);
+    if !`ok { log_error("couldn't read %", path); `return; }
+}
+```
+
+**Custom iteration.** A `for_expansion` macro makes any type iterable, including `*` (by pointer), `<` (reverse) and custom statements such as `remove`:
+
+```
+for_expansion :: (set: *Sparse_Set($T), body: Code, flags: For_Flags) #expand {
+    for i: 0..set.dense.count - 1 {
+        `it       := *set.dense[i];
+        `it_index := set.entities[i];
+        #insert(remove = { remove_at(set, i); }) body;
+    }
+}
+```
+
+**Trailing blocks.** If a macro's last parameter is `body: Code` or `body: Typed_Code`, it can be called with a block after the parentheses. Parentheses can be dropped when there are no other arguments. This is the syntax for allocator blocks and similar scoped constructs.
+
+```
+with_allocator(arena_allocator(arena)) {
+    names := NewArray(64, string);    // allocated in the arena
+}
+
+unroll { for i: 0..3  r += a[i] * b[i]; }
+
+checked_math {
+    for items  sum += it.price * it.count;
+}
+```
+
+**Macros and interfaces.** A macro can take an instance parameter:
+
+```
+frame_scope :: ($G: Gfx_I, device: *G.Device) #expand {
+    `frame := G.begin_frame(device);
+    `defer G.end_frame(device, `frame);
+}
+```
+
+## C interop
+
+C interop follows Jai: libraries are declared with `#library` / `#system_library`, functions with `#foreign`. Plain structs use the C layout by default. Seam adds header-driven bindings and ways to connect C to interfaces.
+
+```
+stb_image :: #library "vendor/stb_image";
+libc      :: #system_library "libc";
+
+stbi_load :: (filename: *u8, x: *s32, y: *s32, ch: *s32, desired: s32) -> *u8 #foreign stb_image;
+c_malloc  :: (size: u64) -> *void #foreign libc "malloc";          // renamed symbol
+printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
+```
+
+| Feature | Purpose |
+| --- | --- |
+| `#c_variadic` | C varargs, distinct from Seam's `..Any` |
+| `#c_call` | C calling convention; no implicit `context` |
+| `push_context ctx { ... }` | Restore a Seam context inside a C callback |
+| `#c_layout` | Struct must match C; checked against the header when bindings are generated |
+| `#bits N` | Bitfields, for C interop only |
+| `temp_c_string(s)` | Seam strings are `{count, data}`, not NUL-terminated |
+| `#export "name"` | Export a proc with C ABI |
+| `write_c_header(path, procs)` | Generate a header for exported procs |
+
+**Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `size_of` / `offset_of` asserts:
+
+```
+#insert #run c_bindings("vendor/miniaudio.h", .{
+    library = "miniaudio", include = .["ma_*", "MA_*"], verify_layouts = true,
+});
+```
+
+**C and interfaces**
+
+1. **Foreign impls.** An impl may satisfy interface procs directly with foreign symbols, with signatures still checked against the `.smi`:
+
+   ```
+   #implements Audio, "fmod";
+   play :: (sound: *Sound, volume: f32) #foreign fmod "fmod_shim_play";
+   ```
+2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Opaque types become incomplete C types; partial types become structs with public fields and a byte block. Polymorphic and `#compile_time` procs are skipped.
+3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["vulkan", #plugin "gfx_*.dll"]`. Plugin sizes are unknown at compile time, so partial types must declare `#plugin_size(N)` as an upper bound.
+
+## Design review: points to tighten
+
+A review of the draft named five areas that need more precision. Each entry below gives the concern, a response, and a proposal to accept or reject.
+
+### A. Partial types under dynamic binding
+
+**Concern:** the max-size layout raises questions about alignment, copying of ownership-bearing state, the ABI of runtime plugins, and versioning.
+
+**Response:** copying isn't specific to dynamic binding. A statically bound `Buffer` already copies bit for bit, and two copies then share one `VkBuffer` handle, the same as copying a pointer. Max-size layout keeps that behavior and doesn't make it worse. The concern is real, but it is about ownership, not about storage, and the two should be specified separately, as the review suggests.
+
+I disagree with making resource types non-copyable by default. Seam is Jai-shaped: structs are plain data, and there are no move semantics or destructors. A default copy ban would require move semantics for every return by value, which is an ownership system through the back door.
+
+**Proposal:**
+
+1. **Storage rule.** Public fields keep their declared offsets. The `#fill` block starts at the end of the public fields, rounded up to the largest fill alignment among the listed impls, and is as large as the largest fill. Each impl's code is compiled against its own fill layout at that offset.
+2. **Ownership rule, opt-in.** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
+3. **Plugins.** An interface used with plugins declares `PLUGIN_ABI :: N;`. A plugin exports the value it was built against, and `select()` refuses a mismatch. `#plugin_size(N)` is part of that versioned contract: growing it is an ABI break.
+
+### B. `@creates` / `@destroys`
+
+**Concern:** annotations can be wrong, for example when an implementation creates a resource through an unannotated helper, and their semantics are undefined.
+
+**Response:** the notes sit on the interface, not on impls, and live-object counting happens in the generated dispatcher at the interface boundary. Helpers inside an impl are invisible to it, so the helper case can't occur: a user can only obtain a `Buffer` through an interface proc. The risk that remains is a wrong or missing note in the `.smi`. The compiler can check that.
+
+**Proposal:** the compiler checks the notes.
+
+- Every interface proc that returns an opaque or partial type must carry `@creates` or `@borrows` (returns an existing object). Missing either is a compile error.
+- Every type that is ever created must have exactly one `@destroys` proc.
+
+**Defined semantics:**
+
+| Case | Rule |
+| --- | --- |
+| Creation can fail | `@creates(when = ok)` names the success flag; a null pointer also counts as failure. Failed creations aren't counted. |
+| Moves and copies between variables | Not tracked: counts are per object, not per variable. |
+| Passing to another instance | A compile error already: instance identity. |
+| Destroyed twice | Debug: the dispatcher keeps a set of live objects and crashes with both destruction sites. Release: a counter below zero crashes. |
+| Ownership transfer between threads or systems | Not modeled; out of scope for the counter. |
+
+Later, `#no_copy` from A combined with `@creates` could grow into compiler-checked linear resources. Until then this table is the contract.
+
+### C. Optional procedures under dynamic binding
+
+**Concern:** a missing optional proc crashing at runtime is too easy to miss.
+
+**Response:** agreed. Under static binding `#if #exists(...)` is checked at compile time, so the crash is purely a dynamic-binding problem.
+
+**Proposal:** on a `#dynamic` instance, calling an optional proc outside a guard is a compile error. Two guards count:
+
+- `if Gfx.has(.draw_mesh_tasks) { ... }`, where `has` is generated per instance and takes an enum of the optional procs.
+- `if Gfx.SUPPORTS_MESH_SHADERS { ... }`, when the proc is linked to that constant through `#required_if`.
+
+With that rule, the runtime crash path only remains as a safety net and can't happen in code that compiles.
+
+### D. `#forward`
+
+**Concern:** forwarding must be simple and precise, not magic.
+
+**Response:** agreed. `#forward` is defined purely at the declaration level.
+
+**Proposal:** `#forward inner;` generates, for each interface member the wrapper does not declare itself:
+
+| Member | Generated |
+| --- | --- |
+| Constant | `NAME :: inner.NAME;` |
+| Opaque or partial type | An alias of `inner`'s type |
+| Required or default proc | `name :: inner.name;` |
+| Optional proc | `name :: inner.name;` only if `inner` has it, so the wrapper's optional procs mirror `inner`'s |
+
+A declaration in the wrapper always wins. Nothing else is generated. `seam --expand` shows the result.
+
+### E. Signature repetition
+
+**Concern:** repeating every signature in the impl is duplication, and the interface should be the source of truth.
+
+**Response:** I agree that the interface is the source of truth. I disagree with making the shorthand the only form. In a full signature, the parameter types and names are readable right where the body uses them, which matters when an impl file is read on its own (code review, grep, a diff on GitHub). Editors can show the signature, but not every place code is read has an editor.
+
+**Proposal:** allow both forms.
+
+```
+// full form: checked exactly against the interface
+create_buffer :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer { ... }
+
+// shorthand: signature and parameter names come from the interface
+create_buffer :: #signature { ... }
+```
+
+The forms differ when the interface changes: a changed signature is a compile error for a full form and is picked up silently by a shorthand. `seam fmt --expand-signatures` converts between the two forms.
+
+## Decisions and open questions
+
+**Decided**
+
+| Topic | Decision |
+| --- | --- |
+| Name | Seam (working name); `.sm` / `.smi` |
+| Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
+| Binding modes | Static and `#dynamic`, same user code |
+| Interface dependencies | Explicit parameters (`P: Platform`) |
+| Impl lookup | By file or folder name |
+| Impl access | Sealed; no access to impl-only fields or procs |
+| Multiple instances | Allowed, like loading a Jai module more than once |
+| Dynamic partial-type layout | Max size and alignment over listed impls |
+| Calls before `select()` | Always crash with a message |
+| Switching impls | `unselect()` with leak check, then `select()` |
+| Generics | Jai polymorphs and `#modify` |
+| Macros | Jai macros: hygienic, backtick escapes |
+| Trailing-block macro calls | Yes (allocator blocks) |
+| Notes | Typed arguments: `@range(0, 100)` |
+| `#insert` | Strings and `Code` trees; quasi-quote with `#unquote` |
+| `#insert` in interfaces | Allowed, declarations only |
+| `#compiles(expr)` | Yes |
+| C plugin impls | Yes, with `#plugin_size(N)` |
+| Bootstrap compiler | Odin; Seam IR with an interpreter, a custom x86-64 backend, and LLVM IR as text |
+| Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
+
+**Open**
+
+- [ ] Generation handles for partial types: should the language offer `{index, generation}` handles so stale handles after an impl switch are caught, beyond the current object counts?
+- [ ] Signature repetition in impls: proposal in review E (allow both forms). Accept?
+- [ ] Impl initialization: are `#init` / `#deinit` hooks needed for impl-global state under static binding?
+- [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI), B (checked lifecycle notes) and C (guarded optional calls).
+- [ ] Language name and file extensions: final choice.

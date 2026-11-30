@@ -1,0 +1,364 @@
+// modules/Memory/memory.sm
+//
+// The allocator protocol, the implicit context's memory fields, and the
+// built-in allocators: heap, arena, virtual arena, temp, tracking.
+// Part of the runtime: every program imports it implicitly.
+
+#import "Basic";
+
+// The page layer is an interface; the runtime binds it by OS.
+Os_Mem :: #import "Os_Memory"(impl = #if OS == .WINDOWS then "win32" else "posix");
+
+KiB :: 1024;
+MiB :: 1024 * KiB;
+GiB :: 1024 * MiB;
+
+// ===========================================================================
+// Protocol
+// ===========================================================================
+
+Allocator_Mode :: enum u8 {
+    ALLOCATE;    // new block of `size`, zeroed
+    RESIZE;      // grow/shrink old_memory from old_size to size (may move)
+    FREE;        // give back old_memory
+    FREE_ALL;    // give back everything this allocator handed out
+    MARK;        // return an opaque mark (cast to *void)
+    REWIND;      // free everything allocated after the mark in old_memory
+    CAPS;        // return Allocator_Caps (cast to *void)
+}
+
+Allocator_Caps :: enum_flags u8 {
+    FREE;              // supports individual FREE
+    FREE_ALL;
+    MARK_REWIND;
+    STABLE_ADDRESSES;  // RESIZE never moves blocks
+}
+
+Allocator_Proc :: #type (mode: Allocator_Mode, size: s64, old_size: s64,
+                         old_memory: *void, alignment: s64, data: *void) -> *void;
+
+Allocator :: struct {
+    proc: Allocator_Proc;
+    data: *void;
+}
+
+// Convenience wrappers used everywhere. They default to context.allocator and
+// record the call site in context.alloc_location (read by the tracking allocator).
+alloc :: (size: s64, alignment := 16, allocator := context.allocator, loc := #caller_location) -> *void {
+    context.alloc_location = loc;
+    return allocator.proc(.ALLOCATE, size, 0, null, alignment, allocator.data);
+}
+
+free :: (memory: *void, size: s64 = 0, allocator := context.allocator, loc := #caller_location) {
+    context.alloc_location = loc;
+    if memory  allocator.proc(.FREE, 0, size, memory, 0, allocator.data);
+}
+
+New :: ($T: Type, allocator := context.allocator, loc := #caller_location) -> *T {
+    p := cast(*T) alloc(size_of(T), align_of(T), allocator, loc);
+    p.* = initializer_of(T);
+    return p;
+}
+
+NewArray :: (count: s64, $T: Type, allocator := context.allocator, loc := #caller_location) -> [] T {
+    return .{ count, cast(*T) alloc(count * size_of(T), align_of(T), allocator, loc) };
+}
+
+#add_context alloc_location: Source_Code_Location;
+
+caps :: (a: Allocator) -> Allocator_Caps {
+    return cast(Allocator_Caps) cast(u64) a.proc(.CAPS, 0, 0, null, 0, a.data);
+}
+
+// push_allocator: swap context.allocator until the end of the CALLER's scope.
+push_allocator :: (a: Allocator) #expand {
+    __old := context.allocator;
+    context.allocator = a;
+    `defer context.allocator = __old;
+}
+
+// with_allocator(a) { ... }: the same, for one block (trailing-block macro).
+with_allocator :: (a: Allocator, body: Code) #expand {
+    __old := context.allocator;
+    context.allocator = a;
+    defer context.allocator = __old;
+    #insert body;
+}
+
+// ===========================================================================
+// Context fields (the runtime's Context struct is assembled from these)
+// ===========================================================================
+
+#add_context allocator:         Allocator = heap;
+#add_context temporary_storage: *Temporary_Storage = null;   // set per thread by the runtime
+
+// ===========================================================================
+// Heap
+// ===========================================================================
+
+heap :: Allocator.{ heap_proc, null };
+
+heap_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, alignment: s64, data: *void) -> *void {
+    if mode == {
+        case .ALLOCATE;  return c_aligned_alloc_zeroed(size, alignment);
+        case .RESIZE;    return c_aligned_realloc(old, old_size, size, alignment);
+        case .FREE;      c_aligned_free(old); return null;
+        case .CAPS;      return cast(*void) cast(u64) Allocator_Caps.FREE;
+        case;            return null;     // FREE_ALL / MARK / REWIND unsupported
+    }
+}
+
+// ===========================================================================
+// Arena: bump allocation in chunks taken from a backing allocator
+// ===========================================================================
+
+Arena :: struct {
+    first, current: *Arena_Chunk;
+    chunk_size:     s64;
+    backing:        Allocator;
+}
+
+Arena_Chunk :: struct {
+    next:  *Arena_Chunk;
+    size:  s64;           // usable bytes after the header
+    used:  s64;
+}
+
+Arena_Mark :: struct { chunk: *Arena_Chunk; used: s64; }
+
+arena_init :: (a: *Arena, chunk_size := 1 * MiB, backing := context.allocator) {
+    a.* = .{ chunk_size = chunk_size, backing = backing };
+}
+
+arena_allocator :: (a: *Arena) -> Allocator { return .{ arena_proc, a }; }
+
+arena_mark :: (a: *Arena) -> Arena_Mark {
+    return .{ a.current, ifx a.current then a.current.used else 0 };
+}
+
+arena_rewind :: (a: *Arena, m: Arena_Mark) {
+    // chunks after the marked one are kept for reuse, just emptied
+    c := ifx m.chunk then m.chunk else a.first;
+    if !c  return;
+    c.used = m.used;
+    next := c.next;
+    while next { next.used = 0; next = next.next; }
+    a.current = c;
+}
+
+arena_reset :: (a: *Arena) { arena_rewind(a, .{ a.first, 0 }); }
+
+arena_free :: (a: *Arena) {
+    c := a.first;
+    while c { next := c.next; free(c, size_of(Arena_Chunk) + c.size, a.backing); c = next; }
+    a.first, a.current = null, null;
+}
+
+arena_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, alignment: s64, data: *void) -> *void {
+    a := cast(*Arena) data;
+    if mode == {
+        case .ALLOCATE;
+            return arena_push(a, size, alignment);
+        case .RESIZE;
+            p := arena_push(a, size, alignment);                // arenas never shrink in place
+            if old  memcpy(p, old, min(old_size, size));
+            return p;
+        case .FREE;      return null;                          // no-op
+        case .FREE_ALL;  arena_reset(a); return null;
+        case .MARK;
+            // the mark lives in the arena itself, right where it rewinds to
+            state := arena_mark(a);
+            m := cast(*Arena_Mark) arena_push(a, size_of(Arena_Mark), align_of(Arena_Mark));
+            m.* = state;
+            return m;
+        case .REWIND;    arena_rewind(a, (cast(*Arena_Mark) old).*); return null;
+        case .CAPS;      return cast(*void) cast(u64) (Allocator_Caps.FREE_ALL | .MARK_REWIND);
+    }
+    return null;
+}
+
+arena_push :: (a: *Arena, size: s64, alignment: s64) -> *void {
+    c := a.current;
+    while c {
+        start := align_forward(c.used, alignment);
+        if start + size <= c.size {
+            c.used = start + size;
+            p := arena_chunk_data(c) + start;
+            memset(p, 0, size);                     // reused chunks hold old data
+            return p;
+        }
+        if !c.next  break;
+        c = c.next;
+        a.current = c;
+    }
+    // new chunk, at least big enough for this request
+    want := max(a.chunk_size, size + alignment);
+    nc := cast(*Arena_Chunk) alloc(size_of(Arena_Chunk) + want, 16, a.backing);
+    nc.size = want;
+    if c  c.next = nc; else a.first = nc;
+    a.current = nc;
+    return arena_push(a, size, alignment);
+}
+
+// ===========================================================================
+// Virtual arena: one reserved range, committed page by page. Never moves.
+// ===========================================================================
+
+Virtual_Arena :: struct {
+    base:        *u8;
+    reserved:    u64;
+    committed:   u64;
+    used:        u64;
+    commit_step: u64;
+}
+
+virtual_arena_init :: (va: *Virtual_Arena, reserve := 64 * GiB, commit_step := 64 * KiB) -> bool {
+    size := align_forward(reserve, Os_Mem.RESERVE_GRANULE);
+    base := Os_Mem.reserve(size);
+    if !base  return false;
+    va.* = .{ base = base, reserved = size, commit_step = align_forward(commit_step, Os_Mem.PAGE_SIZE) };
+    return true;
+}
+
+virtual_arena_release :: (va: *Virtual_Arena) {
+    if va.base  Os_Mem.release(va.base, va.reserved);
+    va.* = .{};
+}
+
+virtual_arena_allocator :: (va: *Virtual_Arena) -> Allocator { return .{ virtual_arena_proc, va }; }
+
+virtual_arena_push :: (va: *Virtual_Arena, size: s64, alignment: s64) -> *void {
+    start := align_forward(va.used, cast(u64) alignment);
+    end   := start + cast(u64) size;
+    if end > va.reserved  return null;                     // out of reserved space
+
+    if end > va.committed {
+        new_committed := min(align_forward(end, va.commit_step), va.reserved);
+        if !Os_Mem.commit(va.base + va.committed, new_committed - va.committed)  return null;
+        va.committed = new_committed;                       // fresh OS pages are zeroed
+    }
+    va.used = end;
+    return va.base + start;
+}
+
+virtual_arena_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, alignment: s64, data: *void) -> *void {
+    va := cast(*Virtual_Arena) data;
+    if mode == {
+        case .ALLOCATE;
+            return virtual_arena_push(va, size, alignment);
+        case .RESIZE;
+            // last block grows in place: addresses stay stable
+            if old && cast(*u8) old + old_size == va.base + va.used {
+                if virtual_arena_push(va, size - old_size, 1)  return old;
+                return null;
+            }
+            p := virtual_arena_push(va, size, alignment);
+            if p && old  memcpy(p, old, min(old_size, size));
+            return p;
+        case .FREE;      return null;
+        case .FREE_ALL;  virtual_arena_rewind(va, 0); return null;
+        case .MARK;      return cast(*void) va.used;
+        case .REWIND;    virtual_arena_rewind(va, cast(u64) old); return null;
+        case .CAPS;      return cast(*void) cast(u64) (Allocator_Caps.FREE_ALL | .MARK_REWIND | .STABLE_ADDRESSES);
+    }
+    return null;
+}
+
+// Rewinding zeroes what was used and gives most of the memory back to the OS,
+// keeping one commit_step committed so the next push doesn't fault immediately.
+virtual_arena_rewind :: (va: *Virtual_Arena, to: u64) {
+    memset(va.base + to, 0, va.used - to);
+    va.used = to;
+    keep := min(align_forward(to, va.commit_step) + va.commit_step, va.reserved);
+    if keep < va.committed {
+        Os_Mem.decommit(va.base + keep, va.committed - keep);
+        va.committed = keep;
+    }
+}
+
+// ===========================================================================
+// Temp storage: a per-thread virtual arena reachable through the context
+// ===========================================================================
+
+Temporary_Storage :: struct {
+    arena:     Virtual_Arena;
+    high_water: u64;              // most ever used, for tuning and stats
+}
+
+temp :: Allocator.{ temp_proc, null };
+
+temp_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, alignment: s64, data: *void) -> *void {
+    ts := context.temporary_storage;
+    r := virtual_arena_proc(mode, size, old_size, old, alignment, *ts.arena);
+    ts.high_water = max(ts.high_water, ts.arena.used);
+    return r;
+}
+
+reset_temporary_storage :: () {
+    virtual_arena_rewind(*context.temporary_storage.arena, 0);
+}
+
+// with_temp_mark { ... }: allocate from temp freely, rewind at the end of the block.
+with_temp_mark :: (body: Code) #expand {
+    __mark := context.temporary_storage.arena.used;
+    defer virtual_arena_rewind(*context.temporary_storage.arena, __mark);
+    #insert body;
+}
+
+// Called by the runtime when a thread starts (including the main thread).
+init_thread_temporary_storage :: (ts: *Temporary_Storage) {
+    virtual_arena_init(*ts.arena, reserve = 16 * GiB, commit_step = 256 * KiB);
+    context.temporary_storage = ts;
+}
+
+tprint :: (format: string, args: ..Any) -> string {
+    return sprint(format, ..args, allocator = temp);
+}
+
+// ===========================================================================
+// Tracking allocator: wraps another, records every live block with its site
+// ===========================================================================
+
+Tracking_Allocator :: struct {
+    inner:     Allocator;
+    live:      Table(*void, Tracked_Block);     // its own storage comes from `heap`, never from `inner`
+    total:     s64;
+    peak:      s64;
+}
+
+Tracked_Block :: struct { size: s64; loc: Source_Code_Location; }
+
+tracking_init :: (t: *Tracking_Allocator, inner := context.allocator) {
+    t.* = .{ inner = inner };
+    t.live.allocator = heap;                    // bookkeeping never goes through `inner`
+}
+
+tracking_allocator :: (t: *Tracking_Allocator) -> Allocator { return .{ tracking_proc, t }; }
+
+// The location comes from context.alloc_location, set by alloc/free/New/NewArray.
+tracking_proc :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, alignment: s64, data: *void) -> *void {
+    t := cast(*Tracking_Allocator) data;
+    r := t.inner.proc(mode, size, old_size, old, alignment, t.inner.data);
+    if mode == {
+        case .ALLOCATE;
+            if r { table_set(*t.live, r, .{ size, context.alloc_location }); t.total += size; }
+        case .RESIZE;
+            if old  { b, ok := table_find(*t.live, old); if ok { t.total -= b.size; table_remove(*t.live, old); } }
+            if r    { table_set(*t.live, r, .{ size, context.alloc_location }); t.total += size; }
+        case .FREE;
+            b, ok := table_find(*t.live, old);
+            if !ok  panic("free of a pointer this allocator never returned (or freed twice)", context.alloc_location);
+            t.total -= b.size;
+            table_remove(*t.live, old);
+        case .FREE_ALL;
+            table_reset(*t.live);
+            t.total = 0;
+    }
+    t.peak = max(t.peak, t.total);
+    return r;
+}
+
+tracking_report :: (t: *Tracking_Allocator) -> leaks: s64 {
+    for t.live  print("leak: % bytes from %:%\n", it.size, it.loc.fully_pathed_filename, it.loc.line_number);
+    return t.live.count;
+}

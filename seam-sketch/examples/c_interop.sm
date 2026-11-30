@@ -1,0 +1,140 @@
+// examples/c_interop.sm
+//
+// C interop. The base follows Jai (#library, #foreign, #c_call, #export);
+// interface-specific parts are marked with NEW:.
+
+#import "Basic";
+
+// ===========================================================================
+// 1. Calling C: declare the library, then foreign procs.
+// ===========================================================================
+
+libc     :: #system_library "libc";
+stb_image :: #library "vendor/stb_image";      // links vendor/stb_image.{a,lib,so,dll}
+
+// The Seam name and the C symbol can differ.
+c_malloc :: (size: u64) -> *void #foreign libc "malloc";
+c_free   :: (ptr: *void)         #foreign libc "free";
+
+// Variadic C functions need #c_variadic. Seam's own `..Any` variadics are a different ABI.
+printf :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
+
+stbi_load       :: (filename: *u8, x: *s32, y: *s32, channels: *s32, desired: s32) -> *u8 #foreign stb_image;
+stbi_image_free :: (data: *void) #foreign stb_image;
+
+// Seam strings are {count, data}, not NUL-terminated. Convert explicitly.
+load_image :: (path: string) -> Image, ok: bool {
+    w, h, ch: s32;
+    pixels := stbi_load(temp_c_string(path), *w, *h, *ch, 4);
+    if !pixels  return .{}, false;
+    return .{ width = w, height = h, pixels = pixels }, true;
+}
+
+// ===========================================================================
+// 2. Structs, unions, enums: plain structs already use the C layout.
+//    #c_layout adds a compile-time check against the C header (NEW, see 4).
+// ===========================================================================
+
+ma_device_config :: struct #c_layout {
+    device_type:       ma_device_type;
+    sample_rate:       u32;
+    period_size_ms:    u32;
+    data_callback:     ma_device_data_proc;     // C function pointer
+    user_data:         *void;
+    playback: struct {
+        format:   ma_format;
+        channels: u32;
+    };
+}
+
+ma_device_type :: enum s32 { PLAYBACK :: 1; CAPTURE :: 2; DUPLEX :: 3; }
+
+// Bitfields only for C interop (unusual in Seam code).
+VkGeometryInstance :: struct #c_layout {
+    transform:      [12] f32;
+    custom_index:   u32 #bits 24;
+    mask:           u32 #bits 8;
+    sbt_offset:     u32 #bits 24;
+    flags:          u32 #bits 8;
+    blas_address:   u64;
+}
+
+// ===========================================================================
+// 3. Callbacks from C: #c_call procs have no Seam `context` (allocator,
+//    logger, temp storage). Push one explicitly, like in Jai.
+// ===========================================================================
+
+ma_device_data_proc :: #type (device: *ma_device, out: *void, in: *void, frames: u32) #c_call;
+
+audio_callback :: (device: *ma_device, out: *void, in: *void, frames: u32) #c_call {
+    mixer := cast(*Mixer) device.user_data;
+    push_context mixer.ctx {                 // the context saved when the device was created
+        mix(mixer, cast(*f32) out, frames);
+    }
+}
+
+// ===========================================================================
+// 4. NEW: bindings generated at compile time from C headers.
+//    The generator parses the header (built-in C front end) and returns Code,
+//    not a string, so declarations land with correct source locations and
+//    each one can be filtered or renamed.
+// ===========================================================================
+
+miniaudio :: #library "vendor/miniaudio";
+
+#insert #run c_bindings("vendor/miniaudio.h", .{
+    library    = "miniaudio",
+    include    = .["ma_*", "MA_*"],
+    strip_prefix = "",                       // keep names identical to C
+    rename     = (name: string) -> string { return name; },
+    verify_layouts = true,                   // emit #assert size_of/offset_of for each struct
+});
+
+// ===========================================================================
+// 5. Exporting Seam to C: #export with a C ABI + a generated header.
+// ===========================================================================
+
+seam_add :: (a: s32, b: s32) -> s32 #export "seam_add" #c_call { return a + b; }
+
+#run write_c_header("out/seam_api.h", .[ seam_add ]);
+
+// ===========================================================================
+// 6. NEW: C and interfaces.
+// ===========================================================================
+
+// 6a. An impl can satisfy interface procs directly with foreign symbols.
+//     No wrapper needed if the C signature matches. File: modules/Audio/fmod.sm
+//
+//     #implements Audio, "fmod";
+//     fmod :: #library "vendor/fmod";
+//
+//     Sound :: struct { handle: *FMOD_SOUND; }
+//     init     :: () -> bool                 #foreign fmod "fmod_shim_init";
+//     shutdown :: ()                          #foreign fmod "fmod_shim_shutdown";
+//     play     :: (sound: *Sound, volume: f32) #foreign fmod "fmod_shim_play";
+//     // signatures checked against audio.smi like any other impl
+
+// 6b. Export an interface INSTANCE to C. Generates C-ABI entry points named
+//     prefix + proc name, opaque handle typedefs, and a header. C code
+//     (or another language) can then drive the Seam renderer:
+//
+//       #export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";
+//
+//     out/gfx.h:
+//       typedef struct gfx_Device gfx_Device;            // #opaque  -> incomplete type
+//       typedef struct gfx_Buffer { uint64_t size; uint8_t usage; uint8_t _impl[40]; } gfx_Buffer;
+//       gfx_Device *gfx_create_device(void *window, bool *ok);
+//       gfx_Buffer  gfx_create_buffer(gfx_Device *d, uint64_t size, uint8_t usage);
+//       ...
+//     Polymorphic and #compile_time procs are skipped (with a note).
+//     Default procs are exported like any other proc.
+
+// 6c. A #dynamic import can include impls that live in a C shared library
+//     loaded at runtime (plugins). The library must export the symbols
+//     6b would generate for that interface.
+//
+//       Gfx :: #import "Gfx"(impl = #dynamic .["vulkan", "d3d12", #plugin "gfx_*.dll"], P = Platform);
+//
+//     Plugin structs can't take part in the max-size layout (unknown at compile
+//     time), so plugins only work for interfaces whose partial types are
+//     marked #plugin_size(N): a fixed upper bound the plugin must fit in.
