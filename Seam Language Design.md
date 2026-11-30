@@ -148,6 +148,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `#type,distinct T` | A new type with the layout of `T`. No implicit conversion to or from `T` |
 | `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro |
 | `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
+| `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
 
 **Procedures are definitions. There are no closures.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
 
@@ -807,7 +808,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |
 | Anonymous procedures | Procedure literals only; no lambda syntax |
 | Closures | None. Callbacks take an explicit data parameter; `#expand` macros with `Code` parameters cover inline lambda uses |
-| Forced inlining | `#force_inline` on a procedure |
+| Forced inlining | `#force_inline` on a procedure (every call) or before a call (that call) |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
