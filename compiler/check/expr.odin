@@ -1,0 +1,1347 @@
+package check
+
+import "core:strconv"
+import "core:strings"
+
+import "seam:compiler/ast"
+import "seam:compiler/lexer"
+import "seam:compiler/types"
+
+// Checks an expression. expected is a hint for untyped parts, '.NAME', '.{...}' and 'xx'.
+// It does not convert the result: call convert for that.
+@(private)
+check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand {
+    op := check_expr_inner(c, n, expected)
+    if op.mode == .Invalid || op.type == nil {
+        op.type = types.t_invalid
+    }
+    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin {
+        c.out.expr_types[n] = op.type
+        if op.mode == .Const {
+            c.out.values[n] = op.value
+        }
+    }
+    return op
+}
+
+@(private)
+check_type :: proc(c: ^Checker, n: ^ast.Node) -> ^types.Type {
+    op := check_expr(c, n, nil)
+    #partial switch op.mode {
+    case .Type:
+        return op.type
+    case .Invalid:
+        return types.t_invalid
+    }
+    error(c, n.span, "expected a type")
+    return types.t_invalid
+}
+
+@(private)
+invalid :: proc() -> Operand {
+    return {mode = .Invalid, type = types.t_invalid}
+}
+
+@(private)
+is_bad :: proc(op: Operand) -> bool {
+    return op.mode == .Invalid || op.type.kind == .Invalid
+}
+
+// Reports an error when the operand is not a value.
+@(private)
+use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
+    switch op.mode {
+    case .Value, .Var, .Const:
+        if op.type.kind == .Tuple {
+            error(c, n.span, "the call gives %d values, but one value is expected here", len(op.type.results))
+            op^ = invalid()
+            return false
+        }
+        return true
+    case .Invalid:
+        return false
+    case .No_Value:
+        error(c, n.span, "the expression has no value")
+    case .Type:
+        error(c, n.span, "%s is a type, not a value", type_name(op.type))
+    case .Builtin:
+        error(c, n.span, "a built-in procedure must be called")
+    }
+    op^ = invalid()
+    return false
+}
+
+// Converts an operand implicitly to target. Reports an error when that is not allowed.
+@(private)
+convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) -> bool {
+    if !use_as_value(c, op, n) {
+        return false
+    }
+    from := op.type
+    if from == target || from.kind == .Invalid || target.kind == .Invalid {
+        return true
+    }
+    if types.is_untyped(from) && op.mode == .Const {
+        value, ok := represent(c, op.value, from, target, n)
+        if !ok {
+            op^ = invalid()
+            return false
+        }
+        set_const(c, op, n, value, target)
+        return true
+    }
+    if types.can_convert_implicit(from, target) {
+        if op.mode == .Const {
+            set_const(c, op, n, op.value, target)
+        } else {
+            c.out.converts[n] = target
+            op.mode = .Value
+            op.type = target
+        }
+        return true
+    }
+    mismatch(c, n.span, from, target)
+    op^ = invalid()
+    return false
+}
+
+// Gives an untyped constant its default type.
+@(private)
+finalize :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) {
+    if op.mode == .Const && types.is_untyped(op.type) && op.type.kind != .Untyped_Null {
+        convert(c, op, types.default_type(op.type), n)
+    }
+}
+
+@(private)
+set_const :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node, value: Value, type: ^types.Type) {
+    op.value = value
+    op.type = type
+    c.out.expr_types[n] = type
+    c.out.values[n] = value
+}
+
+// The value of an untyped constant as a value of target.
+@(private)
+represent :: proc(c: ^Checker, value: Value, from, target: ^types.Type, n: ^ast.Node) -> (Value, bool) {
+    t := target
+    if t.kind == .Enum {
+        mismatch(c, n.span, from, target)
+        return nil, false
+    }
+    #partial switch t.kind {
+    case .Int:
+        #partial switch from.kind {
+        case .Untyped_Int:
+            return check_range(c, value.(i128), t, n)
+        case .Untyped_Float:
+            f := value.(f64)
+            i := i128(f)
+            if f64(i) != f {
+                error(c, n.span, "%v has a fraction part and cannot be converted to %s", f, type_name(t))
+                return nil, false
+            }
+            return check_range(c, i, t, n)
+        }
+    case .Float:
+        #partial switch from.kind {
+        case .Untyped_Int:
+            return f64(value.(i128)), true
+        case .Untyped_Float:
+            return value, true
+        }
+    case .Bool:
+        if from.kind == .Untyped_Bool {
+            return value, true
+        }
+    case .String:
+        if from.kind == .Untyped_String {
+            return value, true
+        }
+    case .Pointer, .Proc:
+        if from.kind == .Untyped_Null {
+            return nil, true
+        }
+    }
+    mismatch(c, n.span, from, target)
+    return nil, false
+}
+
+@(private)
+check_range :: proc(c: ^Checker, v: i128, t: ^types.Type, n: ^ast.Node) -> (Value, bool) {
+    lo, hi := types.int_range(t)
+    if v < lo || v > hi {
+        error(c, n.span, "the constant %v does not fit in %s", v, type_name(t))
+        return nil, false
+    }
+    return v, true
+}
+
+@(private)
+check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand {
+    switch v in n.derived {
+    case ^ast.Ident:
+        return check_ident(c, v)
+    case ^ast.Basic_Lit:
+        return check_basic_lit(c, v)
+    case ^ast.Paren:
+        return check_expr(c, v.expr, expected)
+    case ^ast.Unary:
+        return check_unary(c, v, expected)
+    case ^ast.Binary:
+        return check_binary(c, v, expected)
+    case ^ast.Call:
+        return check_call(c, v)
+    case ^ast.Index:
+        return check_index(c, v)
+    case ^ast.Selector:
+        return check_selector(c, v)
+    case ^ast.Deref:
+        x := check_expr(c, v.expr, nil)
+        if !use_as_value(c, &x, v.expr) || is_bad(x) {
+            return invalid()
+        }
+        if x.type.kind != .Pointer {
+            error(c, v.expr.span, "cannot dereference a value of type %s", type_name(x.type))
+            return invalid()
+        }
+        if x.type.elem == types.t_void {
+            error(c, n.span, "cannot dereference *void")
+            return invalid()
+        }
+        return {mode = .Var, type = x.type.elem}
+    case ^ast.Implicit_Selector:
+        if expected == nil || expected.kind != .Enum {
+            error(c, n.span, "'.%s' needs a known enum type", v.name.name)
+            return invalid()
+        }
+        return enum_member(c, expected, v.name)
+    case ^ast.Compound_Lit:
+        return check_compound(c, v, expected)
+    case ^ast.Cast:
+        t := check_type(c, v.type)
+        x := check_expr(c, v.expr, t)
+        return explicit_convert(c, x, t, v.expr)
+    case ^ast.Ifx:
+        return check_ifx(c, v, expected)
+    case ^ast.Proc_Lit:
+        info := check_proc_lit(c, v)
+        return {mode = .Value, type = info.type}
+    case ^ast.Proc_Type:
+        return {mode = .Type, type = check_proc_type(c, v)}
+    case ^ast.Struct_Type:
+        return {mode = .Type, type = check_struct_type(c, v, nil)}
+    case ^ast.Enum_Type:
+        return {mode = .Type, type = check_enum_type(c, v, "")}
+    case ^ast.Array_Type:
+        return check_array_type(c, v)
+    case ^ast.Directive:
+        not_supported(c, n, "#%s", v.name)
+    case ^ast.Bad:
+    case ^ast.Switch:
+        not_supported(c, n, "a switch")
+    case ^ast.Spread, ^ast.Field_Value:
+        error(c, n.span, "this is only allowed as a call argument")
+    case ^ast.Variadic_Type:
+        not_supported(c, n, "a variadic type")
+    case ^ast.Poly:
+        not_supported(c, n, "a polymorphic type")
+    case ^ast.File, ^ast.Block, ^ast.Expr_Stmt, ^ast.Decl, ^ast.Assign, ^ast.If, ^ast.Case_Clause, ^ast.For, ^ast.Return, ^ast.Defer, ^ast.Branch, ^ast.Using, ^ast.Push_Context, ^ast.Backtick_Stmt, ^ast.Field, ^ast.Note:
+        error(c, n.span, "expected an expression")
+    }
+    return invalid()
+}
+
+@(private)
+check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
+    if v.backtick {
+        not_supported(c, v, "a backtick name")
+        return invalid()
+    }
+    if v.name == "_" {
+        error(c, v.span, "'_' cannot be used as a value")
+        return invalid()
+    }
+    e := lookup(c.scope, v.name)
+    if e == nil {
+        error(c, v.span, "undeclared name '%s'", v.name)
+        return invalid()
+    }
+    c.out.uses[v] = e
+    // A struct can name itself in its fields, as in "next: *Node".
+    if !(e.state == .Resolving && e.kind == .Type && e.type != nil) {
+        resolve_entity(c, e)
+    }
+    switch e.kind {
+    case .Const:
+        return {mode = .Const, type = e.type, value = e.value}
+    case .Var:
+        if e.owner != nil && (c.proc_info == nil || e.owner != c.proc_info.lit) {
+            error(c, v.span, "'%s' is a local variable of another procedure. A procedure cannot use the variables around it", v.name)
+            return invalid()
+        }
+        return {mode = .Var, type = e.type}
+    case .Type:
+        return {mode = .Type, type = e.type}
+    case .Proc:
+        return {mode = .Value, type = e.type}
+    case .Builtin:
+        return {mode = .Builtin, builtin = e.builtin}
+    }
+    return invalid()
+}
+
+@(private)
+check_basic_lit :: proc(c: ^Checker, v: ^ast.Basic_Lit) -> Operand {
+    #partial switch v.kind {
+    case .Int:
+        text := v.text
+        if len(text) > 2 && text[0] == '0' && 'A' <= text[1] && text[1] <= 'Z' {
+            text = strings.concatenate({"0", strings.to_lower(text[1:2], context.temp_allocator), text[2:]}, context.temp_allocator)
+        }
+        value, ok := strconv.parse_i128_maybe_prefixed(text)
+        if !ok {
+            error(c, v.span, "the integer literal is too large")
+            return invalid()
+        }
+        return {mode = .Const, type = types.t_untyped_int, value = value}
+    case .Float:
+        text, _   := strings.remove_all(v.text, "_", context.temp_allocator)
+        value, ok := strconv.parse_f64(text)
+        if !ok {
+            error(c, v.span, "invalid float literal")
+            return invalid()
+        }
+        return {mode = .Const, type = types.t_untyped_float, value = value}
+    case .String:
+        value, _, ok := strconv.unquote_string(v.text)
+        if !ok {
+            error(c, v.span, "invalid escape sequence in the string")
+            return invalid()
+        }
+        return {mode = .Const, type = types.t_untyped_string, value = value}
+    case .Raw_String:
+        return {mode = .Const, type = types.t_untyped_string, value = v.text}
+    case .True:
+        return {mode = .Const, type = types.t_untyped_bool, value = true}
+    case .False:
+        return {mode = .Const, type = types.t_untyped_bool, value = false}
+    case .Null:
+        return {mode = .Const, type = types.t_untyped_null}
+    }
+    return invalid()
+}
+
+@(private)
+check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operand {
+    #partial switch v.op {
+    case .Star:
+        hint: ^types.Type
+        if expected != nil && expected.kind == .Pointer {
+            hint = expected.elem
+        }
+        x := check_expr(c, v.expr, hint)
+        #partial switch x.mode {
+        case .Invalid:
+            return invalid()
+        case .Type:
+            return {mode = .Type, type = types.pointer_to(&c.out.table, x.type)}
+        case .Var:
+            return {mode = .Value, type = types.pointer_to(&c.out.table, x.type)}
+        }
+        error(c, v.expr.span, "cannot take the address of this value")
+        return invalid()
+    case .Xx:
+        if expected == nil {
+            error(c, v.span, "'xx' needs a known target type")
+            check_expr(c, v.expr, nil)
+            return invalid()
+        }
+        x := check_expr(c, v.expr, expected)
+        return explicit_convert(c, x, expected, v.expr)
+    case .Minus, .Bang, .Tilde:
+    case:
+        not_supported(c, v, "this operator")
+        return invalid()
+    }
+
+    x := check_expr(c, v.expr, expected)
+    if !use_as_value(c, &x, v.expr) || is_bad(x) {
+        return invalid()
+    }
+    t := x.type
+    #partial switch v.op {
+    case .Minus:
+        if !types.is_numeric(t) {
+            return bad_operand(c, v, v.op, t)
+        }
+        if x.mode == .Const {
+            switch value in x.value {
+            case i128:
+                if t.kind == .Int {
+                    r, ok := check_range(c, -value, t, v)
+                    return ok ? Operand{mode = .Const, type = t, value = r} : invalid()
+                }
+                return {mode = .Const, type = t, value = -value}
+            case f64:
+                return {mode = .Const, type = t, value = -value}
+            case bool, string:
+            }
+        }
+    case .Bang:
+        if !types.is_boolean(t) {
+            return bad_operand(c, v, v.op, t)
+        }
+        if x.mode == .Const {
+            return {mode = .Const, type = t, value = !x.value.(bool)}
+        }
+    case .Tilde:
+        if !types.is_integer(t) {
+            return bad_operand(c, v, v.op, t)
+        }
+        if x.mode == .Const {
+            r := ~x.value.(i128)
+            if t.kind == .Int && !t.signed {
+                _, hi := types.int_range(t)
+                r &= hi
+            }
+            return {mode = .Const, type = t, value = r}
+        }
+    }
+    return {mode = .Value, type = t}
+}
+
+@(private)
+bad_operand :: proc(c: ^Checker, n: ^ast.Node, op: lexer.Token_Kind, t: ^types.Type) -> Operand {
+    error(c, n.span, "the operator '%s' is not defined for %s", lexer.token_kind_string[op], type_name(t))
+    return invalid()
+}
+
+// Checks two operands. A side that needs a type hint ('.A', '.{...}', 'xx x') is checked second.
+@(private)
+check_pair :: proc(c: ^Checker, l, r: ^ast.Node, expected: ^types.Type) -> (x, y: Operand) {
+    if needs_hint(l) && !needs_hint(r) {
+        y = check_expr(c, r, expected)
+        x = check_expr(c, l, typed_hint(y, expected))
+    } else {
+        x = check_expr(c, l, expected)
+        y = check_expr(c, r, typed_hint(x, expected))
+    }
+    return
+}
+
+@(private)
+needs_hint :: proc(n: ^ast.Node) -> bool {
+    #partial switch v in n.derived {
+    case ^ast.Implicit_Selector:
+        return true
+    case ^ast.Compound_Lit:
+        return v.type == nil
+    case ^ast.Unary:
+        return v.op == .Xx
+    case ^ast.Paren:
+        return needs_hint(v.expr)
+    }
+    return false
+}
+
+@(private)
+typed_hint :: proc(op: Operand, fallback: ^types.Type) -> ^types.Type {
+    if op.mode != .Invalid && op.type != nil && !types.is_untyped(op.type) && op.type.kind != .Invalid {
+        return op.type
+    }
+    return fallback
+}
+
+// Gives both operands the same type. Reports an error when there is none.
+@(private)
+unify :: proc(c: ^Checker, x, y: ^Operand, l, r: ^ast.Node, n: ^ast.Node) -> bool {
+    if !use_as_value(c, x, l) | !use_as_value(c, y, r) {
+        return false
+    }
+    if is_bad(x^) || is_bad(y^) {
+        return false
+    }
+    xu, yu := types.is_untyped(x.type), types.is_untyped(y.type)
+    switch {
+    case x.type == y.type:
+        return true
+    case xu && yu:
+        // untyped int and untyped float give untyped float.
+        if types.is_numeric(x.type) && types.is_numeric(y.type) {
+            to_untyped_float(x)
+            to_untyped_float(y)
+            return true
+        }
+    case xu:
+        return convert(c, x, y.type, l)
+    case yu:
+        return convert(c, y, x.type, r)
+    case types.can_convert_implicit(x.type, y.type):
+        return convert(c, x, y.type, l)
+    case types.can_convert_implicit(y.type, x.type):
+        return convert(c, y, x.type, r)
+    }
+    error(c, n.span, "mismatched types %s and %s", type_name(x.type), type_name(y.type))
+    return false
+}
+
+@(private)
+to_untyped_float :: proc(op: ^Operand) {
+    if op.type.kind == .Untyped_Int {
+        op.type = types.t_untyped_float
+        op.value = f64(op.value.(i128))
+    }
+}
+
+@(private)
+check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Operand {
+    #partial switch v.op {
+    case .Dot_Dot_Lt, .Dot_Dot_Eq:
+        error(c, v.span, "a range is only allowed in a 'for' loop")
+        return invalid()
+    case .Shl, .Shr:
+        return check_shift(c, v, expected)
+    }
+
+    is_compare := false
+    #partial switch v.op {
+    case .Eq_Eq, .Not_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq:
+        is_compare = true
+    }
+    hint := expected
+    if is_compare || v.op == .Amp_Amp || v.op == .Pipe_Pipe {
+        hint = nil
+    }
+    x, y := check_pair(c, v.left, v.right, hint)
+
+    // Pointer arithmetic: p + n, p - n.
+    if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && x.type.kind == .Pointer && y.mode != .Invalid && types.is_integer(y.type) {
+        if y.mode == .Const && types.is_untyped(y.type) {
+            convert(c, &y, types.t_s64, v.right)
+        }
+        return {mode = .Value, type = x.type}
+    }
+
+    if !unify(c, &x, &y, v.left, v.right, v) {
+        return invalid()
+    }
+    t := x.type
+
+    ok: bool
+    #partial switch v.op {
+    case .Plus, .Minus, .Star, .Slash:
+        ok = types.is_numeric(t)
+    case .Percent, .Amp, .Pipe, .Caret:
+        ok = types.is_integer(t)
+    case .Amp_Amp, .Pipe_Pipe:
+        ok = types.is_boolean(t)
+    case .Eq_Eq, .Not_Eq:
+        #partial switch t.kind {
+        case .Int, .Float, .Bool, .Pointer, .Enum, .Proc, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_Null:
+            ok = true
+        case .String, .Untyped_String:
+            not_supported(c, v, "comparison of strings")
+            return invalid()
+        }
+    case .Lt, .Lt_Eq, .Gt, .Gt_Eq:
+        ok = types.is_numeric(t) || t.kind == .Enum
+    case:
+        not_supported(c, v, "the operator '%s'", lexer.token_kind_string[v.op])
+        return invalid()
+    }
+    if !ok {
+        return bad_operand(c, v, v.op, t)
+    }
+
+    result_type := t
+    if is_compare {
+        result_type = types.t_bool
+    }
+    if x.mode == .Const && y.mode == .Const {
+        if is_compare && types.is_untyped(t) {
+            result_type = types.t_untyped_bool
+        }
+        value, folded := fold(c, v, x.value, y.value, t)
+        if !folded {
+            return invalid()
+        }
+        return {mode = .Const, type = result_type, value = value}
+    }
+    if types.is_untyped(t) {
+        // A value that is not constant has a type, so both sides are constants here.
+        finalize(c, &x, v.left)
+        finalize(c, &y, v.right)
+        result_type = is_compare ? types.t_bool : x.type
+    }
+    return {mode = .Value, type = result_type}
+}
+
+@(private)
+check_shift :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Operand {
+    x := check_expr(c, v.left, expected)
+    y := check_expr(c, v.right, nil)
+    if !use_as_value(c, &x, v.left) | !use_as_value(c, &y, v.right) || is_bad(x) || is_bad(y) {
+        return invalid()
+    }
+    if !types.is_integer(x.type) {
+        return bad_operand(c, v, v.op, x.type)
+    }
+    if !types.is_integer(y.type) {
+        error(c, v.right.span, "the shift count must be an integer, found %s", type_name(y.type))
+        return invalid()
+    }
+    if y.mode == .Const {
+        count := y.value.(i128)
+        limit := i128(128)
+        if x.type.kind == .Int {
+            limit = i128(x.type.size * 8)
+        }
+        if count < 0 || count >= limit {
+            error(c, v.right.span, "the shift count %v is out of range", count)
+            return invalid()
+        }
+        if x.mode == .Const {
+            value, ok := fold(c, v, x.value, y.value, x.type)
+            if !ok {
+                return invalid()
+            }
+            return {mode = .Const, type = x.type, value = value}
+        }
+    } else if types.is_untyped(y.type) {
+        finalize(c, &y, v.right)
+    }
+    if x.mode == .Const && types.is_untyped(x.type) {
+        // 1 << n: the left side gets the expected type or int.
+        target := expected if expected != nil && expected.kind == .Int else types.t_s64
+        if !convert(c, &x, target, v.left) {
+            return invalid()
+        }
+    }
+    return {mode = .Value, type = x.type}
+}
+
+// Computes a binary operation on two constants of type t.
+@(private)
+fold :: proc(c: ^Checker, v: ^ast.Binary, a, b: Value, t: ^types.Type) -> (Value, bool) {
+    #partial switch v.op {
+    case .Eq_Eq:
+        return a == b, true
+    case .Not_Eq:
+        return a != b, true
+    }
+    switch x in a {
+    case i128:
+        y := b.(i128)
+        r: i128
+        #partial switch v.op {
+        case .Plus:
+            r = x + y
+        case .Minus:
+            r = x - y
+        case .Star:
+            r = x * y
+        case .Slash, .Percent:
+            if y == 0 {
+                error(c, v.right.span, "division by zero")
+                return nil, false
+            }
+            r = v.op == .Slash ? x / y : x % y
+        case .Amp:
+            r = x & y
+        case .Pipe:
+            r = x | y
+        case .Caret:
+            r = x ~ y
+        case .Shl:
+            r = x << uint(y)
+        case .Shr:
+            r = x >> uint(y)
+        case .Lt:
+            return x < y, true
+        case .Lt_Eq:
+            return x <= y, true
+        case .Gt:
+            return x > y, true
+        case .Gt_Eq:
+            return x >= y, true
+        }
+        if t.kind == .Int {
+            if v.op == .Shl {
+                // Bits shifted out of the type are lost, as at run time.
+                bits := uint(t.size * 8)
+                r &= (i128(1) << bits) - 1
+                if t.signed && r >= i128(1) << (bits - 1) {
+                    r -= i128(1) << bits
+                }
+            }
+            lo, hi := types.int_range(t)
+            if r < lo || r > hi {
+                error(c, v.span, "the constant %v does not fit in %s", r, type_name(t))
+                return nil, false
+            }
+        }
+        return r, true
+    case f64:
+        y := b.(f64)
+        #partial switch v.op {
+        case .Plus:
+            return x + y, true
+        case .Minus:
+            return x - y, true
+        case .Star:
+            return x * y, true
+        case .Slash:
+            return x / y, true
+        case .Lt:
+            return x < y, true
+        case .Lt_Eq:
+            return x <= y, true
+        case .Gt:
+            return x > y, true
+        case .Gt_Eq:
+            return x >= y, true
+        }
+    case bool:
+        y := b.(bool)
+        #partial switch v.op {
+        case .Amp_Amp:
+            return x && y, true
+        case .Pipe_Pipe:
+            return x || y, true
+        }
+    case string:
+    }
+    return nil, false
+}
+
+// cast(T) x and xx x.
+@(private)
+explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) -> Operand {
+    x := x
+    if !use_as_value(c, &x, n) || is_bad(x) || t.kind == .Invalid {
+        return invalid()
+    }
+    from := x.type
+    if from == t {
+        return {mode = x.mode == .Const ? .Const : .Value, type = t, value = x.value}
+    }
+
+    // A constant number converts as at run time: ints wrap, floats lose the fraction.
+    if x.mode == .Const && types.is_numeric(from) && (types.is_numeric(t) || t.kind == .Enum) {
+        target := t.kind == .Enum ? t.elem : t
+        value  := x.value
+        if target.kind == .Int {
+            i: i128
+            switch xv in value {
+            case i128:
+                i = xv
+            case f64:
+                lo, hi := types.int_range(target)
+                if xv < f64(lo) || xv > f64(hi) {
+                    error(c, n.span, "the constant %v does not fit in %s", xv, type_name(t))
+                    return invalid()
+                }
+                i = i128(xv)
+            case bool, string:
+            }
+            value = wrap(i, target)
+        } else {
+            switch xv in value {
+            case i128:
+                value = f64(xv)
+            case f64:
+                if target.size == 4 {
+                    value = f64(f32(xv))
+                }
+            case bool, string:
+            }
+        }
+        return {mode = .Const, type = t, value = value}
+    }
+    if types.is_untyped(from) && x.mode == .Const {
+        value, ok := represent(c, x.value, from, t, n)
+        if !ok {
+            return invalid()
+        }
+        return {mode = .Const, type = t, value = value}
+    }
+    if can_cast(from, t) {
+        return {mode = .Value, type = t}
+    }
+    error(c, n.span, "cannot cast %s to %s", type_name(from), type_name(t))
+    return invalid()
+}
+
+@(private)
+can_cast :: proc(from, to: ^types.Type) -> bool {
+    if types.can_convert_implicit(from, to) {
+        return true
+    }
+    num_or_enum :: proc(t: ^types.Type) -> bool {
+        return t.kind == .Int || t.kind == .Float || t.kind == .Enum
+    }
+    word_int    :: proc(t: ^types.Type) -> bool {
+        return t.kind == .Int && t.size == types.POINTER_SIZE
+    }
+    switch {
+    case num_or_enum(from) && num_or_enum(to):
+        // An enum converts to and from integers, not floats.
+        return !(from.kind == .Enum && to.kind == .Float) && !(from.kind == .Float && to.kind == .Enum)
+    case from.kind == .Pointer && to.kind == .Pointer:
+        return true
+    case from.kind == .Pointer && word_int(to), word_int(from) && to.kind == .Pointer:
+        return true
+    }
+    return false
+}
+
+// Truncates an integer to the bits of t, as at run time.
+@(private)
+wrap :: proc(i: i128, t: ^types.Type) -> i128 {
+    bits := uint(t.size * 8)
+    r    := i & ((i128(1) << bits) - 1)
+    if t.signed && r >= i128(1) << (bits - 1) {
+        r -= i128(1) << bits
+    }
+    return r
+}
+
+@(private)
+check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if v.trailing != nil {
+        not_supported(c, v.trailing, "a trailing block")
+        return invalid()
+    }
+    for arg in v.args {
+        #partial switch _ in arg.derived {
+        case ^ast.Field_Value:
+            not_supported(c, arg, "a named argument")
+            return invalid()
+        case ^ast.Spread:
+            not_supported(c, arg, "a spread argument")
+            return invalid()
+        }
+    }
+
+    callee := check_expr(c, v.expr, nil)
+    #partial switch callee.mode {
+    case .Invalid:
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    case .Builtin:
+        return check_print(c, v)
+    case .Type:
+        error(c, v.span, "use cast(%s) x to convert a value to a type", type_name(callee.type))
+        return invalid()
+    }
+    if !use_as_value(c, &callee, v.expr) || is_bad(callee) {
+        return invalid()
+    }
+    pt := callee.type
+    if pt.kind != .Proc {
+        error(c, v.expr.span, "cannot call a value of type %s", type_name(pt))
+        return invalid()
+    }
+
+    fields := proc_fields(c, v.expr)
+    if len(v.args) > len(pt.params) {
+        error(c, v.span, "too many arguments: expected %d, found %d", len(pt.params), len(v.args))
+        return invalid()
+    }
+    for i in len(v.args) ..< len(pt.params) {
+        if fields == nil || fields[i].default_value == nil {
+            error(c, v.span, "too few arguments: expected %d, found %d", len(pt.params), len(v.args))
+            return invalid()
+        }
+    }
+    for arg, i in v.args {
+        x := check_expr(c, arg, pt.params[i])
+        convert(c, &x, pt.params[i], arg)
+    }
+
+    switch len(pt.results) {
+    case 0:
+        return {mode = .No_Value}
+    case 1:
+        return {mode = .Value, type = pt.results[0]}
+    }
+    return {mode = .Value, type = types.tuple(&c.out.table, pt.results)}
+}
+
+// The parameters of a called procedure constant, for its default values. nil for procedure values.
+@(private)
+proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
+    n := callee
+    for {
+        p, is_paren := n.derived.(^ast.Paren)
+        if !is_paren {
+            break
+        }
+        n = p.expr
+    }
+    ident, is_ident := n.derived.(^ast.Ident)
+    if !is_ident {
+        return nil
+    }
+    e := c.out.uses[ident]
+    if e == nil || e.kind != .Proc || e.decl == nil {
+        return nil
+    }
+    lit := e.decl.values[e.index].derived.(^ast.Proc_Lit)
+    return lit.type.params
+}
+
+// @Incomplete: print takes one value until variadic ..Any exists.
+@(private)
+check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 1 {
+        error(c, v.span, "print takes one argument")
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    arg := v.args[0]
+    x   := check_expr(c, arg, nil)
+    if !use_as_value(c, &x, arg) || is_bad(x) {
+        return invalid()
+    }
+    finalize(c, &x, arg)
+    #partial switch x.type.kind {
+    case .Int, .Float, .Bool, .String:
+        return {mode = .No_Value}
+    }
+    error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
+    return invalid()
+}
+
+@(private)
+check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
+    if b, is_binary := v.index.derived.(^ast.Binary); is_binary && (b.op == .Dot_Dot_Lt || b.op == .Dot_Dot_Eq) {
+        not_supported(c, v.index, "slicing")
+        return invalid()
+    }
+    x := check_expr(c, v.expr, nil)
+    i := check_expr(c, v.index, nil)
+    if !use_as_value(c, &x, v.expr) | !use_as_value(c, &i, v.index) || is_bad(x) || is_bad(i) {
+        return invalid()
+    }
+    if !types.is_integer(i.type) {
+        error(c, v.index.span, "the index must be an integer, found %s", type_name(i.type))
+        return invalid()
+    }
+    if types.is_untyped(i.type) && !convert(c, &i, types.t_s64, v.index) {
+        return invalid()
+    }
+
+    t := x.type
+    #partial switch t.kind {
+    case .Array:
+        if i.mode == .Const {
+            index := i.value.(i128)
+            if index < 0 || index >= i128(t.len) {
+                error(c, v.index.span, "the index %v is out of range 0..<%d", index, t.len)
+                return invalid()
+            }
+        }
+        return {mode = x.mode == .Var ? .Var : .Value, type = t.elem}
+    case .Slice:
+        return {mode = .Var, type = t.elem}
+    case .String, .Untyped_String:
+        if x.mode == .Const && types.is_untyped(t) {
+            finalize(c, &x, v.expr)
+        }
+        return {mode = .Value, type = types.t_u8}
+    }
+    error(c, v.expr.span, "cannot index a value of type %s", type_name(t))
+    return invalid()
+}
+
+@(private)
+check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
+    field, is_ident := v.field.derived.(^ast.Ident)
+    if !is_ident {
+        not_supported(c, v.field, "this kind of field name")
+        return invalid()
+    }
+    x := check_expr(c, v.expr, nil)
+    if x.mode == .Invalid {
+        return invalid()
+    }
+    if x.mode == .Type {
+        if x.type.kind == .Enum {
+            return enum_member(c, x.type, field)
+        }
+        error(c, v.span, "%s has no member '%s'", type_name(x.type), field.name)
+        return invalid()
+    }
+    if !use_as_value(c, &x, v.expr) || is_bad(x) {
+        return invalid()
+    }
+
+    t    := x.type
+    mode := x.mode == .Var ? Mode.Var : Mode.Value
+    // One pointer level is dereferenced: p.x for p: *S.
+    if t.kind == .Pointer && t.elem.kind == .Struct {
+        t = t.elem
+        mode = .Var
+    }
+    #partial switch t.kind {
+    case .Struct:
+        for f in t.fields {
+            if f.name == field.name {
+                return {mode = mode, type = f.type}
+            }
+        }
+    case .String, .Untyped_String, .Slice:
+        if x.mode == .Const && t.kind == .Untyped_String && field.name == "count" {
+            return {mode = .Const, type = types.t_untyped_int, value = i128(len(x.value.(string)))}
+        }
+        if x.mode == .Const {
+            finalize(c, &x, v.expr)
+            mode = .Value
+        }
+        switch field.name {
+        case "count":
+            return {mode = mode, type = types.t_s64}
+        case "data":
+            elem := t.kind == .Slice ? t.elem : types.t_u8
+            return {mode = mode, type = types.pointer_to(&c.out.table, elem)}
+        }
+    case .Array:
+        switch field.name {
+        case "count":
+            return {mode = .Const, type = types.t_untyped_int, value = i128(t.len)}
+        case "data":
+            if x.mode == .Var {
+                return {mode = .Value, type = types.pointer_to(&c.out.table, t.elem)}
+            }
+            error(c, v.span, "'.data' needs an array in a variable")
+            return invalid()
+        }
+    }
+    error(c, field.span, "%s has no field '%s'", type_name(t), field.name)
+    return invalid()
+}
+
+@(private)
+enum_member :: proc(c: ^Checker, t: ^types.Type, name: ^ast.Ident) -> Operand {
+    for m in t.members {
+        if m.name == name.name {
+            return {mode = .Const, type = t, value = m.value}
+        }
+    }
+    error(c, name.span, "%s has no member '%s'", type_name(t), name.name)
+    return invalid()
+}
+
+@(private)
+check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type) -> Operand {
+    t: ^types.Type
+    if v.type != nil {
+        t = check_type(c, v.type)
+    } else {
+        t = expected
+    }
+    if t == nil {
+        if v.is_array && len(v.elems) > 0 {
+            return infer_array_lit(c, v)
+        }
+        error(c, v.span, "the type of the literal is not known: write T.%s...%s", v.is_array ? "[" : "{", v.is_array ? "]" : "}")
+        check_elems(c, v.elems)
+        return invalid()
+    }
+    if t.kind == .Invalid {
+        check_elems(c, v.elems)
+        return invalid()
+    }
+
+    if v.is_array {
+        if t.kind != .Array {
+            error(c, v.span, "an array literal .[...] needs an array type, found %s", type_name(t))
+            check_elems(c, v.elems)
+            return invalid()
+        }
+        if len(v.elems) > t.len {
+            error(c, v.span, "too many elements: %s has %d", type_name(t), t.len)
+        }
+        for elem in v.elems {
+            if _, named := elem.derived.(^ast.Field_Value); named {
+                not_supported(c, elem, "a named array element")
+                continue
+            }
+            x := check_expr(c, elem, t.elem)
+            convert(c, &x, t.elem, elem)
+        }
+        return {mode = .Value, type = t}
+    }
+
+    if t.kind != .Struct {
+        error(c, v.span, "a literal .{...} needs a struct type, found %s", type_name(t))
+        check_elems(c, v.elems)
+        return invalid()
+    }
+    named := len(v.elems) > 0
+    if named {
+        _, named = v.elems[0].derived.(^ast.Field_Value)
+    }
+    if !named && len(v.elems) > len(t.fields) {
+        error(c, v.span, "too many values: %s has %d fields", type_name(t), len(t.fields))
+    }
+    seen := make(map[string]bool, context.temp_allocator)
+    for elem, i in v.elems {
+        fv, is_named := elem.derived.(^ast.Field_Value)
+        if is_named != named {
+            error(c, elem.span, "use names for all values or for none")
+            continue
+        }
+        if !named {
+            if i < len(t.fields) {
+                x := check_expr(c, elem, t.fields[i].type)
+                convert(c, &x, t.fields[i].type, elem)
+            }
+            continue
+        }
+        name := fv.name.derived.(^ast.Ident)
+        field: ^types.Field
+        for &f in t.fields {
+            if f.name == name.name {
+                field = &f
+            }
+        }
+        if field == nil {
+            error(c, name.span, "%s has no field '%s'", type_name(t), name.name)
+            check_expr(c, fv.value, nil)
+            continue
+        }
+        if seen[name.name] {
+            error(c, name.span, "the field '%s' has a value already", name.name)
+        }
+        seen[name.name] = true
+        x := check_expr(c, fv.value, field.type)
+        convert(c, &x, field.type, fv.value)
+    }
+    return {mode = .Value, type = t}
+}
+
+// .[a, b, c] without a type: the first element gives the element type.
+@(private)
+infer_array_lit :: proc(c: ^Checker, v: ^ast.Compound_Lit) -> Operand {
+    first := check_expr(c, v.elems[0], nil)
+    if !use_as_value(c, &first, v.elems[0]) || is_bad(first) {
+        check_elems(c, v.elems[1:])
+        return invalid()
+    }
+    finalize(c, &first, v.elems[0])
+    elem := first.type
+    for e in v.elems[1:] {
+        x := check_expr(c, e, elem)
+        convert(c, &x, elem, e)
+    }
+    return {mode = .Value, type = types.array_of(&c.out.table, elem, len(v.elems))}
+}
+
+@(private)
+check_elems :: proc(c: ^Checker, elems: []^ast.Node) {
+    for e in elems {
+        if fv, ok := e.derived.(^ast.Field_Value); ok {
+            check_expr(c, fv.value, nil)
+        } else {
+            check_expr(c, e, nil)
+        }
+    }
+}
+
+@(private)
+check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
+    if v.is_static {
+        not_supported(c, v, "#if as an expression")
+        return invalid()
+    }
+    if _, is_switch := v.cond.derived.(^ast.Switch); is_switch || v.then_expr == nil {
+        not_supported(c, v, "this form of 'ifx'")
+        return invalid()
+    }
+    check_cond(c, v.cond)
+    x, y := check_pair(c, v.then_expr, v.else_expr, expected)
+    if !unify(c, &x, &y, v.then_expr, v.else_expr, v) {
+        return invalid()
+    }
+    if types.is_untyped(x.type) {
+        target := expected if expected != nil else types.default_type(x.type)
+        if !convert(c, &x, target, v.then_expr) | !convert(c, &y, target, v.else_expr) {
+            return invalid()
+        }
+    }
+    return {mode = .Value, type = x.type}
+}
+
+@(private)
+check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
+    if v.is_dynamic {
+        not_supported(c, v, "a dynamic array")
+        return invalid()
+    }
+    elem := check_type(c, v.elem)
+    if elem.kind == .Invalid {
+        return invalid()
+    }
+    if v.len == nil {
+        return {mode = .Type, type = types.slice_of(&c.out.table, elem)}
+    }
+    n := check_expr(c, v.len, nil)
+    if n.mode == .Invalid {
+        return invalid()
+    }
+    if n.mode != .Const || !types.is_integer(n.type) {
+        error(c, v.len.span, "the array length must be a constant integer")
+        return invalid()
+    }
+    count := n.value.(i128)
+    if count < 0 || count > i128(max(int)) {
+        error(c, v.len.span, "the array length %v is out of range", count)
+        return invalid()
+    }
+    if !elem.complete {
+        error(c, v.elem.span, "the struct %s contains itself", type_name(elem))
+        return invalid()
+    }
+    return {mode = .Type, type = types.array_of(&c.out.table, elem, int(count))}
+}
+
+// A struct declaration. e is the declared name; its type is set before the
+// fields are checked, so a field can point to the struct.
+@(private)
+check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^types.Type {
+    if v.is_union {
+        not_supported(c, v, "a union")
+        return types.t_invalid
+    }
+    if len(v.poly_params) > 0 {
+        not_supported(c, v, "a polymorphic struct")
+        return types.t_invalid
+    }
+    if len(v.directives) > 0 {
+        not_supported(c, v.directives[0], "#%s", v.directives[0].name)
+        return types.t_invalid
+    }
+    if !v.has_body {
+        not_supported(c, v, "a struct without a body")
+        return types.t_invalid
+    }
+    t := types.new_struct(&c.out.table, e != nil ? e.name : "")
+    if e != nil {
+        e.kind = .Type
+        e.type = t
+    }
+
+    fields := make([dynamic]types.Field)
+    for m in v.members {
+        d, is_decl := m.derived.(^ast.Decl)
+        if !is_decl || d.is_constant {
+            if _, is_using := m.derived.(^ast.Using); is_using {
+                not_supported(c, m, "'using' in a struct")
+            } else if _, is_bad_node := m.derived.(^ast.Bad); !is_bad_node {
+                not_supported(c, m, "this struct member")
+            }
+            continue
+        }
+        if len(d.values) > 0 {
+            not_supported(c, d.values[0], "a default value for a field")
+        }
+        if d.type == nil {
+            continue
+        }
+        ft := check_type(c, d.type)
+        if ft.kind == .Struct && !ft.complete {
+            error(c, d.type.span, "the struct %s contains itself", type_name(ft))
+            ft = types.t_invalid
+        }
+        if ft.kind == .Void {
+            error(c, d.type.span, "a field cannot have the type void")
+            ft = types.t_invalid
+        }
+        for name_node in d.names {
+            name, ok := name_node.derived.(^ast.Ident)
+            if !ok {
+                not_supported(c, name_node, "this kind of name")
+                continue
+            }
+            for f in fields {
+                if f.name == name.name {
+                    error(c, name.span, "the field '%s' is declared more than once", name.name)
+                }
+            }
+            append(&fields, types.Field{name = name.name, type = ft})
+        }
+    }
+    types.set_fields(t, fields[:])
+    return t
+}
+
+@(private)
+check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.Type {
+    if v.is_flags {
+        not_supported(c, v, "enum_flags")
+        return types.t_invalid
+    }
+    backing := types.t_s64
+    if v.backing != nil {
+        backing = check_type(c, v.backing)
+        if backing.kind != .Int {
+            if backing.kind != .Invalid {
+                error(c, v.backing.span, "the backing type of an enum must be an integer type, found %s", type_name(backing))
+            }
+            return types.t_invalid
+        }
+    }
+
+    members := make([dynamic]types.Enum_Member)
+    next: i128 = 0
+    for m in v.members {
+        member_name: ^ast.Ident
+        value_node: ^ast.Node
+        #partial switch s in m.derived {
+        case ^ast.Expr_Stmt:
+            member_name, _ = s.expr.derived.(^ast.Ident)
+        case ^ast.Decl:
+            if s.is_constant && len(s.names) == 1 && len(s.values) == 1 && s.type == nil {
+                member_name, _ = s.names[0].derived.(^ast.Ident)
+                value_node = s.values[0]
+            }
+        case ^ast.Bad:
+            continue
+        }
+        if member_name == nil {
+            error(c, m.span, "expected an enum member: NAME; or NAME :: value;")
+            continue
+        }
+        if value_node != nil {
+            x := check_expr(c, value_node, backing)
+            if x.mode == .Invalid {
+                continue
+            }
+            if x.mode != .Const || !types.is_integer(x.type) {
+                error(c, value_node.span, "the value of an enum member must be a constant integer")
+                continue
+            }
+            if !convert(c, &x, backing, value_node) {
+                continue
+            }
+            next = x.value.(i128)
+        } else if _, ok := check_range(c, next, backing, m); !ok {
+            continue
+        }
+        for prev in members {
+            if prev.name == member_name.name {
+                error(c, member_name.span, "the member '%s' is declared more than once", member_name.name)
+            }
+        }
+        append(&members, types.Enum_Member{name = member_name.name, value = next})
+        next += 1
+    }
+    return types.new_enum(&c.out.table, name, backing, members[:])
+}

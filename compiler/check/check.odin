@@ -1,0 +1,615 @@
+// Name resolution and type checking for one file.
+package check
+
+import "core:fmt"
+
+import "seam:compiler/ast"
+import "seam:compiler/diag"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+Value :: union {
+    i128,
+    f64,
+    bool,
+    string,
+}
+
+Entity_Kind :: enum u8 {
+    Const,
+    Var,
+    Type,
+    Proc, // a constant procedure: name :: (...) { ... }
+    Builtin,
+}
+
+Entity_State :: enum u8 {
+    Unresolved,
+    Resolving,
+    Resolved,
+}
+
+Builtin :: enum u8 {
+    None,
+    Print,
+}
+
+Entity :: struct {
+    kind:    Entity_Kind,
+    state:   Entity_State,
+    name:    string,
+    span:    source.Span,
+    decl:    ^ast.Decl, // nil for built-in names, parameters and loop variables
+    index:   int,       // the position of the name in decl.names
+    type:    ^types.Type,
+    value:   Value, // Const
+    builtin: Builtin,
+    owner:   ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
+}
+
+Scope :: struct {
+    parent:   ^Scope,
+    entities: map[string]^Entity,
+}
+
+Mode :: enum u8 {
+    Invalid,  // an error was reported
+    No_Value, // a call without results
+    Value,
+    Var, // addressable
+    Const,
+    Type,
+    Builtin,
+}
+
+Operand :: struct {
+    mode:    Mode,
+    type:    ^types.Type,
+    value:   Value,
+    builtin: Builtin,
+}
+
+Proc_Info :: struct {
+    lit:    ^ast.Proc_Lit,
+    type:   ^types.Type,
+    params: []^Entity,
+    scope:  ^Scope, // the scope around the literal
+}
+
+For_Kind :: enum u8 {
+    Cond,
+    Range,
+    Array,
+    Slice,
+}
+
+For_Info :: struct {
+    kind:  For_Kind,
+    value: ^Entity, // it or the first name; nil for Cond
+    index: ^Entity, // it_index or the second name; Array and Slice only
+}
+
+// The results of the checker. The syntax tree is not changed.
+Checked_File :: struct {
+    // The type of each expression. For a constant it is the type after the implicit conversion.
+    expr_types: map[^ast.Node]^types.Type,
+    // The target type of a value that converts implicitly.
+    converts:   map[^ast.Node]^types.Type,
+    values:     map[^ast.Node]Value, // constant expressions
+    uses:       map[^ast.Ident]^Entity,
+    defs:       map[^ast.Ident]^Entity,
+    procs:      [dynamic]^Proc_Info, // in the order of their bodies
+    lits:       map[^ast.Proc_Lit]^Proc_Info,
+    fors:       map[^ast.For]For_Info,
+    globals:    [dynamic]^Entity,
+    table:      types.Table,
+}
+
+@(private)
+Checker :: struct {
+    file:        ^source.Source_File,
+    diags:       ^diag.Diagnostics,
+    out:         ^Checked_File,
+    universe:    ^Scope,
+    file_scope:  ^Scope,
+    scope:       ^Scope,
+    // State of the current procedure body.
+    proc_info:   ^Proc_Info,
+    loop_depth:  int,
+    defer_depth: int,
+    pending:     [dynamic]^Proc_Info, // bodies to check
+}
+
+// Checks the declarations and procedure bodies of a file. All results live in allocator.
+check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator) -> ^Checked_File {
+    context.allocator = allocator
+    out := new(Checked_File)
+    out.expr_types = make(map[^ast.Node]^types.Type)
+    out.converts = make(map[^ast.Node]^types.Type)
+    out.values = make(map[^ast.Node]Value)
+    out.uses = make(map[^ast.Ident]^Entity)
+    out.defs = make(map[^ast.Ident]^Entity)
+    out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
+    out.fors = make(map[^ast.For]For_Info)
+    types.init(&out.table)
+
+    c := Checker{
+        file  = file,
+        diags = diags,
+        out   = out,
+    }
+    c.universe = make_universe()
+    c.file_scope = new_scope(c.universe)
+    c.scope = c.file_scope
+
+    // Pass 1: names of the top-level declarations. Their order does not matter.
+    order := make([dynamic]^Entity, context.temp_allocator)
+    for stmt in root.stmts {
+        #partial switch s in stmt.derived {
+        case ^ast.Decl:
+            for e in declare_decl(&c, s) {
+                if e != nil {
+                    append(&order, e)
+                }
+            }
+        case ^ast.Bad:
+        case:
+            not_supported_at_file_scope(&c, stmt)
+        }
+    }
+    // Pass 2: resolve each name, then check the procedure bodies.
+    for e in order {
+        resolve_entity(&c, e)
+        if e.kind == .Var {
+            append(&out.globals, e)
+        }
+    }
+    for len(c.pending) > 0 {
+        info := pop_front(&c.pending)
+        check_proc_body(&c, info)
+    }
+    return out
+}
+
+@(private)
+make_universe :: proc() -> ^Scope {
+    s := new_scope(nil)
+    for p in types.primitives {
+        add_builtin_entity(s, {kind = .Type, name = p.name, type = p.type})
+    }
+    // @Incomplete: print takes one value until variadic ..Any exists.
+    add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
+    return s
+}
+
+@(private)
+add_builtin_entity :: proc(s: ^Scope, e: Entity) {
+    n := new(Entity)
+    n^ = e
+    n.state = .Resolved
+    s.entities[n.name] = n
+}
+
+@(private)
+new_scope :: proc(parent: ^Scope) -> ^Scope {
+    s := new(Scope)
+    s.parent = parent
+    s.entities = make(map[string]^Entity)
+    return s
+}
+
+@(private)
+open_scope :: proc(c: ^Checker) {
+    c.scope = new_scope(c.scope)
+}
+
+@(private)
+close_scope :: proc(c: ^Checker) {
+    c.scope = c.scope.parent
+}
+
+@(private)
+lookup :: proc(s: ^Scope, name: string) -> ^Entity {
+    for scope := s; scope != nil; scope = scope.parent {
+        if e, ok := scope.entities[name]; ok {
+            return e
+        }
+    }
+    return nil
+}
+
+// Adds an entity to the current scope. A second name in the same scope is an error.
+@(private)
+add_entity :: proc(c: ^Checker, e: ^Entity) -> bool {
+    if e.name == "_" {
+        return true
+    }
+    if _, exists := c.scope.entities[e.name]; exists {
+        error(c, e.span, "'%s' is declared more than once in this scope", e.name)
+        return false
+    }
+    c.scope.entities[e.name] = e
+    return true
+}
+
+@(private)
+new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity {
+    e := new(Entity)
+    e.kind = kind
+    e.name = name.name
+    e.span = name.span
+    if c.proc_info != nil {
+        e.owner = c.proc_info.lit
+    }
+    c.out.defs[name] = e
+    return e
+}
+
+// Makes one entity for each name of a declaration and adds it to the current scope.
+@(private)
+declare_decl :: proc(c: ^Checker, d: ^ast.Decl, add := true) -> []^Entity {
+    if len(d.directives) > 0 {
+        not_supported(c, d.directives[0], "this directive")
+    }
+    if !d.is_constant && len(d.values) > 1 && len(d.values) != len(d.names) {
+        error(c, d.span, "%d names but %d values", len(d.names), len(d.values))
+    }
+    list := make([]^Entity, len(d.names))
+    for name_node, i in d.names {
+        name, is_ident := name_node.derived.(^ast.Ident)
+        if !is_ident || name.backtick {
+            not_supported(c, name_node, "this kind of name")
+            continue
+        }
+        kind := Entity_Kind.Var
+        if d.is_constant {
+            kind = .Const
+        }
+        e := new_entity(c, kind, name)
+        e.decl = d
+        e.index = i
+        list[i] = e
+        if add {
+            add_entity(c, e)
+        }
+    }
+    return list
+}
+
+// Gives an entity its type and, for a constant, its value.
+@(private)
+resolve_entity :: proc(c: ^Checker, e: ^Entity) {
+    switch e.state {
+    case .Resolved:
+        return
+    case .Resolving:
+        error(c, e.span, "the declaration of '%s' depends on itself", e.name)
+        e.type = types.t_invalid
+        e.state = .Resolved
+        return
+    case .Unresolved:
+    }
+    e.state = .Resolving
+
+    // Declarations at file scope resolve in the file scope, outside of every procedure.
+    saved := c^
+    if e.owner == nil && e.decl != nil {
+        c.scope = c.file_scope
+        c.proc_info = nil
+        c.loop_depth = 0
+        c.defer_depth = 0
+    }
+    defer {
+        pending := c.pending
+        c^ = saved
+        c.pending = pending
+    }
+
+    d := e.decl
+    if d.is_constant {
+        resolve_constant(c, e, d)
+    } else {
+        resolve_variable(c, e, d)
+    }
+    if e.type == nil {
+        e.type = types.t_invalid
+    }
+    e.state = .Resolved
+}
+
+@(private)
+resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
+    if len(d.values) != len(d.names) {
+        if e.index == 0 {
+            error(c, d.span, "%d names but %d values", len(d.names), len(d.values))
+        }
+        return
+    }
+    value := d.values[e.index]
+
+    declared: ^types.Type
+    if d.type != nil {
+        declared = check_type(c, d.type)
+    }
+
+    // A procedure: the type comes from the signature, the body is checked later.
+    if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
+        e.kind = .Proc
+        info := check_proc_lit(c, lit)
+        e.type = info.type
+        if declared != nil && declared != e.type {
+            error(c, d.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(e.type))
+        }
+        return
+    }
+
+    // A struct or enum declaration gets the name.
+    #partial switch v in value.derived {
+    case ^ast.Struct_Type:
+        e.kind = .Type
+        e.type = check_struct_type(c, v, e)
+        return
+    case ^ast.Enum_Type:
+        e.kind = .Type
+        e.type = check_enum_type(c, v, e.name)
+        return
+    }
+
+    op := check_expr(c, value, declared)
+    switch op.mode {
+    case .Invalid:
+        return
+    case .Type:
+        e.kind = .Type
+        e.type = op.type
+        return
+    case .Builtin:
+        error(c, value.span, "a built-in procedure cannot be a constant")
+        return
+    case .Const:
+        if declared != nil {
+            convert(c, &op, declared, value)
+        }
+        e.type = op.type
+        e.value = op.value
+        return
+    case .Value, .Var, .No_Value:
+    }
+    error(c, value.span, "the value of a constant must be known at compile time")
+}
+
+@(private)
+resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
+    declared: ^types.Type
+    if d.type != nil {
+        declared = check_type(c, d.type)
+    }
+
+    // a, b := f(); f has two results.
+    if len(d.values) == 1 && len(d.names) > 1 {
+        if e.index == 0 {
+            op := check_expr(c, d.values[0], nil)
+            check_multi_value(c, op, d.values[0], len(d.names))
+            if op.mode != .Invalid && op.type.kind == .Tuple && len(op.type.results) == len(d.names) {
+                list := entities_of(c, d)
+                for x, i in list {
+                    if x != nil {
+                        x.type = declared != nil ? declared : op.type.results[i]
+                        if declared != nil && !types.can_convert_implicit(op.type.results[i], declared) {
+                            mismatch(c, d.values[0].span, op.type.results[i], declared)
+                        }
+                        x.state = .Resolved
+                    }
+                }
+            }
+        }
+        if e.type == nil {
+            e.type = declared != nil ? declared : types.t_invalid
+        }
+        return
+    }
+
+    if len(d.values) == 0 {
+        if declared == nil {
+            error(c, e.span, "'%s' needs a type or a value", e.name)
+        }
+        e.type = declared
+        return
+    }
+    if e.index >= len(d.values) {
+        e.type = declared
+        return
+    }
+
+    value := d.values[e.index]
+    op    := check_expr(c, value, declared)
+    if e.owner == nil && op.mode != .Const && op.mode != .Invalid {
+        // @Incomplete: non-constant global initializers need #run.
+        error(c, value.span, "the value of a global variable must be a constant")
+    }
+    if declared != nil {
+        convert(c, &op, declared, value)
+        e.type = declared
+        return
+    }
+    if !use_as_value(c, &op, value) {
+        return
+    }
+    if op.type.kind == .Untyped_Null {
+        error(c, value.span, "'null' needs a type: write '%s: *T = null'", e.name)
+        return
+    }
+    finalize(c, &op, value)
+    e.type = op.type
+}
+
+// The entities of a declaration, in the order of its names.
+@(private)
+entities_of :: proc(c: ^Checker, d: ^ast.Decl) -> []^Entity {
+    list := make([]^Entity, len(d.names))
+    for name, i in d.names {
+        if ident, ok := name.derived.(^ast.Ident); ok {
+            list[i] = c.out.defs[ident]
+        }
+    }
+    return list
+}
+
+@(private)
+check_multi_value :: proc(c: ^Checker, op: Operand, node: ^ast.Node, count: int) {
+    if op.mode == .Invalid {
+        return
+    }
+    if op.type.kind != .Tuple {
+        error(c, node.span, "expected %d values, found 1", count)
+    } else if len(op.type.results) != count {
+        error(c, node.span, "expected %d values, found %d", count, len(op.type.results))
+    }
+}
+
+// Checks the signature of a procedure literal and queues its body.
+@(private)
+check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
+    if info, ok := c.out.lits[lit]; ok {
+        return info
+    }
+    info := new(Proc_Info)
+    info.lit = lit
+    info.scope = c.scope
+    c.out.lits[lit] = info
+
+    pt := lit.type
+    info.type = check_proc_type(c, pt)
+    params := make([]^Entity, len(pt.params))
+    for f, i in pt.params {
+        if f.name == nil {
+            continue
+        }
+        e := new(Entity)
+        e.kind = .Var
+        e.state = .Resolved
+        e.name = f.name.name
+        e.span = f.name.span
+        e.type = info.type.params[i] if i < len(info.type.params) else types.t_invalid
+        e.owner = lit
+        c.out.defs[f.name] = e
+        params[i] = e
+    }
+    info.params = params
+    append(&c.pending, info)
+    return info
+}
+
+@(private)
+check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type) -> ^types.Type {
+    for d in pt.directives {
+        not_supported(c, d, "this procedure directive")
+    }
+    params := make([]^types.Type, len(pt.params), context.temp_allocator)
+    for f, i in pt.params {
+        params[i] = check_field(c, f)
+    }
+    results := make([]^types.Type, len(pt.results), context.temp_allocator)
+    for f, i in pt.results {
+        results[i] = check_field(c, f)
+    }
+    if len(results) == 1 && results[0] == types.t_void {
+        results = nil
+    }
+    return types.proc_type(&c.out.table, params, results)
+}
+
+@(private)
+check_field :: proc(c: ^Checker, f: ^ast.Field) -> ^types.Type {
+    if f.is_poly || f.is_using {
+        not_supported(c, f, "this kind of parameter")
+        return types.t_invalid
+    }
+    if f.type == nil {
+        // name := default
+        op := check_expr(c, f.default_value, nil)
+        if !use_as_value(c, &op, f.default_value) {
+            return types.t_invalid
+        }
+        finalize(c, &op, f.default_value)
+        check_default(c, op, f.default_value)
+        return op.type
+    }
+    t := check_type(c, f.type)
+    if f.default_value != nil {
+        op := check_expr(c, f.default_value, t)
+        convert(c, &op, t, f.default_value)
+        check_default(c, op, f.default_value)
+    }
+    return t
+}
+
+@(private)
+check_default :: proc(c: ^Checker, op: Operand, node: ^ast.Node) {
+    if op.mode != .Const && op.mode != .Invalid {
+        error(c, node.span, "a default value must be a constant")
+    }
+}
+
+@(private)
+check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
+    saved := c^
+    defer {
+        pending := c.pending
+        c^ = saved
+        c.pending = pending
+    }
+    c.scope = new_scope(info.scope)
+    c.proc_info = info
+    c.loop_depth = 0
+    c.defer_depth = 0
+    append(&c.out.procs, info)
+    for e in info.params {
+        if e != nil {
+            add_entity(c, e)
+        }
+    }
+    body := info.lit.body
+    check_stmt_list(c, body.stmts)
+    if len(info.type.results) > 0 && !terminates_list(body.stmts) {
+        error(c, {body.span.hi - 1, body.span.hi}, "the procedure does not return a value on every path")
+    }
+}
+
+@(private)
+not_supported_at_file_scope :: proc(c: ^Checker, n: ^ast.Node) {
+    #partial switch v in n.derived {
+    case ^ast.Directive:
+        not_supported(c, n, "#%s", v.name)
+    case:
+        error(c, n.span, "only declarations can be at file scope")
+    }
+}
+
+@(private)
+not_supported :: proc(c: ^Checker, n: ^ast.Node, what: string, args: ..any) {
+    msg := fmt.tprintf(what, ..args)
+    error(c, n.span, "%s is not supported yet", msg)
+}
+
+@(private)
+error :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
+    diag.error(c.diags, c.file, span, format, ..args)
+}
+
+@(private)
+mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
+    error(c, span, "cannot convert %s to %s", type_name(from), type_name(to))
+}
+
+@(private)
+type_name :: proc(t: ^types.Type) -> string {
+    return types.to_string(t, context.temp_allocator)
+}
+
+@(private)
+pop_front :: proc(list: ^[dynamic]^Proc_Info) -> ^Proc_Info {
+    x := list[0]
+    ordered_remove(list, 0)
+    return x
+}

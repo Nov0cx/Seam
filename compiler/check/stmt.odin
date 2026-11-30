@@ -1,0 +1,415 @@
+package check
+
+import "seam:compiler/ast"
+import "seam:compiler/lexer"
+import "seam:compiler/types"
+
+@(private)
+check_stmt_list :: proc(c: ^Checker, stmts: []^ast.Node) {
+    for s in stmts {
+        check_stmt(c, s)
+    }
+}
+
+@(private)
+check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
+    #partial switch v in n.derived {
+    case ^ast.Block:
+        open_scope(c)
+        check_stmt_list(c, v.stmts)
+        close_scope(c)
+    case ^ast.Expr_Stmt:
+        x := check_expr(c, v.expr, nil)
+        if x.mode != .Invalid && !is_call(v.expr) {
+            error(c, v.expr.span, "the value of the expression is not used")
+        }
+    case ^ast.Decl:
+        check_local_decl(c, v)
+    case ^ast.Assign:
+        check_assign(c, v)
+    case ^ast.If:
+        check_if(c, v)
+    case ^ast.For:
+        check_for(c, v)
+    case ^ast.Return:
+        check_return(c, v)
+    case ^ast.Defer:
+        // A break or continue in a defer cannot leave a loop outside of it.
+        saved_loops := c.loop_depth
+        c.loop_depth = 0
+        c.defer_depth += 1
+        check_body(c, v.stmt)
+        c.defer_depth -= 1
+        c.loop_depth = saved_loops
+    case ^ast.Branch:
+        if c.loop_depth == 0 {
+            error(c, v.span, "'%s' is outside of a loop", lexer.token_kind_string[v.kind])
+        }
+    case ^ast.Directive:
+        not_supported(c, n, "#%s", v.name)
+    case ^ast.Using:
+        not_supported(c, n, "'using'")
+    case ^ast.Push_Context:
+        not_supported(c, n, "'push_context'")
+    case ^ast.Backtick_Stmt:
+        not_supported(c, n, "a backtick statement")
+    case ^ast.Bad:
+    case:
+        error(c, n.span, "expected a statement")
+    }
+}
+
+// The body of if, for and defer. A body that is not a block gets its own scope.
+@(private)
+check_body :: proc(c: ^Checker, n: ^ast.Node) {
+    open_scope(c)
+    check_stmt(c, n)
+    close_scope(c)
+}
+
+@(private)
+is_call :: proc(n: ^ast.Node) -> bool {
+    #partial switch v in n.derived {
+    case ^ast.Call:
+        return true
+    case ^ast.Paren:
+        return is_call(v.expr)
+    }
+    return false
+}
+
+@(private)
+check_cond :: proc(c: ^Checker, n: ^ast.Node) {
+    x := check_expr(c, n, types.t_bool)
+    if !use_as_value(c, &x, n) || is_bad(x) {
+        return
+    }
+    if !types.is_boolean(x.type) {
+        error(c, n.span, "the condition must be a bool, found %s", type_name(x.type))
+        return
+    }
+    convert(c, &x, types.t_bool, n)
+}
+
+// A constant is in scope before its value is checked, so a local procedure can call itself.
+// A variable is in scope after its value: in "x := x + 1" the right x is the outer x.
+@(private)
+check_local_decl :: proc(c: ^Checker, d: ^ast.Decl) {
+    if d.is_constant {
+        for e in declare_decl(c, d) {
+            if e != nil {
+                resolve_entity(c, e)
+            }
+        }
+        return
+    }
+
+    list := declare_decl(c, d, add = false)
+    for e in list {
+        if e != nil {
+            resolve_entity(c, e)
+        }
+    }
+    for e in list {
+        if e != nil {
+            add_entity(c, e)
+        }
+    }
+}
+
+@(private)
+check_assign :: proc(c: ^Checker, a: ^ast.Assign) {
+    if a.op != .Eq {
+        check_op_assign(c, a)
+        return
+    }
+
+    // a, b = f();
+    if len(a.rhs) == 1 && len(a.lhs) > 1 {
+        r := check_expr(c, a.rhs[0], nil)
+        check_multi_value(c, r, a.rhs[0], len(a.lhs))
+        ok := r.mode != .Invalid && r.type.kind == .Tuple && len(r.type.results) == len(a.lhs)
+        for l, i in a.lhs {
+            if is_blank(l) {
+                continue
+            }
+            x := check_expr(c, l, nil)
+            if !check_assignable(c, x, l) || !ok {
+                continue
+            }
+            if !types.can_convert_implicit(r.type.results[i], x.type) {
+                mismatch(c, a.rhs[0].span, r.type.results[i], x.type)
+            }
+        }
+        return
+    }
+
+    if len(a.lhs) != len(a.rhs) {
+        error(c, a.span, "%d values on the left but %d on the right", len(a.lhs), len(a.rhs))
+        return
+    }
+    for l, i in a.lhs {
+        r := a.rhs[i]
+        if is_blank(l) {
+            y := check_expr(c, r, nil)
+            if use_as_value(c, &y, r) {
+                finalize(c, &y, r)
+            }
+            continue
+        }
+        x := check_expr(c, l, nil)
+        if !check_assignable(c, x, l) {
+            check_expr(c, r, nil)
+            continue
+        }
+        y := check_expr(c, r, x.type)
+        convert(c, &y, x.type, r)
+    }
+}
+
+// x += y, x <<= n, ...
+@(private)
+check_op_assign :: proc(c: ^Checker, a: ^ast.Assign) {
+    if len(a.lhs) != 1 || len(a.rhs) != 1 {
+        error(c, a.span, "'%s' takes one value on each side", lexer.token_kind_string[a.op])
+        return
+    }
+    l, r := a.lhs[0], a.rhs[0]
+    x := check_expr(c, l, nil)
+    if !check_assignable(c, x, l) {
+        check_expr(c, r, nil)
+        return
+    }
+    t := x.type
+
+    #partial switch a.op {
+    case .Shl_Eq, .Shr_Eq:
+        y := check_expr(c, r, nil)
+        if !use_as_value(c, &y, r) || is_bad(y) {
+            return
+        }
+        if !types.is_integer(t) {
+            error(c, a.span, "the operator '%s' is not defined for %s", lexer.token_kind_string[a.op], type_name(t))
+        } else if !types.is_integer(y.type) {
+            error(c, r.span, "the shift count must be an integer, found %s", type_name(y.type))
+        } else {
+            finalize(c, &y, r)
+        }
+        return
+    }
+
+    // p += n on a pointer.
+    if (a.op == .Plus_Eq || a.op == .Minus_Eq) && t.kind == .Pointer {
+        y := check_expr(c, r, types.t_s64)
+        if use_as_value(c, &y, r) && !is_bad(y) {
+            if !types.is_integer(y.type) {
+                error(c, r.span, "a pointer can only move by an integer, found %s", type_name(y.type))
+            } else {
+                finalize(c, &y, r)
+            }
+        }
+        return
+    }
+
+    y := check_expr(c, r, t)
+    if !convert(c, &y, t, r) {
+        return
+    }
+    ok: bool
+    #partial switch a.op {
+    case .Plus_Eq, .Minus_Eq, .Star_Eq, .Slash_Eq:
+        ok = types.is_numeric(t)
+    case .Percent_Eq, .Amp_Eq, .Pipe_Eq, .Caret_Eq:
+        ok = types.is_integer(t)
+    }
+    if !ok {
+        error(c, a.span, "the operator '%s' is not defined for %s", lexer.token_kind_string[a.op], type_name(t))
+    }
+}
+
+@(private)
+is_blank :: proc(n: ^ast.Node) -> bool {
+    ident, ok := n.derived.(^ast.Ident)
+    return ok && ident.name == "_"
+}
+
+@(private)
+check_assignable :: proc(c: ^Checker, x: Operand, n: ^ast.Node) -> bool {
+    #partial switch x.mode {
+    case .Invalid:
+        return false
+    case .Var:
+        return !is_bad(x)
+    case .Const:
+        if ident, ok := n.derived.(^ast.Ident); ok {
+            error(c, n.span, "cannot assign to the constant '%s'", ident.name)
+            return false
+        }
+    }
+    error(c, n.span, "cannot assign to this expression")
+    return false
+}
+
+@(private)
+check_if :: proc(c: ^Checker, v: ^ast.If) {
+    if v.is_static {
+        not_supported(c, v, "#if")
+        return
+    }
+    if _, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+        not_supported(c, v, "a switch")
+        return
+    }
+    check_cond(c, v.cond)
+    check_body(c, v.body)
+    if v.else_stmt != nil {
+        check_body(c, v.else_stmt)
+    }
+}
+
+@(private)
+check_for :: proc(c: ^Checker, f: ^ast.For) {
+    if f.reverse_if != nil {
+        not_supported(c, f.reverse_if, "'for <=COND'")
+        return
+    }
+    open_scope(c)
+    defer close_scope(c)
+
+    info: For_Info
+    if r, is_range := f.iter.derived.(^ast.Binary); is_range && (r.op == .Dot_Dot_Lt || r.op == .Dot_Dot_Eq) {
+        info.kind = .Range
+        if f.by_pointer {
+            error(c, f.span, "'for *' needs an array or a slice")
+        }
+        if len(f.names) > 1 {
+            error(c, f.names[1].span, "a range gives one value per step")
+        }
+        x, y := check_pair(c, r.left, r.right, nil)
+        t    := types.t_invalid
+        if unify(c, &x, &y, r.left, r.right, r) {
+            if !types.is_integer(x.type) {
+                error(c, r.span, "a range needs integers, found %s", type_name(x.type))
+            } else {
+                finalize(c, &x, r.left)
+                finalize(c, &y, r.right)
+                t = x.type
+            }
+        }
+        info.value = loop_var(c, f, 0, "it", t)
+    } else {
+        x     := check_expr(c, f.iter, nil)
+        valid := use_as_value(c, &x, f.iter) && !is_bad(x)
+        t     := x.type
+        switch {
+        case valid && types.is_boolean(t):
+            info.kind = .Cond
+            if len(f.names) > 0 || f.by_pointer || f.reverse {
+                error(c, f.span, "a 'for' with a condition takes no names, '*' or '<'")
+            }
+            convert(c, &x, types.t_bool, f.iter)
+        case valid && (t.kind == .Array || t.kind == .Slice):
+            info.kind = t.kind == .Array ? .Array : .Slice
+            elem := t.elem
+            if f.by_pointer {
+                if t.kind == .Array && x.mode != .Var {
+                    error(c, f.iter.span, "'for *' needs an array in a variable")
+                }
+                elem = types.pointer_to(&c.out.table, elem)
+            }
+            info.value = loop_var(c, f, 0, "it", elem)
+            info.index = loop_var(c, f, 1, "it_index", types.t_s64)
+        case:
+            if valid {
+                error(c, f.iter.span, "cannot iterate over %s", type_name(t))
+            }
+            info.kind = .Array
+            info.value = loop_var(c, f, 0, "it", types.t_invalid)
+            info.index = loop_var(c, f, 1, "it_index", types.t_invalid)
+        }
+    }
+    c.out.fors[f] = info
+
+    c.loop_depth += 1
+    check_body(c, f.body)
+    c.loop_depth -= 1
+}
+
+// A loop variable: the name at index in the for, or the implicit name.
+@(private)
+loop_var :: proc(c: ^Checker, f: ^ast.For, index: int, implicit: string, t: ^types.Type) -> ^Entity {
+    e: ^Entity
+    if index < len(f.names) {
+        e = new_entity(c, .Var, f.names[index])
+    } else {
+        e = new(Entity)
+        e.kind = .Var
+        e.name = implicit
+        e.span = f.span
+        if c.proc_info != nil {
+            e.owner = c.proc_info.lit
+        }
+    }
+    e.type = t
+    e.state = .Resolved
+    add_entity(c, e)
+    return e
+}
+
+@(private)
+check_return :: proc(c: ^Checker, r: ^ast.Return) {
+    if c.defer_depth > 0 {
+        error(c, r.span, "'return' is not allowed in a defer")
+    }
+    results := c.proc_info.type.results
+
+    // return f(); f gives all results.
+    if len(r.results) == 1 && len(results) > 1 {
+        x := check_expr(c, r.results[0], nil)
+        check_multi_value(c, x, r.results[0], len(results))
+        if x.mode != .Invalid && x.type.kind == .Tuple && len(x.type.results) == len(results) {
+            for t, i in x.type.results {
+                if !types.can_convert_implicit(t, results[i]) {
+                    mismatch(c, r.results[0].span, t, results[i])
+                }
+            }
+        }
+        return
+    }
+
+    if len(r.results) != len(results) {
+        error(c, r.span, "expected %d return values, found %d", len(results), len(r.results))
+        for x in r.results {
+            check_expr(c, x, nil)
+        }
+        return
+    }
+    for x, i in r.results {
+        op := check_expr(c, x, results[i])
+        convert(c, &op, results[i], x)
+    }
+}
+
+// True when the statements end in a return on every path.
+@(private)
+terminates_list :: proc(stmts: []^ast.Node) -> bool {
+    for s in stmts {
+        if terminates(s) {
+            return true
+        }
+    }
+    return false
+}
+
+@(private)
+terminates :: proc(n: ^ast.Node) -> bool {
+    #partial switch v in n.derived {
+    case ^ast.Return:
+        return true
+    case ^ast.Block:
+        return terminates_list(v.stmts)
+    case ^ast.If:
+        return !v.is_static && v.body != nil && v.else_stmt != nil && terminates(v.body) && terminates(v.else_stmt)
+    }
+    return false
+}
