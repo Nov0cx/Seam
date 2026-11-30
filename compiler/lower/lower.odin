@@ -1,0 +1,558 @@
+// Lowering: a checked file to Seam IR.
+package lower
+
+import "core:fmt"
+
+import "seam:compiler/ast"
+import "seam:compiler/check"
+import "seam:compiler/ir"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+@(private)
+Loop :: struct {
+    break_to:    ir.Block_Id,
+    continue_to: ir.Block_Id,
+    defer_count: int, // the deferred statements outside of the loop
+}
+
+@(private)
+Lowerer :: struct {
+    m:         ^ir.Module,
+    checked:   ^check.Checked_File,
+    proc_refs: map[^ast.Proc_Lit]ir.Proc_Ref,
+    globals:   map[^check.Entity]ir.Global,
+    strings:   map[string]ir.String_Ref,
+    // State of the current procedure.
+    p:         ^ir.Proc,
+    block:     ir.Block_Id,
+    span:      source.Span,
+    slots:     map[^check.Entity]ir.Slot,
+    defers:    [dynamic]^ast.Node, // the deferred statements of all open scopes, in order
+    loops:     [dynamic]Loop,
+}
+
+// Lowers a file without errors. The module lives in allocator.
+lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allocator := context.allocator) -> ^ir.Module {
+    context.allocator = allocator
+    m := new(ir.Module)
+    m.file = file
+    m.procs = make([dynamic]^ir.Proc)
+    m.globals = make([dynamic]ir.Global_Info)
+    m.strings = make([dynamic]string)
+
+    l := Lowerer{
+        m         = m,
+        checked   = checked,
+        proc_refs = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
+        globals   = make(map[^check.Entity]ir.Global, context.temp_allocator),
+        strings   = make(map[string]ir.String_Ref, context.temp_allocator),
+        slots     = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+        defers    = make([dynamic]^ast.Node, context.temp_allocator),
+        loops     = make([dynamic]Loop, context.temp_allocator),
+    }
+
+    for e in checked.globals {
+        value: ir.Value
+        d := e.decl
+        if e.index < len(d.values) {
+            if v, ok := checked.values[d.values[e.index]]; ok {
+                value = const_value(&l, v, e.type)
+            }
+        }
+        append(&m.globals, ir.Global_Info{name = e.name, type = e.type, value = value})
+        l.globals[e] = ir.Global(len(m.globals) - 1)
+    }
+
+    // The names of procedure constants. A second procedure with the same name gets a suffix.
+    names := make(map[^ast.Proc_Lit]string, context.temp_allocator)
+    for _, e in checked.defs {
+        if e.kind == .Proc {
+            names[e.decl.values[e.index].derived.(^ast.Proc_Lit)] = e.name
+        }
+    }
+    used := make(map[string]int, context.temp_allocator)
+    for info in checked.procs {
+        name := names[info.lit] or_else "lit"
+        if n, exists := used[name]; exists {
+            used[name] = n + 1
+            name = fmt.aprintf("%s.%d", name, n + 1)
+        } else {
+            used[name] = 0
+        }
+        _, ref := ir.make_proc(m, name, info.type)
+        l.proc_refs[info.lit] = ref
+    }
+    for info, i in checked.procs {
+        lower_proc(&l, m.procs[i], info)
+    }
+    return m
+}
+
+@(private)
+lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
+    l.p = p
+    l.block = 0
+    l.span = info.lit.span
+    p.span = info.lit.span
+    clear(&l.slots)
+    clear(&l.defers)
+    clear(&l.loops)
+
+    for e, i in info.params {
+        if e != nil {
+            emit(l, {op = .Store, type = e.type}, slot_for(l, e), ir.param(i))
+        }
+    }
+    body := info.lit.body
+    lower_block(l, body.stmts)
+    if !terminated(l) {
+        l.span = {body.span.hi - 1, body.span.hi}
+        emit(l, {op = len(info.type.results) == 0 ? .Ret : .Unreachable})
+    }
+}
+
+// Appends an instruction to the current block.
+@(private)
+emit :: proc(l: ^Lowerer, instr: ir.Instr, args: ..ir.Value) -> ir.Reg {
+    i := instr
+    i.args = args
+    i.span = l.span
+    return ir.emit(l.p, l.block, i)
+}
+
+@(private)
+terminated :: proc(l: ^Lowerer) -> bool {
+    instrs := l.p.blocks[l.block].instrs
+    return len(instrs) > 0 && ir.is_terminator(instrs[len(instrs) - 1].op)
+}
+
+// Ends the current block with a jump to b, when it has no terminator.
+@(private)
+branch_to :: proc(l: ^Lowerer, b: ir.Block_Id) {
+    if !terminated(l) {
+        emit(l, {op = .Br, then_block = b})
+    }
+}
+
+@(private)
+slot_for :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Slot {
+    if s, ok := l.slots[e]; ok {
+        return s
+    }
+    s := ir.add_slot(l.p, e.type, e.name)
+    l.slots[e] = s
+    return s
+}
+
+@(private)
+temp_slot :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Slot {
+    return ir.add_slot(l.p, t, "")
+}
+
+// Statements of a scope. The deferred statements of the scope run at its end.
+// Statements after a terminator cannot run and are not lowered.
+@(private)
+lower_block :: proc(l: ^Lowerer, stmts: []^ast.Node) {
+    base := len(l.defers)
+    for s in stmts {
+        if terminated(l) {
+            break
+        }
+        lower_stmt(l, s)
+    }
+    run_defers(l, base)
+    resize(&l.defers, base)
+}
+
+// A body of if, for and defer: a scope with one statement.
+@(private)
+lower_body :: proc(l: ^Lowerer, n: ^ast.Node) {
+    if b, is_block := n.derived.(^ast.Block); is_block {
+        lower_block(l, b.stmts)
+    } else {
+        lower_block(l, {n})
+    }
+}
+
+// Lowers the deferred statements above base, the last one first.
+@(private)
+run_defers :: proc(l: ^Lowerer, base: int) {
+    for i := len(l.defers) - 1; i >= base && !terminated(l); i -= 1 {
+        lower_body(l, l.defers[i])
+    }
+}
+
+@(private)
+lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
+    saved := l.span
+    l.span = n.span
+    defer l.span = saved
+
+    #partial switch v in n.derived {
+    case ^ast.Block:
+        lower_block(l, v.stmts)
+    case ^ast.Expr_Stmt:
+        lower_expr(l, v.expr)
+    case ^ast.Decl:
+        lower_local_decl(l, v)
+    case ^ast.Assign:
+        lower_assign(l, v)
+    case ^ast.If:
+        lower_if(l, v)
+    case ^ast.For:
+        lower_for(l, v)
+    case ^ast.Return:
+        lower_return(l, v)
+    case ^ast.Defer:
+        append(&l.defers, v.stmt)
+    case ^ast.Branch:
+        loop := l.loops[len(l.loops) - 1]
+        run_defers(l, loop.defer_count)
+        branch_to(l, v.kind == .Break ? loop.break_to : loop.continue_to)
+    case:
+        panic("lower: statement outside of the checked subset")
+    }
+}
+
+@(private)
+lower_local_decl :: proc(l: ^Lowerer, d: ^ast.Decl) {
+    if d.is_constant {
+        return // procedures are lowered on their own; constants are values
+    }
+    list := make([]^check.Entity, len(d.names), context.temp_allocator)
+    for name, i in d.names {
+        list[i] = l.checked.defs[name.derived.(^ast.Ident)]
+    }
+
+    if len(d.values) == 0 {
+        for e in list {
+            emit(l, {op = .Store, type = e.type}, slot_for(l, e), ir.Zero{})
+        }
+        return
+    }
+    // a, b := f();
+    if len(d.values) == 1 && len(list) > 1 {
+        tuple := lower_expr(l, d.values[0])
+        tt    := type_of(l, d.values[0])
+        for e, i in list {
+            x := emit(l, {op = .Extract, type = tt.results[i], index = i}, tuple)
+            v := convert_value(l, x, tt.results[i], e.type)
+            emit(l, {op = .Store, type = e.type}, slot_for(l, e), v)
+        }
+        return
+    }
+    // All values are computed before the new names exist.
+    values := make([]ir.Value, len(list), context.temp_allocator)
+    for _, i in list {
+        values[i] = lower_expr(l, d.values[i])
+    }
+    for e, i in list {
+        emit(l, {op = .Store, type = e.type}, slot_for(l, e), values[i])
+    }
+}
+
+@(private)
+lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
+    if a.op != .Eq {
+        lower_op_assign(l, a)
+        return
+    }
+    values := make([]ir.Value, len(a.lhs), context.temp_allocator)
+    if len(a.rhs) == 1 && len(a.lhs) > 1 {
+        tuple := lower_expr(l, a.rhs[0])
+        tt    := type_of(l, a.rhs[0])
+        for target, i in a.lhs {
+            if !is_blank(target) {
+                x := emit(l, {op = .Extract, type = tt.results[i], index = i}, tuple)
+                values[i] = convert_value(l, x, tt.results[i], type_of(l, target))
+            }
+        }
+    } else {
+        for r, i in a.rhs {
+            values[i] = lower_expr(l, r)
+        }
+    }
+    // a, b = b, a: all values and addresses are computed before the first store.
+    addrs := make([]ir.Value, len(a.lhs), context.temp_allocator)
+    for target, i in a.lhs {
+        if !is_blank(target) {
+            addrs[i] = lower_addr(l, target)
+        }
+    }
+    for target, i in a.lhs {
+        if !is_blank(target) {
+            emit(l, {op = .Store, type = type_of(l, target)}, addrs[i], values[i])
+        }
+    }
+}
+
+// x += y: the address of x is computed once.
+@(private)
+lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
+    target, r := a.lhs[0], a.rhs[0]
+    t    := type_of(l, target)
+    addr := lower_addr(l, target)
+    x    := emit(l, {op = .Load, type = t}, addr)
+    y    := lower_expr(l, r)
+
+    result: ir.Value
+    #partial switch a.op {
+    case .Plus_Eq:
+        result = t.kind == .Pointer ? pointer_add(l, x, t, y, type_of(l, r), false) : arith(l, .Plus, t, x, y)
+    case .Minus_Eq:
+        result = t.kind == .Pointer ? pointer_add(l, x, t, y, type_of(l, r), true) : arith(l, .Minus, t, x, y)
+    case .Star_Eq:
+        result = arith(l, .Star, t, x, y)
+    case .Slash_Eq:
+        result = arith(l, .Slash, t, x, y)
+    case .Percent_Eq:
+        result = arith(l, .Percent, t, x, y)
+    case .Amp_Eq:
+        result = arith(l, .Amp, t, x, y)
+    case .Pipe_Eq:
+        result = arith(l, .Pipe, t, x, y)
+    case .Caret_Eq:
+        result = arith(l, .Caret, t, x, y)
+    case .Shl_Eq:
+        result = arith(l, .Shl, t, x, shift_count(l, y, type_of(l, r), t))
+    case .Shr_Eq:
+        result = arith(l, .Shr, t, x, shift_count(l, y, type_of(l, r), t))
+    case:
+        panic("lower: unknown assignment operator")
+    }
+    emit(l, {op = .Store, type = t}, addr, result)
+}
+
+@(private)
+is_blank :: proc(n: ^ast.Node) -> bool {
+    ident, ok := n.derived.(^ast.Ident)
+    return ok && ident.name == "_"
+}
+
+@(private)
+lower_if :: proc(l: ^Lowerer, v: ^ast.If) {
+    cond   := lower_expr(l, v.cond)
+    then_b := ir.add_block(l.p)
+    done   := ir.add_block(l.p)
+    else_b := done
+    if v.else_stmt != nil {
+        else_b = ir.add_block(l.p)
+    }
+    emit(l, {op = .Br_If, then_block = then_b, else_block = else_b}, cond)
+
+    l.block = then_b
+    lower_body(l, v.body)
+    branch_to(l, done)
+    if v.else_stmt != nil {
+        l.block = else_b
+        lower_body(l, v.else_stmt)
+        branch_to(l, done)
+    }
+    l.block = done
+}
+
+// Lowers the loop body with break and continue targets.
+@(private)
+loop_body :: proc(l: ^Lowerer, f: ^ast.For, break_to, continue_to: ir.Block_Id) {
+    append(&l.loops, Loop{break_to, continue_to, len(l.defers)})
+    lower_body(l, f.body)
+    pop(&l.loops)
+    branch_to(l, continue_to)
+}
+
+@(private)
+lower_for :: proc(l: ^Lowerer, f: ^ast.For) {
+    info := l.checked.fors[f]
+    switch info.kind {
+    case .Cond:
+        cond_b, body_b, exit_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+        branch_to(l, cond_b)
+        l.block = cond_b
+        c := lower_expr(l, f.iter)
+        emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, c)
+        l.block = body_b
+        loop_body(l, f, exit_b, cond_b)
+        l.block = exit_b
+    case .Range:
+        lower_range(l, f, info)
+    case .Array, .Slice:
+        lower_for_each(l, f, info)
+    }
+}
+
+// for i: a..<b, for i: a..=b and the reverse forms. a and b are computed once.
+// The step tests the end before it changes i, so the loop ends also at the end of the type.
+@(private)
+lower_range :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
+    r         := f.iter.derived.(^ast.Binary)
+    t         := info.value.type
+    inclusive := r.op == .Dot_Dot_Eq
+    lo        := lower_expr(l, r.left)
+    hi        := lower_expr(l, r.right)
+    it        := slot_for(l, info.value)
+    // The loop compares with the end, which is hi forward and lo in reverse.
+    end_slot  := temp_slot(l, t)
+    emit(l, {op = .Store, type = t}, end_slot, f.reverse ? lo : hi)
+
+    one := ir.Const_Int{1}
+    cond_b, body_b, step_b, exit_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+    if !f.reverse {
+        // it = lo; for it < hi (it <= hi) { body; if it == hi break; it += 1 }
+        emit(l, {op = .Store, type = t}, it, lo)
+        branch_to(l, cond_b)
+        l.block = cond_b
+        i := emit(l, {op = .Load, type = t}, it)
+        h := emit(l, {op = .Load, type = t}, end_slot)
+        c := emit(l, {op = .Cmp, cmp = int_cmp(t, inclusive ? .Lt_Eq : .Lt), type = t}, i, h)
+        emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, c)
+        l.block = body_b
+        loop_body(l, f, exit_b, step_b)
+        l.block = step_b
+        i2 := emit(l, {op = .Load, type = t}, it)
+        if inclusive {
+            h2     := emit(l, {op = .Load, type = t}, end_slot)
+            last   := emit(l, {op = .Cmp, cmp = .Eq, type = t}, i2, h2)
+            next_b := ir.add_block(l.p)
+            emit(l, {op = .Br_If, then_block = exit_b, else_block = next_b}, last)
+            l.block = next_b
+        }
+        n := emit(l, {op = .Add, type = t}, i2, one)
+        emit(l, {op = .Store, type = t}, it, n)
+        emit(l, {op = .Br, then_block = cond_b})
+        l.block = exit_b
+        return
+    }
+
+    if !inclusive {
+        // it = hi; for it > lo { it -= 1; body }
+        emit(l, {op = .Store, type = t}, it, hi)
+        branch_to(l, cond_b)
+        l.block = cond_b
+        i := emit(l, {op = .Load, type = t}, it)
+        b := emit(l, {op = .Load, type = t}, end_slot)
+        c := emit(l, {op = .Cmp, cmp = int_cmp(t, .Gt), type = t}, i, b)
+        emit(l, {op = .Br_If, then_block = step_b, else_block = exit_b}, c)
+        l.block = step_b
+        n := emit(l, {op = .Sub, type = t}, i, one)
+        emit(l, {op = .Store, type = t}, it, n)
+        emit(l, {op = .Br, then_block = body_b})
+        l.block = body_b
+        loop_body(l, f, exit_b, cond_b)
+        l.block = exit_b
+        return
+    }
+
+    // it = hi; for it >= lo { body; if it == lo break; it -= 1 }
+    emit(l, {op = .Store, type = t}, it, hi)
+    branch_to(l, cond_b)
+    l.block = cond_b
+    i := emit(l, {op = .Load, type = t}, it)
+    b := emit(l, {op = .Load, type = t}, end_slot)
+    c := emit(l, {op = .Cmp, cmp = int_cmp(t, .Gt_Eq), type = t}, i, b)
+    emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, c)
+    l.block = body_b
+    loop_body(l, f, exit_b, step_b)
+    l.block = step_b
+    i2     := emit(l, {op = .Load, type = t}, it)
+    b2     := emit(l, {op = .Load, type = t}, end_slot)
+    last   := emit(l, {op = .Cmp, cmp = .Eq, type = t}, i2, b2)
+    next_b := ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = exit_b, else_block = next_b}, last)
+    l.block = next_b
+    n := emit(l, {op = .Sub, type = t}, i2, one)
+    emit(l, {op = .Store, type = t}, it, n)
+    emit(l, {op = .Br, then_block = cond_b})
+    l.block = exit_b
+}
+
+// for items, for * items, for < items. it_index counts the steps.
+@(private)
+lower_for_each :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
+    t    := type_of(l, f.iter)
+    elem := t.elem
+    s64  := types.t_s64
+    data: ir.Value
+    count: ir.Value
+    if info.kind == .Array {
+        data = addr_of_operand(l, f.iter)
+        count = ir.Const_Int{i128(t.len)}
+    } else {
+        v := lower_expr(l, f.iter)
+        data = emit(l, {op = .Extract, type = types.pointer_to(&l.checked.table, elem), index = 0}, v)
+        count = emit(l, {op = .Extract, type = s64, index = 1}, v)
+    }
+    count_slot := temp_slot(l, s64)
+    emit(l, {op = .Store, type = s64}, count_slot, count)
+    idx   := slot_for(l, info.index)
+    value := slot_for(l, info.value)
+
+    cond_b, body_b, exit_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+    // Writes the element at index i to it.
+    set_it :: proc(l: ^Lowerer, f: ^ast.For, data: ir.Value, i: ir.Value, elem: ^types.Type, value: ir.Slot, value_type: ^types.Type) {
+        addr := emit(l, {op = .Index_Addr, type = elem}, data, i)
+        if f.by_pointer {
+            emit(l, {op = .Store, type = value_type}, value, addr)
+        } else {
+            x := emit(l, {op = .Load, type = elem}, addr)
+            emit(l, {op = .Store, type = elem}, value, x)
+        }
+    }
+
+    if !f.reverse {
+        // it_index = 0; for it_index < count { it = data[it_index]; body; it_index += 1 }
+        emit(l, {op = .Store, type = s64}, idx, ir.Const_Int{0})
+        branch_to(l, cond_b)
+        l.block = cond_b
+        i := emit(l, {op = .Load, type = s64}, idx)
+        n := emit(l, {op = .Load, type = s64}, count_slot)
+        c := emit(l, {op = .Cmp, cmp = .Lt_S, type = s64}, i, n)
+        emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, c)
+        l.block = body_b
+        set_it(l, f, data, i, elem, value, info.value.type)
+        step_b := ir.add_block(l.p)
+        loop_body(l, f, exit_b, step_b)
+        l.block = step_b
+        i2   := emit(l, {op = .Load, type = s64}, idx)
+        next := emit(l, {op = .Add, type = s64}, i2, ir.Const_Int{1})
+        emit(l, {op = .Store, type = s64}, idx, next)
+        emit(l, {op = .Br, then_block = cond_b})
+        l.block = exit_b
+        return
+    }
+
+    // it_index = count; for it_index > 0 { it_index -= 1; it = data[it_index]; body }
+    emit(l, {op = .Store, type = s64}, idx, count)
+    branch_to(l, cond_b)
+    l.block = cond_b
+    i := emit(l, {op = .Load, type = s64}, idx)
+    c := emit(l, {op = .Cmp, cmp = .Gt_S, type = s64}, i, ir.Const_Int{0})
+    emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, c)
+    l.block = body_b
+    prev := emit(l, {op = .Sub, type = s64}, i, ir.Const_Int{1})
+    emit(l, {op = .Store, type = s64}, idx, prev)
+    set_it(l, f, data, prev, elem, value, info.value.type)
+    loop_body(l, f, exit_b, cond_b)
+    l.block = exit_b
+}
+
+// The results are computed before the deferred statements run.
+@(private)
+lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
+    results := l.p.type.results
+    values  := make([]ir.Value, len(results), context.temp_allocator)
+    if len(r.results) == 1 && len(results) > 1 {
+        tuple := lower_expr(l, r.results[0])
+        tt    := type_of(l, r.results[0])
+        for t, i in results {
+            x := emit(l, {op = .Extract, type = tt.results[i], index = i}, tuple)
+            values[i] = convert_value(l, x, tt.results[i], t)
+        }
+    } else {
+        for x, i in r.results {
+            values[i] = lower_expr(l, x)
+        }
+    }
+    run_defers(l, 0)
+    emit(l, {op = .Ret}, ..values)
+}

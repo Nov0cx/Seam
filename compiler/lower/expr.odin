@@ -1,0 +1,514 @@
+package lower
+
+import "core:strings"
+
+import "seam:compiler/ast"
+import "seam:compiler/check"
+import "seam:compiler/ir"
+import "seam:compiler/lexer"
+import "seam:compiler/types"
+
+// The type of an expression before its implicit conversion. An untyped constant gets its default type.
+@(private)
+type_of :: proc(l: ^Lowerer, n: ^ast.Node) -> ^types.Type {
+    t := l.checked.expr_types[n]
+    if t != nil && types.is_untyped(t) {
+        return types.default_type(t)
+    }
+    return t
+}
+
+// The type of an expression after its implicit conversion.
+@(private)
+final_type :: proc(l: ^Lowerer, n: ^ast.Node) -> ^types.Type {
+    if t, ok := l.checked.converts[n]; ok {
+        return t
+    }
+    return type_of(l, n)
+}
+
+@(private)
+const_value :: proc(l: ^Lowerer, value: check.Value, t: ^types.Type) -> ir.Value {
+    switch v in value {
+    case i128:
+        if types.is_float(t) {
+            return ir.Const_Float{f64(v)}
+        }
+        return ir.Const_Int{v}
+    case f64:
+        return ir.Const_Float{v}
+    case bool:
+        return ir.Const_Int{v ? 1 : 0}
+    case string:
+        if ref, ok := l.strings[v]; ok {
+            return ref
+        }
+        text := strings.clone(v)
+        ref  := ir.add_string(l.m, text)
+        l.strings[text] = ref
+        return ref
+    }
+    return ir.Const_Int{0} // null
+}
+
+// The value of an expression after its implicit conversion. nil for a call without results.
+@(private)
+lower_expr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    saved := l.span
+    l.span = n.span
+    defer l.span = saved
+
+    if value, ok := l.checked.values[n]; ok {
+        return const_value(l, value, type_of(l, n))
+    }
+    v := lower_value(l, n)
+    if to, ok := l.checked.converts[n]; ok {
+        v = convert_value(l, v, type_of(l, n), to)
+    }
+    return v
+}
+
+@(private)
+lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    t := type_of(l, n)
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return lower_expr(l, v.expr)
+    case ^ast.Ident:
+        e := l.checked.uses[v]
+        if e.kind == .Proc {
+            return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+        }
+        return emit(l, {op = .Load, type = t}, var_addr(l, e))
+    case ^ast.Proc_Lit:
+        return l.proc_refs[v]
+    case ^ast.Unary:
+        return lower_unary(l, v, t)
+    case ^ast.Binary:
+        return lower_binary(l, v, t)
+    case ^ast.Call:
+        return lower_call(l, v, t)
+    case ^ast.Cast:
+        return convert_value(l, lower_expr(l, v.expr), final_type(l, v.expr), t)
+    case ^ast.Ifx:
+        result := temp_slot(l, t)
+        cond   := lower_expr(l, v.cond)
+        then_b, else_b, done := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+        emit(l, {op = .Br_If, then_block = then_b, else_block = else_b}, cond)
+        l.block = then_b
+        emit(l, {op = .Store, type = t}, result, lower_expr(l, v.then_expr))
+        emit(l, {op = .Br, then_block = done})
+        l.block = else_b
+        emit(l, {op = .Store, type = t}, result, lower_expr(l, v.else_expr))
+        emit(l, {op = .Br, then_block = done})
+        l.block = done
+        return emit(l, {op = .Load, type = t}, result)
+    case ^ast.Compound_Lit:
+        return lower_compound(l, v, t)
+    case ^ast.Selector:
+        base := type_of(l, v.expr)
+        if base.kind == .String || base.kind == .Slice {
+            // s.data, s.count
+            x := lower_expr(l, v.expr)
+            return emit(l, {op = .Extract, type = t, index = string_field(v)}, x)
+        }
+        if base.kind == .Array {
+            return addr_of_operand(l, v.expr) // a.data; a.count is a constant
+        }
+        return emit(l, {op = .Load, type = t}, lower_addr(l, n))
+    case ^ast.Index, ^ast.Deref:
+        return emit(l, {op = .Load, type = t}, lower_addr(l, n))
+    }
+    panic("lower: expression outside of the checked subset")
+}
+
+// The address of a variable.
+@(private)
+var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
+    if e.owner == nil {
+        return l.globals[e]
+    }
+    return slot_for(l, e)
+}
+
+// The address of an expression that is a variable.
+@(private)
+lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    saved := l.span
+    l.span = n.span
+    defer l.span = saved
+
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return lower_addr(l, v.expr)
+    case ^ast.Ident:
+        return var_addr(l, l.checked.uses[v])
+    case ^ast.Deref:
+        return lower_expr(l, v.expr)
+    case ^ast.Selector:
+        base := type_of(l, v.expr)
+        if base.kind == .String || base.kind == .Slice {
+            return emit(l, {op = .Field_Addr, type = type_of(l, n), index = string_field(v)}, addr_of_operand(l, v.expr))
+        }
+        addr: ir.Value
+        if base.kind == .Pointer {
+            addr = lower_expr(l, v.expr)
+            base = base.elem
+        } else {
+            addr = addr_of_operand(l, v.expr)
+        }
+        name := v.field.derived.(^ast.Ident).name
+        for f, i in base.fields {
+            if f.name == name {
+                return emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
+            }
+        }
+    case ^ast.Index:
+        base  := type_of(l, v.expr)
+        index := to_s64(l, lower_expr(l, v.index), final_type(l, v.index))
+        data: ir.Value
+        if base.kind == .Array {
+            data = addr_of_operand(l, v.expr)
+        } else {
+            // A slice or a string: index from its data pointer.
+            elem := base.kind == .Slice ? base.elem : types.t_u8
+            x    := lower_expr(l, v.expr)
+            data = emit(l, {op = .Extract, type = types.pointer_to(&l.checked.table, elem), index = 0}, x)
+        }
+        return emit(l, {op = .Index_Addr, type = type_of(l, n)}, data, index)
+    }
+    assert(false, "lower: expression is not a variable")
+    return nil
+}
+
+// The address of a struct, array, string or slice operand. A value that is not
+// in memory is stored to a new slot first, at the root of a field or index chain.
+@(private)
+addr_of_operand :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    if has_address(l, n) {
+        return lower_addr(l, n)
+    }
+    t := type_of(l, n)
+    s := temp_slot(l, t)
+    emit(l, {op = .Store, type = t}, s, lower_expr(l, n))
+    return s
+}
+
+// True when lower_addr can give the address of the expression.
+@(private)
+has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
+    if _, is_const := l.checked.values[n]; is_const {
+        return false
+    }
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return has_address(l, v.expr)
+    case ^ast.Ident:
+        return l.checked.uses[v].kind == .Var
+    case ^ast.Deref, ^ast.Index:
+        return true
+    case ^ast.Selector:
+        return type_of(l, v.expr).kind != .Array // a.data is a value
+    }
+    return false
+}
+
+// The field index of .data and .count in a string or slice.
+@(private)
+string_field :: proc(v: ^ast.Selector) -> int {
+    return v.field.derived.(^ast.Ident).name == "data" ? 0 : 1
+}
+
+@(private)
+lower_unary :: proc(l: ^Lowerer, v: ^ast.Unary, t: ^types.Type) -> ir.Value {
+    #partial switch v.op {
+    case .Star:
+        return lower_addr(l, v.expr)
+    case .Xx:
+        return convert_value(l, lower_expr(l, v.expr), final_type(l, v.expr), t)
+    case .Minus:
+        return emit(l, {op = .Neg, type = t}, lower_expr(l, v.expr))
+    case .Bang, .Tilde:
+        return emit(l, {op = .Not, type = t}, lower_expr(l, v.expr))
+    }
+    panic("lower: unknown unary operator")
+}
+
+@(private)
+lower_binary :: proc(l: ^Lowerer, v: ^ast.Binary, t: ^types.Type) -> ir.Value {
+    #partial switch v.op {
+    case .Amp_Amp, .Pipe_Pipe:
+        // The right side runs only when the left side does not decide the result.
+        result := temp_slot(l, types.t_bool)
+        x      := lower_expr(l, v.left)
+        emit(l, {op = .Store, type = types.t_bool}, result, x)
+        right_b, done := ir.add_block(l.p), ir.add_block(l.p)
+        if v.op == .Amp_Amp {
+            emit(l, {op = .Br_If, then_block = right_b, else_block = done}, x)
+        } else {
+            emit(l, {op = .Br_If, then_block = done, else_block = right_b}, x)
+        }
+        l.block = right_b
+        emit(l, {op = .Store, type = types.t_bool}, result, lower_expr(l, v.right))
+        emit(l, {op = .Br, then_block = done})
+        l.block = done
+        return emit(l, {op = .Load, type = types.t_bool}, result)
+    case .Eq_Eq, .Not_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq:
+        ot := final_type(l, v.left)
+        x  := lower_expr(l, v.left)
+        y  := lower_expr(l, v.right)
+        return emit(l, {op = .Cmp, cmp = cmp_kind(ot, v.op), type = ot}, x, y)
+    }
+
+    x := lower_expr(l, v.left)
+    y := lower_expr(l, v.right)
+    #partial switch v.op {
+    case .Plus, .Minus:
+        if t.kind == .Pointer {
+            return pointer_add(l, x, t, y, final_type(l, v.right), v.op == .Minus)
+        }
+    case .Shl, .Shr:
+        return arith(l, v.op, t, x, shift_count(l, y, final_type(l, v.right), t))
+    }
+    return arith(l, v.op, t, x, y)
+}
+
+// An arithmetic or bitwise operation on two values of type t.
+@(private)
+arith :: proc(l: ^Lowerer, op: lexer.Token_Kind, t: ^types.Type, x, y: ir.Value) -> ir.Value {
+    base   := t.kind == .Enum ? t.elem : t
+    float  := base.kind == .Float
+    signed := base.signed
+    o: ir.Op
+    #partial switch op {
+    case .Plus:
+        o = .Add
+    case .Minus:
+        o = .Sub
+    case .Star:
+        o = .Mul
+    case .Slash:
+        o = float ? .Div_F : signed ? .Div_S : .Div_U
+    case .Percent:
+        o = signed ? .Rem_S : .Rem_U
+    case .Amp:
+        o = .And
+    case .Pipe:
+        o = .Or
+    case .Caret:
+        o = .Xor
+    case .Shl:
+        o = .Shl
+    case .Shr:
+        o = signed ? .Shr_S : .Shr_U
+    case:
+        panic("lower: unknown binary operator")
+    }
+    return emit(l, {op = o, type = t}, x, y)
+}
+
+@(private)
+cmp_kind :: proc(t: ^types.Type, op: lexer.Token_Kind) -> ir.Cmp_Kind {
+    #partial switch op {
+    case .Eq_Eq:
+        return .Eq
+    case .Not_Eq:
+        return .Ne
+    }
+    if t.kind == .Float {
+        #partial switch op {
+        case .Lt:
+            return .Lt_F
+        case .Lt_Eq:
+            return .Le_F
+        case .Gt:
+            return .Gt_F
+        }
+        return .Ge_F
+    }
+    return int_cmp(t, op)
+}
+
+@(private)
+int_cmp :: proc(t: ^types.Type, op: lexer.Token_Kind) -> ir.Cmp_Kind {
+    base := t.kind == .Enum ? t.elem : t
+    #partial switch op {
+    case .Lt:
+        return base.signed ? .Lt_S : .Lt_U
+    case .Lt_Eq:
+        return base.signed ? .Le_S : .Le_U
+    case .Gt:
+        return base.signed ? .Gt_S : .Gt_U
+    }
+    return base.signed ? .Ge_S : .Ge_U
+}
+
+// p + n and p - n: n elements of the pointed-to type.
+@(private)
+pointer_add :: proc(l: ^Lowerer, p: ir.Value, pt: ^types.Type, n: ir.Value, nt: ^types.Type, negate: bool) -> ir.Value {
+    index := to_s64(l, n, nt)
+    if c, is_const := index.(ir.Const_Int); negate && is_const {
+        index = ir.Const_Int{-c.value}
+    } else if negate {
+        index = emit(l, {op = .Neg, type = types.t_s64}, index)
+    }
+    return emit(l, {op = .Index_Addr, type = pt.elem}, p, index)
+}
+
+// An index as s64. A smaller int extends by its sign.
+@(private)
+to_s64 :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
+    if t.size == 8 {
+        return v
+    }
+    return emit(l, {op = t.signed ? .Sext : .Zext, type = types.t_s64}, v)
+}
+
+// The shift count with the type of the shifted value.
+@(private)
+shift_count :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Value {
+    if from.size == to.size {
+        return v
+    }
+    if _, is_const := v.(ir.Const_Int); is_const {
+        return v
+    }
+    return emit(l, {op = from.size > to.size ? .Trunc : .Zext, type = to}, v)
+}
+
+// Converts a value from one type to another. The checker allowed the conversion.
+@(private)
+convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Value {
+    if from == to {
+        return v
+    }
+    f := from.kind == .Enum ? from.elem : from
+    t := to.kind == .Enum ? to.elem : to
+    op: ir.Op
+    switch {
+    case f.kind == .Int && t.kind == .Int:
+        switch {
+        case t.size < f.size:
+            op = .Trunc
+        case t.size > f.size:
+            op = f.signed ? .Sext : .Zext
+        case:
+            return v
+        }
+    case f.kind == .Int && t.kind == .Float:
+        op = f.signed ? .S_To_F : .U_To_F
+    case f.kind == .Float && t.kind == .Int:
+        op = t.signed ? .F_To_S : .F_To_U
+    case f.kind == .Float && t.kind == .Float:
+        op = t.size > f.size ? .F_Ext : .F_Trunc
+    case f.kind == .Pointer && t.kind == .Pointer:
+        op = .Ptr_Cast
+    case f.kind == .Pointer:
+        op = .Ptr_To_Int
+    case t.kind == .Pointer:
+        op = .Int_To_Ptr
+    case:
+        return v
+    }
+    return emit(l, {op = op, type = to}, v)
+}
+
+// T.{...} and T.[...]: a zero slot with the given fields or elements.
+@(private)
+lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.Value {
+    s := temp_slot(l, t)
+    emit(l, {op = .Store, type = t}, s, ir.Zero{})
+    for elem, i in v.elems {
+        if t.kind == .Array {
+            addr := emit(l, {op = .Index_Addr, type = t.elem}, s, ir.Const_Int{i128(i)})
+            emit(l, {op = .Store, type = t.elem}, addr, lower_expr(l, elem))
+            continue
+        }
+        index, value := i, elem
+        if fv, named := elem.derived.(^ast.Field_Value); named {
+            name := fv.name.derived.(^ast.Ident).name
+            for f, j in t.fields {
+                if f.name == name {
+                    index = j
+                }
+            }
+            value = fv.value
+        }
+        ft   := t.fields[index].type
+        addr := emit(l, {op = .Field_Addr, type = ft, index = index}, s)
+        emit(l, {op = .Store, type = ft}, addr, lower_expr(l, value))
+    }
+    return emit(l, {op = .Load, type = t}, s)
+}
+
+@(private)
+lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
+    callee_node := v.expr
+    for {
+        p, is_paren := callee_node.derived.(^ast.Paren)
+        if !is_paren {
+            break
+        }
+        callee_node = p.expr
+    }
+    // Parameters of a procedure constant, for default values.
+    fields: []^ast.Field
+    if ident, is_ident := callee_node.derived.(^ast.Ident); is_ident {
+        e := l.checked.uses[ident]
+        #partial switch e.kind {
+        case .Builtin:
+            lower_print(l, v)
+            return nil
+        case .Proc:
+            fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
+        }
+    }
+
+    callee := lower_expr(l, v.expr)
+    pt     := final_type(l, v.expr)
+    args   := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
+    args[0] = callee
+    for arg, i in v.args {
+        args[i + 1] = lower_expr(l, arg)
+    }
+    for i in len(v.args) ..< len(pt.params) {
+        args[i + 1] = const_value(l, l.checked.values[fields[i].default_value], pt.params[i])
+    }
+    return emit(l, {op = .Call, type = t}, ..args)
+}
+
+// print(format, values): the values are computed first; then each text part
+// and each value is one Print instruction.
+@(private)
+lower_print :: proc(l: ^Lowerer, v: ^ast.Call) {
+    values := make([]ir.Value, len(v.args), context.temp_allocator)
+    for arg, i in v.args[1:] {
+        values[i] = lower_expr(l, arg)
+    }
+    format := l.checked.values[v.args[0]].(string)
+    part   := make([dynamic]u8, context.temp_allocator)
+    next   := 0
+    flush :: proc(l: ^Lowerer, part: ^[dynamic]u8) {
+        if len(part) > 0 {
+            s := string(part[:])
+            emit(l, {op = .Print, type = types.t_string}, const_value(l, s, types.t_string))
+            clear(part)
+        }
+    }
+    for i := 0; i < len(format); i += 1 {
+        if format[i] != '%' {
+            append(&part, format[i])
+            continue
+        }
+        i += 1
+        if format[i] == '%' {
+            append(&part, '%')
+            continue
+        }
+        flush(l, &part)
+        arg := v.args[next + 1]
+        emit(l, {op = .Print, type = final_type(l, arg)}, values[next])
+        next += 1
+    }
+    flush(l, &part)
+}
