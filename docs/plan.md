@@ -187,9 +187,17 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `Context` struct and hidden context pointer on every Seam procedure
   - [ ] `push_context`, `#add_context`
   - [ ] `#c_call` procedures have no context
+- [ ] Threads and atomics
+  - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
+  - [ ] A new thread starts from a copy of the parent's context with its own temp storage and `thread_index`
+  - [ ] Thread-local variables; LLVM `thread_local`. The syntax goes into the design document first
+  - [ ] Atomics: load, store, exchange, compare-exchange, add, with memory order; LLVM `atomicrmw`, `cmpxchg`, `fence`
+  - [ ] Mutex, condition variable, semaphore, once
+  - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
+  - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
 - [ ] Allocators
   - [ ] `Allocator`, `Allocator_Mode`, `Allocator_Proc` as in the design document; `CAPS`
-  - [ ] Heap allocator (default `context.allocator`)
+  - [ ] Heap allocator (default `context.allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [ ] Arena with mark / rewind
   - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `Os_Memory` interface
   - [ ] Per-thread temp storage, `temp`, `reset_temporary_storage`, `with_temp_mark`
@@ -288,6 +296,21 @@ Goal: the compiler builds itself with the x86-64 backend. All tests pass on both
 ## Stage F: Language phases 5 to 7 (Seam compiler)
 
 Each feature is tested on both backends.
+
+### Native heap allocator (standard modules)
+
+A heap allocator written in Seam, faster than the platform `malloc` and thread safe. It is a standard module, not a language feature. It needs threads and atomics (phase 1) and the `Os_Memory` interface (phase 3).
+
+- [ ] Size classes for small allocations; one page group per size class with a free list
+- [ ] One heap per thread: allocation and free from the own thread take no lock
+- [ ] Remote free: a free from another thread goes to an atomic list of the owning heap, which collects it at its next allocation
+- [ ] Large allocations go directly to `Os_Memory` reserve and commit
+- [ ] Empty pages return to the OS after a delay; a heap of a finished thread is given to another thread
+- [ ] `RESIZE` in place when the size class or the committed pages allow it; `CAPS` reports what the heap supports
+- [ ] Works with the tracking allocator (wrapped like every other allocator)
+- [ ] Tests: free from other threads, double free in debug builds, fragmentation, release of memory to the OS, a stress test under the thread sanitizer
+- [ ] Benchmarks against the platform `malloc` and mimalloc on Windows and Linux: single thread, many threads, producer and consumer threads
+- [ ] It becomes the default `context.allocator` only when the benchmarks show it is faster on both platforms
 
 ### Phase 5: Dynamic interfaces
 
