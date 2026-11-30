@@ -2,13 +2,17 @@
 package main
 
 import "core:fmt"
+// thor:ignore vet/unused-import
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:os"
+import "core:slice"
 import "core:strings"
 
+import "seam:compiler/ast"
 import "seam:compiler/diag"
 import "seam:compiler/lexer"
+import "seam:compiler/parser"
 import "seam:compiler/source"
 
 USAGE :: `usage: seam <command> <path>
@@ -67,6 +71,17 @@ run :: proc(args: []string) -> int {
         }
         tokens := lexer.tokenize(file, &diags)
         print_tokens(file, tokens)
+    case "parse":
+        file, ok := load(path)
+        if !ok {
+            return 1
+        }
+        root := parser.parse_file(file, &diags)
+        fmt.print(ast.to_string(root))
+    case "check":
+        if !check(path, &diags) {
+            return 1
+        }
     case:
         fmt.eprintf("error: unknown command '%s'\n\n%s", command, USAGE)
         return 2
@@ -74,6 +89,45 @@ run :: proc(args: []string) -> int {
 
     diag.write_all(os.to_stream(os.stderr), &diags)
     return diags.error_count > 0 ? 1 : 0
+}
+
+// Parses one file or every .sm and .smi file below a directory.
+check :: proc(path: string, diags: ^diag.Diagnostics) -> bool {
+    paths := make([dynamic]string)
+    if os.is_directory(path) {
+        w := os.walker_create(path)
+        defer os.walker_destroy(&w)
+        for info in os.walker_walk(&w) {
+            if info.type != .Directory && (strings.has_suffix(info.fullpath, ".sm") || strings.has_suffix(info.fullpath, ".smi")) {
+                append(&paths, strings.clone(info.fullpath))
+            }
+        }
+        if dir, err := os.walker_error(&w); err != nil {
+            fmt.eprintfln("error: cannot read '%s': %v", dir, err)
+            return false
+        }
+        slice.sort(paths[:])
+    } else {
+        append(&paths, path)
+    }
+
+    ok := true
+    for file_path in paths {
+        file, loaded := load(file_path)
+        if !loaded {
+            ok = false
+            continue
+        }
+        // Tokens and the syntax tree of one file live until the next file.
+        file_arena: vmem.Arena
+        if vmem.arena_init_growing(&file_arena) != nil {
+            fmt.eprintln("error: out of memory")
+            return false
+        }
+        parser.parse_file(file, diags, vmem.arena_allocator(&file_arena))
+        vmem.arena_destroy(&file_arena)
+    }
+    return ok
 }
 
 load :: proc(path: string) -> (^source.Source_File, bool) {
