@@ -1,0 +1,330 @@
+# Seam compiler: implementation plan
+
+Nov 30, 2026 · @Niklas
+
+## Overview
+
+This plan lists the work to build the Seam compiler, in order, with the work that is done. `Seam Language Design.md` is the specification. This plan does not change the language. When the plan and the design document do not agree, the design document is correct.
+
+- Each stage uses only earlier stages. Do not start a later stage before the earlier one is complete.
+- Before a test is written, list realistic inputs and usages. Test only cases that can break.
+- When a step is done, set its checkbox in the same commit.
+
+**Decisions taken** (from the design document, "Decided")
+
+| Topic | Decision |
+| --- | --- |
+| Bootstrap compiler | Odin. Implements language phases 1 to 4 |
+| Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
+| Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
+| `#run` | Runs only in the IR interpreter, never in a backend |
+| Backends | LLVM `.ll` text (bootstrap and release); x86-64 written only in the Seam compiler |
+| LLVM | One pinned version; no LLVM libraries linked; LLVM tools are test oracles |
+| Format strings | `%s` for each value; `%%` for a percent sign |
+
+**Pipeline**
+
+```
+ .sm / .smi ──► lexer ──► parser ──► checker ──► lowering ──► Seam IR ──┬──► IR interpreter (#run, tests)
+                                        ▲                               ├──► LLVM backend ──► .ll ──► clang ──► exe
+                                        └──── #run results, #insert ◄───┘    (x86-64 backend: Seam compiler only)
+```
+
+**Packages** (`compiler/`, Odin, Apache 2.0)
+
+| Package | Role | State |
+| --- | --- | --- |
+| `source` | Source files, spans, line and column | Done |
+| `diag` | Diagnostics with source location | Done |
+| `lexer` | Tokens for the full draft syntax | Done |
+| `ast` | Syntax tree and printer | Done |
+| `parser` | Parser for the full draft syntax | Done |
+| `types` | Types, interning, layout, implicit conversions | Core types done |
+| `check` | Names, types, constants | Core subset of one file |
+| `ir` | Seam IR definition and text printer | Done for the core subset |
+| `lower` | Checked tree to Seam IR | Core subset |
+| `interp` | IR interpreter | Not started |
+| `llvm` | LLVM `.ll` writer | Not started |
+| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir` |
+
+## Stage A: Base (Odin)
+
+Goal: a small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info.
+
+- [x] Project setup
+  - [x] `compiler/` with one package per part, collection `seam`
+  - [x] Thor tasks: build, build release, test, check sketches, fmt (`.thor/tasks.lua`)
+  - [x] Thor plugin: Seam syntax highlighting
+  - [x] Debug builds use a tracking allocator; the driver reports leaks at exit
+  - [x] README: build, run and test
+- [x] Source files and diagnostics
+  - [x] `Source_File` with line table; `Span` as a byte range
+  - [x] Errors with file, line, column, source line and caret
+- [x] Lexer
+  - [x] All tokens of the draft syntax: directives, notes, raw strings (`#string`), ranges `..<` / `..=`, backticks
+  - [x] `seam tokens <file>`
+  - [x] Tests
+- [x] Parser
+  - [x] Full draft syntax: declarations, procedures, structs, enums, unions, `for` forms, `ifx`, `#if`, `switch`, directives, notes, `#code`, `#insert`, interfaces and impls
+  - [x] Operator precedence as in the design document
+  - [x] `#force_inline` on a procedure and at a call site
+  - [x] Syntax tree printer; `seam parse <file>`
+  - [x] `seam check <file|dir>` parses all `.sm` and `.smi` files below a directory
+  - [x] Tests, and a corpus test: `seam-sketch/` parses without errors
+- [x] Types
+  - [x] Core types: integers, floats, `bool`, `string`, `void`, pointers, arrays, slices, structs, enums, procedure types, tuples, untyped constants
+  - [x] Interning of composite types; nominal structs and enums
+  - [x] C struct layout; zero-size types
+  - [x] Implicit conversions: integer widening of the same sign, `f32` to `f64`, `null`, `*T` to `*void`
+  - [x] Tests
+- [x] Checker: core subset of one file
+  - [x] Declarations in any order at file scope; cycle errors
+  - [x] Constants: untyped constants, folding, range checks, casts that wrap
+  - [x] Expressions: operators, calls with default arguments, multiple results, fields, index, `.count` / `.data`, compound literals, `cast`, `xx`, `ifx`, pointer arithmetic
+  - [x] Statements: declarations, assignment and op-assignment, `if`, all `for` forms, `return`, `defer`, `break`, `continue`
+  - [x] No closures: a procedure cannot use the locals around it
+  - [x] Built-in `print(format, values)` with a constant format
+  - [x] Every construct outside the subset gives "not supported yet"
+  - [x] `seam typecheck <file>`; tests
+- [x] Seam IR
+  - [x] Module, procedures, slots, blocks, typed registers, terminators, source span per instruction
+  - [x] Separate signed, unsigned and float operations
+  - [x] `zero` value; `print` instruction (temporary, until `print` is a module procedure)
+  - [x] Text printer; test
+- [x] Lowering: checked tree to Seam IR
+  - [x] Globals, procedures (also nested, with unique names), parameters in slots
+  - [x] Expressions, implicit conversions, casts, `&&` / `||` / `ifx` with branches
+  - [x] Addresses of fields and elements; a value that is not in memory is copied to a slot at the root
+  - [x] All `for` forms; an inclusive range stops at the type maximum
+  - [x] `defer` at scope end, `break`, `continue`, `return`; results are computed before the deferred code
+  - [x] `print` with a constant format splits into one instruction per part
+  - [x] `seam ir <file>`; tests
+- [ ] IR verifier
+  - [ ] Every block ends with exactly one terminator; no instruction after it
+  - [ ] Each register is written once and used only in blocks its block dominates
+  - [ ] Operand types agree with the instruction type; `Store` and `Load` types agree with the slot
+  - [ ] Run after lowering in debug builds and in all tests
+- [ ] IR interpreter (`compiler/interp`)
+  - [ ] Memory model: slots, globals and strings live in real host memory with the layout from `types`, so pointers are real addresses (needed later for `#foreign` calls from `#run`)
+  - [ ] Frames: a register array per call; parameters are the first registers
+  - [ ] All instructions: arithmetic with wrap at the type width, conversions, compares, `Load` / `Store` of aggregates, `Field_Addr`, `Index_Addr`, `Extract`, `Call` (direct and through a procedure value), `Print`
+  - [ ] Runtime errors with the source location of the instruction: division by zero, call depth limit
+  - [ ] `seam run <file>`: check, lower, interpret `main`
+  - [ ] Tests
+- [ ] LLVM backend (`compiler/llvm`)
+  - [ ] Pin the LLVM version (see open issues); find `clang` on `PATH` or from a flag
+  - [ ] Types: integers, floats, pointers (opaque `ptr`), arrays, structs with explicit padding, string and slice as `{ ptr, i64 }`, tuples as literal structs
+  - [ ] One `alloca` per slot in the entry block; instructions map one to one; `zero` is `zeroinitializer`
+  - [ ] Globals and string constants (`private unnamed_addr constant`)
+  - [ ] Entry point: the generated C `main` calls Seam `main`
+  - [ ] Runtime support: `print` of each type through a small C runtime (`runtime/`, zlib), compiled once by clang and cached
+  - [ ] Debug metadata: `DICompileUnit`, `DIFile`, `DISubprogram`, `DILocation` per instruction. Locals and types follow in stage B
+  - [ ] `seam build <file> -o <exe>`: write `.ll`, run clang (`-O0` debug, `-O2` release), link
+  - [ ] Check: break in a debugger (RemedyBG / Visual Studio on Windows, gdb or lldb on Linux) at a source line and step
+- [ ] Test runner
+  - [ ] `tests/run/*.sm`: programs with the expected output in a comment block at the end of the file
+  - [ ] Each program runs in the interpreter and as an LLVM build; both outputs must equal the expected output
+  - [ ] `tests/error/*.sm`: programs with expected diagnostics (`// error: line N`), for the checker
+  - [ ] An Odin test package or `seam test-suite` runs both; a Thor task runs it
+  - [ ] When clang is missing, the LLVM half is skipped with a message, not failed
+
+### Stage A open issues
+
+- [ ] LLVM version: pick the version to pin (the installed clang is the candidate) and record it in "Decided".
+- [ ] `a.count` on an array is a constant, so in `mk().b.count` the call `mk()` is never evaluated. Decide if the expression must still run.
+- [ ] Bounds checks for array, slice and string index are not emitted. Decide the rule (always, debug only, `#no_bounds_check`) before stage B code depends on it.
+- [ ] Shift by a count at or above the bit width has no defined result in the IR. Decide: mask the count, or a runtime error in debug builds.
+- [ ] Integer division by zero and signed overflow of `min / -1`: define the result for both the interpreter and LLVM, so the two agree.
+- [ ] `print` is a built-in and an IR instruction. It moves to a module procedure when `..Any` exists (phase 1).
+
+### Compiler memory
+
+| Data | Allocator | Freed |
+| --- | --- | --- |
+| Source text, diagnostics | Growing virtual arena per run (`main.odin`) | End of run |
+| Tokens and syntax tree | One arena per file | After the file is checked (or end of run when later phases need it) |
+| Checker results, types | One arena per compilation | End of run |
+| Seam IR | One arena per module | After the backend wrote it, or end of `#run` use |
+| Scratch | `context.temp_allocator` | Before it leaves its scope |
+
+- [x] Procedures that return allocated memory take `allocator := context.allocator` last
+- [x] Tracking allocator in debug builds; a leak is a bug
+- [ ] Per-phase arenas in the driver when more than one phase runs (`run`, `build`)
+
+## Stage B: Language phases 1 to 4 (Odin)
+
+Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their tests pass. Each feature goes through all parts: parser (done for the full syntax), checker, lowering, interpreter, LLVM backend, tests in `tests/run` and `tests/error`.
+
+### Phase 1: Core
+
+- [ ] Modules and files
+  - [ ] Module search paths: `modules/` next to the program, the standard modules, `-module-path`
+  - [ ] `#import "X"`, `X :: #import "X"`, `#load "file.sm"`, `#scope_file`
+  - [ ] One checker over many files; declarations in any order across files
+  - [ ] Module parameters `#import "X"(P = v)` (constants only in this phase)
+- [ ] Types and declarations
+  - [ ] `switch` with `case`, `#complete` for enums
+  - [ ] `#if` at file scope and in procedures (constant conditions)
+  - [ ] `ifx a else b`
+  - [ ] `using` on struct fields and parameters
+  - [ ] Unions, `enum_flags`
+  - [ ] Struct field default values
+  - [ ] `#type` and `#type,distinct`
+  - [ ] Dynamic arrays `[..] T`, slicing `a[i..<j]`
+  - [ ] String compare
+  - [ ] Named arguments and spread `f(..args)`
+  - [ ] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
+  - [ ] `size_of`, `align_of`, `offset_of`
+- [ ] Procedures
+  - [ ] Procedure values and procedure types as parameters
+  - [ ] `#force_inline` (procedure and call site)
+  - [ ] Bounds checks (rule from stage A open issues)
+- [ ] Generics
+  - [ ] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`
+  - [ ] Polymorphic structs `Typed_Buffer($T)`
+  - [ ] Instance cache and stable instance names for the IR and debug info
+- [ ] Implicit context
+  - [ ] `Context` struct and hidden context pointer on every Seam procedure
+  - [ ] `push_context`, `#add_context`
+  - [ ] `#c_call` procedures have no context
+- [ ] Allocators
+  - [ ] `Allocator`, `Allocator_Mode`, `Allocator_Proc` as in the design document; `CAPS`
+  - [ ] Heap allocator (default `context.allocator`)
+  - [ ] Arena with mark / rewind
+  - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `Os_Memory` interface
+  - [ ] Per-thread temp storage, `temp`, `reset_temporary_storage`, `with_temp_mark`
+  - [ ] Tracking allocator with `#caller_location`
+- [ ] C interop
+  - [ ] `#library`, `#system_library`, `#foreign` (with symbol rename), `#c_variadic`
+  - [ ] `#export "name"`, `#c_layout`, `#bits N`
+  - [ ] `temp_c_string`
+  - [ ] LLVM: C calling convention and struct passing rules for Windows x64 and System V
+- [ ] Standard modules (zlib)
+  - [ ] `Basic`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%s` formats
+  - [ ] `print` built-in and the IR `Print` instruction are removed
+- [ ] Debug info: locals, parameters and types in LLVM debug metadata
+
+### Phase 2: Compile-time
+
+- [ ] `#run expr` and `#run -> T { }` in the interpreter
+  - [ ] Results become constants or global data; pointers inside results are written as relocated data
+  - [ ] `#foreign` calls from the interpreter (libffi, dyncall or own thunks; decide)
+  - [ ] Interpreter limits: step count and memory, with an error at the `#run` location
+- [ ] `#compile_time` procedures; `#assert`
+- [ ] Reflection: full `Type_Info`, `type_info(T)`
+- [ ] Typed notes `@name(args)` with constant arguments, readable through `type_info`
+- [ ] `#modify` on polymorph parameters: reject with a message, or rewrite
+- [ ] `#compiles(expr)`
+- [ ] `#caller_location`; errors from `#run` code point at the user code
+- [ ] Build metaprogram: `build.sm`, workspaces, message loop, `add_build_string`
+
+### Phase 3: Interfaces
+
+- [ ] Module folders: `<name>.smi` interface; impls by file or folder name
+- [ ] `#interface Name(params)`; parameters visible to the interface and every impl
+- [ ] Member kinds: shared type, opaque type, partial type with `#impl;` slot, required constant, required proc, `#default` proc, `#optional` with `#required_if`, `#compile_time` proc
+- [ ] `#implements Interface, "name"`; name matches the file or folder; impl parameters
+- [ ] Exact signature check of each required member; sealed impls
+- [ ] `#where` gates; `#exists`
+- [ ] `#fill` on partial types; static layout is the impl layout
+- [ ] Static binding at the import: `impl = "x"` or a build constant
+- [ ] Instance identity: interface, impl and all arguments; `#distinct`
+- [ ] Type identity: shared types one per interface; opaque and partial types one per instance; no implicit conversion between instances
+- [ ] `#interface "X"` as a value and as a constraint `$G: Gfx`
+- [ ] Polymorphic members (static binding)
+- [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and checks (review B, if accepted)
+- [ ] `type_info(#interface "X")` and `type_info(instance)`
+- [ ] `.INTERFACE_INSTANCE` build message; `check_all_implementations(w)`
+- [ ] Virtual arena moves behind `Os_Memory` (`win32.sm`, `posix.sm`)
+
+### Phase 4: Metaprogramming
+
+- [ ] `#insert "string"` (parsed in place) and `#insert code`
+- [ ] `Code` values: `#code expr`, `#code { }`, `#unquote(x)`, `#unquote(..list)`
+- [ ] `compiler_get_nodes`, `code_rewrite` (with and without data), `make_ident`, `make_call`, `make_procedure`, `make_block`
+- [ ] `Typed_Code` parameters
+- [ ] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``
+- [ ] Trailing blocks for a last `body: Code` parameter
+- [ ] `#insert(name = code) body`, `#insert(break = break)`
+- [ ] `for_expansion` with `*`, `<` and `<=COND`
+- [ ] `#insert` in `.smi` files, declarations only; generation before impl checks
+- [ ] `seam --expand file.smi`
+
+### Stage B done when
+
+- [ ] These sketch files compile and run: `src/main.sm`, `examples/allocators.sm`, `examples/c_interop.sm`, `examples/meta.sm`, `examples/macros.sm`, `examples/code_ast.sm`, `modules/*` used by them, `tests/gfx_tests.sm`, `tools/render_diff.sm`, `build.sm`. (`src/main_dynamic.sm` needs phase 5.)
+- [ ] All `tests/run` programs give the same output in the interpreter and the LLVM build.
+
+## Stage C: Self-hosted compiler (Seam)
+
+Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass.
+
+- [ ] Port in the same order as stage A: source and diagnostics, lexer, parser, types, checker, lowering, IR, interpreter, LLVM backend, driver
+- [ ] Use phases 1 to 4 only
+- [ ] The backend is an interface: `Backend.smi` with an `llvm` impl
+- [ ] Allocators: one arena per compiler phase or work unit; tracking allocator in debug builds
+- [ ] The test suite runs against both compilers during the port
+- [ ] Bootstrap check: Odin compiler builds stage 1; stage 1 builds stage 2; stage 2 builds stage 3; stage 2 and stage 3 `.ll` are byte-identical
+
+## Stage D: Swap
+
+- [ ] The Seam compiler is the only compiler in development
+- [ ] The Odin compiler is frozen; it gets only fixes that the bootstrap needs
+- [ ] Decide the bootstrap path for new checkouts (design document, Open: chain of tagged versions or a checked-in `.ll` build)
+
+## Stage E: x86-64 backend (Seam compiler only)
+
+Goal: the compiler builds itself with the x86-64 backend. All tests pass on both backends.
+
+- [ ] `x64` impl of `Backend.smi`
+- [ ] Instruction selection and a simple register allocator from Seam IR
+- [ ] Encoder; bytes checked against `llvm-mc --show-encoding`
+- [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
+- [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
+- [ ] Unwind info: `.pdata` / `.xdata` and `.eh_frame`
+- [ ] Assembly text output for reading and diffs against the LLVM path
+- [ ] Link with link.exe, lld-link or ld
+
+## Stage F: Language phases 5 to 7 (Seam compiler)
+
+Each feature is tested on both backends.
+
+### Phase 5: Dynamic interfaces
+
+- [ ] `#dynamic .[...]` binding; dispatch tables
+- [ ] Generated API: `Impl`, `available()`, `select()`, `selected()`, `unselect()`, `impl(.X)`
+- [ ] Select rules: crash with a message for calls before `select()`, double `select()`, leaks at `unselect()`
+- [ ] Max-size layout of partial types and the compiler note
+- [ ] Impl constants as runtime values; `#if` on them is an error
+- [ ] `#compile_time` procs once per listed impl
+- [ ] Live-object counts from `@creates` / `@destroys`; `#probe`, `#on_unselect`
+- [ ] Optional procs under dynamic binding (review C, if accepted)
+
+### Phase 6: Advanced interfaces
+
+- [ ] Wrapper impls and `#forward` (review D, if accepted)
+- [ ] Generated interfaces (`game_api.smi`)
+- [ ] `#export_instance` and C headers
+- [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`
+
+### Phase 7: Ecosystem
+
+- [ ] C header parser: `c_bindings` with layout asserts
+- [ ] Formatter (`seam fmt`, `--expand-signatures`)
+- [ ] Tooling: language server, debugger support
+- [ ] Package and build ecosystem
+
+## Open questions
+
+Language questions are in the design document ("Open"). They must be decided with the user before the phase that needs them:
+
+| Question | Needed before |
+| --- | --- |
+| Signature repetition (review E) | Phase 3 |
+| Impl initialization (`#init` / `#deinit`) | Phase 3 |
+| `@creates` checks (review B) | Phase 3 |
+| Optional procs under dynamic binding (review C) | Phase 5 |
+| `#forward` semantics (review D) | Phase 6 |
+| Partial-type storage and `#no_copy` (review A) | Phase 5 |
+| Generation handles for partial types | Phase 5 |
+| Bootstrap after the swap | Stage D |
