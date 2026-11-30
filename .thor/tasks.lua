@@ -1,0 +1,9 @@
+return {
+    tasks = {
+        { name = "build", command = "odin build compiler -collection:seam=. -out:build/seam.exe -debug -vet -strict-style" },
+        { name = "build release", command = "odin build compiler -collection:seam=. -out:build/seam.exe -o:speed -vet -strict-style" },
+        { name = "test", command = "odin test compiler/lexer -collection:seam=. -debug && odin test compiler/parser -collection:seam=. -debug" },
+        { name = "check sketches", command = "build/seam.exe check seam-sketch" },
+        { name = "fmt", command = "thor fmt -w compiler" },
+    },
+}
