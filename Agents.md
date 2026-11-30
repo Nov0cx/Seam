@@ -16,6 +16,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 ## Layout
 
 - `Seam Language Design.md`: the specification, roadmap, compiler architecture, review proposals, decisions and open questions.
+- `docs/plan.md`: the implementation plan with done and open work. Update the checklist when a step is done.
 - `seam-sketch/build.sm`: build metaprogram (Jai style message loop, `.INTERFACE_INSTANCE` messages, `@test` collection).
 - `seam-sketch/modules/<Name>/`: one module per folder. `<name>.smi` is the interface. `<impl>.sm` or `<impl>/<impl>.sm` is an implementation. The impl name is the file or folder name.
 - `seam-sketch/src/`: user programs (`main.sm` static binding, `main_dynamic.sm` `#dynamic` binding).
