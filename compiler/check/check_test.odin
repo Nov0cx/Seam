@@ -1,0 +1,160 @@
+package check
+
+import "core:log"
+import "core:testing"
+
+import "seam:compiler/diag"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+
+@(private = "file")
+check_text :: proc(text: string) -> diag.Diagnostics {
+    file := source.make_file("test.sm", text, context.temp_allocator)
+    diags: diag.Diagnostics
+    diag.init(&diags, context.temp_allocator)
+    root := parser.parse_file(file, &diags, context.temp_allocator)
+    if diags.error_count == 0 {
+        check_file(file, root, &diags, context.temp_allocator)
+    }
+    return diags
+}
+
+@(private = "file")
+expect_ok :: proc(t: ^testing.T, text: string, loc := #caller_location) {
+    defer free_all(context.temp_allocator)
+    diags := check_text(text)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags, context.temp_allocator), loc)
+    }
+}
+
+// Lines of the reported errors, in order.
+@(private = "file")
+expect_error_lines :: proc(t: ^testing.T, text: string, lines: ..int, loc := #caller_location) {
+    defer free_all(context.temp_allocator)
+    diags := check_text(text)
+    if !testing.expect_value(t, len(diags.list), len(lines), loc) {
+        log.error(diag.to_string(&diags, context.temp_allocator), location = loc)
+        return
+    }
+    for d, i in diags.list {
+        testing.expect_value(t, source.line_col(d.file, d.span.lo).line, lines[i], loc)
+    }
+}
+
+@(test)
+declaration_order :: proc(t: ^testing.T) {
+    expect_ok(t, "f :: () -> s64 { return g() + N; }\ng :: () -> s64 { return f(); }\nN :: 2;")
+    expect_ok(t, "Node :: struct { next: *Node; value: s64; }")
+    expect_error_lines(t, "A :: B;\nB :: A;", 1)
+    expect_error_lines(t, "S :: struct {\n s: S;\n}", 2)
+    expect_error_lines(t, "x := 1;\nx := 2;", 2)
+}
+
+@(test)
+constants :: proc(t: ^testing.T) {
+    expect_ok(t, "x: u8 : 255;\ny: s8 : -128;\nz :: 1 << 62;\nw: f32 : 1;")
+    expect_ok(t, "K :: 3;\nA :: [K * 2] s32;\nf :: () { a: A; b: s32 = a[5]; }")
+    expect_error_lines(t, "x: u8 : 300;", 1)
+    expect_error_lines(t, "x: s8 : -129;", 1)
+    expect_error_lines(t, "x: u8 : 200;\ny :: x + 100;", 2)
+    expect_error_lines(t, "x :: 1 / 0;", 1)
+    expect_error_lines(t, "x: int : 2.5;", 1)
+    expect_ok(t, "x: int : 2.0;")
+    expect_error_lines(t, "f :: () { a: [3] s32; b := a[3]; }", 1)
+    // A cast of a constant wraps as at run time.
+    expect_ok(t, "x :: cast(u8) 300;\ny :: cast(u64) -1;")
+}
+
+@(test)
+conversions :: proc(t: ^testing.T) {
+    expect_ok(t, "f :: () { a: u8; b: u32 = a; c: s16; d: s64 = c; e: f32; g: f64 = e; }")
+    expect_error_lines(t, "f :: () {\n a: s32;\n b: u32 = a;\n}", 3)
+    expect_error_lines(t, "f :: () {\n a: s64;\n b: s32 = a;\n}", 3)
+    expect_error_lines(t, "f :: () {\n a: s32;\n b: f32 = a;\n}", 3)
+    expect_ok(t, "f :: () { a: s64; b := cast(s32) a; c: u32 = xx a; }")
+    // Mixed operands widen to the larger type.
+    expect_ok(t, "f :: () -> u32 { a: u8; b: u32; return a + b; }")
+    expect_error_lines(t, "f :: () -> s32 {\n a: u8;\n b: s32;\n return a + b;\n}", 4)
+    expect_ok(t, "f :: () { p: *s32 = null; q: *u8 = cast(*u8) p; }")
+    expect_error_lines(t, "f :: () {\n p := null;\n}", 2)
+    expect_error_lines(t, "f :: () {\n x := 1 + 2.5;\n y: int = x;\n}", 3)
+}
+
+@(test)
+conditions :: proc(t: ^testing.T) {
+    expect_error_lines(t, "f :: () {\n if 1 {}\n}", 2)
+    expect_ok(t, "f :: (p: *s32) { for p != null { p = null; } }")
+    expect_error_lines(t, "f :: (p: *s32) {\n for p {}\n}", 2)
+    expect_error_lines(t, "f :: () {\n x := 1 && true;\n}", 2)
+    expect_ok(t, "f :: (a: s32) -> s32 { return ifx a > 0 then a else -a; }")
+}
+
+@(test)
+calls_and_returns :: proc(t: ^testing.T) {
+    expect_ok(t, "f :: (a: s32, b := 2) -> s32 { return a + xx b; }\ng :: () { f(1); f(1, 3); }")
+    expect_error_lines(t, "f :: (a: s32) {}\ng :: () {\n f();\n f(1, 2);\n}", 3, 4)
+    expect_error_lines(t, "f :: (a: s32) {}\ng :: () {\n f(\"x\");\n}", 3)
+    expect_error_lines(t, "f :: () -> s32 {\n return;\n}", 2)
+    expect_error_lines(t, "f :: () -> s32 {\n return \"x\";\n}", 2)
+    expect_error_lines(t, "f :: (a: bool) -> s32 {\n if a { return 1; }\n}", 3)
+    expect_ok(t, "f :: (a: bool) -> s32 { if a { return 1; } else { return 2; } }")
+    expect_ok(t, "two :: () -> s32, bool { return 1, true; }\nf :: () -> s32, bool { a, b := two(); a, b = two(); return two(); }")
+    expect_error_lines(t, "two :: () -> s32, bool { return 1, true; }\nf :: () {\n a := two();\n}", 3)
+    expect_error_lines(t, "f :: () {}\ng :: () {\n x := f();\n}", 3)
+    expect_error_lines(t, "f :: () {\n x := s32;\n}", 2)
+}
+
+@(test)
+assignments :: proc(t: ^testing.T) {
+    expect_error_lines(t, "K :: 3;\nf :: () {\n K = 4;\n}", 3)
+    expect_error_lines(t, "f :: () -> s32 { return 1; }\ng :: () {\n f() = 2;\n}", 3)
+    expect_error_lines(t, "f :: () -> s32 { return 1; }\ng :: () {\n p := *f();\n}", 3)
+    expect_ok(t, "f :: () { x: u32; x += 1; x <<= 2; y: u8; x |= y; p: *s32; p += 1; }")
+    expect_error_lines(t, "f :: () {\n x: f32;\n x %= 2;\n}", 3)
+    expect_ok(t, "f :: () -> s32 { return 1; }\ng :: () { _ = f(); }")
+    // The right side sees the outer name.
+    expect_ok(t, "x: s32 : 1;\nf :: () { x := x + 1; }")
+}
+
+@(test)
+loops :: proc(t: ^testing.T) {
+    expect_error_lines(t, "f :: () {\n break;\n}", 2)
+    expect_error_lines(t, "f :: () {\n for 0..<3 { defer { break; } }\n}", 2)
+    expect_error_lines(t, "f :: () -> s32 {\n defer { return 1; }\n return 0;\n}", 2)
+    expect_ok(t, "f :: (n: u8) { for i: 0..<n { x: u8 = i; } for 1..=n { y: u8 = it; } }")
+    expect_ok(t, "f :: (a: [] s32) { for x, i: a { y: s32 = x; j: s64 = i; } for < a { b: s32 = it; } }")
+    expect_ok(t, "f :: () { a: [4] s32; for * a { it.* = 1; p: *s32 = it; } }")
+    expect_error_lines(t, "f :: () {\n a: [4] s32;\n for a { p: *s32 = it; }\n}", 3)
+    expect_error_lines(t, "f :: () {\n for 0..<2.5 {}\n}", 2)
+    expect_error_lines(t, "f :: (s: string) {\n for s {}\n}", 2)
+}
+
+@(test)
+structs_and_enums :: proc(t: ^testing.T) {
+    expect_ok(t, "V :: struct { x: f32; y: f32; }\nf :: (p: *V) -> f32 { v := V.{1, 2}; w := V.{y = 3}; p.x = v.x; return p.y + w.x; }")
+    expect_error_lines(t, "V :: struct { x: f32; }\nf :: (v: V) {\n a := v.z;\n}", 3)
+    expect_error_lines(t, "V :: struct { x: f32; }\nf :: () {\n v := V.{x = 1, x = 2};\n}", 3)
+    expect_error_lines(t, "V :: struct { x: f32; }\nf :: () {\n v := V.{1, 2};\n}", 3)
+    expect_ok(t, "E :: enum u8 { A; B :: 5; C; }\nf :: (e: E) -> bool { x: E = .C; return e == .B || x == E.A; }")
+    expect_error_lines(t, "E :: enum u8 {\n A :: 255;\n B;\n}", 3)
+    expect_error_lines(t, "E :: enum { A; }\nf :: () {\n x: s64 = E.A;\n}", 3)
+    expect_ok(t, "E :: enum { A; }\nf :: () { x := cast(s64) E.A; }")
+}
+
+@(test)
+scopes :: proc(t: ^testing.T) {
+    expect_error_lines(t, "f :: () {\n print(y);\n}", 2)
+    expect_error_lines(t, "f :: () {\n { y := 1; }\n print(y);\n}", 3)
+    expect_error_lines(t, "f :: () {\n a := 1;\n g :: () { print(a); };\n}", 3)
+    expect_ok(t, "f :: () { K :: 2; g :: () -> s64 { return K; }; print(g()); }")
+    expect_ok(t, "f :: (n: s64) -> s64 { if n <= 1 { return 1; } return n * f(n - 1); }")
+}
+
+@(test)
+not_supported_constructs :: proc(t: ^testing.T) {
+    expect_error_lines(t, "#import \"Basic\";", 1)
+    expect_error_lines(t, "f :: (x: $T) {}", 1)
+    expect_error_lines(t, "f :: () {\n using x: s32;\n}", 2)
+    expect_error_lines(t, "U :: union { a: s32; }", 1)
+}
