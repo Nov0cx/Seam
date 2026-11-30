@@ -894,28 +894,68 @@ proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
     return lit.type.params
 }
 
-// @Incomplete: print takes one value until variadic ..Any exists.
+// print(format, values): each %s in the constant format takes one value.
+// @Incomplete: the format must be a constant until variadic ..Any exists.
 @(private)
 check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
-    if len(v.args) != 1 {
-        error(c, v.span, "print takes one argument")
-        for arg in v.args {
-            check_expr(c, arg, nil)
+    if len(v.args) == 0 {
+        error(c, v.span, "print needs a format string")
+        return invalid()
+    }
+    ok     := true
+    format := v.args[0]
+    f      := check_expr(c, format, types.t_string)
+    if f.mode != .Invalid {
+        if f.mode != .Const || !(f.type.kind == .String || f.type.kind == .Untyped_String) {
+            not_supported(c, format, "a format that is not a constant string")
+            ok = false
+        } else {
+            convert(c, &f, types.t_string, format)
         }
+    } else {
+        ok = false
+    }
+
+    values := v.args[1:]
+    for arg in values {
+        x := check_expr(c, arg, nil)
+        if !use_as_value(c, &x, arg) || is_bad(x) {
+            ok = false
+            continue
+        }
+        finalize(c, &x, arg)
+        #partial switch x.type.kind {
+        case .Int, .Float, .Bool, .String, .Enum, .Pointer:
+        case:
+            error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
+            ok = false
+        }
+    }
+    if !ok {
         return invalid()
     }
-    arg := v.args[0]
-    x   := check_expr(c, arg, nil)
-    if !use_as_value(c, &x, arg) || is_bad(x) {
+
+    count := 0
+    text  := f.value.(string)
+    for i := 0; i < len(text); i += 1 {
+        if text[i] != '%' {
+            continue
+        }
+        if i + 1 < len(text) && text[i + 1] == '%' {
+            i += 1
+        } else if i + 1 < len(text) && text[i + 1] == 's' {
+            count += 1
+            i += 1
+        } else {
+            error(c, format.span, "'%%' in a format must be followed by 's' or '%%'")
+            return invalid()
+        }
+    }
+    if count != len(values) {
+        error(c, format.span, "the format has %d '%%s' but %d values follow", count, len(values))
         return invalid()
     }
-    finalize(c, &x, arg)
-    #partial switch x.type.kind {
-    case .Int, .Float, .Bool, .String:
-        return {mode = .No_Value}
-    }
-    error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
-    return invalid()
+    return {mode = .No_Value}
 }
 
 @(private)

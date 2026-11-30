@@ -177,7 +177,7 @@ make_universe :: proc() -> ^Scope {
     for p in types.primitives {
         add_builtin_entity(s, {kind = .Type, name = p.name, type = p.type})
     }
-    // @Incomplete: print takes one value until variadic ..Any exists.
+    // @Incomplete: print takes a constant format until variadic ..Any exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
     return s
 }
