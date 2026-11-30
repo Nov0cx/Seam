@@ -1,0 +1,145 @@
+package parser
+
+import "core:log"
+import "core:os"
+import "core:strings"
+import "core:testing"
+
+import "seam:compiler/ast"
+import "seam:compiler/diag"
+import "seam:compiler/source"
+
+@(private = "file")
+parse_text :: proc(text: string) -> (tree: string, diags: diag.Diagnostics) {
+    file := source.make_file("test.sm", text, context.temp_allocator)
+    diag.init(&diags, context.temp_allocator)
+    root := parse_file(file, &diags, context.temp_allocator)
+    tree = strings.trim_right(ast.to_string(root, context.temp_allocator), "\n")
+    return
+}
+
+@(private = "file")
+expect_tree :: proc(t: ^testing.T, text, expected: string, loc := #caller_location) {
+    defer free_all(context.temp_allocator)
+    tree, diags := parse_text(text)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags, context.temp_allocator), loc)
+    }
+    testing.expect_value(t, tree, expected, loc)
+}
+
+// Lines of the reported errors.
+@(private = "file")
+expect_error_lines :: proc(t: ^testing.T, text: string, lines: ..int, loc := #caller_location) {
+    defer free_all(context.temp_allocator)
+    _, diags := parse_text(text)
+    if !testing.expect_value(t, len(diags.list), len(lines), loc) {
+        log.error(diag.to_string(&diags, context.temp_allocator), location = loc)
+        return
+    }
+    for d, i in diags.list {
+        testing.expect_value(t, source.line_col(d.file, d.span.lo).line, lines[i], loc)
+    }
+}
+
+@(test)
+precedence :: proc(t: ^testing.T) {
+    expect_tree(t, "x := a + b * c;", "(:= (x) _ (+ a (* b c)))")
+    expect_tree(t, "x := a - b - c;", "(:= (x) _ (- (- a b) c))")
+    expect_tree(t, "x := !a && b || c;", "(:= (x) _ (|| (&& (! a) b) c))")
+    expect_tree(t, "x := -p.y;", "(:= (x) _ (- (. p y)))")
+    expect_tree(t, "x := a & b == c;", "(:= (x) _ (== (& a b) c))")
+    expect_tree(t, "x := cast(*u8) p + n;", "(:= (x) _ (+ (cast (* u8) p) n))")
+    expect_tree(t, "for 0..n - 1 {}", "(for (.. 0 (- n 1)) (block))")
+    expect_tree(t, "c = ifx a then b + 1 else c;", "(= (c) ((ifx a (+ b 1) c)))")
+}
+
+@(test)
+procedures :: proc(t: ^testing.T) {
+    // Proc literal against parenthesized expression.
+    expect_tree(t, "f :: (a: s32, b := 2) -> s32 { return a; }", "(:: (f) _ (proc ((a s32) (b _ = 2)) -> ((_ s32)) (block\n    (return a))))")
+    expect_tree(t, "x := (a + b) * c;", "(:= (x) _ (* (paren (+ a b)) c))")
+    expect_tree(t, "x := (cast(*T) p).y;", "(:= (x) _ (. (paren (cast (* T) p)) y))")
+    // Signature without a body, as in an .smi file.
+    expect_tree(t, "f :: (a: *Device) @destroys(a);", "(:: (f) _ (proc-type ((a (* Device))) -> () @destroys (a)))")
+    // Several results at the top; one result inside a parameter list.
+    expect_tree(t, "f :: () -> *T, ok: bool;", "(:: (f) _ (proc-type () -> ((_ (* T)) (ok bool))))")
+    expect_tree(t, "g :: (cb: (x: int) -> int, y: int);", "(:: (g) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))")
+    expect_tree(t, "lerp :: (a: $T) -> T #modify { return true; } { return a; }", "(:: (lerp) _ (proc ((a $T)) -> ((_ T)) (#modify (block\n    (return true))) (block\n    (return a))))")
+    expect_tree(t, "f :: (x: u64) -> *void #foreign libc \"malloc\";", "(:: (f) _ (proc-type ((x u64)) -> ((_ (* void))) (#foreign libc \"malloc\")))")
+}
+
+@(test)
+trailing_blocks :: proc(t: ^testing.T) {
+    expect_tree(t, "with_temp_mark { a(); }", "(call with_temp_mark (block\n    (call a)))")
+    expect_tree(t, "with_allocator(temp) { a(); }", "(call with_allocator temp (block\n    (call a)))")
+    // In a header, "x {" is the body.
+    expect_tree(t, "if x { a(); }", "(if x (block\n    (call a)))")
+    expect_tree(t, "while f(x) { a(); }", "(while (call f x) (block\n    (call a)))")
+    expect_tree(t, "for items { a(); }", "(for items (block\n    (call a)))")
+    expect_tree(t, "f :: () -> Buffer { return b; }", "(:: (f) _ (proc () -> ((_ Buffer)) (block\n    (return b))))")
+}
+
+@(test)
+statements :: proc(t: ^testing.T) {
+    expect_tree(t, "if x == { case .A; f(); case; }", "(if (switch x\n    (case (.A)\n        (call f))\n    (case ())))")
+    expect_tree(t, "if c  a = 1; else b = 2;", "(if c (= (a) (1)) else (= (b) (2)))")
+    expect_tree(t, "a.x, b = 1, 2;", "(= ((. a x) b) (1 2))")
+    expect_tree(t, "for * < xs {}", "(for * < xs (block))")
+    expect_tree(t, "for i, n: xs {}", "(for (i n) xs (block))")
+    expect_tree(t, "`defer f();", "(` (defer (call f)))")
+    expect_tree(t, "`a, `b := f();", "(:= (`a `b) _ (call f))")
+    expect_tree(t, "p.* = .{};", "(= ((.* p)) ((.{} _)))")
+    expect_tree(t, "x := [4] u8.{};", "(:= (x) _ (.{} ([4] u8)))")
+}
+
+@(test)
+types_and_directives :: proc(t: ^testing.T) {
+    expect_tree(t, "B :: struct { size: u64 @save; #if L  label: string; #impl; }", "(:: (B) _ (struct\n    (: (size) u64 @save)\n    (#if L (: (label) string))\n    (#impl)))")
+    expect_tree(t, "D :: struct #opaque;", "(:: (D) _ (struct (#opaque)))")
+    expect_tree(t, "K :: enum u16 { A; B :: 2; }", "(:: (K) _ (enum u16\n    A\n    (:: (B) _ 2)))")
+    expect_tree(t, "#interface Gfx(P: Platform);", "(#interface Gfx ((P Platform)))")
+    expect_tree(t, "#implements Gfx, \"trace\"(inner: Gfx);", "(#implements Gfx \"trace\" ((inner Gfx)))")
+    expect_tree(t, "G :: #import \"Gfx\"(impl = #dynamic .[\"a\"]);", "(:: (G) _ (#import \"Gfx\" ((= impl (#dynamic (.[] _ \"a\"))))))")
+    expect_tree(t, "#insert(break = break) body;", "(#insert body ((= break break)))")
+    expect_tree(t, "x := #code f(#unquote(..a));", "(:= (x) _ (#code (call f (#unquote ((.. a))))))")
+    expect_tree(t, "T :: #run -> u32 { return 1; }", "(:: (T) _ (#run -> u32 (block\n    (return 1))))")
+    expect_tree(t, "I :: #type,distinct u32;", "(:: (I) _ (#type u32 #distinct))")
+}
+
+@(test)
+errors :: proc(t: ^testing.T) {
+    // One error per statement; parsing goes on with the next statement.
+    expect_error_lines(t, "main :: () {\n    x := 1 +;\n    y := (2;\n    z := 3\n}\nok :: 1;\nbad :: ;", 2, 3, 5, 7)
+    expect_error_lines(t, "x := #nope 1;", 1)
+    expect_error_lines(t, "case 1;", 1)
+    expect_error_lines(t, "f :: () {", 1)
+}
+
+// Every file in seam-sketch parses without errors.
+@(test)
+sketch_corpus :: proc(t: ^testing.T) {
+    root := #directory + "/../../seam-sketch"
+    w    := os.walker_create(root)
+    defer os.walker_destroy(&w)
+    count := 0
+    for info in os.walker_walk(&w) {
+        if !strings.has_suffix(info.fullpath, ".sm") && !strings.has_suffix(info.fullpath, ".smi") {
+            continue
+        }
+        count += 1
+        text, err := os.read_entire_file(info.fullpath, context.temp_allocator)
+        if !testing.expect_value(t, err, nil) {
+            continue
+        }
+        file := source.make_file(info.fullpath, string(text), context.temp_allocator)
+        diags: diag.Diagnostics
+        diag.init(&diags, context.temp_allocator)
+        parse_file(file, &diags, context.temp_allocator)
+        if diags.error_count > 0 {
+            testing.fail_now(t, diag.to_string(&diags, context.temp_allocator))
+        }
+        free_all(context.temp_allocator)
+    }
+    testing.expect(t, count > 20, "seam-sketch files not found")
+}
