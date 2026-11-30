@@ -99,11 +99,11 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
   - [x] `defer` at scope end, `break`, `continue`, `return`; results are computed before the deferred code
   - [x] `print` with a constant format splits into one instruction per part
   - [x] `seam ir <file>`; tests
-- [ ] IR verifier
-  - [ ] Every block ends with exactly one terminator; no instruction after it
-  - [ ] Each register is written once and used only in blocks its block dominates
-  - [ ] Operand types agree with the instruction type; `Store` and `Load` types agree with the slot
-  - [ ] Run after lowering in debug builds and in all tests
+- [x] IR verifier
+  - [x] Every block ends with exactly one terminator; no instruction after it
+  - [x] Each register is written once and used only in blocks its block dominates
+  - [x] Operand types agree with the instruction type; `Store` and `Load` types agree with the slot
+  - [x] Run after lowering in debug builds and in all tests
 - [ ] IR interpreter (`compiler/interp`)
   - [ ] Memory model: slots, globals and strings live in real host memory with the layout from `types`, so pointers are real addresses (needed later for `#foreign` calls from `#run`)
   - [ ] Frames: a register array per call; parameters are the first registers

@@ -20,7 +20,11 @@ expect_ir :: proc(t: ^testing.T, text: string, expected: string, loc := #caller_
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags), loc)
     }
-    testing.expect_value(t, ir.to_string(lower_file(file, checked)), expected, loc)
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err, loc)
+    }
+    testing.expect_value(t, ir.to_string(m), expected, loc)
 }
 
 // The step tests the end before the increment, so 0..=255 on u8 ends.
@@ -566,4 +570,43 @@ b0:
     ret
 `,
     )
+}
+
+// Lowered edge cases checked by the IR verifier: unreachable merge block,
+// array .data decay, same-size int cast and shift, procedure values.
+@(test)
+verifier_edge_cases :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `f :: (c: bool, x: s32, p: *[2] s32) -> s32 {
+    a: [2] s32 = .[1, 2];
+    q: *s32 = a.data;
+    r: *s32 = p.*.data;
+    u: u32 = cast(u32) x;
+    u >>= x;
+    fn := id;
+    if fn != null {
+        if c {
+            return fn(q.* + r.*);
+        } else {
+            return cast(s32) u;
+        }
+    }
+    return 0;
+}
+id :: (v: s32) -> s32 { return v; }
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
 }

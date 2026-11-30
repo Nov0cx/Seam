@@ -1,0 +1,956 @@
+// IR verifier: checks block terminators, register dominance and operand types.
+package ir
+
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+
+import "seam:compiler/types"
+
+@(private = "file")
+MAX_VERIFY_ERRORS :: 20
+
+@(private = "file")
+Verifier :: struct {
+    m:         ^Module,
+    allocator: mem.Allocator,
+    errors:    strings.Builder,
+    err_count: int,
+}
+
+@(private = "file")
+Proc_Verifier :: struct {
+    v:         ^Verifier,
+    p:         ^Proc,
+    def_count: []int,
+    def_block: []int,
+    def_index: []int,
+    def_op:    []Op,
+    rpo_index: []int,
+    idom:      []int,
+}
+
+// Verifies all invariants of a module. Returns ok == true when valid,
+// or an error message allocated in allocator when invalid.
+verify :: proc(m: ^Module, allocator := context.allocator) -> (err: string, ok: bool) {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+    v := Verifier{
+        m         = m,
+        allocator = allocator,
+    }
+    for g, i in m.globals {
+        verify_global(&v, i, g)
+    }
+    for p in m.procs {
+        verify_proc(&v, p)
+    }
+    if v.err_count == 0 {
+        return "", true
+    }
+    return strings.to_string(v.errors), false
+}
+
+@(private = "file")
+verror :: proc(v: ^Verifier, format: string, args: ..any) {
+    if v.err_count >= MAX_VERIFY_ERRORS {
+        return
+    }
+    if v.err_count == 0 {
+        v.errors = strings.builder_make(v.allocator)
+    }
+    v.err_count += 1
+    fmt.sbprintf(&v.errors, format, ..args)
+    strings.write_byte(&v.errors, '\n')
+}
+
+@(private = "file")
+verify_global :: proc(v: ^Verifier, idx: int, g: Global_Info) {
+    if g.type == nil || g.type.kind == .Void || g.type.kind == .Invalid {
+        verror(v, "global g%d (%s): invalid type", idx, g.name)
+        return
+    }
+    if g.value == nil {
+        return
+    }
+    switch val in g.value {
+    case Reg, Slot:
+        verror(v, "global g%d (%s): initializer cannot reference a register or slot", idx, g.name)
+    case Global:
+        if int(val) >= len(v.m.globals) {
+            verror(v, "global g%d (%s): initializer global g%d out of range", idx, g.name, val)
+            return
+        }
+        pv := Proc_Verifier{v = v}
+        if !check_value(&pv, g.value, g.type) {
+            verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
+        }
+    case Proc_Ref:
+        if int(val) >= len(v.m.procs) {
+            verror(v, "global g%d (%s): initializer proc ref %d out of range", idx, g.name, val)
+            return
+        }
+        pv := Proc_Verifier{v = v}
+        if !check_value(&pv, g.value, g.type) {
+            verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
+        }
+    case String_Ref:
+        if int(val) >= len(v.m.strings) {
+            verror(v, "global g%d (%s): initializer string str%d out of range", idx, g.name, val)
+            return
+        }
+        pv := Proc_Verifier{v = v}
+        if !check_value(&pv, g.value, g.type) {
+            verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
+        }
+    case Const_Int, Const_Float, Zero:
+        pv := Proc_Verifier{v = v}
+        if !check_value(&pv, g.value, g.type) {
+            verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
+        }
+    }
+}
+
+@(private = "file")
+verify_proc :: proc(v: ^Verifier, p: ^Proc) {
+    if p.type == nil || p.type.kind != .Proc {
+        verror(v, "proc %s: invalid procedure type", p.name)
+        return
+    }
+    if len(p.blocks) == 0 {
+        verror(v, "proc %s: has no blocks", p.name)
+        return
+    }
+    for s, i in p.slots {
+        if s.type == nil || s.type.kind == .Void || s.type.kind == .Invalid {
+            verror(v, "proc %s: slot s%d has invalid type", p.name, i)
+        }
+    }
+
+    param_count := len(p.type.params)
+    if len(p.reg_types) < param_count {
+        verror(v, "proc %s: fewer register types (%d) than parameters (%d)", p.name, len(p.reg_types), param_count)
+        return
+    }
+    for t, i in p.type.params {
+        if p.reg_types[i] != t {
+            verror(v, "proc %s: parameter r%d type does not match signature", p.name, i)
+        }
+    }
+
+    pv := Proc_Verifier{
+        v         = v,
+        p         = p,
+        def_count = make([]int, len(p.reg_types), context.temp_allocator),
+        def_block = make([]int, len(p.reg_types), context.temp_allocator),
+        def_index = make([]int, len(p.reg_types), context.temp_allocator),
+        def_op    = make([]Op, len(p.reg_types), context.temp_allocator),
+    }
+
+    // Parameters are defined at entry of b0, before instruction 0.
+    for i in 0 ..< param_count {
+        pv.def_count[i] = 1
+        pv.def_block[i] = 0
+        pv.def_index[i] = -1
+    }
+
+    // Pass 1: block terminators, branch targets and register definitions.
+    term_ok := true
+    for block, bi in p.blocks {
+        if len(block.instrs) == 0 {
+            verror(v, "proc %s, b%d: empty block (missing terminator)", p.name, bi)
+            term_ok = false
+            continue
+        }
+        last := len(block.instrs) - 1
+        for instr, ii in block.instrs {
+            if ii < last && is_terminator(instr.op) {
+                verror(v, "proc %s, b%d[%d]: instruction after terminator", p.name, bi, ii)
+                term_ok = false
+            }
+            if ii == last && !is_terminator(instr.op) {
+                verror(v, "proc %s, b%d: block does not end with a terminator", p.name, bi)
+                term_ok = false
+            }
+            if instr.op == .Br {
+                if int(instr.then_block) >= len(p.blocks) {
+                    verror(v, "proc %s, b%d[%d]: branch target b%d out of range", p.name, bi, ii, instr.then_block)
+                    term_ok = false
+                }
+            } else if instr.op == .Br_If {
+                if int(instr.then_block) >= len(p.blocks) {
+                    verror(v, "proc %s, b%d[%d]: branch target b%d out of range", p.name, bi, ii, instr.then_block)
+                    term_ok = false
+                }
+                if int(instr.else_block) >= len(p.blocks) {
+                    verror(v, "proc %s, b%d[%d]: branch target b%d out of range", p.name, bi, ii, instr.else_block)
+                    term_ok = false
+                }
+            }
+
+            wants_dst := has_result(instr)
+            if wants_dst && instr.dst == NO_REG {
+                verror(v, "proc %s, b%d[%d]: %s requires a destination register", p.name, bi, ii, op_names[instr.op])
+            } else if !wants_dst && instr.dst != NO_REG {
+                verror(v, "proc %s, b%d[%d]: %s must not write a register", p.name, bi, ii, op_names[instr.op])
+            }
+            if instr.dst != NO_REG {
+                r := int(instr.dst)
+                if r >= len(p.reg_types) {
+                    verror(v, "proc %s, b%d[%d]: destination r%d out of range", p.name, bi, ii, r)
+                    continue
+                }
+                pv.def_count[r] += 1
+                if pv.def_count[r] == 1 {
+                    pv.def_block[r] = bi
+                    pv.def_index[r] = ii
+                    pv.def_op[r] = instr.op
+                } else {
+                    verror(v, "proc %s, b%d[%d]: register r%d is written more than once", p.name, bi, ii, r)
+                }
+                expected_reg := instr.op == .Cmp ? types.t_bool : instr.type
+                if p.reg_types[r] != expected_reg {
+                    verror(v, "proc %s, b%d[%d]: register r%d type does not match instruction", p.name, bi, ii, r)
+                }
+            }
+        }
+    }
+
+    for count, r in pv.def_count {
+        if count == 0 {
+            verror(v, "proc %s: register r%d is never written", p.name, r)
+        }
+    }
+
+    if term_ok {
+        compute_dominators(&pv)
+    }
+
+    // Pass 2: dominance of register uses and instruction operand types.
+    for block, bi in p.blocks {
+        for instr, ii in block.instrs {
+            verify_instr(&pv, bi, ii, instr, term_ok)
+        }
+    }
+}
+
+// Cooper-Harvey-Kennedy iterative dominator algorithm over reachable blocks.
+@(private = "file")
+compute_dominators :: proc(pv: ^Proc_Verifier) {
+    p := pv.p
+    n := len(p.blocks)
+
+    pv.rpo_index = make([]int, n, context.temp_allocator)
+    for i in 0 ..< n {
+        pv.rpo_index[i] = -1
+    }
+
+    // Iterative DFS for post-order from entry block 0.
+    Frame :: struct {
+        block: int,
+        state: u8,
+    }
+    visited := make([]bool, n, context.temp_allocator)
+    post    := make([dynamic]int, 0, n, context.temp_allocator)
+    stack   := make([dynamic]Frame, 0, n, context.temp_allocator)
+
+    visited[0] = true
+    append(&stack, Frame{0, 0})
+    for len(stack) > 0 {
+        top  := &stack[len(stack) - 1]
+        b    := top.block
+        last := p.blocks[b].instrs[len(p.blocks[b].instrs) - 1]
+        next := -1
+        #partial switch last.op {
+        case .Br:
+            if top.state == 0 {
+                top.state = 1
+                next = int(last.then_block)
+            }
+        case .Br_If:
+            if top.state == 0 {
+                top.state = 1
+                next = int(last.then_block)
+            } else if top.state == 1 {
+                top.state = 2
+                next = int(last.else_block)
+            }
+        }
+        if next >= 0 {
+            if !visited[next] {
+                visited[next] = true
+                append(&stack, Frame{next, 0})
+            }
+        } else {
+            append(&post, b)
+            pop(&stack)
+        }
+    }
+
+    rpo := make([]int, len(post), context.temp_allocator)
+    for i in 0 ..< len(post) {
+        b := post[len(post) - 1 - i]
+        rpo[i] = b
+        pv.rpo_index[b] = i
+    }
+
+    // Predecessors from reachable blocks only.
+    preds := make([][dynamic]int, n, context.temp_allocator)
+    for &list in preds {
+        list.allocator = context.temp_allocator
+    }
+    for b in rpo {
+        last := p.blocks[b].instrs[len(p.blocks[b].instrs) - 1]
+        #partial switch last.op {
+        case .Br:
+            append(&preds[last.then_block], b)
+        case .Br_If:
+            append(&preds[last.then_block], b)
+            if last.else_block != last.then_block {
+                append(&preds[last.else_block], b)
+            }
+        }
+    }
+
+    pv.idom = make([]int, n, context.temp_allocator)
+    for i in 0 ..< n {
+        pv.idom[i] = -1
+    }
+    pv.idom[0] = 0
+
+    changed := true
+    for changed {
+        changed = false
+        for b in rpo[1:] {
+            new_idom := -1
+            for pred in preds[b] {
+                if pv.idom[pred] == -1 {
+                    continue
+                }
+                if new_idom == -1 {
+                    new_idom = pred
+                } else {
+                    new_idom = dom_intersect(pv.rpo_index, pv.idom, pred, new_idom)
+                }
+            }
+            if pv.idom[b] != new_idom {
+                pv.idom[b] = new_idom
+                changed = true
+            }
+        }
+    }
+}
+
+@(private = "file")
+dom_intersect :: proc(rpo_index, idom: []int, b1, b2: int) -> int {
+    f1, f2 := b1, b2
+    for f1 != f2 {
+        for rpo_index[f1] > rpo_index[f2] {
+            f1 = idom[f1]
+        }
+        for rpo_index[f2] > rpo_index[f1] {
+            f2 = idom[f2]
+        }
+    }
+    return f1
+}
+
+// True when block a dominates block b. Every block dominates an unreachable block.
+@(private = "file")
+dominates :: proc(pv: ^Proc_Verifier, a, b: int) -> bool {
+    if pv.rpo_index[b] == -1 {
+        return true
+    }
+    if pv.rpo_index[a] == -1 {
+        return false
+    }
+    cur := b
+    for cur != a {
+        if cur == 0 {
+            return false
+        }
+        cur = pv.idom[cur]
+    }
+    return true
+}
+
+@(private = "file")
+verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: bool) {
+    v := pv.v
+    p := pv.p
+
+    // Validate references and register dominance for every operand.
+    refs_ok := true
+    for arg in instr.args {
+        if arg == nil {
+            verror(v, "proc %s, b%d[%d]: nil operand in %s", p.name, bi, ii, op_names[instr.op])
+            refs_ok = false
+            continue
+        }
+        switch a in arg {
+        case Reg:
+            r := int(a)
+            if r >= len(p.reg_types) {
+                verror(v, "proc %s, b%d[%d]: register r%d out of range", p.name, bi, ii, r)
+                refs_ok = false
+            } else if pv.def_count[r] == 0 {
+                refs_ok = false // already reported in pass 1
+            } else if pv.def_block[r] == bi {
+                if pv.def_index[r] >= ii {
+                    verror(v, "proc %s, b%d[%d]: register r%d used before it is written", p.name, bi, ii, r)
+                }
+            } else if check_dom && !dominates(pv, pv.def_block[r], bi) {
+                verror(v, "proc %s, b%d[%d]: register r%d defined in b%d does not dominate b%d", p.name, bi, ii, r, pv.def_block[r], bi)
+            }
+        case Slot:
+            if int(a) >= len(p.slots) {
+                verror(v, "proc %s, b%d[%d]: slot s%d out of range", p.name, bi, ii, a)
+                refs_ok = false
+            }
+        case Global:
+            if int(a) >= len(v.m.globals) {
+                verror(v, "proc %s, b%d[%d]: global g%d out of range", p.name, bi, ii, a)
+                refs_ok = false
+            }
+        case Proc_Ref:
+            if int(a) >= len(v.m.procs) {
+                verror(v, "proc %s, b%d[%d]: proc ref %d out of range", p.name, bi, ii, a)
+                refs_ok = false
+            }
+        case String_Ref:
+            if int(a) >= len(v.m.strings) {
+                verror(v, "proc %s, b%d[%d]: string str%d out of range", p.name, bi, ii, a)
+                refs_ok = false
+            }
+        case Const_Int, Const_Float, Zero:
+        }
+    }
+    if !refs_ok {
+        return
+    }
+
+    switch instr.op {
+    case .Add, .Sub, .Mul, .Div_S, .Div_U, .Div_F, .Rem_S, .Rem_U, .And, .Or, .Xor, .Shl, .Shr_S, .Shr_U:
+        if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        base       := int_base(instr.type)
+        valid_type := false
+        #partial switch instr.op {
+        case .Add, .Sub, .Mul:
+            valid_type = base.kind == .Int || base.kind == .Float
+        case .Div_F:
+            valid_type = base.kind == .Float
+        case .Div_S, .Rem_S, .Shr_S:
+            valid_type = base.kind == .Int && base.signed
+        case .Div_U, .Rem_U, .Shr_U:
+            valid_type = base.kind == .Int && !base.signed
+        case .And, .Or, .Xor, .Shl:
+            valid_type = base.kind == .Int
+        }
+        if !valid_type {
+            verror(v, "proc %s, b%d[%d]: %s does not accept type %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+        if !check_value(pv, instr.args[0], instr.type) || !check_value(pv, instr.args[1], instr.type) {
+            verror(v, "proc %s, b%d[%d]: %s operand type does not match %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+
+    case .Neg, .Not:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        base       := int_base(instr.type)
+        valid_type := instr.op == .Neg ? (base.kind == .Int || base.kind == .Float) : (base.kind == .Int || base.kind == .Bool)
+        if !valid_type {
+            verror(v, "proc %s, b%d[%d]: %s does not accept type %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+        if !check_value(pv, instr.args[0], instr.type) {
+            verror(v, "proc %s, b%d[%d]: %s operand type does not match %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+
+    case .Cmp:
+        if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        base       := int_base(instr.type)
+        valid_type := false
+        switch instr.cmp {
+        case .Eq, .Ne:
+            valid_type = base.kind == .Int || base.kind == .Float || base.kind == .Bool || base.kind == .Pointer || base.kind == .Proc
+        case .Lt_S, .Le_S, .Gt_S, .Ge_S:
+            valid_type = base.kind == .Int && base.signed
+        case .Lt_U, .Le_U, .Gt_U, .Ge_U:
+            valid_type = base.kind == .Int && !base.signed
+        case .Lt_F, .Le_F, .Gt_F, .Ge_F:
+            valid_type = base.kind == .Float
+        }
+        if !valid_type {
+            verror(v, "proc %s, b%d[%d]: cmp %s does not accept type %s", p.name, bi, ii, cmp_names[instr.cmp], type_str(instr.type))
+        }
+        if !check_value(pv, instr.args[0], instr.type) || !check_value(pv, instr.args[1], instr.type) {
+            verror(v, "proc %s, b%d[%d]: cmp operand type does not match %s", p.name, bi, ii, type_str(instr.type))
+        }
+
+    case .Trunc, .Zext, .Sext, .F_Trunc, .F_Ext, .S_To_F, .U_To_F, .F_To_S, .F_To_U, .Ptr_To_Int, .Int_To_Ptr, .Ptr_Cast:
+        verify_conv(pv, bi, ii, instr)
+
+    case .Load:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        pointee, is_addr := address_pointee(pv, instr.args[0])
+        if !is_addr {
+            verror(v, "proc %s, b%d[%d]: load operand is not an address", p.name, bi, ii)
+        } else if pointee != instr.type {
+            verror(v, "proc %s, b%d[%d]: load type %s does not match address type %s", p.name, bi, ii, type_str(instr.type), type_str(pointee))
+        }
+
+    case .Store:
+        if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        pointee, is_addr := address_pointee(pv, instr.args[0])
+        if !is_addr {
+            verror(v, "proc %s, b%d[%d]: store target is not an address", p.name, bi, ii)
+        } else if pointee != instr.type {
+            verror(v, "proc %s, b%d[%d]: store type %s does not match address type %s", p.name, bi, ii, type_str(instr.type), type_str(pointee))
+        }
+        if !check_value(pv, instr.args[1], instr.type) {
+            verror(v, "proc %s, b%d[%d]: store value type does not match %s", p.name, bi, ii, type_str(instr.type))
+        }
+
+    case .Field_Addr:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        base, is_addr := address_pointee(pv, instr.args[0])
+        if !is_addr {
+            verror(v, "proc %s, b%d[%d]: field_addr base is not an address", p.name, bi, ii)
+            return
+        }
+        verify_field_type(pv, bi, ii, "field_addr", base, instr.index, instr.type)
+
+    case .Index_Addr:
+        if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        base, is_addr := address_pointee(pv, instr.args[0])
+        if !is_addr {
+            verror(v, "proc %s, b%d[%d]: index_addr base is not an address", p.name, bi, ii)
+        } else if base != instr.type && !(base.kind == .Array && base.elem == instr.type) {
+            verror(v, "proc %s, b%d[%d]: index_addr type %s does not match base %s", p.name, bi, ii, type_str(instr.type), type_str(base))
+        }
+        if !check_value(pv, instr.args[1], types.t_s64) {
+            verror(v, "proc %s, b%d[%d]: index_addr index must be 64-bit integer", p.name, bi, ii)
+        }
+
+    case .Extract:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        base, has_type := direct_value_type(pv, instr.args[0])
+        if !has_type {
+            verror(v, "proc %s, b%d[%d]: extract operand has no aggregate type", p.name, bi, ii)
+            return
+        }
+        #partial switch base.kind {
+        case .Tuple:
+            if instr.index < 0 || instr.index >= len(base.results) {
+                verror(v, "proc %s, b%d[%d]: extract index %d out of range", p.name, bi, ii, instr.index)
+            } else if base.results[instr.index] != instr.type {
+                verror(v, "proc %s, b%d[%d]: extract type %s does not match tuple element %s", p.name, bi, ii, type_str(instr.type), type_str(base.results[instr.index]))
+            }
+        case .String, .Slice:
+            verify_field_type(pv, bi, ii, "extract", base, instr.index, instr.type)
+        case:
+            verror(v, "proc %s, b%d[%d]: cannot extract from %s", p.name, bi, ii, type_str(base))
+        }
+
+    case .Call:
+        if len(instr.args) < 1 {
+            verror(v, "proc %s, b%d[%d]: call missing callee", p.name, bi, ii)
+            return
+        }
+        pt, has_type := direct_value_type(pv, instr.args[0])
+        if !has_type || pt.kind != .Proc {
+            verror(v, "proc %s, b%d[%d]: call callee is not a procedure", p.name, bi, ii)
+            return
+        }
+        call_args := instr.args[1:]
+        if len(call_args) != len(pt.params) {
+            verror(v, "proc %s, b%d[%d]: call has %d arguments, expected %d", p.name, bi, ii, len(call_args), len(pt.params))
+        } else {
+            for arg, ai in call_args {
+                if !check_value(pv, arg, pt.params[ai]) {
+                    verror(v, "proc %s, b%d[%d]: call argument %d does not match %s", p.name, bi, ii, ai, type_str(pt.params[ai]))
+                }
+            }
+        }
+        switch len(pt.results) {
+        case 0:
+            if instr.type != nil && instr.type != types.t_void {
+                verror(v, "proc %s, b%d[%d]: void call has result type %s", p.name, bi, ii, type_str(instr.type))
+            }
+        case 1:
+            if instr.type != pt.results[0] {
+                verror(v, "proc %s, b%d[%d]: call result type does not match %s", p.name, bi, ii, type_str(pt.results[0]))
+            }
+        case:
+            if instr.type == nil || instr.type.kind != .Tuple || len(instr.type.results) != len(pt.results) {
+                verror(v, "proc %s, b%d[%d]: multi-result call must have matching tuple type", p.name, bi, ii)
+            } else {
+                for rt, ri in pt.results {
+                    if instr.type.results[ri] != rt {
+                        verror(v, "proc %s, b%d[%d]: call result %d does not match %s", p.name, bi, ii, ri, type_str(rt))
+                    }
+                }
+            }
+        }
+
+    case .Print:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        if !check_value(pv, instr.args[0], instr.type) {
+            verror(v, "proc %s, b%d[%d]: print operand does not match %s", p.name, bi, ii, type_str(instr.type))
+        }
+
+    case .Br:
+        expect_args(pv, bi, ii, instr, 0)
+
+    case .Br_If:
+        if !expect_args(pv, bi, ii, instr, 1) {
+            return
+        }
+        if !check_value(pv, instr.args[0], types.t_bool) {
+            verror(v, "proc %s, b%d[%d]: br_if condition must be bool", p.name, bi, ii)
+        }
+
+    case .Ret:
+        if len(instr.args) != len(p.type.results) {
+            verror(v, "proc %s, b%d[%d]: ret has %d values, expected %d", p.name, bi, ii, len(instr.args), len(p.type.results))
+            return
+        }
+        for arg, ri in instr.args {
+            if !check_value(pv, arg, p.type.results[ri]) {
+                verror(v, "proc %s, b%d[%d]: ret value %d does not match %s", p.name, bi, ii, ri, type_str(p.type.results[ri]))
+            }
+        }
+
+    case .Unreachable:
+        expect_args(pv, bi, ii, instr, 0)
+    }
+}
+
+@(private = "file")
+verify_conv :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) {
+    v := pv.v
+    p := pv.p
+    if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+        return
+    }
+    to  := int_base(instr.type)
+    arg := instr.args[0]
+
+    #partial switch instr.op {
+    case .Ptr_To_Int:
+        if to.kind != .Int {
+            verror(v, "proc %s, b%d[%d]: ptr_to_int target %s is not an integer", p.name, bi, ii, type_str(instr.type))
+        }
+        if !is_pointer_or_null(pv, arg) {
+            verror(v, "proc %s, b%d[%d]: ptr_to_int operand is not a pointer", p.name, bi, ii)
+        }
+        return
+    case .Ptr_Cast:
+        if to.kind != .Pointer {
+            verror(v, "proc %s, b%d[%d]: ptr_cast target %s is not a pointer", p.name, bi, ii, type_str(instr.type))
+        }
+        if !is_pointer_or_null(pv, arg) {
+            verror(v, "proc %s, b%d[%d]: ptr_cast operand is not a pointer", p.name, bi, ii)
+        }
+        return
+    case .Int_To_Ptr:
+        if to.kind != .Pointer {
+            verror(v, "proc %s, b%d[%d]: int_to_ptr target %s is not a pointer", p.name, bi, ii, type_str(instr.type))
+        }
+        if from, ok := direct_value_type(pv, arg); ok {
+            if int_base(from).kind != .Int {
+                verror(v, "proc %s, b%d[%d]: int_to_ptr operand %s is not an integer", p.name, bi, ii, type_str(from))
+            }
+        } else if _, is_int := arg.(Const_Int); !is_int {
+            verror(v, "proc %s, b%d[%d]: int_to_ptr operand is not an integer", p.name, bi, ii)
+        }
+        return
+    }
+
+    from, has_type := direct_value_type(pv, arg)
+    #partial switch instr.op {
+    case .Trunc:
+        if to.kind != .Int {
+            verror(v, "proc %s, b%d[%d]: trunc target %s is not an integer", p.name, bi, ii, type_str(instr.type))
+        }
+        if has_type {
+            fb := int_base(from)
+            if fb.kind != .Int || to.size >= fb.size {
+                verror(v, "proc %s, b%d[%d]: invalid trunc from %s to %s", p.name, bi, ii, type_str(from), type_str(instr.type))
+            }
+        } else if _, is_int := arg.(Const_Int); !is_int {
+            verror(v, "proc %s, b%d[%d]: trunc operand is not an integer", p.name, bi, ii)
+        }
+    case .Zext, .Sext:
+        if to.kind != .Int {
+            verror(v, "proc %s, b%d[%d]: %s target %s is not an integer", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+        if has_type {
+            fb := int_base(from)
+            if fb.kind != .Int || to.size <= fb.size {
+                verror(v, "proc %s, b%d[%d]: invalid %s from %s to %s", p.name, bi, ii, op_names[instr.op], type_str(from), type_str(instr.type))
+            }
+        } else if _, is_int := arg.(Const_Int); !is_int {
+            verror(v, "proc %s, b%d[%d]: %s operand is not an integer", p.name, bi, ii, op_names[instr.op])
+        }
+    case .F_Trunc:
+        if to.kind != .Float {
+            verror(v, "proc %s, b%d[%d]: f_trunc target %s is not a float", p.name, bi, ii, type_str(instr.type))
+        }
+        if has_type {
+            if from.kind != .Float || to.size >= from.size {
+                verror(v, "proc %s, b%d[%d]: invalid f_trunc from %s to %s", p.name, bi, ii, type_str(from), type_str(instr.type))
+            }
+        } else if _, is_float := arg.(Const_Float); !is_float {
+            verror(v, "proc %s, b%d[%d]: f_trunc operand is not a float", p.name, bi, ii)
+        }
+    case .F_Ext:
+        if to.kind != .Float {
+            verror(v, "proc %s, b%d[%d]: f_ext target %s is not a float", p.name, bi, ii, type_str(instr.type))
+        }
+        if has_type {
+            if from.kind != .Float || to.size <= from.size {
+                verror(v, "proc %s, b%d[%d]: invalid f_ext from %s to %s", p.name, bi, ii, type_str(from), type_str(instr.type))
+            }
+        } else if _, is_float := arg.(Const_Float); !is_float {
+            verror(v, "proc %s, b%d[%d]: f_ext operand is not a float", p.name, bi, ii)
+        }
+    case .S_To_F, .U_To_F:
+        if to.kind != .Float {
+            verror(v, "proc %s, b%d[%d]: %s target %s is not a float", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+        if has_type {
+            if int_base(from).kind != .Int {
+                verror(v, "proc %s, b%d[%d]: %s operand %s is not an integer", p.name, bi, ii, op_names[instr.op], type_str(from))
+            }
+        } else if _, is_int := arg.(Const_Int); !is_int {
+            verror(v, "proc %s, b%d[%d]: %s operand is not an integer", p.name, bi, ii, op_names[instr.op])
+        }
+    case .F_To_S, .F_To_U:
+        if to.kind != .Int {
+            verror(v, "proc %s, b%d[%d]: %s target %s is not an integer", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+        if has_type {
+            if from.kind != .Float {
+                verror(v, "proc %s, b%d[%d]: %s operand %s is not a float", p.name, bi, ii, op_names[instr.op], type_str(from))
+            }
+        } else if _, is_float := arg.(Const_Float); !is_float {
+            verror(v, "proc %s, b%d[%d]: %s operand is not a float", p.name, bi, ii, op_names[instr.op])
+        }
+    }
+}
+
+@(private = "file")
+verify_field_type :: proc(pv: ^Proc_Verifier, bi, ii: int, op_name: string, base: ^types.Type, index: int, field_type: ^types.Type) {
+    v := pv.v
+    p := pv.p
+    #partial switch base.kind {
+    case .Struct:
+        if index < 0 || index >= len(base.fields) {
+            verror(v, "proc %s, b%d[%d]: %s index %d out of range for %s", p.name, bi, ii, op_name, index, type_str(base))
+        } else if base.fields[index].type != field_type {
+            verror(v, "proc %s, b%d[%d]: %s type %s does not match field %s", p.name, bi, ii, op_name, type_str(field_type), type_str(base.fields[index].type))
+        }
+    case .String:
+        switch index {
+        case 0:
+            if field_type.kind != .Pointer || field_type.elem != types.t_u8 {
+                verror(v, "proc %s, b%d[%d]: %s string.data must have type *u8", p.name, bi, ii, op_name)
+            }
+        case 1:
+            if field_type != types.t_s64 {
+                verror(v, "proc %s, b%d[%d]: %s string.count must have type s64", p.name, bi, ii, op_name)
+            }
+        case:
+            verror(v, "proc %s, b%d[%d]: %s string index %d out of range", p.name, bi, ii, op_name, index)
+        }
+    case .Slice:
+        switch index {
+        case 0:
+            if field_type.kind != .Pointer || field_type.elem != base.elem {
+                verror(v, "proc %s, b%d[%d]: %s slice.data does not match element pointer", p.name, bi, ii, op_name)
+            }
+        case 1:
+            if field_type != types.t_s64 {
+                verror(v, "proc %s, b%d[%d]: %s slice.count must have type s64", p.name, bi, ii, op_name)
+            }
+        case:
+            verror(v, "proc %s, b%d[%d]: %s slice index %d out of range", p.name, bi, ii, op_name, index)
+        }
+    case:
+        verror(v, "proc %s, b%d[%d]: %s base %s has no fields", p.name, bi, ii, op_name, type_str(base))
+    }
+}
+
+@(private = "file")
+expect_args :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, n: int) -> bool {
+    if len(instr.args) != n {
+        verror(pv.v, "proc %s, b%d[%d]: %s expects %d operand(s), got %d", pv.p.name, bi, ii, op_names[instr.op], n, len(instr.args))
+        return false
+    }
+    return true
+}
+
+@(private = "file")
+expect_type :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) -> bool {
+    if instr.type == nil || instr.type.kind == .Void || instr.type.kind == .Invalid {
+        verror(pv.v, "proc %s, b%d[%d]: %s has invalid type", pv.p.name, bi, ii, op_names[instr.op])
+        return false
+    }
+    return true
+}
+
+@(private = "file")
+int_base :: proc(t: ^types.Type) -> ^types.Type {
+    return t.kind == .Enum ? t.elem : t
+}
+
+@(private = "file")
+is_addr_reg :: proc(pv: ^Proc_Verifier, r: Reg) -> bool {
+    op := pv.def_op[r]
+    return op == .Field_Addr || op == .Index_Addr
+}
+
+// Pointed-to type when val is an address (Slot, Global, Field_Addr/Index_Addr reg, or pointer reg).
+@(private = "file")
+address_pointee :: proc(pv: ^Proc_Verifier, val: Value) -> (^types.Type, bool) {
+    #partial switch x in val {
+    case Slot:
+        return pv.p.slots[x].type, true
+    case Global:
+        return pv.v.m.globals[x].type, true
+    case Reg:
+        t := pv.p.reg_types[x]
+        if is_addr_reg(pv, x) {
+            return t, true
+        }
+        if t != nil && t.kind == .Pointer {
+            return t.elem, true
+        }
+    }
+    return nil, false
+}
+
+// Concrete value type for non-address registers, Proc_Ref and String_Ref.
+@(private = "file")
+direct_value_type :: proc(pv: ^Proc_Verifier, val: Value) -> (^types.Type, bool) {
+    #partial switch x in val {
+    case Reg:
+        if is_addr_reg(pv, x) {
+            return nil, false
+        }
+        t := pv.p.reg_types[x]
+        return t, t != nil
+    case Proc_Ref:
+        t := pv.v.m.procs[x].type
+        return t, t != nil
+    case String_Ref:
+        return types.t_string, true
+    }
+    return nil, false
+}
+
+@(private = "file")
+is_pointer_or_null :: proc(pv: ^Proc_Verifier, val: Value) -> bool {
+    if _, ok := address_pointee(pv, val); ok {
+        return true
+    }
+    if c, ok := val.(Const_Int); ok && c.value == 0 {
+        return true
+    }
+    return false
+}
+
+// True when val is a valid operand of the expected type.
+@(private = "file")
+check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bool {
+    switch x in val {
+    case Const_Int:
+        #partial switch expected.kind {
+        case .Int, .Enum:
+            return true
+        case .Bool:
+            return x.value == 0 || x.value == 1
+        case .Pointer, .Proc:
+            return x.value == 0
+        }
+        return false
+    case Const_Float:
+        return expected.kind == .Float
+    case Zero:
+        return expected.kind != .Void && expected.kind != .Invalid && expected.kind != .Tuple
+    case Slot:
+        return pointer_matches(pv.p.slots[x].type, expected)
+    case Global:
+        return pointer_matches(pv.v.m.globals[x].type, expected)
+    case Proc_Ref:
+        return pv.v.m.procs[x].type == expected
+    case String_Ref:
+        return expected == types.t_string
+    case Reg:
+        t := pv.p.reg_types[x]
+        if is_addr_reg(pv, x) {
+            return pointer_matches(t, expected)
+        }
+        return types_compatible(t, expected)
+    }
+    return false
+}
+
+// True when an address of pointee can be used as a value of expected pointer type.
+@(private = "file")
+pointer_matches :: proc(pointee, expected: ^types.Type) -> bool {
+    if expected.kind != .Pointer {
+        return false
+    }
+    if pointee == expected.elem {
+        return true
+    }
+    // Array address decays to element pointer (a.data).
+    return pointee.kind == .Array && pointee.elem == expected.elem
+}
+
+@(private = "file")
+types_compatible :: proc(actual, expected: ^types.Type) -> bool {
+    if actual == expected {
+        return true
+    }
+    if actual == nil || expected == nil {
+        return false
+    }
+    // Same-width integers and enums share one representation without a conversion op.
+    a := int_base(actual)
+    b := int_base(expected)
+    if a.kind == .Int && b.kind == .Int && a.size == b.size {
+        return true
+    }
+    // Pointer to array decays to element pointer (p.*.data).
+    if actual.kind == .Pointer && expected.kind == .Pointer && actual.elem.kind == .Array && actual.elem.elem == expected.elem {
+        return true
+    }
+    return false
+}
+
+@(private = "file")
+type_str :: proc(t: ^types.Type) -> string {
+    if t == nil {
+        return "<nil>"
+    }
+    return types.to_string(t, context.temp_allocator)
+}

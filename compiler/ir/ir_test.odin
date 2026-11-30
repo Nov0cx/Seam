@@ -1,5 +1,6 @@
 package ir
 
+import "core:strings"
 import "core:testing"
 
 import "seam:compiler/types"
@@ -69,6 +70,227 @@ b3:
     r8 = load s64 s1
     ret r8
 `
+    if err, ok := verify(&m); !ok {
+        testing.fail_now(t, err)
+    }
     testing.expect_value(t, to_string(&m), expected)
     testing.expect_value(t, p.reg_types[lt], types.t_bool)
+}
+
+@(private = "file")
+expect_verify_error :: proc(t: ^testing.T, m: ^Module, substr: string, loc := #caller_location) {
+    err, ok := verify(m)
+    if ok {
+        testing.fail_now(t, "expected IR verification to fail, but it succeeded", loc)
+    }
+    if !strings.contains(err, substr) {
+        testing.expectf(t, false, "expected error containing %q, got:\n%s", substr, err, loc = loc)
+    }
+}
+
+@(test)
+verify_terminators :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    void_fn := types.proc_type(&table, nil, nil)
+
+    // Missing terminator.
+    {
+        m: Module
+        p, _ := make_proc(&m, "no_term", void_fn)
+        s    := add_slot(p, types.t_s64, "x")
+        emit(p, 0, {op = .Store, type = types.t_s64, args = {s, Const_Int{1}}})
+        expect_verify_error(t, &m, "does not end with a terminator")
+    }
+
+    // Empty block.
+    {
+        m: Module
+        make_proc(&m, "empty", void_fn)
+        expect_verify_error(t, &m, "empty block")
+    }
+
+    // Instruction after a terminator.
+    {
+        m: Module
+        p, _ := make_proc(&m, "after_term", void_fn)
+        emit(p, 0, {op = .Ret})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "instruction after terminator")
+    }
+
+    // Branch target out of range.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_target", void_fn)
+        emit(p, 0, {op = .Br, then_block = 5})
+        expect_verify_error(t, &m, "out of range")
+    }
+}
+
+@(test)
+verify_registers_and_dominance :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    s64 := types.t_s64
+
+    // Register written twice.
+    {
+        m: Module
+        p, _ := make_proc(&m, "dup_reg", types.proc_type(&table, {s64}, {s64}))
+        r    := emit(p, 0, {op = .Add, type = s64, args = {param(0), Const_Int{1}}})
+        append(&p.blocks[0].instrs, Instr{op = .Add, dst = r, type = s64, args = {param(0), Const_Int{2}}})
+        emit(p, 0, {op = .Ret, args = {r}})
+        expect_verify_error(t, &m, "written more than once")
+    }
+
+    // Register used before written in the same block.
+    {
+        m: Module
+        p, _ := make_proc(&m, "use_before_def", types.proc_type(&table, {s64}, {s64}))
+        r1   := Reg(1)
+        append(&p.reg_types, s64)
+        append(&p.reg_types, s64)
+        append(&p.blocks[0].instrs, Instr{op = .Add, dst = Reg(2), type = s64, args = {r1, Const_Int{1}}})
+        append(&p.blocks[0].instrs, Instr{op = .Add, dst = r1, type = s64, args = {param(0), Const_Int{2}}})
+        emit(p, 0, {op = .Ret, args = {Reg(2)}})
+        expect_verify_error(t, &m, "used before it is written")
+    }
+
+    // Register defined in one branch and used in merge block (not dominated).
+    {
+        m: Module
+        p, _ := make_proc(&m, "no_dom_merge", types.proc_type(&table, {types.t_bool, s64}, {s64}))
+        then_b, else_b, done := add_block(p), add_block(p), add_block(p)
+        emit(p, 0, {op = .Br_If, args = {param(0)}, then_block = then_b, else_block = else_b})
+        r := emit(p, then_b, {op = .Add, type = s64, args = {param(1), Const_Int{1}}})
+        emit(p, then_b, {op = .Br, then_block = done})
+        emit(p, else_b, {op = .Br, then_block = done})
+        emit(p, done, {op = .Ret, args = {r}})
+        expect_verify_error(t, &m, "does not dominate")
+    }
+
+    // Register defined in loop body and used in loop header (not dominated).
+    {
+        m: Module
+        p, _ := make_proc(&m, "no_dom_loop", types.proc_type(&table, {types.t_bool, s64}, {s64}))
+        header, body, exit := add_block(p), add_block(p), add_block(p)
+        emit(p, 0, {op = .Br, then_block = header})
+        body_r := Reg(len(p.reg_types))
+        append(&p.reg_types, s64)
+        use_r := emit(p, header, {op = .Add, type = s64, args = {body_r, Const_Int{1}}})
+        emit(p, header, {op = .Br_If, args = {param(0)}, then_block = body, else_block = exit})
+        append(&p.blocks[body].instrs, Instr{op = .Add, dst = body_r, type = s64, args = {param(1), Const_Int{2}}})
+        emit(p, body, {op = .Br, then_block = header})
+        emit(p, exit, {op = .Ret, args = {use_r}})
+        expect_verify_error(t, &m, "does not dominate")
+    }
+
+    // Unreachable block jumping to reachable merge block must not break dominance.
+    {
+        m: Module
+        p, _ := make_proc(&m, "unreachable_pred", types.proc_type(&table, {s64}, {s64}))
+        live, dead, merge := add_block(p), add_block(p), add_block(p)
+        emit(p, 0, {op = .Br, then_block = live})
+        r := emit(p, live, {op = .Add, type = s64, args = {param(0), Const_Int{1}}})
+        emit(p, live, {op = .Br, then_block = merge})
+        emit(p, dead, {op = .Br, then_block = merge})
+        emit(p, merge, {op = .Ret, args = {r}})
+        if err, ok := verify(&m); !ok {
+            testing.fail_now(t, err)
+        }
+    }
+}
+
+@(test)
+verify_types :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    s32, s64, u32 := types.t_s32, types.t_s64, types.t_u32
+
+    // Store type disagrees with slot type.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_store_slot", types.proc_type(&table, {s32}, nil))
+        s    := add_slot(p, s64, "x")
+        emit(p, 0, {op = .Store, type = s32, args = {s, param(0)}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "store type s32 does not match address type s64")
+    }
+
+    // Load type disagrees with slot type.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_load_slot", types.proc_type(&table, nil, {s32}))
+        s    := add_slot(p, s64, "x")
+        r    := emit(p, 0, {op = .Load, type = s32, args = {s}})
+        emit(p, 0, {op = .Ret, args = {r}})
+        expect_verify_error(t, &m, "load type s32 does not match address type s64")
+    }
+
+    // Store value type disagrees with store instruction type.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_store_val", types.proc_type(&table, {s32}, nil))
+        s    := add_slot(p, s64, "x")
+        emit(p, 0, {op = .Store, type = s64, args = {s, param(0)}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "store value type does not match s64")
+    }
+
+    // Operand type disagrees with arithmetic instruction type.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_add", types.proc_type(&table, {s32, s64}, {s64}))
+        r    := emit(p, 0, {op = .Add, type = s64, args = {param(0), param(1)}})
+        emit(p, 0, {op = .Ret, args = {r}})
+        expect_verify_error(t, &m, "add operand type does not match s64")
+    }
+
+    // Signed op on unsigned type.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_div_s", types.proc_type(&table, {u32, u32}, {u32}))
+        r    := emit(p, 0, {op = .Div_S, type = u32, args = {param(0), param(1)}})
+        emit(p, 0, {op = .Ret, args = {r}})
+        expect_verify_error(t, &m, "div_s does not accept type u32")
+    }
+
+    // Non-bool condition in br_if.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_br_if", types.proc_type(&table, {s32}, nil))
+        b1   := add_block(p)
+        emit(p, 0, {op = .Br_If, args = {param(0)}, then_block = b1, else_block = b1})
+        emit(p, b1, {op = .Ret})
+        expect_verify_error(t, &m, "br_if condition must be bool")
+    }
+
+    // Call argument type mismatch.
+    {
+        m: Module
+        _, callee := make_proc(&m, "callee", types.proc_type(&table, {s64}, nil))
+        emit(m.procs[callee], 0, {op = .Ret})
+        p, _ := make_proc(&m, "caller", types.proc_type(&table, {s32}, nil))
+        emit(p, 0, {op = .Call, args = {callee, param(0)}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "call argument 0 does not match s64")
+    }
+
+    // Return value type mismatch.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_ret", types.proc_type(&table, {s32}, {s64}))
+        emit(p, 0, {op = .Ret, args = {param(0)}})
+        expect_verify_error(t, &m, "ret value 0 does not match s64")
+    }
 }

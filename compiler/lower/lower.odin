@@ -88,6 +88,11 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     for info, i in checked.procs {
         lower_proc(&l, m.procs[i], info)
     }
+    when ODIN_DEBUG {
+        if err, ok := ir.verify(m, context.temp_allocator); !ok {
+            panic(err)
+        }
+    }
     return m
 }
 
