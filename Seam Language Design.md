@@ -88,7 +88,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 
 - A module holds procedures, globals and string constants.
 - A procedure holds stack slots and basic blocks. Each local variable and parameter has a stack slot. Code reads and writes it with `load` and `store`.
-- An instruction writes at most one typed virtual register. Each register is written by one instruction only. There are no phi nodes: a value that crosses a block goes through a stack slot.
+- An instruction writes at most one typed virtual register. Each register is written by one instruction only. There are no phi nodes: a register can be used in the blocks that its block dominates, and a value that comes from more than one path goes through a stack slot.
 - The last instruction of a block is a terminator: `br`, `br_if`, `ret` or `unreachable`.
 - Each instruction has a source location for line info.
 - Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
