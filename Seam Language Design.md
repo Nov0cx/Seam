@@ -108,6 +108,21 @@ main :: () {
 | `#run expr` | Execute at compile time |
 | `#scope_file` | Following declarations are file-private |
 
+**Operator precedence.** The levels follow Odin. Binary operators are left-associative.
+
+| Level | Operators |
+| --- | --- |
+| 1 (highest) | Postfix: call `f(x)`, index `a[i]`, member `a.b`, dereference `p.*`, literal `T.{}` / `T.[]` |
+| 2 | Unary: `-` `!` `~` (bitwise not), `*` (address of, pointer type), `xx`, `cast(T)` |
+| 3 | `*` `/` `%` `&` `<<` `>>` |
+| 4 | `+` `-` `\|` `^` (bitwise xor) |
+| 5 | `==` `!=` `<` `<=` `>` `>=` |
+| 6 | `&&` |
+| 7 | `\|\|` |
+| 8 (lowest) | `..` (range) |
+
+`ifx` and `#if ... then ... else` take everything to their right, so they have the lowest precedence.
+
 **Files**
 
 | Extension | Contains |
@@ -750,6 +765,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Topic | Decision |
 | --- | --- |
 | Name | Seam (working name); `.sm` / `.smi` |
+| Operator precedence | Odin levels; table in "Syntax and module system" |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
