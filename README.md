@@ -1,6 +1,36 @@
 # Seam
 A system programming language inspired by Jai and Odin.
 
+## Build
+
+The compiler is written in Odin. Run the commands from the repository root.
+
+```
+odin build compiler -collection:seam=. -out:build/seam.exe -debug
+```
+
+On Linux, use `-out:build/seam`. For an optimized build, use `-o:speed` instead of `-debug`.
+
+## Run
+
+```
+build/seam.exe tokens <file>        print the tokens of a file
+build/seam.exe parse <file>         print the syntax tree of a file
+build/seam.exe check <file|dir>     parse files and report errors
+```
+
+The compiler has a lexer and a parser now. It does not compile programs yet.
+
+## Test
+
+```
+odin test compiler/lexer -collection:seam=.
+odin test compiler/parser -collection:seam=.
+build/seam.exe check seam-sketch
+```
+
+The Thor tasks in `.thor/tasks.lua` run the same commands.
+
 ## License
 
 - Compiler (the Odin source of the `seam` compiler and its tools): Apache License 2.0, see `LICENSE`.
