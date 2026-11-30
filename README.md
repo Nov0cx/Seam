@@ -28,6 +28,7 @@ The compiler has a lexer, a parser and a type checker for a core subset now. It 
 odin test compiler/lexer -collection:seam=.
 odin test compiler/parser -collection:seam=.
 odin test compiler/check -collection:seam=.
+odin test compiler/ir -collection:seam=.
 build/seam.exe check seam-sketch
 ```
 

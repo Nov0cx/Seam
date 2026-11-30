@@ -1,0 +1,223 @@
+// Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes.
+// The interpreter and the LLVM backend read this form.
+package ir
+
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+// A virtual register. Each register is written by one instruction only.
+// The first registers of a procedure are its parameters.
+Reg        :: distinct u32
+Slot       :: distinct u32 // the address of a stack slot
+Global     :: distinct u32 // the address of a global
+Proc_Ref   :: distinct u32 // a procedure of the module
+String_Ref :: distinct u32 // a string constant of the module
+
+Const_Int :: struct {
+    value: i128,
+}
+
+Const_Float :: struct {
+    value: f64,
+}
+
+// A null pointer is Const_Int 0 with a pointer type.
+Value :: union {
+    Reg,
+    Const_Int,
+    Const_Float,
+    Slot,
+    Global,
+    Proc_Ref,
+    String_Ref,
+}
+
+Block_Id :: distinct u32
+
+NO_REG :: Reg(max(u32))
+
+Op :: enum u8 {
+    // Arithmetic. Add, Sub, Mul and Neg work on ints and floats.
+    Add,
+    Sub,
+    Mul,
+    Div_S,
+    Div_U,
+    Div_F,
+    Rem_S,
+    Rem_U,
+    Neg,
+    And,
+    Or,
+    Xor,
+    Not, // bitwise not; on bool: logical not
+    Shl,
+    Shr_S,
+    Shr_U,
+    Cmp, // result bool; the compare kind is in cmp
+
+    // Conversions to the instruction type.
+    Trunc,
+    Zext,
+    Sext,
+    F_Trunc,
+    F_Ext,
+    S_To_F,
+    U_To_F,
+    F_To_S,
+    F_To_U,
+    Ptr_To_Int,
+    Int_To_Ptr,
+    Ptr_Cast,
+
+    // Memory. Aggregates load and store as one value.
+    Load,       // args[0] address
+    Store,      // args[0] address, args[1] value; type is the stored type
+    Field_Addr, // args[0] address of a struct, field index in index; type is the field type
+    Index_Addr, // args[0] address of the first element, args[1] index; type is the element type
+    Extract,    // args[0] tuple, index in index
+
+    // Calls. args[0] is the callee; the result is a tuple for more than one result.
+    Call,
+
+    // Terminators.
+    Br,    // to then_block
+    Br_If, // args[0] cond, then_block, else_block
+    Ret,   // args are the results
+    Unreachable,
+}
+
+Cmp_Kind :: enum u8 {
+    Eq,
+    Ne,
+    Lt_S,
+    Le_S,
+    Gt_S,
+    Ge_S,
+    Lt_U,
+    Le_U,
+    Gt_U,
+    Ge_U,
+    Lt_F,
+    Le_F,
+    Gt_F,
+    Ge_F,
+}
+
+Instr :: struct {
+    op:         Op,
+    cmp:        Cmp_Kind,
+    dst:        Reg,         // NO_REG when the instruction writes no register
+    type:       ^types.Type, // the result type; for Store and Cmp the operand type
+    args:       []Value,
+    index:      int, // Field_Addr, Extract
+    then_block: Block_Id,
+    else_block: Block_Id,
+    span:       source.Span,
+}
+
+Block :: struct {
+    instrs: [dynamic]Instr, // the last one is a terminator
+}
+
+Slot_Info :: struct {
+    type: ^types.Type,
+    name: string, // for reading the IR and for debug info
+}
+
+Proc :: struct {
+    name:      string,
+    type:      ^types.Type, // a Proc type
+    slots:     [dynamic]Slot_Info,
+    blocks:    [dynamic]Block,
+    reg_types: [dynamic]^types.Type, // indexed by Reg
+    span:      source.Span,
+}
+
+Global_Info :: struct {
+    name:  string,
+    type:  ^types.Type,
+    value: Value, // nil: zero
+}
+
+Module :: struct {
+    file:    ^source.Source_File,
+    procs:   [dynamic]^Proc,
+    globals: [dynamic]Global_Info,
+    strings: [dynamic]string,
+}
+
+// A procedure with one register for each parameter and one empty entry block.
+make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := context.allocator) -> (^Proc, Proc_Ref) {
+    p := new(Proc, allocator)
+    p.name = name
+    p.type = type
+    p.slots = make([dynamic]Slot_Info, allocator)
+    p.blocks = make([dynamic]Block, allocator)
+    p.reg_types = make([dynamic]^types.Type, allocator)
+    for t in type.params {
+        append(&p.reg_types, t)
+    }
+    add_block(p)
+    append(&m.procs, p)
+    return p, Proc_Ref(len(m.procs) - 1)
+}
+
+add_block :: proc(p: ^Proc) -> Block_Id {
+    append(&p.blocks, Block{instrs = make([dynamic]Instr, p.blocks.allocator)})
+    return Block_Id(len(p.blocks) - 1)
+}
+
+add_slot :: proc(p: ^Proc, type: ^types.Type, name: string) -> Slot {
+    append(&p.slots, Slot_Info{type, name})
+    return Slot(len(p.slots) - 1)
+}
+
+param :: proc(i: int) -> Reg {
+    return Reg(i)
+}
+
+add_string :: proc(m: ^Module, s: string) -> String_Ref {
+    append(&m.strings, s)
+    return String_Ref(len(m.strings) - 1)
+}
+
+// Appends an instruction to a block. A result type gives it a new register.
+emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
+    i := instr
+    i.dst = NO_REG
+    if has_result(i) {
+        append(&p.reg_types, i.op == .Cmp ? types.t_bool : i.type)
+        i.dst = Reg(len(p.reg_types) - 1)
+    }
+    if len(i.args) > 0 {
+        i.args = clone_args(i.args, p.blocks.allocator)
+    }
+    append(&p.blocks[b].instrs, i)
+    return i.dst
+}
+
+has_result :: proc(i: Instr) -> bool {
+    #partial switch i.op {
+    case .Store, .Br, .Br_If, .Ret, .Unreachable:
+        return false
+    case .Call:
+        return i.type != nil && i.type != types.t_void
+    }
+    return true
+}
+
+is_terminator :: proc(op: Op) -> bool {
+    #partial switch op {
+    case .Br, .Br_If, .Ret, .Unreachable:
+        return true
+    }
+    return false
+}
+
+@(private)
+clone_args :: proc(args: []Value, allocator := context.allocator) -> []Value {
+    c := make([]Value, len(args), allocator)
+    copy(c, args)
+    return c
+}

@@ -1,0 +1,180 @@
+package ir
+
+import "core:fmt"
+import "core:strings"
+
+import "seam:compiler/types"
+
+// The module as text, for tests and for reading.
+to_string :: proc(m: ^Module, allocator := context.allocator) -> string {
+    b := strings.builder_make(allocator)
+    for g, i in m.globals {
+        fmt.sbprintf(&b, "global g%d %s: ", i, g.name)
+        types.write(&b, g.type)
+        if g.value != nil {
+            strings.write_string(&b, " = ")
+            write_value(&b, m, g.value)
+        }
+        strings.write_byte(&b, '\n')
+    }
+    for s, i in m.strings {
+        fmt.sbprintf(&b, "string str%d = %q\n", i, s)
+    }
+    for p, i in m.procs {
+        if i > 0 || len(m.globals) > 0 || len(m.strings) > 0 {
+            strings.write_byte(&b, '\n')
+        }
+        write_proc(&b, m, p)
+    }
+    return strings.to_string(b)
+}
+
+write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
+    fmt.sbprintf(b, "proc %s(", p.name)
+    for t, i in p.type.params {
+        if i > 0 {
+            strings.write_string(b, ", ")
+        }
+        fmt.sbprintf(b, "r%d: ", i)
+        types.write(b, t)
+    }
+    strings.write_byte(b, ')')
+    if len(p.type.results) > 0 {
+        strings.write_string(b, " -> ")
+        for t, i in p.type.results {
+            if i > 0 {
+                strings.write_string(b, ", ")
+            }
+            types.write(b, t)
+        }
+    }
+    strings.write_byte(b, '\n')
+    for s, i in p.slots {
+        fmt.sbprintf(b, "    slot s%d: ", i)
+        types.write(b, s.type)
+        if s.name != "" {
+            fmt.sbprintf(b, " ; %s", s.name)
+        }
+        strings.write_byte(b, '\n')
+    }
+    for block, i in p.blocks {
+        fmt.sbprintf(b, "b%d:\n", i)
+        for instr in block.instrs {
+            strings.write_string(b, "    ")
+            write_instr(b, m, instr)
+            strings.write_byte(b, '\n')
+        }
+    }
+}
+
+write_instr :: proc(b: ^strings.Builder, m: ^Module, i: Instr) {
+    if i.dst != NO_REG {
+        fmt.sbprintf(b, "r%d = ", i.dst)
+    }
+    strings.write_string(b, op_names[i.op])
+    if i.op == .Cmp {
+        fmt.sbprintf(b, " %s", cmp_names[i.cmp])
+    }
+    #partial switch i.op {
+    case .Br:
+        fmt.sbprintf(b, " b%d", i.then_block)
+        return
+    case .Br_If:
+        strings.write_byte(b, ' ')
+        write_value(b, m, i.args[0])
+        fmt.sbprintf(b, ", b%d, b%d", i.then_block, i.else_block)
+        return
+    case .Ret, .Unreachable:
+    case:
+        if i.type != nil {
+            strings.write_byte(b, ' ')
+            types.write(b, i.type)
+        }
+    }
+    for a, n in i.args {
+        strings.write_string(b, n == 0 ? " " : ", ")
+        write_value(b, m, a)
+    }
+    #partial switch i.op {
+    case .Field_Addr, .Extract:
+        fmt.sbprintf(b, ", %d", i.index)
+    }
+}
+
+write_value :: proc(b: ^strings.Builder, m: ^Module, v: Value) {
+    switch x in v {
+    case Reg:
+        fmt.sbprintf(b, "r%d", x)
+    case Const_Int:
+        fmt.sbprintf(b, "%d", x.value)
+    case Const_Float:
+        fmt.sbprintf(b, "%v", x.value)
+    case Slot:
+        fmt.sbprintf(b, "s%d", x)
+    case Global:
+        fmt.sbprintf(b, "g%d", x)
+    case Proc_Ref:
+        fmt.sbprintf(b, "@%s", m.procs[x].name)
+    case String_Ref:
+        fmt.sbprintf(b, "str%d", x)
+    }
+}
+
+op_names := [Op]string{
+    .Add         = "add",
+    .Sub         = "sub",
+    .Mul         = "mul",
+    .Div_S       = "div_s",
+    .Div_U       = "div_u",
+    .Div_F       = "div_f",
+    .Rem_S       = "rem_s",
+    .Rem_U       = "rem_u",
+    .Neg         = "neg",
+    .And         = "and",
+    .Or          = "or",
+    .Xor         = "xor",
+    .Not         = "not",
+    .Shl         = "shl",
+    .Shr_S       = "shr_s",
+    .Shr_U       = "shr_u",
+    .Cmp         = "cmp",
+    .Trunc       = "trunc",
+    .Zext        = "zext",
+    .Sext        = "sext",
+    .F_Trunc     = "f_trunc",
+    .F_Ext       = "f_ext",
+    .S_To_F      = "s_to_f",
+    .U_To_F      = "u_to_f",
+    .F_To_S      = "f_to_s",
+    .F_To_U      = "f_to_u",
+    .Ptr_To_Int  = "ptr_to_int",
+    .Int_To_Ptr  = "int_to_ptr",
+    .Ptr_Cast    = "ptr_cast",
+    .Load        = "load",
+    .Store       = "store",
+    .Field_Addr  = "field_addr",
+    .Index_Addr  = "index_addr",
+    .Extract     = "extract",
+    .Call        = "call",
+    .Br          = "br",
+    .Br_If       = "br_if",
+    .Ret         = "ret",
+    .Unreachable = "unreachable",
+}
+
+cmp_names := [Cmp_Kind]string{
+    .Eq   = "eq",
+    .Ne   = "ne",
+    .Lt_S = "lt_s",
+    .Le_S = "le_s",
+    .Gt_S = "gt_s",
+    .Ge_S = "ge_s",
+    .Lt_U = "lt_u",
+    .Le_U = "le_u",
+    .Gt_U = "gt_u",
+    .Ge_U = "ge_u",
+    .Lt_F = "lt_f",
+    .Le_F = "le_f",
+    .Gt_F = "gt_f",
+    .Ge_F = "ge_f",
+}
