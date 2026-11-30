@@ -1,0 +1,569 @@
+package lower
+
+import "core:testing"
+
+import "seam:compiler/check"
+import "seam:compiler/diag"
+import "seam:compiler/ir"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+
+@(private = "file")
+expect_ir :: proc(t: ^testing.T, text: string, expected: string, loc := #caller_location) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    testing.expect_value(t, ir.to_string(lower_file(file, checked)), expected, loc)
+}
+
+// The step tests the end before the increment, so 0..=255 on u8 ends.
+@(test)
+range_inclusive_ends_at_type_max :: proc(t: ^testing.T) {
+    expect_ir(t, `f :: (n: u8) { for i: 0..=n  g(i); }
+g :: (x: u8) {}
+`, `proc f(r0: u8)
+    slot s0: u8 ; n
+    slot s1: u8 ; i
+    slot s2: u8
+b0:
+    store u8 s0, r0
+    r1 = load u8 s0
+    store u8 s2, r1
+    store u8 s1, 0
+    br b1
+b1:
+    r2 = load u8 s1
+    r3 = load u8 s2
+    r4 = cmp le_u u8 r2, r3
+    br_if r4, b2, b4
+b2:
+    r5 = load u8 s1
+    call @g, r5
+    br b3
+b3:
+    r6 = load u8 s1
+    r7 = load u8 s2
+    r8 = cmp eq u8 r6, r7
+    br_if r8, b4, b5
+b4:
+    ret
+b5:
+    r9 = add u8 r6, 1
+    store u8 s1, r9
+    br b1
+
+proc g(r0: u8)
+    slot s0: u8 ; x
+b0:
+    store u8 s0, r0
+    ret
+`)
+}
+
+@(test)
+range_reverse :: proc(t: ^testing.T) {
+    expect_ir(
+        t,
+        `f :: (a: s32, b: s32) {
+    for < i: a..<b  g(i);
+    for < a..=b  g(it);
+}
+g :: (x: s32) {}
+`,
+        `proc f(r0: s32, r1: s32)
+    slot s0: s32 ; a
+    slot s1: s32 ; b
+    slot s2: s32 ; i
+    slot s3: s32
+    slot s4: s32 ; it
+    slot s5: s32
+b0:
+    store s32 s0, r0
+    store s32 s1, r1
+    r2 = load s32 s0
+    r3 = load s32 s1
+    store s32 s3, r2
+    store s32 s2, r3
+    br b1
+b1:
+    r4 = load s32 s2
+    r5 = load s32 s3
+    r6 = cmp gt_s s32 r4, r5
+    br_if r6, b3, b4
+b2:
+    r8 = load s32 s2
+    call @g, r8
+    br b1
+b3:
+    r7 = sub s32 r4, 1
+    store s32 s2, r7
+    br b2
+b4:
+    r9 = load s32 s0
+    r10 = load s32 s1
+    store s32 s5, r9
+    store s32 s4, r10
+    br b5
+b5:
+    r11 = load s32 s4
+    r12 = load s32 s5
+    r13 = cmp ge_s s32 r11, r12
+    br_if r13, b6, b8
+b6:
+    r14 = load s32 s4
+    call @g, r14
+    br b7
+b7:
+    r15 = load s32 s4
+    r16 = load s32 s5
+    r17 = cmp eq s32 r15, r16
+    br_if r17, b8, b9
+b8:
+    ret
+b9:
+    r18 = sub s32 r15, 1
+    store s32 s4, r18
+    br b5
+
+proc g(r0: s32)
+    slot s0: s32 ; x
+b0:
+    store s32 s0, r0
+    ret
+`,
+    )
+}
+
+@(test)
+for_each_array_and_slice :: proc(t: ^testing.T) {
+    expect_ir(
+        t,
+        `f :: (a: [2] s32, s: [] u8) {
+    for * a  it.* = 1;
+    for < x, i: s {
+        if x == 0 break;
+        g(i);
+    }
+}
+g :: (i: s64) {}
+`,
+        `proc f(r0: [2] s32, r1: [] u8)
+    slot s0: [2] s32 ; a
+    slot s1: [] u8 ; s
+    slot s2: s64
+    slot s3: s64 ; it_index
+    slot s4: *s32 ; it
+    slot s5: s64
+    slot s6: s64 ; i
+    slot s7: u8 ; x
+b0:
+    store [2] s32 s0, r0
+    store [] u8 s1, r1
+    store s64 s2, 2
+    store s64 s3, 0
+    br b1
+b1:
+    r2 = load s64 s3
+    r3 = load s64 s2
+    r4 = cmp lt_s s64 r2, r3
+    br_if r4, b2, b3
+b2:
+    r5 = index_addr s32 s0, r2
+    store *s32 s4, r5
+    r6 = load *s32 s4
+    store s32 r6, 1
+    br b4
+b3:
+    r9 = load [] u8 s1
+    r10 = extract *u8 r9, 0
+    r11 = extract s64 r9, 1
+    store s64 s5, r11
+    store s64 s6, r11
+    br b5
+b4:
+    r7 = load s64 s3
+    r8 = add s64 r7, 1
+    store s64 s3, r8
+    br b1
+b5:
+    r12 = load s64 s6
+    r13 = cmp gt_s s64 r12, 0
+    br_if r13, b6, b7
+b6:
+    r14 = sub s64 r12, 1
+    store s64 s6, r14
+    r15 = index_addr u8 r10, r14
+    r16 = load u8 r15
+    store u8 s7, r16
+    r17 = load u8 s7
+    r18 = cmp eq u8 r17, 0
+    br_if r18, b8, b9
+b7:
+    ret
+b8:
+    br b7
+b9:
+    r19 = load s64 s6
+    call @g, r19
+    br b5
+
+proc g(r0: s64)
+    slot s0: s64 ; i
+b0:
+    store s64 s0, r0
+    ret
+`,
+    )
+}
+
+// Scope end, break and return run the deferred statements; the return value is computed first.
+@(test)
+defer_order :: proc(t: ^testing.T) {
+    expect_ir(t, `f :: () -> s64 {
+    x := 1;
+    defer x = 2;
+    {
+        defer g(1);
+        defer g(2);
+    }
+    for 0..<3 {
+        defer g(3);
+        if it == 1 break;
+    }
+    return x;
+}
+g :: (i: s64) {}
+`, `proc f() -> s64
+    slot s0: s64 ; x
+    slot s1: s64 ; it
+    slot s2: s64
+b0:
+    store s64 s0, 1
+    call @g, 2
+    call @g, 1
+    store s64 s2, 3
+    store s64 s1, 0
+    br b1
+b1:
+    r0 = load s64 s1
+    r1 = load s64 s2
+    r2 = cmp lt_s s64 r0, r1
+    br_if r2, b2, b4
+b2:
+    r3 = load s64 s1
+    r4 = cmp eq s64 r3, 1
+    br_if r4, b5, b6
+b3:
+    r5 = load s64 s1
+    r6 = add s64 r5, 1
+    store s64 s1, r6
+    br b1
+b4:
+    r7 = load s64 s0
+    store s64 s0, 2
+    ret r7
+b5:
+    call @g, 3
+    br b4
+b6:
+    call @g, 3
+    br b3
+
+proc g(r0: s64)
+    slot s0: s64 ; i
+b0:
+    store s64 s0, r0
+    ret
+`)
+}
+
+@(test)
+short_circuit_and_ifx :: proc(t: ^testing.T) {
+    expect_ir(t, `f :: (a: bool, b: bool, n: s64) -> s64 {
+    if a && b || !a  return ifx n > 0 then n else -n;
+    return 0;
+}
+`, `proc f(r0: bool, r1: bool, r2: s64) -> s64
+    slot s0: bool ; a
+    slot s1: bool ; b
+    slot s2: s64 ; n
+    slot s3: bool
+    slot s4: bool
+    slot s5: s64
+b0:
+    store bool s0, r0
+    store bool s1, r1
+    store s64 s2, r2
+    r3 = load bool s0
+    store bool s4, r3
+    br_if r3, b1, b2
+b1:
+    r4 = load bool s1
+    store bool s4, r4
+    br b2
+b2:
+    r5 = load bool s4
+    store bool s3, r5
+    br_if r5, b4, b3
+b3:
+    r6 = load bool s0
+    r7 = not bool r6
+    store bool s3, r7
+    br b4
+b4:
+    r8 = load bool s3
+    br_if r8, b5, b6
+b5:
+    r9 = load s64 s2
+    r10 = cmp gt_s s64 r9, 0
+    br_if r10, b7, b8
+b6:
+    ret 0
+b7:
+    r11 = load s64 s2
+    store s64 s5, r11
+    br b9
+b8:
+    r12 = load s64 s2
+    r13 = neg s64 r12
+    store s64 s5, r13
+    br b9
+b9:
+    r14 = load s64 s5
+    ret r14
+`)
+}
+
+// Default arguments, tuple results, a parallel assignment and return of a call.
+@(test)
+calls_and_multiple_results :: proc(t: ^testing.T) {
+    expect_ir(t, `two :: (x: s32, k: s64 = 5) -> s32, s64 { return x, k; }
+f :: () -> s64, s64 {
+    a, b := two(1);
+    c: s64;
+    a, c = two(2, 3);
+    b, c = c, b;
+    return two(a);
+}
+`, `proc two(r0: s32, r1: s64) -> s32, s64
+    slot s0: s32 ; x
+    slot s1: s64 ; k
+b0:
+    store s32 s0, r0
+    store s64 s1, r1
+    r2 = load s32 s0
+    r3 = load s64 s1
+    ret r2, r3
+
+proc f() -> s64, s64
+    slot s0: s32 ; a
+    slot s1: s64 ; b
+    slot s2: s64 ; c
+b0:
+    r0 = call (s32, s64) @two, 1, 5
+    r1 = extract s32 r0, 0
+    store s32 s0, r1
+    r2 = extract s64 r0, 1
+    store s64 s1, r2
+    store s64 s2, zero
+    r3 = call (s32, s64) @two, 2, 3
+    r4 = extract s32 r3, 0
+    r5 = extract s64 r3, 1
+    store s32 s0, r4
+    store s64 s2, r5
+    r6 = load s64 s2
+    r7 = load s64 s1
+    store s64 s1, r6
+    store s64 s2, r7
+    r8 = load s32 s0
+    r9 = call (s32, s64) @two, r8, 5
+    r10 = extract s32 r9, 0
+    r11 = sext s64 r10
+    r12 = extract s64 r9, 1
+    ret r11, r12
+`)
+}
+
+@(test)
+conversions_and_operators :: proc(t: ^testing.T) {
+    expect_ir(
+        t,
+        `f :: (a: s8, b: u16, x: f32, p: *s32, u: u32, s: u32) {
+    w: s64 = a;
+    v: u32 = b;
+    d: f64 = x;
+    i := cast(s32) x;
+    q := p + a;
+    q -= 1;
+    r := u / s;
+    t := u >> a;
+    lt := u < s;
+    vp: *void = p;
+}
+`,
+        `proc f(r0: s8, r1: u16, r2: f32, r3: *s32, r4: u32, r5: u32)
+    slot s0: s8 ; a
+    slot s1: u16 ; b
+    slot s2: f32 ; x
+    slot s3: *s32 ; p
+    slot s4: u32 ; u
+    slot s5: u32 ; s
+    slot s6: s64 ; w
+    slot s7: u32 ; v
+    slot s8: f64 ; d
+    slot s9: s32 ; i
+    slot s10: *s32 ; q
+    slot s11: u32 ; r
+    slot s12: u32 ; t
+    slot s13: bool ; lt
+    slot s14: *void ; vp
+b0:
+    store s8 s0, r0
+    store u16 s1, r1
+    store f32 s2, r2
+    store *s32 s3, r3
+    store u32 s4, r4
+    store u32 s5, r5
+    r6 = load s8 s0
+    r7 = sext s64 r6
+    store s64 s6, r7
+    r8 = load u16 s1
+    r9 = zext u32 r8
+    store u32 s7, r9
+    r10 = load f32 s2
+    r11 = f_ext f64 r10
+    store f64 s8, r11
+    r12 = load f32 s2
+    r13 = f_to_s s32 r12
+    store s32 s9, r13
+    r14 = load *s32 s3
+    r15 = load s8 s0
+    r16 = sext s64 r15
+    r17 = index_addr s32 r14, r16
+    store *s32 s10, r17
+    r18 = load *s32 s10
+    r19 = index_addr s32 r18, -1
+    store *s32 s10, r19
+    r20 = load u32 s4
+    r21 = load u32 s5
+    r22 = div_u u32 r20, r21
+    store u32 s11, r22
+    r23 = load u32 s4
+    r24 = load s8 s0
+    r25 = zext u32 r24
+    r26 = shr_u u32 r23, r25
+    store u32 s12, r26
+    r27 = load u32 s4
+    r28 = load u32 s5
+    r29 = cmp lt_u u32 r27, r28
+    store bool s13, r29
+    r30 = load *s32 s3
+    r31 = ptr_cast *void r30
+    store *void s14, r31
+    ret
+`,
+    )
+}
+
+// A call result is copied to a slot at the root of a field and index chain.
+@(test)
+strings_structs_and_names :: proc(t: ^testing.T) {
+    expect_ir(
+        t,
+        `S :: struct { a: u8; b: [3] s16; }
+E :: enum u8 { A; B; }
+G: S;
+H := "hi";
+f :: (s: string, e: E) -> u8 {
+    g :: () -> s64 { return 1; }
+    n := s.count + H.count + mk().b.count;
+    arr: [2] s16 = .[1, 2];
+    k := mk().b[1];
+    G.b[2] = arr[1];
+    print("%s %s!", e, e < .B);
+    return s[n];
+}
+mk :: () -> S { g :: () {} return .{a = 1}; }
+`,
+        `global g0 G: S
+global g1 H: string = str0
+string str0 = "hi"
+string str1 = " "
+string str2 = "!"
+
+proc f(r0: string, r1: E) -> u8
+    slot s0: string ; s
+    slot s1: E ; e
+    slot s2: s64 ; n
+    slot s3: [2] s16
+    slot s4: [2] s16 ; arr
+    slot s5: S
+    slot s6: s16 ; k
+b0:
+    store string s0, r0
+    store E s1, r1
+    r2 = load string s0
+    r3 = extract s64 r2, 1
+    r4 = load string g1
+    r5 = extract s64 r4, 1
+    r6 = add s64 r3, r5
+    r7 = add s64 r6, 3
+    store s64 s2, r7
+    store [2] s16 s3, zero
+    r8 = index_addr s16 s3, 0
+    store s16 r8, 1
+    r9 = index_addr s16 s3, 1
+    store s16 r9, 2
+    r10 = load [2] s16 s3
+    store [2] s16 s4, r10
+    r11 = call S @mk
+    store S s5, r11
+    r12 = field_addr [3] s16 s5, 1
+    r13 = index_addr s16 r12, 1
+    r14 = load s16 r13
+    store s16 s6, r14
+    r15 = index_addr s16 s4, 1
+    r16 = load s16 r15
+    r17 = field_addr [3] s16 g0, 1
+    r18 = index_addr s16 r17, 2
+    store s16 r18, r16
+    r19 = load E s1
+    r20 = load E s1
+    r21 = cmp lt_u E r20, 1
+    print E r19
+    print string str1
+    print bool r21
+    print string str2
+    r22 = load s64 s2
+    r23 = load string s0
+    r24 = extract *u8 r23, 0
+    r25 = index_addr u8 r24, r22
+    r26 = load u8 r25
+    ret r26
+
+proc mk() -> S
+    slot s0: S
+b0:
+    store S s0, zero
+    r0 = field_addr u8 s0, 0
+    store u8 r0, 1
+    r1 = load S s0
+    ret r1
+
+proc g() -> s64
+b0:
+    ret 1
+
+proc g.1()
+b0:
+    ret
+`,
+    )
+}
