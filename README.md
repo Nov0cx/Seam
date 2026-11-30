@@ -17,15 +17,17 @@ On Linux, use `-out:build/seam`. For an optimized build, use `-o:speed` instead 
 build/seam.exe tokens <file>        print the tokens of a file
 build/seam.exe parse <file>         print the syntax tree of a file
 build/seam.exe check <file|dir>     parse files and report errors
+build/seam.exe typecheck <file>     parse and type check one file
 ```
 
-The compiler has a lexer and a parser now. It does not compile programs yet.
+The compiler has a lexer, a parser and a type checker for a core subset now. It does not compile programs yet.
 
 ## Test
 
 ```
 odin test compiler/lexer -collection:seam=.
 odin test compiler/parser -collection:seam=.
+odin test compiler/check -collection:seam=.
 build/seam.exe check seam-sketch
 ```
 

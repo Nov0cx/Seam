@@ -10,6 +10,7 @@ import "core:slice"
 import "core:strings"
 
 import "seam:compiler/ast"
+import "seam:compiler/check"
 import "seam:compiler/diag"
 import "seam:compiler/lexer"
 import "seam:compiler/parser"
@@ -21,6 +22,7 @@ commands:
     tokens <file>       print the tokens of a file
     parse <file>        print the syntax tree of a file
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
+    typecheck <file>    parse and type check one file
 `
 
 main :: proc() {
@@ -78,8 +80,17 @@ run :: proc(args: []string) -> int {
         }
         root := parser.parse_file(file, &diags)
         fmt.print(ast.to_string(root))
+    case "typecheck":
+        file, ok := load(path)
+        if !ok {
+            return 1
+        }
+        root := parser.parse_file(file, &diags)
+        if diags.error_count == 0 {
+            check.check_file(file, root, &diags)
+        }
     case "check":
-        if !check(path, &diags) {
+        if !check_files(path, &diags) {
             return 1
         }
     case:
@@ -92,7 +103,7 @@ run :: proc(args: []string) -> int {
 }
 
 // Parses one file or every .sm and .smi file below a directory.
-check :: proc(path: string, diags: ^diag.Diagnostics) -> bool {
+check_files :: proc(path: string, diags: ^diag.Diagnostics) -> bool {
     paths := make([dynamic]string)
     if os.is_directory(path) {
         w := os.walker_create(path)
