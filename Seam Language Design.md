@@ -147,8 +147,18 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `ifx a else b` | `a` if `a` is not zero, null or empty, else `b` |
 | `#type,distinct T` | A new type with the layout of `T`. No implicit conversion to or from `T` |
 | `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro |
+| `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
 
-**Procedures are definitions.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure. There is no short lambda syntax. Until closures are decided (see "Open"), a procedure literal cannot use the local variables of the procedure around it.
+**Procedures are definitions. There are no closures.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
+
+- A callback that needs state takes it as an explicit parameter, as `Allocator` does with `data: *void`. A polymorphic `data: *$T` keeps it typed.
+- Where other languages use a lambda inline, Seam uses an `#expand` macro with a `Code` parameter (see "Macros"). The block is pasted at the call site, so it can use the caller's variables, and nothing is allocated:
+
+```
+retry(3) {                         // retry :: (times: int, body: Code) #expand
+    if connect(address)  break;    // `address` is a local of the caller
+}
+```
 
 **Files**
 
@@ -559,7 +569,7 @@ inspect :: (value: *$T)                    { #insert #run generate_inspector(T);
 | `#unquote(x)` | Inside `#code`: splice a `Code`, constant, `Type` or identifier |
 | `#unquote(..list)` | Splice a list |
 | `compiler_get_nodes(code)` | Read the tree |
-| `code_rewrite(code, visitor)` | Return a new `Code` with nodes replaced |
+| `code_rewrite(code, visitor)` | Return a new `Code` with nodes replaced. `code_rewrite(code, data, visitor)` also passes `data` to the visitor |
 | `make_ident`, `make_call`, `make_procedure`, `make_block` | Build nodes directly |
 | `Typed_Code` parameter | Typechecked in the caller's scope first, so nodes carry `.type` |
 
@@ -796,6 +806,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Loops | `for` only, no `while`; `for cond` needs a `bool` |
 | Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |
 | Anonymous procedures | Procedure literals only; no lambda syntax |
+| Closures | None. Callbacks take an explicit data parameter; `#expand` macros with `Code` parameters cover inline lambda uses |
+| Forced inlining | `#force_inline` on a procedure |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
@@ -825,9 +837,4 @@ The forms differ when the interface changes: a changed signature is a compile er
 - [ ] Impl initialization: are `#init` / `#deinit` hooks needed for impl-global state under static binding?
 - [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI), B (checked lifecycle notes) and C (guarded optional calls).
 - [ ] Language name and file extensions: final choice.
-- [ ] Closures. Options:
-  - A. None. A procedure literal captures nothing. Callbacks take an explicit data parameter (`data: *void` or a polymorphic `$T`), as `Allocator` does. Macros cover the inline cases.
-  - B. Non-escaping closures. A procedure literal can use the locals of the procedure around it by reference, but only when it is passed to a parameter marked as scoped. The compiler checks that the value is not stored or returned. It is passed as procedure + frame pointer, with no allocation.
-  - C. Explicit captures with explicit storage. `[x, *y] (a: s32) -> s32 { ... }` makes a `Closure` value (procedure + data). Captured values are copied into memory from an allocator the caller names, so a closure can escape and its cost is visible.
-  - D. B and C together: B for callbacks during a call, C for stored callbacks.
 - [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.
