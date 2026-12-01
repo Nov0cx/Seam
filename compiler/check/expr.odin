@@ -395,8 +395,8 @@ unquote_string :: proc(text: string, allocator := context.allocator) -> (string,
         strings.write_byte(&b, '"')
         input = strings.to_string(b)
     }
-    value, _, ok := strconv.unquote_string(input, allocator)
-    return value, ok
+    value, _, err := strconv.unquote_string(input, allocator)
+    return value, err == nil
 }
 
 @(private)
