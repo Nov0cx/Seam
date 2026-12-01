@@ -35,7 +35,7 @@ commands:
     build <file>        compile a program through LLVM to an executable
                         flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll, -module-path <dir>
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
-                        flags: -clang <path>, -module-path <dir>
+                        flags: -clang <path>, -module-path <dir>, -update-golden
 `
 
 main :: proc() {
@@ -297,6 +297,8 @@ parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
             }
             i += 1
             append(&mod_paths, args[i])
+        case "-update-golden":
+            opts.update_golden = true
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown test-suite flag '%s'", a)

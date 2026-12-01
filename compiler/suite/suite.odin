@@ -21,10 +21,12 @@ import "seam:compiler/parser"
 import "seam:compiler/source"
 
 Options :: struct {
-    dir:          string,   // root directory holding run/ and error/ (default "tests")
-    clang_path:   string,   // empty searches PATH
-    runtime_c:    string,   // empty uses default lookup
-    module_paths: []string, // extra -module-path directories
+    dir:            string,   // root directory holding run/ and error/ (default "tests")
+    clang_path:     string,   // empty searches PATH
+    runtime_c:      string,   // empty uses default lookup
+    module_paths:   []string, // extra -module-path directories
+    update_golden:  bool,     // rewrite tests/error/*.golden from actual diagnostics
+    require_golden: bool,     // fail if a tests/error/*.sm file has no matching .golden file
 }
 
 Failure :: struct {
@@ -107,7 +109,7 @@ run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator)
         err_files := collect_sm_files(err_dir, context.temp_allocator)
         for path in err_files {
             s.error_total += 1
-            if run_one_error_test(&s, path, opts.module_paths, allocator) {
+            if run_one_error_test(&s, err_dir, path, opts, allocator) {
                 s.error_passed += 1
             }
         }
@@ -323,8 +325,69 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     return true
 }
 
+// Returns the .golden file path corresponding to a .sm test file.
+golden_path_for :: proc(sm_path: string, allocator := context.allocator) -> string {
+    if strings.has_suffix(sm_path, ".sm") {
+        return fmt.aprintf("%s.golden", sm_path[:len(sm_path) - 3], allocator = allocator)
+    }
+    return fmt.aprintf("%s.golden", sm_path, allocator = allocator)
+}
+
+// Formats all diagnostics with paths normalized relative to base_dir using forward slashes,
+// so golden files are identical across operating systems and working directories.
+format_golden_diagnostics :: proc(diags: ^diag.Diagnostics, base_dir: string, allocator := context.allocator) -> string {
+    b := strings.builder_make(allocator)
+    w := strings.to_writer(&b)
+    for d in diags.list {
+        rel      := normalize_diag_path(d.file.path, base_dir, context.temp_allocator)
+        tmp_file := d.file^
+        tmp_file.path = rel
+        diag.write(w, diag.Diagnostic{
+            severity = d.severity,
+            file     = &tmp_file,
+            span     = d.span,
+            message  = d.message,
+        })
+    }
+    raw := strings.to_string(b)
+    if strings.contains(raw, "\r\n") {
+        norm, _ := strings.replace_all(raw, "\r\n", "\n", allocator)
+        return norm
+    }
+    return raw
+}
+
 @(private = "file")
-run_one_error_test :: proc(s: ^Summary, path: string, module_paths: []string, out_alloc: runtime.Allocator) -> bool {
+normalize_diag_path :: proc(file_path, base_dir: string, allocator := context.allocator) -> string {
+    norm_file := to_slash_abs(file_path, context.temp_allocator)
+    norm_base := to_slash_abs(base_dir, context.temp_allocator)
+    norm_base = strings.trim_right(norm_base, "/")
+
+    prefix  := fmt.tprintf("%s/", norm_base)
+    matched := false
+    when ODIN_OS == .Windows {
+        matched = strings.has_prefix(strings.to_lower(norm_file, context.temp_allocator), strings.to_lower(prefix, context.temp_allocator))
+    } else {
+        matched = strings.has_prefix(norm_file, prefix)
+    }
+    if matched {
+        return strings.clone(norm_file[len(prefix):], allocator)
+    }
+    return strings.clone(norm_file, allocator)
+}
+
+@(private = "file")
+to_slash_abs :: proc(path: string, allocator := context.allocator) -> string {
+    abs := path
+    if a, err := os.get_absolute_path(path, context.temp_allocator); err == nil {
+        abs = a
+    }
+    norm, _ := strings.replace_all(abs, "\\", "/", allocator)
+    return norm
+}
+
+@(private = "file")
+run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, out_alloc: runtime.Allocator) -> bool {
     arena: vmem.Arena
     if vmem.arena_init_growing(&arena) != nil {
         add_failure(s, path, "io", "out of memory", out_alloc)
@@ -339,9 +402,20 @@ run_one_error_test :: proc(s: ^Summary, path: string, module_paths: []string, ou
         return false
     }
 
-    expected, parse_err := parse_expected_errors(file.text, alloc)
-    if parse_err != "" {
-        add_failure(s, path, "format", parse_err, out_alloc)
+    gpath       := golden_path_for(path, alloc)
+    has_golden  := os.exists(gpath)
+    has_err_tag := strings.contains(file.text, "// error:")
+
+    expected: []Expected_Error
+    if has_err_tag {
+        parse_err: string
+        expected, parse_err = parse_expected_errors(file.text, alloc)
+        if parse_err != "" {
+            add_failure(s, path, "format", parse_err, out_alloc)
+            return false
+        }
+    } else if !has_golden && !opts.update_golden {
+        add_failure(s, path, "format", "no '// error: line N' annotation or .golden file found", out_alloc)
         return false
     }
 
@@ -351,56 +425,82 @@ run_one_error_test :: proc(s: ^Summary, path: string, module_paths: []string, ou
     root := parser.parse_file(file, &diags, alloc)
     if diags.error_count == 0 {
         check.check_file(file, root, &diags, alloc, check.Options{
-            module_paths     = module_paths,
+            module_paths     = opts.module_paths,
             source_allocator = alloc,
             parse_allocator  = alloc,
         })
     }
 
-    Actual :: struct {
-        line:    int,
-        message: string,
-        matched: bool,
-    }
-    actuals := make([dynamic]Actual, alloc)
-    for d in diags.list {
-        if d.severity != .Error {
-            continue
+    ok  := true
+    msg := strings.builder_make(alloc)
+
+    if has_err_tag {
+        Actual :: struct {
+            line:    int,
+            message: string,
+            matched: bool,
         }
-        lc := source.line_col(d.file, d.span.lo)
-        append(&actuals, Actual{line = lc.line, message = d.message})
+        actuals := make([dynamic]Actual, alloc)
+        for d in diags.list {
+            if d.severity != .Error {
+                continue
+            }
+            lc := source.line_col(d.file, d.span.lo)
+            append(&actuals, Actual{line = lc.line, message = d.message})
+        }
+
+        for exp in expected {
+            found := false
+            for &act in actuals {
+                if act.matched || act.line != exp.line {
+                    continue
+                }
+                if exp.substr != "" && !strings.contains(act.message, exp.substr) {
+                    continue
+                }
+                act.matched = true
+                found = true
+                break
+            }
+            if !found {
+                ok = false
+                if exp.substr != "" {
+                    fmt.sbprintf(&msg, "\n  missing expected error on line %d containing %q", exp.line, exp.substr)
+                } else {
+                    fmt.sbprintf(&msg, "\n  missing expected error on line %d", exp.line)
+                }
+            }
+        }
+        for act in actuals {
+            if !act.matched {
+                ok = false
+                fmt.sbprintf(&msg, "\n  unexpected error on line %d: %s", act.line, act.message)
+            }
+        }
     }
 
-    msg := strings.builder_make(alloc)
-    ok  := true
-    for exp in expected {
-        found := false
-        for &act in actuals {
-            if act.matched || act.line != exp.line {
-                continue
-            }
-            if exp.substr != "" && !strings.contains(act.message, exp.substr) {
-                continue
-            }
-            act.matched = true
-            found = true
-            break
+    actual_golden := format_golden_diagnostics(&diags, err_dir, alloc)
+    if opts.update_golden {
+        if werr := os.write_entire_file(gpath, transmute([]byte)actual_golden); werr != nil {
+            add_failure(s, path, "golden", fmt.tprintf("cannot write golden file '%s': %v", gpath, werr), out_alloc)
+            return false
         }
-        if !found {
+    } else if has_golden {
+        raw_bytes, rerr := os.read_entire_file_from_path(gpath, alloc)
+        if rerr != nil {
+            add_failure(s, path, "golden", fmt.tprintf("cannot read golden file '%s': %v", gpath, rerr), out_alloc)
+            return false
+        }
+        expected_golden, _ := strings.replace_all(string(raw_bytes), "\r\n", "\n", alloc)
+        if actual_golden != expected_golden {
             ok = false
-            if exp.substr != "" {
-                fmt.sbprintf(&msg, "\n  missing expected error on line %d containing %q", exp.line, exp.substr)
-            } else {
-                fmt.sbprintf(&msg, "\n  missing expected error on line %d", exp.line)
-            }
+            fmt.sbprintf(&msg, "\n  diagnostic output does not match golden file '%s' (run 'seam test-suite -update-golden' to update)\nexpected:\n%s\ngot:\n%s", gpath, expected_golden, actual_golden)
         }
+    } else if opts.require_golden {
+        ok = false
+        fmt.sbprintf(&msg, "\n  missing golden file '%s' (run 'seam test-suite -update-golden' to create it)", gpath)
     }
-    for act in actuals {
-        if !act.matched {
-            ok = false
-            fmt.sbprintf(&msg, "\n  unexpected error on line %d: %s", act.line, act.message)
-        }
-    }
+
     if !ok {
         add_failure(s, path, "error", strings.to_string(msg), out_alloc)
     }
