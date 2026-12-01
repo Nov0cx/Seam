@@ -607,6 +607,17 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             }
         }
 
+    case .Bounds_Check:
+        if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        if instr.type != types.t_s64 {
+            verror(v, "proc %s, b%d[%d]: bounds_check type must be s64", p.name, bi, ii)
+        }
+        if !check_value(pv, instr.args[0], types.t_s64) || !check_value(pv, instr.args[1], types.t_s64) {
+            verror(v, "proc %s, b%d[%d]: bounds_check operands must be 64-bit integers", p.name, bi, ii)
+        }
+
     case .Shift_Check:
         if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
             return

@@ -171,13 +171,25 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         base  := type_of(l, v.expr)
         index := to_s64(l, lower_expr(l, v.index), final_type(l, v.index))
         data: ir.Value
+        count: ir.Value
+        need_check := !l.no_bounds_check
         if base.kind == .Array {
             data = addr_of_operand(l, v.expr)
+            count = ir.Const_Int{i128(base.len)}
+            if _, is_const_idx := index.(ir.Const_Int); is_const_idx {
+                need_check = false
+            }
         } else {
             // A slice or a string: index from its data pointer.
             elem := base.kind == .Slice ? base.elem : types.t_u8
             x    := lower_expr(l, v.expr)
             data = emit(l, {op = .Extract, type = types.pointer_to(&l.checked.table, elem), index = 0}, x)
+            if need_check {
+                count = emit(l, {op = .Extract, type = types.t_s64, index = 1}, x)
+            }
+        }
+        if need_check {
+            emit(l, {op = .Bounds_Check, type = types.t_s64}, index, count)
         }
         return emit(l, {op = .Index_Addr, type = type_of(l, n)}, data, index)
     }

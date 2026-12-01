@@ -304,6 +304,7 @@ declare void @__seam_print_ptr(ptr)
 declare void @__seam_print_enum_s64(i64, ptr, i64)
 declare void @__seam_print_enum_u64(i64, ptr, i64)
 declare void @__seam_trap_div_zero(ptr, i64, i64) noreturn
+declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) noreturn
 declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) noreturn
 declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) noreturn
 
@@ -530,6 +531,8 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_dbg_end(e)
     case .Call:
         emit_call(e, instr)
+    case .Bounds_Check:
+        emit_bounds_check(e, instr)
     case .Shift_Check:
         emit_shift_check(e, instr)
     case .Print:
@@ -710,6 +713,48 @@ emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
     strings.write_string(&e.b, ", ")
     write_value(e, instr.args[1], instr.type)
     write_dbg_end(e)
+}
+
+// Emits an array/slice/string bounds check trap in debug builds. Omitted in release builds.
+@(private = "file")
+emit_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
+    if e.opts.release {
+        return
+    }
+    t_lt  := next_tmp(e)
+    t_ge  := next_tmp(e)
+    t_bad := next_tmp(e)
+    lbl   := next_tmp(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = icmp slt i64 ", t_lt)
+    write_value(e, instr.args[0], types.t_s64)
+    strings.write_string(&e.b, ", 0")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = icmp sge i64 ", t_ge)
+    write_value(e, instr.args[0], types.t_s64)
+    strings.write_string(&e.b, ", ")
+    write_value(e, instr.args[1], types.t_s64)
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = or i1 %%t%d, %%t%d", t_bad, t_lt, t_ge)
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
+    write_dbg_end(e)
+
+    file_ptr, line, col := trap_location(e, instr.span)
+    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
+    fmt.sbprintf(&e.b, "    call void @__seam_trap_bounds(ptr %s, i64 %d, i64 %d, i64 ", file_ptr, line, col)
+    write_value(e, instr.args[0], types.t_s64)
+    strings.write_string(&e.b, ", i64 ")
+    write_value(e, instr.args[1], types.t_s64)
+    strings.write_byte(&e.b, ')')
+    write_dbg_end(e)
+    strings.write_string(&e.b, "    unreachable")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
 }
 
 // Emits a shift count trap in debug builds. Omitted in release builds.

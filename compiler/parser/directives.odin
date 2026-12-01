@@ -78,6 +78,13 @@ parse_directive_stmt :: proc(p: ^Parser) -> (^ast.Node, bool) {
         d.operand = operand
         return d, true
 
+    case "no_bounds_check":
+        next(p)
+        operand := parse_stmt(p)
+        d       := new_directive(p, name, lo)
+        d.operand = operand
+        return d, true
+
     case "probe", "on_unselect", "init", "deinit":
         next(p)
         operand := parse_expr(p)
@@ -228,7 +235,7 @@ new_directive :: proc(p: ^Parser, name: string, lo: u32) -> ^ast.Directive {
 @(private)
 is_proc_directive :: proc(name: string) -> bool {
     switch name {
-    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline":
+    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check":
         return true
     }
     return false

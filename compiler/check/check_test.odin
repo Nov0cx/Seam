@@ -157,6 +157,8 @@ scopes :: proc(t: ^testing.T) {
     expect_error_lines(t, "f :: () {\n a := 1;\n g :: () { print(\"%\", a); };\n}", 3)
     expect_ok(t, "f :: () { K :: 2; g :: () -> s64 { return K; }; print(\"%\", g()); }")
     expect_ok(t, "f :: (n: s64) -> s64 { if n <= 1 { return 1; } return n * f(n - 1); }")
+    expect_ok(t, "f :: (a: [] s32, i: s64) -> s32 #no_bounds_check { return a[i]; }\ng :: (a: [] s32, i: s64) -> s32 { #no_bounds_check return a[i]; }\nh :: (a: [] s32, i: s64) -> s32 { #no_bounds_check x := a[i]; return x; }")
+    expect_error_lines(t, "f :: () {\n fn: () #no_bounds_check;\n}", 2)
 }
 
 @(test)

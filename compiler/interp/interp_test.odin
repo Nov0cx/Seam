@@ -471,6 +471,80 @@ error_div_and_rem_by_zero :: proc(t: ^testing.T) {
 `, 4, "division by zero")
 }
 
+// Runtime error: out-of-bounds array, slice and string indexing; #no_bounds_check opt-out.
+@(test)
+bounds_checks_and_opt_out :: proc(t: ^testing.T) {
+    expect_runtime_error(t, `main :: () {
+    a: [3] s32 = .[10, 20, 30];
+    i := 3;
+    print("%\n", a[i]);
+}
+`, 4, "index 3 out of bounds 0..<3")
+
+    expect_runtime_error(t, `main :: () {
+    a: [3] s32 = .[10, 20, 30];
+    i := -1;
+    print("%\n", a[i]);
+}
+`, 4, "index -1 out of bounds 0..<3")
+
+    expect_runtime_error(t, `main :: () {
+    a: [4] s32 = .[10, 20, 30, 40];
+    s: [] s32;
+    s.data = a.data;
+    s.count = 2;
+    print("%\n", s[2]);
+}
+`, 6, "index 2 out of bounds 0..<2")
+
+    expect_runtime_error(t, `main :: () {
+    s := "hi";
+    print("%\n", s[2]);
+}
+`, 3, "index 2 out of bounds 0..<2")
+
+    expect_runtime_error(t, `main :: () {
+    a: [3] s32 = .[1, 2, 3];
+    i: u64 = 18446744073709551615;
+    print("%\n", a[i]);
+}
+`, 4, "out of bounds 0..<3")
+
+    // Nested procedure inside #no_bounds_check proc still checks its own bounds.
+    expect_runtime_error(t, `outer :: () #no_bounds_check {
+    inner :: (s: [] s32) -> s32 {
+        return s[1];
+    }
+    a: [2] s32 = .[5, 6];
+    s: [] s32;
+    s.data = a.data;
+    s.count = 1;
+    print("%\n", inner(s));
+}
+main :: () { outer(); }
+`, 3, "index 1 out of bounds 0..<1")
+
+    // #no_bounds_check on procedure, block and statement suppresses bounds checks.
+    expect_output(t, `read_proc :: (s: [] s32, i: s64) -> s32 #no_bounds_check {
+    return s[i];
+}
+
+main :: () {
+    a: [4] s32 = .[10, 20, 30, 40];
+    s: [] s32;
+    s.data = a.data;
+    s.count = 1;
+    v1 := read_proc(s, 2);
+    v2: s32 = 0;
+    #no_bounds_check {
+        v2 = s[3];
+    }
+    #no_bounds_check v3 := s[1];
+    print("% % %\n", v1, v2, v3);
+}
+`, "30 40 20\n")
+}
+
 // Runtime error: shift count negative or at or above bit width (including wide counts).
 @(test)
 error_shift_out_of_range :: proc(t: ^testing.T) {

@@ -46,6 +46,10 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
             error(c, v.span, "'%s' is outside of a loop", lexer.token_kind_string[v.kind])
         }
     case ^ast.Directive:
+        if v.name == "no_bounds_check" && v.operand != nil {
+            check_stmt(c, v.operand)
+            return
+        }
         not_supported(c, n, "#%s", v.name)
     case ^ast.Using:
         not_supported(c, n, "'using'")
@@ -418,6 +422,8 @@ terminates :: proc(n: ^ast.Node) -> bool {
         return terminates_list(v.stmts)
     case ^ast.If:
         return !v.is_static && v.body != nil && v.else_stmt != nil && terminates(v.body) && terminates(v.else_stmt)
+    case ^ast.Directive:
+        return v.name == "no_bounds_check" && v.operand != nil && terminates(v.operand)
     }
     return false
 }

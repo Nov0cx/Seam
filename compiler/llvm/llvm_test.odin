@@ -714,6 +714,57 @@ main :: () {
     testing.expect_value(t, actual, "2 1 -4 9223372036854775808\n")
 }
 
+// Bounds checks trap in debug builds, are omitted in release builds, and can be disabled with #no_bounds_check.
+@(test)
+bounds_checks_debug_release_and_directive :: proc(t: ^testing.T) {
+    oob_array := `get :: (i: s64) -> s32 {
+    a: [3] s32 = .[10, 20, 30];
+    return a[i];
+}
+main :: () {
+    print("%\n", get(3));
+}
+`
+    expect_llvm_trap(t, "oob_arr_dbg", oob_array, false, 3, "index 3 out of bounds 0..<3")
+
+    oob_str := `at :: (s: string, i: s64) -> u8 {
+    return s[i];
+}
+main :: () {
+    print("%\n", at("hi", -1));
+}
+`
+    expect_llvm_trap(t, "oob_str_dbg", oob_str, false, 2, "index -1 out of bounds 0..<2")
+
+    // #no_bounds_check disables bounds checks in both interpreter and debug/release LLVM builds.
+    expect_same_as_interp(t, "no_bounds_check_dir", `read_proc :: (s: [] s32, i: s64) -> s32 #no_bounds_check {
+    return s[i];
+}
+main :: () {
+    a: [4] s32 = .[10, 20, 30, 40];
+    s: [] s32;
+    s.data = a.data;
+    s.count = 1;
+    v1 := read_proc(s, 2);
+    #no_bounds_check v2 := s[3];
+    print("% %\n", v1, v2);
+}
+`, "30 40\n")
+
+    // Verify release IR emits no call to @__seam_trap_bounds.
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    m := compile_to_ir(t, oob_array, "oob_rel.sm")
+    d: diag.Diagnostics
+    diag.init(&d)
+    ll_dbg, ok_dbg := emit_module(m, &d, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
+    testing.expect(t, ok_dbg)
+    testing.expect(t, strings.contains(ll_dbg, "call void @__seam_trap_bounds("))
+    ll_rel, ok_rel := emit_module(m, &d, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})
+    testing.expect(t, ok_rel)
+    testing.expect(t, !strings.contains(ll_rel, "call void @__seam_trap_bounds("))
+}
+
 // Runtime object is compiled once by clang and reused from cache on subsequent builds.
 @(test)
 runtime_object_is_cached :: proc(t: ^testing.T) {

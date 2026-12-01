@@ -428,6 +428,13 @@ exec_loop :: proc(interp: ^Interp) -> bool {
                 return false
             }
 
+        case .Bounds_Check:
+            idx   := to_signed(eval_scalar(interp, frame, instr.args[0], types.t_s64), 8)
+            count := to_signed(eval_scalar(interp, frame, instr.args[1], types.t_s64), 8)
+            if idx < 0 || idx >= count {
+                return runtime_error(interp, instr.span, "index %d out of bounds 0..<%d", idx, count)
+            }
+
         case .Shift_Check:
             base := int_base(instr.type)
             raw  := eval_scalar(interp, frame, instr.args[0], instr.type)

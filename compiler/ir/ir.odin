@@ -86,7 +86,8 @@ Op :: enum u8 {
     Call,
 
     // Runtime checks. Omitted by backends in release builds.
-    Shift_Check, // args[0] count, type is count type, index is target bit width (8/16/32/64)
+    Bounds_Check, // args[0] index (s64), args[1] count (s64); type is s64
+    Shift_Check,  // args[0] count, type is count type, index is target bit width (8/16/32/64)
 
     // Writes args[0] to the standard output; type is its type.
     // @Incomplete: remove when print is a module procedure with ..Any.
@@ -211,7 +212,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Shift_Check, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Bounds_Check, .Shift_Check, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

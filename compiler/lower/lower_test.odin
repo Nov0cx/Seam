@@ -554,9 +554,11 @@ b0:
     r25 = load s64 s3
     r26 = load string s0
     r27 = extract *u8 r26, 0
-    r28 = index_addr u8 r27, r25
-    r29 = load u8 r28
-    ret r29
+    r28 = extract s64 r26, 1
+    bounds_check s64 r25, r28
+    r29 = index_addr u8 r27, r25
+    r30 = load u8 r29
+    ret r30
 
 proc mk() -> S
     slot s0: S

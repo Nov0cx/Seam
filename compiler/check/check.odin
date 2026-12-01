@@ -74,10 +74,11 @@ Operand :: struct {
 }
 
 Proc_Info :: struct {
-    lit:    ^ast.Proc_Lit,
-    type:   ^types.Type,
-    params: []^Entity,
-    scope:  ^Scope, // the scope around the literal
+    lit:             ^ast.Proc_Lit,
+    type:            ^types.Type,
+    params:          []^Entity,
+    scope:           ^Scope, // the scope around the literal
+    no_bounds_check: bool,
 }
 
 For_Kind :: enum u8 {
@@ -483,7 +484,12 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
     c.out.lits[lit] = info
 
     pt := lit.type
-    info.type = check_proc_type(c, pt)
+    info.type = check_proc_type(c, pt, is_def = true)
+    for d in pt.directives {
+        if d.name == "no_bounds_check" {
+            info.no_bounds_check = true
+        }
+    }
     params := make([]^Entity, len(pt.params))
     for f, i in pt.params {
         if f.name == nil {
@@ -505,8 +511,11 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
 }
 
 @(private)
-check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type) -> ^types.Type {
+check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^types.Type {
     for d in pt.directives {
+        if is_def && d.name == "no_bounds_check" {
+            continue
+        }
         not_supported(c, d, "this procedure directive")
     }
     params := make([]^types.Type, len(pt.params), context.temp_allocator)

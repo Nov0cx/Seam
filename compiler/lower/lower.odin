@@ -19,18 +19,19 @@ Loop :: struct {
 
 @(private)
 Lowerer :: struct {
-    m:         ^ir.Module,
-    checked:   ^check.Checked_File,
-    proc_refs: map[^ast.Proc_Lit]ir.Proc_Ref,
-    globals:   map[^check.Entity]ir.Global,
-    strings:   map[string]ir.String_Ref,
+    m:               ^ir.Module,
+    checked:         ^check.Checked_File,
+    proc_refs:       map[^ast.Proc_Lit]ir.Proc_Ref,
+    globals:         map[^check.Entity]ir.Global,
+    strings:         map[string]ir.String_Ref,
     // State of the current procedure.
-    p:         ^ir.Proc,
-    block:     ir.Block_Id,
-    span:      source.Span,
-    slots:     map[^check.Entity]ir.Slot,
-    defers:    [dynamic]^ast.Node, // the deferred statements of all open scopes, in order
-    loops:     [dynamic]Loop,
+    p:               ^ir.Proc,
+    block:           ir.Block_Id,
+    span:            source.Span,
+    slots:           map[^check.Entity]ir.Slot,
+    defers:          [dynamic]^ast.Node, // the deferred statements of all open scopes, in order
+    loops:           [dynamic]Loop,
+    no_bounds_check: bool,
 }
 
 // Lowers a file without errors. The module lives in allocator.
@@ -102,6 +103,7 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     l.block = 0
     l.span = info.lit.span
     p.span = info.lit.span
+    l.no_bounds_check = info.no_bounds_check
     clear(&l.slots)
     clear(&l.defers)
     clear(&l.loops)
@@ -217,6 +219,15 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
         loop := l.loops[len(l.loops) - 1]
         run_defers(l, loop.defer_count)
         branch_to(l, v.kind == .Break ? loop.break_to : loop.continue_to)
+    case ^ast.Directive:
+        if v.name == "no_bounds_check" && v.operand != nil {
+            saved_nbc := l.no_bounds_check
+            l.no_bounds_check = true
+            lower_stmt(l, v.operand)
+            l.no_bounds_check = saved_nbc
+            return
+        }
+        panic("lower: directive outside of the checked subset")
     case:
         panic("lower: statement outside of the checked subset")
     }
