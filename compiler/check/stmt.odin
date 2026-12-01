@@ -19,6 +19,12 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
         check_stmt_list(c, v.stmts)
         close_scope(c)
     case ^ast.Expr_Stmt:
+        if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
+            if mod := resolve_import(c, d); mod != nil {
+                append(&c.scope.imports, mod)
+            }
+            return
+        }
         x := check_expr(c, v.expr, nil)
         if x.mode != .Invalid && !is_call(v.expr) {
             error(c, v.expr.span, "the value of the expression is not used")
@@ -46,8 +52,14 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
             error(c, v.span, "'%s' is outside of a loop", lexer.token_kind_string[v.kind])
         }
     case ^ast.Directive:
-        if v.name == "no_bounds_check" && v.operand != nil {
-            check_stmt(c, v.operand)
+        switch v.name {
+        case "no_bounds_check":
+            if v.operand != nil {
+                check_stmt(c, v.operand)
+                return
+            }
+        case "scope_file", "scope_export", "load", "module_parameters":
+            error(c, n.span, "#%s is only allowed at file scope", v.name)
             return
         }
         not_supported(c, n, "#%s", v.name)
@@ -256,6 +268,14 @@ check_assignable :: proc(c: ^Checker, x: Operand, n: ^ast.Node) -> bool {
         if ident, ok := n.derived.(^ast.Ident); ok {
             error(c, n.span, "cannot assign to the constant '%s'", ident.name)
             return false
+        }
+        if sel, ok := n.derived.(^ast.Selector); ok {
+            if _, is_mod := c.out.module_selectors[sel]; is_mod {
+                if field, fok := sel.field.derived.(^ast.Ident); fok {
+                    error(c, n.span, "cannot assign to the constant '%s'", field.name)
+                    return false
+                }
+            }
         }
     }
     error(c, n.span, "cannot assign to this expression")

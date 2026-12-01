@@ -162,11 +162,11 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Phase 1: Core
 
-- [ ] Modules and files
-  - [ ] Module search paths: `modules/` next to the program, the standard modules, `-module-path`
-  - [ ] `#import "X"`, `X :: #import "X"`, `#load "file.sm"`, `#scope_file`
-  - [ ] One checker over many files; declarations in any order across files
-  - [ ] Module parameters `#import "X"(P = v)` (constants only in this phase)
+- [x] Modules and files
+  - [x] Module search paths: `modules/` next to the program, the standard modules, `-module-path`
+  - [x] `#import "X"`, `X :: #import "X"`, `#load "file.sm"`, `#scope_file`
+  - [x] One checker over many files; declarations in any order across files
+  - [x] Module parameters `#import "X"(P = v)` (constants only in this phase)
 - [ ] Types and declarations
   - [ ] `switch` with `case`, `#complete` for enums
   - [ ] `#if` at file scope and in procedures (constant conditions)

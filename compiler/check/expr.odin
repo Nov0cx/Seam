@@ -15,7 +15,7 @@ check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand 
     if op.mode == .Invalid || op.type == nil {
         op.type = types.t_invalid
     }
-    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin {
+    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module {
         c.out.expr_types[n] = op.type
         if op.mode == .Const {
             c.out.values[n] = op.value
@@ -66,6 +66,8 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
         error(c, n.span, "%s is a type, not a value", type_name(op.type))
     case .Builtin:
         error(c, n.span, "a built-in procedure must be called")
+    case .Module:
+        error(c, n.span, "module '%s' is not a value", op.mod.name)
     }
     op^ = invalid()
     return false
@@ -236,6 +238,13 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Array_Type:
         return check_array_type(c, v)
     case ^ast.Directive:
+        if v.name == "import" {
+            mod := resolve_import(c, v)
+            if mod == nil {
+                return invalid()
+            }
+            return {mode = .Module, mod = mod}
+        }
         not_supported(c, n, "#%s", v.name)
     case ^ast.Bad:
     case ^ast.Switch:
@@ -262,12 +271,22 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         error(c, v.span, "'_' cannot be used as a value")
         return invalid()
     }
-    e := lookup(c.scope, v.name)
+    res := lookup(c.scope, v.name)
+    if res.ambiguous {
+        error(c, v.span, "'%s' is ambiguous: declared in more than one imported module", v.name)
+        return invalid()
+    }
+    e := res.entity
     if e == nil {
         error(c, v.span, "undeclared name '%s'", v.name)
         return invalid()
     }
     c.out.uses[v] = e
+    return entity_operand(c, e, v)
+}
+
+@(private)
+entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand {
     // A struct can name itself in its fields, as in "next: *Node".
     if !(e.state == .Resolving && e.kind == .Type && e.type != nil) {
         resolve_entity(c, e)
@@ -277,7 +296,7 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         return {mode = .Const, type = e.type, value = e.value}
     case .Var:
         if e.owner != nil && (c.proc_info == nil || e.owner != c.proc_info.lit) {
-            error(c, v.span, "'%s' is a local variable of another procedure. A procedure cannot use the variables around it", v.name)
+            error(c, use_node.span, "'%s' is a local variable of another procedure. A procedure cannot use the variables around it", use_node.name)
             return invalid()
         }
         return {mode = .Var, type = e.type}
@@ -287,6 +306,8 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         return {mode = .Value, type = e.type}
     case .Builtin:
         return {mode = .Builtin, builtin = e.builtin}
+    case .Module:
+        return {mode = .Module, mod = e.mod}
     }
     return invalid()
 }
@@ -927,11 +948,13 @@ proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
         }
         n = p.expr
     }
-    ident, is_ident := n.derived.(^ast.Ident)
-    if !is_ident {
-        return nil
+    e: ^Entity
+    #partial switch v in n.derived {
+    case ^ast.Ident:
+        e = c.out.uses[v]
+    case ^ast.Selector:
+        e = c.out.module_selectors[v]
     }
-    e := c.out.uses[ident]
     if e == nil || e.kind != .Proc || e.decl == nil {
         return nil
     }
@@ -1048,6 +1071,16 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     if x.mode == .Invalid {
         return invalid()
     }
+    if x.mode == .Module {
+        e, ok := x.mod.export_scope.entities[field.name]
+        if !ok {
+            error(c, field.span, "module '%s' has no exported member '%s'", x.mod.name, field.name)
+            return invalid()
+        }
+        c.out.uses[field] = e
+        c.out.module_selectors[v] = e
+        return entity_operand(c, e, field)
+    }
     if x.mode == .Type {
         if x.type.kind == .Enum {
             return enum_member(c, x.type, field)
@@ -1122,6 +1155,9 @@ may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     case ^ast.Paren:
         return may_have_side_effects(c, v.expr)
     case ^ast.Selector:
+        if _, is_mod := c.out.module_selectors[v]; is_mod {
+            return false
+        }
         if base := c.out.expr_types[v.expr]; base != nil && base.kind == .Pointer {
             return true
         }

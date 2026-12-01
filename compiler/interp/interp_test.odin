@@ -1,5 +1,7 @@
 package interp
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:testing"
 
@@ -697,4 +699,56 @@ error_invalid_main :: proc(t: ^testing.T) {
     print("%\n", x);
 }
 `, 1, "'main' must have no parameters")
+}
+
+// Runtime errors inside an imported module report the module's file and line.
+@(test)
+runtime_error_in_imported_module :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    tmp, err := os.temp_directory(context.temp_allocator)
+    if err != nil {
+        testing.fail_now(t, "cannot get temp directory")
+    }
+    dir, _ := os.join_path({tmp, fmt.tprintf("seam-interp-mod-%d", os.get_pid())}, context.temp_allocator)
+    os.remove_all(dir)
+    defer os.remove_all(dir)
+
+    mod_dir, _ := os.join_path({dir, "modules", "Boom"}, context.temp_allocator)
+    os.make_directory_all(mod_dir)
+
+    boom_path, _ := os.join_path({mod_dir, "boom.sm"}, context.temp_allocator)
+    main_path, _ := os.join_path({dir, "main.sm"}, context.temp_allocator)
+
+    if werr := os.write_entire_file(boom_path, transmute([]byte)string("div :: (a: s32, b: s32) -> s32 {\n    return a / b;\n}\n")); werr != nil {
+        testing.fail_now(t, "cannot write boom.sm")
+    }
+    if werr := os.write_entire_file(main_path, transmute([]byte)string("B :: #import \"Boom\";\nmain :: () { _ = B.div(10, 0); }\n")); werr != nil {
+        testing.fail_now(t, "cannot write main.sm")
+    }
+
+    file, lerr := source.load_file(main_path)
+    if lerr != nil {
+        testing.fail_now(t, "cannot load main.sm")
+    }
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root := parser.parse_file(file, &diags)
+    testing.expect_value(t, diags.error_count, 0)
+    checked := check.check_file(file, root, &diags)
+    testing.expect_value(t, diags.error_count, 0)
+    m := lower.lower_file(file, checked)
+
+    b  := strings.builder_make()
+    ok := run_main(m, &diags, strings.to_writer(&b))
+    testing.expect(t, !ok)
+    if len(diags.list) == 0 {
+        testing.fail_now(t, "expected a runtime error")
+    }
+    d  := diags.list[0]
+    lc := source.line_col(d.file, d.span.lo)
+    testing.expect(t, strings.has_suffix(d.file.path, "boom.sm"))
+    testing.expect_value(t, lc.line, 2)
+    testing.expect(t, strings.contains(d.message, "division by zero"))
 }

@@ -106,6 +106,12 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Compound_Lit:
         return lower_compound(l, v, t)
     case ^ast.Selector:
+        if e, is_mod := l.checked.module_selectors[v]; is_mod {
+            if e.kind == .Proc {
+                return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+            }
+            return emit(l, {op = .Load, type = t}, var_addr(l, e))
+        }
         base := type_of(l, v.expr)
         if base.kind == .String || base.kind == .Slice {
             // s.data, s.count
@@ -150,6 +156,9 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Deref:
         return lower_expr(l, v.expr)
     case ^ast.Selector:
+        if e, is_mod := l.checked.module_selectors[v]; is_mod {
+            return var_addr(l, e)
+        }
         base := type_of(l, v.expr)
         if base.kind == .String || base.kind == .Slice {
             return emit(l, {op = .Field_Addr, type = type_of(l, n), index = string_field(v)}, addr_of_operand(l, v.expr))
@@ -224,6 +233,9 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
     case ^ast.Deref, ^ast.Index:
         return true
     case ^ast.Selector:
+        if e, is_mod := l.checked.module_selectors[v]; is_mod {
+            return e.kind == .Var
+        }
         return type_of(l, v.expr).kind != .Array // a.data is a value
     }
     return false
@@ -470,13 +482,18 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
     }
     // Parameters of a procedure constant, for default values.
     fields: []^ast.Field
-    if ident, is_ident := callee_node.derived.(^ast.Ident); is_ident {
-        e := l.checked.uses[ident]
+    #partial switch cn in callee_node.derived {
+    case ^ast.Ident:
+        e := l.checked.uses[cn]
         #partial switch e.kind {
         case .Builtin:
             lower_print(l, v)
             return nil
         case .Proc:
+            fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
+        }
+    case ^ast.Selector:
+        if e, is_mod := l.checked.module_selectors[cn]; is_mod && e.kind == .Proc {
             fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
         }
     }

@@ -84,7 +84,7 @@ run_main :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, out: io.Writer, opts :
             continue
         }
         if len(p.type.params) != 0 || len(p.type.results) != 0 {
-            diag.error(diags, m.file, p.span, "'main' must have no parameters and no return values")
+            diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' must have no parameters and no return values")
             return false
         }
         return run_proc(m, ir.Proc_Ref(i), diags, out, opts)
@@ -976,7 +976,11 @@ field_offset :: proc(base: ^types.Type, index: int) -> int {
 
 @(private = "file")
 runtime_error :: proc(interp: ^Interp, span: source.Span, format: string, args: ..any) -> bool {
-    diag.error(interp.diags, interp.m.file, span, format, ..args)
+    file := interp.m.file
+    if len(interp.frames) > 0 && interp.frames[len(interp.frames) - 1].p.file != nil {
+        file = interp.frames[len(interp.frames) - 1].p.file
+    }
+    diag.error(interp.diags, file, span, format, ..args)
     return false
 }
 

@@ -1,12 +1,20 @@
-// Name resolution and type checking for one file.
+// Name resolution and type checking across one or more files and modules.
 package check
 
 import "core:fmt"
+import "core:mem"
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
 import "seam:compiler/source"
 import "seam:compiler/types"
+
+Options :: struct {
+    module_paths:     []string,      // extra -module-path directories
+    std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
+    source_allocator: mem.Allocator, // where loaded Source_Files live (defaults to allocator)
+    parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
+}
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
 // written back as '%' by format procedures.
@@ -25,6 +33,7 @@ Entity_Kind :: enum u8 {
     Type,
     Proc, // a constant procedure: name :: (...) { ... }
     Builtin,
+    Module,
 }
 
 Entity_State :: enum u8 {
@@ -39,21 +48,28 @@ Builtin :: enum u8 {
 }
 
 Entity :: struct {
-    kind:    Entity_Kind,
-    state:   Entity_State,
-    name:    string,
-    span:    source.Span,
-    decl:    ^ast.Decl, // nil for built-in names, parameters and loop variables
-    index:   int,       // the position of the name in decl.names
-    type:    ^types.Type,
-    value:   Value, // Const
-    builtin: Builtin,
-    owner:   ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
+    kind:            Entity_Kind,
+    state:           Entity_State,
+    name:            string,
+    span:            source.Span,
+    file:            ^source.Source_File,
+    scope:           ^Scope,
+    module:          ^Module,
+    is_file_private: bool,
+    decl:            ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
+    index:           int,       // the position of the name in decl.names
+    type:            ^types.Type,
+    value:           Value,   // Const
+    mod:             ^Module, // Module
+    builtin:         Builtin,
+    owner:           ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
 }
 
 Scope :: struct {
     parent:   ^Scope,
     entities: map[string]^Entity,
+    imports:  [dynamic]^Module,
+    module:   ^Module, // non-nil on a file scope: looks up module exports before imports
 }
 
 Mode :: enum u8 {
@@ -64,12 +80,14 @@ Mode :: enum u8 {
     Const,
     Type,
     Builtin,
+    Module,
 }
 
 Operand :: struct {
     mode:    Mode,
     type:    ^types.Type,
     value:   Value,
+    mod:     ^Module,
     builtin: Builtin,
 }
 
@@ -77,7 +95,10 @@ Proc_Info :: struct {
     lit:             ^ast.Proc_Lit,
     type:            ^types.Type,
     params:          []^Entity,
+    file:            ^source.Source_File,
+    file_scope:      ^Scope,
     scope:           ^Scope, // the scope around the literal
+    module:          ^Module,
     no_bounds_check: bool,
 }
 
@@ -97,36 +118,53 @@ For_Info :: struct {
 // The results of the checker. The syntax tree is not changed.
 Checked_File :: struct {
     // The type of each expression. For a constant it is the type after the implicit conversion.
-    expr_types: map[^ast.Node]^types.Type,
+    expr_types:       map[^ast.Node]^types.Type,
     // The target type of a value that converts implicitly.
-    converts:   map[^ast.Node]^types.Type,
-    values:     map[^ast.Node]Value, // constant expressions
-    uses:       map[^ast.Ident]^Entity,
-    defs:       map[^ast.Ident]^Entity,
-    procs:      [dynamic]^Proc_Info, // in the order of their bodies
-    lits:       map[^ast.Proc_Lit]^Proc_Info,
-    fors:       map[^ast.For]For_Info,
-    globals:    [dynamic]^Entity,
-    table:      types.Table,
+    converts:         map[^ast.Node]^types.Type,
+    values:           map[^ast.Node]Value, // constant expressions
+    uses:             map[^ast.Ident]^Entity,
+    defs:             map[^ast.Ident]^Entity,
+    module_selectors: map[^ast.Selector]^Entity,
+    procs:            [dynamic]^Proc_Info, // in the order of their bodies
+    lits:             map[^ast.Proc_Lit]^Proc_Info,
+    fors:             map[^ast.For]For_Info,
+    globals:          [dynamic]^Entity,
+    table:            types.Table,
+}
+
+// Per-location cursor saved and restored across lazy resolution and procedure bodies.
+@(private)
+Check_Context :: struct {
+    file:        ^source.Source_File,
+    file_scope:  ^Scope,
+    scope:       ^Scope,
+    module:      ^Module,
+    proc_info:   ^Proc_Info,
+    loop_depth:  int,
+    defer_depth: int,
 }
 
 @(private)
 Checker :: struct {
-    file:        ^source.Source_File,
-    diags:       ^diag.Diagnostics,
-    out:         ^Checked_File,
-    universe:    ^Scope,
-    file_scope:  ^Scope,
-    scope:       ^Scope,
-    // State of the current procedure body.
-    proc_info:   ^Proc_Info,
-    loop_depth:  int,
-    defer_depth: int,
-    pending:     [dynamic]^Proc_Info, // bodies to check
+    using ctx:        Check_Context,
+    diags:            ^diag.Diagnostics,
+    out:              ^Checked_File,
+    universe:         ^Scope,
+    opts:             Options,
+    search_paths:     []string,
+    source_allocator: mem.Allocator,
+    parse_allocator:  mem.Allocator,
+    source_files:     map[string]^source.Source_File,
+    module_schemas:   map[string]Module_Schema,
+    module_cache:     map[string]^Module,
+    all_top_decls:    [dynamic]^Entity,
+    import_depth:     int,
+    pending:          [dynamic]^Proc_Info, // bodies to check
 }
 
-// Checks the declarations and procedure bodies of a file. All results live in allocator.
-check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator) -> ^Checked_File {
+// Checks a program starting from its entry file, following #load and #import directives.
+// All checker results live in allocator.
+check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator, opts := Options{}) -> ^Checked_File {
     context.allocator = allocator
     out := new(Checked_File)
     out.expr_types = make(map[^ast.Node]^types.Type)
@@ -134,44 +172,65 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.values = make(map[^ast.Node]Value)
     out.uses = make(map[^ast.Ident]^Entity)
     out.defs = make(map[^ast.Ident]^Entity)
+    out.module_selectors = make(map[^ast.Selector]^Entity)
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
     types.init(&out.table)
 
+    src_alloc   := opts.source_allocator.procedure != nil ? opts.source_allocator : allocator
+    parse_alloc := opts.parse_allocator.procedure != nil ? opts.parse_allocator : allocator
+
     c := Checker{
-        file  = file,
-        diags = diags,
-        out   = out,
+        ctx              = {file = file},
+        diags            = diags,
+        out              = out,
+        opts             = opts,
+        search_paths     = build_search_paths(file.path, opts),
+        source_allocator = src_alloc,
+        parse_allocator  = parse_alloc,
+        source_files     = make(map[string]^source.Source_File),
+        module_schemas   = make(map[string]Module_Schema),
+        module_cache     = make(map[string]^Module),
+        all_top_decls    = make([dynamic]^Entity),
+        pending          = make([dynamic]^Proc_Info),
     }
     c.universe = make_universe()
-    c.file_scope = new_scope(c.universe)
-    c.scope = c.file_scope
 
-    // Pass 1: names of the top-level declarations. Their order does not matter.
-    order := make([dynamic]^Entity, context.temp_allocator)
-    for stmt in root.stmts {
-        #partial switch s in stmt.derived {
-        case ^ast.Decl:
-            for e in declare_decl(&c, s) {
-                if e != nil {
-                    append(&order, e)
-                }
+    root_canon := canonical_path(file.path)
+    c.source_files[root_canon] = file
+
+    root_schema := extract_module_schema(&c, file, root)
+    c.module_schemas[root_canon] = root_schema
+    root_vals := make([]Value, len(root_schema.params))
+    for p, i in root_schema.params {
+        if p.has_default {
+            root_vals[i] = p.default_val
+        } else {
+            diag.error(diags, p.file, p.span, "module parameter '%s' has no default value", p.name)
+        }
+    }
+
+    root_mod := new_module(&c, "", root_canon, is_root = true)
+    c.module_cache[instance_key(root_canon, root_schema.params, root_vals)] = root_mod
+
+    load_module(&c, root_mod, file, root, root_schema, root_vals)
+
+    // Resolve all top-level declarations across all loaded modules and check all procedure bodies.
+    // Checking a body may trigger a local #import, adding new declarations and bodies.
+    decl_idx := 0
+    for decl_idx < len(c.all_top_decls) || len(c.pending) > 0 {
+        for decl_idx < len(c.all_top_decls) {
+            e := c.all_top_decls[decl_idx]
+            decl_idx += 1
+            resolve_entity(&c, e)
+            if e.kind == .Var {
+                append(&out.globals, e)
             }
-        case ^ast.Bad:
-        case:
-            not_supported_at_file_scope(&c, stmt)
         }
-    }
-    // Pass 2: resolve each name, then check the procedure bodies.
-    for e in order {
-        resolve_entity(&c, e)
-        if e.kind == .Var {
-            append(&out.globals, e)
+        if len(c.pending) > 0 {
+            info := pop_front(&c.pending)
+            check_proc_body(&c, info)
         }
-    }
-    for len(c.pending) > 0 {
-        info := pop_front(&c.pending)
-        check_proc_body(&c, info)
     }
     return out
 }
@@ -214,13 +273,62 @@ close_scope :: proc(c: ^Checker) {
 }
 
 @(private)
-lookup :: proc(s: ^Scope, name: string) -> ^Entity {
+Lookup_Result :: struct {
+    entity:    ^Entity,
+    ambiguous: bool,
+}
+
+@(private)
+lookup :: proc(s: ^Scope, name: string) -> Lookup_Result {
     for scope := s; scope != nil; scope = scope.parent {
         if e, ok := scope.entities[name]; ok {
-            return e
+            return {entity = e}
+        }
+        if scope.module != nil {
+            if e, ok := scope.module.export_scope.entities[name]; ok {
+                return {entity = e}
+            }
+            found: ^Entity
+            for m in scope.imports {
+                if e, ok := m.export_scope.entities[name]; ok {
+                    if found == nil {
+                        found = e
+                    } else if found != e {
+                        return {ambiguous = true}
+                    }
+                }
+            }
+            for m in scope.module.export_scope.imports {
+                if e, ok := m.export_scope.entities[name]; ok {
+                    if found == nil {
+                        found = e
+                    } else if found != e {
+                        return {ambiguous = true}
+                    }
+                }
+            }
+            if found != nil {
+                return {entity = found}
+            }
+            continue
+        }
+        if len(scope.imports) > 0 {
+            found: ^Entity
+            for m in scope.imports {
+                if e, ok := m.export_scope.entities[name]; ok {
+                    if found == nil {
+                        found = e
+                    } else if found != e {
+                        return {ambiguous = true}
+                    }
+                }
+            }
+            if found != nil {
+                return {entity = found}
+            }
         }
     }
-    return nil
+    return {}
 }
 
 // Adds an entity to the current scope. A second name in the same scope is an error.
@@ -243,6 +351,8 @@ new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity 
     e.kind = kind
     e.name = name.name
     e.span = name.span
+    e.file = c.file
+    e.module = c.module
     if c.proc_info != nil {
         e.owner = c.proc_info.lit
     }
@@ -288,7 +398,7 @@ resolve_entity :: proc(c: ^Checker, e: ^Entity) {
     case .Resolved:
         return
     case .Resolving:
-        error(c, e.span, "the declaration of '%s' depends on itself", e.name)
+        diag.error(c.diags, e.file != nil ? e.file : c.file, e.span, "the declaration of '%s' depends on itself", e.name)
         e.type = types.t_invalid
         e.state = .Resolved
         return
@@ -296,19 +406,18 @@ resolve_entity :: proc(c: ^Checker, e: ^Entity) {
     }
     e.state = .Resolving
 
-    // Declarations at file scope resolve in the file scope, outside of every procedure.
-    saved := c^
+    // Declarations at file scope resolve in their own file scope, outside of every procedure.
+    saved := c.ctx
     if e.owner == nil && e.decl != nil {
-        c.scope = c.file_scope
+        c.file = e.file
+        c.file_scope = e.scope
+        c.scope = e.scope
+        c.module = e.module
         c.proc_info = nil
         c.loop_depth = 0
         c.defer_depth = 0
     }
-    defer {
-        pending := c.pending
-        c^ = saved
-        c.pending = pending
-    }
+    defer c.ctx = saved
 
     d := e.decl
     if d.is_constant {
@@ -367,6 +476,14 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     case .Type:
         e.kind = .Type
         e.type = op.type
+        return
+    case .Module:
+        if declared != nil {
+            error(c, d.type.span, "a module import cannot have an explicit type")
+        }
+        e.kind = .Module
+        e.mod = op.mod
+        e.type = types.t_void
         return
     case .Builtin:
         error(c, value.span, "a built-in procedure cannot be a constant")
@@ -428,6 +545,10 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
 
     value := d.values[e.index]
     op    := check_expr(c, value, declared)
+    if op.mode == .Module {
+        error(c, value.span, "a module import must be a constant: use '::'")
+        return
+    }
     if e.owner == nil && op.mode != .Const && op.mode != .Invalid {
         // @Incomplete: non-constant global initializers need #run.
         error(c, value.span, "the value of a global variable must be a constant")
@@ -480,7 +601,10 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
     }
     info := new(Proc_Info)
     info.lit = lit
+    info.file = c.file
+    info.file_scope = c.file_scope
     info.scope = c.scope
+    info.module = c.module
     c.out.lits[lit] = info
 
     pt := lit.type
@@ -500,6 +624,8 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
         e.state = .Resolved
         e.name = f.name.name
         e.span = f.name.span
+        e.file = c.file
+        e.module = c.module
         e.type = info.type.params[i] if i < len(info.type.params) else types.t_invalid
         e.owner = lit
         c.out.defs[f.name] = e
@@ -566,13 +692,12 @@ check_default :: proc(c: ^Checker, op: Operand, node: ^ast.Node) {
 
 @(private)
 check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
-    saved := c^
-    defer {
-        pending := c.pending
-        c^ = saved
-        c.pending = pending
-    }
+    saved := c.ctx
+    defer c.ctx = saved
+    c.file = info.file
+    c.file_scope = info.file_scope
     c.scope = new_scope(info.scope)
+    c.module = info.module
     c.proc_info = info
     c.loop_depth = 0
     c.defer_depth = 0

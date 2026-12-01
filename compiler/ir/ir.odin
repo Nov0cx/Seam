@@ -144,6 +144,7 @@ Proc :: struct {
     slots:     [dynamic]Slot_Info,
     blocks:    [dynamic]Block,
     reg_types: [dynamic]^types.Type, // indexed by Reg
+    file:      ^source.Source_File,  // nil falls back to Module.file
     span:      source.Span,
 }
 

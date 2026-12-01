@@ -812,3 +812,43 @@ runtime_object_is_cached :: proc(t: ^testing.T) {
     }
     testing.expect_value(t, info2.modification_time._nsec, info1.modification_time._nsec)
 }
+
+// Multi-file programs emit distinct DIFile metadata per file and report trap locations in the right file.
+@(test)
+multi_file_debug_info_and_traps :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    dir := make_test_dir(t, "multi_dbg")
+    defer os.remove_all(dir)
+
+    mod_dir, _ := os.join_path({dir, "modules", "Mod"}, context.temp_allocator)
+    os.make_directory_all(mod_dir)
+
+    mod_path, _  := os.join_path({mod_dir, "mod.sm"}, context.temp_allocator)
+    main_path, _ := os.join_path({dir, "main.sm"}, context.temp_allocator)
+    if werr := os.write_entire_file(mod_path, transmute([]byte)string("div :: (a: s32, b: s32) -> s32 {\n    return a / b;\n}\n")); werr != nil {
+        testing.fail_now(t, "cannot write mod.sm")
+    }
+    if werr := os.write_entire_file(main_path, transmute([]byte)string("M :: #import \"Mod\";\nmain :: () { print(\"%\\n\", M.div(8, 2)); }\n")); werr != nil {
+        testing.fail_now(t, "cannot write main.sm")
+    }
+
+    file, lerr := source.load_file(main_path)
+    if lerr != nil {
+        testing.fail_now(t, "cannot load main.sm")
+    }
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root := parser.parse_file(file, &diags)
+    testing.expect_value(t, diags.error_count, 0)
+    checked := check.check_file(file, root, &diags)
+    testing.expect_value(t, diags.error_count, 0)
+    m := lower.lower_file(file, checked)
+
+    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
+    testing.expect(t, ok)
+    testing.expect(t, strings.contains(ll, "!DIFile(filename: \"main.sm\""))
+    testing.expect(t, strings.contains(ll, "!DIFile(filename: \"mod.sm\""))
+    testing.expect(t, strings.contains(ll, "@.seam.file.1 = private unnamed_addr constant"))
+}

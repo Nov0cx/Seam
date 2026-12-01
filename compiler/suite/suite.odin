@@ -21,9 +21,10 @@ import "seam:compiler/parser"
 import "seam:compiler/source"
 
 Options :: struct {
-    dir:        string, // root directory holding run/ and error/ (default "tests")
-    clang_path: string, // empty searches PATH
-    runtime_c:  string, // empty uses default lookup
+    dir:          string,   // root directory holding run/ and error/ (default "tests")
+    clang_path:   string,   // empty searches PATH
+    runtime_c:    string,   // empty uses default lookup
+    module_paths: []string, // extra -module-path directories
 }
 
 Failure :: struct {
@@ -95,7 +96,7 @@ run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator)
 
         for path, idx in run_files {
             s.run_total += 1
-            if run_one_program(&s, path, idx, have_clang, clang_exe, opts.runtime_c, tmp_dir, allocator) {
+            if run_one_program(&s, path, idx, have_clang, clang_exe, opts.runtime_c, tmp_dir, opts.module_paths, allocator) {
                 s.run_passed += 1
             }
         }
@@ -106,7 +107,7 @@ run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator)
         err_files := collect_sm_files(err_dir, context.temp_allocator)
         for path in err_files {
             s.error_total += 1
-            if run_one_error_test(&s, path, allocator) {
+            if run_one_error_test(&s, path, opts.module_paths, allocator) {
                 s.error_passed += 1
             }
         }
@@ -128,13 +129,16 @@ add_failure :: proc(s: ^Summary, path, kind, message: string, allocator: runtime
     })
 }
 
+// Collects top-level .sm files directly inside dir (subdirectories hold modules and loaded helpers).
 @(private = "file")
 collect_sm_files :: proc(dir: string, allocator := context.allocator) -> []string {
-    paths := make([dynamic]string, allocator)
-    w     := os.walker_create(dir)
-    defer os.walker_destroy(&w)
-    for info in os.walker_walk(&w) {
-        if info.type != .Directory && strings.has_suffix(info.fullpath, ".sm") {
+    paths        := make([dynamic]string, allocator)
+    entries, err := os.read_all_directory_by_path(dir, context.temp_allocator)
+    if err != nil {
+        return paths[:]
+    }
+    for info in entries {
+        if info.type != .Directory && strings.has_suffix(info.name, ".sm") {
             append(&paths, strings.clone(info.fullpath, allocator))
         }
     }
@@ -216,7 +220,7 @@ parse_expected_errors :: proc(text: string, allocator := context.allocator) -> (
 }
 
 @(private = "file")
-run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, clang_exe, runtime_c, tmp_dir: string, out_alloc: runtime.Allocator) -> bool {
+run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, clang_exe, runtime_c, tmp_dir: string, module_paths: []string, out_alloc: runtime.Allocator) -> bool {
     arena: vmem.Arena
     if vmem.arena_init_growing(&arena) != nil {
         add_failure(s, path, "io", "out of memory", out_alloc)
@@ -246,7 +250,11 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         return false
     }
 
-    checked := check.check_file(file, root, &diags, alloc)
+    checked := check.check_file(file, root, &diags, alloc, check.Options{
+        module_paths     = module_paths,
+        source_allocator = alloc,
+        parse_allocator  = alloc,
+    })
     if diags.error_count > 0 {
         add_failure(s, path, "check", strings.trim_space(diag.to_string(&diags, alloc)), out_alloc)
         return false
@@ -316,7 +324,7 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
 }
 
 @(private = "file")
-run_one_error_test :: proc(s: ^Summary, path: string, out_alloc: runtime.Allocator) -> bool {
+run_one_error_test :: proc(s: ^Summary, path: string, module_paths: []string, out_alloc: runtime.Allocator) -> bool {
     arena: vmem.Arena
     if vmem.arena_init_growing(&arena) != nil {
         add_failure(s, path, "io", "out of memory", out_alloc)
@@ -342,7 +350,11 @@ run_one_error_test :: proc(s: ^Summary, path: string, out_alloc: runtime.Allocat
 
     root := parser.parse_file(file, &diags, alloc)
     if diags.error_count == 0 {
-        check.check_file(file, root, &diags, alloc)
+        check.check_file(file, root, &diags, alloc, check.Options{
+            module_paths     = module_paths,
+            source_allocator = alloc,
+            parse_allocator  = alloc,
+        })
     }
 
     Actual :: struct {

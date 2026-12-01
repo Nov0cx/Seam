@@ -69,6 +69,8 @@ Emitter :: struct {
     struct_names:  map[string]int,
     print_enums:   [dynamic]Enum_Entry,
     print_enum_id: map[^types.Type]int,
+    source_files:  [dynamic]^source.Source_File,
+    file_index:    map[^source.Source_File]int,
     // Debug metadata state.
     debug_enabled: bool,
     next_md:       int,
@@ -76,6 +78,7 @@ Emitter :: struct {
     file_id:       int,
     sub_type_id:   int,
     empty_md_id:   int,
+    file_md_ids:   []int,
     proc_sp_ids:   []int,
     loc_map:       map[Loc_Key]int,
     locs:          [dynamic]Loc_Entry,
@@ -97,7 +100,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
                 continue
             }
             if len(p.type.params) != 0 || len(p.type.results) != 0 {
-                diag.error(diags, m.file, p.span, "'main' must have no parameters and no return values")
+                diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' must have no parameters and no return values")
                 return "", false
             }
             main_ref = ir.Proc_Ref(i)
@@ -119,11 +122,14 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         struct_names  = make(map[string]int, context.temp_allocator),
         print_enums   = make([dynamic]Enum_Entry, context.temp_allocator),
         print_enum_id = make(map[^types.Type]int, context.temp_allocator),
+        source_files  = make([dynamic]^source.Source_File, context.temp_allocator),
+        file_index    = make(map[^source.Source_File]int, context.temp_allocator),
         debug_enabled = opts.emit_debug && m.file != nil,
         loc_map       = make(map[Loc_Key]int, context.temp_allocator),
         locs          = make([dynamic]Loc_Entry, context.temp_allocator),
     }
 
+    collect_source_files(&e)
     collect_module_info(&e)
     if e.debug_enabled {
         init_debug_ids(&e)
@@ -314,9 +320,13 @@ declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) noreturn
 @(private = "file")
 emit_strings :: proc(e: ^Emitter) {
     wrote := false
-    if e.m.file != nil {
-        fmt.sbprintf(&e.b, "@.seam.file = private unnamed_addr constant [%d x i8] c\"", len(e.m.file.path) + 1)
-        write_escaped(&e.b, e.m.file.path)
+    for f, i in e.source_files {
+        if i == 0 {
+            fmt.sbprintf(&e.b, "@.seam.file = private unnamed_addr constant [%d x i8] c\"", len(f.path) + 1)
+        } else {
+            fmt.sbprintf(&e.b, "@.seam.file.%d = private unnamed_addr constant [%d x i8] c\"", i, len(f.path) + 1)
+        }
+        write_escaped(&e.b, f.path)
         strings.write_string(&e.b, "\\00\", align 1\n")
         wrote = true
     }
@@ -590,11 +600,14 @@ emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
 
 @(private = "file")
 trap_location :: proc(e: ^Emitter, span: source.Span) -> (file_ptr: string, line: int, col: int) {
-    if e.m.file == nil {
+    f := e.p != nil && e.p.file != nil ? e.p.file : e.m.file
+    if f == nil {
         return "null", 0, 0
     }
-    lc := source.line_col(e.m.file, span.lo)
-    return "@.seam.file", lc.line, lc.col
+    lc  := source.line_col(f, span.lo)
+    idx := e.file_index[f]
+    sym := idx == 0 ? "@.seam.file" : fmt.tprintf("@.seam.file.%d", idx)
+    return sym, lc.line, lc.col
 }
 
 // Emits integer division or remainder. Traps on division by zero in all builds,
@@ -1410,10 +1423,28 @@ write_dbg_end :: proc(e: ^Emitter) {
 }
 
 @(private = "file")
+collect_source_files :: proc(e: ^Emitter) {
+    add_file :: proc(e: ^Emitter, f: ^source.Source_File) {
+        if f == nil {
+            return
+        }
+        if _, exists := e.file_index[f]; exists {
+            return
+        }
+        e.file_index[f] = len(e.source_files)
+        append(&e.source_files, f)
+    }
+    add_file(e, e.m.file)
+    for p in e.m.procs {
+        add_file(e, p.file)
+    }
+}
+
+@(private = "file")
 init_debug_ids :: proc(e: ^Emitter) {
     // Fixed IDs:
     // !0 = DICompileUnit
-    // !1 = DIFile
+    // !1 = DIFile (entry file)
     // !2 = Debug format module flag (CodeView or Dwarf Version)
     // !3 = Debug Info Version
     // !4 = uwtable module flag
@@ -1425,6 +1456,15 @@ init_debug_ids :: proc(e: ^Emitter) {
     e.empty_md_id = 6
     e.next_md = 7
 
+    e.file_md_ids = make([]int, len(e.source_files), context.temp_allocator)
+    if len(e.source_files) > 0 {
+        e.file_md_ids[0] = e.file_id
+    }
+    for i in 1 ..< len(e.source_files) {
+        e.file_md_ids[i] = e.next_md
+        e.next_md += 1
+    }
+
     e.proc_sp_ids = make([]int, len(e.m.procs), context.temp_allocator)
     for i in 0 ..< len(e.m.procs) {
         e.proc_sp_ids[i] = e.next_md
@@ -1434,7 +1474,8 @@ init_debug_ids :: proc(e: ^Emitter) {
 
 @(private = "file")
 get_loc_id :: proc(e: ^Emitter, sp_id: int, span: source.Span) -> int {
-    lc  := source.line_col(e.m.file, span.lo)
+    f   := e.p != nil && e.p.file != nil ? e.p.file : e.m.file
+    lc  := source.line_col(f, span.lo)
     key := Loc_Key{sp_id = sp_id, line = lc.line, col = lc.col}
     if id, exists := e.loc_map[key]; exists {
         return id
@@ -1447,8 +1488,8 @@ get_loc_id :: proc(e: ^Emitter, sp_id: int, span: source.Span) -> int {
 }
 
 @(private = "file")
-emit_debug_metadata :: proc(e: ^Emitter) {
-    file_path := e.m.file.path
+write_di_file :: proc(e: ^Emitter, md_id: int, path: string) {
+    file_path := path
     if os.exists(file_path) {
         if abs, err := os.get_absolute_path(file_path, context.temp_allocator); err == nil {
             file_path = abs
@@ -1464,17 +1505,21 @@ emit_debug_metadata :: proc(e: ^Emitter) {
             dir = dir[:len(dir) - 1]
         }
     }
+    fmt.sbprintf(&e.b, "!%d = !DIFile(filename: \"", md_id)
+    write_escaped(&e.b, name)
+    strings.write_string(&e.b, "\", directory: \"")
+    write_escaped(&e.b, dir)
+    strings.write_string(&e.b, "\")\n")
+}
 
+@(private = "file")
+emit_debug_metadata :: proc(e: ^Emitter) {
     use_codeview := e.opts.debug_format == .CodeView || (e.opts.debug_format == .Default && ODIN_OS == .Windows)
 
     strings.write_string(&e.b, "\n!llvm.dbg.cu = !{!0}\n")
     strings.write_string(&e.b, "!llvm.module.flags = !{!2, !3, !4}\n\n")
     fmt.sbprintf(&e.b, "!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: \"seam\", isOptimized: %s, runtimeVersion: 0, emissionKind: FullDebug)\n", e.opts.release ? "true" : "false")
-    strings.write_string(&e.b, "!1 = !DIFile(filename: \"")
-    write_escaped(&e.b, name)
-    strings.write_string(&e.b, "\", directory: \"")
-    write_escaped(&e.b, dir)
-    strings.write_string(&e.b, "\")\n")
+    write_di_file(e, 1, e.source_files[0].path)
     if use_codeview {
         strings.write_string(&e.b, "!2 = !{i32 2, !\"CodeView\", i32 1}\n")
     } else {
@@ -1485,13 +1530,19 @@ emit_debug_metadata :: proc(e: ^Emitter) {
     strings.write_string(&e.b, "!5 = !DISubroutineType(types: !6)\n")
     strings.write_string(&e.b, "!6 = !{}\n")
 
+    for i in 1 ..< len(e.source_files) {
+        write_di_file(e, e.file_md_ids[i], e.source_files[i].path)
+    }
+
     for p, i in e.m.procs {
-        lc := source.line_col(e.m.file, p.span.lo)
+        pf   := p.file != nil ? p.file : e.m.file
+        f_md := e.file_md_ids[e.file_index[pf]]
+        lc   := source.line_col(pf, p.span.lo)
         fmt.sbprintf(&e.b, "!%d = distinct !DISubprogram(name: \"", e.proc_sp_ids[i])
         write_escaped(&e.b, p.name)
         strings.write_string(&e.b, "\", linkageName: \"seam.")
         write_escaped(&e.b, p.name)
-        fmt.sbprintf(&e.b, "\", scope: !1, file: !1, line: %d, type: !5, scopeLine: %d, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0, retainedNodes: !6)\n", lc.line, lc.line)
+        fmt.sbprintf(&e.b, "\", scope: !%d, file: !%d, line: %d, type: !5, scopeLine: %d, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0, retainedNodes: !6)\n", f_md, f_md, lc.line, lc.line)
     }
 
     for loc in e.locs {

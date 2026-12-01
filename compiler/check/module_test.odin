@@ -1,0 +1,380 @@
+package check
+
+import "core:fmt"
+import "core:log"
+import "core:os"
+import "core:strings"
+import "core:testing"
+
+import "seam:compiler/diag"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+
+@(private = "file")
+File_Spec :: struct {
+    rel_path: string,
+    content:  string,
+}
+
+@(private = "file")
+make_temp_project :: proc(t: ^testing.T, tag: string, files: []File_Spec, loc := #caller_location) -> string {
+    tmp, err := os.temp_directory(context.temp_allocator)
+    if err != nil {
+        testing.fail_now(t, "cannot get temp directory", loc)
+    }
+    root, _ := os.join_path({tmp, fmt.tprintf("seam-mod-test-%s-%d", tag, os.get_pid())}, context.temp_allocator)
+    os.remove_all(root)
+    if mk_err := os.make_directory_all(root); mk_err != nil {
+        testing.fail_now(t, "cannot create temp project directory", loc)
+    }
+    for f in files {
+        full, _ := os.join_path({root, f.rel_path}, context.temp_allocator)
+        dir, _  := os.split_path(full)
+        if dir != "" {
+            if derr := os.make_directory_all(dir); derr != nil {
+                testing.fail_now(t, fmt.tprintf("cannot create dir for %s", f.rel_path), loc)
+            }
+        }
+        if werr := os.write_entire_file(full, transmute([]byte)f.content); werr != nil {
+            testing.fail_now(t, fmt.tprintf("cannot write %s", f.rel_path), loc)
+        }
+    }
+    return root
+}
+
+@(private = "file")
+check_project :: proc(t: ^testing.T, root, entry_rel: string, opts := Options{}, loc := #caller_location) -> diag.Diagnostics {
+    entry_path, _ := os.join_path({root, entry_rel}, context.temp_allocator)
+    file, err     := source.load_file(entry_path, context.temp_allocator)
+    if err != nil {
+        testing.fail_now(t, fmt.tprintf("cannot load entry file %s", entry_path), loc)
+    }
+    diags: diag.Diagnostics
+    diag.init(&diags, context.temp_allocator)
+    ast_root := parser.parse_file(file, &diags, context.temp_allocator)
+    if diags.error_count == 0 {
+        o := opts
+        o.source_allocator = context.temp_allocator
+        o.parse_allocator = context.temp_allocator
+        check_file(file, ast_root, &diags, context.temp_allocator, o)
+    }
+    return diags
+}
+
+@(private = "file")
+expect_project_ok :: proc(t: ^testing.T, root, entry_rel: string, opts := Options{}, loc := #caller_location) {
+    diags := check_project(t, root, entry_rel, opts, loc)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags, context.temp_allocator), loc)
+    }
+}
+
+@(private = "file")
+expect_project_error :: proc(t: ^testing.T, root, entry_rel: string, substr: string, opts := Options{}, loc := #caller_location) {
+    diags := check_project(t, root, entry_rel, opts, loc)
+    if diags.error_count == 0 {
+        testing.fail_now(t, fmt.tprintf("expected an error containing %q, but checking succeeded", substr), loc)
+    }
+    for d in diags.list {
+        if d.severity == .Error && strings.contains(d.message, substr) {
+            return
+        }
+    }
+    log.error(diag.to_string(&diags, context.temp_allocator), location = loc)
+    testing.fail_now(t, fmt.tprintf("no error contained %q", substr), loc)
+}
+
+@(test)
+module_search_paths_and_precedence :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "search", {
+        // Local modules/ next to program: single-file, folder/<lower>.sm, folder/module.sm, and override of -module-path.
+        {
+            "app/main.sm",
+            `
+Single :: #import "Single";
+Lower  :: #import "Lower";
+Jai    :: #import "Jai";
+Extra  :: #import "Extra";
+Std    :: #import "Std_Only";
+Over   :: #import "Override";
+
+main :: () {
+    a: s64 = Single.V + Lower.V + Jai.V + Extra.V + Std.V;
+    // Override resolves to local modules/ (V = 1), not -module-path (V = 2) or std (V = 3).
+    arr: [Over.V] u8;
+    _ = a;
+    _ = arr.count;
+}
+`,
+        },
+        {"app/modules/Single.sm", "V :: 10;\n"},
+        {"app/modules/Lower/lower.sm", "V :: 20;\n"},
+        {"app/modules/Jai/module.sm", "V :: 30;\n"},
+        {"app/modules/Override/override.sm", "V :: 1;\n"},
+        // -module-path directory.
+        {"extra_mods/Extra/extra.sm", "V :: 40;\n"},
+        {"extra_mods/Override/override.sm", "V :: 2;\n"},
+        {"extra_mods/Over_Std/over_std.sm", "V :: 2;\n"},
+        // Standard modules directory.
+        {"std_mods/Std_Only/std_only.sm", "V :: 50;\n"},
+        {"std_mods/Override/override.sm", "V :: 3;\n"},
+        {"std_mods/Over_Std/over_std.sm", "V :: 3;\n"},
+        // Interface-only module should produce a clear message.
+        {"app/modules/Iface/iface.smi", "#interface Iface;\n"},
+        {"app/use_iface.sm", "#import \"Iface\";\n"},
+        {"app/use_missing.sm", "#import \"Does_Not_Exist\";\n"},
+    })
+    defer os.remove_all(root)
+
+    extra_dir, _ := os.join_path({root, "extra_mods"}, context.temp_allocator)
+    std_dir, _   := os.join_path({root, "std_mods"}, context.temp_allocator)
+    opts         := Options{module_paths = {extra_dir}, std_modules_dir = std_dir}
+
+    expect_project_ok(t, root, "app/main.sm", opts)
+    expect_project_error(t, root, "app/use_iface.sm", "interface module 'Iface' (.smi) is not supported yet", opts)
+    expect_project_error(t, root, "app/use_missing.sm", "cannot find module 'Does_Not_Exist'", opts)
+}
+
+@(test)
+load_order_cycles_and_scope_file :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "load_scope", {
+        // Mutual references across #load, nested relative #load, diamond & cyclic #load, and #scope_file isolation.
+        {
+            "main.sm",
+            `
+#load "sub/a.sm";
+#load "b.sm";
+
+A_FROM_MAIN :: B_VAL + SUB_VAL;
+
+#scope_file
+PRIVATE :: 1;
+helper :: () -> s32 { return 10; }
+
+#scope_export
+main :: () {
+    x: s32 = helper() + b_helper() + sub_call(3);
+    p := Pair.{a = A_FROM_MAIN, b = PRIVATE};
+    _ = x;
+    _ = p;
+}
+`,
+        },
+        {
+            "b.sm",
+            `
+#load "main.sm"; // cyclic load deduplicates
+#load "sub/common.sm";
+
+B_VAL :: COMMON_VAL + 5;
+Pair :: struct { a: s64; b: s64; }
+
+#scope_file
+PRIVATE :: 2;
+helper :: () -> s32 { return 20; }
+
+#scope_export
+b_helper :: () -> s32 { return helper() + cast(s32) PRIVATE; }
+`,
+        },
+        {
+            "sub/a.sm",
+            `
+#load "common.sm"; // relative to sub/, diamond with b.sm
+
+SUB_VAL :: COMMON_VAL * 2;
+sub_call :: (n: s32) -> s32 {
+    if n <= 0  return 0;
+    return n + sub_call(n - 1);
+}
+`,
+        },
+        {"sub/common.sm", "COMMON_VAL :: 7;\n"},
+        // Error: accessing #scope_file symbol from another file.
+        {"err_priv.sm", "#load \"b.sm\";\nX :: PRIVATE;\n"},
+        // Error: cross-file constant cycle.
+        {"cyc_a.sm", "#load \"cyc_b.sm\";\nCA :: CB;\n"},
+        {"cyc_b.sm", "CB :: CA;\n"},
+        // Error: duplicate in same file between export and #scope_file.
+        {"dup_same.sm", "DUP :: 1;\n#scope_file\nDUP :: 2;\n"},
+        // Error: missing #load target.
+        {"missing_load.sm", "#load \"no_such_file.sm\";\n"},
+    })
+    defer os.remove_all(root)
+
+    expect_project_ok(t, root, "main.sm")
+    expect_project_error(t, root, "err_priv.sm", "undeclared name 'PRIVATE'")
+    expect_project_error(t, root, "cyc_a.sm", "depends on itself")
+    expect_project_error(t, root, "dup_same.sm", "declared more than once")
+    expect_project_error(t, root, "missing_load.sm", "cannot load 'no_such_file.sm'")
+}
+
+@(test)
+imports_visibility_ambiguity_and_cycles :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "imports", {
+        // Mutual #import between ModA and ModB, non-transitive bare #import, and ambiguity detection.
+        {
+            "modules/ModA/moda.sm",
+            `
+#import "ModB";
+#import "Internal"; // not re-exported to importers of ModA
+
+from_a :: (n: s32) -> s32 {
+    if n <= 0  return INTERNAL_CONST;
+    return from_b(n - 1);
+}
+SHARED :: 1;
+`,
+        },
+        {
+            "modules/ModB/modb.sm",
+            `
+#import "ModA";
+
+from_b :: (n: s32) -> s32 {
+    if n <= 0  return 0;
+    return from_a(n - 1);
+}
+SHARED :: 2;
+`,
+        },
+        {"modules/Internal/internal.sm", "INTERNAL_CONST :: 99;\n"},
+        // Valid: both ModA and ModB imported, SHARED is not referenced; local shadowing works; local #import works.
+        {
+            "ok.sm",
+            `
+#import "ModA";
+#import "ModB";
+
+main :: () {
+    A :: #import "ModA";
+    x := from_a(3) + A.SHARED;
+    {
+        #import "Internal";
+        y := INTERNAL_CONST;
+        _ = y;
+    }
+    _ = x;
+}
+`,
+        },
+        // Error: ambiguous reference to SHARED.
+        {"err_ambig.sm", "#import \"ModA\";\n#import \"ModB\";\nX :: SHARED;\n"},
+        // Error: ModA does not re-export Internal.
+        {"err_nontrans.sm", "#import \"ModA\";\nX :: INTERNAL_CONST;\n"},
+        // Error: using := instead of :: on #import.
+        {"err_var_import.sm", "M := #import \"ModA\";\n"},
+    })
+    defer os.remove_all(root)
+
+    expect_project_ok(t, root, "ok.sm")
+    expect_project_error(t, root, "err_ambig.sm", "ambiguous")
+    expect_project_error(t, root, "err_nontrans.sm", "undeclared name 'INTERNAL_CONST'")
+    expect_project_error(t, root, "err_var_import.sm", "must be a constant: use '::'")
+}
+
+@(test)
+module_parameters_and_instance_identity :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "params", {
+        {
+            "modules/Buf/buf.sm",
+            `
+#module_parameters(N: s64 = 4, TAG := "def");
+
+Buf :: struct {
+    data: [N] s32;
+}
+size :: () -> s64 { return N; }
+tag  :: () -> string { return TAG; }
+`,
+        },
+        {
+            "modules/Req/req.sm",
+            `
+#module_parameters(K: s32, M := 2);
+VAL :: K * cast(s32) M;
+`,
+        },
+        {"modules/NoParam/noparam.sm", "X :: 1;\n"},
+        // Valid: defaults, named, positional, out-of-order constant, same-instance type identity.
+        {
+            "ok.sm",
+            `
+A :: #import "Buf";
+B :: #import "Buf"(N = 4, TAG = "def");
+C :: #import "Buf"(8, TAG = "eight");
+R :: #import "Req"(K = LATE_K);
+
+LATE_K :: 5;
+
+main :: () {
+    x: A.Buf;
+    y: B.Buf;
+    x = y; // identical instances
+    z: C.Buf;
+    k: s32 = R.VAL;
+    _ = x;
+    _ = z;
+    _ = k;
+}
+`,
+        },
+        // Error: different parameter instances have distinct nominal struct types.
+        {
+            "err_diff_inst.sm",
+            `
+A :: #import "Buf"(N = 4);
+B :: #import "Buf"(N = 8);
+main :: () { a: A.Buf; b: B.Buf; a = b; }
+`,
+        },
+        // Error: #distinct creates a separate instance even with identical arguments.
+        {
+            "err_distinct.sm",
+            `
+A :: #import "Buf"(N = 4);
+B :: #import "Buf"(N = 4) #distinct;
+main :: () { a: A.Buf; b: B.Buf; a = b; }
+`,
+        },
+        // Error: missing required parameter.
+        {"err_missing_req.sm", "R :: #import \"Req\";\n"},
+        // Error: unknown parameter name.
+        {"err_unknown.sm", "A :: #import \"Buf\"(NOPE = 1);\n"},
+        // Error: duplicate parameter.
+        {"err_dup_arg.sm", "A :: #import \"Buf\"(N = 4, N = 8);\n"},
+        // Error: positional after named.
+        {"err_pos_after_named.sm", "A :: #import \"Buf\"(N = 4, \"x\");\n"},
+        // Error: passing arg to parameterless module.
+        {"err_no_params.sm", "A :: #import \"NoParam\"(1);\n"},
+        // Error: non-constant argument.
+        {"err_non_const.sm", "g: s64 = 4;\nA :: #import \"Buf\"(N = g);\n"},
+        // Error: type argument not supported yet in phase 1.
+        {"err_type_arg.sm", "A :: #import \"Buf\"(N = s64);\n"},
+        // Error: #module_parameters inside a #loaded file.
+        {"modules/BadLoad/badload.sm", "#load \"part.sm\";\n"},
+        {"modules/BadLoad/part.sm", "#module_parameters(N := 1);\n"},
+        {"err_param_in_loaded.sm", "B :: #import \"BadLoad\";\n"},
+    })
+    defer os.remove_all(root)
+
+    expect_project_ok(t, root, "ok.sm")
+    expect_project_error(t, root, "err_diff_inst.sm", "cannot convert Buf to Buf")
+    expect_project_error(t, root, "err_distinct.sm", "cannot convert Buf to Buf")
+    expect_project_error(t, root, "err_missing_req.sm", "missing required module parameter 'K'")
+    expect_project_error(t, root, "err_unknown.sm", "has no parameter 'NOPE'")
+    expect_project_error(t, root, "err_dup_arg.sm", "given more than once")
+    expect_project_error(t, root, "err_pos_after_named.sm", "positional argument cannot follow a named argument")
+    expect_project_error(t, root, "err_no_params.sm", "takes no parameters")
+    expect_project_error(t, root, "err_non_const.sm", "must be a constant")
+    expect_project_error(t, root, "err_type_arg.sm", "not supported yet")
+    expect_project_error(t, root, "err_param_in_loaded.sm", "only allowed in the module's entry file")
+}

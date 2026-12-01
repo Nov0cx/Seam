@@ -26,13 +26,16 @@ commands:
     tokens <file>       print the tokens of a file
     parse <file>        print the syntax tree of a file
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
-    typecheck <file>    parse and type check one file
-    ir <file>           print the Seam IR of one file
+    typecheck <file>    parse and type check a program
+                        flags: -module-path <dir>
+    ir <file>           print the Seam IR of a program
+                        flags: -module-path <dir>
     run <file>          run the main procedure in the interpreter
-    build <file>        compile one file through LLVM to an executable
-                        flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll
+                        flags: -module-path <dir>
+    build <file>        compile a program through LLVM to an executable
+                        flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll, -module-path <dir>
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
-                        flags: -clang <path>
+                        flags: -clang <path>, -module-path <dir>
 `
 
 main :: proc() {
@@ -68,6 +71,7 @@ run :: proc(args: []string) -> int {
         if !ok {
             return 2
         }
+        defer delete(opts.module_paths)
         summary := suite.run_suite(opts, os.to_stream(os.stdout))
         defer suite.destroy_summary(&summary)
         return len(summary.failures) > 0 ? 1 : 0
@@ -91,7 +95,7 @@ run :: proc(args: []string) -> int {
     diag.init(&diags)
 
     if command == "build" {
-        path, opts, ok := parse_build_args(args[2:])
+        path, opts, module_paths, ok := parse_build_args(args[2:])
         if !ok {
             return 2
         }
@@ -99,7 +103,7 @@ run :: proc(args: []string) -> int {
         if !loaded {
             return 1
         }
-        if !build_file(file, &diags, opts) {
+        if !build_file(file, &diags, opts, module_paths) {
             diag.write_all(os.to_stream(os.stderr), &diags)
             return 1
         }
@@ -107,58 +111,76 @@ run :: proc(args: []string) -> int {
         return diags.error_count > 0 ? 1 : 0
     }
 
-    if len(args) != 3 {
-        fmt.eprint(USAGE)
-        return 2
-    }
-    path := args[2]
-
     switch command {
     case "tokens":
-        file, ok := load(path)
+        if len(args) != 3 {
+            fmt.eprint(USAGE)
+            return 2
+        }
+        file, ok := load(args[2])
         if !ok {
             return 1
         }
         tokens := lexer.tokenize(file, &diags)
         print_tokens(file, tokens)
     case "parse":
-        file, ok := load(path)
+        if len(args) != 3 {
+            fmt.eprint(USAGE)
+            return 2
+        }
+        file, ok := load(args[2])
         if !ok {
             return 1
         }
         root := parser.parse_file(file, &diags)
         fmt.print(ast.to_string(root))
     case "typecheck":
-        file, ok := load(path)
+        path, module_paths, ok := parse_program_args(command, args[2:])
         if !ok {
+            return 2
+        }
+        file, loaded := load(path)
+        if !loaded {
             return 1
         }
         root := parser.parse_file(file, &diags)
         if diags.error_count == 0 {
-            check.check_file(file, root, &diags)
+            check.check_file(file, root, &diags, context.allocator, check.Options{module_paths = module_paths})
         }
     case "ir":
-        file, ok := load(path)
+        path, module_paths, ok := parse_program_args(command, args[2:])
         if !ok {
+            return 2
+        }
+        file, loaded := load(path)
+        if !loaded {
             return 1
         }
         root := parser.parse_file(file, &diags)
         if diags.error_count == 0 {
-            checked := check.check_file(file, root, &diags)
+            checked := check.check_file(file, root, &diags, context.allocator, check.Options{module_paths = module_paths})
             if diags.error_count == 0 {
                 fmt.print(ir.to_string(lower.lower_file(file, checked)))
             }
         }
     case "run":
-        file, ok := load(path)
+        path, module_paths, ok := parse_program_args(command, args[2:])
         if !ok {
+            return 2
+        }
+        file, loaded := load(path)
+        if !loaded {
             return 1
         }
-        if !run_file(file, &diags) {
+        if !run_file(file, &diags, module_paths) {
             return 1
         }
     case "check":
-        if !check_files(path, &diags) {
+        if len(args) != 3 {
+            fmt.eprint(USAGE)
+            return 2
+        }
+        if !check_files(args[2], &diags) {
             return 1
         }
     case:
@@ -171,7 +193,9 @@ run :: proc(args: []string) -> int {
 }
 
 // Parses, checks, lowers and interprets 'main' with one arena per phase.
-run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
+run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, module_paths: []string) -> bool {
+    source_alloc := context.allocator
+
     parse_arena: vmem.Arena
     if vmem.arena_init_growing(&parse_arena) != nil {
         fmt.eprintln("error: out of memory")
@@ -182,7 +206,8 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
         vmem.arena_destroy(&parse_arena)
     }
 
-    root := parser.parse_file(file, diags, vmem.arena_allocator(&parse_arena))
+    parse_alloc := vmem.arena_allocator(&parse_arena)
+    root        := parser.parse_file(file, diags, parse_alloc)
     if diags.error_count > 0 {
         return true
     }
@@ -194,7 +219,11 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
     }
     defer vmem.arena_destroy(&check_arena)
 
-    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena))
+    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena), check.Options{
+        module_paths     = module_paths,
+        source_allocator = source_alloc,
+        parse_allocator  = parse_alloc,
+    })
     if diags.error_count > 0 {
         return true
     }
@@ -216,50 +245,102 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
     return true
 }
 
+parse_program_args :: proc(command: string, args: []string) -> (path: string, module_paths: []string, ok: bool) {
+    mod_paths := make([dynamic]string)
+    for i := 0; i < len(args); i += 1 {
+        a := args[i]
+        switch a {
+        case "-module-path":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -module-path requires a directory")
+                return "", nil, false
+            }
+            i += 1
+            append(&mod_paths, args[i])
+        case:
+            if strings.has_prefix(a, "-") {
+                fmt.eprintfln("error: unknown %s flag '%s'", command, a)
+                return "", nil, false
+            }
+            if path != "" {
+                fmt.eprintln("error: expected only one input file")
+                return "", nil, false
+            }
+            path = a
+        }
+    }
+    if path == "" {
+        fmt.eprintfln("error: %s requires an input file", command)
+        return "", nil, false
+    }
+    return path, mod_paths[:], true
+}
+
 parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
+    mod_paths := make([dynamic]string)
     for i := 0; i < len(args); i += 1 {
         a := args[i]
         switch a {
         case "-clang":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -clang requires a path")
+                delete(mod_paths)
                 return {}, false
             }
             i += 1
             opts.clang_path = args[i]
+        case "-module-path":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -module-path requires a directory")
+                delete(mod_paths)
+                return {}, false
+            }
+            i += 1
+            append(&mod_paths, args[i])
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown test-suite flag '%s'", a)
+                delete(mod_paths)
                 return {}, false
             }
             if opts.dir != "" {
                 fmt.eprintln("error: expected at most one test directory")
+                delete(mod_paths)
                 return {}, false
             }
             opts.dir = a
         }
     }
+    opts.module_paths = mod_paths[:]
     return opts, true
 }
 
-parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, ok: bool) {
+parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, module_paths: []string, ok: bool) {
+    mod_paths := make([dynamic]string)
     for i := 0; i < len(args); i += 1 {
         a := args[i]
         switch a {
         case "-o":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -o requires an output path")
-                return "", {}, false
+                return "", {}, nil, false
             }
             i += 1
             opts.output_path = args[i]
         case "-clang":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -clang requires a path")
-                return "", {}, false
+                return "", {}, nil, false
             }
             i += 1
             opts.clang_path = args[i]
+        case "-module-path":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -module-path requires a directory")
+                return "", {}, nil, false
+            }
+            i += 1
+            append(&mod_paths, args[i])
         case "-release", "-O2":
             opts.release = true
         case "-O0":
@@ -269,18 +350,18 @@ parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Opti
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown build flag '%s'", a)
-                return "", {}, false
+                return "", {}, nil, false
             }
             if path != "" {
                 fmt.eprintln("error: expected only one input file")
-                return "", {}, false
+                return "", {}, nil, false
             }
             path = a
         }
     }
     if path == "" {
         fmt.eprintln("error: build requires an input file")
-        return "", {}, false
+        return "", {}, nil, false
     }
     if opts.output_path == "" {
         base := os.base(path)
@@ -292,11 +373,13 @@ parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Opti
             opts.output_path = stem
         }
     }
-    return path, opts, true
+    return path, opts, mod_paths[:], true
 }
 
 // Parses, checks, lowers and builds an executable with one arena per phase.
-build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options) -> bool {
+build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options, module_paths: []string) -> bool {
+    source_alloc := context.allocator
+
     parse_arena: vmem.Arena
     if vmem.arena_init_growing(&parse_arena) != nil {
         fmt.eprintln("error: out of memory")
@@ -307,7 +390,8 @@ build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: ll
         vmem.arena_destroy(&parse_arena)
     }
 
-    root := parser.parse_file(file, diags, vmem.arena_allocator(&parse_arena))
+    parse_alloc := vmem.arena_allocator(&parse_arena)
+    root        := parser.parse_file(file, diags, parse_alloc)
     if diags.error_count > 0 {
         return true
     }
@@ -319,7 +403,11 @@ build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: ll
     }
     defer vmem.arena_destroy(&check_arena)
 
-    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena))
+    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena), check.Options{
+        module_paths     = module_paths,
+        source_allocator = source_alloc,
+        parse_allocator  = parse_alloc,
+    })
     if diags.error_count > 0 {
         return true
     }

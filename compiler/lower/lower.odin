@@ -3,6 +3,7 @@ package lower
 
 import "base:runtime"
 import "core:fmt"
+import "core:strings"
 
 import "seam:compiler/ast"
 import "seam:compiler/check"
@@ -63,7 +64,11 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
                 value = const_value(&l, v, e.type)
             }
         }
-        append(&m.globals, ir.Global_Info{name = e.name, type = e.type, value = value})
+        gname := e.name
+        if e.module != nil && !e.module.is_root {
+            gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
+        }
+        append(&m.globals, ir.Global_Info{name = gname, type = e.type, value = value})
         l.globals[e] = ir.Global(len(m.globals) - 1)
     }
 
@@ -77,6 +82,9 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     used := make(map[string]int, context.temp_allocator)
     for info in checked.procs {
         name := names[info.lit] or_else "lit"
+        if info.module != nil && !info.module.is_root {
+            name = fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
+        }
         if n, exists := used[name]; exists {
             used[name] = n + 1
             name = fmt.aprintf("%s.%d", name, n + 1)
@@ -98,10 +106,25 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
 }
 
 @(private)
+sanitize_symbol :: proc(name: string) -> string {
+    b := strings.builder_make(context.temp_allocator)
+    for i in 0 ..< len(name) {
+        ch := name[i]
+        if ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z') || ('0' <= ch && ch <= '9') || ch == '_' || ch == '.' {
+            strings.write_byte(&b, ch)
+        } else {
+            strings.write_byte(&b, '_')
+        }
+    }
+    return strings.to_string(b)
+}
+
+@(private)
 lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     l.p = p
     l.block = 0
     l.span = info.lit.span
+    p.file = info.file
     p.span = info.lit.span
     l.no_bounds_check = info.no_bounds_check
     clear(&l.slots)
@@ -202,6 +225,9 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     case ^ast.Block:
         lower_block(l, v.stmts)
     case ^ast.Expr_Stmt:
+        if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
+            return
+        }
         lower_expr(l, v.expr)
     case ^ast.Decl:
         lower_local_decl(l, v)
