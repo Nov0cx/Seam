@@ -162,6 +162,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro |
 | `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
 | `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
+| `#no_bounds_check` | Disables runtime bounds checks on a procedure (`f :: (...) #no_bounds_check { }`) or before a statement or block (`#no_bounds_check { ... }`) |
 
 **Procedures are definitions. There are no closures.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
 
@@ -221,6 +222,10 @@ modules/Gfx/
 All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that the context expects. Between signed and unsigned types, or to a smaller type, there is no implicit conversion.
 
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
+
+**Array `.count` and bounds checks.** On a fixed array `[N] T`, `a.count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
+
+**Integer arithmetic, division and shifts.** Signed and unsigned addition, subtraction, multiplication and negation wrap at the type width. Integer division and remainder by zero trap with a runtime error in both debug and release builds and in the interpreter. Signed `min / -1` wraps to `min` and `min % -1` gives `0` in all builds and in the interpreter. A constant shift count outside `0..<bits` is a compile error. At runtime, a shift count less than `0` or at or above the bit width traps in debug builds and in the interpreter; release builds mask the shift count with `count & (bits - 1)`.
 
 **Formatting.** `print`, `tprint` and the other procedures with a format parameter (`log`, `assert`, ...) take a format string and values. Each `%` in the format is replaced by the next value, written in the default format of its type. To write a literal `%` in a format string, escape it as `\%`. In a quoted string literal, `\%` becomes ASCII `0x10` (DLE), and format procedures write `0x10` as `%`. Two `%` in a row (`%%`) are two placeholders. In a raw string (`#string`), escapes do not run; pass `"%"` as a value instead. When the format is a constant, the compiler checks that the number of `%` is the number of values.
 
@@ -884,6 +889,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
 | Zero-size types | A struct without fields has size 0; `size_of(void)` is 0 |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
+| Array `.count` | Compile-time constant when the base expression has no side effects; otherwise the base runs and returns `s64` |
+| Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
+| Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
+| Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
 
 **Open**
