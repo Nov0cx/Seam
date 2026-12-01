@@ -21,6 +21,10 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Backends | LLVM `.ll` text (bootstrap and release); x86-64 written only in the Seam compiler |
 | LLVM | Pinned to LLVM 23 (major version 23); no LLVM libraries linked; LLVM tools are test oracles |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
+| Array `.count` | Compile-time constant when the base has no side effects; otherwise evaluates the base and returns `s64` |
+| Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
+| Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
+| Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 
 **Pipeline**
 
@@ -45,7 +49,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `lower` | Checked tree to Seam IR | Core subset |
 | `interp` | IR interpreter | Done for the core subset |
 | `llvm` | LLVM `.ll` writer | Done for the core subset |
-| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run`, `build` |
+| `suite` | Test runner for `tests/run` and `tests/error` | Done |
+| `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run`, `build`, `test-suite` |
 
 ## Stage A: Base (Odin)
 
@@ -121,12 +126,12 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
   - [x] Debug metadata: `DICompileUnit`, `DIFile`, `DISubprogram`, `DILocation` per instruction. Locals and types follow in stage B
   - [x] `seam build <file> -o <exe>`: write `.ll`, run clang (`-O0` debug, `-O2` release), link
   - [x] Check: break in a debugger (RemedyBG / Visual Studio on Windows, gdb or lldb on Linux) at a source line and step
-- [ ] Test runner
-  - [ ] `tests/run/*.sm`: programs with the expected output in a comment block at the end of the file
-  - [ ] Each program runs in the interpreter and as an LLVM build; both outputs must equal the expected output
-  - [ ] `tests/error/*.sm`: programs with expected diagnostics (`// error: line N`), for the checker
-  - [ ] An Odin test package or `seam test-suite` runs both; a Thor task runs it
-  - [ ] When clang is missing, the LLVM half is skipped with a message, not failed
+- [x] Test runner
+  - [x] `tests/run/*.sm`: programs with the expected output in a comment block at the end of the file
+  - [x] Each program runs in the interpreter and as an LLVM build; both outputs must equal the expected output
+  - [x] `tests/error/*.sm`: programs with expected diagnostics (`// error: line N`), for the checker
+  - [x] An Odin test package or `seam test-suite` runs both; a Thor task runs it
+  - [x] When clang is missing, the LLVM half is skipped with a message, not failed
 
 ### Stage A open issues
 

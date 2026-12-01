@@ -18,6 +18,7 @@ import "seam:compiler/llvm"
 import "seam:compiler/lower"
 import "seam:compiler/parser"
 import "seam:compiler/source"
+import "seam:compiler/suite"
 
 USAGE :: `usage: seam <command> [args]
 
@@ -30,6 +31,8 @@ commands:
     run <file>          run the main procedure in the interpreter
     build <file>        compile one file through LLVM to an executable
                         flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll
+    test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
+                        flags: -clang <path>
 `
 
 main :: proc() {
@@ -54,11 +57,26 @@ main :: proc() {
 }
 
 run :: proc(args: []string) -> int {
-    if len(args) < 3 {
+    if len(args) < 2 {
         fmt.eprint(USAGE)
         return 2
     }
     command := args[1]
+
+    if command == "test-suite" {
+        opts, ok := parse_suite_args(args[2:])
+        if !ok {
+            return 2
+        }
+        summary := suite.run_suite(opts, os.to_stream(os.stdout))
+        defer suite.destroy_summary(&summary)
+        return len(summary.failures) > 0 ? 1 : 0
+    }
+
+    if len(args) < 3 {
+        fmt.eprint(USAGE)
+        return 2
+    }
 
     // Source text and diagnostics live until the end of the run.
     arena: vmem.Arena
@@ -196,6 +214,32 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics) -> bool {
 
     interp.run_main(m, diags, os.to_stream(os.stdout))
     return true
+}
+
+parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
+    for i := 0; i < len(args); i += 1 {
+        a := args[i]
+        switch a {
+        case "-clang":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -clang requires a path")
+                return {}, false
+            }
+            i += 1
+            opts.clang_path = args[i]
+        case:
+            if strings.has_prefix(a, "-") {
+                fmt.eprintfln("error: unknown test-suite flag '%s'", a)
+                return {}, false
+            }
+            if opts.dir != "" {
+                fmt.eprintln("error: expected at most one test directory")
+                return {}, false
+            }
+            opts.dir = a
+        }
+    }
+    return opts, true
 }
 
 parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, ok: bool) {

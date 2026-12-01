@@ -1,0 +1,396 @@
+// Test suite runner for tests/run/*.sm and tests/error/*.sm.
+package suite
+
+import "base:runtime"
+import "core:fmt"
+import "core:io"
+import vmem "core:mem/virtual"
+import "core:os"
+import "core:slice"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+
+import "seam:compiler/check"
+import "seam:compiler/diag"
+import "seam:compiler/interp"
+import "seam:compiler/ir"
+import "seam:compiler/llvm"
+import "seam:compiler/lower"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+
+Options :: struct {
+    dir:        string, // root directory holding run/ and error/ (default "tests")
+    clang_path: string, // empty searches PATH
+    runtime_c:  string, // empty uses default lookup
+}
+
+Failure :: struct {
+    path:    string,
+    kind:    string,
+    message: string,
+}
+
+Summary :: struct {
+    run_total:     int,
+    run_passed:    int,
+    error_total:   int,
+    error_passed:  int,
+    llvm_skipped:  bool,
+    llvm_skip_msg: string,
+    failures:      [dynamic]Failure,
+}
+
+Expected_Error :: struct {
+    line:   int,
+    substr: string,
+}
+
+destroy_summary :: proc(s: ^Summary) {
+    delete(s.llvm_skip_msg)
+    for f in s.failures {
+        delete(f.path)
+        delete(f.message)
+    }
+    delete(s.failures)
+}
+
+// Runs all tests in <dir>/run/*.sm (interpreter and LLVM) and <dir>/error/*.sm (checker).
+// When clang is unavailable, the LLVM half is skipped with a message instead of failing.
+run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator) -> Summary {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+    root_dir := opts.dir != "" ? opts.dir : "tests"
+
+    s := Summary{
+        failures = make([dynamic]Failure, allocator),
+    }
+
+    // Check clang once up front so missing clang skips the LLVM half with one clear message.
+    clang_exe, _, clang_err := llvm.find_clang(opts.clang_path, context.temp_allocator)
+    have_clang              := clang_err == ""
+    if !have_clang {
+        s.llvm_skipped = true
+        s.llvm_skip_msg = strings.clone(clang_err, allocator)
+        fmt.wprintfln(out, "note: skipping LLVM run tests (%s)", clang_err)
+    }
+
+    run_dir, _ := os.join_path({root_dir, "run"}, context.temp_allocator)
+    if os.is_directory(run_dir) {
+        run_files := collect_sm_files(run_dir, context.temp_allocator)
+
+        tmp_dir: string
+        if have_clang && len(run_files) > 0 {
+            if tmp, err := os.temp_directory(context.temp_allocator); err == nil {
+                if dir, jerr := os.join_path({tmp, fmt.tprintf("seam-suite-%d-%d", os.get_pid(), time.now()._nsec)}, context.temp_allocator); jerr == nil {
+                    if os.make_directory_all(dir) == nil {
+                        tmp_dir = dir
+                    }
+                }
+            }
+        }
+        defer if tmp_dir != "" {
+            os.remove_all(tmp_dir)
+        }
+
+        for path, idx in run_files {
+            s.run_total += 1
+            if run_one_program(&s, path, idx, have_clang, clang_exe, opts.runtime_c, tmp_dir, allocator) {
+                s.run_passed += 1
+            }
+        }
+    }
+
+    err_dir, _ := os.join_path({root_dir, "error"}, context.temp_allocator)
+    if os.is_directory(err_dir) {
+        err_files := collect_sm_files(err_dir, context.temp_allocator)
+        for path in err_files {
+            s.error_total += 1
+            if run_one_error_test(&s, path, allocator) {
+                s.error_passed += 1
+            }
+        }
+    }
+
+    for f in s.failures {
+        fmt.wprintfln(out, "FAIL [%s] %s: %s", f.kind, f.path, f.message)
+    }
+    fmt.wprintfln(out, "suite: %d/%d run, %d/%d error passed", s.run_passed, s.run_total, s.error_passed, s.error_total)
+    return s
+}
+
+@(private = "file")
+add_failure :: proc(s: ^Summary, path, kind, message: string, allocator: runtime.Allocator) {
+    append(&s.failures, Failure{
+        path    = strings.clone(path, allocator),
+        kind    = kind,
+        message = strings.clone(message, allocator),
+    })
+}
+
+@(private = "file")
+collect_sm_files :: proc(dir: string, allocator := context.allocator) -> []string {
+    paths := make([dynamic]string, allocator)
+    w     := os.walker_create(dir)
+    defer os.walker_destroy(&w)
+    for info in os.walker_walk(&w) {
+        if info.type != .Directory && strings.has_suffix(info.fullpath, ".sm") {
+            append(&paths, strings.clone(info.fullpath, allocator))
+        }
+    }
+    slice.sort(paths[:])
+    return paths[:]
+}
+
+// Extracts expected output from a trailing /* expected ... */ comment block.
+extract_expected_output :: proc(text: string, allocator := context.allocator) -> (expected: string, err_msg: string) {
+    trimmed := strings.trim_right_space(text)
+    if !strings.has_suffix(trimmed, "*/") {
+        return "", "missing /* expected ... */ comment block at the end of the file"
+    }
+    open_idx := strings.last_index(trimmed, "/*")
+    if open_idx < 0 {
+        return "", "missing /* expected ... */ comment block at the end of the file"
+    }
+    inner := trimmed[open_idx + 2:len(trimmed) - 2]
+    rest  := strings.trim_left(inner, " \t")
+    if !strings.has_prefix(rest, "expected") {
+        return "", "trailing comment block must start with '/* expected'"
+    }
+    rest = rest[len("expected"):]
+    rest = strings.trim_left(rest, " \t")
+    if strings.has_prefix(rest, "\r\n") {
+        rest = rest[2:]
+    } else if strings.has_prefix(rest, "\n") {
+        rest = rest[1:]
+    } else if len(rest) > 0 {
+        return "", "expected newline after '/* expected'"
+    }
+    normalized, _ := strings.replace_all(rest, "\r\n", "\n", allocator)
+    return normalized, ""
+}
+
+// Parses '// error: line N' and '// error: line N: substring' annotations from text.
+parse_expected_errors :: proc(text: string, allocator := context.allocator) -> (list: []Expected_Error, err_msg: string) {
+    res   := make([dynamic]Expected_Error, allocator)
+    lines := strings.split_lines(text, context.temp_allocator)
+    for line, i in lines {
+        idx := strings.index(line, "// error:")
+        if idx < 0 {
+            continue
+        }
+        rest := strings.trim_space(line[idx + len("// error:"):])
+        if !strings.has_prefix(rest, "line") {
+            delete(res)
+            return nil, fmt.tprintf("line %d: expected '// error: line N'", i + 1)
+        }
+        rest = strings.trim_space(rest[len("line"):])
+        end := 0
+        for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+            end += 1
+        }
+        if end == 0 {
+            delete(res)
+            return nil, fmt.tprintf("line %d: expected line number after '// error: line'", i + 1)
+        }
+        line_num, ok := strconv.parse_int(rest[:end])
+        if !ok || line_num <= 0 {
+            delete(res)
+            return nil, fmt.tprintf("line %d: invalid line number in '// error: line'", i + 1)
+        }
+        substr := ""
+        after  := strings.trim_space(rest[end:])
+        if strings.has_prefix(after, ":") {
+            substr = strings.clone(strings.trim_space(after[1:]), allocator)
+        } else if len(after) > 0 {
+            delete(res)
+            return nil, fmt.tprintf("line %d: unexpected text %q after line number", i + 1, after)
+        }
+        append(&res, Expected_Error{line = line_num, substr = substr})
+    }
+    if len(res) == 0 {
+        delete(res)
+        return nil, "no '// error: line N' annotation found"
+    }
+    return res[:], ""
+}
+
+@(private = "file")
+run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, clang_exe, runtime_c, tmp_dir: string, out_alloc: runtime.Allocator) -> bool {
+    arena: vmem.Arena
+    if vmem.arena_init_growing(&arena) != nil {
+        add_failure(s, path, "io", "out of memory", out_alloc)
+        return false
+    }
+    defer vmem.arena_destroy(&arena)
+    alloc := vmem.arena_allocator(&arena)
+
+    file, load_err := source.load_file(path, alloc)
+    if load_err != nil {
+        add_failure(s, path, "io", fmt.tprintf("cannot read file: %v", load_err), out_alloc)
+        return false
+    }
+
+    expected, fmt_err := extract_expected_output(file.text, alloc)
+    if fmt_err != "" {
+        add_failure(s, path, "format", fmt_err, out_alloc)
+        return false
+    }
+
+    diags: diag.Diagnostics
+    diag.init(&diags, alloc)
+
+    root := parser.parse_file(file, &diags, alloc)
+    if diags.error_count > 0 {
+        add_failure(s, path, "parse", strings.trim_space(diag.to_string(&diags, alloc)), out_alloc)
+        return false
+    }
+
+    checked := check.check_file(file, root, &diags, alloc)
+    if diags.error_count > 0 {
+        add_failure(s, path, "check", strings.trim_space(diag.to_string(&diags, alloc)), out_alloc)
+        return false
+    }
+
+    m := lower.lower_file(file, checked, alloc)
+    if verify_err, valid := ir.verify(m, alloc); !valid {
+        add_failure(s, path, "ir", strings.trim_space(verify_err), out_alloc)
+        return false
+    }
+
+    // 1. Interpreter run.
+    interp_diags: diag.Diagnostics
+    diag.init(&interp_diags, alloc)
+    interp_out := strings.builder_make(alloc)
+    if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out)) {
+        add_failure(s, path, "interp", strings.trim_space(diag.to_string(&interp_diags, alloc)), out_alloc)
+        return false
+    }
+    if actual := strings.to_string(interp_out); actual != expected {
+        add_failure(s, path, "interp", fmt.tprintf("output mismatch\nexpected:\n%s\ngot:\n%s", expected, actual), out_alloc)
+        return false
+    }
+
+    if !have_clang {
+        return true
+    }
+
+    // 2. LLVM debug (-O0) and release (-O2) builds.
+    ext := ODIN_OS == .Windows ? ".exe" : ""
+    for release in ([?]bool{false, true}) {
+        kind        := release ? "llvm-release" : "llvm-debug"
+        exe_name    := fmt.tprintf("run_%d_%s%s", idx, release ? "rel" : "dbg", ext)
+        exe_path, _ := os.join_path({tmp_dir, exe_name}, alloc)
+
+        build_diags: diag.Diagnostics
+        diag.init(&build_diags, alloc)
+        err_msg, ok := llvm.build_module(m, &build_diags, llvm.Build_Options{
+            output_path = exe_path,
+            clang_path  = clang_exe,
+            runtime_c   = runtime_c,
+            release     = release,
+        }, alloc)
+        if !ok {
+            msg := build_diags.error_count > 0 ? strings.trim_space(diag.to_string(&build_diags, alloc)) : err_msg
+            add_failure(s, path, kind, msg, out_alloc)
+            return false
+        }
+
+        state, stdout, stderr, exec_err := os.process_exec({command = {exe_path}}, alloc)
+        if exec_err != nil {
+            add_failure(s, path, kind, fmt.tprintf("failed to run executable: %v", exec_err), out_alloc)
+            return false
+        }
+        if state.exit_code != 0 {
+            add_failure(s, path, kind, fmt.tprintf("exited with %d: %s", state.exit_code, strings.trim_space(string(stderr))), out_alloc)
+            return false
+        }
+        actual, _ := strings.replace_all(string(stdout), "\r\n", "\n", alloc)
+        if actual != expected {
+            add_failure(s, path, kind, fmt.tprintf("output mismatch\nexpected:\n%s\ngot:\n%s", expected, actual), out_alloc)
+            return false
+        }
+    }
+
+    return true
+}
+
+@(private = "file")
+run_one_error_test :: proc(s: ^Summary, path: string, out_alloc: runtime.Allocator) -> bool {
+    arena: vmem.Arena
+    if vmem.arena_init_growing(&arena) != nil {
+        add_failure(s, path, "io", "out of memory", out_alloc)
+        return false
+    }
+    defer vmem.arena_destroy(&arena)
+    alloc := vmem.arena_allocator(&arena)
+
+    file, load_err := source.load_file(path, alloc)
+    if load_err != nil {
+        add_failure(s, path, "io", fmt.tprintf("cannot read file: %v", load_err), out_alloc)
+        return false
+    }
+
+    expected, parse_err := parse_expected_errors(file.text, alloc)
+    if parse_err != "" {
+        add_failure(s, path, "format", parse_err, out_alloc)
+        return false
+    }
+
+    diags: diag.Diagnostics
+    diag.init(&diags, alloc)
+
+    root := parser.parse_file(file, &diags, alloc)
+    if diags.error_count == 0 {
+        check.check_file(file, root, &diags, alloc)
+    }
+
+    Actual :: struct {
+        line:    int,
+        message: string,
+        matched: bool,
+    }
+    actuals := make([dynamic]Actual, alloc)
+    for d in diags.list {
+        if d.severity != .Error {
+            continue
+        }
+        lc := source.line_col(d.file, d.span.lo)
+        append(&actuals, Actual{line = lc.line, message = d.message})
+    }
+
+    msg := strings.builder_make(alloc)
+    ok  := true
+    for exp in expected {
+        found := false
+        for &act in actuals {
+            if act.matched || act.line != exp.line {
+                continue
+            }
+            if exp.substr != "" && !strings.contains(act.message, exp.substr) {
+                continue
+            }
+            act.matched = true
+            found = true
+            break
+        }
+        if !found {
+            ok = false
+            if exp.substr != "" {
+                fmt.sbprintf(&msg, "\n  missing expected error on line %d containing %q", exp.line, exp.substr)
+            } else {
+                fmt.sbprintf(&msg, "\n  missing expected error on line %d", exp.line)
+            }
+        }
+    }
+    for act in actuals {
+        if !act.matched {
+            ok = false
+            fmt.sbprintf(&msg, "\n  unexpected error on line %d: %s", act.line, act.message)
+        }
+    }
+    if !ok {
+        add_failure(s, path, "error", strings.to_string(msg), out_alloc)
+    }
+    return ok
+}
