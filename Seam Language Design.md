@@ -773,13 +773,13 @@ I disagree with making resource types non-copyable by default. Seam is Jai-shape
 2. **Ownership rule, opt-in.** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
 3. **Plugins.** An interface used with plugins declares `PLUGIN_ABI :: N;`. A plugin exports the value it was built against, and `select()` refuses a mismatch. `#plugin_size(N)` is part of that versioned contract: growing it is an ABI break.
 
-### B. `@creates` / `@destroys`
+### B. `@creates` / `@destroys` (Accepted)
 
 **Concern:** annotations can be wrong, for example when an implementation creates a resource through an unannotated helper, and their semantics are undefined.
 
 **Response:** the notes sit on the interface, not on impls, and live-object counting happens in the generated dispatcher at the interface boundary. Helpers inside an impl are invisible to it, so the helper case can't occur: a user can only obtain a `Buffer` through an interface proc. The risk that remains is a wrong or missing note in the `.smi`. The compiler can check that.
 
-**Proposal:** the compiler checks the notes.
+**Rule (accepted):** the compiler checks the notes.
 
 - Every interface proc that returns an opaque or partial type must carry `@creates` or `@borrows` (returns an existing object). Missing either is a compile error.
 - Every type that is ever created must have exactly one `@destroys` proc.
@@ -866,6 +866,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Dynamic partial-type layout | Max size and alignment over listed impls |
 | Calls before `select()` | Always crash with a message |
 | Switching impls | `unselect()` with leak check, then `select()` |
+| Lifecycle notes (review B) | Every interface proc returning an opaque or partial type must carry `@creates` (with optional `when = flag`) or `@borrows`; every created type must have one `@destroys` proc; double-destroy crashes under `#dynamic` |
 | Generics | Jai polymorphs and `#modify` |
 | Macros | Jai macros: hygienic, backtick escapes |
 | Trailing-block macro calls | Yes (allocator blocks) |
@@ -890,6 +891,6 @@ The forms differ when the interface changes: a changed signature is a compile er
 - [ ] Generation handles for partial types: should the language offer `{index, generation}` handles so stale handles after an impl switch are caught, beyond the current object counts?
 - [ ] Signature repetition in impls: proposal in review E (allow both forms). Accept?
 - [ ] Impl initialization: are `#init` / `#deinit` hooks needed for impl-global state under static binding?
-- [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI), B (checked lifecycle notes) and C (guarded optional calls).
+- [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI) and C (guarded optional calls).
 - [ ] Language name and file extensions: final choice.
 - [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.

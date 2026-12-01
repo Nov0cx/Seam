@@ -240,7 +240,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] Type identity: shared types one per interface; opaque and partial types one per instance; no implicit conversion between instances
 - [ ] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [ ] Polymorphic members (static binding)
-- [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and checks (review B, if accepted)
+- [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
 - [ ] `type_info(#interface "X")` and `type_info(instance)`
 - [ ] `.INTERFACE_INSTANCE` build message; `check_all_implementations(w)`
 - [ ] Virtual arena moves behind `Os_Memory` (`win32.sm`, `posix.sm`)
@@ -345,7 +345,6 @@ Language questions are in the design document ("Open"). They must be decided wit
 | --- | --- |
 | Signature repetition (review E) | Phase 3 |
 | Impl initialization (`#init` / `#deinit`) | Phase 3 |
-| `@creates` checks (review B) | Phase 3 |
 | Optional procs under dynamic binding (review C) | Phase 5 |
 | `#forward` semantics (review D) | Phase 6 |
 | Partial-type storage and `#no_copy` (review A) | Phase 5 |
