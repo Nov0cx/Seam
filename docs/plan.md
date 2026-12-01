@@ -20,7 +20,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `#run` | Runs only in the IR interpreter, never in a backend |
 | Backends | LLVM `.ll` text (bootstrap and release); x86-64 written only in the Seam compiler |
 | LLVM | Pinned to LLVM 23 (major version 23); no LLVM libraries linked; LLVM tools are test oracles |
-| Format strings | `%s` for each value; `%%` for a percent sign |
+| Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 
 **Pipeline**
 
@@ -208,7 +208,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `temp_c_string`
   - [ ] LLVM: C calling convention and struct passing rules for Windows x64 and System V
 - [ ] Standard modules (zlib)
-  - [ ] `Basic`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%s` formats
+  - [ ] `Basic`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
   - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] Debug info: locals, parameters and types in LLVM debug metadata
 

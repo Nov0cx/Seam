@@ -222,10 +222,10 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
-**Formatting.** `print`, `tprint` and the other procedures with a format parameter (`log`, `assert`, ...) take a format string and values. Each `%s` in the format is replaced by the next value, written in the default format of its type. `%%` writes one `%`. When the format is a constant, the compiler checks that the number of `%s` is the number of values.
+**Formatting.** `print`, `tprint` and the other procedures with a format parameter (`log`, `assert`, ...) take a format string and values. Each `%` in the format is replaced by the next value, written in the default format of its type. To write a literal `%` in a format string, escape it as `\%`. In a quoted string literal, `\%` becomes ASCII `0x10` (DLE), and format procedures write `0x10` as `%`. Two `%` in a row (`%%`) are two placeholders. In a raw string (`#string`), escapes do not run; pass `"%"` as a value instead. When the format is a constant, the compiler checks that the number of `%` is the number of values.
 
 ```
-print("%s of %s files, 100%%\n", done, total);
+print("% of % files, 100\%\n", done, total);
 ```
 
 ## Interface files
@@ -435,7 +435,7 @@ Generics are Jai polymorphs: `$T` introduces a type parameter that is inferred a
 lerp :: (a: $T, b: T, t: float) -> T
 #modify {
     if (cast(*Type_Info) T).type == .FLOAT  return true;
-    return false, tprint("lerp: %s has no * float / + operators", T);
+    return false, tprint("lerp: % has no * float / + operators", T);
 }
 { return a * (1 - t) + b * t; }
 
@@ -564,7 +564,7 @@ release  :: (base: *void, size: u64);
 
 ```
 for running {
-    label := tprint("fps: %s", fps);          // temp
+    label := tprint("fps: %", fps);           // temp
     path  := temp_c_string(file_name);        // temp
     draw_frame();
     reset_temporary_storage();                // everything from this frame is gone
@@ -673,7 +673,7 @@ profile_scope :: (name := "", loc := #caller_location) #expand {
 
 read_or_return :: (path: string) #expand {
     `data, `ok := read_entire_file(path);
-    if !`ok { log_error("couldn't read %s", path); `return; }
+    if !`ok { log_error("couldn't read %", path); `return; }
 }
 ```
 
@@ -880,7 +880,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
-| Format strings | `%s` for each value; `%%` for a percent sign |
+| Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
 | Zero-size types | A struct without fields has size 0; `size_of(void)` is 0 |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
