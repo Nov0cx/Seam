@@ -1091,6 +1091,9 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     case .Array:
         switch field.name {
         case "count":
+            if may_have_side_effects(c, v.expr) {
+                return {mode = .Value, type = types.t_s64}
+            }
             return {mode = .Const, type = types.t_untyped_int, value = i128(t.len)}
         case "data":
             if x.mode == .Var {
@@ -1102,6 +1105,52 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     }
     error(c, field.span, "%s has no field '%s'", type_name(t), field.name)
     return invalid()
+}
+
+// True when evaluating n may run a call, trap, or depend on a pointer dereference.
+@(private)
+may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    if n == nil {
+        return false
+    }
+    if _, is_const := c.out.values[n]; is_const {
+        return false
+    }
+    #partial switch v in n.derived {
+    case ^ast.Ident, ^ast.Basic_Lit:
+        return false
+    case ^ast.Paren:
+        return may_have_side_effects(c, v.expr)
+    case ^ast.Selector:
+        if base := c.out.expr_types[v.expr]; base != nil && base.kind == .Pointer {
+            return true
+        }
+        return may_have_side_effects(c, v.expr)
+    case ^ast.Compound_Lit:
+        for elem in v.elems {
+            e := elem
+            if fv, named := elem.derived.(^ast.Field_Value); named {
+                e = fv.value
+            }
+            if may_have_side_effects(c, e) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Ifx:
+        return may_have_side_effects(c, v.cond) || may_have_side_effects(c, v.then_expr) || may_have_side_effects(c, v.else_expr)
+    case ^ast.Cast:
+        return may_have_side_effects(c, v.expr)
+    case ^ast.Unary:
+        return may_have_side_effects(c, v.expr)
+    case ^ast.Binary:
+        #partial switch v.op {
+        case .Slash, .Percent, .Shl, .Shr:
+            return true
+        }
+        return may_have_side_effects(c, v.left) || may_have_side_effects(c, v.right)
+    }
+    return true
 }
 
 @(private)

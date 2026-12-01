@@ -545,6 +545,42 @@ error_unreachable :: proc(t: ^testing.T) {
     testing.expect(t, strings.contains(diags.list[0].message, "unreachable"))
 }
 
+// Side-effecting bases of fixed-array .count must be evaluated at runtime.
+@(test)
+array_count_side_effects :: proc(t: ^testing.T) {
+    expect_output(t, `Box :: struct {
+    b: [4] s32;
+}
+
+Calls: s64 = 0;
+
+mk :: () -> Box {
+    Calls += 1;
+    box: Box;
+    return box;
+}
+
+bump :: () -> s32 {
+    Calls += 10;
+    return 1;
+}
+
+main :: () {
+    n := mk().b.count;
+    m := .[bump(), 2, 3].count;
+    print("% % %\n", n, m, Calls);
+}
+`, "4 3 11\n")
+
+    expect_runtime_error(t, `Box :: struct { b: [4] s32; }
+main :: () {
+    p: *Box = null;
+    n := p.b.count;
+    print("%\n", n);
+}
+`, 4, "null pointer dereference")
+}
+
 // run_main reports missing or invalid main procedure.
 @(test)
 error_invalid_main :: proc(t: ^testing.T) {

@@ -505,11 +505,12 @@ string str2 = "!"
 proc f(r0: string, r1: E) -> u8
     slot s0: string ; s
     slot s1: E ; e
-    slot s2: s64 ; n
-    slot s3: [2] s16
-    slot s4: [2] s16 ; arr
-    slot s5: S
-    slot s6: s16 ; k
+    slot s2: S
+    slot s3: s64 ; n
+    slot s4: [2] s16
+    slot s5: [2] s16 ; arr
+    slot s6: S
+    slot s7: s16 ; k
 b0:
     store string s0, r0
     store E s1, r1
@@ -518,39 +519,43 @@ b0:
     r4 = load string g1
     r5 = extract s64 r4, 1
     r6 = add s64 r3, r5
-    r7 = add s64 r6, 3
-    store s64 s2, r7
-    store [2] s16 s3, zero
-    r8 = index_addr s16 s3, 0
-    store s16 r8, 1
-    r9 = index_addr s16 s3, 1
-    store s16 r9, 2
-    r10 = load [2] s16 s3
-    store [2] s16 s4, r10
-    r11 = call S @mk
-    store S s5, r11
-    r12 = field_addr [3] s16 s5, 1
-    r13 = index_addr s16 r12, 1
-    r14 = load s16 r13
-    store s16 s6, r14
-    r15 = index_addr s16 s4, 1
-    r16 = load s16 r15
-    r17 = field_addr [3] s16 g0, 1
-    r18 = index_addr s16 r17, 2
-    store s16 r18, r16
-    r19 = load E s1
-    r20 = load E s1
-    r21 = cmp lt_u E r20, 1
-    print E r19
+    r7 = call S @mk
+    store S s2, r7
+    r8 = field_addr [3] s16 s2, 1
+    r9 = load [3] s16 r8
+    r10 = add s64 r6, 3
+    store s64 s3, r10
+    store [2] s16 s4, zero
+    r11 = index_addr s16 s4, 0
+    store s16 r11, 1
+    r12 = index_addr s16 s4, 1
+    store s16 r12, 2
+    r13 = load [2] s16 s4
+    store [2] s16 s5, r13
+    r14 = call S @mk
+    store S s6, r14
+    r15 = field_addr [3] s16 s6, 1
+    r16 = index_addr s16 r15, 1
+    r17 = load s16 r16
+    store s16 s7, r17
+    r18 = index_addr s16 s5, 1
+    r19 = load s16 r18
+    r20 = field_addr [3] s16 g0, 1
+    r21 = index_addr s16 r20, 2
+    store s16 r21, r19
+    r22 = load E s1
+    r23 = load E s1
+    r24 = cmp lt_u E r23, 1
+    print E r22
     print string str1
-    print bool r21
+    print bool r24
     print string str2
-    r22 = load s64 s2
-    r23 = load string s0
-    r24 = extract *u8 r23, 0
-    r25 = index_addr u8 r24, r22
-    r26 = load u8 r25
-    ret r26
+    r25 = load s64 s3
+    r26 = load string s0
+    r27 = extract *u8 r26, 0
+    r28 = index_addr u8 r27, r25
+    r29 = load u8 r28
+    ret r29
 
 proc mk() -> S
     slot s0: S

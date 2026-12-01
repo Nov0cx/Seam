@@ -113,7 +113,11 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return emit(l, {op = .Extract, type = t, index = string_field(v)}, x)
         }
         if base.kind == .Array {
-            return addr_of_operand(l, v.expr) // a.data; a.count is a constant
+            if v.field.derived.(^ast.Ident).name == "count" {
+                lower_expr(l, v.expr)
+                return ir.Const_Int{i128(base.len)}
+            }
+            return addr_of_operand(l, v.expr) // a.data
         }
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
     case ^ast.Index, ^ast.Deref:

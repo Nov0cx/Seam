@@ -64,6 +64,10 @@ constants :: proc(t: ^testing.T) {
     expect_error_lines(t, "f :: () { a: [3] s32; b := a[3]; }", 1)
     // A cast of a constant wraps as at run time.
     expect_ok(t, "x :: cast(u8) 300;\ny :: cast(u64) -1;")
+    // Array .count is constant only when the base has no side effects.
+    expect_ok(t, "S :: struct { b: [4] s32; }\nf :: () { a: [3] s32; s: S; n :: a.count; m :: s.b.count; k :: .[1, 2].count; x: u8 = a.count; }")
+    expect_error_lines(t, "S :: struct { b: [4] s32; }\nmk :: () -> S { s: S; return s; }\nf :: () {\n n :: mk().b.count;\n}", 4)
+    expect_error_lines(t, "S :: struct { b: [4] s32; }\nf :: (p: *S) {\n n :: p.b.count;\n}", 3)
 }
 
 @(test)
