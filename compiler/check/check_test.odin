@@ -176,6 +176,34 @@ print_format :: proc(t: ^testing.T) {
 }
 
 @(test)
+switch_static_if_and_using :: proc(t: ^testing.T) {
+    // Switch: enum alias duplicate, non-expr last statement in ifx, non-const enum case without default.
+    expect_error_lines(t, "E :: enum { A :: 0; A2 :: 0; }\nf :: (e: E) {\n if e == {\n  case .A;\n  case .A2;\n }\n}", 5)
+    expect_error_lines(t, "f :: (n: s64) -> s64 {\n return ifx n == {\n  case 1; x := 1;\n  case; 0;\n };\n}", 3)
+    expect_error_lines(t, "E :: enum { A; B; }\nf :: (e: E) -> s64 {\n return ifx e == {\n  case e; 1;\n };\n}", 3)
+    expect_ok(t, "E :: enum { A; B; }\nf :: (e: E) -> s64 { if #complete e == { case .A; return 1; case .B; return 2; } }")
+
+    // #if: cyclic file-scope #if, non-declaration in taken branch, taken branch missing return.
+    expect_error_lines(t, "#if A {\n A :: true;\n}", 1)
+    expect_error_lines(t, "#if true {\n x = 1;\n}", 2)
+    expect_ok(t, "#if false {\n x = 1;\n}\nmain :: () {}")
+    expect_error_lines(t, "f :: () -> s64 {\n #if true {\n  x := 1;\n } else {\n  return 2;\n }\n}", 7)
+
+    // ifx a else b: type mismatch and fixed array rejection.
+    expect_error_lines(t, "f :: () {\n _ = ifx 1 else \"x\";\n}", 2)
+    expect_error_lines(t, "f :: () {\n a: [2] s32;\n _ = ifx a else a;\n}", 3)
+
+    // using: direct field colliding with earlier using, local var colliding with using param,
+    // closure ban on using param fields, and side-effect check on array .count through using pointer.
+    expect_error_lines(t, "A :: struct { x: s32; }\nB :: struct {\n using a: A;\n x: s32;\n}", 4)
+    expect_error_lines(t, "A :: struct { x: s32; }\nf :: (using a: A) {\n x := 1;\n}", 3)
+    expect_error_lines(t, "A :: struct { x: s32; }\nf :: (using a: A) {\n g :: () -> s32 { return x; };\n}", 3)
+    expect_error_lines(t, "Box :: struct { items: [3] s32; }\nf :: (using b: *Box) {\n N :: items.count;\n}", 3)
+    expect_error_lines(t, "Box :: struct { items: [3] s32; }\nHolder :: struct { using b: *Box; }\nf :: (h: Holder) {\n N :: h.items.count;\n}", 4)
+    expect_ok(t, "Box :: struct { items: [3] s32; }\nHolder :: struct { using b: Box; }\nf :: (h: Holder) { N :: h.items.count; }")
+}
+
+@(test)
 not_supported_constructs :: proc(t: ^testing.T) {
     expect_error_lines(t, "#import \"Basic\";", 1)
     expect_error_lines(t, "f :: (x: $T) {}", 1)

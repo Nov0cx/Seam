@@ -5,6 +5,7 @@ import "core:strings"
 
 import "seam:compiler/ast"
 import "seam:compiler/lexer"
+import "seam:compiler/source"
 import "seam:compiler/types"
 
 // Checks an expression. expected is a hint for untyped parts, '.NAME', '.{...}' and 'xx'.
@@ -294,7 +295,7 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     switch e.kind {
     case .Const:
         return {mode = .Const, type = e.type, value = e.value}
-    case .Var:
+    case .Var, .Field_Alias:
         if e.owner != nil && (c.proc_info == nil || e.owner != c.proc_info.lit) {
             error(c, use_node.span, "'%s' is a local variable of another procedure. A procedure cannot use the variables around it", use_node.name)
             return invalid()
@@ -1101,10 +1102,15 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     }
     #partial switch t.kind {
     case .Struct:
-        for f in t.fields {
-            if f.name == field.name {
-                return {mode = mode, type = f.type}
+        if path, ft, found := lookup_struct_field(t, field.name); found {
+            c.out.selector_paths[v] = path
+            for step in path {
+                if step.deref {
+                    mode = .Var
+                    break
+                }
             }
+            return {mode = mode, type = ft}
         }
     case .String, .Untyped_String, .Slice:
         if x.mode == .Const && t.kind == .Untyped_String && field.name == "count" {
@@ -1150,7 +1156,19 @@ may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         return false
     }
     #partial switch v in n.derived {
-    case ^ast.Ident, ^ast.Basic_Lit:
+    case ^ast.Basic_Lit:
+        return false
+    case ^ast.Ident:
+        if e, ok := c.out.uses[v]; ok && e.kind == .Field_Alias {
+            if e.using_base_deref {
+                return true
+            }
+            for step in e.using_steps {
+                if step.deref {
+                    return true
+                }
+            }
+        }
         return false
     case ^ast.Paren:
         return may_have_side_effects(c, v.expr)
@@ -1160,6 +1178,13 @@ may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         }
         if base := c.out.expr_types[v.expr]; base != nil && base.kind == .Pointer {
             return true
+        }
+        if path, ok := c.out.selector_paths[v]; ok {
+            for step in path {
+                if step.deref {
+                    return true
+                }
+            }
         }
         return may_have_side_effects(c, v.expr)
     case ^ast.Compound_Lit:
@@ -1174,6 +1199,12 @@ may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         }
         return false
     case ^ast.Ifx:
+        if v.is_static {
+            if taken, ok := c.out.static_ifs[v]; ok {
+                return may_have_side_effects(c, taken ? v.then_expr : v.else_expr)
+            }
+            return false
+        }
         return may_have_side_effects(c, v.cond) || may_have_side_effects(c, v.then_expr) || may_have_side_effects(c, v.else_expr)
     case ^ast.Cast:
         return may_have_side_effects(c, v.expr)
@@ -1253,7 +1284,7 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
     if !named && len(v.elems) > len(t.fields) {
         error(c, v.span, "too many values: %s has %d fields", type_name(t), len(t.fields))
     }
-    seen := make(map[string]bool, context.temp_allocator)
+    seen := make([dynamic][]Field_Step, context.temp_allocator)
     for elem, i in v.elems {
         fv, is_named := elem.derived.(^ast.Field_Value)
         if is_named != named {
@@ -1267,24 +1298,35 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
             }
             continue
         }
-        name := fv.name.derived.(^ast.Ident)
-        field: ^types.Field
-        for &f in t.fields {
-            if f.name == name.name {
-                field = &f
-            }
-        }
-        if field == nil {
+        name            := fv.name.derived.(^ast.Ident)
+        path, ft, found := lookup_struct_field(t, name.name)
+        if !found {
             error(c, name.span, "%s has no field '%s'", type_name(t), name.name)
             check_expr(c, fv.value, nil)
             continue
         }
-        if seen[name.name] {
-            error(c, name.span, "the field '%s' has a value already", name.name)
+        has_deref := false
+        for step in path {
+            if step.deref {
+                has_deref = true
+                break
+            }
         }
-        seen[name.name] = true
-        x := check_expr(c, fv.value, field.type)
-        convert(c, &x, field.type, fv.value)
+        if has_deref {
+            error(c, name.span, "cannot initialize field '%s' through a 'using' pointer in a struct literal", name.name)
+            check_expr(c, fv.value, nil)
+            continue
+        }
+        for prev in seen {
+            if paths_overlap(prev, path) {
+                error(c, name.span, "the field '%s' has a value already", name.name)
+                break
+            }
+        }
+        append(&seen, path)
+        c.out.compound_paths[fv] = path
+        x := check_expr(c, fv.value, ft)
+        convert(c, &x, ft, fv.value)
     }
     return {mode = .Value, type = t}
 }
@@ -1320,12 +1362,33 @@ check_elems :: proc(c: ^Checker, elems: []^ast.Node) {
 @(private)
 check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
     if v.is_static {
-        not_supported(c, v, "#if as an expression")
-        return invalid()
+        taken, ok := check_static_cond(c, v.cond)
+        if !ok {
+            return invalid()
+        }
+        c.out.static_ifs[v] = taken
+        chosen := taken ? v.then_expr : v.else_expr
+        return check_expr(c, chosen, expected)
     }
-    if _, is_switch := v.cond.derived.(^ast.Switch); is_switch || v.then_expr == nil {
-        not_supported(c, v, "this form of 'ifx'")
-        return invalid()
+    if sw, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+        return check_switch_ifx(c, v, sw, expected)
+    }
+    if v.then_expr == nil {
+        x, y := check_pair(c, v.cond, v.else_expr, expected)
+        if !unify(c, &x, &y, v.cond, v.else_expr, v) {
+            return invalid()
+        }
+        if types.is_untyped(x.type) {
+            target := expected if expected != nil else types.default_type(x.type)
+            if !convert(c, &x, target, v.cond) | !convert(c, &y, target, v.else_expr) {
+                return invalid()
+            }
+        }
+        if !is_truthy_type(x.type) {
+            error(c, v.cond.span, "'ifx' cannot test %s for zero, null or empty", type_name(x.type))
+            return invalid()
+        }
+        return {mode = .Value, type = x.type}
     }
     check_cond(c, v.cond)
     x, y := check_pair(c, v.then_expr, v.else_expr, expected)
@@ -1339,6 +1402,137 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
         }
     }
     return {mode = .Value, type = x.type}
+}
+
+@(private)
+is_truthy_type :: proc(t: ^types.Type) -> bool {
+    #partial switch t.kind {
+    case .Bool, .Int, .Float, .Pointer, .Proc, .Enum, .String, .Slice, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
+        return true
+    }
+    return false
+}
+
+@(private)
+merge_types :: proc(c: ^Checker, a, b: ^types.Type, span: source.Span) -> (^types.Type, bool) {
+    if a == b {
+        return a, true
+    }
+    au, bu := types.is_untyped(a), types.is_untyped(b)
+    switch {
+    case au && bu:
+        if types.is_numeric(a) && types.is_numeric(b) {
+            return types.t_untyped_float, true
+        }
+    case au:
+        return b, true
+    case bu:
+        return a, true
+    case types.can_convert_implicit(a, b):
+        return b, true
+    case types.can_convert_implicit(b, a):
+        return a, true
+    }
+    error(c, span, "mismatched types %s and %s", type_name(a), type_name(b))
+    return nil, false
+}
+
+@(private)
+check_switch_ifx :: proc(c: ^Checker, v: ^ast.Ifx, sw: ^ast.Switch, expected: ^types.Type) -> Operand {
+    check_switch_header(c, sw, is_expr = true)
+    n := len(sw.cases)
+    if n == 0 {
+        return invalid()
+    }
+
+    exprs := make([]^ast.Node, n, context.temp_allocator)
+    ops   := make([]Operand, n, context.temp_allocator)
+    done  := make([]bool, n, context.temp_allocator)
+
+    for clause, i in sw.cases {
+        if len(clause.body) == 0 {
+            error(c, clause.span, "a case in 'ifx' must produce a value")
+            done[i] = true
+            ops[i] = invalid()
+            continue
+        }
+        last := clause.body[len(clause.body) - 1]
+        if es, is_es := last.derived.(^ast.Expr_Stmt); is_es {
+            exprs[i] = es.expr
+        } else {
+            open_scope(c)
+            check_stmt_list(c, clause.body)
+            close_scope(c)
+            error(c, last.span, "the last statement of a case in 'ifx' must be an expression")
+            done[i] = true
+            ops[i] = invalid()
+        }
+    }
+
+    hint := expected
+    for clause, i in sw.cases {
+        if done[i] {
+            continue
+        }
+        if hint == nil && len(clause.body) == 1 && needs_hint(exprs[i]) {
+            continue
+        }
+        open_scope(c)
+        check_stmt_list(c, clause.body[:len(clause.body) - 1])
+        ops[i] = check_expr(c, exprs[i], hint)
+        close_scope(c)
+        done[i] = true
+        if hint == nil {
+            hint = typed_hint(ops[i], nil)
+        }
+    }
+    for clause, i in sw.cases {
+        if done[i] {
+            continue
+        }
+        open_scope(c)
+        check_stmt_list(c, clause.body[:len(clause.body) - 1])
+        ops[i] = check_expr(c, exprs[i], hint)
+        close_scope(c)
+    }
+
+    common: ^types.Type
+    all_ok := true
+    for _, i in sw.cases {
+        if exprs[i] == nil {
+            all_ok = false
+            continue
+        }
+        if !use_as_value(c, &ops[i], exprs[i]) || is_bad(ops[i]) {
+            all_ok = false
+            continue
+        }
+        if common == nil {
+            common = ops[i].type
+            continue
+        }
+        next_t, ok := merge_types(c, common, ops[i].type, exprs[i].span)
+        if !ok {
+            all_ok = false
+            continue
+        }
+        common = next_t
+    }
+    if !all_ok || common == nil {
+        return invalid()
+    }
+    if types.is_untyped(common) {
+        common = expected if expected != nil else types.default_type(common)
+    }
+    for _, i in sw.cases {
+        if !convert(c, &ops[i], common, exprs[i]) {
+            all_ok = false
+        }
+    }
+    if !all_ok {
+        return invalid()
+    }
+    return {mode = .Value, type = common}
 }
 
 @(private)
@@ -1400,13 +1594,181 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         e.type = t
     }
 
-    fields := make([dynamic]types.Field)
-    for m in v.members {
+    fields     := make([dynamic]types.Field)
+    used_names := make(map[string]bool, context.temp_allocator)
+    check_struct_members(c, v.members, &fields, &used_names)
+    types.set_fields(t, fields[:])
+    return t
+}
+
+@(private)
+is_using_target_type :: proc(t: ^types.Type) -> bool {
+    _, _, ok := unwrap_using_struct(t)
+    return ok
+}
+
+// Unwraps S or *S for `using`. Returns the struct type and whether a pointer is dereferenced.
+@(private)
+unwrap_using_struct :: proc(t: ^types.Type) -> (s: ^types.Type, deref: bool, ok: bool) {
+    if t == nil {
+        return nil, false, false
+    }
+    if t.kind == .Struct && t.complete {
+        return t, false, true
+    }
+    if t.kind == .Pointer && t.elem != nil && t.elem.kind == .Struct && t.elem.complete {
+        return t.elem, true, true
+    }
+    return nil, false, false
+}
+
+@(private)
+lookup_struct_field :: proc(s: ^types.Type, name: string, allocator := context.allocator) -> ([]Field_Step, ^types.Type, bool) {
+    for f, i in s.fields {
+        if f.name == name {
+            path := make([]Field_Step, 1, allocator)
+            path[0] = {index = i, type = f.type, deref = false}
+            return path, f.type, true
+        }
+    }
+    for f, i in s.fields {
+        if !f.is_using {
+            continue
+        }
+        sub, deref, ok := unwrap_using_struct(f.type)
+        if !ok {
+            continue
+        }
+        if sub_path, ft, found := lookup_struct_field(sub, name, context.temp_allocator); found {
+            full := make([]Field_Step, 1 + len(sub_path), allocator)
+            full[0] = {index = i, type = f.type, deref = deref}
+            copy(full[1:], sub_path)
+            return full, ft, true
+        }
+    }
+    return nil, nil, false
+}
+
+@(private)
+paths_overlap :: proc(a, b: []Field_Step) -> bool {
+    n := min(len(a), len(b))
+    for i in 0 ..< n {
+        if a[i].index != b[i].index {
+            return false
+        }
+    }
+    return true
+}
+
+@(private)
+collect_using_names :: proc(c: ^Checker, s: ^types.Type, used_names: ^map[string]bool, span: source.Span) {
+    for f in s.fields {
+        if f.name != "" {
+            if used_names[f.name] {
+                error(c, span, "field '%s' from 'using' collides with another field", f.name)
+            } else {
+                used_names[f.name] = true
+            }
+        }
+        if f.is_using {
+            if sub, _, ok := unwrap_using_struct(f.type); ok {
+                collect_using_names(c, sub, used_names, span)
+            }
+        }
+    }
+}
+
+@(private)
+check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type {
+    ft := check_type(c, type_node)
+    if ft.kind == .Struct && !ft.complete {
+        error(c, type_node.span, "the struct %s contains itself", type_name(ft))
+        return types.t_invalid
+    }
+    if ft.kind == .Pointer && ft.elem != nil && ft.elem.kind == .Struct && !ft.elem.complete {
+        error(c, type_node.span, "cannot 'using' incomplete struct %s", type_name(ft.elem))
+        return types.t_invalid
+    }
+    if ft.kind != .Invalid && !is_using_target_type(ft) {
+        error(c, type_node.span, "'using' requires a struct or pointer to struct, found %s", type_name(ft))
+        return types.t_invalid
+    }
+    return ft
+}
+
+@(private)
+check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.Field, used_names: ^map[string]bool) {
+    #partial switch s in u.stmt.derived {
+    case ^ast.Decl:
+        if s.is_constant {
+            error(c, u.span, "a struct field cannot be a constant")
+            return
+        }
+        if len(s.directives) > 0 {
+            not_supported(c, s.directives[0], "this directive")
+        }
+        if len(s.values) > 0 {
+            not_supported(c, s.values[0], "a default value for a field")
+        }
+        if s.type == nil {
+            return
+        }
+        ft := check_using_field_type(c, s.type)
+        for name_node in s.names {
+            name, ok := name_node.derived.(^ast.Ident)
+            if !ok {
+                not_supported(c, name_node, "this kind of name")
+                continue
+            }
+            if used_names[name.name] {
+                error(c, name.span, "the field '%s' is declared more than once", name.name)
+            } else {
+                used_names[name.name] = true
+            }
+            if sub, _, sub_ok := unwrap_using_struct(ft); sub_ok {
+                collect_using_names(c, sub, used_names, name.span)
+            }
+            append(fields, types.Field{name = name.name, type = ft, is_using = true})
+        }
+    case ^ast.Expr_Stmt:
+        ft := check_using_field_type(c, s.expr)
+        if sub, _, sub_ok := unwrap_using_struct(ft); sub_ok {
+            collect_using_names(c, sub, used_names, s.expr.span)
+        }
+        append(fields, types.Field{name = "", type = ft, is_using = true})
+    case:
+        error(c, u.span, "expected a field declaration after 'using'")
+    }
+}
+
+@(private)
+check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, used_names: ^map[string]bool) {
+    for m in members {
+        if s, is_if := m.derived.(^ast.If); is_if && s.is_static {
+            if _, is_switch := s.cond.derived.(^ast.Switch); is_switch {
+                not_supported(c, s, "a static switch")
+                continue
+            }
+            if taken, ok := check_static_cond(c, s.cond); ok {
+                c.out.static_ifs[s] = taken
+                branch := taken ? s.body : s.else_stmt
+                if branch != nil {
+                    if b, is_block := branch.derived.(^ast.Block); is_block {
+                        check_struct_members(c, b.stmts, fields, used_names)
+                    } else {
+                        check_struct_members(c, {branch}, fields, used_names)
+                    }
+                }
+            }
+            continue
+        }
+        if u, is_using := m.derived.(^ast.Using); is_using {
+            check_struct_using(c, u, fields, used_names)
+            continue
+        }
         d, is_decl := m.derived.(^ast.Decl)
         if !is_decl || d.is_constant {
-            if _, is_using := m.derived.(^ast.Using); is_using {
-                not_supported(c, m, "'using' in a struct")
-            } else if _, is_bad_node := m.derived.(^ast.Bad); !is_bad_node {
+            if _, is_bad_node := m.derived.(^ast.Bad); !is_bad_node {
                 not_supported(c, m, "this struct member")
             }
             continue
@@ -1432,16 +1794,14 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
                 not_supported(c, name_node, "this kind of name")
                 continue
             }
-            for f in fields {
-                if f.name == name.name {
-                    error(c, name.span, "the field '%s' is declared more than once", name.name)
-                }
+            if used_names[name.name] {
+                error(c, name.span, "the field '%s' is declared more than once", name.name)
+            } else {
+                used_names[name.name] = true
             }
-            append(&fields, types.Field{name = name.name, type = ft})
+            append(fields, types.Field{name = name.name, type = ft})
         }
     }
-    types.set_fields(t, fields[:])
-    return t
 }
 
 @(private)

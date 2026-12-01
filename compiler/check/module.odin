@@ -53,6 +53,15 @@ Pending_File :: struct {
 }
 
 @(private)
+Pending_If :: struct {
+    node:            ^ast.If,
+    file:            ^source.Source_File,
+    scope:           ^Scope,
+    module:          ^Module,
+    is_file_private: bool,
+}
+
+@(private)
 canonical_path :: proc(path: string, allocator := context.allocator) -> string {
     abs := path
     if a, err := os.get_absolute_path(path, context.temp_allocator); err == nil {
@@ -226,79 +235,216 @@ load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, 
     append(&queue, Pending_File{file = entry_file, root = entry_root, is_entry = true})
 
     bare_imports := make([dynamic]Pending_Import, context.temp_allocator)
+    pending_ifs  := make([dynamic]Pending_If, context.temp_allocator)
 
-    // Pass 1 for this module: parse every loaded file and collect top-level declarations.
-    for len(queue) > 0 {
-        item := queue[0]
-        ordered_remove(&queue, 0)
+    for len(queue) > 0 || len(bare_imports) > 0 || len(pending_ifs) > 0 {
+        // Parse and scan every loaded file, collecting declarations, #load, bare #import and #if.
+        for len(queue) > 0 {
+            item := queue[0]
+            ordered_remove(&queue, 0)
 
-        root := item.root
-        if root == nil {
-            root = parser.parse_file(item.file, c.diags, c.parse_allocator)
+            root := item.root
+            if root == nil {
+                root = parser.parse_file(item.file, c.diags, c.parse_allocator)
+            }
+
+            fscope := new_scope(c.universe)
+            fscope.module = mod
+
+            c.file = item.file
+            c.file_scope = fscope
+            c.scope = fscope
+            c.module = mod
+            c.proc_info = nil
+            c.loop_depth = 0
+            c.defer_depth = 0
+
+            in_file_scope := false
+            process_file_stmts(c, root.stmts, mod, fscope, item.is_entry, false, &in_file_scope, &queue, &bare_imports, &pending_ifs)
         }
 
-        fscope := new_scope(c.universe)
-        fscope.module = mod
+        // Attach parameterless bare #imports before evaluating #if conditions.
+        attached_any := false
+        for i := 0; i < len(bare_imports); {
+            if len(bare_imports[i].directive.args) == 0 {
+                imp := bare_imports[i]
+                ordered_remove(&bare_imports, i)
+                attach_bare_import(c, imp)
+                attached_any = true
+            } else {
+                i += 1
+            }
+        }
+        if attached_any && len(queue) > 0 {
+            continue
+        }
 
-        c.file = item.file
-        c.file_scope = fscope
-        c.scope = fscope
-        c.module = mod
-        c.proc_info = nil
-        c.loop_depth = 0
-        c.defer_depth = 0
-
-        in_file_scope := false
-        for stmt in root.stmts {
-            #partial switch s in stmt.derived {
-            case ^ast.Decl:
-                declare_top_level(c, s, mod, fscope, in_file_scope)
-            case ^ast.Directive:
-                switch s.name {
-                case "scope_file":
-                    in_file_scope = true
-                case "scope_export":
-                    in_file_scope = false
-                case "module_parameters":
-                    if !item.is_entry {
-                        error(c, s.span, "#module_parameters is only allowed in the module's entry file")
-                    }
-                case "load":
-                    handle_load(c, s, mod, &queue)
-                case:
-                    not_supported_at_file_scope(c, stmt)
-                }
-            case ^ast.Expr_Stmt:
-                if d, is_dir := s.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
-                    append(&bare_imports, Pending_Import{
-                        directive       = d,
-                        file            = item.file,
-                        scope           = fscope,
-                        module          = mod,
-                        is_file_private = in_file_scope,
-                    })
+        // Evaluate top-level #if statements whose referenced names are already in scope.
+        if len(pending_ifs) > 0 {
+            progress := false
+            for i := 0; i < len(pending_ifs); {
+                if cond_names_ready(pending_ifs[i].scope, pending_ifs[i].node.cond) {
+                    pif := pending_ifs[i]
+                    ordered_remove(&pending_ifs, i)
+                    eval_top_level_if(c, pif, &queue, &bare_imports, &pending_ifs)
+                    progress = true
                 } else {
-                    error(c, stmt.span, "only declarations can be at file scope")
+                    i += 1
                 }
-            case ^ast.Bad:
-            case:
-                not_supported_at_file_scope(c, stmt)
+            }
+            if progress {
+                continue
+            }
+            // No #if made progress: attach any remaining parameterized #imports in case they provide names.
+            if len(bare_imports) > 0 {
+                rem := make([]Pending_Import, len(bare_imports), context.temp_allocator)
+                copy(rem, bare_imports[:])
+                clear(&bare_imports)
+                for imp in rem {
+                    attach_bare_import(c, imp)
+                }
+                continue
+            }
+            // Force-evaluate the first remaining #if to report its missing name error.
+            pif := pending_ifs[0]
+            ordered_remove(&pending_ifs, 0)
+            eval_top_level_if(c, pif, &queue, &bare_imports, &pending_ifs)
+            continue
+        }
+
+        // Attach remaining parameterized bare #imports.
+        if len(bare_imports) > 0 {
+            rem := make([]Pending_Import, len(bare_imports), context.temp_allocator)
+            copy(rem, bare_imports[:])
+            clear(&bare_imports)
+            for imp in rem {
+                attach_bare_import(c, imp)
             }
         }
     }
+}
 
-    // Pass 2 for this module: resolve bare #imports.
-    // Resolve parameterless imports first so constants from them can be passed to parameterized imports.
-    for imp in bare_imports {
-        if len(imp.directive.args) == 0 {
-            attach_bare_import(c, imp)
+@(private)
+process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope: ^Scope, is_entry: bool, in_static_if: bool, in_file_scope: ^bool, queue: ^[dynamic]Pending_File, bare_imports: ^[dynamic]Pending_Import, pending_ifs: ^[dynamic]Pending_If) {
+    for stmt in stmts {
+        #partial switch s in stmt.derived {
+        case ^ast.Decl:
+            declare_top_level(c, s, mod, fscope, in_file_scope^)
+        case ^ast.If:
+            if s.is_static {
+                if _, is_switch := s.cond.derived.(^ast.Switch); is_switch {
+                    not_supported(c, s, "a static switch")
+                } else {
+                    append(pending_ifs, Pending_If{
+                        node            = s,
+                        file            = c.file,
+                        scope           = fscope,
+                        module          = mod,
+                        is_file_private = in_file_scope^,
+                    })
+                }
+            } else {
+                error(c, stmt.span, "only declarations can be at file scope")
+            }
+        case ^ast.Directive:
+            switch s.name {
+            case "scope_file":
+                in_file_scope^ = true
+            case "scope_export":
+                in_file_scope^ = false
+            case "module_parameters":
+                if in_static_if {
+                    error(c, s.span, "#module_parameters cannot be inside '#if'")
+                } else if !is_entry {
+                    error(c, s.span, "#module_parameters is only allowed in the module's entry file")
+                }
+            case "load":
+                handle_load(c, s, mod, queue)
+            case:
+                not_supported_at_file_scope(c, stmt)
+            }
+        case ^ast.Expr_Stmt:
+            if d, is_dir := s.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
+                append(bare_imports, Pending_Import{
+                    directive       = d,
+                    file            = c.file,
+                    scope           = fscope,
+                    module          = mod,
+                    is_file_private = in_file_scope^,
+                })
+            } else {
+                error(c, stmt.span, "only declarations can be at file scope")
+            }
+        case ^ast.Bad:
+        case:
+            not_supported_at_file_scope(c, stmt)
         }
     }
-    for imp in bare_imports {
-        if len(imp.directive.args) > 0 {
-            attach_bare_import(c, imp)
+}
+
+@(private)
+eval_top_level_if :: proc(c: ^Checker, pif: Pending_If, queue: ^[dynamic]Pending_File, bare_imports: ^[dynamic]Pending_Import, pending_ifs: ^[dynamic]Pending_If) {
+    saved := c.ctx
+    defer c.ctx = saved
+
+    c.file = pif.file
+    c.file_scope = pif.scope
+    c.scope = pif.scope
+    c.module = pif.module
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+
+    taken, ok := check_static_cond(c, pif.node.cond)
+    if !ok {
+        return
+    }
+    c.out.static_ifs[pif.node] = taken
+    branch := taken ? pif.node.body : pif.node.else_stmt
+    if branch == nil {
+        return
+    }
+    in_file_scope := pif.is_file_private
+    if b, is_block := branch.derived.(^ast.Block); is_block {
+        process_file_stmts(c, b.stmts, pif.module, pif.scope, false, true, &in_file_scope, queue, bare_imports, pending_ifs)
+    } else {
+        process_file_stmts(c, {branch}, pif.module, pif.scope, false, true, &in_file_scope, queue, bare_imports, pending_ifs)
+    }
+}
+
+// True when every root identifier referenced by a #if condition is already visible in scope.
+@(private)
+cond_names_ready :: proc(scope: ^Scope, n: ^ast.Node) -> bool {
+    if n == nil {
+        return true
+    }
+    #partial switch v in n.derived {
+    case ^ast.Ident:
+        res := lookup(scope, v.name)
+        return res.entity != nil || res.ambiguous
+    case ^ast.Selector:
+        return cond_names_ready(scope, v.expr)
+    case ^ast.Paren:
+        return cond_names_ready(scope, v.expr)
+    case ^ast.Unary:
+        return cond_names_ready(scope, v.expr)
+    case ^ast.Binary:
+        return cond_names_ready(scope, v.left) && cond_names_ready(scope, v.right)
+    case ^ast.Cast:
+        return cond_names_ready(scope, v.type) && cond_names_ready(scope, v.expr)
+    case ^ast.Ifx:
+        return cond_names_ready(scope, v.cond)
+    case ^ast.Call:
+        if !cond_names_ready(scope, v.expr) {
+            return false
+        }
+        for arg in v.args {
+            if !cond_names_ready(scope, arg) {
+                return false
+            }
         }
     }
+    return true
 }
 
 @(private)

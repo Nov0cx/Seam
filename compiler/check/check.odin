@@ -34,6 +34,13 @@ Entity_Kind :: enum u8 {
     Proc, // a constant procedure: name :: (...) { ... }
     Builtin,
     Module,
+    Field_Alias, // field brought into scope by a 'using' parameter
+}
+
+Field_Step :: struct {
+    index: int,
+    type:  ^types.Type,
+    deref: bool, // true when this field is a *Struct dereferenced to reach the next step
 }
 
 Entity_State :: enum u8 {
@@ -48,21 +55,24 @@ Builtin :: enum u8 {
 }
 
 Entity :: struct {
-    kind:            Entity_Kind,
-    state:           Entity_State,
-    name:            string,
-    span:            source.Span,
-    file:            ^source.Source_File,
-    scope:           ^Scope,
-    module:          ^Module,
-    is_file_private: bool,
-    decl:            ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
-    index:           int,       // the position of the name in decl.names
-    type:            ^types.Type,
-    value:           Value,   // Const
-    mod:             ^Module, // Module
-    builtin:         Builtin,
-    owner:           ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
+    kind:             Entity_Kind,
+    state:            Entity_State,
+    name:             string,
+    span:             source.Span,
+    file:             ^source.Source_File,
+    scope:            ^Scope,
+    module:           ^Module,
+    is_file_private:  bool,
+    decl:             ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
+    index:            int,       // the position of the name in decl.names
+    type:             ^types.Type,
+    value:            Value,   // Const
+    mod:              ^Module, // Module
+    builtin:          Builtin,
+    owner:            ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
+    using_base:       ^Entity,       // Field_Alias: the 'using' parameter entity
+    using_base_deref: bool,          // Field_Alias: true when using_base.type is *Struct
+    using_steps:      []Field_Step,  // Field_Alias: field path from using_base
 }
 
 Scope :: struct {
@@ -125,9 +135,12 @@ Checked_File :: struct {
     uses:             map[^ast.Ident]^Entity,
     defs:             map[^ast.Ident]^Entity,
     module_selectors: map[^ast.Selector]^Entity,
+    selector_paths:   map[^ast.Selector][]Field_Step,
+    compound_paths:   map[^ast.Field_Value][]Field_Step,
     procs:            [dynamic]^Proc_Info, // in the order of their bodies
     lits:             map[^ast.Proc_Lit]^Proc_Info,
     fors:             map[^ast.For]For_Info,
+    static_ifs:       map[^ast.Node]bool,
     globals:          [dynamic]^Entity,
     table:            types.Table,
 }
@@ -173,8 +186,11 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.uses = make(map[^ast.Ident]^Entity)
     out.defs = make(map[^ast.Ident]^Entity)
     out.module_selectors = make(map[^ast.Selector]^Entity)
+    out.selector_paths = make(map[^ast.Selector][]Field_Step)
+    out.compound_paths = make(map[^ast.Field_Value][]Field_Step)
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
+    out.static_ifs = make(map[^ast.Node]bool)
     types.init(&out.table)
 
     src_alloc   := opts.source_allocator.procedure != nil ? opts.source_allocator : allocator
@@ -646,7 +662,10 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
     }
     params := make([]^types.Type, len(pt.params), context.temp_allocator)
     for f, i in pt.params {
-        params[i] = check_field(c, f)
+        params[i] = check_field(c, f, allow_using = true)
+        if f.is_using && params[i].kind != .Invalid && !is_using_target_type(params[i]) {
+            error(c, f.span, "'using' requires a struct or pointer to struct, found %s", type_name(params[i]))
+        }
     }
     results := make([]^types.Type, len(pt.results), context.temp_allocator)
     for f, i in pt.results {
@@ -659,8 +678,8 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
 }
 
 @(private)
-check_field :: proc(c: ^Checker, f: ^ast.Field) -> ^types.Type {
-    if f.is_poly || f.is_using {
+check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.Type {
+    if f.is_poly || (f.is_using && !allow_using) {
         not_supported(c, f, "this kind of parameter")
         return types.t_invalid
     }
@@ -707,10 +726,58 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
             add_entity(c, e)
         }
     }
+    for f, i in info.lit.type.params {
+        if !f.is_using || i >= len(info.params) || info.params[i] == nil {
+            continue
+        }
+        param := info.params[i]
+        if target, base_deref, ok := unwrap_using_struct(param.type); ok {
+            add_using_param_fields(c, param, base_deref, target, nil)
+        }
+    }
     body := info.lit.body
     check_stmt_list(c, body.stmts)
-    if len(info.type.results) > 0 && !terminates_list(body.stmts) {
+    if len(info.type.results) > 0 && !terminates_list(c, body.stmts) {
         error(c, {body.span.hi - 1, body.span.hi}, "the procedure does not return a value on every path")
+    }
+}
+
+@(private)
+add_using_param_fields :: proc(c: ^Checker, param: ^Entity, base_deref: bool, s: ^types.Type, prefix: []Field_Step) {
+    for f, idx in s.fields {
+        step := Field_Step{index = idx, type = f.type, deref = false}
+        if f.name != "" {
+            path := make([]Field_Step, len(prefix) + 1)
+            copy(path, prefix)
+            path[len(prefix)] = step
+
+            alias := new(Entity)
+            alias.kind = .Field_Alias
+            alias.state = .Resolved
+            alias.name = f.name
+            alias.span = param.span
+            alias.file = param.file
+            alias.module = param.module
+            alias.type = f.type
+            alias.owner = param.owner
+            alias.using_base = param
+            alias.using_base_deref = base_deref
+            alias.using_steps = path
+
+            if _, exists := c.scope.entities[f.name]; exists {
+                error(c, param.span, "'%s' from 'using %s' collides with another name in this scope", f.name, param.name)
+            } else {
+                c.scope.entities[f.name] = alias
+            }
+        }
+        if f.is_using {
+            if sub, sub_deref, ok := unwrap_using_struct(f.type); ok {
+                next_prefix := make([]Field_Step, len(prefix) + 1, context.temp_allocator)
+                copy(next_prefix, prefix)
+                next_prefix[len(prefix)] = Field_Step{index = idx, type = f.type, deref = sub_deref}
+                add_using_param_fields(c, param, base_deref, sub, next_prefix)
+            }
+        }
     }
 }
 

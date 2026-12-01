@@ -28,9 +28,10 @@ Kind :: enum u8 {
 }
 
 Field :: struct {
-    name:   string,
-    type:   ^Type,
-    offset: int,
+    name:     string,
+    type:     ^Type,
+    offset:   int,
+    is_using: bool,
 }
 
 Enum_Member :: struct {

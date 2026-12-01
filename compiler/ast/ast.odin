@@ -171,9 +171,10 @@ Ifx :: struct {
 
 // x == { case ...; }: the condition of if and ifx.
 Switch :: struct {
-    using node: Node,
-    subject:    ^Node,
-    cases:      []^Case_Clause,
+    using node:  Node,
+    subject:     ^Node,
+    cases:       []^Case_Clause,
+    is_complete: bool,
 }
 
 Proc_Lit :: struct {

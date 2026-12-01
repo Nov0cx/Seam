@@ -1,5 +1,7 @@
 package check
 
+import "core:strings"
+
 import "seam:compiler/ast"
 import "seam:compiler/lexer"
 import "seam:compiler/types"
@@ -283,13 +285,54 @@ check_assignable :: proc(c: ^Checker, x: Operand, n: ^ast.Node) -> bool {
 }
 
 @(private)
+check_static_cond :: proc(c: ^Checker, cond: ^ast.Node) -> (bool, bool) {
+    x := check_expr(c, cond, types.t_bool)
+    if !use_as_value(c, &x, cond) || is_bad(x) {
+        return false, false
+    }
+    if x.mode != .Const {
+        error(c, cond.span, "the condition of '#if' must be a compile-time constant")
+        return false, false
+    }
+    if !types.is_boolean(x.type) {
+        error(c, cond.span, "the condition of '#if' must be a bool, found %s", type_name(x.type))
+        return false, false
+    }
+    convert(c, &x, types.t_bool, cond)
+    return x.value.(bool), true
+}
+
+// Body of #if in a procedure: does not open a new scope.
+@(private)
+check_static_branch :: proc(c: ^Checker, n: ^ast.Node) {
+    if b, is_block := n.derived.(^ast.Block); is_block {
+        check_stmt_list(c, b.stmts)
+    } else {
+        check_stmt(c, n)
+    }
+}
+
+@(private)
 check_if :: proc(c: ^Checker, v: ^ast.If) {
     if v.is_static {
-        not_supported(c, v, "#if")
+        if _, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+            not_supported(c, v, "a static switch")
+            return
+        }
+        taken, ok := check_static_cond(c, v.cond)
+        if !ok {
+            return
+        }
+        c.out.static_ifs[v] = taken
+        if taken {
+            check_static_branch(c, v.body)
+        } else if v.else_stmt != nil {
+            check_static_branch(c, v.else_stmt)
+        }
         return
     }
-    if _, is_switch := v.cond.derived.(^ast.Switch); is_switch {
-        not_supported(c, v, "a switch")
+    if sw, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+        check_switch_stmt(c, sw)
         return
     }
     check_cond(c, v.cond)
@@ -297,6 +340,142 @@ check_if :: proc(c: ^Checker, v: ^ast.If) {
     if v.else_stmt != nil {
         check_body(c, v.else_stmt)
     }
+}
+
+@(private)
+check_switch_stmt :: proc(c: ^Checker, sw: ^ast.Switch) {
+    check_switch_header(c, sw, is_expr = false)
+    for clause in sw.cases {
+        open_scope(c)
+        check_stmt_list(c, clause.body)
+        close_scope(c)
+    }
+}
+
+// Checks the subject, all case values, duplicate constant cases, and exhaustiveness.
+@(private)
+check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (subj_ok: bool, has_default: bool) {
+    subj := check_expr(c, sw.subject, nil)
+    if use_as_value(c, &subj, sw.subject) && !is_bad(subj) {
+        if subj.type.kind == .Untyped_Null {
+            error(c, sw.subject.span, "'null' needs a type")
+        } else {
+            finalize(c, &subj, sw.subject)
+            #partial switch subj.type.kind {
+            case .Int, .Enum, .Bool, .Float, .Pointer, .Proc:
+                subj_ok = true
+            case .String, .Untyped_String:
+                not_supported(c, sw.subject, "switch on strings")
+            case:
+                error(c, sw.subject.span, "cannot switch on a value of type %s", type_name(subj.type))
+            }
+        }
+    }
+
+    if sw.is_complete && subj_ok && subj.type.kind != .Enum {
+        error(c, sw.subject.span, "'#complete' requires an enum type, found %s", type_name(subj.type))
+    }
+
+    seen_int   := make(map[i128]bool, context.temp_allocator)
+    seen_float := make(map[u64]bool, context.temp_allocator)
+    seen_bool  := [2]bool{}
+    all_const  := true
+
+    for clause in sw.cases {
+        if len(clause.values) == 0 {
+            if sw.is_complete {
+                error(c, clause.span, "a '#complete' switch cannot have a default 'case;'")
+            } else if has_default {
+                error(c, clause.span, "more than one default 'case;' in switch")
+            }
+            has_default = true
+            continue
+        }
+        for val_node in clause.values {
+            val := check_expr(c, val_node, subj_ok ? subj.type : nil)
+            if !subj_ok {
+                continue
+            }
+            if !convert(c, &val, subj.type, val_node) {
+                continue
+            }
+            if val.mode != .Const {
+                all_const = false
+                if sw.is_complete {
+                    error(c, val_node.span, "a case value in a '#complete' switch must be a constant")
+                }
+                continue
+            }
+            #partial switch subj.type.kind {
+            case .Int, .Enum:
+                iv := val.value.(i128)
+                if seen_int[iv] {
+                    error(c, val_node.span, "duplicate case value")
+                } else {
+                    seen_int[iv] = true
+                }
+            case .Bool:
+                idx := val.value.(bool) ? 1 : 0
+                if seen_bool[idx] {
+                    error(c, val_node.span, "duplicate case value")
+                } else {
+                    seen_bool[idx] = true
+                }
+            case .Float:
+                fv := val.value.(f64)
+                if fv == 0 {
+                    fv = 0
+                }
+                bits := transmute(u64)fv
+                if seen_float[bits] {
+                    error(c, val_node.span, "duplicate case value")
+                } else {
+                    seen_float[bits] = true
+                }
+            }
+        }
+    }
+
+    if subj_ok && subj.type.kind == .Enum && (sw.is_complete || (is_expr && !has_default)) {
+        if !all_const {
+            if is_expr && !sw.is_complete {
+                error(c, sw.span, "'ifx' switch needs a default 'case;'")
+            }
+        } else {
+            missing      := make([dynamic]string, context.temp_allocator)
+            missing_vals := make(map[i128]bool, context.temp_allocator)
+            for m in subj.type.members {
+                if !seen_int[m.value] && !missing_vals[m.value] {
+                    missing_vals[m.value] = true
+                    append(&missing, m.name)
+                }
+            }
+            if len(missing) > 0 {
+                b := strings.builder_make(context.temp_allocator)
+                for name, i in missing {
+                    if i > 0 {
+                        strings.write_string(&b, ", ")
+                    }
+                    strings.write_string(&b, "'.")
+                    strings.write_string(&b, name)
+                    strings.write_byte(&b, '\'')
+                }
+                error(c, sw.span, "incomplete switch on %s: missing %s", type_name(subj.type), strings.to_string(b))
+            }
+        }
+    } else if is_expr && !has_default && subj_ok {
+        if !(subj.type.kind == .Bool && seen_bool[0] && seen_bool[1]) {
+            if len(sw.cases) == 0 {
+                error(c, sw.span, "'ifx' switch needs at least one case")
+            } else {
+                error(c, sw.span, "'ifx' switch needs a default 'case;'")
+            }
+        }
+    }
+    if is_expr && len(sw.cases) == 0 && subj_ok && subj.type.kind == .Enum && len(subj.type.members) == 0 {
+        error(c, sw.span, "'ifx' switch needs at least one case")
+    }
+    return subj_ok, has_default
 }
 
 @(private)
@@ -424,9 +603,9 @@ check_return :: proc(c: ^Checker, r: ^ast.Return) {
 
 // True when the statements end in a return on every path.
 @(private)
-terminates_list :: proc(stmts: []^ast.Node) -> bool {
+terminates_list :: proc(c: ^Checker, stmts: []^ast.Node) -> bool {
     for s in stmts {
-        if terminates(s) {
+        if terminates(c, s) {
             return true
         }
     }
@@ -434,16 +613,38 @@ terminates_list :: proc(stmts: []^ast.Node) -> bool {
 }
 
 @(private)
-terminates :: proc(n: ^ast.Node) -> bool {
+terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     #partial switch v in n.derived {
     case ^ast.Return:
         return true
     case ^ast.Block:
-        return terminates_list(v.stmts)
+        return terminates_list(c, v.stmts)
     case ^ast.If:
-        return !v.is_static && v.body != nil && v.else_stmt != nil && terminates(v.body) && terminates(v.else_stmt)
+        if v.is_static {
+            taken, ok := c.out.static_ifs[v]
+            if !ok {
+                return false
+            }
+            if taken {
+                return v.body != nil && terminates(c, v.body)
+            }
+            return v.else_stmt != nil && terminates(c, v.else_stmt)
+        }
+        if sw, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+            has_default := false
+            for clause in sw.cases {
+                if len(clause.values) == 0 {
+                    has_default = true
+                }
+                if !terminates_list(c, clause.body) {
+                    return false
+                }
+            }
+            return has_default || sw.is_complete
+        }
+        return v.body != nil && v.else_stmt != nil && terminates(c, v.body) && terminates(c, v.else_stmt)
     case ^ast.Directive:
-        return v.name == "no_bounds_check" && v.operand != nil && terminates(v.operand)
+        return v.name == "no_bounds_check" && v.operand != nil && terminates(c, v.operand)
     }
     return false
 }

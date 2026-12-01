@@ -87,6 +87,8 @@ trailing_blocks :: proc(t: ^testing.T) {
 @(test)
 statements :: proc(t: ^testing.T) {
     expect_tree(t, "if x == { case .A; f(); case; }", "(if (switch x\n    (case (.A)\n        (call f))\n    (case ())))")
+    expect_tree(t, "if #complete x == { case .A; f(); }", "(if (switch #complete x\n    (case (.A)\n        (call f))))")
+    expect_tree(t, "y := ifx #complete x == { case .A; 1; };", "(:= (y) _ (ifx (switch #complete x\n    (case (.A)\n        1)) _ _))")
     expect_tree(t, "if c  a = 1; else b = 2;", "(if c (= (a) (1)) else (= (b) (2)))")
     expect_tree(t, "a.x, b = 1, 2;", "(= ((. a x) b) (1 2))")
     expect_tree(t, "for * < xs {}", "(for * < xs (block))")
@@ -121,6 +123,8 @@ errors :: proc(t: ^testing.T) {
     expect_error_lines(t, "for i: 0..n {}", 1)
     expect_error_lines(t, "x := #force_inline y;", 1)
     expect_error_lines(t, "f :: () {", 1)
+    expect_error_lines(t, "if #complete x {}", 1)
+    expect_error_lines(t, "y := ifx #complete a else b;", 1)
 }
 
 // Every file in seam-sketch parses without errors.

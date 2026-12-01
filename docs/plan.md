@@ -168,10 +168,10 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] One checker over many files; declarations in any order across files
   - [x] Module parameters `#import "X"(P = v)` (constants only in this phase)
 - [ ] Types and declarations
-  - [ ] `switch` with `case`, `#complete` for enums
-  - [ ] `#if` at file scope and in procedures (constant conditions)
-  - [ ] `ifx a else b`
-  - [ ] `using` on struct fields and parameters
+  - [x] `switch` with `case`, `#complete` for enums
+  - [x] `#if` at file scope and in procedures (constant conditions)
+  - [x] `ifx a else b`
+  - [x] `using` on struct fields and parameters
   - [ ] Unions, `enum_flags`
   - [ ] Struct field default values
   - [ ] `#type` and `#type,distinct`

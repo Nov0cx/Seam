@@ -179,7 +179,7 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         item(p, v.else_expr, depth)
         str(p, ")")
     case ^Switch:
-        str(p, "(switch")
+        str(p, v.is_complete ? "(switch #complete" : "(switch")
         item(p, v.subject, depth)
         for c in v.cases {
             newline(p, depth + 1)

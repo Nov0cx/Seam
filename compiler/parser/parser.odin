@@ -456,11 +456,21 @@ parse_header :: proc(p: ^Parser, allow_switch := false) -> ^ast.Node {
 // "if" or "#if" is consumed.
 @(private)
 parse_if :: proc(p: ^Parser, lo: u32, is_static: bool) -> ^ast.Node {
+    is_complete  := false
+    complete_tok := p.tok
+    if !is_static && at_directive(p, "complete") {
+        is_complete = true
+        next(p)
+    }
     cond := parse_header(p, allow_switch = true)
     n    := new_node(p, ast.If, lo)
     n.cond, n.is_static = cond, is_static
-    if _, is_switch := cond.derived.(^ast.Switch); is_switch {
+    if sw, is_switch := cond.derived.(^ast.Switch); is_switch {
+        sw.is_complete = is_complete
         return n
+    }
+    if is_complete {
+        error(p, complete_tok, "'#complete' is only allowed on a switch")
     }
     n.body = parse_body(p)
     if allow(p, .Else) {
@@ -920,10 +930,21 @@ parse_array_type :: proc(p: ^Parser) -> ^ast.Node {
 parse_ifx :: proc(p: ^Parser) -> ^ast.Node {
     lo := p.tok.lo
     next(p)
+    is_complete  := false
+    complete_tok := p.tok
+    if at_directive(p, "complete") {
+        is_complete = true
+        next(p)
+    }
     cond := parse_header(p, allow_switch = true)
     n    := ast.new_node(ast.Ifx, {}, p.allocator)
     n.cond = cond
-    if _, is_switch := cond.derived.(^ast.Switch); !is_switch {
+    if sw, is_switch := cond.derived.(^ast.Switch); is_switch {
+        sw.is_complete = is_complete
+    } else {
+        if is_complete {
+            error(p, complete_tok, "'#complete' is only allowed on a switch")
+        }
         if allow(p, .Then) {
             n.then_expr = parse_expr(p)
         }

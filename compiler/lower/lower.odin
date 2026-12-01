@@ -375,7 +375,33 @@ is_blank :: proc(n: ^ast.Node) -> bool {
 }
 
 @(private)
+lower_static_branch :: proc(l: ^Lowerer, n: ^ast.Node) {
+    if b, is_block := n.derived.(^ast.Block); is_block {
+        for s in b.stmts {
+            if terminated(l) {
+                break
+            }
+            lower_stmt(l, s)
+        }
+    } else if !terminated(l) {
+        lower_stmt(l, n)
+    }
+}
+
+@(private)
 lower_if :: proc(l: ^Lowerer, v: ^ast.If) {
+    if v.is_static {
+        if l.checked.static_ifs[v] {
+            lower_static_branch(l, v.body)
+        } else if v.else_stmt != nil {
+            lower_static_branch(l, v.else_stmt)
+        }
+        return
+    }
+    if sw, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+        lower_switch_stmt(l, sw)
+        return
+    }
     cond   := lower_expr(l, v.cond)
     then_b := ir.add_block(l.p)
     done   := ir.add_block(l.p)
@@ -392,6 +418,54 @@ lower_if :: proc(l: ^Lowerer, v: ^ast.If) {
         l.block = else_b
         lower_body(l, v.else_stmt)
         branch_to(l, done)
+    }
+    l.block = done
+}
+
+@(private)
+lower_switch_stmt :: proc(l: ^Lowerer, sw: ^ast.Switch) {
+    subj   := lower_expr(l, sw.subject)
+    subj_t := final_type(l, sw.subject)
+    done   := ir.add_block(l.p)
+
+    body_blocks := make([]ir.Block_Id, len(sw.cases), context.temp_allocator)
+    default_idx := -1
+    for clause, ci in sw.cases {
+        body_blocks[ci] = ir.add_block(l.p)
+        if len(clause.values) == 0 {
+            default_idx = ci
+        }
+    }
+
+    default_block := done
+    if default_idx >= 0 {
+        default_block = body_blocks[default_idx]
+    } else if sw.is_complete {
+        default_block = ir.add_block(l.p)
+    }
+
+    for clause, ci in sw.cases {
+        if len(clause.values) == 0 {
+            continue
+        }
+        for val_node in clause.values {
+            val := lower_expr(l, val_node)
+            eq  := emit(l, {op = .Cmp, cmp = .Eq, type = subj_t}, subj, val)
+            nxt := ir.add_block(l.p)
+            emit(l, {op = .Br_If, then_block = body_blocks[ci], else_block = nxt}, eq)
+            l.block = nxt
+        }
+    }
+    emit(l, {op = .Br, then_block = default_block})
+
+    for clause, ci in sw.cases {
+        l.block = body_blocks[ci]
+        lower_block(l, clause.body)
+        branch_to(l, done)
+    }
+    if default_idx < 0 && sw.is_complete {
+        l.block = default_block
+        emit(l, {op = .Unreachable})
     }
     l.block = done
 }

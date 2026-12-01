@@ -79,6 +79,9 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         if e.kind == .Proc {
             return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
         }
+        if e.kind == .Field_Alias {
+            return emit(l, {op = .Load, type = t}, lower_field_alias_addr(l, e))
+        }
         return emit(l, {op = .Load, type = t}, var_addr(l, e))
     case ^ast.Proc_Lit:
         return l.proc_refs[v]
@@ -91,6 +94,26 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Cast:
         return convert_value(l, lower_expr(l, v.expr), final_type(l, v.expr), t)
     case ^ast.Ifx:
+        if v.is_static {
+            chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
+            return lower_expr(l, chosen)
+        }
+        if sw, is_switch := v.cond.derived.(^ast.Switch); is_switch {
+            return lower_switch_ifx(l, sw, t)
+        }
+        if v.then_expr == nil {
+            result := temp_slot(l, t)
+            a_val  := lower_expr(l, v.cond)
+            emit(l, {op = .Store, type = t}, result, a_val)
+            cond := lower_truthy(l, a_val, t)
+            else_b, done := ir.add_block(l.p), ir.add_block(l.p)
+            emit(l, {op = .Br_If, then_block = done, else_block = else_b}, cond)
+            l.block = else_b
+            emit(l, {op = .Store, type = t}, result, lower_expr(l, v.else_expr))
+            emit(l, {op = .Br, then_block = done})
+            l.block = done
+            return emit(l, {op = .Load, type = t}, result)
+        }
         result := temp_slot(l, t)
         cond   := lower_expr(l, v.cond)
         then_b, else_b, done := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
@@ -132,6 +155,101 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     panic("lower: expression outside of the checked subset")
 }
 
+@(private)
+lower_truthy :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
+    #partial switch t.kind {
+    case .Bool:
+        return v
+    case .Int, .Enum, .Pointer, .Proc:
+        return emit(l, {op = .Cmp, cmp = .Ne, type = t}, v, ir.Const_Int{0})
+    case .Float:
+        return emit(l, {op = .Cmp, cmp = .Ne, type = t}, v, ir.Const_Float{0})
+    case .String, .Slice:
+        cnt := emit(l, {op = .Extract, type = types.t_s64, index = 1}, v)
+        return emit(l, {op = .Cmp, cmp = .Ne, type = types.t_s64}, cnt, ir.Const_Int{0})
+    }
+    panic("lower: unsupported type for truthy check")
+}
+
+@(private)
+lower_switch_ifx :: proc(l: ^Lowerer, sw: ^ast.Switch, t: ^types.Type) -> ir.Value {
+    subj   := lower_expr(l, sw.subject)
+    subj_t := final_type(l, sw.subject)
+    result := temp_slot(l, t)
+    done   := ir.add_block(l.p)
+
+    body_blocks := make([]ir.Block_Id, len(sw.cases), context.temp_allocator)
+    default_idx := -1
+    for clause, ci in sw.cases {
+        body_blocks[ci] = ir.add_block(l.p)
+        if len(clause.values) == 0 {
+            default_idx = ci
+        }
+    }
+
+    default_block := default_idx >= 0 ? body_blocks[default_idx] : ir.add_block(l.p)
+
+    for clause, ci in sw.cases {
+        if len(clause.values) == 0 {
+            continue
+        }
+        for val_node in clause.values {
+            val := lower_expr(l, val_node)
+            eq  := emit(l, {op = .Cmp, cmp = .Eq, type = subj_t}, subj, val)
+            nxt := ir.add_block(l.p)
+            emit(l, {op = .Br_If, then_block = body_blocks[ci], else_block = nxt}, eq)
+            l.block = nxt
+        }
+    }
+    emit(l, {op = .Br, then_block = default_block})
+
+    for clause, ci in sw.cases {
+        l.block = body_blocks[ci]
+        base := len(l.defers)
+        for s in clause.body[:len(clause.body) - 1] {
+            if terminated(l) {
+                break
+            }
+            lower_stmt(l, s)
+        }
+        if !terminated(l) {
+            es := clause.body[len(clause.body) - 1].derived.(^ast.Expr_Stmt)
+            v  := lower_expr(l, es.expr)
+            emit(l, {op = .Store, type = t}, result, v)
+        }
+        run_defers(l, base)
+        resize(&l.defers, base)
+        branch_to(l, done)
+    }
+    if default_idx < 0 {
+        l.block = default_block
+        emit(l, {op = .Unreachable})
+    }
+    l.block = done
+    return emit(l, {op = .Load, type = t}, result)
+}
+
+@(private)
+lower_field_path :: proc(l: ^Lowerer, base_addr: ir.Value, steps: []check.Field_Step) -> ir.Value {
+    addr := base_addr
+    for step in steps {
+        addr = emit(l, {op = .Field_Addr, type = step.type, index = step.index}, addr)
+        if step.deref {
+            addr = emit(l, {op = .Load, type = step.type}, addr)
+        }
+    }
+    return addr
+}
+
+@(private)
+lower_field_alias_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
+    addr := var_addr(l, e.using_base)
+    if e.using_base_deref {
+        addr = emit(l, {op = .Load, type = e.using_base.type}, addr)
+    }
+    return lower_field_path(l, addr, e.using_steps)
+}
+
 // The address of a variable.
 @(private)
 var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
@@ -151,8 +269,17 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     #partial switch v in n.derived {
     case ^ast.Paren:
         return lower_addr(l, v.expr)
+    case ^ast.Ifx:
+        if v.is_static {
+            chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
+            return lower_addr(l, chosen)
+        }
     case ^ast.Ident:
-        return var_addr(l, l.checked.uses[v])
+        e := l.checked.uses[v]
+        if e.kind == .Field_Alias {
+            return lower_field_alias_addr(l, e)
+        }
+        return var_addr(l, e)
     case ^ast.Deref:
         return lower_expr(l, v.expr)
     case ^ast.Selector:
@@ -166,16 +293,10 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         addr: ir.Value
         if base.kind == .Pointer {
             addr = lower_expr(l, v.expr)
-            base = base.elem
         } else {
             addr = addr_of_operand(l, v.expr)
         }
-        name := v.field.derived.(^ast.Ident).name
-        for f, i in base.fields {
-            if f.name == name {
-                return emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
-            }
-        }
+        return lower_field_path(l, addr, l.checked.selector_paths[v])
     case ^ast.Index:
         base  := type_of(l, v.expr)
         index := to_s64(l, lower_expr(l, v.index), final_type(l, v.index))
@@ -228,8 +349,14 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
     #partial switch v in n.derived {
     case ^ast.Paren:
         return has_address(l, v.expr)
+    case ^ast.Ifx:
+        if v.is_static {
+            chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
+            return has_address(l, chosen)
+        }
     case ^ast.Ident:
-        return l.checked.uses[v].kind == .Var
+        k := l.checked.uses[v].kind
+        return k == .Var || k == .Field_Alias
     case ^ast.Deref, ^ast.Index:
         return true
     case ^ast.Selector:
@@ -453,19 +580,16 @@ lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.
             emit(l, {op = .Store, type = t.elem}, addr, lower_expr(l, elem))
             continue
         }
-        index, value := i, elem
         if fv, named := elem.derived.(^ast.Field_Value); named {
-            name := fv.name.derived.(^ast.Ident).name
-            for f, j in t.fields {
-                if f.name == name {
-                    index = j
-                }
-            }
-            value = fv.value
+            path := l.checked.compound_paths[fv]
+            ft   := path[len(path) - 1].type
+            addr := lower_field_path(l, s, path)
+            emit(l, {op = .Store, type = ft}, addr, lower_expr(l, fv.value))
+            continue
         }
-        ft   := t.fields[index].type
-        addr := emit(l, {op = .Field_Addr, type = ft, index = index}, s)
-        emit(l, {op = .Store, type = ft}, addr, lower_expr(l, value))
+        ft   := t.fields[i].type
+        addr := emit(l, {op = .Field_Addr, type = ft, index = i}, s)
+        emit(l, {op = .Store, type = ft}, addr, lower_expr(l, elem))
     }
     return emit(l, {op = .Load, type = t}, s)
 }
