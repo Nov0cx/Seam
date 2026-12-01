@@ -304,6 +304,9 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 - [ ] These sketch files compile and run: `src/main.sm`, `examples/allocators.sm`, `examples/c_interop.sm`, `examples/meta.sm`, `examples/macros.sm`, `examples/code_ast.sm`, `modules/*` used by them, `tests/gfx_tests.sm`, `tools/render_diff.sm`, `build.sm`. (`src/main_dynamic.sm` needs phase 5.)
 - [ ] All `tests/run` programs give the same output in the interpreter and the LLVM build.
+- [ ] Compile-speed benchmarks (baseline before self-hosting): run a release build of the Odin compiler over multiple runs and record average compile time (total wall time and per-phase times: lex, parse, check, lower, backend) for:
+  - [ ] Building the standard library into a library
+  - [ ] Compiling `seam-sketch` and larger multi-module projects
 
 ## Stage C: Self-hosted compiler (Seam)
 
@@ -316,6 +319,10 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 - [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with `#run` external inputs tracked or declared to the build)
 - [ ] The test suite runs against both compilers during the port
 - [ ] Bootstrap check: Odin compiler builds stage 1; stage 1 builds stage 2; stage 2 builds stage 3; stage 2 and stage 3 `.ll` are byte-identical
+- [ ] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs and compare average compile times (total and per-phase) against the Odin baseline:
+  - [ ] Building the standard library into a library
+  - [ ] Compiling `seam-sketch` and larger multi-module projects
+  - [ ] Compiling the Seam compiler itself (cold build and incremental build with the content-hash cache)
 
 ## Stage D: Swap
 
