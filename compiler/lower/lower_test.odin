@@ -461,6 +461,7 @@ b0:
     store u32 s11, r22
     r23 = load u32 s4
     r24 = load s8 s0
+    shift_check s8 r24, 32
     r25 = zext u32 r24
     r26 = shr_u u32 r23, r25
     store u32 s12, r26

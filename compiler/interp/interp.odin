@@ -176,7 +176,7 @@ init_module :: proc(interp: ^Interp) -> bool {
         addr := interp.globals[i]
         switch x in g.value {
         case ir.Zero:
-            // Memory from the arena is already zeroed.
+        // Memory from the arena is already zeroed.
         case ir.String_Ref:
             raw := Raw_Slice{interp.string_ptrs[x], i64(len(m.strings[x]))}
             mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
@@ -300,7 +300,7 @@ push_frame :: proc(interp: ^Interp, ref: ir.Proc_Ref, caller: ^Frame, call_args:
         }
         for off, i in layout.reg_offsets {
             if off >= 0 {
-                frame.regs[i].bytes = reg_buf[off : off + p.reg_types[i].size]
+                frame.regs[i].bytes = reg_buf[off:off + p.reg_types[i].size]
             }
         }
     }
@@ -309,7 +309,7 @@ push_frame :: proc(interp: ^Interp, ref: ir.Proc_Ref, caller: ^Frame, call_args:
         tuple := make([]Reg_Value, len(tt.results), stack_alloc)
         for off, j in tl.elem_offsets {
             if off >= 0 {
-                tuple[j].bytes = reg_buf[off : off + tt.results[j].size]
+                tuple[j].bytes = reg_buf[off:off + tt.results[j].size]
             }
         }
         frame.regs[tl.reg].tuple = tuple
@@ -426,6 +426,22 @@ exec_loop :: proc(interp: ^Interp) -> bool {
             dst        := instr.dst != ir.NO_REG ? &frame.regs[instr.dst] : nil
             if !push_frame(interp, callee_ref, frame, instr.args[1:], dst, instr.type, instr.span) {
                 return false
+            }
+
+        case .Shift_Check:
+            base := int_base(instr.type)
+            raw  := eval_scalar(interp, frame, instr.args[0], instr.type)
+            bits := u64(instr.index)
+            if base.signed {
+                sv := to_signed(raw, base.size)
+                if sv < 0 || u64(sv) >= bits {
+                    return runtime_error(interp, instr.span, "shift count %d out of range 0..<%d", sv, instr.index)
+                }
+            } else {
+                uv := raw & mask_for_size(base.size)
+                if uv >= bits {
+                    return runtime_error(interp, instr.span, "shift count %d out of range 0..<%d", uv, instr.index)
+                }
             }
 
         case .Print:
@@ -555,24 +571,15 @@ exec_binary :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> (u64, bo
         return (a ~ b) & mask, true
     case .Shl:
         ua := a & mask
-        ub := b & mask
-        if ub >= bits {
-            return 0, true
-        }
+        ub := b & (bits - 1)
         return (ua << uint(ub)) & mask, true
     case .Shr_U:
         ua := a & mask
-        ub := b & mask
-        if ub >= bits {
-            return 0, true
-        }
+        ub := b & (bits - 1)
         return ua >> uint(ub), true
     case .Shr_S:
         sa := to_signed(a, size)
-        ub := b & mask
-        if ub >= bits {
-            return sa < 0 ? mask : 0, true
-        }
+        ub := b & (bits - 1)
         return from_signed(sa >> uint(ub), size), true
     }
     unreachable()

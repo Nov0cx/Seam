@@ -117,6 +117,7 @@ assignments :: proc(t: ^testing.T) {
     expect_error_lines(t, "f :: () -> s32 { return 1; }\ng :: () {\n f() = 2;\n}", 3)
     expect_error_lines(t, "f :: () -> s32 { return 1; }\ng :: () {\n p := *f();\n}", 3)
     expect_ok(t, "f :: () { x: u32; x += 1; x <<= 2; y: u8; x |= y; p: *s32; p += 1; }")
+    expect_error_lines(t, "f :: () {\n x: u8;\n x <<= 8;\n x >>= -1;\n}", 3, 4)
     expect_error_lines(t, "f :: () {\n x: f32;\n x %= 2;\n}", 3)
     expect_ok(t, "f :: () -> s32 { return 1; }\ng :: () { _ = f(); }")
     // The right side sees the outer name.

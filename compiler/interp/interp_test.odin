@@ -94,16 +94,15 @@ main :: () {
     c: u8 = 0;
     s: s8 = -16;
     sh: u8 = 2;
-    big: u8 = 8;
     print("% % % %\n", a & b, a | b, a ^ b, ~c);
-    print("% % % % %\n", a << sh, a >> sh, s >> sh, a << big, s >> big);
+    print("% % %\n", a << sh, a >> sh, s >> sh);
 }
 `,
         `-128 127 -128
 0 255 0
 -3,-1 -128,0 true,0 35,5
 48 252 204 255
-192 60 -4 0 -1
+192 60 -4
 `,
     )
 }
@@ -470,6 +469,39 @@ error_div_and_rem_by_zero :: proc(t: ^testing.T) {
     print("%\n", c);
 }
 `, 4, "division by zero")
+}
+
+// Runtime error: shift count negative or at or above bit width (including wide counts).
+@(test)
+error_shift_out_of_range :: proc(t: ^testing.T) {
+    expect_runtime_error(t, `main :: () {
+    a: u8 = 1;
+    n: u8 = 8;
+    print("%\n", a << n);
+}
+`, 4, "shift count 8 out of range 0..<8")
+
+    expect_runtime_error(t, `main :: () {
+    a: s64 = 1;
+    n: s8 = -1;
+    print("%\n", a >> n);
+}
+`, 4, "shift count -1 out of range 0..<64")
+
+    expect_runtime_error(t, `main :: () {
+    a: u8 = 1;
+    n: s64 = 256;
+    print("%\n", a << n);
+}
+`, 4, "shift count 256 out of range 0..<8")
+
+    expect_runtime_error(t, `main :: () {
+    a: u32 = 1;
+    n: s32 = 32;
+    a <<= n;
+    print("%\n", a);
+}
+`, 4, "shift count 32 out of range 0..<32")
 }
 
 // Runtime error: call depth limit exceeded points at the recursive call site.

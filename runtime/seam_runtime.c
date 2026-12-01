@@ -71,3 +71,17 @@ void __seam_trap_div_zero(const char *file, int64_t line, int64_t col) {
     fflush(stderr);
     exit(1);
 }
+
+void __seam_trap_shift_s64(const char *file, int64_t line, int64_t col, int64_t count, int64_t bits) {
+    fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: shift count %" PRId64 " out of range 0..<%" PRId64 "\n",
+            file ? file : "<unknown>", line, col, count, bits);
+    fflush(stderr);
+    exit(1);
+}
+
+void __seam_trap_shift_u64(const char *file, int64_t line, int64_t col, uint64_t count, int64_t bits) {
+    fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: shift count %" PRIu64 " out of range 0..<%" PRId64 "\n",
+            file ? file : "<unknown>", line, col, count, bits);
+    fflush(stderr);
+    exit(1);
+}

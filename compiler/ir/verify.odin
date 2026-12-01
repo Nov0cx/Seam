@@ -607,6 +607,22 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             }
         }
 
+    case .Shift_Check:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        if int_base(instr.type).kind != .Int {
+            verror(v, "proc %s, b%d[%d]: shift_check count type %s is not an integer", p.name, bi, ii, type_str(instr.type))
+        }
+        if !check_value(pv, instr.args[0], instr.type) {
+            verror(v, "proc %s, b%d[%d]: shift_check operand does not match %s", p.name, bi, ii, type_str(instr.type))
+        }
+        switch instr.index {
+        case 8, 16, 32, 64:
+        case:
+            verror(v, "proc %s, b%d[%d]: shift_check bit width %d is invalid", p.name, bi, ii, instr.index)
+        }
+
     case .Print:
         if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
             return

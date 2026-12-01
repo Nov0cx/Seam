@@ -322,9 +322,9 @@ lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
     case .Caret_Eq:
         result = arith(l, .Caret, t, x, y)
     case .Shl_Eq:
-        result = arith(l, .Shl, t, x, shift_count(l, y, type_of(l, r), t))
+        result = arith(l, .Shl, t, x, shift_count(l, y, final_type(l, r), t))
     case .Shr_Eq:
-        result = arith(l, .Shr, t, x, shift_count(l, y, type_of(l, r), t))
+        result = arith(l, .Shr, t, x, shift_count(l, y, final_type(l, r), t))
     case:
         panic("lower: unknown assignment operator")
     }

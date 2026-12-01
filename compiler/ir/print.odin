@@ -96,7 +96,7 @@ write_instr :: proc(b: ^strings.Builder, m: ^Module, i: Instr) {
         write_value(b, m, a)
     }
     #partial switch i.op {
-    case .Field_Addr, .Extract:
+    case .Field_Addr, .Extract, .Shift_Check:
         fmt.sbprintf(b, ", %d", i.index)
     }
 }
@@ -158,6 +158,7 @@ op_names := [Op]string{
     .Index_Addr  = "index_addr",
     .Extract     = "extract",
     .Call        = "call",
+    .Shift_Check = "shift_check",
     .Print       = "print",
     .Br          = "br",
     .Br_If       = "br_if",

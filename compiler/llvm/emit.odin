@@ -304,6 +304,8 @@ declare void @__seam_print_ptr(ptr)
 declare void @__seam_print_enum_s64(i64, ptr, i64)
 declare void @__seam_print_enum_u64(i64, ptr, i64)
 declare void @__seam_trap_div_zero(ptr, i64, i64) noreturn
+declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) noreturn
+declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) noreturn
 
 `)
 }
@@ -528,6 +530,8 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_dbg_end(e)
     case .Call:
         emit_call(e, instr)
+    case .Shift_Check:
+        emit_shift_check(e, instr)
     case .Print:
         emit_print(e, instr)
     case .Br:
@@ -549,6 +553,9 @@ emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
     case .Div_S, .Div_U, .Rem_S, .Rem_U:
         emit_div_rem(e, instr)
         return
+    case .Shl, .Shr_S, .Shr_U:
+        emit_shift(e, instr)
+        return
     }
     base  := int_base(instr.type)
     float := base.kind == .Float
@@ -568,12 +575,6 @@ emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
         op = "or"
     case .Xor:
         op = "xor"
-    case .Shl:
-        op = "shl"
-    case .Shr_S:
-        op = "ashr"
-    case .Shr_U:
-        op = "lshr"
     }
     fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
     write_type(e, instr.type)
@@ -708,6 +709,83 @@ emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
     write_value(e, instr.args[0], instr.type)
     strings.write_string(&e.b, ", ")
     write_value(e, instr.args[1], instr.type)
+    write_dbg_end(e)
+}
+
+// Emits a shift count trap in debug builds. Omitted in release builds.
+@(private = "file")
+emit_shift_check :: proc(e: ^Emitter, instr: ir.Instr) {
+    if e.opts.release {
+        return
+    }
+    base  := int_base(instr.type)
+    t_bad := next_tmp(e)
+    lbl   := next_tmp(e)
+
+    // Unsigned compare catches both negative signed counts and counts >= bits,
+    // because bits <= 64 < 128 fits as a positive value in every integer width.
+    fmt.sbprintf(&e.b, "    %%t%d = icmp uge ", t_bad)
+    write_type(e, instr.type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[0], instr.type)
+    fmt.sbprintf(&e.b, ", %d", instr.index)
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
+    write_dbg_end(e)
+
+    file_ptr, line, col := trap_location(e, instr.span)
+    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
+    w64 := emit_widen_to_i64(e, instr.args[0], base, base.signed)
+    fn  := base.signed ? "@__seam_trap_shift_s64" : "@__seam_trap_shift_u64"
+    fmt.sbprintf(&e.b, "    call void %s(ptr %s, i64 %d, i64 %d, i64 %s, i64 %d)", fn, file_ptr, line, col, w64, instr.index)
+    write_dbg_end(e)
+    strings.write_string(&e.b, "    unreachable")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+}
+
+// Emits shl/ashr/lshr with the shift count masked to 0..<bits so LLVM never produces poison.
+@(private = "file")
+emit_shift :: proc(e: ^Emitter, instr: ir.Instr) {
+    base := int_base(instr.type)
+    bits := base.size * 8
+    mask := bits - 1
+    op: string
+    #partial switch instr.op {
+    case .Shl:
+        op = "shl"
+    case .Shr_S:
+        op = "ashr"
+    case .Shr_U:
+        op = "lshr"
+    }
+
+    if ci, is_const := instr.args[1].(ir.Const_Int); is_const {
+        masked := u64(ci.value) & u64(mask)
+        fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[0], instr.type)
+        fmt.sbprintf(&e.b, ", %d", masked)
+        write_dbg_end(e)
+        return
+    }
+
+    t_masked := next_tmp(e)
+    fmt.sbprintf(&e.b, "    %%t%d = and ", t_masked)
+    write_type(e, instr.type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[1], instr.type)
+    fmt.sbprintf(&e.b, ", %d", mask)
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
+    write_type(e, instr.type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[0], instr.type)
+    fmt.sbprintf(&e.b, ", %%t%d", t_masked)
     write_dbg_end(e)
 }
 

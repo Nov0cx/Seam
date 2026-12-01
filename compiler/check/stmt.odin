@@ -193,6 +193,14 @@ check_op_assign :: proc(c: ^Checker, a: ^ast.Assign) {
         } else if !types.is_integer(y.type) {
             error(c, r.span, "the shift count must be an integer, found %s", type_name(y.type))
         } else {
+            if y.mode == .Const {
+                count := y.value.(i128)
+                limit := i128(t.size * 8)
+                if count < 0 || count >= limit {
+                    error(c, r.span, "the shift count %v is out of range", count)
+                    return
+                }
+            }
             finalize(c, &y, r)
         }
         return

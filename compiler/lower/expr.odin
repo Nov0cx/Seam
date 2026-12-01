@@ -368,13 +368,14 @@ to_s64 :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
     return emit(l, {op = t.signed ? .Sext : .Zext, type = types.t_s64}, v)
 }
 
-// The shift count with the type of the shifted value.
+// Checks and converts the shift count to the type of the shifted value.
 @(private)
 shift_count :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Value {
-    if from.size == to.size {
+    if _, is_const := v.(ir.Const_Int); is_const {
         return v
     }
-    if _, is_const := v.(ir.Const_Int); is_const {
+    emit(l, {op = .Shift_Check, type = from, index = to.size * 8}, v)
+    if from.size == to.size {
         return v
     }
     return emit(l, {op = from.size > to.size ? .Trunc : .Zext, type = to}, v)

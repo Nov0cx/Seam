@@ -658,6 +658,62 @@ main :: () {
     expect_llvm_trap(t, "div0_const_rel", const0_div, true, 3, "division by zero")
 }
 
+// Runtime shift counts outside 0..<bits trap in debug builds and mask with (bits - 1) in release builds.
+@(test)
+shift_debug_trap_and_release_mask :: proc(t: ^testing.T) {
+    out_of_range_u8 := `sh :: (a: u8, n: s64) -> u8 {
+    return a << n;
+}
+main :: () {
+    print("%\n", sh(1, 256));
+}
+`
+    expect_llvm_trap(t, "shift_wide_dbg", out_of_range_u8, false, 2, "shift count 256 out of range 0..<8")
+
+    neg_shift := `sh :: (a: s64, n: s8) -> s64 {
+    return a >> n;
+}
+main :: () {
+    print("%\n", sh(16, -1));
+}
+`
+    expect_llvm_trap(t, "shift_neg_dbg", neg_shift, false, 2, "shift count -1 out of range 0..<64")
+
+    // Release build masks count with (bits - 1).
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    _, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+
+    rel_src := `shl8  :: (a: u8, n: s64) -> u8   { return a << n; }
+shr32 :: (a: s32, n: s32) -> s32 { return a >> n; }
+shl64 :: (a: u64, n: s8) -> u64  { return a << n; }
+
+main :: () {
+    print("% % % %\n", shl8(1, 9), shl8(1, 256), shr32(-16, 34), shl64(1, -1));
+}
+`
+    m       := compile_to_ir(t, rel_src, "shift_rel.sm")
+    dir     := make_test_dir(t, "shift_rel")
+    defer os.remove_all(dir)
+    ext         := ODIN_OS == .Windows ? ".exe" : ""
+    exe_path, _ := os.join_path({dir, fmt.tprintf("shift_rel%s", ext)}, context.temp_allocator)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    err_msg, ok := build_module(m, &diags, Build_Options{output_path = exe_path, release = true})
+    if !ok {
+        testing.fail_now(t, err_msg)
+    }
+    state, stdout, stderr, exec_err := os.process_exec({command = {exe_path}}, context.temp_allocator)
+    if exec_err != nil || state.exit_code != 0 {
+        testing.fail_now(t, fmt.tprintf("release shift failed (%d): %s", state.exit_code, string(stderr)))
+    }
+    actual, _ := strings.replace_all(string(stdout), "\r\n", "\n", context.temp_allocator)
+    testing.expect_value(t, actual, "2 1 -4 9223372036854775808\n")
+}
+
 // Runtime object is compiled once by clang and reused from cache on subsequent builds.
 @(test)
 runtime_object_is_cached :: proc(t: ^testing.T) {
