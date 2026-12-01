@@ -316,10 +316,17 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 - [ ] Use phases 1 to 4 only
 - [ ] The backend is an interface: `Backend.smi` with an `llvm` impl
 - [ ] Allocators: one arena per compiler phase or work unit; tracking allocator in debug builds
+- [ ] Multi-threaded compilation (using the `Thread` module and per-work-unit arenas):
+  - [ ] Worker thread pool with `-jobs N` (defaults to host core count; `-jobs 1` runs single-threaded)
+  - [ ] Parallel file reading, lexing and parsing per file
+  - [ ] Parallel checking of independent procedure bodies and parallel lowering to Seam IR
+  - [ ] Parallel backend code generation per module or procedure batch
+  - [ ] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
+  - [ ] Thread-safety tests under the thread sanitizer (`-fsanitize=thread`)
 - [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with `#run` external inputs tracked or declared to the build)
 - [ ] The test suite runs against both compilers during the port
 - [ ] Bootstrap check: Odin compiler builds stage 1; stage 1 builds stage 2; stage 2 builds stage 3; stage 2 and stage 3 `.ll` are byte-identical
-- [ ] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs and compare average compile times (total and per-phase) against the Odin baseline:
+- [ ] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs (both `-jobs 1` and multi-threaded) and compare average compile times (total and per-phase) against the Odin baseline:
   - [ ] Building the standard library into a library
   - [ ] Compiling `seam-sketch` and larger multi-module projects
   - [ ] Compiling the Seam compiler itself (cold build and incremental build with the content-hash cache)
