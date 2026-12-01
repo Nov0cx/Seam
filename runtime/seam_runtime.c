@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 typedef struct {
     uint64_t    value;
@@ -63,4 +64,10 @@ void __seam_print_enum_u64(uint64_t value, const Seam_Enum_Member *members, int6
         }
     }
     __seam_print_u64(value);
+}
+
+void __seam_trap_div_zero(const char *file, int64_t line, int64_t col) {
+    fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: division by zero\n", file ? file : "<unknown>", line, col);
+    fflush(stderr);
+    exit(1);
 }

@@ -134,7 +134,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 - [x] `a.count` on an array is a constant, so in `mk().b.count` the call `mk()` is never evaluated. Decide if the expression must still run.
 - [ ] Bounds checks for array, slice and string index are not emitted. Decide the rule (always, debug only, `#no_bounds_check`) before stage B code depends on it.
 - [ ] Shift by a count at or above the bit width has no defined result in the IR. Decide: mask the count, or a runtime error in debug builds.
-- [ ] Integer division by zero and signed overflow of `min / -1`: define the result for both the interpreter and LLVM, so the two agree.
+- [x] Integer division by zero and signed overflow of `min / -1`: define the result for both the interpreter and LLVM, so the two agree.
 - [ ] `print` is a built-in and an IR instruction. It moves to a module procedure when `..Any` exists (phase 1).
 
 ### Compiler memory

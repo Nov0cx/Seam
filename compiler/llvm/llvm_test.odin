@@ -557,6 +557,107 @@ Green 99 Neg -42 null 100%
     )
 }
 
+// Builds and runs text via LLVM (in debug, release, or both) and expects a runtime trap
+// (non-zero exit code) with stderr containing expected_substr and the source line.
+@(private = "file")
+expect_llvm_trap :: proc(t: ^testing.T, name: string, text: string, release: bool, expected_line: int, expected_substr: string, loc := #caller_location) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    _, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+
+    m   := compile_to_ir(t, text, fmt.tprintf("%s.sm", name), loc)
+    dir := make_test_dir(t, name, loc)
+    defer os.remove_all(dir)
+
+    ext         := ODIN_OS == .Windows ? ".exe" : ""
+    exe_path, _ := os.join_path({dir, fmt.tprintf("%s%s", name, ext)}, context.temp_allocator)
+
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    err_msg, ok := build_module(m, &diags, Build_Options{
+        output_path = exe_path,
+        release     = release,
+    })
+    if !ok {
+        if diags.error_count > 0 {
+            testing.fail_now(t, diag.to_string(&diags), loc)
+        }
+        testing.fail_now(t, err_msg, loc)
+    }
+
+    state, _, stderr, exec_err := os.process_exec({command = {exe_path}}, context.temp_allocator)
+    if exec_err != nil {
+        testing.fail_now(t, fmt.tprintf("failed to run %s: %v", exe_path, exec_err), loc)
+    }
+    if state.exit_code == 0 {
+        testing.fail_now(t, fmt.tprintf("expected %s to trap with non-zero exit code, got 0", exe_path), loc)
+    }
+    err_text := string(stderr)
+    line_tag := fmt.tprintf(":%d:", expected_line)
+    if !strings.contains(err_text, line_tag) {
+        testing.expectf(t, false, "expected stderr containing %q, got %q", line_tag, err_text, loc = loc)
+    }
+    if !strings.contains(err_text, expected_substr) {
+        testing.expectf(t, false, "expected stderr containing %q, got %q", expected_substr, err_text, loc = loc)
+    }
+}
+
+// Signed min / -1 wraps to min and min % -1 gives 0 across all widths in interp, debug and release;
+// division and remainder by zero trap in both debug and release.
+@(test)
+division_overflow_and_zero_trap :: proc(t: ^testing.T) {
+    expect_same_as_interp(t, "div_min_neg1", `div8  :: (a: s8, b: s8) -> s8, s8     { return a / b, a % b; }
+div16 :: (a: s16, b: s16) -> s16, s16 { return a / b, a % b; }
+div32 :: (a: s32, b: s32) -> s32, s32 { return a / b, a % b; }
+div64 :: (a: s64, b: s64) -> s64, s64 { return a / b, a % b; }
+div64_const :: (a: s64) -> s64, s64   { return a / -1, a % -1; }
+
+main :: () {
+    q8, r8   := div8(-128, -1);
+    q16, r16 := div16(-32768, -1);
+    min32: s32 = -2147483647 - 1;
+    q32, r32 := div32(min32, -1);
+    min64: s64 = -9223372036854775807 - 1;
+    q64, r64 := div64(min64, -1);
+    qc, rc   := div64_const(min64);
+    print("%,% %,% %,% %,% %,%\n", q8, r8, q16, r16, q32, r32, q64, r64, qc, rc);
+}
+`, "-128,0 -32768,0 -2147483648,0 -9223372036854775808,0 -9223372036854775808,0\n")
+
+    div0_signed := `div :: (a: s64, b: s64) -> s64 {
+    return a / b;
+}
+main :: () {
+    print("%\n", div(10, 0));
+}
+`
+    expect_llvm_trap(t, "div0_s_dbg", div0_signed, false, 2, "division by zero")
+    expect_llvm_trap(t, "div0_s_rel", div0_signed, true, 2, "division by zero")
+
+    rem0_unsigned := `rem :: (a: u32, b: u32) -> u32 {
+    return a % b;
+}
+main :: () {
+    print("%\n", rem(10, 0));
+}
+`
+    expect_llvm_trap(t, "rem0_u_dbg", rem0_unsigned, false, 2, "division by zero")
+    expect_llvm_trap(t, "rem0_u_rel", rem0_unsigned, true, 2, "division by zero")
+
+    const0_div := `main :: () {
+    a := 10;
+    c := a / 0;
+    print("%\n", c);
+}
+`
+    expect_llvm_trap(t, "div0_const_dbg", const0_div, false, 3, "division by zero")
+    expect_llvm_trap(t, "div0_const_rel", const0_div, true, 3, "division by zero")
+}
+
 // Runtime object is compiled once by clang and reused from cache on subsequent builds.
 @(test)
 runtime_object_is_cached :: proc(t: ^testing.T) {

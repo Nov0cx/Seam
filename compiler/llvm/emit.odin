@@ -303,6 +303,7 @@ declare void @__seam_print_f64(double)
 declare void @__seam_print_ptr(ptr)
 declare void @__seam_print_enum_s64(i64, ptr, i64)
 declare void @__seam_print_enum_u64(i64, ptr, i64)
+declare void @__seam_trap_div_zero(ptr, i64, i64) noreturn
 
 `)
 }
@@ -310,6 +311,12 @@ declare void @__seam_print_enum_u64(i64, ptr, i64)
 @(private = "file")
 emit_strings :: proc(e: ^Emitter) {
     wrote := false
+    if e.m.file != nil {
+        fmt.sbprintf(&e.b, "@.seam.file = private unnamed_addr constant [%d x i8] c\"", len(e.m.file.path) + 1)
+        write_escaped(&e.b, e.m.file.path)
+        strings.write_string(&e.b, "\\00\", align 1\n")
+        wrote = true
+    }
     for s, i in e.m.strings {
         if len(s) == 0 {
             continue
@@ -538,6 +545,11 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
 
 @(private = "file")
 emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
+    #partial switch instr.op {
+    case .Div_S, .Div_U, .Rem_S, .Rem_U:
+        emit_div_rem(e, instr)
+        return
+    }
     base  := int_base(instr.type)
     float := base.kind == .Float
     op: string
@@ -548,16 +560,8 @@ emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
         op = float ? "fsub" : "sub"
     case .Mul:
         op = float ? "fmul" : "mul"
-    case .Div_S:
-        op = "sdiv"
-    case .Div_U:
-        op = "udiv"
     case .Div_F:
         op = "fdiv"
-    case .Rem_S:
-        op = "srem"
-    case .Rem_U:
-        op = "urem"
     case .And:
         op = "and"
     case .Or:
@@ -571,6 +575,133 @@ emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
     case .Shr_U:
         op = "lshr"
     }
+    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
+    write_type(e, instr.type)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[0], instr.type)
+    strings.write_string(&e.b, ", ")
+    write_value(e, instr.args[1], instr.type)
+    write_dbg_end(e)
+}
+
+@(private = "file")
+trap_location :: proc(e: ^Emitter, span: source.Span) -> (file_ptr: string, line: int, col: int) {
+    if e.m.file == nil {
+        return "null", 0, 0
+    }
+    lc := source.line_col(e.m.file, span.lo)
+    return "@.seam.file", lc.line, lc.col
+}
+
+// Emits integer division or remainder. Traps on division by zero in all builds,
+// and wraps signed min / -1 to min (and min % -1 to 0) without LLVM UB.
+@(private = "file")
+emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
+    base      := int_base(instr.type)
+    is_signed := instr.op == .Div_S || instr.op == .Rem_S
+    op: string
+    #partial switch instr.op {
+    case .Div_S:
+        op = "sdiv"
+    case .Div_U:
+        op = "udiv"
+    case .Rem_S:
+        op = "srem"
+    case .Rem_U:
+        op = "urem"
+    }
+
+    // Determine whether the divisor is a known constant so safe checks can be skipped.
+    need_zero_check := true
+    need_ovf_check  := is_signed
+    if ci, is_const := instr.args[1].(ir.Const_Int); is_const {
+        bits := uint(base.size * 8)
+        mask := bits == 64 ? ~u64(0) : (u64(1) << bits) - 1
+        raw  := u64(ci.value) & mask
+        if raw != 0 {
+            need_zero_check = false
+        }
+        if is_signed && raw != mask {
+            need_ovf_check = false
+        }
+    }
+
+    if need_zero_check {
+        t_zero := next_tmp(e)
+        lbl    := next_tmp(e)
+        strings.write_string(&e.b, "    %t")
+        fmt.sbprintf(&e.b, "%d = icmp eq ", t_zero)
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[1], instr.type)
+        strings.write_string(&e.b, ", 0")
+        write_dbg_end(e)
+
+        fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_zero, lbl, lbl)
+        write_dbg_end(e)
+
+        file_ptr, line, col := trap_location(e, instr.span)
+        fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
+        fmt.sbprintf(&e.b, "    call void @__seam_trap_div_zero(ptr %s, i64 %d, i64 %d)", file_ptr, line, col)
+        write_dbg_end(e)
+        strings.write_string(&e.b, "    unreachable")
+        write_dbg_end(e)
+
+        fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+    }
+
+    if need_ovf_check {
+        min_val: i64
+        switch base.size {
+        case 1:
+            min_val = i64(min(i8))
+        case 2:
+            min_val = i64(min(i16))
+        case 4:
+            min_val = i64(min(i32))
+        case:
+            min_val = min(i64)
+        }
+        t_min := next_tmp(e)
+        t_m1  := next_tmp(e)
+        t_ovf := next_tmp(e)
+        t_div := next_tmp(e)
+
+        fmt.sbprintf(&e.b, "    %%t%d = icmp eq ", t_min)
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[0], instr.type)
+        fmt.sbprintf(&e.b, ", %d", min_val)
+        write_dbg_end(e)
+
+        fmt.sbprintf(&e.b, "    %%t%d = icmp eq ", t_m1)
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[1], instr.type)
+        strings.write_string(&e.b, ", -1")
+        write_dbg_end(e)
+
+        fmt.sbprintf(&e.b, "    %%t%d = and i1 %%t%d, %%t%d", t_ovf, t_min, t_m1)
+        write_dbg_end(e)
+
+        // Replace -1 with 1 on min / -1 so sdiv yields min and srem yields 0 without UB.
+        fmt.sbprintf(&e.b, "    %%t%d = select i1 %%t%d, ", t_div, t_ovf)
+        write_type(e, instr.type)
+        strings.write_string(&e.b, " 1, ")
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[1], instr.type)
+        write_dbg_end(e)
+
+        fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
+        write_type(e, instr.type)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[0], instr.type)
+        fmt.sbprintf(&e.b, ", %%t%d", t_div)
+        write_dbg_end(e)
+        return
+    }
+
     fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
     write_type(e, instr.type)
     strings.write_byte(&e.b, ' ')
