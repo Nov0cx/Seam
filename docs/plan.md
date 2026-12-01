@@ -25,6 +25,24 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
+| Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; optimization hints only, ignored by the interpreter |
+| Procedure overloading | As in Jai: automatic overload sets by name; exact match beats implicit conversion, concrete beats polymorphic; `#procedure_of_call` selects an overload as a value |
+| Operator overloading | As in Jai: `operator <op> :: (...)` for user-defined types, `#symmetric`, `==` provides `!=`, compound assignment with `*T` or fallback, `[]` / `[]=` / `*[]`; no `=`, `&&`, `||` |
+| Error handling | No exceptions; `or_return`, `or_else`, `or_break` (Odin-style) and `errdefer` (Zig-style) |
+| `#no_copy` (review A) | Opt-in `#no_copy` on any struct; moving requires `move(x)` which zeroes the source; passing by pointer is unrestricted |
+| Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
+| Thread-local storage | `#thread_local` on global variables |
+| SoA | Library built with `#insert` and reflection, not a built-in language feature |
+| Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
+| Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
+| Hot reload | `#dynamic` plugin impls support `reload(.ENTRY, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
+| Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
+| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
+| Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
+| Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
+| Review A storage and plugin ABI | Rejected: keep max-size layout and `#plugin_size(N)` without `PLUGIN_ABI` or separate storage rules |
+| Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
+| Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
 
 **Pipeline**
 
@@ -160,6 +178,12 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 
 Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their tests pass. Each feature goes through all parts: parser (done for the full syntax), checker, lowering, interpreter, LLVM backend, tests in `tests/run` and `tests/error`.
 
+### Compiler infrastructure and testing
+
+- [ ] Out-of-order checker (wait and resume): allow a procedure or declaration to pause on an unresolved name and resume later (Jai-style), supporting `#insert`, generated interfaces, the build message loop, and later multi-threaded compilation
+- [ ] Golden tests for error messages: compare full diagnostic output against golden files in `tests/error` so error messages stay stable as the checker changes
+- [ ] Differential fuzzing: generate random valid Seam programs and compare output between the interpreter and the LLVM build (any difference is a bug because traps are defined)
+
 ### Phase 1: Core
 
 - [x] Modules and files
@@ -175,19 +199,29 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Unions, `enum_flags`
   - [ ] Struct field default values
   - [ ] `#type` and `#type,distinct`
+  - [ ] `#no_copy` structs and `move(x)` (review A)
+  - [ ] Jai-style relative pointers (`~T`, `~s16 T`) for data files loaded with one read and no pointer fixups
   - [ ] Dynamic arrays `[..] T`, slicing `a[i..<j]`
   - [ ] String compare
   - [ ] Named arguments and spread `f(..args)`
   - [ ] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
   - [ ] `size_of`, `align_of`, `offset_of`
+  - [ ] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
 - [ ] Procedures
   - [ ] Procedure values and procedure types as parameters
   - [ ] `#force_inline` (procedure and call site)
+  - [ ] Branch and cold hints: parser (`#likely` / `#unlikely` on `if` conditions and `case` labels, `#cold` on procedures), checker (`#force_inline` + `#cold` error, cold call propagation to calling branches), Seam IR (`br_if` weight and procedure `cold` flag, automatic cold weights on bounds-check, div-by-zero, shift and assert traps), LLVM (`!prof` `branch_weights` `2000`/`1` and `cold` attribute), ignored by the interpreter
   - [x] Bounds checks (rule from stage A open issues)
 - [ ] Generics
   - [ ] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`
   - [ ] Polymorphic structs `Typed_Buffer($T)`
   - [ ] Instance cache and stable instance names for the IR and debug info
+- [ ] Overloading
+  - [ ] Procedure overloading: overload sets in scopes and across imports; duplicate signature errors
+  - [ ] Overload resolution: positional, named, default, variadic and polymorphic arguments; exact over conversion and concrete over polymorphic ranking; ambiguity errors
+  - [ ] Overloaded procedure values: selection from expected type and `#procedure_of_call`; unique IR names
+  - [ ] Operator overloading syntax: `operator` keyword in lexer; `operator <op> ::` (`[]`, `[]=`, `*[]`) and `#symmetric` in parser and AST
+  - [ ] Operator overloading semantics and lowering: user-defined operand check, `#symmetric`, `!=` from `==`, compound assignment (`*T` or fallback to binary op), subscript read/write/address, lowering to calls with unique IR names
 - [ ] Implicit context
   - [ ] `Context` struct and hidden context pointer on every Seam procedure
   - [ ] `push_context`, `#add_context`
@@ -195,7 +229,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] Threads and atomics
   - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
   - [ ] A new thread starts from a copy of the parent's context with its own temp storage and `thread_index`
-  - [ ] Thread-local variables; LLVM `thread_local`. The syntax goes into the design document first
+  - [ ] Thread-local variables (`#thread_local`); LLVM `thread_local`
   - [ ] Atomics: load, store, exchange, compare-exchange, add, with memory order; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [ ] Mutex, condition variable, semaphore, once
   - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
@@ -221,7 +255,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 - [ ] `#run expr` and `#run -> T { }` in the interpreter
   - [ ] Results become constants or global data; pointers inside results are written as relocated data
-  - [ ] `#foreign` calls from the interpreter (libffi, dyncall or own thunks; decide)
+  - [ ] `#foreign` calls from the interpreter via `libffi`
   - [ ] Interpreter limits: step count and memory, with an error at the `#run` location
 - [ ] `#compile_time` procedures; `#assert`
 - [ ] Reflection: full `Type_Info`, `type_info(T)`
@@ -237,7 +271,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] `#interface Name(params)`; parameters visible to the interface and every impl
 - [ ] Member kinds: shared type, opaque type, partial type with `#impl;` slot, required constant, required proc, `#default` proc, `#optional` with `#required_if`, `#compile_time` proc
 - [ ] `#implements Interface, "name"`; name matches the file or folder; impl parameters
-- [ ] Exact signature check of each required member; sealed impls
+- [ ] Exact signature check of each required member; `#signature` shorthand (review E); sealed impls
 - [ ] `#where` gates; `#exists`
 - [ ] `#fill` on partial types; static layout is the impl layout
 - [ ] Static binding at the import: `impl = "x"` or a build constant
@@ -248,7 +282,9 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
 - [ ] `type_info(#interface "X")` and `type_info(instance)`
 - [ ] `.INTERFACE_INSTANCE` build message; `check_all_implementations(w)`
+- [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
 - [ ] Virtual arena moves behind `Os_Memory` (`win32.sm`, `posix.sm`)
+- [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
 
 ### Phase 4: Metaprogramming
 
@@ -261,6 +297,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] `#insert(name = code) body`, `#insert(break = break)`
 - [ ] `for_expansion` with `*`, `<` and `<=COND`
 - [ ] `#insert` in `.smi` files, declarations only; generation before impl checks
+- [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
 - [ ] `seam --expand file.smi`
 
 ### Stage B done when
@@ -276,6 +313,7 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 - [ ] Use phases 1 to 4 only
 - [ ] The backend is an interface: `Backend.smi` with an `llvm` impl
 - [ ] Allocators: one arena per compiler phase or work unit; tracking allocator in debug builds
+- [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with `#run` external inputs tracked or declared to the build)
 - [ ] The test suite runs against both compilers during the port
 - [ ] Bootstrap check: Odin compiler builds stage 1; stage 1 builds stage 2; stage 2 builds stage 3; stage 2 and stage 3 `.ll` are byte-identical
 
@@ -290,13 +328,14 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 Goal: the compiler builds itself with the x86-64 backend. All tests pass on both backends.
 
 - [ ] `x64` impl of `Backend.smi`
-- [ ] Instruction selection and a simple register allocator from Seam IR
+- [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Seam IR
 - [ ] Encoder; bytes checked against `llvm-mc --show-encoding`
 - [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
 - [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
 - [ ] Unwind info: `.pdata` / `.xdata` and `.eh_frame`
 - [ ] Assembly text output for reading and diffs against the LLVM path
 - [ ] Link with link.exe, lld-link or ld
+- [ ] Differential fuzzing compares the interpreter, the LLVM build and the x86-64 backend
 
 ## Stage F: Language phases 5 to 7 (Seam compiler)
 
@@ -320,26 +359,28 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 ### Phase 5: Dynamic interfaces
 
 - [ ] `#dynamic .[...]` binding; dispatch tables
-- [ ] Generated API: `Impl`, `available()`, `select()`, `selected()`, `unselect()`, `impl(.X)`
-- [ ] Select rules: crash with a message for calls before `select()`, double `select()`, leaks at `unselect()`
+- [ ] Generated API: `Impl`, `available()`, `select()`, `selected()`, `unselect()`, `has(.proc)`, `impl(.X)`
+- [ ] Select rules: crash with a message for calls before `select()`, double `select()`, leaks at `unselect()` (crash paths marked cold automatically)
 - [ ] Max-size layout of partial types and the compiler note
 - [ ] Impl constants as runtime values; `#if` on them is an error
 - [ ] `#compile_time` procs once per listed impl
 - [ ] Live-object counts from `@creates` / `@destroys`; `#probe`, `#on_unselect`
-- [ ] Optional procs under dynamic binding (review C, if accepted)
+- [ ] Optional procs under `#dynamic` (review C): require `if Gfx.has(.proc)` or linked `#required_if` guard at compile time; runtime crash as safety net
 
 ### Phase 6: Advanced interfaces
 
-- [ ] Wrapper impls and `#forward` (review D, if accepted)
+- [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; `seam --expand`
 - [ ] Generated interfaces (`game_api.smi`)
 - [ ] `#export_instance` and C headers
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`
+- [ ] Hot reload for `#dynamic` plugin impls: `reload(.ENTRY, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
 
 ### Phase 7: Ecosystem
 
 - [ ] C header parser: `c_bindings` with layout asserts
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
-- [ ] Tooling: language server, debugger support
+- [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
+- [ ] Debugger support
 - [ ] Package and build ecosystem
 
 ## Open questions
@@ -348,10 +389,4 @@ Language questions are in the design document ("Open"). They must be decided wit
 
 | Question | Needed before |
 | --- | --- |
-| Signature repetition (review E) | Phase 3 |
-| Impl initialization (`#init` / `#deinit`) | Phase 3 |
-| Optional procs under dynamic binding (review C) | Phase 5 |
-| `#forward` semantics (review D) | Phase 6 |
-| Partial-type storage and `#no_copy` (review A) | Phase 5 |
-| Generation handles for partial types | Phase 5 |
 | Bootstrap after the swap | Stage D |

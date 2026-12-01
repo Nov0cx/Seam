@@ -31,7 +31,7 @@ Seam is built in seven phases. Each phase only depends on earlier ones, so every
 
 | Phase | Features |
 | --- | --- |
-| 1. Core | Types, procedures, structs, pointers, arrays, generics, basic modules, implicit context, allocators (heap, arena, virtual arena, temp), C interop |
+| 1. Core | Types, procedures, overloading, structs, pointers, arrays, generics, basic modules, implicit context, allocators (heap, arena, virtual arena, temp), C interop |
 | 2. Compile-time | `#run`, reflection, `#modify`, compile-time evaluation, typed notes, `#compiles` |
 | 3. Interfaces | `.smi`, `.sm`, static binding, instance identity, interface parameters |
 | 4. Metaprogramming | `#insert`, syntax trees, typed code, macros |
@@ -73,7 +73,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | --- | --- | --- |
 | Frontend | Parse, resolve, typecheck, bind interfaces | Also drives the build metaprogram and its message loop |
 | Seam IR | The one format every consumer reads | No LLVM or x64 types in it; designed to be easy to interpret |
-| IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs (needs libffi, dyncall or assembly thunks) |
+| IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs via `libffi` |
 | x86-64 backend | Fast debug builds | Self-hosted compiler only. Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
 | LLVM backend | Optimized release builds | Writes `.ll` text, compiled by `clang` / `llc`; one pinned LLVM version, no LLVM libraries linked |
 
@@ -87,9 +87,9 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 ### Seam IR
 
 - A module holds procedures, globals and string constants.
-- A procedure holds stack slots and basic blocks. Each local variable and parameter has a stack slot. Code reads and writes it with `load` and `store`.
+- A procedure holds stack slots, basic blocks and a `cold` flag. Each local variable and parameter has a stack slot. Code reads and writes it with `load` and `store`.
 - An instruction writes at most one typed virtual register. Each register is written by one instruction only. There are no phi nodes: a register can be used in the blocks that its block dominates, and a value that comes from more than one path goes through a stack slot.
-- The last instruction of a block is a terminator: `br`, `br_if`, `ret` or `unreachable`.
+- The last instruction of a block is a terminator: `br`, `br_if` (with a branch weight: `likely`, `unlikely` or `none`), `ret` or `unreachable`.
 - Each instruction has a source location for line info.
 - Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
 - `zero` is the zero value of every type, also of structs and arrays.
@@ -165,6 +165,8 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
 | `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
 | `#no_bounds_check` | Disables runtime bounds checks on a procedure (`f :: (...) #no_bounds_check { }`) or before a statement or block (`#no_bounds_check { ... }`) |
+| `S :: struct #no_copy { }` | Struct cannot be copied implicitly. Moving requires `move(x)`, which leaves `x` zeroed. Passing by pointer is unrestricted |
+| `#thread_local` | Thread-local global variable (`x: int #thread_local;`) |
 
 **Procedures are definitions. There are no closures.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
 
@@ -176,6 +178,57 @@ retry(3) {                         // retry :: (times: int, body: Code) #expand
     if connect(address)  break;    // `address` is a local of the caller
 }
 ```
+
+**Procedure overloading.** Multiple procedures with the same name in a scope or across imported modules form an overload set. Duplicate parameter signatures in the same scope are a compile error. At a call site, the compiler matches visible overloads against the arguments (positional, named, defaults, variadics and polymorphs). Exact type matches beat implicit conversions, and concrete procedures beat polymorphic ones. If no single overload wins, it is a compile error. When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
+
+**Operator overloading.** User-defined types (structs, unions, enums and `#type,distinct` types) can overload operators with `operator <op> :: (params) -> Return { ... }`. At least one operand must be a user-defined type; built-in operators on core types cannot be redefined. Operators keep their precedence and participate in overload resolution and polymorphism.
+
+```
+operator +  :: (a: Vec2, b: Vec2) -> Vec2 { return .{ a.x + b.x, a.y + b.y }; }
+operator *  :: (v: Vec2, s: float) -> Vec2 #symmetric { return .{ v.x * s, v.y * s }; }
+operator += :: (a: *Vec2, b: Vec2) { a.x += b.x; a.y += b.y; }
+operator == :: (a: Vec2, b: Vec2) -> bool { return a.x == b.x && a.y == b.y; }
+```
+
+- Overloadable operators: binary `+` `-` `*` `/` `%` `&` `|` `^` `<<` `>>`; unary `-` `~`; comparisons `==` `<` `<=` `>` `>=`; compound assignment `+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=`; subscript `[]`, `[]=` and `*[]`.
+- `operator ==` returns `bool` and provides `!=` as `!(a == b)`; `operator !=` is not declared separately.
+- `#symmetric` on a binary operator matches both `(A, B)` and `(B, A)` with one definition.
+- Compound assignment takes `*T` as its first parameter. If `operator +=` is not defined, `a += b` falls back to `a = a + b` when `operator +` is defined.
+- `operator []` reads an element, `operator []=` writes an element (`(a: *T, i: I, v: V)`), and `operator *[]` returns `*Elem` (used for `*a[i]`, and also for reads and writes when `[]` / `[]=` are not defined).
+- `=`, `&&` and `||` cannot be overloaded.
+
+**Branch and cold hints.** `#likely`, `#unlikely` and `#cold` are optimization hints. They never change program behavior, and the interpreter ignores them.
+
+```
+if #unlikely !ok {
+    log_error("load failed: %", path);
+    return null, false;
+}
+
+if #likely index < cache.count  return cache[index];
+
+switch event {
+    case .Mouse_Move;            handle_move(event);
+    case #unlikely .Device_Lost; recover_device();
+}
+
+report_fatal :: (msg: string, loc := #caller_location) #cold { ... }
+
+if err  report_fatal("bad header");   // unlikely branch, no hint needed
+```
+
+- `#likely` and `#unlikely` go before an `if` condition or a `case` label. `#cold` goes on a procedure.
+- `#force_inline` and `#cold` together are a compile error.
+- A branch that always calls a `#cold` procedure counts as unlikely.
+- Compiler-made error paths are cold automatically: bounds-check traps, division-by-zero traps, shift traps, failed asserts, calls before `select()`, and lifecycle crashes.
+- In Seam IR, `br_if` stores a branch weight (`likely`, `unlikely` or `none`) and a procedure stores a `cold` flag. LLVM writes `!prof !{!"branch_weights", i32 2000, i32 1}` metadata and the `cold` function attribute. The x86-64 backend orders blocks so likely paths fall through and unlikely blocks sit at the end of the procedure.
+
+**Error handling.** Seam has no exceptions. Procedures return multiple values, typically with a trailing `bool` or error value. Four forms remove error-check boilerplate:
+
+- `or_return`: checks the trailing error value of a call; on error, returns that error from the enclosing procedure.
+- `or_else`: gives a fallback value when a call fails (`v := parse(s) or_else 0;`).
+- `or_break`: breaks out of the enclosing loop when a call fails.
+- `errdefer`: like `defer`, but runs on scope exit only when the enclosing procedure returns an error.
 
 **Files**
 
@@ -209,6 +262,7 @@ modules/Gfx/
 | `string` | `struct { data: *u8; count: s64; }`. Not zero terminated |
 | `void` | No value. `size_of(void)` is 0 |
 | `*T` | Pointer to `T`. `null` is the zero value |
+| `~T` / `~s16 T` | Jai-style relative pointer stored as a signed offset (`s32` by default) from its own address, for data files loaded with one read and no pointer fixups |
 | `[N] T` | Fixed array of `N` elements, stored inline |
 | `[] T` | Slice: `struct { data: *T; count: s64; }` |
 
@@ -289,6 +343,8 @@ Plat :: #import "Platform"(impl = "win32");
 Gfx  :: #import "Gfx"(impl = "vulkan", P = Plat);
 ```
 
+**Interfaces as capabilities.** Standard library modules expose OS services (`Fs`, `Clock`, `Random`, `Net`) as interfaces passed as interface parameters instead of calling the OS directly. Tests can bind a memory file system and a fixed clock, replays and lockstep netcode stay deterministic, and modules without `Net` cannot reach the network. This is a standard library convention and needs no new syntax.
+
 ## Implementations
 
 An implementation file starts with `#implements Interface, "name";`, where the name must match its file or folder name. It defines every required member with exactly the interface's signatures. Anything else in the file is private: users cannot reach impl fields or helper procs, and there is no escape hatch.
@@ -354,7 +410,7 @@ Gfx :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform)
 | Partial types | Exact impl layout | Max-size layout (below) |
 | Required polymorphic procs | Allowed | Compile error; defaults still work |
 | `#compile_time` procs | Run once for the bound impl | Run once per listed impl; result is a per-impl table |
-| Optional procs | `#if #exists(...)` | Runtime check; crashes if missing |
+| Optional procs | `#if #exists(...)` | Must guard with `if Gfx.has(.proc)` or linked `#required_if` flag; runtime crash safety net |
 | `@creates` / `@destroys` | Ignored | Live-object counts for `unselect()` |
 
 **Generated API for `#dynamic` instances**
@@ -366,6 +422,8 @@ Gfx :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform)
 | `Gfx.select(impl) -> bool` | Activate an impl; false if `#probe` fails |
 | `Gfx.selected()` | The active impl |
 | `Gfx.unselect()` | Leak check, `#on_unselect`, back to nothing selected |
+| `Gfx.has(.proc) -> bool` | True if the active impl provides the optional proc |
+| `Gfx.reload(.X, path) -> bool` | Replace a plugin impl entry at runtime (after `unselect()`) for hot reload |
 | `Gfx.impl(.X)` | Compile-time only: the static instance behind entry X, for layout checks |
 
 **Select rules (always enforced, debug and release)**
@@ -668,6 +726,10 @@ Api_Spec :: struct {
 
 **Build metaprogram.** `build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.INTERFACE_INSTANCE`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `check_all_implementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
 
+**Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `check_all_implementations` by checking that impls behave the same, not only that they compile.
+
+**Library features via `#insert`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature.
+
 ## Macros
 
 Macros are Jai macros: `#expand` procs are inlined at the call site and are hygienic. A backtick (`` `name ``) reaches into the caller's scope on purpose: to declare variables there, `defer` until the caller's scope ends, or `return` from the caller.
@@ -761,6 +823,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
    ```
 2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Opaque types become incomplete C types; partial types become structs with public fields and a byte block. Polymorphic and `#compile_time` procs are skipped.
 3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["vulkan", #plugin "gfx_*.dll"]`. Plugin sizes are unknown at compile time, so partial types must declare `#plugin_size(N)` as an upper bound.
+4. **Hot reload.** Code behind a `#dynamic` interface with a plugin DLL (such as `Game.smi`) can reload at runtime: call `unselect()` (which runs the `@creates` leak check), call `Game.reload(.GAME, "game_v2.dll")` to load the new DLL into that entry, then call `select()`. State in host-owned memory (such as a virtual arena) survives the reload.
 
 ## Design review: points to tighten
 
@@ -776,9 +839,9 @@ I disagree with making resource types non-copyable by default. Seam is Jai-shape
 
 **Proposal:**
 
-1. **Storage rule.** Public fields keep their declared offsets. The `#fill` block starts at the end of the public fields, rounded up to the largest fill alignment among the listed impls, and is as large as the largest fill. Each impl's code is compiled against its own fill layout at that offset.
-2. **Ownership rule, opt-in.** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
-3. **Plugins.** An interface used with plugins declares `PLUGIN_ABI :: N;`. A plugin exports the value it was built against, and `select()` refuses a mismatch. `#plugin_size(N)` is part of that versioned contract: growing it is an ABI break.
+1. **Storage rule (Rejected).** Public fields keep their declared offsets. The `#fill` block starts at the end of the public fields, rounded up to the largest fill alignment among the listed impls, and is as large as the largest fill. Each impl's code is compiled against its own fill layout at that offset.
+2. **Ownership rule, opt-in (Accepted).** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
+3. **Plugins (Rejected).** An interface used with plugins declares `PLUGIN_ABI :: N;`. A plugin exports the value it was built against, and `select()` refuses a mismatch. `#plugin_size(N)` is part of that versioned contract: growing it is an ABI break.
 
 ### B. `@creates` / `@destroys` (Accepted)
 
@@ -803,26 +866,26 @@ I disagree with making resource types non-copyable by default. Seam is Jai-shape
 
 Later, `#no_copy` from A combined with `@creates` could grow into compiler-checked linear resources. Until then this table is the contract.
 
-### C. Optional procedures under dynamic binding
+### C. Optional procedures under dynamic binding (Accepted)
 
 **Concern:** a missing optional proc crashing at runtime is too easy to miss.
 
 **Response:** agreed. Under static binding `#if #exists(...)` is checked at compile time, so the crash is purely a dynamic-binding problem.
 
-**Proposal:** on a `#dynamic` instance, calling an optional proc outside a guard is a compile error. Two guards count:
+**Rule (accepted):** on a `#dynamic` instance, calling an optional proc outside a guard is a compile error. Two guards count:
 
 - `if Gfx.has(.draw_mesh_tasks) { ... }`, where `has` is generated per instance and takes an enum of the optional procs.
 - `if Gfx.SUPPORTS_MESH_SHADERS { ... }`, when the proc is linked to that constant through `#required_if`.
 
 With that rule, the runtime crash path only remains as a safety net and can't happen in code that compiles.
 
-### D. `#forward`
+### D. `#forward` (Accepted)
 
 **Concern:** forwarding must be simple and precise, not magic.
 
 **Response:** agreed. `#forward` is defined purely at the declaration level.
 
-**Proposal:** `#forward inner;` generates, for each interface member the wrapper does not declare itself:
+**Rule (accepted):** `#forward inner;` generates, for each interface member the wrapper does not declare itself:
 
 | Member | Generated |
 | --- | --- |
@@ -833,13 +896,13 @@ With that rule, the runtime crash path only remains as a safety net and can't ha
 
 A declaration in the wrapper always wins. Nothing else is generated. `seam --expand` shows the result.
 
-### E. Signature repetition
+### E. Signature repetition (Accepted)
 
 **Concern:** repeating every signature in the impl is duplication, and the interface should be the source of truth.
 
 **Response:** I agree that the interface is the source of truth. I disagree with making the shorthand the only form. In a full signature, the parameter types and names are readable right where the body uses them, which matters when an impl file is read on its own (code review, grep, a diff on GitHub). Editors can show the signature, but not every place code is read has an editor.
 
-**Proposal:** allow both forms.
+**Rule (accepted):** allow both forms.
 
 ```
 // full form: checked exactly against the interface
@@ -864,9 +927,19 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Anonymous procedures | Procedure literals only; no lambda syntax |
 | Closures | None. Callbacks take an explicit data parameter; `#expand` macros with `Code` parameters cover inline lambda uses |
 | Forced inlining | `#force_inline` on a procedure (every call) or before a call (that call) |
+| Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; optimization hints only, ignored by the interpreter |
+| Procedure overloading | As in Jai: automatic overload sets by name; exact match beats implicit conversion, concrete beats polymorphic; `#procedure_of_call` selects an overload as a value |
+| Operator overloading | As in Jai: `operator <op> :: (...)` for user-defined types, `#symmetric`, `==` provides `!=`, compound assignment with `*T` or fallback, `[]` / `[]=` / `*[]`; no `=`, `&&`, `||` |
+| Error handling | No exceptions; `or_return`, `or_else`, `or_break` (Odin-style) and `errdefer` (Zig-style) |
+| `#no_copy` (review A) | Opt-in `#no_copy` on any struct; moving requires `move(x)` which zeroes the source; passing by pointer is unrestricted |
+| Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
+| Thread-local storage | `#thread_local` on global variables |
+| SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
+| Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
+| Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
 | Impl lookup | By file or folder name |
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |
@@ -874,6 +947,12 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Calls before `select()` | Always crash with a message |
 | Switching impls | `unselect()` with leak check, then `select()` |
 | Lifecycle notes (review B) | Every interface proc returning an opaque or partial type must carry `@creates` (with optional `when = flag`) or `@borrows`; every created type must have one `@destroys` proc; double-destroy crashes under `#dynamic` |
+| Review A storage and plugin ABI | Rejected: keep max-size layout and `#plugin_size(N)` without `PLUGIN_ABI` or separate storage rules |
+| Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
+| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
+| Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
+| Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
+| Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
 | Generics | Jai polymorphs and `#modify` |
 | Macros | Jai macros: hygienic, backtick escapes |
 | Trailing-block macro calls | Yes (allocator blocks) |
@@ -882,7 +961,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#insert` in interfaces | Allowed, declarations only |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes, with `#plugin_size(N)` |
+| Hot reload | `#dynamic` plugin impls support `reload(.ENTRY, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
+| Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
@@ -899,9 +980,5 @@ The forms differ when the interface changes: a changed signature is a compile er
 
 **Open**
 
-- [ ] Generation handles for partial types: should the language offer `{index, generation}` handles so stale handles after an impl switch are caught, beyond the current object counts?
-- [ ] Signature repetition in impls: proposal in review E (allow both forms). Accept?
-- [ ] Impl initialization: are `#init` / `#deinit` hooks needed for impl-global state under static binding?
-- [ ] Exact semantics of `#forward` for wrapper impls: proposal in review D. Accept? Also accept or reject review proposals A (storage rule, #no\_copy, plugin ABI) and C (guarded optional calls).
 - [ ] Language name and file extensions: final choice.
 - [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.
