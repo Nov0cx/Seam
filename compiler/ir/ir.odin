@@ -12,6 +12,7 @@ Slot       :: distinct u32 // the address of a stack slot
 Global     :: distinct u32 // the address of a global
 Proc_Ref   :: distinct u32 // a procedure of the module
 String_Ref :: distinct u32 // a string constant of the module
+Agg_Ref    :: distinct u32 // a constant aggregate initializer of the module
 
 Const_Int :: struct {
     value: i128,
@@ -19,6 +20,13 @@ Const_Int :: struct {
 
 Const_Float :: struct {
     value: f64,
+}
+
+// Constant aggregate initializer (struct, union, or array) used for globals.
+Const_Agg :: struct {
+    type:        ^types.Type,
+    elems:       []Value, // Struct: one per field; Array: one per element; Union: 0 or 1 element
+    union_field: int,     // Union: field index for elems[0] when len(elems) == 1
 }
 
 // The zero value of the instruction type. Also for structs, arrays, strings and slices.
@@ -34,6 +42,7 @@ Value :: union {
     Global,
     Proc_Ref,
     String_Ref,
+    Agg_Ref,
 }
 
 Block_Id :: distinct u32
@@ -155,10 +164,11 @@ Global_Info :: struct {
 }
 
 Module :: struct {
-    file:    ^source.Source_File,
-    procs:   [dynamic]^Proc,
-    globals: [dynamic]Global_Info,
-    strings: [dynamic]string,
+    file:       ^source.Source_File,
+    procs:      [dynamic]^Proc,
+    globals:    [dynamic]Global_Info,
+    strings:    [dynamic]string,
+    aggregates: [dynamic]Const_Agg,
 }
 
 // A procedure with one register for each parameter and one empty entry block.
@@ -194,6 +204,12 @@ param :: proc(i: int) -> Reg {
 add_string :: proc(m: ^Module, s: string) -> String_Ref {
     append(&m.strings, s)
     return String_Ref(len(m.strings) - 1)
+}
+
+add_aggregate :: proc(m: ^Module, type: ^types.Type, elems: []Value, union_field := 0) -> Agg_Ref {
+    cloned := clone_args(elems, m.aggregates.allocator)
+    append(&m.aggregates, Const_Agg{type = type, elems = cloned, union_field = union_field})
+    return Agg_Ref(len(m.aggregates) - 1)
 }
 
 // Appends an instruction to a block. A result type gives it a new register.

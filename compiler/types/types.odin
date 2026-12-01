@@ -29,10 +29,11 @@ Kind :: enum u8 {
 }
 
 Field :: struct {
-    name:     string,
-    type:     ^Type,
-    offset:   int,
-    is_using: bool,
+    name:        string,
+    type:        ^Type,
+    offset:      int,
+    is_using:    bool,
+    has_default: bool,
 }
 
 Enum_Member :: struct {
@@ -266,6 +267,24 @@ is_record :: proc(t: ^Type) -> bool {
 
 is_enum_flags :: proc(t: ^Type) -> bool {
     return t.kind == .Enum && t.is_flags
+}
+
+// True when a value of type t needs non-zero default field initialization.
+has_default_init :: proc(t: ^Type) -> bool {
+    if t == nil {
+        return false
+    }
+    #partial switch t.kind {
+    case .Struct:
+        for f in t.fields {
+            if f.has_default || has_default_init(f.type) {
+                return true
+            }
+        }
+    case .Array:
+        return t.len > 0 && has_default_init(t.elem)
+    }
+    return false
 }
 
 align_forward :: proc(x, align: int) -> int {

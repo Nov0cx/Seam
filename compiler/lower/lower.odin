@@ -44,6 +44,7 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     m.procs = make([dynamic]^ir.Proc)
     m.globals = make([dynamic]ir.Global_Info)
     m.strings = make([dynamic]string)
+    m.aggregates = make([dynamic]ir.Const_Agg)
 
     l := Lowerer{
         m         = m,
@@ -56,23 +57,7 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         loops     = make([dynamic]Loop, context.temp_allocator),
     }
 
-    for e in checked.globals {
-        value: ir.Value
-        d := e.decl
-        if e.index < len(d.values) {
-            if v, ok := checked.values[d.values[e.index]]; ok {
-                value = const_value(&l, v, e.type)
-            }
-        }
-        gname := e.name
-        if e.module != nil && !e.module.is_root {
-            gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
-        }
-        append(&m.globals, ir.Global_Info{name = gname, type = e.type, value = value})
-        l.globals[e] = ir.Global(len(m.globals) - 1)
-    }
-
-    // The names of procedure constants. A second procedure with the same name gets a suffix.
+    // Create procedure references before globals so global/field defaults can reference procs.
     names := make(map[^ast.Proc_Lit]string, context.temp_allocator)
     for _, e in checked.defs {
         if e.kind == .Proc {
@@ -94,6 +79,23 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         _, ref := ir.make_proc(m, name, info.type)
         l.proc_refs[info.lit] = ref
     }
+
+    for e in checked.globals {
+        value: ir.Value
+        d := e.decl
+        if e.index < len(d.values) {
+            value = lower_const_expr(&l, d.values[e.index], e.type)
+        } else if types.has_default_init(e.type) {
+            value = lower_const_default(&l, e.type)
+        }
+        gname := e.name
+        if e.module != nil && !e.module.is_root {
+            gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
+        }
+        append(&m.globals, ir.Global_Info{name = gname, type = e.type, value = value})
+        l.globals[e] = ir.Global(len(m.globals) - 1)
+    }
+
     for info, i in checked.procs {
         lower_proc(&l, m.procs[i], info)
     }
@@ -271,7 +273,11 @@ lower_local_decl :: proc(l: ^Lowerer, d: ^ast.Decl) {
 
     if len(d.values) == 0 {
         for e in list {
-            emit(l, {op = .Store, type = e.type}, slot_for(l, e), ir.Zero{})
+            s := slot_for(l, e)
+            emit(l, {op = .Store, type = e.type}, s, ir.Zero{})
+            if types.has_default_init(e.type) {
+                emit_default_fields(l, s, e.type)
+            }
         }
         return
     }

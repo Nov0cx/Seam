@@ -103,11 +103,71 @@ verify_global :: proc(v: ^Verifier, idx: int, g: Global_Info) {
         if !check_value(&pv, g.value, g.type) {
             verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
         }
+    case Agg_Ref:
+        verify_agg_ref(v, idx, g.name, val, g.type)
     case Const_Int, Const_Float, Zero:
         pv := Proc_Verifier{v = v}
         if !check_value(&pv, g.value, g.type) {
             verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
         }
+    }
+}
+
+@(private = "file")
+verify_agg_ref :: proc(v: ^Verifier, idx: int, gname: string, ref: Agg_Ref, expected: ^types.Type) {
+    if int(ref) >= len(v.m.aggregates) {
+        verror(v, "global g%d (%s): initializer aggregate agg%d out of range", idx, gname, ref)
+        return
+    }
+    agg := v.m.aggregates[ref]
+    if agg.type != expected {
+        verror(v, "global g%d (%s): aggregate type %s does not match %s", idx, gname, type_str(agg.type), type_str(expected))
+        return
+    }
+    pv := Proc_Verifier{v = v}
+    #partial switch agg.type.kind {
+    case .Struct:
+        if len(agg.elems) != len(agg.type.fields) {
+            verror(v, "global g%d (%s): struct aggregate has %d elements, expected %d", idx, gname, len(agg.elems), len(agg.type.fields))
+            return
+        }
+        for elem, i in agg.elems {
+            ft := agg.type.fields[i].type
+            if sub, is_agg := elem.(Agg_Ref); is_agg {
+                verify_agg_ref(v, idx, gname, sub, ft)
+            } else if !check_value(&pv, elem, ft) {
+                verror(v, "global g%d (%s): struct field %d initializer does not match %s", idx, gname, i, type_str(ft))
+            }
+        }
+    case .Array:
+        if len(agg.elems) != agg.type.len {
+            verror(v, "global g%d (%s): array aggregate has %d elements, expected %d", idx, gname, len(agg.elems), agg.type.len)
+            return
+        }
+        for elem, i in agg.elems {
+            if sub, is_agg := elem.(Agg_Ref); is_agg {
+                verify_agg_ref(v, idx, gname, sub, agg.type.elem)
+            } else if !check_value(&pv, elem, agg.type.elem) {
+                verror(v, "global g%d (%s): array element %d initializer does not match %s", idx, gname, i, type_str(agg.type.elem))
+            }
+        }
+    case .Union:
+        if len(agg.elems) > 1 {
+            verror(v, "global g%d (%s): union aggregate has %d elements, expected at most 1", idx, gname, len(agg.elems))
+        } else if len(agg.elems) == 1 {
+            if agg.union_field < 0 || agg.union_field >= len(agg.type.fields) {
+                verror(v, "global g%d (%s): union field index %d out of range", idx, gname, agg.union_field)
+            } else {
+                ft := agg.type.fields[agg.union_field].type
+                if sub, is_agg := agg.elems[0].(Agg_Ref); is_agg {
+                    verify_agg_ref(v, idx, gname, sub, ft)
+                } else if !check_value(&pv, agg.elems[0], ft) {
+                    verror(v, "global g%d (%s): union field initializer does not match %s", idx, gname, type_str(ft))
+                }
+            }
+        }
+    case:
+        verror(v, "global g%d (%s): invalid aggregate type %s", idx, gname, type_str(agg.type))
     }
 }
 
@@ -422,6 +482,9 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
                 verror(v, "proc %s, b%d[%d]: string str%d out of range", p.name, bi, ii, a)
                 refs_ok = false
             }
+        case Agg_Ref:
+            verror(v, "proc %s, b%d[%d]: aggregate constant agg%d cannot be used in an instruction", p.name, bi, ii, a)
+            refs_ok = false
         case Const_Int, Const_Float, Zero:
         }
     }
@@ -930,6 +993,8 @@ check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bo
         return pv.v.m.procs[x].type == expected
     case String_Ref:
         return expected == types.t_string
+    case Agg_Ref:
+        return int(x) < len(pv.v.m.aggregates) && pv.v.m.aggregates[x].type == expected
     case Reg:
         t := pv.p.reg_types[x]
         if is_addr_reg(pv, x) {

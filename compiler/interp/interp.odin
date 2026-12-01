@@ -170,22 +170,7 @@ init_module :: proc(interp: ^Interp) -> bool {
 
     // Pass 2: write global initializers.
     for g, i in m.globals {
-        if g.value == nil || g.type.size == 0 {
-            continue
-        }
-        addr := interp.globals[i]
-        switch x in g.value {
-        case ir.Zero:
-        // Memory from the arena is already zeroed.
-        case ir.String_Ref:
-            raw := Raw_Slice{interp.string_ptrs[x], i64(len(m.strings[x]))}
-            mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
-        case ir.Const_Int, ir.Const_Float, ir.Global, ir.Proc_Ref:
-            v := eval_scalar(interp, nil, g.value, g.type)
-            mem.copy(rawptr(addr), &v, g.type.size)
-        case ir.Reg, ir.Slot:
-            unreachable()
-        }
+        write_const_mem(interp, interp.globals[i], g.value, g.type)
     }
 
     // Precompute frame layouts for all procedures.
@@ -194,6 +179,43 @@ init_module :: proc(interp: ^Interp) -> bool {
         interp.layouts[i] = build_proc_layout(p, alloc)
     }
     return true
+}
+
+@(private = "file")
+write_const_mem :: proc(interp: ^Interp, addr: uintptr, val: ir.Value, t: ^types.Type) {
+    if val == nil || t.size == 0 {
+        return
+    }
+    switch x in val {
+    case ir.Zero:
+    // Memory from the arena is already zeroed.
+    case ir.String_Ref:
+        raw := Raw_Slice{interp.string_ptrs[x], i64(len(interp.m.strings[x]))}
+        mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
+    case ir.Agg_Ref:
+        agg := interp.m.aggregates[x]
+        #partial switch agg.type.kind {
+        case .Struct:
+            for elem, i in agg.elems {
+                f := agg.type.fields[i]
+                write_const_mem(interp, addr + uintptr(f.offset), elem, f.type)
+            }
+        case .Array:
+            for elem, i in agg.elems {
+                write_const_mem(interp, addr + uintptr(i * agg.type.elem.size), elem, agg.type.elem)
+            }
+        case .Union:
+            if len(agg.elems) == 1 {
+                f := agg.type.fields[agg.union_field]
+                write_const_mem(interp, addr, agg.elems[0], f.type)
+            }
+        }
+    case ir.Const_Int, ir.Const_Float, ir.Global, ir.Proc_Ref:
+        v := eval_scalar(interp, nil, val, t)
+        mem.copy(rawptr(addr), &v, t.size)
+    case ir.Reg, ir.Slot:
+        unreachable()
+    }
 }
 
 @(private = "file")
@@ -926,7 +948,7 @@ eval_scalar :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value, t: ^types.Typ
         return u64(interp.globals[x])
     case ir.Proc_Ref:
         return u64(x) + 1
-    case ir.String_Ref:
+    case ir.String_Ref, ir.Agg_Ref:
         unreachable()
     }
     return 0

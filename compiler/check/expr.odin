@@ -1655,6 +1655,59 @@ is_active_type :: proc(c: ^Checker, t: ^types.Type) -> bool {
     return false
 }
 
+@(private)
+Pending_Field_Default :: struct {
+    index: int,
+    expr:  ^ast.Node,
+}
+
+@(private)
+is_const_default_expr :: proc(c: ^Checker, n: ^ast.Node, op: Operand) -> bool {
+    if op.mode == .Invalid || op.mode == .Const {
+        return true
+    }
+    return is_const_default_node(c, n)
+}
+
+@(private)
+is_const_default_node :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    if n == nil {
+        return false
+    }
+    if _, ok := c.out.values[n]; ok {
+        return true
+    }
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return is_const_default_node(c, v.expr)
+    case ^ast.Ifx:
+        if v.is_static {
+            if taken, ok := c.out.static_ifs[v]; ok {
+                return is_const_default_node(c, taken ? v.then_expr : v.else_expr)
+            }
+        }
+        return false
+    case ^ast.Ident:
+        e := c.out.uses[v]
+        return e != nil && (e.kind == .Const || e.kind == .Proc)
+    case ^ast.Selector:
+        e := c.out.module_selectors[v]
+        return e != nil && (e.kind == .Const || e.kind == .Proc)
+    case ^ast.Compound_Lit:
+        for elem in v.elems {
+            val := elem
+            if fv, named := elem.derived.(^ast.Field_Value); named {
+                val = fv.value
+            }
+            if !is_const_default_node(c, val) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
 // A struct or union declaration. e is the declared name; its type stub is set before the
 // fields are checked, so a field can point to it and waiters can resolve *S / *U.
 @(private)
@@ -1688,8 +1741,9 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
     defer pop(&c.active_types)
 
     fields     := make([dynamic]types.Field)
+    defaults   := make([dynamic]Pending_Field_Default, context.temp_allocator)
     used_names := make(map[string]bool, context.temp_allocator)
-    check_struct_members(c, v.members, &fields, &used_names, v.is_union)
+    check_struct_members(c, v.members, &fields, &defaults, &used_names, v.is_union)
     if c.yielded {
         return types.t_invalid
     }
@@ -1697,6 +1751,9 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         types.set_union_fields(t, fields[:])
     } else {
         types.set_fields(t, fields[:])
+    }
+    for def in defaults {
+        c.out.field_defaults[{t, def.index}] = def.expr
     }
     wake_type_waiters(c, t)
     return t
@@ -1794,17 +1851,13 @@ collect_using_names :: proc(c: ^Checker, s: ^types.Type, used_names: ^map[string
 }
 
 @(private)
-check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type {
-    ft := check_type(c, type_node)
-    if c.yielded {
-        return types.t_invalid
-    }
+validate_using_type :: proc(c: ^Checker, ft: ^types.Type, span: source.Span) -> ^types.Type {
     if types.is_record(ft) && !ft.complete {
         if !is_active_type(c, ft) && !c.final_pass {
             yield_type_complete(c, ft)
             return types.t_invalid
         }
-        error(c, type_node.span, "the %s %s contains itself", ft.kind == .Union ? "union" : "struct", type_name(ft))
+        error(c, span, "the %s %s contains itself", ft.kind == .Union ? "union" : "struct", type_name(ft))
         return types.t_invalid
     }
     if ft.kind == .Pointer && ft.elem != nil && types.is_record(ft.elem) && !ft.elem.complete {
@@ -1812,18 +1865,79 @@ check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type
             yield_type_complete(c, ft.elem)
             return types.t_invalid
         }
-        error(c, type_node.span, "cannot 'using' incomplete %s %s", ft.elem.kind == .Union ? "union" : "struct", type_name(ft.elem))
+        error(c, span, "cannot 'using' incomplete %s %s", ft.elem.kind == .Union ? "union" : "struct", type_name(ft.elem))
         return types.t_invalid
     }
     if ft.kind != .Invalid && !is_using_target_type(ft) {
-        error(c, type_node.span, "'using' requires a struct or pointer to struct, found %s", type_name(ft))
+        error(c, span, "'using' requires a struct or pointer to struct, found %s", type_name(ft))
         return types.t_invalid
     }
     return ft
 }
 
 @(private)
-check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.Field, used_names: ^map[string]bool, is_union: bool) {
+check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type {
+    ft := check_type(c, type_node)
+    if c.yielded {
+        return types.t_invalid
+    }
+    return validate_using_type(c, ft, type_node.span)
+}
+
+@(private)
+validate_field_type :: proc(c: ^Checker, ft: ^types.Type, span: source.Span) -> ^types.Type {
+    if types.is_record(ft) && !ft.complete {
+        if !is_active_type(c, ft) && !c.final_pass {
+            yield_type_complete(c, ft)
+            return types.t_invalid
+        }
+        error(c, span, "the %s %s contains itself", ft.kind == .Union ? "union" : "struct", type_name(ft))
+        return types.t_invalid
+    }
+    if ft.kind == .Void {
+        error(c, span, "a field cannot have the type void")
+        return types.t_invalid
+    }
+    return ft
+}
+
+@(private)
+check_field_default :: proc(c: ^Checker, val_node: ^ast.Node, declared: ^types.Type, is_using: bool) -> (ft: ^types.Type, ok: bool) {
+    op := check_expr(c, val_node, declared)
+    if c.yielded {
+        return types.t_invalid, false
+    }
+    if declared != nil {
+        if !convert(c, &op, declared, val_node) {
+            return declared, false
+        }
+        if !is_const_default_expr(c, val_node, op) {
+            error(c, val_node.span, "a default value for a field must be a constant")
+            return declared, false
+        }
+        return declared, true
+    }
+    if !use_as_value(c, &op, val_node) || is_bad(op) {
+        return types.t_invalid, false
+    }
+    if op.type.kind == .Untyped_Null {
+        error(c, val_node.span, "'null' needs a type")
+        return types.t_invalid, false
+    }
+    finalize(c, &op, val_node)
+    inferred := is_using ? validate_using_type(c, op.type, val_node.span) : validate_field_type(c, op.type, val_node.span)
+    if c.yielded {
+        return types.t_invalid, false
+    }
+    if !is_const_default_expr(c, val_node, op) {
+        error(c, val_node.span, "a default value for a field must be a constant")
+        return inferred, false
+    }
+    return inferred, inferred.kind != .Invalid
+}
+
+@(private)
+check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.Field, defaults: ^[dynamic]Pending_Field_Default, used_names: ^map[string]bool, is_union: bool) {
     #partial switch s in u.stmt.derived {
     case ^ast.Decl:
         if s.is_constant {
@@ -1833,25 +1947,38 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
         if len(s.directives) > 0 {
             not_supported(c, s.directives[0], "this directive")
         }
-        if len(s.values) > 0 {
-            if is_union {
-                error(c, s.values[0].span, "a union field cannot have a default value")
-            } else {
-                not_supported(c, s.values[0], "a default value for a field")
+        if len(s.values) > 0 && is_union {
+            error(c, s.values[0].span, "a union field cannot have a default value")
+        } else if len(s.values) > 0 && len(s.values) != len(s.names) {
+            error(c, s.span, "%d names but %d values", len(s.names), len(s.values))
+        }
+        declared: ^types.Type
+        if s.type != nil {
+            declared = check_using_field_type(c, s.type)
+            if c.yielded {
+                return
             }
         }
-        if s.type == nil {
-            return
-        }
-        ft := check_using_field_type(c, s.type)
-        if c.yielded {
-            return
-        }
-        for name_node in s.names {
+        for name_node, idx in s.names {
             name, ok := name_node.derived.(^ast.Ident)
             if !ok {
                 not_supported(c, name_node, "this kind of name")
                 continue
+            }
+            ft      := declared
+            has_def := false
+            def_node: ^ast.Node
+            if !is_union && idx < len(s.values) {
+                def_node = s.values[idx]
+                inferred, def_ok := check_field_default(c, def_node, declared, is_using = true)
+                if c.yielded {
+                    return
+                }
+                ft = inferred
+                has_def = def_ok
+            } else if ft == nil {
+                error(c, name.span, "'%s' needs a type or a value", name.name)
+                ft = types.t_invalid
             }
             if used_names[name.name] {
                 error(c, name.span, "the field '%s' is declared more than once", name.name)
@@ -1861,7 +1988,11 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
             if sub, _, sub_ok := unwrap_using_struct(ft); sub_ok {
                 collect_using_names(c, sub, used_names, name.span)
             }
-            append(fields, types.Field{name = name.name, type = ft, is_using = true})
+            field_idx := len(fields)
+            append(fields, types.Field{name = name.name, type = ft, is_using = true, has_default = has_def})
+            if has_def {
+                append(defaults, Pending_Field_Default{index = field_idx, expr = def_node})
+            }
         }
     case ^ast.Expr_Stmt:
         ft := check_using_field_type(c, s.expr)
@@ -1878,7 +2009,7 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
 }
 
 @(private)
-check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, used_names: ^map[string]bool, is_union: bool) {
+check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, defaults: ^[dynamic]Pending_Field_Default, used_names: ^map[string]bool, is_union: bool) {
     for m in members {
         if c.yielded {
             return
@@ -1893,16 +2024,16 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 branch := taken ? s.body : s.else_stmt
                 if branch != nil {
                     if b, is_block := branch.derived.(^ast.Block); is_block {
-                        check_struct_members(c, b.stmts, fields, used_names, is_union)
+                        check_struct_members(c, b.stmts, fields, defaults, used_names, is_union)
                     } else {
-                        check_struct_members(c, {branch}, fields, used_names, is_union)
+                        check_struct_members(c, {branch}, fields, defaults, used_names, is_union)
                     }
                 }
             }
             continue
         }
         if u, is_using := m.derived.(^ast.Using); is_using {
-            check_struct_using(c, u, fields, used_names, is_union)
+            check_struct_using(c, u, fields, defaults, used_names, is_union)
             continue
         }
         d, is_decl := m.derived.(^ast.Decl)
@@ -1912,44 +2043,56 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
             }
             continue
         }
-        if len(d.values) > 0 {
-            if is_union {
-                error(c, d.values[0].span, "a union field cannot have a default value")
-            } else {
-                not_supported(c, d.values[0], "a default value for a field")
-            }
+        if len(d.directives) > 0 {
+            not_supported(c, d.directives[0], "this directive")
         }
-        if d.type == nil {
-            continue
+        if len(d.values) > 0 && is_union {
+            error(c, d.values[0].span, "a union field cannot have a default value")
+        } else if len(d.values) > 0 && len(d.values) != len(d.names) {
+            error(c, d.span, "%d names but %d values", len(d.names), len(d.values))
         }
-        ft := check_type(c, d.type)
-        if c.yielded {
-            return
-        }
-        if types.is_record(ft) && !ft.complete {
-            if !is_active_type(c, ft) && !c.final_pass {
-                yield_type_complete(c, ft)
+        declared: ^types.Type
+        if d.type != nil {
+            ft := check_type(c, d.type)
+            if c.yielded {
                 return
             }
-            error(c, d.type.span, "the %s %s contains itself", ft.kind == .Union ? "union" : "struct", type_name(ft))
-            ft = types.t_invalid
+            declared = validate_field_type(c, ft, d.type.span)
+            if c.yielded {
+                return
+            }
         }
-        if ft.kind == .Void {
-            error(c, d.type.span, "a field cannot have the type void")
-            ft = types.t_invalid
-        }
-        for name_node in d.names {
+        for name_node, idx in d.names {
             name, ok := name_node.derived.(^ast.Ident)
             if !ok {
                 not_supported(c, name_node, "this kind of name")
                 continue
+            }
+            ft      := declared
+            has_def := false
+            def_node: ^ast.Node
+            if !is_union && idx < len(d.values) {
+                def_node = d.values[idx]
+                inferred, def_ok := check_field_default(c, def_node, declared, is_using = false)
+                if c.yielded {
+                    return
+                }
+                ft = inferred
+                has_def = def_ok
+            } else if ft == nil {
+                error(c, name.span, "'%s' needs a type or a value", name.name)
+                ft = types.t_invalid
             }
             if used_names[name.name] {
                 error(c, name.span, "the field '%s' is declared more than once", name.name)
             } else {
                 used_names[name.name] = true
             }
-            append(fields, types.Field{name = name.name, type = ft})
+            field_idx := len(fields)
+            append(fields, types.Field{name = name.name, type = ft, has_default = has_def})
+            if has_def {
+                append(defaults, Pending_Field_Default{index = field_idx, expr = def_node})
+            }
         }
     }
 }

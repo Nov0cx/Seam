@@ -129,6 +129,11 @@ For_Info :: struct {
     index: ^Entity, // it_index or the second name; Array and Slice only
 }
 
+Field_Default_Key :: struct {
+    type:  ^types.Type,
+    index: int,
+}
+
 // The results of the checker. The syntax tree is not changed.
 Checked_File :: struct {
     // The type of each expression. For a constant it is the type after the implicit conversion.
@@ -141,6 +146,7 @@ Checked_File :: struct {
     module_selectors: map[^ast.Selector]^Entity,
     selector_paths:   map[^ast.Selector][]Field_Step,
     compound_paths:   map[^ast.Field_Value][]Field_Step,
+    field_defaults:   map[Field_Default_Key]^ast.Node,
     procs:            [dynamic]^Proc_Info, // in the order of their bodies
     lits:             map[^ast.Proc_Lit]^Proc_Info,
     fors:             map[^ast.For]For_Info,
@@ -210,6 +216,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.module_selectors = make(map[^ast.Selector]^Entity)
     out.selector_paths = make(map[^ast.Selector][]Field_Step)
     out.compound_paths = make(map[^ast.Field_Value][]Field_Step)
+    out.field_defaults = make(map[Field_Default_Key]^ast.Node)
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
     out.static_ifs = make(map[^ast.Node]bool)
@@ -653,7 +660,7 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         error(c, value.span, "a module import must be a constant: use '::'")
         return
     }
-    if e.owner == nil && op.mode != .Const && op.mode != .Invalid {
+    if e.owner == nil && !is_const_default_expr(c, value, op) {
         // @Incomplete: non-constant global initializers need #run.
         error(c, value.span, "the value of a global variable must be a constant")
     }

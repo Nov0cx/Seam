@@ -20,8 +20,20 @@ to_string :: proc(m: ^Module, allocator := context.allocator) -> string {
     for s, i in m.strings {
         fmt.sbprintf(&b, "string str%d = %q\n", i, s)
     }
+    for a, i in m.aggregates {
+        fmt.sbprintf(&b, "agg agg%d: ", i)
+        types.write(&b, a.type)
+        strings.write_string(&b, " = {")
+        for elem, j in a.elems {
+            if j > 0 {
+                strings.write_string(&b, ", ")
+            }
+            write_value(&b, m, elem)
+        }
+        strings.write_string(&b, "}\n")
+    }
     for p, i in m.procs {
-        if i > 0 || len(m.globals) > 0 || len(m.strings) > 0 {
+        if i > 0 || len(m.globals) > 0 || len(m.strings) > 0 || len(m.aggregates) > 0 {
             strings.write_byte(&b, '\n')
         }
         write_proc(&b, m, p)
@@ -119,6 +131,8 @@ write_value :: proc(b: ^strings.Builder, m: ^Module, v: Value) {
         fmt.sbprintf(b, "@%s", m.procs[x].name)
     case String_Ref:
         fmt.sbprintf(b, "str%d", x)
+    case Agg_Ref:
+        fmt.sbprintf(b, "agg%d", x)
     }
 }
 

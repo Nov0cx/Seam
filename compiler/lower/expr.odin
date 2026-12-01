@@ -569,11 +569,14 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     return emit(l, {op = op, type = to}, v)
 }
 
-// T.{...} and T.[...]: a zero slot with the given fields or elements.
+// T.{...} and T.[...]: a zero slot with struct field defaults, then the given fields or elements.
 @(private)
 lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.Value {
     s := temp_slot(l, t)
     emit(l, {op = .Store, type = t}, s, ir.Zero{})
+    if types.has_default_init(t) {
+        emit_default_fields(l, s, t)
+    }
     for elem, i in v.elems {
         if t.kind == .Array {
             addr := emit(l, {op = .Index_Addr, type = t.elem}, s, ir.Const_Int{i128(i)})
@@ -592,6 +595,192 @@ lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.
         emit(l, {op = .Store, type = ft}, addr, lower_expr(l, elem))
     }
     return emit(l, {op = .Load, type = t}, s)
+}
+
+// Writes non-zero default field values into an already-zeroed memory address of type t.
+@(private)
+emit_default_fields :: proc(l: ^Lowerer, addr: ir.Value, t: ^types.Type) {
+    #partial switch t.kind {
+    case .Struct:
+        for f, i in t.fields {
+            if def_node, ok := l.checked.field_defaults[{t, i}]; ok {
+                faddr := emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
+                emit(l, {op = .Store, type = f.type}, faddr, lower_expr(l, def_node))
+            } else if types.has_default_init(f.type) {
+                faddr := emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
+                emit_default_fields(l, faddr, f.type)
+            }
+        }
+    case .Array:
+        if t.len <= 0 || !types.has_default_init(t.elem) {
+            return
+        }
+        if t.len <= 8 {
+            for idx in 0 ..< t.len {
+                eaddr := emit(l, {op = .Index_Addr, type = t.elem}, addr, ir.Const_Int{i128(idx)})
+                emit_default_fields(l, eaddr, t.elem)
+            }
+            return
+        }
+        idx_slot := temp_slot(l, types.t_s64)
+        emit(l, {op = .Store, type = types.t_s64}, idx_slot, ir.Const_Int{0})
+        cond_b, body_b, exit_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+        branch_to(l, cond_b)
+        l.block = cond_b
+        cur := emit(l, {op = .Load, type = types.t_s64}, idx_slot)
+        cmp := emit(l, {op = .Cmp, cmp = .Lt_S, type = types.t_s64}, cur, ir.Const_Int{i128(t.len)})
+        emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, cmp)
+        l.block = body_b
+        eaddr := emit(l, {op = .Index_Addr, type = t.elem}, addr, cur)
+        emit_default_fields(l, eaddr, t.elem)
+        nxt := emit(l, {op = .Add, type = types.t_s64}, cur, ir.Const_Int{1})
+        emit(l, {op = .Store, type = types.t_s64}, idx_slot, nxt)
+        emit(l, {op = .Br, then_block = cond_b})
+        l.block = exit_b
+    }
+}
+
+// Lowers the constant default value of type t for global initializers.
+@(private)
+lower_const_default :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Value {
+    if !types.has_default_init(t) {
+        return ir.Zero{}
+    }
+    #partial switch t.kind {
+    case .Struct:
+        elems := default_struct_elems(l, t)
+        return ir.add_aggregate(l.m, t, elems)
+    case .Array:
+        elems := make([]ir.Value, t.len, context.temp_allocator)
+        def   := lower_const_default(l, t.elem)
+        for i in 0 ..< t.len {
+            elems[i] = def
+        }
+        return ir.add_aggregate(l.m, t, elems)
+    }
+    return ir.Zero{}
+}
+
+@(private)
+default_struct_elems :: proc(l: ^Lowerer, t: ^types.Type) -> []ir.Value {
+    elems := make([]ir.Value, len(t.fields), context.temp_allocator)
+    for f, i in t.fields {
+        if def_node, ok := l.checked.field_defaults[{t, i}]; ok {
+            elems[i] = lower_const_expr(l, def_node, f.type)
+        } else {
+            elems[i] = lower_const_default(l, f.type)
+        }
+    }
+    return elems
+}
+
+// Lowers a compile-time constant expression (scalar, proc ref, or compound literal) for globals.
+@(private)
+lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> ir.Value {
+    if v, ok := l.checked.values[n]; ok {
+        return const_value(l, v, expected_t)
+    }
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return lower_const_expr(l, v.expr, expected_t)
+    case ^ast.Ifx:
+        if v.is_static {
+            chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
+            return lower_const_expr(l, chosen, expected_t)
+        }
+    case ^ast.Ident:
+        e := l.checked.uses[v]
+        if e != nil && e.kind == .Proc {
+            return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+        }
+    case ^ast.Selector:
+        if e, is_mod := l.checked.module_selectors[v]; is_mod && e.kind == .Proc {
+            return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+        }
+    case ^ast.Compound_Lit:
+        t := expected_t != nil ? expected_t : type_of(l, n)
+        #partial switch t.kind {
+        case .Array:
+            elems := make([]ir.Value, t.len, context.temp_allocator)
+            def   := lower_const_default(l, t.elem)
+            for i in 0 ..< t.len {
+                elems[i] = def
+            }
+            for elem, i in v.elems {
+                elems[i] = lower_const_expr(l, elem, t.elem)
+            }
+            return ir.add_aggregate(l.m, t, elems)
+        case .Struct:
+            elems := default_struct_elems(l, t)
+            for elem, i in v.elems {
+                if fv, named := elem.derived.(^ast.Field_Value); named {
+                    path := l.checked.compound_paths[fv]
+                    ft   := path[len(path) - 1].type
+                    val  := lower_const_expr(l, fv.value, ft)
+                    set_const_path(l, elems, t, path, val)
+                } else {
+                    elems[i] = lower_const_expr(l, elem, t.fields[i].type)
+                }
+            }
+            return ir.add_aggregate(l.m, t, elems)
+        case .Union:
+            if len(v.elems) == 0 {
+                return ir.Zero{}
+            }
+            first_fv := v.elems[0].derived.(^ast.Field_Value)
+            first_p  := l.checked.compound_paths[first_fv]
+            top_idx  := first_p[0].index
+            top_type := t.fields[top_idx].type
+            if len(first_p) == 1 {
+                val := lower_const_expr(l, first_fv.value, top_type)
+                return ir.add_aggregate(l.m, t, {val}, union_field = top_idx)
+            }
+            // Sub-fields of a `using` struct inside a union.
+            sub_elems := default_struct_elems(l, top_type)
+            for elem in v.elems {
+                fv   := elem.derived.(^ast.Field_Value)
+                path := l.checked.compound_paths[fv]
+                ft   := path[len(path) - 1].type
+                val  := lower_const_expr(l, fv.value, ft)
+                set_const_path(l, sub_elems, top_type, path[1:], val)
+            }
+            sub_agg := ir.add_aggregate(l.m, top_type, sub_elems)
+            return ir.add_aggregate(l.m, t, {sub_agg}, union_field = top_idx)
+        }
+    }
+    return ir.Zero{}
+}
+
+// Writes val into a nested struct element slice along a field path (for `using` named literals).
+@(private)
+set_const_path :: proc(l: ^Lowerer, elems: []ir.Value, t: ^types.Type, path: []check.Field_Step, val: ir.Value) {
+    idx := path[0].index
+    if len(path) == 1 {
+        elems[idx] = val
+        return
+    }
+    sub_t := t.fields[idx].type
+    sub_elems: []ir.Value
+    if existing, is_agg := elems[idx].(ir.Agg_Ref); is_agg {
+        old := l.m.aggregates[existing]
+        sub_elems = make([]ir.Value, len(old.elems), context.temp_allocator)
+        copy(sub_elems, old.elems)
+    } else if sub_t.kind == .Struct {
+        sub_elems = default_struct_elems(l, sub_t)
+    } else if sub_t.kind == .Union {
+        sub_idx := path[1].index
+        sub_ft  := sub_t.fields[sub_idx].type
+        if len(path) == 2 {
+            elems[idx] = ir.add_aggregate(l.m, sub_t, {val}, union_field = sub_idx)
+        } else {
+            nested := default_struct_elems(l, sub_ft)
+            set_const_path(l, nested, sub_ft, path[2:], val)
+            elems[idx] = ir.add_aggregate(l.m, sub_t, {ir.add_aggregate(l.m, sub_ft, nested)}, union_field = sub_idx)
+        }
+        return
+    }
+    set_const_path(l, sub_elems, sub_t, path[1:], val)
+    elems[idx] = ir.add_aggregate(l.m, sub_t, sub_elems)
 }
 
 @(private)

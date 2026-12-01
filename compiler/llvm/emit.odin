@@ -1273,6 +1273,119 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
         write_const_int(&e.b, x.value, t)
     case ir.Const_Float:
         write_const_float(&e.b, x.value, t)
+    case ir.Agg_Ref:
+        write_agg_value(e, x)
+    }
+}
+
+@(private = "file")
+write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
+    agg := e.m.aggregates[ref]
+    t   := agg.type
+    #partial switch t.kind {
+    case .Struct:
+        strings.write_string(&e.b, "<{")
+        cur_off := 0
+        first   := true
+        for f, i in t.fields {
+            if f.offset > cur_off {
+                strings.write_string(&e.b, first ? " " : ", ")
+                fmt.sbprintf(&e.b, "[%d x i8] zeroinitializer", f.offset - cur_off)
+                first = false
+                cur_off = f.offset
+            }
+            strings.write_string(&e.b, first ? " " : ", ")
+            write_type(e, f.type)
+            strings.write_byte(&e.b, ' ')
+            write_value(e, agg.elems[i], f.type)
+            first = false
+            cur_off += f.type.size
+        }
+        if t.size > cur_off {
+            strings.write_string(&e.b, first ? " " : ", ")
+            fmt.sbprintf(&e.b, "[%d x i8] zeroinitializer", t.size - cur_off)
+            first = false
+        }
+        if !first {
+            strings.write_byte(&e.b, ' ')
+        }
+        strings.write_string(&e.b, "}>")
+    case .Array:
+        if t.len == 0 {
+            strings.write_string(&e.b, "zeroinitializer")
+            return
+        }
+        strings.write_string(&e.b, "[ ")
+        for elem, i in agg.elems {
+            if i > 0 {
+                strings.write_string(&e.b, ", ")
+            }
+            write_type(e, t.elem)
+            strings.write_byte(&e.b, ' ')
+            write_value(e, elem, t.elem)
+        }
+        strings.write_string(&e.b, " ]")
+    case .Union:
+        if t.size == 0 || len(agg.elems) == 0 {
+            strings.write_string(&e.b, "zeroinitializer")
+            return
+        }
+        buf := make([]byte, t.size, context.temp_allocator)
+        f   := t.fields[agg.union_field]
+        encode_const_bytes(e.m, buf, 0, agg.elems[0], f.type)
+        fmt.sbprintf(&e.b, "<{{ [%d x i8] c\"", t.size)
+        write_escaped(&e.b, string(buf))
+        strings.write_string(&e.b, "\" }}>")
+    case:
+        strings.write_string(&e.b, "zeroinitializer")
+    }
+}
+
+@(private = "file")
+encode_const_bytes :: proc(m: ^ir.Module, buf: []byte, offset: int, val: ir.Value, t: ^types.Type) {
+    if val == nil || t.size == 0 {
+        return
+    }
+    #partial switch x in val {
+    case ir.Zero:
+    case ir.Const_Int:
+        raw: u64
+        if t.kind == .Bool {
+            raw = x.value != 0 ? 1 : 0
+        } else {
+            raw = u64(x.value)
+        }
+        for i in 0 ..< min(t.size, 8) {
+            buf[offset + i] = byte((raw >> uint(i * 8)) & 0xFF)
+        }
+    case ir.Const_Float:
+        raw: u64
+        if t.size == 4 {
+            raw = u64(transmute(u32)f32(x.value))
+        } else {
+            raw = transmute(u64)x.value
+        }
+        for i in 0 ..< t.size {
+            buf[offset + i] = byte((raw >> uint(i * 8)) & 0xFF)
+        }
+    case ir.Agg_Ref:
+        agg := m.aggregates[x]
+        #partial switch agg.type.kind {
+        case .Struct:
+            for elem, i in agg.elems {
+                f := agg.type.fields[i]
+                encode_const_bytes(m, buf, offset + f.offset, elem, f.type)
+            }
+        case .Array:
+            for elem, i in agg.elems {
+                encode_const_bytes(m, buf, offset + i * agg.type.elem.size, elem, agg.type.elem)
+            }
+        case .Union:
+            if len(agg.elems) == 1 {
+                f := agg.type.fields[agg.union_field]
+                encode_const_bytes(m, buf, offset, agg.elems[0], f.type)
+            }
+        }
     }
 }
 
