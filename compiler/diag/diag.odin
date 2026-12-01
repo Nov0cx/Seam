@@ -40,6 +40,15 @@ destroy :: proc(d: ^Diagnostics) {
     d^ = {}
 }
 
+// Removes diagnostics appended after count, used when a paused checker task rolls back.
+truncate :: proc(d: ^Diagnostics, count: int, error_count: int) {
+    for i in count ..< len(d.list) {
+        delete(d.list[i].message, d.allocator)
+    }
+    resize(&d.list, count)
+    d.error_count = error_count
+}
+
 add :: proc(d: ^Diagnostics, severity: Severity, file: ^source.Source_File, span: source.Span, format: string, args: ..any) {
     message := fmt.aprintf(format, ..args, allocator = d.allocator)
     append(&d.list, Diagnostic{severity, file, span, message})

@@ -180,7 +180,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Compiler infrastructure and testing
 
-- [ ] Out-of-order checker (wait and resume): allow a procedure or declaration to pause on an unresolved name and resume later (Jai-style), supporting `#insert`, generated interfaces, the build message loop, and later multi-threaded compilation
+- [x] Out-of-order checker (wait and resume): allow a procedure or declaration to pause on an unresolved name and resume later (Jai-style), supporting `#insert`, generated interfaces, the build message loop, and later multi-threaded compilation
 - [ ] Golden tests for error messages: compare full diagnostic output against golden files in `tests/error` so error messages stay stable as the checker changes
 - [ ] Differential fuzzing: generate random valid Seam programs and compare output between the interpreter and the LLVM build (any difference is a bug because traps are defined)
 

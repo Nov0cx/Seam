@@ -14,6 +14,10 @@ Options :: struct {
     std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
     source_allocator: mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
+    // Optional callback invoked when all ready tasks are paused waiting on unresolved names.
+    // Return true after injecting new declarations (via inject_source) to resume checking.
+    on_stall:         proc(session: ^Session, user_data: rawptr) -> bool,
+    user_data:        rawptr,
 }
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
@@ -170,9 +174,27 @@ Checker :: struct {
     source_files:     map[string]^source.Source_File,
     module_schemas:   map[string]Module_Schema,
     module_cache:     map[string]^Module,
+    distinct_imports: map[^ast.Directive]^Module,
     all_top_decls:    [dynamic]^Entity,
     import_depth:     int,
-    pending:          [dynamic]^Proc_Info, // bodies to check
+    root_mod:         ^Module,
+    root_file_scope:  ^Scope,
+    // Out-of-order wait/resume scheduler state.
+    tasks:            [dynamic]^Task,
+    ready_decls:      [dynamic]^Task,
+    ready_procs:      [dynamic]^Task,
+    entity_tasks:     map[^Entity]^Task,
+    entity_waiters:   map[^Entity][dynamic]^Task,
+    type_waiters:     map[^types.Type][dynamic]^Task,
+    name_waiters:     [dynamic]^Task,
+    open_producers:   int,
+    yielded:          bool,
+    wait:             Wait_Info,
+    final_pass:       bool,
+    stall_exhausted:  bool,
+    active_task:      ^Task,
+    active_entity:    ^Entity,
+    active_types:     [dynamic]^types.Type,
 }
 
 // Checks a program starting from its entry file, following #load and #import directives.
@@ -207,8 +229,16 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         source_files     = make(map[string]^source.Source_File),
         module_schemas   = make(map[string]Module_Schema),
         module_cache     = make(map[string]^Module),
+        distinct_imports = make(map[^ast.Directive]^Module),
         all_top_decls    = make([dynamic]^Entity),
-        pending          = make([dynamic]^Proc_Info),
+        tasks            = make([dynamic]^Task),
+        ready_decls      = make([dynamic]^Task),
+        ready_procs      = make([dynamic]^Task),
+        entity_tasks     = make(map[^Entity]^Task),
+        entity_waiters   = make(map[^Entity][dynamic]^Task),
+        type_waiters     = make(map[^types.Type][dynamic]^Task),
+        name_waiters     = make([dynamic]^Task),
+        active_types     = make([dynamic]^types.Type),
     }
     c.universe = make_universe()
 
@@ -227,25 +257,15 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     }
 
     root_mod := new_module(&c, "", root_canon, is_root = true)
+    c.root_mod = root_mod
     c.module_cache[instance_key(root_canon, root_schema.params, root_vals)] = root_mod
 
     load_module(&c, root_mod, file, root, root_schema, root_vals)
+    run_scheduler(&c)
 
-    // Resolve all top-level declarations across all loaded modules and check all procedure bodies.
-    // Checking a body may trigger a local #import, adding new declarations and bodies.
-    decl_idx := 0
-    for decl_idx < len(c.all_top_decls) || len(c.pending) > 0 {
-        for decl_idx < len(c.all_top_decls) {
-            e := c.all_top_decls[decl_idx]
-            decl_idx += 1
-            resolve_entity(&c, e)
-            if e.kind == .Var {
-                append(&out.globals, e)
-            }
-        }
-        if len(c.pending) > 0 {
-            info := pop_front(&c.pending)
-            check_proc_body(&c, info)
+    for e in c.all_top_decls {
+        if e.kind == .Var {
+            append(&out.globals, e)
         }
     }
     return out
@@ -407,9 +427,47 @@ declare_decl :: proc(c: ^Checker, d: ^ast.Decl, add := true) -> []^Entity {
     return list
 }
 
-// Gives an entity its type and, for a constant, its value.
+// Resolves a top-level declaration entity inside its scheduler task.
 @(private)
-resolve_entity :: proc(c: ^Checker, e: ^Entity) {
+resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
+    if e.state == .Resolved {
+        return
+    }
+    e.state = .Resolving
+    prev_active := c.active_entity
+    c.active_entity = e
+    defer c.active_entity = prev_active
+
+    saved := c.ctx
+    c.file = e.file
+    c.file_scope = e.scope
+    c.scope = e.scope
+    c.module = e.module
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+    defer c.ctx = saved
+
+    d := e.decl
+    if d.is_constant {
+        resolve_constant(c, e, d)
+    } else {
+        resolve_variable(c, e, d)
+    }
+    if c.yielded {
+        e.state = .Unresolved
+        return
+    }
+    if e.type == nil {
+        e.type = types.t_invalid
+    }
+    e.state = .Resolved
+    wake_entity_waiters(c, e)
+}
+
+// Resolves a local declaration entity inside a procedure body.
+@(private)
+resolve_local_entity :: proc(c: ^Checker, e: ^Entity) {
     switch e.state {
     case .Resolved:
         return
@@ -422,24 +480,15 @@ resolve_entity :: proc(c: ^Checker, e: ^Entity) {
     }
     e.state = .Resolving
 
-    // Declarations at file scope resolve in their own file scope, outside of every procedure.
-    saved := c.ctx
-    if e.owner == nil && e.decl != nil {
-        c.file = e.file
-        c.file_scope = e.scope
-        c.scope = e.scope
-        c.module = e.module
-        c.proc_info = nil
-        c.loop_depth = 0
-        c.defer_depth = 0
-    }
-    defer c.ctx = saved
-
     d := e.decl
     if d.is_constant {
         resolve_constant(c, e, d)
     } else {
         resolve_variable(c, e, d)
+    }
+    if c.yielded {
+        e.state = .Unresolved
+        return
     }
     if e.type == nil {
         e.type = types.t_invalid
@@ -460,12 +509,18 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     declared: ^types.Type
     if d.type != nil {
         declared = check_type(c, d.type)
+        if c.yielded {
+            return
+        }
     }
 
     // A procedure: the type comes from the signature, the body is checked later.
     if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
-        e.kind = .Proc
         info := check_proc_lit(c, lit)
+        if c.yielded {
+            return
+        }
+        e.kind = .Proc
         e.type = info.type
         if declared != nil && declared != e.type {
             error(c, d.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(e.type))
@@ -476,16 +531,27 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     // A struct or enum declaration gets the name.
     #partial switch v in value.derived {
     case ^ast.Struct_Type:
+        t := check_struct_type(c, v, e)
+        if c.yielded {
+            return
+        }
         e.kind = .Type
-        e.type = check_struct_type(c, v, e)
+        e.type = t
         return
     case ^ast.Enum_Type:
+        t := check_enum_type(c, v, e.name)
+        if c.yielded {
+            return
+        }
         e.kind = .Type
-        e.type = check_enum_type(c, v, e.name)
+        e.type = t
         return
     }
 
     op := check_expr(c, value, declared)
+    if c.yielded {
+        return
+    }
     switch op.mode {
     case .Invalid:
         return
@@ -521,12 +587,25 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     declared: ^types.Type
     if d.type != nil {
         declared = check_type(c, d.type)
+        if c.yielded {
+            return
+        }
     }
 
     // a, b := f(); f has two results.
     if len(d.values) == 1 && len(d.names) > 1 {
+        if e.index > 0 && e.owner == nil {
+            list := entities_of(c, d)
+            if len(list) > 0 && list[0] != nil && list[0].state != .Resolved && !c.final_pass {
+                yield_entity(c, list[0])
+                return
+            }
+        }
         if e.index == 0 {
             op := check_expr(c, d.values[0], nil)
+            if c.yielded {
+                return
+            }
             check_multi_value(c, op, d.values[0], len(d.names))
             if op.mode != .Invalid && op.type.kind == .Tuple && len(op.type.results) == len(d.names) {
                 list := entities_of(c, d)
@@ -537,6 +616,12 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
                             mismatch(c, d.values[0].span, op.type.results[i], declared)
                         }
                         x.state = .Resolved
+                        if x != e && e.owner == nil {
+                            if t, ok := c.entity_tasks[x]; ok {
+                                t.done = true
+                            }
+                            wake_entity_waiters(c, x)
+                        }
                     }
                 }
             }
@@ -561,6 +646,9 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
 
     value := d.values[e.index]
     op    := check_expr(c, value, declared)
+    if c.yielded {
+        return
+    }
     if op.mode == .Module {
         error(c, value.span, "a module import must be a constant: use '::'")
         return
@@ -615,16 +703,21 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
     if info, ok := c.out.lits[lit]; ok {
         return info
     }
+    pt    := lit.type
+    ptype := check_proc_type(c, pt, is_def = true)
+    if c.yielded {
+        return nil
+    }
+
     info := new(Proc_Info)
     info.lit = lit
     info.file = c.file
     info.file_scope = c.file_scope
     info.scope = c.scope
     info.module = c.module
+    info.type = ptype
     c.out.lits[lit] = info
 
-    pt := lit.type
-    info.type = check_proc_type(c, pt, is_def = true)
     for d in pt.directives {
         if d.name == "no_bounds_check" {
             info.no_bounds_check = true
@@ -648,7 +741,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
         params[i] = e
     }
     info.params = params
-    append(&c.pending, info)
+    enqueue_proc_body(c, info)
     return info
 }
 
@@ -663,13 +756,27 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
     params := make([]^types.Type, len(pt.params), context.temp_allocator)
     for f, i in pt.params {
         params[i] = check_field(c, f, allow_using = true)
-        if f.is_using && params[i].kind != .Invalid && !is_using_target_type(params[i]) {
-            error(c, f.span, "'using' requires a struct or pointer to struct, found %s", type_name(params[i]))
+        if c.yielded {
+            return types.t_invalid
+        }
+        if f.is_using && params[i].kind != .Invalid {
+            if target := incomplete_using_target(params[i]); target != nil {
+                if !c.final_pass {
+                    yield_type_complete(c, target)
+                    return types.t_invalid
+                }
+            }
+            if !is_using_target_type(params[i]) {
+                error(c, f.span, "'using' requires a struct or pointer to struct, found %s", type_name(params[i]))
+            }
         }
     }
     results := make([]^types.Type, len(pt.results), context.temp_allocator)
     for f, i in pt.results {
         results[i] = check_field(c, f)
+        if c.yielded {
+            return types.t_invalid
+        }
     }
     if len(results) == 1 && results[0] == types.t_void {
         results = nil
@@ -686,6 +793,9 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
     if f.type == nil {
         // name := default
         op := check_expr(c, f.default_value, nil)
+        if c.yielded {
+            return types.t_invalid
+        }
         if !use_as_value(c, &op, f.default_value) {
             return types.t_invalid
         }
@@ -694,8 +804,14 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
         return op.type
     }
     t := check_type(c, f.type)
+    if c.yielded {
+        return types.t_invalid
+    }
     if f.default_value != nil {
         op := check_expr(c, f.default_value, t)
+        if c.yielded {
+            return types.t_invalid
+        }
         convert(c, &op, t, f.default_value)
         check_default(c, op, f.default_value)
     }
@@ -720,7 +836,6 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.proc_info = info
     c.loop_depth = 0
     c.defer_depth = 0
-    append(&c.out.procs, info)
     for e in info.params {
         if e != nil {
             add_entity(c, e)
@@ -731,15 +846,25 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
             continue
         }
         param := info.params[i]
+        if target := incomplete_using_target(param.type); target != nil {
+            if !c.final_pass {
+                yield_type_complete(c, target)
+                return
+            }
+        }
         if target, base_deref, ok := unwrap_using_struct(param.type); ok {
             add_using_param_fields(c, param, base_deref, target, nil)
         }
     }
     body := info.lit.body
     check_stmt_list(c, body.stmts)
+    if c.yielded {
+        return
+    }
     if len(info.type.results) > 0 && !terminates_list(c, body.stmts) {
         error(c, {body.span.hi - 1, body.span.hi}, "the procedure does not return a value on every path")
     }
+    append(&c.out.procs, info)
 }
 
 @(private)
@@ -799,6 +924,9 @@ not_supported :: proc(c: ^Checker, n: ^ast.Node, what: string, args: ..any) {
 
 @(private)
 error :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
+    if c.yielded {
+        return
+    }
     diag.error(c.diags, c.file, span, format, ..args)
 }
 
@@ -810,11 +938,4 @@ mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
 @(private)
 type_name :: proc(t: ^types.Type) -> string {
     return types.to_string(t, context.temp_allocator)
-}
-
-@(private)
-pop_front :: proc(list: ^[dynamic]^Proc_Info) -> ^Proc_Info {
-    x := list[0]
-    ordered_remove(list, 0)
-    return x
 }

@@ -1,0 +1,548 @@
+// Jai-style out-of-order task scheduler with wait and resume.
+// Declarations, top-level #if, bare #import and procedure bodies run as tasks
+// that can pause on an unresolved name, entity or incomplete type and resume
+// once the dependency becomes ready.
+package check
+
+import "seam:compiler/ast"
+import "seam:compiler/diag"
+import "seam:compiler/parser"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+// Handle passed to Options.on_stall so a build loop or code generator can
+// inject new top-level declarations while tasks wait on unresolved names.
+Session :: struct {
+    checker: ^Checker,
+}
+
+@(private)
+Task_Kind :: enum u8 {
+    Top_Decl,
+    Proc_Body,
+    Static_If,
+    Bare_Import,
+}
+
+@(private)
+Wait_Kind :: enum u8 {
+    None,
+    Entity,
+    Type_Complete,
+    Name_In_Scope,
+    Module_Member,
+}
+
+@(private)
+Wait_Info :: struct {
+    kind:   Wait_Kind,
+    entity: ^Entity,
+    type:   ^types.Type,
+    scope:  ^Scope,
+    module: ^Module,
+    name:   string,
+}
+
+@(private)
+Task :: struct {
+    id:          int,
+    kind:        Task_Kind,
+    done:        bool,
+    in_queue:    bool,
+    waiting:     Wait_Info,
+    entity:      ^Entity,
+    proc_info:   ^Proc_Info,
+    static_if:   Pending_If,
+    bare_import: Pending_Import,
+}
+
+// Parses and injects top-level Seam source into the root module's entry file scope,
+// waking any tasks paused on unresolved names.
+inject_source :: proc(s: ^Session, name, text: string) -> bool {
+    c := s.checker
+    if c == nil || c.root_mod == nil || c.root_file_scope == nil {
+        return false
+    }
+    saved := c.ctx
+    defer c.ctx = saved
+
+    file := source.make_file(name, text, c.source_allocator)
+    root := parser.parse_file(file, c.diags, c.parse_allocator)
+    if root == nil {
+        return false
+    }
+
+    c.file = file
+    c.file_scope = c.root_file_scope
+    c.scope = c.root_file_scope
+    c.module = c.root_mod
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+
+    queue         := make([dynamic]Pending_File, context.temp_allocator)
+    in_file_scope := false
+    process_file_stmts(c, root.stmts, c.root_mod, c.root_file_scope, is_entry = false, in_static_if = false, in_file_scope = &in_file_scope, queue = &queue)
+    drain_loaded_files(c, c.root_mod, &queue)
+    wake_name_waiters(c)
+    return true
+}
+
+@(private)
+new_task :: proc(c: ^Checker, kind: Task_Kind) -> ^Task {
+    t := new(Task)
+    t.id = len(c.tasks)
+    t.kind = kind
+    append(&c.tasks, t)
+    return t
+}
+
+@(private)
+enqueue_task :: proc(c: ^Checker, t: ^Task) {
+    if t.done || t.in_queue {
+        return
+    }
+    t.in_queue = true
+    t.waiting = {}
+    if t.kind == .Proc_Body {
+        append(&c.ready_procs, t)
+    } else {
+        append(&c.ready_decls, t)
+    }
+}
+
+@(private)
+enqueue_top_decl :: proc(c: ^Checker, e: ^Entity) -> ^Task {
+    t := new_task(c, .Top_Decl)
+    t.entity = e
+    c.entity_tasks[e] = t
+    enqueue_task(c, t)
+    return t
+}
+
+@(private)
+enqueue_proc_body :: proc(c: ^Checker, info: ^Proc_Info) -> ^Task {
+    t := new_task(c, .Proc_Body)
+    t.proc_info = info
+    enqueue_task(c, t)
+    return t
+}
+
+@(private)
+enqueue_static_if :: proc(c: ^Checker, pif: Pending_If) -> ^Task {
+    t := new_task(c, .Static_If)
+    t.static_if = pif
+    c.open_producers += 1
+    pif.module.open_producers += 1
+    enqueue_task(c, t)
+    return t
+}
+
+@(private)
+enqueue_bare_import :: proc(c: ^Checker, imp: Pending_Import) -> ^Task {
+    t := new_task(c, .Bare_Import)
+    t.bare_import = imp
+    c.open_producers += 1
+    imp.module.open_producers += 1
+    enqueue_task(c, t)
+    return t
+}
+
+@(private)
+can_wait_for_name :: proc(c: ^Checker) -> bool {
+    if c.final_pass {
+        return false
+    }
+    return c.open_producers > 0 || (c.opts.on_stall != nil && !c.stall_exhausted)
+}
+
+@(private)
+can_wait_for_module_member :: proc(c: ^Checker, mod: ^Module) -> bool {
+    if c.final_pass {
+        return false
+    }
+    return mod.open_producers > 0 || (c.opts.on_stall != nil && !c.stall_exhausted)
+}
+
+@(private)
+yield_wait :: proc(c: ^Checker, w: Wait_Info) {
+    if c.yielded {
+        return
+    }
+    c.yielded = true
+    c.wait = w
+}
+
+@(private)
+yield_entity :: proc(c: ^Checker, e: ^Entity) {
+    yield_wait(c, {kind = .Entity, entity = e})
+}
+
+@(private)
+yield_type_complete :: proc(c: ^Checker, t: ^types.Type) {
+    yield_wait(c, {kind = .Type_Complete, type = t})
+}
+
+@(private)
+yield_name :: proc(c: ^Checker, scope: ^Scope, name: string) {
+    yield_wait(c, {kind = .Name_In_Scope, scope = scope, name = name})
+}
+
+@(private)
+yield_module_member :: proc(c: ^Checker, mod: ^Module, name: string) {
+    yield_wait(c, {kind = .Module_Member, module = mod, name = name})
+}
+
+@(private)
+park_task :: proc(c: ^Checker, t: ^Task, w: Wait_Info) {
+    t.waiting = w
+    switch w.kind {
+    case .None:
+    case .Entity:
+        list := c.entity_waiters[w.entity]
+        append(&list, t)
+        c.entity_waiters[w.entity] = list
+    case .Type_Complete:
+        list := c.type_waiters[w.type]
+        append(&list, t)
+        c.type_waiters[w.type] = list
+    case .Name_In_Scope, .Module_Member:
+        append(&c.name_waiters, t)
+    }
+}
+
+@(private)
+wake_entity_waiters :: proc(c: ^Checker, e: ^Entity) {
+    list, ok := c.entity_waiters[e]
+    if !ok || len(list) == 0 {
+        return
+    }
+    delete_key(&c.entity_waiters, e)
+    for t in list {
+        if !t.done && t.waiting.kind == .Entity && t.waiting.entity == e {
+            enqueue_task(c, t)
+        }
+    }
+}
+
+@(private)
+wake_type_waiters :: proc(c: ^Checker, ty: ^types.Type) {
+    list, ok := c.type_waiters[ty]
+    if !ok || len(list) == 0 {
+        return
+    }
+    delete_key(&c.type_waiters, ty)
+    for t in list {
+        if !t.done && t.waiting.kind == .Type_Complete && t.waiting.type == ty {
+            enqueue_task(c, t)
+        }
+    }
+}
+
+@(private)
+wake_name_waiters :: proc(c: ^Checker) {
+    if len(c.name_waiters) == 0 {
+        return
+    }
+    waiting := c.name_waiters[:]
+    c.name_waiters = make([dynamic]^Task)
+    for t in waiting {
+        if !t.done && (t.waiting.kind == .Name_In_Scope || t.waiting.kind == .Module_Member) {
+            enqueue_task(c, t)
+        }
+    }
+}
+
+@(private)
+finish_producer :: proc(c: ^Checker, mod: ^Module) {
+    c.open_producers -= 1
+    mod.open_producers -= 1
+    wake_name_waiters(c)
+}
+
+@(private)
+run_scheduler :: proc(c: ^Checker) {
+    for {
+        // 1. Run all ready declaration, #if and bare #import tasks first.
+        if len(c.ready_decls) > 0 {
+            t := c.ready_decls[0]
+            ordered_remove(&c.ready_decls, 0)
+            t.in_queue = false
+            if !t.done {
+                run_task(c, t, final_pass = false)
+            }
+            continue
+        }
+
+        // 2. If declaration/producer tasks are stalled before procedures start,
+        // give any stall hook a chance to inject declarations, or break the stall.
+        if has_waiting_decl_task(c) {
+            if try_stall_hook(c) {
+                continue
+            }
+            if break_decl_stall(c) {
+                continue
+            }
+        }
+
+        // 3. Run ready procedure body tasks.
+        if len(c.ready_procs) > 0 {
+            t := c.ready_procs[0]
+            ordered_remove(&c.ready_procs, 0)
+            t.in_queue = false
+            if !t.done {
+                run_task(c, t, final_pass = false)
+            }
+            continue
+        }
+
+        // 4. All ready queues are empty: check if any tasks remain paused.
+        if !has_any_waiting_task(c) {
+            break
+        }
+        if try_stall_hook(c) {
+            continue
+        }
+        if !break_any_stall(c) {
+            break
+        }
+    }
+}
+
+@(private)
+try_stall_hook :: proc(c: ^Checker) -> bool {
+    if c.opts.on_stall == nil || c.stall_exhausted {
+        return false
+    }
+    before  := len(c.tasks)
+    session := Session{checker = c}
+    if c.opts.on_stall(&session, c.opts.user_data) {
+        if len(c.tasks) > before || len(c.ready_decls) > 0 || len(c.ready_procs) > 0 {
+            return true
+        }
+    }
+    c.stall_exhausted = true
+    wake_name_waiters(c)
+    return len(c.ready_decls) > 0 || len(c.ready_procs) > 0
+}
+
+@(private)
+has_waiting_decl_task :: proc(c: ^Checker) -> bool {
+    for t in c.tasks {
+        if !t.done && !t.in_queue && t.kind != .Proc_Body {
+            return true
+        }
+    }
+    return false
+}
+
+@(private)
+has_any_waiting_task :: proc(c: ^Checker) -> bool {
+    for t in c.tasks {
+        if !t.done && !t.in_queue {
+            return true
+        }
+    }
+    return false
+}
+
+// Resolves a stall among top-level tasks (Static_If, Bare_Import, Top_Decl).
+@(private)
+break_decl_stall :: proc(c: ^Checker) -> bool {
+    // Prefer breaking stalled producers (#if, bare #import) only if they aren't waiting on a decl cycle,
+    // or pick the earliest waiting non-proc task and trace any entity cycle.
+    earliest: ^Task
+    earliest_producer: ^Task
+    for t in c.tasks {
+        if t.done || t.in_queue || t.kind == .Proc_Body {
+            continue
+        }
+        if earliest == nil {
+            earliest = t
+        }
+        if earliest_producer == nil && (t.kind == .Static_If || t.kind == .Bare_Import) {
+            earliest_producer = t
+        }
+    }
+    if earliest == nil {
+        return false
+    }
+
+    // Check if earliest (or any decl task) is stuck in an Entity wait cycle.
+    if earliest.waiting.kind == .Entity {
+        if cycle_task := find_entity_cycle(c, earliest); cycle_task != nil {
+            report_entity_cycle(c, cycle_task)
+            return true
+        }
+    }
+
+    // If a producer (#if or bare #import) is stalled on a missing name, force it in final_pass
+    // so open_producers drains and any dependent tasks can proceed or report their own errors.
+    if earliest_producer != nil && (earliest_producer.waiting.kind == .Name_In_Scope || earliest_producer.waiting.kind == .Module_Member) {
+        run_task(c, earliest_producer, final_pass = true)
+        return true
+    }
+
+    // Check if any waiting Top_Decl is in an Entity cycle.
+    for t in c.tasks {
+        if !t.done && !t.in_queue && t.kind == .Top_Decl && t.waiting.kind == .Entity {
+            if cycle_task := find_entity_cycle(c, t); cycle_task != nil {
+                report_entity_cycle(c, cycle_task)
+                return true
+            }
+        }
+    }
+
+    // Otherwise force the earliest stalled task in final_pass (covers Type_Complete cycles and missing names).
+    run_task(c, earliest, final_pass = true)
+    return true
+}
+
+@(private)
+break_any_stall :: proc(c: ^Checker) -> bool {
+    if break_decl_stall(c) {
+        return true
+    }
+    for t in c.tasks {
+        if !t.done && !t.in_queue {
+            run_task(c, t, final_pass = true)
+            return true
+        }
+    }
+    return false
+}
+
+// Follows Entity wait edges starting at start to find the earliest task in a cycle, if any.
+@(private)
+find_entity_cycle :: proc(c: ^Checker, start: ^Task) -> ^Task {
+    chain := make([dynamic]^Task, context.temp_allocator)
+    cur   := start
+    for cur != nil && !cur.done && cur.waiting.kind == .Entity {
+        for prev, idx in chain {
+            if prev == cur {
+                // Return the task with the smallest id in the cycle for deterministic errors.
+                best := cur
+                for node in chain[idx:] {
+                    if node.id < best.id {
+                        best = node
+                    }
+                }
+                return best
+            }
+        }
+        append(&chain, cur)
+        cur = c.entity_tasks[cur.waiting.entity]
+    }
+    return nil
+}
+
+@(private)
+report_entity_cycle :: proc(c: ^Checker, t: ^Task) {
+    e := t.entity
+    diag.error(c.diags, e.file != nil ? e.file : c.file, e.span, "the declaration of '%s' depends on itself", e.name)
+    e.type = types.t_invalid
+    e.state = .Resolved
+    t.done = true
+    t.waiting = {}
+    wake_entity_waiters(c, e)
+}
+
+@(private)
+run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
+    diag_mark := len(c.diags.list)
+    err_mark  := c.diags.error_count
+
+    c.yielded = false
+    c.wait = {}
+    c.final_pass = final_pass
+    c.active_task = t
+    defer {
+        c.final_pass = false
+        c.active_task = nil
+    }
+
+    switch t.kind {
+    case .Top_Decl:
+        resolve_top_entity(c, t.entity)
+    case .Proc_Body:
+        check_proc_body(c, t.proc_info)
+    case .Static_If:
+        run_static_if_task(c, t.static_if)
+    case .Bare_Import:
+        run_bare_import_task(c, t.bare_import)
+    }
+
+    if c.yielded {
+        // Roll back any diagnostics emitted during the aborted attempt.
+        diag.truncate(c.diags, diag_mark, err_mark)
+        c.yielded = false
+        w := c.wait
+        c.wait = {}
+        park_task(c, t, w)
+        return
+    }
+
+    t.done = true
+    t.waiting = {}
+}
+
+@(private)
+run_static_if_task :: proc(c: ^Checker, pif: Pending_If) {
+    saved := c.ctx
+    defer c.ctx = saved
+
+    c.file = pif.file
+    c.file_scope = pif.scope
+    c.scope = pif.scope
+    c.module = pif.module
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+
+    taken, ok := check_static_cond(c, pif.node.cond)
+    if c.yielded {
+        return
+    }
+    if ok {
+        c.out.static_ifs[pif.node] = taken
+        branch := taken ? pif.node.body : pif.node.else_stmt
+        if branch != nil {
+            queue         := make([dynamic]Pending_File, context.temp_allocator)
+            in_file_scope := pif.is_file_private
+            if b, is_block := branch.derived.(^ast.Block); is_block {
+                process_file_stmts(c, b.stmts, pif.module, pif.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, queue = &queue)
+            } else {
+                process_file_stmts(c, {branch}, pif.module, pif.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, queue = &queue)
+            }
+            drain_loaded_files(c, pif.module, &queue)
+        }
+    }
+    finish_producer(c, pif.module)
+}
+
+@(private)
+run_bare_import_task :: proc(c: ^Checker, imp: Pending_Import) {
+    saved := c.ctx
+    defer c.ctx = saved
+
+    c.file = imp.file
+    c.file_scope = imp.scope
+    c.scope = imp.scope
+    c.module = imp.module
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+
+    target := resolve_import(c, imp.directive)
+    if c.yielded {
+        return
+    }
+    if target != nil {
+        if imp.is_file_private {
+            append(&imp.scope.imports, target)
+        } else {
+            append(&imp.module.export_scope.imports, target)
+        }
+    }
+    finish_producer(c, imp.module)
+}

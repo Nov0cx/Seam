@@ -378,3 +378,67 @@ main :: () { a: A.Buf; b: B.Buf; a = b; }
     expect_project_error(t, root, "err_type_arg.sm", "not supported yet")
     expect_project_error(t, root, "err_param_in_loaded.sm", "only allowed in the module's entry file")
 }
+
+@(test)
+cross_module_out_of_order_wait_resume :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "wait_resume", {
+        // Parameterized bare import whose arg comes from a later #if, plus #if consuming imported const.
+        {
+            "modules/Cfg/cfg.sm",
+            `
+#module_parameters(N := 2);
+#if N > 10 {
+    LIMIT :: N * 2;
+} else {
+    LIMIT :: N;
+}
+`,
+        },
+        {
+            "modules/Gen/gen.sm",
+            `
+#if ENABLED {
+    GEN_VAL :: 99;
+}
+ENABLED :: true;
+`,
+        },
+        {
+            "main.sm",
+            `
+#import "Cfg"(N = BASE * 2);
+G :: #import "Gen";
+
+#if LIMIT > 10 {
+    TAG :: G.GEN_VAL + 1;
+} else {
+    TAG :: 0;
+}
+
+#if USE_BIG {
+    BASE :: 8;
+} else {
+    BASE :: 1;
+}
+USE_BIG :: true;
+
+main :: () {
+    a: [TAG] u8;
+    _ = a.count;
+    local_import();
+}
+
+local_import :: () {
+    #import "Gen";
+    x: s64 = GEN_VAL;
+    _ = x;
+}
+`,
+        },
+    })
+    defer os.remove_all(root)
+
+    expect_project_ok(t, root, "main.sm")
+}

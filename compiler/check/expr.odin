@@ -12,7 +12,13 @@ import "seam:compiler/types"
 // It does not convert the result: call convert for that.
 @(private)
 check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand {
+    if c.yielded {
+        return invalid()
+    }
     op := check_expr_inner(c, n, expected)
+    if c.yielded {
+        return invalid()
+    }
     if op.mode == .Invalid || op.type == nil {
         op.type = types.t_invalid
     }
@@ -229,6 +235,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         return check_ifx(c, v, expected)
     case ^ast.Proc_Lit:
         info := check_proc_lit(c, v)
+        if c.yielded || info == nil {
+            return invalid()
+        }
         return {mode = .Value, type = info.type}
     case ^ast.Proc_Type:
         return {mode = .Type, type = check_proc_type(c, v)}
@@ -279,6 +288,10 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
     }
     e := res.entity
     if e == nil {
+        if can_wait_for_name(c) {
+            yield_name(c, c.scope, v.name)
+            return invalid()
+        }
         error(c, v.span, "undeclared name '%s'", v.name)
         return invalid()
     }
@@ -288,9 +301,30 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
 
 @(private)
 entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand {
-    // A struct can name itself in its fields, as in "next: *Node".
-    if !(e.state == .Resolving && e.kind == .Type && e.type != nil) {
-        resolve_entity(c, e)
+    if e.owner != nil {
+        // Local entity inside the current procedure body.
+        if !(e.state == .Resolving && e.kind == .Type && e.type != nil) {
+            resolve_local_entity(c, e)
+            if c.yielded {
+                return invalid()
+            }
+        }
+    } else if e.state != .Resolved {
+        // A top-level struct stub can be named before its fields complete (for pointers such as *Node).
+        if e.kind == .Type && e.type != nil {
+            return {mode = .Type, type = e.type}
+        }
+        if e == c.active_entity {
+            error(c, e.span, "the declaration of '%s' depends on itself", e.name)
+            e.type = types.t_invalid
+            e.state = .Resolved
+            return invalid()
+        }
+        if !c.final_pass {
+            yield_entity(c, e)
+            return invalid()
+        }
+        return invalid()
     }
     switch e.kind {
     case .Const:
@@ -1075,6 +1109,10 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     if x.mode == .Module {
         e, ok := x.mod.export_scope.entities[field.name]
         if !ok {
+            if can_wait_for_module_member(c, x.mod) {
+                yield_module_member(c, x.mod, field.name)
+                return invalid()
+            }
             error(c, field.span, "module '%s' has no exported member '%s'", x.mod.name, field.name)
             return invalid()
         }
@@ -1102,6 +1140,13 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     }
     #partial switch t.kind {
     case .Struct:
+        if !t.complete {
+            if !c.final_pass {
+                yield_type_complete(c, t)
+                return invalid()
+            }
+            return invalid()
+        }
         if path, ft, found := lookup_struct_field(t, field.name); found {
             c.out.selector_paths[v] = path
             for step in path {
@@ -1275,6 +1320,13 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
     if t.kind != .Struct {
         error(c, v.span, "a literal .{...} needs a struct type, found %s", type_name(t))
         check_elems(c, v.elems)
+        return invalid()
+    }
+    if !t.complete {
+        if !c.final_pass {
+            yield_type_complete(c, t)
+            return invalid()
+        }
         return invalid()
     }
     named := len(v.elems) > 0
@@ -1562,14 +1614,28 @@ check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
         return invalid()
     }
     if !elem.complete {
+        if !is_active_type(c, elem) && !c.final_pass {
+            yield_type_complete(c, elem)
+            return invalid()
+        }
         error(c, v.elem.span, "the struct %s contains itself", type_name(elem))
         return invalid()
     }
     return {mode = .Type, type = types.array_of(&c.out.table, elem, int(count))}
 }
 
-// A struct declaration. e is the declared name; its type is set before the
-// fields are checked, so a field can point to the struct.
+@(private)
+is_active_type :: proc(c: ^Checker, t: ^types.Type) -> bool {
+    for active in c.active_types {
+        if active == t {
+            return true
+        }
+    }
+    return false
+}
+
+// A struct declaration. e is the declared name; its type stub is set before the
+// fields are checked, so a field can point to the struct and waiters can resolve *S.
 @(private)
 check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^types.Type {
     if v.is_union {
@@ -1588,17 +1654,44 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         not_supported(c, v, "a struct without a body")
         return types.t_invalid
     }
-    t := types.new_struct(&c.out.table, e != nil ? e.name : "")
-    if e != nil {
-        e.kind = .Type
-        e.type = t
+    t: ^types.Type
+    if e != nil && e.type != nil {
+        t = e.type
+    } else {
+        t = types.new_struct(&c.out.table, e != nil ? e.name : "")
+        if e != nil {
+            e.kind = .Type
+            e.type = t
+            wake_entity_waiters(c, e)
+        }
     }
+
+    append(&c.active_types, t)
+    defer pop(&c.active_types)
 
     fields     := make([dynamic]types.Field)
     used_names := make(map[string]bool, context.temp_allocator)
     check_struct_members(c, v.members, &fields, &used_names)
+    if c.yielded {
+        return types.t_invalid
+    }
     types.set_fields(t, fields[:])
+    wake_type_waiters(c, t)
     return t
+}
+
+@(private)
+incomplete_using_target :: proc(t: ^types.Type) -> ^types.Type {
+    if t == nil {
+        return nil
+    }
+    if t.kind == .Struct && !t.complete {
+        return t
+    }
+    if t.kind == .Pointer && t.elem != nil && t.elem.kind == .Struct && !t.elem.complete {
+        return t.elem
+    }
+    return nil
 }
 
 @(private)
@@ -1681,11 +1774,22 @@ collect_using_names :: proc(c: ^Checker, s: ^types.Type, used_names: ^map[string
 @(private)
 check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type {
     ft := check_type(c, type_node)
+    if c.yielded {
+        return types.t_invalid
+    }
     if ft.kind == .Struct && !ft.complete {
+        if !is_active_type(c, ft) && !c.final_pass {
+            yield_type_complete(c, ft)
+            return types.t_invalid
+        }
         error(c, type_node.span, "the struct %s contains itself", type_name(ft))
         return types.t_invalid
     }
     if ft.kind == .Pointer && ft.elem != nil && ft.elem.kind == .Struct && !ft.elem.complete {
+        if !is_active_type(c, ft.elem) && !c.final_pass {
+            yield_type_complete(c, ft.elem)
+            return types.t_invalid
+        }
         error(c, type_node.span, "cannot 'using' incomplete struct %s", type_name(ft.elem))
         return types.t_invalid
     }
@@ -1714,6 +1818,9 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
             return
         }
         ft := check_using_field_type(c, s.type)
+        if c.yielded {
+            return
+        }
         for name_node in s.names {
             name, ok := name_node.derived.(^ast.Ident)
             if !ok {
@@ -1732,6 +1839,9 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
         }
     case ^ast.Expr_Stmt:
         ft := check_using_field_type(c, s.expr)
+        if c.yielded {
+            return
+        }
         if sub, _, sub_ok := unwrap_using_struct(ft); sub_ok {
             collect_using_names(c, sub, used_names, s.expr.span)
         }
@@ -1744,6 +1854,9 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
 @(private)
 check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, used_names: ^map[string]bool) {
     for m in members {
+        if c.yielded {
+            return
+        }
         if s, is_if := m.derived.(^ast.If); is_if && s.is_static {
             if _, is_switch := s.cond.derived.(^ast.Switch); is_switch {
                 not_supported(c, s, "a static switch")
@@ -1780,7 +1893,14 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
             continue
         }
         ft := check_type(c, d.type)
+        if c.yielded {
+            return
+        }
         if ft.kind == .Struct && !ft.complete {
+            if !is_active_type(c, ft) && !c.final_pass {
+                yield_type_complete(c, ft)
+                return
+            }
             error(c, d.type.span, "the struct %s contains itself", type_name(ft))
             ft = types.t_invalid
         }
@@ -1813,6 +1933,9 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
     backing := types.t_s64
     if v.backing != nil {
         backing = check_type(c, v.backing)
+        if c.yielded {
+            return types.t_invalid
+        }
         if backing.kind != .Int {
             if backing.kind != .Invalid {
                 error(c, v.backing.span, "the backing type of an enum must be an integer type, found %s", type_name(backing))
@@ -1843,6 +1966,9 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
         }
         if value_node != nil {
             x := check_expr(c, value_node, backing)
+            if c.yielded {
+                return types.t_invalid
+            }
             if x.mode == .Invalid {
                 continue
             }

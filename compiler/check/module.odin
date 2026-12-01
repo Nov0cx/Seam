@@ -13,11 +13,12 @@ import "seam:compiler/types"
 MAX_IMPORT_DEPTH :: 64
 
 Module :: struct {
-    name:         string, // module name or "" for the root program module
-    entry_path:   string, // canonical path of the entry file
-    is_root:      bool,
-    export_scope: ^Scope, // exported declarations, module parameters and module-level bare imports
-    loaded_files: map[string]bool,
+    name:           string, // module name or "" for the root program module
+    entry_path:     string, // canonical path of the entry file
+    is_root:        bool,
+    export_scope:   ^Scope, // exported declarations, module parameters and module-level bare imports
+    loaded_files:   map[string]bool,
+    open_producers: int, // unresolved top-level #if and bare #import tasks in this module
 }
 
 @(private)
@@ -208,8 +209,8 @@ new_module :: proc(c: ^Checker, name, entry_path: string, is_root: bool) -> ^Mod
     return m
 }
 
-// Loads all files of mod (entry file + transitive #loads), collects top-level declarations,
-// and resolves bare #imports in mod.
+// Loads all files of mod (entry file + transitive #loads) and schedules top-level
+// declarations, #if directives and bare #imports onto the checker scheduler.
 @(private)
 load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, entry_root: ^ast.File, schema: Module_Schema, param_values: []Value) {
     saved := c.ctx
@@ -234,98 +235,41 @@ load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, 
     mod.loaded_files[entry_canon] = true
     append(&queue, Pending_File{file = entry_file, root = entry_root, is_entry = true})
 
-    bare_imports := make([dynamic]Pending_Import, context.temp_allocator)
-    pending_ifs  := make([dynamic]Pending_If, context.temp_allocator)
+    drain_loaded_files(c, mod, &queue)
+}
 
-    for len(queue) > 0 || len(bare_imports) > 0 || len(pending_ifs) > 0 {
-        // Parse and scan every loaded file, collecting declarations, #load, bare #import and #if.
-        for len(queue) > 0 {
-            item := queue[0]
-            ordered_remove(&queue, 0)
+@(private)
+drain_loaded_files :: proc(c: ^Checker, mod: ^Module, queue: ^[dynamic]Pending_File) {
+    for len(queue) > 0 {
+        item := queue[0]
+        ordered_remove(queue, 0)
 
-            root := item.root
-            if root == nil {
-                root = parser.parse_file(item.file, c.diags, c.parse_allocator)
-            }
-
-            fscope := new_scope(c.universe)
-            fscope.module = mod
-
-            c.file = item.file
-            c.file_scope = fscope
-            c.scope = fscope
-            c.module = mod
-            c.proc_info = nil
-            c.loop_depth = 0
-            c.defer_depth = 0
-
-            in_file_scope := false
-            process_file_stmts(c, root.stmts, mod, fscope, item.is_entry, false, &in_file_scope, &queue, &bare_imports, &pending_ifs)
+        root := item.root
+        if root == nil {
+            root = parser.parse_file(item.file, c.diags, c.parse_allocator)
         }
 
-        // Attach parameterless bare #imports before evaluating #if conditions.
-        attached_any := false
-        for i := 0; i < len(bare_imports); {
-            if len(bare_imports[i].directive.args) == 0 {
-                imp := bare_imports[i]
-                ordered_remove(&bare_imports, i)
-                attach_bare_import(c, imp)
-                attached_any = true
-            } else {
-                i += 1
-            }
-        }
-        if attached_any && len(queue) > 0 {
-            continue
+        fscope := new_scope(c.universe)
+        fscope.module = mod
+        if mod.is_root && item.is_entry && c.root_file_scope == nil {
+            c.root_file_scope = fscope
         }
 
-        // Evaluate top-level #if statements whose referenced names are already in scope.
-        if len(pending_ifs) > 0 {
-            progress := false
-            for i := 0; i < len(pending_ifs); {
-                if cond_names_ready(pending_ifs[i].scope, pending_ifs[i].node.cond) {
-                    pif := pending_ifs[i]
-                    ordered_remove(&pending_ifs, i)
-                    eval_top_level_if(c, pif, &queue, &bare_imports, &pending_ifs)
-                    progress = true
-                } else {
-                    i += 1
-                }
-            }
-            if progress {
-                continue
-            }
-            // No #if made progress: attach any remaining parameterized #imports in case they provide names.
-            if len(bare_imports) > 0 {
-                rem := make([]Pending_Import, len(bare_imports), context.temp_allocator)
-                copy(rem, bare_imports[:])
-                clear(&bare_imports)
-                for imp in rem {
-                    attach_bare_import(c, imp)
-                }
-                continue
-            }
-            // Force-evaluate the first remaining #if to report its missing name error.
-            pif := pending_ifs[0]
-            ordered_remove(&pending_ifs, 0)
-            eval_top_level_if(c, pif, &queue, &bare_imports, &pending_ifs)
-            continue
-        }
+        c.file = item.file
+        c.file_scope = fscope
+        c.scope = fscope
+        c.module = mod
+        c.proc_info = nil
+        c.loop_depth = 0
+        c.defer_depth = 0
 
-        // Attach remaining parameterized bare #imports.
-        if len(bare_imports) > 0 {
-            rem := make([]Pending_Import, len(bare_imports), context.temp_allocator)
-            copy(rem, bare_imports[:])
-            clear(&bare_imports)
-            for imp in rem {
-                attach_bare_import(c, imp)
-            }
-        }
+        in_file_scope := false
+        process_file_stmts(c, root.stmts, mod, fscope, item.is_entry, false, &in_file_scope, queue)
     }
 }
 
 @(private)
-process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope: ^Scope, is_entry: bool, in_static_if: bool, in_file_scope: ^bool, queue: ^[dynamic]Pending_File, bare_imports: ^[dynamic]Pending_Import, pending_ifs: ^[dynamic]Pending_If) {
+process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope: ^Scope, is_entry: bool, in_static_if: bool, in_file_scope: ^bool, queue: ^[dynamic]Pending_File) {
     for stmt in stmts {
         #partial switch s in stmt.derived {
         case ^ast.Decl:
@@ -335,7 +279,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 if _, is_switch := s.cond.derived.(^ast.Switch); is_switch {
                     not_supported(c, s, "a static switch")
                 } else {
-                    append(pending_ifs, Pending_If{
+                    enqueue_static_if(c, Pending_If{
                         node            = s,
                         file            = c.file,
                         scope           = fscope,
@@ -365,7 +309,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
             }
         case ^ast.Expr_Stmt:
             if d, is_dir := s.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
-                append(bare_imports, Pending_Import{
+                enqueue_bare_import(c, Pending_Import{
                     directive       = d,
                     file            = c.file,
                     scope           = fscope,
@@ -379,95 +323,6 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
         case:
             not_supported_at_file_scope(c, stmt)
         }
-    }
-}
-
-@(private)
-eval_top_level_if :: proc(c: ^Checker, pif: Pending_If, queue: ^[dynamic]Pending_File, bare_imports: ^[dynamic]Pending_Import, pending_ifs: ^[dynamic]Pending_If) {
-    saved := c.ctx
-    defer c.ctx = saved
-
-    c.file = pif.file
-    c.file_scope = pif.scope
-    c.scope = pif.scope
-    c.module = pif.module
-    c.proc_info = nil
-    c.loop_depth = 0
-    c.defer_depth = 0
-
-    taken, ok := check_static_cond(c, pif.node.cond)
-    if !ok {
-        return
-    }
-    c.out.static_ifs[pif.node] = taken
-    branch := taken ? pif.node.body : pif.node.else_stmt
-    if branch == nil {
-        return
-    }
-    in_file_scope := pif.is_file_private
-    if b, is_block := branch.derived.(^ast.Block); is_block {
-        process_file_stmts(c, b.stmts, pif.module, pif.scope, false, true, &in_file_scope, queue, bare_imports, pending_ifs)
-    } else {
-        process_file_stmts(c, {branch}, pif.module, pif.scope, false, true, &in_file_scope, queue, bare_imports, pending_ifs)
-    }
-}
-
-// True when every root identifier referenced by a #if condition is already visible in scope.
-@(private)
-cond_names_ready :: proc(scope: ^Scope, n: ^ast.Node) -> bool {
-    if n == nil {
-        return true
-    }
-    #partial switch v in n.derived {
-    case ^ast.Ident:
-        res := lookup(scope, v.name)
-        return res.entity != nil || res.ambiguous
-    case ^ast.Selector:
-        return cond_names_ready(scope, v.expr)
-    case ^ast.Paren:
-        return cond_names_ready(scope, v.expr)
-    case ^ast.Unary:
-        return cond_names_ready(scope, v.expr)
-    case ^ast.Binary:
-        return cond_names_ready(scope, v.left) && cond_names_ready(scope, v.right)
-    case ^ast.Cast:
-        return cond_names_ready(scope, v.type) && cond_names_ready(scope, v.expr)
-    case ^ast.Ifx:
-        return cond_names_ready(scope, v.cond)
-    case ^ast.Call:
-        if !cond_names_ready(scope, v.expr) {
-            return false
-        }
-        for arg in v.args {
-            if !cond_names_ready(scope, arg) {
-                return false
-            }
-        }
-    }
-    return true
-}
-
-@(private)
-attach_bare_import :: proc(c: ^Checker, imp: Pending_Import) {
-    saved := c.ctx
-    defer c.ctx = saved
-
-    c.file = imp.file
-    c.file_scope = imp.scope
-    c.scope = imp.scope
-    c.module = imp.module
-    c.proc_info = nil
-    c.loop_depth = 0
-    c.defer_depth = 0
-
-    target := resolve_import(c, imp.directive)
-    if target == nil {
-        return
-    }
-    if imp.is_file_private {
-        append(&imp.scope.imports, target)
-    } else {
-        append(&imp.module.export_scope.imports, target)
     }
 }
 
@@ -503,6 +358,7 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
             }
         }
         append(&c.all_top_decls, e)
+        enqueue_top_decl(c, e)
     }
 }
 
@@ -728,13 +584,17 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
 
     // Evaluate and match import arguments in the caller's scope.
     param_values, args_ok := check_import_args(c, d, mod_name, schema)
-    if !args_ok {
+    if c.yielded || !args_ok {
         return nil
     }
 
     // Deduplicate identical module instances unless #distinct is specified.
     key := instance_key(canon, schema.params, param_values)
-    if !d.flag {
+    if d.flag {
+        if cached, exists := c.distinct_imports[d]; exists {
+            return cached
+        }
+    } else {
         if cached, exists := c.module_cache[key]; exists {
             return cached
         }
@@ -746,7 +606,9 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     }
 
     mod := new_module(c, mod_name, canon, is_root = false)
-    if !d.flag {
+    if d.flag {
+        c.distinct_imports[d] = mod
+    } else {
         c.module_cache[key] = mod
     }
 
@@ -798,6 +660,9 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
                 continue
             }
             val, vok := check_module_arg_value(c, fv.value, schema.params[idx])
+            if c.yielded {
+                return nil, false
+            }
             assigned[idx] = true
             if vok {
                 values[idx] = val
@@ -830,6 +695,9 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
             continue
         }
         val, vok := check_module_arg_value(c, arg, schema.params[pos_idx])
+        if c.yielded {
+            return nil, false
+        }
         assigned[pos_idx] = true
         if vok {
             values[pos_idx] = val
@@ -856,6 +724,9 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
 @(private)
 check_module_arg_value :: proc(c: ^Checker, node: ^ast.Node, param: Module_Param) -> (Value, bool) {
     op := check_expr(c, node, param.type)
+    if c.yielded {
+        return nil, false
+    }
     switch op.mode {
     case .Invalid:
         return nil, false

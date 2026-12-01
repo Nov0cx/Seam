@@ -9,12 +9,18 @@ import "seam:compiler/types"
 @(private)
 check_stmt_list :: proc(c: ^Checker, stmts: []^ast.Node) {
     for s in stmts {
+        if c.yielded {
+            return
+        }
         check_stmt(c, s)
     }
 }
 
 @(private)
 check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
+    if c.yielded {
+        return
+    }
     #partial switch v in n.derived {
     case ^ast.Block:
         open_scope(c)
@@ -116,7 +122,10 @@ check_local_decl :: proc(c: ^Checker, d: ^ast.Decl) {
     if d.is_constant {
         for e in declare_decl(c, d) {
             if e != nil {
-                resolve_entity(c, e)
+                resolve_local_entity(c, e)
+                if c.yielded {
+                    return
+                }
             }
         }
         return
@@ -125,7 +134,10 @@ check_local_decl :: proc(c: ^Checker, d: ^ast.Decl) {
     list := declare_decl(c, d, add = false)
     for e in list {
         if e != nil {
-            resolve_entity(c, e)
+            resolve_local_entity(c, e)
+            if c.yielded {
+                return
+            }
         }
     }
     for e in list {

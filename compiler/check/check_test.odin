@@ -210,3 +210,124 @@ not_supported_constructs :: proc(t: ^testing.T) {
     expect_error_lines(t, "f :: () {\n using x: s32;\n}", 2)
     expect_error_lines(t, "U :: union { a: s32; }", 1)
 }
+
+@(test)
+out_of_order_wait_and_resume :: proc(t: ^testing.T) {
+    // Chained #if declarations resolving out of order.
+    expect_ok(t, `
+#if USE_FAST {
+    SIZE :: 64;
+} else {
+    SIZE :: 16;
+}
+arr: [SIZE] u8;
+#if MODE == 1 {
+    USE_FAST :: true;
+} else {
+    USE_FAST :: false;
+}
+MODE :: 1;
+main :: () {
+    n: s64 = arr.count;
+    _ = n;
+}
+`)
+
+    // Mutually recursive struct pointers, type aliases, and out-of-order using structs.
+    expect_ok(t, `
+P :: *B;
+A :: struct { next: P; }
+B :: struct { prev: *A; }
+Alias :: S;
+S :: struct { self_ptr: *Alias; }
+Outer :: struct { using inner: Inner; using p: *Extra; }
+Inner :: struct { x: s32; }
+Extra :: struct { y: s32; }
+use_outer :: (o: Outer) -> s32 { return o.x + o.y; }
+`)
+
+    // Value containment cycles and three-way constant cycle.
+    expect_error_lines(t, "A :: struct {\n b: B;\n}\nB :: struct {\n a: A;\n}", 2)
+    expect_error_lines(t, "Alias :: S;\nS :: struct {\n a: Alias;\n}", 3)
+    expect_error_lines(t, "A :: struct {\n using b: *B;\n}\nB :: struct {\n using a: *A;\n}", 2)
+    expect_error_lines(t, "A :: B;\nB :: C;\nC :: B;", 2)
+
+    // Declarations and procedure bodies pausing on unresolved names and resuming after dynamic injection.
+    {
+        defer free_all(context.temp_allocator)
+        Inject_State :: struct {
+            step: int,
+        }
+        state := Inject_State{}
+        on_stall :: proc(s: ^Session, user_data: rawptr) -> bool {
+            st := (^Inject_State)(user_data)
+            switch st.step {
+            case 0:
+                st.step = 1
+                return inject_source(s, "gen1.sm", "GEN_SIZE :: 12;\nGEN_VAL :: 40;\n")
+            case 1:
+                st.step = 2
+                return inject_source(s, "gen2.sm", "gen_helper :: () -> s64 { return 2; }\n")
+            }
+            return false
+        }
+
+        src  := `
+buf: [GEN_SIZE] u8;
+S :: struct { items: [GEN_SIZE] s32; }
+main :: () {
+    s: S;
+    x: s64 = GEN_VAL + gen_helper() + s.items.count + buf.count;
+    _ = x;
+}
+`
+        file := source.make_file("test.sm", src, context.temp_allocator)
+        diags: diag.Diagnostics
+        diag.init(&diags, context.temp_allocator)
+        root := parser.parse_file(file, &diags, context.temp_allocator)
+        testing.expect_value(t, diags.error_count, 0)
+        checked := check_file(file, root, &diags, context.temp_allocator, Options{
+            source_allocator = context.temp_allocator,
+            parse_allocator  = context.temp_allocator,
+            on_stall         = on_stall,
+            user_data        = &state,
+        })
+        if diags.error_count > 0 {
+            testing.fail_now(t, diag.to_string(&diags, context.temp_allocator))
+        }
+        testing.expect_value(t, state.step, 2)
+        // Resumed procedure body must appear only once in checked.procs.
+        testing.expect_value(t, len(checked.procs), 2)
+    }
+
+    // Diagnostic rollback on yield: an error before a paused name is reported only once.
+    {
+        defer free_all(context.temp_allocator)
+        injected := false
+        on_stall :: proc(s: ^Session, user_data: rawptr) -> bool {
+            done := (^bool)(user_data)
+            if done^ {
+                return false
+            }
+            done^ = true
+            return inject_source(s, "gen.sm", "LATE_CONST :: 7;\n")
+        }
+
+        src  := "main :: () {\n bad: s32 = \"oops\";\n ok: s64 = LATE_CONST;\n _ = bad;\n _ = ok;\n}\n"
+        file := source.make_file("test.sm", src, context.temp_allocator)
+        diags: diag.Diagnostics
+        diag.init(&diags, context.temp_allocator)
+        root := parser.parse_file(file, &diags, context.temp_allocator)
+        check_file(file, root, &diags, context.temp_allocator, Options{
+            source_allocator = context.temp_allocator,
+            parse_allocator  = context.temp_allocator,
+            on_stall         = on_stall,
+            user_data        = &injected,
+        })
+        testing.expect(t, injected)
+        testing.expect_value(t, len(diags.list), 1)
+        if len(diags.list) == 1 {
+            testing.expect_value(t, source.line_col(diags.list[0].file, diags.list[0].span.lo).line, 2)
+        }
+    }
+}
