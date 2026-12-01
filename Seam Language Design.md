@@ -116,10 +116,12 @@ main :: () {
 | --- | --- |
 | `#import "X"` | Import module X into this scope |
 | `X :: #import "X"` | Import into a named namespace |
-| `#import "X"(P = v)` | Module parameters, as in Jai |
+| `#import "X"(P = v)` | Pass module parameters, as in Jai |
+| `#module_parameters(P := v)` | Declare module parameters in a module entry file |
 | `#load "file.sm"` | Pull another file into the current module |
 | `#run expr` | Execute at compile time |
 | `#scope_file` | Following declarations are file-private |
+| `#scope_export` | Following declarations are exported (default) |
 
 **Operator precedence.** The levels follow Odin. Binary operators are left-associative.
 

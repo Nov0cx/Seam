@@ -105,6 +105,7 @@ types_and_directives :: proc(t: ^testing.T) {
     expect_tree(t, "#interface Gfx(P: Platform);", "(#interface Gfx ((P Platform)))")
     expect_tree(t, "#implements Gfx, \"trace\"(inner: Gfx);", "(#implements Gfx \"trace\" ((inner Gfx)))")
     expect_tree(t, "G :: #import \"Gfx\"(impl = #dynamic .[\"a\"]);", "(:: (G) _ (#import \"Gfx\" ((= impl (#dynamic (.[] _ \"a\"))))))")
+    expect_tree(t, "#module_parameters(N: s64 = 4, FLAG := true);", "(#module_parameters ((N s64 = 4) (FLAG _ = true)))")
     expect_tree(t, "#insert(break = break) body;", "(#insert body ((= break break)))")
     expect_tree(t, "x := #code f(#unquote(..a));", "(:= (x) _ (#code (call f (#unquote ((.. a))))))")
     expect_tree(t, "T :: #run -> u32 { return 1; }", "(:: (T) _ (#run -> u32 (block\n    (return 1))))")

@@ -40,6 +40,19 @@ parse_directive_stmt :: proc(p: ^Parser) -> (^ast.Node, bool) {
         d.operand, d.args = operand, args
         return d, true
 
+    case "module_parameters":
+        next(p)
+        params: []^ast.Field
+        if at(p, .Open_Paren) {
+            params = parse_fields(p)
+        } else {
+            expect(p, .Open_Paren, "after '#module_parameters'")
+        }
+        end_stmt(p)
+        d := new_directive(p, name, lo)
+        d.params = params
+        return d, true
+
     case "interface":
         // #interface "X" is an expression; #interface Name(params); declares one.
         if peek(p, 1) == .String {
