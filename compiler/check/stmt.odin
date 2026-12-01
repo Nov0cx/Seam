@@ -257,8 +257,10 @@ check_op_assign :: proc(c: ^Checker, a: ^ast.Assign) {
     #partial switch a.op {
     case .Plus_Eq, .Minus_Eq, .Star_Eq, .Slash_Eq:
         ok = types.is_numeric(t)
-    case .Percent_Eq, .Amp_Eq, .Pipe_Eq, .Caret_Eq:
+    case .Percent_Eq:
         ok = types.is_integer(t)
+    case .Amp_Eq, .Pipe_Eq, .Caret_Eq:
+        ok = types.is_integer(t) || types.is_enum_flags(t)
     }
     if !ok {
         error(c, a.span, "the operator '%s' is not defined for %s", lexer.token_kind_string[a.op], type_name(t))
@@ -384,8 +386,12 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
         }
     }
 
-    if sw.is_complete && subj_ok && subj.type.kind != .Enum {
-        error(c, sw.subject.span, "'#complete' requires an enum type, found %s", type_name(subj.type))
+    if sw.is_complete && subj_ok {
+        if subj.type.kind != .Enum {
+            error(c, sw.subject.span, "'#complete' requires an enum type, found %s", type_name(subj.type))
+        } else if subj.type.is_flags {
+            error(c, sw.subject.span, "'#complete' cannot be used with enum_flags %s", type_name(subj.type))
+        }
     }
 
     seen_int   := make(map[i128]bool, context.temp_allocator)
@@ -448,7 +454,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
         }
     }
 
-    if subj_ok && subj.type.kind == .Enum && (sw.is_complete || (is_expr && !has_default)) {
+    if subj_ok && subj.type.kind == .Enum && !subj.type.is_flags && (sw.is_complete || (is_expr && !has_default)) {
         if !all_const {
             if is_expr && !sw.is_complete {
                 error(c, sw.span, "'ifx' switch needs a default 'case;'")

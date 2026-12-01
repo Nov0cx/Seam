@@ -795,8 +795,13 @@ exec_print :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
     case .Enum:
         backing := t.elem
         v       := eval_scalar(interp, frame, instr.args[0], t)
-        ival    := backing.signed ? i128(to_signed(v, backing.size)) : i128(v & mask_for_size(backing.size))
-        found   := false
+        if t.is_flags {
+            uval := v & mask_for_size(backing.size)
+            print_enum_flags(interp.out, uval, t.members)
+            break
+        }
+        ival  := backing.signed ? i128(to_signed(v, backing.size)) : i128(v & mask_for_size(backing.size))
+        found := false
         for member in t.members {
             if member.value == ival {
                 io.write_string(interp.out, member.name)
@@ -818,6 +823,54 @@ exec_print :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
         unreachable()
     }
     return true
+}
+
+@(private = "file")
+print_enum_flags :: proc(w: io.Writer, value: u64, members: []types.Enum_Member) {
+    if value == 0 {
+        for m in members {
+            if m.value == 0 {
+                io.write_string(w, m.name)
+                return
+            }
+        }
+        io.write_byte(w, '0')
+        return
+    }
+    rem     := value
+    printed := false
+    // Pass 1: single-bit flags in declaration order.
+    for m in members {
+        mv := u64(m.value)
+        if mv != 0 && (mv & (mv - 1)) == 0 && (rem & mv) == mv {
+            if printed {
+                io.write_string(w, " | ")
+            }
+            io.write_string(w, m.name)
+            rem &= ~mv
+            printed = true
+        }
+    }
+    // Pass 2: multi-bit masks if any bits remain.
+    if rem != 0 {
+        for m in members {
+            mv := u64(m.value)
+            if mv != 0 && (mv & (mv - 1)) != 0 && (rem & mv) == mv {
+                if printed {
+                    io.write_string(w, " | ")
+                }
+                io.write_string(w, m.name)
+                rem &= ~mv
+                printed = true
+            }
+        }
+    }
+    if rem != 0 {
+        if printed {
+            io.write_string(w, " | ")
+        }
+        fmt.wprintf(w, "%d", rem)
+    }
 }
 
 @(private = "file")
@@ -967,7 +1020,7 @@ address_pointee :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> ^types
 
 @(private = "file")
 field_offset :: proc(base: ^types.Type, index: int) -> int {
-    if base.kind == .Struct {
+    if base.kind == .Struct || base.kind == .Union {
         return base.fields[index].offset
     }
     // String and Slice: data at 0, count at 8.
@@ -992,7 +1045,7 @@ int_base :: proc(t: ^types.Type) -> ^types.Type {
 @(private = "file")
 is_aggregate :: proc(t: ^types.Type) -> bool {
     #partial switch t.kind {
-    case .Struct, .Array, .String, .Slice:
+    case .Struct, .Union, .Array, .String, .Slice:
         return true
     }
     return false

@@ -29,6 +29,20 @@ struct_layout :: proc(t: ^testing.T) {
     testing.expect_value(t, p.fields[1].offset, 4)
     testing.expect_value(t, p.size, 12)
     testing.expect_value(t, p.align, 4)
+
+    // Union layout: all fields at offset 0, size rounded up to max alignment.
+    u_empty := new_union(&table, "Empty_Union")
+    set_union_fields(u_empty, {})
+    testing.expect_value(t, u_empty.size, 0)
+    testing.expect_value(t, u_empty.align, 1)
+
+    u        := new_union(&table, "U")
+    u_fields := []Field{{name = "a", type = t_u64}, {name = "b", type = array_of(&table, t_u8, 9)}}
+    set_union_fields(u, u_fields)
+    testing.expect_value(t, u.fields[0].offset, 0)
+    testing.expect_value(t, u.fields[1].offset, 0)
+    testing.expect_value(t, u.align, 8)
+    testing.expect_value(t, u.size, 16)
 }
 
 @(test)

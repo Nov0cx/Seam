@@ -66,6 +66,45 @@ void __seam_print_enum_u64(uint64_t value, const Seam_Enum_Member *members, int6
     __seam_print_u64(value);
 }
 
+void __seam_print_enum_flags_u64(uint64_t value, const Seam_Enum_Member *members, int64_t count) {
+    if (value == 0) {
+        for (int64_t i = 0; i < count; i++) {
+            if (members[i].value == 0) {
+                __seam_print_str(members[i].name, members[i].name_len);
+                return;
+            }
+        }
+        putchar('0');
+        return;
+    }
+    uint64_t rem = value;
+    int printed = 0;
+    for (int64_t i = 0; i < count; i++) {
+        uint64_t mv = members[i].value;
+        if (mv != 0 && (mv & (mv - 1)) == 0 && (rem & mv) == mv) {
+            if (printed) fputs(" | ", stdout);
+            __seam_print_str(members[i].name, members[i].name_len);
+            rem &= ~mv;
+            printed = 1;
+        }
+    }
+    if (rem != 0) {
+        for (int64_t i = 0; i < count; i++) {
+            uint64_t mv = members[i].value;
+            if (mv != 0 && (mv & (mv - 1)) != 0 && (rem & mv) == mv) {
+                if (printed) fputs(" | ", stdout);
+                __seam_print_str(members[i].name, members[i].name_len);
+                rem &= ~mv;
+                printed = 1;
+            }
+        }
+    }
+    if (rem != 0) {
+        if (printed) fputs(" | ", stdout);
+        __seam_print_u64(rem);
+    }
+}
+
 void __seam_trap_div_zero(const char *file, int64_t line, int64_t col) {
     fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: division by zero\n", file ? file : "<unknown>", line, col);
     fflush(stderr);

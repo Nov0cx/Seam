@@ -1,0 +1,144 @@
+// Unions and enum_flags end-to-end test.
+
+Bits32 :: union {
+    f: f32;
+    u: u32;
+    bytes: [4] u8;
+}
+
+Pair :: struct {
+    x: s32;
+    y: s32;
+}
+
+Vec2U :: union {
+    using xy: Pair;
+    raw: [2] s32;
+}
+
+Tagged :: struct {
+    kind: u8;
+    using payload: union {
+        num: s64;
+        pair: Pair;
+    };
+}
+
+Empty_Union :: union {}
+
+Perm :: enum_flags u8 {
+    NONE :: 0;
+    READ;
+    WRITE;
+    EXEC;
+    RW :: READ | WRITE;
+    ADMIN :: 1 << 4;
+    SUPER;
+}
+
+Mask :: enum_flags {
+    A;
+    B;
+    C;
+}
+
+pass_union :: (b: Bits32) -> u32 {
+    return b.u;
+}
+
+make_union :: (v: f32) -> Bits32 {
+    return Bits32.{ f = v };
+}
+
+main :: () {
+    // Union bit reinterpretation (1.0f == 0x3f800000 == 1065353216).
+    b := Bits32.{ f = 1.0 };
+    print("bits=% %\n", b.u, pass_union(make_union(-2.0)));
+
+    // Pointer auto-deref and mutation through union fields.
+    p := *b;
+    p.bytes[0] = 1;
+    p.bytes[1] = 2;
+    p.bytes[2] = 0;
+    p.bytes[3] = 0;
+    print("le=%\n", b.u);
+
+    // Empty union literal zeroes all bytes.
+    z: Bits32 = .{};
+    print("zero=%\n", z.u);
+
+    // Union with `using` struct and initializing sub-fields of the same union member.
+    v := Vec2U.{ x = 10, y = 25 };
+    print("vec=% % % %\n", v.x, v.y, v.raw[0], v.raw[1]);
+    v.raw[1] = 99;
+    print("vec2=% %\n", v.x, v.y);
+
+    // Struct with `using` anonymous union.
+    t := Tagged.{ kind = 1, num = 12345 };
+    print("tag=% %\n", t.kind, t.num);
+    t.pair = Pair.{ 7, 8 };
+    print("pair=% %\n", t.pair.x, t.pair.y);
+
+    // Zero-size union.
+    eu: Empty_Union;
+    _ = eu;
+
+    // enum_flags values, bitwise ops, compound assignment, 0 conversion, and printing.
+    f: Perm = .READ | .WRITE;
+    print("f=% raw=%\n", f, cast(u8) f);
+    print("eq_rw=% has_r=% has_x=%\n", f == .RW, (f & .READ) != 0, (f & .EXEC) != 0);
+
+    f |= .EXEC;
+    print("or=%\n", f);
+
+    f &= ~.WRITE;
+    print("clear=%\n", f);
+
+    f ^= .READ | .SUPER;
+    print("xor=% raw=%\n", f, cast(u8) f);
+
+    empty: Perm = 0;
+    print("empty=% is_zero=%\n", empty, empty == 0);
+
+    // Unknown bit prints decimal fallback alongside known flags.
+    mixed := cast(Perm) 9; // READ (1) | 8
+    print("mixed=%\n", mixed);
+
+    // Default u64 enum_flags without NONE prints 0 for empty.
+    m: Mask = 0;
+    print("m0=%\n", m);
+    m |= .A | .C;
+    print("m1=%\n", m);
+
+    // Truthy ifx and switch on enum_flags.
+    chosen := ifx empty else Perm.ADMIN;
+    print("ifx=%\n", chosen);
+
+    if f == {
+        case .EXEC | .SUPER;
+            print("sw=match\n");
+        case;
+            print("sw=other\n");
+    }
+}
+
+/* expected
+bits=1065353216 3221225472
+le=513
+zero=0
+vec=10 25 10 25
+vec2=10 99
+tag=1 12345
+pair=7 8
+f=READ | WRITE raw=3
+eq_rw=true has_r=true has_x=false
+or=READ | WRITE | EXEC
+clear=READ | EXEC
+xor=EXEC | SUPER raw=36
+empty=NONE is_zero=true
+mixed=READ | 8
+m0=0
+m1=A | C
+ifx=ADMIN
+sw=match
+*/

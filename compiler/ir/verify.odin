@@ -788,7 +788,7 @@ verify_field_type :: proc(pv: ^Proc_Verifier, bi, ii: int, op_name: string, base
     v := pv.v
     p := pv.p
     #partial switch base.kind {
-    case .Struct:
+    case .Struct, .Union:
         if index < 0 || index >= len(base.fields) {
             verror(v, "proc %s, b%d[%d]: %s index %d out of range for %s", p.name, bi, ii, op_name, index, type_str(base))
         } else if base.fields[index].type != field_type {

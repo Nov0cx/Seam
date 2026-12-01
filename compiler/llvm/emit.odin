@@ -213,32 +213,37 @@ collect_type :: proc(e: ^Emitter, t: ^types.Type) {
         for rt in t.results {
             collect_type(e, rt)
         }
-    case .Struct:
+    case .Struct, .Union:
         if _, exists := e.struct_map[t]; exists {
             return
         }
-        base := t.name != "" ? t.name : "anon"
+        prefix := t.kind == .Union ? "union" : "struct"
+        base   := t.name != "" ? t.name : "anon"
+        key    := fmt.tprintf("%s.%s", prefix, base)
         name: string
-        if n, used := e.struct_names[base]; used {
-            e.struct_names[base] = n + 1
-            name = fmt.tprintf("%%struct.%s.%d", base, n + 1)
+        if n, used := e.struct_names[key]; used {
+            e.struct_names[key] = n + 1
+            name = fmt.tprintf("%%%s.%d", key, n + 1)
         } else {
-            e.struct_names[base] = 0
-            name = fmt.tprintf("%%struct.%s", base)
+            e.struct_names[key] = 0
+            name = fmt.tprintf("%%%s", key)
         }
 
-        // Compute LLVM packed struct field indices with explicit padding.
-        field_indices := make([]int, len(t.fields), context.temp_allocator)
-        cur_off       := 0
-        ll_idx        := 0
-        for f, i in t.fields {
-            if f.offset > cur_off {
+        // Compute LLVM packed struct field indices with explicit padding (structs only).
+        field_indices: []int
+        if t.kind == .Struct {
+            field_indices = make([]int, len(t.fields), context.temp_allocator)
+            cur_off := 0
+            ll_idx  := 0
+            for f, i in t.fields {
+                if f.offset > cur_off {
+                    ll_idx += 1
+                    cur_off = f.offset
+                }
+                field_indices[i] = ll_idx
                 ll_idx += 1
-                cur_off = f.offset
+                cur_off += f.type.size
             }
-            field_indices[i] = ll_idx
-            ll_idx += 1
-            cur_off += f.type.size
         }
 
         idx := len(e.structs)
@@ -258,6 +263,14 @@ emit_struct_types :: proc(e: ^Emitter) {
     }
     for entry in e.structs {
         s := entry.type
+        if s.kind == .Union {
+            if s.size == 0 {
+                fmt.sbprintf(&e.b, "%s = type <{{}}>\n", entry.name)
+            } else {
+                fmt.sbprintf(&e.b, "%s = type <{{ [%d x i8] }}>\n", entry.name, s.size)
+            }
+            continue
+        }
         fmt.sbprintf(&e.b, "%s = type <{{", entry.name)
         cur_off := 0
         first   := true
@@ -309,6 +322,7 @@ declare void @__seam_print_f64(double)
 declare void @__seam_print_ptr(ptr)
 declare void @__seam_print_enum_s64(i64, ptr, i64)
 declare void @__seam_print_enum_u64(i64, ptr, i64)
+declare void @__seam_print_enum_flags_u64(i64, ptr, i64)
 declare void @__seam_trap_div_zero(ptr, i64, i64) noreturn
 declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) noreturn
 declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) noreturn
@@ -512,6 +526,13 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_dbg_end(e)
     case .Field_Addr:
         base := address_pointee(e, instr.args[0])
+        if base.kind == .Union {
+            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr ", instr.dst)
+            write_addr(e, instr.args[0])
+            strings.write_string(&e.b, ", i64 0")
+            write_dbg_end(e)
+            break
+        }
         fmt.sbprintf(&e.b, "    %%r%d = getelementptr ", instr.dst)
         write_type(e, base)
         strings.write_string(&e.b, ", ptr ")
@@ -1066,7 +1087,14 @@ emit_print :: proc(e: ^Emitter, instr: ir.Instr) {
     case .Enum:
         backing := t.elem
         v64     := emit_widen_to_i64(e, arg, backing, backing.signed)
-        if len(t.members) == 0 {
+        if t.is_flags {
+            if len(t.members) == 0 {
+                fmt.sbprintf(&e.b, "    call void @__seam_print_enum_flags_u64(i64 %s, ptr null, i64 0)", v64)
+            } else {
+                eid := e.print_enum_id[t]
+                fmt.sbprintf(&e.b, "    call void @__seam_print_enum_flags_u64(i64 %s, ptr @.enum.%d.table, i64 %d)", v64, eid, len(t.members))
+            }
+        } else if len(t.members) == 0 {
             fn := backing.signed ? "@__seam_print_s64" : "@__seam_print_u64"
             fmt.sbprintf(&e.b, "    call void %s(i64 %s)", fn, v64)
         } else {
@@ -1179,7 +1207,7 @@ write_type :: proc(e: ^Emitter, t: ^types.Type) {
         fmt.sbprintf(&e.b, "[%d x ", t.len)
         write_type(e, t.elem)
         strings.write_byte(&e.b, ']')
-    case .Struct:
+    case .Struct, .Union:
         strings.write_string(&e.b, e.structs[e.struct_map[t]].name)
     case .Tuple:
         write_tuple_type(e, t.results)

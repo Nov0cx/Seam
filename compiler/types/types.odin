@@ -17,6 +17,7 @@ Kind :: enum u8 {
     Array,
     Slice,
     Struct,
+    Union,
     Enum,
     Proc,
     Tuple, // the results of a call with more than one result
@@ -44,14 +45,15 @@ Type :: struct {
     size:     int,
     align:    int,
     signed:   bool,          // Int
-    name:     string,        // primitives, structs and enums
+    is_flags: bool,          // Enum (enum_flags)
+    name:     string,        // primitives, structs, unions and enums
     elem:     ^Type,         // Pointer, Array, Slice; the backing type of an Enum
     len:      int,           // Array
-    fields:   []Field,       // Struct
+    fields:   []Field,       // Struct, Union
     members:  []Enum_Member, // Enum
     params:   []^Type,       // Proc
     results:  []^Type,       // Proc, Tuple
-    complete: bool,          // false while a struct lays out its fields
+    complete: bool,          // false while a struct or union lays out its fields
 }
 
 POINTER_SIZE :: 8
@@ -234,8 +236,36 @@ set_fields :: proc(s: ^Type, fields: []Field) {
     s.complete = true
 }
 
-new_enum :: proc(t: ^Table, name: string, backing: ^Type, members: []Enum_Member) -> ^Type {
-    return new_type(t, {kind = .Enum, name = name, elem = backing, members = members, size = backing.size, align = backing.align, complete = true})
+// A new union type. Call set_union_fields when the field types are known.
+new_union :: proc(t: ^Table, name: string) -> ^Type {
+    return new_type(t, {kind = .Union, name = name})
+}
+
+// Lays out union fields at offset 0 with C union size and alignment rules.
+set_union_fields :: proc(u: ^Type, fields: []Field) {
+    size, align := 0, 1
+    for &f in fields {
+        a := max(f.type.align, 1)
+        f.offset = 0
+        size = max(size, f.type.size)
+        align = max(align, a)
+    }
+    u.fields = fields
+    u.align = align
+    u.size = align_forward(size, align)
+    u.complete = true
+}
+
+new_enum :: proc(t: ^Table, name: string, backing: ^Type, members: []Enum_Member, is_flags := false) -> ^Type {
+    return new_type(t, {kind = .Enum, name = name, is_flags = is_flags, elem = backing, members = members, size = backing.size, align = backing.align, complete = true})
+}
+
+is_record :: proc(t: ^Type) -> bool {
+    return t.kind == .Struct || t.kind == .Union
+}
+
+is_enum_flags :: proc(t: ^Type) -> bool {
+    return t.kind == .Enum && t.is_flags
 }
 
 align_forward :: proc(x, align: int) -> int {
@@ -339,8 +369,10 @@ write :: proc(b: ^strings.Builder, t: ^Type) {
         strings.write_byte(b, ')')
     case .Struct:
         strings.write_string(b, "struct")
+    case .Union:
+        strings.write_string(b, "union")
     case .Enum:
-        strings.write_string(b, "enum")
+        strings.write_string(b, t.is_flags ? "enum_flags" : "enum")
     case:
         fmt.sbprintf(b, "%v", t.kind)
     }

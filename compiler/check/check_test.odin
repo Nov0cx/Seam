@@ -208,7 +208,7 @@ not_supported_constructs :: proc(t: ^testing.T) {
     expect_error_lines(t, "#import \"Basic\";", 1)
     expect_error_lines(t, "f :: (x: $T) {}", 1)
     expect_error_lines(t, "f :: () {\n using x: s32;\n}", 2)
-    expect_error_lines(t, "U :: union { a: s32; }", 1)
+    expect_error_lines(t, "S :: struct #opaque;", 1)
 }
 
 @(test)

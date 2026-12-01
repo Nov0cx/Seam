@@ -135,6 +135,9 @@ set_const :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node, value: Value, type: ^
 represent :: proc(c: ^Checker, value: Value, from, target: ^types.Type, n: ^ast.Node) -> (Value, bool) {
     t := target
     if t.kind == .Enum {
+        if t.is_flags && from.kind == .Untyped_Int && value.(i128) == 0 {
+            return i128(0), true
+        }
         mismatch(c, n.span, from, target)
         return nil, false
     }
@@ -497,13 +500,14 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
             return {mode = .Const, type = t, value = !x.value.(bool)}
         }
     case .Tilde:
-        if !types.is_integer(t) {
+        if !types.is_integer(t) && !types.is_enum_flags(t) {
             return bad_operand(c, v, v.op, t)
         }
         if x.mode == .Const {
-            r := ~x.value.(i128)
-            if t.kind == .Int && !t.signed {
-                _, hi := types.int_range(t)
+            r    := ~x.value.(i128)
+            base := t.kind == .Enum ? t.elem : t
+            if base.kind == .Int && !base.signed {
+                _, hi := types.int_range(base)
                 r &= hi
             }
             return {mode = .Const, type = t, value = r}
@@ -633,8 +637,10 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     #partial switch v.op {
     case .Plus, .Minus, .Star, .Slash:
         ok = types.is_numeric(t)
-    case .Percent, .Amp, .Pipe, .Caret:
+    case .Percent:
         ok = types.is_integer(t)
+    case .Amp, .Pipe, .Caret:
+        ok = types.is_integer(t) || types.is_enum_flags(t)
     case .Amp_Amp, .Pipe_Pipe:
         ok = types.is_boolean(t)
     case .Eq_Eq, .Not_Eq:
@@ -646,7 +652,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
             return invalid()
         }
     case .Lt, .Lt_Eq, .Gt, .Gt_Eq:
-        ok = types.is_numeric(t) || t.kind == .Enum
+        ok = types.is_numeric(t) || (t.kind == .Enum && !t.is_flags)
     case:
         not_supported(c, v, "the operator '%s'", lexer.token_kind_string[v.op])
         return invalid()
@@ -1133,13 +1139,13 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
 
     t    := x.type
     mode := x.mode == .Var ? Mode.Var : Mode.Value
-    // One pointer level is dereferenced: p.x for p: *S.
-    if t.kind == .Pointer && t.elem.kind == .Struct {
+    // One pointer level is dereferenced: p.x for p: *S or p: *U.
+    if t.kind == .Pointer && types.is_record(t.elem) {
         t = t.elem
         mode = .Var
     }
     #partial switch t.kind {
-    case .Struct:
+    case .Struct, .Union:
         if !t.complete {
             if !c.final_pass {
                 yield_type_complete(c, t)
@@ -1317,7 +1323,7 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
         return {mode = .Value, type = t}
     }
 
-    if t.kind != .Struct {
+    if !types.is_record(t) {
         error(c, v.span, "a literal .{...} needs a struct type, found %s", type_name(t))
         check_elems(c, v.elems)
         return invalid()
@@ -1333,10 +1339,16 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
     if named {
         _, named = v.elems[0].derived.(^ast.Field_Value)
     }
+    if t.kind == .Union && len(v.elems) > 0 && !named {
+        error(c, v.span, "a union literal needs named fields: write %s.{{ field = value }}", type_name(t))
+        check_elems(c, v.elems)
+        return invalid()
+    }
     if !named && len(v.elems) > len(t.fields) {
         error(c, v.span, "too many values: %s has %d fields", type_name(t), len(t.fields))
     }
-    seen := make([dynamic][]Field_Step, context.temp_allocator)
+    seen          := make([dynamic][]Field_Step, context.temp_allocator)
+    union_top_idx := -1
     for elem, i in v.elems {
         fv, is_named := elem.derived.(^ast.Field_Value)
         if is_named != named {
@@ -1368,6 +1380,15 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
             error(c, name.span, "cannot initialize field '%s' through a 'using' pointer in a struct literal", name.name)
             check_expr(c, fv.value, nil)
             continue
+        }
+        if t.kind == .Union {
+            if union_top_idx < 0 {
+                union_top_idx = path[0].index
+            } else if path[0].index != union_top_idx {
+                error(c, name.span, "cannot initialize more than one field of union %s", type_name(t))
+                check_expr(c, fv.value, nil)
+                continue
+            }
         }
         for prev in seen {
             if paths_overlap(prev, path) {
@@ -1618,7 +1639,7 @@ check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
             yield_type_complete(c, elem)
             return invalid()
         }
-        error(c, v.elem.span, "the struct %s contains itself", type_name(elem))
+        error(c, v.elem.span, "the %s %s contains itself", elem.kind == .Union ? "union" : "struct", type_name(elem))
         return invalid()
     }
     return {mode = .Type, type = types.array_of(&c.out.table, elem, int(count))}
@@ -1634,14 +1655,10 @@ is_active_type :: proc(c: ^Checker, t: ^types.Type) -> bool {
     return false
 }
 
-// A struct declaration. e is the declared name; its type stub is set before the
-// fields are checked, so a field can point to the struct and waiters can resolve *S.
+// A struct or union declaration. e is the declared name; its type stub is set before the
+// fields are checked, so a field can point to it and waiters can resolve *S / *U.
 @(private)
 check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^types.Type {
-    if v.is_union {
-        not_supported(c, v, "a union")
-        return types.t_invalid
-    }
     if len(v.poly_params) > 0 {
         not_supported(c, v, "a polymorphic struct")
         return types.t_invalid
@@ -1658,7 +1675,8 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
     if e != nil && e.type != nil {
         t = e.type
     } else {
-        t = types.new_struct(&c.out.table, e != nil ? e.name : "")
+        name := e != nil ? e.name : ""
+        t = v.is_union ? types.new_union(&c.out.table, name) : types.new_struct(&c.out.table, name)
         if e != nil {
             e.kind = .Type
             e.type = t
@@ -1671,11 +1689,15 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
 
     fields     := make([dynamic]types.Field)
     used_names := make(map[string]bool, context.temp_allocator)
-    check_struct_members(c, v.members, &fields, &used_names)
+    check_struct_members(c, v.members, &fields, &used_names, v.is_union)
     if c.yielded {
         return types.t_invalid
     }
-    types.set_fields(t, fields[:])
+    if v.is_union {
+        types.set_union_fields(t, fields[:])
+    } else {
+        types.set_fields(t, fields[:])
+    }
     wake_type_waiters(c, t)
     return t
 }
@@ -1685,10 +1707,10 @@ incomplete_using_target :: proc(t: ^types.Type) -> ^types.Type {
     if t == nil {
         return nil
     }
-    if t.kind == .Struct && !t.complete {
+    if types.is_record(t) && !t.complete {
         return t
     }
-    if t.kind == .Pointer && t.elem != nil && t.elem.kind == .Struct && !t.elem.complete {
+    if t.kind == .Pointer && t.elem != nil && types.is_record(t.elem) && !t.elem.complete {
         return t.elem
     }
     return nil
@@ -1700,16 +1722,16 @@ is_using_target_type :: proc(t: ^types.Type) -> bool {
     return ok
 }
 
-// Unwraps S or *S for `using`. Returns the struct type and whether a pointer is dereferenced.
+// Unwraps S, U, *S or *U for `using`. Returns the record type and whether a pointer is dereferenced.
 @(private)
 unwrap_using_struct :: proc(t: ^types.Type) -> (s: ^types.Type, deref: bool, ok: bool) {
     if t == nil {
         return nil, false, false
     }
-    if t.kind == .Struct && t.complete {
+    if types.is_record(t) && t.complete {
         return t, false, true
     }
-    if t.kind == .Pointer && t.elem != nil && t.elem.kind == .Struct && t.elem.complete {
+    if t.kind == .Pointer && t.elem != nil && types.is_record(t.elem) && t.elem.complete {
         return t.elem, true, true
     }
     return nil, false, false
@@ -1777,20 +1799,20 @@ check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type
     if c.yielded {
         return types.t_invalid
     }
-    if ft.kind == .Struct && !ft.complete {
+    if types.is_record(ft) && !ft.complete {
         if !is_active_type(c, ft) && !c.final_pass {
             yield_type_complete(c, ft)
             return types.t_invalid
         }
-        error(c, type_node.span, "the struct %s contains itself", type_name(ft))
+        error(c, type_node.span, "the %s %s contains itself", ft.kind == .Union ? "union" : "struct", type_name(ft))
         return types.t_invalid
     }
-    if ft.kind == .Pointer && ft.elem != nil && ft.elem.kind == .Struct && !ft.elem.complete {
+    if ft.kind == .Pointer && ft.elem != nil && types.is_record(ft.elem) && !ft.elem.complete {
         if !is_active_type(c, ft.elem) && !c.final_pass {
             yield_type_complete(c, ft.elem)
             return types.t_invalid
         }
-        error(c, type_node.span, "cannot 'using' incomplete struct %s", type_name(ft.elem))
+        error(c, type_node.span, "cannot 'using' incomplete %s %s", ft.elem.kind == .Union ? "union" : "struct", type_name(ft.elem))
         return types.t_invalid
     }
     if ft.kind != .Invalid && !is_using_target_type(ft) {
@@ -1801,18 +1823,22 @@ check_using_field_type :: proc(c: ^Checker, type_node: ^ast.Node) -> ^types.Type
 }
 
 @(private)
-check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.Field, used_names: ^map[string]bool) {
+check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.Field, used_names: ^map[string]bool, is_union: bool) {
     #partial switch s in u.stmt.derived {
     case ^ast.Decl:
         if s.is_constant {
-            error(c, u.span, "a struct field cannot be a constant")
+            error(c, u.span, "a %s field cannot be a constant", is_union ? "union" : "struct")
             return
         }
         if len(s.directives) > 0 {
             not_supported(c, s.directives[0], "this directive")
         }
         if len(s.values) > 0 {
-            not_supported(c, s.values[0], "a default value for a field")
+            if is_union {
+                error(c, s.values[0].span, "a union field cannot have a default value")
+            } else {
+                not_supported(c, s.values[0], "a default value for a field")
+            }
         }
         if s.type == nil {
             return
@@ -1852,7 +1878,7 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
 }
 
 @(private)
-check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, used_names: ^map[string]bool) {
+check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, used_names: ^map[string]bool, is_union: bool) {
     for m in members {
         if c.yielded {
             return
@@ -1867,27 +1893,31 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 branch := taken ? s.body : s.else_stmt
                 if branch != nil {
                     if b, is_block := branch.derived.(^ast.Block); is_block {
-                        check_struct_members(c, b.stmts, fields, used_names)
+                        check_struct_members(c, b.stmts, fields, used_names, is_union)
                     } else {
-                        check_struct_members(c, {branch}, fields, used_names)
+                        check_struct_members(c, {branch}, fields, used_names, is_union)
                     }
                 }
             }
             continue
         }
         if u, is_using := m.derived.(^ast.Using); is_using {
-            check_struct_using(c, u, fields, used_names)
+            check_struct_using(c, u, fields, used_names, is_union)
             continue
         }
         d, is_decl := m.derived.(^ast.Decl)
         if !is_decl || d.is_constant {
             if _, is_bad_node := m.derived.(^ast.Bad); !is_bad_node {
-                not_supported(c, m, "this struct member")
+                not_supported(c, m, "this %s member", is_union ? "union" : "struct")
             }
             continue
         }
         if len(d.values) > 0 {
-            not_supported(c, d.values[0], "a default value for a field")
+            if is_union {
+                error(c, d.values[0].span, "a union field cannot have a default value")
+            } else {
+                not_supported(c, d.values[0], "a default value for a field")
+            }
         }
         if d.type == nil {
             continue
@@ -1896,12 +1926,12 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
         if c.yielded {
             return
         }
-        if ft.kind == .Struct && !ft.complete {
+        if types.is_record(ft) && !ft.complete {
             if !is_active_type(c, ft) && !c.final_pass {
                 yield_type_complete(c, ft)
                 return
             }
-            error(c, d.type.span, "the struct %s contains itself", type_name(ft))
+            error(c, d.type.span, "the %s %s contains itself", ft.kind == .Union ? "union" : "struct", type_name(ft))
             ft = types.t_invalid
         }
         if ft.kind == .Void {
@@ -1926,11 +1956,7 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
 
 @(private)
 check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.Type {
-    if v.is_flags {
-        not_supported(c, v, "enum_flags")
-        return types.t_invalid
-    }
-    backing := types.t_s64
+    backing := v.is_flags ? types.t_u64 : types.t_s64
     if v.backing != nil {
         backing = check_type(c, v.backing)
         if c.yielded {
@@ -1942,10 +1968,20 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
             }
             return types.t_invalid
         }
+        if v.is_flags && backing.signed {
+            error(c, v.backing.span, "the backing type of enum_flags must be an unsigned integer type, found %s", type_name(backing))
+            return types.t_invalid
+        }
     }
 
+    _, hi := types.int_range(backing)
+    // Earlier enum members are visible in later member value expressions (e.g. RW :: READ | WRITE;).
+    open_scope(c)
+    defer close_scope(c)
+
     members := make([dynamic]types.Enum_Member)
-    next: i128 = 0
+    next: i128 = v.is_flags ? 1 : 0
+    next_overflow := false
     for m in v.members {
         member_name: ^ast.Ident
         value_node: ^ast.Node
@@ -1964,6 +2000,7 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
             error(c, m.span, "expected an enum member: NAME; or NAME :: value;")
             continue
         }
+        val: i128
         if value_node != nil {
             x := check_expr(c, value_node, backing)
             if c.yielded {
@@ -1979,17 +2016,68 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
             if !convert(c, &x, backing, value_node) {
                 continue
             }
-            next = x.value.(i128)
-        } else if _, ok := check_range(c, next, backing, m); !ok {
-            continue
+            val = x.value.(i128)
+            if v.is_flags {
+                if val != 0 && (val & (val - 1)) == 0 && (next_overflow || val >= next) {
+                    if val > (hi >> 1) {
+                        next_overflow = true
+                    } else {
+                        next = val << 1
+                        next_overflow = false
+                    }
+                }
+            } else {
+                if val == hi {
+                    next_overflow = true
+                } else {
+                    next = val + 1
+                    next_overflow = false
+                }
+            }
+        } else {
+            if next_overflow {
+                error(c, m.span, "the constant %v does not fit in %s", v.is_flags ? hi + 1 : hi + 1, type_name(backing))
+                continue
+            }
+            if _, ok := check_range(c, next, backing, m); !ok {
+                continue
+            }
+            val = next
+            if v.is_flags {
+                if next > (hi >> 1) {
+                    next_overflow = true
+                } else {
+                    next = next << 1
+                }
+            } else {
+                if next == hi {
+                    next_overflow = true
+                } else {
+                    next += 1
+                }
+            }
         }
+        dup := false
         for prev in members {
             if prev.name == member_name.name {
                 error(c, member_name.span, "the member '%s' is declared more than once", member_name.name)
+                dup = true
+                break
             }
         }
-        append(&members, types.Enum_Member{name = member_name.name, value = next})
-        next += 1
+        append(&members, types.Enum_Member{name = member_name.name, value = val})
+        if !dup {
+            me := new(Entity)
+            me.kind = .Const
+            me.state = .Resolved
+            me.name = member_name.name
+            me.span = member_name.span
+            me.file = c.file
+            me.module = c.module
+            me.type = backing
+            me.value = val
+            c.scope.entities[me.name] = me
+        }
     }
-    return types.new_enum(&c.out.table, name, backing, members[:])
+    return types.new_enum(&c.out.table, name, backing, members[:], is_flags = v.is_flags)
 }

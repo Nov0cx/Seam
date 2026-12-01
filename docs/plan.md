@@ -196,7 +196,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#if` at file scope and in procedures (constant conditions)
   - [x] `ifx a else b`
   - [x] `using` on struct fields and parameters
-  - [ ] Unions, `enum_flags`
+  - [x] Unions, `enum_flags`
   - [ ] Struct field default values
   - [ ] `#type` and `#type,distinct`
   - [ ] `#no_copy` structs and `move(x)` (review A)
