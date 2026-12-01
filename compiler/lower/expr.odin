@@ -496,19 +496,17 @@ lower_print :: proc(l: ^Lowerer, v: ^ast.Call) {
         }
     }
     for i := 0; i < len(format); i += 1 {
-        if format[i] != '%' {
-            append(&part, format[i])
-            continue
-        }
-        i += 1
-        if format[i] == '%' {
+        switch format[i] {
+        case '%':
+            flush(l, &part)
+            arg := v.args[next + 1]
+            emit(l, {op = .Print, type = final_type(l, arg)}, values[next])
+            next += 1
+        case check.ESCAPED_PERCENT:
             append(&part, '%')
-            continue
+        case:
+            append(&part, format[i])
         }
-        flush(l, &part)
-        arg := v.args[next + 1]
-        emit(l, {op = .Print, type = final_type(l, arg)}, values[next])
-        next += 1
     }
     flush(l, &part)
 }

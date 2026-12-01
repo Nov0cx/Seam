@@ -491,7 +491,7 @@ f :: (s: string, e: E) -> u8 {
     arr: [2] s16 = .[1, 2];
     k := mk().b[1];
     G.b[2] = arr[1];
-    print("%s %s!", e, e < .B);
+    print("% %!", e, e < .B);
     return s[n];
 }
 mk :: () -> S { g :: () {} return .{a = 1}; }
@@ -609,4 +609,29 @@ id :: (v: s32) -> s32 { return v; }
     if err, ok := ir.verify(m); !ok {
         testing.fail_now(t, err)
     }
+}
+
+@(test)
+print_escaped_percent :: proc(t: ^testing.T) {
+    expect_ir(t, `f :: (a: s64, b: s64) {
+    print("100\% %% \\%", a, b, 3);
+}
+`, `string str0 = "100% "
+string str1 = " \\"
+
+proc f(r0: s64, r1: s64)
+    slot s0: s64 ; a
+    slot s1: s64 ; b
+b0:
+    store s64 s0, r0
+    store s64 s1, r1
+    r2 = load s64 s0
+    r3 = load s64 s1
+    print string str0
+    print s64 r2
+    print s64 r3
+    print string str1
+    print s64 3
+    ret
+`)
 }

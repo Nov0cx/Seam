@@ -147,20 +147,24 @@ structs_and_enums :: proc(t: ^testing.T) {
 
 @(test)
 scopes :: proc(t: ^testing.T) {
-    expect_error_lines(t, "f :: () {\n print(\"%s\", y);\n}", 2)
-    expect_error_lines(t, "f :: () {\n { y := 1; }\n print(\"%s\", y);\n}", 3)
-    expect_error_lines(t, "f :: () {\n a := 1;\n g :: () { print(\"%s\", a); };\n}", 3)
-    expect_ok(t, "f :: () { K :: 2; g :: () -> s64 { return K; }; print(\"%s\", g()); }")
+    expect_error_lines(t, "f :: () {\n print(\"%\", y);\n}", 2)
+    expect_error_lines(t, "f :: () {\n { y := 1; }\n print(\"%\", y);\n}", 3)
+    expect_error_lines(t, "f :: () {\n a := 1;\n g :: () { print(\"%\", a); };\n}", 3)
+    expect_ok(t, "f :: () { K :: 2; g :: () -> s64 { return K; }; print(\"%\", g()); }")
     expect_ok(t, "f :: (n: s64) -> s64 { if n <= 1 { return 1; } return n * f(n - 1); }")
 }
 
 @(test)
 print_format :: proc(t: ^testing.T) {
-    expect_ok(t, "E :: enum { A; }\nf :: (p: *s32) { print(\"%s and %s, 100%%, %s %s %s\\n\", 1, 2.5, E.A, p, \"x\"); print(\"done\\n\"); }")
-    expect_error_lines(t, "f :: () {\n print(\"%s %s\", 1);\n}", 2)
-    expect_error_lines(t, "f :: () {\n print(\"%d\", 1);\n}", 2)
-    expect_error_lines(t, "f :: () {\n s := \"%s\";\n print(s, 1);\n}", 3)
-    expect_error_lines(t, "S :: struct {}\nf :: (s: S) {\n print(\"%s\", s);\n}", 3)
+    expect_ok(t, "E :: enum { A; }\nf :: (p: *s32) { print(\"% and %, 100\\%, % % %\\n\", 1, 2.5, E.A, p, \"x\"); print(\"done\\n\"); }")
+    expect_ok(t, "FMT :: \"a=% b=\\%\";\nf :: () { print(\"%%\", 1, 2); print(\"\\%\\\\%\", 1); print(\"100\\%a\\%0\"); print(FMT, 1); }")
+    expect_error_lines(t, "f :: () {\n print(\"% %\", 1);\n}", 2)
+    expect_error_lines(t, "f :: () {\n print(\"%%\", 1);\n}", 2)
+    expect_error_lines(t, "f :: () {\n print(\"100%\");\n}", 2)
+    expect_error_lines(t, "f :: () {\n print(\"\\%\", 1);\n}", 2)
+    expect_error_lines(t, "f :: () {\n print(\"\\%\\q\");\n}", 2)
+    expect_error_lines(t, "f :: () {\n s := \"%\";\n print(s, 1);\n}", 3)
+    expect_error_lines(t, "S :: struct {}\nf :: (s: S) {\n print(\"%\", s);\n}", 3)
     expect_error_lines(t, "f :: () {\n print();\n}", 2)
 }
 

@@ -314,7 +314,7 @@ check_basic_lit :: proc(c: ^Checker, v: ^ast.Basic_Lit) -> Operand {
         }
         return {mode = .Const, type = types.t_untyped_float, value = value}
     case .String:
-        value, _, ok := strconv.unquote_string(v.text)
+        value, ok := unquote_string(v.text)
         if !ok {
             error(c, v.span, "invalid escape sequence in the string")
             return invalid()
@@ -330,6 +330,51 @@ check_basic_lit :: proc(c: ^Checker, v: ^ast.Basic_Lit) -> Operand {
         return {mode = .Const, type = types.t_untyped_null}
     }
     return invalid()
+}
+
+@(private)
+unquote_string :: proc(text: string, allocator := context.allocator) -> (string, bool) {
+    if len(text) < 2 || text[0] != '"' || text[len(text) - 1] != '"' {
+        return "", false
+    }
+    has_escaped_percent := false
+    for i := 1; i < len(text) - 1; i += 1 {
+        if text[i] == '\\' {
+            if i + 1 >= len(text) - 1 {
+                return "", false
+            }
+            if text[i + 1] == '%' {
+                has_escaped_percent = true
+                break
+            }
+            i += 1
+        }
+    }
+    input := text
+    if has_escaped_percent {
+        b := strings.builder_make(context.temp_allocator)
+        strings.write_byte(&b, '"')
+        for i := 1; i < len(text) - 1; i += 1 {
+            if text[i] == '\\' {
+                if i + 1 >= len(text) - 1 {
+                    return "", false
+                }
+                if text[i + 1] == '%' {
+                    strings.write_string(&b, `\x10`)
+                } else {
+                    strings.write_byte(&b, '\\')
+                    strings.write_byte(&b, text[i + 1])
+                }
+                i += 1
+            } else {
+                strings.write_byte(&b, text[i])
+            }
+        }
+        strings.write_byte(&b, '"')
+        input = strings.to_string(b)
+    }
+    value, _, ok := strconv.unquote_string(input, allocator)
+    return value, ok
 }
 
 @(private)
@@ -894,7 +939,8 @@ proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
     return lit.type.params
 }
 
-// print(format, values): each %s in the constant format takes one value.
+// print(format, values): each % in the constant format takes one value.
+// \% becomes ESCAPED_PERCENT (0x10) during unescaping and writes a literal %.
 // @Incomplete: the format must be a constant until variadic ..Any exists.
 @(private)
 check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
@@ -938,21 +984,12 @@ check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     count := 0
     text  := f.value.(string)
     for i := 0; i < len(text); i += 1 {
-        if text[i] != '%' {
-            continue
-        }
-        if i + 1 < len(text) && text[i + 1] == '%' {
-            i += 1
-        } else if i + 1 < len(text) && text[i + 1] == 's' {
+        if text[i] == '%' {
             count += 1
-            i += 1
-        } else {
-            error(c, format.span, "'%%' in a format must be followed by 's' or '%%'")
-            return invalid()
         }
     }
     if count != len(values) {
-        error(c, format.span, "the format has %d '%%s' but %d values follow", count, len(values))
+        error(c, format.span, "the format has %d '%%' but %d values follow", count, len(values))
         return invalid()
     }
     return {mode = .No_Value}

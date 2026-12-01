@@ -149,7 +149,7 @@ emitted_ir_structure_and_debug_metadata :: proc(t: ^testing.T) {
 
 main :: () {
     p: Padded;
-    print("hi %s\n", p.b);
+    print("hi %\n", p.b);
 }
 `, "pad.sm")
 
@@ -190,7 +190,7 @@ invalid_main_reports_error :: proc(t: ^testing.T) {
     testing.expect(t, d1.error_count == 1)
     testing.expect(t, strings.contains(d1.list[0].message, "no 'main' procedure"))
 
-    m2 := compile_to_ir(t, "main :: (x: s64) { print(\"%s\", x); }\n")
+    m2 := compile_to_ir(t, "main :: (x: s64) { print(\"%\", x); }\n")
     d2: diag.Diagnostics
     diag.init(&d2)
     _, ok2 := emit_module(m2, &d2)
@@ -215,26 +215,26 @@ div_s8  :: (a: s8, b: s8) -> s8, s8 { return a / b, a % b; }
 div_u8  :: (a: u8, b: u8) -> u8, u8 { return a / b, a % b; }
 
 main :: () {
-    print("%s %s %s\n", add_s8(127, 1), sub_s8(-128, 1), neg_s8(-128));
-    print("%s %s %s\n", add_u8(255, 1), sub_u8(0, 1), mul_u16(256, 256));
+    print("% % %\n", add_s8(127, 1), sub_s8(-128, 1), neg_s8(-128));
+    print("% % %\n", add_u8(255, 1), sub_u8(0, 1), mul_u16(256, 256));
 
     q1, r1 := div_s8(-7, 2);
     q2, r2 := div_u8(250, 7);
-    print("%s,%s %s,%s\n", q1, r1, q2, r2);
+    print("%,% %,%\n", q1, r1, q2, r2);
 
     a: u8 = 0xF0;
     b: u8 = 0x3C;
     c: u8 = 0;
     s: s8 = -16;
     sh: u8 = 2;
-    print("%s %s %s %s %s %s %s\n", a & b, a | b, a ^ b, ~c, a << sh, a >> sh, s >> sh);
+    print("% % % % % % %\n", a & b, a | b, a ^ b, ~c, a << sh, a >> sh, s >> sh);
 
     fa: f32 = 1.5;
     fb: f32 = 2.0;
     d: f64 = fa;
     d = (d + 0.5) * 3.0 / 2.0;
     back: f32 = cast(f32) d;
-    print("%s %s %s %s\n", fa + fb, -fa, d, back);
+    print("% % % %\n", fa + fb, -fa, d, back);
 
     s8_val: s8 = -5;
     u8_val: u8 = 200;
@@ -242,18 +242,18 @@ main :: () {
     w_u: u64 = u8_val;
     tr_u: u8 = cast(u8) (w_s + 261);
     tr_s: s8 = cast(s8) u8_val;
-    print("%s %s %s %s\n", w_s, w_u, tr_u, tr_s);
+    print("% % % %\n", w_s, w_u, tr_u, tr_s);
 
     fs: f64 = cast(f64) s8_val;
     fu: f32 = cast(f32) u8_val;
     is: s32 = cast(s32) (-12.75);
     iu: u16 = cast(u16) 42.9;
-    print("%s %s %s %s\n", fs, fu, is, iu);
+    print("% % % %\n", fs, fu, is, iu);
 
     // Extreme integer print values (min s64, max u64).
     min64: s64 = -9223372036854775807 - 1;
     max_u64: u64 = 18446744073709551615;
-    print("%s %s\n", min64, max_u64);
+    print("% %\n", min64, max_u64);
 
     // Signed/unsigned compares and NaN compares.
     s_neg: s8 = -1;
@@ -264,8 +264,8 @@ main :: () {
     nan32 := z32 / z32;
     z64: f64 = 0.0;
     nan64 := z64 / z64;
-    print("%s %s %s %s %s\n", s_neg < s_pos, u_hi < u_lo, !false, nan32 == nan32, nan32 != nan32);
-    print("%s %s\n", nan64 < 0.0, nan64 >= 0.0);
+    print("% % % % %\n", s_neg < s_pos, u_hi < u_lo, !false, nan32 == nan32, nan32 != nan32);
+    print("% %\n", nan64 < 0.0, nan64 >= 0.0);
 }
 `,
         `-128 127 -128
@@ -318,7 +318,7 @@ inc :: (p: *s32) { p.* += 1; }
 main :: () {
     p: Padded = .{a = 0x11, b = 0x04030201, c = 0x22, d = 123456789};
     base := cast(u64) *p;
-    print("%s %s %s %s\n", (cast(u64) *p.a) - base, (cast(u64) *p.b) - base, (cast(u64) *p.c) - base, (cast(u64) *p.d) - base);
+    print("% % % %\n", (cast(u64) *p.a) - base, (cast(u64) *p.b) - base, (cast(u64) *p.c) - base, (cast(u64) *p.d) - base);
 
     // Array of structs with trailing padding: stride must be 16.
     arr: [2] Tail_Pad;
@@ -327,24 +327,24 @@ main :: () {
     arr[1].x = 22;
     arr[1].y = 2;
     stride := (cast(u64) *arr[1]) - (cast(u64) *arr[0]);
-    print("%s %s %s\n", stride, arr[0].x + arr[1].x, arr[1].y);
+    print("% % %\n", stride, arr[0].x + arr[1].x, arr[1].y);
 
     // Inspect raw little-endian bytes via *void -> *u8 cast.
     vp: *void = *p.b;
     bp := cast(*u8) vp;
-    print("%s %s %s %s\n", bp.*, (bp + 1).*, (bp + 2).*, (bp + 3).*);
+    print("% % % %\n", bp.*, (bp + 1).*, (bp + 2).*, (bp + 3).*);
 
     // Ptr_To_Int -> Int_To_Ptr round-trip mutates the stack slot.
     addr := cast(u64) *p.b;
     pb := cast(*s32) addr;
     pb.* = 41;
     inc(pb);
-    print("%s\n", p.b);
+    print("%\n", p.b);
 
     // Aggregate value copy is independent.
     copy := p;
     copy.d = 999;
-    print("%s %s\n", p.d, copy.d);
+    print("% %\n", p.d, copy.d);
 
     // Zero-size slots get distinct non-null addresses; zero-size field adds no offset.
     e1: Empty;
@@ -354,12 +354,12 @@ main :: () {
     e1 = e2;
     we: With_Empty = .{v = 77};
     we_off := (cast(u64) *we.v) - (cast(u64) *we);
-    print("%s %s %s %s %s\n", pe1 != null, pe2 != null, pe1 != pe2, we_off, we.v);
+    print("% % % % %\n", pe1 != null, pe2 != null, pe1 != pe2, we_off, we.v);
 
     // Self-referential pointer struct.
     n2: Node = .{next = null, val = 20};
     n1: Node = .{next = *n2, val = 10};
-    print("%s\n", n1.val + n1.next.val);
+    print("%\n", n1.val + n1.next.val);
 }
 `,
         `0 4 8 16
@@ -392,14 +392,14 @@ bump :: (n: s64) { Counter += n; }
 main :: () {
     Fn_Global = double_it;
     bump(5);
-    print("%s:%s:%s:%s:%s:%s\n", Greeting, Greeting.count, Greeting[0], Empty_Str.count, Counter, Fn_Global(7));
-    print("%s|%s\n", Escaped, ("xyz")[1]);
+    print("%:%:%:%:%:%\n", Greeting, Greeting.count, Greeting[0], Empty_Str.count, Counter, Fn_Global(7));
+    print("%|%\n", Escaped, ("xyz")[1]);
 
     // Mutate string fields in place via Field_Addr.
     ms := "hello";
     ms.data += 1;
     ms.count -= 1;
-    print("%s %s\n", ms, ms.count);
+    print("% %\n", ms, ms.count);
 
     arr: [4] s32 = .[10, 20, 30, 40];
     for * arr  it.* += 1;
@@ -409,10 +409,10 @@ main :: () {
     s.count = 2;
     s[0] += 100;
 
-    for x, i: s  print("%s=%s ", i, x);
+    for x, i: s  print("%=% ", i, x);
     print("| ");
-    for < x, i: s  print("%s=%s ", i, x);
-    print("| %s\n", arr[1]);
+    for < x, i: s  print("%=% ", i, x);
+    print("| %\n", arr[1]);
 
     // Inclusive u8 loop ending at max (255) and reverse inclusive ending at 0.
     count: s64 = 0;
@@ -427,7 +427,7 @@ main :: () {
     for < i: 1..<4 {
         rev_excl = rev_excl * 10 + i;
     }
-    print("%s %s %s\n", count, sum, rev_excl);
+    print("% % %\n", count, sum, rev_excl);
 
     n := 0;
     total := 0;
@@ -437,7 +437,7 @@ main :: () {
         if n == 5  break;
         total += n;
     }
-    print("%s\n", total);
+    print("%\n", total);
 }
 `,
         `Seam:4:83:0:15:14
@@ -518,27 +518,31 @@ main :: () {
     h: Holder = .{fn = inc};
     fn: (a: s64, b: s64) -> s64 = add;
     null_fn: (a: s64, b: s64) -> s64 = null;
-    print("%s %s %s %s %s\n", h.fn(41), add(5), apply(fn, 3, 4), apply(mul, 3, 4), fn != null_fn && fn == add);
+    print("% % % % %\n", h.fn(41), add(5), apply(fn, 3, 4), apply(mul, 3, 4), fn != null_fn && fn == add);
 
     p, ok := make_pair(fib(7));
     b := make_big(10);
-    print("%s=%s(%s) %s\n", p.label, p.value, ok, b.data[0] + b.data[63]);
+    print("%=%(%) %\n", p.label, p.value, ok, b.data[0] + b.data[63]);
 
     a, bv := 1, 2;
     a, bv = bv, a;
     m := ifx a > bv then a else bv;
-    print("%s %s %s\n", a, bv, m);
+    print("% % %\n", a, bv, m);
 
     z := 0;
     c1 := false && (10 / z == 1);
     c2 := true || (10 / z == 1);
-    print("%s %s\n", c1, c2);
+    print("% %\n", c1, c2);
 
     res := defer_return();
-    print(" %s\n", res);
+    print(" %\n", res);
 
     np: *s32 = null;
-    print("%s %s %s %s %s 100%%\n", Color.Green, cast(Color) 99, Sign.Neg, cast(Sign) -42, np);
+    print("% % % % % 100\%\n", Color.Green, cast(Color) 99, Sign.Neg, cast(Sign) -42, np);
+    FMT :: "%% %\% \\% \\\% \%a\%0 %\n";
+    print(FMT, 1, 2, 50, 7, "100%");
+    ep := "a\%b";
+    print("% %\n", ep.count, ep[1]);
 }
 `,
         `42 15 7 12 true
@@ -547,6 +551,8 @@ sum=13(true) 30
 false true
 BALLD 10
 Green 99 Neg -42 null 100%
+12 50% \7 \% %a%0 100%
+3 16
 `,
     )
 }

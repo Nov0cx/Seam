@@ -8,6 +8,10 @@ import "seam:compiler/diag"
 import "seam:compiler/source"
 import "seam:compiler/types"
 
+// ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
+// written back as '%' by format procedures.
+ESCAPED_PERCENT :: u8(0x10)
+
 Value :: union {
     i128,
     f64,
