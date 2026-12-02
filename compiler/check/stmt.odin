@@ -760,6 +760,9 @@ expr_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     if n == nil {
         return false
     }
+    if oc, is_op := c.out.operator_calls[n]; is_op && is_cold_call(c, oc.call) {
+        return true
+    }
     #partial switch v in n.derived {
     case ^ast.Paren:
         return expr_always_calls_cold(c, v.expr)
@@ -880,12 +883,20 @@ stmt_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         }
         return false
     case ^ast.Assign:
+        if op, is_op := c.out.assign_ops[v]; is_op {
+            if is_cold_call(c, op.call) || expr_always_calls_cold(c, op.value) {
+                return true
+            }
+        }
         for rhs in v.rhs {
             if expr_always_calls_cold(c, rhs) {
                 return true
             }
         }
         for lhs in v.lhs {
+            if call, is_write := c.out.index_writes[lhs]; is_write && is_cold_call(c, call) {
+                return true
+            }
             if expr_always_calls_cold(c, lhs) {
                 return true
             }

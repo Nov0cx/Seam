@@ -926,3 +926,67 @@ main :: () {{
         testing.expect_value(t, names["operator_add$V$V"], "operator +(V, V)")
     }
 }
+
+// A '#cold' operator procedure makes the branch that calls it unlikely, as a '#cold' call does.
+@(test)
+cold_operator_calls :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `V :: struct { x: s64; }
+G :: struct { x: s64; }
+operator + :: (a: V, b: V) -> V #cold { return a; }
+operator += :: (a: *G, b: s64) #cold { a.x += b; }
+operator []= :: (g: *G, i: s64, v: s64) #cold { g.x = v; }
+operator - :: (a: V, b: V) -> V { return a; }
+
+test_ops :: (ok: bool, v: V, g: *G) -> V {
+    r := v;
+    if ok {
+        r = v + v;
+    }
+    if ok {
+        g.* += 1;
+    }
+    if ok {
+        g.*[0] = 1;
+    }
+    if ok {
+        r = v - v;
+    }
+    return r;
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+    weights := make([dynamic]ir.Branch_Weight)
+    for p in m.procs {
+        if p.name != "test_ops" {
+            continue
+        }
+        for b in p.blocks {
+            for instr in b.instrs {
+                if instr.op == .Br_If {
+                    append(&weights, instr.weight)
+                }
+            }
+        }
+    }
+    expected := [?]ir.Branch_Weight{.Unlikely, .Unlikely, .Unlikely, .None}
+    testing.expect_value(t, len(weights), len(expected))
+    if len(weights) == len(expected) {
+        for w, i in expected {
+            testing.expect_value(t, weights[i], w)
+        }
+    }
+}
