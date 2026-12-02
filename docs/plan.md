@@ -246,7 +246,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `temp_c_string` (moved from C interop: needs temp storage)
 - [ ] C interop
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
-  - [ ] `#c_variadic` with C default promotions
+  - [x] `#c_variadic` with C default promotions
   - [ ] `#export "name"`
   - [ ] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
   - [ ] `#c_layout`, `#bits N` with the target C bitfield layout

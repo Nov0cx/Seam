@@ -374,6 +374,9 @@ emit_foreign_decls :: proc(e: ^Emitter) {
             }
             write_type(e, pt)
         }
+        if p.type.c_variadic {
+            strings.write_string(&e.b, len(p.type.params) > 0 ? ", ..." : "...")
+        }
         strings.write_string(&e.b, ")\n")
     }
     if len(seen) > 0 {
@@ -1271,6 +1274,15 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     }
     strings.write_string(&e.b, "call ")
     write_proc_return_type(e, callee_type)
+    if callee_type.c_variadic {
+        // A varargs call names the function type.
+        strings.write_string(&e.b, " (")
+        for pt in callee_type.params {
+            write_type(e, pt)
+            strings.write_string(&e.b, ", ")
+        }
+        strings.write_string(&e.b, "...)")
+    }
     strings.write_byte(&e.b, ' ')
     write_value(e, instr.args[0], callee_type)
     strings.write_byte(&e.b, '(')
@@ -1278,7 +1290,15 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         if i > 0 {
             strings.write_string(&e.b, ", ")
         }
-        pt := i < len(callee_type.params) ? callee_type.params[i] : e.m.context_ptr
+        pt: ^types.Type
+        switch {
+        case i < len(callee_type.params):
+            pt = callee_type.params[i]
+        case callee_type.c_variadic:
+            pt = value_type(e, arg)
+        case:
+            pt = e.m.context_ptr
+        }
         write_type(e, pt)
         strings.write_byte(&e.b, ' ')
         write_value(e, arg, pt)

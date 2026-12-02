@@ -819,7 +819,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 - `#foreign` implies `#c_call`. `#export` without `#c_call` is an error, because a C caller cannot pass a `Context`.
 - A `#foreign` proc has no body. `#foreign` and `#export` procs have no polymorphic parameters and at most one result.
 - `#foreign lib` uses the declared name as the C symbol; `#foreign lib "symbol"` renames it. Two `#foreign` declarations of one C symbol must have identical types.
-- `args: ..` (no type) is allowed only as the last parameter of a `#foreign #c_variadic` proc. Extra arguments get the C default promotions: `f32` to `f64`; integers smaller than 32 bits and `bool` to `s32` or `u32`; untyped integer constants to `s32` when they fit, else `s64`; untyped floats to `f64`. Pointers, enums (as their backing type) and `#c_call` proc values are allowed. Strings, slices, structs and `Any` are errors.
+- `args: ..` (no type) is allowed only as the last parameter of a `#foreign #c_variadic` proc. Extra arguments get the C default promotions: `f32` to `f64`; integers and enums smaller than 32 bits to `s32`; untyped integer constants to `s32` when they fit, else `s64`; untyped floats to `f64`. Pointers, enums (as their backing type) and `#c_call` proc values are allowed. `bool` (use `cast(s32)`), strings, slices, structs and `Any` are errors.
 - `#library "path"` is relative to the declaring file. Windows links `path.lib`; Linux links `path.a`, else `path.so`. A missing file is a compile error at the directive.
 - `#system_library "X"`: Linux links `-l` with `X` without a `lib` prefix; Windows links `X.lib`. `libc` and `libm` are the C runtime on Windows, which is always linked.
 - `#c_layout` does not change the layout (plain structs already use the C layout). It allows `#bits N` fields. The check against a header comes with `c_bindings`.
@@ -1009,7 +1009,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
 | `#foreign` and `#export` | `#foreign` implies `#c_call`; `#export` without `#c_call` is an error; at most one result, no polymorphic parameters |
-| `#c_variadic` arguments | C default promotions; untyped integers become `s32` when they fit; strings, slices, structs and `Any` are errors |
+| `#c_variadic` arguments | C default promotions; untyped integers become `s32` when they fit; `bool`, strings, slices, structs and `Any` are errors |
 | `#bits N` layout | Same as the C compiler of the target (MSVC on Windows, System V on Linux); only in `#c_layout` structs, only on integer fields |
 | Interpreter `#foreign` calls before phase 2 | Runtime error at the call; C interop run tests are LLVM only until `libffi` |
 | `temp_c_string` | Comes with the Allocators step, because it needs temp storage |

@@ -1401,6 +1401,14 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
             args[vi + 1] = emit(l, {op = .Load, type = var_slice}, s_slot)
         }
     }
+    if len(plan.c_var_args) > 0 {
+        with_var := make([]ir.Value, len(args) + len(plan.c_var_args), context.temp_allocator)
+        copy(with_var, args)
+        for n, j in plan.c_var_args {
+            with_var[len(args) + j] = typed_value(l, lower_expr(l, n), final_type(l, n))
+        }
+        args = with_var
+    }
     if do_inline {
         return inline_proc_call(l, target_info, args[1:], t, v.span)
     }
@@ -1411,6 +1419,18 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         return emit(l, {op = .Call, type = t}, ..with_ctx)
     }
     return emit(l, {op = .Call, type = t}, ..args)
+}
+
+// v in a register of type t, for a use without a parameter type (C varargs). A constant goes through a slot.
+@(private)
+typed_value :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
+    #partial switch _ in v {
+    case ir.Reg, ir.Proc_Ref:
+        return v
+    }
+    s := temp_slot(l, t)
+    emit(l, {op = .Store, type = t}, s, v)
+    return emit(l, {op = .Load, type = t}, s)
 }
 
 @(private)

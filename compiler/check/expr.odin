@@ -1260,6 +1260,7 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
     filled         := make([]bool, num_params, context.temp_allocator)
     evals          := make([dynamic]Call_Eval)
     variadic_elems := make([dynamic]^ast.Node)
+    c_var_args     := make([dynamic]^ast.Node)
     variadic_spread: ^ast.Node
     seen_named   := false
     no_names_err := false
@@ -1385,6 +1386,14 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
             continue
         }
 
+        if pt.c_variadic && pos_idx >= fixed_count {
+            x := check_expr(c, arg, nil)
+            if !convert_c_vararg(c, &x, arg) {
+                ok = false
+            }
+            append(&c_var_args, arg)
+            continue
+        }
         if pos_idx >= fixed_count {
             error(c, v.span, "too many arguments: expected %d, found %d", num_params, len(v.args))
             check_expr(c, arg, nil)
@@ -1427,6 +1436,7 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
             variadic_param  = var_idx,
             variadic_spread = variadic_spread,
             variadic_elems  = variadic_elems[:],
+            c_var_args      = c_var_args[:],
         }
     }
 
@@ -1437,6 +1447,63 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
         return {mode = .Value, type = pt.results[0]}
     }
     return {mode = .Value, type = types.tuple(&c.out.table, pt.results)}
+}
+
+// Converts an argument for C varargs to its type after the C default promotions:
+// integers smaller than 32 bits to s32, f32 to f64, untyped integers to s32 when they fit, else s64.
+@(private)
+convert_c_vararg :: proc(c: ^Checker, x: ^Operand, n: ^ast.Node) -> bool {
+    if !use_as_value(c, x, n) || !check_no_copy(c, x, n) || is_bad(x^) {
+        return false
+    }
+    u := types.underlying(x.type)
+    target: ^types.Type
+    #partial switch u.kind {
+    case .Untyped_Int:
+        target = types.t_s64
+        if value, is_int := x.value.(i128); is_int && value >= i128(min(i32)) && value <= i128(max(i32)) {
+            target = types.t_s32
+        }
+    case .Untyped_Float:
+        target = types.t_f64
+    case .Untyped_Null:
+        target = types.pointer_to(&c.out.table, types.t_void)
+    case .Int, .Enum:
+        base := u.kind == .Enum ? u.elem : u
+        target = base.size < 4 ? types.t_s32 : base
+    case .Float:
+        target = types.t_f64
+    case .Pointer:
+        target = x.type
+    case .Proc:
+        if !u.c_call {
+            error(c, n.span, "cannot pass a Seam procedure to C; its type needs #c_call")
+            return false
+        }
+        target = x.type
+    case .Bool, .Untyped_Bool:
+        error(c, n.span, "cannot pass bool to a C variadic parameter; use cast(s32)")
+        return false
+    case .String, .Untyped_String:
+        error(c, n.span, "cannot pass a string to a C variadic parameter; pass a *u8 such as 's.data'")
+        return false
+    case:
+        error(c, n.span, "cannot pass %s to a C variadic parameter", type_name(x.type))
+        return false
+    }
+    if types.is_untyped(x.type) {
+        return convert(c, x, target, n)
+    }
+    if target != x.type {
+        if x.mode == .Const {
+            set_const(c, x, n, x.value, target)
+        } else {
+            set_convert(c, n, target)
+            x.mode = .Value
+            x.type = target
+        }
+    }
+    return true
 }
 
 @(private)

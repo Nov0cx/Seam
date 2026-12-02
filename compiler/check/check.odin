@@ -208,6 +208,7 @@ Call_Plan :: struct {
     variadic_param:  int,         // -1 if none
     variadic_spread: ^ast.Node,   // non-nil when variadic parameter is passed via ..slice/array
     variadic_elems:  []^ast.Node, // individual variadic argument expressions in order
+    c_var_args:      []^ast.Node, // #c_variadic: the arguments after the parameters, converted to their promoted types
 }
 
 // A call of a user operator procedure for a Binary, Unary or Index node.
@@ -1067,9 +1068,17 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
         return types.t_invalid
     }
     is_c_call := false
+    c_variadic_d: ^ast.Directive
     for d in pt.directives {
         if d.name == "c_call" {
             is_c_call = true
+            continue
+        }
+        if d.name == "c_variadic" {
+            if !is_foreign {
+                error(c, d.span, "'#c_variadic' is only allowed on a #foreign procedure")
+            }
+            c_variadic_d = d
             continue
         }
         if d.name == "foreign" {
@@ -1097,11 +1106,19 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
     defer c.has_context, c.c_call_sig = saved_has_context, saved_c_call_sig
     params      := make([]^types.Type, len(pt.params), context.temp_allocator)
     is_variadic := false
+    c_variadic  := false
     for f, i in pt.params {
         if f.type != nil {
             if vt, is_var := f.type.derived.(^ast.Variadic_Type); is_var {
                 if vt.elem == nil {
-                    not_supported(c, vt, "C variadic '..'")
+                    // 'args: ..': C varargs, not a parameter of the Seam type.
+                    if i != len(pt.params) - 1 {
+                        error(c, f.span, "a variadic parameter must be the last parameter")
+                    } else if c_variadic_d == nil {
+                        error(c, vt.span, "a C variadic parameter '..' needs a #foreign #c_variadic procedure")
+                    } else if is_foreign {
+                        c_variadic = true
+                    }
                     params[i] = types.t_invalid
                     continue
                 }
@@ -1146,6 +1163,12 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
         }
     }
+    if c_variadic_d != nil && is_foreign && !c_variadic {
+        error(c, c_variadic_d.span, "'#c_variadic' needs a last parameter without a type, such as 'args: ..'")
+    }
+    if c_variadic {
+        params = params[:len(params) - 1]
+    }
     results := make([]^types.Type, len(pt.results), context.temp_allocator)
     for f, i in pt.results {
         results[i] = check_field(c, f)
@@ -1156,7 +1179,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
     if len(results) == 1 && results[0] == types.t_void {
         results = nil
     }
-    return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call)
+    return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call, c_variadic = c_variadic)
 }
 
 // name :: (...) #foreign lib ["symbol"]; a procedure without a body that calls a C function.

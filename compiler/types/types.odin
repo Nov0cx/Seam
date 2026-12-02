@@ -53,6 +53,7 @@ Type :: struct {
     is_flags:    bool,          // Enum (enum_flags)
     is_variadic: bool,          // Proc (last param is variadic ..T, stored as [] T)
     c_call:      bool,          // Proc: #c_call, no hidden context parameter
+    c_variadic:  bool,          // Proc: #c_variadic, C varargs after params
     is_any:      bool,          // built-in Any struct
     no_copy:     bool,          // Struct, Union (#no_copy)
     name:        string,        // primitives, structs, unions and enums
@@ -342,9 +343,9 @@ array_of :: proc(t: ^Table, elem: ^Type, len: int) -> ^Type {
     return a
 }
 
-proc_type :: proc(t: ^Table, params, results: []^Type, is_variadic := false, c_call := false) -> ^Type {
+proc_type :: proc(t: ^Table, params, results: []^Type, is_variadic := false, c_call := false, c_variadic := false) -> ^Type {
     for p in t.procs {
-        if p.is_variadic == is_variadic && p.c_call == c_call && same_list(p.params, params) && same_list(p.results, results) {
+        if p.is_variadic == is_variadic && p.c_call == c_call && p.c_variadic == c_variadic && same_list(p.params, params) && same_list(p.results, results) {
             return p
         }
     }
@@ -354,6 +355,7 @@ proc_type :: proc(t: ^Table, params, results: []^Type, is_variadic := false, c_c
         results     = clone(t, results),
         is_variadic = is_variadic,
         c_call      = c_call,
+        c_variadic  = c_variadic,
         size        = POINTER_SIZE,
         align       = POINTER_SIZE,
         complete    = true,
@@ -635,6 +637,9 @@ write :: proc(b: ^strings.Builder, t: ^Type) {
             } else {
                 write(b, pt)
             }
+        }
+        if t.c_variadic {
+            strings.write_string(b, len(t.params) > 0 ? ", .." : "..")
         }
         strings.write_byte(b, ')')
         if len(t.results) > 0 {

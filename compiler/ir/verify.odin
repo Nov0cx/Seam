@@ -692,6 +692,15 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         call_args := instr.args[1:]
         with_ctx  := has_context_param(v.m, pt)
         expected  := len(pt.params) + (with_ctx ? 1 : 0)
+        if pt.c_variadic && len(call_args) > expected {
+            // C varargs: registers or procedures, so that each one has a type.
+            for arg, ai in call_args[expected:] {
+                if _, typed := direct_value_type(pv, arg); !typed {
+                    verror(v, "proc %s, b%d[%d]: C variadic argument %d has no type", p.name, bi, ii, expected + ai)
+                }
+            }
+            call_args = call_args[:expected]
+        }
         if len(call_args) != expected {
             verror(v, "proc %s, b%d[%d]: call has %d arguments, expected %d", p.name, bi, ii, len(call_args), expected)
         } else {
