@@ -37,7 +37,7 @@ Seam is built in seven phases. Each phase only depends on earlier ones, so every
 | 4. Metaprogramming | `#insert`, syntax trees, typed code, macros |
 | 5. Dynamic interfaces | Dispatch tables, selection, partial-type layout, lifecycle checks |
 | 6. Advanced interfaces | Wrappers, `#forward`, generated interfaces, runtime plugins |
-| 7. Ecosystem | C header parser, tooling, debugger, formatter, package and build ecosystem |
+| 7. Ecosystem | C header parser, SIMD, shader module, tooling, debugger, formatter, documentation, package and build ecosystem |
 
 Typed notes and `#compiles` sit in phase 2 because phase 3 already relies on them: `#where`, `@creates` / `@destroys` and the interface tests use them.
 
@@ -737,7 +737,7 @@ Api_Spec :: struct {
 
 **Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `check_all_implementations` by checking that impls behave the same, not only that they compile.
 
-**Library features via `#insert`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature.
+**Library features via `#insert` and `Typed_Code`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature. A shader module reads `Typed_Code` and `Type_Info` at compile time to emit SPIR-V, HLSL/DXIL, MSL and GLSL from Seam procedures and structs.
 
 ## Macros
 
@@ -947,6 +947,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
 | Thread-local storage | `#thread_local` on global variables |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
+| Shaders in Seam | Standard module using `Typed_Code` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
+| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
@@ -998,3 +1000,4 @@ The forms differ when the interface changes: a changed signature is a compile er
 
 - [ ] Language name and file extensions: final choice.
 - [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.
+- [ ] SIMD syntax: exact syntax for portable SIMD vector types and target intrinsics (before stage F).

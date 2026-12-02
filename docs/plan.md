@@ -33,6 +33,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
 | Thread-local storage | `#thread_local` on global variables |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
+| Shaders in Seam | Standard module using `Typed_Code` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
+| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
 | Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
 | Hot reload | `#dynamic` plugin impls support `reload(.ENTRY, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
@@ -403,13 +405,37 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`
 - [ ] Hot reload for `#dynamic` plugin impls: `reload(.ENTRY, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
 
+### SIMD
+
+- [ ] Portable SIMD vector types: syntax (see open questions), layout and alignment, lane access and swizzles, arithmetic, bitwise and comparison operations
+- [ ] Seam IR vector types and instructions; interpreter support
+- [ ] Portable `Simd` standard module: shuffles, blends, horizontal reductions, masked load and store, FMA, conversions
+- [ ] Target intrinsics module (`x86_64` SSE2, SSE4.1, AVX, AVX2 and FMA, gated with `#if`)
+- [ ] LLVM backend: vector types, vector instructions and target intrinsics
+- [ ] x86-64 backend: XMM/YMM register allocation, SSE/AVX instruction selection and encoding (checked against `llvm-mc --show-encoding`)
+- [ ] Tests across the interpreter, LLVM and x86-64 backends
+
+### Shaders in Seam (standard modules)
+
+- [ ] `Shader` standard module (`zlib`): write vertex, fragment, compute and mesh shaders in Seam with `Typed_Code`, structs and typed notes (`@location`, `@binding`, `@builtin`, `@workgroup_size`)
+- [ ] Shader subset validation at compile time: reject recursion, dynamic allocation, raw pointers, `context` use and unsupported host calls with errors at `#caller_location`
+- [ ] Emitters from `Typed_Code` and `Type_Info` for SPIR-V (Vulkan), HLSL/DXIL (D3D12), MSL (Metal) and GLSL (OpenGL)
+- [ ] Host and shader struct layout checks (`std140`, `std430` and push constants)
+- [ ] Integration with `#compile_time` `Gfx.compile_shader` for static and `#dynamic` bindings
+- [ ] Tests: validate generated SPIR-V, DXIL, MSL and GLSL outputs with target shader tools and `Gfx` conformance tests
+
 ### Phase 7: Ecosystem
 
 - [ ] C header parser: `c_bindings` with layout asserts
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support
-- [ ] build ecosystem
+- [ ] Documentation generator tool written in Seam: builds `html` and `pdf` from Markdown sources, with Seam syntax highlighting and checked code examples
+- [ ] Language specification (`md`, `html`, `pdf`)
+- [ ] User documentation (`md`, `html`, `pdf`): language guide, interfaces, metaprogramming, standard modules, CLI and build reference
+- [ ] Tutorial (`html`): step-by-step guide to Seam
+- [ ] Agent reference (`md` / `llms.txt`): compact single-file guide with syntax tables, type and interface rules, standard library signatures, and differences from Jai, Odin and C, with checked snippets
+- [ ] Build ecosystem
 
 ## Open questions
 
@@ -418,3 +444,4 @@ Language questions are in the design document ("Open"). They must be decided wit
 | Question | Needed before |
 | --- | --- |
 | Bootstrap after the swap | Stage D |
+| SIMD syntax | Stage F |
