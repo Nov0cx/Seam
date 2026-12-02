@@ -143,14 +143,20 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
         } else if at(p, .Open_Brace) {
             d.block = parse_block(p)
         } else {
+            saved := p.ctx
+            p.ctx.in_type = false
             d.operand = parse_unary(p)
+            p.ctx = saved
         }
 
     case "code":
         if at(p, .Open_Brace) {
             d.block = parse_block(p)
         } else {
+            saved := p.ctx
+            p.ctx.in_type = false
             d.operand = parse_unary(p)
+            p.ctx = saved
         }
 
     case "insert":

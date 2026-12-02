@@ -19,7 +19,7 @@ Expr_Ctx :: struct {
     allow_switch: bool, // "x == {" starts a switch
     no_compound:  bool, // in "[N] T.{}" the literal belongs to the array type
     in_list:      bool, // in a list a "," never continues the results of a proc type
-    in_type:      bool, // inside a type position: "(...) -> ..." never consumes a following "{"
+    in_type:      bool, // inside a type position: "(...)" is a proc type and never consumes a following "{"
 }
 
 @(private)
@@ -1115,10 +1115,14 @@ parse_ifx :: proc(p: ^Parser) -> ^ast.Node {
 // Procedures and types
 // ---------------------------------------------------------------------------
 
-// At '(': a procedure when the list is empty, starts like a named parameter,
-// or is followed after its matching ')' by '->'.
+// At '(': a procedure when in a type position, when the list is empty,
+// when it starts like a named parameter, or when followed after its matching ')'
+// by '->' or a procedure directive.
 @(private)
 is_proc_start :: proc(p: ^Parser) -> bool {
+    if p.ctx.in_type {
+        return true
+    }
     #partial switch peek(p, 1) {
     case .Close_Paren, .Dollar, .Using, .Dot_Dot:
         return true
@@ -1128,11 +1132,11 @@ is_proc_start :: proc(p: ^Parser) -> bool {
             return true
         }
     }
-    return is_arrow_after_parens(p)
+    return has_proc_trailer_after_parens(p)
 }
 
 @(private)
-is_arrow_after_parens :: proc(p: ^Parser) -> bool {
+has_proc_trailer_after_parens :: proc(p: ^Parser) -> bool {
     depth := 0
     for j := p.i; j < len(p.tokens); j += 1 {
         #partial switch p.tokens[j].kind {
@@ -1141,7 +1145,11 @@ is_arrow_after_parens :: proc(p: ^Parser) -> bool {
         case .Close_Paren:
             depth -= 1
             if depth == 0 {
-                return j + 1 < len(p.tokens) && p.tokens[j + 1].kind == .Arrow
+                if j + 1 >= len(p.tokens) {
+                    return false
+                }
+                next_tok := p.tokens[j + 1]
+                return next_tok.kind == .Arrow || (next_tok.kind == .Directive && is_proc_directive(next_tok.text))
             }
         case .EOF:
             return false

@@ -74,6 +74,15 @@ procedures :: proc(t: ^testing.T) {
     expect_tree(t, "y := #force_inline f(x) + 1;", "(:= (y) _ (+ (#force_inline (call f x)) 1))")
     expect_tree(t, "#force_inline a.f();", "(#force_inline (call (. a f)))")
     expect_tree(t, "f :: (x: u64) -> *void #foreign libc \"malloc\";", "(:: (f) _ (proc-type ((x u64)) -> ((_ (* void))) (#foreign libc \"malloc\")))")
+    // Unnamed procedure types in type positions and with procedure directive trailers.
+    expect_tree(t, "f: (s32) #c_call = p;", "(:= (f) (proc-type ((_ s32)) -> () (#c_call)) p)")
+    expect_tree(t, "f: (s32) = p;", "(:= (f) (proc-type ((_ s32)) -> ()) p)")
+    expect_tree(t, "f: (s32, *u8) #c_call;", "(: (f) (proc-type ((_ s32) (_ (* u8))) -> () (#c_call)))")
+    expect_tree(t, "F :: (s32) #c_call;", "(:: (F) _ (proc-type ((_ s32)) -> () (#c_call)))")
+    expect_tree(t, "x := cast((s32) #c_call) p;", "(:= (x) _ (cast (proc-type ((_ s32)) -> () (#c_call)) p))")
+    expect_tree(t, "a: [(1 + 2)] (s32) #c_call;", "(: (a) ([(paren (+ 1 2))] (proc-type ((_ s32)) -> () (#c_call))))")
+    expect_tree(t, "x: #run (1 + 2);", "(: (x) (#run (paren (+ 1 2))))")
+    expect_tree(t, "x: s32 = (1 + 2);", "(:= (x) s32 (paren (+ 1 2)))")
 }
 
 @(test)
