@@ -71,7 +71,7 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
                 check_stmt(c, v.operand)
                 return
             }
-        case "scope_file", "scope_export", "load", "module_parameters":
+        case "scope_file", "scope_export", "load", "module_parameters", "add_context":
             error(c, n.span, "#%s is only allowed at file scope", v.name)
             return
         }
@@ -79,7 +79,7 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
     case ^ast.Using:
         not_supported(c, n, "'using'")
     case ^ast.Push_Context:
-        not_supported(c, n, "'push_context'")
+        check_push_context(c, v)
     case ^ast.Backtick_Stmt:
         not_supported(c, n, "a backtick statement")
     case ^ast.Bad:
@@ -736,6 +736,8 @@ terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         return v.body != nil && v.else_stmt != nil && terminates(c, v.body) && terminates(c, v.else_stmt)
     case ^ast.Directive:
         return v.name == "no_bounds_check" && v.operand != nil && terminates(c, v.operand)
+    case ^ast.Push_Context:
+        return terminates(c, v.body)
     }
     return false
 }
@@ -911,6 +913,8 @@ stmt_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         return false
     case ^ast.Defer:
         return !v.is_err && stmt_always_calls_cold(c, v.stmt)
+    case ^ast.Push_Context:
+        return expr_always_calls_cold(c, v.expr) || stmt_always_calls_cold(c, v.body)
     case ^ast.Directive:
         return v.name == "no_bounds_check" && stmt_always_calls_cold(c, v.operand)
     case ^ast.If:
@@ -985,6 +989,8 @@ stmt_may_exit_early :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         return false
     case ^ast.Directive:
         return v.name == "no_bounds_check" && stmt_may_exit_early(c, v.operand)
+    case ^ast.Push_Context:
+        return expr_may_exit_early(v.expr) || stmt_may_exit_early(c, v.body)
     case ^ast.If:
         if v.is_static {
             if taken, ok := c.out.static_ifs[v]; ok {
@@ -1072,4 +1078,33 @@ expr_may_exit_early :: proc(n: ^ast.Node) -> bool {
         return expr_may_exit_early(v.cond) || expr_may_exit_early(v.then_expr) || expr_may_exit_early(v.else_expr)
     }
     return false
+}
+
+// push_context x { ... }: x becomes the context of the block.
+@(private)
+check_push_context :: proc(c: ^Checker, v: ^ast.Push_Context) {
+    ctx_t := c.out.context_type
+    if !ctx_t.complete {
+        if !c.final_pass {
+            yield_type_complete(c, ctx_t)
+            return
+        }
+        error(c, v.span, "the Context type is not complete here")
+        return
+    }
+    x := check_expr(c, v.expr, ctx_t)
+    if c.yielded {
+        return
+    }
+    if x.mode != .Invalid {
+        if x.mode == .Var && x.type == ctx_t {
+            c.out.push_aliases[v] = true
+        } else if use_as_value(c, &x, v.expr) && !is_bad(x) && convert(c, &x, ctx_t, v.expr) {
+            c.out.push_aliases[v] = false
+        }
+    }
+    saved := c.has_context
+    c.has_context = true
+    check_body(c, v.body)
+    c.has_context = saved
 }

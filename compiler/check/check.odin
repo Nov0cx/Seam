@@ -53,6 +53,7 @@ Entity_Kind :: enum u8 {
     Module,
     Field_Alias,  // field brought into scope by a 'using' parameter
     Overload_Set, // procedures with the same name in one scope
+    Context,      // the implicit 'context'
 }
 
 Field_Step :: struct {
@@ -241,6 +242,8 @@ Checked_File :: struct {
     static_ifs:       map[^ast.Node]bool,
     branch_hints:     map[^ast.Node]ast.Branch_Hint, // effective hint for If, Ifx and Case_Clause
     globals:          [dynamic]^Entity,
+    push_aliases:     map[^ast.Push_Context]bool, // true when the operand is addressable and becomes the context
+    context_type:     ^types.Type,
     table:            types.Table,
 }
 
@@ -254,6 +257,8 @@ Check_Context :: struct {
     proc_info:   ^Proc_Info,
     loop_depth:  int,
     defer_depth: int,
+    has_context: bool, // false at file scope and in #c_call procedures outside of push_context
+    c_call_sig:  bool, // checking the parameters of a #c_call procedure
 }
 
 @(private)
@@ -302,6 +307,18 @@ Checker :: struct {
     trial_cost:          int,
     index_addr:          ^ast.Index,           // the Index node that must give an address ('*a[i]', 'a[i] += v')
     poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
+    // Implicit context.
+    add_contexts:        [dynamic]Pending_Add_Context,
+    context_queued:      bool, // the Context_Type task exists; later #add_context is an error
+}
+
+@(private)
+Pending_Add_Context :: struct {
+    directive: ^ast.Directive,
+    decl:      ^ast.Decl,
+    file:      ^source.Source_File,
+    scope:     ^Scope,
+    module:    ^Module,
 }
 
 // Checks a program starting from its entry file, following #load and #import directives.
@@ -337,7 +354,10 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.fors = make(map[^ast.For]For_Info)
     out.static_ifs = make(map[^ast.Node]bool)
     out.branch_hints = make(map[^ast.Node]ast.Branch_Hint)
+    out.push_aliases = make(map[^ast.Push_Context]bool)
     types.init(&out.table)
+    out.context_type = types.new_struct(&out.table, "Context")
+    out.context_type.symbol_name = "Context"
 
     src_alloc   := opts.source_allocator.procedure != nil ? opts.source_allocator : allocator
     parse_alloc := opts.parse_allocator.procedure != nil ? opts.parse_allocator : allocator
@@ -367,8 +387,9 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
         arg_cache           = make(map[^ast.Node]Operand),
         spec_converts       = make([dynamic]^ast.Node),
+        add_contexts        = make([dynamic]Pending_Add_Context),
     }
-    c.universe = make_universe(&out.table)
+    c.universe = make_universe(&out.table, out.context_type)
 
     root_canon := canonical_path(file.path)
     c.source_files[root_canon] = file
@@ -408,7 +429,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
 }
 
 @(private)
-make_universe :: proc(table: ^types.Table) -> ^Scope {
+make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope {
     s := new_scope(nil)
     for p in types.primitives {
         add_builtin_entity(s, {kind = .Type, name = p.name, type = p.type})
@@ -422,6 +443,8 @@ make_universe :: proc(table: ^types.Table) -> ^Scope {
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Array", type = table.t_type_info_array})
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Distinct", type = table.t_type_info_distinct})
     add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})
+    add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
+    add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
     // @Incomplete: print and assert move to Core module when ..Any exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
     add_builtin_entity(s, {kind = .Builtin, name = "assert", builtin = .Assert})
@@ -1013,7 +1036,12 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
         error(c, pt.span, "a procedure type cannot be polymorphic")
         return types.t_invalid
     }
+    is_c_call := false
     for d in pt.directives {
+        if d.name == "c_call" {
+            is_c_call = true
+            continue
+        }
         if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric") {
             continue
         }
@@ -1023,6 +1051,10 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
         }
         not_supported(c, d, "this procedure directive")
     }
+    // Default values are evaluated in the caller; a #c_call procedure has no context for them.
+    saved_has_context, saved_c_call_sig := c.has_context, c.c_call_sig
+    c.has_context, c.c_call_sig = !is_c_call, is_c_call
+    defer c.has_context, c.c_call_sig = saved_has_context, saved_c_call_sig
     params      := make([]^types.Type, len(pt.params), context.temp_allocator)
     is_variadic := false
     for f, i in pt.params {
@@ -1084,7 +1116,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
     if len(results) == 1 && results[0] == types.t_void {
         results = nil
     }
-    return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic)
+    return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call)
 }
 
 @(private)
@@ -1130,7 +1162,7 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
 
 @(private)
 check_default :: proc(c: ^Checker, op: Operand, node: ^ast.Node) {
-    if op.mode != .Const && op.mode != .Invalid && resolve_const_proc_lit(c, node) == nil {
+    if op.mode != .Const && op.mode != .Invalid && resolve_const_proc_lit(c, node) == nil && !is_context_expr(c, node) {
         error(c, node.span, "a default value must be a constant")
     }
 }
@@ -1146,6 +1178,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.proc_info = info
     c.loop_depth = 0
     c.defer_depth = 0
+    c.has_context = !info.type.c_call
     for e in info.params {
         if e != nil {
             add_entity(c, e)
@@ -1252,4 +1285,19 @@ mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
 @(private)
 type_name :: proc(t: ^types.Type) -> string {
     return types.to_string(t, context.temp_allocator)
+}
+
+// True for 'context' and field selections of it: a parameter default the caller evaluates.
+@(private)
+is_context_expr :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    #partial switch v in n.derived {
+    case ^ast.Ident:
+        e := c.out.uses[v]
+        return e != nil && e.kind == .Context
+    case ^ast.Paren:
+        return is_context_expr(c, v.expr)
+    case ^ast.Selector:
+        return c.out.module_selectors[v] == nil && is_context_expr(c, v.expr)
+    }
+    return false
 }

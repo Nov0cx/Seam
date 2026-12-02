@@ -331,6 +331,8 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 }
             case "load":
                 handle_load(c, s, mod, queue)
+            case "add_context":
+                collect_add_context(c, s, mod, fscope)
             case:
                 not_supported_at_file_scope(c, stmt)
             }
@@ -793,4 +795,21 @@ instance_key :: proc(canon: string, params: []Module_Param, values: []Value) -> 
         strings.write_byte(&b, 0)
     }
     return strings.to_string(b)
+}
+
+@(private)
+collect_add_context :: proc(c: ^Checker, d: ^ast.Directive, mod: ^Module, fscope: ^Scope) {
+    decl: ^ast.Decl
+    if d.operand != nil {
+        decl, _ = d.operand.derived.(^ast.Decl)
+    }
+    if decl == nil || decl.is_constant {
+        error(c, d.span, "#add_context needs a field declaration: '#add_context name: T = default;'")
+        return
+    }
+    if c.context_queued {
+        error(c, d.span, "#add_context comes after the Context type is complete")
+        return
+    }
+    append(&c.add_contexts, Pending_Add_Context{directive = d, decl = decl, file = c.file, scope = fscope, module = mod})
 }

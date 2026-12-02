@@ -493,6 +493,26 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
             return entity_operand(c, members[0], use_node)
         }
         return {mode = .Overloaded, overloads = members}
+    case .Context:
+        if !c.has_context {
+            if c.c_call_sig {
+                error(c, use_node.span, "a default value of a #c_call procedure cannot use 'context'")
+            } else if c.proc_info != nil {
+                error(c, use_node.span, "'context' is not available in a #c_call procedure; use push_context")
+            } else {
+                error(c, use_node.span, "'context' is only available inside a procedure")
+            }
+            return invalid()
+        }
+        if !e.type.complete {
+            if !c.final_pass {
+                yield_type_complete(c, e.type)
+                return invalid()
+            }
+            error(c, use_node.span, "the Context type is not complete here")
+            return invalid()
+        }
+        return {mode = .Var, type = e.type}
     }
     return invalid()
 }
@@ -1219,6 +1239,9 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
     if pt.kind != .Proc {
         error(c, v.expr.span, "cannot call a value of type %s", type_name(callee.type))
         return invalid()
+    }
+    if !pt.c_call {
+        check_call_has_context(c, v)
     }
 
     fields         := proc_fields(c, v.expr)
@@ -3236,4 +3259,22 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
     et := types.new_enum(&c.out.table, name, backing, members[:], is_flags = v.is_flags)
     et.symbol_name = nominal_symbol_name(c.module, name)
     return et
+}
+
+// A call of a procedure that is not #c_call passes the context, so the caller must have one.
+@(private)
+check_call_has_context :: proc(c: ^Checker, v: ^ast.Call) {
+    if c.proc_info != nil && !c.has_context {
+        error(c, v.span, "this call needs a context, but a #c_call procedure has none; use push_context")
+    }
+}
+
+@(private)
+has_proc_directive :: proc(pt: ^ast.Proc_Type, name: string) -> bool {
+    for d in pt.directives {
+        if d.name == name {
+            return true
+        }
+    }
+    return false
 }

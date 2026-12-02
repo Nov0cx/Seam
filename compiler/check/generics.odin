@@ -716,7 +716,7 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
             force_inline_dir = d
         case "cold":
             cold_dir = d
-        case "symmetric":
+        case "symmetric", "c_call":
         case:
             not_supported(c, d, "this procedure directive")
         }
@@ -839,6 +839,9 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
     if v.trailing != nil {
         not_supported(c, v.trailing, "a trailing block")
         return invalid()
+    }
+    if !has_proc_directive(tmpl.lit.type, "c_call") {
+        check_call_has_context(c, v)
     }
 
     pt         := tmpl.lit.type

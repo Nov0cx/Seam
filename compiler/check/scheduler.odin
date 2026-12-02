@@ -21,6 +21,7 @@ Task_Kind :: enum u8 {
     Proc_Body,
     Static_If,
     Bare_Import,
+    Context_Type, // lays out Context after all #add_context directives are known
 }
 
 @(private)
@@ -273,7 +274,13 @@ run_scheduler :: proc(c: ^Checker) {
             continue
         }
 
-        // 2. If declaration/producer tasks are stalled before procedures start,
+        // 2. When no producer can add an #add_context field, lay out Context.
+        if !c.context_queued && len(c.ready_decls) == 0 && c.open_producers == 0 && !has_waiting_import_decl(c) {
+            queue_context_task(c)
+            continue
+        }
+
+        // 3. If declaration/producer tasks are stalled before procedures start,
         // give any stall hook a chance to inject declarations, or break the stall.
         if has_waiting_decl_task(c) {
             if try_stall_hook(c) {
@@ -284,7 +291,7 @@ run_scheduler :: proc(c: ^Checker) {
             }
         }
 
-        // 3. Run ready procedure body tasks.
+        // 4. Run ready procedure body tasks.
         if len(c.ready_procs) > 0 {
             t := c.ready_procs[0]
             ordered_remove(&c.ready_procs, 0)
@@ -295,7 +302,11 @@ run_scheduler :: proc(c: ^Checker) {
             continue
         }
 
-        // 4. All ready queues are empty: check if any tasks remain paused.
+        // 5. All ready queues are empty: check if any tasks remain paused.
+        if !c.context_queued {
+            queue_context_task(c)
+            continue
+        }
         if !has_any_waiting_task(c) {
             break
         }
@@ -354,6 +365,9 @@ break_decl_stall :: proc(c: ^Checker) -> bool {
     earliest_producer: ^Task
     for t in c.tasks {
         if t.done || t.in_queue || t.kind == .Proc_Body {
+            continue
+        }
+        if !c.context_queued && t.waiting.kind == .Type_Complete && t.waiting.type == c.out.context_type {
             continue
         }
         if earliest == nil {
@@ -469,6 +483,8 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
         run_static_if_task(c, t.static_if)
     case .Bare_Import:
         run_bare_import_task(c, t.bare_import)
+    case .Context_Type:
+        run_context_task(c)
     }
 
     if c.yielded {
@@ -544,4 +560,62 @@ run_bare_import_task :: proc(c: ^Checker, imp: Pending_Import) {
         }
     }
     finish_producer(c, imp.module)
+}
+
+// True while a named import declaration waits: its module can still add #add_context fields.
+@(private)
+has_waiting_import_decl :: proc(c: ^Checker) -> bool {
+    for t in c.tasks {
+        if t.done || t.kind != .Top_Decl || t.entity == nil || t.entity.decl == nil {
+            continue
+        }
+        d := t.entity.decl
+        if t.entity.index < len(d.values) {
+            if dir, is_dir := d.values[t.entity.index].derived.(^ast.Directive); is_dir && dir.name == "import" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+@(private)
+queue_context_task :: proc(c: ^Checker) {
+    c.context_queued = true
+    enqueue_task(c, new_task(c, .Context_Type))
+}
+
+// Lays out Context: the built-in fields, then the #add_context fields in the order they were found.
+@(private)
+run_context_task :: proc(c: ^Checker) {
+    saved := c.ctx
+    defer c.ctx = saved
+
+    t := c.out.context_type
+    append(&c.active_types, t)
+    defer pop(&c.active_types)
+
+    fields     := make([dynamic]types.Field)
+    defaults   := make([dynamic]Pending_Field_Default, context.temp_allocator)
+    used_names := make(map[string]bool, context.temp_allocator)
+    append(&fields, types.Field{name = "thread_index", type = types.t_u32})
+    used_names["thread_index"] = true
+
+    for ac in c.add_contexts {
+        c.file = ac.file
+        c.file_scope = ac.scope
+        c.scope = ac.scope
+        c.module = ac.module
+        c.proc_info = nil
+        c.has_context = false
+        check_struct_members(c, {ac.decl}, &fields, &defaults, &used_names, is_union = false)
+        if c.yielded {
+            return
+        }
+    }
+    types.set_fields(t, fields[:])
+    for def in defaults {
+        c.out.field_defaults[{t, def.index}] = def.expr
+    }
+    wake_type_waiters(c, t)
 }
