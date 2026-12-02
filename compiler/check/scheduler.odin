@@ -462,8 +462,14 @@ report_entity_cycle :: proc(c: ^Checker, t: ^Task) {
 
 @(private)
 run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
-    diag_mark := len(c.diags.list)
-    err_mark  := c.diags.error_count
+    out_diags  := c.out_diags
+    task_diags := diag.Diagnostics{
+        list      = make([dynamic]diag.Diagnostic, out_diags.allocator),
+        allocator = out_diags.allocator,
+    }
+    defer delete(task_diags.list)
+    c.diags = &task_diags
+    defer c.diags = out_diags
 
     c.yielded = false
     c.wait = {}
@@ -488,8 +494,10 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
     }
 
     if c.yielded {
-        // Roll back any diagnostics emitted during the aborted attempt.
-        diag.truncate(c.diags, diag_mark, err_mark)
+        // Drop diagnostics from the aborted attempt; module-loading diagnostics already went to out_diags.
+        for d in task_diags.list {
+            delete(d.message, task_diags.allocator)
+        }
         c.yielded = false
         w := c.wait
         c.wait = {}
@@ -497,6 +505,10 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
         return
     }
 
+    for d in task_diags.list {
+        append(&out_diags.list, d)
+    }
+    out_diags.error_count += task_diags.error_count
     t.done = true
     t.waiting = {}
 }

@@ -3413,11 +3413,16 @@ check_call_has_context :: proc(c: ^Checker, v: ^ast.Call) {
 }
 
 @(private)
-has_proc_directive :: proc(pt: ^ast.Proc_Type, name: string) -> bool {
+find_proc_directive :: proc(pt: ^ast.Proc_Type, name: string) -> ^ast.Directive {
     for d in pt.directives {
         if d.name == name {
-            return true
+            return d
         }
     }
-    return false
+    return nil
+}
+
+@(private)
+has_proc_directive :: proc(pt: ^ast.Proc_Type, name: string) -> bool {
+    return find_proc_directive(pt, name) != nil
 }

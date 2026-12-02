@@ -602,8 +602,11 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     schema, has_schema := c.module_schemas[canon]
     first_root: ^ast.File
     if !has_schema {
+        saved_diags := c.diags
+        c.diags = c.out_diags
         first_root = parse_file_timed(c, entry_file)
         schema = extract_module_schema(c, entry_file, first_root)
+        c.diags = saved_diags
         c.module_schemas[canon] = schema
     }
 
@@ -641,7 +644,13 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     defer c.import_depth -= 1
 
     // Reuse first_root if this is the first instance of this module; otherwise parse fresh AST nodes.
-    load_module(c, mod, entry_file, first_root, schema, param_values)
+    // Module loading is cached permanently, so its diagnostics go directly to out_diags.
+    {
+        saved_diags := c.diags
+        c.diags = c.out_diags
+        defer c.diags = saved_diags
+        load_module(c, mod, entry_file, first_root, schema, param_values)
+    }
     return mod
 }
 

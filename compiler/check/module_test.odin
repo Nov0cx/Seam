@@ -24,14 +24,14 @@ make_temp_project :: proc(t: ^testing.T, tag: string, files: []File_Spec, loc :=
     }
     root, _ := os.join_path({tmp, fmt.tprintf("seam-mod-test-%s-%d", tag, os.get_pid())}, context.temp_allocator)
     os.remove_all(root)
-    if mk_err := os.make_directory_all(root); mk_err != nil {
+    if mk_err := os.make_directory_all(root); mk_err != nil && !(mk_err == .Exist && os.is_directory(root)) {
         testing.fail_now(t, "cannot create temp project directory", loc)
     }
     for f in files {
         full, _ := os.join_path({root, f.rel_path}, context.temp_allocator)
         dir, _  := os.split_path(full)
-        if dir != "" {
-            if derr := os.make_directory_all(dir); derr != nil {
+        if dir != "" && !os.is_directory(dir) {
+            if derr := os.make_directory_all(dir); derr != nil && !(derr == .Exist && os.is_directory(dir)) {
                 testing.fail_now(t, fmt.tprintf("cannot create dir for %s", f.rel_path), loc)
             }
         }
@@ -480,4 +480,18 @@ overloads_across_imports :: proc(t: ^testing.T) {
     expect_project_ok(t, root, "ok.sm")
     expect_project_error(t, root, "ambiguous.sm", "the call of 'same' is ambiguous")
     expect_project_error(t, root, "constant.sm", "'c' is ambiguous")
+}
+
+@(test)
+module_main_c_call_and_proc_body_add_context :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+    root := make_temp_project(t, "ctx_rules", {
+        {"modules/Mod_Main/mod_main.sm", "main :: () #c_call {}\n"},
+        {"modules/Late_Ctx/late_ctx.sm", "#add_context late_val: s32 = 1;\nVAL :: 7;\n"},
+        {"ok_mod_main.sm", "M :: #import \"Mod_Main\";\nmain :: () { M.main(); }\n"},
+        {"proc_import.sm", "main :: () {\n    L :: #import \"Late_Ctx\";\n    _ = L.VAL;\n}\n"},
+    })
+    defer os.remove_all(root)
+    expect_project_ok(t, root, "ok_mod_main.sm")
+    expect_project_error(t, root, "proc_import.sm", "#add_context comes after the Context type is complete")
 }

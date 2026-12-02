@@ -1,6 +1,7 @@
 package check
 
 import "core:log"
+import "core:strings"
 import "core:testing"
 
 import "seam:compiler/diag"
@@ -367,4 +368,46 @@ main :: () {
     expect_error_lines(t, "apply :: (fn: (s64) -> s64, x: s64) -> s64 { return fn(x); }\nmain :: () {\n    k := 1;\n    _ = apply((x: s64) -> s64 { return x + k; }, 5);\n}", 4)
     // assert validation.
     expect_error_lines(t, "main :: () {\n    assert();\n    assert(1);\n    assert(true, 42);\n}", 2, 3, 4)
+}
+
+@(test)
+main_c_call_and_late_add_context :: proc(t: ^testing.T) {
+    // Root top-level main cannot be #c_call (directly, via #foreign, or via alias).
+    expect_error_lines(t, "main :: () #c_call {}", 1)
+    expect_error_lines(t, "libc :: #system_library \"libc\";\nmain :: () #foreign libc;", 2)
+    expect_error_lines(t, "cb :: () #c_call {}\nmain :: cb;", 2)
+    // A local procedure named main can be #c_call.
+    expect_ok(t, "helper :: () { main :: () #c_call {} _ = main; }\nmain :: () { helper(); }")
+
+    // #add_context injected by on_stall after Context is laid out is an error.
+    {
+        defer free_all(context.temp_allocator)
+        State :: struct {
+            injected: bool,
+        }
+        st   := State{}
+        hook := proc(s: ^Session, data: rawptr) -> bool {
+            st := (^State)(data)
+            if st.injected {
+                return false
+            }
+            st.injected = true
+            return inject_source(s, "gen.sm", "#add_context late_field: s32 = 1;\nLATE :: 1;\n")
+        }
+        src   := "main :: () { _ = LATE; }\n"
+        file  := source.make_file("stall_ctx.sm", src, context.temp_allocator)
+        diags: diag.Diagnostics
+        diag.init(&diags, context.temp_allocator)
+        root := parser.parse_file(file, &diags, context.temp_allocator)
+        check_file(file, root, &diags, context.temp_allocator, Options{on_stall = hook, user_data = &st})
+        testing.expect(t, diags.error_count > 0)
+        found := false
+        for d in diags.list {
+            if strings.contains(d.message, "#add_context comes after the Context type is complete") {
+                found = true
+                break
+            }
+        }
+        testing.expect(t, found, "expected late #add_context error from stall hook")
+    }
 }

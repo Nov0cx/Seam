@@ -304,6 +304,7 @@ Check_Context :: struct {
 Checker :: struct {
     using ctx:           Check_Context,
     diags:               ^diag.Diagnostics,
+    out_diags:           ^diag.Diagnostics, // persistent diagnostics; c.diags points to a task buffer during run_task
     out:                 ^Checked_File,
     universe:            ^Scope,
     opts:                Options,
@@ -406,6 +407,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     c := Checker{
         ctx                 = {file = file},
         diags               = diags,
+        out_diags           = diags,
         out                 = out,
         opts                = opts,
         timings             = opts.timings,
@@ -675,6 +677,15 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
     }
     if e.type == nil {
         e.type = types.t_invalid
+    }
+    if e.module != nil && e.module.is_root && e.name == "main" && e.kind == .Proc && e.type.kind == .Proc && e.type.c_call {
+        span := e.span
+        if e.proc_lit != nil && e.decl != nil && e.index < len(e.decl.values) && e.decl.values[e.index] == e.proc_lit {
+            if dir := find_proc_directive(e.proc_lit.type, "c_call"); dir != nil {
+                span = dir.span
+            }
+        }
+        error(c, span, "'main' cannot be #c_call")
     }
     e.state = .Resolved
     wake_entity_waiters(c, e)
