@@ -168,6 +168,8 @@ machine_call :: proc(mach: ^Machine, ref: ir.Proc_Ref, args: []u64) -> bool {
         mach.frames[0].regs[i].bits = a
     }
     if ir.has_context_param(m, p.type) {
+        // The code gets a copy of the default context. Dynamic arrays allocate in data_arena.
+        // @Incomplete: set context.allocator to an allocator of this machine when Context has one (Allocators step).
         ctx_t := m.globals[m.default_context].type
         ctx   := machine_alloc(mach, ctx_t.size, ctx_t.align)
         if ctx == 0 {

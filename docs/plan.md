@@ -238,6 +238,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
 - [ ] Allocators
   - [ ] `Allocator`, `Allocator_Mode`, `Allocator_Proc` as in the design document; `CAPS`
+  - [ ] `#run`: `context.allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
   - [ ] Heap allocator (default `context.allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [ ] Arena with mark / rewind
   - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `Os_Memory` interface
@@ -263,17 +264,17 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Phase 2: Compile-time
 
-- [ ] `#run expr` and `#run -> T { }` in the interpreter
+- [x] `#run expr` and `#run -> T { }` in the interpreter
   - [x] `seam run` builds an executable with LLVM and runs it; the interpreter runs only `#run` code and the test suite
   - [x] Seam IR: data globals (bytes and relocations) in the verifier, printer, interpreter and LLVM backend
   - [x] Interpreter machine: run a procedure, read its result, query memory regions; limits: step count and memory, with an error at the `#run` location
   - [x] Procedure body state in the checker; lazy lowering of only the reachable procedures and globals (`lower_run`)
   - [x] Checker: `#run expr`, `#run -> T { }`, `#run { }`, file-scope `#run f();`; wait for callee bodies; cycles are errors
   - [x] Results become constants or global data; pointers inside results are written as relocated data
-  - [x] Global variables with initializers that are not constant run through `#run` (`@Incomplete` in `check/check.odin`)
+  - [x] Global variables with initializers that are not constant run through `#run`
   - [x] `libffi` in `vendor/libffi/` (Windows x64, Linux x64) and an Odin binding
   - [x] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
-  - [ ] `#run` code gets a compile-time context whose allocators belong to the interpreter
+  - [x] `#run` code gets a compile-time context whose allocators belong to the interpreter (a copy of the default context; dynamic arrays allocate in the interpreter; `context.allocator` follows in the Allocators step)
 - [ ] `#compile_time` procedures; `#assert`
 - [ ] Reflection: full `Type_Info`, `type_info(T)`
 - [ ] Typed notes `@name(args)` with constant arguments, readable through `type_info`
