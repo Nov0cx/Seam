@@ -93,6 +93,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - Each instruction has a source location for line info.
 - Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
 - `zero` is the zero value of every type, also of structs and arrays.
+- A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 - `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 
 The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it.
@@ -556,6 +557,9 @@ Context :: struct {
 | C | `#c_call` procs have no context; callbacks from C restore one with `push_context` |
 | Exported instances | Entry points made by `#export_instance` create a default context on entry, so C callers need nothing extra |
 | Compile time | `#run` code gets a compile-time context whose allocators belong to the interpreter |
+| Writes | `context.x = v` writes through the pointer, so the caller and later callees see it. Code that changes a field for a scope restores it with `defer` |
+| `push_context` operand | An addressable operand becomes the context itself: no copy, and writes in the block change the operand. Any other value is copied into a temporary first |
+| `#add_context` defaults | The default must be a constant. Without a default the field is zero. Field names are unique, also against the built-in fields |
 
 ```
 load_level :: (path: string) -> Level {
@@ -985,6 +989,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
+| Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
+| `push_context` | Aliases an addressable operand; copies any other value |
+| `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields |
+| `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
 
 **Open**
 
