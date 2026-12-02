@@ -6,6 +6,7 @@ import "seam:compiler/ast"
 import "seam:compiler/check"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
+import "seam:compiler/source"
 import "seam:compiler/types"
 
 // The type of an expression before its implicit conversion. An untyped constant gets its default type.
@@ -206,7 +207,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Ident:
         e := l.checked.uses[v]
         if e.kind == .Proc {
-            return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+            return l.proc_refs[e.proc_lit]
         }
         if e.kind == .Field_Alias {
             return emit(l, {op = .Load, type = t}, lower_field_alias_addr(l, e))
@@ -220,6 +221,10 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         return lower_binary(l, v, t)
     case ^ast.Call:
         return lower_call(l, v, t)
+    case ^ast.Directive:
+        if v.name == "force_inline" {
+            return lower_call(l, v.operand.derived.(^ast.Call), t, force_inline = true)
+        }
     case ^ast.Cast:
         from := final_type(l, v.expr)
         if types.underlying(from).kind == .Relative_Ptr && types.underlying(t).kind == .Pointer {
@@ -242,7 +247,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             emit(l, {op = .Store, type = t}, result, a_val)
             cond := lower_truthy(l, a_val, t)
             else_b, done := ir.add_block(l.p), ir.add_block(l.p)
-            emit(l, {op = .Br_If, then_block = done, else_block = else_b}, cond)
+            emit(l, {op = .Br_If, weight = branch_weight(l, v), then_block = done, else_block = else_b}, cond)
             l.block = else_b
             emit(l, {op = .Store, type = t}, result, lower_expr(l, v.else_expr))
             emit(l, {op = .Br, then_block = done})
@@ -252,7 +257,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         result := temp_slot(l, t)
         cond   := lower_expr(l, v.cond)
         then_b, else_b, done := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
-        emit(l, {op = .Br_If, then_block = then_b, else_block = else_b}, cond)
+        emit(l, {op = .Br_If, weight = branch_weight(l, v), then_block = then_b, else_block = else_b}, cond)
         l.block = then_b
         emit(l, {op = .Store, type = t}, result, lower_expr(l, v.then_expr))
         emit(l, {op = .Br, then_block = done})
@@ -266,7 +271,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
             if e.kind == .Proc {
-                return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+                return l.proc_refs[e.proc_lit]
             }
             return emit(l, {op = .Load, type = t}, var_addr(l, e))
         }
@@ -380,24 +385,37 @@ lower_switch_ifx :: proc(l: ^Lowerer, sw: ^ast.Switch, t: ^types.Type) -> ir.Val
 
     body_blocks := make([]ir.Block_Id, len(sw.cases), context.temp_allocator)
     default_idx := -1
+    last_val_ci := -1
     for clause, ci in sw.cases {
         body_blocks[ci] = ir.add_block(l.p)
         if len(clause.values) == 0 {
             default_idx = ci
+        } else {
+            last_val_ci = ci
         }
     }
 
     default_block := default_idx >= 0 ? body_blocks[default_idx] : ir.add_block(l.p)
+    default_w     := default_idx >= 0 ? branch_weight(l, sw.cases[default_idx]) : ir.Branch_Weight.None
 
     for clause, ci in sw.cases {
         if len(clause.values) == 0 {
             continue
         }
-        for val_node in clause.values {
+        cw := branch_weight(l, clause)
+        for val_node, vi in clause.values {
+            w := cw
+            if w == .None {
+                if default_w == .Likely {
+                    w = .Unlikely
+                } else if default_w == .Unlikely && ci == last_val_ci && vi == len(clause.values) - 1 {
+                    w = .Likely
+                }
+            }
             val := lower_expr(l, val_node)
             eq  := emit(l, {op = .Cmp, cmp = .Eq, type = subj_t}, subj, val)
             nxt := ir.add_block(l.p)
-            emit(l, {op = .Br_If, then_block = body_blocks[ci], else_block = nxt}, eq)
+            emit(l, {op = .Br_If, weight = w, then_block = body_blocks[ci], else_block = nxt}, eq)
             l.block = nxt
         }
     }
@@ -966,14 +984,16 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
             chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
             return lower_const_expr(l, chosen, expected_t)
         }
+    case ^ast.Proc_Lit:
+        return l.proc_refs[v]
     case ^ast.Ident:
         e := l.checked.uses[v]
         if e != nil && e.kind == .Proc {
-            return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+            return l.proc_refs[e.proc_lit]
         }
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod && e.kind == .Proc {
-            return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
+            return l.proc_refs[e.proc_lit]
         }
     case ^ast.Compound_Lit:
         t  := expected_t != nil ? expected_t : type_of(l, n)
@@ -1065,7 +1085,123 @@ set_const_path :: proc(l: ^Lowerer, elems: []ir.Value, t: ^types.Type, path: []c
 }
 
 @(private)
-lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
+direct_proc_lit :: proc(l: ^Lowerer, n: ^ast.Node) -> ^ast.Proc_Lit {
+    cur := n
+    for cur != nil {
+        #partial switch v in cur.derived {
+        case ^ast.Paren:
+            cur = v.expr
+            continue
+        case ^ast.Ifx:
+            if v.is_static {
+                cur = l.checked.static_ifs[v] ? v.then_expr : v.else_expr
+                continue
+            }
+            return nil
+        case ^ast.Proc_Lit:
+            return v
+        case ^ast.Ident:
+            e := l.checked.uses[v]
+            return e != nil && e.kind == .Proc ? e.proc_lit : nil
+        case ^ast.Selector:
+            e := l.checked.module_selectors[v]
+            return e != nil && e.kind == .Proc ? e.proc_lit : nil
+        }
+        return nil
+    }
+    return nil
+}
+
+@(private)
+lower_default_arg :: proc(l: ^Lowerer, n: ^ast.Node, param_t: ^types.Type) -> ir.Value {
+    if val, ok := l.checked.values[n]; ok {
+        return const_value(l, val, param_t)
+    }
+    if lit := direct_proc_lit(l, n); lit != nil {
+        return l.proc_refs[lit]
+    }
+    return ir.Zero{}
+}
+
+@(private)
+MAX_INLINE_DEPTH :: 32
+
+@(private)
+can_inline :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> bool {
+    if len(l.inline_frames) >= MAX_INLINE_DEPTH {
+        return false
+    }
+    for active in l.inline_stack {
+        if active == lit {
+            return false
+        }
+    }
+    return true
+}
+
+@(private)
+inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Value, res_t: ^types.Type, call_span: source.Span) -> ir.Value {
+    results      := info.type.results
+    result_slots := make([]ir.Slot, len(results), context.temp_allocator)
+    for rt, i in results {
+        result_slots[i] = temp_slot(l, rt)
+    }
+    exit_b := ir.add_block(l.p)
+
+    if len(l.inline_frames) == 0 {
+        l.inline_call_span = call_span
+    }
+
+    saved_slots := l.slots
+    saved_nbc   := l.no_bounds_check
+    defer_base  := len(l.defers)
+    l.slots = make(map[^check.Entity]ir.Slot, context.temp_allocator)
+    l.no_bounds_check = info.no_bounds_check
+
+    append(&l.inline_stack, info.lit)
+    append(&l.inline_frames, Inline_Frame{
+        lit          = info.lit,
+        type         = info.type,
+        result_slots = result_slots,
+        exit_block   = exit_b,
+        defer_base   = defer_base,
+    })
+
+    for e, i in info.params {
+        if e != nil {
+            emit(l, {op = .Store, type = e.type}, slot_for(l, e), arg_vals[i])
+        }
+    }
+    lower_block(l, info.lit.body.stmts)
+    if !terminated(l) {
+        if len(results) == 0 {
+            emit(l, {op = .Br, then_block = exit_b})
+        } else {
+            emit(l, {op = .Unreachable})
+        }
+    }
+
+    pop(&l.inline_frames)
+    pop(&l.inline_stack)
+    l.slots = saved_slots
+    l.no_bounds_check = saved_nbc
+
+    l.block = exit_b
+    switch len(results) {
+    case 0:
+        return nil
+    case 1:
+        return emit(l, {op = .Load, type = results[0]}, result_slots[0])
+    }
+    vals := make([]ir.Value, len(results), context.temp_allocator)
+    for rt, i in results {
+        vals[i] = emit(l, {op = .Load, type = rt}, result_slots[i])
+    }
+    return emit(l, {op = .Make_Tuple, type = res_t}, ..vals)
+}
+
+@(private)
+lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := false) -> ir.Value {
     callee_node := v.expr
     for {
         p, is_paren := callee_node.derived.(^ast.Paren)
@@ -1074,16 +1210,21 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
         }
         callee_node = p.expr
     }
-    // Parameters of a procedure constant, for default values.
-    fields: []^ast.Field
-    #partial switch cn in callee_node.derived {
-    case ^ast.Ident:
+    if cn, is_ident := callee_node.derived.(^ast.Ident); is_ident {
         e := l.checked.uses[cn]
-        #partial switch e.kind {
-        case .Builtin:
+        if e.kind == .Builtin {
             #partial switch e.builtin {
             case .Print:
                 lower_print(l, v)
+                return nil
+            case .Assert:
+                cond := lower_expr(l, v.args[0])
+                if len(v.args) == 2 {
+                    msg := lower_expr(l, v.args[1])
+                    emit(l, {op = .Assert_Check, type = types.t_bool}, cond, msg)
+                } else {
+                    emit(l, {op = .Assert_Check, type = types.t_bool}, cond)
+                }
                 return nil
             case .Move:
                 addr := lower_addr(l, v.args[0])
@@ -1112,20 +1253,29 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
                 return lower_array_pop(l, v, t)
             }
             return nil
-        case .Proc:
-            fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
-        }
-    case ^ast.Proc_Lit:
-        fields = cn.type.params
-    case ^ast.Selector:
-        if e, is_mod := l.checked.module_selectors[cn]; is_mod && e.kind == .Proc {
-            fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
         }
     }
 
-    callee := lower_expr(l, v.expr)
-    pt     := types.underlying(final_type(l, v.expr))
-    args   := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
+    target_lit  := direct_proc_lit(l, callee_node)
+    target_info := target_lit != nil ? l.checked.lits[target_lit] : nil
+    fields      := target_lit != nil ? target_lit.type.params : nil
+    do_inline   := target_info != nil && (force_inline || target_info.force_inline) && can_inline(l, target_lit)
+
+    callee: ir.Value
+    if !do_inline {
+        callee = lower_expr(l, v.expr)
+        // Materialize constant null callees through a typed slot so Call always has a typed callee.
+        _, is_ci := callee.(ir.Const_Int)
+        _, is_z  := callee.(ir.Zero)
+        if is_ci || is_z {
+            ct := final_type(l, v.expr)
+            s  := temp_slot(l, ct)
+            emit(l, {op = .Store, type = ct}, s, callee)
+            callee = emit(l, {op = .Load, type = ct}, s)
+        }
+    }
+    pt   := types.underlying(final_type(l, v.expr))
+    args := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
     args[0] = callee
     plan := l.checked.call_plans[v]
     for ev in plan.evals {
@@ -1144,7 +1294,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
         }
     }
     for pi in plan.defaults {
-        args[pi + 1] = const_value(l, l.checked.values[fields[pi].default_value], pt.params[pi])
+        args[pi + 1] = lower_default_arg(l, fields[pi].default_value, pt.params[pi])
     }
     if plan.variadic_param >= 0 {
         vi        := plan.variadic_param
@@ -1188,6 +1338,9 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
             args[vi + 1] = emit(l, {op = .Load, type = var_slice}, s_slot)
         }
     }
+    if do_inline {
+        return inline_proc_call(l, target_info, args[1:], t, v.span)
+    }
     return emit(l, {op = .Call, type = t}, ..args)
 }
 
@@ -1208,17 +1361,18 @@ lower_or_branch :: proc(l: ^Lowerer, v: ^ast.Or_Branch, res_t: ^types.Type) -> i
 
     l.block = err_b
     if v.kind == .Or_Return {
-        results    := l.p.type.results
+        results    := current_results(l)
+        defer_base := current_defer_base(l)
         proc_err_t := results[len(results) - 1]
         conv_err   := convert_value(l, err_val, err_t, proc_err_t)
-        run_defers(l, 0, ir.Const_Int{1})
+        run_defers(l, defer_base, ir.Const_Int{1})
         if !terminated(l) {
             ret_vals := make([]ir.Value, len(results), context.temp_allocator)
             for i in 0 ..< len(results) - 1 {
                 ret_vals[i] = ir.Zero{}
             }
             ret_vals[len(results) - 1] = conv_err
-            emit(l, {op = .Ret}, ..ret_vals)
+            emit_return(l, ret_vals)
         }
     } else {
         loop := l.loops[len(l.loops) - 1]

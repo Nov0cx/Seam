@@ -331,3 +331,40 @@ main :: () {
         }
     }
 }
+
+@(test)
+procedures_force_inline_and_hints :: proc(t: ^testing.T) {
+    // Procedure values, unnamed proc-type params, returning procs, proc defaults, aliases, #force_inline, #cold, hints.
+    expect_ok(t, `Bin :: #type (s64, s64) -> s64;
+add :: (a: s64, b: s64) -> s64 #force_inline { return a + b; }
+alias_add :: add;
+pick :: (flag: bool) -> (x: s64) -> s64 {
+    if #likely flag return (x: s64) -> s64 { return x + 1; };
+    return (x: s64) -> s64 { return x - 1; };
+}
+apply :: (x: s64, y: s64, fn: Bin = alias_add) -> s64 { return fn(x, y); }
+fatal :: (msg: string) #cold { print("%\n", msg); }
+main :: () {
+    r := #force_inline apply(1, 2);
+    assert(r == 3, "sum");
+    if r == 0  fatal("zero");
+    if #unlikely r < 0 { fatal("neg"); }
+    if r == {
+        case #likely 3; _ = pick(true)(r);
+        case #unlikely; fatal("other");
+    }
+}
+`)
+
+    // #force_inline + #cold in either order is an error.
+    expect_error_lines(t, "f :: () #force_inline #cold {}", 1)
+    expect_error_lines(t, "f :: () #cold #force_inline {}", 1)
+    // #force_inline / #cold on a procedure type (not definition) is an error.
+    expect_error_lines(t, "T1 :: #type () #cold;\nT2 :: #type () #force_inline;", 1, 2)
+    // Unnamed parameter in a procedure definition is an error.
+    expect_error_lines(t, "f :: (s64) -> s64 {\n    return 0;\n}", 1)
+    // Closure attempt in anonymous procedure passed as argument.
+    expect_error_lines(t, "apply :: (fn: (s64) -> s64, x: s64) -> s64 { return fn(x); }\nmain :: () {\n    k := 1;\n    _ = apply((x: s64) -> s64 { return x + k; }, 5);\n}", 4)
+    // assert validation.
+    expect_error_lines(t, "main :: () {\n    assert();\n    assert(1);\n    assert(true, 42);\n}", 2, 3, 4)
+}

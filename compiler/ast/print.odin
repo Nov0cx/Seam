@@ -182,7 +182,18 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         item(p, v.expr, depth)
         str(p, ")")
     case ^Ifx:
-        str(p, v.is_static ? "(#if" : "(ifx")
+        if v.is_static {
+            str(p, "(#if")
+        } else {
+            switch v.hint {
+            case .None:
+                str(p, "(ifx")
+            case .Likely:
+                str(p, "(ifx #likely")
+            case .Unlikely:
+                str(p, "(ifx #unlikely")
+            }
+        }
         item(p, v.cond, depth)
         item(p, v.then_expr, depth)
         item(p, v.else_expr, depth)
@@ -305,7 +316,18 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         group(p, v.rhs, depth)
         str(p, ")")
     case ^If:
-        str(p, v.is_static ? "(#if" : "(if")
+        if v.is_static {
+            str(p, "(#if")
+        } else {
+            switch v.hint {
+            case .None:
+                str(p, "(if")
+            case .Likely:
+                str(p, "(if #likely")
+            case .Unlikely:
+                str(p, "(if #unlikely")
+            }
+        }
         item(p, v.cond, depth)
         if v.body != nil {
             item(p, v.body, depth)
@@ -316,7 +338,14 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         }
         str(p, ")")
     case ^Case_Clause:
-        str(p, "(case")
+        switch v.hint {
+        case .None:
+            str(p, "(case")
+        case .Likely:
+            str(p, "(case #likely")
+        case .Unlikely:
+            str(p, "(case #unlikely")
+        }
         group(p, v.values, depth)
         stmts(p, v.body, depth)
         str(p, ")")

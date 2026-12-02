@@ -25,21 +25,33 @@ Defer_Entry :: struct {
 }
 
 @(private)
+Inline_Frame :: struct {
+    lit:          ^ast.Proc_Lit,
+    type:         ^types.Type,
+    result_slots: []ir.Slot,
+    exit_block:   ir.Block_Id,
+    defer_base:   int,
+}
+
+@(private)
 Lowerer :: struct {
-    m:               ^ir.Module,
-    checked:         ^check.Checked_File,
-    proc_refs:       map[^ast.Proc_Lit]ir.Proc_Ref,
-    globals:         map[^check.Entity]ir.Global,
-    strings:         map[string]ir.String_Ref,
-    type_infos:      map[^types.Type]ir.Global,
+    m:                ^ir.Module,
+    checked:          ^check.Checked_File,
+    proc_refs:        map[^ast.Proc_Lit]ir.Proc_Ref,
+    globals:          map[^check.Entity]ir.Global,
+    strings:          map[string]ir.String_Ref,
+    type_infos:       map[^types.Type]ir.Global,
     // State of the current procedure.
-    p:               ^ir.Proc,
-    block:           ir.Block_Id,
-    span:            source.Span,
-    slots:           map[^check.Entity]ir.Slot,
-    defers:          [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
-    loops:           [dynamic]Loop,
-    no_bounds_check: bool,
+    p:                ^ir.Proc,
+    block:            ir.Block_Id,
+    span:             source.Span,
+    slots:            map[^check.Entity]ir.Slot,
+    defers:           [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
+    loops:            [dynamic]Loop,
+    no_bounds_check:  bool,
+    inline_stack:     [dynamic]^ast.Proc_Lit,
+    inline_frames:    [dynamic]Inline_Frame,
+    inline_call_span: source.Span,
 }
 
 // Lowers a file without errors. The module lives in allocator.
@@ -54,22 +66,27 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     m.aggregates = make([dynamic]ir.Const_Agg)
 
     l := Lowerer{
-        m          = m,
-        checked    = checked,
-        proc_refs  = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
-        globals    = make(map[^check.Entity]ir.Global, context.temp_allocator),
-        strings    = make(map[string]ir.String_Ref, context.temp_allocator),
-        type_infos = make(map[^types.Type]ir.Global, context.temp_allocator),
-        slots      = make(map[^check.Entity]ir.Slot, context.temp_allocator),
-        defers     = make([dynamic]Defer_Entry, context.temp_allocator),
-        loops      = make([dynamic]Loop, context.temp_allocator),
+        m             = m,
+        checked       = checked,
+        proc_refs     = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
+        globals       = make(map[^check.Entity]ir.Global, context.temp_allocator),
+        strings       = make(map[string]ir.String_Ref, context.temp_allocator),
+        type_infos    = make(map[^types.Type]ir.Global, context.temp_allocator),
+        slots         = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+        defers        = make([dynamic]Defer_Entry, context.temp_allocator),
+        loops         = make([dynamic]Loop, context.temp_allocator),
+        inline_stack  = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
+        inline_frames = make([dynamic]Inline_Frame, context.temp_allocator),
     }
 
     // Create procedure references before globals so global/field defaults can reference procs.
     names := make(map[^ast.Proc_Lit]string, context.temp_allocator)
     for _, e in checked.defs {
-        if e.kind == .Proc {
-            names[e.decl.values[e.index].derived.(^ast.Proc_Lit)] = e.name
+        if e.kind == .Proc && e.proc_lit != nil {
+            is_def := e.decl != nil && e.index < len(e.decl.values) && e.decl.values[e.index] == e.proc_lit
+            if is_def || !(e.proc_lit in names) {
+                names[e.proc_lit] = e.name
+            }
         }
     }
     used := make(map[string]int, context.temp_allocator)
@@ -136,10 +153,14 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     l.span = info.lit.span
     p.file = info.file
     p.span = info.lit.span
+    p.cold = info.cold
     l.no_bounds_check = info.no_bounds_check
     clear(&l.slots)
     clear(&l.defers)
     clear(&l.loops)
+    clear(&l.inline_stack)
+    clear(&l.inline_frames)
+    append(&l.inline_stack, info.lit)
 
     for e, i in info.params {
         if e != nil {
@@ -159,8 +180,50 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
 emit :: proc(l: ^Lowerer, instr: ir.Instr, args: ..ir.Value) -> ir.Reg {
     i := instr
     i.args = args
-    i.span = l.span
+    i.span = len(l.inline_frames) > 0 ? l.inline_call_span : l.span
     return ir.emit(l.p, l.block, i)
+}
+
+@(private)
+branch_weight :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Branch_Weight {
+    switch l.checked.branch_hints[n] {
+    case .None:
+        return .None
+    case .Likely:
+        return .Likely
+    case .Unlikely:
+        return .Unlikely
+    }
+    return .None
+}
+
+@(private)
+current_results :: proc(l: ^Lowerer) -> []^types.Type {
+    if len(l.inline_frames) > 0 {
+        return l.inline_frames[len(l.inline_frames) - 1].type.results
+    }
+    return l.p.type.results
+}
+
+@(private)
+current_defer_base :: proc(l: ^Lowerer) -> int {
+    if len(l.inline_frames) > 0 {
+        return l.inline_frames[len(l.inline_frames) - 1].defer_base
+    }
+    return 0
+}
+
+@(private)
+emit_return :: proc(l: ^Lowerer, values: []ir.Value) {
+    if len(l.inline_frames) > 0 {
+        frame := l.inline_frames[len(l.inline_frames) - 1]
+        for v, i in values {
+            emit(l, {op = .Store, type = frame.type.results[i]}, frame.result_slots[i], v)
+        }
+        emit(l, {op = .Br, then_block = frame.exit_block})
+        return
+    }
+    emit(l, {op = .Ret}, ..values)
 }
 
 @(private)
@@ -519,7 +582,7 @@ lower_if :: proc(l: ^Lowerer, v: ^ast.If) {
     if v.else_stmt != nil {
         else_b = ir.add_block(l.p)
     }
-    emit(l, {op = .Br_If, then_block = then_b, else_block = else_b}, cond)
+    emit(l, {op = .Br_If, weight = branch_weight(l, v), then_block = then_b, else_block = else_b}, cond)
 
     l.block = then_b
     lower_body(l, v.body)
@@ -540,10 +603,13 @@ lower_switch_stmt :: proc(l: ^Lowerer, sw: ^ast.Switch) {
 
     body_blocks := make([]ir.Block_Id, len(sw.cases), context.temp_allocator)
     default_idx := -1
+    last_val_ci := -1
     for clause, ci in sw.cases {
         body_blocks[ci] = ir.add_block(l.p)
         if len(clause.values) == 0 {
             default_idx = ci
+        } else {
+            last_val_ci = ci
         }
     }
 
@@ -553,16 +619,26 @@ lower_switch_stmt :: proc(l: ^Lowerer, sw: ^ast.Switch) {
     } else if sw.is_complete {
         default_block = ir.add_block(l.p)
     }
+    default_w := default_idx >= 0 ? branch_weight(l, sw.cases[default_idx]) : ir.Branch_Weight.None
 
     for clause, ci in sw.cases {
         if len(clause.values) == 0 {
             continue
         }
-        for val_node in clause.values {
+        cw := branch_weight(l, clause)
+        for val_node, vi in clause.values {
+            w := cw
+            if w == .None {
+                if default_w == .Likely {
+                    w = .Unlikely
+                } else if default_w == .Unlikely && ci == last_val_ci && vi == len(clause.values) - 1 {
+                    w = .Likely
+                }
+            }
             val := lower_expr(l, val_node)
             eq  := emit(l, {op = .Cmp, cmp = .Eq, type = subj_t}, subj, val)
             nxt := ir.add_block(l.p)
-            emit(l, {op = .Br_If, then_block = body_blocks[ci], else_block = nxt}, eq)
+            emit(l, {op = .Br_If, weight = w, then_block = body_blocks[ci], else_block = nxt}, eq)
             l.block = nxt
         }
     }
@@ -767,8 +843,9 @@ lower_for_each :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
 // The results are computed before the deferred statements run.
 @(private)
 lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
-    results := l.p.type.results
-    values  := make([]ir.Value, len(results), context.temp_allocator)
+    results    := current_results(l)
+    defer_base := current_defer_base(l)
+    values     := make([]ir.Value, len(results), context.temp_allocator)
     if len(r.results) == 1 && len(results) > 1 {
         tuple := lower_expr(l, r.results[0])
         tt    := type_of(l, r.results[0])
@@ -782,12 +859,12 @@ lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
         }
     }
     is_err: ir.Value
-    if len(results) > 0 && has_errdefer(l, 0) {
+    if len(results) > 0 && has_errdefer(l, defer_base) {
         last := len(results) - 1
         is_err = lower_is_error(l, values[last], results[last])
     }
-    run_defers(l, 0, is_err)
+    run_defers(l, defer_base, is_err)
     if !terminated(l) {
-        emit(l, {op = .Ret}, ..values)
+        emit_return(l, values)
     }
 }

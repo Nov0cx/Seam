@@ -207,10 +207,10 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
   - [x] `size_of`, `align_of`, `offset_of`
   - [x] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
-- [ ] Procedures
-  - [ ] Procedure values and procedure types as parameters
-  - [ ] `#force_inline` (procedure and call site)
-  - [ ] Branch and cold hints: parser (`#likely` / `#unlikely` on `if` conditions and `case` labels, `#cold` on procedures), checker (`#force_inline` + `#cold` error, cold call propagation to calling branches), Seam IR (`br_if` weight and procedure `cold` flag, automatic cold weights on bounds-check, div-by-zero, shift and assert traps), LLVM (`!prof` `branch_weights` `2000`/`1` and `cold` attribute), ignored by the interpreter
+- [x] Procedures
+  - [x] Procedure values and procedure types as parameters
+  - [x] `#force_inline` (procedure and call site)
+  - [x] Branch and cold hints: parser (`#likely` / `#unlikely` on `if` conditions and `case` labels, `#cold` on procedures), checker (`#force_inline` + `#cold` error, cold call propagation to calling branches), Seam IR (`br_if` weight and procedure `cold` flag, automatic cold weights on bounds-check, div-by-zero, shift and assert traps), LLVM (`!prof` `branch_weights` `2000`/`1` and `cold` attribute), ignored by the interpreter
   - [x] Bounds checks (rule from stage A open issues)
 - [ ] Generics
   - [ ] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`

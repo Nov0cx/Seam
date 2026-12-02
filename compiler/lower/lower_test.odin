@@ -643,3 +643,154 @@ b0:
     ret
 `)
 }
+
+@(test)
+force_inline_and_recursion :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `add :: (a: s64, b: s64) -> s64 #force_inline { return a + b; }
+mul :: (a: s64, b: s64) -> s64 { return a * b; }
+fact :: (n: s64) -> s64 #force_inline {
+    if n <= 1  return 1;
+    return n * fact(n - 1);
+}
+use_inline :: (x: s64) -> s64 {
+    return add(x, 1) + #force_inline mul(x, 2);
+}
+use_normal :: (x: s64) -> s64 {
+    fn := add;
+    return fn(x, 1) + mul(x, 2);
+}
+use_rec :: (n: s64) -> s64 {
+    return fact(n);
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+
+    find_proc   :: proc(m: ^ir.Module, name: string) -> ^ir.Proc {
+        for p in m.procs {
+            if p.name == name {
+                return p
+            }
+        }
+        return nil
+    }
+    count_calls :: proc(p: ^ir.Proc) -> int {
+        n := 0
+        for b in p.blocks {
+            for instr in b.instrs {
+                if instr.op == .Call {
+                    n += 1
+                }
+            }
+        }
+        return n
+    }
+
+    // Both add (#force_inline proc) and #force_inline mul(...) inline cleanly: 0 calls.
+    testing.expect_value(t, count_calls(find_proc(m, "use_inline")), 0)
+    // Indirect call through proc pointer + non-inlined mul: 2 calls.
+    testing.expect_value(t, count_calls(find_proc(m, "use_normal")), 2)
+    // Recursive fact inlines once into use_rec, and the recursive step stays a normal call: 1 call.
+    testing.expect_value(t, count_calls(find_proc(m, "use_rec")), 1)
+    testing.expect_value(t, count_calls(find_proc(m, "fact")), 1)
+}
+
+@(test)
+branch_weights_and_cold_propagation :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `report_fatal :: (code: s64) #cold {
+    print("fatal %\n", code);
+}
+
+test_hints :: (ok: bool, err: bool, x: s64) -> s64 {
+    if #likely ok {
+        x += 1;
+    }
+    if #unlikely err {
+        x += 2;
+    }
+    if err {
+        report_fatal(1);
+    }
+    if ok {
+        x += 3;
+    } else {
+        report_fatal(2);
+    }
+    // Early return before cold call: branch does not always call cold.
+    if err {
+        if ok  return x;
+        report_fatal(3);
+    }
+    if x == {
+        case #likely 1;   return 10;
+        case #unlikely 2; return 20;
+        case 3;           report_fatal(4); return 30;
+        case;             return 0;
+    }
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+
+    var_weights := make([dynamic]ir.Branch_Weight, context.temp_allocator)
+    found_cold  := false
+    for p in m.procs {
+        if p.name == "report_fatal" {
+            found_cold = p.cold
+        }
+        if p.name == "test_hints" {
+            testing.expect(t, !p.cold)
+            for b in p.blocks {
+                for instr in b.instrs {
+                    if instr.op == .Br_If {
+                        append(&var_weights, instr.weight)
+                    }
+                }
+            }
+        }
+    }
+    testing.expect(t, found_cold)
+    // Order of br_if in test_hints:
+    // 0: if #likely ok         -> .Likely
+    // 1: if #unlikely err      -> .Unlikely
+    // 2: if err report_fatal   -> .Unlikely (cold call propagation)
+    // 3: if ok ... else fatal  -> .Likely   (cold call in else)
+    // 4: if err { if ok ret; fatal } -> .None (early return before cold call)
+    // 5: inner if ok return x  -> .None
+    // 6: case #likely 1        -> .Likely
+    // 7: case #unlikely 2      -> .Unlikely
+    // 8: case 3; report_fatal  -> .Unlikely (cold call propagation)
+    expected := [?]ir.Branch_Weight{.Likely, .Unlikely, .Unlikely, .Likely, .None, .None, .Likely, .Unlikely, .Unlikely}
+    testing.expect_value(t, len(var_weights), len(expected))
+    if len(var_weights) == len(expected) {
+        for w, i in expected {
+            testing.expect_value(t, var_weights[i], w)
+        }
+    }
+}

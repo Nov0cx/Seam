@@ -221,6 +221,12 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
         n.span = {lo, p.prev.hi}
         return n
 
+    case "likely", "unlikely":
+        error(p, tok, "'#%s' is only allowed before an 'if' condition or a 'case' label", name)
+
+    case "cold":
+        error(p, tok, "'#cold' is only allowed on a procedure")
+
     case:
         error(p, tok, "unknown directive '#%s'", name)
     }
@@ -248,7 +254,7 @@ new_directive :: proc(p: ^Parser, name: string, lo: u32) -> ^ast.Directive {
 @(private)
 is_proc_directive :: proc(name: string) -> bool {
     switch name {
-    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check":
+    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "cold":
         return true
     }
     return false

@@ -60,6 +60,9 @@ write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
             types.write(b, t)
         }
     }
+    if p.cold {
+        strings.write_string(b, " #cold")
+    }
     strings.write_byte(b, '\n')
     for s, i in p.slots {
         fmt.sbprintf(b, "    slot s%d: ", i)
@@ -95,6 +98,13 @@ write_instr :: proc(b: ^strings.Builder, m: ^Module, i: Instr) {
         strings.write_byte(b, ' ')
         write_value(b, m, i.args[0])
         fmt.sbprintf(b, ", b%d, b%d", i.then_block, i.else_block)
+        switch i.weight {
+        case .None:
+        case .Likely:
+            strings.write_string(b, " #likely")
+        case .Unlikely:
+            strings.write_string(b, " #unlikely")
+        }
         return
     case .Ret, .Unreachable:
     case:
@@ -176,6 +186,7 @@ op_names := [Op]string{
     .Bounds_Check       = "bounds_check",
     .Slice_Bounds_Check = "slice_bounds_check",
     .Shift_Check        = "shift_check",
+    .Assert_Check       = "assert_check",
     .Array_Reserve      = "array_reserve",
     .Array_Free         = "array_free",
     .Print              = "print",

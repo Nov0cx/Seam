@@ -68,6 +68,9 @@ procedures :: proc(t: ^testing.T) {
     expect_tree(t, "g :: (cb: (x: int) -> int, y: int);", "(:: (g) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))")
     expect_tree(t, "lerp :: (a: $T) -> T #modify { return true; } { return a; }", "(:: (lerp) _ (proc ((a $T)) -> ((_ T)) (#modify (block\n    (return true))) (block\n    (return a))))")
     expect_tree(t, "f :: (x: s32) -> s32 #force_inline { return x; }", "(:: (f) _ (proc ((x s32)) -> ((_ s32)) (#force_inline) (block\n    (return x))))")
+    expect_tree(t, "f :: (msg: string) #cold { return; }", "(:: (f) _ (proc ((msg string)) -> () (#cold) (block\n    (return))))")
+    expect_tree(t, "g :: (cb: (s64, s64) -> s64, x: s64);", "(:: (g) _ (proc-type ((cb (proc-type ((_ s64) (_ s64)) -> ((_ s64)))) (x s64)) -> ()))")
+    expect_tree(t, "pick :: (flag: bool) -> (x: s64) -> s64 { return inc; }", "(:: (pick) _ (proc ((flag bool)) -> ((_ (proc-type ((x s64)) -> ((_ s64))))) (block\n    (return inc))))")
     expect_tree(t, "y := #force_inline f(x) + 1;", "(:= (y) _ (+ (#force_inline (call f x)) 1))")
     expect_tree(t, "#force_inline a.f();", "(#force_inline (call (. a f)))")
     expect_tree(t, "f :: (x: u64) -> *void #foreign libc \"malloc\";", "(:: (f) _ (proc-type ((x u64)) -> ((_ (* void))) (#foreign libc \"malloc\")))")
@@ -90,6 +93,10 @@ statements :: proc(t: ^testing.T) {
     expect_tree(t, "if #complete x == { case .A; f(); }", "(if (switch #complete x\n    (case (.A)\n        (call f))))")
     expect_tree(t, "y := ifx #complete x == { case .A; 1; };", "(:= (y) _ (ifx (switch #complete x\n    (case (.A)\n        1)) _ _))")
     expect_tree(t, "if c  a = 1; else b = 2;", "(if c (= (a) (1)) else (= (b) (2)))")
+    expect_tree(t, "if #likely c { a = 1; }", "(if #likely c (block\n    (= (a) (1))))")
+    expect_tree(t, "if #unlikely !ok  return;", "(if #unlikely (! ok) (return))")
+    expect_tree(t, "if x == { case #likely .A; f(); case #unlikely .B, .C; g(); case #unlikely; h(); }", "(if (switch x\n    (case #likely (.A)\n        (call f))\n    (case #unlikely (.B .C)\n        (call g))\n    (case #unlikely ()\n        (call h))))")
+    expect_tree(t, "y := ifx #likely ok then 1 else 0;", "(:= (y) _ (ifx #likely ok 1 0))")
     expect_tree(t, "a.x, b = 1, 2;", "(= ((. a x) b) (1 2))")
     expect_tree(t, "for * < xs {}", "(for * < xs (block))")
     expect_tree(t, "for i, n: xs {}", "(for (i n) xs (block))")
@@ -130,6 +137,9 @@ errors :: proc(t: ^testing.T) {
     expect_error_lines(t, "f :: () {", 1)
     expect_error_lines(t, "if #complete x {}", 1)
     expect_error_lines(t, "y := ifx #complete a else b;", 1)
+    expect_error_lines(t, "if #likely x == { case 1; }", 1)
+    expect_error_lines(t, "x := #unlikely true;", 1)
+    expect_error_lines(t, "x := #cold 1;", 1)
 }
 
 // Every file in seam-sketch parses without errors.

@@ -18,6 +18,7 @@ Expr_Ctx :: struct {
     allow_switch: bool, // "x == {" starts a switch
     no_compound:  bool, // in "[N] T.{}" the literal belongs to the array type
     in_list:      bool, // in a list a "," never continues the results of a proc type
+    in_type:      bool, // inside a type position: "(...) -> ..." never consumes a following "{"
 }
 
 @(private)
@@ -467,15 +468,24 @@ parse_header :: proc(p: ^Parser, allow_switch := false) -> ^ast.Node {
 parse_if :: proc(p: ^Parser, lo: u32, is_static: bool) -> ^ast.Node {
     is_complete  := false
     complete_tok := p.tok
+    hint         := ast.Branch_Hint.None
+    hint_tok: lexer.Token
     if !is_static && at_directive(p, "complete") {
         is_complete = true
+        next(p)
+    } else if !is_static && (at_directive(p, "likely") || at_directive(p, "unlikely")) {
+        hint_tok = p.tok
+        hint = p.tok.text == "likely" ? .Likely : .Unlikely
         next(p)
     }
     cond := parse_header(p, allow_switch = true)
     n    := new_node(p, ast.If, lo)
-    n.cond, n.is_static = cond, is_static
+    n.cond, n.is_static, n.hint = cond, is_static, hint
     if sw, is_switch := cond.derived.(^ast.Switch); is_switch {
         sw.is_complete = is_complete
+        if hint != .None {
+            error(p, hint_tok, "'#%s' is not allowed on a switch; put it on a 'case' instead", hint_tok.text)
+        }
         return n
     }
     if is_complete {
@@ -547,6 +557,14 @@ parse_switch :: proc(p: ^Parser, subject: ^ast.Node) -> ^ast.Node {
             sync(p, lo)
             continue
         }
+        hint := ast.Branch_Hint.None
+        if at_directive(p, "likely") {
+            hint = .Likely
+            next(p)
+        } else if at_directive(p, "unlikely") {
+            hint = .Unlikely
+            next(p)
+        }
         values: []^ast.Node
         if !at(p, .Semicolon) {
             values = parse_expr_list(p)
@@ -554,7 +572,7 @@ parse_switch :: proc(p: ^Parser, subject: ^ast.Node) -> ^ast.Node {
         expect(p, .Semicolon, "after the case values")
         body := parse_stmt_list(p, .Close_Brace, stop_at_case = true)
         c    := new_node(p, ast.Case_Clause, lo)
-        c.values, c.body = values, body
+        c.hint, c.values, c.body = hint, values, body
         append(&cases, c)
     }
     expect(p, .Close_Brace, "to close the switch")
@@ -959,6 +977,7 @@ parse_type :: proc(p: ^Parser) -> ^ast.Node {
     saved := p.ctx
     p.ctx.no_trailing = true
     p.ctx.allow_switch = false
+    p.ctx.in_type = true
     defer p.ctx = saved
     return parse_unary(p)
 }
@@ -982,6 +1001,7 @@ parse_array_type :: proc(p: ^Parser) -> ^ast.Node {
     saved := p.ctx
     p.ctx.no_compound = true
     p.ctx.no_trailing = true
+    p.ctx.in_type = true
     n.elem = parse_unary(p)
     p.ctx = saved
 
@@ -996,15 +1016,25 @@ parse_ifx :: proc(p: ^Parser) -> ^ast.Node {
     next(p)
     is_complete  := false
     complete_tok := p.tok
+    hint         := ast.Branch_Hint.None
+    hint_tok: lexer.Token
     if at_directive(p, "complete") {
         is_complete = true
+        next(p)
+    } else if at_directive(p, "likely") || at_directive(p, "unlikely") {
+        hint_tok = p.tok
+        hint = p.tok.text == "likely" ? .Likely : .Unlikely
         next(p)
     }
     cond := parse_header(p, allow_switch = true)
     n    := ast.new_node(ast.Ifx, {}, p.allocator)
     n.cond = cond
+    n.hint = hint
     if sw, is_switch := cond.derived.(^ast.Switch); is_switch {
         sw.is_complete = is_complete
+        if hint != .None {
+            error(p, hint_tok, "'#%s' is not allowed on a switch; put it on a 'case' instead", hint_tok.text)
+        }
     } else {
         if is_complete {
             error(p, complete_tok, "'#complete' is only allowed on a switch")
@@ -1024,7 +1054,8 @@ parse_ifx :: proc(p: ^Parser) -> ^ast.Node {
 // Procedures and types
 // ---------------------------------------------------------------------------
 
-// At '(': a procedure when the list is empty or starts like a parameter.
+// At '(': a procedure when the list is empty, starts like a named parameter,
+// or is followed after its matching ')' by '->'.
 @(private)
 is_proc_start :: proc(p: ^Parser) -> bool {
     #partial switch peek(p, 1) {
@@ -1032,7 +1063,28 @@ is_proc_start :: proc(p: ^Parser) -> bool {
         return true
     case .Ident:
         k := peek(p, 2)
-        return k == .Colon || k == .Colon_Eq
+        if k == .Colon || k == .Colon_Eq {
+            return true
+        }
+    }
+    return is_arrow_after_parens(p)
+}
+
+@(private)
+is_arrow_after_parens :: proc(p: ^Parser) -> bool {
+    depth := 0
+    for j := p.i; j < len(p.tokens); j += 1 {
+        #partial switch p.tokens[j].kind {
+        case .Open_Paren:
+            depth += 1
+        case .Close_Paren:
+            depth -= 1
+            if depth == 0 {
+                return j + 1 < len(p.tokens) && p.tokens[j + 1].kind == .Arrow
+            }
+        case .EOF:
+            return false
+        }
     }
     return false
 }
@@ -1042,7 +1094,7 @@ is_proc_start :: proc(p: ^Parser) -> bool {
 parse_proc :: proc(p: ^Parser) -> ^ast.Node {
     lo   := p.tok.lo
     type := parse_proc_type(p)
-    if !at(p, .Open_Brace) {
+    if p.ctx.in_type || !at(p, .Open_Brace) {
         return type
     }
     body := parse_block(p)
@@ -1055,7 +1107,7 @@ parse_proc :: proc(p: ^Parser) -> ^ast.Node {
 parse_proc_type :: proc(p: ^Parser) -> ^ast.Proc_Type {
     lo := p.tok.lo
     n  := ast.new_node(ast.Proc_Type, {}, p.allocator)
-    n.params = parse_fields(p)
+    n.params = parse_fields(p, allow_unnamed = true)
     if allow(p, .Arrow) {
         n.results = parse_results(p)
     }
@@ -1076,9 +1128,9 @@ parse_proc_type :: proc(p: ^Parser) -> ^ast.Proc_Type {
     return n
 }
 
-// Parameter list: (a: T, b := v, $T: Type, using x: T, args: ..Any).
+// Parameter list: (a: T, b := v, $T: Type, using x: T, args: ..Any) or unnamed (T, U) in proc types.
 @(private)
-parse_fields :: proc(p: ^Parser) -> []^ast.Field {
+parse_fields :: proc(p: ^Parser, allow_unnamed := false) -> []^ast.Field {
     saved := p.ctx
     p.ctx = {in_list = true}
     defer p.ctx = saved
@@ -1086,18 +1138,23 @@ parse_fields :: proc(p: ^Parser) -> []^ast.Field {
     expect(p, .Open_Paren)
     list := make_list(p, ^ast.Field)
     for !at(p, .Close_Paren) && !at(p, .EOF) {
-        lo := p.tok.lo
-        f  := ast.new_node(ast.Field, {}, p.allocator)
-        f.is_using = allow(p, .Using)
-        f.is_poly = allow(p, .Dollar)
-        f.name = ident(p)
-        if allow(p, .Colon_Eq) {
-            f.default_value = parse_expr(p)
-        } else if expect(p, .Colon, "after the parameter name") {
-            f.type = parse_type(p)
-            if allow(p, .Eq) {
+        lo       := p.tok.lo
+        f        := ast.new_node(ast.Field, {}, p.allocator)
+        is_named := at(p, .Using) || at(p, .Dollar) || (at(p, .Ident) && (peek(p, 1) == .Colon || peek(p, 1) == .Colon_Eq))
+        if is_named || !allow_unnamed {
+            f.is_using = allow(p, .Using)
+            f.is_poly = allow(p, .Dollar)
+            f.name = ident(p)
+            if allow(p, .Colon_Eq) {
                 f.default_value = parse_expr(p)
+            } else if expect(p, .Colon, "after the parameter name") {
+                f.type = parse_type(p)
+                if allow(p, .Eq) {
+                    f.default_value = parse_expr(p)
+                }
             }
+        } else {
+            f.type = parse_type(p)
         }
         f.span = {lo, p.prev.hi}
         append(&list, f)

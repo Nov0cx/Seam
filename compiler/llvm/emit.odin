@@ -61,31 +61,33 @@ Loc_Entry :: struct {
 
 @(private = "file")
 Emitter :: struct {
-    m:             ^ir.Module,
-    opts:          Emit_Options,
-    b:             strings.Builder,
-    structs:       [dynamic]Struct_Entry,
-    struct_map:    map[^types.Type]int,
-    struct_names:  map[string]int,
-    print_enums:   [dynamic]Enum_Entry,
-    print_enum_id: map[^types.Type]int,
-    source_files:  [dynamic]^source.Source_File,
-    file_index:    map[^source.Source_File]int,
-    // Debug metadata state.
-    debug_enabled: bool,
-    next_md:       int,
-    cu_id:         int,
-    file_id:       int,
-    sub_type_id:   int,
-    empty_md_id:   int,
-    file_md_ids:   []int,
-    proc_sp_ids:   []int,
-    loc_map:       map[Loc_Key]int,
-    locs:          [dynamic]Loc_Entry,
+    m:                ^ir.Module,
+    opts:             Emit_Options,
+    b:                strings.Builder,
+    structs:          [dynamic]Struct_Entry,
+    struct_map:       map[^types.Type]int,
+    struct_names:     map[string]int,
+    print_enums:      [dynamic]Enum_Entry,
+    print_enum_id:    map[^types.Type]int,
+    source_files:     [dynamic]^source.Source_File,
+    file_index:       map[^source.Source_File]int,
+    // Debug and profile metadata state.
+    debug_enabled:    bool,
+    next_md:          int,
+    cu_id:            int,
+    file_id:          int,
+    sub_type_id:      int,
+    empty_md_id:      int,
+    prof_likely_id:   int,
+    prof_unlikely_id: int,
+    file_md_ids:      []int,
+    proc_sp_ids:      []int,
+    loc_map:          map[Loc_Key]int,
+    locs:             [dynamic]Loc_Entry,
     // Per-procedure state.
-    p:             ^ir.Proc,
-    next_temp:     int,
-    cur_dbg_id:    int, // 0 when no !dbg attachment
+    p:                ^ir.Proc,
+    next_temp:        int,
+    cur_dbg_id:       int, // 0 when no !dbg attachment
 }
 
 // Emits LLVM IR text for m. Returns ok == false if entry point checks fail.
@@ -114,19 +116,21 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
     }
 
     e := Emitter{
-        m             = m,
-        opts          = opts,
-        b             = strings.builder_make(allocator),
-        structs       = make([dynamic]Struct_Entry, context.temp_allocator),
-        struct_map    = make(map[^types.Type]int, context.temp_allocator),
-        struct_names  = make(map[string]int, context.temp_allocator),
-        print_enums   = make([dynamic]Enum_Entry, context.temp_allocator),
-        print_enum_id = make(map[^types.Type]int, context.temp_allocator),
-        source_files  = make([dynamic]^source.Source_File, context.temp_allocator),
-        file_index    = make(map[^source.Source_File]int, context.temp_allocator),
-        debug_enabled = opts.emit_debug && m.file != nil,
-        loc_map       = make(map[Loc_Key]int, context.temp_allocator),
-        locs          = make([dynamic]Loc_Entry, context.temp_allocator),
+        m                = m,
+        opts             = opts,
+        b                = strings.builder_make(allocator),
+        structs          = make([dynamic]Struct_Entry, context.temp_allocator),
+        struct_map       = make(map[^types.Type]int, context.temp_allocator),
+        struct_names     = make(map[string]int, context.temp_allocator),
+        print_enums      = make([dynamic]Enum_Entry, context.temp_allocator),
+        print_enum_id    = make(map[^types.Type]int, context.temp_allocator),
+        source_files     = make([dynamic]^source.Source_File, context.temp_allocator),
+        file_index       = make(map[^source.Source_File]int, context.temp_allocator),
+        debug_enabled    = opts.emit_debug && m.file != nil,
+        prof_likely_id   = -1,
+        prof_unlikely_id = -1,
+        loc_map          = make(map[Loc_Key]int, context.temp_allocator),
+        locs             = make([dynamic]Loc_Entry, context.temp_allocator),
     }
 
     collect_source_files(&e)
@@ -159,6 +163,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
     if e.debug_enabled {
         emit_debug_metadata(&e)
     }
+    emit_prof_metadata(&e)
 
     return strings.to_string(e.b), true
 }
@@ -315,7 +320,9 @@ emit_struct_types :: proc(e: ^Emitter) {
 
 @(private = "file")
 emit_runtime_decls :: proc(e: ^Emitter) {
-    strings.write_string(&e.b, `declare void @__seam_print_str(ptr, i64)
+    strings.write_string(
+        &e.b,
+        `declare void @__seam_print_str(ptr, i64)
 declare void @__seam_print_bool(i8)
 declare void @__seam_print_s64(i64)
 declare void @__seam_print_u64(i64)
@@ -325,17 +332,19 @@ declare void @__seam_print_ptr(ptr)
 declare void @__seam_print_enum_s64(i64, ptr, i64)
 declare void @__seam_print_enum_u64(i64, ptr, i64)
 declare void @__seam_print_enum_flags_u64(i64, ptr, i64)
-declare void @__seam_trap_div_zero(ptr, i64, i64) noreturn
-declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) noreturn
-declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) noreturn
-declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) noreturn
-declare void @__seam_trap_slice_bounds(ptr, i64, i64, i64, i64, i64, i64) noreturn
+declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn
+declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn
+declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn
+declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) cold noreturn
+declare void @__seam_trap_slice_bounds(ptr, i64, i64, i64, i64, i64, i64) cold noreturn
+declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) cold noreturn
 declare void @__seam_array_reserve(ptr, i64, i64)
 declare void @__seam_array_free(ptr)
 declare i8 @__seam_str_eq(ptr, i64, ptr, i64)
 declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
 
-`)
+`,
+    )
 }
 
 @(private = "file")
@@ -442,6 +451,9 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
         fmt.sbprintf(&e.b, " %%r%d", i)
     }
     strings.write_string(&e.b, ") uwtable")
+    if p.cold {
+        strings.write_string(&e.b, " cold")
+    }
     if e.debug_enabled {
         fmt.sbprintf(&e.b, " !dbg !%d", e.proc_sp_ids[proc_idx])
     }
@@ -577,6 +589,8 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         emit_slice_bounds_check(e, instr)
     case .Shift_Check:
         emit_shift_check(e, instr)
+    case .Assert_Check:
+        emit_assert_check(e, instr)
     case .Array_Reserve:
         elem_size := types.underlying(instr.type).elem.size
         strings.write_string(&e.b, "    call void @__seam_array_reserve(ptr ")
@@ -700,6 +714,7 @@ emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
         write_dbg_end(e)
 
         fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_zero, lbl, lbl)
+        write_prof(e, .Unlikely)
         write_dbg_end(e)
 
         file_ptr, line, col := trap_location(e, instr.span)
@@ -799,6 +814,7 @@ emit_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
     write_dbg_end(e)
 
     fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
+    write_prof(e, .Unlikely)
     write_dbg_end(e)
 
     file_ptr, line, col := trap_location(e, instr.span)
@@ -859,6 +875,7 @@ emit_slice_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
     }
 
     fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
+    write_prof(e, .Unlikely)
     write_dbg_end(e)
 
     file_ptr, line, col := trap_location(e, instr.span)
@@ -901,6 +918,7 @@ emit_shift_check :: proc(e: ^Emitter, instr: ir.Instr) {
     write_dbg_end(e)
 
     fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
+    write_prof(e, .Unlikely)
     write_dbg_end(e)
 
     file_ptr, line, col := trap_location(e, instr.span)
@@ -908,6 +926,34 @@ emit_shift_check :: proc(e: ^Emitter, instr: ir.Instr) {
     w64 := emit_widen_to_i64(e, instr.args[0], base, base.signed)
     fn  := base.signed ? "@__seam_trap_shift_s64" : "@__seam_trap_shift_u64"
     fmt.sbprintf(&e.b, "    call void %s(ptr %s, i64 %d, i64 %d, i64 %s, i64 %d)", fn, file_ptr, line, col, w64, instr.index)
+    write_dbg_end(e)
+    strings.write_string(&e.b, "    unreachable")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+}
+
+@(private = "file")
+emit_assert_check :: proc(e: ^Emitter, instr: ir.Instr) {
+    t_fail := next_tmp(e)
+    lbl    := next_tmp(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = icmp eq i8 ", t_fail)
+    write_value(e, instr.args[0], types.t_bool)
+    strings.write_string(&e.b, ", 0")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_fail, lbl, lbl)
+    write_prof(e, .Unlikely)
+    write_dbg_end(e)
+
+    file_ptr, line, col := trap_location(e, instr.span)
+    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
+    mp, ml := "null", "0"
+    if len(instr.args) == 2 {
+        mp, ml = emit_string_parts(e, instr.args[1])
+    }
+    fmt.sbprintf(&e.b, "    call void @__seam_trap_assert(ptr %s, i64 %d, i64 %d, ptr %s, i64 %s)", file_ptr, line, col, mp, ml)
     write_dbg_end(e)
     strings.write_string(&e.b, "    unreachable")
     write_dbg_end(e)
@@ -1287,13 +1333,16 @@ emit_br_if :: proc(e: ^Emitter, instr: ir.Instr) {
         fmt.sbprintf(&e.b, "    %%t%d = trunc i8 %%r%d to i1", tmp, x)
         write_dbg_end(e)
         fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%b%d, label %%b%d", tmp, instr.then_block, instr.else_block)
+        write_prof(e, instr.weight)
         write_dbg_end(e)
     case ir.Const_Int:
         cond := x.value != 0 ? "true" : "false"
         fmt.sbprintf(&e.b, "    br i1 %s, label %%b%d, label %%b%d", cond, instr.then_block, instr.else_block)
+        write_prof(e, instr.weight)
         write_dbg_end(e)
     case ir.Zero:
         fmt.sbprintf(&e.b, "    br i1 false, label %%b%d, label %%b%d", instr.then_block, instr.else_block)
+        write_prof(e, instr.weight)
         write_dbg_end(e)
     }
 }
@@ -1752,6 +1801,50 @@ write_escaped :: proc(b: ^strings.Builder, s: string) {
         } else {
             fmt.sbprintf(b, "\\%02X", ch)
         }
+    }
+}
+
+@(private = "file")
+get_prof_id :: proc(e: ^Emitter, w: ir.Branch_Weight) -> int {
+    switch w {
+    case .None:
+        return -1
+    case .Likely:
+        if e.prof_likely_id < 0 {
+            e.prof_likely_id = e.next_md
+            e.next_md += 1
+        }
+        return e.prof_likely_id
+    case .Unlikely:
+        if e.prof_unlikely_id < 0 {
+            e.prof_unlikely_id = e.next_md
+            e.next_md += 1
+        }
+        return e.prof_unlikely_id
+    }
+    return -1
+}
+
+@(private = "file")
+write_prof :: proc(e: ^Emitter, w: ir.Branch_Weight) {
+    if id := get_prof_id(e, w); id >= 0 {
+        fmt.sbprintf(&e.b, ", !prof !%d", id)
+    }
+}
+
+@(private = "file")
+emit_prof_metadata :: proc(e: ^Emitter) {
+    if e.prof_likely_id < 0 && e.prof_unlikely_id < 0 {
+        return
+    }
+    if !e.debug_enabled {
+        strings.write_byte(&e.b, '\n')
+    }
+    if e.prof_likely_id >= 0 {
+        fmt.sbprintf(&e.b, "!%d = !{{!\"branch_weights\", i32 2000, i32 1}}\n", e.prof_likely_id)
+    }
+    if e.prof_unlikely_id >= 0 {
+        fmt.sbprintf(&e.b, "!%d = !{{!\"branch_weights\", i32 1, i32 2000}}\n", e.prof_unlikely_id)
     }
 }
 

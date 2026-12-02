@@ -95,10 +95,11 @@ Op :: enum u8 {
     // Calls. args[0] is the callee; the result is a tuple for more than one result.
     Call,
 
-    // Runtime checks. Omitted by backends in release builds.
+    // Runtime checks. Bounds and shift checks are omitted by backends in release builds.
     Bounds_Check,       // args[0] index (s64), args[1] count (s64); type is s64
     Slice_Bounds_Check, // args[0] lo (s64), args[1] hi (s64), optional args[2] count (s64); index 0 = ..<, 1 = ..=
     Shift_Check,        // args[0] count, type is count type, index is target bit width (8/16/32/64)
+    Assert_Check,       // args[0] cond (bool), optional args[1] msg (string); type is bool
 
     // Dynamic array storage operations.
     Array_Reserve, // args[0] addr of [..] T, args[1] new_cap (s64); type is [..] T
@@ -132,11 +133,18 @@ Cmp_Kind :: enum u8 {
     Ge_F,
 }
 
+Branch_Weight :: enum u8 {
+    None,
+    Likely,
+    Unlikely,
+}
+
 Instr :: struct {
     op:         Op,
     cmp:        Cmp_Kind,
-    dst:        Reg,         // NO_REG when the instruction writes no register
-    type:       ^types.Type, // the result type; for Store and Cmp the operand type
+    weight:     Branch_Weight, // Br_If
+    dst:        Reg,           // NO_REG when the instruction writes no register
+    type:       ^types.Type,   // the result type; for Store and Cmp the operand type
     args:       []Value,
     index:      int, // Field_Addr, Extract
     then_block: Block_Id,
@@ -161,6 +169,7 @@ Proc :: struct {
     reg_types: [dynamic]^types.Type, // indexed by Reg
     file:      ^source.Source_File,  // nil falls back to Module.file
     span:      source.Span,
+    cold:      bool,
 }
 
 Global_Info :: struct {
@@ -235,7 +244,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

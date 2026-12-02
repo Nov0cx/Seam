@@ -176,6 +176,13 @@ Cast :: struct {
     expr:       ^Node,
 }
 
+// Branch likelihood hint on an if, ifx or switch case.
+Branch_Hint :: enum u8 {
+    None,
+    Likely,
+    Unlikely,
+}
+
 // ifx cond then a else b. #if cond then a else b is the same with is_static.
 Ifx :: struct {
     using node: Node,
@@ -183,6 +190,7 @@ Ifx :: struct {
     then_expr:  ^Node, // nil in "ifx a else b"
     else_expr:  ^Node,
     is_static:  bool,
+    hint:       Branch_Hint,
 }
 
 // x == { case ...; }: the condition of if and ifx.
@@ -297,6 +305,7 @@ If :: struct {
     body:       ^Node,
     else_stmt:  ^Node,
     is_static:  bool,
+    hint:       Branch_Hint,
 }
 
 // case a, b; stmts. No values: the default case.
@@ -304,6 +313,7 @@ Case_Clause :: struct {
     using node: Node,
     values:     []^Node,
     body:       []^Node,
+    hint:       Branch_Hint,
 }
 
 For :: struct {

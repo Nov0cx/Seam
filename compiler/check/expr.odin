@@ -322,6 +322,15 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             }
             return {mode = .Type, type = t}
         }
+        if v.name == "force_inline" {
+            if v.operand == nil {
+                return invalid()
+            }
+            if call, ok := v.operand.derived.(^ast.Call); ok {
+                return check_call(c, call)
+            }
+            return invalid()
+        }
         not_supported(c, n, "#%s", v.name)
     case ^ast.Bad:
     case ^ast.Switch:
@@ -1066,6 +1075,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         #partial switch callee.builtin {
         case .Print:
             return check_print(c, v)
+        case .Assert:
+            return check_assert(c, v)
         case .Move:
             return check_move(c, v)
         case .Array_Add:
@@ -1324,31 +1335,44 @@ find_param_index :: proc(fields: []^ast.Field, name: string) -> int {
     return -1
 }
 
+// Resolves a constant procedure expression (proc literal, proc constant, or module proc) to its Proc_Lit.
+@(private)
+resolve_const_proc_lit :: proc(c: ^Checker, n: ^ast.Node) -> ^ast.Proc_Lit {
+    cur := n
+    for cur != nil {
+        #partial switch v in cur.derived {
+        case ^ast.Paren:
+            cur = v.expr
+            continue
+        case ^ast.Ifx:
+            if v.is_static {
+                if taken, ok := c.out.static_ifs[v]; ok {
+                    cur = taken ? v.then_expr : v.else_expr
+                    continue
+                }
+            }
+            return nil
+        case ^ast.Proc_Lit:
+            return v
+        case ^ast.Ident:
+            e := c.out.uses[v]
+            return e != nil && e.kind == .Proc ? e.proc_lit : nil
+        case ^ast.Selector:
+            e := c.out.module_selectors[v]
+            return e != nil && e.kind == .Proc ? e.proc_lit : nil
+        }
+        return nil
+    }
+    return nil
+}
+
 // The parameters of a called procedure constant or literal, for default values and named arguments.
 @(private)
 proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
-    n := callee
-    for {
-        p, is_paren := n.derived.(^ast.Paren)
-        if !is_paren {
-            break
-        }
-        n = p.expr
-    }
-    if lit, is_lit := n.derived.(^ast.Proc_Lit); is_lit {
-        return lit.type.params
-    }
-    e: ^Entity
-    #partial switch v in n.derived {
-    case ^ast.Ident:
-        e = c.out.uses[v]
-    case ^ast.Selector:
-        e = c.out.module_selectors[v]
-    }
-    if e == nil || e.kind != .Proc || e.decl == nil {
+    lit := resolve_const_proc_lit(c, callee)
+    if lit == nil {
         return nil
     }
-    lit := e.decl.values[e.index].derived.(^ast.Proc_Lit)
     return lit.type.params
 }
 
@@ -1409,6 +1433,23 @@ check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if count != len(values) {
         error(c, format.span, "the format has %d '%%' but %d values follow", count, len(values))
         return invalid()
+    }
+    return {mode = .No_Value}
+}
+
+@(private)
+check_assert :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 1 && len(v.args) != 2 {
+        error(c, v.span, "'assert' expects 1 or 2 arguments, found %d", len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    check_cond(c, v.args[0])
+    if len(v.args) == 2 {
+        msg := check_expr(c, v.args[1], types.t_string)
+        convert(c, &msg, types.t_string, v.args[1])
     }
     return {mode = .No_Value}
 }
@@ -2197,6 +2238,13 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
             error(c, v.cond.span, "'ifx' cannot test %s for zero, null or empty", type_name(x.type))
             return invalid()
         }
+        if !c.yielded {
+            if v.hint != .None {
+                c.out.branch_hints[v] = v.hint
+            } else if expr_always_calls_cold(c, v.else_expr) {
+                c.out.branch_hints[v] = .Likely
+            }
+        }
         return {mode = .Value, type = x.type}
     }
     check_cond(c, v.cond)
@@ -2211,6 +2259,19 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
         target := expected if expected != nil else types.default_type(x.type)
         if !convert(c, &x, target, v.then_expr) | !convert(c, &y, target, v.else_expr) {
             return invalid()
+        }
+    }
+    if !c.yielded {
+        if v.hint != .None {
+            c.out.branch_hints[v] = v.hint
+        } else {
+            then_cold := expr_always_calls_cold(c, v.then_expr)
+            else_cold := expr_always_calls_cold(c, v.else_expr)
+            if then_cold && !else_cold {
+                c.out.branch_hints[v] = .Unlikely
+            } else if !then_cold && else_cold {
+                c.out.branch_hints[v] = .Likely
+            }
         }
     }
     return {mode = .Value, type = x.type}
@@ -2344,6 +2405,15 @@ check_switch_ifx :: proc(c: ^Checker, v: ^ast.Ifx, sw: ^ast.Switch, expected: ^t
     if !all_ok {
         return invalid()
     }
+    if !c.yielded {
+        for clause in sw.cases {
+            if clause.hint != .None {
+                c.out.branch_hints[clause] = clause.hint
+            } else if stmts_always_call_cold(c, clause.body) {
+                c.out.branch_hints[clause] = .Unlikely
+            }
+        }
+    }
     return {mode = .Value, type = common}
 }
 
@@ -2442,6 +2512,8 @@ is_const_default_node :: proc(c: ^Checker, n: ^ast.Node) -> bool {
             }
         }
         return false
+    case ^ast.Proc_Lit:
+        return true
     case ^ast.Ident:
         e := c.out.uses[v]
         return e != nil && (e.kind == .Const || e.kind == .Proc)

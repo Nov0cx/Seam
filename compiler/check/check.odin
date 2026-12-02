@@ -67,6 +67,7 @@ Entity_State :: enum u8 {
 Builtin :: enum u8 {
     None,
     Print,
+    Assert,
     Move,
     Array_Add,
     Array_Reserve,
@@ -90,8 +91,9 @@ Entity :: struct {
     decl:             ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
     index:            int,       // the position of the name in decl.names
     type:             ^types.Type,
-    value:            Value,   // Const
-    mod:              ^Module, // Module
+    value:            Value,         // Const
+    proc_lit:         ^ast.Proc_Lit, // Proc
+    mod:              ^Module,       // Module
     builtin:          Builtin,
     owner:            ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
     using_base:       ^Entity,       // Field_Alias: the 'using' parameter entity
@@ -134,6 +136,8 @@ Proc_Info :: struct {
     scope:           ^Scope, // the scope around the literal
     module:          ^Module,
     no_bounds_check: bool,
+    force_inline:    bool,
+    cold:            bool,
 }
 
 For_Kind :: enum u8 {
@@ -192,6 +196,7 @@ Checked_File :: struct {
     lits:             map[^ast.Proc_Lit]^Proc_Info,
     fors:             map[^ast.For]For_Info,
     static_ifs:       map[^ast.Node]bool,
+    branch_hints:     map[^ast.Node]ast.Branch_Hint, // effective hint for If, Ifx and Case_Clause
     globals:          [dynamic]^Entity,
     table:            types.Table,
 }
@@ -272,6 +277,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
     out.static_ifs = make(map[^ast.Node]bool)
+    out.branch_hints = make(map[^ast.Node]ast.Branch_Hint)
     types.init(&out.table)
 
     src_alloc   := opts.source_allocator.procedure != nil ? opts.source_allocator : allocator
@@ -354,8 +360,9 @@ make_universe :: proc(table: ^types.Table) -> ^Scope {
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Array", type = table.t_type_info_array})
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Distinct", type = table.t_type_info_distinct})
     add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})
-    // @Incomplete: print takes a constant format until Basic module exists.
+    // @Incomplete: print and assert move to Core module when ..Any exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
+    add_builtin_entity(s, {kind = .Builtin, name = "assert", builtin = .Assert})
     add_builtin_entity(s, {kind = .Builtin, name = "move", builtin = .Move})
     add_builtin_entity(s, {kind = .Builtin, name = "array_add", builtin = .Array_Add})
     add_builtin_entity(s, {kind = .Builtin, name = "array_reserve", builtin = .Array_Reserve})
@@ -607,6 +614,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             return
         }
         e.kind = .Proc
+        e.proc_lit = lit
         e.type = info.type
         if declared != nil && declared != e.type {
             error(c, d.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(e.type))
@@ -673,7 +681,17 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         e.type = op.type
         e.value = op.value
         return
-    case .Value, .Var, .No_Value:
+    case .Value:
+        if lit := resolve_const_proc_lit(c, value); lit != nil {
+            e.kind = .Proc
+            e.proc_lit = lit
+            e.type = op.type
+            if declared != nil && declared != e.type {
+                error(c, d.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(e.type))
+            }
+            return
+        }
+    case .Var, .No_Value:
     }
     error(c, value.span, "the value of a constant must be known at compile time")
 }
@@ -817,14 +835,28 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
     info.type = ptype
     c.out.lits[lit] = info
 
+    force_inline_dir: ^ast.Directive
+    cold_dir: ^ast.Directive
     for d in pt.directives {
-        if d.name == "no_bounds_check" {
+        switch d.name {
+        case "no_bounds_check":
             info.no_bounds_check = true
+        case "force_inline":
+            info.force_inline = true
+            force_inline_dir = d
+        case "cold":
+            info.cold = true
+            cold_dir = d
         }
+    }
+    if info.force_inline && info.cold {
+        err_dir := cold_dir.span.lo > force_inline_dir.span.lo ? cold_dir : force_inline_dir
+        error(c, err_dir.span, "'#force_inline' and '#cold' cannot be used together")
     }
     params := make([]^Entity, len(pt.params))
     for f, i in pt.params {
         if f.name == nil {
+            error(c, f.span, "a procedure parameter must have a name")
             continue
         }
         e := new(Entity)
@@ -847,7 +879,11 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
 @(private)
 check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^types.Type {
     for d in pt.directives {
-        if is_def && d.name == "no_bounds_check" {
+        if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold") {
+            continue
+        }
+        if !is_def && (d.name == "force_inline" || d.name == "cold") {
+            error(c, d.span, "'#%s' is only allowed on a procedure definition", d.name)
             continue
         }
         not_supported(c, d, "this procedure directive")
@@ -952,7 +988,7 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
 
 @(private)
 check_default :: proc(c: ^Checker, op: Operand, node: ^ast.Node) {
-    if op.mode != .Const && op.mode != .Invalid {
+    if op.mode != .Const && op.mode != .Invalid && resolve_const_proc_lit(c, node) == nil {
         error(c, node.span, "a default value must be a constant")
     }
 }

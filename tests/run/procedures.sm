@@ -1,0 +1,174 @@
+// Procedure values, procedure types as parameters, #force_inline, branch hints, #cold and assert.
+
+Bin_Op :: #type (s64, s64) -> s64;
+Pair_Op :: #type (x: s64) -> s64, bool;
+Var_Op :: #type (nums: ..s64) -> s64;
+Distinct_Op :: #type,distinct (x: s64) -> s64;
+
+Hooks :: struct {
+    on_step: (s64) -> s64 = inc;
+    on_err:  (s64) -> s64 = (x: s64) -> s64 { return -x; };
+}
+
+g_op: Bin_Op = add;
+g_anon: (s64) -> s64 = (x: s64) -> s64 { return x * 10; };
+g_counter: s64 = 0;
+
+add :: (a: s64, b: s64) -> s64 #force_inline {
+    return a + b;
+}
+
+add_alias :: add;
+
+sub :: (a: s64, b: s64) -> s64 {
+    return a - b;
+}
+
+inc :: (x: s64) -> s64 {
+    return x + 1;
+}
+
+dec :: (x: s64) -> s64 {
+    return x - 1;
+}
+
+sum_all :: (nums: ..s64) -> s64 {
+    total: s64 = 0;
+    for nums  total += it;
+    return total;
+}
+
+bump :: (x: s64) -> s64 {
+    g_counter += 1;
+    return x + g_counter;
+}
+
+// #force_inline must evaluate arguments once (unlike a macro) and isolate locals.
+double_val :: (x: s64) -> s64 #force_inline {
+    local := x;
+    return local + local;
+}
+
+// #force_inline with early return, multiple results, defer, errdefer and or_return.
+checked_step :: (x: s64) -> s64, bool {
+    if #unlikely x < 0  return 0, false;
+    return x + 5, true;
+}
+
+inline_flow :: (x: s64) -> s64, bool #force_inline {
+    defer print("d");
+    errdefer print("e");
+    v := checked_step(x) or_return;
+    if #likely v > 10  return v * 2, true;
+    return v, true;
+}
+
+// Recursive #force_inline stays a normal call on recursion.
+fact :: (n: s64) -> s64 #force_inline {
+    if #unlikely n <= 1  return 1;
+    return n * fact(n - 1);
+}
+
+// Mutually recursive #force_inline procs terminate inlining cleanly.
+even :: (n: s64) -> bool #force_inline {
+    if n == 0  return true;
+    return odd(n - 1);
+}
+
+odd :: (n: s64) -> bool #force_inline {
+    if n == 0  return false;
+    return even(n - 1);
+}
+
+apply_bin :: (x: s64, y: s64, fn: Bin_Op = add_alias) -> s64 {
+    return fn(x, y);
+}
+
+apply_var :: (fn: Var_Op) -> s64 {
+    return fn(2, 4, 6);
+}
+
+apply_pair :: (fn: Pair_Op, x: s64) -> s64, bool {
+    return fn(x);
+}
+
+compose :: (f: (s64) -> s64, g: (s64) -> s64, x: s64) -> s64 {
+    return f(g(x));
+}
+
+pick :: (flag: bool) -> (x: s64) -> s64 {
+    if #likely flag  return inc;
+    return dec;
+}
+
+report_cold :: (tag: string) #cold {
+    print("[cold:%]", tag);
+}
+
+main :: () {
+    // Procedure values, defaults, aliases, unnamed proc-type params, returning procs, arrays of procs.
+    print("% % % %\n", apply_bin(3, 4), apply_bin(10, 3, sub), g_op(5, 6), g_anon(7));
+    print("% % %\n", apply_bin(2, 5, (a: s64, b: s64) -> s64 { return a * b; }), ((x: s64) -> s64 { return x + 9; })(33), pick(true)(41));
+    print("% % %\n", compose(inc, dec, 99), apply_var(sum_all), pick(false)(10));
+
+    pv, pok := apply_pair(checked_step, 7);
+    print("% %\n", pv, pok);
+
+    // Distinct proc type and null comparisons / ifx.
+    d: Distinct_Op = cast(Distinct_Op) inc;
+    empty: (s64) -> s64 = null;
+    chosen := ifx empty else dec;
+    print("% % % %\n", d(40), empty == null, chosen == dec, chosen(8));
+
+    // Struct with procedure field defaults and switch on procedure values.
+    h: Hooks;
+    ops: [2] Bin_Op = .[add, sub];
+    print("% % % %\n", h.on_step(4), h.on_err(5), ops[0](8, 2), ops[1](8, 2));
+
+    cur := ops[1];
+    if cur == {
+        case #likely add;   print("add\n");
+        case #unlikely sub; print("sub\n");
+        case;               report_cold("other");
+    }
+
+    // #force_inline (proc and call site): single evaluation, local isolation, defer/errdefer, recursion, indirect call.
+    local := 100;
+    dbl := double_val(bump(10));
+    print("% % %\n", dbl, g_counter, local);
+
+    inline_sub := #force_inline sub(20, 7);
+    fn_add: Bin_Op = add;
+    print("% % % % %\n", inline_sub, fn_add(1, 2), fact(5), even(6), odd(5));
+
+    print("flow:");
+    r1, ok1 := inline_flow(10);
+    print("(% %) ", r1, ok1);
+    r2, ok2 := inline_flow(-1);
+    print("(% %)\n", r2, ok2);
+
+    // Branch hints, #cold propagation, and assert.
+    assert(r1 == 30, "r1 should be 30");
+    assert(ok1);
+    flag := false;
+    if flag  report_cold("never");
+    else     print("hot\n");
+
+    tag := ifx #likely ok1 then "yes" else "no";
+    print("%\n", tag);
+}
+
+/* expected
+7 7 11 70
+10 42 42
+99 12 9
+12 true
+41 true true 7
+5 -5 10 6
+sub
+22 1 100
+13 3 120 true true
+flow:d(30 true) ed(0 false)
+hot
+yes
+*/

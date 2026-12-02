@@ -103,6 +103,8 @@ is_call :: proc(n: ^ast.Node) -> bool {
         return true
     case ^ast.Paren:
         return is_call(v.expr)
+    case ^ast.Directive:
+        return v.name == "force_inline" && v.operand != nil && is_call(v.operand)
     }
     return false
 }
@@ -361,6 +363,20 @@ check_if :: proc(c: ^Checker, v: ^ast.If) {
     if v.else_stmt != nil {
         check_body(c, v.else_stmt)
     }
+    if c.yielded {
+        return
+    }
+    if v.hint != .None {
+        c.out.branch_hints[v] = v.hint
+    } else {
+        then_cold := v.body != nil && stmt_always_calls_cold(c, v.body)
+        else_cold := v.else_stmt != nil && stmt_always_calls_cold(c, v.else_stmt)
+        if then_cold && !else_cold {
+            c.out.branch_hints[v] = .Unlikely
+        } else if !then_cold && else_cold {
+            c.out.branch_hints[v] = .Likely
+        }
+    }
 }
 
 @(private)
@@ -370,6 +386,14 @@ check_switch_stmt :: proc(c: ^Checker, sw: ^ast.Switch) {
         open_scope(c)
         check_stmt_list(c, clause.body)
         close_scope(c)
+        if c.yielded {
+            return
+        }
+        if clause.hint != .None {
+            c.out.branch_hints[clause] = clause.hint
+        } else if stmts_always_call_cold(c, clause.body) {
+            c.out.branch_hints[clause] = .Unlikely
+        }
     }
 }
 
@@ -682,6 +706,326 @@ terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         return v.body != nil && v.else_stmt != nil && terminates(c, v.body) && terminates(c, v.else_stmt)
     case ^ast.Directive:
         return v.name == "no_bounds_check" && v.operand != nil && terminates(c, v.operand)
+    }
+    return false
+}
+
+// True when a direct call targets a procedure marked #cold.
+@(private)
+is_cold_call :: proc(c: ^Checker, call: ^ast.Call) -> bool {
+    lit := resolve_const_proc_lit(c, call.expr)
+    if lit == nil {
+        return false
+    }
+    info := c.out.lits[lit]
+    return info != nil && info.cold
+}
+
+// True when evaluating n unconditionally calls a #cold procedure.
+@(private)
+expr_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    if n == nil {
+        return false
+    }
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Directive:
+        return v.name == "force_inline" && expr_always_calls_cold(c, v.operand)
+    case ^ast.Call:
+        if is_cold_call(c, v) || expr_always_calls_cold(c, v.expr) {
+            return true
+        }
+        for arg in v.args {
+            #partial switch a in arg.derived {
+            case ^ast.Field_Value:
+                if expr_always_calls_cold(c, a.value) {
+                    return true
+                }
+            case ^ast.Spread:
+                if expr_always_calls_cold(c, a.expr) {
+                    return true
+                }
+            case:
+                if expr_always_calls_cold(c, arg) {
+                    return true
+                }
+            }
+        }
+        return false
+    case ^ast.Unary:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Deref:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Cast:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Or_Branch:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Or_Else:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Selector:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Index:
+        return expr_always_calls_cold(c, v.expr) || expr_always_calls_cold(c, v.index)
+    case ^ast.Binary:
+        if v.op == .Amp_Amp || v.op == .Pipe_Pipe {
+            return expr_always_calls_cold(c, v.left)
+        }
+        return expr_always_calls_cold(c, v.left) || expr_always_calls_cold(c, v.right)
+    case ^ast.Compound_Lit:
+        for elem in v.elems {
+            e := elem
+            if fv, named := elem.derived.(^ast.Field_Value); named {
+                e = fv.value
+            }
+            if expr_always_calls_cold(c, e) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Ifx:
+        if v.is_static {
+            if taken, ok := c.out.static_ifs[v]; ok {
+                return expr_always_calls_cold(c, taken ? v.then_expr : v.else_expr)
+            }
+            return false
+        }
+        if sw, is_sw := v.cond.derived.(^ast.Switch); is_sw {
+            if expr_always_calls_cold(c, sw.subject) {
+                return true
+            }
+            if len(sw.cases) == 0 {
+                return false
+            }
+            for clause in sw.cases {
+                if !stmts_always_call_cold(c, clause.body) {
+                    return false
+                }
+            }
+            return true
+        }
+        if v.then_expr == nil {
+            return expr_always_calls_cold(c, v.cond)
+        }
+        return expr_always_calls_cold(c, v.cond) || (expr_always_calls_cold(c, v.then_expr) && expr_always_calls_cold(c, v.else_expr))
+    }
+    return false
+}
+
+// True when executing stmts unconditionally calls a #cold procedure.
+@(private)
+stmts_always_call_cold :: proc(c: ^Checker, stmts: []^ast.Node) -> bool {
+    for s in stmts {
+        if stmt_always_calls_cold(c, s) {
+            return true
+        }
+        if stmt_may_exit_early(c, s) {
+            return false
+        }
+    }
+    return false
+}
+
+@(private)
+stmt_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    if n == nil {
+        return false
+    }
+    #partial switch v in n.derived {
+    case ^ast.Block:
+        return stmts_always_call_cold(c, v.stmts)
+    case ^ast.Expr_Stmt:
+        return expr_always_calls_cold(c, v.expr)
+    case ^ast.Decl:
+        if v.is_constant {
+            return false
+        }
+        for val in v.values {
+            if expr_always_calls_cold(c, val) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Assign:
+        for rhs in v.rhs {
+            if expr_always_calls_cold(c, rhs) {
+                return true
+            }
+        }
+        for lhs in v.lhs {
+            if expr_always_calls_cold(c, lhs) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Return:
+        for res in v.results {
+            if expr_always_calls_cold(c, res) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Defer:
+        return !v.is_err && stmt_always_calls_cold(c, v.stmt)
+    case ^ast.Directive:
+        return v.name == "no_bounds_check" && stmt_always_calls_cold(c, v.operand)
+    case ^ast.If:
+        if v.is_static {
+            if taken, ok := c.out.static_ifs[v]; ok {
+                return stmt_always_calls_cold(c, taken ? v.body : v.else_stmt)
+            }
+            return false
+        }
+        if sw, is_sw := v.cond.derived.(^ast.Switch); is_sw {
+            if expr_always_calls_cold(c, sw.subject) {
+                return true
+            }
+            if len(sw.cases) == 0 {
+                return false
+            }
+            has_default := false
+            for clause in sw.cases {
+                if len(clause.values) == 0 {
+                    has_default = true
+                }
+                if !stmts_always_call_cold(c, clause.body) {
+                    return false
+                }
+            }
+            return has_default || sw.is_complete
+        }
+        return expr_always_calls_cold(c, v.cond) || (v.body != nil && v.else_stmt != nil && stmt_always_calls_cold(c, v.body) && stmt_always_calls_cold(c, v.else_stmt))
+    }
+    return false
+}
+
+// Conservative check: true when s might return, break, continue or not fall through to the next statement.
+@(private)
+stmt_may_exit_early :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    if n == nil {
+        return false
+    }
+    #partial switch v in n.derived {
+    case ^ast.Return, ^ast.Branch, ^ast.For:
+        return true
+    case ^ast.Block:
+        for s in v.stmts {
+            if stmt_may_exit_early(c, s) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Expr_Stmt:
+        return expr_may_exit_early(v.expr)
+    case ^ast.Decl:
+        if v.is_constant {
+            return false
+        }
+        for val in v.values {
+            if expr_may_exit_early(val) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Assign:
+        for rhs in v.rhs {
+            if expr_may_exit_early(rhs) {
+                return true
+            }
+        }
+        for lhs in v.lhs {
+            if expr_may_exit_early(lhs) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Directive:
+        return v.name == "no_bounds_check" && stmt_may_exit_early(c, v.operand)
+    case ^ast.If:
+        if v.is_static {
+            if taken, ok := c.out.static_ifs[v]; ok {
+                return stmt_may_exit_early(c, taken ? v.body : v.else_stmt)
+            }
+            return false
+        }
+        if sw, is_sw := v.cond.derived.(^ast.Switch); is_sw {
+            if expr_may_exit_early(sw.subject) {
+                return true
+            }
+            for clause in sw.cases {
+                for s in clause.body {
+                    if stmt_may_exit_early(c, s) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        return expr_may_exit_early(v.cond) || stmt_may_exit_early(c, v.body) || stmt_may_exit_early(c, v.else_stmt)
+    }
+    return false
+}
+
+@(private)
+expr_may_exit_early :: proc(n: ^ast.Node) -> bool {
+    if n == nil {
+        return false
+    }
+    #partial switch v in n.derived {
+    case ^ast.Or_Branch:
+        return true
+    case ^ast.Paren:
+        return expr_may_exit_early(v.expr)
+    case ^ast.Directive:
+        return v.name == "force_inline" && expr_may_exit_early(v.operand)
+    case ^ast.Unary:
+        return expr_may_exit_early(v.expr)
+    case ^ast.Deref:
+        return expr_may_exit_early(v.expr)
+    case ^ast.Cast:
+        return expr_may_exit_early(v.expr)
+    case ^ast.Selector:
+        return expr_may_exit_early(v.expr)
+    case ^ast.Index:
+        return expr_may_exit_early(v.expr) || expr_may_exit_early(v.index)
+    case ^ast.Binary:
+        return expr_may_exit_early(v.left) || expr_may_exit_early(v.right)
+    case ^ast.Or_Else:
+        return expr_may_exit_early(v.expr) || expr_may_exit_early(v.fallback)
+    case ^ast.Call:
+        if expr_may_exit_early(v.expr) {
+            return true
+        }
+        for arg in v.args {
+            #partial switch a in arg.derived {
+            case ^ast.Field_Value:
+                if expr_may_exit_early(a.value) {
+                    return true
+                }
+            case ^ast.Spread:
+                if expr_may_exit_early(a.expr) {
+                    return true
+                }
+            case:
+                if expr_may_exit_early(arg) {
+                    return true
+                }
+            }
+        }
+        return false
+    case ^ast.Compound_Lit:
+        for elem in v.elems {
+            e := elem
+            if fv, named := elem.derived.(^ast.Field_Value); named {
+                e = fv.value
+            }
+            if expr_may_exit_early(e) {
+                return true
+            }
+        }
+        return false
+    case ^ast.Ifx:
+        return expr_may_exit_early(v.cond) || expr_may_exit_early(v.then_expr) || expr_may_exit_early(v.else_expr)
     }
     return false
 }

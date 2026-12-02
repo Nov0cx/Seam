@@ -882,3 +882,114 @@ build_timings_recorded :: proc(t: ^testing.T) {
     testing.expect(t, bt.runtime >= 0)
     testing.expect(t, bt.clang > 0)
 }
+
+// Branch weights (!prof branch_weights 2000/1), cold attribute, automatic cold trap weights,
+// and #force_inline elimination in both debug and release LLVM IR.
+@(test)
+branch_weights_cold_and_force_inline_ir :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    src := `fail :: (x: s64) #cold {
+    print("fail %\n", x);
+}
+
+fast_add :: (a: s64, b: s64) -> s64 #force_inline {
+    return a + b;
+}
+
+work :: (a: [] s64, i: s64, d: s64, sh: s64, ok: bool) -> s64 {
+    if #likely ok {
+        x := fast_add(a[i], 1);
+        assert(x != 0, "non-zero");
+        return (x / d) << sh;
+    }
+    if d == 0  fail(d);
+    return 0;
+}
+
+main :: () {
+    arr: [2] s64 = .[10, 20];
+    s := arr[0..<2];
+    print("%\n", work(s, 0, 2, 1, true));
+}
+`
+    m   := compile_to_ir(t, src, "hints.sm")
+
+    for debug_mode in ([?]bool{true, false}) {
+        diags: diag.Diagnostics
+        diag.init(&diags)
+        ll, ok := emit_module(m, &diags, Emit_Options{
+            emit_entry_point = true,
+            emit_debug       = debug_mode,
+            release          = !debug_mode,
+        })
+        testing.expect(t, ok)
+
+        // Cold attribute on #cold proc and trap declarations.
+        testing.expect(t, strings.contains(ll, "define internal void @seam.fail(i64 %r0) uwtable cold"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) cold noreturn"))
+
+        // Branch weights metadata emitted in both debug and release builds.
+        testing.expect(t, strings.contains(ll, "!{!\"branch_weights\", i32 2000, i32 1}"))
+        testing.expect(t, strings.contains(ll, "!{!\"branch_weights\", i32 1, i32 2000}"))
+        testing.expect(t, strings.contains(ll, ", !prof !"))
+
+        // #force_inline fast_add has no call instruction in @seam.work.
+        testing.expect(t, !strings.contains(ll, "call i64 @seam.fast_add"))
+    }
+
+    // Both interpreter and native debug/release builds produce identical output.
+    expect_same_as_interp(t, "hints_run", src, "10\n")
+}
+
+// Runtime assert trap matches between interpreter and compiled LLVM executables (debug and release).
+@(test)
+assert_trap_interp_and_llvm :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    src := `main :: () {
+    x := 5;
+    assert(x == 5, "ok");
+    assert(x == 6, "bad x");
+}
+`
+    m   := compile_to_ir(t, src, "assert_trap.sm")
+
+    interp_diags: diag.Diagnostics
+    diag.init(&interp_diags)
+    interp_out := strings.builder_make()
+    ok_i       := interp.run_main(m, &interp_diags, strings.to_writer(&interp_out))
+    testing.expect(t, !ok_i)
+    testing.expect(t, strings.contains(diag.to_string(&interp_diags), "assertion failed: bad x"))
+
+    _, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+
+    dir := make_test_dir(t, "assert_trap")
+    defer os.remove_all(dir)
+    ext := ODIN_OS == .Windows ? ".exe" : ""
+
+    for release in ([?]bool{false, true}) {
+        exe, _ := os.join_path({dir, fmt.tprintf("a_%v%s", release, ext)}, context.temp_allocator)
+        diags: diag.Diagnostics
+        diag.init(&diags)
+        err, ok := build_module(m, &diags, Build_Options{output_path = exe, release = release})
+        if !ok {
+            testing.fail_now(t, err)
+        }
+        state, _, stderr, exec_err := os.process_exec({command = {exe}}, context.temp_allocator)
+        if exec_err != nil {
+            testing.fail_now(t, fmt.tprintf("failed to run %s: %v", exe, exec_err))
+        }
+        testing.expect(t, state.exit_code != 0)
+        testing.expect(t, strings.contains(string(stderr), "assert_trap.sm:4:"))
+        testing.expect(t, strings.contains(string(stderr), "assertion failed: bad x"))
+    }
+}
