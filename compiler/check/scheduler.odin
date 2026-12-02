@@ -6,7 +6,6 @@ package check
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
-import "seam:compiler/parser"
 import "seam:compiler/source"
 import "seam:compiler/types"
 
@@ -67,7 +66,7 @@ inject_source :: proc(s: ^Session, name, text: string) -> bool {
     defer c.ctx = saved
 
     file := source.make_file(name, text, c.source_allocator)
-    root := parser.parse_file(file, c.diags, c.parse_allocator)
+    root := parse_file_timed(c, file)
     if root == nil {
         return false
     }

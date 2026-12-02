@@ -18,13 +18,20 @@ Clang_Version :: struct {
     raw:   string,
 }
 
+Build_Timings :: struct {
+    emit:    time.Duration, // emitting LLVM IR text and writing the .ll file
+    runtime: time.Duration, // locating and compiling the cached C runtime
+    clang:   time.Duration, // clang discovery, compilation and linking
+}
+
 Build_Options :: struct {
     output_path: string,
-    clang_path:  string, // empty searches PATH
-    runtime_c:   string, // empty searches next to the compiler and in the working directory
-    cache_dir:   string, // empty uses a directory inside the OS temp directory
-    release:     bool,   // false: -O0 with debug info, true: -O2
-    keep_ll:     bool,   // keep the generated .ll file next to output_path
+    clang_path:  string,         // empty searches PATH
+    runtime_c:   string,         // empty searches next to the compiler and in the working directory
+    cache_dir:   string,         // empty uses a directory inside the OS temp directory
+    release:     bool,           // false: -O0 with debug info, true: -O2
+    keep_ll:     bool,           // keep the generated .ll file next to output_path
+    timings:     ^Build_Timings, // optional per-subphase timing collector
 }
 
 // Finds clang from clang_path or PATH and checks that it matches PINNED_LLVM_MAJOR.
@@ -100,40 +107,74 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         return strings.clone("missing output path", allocator), false
     }
 
+    t0: time.Tick
+    if opts.timings != nil {
+        t0 = time.tick_now()
+    }
     clang_exe, _, clang_err := find_clang(opts.clang_path, context.temp_allocator)
+    if opts.timings != nil {
+        opts.timings.clang += time.tick_since(t0)
+    }
     if clang_err != "" {
         return strings.clone(clang_err, allocator), false
     }
 
+    if opts.timings != nil {
+        t0 = time.tick_now()
+    }
     ir_text, emit_ok := emit_module(m, diags, Emit_Options{
         emit_entry_point = true,
         emit_debug       = !opts.release,
         release          = opts.release,
     }, context.temp_allocator)
+    if opts.timings != nil {
+        opts.timings.emit += time.tick_since(t0)
+    }
     if !emit_ok {
         return "", false
     }
 
+    if opts.timings != nil {
+        t0 = time.tick_now()
+    }
     runtime_c, rt_err := locate_runtime_c(opts.runtime_c, context.temp_allocator)
     if rt_err != "" {
+        if opts.timings != nil {
+            opts.timings.runtime += time.tick_since(t0)
+        }
         return strings.clone(rt_err, allocator), false
     }
 
     runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, context.temp_allocator)
+    if opts.timings != nil {
+        opts.timings.runtime += time.tick_since(t0)
+    }
     if cache_err != "" {
         return strings.clone(cache_err, allocator), false
     }
 
+    if opts.timings != nil {
+        t0 = time.tick_now()
+    }
     out_dir := os.dir(opts.output_path)
     if out_dir != "" && out_dir != "." {
         if mk_err := os.make_directory_all(out_dir); mk_err != nil {
+            if opts.timings != nil {
+                opts.timings.emit += time.tick_since(t0)
+            }
             return fmt.aprintf("cannot create output directory '%s': %v", out_dir, mk_err, allocator = allocator), false
         }
     }
 
     ll_path := ll_path_for_output(opts.output_path, context.temp_allocator)
     if write_err := os.write_entire_file(ll_path, transmute([]byte)ir_text); write_err != nil {
+        if opts.timings != nil {
+            opts.timings.emit += time.tick_since(t0)
+        }
         return fmt.aprintf("cannot write '%s': %v", ll_path, write_err, allocator = allocator), false
+    }
+    if opts.timings != nil {
+        opts.timings.emit += time.tick_since(t0)
     }
     defer if !opts.keep_ll {
         os.remove(ll_path)
@@ -151,7 +192,13 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     append(&cmd, "-o")
     append(&cmd, opts.output_path)
 
+    if opts.timings != nil {
+        t0 = time.tick_now()
+    }
     state, _, stderr, exec_err := os.process_exec({command = cmd[:]}, context.temp_allocator)
+    if opts.timings != nil {
+        opts.timings.clang += time.tick_since(t0)
+    }
     if exec_err != nil {
         return fmt.aprintf("failed to start clang: %v", exec_err, allocator = allocator), false
     }

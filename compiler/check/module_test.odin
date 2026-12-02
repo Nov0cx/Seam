@@ -442,3 +442,24 @@ local_import :: () {
 
     expect_project_ok(t, root, "main.sm")
 }
+
+@(test)
+module_timings_track_nested_files :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "timings", {
+        {"main.sm", "#load \"helper.sm\";\nM :: #import \"Mod\";\nM2 :: #import \"Mod\";\nmain :: () { x := H + M.V + M2.V; _ = x; }\n"},
+        {"helper.sm", "H :: 1;\n"},
+        {"modules/Mod/mod.sm", "V :: 2;\n"},
+    })
+    defer os.remove_all(root)
+
+    timings: Timings
+    expect_project_ok(t, root, "main.sm", Options{timings = &timings})
+    testing.expect_value(t, timings.files, 2)
+    testing.expect(t, timings.load >= 0)
+    testing.expect(t, timings.lex >= 0)
+    testing.expect(t, timings.parse >= 0)
+    testing.expect(t, timings.check >= 0)
+    testing.expect(t, timings.load + timings.lex + timings.parse + timings.check > 0)
+}

@@ -852,3 +852,33 @@ multi_file_debug_info_and_traps :: proc(t: ^testing.T) {
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"mod.sm\""))
     testing.expect(t, strings.contains(ll, "@.seam.file.1 = private unnamed_addr constant"))
 }
+
+@(test)
+build_timings_recorded :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    _, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+
+    dir := make_test_dir(t, "timings")
+    defer os.remove_all(dir)
+
+    ext    := ODIN_OS == .Windows ? ".exe" : ""
+    exe, _ := os.join_path({dir, fmt.tprintf("out%s", ext)}, context.temp_allocator)
+
+    m := compile_to_ir(t, "main :: () { print(\"ok\\n\"); }\n", "timings.sm")
+    diags: diag.Diagnostics
+    diag.init(&diags)
+
+    bt: Build_Timings
+    err, ok := build_module(m, &diags, Build_Options{output_path = exe, timings = &bt})
+    if !ok {
+        testing.fail_now(t, err)
+    }
+    testing.expect(t, bt.emit > 0)
+    testing.expect(t, bt.runtime >= 0)
+    testing.expect(t, bt.clang > 0)
+}

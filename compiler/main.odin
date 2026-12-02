@@ -7,6 +7,7 @@ import vmem "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 import "seam:compiler/ast"
 import "seam:compiler/check"
@@ -15,8 +16,6 @@ import "seam:compiler/interp"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
 import "seam:compiler/llvm"
-import "seam:compiler/lower"
-import "seam:compiler/parser"
 import "seam:compiler/source"
 import "seam:compiler/suite"
 
@@ -36,6 +35,9 @@ commands:
                         flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll, -module-path <dir>
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
                         flags: -clang <path>, -module-path <dir>, -update-golden
+
+common flags (all commands except test-suite):
+    -timings            print time per compiler phase to stderr
 `
 
 main :: proc() {
@@ -43,6 +45,8 @@ main :: proc() {
         tracker: mem.Tracking_Allocator
         mem.tracking_allocator_init(&tracker, context.allocator)
         context.allocator = mem.tracking_allocator(&tracker)
+    } else {
+        _ = size_of(mem.Tracking_Allocator)
     }
 
     exit_code := run(os.args)
@@ -94,93 +98,151 @@ run :: proc(args: []string) -> int {
     diags: diag.Diagnostics
     diag.init(&diags)
 
+    timings: Timings
+    total_start: time.Tick
+
     if command == "build" {
-        path, opts, module_paths, ok := parse_build_args(args[2:])
+        path, opts, module_paths, show_timings, ok := parse_build_args(args[2:])
         if !ok {
             return 2
         }
-        file, loaded := load(path)
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
         if !loaded {
             return 1
         }
-        if !build_file(file, &diags, opts, module_paths) {
-            diag.write_all(os.to_stream(os.stderr), &diags)
-            return 1
+        built := build_file(file, &diags, opts, module_paths, &timings)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
         }
         diag.write_all(os.to_stream(os.stderr), &diags)
-        return diags.error_count > 0 ? 1 : 0
+        if timings.enabled {
+            write_timings(os.to_stream(os.stderr), &timings)
+        }
+        return (!built || diags.error_count > 0) ? 1 : 0
     }
 
     switch command {
     case "tokens":
-        if len(args) != 3 {
-            fmt.eprint(USAGE)
+        path, show_timings, ok := parse_path_args(command, args[2:])
+        if !ok {
             return 2
         }
-        file, ok := load(args[2])
-        if !ok {
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
+        if !loaded {
             return 1
         }
-        tokens := lexer.tokenize(file, &diags)
+        tokens := lex_timed(file, &diags, &timings)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
         print_tokens(file, tokens)
     case "parse":
-        if len(args) != 3 {
-            fmt.eprint(USAGE)
+        path, show_timings, ok := parse_path_args(command, args[2:])
+        if !ok {
             return 2
         }
-        file, ok := load(args[2])
-        if !ok {
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
+        if !loaded {
             return 1
         }
-        root := parser.parse_file(file, &diags)
+        root := parse_timed(file, &diags, &timings)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
         fmt.print(ast.to_string(root))
     case "typecheck":
-        path, module_paths, ok := parse_program_args(command, args[2:])
+        path, module_paths, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
             return 2
         }
-        file, loaded := load(path)
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
         if !loaded {
             return 1
         }
-        root := parser.parse_file(file, &diags)
+        root := parse_timed(file, &diags, &timings)
         if diags.error_count == 0 {
-            check.check_file(file, root, &diags, context.allocator, check.Options{module_paths = module_paths})
+            check_timed(file, root, &diags, &timings, context.allocator, check.Options{module_paths = module_paths})
+        }
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
         }
     case "ir":
-        path, module_paths, ok := parse_program_args(command, args[2:])
+        path, module_paths, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
             return 2
         }
-        file, loaded := load(path)
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
         if !loaded {
             return 1
         }
-        root := parser.parse_file(file, &diags)
+        root := parse_timed(file, &diags, &timings)
+        m: ^ir.Module
         if diags.error_count == 0 {
-            checked := check.check_file(file, root, &diags, context.allocator, check.Options{module_paths = module_paths})
+            checked := check_timed(file, root, &diags, &timings, context.allocator, check.Options{module_paths = module_paths})
             if diags.error_count == 0 {
-                fmt.print(ir.to_string(lower.lower_file(file, checked)))
+                m = lower_timed(file, checked, &timings)
             }
         }
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
+        if m != nil {
+            fmt.print(ir.to_string(m))
+        }
     case "run":
-        path, module_paths, ok := parse_program_args(command, args[2:])
+        path, module_paths, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
             return 2
         }
-        file, loaded := load(path)
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
         if !loaded {
             return 1
         }
-        if !run_file(file, &diags, module_paths) {
+        ran := run_file(file, &diags, module_paths, &timings)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
+        if !ran {
             return 1
         }
     case "check":
-        if len(args) != 3 {
-            fmt.eprint(USAGE)
+        path, show_timings, ok := parse_path_args(command, args[2:])
+        if !ok {
             return 2
         }
-        if !check_files(args[2], &diags) {
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        checked := check_files(path, &diags, &timings)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
+        if !checked {
             return 1
         }
     case:
@@ -189,11 +251,14 @@ run :: proc(args: []string) -> int {
     }
 
     diag.write_all(os.to_stream(os.stderr), &diags)
+    if timings.enabled {
+        write_timings(os.to_stream(os.stderr), &timings)
+    }
     return diags.error_count > 0 ? 1 : 0
 }
 
 // Parses, checks, lowers and interprets 'main' with one arena per phase.
-run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, module_paths: []string) -> bool {
+run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, module_paths: []string, timings: ^Timings) -> bool {
     source_alloc := context.allocator
 
     parse_arena: vmem.Arena
@@ -207,7 +272,7 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, module_pat
     }
 
     parse_alloc := vmem.arena_allocator(&parse_arena)
-    root        := parser.parse_file(file, diags, parse_alloc)
+    root        := parse_timed(file, diags, timings, parse_alloc)
     if diags.error_count > 0 {
         return true
     }
@@ -219,7 +284,7 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, module_pat
     }
     defer vmem.arena_destroy(&check_arena)
 
-    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena), check.Options{
+    checked := check_timed(file, root, diags, timings, vmem.arena_allocator(&check_arena), check.Options{
         module_paths     = module_paths,
         source_allocator = source_alloc,
         parse_allocator  = parse_alloc,
@@ -235,17 +300,47 @@ run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, module_pat
     }
     defer vmem.arena_destroy(&ir_arena)
 
-    m := lower.lower_file(file, checked, vmem.arena_allocator(&ir_arena))
+    m := lower_timed(file, checked, timings, vmem.arena_allocator(&ir_arena))
 
     // The syntax tree is no longer needed once the IR is built.
     vmem.arena_destroy(&parse_arena)
     parse_alive = false
 
-    interp.run_main(m, diags, os.to_stream(os.stdout))
+    if timings != nil && timings.enabled {
+        t0 := time.tick_now()
+        interp.run_main(m, diags, os.to_stream(os.stdout))
+        add_phase(&timings.interp, time.tick_since(t0))
+    } else {
+        interp.run_main(m, diags, os.to_stream(os.stdout))
+    }
     return true
 }
 
-parse_program_args :: proc(command: string, args: []string) -> (path: string, module_paths: []string, ok: bool) {
+parse_path_args :: proc(command: string, args: []string) -> (path: string, show_timings: bool, ok: bool) {
+    for a in args {
+        switch a {
+        case "-timings":
+            show_timings = true
+        case:
+            if strings.has_prefix(a, "-") {
+                fmt.eprintfln("error: unknown %s flag '%s'", command, a)
+                return "", false, false
+            }
+            if path != "" {
+                fmt.eprintln("error: expected only one input path")
+                return "", false, false
+            }
+            path = a
+        }
+    }
+    if path == "" {
+        fmt.eprintfln("error: %s requires an input path", command)
+        return "", false, false
+    }
+    return path, show_timings, true
+}
+
+parse_program_args :: proc(command: string, args: []string) -> (path: string, module_paths: []string, show_timings: bool, ok: bool) {
     mod_paths := make([dynamic]string)
     for i := 0; i < len(args); i += 1 {
         a := args[i]
@@ -253,27 +348,29 @@ parse_program_args :: proc(command: string, args: []string) -> (path: string, mo
         case "-module-path":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -module-path requires a directory")
-                return "", nil, false
+                return "", nil, false, false
             }
             i += 1
             append(&mod_paths, args[i])
+        case "-timings":
+            show_timings = true
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown %s flag '%s'", command, a)
-                return "", nil, false
+                return "", nil, false, false
             }
             if path != "" {
                 fmt.eprintln("error: expected only one input file")
-                return "", nil, false
+                return "", nil, false, false
             }
             path = a
         }
     }
     if path == "" {
         fmt.eprintfln("error: %s requires an input file", command)
-        return "", nil, false
+        return "", nil, false, false
     }
-    return path, mod_paths[:], true
+    return path, mod_paths[:], show_timings, true
 }
 
 parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
@@ -317,7 +414,7 @@ parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
     return opts, true
 }
 
-parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, module_paths: []string, ok: bool) {
+parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, module_paths: []string, show_timings: bool, ok: bool) {
     mod_paths := make([dynamic]string)
     for i := 0; i < len(args); i += 1 {
         a := args[i]
@@ -325,21 +422,21 @@ parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Opti
         case "-o":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -o requires an output path")
-                return "", {}, nil, false
+                return "", {}, nil, false, false
             }
             i += 1
             opts.output_path = args[i]
         case "-clang":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -clang requires a path")
-                return "", {}, nil, false
+                return "", {}, nil, false, false
             }
             i += 1
             opts.clang_path = args[i]
         case "-module-path":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -module-path requires a directory")
-                return "", {}, nil, false
+                return "", {}, nil, false, false
             }
             i += 1
             append(&mod_paths, args[i])
@@ -349,21 +446,23 @@ parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Opti
             opts.release = false
         case "-keep-ll":
             opts.keep_ll = true
+        case "-timings":
+            show_timings = true
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown build flag '%s'", a)
-                return "", {}, nil, false
+                return "", {}, nil, false, false
             }
             if path != "" {
                 fmt.eprintln("error: expected only one input file")
-                return "", {}, nil, false
+                return "", {}, nil, false, false
             }
             path = a
         }
     }
     if path == "" {
         fmt.eprintln("error: build requires an input file")
-        return "", {}, nil, false
+        return "", {}, nil, false, false
     }
     if opts.output_path == "" {
         base := os.base(path)
@@ -375,11 +474,11 @@ parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Opti
             opts.output_path = stem
         }
     }
-    return path, opts, mod_paths[:], true
+    return path, opts, mod_paths[:], show_timings, true
 }
 
 // Parses, checks, lowers and builds an executable with one arena per phase.
-build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options, module_paths: []string) -> bool {
+build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options, module_paths: []string, timings: ^Timings) -> bool {
     source_alloc := context.allocator
 
     parse_arena: vmem.Arena
@@ -393,7 +492,7 @@ build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: ll
     }
 
     parse_alloc := vmem.arena_allocator(&parse_arena)
-    root        := parser.parse_file(file, diags, parse_alloc)
+    root        := parse_timed(file, diags, timings, parse_alloc)
     if diags.error_count > 0 {
         return true
     }
@@ -405,7 +504,7 @@ build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: ll
     }
     defer vmem.arena_destroy(&check_arena)
 
-    checked := check.check_file(file, root, diags, vmem.arena_allocator(&check_arena), check.Options{
+    checked := check_timed(file, root, diags, timings, vmem.arena_allocator(&check_arena), check.Options{
         module_paths     = module_paths,
         source_allocator = source_alloc,
         parse_allocator  = parse_alloc,
@@ -421,13 +520,22 @@ build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: ll
     }
     defer vmem.arena_destroy(&ir_arena)
 
-    m := lower.lower_file(file, checked, vmem.arena_allocator(&ir_arena))
+    m := lower_timed(file, checked, timings, vmem.arena_allocator(&ir_arena))
 
     // The syntax tree is no longer needed once the IR is built.
     vmem.arena_destroy(&parse_arena)
     parse_alive = false
 
-    err_msg, ok := llvm.build_module(m, diags, opts)
+    build_opts := opts
+    t0: time.Tick
+    if timings != nil && timings.enabled {
+        build_opts.timings = &timings.llvm_timings
+        t0 = time.tick_now()
+    }
+    err_msg, ok := llvm.build_module(m, diags, build_opts)
+    if timings != nil && timings.enabled {
+        add_phase(&timings.backend, time.tick_since(t0))
+    }
     if !ok {
         if err_msg != "" {
             fmt.eprintfln("error: %s", err_msg)
@@ -438,7 +546,7 @@ build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: ll
 }
 
 // Parses one file or every .sm and .smi file below a directory.
-check_files :: proc(path: string, diags: ^diag.Diagnostics) -> bool {
+check_files :: proc(path: string, diags: ^diag.Diagnostics, timings: ^Timings) -> bool {
     paths := make([dynamic]string)
     if os.is_directory(path) {
         w := os.walker_create(path)
@@ -459,7 +567,7 @@ check_files :: proc(path: string, diags: ^diag.Diagnostics) -> bool {
 
     ok := true
     for file_path in paths {
-        file, loaded := load(file_path)
+        file, loaded := load_timed(file_path, timings)
         if !loaded {
             ok = false
             continue
@@ -470,7 +578,7 @@ check_files :: proc(path: string, diags: ^diag.Diagnostics) -> bool {
             fmt.eprintln("error: out of memory")
             return false
         }
-        parser.parse_file(file, diags, vmem.arena_allocator(&file_arena))
+        parse_timed(file, diags, timings, vmem.arena_allocator(&file_arena))
         vmem.arena_destroy(&file_arena)
     }
     return ok

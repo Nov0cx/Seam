@@ -4,8 +4,10 @@ package check
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:time"
 
 import "seam:compiler/ast"
+import "seam:compiler/lexer"
 import "seam:compiler/parser"
 import "seam:compiler/source"
 import "seam:compiler/types"
@@ -190,12 +192,37 @@ load_source_cached :: proc(c: ^Checker, path: string) -> (file: ^source.Source_F
     if existing, ok := c.source_files[canon]; ok {
         return existing, canon, nil
     }
+    t0: time.Tick
+    if c.timings != nil {
+        t0 = time.tick_now()
+    }
     loaded, load_err := source.load_file(path, c.source_allocator)
+    if c.timings != nil {
+        c.timings.load += time.tick_since(t0)
+    }
     if load_err != nil {
         return nil, canon, load_err
     }
+    if c.timings != nil {
+        c.timings.files += 1
+    }
     c.source_files[canon] = loaded
     return loaded, canon, nil
+}
+
+@(private)
+parse_file_timed :: proc(c: ^Checker, file: ^source.Source_File) -> ^ast.File {
+    if c.timings == nil {
+        return parser.parse_file(file, c.diags, c.parse_allocator)
+    }
+    t0     := time.tick_now()
+    tokens := lexer.tokenize(file, c.diags, c.parse_allocator)
+    t1     := time.tick_now()
+    root   := parser.parse_tokens(file, tokens, c.diags, c.parse_allocator)
+    t2     := time.tick_now()
+    c.timings.lex += time.tick_diff(t0, t1)
+    c.timings.parse += time.tick_diff(t1, t2)
+    return root
 }
 
 @(private)
@@ -246,7 +273,7 @@ drain_loaded_files :: proc(c: ^Checker, mod: ^Module, queue: ^[dynamic]Pending_F
 
         root := item.root
         if root == nil {
-            root = parser.parse_file(item.file, c.diags, c.parse_allocator)
+            root = parse_file_timed(c, item.file)
         }
 
         fscope := new_scope(c.universe)
@@ -577,7 +604,7 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     schema, has_schema := c.module_schemas[canon]
     first_root: ^ast.File
     if !has_schema {
-        first_root = parser.parse_file(entry_file, c.diags, c.parse_allocator)
+        first_root = parse_file_timed(c, entry_file)
         schema = extract_module_schema(c, entry_file, first_root)
         c.module_schemas[canon] = schema
     }
