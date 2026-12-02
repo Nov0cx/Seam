@@ -372,6 +372,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if v.name == "procedure_of_call" {
             return check_procedure_of_call(c, v)
         }
+        if v.name == "run" {
+            return check_run(c, v)
+        }
         if v.name == "library" || v.name == "system_library" {
             error(c, n.span, "'#%s' is only allowed in a constant declaration: 'name :: #%s \"...\";'", v.name, v.name)
             return invalid()
@@ -472,6 +475,10 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     case .Const:
         return {mode = .Const, type = e.type, value = e.value}
     case .Var, .Field_Alias:
+        if e.owner != nil && c.proc_info != nil && c.proc_info.is_run && e.owner != c.proc_info.lit {
+            error(c, use_node.span, "'%s' is a local variable. #run code runs at compile time and cannot use the variables around it", use_node.name)
+            return invalid()
+        }
         if e.owner != nil && (c.proc_info == nil || e.owner != c.proc_info.lit) {
             error(c, use_node.span, "'%s' is a local variable of another procedure. A procedure cannot use the variables around it", use_node.name)
             return invalid()

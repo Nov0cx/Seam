@@ -394,8 +394,8 @@ main_c_call_and_late_add_context :: proc(t: ^testing.T) {
             st.injected = true
             return inject_source(s, "gen.sm", "#add_context late_field: s32 = 1;\nLATE :: 1;\n")
         }
-        src   := "main :: () { _ = LATE; }\n"
-        file  := source.make_file("stall_ctx.sm", src, context.temp_allocator)
+        src  := "main :: () { _ = LATE; }\n"
+        file := source.make_file("stall_ctx.sm", src, context.temp_allocator)
         diags: diag.Diagnostics
         diag.init(&diags, context.temp_allocator)
         root := parser.parse_file(file, &diags, context.temp_allocator)

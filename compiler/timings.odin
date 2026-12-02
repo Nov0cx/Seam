@@ -3,10 +3,12 @@ package main
 
 import "core:fmt"
 import "core:io"
+import "core:os"
 import "core:time"
 
 import "seam:compiler/ast"
 import "seam:compiler/check"
+import "seam:compiler/comptime"
 import "seam:compiler/diag"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
@@ -79,11 +81,16 @@ parse_timed :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, timings
 }
 
 check_timed :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, timings: ^Timings, allocator := context.allocator, opts := check.Options{}) -> ^check.Checked_File {
+    o     := opts
+    // #run code prints to the output of the compiler.
+    state := comptime.State{out = os.to_stream(os.stdout)}
+    if o.run_eval == nil {
+        comptime.install(&o, &state)
+    }
     if timings == nil || !timings.enabled {
-        return check.check_file(file, root, diags, allocator, opts)
+        return check.check_file(file, root, diags, allocator, o)
     }
     ct: check.Timings
-    o := opts
     o.timings = &ct
     checked := check.check_file(file, root, diags, allocator, o)
     timings.files += ct.files
@@ -97,6 +104,9 @@ check_timed :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Dia
         add_phase(&timings.parse, ct.parse)
     }
     add_phase(&timings.check, ct.check)
+    if ct.run > 0 {
+        add_phase(&timings.run, ct.run)
+    }
     return checked
 }
 

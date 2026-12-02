@@ -104,7 +104,8 @@ is_call :: proc(n: ^ast.Node) -> bool {
     case ^ast.Paren:
         return is_call(v.expr)
     case ^ast.Directive:
-        return v.name == "force_inline" && v.operand != nil && is_call(v.operand)
+        // The result of #run may be unused: the code can run for its effects.
+        return v.name == "run" || (v.name == "force_inline" && v.operand != nil && is_call(v.operand))
     }
     return false
 }

@@ -18,7 +18,8 @@ Timings :: struct {
     load:  time.Duration, // loading #load / #import source files
     lex:   time.Duration, // lexing loaded, imported or injected files
     parse: time.Duration, // parsing loaded, imported or injected files
-    check: time.Duration, // checking, excluding nested load, lex and parse
+    check: time.Duration, // checking, excluding nested load, lex, parse and #run
+    run:   time.Duration, // #run in the interpreter
 }
 
 Options :: struct {
@@ -32,6 +33,15 @@ Options :: struct {
     on_stall:         proc(session: ^Session, user_data: rawptr) -> bool,
     user_data:        rawptr,
     timings:          ^Timings, // optional per-phase timing collector
+    // Runs the code of a #run and sets run.value or run.data. The driver sets it (package comptime).
+    // Without it a #run is an error. Errors go to diags.
+    run_eval:         proc(s: ^Session, run: ^Run_Info, diags: ^diag.Diagnostics, user_data: rawptr) -> Run_Outcome,
+    run_user_data:    rawptr,
+}
+
+Run_Outcome :: struct {
+    ok:      bool,
+    missing: ^Proc_Info, // the code reaches this procedure, whose body is not checked yet
 }
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
@@ -194,6 +204,52 @@ Proc_Info :: struct {
     foreign_name:    string, // the C symbol of a #foreign procedure; it has no body
     export_name:     string, // the C symbol of an #export procedure
     body_state:      Body_State,
+    is_run:          bool, // the frame of #run code
+}
+
+// A #run, or the initializer of a global that is not constant. The code is the body of info.lit,
+// a procedure literal made by the checker: () -> result. For #run expr the body is "return expr;".
+Run_Info :: struct {
+    node:   ^ast.Node, // the #run directive or the global initializer
+    file:   ^source.Source_File,
+    info:   ^Proc_Info,  // the code; not in Checked_File.procs
+    result: ^types.Type, // void for #run { }
+    state:  Run_State,
+    value:  Value,     // the result when it is a constant
+    data:   ^Run_Data, // the result when it is not a constant
+}
+
+Run_State :: enum u8 {
+    Pending,
+    Done,
+    Failed, // an error was reported
+}
+
+// A #run result that is not a constant: blocks of memory copied out of the interpreter. Block 0 is the
+// result. Pointers between blocks, to globals and to procedures are relocations.
+Run_Data :: struct {
+    blocks: []Run_Block,
+}
+
+Run_Block :: struct {
+    type:   ^types.Type, // the type of the memory: the result type, or an array of the pointed-to type
+    bytes:  []byte,
+    relocs: []Run_Reloc,
+}
+
+Run_Reloc_Kind :: enum u8 {
+    Block,  // the address of blocks[block] + addend
+    Global, // the address of the global variable global + addend
+    Proc,   // the procedure lit
+}
+
+Run_Reloc :: struct {
+    offset: int,
+    kind:   Run_Reloc_Kind,
+    block:  int,
+    global: ^Entity,
+    lit:    ^ast.Proc_Lit,
+    addend: int,
 }
 
 Body_State :: enum u8 {
@@ -290,6 +346,7 @@ Checked_File :: struct {
     context_type:     ^types.Type,
     foreign_procs:    [dynamic]^Proc_Info, // #foreign procedures; their lit has no body
     libraries:        [dynamic]^Library,
+    runs:             map[^ast.Node]^Run_Info, // #run directives and global initializers that run
     table:            types.Table,
 }
 
@@ -334,6 +391,7 @@ Checker :: struct {
     entity_tasks:        map[^Entity]^Task,
     entity_waiters:      map[^Entity][dynamic]^Task,
     type_waiters:        map[^types.Type][dynamic]^Task,
+    proc_waiters:        map[^Proc_Info][dynamic]^Task,
     name_waiters:        [dynamic]^Task,
     open_producers:      int,
     yielded:             bool,
@@ -374,12 +432,13 @@ Pending_Add_Context :: struct {
 // All checker results live in allocator.
 check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator, opts := Options{}) -> ^Checked_File {
     check_start: time.Tick
-    load_before, lex_before, parse_before: time.Duration
+    load_before, lex_before, parse_before, run_before: time.Duration
     if opts.timings != nil {
         check_start = time.tick_now()
         load_before = opts.timings.load
         lex_before = opts.timings.lex
         parse_before = opts.timings.parse
+        run_before = opts.timings.run
     }
 
     context.allocator = allocator
@@ -404,6 +463,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.static_ifs = make(map[^ast.Node]bool)
     out.branch_hints = make(map[^ast.Node]ast.Branch_Hint)
     out.push_aliases = make(map[^ast.Push_Context]bool)
+    out.runs = make(map[^ast.Node]^Run_Info)
     types.init(&out.table)
     out.context_type = types.new_struct(&out.table, "Context")
     out.context_type.symbol_name = "Context"
@@ -432,6 +492,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         entity_tasks        = make(map[^Entity]^Task),
         entity_waiters      = make(map[^Entity][dynamic]^Task),
         type_waiters        = make(map[^types.Type][dynamic]^Task),
+        proc_waiters        = make(map[^Proc_Info][dynamic]^Task),
         name_waiters        = make([dynamic]^Task),
         active_types        = make([dynamic]^types.Type),
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
@@ -471,7 +532,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
 
     if opts.timings != nil {
         total_check := time.tick_since(check_start)
-        nested      := (opts.timings.load - load_before) + (opts.timings.lex - lex_before) + (opts.timings.parse - parse_before)
+        nested      := (opts.timings.load - load_before) + (opts.timings.lex - lex_before) + (opts.timings.parse - parse_before) + (opts.timings.run - run_before)
         if total_check > nested {
             opts.timings.check += total_check - nested
         }
@@ -1490,6 +1551,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     }
     info.body_state = failed ? .Failed : .Done
     append(&c.out.procs, info)
+    wake_proc_waiters(c, info)
 }
 
 @(private)

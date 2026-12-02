@@ -12,6 +12,7 @@ import "core:strings"
 import "core:time"
 
 import "seam:compiler/check"
+import "seam:compiler/comptime"
 import "seam:compiler/diag"
 import "seam:compiler/interp"
 import "seam:compiler/ir"
@@ -269,12 +270,17 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         library_paths = {tmp_dir}
     }
 
-    checked := check.check_file(file, root, &diags, alloc, check.Options{
+    check_opts := check.Options{
         module_paths     = module_paths,
         library_paths    = library_paths,
         source_allocator = alloc,
         parse_allocator  = alloc,
-    })
+    }
+    // Output of print in #run code is not compared.
+    run_out    := strings.builder_make(alloc)
+    run_state  := comptime.State{out = strings.to_writer(&run_out)}
+    comptime.install(&check_opts, &run_state)
+    checked := check.check_file(file, root, &diags, alloc, check_opts)
     if diags.error_count > 0 {
         add_failure(s, path, "check", strings.trim_space(diag.to_string(&diags, alloc)), out_alloc)
         return false
@@ -492,11 +498,15 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
 
     root := parser.parse_file(file, &diags, alloc)
     if diags.error_count == 0 {
-        check.check_file(file, root, &diags, alloc, check.Options{
+        check_opts := check.Options{
             module_paths     = opts.module_paths,
             source_allocator = alloc,
             parse_allocator  = alloc,
-        })
+        }
+        run_out    := strings.builder_make(alloc)
+        run_state  := comptime.State{out = strings.to_writer(&run_out)}
+        comptime.install(&check_opts, &run_state)
+        check.check_file(file, root, &diags, alloc, check_opts)
     }
 
     ok  := true

@@ -76,32 +76,8 @@ Work :: struct {
 lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allocator := context.allocator) -> ^ir.Module {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
     context.allocator = allocator
-    m := new(ir.Module)
-    m.file = file
-    m.context_ptr = types.pointer_to(&checked.table, checked.context_type)
-    m.procs = make([dynamic]^ir.Proc)
-    m.globals = make([dynamic]ir.Global_Info)
-    m.strings = make([dynamic]string)
-    m.aggregates = make([dynamic]ir.Const_Agg)
-
-    l := Lowerer{
-        m                = m,
-        checked          = checked,
-        proc_refs        = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
-        globals          = make(map[^check.Entity]ir.Global, context.temp_allocator),
-        strings          = make(map[string]ir.String_Ref, context.temp_allocator),
-        type_infos       = make(map[^types.Type]ir.Global, context.temp_allocator),
-        slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
-        defers           = make([dynamic]Defer_Entry, context.temp_allocator),
-        loops            = make([dynamic]Loop, context.temp_allocator),
-        inline_stack     = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
-        inline_frames    = make([dynamic]Inline_Frame, context.temp_allocator),
-        precomputed      = make(map[^ast.Node]ir.Value, context.temp_allocator),
-        precomputed_addr = make(map[^ast.Node]ir.Value, context.temp_allocator),
-        worklist         = make([dynamic]Work, context.temp_allocator),
-        names            = make(map[^ast.Proc_Lit]string, context.temp_allocator),
-        used_names       = make(map[string]int, context.temp_allocator),
-    }
+    l := make_lowerer(file, checked)
+    m := l.m
 
     init_names(&l)
     // Every procedure, foreign procedure and global first, in the order of the checker, so that
@@ -126,6 +102,76 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         }
     }
     return m
+}
+
+// A lowerer with a new module in context.allocator. Its maps are in context.temp_allocator.
+@(private)
+make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) -> Lowerer {
+    m := new(ir.Module)
+    m.file = file
+    m.context_ptr = types.pointer_to(&checked.table, checked.context_type)
+    m.procs = make([dynamic]^ir.Proc)
+    m.globals = make([dynamic]ir.Global_Info)
+    m.strings = make([dynamic]string)
+    m.aggregates = make([dynamic]ir.Const_Agg)
+    return Lowerer{
+        m                = m,
+        checked          = checked,
+        proc_refs        = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
+        globals          = make(map[^check.Entity]ir.Global, context.temp_allocator),
+        strings          = make(map[string]ir.String_Ref, context.temp_allocator),
+        type_infos       = make(map[^types.Type]ir.Global, context.temp_allocator),
+        slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+        defers           = make([dynamic]Defer_Entry, context.temp_allocator),
+        loops            = make([dynamic]Loop, context.temp_allocator),
+        inline_stack     = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
+        inline_frames    = make([dynamic]Inline_Frame, context.temp_allocator),
+        precomputed      = make(map[^ast.Node]ir.Value, context.temp_allocator),
+        precomputed_addr = make(map[^ast.Node]ir.Value, context.temp_allocator),
+        worklist         = make([dynamic]Work, context.temp_allocator),
+        names            = make(map[^ast.Proc_Lit]string, context.temp_allocator),
+        used_names       = make(map[string]int, context.temp_allocator),
+    }
+}
+
+// Lowers the code of a #run and only the procedures and globals it can reach. ref is a procedure
+// __run(out: *result), or __run() for a void result. missing is the first reachable procedure
+// whose body is not checked (or has errors); then the module is incomplete.
+lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: ^check.Run_Info, allocator := context.allocator) -> (m: ^ir.Module, ref: ir.Proc_Ref, missing: ^check.Proc_Info) {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+    context.allocator = allocator
+    l := make_lowerer(file, checked)
+    l.lazy = true
+    m = l.m
+    init_names(&l)
+    for lib in checked.libraries {
+        append(&m.libraries, ir.Library{name = lib.name, system = lib.system})
+    }
+    add_default_context(&l)
+
+    body, body_ref := ir.make_proc(m, "__run_body", run.info.type)
+    append(&l.worklist, Work{body, run.info})
+    ref = body_ref
+    if run.result != types.t_void {
+        // __run(out: *T) { out.* = __run_body(); }
+        wt    := types.proc_type(&checked.table, {types.pointer_to(&checked.table, run.result)}, nil)
+        w, wr := ir.make_proc(m, "__run", wt)
+        w.file = run.file
+        w.span = run.node.span
+        res := ir.emit(w, 0, {op = .Call, type = run.result, args = {body_ref, ir.context_param(w)}, span = run.node.span})
+        ir.emit(w, 0, {op = .Store, type = run.result, args = {ir.param(0), res}, span = run.node.span})
+        ir.emit(w, 0, {op = .Ret, span = run.node.span})
+        ref = wr
+    }
+    lower_worklist(&l)
+    when ODIN_DEBUG {
+        if l.missing == nil {
+            if err, ok := ir.verify(m, context.temp_allocator); !ok {
+                panic(err)
+            }
+        }
+    }
+    return m, ref, l.missing
 }
 
 // The IR procedure of lit. The first use makes it and queues its body.
@@ -462,7 +508,8 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     case ^ast.Block:
         lower_block(l, v.stmts)
     case ^ast.Expr_Stmt:
-        if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
+        // #run ran during checking; an unused result needs no code.
+        if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && (d.name == "import" || d.name == "run") {
             return
         }
         lower_expr(l, v.expr)

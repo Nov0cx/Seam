@@ -1014,3 +1014,51 @@ test_ops :: (ok: bool, v: V, g: *G) -> V {
         }
     }
 }
+
+// lower_run lowers only what the #run reaches, and reports a body that is not checked yet.
+@(test)
+lower_run_reachable_only :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    Record :: struct {
+        calls:   int,
+        missing: [dynamic]string,
+        procs:   [dynamic]string,
+    }
+    eval :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnostics, user_data: rawptr) -> check.Run_Outcome {
+        rec := (^Record)(user_data)
+        rec.calls += 1
+        m, _, missing := lower_run(run.file, check.session_output(s), run)
+        if missing != nil {
+            append(&rec.missing, "missing")
+            return {missing = missing}
+        }
+        for p in m.procs {
+            append(&rec.procs, p.name)
+        }
+        run.value = i128(1)
+        return {ok = true}
+    }
+
+    file := source.make_file("test.sm", `
+X :: #run f();
+f :: () -> s64 { return g(); }
+g :: () -> s64 { return 2; }
+h :: () -> s64 { return 3; }
+main :: () { print("% %\n", X, h()); }
+`)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root := parser.parse_file(file, &diags)
+    rec: Record
+    checked := check.check_file(file, root, &diags, context.allocator, check.Options{run_eval = eval, run_user_data = &rec})
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    _ = checked
+    // The bodies of f and then g are not checked at the first two calls; the third runs.
+    testing.expect_value(t, rec.calls, 3)
+    testing.expect_value(t, len(rec.missing), 2)
+    testing.expect_value(t, fmt.tprint(rec.procs[:]), `["__run_body", "__run", "f", "g"]`)
+}

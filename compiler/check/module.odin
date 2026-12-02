@@ -345,6 +345,8 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                     module          = mod,
                     is_file_private = in_file_scope^,
                 })
+            } else if is_dir && d.name == "run" {
+                enqueue_run_stmt(c, Pending_Run{directive = d, file = c.file, scope = fscope, module = mod})
             } else {
                 error(c, stmt.span, "only declarations can be at file scope")
             }

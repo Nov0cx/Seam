@@ -22,6 +22,7 @@ Task_Kind :: enum u8 {
     Static_If,
     Bare_Import,
     Context_Type, // lays out Context after all #add_context directives are known
+    Run_Stmt,     // a #run statement at file scope
 }
 
 @(private)
@@ -31,16 +32,18 @@ Wait_Kind :: enum u8 {
     Type_Complete,
     Name_In_Scope,
     Module_Member,
+    Proc_Body, // the body of proc_info is checked
 }
 
 @(private)
 Wait_Info :: struct {
-    kind:   Wait_Kind,
-    entity: ^Entity,
-    type:   ^types.Type,
-    scope:  ^Scope,
-    module: ^Module,
-    name:   string,
+    kind:      Wait_Kind,
+    entity:    ^Entity,
+    type:      ^types.Type,
+    scope:     ^Scope,
+    module:    ^Module,
+    name:      string,
+    proc_info: ^Proc_Info,
 }
 
 @(private)
@@ -54,6 +57,21 @@ Task :: struct {
     proc_info:   ^Proc_Info,
     static_if:   Pending_If,
     bare_import: Pending_Import,
+    run:         Pending_Run,
+}
+
+// A #run statement at file scope.
+@(private)
+Pending_Run :: struct {
+    directive: ^ast.Directive,
+    file:      ^source.Source_File,
+    scope:     ^Scope,
+    module:    ^Module,
+}
+
+// The output of the checker so far, for Options.run_eval.
+session_output :: proc(s: ^Session) -> ^Checked_File {
+    return s.checker.out
 }
 
 // Parses and injects top-level Seam source into the root module's entry file scope,
@@ -129,6 +147,14 @@ enqueue_proc_body :: proc(c: ^Checker, info: ^Proc_Info) -> ^Task {
 }
 
 @(private)
+enqueue_run_stmt :: proc(c: ^Checker, pr: Pending_Run) -> ^Task {
+    t := new_task(c, .Run_Stmt)
+    t.run = pr
+    enqueue_task(c, t)
+    return t
+}
+
+@(private)
 enqueue_static_if :: proc(c: ^Checker, pif: Pending_If) -> ^Task {
     t := new_task(c, .Static_If)
     t.static_if = pif
@@ -184,6 +210,11 @@ yield_type_complete :: proc(c: ^Checker, t: ^types.Type) {
 }
 
 @(private)
+yield_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
+    yield_wait(c, {kind = .Proc_Body, proc_info = info})
+}
+
+@(private)
 yield_name :: proc(c: ^Checker, scope: ^Scope, name: string) {
     yield_wait(c, {kind = .Name_In_Scope, scope = scope, name = name})
 }
@@ -208,6 +239,24 @@ park_task :: proc(c: ^Checker, t: ^Task, w: Wait_Info) {
         c.type_waiters[w.type] = list
     case .Name_In_Scope, .Module_Member:
         append(&c.name_waiters, t)
+    case .Proc_Body:
+        list := c.proc_waiters[w.proc_info]
+        append(&list, t)
+        c.proc_waiters[w.proc_info] = list
+    }
+}
+
+@(private)
+wake_proc_waiters :: proc(c: ^Checker, info: ^Proc_Info) {
+    list, ok := c.proc_waiters[info]
+    if !ok || len(list) == 0 {
+        return
+    }
+    delete_key(&c.proc_waiters, info)
+    for t in list {
+        if !t.done && t.waiting.kind == .Proc_Body && t.waiting.proc_info == info {
+            enqueue_task(c, t)
+        }
     }
 }
 
@@ -339,7 +388,8 @@ try_stall_hook :: proc(c: ^Checker) -> bool {
 @(private)
 has_waiting_decl_task :: proc(c: ^Checker) -> bool {
     for t in c.tasks {
-        if !t.done && !t.in_queue && t.kind != .Proc_Body {
+        // A task that waits for a procedure body continues when the bodies run.
+        if !t.done && !t.in_queue && t.kind != .Proc_Body && !waits_for_body(c, t) {
             return true
         }
     }
@@ -364,7 +414,7 @@ break_decl_stall :: proc(c: ^Checker) -> bool {
     earliest: ^Task
     earliest_producer: ^Task
     for t in c.tasks {
-        if t.done || t.in_queue || t.kind == .Proc_Body {
+        if t.done || t.in_queue || t.kind == .Proc_Body || waits_for_body(c, t) {
             continue
         }
         if !c.context_queued && t.waiting.kind == .Type_Complete && t.waiting.type == c.out.context_type {
@@ -413,6 +463,14 @@ break_decl_stall :: proc(c: ^Checker) -> bool {
 
 @(private)
 break_any_stall :: proc(c: ^Checker) -> bool {
+    // Nothing is ready, so a #run that waits for a procedure body waits for itself.
+    // The final pass reports the cycle.
+    for t in c.tasks {
+        if !t.done && !t.in_queue && t.waiting.kind == .Proc_Body {
+            run_task(c, t, final_pass = true)
+            return true
+        }
+    }
     if break_decl_stall(c) {
         return true
     }
@@ -421,6 +479,25 @@ break_any_stall :: proc(c: ^Checker) -> bool {
             run_task(c, t, final_pass = true)
             return true
         }
+    }
+    return false
+}
+
+// True when t waits for a procedure body, directly or through the declarations it waits for.
+@(private)
+waits_for_body :: proc(c: ^Checker, t: ^Task) -> bool {
+    cur := t
+    for _ in 0 ..< len(c.tasks) {
+        if cur == nil || cur.done {
+            return false
+        }
+        if cur.waiting.kind == .Proc_Body {
+            return true
+        }
+        if cur.waiting.kind != .Entity {
+            return false
+        }
+        cur = c.entity_tasks[cur.waiting.entity]
     }
     return false
 }
@@ -491,6 +568,8 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
         run_bare_import_task(c, t.bare_import)
     case .Context_Type:
         run_context_task(c)
+    case .Run_Stmt:
+        run_run_stmt_task(c, t.run)
     }
 
     if c.yielded {
@@ -545,6 +624,22 @@ run_static_if_task :: proc(c: ^Checker, pif: Pending_If) {
         }
     }
     finish_producer(c, pif.module)
+}
+
+@(private)
+run_run_stmt_task :: proc(c: ^Checker, pr: Pending_Run) {
+    saved := c.ctx
+    defer c.ctx = saved
+
+    c.file = pr.file
+    c.file_scope = pr.scope
+    c.scope = pr.scope
+    c.module = pr.module
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+    c.has_context = false
+    check_expr(c, pr.directive, nil)
 }
 
 @(private)
