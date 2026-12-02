@@ -397,7 +397,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support
-- [ ] Package and build ecosystem
+- [ ] build ecosystem
 
 ## Open questions
 
