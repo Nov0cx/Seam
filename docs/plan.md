@@ -216,12 +216,12 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`
   - [x] Polymorphic structs `Typed_Buffer($T)`
   - [x] Instance cache and stable instance names for the IR and debug info
-- [ ] Overloading
-  - [ ] Procedure overloading: overload sets in scopes and across imports; duplicate signature errors
-  - [ ] Overload resolution: positional, named, default, variadic and polymorphic arguments; exact over conversion and concrete over polymorphic ranking; ambiguity errors
-  - [ ] Overloaded procedure values: selection from expected type and `#procedure_of_call`; unique IR names
-  - [ ] Operator overloading syntax: `operator` keyword in lexer; `operator <op> ::` (`[]`, `[]=`, `*[]`) and `#symmetric` in parser and AST
-  - [ ] Operator overloading semantics and lowering: user-defined operand check, `#symmetric`, `!=` from `==`, compound assignment (`*T` or fallback to binary op), subscript read/write/address, lowering to calls with unique IR names
+- [x] Overloading
+  - [x] Procedure overloading: overload sets in scopes and across imports; duplicate signature errors
+  - [x] Overload resolution: positional, named, default, variadic and polymorphic arguments; exact over conversion and concrete over polymorphic ranking; ambiguity errors
+  - [x] Overloaded procedure values: selection from expected type and `#procedure_of_call`; unique IR names
+  - [x] Operator overloading syntax: `operator` keyword in lexer; `operator <op> ::` (`[]`, `[]=`, `*[]`) and `#symmetric` in parser and AST
+  - [x] Operator overloading semantics and lowering: user-defined operand check, `#symmetric`, `!=` from `==`, compound assignment (`*T` or fallback to binary op), subscript read/write/address, lowering to calls with unique IR names
 - [ ] Implicit context
   - [ ] `Context` struct and hidden context pointer on every Seam procedure
   - [ ] `push_context`, `#add_context`

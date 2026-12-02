@@ -179,7 +179,11 @@ retry(3) {                         // retry :: (times: int, body: Code) #expand
 }
 ```
 
-**Procedure overloading.** Multiple procedures with the same name in a scope or across imported modules form an overload set. Duplicate parameter signatures in the same scope are a compile error. At a call site, the compiler matches visible overloads against the arguments (positional, named, defaults, variadics and polymorphs). Exact type matches beat implicit conversions, and concrete procedures beat polymorphic ones. If no single overload wins, it is a compile error. When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
+**Procedure overloading.** Multiple procedures with the same name in a scope or across imported modules form an overload set. Duplicate parameter signatures in the same scope are a compile error. At a call site, the compiler matches visible overloads against the arguments (positional, named, defaults, variadics and polymorphs). Exact type matches beat implicit conversions, and concrete procedures beat polymorphic ones. If no single overload wins, it is a compile error.
+
+- The set contains all visible procedures with the name at one lookup level: the procedures of a block, or of the file, the module and the imported modules together. An inner block hides the procedures of the outer scopes. A name that is not a procedure keeps the normal rules: the module hides the imports, and the same name from two imports is ambiguous.
+- Ranking: the candidate with the lowest conversion cost wins. An exact type, and an untyped constant to its default type, cost 0. An untyped constant to another type of the same kind (`1` to `s32`) costs 1. Any other implicit conversion costs more. Concrete over polymorphic only decides between candidates with the same cost, so `f(1)` selects `f :: (x: $T)` before `f :: (x: float)`.
+- Overloads get IR names from their parameter types (`f$s64`, `operator_add$Vec2$Vec2`). When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
 
 **Operator overloading.** User-defined types (structs, unions, enums and `#type,distinct` types) can overload operators with `operator <op> :: (params) -> Return { ... }`. At least one operand must be a user-defined type; built-in operators on core types cannot be redefined. Operators keep their precedence and participate in overload resolution and polymorphism.
 
@@ -194,7 +198,8 @@ operator == :: (a: Vec2, b: Vec2) -> bool { return a.x == b.x && a.y == b.y; }
 - `operator ==` returns `bool` and provides `!=` as `!(a == b)`; `operator !=` is not declared separately.
 - `#symmetric` on a binary operator matches both `(A, B)` and `(B, A)` with one definition.
 - Compound assignment takes `*T` as its first parameter. If `operator +=` is not defined, `a += b` falls back to `a = a + b` when `operator +` is defined.
-- `operator []` reads an element, `operator []=` writes an element (`(a: *T, i: I, v: V)`), and `operator *[]` returns `*Elem` (used for `*a[i]`, and also for reads and writes when `[]` / `[]=` are not defined).
+- `operator []` reads an element (`(a: T, i: I)`), `operator []=` writes an element (`(a: *T, i: I, v: V)`), and `operator *[]` returns `*Elem` (`(a: *T, i: I)`, used for `*a[i]`, and also for reads and writes when `[]` / `[]=` are not defined). `a[i] op= v` uses `*[]`, else `[]` and `[]=`.
+- When an operand has a user-defined type, the visible operator overloads are tried first. If no overload matches, the built-in operator applies (for example on enums and distinct integers).
 - `=`, `&&` and `||` cannot be overloaded.
 
 **Branch and cold hints.** `#likely`, `#unlikely` and `#cold` are optimization hints. They never change program behavior, and the interpreter ignores them.
@@ -929,7 +934,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Forced inlining | `#force_inline` on a procedure (every call) or before a call (that call) |
 | Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; optimization hints only, ignored by the interpreter |
 | Procedure overloading | As in Jai: automatic overload sets by name; exact match beats implicit conversion, concrete beats polymorphic; `#procedure_of_call` selects an overload as a value |
+| Overload ranking | Lowest conversion cost first; concrete over polymorphic only breaks a tie |
+| Overload sets across modules | All visible procedures with a name (file, module, imports) form one set; equal signatures from two modules are ambiguous at the call |
 | Operator overloading | As in Jai: `operator <op> :: (...)` for user-defined types, `#symmetric`, `==` provides `!=`, compound assignment with `*T` or fallback, `[]` / `[]=` / `*[]`; no `=`, `&&`, `||` |
+| Subscript operator parameters | `operator []` takes `T`; `operator []=` and `operator *[]` take `*T`. User operators are tried before the built-in operators |
 | Error handling | No exceptions; `or_return`, `or_else`, `or_break` (Odin-style) and `errdefer` (Zig-style) |
 | `#no_copy` (review A) | Opt-in `#no_copy` on any struct; moving requires `move(x)` which zeroes the source; passing by pointer is unrestricted |
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
