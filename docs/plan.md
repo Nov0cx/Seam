@@ -247,9 +247,10 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `temp_c_string`
   - [ ] LLVM: C calling convention and struct passing rules for Windows x64 and System V
 - [ ] Standard modules (zlib)
-  - [ ] `Basic`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
+  - [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
   - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
   - [ ] `print` built-in and the IR `Print` instruction are removed
+  - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
 - [ ] Debug info: locals, parameters and types in LLVM debug metadata
 
 ### Phase 2: Compile-time
