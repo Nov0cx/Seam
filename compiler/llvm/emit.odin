@@ -202,7 +202,7 @@ collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
     }
     t := types.underlying(t_in)
     #partial switch t.kind {
-    case .Pointer, .Array, .Slice:
+    case .Pointer, .Relative_Ptr, .Array, .Slice:
         collect_type(e, t.elem)
     case .Proc:
         for pt in t.params {
@@ -1200,6 +1200,8 @@ write_type :: proc(e: ^Emitter, t_in: ^types.Type) {
         fmt.sbprintf(&e.b, "i%d", t.size * 8)
     case .Enum:
         fmt.sbprintf(&e.b, "i%d", t.elem.size * 8)
+    case .Relative_Ptr:
+        fmt.sbprintf(&e.b, "i%d", t.offset_type.size * 8)
     case .Float:
         strings.write_string(&e.b, t.size == 4 ? "float" : "double")
     case .Pointer, .Proc:
@@ -1265,7 +1267,7 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
         #partial switch types.underlying(t).kind {
         case .Pointer, .Proc:
             strings.write_string(&e.b, "null")
-        case .Int, .Enum, .Bool:
+        case .Int, .Enum, .Relative_Ptr, .Bool:
             strings.write_byte(&e.b, '0')
         case .Float:
             strings.write_string(&e.b, "0.0")
@@ -1526,7 +1528,13 @@ value_type :: proc(e: ^Emitter, val: ir.Value) -> ^types.Type {
 @(private = "file")
 int_base :: proc(t: ^types.Type) -> ^types.Type {
     u := types.underlying(t)
-    return u.kind == .Enum ? u.elem : u
+    if u.kind == .Enum {
+        return u.elem
+    }
+    if u.kind == .Relative_Ptr {
+        return u.offset_type
+    }
+    return u
 }
 
 @(private = "file")

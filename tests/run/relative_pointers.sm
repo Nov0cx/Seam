@@ -1,0 +1,84 @@
+Item :: struct {
+    id:    s32;
+    value: s32;
+}
+
+File_Header :: struct {
+    magic: u32;
+    first: ~s16 Item;   // 2-byte signed offset from &first
+    next:  ~Item;       // default s32 offset from &next
+}
+
+// Simulates a binary data blob loaded with one copy and zero pointer fixups.
+Blob :: struct {
+    hdr: File_Header;
+    a:   Item;
+    b:   Item;
+}
+
+main :: () {
+    // Basic relative pointer read/write, null, auto-deref, and conversion to *T.
+    x: s64 = 123;
+    y: s64 = 456;
+    rp: ~s64;
+    print("null=% %\n", rp == null, rp != null);
+
+    rp = *x;
+    print("val=% % %\n", rp.*, rp == *x, rp == null);
+    rp.* = 789;
+    print("mut=%\n", x);
+
+    // Assigning one relative pointer to another re-encodes the offset for the new address.
+    rp2: ~s64 = rp;
+    print("eq=% %\n", rp == rp2, rp2.*);
+
+    // Swap two relative pointers across different stack addresses.
+    rp2 = *y;
+    rp, rp2 = rp2, rp;
+    print("swap=% %\n", rp.*, rp2.*);
+
+    // Relative pointer to a struct with ~s16 and ~T offsets inside a relocatable blob.
+    src: Blob;
+    src.hdr.magic = 0x5345414D;
+    src.a = Item.{ id = 1, value = 100 };
+    src.b = Item.{ id = 2, value = 200 };
+    src.hdr.first = *src.a;
+    src.hdr.next  = *src.b;
+
+    // Copy the entire blob raw to a completely different stack location (simulating file read).
+    dst := src;
+    // Mutate src to prove dst points into dst, not src!
+    src.a.value = 999;
+    src.b.value = 888;
+    print("blob: magic=% a=%,% b=%,%\n", dst.hdr.magic, dst.hdr.first.id, dst.hdr.first.value, dst.hdr.next.id, dst.hdr.next.value);
+
+    // Pointer arithmetic on relative pointer and compound literal in-place encoding.
+    arr := [3] s64.[10, 20, 30];
+    ap: ~s16 s64 = *arr[0];
+    p2 := ap + 2;
+    print("arith=% %\n", ap.*, p2.*);
+
+    // Compound literal directly into a variable encodes relative pointer fields relative to destination.
+    hdr := File_Header.{ magic = 7, first = *dst.b, next = null };
+    print("lit=% % %\n", hdr.magic, hdr.first.value, hdr.next == null);
+
+    // Negative offset (pointing backward in memory, ~s8 inside struct and ~s16 on stack).
+    Back_Pair :: struct { v: s64; back: ~s8 s64; }
+    bp: Back_Pair;
+    bp.v = 321;
+    bp.back = *bp.v;
+    back16: ~s16 s64 = *x;
+    print("back=% %\n", bp.back.*, back16.*);
+}
+
+/* expected
+null=true false
+val=123 true false
+mut=789
+eq=true 789
+swap=456 789
+blob: magic=1397047629 a=1,100 b=2,200
+arith=10 30
+lit=7 200 true
+back=321 789
+*/

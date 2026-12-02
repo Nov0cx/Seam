@@ -61,11 +61,133 @@ lower_expr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     if value, ok := l.checked.values[n]; ok {
         return const_value(l, value, type_of(l, n))
     }
-    v := lower_value(l, n)
     if to, ok := l.checked.converts[n]; ok {
-        v = convert_value(l, v, type_of(l, n), to)
+        from := type_of(l, n)
+        if types.underlying(from).kind == .Relative_Ptr && types.underlying(to).kind == .Pointer {
+            abs   := resolve_rel_ptr_node(l, n, from)
+            ptr_t := types.pointer_to(&l.checked.table, types.underlying(from).elem)
+            return convert_value(l, abs, ptr_t, to)
+        }
+        v := lower_value(l, n)
+        return convert_value(l, v, from, to)
     }
-    return v
+    return lower_value(l, n)
+}
+
+// Evaluates an expression as an absolute pointer suitable for storing into a relative pointer of type rp_type.
+@(private)
+lower_ptr_for_rel :: proc(l: ^Lowerer, n: ^ast.Node, rp_type: ^types.Type) -> ir.Value {
+    saved := l.span
+    l.span = n.span
+    defer l.span = saved
+
+    if value, ok := l.checked.values[n]; ok {
+        return const_value(l, value, rp_type)
+    }
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return lower_ptr_for_rel(l, v.expr, rp_type)
+    case ^ast.Ifx:
+        if v.is_static {
+            chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
+            return lower_ptr_for_rel(l, chosen, rp_type)
+        }
+    }
+    from := type_of(l, n)
+    fu   := types.underlying(from)
+    if fu.kind == .Relative_Ptr {
+        return resolve_rel_ptr_node(l, n, from)
+    }
+    // Raw pointer expression (skip the implicit *T -> ~T conversion).
+    return lower_value(l, n)
+}
+
+// Resolves a relative pointer AST node (in memory) to an absolute *T pointer.
+@(private)
+resolve_rel_ptr_node :: proc(l: ^Lowerer, n: ^ast.Node, rp_type: ^types.Type) -> ir.Value {
+    if _, is_const := l.checked.values[n]; is_const {
+        return ir.Const_Int{0}
+    }
+    addr := lower_addr(l, n)
+    return resolve_rel_ptr_addr(l, addr, rp_type)
+}
+
+// Resolves a relative pointer stored in memory at addr to an absolute *T pointer.
+@(private)
+resolve_rel_ptr_addr :: proc(l: ^Lowerer, addr: ir.Value, rp_type: ^types.Type) -> ir.Value {
+    rpu      := types.underlying(rp_type)
+    off_t    := rpu.offset_type
+    ptr_t    := types.pointer_to(&l.checked.table, rpu.elem)
+    raw_off  := emit(l, {op = .Load, type = rp_type}, addr)
+    is_zero  := emit(l, {op = .Cmp, cmp = .Eq, type = rp_type}, raw_off, ir.Const_Int{0})
+    res_slot := temp_slot(l, ptr_t)
+    null_b, valid_b, done_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = null_b, else_block = valid_b}, is_zero)
+    l.block = null_b
+    emit(l, {op = .Store, type = ptr_t}, res_slot, ir.Const_Int{0})
+    emit(l, {op = .Br, then_block = done_b})
+    l.block = valid_b
+    base_i := emit(l, {op = .Ptr_To_Int, type = types.t_s64}, addr)
+    off_64: ir.Value = raw_off
+    if off_t.size < 8 {
+        off_64 = emit(l, {op = .Sext, type = types.t_s64}, raw_off)
+    }
+    abs_i   := emit(l, {op = .Add, type = types.t_s64}, base_i, off_64)
+    abs_ptr := emit(l, {op = .Int_To_Ptr, type = ptr_t}, abs_i)
+    emit(l, {op = .Store, type = ptr_t}, res_slot, abs_ptr)
+    emit(l, {op = .Br, then_block = done_b})
+    l.block = done_b
+    return emit(l, {op = .Load, type = ptr_t}, res_slot)
+}
+
+// Encodes an absolute pointer ptr_val as a signed offset from dst_addr and stores it.
+@(private)
+store_rel_ptr :: proc(l: ^Lowerer, dst_addr: ir.Value, ptr_val: ir.Value, rp_type: ^types.Type) {
+    rpu   := types.underlying(rp_type)
+    off_t := rpu.offset_type
+    ptr_t := types.pointer_to(&l.checked.table, rpu.elem)
+    if ci, is_c := ptr_val.(ir.Const_Int); is_c && ci.value == 0 {
+        emit(l, {op = .Store, type = rp_type}, dst_addr, ir.Const_Int{0})
+        return
+    }
+    if _, is_z := ptr_val.(ir.Zero); is_z {
+        emit(l, {op = .Store, type = rp_type}, dst_addr, ir.Const_Int{0})
+        return
+    }
+    is_null := emit(l, {op = .Cmp, cmp = .Eq, type = ptr_t}, ptr_val, ir.Const_Int{0})
+    null_b, valid_b, done_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = null_b, else_block = valid_b}, is_null)
+    l.block = null_b
+    emit(l, {op = .Store, type = rp_type}, dst_addr, ir.Const_Int{0})
+    emit(l, {op = .Br, then_block = done_b})
+    l.block = valid_b
+    target_i := emit(l, {op = .Ptr_To_Int, type = types.t_s64}, ptr_val)
+    base_i   := emit(l, {op = .Ptr_To_Int, type = types.t_s64}, dst_addr)
+    diff     := emit(l, {op = .Sub, type = types.t_s64}, target_i, base_i)
+    stored: ir.Value = diff
+    if off_t.size < 8 {
+        stored = emit(l, {op = .Trunc, type = rp_type}, diff)
+    }
+    emit(l, {op = .Store, type = rp_type}, dst_addr, stored)
+    emit(l, {op = .Br, then_block = done_b})
+    l.block = done_b
+}
+
+// Lowers rhs into dst_addr, constructing compound literals and relative pointers directly in place.
+@(private)
+lower_store_to :: proc(l: ^Lowerer, dst_addr: ir.Value, rhs: ^ast.Node, dst_type: ^types.Type) {
+    if types.underlying(dst_type).kind == .Relative_Ptr {
+        ptr := lower_ptr_for_rel(l, rhs, dst_type)
+        store_rel_ptr(l, dst_addr, ptr, dst_type)
+        return
+    }
+    if comp, is_comp := rhs.derived.(^ast.Compound_Lit); is_comp {
+        if _, has_conv := l.checked.converts[rhs]; !has_conv {
+            lower_compound_into(l, dst_addr, comp, dst_type)
+            return
+        }
+    }
+    emit(l, {op = .Store, type = dst_type}, dst_addr, lower_expr(l, rhs))
 }
 
 @(private)
@@ -92,7 +214,13 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Call:
         return lower_call(l, v, t)
     case ^ast.Cast:
-        return convert_value(l, lower_expr(l, v.expr), final_type(l, v.expr), t)
+        from := final_type(l, v.expr)
+        if types.underlying(from).kind == .Relative_Ptr && types.underlying(t).kind == .Pointer {
+            abs   := resolve_rel_ptr_node(l, v.expr, from)
+            ptr_t := types.pointer_to(&l.checked.table, types.underlying(from).elem)
+            return convert_value(l, abs, ptr_t, t)
+        }
+        return convert_value(l, lower_expr(l, v.expr), from, t)
     case ^ast.Ifx:
         if v.is_static {
             chosen := l.checked.static_ifs[v] ? v.then_expr : v.else_expr
@@ -160,7 +288,7 @@ lower_truthy :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
     #partial switch types.underlying(t).kind {
     case .Bool:
         return v
-    case .Int, .Enum, .Pointer, .Proc:
+    case .Int, .Enum, .Relative_Ptr, .Pointer, .Proc:
         return emit(l, {op = .Cmp, cmp = .Ne, type = t}, v, ir.Const_Int{0})
     case .Float:
         return emit(l, {op = .Cmp, cmp = .Ne, type = t}, v, ir.Const_Float{0})
@@ -281,6 +409,10 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
         return var_addr(l, e)
     case ^ast.Deref:
+        et := type_of(l, v.expr)
+        if types.underlying(et).kind == .Relative_Ptr {
+            return resolve_rel_ptr_node(l, v.expr, et)
+        }
         return lower_expr(l, v.expr)
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
@@ -293,6 +425,8 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         addr: ir.Value
         if base.kind == .Pointer {
             addr = lower_expr(l, v.expr)
+        } else if base.kind == .Relative_Ptr {
+            addr = resolve_rel_ptr_node(l, v.expr, type_of(l, v.expr))
         } else {
             addr = addr_of_operand(l, v.expr)
         }
@@ -380,7 +514,13 @@ lower_unary :: proc(l: ^Lowerer, v: ^ast.Unary, t: ^types.Type) -> ir.Value {
     case .Star:
         return lower_addr(l, v.expr)
     case .Xx:
-        return convert_value(l, lower_expr(l, v.expr), final_type(l, v.expr), t)
+        from := final_type(l, v.expr)
+        if types.underlying(from).kind == .Relative_Ptr && types.underlying(t).kind == .Pointer {
+            abs   := resolve_rel_ptr_node(l, v.expr, from)
+            ptr_t := types.pointer_to(&l.checked.table, types.underlying(from).elem)
+            return convert_value(l, abs, ptr_t, t)
+        }
+        return convert_value(l, lower_expr(l, v.expr), from, t)
     case .Minus:
         return emit(l, {op = .Neg, type = t}, lower_expr(l, v.expr))
     case .Bang, .Tilde:
@@ -410,9 +550,25 @@ lower_binary :: proc(l: ^Lowerer, v: ^ast.Binary, t: ^types.Type) -> ir.Value {
         return emit(l, {op = .Load, type = types.t_bool}, result)
     case .Eq_Eq, .Not_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq:
         ot := final_type(l, v.left)
-        x  := lower_expr(l, v.left)
-        y  := lower_expr(l, v.right)
+        if otu := types.underlying(ot); otu.kind == .Relative_Ptr {
+            _, l_const := l.checked.values[v.left]
+            _, r_const := l.checked.values[v.right]
+            if !l_const && !r_const {
+                ptr_t := types.pointer_to(&l.checked.table, otu.elem)
+                lx    := resolve_rel_ptr_node(l, v.left, ot)
+                ry    := resolve_rel_ptr_node(l, v.right, final_type(l, v.right))
+                return emit(l, {op = .Cmp, cmp = cmp_kind(ptr_t, v.op), type = ptr_t}, lx, ry)
+            }
+        }
+        x := lower_expr(l, v.left)
+        y := lower_expr(l, v.right)
         return emit(l, {op = .Cmp, cmp = cmp_kind(ot, v.op), type = ot}, x, y)
+    }
+
+    if (v.op == .Plus || v.op == .Minus) && types.underlying(type_of(l, v.left)).kind == .Relative_Ptr {
+        lx := resolve_rel_ptr_node(l, v.left, type_of(l, v.left))
+        y  := lower_expr(l, v.right)
+        return pointer_add(l, lx, t, y, final_type(l, v.right), v.op == .Minus)
     }
 
     x := lower_expr(l, v.left)
@@ -546,8 +702,8 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     if fu == tu {
         return v
     }
-    f := fu.kind == .Enum ? fu.elem : fu
-    t := tu.kind == .Enum ? tu.elem : tu
+    f := fu.kind == .Enum ? fu.elem : fu.kind == .Relative_Ptr ? fu.offset_type : fu
+    t := tu.kind == .Enum ? tu.elem : tu.kind == .Relative_Ptr ? tu.offset_type : tu
     op: ir.Op
     switch {
     case f.kind == .Int && t.kind == .Int:
@@ -580,30 +736,35 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
 // T.{...} and T.[...]: a zero slot with struct field defaults, then the given fields or elements.
 @(private)
 lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.Value {
+    s := temp_slot(l, t)
+    lower_compound_into(l, s, v, t)
+    return emit(l, {op = .Load, type = t}, s)
+}
+
+@(private)
+lower_compound_into :: proc(l: ^Lowerer, dst: ir.Value, v: ^ast.Compound_Lit, t: ^types.Type) {
     tu := types.underlying(t)
-    s  := temp_slot(l, t)
-    emit(l, {op = .Store, type = t}, s, ir.Zero{})
+    emit(l, {op = .Store, type = t}, dst, ir.Zero{})
     if types.has_default_init(t) {
-        emit_default_fields(l, s, t)
+        emit_default_fields(l, dst, t)
     }
     for elem, i in v.elems {
         if tu.kind == .Array {
-            addr := emit(l, {op = .Index_Addr, type = tu.elem}, s, ir.Const_Int{i128(i)})
-            emit(l, {op = .Store, type = tu.elem}, addr, lower_expr(l, elem))
+            addr := emit(l, {op = .Index_Addr, type = tu.elem}, dst, ir.Const_Int{i128(i)})
+            lower_store_to(l, addr, elem, tu.elem)
             continue
         }
         if fv, named := elem.derived.(^ast.Field_Value); named {
             path := l.checked.compound_paths[fv]
             ft   := path[len(path) - 1].type
-            addr := lower_field_path(l, s, path)
-            emit(l, {op = .Store, type = ft}, addr, lower_expr(l, fv.value))
+            addr := lower_field_path(l, dst, path)
+            lower_store_to(l, addr, fv.value, ft)
             continue
         }
         ft   := tu.fields[i].type
-        addr := emit(l, {op = .Field_Addr, type = ft, index = i}, s)
-        emit(l, {op = .Store, type = ft}, addr, lower_expr(l, elem))
+        addr := emit(l, {op = .Field_Addr, type = ft, index = i}, dst)
+        lower_store_to(l, addr, elem, ft)
     }
-    return emit(l, {op = .Load, type = t}, s)
 }
 
 // Writes non-zero default field values into an already-zeroed memory address of type t.
@@ -852,9 +1013,17 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
 // and each value is one Print instruction.
 @(private)
 lower_print :: proc(l: ^Lowerer, v: ^ast.Call) {
-    values := make([]ir.Value, len(v.args), context.temp_allocator)
+    values      := make([]ir.Value, len(v.args), context.temp_allocator)
+    value_types := make([]^types.Type, len(v.args), context.temp_allocator)
     for arg, i in v.args[1:] {
-        values[i] = lower_expr(l, arg)
+        ft := final_type(l, arg)
+        if ftu := types.underlying(ft); ftu.kind == .Relative_Ptr {
+            values[i] = resolve_rel_ptr_node(l, arg, ft)
+            value_types[i] = types.pointer_to(&l.checked.table, ftu.elem)
+        } else {
+            values[i] = lower_expr(l, arg)
+            value_types[i] = ft
+        }
     }
     format := l.checked.values[v.args[0]].(string)
     part   := make([dynamic]u8, context.temp_allocator)
@@ -870,8 +1039,7 @@ lower_print :: proc(l: ^Lowerer, v: ^ast.Call) {
         switch format[i] {
         case '%':
             flush(l, &part)
-            arg := v.args[next + 1]
-            emit(l, {op = .Print, type = final_type(l, arg)}, values[next])
+            emit(l, {op = .Print, type = value_types[next]}, values[next])
             next += 1
         case check.ESCAPED_PERCENT:
             append(&part, '%')

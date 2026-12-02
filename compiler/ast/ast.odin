@@ -35,6 +35,7 @@ Any_Node :: union {
     ^Struct_Type,
     ^Enum_Type,
     ^Array_Type,
+    ^Relative_Ptr_Type,
     ^Variadic_Type,
     ^Poly,
     ^Directive,
@@ -213,6 +214,13 @@ Array_Type :: struct {
     len:        ^Node, // nil for slices and dynamic arrays
     is_dynamic: bool,
     elem:       ^Node,
+}
+
+// ~s16 T (relative pointer with explicit offset type). ~T without an offset type parses as Unary(.Tilde, T).
+Relative_Ptr_Type :: struct {
+    using node:  Node,
+    offset_type: ^Node,
+    elem:        ^Node,
 }
 
 // ..T or bare .. for C varargs

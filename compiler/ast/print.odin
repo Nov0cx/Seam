@@ -225,6 +225,11 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         }
         item(p, v.elem, depth)
         str(p, ")")
+    case ^Relative_Ptr_Type:
+        str(p, "(~")
+        item(p, v.offset_type, depth)
+        item(p, v.elem, depth)
+        str(p, ")")
     case ^Variadic_Type:
         str(p, "(..")
         if v.elem != nil {

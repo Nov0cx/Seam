@@ -620,12 +620,25 @@ parse_binary :: proc(p: ^Parser, min_prec: int) -> ^ast.Node {
 parse_unary :: proc(p: ^Parser) -> ^ast.Node {
     lo := p.tok.lo
     #partial switch p.tok.kind {
-    case .Minus, .Bang, .Tilde, .Star, .Xx:
+    case .Minus, .Bang, .Star, .Xx:
         op := p.tok.kind
         next(p)
         expr := parse_unary(p)
         n    := new_node(p, ast.Unary, lo)
         n.op, n.expr = op, expr
+        return n
+    case .Tilde:
+        next(p)
+        if at(p, .Ident) && is_rel_ptr_offset_name(p.tok.text) && starts_rel_ptr_elem(peek(p, 1)) {
+            off  := ident(p)
+            elem := parse_unary(p)
+            n    := new_node(p, ast.Relative_Ptr_Type, lo)
+            n.offset_type, n.elem = off, elem
+            return n
+        }
+        expr := parse_unary(p)
+        n    := new_node(p, ast.Unary, lo)
+        n.op, n.expr = .Tilde, expr
         return n
     case .Cast:
         next(p)
@@ -660,7 +673,25 @@ parse_unary :: proc(p: ^Parser) -> ^ast.Node {
 @(private)
 starts_operand :: proc(kind: lexer.Token_Kind) -> bool {
     #partial switch kind {
-    case .Ident, .Int, .Float, .String, .Raw_String, .Directive, .Open_Paren, .Open_Bracket, .Dot, .Star, .Dollar, .Backtick, .Struct, .Union, .Enum, .Enum_Flags:
+    case .Ident, .Int, .Float, .String, .Raw_String, .Directive, .Open_Paren, .Open_Bracket, .Dot, .Star, .Tilde, .Dollar, .Backtick, .Struct, .Union, .Enum, .Enum_Flags:
+        return true
+    }
+    return false
+}
+
+@(private)
+is_rel_ptr_offset_name :: proc(name: string) -> bool {
+    switch name {
+    case "s8", "s16", "s32", "s64", "int", "u8", "u16", "u32", "u64":
+        return true
+    }
+    return false
+}
+
+@(private)
+starts_rel_ptr_elem :: proc(kind: lexer.Token_Kind) -> bool {
+    #partial switch kind {
+    case .Ident, .Star, .Open_Bracket, .Tilde, .Struct, .Union, .Enum, .Enum_Flags, .Open_Paren, .Directive:
         return true
     }
     return false

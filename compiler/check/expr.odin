@@ -114,6 +114,11 @@ convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) ->
         return true
     }
     if types.can_convert_implicit(from, target) {
+        if types.underlying(from).kind == .Relative_Ptr && types.underlying(target).kind == .Pointer && op.mode != .Var && op.mode != .Const {
+            error(c, n.span, "a relative pointer must be in memory to resolve its address")
+            op^ = invalid()
+            return false
+        }
         if op.mode == .Const {
             set_const(c, op, n, op.value, target)
         } else {
@@ -184,7 +189,7 @@ represent :: proc(c: ^Checker, value: Value, from, target: ^types.Type, n: ^ast.
         if from.kind == .Untyped_String {
             return value, true
         }
-    case .Pointer, .Proc:
+    case .Pointer, .Relative_Ptr, .Proc:
         if from.kind == .Untyped_Null {
             return nil, true
         }
@@ -228,6 +233,17 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             return invalid()
         }
         xu := types.underlying(x.type)
+        if xu.kind == .Relative_Ptr {
+            if x.mode != .Var {
+                error(c, v.expr.span, "a relative pointer must be in memory to resolve its address")
+                return invalid()
+            }
+            if xu.elem == types.t_void {
+                error(c, n.span, "cannot dereference ~void")
+                return invalid()
+            }
+            return {mode = .Var, type = xu.elem}
+        }
         if xu.kind != .Pointer {
             error(c, v.expr.span, "cannot dereference a value of type %s", type_name(x.type))
             return invalid()
@@ -265,6 +281,8 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         return {mode = .Type, type = check_enum_type(c, v, "")}
     case ^ast.Array_Type:
         return check_array_type(c, v)
+    case ^ast.Relative_Ptr_Type:
+        return check_relative_ptr_type(c, v)
     case ^ast.Directive:
         if v.name == "import" {
             mod := resolve_import(c, v)
@@ -492,6 +510,9 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
     }
 
     x := check_expr(c, v.expr, expected)
+    if v.op == .Tilde && x.mode == .Type {
+        return {mode = .Type, type = types.relative_pointer_to(&c.out.table, x.type, types.t_s32)}
+    }
     if !use_as_value(c, &x, v.expr) || is_bad(x) {
         return invalid()
     }
@@ -605,6 +626,10 @@ unify :: proc(c: ^Checker, x, y: ^Operand, l, r: ^ast.Node, n: ^ast.Node) -> boo
         return convert(c, x, y.type, l)
     case yu:
         return convert(c, y, x.type, r)
+    case types.underlying(x.type).kind == .Relative_Ptr && types.underlying(y.type).kind == .Pointer && types.can_convert_implicit(x.type, y.type):
+        return convert(c, x, y.type, l)
+    case types.underlying(y.type).kind == .Relative_Ptr && types.underlying(x.type).kind == .Pointer && types.can_convert_implicit(y.type, x.type):
+        return convert(c, y, x.type, r)
     case types.can_convert_implicit(x.type, y.type):
         return convert(c, x, y.type, l)
     case types.can_convert_implicit(y.type, x.type):
@@ -643,12 +668,25 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     }
     x, y := check_pair(c, v.left, v.right, hint)
 
-    // Pointer arithmetic: p + n, p - n.
-    if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && types.underlying(x.type).kind == .Pointer && y.mode != .Invalid && types.is_integer(y.type) {
-        if y.mode == .Const && types.is_untyped(y.type) {
-            convert(c, &y, types.t_s64, v.right)
+    // Pointer arithmetic: p + n, p - n (also on relative pointers, yielding *T).
+    if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && y.mode != .Invalid && types.is_integer(y.type) {
+        xu := types.underlying(x.type)
+        if xu.kind == .Pointer {
+            if y.mode == .Const && types.is_untyped(y.type) {
+                convert(c, &y, types.t_s64, v.right)
+            }
+            return {mode = .Value, type = x.type}
         }
-        return {mode = .Value, type = x.type}
+        if xu.kind == .Relative_Ptr {
+            if x.mode != .Var {
+                error(c, v.left.span, "a relative pointer must be in memory to resolve its address")
+                return invalid()
+            }
+            if y.mode == .Const && types.is_untyped(y.type) {
+                convert(c, &y, types.t_s64, v.right)
+            }
+            return {mode = .Value, type = types.pointer_to(&c.out.table, xu.elem)}
+        }
     }
 
     if !unify(c, &x, &y, v.left, v.right, v) {
@@ -670,6 +708,19 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     case .Eq_Eq, .Not_Eq:
         #partial switch tu.kind {
         case .Int, .Float, .Bool, .Pointer, .Enum, .Proc, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_Null:
+            ok = true
+        case .Relative_Ptr:
+            // Comparing two non-null relative pointers resolves both to absolute addresses.
+            if x.mode != .Const && y.mode != .Const {
+                if x.mode != .Var {
+                    error(c, v.left.span, "a relative pointer must be in memory to resolve its address")
+                    return invalid()
+                }
+                if y.mode != .Var {
+                    error(c, v.right.span, "a relative pointer must be in memory to resolve its address")
+                    return invalid()
+                }
+            }
             ok = true
         case .String, .Untyped_String:
             not_supported(c, v, "comparison of strings")
@@ -899,6 +950,10 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
         return {mode = .Const, type = t, value = value}
     }
     if can_cast(from, t) {
+        if types.underlying(from).kind == .Relative_Ptr && types.underlying(t).kind == .Pointer && x.mode != .Var && x.mode != .Const {
+            error(c, n.span, "a relative pointer must be in memory to resolve its address")
+            return invalid()
+        }
         return {mode = x.mode == .Const ? .Const : .Value, type = t, value = x.value}
     }
     error(c, n.span, "cannot cast %s to %s", type_name(from), type_name(t))
@@ -929,6 +984,10 @@ can_cast :: proc(from, to: ^types.Type) -> bool {
         // An enum converts to and from integers, not floats.
         return !(fu.kind == .Enum && tu.kind == .Float) && !(fu.kind == .Float && tu.kind == .Enum)
     case fu.kind == .Pointer && tu.kind == .Pointer:
+        return true
+    case fu.kind == .Relative_Ptr && tu.kind == .Pointer:
+        return true
+    case fu.kind == .Relative_Ptr && tu.kind == .Int:
         return true
     case fu.kind == .Pointer && word_int(tu), word_int(fu) && tu.kind == .Pointer:
         return true
@@ -1075,6 +1134,11 @@ check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         finalize(c, &x, arg)
         #partial switch types.underlying(x.type).kind {
         case .Int, .Float, .Bool, .String, .Enum, .Pointer:
+        case .Relative_Ptr:
+            if x.mode != .Var && x.mode != .Const {
+                error(c, arg.span, "a relative pointer must be in memory to resolve its address")
+                ok = false
+            }
         case:
             error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
             ok = false
@@ -1201,8 +1265,16 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     t    := x.type
     tu   := types.underlying(t)
     mode := x.mode == .Var ? Mode.Var : Mode.Value
-    // One pointer level is dereferenced: p.x for p: *S or p: *U.
+    // One pointer level is dereferenced: p.x for p: *S, *U, ~S or ~U.
     if tu.kind == .Pointer && types.is_record(tu.elem) {
+        t = tu.elem
+        tu = types.underlying(t)
+        mode = .Var
+    } else if tu.kind == .Relative_Ptr && types.is_record(tu.elem) {
+        if x.mode != .Var {
+            error(c, v.expr.span, "a relative pointer must be in memory to resolve its address")
+            return invalid()
+        }
         t = tu.elem
         tu = types.underlying(t)
         mode = .Var
@@ -1548,7 +1620,7 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
 @(private)
 is_truthy_type :: proc(t: ^types.Type) -> bool {
     #partial switch types.underlying(t).kind {
-    case .Bool, .Int, .Float, .Pointer, .Proc, .Enum, .String, .Slice, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
+    case .Bool, .Int, .Float, .Pointer, .Relative_Ptr, .Proc, .Enum, .String, .Slice, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
         return true
     }
     return false
@@ -1711,6 +1783,23 @@ check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
         return invalid()
     }
     return {mode = .Type, type = types.array_of(&c.out.table, elem, int(count))}
+}
+
+@(private)
+check_relative_ptr_type :: proc(c: ^Checker, v: ^ast.Relative_Ptr_Type) -> Operand {
+    off := check_type(c, v.offset_type)
+    if c.yielded {
+        return invalid()
+    }
+    elem := check_type(c, v.elem)
+    if c.yielded || off.kind == .Invalid || elem.kind == .Invalid {
+        return invalid()
+    }
+    if off.kind != .Int || !off.signed {
+        error(c, v.offset_type.span, "relative pointer offset type must be a signed integer, found %s", type_name(off))
+        return invalid()
+    }
+    return {mode = .Type, type = types.relative_pointer_to(&c.out.table, elem, off)}
 }
 
 @(private)

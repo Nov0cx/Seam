@@ -917,7 +917,13 @@ expect_type :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) -> bool {
 @(private = "file")
 int_base :: proc(t: ^types.Type) -> ^types.Type {
     u := types.underlying(t)
-    return u.kind == .Enum ? u.elem : u
+    if u.kind == .Enum {
+        return u.elem
+    }
+    if u.kind == .Relative_Ptr {
+        return u.offset_type
+    }
+    return u
 }
 
 @(private = "file")
@@ -986,7 +992,7 @@ check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bo
     switch x in val {
     case Const_Int:
         #partial switch eu.kind {
-        case .Int, .Enum:
+        case .Int, .Enum, .Relative_Ptr:
             return true
         case .Bool:
             return x.value == 0 || x.value == 1

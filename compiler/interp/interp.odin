@@ -1065,7 +1065,13 @@ runtime_error :: proc(interp: ^Interp, span: source.Span, format: string, args: 
 @(private = "file")
 int_base :: proc(t: ^types.Type) -> ^types.Type {
     u := types.underlying(t)
-    return u.kind == .Enum ? u.elem : u
+    if u.kind == .Enum {
+        return u.elem
+    }
+    if u.kind == .Relative_Ptr {
+        return u.offset_type
+    }
+    return u
 }
 
 @(private = "file")

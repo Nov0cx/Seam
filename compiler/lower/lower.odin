@@ -292,13 +292,26 @@ lower_local_decl :: proc(l: ^Lowerer, d: ^ast.Decl) {
         }
         return
     }
+    // Single variable declaration with relative pointers: construct directly in place.
+    if len(list) == 1 && types.has_relative_ptr(list[0].type) {
+        lower_store_to(l, slot_for(l, list[0]), d.values[0], list[0].type)
+        return
+    }
     // All values are computed before the new names exist.
     values := make([]ir.Value, len(list), context.temp_allocator)
-    for _, i in list {
-        values[i] = lower_expr(l, d.values[i])
+    for e, i in list {
+        if types.underlying(e.type).kind == .Relative_Ptr {
+            values[i] = lower_ptr_for_rel(l, d.values[i], e.type)
+        } else {
+            values[i] = lower_expr(l, d.values[i])
+        }
     }
     for e, i in list {
-        emit(l, {op = .Store, type = e.type}, slot_for(l, e), values[i])
+        if types.underlying(e.type).kind == .Relative_Ptr {
+            store_rel_ptr(l, slot_for(l, e), values[i], e.type)
+        } else {
+            emit(l, {op = .Store, type = e.type}, slot_for(l, e), values[i])
+        }
     }
 }
 
@@ -307,6 +320,16 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
     if a.op != .Eq {
         lower_op_assign(l, a)
         return
+    }
+    // Single-target compound literal with relative pointers: construct directly into destination.
+    if len(a.lhs) == 1 && len(a.rhs) == 1 && !is_blank(a.lhs[0]) && types.has_relative_ptr(type_of(l, a.lhs[0])) {
+        if _, is_comp := a.rhs[0].derived.(^ast.Compound_Lit); is_comp {
+            if _, has_conv := l.checked.converts[a.rhs[0]]; !has_conv {
+                addr := lower_addr(l, a.lhs[0])
+                lower_compound_into(l, addr, a.rhs[0].derived.(^ast.Compound_Lit), type_of(l, a.lhs[0]))
+                return
+            }
+        }
     }
     values := make([]ir.Value, len(a.lhs), context.temp_allocator)
     if len(a.rhs) == 1 && len(a.lhs) > 1 {
@@ -320,7 +343,11 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         }
     } else {
         for r, i in a.rhs {
-            values[i] = lower_expr(l, r)
+            if !is_blank(a.lhs[i]) && types.underlying(type_of(l, a.lhs[i])).kind == .Relative_Ptr {
+                values[i] = lower_ptr_for_rel(l, r, type_of(l, a.lhs[i]))
+            } else {
+                values[i] = lower_expr(l, r)
+            }
         }
     }
     // a, b = b, a: all values and addresses are computed before the first store.
@@ -332,7 +359,12 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
     }
     for target, i in a.lhs {
         if !is_blank(target) {
-            emit(l, {op = .Store, type = type_of(l, target)}, addrs[i], values[i])
+            t := type_of(l, target)
+            if types.underlying(t).kind == .Relative_Ptr {
+                store_rel_ptr(l, addrs[i], values[i], t)
+            } else {
+                emit(l, {op = .Store, type = t}, addrs[i], values[i])
+            }
         }
     }
 }

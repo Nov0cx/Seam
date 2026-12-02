@@ -14,6 +14,7 @@ Kind :: enum u8 {
     Float,
     String,
     Pointer,
+    Relative_Ptr,
     Array,
     Slice,
     Struct,
@@ -43,20 +44,21 @@ Enum_Member :: struct {
 }
 
 Type :: struct {
-    kind:     Kind,
-    size:     int,
-    align:    int,
-    signed:   bool,          // Int
-    is_flags: bool,          // Enum (enum_flags)
-    no_copy:  bool,          // Struct, Union (#no_copy)
-    name:     string,        // primitives, structs, unions and enums
-    elem:     ^Type,         // Pointer, Array, Slice; the backing type of an Enum
-    len:      int,           // Array
-    fields:   []Field,       // Struct, Union
-    members:  []Enum_Member, // Enum
-    params:   []^Type,       // Proc
-    results:  []^Type,       // Proc, Tuple
-    complete: bool,          // false while a struct or union lays out its fields
+    kind:        Kind,
+    size:        int,
+    align:       int,
+    signed:      bool,          // Int
+    is_flags:    bool,          // Enum (enum_flags)
+    no_copy:     bool,          // Struct, Union (#no_copy)
+    name:        string,        // primitives, structs, unions and enums
+    elem:        ^Type,         // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
+    offset_type: ^Type,         // Relative_Ptr: signed integer offset type (default s32)
+    len:         int,           // Array
+    fields:      []Field,       // Struct, Union
+    members:     []Enum_Member, // Enum
+    params:      []^Type,       // Proc
+    results:     []^Type,       // Proc, Tuple
+    complete:    bool,          // false while a struct or union lays out its fields
 }
 
 POINTER_SIZE :: 8
@@ -66,9 +68,15 @@ Array_Key :: struct {
     len:  int,
 }
 
+Rel_Ptr_Key :: struct {
+    elem:        ^Type,
+    offset_type: ^Type,
+}
+
 // Interned types and the primitives. One table per compilation.
 Table :: struct {
     pointers:  map[^Type]^Type,
+    rel_ptrs:  map[Rel_Ptr_Key]^Type,
     slices:    map[^Type]^Type,
     arrays:    map[Array_Key]^Type,
     procs:     [dynamic]^Type,
@@ -161,6 +169,7 @@ primitives := [?]Named{
 init :: proc(t: ^Table, allocator := context.allocator) {
     t.allocator = allocator
     t.pointers = make(map[^Type]^Type, allocator)
+    t.rel_ptrs = make(map[Rel_Ptr_Key]^Type, allocator)
     t.slices = make(map[^Type]^Type, allocator)
     t.arrays = make(map[Array_Key]^Type, allocator)
     t.procs = make([dynamic]^Type, allocator)
@@ -173,6 +182,24 @@ pointer_to :: proc(t: ^Table, elem: ^Type) -> ^Type {
     }
     p := new_type(t, {kind = .Pointer, elem = elem, size = POINTER_SIZE, align = POINTER_SIZE, complete = true})
     t.pointers[elem] = p
+    return p
+}
+
+relative_pointer_to :: proc(t: ^Table, elem, offset_type: ^Type) -> ^Type {
+    key := Rel_Ptr_Key{elem, offset_type}
+    if p, ok := t.rel_ptrs[key]; ok {
+        return p
+    }
+    p := new_type(t, {
+        kind        = .Relative_Ptr,
+        elem        = elem,
+        offset_type = offset_type,
+        size        = offset_type.size,
+        align       = offset_type.align,
+        signed      = offset_type.signed,
+        complete    = true,
+    })
+    t.rel_ptrs[key] = p
     return p
 }
 
@@ -287,6 +314,27 @@ is_enum_flags :: proc(t: ^Type) -> bool {
     return u != nil && u.kind == .Enum && u.is_flags
 }
 
+// True when t is a relative pointer or an aggregate containing one.
+has_relative_ptr :: proc(t: ^Type) -> bool {
+    u := underlying(t)
+    if u == nil {
+        return false
+    }
+    #partial switch u.kind {
+    case .Relative_Ptr:
+        return true
+    case .Struct, .Union:
+        for f in u.fields {
+            if has_relative_ptr(f.type) {
+                return true
+            }
+        }
+    case .Array:
+        return has_relative_ptr(u.elem)
+    }
+    return false
+}
+
 // True when a type cannot be copied implicitly (#no_copy struct, or contains one).
 is_no_copy :: proc(t: ^Type) -> bool {
     u := underlying(t)
@@ -376,10 +424,10 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
         return true
     }
     if from.kind == .Distinct || to.kind == .Distinct {
-        // Only untyped null converts to a distinct pointer or proc type.
+        // Only untyped null converts to a distinct pointer, relative pointer or proc type.
         if from.kind == .Untyped_Null {
             u := underlying(to)
-            return u.kind == .Pointer || u.kind == .Proc
+            return u.kind == .Pointer || u.kind == .Relative_Ptr || u.kind == .Proc
         }
         return false
     }
@@ -389,9 +437,14 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
     case .Float:
         return to.kind == .Float && to.size > from.size
     case .Pointer:
-        return to.kind == .Pointer && to.elem == t_void
+        if to.kind == .Pointer && to.elem == t_void {
+            return true
+        }
+        return to.kind == .Relative_Ptr && to.elem == from.elem
+    case .Relative_Ptr:
+        return to.kind == .Pointer && (to.elem == from.elem || to.elem == t_void)
     case .Untyped_Null:
-        return to.kind == .Pointer || to.kind == .Proc
+        return to.kind == .Pointer || to.kind == .Relative_Ptr || to.kind == .Proc
     }
     return false
 }
@@ -420,6 +473,13 @@ write :: proc(b: ^strings.Builder, t: ^Type) {
     #partial switch t.kind {
     case .Pointer:
         strings.write_byte(b, '*')
+        write(b, t.elem)
+    case .Relative_Ptr:
+        strings.write_byte(b, '~')
+        if t.offset_type != t_s32 {
+            write(b, t.offset_type)
+            strings.write_byte(b, ' ')
+        }
         write(b, t.elem)
     case .Array:
         fmt.sbprintf(b, "[%d] ", t.len)
