@@ -1020,25 +1020,25 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         not_supported(c, v.trailing, "a trailing block")
         return invalid()
     }
-    for arg in v.args {
-        #partial switch _ in arg.derived {
-        case ^ast.Field_Value:
-            not_supported(c, arg, "a named argument")
-            return invalid()
-        case ^ast.Spread:
-            not_supported(c, arg, "a spread argument")
-            return invalid()
-        }
-    }
 
     callee := check_expr(c, v.expr, nil)
     #partial switch callee.mode {
     case .Invalid:
         for arg in v.args {
-            check_expr(c, arg, nil)
+            check_call_arg_fallback(c, arg)
         }
         return invalid()
     case .Builtin:
+        for arg in v.args {
+            #partial switch _ in arg.derived {
+            case ^ast.Field_Value:
+                error(c, arg.span, "built-in procedures do not accept named arguments")
+                return invalid()
+            case ^ast.Spread:
+                error(c, arg.span, "built-in procedures do not accept spread arguments")
+                return invalid()
+            }
+        }
         #partial switch callee.builtin {
         case .Print:
             return check_print(c, v)
@@ -1069,20 +1069,123 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
 
-    fields := proc_fields(c, v.expr)
-    if len(v.args) > len(pt.params) {
-        error(c, v.span, "too many arguments: expected %d, found %d", len(pt.params), len(v.args))
-        return invalid()
+    fields       := proc_fields(c, v.expr)
+    num_params   := len(pt.params)
+    filled       := make([]bool, num_params, context.temp_allocator)
+    evals        := make([dynamic]Call_Eval)
+    seen_named   := false
+    no_names_err := false
+    pos_idx      := 0
+    ok           := true
+
+    for arg in v.args {
+        if fv, is_named := arg.derived.(^ast.Field_Value); is_named {
+            seen_named = true
+            name := fv.name.derived.(^ast.Ident)
+            if fields == nil {
+                if !no_names_err {
+                    error(c, arg.span, "named arguments require a procedure with known parameter names")
+                    no_names_err = true
+                }
+                check_expr(c, fv.value, nil)
+                ok = false
+                continue
+            }
+            pi := find_param_index(fields, name.name)
+            if pi < 0 {
+                error(c, name.span, "procedure has no parameter '%s'", name.name)
+                check_expr(c, fv.value, nil)
+                ok = false
+                continue
+            }
+            if filled[pi] {
+                error(c, name.span, "parameter '%s' is specified more than once", name.name)
+                check_expr(c, fv.value, nil)
+                ok = false
+                continue
+            }
+            filled[pi] = true
+            x := check_expr(c, fv.value, pt.params[pi])
+            convert(c, &x, pt.params[pi], fv.value)
+            append(&evals, Call_Eval{kind = .Expr, expr = fv.value, param_index = pi})
+            continue
+        }
+
+        if seen_named {
+            error(c, arg.span, "a positional argument cannot follow a named argument")
+            check_call_arg_fallback(c, arg)
+            ok = false
+            continue
+        }
+
+        if sp, is_spread := arg.derived.(^ast.Spread); is_spread {
+            x := check_expr(c, sp.expr, nil)
+            if !use_as_value(c, &x, sp.expr) || !check_no_copy(c, &x, sp.expr) || is_bad(x) {
+                ok = false
+                continue
+            }
+            xu := types.underlying(x.type)
+            if xu.kind != .Array {
+                error(c, sp.span, "cannot spread %s into fixed parameters; expected a fixed array", type_name(x.type))
+                ok = false
+                continue
+            }
+            if pos_idx + xu.len > num_params {
+                error(c, sp.span, "too many arguments: expected %d, found %d", num_params, pos_idx + xu.len)
+                ok = false
+                continue
+            }
+            for k in 0 ..< xu.len {
+                pi := pos_idx + k
+                if !types.can_convert_implicit(xu.elem, pt.params[pi]) {
+                    mismatch(c, sp.expr.span, xu.elem, pt.params[pi])
+                    ok = false
+                    break
+                }
+                filled[pi] = true
+            }
+            append(&evals, Call_Eval{kind = .Spread_Fixed, expr = sp.expr, param_index = pos_idx, spread_len = xu.len})
+            pos_idx += xu.len
+            continue
+        }
+
+        if pos_idx >= num_params {
+            error(c, v.span, "too many arguments: expected %d, found %d", num_params, len(v.args))
+            check_expr(c, arg, nil)
+            ok = false
+            break
+        }
+        x := check_expr(c, arg, pt.params[pos_idx])
+        convert(c, &x, pt.params[pos_idx], arg)
+        filled[pos_idx] = true
+        append(&evals, Call_Eval{kind = .Expr, expr = arg, param_index = pos_idx})
+        pos_idx += 1
     }
-    for i in len(v.args) ..< len(pt.params) {
-        if fields == nil || fields[i].default_value == nil {
-            error(c, v.span, "too few arguments: expected %d, found %d", len(pt.params), len(v.args))
-            return invalid()
+
+    defaults := make([dynamic]int)
+    if ok {
+        for pi in 0 ..< num_params {
+            if filled[pi] {
+                continue
+            }
+            if fields != nil && pi < len(fields) && fields[pi].default_value != nil {
+                append(&defaults, pi)
+                continue
+            }
+            if seen_named && fields != nil && pi < len(fields) && fields[pi].name != nil {
+                error(c, v.span, "missing argument for parameter '%s'", fields[pi].name.name)
+            } else {
+                error(c, v.span, "too few arguments: expected %d, found %d", num_params, pos_idx)
+                break
+            }
+            ok = false
         }
     }
-    for arg, i in v.args {
-        x := check_expr(c, arg, pt.params[i])
-        convert(c, &x, pt.params[i], arg)
+    if ok {
+        c.out.call_plans[v] = Call_Plan{
+            evals    = evals[:],
+            defaults = defaults[:],
+        }
     }
 
     switch len(pt.results) {
@@ -1094,7 +1197,29 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     return {mode = .Value, type = types.tuple(&c.out.table, pt.results)}
 }
 
-// The parameters of a called procedure constant, for its default values. nil for procedure values.
+@(private)
+check_call_arg_fallback :: proc(c: ^Checker, arg: ^ast.Node) {
+    #partial switch a in arg.derived {
+    case ^ast.Field_Value:
+        check_expr(c, a.value, nil)
+    case ^ast.Spread:
+        check_expr(c, a.expr, nil)
+    case:
+        check_expr(c, arg, nil)
+    }
+}
+
+@(private)
+find_param_index :: proc(fields: []^ast.Field, name: string) -> int {
+    for f, i in fields {
+        if f.name != nil && f.name.name == name {
+            return i
+        }
+    }
+    return -1
+}
+
+// The parameters of a called procedure constant or literal, for default values and named arguments.
 @(private)
 proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
     n := callee
@@ -1104,6 +1229,9 @@ proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
             break
         }
         n = p.expr
+    }
+    if lit, is_lit := n.derived.(^ast.Proc_Lit); is_lit {
+        return lit.type.params
     }
     e: ^Entity
     #partial switch v in n.derived {

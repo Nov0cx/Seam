@@ -203,7 +203,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Jai-style relative pointers (`~T`, `~s16 T`) for data files loaded with one read and no pointer fixups
   - [x] Dynamic arrays `[..] T`, slicing `a[i..<j]`
   - [x] String compare
-  - [ ] Named arguments and spread `f(..args)`
+  - [x] Named arguments and spread `f(..args)`
   - [ ] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
   - [ ] `size_of`, `align_of`, `offset_of`
   - [ ] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
@@ -248,6 +248,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] LLVM: C calling convention and struct passing rules for Windows x64 and System V
 - [ ] Standard modules (zlib)
   - [ ] `Basic`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
+  - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
   - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] Debug info: locals, parameters and types in LLVM debug metadata
 

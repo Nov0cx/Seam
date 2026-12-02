@@ -1101,6 +1101,8 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
         case .Proc:
             fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
         }
+    case ^ast.Proc_Lit:
+        fields = cn.type.params
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[cn]; is_mod && e.kind == .Proc {
             fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params
@@ -1111,11 +1113,24 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
     pt     := types.underlying(final_type(l, v.expr))
     args   := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
     args[0] = callee
-    for arg, i in v.args {
-        args[i + 1] = lower_expr(l, arg)
+    plan := l.checked.call_plans[v]
+    for ev in plan.evals {
+        switch ev.kind {
+        case .Expr:
+            args[ev.param_index + 1] = lower_expr(l, ev.expr)
+        case .Spread_Fixed:
+            arr_t    := types.underlying(final_type(l, ev.expr))
+            arr_addr := addr_of_operand(l, ev.expr)
+            for k in 0 ..< ev.spread_len {
+                eaddr := emit(l, {op = .Index_Addr, type = arr_t.elem}, arr_addr, ir.Const_Int{i128(k)})
+                elem  := emit(l, {op = .Load, type = arr_t.elem}, eaddr)
+                pi    := ev.param_index + k
+                args[pi + 1] = convert_value(l, elem, arr_t.elem, pt.params[pi])
+            }
+        }
     }
-    for i in len(v.args) ..< len(pt.params) {
-        args[i + 1] = const_value(l, l.checked.values[fields[i].default_value], pt.params[i])
+    for pi in plan.defaults {
+        args[pi + 1] = const_value(l, l.checked.values[fields[pi].default_value], pt.params[pi])
     }
     return emit(l, {op = .Call, type = t}, ..args)
 }

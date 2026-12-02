@@ -140,6 +140,23 @@ Field_Default_Key :: struct {
     index: int,
 }
 
+Call_Arg_Kind :: enum u8 {
+    Expr,
+    Spread_Fixed,
+}
+
+Call_Eval :: struct {
+    kind:        Call_Arg_Kind,
+    expr:        ^ast.Node,
+    param_index: int,
+    spread_len:  int,
+}
+
+Call_Plan :: struct {
+    evals:    []Call_Eval, // in call-site evaluation order
+    defaults: []int,       // parameter indices filled from default values
+}
+
 // The results of the checker. The syntax tree is not changed.
 Checked_File :: struct {
     // The type of each expression. For a constant it is the type after the implicit conversion.
@@ -153,6 +170,7 @@ Checked_File :: struct {
     selector_paths:   map[^ast.Selector][]Field_Step,
     compound_paths:   map[^ast.Field_Value][]Field_Step,
     field_defaults:   map[Field_Default_Key]^ast.Node,
+    call_plans:       map[^ast.Call]Call_Plan,
     procs:            [dynamic]^Proc_Info, // in the order of their bodies
     lits:             map[^ast.Proc_Lit]^Proc_Info,
     fors:             map[^ast.For]For_Info,
@@ -223,6 +241,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.selector_paths = make(map[^ast.Selector][]Field_Step)
     out.compound_paths = make(map[^ast.Field_Value][]Field_Step)
     out.field_defaults = make(map[Field_Default_Key]^ast.Node)
+    out.call_plans = make(map[^ast.Call]Call_Plan)
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
     out.static_ifs = make(map[^ast.Node]bool)
