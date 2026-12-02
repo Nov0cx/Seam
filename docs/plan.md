@@ -134,7 +134,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
   - [x] Frames: a register array per call; parameters are the first registers
   - [x] All instructions: arithmetic with wrap at the type width, conversions, compares, `Load` / `Store` of aggregates, `Field_Addr`, `Index_Addr`, `Extract`, `Call` (direct and through a procedure value), `Print`
   - [x] Runtime errors with the source location of the instruction: division by zero, call depth limit
-  - [x] `seam run <file>`: check, lower, interpret `main`
+  - [x] `seam run <file>`: check, lower, interpret `main` (now builds through LLVM; see phase 2)
   - [x] Tests
 - [x] LLVM backend (`compiler/llvm`)
   - [x] Pin the LLVM version (see open issues); find `clang` on `PATH` or from a flag
@@ -264,7 +264,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 ### Phase 2: Compile-time
 
 - [ ] `#run expr` and `#run -> T { }` in the interpreter
-  - [ ] `seam run` builds an executable with LLVM and runs it; the interpreter runs only `#run` code and the test suite
+  - [x] `seam run` builds an executable with LLVM and runs it; the interpreter runs only `#run` code and the test suite
   - [ ] Seam IR: data globals (bytes and relocations) in the verifier, printer, interpreter and LLVM backend
   - [ ] Interpreter machine: run a procedure, read its result, query memory regions; limits: step count and memory, with an error at the `#run` location
   - [ ] Procedure body state in the checker; lazy lowering of only the reachable procedures and globals (`lower_run`)

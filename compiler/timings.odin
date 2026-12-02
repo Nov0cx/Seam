@@ -28,7 +28,7 @@ Timings :: struct {
     parse:        Phase_Timing,
     check:        Phase_Timing,
     lower:        Phase_Timing,
-    interp:       Phase_Timing,
+    run:          Phase_Timing, // #run in the interpreter, also inside check
     backend:      Phase_Timing,
     llvm_timings: llvm.Build_Timings,
     total:        time.Duration,
@@ -78,14 +78,7 @@ parse_timed :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, timings
     return root
 }
 
-check_timed :: proc(
-    file: ^source.Source_File,
-    root: ^ast.File,
-    diags: ^diag.Diagnostics,
-    timings: ^Timings,
-    allocator := context.allocator,
-    opts := check.Options{},
-) -> ^check.Checked_File {
+check_timed :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, timings: ^Timings, allocator := context.allocator, opts := check.Options{}) -> ^check.Checked_File {
     if timings == nil || !timings.enabled {
         return check.check_file(file, root, diags, allocator, opts)
     }
@@ -134,8 +127,8 @@ write_timings :: proc(w: io.Writer, t: ^Timings) {
     if t.lower.ran {
         phase_sum += t.lower.duration
     }
-    if t.interp.ran {
-        phase_sum += t.interp.duration
+    if t.run.ran {
+        phase_sum += t.run.duration
     }
     if t.backend.ran {
         phase_sum += t.backend.duration
@@ -166,8 +159,8 @@ write_timings :: proc(w: io.Writer, t: ^Timings) {
     if t.lower.ran {
         write_timing_row(w, "lower", t.lower.duration, total)
     }
-    if t.interp.ran {
-        write_timing_row(w, "interp", t.interp.duration, total)
+    if t.run.ran {
+        write_timing_row(w, "#run", t.run.duration, total)
     }
     if t.backend.ran {
         write_timing_row(w, "backend", t.backend.duration, total)

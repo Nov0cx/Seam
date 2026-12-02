@@ -19,7 +19,7 @@ build/seam.exe parse <file>         print the syntax tree of a file
 build/seam.exe check <file|dir>     parse files and report errors
 build/seam.exe typecheck <file>     parse and type check one file
 build/seam.exe ir <file>            print the Seam IR of one file
-build/seam.exe run <file>           run the main procedure in the interpreter
+build/seam.exe run <file> [-- args] build through LLVM 23 and run the executable
 build/seam.exe build <file> -o <exe>  compile one file through LLVM 23 (clang)
 build/seam.exe test-suite [dir]     run tests/run/*.sm and tests/error/*.sm
 ```

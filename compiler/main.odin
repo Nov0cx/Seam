@@ -12,7 +12,6 @@ import "core:time"
 import "seam:compiler/ast"
 import "seam:compiler/check"
 import "seam:compiler/diag"
-import "seam:compiler/interp"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
 import "seam:compiler/llvm"
@@ -29,8 +28,8 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>
     ir <file>           print the Seam IR of a program
                         flags: -module-path <dir>, -library-path <dir>
-    run <file>          run the main procedure in the interpreter
-                        flags: -module-path <dir>, -library-path <dir>
+    run <file> [-- args]  build a program through LLVM, run it with args and return its exit code
+                        flags: as build
     build <file>        compile a program through LLVM to an executable
                         flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll, -module-path <dir>,
                         -library-path <dir>
@@ -102,20 +101,29 @@ run :: proc(args: []string) -> int {
     timings: Timings
     total_start: time.Tick
 
-    if command == "build" {
-        path, opts, paths, show_timings, ok := parse_build_args(args[2:])
+    if command == "build" || command == "run" {
+        b, ok := parse_build_args(command, args[2:])
         if !ok {
             return 2
         }
-        timings.enabled = show_timings
+        timings.enabled = b.show_timings
         if timings.enabled {
             total_start = time.tick_now()
         }
-        file, loaded := load_timed(path, &timings)
+        file, loaded := load_timed(b.path, &timings)
         if !loaded {
             return 1
         }
-        built := build_file(file, &diags, opts, paths, &timings)
+        if b.temp_dir != "" {
+            if err := os.make_directory_all(b.temp_dir); err != nil {
+                fmt.eprintfln("error: cannot make '%s': %v", b.temp_dir, err)
+                return 1
+            }
+        }
+        defer if b.temp_dir != "" {
+            os.remove_all(b.temp_dir)
+        }
+        built := build_file(file, &diags, b.opts, b.paths, &timings)
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
@@ -123,7 +131,13 @@ run :: proc(args: []string) -> int {
         if timings.enabled {
             write_timings(os.to_stream(os.stderr), &timings)
         }
-        return (!built || diags.error_count > 0) ? 1 : 0
+        if !built || diags.error_count > 0 {
+            return 1
+        }
+        if command == "run" {
+            return run_executable(b.opts.output_path, b.program_args)
+        }
+        return 0
     }
 
     switch command {
@@ -210,26 +224,6 @@ run :: proc(args: []string) -> int {
         if m != nil {
             fmt.print(ir.to_string(m))
         }
-    case "run":
-        path, paths, show_timings, ok := parse_program_args(command, args[2:])
-        if !ok {
-            return 2
-        }
-        timings.enabled = show_timings
-        if timings.enabled {
-            total_start = time.tick_now()
-        }
-        file, loaded := load_timed(path, &timings)
-        if !loaded {
-            return 1
-        }
-        ran := run_file(file, &diags, paths, &timings)
-        if timings.enabled {
-            timings.total = time.tick_since(total_start)
-        }
-        if !ran {
-            return 1
-        }
     case "check":
         path, show_timings, ok := parse_path_args(command, args[2:])
         if !ok {
@@ -258,68 +252,23 @@ run :: proc(args: []string) -> int {
     return diags.error_count > 0 ? 1 : 0
 }
 
-// Parses, checks, lowers and interprets 'main' with one arena per phase.
-run_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, paths: Search_Paths, timings: ^Timings) -> bool {
-    source_alloc := context.allocator
+// Runs the executable with the standard streams of the compiler and returns its exit code.
+run_executable :: proc(exe_path: string, program_args: []string) -> int {
+    command := make([]string, len(program_args) + 1)
+    command[0] = exe_path
+    copy(command[1:], program_args)
 
-    parse_arena: vmem.Arena
-    if vmem.arena_init_growing(&parse_arena) != nil {
-        fmt.eprintln("error: out of memory")
-        return false
+    process, err := os.process_start({command = command, stdin = os.stdin, stdout = os.stdout, stderr = os.stderr})
+    if err != nil {
+        fmt.eprintfln("error: cannot start '%s': %v", exe_path, err)
+        return 1
     }
-    parse_alive := true
-    defer if parse_alive {
-        vmem.arena_destroy(&parse_arena)
+    state, wait_err := os.process_wait(process)
+    if wait_err != nil {
+        fmt.eprintfln("error: cannot wait for '%s': %v", exe_path, wait_err)
+        return 1
     }
-
-    parse_alloc := vmem.arena_allocator(&parse_arena)
-    root        := parse_timed(file, diags, timings, parse_alloc)
-    if diags.error_count > 0 {
-        return true
-    }
-
-    check_arena: vmem.Arena
-    if vmem.arena_init_growing(&check_arena) != nil {
-        fmt.eprintln("error: out of memory")
-        return false
-    }
-    defer vmem.arena_destroy(&check_arena)
-
-    checked := check_timed(file, root, diags, timings, vmem.arena_allocator(&check_arena), check.Options{
-        module_paths     = paths.modules,
-        library_paths    = paths.libraries,
-        source_allocator = source_alloc,
-        parse_allocator  = parse_alloc,
-    })
-    if diags.error_count > 0 {
-        return true
-    }
-
-    ir_arena: vmem.Arena
-    if vmem.arena_init_growing(&ir_arena) != nil {
-        fmt.eprintln("error: out of memory")
-        return false
-    }
-    defer vmem.arena_destroy(&ir_arena)
-
-    m := lower_timed(file, checked, timings, vmem.arena_allocator(&ir_arena))
-
-    // The syntax tree is no longer needed once the IR is built.
-    vmem.arena_destroy(&parse_arena)
-    parse_alive = false
-
-    // Warnings come before the output of the program.
-    diag.write_all(os.to_stream(os.stderr), diags)
-    diag.truncate(diags, 0, 0)
-
-    if timings != nil && timings.enabled {
-        t0 := time.tick_now()
-        interp.run_main(m, diags, os.to_stream(os.stdout))
-        add_phase(&timings.interp, time.tick_since(t0))
-    } else {
-        interp.run_main(m, diags, os.to_stream(os.stdout))
-    }
-    return true
+    return state.exit_code
 }
 
 parse_path_args :: proc(command: string, args: []string) -> (path: string, show_timings: bool, ok: bool) {
@@ -439,69 +388,97 @@ parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
     return opts, true
 }
 
-parse_build_args :: proc(args: []string) -> (path: string, opts: llvm.Build_Options, paths: Search_Paths, show_timings: bool, ok: bool) {
+// The arguments of 'build' and 'run'.
+Build_Args :: struct {
+    path:         string,
+    opts:         llvm.Build_Options,
+    paths:        Search_Paths,
+    show_timings: bool,
+    program_args: []string, // run: the arguments after '--'
+    temp_dir:     string,   // run without -o: the directory of the executable, deleted after the run
+}
+
+parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok: bool) {
     mod_paths := make([dynamic]string)
     lib_paths := make([dynamic]string)
-    for i := 0; i < len(args); i += 1 {
+    loop: for i := 0; i < len(args); i += 1 {
         a := args[i]
         switch a {
+        case "--":
+            if command != "run" {
+                fmt.eprintfln("error: unknown %s flag '--'", command)
+                return {}, false
+            }
+            b.program_args = args[i + 1:]
+            break loop
         case "-o":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -o requires an output path")
-                return "", {}, {}, false, false
+                return {}, false
             }
             i += 1
-            opts.output_path = args[i]
+            b.opts.output_path = args[i]
         case "-clang":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -clang requires a path")
-                return "", {}, {}, false, false
+                return {}, false
             }
             i += 1
-            opts.clang_path = args[i]
+            b.opts.clang_path = args[i]
         case "-module-path":
             if !parse_search_path(args, &i, &mod_paths) {
-                return "", {}, {}, false, false
+                return {}, false
             }
         case "-library-path":
             if !parse_search_path(args, &i, &lib_paths) {
-                return "", {}, {}, false, false
+                return {}, false
             }
         case "-release", "-O2":
-            opts.release = true
+            b.opts.release = true
         case "-O0":
-            opts.release = false
+            b.opts.release = false
         case "-keep-ll":
-            opts.keep_ll = true
+            b.opts.keep_ll = true
         case "-timings":
-            show_timings = true
+            b.show_timings = true
         case:
             if strings.has_prefix(a, "-") {
-                fmt.eprintfln("error: unknown build flag '%s'", a)
-                return "", {}, {}, false, false
+                fmt.eprintfln("error: unknown %s flag '%s'", command, a)
+                return {}, false
             }
-            if path != "" {
+            if b.path != "" {
                 fmt.eprintln("error: expected only one input file")
-                return "", {}, {}, false, false
+                return {}, false
             }
-            path = a
+            b.path = a
         }
     }
-    if path == "" {
-        fmt.eprintln("error: build requires an input file")
-        return "", {}, {}, false, false
+    if b.path == "" {
+        fmt.eprintfln("error: %s requires an input file", command)
+        return {}, false
     }
-    if opts.output_path == "" {
-        base := os.base(path)
+    if b.opts.output_path == "" {
+        base := os.base(b.path)
         ext  := os.ext(base)
         stem := ext != "" ? base[:len(base) - len(ext)] : base
+        exe  := stem
         when ODIN_OS == .Windows {
-            opts.output_path = fmt.aprintf("%s.exe", stem)
-        } else {
-            opts.output_path = stem
+            exe = fmt.aprintf("%s.exe", stem)
+        }
+        b.opts.output_path = exe
+        if command == "run" {
+            // One directory per compiler process, so that two runs do not write the same files.
+            tmp, tmp_err := os.temp_directory(context.allocator)
+            if tmp_err != nil {
+                fmt.eprintfln("error: cannot find the temporary directory: %v", tmp_err)
+                return {}, false
+            }
+            b.temp_dir, _ = os.join_path({tmp, fmt.tprintf("seam-run-%d", os.get_pid())}, context.allocator)
+            b.opts.output_path, _ = os.join_path({b.temp_dir, exe}, context.allocator)
         }
     }
-    return path, opts, {mod_paths[:], lib_paths[:]}, show_timings, true
+    b.paths = {mod_paths[:], lib_paths[:]}
+    return b, true
 }
 
 // Parses, checks, lowers and builds an executable with one arena per phase.
