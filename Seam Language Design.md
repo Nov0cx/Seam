@@ -844,6 +844,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 - `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offset_of`. The directive comes after the type and before a default value: `mask: u32 #bits 8 = 0xFF;`.
 - The interpreter calls `#foreign` procs through `libffi`. It loads the symbol from a dynamic library: first the declared library (`path.dll` on Windows, `path.so` on Linux), then the system library (`X.dll`, `libX.so`), then the C runtime. A library that has only a static file is an error at the call. A Seam procedure value given to C in `#run` is an error.
 - C calls and `#c_call` procs follow the C calling convention and the struct passing rules of the target (Windows x64 or System V).
+- `seam build` writes an executable. `-build-mode dll` writes a shared library (`.dll` on Windows, `.so` on Linux, `.dylib` on macOS) and `-build-mode lib` writes a static library (`.lib` on Windows, `.a` elsewhere). A library needs no `main` and exports only the `#export` procs. A static library holds the program and the Seam runtime, but not the libraries of `#library` and `#system_library`: the C program links them.
 
 **Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `size_of` / `offset_of` asserts:
 
@@ -1027,6 +1028,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
 | `#foreign` and `#export` | `#foreign` implies `#c_call`; `#export` without `#c_call` is an error; at most one result, no polymorphic parameters |
+| Library output | `seam build -build-mode exe\|dll\|lib`, default `exe`; a library has no `main` and exports only `#export` procs; a static library includes the Seam runtime |
 | `#c_variadic` arguments | C default promotions; untyped integers become `s32` when they fit; `bool`, strings, slices, structs and `Any` are errors |
 | `#bits N` layout | Same as the C compiler of the target (MSVC on Windows, System V on Linux); only in `#c_layout` structs, only on integer fields |
 | Interpreter `#foreign` calls | `libffi`; symbols from dynamic libraries only (declared library, system library, C runtime); a Seam procedure value given to C in `#run` is an error |

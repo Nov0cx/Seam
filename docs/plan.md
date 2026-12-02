@@ -249,6 +249,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
   - [x] `#c_variadic` with C default promotions
   - [x] `#export "name"`
+  - [x] Library output: `seam build -build-mode dll|lib` writes a shared or static library with the `#export` procs
   - [x] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
   - [x] `#c_layout`, `#bits N` with the target C bitfield layout
 - [ ] Debug info: locals, parameters and types in LLVM debug metadata
