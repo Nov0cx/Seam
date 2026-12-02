@@ -185,6 +185,50 @@ execute_run :: proc(c: ^Checker, run: ^Run_Info) -> bool {
     return true
 }
 
+// '#assert cond;' or '#assert cond, "message";'. The condition runs as an implicit #run.
+@(private)
+check_static_assert :: proc(c: ^Checker, d: ^ast.Directive) {
+    message := ""
+    if len(d.args) > 1 {
+        error(c, d.args[1].span, "#assert takes a condition and at most one message")
+        return
+    }
+    if len(d.args) == 1 {
+        op := check_expr(c, d.args[0], nil)
+        if c.yielded || op.mode == .Invalid {
+            return
+        }
+        s, is_string := op.value.(string)
+        if op.mode != .Const || !is_string {
+            error(c, d.args[0].span, "the message of #assert must be a constant string")
+            return
+        }
+        message = s
+    }
+    rd := c.implicit_runs[d]
+    if rd == nil {
+        rd = ast.new_node(ast.Directive, d.span)
+        rd.name = "run"
+        rd.operand = d.operand
+        c.implicit_runs[d] = rd
+    }
+    op := check_run(c, rd)
+    if c.yielded || op.mode == .Invalid {
+        return
+    }
+    if op.mode != .Const || op.type != types.t_bool {
+        error(c, d.operand.span, "the condition of #assert must be a bool, found %s", type_name(op.type if op.mode != .No_Value else types.t_void))
+        return
+    }
+    if !op.value.(bool) {
+        if message != "" {
+            error(c, d.span, "#assert failed: %s", message)
+        } else {
+            error(c, d.span, "#assert failed")
+        }
+    }
+}
+
 @(private)
 run_operand :: proc(run: ^Run_Info) -> Operand {
     switch {

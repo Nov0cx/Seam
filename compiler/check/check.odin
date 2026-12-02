@@ -394,7 +394,7 @@ Checker :: struct {
     entity_waiters:      map[^Entity][dynamic]^Task,
     type_waiters:        map[^types.Type][dynamic]^Task,
     proc_waiters:        map[^Proc_Info][dynamic]^Task,
-    implicit_runs:       map[^ast.Node]^ast.Directive, // by initializer of a global variable
+    implicit_runs:       map[^ast.Node]^ast.Directive, // by initializer of a global variable, and by #assert
     name_waiters:        [dynamic]^Task,
     open_producers:      int,
     yielded:             bool,

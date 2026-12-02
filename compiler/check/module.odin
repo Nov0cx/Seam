@@ -333,6 +333,8 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 handle_load(c, s, mod, queue)
             case "add_context":
                 collect_add_context(c, s, mod, fscope)
+            case "assert":
+                enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod})
             case:
                 not_supported_at_file_scope(c, stmt)
             }

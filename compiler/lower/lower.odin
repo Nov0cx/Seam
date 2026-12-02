@@ -635,6 +635,10 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
             l.no_bounds_check = saved_nbc
             return
         }
+        if v.name == "assert" {
+            // The checker evaluated it.
+            return
+        }
         panic("lower: directive outside of the checked subset")
     case:
         panic("lower: statement outside of the checked subset")

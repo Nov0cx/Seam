@@ -74,6 +74,9 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
         case "scope_file", "scope_export", "load", "module_parameters", "add_context":
             error(c, n.span, "#%s is only allowed at file scope", v.name)
             return
+        case "assert":
+            check_static_assert(c, v)
+            return
         }
         not_supported(c, n, "#%s", v.name)
     case ^ast.Using:

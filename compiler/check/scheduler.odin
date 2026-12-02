@@ -639,6 +639,10 @@ run_run_stmt_task :: proc(c: ^Checker, pr: Pending_Run) {
     c.loop_depth = 0
     c.defer_depth = 0
     c.has_context = false
+    if pr.directive.name == "assert" {
+        check_static_assert(c, pr.directive)
+        return
+    }
     check_expr(c, pr.directive, nil)
 }
 
