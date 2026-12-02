@@ -236,6 +236,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Mutex, condition variable, semaphore, once
   - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
+  - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
 - [ ] Allocators
   - [ ] `Allocator`, `Allocator_Mode`, `Allocator_Proc` as in the design document; `CAPS`
   - [ ] `#run`: `context.allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
@@ -245,6 +246,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Per-thread temp storage, `temp`, `reset_temporary_storage`, `with_temp_mark`
   - [ ] Tracking allocator with `#caller_location`
   - [ ] `temp_c_string` (moved from C interop: needs temp storage)
+  - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
 - [x] C interop
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
   - [x] `#c_variadic` with C default promotions
@@ -307,7 +309,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Standard modules (zlib, after phase 3)
 
-Rule for the Seam modules in this repository: a procedure that allocates memory takes `allocator := context.allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
+Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
 - [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
