@@ -205,7 +205,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] String compare
   - [x] Named arguments and spread `f(..args)`
   - [x] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
-  - [ ] `size_of`, `align_of`, `offset_of`
+  - [x] `size_of`, `align_of`, `offset_of`
   - [ ] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
 - [ ] Procedures
   - [ ] Procedure values and procedure types as parameters

@@ -28,7 +28,7 @@ Options :: struct {
     // Return true after injecting new declarations (via inject_source) to resume checking.
     on_stall:         proc(session: ^Session, user_data: rawptr) -> bool,
     user_data:        rawptr,
-    timings:          ^Timings,      // optional per-phase timing collector
+    timings:          ^Timings, // optional per-phase timing collector
 }
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
@@ -73,6 +73,9 @@ Builtin :: enum u8 {
     Array_Free,
     Array_Reset,
     Array_Pop,
+    Size_Of,
+    Align_Of,
+    Offset_Of,
 }
 
 Entity :: struct {
@@ -248,9 +251,9 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     check_start: time.Tick
     load_before, lex_before, parse_before: time.Duration
     if opts.timings != nil {
-        check_start  = time.tick_now()
-        load_before  = opts.timings.load
-        lex_before   = opts.timings.lex
+        check_start = time.tick_now()
+        load_before = opts.timings.load
+        lex_before = opts.timings.lex
         parse_before = opts.timings.parse
     }
 
@@ -359,6 +362,9 @@ make_universe :: proc(table: ^types.Table) -> ^Scope {
     add_builtin_entity(s, {kind = .Builtin, name = "array_free", builtin = .Array_Free})
     add_builtin_entity(s, {kind = .Builtin, name = "array_reset", builtin = .Array_Reset})
     add_builtin_entity(s, {kind = .Builtin, name = "array_pop", builtin = .Array_Pop})
+    add_builtin_entity(s, {kind = .Builtin, name = "size_of", builtin = .Size_Of})
+    add_builtin_entity(s, {kind = .Builtin, name = "align_of", builtin = .Align_Of})
+    add_builtin_entity(s, {kind = .Builtin, name = "offset_of", builtin = .Offset_Of})
     return s
 }
 

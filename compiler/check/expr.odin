@@ -1074,6 +1074,12 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_array_free_or_reset(c, v, "array_reset")
         case .Array_Pop:
             return check_array_pop(c, v)
+        case .Size_Of:
+            return check_size_or_align_of(c, v, is_align = false)
+        case .Align_Of:
+            return check_size_or_align_of(c, v, is_align = true)
+        case .Offset_Of:
+            return check_offset_of(c, v)
         }
         return invalid()
     case .Type:
@@ -1510,6 +1516,76 @@ check_array_pop :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
     return {mode = .Value, type = arr_t.elem}
+}
+
+@(private)
+check_size_or_align_of :: proc(c: ^Checker, v: ^ast.Call, is_align: bool) -> Operand {
+    name := is_align ? "align_of" : "size_of"
+    if len(v.args) != 1 {
+        error(c, v.span, "'%s' expects 1 argument, found %d", name, len(v.args))
+        return invalid()
+    }
+    t := check_type(c, v.args[0])
+    if c.yielded || t.kind == .Invalid {
+        return invalid()
+    }
+    tu := types.underlying(t)
+    if !tu.complete {
+        if !c.final_pass {
+            yield_type_complete(c, tu)
+            return invalid()
+        }
+        error(c, v.args[0].span, "cannot take %s of incomplete type %s", name, type_name(t))
+        return invalid()
+    }
+    val := is_align ? i128(max(tu.align, 1)) : i128(tu.size)
+    return {mode = .Const, type = types.t_untyped_int, value = val}
+}
+
+@(private)
+check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 2 {
+        error(c, v.span, "'offset_of' expects 2 arguments, found %d", len(v.args))
+        return invalid()
+    }
+    t := check_type(c, v.args[0])
+    if c.yielded || t.kind == .Invalid {
+        return invalid()
+    }
+    tu := types.underlying(t)
+    if tu.kind != .Struct && tu.kind != .Union {
+        error(c, v.args[0].span, "'offset_of' expects a struct or union type, found %s", type_name(t))
+        return invalid()
+    }
+    if !tu.complete {
+        if !c.final_pass {
+            yield_type_complete(c, tu)
+            return invalid()
+        }
+        error(c, v.args[0].span, "cannot take offset_of on incomplete type %s", type_name(t))
+        return invalid()
+    }
+    field, is_ident := v.args[1].derived.(^ast.Ident)
+    if !is_ident {
+        error(c, v.args[1].span, "'offset_of' expects a field name")
+        return invalid()
+    }
+    path, _, found := lookup_struct_field(tu, field.name)
+    if !found {
+        error(c, field.span, "%s has no field '%s'", type_name(t), field.name)
+        return invalid()
+    }
+    total := 0
+    cur   := tu
+    for step in path {
+        if step.deref {
+            error(c, field.span, "cannot take offset_of field '%s' through a 'using' pointer", field.name)
+            return invalid()
+        }
+        total += cur.fields[step.index].offset
+        cur = types.underlying(cur.fields[step.index].type)
+    }
+    return {mode = .Const, type = types.t_untyped_int, value = i128(total)}
 }
 
 @(private)
