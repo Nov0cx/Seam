@@ -702,6 +702,40 @@ inspect :: (value: *$T)                    { #insert #run generate_inspector(T);
 | Globals | A global variable whose initializer is not constant runs that initializer as an implicit `#run`. The program starts with the result as the initial value |
 | Output | `print` in `#run` writes to the output of the compiler |
 
+**`#compile_time` procedures.** `#compile_time` goes after the return type: `f :: (x: int) -> int #compile_time { ... }`. Only `#run` code (including `#assert` conditions and global initializers that run as an implicit `#run`) and the bodies of other `#compile_time` procs can call or refer to such a proc. Any other use is a compile error at the use. The backend never gets a `#compile_time` proc, and a `#run` result that holds one as a procedure value is an error. `#compile_time` cannot go together with `#export`, `#foreign` or `#c_call`.
+
+**`#assert`.** `#assert cond;` or `#assert cond, "message";`, at file scope or in a procedure body. The condition must be a `bool`. It runs at compile time as an implicit `#run`, so it can call procedures, and it follows the `#run` scope rule. The message must be a constant string. A false condition is a compile error at the `#assert` that shows the message. An `#assert` has no runtime cost.
+
+**Reflection.** `type_info(T)` gives a `*Type_Info` for any type `T`. Cast it to the struct for its tag. The pointer for a type is the same everywhere: in `#run`, at runtime, in `Any.type` and in `#run` results. All `Type_Info` data is read-only.
+
+```
+Type_Info_Tag :: enum u32 { VOID; INTEGER; FLOAT; BOOL; STRING; POINTER; RELATIVE_POINTER;
+                            PROCEDURE; STRUCT; UNION; ARRAY; ENUM; DISTINCT; ANY; }
+
+Type_Info                  :: struct { type: Type_Info_Tag; runtime_size: s64; }
+Type_Info_Integer          :: struct { using info: Type_Info; signed: bool; }
+Type_Info_Pointer          :: struct { using info: Type_Info; pointer_to: *Type_Info; }
+Type_Info_Relative_Pointer :: struct { using info: Type_Info; pointer_to: *Type_Info; offset_type: *Type_Info_Integer; }
+Type_Info_Procedure        :: struct { using info: Type_Info; argument_types: [] *Type_Info; return_types: [] *Type_Info;
+                                       is_variadic: bool; is_c_call: bool; is_c_variadic: bool; }
+Type_Info_Struct           :: struct { using info: Type_Info; name: string; members: [] Type_Info_Struct_Member; notes: [] Note; }  // also UNION
+Type_Info_Struct_Member    :: struct { name: string; type: *Type_Info; offset: s64; bit_offset: s64; bit_size: s64;
+                                       is_using: bool; notes: [] Note; }
+Type_Info_Enum             :: struct { using info: Type_Info; name: string; internal_type: *Type_Info_Integer;
+                                       names: [] string; values: [] s64; is_flags: bool; notes: [] Note; member_notes: [] [] Note; }
+Type_Info_Array            :: struct { using info: Type_Info; element_type: *Type_Info; array_count: s64; is_dynamic: bool; }  // array_count -1: slice or [..]
+Type_Info_Distinct         :: struct { using info: Type_Info; name: string; base_type: *Type_Info; notes: [] Note; }
+```
+
+`FLOAT`, `BOOL`, `STRING`, `VOID` and `ANY` use `Type_Info` only. `bit_size` is 0 for a field that is not a bitfield.
+
+**Notes.** A note is `@name` or `@name(args)`. It goes after a declaration, a struct or union field, an enum member or a procedure type. Notes are not declared. Each argument is a constant expression, positional or `name = value`. An untyped constant gets its default type. `type_info` gives the notes of struct and union fields, enum members, and struct, union, enum and distinct declarations.
+
+```
+Note     :: struct { name: string; args: [] Note_Arg; }
+Note_Arg :: struct { name: string; value: Any; }   // name is empty for a positional argument
+```
+
 **Code as syntax trees.** `Code` values can be read, built and changed, not just pasted as strings.
 
 | Tool | Purpose |
@@ -1035,6 +1069,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#run` state | A new interpreter for each `#run`; globals start at their initializers; no order between independent `#run`s |
 | `#run` results | Scalars and strings become constants; other values become read-only global data; pointed-to memory is copied by type and relocated; stack pointers, foreign memory, `*void`, `Any` and `[..] T` are errors |
 | Global initializers | A global whose initializer is not constant runs it as an implicit `#run` |
+| `#compile_time` uses | Only in `#run` code and in other `#compile_time` procs; never sent to the backend |
+| `#assert` | `#assert cond[, "message"];` with a `bool` condition, evaluated as an implicit `#run`; file scope and procedure bodies |
+| `Type_Info` | Built in by the compiler; `type_info(T)` returns `*Type_Info`; one pointer per type everywhere, also in `#run` results |
+| Note representation | Notes are not declared; `Note { name; args: [] Note_Arg }`, `Note_Arg { name; value: Any }`; arguments are constant expressions |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `temp_c_string` | Comes with the Allocators step, because it needs temp storage |
 
