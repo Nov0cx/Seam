@@ -65,7 +65,9 @@ Poly_Proc_Template :: struct {
     module:      ^Module,
     poly_names:  []string, // introduced polymorphic names in declaration order
     instances:   [dynamic]Poly_Proc_Instance,
-    symbol_base: string, // base of the instance symbols when it differs from name (overloads and operators)
+    symbol_base: string,      // base of the instance symbols when it differs from name (overloads and operators)
+    canon_type:  ^types.Type, // the parameter types with placeholders for the polymorphic names (duplicate check)
+    canon_done:  bool,
 }
 
 @(private)

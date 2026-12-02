@@ -300,7 +300,8 @@ Checker :: struct {
     spec_converts:       [dynamic]^ast.Node,    // nodes written to out.converts during trials
     trial_call:          ^ast.Call,
     trial_cost:          int,
-    index_addr:          ^ast.Index, // the Index node that must give an address ('*a[i]', 'a[i] += v')
+    index_addr:          ^ast.Index,           // the Index node that must give an address ('*a[i]', 'a[i] += v')
+    poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
 }
 
 // Checks a program starting from its entry file, following #load and #import directives.
@@ -687,6 +688,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             if is_operator {
                 validate_operator(c, e, lit, nil)
             }
+            check_duplicate_overload(c, e)
             return
         }
         info := check_proc_lit(c, lit)
