@@ -202,7 +202,7 @@ collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
     }
     t := types.underlying(t_in)
     #partial switch t.kind {
-    case .Pointer, .Relative_Ptr, .Array, .Slice:
+    case .Pointer, .Relative_Ptr, .Array, .Slice, .Dynamic_Array:
         collect_type(e, t.elem)
     case .Proc:
         for pt in t.params {
@@ -329,6 +329,9 @@ declare void @__seam_trap_div_zero(ptr, i64, i64) noreturn
 declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) noreturn
 declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) noreturn
 declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) noreturn
+declare void @__seam_trap_slice_bounds(ptr, i64, i64, i64, i64, i64, i64) noreturn
+declare void @__seam_array_reserve(ptr, i64, i64)
+declare void @__seam_array_free(ptr)
 
 `)
 }
@@ -566,8 +569,23 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         emit_call(e, instr)
     case .Bounds_Check:
         emit_bounds_check(e, instr)
+    case .Slice_Bounds_Check:
+        emit_slice_bounds_check(e, instr)
     case .Shift_Check:
         emit_shift_check(e, instr)
+    case .Array_Reserve:
+        elem_size := types.underlying(instr.type).elem.size
+        strings.write_string(&e.b, "    call void @__seam_array_reserve(ptr ")
+        write_addr(e, instr.args[0])
+        strings.write_string(&e.b, ", i64 ")
+        write_value(e, instr.args[1], types.t_s64)
+        fmt.sbprintf(&e.b, ", i64 %d)", elem_size)
+        write_dbg_end(e)
+    case .Array_Free:
+        strings.write_string(&e.b, "    call void @__seam_array_free(ptr ")
+        write_addr(e, instr.args[0])
+        strings.write_byte(&e.b, ')')
+        write_dbg_end(e)
     case .Print:
         emit_print(e, instr)
     case .Br:
@@ -786,6 +804,72 @@ emit_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
     strings.write_string(&e.b, ", i64 ")
     write_value(e, instr.args[1], types.t_s64)
     strings.write_byte(&e.b, ')')
+    write_dbg_end(e)
+    strings.write_string(&e.b, "    unreachable")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+}
+
+// Emits a slice bounds check trap in debug builds. Omitted in release builds.
+@(private = "file")
+emit_slice_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
+    if e.opts.release {
+        return
+    }
+    inclusive := instr.index != 0
+    has_count := len(instr.args) == 3
+
+    t_lt0 := next_tmp(e)
+    t_gt  := next_tmp(e)
+    t_b1  := next_tmp(e)
+    t_bad := t_b1
+    lbl   := next_tmp(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = icmp slt i64 ", t_lt0)
+    write_value(e, instr.args[0], types.t_s64)
+    strings.write_string(&e.b, ", 0")
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = icmp sgt i64 ", t_gt)
+    write_value(e, instr.args[0], types.t_s64)
+    strings.write_string(&e.b, ", ")
+    write_value(e, instr.args[1], types.t_s64)
+    write_dbg_end(e)
+
+    fmt.sbprintf(&e.b, "    %%t%d = or i1 %%t%d, %%t%d", t_b1, t_lt0, t_gt)
+    write_dbg_end(e)
+
+    if has_count {
+        t_hi := next_tmp(e)
+        t_bad = next_tmp(e)
+        pred := inclusive ? "sge" : "sgt"
+        fmt.sbprintf(&e.b, "    %%t%d = icmp %s i64 ", t_hi, pred)
+        write_value(e, instr.args[1], types.t_s64)
+        strings.write_string(&e.b, ", ")
+        write_value(e, instr.args[2], types.t_s64)
+        write_dbg_end(e)
+
+        fmt.sbprintf(&e.b, "    %%t%d = or i1 %%t%d, %%t%d", t_bad, t_b1, t_hi)
+        write_dbg_end(e)
+    }
+
+    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
+    write_dbg_end(e)
+
+    file_ptr, line, col := trap_location(e, instr.span)
+    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
+    fmt.sbprintf(&e.b, "    call void @__seam_trap_slice_bounds(ptr %s, i64 %d, i64 %d, i64 ", file_ptr, line, col)
+    write_value(e, instr.args[0], types.t_s64)
+    strings.write_string(&e.b, ", i64 ")
+    write_value(e, instr.args[1], types.t_s64)
+    strings.write_string(&e.b, ", i64 ")
+    if has_count {
+        write_value(e, instr.args[2], types.t_s64)
+    } else {
+        strings.write_string(&e.b, "-1")
+    }
+    fmt.sbprintf(&e.b, ", i64 %d)", inclusive ? 1 : 0)
     write_dbg_end(e)
     strings.write_string(&e.b, "    unreachable")
     write_dbg_end(e)
@@ -1208,6 +1292,8 @@ write_type :: proc(e: ^Emitter, t_in: ^types.Type) {
         strings.write_string(&e.b, "ptr")
     case .String, .Slice:
         strings.write_string(&e.b, "{ ptr, i64 }")
+    case .Dynamic_Array:
+        strings.write_string(&e.b, "{ ptr, i64, i64 }")
     case .Array:
         fmt.sbprintf(&e.b, "[%d x ", t.len)
         write_type(e, t.elem)

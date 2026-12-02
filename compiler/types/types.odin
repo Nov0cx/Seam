@@ -17,6 +17,7 @@ Kind :: enum u8 {
     Relative_Ptr,
     Array,
     Slice,
+    Dynamic_Array,
     Struct,
     Union,
     Enum,
@@ -75,13 +76,14 @@ Rel_Ptr_Key :: struct {
 
 // Interned types and the primitives. One table per compilation.
 Table :: struct {
-    pointers:  map[^Type]^Type,
-    rel_ptrs:  map[Rel_Ptr_Key]^Type,
-    slices:    map[^Type]^Type,
-    arrays:    map[Array_Key]^Type,
-    procs:     [dynamic]^Type,
-    tuples:    [dynamic]^Type,
-    allocator: mem.Allocator,
+    pointers:   map[^Type]^Type,
+    rel_ptrs:   map[Rel_Ptr_Key]^Type,
+    slices:     map[^Type]^Type,
+    dyn_arrays: map[^Type]^Type,
+    arrays:     map[Array_Key]^Type,
+    procs:      [dynamic]^Type,
+    tuples:     [dynamic]^Type,
+    allocator:  mem.Allocator,
 }
 
 @(private)
@@ -171,6 +173,7 @@ init :: proc(t: ^Table, allocator := context.allocator) {
     t.pointers = make(map[^Type]^Type, allocator)
     t.rel_ptrs = make(map[Rel_Ptr_Key]^Type, allocator)
     t.slices = make(map[^Type]^Type, allocator)
+    t.dyn_arrays = make(map[^Type]^Type, allocator)
     t.arrays = make(map[Array_Key]^Type, allocator)
     t.procs = make([dynamic]^Type, allocator)
     t.tuples = make([dynamic]^Type, allocator)
@@ -210,6 +213,15 @@ slice_of :: proc(t: ^Table, elem: ^Type) -> ^Type {
     s := new_type(t, {kind = .Slice, elem = elem, size = 16, align = 8, complete = true})
     t.slices[elem] = s
     return s
+}
+
+dyn_array_of :: proc(t: ^Table, elem: ^Type) -> ^Type {
+    if d, ok := t.dyn_arrays[elem]; ok {
+        return d
+    }
+    d := new_type(t, {kind = .Dynamic_Array, elem = elem, size = 24, align = 8, complete = true})
+    t.dyn_arrays[elem] = d
+    return d
 }
 
 // The size of elem must be known.
@@ -443,6 +455,8 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
         return to.kind == .Relative_Ptr && to.elem == from.elem
     case .Relative_Ptr:
         return to.kind == .Pointer && (to.elem == from.elem || to.elem == t_void)
+    case .Dynamic_Array:
+        return to.kind == .Slice && to.elem == from.elem
     case .Untyped_Null:
         return to.kind == .Pointer || to.kind == .Relative_Ptr || to.kind == .Proc
     }
@@ -486,6 +500,9 @@ write :: proc(b: ^strings.Builder, t: ^Type) {
         write(b, t.elem)
     case .Slice:
         strings.write_string(b, "[] ")
+        write(b, t.elem)
+    case .Dynamic_Array:
+        strings.write_string(b, "[..] ")
         write(b, t.elem)
     case .Proc:
         strings.write_byte(b, '(')

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     uint64_t    value;
@@ -130,4 +131,52 @@ void __seam_trap_shift_u64(const char *file, int64_t line, int64_t col, uint64_t
             file ? file : "<unknown>", line, col, count, bits);
     fflush(stderr);
     exit(1);
+}
+
+void __seam_trap_slice_bounds(const char *file, int64_t line, int64_t col, int64_t lo, int64_t hi, int64_t count, int64_t inclusive) {
+    const char *op = inclusive ? "..=" : "..<";
+    if (count >= 0) {
+        fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: slice bounds %" PRId64 "%s%" PRId64 " out of range 0..<%" PRId64 "\n",
+                file ? file : "<unknown>", line, col, lo, op, hi, count);
+    } else {
+        fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: slice bounds %" PRId64 "%s%" PRId64 " are invalid\n",
+                file ? file : "<unknown>", line, col, lo, op, hi);
+    }
+    fflush(stderr);
+    exit(1);
+}
+
+typedef struct {
+    void   *data;
+    int64_t count;
+    int64_t allocated;
+} Seam_Dyn_Array;
+
+void __seam_array_reserve(Seam_Dyn_Array *arr, int64_t new_cap, int64_t elem_size) {
+    if (new_cap < 0) {
+        fprintf(stderr, "runtime error: negative array capacity %" PRId64 "\n", new_cap);
+        fflush(stderr);
+        exit(1);
+    }
+    if (new_cap <= arr->allocated) {
+        return;
+    }
+    if (elem_size > 0) {
+        size_t bytes = (size_t)new_cap * (size_t)elem_size;
+        void *p = realloc(arr->data, bytes);
+        if (!p) {
+            fprintf(stderr, "runtime error: out of memory\n");
+            fflush(stderr);
+            exit(1);
+        }
+        arr->data = p;
+    }
+    arr->allocated = new_cap;
+}
+
+void __seam_array_free(Seam_Dyn_Array *arr) {
+    free(arr->data);
+    arr->data = NULL;
+    arr->count = 0;
+    arr->allocated = 0;
 }

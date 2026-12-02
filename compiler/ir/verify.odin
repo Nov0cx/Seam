@@ -627,7 +627,7 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             } else if bu.results[instr.index] != instr.type {
                 verror(v, "proc %s, b%d[%d]: extract type %s does not match tuple element %s", p.name, bi, ii, type_str(instr.type), type_str(bu.results[instr.index]))
             }
-        case .String, .Slice:
+        case .String, .Slice, .Dynamic_Array:
             verify_field_type(pv, bi, ii, "extract", bu, instr.index, instr.type)
         case:
             verror(v, "proc %s, b%d[%d]: cannot extract from %s", p.name, bi, ii, type_str(base))
@@ -684,6 +684,47 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         }
         if !check_value(pv, instr.args[0], types.t_s64) || !check_value(pv, instr.args[1], types.t_s64) {
             verror(v, "proc %s, b%d[%d]: bounds_check operands must be 64-bit integers", p.name, bi, ii)
+        }
+
+    case .Slice_Bounds_Check:
+        if (len(instr.args) != 2 && len(instr.args) != 3) || !expect_type(pv, bi, ii, instr) {
+            if len(instr.args) != 2 && len(instr.args) != 3 {
+                verror(v, "proc %s, b%d[%d]: slice_bounds_check expects 2 or 3 operands, got %d", p.name, bi, ii, len(instr.args))
+            }
+            return
+        }
+        if instr.type != types.t_s64 {
+            verror(v, "proc %s, b%d[%d]: slice_bounds_check type must be s64", p.name, bi, ii)
+        }
+        for arg in instr.args {
+            if !check_value(pv, arg, types.t_s64) {
+                verror(v, "proc %s, b%d[%d]: slice_bounds_check operands must be 64-bit integers", p.name, bi, ii)
+            }
+        }
+
+    case .Array_Reserve:
+        if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        pointee, is_addr := address_pointee(pv, instr.args[0])
+        if !is_addr || types.underlying(pointee).kind != .Dynamic_Array {
+            verror(v, "proc %s, b%d[%d]: array_reserve target is not a dynamic array address", p.name, bi, ii)
+        } else if types.underlying(pointee) != types.underlying(instr.type) {
+            verror(v, "proc %s, b%d[%d]: array_reserve type %s does not match target %s", p.name, bi, ii, type_str(instr.type), type_str(pointee))
+        }
+        if !check_value(pv, instr.args[1], types.t_s64) {
+            verror(v, "proc %s, b%d[%d]: array_reserve capacity must be s64", p.name, bi, ii)
+        }
+
+    case .Array_Free:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        pointee, is_addr := address_pointee(pv, instr.args[0])
+        if !is_addr || types.underlying(pointee).kind != .Dynamic_Array {
+            verror(v, "proc %s, b%d[%d]: array_free target is not a dynamic array address", p.name, bi, ii)
+        } else if types.underlying(pointee) != types.underlying(instr.type) {
+            verror(v, "proc %s, b%d[%d]: array_free type %s does not match target %s", p.name, bi, ii, type_str(instr.type), type_str(pointee))
         }
 
     case .Shift_Check:
@@ -890,6 +931,19 @@ verify_field_type :: proc(pv: ^Proc_Verifier, bi, ii: int, op_name: string, base
             }
         case:
             verror(v, "proc %s, b%d[%d]: %s slice index %d out of range", p.name, bi, ii, op_name, index)
+        }
+    case .Dynamic_Array:
+        switch index {
+        case 0:
+            if field_type.kind != .Pointer || field_type.elem != bu.elem {
+                verror(v, "proc %s, b%d[%d]: %s dynamic array.data does not match element pointer", p.name, bi, ii, op_name)
+            }
+        case 1, 2:
+            if field_type != types.t_s64 {
+                verror(v, "proc %s, b%d[%d]: %s dynamic array field %d must have type s64", p.name, bi, ii, op_name, index)
+            }
+        case:
+            verror(v, "proc %s, b%d[%d]: %s dynamic array index %d out of range", p.name, bi, ii, op_name, index)
         }
     case:
         verror(v, "proc %s, b%d[%d]: %s base %s has no fields", p.name, bi, ii, op_name, type_str(base))

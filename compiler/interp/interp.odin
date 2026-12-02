@@ -28,6 +28,17 @@ Raw_Slice :: struct {
 #assert(offset_of(Raw_Slice, count) == 8)
 
 @(private = "file")
+Raw_Dyn_Array :: struct {
+    data:      uintptr,
+    count:     i64,
+    allocated: i64,
+}
+#assert(size_of(Raw_Dyn_Array) == 24)
+#assert(offset_of(Raw_Dyn_Array, data) == 0)
+#assert(offset_of(Raw_Dyn_Array, count) == 8)
+#assert(offset_of(Raw_Dyn_Array, allocated) == 16)
+
+@(private = "file")
 Reg_Value :: struct {
     bits:  u64,
     bytes: []byte,
@@ -458,6 +469,57 @@ exec_loop :: proc(interp: ^Interp) -> bool {
                 return runtime_error(interp, instr.span, "index %d out of bounds 0..<%d", idx, count)
             }
 
+        case .Slice_Bounds_Check:
+            lo        := to_signed(eval_scalar(interp, frame, instr.args[0], types.t_s64), 8)
+            hi        := to_signed(eval_scalar(interp, frame, instr.args[1], types.t_s64), 8)
+            inclusive := instr.index != 0
+            if len(instr.args) == 3 {
+                count := to_signed(eval_scalar(interp, frame, instr.args[2], types.t_s64), 8)
+                bad   := lo < 0 || lo > hi || (inclusive ? hi >= count : hi > count)
+                if bad {
+                    return runtime_error(interp, instr.span, "slice bounds %d%s%d out of range 0..<%d", lo, inclusive ? "..=" : "..<", hi, count)
+                }
+            } else if lo < 0 || lo > hi {
+                return runtime_error(interp, instr.span, "slice bounds %d%s%d are invalid", lo, inclusive ? "..=" : "..<", hi)
+            }
+
+        case .Array_Reserve:
+            addr := eval_addr(interp, frame, instr.args[0])
+            if addr == 0 {
+                return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            new_cap := to_signed(eval_scalar(interp, frame, instr.args[1], types.t_s64), 8)
+            if new_cap < 0 {
+                return runtime_error(interp, instr.span, "negative array capacity %d", new_cap)
+            }
+            arr: Raw_Dyn_Array
+            mem.copy(&arr, rawptr(addr), size_of(Raw_Dyn_Array))
+            if new_cap > arr.allocated {
+                elem_t    := types.underlying(instr.type).elem
+                elem_size := max(elem_t.size, 0)
+                elem_aln  := max(elem_t.align, 1)
+                if elem_size > 0 {
+                    alloc    := vmem.arena_allocator(&interp.data_arena)
+                    buf, err := mem.alloc_bytes(int(new_cap) * elem_size, elem_aln, alloc)
+                    if err != nil {
+                        return runtime_error(interp, instr.span, "out of memory")
+                    }
+                    if arr.count > 0 && arr.data != 0 {
+                        mem.copy(raw_data(buf), rawptr(arr.data), int(arr.count) * elem_size)
+                    }
+                    arr.data = uintptr(raw_data(buf))
+                }
+                arr.allocated = new_cap
+                mem.copy(rawptr(addr), &arr, size_of(Raw_Dyn_Array))
+            }
+
+        case .Array_Free:
+            addr := eval_addr(interp, frame, instr.args[0])
+            if addr == 0 {
+                return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            mem.zero(rawptr(addr), size_of(Raw_Dyn_Array))
+
         case .Shift_Check:
             base := int_base(instr.type)
             raw  := eval_scalar(interp, frame, instr.args[0], instr.type)
@@ -765,8 +827,8 @@ exec_extract :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) {
                 dst.bits = elem.bits
             }
         } else {
-            // String or Slice: {data, count} at offsets 0 and 8.
-            offset := instr.index == 0 ? 0 : 8
+            // String, Slice or Dynamic_Array: {data, count, [allocated]} at offsets 0, 8, 16.
+            offset := instr.index * 8
             v: u64 = 0
             mem.copy(&v, raw_data(frame.regs[x].bytes[offset:]), 8)
             dst.bits = v
@@ -1048,8 +1110,8 @@ field_offset :: proc(base: ^types.Type, index: int) -> int {
     if bu.kind == .Struct || bu.kind == .Union {
         return bu.fields[index].offset
     }
-    // String and Slice: data at 0, count at 8.
-    return index == 0 ? 0 : 8
+    // String, Slice and Dynamic_Array: data at 0, count at 8, allocated at 16.
+    return index * 8
 }
 
 @(private = "file")
@@ -1077,7 +1139,7 @@ int_base :: proc(t: ^types.Type) -> ^types.Type {
 @(private = "file")
 is_aggregate :: proc(t: ^types.Type) -> bool {
     #partial switch types.underlying(t).kind {
-    case .Struct, .Union, .Array, .String, .Slice:
+    case .Struct, .Union, .Array, .String, .Slice, .Dynamic_Array:
         return true
     }
     return false

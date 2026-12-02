@@ -57,6 +57,11 @@ Builtin :: enum u8 {
     None,
     Print,
     Move,
+    Array_Add,
+    Array_Reserve,
+    Array_Free,
+    Array_Reset,
+    Array_Pop,
 }
 
 Entity :: struct {
@@ -288,6 +293,11 @@ make_universe :: proc() -> ^Scope {
     // @Incomplete: print takes a constant format until variadic ..Any exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
     add_builtin_entity(s, {kind = .Builtin, name = "move", builtin = .Move})
+    add_builtin_entity(s, {kind = .Builtin, name = "array_add", builtin = .Array_Add})
+    add_builtin_entity(s, {kind = .Builtin, name = "array_reserve", builtin = .Array_Reserve})
+    add_builtin_entity(s, {kind = .Builtin, name = "array_free", builtin = .Array_Free})
+    add_builtin_entity(s, {kind = .Builtin, name = "array_reset", builtin = .Array_Reset})
+    add_builtin_entity(s, {kind = .Builtin, name = "array_pop", builtin = .Array_Pop})
     return s
 }
 

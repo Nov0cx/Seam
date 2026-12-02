@@ -264,8 +264,8 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return emit(l, {op = .Load, type = t}, var_addr(l, e))
         }
         base := types.underlying(type_of(l, v.expr))
-        if base.kind == .String || base.kind == .Slice {
-            // s.data, s.count
+        if base.kind == .String || base.kind == .Slice || base.kind == .Dynamic_Array {
+            // s.data, s.count, a.allocated
             x := lower_expr(l, v.expr)
             return emit(l, {op = .Extract, type = t, index = string_field(v)}, x)
         }
@@ -277,10 +277,71 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return addr_of_operand(l, v.expr) // a.data
         }
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
-    case ^ast.Index, ^ast.Deref:
+    case ^ast.Index:
+        if b, is_bin := v.index.derived.(^ast.Binary); is_bin && (b.op == .Dot_Dot_Lt || b.op == .Dot_Dot_Eq) {
+            return lower_slice(l, v, b, t)
+        }
+        return emit(l, {op = .Load, type = t}, lower_addr(l, n))
+    case ^ast.Deref:
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
     }
     panic("lower: expression outside of the checked subset")
+}
+
+@(private)
+lower_slice :: proc(l: ^Lowerer, v: ^ast.Index, b: ^ast.Binary, t: ^types.Type) -> ir.Value {
+    base      := types.underlying(type_of(l, v.expr))
+    inclusive := b.op == .Dot_Dot_Eq
+    data: ir.Value
+    count: ir.Value
+    has_count := true
+    elem: ^types.Type
+
+    #partial switch base.kind {
+    case .Array:
+        elem = base.elem
+        data = addr_of_operand(l, v.expr)
+        count = ir.Const_Int{i128(base.len)}
+    case .Slice, .Dynamic_Array:
+        elem = base.elem
+        x := lower_expr(l, v.expr)
+        data = emit(l, {op = .Extract, type = types.pointer_to(&l.checked.table, elem), index = 0}, x)
+        count = emit(l, {op = .Extract, type = types.t_s64, index = 1}, x)
+    case .String:
+        elem = types.t_u8
+        x := lower_expr(l, v.expr)
+        data = emit(l, {op = .Extract, type = types.pointer_to(&l.checked.table, elem), index = 0}, x)
+        count = emit(l, {op = .Extract, type = types.t_s64, index = 1}, x)
+    case .Pointer:
+        elem = base.elem
+        data = lower_expr(l, v.expr)
+        has_count = false
+    }
+
+    lo := to_s64(l, lower_expr(l, b.left), final_type(l, b.left))
+    hi := to_s64(l, lower_expr(l, b.right), final_type(l, b.right))
+
+    if !l.no_bounds_check {
+        idx_flag := inclusive ? 1 : 0
+        if has_count {
+            emit(l, {op = .Slice_Bounds_Check, type = types.t_s64, index = idx_flag}, lo, hi, count)
+        } else {
+            emit(l, {op = .Slice_Bounds_Check, type = types.t_s64, index = idx_flag}, lo, hi)
+        }
+    }
+
+    new_data  := emit(l, {op = .Index_Addr, type = elem}, data, lo)
+    new_count := emit(l, {op = .Sub, type = types.t_s64}, hi, lo)
+    if inclusive {
+        new_count = emit(l, {op = .Add, type = types.t_s64}, new_count, ir.Const_Int{1})
+    }
+
+    s      := temp_slot(l, t)
+    d_addr := emit(l, {op = .Field_Addr, type = types.pointer_to(&l.checked.table, elem), index = 0}, s)
+    c_addr := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, s)
+    emit(l, {op = .Store, type = types.pointer_to(&l.checked.table, elem)}, d_addr, new_data)
+    emit(l, {op = .Store, type = types.t_s64}, c_addr, new_count)
+    return emit(l, {op = .Load, type = t}, s)
 }
 
 @(private)
@@ -292,7 +353,7 @@ lower_truthy :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
         return emit(l, {op = .Cmp, cmp = .Ne, type = t}, v, ir.Const_Int{0})
     case .Float:
         return emit(l, {op = .Cmp, cmp = .Ne, type = t}, v, ir.Const_Float{0})
-    case .String, .Slice:
+    case .String, .Slice, .Dynamic_Array:
         cnt := emit(l, {op = .Extract, type = types.t_s64, index = 1}, v)
         return emit(l, {op = .Cmp, cmp = .Ne, type = types.t_s64}, cnt, ir.Const_Int{0})
     }
@@ -419,7 +480,7 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return var_addr(l, e)
         }
         base := types.underlying(type_of(l, v.expr))
-        if base.kind == .String || base.kind == .Slice {
+        if base.kind == .String || base.kind == .Slice || base.kind == .Dynamic_Array {
             return emit(l, {op = .Field_Addr, type = type_of(l, n), index = string_field(v)}, addr_of_operand(l, v.expr))
         }
         addr: ir.Value
@@ -444,8 +505,8 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
                 need_check = false
             }
         } else {
-            // A slice or a string: index from its data pointer.
-            elem := base.kind == .Slice ? base.elem : types.t_u8
+            // A slice, dynamic array or string: index from its data pointer.
+            elem := (base.kind == .Slice || base.kind == .Dynamic_Array) ? base.elem : types.t_u8
             x    := lower_expr(l, v.expr)
             data = emit(l, {op = .Extract, type = types.pointer_to(&l.checked.table, elem), index = 0}, x)
             if need_check {
@@ -502,10 +563,18 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
     return false
 }
 
-// The field index of .data and .count in a string or slice.
+// The field index of .data, .count and .allocated in a string, slice or dynamic array.
 @(private)
 string_field :: proc(v: ^ast.Selector) -> int {
-    return v.field.derived.(^ast.Ident).name == "data" ? 0 : 1
+    switch v.field.derived.(^ast.Ident).name {
+    case "data":
+        return 0
+    case "count":
+        return 1
+    case "allocated":
+        return 2
+    }
+    return 1
 }
 
 @(private)
@@ -701,6 +770,17 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     tu := types.underlying(to)
     if fu == tu {
         return v
+    }
+    if fu.kind == .Dynamic_Array && tu.kind == .Slice {
+        ptr_t := types.pointer_to(&l.checked.table, tu.elem)
+        data  := emit(l, {op = .Extract, type = ptr_t, index = 0}, v)
+        count := emit(l, {op = .Extract, type = types.t_s64, index = 1}, v)
+        s     := temp_slot(l, to)
+        da    := emit(l, {op = .Field_Addr, type = ptr_t, index = 0}, s)
+        ca    := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, s)
+        emit(l, {op = .Store, type = ptr_t}, da, data)
+        emit(l, {op = .Store, type = types.t_s64}, ca, count)
+        return emit(l, {op = .Load, type = to}, s)
     }
     f := fu.kind == .Enum ? fu.elem : fu.kind == .Relative_Ptr ? fu.offset_type : fu
     t := tu.kind == .Enum ? tu.elem : tu.kind == .Relative_Ptr ? tu.offset_type : tu
@@ -985,6 +1065,26 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
                 val  := emit(l, {op = .Load, type = t}, addr)
                 emit(l, {op = .Store, type = t}, addr, ir.Zero{})
                 return val
+            case .Array_Add:
+                return lower_array_add(l, v)
+            case .Array_Reserve:
+                arr_ptr := lower_expr(l, v.args[0])
+                arr_t   := types.underlying(final_type(l, v.args[0])).elem
+                cap_val := to_s64(l, lower_expr(l, v.args[1]), final_type(l, v.args[1]))
+                emit(l, {op = .Array_Reserve, type = arr_t}, arr_ptr, cap_val)
+                return nil
+            case .Array_Free:
+                arr_ptr := lower_expr(l, v.args[0])
+                arr_t   := types.underlying(final_type(l, v.args[0])).elem
+                emit(l, {op = .Array_Free, type = arr_t}, arr_ptr)
+                return nil
+            case .Array_Reset:
+                arr_ptr  := lower_expr(l, v.args[0])
+                cnt_addr := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, arr_ptr)
+                emit(l, {op = .Store, type = types.t_s64}, cnt_addr, ir.Const_Int{0})
+                return nil
+            case .Array_Pop:
+                return lower_array_pop(l, v, t)
             }
             return nil
         case .Proc:
@@ -1007,6 +1107,85 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
         args[i + 1] = const_value(l, l.checked.values[fields[i].default_value], pt.params[i])
     }
     return emit(l, {op = .Call, type = t}, ..args)
+}
+
+@(private)
+lower_array_add :: proc(l: ^Lowerer, v: ^ast.Call) -> ir.Value {
+    arr_ptr := lower_expr(l, v.args[0])
+    arr_t   := types.underlying(final_type(l, v.args[0])).elem
+    elem_t  := types.underlying(arr_t).elem
+    ptr_t   := types.pointer_to(&l.checked.table, elem_t)
+
+    // Evaluate element value before growing (if 2-arg form).
+    has_val := len(v.args) == 2
+    val: ir.Value
+    if has_val && types.underlying(elem_t).kind != .Relative_Ptr {
+        val = lower_expr(l, v.args[1])
+    } else if has_val {
+        val = lower_ptr_for_rel(l, v.args[1], elem_t)
+    }
+
+    cnt_addr   := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, arr_ptr)
+    alloc_addr := emit(l, {op = .Field_Addr, type = types.t_s64, index = 2}, arr_ptr)
+    cnt        := emit(l, {op = .Load, type = types.t_s64}, cnt_addr)
+    alloc      := emit(l, {op = .Load, type = types.t_s64}, alloc_addr)
+    need_grow  := emit(l, {op = .Cmp, cmp = .Ge_S, type = types.t_s64}, cnt, alloc)
+
+    grow_b, ready_b := ir.add_block(l.p), ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = grow_b, else_block = ready_b}, need_grow)
+    l.block = grow_b
+    is_zero  := emit(l, {op = .Cmp, cmp = .Eq, type = types.t_s64}, alloc, ir.Const_Int{0})
+    cap_slot := temp_slot(l, types.t_s64)
+    init_b, dbl_b, do_res_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = init_b, else_block = dbl_b}, is_zero)
+    l.block = init_b
+    emit(l, {op = .Store, type = types.t_s64}, cap_slot, ir.Const_Int{8})
+    emit(l, {op = .Br, then_block = do_res_b})
+    l.block = dbl_b
+    doubled := emit(l, {op = .Mul, type = types.t_s64}, alloc, ir.Const_Int{2})
+    emit(l, {op = .Store, type = types.t_s64}, cap_slot, doubled)
+    emit(l, {op = .Br, then_block = do_res_b})
+    l.block = do_res_b
+    new_cap := emit(l, {op = .Load, type = types.t_s64}, cap_slot)
+    emit(l, {op = .Array_Reserve, type = arr_t}, arr_ptr, new_cap)
+    emit(l, {op = .Br, then_block = ready_b})
+
+    l.block = ready_b
+    data_addr := emit(l, {op = .Field_Addr, type = ptr_t, index = 0}, arr_ptr)
+    data      := emit(l, {op = .Load, type = ptr_t}, data_addr)
+    elem_addr := emit(l, {op = .Index_Addr, type = elem_t}, data, cnt)
+    if has_val {
+        if types.underlying(elem_t).kind == .Relative_Ptr {
+            store_rel_ptr(l, elem_addr, val, elem_t)
+        } else {
+            emit(l, {op = .Store, type = elem_t}, elem_addr, val)
+        }
+    } else {
+        emit(l, {op = .Store, type = elem_t}, elem_addr, ir.Zero{})
+        if types.has_default_init(elem_t) {
+            emit_default_fields(l, elem_addr, elem_t)
+        }
+    }
+    next_cnt := emit(l, {op = .Add, type = types.t_s64}, cnt, ir.Const_Int{1})
+    emit(l, {op = .Store, type = types.t_s64}, cnt_addr, next_cnt)
+    return has_val ? nil : elem_addr
+}
+
+@(private)
+lower_array_pop :: proc(l: ^Lowerer, v: ^ast.Call, elem_t: ^types.Type) -> ir.Value {
+    arr_ptr  := lower_expr(l, v.args[0])
+    ptr_t    := types.pointer_to(&l.checked.table, elem_t)
+    cnt_addr := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, arr_ptr)
+    cnt      := emit(l, {op = .Load, type = types.t_s64}, cnt_addr)
+    new_cnt  := emit(l, {op = .Sub, type = types.t_s64}, cnt, ir.Const_Int{1})
+    if !l.no_bounds_check {
+        emit(l, {op = .Bounds_Check, type = types.t_s64}, new_cnt, cnt)
+    }
+    emit(l, {op = .Store, type = types.t_s64}, cnt_addr, new_cnt)
+    data_addr := emit(l, {op = .Field_Addr, type = ptr_t, index = 0}, arr_ptr)
+    data      := emit(l, {op = .Load, type = ptr_t}, data_addr)
+    elem_addr := emit(l, {op = .Index_Addr, type = elem_t}, data, new_cnt)
+    return emit(l, {op = .Load, type = elem_t}, elem_addr)
 }
 
 // print(format, values): the values are computed first; then each text part

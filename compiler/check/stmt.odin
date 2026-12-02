@@ -543,7 +543,7 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
             if types.is_untyped(t) {
                 convert(c, &x, types.t_bool, f.iter)
             }
-        case valid && (tu.kind == .Array || tu.kind == .Slice):
+        case valid && (tu.kind == .Array || tu.kind == .Slice || tu.kind == .Dynamic_Array):
             info.kind = tu.kind == .Array ? .Array : .Slice
             elem := tu.elem
             if f.by_pointer {

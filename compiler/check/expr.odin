@@ -1036,6 +1036,16 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_print(c, v)
         case .Move:
             return check_move(c, v)
+        case .Array_Add:
+            return check_array_add(c, v)
+        case .Array_Reserve:
+            return check_array_reserve(c, v)
+        case .Array_Free:
+            return check_array_free_or_reset(c, v, "array_free")
+        case .Array_Reset:
+            return check_array_free_or_reset(c, v, "array_reset")
+        case .Array_Pop:
+            return check_array_pop(c, v)
         }
         return invalid()
     case .Type:
@@ -1184,10 +1194,97 @@ check_move :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
 }
 
 @(private)
+check_dyn_array_ptr_arg :: proc(c: ^Checker, arg: ^ast.Node, name: string) -> (^types.Type, bool) {
+    x := check_expr(c, arg, nil)
+    if !use_as_value(c, &x, arg) || is_bad(x) {
+        return nil, false
+    }
+    xu := types.underlying(x.type)
+    if xu.kind != .Pointer || types.underlying(xu.elem).kind != .Dynamic_Array {
+        error(c, arg.span, "'%s' expects a pointer to a dynamic array (*[..] T), found %s", name, type_name(x.type))
+        return nil, false
+    }
+    return types.underlying(xu.elem), true
+}
+
+@(private)
+check_array_add :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 1 && len(v.args) != 2 {
+        error(c, v.span, "'array_add' expects 1 or 2 arguments, found %d", len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    arr_t, ok := check_dyn_array_ptr_arg(c, v.args[0], "array_add")
+    if !ok {
+        if len(v.args) == 2 {
+            check_expr(c, v.args[1], nil)
+        }
+        return invalid()
+    }
+    if len(v.args) == 1 {
+        return {mode = .Value, type = types.pointer_to(&c.out.table, arr_t.elem)}
+    }
+    elem := check_expr(c, v.args[1], arr_t.elem)
+    convert(c, &elem, arr_t.elem, v.args[1])
+    return {mode = .No_Value}
+}
+
+@(private)
+check_array_reserve :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 2 {
+        error(c, v.span, "'array_reserve' expects 2 arguments, found %d", len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    _, ok  := check_dyn_array_ptr_arg(c, v.args[0], "array_reserve")
+    cap_op := check_expr(c, v.args[1], types.t_s64)
+    if use_as_value(c, &cap_op, v.args[1]) && !is_bad(cap_op) {
+        if !types.is_integer(cap_op.type) {
+            error(c, v.args[1].span, "capacity must be an integer, found %s", type_name(cap_op.type))
+        } else if types.is_untyped(cap_op.type) {
+            convert(c, &cap_op, types.t_s64, v.args[1])
+        }
+    }
+    return ok ? Operand{mode = .No_Value} : invalid()
+}
+
+@(private)
+check_array_free_or_reset :: proc(c: ^Checker, v: ^ast.Call, name: string) -> Operand {
+    if len(v.args) != 1 {
+        error(c, v.span, "'%s' expects 1 argument, found %d", name, len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    _, ok := check_dyn_array_ptr_arg(c, v.args[0], name)
+    return ok ? Operand{mode = .No_Value} : invalid()
+}
+
+@(private)
+check_array_pop :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 1 {
+        error(c, v.span, "'array_pop' expects 1 argument, found %d", len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    arr_t, ok := check_dyn_array_ptr_arg(c, v.args[0], "array_pop")
+    if !ok {
+        return invalid()
+    }
+    return {mode = .Value, type = arr_t.elem}
+}
+
+@(private)
 check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
     if b, is_binary := v.index.derived.(^ast.Binary); is_binary && (b.op == .Dot_Dot_Lt || b.op == .Dot_Dot_Eq) {
-        not_supported(c, v.index, "slicing")
-        return invalid()
+        return check_slice_expr(c, v, b)
     }
     x := check_expr(c, v.expr, nil)
     i := check_expr(c, v.index, nil)
@@ -1214,7 +1311,7 @@ check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
             }
         }
         return {mode = x.mode == .Var ? .Var : .Value, type = tu.elem}
-    case .Slice:
+    case .Slice, .Dynamic_Array:
         return {mode = .Var, type = tu.elem}
     case .String, .Untyped_String:
         if x.mode == .Const && types.is_untyped(t) {
@@ -1223,6 +1320,61 @@ check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
         return {mode = .Value, type = types.t_u8}
     }
     error(c, v.expr.span, "cannot index a value of type %s", type_name(t))
+    return invalid()
+}
+
+@(private)
+check_slice_expr :: proc(c: ^Checker, v: ^ast.Index, b: ^ast.Binary) -> Operand {
+    x  := check_expr(c, v.expr, nil)
+    lo := check_expr(c, b.left, types.t_s64)
+    hi := check_expr(c, b.right, types.t_s64)
+    if !use_as_value(c, &x, v.expr) | !use_as_value(c, &lo, b.left) | !use_as_value(c, &hi, b.right) || is_bad(x) || is_bad(lo) || is_bad(hi) {
+        return invalid()
+    }
+    if !types.is_integer(lo.type) {
+        error(c, b.left.span, "the slice start must be an integer, found %s", type_name(lo.type))
+        return invalid()
+    }
+    if !types.is_integer(hi.type) {
+        error(c, b.right.span, "the slice end must be an integer, found %s", type_name(hi.type))
+        return invalid()
+    }
+    if types.is_untyped(lo.type) && !convert(c, &lo, types.t_s64, b.left) {
+        return invalid()
+    }
+    if types.is_untyped(hi.type) && !convert(c, &hi, types.t_s64, b.right) {
+        return invalid()
+    }
+    inclusive := b.op == .Dot_Dot_Eq
+
+    t  := x.type
+    tu := types.underlying(t)
+    #partial switch tu.kind {
+    case .Array:
+        if lo.mode == .Const && hi.mode == .Const {
+            lv, hv := lo.value.(i128), hi.value.(i128)
+            bad := lv < 0 || lv > hv || (inclusive ? hv >= i128(tu.len) : hv > i128(tu.len))
+            if bad {
+                error(c, b.span, "the slice range %v%s%v is out of range 0..<%d", lv, inclusive ? "..=" : "..<", hv, tu.len)
+                return invalid()
+            }
+        }
+        return {mode = .Value, type = types.slice_of(&c.out.table, tu.elem)}
+    case .Slice, .Dynamic_Array:
+        return {mode = .Value, type = types.slice_of(&c.out.table, tu.elem)}
+    case .String, .Untyped_String:
+        if x.mode == .Const && types.is_untyped(t) {
+            finalize(c, &x, v.expr)
+        }
+        return {mode = .Value, type = types.t_string}
+    case .Pointer:
+        if tu.elem == types.t_void {
+            error(c, v.expr.span, "cannot slice *void")
+            return invalid()
+        }
+        return {mode = .Value, type = types.slice_of(&c.out.table, tu.elem)}
+    }
+    error(c, v.expr.span, "cannot slice a value of type %s", type_name(t))
     return invalid()
 }
 
@@ -1298,7 +1450,7 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             }
             return {mode = mode, type = ft}
         }
-    case .String, .Untyped_String, .Slice:
+    case .String, .Untyped_String, .Slice, .Dynamic_Array:
         if x.mode == .Const && t.kind == .Untyped_String && field.name == "count" {
             return {mode = .Const, type = types.t_untyped_int, value = i128(len(x.value.(string)))}
         }
@@ -1310,8 +1462,12 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
         case "count":
             return {mode = mode, type = types.t_s64}
         case "data":
-            elem := tu.kind == .Slice ? tu.elem : types.t_u8
+            elem := (tu.kind == .Slice || tu.kind == .Dynamic_Array) ? tu.elem : types.t_u8
             return {mode = mode, type = types.pointer_to(&c.out.table, elem)}
+        case "allocated":
+            if tu.kind == .Dynamic_Array {
+                return {mode = mode, type = types.t_s64}
+            }
         }
     case .Array:
         switch field.name {
@@ -1620,7 +1776,7 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
 @(private)
 is_truthy_type :: proc(t: ^types.Type) -> bool {
     #partial switch types.underlying(t).kind {
-    case .Bool, .Int, .Float, .Pointer, .Relative_Ptr, .Proc, .Enum, .String, .Slice, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
+    case .Bool, .Int, .Float, .Pointer, .Relative_Ptr, .Proc, .Enum, .String, .Slice, .Dynamic_Array, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
         return true
     }
     return false
@@ -1750,13 +1906,12 @@ check_switch_ifx :: proc(c: ^Checker, v: ^ast.Ifx, sw: ^ast.Switch, expected: ^t
 
 @(private)
 check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
-    if v.is_dynamic {
-        not_supported(c, v, "a dynamic array")
-        return invalid()
-    }
     elem := check_type(c, v.elem)
     if elem.kind == .Invalid {
         return invalid()
+    }
+    if v.is_dynamic {
+        return {mode = .Type, type = types.dyn_array_of(&c.out.table, elem)}
     }
     if v.len == nil {
         return {mode = .Type, type = types.slice_of(&c.out.table, elem)}
