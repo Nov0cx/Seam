@@ -1057,6 +1057,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
+| Allocator parameter | A procedure that allocates takes `allocator := context.allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
 | `push_context` | Aliases an addressable operand; copies any other value |
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |

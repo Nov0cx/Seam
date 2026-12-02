@@ -307,6 +307,8 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Standard modules (zlib, after phase 3)
 
+Rule for the Seam modules in this repository: a procedure that allocates memory takes `allocator := context.allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
+
 - [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [ ] `print` built-in and the IR `Print` instruction are removed
