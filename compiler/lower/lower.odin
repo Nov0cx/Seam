@@ -57,6 +57,19 @@ Lowerer :: struct {
     // Values and addresses computed before an operator call that uses the nodes again.
     precomputed:      map[^ast.Node]ir.Value,
     precomputed_addr: map[^ast.Node]ir.Value,
+    // Procedures made but not lowered yet, and their names.
+    worklist:         [dynamic]Work,
+    names:            map[^ast.Proc_Lit]string,
+    used_names:       map[string]int,
+    // lower_run: lower only what is reachable; missing is the first procedure whose body is not checked.
+    lazy:             bool,
+    missing:          ^check.Proc_Info,
+}
+
+@(private)
+Work :: struct {
+    p:    ^ir.Proc,
+    info: ^check.Proc_Info,
 }
 
 // Lowers a file without errors. The module lives in allocator.
@@ -85,79 +98,28 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         inline_frames    = make([dynamic]Inline_Frame, context.temp_allocator),
         precomputed      = make(map[^ast.Node]ir.Value, context.temp_allocator),
         precomputed_addr = make(map[^ast.Node]ir.Value, context.temp_allocator),
+        worklist         = make([dynamic]Work, context.temp_allocator),
+        names            = make(map[^ast.Proc_Lit]string, context.temp_allocator),
+        used_names       = make(map[string]int, context.temp_allocator),
     }
 
-    // Create procedure references before globals so global/field defaults can reference procs.
-    names := make(map[^ast.Proc_Lit]string, context.temp_allocator)
-    for _, e in checked.defs {
-        if e.kind == .Proc && e.proc_lit != nil {
-            is_def := e.decl != nil && e.index < len(e.decl.values) && e.decl.values[e.index] == e.proc_lit
-            if is_def || !(e.proc_lit in names) {
-                names[e.proc_lit] = e.name
-            }
-        }
-    }
-    used := make(map[string]int, context.temp_allocator)
+    init_names(&l)
+    // Every procedure, foreign procedure and global first, in the order of the checker, so that
+    // the names and the IR order do not depend on the order of use.
     for info in checked.procs {
-        name: string
-        if info.instance_name != "" {
-            name = info.instance_name
-        } else {
-            name = names[info.lit] or_else "lit"
-            if info.module != nil && !info.module.is_root {
-                name = fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
-            }
-        }
-        if n, exists := used[name]; exists {
-            used[name] = n + 1
-            name = fmt.aprintf("%s.%d", name, n + 1)
-        } else {
-            used[name] = 0
-        }
-        p, ref := ir.make_proc(m, name, info.type)
-        p.debug_name = info.display_name
-        if info.export_name != "" {
-            p.c_name = info.export_name
-            p.export = true
-        }
-        l.proc_refs[info.lit] = ref
+        proc_ref(&l, info.lit)
     }
-    // After the procedures with bodies, so m.procs[i] stays the procedure of checked.procs[i].
     for info in checked.foreign_procs {
-        p, ref := ir.make_foreign_proc(m, info.foreign_name, info.foreign_name, info.type)
-        p.file = info.file
-        p.span = info.lit.span
-        l.proc_refs[info.lit] = ref
+        proc_ref(&l, info.lit)
     }
     for lib in checked.libraries {
         append(&m.libraries, ir.Library{name = lib.name, system = lib.system})
     }
-
     for e in checked.globals {
-        value: ir.Value
-        d := e.decl
-        if e.index < len(d.values) {
-            value = lower_const_expr(&l, d.values[e.index], e.type)
-        } else if types.has_default_init(e.type) {
-            value = lower_const_default(&l, e.type)
-        }
-        gname := e.name
-        if e.module != nil && !e.module.is_root {
-            gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
-        }
-        append(&m.globals, ir.Global_Info{name = gname, type = e.type, value = value})
-        l.globals[e] = ir.Global(len(m.globals) - 1)
+        global_ref(&l, e)
     }
-    {
-        ctx_t := checked.context_type
-        value := types.has_default_init(ctx_t) ? lower_const_default(&l, ctx_t) : nil
-        append(&m.globals, ir.Global_Info{name = "__seam_default_context", type = ctx_t, value = value})
-        m.default_context = ir.Global(len(m.globals) - 1)
-    }
-
-    for info, i in checked.procs {
-        lower_proc(&l, m.procs[i], info)
-    }
+    add_default_context(&l)
+    lower_worklist(&l)
     when ODIN_DEBUG {
         if err, ok := ir.verify(m, context.temp_allocator); !ok {
             panic(err)
@@ -166,6 +128,106 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     return m
 }
 
+// The IR procedure of lit. The first use makes it and queues its body.
+@(private)
+proc_ref :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> ir.Proc_Ref {
+    if ref, ok := l.proc_refs[lit]; ok {
+        return ref
+    }
+    info := l.checked.lits[lit]
+    if info.foreign_name != "" {
+        p, ref := ir.make_foreign_proc(l.m, info.foreign_name, info.foreign_name, info.type)
+        p.file = info.file
+        p.span = info.lit.span
+        l.proc_refs[lit] = ref
+        return ref
+    }
+    name: string
+    if info.instance_name != "" {
+        name = info.instance_name
+    } else {
+        name = l.names[lit] or_else "lit"
+        if info.module != nil && !info.module.is_root {
+            name = fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
+        }
+    }
+    if n, exists := l.used_names[name]; exists {
+        l.used_names[name] = n + 1
+        name = fmt.aprintf("%s.%d", name, n + 1)
+    } else {
+        l.used_names[name] = 0
+    }
+    p, ref := ir.make_proc(l.m, name, info.type)
+    p.debug_name = info.display_name
+    if info.export_name != "" {
+        p.c_name = info.export_name
+        p.export = true
+    }
+    l.proc_refs[lit] = ref
+    if info.body_state != .Done && l.missing == nil {
+        l.missing = info
+    }
+    append(&l.worklist, Work{p, info})
+    return ref
+}
+
+// The IR global of e. The first use makes it with its initializer.
+@(private)
+global_ref :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Global {
+    if g, ok := l.globals[e]; ok {
+        return g
+    }
+    gname := e.name
+    if e.module != nil && !e.module.is_root {
+        gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
+    }
+    // Registered before the initializer, which can use the address of the global.
+    append(&l.m.globals, ir.Global_Info{name = gname, type = e.type})
+    g := ir.Global(len(l.m.globals) - 1)
+    l.globals[e] = g
+
+    value: ir.Value
+    d := e.decl
+    if e.index < len(d.values) {
+        value = lower_const_expr(l, d.values[e.index], e.type)
+    } else if types.has_default_init(e.type) {
+        value = lower_const_default(l, e.type)
+    }
+    l.m.globals[g].value = value
+    return g
+}
+
+@(private)
+add_default_context :: proc(l: ^Lowerer) {
+    ctx_t := l.checked.context_type
+    value := types.has_default_init(ctx_t) ? lower_const_default(l, ctx_t) : nil
+    append(&l.m.globals, ir.Global_Info{name = "__seam_default_context", type = ctx_t, value = value})
+    l.m.default_context = ir.Global(len(l.m.globals) - 1)
+}
+
+// Lowers the bodies of the queued procedures. A body can queue more procedures.
+@(private)
+lower_worklist :: proc(l: ^Lowerer) {
+    for i := 0; i < len(l.worklist); i += 1 {
+        w := l.worklist[i]
+        if w.info.body_state == .Done || !l.lazy {
+            lower_proc(l, w.p, w.info)
+        }
+    }
+}
+
+// The name of each procedure literal: the name of its declaration.
+@(private)
+init_names :: proc(l: ^Lowerer) {
+    for _, e in l.checked.defs {
+        if e.kind == .Proc && e.proc_lit != nil {
+            is_def := e.decl != nil && e.index < len(e.decl.values) && e.decl.values[e.index] == e.proc_lit
+            if is_def || !(e.proc_lit in l.names) {
+                l.names[e.proc_lit] = e.name
+            }
+        }
+    }
+}
 @(private)
 sanitize_symbol :: proc(name: string) -> string {
     b := strings.builder_make(context.temp_allocator)

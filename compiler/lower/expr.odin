@@ -212,14 +212,14 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Ident:
         e := l.checked.uses[v]
         if e.kind == .Proc {
-            return l.proc_refs[e.proc_lit]
+            return proc_ref(l, e.proc_lit)
         }
         if e.kind == .Field_Alias {
             return emit(l, {op = .Load, type = t}, lower_field_alias_addr(l, e))
         }
         return emit(l, {op = .Load, type = t}, var_addr(l, e))
     case ^ast.Proc_Lit:
-        return l.proc_refs[v]
+        return proc_ref(l, v)
     case ^ast.Unary:
         return lower_unary(l, v, t)
     case ^ast.Binary:
@@ -231,7 +231,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return lower_call(l, v.operand.derived.(^ast.Call), t, force_inline = true)
         }
         if v.name == "procedure_of_call" {
-            return l.proc_refs[l.checked.proc_of_call[v]]
+            return proc_ref(l, l.checked.proc_of_call[v])
         }
     case ^ast.Cast:
         from := final_type(l, v.expr)
@@ -279,7 +279,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
             if e.kind == .Proc {
-                return l.proc_refs[e.proc_lit]
+                return proc_ref(l, e.proc_lit)
             }
             return emit(l, {op = .Load, type = t}, var_addr(l, e))
         }
@@ -489,7 +489,7 @@ var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
         return l.ctx
     }
     if e.owner == nil {
-        return l.globals[e]
+        return global_ref(l, e)
     }
     return slot_for(l, e)
 }
@@ -1146,15 +1146,15 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
             return lower_const_expr(l, chosen, expected_t)
         }
     case ^ast.Proc_Lit:
-        return l.proc_refs[v]
+        return proc_ref(l, v)
     case ^ast.Ident:
         e := l.checked.uses[v]
         if e != nil && e.kind == .Proc {
-            return l.proc_refs[e.proc_lit]
+            return proc_ref(l, e.proc_lit)
         }
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod && e.kind == .Proc {
-            return l.proc_refs[e.proc_lit]
+            return proc_ref(l, e.proc_lit)
         }
     case ^ast.Compound_Lit:
         t  := expected_t != nil ? expected_t : type_of(l, n)
@@ -1283,7 +1283,7 @@ lower_default_arg :: proc(l: ^Lowerer, n: ^ast.Node, param_t: ^types.Type) -> ir
         return const_value(l, val, param_t)
     }
     if lit := direct_proc_lit(l, n); lit != nil {
-        return l.proc_refs[lit]
+        return proc_ref(l, lit)
     }
     // A default that reads the context, evaluated with the caller's context.
     return lower_expr(l, n)
@@ -1432,7 +1432,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     pt: ^types.Type
     if poly_lit != nil {
         if !do_inline {
-            callee = l.proc_refs[poly_lit]
+            callee = proc_ref(l, poly_lit)
         }
         pt = target_info.type
     } else {
