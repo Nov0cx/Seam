@@ -12,9 +12,9 @@ local function set(words)
 end
 
 local KEYWORDS = set {
-    "if", "else", "then", "ifx", "for", "return", "defer", "case", "break",
-    "continue", "struct", "union", "enum", "enum_flags", "using", "cast", "xx",
-    "push_context",
+    "if", "else", "then", "ifx", "for", "return", "defer", "errdefer",
+    "or_return", "or_else", "or_break", "case", "break", "continue", "struct",
+    "union", "enum", "enum_flags", "using", "cast", "xx", "push_context",
 }
 
 local CONSTANTS = set { "true", "false", "null", "it", "it_index", "context" }
@@ -22,6 +22,8 @@ local CONSTANTS = set { "true", "false", "null", "it", "it_index", "context" }
 local TYPES = set {
     "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "int", "float",
     "f32", "f64", "bool", "string", "void", "Type", "Any", "Code", "Typed_Code",
+    "Type_Info_Tag", "Type_Info", "Type_Info_Integer", "Type_Info_Pointer",
+    "Type_Info_Enum", "Type_Info_Struct", "Type_Info_Array", "Type_Info_Distinct",
 }
 
 local TYPE_KEYWORDS = set { "struct", "union", "enum", "enum_flags" }
@@ -127,6 +129,13 @@ local function lex(src)
                         p = n + 1
                     end
                 end
+            elseif name == "type" then
+                local _, fe = src:find("^,[ \t]*distinct", e + 1)
+                if fe and not src:find("^[%w_]", fe + 1) then
+                    e = fe
+                end
+                push(p, e, t.attributes)
+                p = e + 1
             else
                 push(p, e, t.attributes)
                 p = e + 1
@@ -169,7 +178,7 @@ local function lex(src)
             elseif TYPES[word] then
                 push(s, e, t.warning)
             else
-                -- Name :: (...) declares a procedure, Name :: struct a type,
+                -- Name :: (...) declares a procedure, Name :: struct/#type a type,
                 -- name(...) calls a procedure.
                 local after = skip_blank(e + 1)
                 if src:find("^::", after) then
@@ -177,7 +186,7 @@ local function lex(src)
                     local _, ve, kw = src:find("^([%a_][%w_]*)", v)
                     if src:find("^%(", v) then
                         push(s, e, t.functions)
-                    elseif kw and TYPE_KEYWORDS[kw] then
+                    elseif (kw and TYPE_KEYWORDS[kw]) or (src:sub(v, v + 4) == "#type" and not src:find("^[%w_]", v + 5)) then
                         push(s, e, t.warning)
                     end
                 elseif src:find("^%(", e + 1) then
