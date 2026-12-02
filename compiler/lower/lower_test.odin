@@ -1,5 +1,6 @@
 package lower
 
+import "core:fmt"
 import "core:testing"
 
 import "seam:compiler/check"
@@ -871,5 +872,57 @@ main :: () {
             testing.expect_value(t, m.procs[i].debug_name, exp.dbg_name)
             testing.expect_value(t, len(m.procs[i].type.params), exp.n_params)
         }
+    }
+}
+
+// Overloads and operators get IR names from their parameter types, independent of the declaration order.
+// A conversion from an overload trial that fails must not stay in the checked results.
+@(test)
+overload_names_and_trials :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    decls := [2]string{
+        "f :: (x: s64) -> s64 { return x; }\nf :: (x: string) -> s64 { return 1; }\nf :: (x: $T, y: T) -> s64 { return 2; }\n",
+        "f :: (x: $T, y: T) -> s64 { return 2; }\nf :: (x: string) -> s64 { return 1; }\nf :: (x: s64) -> s64 { return x; }\n",
+    }
+    for d in decls {
+        text := fmt.tprintf(`%s
+V :: struct {{ x: s64; }}
+operator + :: (a: V, b: V) -> V {{ return .{{a.x + b.x}}; }}
+operator - :: (a: V) -> V {{ return .{{-a.x}}; }}
+A :: struct {{ x: s64; }}
+B :: struct {{ x: s32; }}
+g :: (p: A, q: string) -> s32 {{ return 0; }}
+g :: (p: B, q: s64) -> s32 {{ return p.x; }}
+main :: () {{
+    _ = f(1) + f("a") + f(1, 2);
+    v := V.{{1}} + -V.{{2}};
+    y: s32 = 5;
+    _ = g(.{{y}}, 1);
+}}
+`, d)
+        file := source.make_file("test.sm", text)
+        diags: diag.Diagnostics
+        diag.init(&diags)
+        root    := parser.parse_file(file, &diags)
+        checked := check.check_file(file, root, &diags)
+        if diags.error_count > 0 {
+            testing.fail_now(t, diag.to_string(&diags))
+        }
+        m := lower_file(file, checked)
+        if err, ok := ir.verify(m); !ok {
+            testing.fail_now(t, err)
+        }
+        names := make(map[string]string)
+        for p in m.procs {
+            names[p.name] = p.debug_name
+        }
+        for name in ([?]string{"f$s64", "f$string", "operator_add$V$V", "operator_sub$V", "g$A$string", "g$B$s64", "main"}) {
+            testing.expectf(t, name in names, "missing IR procedure %s", name)
+        }
+        poly_name := d[9] == '$' ? "f.0$s64" : "f.2$s64"
+        testing.expectf(t, poly_name in names, "missing IR procedure %s", poly_name)
+        testing.expect_value(t, names["operator_add$V$V"], "operator +(V, V)")
     }
 }

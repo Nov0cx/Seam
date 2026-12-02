@@ -463,3 +463,21 @@ module_timings_track_nested_files :: proc(t: ^testing.T) {
     testing.expect(t, timings.check >= 0)
     testing.expect(t, timings.load + timings.lex + timings.parse + timings.check > 0)
 }
+
+// Procedures with one name from the program and from two imports form one overload set.
+// Equal signatures from two modules make the call ambiguous. A non-procedure name keeps the import ambiguity.
+@(test)
+overloads_across_imports :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+    root := make_temp_project(t, "overloads", {
+        {"modules/A/a.sm", "f :: (x: s64) -> s64 { return 1; }\nsame :: (x: s64) {}\nc :: 1;\n"},
+        {"modules/B/b.sm", "f :: (x: string) -> s64 { return 2; }\nsame :: (x: s64) {}\nc :: 2;\n"},
+        {"ok.sm", "#import \"A\";\n#import \"B\";\nf :: (x: bool) -> s64 { return 3; }\nmain :: () { _ = f(1) + f(\"s\") + f(true); }\n"},
+        {"ambiguous.sm", "#import \"A\";\n#import \"B\";\nmain :: () { same(1); }\n"},
+        {"constant.sm", "#import \"A\";\n#import \"B\";\nmain :: () { x := c; }\n"},
+    })
+    defer os.remove_all(root)
+    expect_project_ok(t, root, "ok.sm")
+    expect_project_error(t, root, "ambiguous.sm", "the call of 'same' is ambiguous")
+    expect_project_error(t, root, "constant.sm", "'c' is ambiguous")
+}
