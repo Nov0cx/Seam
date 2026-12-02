@@ -313,14 +313,19 @@ locate_runtime_c :: proc(explicit_path: string, allocator := context.allocator) 
         return "", fmt.aprintf("runtime source not found at '%s'", explicit_path, allocator = allocator)
     }
 
-    // Check next to the compiler binary (e.g. build/seam.exe -> ../runtime/seam_runtime.c).
+    // runtime/seam_runtime.c in the directory of the compiler binary or in one of its parents
+    // (build/seam.exe and build/linux/seam find the runtime of the repository).
     if exe_path, err := os.get_executable_path(context.temp_allocator); err == nil {
-        exe_dir := os.dir(exe_path)
-        if cand, jerr := os.join_path({exe_dir, "..", "runtime", "seam_runtime.c"}, context.temp_allocator); jerr == nil && os.exists(cand) {
-            return strings.clone(cand, allocator), ""
-        }
-        if cand, jerr := os.join_path({exe_dir, "runtime", "seam_runtime.c"}, context.temp_allocator); jerr == nil && os.exists(cand) {
-            return strings.clone(cand, allocator), ""
+        dir := os.dir(exe_path)
+        for {
+            if cand, jerr := os.join_path({dir, "runtime", "seam_runtime.c"}, context.temp_allocator); jerr == nil && os.exists(cand) {
+                return strings.clone(cand, allocator), ""
+            }
+            parent := os.dir(dir)
+            if parent == dir || parent == "" || parent == "." {
+                break
+            }
+            dir = parent
         }
     }
 
