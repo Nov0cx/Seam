@@ -776,3 +776,107 @@ runtime_error_in_imported_module :: proc(t: ^testing.T) {
     testing.expect_value(t, lc.line, 2)
     testing.expect(t, strings.contains(d.message, "division by zero"))
 }
+
+@(private = "file")
+compile_source :: proc(t: ^testing.T, text: string, loc := #caller_location) -> ^ir.Module {
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags), loc)
+    }
+    return lower.lower_file(file, checked)
+}
+
+// The step and memory limits stop the run with an error at the instruction that hits them.
+@(test)
+error_step_and_memory_limits :: proc(t: ^testing.T) {
+    expect_runtime_error(t, `
+main :: () {
+    i := 0;
+    for true {
+        i += 1;
+    }
+}
+`, 5, "step limit of 1000 instructions exceeded", Options{max_steps = 1000})
+
+    expect_runtime_error(t, `
+main :: () {
+    a: [..] s64;
+    for i: 0..<1_000_000 {
+        array_add(*a, i);
+    }
+}
+`, 5, "memory limit of 65536 bytes exceeded", Options{max_memory = 64 * 1024})
+
+    // A run below the limits succeeds.
+    expect_output(t, `
+main :: () {
+    a: [..] s64;
+    for i: 0..<10 {
+        array_add(*a, i);
+    }
+    print("%\n", a.count);
+}
+`, "10\n", Options{max_steps = 100_000, max_memory = 64 * 1024})
+}
+
+// machine_region tells globals, strings, machine memory and the stack apart.
+@(test)
+machine_regions :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    m   := compile_source(t, `
+G: [4] s64;
+P: *s64;
+S :: "hello";
+keep :: () {
+    x: s64 = 1;
+    P = *x;
+    s := S;
+    print("%\n", s);
+}
+`)
+    out := strings.builder_make()
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    mach: Machine
+    defer machine_destroy(&mach)
+    testing.expect(t, machine_init(&mach, m, &diags, strings.to_writer(&out)))
+
+    g, p, keep := -1, -1, -1
+    for gi, i in m.globals {
+        switch gi.name {
+        case "G":
+            g = i
+        case "P":
+            p = i
+        }
+    }
+    for pr, i in m.procs {
+        if pr.name == "keep" {
+            keep = i
+        }
+    }
+    testing.expect(t, machine_call(&mach, ir.Proc_Ref(keep), nil), diag.to_string(&diags))
+
+    base := mach.globals[g]
+    r    := machine_region(&mach, base + 8, 16)
+    testing.expect_value(t, r.kind, Region_Kind.Global)
+    testing.expect_value(t, r.index, g)
+    testing.expect_value(t, machine_region(&mach, base + 24, 16).kind, Region_Kind.None)
+
+    testing.expect_value(t, machine_region(&mach, mach.string_ptrs[0] + 1, 2).kind, Region_Kind.String)
+
+    buf := machine_alloc(&mach, 32, 8)
+    testing.expect_value(t, machine_region(&mach, buf, 32).kind, Region_Kind.Data)
+
+    stack_ptr := (^uintptr)(mach.globals[p])^
+    testing.expect_value(t, machine_region(&mach, stack_ptr, 8).kind, Region_Kind.Stack)
+
+    x: i64
+    testing.expect_value(t, machine_region(&mach, uintptr(&x), 8).kind, Region_Kind.None)
+}

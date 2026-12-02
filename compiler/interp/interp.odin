@@ -16,8 +16,9 @@ DEFAULT_MAX_CALL_DEPTH :: 1024
 
 Options :: struct {
     max_call_depth: int, // 0 uses DEFAULT_MAX_CALL_DEPTH
+    max_steps:      i64, // executed instructions; 0: no limit
+    max_memory:     int, // bytes of globals, strings and dynamic arrays; 0: no limit
 }
-
 @(private = "file")
 Raw_Slice :: struct {
     data:  uintptr,
@@ -73,12 +74,16 @@ Frame :: struct {
     out_type: ^types.Type,
 }
 
-@(private = "file")
-Interp :: struct {
+// The state of one interpreter. Fields are internal: use machine_init, machine_call, machine_region
+// and machine_destroy.
+Machine :: struct {
     m:              ^ir.Module,
     diags:          ^diag.Diagnostics,
     out:            io.Writer,
     max_call_depth: int,
+    max_steps:      i64,
+    steps:          i64,
+    max_memory:     int,
     data_arena:     vmem.Arena,
     stack_arena:    vmem.Arena,
     globals:        []uintptr,
@@ -111,47 +116,134 @@ run_main :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, out: io.Writer, opts :
 // Runs a parameterless procedure in m. A procedure with a context gets a copy of the default context.
 // Output from Print goes to out. Runtime errors are added to diags.
 run_proc :: proc(m: ^ir.Module, ref: ir.Proc_Ref, diags: ^diag.Diagnostics, out: io.Writer, opts := Options{}) -> bool {
-    interp := Interp{
+    mach: Machine
+    if !machine_init(&mach, m, diags, out, opts) {
+        return false
+    }
+    defer machine_destroy(&mach)
+    return machine_call(&mach, ref, nil)
+}
+
+// Makes the memory of m (globals and strings) and the frame layouts. Call machine_destroy after it, also
+// when it fails.
+machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, out: io.Writer, opts := Options{}) -> bool {
+    mach^ = {
         m              = m,
         diags          = diags,
         out            = out,
         max_call_depth = opts.max_call_depth > 0 ? opts.max_call_depth : DEFAULT_MAX_CALL_DEPTH,
+        max_steps      = opts.max_steps,
+        max_memory     = opts.max_memory,
     }
-    if vmem.arena_init_growing(&interp.data_arena) != nil {
+    if vmem.arena_init_growing(&mach.data_arena) != nil || vmem.arena_init_growing(&mach.stack_arena) != nil {
         diag.error(diags, m.file, {0, 0}, "out of memory")
         return false
     }
-    defer vmem.arena_destroy(&interp.data_arena)
-
-    if vmem.arena_init_growing(&interp.stack_arena) != nil {
-        diag.error(diags, m.file, {0, 0}, "out of memory")
+    if !init_module(mach) {
         return false
     }
-    defer vmem.arena_destroy(&interp.stack_arena)
+    mach.frames = make([dynamic]Frame, 0, min(mach.max_call_depth, 64), vmem.arena_allocator(&mach.data_arena))
+    return check_memory(mach, {})
+}
 
-    if !init_module(&interp) {
-        return false
-    }
-    interp.frames = make([dynamic]Frame, 0, min(interp.max_call_depth, 64), vmem.arena_allocator(&interp.data_arena))
+machine_destroy :: proc(mach: ^Machine) {
+    vmem.arena_destroy(&mach.stack_arena)
+    vmem.arena_destroy(&mach.data_arena)
+}
+
+// Runs the procedure ref. args are the bits of its parameters: integers, floats as bits, pointers.
+// A procedure with a context gets a copy of the default context.
+machine_call :: proc(mach: ^Machine, ref: ir.Proc_Ref, args: []u64) -> bool {
+    m := mach.m
     p := m.procs[ref]
-    if !push_frame(&interp, ref, nil, nil, nil, nil, p.span) {
+    assert(len(args) == len(p.type.params))
+    if !push_frame(mach, ref, nil, nil, nil, nil, p.span) {
         return false
+    }
+    for a, i in args {
+        mach.frames[0].regs[i].bits = a
     }
     if ir.has_context_param(m, p.type) {
-        ctx_t    := m.globals[m.default_context].type
-        buf, err := mem.alloc_bytes(max(ctx_t.size, 1), max(ctx_t.align, 1), vmem.arena_allocator(&interp.data_arena))
-        if err != nil {
-            diag.error(diags, m.file, {0, 0}, "out of memory")
+        ctx_t := m.globals[m.default_context].type
+        ctx   := machine_alloc(mach, ctx_t.size, ctx_t.align)
+        if ctx == 0 {
             return false
         }
-        mem.copy(raw_data(buf), rawptr(interp.globals[m.default_context]), ctx_t.size)
-        interp.frames[0].regs[ir.context_param(p)].bits = u64(uintptr(raw_data(buf)))
+        mem.copy(rawptr(ctx), rawptr(mach.globals[m.default_context]), ctx_t.size)
+        mach.frames[0].regs[ir.context_param(p)].bits = u64(ctx)
     }
-    return exec_loop(&interp)
+    return exec_loop(mach)
+}
+
+// Zeroed memory that lives until machine_destroy. Returns 0 and adds an error when there is no memory.
+machine_alloc :: proc(mach: ^Machine, size, align: int) -> uintptr {
+    buf, err := mem.alloc_bytes(max(size, 1), max(align, 1), vmem.arena_allocator(&mach.data_arena))
+    if err != nil {
+        diag.error(mach.diags, mach.m.file, {0, 0}, "out of memory")
+        return 0
+    }
+    if !check_memory(mach, {}) {
+        return 0
+    }
+    return uintptr(raw_data(buf))
+}
+
+Region_Kind :: enum u8 {
+    None,   // not memory of the machine
+    Global, // index: the global
+    String, // index: the string constant
+    Data,   // memory from machine_alloc or a dynamic array
+    Stack,  // slots of a frame, also of a frame that returned
+}
+
+Region :: struct {
+    kind:  Region_Kind,
+    index: int,
+    base:  uintptr, // Global and String: the start of the item
+}
+
+// The memory that [addr, addr+size) is in. A range that is only partly in one item is None.
+machine_region :: proc(mach: ^Machine, addr: uintptr, size: int) -> Region {
+    end := addr + uintptr(max(size, 0))
+    for g, i in mach.globals {
+        g_end := g + uintptr(max(mach.m.globals[i].type.size, 1))
+        if addr >= g && addr < g_end {
+            return end <= g_end ? {.Global, i, g} : {}
+        }
+    }
+    for s, i in mach.string_ptrs {
+        s_end := s + uintptr(len(mach.m.strings[i]))
+        if s != 0 && addr >= s && addr < s_end {
+            return end <= s_end ? {.String, i, s} : {}
+        }
+    }
+    in_arena :: proc(arena: ^vmem.Arena, addr, end: uintptr) -> bool {
+        for b := arena.curr_block; b != nil; b = b.prev {
+            base := uintptr(b.base)
+            if addr >= base && end <= base + uintptr(b.reserved) {
+                return true
+            }
+        }
+        return false
+    }
+    if in_arena(&mach.data_arena, addr, end) {
+        return {kind = .Data}
+    }
+    if in_arena(&mach.stack_arena, addr, end) {
+        return {kind = .Stack}
+    }
+    return {}
 }
 
 @(private = "file")
-init_module :: proc(interp: ^Interp) -> bool {
+check_memory :: proc(mach: ^Machine, span: source.Span) -> bool {
+    if mach.max_memory > 0 && int(vmem.arena_total_used(&mach.data_arena)) > mach.max_memory {
+        return runtime_error(mach, span, "memory limit of %d bytes exceeded", mach.max_memory)
+    }
+    return true
+}
+@(private = "file")
+init_module :: proc(interp: ^Machine) -> bool {
     m     := interp.m
     alloc := vmem.arena_allocator(&interp.data_arena)
 
@@ -213,7 +305,7 @@ init_module :: proc(interp: ^Interp) -> bool {
 
 // Writes a constant into the bits of a #bits field; the other bits of the unit keep their value.
 @(private = "file")
-write_const_bits :: proc(interp: ^Interp, unit: uintptr, val: ir.Value, f: types.Field) {
+write_const_bits :: proc(interp: ^Machine, unit: uintptr, val: ir.Value, f: types.Field) {
     if _, is_zero := val.(ir.Zero); is_zero || val == nil {
         return
     }
@@ -230,7 +322,7 @@ write_const_bits :: proc(interp: ^Interp, unit: uintptr, val: ir.Value, f: types
 }
 
 @(private = "file")
-write_const_data :: proc(interp: ^Interp, addr: uintptr, data: ^ir.Const_Data) {
+write_const_data :: proc(interp: ^Machine, addr: uintptr, data: ^ir.Const_Data) {
     mem.copy(rawptr(addr), raw_data(data.bytes), len(data.bytes))
     for r in data.relocs {
         ptr: u64
@@ -245,7 +337,7 @@ write_const_data :: proc(interp: ^Interp, addr: uintptr, data: ^ir.Const_Data) {
 }
 
 @(private = "file")
-write_const_mem :: proc(interp: ^Interp, addr: uintptr, val: ir.Value, t: ^types.Type) {
+write_const_mem :: proc(interp: ^Machine, addr: uintptr, val: ir.Value, t: ^types.Type) {
     if val == nil || t.size == 0 {
         return
     }
@@ -357,7 +449,7 @@ build_proc_layout :: proc(p: ^ir.Proc, alloc: mem.Allocator) -> Proc_Layout {
 }
 
 @(private = "file")
-push_frame :: proc(interp: ^Interp, ref: ir.Proc_Ref, caller: ^Frame, call_args: []ir.Value, out_dst: ^Reg_Value, out_type: ^types.Type, call_span: source.Span) -> bool {
+push_frame :: proc(interp: ^Machine, ref: ir.Proc_Ref, caller: ^Frame, call_args: []ir.Value, out_dst: ^Reg_Value, out_type: ^types.Type, call_span: source.Span) -> bool {
     if len(interp.frames) >= interp.max_call_depth {
         return runtime_error(interp, call_span, "call depth limit exceeded")
     }
@@ -425,11 +517,17 @@ push_frame :: proc(interp: ^Interp, ref: ir.Proc_Ref, caller: ^Frame, call_args:
 }
 
 @(private = "file")
-exec_loop :: proc(interp: ^Interp) -> bool {
+exec_loop :: proc(interp: ^Machine) -> bool {
     for len(interp.frames) > 0 {
         frame := &interp.frames[len(interp.frames) - 1]
         instr := frame.p.blocks[frame.block].instrs[frame.pc]
         frame.pc += 1
+        if interp.max_steps > 0 {
+            interp.steps += 1
+            if interp.steps > interp.max_steps {
+                return runtime_error(interp, instr.span, "step limit of %d instructions exceeded", interp.max_steps)
+            }
+        }
 
         switch instr.op {
         case .Add, .Sub, .Mul, .Div_S, .Div_U, .Div_F, .Rem_S, .Rem_U, .And, .Or, .Xor, .Shl, .Shr_S, .Shr_U:
@@ -526,6 +624,9 @@ exec_loop :: proc(interp: ^Interp) -> bool {
             if bits == 0 {
                 return runtime_error(interp, instr.span, "call to null procedure")
             }
+            if bits - 1 >= u64(len(interp.m.procs)) {
+                return runtime_error(interp, instr.span, "call of a procedure value that is not a procedure of the program")
+            }
             callee_ref := ir.Proc_Ref(bits - 1)
             if callee := interp.m.procs[callee_ref]; ir.is_foreign(callee) {
                 // @Incomplete: #foreign calls through libffi (phase 2).
@@ -585,6 +686,9 @@ exec_loop :: proc(interp: ^Interp) -> bool {
                 }
                 arr.allocated = new_cap
                 mem.copy(rawptr(addr), &arr, size_of(Raw_Dyn_Array))
+                if !check_memory(interp, instr.span) {
+                    return false
+                }
             }
 
         case .Array_Free:
@@ -659,7 +763,7 @@ exec_loop :: proc(interp: ^Interp) -> bool {
 }
 
 @(private = "file")
-exec_binary :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> (u64, bool) {
+exec_binary :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> (u64, bool) {
     base := int_base(instr.type)
     a    := eval_scalar(interp, frame, instr.args[0], instr.type)
     b    := eval_scalar(interp, frame, instr.args[1], instr.type)
@@ -765,7 +869,7 @@ exec_binary :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> (u64, bo
 }
 
 @(private = "file")
-eval_string_raw :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> Raw_Slice {
+eval_string_raw :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value) -> Raw_Slice {
     #partial switch x in val {
     case ir.String_Ref:
         return {interp.string_ptrs[x], i64(len(interp.m.strings[x]))}
@@ -780,7 +884,7 @@ eval_string_raw :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> Raw_Sl
 }
 
 @(private = "file")
-exec_cmp :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
+exec_cmp :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
     base := int_base(instr.type)
     if base.kind == .String {
         sa    := eval_string_raw(interp, frame, instr.args[0])
@@ -873,7 +977,7 @@ exec_cmp :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
 }
 
 @(private = "file")
-exec_conv :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> u64 {
+exec_conv :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> u64 {
     arg := instr.args[0]
     to  := int_base(instr.type)
 
@@ -921,7 +1025,7 @@ exec_conv :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> u64 {
 }
 
 @(private = "file")
-exec_extract :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) {
+exec_extract :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) {
     dst := &frame.regs[instr.dst]
     t   := instr.type
 
@@ -964,7 +1068,7 @@ exec_extract :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) {
 }
 
 @(private = "file")
-exec_print :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
+exec_print :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
     t := types.underlying(instr.type)
     #partial switch t.kind {
     case .String:
@@ -1084,7 +1188,7 @@ print_enum_flags :: proc(w: io.Writer, value: u64, members: []types.Enum_Member)
 }
 
 @(private = "file")
-write_reg :: proc(interp: ^Interp, src_frame: ^Frame, dst: ^Reg_Value, val: ir.Value, t: ^types.Type) {
+write_reg :: proc(interp: ^Machine, src_frame: ^Frame, dst: ^Reg_Value, val: ir.Value, t: ^types.Type) {
     if is_aggregate(t) {
         if t.size == 0 {
             return
@@ -1096,7 +1200,7 @@ write_reg :: proc(interp: ^Interp, src_frame: ^Frame, dst: ^Reg_Value, val: ir.V
 }
 
 @(private = "file")
-store_aggregate :: proc(interp: ^Interp, frame: ^Frame, addr: uintptr, val: ir.Value, t: ^types.Type) {
+store_aggregate :: proc(interp: ^Machine, frame: ^Frame, addr: uintptr, val: ir.Value, t: ^types.Type) {
     #partial switch x in val {
     case ir.Zero:
         mem.zero(rawptr(addr), t.size)
@@ -1111,7 +1215,7 @@ store_aggregate :: proc(interp: ^Interp, frame: ^Frame, addr: uintptr, val: ir.V
 }
 
 @(private = "file")
-eval_scalar :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value, t: ^types.Type) -> u64 {
+eval_scalar :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value, t: ^types.Type) -> u64 {
     switch x in val {
     case ir.Reg:
         return frame.regs[x].bits
@@ -1144,7 +1248,7 @@ eval_scalar :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value, t: ^types.Typ
 }
 
 @(private = "file")
-eval_addr :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> uintptr {
+eval_addr :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value) -> uintptr {
     #partial switch x in val {
     case ir.Slot:
         return frame.slots[x]
@@ -1216,7 +1320,7 @@ eval_float_as_f64 :: proc(frame: ^Frame, val: ir.Value) -> f64 {
 
 // Pointee type of a Field_Addr base address (Struct, String or Slice).
 @(private = "file")
-address_pointee :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> ^types.Type {
+address_pointee :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value) -> ^types.Type {
     #partial switch x in val {
     case ir.Slot:
         return types.underlying(frame.p.slots[x].type)
@@ -1240,7 +1344,7 @@ field_offset :: proc(base: ^types.Type, index: int) -> int {
 }
 
 @(private = "file")
-runtime_error :: proc(interp: ^Interp, span: source.Span, format: string, args: ..any) -> bool {
+runtime_error :: proc(interp: ^Machine, span: source.Span, format: string, args: ..any) -> bool {
     file := interp.m.file
     if len(interp.frames) > 0 && interp.frames[len(interp.frames) - 1].p.file != nil {
         file = interp.frames[len(interp.frames) - 1].p.file
