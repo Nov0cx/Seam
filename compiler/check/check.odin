@@ -206,6 +206,7 @@ Proc_Info :: struct {
     export_name:     string, // the C symbol of an #export procedure
     body_state:      Body_State,
     is_run:          bool, // the frame of #run code
+    compile_time:    bool, // #compile_time: only #run code and other #compile_time procedures use it
 }
 
 // A #run, or the initializer of a global that is not constant. The code is the body of info.lit,
@@ -1149,6 +1150,8 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
         case "cold":
             info.cold = true
             cold_dir = d
+        case "compile_time":
+            info.compile_time = true
         }
     }
     if info.force_inline && info.cold {
@@ -1186,6 +1189,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
     }
     is_c_call := false
     c_variadic_d: ^ast.Directive
+    compile_time_d: ^ast.Directive
     for d in pt.directives {
         if d.name == "c_call" {
             is_c_call = true
@@ -1208,6 +1212,14 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
+        if d.name == "compile_time" {
+            if is_def {
+                compile_time_d = d
+            } else {
+                error(c, d.span, "'#compile_time' is only allowed on a procedure definition")
+            }
+            continue
+        }
         if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
             continue
         }
@@ -1216,6 +1228,9 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             continue
         }
         not_supported(c, d, "this procedure directive")
+    }
+    if compile_time_d != nil && is_c_call {
+        error(c, compile_time_d.span, "a #compile_time procedure cannot be #c_call")
     }
     // Default values are evaluated in the caller; a #c_call procedure has no context for them.
     saved_has_context, saved_c_call_sig := c.has_context, c.c_call_sig

@@ -162,6 +162,12 @@ walk :: proc(s: ^Serializer, addr: uintptr, t: ^types.Type) {
             fail(s, "the #run result has a procedure value that is not a procedure of the program")
             return
         }
+        for d in s.rm.lits[idx].type.directives {
+            if d.name == "compile_time" {
+                fail(s, "the #run result refers to a #compile_time procedure, which the program does not have")
+                return
+            }
+        }
         append(&s.slots, Slot{addr = addr, lit = s.rm.lits[idx]})
     case .Array:
         for i in 0 ..< u.len {

@@ -86,7 +86,9 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     // Every procedure, foreign procedure and global first, in the order of the checker, so that
     // the names and the IR order do not depend on the order of use.
     for info in checked.procs {
-        proc_ref(&l, info.lit)
+        if !info.compile_time {
+            proc_ref(&l, info.lit)
+        }
     }
     for info in checked.foreign_procs {
         proc_ref(&l, info.lit)

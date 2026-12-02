@@ -4,6 +4,7 @@ import "core:strconv"
 import "core:strings"
 
 import "seam:compiler/ast"
+import "seam:compiler/diag"
 import "seam:compiler/lexer"
 import "seam:compiler/source"
 import "seam:compiler/types"
@@ -490,6 +491,13 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     case .Type:
         return {mode = .Type, type = e.type}
     case .Proc:
+        if e.proc_lit != nil && is_compile_time_lit(e.proc_lit) && (c.proc_info == nil || !c.proc_info.is_run && !c.proc_info.compile_time) {
+            error(c, use_node.span, "'%s' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it", use_node.name)
+            if !c.yielded {
+                diag.add(c.diags, .Note, e.file, e.span, "'%s' is declared here", e.name)
+            }
+            return invalid()
+        }
         return {mode = .Value, type = e.type}
     case .Poly_Struct:
         return {mode = .Poly_Struct, poly_struct = e.poly_struct}
@@ -533,6 +541,16 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Var, type = e.type}
     }
     return invalid()
+}
+
+@(private)
+is_compile_time_lit :: proc(lit: ^ast.Proc_Lit) -> bool {
+    for d in lit.type.directives {
+        if d.name == "compile_time" {
+            return true
+        }
+    }
+    return false
 }
 
 @(private)
