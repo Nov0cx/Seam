@@ -80,10 +80,24 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
     return false
 }
 
+// Reports an error when an addressable #no_copy value is copied implicitly.
+@(private)
+check_no_copy :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
+    if op.mode == .Var && types.is_no_copy(op.type) {
+        error(c, n.span, "cannot copy '#no_copy' type %s; use 'move(...)' or pass by pointer", type_name(op.type))
+        op^ = invalid()
+        return false
+    }
+    return true
+}
+
 // Converts an operand implicitly to target. Reports an error when that is not allowed.
 @(private)
 convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) -> bool {
     if !use_as_value(c, op, n) {
+        return false
+    }
+    if !check_no_copy(c, op, n) {
         return false
     }
     from := op.type
@@ -836,7 +850,7 @@ fold :: proc(c: ^Checker, v: ^ast.Binary, a, b: Value, t: ^types.Type) -> (Value
 @(private)
 explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) -> Operand {
     x := x
-    if !use_as_value(c, &x, n) || is_bad(x) || t.kind == .Invalid {
+    if !use_as_value(c, &x, n) || !check_no_copy(c, &x, n) || is_bad(x) || t.kind == .Invalid {
         return invalid()
     }
     from := x.type
@@ -958,7 +972,13 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         }
         return invalid()
     case .Builtin:
-        return check_print(c, v)
+        #partial switch callee.builtin {
+        case .Print:
+            return check_print(c, v)
+        case .Move:
+            return check_move(c, v)
+        }
+        return invalid()
     case .Type:
         error(c, v.span, "use cast(%s) x to convert a value to a type", type_name(callee.type))
         return invalid()
@@ -1076,6 +1096,27 @@ check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
     return {mode = .No_Value}
+}
+
+@(private)
+check_move :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 1 {
+        error(c, v.span, "'move' expects 1 argument, found %d", len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    arg := v.args[0]
+    x   := check_expr(c, arg, nil)
+    if is_bad(x) {
+        return invalid()
+    }
+    if x.mode != .Var {
+        error(c, arg.span, "'move' requires an addressable variable")
+        return invalid()
+    }
+    return {mode = .Value, type = x.type}
 }
 
 @(private)
@@ -1432,7 +1473,7 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
 @(private)
 infer_array_lit :: proc(c: ^Checker, v: ^ast.Compound_Lit) -> Operand {
     first := check_expr(c, v.elems[0], nil)
-    if !use_as_value(c, &first, v.elems[0]) || is_bad(first) {
+    if !use_as_value(c, &first, v.elems[0]) || !check_no_copy(c, &first, v.elems[0]) || is_bad(first) {
         check_elems(c, v.elems[1:])
         return invalid()
     }
@@ -1490,6 +1531,9 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
     check_cond(c, v.cond)
     x, y := check_pair(c, v.then_expr, v.else_expr, expected)
     if !unify(c, &x, &y, v.then_expr, v.else_expr, v) {
+        return invalid()
+    }
+    if !check_no_copy(c, &x, v.then_expr) | !check_no_copy(c, &y, v.else_expr) {
         return invalid()
     }
     if types.is_untyped(x.type) {
@@ -1740,8 +1784,13 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         not_supported(c, v, "a polymorphic struct")
         return types.t_invalid
     }
-    if len(v.directives) > 0 {
-        not_supported(c, v.directives[0], "#%s", v.directives[0].name)
+    no_copy := false
+    for d in v.directives {
+        if d.name == "no_copy" {
+            no_copy = true
+            continue
+        }
+        not_supported(c, d, "#%s", d.name)
         return types.t_invalid
     }
     if !v.has_body {
@@ -1754,6 +1803,7 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
     } else {
         name := e != nil ? e.name : ""
         t = v.is_union ? types.new_union(&c.out.table, name) : types.new_struct(&c.out.table, name)
+        t.no_copy = no_copy
         if e != nil {
             e.kind = .Type
             e.type = t

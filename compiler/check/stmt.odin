@@ -184,7 +184,7 @@ check_assign :: proc(c: ^Checker, a: ^ast.Assign) {
         r := a.rhs[i]
         if is_blank(l) {
             y := check_expr(c, r, nil)
-            if use_as_value(c, &y, r) {
+            if use_as_value(c, &y, r) && check_no_copy(c, &y, r) {
                 finalize(c, &y, r)
             }
             continue
@@ -551,6 +551,8 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
                     error(c, f.iter.span, "'for *' needs an array in a variable")
                 }
                 elem = types.pointer_to(&c.out.table, elem)
+            } else if types.is_no_copy(elem) {
+                error(c, f.iter.span, "cannot iterate by value over '#no_copy' type %s; use 'for *'", type_name(elem))
             }
             info.value = loop_var(c, f, 0, "it", elem)
             info.index = loop_var(c, f, 1, "it_index", types.t_s64)

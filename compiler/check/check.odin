@@ -56,6 +56,7 @@ Entity_State :: enum u8 {
 Builtin :: enum u8 {
     None,
     Print,
+    Move,
 }
 
 Entity :: struct {
@@ -286,6 +287,7 @@ make_universe :: proc() -> ^Scope {
     }
     // @Incomplete: print takes a constant format until variadic ..Any exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
+    add_builtin_entity(s, {kind = .Builtin, name = "move", builtin = .Move})
     return s
 }
 
@@ -680,6 +682,9 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         return
     }
     if !use_as_value(c, &op, value) {
+        return
+    }
+    if !check_no_copy(c, &op, value) {
         return
     }
     if op.type.kind == .Untyped_Null {

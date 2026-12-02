@@ -815,7 +815,16 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
         e := l.checked.uses[cn]
         #partial switch e.kind {
         case .Builtin:
-            lower_print(l, v)
+            #partial switch e.builtin {
+            case .Print:
+                lower_print(l, v)
+                return nil
+            case .Move:
+                addr := lower_addr(l, v.args[0])
+                val  := emit(l, {op = .Load, type = t}, addr)
+                emit(l, {op = .Store, type = t}, addr, ir.Zero{})
+                return val
+            }
             return nil
         case .Proc:
             fields = e.decl.values[e.index].derived.(^ast.Proc_Lit).type.params

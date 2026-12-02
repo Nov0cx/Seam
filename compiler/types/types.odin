@@ -48,6 +48,7 @@ Type :: struct {
     align:    int,
     signed:   bool,          // Int
     is_flags: bool,          // Enum (enum_flags)
+    no_copy:  bool,          // Struct, Union (#no_copy)
     name:     string,        // primitives, structs, unions and enums
     elem:     ^Type,         // Pointer, Array, Slice; the backing type of an Enum
     len:      int,           // Array
@@ -284,6 +285,28 @@ is_record :: proc(t: ^Type) -> bool {
 is_enum_flags :: proc(t: ^Type) -> bool {
     u := underlying(t)
     return u != nil && u.kind == .Enum && u.is_flags
+}
+
+// True when a type cannot be copied implicitly (#no_copy struct, or contains one).
+is_no_copy :: proc(t: ^Type) -> bool {
+    u := underlying(t)
+    if u == nil {
+        return false
+    }
+    if u.no_copy {
+        return true
+    }
+    #partial switch u.kind {
+    case .Struct, .Union:
+        for f in u.fields {
+            if is_no_copy(f.type) {
+                return true
+            }
+        }
+    case .Array:
+        return is_no_copy(u.elem)
+    }
+    return false
 }
 
 // True when a value of type t needs non-zero default field initialization.
