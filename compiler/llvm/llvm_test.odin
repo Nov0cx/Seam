@@ -1036,3 +1036,147 @@ main :: () {
 
     expect_same_as_interp(t, "generics_dbg", src, "7 3\n")
 }
+
+@(private = "file")
+C_ABI_SOURCE :: `
+lib :: #system_library "c";
+S3  :: struct { a: u8; b: u8; c: u8; }
+F3  :: struct { x: f32; y: f32; z: f32; }
+DI  :: struct { d: f64; i: s32; }
+FD  :: struct { a: f32; b: f32; c: f64; }
+I16 :: struct { a: s64; b: s64; }
+D2  :: struct { x: f64; y: f64; }
+I24 :: struct { a: s64; b: s64; c: s64; }
+U4  :: union { i: s32; f: f32; }
+E   :: struct { }
+
+make_S3  :: (seed: s32) -> S3 #foreign lib;
+check_S3 :: (v: S3, seed: s32) -> s32 #foreign lib;
+make_F3  :: (seed: s32) -> F3 #foreign lib;
+check_F3 :: (v: F3, seed: s32) -> s32 #foreign lib;
+make_DI  :: (seed: s32) -> DI #foreign lib;
+check_DI :: (v: DI, seed: s32) -> s32 #foreign lib;
+make_FD  :: (seed: s32) -> FD #foreign lib;
+check_FD :: (v: FD, seed: s32) -> s32 #foreign lib;
+make_I24 :: (seed: s32) -> I24 #foreign lib;
+check_I24 :: (v: I24, seed: s32) -> s32 #foreign lib;
+check_U4 :: (v: U4) -> s32 #foreign lib;
+empty    :: (e: E, x: s32) #foreign lib;
+small    :: (a: u8, b: s16, c: bool) -> s8 #foreign lib;
+many     :: (a: I16, b: I16, c: I16, d: I16, e: D2, f: s64, g: f64, h: I16) -> s64 #foreign lib;
+`
+
+// System V x86-64 classification. The expected signatures are clang's for the same C declarations
+// (clang --target=x86_64-linux-gnu -S -emit-llvm), except that clang writes ptr for a pointer eightbyte.
+@(test)
+c_abi_sys_v_signatures :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    m := compile_to_ir(t, C_ABI_SOURCE)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{c_target = .Sys_V})
+    testing.expect(t, ok)
+    expected := []string{
+        `declare i24 @"make_S3"(i32)`,
+        `declare i32 @"check_S3"(i24, i32)`,
+        `declare { <2 x float>, float } @"make_F3"(i32)`,
+        `declare i32 @"check_F3"(<2 x float>, float, i32)`,
+        `declare { double, i32 } @"make_DI"(i32)`,
+        `declare i32 @"check_DI"(double, i32, i32)`,
+        `declare { <2 x float>, double } @"make_FD"(i32)`,
+        `declare i32 @"check_FD"(<2 x float>, double, i32)`,
+        `declare void @"make_I24"(ptr sret(%struct.I24) align 8, i32)`,
+        `declare i32 @"check_I24"(ptr byval(%struct.I24) align 8, i32)`,
+        `declare i32 @"check_U4"(i32)`,
+        `declare void @"empty"(i32)`,
+        `declare signext i8 @"small"(i8 zeroext, i16 signext, i8 zeroext)`,
+        `declare i64 @"many"(i64, i64, i64, i64, i64, i64, ptr byval(%struct.I16) align 8, double, double, i64, double, ptr byval(%struct.I16) align 8)`,
+    }
+    for line in expected {
+        testing.expectf(t, strings.contains(ll, line), "missing: %s", line)
+    }
+}
+
+// Windows x64: aggregates of 1, 2, 4 or 8 bytes in an integer, all others by pointer; no extension attributes.
+@(test)
+c_abi_win64_signatures :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    m := compile_to_ir(t, C_ABI_SOURCE)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{c_target = .Win64})
+    testing.expect(t, ok)
+    expected := []string{
+        `declare void @"make_S3"(ptr sret(%struct.S3) align 1, i32)`,
+        `declare i32 @"check_S3"(ptr, i32)`,
+        `declare void @"make_F3"(ptr sret(%struct.F3) align 4, i32)`,
+        `declare void @"make_DI"(ptr sret(%struct.DI) align 8, i32)`,
+        `declare i32 @"check_DI"(ptr, i32)`,
+        `declare i32 @"check_U4"(i32)`,
+        `declare void @"empty"(i32)`,
+        `declare i8 @"small"(i8, i16, i8)`,
+        `declare i64 @"many"(ptr, ptr, ptr, ptr, ptr, i64, double, ptr)`,
+    }
+    for line in expected {
+        testing.expectf(t, strings.contains(ll, line), "missing: %s", line)
+    }
+}
+
+// The C calling convention code of both targets is valid LLVM IR: exports, calls with every
+// kind of argument and result, and a call through a #c_call procedure value.
+@(test)
+c_abi_ir_compiles :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    clang, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+    src := strings.concatenate({
+        C_ABI_SOURCE,
+        `
+export_F3 :: (v: F3, d: DI, big: I24, e: E, u: U4) -> FD #export #c_call {
+    r: FD;
+    r.c = d.d + cast(f64) big.a + v.x + u.f;
+    return r;
+}
+export_I24 :: (seed: s32, b: u8) -> I24 #export #c_call {
+    r: I24;
+    r.a = seed + cast(s32) b;
+    return r;
+}
+export_small :: (a: u8, b: s16) -> s8 #export #c_call { return cast(s8) (cast(s16) a + b); }
+
+main :: () {
+    f3 := make_F3(1);
+    di := make_DI(2);
+    big := make_I24(3);
+    e: E;
+    u: U4;
+    fd := export_F3(f3, di, big, e, u);
+    p := export_I24;
+    big = p(4, 5);
+    x: I16;
+    y: D2;
+    print("% % % %\n", fd.c, check_I24(big, 1), many(x, x, x, x, y, 7, 0.5, x), small(1, 2, true));
+}
+`,
+    })
+    m   := compile_to_ir(t, src)
+    dir := make_test_dir(t, "c_abi_ir")
+    defer os.remove_all(dir)
+    for target in ([?]C_Target{.Win64, .Sys_V}) {
+        diags: diag.Diagnostics
+        diag.init(&diags)
+        ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, c_target = target})
+        testing.expect(t, ok)
+        ll_path, _ := os.join_path({dir, fmt.tprintf("abi_%v.ll", target)}, context.temp_allocator)
+        obj_path   := strings.concatenate({ll_path, ".o"})
+        testing.expect(t, os.write_entire_file(ll_path, transmute([]byte)ll) == nil)
+        triple                := target == .Win64 ? "--target=x86_64-pc-windows-msvc" : "--target=x86_64-unknown-linux-gnu"
+        state, _, stderr, err := os.process_exec({command = {clang, "-c", "-Wno-override-module", triple, ll_path, "-o", obj_path}}, context.temp_allocator)
+        testing.expectf(t, err == nil && state.exit_code == 0, "clang rejects the %v IR:\n%s", target, string(stderr))
+    }
+}

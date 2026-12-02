@@ -24,6 +24,7 @@ Emit_Options :: struct {
     emit_debug:       bool, // emit DICompileUnit, DIFile, DISubprogram, DILocation
     release:          bool, // sets isOptimized in DICompileUnit
     debug_format:     Debug_Format,
+    c_target:         C_Target, // calling convention of #c_call procedures
 }
 
 DEFAULT_EMIT_OPTIONS :: Emit_Options{
@@ -88,6 +89,10 @@ Emitter :: struct {
     p:                ^ir.Proc,
     next_temp:        int,
     cur_dbg_id:       int, // 0 when no !dbg attachment
+    // C calling convention.
+    abi_cache:        map[^types.Type]^C_Abi,
+    abi_allocas:      strings.Builder, // entry block allocas for C argument copies: %abi.N
+    next_abi:         int,
 }
 
 // Emits LLVM IR text for m. Returns ok == false if entry point checks fail.
@@ -135,6 +140,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         prof_unlikely_id = -1,
         loc_map          = make(map[Loc_Key]int, context.temp_allocator),
         locs             = make([dynamic]Loc_Entry, context.temp_allocator),
+        abi_cache        = make(map[^types.Type]^C_Abi, context.temp_allocator),
     }
 
     collect_source_files(&e)
@@ -363,24 +369,161 @@ emit_foreign_decls :: proc(e: ^Emitter) {
             continue
         }
         seen[p.c_name] = true
+        abi := proc_c_abi(e, p.type)
         strings.write_string(&e.b, "declare ")
-        write_proc_return_type(e, p.type)
+        write_abi_return_type(e, p.type, abi)
         strings.write_byte(&e.b, ' ')
         write_proc_name(&e.b, p)
         strings.write_byte(&e.b, '(')
-        for pt, i in p.type.params {
-            if i > 0 {
-                strings.write_string(&e.b, ", ")
-            }
-            write_type(e, pt)
-        }
-        if p.type.c_variadic {
-            strings.write_string(&e.b, len(p.type.params) > 0 ? ", ..." : "...")
-        }
+        write_abi_params(e, p.type, abi, names = false)
         strings.write_string(&e.b, ")\n")
     }
     if len(seen) > 0 {
         strings.write_byte(&e.b, '\n')
+    }
+}
+
+// The C calling convention of a #c_call procedure type. nil for Seam procedure types.
+@(private = "file")
+proc_c_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^C_Abi {
+    pt := types.underlying(t)
+    if !pt.c_call {
+        return nil
+    }
+    if abi, ok := e.abi_cache[pt]; ok {
+        return abi
+    }
+    abi := new(C_Abi, context.temp_allocator)
+    abi^ = c_abi(e.opts.c_target, pt, context.temp_allocator)
+    e.abi_cache[pt] = abi
+    return abi
+}
+
+// A stack copy for a C argument or result in the entry block: %abi.N. Large enough for the coerce type.
+@(private = "file")
+abi_temp :: proc(e: ^Emitter, t: ^types.Type) -> int {
+    id := e.next_abi
+    e.next_abi += 1
+    fmt.sbprintf(&e.abi_allocas, "    %%abi.%d = alloca [%d x i8], align %d\n", id, max(t.size, 16), max(t.align, 8))
+    return id
+}
+
+@(private = "file")
+write_abi_return_type :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi) {
+    if abi == nil || len(pt.results) != 1 {
+        write_proc_return_type(e, pt)
+        return
+    }
+    switch abi.ret.kind {
+    case .Direct:
+        if abi.ret.ext != "" {
+            fmt.sbprintf(&e.b, "%s ", abi.ret.ext)
+        }
+        write_type(e, pt.results[0])
+    case .Coerce:
+        strings.write_string(&e.b, abi.ret.coerce)
+    case .Indirect, .Ignore:
+        strings.write_string(&e.b, "void")
+    }
+}
+
+// The parameter list of a procedure type: with the C calling convention when abi is not nil.
+// names writes the parameter names of a definition: %rN for direct parameters, %abi.pN for the others.
+@(private = "file")
+write_abi_params :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi, names: bool) {
+    pt := types.underlying(pt)
+    n  := 0
+    sep :: proc(e: ^Emitter, n: ^int) {
+        if n^ > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        n^ += 1
+    }
+    if abi != nil && len(pt.results) == 1 && abi.ret.kind == .Indirect {
+        sep(e, &n)
+        strings.write_string(&e.b, "ptr sret(")
+        write_type(e, pt.results[0])
+        fmt.sbprintf(&e.b, ") align %d", abi.ret.align)
+        if names {
+            strings.write_string(&e.b, " %abi.sret")
+        }
+    }
+    for t, i in pt.params {
+        kind := abi != nil ? abi.params[i].kind : Abi_Kind.Direct
+        if kind == .Ignore {
+            continue
+        }
+        sep(e, &n)
+        switch kind {
+        case .Direct, .Ignore:
+            write_type(e, t)
+            if abi != nil && abi.params[i].ext != "" {
+                fmt.sbprintf(&e.b, " %s", abi.params[i].ext)
+            }
+            if names {
+                fmt.sbprintf(&e.b, " %%r%d", i)
+            }
+            continue
+        case .Coerce:
+            a := abi.params[i]
+            for part, k in a.parts[:a.count] {
+                if k > 0 {
+                    strings.write_string(&e.b, ", ")
+                }
+                strings.write_string(&e.b, part)
+                if names {
+                    fmt.sbprintf(&e.b, " %%abi.p%d.%d", i, k)
+                }
+            }
+            continue
+        case .Indirect:
+            if abi.params[i].byval {
+                strings.write_string(&e.b, "ptr byval(")
+                write_type(e, t)
+                fmt.sbprintf(&e.b, ") align %d", abi.params[i].align)
+            } else {
+                strings.write_string(&e.b, "ptr")
+            }
+        }
+        if names {
+            fmt.sbprintf(&e.b, " %%abi.p%d", i)
+        }
+    }
+    if pt.c_variadic {
+        sep(e, &n)
+        strings.write_string(&e.b, "...")
+    }
+}
+
+// Entry block code of a #c_call procedure: makes the Seam parameter registers from the C parameters.
+@(private = "file")
+emit_abi_param_entry :: proc(e: ^Emitter, p: ^ir.Proc, abi: ^C_Abi) {
+    for t, i in p.type.params {
+        a := abi.params[i]
+        switch a.kind {
+        case .Direct:
+        case .Coerce:
+            tmp := abi_temp(e, t)
+            if a.count == 1 {
+                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%abi.%d\n", a.coerce, i, tmp)
+            } else {
+                fmt.sbprintf(&e.b, "    %%abi.p%d.s = insertvalue %s poison, %s %%abi.p%d.0, 0\n", i, a.coerce, a.parts[0], i)
+                fmt.sbprintf(&e.b, "    %%abi.p%d.v = insertvalue %s %%abi.p%d.s, %s %%abi.p%d.1, 1\n", i, a.coerce, i, a.parts[1], i)
+                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.v, ptr %%abi.%d\n", a.coerce, i, tmp)
+            }
+            fmt.sbprintf(&e.b, "    %%r%d = load ", i)
+            write_type(e, t)
+            fmt.sbprintf(&e.b, ", ptr %%abi.%d\n", tmp)
+        case .Indirect:
+            fmt.sbprintf(&e.b, "    %%r%d = load ", i)
+            write_type(e, t)
+            fmt.sbprintf(&e.b, ", ptr %%abi.p%d\n", i)
+        case .Ignore:
+            tmp := abi_temp(e, t)
+            fmt.sbprintf(&e.b, "    %%r%d = load ", i)
+            write_type(e, t)
+            fmt.sbprintf(&e.b, ", ptr %%abi.%d\n", tmp)
+        }
     }
 }
 
@@ -474,26 +617,43 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     e.p = p
     e.next_temp = 0
     e.cur_dbg_id = 0
+    e.next_abi = 0
+    e.abi_allocas = strings.builder_make(context.temp_allocator)
+    abi := proc_c_abi(e, p.type)
+
+    // The body first: C calls and returns add copies to the entry block.
+    out := e.b
+    e.b = strings.builder_make(context.temp_allocator)
+    for block, bi in p.blocks {
+        fmt.sbprintf(&e.b, "b%d:\n", bi)
+        for instr in block.instrs {
+            if e.debug_enabled {
+                e.cur_dbg_id = get_loc_id(e, e.proc_sp_ids[proc_idx], instr.span)
+            }
+            emit_instr(e, instr)
+        }
+    }
+    body := strings.to_string(e.b)
+    e.b = strings.builder_make(context.temp_allocator)
+    e.cur_dbg_id = 0
+    if abi != nil {
+        emit_abi_param_entry(e, p, abi)
+    }
+    param_entry := strings.to_string(e.b)
+    e.b = out
 
     strings.write_string(&e.b, p.export ? "define dso_local " : "define internal ")
-    write_proc_return_type(e, p.type)
+    write_abi_return_type(e, p.type, abi)
     strings.write_byte(&e.b, ' ')
     write_proc_name(&e.b, p)
     strings.write_byte(&e.b, '(')
-    for pt, i in p.type.params {
-        if i > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        write_type(e, pt)
-        fmt.sbprintf(&e.b, " %%r%d", i)
-    }
+    write_abi_params(e, p.type, abi, names = true)
     if ir.has_context_param(e.m, p.type) {
         if len(p.type.params) > 0 {
             strings.write_string(&e.b, ", ")
         }
         fmt.sbprintf(&e.b, "ptr %%r%d", ir.context_param(p))
     }
-    // @Incomplete: #c_call procedures follow the C struct passing rules after the C interop step.
     strings.write_string(&e.b, ") uwtable")
     if p.cold {
         strings.write_string(&e.b, " cold")
@@ -515,17 +675,10 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
             fmt.sbprintf(&e.b, ", align %d\n", max(s.type.align, 1))
         }
     }
+    strings.write_string(&e.b, strings.to_string(e.abi_allocas))
+    strings.write_string(&e.b, param_entry)
     strings.write_string(&e.b, "    br label %b0\n")
-
-    for block, bi in p.blocks {
-        fmt.sbprintf(&e.b, "b%d:\n", bi)
-        for instr in block.instrs {
-            if e.debug_enabled {
-                e.cur_dbg_id = get_loc_id(e, e.proc_sp_ids[proc_idx], instr.span)
-            }
-            emit_instr(e, instr)
-        }
-    }
+    strings.write_string(&e.b, body)
     strings.write_string(&e.b, "}\n\n")
 }
 
@@ -1268,28 +1421,75 @@ conv_source_type :: proc(e: ^Emitter, instr: ir.Instr) -> ^types.Type {
 @(private = "file")
 emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     callee_type := types.underlying(value_type(e, instr.args[0]))
+    abi         := proc_c_abi(e, callee_type)
+    args        := instr.args[1:]
+    ret_kind    := Abi_Kind.Direct
+    if abi != nil && len(callee_type.results) == 1 {
+        ret_kind = abi.ret.kind
+    }
+
+    // Copies for C parameters that do not pass directly: the id of the %t load or the %abi copy.
+    ids  := make([]int, len(callee_type.params), context.temp_allocator)
+    sret := -1
+    if abi != nil {
+        if ret_kind == .Indirect {
+            sret = abi_temp(e, callee_type.results[0])
+        }
+        for t, i in callee_type.params {
+            #partial switch abi.params[i].kind {
+            case .Coerce:
+                // The parts load from the copy at offsets 0 and 8: %t<id> and %t<id + 2>.
+                a   := abi.params[i]
+                tmp := abi_temp(e, t)
+                emit_store_to_abi(e, args[i], t, fmt.tprintf("%%abi.%d", tmp))
+                ids[i] = next_tmp(e)
+                fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%abi.%d", ids[i], a.parts[0], tmp)
+                write_dbg_end(e)
+                if a.count == 2 {
+                    gep := next_tmp(e)
+                    fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %%abi.%d, i64 8", gep, tmp)
+                    write_dbg_end(e)
+                    fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%t%d", next_tmp(e), a.parts[1], gep)
+                    write_dbg_end(e)
+                }
+            case .Indirect:
+                ids[i] = abi_temp(e, t)
+                emit_store_to_abi(e, args[i], t, fmt.tprintf("%%abi.%d", ids[i]))
+            }
+        }
+    }
+
+    res := -1
     strings.write_string(&e.b, "    ")
     if instr.dst != ir.NO_REG {
-        fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
+        switch ret_kind {
+        case .Direct:
+            fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
+        case .Coerce:
+            res = next_tmp(e)
+            fmt.sbprintf(&e.b, "%%t%d = ", res)
+        case .Indirect, .Ignore:
+        }
     }
     strings.write_string(&e.b, "call ")
-    write_proc_return_type(e, callee_type)
+    write_abi_return_type(e, callee_type, abi)
     if callee_type.c_variadic {
         // A varargs call names the function type.
         strings.write_string(&e.b, " (")
-        for pt in callee_type.params {
-            write_type(e, pt)
-            strings.write_string(&e.b, ", ")
-        }
-        strings.write_string(&e.b, "...)")
+        write_abi_params(e, callee_type, abi, names = false)
+        strings.write_byte(&e.b, ')')
     }
     strings.write_byte(&e.b, ' ')
     write_value(e, instr.args[0], callee_type)
     strings.write_byte(&e.b, '(')
-    for arg, i in instr.args[1:] {
-        if i > 0 {
-            strings.write_string(&e.b, ", ")
-        }
+    n := 0
+    if sret >= 0 {
+        strings.write_string(&e.b, "ptr sret(")
+        write_type(e, callee_type.results[0])
+        fmt.sbprintf(&e.b, ") align %d %%abi.%d", abi.ret.align, sret)
+        n += 1
+    }
+    for arg, i in args {
         pt: ^types.Type
         switch {
         case i < len(callee_type.params):
@@ -1299,11 +1499,71 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         case:
             pt = e.m.context_ptr
         }
-        write_type(e, pt)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, arg, pt)
+        a := Abi_Arg{kind = .Direct}
+        if abi != nil && i < len(callee_type.params) {
+            a = abi.params[i]
+        }
+        if a.kind == .Ignore {
+            continue
+        }
+        if n > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        n += 1
+        switch a.kind {
+        case .Direct, .Ignore:
+            write_type(e, pt)
+            if a.ext != "" {
+                fmt.sbprintf(&e.b, " %s", a.ext)
+            }
+            strings.write_byte(&e.b, ' ')
+            write_value(e, arg, pt)
+        case .Coerce:
+            fmt.sbprintf(&e.b, "%s %%t%d", a.parts[0], ids[i])
+            if a.count == 2 {
+                fmt.sbprintf(&e.b, ", %s %%t%d", a.parts[1], ids[i] + 2)
+            }
+        case .Indirect:
+            if a.byval {
+                strings.write_string(&e.b, "ptr byval(")
+                write_type(e, pt)
+                fmt.sbprintf(&e.b, ") align %d %%abi.%d", a.align, ids[i])
+            } else {
+                fmt.sbprintf(&e.b, "ptr %%abi.%d", ids[i])
+            }
+        }
     }
     strings.write_byte(&e.b, ')')
+    write_dbg_end(e)
+
+    if instr.dst == ir.NO_REG {
+        return
+    }
+    #partial switch ret_kind {
+    case .Coerce:
+        tmp := abi_temp(e, instr.type)
+        fmt.sbprintf(&e.b, "    store %s %%t%d, ptr %%abi.%d", abi.ret.coerce, res, tmp)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
+        write_type(e, instr.type)
+        fmt.sbprintf(&e.b, ", ptr %%abi.%d", tmp)
+        write_dbg_end(e)
+    case .Indirect:
+        fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
+        write_type(e, instr.type)
+        fmt.sbprintf(&e.b, ", ptr %%abi.%d", sret)
+        write_dbg_end(e)
+    }
+}
+
+// Stores a Seam value to a C argument copy.
+@(private = "file")
+emit_store_to_abi :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, ptr: string) {
+    strings.write_string(&e.b, "    store ")
+    write_type(e, t)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, v, t)
+    fmt.sbprintf(&e.b, ", ptr %s", ptr)
     write_dbg_end(e)
 }
 
@@ -1434,11 +1694,31 @@ emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
         strings.write_string(&e.b, "    ret void")
         write_dbg_end(e)
     case 1:
-        strings.write_string(&e.b, "    ret ")
-        write_type(e, results[0])
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[0], results[0])
-        write_dbg_end(e)
+        abi  := proc_c_abi(e, e.p.type)
+        kind := abi != nil ? abi.ret.kind : Abi_Kind.Direct
+        switch kind {
+        case .Direct:
+            strings.write_string(&e.b, "    ret ")
+            write_type(e, results[0])
+            strings.write_byte(&e.b, ' ')
+            write_value(e, instr.args[0], results[0])
+            write_dbg_end(e)
+        case .Coerce:
+            tmp := abi_temp(e, results[0])
+            emit_store_to_abi(e, instr.args[0], results[0], fmt.tprintf("%%abi.%d", tmp))
+            t := next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%abi.%d", t, abi.ret.coerce, tmp)
+            write_dbg_end(e)
+            fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret.coerce, t)
+            write_dbg_end(e)
+        case .Indirect:
+            emit_store_to_abi(e, instr.args[0], results[0], "%abi.sret")
+            strings.write_string(&e.b, "    ret void")
+            write_dbg_end(e)
+        case .Ignore:
+            strings.write_string(&e.b, "    ret void")
+            write_dbg_end(e)
+        }
     case:
         prev := -1
         for rt, i in results {

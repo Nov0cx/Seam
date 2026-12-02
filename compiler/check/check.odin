@@ -23,6 +23,7 @@ Timings :: struct {
 
 Options :: struct {
     module_paths:     []string,      // extra -module-path directories
+    library_paths:    []string,      // directories for '#library' after the directory of the declaring file
     std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
     source_allocator: mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
@@ -1324,27 +1325,32 @@ resolve_library :: proc(c: ^Checker, e: ^Entity, d: ^ast.Directive) {
     e.type = types.t_void
 }
 
-// The file of '#library "path"': path is relative to the declaring file, without the extension.
+// The file of '#library "path"': path is relative to the declaring file or a library path, without the extension.
 // Windows uses path.lib; other systems use path.a, else path.so.
 @(private)
 find_library_file :: proc(c: ^Checker, name: string) -> (path: string, found: bool) {
-    dir, _ := os.split_path(c.file.path)
-    base   := name
-    if dir != "" {
-        base, _ = os.join_path({dir, name}, context.temp_allocator)
-    }
+    file_dir, _ := os.split_path(c.file.path)
     when ODIN_OS == .Windows {
         exts := []string{".lib"}
     } else {
         exts := []string{".a", ".so"}
     }
-    for ext in exts {
-        cand := strings.concatenate({base, ext}, context.temp_allocator)
-        if is_regular_file(cand) {
-            if abs, err := os.get_absolute_path(cand, context.allocator); err == nil {
-                return abs, true
+    dirs := make([dynamic]string, 0, len(c.opts.library_paths) + 1, context.temp_allocator)
+    append(&dirs, file_dir)
+    append(&dirs, ..c.opts.library_paths)
+    for dir in dirs {
+        base := name
+        if dir != "" {
+            base, _ = os.join_path({dir, name}, context.temp_allocator)
+        }
+        for ext in exts {
+            cand := strings.concatenate({base, ext}, context.temp_allocator)
+            if is_regular_file(cand) {
+                if abs, err := os.get_absolute_path(cand, context.allocator); err == nil {
+                    return abs, true
+                }
+                return strings.clone(cand), true
             }
-            return strings.clone(cand), true
         }
     }
     return "", false

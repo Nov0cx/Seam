@@ -248,7 +248,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
   - [x] `#c_variadic` with C default promotions
   - [x] `#export "name"`
-  - [ ] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
+  - [x] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
   - [ ] `#c_layout`, `#bits N` with the target C bitfield layout
 - [ ] Standard modules (zlib)
   - [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
@@ -264,7 +264,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
 - [ ] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
 - [ ] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decide: wait for these producers too, or keep the error.
-- [ ] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
+- [x] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
 - [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
 
 ### Phase 2: Compile-time

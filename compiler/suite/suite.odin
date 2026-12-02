@@ -252,8 +252,25 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         return false
     }
 
+    llvm_only := is_llvm_only(file.text)
+    if llvm_only && !have_clang {
+        return true
+    }
+
+    // A C file next to the program becomes a static library that '#library' finds.
+    library_paths: []string
+    c_path := strings.concatenate({strings.trim_suffix(path, ".sm"), ".c"}, alloc)
+    if have_clang && os.exists(c_path) {
+        if lib_err := build_c_library(clang_exe, c_path, tmp_dir, alloc); lib_err != "" {
+            add_failure(s, path, "c-library", lib_err, out_alloc)
+            return false
+        }
+        library_paths = {tmp_dir}
+    }
+
     checked := check.check_file(file, root, &diags, alloc, check.Options{
         module_paths     = module_paths,
+        library_paths    = library_paths,
         source_allocator = alloc,
         parse_allocator  = alloc,
     })
@@ -269,7 +286,7 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     }
 
     // 1. Interpreter run, unless the program calls C ('// suite: llvm-only').
-    if !is_llvm_only(file.text) {
+    if !llvm_only {
         interp_diags: diag.Diagnostics
         diag.init(&interp_diags, alloc)
         interp_out := strings.builder_make(alloc)
@@ -325,6 +342,43 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     }
 
     return true
+}
+
+// Compiles c_path with clang into a static library in out_dir: <name>.lib made by llvm-lib on Windows,
+// <name>.a made by llvm-ar on other systems. The archive tool is next to clang.
+@(private = "file")
+build_c_library :: proc(clang_exe, c_path, out_dir: string, alloc: runtime.Allocator) -> (err_msg: string) {
+    _, file_name := os.split_path(c_path)
+    stem         := strings.trim_suffix(file_name, ".c")
+    obj_ext      := ODIN_OS == .Windows ? ".obj" : ".o"
+    lib_ext      := ODIN_OS == .Windows ? ".lib" : ".a"
+    obj, _       := os.join_path({out_dir, strings.concatenate({stem, obj_ext}, alloc)}, alloc)
+    lib, _       := os.join_path({out_dir, strings.concatenate({stem, lib_ext}, alloc)}, alloc)
+
+    run :: proc(cmd: []string, alloc: runtime.Allocator) -> string {
+        state, _, stderr, exec_err := os.process_exec({command = cmd}, alloc)
+        if exec_err != nil {
+            return fmt.tprintf("cannot run '%s': %v", cmd[0], exec_err)
+        }
+        if state.exit_code != 0 {
+            return fmt.tprintf("'%s' failed (exit %d):\n%s", cmd[0], state.exit_code, strings.trim_space(string(stderr)))
+        }
+        return ""
+    }
+    if msg := run({clang_exe, "-c", "-O1", "-Wall", "-Werror", c_path, "-o", obj}, alloc); msg != "" {
+        return msg
+    }
+    clang_dir, _ := os.split_path(clang_exe)
+    tool_name    := ODIN_OS == .Windows ? "llvm-lib" : "llvm-ar"
+    tool         := tool_name
+    if clang_dir != "" {
+        tool, _ = os.join_path({clang_dir, tool_name}, alloc)
+    }
+    when ODIN_OS == .Windows {
+        return run({tool, "/nologo", strings.concatenate({"/out:", lib}, alloc), obj}, alloc)
+    } else {
+        return run({tool, "rcs", lib, obj}, alloc)
+    }
 }
 
 // True when a line of text is '// suite: llvm-only'. Such a program calls C and runs only as an LLVM build.
