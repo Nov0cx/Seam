@@ -196,7 +196,11 @@ init_module :: proc(interp: ^Interp) -> bool {
 
     // Pass 2: write global initializers.
     for g, i in m.globals {
-        write_const_mem(interp, interp.globals[i], g.value, g.type)
+        if g.data != nil {
+            write_const_data(interp, interp.globals[i], g.data)
+        } else {
+            write_const_mem(interp, interp.globals[i], g.value, g.type)
+        }
     }
 
     // Precompute frame layouts for all procedures.
@@ -223,6 +227,21 @@ write_const_bits :: proc(interp: ^Interp, unit: uintptr, val: ir.Value, f: types
     v := eval_scalar(interp, nil, val, f.type) << u64(f.bit_offset)
     old = (old & ~mask) | (v & mask)
     mem.copy(rawptr(unit), &old, size)
+}
+
+@(private = "file")
+write_const_data :: proc(interp: ^Interp, addr: uintptr, data: ^ir.Const_Data) {
+    mem.copy(rawptr(addr), raw_data(data.bytes), len(data.bytes))
+    for r in data.relocs {
+        ptr: u64
+        #partial switch t in r.target {
+        case ir.Global:
+            ptr = u64(interp.globals[t] + uintptr(r.addend))
+        case ir.Proc_Ref:
+            ptr = eval_scalar(interp, nil, r.target, nil)
+        }
+        mem.copy(rawptr(addr + uintptr(r.offset)), &ptr, size_of(ptr))
+    }
 }
 
 @(private = "file")

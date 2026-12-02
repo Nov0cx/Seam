@@ -72,6 +72,10 @@ verify_global :: proc(v: ^Verifier, idx: int, g: Global_Info) {
         verror(v, "global g%d (%s): invalid type", idx, g.name)
         return
     }
+    if g.data != nil {
+        verify_data(v, idx, g)
+        return
+    }
     if g.value == nil {
         return
     }
@@ -111,6 +115,41 @@ verify_global :: proc(v: ^Verifier, idx: int, g: Global_Info) {
         pv := Proc_Verifier{v = v}
         if !check_value(&pv, g.value, g.type) {
             verror(v, "global g%d (%s): initializer type does not match %s", idx, g.name, type_str(g.type))
+        }
+    }
+}
+
+@(private = "file")
+verify_data :: proc(v: ^Verifier, idx: int, g: Global_Info) {
+    if g.value != nil {
+        verror(v, "global g%d (%s): global has both an initializer value and data", idx, g.name)
+    }
+    if len(g.data.bytes) != g.type.size {
+        verror(v, "global g%d (%s): data has %d bytes, expected %d", idx, g.name, len(g.data.bytes), g.type.size)
+        return
+    }
+    end := 0
+    for r, i in g.data.relocs {
+        if r.offset < end || r.offset % types.POINTER_SIZE != 0 || r.offset + types.POINTER_SIZE > len(g.data.bytes) {
+            verror(v, "global g%d (%s): relocation %d at offset %d is not aligned, in order and in range", idx, g.name, i, r.offset)
+            continue
+        }
+        end = r.offset + types.POINTER_SIZE
+        #partial switch t in r.target {
+        case Global:
+            if int(t) >= len(v.m.globals) {
+                verror(v, "global g%d (%s): relocation %d target g%d out of range", idx, g.name, i, t)
+            } else if r.addend < 0 || r.addend > v.m.globals[t].type.size {
+                verror(v, "global g%d (%s): relocation %d addend %d is outside g%d", idx, g.name, i, r.addend, t)
+            }
+        case Proc_Ref:
+            if int(t) >= len(v.m.procs) {
+                verror(v, "global g%d (%s): relocation %d target proc %d out of range", idx, g.name, i, t)
+            } else if r.addend != 0 {
+                verror(v, "global g%d (%s): relocation %d to a procedure has an addend", idx, g.name, i)
+            }
+        case:
+            verror(v, "global g%d (%s): relocation %d target must be a global or a procedure", idx, g.name, i)
         }
     }
 }

@@ -608,6 +608,11 @@ emit_globals :: proc(e: ^Emitter) {
             strings.write_string(&e.b, "i8 0, align 1\n")
             continue
         }
+        if g.data != nil {
+            write_data_init(e, g.data)
+            fmt.sbprintf(&e.b, ", align %d\n", max(g.type.align, 1))
+            continue
+        }
         write_type(e, g.type)
         strings.write_byte(&e.b, ' ')
         if g.value == nil {
@@ -618,6 +623,61 @@ emit_globals :: proc(e: ^Emitter) {
         fmt.sbprintf(&e.b, ", align %d\n", max(g.type.align, 1))
     }
     strings.write_byte(&e.b, '\n')
+}
+
+// Writes data as a packed literal struct of byte arrays and pointers: <{ [n x i8] c"...", ptr @g, ... }>.
+// Accesses use the Seam type of the global; the pointer is opaque.
+@(private = "file")
+write_data_init :: proc(e: ^Emitter, data: ^ir.Const_Data) {
+    Part :: struct {
+        lo, hi: int, // a byte run; hi < 0 marks the pointer of relocs[lo]
+    }
+    parts := make([dynamic]Part, context.temp_allocator)
+    pos   := 0
+    for r, i in data.relocs {
+        if r.offset > pos {
+            append(&parts, Part{pos, r.offset})
+        }
+        append(&parts, Part{i, -1})
+        pos = r.offset + types.POINTER_SIZE
+    }
+    if pos < len(data.bytes) {
+        append(&parts, Part{pos, len(data.bytes)})
+    }
+
+    strings.write_string(&e.b, "<{ ")
+    for part, i in parts {
+        if i > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        if part.hi >= 0 {
+            fmt.sbprintf(&e.b, "[%d x i8]", part.hi - part.lo)
+        } else {
+            strings.write_string(&e.b, "ptr")
+        }
+    }
+    strings.write_string(&e.b, " }> <{ ")
+    for part, i in parts {
+        if i > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        if part.hi >= 0 {
+            fmt.sbprintf(&e.b, "[%d x i8] c\"", part.hi - part.lo)
+            write_escaped(&e.b, string(data.bytes[part.lo:part.hi]))
+            strings.write_byte(&e.b, '"')
+            continue
+        }
+        r := data.relocs[part.lo]
+        strings.write_string(&e.b, "ptr ")
+        if r.addend != 0 {
+            strings.write_string(&e.b, "getelementptr (i8, ptr ")
+            write_value(e, r.target, nil)
+            fmt.sbprintf(&e.b, ", i64 %d)", r.addend)
+        } else {
+            write_value(e, r.target, nil)
+        }
+    }
+    strings.write_string(&e.b, " }>")
 }
 
 @(private = "file")

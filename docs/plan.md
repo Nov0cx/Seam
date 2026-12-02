@@ -265,7 +265,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 - [ ] `#run expr` and `#run -> T { }` in the interpreter
   - [x] `seam run` builds an executable with LLVM and runs it; the interpreter runs only `#run` code and the test suite
-  - [ ] Seam IR: data globals (bytes and relocations) in the verifier, printer, interpreter and LLVM backend
+  - [x] Seam IR: data globals (bytes and relocations) in the verifier, printer, interpreter and LLVM backend
   - [ ] Interpreter machine: run a procedure, read its result, query memory regions; limits: step count and memory, with an error at the `#run` location
   - [ ] Procedure body state in the checker; lazy lowering of only the reachable procedures and globals (`lower_run`)
   - [ ] Checker: `#run expr`, `#run -> T { }`, `#run { }`, file-scope `#run f();`; wait for callee bodies; cycles are errors

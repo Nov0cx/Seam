@@ -53,11 +53,17 @@ make_test_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> s
 // Builds and runs text via LLVM (both -O0 debug and -O2 release) and asserts that
 // both outputs match the IR interpreter and expected output.
 @(private = "file")
-expect_same_as_interp :: proc(t: ^testing.T, name: string, text: string, expected: string, loc := #caller_location) {
+expect_same_as_interp :: proc(t: ^testing.T, name: string, text: string, expected: string, patch: proc(m: ^ir.Module) = nil, loc := #caller_location) {
     context.allocator = context.temp_allocator
     defer free_all(context.temp_allocator)
 
     m := compile_to_ir(t, text, fmt.tprintf("%s.sm", name), loc)
+    if patch != nil {
+        patch(m)
+        if err, valid := ir.verify(m); !valid {
+            testing.fail_now(t, err, loc)
+        }
+    }
 
     // Interpreter oracle.
     interp_diags: diag.Diagnostics
@@ -1179,4 +1185,62 @@ main :: () {
         state, _, stderr, err := os.process_exec({command = {clang, "-c", "-Wno-override-module", triple, ll_path, "-o", obj_path}}, context.temp_allocator)
         testing.expectf(t, err == nil && state.exit_code == 0, "clang rejects the %v IR:\n%s", target, string(stderr))
     }
+}
+
+// Data globals: bytes with a pointer into another global and a procedure value, in the interpreter and LLVM.
+@(test)
+data_globals_with_relocations :: proc(t: ^testing.T) {
+    patch :: proc(m: ^ir.Module) {
+        target, d := -1, -1
+        for g, i in m.globals {
+            switch g.name {
+            case "target":
+                target = i
+            case "d":
+                d = i
+            }
+        }
+        seven := -1
+        for p, i in m.procs {
+            if p.name == "seven" {
+                seven = i
+            }
+        }
+        assert(target >= 0 && d >= 0 && seven >= 0)
+        bytes := make([]byte, m.globals[d].type.size)
+        bytes[8] = 3
+        data := new(ir.Const_Data)
+        data.bytes = bytes
+        data.relocs = make([]ir.Data_Reloc, 2)
+        data.relocs[0] = {offset = 0, target = ir.Global(target), addend = 8}
+        data.relocs[1] = {offset = 16, target = ir.Proc_Ref(seven)}
+        m.globals[d].data = data
+    }
+
+    src := `
+Pair :: struct {
+    p: *s64;
+    n: s64;
+    f: () -> s64;
+}
+target: [2] s64 = .[5, 7];
+d: Pair;
+seven :: () -> s64 { return 7; }
+main :: () {
+    print("% % %\n", d.p.*, d.n, d.f());
+    target[1] = 9;
+    print("%\n", d.p.*);
+}
+`
+    expect_same_as_interp(t, "data_globals", src, "7 3 7\n9\n", patch)
+
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    m := compile_to_ir(t, src)
+    patch(m)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    text, _ := emit_module(m, &diags)
+    testing.expect(t, strings.contains(text, `= internal global <{ ptr, [8 x i8], ptr }> <{ ptr getelementptr (i8, ptr @seam.g.`), text)
+    testing.expect(t, strings.contains(text, `.target, i64 8), [8 x i8] c"\03\00\00\00\00\00\00\00", ptr @`), text)
 }

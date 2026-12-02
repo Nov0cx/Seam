@@ -15,6 +15,28 @@ to_string :: proc(m: ^Module, allocator := context.allocator) -> string {
             strings.write_string(&b, " = ")
             write_value(&b, m, g.value)
         }
+        if g.data != nil {
+            // data x"0102..." [offset: target+addend, ...]
+            strings.write_string(&b, " = data x\"")
+            for byte in g.data.bytes {
+                fmt.sbprintf(&b, "%02x", byte)
+            }
+            strings.write_byte(&b, '"')
+            if len(g.data.relocs) > 0 {
+                strings.write_string(&b, " [")
+                for r, j in g.data.relocs {
+                    if j > 0 {
+                        strings.write_string(&b, ", ")
+                    }
+                    fmt.sbprintf(&b, "%d: ", r.offset)
+                    write_value(&b, m, r.target)
+                    if r.addend != 0 {
+                        fmt.sbprintf(&b, "+%d", r.addend)
+                    }
+                }
+                strings.write_byte(&b, ']')
+            }
+        }
         strings.write_byte(&b, '\n')
     }
     for s, i in m.strings {

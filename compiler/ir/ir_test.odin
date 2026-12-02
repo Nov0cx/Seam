@@ -328,3 +328,45 @@ verify_types :: proc(t: ^testing.T) {
         expect_verify_error(t, &m, "ret value 0 does not match s64")
     }
 }
+
+@(test)
+verify_and_print_data_globals :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    s64  := types.t_s64
+    pair := types.new_struct(&table, "Pair")
+    types.set_fields(pair, {{name = "p", type = types.pointer_to(&table, s64)}, {name = "n", type = s64}})
+    arr := types.array_of(&table, s64, 2)
+
+    make_module :: proc(pair, arr: ^types.Type, data: ^Const_Data) -> ^Module {
+        m := new(Module)
+        append(&m.globals, Global_Info{name = "target", type = arr})
+        append(&m.globals, Global_Info{name = "d", type = pair, data = data})
+        return m
+    }
+
+    // The pointer goes to the second element of 'target'.
+    bytes := make([]byte, 16)
+    bytes[8] = 3
+    ok_data := Const_Data{bytes = bytes, relocs = {{offset = 0, target = Global(0), addend = 8}}}
+    m       := make_module(pair, arr, &ok_data)
+    if err, ok := verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+    testing.expect(t, strings.contains(to_string(m), `global g1 d: Pair = data x"00000000000000000300000000000000" [0: g0+8]`))
+
+    short := Const_Data{bytes = make([]byte, 8)}
+    expect_verify_error(t, make_module(pair, arr, &short), "data has 8 bytes, expected 16")
+
+    unaligned := Const_Data{bytes = bytes, relocs = {{offset = 4, target = Global(0)}}}
+    expect_verify_error(t, make_module(pair, arr, &unaligned), "relocation 0 at offset 4 is not aligned")
+
+    outside := Const_Data{bytes = bytes, relocs = {{offset = 0, target = Global(0), addend = 24}}}
+    expect_verify_error(t, make_module(pair, arr, &outside), "addend 24 is outside g0")
+
+    bad_target := Const_Data{bytes = bytes, relocs = {{offset = 0, target = Const_Int{1}}}}
+    expect_verify_error(t, make_module(pair, arr, &bad_target), "target must be a global or a procedure")
+}

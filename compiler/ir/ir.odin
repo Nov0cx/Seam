@@ -178,7 +178,21 @@ Proc :: struct {
 Global_Info :: struct {
     name:  string,
     type:  ^types.Type,
-    value: Value, // nil: zero
+    value: Value,       // nil: zero
+    data:  ^Const_Data, // the initializer as bytes; value is nil when set
+}
+
+// The bytes of a global initializer, with pointers to fill in. A #run result becomes this form.
+Const_Data :: struct {
+    bytes:  []byte, // the size of the global type; pointer fields are zero
+    relocs: []Data_Reloc,
+}
+
+// A pointer at bytes[offset:][:POINTER_SIZE]: the address of a Global plus addend, or a Proc_Ref.
+Data_Reloc :: struct {
+    offset: int,
+    target: Value, // Global or Proc_Ref
+    addend: int,   // Global only
 }
 
 // The implicit context: when context_ptr is set, each procedure whose type is not #c_call
