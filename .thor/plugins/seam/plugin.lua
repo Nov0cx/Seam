@@ -15,6 +15,7 @@ local KEYWORDS = set {
     "if", "else", "then", "ifx", "for", "return", "defer", "errdefer",
     "or_return", "or_else", "or_break", "case", "break", "continue", "struct",
     "union", "enum", "enum_flags", "using", "cast", "xx", "push_context",
+    "operator",
 }
 
 local CONSTANTS = set { "true", "false", "null", "it", "it_index", "context" }

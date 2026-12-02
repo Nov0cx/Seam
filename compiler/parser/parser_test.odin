@@ -127,6 +127,18 @@ types_and_directives :: proc(t: ^testing.T) {
 }
 
 @(test)
+operators :: proc(t: ^testing.T) {
+    expect_tree(t, "operator + :: (a: V, b: V) -> V { return a; }", "(:: (operator+) _ (proc ((a V) (b V)) -> ((_ V)) (block\n    (return a))))")
+    expect_tree(t, "operator * :: (v: V, s: float) -> V #symmetric { return v; }", "(:: (operator*) _ (proc ((v V) (s float)) -> ((_ V)) (#symmetric) (block\n    (return v))))")
+    expect_tree(t, "operator <<= :: (a: *V, n: int) {}", "(:: (operator<<=) _ (proc ((a (* V)) (n int)) -> () (block)))")
+    expect_tree(t, "operator [] :: (a: A, i: int) -> int { return 0; }", "(:: (operator[]) _ (proc ((a A) (i int)) -> ((_ int)) (block\n    (return 0))))")
+    expect_tree(t, "operator []= :: (a: *A, i: int, v: int) {}", "(:: (operator[]=) _ (proc ((a (* A)) (i int) (v int)) -> () (block)))")
+    expect_tree(t, "operator *[] :: (a: *A, i: int) -> *int { return null; }", "(:: (operator*[]) _ (proc ((a (* A)) (i int)) -> ((_ (* int))) (block\n    (return null))))")
+    expect_tree(t, "f :: () { operator - :: (a: V) -> V { return a; } }", "(:: (f) _ (proc () -> () (block\n    (:: (operator-) _ (proc ((a V)) -> ((_ V)) (block\n        (return a)))))))")
+    expect_tree(t, "g := #procedure_of_call f(1, x);", "(:= (g) _ (#procedure_of_call (call f 1 x)))")
+}
+
+@(test)
 errors :: proc(t: ^testing.T) {
     // One error per statement; parsing goes on with the next statement.
     expect_error_lines(t, "main :: () {\n    x := 1 +;\n    y := (2;\n    z := 3\n}\nok :: 1;\nbad :: ;", 2, 3, 5, 7)
@@ -140,6 +152,11 @@ errors :: proc(t: ^testing.T) {
     expect_error_lines(t, "if #likely x == { case 1; }", 1)
     expect_error_lines(t, "x := #unlikely true;", 1)
     expect_error_lines(t, "x := #cold 1;", 1)
+    expect_error_lines(t, "operator != :: (a: V, b: V) -> bool { return true; }", 1)
+    expect_error_lines(t, "operator && :: (a: V, b: V) -> bool { return true; }", 1)
+    expect_error_lines(t, "operator = :: (a: *V, b: V) {}", 1)
+    expect_error_lines(t, "operator + := (a: V, b: V) {}", 1)
+    expect_error_lines(t, "x := #procedure_of_call f;", 1)
 }
 
 // Every file in seam-sketch parses without errors.

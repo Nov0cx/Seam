@@ -91,6 +91,7 @@ Token_Kind :: enum u8 {
     True,
     False,
     Push_Context,
+    Operator,
 }
 
 Token :: struct {
@@ -151,6 +152,8 @@ keyword_kind :: proc(text: string) -> (Token_Kind, bool) {
         return .False, true
     case "push_context":
         return .Push_Context, true
+    case "operator":
+        return .Operator, true
     }
     return .Ident, false
 }
@@ -239,6 +242,7 @@ token_kind_string := [Token_Kind]string{
     .True          = "true",
     .False         = "false",
     .Push_Context  = "push_context",
+    .Operator      = "operator",
 }
 
 is_keyword :: proc(kind: Token_Kind) -> bool {

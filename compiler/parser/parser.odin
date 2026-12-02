@@ -3,6 +3,7 @@ package parser
 
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
@@ -327,8 +328,57 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Node {
     case .Case:
         error(p, p.tok, "'case' outside of a switch")
         return bad(p, lo)
+    case .Operator:
+        return parse_operator_decl(p)
     }
     return parse_simple_stmt(p)
+}
+
+// operator <op> :: (params) -> R { ... }. The name is an Ident "operator<op>", for example "operator+" or "operator[]=".
+@(private)
+parse_operator_decl :: proc(p: ^Parser) -> ^ast.Node {
+    lo := p.tok.lo
+    next(p)
+    op_tok := p.tok
+    text   := ""
+    #partial switch op_tok.kind {
+    case .Plus, .Minus, .Slash, .Percent, .Amp, .Pipe, .Caret, .Shl, .Shr, .Tilde, .Eq_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq, .Plus_Eq, .Minus_Eq, .Star_Eq, .Slash_Eq, .Percent_Eq, .Amp_Eq, .Pipe_Eq, .Caret_Eq, .Shl_Eq, .Shr_Eq:
+        text = lexer.token_kind_string[op_tok.kind]
+        next(p)
+    case .Star:
+        next(p)
+        text = "*"
+        if allow(p, .Open_Bracket) {
+            expect(p, .Close_Bracket)
+            text = "*[]"
+        }
+    case .Open_Bracket:
+        next(p)
+        expect(p, .Close_Bracket)
+        text = "[]"
+        if allow(p, .Eq) {
+            text = "[]="
+        }
+    case .Not_Eq:
+        error(p, op_tok, "'operator !=' cannot be declared: 'operator ==' gives '!='")
+        next(p)
+    case .Eq, .Amp_Amp, .Pipe_Pipe, .Bang:
+        error(p, op_tok, "the operator '%s' cannot be overloaded", op_tok.text)
+        next(p)
+    case:
+        error(p, op_tok, "expected an operator after 'operator', found %s", describe(p, op_tok))
+    }
+    name := new_node(p, ast.Ident, op_tok.lo)
+    name.name = text == "" ? "_" : strings.concatenate({"operator", text}, p.allocator)
+    if !at(p, .Colon_Colon) {
+        error(p, p.tok, "expected '::' after 'operator %s', found %s", text, describe(p, p.tok))
+        return bad(p, lo)
+    }
+    names := make([]^ast.Node, 1, p.allocator)
+    names[0] = name
+    decl := parse_decl(p, lo, names)
+    end_stmt(p)
+    return decl
 }
 
 // Declaration, assignment or expression statement.
