@@ -459,6 +459,12 @@ exec_loop :: proc(interp: ^Interp) -> bool {
         case .Extract:
             exec_extract(interp, frame, instr)
 
+        case .Make_Tuple:
+            dst := &frame.regs[instr.dst]
+            for arg, i in instr.args {
+                write_reg(interp, frame, &dst.tuple[i], arg, instr.type.results[i])
+            }
+
         case .Call:
             bits := eval_proc_bits(frame, instr.args[0])
             if bits == 0 {

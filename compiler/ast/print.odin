@@ -159,6 +159,15 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         str(p, "(.*")
         item(p, v.expr, depth)
         str(p, ")")
+    case ^Or_Branch:
+        fmt.sbprintf(p.b, "(%s", op_text(v.kind))
+        item(p, v.expr, depth)
+        str(p, ")")
+    case ^Or_Else:
+        str(p, "(or_else")
+        item(p, v.expr, depth)
+        item(p, v.fallback, depth)
+        str(p, ")")
     case ^Implicit_Selector:
         str(p, ".")
         str(p, v.name.name)
@@ -341,7 +350,7 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         items(p, v.results, depth)
         str(p, ")")
     case ^Defer:
-        str(p, "(defer")
+        str(p, v.is_err ? "(errdefer" : "(defer")
         item(p, v.stmt, depth)
         str(p, ")")
     case ^Branch:

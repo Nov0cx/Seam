@@ -34,7 +34,7 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
             return
         }
         x := check_expr(c, v.expr, nil)
-        if x.mode != .Invalid && !is_call(v.expr) {
+        if x.mode != .Invalid && x.mode != .No_Value && !is_call(v.expr) {
             error(c, v.expr.span, "the value of the expression is not used")
         }
     case ^ast.Decl:
@@ -48,6 +48,11 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
     case ^ast.Return:
         check_return(c, v)
     case ^ast.Defer:
+        if v.is_err {
+            if c.proc_info == nil || len(c.proc_info.type.results) == 0 || !is_error_type(c.proc_info.type.results[len(c.proc_info.type.results) - 1]) {
+                error(c, v.span, "'errdefer' requires a procedure whose last return value is a bool or error type")
+            }
+        }
         // A break or continue in a defer cannot leave a loop outside of it.
         saved_loops := c.loop_depth
         c.loop_depth = 0
@@ -94,7 +99,7 @@ check_body :: proc(c: ^Checker, n: ^ast.Node) {
 @(private)
 is_call :: proc(n: ^ast.Node) -> bool {
     #partial switch v in n.derived {
-    case ^ast.Call:
+    case ^ast.Call, ^ast.Or_Branch:
         return true
     case ^ast.Paren:
         return is_call(v.expr)

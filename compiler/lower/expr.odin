@@ -291,6 +291,10 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
     case ^ast.Deref:
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
+    case ^ast.Or_Branch:
+        return lower_or_branch(l, v, t)
+    case ^ast.Or_Else:
+        return lower_or_else(l, v, t)
     }
     panic("lower: expression outside of the checked subset")
 }
@@ -1185,6 +1189,85 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
         }
     }
     return emit(l, {op = .Call, type = t}, ..args)
+}
+
+@(private)
+lower_or_branch :: proc(l: ^Lowerer, v: ^ast.Or_Branch, res_t: ^types.Type) -> ir.Value {
+    x        := lower_expr(l, v.expr)
+    xt       := final_type(l, v.expr)
+    is_tuple := xt.kind == .Tuple
+    err_t    := is_tuple ? xt.results[len(xt.results) - 1] : xt
+    err_val  := x
+    if is_tuple {
+        err_val = emit(l, {op = .Extract, type = err_t, index = len(xt.results) - 1}, x)
+    }
+    is_err := lower_is_error(l, err_val, err_t)
+
+    err_b, ok_b := ir.add_block(l.p), ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = err_b, else_block = ok_b}, is_err)
+
+    l.block = err_b
+    if v.kind == .Or_Return {
+        results    := l.p.type.results
+        proc_err_t := results[len(results) - 1]
+        conv_err   := convert_value(l, err_val, err_t, proc_err_t)
+        run_defers(l, 0, ir.Const_Int{1})
+        if !terminated(l) {
+            ret_vals := make([]ir.Value, len(results), context.temp_allocator)
+            for i in 0 ..< len(results) - 1 {
+                ret_vals[i] = ir.Zero{}
+            }
+            ret_vals[len(results) - 1] = conv_err
+            emit(l, {op = .Ret}, ..ret_vals)
+        }
+    } else {
+        loop := l.loops[len(l.loops) - 1]
+        run_defers(l, loop.defer_count, nil)
+        branch_to(l, loop.break_to)
+    }
+
+    l.block = ok_b
+    if !is_tuple {
+        return nil
+    }
+    rem := len(xt.results) - 1
+    if rem == 1 {
+        return emit(l, {op = .Extract, type = xt.results[0], index = 0}, x)
+    }
+    elems := make([]ir.Value, rem, context.temp_allocator)
+    for i in 0 ..< rem {
+        elems[i] = emit(l, {op = .Extract, type = xt.results[i], index = i}, x)
+    }
+    return emit(l, {op = .Make_Tuple, type = res_t}, ..elems)
+}
+
+@(private)
+lower_or_else :: proc(l: ^Lowerer, v: ^ast.Or_Else, res_t: ^types.Type) -> ir.Value {
+    x        := lower_expr(l, v.expr)
+    xt       := final_type(l, v.expr)
+    val_t    := xt.results[0]
+    err_t    := xt.results[1]
+    val      := emit(l, {op = .Extract, type = val_t, index = 0}, x)
+    err_val  := emit(l, {op = .Extract, type = err_t, index = 1}, x)
+    is_err   := lower_is_error(l, err_val, err_t)
+    res_slot := temp_slot(l, res_t)
+
+    err_b, ok_b, done_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
+    emit(l, {op = .Br_If, then_block = err_b, else_block = ok_b}, is_err)
+
+    l.block = ok_b
+    emit(l, {op = .Store, type = val_t}, res_slot, val)
+    emit(l, {op = .Br, then_block = done_b})
+
+    l.block = err_b
+    fb := lower_expr(l, v.fallback)
+    if !terminated(l) {
+        emit(l, {op = .Store, type = val_t}, res_slot, fb)
+        emit(l, {op = .Br, then_block = done_b})
+    }
+
+    l.block = done_b
+    return emit(l, {op = .Load, type = res_t}, res_slot)
 }
 
 // Packs a value of concrete type `from` into an Any struct { type: *Type_Info, value_pointer: *void }.

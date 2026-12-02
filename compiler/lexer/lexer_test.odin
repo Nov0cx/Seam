@@ -70,6 +70,7 @@ operators :: proc(t: ^testing.T) {
 @(test)
 identifiers_and_keywords :: proc(t: ^testing.T) {
     expect_kinds(t, "if ifx enum_flags proc while push_context", .If, .Ifx, .Enum_Flags, .Ident, .Ident, .Push_Context)
+    expect_kinds(t, "defer errdefer or_return or_else or_break", .Defer, .Errdefer, .Or_Return, .Or_Else, .Or_Break)
     expect_kinds(t, "größe_1 :: 2;", .Ident, .Colon_Colon, .Int, .Semicolon)
     defer free_all(context.temp_allocator)
     r := lex("#import @creates(x)")

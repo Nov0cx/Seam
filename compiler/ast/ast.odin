@@ -25,6 +25,8 @@ Any_Node :: union {
     ^Index,
     ^Selector,
     ^Deref,
+    ^Or_Branch,
+    ^Or_Else,
     ^Implicit_Selector,
     ^Compound_Lit,
     ^Cast,
@@ -139,6 +141,19 @@ Selector :: struct {
 Deref :: struct {
     using node: Node,
     expr:       ^Node,
+}
+
+// expr or_return, expr or_break
+Or_Branch :: struct {
+    using node: Node,
+    kind:       lexer.Token_Kind,
+    expr:       ^Node,
+}
+
+// expr or_else fallback
+Or_Else :: struct {
+    using node:     Node,
+    expr, fallback: ^Node,
 }
 
 // .NAME
@@ -309,6 +324,7 @@ Return :: struct {
 Defer :: struct {
     using node: Node,
     stmt:       ^Node,
+    is_err:     bool,
 }
 
 // break, continue

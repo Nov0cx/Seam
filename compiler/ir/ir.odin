@@ -90,6 +90,7 @@ Op :: enum u8 {
     Field_Addr, // args[0] address of a struct, field index in index; type is the field type
     Index_Addr, // args[0] address of the first element, args[1] index; type is the element type
     Extract,    // args[0] tuple, string or slice, index in index
+    Make_Tuple, // args[0..n] tuple elements; type is Tuple
 
     // Calls. args[0] is the callee; the result is a tuple for more than one result.
     Call,

@@ -19,6 +19,12 @@ Loop :: struct {
 }
 
 @(private)
+Defer_Entry :: struct {
+    stmt:   ^ast.Node,
+    is_err: bool,
+}
+
+@(private)
 Lowerer :: struct {
     m:               ^ir.Module,
     checked:         ^check.Checked_File,
@@ -31,7 +37,7 @@ Lowerer :: struct {
     block:           ir.Block_Id,
     span:            source.Span,
     slots:           map[^check.Entity]ir.Slot,
-    defers:          [dynamic]^ast.Node, // the deferred statements of all open scopes, in order
+    defers:          [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
     loops:           [dynamic]Loop,
     no_bounds_check: bool,
 }
@@ -55,7 +61,7 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         strings    = make(map[string]ir.String_Ref, context.temp_allocator),
         type_infos = make(map[^types.Type]ir.Global, context.temp_allocator),
         slots      = make(map[^check.Entity]ir.Slot, context.temp_allocator),
-        defers     = make([dynamic]^ast.Node, context.temp_allocator),
+        defers     = make([dynamic]Defer_Entry, context.temp_allocator),
         loops      = make([dynamic]Loop, context.temp_allocator),
     }
 
@@ -212,11 +218,75 @@ lower_body :: proc(l: ^Lowerer, n: ^ast.Node) {
 }
 
 // Lowers the deferred statements above base, the last one first.
+// is_err == nil means a normal scope exit (errdefer is skipped).
+// is_err == Const_Int{1} runs errdefer unconditionally; a runtime bool guards each errdefer.
 @(private)
-run_defers :: proc(l: ^Lowerer, base: int) {
-    for i := len(l.defers) - 1; i >= base && !terminated(l); i -= 1 {
-        lower_body(l, l.defers[i])
+run_defers :: proc(l: ^Lowerer, base: int, is_err: ir.Value = nil) {
+    static_err := false
+    has_dyn    := false
+    if is_err != nil {
+        if ci, is_c := is_err.(ir.Const_Int); is_c {
+            static_err = ci.value != 0
+        } else {
+            has_dyn = true
+        }
     }
+    for i := len(l.defers) - 1; i >= base && !terminated(l); i -= 1 {
+        entry := l.defers[i]
+        if !entry.is_err {
+            lower_body(l, entry.stmt)
+            continue
+        }
+        if static_err {
+            lower_body(l, entry.stmt)
+        } else if has_dyn {
+            run_b, skip_b := ir.add_block(l.p), ir.add_block(l.p)
+            emit(l, {op = .Br_If, then_block = run_b, else_block = skip_b}, is_err)
+            l.block = run_b
+            lower_body(l, entry.stmt)
+            branch_to(l, skip_b)
+            l.block = skip_b
+        }
+    }
+}
+
+@(private)
+has_errdefer :: proc(l: ^Lowerer, base: int) -> bool {
+    for i := len(l.defers) - 1; i >= base; i -= 1 {
+        if l.defers[i].is_err {
+            return true
+        }
+    }
+    return false
+}
+
+// Produces a bool IR value that is true when val represents an error of type t.
+@(private)
+lower_is_error :: proc(l: ^Lowerer, val: ir.Value, t: ^types.Type) -> ir.Value {
+    u := types.underlying(t)
+    if u.kind == .Bool {
+        if ci, ok := val.(ir.Const_Int); ok {
+            return ir.Const_Int{ci.value == 0 ? 1 : 0}
+        }
+        if _, ok := val.(ir.Zero); ok {
+            return ir.Const_Int{1}
+        }
+        return emit(l, {op = .Not, type = types.t_bool}, val)
+    }
+    if ci, ok := val.(ir.Const_Int); ok {
+        return ir.Const_Int{ci.value != 0 ? 1 : 0}
+    }
+    if _, ok := val.(ir.Zero); ok {
+        return ir.Const_Int{0}
+    }
+    if sr, ok := val.(ir.String_Ref); ok {
+        return ir.Const_Int{len(l.m.strings[sr]) != 0 ? 1 : 0}
+    }
+    if u.kind == .String {
+        cnt := emit(l, {op = .Extract, type = types.t_s64, index = 1}, val)
+        return emit(l, {op = .Cmp, cmp = .Ne, type = types.t_s64}, cnt, ir.Const_Int{0})
+    }
+    return emit(l, {op = .Cmp, cmp = .Ne, type = t}, val, ir.Zero{})
 }
 
 @(private)
@@ -244,7 +314,7 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     case ^ast.Return:
         lower_return(l, v)
     case ^ast.Defer:
-        append(&l.defers, v.stmt)
+        append(&l.defers, Defer_Entry{stmt = v.stmt, is_err = v.is_err})
     case ^ast.Branch:
         loop := l.loops[len(l.loops) - 1]
         run_defers(l, loop.defer_count)
@@ -711,6 +781,13 @@ lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
             values[i] = lower_expr(l, x)
         }
     }
-    run_defers(l, 0)
-    emit(l, {op = .Ret}, ..values)
+    is_err: ir.Value
+    if len(results) > 0 && has_errdefer(l, 0) {
+        last := len(results) - 1
+        is_err = lower_is_error(l, values[last], results[last])
+    }
+    run_defers(l, 0, is_err)
+    if !terminated(l) {
+        emit(l, {op = .Ret}, ..values)
+    }
 }

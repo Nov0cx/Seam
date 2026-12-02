@@ -567,6 +567,8 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_value(e, instr.args[0], base)
         fmt.sbprintf(&e.b, ", %d", instr.index)
         write_dbg_end(e)
+    case .Make_Tuple:
+        emit_make_tuple(e, instr)
     case .Call:
         emit_call(e, instr)
     case .Bounds_Check:
@@ -1331,6 +1333,33 @@ emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
         write_proc_return_type(e, e.p.type)
         fmt.sbprintf(&e.b, " %%t%d", prev)
         write_dbg_end(e)
+    }
+}
+
+@(private = "file")
+emit_make_tuple :: proc(e: ^Emitter, instr: ir.Instr) {
+    results := instr.type.results
+    prev    := -1
+    for rt, i in results {
+        is_last := i == len(results) - 1
+        cur     := is_last ? -1 : next_tmp(e)
+        if is_last {
+            fmt.sbprintf(&e.b, "    %%r%d = insertvalue ", instr.dst)
+        } else {
+            fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", cur)
+        }
+        write_type(e, instr.type)
+        if prev < 0 {
+            strings.write_string(&e.b, " poison, ")
+        } else {
+            fmt.sbprintf(&e.b, " %%t%d, ", prev)
+        }
+        write_type(e, rt)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[i], rt)
+        fmt.sbprintf(&e.b, ", %d", i)
+        write_dbg_end(e)
+        prev = cur
     }
 }
 

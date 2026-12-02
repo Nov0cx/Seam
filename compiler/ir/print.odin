@@ -171,6 +171,7 @@ op_names := [Op]string{
     .Field_Addr         = "field_addr",
     .Index_Addr         = "index_addr",
     .Extract            = "extract",
+    .Make_Tuple         = "make_tuple",
     .Call               = "call",
     .Bounds_Check       = "bounds_check",
     .Slice_Bounds_Check = "slice_bounds_check",

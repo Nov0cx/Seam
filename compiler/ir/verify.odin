@@ -658,6 +658,21 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: cannot extract from %s", p.name, bi, ii, type_str(base))
         }
 
+    case .Make_Tuple:
+        if instr.type == nil || instr.type.kind != .Tuple {
+            verror(v, "proc %s, b%d[%d]: make_tuple type must be a tuple", p.name, bi, ii)
+            return
+        }
+        if len(instr.args) != len(instr.type.results) {
+            verror(v, "proc %s, b%d[%d]: make_tuple has %d arguments, expected %d", p.name, bi, ii, len(instr.args), len(instr.type.results))
+            return
+        }
+        for arg, ai in instr.args {
+            if !check_value(pv, arg, instr.type.results[ai]) {
+                verror(v, "proc %s, b%d[%d]: make_tuple element %d does not match %s", p.name, bi, ii, ai, type_str(instr.type.results[ai]))
+            }
+        }
+
     case .Call:
         if len(instr.args) < 1 {
             verror(v, "proc %s, b%d[%d]: call missing callee", p.name, bi, ii)

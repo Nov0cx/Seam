@@ -112,6 +112,11 @@ types_and_directives :: proc(t: ^testing.T) {
     expect_tree(t, "x := #code f(#unquote(..a));", "(:= (x) _ (#code (call f (#unquote ((.. a))))))")
     expect_tree(t, "T :: #run -> u32 { return 1; }", "(:: (T) _ (#run -> u32 (block\n    (return 1))))")
     expect_tree(t, "I :: #type,distinct u32;", "(:: (I) _ (#type u32 #distinct))")
+    expect_tree(t, "errdefer cleanup();", "(errdefer (call cleanup))")
+    expect_tree(t, "x := f() or_return + 1;", "(:= (x) _ (+ (or_return (call f)) 1))")
+    expect_tree(t, "x := a() or_else b() or_else 1 + 2;", "(:= (x) _ (or_else (call a) (or_else (call b) (+ 1 2))))")
+    expect_tree(t, "x := a() or_else b() or_return;", "(:= (x) _ (or_else (call a) (or_return (call b))))")
+    expect_tree(t, "x := next() or_break;", "(:= (x) _ (or_break (call next)))")
 }
 
 @(test)

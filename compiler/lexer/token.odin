@@ -73,6 +73,10 @@ Token_Kind :: enum u8 {
     For,
     Return,
     Defer,
+    Errdefer,
+    Or_Return,
+    Or_Else,
+    Or_Break,
     Case,
     Break,
     Continue,
@@ -111,6 +115,14 @@ keyword_kind :: proc(text: string) -> (Token_Kind, bool) {
         return .Return, true
     case "defer":
         return .Defer, true
+    case "errdefer":
+        return .Errdefer, true
+    case "or_return":
+        return .Or_Return, true
+    case "or_else":
+        return .Or_Else, true
+    case "or_break":
+        return .Or_Break, true
     case "case":
         return .Case, true
     case "break":
@@ -209,6 +221,10 @@ token_kind_string := [Token_Kind]string{
     .For           = "for",
     .Return        = "return",
     .Defer         = "defer",
+    .Errdefer      = "errdefer",
+    .Or_Return     = "or_return",
+    .Or_Else       = "or_else",
+    .Or_Break      = "or_break",
     .Case          = "case",
     .Break         = "break",
     .Continue      = "continue",

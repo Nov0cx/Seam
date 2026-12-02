@@ -273,6 +273,10 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             return invalid()
         }
         return {mode = .Var, type = xu.elem}
+    case ^ast.Or_Branch:
+        return check_or_branch(c, v)
+    case ^ast.Or_Else:
+        return check_or_else(c, v)
     case ^ast.Implicit_Selector:
         if expected == nil || types.underlying(expected).kind != .Enum {
             error(c, n.span, "'.%s' needs a known enum type", v.name.name)
@@ -1586,6 +1590,138 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         cur = types.underlying(cur.fields[step.index].type)
     }
     return {mode = .Const, type = types.t_untyped_int, value = i128(total)}
+}
+
+// True when t can act as the trailing ok/error value for or_return, or_else, or_break and errdefer.
+// bool uses false as error; enum, int, pointer and string use non-zero/non-empty as error.
+@(private)
+is_error_type :: proc(t: ^types.Type) -> bool {
+    if t == nil {
+        return false
+    }
+    u := types.underlying(t)
+    #partial switch u.kind {
+    case .Bool, .Enum, .Int, .Pointer, .String:
+        return true
+    }
+    return false
+}
+
+@(private)
+check_or_branch :: proc(c: ^Checker, v: ^ast.Or_Branch) -> Operand {
+    is_ret := v.kind == .Or_Return
+    op_str := is_ret ? "or_return" : "or_break"
+
+    proc_err_t: ^types.Type
+    ctx_ok := true
+    if is_ret {
+        if c.defer_depth > 0 {
+            error(c, v.span, "'or_return' is not allowed in a defer")
+            ctx_ok = false
+        }
+        if c.proc_info == nil || len(c.proc_info.type.results) == 0 || !is_error_type(c.proc_info.type.results[len(c.proc_info.type.results) - 1]) {
+            error(c, v.span, "'or_return' requires a procedure whose last return value is a bool or error type")
+            ctx_ok = false
+        } else {
+            proc_err_t = c.proc_info.type.results[len(c.proc_info.type.results) - 1]
+        }
+    } else {
+        if c.loop_depth == 0 {
+            error(c, v.span, "'or_break' is outside of a loop")
+            ctx_ok = false
+        }
+    }
+
+    x := check_expr(c, v.expr, proc_err_t)
+    if c.yielded || x.mode == .Invalid {
+        return invalid()
+    }
+    if x.mode != .Value && x.mode != .Var && x.mode != .Const {
+        use_as_value(c, &x, v.expr)
+        return invalid()
+    }
+    if x.type.kind == .Invalid {
+        return invalid()
+    }
+
+    if x.type.kind == .Tuple {
+        n     := len(x.type.results)
+        err_t := x.type.results[n - 1]
+        if !is_error_type(err_t) {
+            error(c, v.span, "'%s' expects a trailing bool or error value, found %s", op_str, type_name(err_t))
+            return invalid()
+        }
+        if !ctx_ok {
+            return invalid()
+        }
+        if is_ret {
+            err_is_bool  := types.underlying(err_t).kind == .Bool
+            proc_is_bool := types.underlying(proc_err_t).kind == .Bool
+            if err_is_bool != proc_is_bool || !types.can_convert_implicit(err_t, proc_err_t) {
+                mismatch(c, v.span, err_t, proc_err_t)
+                return invalid()
+            }
+        }
+        vals := x.type.results[:n - 1]
+        if len(vals) == 1 {
+            return {mode = .Value, type = vals[0]}
+        }
+        return {mode = .Value, type = types.tuple(&c.out.table, vals)}
+    }
+
+    // Single error value: strips it, leaving No_Value.
+    if types.is_untyped(x.type) {
+        if is_ret && proc_err_t != nil {
+            if !convert(c, &x, proc_err_t, v.expr) {
+                return invalid()
+            }
+        } else if x.type.kind == .Untyped_Null {
+            error(c, v.expr.span, "'null' needs a pointer type here")
+            return invalid()
+        } else {
+            finalize(c, &x, v.expr)
+        }
+    }
+    if !is_error_type(x.type) {
+        error(c, v.span, "'%s' expects a bool or error value, found %s", op_str, type_name(x.type))
+        return invalid()
+    }
+    if !ctx_ok {
+        return invalid()
+    }
+    if is_ret {
+        err_is_bool  := types.underlying(x.type).kind == .Bool
+        proc_is_bool := types.underlying(proc_err_t).kind == .Bool
+        if err_is_bool != proc_is_bool || !types.can_convert_implicit(x.type, proc_err_t) {
+            mismatch(c, v.span, x.type, proc_err_t)
+            return invalid()
+        }
+    }
+    return {mode = .No_Value}
+}
+
+@(private)
+check_or_else :: proc(c: ^Checker, v: ^ast.Or_Else) -> Operand {
+    x := check_expr(c, v.expr, nil)
+    if c.yielded {
+        return invalid()
+    }
+    if x.mode == .Invalid || x.type.kind == .Invalid {
+        check_expr(c, v.fallback, nil)
+        return invalid()
+    }
+    if x.type.kind != .Tuple || len(x.type.results) != 2 || !is_error_type(x.type.results[1]) {
+        error(c, v.expr.span, "'or_else' expects an expression returning (T, bool) or (T, error), found %s", type_name(x.type))
+        check_expr(c, v.fallback, nil)
+        return invalid()
+    }
+    val_t := x.type.results[0]
+    fb    := check_expr(c, v.fallback, val_t)
+    if c.yielded {
+        return invalid()
+    }
+    convert(c, &fb, val_t, v.fallback)
+    return {mode = .Value, type = val_t}
 }
 
 @(private)

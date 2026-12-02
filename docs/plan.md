@@ -191,7 +191,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#import "X"`, `X :: #import "X"`, `#load "file.sm"`, `#scope_file`
   - [x] One checker over many files; declarations in any order across files
   - [x] Module parameters `#import "X"(P = v)` (constants only in this phase)
-- [ ] Types and declarations
+- [x] Types and declarations
   - [x] `switch` with `case`, `#complete` for enums
   - [x] `#if` at file scope and in procedures (constant conditions)
   - [x] `ifx a else b`
@@ -206,7 +206,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Named arguments and spread `f(..args)`
   - [x] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
   - [x] `size_of`, `align_of`, `offset_of`
-  - [ ] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
+  - [x] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
 - [ ] Procedures
   - [ ] Procedure values and procedure types as parameters
   - [ ] `#force_inline` (procedure and call site)

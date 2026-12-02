@@ -283,11 +283,13 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Node {
         end_stmt(p)
         n.span.hi = p.prev.hi
         return n
-    case .Defer:
+    case .Defer, .Errdefer:
+        is_err := p.tok.kind == .Errdefer
         next(p)
         stmt := parse_stmt(p)
         n    := new_node(p, ast.Defer, lo)
         n.stmt = stmt
+        n.is_err = is_err
         return n
     case .Break, .Continue:
         kind := p.tok.kind
@@ -586,16 +588,18 @@ binary_precedence :: proc(kind: lexer.Token_Kind) -> int {
     #partial switch kind {
     case .Dot_Dot_Lt, .Dot_Dot_Eq, .Dot_Dot:
         return 1
-    case .Pipe_Pipe:
+    case .Or_Else:
         return 2
-    case .Amp_Amp:
+    case .Pipe_Pipe:
         return 3
-    case .Eq_Eq, .Not_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq:
+    case .Amp_Amp:
         return 4
-    case .Plus, .Minus, .Pipe, .Caret:
+    case .Eq_Eq, .Not_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq:
         return 5
-    case .Star, .Slash, .Percent, .Amp, .Shl, .Shr:
+    case .Plus, .Minus, .Pipe, .Caret:
         return 6
+    case .Star, .Slash, .Percent, .Amp, .Shl, .Shr:
+        return 7
     }
     return 0
 }
@@ -615,6 +619,14 @@ parse_binary :: proc(p: ^Parser, min_prec: int) -> ^ast.Node {
         next(p)
         if op.kind == .Eq_Eq && p.ctx.allow_switch && at(p, .Open_Brace) {
             return parse_switch(p, left)
+        }
+        if op.kind == .Or_Else {
+            // Right-associative: a or_else b or_else c -> a or_else (b or_else c).
+            right := parse_binary(p, prec)
+            n     := new_node(p, ast.Or_Else, left.span.lo)
+            n.expr, n.fallback = left, right
+            left = n
+            continue
         }
         right := parse_binary(p, prec + 1)
         n     := new_node(p, ast.Binary, left.span.lo)
@@ -825,6 +837,12 @@ parse_postfix :: proc(p: ^Parser, operand: ^ast.Node) -> ^ast.Node {
                 error(p, p.tok, "expected a name, '*', '{' or '[' after '.', found %s", describe(p, p.tok))
                 return x
             }
+        case .Or_Return, .Or_Break:
+            kind := p.tok.kind
+            next(p)
+            n := new_node(p, ast.Or_Branch, lo)
+            n.kind, n.expr = kind, x
+            x = n
         case .Open_Brace:
             if p.ctx.no_trailing || !accepts_trailing_block(x) {
                 return x
