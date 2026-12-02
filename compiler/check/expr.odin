@@ -32,7 +32,7 @@ check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand 
     if op.mode == .Invalid || op.type == nil {
         op.type = types.t_invalid
     }
-    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module && op.mode != .Poly_Struct && op.mode != .Poly_Proc && op.mode != .Overloaded {
+    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module && op.mode != .Library && op.mode != .Poly_Struct && op.mode != .Poly_Proc && op.mode != .Overloaded {
         c.out.expr_types[n] = op.type
         if op.mode == .Const {
             c.out.values[n] = op.value
@@ -92,6 +92,8 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
         error(c, n.span, "a built-in procedure must be called")
     case .Module:
         error(c, n.span, "module '%s' is not a value", op.mod.name)
+    case .Library:
+        error(c, n.span, "a library is not a value; use it in '#foreign'")
     case .Overloaded:
         error(c, n.span, "'%s' is overloaded: an expected procedure type or '#procedure_of_call' selects one overload", op.overloads[0].name)
     }
@@ -370,6 +372,10 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if v.name == "procedure_of_call" {
             return check_procedure_of_call(c, v)
         }
+        if v.name == "library" || v.name == "system_library" {
+            error(c, n.span, "'#%s' is only allowed in a constant declaration: 'name :: #%s \"...\";'", v.name, v.name)
+            return invalid()
+        }
         if v.name == "force_inline" {
             if v.operand == nil {
                 return invalid()
@@ -483,6 +489,8 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Builtin, builtin = e.builtin}
     case .Module:
         return {mode = .Module, mod = e.mod}
+    case .Library:
+        return {mode = .Library, library = e.library}
     case .Overload_Set:
         members, ok := resolve_overloads(c, e.overloads[:])
         if !ok || len(members) == 0 {

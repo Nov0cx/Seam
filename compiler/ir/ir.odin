@@ -171,6 +171,7 @@ Proc :: struct {
     file:       ^source.Source_File,  // nil falls back to Module.file
     span:       source.Span,
     cold:       bool,
+    c_name:     string, // the C symbol of a #foreign procedure; it has no blocks
 }
 
 Global_Info :: struct {
@@ -190,6 +191,23 @@ Module :: struct {
     globals:         [dynamic]Global_Info,
     strings:         [dynamic]string,
     aggregates:      [dynamic]Const_Agg,
+    libraries:       [dynamic]Library,
+}
+
+// A C library to link: a file path, or a system library name.
+Library :: struct {
+    name:   string,
+    system: bool,
+}
+
+// A #foreign procedure: a C function without blocks.
+make_foreign_proc :: proc(m: ^Module, name, c_name: string, type: ^types.Type, allocator := context.allocator) -> (^Proc, Proc_Ref) {
+    p := new(Proc, allocator)
+    p.name = name
+    p.c_name = c_name
+    p.type = type
+    append(&m.procs, p)
+    return p, Proc_Ref(len(m.procs) - 1)
 }
 
 // A procedure with one register for each parameter (and the context) and one empty entry block.

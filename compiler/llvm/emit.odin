@@ -156,8 +156,11 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
     emit_enum_tables(&e)
     emit_globals(&e)
 
+    emit_foreign_decls(&e)
     for p, i in m.procs {
-        emit_proc(&e, p, i)
+        if p.c_name == "" {
+            emit_proc(&e, p, i)
+        }
     }
 
     if opts.emit_entry_point {
@@ -351,6 +354,33 @@ declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
     )
 }
 
+// One declaration for each C symbol. The checker makes sure that all procedures with one symbol have one type.
+@(private = "file")
+emit_foreign_decls :: proc(e: ^Emitter) {
+    seen := make(map[string]bool, context.temp_allocator)
+    for p in e.m.procs {
+        if p.c_name == "" || p.c_name in seen {
+            continue
+        }
+        seen[p.c_name] = true
+        strings.write_string(&e.b, "declare ")
+        write_proc_return_type(e, p.type)
+        strings.write_byte(&e.b, ' ')
+        write_proc_name(&e.b, p)
+        strings.write_byte(&e.b, '(')
+        for pt, i in p.type.params {
+            if i > 0 {
+                strings.write_string(&e.b, ", ")
+            }
+            write_type(e, pt)
+        }
+        strings.write_string(&e.b, ")\n")
+    }
+    if len(seen) > 0 {
+        strings.write_byte(&e.b, '\n')
+    }
+}
+
 @(private = "file")
 emit_strings :: proc(e: ^Emitter) {
     wrote := false
@@ -445,7 +475,7 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     strings.write_string(&e.b, "define internal ")
     write_proc_return_type(e, p.type)
     strings.write_byte(&e.b, ' ')
-    write_proc_name(&e.b, p.name)
+    write_proc_name(&e.b, p)
     strings.write_byte(&e.b, '(')
     for pt, i in p.type.params {
         if i > 0 {
@@ -519,7 +549,7 @@ emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
         fmt.sbprintf(&e.b, " %%ctx.init, ptr %%ctx, align %d\n", align)
     }
     strings.write_string(&e.b, "    call void ")
-    write_proc_name(&e.b, p.name)
+    write_proc_name(&e.b, p)
     strings.write_string(&e.b, with_ctx ? "(ptr %ctx)\n" : "()\n")
     strings.write_string(&e.b, "    ret i32 0\n")
     strings.write_string(&e.b, "}\n")
@@ -1510,7 +1540,7 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
     case ir.Global:
         write_global_name(&e.b, int(x), e.m.globals[x].name)
     case ir.Proc_Ref:
-        write_proc_name(&e.b, e.m.procs[x].name)
+        write_proc_name(&e.b, e.m.procs[x])
     case ir.String_Ref:
         s := e.m.strings[x]
         if len(s) == 0 {
@@ -1670,7 +1700,7 @@ write_addr :: proc(e: ^Emitter, val: ir.Value) {
     case ir.Reg:
         fmt.sbprintf(&e.b, "%%r%d", x)
     case ir.Proc_Ref:
-        write_proc_name(&e.b, e.m.procs[x].name)
+        write_proc_name(&e.b, e.m.procs[x])
     case ir.Zero:
         strings.write_string(&e.b, "null")
     case ir.Const_Int:
@@ -1810,8 +1840,12 @@ next_tmp :: proc(e: ^Emitter) -> int {
 }
 
 @(private = "file")
-write_proc_name :: proc(b: ^strings.Builder, name: string) {
-    fmt.sbprintf(b, "@seam.%s", name)
+write_proc_name :: proc(b: ^strings.Builder, p: ^ir.Proc) {
+    if p.c_name != "" {
+        fmt.sbprintf(b, "@\"%s\"", p.c_name)
+        return
+    }
+    fmt.sbprintf(b, "@seam.%s", p.name)
 }
 
 @(private = "file")
@@ -1999,6 +2033,9 @@ emit_debug_metadata :: proc(e: ^Emitter) {
     }
 
     for p, i in e.m.procs {
+        if p.c_name != "" {
+            continue
+        }
         pf   := p.file != nil ? p.file : e.m.file
         f_md := e.file_md_ids[e.file_index[pf]]
         lc   := source.line_col(pf, p.span.lo)

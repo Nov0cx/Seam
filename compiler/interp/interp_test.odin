@@ -433,6 +433,30 @@ false true false false
     )
 }
 
+// A #foreign call is a runtime error, also through a #c_call procedure value. A program that only
+// declares foreign procedures runs.
+@(test)
+error_foreign_call :: proc(t: ^testing.T) {
+    expect_runtime_error(t, `libc :: #system_library "libc";
+abs :: (x: s32) -> s32 #foreign libc;
+main :: () {
+    print("before\n");
+    print("%\n", abs(-1));
+}
+`, 5, "cannot call the #foreign procedure 'abs'")
+    expect_runtime_error(t, `libc :: #system_library "libc";
+c_abs :: (x: s32) -> s32 #foreign libc "abs";
+main :: () {
+    f := c_abs;
+    print("%\n", f(-1));
+}
+`, 5, "cannot call the #foreign procedure 'abs'")
+    expect_output(t, `libc :: #system_library "libc";
+abs :: (x: s32) -> s32 #foreign libc;
+main :: () { print("ok\n"); }
+`, "ok\n")
+}
+
 // Runtime error: signed division by zero points at the dividing line.
 @(test)
 error_div_by_zero_signed :: proc(t: ^testing.T) {

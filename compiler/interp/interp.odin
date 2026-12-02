@@ -486,7 +486,11 @@ exec_loop :: proc(interp: ^Interp) -> bool {
                 return runtime_error(interp, instr.span, "call to null procedure")
             }
             callee_ref := ir.Proc_Ref(bits - 1)
-            dst        := instr.dst != ir.NO_REG ? &frame.regs[instr.dst] : nil
+            if callee := interp.m.procs[callee_ref]; callee.c_name != "" {
+                // @Incomplete: #foreign calls through libffi (phase 2).
+                return runtime_error(interp, instr.span, "cannot call the #foreign procedure '%s' in the interpreter; foreign calls need libffi (phase 2)", callee.c_name)
+            }
+            dst := instr.dst != ir.NO_REG ? &frame.regs[instr.dst] : nil
             if !push_frame(interp, callee_ref, frame, instr.args[1:], dst, instr.type, instr.span) {
                 return false
             }

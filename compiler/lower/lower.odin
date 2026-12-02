@@ -118,6 +118,16 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         p.debug_name = info.display_name
         l.proc_refs[info.lit] = ref
     }
+    // After the procedures with bodies, so m.procs[i] stays the procedure of checked.procs[i].
+    for info in checked.foreign_procs {
+        p, ref := ir.make_foreign_proc(m, info.foreign_name, info.foreign_name, info.type)
+        p.file = info.file
+        p.span = info.lit.span
+        l.proc_refs[info.lit] = ref
+    }
+    for lib in checked.libraries {
+        append(&m.libraries, ir.Library{name = lib.name, system = lib.system})
+    }
 
     for e in checked.globals {
         value: ir.Value

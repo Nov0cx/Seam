@@ -30,8 +30,13 @@ is_overloadable :: proc(e: ^Entity) -> bool {
     if d == nil || !d.is_constant || e.index >= len(d.values) {
         return false
     }
-    _, is_lit := d.values[e.index].derived.(^ast.Proc_Lit)
-    return is_lit || is_operator_name(e.name)
+    #partial switch v in d.values[e.index].derived {
+    case ^ast.Proc_Lit:
+        return true
+    case ^ast.Proc_Type:
+        return has_proc_directive(v, "foreign")
+    }
+    return is_operator_name(e.name)
 }
 
 // Adds e to the scope map m. A second procedure with the name makes an overload set.

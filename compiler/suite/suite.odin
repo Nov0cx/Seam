@@ -268,17 +268,19 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         return false
     }
 
-    // 1. Interpreter run.
-    interp_diags: diag.Diagnostics
-    diag.init(&interp_diags, alloc)
-    interp_out := strings.builder_make(alloc)
-    if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out)) {
-        add_failure(s, path, "interp", strings.trim_space(diag.to_string(&interp_diags, alloc)), out_alloc)
-        return false
-    }
-    if actual := strings.to_string(interp_out); actual != expected {
-        add_failure(s, path, "interp", fmt.tprintf("output mismatch\nexpected:\n%s\ngot:\n%s", expected, actual), out_alloc)
-        return false
+    // 1. Interpreter run, unless the program calls C ('// suite: llvm-only').
+    if !is_llvm_only(file.text) {
+        interp_diags: diag.Diagnostics
+        diag.init(&interp_diags, alloc)
+        interp_out := strings.builder_make(alloc)
+        if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out)) {
+            add_failure(s, path, "interp", strings.trim_space(diag.to_string(&interp_diags, alloc)), out_alloc)
+            return false
+        }
+        if actual := strings.to_string(interp_out); actual != expected {
+            add_failure(s, path, "interp", fmt.tprintf("output mismatch\nexpected:\n%s\ngot:\n%s", expected, actual), out_alloc)
+            return false
+        }
     }
 
     if !have_clang {
@@ -323,6 +325,17 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     }
 
     return true
+}
+
+// True when a line of text is '// suite: llvm-only'. Such a program calls C and runs only as an LLVM build.
+is_llvm_only :: proc(text: string) -> bool {
+    rest := text
+    for line in strings.split_lines_iterator(&rest) {
+        if strings.trim_space(line) == "// suite: llvm-only" {
+            return true
+        }
+    }
+    return false
 }
 
 // Returns the .golden file path corresponding to a .sm test file.

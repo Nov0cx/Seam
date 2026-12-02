@@ -3,6 +3,8 @@ package check
 
 import "core:fmt"
 import "core:mem"
+import "core:os"
+import "core:strings"
 import "core:time"
 
 import "seam:compiler/ast"
@@ -54,6 +56,7 @@ Entity_Kind :: enum u8 {
     Field_Alias,  // field brought into scope by a 'using' parameter
     Overload_Set, // procedures with the same name in one scope
     Context,      // the implicit 'context'
+    Library,      // #library or #system_library
 }
 
 Field_Step :: struct {
@@ -107,6 +110,13 @@ Entity :: struct {
     using_steps:      []Field_Step,     // Field_Alias: field path from using_base
     overloads:        [dynamic]^Entity, // Overload_Set: the members in declaration order
     overload_set:     ^Entity,          // the set that declares this procedure; nil when the name has one procedure
+    library:          ^Library,         // Library
+}
+
+// A C library from #library (a file path without extension) or #system_library (a name).
+Library :: struct {
+    name:   string,
+    system: bool,
 }
 
 Scope :: struct {
@@ -128,6 +138,7 @@ Mode :: enum u8 {
     Builtin,
     Module,
     Overloaded, // an overload set; a call or an expected procedure type selects one member
+    Library,
 }
 
 Operand :: struct {
@@ -139,6 +150,7 @@ Operand :: struct {
     poly_struct: ^Poly_Struct_Template,
     poly_proc:   ^Poly_Proc_Template,
     overloads:   []^Entity, // Overloaded: the resolved Proc and Poly_Proc members
+    library:     ^Library,
 }
 
 Proc_Info :: struct {
@@ -157,6 +169,7 @@ Proc_Info :: struct {
     poly_depth:      int,    // instantiation nesting depth
     inst_file:       ^source.Source_File,
     inst_span:       source.Span,
+    foreign_name:    string, // the C symbol of a #foreign procedure; it has no body
 }
 
 For_Kind :: enum u8 {
@@ -244,6 +257,8 @@ Checked_File :: struct {
     globals:          [dynamic]^Entity,
     push_aliases:     map[^ast.Push_Context]bool, // true when the operand is addressable and becomes the context
     context_type:     ^types.Type,
+    foreign_procs:    [dynamic]^Proc_Info, // #foreign procedures; their lit has no body
+    libraries:        [dynamic]^Library,
     table:            types.Table,
 }
 
@@ -309,7 +324,9 @@ Checker :: struct {
     poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
     // Implicit context.
     add_contexts:        [dynamic]Pending_Add_Context,
-    context_queued:      bool, // the Context_Type task exists; later #add_context is an error
+    context_queued:      bool,                  // the Context_Type task exists; later #add_context is an error
+    // C interop.
+    c_symbols:           map[string]^Proc_Info, // #foreign symbol -> first declaration
 }
 
 @(private)
@@ -388,6 +405,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         arg_cache           = make(map[^ast.Node]Operand),
         spec_converts       = make([dynamic]^ast.Node),
         add_contexts        = make([dynamic]Pending_Add_Context),
+        c_symbols           = make(map[string]^Proc_Info),
     }
     c.universe = make_universe(&out.table, out.context_type)
 
@@ -690,6 +708,11 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         }
     }
 
+    if pt, is_pt := value.derived.(^ast.Proc_Type); is_pt && has_proc_directive(pt, "foreign") {
+        resolve_foreign_proc(c, e, pt, declared)
+        return
+    }
+
     // A procedure: the type comes from the signature, the body is checked later.
     if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
         is_operator := is_operator_name(e.name)
@@ -782,6 +805,13 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             e.type = t
             return
         }
+        if v.name == "library" || v.name == "system_library" {
+            if declared != nil {
+                error(c, d.type.span, "a library cannot have an explicit type")
+            }
+            resolve_library(c, e, v)
+            return
+        }
     }
 
     op := check_expr(c, value, declared)
@@ -822,7 +852,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     case .Builtin:
         error(c, value.span, "a built-in procedure cannot be a constant")
         return
-    case .Overloaded:
+    case .Overloaded, .Library:
         use_as_value(c, &op, value)
         return
     case .Const:
@@ -1031,7 +1061,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
 }
 
 @(private)
-check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^types.Type {
+check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_foreign := false) -> ^types.Type {
     if !is_def && !c.in_poly_sig && is_poly_proc_type(pt) {
         error(c, pt.span, "a procedure type cannot be polymorphic")
         return types.t_invalid
@@ -1040,6 +1070,16 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
     for d in pt.directives {
         if d.name == "c_call" {
             is_c_call = true
+            continue
+        }
+        if d.name == "foreign" {
+            if is_foreign {
+                is_c_call = true
+            } else if is_def {
+                error(c, d.span, "a #foreign procedure cannot have a body")
+            } else {
+                error(c, d.span, "'#foreign' is only allowed on a procedure constant")
+            }
             continue
         }
         if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric") {
@@ -1117,6 +1157,138 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
         results = nil
     }
     return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call)
+}
+
+// name :: (...) #foreign lib ["symbol"]; a procedure without a body that calls a C function.
+@(private)
+resolve_foreign_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, declared: ^types.Type) {
+    if is_poly_proc_type(pt) {
+        error(c, pt.span, "a #foreign procedure cannot be polymorphic")
+        return
+    }
+    dir: ^ast.Directive
+    for d in pt.directives {
+        if d.name == "foreign" {
+            dir = d
+            break
+        }
+    }
+    if dir.target != nil {
+        op := check_expr(c, dir.target, nil)
+        if c.yielded {
+            return
+        }
+        if op.mode != .Library && op.mode != .Invalid {
+            error(c, dir.target.span, "'#foreign' needs a library from #library or #system_library")
+        }
+    }
+    symbol := e.name
+    if dir.operand != nil {
+        name, ok := extract_string_lit(c, dir.operand, "#foreign")
+        if ok && name == "" {
+            error(c, dir.operand.span, "the C symbol name cannot be empty")
+        } else if ok {
+            symbol = name
+        }
+    }
+    t := check_proc_type(c, pt, is_foreign = true)
+    if c.yielded {
+        return
+    }
+    if t.kind != .Proc {
+        return
+    }
+    if len(t.results) > 1 {
+        error(c, pt.results[1].span, "a #foreign procedure can have at most one result")
+    }
+
+    lit := new(ast.Proc_Lit)
+    lit.derived = lit
+    lit.span = pt.span
+    lit.type = pt
+    info := new(Proc_Info)
+    info.lit = lit
+    info.file = c.file
+    info.file_scope = c.file_scope
+    info.scope = c.scope
+    info.module = c.module
+    info.type = t
+    info.foreign_name = symbol
+    c.out.lits[lit] = info
+    append(&c.out.foreign_procs, info)
+
+    e.kind = .Proc
+    e.proc_lit = lit
+    e.type = t
+    if declared != nil && declared != t {
+        error(c, e.decl.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(t))
+    }
+    if e.overload_set != nil {
+        name_overload(e, info)
+    }
+    check_duplicate_overload(c, e)
+
+    if first, exists := c.c_symbols[symbol]; !exists {
+        c.c_symbols[symbol] = info
+    } else if first.type != t {
+        error(c, dir.span, "C symbol '%s' is already declared with the type %s", symbol, type_name(first.type))
+        diag.add(c.diags, .Note, first.file, first.lit.span, "the first declaration is here")
+    }
+}
+
+// name :: #library "path" or #system_library "name".
+@(private)
+resolve_library :: proc(c: ^Checker, e: ^Entity, d: ^ast.Directive) {
+    what     := d.name == "library" ? "#library" : "#system_library"
+    name, ok := extract_string_lit(c, d.operand, what)
+    if !ok {
+        return
+    }
+    if name == "" {
+        error(c, d.operand.span, "%s needs a name", what)
+        return
+    }
+    lib := new(Library)
+    lib.system = d.name == "system_library"
+    lib.name = name
+    if !lib.system {
+        path, found := find_library_file(c, name)
+        if !found {
+            error(c, d.span, "cannot find a library file for '%s' next to this file", name)
+            return
+        }
+        lib.name = path
+    }
+    append(&c.out.libraries, lib)
+    e.kind = .Library
+    e.library = lib
+    e.type = types.t_void
+}
+
+// The file of '#library "path"': path is relative to the declaring file, without the extension.
+// Windows uses path.lib; other systems use path.a, else path.so.
+@(private)
+find_library_file :: proc(c: ^Checker, name: string) -> (path: string, found: bool) {
+    dir, _ := os.split_path(c.file.path)
+    base   := name
+    if dir != "" {
+        base, _ = os.join_path({dir, name}, context.temp_allocator)
+    }
+    when ODIN_OS == .Windows {
+        exts := []string{".lib"}
+    } else {
+        exts := []string{".a", ".so"}
+    }
+    for ext in exts {
+        cand := strings.concatenate({base, ext}, context.temp_allocator)
+        if is_regular_file(cand) {
+            if abs, err := os.get_absolute_path(cand, context.allocator); err == nil {
+                return abs, true
+            }
+            return strings.clone(cand), true
+        }
+    }
+    return "", false
 }
 
 @(private)

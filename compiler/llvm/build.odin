@@ -189,6 +189,7 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     append(&cmd, "-Wno-override-module")
     append(&cmd, ll_path)
     append(&cmd, runtime_obj)
+    append_library_args(&cmd, m.libraries[:])
     append(&cmd, "-o")
     append(&cmd, opts.output_path)
 
@@ -210,6 +211,32 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         return fmt.aprintf("clang failed (exit %d)", state.exit_code, allocator = allocator), false
     }
     return "", true
+}
+
+// Link arguments for the C libraries. A file path is passed as it is.
+// A system library is -l<name>: Linux drops a "lib" prefix; on Windows clang links <name>.lib,
+// and "libc" and "libm" are the C runtime that clang always links.
+@(private = "file")
+append_library_args :: proc(cmd: ^[dynamic]string, libs: []ir.Library) {
+    seen := make(map[string]bool, context.temp_allocator)
+    for lib in libs {
+        arg := lib.name
+        if lib.system {
+            name := lib.name
+            when ODIN_OS == .Windows {
+                if name == "libc" || name == "libm" {
+                    continue
+                }
+            } else {
+                name = strings.trim_prefix(name, "lib")
+            }
+            arg = strings.concatenate({"-l", name}, context.temp_allocator)
+        }
+        if !(arg in seen) {
+            seen[arg] = true
+            append(cmd, arg)
+        }
+    }
 }
 
 @(private = "file")

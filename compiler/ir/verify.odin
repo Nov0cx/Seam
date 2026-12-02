@@ -43,7 +43,9 @@ verify :: proc(m: ^Module, allocator := context.allocator) -> (err: string, ok: 
         verify_global(&v, i, g)
     }
     for p in m.procs {
-        verify_proc(&v, p)
+        if p.c_name == "" {
+            verify_proc(&v, p)
+        }
     }
     if v.err_count == 0 {
         return "", true

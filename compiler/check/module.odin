@@ -769,7 +769,7 @@ check_module_arg_value :: proc(c: ^Checker, node: ^ast.Node, param: Module_Param
             return nil, false
         }
         return op.value, true
-    case .Value, .Var, .No_Value, .Builtin, .Poly_Struct, .Poly_Proc, .Overloaded:
+    case .Value, .Var, .No_Value, .Builtin, .Poly_Struct, .Poly_Proc, .Overloaded, .Library:
     }
     error(c, node.span, "a module parameter argument must be a constant")
     return nil, false
