@@ -276,9 +276,9 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `libffi` in `vendor/libffi/` (Windows x64, Linux x64) and an Odin binding
   - [x] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
   - [x] `#run` code gets a compile-time context whose allocators belong to the interpreter (a copy of the default context; dynamic arrays allocate in the interpreter; `context.allocator` follows in the Allocators step)
-- [ ] `#compile_time` procedures; `#assert`
-- [ ] Reflection: full `Type_Info`, `type_info(T)`
-- [ ] Typed notes `@name(args)` with constant arguments, readable through `type_info`
+- [x] `#compile_time` procedures; `#assert`
+- [x] Reflection: full `Type_Info`, `type_info(T)`
+- [x] Typed notes `@name(args)` with constant arguments, readable through `type_info`
 - [ ] `#modify` on polymorph parameters: reject with a message, or rewrite
 - [ ] `#compiles(expr)`
 - [ ] `#caller_location`; errors from `#run` code point at the user code
