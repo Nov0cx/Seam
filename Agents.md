@@ -69,6 +69,13 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 Before a test is written, list realistic inputs and usages. Test only cases that can break. No tests for trivial code.
 
+### Linux (WSL)
+
+- The host is Windows. Linux behavior (System V calling convention, System V bitfield layout, `.a` / `.so` libraries, `-l` names) is tested in the WSL distribution `Ubuntu-24.04`. It has the same Odin nightly and clang 23 as the Windows side.
+- Run a command in the repository: `wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- <command>`.
+- Build to `build/linux/` so the Windows build stays: `odin build compiler -collection:seam=. -out:build/linux/seam -debug`. Then run the unit tests and `./build/linux/seam test-suite`.
+- Run the Linux tests after a change to the C ABI, the struct or bitfield layout, library lookup, linking or the runtime.
+
 ## English
 
 - Use ASD-STE100 Simplified Technical English.
