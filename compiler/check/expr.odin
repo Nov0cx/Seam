@@ -133,7 +133,7 @@ set_const :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node, value: Value, type: ^
 // The value of an untyped constant as a value of target.
 @(private)
 represent :: proc(c: ^Checker, value: Value, from, target: ^types.Type, n: ^ast.Node) -> (Value, bool) {
-    t := target
+    t := types.underlying(target)
     if t.kind == .Enum {
         if t.is_flags && from.kind == .Untyped_Int && value.(i128) == 0 {
             return i128(0), true
@@ -145,15 +145,15 @@ represent :: proc(c: ^Checker, value: Value, from, target: ^types.Type, n: ^ast.
     case .Int:
         #partial switch from.kind {
         case .Untyped_Int:
-            return check_range(c, value.(i128), t, n)
+            return check_range(c, value.(i128), target, n)
         case .Untyped_Float:
             f := value.(f64)
             i := i128(f)
             if f64(i) != f {
-                error(c, n.span, "%v has a fraction part and cannot be converted to %s", f, type_name(t))
+                error(c, n.span, "%v has a fraction part and cannot be converted to %s", f, type_name(target))
                 return nil, false
             }
-            return check_range(c, i, t, n)
+            return check_range(c, i, target, n)
         }
     case .Float:
         #partial switch from.kind {
@@ -213,17 +213,18 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if !use_as_value(c, &x, v.expr) || is_bad(x) {
             return invalid()
         }
-        if x.type.kind != .Pointer {
+        xu := types.underlying(x.type)
+        if xu.kind != .Pointer {
             error(c, v.expr.span, "cannot dereference a value of type %s", type_name(x.type))
             return invalid()
         }
-        if x.type.elem == types.t_void {
+        if xu.elem == types.t_void {
             error(c, n.span, "cannot dereference *void")
             return invalid()
         }
-        return {mode = .Var, type = x.type.elem}
+        return {mode = .Var, type = xu.elem}
     case ^ast.Implicit_Selector:
-        if expected == nil || expected.kind != .Enum {
+        if expected == nil || types.underlying(expected).kind != .Enum {
             error(c, n.span, "'.%s' needs a known enum type", v.name.name)
             return invalid()
         }
@@ -257,6 +258,13 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
                 return invalid()
             }
             return {mode = .Module, mod = mod}
+        }
+        if v.name == "type" {
+            t := v.flag ? check_distinct_type(c, v, "") : check_type(c, v.operand)
+            if c.yielded || t.kind == .Invalid {
+                return invalid()
+            }
+            return {mode = .Type, type = t}
         }
         not_supported(c, n, "#%s", v.name)
     case ^ast.Bad:
@@ -482,7 +490,7 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
         if x.mode == .Const {
             switch value in x.value {
             case i128:
-                if t.kind == .Int {
+                if types.underlying(t).kind == .Int {
                     r, ok := check_range(c, -value, t, v)
                     return ok ? Operand{mode = .Const, type = t, value = r} : invalid()
                 }
@@ -505,7 +513,8 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
         }
         if x.mode == .Const {
             r    := ~x.value.(i128)
-            base := t.kind == .Enum ? t.elem : t
+            tu   := types.underlying(t)
+            base := tu.kind == .Enum ? tu.elem : tu
             if base.kind == .Int && !base.signed {
                 _, hi := types.int_range(base)
                 r &= hi
@@ -621,7 +630,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     x, y := check_pair(c, v.left, v.right, hint)
 
     // Pointer arithmetic: p + n, p - n.
-    if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && x.type.kind == .Pointer && y.mode != .Invalid && types.is_integer(y.type) {
+    if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && types.underlying(x.type).kind == .Pointer && y.mode != .Invalid && types.is_integer(y.type) {
         if y.mode == .Const && types.is_untyped(y.type) {
             convert(c, &y, types.t_s64, v.right)
         }
@@ -631,7 +640,8 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     if !unify(c, &x, &y, v.left, v.right, v) {
         return invalid()
     }
-    t := x.type
+    t  := x.type
+    tu := types.underlying(t)
 
     ok: bool
     #partial switch v.op {
@@ -644,7 +654,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     case .Amp_Amp, .Pipe_Pipe:
         ok = types.is_boolean(t)
     case .Eq_Eq, .Not_Eq:
-        #partial switch t.kind {
+        #partial switch tu.kind {
         case .Int, .Float, .Bool, .Pointer, .Enum, .Proc, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_Null:
             ok = true
         case .String, .Untyped_String:
@@ -652,7 +662,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
             return invalid()
         }
     case .Lt, .Lt_Eq, .Gt, .Gt_Eq:
-        ok = types.is_numeric(t) || (t.kind == .Enum && !t.is_flags)
+        ok = types.is_numeric(t) || (tu.kind == .Enum && !tu.is_flags)
     case:
         not_supported(c, v, "the operator '%s'", lexer.token_kind_string[v.op])
         return invalid()
@@ -701,8 +711,8 @@ check_shift :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Opera
     if y.mode == .Const {
         count := y.value.(i128)
         limit := i128(128)
-        if x.type.kind == .Int {
-            limit = i128(x.type.size * 8)
+        if xu := types.underlying(x.type); xu.kind == .Int {
+            limit = i128(xu.size * 8)
         }
         if count < 0 || count >= limit {
             error(c, v.right.span, "the shift count %v is out of range", count)
@@ -720,7 +730,7 @@ check_shift :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Opera
     }
     if x.mode == .Const && types.is_untyped(x.type) {
         // 1 << n: the left side gets the expected type or int.
-        target := expected if expected != nil && expected.kind == .Int else types.t_s64
+        target := expected if expected != nil && types.underlying(expected).kind == .Int else types.t_s64
         if !convert(c, &x, target, v.left) {
             return invalid()
         }
@@ -773,12 +783,12 @@ fold :: proc(c: ^Checker, v: ^ast.Binary, a, b: Value, t: ^types.Type) -> (Value
         case .Gt_Eq:
             return x >= y, true
         }
-        if t.kind == .Int {
+        if tu := types.underlying(t); tu.kind == .Int {
             if v.op == .Shl {
                 // Bits shifted out of the type are lost, as at run time.
-                bits := uint(t.size * 8)
+                bits := uint(tu.size * 8)
                 r &= (i128(1) << bits) - 1
-                if t.signed && r >= i128(1) << (bits - 1) {
+                if tu.signed && r >= i128(1) << (bits - 1) {
                     r -= i128(1) << bits
                 }
             }
@@ -835,8 +845,9 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
     }
 
     // A constant number converts as at run time: ints wrap, floats lose the fraction.
-    if x.mode == .Const && types.is_numeric(from) && (types.is_numeric(t) || t.kind == .Enum) {
-        target := t.kind == .Enum ? t.elem : t
+    tu := types.underlying(t)
+    if x.mode == .Const && types.is_numeric(from) && (types.is_numeric(t) || tu.kind == .Enum) {
+        target := tu.kind == .Enum ? tu.elem : tu
         value  := x.value
         if target.kind == .Int {
             i: i128
@@ -874,7 +885,7 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
         return {mode = .Const, type = t, value = value}
     }
     if can_cast(from, t) {
-        return {mode = .Value, type = t}
+        return {mode = x.mode == .Const ? .Const : .Value, type = t, value = x.value}
     }
     error(c, n.span, "cannot cast %s to %s", type_name(from), type_name(t))
     return invalid()
@@ -885,6 +896,14 @@ can_cast :: proc(from, to: ^types.Type) -> bool {
     if types.can_convert_implicit(from, to) {
         return true
     }
+    fu := types.underlying(from)
+    tu := types.underlying(to)
+    if fu == tu {
+        return true
+    }
+    if types.can_convert_implicit(fu, tu) {
+        return true
+    }
     num_or_enum :: proc(t: ^types.Type) -> bool {
         return t.kind == .Int || t.kind == .Float || t.kind == .Enum
     }
@@ -892,12 +911,12 @@ can_cast :: proc(from, to: ^types.Type) -> bool {
         return t.kind == .Int && t.size == types.POINTER_SIZE
     }
     switch {
-    case num_or_enum(from) && num_or_enum(to):
+    case num_or_enum(fu) && num_or_enum(tu):
         // An enum converts to and from integers, not floats.
-        return !(from.kind == .Enum && to.kind == .Float) && !(from.kind == .Float && to.kind == .Enum)
-    case from.kind == .Pointer && to.kind == .Pointer:
+        return !(fu.kind == .Enum && tu.kind == .Float) && !(fu.kind == .Float && tu.kind == .Enum)
+    case fu.kind == .Pointer && tu.kind == .Pointer:
         return true
-    case from.kind == .Pointer && word_int(to), word_int(from) && to.kind == .Pointer:
+    case fu.kind == .Pointer && word_int(tu), word_int(fu) && tu.kind == .Pointer:
         return true
     }
     return false
@@ -947,9 +966,9 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if !use_as_value(c, &callee, v.expr) || is_bad(callee) {
         return invalid()
     }
-    pt := callee.type
+    pt := types.underlying(callee.type)
     if pt.kind != .Proc {
-        error(c, v.expr.span, "cannot call a value of type %s", type_name(pt))
+        error(c, v.expr.span, "cannot call a value of type %s", type_name(callee.type))
         return invalid()
     }
 
@@ -1034,7 +1053,7 @@ check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             continue
         }
         finalize(c, &x, arg)
-        #partial switch x.type.kind {
+        #partial switch types.underlying(x.type).kind {
         case .Int, .Float, .Bool, .String, .Enum, .Pointer:
         case:
             error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
@@ -1078,19 +1097,20 @@ check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
         return invalid()
     }
 
-    t := x.type
-    #partial switch t.kind {
+    t  := x.type
+    tu := types.underlying(t)
+    #partial switch tu.kind {
     case .Array:
         if i.mode == .Const {
             index := i.value.(i128)
-            if index < 0 || index >= i128(t.len) {
-                error(c, v.index.span, "the index %v is out of range 0..<%d", index, t.len)
+            if index < 0 || index >= i128(tu.len) {
+                error(c, v.index.span, "the index %v is out of range 0..<%d", index, tu.len)
                 return invalid()
             }
         }
-        return {mode = x.mode == .Var ? .Var : .Value, type = t.elem}
+        return {mode = x.mode == .Var ? .Var : .Value, type = tu.elem}
     case .Slice:
-        return {mode = .Var, type = t.elem}
+        return {mode = .Var, type = tu.elem}
     case .String, .Untyped_String:
         if x.mode == .Const && types.is_untyped(t) {
             finalize(c, &x, v.expr)
@@ -1127,7 +1147,7 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
         return entity_operand(c, e, field)
     }
     if x.mode == .Type {
-        if x.type.kind == .Enum {
+        if types.underlying(x.type).kind == .Enum {
             return enum_member(c, x.type, field)
         }
         error(c, v.span, "%s has no member '%s'", type_name(x.type), field.name)
@@ -1138,22 +1158,24 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     }
 
     t    := x.type
+    tu   := types.underlying(t)
     mode := x.mode == .Var ? Mode.Var : Mode.Value
     // One pointer level is dereferenced: p.x for p: *S or p: *U.
-    if t.kind == .Pointer && types.is_record(t.elem) {
-        t = t.elem
+    if tu.kind == .Pointer && types.is_record(tu.elem) {
+        t = tu.elem
+        tu = types.underlying(t)
         mode = .Var
     }
-    #partial switch t.kind {
+    #partial switch tu.kind {
     case .Struct, .Union:
-        if !t.complete {
+        if !tu.complete {
             if !c.final_pass {
-                yield_type_complete(c, t)
+                yield_type_complete(c, tu)
                 return invalid()
             }
             return invalid()
         }
-        if path, ft, found := lookup_struct_field(t, field.name); found {
+        if path, ft, found := lookup_struct_field(tu, field.name); found {
             c.out.selector_paths[v] = path
             for step in path {
                 if step.deref {
@@ -1175,7 +1197,7 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
         case "count":
             return {mode = mode, type = types.t_s64}
         case "data":
-            elem := t.kind == .Slice ? t.elem : types.t_u8
+            elem := tu.kind == .Slice ? tu.elem : types.t_u8
             return {mode = mode, type = types.pointer_to(&c.out.table, elem)}
         }
     case .Array:
@@ -1184,10 +1206,10 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             if may_have_side_effects(c, v.expr) {
                 return {mode = .Value, type = types.t_s64}
             }
-            return {mode = .Const, type = types.t_untyped_int, value = i128(t.len)}
+            return {mode = .Const, type = types.t_untyped_int, value = i128(tu.len)}
         case "data":
             if x.mode == .Var {
-                return {mode = .Value, type = types.pointer_to(&c.out.table, t.elem)}
+                return {mode = .Value, type = types.pointer_to(&c.out.table, tu.elem)}
             }
             error(c, v.span, "'.data' needs an array in a variable")
             return invalid()
@@ -1273,7 +1295,8 @@ may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
 
 @(private)
 enum_member :: proc(c: ^Checker, t: ^types.Type, name: ^ast.Ident) -> Operand {
-    for m in t.members {
+    tu := types.underlying(t)
+    for m in tu.members {
         if m.name == name.name {
             return {mode = .Const, type = t, value = m.value}
         }
@@ -1302,35 +1325,36 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
         check_elems(c, v.elems)
         return invalid()
     }
+    tu := types.underlying(t)
 
     if v.is_array {
-        if t.kind != .Array {
+        if tu.kind != .Array {
             error(c, v.span, "an array literal .[...] needs an array type, found %s", type_name(t))
             check_elems(c, v.elems)
             return invalid()
         }
-        if len(v.elems) > t.len {
-            error(c, v.span, "too many elements: %s has %d", type_name(t), t.len)
+        if len(v.elems) > tu.len {
+            error(c, v.span, "too many elements: %s has %d", type_name(t), tu.len)
         }
         for elem in v.elems {
             if _, named := elem.derived.(^ast.Field_Value); named {
                 not_supported(c, elem, "a named array element")
                 continue
             }
-            x := check_expr(c, elem, t.elem)
-            convert(c, &x, t.elem, elem)
+            x := check_expr(c, elem, tu.elem)
+            convert(c, &x, tu.elem, elem)
         }
         return {mode = .Value, type = t}
     }
 
-    if !types.is_record(t) {
+    if !types.is_record(tu) {
         error(c, v.span, "a literal .{...} needs a struct type, found %s", type_name(t))
         check_elems(c, v.elems)
         return invalid()
     }
-    if !t.complete {
+    if !tu.complete {
         if !c.final_pass {
-            yield_type_complete(c, t)
+            yield_type_complete(c, tu)
             return invalid()
         }
         return invalid()
@@ -1339,13 +1363,13 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
     if named {
         _, named = v.elems[0].derived.(^ast.Field_Value)
     }
-    if t.kind == .Union && len(v.elems) > 0 && !named {
+    if tu.kind == .Union && len(v.elems) > 0 && !named {
         error(c, v.span, "a union literal needs named fields: write %s.{{ field = value }}", type_name(t))
         check_elems(c, v.elems)
         return invalid()
     }
-    if !named && len(v.elems) > len(t.fields) {
-        error(c, v.span, "too many values: %s has %d fields", type_name(t), len(t.fields))
+    if !named && len(v.elems) > len(tu.fields) {
+        error(c, v.span, "too many values: %s has %d fields", type_name(t), len(tu.fields))
     }
     seen          := make([dynamic][]Field_Step, context.temp_allocator)
     union_top_idx := -1
@@ -1356,14 +1380,14 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
             continue
         }
         if !named {
-            if i < len(t.fields) {
-                x := check_expr(c, elem, t.fields[i].type)
-                convert(c, &x, t.fields[i].type, elem)
+            if i < len(tu.fields) {
+                x := check_expr(c, elem, tu.fields[i].type)
+                convert(c, &x, tu.fields[i].type, elem)
             }
             continue
         }
         name            := fv.name.derived.(^ast.Ident)
-        path, ft, found := lookup_struct_field(t, name.name)
+        path, ft, found := lookup_struct_field(tu, name.name)
         if !found {
             error(c, name.span, "%s has no field '%s'", type_name(t), name.name)
             check_expr(c, fv.value, nil)
@@ -1381,7 +1405,7 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
             check_expr(c, fv.value, nil)
             continue
         }
-        if t.kind == .Union {
+        if tu.kind == .Union {
             if union_top_idx < 0 {
                 union_top_idx = path[0].index
             } else if path[0].index != union_top_idx {
@@ -1479,7 +1503,7 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
 
 @(private)
 is_truthy_type :: proc(t: ^types.Type) -> bool {
-    #partial switch t.kind {
+    #partial switch types.underlying(t).kind {
     case .Bool, .Int, .Float, .Pointer, .Proc, .Enum, .String, .Slice, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
         return true
     }
@@ -1760,15 +1784,41 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
 }
 
 @(private)
+check_distinct_type :: proc(c: ^Checker, v: ^ast.Directive, name: string) -> ^types.Type {
+    base := check_type(c, v.operand)
+    if c.yielded || base.kind == .Invalid {
+        return types.t_invalid
+    }
+    u := types.underlying(base)
+    if !u.complete {
+        if !is_active_type(c, u) && !c.final_pass {
+            yield_type_complete(c, u)
+            return types.t_invalid
+        }
+        error(c, v.operand.span, "the %s %s contains itself", u.kind == .Union ? "union" : "struct", type_name(u))
+        return types.t_invalid
+    }
+    if u.kind == .Void {
+        error(c, v.operand.span, "cannot make a distinct type from void")
+        return types.t_invalid
+    }
+    return types.new_distinct(&c.out.table, name, base)
+}
+
+@(private)
 incomplete_using_target :: proc(t: ^types.Type) -> ^types.Type {
-    if t == nil {
+    u := types.underlying(t)
+    if u == nil {
         return nil
     }
-    if types.is_record(t) && !t.complete {
-        return t
+    if (u.kind == .Struct || u.kind == .Union) && !u.complete {
+        return u
     }
-    if t.kind == .Pointer && t.elem != nil && types.is_record(t.elem) && !t.elem.complete {
-        return t.elem
+    if u.kind == .Pointer && u.elem != nil {
+        eu := types.underlying(u.elem)
+        if (eu.kind == .Struct || eu.kind == .Union) && !eu.complete {
+            return eu
+        }
     }
     return nil
 }
@@ -1782,14 +1832,18 @@ is_using_target_type :: proc(t: ^types.Type) -> bool {
 // Unwraps S, U, *S or *U for `using`. Returns the record type and whether a pointer is dereferenced.
 @(private)
 unwrap_using_struct :: proc(t: ^types.Type) -> (s: ^types.Type, deref: bool, ok: bool) {
-    if t == nil {
+    u := types.underlying(t)
+    if u == nil {
         return nil, false, false
     }
-    if types.is_record(t) && t.complete {
-        return t, false, true
+    if (u.kind == .Struct || u.kind == .Union) && u.complete {
+        return u, false, true
     }
-    if t.kind == .Pointer && t.elem != nil && types.is_record(t.elem) && t.elem.complete {
-        return t.elem, true, true
+    if u.kind == .Pointer && u.elem != nil {
+        eu := types.underlying(u.elem)
+        if (eu.kind == .Struct || eu.kind == .Union) && eu.complete {
+            return eu, true, true
+        }
     }
     return nil, false, false
 }

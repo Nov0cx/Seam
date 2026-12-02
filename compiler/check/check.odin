@@ -553,6 +553,16 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         e.kind = .Type
         e.type = t
         return
+    case ^ast.Directive:
+        if v.name == "type" {
+            t := v.flag ? check_distinct_type(c, v, e.name) : check_type(c, v.operand)
+            if c.yielded {
+                return
+            }
+            e.kind = .Type
+            e.type = t
+            return
+        }
     }
 
     op := check_expr(c, value, declared)

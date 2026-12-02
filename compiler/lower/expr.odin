@@ -135,7 +135,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             }
             return emit(l, {op = .Load, type = t}, var_addr(l, e))
         }
-        base := type_of(l, v.expr)
+        base := types.underlying(type_of(l, v.expr))
         if base.kind == .String || base.kind == .Slice {
             // s.data, s.count
             x := lower_expr(l, v.expr)
@@ -157,7 +157,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
 
 @(private)
 lower_truthy :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
-    #partial switch t.kind {
+    #partial switch types.underlying(t).kind {
     case .Bool:
         return v
     case .Int, .Enum, .Pointer, .Proc:
@@ -286,7 +286,7 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
             return var_addr(l, e)
         }
-        base := type_of(l, v.expr)
+        base := types.underlying(type_of(l, v.expr))
         if base.kind == .String || base.kind == .Slice {
             return emit(l, {op = .Field_Addr, type = type_of(l, n), index = string_field(v)}, addr_of_operand(l, v.expr))
         }
@@ -298,7 +298,7 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
         return lower_field_path(l, addr, l.checked.selector_paths[v])
     case ^ast.Index:
-        base  := type_of(l, v.expr)
+        base  := types.underlying(type_of(l, v.expr))
         index := to_s64(l, lower_expr(l, v.index), final_type(l, v.index))
         data: ir.Value
         count: ir.Value
@@ -363,7 +363,7 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
             return e.kind == .Var
         }
-        return type_of(l, v.expr).kind != .Array // a.data is a value
+        return types.underlying(type_of(l, v.expr)).kind != .Array // a.data is a value
     }
     return false
 }
@@ -419,7 +419,7 @@ lower_binary :: proc(l: ^Lowerer, v: ^ast.Binary, t: ^types.Type) -> ir.Value {
     y := lower_expr(l, v.right)
     #partial switch v.op {
     case .Plus, .Minus:
-        if t.kind == .Pointer {
+        if types.underlying(t).kind == .Pointer {
             return pointer_add(l, x, t, y, final_type(l, v.right), v.op == .Minus)
         }
     case .Shl, .Shr:
@@ -431,7 +431,8 @@ lower_binary :: proc(l: ^Lowerer, v: ^ast.Binary, t: ^types.Type) -> ir.Value {
 // An arithmetic or bitwise operation on two values of type t.
 @(private)
 arith :: proc(l: ^Lowerer, op: lexer.Token_Kind, t: ^types.Type, x, y: ir.Value) -> ir.Value {
-    base   := t.kind == .Enum ? t.elem : t
+    u      := types.underlying(t)
+    base   := u.kind == .Enum ? u.elem : u
     float  := base.kind == .Float
     signed := base.signed
     o: ir.Op
@@ -470,7 +471,7 @@ cmp_kind :: proc(t: ^types.Type, op: lexer.Token_Kind) -> ir.Cmp_Kind {
     case .Not_Eq:
         return .Ne
     }
-    if t.kind == .Float {
+    if types.underlying(t).kind == .Float {
         #partial switch op {
         case .Lt:
             return .Lt_F
@@ -486,7 +487,8 @@ cmp_kind :: proc(t: ^types.Type, op: lexer.Token_Kind) -> ir.Cmp_Kind {
 
 @(private)
 int_cmp :: proc(t: ^types.Type, op: lexer.Token_Kind) -> ir.Cmp_Kind {
-    base := t.kind == .Enum ? t.elem : t
+    u    := types.underlying(t)
+    base := u.kind == .Enum ? u.elem : u
     #partial switch op {
     case .Lt:
         return base.signed ? .Lt_S : .Lt_U
@@ -507,16 +509,17 @@ pointer_add :: proc(l: ^Lowerer, p: ir.Value, pt: ^types.Type, n: ir.Value, nt: 
     } else if negate {
         index = emit(l, {op = .Neg, type = types.t_s64}, index)
     }
-    return emit(l, {op = .Index_Addr, type = pt.elem}, p, index)
+    return emit(l, {op = .Index_Addr, type = types.underlying(pt).elem}, p, index)
 }
 
 // An index as s64. A smaller int extends by its sign.
 @(private)
 to_s64 :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
-    if t.size == 8 {
+    u := types.underlying(t)
+    if u.size == 8 {
         return v
     }
-    return emit(l, {op = t.signed ? .Sext : .Zext, type = types.t_s64}, v)
+    return emit(l, {op = u.signed ? .Sext : .Zext, type = types.t_s64}, v)
 }
 
 // Checks and converts the shift count to the type of the shifted value.
@@ -538,8 +541,13 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     if from == to {
         return v
     }
-    f := from.kind == .Enum ? from.elem : from
-    t := to.kind == .Enum ? to.elem : to
+    fu := types.underlying(from)
+    tu := types.underlying(to)
+    if fu == tu {
+        return v
+    }
+    f := fu.kind == .Enum ? fu.elem : fu
+    t := tu.kind == .Enum ? tu.elem : tu
     op: ir.Op
     switch {
     case f.kind == .Int && t.kind == .Int:
@@ -572,15 +580,16 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
 // T.{...} and T.[...]: a zero slot with struct field defaults, then the given fields or elements.
 @(private)
 lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.Value {
-    s := temp_slot(l, t)
+    tu := types.underlying(t)
+    s  := temp_slot(l, t)
     emit(l, {op = .Store, type = t}, s, ir.Zero{})
     if types.has_default_init(t) {
         emit_default_fields(l, s, t)
     }
     for elem, i in v.elems {
-        if t.kind == .Array {
-            addr := emit(l, {op = .Index_Addr, type = t.elem}, s, ir.Const_Int{i128(i)})
-            emit(l, {op = .Store, type = t.elem}, addr, lower_expr(l, elem))
+        if tu.kind == .Array {
+            addr := emit(l, {op = .Index_Addr, type = tu.elem}, s, ir.Const_Int{i128(i)})
+            emit(l, {op = .Store, type = tu.elem}, addr, lower_expr(l, elem))
             continue
         }
         if fv, named := elem.derived.(^ast.Field_Value); named {
@@ -590,7 +599,7 @@ lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.
             emit(l, {op = .Store, type = ft}, addr, lower_expr(l, fv.value))
             continue
         }
-        ft   := t.fields[i].type
+        ft   := tu.fields[i].type
         addr := emit(l, {op = .Field_Addr, type = ft, index = i}, s)
         emit(l, {op = .Store, type = ft}, addr, lower_expr(l, elem))
     }
@@ -600,10 +609,11 @@ lower_compound :: proc(l: ^Lowerer, v: ^ast.Compound_Lit, t: ^types.Type) -> ir.
 // Writes non-zero default field values into an already-zeroed memory address of type t.
 @(private)
 emit_default_fields :: proc(l: ^Lowerer, addr: ir.Value, t: ^types.Type) {
-    #partial switch t.kind {
+    tu := types.underlying(t)
+    #partial switch tu.kind {
     case .Struct:
-        for f, i in t.fields {
-            if def_node, ok := l.checked.field_defaults[{t, i}]; ok {
+        for f, i in tu.fields {
+            if def_node, ok := l.checked.field_defaults[{tu, i}]; ok {
                 faddr := emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
                 emit(l, {op = .Store, type = f.type}, faddr, lower_expr(l, def_node))
             } else if types.has_default_init(f.type) {
@@ -612,13 +622,13 @@ emit_default_fields :: proc(l: ^Lowerer, addr: ir.Value, t: ^types.Type) {
             }
         }
     case .Array:
-        if t.len <= 0 || !types.has_default_init(t.elem) {
+        if tu.len <= 0 || !types.has_default_init(tu.elem) {
             return
         }
-        if t.len <= 8 {
-            for idx in 0 ..< t.len {
-                eaddr := emit(l, {op = .Index_Addr, type = t.elem}, addr, ir.Const_Int{i128(idx)})
-                emit_default_fields(l, eaddr, t.elem)
+        if tu.len <= 8 {
+            for idx in 0 ..< tu.len {
+                eaddr := emit(l, {op = .Index_Addr, type = tu.elem}, addr, ir.Const_Int{i128(idx)})
+                emit_default_fields(l, eaddr, tu.elem)
             }
             return
         }
@@ -628,11 +638,11 @@ emit_default_fields :: proc(l: ^Lowerer, addr: ir.Value, t: ^types.Type) {
         branch_to(l, cond_b)
         l.block = cond_b
         cur := emit(l, {op = .Load, type = types.t_s64}, idx_slot)
-        cmp := emit(l, {op = .Cmp, cmp = .Lt_S, type = types.t_s64}, cur, ir.Const_Int{i128(t.len)})
+        cmp := emit(l, {op = .Cmp, cmp = .Lt_S, type = types.t_s64}, cur, ir.Const_Int{i128(tu.len)})
         emit(l, {op = .Br_If, then_block = body_b, else_block = exit_b}, cmp)
         l.block = body_b
-        eaddr := emit(l, {op = .Index_Addr, type = t.elem}, addr, cur)
-        emit_default_fields(l, eaddr, t.elem)
+        eaddr := emit(l, {op = .Index_Addr, type = tu.elem}, addr, cur)
+        emit_default_fields(l, eaddr, tu.elem)
         nxt := emit(l, {op = .Add, type = types.t_s64}, cur, ir.Const_Int{1})
         emit(l, {op = .Store, type = types.t_s64}, idx_slot, nxt)
         emit(l, {op = .Br, then_block = cond_b})
@@ -646,14 +656,15 @@ lower_const_default :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Value {
     if !types.has_default_init(t) {
         return ir.Zero{}
     }
-    #partial switch t.kind {
+    tu := types.underlying(t)
+    #partial switch tu.kind {
     case .Struct:
-        elems := default_struct_elems(l, t)
+        elems := default_struct_elems(l, tu)
         return ir.add_aggregate(l.m, t, elems)
     case .Array:
-        elems := make([]ir.Value, t.len, context.temp_allocator)
-        def   := lower_const_default(l, t.elem)
-        for i in 0 ..< t.len {
+        elems := make([]ir.Value, tu.len, context.temp_allocator)
+        def   := lower_const_default(l, tu.elem)
+        for i in 0 ..< tu.len {
             elems[i] = def
         }
         return ir.add_aggregate(l.m, t, elems)
@@ -663,9 +674,10 @@ lower_const_default :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Value {
 
 @(private)
 default_struct_elems :: proc(l: ^Lowerer, t: ^types.Type) -> []ir.Value {
-    elems := make([]ir.Value, len(t.fields), context.temp_allocator)
-    for f, i in t.fields {
-        if def_node, ok := l.checked.field_defaults[{t, i}]; ok {
+    tu    := types.underlying(t)
+    elems := make([]ir.Value, len(tu.fields), context.temp_allocator)
+    for f, i in tu.fields {
+        if def_node, ok := l.checked.field_defaults[{tu, i}]; ok {
             elems[i] = lower_const_expr(l, def_node, f.type)
         } else {
             elems[i] = lower_const_default(l, f.type)
@@ -698,28 +710,29 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
             return l.proc_refs[e.decl.values[e.index].derived.(^ast.Proc_Lit)]
         }
     case ^ast.Compound_Lit:
-        t := expected_t != nil ? expected_t : type_of(l, n)
-        #partial switch t.kind {
+        t  := expected_t != nil ? expected_t : type_of(l, n)
+        tu := types.underlying(t)
+        #partial switch tu.kind {
         case .Array:
-            elems := make([]ir.Value, t.len, context.temp_allocator)
-            def   := lower_const_default(l, t.elem)
-            for i in 0 ..< t.len {
+            elems := make([]ir.Value, tu.len, context.temp_allocator)
+            def   := lower_const_default(l, tu.elem)
+            for i in 0 ..< tu.len {
                 elems[i] = def
             }
             for elem, i in v.elems {
-                elems[i] = lower_const_expr(l, elem, t.elem)
+                elems[i] = lower_const_expr(l, elem, tu.elem)
             }
             return ir.add_aggregate(l.m, t, elems)
         case .Struct:
-            elems := default_struct_elems(l, t)
+            elems := default_struct_elems(l, tu)
             for elem, i in v.elems {
                 if fv, named := elem.derived.(^ast.Field_Value); named {
                     path := l.checked.compound_paths[fv]
                     ft   := path[len(path) - 1].type
                     val  := lower_const_expr(l, fv.value, ft)
-                    set_const_path(l, elems, t, path, val)
+                    set_const_path(l, elems, tu, path, val)
                 } else {
-                    elems[i] = lower_const_expr(l, elem, t.fields[i].type)
+                    elems[i] = lower_const_expr(l, elem, tu.fields[i].type)
                 }
             }
             return ir.add_aggregate(l.m, t, elems)
@@ -730,7 +743,7 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
             first_fv := v.elems[0].derived.(^ast.Field_Value)
             first_p  := l.checked.compound_paths[first_fv]
             top_idx  := first_p[0].index
-            top_type := t.fields[top_idx].type
+            top_type := tu.fields[top_idx].type
             if len(first_p) == 1 {
                 val := lower_const_expr(l, first_fv.value, top_type)
                 return ir.add_aggregate(l.m, t, {val}, union_field = top_idx)
@@ -754,22 +767,24 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
 // Writes val into a nested struct element slice along a field path (for `using` named literals).
 @(private)
 set_const_path :: proc(l: ^Lowerer, elems: []ir.Value, t: ^types.Type, path: []check.Field_Step, val: ir.Value) {
+    tu  := types.underlying(t)
     idx := path[0].index
     if len(path) == 1 {
         elems[idx] = val
         return
     }
-    sub_t := t.fields[idx].type
+    sub_t  := tu.fields[idx].type
+    sub_tu := types.underlying(sub_t)
     sub_elems: []ir.Value
     if existing, is_agg := elems[idx].(ir.Agg_Ref); is_agg {
         old := l.m.aggregates[existing]
         sub_elems = make([]ir.Value, len(old.elems), context.temp_allocator)
         copy(sub_elems, old.elems)
-    } else if sub_t.kind == .Struct {
-        sub_elems = default_struct_elems(l, sub_t)
-    } else if sub_t.kind == .Union {
+    } else if sub_tu.kind == .Struct {
+        sub_elems = default_struct_elems(l, sub_tu)
+    } else if sub_tu.kind == .Union {
         sub_idx := path[1].index
-        sub_ft  := sub_t.fields[sub_idx].type
+        sub_ft  := sub_tu.fields[sub_idx].type
         if len(path) == 2 {
             elems[idx] = ir.add_aggregate(l.m, sub_t, {val}, union_field = sub_idx)
         } else {
@@ -779,7 +794,7 @@ set_const_path :: proc(l: ^Lowerer, elems: []ir.Value, t: ^types.Type, path: []c
         }
         return
     }
-    set_const_path(l, sub_elems, sub_t, path[1:], val)
+    set_const_path(l, sub_elems, sub_tu, path[1:], val)
     elems[idx] = ir.add_aggregate(l.m, sub_t, sub_elems)
 }
 
@@ -812,7 +827,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
     }
 
     callee := lower_expr(l, v.expr)
-    pt     := final_type(l, v.expr)
+    pt     := types.underlying(final_type(l, v.expr))
     args   := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
     args[0] = callee
     for arg, i in v.args {

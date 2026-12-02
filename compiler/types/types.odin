@@ -19,6 +19,7 @@ Kind :: enum u8 {
     Struct,
     Union,
     Enum,
+    Distinct,
     Proc,
     Tuple, // the results of a call with more than one result
     Untyped_Int,
@@ -261,28 +262,45 @@ new_enum :: proc(t: ^Table, name: string, backing: ^Type, members: []Enum_Member
     return new_type(t, {kind = .Enum, name = name, is_flags = is_flags, elem = backing, members = members, size = backing.size, align = backing.align, complete = true})
 }
 
+new_distinct :: proc(t: ^Table, name: string, base: ^Type) -> ^Type {
+    u := underlying(base)
+    return new_type(t, {kind = .Distinct, name = name, elem = base, size = base.size, align = base.align, signed = u.signed, is_flags = u.is_flags, complete = base.complete})
+}
+
+// Strips all #type,distinct wrappers to get the underlying representation type.
+underlying :: proc(t: ^Type) -> ^Type {
+    cur := t
+    for cur != nil && cur.kind == .Distinct {
+        cur = cur.elem
+    }
+    return cur
+}
+
 is_record :: proc(t: ^Type) -> bool {
-    return t.kind == .Struct || t.kind == .Union
+    u := underlying(t)
+    return u != nil && (u.kind == .Struct || u.kind == .Union)
 }
 
 is_enum_flags :: proc(t: ^Type) -> bool {
-    return t.kind == .Enum && t.is_flags
+    u := underlying(t)
+    return u != nil && u.kind == .Enum && u.is_flags
 }
 
 // True when a value of type t needs non-zero default field initialization.
 has_default_init :: proc(t: ^Type) -> bool {
-    if t == nil {
+    u := underlying(t)
+    if u == nil {
         return false
     }
-    #partial switch t.kind {
+    #partial switch u.kind {
     case .Struct:
-        for f in t.fields {
+        for f in u.fields {
             if f.has_default || has_default_init(f.type) {
                 return true
             }
         }
     case .Array:
-        return t.len > 0 && has_default_init(t.elem)
+        return u.len > 0 && has_default_init(u.elem)
     }
     return false
 }
@@ -296,11 +314,13 @@ is_untyped :: proc(t: ^Type) -> bool {
 }
 
 is_integer :: proc(t: ^Type) -> bool {
-    return t.kind == .Int || t.kind == .Untyped_Int
+    u := underlying(t)
+    return u.kind == .Int || u.kind == .Untyped_Int
 }
 
 is_float :: proc(t: ^Type) -> bool {
-    return t.kind == .Float || t.kind == .Untyped_Float
+    u := underlying(t)
+    return u.kind == .Float || u.kind == .Untyped_Float
 }
 
 is_numeric :: proc(t: ^Type) -> bool {
@@ -308,7 +328,8 @@ is_numeric :: proc(t: ^Type) -> bool {
 }
 
 is_boolean :: proc(t: ^Type) -> bool {
-    return t.kind == .Bool || t.kind == .Untyped_Bool
+    u := underlying(t)
+    return u.kind == .Bool || u.kind == .Untyped_Bool
 }
 
 // The type of an untyped constant that nothing gives a type to.
@@ -331,6 +352,14 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
     if from == to || from.kind == .Invalid || to.kind == .Invalid {
         return true
     }
+    if from.kind == .Distinct || to.kind == .Distinct {
+        // Only untyped null converts to a distinct pointer or proc type.
+        if from.kind == .Untyped_Null {
+            u := underlying(to)
+            return u.kind == .Pointer || u.kind == .Proc
+        }
+        return false
+    }
     #partial switch from.kind {
     case .Int:
         return to.kind == .Int && to.signed == from.signed && to.size > from.size
@@ -346,8 +375,9 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
 
 // The range of an integer type.
 int_range :: proc(t: ^Type) -> (lo, hi: i128) {
-    bits := uint(t.size * 8)
-    if t.signed {
+    u    := underlying(t)
+    bits := uint(u.size * 8)
+    if u.signed {
         return -(i128(1) << (bits - 1)), (i128(1) << (bits - 1)) - 1
     }
     return 0, (i128(1) << bits) - 1
@@ -392,6 +422,9 @@ write :: proc(b: ^strings.Builder, t: ^Type) {
         strings.write_string(b, "union")
     case .Enum:
         strings.write_string(b, t.is_flags ? "enum_flags" : "enum")
+    case .Distinct:
+        strings.write_string(b, "#type,distinct ")
+        write(b, t.elem)
     case:
         fmt.sbprintf(b, "%v", t.kind)
     }

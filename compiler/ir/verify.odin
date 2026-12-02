@@ -120,19 +120,21 @@ verify_agg_ref :: proc(v: ^Verifier, idx: int, gname: string, ref: Agg_Ref, expe
         return
     }
     agg := v.m.aggregates[ref]
-    if agg.type != expected {
+    au  := types.underlying(agg.type)
+    eu  := types.underlying(expected)
+    if au != eu {
         verror(v, "global g%d (%s): aggregate type %s does not match %s", idx, gname, type_str(agg.type), type_str(expected))
         return
     }
     pv := Proc_Verifier{v = v}
-    #partial switch agg.type.kind {
+    #partial switch au.kind {
     case .Struct:
-        if len(agg.elems) != len(agg.type.fields) {
-            verror(v, "global g%d (%s): struct aggregate has %d elements, expected %d", idx, gname, len(agg.elems), len(agg.type.fields))
+        if len(agg.elems) != len(au.fields) {
+            verror(v, "global g%d (%s): struct aggregate has %d elements, expected %d", idx, gname, len(agg.elems), len(au.fields))
             return
         }
         for elem, i in agg.elems {
-            ft := agg.type.fields[i].type
+            ft := au.fields[i].type
             if sub, is_agg := elem.(Agg_Ref); is_agg {
                 verify_agg_ref(v, idx, gname, sub, ft)
             } else if !check_value(&pv, elem, ft) {
@@ -140,25 +142,25 @@ verify_agg_ref :: proc(v: ^Verifier, idx: int, gname: string, ref: Agg_Ref, expe
             }
         }
     case .Array:
-        if len(agg.elems) != agg.type.len {
-            verror(v, "global g%d (%s): array aggregate has %d elements, expected %d", idx, gname, len(agg.elems), agg.type.len)
+        if len(agg.elems) != au.len {
+            verror(v, "global g%d (%s): array aggregate has %d elements, expected %d", idx, gname, len(agg.elems), au.len)
             return
         }
         for elem, i in agg.elems {
             if sub, is_agg := elem.(Agg_Ref); is_agg {
-                verify_agg_ref(v, idx, gname, sub, agg.type.elem)
-            } else if !check_value(&pv, elem, agg.type.elem) {
-                verror(v, "global g%d (%s): array element %d initializer does not match %s", idx, gname, i, type_str(agg.type.elem))
+                verify_agg_ref(v, idx, gname, sub, au.elem)
+            } else if !check_value(&pv, elem, au.elem) {
+                verror(v, "global g%d (%s): array element %d initializer does not match %s", idx, gname, i, type_str(au.elem))
             }
         }
     case .Union:
         if len(agg.elems) > 1 {
             verror(v, "global g%d (%s): union aggregate has %d elements, expected at most 1", idx, gname, len(agg.elems))
         } else if len(agg.elems) == 1 {
-            if agg.union_field < 0 || agg.union_field >= len(agg.type.fields) {
+            if agg.union_field < 0 || agg.union_field >= len(au.fields) {
                 verror(v, "global g%d (%s): union field index %d out of range", idx, gname, agg.union_field)
             } else {
-                ft := agg.type.fields[agg.union_field].type
+                ft := au.fields[agg.union_field].type
                 if sub, is_agg := agg.elems[0].(Agg_Ref); is_agg {
                     verify_agg_ref(v, idx, gname, sub, ft)
                 } else if !check_value(&pv, agg.elems[0], ft) {
@@ -564,7 +566,7 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         pointee, is_addr := address_pointee(pv, instr.args[0])
         if !is_addr {
             verror(v, "proc %s, b%d[%d]: load operand is not an address", p.name, bi, ii)
-        } else if pointee != instr.type {
+        } else if types.underlying(pointee) != types.underlying(instr.type) {
             verror(v, "proc %s, b%d[%d]: load type %s does not match address type %s", p.name, bi, ii, type_str(instr.type), type_str(pointee))
         }
 
@@ -575,7 +577,7 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         pointee, is_addr := address_pointee(pv, instr.args[0])
         if !is_addr {
             verror(v, "proc %s, b%d[%d]: store target is not an address", p.name, bi, ii)
-        } else if pointee != instr.type {
+        } else if types.underlying(pointee) != types.underlying(instr.type) {
             verror(v, "proc %s, b%d[%d]: store type %s does not match address type %s", p.name, bi, ii, type_str(instr.type), type_str(pointee))
         }
         if !check_value(pv, instr.args[1], instr.type) {
@@ -598,9 +600,10 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             return
         }
         base, is_addr := address_pointee(pv, instr.args[0])
+        bu            := types.underlying(base)
         if !is_addr {
             verror(v, "proc %s, b%d[%d]: index_addr base is not an address", p.name, bi, ii)
-        } else if base != instr.type && !(base.kind == .Array && base.elem == instr.type) {
+        } else if bu != types.underlying(instr.type) && !(bu.kind == .Array && types.underlying(bu.elem) == types.underlying(instr.type)) {
             verror(v, "proc %s, b%d[%d]: index_addr type %s does not match base %s", p.name, bi, ii, type_str(instr.type), type_str(base))
         }
         if !check_value(pv, instr.args[1], types.t_s64) {
@@ -616,15 +619,16 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: extract operand has no aggregate type", p.name, bi, ii)
             return
         }
-        #partial switch base.kind {
+        bu := types.underlying(base)
+        #partial switch bu.kind {
         case .Tuple:
-            if instr.index < 0 || instr.index >= len(base.results) {
+            if instr.index < 0 || instr.index >= len(bu.results) {
                 verror(v, "proc %s, b%d[%d]: extract index %d out of range", p.name, bi, ii, instr.index)
-            } else if base.results[instr.index] != instr.type {
-                verror(v, "proc %s, b%d[%d]: extract type %s does not match tuple element %s", p.name, bi, ii, type_str(instr.type), type_str(base.results[instr.index]))
+            } else if bu.results[instr.index] != instr.type {
+                verror(v, "proc %s, b%d[%d]: extract type %s does not match tuple element %s", p.name, bi, ii, type_str(instr.type), type_str(bu.results[instr.index]))
             }
         case .String, .Slice:
-            verify_field_type(pv, bi, ii, "extract", base, instr.index, instr.type)
+            verify_field_type(pv, bi, ii, "extract", bu, instr.index, instr.type)
         case:
             verror(v, "proc %s, b%d[%d]: cannot extract from %s", p.name, bi, ii, type_str(base))
         }
@@ -634,7 +638,8 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: call missing callee", p.name, bi, ii)
             return
         }
-        pt, has_type := direct_value_type(pv, instr.args[0])
+        pt_raw, has_type := direct_value_type(pv, instr.args[0])
+        pt               := has_type ? types.underlying(pt_raw) : nil
         if !has_type || pt.kind != .Proc {
             verror(v, "proc %s, b%d[%d]: call callee is not a procedure", p.name, bi, ii)
             return
@@ -804,7 +809,8 @@ verify_conv :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) {
             verror(v, "proc %s, b%d[%d]: f_trunc target %s is not a float", p.name, bi, ii, type_str(instr.type))
         }
         if has_type {
-            if from.kind != .Float || to.size >= from.size {
+            fb := types.underlying(from)
+            if fb.kind != .Float || to.size >= fb.size {
                 verror(v, "proc %s, b%d[%d]: invalid f_trunc from %s to %s", p.name, bi, ii, type_str(from), type_str(instr.type))
             }
         } else if _, is_float := arg.(Const_Float); !is_float {
@@ -815,7 +821,8 @@ verify_conv :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) {
             verror(v, "proc %s, b%d[%d]: f_ext target %s is not a float", p.name, bi, ii, type_str(instr.type))
         }
         if has_type {
-            if from.kind != .Float || to.size <= from.size {
+            fb := types.underlying(from)
+            if fb.kind != .Float || to.size <= fb.size {
                 verror(v, "proc %s, b%d[%d]: invalid f_ext from %s to %s", p.name, bi, ii, type_str(from), type_str(instr.type))
             }
         } else if _, is_float := arg.(Const_Float); !is_float {
@@ -837,7 +844,7 @@ verify_conv :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) {
             verror(v, "proc %s, b%d[%d]: %s target %s is not an integer", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
         }
         if has_type {
-            if from.kind != .Float {
+            if types.underlying(from).kind != .Float {
                 verror(v, "proc %s, b%d[%d]: %s operand %s is not a float", p.name, bi, ii, op_names[instr.op], type_str(from))
             }
         } else if _, is_float := arg.(Const_Float); !is_float {
@@ -848,14 +855,15 @@ verify_conv :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) {
 
 @(private = "file")
 verify_field_type :: proc(pv: ^Proc_Verifier, bi, ii: int, op_name: string, base: ^types.Type, index: int, field_type: ^types.Type) {
-    v := pv.v
-    p := pv.p
-    #partial switch base.kind {
+    v  := pv.v
+    p  := pv.p
+    bu := types.underlying(base)
+    #partial switch bu.kind {
     case .Struct, .Union:
-        if index < 0 || index >= len(base.fields) {
+        if index < 0 || index >= len(bu.fields) {
             verror(v, "proc %s, b%d[%d]: %s index %d out of range for %s", p.name, bi, ii, op_name, index, type_str(base))
-        } else if base.fields[index].type != field_type {
-            verror(v, "proc %s, b%d[%d]: %s type %s does not match field %s", p.name, bi, ii, op_name, type_str(field_type), type_str(base.fields[index].type))
+        } else if bu.fields[index].type != field_type {
+            verror(v, "proc %s, b%d[%d]: %s type %s does not match field %s", p.name, bi, ii, op_name, type_str(field_type), type_str(bu.fields[index].type))
         }
     case .String:
         switch index {
@@ -873,7 +881,7 @@ verify_field_type :: proc(pv: ^Proc_Verifier, bi, ii: int, op_name: string, base
     case .Slice:
         switch index {
         case 0:
-            if field_type.kind != .Pointer || field_type.elem != base.elem {
+            if field_type.kind != .Pointer || field_type.elem != bu.elem {
                 verror(v, "proc %s, b%d[%d]: %s slice.data does not match element pointer", p.name, bi, ii, op_name)
             }
         case 1:
@@ -908,7 +916,8 @@ expect_type :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) -> bool {
 
 @(private = "file")
 int_base :: proc(t: ^types.Type) -> ^types.Type {
-    return t.kind == .Enum ? t.elem : t
+    u := types.underlying(t)
+    return u.kind == .Enum ? u.elem : u
 }
 
 @(private = "file")
@@ -930,8 +939,11 @@ address_pointee :: proc(pv: ^Proc_Verifier, val: Value) -> (^types.Type, bool) {
         if is_addr_reg(pv, x) {
             return t, true
         }
-        if t != nil && t.kind == .Pointer {
-            return t.elem, true
+        if t != nil {
+            tu := types.underlying(t)
+            if tu.kind == .Pointer {
+                return tu.elem, true
+            }
         }
     }
     return nil, false
@@ -970,9 +982,10 @@ is_pointer_or_null :: proc(pv: ^Proc_Verifier, val: Value) -> bool {
 // True when val is a valid operand of the expected type.
 @(private = "file")
 check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bool {
+    eu := types.underlying(expected)
     switch x in val {
     case Const_Int:
-        #partial switch expected.kind {
+        #partial switch eu.kind {
         case .Int, .Enum:
             return true
         case .Bool:
@@ -982,19 +995,19 @@ check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bo
         }
         return false
     case Const_Float:
-        return expected.kind == .Float
+        return eu.kind == .Float
     case Zero:
-        return expected.kind != .Void && expected.kind != .Invalid && expected.kind != .Tuple
+        return eu.kind != .Void && eu.kind != .Invalid && eu.kind != .Tuple
     case Slot:
         return pointer_matches(pv.p.slots[x].type, expected)
     case Global:
         return pointer_matches(pv.v.m.globals[x].type, expected)
     case Proc_Ref:
-        return pv.v.m.procs[x].type == expected
+        return pv.v.m.procs[x].type == eu
     case String_Ref:
-        return expected == types.t_string
+        return eu == types.t_string
     case Agg_Ref:
-        return int(x) < len(pv.v.m.aggregates) && pv.v.m.aggregates[x].type == expected
+        return int(x) < len(pv.v.m.aggregates) && types.underlying(pv.v.m.aggregates[x].type) == eu
     case Reg:
         t := pv.p.reg_types[x]
         if is_addr_reg(pv, x) {
@@ -1008,14 +1021,16 @@ check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bo
 // True when an address of pointee can be used as a value of expected pointer type.
 @(private = "file")
 pointer_matches :: proc(pointee, expected: ^types.Type) -> bool {
-    if expected.kind != .Pointer {
+    eu := types.underlying(expected)
+    if eu.kind != .Pointer {
         return false
     }
-    if pointee == expected.elem {
+    pu := types.underlying(pointee)
+    if pu == types.underlying(eu.elem) {
         return true
     }
     // Array address decays to element pointer (a.data).
-    return pointee.kind == .Array && pointee.elem == expected.elem
+    return pu.kind == .Array && types.underlying(pu.elem) == types.underlying(eu.elem)
 }
 
 @(private = "file")
@@ -1026,15 +1041,23 @@ types_compatible :: proc(actual, expected: ^types.Type) -> bool {
     if actual == nil || expected == nil {
         return false
     }
+    au := types.underlying(actual)
+    eu := types.underlying(expected)
+    if au == eu {
+        return true
+    }
     // Same-width integers and enums share one representation without a conversion op.
-    a := int_base(actual)
-    b := int_base(expected)
+    a := int_base(au)
+    b := int_base(eu)
     if a.kind == .Int && b.kind == .Int && a.size == b.size {
         return true
     }
     // Pointer to array decays to element pointer (p.*.data).
-    if actual.kind == .Pointer && expected.kind == .Pointer && actual.elem.kind == .Array && actual.elem.elem == expected.elem {
-        return true
+    if au.kind == .Pointer && eu.kind == .Pointer {
+        aeu := types.underlying(au.elem)
+        if aeu.kind == .Array && types.underlying(aeu.elem) == types.underlying(eu.elem) {
+            return true
+        }
     }
     return false
 }

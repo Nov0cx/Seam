@@ -194,19 +194,20 @@ write_const_mem :: proc(interp: ^Interp, addr: uintptr, val: ir.Value, t: ^types
         mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
     case ir.Agg_Ref:
         agg := interp.m.aggregates[x]
-        #partial switch agg.type.kind {
+        au  := types.underlying(agg.type)
+        #partial switch au.kind {
         case .Struct:
             for elem, i in agg.elems {
-                f := agg.type.fields[i]
+                f := au.fields[i]
                 write_const_mem(interp, addr + uintptr(f.offset), elem, f.type)
             }
         case .Array:
             for elem, i in agg.elems {
-                write_const_mem(interp, addr + uintptr(i * agg.type.elem.size), elem, agg.type.elem)
+                write_const_mem(interp, addr + uintptr(i * au.elem.size), elem, au.elem)
             }
         case .Union:
             if len(agg.elems) == 1 {
-                f := agg.type.fields[agg.union_field]
+                f := au.fields[agg.union_field]
                 write_const_mem(interp, addr, agg.elems[0], f.type)
             }
         }
@@ -378,7 +379,7 @@ exec_loop :: proc(interp: ^Interp) -> bool {
 
         case .Not:
             a := eval_scalar(interp, frame, instr.args[0], instr.type)
-            if instr.type.kind == .Bool {
+            if types.underlying(instr.type).kind == .Bool {
                 frame.regs[instr.dst].bits = a == 0 ? 1 : 0
             } else {
                 frame.regs[instr.dst].bits = (~a) & mask_for_size(int_base(instr.type).size)
@@ -777,7 +778,7 @@ exec_extract :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) {
 
 @(private = "file")
 exec_print :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
-    t := instr.type
+    t := types.underlying(instr.type)
     #partial switch t.kind {
     case .String:
         raw: Raw_Slice
@@ -928,10 +929,11 @@ eval_scalar :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value, t: ^types.Typ
     case ir.Reg:
         return frame.regs[x].bits
     case ir.Const_Int:
-        if t.kind == .Bool {
+        tu := types.underlying(t)
+        if tu.kind == .Bool {
             return x.value != 0 ? 1 : 0
         }
-        if t.kind == .Pointer || t.kind == .Proc {
+        if tu.kind == .Pointer || tu.kind == .Proc {
             return 0
         }
         return u64(x.value) & mask_for_size(int_base(t).size)
@@ -1030,20 +1032,21 @@ eval_float_as_f64 :: proc(frame: ^Frame, val: ir.Value) -> f64 {
 address_pointee :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> ^types.Type {
     #partial switch x in val {
     case ir.Slot:
-        return frame.p.slots[x].type
+        return types.underlying(frame.p.slots[x].type)
     case ir.Global:
-        return interp.m.globals[x].type
+        return types.underlying(interp.m.globals[x].type)
     case ir.Reg:
-        t := frame.p.reg_types[x]
-        return t.kind == .Pointer ? t.elem : t
+        t := types.underlying(frame.p.reg_types[x])
+        return t.kind == .Pointer ? types.underlying(t.elem) : t
     }
     unreachable()
 }
 
 @(private = "file")
 field_offset :: proc(base: ^types.Type, index: int) -> int {
-    if base.kind == .Struct || base.kind == .Union {
-        return base.fields[index].offset
+    bu := types.underlying(base)
+    if bu.kind == .Struct || bu.kind == .Union {
+        return bu.fields[index].offset
     }
     // String and Slice: data at 0, count at 8.
     return index == 0 ? 0 : 8
@@ -1061,12 +1064,13 @@ runtime_error :: proc(interp: ^Interp, span: source.Span, format: string, args: 
 
 @(private = "file")
 int_base :: proc(t: ^types.Type) -> ^types.Type {
-    return t.kind == .Enum ? t.elem : t
+    u := types.underlying(t)
+    return u.kind == .Enum ? u.elem : u
 }
 
 @(private = "file")
 is_aggregate :: proc(t: ^types.Type) -> bool {
-    #partial switch t.kind {
+    #partial switch types.underlying(t).kind {
     case .Struct, .Union, .Array, .String, .Slice:
         return true
     }

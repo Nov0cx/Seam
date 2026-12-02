@@ -181,11 +181,12 @@ collect_module_info :: proc(e: ^Emitter) {
             for instr in block.instrs {
                 if instr.type != nil {
                     collect_type(e, instr.type)
-                    if instr.op == .Print && instr.type.kind == .Enum && len(instr.type.members) > 0 {
-                        if _, exists := e.print_enum_id[instr.type]; !exists {
+                    iu := types.underlying(instr.type)
+                    if instr.op == .Print && iu.kind == .Enum && len(iu.members) > 0 {
+                        if _, exists := e.print_enum_id[iu]; !exists {
                             id := len(e.print_enums)
-                            e.print_enum_id[instr.type] = id
-                            append(&e.print_enums, Enum_Entry{type = instr.type, id = id})
+                            e.print_enum_id[iu] = id
+                            append(&e.print_enums, Enum_Entry{type = iu, id = id})
                         }
                     }
                 }
@@ -195,10 +196,11 @@ collect_module_info :: proc(e: ^Emitter) {
 }
 
 @(private = "file")
-collect_type :: proc(e: ^Emitter, t: ^types.Type) {
-    if t == nil {
+collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
+    if t_in == nil {
         return
     }
+    t := types.underlying(t_in)
     #partial switch t.kind {
     case .Pointer, .Array, .Slice:
         collect_type(e, t.elem)
@@ -502,7 +504,7 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_type(e, instr.type)
         strings.write_byte(&e.b, ' ')
         write_value(e, instr.args[0], instr.type)
-        strings.write_string(&e.b, instr.type.kind == .Bool ? ", 1" : ", -1")
+        strings.write_string(&e.b, types.underlying(instr.type).kind == .Bool ? ", 1" : ", -1")
         write_dbg_end(e)
     case .Cmp:
         emit_cmp(e, instr)
@@ -1009,7 +1011,7 @@ conv_source_type :: proc(e: ^Emitter, instr: ir.Instr) -> ^types.Type {
 
 @(private = "file")
 emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
-    callee_type := value_type(e, instr.args[0])
+    callee_type := types.underlying(value_type(e, instr.args[0]))
     strings.write_string(&e.b, "    ")
     if instr.dst != ir.NO_REG {
         fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
@@ -1034,7 +1036,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
 
 @(private = "file")
 emit_print :: proc(e: ^Emitter, instr: ir.Instr) {
-    t   := instr.type
+    t   := types.underlying(instr.type)
     arg := instr.args[0]
     #partial switch t.kind {
     case .String:
@@ -1187,7 +1189,8 @@ emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
 }
 
 @(private = "file")
-write_type :: proc(e: ^Emitter, t: ^types.Type) {
+write_type :: proc(e: ^Emitter, t_in: ^types.Type) {
+    t := types.underlying(t_in)
     #partial switch t.kind {
     case .Void:
         strings.write_string(&e.b, "void")
@@ -1259,7 +1262,7 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
             fmt.sbprintf(&e.b, "{{ ptr @.str.%d, i64 %d }}", x, len(s))
         }
     case ir.Zero:
-        #partial switch t.kind {
+        #partial switch types.underlying(t).kind {
         case .Pointer, .Proc:
             strings.write_string(&e.b, "null")
         case .Int, .Enum, .Bool:
@@ -1281,7 +1284,7 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
 @(private = "file")
 write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
     agg := e.m.aggregates[ref]
-    t   := agg.type
+    t   := types.underlying(agg.type)
     #partial switch t.kind {
     case .Struct:
         strings.write_string(&e.b, "<{")
@@ -1350,7 +1353,7 @@ encode_const_bytes :: proc(m: ^ir.Module, buf: []byte, offset: int, val: ir.Valu
     case ir.Zero:
     case ir.Const_Int:
         raw: u64
-        if t.kind == .Bool {
+        if types.underlying(t).kind == .Bool {
             raw = x.value != 0 ? 1 : 0
         } else {
             raw = u64(x.value)
@@ -1370,19 +1373,20 @@ encode_const_bytes :: proc(m: ^ir.Module, buf: []byte, offset: int, val: ir.Valu
         }
     case ir.Agg_Ref:
         agg := m.aggregates[x]
-        #partial switch agg.type.kind {
+        au  := types.underlying(agg.type)
+        #partial switch au.kind {
         case .Struct:
             for elem, i in agg.elems {
-                f := agg.type.fields[i]
+                f := au.fields[i]
                 encode_const_bytes(m, buf, offset + f.offset, elem, f.type)
             }
         case .Array:
             for elem, i in agg.elems {
-                encode_const_bytes(m, buf, offset + i * agg.type.elem.size, elem, agg.type.elem)
+                encode_const_bytes(m, buf, offset + i * au.elem.size, elem, au.elem)
             }
         case .Union:
             if len(agg.elems) == 1 {
-                f := agg.type.fields[agg.union_field]
+                f := au.fields[agg.union_field]
                 encode_const_bytes(m, buf, offset, agg.elems[0], f.type)
             }
         }
@@ -1415,11 +1419,12 @@ write_addr :: proc(e: ^Emitter, val: ir.Value) {
 
 @(private = "file")
 write_const_int :: proc(b: ^strings.Builder, value: i128, t: ^types.Type) {
-    if t.kind == .Bool {
+    tu := types.underlying(t)
+    if tu.kind == .Bool {
         strings.write_byte(b, value != 0 ? '1' : '0')
         return
     }
-    if t.kind == .Pointer || t.kind == .Proc {
+    if tu.kind == .Pointer || tu.kind == .Proc {
         if value == 0 {
             strings.write_string(b, "null")
         } else {
@@ -1495,12 +1500,12 @@ enum_member_bits :: proc(value: i128, backing: ^types.Type) -> i64 {
 address_pointee :: proc(e: ^Emitter, val: ir.Value) -> ^types.Type {
     #partial switch x in val {
     case ir.Slot:
-        return e.p.slots[x].type
+        return types.underlying(e.p.slots[x].type)
     case ir.Global:
-        return e.m.globals[x].type
+        return types.underlying(e.m.globals[x].type)
     case ir.Reg:
-        t := e.p.reg_types[x]
-        return t.kind == .Pointer ? t.elem : t
+        t := types.underlying(e.p.reg_types[x])
+        return t.kind == .Pointer ? types.underlying(t.elem) : t
     }
     unreachable()
 }
@@ -1520,7 +1525,8 @@ value_type :: proc(e: ^Emitter, val: ir.Value) -> ^types.Type {
 
 @(private = "file")
 int_base :: proc(t: ^types.Type) -> ^types.Type {
-    return t.kind == .Enum ? t.elem : t
+    u := types.underlying(t)
+    return u.kind == .Enum ? u.elem : u
 }
 
 @(private = "file")

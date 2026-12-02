@@ -112,7 +112,9 @@ check_cond :: proc(c: ^Checker, n: ^ast.Node) {
         error(c, n.span, "the condition must be a bool, found %s", type_name(x.type))
         return
     }
-    convert(c, &x, types.t_bool, n)
+    if types.is_untyped(x.type) {
+        convert(c, &x, types.t_bool, n)
+    }
 }
 
 // A constant is in scope before its value is checked, so a local procedure can call itself.
@@ -237,7 +239,7 @@ check_op_assign :: proc(c: ^Checker, a: ^ast.Assign) {
     }
 
     // p += n on a pointer.
-    if (a.op == .Plus_Eq || a.op == .Minus_Eq) && t.kind == .Pointer {
+    if (a.op == .Plus_Eq || a.op == .Minus_Eq) && types.underlying(t).kind == .Pointer {
         y := check_expr(c, r, types.t_s64)
         if use_as_value(c, &y, r) && !is_bad(y) {
             if !types.is_integer(y.type) {
@@ -375,7 +377,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
             error(c, sw.subject.span, "'null' needs a type")
         } else {
             finalize(c, &subj, sw.subject)
-            #partial switch subj.type.kind {
+            #partial switch types.underlying(subj.type).kind {
             case .Int, .Enum, .Bool, .Float, .Pointer, .Proc:
                 subj_ok = true
             case .String, .Untyped_String:
@@ -386,10 +388,11 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
         }
     }
 
+    subj_u := subj_ok ? types.underlying(subj.type) : nil
     if sw.is_complete && subj_ok {
-        if subj.type.kind != .Enum {
+        if subj_u.kind != .Enum {
             error(c, sw.subject.span, "'#complete' requires an enum type, found %s", type_name(subj.type))
-        } else if subj.type.is_flags {
+        } else if subj_u.is_flags {
             error(c, sw.subject.span, "'#complete' cannot be used with enum_flags %s", type_name(subj.type))
         }
     }
@@ -424,7 +427,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
                 }
                 continue
             }
-            #partial switch subj.type.kind {
+            #partial switch subj_u.kind {
             case .Int, .Enum:
                 iv := val.value.(i128)
                 if seen_int[iv] {
@@ -454,7 +457,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
         }
     }
 
-    if subj_ok && subj.type.kind == .Enum && !subj.type.is_flags && (sw.is_complete || (is_expr && !has_default)) {
+    if subj_ok && subj_u.kind == .Enum && !subj_u.is_flags && (sw.is_complete || (is_expr && !has_default)) {
         if !all_const {
             if is_expr && !sw.is_complete {
                 error(c, sw.span, "'ifx' switch needs a default 'case;'")
@@ -462,7 +465,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
         } else {
             missing      := make([dynamic]string, context.temp_allocator)
             missing_vals := make(map[i128]bool, context.temp_allocator)
-            for m in subj.type.members {
+            for m in subj_u.members {
                 if !seen_int[m.value] && !missing_vals[m.value] {
                     missing_vals[m.value] = true
                     append(&missing, m.name)
@@ -482,7 +485,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
             }
         }
     } else if is_expr && !has_default && subj_ok {
-        if !(subj.type.kind == .Bool && seen_bool[0] && seen_bool[1]) {
+        if !(subj_u.kind == .Bool && seen_bool[0] && seen_bool[1]) {
             if len(sw.cases) == 0 {
                 error(c, sw.span, "'ifx' switch needs at least one case")
             } else {
@@ -490,7 +493,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
             }
         }
     }
-    if is_expr && len(sw.cases) == 0 && subj_ok && subj.type.kind == .Enum && len(subj.type.members) == 0 {
+    if is_expr && len(sw.cases) == 0 && subj_ok && subj_u.kind == .Enum && len(subj_u.members) == 0 {
         error(c, sw.span, "'ifx' switch needs at least one case")
     }
     return subj_ok, has_default
@@ -530,18 +533,21 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
         x     := check_expr(c, f.iter, nil)
         valid := use_as_value(c, &x, f.iter) && !is_bad(x)
         t     := x.type
+        tu    := types.underlying(t)
         switch {
         case valid && types.is_boolean(t):
             info.kind = .Cond
             if len(f.names) > 0 || f.by_pointer || f.reverse {
                 error(c, f.span, "a 'for' with a condition takes no names, '*' or '<'")
             }
-            convert(c, &x, types.t_bool, f.iter)
-        case valid && (t.kind == .Array || t.kind == .Slice):
-            info.kind = t.kind == .Array ? .Array : .Slice
-            elem := t.elem
+            if types.is_untyped(t) {
+                convert(c, &x, types.t_bool, f.iter)
+            }
+        case valid && (tu.kind == .Array || tu.kind == .Slice):
+            info.kind = tu.kind == .Array ? .Array : .Slice
+            elem := tu.elem
             if f.by_pointer {
-                if t.kind == .Array && x.mode != .Var {
+                if tu.kind == .Array && x.mode != .Var {
                     error(c, f.iter.span, "'for *' needs an array in a variable")
                 }
                 elem = types.pointer_to(&c.out.table, elem)

@@ -198,7 +198,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `using` on struct fields and parameters
   - [x] Unions, `enum_flags`
   - [x] Struct field default values
-  - [ ] `#type` and `#type,distinct`
+  - [x] `#type` and `#type,distinct`
   - [ ] `#no_copy` structs and `move(x)` (review A)
   - [ ] Jai-style relative pointers (`~T`, `~s16 T`) for data files loaded with one read and no pointer fixups
   - [ ] Dynamic arrays `[..] T`, slicing `a[i..<j]`

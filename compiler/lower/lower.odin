@@ -349,9 +349,9 @@ lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
     result: ir.Value
     #partial switch a.op {
     case .Plus_Eq:
-        result = t.kind == .Pointer ? pointer_add(l, x, t, y, type_of(l, r), false) : arith(l, .Plus, t, x, y)
+        result = types.underlying(t).kind == .Pointer ? pointer_add(l, x, t, y, type_of(l, r), false) : arith(l, .Plus, t, x, y)
     case .Minus_Eq:
-        result = t.kind == .Pointer ? pointer_add(l, x, t, y, type_of(l, r), true) : arith(l, .Minus, t, x, y)
+        result = types.underlying(t).kind == .Pointer ? pointer_add(l, x, t, y, type_of(l, r), true) : arith(l, .Minus, t, x, y)
     case .Star_Eq:
         result = arith(l, .Star, t, x, y)
     case .Slash_Eq:
@@ -593,7 +593,7 @@ lower_range :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
 // for items, for * items, for < items. it_index counts the steps.
 @(private)
 lower_for_each :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
-    t    := type_of(l, f.iter)
+    t    := types.underlying(type_of(l, f.iter))
     elem := t.elem
     s64  := types.t_s64
     data: ir.Value
