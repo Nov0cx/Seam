@@ -41,6 +41,7 @@ Poly_Struct_Template :: struct {
     scope:      ^Scope,
     module:     ^Module,
     no_copy:    bool,
+    c_layout:   bool,
     params:     []Poly_Struct_Param,
     instances:  [dynamic]Poly_Struct_Instance,
 }
@@ -380,14 +381,17 @@ collect_poly_nodes :: proc(n: ^ast.Node, out: ^[dynamic]^ast.Poly) {
 // Creates a polymorphic struct or union template from an ast.Struct_Type with poly_params.
 @(private)
 make_poly_struct_template :: proc(c: ^Checker, v: ^ast.Struct_Type, name: string) -> ^Poly_Struct_Template {
-    no_copy := false
+    no_copy, c_layout := false, false
     for d in v.directives {
-        if d.name == "no_copy" {
+        switch {
+        case d.name == "no_copy":
             no_copy = true
-            continue
+        case d.name == "c_layout" && !v.is_union:
+            c_layout = true
+        case:
+            not_supported(c, d, "#%s", d.name)
+            return nil
         }
-        not_supported(c, d, "#%s", d.name)
-        return nil
     }
     if !v.has_body {
         not_supported(c, v, "a struct without a body")
@@ -436,6 +440,7 @@ make_poly_struct_template :: proc(c: ^Checker, v: ^ast.Struct_Type, name: string
     tmpl.scope = c.scope
     tmpl.module = c.module
     tmpl.no_copy = no_copy
+    tmpl.c_layout = c_layout
     tmpl.params = params
     tmpl.instances = make([dynamic]Poly_Struct_Instance)
     return tmpl
@@ -684,7 +689,7 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
     fields         := make([dynamic]types.Field)
     defaults       := make([dynamic]Pending_Field_Default, context.temp_allocator)
     used_names     := make(map[string]bool, context.temp_allocator)
-    check_struct_members(c, cloned_members, &fields, &defaults, &used_names, tmpl.node.is_union)
+    check_struct_members(c, cloned_members, &fields, &defaults, &used_names, tmpl.node.is_union, tmpl.c_layout)
     if c.yielded {
         return types.t_invalid
     }

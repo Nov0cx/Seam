@@ -526,10 +526,10 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         }
     }
     // a, b = b, a: all values and addresses are computed before the first store.
-    addrs := make([]ir.Value, len(a.lhs), context.temp_allocator)
+    places := make([]Place, len(a.lhs), context.temp_allocator)
     for target, i in a.lhs {
         if !is_blank(target) && !(target in l.checked.index_writes) {
-            addrs[i] = lower_addr(l, target)
+            places[i] = lower_place(l, target)
         }
     }
     for target, i in a.lhs {
@@ -542,9 +542,9 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         if !is_blank(target) {
             t := type_of(l, target)
             if types.underlying(t).kind == .Relative_Ptr {
-                store_rel_ptr(l, addrs[i], values[i], t)
+                store_rel_ptr(l, places[i].addr, values[i], t)
             } else {
-                emit(l, {op = .Store, type = t}, addrs[i], values[i])
+                store_place(l, places[i], t, values[i])
             }
         }
     }
@@ -558,10 +558,10 @@ lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         return
     }
     target, r := a.lhs[0], a.rhs[0]
-    t    := type_of(l, target)
-    addr := lower_addr(l, target)
-    x    := emit(l, {op = .Load, type = t}, addr)
-    y    := lower_expr(l, r)
+    t     := type_of(l, target)
+    place := lower_place(l, target)
+    x     := load_place(l, place, t)
+    y     := lower_expr(l, r)
 
     result: ir.Value
     #partial switch a.op {
@@ -588,7 +588,7 @@ lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
     case:
         panic("lower: unknown assignment operator")
     }
-    emit(l, {op = .Store, type = t}, addr, result)
+    store_place(l, place, t, result)
 }
 
 // a op= b with a user operator. The left side and an index base are evaluated once.
@@ -599,16 +599,16 @@ lower_assign_operator :: proc(l: ^Lowerer, a: ^ast.Assign, op: check.Assign_Op) 
     case .Compound:
         lower_call(l, op.call, nil)
     case .Binary_Fallback:
-        t    := type_of(l, target)
-        addr := lower_addr(l, target)
-        x    := ir.Value(emit(l, {op = .Load, type = t}, addr))
+        t     := type_of(l, target)
+        place := lower_place(l, target)
+        x     := load_place(l, place, t)
         if to, has_conv := l.checked.converts[target]; has_conv {
             x = convert_value(l, x, t, to)
         }
         l.precomputed[target] = x
         result := lower_call(l, op.call, type_of(l, op.call))
         delete_key(&l.precomputed, target)
-        emit(l, {op = .Store, type = t}, addr, result)
+        store_place(l, place, t, result)
     case .Index_Update:
         idx       := target.derived.(^ast.Index)
         base_t    := type_of(l, idx.expr)

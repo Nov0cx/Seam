@@ -244,12 +244,12 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Per-thread temp storage, `temp`, `reset_temporary_storage`, `with_temp_mark`
   - [ ] Tracking allocator with `#caller_location`
   - [ ] `temp_c_string` (moved from C interop: needs temp storage)
-- [ ] C interop
+- [x] C interop
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
   - [x] `#c_variadic` with C default promotions
   - [x] `#export "name"`
   - [x] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
-  - [ ] `#c_layout`, `#bits N` with the target C bitfield layout
+  - [x] `#c_layout`, `#bits N` with the target C bitfield layout
 - [ ] Standard modules (zlib)
   - [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
   - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration

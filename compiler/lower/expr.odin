@@ -296,6 +296,9 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             }
             return addr_of_operand(l, v.expr) // a.data
         }
+        if step, is_bits := check.bitfield_step(l.checked, n); is_bits {
+            return load_bits(l, lower_addr(l, n), step)
+        }
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
     case ^ast.Index:
         if b, is_bin := v.index.derived.(^ast.Binary); is_bin && (b.op == .Dot_Dot_Lt || b.op == .Dot_Dot_Eq) {
@@ -928,15 +931,124 @@ lower_compound_into :: proc(l: ^Lowerer, dst: ir.Value, v: ^ast.Compound_Lit, t:
         }
         if fv, named := elem.derived.(^ast.Field_Value); named {
             path := l.checked.compound_paths[fv]
-            ft   := path[len(path) - 1].type
+            last := path[len(path) - 1]
             addr := lower_field_path(l, dst, path)
-            lower_store_to(l, addr, fv.value, ft)
+            if last.bit_size > 0 {
+                store_bits(l, addr, last, lower_expr(l, fv.value))
+            } else {
+                lower_store_to(l, addr, fv.value, last.type)
+            }
             continue
         }
-        ft   := tu.fields[i].type
-        addr := emit(l, {op = .Field_Addr, type = ft, index = i}, dst)
-        lower_store_to(l, addr, elem, ft)
+        f    := tu.fields[i]
+        addr := emit(l, {op = .Field_Addr, type = f.type, index = i}, dst)
+        if f.bit_size > 0 {
+            store_bits(l, addr, field_bits(f, i), lower_expr(l, elem))
+        } else {
+            lower_store_to(l, addr, elem, f.type)
+        }
     }
+}
+
+@(private)
+field_bits :: proc(f: types.Field, index: int) -> check.Field_Step {
+    return {index = index, type = f.type, bit_offset = f.bit_offset, bit_size = f.bit_size}
+}
+
+// The bits of a field set to ones, in an integer of the unit type.
+@(private)
+bit_mask :: proc(step: check.Field_Step) -> ir.Const_Int {
+    width := step.type.size * 8
+    mask  := ((u128(1) << u128(step.bit_size)) - 1) << u128(step.bit_offset)
+    return wrap_const(mask, width, step.type)
+}
+
+// v as a constant of type t: two's complement for a signed type.
+@(private)
+wrap_const :: proc(v: u128, width: int, t: ^types.Type) -> ir.Const_Int {
+    v := v & ((u128(1) << u128(width)) - 1)
+    if types.underlying(t).signed && v >> u128(width - 1) != 0 {
+        return {i128(v) - (i128(1) << u128(width))}
+    }
+    return {i128(v)}
+}
+
+// Reads a #bits field from its storage unit at unit: shifts it down and extends the sign
+// for a signed type.
+@(private)
+load_bits :: proc(l: ^Lowerer, unit: ir.Value, step: check.Field_Step) -> ir.Value {
+    t     := step.type
+    width := t.size * 8
+    x     := emit(l, {op = .Load, type = t}, unit)
+    if types.underlying(t).signed {
+        hi := width - step.bit_offset - step.bit_size
+        if hi > 0 {
+            x = emit(l, {op = .Shl, type = t}, x, ir.Const_Int{i128(hi)})
+        }
+        if width - step.bit_size > 0 {
+            x = emit(l, {op = .Shr_S, type = t}, x, ir.Const_Int{i128(width - step.bit_size)})
+        }
+        return x
+    }
+    if step.bit_offset > 0 {
+        x = emit(l, {op = .Shr_U, type = t}, x, ir.Const_Int{i128(step.bit_offset)})
+    }
+    if step.bit_size < width {
+        x = emit(l, {op = .And, type = t}, x, wrap_const((u128(1) << u128(step.bit_size)) - 1, width, t))
+    }
+    return x
+}
+
+// Writes the low bits of v into a #bits field of the storage unit at unit. The other bits
+// of the unit keep their value.
+@(private)
+store_bits :: proc(l: ^Lowerer, unit: ir.Value, step: check.Field_Step, v: ir.Value) {
+    t     := step.type
+    width := t.size * 8
+    if step.bit_size == width {
+        emit(l, {op = .Store, type = t}, unit, v)
+        return
+    }
+    mask := bit_mask(step)
+    keep := wrap_const(~u128(mask.value), width, t)
+    old  := emit(l, {op = .Load, type = t}, unit)
+    kept := emit(l, {op = .And, type = t}, old, keep)
+    bits := v
+    if step.bit_offset > 0 {
+        bits = emit(l, {op = .Shl, type = t}, bits, ir.Const_Int{i128(step.bit_offset)})
+    }
+    bits = emit(l, {op = .And, type = t}, bits, mask)
+    emit(l, {op = .Store, type = t}, unit, emit(l, {op = .Or, type = t}, kept, bits))
+}
+
+// A place that an assignment writes: an address, or a #bits field in the storage unit at addr.
+@(private)
+Place :: struct {
+    addr: ir.Value,
+    bits: check.Field_Step, // bits.bit_size > 0 for a #bits field
+}
+
+@(private)
+lower_place :: proc(l: ^Lowerer, n: ^ast.Node) -> Place {
+    step, _ := check.bitfield_step(l.checked, n)
+    return {addr = lower_addr(l, n), bits = step}
+}
+
+@(private)
+load_place :: proc(l: ^Lowerer, p: Place, t: ^types.Type) -> ir.Value {
+    if p.bits.bit_size > 0 {
+        return load_bits(l, p.addr, p.bits)
+    }
+    return emit(l, {op = .Load, type = t}, p.addr)
+}
+
+@(private)
+store_place :: proc(l: ^Lowerer, p: Place, t: ^types.Type, v: ir.Value) {
+    if p.bits.bit_size > 0 {
+        store_bits(l, p.addr, p.bits, v)
+        return
+    }
+    emit(l, {op = .Store, type = t}, p.addr, v)
 }
 
 // Writes non-zero default field values into an already-zeroed memory address of type t.
@@ -948,7 +1060,7 @@ emit_default_fields :: proc(l: ^Lowerer, addr: ir.Value, t: ^types.Type) {
         for f, i in tu.fields {
             if def_node, ok := l.checked.field_defaults[{tu, i}]; ok {
                 faddr := emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
-                emit(l, {op = .Store, type = f.type}, faddr, lower_expr(l, def_node))
+                store_place(l, {faddr, field_bits(f, i)}, f.type, lower_expr(l, def_node))
             } else if types.has_default_init(f.type) {
                 faddr := emit(l, {op = .Field_Addr, type = f.type, index = i}, addr)
                 emit_default_fields(l, faddr, f.type)
@@ -1281,9 +1393,9 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                 }
                 return nil
             case .Move:
-                addr := lower_addr(l, v.args[0])
-                val  := emit(l, {op = .Load, type = t}, addr)
-                emit(l, {op = .Store, type = t}, addr, ir.Zero{})
+                p   := lower_place(l, v.args[0])
+                val := load_place(l, p, t)
+                store_place(l, p, t, p.bits.bit_size > 0 ? ir.Const_Int{0} : ir.Zero{})
                 return val
             case .Array_Add:
                 return lower_array_add(l, v)

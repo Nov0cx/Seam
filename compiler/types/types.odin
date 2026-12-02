@@ -35,10 +35,21 @@ Kind :: enum u8 {
 Field :: struct {
     name:        string,
     type:        ^Type,
-    offset:      int,
+    offset:      int, // a bitfield: the byte offset of the storage unit of the field type that holds its bits
+    bit_offset:  int, // a bitfield: the offset of the low bit in the storage unit
+    bit_size:    int, // #bits N; 0 when the field is not a bitfield
     is_using:    bool,
     has_default: bool,
 }
+
+// The bitfield layout rules of the C compiler of the target.
+Bitfield_Rules :: enum u8 {
+    Msvc,  // a run of bitfields with the same type size shares a storage unit
+    Sys_V, // a bitfield goes at the next bit when it does not cross an alignment boundary of its type
+}
+
+// @Incomplete: cross compilation selects the rules from the build target, not from the host.
+HOST_BITFIELD_RULES :: Bitfield_Rules.Msvc when ODIN_OS == .Windows else Bitfield_Rules.Sys_V
 
 Enum_Member :: struct {
     name:  string,
@@ -380,20 +391,57 @@ new_struct :: proc(t: ^Table, name: string) -> ^Type {
     return new_type(t, {kind = .Struct, name = name})
 }
 
-// Lays out the fields in order with C alignment rules.
-set_fields :: proc(s: ^Type, fields: []Field) {
-    offset, align := 0, 1
+// Lays out the fields in order with C alignment rules. Bitfields follow the given rules.
+set_fields :: proc(s: ^Type, fields: []Field, rules := HOST_BITFIELD_RULES) {
+    bit_pos, align := 0, 1       // bit_pos: the end of the data so far, in bits
+    unit_size, unit_used := 0, 0 // Msvc: the open storage unit and its used bits
     for &f in fields {
         a := max(f.type.align, 1)
-        offset = align_forward(offset, a)
-        f.offset = offset
-        offset += f.type.size
         align = max(align, a)
+        if f.bit_size == 0 {
+            f.offset = align_forward((bit_pos + 7) / 8, a)
+            bit_pos = (f.offset + f.type.size) * 8
+            unit_size = 0
+            continue
+        }
+        size := f.type.size
+        switch rules {
+        case .Msvc:
+            if unit_size == size && unit_used + f.bit_size <= size * 8 {
+                f.offset = bit_pos / 8 - size
+                f.bit_offset = unit_used
+            } else {
+                f.offset = align_forward((bit_pos + 7) / 8, a)
+                f.bit_offset = 0
+                bit_pos = (f.offset + size) * 8
+                unit_size = size
+                unit_used = 0
+            }
+            unit_used += f.bit_size
+        case .Sys_V:
+            unit_bits := a * 8
+            if bit_pos / unit_bits != (bit_pos + f.bit_size - 1) / unit_bits {
+                bit_pos = align_forward(bit_pos, unit_bits)
+            }
+            f.offset = bit_pos / unit_bits * a
+            f.bit_offset = bit_pos - f.offset * 8
+            bit_pos += f.bit_size
+        }
     }
     s.fields = fields
     s.align = align
-    s.size = align_forward(offset, align)
+    s.size = align_forward((bit_pos + 7) / 8, align)
     s.complete = true
+}
+
+// True when the struct has a #bits field.
+has_bitfields :: proc(s: ^Type) -> bool {
+    for f in s.fields {
+        if f.bit_size > 0 {
+            return true
+        }
+    }
+    return false
 }
 
 // A new union type. Call set_union_fields when the field types are known.

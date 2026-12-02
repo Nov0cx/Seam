@@ -61,9 +61,30 @@ Entity_Kind :: enum u8 {
 }
 
 Field_Step :: struct {
-    index: int,
-    type:  ^types.Type,
-    deref: bool, // true when this field is a *Struct dereferenced to reach the next step
+    index:      int,
+    type:       ^types.Type,
+    deref:      bool, // true when this field is a *Struct dereferenced to reach the next step
+    bit_offset: int,  // a #bits field: the low bit in the storage unit of type `type`
+    bit_size:   int,  // a #bits field: N; 0 for other fields
+}
+
+// The last field step when n names a #bits field: a selector or a 'using' alias.
+bitfield_step :: proc(out: ^Checked_File, n: ^ast.Node) -> (Field_Step, bool) {
+    steps: []Field_Step
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return bitfield_step(out, v.expr)
+    case ^ast.Selector:
+        steps = out.selector_paths[v]
+    case ^ast.Ident:
+        if e := out.uses[v]; e != nil && e.kind == .Field_Alias {
+            steps = e.using_steps
+        }
+    }
+    if len(steps) == 0 || steps[len(steps) - 1].bit_size == 0 {
+        return {}, false
+    }
+    return steps[len(steps) - 1], true
 }
 
 Entity_State :: enum u8 {
@@ -1454,7 +1475,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
 @(private)
 add_using_param_fields :: proc(c: ^Checker, param: ^Entity, base_deref: bool, s: ^types.Type, prefix: []Field_Step) {
     for f, idx in s.fields {
-        step := Field_Step{index = idx, type = f.type, deref = false}
+        step := Field_Step{index = idx, type = f.type, bit_offset = f.bit_offset, bit_size = f.bit_size}
         if f.name != "" {
             path := make([]Field_Step, len(prefix) + 1)
             copy(path, prefix)

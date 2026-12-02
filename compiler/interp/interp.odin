@@ -207,6 +207,24 @@ init_module :: proc(interp: ^Interp) -> bool {
     return true
 }
 
+// Writes a constant into the bits of a #bits field; the other bits of the unit keep their value.
+@(private = "file")
+write_const_bits :: proc(interp: ^Interp, unit: uintptr, val: ir.Value, f: types.Field) {
+    if _, is_zero := val.(ir.Zero); is_zero || val == nil {
+        return
+    }
+    size := f.type.size
+    mask := ((u64(1) << u64(f.bit_size)) - 1) << u64(f.bit_offset)
+    if f.bit_size == 64 {
+        mask = max(u64)
+    }
+    old: u64
+    mem.copy(&old, rawptr(unit), size)
+    v := eval_scalar(interp, nil, val, f.type) << u64(f.bit_offset)
+    old = (old & ~mask) | (v & mask)
+    mem.copy(rawptr(unit), &old, size)
+}
+
 @(private = "file")
 write_const_mem :: proc(interp: ^Interp, addr: uintptr, val: ir.Value, t: ^types.Type) {
     if val == nil || t.size == 0 {
@@ -225,7 +243,11 @@ write_const_mem :: proc(interp: ^Interp, addr: uintptr, val: ir.Value, t: ^types
         case .Struct:
             for elem, i in agg.elems {
                 f := au.fields[i]
-                write_const_mem(interp, addr + uintptr(f.offset), elem, f.type)
+                if f.bit_size > 0 {
+                    write_const_bits(interp, addr + uintptr(f.offset), elem, f)
+                } else {
+                    write_const_mem(interp, addr + uintptr(f.offset), elem, f.type)
+                }
             }
         case .Array:
             for elem, i in agg.elems {

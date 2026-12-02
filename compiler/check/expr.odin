@@ -634,6 +634,10 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
             }
             return {mode = .Type, type = types.pointer_to(&c.out.table, x.type)}
         case .Var:
+            if _, is_bits := bitfield_step(c.out, v.expr); is_bits {
+                error(c, v.expr.span, "cannot take the address of a '#bits' field")
+                return invalid()
+            }
             return {mode = .Value, type = types.pointer_to(&c.out.table, x.type)}
         }
         error(c, v.expr.span, "cannot take the address of this value")
@@ -1849,6 +1853,10 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             error(c, field.span, "cannot take offset_of field '%s' through a 'using' pointer", field.name)
             return invalid()
         }
+        if step.bit_size > 0 {
+            error(c, field.span, "cannot take offset_of the '#bits' field '%s'", field.name)
+            return invalid()
+        }
         total += cur.fields[step.index].offset
         cur = types.underlying(cur.fields[step.index].type)
     }
@@ -2780,14 +2788,17 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         not_supported(c, v, "a polymorphic struct")
         return types.t_invalid
     }
-    no_copy := false
+    no_copy, c_layout := false, false
     for d in v.directives {
-        if d.name == "no_copy" {
+        switch {
+        case d.name == "no_copy":
             no_copy = true
-            continue
+        case d.name == "c_layout" && !v.is_union:
+            c_layout = true
+        case:
+            not_supported(c, d, "#%s", d.name)
+            return types.t_invalid
         }
-        not_supported(c, d, "#%s", d.name)
-        return types.t_invalid
     }
     if !v.has_body {
         not_supported(c, v, "a struct without a body")
@@ -2814,7 +2825,7 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
     fields     := make([dynamic]types.Field)
     defaults   := make([dynamic]Pending_Field_Default, context.temp_allocator)
     used_names := make(map[string]bool, context.temp_allocator)
-    check_struct_members(c, v.members, &fields, &defaults, &used_names, v.is_union)
+    check_struct_members(c, v.members, &fields, &defaults, &used_names, v.is_union, c_layout)
     if c.yielded {
         return types.t_invalid
     }
@@ -2905,7 +2916,7 @@ lookup_struct_field :: proc(s: ^types.Type, name: string, allocator := context.a
     for f, i in s.fields {
         if f.name == name {
             path := make([]Field_Step, 1, allocator)
-            path[0] = {index = i, type = f.type, deref = false}
+            path[0] = {index = i, type = f.type, bit_offset = f.bit_offset, bit_size = f.bit_size}
             return path, f.type, true
         }
     }
@@ -3118,7 +3129,7 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
 }
 
 @(private)
-check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, defaults: ^[dynamic]Pending_Field_Default, used_names: ^map[string]bool, is_union: bool) {
+check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, defaults: ^[dynamic]Pending_Field_Default, used_names: ^map[string]bool, is_union: bool, c_layout := false) {
     for m in members {
         if c.yielded {
             return
@@ -3133,9 +3144,9 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 branch := taken ? s.body : s.else_stmt
                 if branch != nil {
                     if b, is_block := branch.derived.(^ast.Block); is_block {
-                        check_struct_members(c, b.stmts, fields, defaults, used_names, is_union)
+                        check_struct_members(c, b.stmts, fields, defaults, used_names, is_union, c_layout)
                     } else {
-                        check_struct_members(c, {branch}, fields, defaults, used_names, is_union)
+                        check_struct_members(c, {branch}, fields, defaults, used_names, is_union, c_layout)
                     }
                 }
             }
@@ -3152,8 +3163,15 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
             }
             continue
         }
-        if len(d.directives) > 0 {
-            not_supported(c, d.directives[0], "this directive")
+        bits_dir: ^ast.Directive
+        for dir in d.directives {
+            if dir.name != "bits" {
+                not_supported(c, dir, "this directive")
+            } else if bits_dir != nil {
+                error(c, dir.span, "the field already has '#bits'")
+            } else {
+                bits_dir = dir
+            }
         }
         if len(d.values) > 0 && is_union {
             error(c, d.values[0].span, "a union field cannot have a default value")
@@ -3167,6 +3185,13 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 return
             }
             declared = validate_field_type(c, ft, d.type.span)
+            if c.yielded {
+                return
+            }
+        }
+        bit_size := 0
+        if bits_dir != nil {
+            bit_size = check_bits_directive(c, bits_dir, declared, is_union, c_layout)
             if c.yielded {
                 return
             }
@@ -3198,12 +3223,53 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 used_names[name.name] = true
             }
             field_idx := len(fields)
-            append(fields, types.Field{name = name.name, type = ft, has_default = has_def})
+            append(fields, types.Field{name = name.name, type = ft, has_default = has_def, bit_size = bit_size})
             if has_def {
                 append(defaults, Pending_Field_Default{index = field_idx, expr = def_node})
             }
         }
     }
+}
+
+// The N of '#bits N' on a field of type t, or 0 after an error.
+@(private)
+check_bits_directive :: proc(c: ^Checker, d: ^ast.Directive, t: ^types.Type, is_union, c_layout: bool) -> int {
+    if is_union {
+        error(c, d.span, "a union field cannot have '#bits'")
+        return 0
+    }
+    if !c_layout {
+        error(c, d.span, "'#bits' is allowed only in a '#c_layout' struct")
+        return 0
+    }
+    if t == nil {
+        error(c, d.span, "a '#bits' field needs a type")
+        return 0
+    }
+    if types.underlying(t).kind != .Int {
+        if t.kind != .Invalid {
+            error(c, d.span, "'#bits' needs an integer field, found %s", type_name(t))
+        }
+        return 0
+    }
+    if d.operand == nil {
+        error(c, d.span, "'#bits' needs a bit count")
+        return 0
+    }
+    n := check_expr(c, d.operand, nil)
+    if c.yielded || n.mode == .Invalid {
+        return 0
+    }
+    count, is_int := n.value.(i128)
+    if n.mode != .Const || !is_int {
+        error(c, d.operand.span, "the bit count must be a constant integer")
+        return 0
+    }
+    if count < 1 || count > i128(t.size * 8) {
+        error(c, d.operand.span, "the bit count must be in 1..%d for %s, found %v", t.size * 8, type_name(t), count)
+        return 0
+    }
+    return int(count)
 }
 
 @(private)

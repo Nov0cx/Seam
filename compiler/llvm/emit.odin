@@ -250,12 +250,17 @@ collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
         }
 
         // Compute LLVM packed struct field indices with explicit padding (structs only).
+        // The storage units of #bits fields are part of the padding bytes.
         field_indices: []int
         if t.kind == .Struct {
             field_indices = make([]int, len(t.fields), context.temp_allocator)
             cur_off := 0
             ll_idx  := 0
             for f, i in t.fields {
+                if f.bit_size > 0 {
+                    field_indices[i] = -1
+                    continue
+                }
                 if f.offset > cur_off {
                     ll_idx += 1
                     cur_off = f.offset
@@ -295,6 +300,9 @@ emit_struct_types :: proc(e: ^Emitter) {
         cur_off := 0
         first   := true
         for f in s.fields {
+            if f.bit_size > 0 {
+                continue
+            }
             if f.offset > cur_off {
                 if !first {
                     strings.write_string(&e.b, ", ")
@@ -760,6 +768,14 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_dbg_end(e)
     case .Field_Addr:
         base := address_pointee(e, instr.args[0])
+        if base.kind == .Struct && base.fields[instr.index].bit_size > 0 {
+            // The storage unit of a #bits field is in the padding bytes.
+            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr ", instr.dst)
+            write_addr(e, instr.args[0])
+            fmt.sbprintf(&e.b, ", i64 %d", base.fields[instr.index].offset)
+            write_dbg_end(e)
+            break
+        }
         if base.kind == .Union {
             fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr ", instr.dst)
             write_addr(e, instr.args[0])
@@ -1868,19 +1884,40 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
     }
 }
 
+// The padding bytes lo..<hi of a constant struct: zero, or the bytes of its #bits fields.
+@(private = "file")
+write_padding_value :: proc(e: ^Emitter, bytes: []byte, lo, hi: int) {
+    if bytes == nil {
+        fmt.sbprintf(&e.b, "[%d x i8] zeroinitializer", hi - lo)
+        return
+    }
+    fmt.sbprintf(&e.b, "[%d x i8] c\"", hi - lo)
+    write_escaped(&e.b, string(bytes[lo:hi]))
+    strings.write_byte(&e.b, '"')
+}
+
 @(private = "file")
 write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
     agg := e.m.aggregates[ref]
     t   := types.underlying(agg.type)
     #partial switch t.kind {
     case .Struct:
+        // The padding bytes hold the #bits fields.
+        bytes: []byte
+        if types.has_bitfields(t) {
+            bytes = make([]byte, t.size, context.temp_allocator)
+            encode_const_bytes(e.m, bytes, 0, ref, agg.type)
+        }
         strings.write_string(&e.b, "<{")
         cur_off := 0
         first   := true
         for f, i in t.fields {
+            if f.bit_size > 0 {
+                continue
+            }
             if f.offset > cur_off {
                 strings.write_string(&e.b, first ? " " : ", ")
-                fmt.sbprintf(&e.b, "[%d x i8] zeroinitializer", f.offset - cur_off)
+                write_padding_value(e, bytes, cur_off, f.offset)
                 first = false
                 cur_off = f.offset
             }
@@ -1893,7 +1930,7 @@ write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
         }
         if t.size > cur_off {
             strings.write_string(&e.b, first ? " " : ", ")
-            fmt.sbprintf(&e.b, "[%d x i8] zeroinitializer", t.size - cur_off)
+            write_padding_value(e, bytes, cur_off, t.size)
             first = false
         }
         if !first {
@@ -1975,7 +2012,21 @@ encode_const_bytes :: proc(m: ^ir.Module, buf: []byte, offset: int, val: ir.Valu
         case .Struct:
             for elem, i in agg.elems {
                 f := au.fields[i]
-                encode_const_bytes(m, buf, offset + f.offset, elem, f.type)
+                if f.bit_size == 0 {
+                    encode_const_bytes(m, buf, offset + f.offset, elem, f.type)
+                    continue
+                }
+                // A #bits field: its bits go into the storage unit; the other bits keep their value.
+                v, is_int := elem.(ir.Const_Int)
+                if !is_int {
+                    continue
+                }
+                for k in 0 ..< f.bit_size {
+                    bit := f.bit_offset + k
+                    if (u128(v.value) >> u128(k)) & 1 != 0 {
+                        buf[offset + f.offset + bit / 8] |= 1 << uint(bit % 8)
+                    }
+                }
             }
         case .Array:
             for elem, i in agg.elems {

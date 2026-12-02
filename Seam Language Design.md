@@ -823,7 +823,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 - `#library "path"` is relative to the declaring file. Windows links `path.lib`; Linux links `path.a`, else `path.so`. A missing file is a compile error at the directive.
 - `#system_library "X"`: Linux links `-l` with `X` without a `lib` prefix; Windows links `X.lib`. `libc` and `libm` are the C runtime on Windows, which is always linked.
 - `#c_layout` does not change the layout (plain structs already use the C layout). It allows `#bits N` fields. The check against a header comes with `c_bindings`.
-- `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offset_of`.
+- `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offset_of`. A default value comes before the directive: `mask: u32 = 0xFF #bits 8;`.
 - The interpreter calls `#foreign` procs through `libffi` (phase 2). Before that, a call to a `#foreign` proc in the interpreter is a runtime error.
 - C calls and `#c_call` procs follow the C calling convention and the struct passing rules of the target (Windows x64 or System V).
 

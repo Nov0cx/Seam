@@ -1,0 +1,62 @@
+// suite: llvm-only
+// Bitfield structs cross the C boundary: the layouts differ between MSVC and System V, and Seam
+// follows the C compiler of the target. The C side is c_bits_abi.c.
+
+helper :: #library "c_bits_abi";
+
+A :: struct #c_layout { a: u8 #bits 3; b: u32 #bits 20; c: u8; }
+D :: struct #c_layout { a: u8; b: u64 #bits 40; c: u16 #bits 9; }
+E :: struct #c_layout { a: s32 #bits 5; b: s16 #bits 9; c: u8 #bits 1; }
+
+Geometry_Instance :: struct #c_layout {
+    transform:              [12] f32;
+    custom_index:           u32 #bits 24;
+    mask:                   u32 #bits 8;
+    sbt_offset:             u32 #bits 24;
+    flags:                  u32 #bits 8;
+    acceleration_structure: u64;
+}
+
+c_sizes          :: () -> s64 #foreign helper;
+c_make_A         :: () -> A #foreign helper;
+c_make_D         :: () -> D #foreign helper;
+c_make_E         :: () -> E #foreign helper;
+c_check_A        :: (v: A) -> s32 #foreign helper;
+c_check_D        :: (v: D) -> s32 #foreign helper;
+c_check_E        :: (v: E) -> s32 #foreign helper;
+c_fill_instance  :: (g: *Geometry_Instance) #foreign helper;
+c_check_instance :: (g: Geometry_Instance) -> s32 #foreign helper;
+
+main :: () {
+    sizes := cast(s64) size_of(A) * 1000000 + cast(s64) size_of(D) * 10000 + cast(s64) size_of(E) * 100 + cast(s64) size_of(Geometry_Instance);
+    print("sizes %\n", ifx sizes == c_sizes() then "same" else "different");
+
+    a := c_make_A();
+    d := c_make_D();
+    e := c_make_E();
+    print("A % % %\n", a.a, a.b, a.c);
+    print("D % % %\n", d.a, d.b, d.c);
+    print("E % % %\n", e.a, e.b, e.c);
+
+    print("checks % % %\n", c_check_A(A.{ 6, 0x12345, 9 }), c_check_D(D.{ 1, 0x123456789A, 511 }), c_check_E(E.{ 15, -256, 0 }));
+
+    g: Geometry_Instance;
+    c_fill_instance(*g);
+    print("instance % % % % % %\n", g.transform[5], g.custom_index, g.mask, g.sbt_offset, g.flags, g.acceleration_structure);
+    g.custom_index = 0xFFFFFF;
+    g.mask = 1;
+    g.sbt_offset = 0x800000;
+    g.flags = 0x80;
+    g.acceleration_structure = 5;
+    print("check %\n", c_check_instance(g));
+}
+
+/* expected
+sizes same
+A 5 703710 200
+D 7 1094624909430 300
+E -11 -200 1
+checks 1 1 1
+instance 5 1193046 240 77 3 3735928559
+check 1
+*/
