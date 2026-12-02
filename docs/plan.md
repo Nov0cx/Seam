@@ -261,15 +261,16 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 - [ ] `Context` has only `thread_index`. The Allocators step adds `allocator` and `temporary_storage`; the `Core` step adds `logger` and `assertion_failed` (design document, "The context").
 - [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.allocator`. `[..] T` has no `allocator` field yet (the sketches set `w.entities.allocator`). Fix in the Allocators step.
-- [ ] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
-- [ ] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
-- [ ] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decide: wait for these producers too, or keep the error.
+- [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
+- [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
+- [x] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decision: keep the error; `#add_context` must come from top-level code or top-level imports discovered before `Context` is laid out.
 - [x] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
 - [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
 
 ### Phase 2: Compile-time
 
 - [ ] `#run expr` and `#run -> T { }` in the interpreter
+  - [ ] run now build to exe and runs the exe not using the interpreter.
   - [ ] Results become constants or global data; pointers inside results are written as relocated data
   - [ ] `#foreign` calls from the interpreter via `libffi`
   - [ ] Interpreter limits: step count and memory, with an error at the `#run` location
@@ -398,13 +399,14 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] `#compile_time` procs once per listed impl
 - [ ] Live-object counts from `@creates` / `@destroys`; `#probe`, `#on_unselect`
 - [ ] Optional procs under `#dynamic` (review C): require `if Gfx.has(.proc)` or linked `#required_if` guard at compile time; runtime crash as safety net
+- [ ] Disallow `#add_context` in `#dynamic` interface impls
 
 ### Phase 6: Advanced interfaces
 
 - [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; `seam --expand`
 - [ ] Generated interfaces (`game_api.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
-- [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`
+- [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`; disallow `#add_context` in `#plugin` impls
 - [ ] Hot reload for `#dynamic` plugin impls: `reload(.ENTRY, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
 
 ### SIMD

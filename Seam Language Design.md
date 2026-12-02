@@ -418,6 +418,7 @@ Gfx :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform)
 | `#compile_time` procs | Run once for the bound impl | Run once per listed impl; result is a per-impl table |
 | Optional procs | `#if #exists(...)` | Must guard with `if Gfx.has(.proc)` or linked `#required_if` flag; runtime crash safety net |
 | `@creates` / `@destroys` | Ignored | Live-object counts for `unselect()` |
+| `#add_context` | Allowed | Compile error (also in `#plugin` impls) |
 
 **Generated API for `#dynamic` instances**
 
@@ -560,6 +561,7 @@ Context :: struct {
 | Writes | `context.x = v` writes through the pointer, so the caller and later callees see it. Code that changes a field for a scope restores it with `defer` |
 | `push_context` operand | An addressable operand becomes the context itself: no copy, and writes in the block change the operand. Any other value is copied into a temporary first |
 | `#add_context` defaults | The default must be a constant. Without a default the field is zero. Field names are unique, also against the built-in fields |
+| `#add_context` scope | Must come from top-level code or top-level imports discovered before `Context` is laid out. `#add_context` from a procedure-body import, from source injected after layout, or in a `#dynamic` or `#plugin` interface impl is a compile error |
 
 ```
 load_level :: (path: string) -> Level {
@@ -1006,7 +1008,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
 | `push_context` | Aliases an addressable operand; copies any other value |
-| `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields |
+| `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
 | `#foreign` and `#export` | `#foreign` implies `#c_call`; `#export` without `#c_call` is an error; at most one result, no polymorphic parameters |
 | `#c_variadic` arguments | C default promotions; untyped integers become `s32` when they fit; `bool`, strings, slices, structs and `Any` are errors |
