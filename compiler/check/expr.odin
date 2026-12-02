@@ -3254,6 +3254,10 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 return
             }
         }
+        notes := check_notes(c, decl_note_nodes(d, nil))
+        if c.yielded {
+            return
+        }
         for name_node, idx in d.names {
             name, ok := name_node.derived.(^ast.Ident)
             if !ok {
@@ -3281,7 +3285,7 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 used_names[name.name] = true
             }
             field_idx := len(fields)
-            append(fields, types.Field{name = name.name, type = ft, has_default = has_def, bit_size = bit_size})
+            append(fields, types.Field{name = name.name, type = ft, has_default = has_def, bit_size = bit_size, notes = notes})
             if has_def {
                 append(defaults, Pending_Field_Default{index = field_idx, expr = def_node})
             }
@@ -3361,13 +3365,20 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
     for m in v.members {
         member_name: ^ast.Ident
         value_node: ^ast.Node
+        notes: []types.Note
         #partial switch s in m.derived {
         case ^ast.Expr_Stmt:
             member_name, _ = s.expr.derived.(^ast.Ident)
         case ^ast.Decl:
-            if s.is_constant && len(s.names) == 1 && len(s.values) == 1 && s.type == nil {
+            if s.is_constant && len(s.names) == 1 && len(s.values) <= 1 && s.type == nil {
                 member_name, _ = s.names[0].derived.(^ast.Ident)
-                value_node = s.values[0]
+                if len(s.values) == 1 {
+                    value_node = s.values[0]
+                }
+                notes = check_notes(c, s.notes)
+                if c.yielded {
+                    return types.t_invalid
+                }
             }
         case ^ast.Bad:
             continue
@@ -3441,7 +3452,7 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
                 break
             }
         }
-        append(&members, types.Enum_Member{name = member_name.name, value = val})
+        append(&members, types.Enum_Member{name = member_name.name, value = val, notes = notes})
         if !dup {
             me := new(Entity)
             me.kind = .Const

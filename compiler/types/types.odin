@@ -41,6 +41,28 @@ Field :: struct {
     bit_size:    int, // #bits N; 0 when the field is not a bitfield
     is_using:    bool,
     has_default: bool,
+    notes:       []Note,
+}
+
+// A checked note: @name or @name(args).
+Note :: struct {
+    name: string,
+    args: []Note_Arg,
+}
+
+// A constant argument of a note. name is empty for a positional argument.
+Note_Arg :: struct {
+    name:  string,
+    type:  ^Type,
+    value: Const_Value,
+}
+
+// The value of a constant expression.
+Const_Value :: union {
+    i128,
+    f64,
+    bool,
+    string,
 }
 
 // The bitfield layout rules of the C compiler of the target.
@@ -55,6 +77,7 @@ HOST_BITFIELD_RULES :: Bitfield_Rules.Msvc when ODIN_OS == .Windows else Bitfiel
 Enum_Member :: struct {
     name:  string,
     value: i128,
+    notes: []Note,
 }
 
 Type :: struct {
@@ -75,6 +98,7 @@ Type :: struct {
     len:         int,           // Array
     fields:      []Field,       // Struct, Union
     members:     []Enum_Member, // Enum
+    notes:       []Note,        // Struct, Union, Enum, Distinct: the notes of the declaration
     params:      []^Type,       // Proc
     results:     []^Type,       // Proc, Tuple
     complete:    bool,          // false while a struct or union lays out its fields

@@ -1202,7 +1202,7 @@ pointer_matches :: proc(pointee, expected: ^types.Type) -> bool {
     }
     pu  := types.underlying(pointee)
     eeu := types.underlying(eu.elem)
-    if pu == eeu {
+    if pu == eeu || eeu.kind == .Void {
         return true
     }
     // Array address decays to element pointer (a.data).

@@ -48,12 +48,8 @@ Run_Outcome :: struct {
 // written back as '%' by format procedures.
 ESCAPED_PERCENT :: u8(0x10)
 
-Value :: union {
-    i128,
-    f64,
-    bool,
-    string,
-}
+// The value of a constant.
+Value :: types.Const_Value
 
 Entity_Kind :: enum u8 {
     Const,
@@ -145,6 +141,7 @@ Entity :: struct {
     overload_set:     ^Entity,          // the set that declares this procedure; nil when the name has one procedure
     library:          ^Library,         // Library
     run:              ^Run_Info,        // Const, Var: a #run whose result is global data
+    notes:            []types.Note,
 }
 
 // A C library from #library (a file path without extension) or #system_library (a name).
@@ -752,6 +749,9 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
     } else {
         resolve_variable(c, e, d)
     }
+    if !c.yielded {
+        check_entity_notes(c, e, d)
+    }
     if c.yielded {
         e.state = .Unresolved
         return
@@ -792,6 +792,9 @@ resolve_local_entity :: proc(c: ^Checker, e: ^Entity) {
         resolve_constant(c, e, d)
     } else {
         resolve_variable(c, e, d)
+    }
+    if !c.yielded {
+        check_entity_notes(c, e, d)
     }
     if c.yielded {
         e.state = .Unresolved

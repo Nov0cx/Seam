@@ -1711,8 +1711,7 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
     l.type_infos[t] = g_idx
 
     base_agg := ir.add_aggregate(l.m, tbl.t_type_info, {ir.Const_Int{tag}, ir.Const_Int{i128(t.size)}})
-    val:      ir.Value = base_agg
-    no_notes: ir.Value = ir.Zero{}
+    val: ir.Value = base_agg
 
     #partial switch t.kind {
     case .Int:
@@ -1750,22 +1749,26 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
                     ir.Const_Int{i128(f.bit_offset)},
                     ir.Const_Int{i128(f.bit_size)},
                     ir.Const_Int{f.is_using ? 1 : 0},
-                    no_notes,
+                    type_info_notes(l, f.notes),
                 })
             }
             members_slice := type_info_slice(l, "__ti_members", tbl.t_type_info_member, members)
-            val = ir.add_aggregate(l.m, ti_type, {base_agg, const_value(l, t.name, types.t_string), members_slice, no_notes})
+            val = ir.add_aggregate(l.m, ti_type, {base_agg, const_value(l, t.name, types.t_string), members_slice, type_info_notes(l, t.notes)})
         }
     case .Array, .Slice, .Dynamic_Array:
         count_v  := t.kind == .Array ? i128(t.len) : i128(-1)
         is_dyn_v := t.kind == .Dynamic_Array ? i128(1) : i128(0)
         val = ir.add_aggregate(l.m, ti_type, {base_agg, emit_type_info(l, t.elem), ir.Const_Int{count_v}, ir.Const_Int{is_dyn_v}})
     case .Enum:
-        names  := make([]ir.Value, len(t.members), context.temp_allocator)
-        values := make([]ir.Value, len(t.members), context.temp_allocator)
+        names        := make([]ir.Value, len(t.members), context.temp_allocator)
+        values       := make([]ir.Value, len(t.members), context.temp_allocator)
+        member_notes := make([]ir.Value, len(t.members), context.temp_allocator)
+        any_notes    := false
         for m, i in t.members {
             names[i] = const_value(l, m.name, types.t_string)
             values[i] = ir.Const_Int{m.value}
+            member_notes[i] = type_info_notes(l, m.notes)
+            any_notes ||= len(m.notes) > 0
         }
         val = ir.add_aggregate(l.m, ti_type, {
             base_agg,
@@ -1774,15 +1777,34 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
             type_info_slice(l, "__ti_enum_names", types.t_string, names),
             type_info_slice(l, "__ti_enum_vals", types.t_s64, values),
             ir.Const_Int{t.is_flags ? 1 : 0},
-            no_notes,
-            no_notes,
+            type_info_notes(l, t.notes),
+            any_notes ? type_info_slice(l, "__ti_member_notes", types.slice_of(tbl, tbl.t_note), member_notes) : ir.Zero{},
         })
     case .Distinct:
-        val = ir.add_aggregate(l.m, ti_type, {base_agg, const_value(l, t.name, types.t_string), emit_type_info(l, t.elem), no_notes})
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, const_value(l, t.name, types.t_string), emit_type_info(l, t.elem), type_info_notes(l, t.notes)})
     }
 
     l.m.globals[g_idx].value = val
     return g_idx
+}
+
+// The [] Note constant of notes. The value of each argument is an Any that points to a global
+// with the constant.
+@(private)
+type_info_notes :: proc(l: ^Lowerer, notes: []types.Note) -> ir.Value {
+    tbl   := &l.checked.table
+    elems := make([]ir.Value, len(notes), context.temp_allocator)
+    for n, i in notes {
+        args := make([]ir.Value, len(n.args), context.temp_allocator)
+        for a, j in n.args {
+            g := ir.Global(len(l.m.globals))
+            append(&l.m.globals, ir.Global_Info{name = "__ti_note_value", type = a.type, value = const_value(l, a.value, a.type)})
+            any := ir.add_aggregate(l.m, tbl.t_any, {emit_type_info(l, a.type), g})
+            args[j] = ir.add_aggregate(l.m, tbl.t_note_arg, {const_value(l, a.name, types.t_string), any})
+        }
+        elems[i] = ir.add_aggregate(l.m, tbl.t_note, {const_value(l, n.name, types.t_string), type_info_slice(l, "__ti_note_args", tbl.t_note_arg, args)})
+    }
+    return type_info_slice(l, "__ti_notes", tbl.t_note, elems)
 }
 
 // A slice constant over a new global array with the elements; a zero slice when there are none.

@@ -24,6 +24,7 @@ Expr_Ctx :: struct {
 
 @(private)
 Parser :: struct {
+    in_enum:     bool, // in the members of an enum: "NAME @note;" is a member with notes
     file:        ^source.Source_File,
     tokens:      []lexer.Token,
     i:           int,
@@ -268,6 +269,21 @@ end_stmt :: proc(p: ^Parser) {
 @(private)
 parse_stmt :: proc(p: ^Parser) -> ^ast.Node {
     lo := p.tok.lo
+    if p.in_enum && at(p, .Ident) && peek(p, 1) == .Note {
+        // NAME @note; becomes a constant declaration without a value.
+        n := new_node(p, ast.Decl, lo)
+        n.names = make([]^ast.Node, 1, p.allocator)
+        n.names[0] = ident(p)
+        n.is_constant = true
+        notes := make_list(p, ^ast.Note)
+        for at(p, .Note) {
+            append(&notes, parse_note(p))
+        }
+        n.notes = notes[:]
+        n.span = {lo, p.prev.hi}
+        end_stmt(p)
+        return n
+    }
     #partial switch p.tok.kind {
     case .Open_Brace:
         return parse_block(p)
@@ -1289,7 +1305,10 @@ parse_enum :: proc(p: ^Parser) -> ^ast.Node {
     if !at(p, .Open_Brace) {
         n.backing = parse_type(p)
     }
+    saved_in_enum := p.in_enum
+    p.in_enum = true
     n.members = parse_block(p).stmts
+    p.in_enum = saved_in_enum
     n.span = {lo, p.prev.hi}
     return n
 }
