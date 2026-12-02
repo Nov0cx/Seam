@@ -810,9 +810,22 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 | `push_context ctx { ... }` | Restore a Seam context inside a C callback |
 | `#c_layout` | Struct must match C; checked against the header when bindings are generated |
 | `#bits N` | Bitfields, for C interop only |
-| `temp_c_string(s)` | Seam strings are `{count, data}`, not NUL-terminated |
+| `temp_c_string(s)` | Seam strings are `{data, count}`, not NUL-terminated |
 | `#export "name"` | Export a proc with C ABI |
 | `write_c_header(path, procs)` | Generate a header for exported procs |
+
+**Rules**
+
+- `#foreign` implies `#c_call`. `#export` without `#c_call` is an error, because a C caller cannot pass a `Context`.
+- A `#foreign` proc has no body. `#foreign` and `#export` procs have no polymorphic parameters and at most one result.
+- `#foreign lib` uses the declared name as the C symbol; `#foreign lib "symbol"` renames it. Two `#foreign` declarations of one C symbol must have identical types.
+- `args: ..` (no type) is allowed only as the last parameter of a `#foreign #c_variadic` proc. Extra arguments get the C default promotions: `f32` to `f64`; integers smaller than 32 bits and `bool` to `s32` or `u32`; untyped integer constants to `s32` when they fit, else `s64`; untyped floats to `f64`. Pointers, enums (as their backing type) and `#c_call` proc values are allowed. Strings, slices, structs and `Any` are errors.
+- `#library "path"` is relative to the declaring file. Windows links `path.lib`; Linux links `path.a`, else `path.so`. A missing file is a compile error at the directive.
+- `#system_library "X"`: Linux links `-l` with `X` without a `lib` prefix; Windows links `X.lib`. `libc` and `libm` are the C runtime on Windows, which is always linked.
+- `#c_layout` does not change the layout (plain structs already use the C layout). It allows `#bits N` fields. The check against a header comes with `c_bindings`.
+- `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offset_of`.
+- The interpreter calls `#foreign` procs through `libffi` (phase 2). Before that, a call to a `#foreign` proc in the interpreter is a runtime error.
+- C calls and `#c_call` procs follow the C calling convention and the struct passing rules of the target (Windows x64 or System V).
 
 **Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `size_of` / `offset_of` asserts:
 
@@ -995,6 +1008,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `push_context` | Aliases an addressable operand; copies any other value |
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
+| `#foreign` and `#export` | `#foreign` implies `#c_call`; `#export` without `#c_call` is an error; at most one result, no polymorphic parameters |
+| `#c_variadic` arguments | C default promotions; untyped integers become `s32` when they fit; strings, slices, structs and `Any` are errors |
+| `#bits N` layout | Same as the C compiler of the target (MSVC on Windows, System V on Linux); only in `#c_layout` structs, only on integer fields |
+| Interpreter `#foreign` calls before phase 2 | Runtime error at the call; C interop run tests are LLVM only until `libffi` |
+| `temp_c_string` | Comes with the Allocators step, because it needs temp storage |
 
 **Open**
 
