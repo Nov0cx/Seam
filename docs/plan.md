@@ -222,10 +222,10 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Overloaded procedure values: selection from expected type and `#procedure_of_call`; unique IR names
   - [x] Operator overloading syntax: `operator` keyword in lexer; `operator <op> ::` (`[]`, `[]=`, `*[]`) and `#symmetric` in parser and AST
   - [x] Operator overloading semantics and lowering: user-defined operand check, `#symmetric`, `!=` from `==`, compound assignment (`*T` or fallback to binary op), subscript read/write/address, lowering to calls with unique IR names
-- [ ] Implicit context
-  - [ ] `Context` struct and hidden context pointer on every Seam procedure
-  - [ ] `push_context`, `#add_context`
-  - [ ] `#c_call` procedures have no context
+- [x] Implicit context
+  - [x] `Context` struct and hidden context pointer on every Seam procedure
+  - [x] `push_context`, `#add_context`
+  - [x] `#c_call` procedures have no context
 - [ ] Threads and atomics
   - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
   - [ ] A new thread starts from a copy of the parent's context with its own temp storage and `thread_index`

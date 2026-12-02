@@ -98,14 +98,18 @@ run_main :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, out: io.Writer, opts :
             diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' must have no parameters and no return values")
             return false
         }
+        if p.type.c_call {
+            diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' cannot be #c_call")
+            return false
+        }
         return run_proc(m, ir.Proc_Ref(i), diags, out, opts)
     }
     diag.error(diags, m.file, {0, 0}, "no 'main' procedure found")
     return false
 }
 
-// Runs a parameterless procedure in m. Output from Print goes to out.
-// Runtime errors are added to diags.
+// Runs a parameterless procedure in m. A procedure with a context gets a copy of the default context.
+// Output from Print goes to out. Runtime errors are added to diags.
 run_proc :: proc(m: ^ir.Module, ref: ir.Proc_Ref, diags: ^diag.Diagnostics, out: io.Writer, opts := Options{}) -> bool {
     interp := Interp{
         m              = m,
@@ -129,8 +133,19 @@ run_proc :: proc(m: ^ir.Module, ref: ir.Proc_Ref, diags: ^diag.Diagnostics, out:
         return false
     }
     interp.frames = make([dynamic]Frame, 0, min(interp.max_call_depth, 64), vmem.arena_allocator(&interp.data_arena))
-    if !push_frame(&interp, ref, nil, nil, nil, nil, m.procs[ref].span) {
+    p := m.procs[ref]
+    if !push_frame(&interp, ref, nil, nil, nil, nil, p.span) {
         return false
+    }
+    if ir.has_context_param(m, p.type) {
+        ctx_t    := m.globals[m.default_context].type
+        buf, err := mem.alloc_bytes(max(ctx_t.size, 1), max(ctx_t.align, 1), vmem.arena_allocator(&interp.data_arena))
+        if err != nil {
+            diag.error(diags, m.file, {0, 0}, "out of memory")
+            return false
+        }
+        mem.copy(raw_data(buf), rawptr(interp.globals[m.default_context]), ctx_t.size)
+        interp.frames[0].regs[ir.context_param(p)].bits = u64(uintptr(raw_data(buf)))
     }
     return exec_loop(&interp)
 }
@@ -360,7 +375,7 @@ push_frame :: proc(interp: ^Interp, ref: ir.Proc_Ref, caller: ^Frame, call_args:
     // Parameters are the first registers of the frame.
     if caller != nil {
         for arg, i in call_args {
-            write_reg(interp, caller, &frame.regs[i], arg, p.type.params[i])
+            write_reg(interp, caller, &frame.regs[i], arg, p.reg_types[i])
         }
     }
 

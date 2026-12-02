@@ -164,7 +164,7 @@ main :: () {
     testing.expect(t, strings.contains(ll, "alloca %struct.Padded, align 4"))
     testing.expect(t, strings.contains(ll, "zeroinitializer"))
     testing.expect(t, strings.contains(ll, "define dso_local i32 @main()"))
-    testing.expect(t, strings.contains(ll, "call void @seam.main()"))
+    testing.expect(t, strings.contains(ll, "call void @seam.main(ptr %ctx)"))
     testing.expect(t, strings.contains(ll, "!DICompileUnit("))
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"pad.sm\""))
     testing.expect(t, strings.contains(ll, "!DISubprogram(name: \"main\""))
@@ -927,7 +927,7 @@ main :: () {
         testing.expect(t, ok)
 
         // Cold attribute on #cold proc and trap declarations.
-        testing.expect(t, strings.contains(ll, "define internal void @seam.fail(i64 %r0) uwtable cold"))
+        testing.expect(t, strings.contains(ll, "define internal void @seam.fail(i64 %r0, ptr %r1) uwtable cold"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn"))
@@ -1029,8 +1029,8 @@ main :: () {
     testing.expect(t, ok)
 
     testing.expect(t, strings.contains(ll, "%struct.Typed_Buffer$s32 = type <{"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0)"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.buf_count$s32(ptr %r0)"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0, ptr %r1)"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.buf_count$s32(ptr %r0, ptr %r1)"))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "id(s64)", linkageName: "seam.id$s64"`))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "buf_count(s32)", linkageName: "seam.buf_count$s32"`))
 

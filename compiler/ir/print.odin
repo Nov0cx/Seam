@@ -50,7 +50,17 @@ write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
         fmt.sbprintf(b, "r%d: ", i)
         types.write(b, t)
     }
+    if has_context_param(m, p.type) {
+        if len(p.type.params) > 0 {
+            strings.write_string(b, ", ")
+        }
+        fmt.sbprintf(b, "r%d: context ", context_param(p))
+        types.write(b, m.context_ptr)
+    }
     strings.write_byte(b, ')')
+    if p.type.c_call {
+        strings.write_string(b, " #c_call")
+    }
     if len(p.type.results) > 0 {
         strings.write_string(b, " -> ")
         for t, i in p.type.results {

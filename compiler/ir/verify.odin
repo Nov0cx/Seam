@@ -214,7 +214,7 @@ verify_proc :: proc(v: ^Verifier, p: ^Proc) {
         }
     }
 
-    param_count := len(p.type.params)
+    param_count := param_count(v.m, p)
     if len(p.reg_types) < param_count {
         verror(v, "proc %s: fewer register types (%d) than parameters (%d)", p.name, len(p.reg_types), param_count)
         return
@@ -223,6 +223,9 @@ verify_proc :: proc(v: ^Verifier, p: ^Proc) {
         if p.reg_types[i] != t {
             verror(v, "proc %s: parameter r%d type does not match signature", p.name, i)
         }
+    }
+    if has_context_param(v.m, p.type) && p.reg_types[context_param(p)] != v.m.context_ptr {
+        verror(v, "proc %s: context parameter r%d must have type %s", p.name, context_param(p), type_str(v.m.context_ptr))
     }
 
     pv := Proc_Verifier{
@@ -685,13 +688,18 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             return
         }
         call_args := instr.args[1:]
-        if len(call_args) != len(pt.params) {
-            verror(v, "proc %s, b%d[%d]: call has %d arguments, expected %d", p.name, bi, ii, len(call_args), len(pt.params))
+        with_ctx  := has_context_param(v.m, pt)
+        expected  := len(pt.params) + (with_ctx ? 1 : 0)
+        if len(call_args) != expected {
+            verror(v, "proc %s, b%d[%d]: call has %d arguments, expected %d", p.name, bi, ii, len(call_args), expected)
         } else {
-            for arg, ai in call_args {
+            for arg, ai in call_args[:len(pt.params)] {
                 if !check_value(pv, arg, pt.params[ai]) {
                     verror(v, "proc %s, b%d[%d]: call argument %d does not match %s", p.name, bi, ii, ai, type_str(pt.params[ai]))
                 }
+            }
+            if with_ctx && !check_value(pv, call_args[len(pt.params)], v.m.context_ptr) {
+                verror(v, "proc %s, b%d[%d]: call context argument must have type %s", p.name, bi, ii, type_str(v.m.context_ptr))
             }
         }
         switch len(pt.results) {

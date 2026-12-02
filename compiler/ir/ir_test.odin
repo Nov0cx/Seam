@@ -286,6 +286,40 @@ verify_types :: proc(t: ^testing.T) {
         expect_verify_error(t, &m, "call argument 0 does not match s64")
     }
 
+    // Context argument: missing, of the wrong type, and passed to a #c_call procedure.
+    {
+        ctx_t := types.new_struct(&table, "Context")
+        types.set_fields(ctx_t, {{name = "thread_index", type = u32}})
+        ctx_ptr := types.pointer_to(&table, ctx_t)
+
+        m: Module
+        m.context_ptr = ctx_ptr
+        _, callee := make_proc(&m, "callee", types.proc_type(&table, nil, nil))
+        emit(m.procs[callee], 0, {op = .Ret})
+        p, _ := make_proc(&m, "caller", types.proc_type(&table, nil, nil))
+        emit(p, 0, {op = .Call, args = {callee}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "call has 0 arguments, expected 1")
+
+        m2: Module
+        m2.context_ptr = ctx_ptr
+        _, callee2 := make_proc(&m2, "callee", types.proc_type(&table, nil, nil))
+        emit(m2.procs[callee2], 0, {op = .Ret})
+        p2, _ := make_proc(&m2, "caller", types.proc_type(&table, {s64}, nil))
+        emit(p2, 0, {op = .Call, args = {callee2, param(0)}})
+        emit(p2, 0, {op = .Ret})
+        expect_verify_error(t, &m2, "call context argument must have type *Context")
+
+        m3: Module
+        m3.context_ptr = ctx_ptr
+        _, c_callee := make_proc(&m3, "c_callee", types.proc_type(&table, nil, nil, c_call = true))
+        emit(m3.procs[c_callee], 0, {op = .Ret})
+        p3, _ := make_proc(&m3, "caller", types.proc_type(&table, nil, nil))
+        emit(p3, 0, {op = .Call, args = {c_callee, context_param(p3)}})
+        emit(p3, 0, {op = .Ret})
+        expect_verify_error(t, &m3, "call has 1 arguments, expected 0")
+    }
+
     // Return value type mismatch.
     {
         m: Module

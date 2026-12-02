@@ -1,0 +1,122 @@
+// The implicit context: default values, #add_context in this file and in an imported module,
+// writes that the caller sees, push_context (alias and copy), defers and #c_call procedures.
+
+USE_EXTRA :: true;
+
+#if USE_EXTRA {
+    #import "Context_Extra";
+}
+
+#add_context depth: s32 = 1;
+#add_context name: string = "main";
+#add_context hits: s64;
+
+saved: Context;
+
+V :: struct { x: s64; }
+operator + :: (a: V, b: V) -> V { context.hits += 1; return .{ a.x + b.x }; }
+
+show :: (tag: string) {
+    print("% % % % %\n", tag, context.depth, context.name, context.hits, context.thread_index);
+}
+
+nest :: (n: s32) {
+    old := context.depth;
+    context.depth = n;
+    defer context.depth = old;
+    show("nest");
+}
+
+count :: () { context.hits += 1; }
+
+id :: (x: $T) -> T { context.hits += 10; return x; }
+
+twice :: (x: s64) -> s64 #force_inline { context.hits += 100; return x * 2; }
+
+read_depth :: (d := context.depth) -> s32 { return d; }
+
+// Returns from inside push_context: the outer defer sees the outer context.
+early :: () -> s32 {
+    defer print("early defer %\n", context.name);
+    local := context;
+    local.name = "early";
+    push_context local {
+        return context.depth;
+    }
+}
+
+C_Proc :: #type (code: s32) #c_call;
+
+on_event :: (code: s32) #c_call {
+    push_context saved {
+        context.hits += code;
+        count();
+    }
+}
+
+main :: () {
+    show("start");
+    print("% %\n", context.extra_count, context.extra_flag);
+    extra_bump();
+    print("%\n", context.extra_count);
+
+    nest(5);
+    show("after");
+
+    count();
+    f := count;
+    f();
+    id(1);
+    id("s");
+    print("%\n", twice(4));
+    v := V.{ 1 } + V.{ 2 };
+    show("calls");
+    print("default %\n", read_depth());
+
+    // Alias: writes in the block change 'saved'.
+    saved = context;
+    push_context saved {
+        context.name = "saved";
+        show("pushed");
+        print("default %\n", read_depth());
+    }
+    print("% %\n", saved.name, context.name);
+
+    // Copy: an rvalue operand.
+    push_context Context.{ depth = 9 } {
+        show("copy");
+        push_context saved {
+            show("inner");
+        }
+        show("copy");
+    }
+
+    print("early %\n", early());
+
+    on_event(1000);
+    g: C_Proc = on_event;
+    g(2000);
+    print("%\n", saved.hits);
+    show("end");
+}
+
+/* expected
+start 1 main 0 0
+40 true
+42
+nest 5 main 0 0
+after 1 main 0 0
+8
+calls 1 main 123 0
+default 1
+pushed 1 saved 123 0
+default 1
+saved main
+copy 9 main 0 0
+inner 1 saved 123 0
+copy 9 main 0 0
+early defer main
+early 1
+3125
+end 1 main 123 0
+*/

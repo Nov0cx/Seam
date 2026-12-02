@@ -22,6 +22,7 @@ Loop :: struct {
 Defer_Entry :: struct {
     stmt:   ^ast.Node,
     is_err: bool,
+    ctx:    ir.Value, // the context of the scope of the defer
 }
 
 @(private)
@@ -45,6 +46,7 @@ Lowerer :: struct {
     p:                ^ir.Proc,
     block:            ir.Block_Id,
     span:             source.Span,
+    ctx:              ir.Value, // the address of the current context; nil in a #c_call procedure outside of push_context
     slots:            map[^check.Entity]ir.Slot,
     defers:           [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
     loops:            [dynamic]Loop,
@@ -63,6 +65,7 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     context.allocator = allocator
     m := new(ir.Module)
     m.file = file
+    m.context_ptr = types.pointer_to(&checked.table, checked.context_type)
     m.procs = make([dynamic]^ir.Proc)
     m.globals = make([dynamic]ir.Global_Info)
     m.strings = make([dynamic]string)
@@ -131,6 +134,12 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         append(&m.globals, ir.Global_Info{name = gname, type = e.type, value = value})
         l.globals[e] = ir.Global(len(m.globals) - 1)
     }
+    {
+        ctx_t := checked.context_type
+        value := types.has_default_init(ctx_t) ? lower_const_default(&l, ctx_t) : nil
+        append(&m.globals, ir.Global_Info{name = "__seam_default_context", type = ctx_t, value = value})
+        m.default_context = ir.Global(len(m.globals) - 1)
+    }
 
     for info, i in checked.procs {
         lower_proc(&l, m.procs[i], info)
@@ -166,6 +175,7 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     p.span = info.lit.span
     p.cold = info.cold
     l.no_bounds_check = info.no_bounds_check
+    l.ctx = ir.has_context_param(l.m, p.type) ? ir.context_param(p) : nil
     clear(&l.slots)
     clear(&l.defers)
     clear(&l.loops)
@@ -305,8 +315,11 @@ run_defers :: proc(l: ^Lowerer, base: int, is_err: ir.Value = nil) {
             has_dyn = true
         }
     }
+    saved_ctx := l.ctx
+    defer l.ctx = saved_ctx
     for i := len(l.defers) - 1; i >= base && !terminated(l); i -= 1 {
         entry := l.defers[i]
+        l.ctx = entry.ctx
         if !entry.is_err {
             lower_body(l, entry.stmt)
             continue
@@ -388,7 +401,9 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     case ^ast.Return:
         lower_return(l, v)
     case ^ast.Defer:
-        append(&l.defers, Defer_Entry{stmt = v.stmt, is_err = v.is_err})
+        append(&l.defers, Defer_Entry{stmt = v.stmt, is_err = v.is_err, ctx = l.ctx})
+    case ^ast.Push_Context:
+        lower_push_context(l, v)
     case ^ast.Branch:
         loop := l.loops[len(l.loops) - 1]
         run_defers(l, loop.defer_count)
@@ -922,4 +937,22 @@ lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
     if !terminated(l) {
         emit_return(l, values)
     }
+}
+
+// push_context x { ... }: an addressable x becomes the context; any other value is copied first.
+@(private)
+lower_push_context :: proc(l: ^Lowerer, v: ^ast.Push_Context) {
+    ctx: ir.Value
+    if l.checked.push_aliases[v] {
+        ctx = lower_addr(l, v.expr)
+    } else {
+        t := l.checked.context_type
+        s := temp_slot(l, t)
+        emit(l, {op = .Store, type = t}, s, lower_expr(l, v.expr))
+        ctx = s
+    }
+    saved := l.ctx
+    l.ctx = ctx
+    lower_body(l, v.body)
+    l.ctx = saved
 }

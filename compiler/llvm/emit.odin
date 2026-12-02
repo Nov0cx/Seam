@@ -105,6 +105,10 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
                 diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' must have no parameters and no return values")
                 return "", false
             }
+            if p.type.c_call {
+                diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' cannot be #c_call")
+                return "", false
+            }
             main_ref = ir.Proc_Ref(i)
             found = true
             break
@@ -450,6 +454,13 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
         write_type(e, pt)
         fmt.sbprintf(&e.b, " %%r%d", i)
     }
+    if ir.has_context_param(e.m, p.type) {
+        if len(p.type.params) > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        fmt.sbprintf(&e.b, "ptr %%r%d", ir.context_param(p))
+    }
+    // @Incomplete: #c_call procedures follow the C struct passing rules after the C interop step.
     strings.write_string(&e.b, ") uwtable")
     if p.cold {
         strings.write_string(&e.b, " cold")
@@ -487,11 +498,29 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
 
 @(private = "file")
 emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
+    p := e.m.procs[main_ref]
     strings.write_string(&e.b, "define dso_local i32 @main() uwtable {\n")
     strings.write_string(&e.b, "entry:\n")
+    with_ctx := ir.has_context_param(e.m, p.type)
+    if with_ctx {
+        // main gets a copy of the default context.
+        ctx_t := e.m.globals[e.m.default_context].type
+        align := max(ctx_t.align, 1)
+        strings.write_string(&e.b, "    %ctx = alloca ")
+        write_type(e, ctx_t)
+        fmt.sbprintf(&e.b, ", align %d\n", align)
+        strings.write_string(&e.b, "    %ctx.init = load ")
+        write_type(e, ctx_t)
+        strings.write_string(&e.b, ", ptr ")
+        write_value(e, e.m.default_context, e.m.context_ptr)
+        fmt.sbprintf(&e.b, ", align %d\n", align)
+        strings.write_string(&e.b, "    store ")
+        write_type(e, ctx_t)
+        fmt.sbprintf(&e.b, " %%ctx.init, ptr %%ctx, align %d\n", align)
+    }
     strings.write_string(&e.b, "    call void ")
-    write_proc_name(&e.b, e.m.procs[main_ref].name)
-    strings.write_string(&e.b, "()\n")
+    write_proc_name(&e.b, p.name)
+    strings.write_string(&e.b, with_ctx ? "(ptr %ctx)\n" : "()\n")
     strings.write_string(&e.b, "    ret i32 0\n")
     strings.write_string(&e.b, "}\n")
 }
@@ -1219,7 +1248,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         if i > 0 {
             strings.write_string(&e.b, ", ")
         }
-        pt := callee_type.params[i]
+        pt := i < len(callee_type.params) ? callee_type.params[i] : e.m.context_ptr
         write_type(e, pt)
         strings.write_byte(&e.b, ' ')
         write_value(e, arg, pt)

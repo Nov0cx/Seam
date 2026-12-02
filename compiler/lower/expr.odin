@@ -482,6 +482,9 @@ lower_field_alias_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
 // The address of a variable.
 @(private)
 var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
+    if e.kind == .Context {
+        return l.ctx
+    }
     if e.owner == nil {
         return l.globals[e]
     }
@@ -599,7 +602,7 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
         }
     case ^ast.Ident:
         k := l.checked.uses[v].kind
-        return k == .Var || k == .Field_Alias
+        return k == .Var || k == .Field_Alias || k == .Context
     case ^ast.Deref:
         return true
     case ^ast.Index:
@@ -1170,7 +1173,8 @@ lower_default_arg :: proc(l: ^Lowerer, n: ^ast.Node, param_t: ^types.Type) -> ir
     if lit := direct_proc_lit(l, n); lit != nil {
         return l.proc_refs[lit]
     }
-    return ir.Zero{}
+    // A default that reads the context, evaluated with the caller's context.
+    return lower_expr(l, n)
 }
 
 @(private)
@@ -1399,6 +1403,12 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     }
     if do_inline {
         return inline_proc_call(l, target_info, args[1:], t, v.span)
+    }
+    if ir.has_context_param(l.m, pt) {
+        with_ctx := make([]ir.Value, len(args) + 1, context.temp_allocator)
+        copy(with_ctx, args)
+        with_ctx[len(args)] = l.ctx
+        return emit(l, {op = .Call, type = t}, ..with_ctx)
     }
     return emit(l, {op = .Call, type = t}, ..args)
 }

@@ -179,15 +179,20 @@ Global_Info :: struct {
     value: Value, // nil: zero
 }
 
+// The implicit context: when context_ptr is set, each procedure whose type is not #c_call
+// has a hidden last parameter of type context_ptr, and each call of such a procedure
+// passes the context pointer as its last argument.
 Module :: struct {
-    file:       ^source.Source_File,
-    procs:      [dynamic]^Proc,
-    globals:    [dynamic]Global_Info,
-    strings:    [dynamic]string,
-    aggregates: [dynamic]Const_Agg,
+    file:            ^source.Source_File,
+    context_ptr:     ^types.Type, // *Context; nil: no procedure has a context parameter
+    default_context: Global,      // the Context with all default values; valid when context_ptr is set
+    procs:           [dynamic]^Proc,
+    globals:         [dynamic]Global_Info,
+    strings:         [dynamic]string,
+    aggregates:      [dynamic]Const_Agg,
 }
 
-// A procedure with one register for each parameter and one empty entry block.
+// A procedure with one register for each parameter (and the context) and one empty entry block.
 make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := context.allocator) -> (^Proc, Proc_Ref) {
     p := new(Proc, allocator)
     p.name = name
@@ -197,6 +202,9 @@ make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := cont
     p.reg_types = make([dynamic]^types.Type, allocator)
     for t in type.params {
         append(&p.reg_types, t)
+    }
+    if has_context_param(m, type) {
+        append(&p.reg_types, m.context_ptr)
     }
     add_block(p)
     append(&m.procs, p)
@@ -215,6 +223,21 @@ add_slot :: proc(p: ^Proc, type: ^types.Type, name: string) -> Slot {
 
 param :: proc(i: int) -> Reg {
     return Reg(i)
+}
+
+// True when procedures of type t take the hidden context parameter.
+has_context_param :: proc(m: ^Module, t: ^types.Type) -> bool {
+    return m.context_ptr != nil && !types.underlying(t).c_call
+}
+
+// The hidden context parameter of p. Valid only when has_context_param(m, p.type).
+context_param :: proc(p: ^Proc) -> Reg {
+    return Reg(len(p.type.params))
+}
+
+// The number of parameter registers of p, with the context.
+param_count :: proc(m: ^Module, p: ^Proc) -> int {
+    return len(p.type.params) + (has_context_param(m, p.type) ? 1 : 0)
 }
 
 add_string :: proc(m: ^Module, s: string) -> String_Ref {
