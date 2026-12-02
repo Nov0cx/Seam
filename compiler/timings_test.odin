@@ -12,20 +12,20 @@ timings_report_formatting :: proc(t: ^testing.T) {
 
     // Only phases that ran are printed; backend prints its sub-phases.
     tm := Timings{
-        enabled = true,
-        files   = 3,
-        load    = {ran = true, duration = 1 * time.Millisecond},
-        lex     = {ran = true, duration = 2 * time.Millisecond},
-        parse   = {ran = true, duration = 3 * time.Millisecond},
-        check   = {ran = true, duration = 4 * time.Millisecond},
-        lower   = {ran = true, duration = 5 * time.Millisecond},
-        backend = {ran = true, duration = 85 * time.Millisecond},
+        enabled      = true,
+        files        = 3,
+        load         = {ran = true, duration = 1 * time.Millisecond},
+        lex          = {ran = true, duration = 2 * time.Millisecond},
+        parse        = {ran = true, duration = 3 * time.Millisecond},
+        check        = {ran = true, duration = 4 * time.Millisecond},
+        lower        = {ran = true, duration = 5 * time.Millisecond},
+        backend      = {ran = true, duration = 85 * time.Millisecond},
         llvm_timings = llvm.Build_Timings{
             emit    = 2 * time.Millisecond,
             runtime = 3 * time.Millisecond,
             clang   = 80 * time.Millisecond,
         },
-        total   = 100 * time.Millisecond,
+        total        = 100 * time.Millisecond,
     }
 
     b := strings.builder_make(context.temp_allocator)
@@ -53,7 +53,7 @@ timings_report_formatting :: proc(t: ^testing.T) {
         lex     = {ran = true, duration = 0},
         total   = 0,
     }
-    bz := strings.builder_make(context.temp_allocator)
+    bz   := strings.builder_make(context.temp_allocator)
     write_timings(strings.to_writer(&bz), &zero)
     out_zero := strings.to_string(bz)
 
@@ -71,7 +71,7 @@ timings_report_formatting :: proc(t: ^testing.T) {
         parse   = {ran = true, duration = 10 * time.Millisecond},
         total   = 5 * time.Millisecond,
     }
-    bc := strings.builder_make(context.temp_allocator)
+    bc      := strings.builder_make(context.temp_allocator)
     write_timings(strings.to_writer(&bc), &clamped)
     out_clamped := strings.to_string(bc)
 
@@ -94,17 +94,19 @@ timings_flag_parsing :: proc(t: ^testing.T) {
     testing.expect_value(t, p2, "seam-sketch")
     testing.expect(t, !tm2)
 
-    p3, mods3, tm3, ok3 := parse_program_args("run", {"main.sm", "-module-path", "mods", "-timings"})
+    p3, paths3, tm3, ok3 := parse_program_args("run", {"main.sm", "-module-path", "mods", "-library-path", "libs", "-timings"})
     testing.expect(t, ok3)
     testing.expect_value(t, p3, "main.sm")
-    testing.expect_value(t, len(mods3), 1)
+    testing.expect_value(t, len(paths3.modules), 1)
+    testing.expect_value(t, len(paths3.libraries), 1)
     testing.expect(t, tm3)
 
-    p4, opts4, mods4, tm4, ok4 := parse_build_args({"-timings", "main.sm", "-o", "app.exe", "-release", "-module-path", "m"})
+    p4, opts4, paths4, tm4, ok4 := parse_build_args({"-timings", "main.sm", "-o", "app.exe", "-release", "-library-path", "l", "-module-path", "m"})
     testing.expect(t, ok4)
     testing.expect_value(t, p4, "main.sm")
     testing.expect_value(t, opts4.output_path, "app.exe")
     testing.expect(t, opts4.release)
-    testing.expect_value(t, len(mods4), 1)
+    testing.expect_value(t, len(paths4.modules), 1)
+    testing.expect_value(t, paths4.libraries[0], "l")
     testing.expect(t, tm4)
 }

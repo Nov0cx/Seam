@@ -386,7 +386,9 @@ make_poly_struct_template :: proc(c: ^Checker, v: ^ast.Struct_Type, name: string
         switch {
         case d.name == "no_copy":
             no_copy = true
-        case d.name == "c_layout" && !v.is_union:
+        case d.name == "c_layout" && v.is_union:
+            warning(c, d.span, "'#c_layout' has no effect on a union: a union already has the C layout")
+        case d.name == "c_layout":
             c_layout = true
         case:
             not_supported(c, d, "#%s", d.name)

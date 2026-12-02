@@ -1335,7 +1335,7 @@ resolve_library :: proc(c: ^Checker, e: ^Entity, d: ^ast.Directive) {
     if !lib.system {
         path, found := find_library_file(c, name)
         if !found {
-            error(c, d.span, "cannot find a library file for '%s' next to this file", name)
+            error(c, d.span, "cannot find a library file for '%s' next to this file or in a -library-path directory", name)
             return
         }
         lib.name = path
@@ -1528,6 +1528,13 @@ not_supported :: proc(c: ^Checker, n: ^ast.Node, what: string, args: ..any) {
 }
 
 @(private)
+warning :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
+    if c.yielded {
+        return
+    }
+    diag.add(c.diags, .Warning, c.file, span, format, ..args)
+}
+
 error :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
     if c.yielded {
         return
