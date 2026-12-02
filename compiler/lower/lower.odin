@@ -25,6 +25,7 @@ Lowerer :: struct {
     proc_refs:       map[^ast.Proc_Lit]ir.Proc_Ref,
     globals:         map[^check.Entity]ir.Global,
     strings:         map[string]ir.String_Ref,
+    type_infos:      map[^types.Type]ir.Global,
     // State of the current procedure.
     p:               ^ir.Proc,
     block:           ir.Block_Id,
@@ -47,14 +48,15 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     m.aggregates = make([dynamic]ir.Const_Agg)
 
     l := Lowerer{
-        m         = m,
-        checked   = checked,
-        proc_refs = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
-        globals   = make(map[^check.Entity]ir.Global, context.temp_allocator),
-        strings   = make(map[string]ir.String_Ref, context.temp_allocator),
-        slots     = make(map[^check.Entity]ir.Slot, context.temp_allocator),
-        defers    = make([dynamic]^ast.Node, context.temp_allocator),
-        loops     = make([dynamic]Loop, context.temp_allocator),
+        m          = m,
+        checked    = checked,
+        proc_refs  = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
+        globals    = make(map[^check.Entity]ir.Global, context.temp_allocator),
+        strings    = make(map[string]ir.String_Ref, context.temp_allocator),
+        type_infos = make(map[^types.Type]ir.Global, context.temp_allocator),
+        slots      = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+        defers     = make([dynamic]^ast.Node, context.temp_allocator),
+        loops      = make([dynamic]Loop, context.temp_allocator),
     }
 
     // Create procedure references before globals so global/field defaults can reference procs.

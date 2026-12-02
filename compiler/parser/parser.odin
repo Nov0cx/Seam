@@ -36,13 +36,20 @@ Parser :: struct {
 
 // Parses a file. Tokens and nodes live in allocator. Errors go to diags.
 parse_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, allocator := context.allocator) -> ^ast.File {
+    tokens := lexer.tokenize(file, diags, allocator)
+    return parse_tokens(file, tokens, diags, allocator)
+}
+
+// Parses tokens produced by lexer.tokenize for file. Nodes live in allocator. Errors go to diags.
+parse_tokens :: proc(file: ^source.Source_File, tokens: []lexer.Token, diags: ^diag.Diagnostics, allocator := context.allocator) -> ^ast.File {
+    assert(len(tokens) > 0 && tokens[len(tokens) - 1].kind == .EOF)
     p := Parser{
         file      = file,
+        tokens    = tokens,
+        tok       = tokens[0],
         diags     = diags,
         allocator = allocator,
     }
-    p.tokens = lexer.tokenize(file, diags, allocator)
-    p.tok = p.tokens[0]
 
     stmts := parse_stmt_list(&p, .EOF)
     root  := new_node(&p, ast.File, 0)
@@ -899,6 +906,14 @@ parse_arg :: proc(p: ^Parser) -> ^ast.Node {
 
 @(private)
 parse_arg_value :: proc(p: ^Parser) -> ^ast.Node {
+    if at(p, .Dot_Dot) {
+        lo := p.tok.lo
+        next(p)
+        expr := parse_expr(p)
+        n    := new_node(p, ast.Spread, lo)
+        n.expr = expr
+        return n
+    }
     if at(p, .Break) || at(p, .Continue) {
         lo   := p.tok.lo
         kind := p.tok.kind

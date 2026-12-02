@@ -168,6 +168,31 @@ verify_agg_ref :: proc(v: ^Verifier, idx: int, gname: string, ref: Agg_Ref, expe
                 }
             }
         }
+    case .Slice:
+        if len(agg.elems) != 2 {
+            verror(v, "global g%d (%s): slice aggregate has %d elements, expected 2", idx, gname, len(agg.elems))
+            return
+        }
+        if !check_value(&pv, agg.elems[0], types.t_void) {
+            // Check data pointer matches *elem (or null/zero).
+            if _, is_zero := agg.elems[0].(Zero); !is_zero {
+                if g, is_g := agg.elems[0].(Global); is_g {
+                    if int(g) >= len(v.m.globals) {
+                        verror(v, "global g%d (%s): slice data global out of range", idx, gname)
+                    } else {
+                        gt := types.underlying(v.m.globals[g].type)
+                        if gt != types.underlying(au.elem) && !(gt.kind == .Array && types.underlying(gt.elem) == types.underlying(au.elem)) {
+                            verror(v, "global g%d (%s): slice data global does not match element type %s", idx, gname, type_str(au.elem))
+                        }
+                    }
+                } else if ci, is_ci := agg.elems[0].(Const_Int); !is_ci || ci.value != 0 {
+                    verror(v, "global g%d (%s): invalid slice data initializer", idx, gname)
+                }
+            }
+        }
+        if !check_value(&pv, agg.elems[1], types.t_s64) {
+            verror(v, "global g%d (%s): slice count initializer must be s64", idx, gname)
+        }
     case:
         verror(v, "global g%d (%s): invalid aggregate type %s", idx, gname, type_str(agg.type))
     }
@@ -1085,12 +1110,20 @@ pointer_matches :: proc(pointee, expected: ^types.Type) -> bool {
     if eu.kind != .Pointer {
         return false
     }
-    pu := types.underlying(pointee)
-    if pu == types.underlying(eu.elem) {
+    pu  := types.underlying(pointee)
+    eeu := types.underlying(eu.elem)
+    if pu == eeu {
         return true
     }
     // Array address decays to element pointer (a.data).
-    return pu.kind == .Array && types.underlying(pu.elem) == types.underlying(eu.elem)
+    if pu.kind == .Array && types.underlying(pu.elem) == eeu {
+        return true
+    }
+    // Struct with leading `using` field matches pointer to that base struct (e.g., *Type_Info_Integer -> *Type_Info).
+    if pu.kind == .Struct && len(pu.fields) > 0 && pu.fields[0].is_using && types.underlying(pu.fields[0].type) == eeu {
+        return true
+    }
+    return false
 }
 
 @(private = "file")

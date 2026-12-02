@@ -59,7 +59,14 @@ lower_expr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     defer l.span = saved
 
     if value, ok := l.checked.values[n]; ok {
-        return const_value(l, value, type_of(l, n))
+        from := type_of(l, n)
+        if to, has_conv := l.checked.converts[n]; has_conv {
+            if to.is_any {
+                return convert_value(l, const_value(l, value, from), from, to)
+            }
+            return const_value(l, value, to)
+        }
+        return const_value(l, value, from)
     }
     if to, ok := l.checked.converts[n]; ok {
         from := type_of(l, n)
@@ -777,6 +784,9 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     if from == to {
         return v
     }
+    if to.is_any {
+        return pack_any(l, v, from, to)
+    }
     fu := types.underlying(from)
     tu := types.underlying(to)
     if fu == tu {
@@ -1132,7 +1142,191 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type) -> ir.Value {
     for pi in plan.defaults {
         args[pi + 1] = const_value(l, l.checked.values[fields[pi].default_value], pt.params[pi])
     }
+    if plan.variadic_param >= 0 {
+        vi        := plan.variadic_param
+        var_slice := pt.params[vi]
+        var_elem  := var_slice.elem
+        if plan.variadic_spread != nil {
+            sp := plan.variadic_spread
+            st := types.underlying(type_of(l, sp))
+            #partial switch st.kind {
+            case .Slice:
+                args[vi + 1] = lower_expr(l, sp)
+            case .Dynamic_Array:
+                args[vi + 1] = convert_value(l, lower_expr(l, sp), type_of(l, sp), var_slice)
+            case .Array:
+                ptr_t  := types.pointer_to(&l.checked.table, var_elem)
+                data   := addr_of_operand(l, sp)
+                s_slot := temp_slot(l, var_slice)
+                da     := emit(l, {op = .Field_Addr, type = ptr_t, index = 0}, s_slot)
+                ca     := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, s_slot)
+                emit(l, {op = .Store, type = ptr_t}, da, data)
+                emit(l, {op = .Store, type = types.t_s64}, ca, ir.Const_Int{i128(st.len)})
+                args[vi + 1] = emit(l, {op = .Load, type = var_slice}, s_slot)
+            }
+        } else if len(plan.variadic_elems) == 0 {
+            args[vi + 1] = ir.Zero{}
+        } else {
+            k        := len(plan.variadic_elems)
+            arr_t    := types.array_of(&l.checked.table, var_elem, k)
+            arr_slot := temp_slot(l, arr_t)
+            for elem_node, j in plan.variadic_elems {
+                ev    := lower_expr(l, elem_node)
+                eaddr := emit(l, {op = .Index_Addr, type = var_elem}, arr_slot, ir.Const_Int{i128(j)})
+                emit(l, {op = .Store, type = var_elem}, eaddr, ev)
+            }
+            ptr_t  := types.pointer_to(&l.checked.table, var_elem)
+            s_slot := temp_slot(l, var_slice)
+            da     := emit(l, {op = .Field_Addr, type = ptr_t, index = 0}, s_slot)
+            ca     := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, s_slot)
+            emit(l, {op = .Store, type = ptr_t}, da, arr_slot)
+            emit(l, {op = .Store, type = types.t_s64}, ca, ir.Const_Int{i128(k)})
+            args[vi + 1] = emit(l, {op = .Load, type = var_slice}, s_slot)
+        }
+    }
     return emit(l, {op = .Call, type = t}, ..args)
+}
+
+// Packs a value of concrete type `from` into an Any struct { type: *Type_Info, value_pointer: *void }.
+@(private)
+pack_any :: proc(l: ^Lowerer, v: ir.Value, from, any_t: ^types.Type) -> ir.Value {
+    ti_global := emit_type_info(l, from)
+    ti_ptr_t  := types.pointer_to(&l.checked.table, l.checked.table.t_type_info)
+    void_ptr  := types.pointer_to(&l.checked.table, types.t_void)
+
+    val_slot := temp_slot(l, from)
+    emit(l, {op = .Store, type = from}, val_slot, v)
+
+    ti_cast  := emit(l, {op = .Ptr_Cast, type = ti_ptr_t}, ti_global)
+    val_cast := emit(l, {op = .Ptr_Cast, type = void_ptr}, val_slot)
+
+    any_slot := temp_slot(l, any_t)
+    t_addr   := emit(l, {op = .Field_Addr, type = ti_ptr_t, index = 0}, any_slot)
+    v_addr   := emit(l, {op = .Field_Addr, type = void_ptr, index = 1}, any_slot)
+    emit(l, {op = .Store, type = ti_ptr_t}, t_addr, ti_cast)
+    emit(l, {op = .Store, type = void_ptr}, v_addr, val_cast)
+    return emit(l, {op = .Load, type = any_t}, any_slot)
+}
+
+// Emits (or returns cached) global constant Type_Info for Seam type t.
+@(private)
+emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
+    if g, ok := l.type_infos[t]; ok {
+        return g
+    }
+    tbl := &l.checked.table
+
+    // Pick the specific Type_Info_* struct type and tag.
+    ti_type: ^types.Type
+    tag: i128
+    switch t.kind {
+    case .Void:
+        ti_type = tbl.t_type_info
+        tag = 0
+    case .Int:
+        ti_type = tbl.t_type_info_int
+        tag = 1
+    case .Float:
+        ti_type = tbl.t_type_info
+        tag = 2
+    case .Bool:
+        ti_type = tbl.t_type_info
+        tag = 3
+    case .String:
+        ti_type = tbl.t_type_info
+        tag = 4
+    case .Pointer:
+        ti_type = tbl.t_type_info_ptr
+        tag = 5
+    case .Relative_Ptr:
+        ti_type = tbl.t_type_info_ptr
+        tag = 6
+    case .Proc:
+        ti_type = tbl.t_type_info
+        tag = 7
+    case .Struct:
+        if t.is_any {
+            ti_type = tbl.t_type_info
+            tag = 13
+        } else {
+            ti_type = tbl.t_type_info_struct
+            tag = 8
+        }
+    case .Union:
+        ti_type = tbl.t_type_info_struct
+        tag = 9
+    case .Array, .Slice, .Dynamic_Array:
+        ti_type = tbl.t_type_info_array
+        tag = 10
+    case .Enum:
+        ti_type = tbl.t_type_info_enum
+        tag = 11
+    case .Distinct:
+        ti_type = tbl.t_type_info_distinct
+        tag = 12
+    case .Invalid, .Tuple, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
+        ti_type = tbl.t_type_info
+        tag = 0
+    }
+
+    // Reserve global slot first to handle cyclic types (e.g., Node -> *Node).
+    g_idx := ir.Global(len(l.m.globals))
+    append(&l.m.globals, ir.Global_Info{name = "__ti", type = ti_type})
+    l.type_infos[t] = g_idx
+
+    base_agg := ir.add_aggregate(l.m, tbl.t_type_info, {ir.Const_Int{tag}, ir.Const_Int{i128(t.size)}})
+    val: ir.Value = base_agg
+
+    #partial switch t.kind {
+    case .Int:
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, ir.Const_Int{t.signed ? 1 : 0}})
+    case .Pointer, .Relative_Ptr:
+        elem_g := emit_type_info(l, t.elem)
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, elem_g})
+    case .Struct, .Union:
+        if !t.is_any {
+            name_val := const_value(l, t.name, types.t_string)
+            val = ir.add_aggregate(l.m, ti_type, {base_agg, name_val})
+        }
+    case .Array, .Slice, .Dynamic_Array:
+        elem_g   := emit_type_info(l, t.elem)
+        count_v  := t.kind == .Array ? i128(t.len) : i128(-1)
+        is_dyn_v := t.kind == .Dynamic_Array ? i128(1) : i128(0)
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, elem_g, ir.Const_Int{count_v}, ir.Const_Int{is_dyn_v}})
+    case .Enum:
+        name_val := const_value(l, t.name, types.t_string)
+        back_g   := emit_type_info(l, t.elem)
+        n        := len(t.members)
+        names_slice: ir.Value = ir.Zero{}
+        vals_slice:  ir.Value = ir.Zero{}
+        if n > 0 {
+            str_arr_t := types.array_of(tbl, types.t_string, n)
+            str_elems := make([]ir.Value, n, context.temp_allocator)
+            val_arr_t := types.array_of(tbl, types.t_s64, n)
+            val_elems := make([]ir.Value, n, context.temp_allocator)
+            for m, i in t.members {
+                str_elems[i] = const_value(l, m.name, types.t_string)
+                val_elems[i] = ir.Const_Int{m.value}
+            }
+            names_agg := ir.add_aggregate(l.m, str_arr_t, str_elems)
+            names_g   := ir.Global(len(l.m.globals))
+            append(&l.m.globals, ir.Global_Info{name = "__ti_enum_names", type = str_arr_t, value = names_agg})
+            names_slice = ir.add_aggregate(l.m, types.slice_of(tbl, types.t_string), {names_g, ir.Const_Int{i128(n)}})
+
+            vals_agg := ir.add_aggregate(l.m, val_arr_t, val_elems)
+            vals_g   := ir.Global(len(l.m.globals))
+            append(&l.m.globals, ir.Global_Info{name = "__ti_enum_vals", type = val_arr_t, value = vals_agg})
+            vals_slice = ir.add_aggregate(l.m, types.slice_of(tbl, types.t_s64), {vals_g, ir.Const_Int{i128(n)}})
+        }
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, name_val, back_g, names_slice, vals_slice, ir.Const_Int{t.is_flags ? 1 : 0}})
+    case .Distinct:
+        name_val := const_value(l, t.name, types.t_string)
+        base_g   := emit_type_info(l, t.elem)
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, name_val, base_g})
+    }
+
+    l.m.globals[g_idx].value = val
+    return g_idx
 }
 
 @(private)

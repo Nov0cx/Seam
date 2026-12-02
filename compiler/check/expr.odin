@@ -104,6 +104,26 @@ convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) ->
     if from == target || from.kind == .Invalid || target.kind == .Invalid {
         return true
     }
+    if target.is_any {
+        if types.is_untyped(from) {
+            if from.kind == .Untyped_Null {
+                void_ptr := types.pointer_to(&c.out.table, types.t_void)
+                set_const(c, op, n, nil, void_ptr)
+            } else {
+                def_t     := types.default_type(from)
+                value, ok := represent(c, op.value, from, def_t, n)
+                if !ok {
+                    op^ = invalid()
+                    return false
+                }
+                set_const(c, op, n, value, def_t)
+            }
+        }
+        c.out.converts[n] = target
+        op.mode = .Value
+        op.type = target
+        return true
+    }
     if types.is_untyped(from) && op.mode == .Const {
         value, ok := represent(c, op.value, from, target, n)
         if !ok {
@@ -305,7 +325,7 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Spread, ^ast.Field_Value:
         error(c, n.span, "this is only allowed as a call argument")
     case ^ast.Variadic_Type:
-        not_supported(c, n, "a variadic type")
+        error(c, n.span, "a variadic type is only allowed as the last parameter of a procedure")
     case ^ast.Poly:
         not_supported(c, n, "a polymorphic type")
     case ^ast.File, ^ast.Block, ^ast.Expr_Stmt, ^ast.Decl, ^ast.Assign, ^ast.If, ^ast.Case_Clause, ^ast.For, ^ast.Return, ^ast.Defer, ^ast.Branch, ^ast.Using, ^ast.Push_Context, ^ast.Backtick_Stmt, ^ast.Field, ^ast.Note:
@@ -1069,10 +1089,15 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
 
-    fields       := proc_fields(c, v.expr)
-    num_params   := len(pt.params)
-    filled       := make([]bool, num_params, context.temp_allocator)
-    evals        := make([dynamic]Call_Eval)
+    fields         := proc_fields(c, v.expr)
+    num_params     := len(pt.params)
+    var_idx        := pt.is_variadic ? num_params - 1 : -1
+    fixed_count    := pt.is_variadic ? num_params - 1 : num_params
+    var_elem_t     := pt.is_variadic ? pt.params[var_idx].elem : nil
+    filled         := make([]bool, num_params, context.temp_allocator)
+    evals          := make([dynamic]Call_Eval)
+    variadic_elems := make([dynamic]^ast.Node)
+    variadic_spread: ^ast.Node
     seen_named   := false
     no_names_err := false
     pos_idx      := 0
@@ -1104,6 +1129,22 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
                 ok = false
                 continue
             }
+            if pi == var_idx {
+                if sp, is_sp := fv.value.derived.(^ast.Spread); is_sp {
+                    if !check_variadic_spread(c, sp, var_elem_t) {
+                        ok = false
+                    } else {
+                        variadic_spread = sp.expr
+                    }
+                    filled[pi] = true
+                    continue
+                }
+                x := check_expr(c, fv.value, var_elem_t)
+                convert(c, &x, var_elem_t, fv.value)
+                append(&variadic_elems, fv.value)
+                filled[pi] = true
+                continue
+            }
             filled[pi] = true
             x := check_expr(c, fv.value, pt.params[pi])
             convert(c, &x, pt.params[pi], fv.value)
@@ -1119,6 +1160,21 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         }
 
         if sp, is_spread := arg.derived.(^ast.Spread); is_spread {
+            if pt.is_variadic && pos_idx == fixed_count {
+                if len(variadic_elems) > 0 || variadic_spread != nil {
+                    error(c, sp.span, "cannot mix spread and individual arguments for a variadic parameter")
+                    check_expr(c, sp.expr, nil)
+                    ok = false
+                    continue
+                }
+                if !check_variadic_spread(c, sp, var_elem_t) {
+                    ok = false
+                } else {
+                    variadic_spread = sp.expr
+                }
+                filled[var_idx] = true
+                continue
+            }
             x := check_expr(c, sp.expr, nil)
             if !use_as_value(c, &x, sp.expr) || !check_no_copy(c, &x, sp.expr) || is_bad(x) {
                 ok = false
@@ -1130,8 +1186,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
                 ok = false
                 continue
             }
-            if pos_idx + xu.len > num_params {
-                error(c, sp.span, "too many arguments: expected %d, found %d", num_params, pos_idx + xu.len)
+            if pos_idx + xu.len > fixed_count {
+                error(c, sp.span, "too many arguments: expected %d, found %d", fixed_count, pos_idx + xu.len)
                 ok = false
                 continue
             }
@@ -1149,7 +1205,21 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             continue
         }
 
-        if pos_idx >= num_params {
+        if pt.is_variadic && pos_idx >= fixed_count {
+            if variadic_spread != nil {
+                error(c, arg.span, "cannot mix spread and individual arguments for a variadic parameter")
+                check_expr(c, arg, nil)
+                ok = false
+                continue
+            }
+            x := check_expr(c, arg, var_elem_t)
+            convert(c, &x, var_elem_t, arg)
+            append(&variadic_elems, arg)
+            filled[var_idx] = true
+            continue
+        }
+
+        if pos_idx >= fixed_count {
             error(c, v.span, "too many arguments: expected %d, found %d", num_params, len(v.args))
             check_expr(c, arg, nil)
             ok = false
@@ -1164,7 +1234,7 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
 
     defaults := make([dynamic]int)
     if ok {
-        for pi in 0 ..< num_params {
+        for pi in 0 ..< fixed_count {
             if filled[pi] {
                 continue
             }
@@ -1174,6 +1244,9 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             }
             if seen_named && fields != nil && pi < len(fields) && fields[pi].name != nil {
                 error(c, v.span, "missing argument for parameter '%s'", fields[pi].name.name)
+            } else if pt.is_variadic {
+                error(c, v.span, "too few arguments: expected at least %d, found %d", fixed_count, pos_idx)
+                break
             } else {
                 error(c, v.span, "too few arguments: expected %d, found %d", num_params, pos_idx)
                 break
@@ -1183,8 +1256,11 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     }
     if ok {
         c.out.call_plans[v] = Call_Plan{
-            evals    = evals[:],
-            defaults = defaults[:],
+            evals           = evals[:],
+            defaults        = defaults[:],
+            variadic_param  = var_idx,
+            variadic_spread = variadic_spread,
+            variadic_elems  = variadic_elems[:],
         }
     }
 
@@ -1195,6 +1271,25 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return {mode = .Value, type = pt.results[0]}
     }
     return {mode = .Value, type = types.tuple(&c.out.table, pt.results)}
+}
+
+@(private)
+check_variadic_spread :: proc(c: ^Checker, sp: ^ast.Spread, var_elem_t: ^types.Type) -> bool {
+    x := check_expr(c, sp.expr, nil)
+    if !use_as_value(c, &x, sp.expr) || is_bad(x) {
+        return false
+    }
+    xu := types.underlying(x.type)
+    #partial switch xu.kind {
+    case .Slice, .Dynamic_Array, .Array:
+        if xu.elem != var_elem_t {
+            mismatch(c, sp.expr.span, x.type, types.slice_of(&c.out.table, var_elem_t))
+            return false
+        }
+        return true
+    }
+    error(c, sp.span, "cannot spread %s into variadic parameter '..%s'; expected a slice or array", type_name(x.type), type_name(var_elem_t))
+    return false
 }
 
 @(private)

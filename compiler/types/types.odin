@@ -50,6 +50,8 @@ Type :: struct {
     align:       int,
     signed:      bool,          // Int
     is_flags:    bool,          // Enum (enum_flags)
+    is_variadic: bool,          // Proc (last param is variadic ..T, stored as [] T)
+    is_any:      bool,          // built-in Any struct
     no_copy:     bool,          // Struct, Union (#no_copy)
     name:        string,        // primitives, structs, unions and enums
     elem:        ^Type,         // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
@@ -76,14 +78,24 @@ Rel_Ptr_Key :: struct {
 
 // Interned types and the primitives. One table per compilation.
 Table :: struct {
-    pointers:   map[^Type]^Type,
-    rel_ptrs:   map[Rel_Ptr_Key]^Type,
-    slices:     map[^Type]^Type,
-    dyn_arrays: map[^Type]^Type,
-    arrays:     map[Array_Key]^Type,
-    procs:      [dynamic]^Type,
-    tuples:     [dynamic]^Type,
-    allocator:  mem.Allocator,
+    pointers:             map[^Type]^Type,
+    rel_ptrs:             map[Rel_Ptr_Key]^Type,
+    slices:               map[^Type]^Type,
+    dyn_arrays:           map[^Type]^Type,
+    arrays:               map[Array_Key]^Type,
+    procs:                [dynamic]^Type,
+    tuples:               [dynamic]^Type,
+    allocator:            mem.Allocator,
+    // Built-in runtime reflection / Any types (created per compilation).
+    t_type_info_tag:      ^Type,
+    t_type_info:          ^Type,
+    t_type_info_int:      ^Type,
+    t_type_info_ptr:      ^Type,
+    t_type_info_enum:     ^Type,
+    t_type_info_struct:   ^Type,
+    t_type_info_array:    ^Type,
+    t_type_info_distinct: ^Type,
+    t_any:                ^Type,
 }
 
 @(private)
@@ -177,6 +189,94 @@ init :: proc(t: ^Table, allocator := context.allocator) {
     t.arrays = make(map[Array_Key]^Type, allocator)
     t.procs = make([dynamic]^Type, allocator)
     t.tuples = make([dynamic]^Type, allocator)
+    init_runtime_types(t)
+}
+
+@(private)
+init_runtime_types :: proc(t: ^Table) {
+    alloc := t.allocator
+
+    tag_members := make([]Enum_Member, 14, alloc)
+    tag_members[0] = {"VOID", 0}
+    tag_members[1] = {"INTEGER", 1}
+    tag_members[2] = {"FLOAT", 2}
+    tag_members[3] = {"BOOL", 3}
+    tag_members[4] = {"STRING", 4}
+    tag_members[5] = {"POINTER", 5}
+    tag_members[6] = {"RELATIVE_POINTER", 6}
+    tag_members[7] = {"PROCEDURE", 7}
+    tag_members[8] = {"STRUCT", 8}
+    tag_members[9] = {"UNION", 9}
+    tag_members[10] = {"ARRAY", 10}
+    tag_members[11] = {"ENUM", 11}
+    tag_members[12] = {"DISTINCT", 12}
+    tag_members[13] = {"ANY", 13}
+    t.t_type_info_tag = new_enum(t, "Type_Info_Tag", t_u32, tag_members)
+
+    ti        := new_struct(t, "Type_Info")
+    ti_fields := make([]Field, 2, alloc)
+    ti_fields[0] = {name = "type", type = t.t_type_info_tag}
+    ti_fields[1] = {name = "runtime_size", type = t_s64}
+    set_fields(ti, ti_fields)
+    t.t_type_info = ti
+    ti_ptr := pointer_to(t, ti)
+
+    ti_int        := new_struct(t, "Type_Info_Integer")
+    ti_int_fields := make([]Field, 2, alloc)
+    ti_int_fields[0] = {name = "info", type = ti, is_using = true}
+    ti_int_fields[1] = {name = "signed", type = t_bool}
+    set_fields(ti_int, ti_int_fields)
+    t.t_type_info_int = ti_int
+
+    ti_p        := new_struct(t, "Type_Info_Pointer")
+    ti_p_fields := make([]Field, 2, alloc)
+    ti_p_fields[0] = {name = "info", type = ti, is_using = true}
+    ti_p_fields[1] = {name = "pointer_to", type = ti_ptr}
+    set_fields(ti_p, ti_p_fields)
+    t.t_type_info_ptr = ti_p
+
+    ti_enum        := new_struct(t, "Type_Info_Enum")
+    ti_enum_fields := make([]Field, 6, alloc)
+    ti_enum_fields[0] = {name = "info", type = ti, is_using = true}
+    ti_enum_fields[1] = {name = "name", type = t_string}
+    ti_enum_fields[2] = {name = "internal_type", type = pointer_to(t, ti_int)}
+    ti_enum_fields[3] = {name = "names", type = slice_of(t, t_string)}
+    ti_enum_fields[4] = {name = "values", type = slice_of(t, t_s64)}
+    ti_enum_fields[5] = {name = "is_flags", type = t_bool}
+    set_fields(ti_enum, ti_enum_fields)
+    t.t_type_info_enum = ti_enum
+
+    ti_struct        := new_struct(t, "Type_Info_Struct")
+    ti_struct_fields := make([]Field, 2, alloc)
+    ti_struct_fields[0] = {name = "info", type = ti, is_using = true}
+    ti_struct_fields[1] = {name = "name", type = t_string}
+    set_fields(ti_struct, ti_struct_fields)
+    t.t_type_info_struct = ti_struct
+
+    ti_arr        := new_struct(t, "Type_Info_Array")
+    ti_arr_fields := make([]Field, 4, alloc)
+    ti_arr_fields[0] = {name = "info", type = ti, is_using = true}
+    ti_arr_fields[1] = {name = "element_type", type = ti_ptr}
+    ti_arr_fields[2] = {name = "array_count", type = t_s64}
+    ti_arr_fields[3] = {name = "is_dynamic", type = t_bool}
+    set_fields(ti_arr, ti_arr_fields)
+    t.t_type_info_array = ti_arr
+
+    ti_dist        := new_struct(t, "Type_Info_Distinct")
+    ti_dist_fields := make([]Field, 3, alloc)
+    ti_dist_fields[0] = {name = "info", type = ti, is_using = true}
+    ti_dist_fields[1] = {name = "name", type = t_string}
+    ti_dist_fields[2] = {name = "base_type", type = ti_ptr}
+    set_fields(ti_dist, ti_dist_fields)
+    t.t_type_info_distinct = ti_dist
+
+    any_t := new_struct(t, "Any")
+    any_t.is_any = true
+    any_fields := make([]Field, 2, alloc)
+    any_fields[0] = {name = "type", type = ti_ptr}
+    any_fields[1] = {name = "value_pointer", type = pointer_to(t, t_void)}
+    set_fields(any_t, any_fields)
+    t.t_any = any_t
 }
 
 pointer_to :: proc(t: ^Table, elem: ^Type) -> ^Type {
@@ -235,13 +335,21 @@ array_of :: proc(t: ^Table, elem: ^Type, len: int) -> ^Type {
     return a
 }
 
-proc_type :: proc(t: ^Table, params, results: []^Type) -> ^Type {
+proc_type :: proc(t: ^Table, params, results: []^Type, is_variadic := false) -> ^Type {
     for p in t.procs {
-        if same_list(p.params, params) && same_list(p.results, results) {
+        if p.is_variadic == is_variadic && same_list(p.params, params) && same_list(p.results, results) {
             return p
         }
     }
-    p := new_type(t, {kind = .Proc, params = clone(t, params), results = clone(t, results), size = POINTER_SIZE, align = POINTER_SIZE, complete = true})
+    p := new_type(t, {
+        kind        = .Proc,
+        params      = clone(t, params),
+        results     = clone(t, results),
+        is_variadic = is_variadic,
+        size        = POINTER_SIZE,
+        align       = POINTER_SIZE,
+        complete    = true,
+    })
     append(&t.procs, p)
     return p
 }
@@ -435,6 +543,9 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
     if from == to || from.kind == .Invalid || to.kind == .Invalid {
         return true
     }
+    if to.is_any && from.kind != .Void && from.kind != .Tuple && !is_untyped(from) {
+        return true
+    }
     if from.kind == .Distinct || to.kind == .Distinct {
         // Only untyped null converts to a distinct pointer, relative pointer or proc type.
         if from.kind == .Untyped_Null {
@@ -506,7 +617,17 @@ write :: proc(b: ^strings.Builder, t: ^Type) {
         write(b, t.elem)
     case .Proc:
         strings.write_byte(b, '(')
-        write_list(b, t.params)
+        for pt, i in t.params {
+            if i > 0 {
+                strings.write_string(b, ", ")
+            }
+            if t.is_variadic && i == len(t.params) - 1 && pt.kind == .Slice {
+                strings.write_string(b, "..")
+                write(b, pt.elem)
+            } else {
+                write(b, pt)
+            }
+        }
         strings.write_byte(b, ')')
         if len(t.results) > 0 {
             strings.write_string(b, " -> ")

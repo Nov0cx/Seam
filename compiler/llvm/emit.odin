@@ -1489,6 +1489,16 @@ write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
         fmt.sbprintf(&e.b, "<{{ [%d x i8] c\"", t.size)
         write_escaped(&e.b, string(buf))
         strings.write_string(&e.b, "\" }}>")
+    case .Slice:
+        if len(agg.elems) != 2 {
+            strings.write_string(&e.b, "zeroinitializer")
+            return
+        }
+        strings.write_string(&e.b, "{ ptr ")
+        write_addr(e, agg.elems[0])
+        strings.write_string(&e.b, ", i64 ")
+        write_value(e, agg.elems[1], types.t_s64)
+        strings.write_string(&e.b, " }")
     case:
         strings.write_string(&e.b, "zeroinitializer")
     }

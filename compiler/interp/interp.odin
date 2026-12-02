@@ -221,6 +221,14 @@ write_const_mem :: proc(interp: ^Interp, addr: uintptr, val: ir.Value, t: ^types
                 f := au.fields[agg.union_field]
                 write_const_mem(interp, addr, agg.elems[0], f.type)
             }
+        case .Slice:
+            if len(agg.elems) == 2 {
+                raw := Raw_Slice{
+                    data  = uintptr(eval_scalar(interp, nil, agg.elems[0], types.t_u64)),
+                    count = i64(eval_scalar(interp, nil, agg.elems[1], types.t_s64)),
+                }
+                mem.copy(rawptr(addr), &raw, size_of(Raw_Slice))
+            }
         }
     case ir.Const_Int, ir.Const_Float, ir.Global, ir.Proc_Ref:
         v := eval_scalar(interp, nil, val, t)

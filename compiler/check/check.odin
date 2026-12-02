@@ -3,11 +3,21 @@ package check
 
 import "core:fmt"
 import "core:mem"
+import "core:time"
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
 import "seam:compiler/source"
 import "seam:compiler/types"
+
+// Per-phase timings collected during check_file when Options.timings is non-nil.
+Timings :: struct {
+    files: int,           // additional files loaded via #load or #import
+    load:  time.Duration, // loading #load / #import source files
+    lex:   time.Duration, // lexing loaded, imported or injected files
+    parse: time.Duration, // parsing loaded, imported or injected files
+    check: time.Duration, // checking, excluding nested load, lex and parse
+}
 
 Options :: struct {
     module_paths:     []string,      // extra -module-path directories
@@ -18,6 +28,7 @@ Options :: struct {
     // Return true after injecting new declarations (via inject_source) to resume checking.
     on_stall:         proc(session: ^Session, user_data: rawptr) -> bool,
     user_data:        rawptr,
+    timings:          ^Timings,      // optional per-phase timing collector
 }
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
@@ -153,8 +164,11 @@ Call_Eval :: struct {
 }
 
 Call_Plan :: struct {
-    evals:    []Call_Eval, // in call-site evaluation order
-    defaults: []int,       // parameter indices filled from default values
+    evals:           []Call_Eval, // in call-site evaluation order
+    defaults:        []int,       // parameter indices filled from default values
+    variadic_param:  int,         // -1 if none
+    variadic_spread: ^ast.Node,   // non-nil when variadic parameter is passed via ..slice/array
+    variadic_elems:  []^ast.Node, // individual variadic argument expressions in order
 }
 
 // The results of the checker. The syntax tree is not changed.
@@ -198,6 +212,7 @@ Checker :: struct {
     out:              ^Checked_File,
     universe:         ^Scope,
     opts:             Options,
+    timings:          ^Timings,
     search_paths:     []string,
     source_allocator: mem.Allocator,
     parse_allocator:  mem.Allocator,
@@ -230,6 +245,15 @@ Checker :: struct {
 // Checks a program starting from its entry file, following #load and #import directives.
 // All checker results live in allocator.
 check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator, opts := Options{}) -> ^Checked_File {
+    check_start: time.Tick
+    load_before, lex_before, parse_before: time.Duration
+    if opts.timings != nil {
+        check_start  = time.tick_now()
+        load_before  = opts.timings.load
+        lex_before   = opts.timings.lex
+        parse_before = opts.timings.parse
+    }
+
     context.allocator = allocator
     out := new(Checked_File)
     out.expr_types = make(map[^ast.Node]^types.Type)
@@ -255,6 +279,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         diags            = diags,
         out              = out,
         opts             = opts,
+        timings          = opts.timings,
         search_paths     = build_search_paths(file.path, opts),
         source_allocator = src_alloc,
         parse_allocator  = parse_alloc,
@@ -272,7 +297,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         name_waiters     = make([dynamic]^Task),
         active_types     = make([dynamic]^types.Type),
     }
-    c.universe = make_universe()
+    c.universe = make_universe(&out.table)
 
     root_canon := canonical_path(file.path)
     c.source_files[root_canon] = file
@@ -300,16 +325,33 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
             append(&out.globals, e)
         }
     }
+
+    if opts.timings != nil {
+        total_check := time.tick_since(check_start)
+        nested      := (opts.timings.load - load_before) + (opts.timings.lex - lex_before) + (opts.timings.parse - parse_before)
+        if total_check > nested {
+            opts.timings.check += total_check - nested
+        }
+    }
     return out
 }
 
 @(private)
-make_universe :: proc() -> ^Scope {
+make_universe :: proc(table: ^types.Table) -> ^Scope {
     s := new_scope(nil)
     for p in types.primitives {
         add_builtin_entity(s, {kind = .Type, name = p.name, type = p.type})
     }
-    // @Incomplete: print takes a constant format until variadic ..Any exists.
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Tag", type = table.t_type_info_tag})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info", type = table.t_type_info})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Integer", type = table.t_type_info_int})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Pointer", type = table.t_type_info_ptr})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Enum", type = table.t_type_info_enum})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Struct", type = table.t_type_info_struct})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Array", type = table.t_type_info_array})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Distinct", type = table.t_type_info_distinct})
+    add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})
+    // @Incomplete: print takes a constant format until Basic module exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
     add_builtin_entity(s, {kind = .Builtin, name = "move", builtin = .Move})
     add_builtin_entity(s, {kind = .Builtin, name = "array_add", builtin = .Array_Add})
@@ -804,8 +846,41 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
         }
         not_supported(c, d, "this procedure directive")
     }
-    params := make([]^types.Type, len(pt.params), context.temp_allocator)
+    params      := make([]^types.Type, len(pt.params), context.temp_allocator)
+    is_variadic := false
     for f, i in pt.params {
+        if f.type != nil {
+            if vt, is_var := f.type.derived.(^ast.Variadic_Type); is_var {
+                if vt.elem == nil {
+                    not_supported(c, vt, "C variadic '..'")
+                    params[i] = types.t_invalid
+                    continue
+                }
+                if i != len(pt.params) - 1 {
+                    error(c, f.span, "a variadic parameter must be the last parameter")
+                    params[i] = types.t_invalid
+                    continue
+                }
+                if f.default_value != nil {
+                    error(c, f.default_value.span, "a variadic parameter cannot have a default value")
+                }
+                if f.is_using {
+                    error(c, f.span, "'using' cannot be used on a variadic parameter")
+                }
+                elem := check_type(c, vt.elem)
+                if c.yielded {
+                    return types.t_invalid
+                }
+                if elem.kind == .Void {
+                    error(c, vt.elem.span, "a variadic parameter cannot have element type void")
+                    params[i] = types.t_invalid
+                    continue
+                }
+                params[i] = elem.kind == .Invalid ? types.t_invalid : types.slice_of(&c.out.table, elem)
+                is_variadic = true
+                continue
+            }
+        }
         params[i] = check_field(c, f, allow_using = true)
         if c.yielded {
             return types.t_invalid
@@ -832,7 +907,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
     if len(results) == 1 && results[0] == types.t_void {
         results = nil
     }
-    return types.proc_type(&c.out.table, params, results)
+    return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic)
 }
 
 @(private)
