@@ -170,6 +170,7 @@ Proc_Info :: struct {
     inst_file:       ^source.Source_File,
     inst_span:       source.Span,
     foreign_name:    string, // the C symbol of a #foreign procedure; it has no body
+    export_name:     string, // the C symbol of an #export procedure
 }
 
 For_Kind :: enum u8 {
@@ -738,7 +739,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             check_duplicate_overload(c, e)
             return
         }
-        info := check_proc_lit(c, lit)
+        info := check_proc_lit(c, lit, e.name)
         if c.yielded {
             return
         }
@@ -1001,7 +1002,7 @@ check_multi_value :: proc(c: ^Checker, op: Operand, node: ^ast.Node, count: int)
 
 // Checks the signature of a procedure literal and queues its body.
 @(private)
-check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
+check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Info {
     if info, ok := c.out.lits[lit]; ok {
         return info
     }
@@ -1024,6 +1025,8 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
     cold_dir: ^ast.Directive
     for d in pt.directives {
         switch d.name {
+        case "export":
+            check_export(c, info, d, name)
         case "no_bounds_check":
             info.no_bounds_check = true
         case "force_inline":
@@ -1091,10 +1094,10 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
-        if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric") {
+        if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
             continue
         }
-        if !is_def && (d.name == "force_inline" || d.name == "cold") {
+        if !is_def && (d.name == "force_inline" || d.name == "cold" || d.name == "export") {
             error(c, d.span, "'#%s' is only allowed on a procedure definition", d.name)
             continue
         }
@@ -1253,10 +1256,43 @@ resolve_foreign_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, declar
 
     if first, exists := c.c_symbols[symbol]; !exists {
         c.c_symbols[symbol] = info
+    } else if first.export_name != "" {
+        error(c, dir.span, "C symbol '%s' is already defined by an #export procedure", symbol)
+        diag.add(c.diags, .Note, first.file, first.lit.span, "the #export procedure is here")
     } else if first.type != t {
         error(c, dir.span, "C symbol '%s' is already declared with the type %s", symbol, type_name(first.type))
         diag.add(c.diags, .Note, first.file, first.lit.span, "the first declaration is here")
     }
+}
+
+// #export ["symbol"] on a procedure definition: a C function with the symbol, default the declared name.
+@(private)
+check_export :: proc(c: ^Checker, info: ^Proc_Info, d: ^ast.Directive, name: string) {
+    if !info.type.c_call {
+        error(c, d.span, "an #export procedure needs #c_call, because C callers do not pass a context")
+    }
+    if len(info.type.results) > 1 {
+        error(c, info.lit.type.results[1].span, "an #export procedure can have at most one result")
+    }
+    symbol := name
+    if d.operand != nil {
+        s, ok := extract_string_lit(c, d.operand, "#export")
+        if !ok {
+            return
+        }
+        symbol = s
+    }
+    if symbol == "" {
+        error(c, d.span, "'#export' needs a symbol name: #export \"name\"")
+        return
+    }
+    if first, exists := c.c_symbols[symbol]; exists {
+        error(c, d.span, "C symbol '%s' is already declared", symbol)
+        diag.add(c.diags, .Note, first.file, first.lit.span, "the first declaration is here")
+        return
+    }
+    c.c_symbols[symbol] = info
+    info.export_name = symbol
 }
 
 // name :: #library "path" or #system_library "name".

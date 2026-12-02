@@ -158,7 +158,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
 
     emit_foreign_decls(&e)
     for p, i in m.procs {
-        if p.c_name == "" {
+        if !ir.is_foreign(p) {
             emit_proc(&e, p, i)
         }
     }
@@ -359,7 +359,7 @@ declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
 emit_foreign_decls :: proc(e: ^Emitter) {
     seen := make(map[string]bool, context.temp_allocator)
     for p in e.m.procs {
-        if p.c_name == "" || p.c_name in seen {
+        if !ir.is_foreign(p) || p.c_name in seen {
             continue
         }
         seen[p.c_name] = true
@@ -475,7 +475,7 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     e.next_temp = 0
     e.cur_dbg_id = 0
 
-    strings.write_string(&e.b, "define internal ")
+    strings.write_string(&e.b, p.export ? "define dso_local " : "define internal ")
     write_proc_return_type(e, p.type)
     strings.write_byte(&e.b, ' ')
     write_proc_name(&e.b, p)
@@ -2053,7 +2053,7 @@ emit_debug_metadata :: proc(e: ^Emitter) {
     }
 
     for p, i in e.m.procs {
-        if p.c_name != "" {
+        if ir.is_foreign(p) {
             continue
         }
         pf   := p.file != nil ? p.file : e.m.file
@@ -2062,9 +2062,15 @@ emit_debug_metadata :: proc(e: ^Emitter) {
         disp := p.debug_name != "" ? p.debug_name : p.name
         fmt.sbprintf(&e.b, "!%d = distinct !DISubprogram(name: \"", e.proc_sp_ids[i])
         write_escaped(&e.b, disp)
-        strings.write_string(&e.b, "\", linkageName: \"seam.")
-        write_escaped(&e.b, p.name)
-        fmt.sbprintf(&e.b, "\", scope: !%d, file: !%d, line: %d, type: !5, scopeLine: %d, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0, retainedNodes: !6)\n", f_md, f_md, lc.line, lc.line)
+        if p.export {
+            strings.write_string(&e.b, "\", linkageName: \"")
+            write_escaped(&e.b, p.c_name)
+        } else {
+            strings.write_string(&e.b, "\", linkageName: \"seam.")
+            write_escaped(&e.b, p.name)
+        }
+        flags := p.export ? "DISPFlagDefinition" : "DISPFlagLocalToUnit | DISPFlagDefinition"
+        fmt.sbprintf(&e.b, "\", scope: !%d, file: !%d, line: %d, type: !5, scopeLine: %d, spFlags: %s, unit: !0, retainedNodes: !6)\n", f_md, f_md, lc.line, lc.line, flags)
     }
 
     for loc in e.locs {

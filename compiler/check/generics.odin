@@ -719,6 +719,8 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
         case "symmetric", "c_call":
         case "foreign":
             error(c, d.span, "a #foreign procedure cannot have a body")
+        case "export":
+            error(c, d.span, "a polymorphic procedure cannot be #export")
         case:
             not_supported(c, d, "this procedure directive")
         }

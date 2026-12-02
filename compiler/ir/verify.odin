@@ -43,7 +43,7 @@ verify :: proc(m: ^Module, allocator := context.allocator) -> (err: string, ok: 
         verify_global(&v, i, g)
     }
     for p in m.procs {
-        if p.c_name == "" {
+        if !is_foreign(p) {
             verify_proc(&v, p)
         }
     }

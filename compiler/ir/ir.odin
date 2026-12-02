@@ -171,7 +171,8 @@ Proc :: struct {
     file:       ^source.Source_File,  // nil falls back to Module.file
     span:       source.Span,
     cold:       bool,
-    c_name:     string, // the C symbol of a #foreign procedure; it has no blocks
+    c_name:     string, // the C symbol of a #foreign procedure (no blocks) or an #export procedure
+    export:     bool,   // c_name is a definition with external linkage
 }
 
 Global_Info :: struct {
@@ -198,6 +199,11 @@ Module :: struct {
 Library :: struct {
     name:   string,
     system: bool,
+}
+
+// True for a #foreign procedure: a C function without blocks.
+is_foreign :: proc(p: ^Proc) -> bool {
+    return p.c_name != "" && !p.export
 }
 
 // A #foreign procedure: a C function without blocks.

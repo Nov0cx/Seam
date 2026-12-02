@@ -42,7 +42,7 @@ to_string :: proc(m: ^Module, allocator := context.allocator) -> string {
 }
 
 write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
-    if p.c_name != "" {
+    if is_foreign(p) {
         strings.write_string(b, "foreign ")
     }
     fmt.sbprintf(b, "proc %s(", p.name)
@@ -76,7 +76,10 @@ write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
     if p.cold {
         strings.write_string(b, " #cold")
     }
-    if p.c_name != "" {
+    if p.export {
+        fmt.sbprintf(b, " #export \"%s\"", p.c_name)
+    }
+    if is_foreign(p) {
         fmt.sbprintf(b, " = \"%s\"\n", p.c_name)
         return
     }
