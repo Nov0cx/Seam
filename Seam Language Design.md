@@ -511,11 +511,21 @@ lerp :: (a: $T, b: T, t: float) -> T
 }
 { return a * (1 - t) + b * t; }
 
-// rewrite: every integer type shares one s64 instance
-sum :: (values: [] $T) -> s64
-#modify { if (cast(*Type_Info) T).type == .INTEGER  T = s64; return true; }
-{ r: s64; for values r += it; return r; }
+// rewrite: f32 is computed in f64, so both share one instance
+dot :: (a: $T, b: T) -> T
+#modify { if T == f32  T = f64; return true; }
+{ return a * b; }
 ```
+
+**`#modify` rules**
+
+- `#modify { ... }` goes after the result types of a polymorphic procedure. A procedure that is not polymorphic cannot have it.
+- The block runs in the interpreter after the polymorph parameters are inferred at a call, and before the instance is made. It follows the `#run` rules.
+- In the block, each polymorph name is a variable: `$T` is a `Type`, `$N: int` is an `int`. It starts with the inferred value.
+- The block returns `bool` or `bool, string`. `false` rejects the call: a compile error at the call, with the message if there is one.
+- An assignment to a polymorph name rewrites it. The instance is made with the values at the end of the block, and two calls that give the same values share one instance. The arguments then convert to the rewritten parameter types as at any call.
+- In an overload set, a candidate that `#modify` rejects does not match. `#compiles` also runs `#modify`.
+- The block runs once for each distinct set of inferred values.
 
 **Generics in interfaces**
 
@@ -710,7 +720,7 @@ inspect :: (value: *$T)                    { #insert #run generate_inspector(T);
 
 ```
 Type_Info_Tag :: enum u32 { VOID; INTEGER; FLOAT; BOOL; STRING; POINTER; RELATIVE_POINTER;
-                            PROCEDURE; STRUCT; UNION; ARRAY; ENUM; DISTINCT; ANY; }
+                            PROCEDURE; STRUCT; UNION; ARRAY; ENUM; DISTINCT; ANY; TYPE; }
 
 Type_Info                  :: struct { type: Type_Info_Tag; runtime_size: s64; }
 Type_Info_Integer          :: struct { using info: Type_Info; signed: bool; }
@@ -727,7 +737,19 @@ Type_Info_Array            :: struct { using info: Type_Info; element_type: *Typ
 Type_Info_Distinct         :: struct { using info: Type_Info; name: string; base_type: *Type_Info; notes: [] Note; }
 ```
 
-`FLOAT`, `BOOL`, `STRING`, `VOID` and `ANY` use `Type_Info` only. `bit_size` is 0 for a field that is not a bitfield.
+`FLOAT`, `BOOL`, `STRING`, `VOID`, `ANY` and `TYPE` use `Type_Info` only. `bit_size` is 0 for a field that is not a bitfield.
+
+**`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*Type_Info` of the type, so `cast(*Type_Info) T` has no cost and gives the same pointer as `type_info(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*Type_Info`. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pick_handle_type();`. A `$T: Type` parameter stays a compile-time type.
+
+**`#caller_location`.** `#caller_location` has the built-in type `Source_Code_Location`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. Anywhere else, it gives the location of the directive.
+
+```
+Source_Code_Location :: struct { fully_pathed_filename: string; line_number: s64; character_number: s64; }
+```
+
+**`compiler_report`.** `compiler_report(message: string, loc := #caller_location)` is a built-in `#compile_time` procedure. It adds a compile error with `message` at `loc` and stops the `#run` that called it. A `#compile_time` procedure that takes `loc := #caller_location` and gives it to `compiler_report` reports its errors at the user code. `compiler_report` moves to a `Compiler` module with the standard modules.
+
+**`#compiles(expr)`.** A constant `bool`: `true` when `expr` type checks without errors. The check is the same as an overload trial: no instances are made and no `#run` executes, but `#modify` blocks run. Errors in `expr` are not reported.
 
 **Notes.** A note is `@name` or `@name(args)`. It goes after a declaration, a struct or union field, an enum member or a procedure type. Notes are not declared. Each argument is a constant expression, positional or `name = value`. An untyped constant gets its default type. `type_info` gives the notes of struct and union fields, enum members, and struct, union, enum and distinct declarations.
 
@@ -1074,6 +1096,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#assert` | `#assert cond[, "message"];` with a `bool` condition, evaluated as an implicit `#run`; file scope and procedure bodies |
 | `Type_Info` | Built in by the compiler; `type_info(T)` returns `*Type_Info`; one pointer per type everywhere, also in `#run` results |
 | Note representation | Notes are not declared; `Note { name; args: [] Note_Arg }`, `Note_Arg { name; value: Any }`; arguments are constant expressions |
+| `#modify` | Runs at each call after inference; polymorph names are variables; returns `bool` or `bool, string`; assignments rewrite the instance arguments; a rejected overload candidate does not match |
+| `Type` values | `Type` is a value type represented as `*Type_Info`; `==`, `!=` and `cast(*Type_Info)` only; a `#run` with a `Type` result gives a type |
+| `#caller_location` | Built-in `Source_Code_Location { fully_pathed_filename; line_number; character_number }`; a parameter default is evaluated at the call; built-in `#compile_time` `compiler_report(message, loc := #caller_location)` until the `Compiler` module exists |
+| `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `temp_c_string` | Comes with the Allocators step, because it needs temp storage |
 
