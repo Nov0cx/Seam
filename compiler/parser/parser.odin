@@ -413,7 +413,8 @@ parse_simple_stmt :: proc(p: ^Parser) -> ^ast.Node {
     return n
 }
 
-// a :: v, a := v, a : T, a : T = v, a : T : v. The current token is the first ':'.
+// a :: v, a := v, a : T, a : T = v, a : T : v. A field has '#bits N' after the type:
+// a : T #bits N = v. The current token is the first ':'.
 @(private)
 parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
     for name in names {
@@ -424,6 +425,7 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
     type: ^ast.Node
     values: []^ast.Node
     is_constant := false
+    directives  := make_list(p, ^ast.Directive)
     if allow(p, .Colon_Colon) {
         is_constant = true
         values = parse_expr_list(p)
@@ -432,6 +434,9 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
     } else {
         expect(p, .Colon)
         type = parse_type(p)
+        for at_directive(p, "bits") {
+            append(&directives, parse_bits_directive(p))
+        }
         if allow(p, .Colon) {
             is_constant = true
             values = parse_expr_list(p)
@@ -440,16 +445,11 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
         }
     }
 
-    directives := make_list(p, ^ast.Directive)
-    notes      := make_list(p, ^ast.Note)
+    notes := make_list(p, ^ast.Note)
     for {
         if at_directive(p, "bits") {
-            d_lo := p.tok.lo
-            next(p)
-            operand := parse_unary(p)
-            d       := new_node(p, ast.Directive, d_lo)
-            d.name, d.operand = "bits", operand
-            append(&directives, d)
+            error(p, p.tok, "'#bits' goes after the type: name: T #bits N = value")
+            parse_bits_directive(p)
         } else if at(p, .Note) {
             append(&notes, parse_note(p))
         } else {
@@ -461,6 +461,17 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
     n.names, n.type, n.values, n.is_constant = names, type, values, is_constant
     n.directives, n.notes = directives[:], notes[:]
     return n
+}
+
+// #bits N. The current token is the directive.
+@(private)
+parse_bits_directive :: proc(p: ^Parser) -> ^ast.Directive {
+    d_lo := p.tok.lo
+    next(p)
+    operand := parse_unary(p)
+    d       := new_node(p, ast.Directive, d_lo)
+    d.name, d.operand = "bits", operand
+    return d
 }
 
 @(private)
