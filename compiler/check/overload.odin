@@ -471,7 +471,6 @@ check_overloaded_call :: proc(c: ^Checker, v: ^ast.Call, members: []^Entity) -> 
         return invalid()
     }
 
-    // @Incomplete: an overload from a bare #import that is not processed yet is not in the set.
     best, result, tied := pick_overload(c, v, members)
     if c.yielded {
         return invalid()
@@ -523,19 +522,120 @@ check_procedure_of_call :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
     return {mode = .Value, type = info.type}
 }
 
-// Reports a second concrete member of one overload set with the same parameter types.
+// The parameter types of an overload. For a polymorphic procedure, each polymorphic name is bound to a
+// placeholder in the order of introduction, so '(x: $T)' and '(y: $U)' give the same types.
+// ok is false when the signature cannot be compared.
+@(private)
+overload_params :: proc(c: ^Checker, e: ^Entity) -> (t: ^types.Type, ok: bool) {
+    if e.kind == .Proc {
+        return e.type, true
+    }
+    tmpl := e.poly_proc
+    if tmpl.canon_done {
+        return tmpl.canon_type, tmpl.canon_type != nil
+    }
+    args := make([]Poly_Arg, len(tmpl.poly_names), context.temp_allocator)
+    for name, i in tmpl.poly_names {
+        args[i] = {is_type = true, type = poly_placeholder(c, i)}
+        for f in tmpl.lit.type.params {
+            if !f.is_poly || f.name == nil || f.name.name != name || f.type == nil {
+                continue
+            }
+            if ast_contains_poly(f.type) {
+                tmpl.canon_done = true
+                return nil, false
+            }
+            saved := c.ctx
+            c.file = tmpl.file
+            c.file_scope = tmpl.file_scope
+            c.scope = tmpl.scope
+            c.module = tmpl.module
+            c.proc_info = nil
+            pt := check_type(c, f.type)
+            c.ctx = saved
+            if c.yielded {
+                return nil, false
+            }
+            if pt.kind != .Type_Meta {
+                if !types.is_integer(pt) {
+                    tmpl.canon_done = true
+                    return nil, false
+                }
+                // A value that a program does not use as a compile-time argument.
+                args[i] = {is_type = false, type = pt, value = i128(1_000_003 + i)}
+            }
+        }
+    }
+    list_len, err_count := len(c.diags.list), c.diags.error_count
+    c.speculative += 1
+    pt     := ast.clone_node(tmpl.lit.type).derived.(^ast.Proc_Type)
+    sig, _ := check_instance_signature(c, tmpl, args, pt)
+    c.speculative -= 1
+    failed := c.diags.error_count != err_count
+    diag.truncate(c.diags, list_len, err_count)
+    if c.yielded {
+        return nil, false
+    }
+    tmpl.canon_done = true
+    if !failed && sig.kind == .Proc {
+        tmpl.canon_type = sig
+    }
+    return tmpl.canon_type, tmpl.canon_type != nil
+}
+
+// A distinct opaque type for the i-th polymorphic name of a signature.
+@(private)
+poly_placeholder :: proc(c: ^Checker, i: int) -> ^types.Type {
+    for len(c.poly_placeholders) <= i {
+        b := strings.builder_make()
+        strings.write_byte(&b, '$')
+        strings.write_int(&b, len(c.poly_placeholders))
+        t := types.new_struct(&c.out.table, strings.to_string(b))
+        types.set_fields(t, nil)
+        append(&c.poly_placeholders, t)
+    }
+    return c.poly_placeholders[i]
+}
+
+// True when the compile-time parameters of two polymorphic procedures are at the same positions.
+@(private)
+same_poly_positions :: proc(a, b: ^Entity) -> bool {
+    pa, pb := a.poly_proc.lit.type.params, b.poly_proc.lit.type.params
+    if len(pa) != len(pb) {
+        return false
+    }
+    for f, i in pa {
+        if f.is_poly != pb[i].is_poly {
+            return false
+        }
+    }
+    return true
+}
+
+// Reports a second member of one overload set with the same parameter types.
 @(private)
 check_duplicate_overload :: proc(c: ^Checker, e: ^Entity) {
     set := e.overload_set
-    if set == nil || e.kind != .Proc {
+    if set == nil || (e.kind != .Proc && e.kind != .Poly_Proc) {
+        return
+    }
+    e_type, e_ok := overload_params(c, e)
+    if !e_ok {
         return
     }
     e_index := index_of(set.overloads[:], e)
     for other, i in set.overloads {
-        if other == e || other.state != .Resolved || other.kind != .Proc {
+        if other == e || other.state != .Resolved || other.kind != e.kind {
             continue
         }
-        if other.type.is_variadic != e.type.is_variadic || !same_types(other.type.params, e.type.params) {
+        if e.kind == .Poly_Proc && !same_poly_positions(e, other) {
+            continue
+        }
+        o_type, o_ok := overload_params(c, other)
+        if c.yielded {
+            return
+        }
+        if !o_ok || o_type.is_variadic != e_type.is_variadic || !same_types(o_type.params, e_type.params) {
             continue
         }
         later, first := e, other
@@ -809,6 +909,11 @@ synthetic_call :: proc(name: string, span: source.Span, args: []^ast.Node) -> ^a
 @(private)
 try_operator :: proc(c: ^Checker, name: string, span: source.Span, args: []^ast.Node, ops: []Operand, try_swapped := false) -> (call: ^ast.Call, result: Operand, swapped: bool, ok: bool) {
     res := lookup(c.scope, name)
+    if c.open_producers > 0 && !c.final_pass && (res.entity == nil || res.entity.owner == nil) {
+        // An open #if or bare #import can add an overload.
+        yield_name(c, c.scope, name)
+        return
+    }
     if res.entity == nil || res.ambiguous {
         return
     }
@@ -867,7 +972,6 @@ try_operator :: proc(c: ^Checker, name: string, span: source.Span, args: []^ast.
 }
 
 // A binary operator with a user-defined operand. ok is false when no user operator applies.
-// @Incomplete: a '#cold' operator procedure does not make the calling branch cold.
 @(private)
 check_binary_operator :: proc(c: ^Checker, v: ^ast.Binary, x, y: Operand) -> (Operand, bool) {
     name := operator_name(v.op)

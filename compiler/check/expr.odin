@@ -426,6 +426,11 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         error(c, v.span, "undeclared name '%s'", v.name)
         return invalid()
     }
+    if e.owner == nil && is_overloadable(e) && c.open_producers > 0 && !c.final_pass {
+        // An open #if or bare #import can add an overload.
+        yield_name(c, c.scope, v.name)
+        return invalid()
+    }
     c.out.uses[v] = e
     return entity_operand(c, e, v)
 }
@@ -2004,6 +2009,10 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
                 return invalid()
             }
             error(c, field.span, "module '%s' has no exported member '%s'", x.mod.name, field.name)
+            return invalid()
+        }
+        if is_overloadable(e) && x.mod.open_producers > 0 && !c.final_pass {
+            yield_module_member(c, x.mod, field.name)
             return invalid()
         }
         c.out.uses[field] = e
