@@ -51,7 +51,8 @@ Entity_Kind :: enum u8 {
     Poly_Proc,
     Builtin,
     Module,
-    Field_Alias, // field brought into scope by a 'using' parameter
+    Field_Alias,  // field brought into scope by a 'using' parameter
+    Overload_Set, // procedures with the same name in one scope
 }
 
 Field_Step :: struct {
@@ -99,10 +100,12 @@ Entity :: struct {
     poly_proc:        ^Poly_Proc_Template,   // Poly_Proc
     mod:              ^Module,               // Module
     builtin:          Builtin,
-    owner:            ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
-    using_base:       ^Entity,       // Field_Alias: the 'using' parameter entity
-    using_base_deref: bool,          // Field_Alias: true when using_base.type is *Struct
-    using_steps:      []Field_Step,  // Field_Alias: field path from using_base
+    owner:            ^ast.Proc_Lit,    // the procedure of a local variable; nil for globals
+    using_base:       ^Entity,          // Field_Alias: the 'using' parameter entity
+    using_base_deref: bool,             // Field_Alias: true when using_base.type is *Struct
+    using_steps:      []Field_Step,     // Field_Alias: field path from using_base
+    overloads:        [dynamic]^Entity, // Overload_Set: the members in declaration order
+    overload_set:     ^Entity,          // the set that declares this procedure; nil when the name has one procedure
 }
 
 Scope :: struct {
@@ -123,6 +126,7 @@ Mode :: enum u8 {
     Poly_Proc,
     Builtin,
     Module,
+    Overloaded, // an overload set; a call or an expected procedure type selects one member
 }
 
 Operand :: struct {
@@ -133,6 +137,7 @@ Operand :: struct {
     builtin:     Builtin,
     poly_struct: ^Poly_Struct_Template,
     poly_proc:   ^Poly_Proc_Template,
+    overloads:   []^Entity, // Overloaded: the resolved Proc and Poly_Proc members
 }
 
 Proc_Info :: struct {
@@ -191,6 +196,26 @@ Call_Plan :: struct {
     variadic_elems:  []^ast.Node, // individual variadic argument expressions in order
 }
 
+// A call of a user operator procedure for a Binary, Unary or Index node.
+Operator_Call :: struct {
+    call:    ^ast.Call, // synthetic call; its arguments are the operand nodes
+    swapped: bool,      // '#symmetric' operator with the operands in the other order
+    negate:  bool,      // '!=' from 'operator =='
+    deref:   bool,      // 'operator *[]': the result is the address of the element
+}
+
+Assign_Op_Kind :: enum u8 {
+    Compound,        // operator += (*a, b)
+    Binary_Fallback, // a = operator + (a, b)
+    Index_Update,    // a[i] op= b with 'operator []' and 'operator []='
+}
+
+Assign_Op :: struct {
+    kind:  Assign_Op_Kind,
+    call:  ^ast.Call,
+    value: ^ast.Node, // Index_Update: the synthetic binary node with the new value
+}
+
 // The results of the checker. The syntax tree is not changed.
 Checked_File :: struct {
     // The type of each expression. For a constant it is the type after the implicit conversion.
@@ -206,7 +231,11 @@ Checked_File :: struct {
     field_defaults:   map[Field_Default_Key]^ast.Node,
     call_plans:       map[^ast.Call]Call_Plan,
     poly_calls:       map[^ast.Call]^ast.Proc_Lit, // polymorphic call -> instantiated Proc_Lit
-    procs:            [dynamic]^Proc_Info,         // in the order of their bodies
+    operator_calls:   map[^ast.Node]Operator_Call,
+    assign_ops:       map[^ast.Assign]Assign_Op,
+    index_writes:     map[^ast.Node]^ast.Call,          // 'a[i] = v' with 'operator []=': Index node -> call
+    proc_of_call:     map[^ast.Directive]^ast.Proc_Lit, // #procedure_of_call
+    procs:            [dynamic]^Proc_Info,              // in the order of their bodies
     lits:             map[^ast.Proc_Lit]^Proc_Info,
     fors:             map[^ast.For]For_Info,
     static_ifs:       map[^ast.Node]bool,
@@ -265,6 +294,13 @@ Checker :: struct {
     poly_struct_origins: map[^types.Type]Poly_Struct_Origin,
     in_poly_sig:         bool,
     poly_struct_depth:   int,
+    // Overload resolution.
+    arg_cache:           map[^ast.Node]Operand, // operands checked before the trials; check_expr returns them
+    speculative:         int,                   // > 0 during an overload trial: no instances, errors are removed
+    spec_converts:       [dynamic]^ast.Node,    // nodes written to out.converts during trials
+    trial_call:          ^ast.Call,
+    trial_cost:          int,
+    index_addr:          ^ast.Index, // the Index node that must give an address ('*a[i]', 'a[i] += v')
 }
 
 // Checks a program starting from its entry file, following #load and #import directives.
@@ -292,6 +328,10 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.field_defaults = make(map[Field_Default_Key]^ast.Node)
     out.call_plans = make(map[^ast.Call]Call_Plan)
     out.poly_calls = make(map[^ast.Call]^ast.Proc_Lit)
+    out.operator_calls = make(map[^ast.Node]Operator_Call)
+    out.assign_ops = make(map[^ast.Assign]Assign_Op)
+    out.index_writes = make(map[^ast.Node]^ast.Call)
+    out.proc_of_call = make(map[^ast.Directive]^ast.Proc_Lit)
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
     out.static_ifs = make(map[^ast.Node]bool)
@@ -324,6 +364,8 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         name_waiters        = make([dynamic]^Task),
         active_types        = make([dynamic]^types.Type),
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
+        arg_cache           = make(map[^ast.Node]Operand),
+        spec_converts       = make([dynamic]^ast.Node),
     }
     c.universe = make_universe(&out.table)
 
@@ -426,54 +468,50 @@ Lookup_Result :: struct {
     ambiguous: bool,
 }
 
+// Finds a name from scope s outward. At a module file scope, the procedures with the name in the file,
+// the module and the imports form one overload set.
 @(private)
 lookup :: proc(s: ^Scope, name: string) -> Lookup_Result {
     for scope := s; scope != nil; scope = scope.parent {
+        lv: Level_Lookup
         if e, ok := scope.entities[name]; ok {
-            return {entity = e}
+            if scope.module == nil || !is_overloadable(e) {
+                return {entity = e}
+            }
+            level_add(&lv, e, own = true)
         }
         if scope.module != nil {
             if e, ok := scope.module.export_scope.entities[name]; ok {
-                return {entity = e}
+                if lv.first == nil && !is_overloadable(e) {
+                    return {entity = e}
+                }
+                level_add(&lv, e, own = true)
             }
-            found: ^Entity
             for m in scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
-                    if found == nil {
-                        found = e
-                    } else if found != e {
-                        return {ambiguous = true}
-                    }
+                    level_add(&lv, e, own = false)
                 }
             }
             for m in scope.module.export_scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
-                    if found == nil {
-                        found = e
-                    } else if found != e {
-                        return {ambiguous = true}
-                    }
+                    level_add(&lv, e, own = false)
                 }
             }
-            if found != nil {
-                return {entity = found}
-            }
-            continue
-        }
-        if len(scope.imports) > 0 {
-            found: ^Entity
+        } else {
             for m in scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
-                    if found == nil {
-                        found = e
-                    } else if found != e {
-                        return {ambiguous = true}
-                    }
+                    level_add(&lv, e, own = false)
                 }
             }
-            if found != nil {
-                return {entity = found}
-            }
+        }
+        if lv.ambiguous {
+            return {ambiguous = true}
+        }
+        if lv.set != nil {
+            return {entity = lv.set}
+        }
+        if lv.first != nil {
+            return {entity = lv.first}
         }
     }
     return {}
@@ -485,11 +523,10 @@ add_entity :: proc(c: ^Checker, e: ^Entity) -> bool {
     if e.name == "_" {
         return true
     }
-    if _, exists := c.scope.entities[e.name]; exists {
+    if !add_overload(c, &c.scope.entities, e) {
         error(c, e.span, "'%s' is declared more than once in this scope", e.name)
         return false
     }
-    c.scope.entities[e.name] = e
     return true
 }
 
@@ -631,6 +668,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
 
     // A procedure: the type comes from the signature, the body is checked later.
     if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
+        is_operator := is_operator_name(e.name)
         if is_poly_proc_type(lit.type) {
             if declared != nil {
                 error(c, d.type.span, "a polymorphic procedure cannot have an explicit type")
@@ -639,9 +677,16 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             if c.yielded {
                 return
             }
+            if is_operator || e.overload_set != nil {
+                tmpl.symbol_base = poly_overload_base(e)
+            }
             e.kind = .Poly_Proc
             e.poly_proc = tmpl
             e.type = types.t_void
+            check_symmetric_use(c, e, lit)
+            if is_operator {
+                validate_operator(c, e, lit, nil)
+            }
             return
         }
         info := check_proc_lit(c, lit)
@@ -654,6 +699,18 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         if declared != nil && declared != e.type {
             error(c, d.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(e.type))
         }
+        if is_operator || e.overload_set != nil {
+            name_overload(e, info)
+        }
+        check_symmetric_use(c, e, lit)
+        if is_operator {
+            validate_operator(c, e, lit, info.type)
+        }
+        check_duplicate_overload(c, e)
+        return
+    }
+    if is_operator_name(e.name) {
+        error(c, value.span, "an operator must be declared with a procedure literal")
         return
     }
 
@@ -739,6 +796,9 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         return
     case .Builtin:
         error(c, value.span, "a built-in procedure cannot be a constant")
+        return
+    case .Overloaded:
+        use_as_value(c, &op, value)
         return
     case .Const:
         if declared != nil {
@@ -952,7 +1012,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
         return types.t_invalid
     }
     for d in pt.directives {
-        if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold") {
+        if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric") {
             continue
         }
         if !is_def && (d.name == "force_inline" || d.name == "cold") {

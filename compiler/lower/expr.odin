@@ -55,6 +55,11 @@ const_value :: proc(l: ^Lowerer, value: check.Value, t: ^types.Type) -> ir.Value
 // The value of an expression after its implicit conversion. nil for a call without results.
 @(private)
 lower_expr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    if len(l.precomputed) > 0 {
+        if value, ok := l.precomputed[n]; ok {
+            return value
+        }
+    }
     saved := l.span
     l.span = n.span
     defer l.span = saved
@@ -225,6 +230,9 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         if v.name == "force_inline" {
             return lower_call(l, v.operand.derived.(^ast.Call), t, force_inline = true)
         }
+        if v.name == "procedure_of_call" {
+            return l.proc_refs[l.checked.proc_of_call[v]]
+        }
     case ^ast.Cast:
         from := final_type(l, v.expr)
         if types.underlying(from).kind == .Relative_Ptr && types.underlying(t).kind == .Pointer {
@@ -292,6 +300,9 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     case ^ast.Index:
         if b, is_bin := v.index.derived.(^ast.Binary); is_bin && (b.op == .Dot_Dot_Lt || b.op == .Dot_Dot_Eq) {
             return lower_slice(l, v, b, t)
+        }
+        if oc, is_op := l.checked.operator_calls[v]; is_op && !oc.deref {
+            return lower_call(l, oc.call, t)
         }
         return emit(l, {op = .Load, type = t}, lower_addr(l, n))
     case ^ast.Deref:
@@ -480,6 +491,11 @@ var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
 // The address of an expression that is a variable.
 @(private)
 lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    if len(l.precomputed_addr) > 0 {
+        if addr, ok := l.precomputed_addr[n]; ok {
+            return addr
+        }
+    }
     saved := l.span
     l.span = n.span
     defer l.span = saved
@@ -522,6 +538,9 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
         return lower_field_path(l, addr, l.checked.selector_paths[v])
     case ^ast.Index:
+        if oc, is_op := l.checked.operator_calls[v]; is_op {
+            return lower_call(l, oc.call, type_of(l, oc.call))
+        }
         base  := types.underlying(type_of(l, v.expr))
         index := to_s64(l, lower_expr(l, v.index), final_type(l, v.index))
         data: ir.Value
@@ -581,8 +600,11 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
     case ^ast.Ident:
         k := l.checked.uses[v].kind
         return k == .Var || k == .Field_Alias
-    case ^ast.Deref, ^ast.Index:
+    case ^ast.Deref:
         return true
+    case ^ast.Index:
+        oc, is_op := l.checked.operator_calls[v]
+        return !is_op || oc.deref
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
             return e.kind == .Var
@@ -608,6 +630,9 @@ string_field :: proc(v: ^ast.Selector) -> int {
 
 @(private)
 lower_unary :: proc(l: ^Lowerer, v: ^ast.Unary, t: ^types.Type) -> ir.Value {
+    if oc, is_op := l.checked.operator_calls[v]; is_op {
+        return lower_call(l, oc.call, t)
+    }
     #partial switch v.op {
     case .Star:
         return lower_addr(l, v.expr)
@@ -627,8 +652,29 @@ lower_unary :: proc(l: ^Lowerer, v: ^ast.Unary, t: ^types.Type) -> ir.Value {
     panic("lower: unknown unary operator")
 }
 
+// A binary user operator. The operands are evaluated from left to right, also for a swapped '#symmetric' call.
+@(private)
+lower_binary_operator :: proc(l: ^Lowerer, v: ^ast.Binary, oc: check.Operator_Call, t: ^types.Type) -> ir.Value {
+    if oc.swapped {
+        l.precomputed[v.left] = lower_expr(l, v.left)
+        l.precomputed[v.right] = lower_expr(l, v.right)
+    }
+    result := lower_call(l, oc.call, oc.negate ? types.t_bool : t)
+    if oc.swapped {
+        delete_key(&l.precomputed, v.left)
+        delete_key(&l.precomputed, v.right)
+    }
+    if oc.negate {
+        return emit(l, {op = .Not, type = types.t_bool}, result)
+    }
+    return result
+}
+
 @(private)
 lower_binary :: proc(l: ^Lowerer, v: ^ast.Binary, t: ^types.Type) -> ir.Value {
+    if oc, is_op := l.checked.operator_calls[v]; is_op {
+        return lower_binary_operator(l, v, oc, t)
+    }
     #partial switch v.op {
     case .Amp_Amp, .Pipe_Pipe:
         // The right side runs only when the left side does not decide the result.
@@ -1106,6 +1152,10 @@ direct_proc_lit :: proc(l: ^Lowerer, n: ^ast.Node) -> ^ast.Proc_Lit {
         case ^ast.Selector:
             e := l.checked.module_selectors[v]
             return e != nil && e.kind == .Proc ? e.proc_lit : nil
+        case ^ast.Directive:
+            if v.name == "procedure_of_call" {
+                return l.checked.proc_of_call[v]
+            }
         }
         return nil
     }

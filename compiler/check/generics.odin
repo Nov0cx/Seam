@@ -57,14 +57,15 @@ Poly_Proc_Instance :: struct {
 }
 
 Poly_Proc_Template :: struct {
-    name:       string,
-    lit:        ^ast.Proc_Lit,
-    file:       ^source.Source_File,
-    file_scope: ^Scope,
-    scope:      ^Scope,
-    module:     ^Module,
-    poly_names: []string, // introduced polymorphic names in declaration order
-    instances:  [dynamic]Poly_Proc_Instance,
+    name:        string,
+    lit:         ^ast.Proc_Lit,
+    file:        ^source.Source_File,
+    file_scope:  ^Scope,
+    scope:       ^Scope,
+    module:      ^Module,
+    poly_names:  []string, // introduced polymorphic names in declaration order
+    instances:   [dynamic]Poly_Proc_Instance,
+    symbol_base: string, // base of the instance symbols when it differs from name (overloads and operators)
 }
 
 @(private)
@@ -713,6 +714,7 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
             force_inline_dir = d
         case "cold":
             cold_dir = d
+        case "symmetric":
         case:
             not_supported(c, d, "this procedure directive")
         }
@@ -1292,12 +1294,21 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
         ordered_args[i] = arg
     }
 
-    // Step 3: Instantiate (or hit cache for) the concrete procedure.
-    inst_info := instantiate_poly_proc(c, tmpl, ordered_args, c.file, v.span)
-    if c.yielded || inst_info == nil {
-        return invalid()
+    // Step 3: Instantiate (or hit cache for) the concrete procedure. An overload trial only checks the signature.
+    conc_pt: ^types.Type
+    if c.speculative > 0 {
+        conc_pt = poly_instance_signature(c, tmpl, ordered_args)
+        if c.yielded || conc_pt.kind != .Proc {
+            return invalid()
+        }
+    } else {
+        inst_info := instantiate_poly_proc(c, tmpl, ordered_args, c.file, v.span)
+        if c.yielded || inst_info == nil {
+            return invalid()
+        }
+        c.out.poly_calls[v] = inst_info.lit
+        conc_pt = inst_info.type
     }
-    c.out.poly_calls[v] = inst_info.lit
 
     // Step 4: Check runtime arguments against the concrete signature and build Call_Plan.
     runtime_idx := make([]int, num_params, context.temp_allocator)
@@ -1311,7 +1322,6 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
         }
     }
 
-    conc_pt         := inst_info.type
     conc_var_idx    := var_idx >= 0 ? runtime_idx[var_idx] : -1
     conc_var_elem_t := conc_var_idx >= 0 ? conc_pt.params[conc_var_idx].elem : nil
     evals           := make([dynamic]Call_Eval)
@@ -1334,7 +1344,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
                     return invalid()
                 }
             }
-            if !convert(c, &op, target_t, item.expr) {
+            if !convert_arg(c, v, &op, target_t, item.expr) {
                 call_ok = false
             }
             append(&evals, Call_Eval{kind = .Expr, expr = item.expr, param_index = r_pi})
@@ -1390,7 +1400,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
                         return invalid()
                     }
                 }
-                if !convert(c, &op, conc_var_elem_t, elem_node) {
+                if !convert_arg(c, v, &op, conc_var_elem_t, elem_node) {
                     call_ok = false
                 }
                 append(&final_var_elems, elem_node)
@@ -1707,35 +1717,20 @@ bind_inferred_arg :: proc(c: ^Checker, bindings: ^map[string]Poly_Arg, name: str
     return true
 }
 
-// Instantiates (or returns cached) concrete Proc_Info for a polymorphic procedure template.
+// Checks the signature of an instance: binds the polymorphic names and removes the compile-time parameters from pt.
 @(private)
-instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, call_file: ^source.Source_File, call_span: source.Span) -> ^Proc_Info {
-    for inst in tmpl.instances {
-        if poly_args_equal(inst.args, args) {
-            return inst.info
-        }
-    }
-
-    next_depth := c.proc_info != nil ? c.proc_info.poly_depth + 1 : 1
-    if next_depth > MAX_POLY_INST_DEPTH {
-        error(c, call_span, "polymorphic instantiation depth limit exceeded for '%s'", tmpl.name)
-        return nil
-    }
-
+check_instance_signature :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, pt: ^ast.Proc_Type) -> (^types.Type, ^Scope) {
     inst_scope := new_scope(tmpl.scope)
     for name, i in tmpl.poly_names {
         bind_poly_entity(inst_scope, name, tmpl.lit.span, tmpl.file, tmpl.module, args[i])
     }
-
-    // Clone the template AST and remove compile-time ($T: Type / $N: int) parameters from runtime params.
-    inst_lit       := ast.clone_proc_lit(tmpl.lit)
     runtime_fields := make([dynamic]^ast.Field)
-    for f in inst_lit.type.params {
+    for f in pt.params {
         if !f.is_poly {
             append(&runtime_fields, f)
         }
     }
-    inst_lit.type.params = runtime_fields[:]
+    pt.params = runtime_fields[:]
 
     saved          := c.ctx
     saved_poly_sig := c.in_poly_sig
@@ -1751,10 +1746,46 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
         c.ctx = saved
         c.in_poly_sig = saved_poly_sig
     }
+    return check_proc_type(c, pt, is_def = true), inst_scope
+}
 
+// The concrete procedure type of an instance without the instance. Overload trials use it,
+// so a member that is not selected has no instance and no checked body.
+@(private)
+poly_instance_signature :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg) -> ^types.Type {
+    for inst in tmpl.instances {
+        if poly_args_equal(inst.args, args) {
+            return inst.info.type
+        }
+    }
+    pt   := ast.clone_node(tmpl.lit.type).derived.(^ast.Proc_Type)
+    t, _ := check_instance_signature(c, tmpl, args, pt)
+    return t
+}
+
+// Instantiates (or returns cached) concrete Proc_Info for a polymorphic procedure template.
+@(private)
+instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, call_file: ^source.Source_File, call_span: source.Span) -> ^Proc_Info {
+    for inst in tmpl.instances {
+        if poly_args_equal(inst.args, args) {
+            return inst.info
+        }
+    }
+
+    next_depth := c.proc_info != nil ? c.proc_info.poly_depth + 1 : 1
+    if next_depth > MAX_POLY_INST_DEPTH {
+        error(c, call_span, "polymorphic instantiation depth limit exceeded for '%s'", tmpl.name)
+        return nil
+    }
+
+    // Clone the template AST and remove compile-time ($T: Type / $N: int) parameters from runtime params.
+    inst_lit            := ast.clone_proc_lit(tmpl.lit)
     sym_name, disp_name := format_instance_names(tmpl.module, tmpl.name, args)
-    err_before          := c.diags.error_count
-    ptype               := check_proc_type(c, inst_lit.type, is_def = true)
+    if tmpl.symbol_base != "" {
+        sym_name, _ = format_instance_names(tmpl.module, tmpl.symbol_base, args)
+    }
+    err_before        := c.diags.error_count
+    ptype, inst_scope := check_instance_signature(c, tmpl, args, inst_lit.type)
     if c.yielded {
         return nil
     }

@@ -15,14 +15,24 @@ check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand 
     if c.yielded {
         return invalid()
     }
-    op := check_expr_inner(c, n, expected)
-    if c.yielded {
-        return invalid()
+    op: Operand
+    cached := false
+    if len(c.arg_cache) > 0 {
+        op, cached = c.arg_cache[n]
+    }
+    if !cached {
+        op = check_expr_inner(c, n, expected)
+        if c.yielded {
+            return invalid()
+        }
+    }
+    if op.mode == .Overloaded && expected != nil && types.underlying(expected).kind == .Proc {
+        op = select_overload(c, op, expected, n)
     }
     if op.mode == .Invalid || op.type == nil {
         op.type = types.t_invalid
     }
-    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module && op.mode != .Poly_Struct && op.mode != .Poly_Proc {
+    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module && op.mode != .Poly_Struct && op.mode != .Poly_Proc && op.mode != .Overloaded {
         c.out.expr_types[n] = op.type
         if op.mode == .Const {
             c.out.values[n] = op.value
@@ -82,6 +92,8 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
         error(c, n.span, "a built-in procedure must be called")
     case .Module:
         error(c, n.span, "module '%s' is not a value", op.mod.name)
+    case .Overloaded:
+        error(c, n.span, "'%s' is overloaded: an expected procedure type or '#procedure_of_call' selects one overload", op.overloads[0].name)
     }
     op^ = invalid()
     return false
@@ -101,6 +113,9 @@ check_no_copy :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
 // Converts an operand implicitly to target. Reports an error when that is not allowed.
 @(private)
 convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) -> bool {
+    if op.mode == .Overloaded {
+        op^ = select_overload(c, op^, target, n)
+    }
     if !use_as_value(c, op, n) {
         return false
     }
@@ -126,7 +141,7 @@ convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) ->
                 set_const(c, op, n, value, def_t)
             }
         }
-        c.out.converts[n] = target
+        set_convert(c, n, target)
         op.mode = .Value
         op.type = target
         return true
@@ -149,7 +164,7 @@ convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) ->
         if op.mode == .Const {
             set_const(c, op, n, op.value, target)
         } else {
-            c.out.converts[n] = target
+            set_convert(c, n, target)
             op.mode = .Value
             op.type = target
         }
@@ -158,6 +173,15 @@ convert :: proc(c: ^Checker, op: ^Operand, target: ^types.Type, n: ^ast.Node) ->
     mismatch(c, n.span, from, target)
     op^ = invalid()
     return false
+}
+
+// Records an implicit conversion. Conversions from overload trials are removed after the trial.
+@(private)
+set_convert :: proc(c: ^Checker, n: ^ast.Node, target: ^types.Type) {
+    c.out.converts[n] = target
+    if c.speculative > 0 {
+        append(&c.spec_converts, n)
+    }
 }
 
 // Gives an untyped constant its default type.
@@ -343,6 +367,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             }
             return {mode = .Type, type = t}
         }
+        if v.name == "procedure_of_call" {
+            return check_procedure_of_call(c, v)
+        }
         if v.name == "force_inline" {
             if v.operand == nil {
                 return invalid()
@@ -451,6 +478,16 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Builtin, builtin = e.builtin}
     case .Module:
         return {mode = .Module, mod = e.mod}
+    case .Overload_Set:
+        members, ok := resolve_overloads(c, e.overloads[:])
+        if !ok || len(members) == 0 {
+            return invalid()
+        }
+        if len(members) == 1 {
+            c.out.uses[use_node] = members[0]
+            return entity_operand(c, members[0], use_node)
+        }
+        return {mode = .Overloaded, overloads = members}
     }
     return invalid()
 }
@@ -549,7 +586,12 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
         if expected != nil && expected.kind == .Pointer {
             hint = expected.elem
         }
+        saved_index_addr := c.index_addr
+        if idx, is_index := v.expr.derived.(^ast.Index); is_index {
+            c.index_addr = idx
+        }
         x := check_expr(c, v.expr, hint)
+        c.index_addr = saved_index_addr
         #partial switch x.mode {
         case .Invalid:
             return invalid()
@@ -586,6 +628,11 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
     }
     if !use_as_value(c, &x, v.expr) || is_bad(x) {
         return invalid()
+    }
+    if v.op != .Bang {
+        if op, handled := check_unary_operator(c, v, x); handled {
+            return op
+        }
     }
     t := x.type
     #partial switch v.op {
@@ -658,7 +705,9 @@ needs_hint :: proc(n: ^ast.Node) -> bool {
     case ^ast.Compound_Lit:
         return v.type == nil
     case ^ast.Unary:
-        return v.op == .Xx
+        return v.op == .Xx || needs_hint(v.expr)
+    case ^ast.Binary:
+        return needs_hint(v.left) && needs_hint(v.right)
     case ^ast.Paren:
         return needs_hint(v.expr)
     }
@@ -738,6 +787,9 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
         hint = nil
     }
     x, y := check_pair(c, v.left, v.right, hint)
+    if op, handled := check_binary_operator(c, v, x, y); handled {
+        return op
+    }
 
     // Pointer arithmetic: p + n, p - n (also on relative pointers, yielding *T).
     if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && y.mode != .Invalid && types.is_integer(y.type) {
@@ -833,6 +885,9 @@ check_shift :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Opera
     y := check_expr(c, v.right, nil)
     if !use_as_value(c, &x, v.left) | !use_as_value(c, &y, v.right) || is_bad(x) || is_bad(y) {
         return invalid()
+    }
+    if op, handled := check_binary_operator(c, v, x, y); handled {
+        return op
     }
     if !types.is_integer(x.type) {
         return bad_operand(c, v, v.op, x.type)
@@ -1142,7 +1197,16 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return check_poly_struct_inst(c, v, callee.poly_struct)
     case .Poly_Proc:
         return check_poly_proc_call(c, v, callee.poly_proc)
+    case .Overloaded:
+        return check_overloaded_call(c, v, callee.overloads)
     }
+    return check_call_with(c, v, callee)
+}
+
+// Checks a call of a procedure value: maps the arguments to the parameters and records the call plan.
+@(private)
+check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
+    callee := callee
     if !use_as_value(c, &callee, v.expr) || is_bad(callee) {
         return invalid()
     }
@@ -1203,14 +1267,14 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
                     continue
                 }
                 x := check_expr(c, fv.value, var_elem_t)
-                convert(c, &x, var_elem_t, fv.value)
+                convert_arg(c, v, &x, var_elem_t, fv.value)
                 append(&variadic_elems, fv.value)
                 filled[pi] = true
                 continue
             }
             filled[pi] = true
             x := check_expr(c, fv.value, pt.params[pi])
-            convert(c, &x, pt.params[pi], fv.value)
+            convert_arg(c, v, &x, pt.params[pi], fv.value)
             append(&evals, Call_Eval{kind = .Expr, expr = fv.value, param_index = pi})
             continue
         }
@@ -1261,6 +1325,9 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
                     ok = false
                     break
                 }
+                if v == c.trial_call && xu.elem != pt.params[pi] {
+                    c.trial_cost += 2
+                }
                 filled[pi] = true
             }
             append(&evals, Call_Eval{kind = .Spread_Fixed, expr = sp.expr, param_index = pos_idx, spread_len = xu.len})
@@ -1276,7 +1343,7 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
                 continue
             }
             x := check_expr(c, arg, var_elem_t)
-            convert(c, &x, var_elem_t, arg)
+            convert_arg(c, v, &x, var_elem_t, arg)
             append(&variadic_elems, arg)
             filled[var_idx] = true
             continue
@@ -1289,7 +1356,7 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             break
         }
         x := check_expr(c, arg, pt.params[pos_idx])
-        convert(c, &x, pt.params[pos_idx], arg)
+        convert_arg(c, v, &x, pt.params[pos_idx], arg)
         filled[pos_idx] = true
         append(&evals, Call_Eval{kind = .Expr, expr = arg, param_index = pos_idx})
         pos_idx += 1
@@ -1402,6 +1469,10 @@ resolve_const_proc_lit :: proc(c: ^Checker, n: ^ast.Node) -> ^ast.Proc_Lit {
         case ^ast.Selector:
             e := c.out.module_selectors[v]
             return e != nil && e.kind == .Proc ? e.proc_lit : nil
+        case ^ast.Directive:
+            if v.name == "procedure_of_call" {
+                return c.out.proc_of_call[v]
+            }
         }
         return nil
     }
@@ -1818,10 +1889,14 @@ check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
     if b, is_binary := v.index.derived.(^ast.Binary); is_binary && (b.op == .Dot_Dot_Lt || b.op == .Dot_Dot_Eq) {
         return check_slice_expr(c, v, b)
     }
-    x := check_expr(c, v.expr, nil)
-    i := check_expr(c, v.index, nil)
+    want_addr := c.index_addr == v
+    x         := check_expr(c, v.expr, nil)
+    i         := check_expr(c, v.index, nil)
     if !use_as_value(c, &x, v.expr) | !use_as_value(c, &i, v.index) || is_bad(x) || is_bad(i) {
         return invalid()
+    }
+    if op, handled := check_index_operator(c, v, x, i, want_addr); handled {
+        return op
     }
     if !types.is_integer(i.type) {
         error(c, v.index.span, "the index must be an integer, found %s", type_name(i.type))
@@ -1932,8 +2007,9 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             return invalid()
         }
         c.out.uses[field] = e
-        c.out.module_selectors[v] = e
-        return entity_operand(c, e, field)
+        op := entity_operand(c, e, field)
+        c.out.module_selectors[v] = c.out.uses[field]
+        return op
     }
     if x.mode == .Type {
         if types.underlying(x.type).kind == .Enum {
@@ -2028,6 +2104,9 @@ may_have_side_effects :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     }
     if _, is_const := c.out.values[n]; is_const {
         return false
+    }
+    if _, is_op := c.out.operator_calls[n]; is_op {
+        return true
     }
     #partial switch v in n.derived {
     case ^ast.Basic_Lit:

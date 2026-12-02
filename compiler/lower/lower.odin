@@ -52,6 +52,9 @@ Lowerer :: struct {
     inline_stack:     [dynamic]^ast.Proc_Lit,
     inline_frames:    [dynamic]Inline_Frame,
     inline_call_span: source.Span,
+    // Values and addresses computed before an operator call that uses the nodes again.
+    precomputed:      map[^ast.Node]ir.Value,
+    precomputed_addr: map[^ast.Node]ir.Value,
 }
 
 // Lowers a file without errors. The module lives in allocator.
@@ -66,17 +69,19 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     m.aggregates = make([dynamic]ir.Const_Agg)
 
     l := Lowerer{
-        m             = m,
-        checked       = checked,
-        proc_refs     = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
-        globals       = make(map[^check.Entity]ir.Global, context.temp_allocator),
-        strings       = make(map[string]ir.String_Ref, context.temp_allocator),
-        type_infos    = make(map[^types.Type]ir.Global, context.temp_allocator),
-        slots         = make(map[^check.Entity]ir.Slot, context.temp_allocator),
-        defers        = make([dynamic]Defer_Entry, context.temp_allocator),
-        loops         = make([dynamic]Loop, context.temp_allocator),
-        inline_stack  = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
-        inline_frames = make([dynamic]Inline_Frame, context.temp_allocator),
+        m                = m,
+        checked          = checked,
+        proc_refs        = make(map[^ast.Proc_Lit]ir.Proc_Ref, context.temp_allocator),
+        globals          = make(map[^check.Entity]ir.Global, context.temp_allocator),
+        strings          = make(map[string]ir.String_Ref, context.temp_allocator),
+        type_infos       = make(map[^types.Type]ir.Global, context.temp_allocator),
+        slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+        defers           = make([dynamic]Defer_Entry, context.temp_allocator),
+        loops            = make([dynamic]Loop, context.temp_allocator),
+        inline_stack     = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
+        inline_frames    = make([dynamic]Inline_Frame, context.temp_allocator),
+        precomputed      = make(map[^ast.Node]ir.Value, context.temp_allocator),
+        precomputed_addr = make(map[^ast.Node]ir.Value, context.temp_allocator),
     }
 
     // Create procedure references before globals so global/field defaults can reference procs.
@@ -463,7 +468,7 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         return
     }
     // Single-target compound literal with relative pointers: construct directly into destination.
-    if len(a.lhs) == 1 && len(a.rhs) == 1 && !is_blank(a.lhs[0]) && types.has_relative_ptr(type_of(l, a.lhs[0])) {
+    if len(a.lhs) == 1 && len(a.rhs) == 1 && !is_blank(a.lhs[0]) && !(a.lhs[0] in l.checked.index_writes) && types.has_relative_ptr(type_of(l, a.lhs[0])) {
         if _, is_comp := a.rhs[0].derived.(^ast.Compound_Lit); is_comp {
             if _, has_conv := l.checked.converts[a.rhs[0]]; !has_conv {
                 addr := lower_addr(l, a.lhs[0])
@@ -484,7 +489,7 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         }
     } else {
         for r, i in a.rhs {
-            if !is_blank(a.lhs[i]) && types.underlying(type_of(l, a.lhs[i])).kind == .Relative_Ptr {
+            if !is_blank(a.lhs[i]) && !(a.lhs[i] in l.checked.index_writes) && types.underlying(type_of(l, a.lhs[i])).kind == .Relative_Ptr {
                 values[i] = lower_ptr_for_rel(l, r, type_of(l, a.lhs[i]))
             } else {
                 values[i] = lower_expr(l, r)
@@ -494,11 +499,17 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
     // a, b = b, a: all values and addresses are computed before the first store.
     addrs := make([]ir.Value, len(a.lhs), context.temp_allocator)
     for target, i in a.lhs {
-        if !is_blank(target) {
+        if !is_blank(target) && !(target in l.checked.index_writes) {
             addrs[i] = lower_addr(l, target)
         }
     }
     for target, i in a.lhs {
+        if call, is_write := l.checked.index_writes[target]; is_write {
+            l.precomputed[a.rhs[i]] = values[i]
+            lower_call(l, call, nil)
+            delete_key(&l.precomputed, a.rhs[i])
+            continue
+        }
         if !is_blank(target) {
             t := type_of(l, target)
             if types.underlying(t).kind == .Relative_Ptr {
@@ -513,6 +524,10 @@ lower_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
 // x += y: the address of x is computed once.
 @(private)
 lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
+    if op, ok := l.checked.assign_ops[a]; ok {
+        lower_assign_operator(l, a, op)
+        return
+    }
     target, r := a.lhs[0], a.rhs[0]
     t    := type_of(l, target)
     addr := lower_addr(l, target)
@@ -545,6 +560,40 @@ lower_op_assign :: proc(l: ^Lowerer, a: ^ast.Assign) {
         panic("lower: unknown assignment operator")
     }
     emit(l, {op = .Store, type = t}, addr, result)
+}
+
+// a op= b with a user operator. The left side and an index base are evaluated once.
+@(private)
+lower_assign_operator :: proc(l: ^Lowerer, a: ^ast.Assign, op: check.Assign_Op) {
+    target := a.lhs[0]
+    switch op.kind {
+    case .Compound:
+        lower_call(l, op.call, nil)
+    case .Binary_Fallback:
+        t    := type_of(l, target)
+        addr := lower_addr(l, target)
+        x    := ir.Value(emit(l, {op = .Load, type = t}, addr))
+        if to, has_conv := l.checked.converts[target]; has_conv {
+            x = convert_value(l, x, t, to)
+        }
+        l.precomputed[target] = x
+        result := lower_call(l, op.call, type_of(l, op.call))
+        delete_key(&l.precomputed, target)
+        emit(l, {op = .Store, type = t}, addr, result)
+    case .Index_Update:
+        idx       := target.derived.(^ast.Index)
+        base_t    := type_of(l, idx.expr)
+        base_addr := lower_addr(l, idx.expr)
+        l.precomputed_addr[idx.expr] = base_addr
+        l.precomputed[idx.expr] = emit(l, {op = .Load, type = base_t}, base_addr)
+        l.precomputed[idx.index] = lower_expr(l, idx.index)
+        l.precomputed[op.value] = lower_expr(l, op.value)
+        lower_call(l, op.call, nil)
+        delete_key(&l.precomputed_addr, idx.expr)
+        delete_key(&l.precomputed, idx.expr)
+        delete_key(&l.precomputed, idx.index)
+        delete_key(&l.precomputed, op.value)
+    }
 }
 
 @(private)

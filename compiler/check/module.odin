@@ -367,20 +367,16 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
 
         if e.name != "_" {
             if in_file_scope {
-                if _, exists := fscope.entities[e.name]; exists {
+                if existing, exp_exists := mod.export_scope.entities[e.name]; exp_exists && existing.file == c.file && !(is_overloadable(existing) && is_overloadable(e)) {
                     error(c, e.span, "'%s' is declared more than once in this file", e.name)
-                } else if existing, exp_exists := mod.export_scope.entities[e.name]; exp_exists && existing.file == c.file {
+                } else if !add_overload(c, &fscope.entities, e) {
                     error(c, e.span, "'%s' is declared more than once in this file", e.name)
-                } else {
-                    fscope.entities[e.name] = e
                 }
             } else {
-                if _, exists := mod.export_scope.entities[e.name]; exists {
-                    error(c, e.span, "'%s' is declared more than once in this scope", e.name)
-                } else if _, priv_exists := fscope.entities[e.name]; priv_exists {
+                if existing, priv_exists := fscope.entities[e.name]; priv_exists && !(is_overloadable(existing) && is_overloadable(e)) {
                     error(c, e.span, "'%s' is declared more than once in this file", e.name)
-                } else {
-                    mod.export_scope.entities[e.name] = e
+                } else if !add_overload(c, &mod.export_scope.entities, e) {
+                    error(c, e.span, "'%s' is declared more than once in this scope", e.name)
                 }
             }
         }
@@ -771,7 +767,7 @@ check_module_arg_value :: proc(c: ^Checker, node: ^ast.Node, param: Module_Param
             return nil, false
         }
         return op.value, true
-    case .Value, .Var, .No_Value, .Builtin, .Poly_Struct, .Poly_Proc:
+    case .Value, .Var, .No_Value, .Builtin, .Poly_Struct, .Poly_Proc, .Overloaded:
     }
     error(c, node.span, "a module parameter argument must be a constant")
     return nil, false

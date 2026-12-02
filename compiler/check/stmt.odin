@@ -196,6 +196,28 @@ check_assign :: proc(c: ^Checker, a: ^ast.Assign) {
             }
             continue
         }
+        if idx, is_index := l.derived.(^ast.Index); is_index {
+            handled := check_index_write(c, idx, r)
+            if handled || c.yielded {
+                delete_key(&c.arg_cache, idx.expr)
+                delete_key(&c.arg_cache, idx.index)
+                continue
+            }
+            // 'operator *[]' gives the address when there is no 'operator []='.
+            saved_index_addr := c.index_addr
+            c.index_addr = idx
+            x := check_expr(c, l, nil)
+            c.index_addr = saved_index_addr
+            delete_key(&c.arg_cache, idx.expr)
+            delete_key(&c.arg_cache, idx.index)
+            if !check_assignable(c, x, l) {
+                check_expr(c, r, nil)
+                continue
+            }
+            y := check_expr(c, r, x.type)
+            convert(c, &y, x.type, r)
+            continue
+        }
         x := check_expr(c, l, nil)
         if !check_assignable(c, x, l) {
             check_expr(c, r, nil)
@@ -214,7 +236,15 @@ check_op_assign :: proc(c: ^Checker, a: ^ast.Assign) {
         return
     }
     l, r := a.lhs[0], a.rhs[0]
+    saved_index_addr := c.index_addr
+    if idx, is_index := l.derived.(^ast.Index); is_index {
+        c.index_addr = idx
+    }
     x := check_expr(c, l, nil)
+    c.index_addr = saved_index_addr
+    if check_op_assign_operator(c, a, l, r, x) {
+        return
+    }
     if !check_assignable(c, x, l) {
         check_expr(c, r, nil)
         return
