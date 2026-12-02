@@ -158,7 +158,7 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     }
     out_dir := os.dir(opts.output_path)
     if out_dir != "" && out_dir != "." {
-        if mk_err := os.make_directory_all(out_dir); mk_err != nil {
+        if mk_err := ensure_dir(out_dir); mk_err != nil {
             if opts.timings != nil {
                 opts.timings.emit += time.tick_since(t0)
             }
@@ -282,7 +282,7 @@ ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, relea
         cache_dir = jdir
     }
 
-    if mk_err := os.make_directory_all(cache_dir); mk_err != nil {
+    if mk_err := ensure_dir(cache_dir); mk_err != nil {
         return "", fmt.aprintf("cannot create runtime cache directory '%s': %v", cache_dir, mk_err, allocator = allocator)
     }
 
@@ -339,6 +339,18 @@ ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, relea
     }
 
     return strings.clone(obj, allocator), ""
+}
+
+@(private = "file")
+ensure_dir :: proc(dir: string) -> os.Error {
+    if os.is_directory(dir) {
+        return nil
+    }
+    err := os.make_directory_all(dir)
+    if err == .Exist && os.is_directory(dir) {
+        return nil
+    }
+    return err
 }
 
 @(private = "file")

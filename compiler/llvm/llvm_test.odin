@@ -44,7 +44,7 @@ make_test_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> s
         testing.fail_now(t, "out of memory", loc)
     }
     os.remove_all(dir)
-    if mk_err := os.make_directory_all(dir); mk_err != nil {
+    if mk_err := os.make_directory_all(dir); mk_err != nil && !(mk_err == .Exist && os.is_directory(dir)) {
         testing.fail_now(t, "cannot create test directory", loc)
     }
     return dir

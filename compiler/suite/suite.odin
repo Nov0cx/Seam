@@ -86,7 +86,8 @@ run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator)
         if have_clang && len(run_files) > 0 {
             if tmp, err := os.temp_directory(context.temp_allocator); err == nil {
                 if dir, jerr := os.join_path({tmp, fmt.tprintf("seam-suite-%d-%d", os.get_pid(), time.now()._nsec)}, context.temp_allocator); jerr == nil {
-                    if os.make_directory_all(dir) == nil {
+                    mk_err := os.make_directory_all(dir)
+                    if mk_err == nil || (mk_err == .Exist && os.is_directory(dir)) {
                         tmp_dir = dir
                     }
                 }
