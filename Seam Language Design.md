@@ -557,7 +557,7 @@ Context :: struct {
 | Threads | A new thread starts from a copy of the parent's context with its own temp storage |
 | C | `#c_call` procs have no context; callbacks from C restore one with `push_context` |
 | Exported instances | Entry points made by `#export_instance` create a default context on entry, so C callers need nothing extra |
-| Compile time | `#run` code gets a compile-time context whose allocators belong to the interpreter |
+| Compile time | `#run` code gets a compile-time context: a copy of the default context, whose allocators belong to the interpreter |
 | Writes | `context.x = v` writes through the pointer, so the caller and later callees see it. Code that changes a field for a scope restores it with `defer` |
 | `push_context` operand | An addressable operand becomes the context itself: no copy, and writes in the block change the operand. Any other value is copied into a temporary first |
 | `#add_context` defaults | The default must be a constant. Without a default the field is zero. Field names are unique, also against the built-in fields |
@@ -685,6 +685,22 @@ Light :: struct {
 save    :: (b: *String_Builder, value: $T) { #insert #run generate_save(T); }
 inspect :: (value: *$T)                    { #insert #run generate_inspector(T); }
 ```
+
+**`#run` rules**
+
+| Rule | Detail |
+| --- | --- |
+| Forms | `#run expr` and `#run -> T { ... }` give a value. `#run { ... }` and `#run f();` at file scope or in a procedure body run only for their effects |
+| Scope | `#run` code sees the declarations around it, but not the locals of the enclosing procedure (no closures) |
+| Interpreter | Each `#run` runs in a new interpreter. Globals start at their initializers. No state is kept from one `#run` to the next |
+| Order | The compiler runs a `#run` when every procedure it can reach is checked. There is no order between two `#run`s that do not depend on each other |
+| Constant results | Integers, floats, `bool`, enums and `string` become constants. They can be used where a constant is necessary, for example an array size |
+| Data results | Any other result becomes read-only global data. A constant with such a result is a value, not a constant expression |
+| Pointers in results | The compiler copies the memory a result points to, by type: `*T` copies one `T`, a slice or `string` copies `count` elements. Memory reached twice is copied once, so sharing and cycles stay. A pointer to a global points to the program global. A procedure value points to the procedure |
+| Result errors | A pointer into the `#run` stack, a pointer to memory the interpreter does not own, `*void`, `Any` and `[..] T` in a result are errors at the `#run` |
+| Limits | A step limit and a memory limit stop a `#run`. The error is at the `#run` |
+| Globals | A global variable whose initializer is not constant runs that initializer as an implicit `#run`. The program starts with the result as the initial value |
+| Output | `print` in `#run` writes to the output of the compiler |
 
 **Code as syntax trees.** `Code` values can be read, built and changed, not just pasted as strings.
 
@@ -826,7 +842,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 - `#system_library "X"`: Linux links `-l` with `X` without a `lib` prefix; Windows links `X.lib`. `libc` and `libm` are the C runtime on Windows, which is always linked.
 - `#c_layout` does not change the layout (plain structs already use the C layout). It allows `#bits N` fields. On a union it has no effect and gives a warning (a union already has the C layout). The check against a header comes with `c_bindings`.
 - `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offset_of`. The directive comes after the type and before a default value: `mask: u32 #bits 8 = 0xFF;`.
-- The interpreter calls `#foreign` procs through `libffi` (phase 2). Before that, a call to a `#foreign` proc in the interpreter is a runtime error.
+- The interpreter calls `#foreign` procs through `libffi`. It loads the symbol from a dynamic library: first the declared library (`path.dll` on Windows, `path.so` on Linux), then the system library (`X.dll`, `libX.so`), then the C runtime. A library that has only a static file is an error at the call. A Seam procedure value given to C in `#run` is an error.
 - C calls and `#c_call` procs follow the C calling convention and the struct passing rules of the target (Windows x64 or System V).
 
 **Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `size_of` / `offset_of` asserts:
@@ -1013,7 +1029,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#foreign` and `#export` | `#foreign` implies `#c_call`; `#export` without `#c_call` is an error; at most one result, no polymorphic parameters |
 | `#c_variadic` arguments | C default promotions; untyped integers become `s32` when they fit; `bool`, strings, slices, structs and `Any` are errors |
 | `#bits N` layout | Same as the C compiler of the target (MSVC on Windows, System V on Linux); only in `#c_layout` structs, only on integer fields |
-| Interpreter `#foreign` calls before phase 2 | Runtime error at the call; C interop run tests are LLVM only until `libffi` |
+| Interpreter `#foreign` calls | `libffi`; symbols from dynamic libraries only (declared library, system library, C runtime); a Seam procedure value given to C in `#run` is an error |
+| `#run` state | A new interpreter for each `#run`; globals start at their initializers; no order between independent `#run`s |
+| `#run` results | Scalars and strings become constants; other values become read-only global data; pointed-to memory is copied by type and relocated; stack pointers, foreign memory, `*void`, `Any` and `[..] T` are errors |
+| Global initializers | A global whose initializer is not constant runs it as an implicit `#run` |
+| `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `temp_c_string` | Comes with the Allocators step, because it needs temp storage |
 
 **Open**

@@ -160,7 +160,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 - [x] Bounds checks for array, slice and string index are not emitted. Decide the rule (always, debug only, `#no_bounds_check`) before stage B code depends on it.
 - [x] Shift by a count at or above the bit width has no defined result in the IR. Decide: mask the count, or a runtime error in debug builds.
 - [x] Integer division by zero and signed overflow of `min / -1`: define the result for both the interpreter and LLVM, so the two agree.
-- [ ] `print` is a built-in and an IR instruction. It moves to a module procedure when `..Any` exists (phase 1).
+- [ ] `print` is a built-in and an IR instruction. It moves to a module procedure with the `Core` module (Standard modules, after phase 3).
 
 ### Compiler memory
 
@@ -250,32 +250,30 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#export "name"`
   - [x] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
   - [x] `#c_layout`, `#bits N` with the target C bitfield layout
-- [ ] Standard modules (zlib)
-  - [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
-  - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
-  - [ ] `print` built-in and the IR `Print` instruction are removed
-  - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
 - [ ] Debug info: locals, parameters and types in LLVM debug metadata
 
 ### Phase 1 open issues
 
-- [ ] `Context` has only `thread_index`. The Allocators step adds `allocator` and `temporary_storage`; the `Core` step adds `logger` and `assertion_failed` (design document, "The context").
+- [ ] `Context` has only `thread_index`. The Allocators step adds `allocator` and `temporary_storage`; the `Core` step (Standard modules, after phase 3) adds `logger` and `assertion_failed` (design document, "The context").
 - [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.allocator`. `[..] T` has no `allocator` field yet (the sketches set `w.entities.allocator`). Fix in the Allocators step.
 - [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
 - [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
 - [x] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decision: keep the error; `#add_context` must come from top-level code or top-level imports discovered before `Context` is laid out.
 - [x] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
-- [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
 
 ### Phase 2: Compile-time
 
 - [ ] `#run expr` and `#run -> T { }` in the interpreter
-  - [ ] run now build to exe and runs the exe not using the interpreter.
+  - [ ] `seam run` builds an executable with LLVM and runs it; the interpreter runs only `#run` code and the test suite
+  - [ ] Seam IR: data globals (bytes and relocations) in the verifier, printer, interpreter and LLVM backend
+  - [ ] Interpreter machine: run a procedure, read its result, query memory regions; limits: step count and memory, with an error at the `#run` location
+  - [ ] Procedure body state in the checker; lazy lowering of only the reachable procedures and globals (`lower_run`)
+  - [ ] Checker: `#run expr`, `#run -> T { }`, `#run { }`, file-scope `#run f();`; wait for callee bodies; cycles are errors
   - [ ] Results become constants or global data; pointers inside results are written as relocated data
-  - [ ] `#foreign` calls from the interpreter via `libffi`
-  - [ ] Interpreter limits: step count and memory, with an error at the `#run` location
-  - [ ] `#run` code gets a compile-time context whose allocators belong to the interpreter
   - [ ] Global variables with initializers that are not constant run through `#run` (`@Incomplete` in `check/check.odin`)
+  - [ ] `libffi` in `vendor/libffi/` (Windows x64, Linux x64) and an Odin binding
+  - [ ] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
+  - [ ] `#run` code gets a compile-time context whose allocators belong to the interpreter
 - [ ] `#compile_time` procedures; `#assert`
 - [ ] Reflection: full `Type_Info`, `type_info(T)`
 - [ ] Typed notes `@name(args)` with constant arguments, readable through `type_info`
@@ -304,6 +302,17 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
 - [ ] Virtual arena moves behind `Os_Memory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
+
+### Standard modules (zlib, after phase 3)
+
+- [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
+- [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
+- [ ] `print` built-in and the IR `Print` instruction are removed
+- [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
+
+Open issues:
+
+- [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
 
 ### Phase 4: Metaprogramming
 
