@@ -91,9 +91,14 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     }
     used := make(map[string]int, context.temp_allocator)
     for info in checked.procs {
-        name := names[info.lit] or_else "lit"
-        if info.module != nil && !info.module.is_root {
-            name = fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
+        name: string
+        if info.instance_name != "" {
+            name = info.instance_name
+        } else {
+            name = names[info.lit] or_else "lit"
+            if info.module != nil && !info.module.is_root {
+                name = fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
+            }
         }
         if n, exists := used[name]; exists {
             used[name] = n + 1
@@ -101,7 +106,8 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         } else {
             used[name] = 0
         }
-        _, ref := ir.make_proc(m, name, info.type)
+        p, ref := ir.make_proc(m, name, info.type)
+        p.debug_name = info.display_name
         l.proc_refs[info.lit] = ref
     }
 

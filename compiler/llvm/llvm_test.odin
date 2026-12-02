@@ -993,3 +993,46 @@ assert_trap_interp_and_llvm :: proc(t: ^testing.T) {
         testing.expect(t, strings.contains(string(stderr), "assertion failed: bad x"))
     }
 }
+
+// Polymorphic structs and procedures emit stable LLVM symbol names and human-readable debug info.
+@(test)
+generics_llvm_symbols_and_debug_info :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    src := `Typed_Buffer :: struct ($T: Type) {
+    data:  *T;
+    count: s64;
+}
+
+id :: (x: $T) -> T {
+    return x;
+}
+
+buf_count :: (b: *Typed_Buffer($T)) -> s64 {
+    return b.count;
+}
+
+main :: () {
+    v: s32 = 12;
+    b := Typed_Buffer(s32).{ data = *v, count = 3 };
+    print("% %\n", id(cast(s64) 7), buf_count(*b));
+}
+`
+    m   := compile_to_ir(t, src, "generics_dbg.sm")
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{
+        emit_entry_point = true,
+        emit_debug       = true,
+    })
+    testing.expect(t, ok)
+
+    testing.expect(t, strings.contains(ll, "%struct.Typed_Buffer$s32 = type <{"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0)"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.buf_count$s32(ptr %r0)"))
+    testing.expect(t, strings.contains(ll, `!DISubprogram(name: "id(s64)", linkageName: "seam.id$s64"`))
+    testing.expect(t, strings.contains(ll, `!DISubprogram(name: "buf_count(s32)", linkageName: "seam.buf_count$s32"`))
+
+    expect_same_as_interp(t, "generics_dbg", src, "7 3\n")
+}

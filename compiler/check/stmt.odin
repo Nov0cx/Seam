@@ -713,7 +713,10 @@ terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
 // True when a direct call targets a procedure marked #cold.
 @(private)
 is_cold_call :: proc(c: ^Checker, call: ^ast.Call) -> bool {
-    lit := resolve_const_proc_lit(c, call.expr)
+    lit := c.out.poly_calls[call]
+    if lit == nil {
+        lit = resolve_const_proc_lit(c, call.expr)
+    }
     if lit == nil {
         return false
     }

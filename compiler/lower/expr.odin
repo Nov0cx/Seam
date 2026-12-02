@@ -1256,25 +1256,34 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         }
     }
 
-    target_lit  := direct_proc_lit(l, callee_node)
+    poly_lit    := l.checked.poly_calls[v]
+    target_lit  := poly_lit != nil ? poly_lit : direct_proc_lit(l, callee_node)
     target_info := target_lit != nil ? l.checked.lits[target_lit] : nil
     fields      := target_lit != nil ? target_lit.type.params : nil
     do_inline   := target_info != nil && (force_inline || target_info.force_inline) && can_inline(l, target_lit)
 
     callee: ir.Value
-    if !do_inline {
-        callee = lower_expr(l, v.expr)
-        // Materialize constant null callees through a typed slot so Call always has a typed callee.
-        _, is_ci := callee.(ir.Const_Int)
-        _, is_z  := callee.(ir.Zero)
-        if is_ci || is_z {
-            ct := final_type(l, v.expr)
-            s  := temp_slot(l, ct)
-            emit(l, {op = .Store, type = ct}, s, callee)
-            callee = emit(l, {op = .Load, type = ct}, s)
+    pt: ^types.Type
+    if poly_lit != nil {
+        if !do_inline {
+            callee = l.proc_refs[poly_lit]
         }
+        pt = target_info.type
+    } else {
+        if !do_inline {
+            callee = lower_expr(l, v.expr)
+            // Materialize constant null callees through a typed slot so Call always has a typed callee.
+            _, is_ci := callee.(ir.Const_Int)
+            _, is_z  := callee.(ir.Zero)
+            if is_ci || is_z {
+                ct := final_type(l, v.expr)
+                s  := temp_slot(l, ct)
+                emit(l, {op = .Store, type = ct}, s, callee)
+                callee = emit(l, {op = .Load, type = ct}, s)
+            }
+        }
+        pt = types.underlying(final_type(l, v.expr))
     }
-    pt   := types.underlying(final_type(l, v.expr))
     args := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
     args[0] = callee
     plan := l.checked.call_plans[v]
@@ -1501,7 +1510,7 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
     case .Distinct:
         ti_type = tbl.t_type_info_distinct
         tag = 12
-    case .Invalid, .Tuple, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
+    case .Invalid, .Tuple, .Type_Meta, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
         ti_type = tbl.t_type_info
         tag = 0
     }

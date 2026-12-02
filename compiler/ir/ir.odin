@@ -162,14 +162,15 @@ Slot_Info :: struct {
 }
 
 Proc :: struct {
-    name:      string,
-    type:      ^types.Type, // a Proc type
-    slots:     [dynamic]Slot_Info,
-    blocks:    [dynamic]Block,
-    reg_types: [dynamic]^types.Type, // indexed by Reg
-    file:      ^source.Source_File,  // nil falls back to Module.file
-    span:      source.Span,
-    cold:      bool,
+    name:       string,
+    debug_name: string,      // optional human-readable name for debug info (e.g. polymorphic instances)
+    type:       ^types.Type, // a Proc type
+    slots:      [dynamic]Slot_Info,
+    blocks:     [dynamic]Block,
+    reg_types:  [dynamic]^types.Type, // indexed by Reg
+    file:       ^source.Source_File,  // nil falls back to Module.file
+    span:       source.Span,
+    cold:       bool,
 }
 
 Global_Info :: struct {

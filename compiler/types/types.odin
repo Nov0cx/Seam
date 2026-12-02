@@ -23,7 +23,8 @@ Kind :: enum u8 {
     Enum,
     Distinct,
     Proc,
-    Tuple, // the results of a call with more than one result
+    Tuple,     // the results of a call with more than one result
+    Type_Meta, // compile-time Type meta-type (for $T: Type parameters)
     Untyped_Int,
     Untyped_Float,
     Untyped_Bool,
@@ -54,6 +55,7 @@ Type :: struct {
     is_any:      bool,          // built-in Any struct
     no_copy:     bool,          // Struct, Union (#no_copy)
     name:        string,        // primitives, structs, unions and enums
+    symbol_name: string,        // stable mangled name for IR and LLVM (polymorphic instances)
     elem:        ^Type,         // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
     offset_type: ^Type,         // Relative_Ptr: signed integer offset type (default s32)
     len:         int,           // Array
@@ -141,6 +143,9 @@ t_f64 := &_t_f64
 _t_string := Type{kind = .String, name = "string", size = 16, align = 8, complete = true}
 t_string := &_t_string
 @(private)
+_t_type := Type{kind = .Type_Meta, name = "Type", complete = true}
+t_type := &_t_type
+@(private)
 _t_untyped_int := Type{kind = .Untyped_Int, name = "untyped int", complete = true}
 t_untyped_int := &_t_untyped_int
 @(private)
@@ -178,6 +183,7 @@ primitives := [?]Named{
     {"f64", t_f64},
     {"float", t_f32},
     {"string", t_string},
+    {"Type", t_type},
 }
 
 init :: proc(t: ^Table, allocator := context.allocator) {
@@ -543,7 +549,7 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
     if from == to || from.kind == .Invalid || to.kind == .Invalid {
         return true
     }
-    if to.is_any && from.kind != .Void && from.kind != .Tuple && !is_untyped(from) {
+    if to.is_any && from.kind != .Void && from.kind != .Tuple && from.kind != .Type_Meta && !is_untyped(from) {
         return true
     }
     if from.kind == .Distinct || to.kind == .Distinct {

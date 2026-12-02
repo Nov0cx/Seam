@@ -47,6 +47,8 @@ Entity_Kind :: enum u8 {
     Var,
     Type,
     Proc, // a constant procedure: name :: (...) { ... }
+    Poly_Struct,
+    Poly_Proc,
     Builtin,
     Module,
     Field_Alias, // field brought into scope by a 'using' parameter
@@ -91,9 +93,11 @@ Entity :: struct {
     decl:             ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
     index:            int,       // the position of the name in decl.names
     type:             ^types.Type,
-    value:            Value,         // Const
-    proc_lit:         ^ast.Proc_Lit, // Proc
-    mod:              ^Module,       // Module
+    value:            Value,                 // Const
+    proc_lit:         ^ast.Proc_Lit,         // Proc
+    poly_struct:      ^Poly_Struct_Template, // Poly_Struct
+    poly_proc:        ^Poly_Proc_Template,   // Poly_Proc
+    mod:              ^Module,               // Module
     builtin:          Builtin,
     owner:            ^ast.Proc_Lit, // the procedure of a local variable; nil for globals
     using_base:       ^Entity,       // Field_Alias: the 'using' parameter entity
@@ -115,16 +119,20 @@ Mode :: enum u8 {
     Var, // addressable
     Const,
     Type,
+    Poly_Struct,
+    Poly_Proc,
     Builtin,
     Module,
 }
 
 Operand :: struct {
-    mode:    Mode,
-    type:    ^types.Type,
-    value:   Value,
-    mod:     ^Module,
-    builtin: Builtin,
+    mode:        Mode,
+    type:        ^types.Type,
+    value:       Value,
+    mod:         ^Module,
+    builtin:     Builtin,
+    poly_struct: ^Poly_Struct_Template,
+    poly_proc:   ^Poly_Proc_Template,
 }
 
 Proc_Info :: struct {
@@ -138,6 +146,11 @@ Proc_Info :: struct {
     no_bounds_check: bool,
     force_inline:    bool,
     cold:            bool,
+    instance_name:   string, // stable IR/LLVM name for polymorphic instances
+    display_name:    string, // human-readable debug name for polymorphic instances
+    poly_depth:      int,    // instantiation nesting depth
+    inst_file:       ^source.Source_File,
+    inst_span:       source.Span,
 }
 
 For_Kind :: enum u8 {
@@ -192,7 +205,8 @@ Checked_File :: struct {
     compound_paths:   map[^ast.Field_Value][]Field_Step,
     field_defaults:   map[Field_Default_Key]^ast.Node,
     call_plans:       map[^ast.Call]Call_Plan,
-    procs:            [dynamic]^Proc_Info, // in the order of their bodies
+    poly_calls:       map[^ast.Call]^ast.Proc_Lit, // polymorphic call -> instantiated Proc_Lit
+    procs:            [dynamic]^Proc_Info,         // in the order of their bodies
     lits:             map[^ast.Proc_Lit]^Proc_Info,
     fors:             map[^ast.For]For_Info,
     static_ifs:       map[^ast.Node]bool,
@@ -215,39 +229,42 @@ Check_Context :: struct {
 
 @(private)
 Checker :: struct {
-    using ctx:        Check_Context,
-    diags:            ^diag.Diagnostics,
-    out:              ^Checked_File,
-    universe:         ^Scope,
-    opts:             Options,
-    timings:          ^Timings,
-    search_paths:     []string,
-    source_allocator: mem.Allocator,
-    parse_allocator:  mem.Allocator,
-    source_files:     map[string]^source.Source_File,
-    module_schemas:   map[string]Module_Schema,
-    module_cache:     map[string]^Module,
-    distinct_imports: map[^ast.Directive]^Module,
-    all_top_decls:    [dynamic]^Entity,
-    import_depth:     int,
-    root_mod:         ^Module,
-    root_file_scope:  ^Scope,
+    using ctx:           Check_Context,
+    diags:               ^diag.Diagnostics,
+    out:                 ^Checked_File,
+    universe:            ^Scope,
+    opts:                Options,
+    timings:             ^Timings,
+    search_paths:        []string,
+    source_allocator:    mem.Allocator,
+    parse_allocator:     mem.Allocator,
+    source_files:        map[string]^source.Source_File,
+    module_schemas:      map[string]Module_Schema,
+    module_cache:        map[string]^Module,
+    distinct_imports:    map[^ast.Directive]^Module,
+    all_top_decls:       [dynamic]^Entity,
+    import_depth:        int,
+    root_mod:            ^Module,
+    root_file_scope:     ^Scope,
     // Out-of-order wait/resume scheduler state.
-    tasks:            [dynamic]^Task,
-    ready_decls:      [dynamic]^Task,
-    ready_procs:      [dynamic]^Task,
-    entity_tasks:     map[^Entity]^Task,
-    entity_waiters:   map[^Entity][dynamic]^Task,
-    type_waiters:     map[^types.Type][dynamic]^Task,
-    name_waiters:     [dynamic]^Task,
-    open_producers:   int,
-    yielded:          bool,
-    wait:             Wait_Info,
-    final_pass:       bool,
-    stall_exhausted:  bool,
-    active_task:      ^Task,
-    active_entity:    ^Entity,
-    active_types:     [dynamic]^types.Type,
+    tasks:               [dynamic]^Task,
+    ready_decls:         [dynamic]^Task,
+    ready_procs:         [dynamic]^Task,
+    entity_tasks:        map[^Entity]^Task,
+    entity_waiters:      map[^Entity][dynamic]^Task,
+    type_waiters:        map[^types.Type][dynamic]^Task,
+    name_waiters:        [dynamic]^Task,
+    open_producers:      int,
+    yielded:             bool,
+    wait:                Wait_Info,
+    final_pass:          bool,
+    stall_exhausted:     bool,
+    active_task:         ^Task,
+    active_entity:       ^Entity,
+    active_types:        [dynamic]^types.Type,
+    poly_struct_origins: map[^types.Type]Poly_Struct_Origin,
+    in_poly_sig:         bool,
+    poly_struct_depth:   int,
 }
 
 // Checks a program starting from its entry file, following #load and #import directives.
@@ -274,6 +291,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out.compound_paths = make(map[^ast.Field_Value][]Field_Step)
     out.field_defaults = make(map[Field_Default_Key]^ast.Node)
     out.call_plans = make(map[^ast.Call]Call_Plan)
+    out.poly_calls = make(map[^ast.Call]^ast.Proc_Lit)
     out.lits = make(map[^ast.Proc_Lit]^Proc_Info)
     out.fors = make(map[^ast.For]For_Info)
     out.static_ifs = make(map[^ast.Node]bool)
@@ -284,27 +302,28 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     parse_alloc := opts.parse_allocator.procedure != nil ? opts.parse_allocator : allocator
 
     c := Checker{
-        ctx              = {file = file},
-        diags            = diags,
-        out              = out,
-        opts             = opts,
-        timings          = opts.timings,
-        search_paths     = build_search_paths(file.path, opts),
-        source_allocator = src_alloc,
-        parse_allocator  = parse_alloc,
-        source_files     = make(map[string]^source.Source_File),
-        module_schemas   = make(map[string]Module_Schema),
-        module_cache     = make(map[string]^Module),
-        distinct_imports = make(map[^ast.Directive]^Module),
-        all_top_decls    = make([dynamic]^Entity),
-        tasks            = make([dynamic]^Task),
-        ready_decls      = make([dynamic]^Task),
-        ready_procs      = make([dynamic]^Task),
-        entity_tasks     = make(map[^Entity]^Task),
-        entity_waiters   = make(map[^Entity][dynamic]^Task),
-        type_waiters     = make(map[^types.Type][dynamic]^Task),
-        name_waiters     = make([dynamic]^Task),
-        active_types     = make([dynamic]^types.Type),
+        ctx                 = {file = file},
+        diags               = diags,
+        out                 = out,
+        opts                = opts,
+        timings             = opts.timings,
+        search_paths        = build_search_paths(file.path, opts),
+        source_allocator    = src_alloc,
+        parse_allocator     = parse_alloc,
+        source_files        = make(map[string]^source.Source_File),
+        module_schemas      = make(map[string]Module_Schema),
+        module_cache        = make(map[string]^Module),
+        distinct_imports    = make(map[^ast.Directive]^Module),
+        all_top_decls       = make([dynamic]^Entity),
+        tasks               = make([dynamic]^Task),
+        ready_decls         = make([dynamic]^Task),
+        ready_procs         = make([dynamic]^Task),
+        entity_tasks        = make(map[^Entity]^Task),
+        entity_waiters      = make(map[^Entity][dynamic]^Task),
+        type_waiters        = make(map[^types.Type][dynamic]^Task),
+        name_waiters        = make([dynamic]^Task),
+        active_types        = make([dynamic]^types.Type),
+        poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
     }
     c.universe = make_universe(&out.table)
 
@@ -605,10 +624,26 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         if c.yielded {
             return
         }
+        if reject_meta_type(c, declared, d.type.span) {
+            declared = types.t_invalid
+        }
     }
 
     // A procedure: the type comes from the signature, the body is checked later.
     if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
+        if is_poly_proc_type(lit.type) {
+            if declared != nil {
+                error(c, d.type.span, "a polymorphic procedure cannot have an explicit type")
+            }
+            tmpl := make_poly_proc_template(c, lit, e.name)
+            if c.yielded {
+                return
+            }
+            e.kind = .Poly_Proc
+            e.poly_proc = tmpl
+            e.type = types.t_void
+            return
+        }
         info := check_proc_lit(c, lit)
         if c.yielded {
             return
@@ -625,6 +660,21 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     // A struct or enum declaration gets the name.
     #partial switch v in value.derived {
     case ^ast.Struct_Type:
+        if len(v.poly_params) > 0 {
+            if declared != nil {
+                error(c, d.type.span, "a polymorphic %s cannot have an explicit type", v.is_union ? "union" : "struct")
+            }
+            tmpl := make_poly_struct_template(c, v, e.name)
+            if c.yielded {
+                return
+            }
+            if tmpl != nil {
+                e.kind = .Poly_Struct
+                e.poly_struct = tmpl
+                e.type = types.t_void
+            }
+            return
+        }
         t := check_struct_type(c, v, e)
         if c.yielded {
             return
@@ -662,6 +712,22 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     case .Type:
         e.kind = .Type
         e.type = op.type
+        return
+    case .Poly_Struct:
+        if declared != nil {
+            error(c, d.type.span, "a polymorphic %s cannot have an explicit type", op.poly_struct.node.is_union ? "union" : "struct")
+        }
+        e.kind = .Poly_Struct
+        e.poly_struct = op.poly_struct
+        e.type = types.t_void
+        return
+    case .Poly_Proc:
+        if declared != nil {
+            error(c, d.type.span, "a polymorphic procedure cannot have an explicit type")
+        }
+        e.kind = .Poly_Proc
+        e.poly_proc = op.poly_proc
+        e.type = types.t_void
         return
     case .Module:
         if declared != nil {
@@ -703,6 +769,9 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         declared = check_type(c, d.type)
         if c.yielded {
             return
+        }
+        if reject_meta_type(c, declared, d.type.span) {
+            declared = types.t_invalid
         }
     }
 
@@ -878,6 +947,10 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> ^Proc_Info {
 
 @(private)
 check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^types.Type {
+    if !is_def && !c.in_poly_sig && is_poly_proc_type(pt) {
+        error(c, pt.span, "a procedure type cannot be polymorphic")
+        return types.t_invalid
+    }
     for d in pt.directives {
         if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold") {
             continue
@@ -954,7 +1027,11 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false) -> ^ty
 
 @(private)
 check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.Type {
-    if f.is_poly || (f.is_using && !allow_using) {
+    if f.is_poly {
+        error(c, f.span, "polymorphic parameter '$%s' is only allowed in a polymorphic procedure or struct", f.name != nil ? f.name.name : "")
+        return types.t_invalid
+    }
+    if f.is_using && !allow_using {
         not_supported(c, f, "this kind of parameter")
         return types.t_invalid
     }
@@ -973,6 +1050,9 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
     }
     t := check_type(c, f.type)
     if c.yielded {
+        return types.t_invalid
+    }
+    if reject_meta_type(c, t, f.type.span) {
         return types.t_invalid
     }
     if f.default_value != nil {
@@ -1024,13 +1104,17 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
             add_using_param_fields(c, param, base_deref, target, nil)
         }
     }
-    body := info.lit.body
+    err_before := c.diags.error_count
+    body       := info.lit.body
     check_stmt_list(c, body.stmts)
     if c.yielded {
         return
     }
     if len(info.type.results) > 0 && !terminates_list(c, body.stmts) {
         error(c, {body.span.hi - 1, body.span.hi}, "the procedure does not return a value on every path")
+    }
+    if c.diags.error_count > err_before && info.inst_file != nil {
+        diag.add(c.diags, .Note, info.inst_file, info.inst_span, "in instantiation of '%s'", info.display_name)
     }
     append(&c.out.procs, info)
 }

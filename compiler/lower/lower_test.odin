@@ -794,3 +794,82 @@ test_hints :: (ok: bool, err: bool, x: s64) -> s64 {
         }
     }
 }
+
+// Polymorphic instance caching and stable IR names (independent of call order or named arg order).
+@(test)
+generics_instance_cache_and_stable_names :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `Pair :: struct ($A: Type, $B: Type) {
+    a: A;
+    b: B;
+}
+
+id :: (x: $T) -> T {
+    return x;
+}
+
+make_pair :: (a: $A, b: $B) -> Pair(A, B) {
+    return Pair(A, B).{ a = a, b = b };
+}
+
+first :: (xs: [] $T) -> T {
+    return xs[0];
+}
+
+zero_of :: ($T: Type) -> T {
+    v: T;
+    return v;
+}
+
+main :: () {
+    _ = id(1);
+    _ = id(cast(int) 2);
+    _ = id(cast(s64) 3);
+    _ = id(cast(s32) 4);
+    p1 := make_pair(10, 2.5);
+    p2 := make_pair(b = 3.5, a = 20);
+    _ = p1;
+    _ = p2;
+    arr: [2] s32 = .[1, 2];
+    _ = first(arr[0..<2]);
+    _ = zero_of(s32);
+    _ = zero_of(s32);
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+
+    // Exactly 1 instance per distinct type argument tuple, with stable IR and debug names.
+    expected_names := [?]struct {
+        ir_name:  string,
+        dbg_name: string,
+        n_params: int,
+    }{
+        {"main", "", 0},
+        {"id$s64", "id(s64)", 1},
+        {"id$s32", "id(s32)", 1},
+        {"make_pair$s64$f32", "make_pair(s64, f32)", 2},
+        {"first$s32", "first(s32)", 1},
+        {"zero_of$s32", "zero_of(s32)", 0},
+    }
+    testing.expect_value(t, len(m.procs), len(expected_names))
+    if len(m.procs) == len(expected_names) {
+        for exp, i in expected_names {
+            testing.expect_value(t, m.procs[i].name, exp.ir_name)
+            testing.expect_value(t, m.procs[i].debug_name, exp.dbg_name)
+            testing.expect_value(t, len(m.procs[i].type.params), exp.n_params)
+        }
+    }
+}

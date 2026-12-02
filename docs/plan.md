@@ -212,10 +212,10 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#force_inline` (procedure and call site)
   - [x] Branch and cold hints: parser (`#likely` / `#unlikely` on `if` conditions and `case` labels, `#cold` on procedures), checker (`#force_inline` + `#cold` error, cold call propagation to calling branches), Seam IR (`br_if` weight and procedure `cold` flag, automatic cold weights on bounds-check, div-by-zero, shift and assert traps), LLVM (`!prof` `branch_weights` `2000`/`1` and `cold` attribute), ignored by the interpreter
   - [x] Bounds checks (rule from stage A open issues)
-- [ ] Generics
-  - [ ] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`
-  - [ ] Polymorphic structs `Typed_Buffer($T)`
-  - [ ] Instance cache and stable instance names for the IR and debug info
+- [x] Generics
+  - [x] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`
+  - [x] Polymorphic structs `Typed_Buffer($T)`
+  - [x] Instance cache and stable instance names for the IR and debug info
 - [ ] Overloading
   - [ ] Procedure overloading: overload sets in scopes and across imports; duplicate signature errors
   - [ ] Overload resolution: positional, named, default, variadic and polymorphic arguments; exact over conversion and concrete over polymorphic ranking; ambiguity errors

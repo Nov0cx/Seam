@@ -22,7 +22,7 @@ check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand 
     if op.mode == .Invalid || op.type == nil {
         op.type = types.t_invalid
     }
-    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module {
+    if op.mode != .Invalid && op.mode != .No_Value && op.mode != .Builtin && op.mode != .Module && op.mode != .Poly_Struct && op.mode != .Poly_Proc {
         c.out.expr_types[n] = op.type
         if op.mode == .Const {
             c.out.values[n] = op.value
@@ -37,6 +37,9 @@ check_type :: proc(c: ^Checker, n: ^ast.Node) -> ^types.Type {
     #partial switch op.mode {
     case .Type:
         return op.type
+    case .Poly_Struct:
+        error(c, n.span, "polymorphic %s '%s' requires type arguments", op.poly_struct.node.is_union ? "union" : "struct", op.poly_struct.name)
+        return types.t_invalid
     case .Invalid:
         return types.t_invalid
     }
@@ -71,6 +74,10 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
         error(c, n.span, "the expression has no value")
     case .Type:
         error(c, n.span, "%s is a type, not a value", type_name(op.type))
+    case .Poly_Struct:
+        error(c, n.span, "polymorphic %s '%s' is a type, not a value", op.poly_struct.node.is_union ? "union" : "struct", op.poly_struct.name)
+    case .Poly_Proc:
+        error(c, n.span, "polymorphic procedure '%s' must be called", op.poly_proc.name)
     case .Builtin:
         error(c, n.span, "a built-in procedure must be called")
     case .Module:
@@ -292,6 +299,13 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Ifx:
         return check_ifx(c, v, expected)
     case ^ast.Proc_Lit:
+        if is_poly_proc_type(v.type) {
+            tmpl := make_poly_proc_template(c, v, "lit")
+            if c.yielded || tmpl == nil {
+                return invalid()
+            }
+            return {mode = .Poly_Proc, poly_proc = tmpl}
+        }
         info := check_proc_lit(c, v)
         if c.yielded || info == nil {
             return invalid()
@@ -300,6 +314,13 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Proc_Type:
         return {mode = .Type, type = check_proc_type(c, v)}
     case ^ast.Struct_Type:
+        if len(v.poly_params) > 0 {
+            tmpl := make_poly_struct_template(c, v, "")
+            if c.yielded || tmpl == nil {
+                return invalid()
+            }
+            return {mode = .Poly_Struct, poly_struct = tmpl}
+        }
         return {mode = .Type, type = check_struct_type(c, v, nil)}
     case ^ast.Enum_Type:
         return {mode = .Type, type = check_enum_type(c, v, "")}
@@ -340,7 +361,14 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Variadic_Type:
         error(c, n.span, "a variadic type is only allowed as the last parameter of a procedure")
     case ^ast.Poly:
-        not_supported(c, n, "a polymorphic type")
+        if c.in_poly_sig {
+            res := lookup(c.scope, v.name.name)
+            if res.entity != nil {
+                c.out.uses[v.name] = res.entity
+                return entity_operand(c, res.entity, v.name)
+            }
+        }
+        error(c, n.span, "'$%s' is only allowed in a polymorphic procedure or struct", v.name.name)
     case ^ast.File, ^ast.Block, ^ast.Expr_Stmt, ^ast.Decl, ^ast.Assign, ^ast.If, ^ast.Case_Clause, ^ast.For, ^ast.Return, ^ast.Defer, ^ast.Branch, ^ast.Using, ^ast.Push_Context, ^ast.Backtick_Stmt, ^ast.Field, ^ast.Note:
         error(c, n.span, "expected an expression")
     }
@@ -415,6 +443,10 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Type, type = e.type}
     case .Proc:
         return {mode = .Value, type = e.type}
+    case .Poly_Struct:
+        return {mode = .Poly_Struct, poly_struct = e.poly_struct}
+    case .Poly_Proc:
+        return {mode = .Poly_Proc, poly_proc = e.poly_proc}
     case .Builtin:
         return {mode = .Builtin, builtin = e.builtin}
     case .Module:
@@ -522,6 +554,9 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
         case .Invalid:
             return invalid()
         case .Type:
+            if reject_meta_type(c, x.type, v.expr.span) {
+                return invalid()
+            }
             return {mode = .Type, type = types.pointer_to(&c.out.table, x.type)}
         case .Var:
             return {mode = .Value, type = types.pointer_to(&c.out.table, x.type)}
@@ -544,6 +579,9 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
 
     x := check_expr(c, v.expr, expected)
     if v.op == .Tilde && x.mode == .Type {
+        if reject_meta_type(c, x.type, v.expr.span) {
+            return invalid()
+        }
         return {mode = .Type, type = types.relative_pointer_to(&c.out.table, x.type, types.t_s32)}
     }
     if !use_as_value(c, &x, v.expr) || is_bad(x) {
@@ -1100,6 +1138,10 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     case .Type:
         error(c, v.span, "use cast(%s) x to convert a value to a type", type_name(callee.type))
         return invalid()
+    case .Poly_Struct:
+        return check_poly_struct_inst(c, v, callee.poly_struct)
+    case .Poly_Proc:
+        return check_poly_proc_call(c, v, callee.poly_proc)
     }
     if !use_as_value(c, &callee, v.expr) || is_bad(callee) {
         return invalid()
@@ -1574,6 +1616,9 @@ check_size_or_align_of :: proc(c: ^Checker, v: ^ast.Call, is_align: bool) -> Ope
     if c.yielded || t.kind == .Invalid {
         return invalid()
     }
+    if reject_meta_type(c, t, v.args[0].span) {
+        return invalid()
+    }
     tu := types.underlying(t)
     if !tu.complete {
         if !c.final_pass {
@@ -1595,6 +1640,9 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     }
     t := check_type(c, v.args[0])
     if c.yielded || t.kind == .Invalid {
+        return invalid()
+    }
+    if reject_meta_type(c, t, v.args[0].span) {
         return invalid()
     }
     tu := types.underlying(t)
@@ -2420,7 +2468,7 @@ check_switch_ifx :: proc(c: ^Checker, v: ^ast.Ifx, sw: ^ast.Switch, expected: ^t
 @(private)
 check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
     elem := check_type(c, v.elem)
-    if elem.kind == .Invalid {
+    if elem.kind == .Invalid || reject_meta_type(c, elem, v.elem.span) {
         return invalid()
     }
     if v.is_dynamic {
@@ -2461,6 +2509,9 @@ check_relative_ptr_type :: proc(c: ^Checker, v: ^ast.Relative_Ptr_Type) -> Opera
     }
     elem := check_type(c, v.elem)
     if c.yielded || off.kind == .Invalid || elem.kind == .Invalid {
+        return invalid()
+    }
+    if reject_meta_type(c, elem, v.elem.span) {
         return invalid()
     }
     if off.kind != .Int || !off.signed {
@@ -2562,6 +2613,7 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
     } else {
         name := e != nil ? e.name : ""
         t = v.is_union ? types.new_union(&c.out.table, name) : types.new_struct(&c.out.table, name)
+        t.symbol_name = nominal_symbol_name(c.module, name)
         t.no_copy = no_copy
         if e != nil {
             e.kind = .Type
@@ -2607,11 +2659,16 @@ check_distinct_type :: proc(c: ^Checker, v: ^ast.Directive, name: string) -> ^ty
         error(c, v.operand.span, "the %s %s contains itself", u.kind == .Union ? "union" : "struct", type_name(u))
         return types.t_invalid
     }
+    if reject_meta_type(c, base, v.operand.span) {
+        return types.t_invalid
+    }
     if u.kind == .Void {
         error(c, v.operand.span, "cannot make a distinct type from void")
         return types.t_invalid
     }
-    return types.new_distinct(&c.out.table, name, base)
+    dt := types.new_distinct(&c.out.table, name, base)
+    dt.symbol_name = nominal_symbol_name(c.module, name)
+    return dt
 }
 
 @(private)
@@ -2759,6 +2816,9 @@ validate_field_type :: proc(c: ^Checker, ft: ^types.Type, span: source.Span) -> 
     }
     if ft.kind == .Void {
         error(c, span, "a field cannot have the type void")
+        return types.t_invalid
+    }
+    if reject_meta_type(c, ft, span) {
         return types.t_invalid
     }
     return ft
@@ -3085,5 +3145,7 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
             c.scope.entities[me.name] = me
         }
     }
-    return types.new_enum(&c.out.table, name, backing, members[:], is_flags = v.is_flags)
+    et := types.new_enum(&c.out.table, name, backing, members[:], is_flags = v.is_flags)
+    et.symbol_name = nominal_symbol_name(c.module, name)
+    return et
 }

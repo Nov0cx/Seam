@@ -728,7 +728,7 @@ is_rel_ptr_offset_name :: proc(name: string) -> bool {
 @(private)
 starts_rel_ptr_elem :: proc(kind: lexer.Token_Kind) -> bool {
     #partial switch kind {
-    case .Ident, .Star, .Open_Bracket, .Tilde, .Struct, .Union, .Enum, .Enum_Flags, .Open_Paren, .Directive:
+    case .Ident, .Star, .Open_Bracket, .Tilde, .Dollar, .Struct, .Union, .Enum, .Enum_Flags, .Open_Paren, .Directive:
         return true
     }
     return false

@@ -225,7 +225,7 @@ collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
             return
         }
         prefix := t.kind == .Union ? "union" : "struct"
-        base   := t.name != "" ? t.name : "anon"
+        base   := t.symbol_name != "" ? t.symbol_name : (t.name != "" ? t.name : "anon")
         key    := fmt.tprintf("%s.%s", prefix, base)
         name: string
         if n, used := e.struct_names[key]; used {
@@ -1973,8 +1973,9 @@ emit_debug_metadata :: proc(e: ^Emitter) {
         pf   := p.file != nil ? p.file : e.m.file
         f_md := e.file_md_ids[e.file_index[pf]]
         lc   := source.line_col(pf, p.span.lo)
+        disp := p.debug_name != "" ? p.debug_name : p.name
         fmt.sbprintf(&e.b, "!%d = distinct !DISubprogram(name: \"", e.proc_sp_ids[i])
-        write_escaped(&e.b, p.name)
+        write_escaped(&e.b, disp)
         strings.write_string(&e.b, "\", linkageName: \"seam.")
         write_escaped(&e.b, p.name)
         fmt.sbprintf(&e.b, "\", scope: !%d, file: !%d, line: %d, type: !5, scopeLine: %d, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: !0, retainedNodes: !6)\n", f_md, f_md, lc.line, lc.line)
