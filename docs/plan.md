@@ -253,12 +253,24 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
 - [ ] Debug info: locals, parameters and types in LLVM debug metadata
 
+### Phase 1 open issues
+
+- [ ] `Context` has only `thread_index`. The Allocators step adds `allocator` and `temporary_storage`; the `Core` step adds `logger` and `assertion_failed` (design document, "The context").
+- [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.allocator`. `[..] T` has no `allocator` field yet (the sketches set `w.entities.allocator`). Fix in the Allocators step.
+- [ ] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
+- [ ] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
+- [ ] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decide: wait for these producers too, or keep the error.
+- [ ] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
+- [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
+
 ### Phase 2: Compile-time
 
 - [ ] `#run expr` and `#run -> T { }` in the interpreter
   - [ ] Results become constants or global data; pointers inside results are written as relocated data
   - [ ] `#foreign` calls from the interpreter via `libffi`
   - [ ] Interpreter limits: step count and memory, with an error at the `#run` location
+  - [ ] `#run` code gets a compile-time context whose allocators belong to the interpreter
+  - [ ] Global variables with initializers that are not constant run through `#run` (`@Incomplete` in `check/check.odin`)
 - [ ] `#compile_time` procedures; `#assert`
 - [ ] Reflection: full `Type_Info`, `type_info(T)`
 - [ ] Typed notes `@name(args)` with constant arguments, readable through `type_info`
@@ -387,7 +399,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 
 - [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; `seam --expand`
 - [ ] Generated interfaces (`game_api.smi`)
-- [ ] `#export_instance` and C headers
+- [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`
 - [ ] Hot reload for `#dynamic` plugin impls: `reload(.ENTRY, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
 
