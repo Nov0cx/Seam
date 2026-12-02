@@ -42,6 +42,7 @@ Lowerer :: struct {
     globals:          map[^check.Entity]ir.Global,
     strings:          map[string]ir.String_Ref,
     type_infos:       map[^types.Type]ir.Global,
+    type_info_data:   [dynamic]ir.Global, // the arrays that Type_Info globals point to
     // State of the current procedure.
     p:                ^ir.Proc,
     block:            ir.Block_Id,
@@ -126,6 +127,7 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
         globals          = make(map[^check.Entity]ir.Global, context.temp_allocator),
         strings          = make(map[string]ir.String_Ref, context.temp_allocator),
         type_infos       = make(map[^types.Type]ir.Global, context.temp_allocator),
+        type_info_data   = make([dynamic]ir.Global, context.temp_allocator),
         slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
         defers           = make([dynamic]Defer_Entry, context.temp_allocator),
         loops            = make([dynamic]Loop, context.temp_allocator),
@@ -145,11 +147,13 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
 // missing is the first reachable procedure whose body is not checked or has errors; then the
 // module is incomplete.
 Run_Module :: struct {
-    m:        ^ir.Module,
-    ref:      ir.Proc_Ref,
-    missing:  ^check.Proc_Info,
-    entities: []^check.Entity, // by ir.Global: the variable of the global; nil for other globals
-    lits:     []^ast.Proc_Lit, // by ir.Proc_Ref: the procedure literal; nil for __run
+    m:              ^ir.Module,
+    ref:            ir.Proc_Ref,
+    missing:        ^check.Proc_Info,
+    entities:       []^check.Entity, // by ir.Global: the variable of the global; nil for other globals
+    lits:           []^ast.Proc_Lit, // by ir.Proc_Ref: the procedure literal; nil for __run
+    type_infos:     []^types.Type,   // by ir.Global: the type of a Type_Info global; nil for other globals
+    type_info_data: []bool,          // by ir.Global: true for the arrays that Type_Info globals point to
 }
 
 // Lowers the code of a #run and only the procedures and globals it can reach.
@@ -196,6 +200,14 @@ lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: 
     r.lits = make([]^ast.Proc_Lit, len(m.procs))
     for lit, p in l.proc_refs {
         r.lits[p] = lit
+    }
+    r.type_infos = make([]^types.Type, len(m.globals))
+    for t, g in l.type_infos {
+        r.type_infos[g] = t
+    }
+    r.type_info_data = make([]bool, len(m.globals))
+    for g in l.type_info_data {
+        r.type_info_data[g] = true
     }
     return r
 }
@@ -258,6 +270,8 @@ run_const_data :: proc(l: ^Lowerer, b: check.Run_Block, globals: []ir.Global) ->
         case .Proc:
             target = proc_ref(l, r.lit)
             addend = 0
+        case .Type_Info:
+            target = emit_type_info(l, r.type)
         }
         d.relocs[i] = {offset = r.offset, target = target, addend = addend}
     }

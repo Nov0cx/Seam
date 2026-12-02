@@ -1253,6 +1253,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_size_or_align_of(c, v, is_align = true)
         case .Offset_Of:
             return check_offset_of(c, v)
+        case .Type_Info:
+            return check_type_info(c, v)
         }
         return invalid()
     case .Type:
@@ -1809,6 +1811,31 @@ check_array_pop :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
     return {mode = .Value, type = arr_t.elem}
+}
+
+// type_info(T): the read-only *Type_Info of T.
+@(private)
+check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if len(v.args) != 1 {
+        error(c, v.span, "'type_info' expects 1 argument, found %d", len(v.args))
+        return invalid()
+    }
+    t := check_type(c, v.args[0])
+    if c.yielded || t.kind == .Invalid {
+        return invalid()
+    }
+    if reject_meta_type(c, t, v.args[0].span) {
+        return invalid()
+    }
+    if !types.underlying(t).complete {
+        if !c.final_pass {
+            yield_type_complete(c, types.underlying(t))
+            return invalid()
+        }
+        error(c, v.args[0].span, "cannot take type_info of incomplete type %s", type_name(t))
+        return invalid()
+    }
+    return {mode = .Value, type = types.pointer_to(&c.out.table, c.out.table.t_type_info)}
 }
 
 @(private)

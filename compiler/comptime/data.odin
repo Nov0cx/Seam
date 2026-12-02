@@ -209,13 +209,15 @@ reach :: proc(s: ^Serializer, slot, target: uintptr, t: ^types.Type, count: int)
     r    := interp.machine_region(s.mach, target, max(size, 1))
     #partial switch r.kind {
     case .Global:
-        if s.rm.entities[r.index] != nil {
-            // A pointer to a program global points to the global of the program, not to a copy.
+        if s.rm.entities[r.index] != nil || s.rm.type_infos[r.index] != nil && target == r.base {
+            // A pointer to a program global or to a Type_Info points to the one of the program, not to a copy.
             append(&s.slots, Slot{addr = slot, target = target})
             return
         }
-        fail(s, "the #run result points to memory of the compiler")
-        return
+        if !s.rm.type_info_data[r.index] {
+            fail(s, "the #run result points to memory of the compiler")
+            return
+        }
     case .String, .Data:
     case .Stack:
         fail(s, "the #run result points to a local variable, which does not live after the #run")
@@ -303,10 +305,13 @@ make_data :: proc(s: ^Serializer) -> ^check.Run_Data {
             rel.lit = sl.lit
         case:
             r := interp.machine_region(s.mach, sl.target, 1)
-            if r.kind == .Global {
+            if r.kind == .Global && s.rm.entities[r.index] != nil {
                 rel.kind = .Global
                 rel.global = s.rm.entities[r.index]
                 rel.addend = int(sl.target - r.base)
+            } else if r.kind == .Global && s.rm.type_infos[r.index] != nil {
+                rel.kind = .Type_Info
+                rel.type = s.rm.type_infos[r.index]
             } else {
                 tb, toff := find_block(s, sl.target)
                 assert(tb > 0)

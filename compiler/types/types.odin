@@ -4,6 +4,7 @@ package types
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 
 Kind :: enum u8 {
@@ -106,8 +107,13 @@ Table :: struct {
     t_type_info:          ^Type,
     t_type_info_int:      ^Type,
     t_type_info_ptr:      ^Type,
+    t_type_info_rel_ptr:  ^Type,
+    t_type_info_proc:     ^Type,
     t_type_info_enum:     ^Type,
     t_type_info_struct:   ^Type,
+    t_type_info_member:   ^Type,
+    t_note:               ^Type,
+    t_note_arg:           ^Type,
     t_type_info_array:    ^Type,
     t_type_info_distinct: ^Type,
     t_any:                ^Type,
@@ -213,89 +219,67 @@ init :: proc(t: ^Table, allocator := context.allocator) {
 
 @(private)
 init_runtime_types :: proc(t: ^Table) {
-    alloc := t.allocator
-
-    tag_members := make([]Enum_Member, 14, alloc)
-    tag_members[0] = {"VOID", 0}
-    tag_members[1] = {"INTEGER", 1}
-    tag_members[2] = {"FLOAT", 2}
-    tag_members[3] = {"BOOL", 3}
-    tag_members[4] = {"STRING", 4}
-    tag_members[5] = {"POINTER", 5}
-    tag_members[6] = {"RELATIVE_POINTER", 6}
-    tag_members[7] = {"PROCEDURE", 7}
-    tag_members[8] = {"STRUCT", 8}
-    tag_members[9] = {"UNION", 9}
-    tag_members[10] = {"ARRAY", 10}
-    tag_members[11] = {"ENUM", 11}
-    tag_members[12] = {"DISTINCT", 12}
-    tag_members[13] = {"ANY", 13}
+    tag_names   := [?]string{"VOID", "INTEGER", "FLOAT", "BOOL", "STRING", "POINTER", "RELATIVE_POINTER", "PROCEDURE", "STRUCT", "UNION", "ARRAY", "ENUM", "DISTINCT", "ANY"}
+    tag_members := make([]Enum_Member, len(tag_names), t.allocator)
+    for name, i in tag_names {
+        tag_members[i] = {name = name, value = i128(i)}
+    }
     t.t_type_info_tag = new_enum(t, "Type_Info_Tag", t_u32, tag_members)
 
-    ti        := new_struct(t, "Type_Info")
-    ti_fields := make([]Field, 2, alloc)
-    ti_fields[0] = {name = "type", type = t.t_type_info_tag}
-    ti_fields[1] = {name = "runtime_size", type = t_s64}
-    set_fields(ti, ti_fields)
+    ti := runtime_struct(t, "Type_Info", {{name = "type", type = t.t_type_info_tag}, {name = "runtime_size", type = t_s64}})
     t.t_type_info = ti
-    ti_ptr := pointer_to(t, ti)
+    ti_ptr       := pointer_to(t, ti)
+    ti_ptr_slice := slice_of(t, ti_ptr)
+    info         := Field{name = "info", type = ti, is_using = true}
 
-    ti_int        := new_struct(t, "Type_Info_Integer")
-    ti_int_fields := make([]Field, 2, alloc)
-    ti_int_fields[0] = {name = "info", type = ti, is_using = true}
-    ti_int_fields[1] = {name = "signed", type = t_bool}
-    set_fields(ti_int, ti_int_fields)
-    t.t_type_info_int = ti_int
+    t.t_any = runtime_struct(t, "Any", {{name = "type", type = ti_ptr}, {name = "value_pointer", type = pointer_to(t, t_void)}})
+    t.t_any.is_any = true
 
-    ti_p        := new_struct(t, "Type_Info_Pointer")
-    ti_p_fields := make([]Field, 2, alloc)
-    ti_p_fields[0] = {name = "info", type = ti, is_using = true}
-    ti_p_fields[1] = {name = "pointer_to", type = ti_ptr}
-    set_fields(ti_p, ti_p_fields)
-    t.t_type_info_ptr = ti_p
+    t.t_note_arg = runtime_struct(t, "Note_Arg", {{name = "name", type = t_string}, {name = "value", type = t.t_any}})
+    t.t_note = runtime_struct(t, "Note", {{name = "name", type = t_string}, {name = "args", type = slice_of(t, t.t_note_arg)}})
+    notes := slice_of(t, t.t_note)
 
-    ti_enum        := new_struct(t, "Type_Info_Enum")
-    ti_enum_fields := make([]Field, 6, alloc)
-    ti_enum_fields[0] = {name = "info", type = ti, is_using = true}
-    ti_enum_fields[1] = {name = "name", type = t_string}
-    ti_enum_fields[2] = {name = "internal_type", type = pointer_to(t, ti_int)}
-    ti_enum_fields[3] = {name = "names", type = slice_of(t, t_string)}
-    ti_enum_fields[4] = {name = "values", type = slice_of(t, t_s64)}
-    ti_enum_fields[5] = {name = "is_flags", type = t_bool}
-    set_fields(ti_enum, ti_enum_fields)
-    t.t_type_info_enum = ti_enum
+    t.t_type_info_int = runtime_struct(t, "Type_Info_Integer", {info, {name = "signed", type = t_bool}})
+    t.t_type_info_ptr = runtime_struct(t, "Type_Info_Pointer", {info, {name = "pointer_to", type = ti_ptr}})
+    t.t_type_info_rel_ptr = runtime_struct(t, "Type_Info_Relative_Pointer", {info, {name = "pointer_to", type = ti_ptr}, {name = "offset_type", type = pointer_to(t, t.t_type_info_int)}})
+    t.t_type_info_proc = runtime_struct(t, "Type_Info_Procedure", {
+        info,
+        {name = "argument_types", type = ti_ptr_slice},
+        {name = "return_types", type = ti_ptr_slice},
+        {name = "is_variadic", type = t_bool},
+        {name = "is_c_call", type = t_bool},
+        {name = "is_c_variadic", type = t_bool},
+    })
+    t.t_type_info_member = runtime_struct(t, "Type_Info_Struct_Member", {
+        {name = "name", type = t_string},
+        {name = "type", type = ti_ptr},
+        {name = "offset", type = t_s64},
+        {name = "bit_offset", type = t_s64},
+        {name = "bit_size", type = t_s64},
+        {name = "is_using", type = t_bool},
+        {name = "notes", type = notes},
+    })
+    t.t_type_info_struct = runtime_struct(t, "Type_Info_Struct", {info, {name = "name", type = t_string}, {name = "members", type = slice_of(t, t.t_type_info_member)}, {name = "notes", type = notes}})
+    t.t_type_info_enum = runtime_struct(t, "Type_Info_Enum", {
+        info,
+        {name = "name", type = t_string},
+        {name = "internal_type", type = pointer_to(t, t.t_type_info_int)},
+        {name = "names", type = slice_of(t, t_string)},
+        {name = "values", type = slice_of(t, t_s64)},
+        {name = "is_flags", type = t_bool},
+        {name = "notes", type = notes},
+        {name = "member_notes", type = slice_of(t, notes)},
+    })
+    t.t_type_info_array = runtime_struct(t, "Type_Info_Array", {info, {name = "element_type", type = ti_ptr}, {name = "array_count", type = t_s64}, {name = "is_dynamic", type = t_bool}})
+    t.t_type_info_distinct = runtime_struct(t, "Type_Info_Distinct", {info, {name = "name", type = t_string}, {name = "base_type", type = ti_ptr}, {name = "notes", type = notes}})
+}
 
-    ti_struct        := new_struct(t, "Type_Info_Struct")
-    ti_struct_fields := make([]Field, 2, alloc)
-    ti_struct_fields[0] = {name = "info", type = ti, is_using = true}
-    ti_struct_fields[1] = {name = "name", type = t_string}
-    set_fields(ti_struct, ti_struct_fields)
-    t.t_type_info_struct = ti_struct
-
-    ti_arr        := new_struct(t, "Type_Info_Array")
-    ti_arr_fields := make([]Field, 4, alloc)
-    ti_arr_fields[0] = {name = "info", type = ti, is_using = true}
-    ti_arr_fields[1] = {name = "element_type", type = ti_ptr}
-    ti_arr_fields[2] = {name = "array_count", type = t_s64}
-    ti_arr_fields[3] = {name = "is_dynamic", type = t_bool}
-    set_fields(ti_arr, ti_arr_fields)
-    t.t_type_info_array = ti_arr
-
-    ti_dist        := new_struct(t, "Type_Info_Distinct")
-    ti_dist_fields := make([]Field, 3, alloc)
-    ti_dist_fields[0] = {name = "info", type = ti, is_using = true}
-    ti_dist_fields[1] = {name = "name", type = t_string}
-    ti_dist_fields[2] = {name = "base_type", type = ti_ptr}
-    set_fields(ti_dist, ti_dist_fields)
-    t.t_type_info_distinct = ti_dist
-
-    any_t := new_struct(t, "Any")
-    any_t.is_any = true
-    any_fields := make([]Field, 2, alloc)
-    any_fields[0] = {name = "type", type = ti_ptr}
-    any_fields[1] = {name = "value_pointer", type = pointer_to(t, t_void)}
-    set_fields(any_t, any_fields)
-    t.t_any = any_t
+// A built-in struct with the fields in order.
+@(private)
+runtime_struct :: proc(t: ^Table, name: string, fields: []Field) -> ^Type {
+    s := new_struct(t, name)
+    set_fields(s, slice.clone(fields, t.allocator))
+    return s
 }
 
 pointer_to :: proc(t: ^Table, elem: ^Type) -> ^Type {

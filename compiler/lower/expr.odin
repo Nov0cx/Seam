@@ -1429,6 +1429,9 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                 return nil
             case .Array_Pop:
                 return lower_array_pop(l, v, t)
+            case .Type_Info:
+                ti := emit_type_info(l, l.checked.expr_types[v.args[0]])
+                return emit(l, {op = .Ptr_Cast, type = t}, ti)
             }
             return nil
         }
@@ -1666,117 +1669,134 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
     }
     tbl := &l.checked.table
 
-    // Pick the specific Type_Info_* struct type and tag.
-    ti_type: ^types.Type
+    // The specific Type_Info_* struct and the Type_Info_Tag value.
+    ti_type := tbl.t_type_info
     tag: i128
     switch t.kind {
-    case .Void:
-        ti_type = tbl.t_type_info
+    case .Void, .Invalid, .Tuple, .Type_Meta, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
         tag = 0
     case .Int:
-        ti_type = tbl.t_type_info_int
-        tag = 1
+        ti_type, tag = tbl.t_type_info_int, 1
     case .Float:
-        ti_type = tbl.t_type_info
         tag = 2
     case .Bool:
-        ti_type = tbl.t_type_info
         tag = 3
     case .String:
-        ti_type = tbl.t_type_info
         tag = 4
     case .Pointer:
-        ti_type = tbl.t_type_info_ptr
-        tag = 5
+        ti_type, tag = tbl.t_type_info_ptr, 5
     case .Relative_Ptr:
-        ti_type = tbl.t_type_info_ptr
-        tag = 6
+        ti_type, tag = tbl.t_type_info_rel_ptr, 6
     case .Proc:
-        ti_type = tbl.t_type_info
-        tag = 7
+        ti_type, tag = tbl.t_type_info_proc, 7
     case .Struct:
         if t.is_any {
-            ti_type = tbl.t_type_info
             tag = 13
         } else {
-            ti_type = tbl.t_type_info_struct
-            tag = 8
+            ti_type, tag = tbl.t_type_info_struct, 8
         }
     case .Union:
-        ti_type = tbl.t_type_info_struct
-        tag = 9
+        ti_type, tag = tbl.t_type_info_struct, 9
     case .Array, .Slice, .Dynamic_Array:
-        ti_type = tbl.t_type_info_array
-        tag = 10
+        ti_type, tag = tbl.t_type_info_array, 10
     case .Enum:
-        ti_type = tbl.t_type_info_enum
-        tag = 11
+        ti_type, tag = tbl.t_type_info_enum, 11
     case .Distinct:
-        ti_type = tbl.t_type_info_distinct
-        tag = 12
-    case .Invalid, .Tuple, .Type_Meta, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
-        ti_type = tbl.t_type_info
-        tag = 0
+        ti_type, tag = tbl.t_type_info_distinct, 12
     }
 
-    // Reserve global slot first to handle cyclic types (e.g., Node -> *Node).
+    // The global exists before its value, so that cyclic types (Node -> *Node) refer to it.
     g_idx := ir.Global(len(l.m.globals))
     append(&l.m.globals, ir.Global_Info{name = "__ti", type = ti_type})
     l.type_infos[t] = g_idx
 
     base_agg := ir.add_aggregate(l.m, tbl.t_type_info, {ir.Const_Int{tag}, ir.Const_Int{i128(t.size)}})
-    val: ir.Value = base_agg
+    val:      ir.Value = base_agg
+    no_notes: ir.Value = ir.Zero{}
 
     #partial switch t.kind {
     case .Int:
         val = ir.add_aggregate(l.m, ti_type, {base_agg, ir.Const_Int{t.signed ? 1 : 0}})
-    case .Pointer, .Relative_Ptr:
-        elem_g := emit_type_info(l, t.elem)
-        val = ir.add_aggregate(l.m, ti_type, {base_agg, elem_g})
+    case .Pointer:
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, emit_type_info(l, t.elem)})
+    case .Relative_Ptr:
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, emit_type_info(l, t.elem), emit_type_info(l, t.offset_type)})
+    case .Proc:
+        ti_ptr := types.pointer_to(tbl, tbl.t_type_info)
+        args   := make([]ir.Value, len(t.params), context.temp_allocator)
+        for p, i in t.params {
+            args[i] = emit_type_info(l, p)
+        }
+        results := make([]ir.Value, len(t.results), context.temp_allocator)
+        for r, i in t.results {
+            results[i] = emit_type_info(l, r)
+        }
+        val = ir.add_aggregate(l.m, ti_type, {
+            base_agg,
+            type_info_slice(l, "__ti_args", ti_ptr, args),
+            type_info_slice(l, "__ti_results", ti_ptr, results),
+            ir.Const_Int{t.is_variadic ? 1 : 0},
+            ir.Const_Int{t.c_call ? 1 : 0},
+            ir.Const_Int{t.c_variadic ? 1 : 0},
+        })
     case .Struct, .Union:
         if !t.is_any {
-            name_val := const_value(l, t.name, types.t_string)
-            val = ir.add_aggregate(l.m, ti_type, {base_agg, name_val})
+            members := make([]ir.Value, len(t.fields), context.temp_allocator)
+            for f, i in t.fields {
+                members[i] = ir.add_aggregate(l.m, tbl.t_type_info_member, {
+                    const_value(l, f.name, types.t_string),
+                    emit_type_info(l, f.type),
+                    ir.Const_Int{i128(f.offset)},
+                    ir.Const_Int{i128(f.bit_offset)},
+                    ir.Const_Int{i128(f.bit_size)},
+                    ir.Const_Int{f.is_using ? 1 : 0},
+                    no_notes,
+                })
+            }
+            members_slice := type_info_slice(l, "__ti_members", tbl.t_type_info_member, members)
+            val = ir.add_aggregate(l.m, ti_type, {base_agg, const_value(l, t.name, types.t_string), members_slice, no_notes})
         }
     case .Array, .Slice, .Dynamic_Array:
-        elem_g   := emit_type_info(l, t.elem)
         count_v  := t.kind == .Array ? i128(t.len) : i128(-1)
         is_dyn_v := t.kind == .Dynamic_Array ? i128(1) : i128(0)
-        val = ir.add_aggregate(l.m, ti_type, {base_agg, elem_g, ir.Const_Int{count_v}, ir.Const_Int{is_dyn_v}})
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, emit_type_info(l, t.elem), ir.Const_Int{count_v}, ir.Const_Int{is_dyn_v}})
     case .Enum:
-        name_val := const_value(l, t.name, types.t_string)
-        back_g   := emit_type_info(l, t.elem)
-        n        := len(t.members)
-        names_slice: ir.Value = ir.Zero{}
-        vals_slice:  ir.Value = ir.Zero{}
-        if n > 0 {
-            str_arr_t := types.array_of(tbl, types.t_string, n)
-            str_elems := make([]ir.Value, n, context.temp_allocator)
-            val_arr_t := types.array_of(tbl, types.t_s64, n)
-            val_elems := make([]ir.Value, n, context.temp_allocator)
-            for m, i in t.members {
-                str_elems[i] = const_value(l, m.name, types.t_string)
-                val_elems[i] = ir.Const_Int{m.value}
-            }
-            names_agg := ir.add_aggregate(l.m, str_arr_t, str_elems)
-            names_g   := ir.Global(len(l.m.globals))
-            append(&l.m.globals, ir.Global_Info{name = "__ti_enum_names", type = str_arr_t, value = names_agg})
-            names_slice = ir.add_aggregate(l.m, types.slice_of(tbl, types.t_string), {names_g, ir.Const_Int{i128(n)}})
-
-            vals_agg := ir.add_aggregate(l.m, val_arr_t, val_elems)
-            vals_g   := ir.Global(len(l.m.globals))
-            append(&l.m.globals, ir.Global_Info{name = "__ti_enum_vals", type = val_arr_t, value = vals_agg})
-            vals_slice = ir.add_aggregate(l.m, types.slice_of(tbl, types.t_s64), {vals_g, ir.Const_Int{i128(n)}})
+        names  := make([]ir.Value, len(t.members), context.temp_allocator)
+        values := make([]ir.Value, len(t.members), context.temp_allocator)
+        for m, i in t.members {
+            names[i] = const_value(l, m.name, types.t_string)
+            values[i] = ir.Const_Int{m.value}
         }
-        val = ir.add_aggregate(l.m, ti_type, {base_agg, name_val, back_g, names_slice, vals_slice, ir.Const_Int{t.is_flags ? 1 : 0}})
+        val = ir.add_aggregate(l.m, ti_type, {
+            base_agg,
+            const_value(l, t.name, types.t_string),
+            emit_type_info(l, t.elem),
+            type_info_slice(l, "__ti_enum_names", types.t_string, names),
+            type_info_slice(l, "__ti_enum_vals", types.t_s64, values),
+            ir.Const_Int{t.is_flags ? 1 : 0},
+            no_notes,
+            no_notes,
+        })
     case .Distinct:
-        name_val := const_value(l, t.name, types.t_string)
-        base_g   := emit_type_info(l, t.elem)
-        val = ir.add_aggregate(l.m, ti_type, {base_agg, name_val, base_g})
+        val = ir.add_aggregate(l.m, ti_type, {base_agg, const_value(l, t.name, types.t_string), emit_type_info(l, t.elem), no_notes})
     }
 
     l.m.globals[g_idx].value = val
     return g_idx
+}
+
+// A slice constant over a new global array with the elements; a zero slice when there are none.
+@(private)
+type_info_slice :: proc(l: ^Lowerer, name: string, elem: ^types.Type, elems: []ir.Value) -> ir.Value {
+    if len(elems) == 0 {
+        return ir.Zero{}
+    }
+    tbl   := &l.checked.table
+    arr_t := types.array_of(tbl, elem, len(elems))
+    g     := ir.Global(len(l.m.globals))
+    append(&l.m.globals, ir.Global_Info{name = name, type = arr_t, value = ir.add_aggregate(l.m, arr_t, elems)})
+    append(&l.type_info_data, g)
+    return ir.add_aggregate(l.m, types.slice_of(tbl, elem), {g, ir.Const_Int{i128(len(elems))}})
 }
 
 @(private)

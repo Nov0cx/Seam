@@ -116,6 +116,7 @@ Builtin :: enum u8 {
     Size_Of,
     Align_Of,
     Offset_Of,
+    Type_Info,
 }
 
 Entity :: struct {
@@ -240,9 +241,10 @@ Run_Block :: struct {
 }
 
 Run_Reloc_Kind :: enum u8 {
-    Block,  // the address of blocks[block] + addend
-    Global, // the address of the global variable global + addend
-    Proc,   // the procedure lit
+    Block,     // the address of blocks[block] + addend
+    Global,    // the address of the global variable global + addend
+    Proc,      // the procedure lit
+    Type_Info, // the Type_Info of type
 }
 
 Run_Reloc :: struct {
@@ -251,6 +253,7 @@ Run_Reloc :: struct {
     block:  int,
     global: ^Entity,
     lit:    ^ast.Proc_Lit,
+    type:   ^types.Type,
     addend: int,
 }
 
@@ -558,6 +561,11 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Struct", type = table.t_type_info_struct})
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Array", type = table.t_type_info_array})
     add_builtin_entity(s, {kind = .Type, name = "Type_Info_Distinct", type = table.t_type_info_distinct})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Relative_Pointer", type = table.t_type_info_rel_ptr})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Procedure", type = table.t_type_info_proc})
+    add_builtin_entity(s, {kind = .Type, name = "Type_Info_Struct_Member", type = table.t_type_info_member})
+    add_builtin_entity(s, {kind = .Type, name = "Note", type = table.t_note})
+    add_builtin_entity(s, {kind = .Type, name = "Note_Arg", type = table.t_note_arg})
     add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
@@ -571,6 +579,7 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Builtin, name = "array_reset", builtin = .Array_Reset})
     add_builtin_entity(s, {kind = .Builtin, name = "array_pop", builtin = .Array_Pop})
     add_builtin_entity(s, {kind = .Builtin, name = "size_of", builtin = .Size_Of})
+    add_builtin_entity(s, {kind = .Builtin, name = "type_info", builtin = .Type_Info})
     add_builtin_entity(s, {kind = .Builtin, name = "align_of", builtin = .Align_Of})
     add_builtin_entity(s, {kind = .Builtin, name = "offset_of", builtin = .Offset_Of})
     return s
