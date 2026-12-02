@@ -696,6 +696,17 @@ cmp_kind :: proc(t: ^types.Type, op: lexer.Token_Kind) -> ir.Cmp_Kind {
     case .Not_Eq:
         return .Ne
     }
+    if types.underlying(t).kind == .String {
+        #partial switch op {
+        case .Lt:
+            return .Lt_U
+        case .Lt_Eq:
+            return .Le_U
+        case .Gt:
+            return .Gt_U
+        }
+        return .Ge_U
+    }
     if types.underlying(t).kind == .Float {
         #partial switch op {
         case .Lt:

@@ -202,7 +202,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#no_copy` structs and `move(x)` (review A)
   - [x] Jai-style relative pointers (`~T`, `~s16 T`) for data files loaded with one read and no pointer fixups
   - [x] Dynamic arrays `[..] T`, slicing `a[i..<j]`
-  - [ ] String compare
+  - [x] String compare
   - [ ] Named arguments and spread `f(..args)`
   - [ ] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
   - [ ] `size_of`, `align_of`, `offset_of`

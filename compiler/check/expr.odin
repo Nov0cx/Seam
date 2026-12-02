@@ -707,7 +707,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
         ok = types.is_boolean(t)
     case .Eq_Eq, .Not_Eq:
         #partial switch tu.kind {
-        case .Int, .Float, .Bool, .Pointer, .Enum, .Proc, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_Null:
+        case .Int, .Float, .Bool, .Pointer, .Enum, .Proc, .String, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
             ok = true
         case .Relative_Ptr:
             // Comparing two non-null relative pointers resolves both to absolute addresses.
@@ -722,12 +722,9 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
                 }
             }
             ok = true
-        case .String, .Untyped_String:
-            not_supported(c, v, "comparison of strings")
-            return invalid()
         }
     case .Lt, .Lt_Eq, .Gt, .Gt_Eq:
-        ok = types.is_numeric(t) || (tu.kind == .Enum && !tu.is_flags)
+        ok = types.is_numeric(t) || (tu.kind == .Enum && !tu.is_flags) || tu.kind == .String || tu.kind == .Untyped_String
     case:
         not_supported(c, v, "the operator '%s'", lexer.token_kind_string[v.op])
         return invalid()
@@ -893,6 +890,17 @@ fold :: proc(c: ^Checker, v: ^ast.Binary, a, b: Value, t: ^types.Type) -> (Value
             return x || y, true
         }
     case string:
+        y := b.(string)
+        #partial switch v.op {
+        case .Lt:
+            return x < y, true
+        case .Lt_Eq:
+            return x <= y, true
+        case .Gt:
+            return x > y, true
+        case .Gt_Eq:
+            return x >= y, true
+        }
     }
     return nil, false
 }

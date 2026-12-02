@@ -180,3 +180,21 @@ void __seam_array_free(Seam_Dyn_Array *arr) {
     arr->count = 0;
     arr->allocated = 0;
 }
+
+uint8_t __seam_str_eq(const char *a_data, int64_t a_count, const char *b_data, int64_t b_count) {
+    if (a_count != b_count) return 0;
+    if (a_count == 0) return 1;
+    if (a_data == b_data) return 1;
+    return memcmp(a_data, b_data, (size_t)a_count) == 0 ? 1 : 0;
+}
+
+int32_t __seam_str_cmp(const char *a_data, int64_t a_count, const char *b_data, int64_t b_count) {
+    int64_t n = a_count < b_count ? a_count : b_count;
+    if (n > 0) {
+        int r = memcmp(a_data, b_data, (size_t)n);
+        if (r != 0) return r < 0 ? -1 : 1;
+    }
+    if (a_count < b_count) return -1;
+    if (a_count > b_count) return 1;
+    return 0;
+}

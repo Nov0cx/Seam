@@ -541,11 +541,11 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         valid_type := false
         switch instr.cmp {
         case .Eq, .Ne:
-            valid_type = base.kind == .Int || base.kind == .Float || base.kind == .Bool || base.kind == .Pointer || base.kind == .Proc
+            valid_type = base.kind == .Int || base.kind == .Float || base.kind == .Bool || base.kind == .Pointer || base.kind == .Proc || base.kind == .String
         case .Lt_S, .Le_S, .Gt_S, .Ge_S:
             valid_type = base.kind == .Int && base.signed
         case .Lt_U, .Le_U, .Gt_U, .Ge_U:
-            valid_type = base.kind == .Int && !base.signed
+            valid_type = (base.kind == .Int && !base.signed) || base.kind == .String
         case .Lt_F, .Le_F, .Gt_F, .Ge_F:
             valid_type = base.kind == .Float
         }

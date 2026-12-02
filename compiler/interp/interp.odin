@@ -678,10 +678,48 @@ exec_binary :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> (u64, bo
 }
 
 @(private = "file")
+eval_string_raw :: proc(interp: ^Interp, frame: ^Frame, val: ir.Value) -> Raw_Slice {
+    #partial switch x in val {
+    case ir.String_Ref:
+        return {interp.string_ptrs[x], i64(len(interp.m.strings[x]))}
+    case ir.Zero:
+        return {}
+    case ir.Reg:
+        raw: Raw_Slice
+        mem.copy(&raw, raw_data(frame.regs[x].bytes), size_of(Raw_Slice))
+        return raw
+    }
+    unreachable()
+}
+
+@(private = "file")
 exec_cmp :: proc(interp: ^Interp, frame: ^Frame, instr: ir.Instr) -> bool {
     base := int_base(instr.type)
-    a    := eval_scalar(interp, frame, instr.args[0], instr.type)
-    b    := eval_scalar(interp, frame, instr.args[1], instr.type)
+    if base.kind == .String {
+        sa    := eval_string_raw(interp, frame, instr.args[0])
+        sb    := eval_string_raw(interp, frame, instr.args[1])
+        ba    := sa.count > 0 && sa.data != 0 ? ([^]byte)(sa.data)[:sa.count] : nil
+        bb    := sb.count > 0 && sb.data != 0 ? ([^]byte)(sb.data)[:sb.count] : nil
+        a_str := string(ba)
+        b_str := string(bb)
+        #partial switch instr.cmp {
+        case .Eq:
+            return a_str == b_str
+        case .Ne:
+            return a_str != b_str
+        case .Lt_U:
+            return a_str < b_str
+        case .Le_U:
+            return a_str <= b_str
+        case .Gt_U:
+            return a_str > b_str
+        case .Ge_U:
+            return a_str >= b_str
+        }
+        unreachable()
+    }
+    a := eval_scalar(interp, frame, instr.args[0], instr.type)
+    b := eval_scalar(interp, frame, instr.args[1], instr.type)
 
     if base.kind == .Float {
         if base.size == 4 {

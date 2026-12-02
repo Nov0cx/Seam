@@ -378,10 +378,8 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
         } else {
             finalize(c, &subj, sw.subject)
             #partial switch types.underlying(subj.type).kind {
-            case .Int, .Enum, .Bool, .Float, .Pointer, .Proc:
+            case .Int, .Enum, .Bool, .Float, .Pointer, .Proc, .String, .Untyped_String:
                 subj_ok = true
-            case .String, .Untyped_String:
-                not_supported(c, sw.subject, "switch on strings")
             case:
                 error(c, sw.subject.span, "cannot switch on a value of type %s", type_name(subj.type))
             }
@@ -399,6 +397,7 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
 
     seen_int   := make(map[i128]bool, context.temp_allocator)
     seen_float := make(map[u64]bool, context.temp_allocator)
+    seen_str   := make(map[string]bool, context.temp_allocator)
     seen_bool  := [2]bool{}
     all_const  := true
 
@@ -452,6 +451,13 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
                     error(c, val_node.span, "duplicate case value")
                 } else {
                     seen_float[bits] = true
+                }
+            case .String:
+                sv := val.value.(string)
+                if seen_str[sv] {
+                    error(c, val_node.span, "duplicate case value")
+                } else {
+                    seen_str[sv] = true
                 }
             }
         }

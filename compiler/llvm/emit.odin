@@ -332,6 +332,8 @@ declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) noreturn
 declare void @__seam_trap_slice_bounds(ptr, i64, i64, i64, i64, i64, i64) noreturn
 declare void @__seam_array_reserve(ptr, i64, i64)
 declare void @__seam_array_free(ptr)
+declare i8 @__seam_str_eq(ptr, i64, ptr, i64)
+declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
 
 `)
 }
@@ -955,9 +957,69 @@ emit_shift :: proc(e: ^Emitter, instr: ir.Instr) {
 }
 
 @(private = "file")
+emit_string_parts :: proc(e: ^Emitter, arg: ir.Value) -> (ptr_s, len_s: string) {
+    #partial switch x in arg {
+    case ir.String_Ref:
+        s := e.m.strings[x]
+        if len(s) == 0 {
+            return "null", "0"
+        }
+        return fmt.tprintf("@.str.%d", x), fmt.tprintf("%d", len(s))
+    case ir.Zero:
+        return "null", "0"
+    case ir.Reg:
+        t_ptr := next_tmp(e)
+        t_len := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 0", t_ptr, x)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 1", t_len, x)
+        write_dbg_end(e)
+        return fmt.tprintf("%%t%d", t_ptr), fmt.tprintf("%%t%d", t_len)
+    }
+    unreachable()
+}
+
+@(private = "file")
 emit_cmp :: proc(e: ^Emitter, instr: ir.Instr) {
     base := int_base(instr.type)
-    tmp  := next_tmp(e)
+    if base.kind == .String {
+        ap, al := emit_string_parts(e, instr.args[0])
+        bp, bl := emit_string_parts(e, instr.args[1])
+        #partial switch instr.cmp {
+        case .Eq:
+            fmt.sbprintf(&e.b, "    %%r%d = call i8 @__seam_str_eq(ptr %s, i64 %s, ptr %s, i64 %s)", instr.dst, ap, al, bp, bl)
+            write_dbg_end(e)
+            return
+        case .Ne:
+            t_eq := next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = call i8 @__seam_str_eq(ptr %s, i64 %s, ptr %s, i64 %s)", t_eq, ap, al, bp, bl)
+            write_dbg_end(e)
+            fmt.sbprintf(&e.b, "    %%r%d = xor i8 %%t%d, 1", instr.dst, t_eq)
+            write_dbg_end(e)
+            return
+        }
+        t_cmp := next_tmp(e)
+        t_res := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = call i32 @__seam_str_cmp(ptr %s, i64 %s, ptr %s, i64 %s)", t_cmp, ap, al, bp, bl)
+        write_dbg_end(e)
+        pred: string
+        #partial switch instr.cmp {
+        case .Lt_U:
+            pred = "slt"
+        case .Le_U:
+            pred = "sle"
+        case .Gt_U:
+            pred = "sgt"
+        case .Ge_U:
+            pred = "sge"
+        }
+        fmt.sbprintf(&e.b, "    %%t%d = icmp %s i32 %%t%d, 0", t_res, pred, t_cmp)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    %%r%d = zext i1 %%t%d to i8", instr.dst, t_res)
+        write_dbg_end(e)
+        return
+    }
+    tmp := next_tmp(e)
     if base.kind == .Float {
         pred: string
         #partial switch instr.cmp {
