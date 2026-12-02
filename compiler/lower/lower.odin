@@ -64,6 +64,9 @@ Lowerer :: struct {
     // lower_run: lower only what is reachable; missing is the first procedure whose body is not checked.
     lazy:             bool,
     missing:          ^check.Proc_Info,
+    // The globals of #run data results: the constant, and blocks 1.. that all roots share.
+    run_roots:        map[^check.Run_Data]ir.Global,
+    run_blocks:       map[^check.Run_Data][]ir.Global,
 }
 
 @(private)
@@ -131,18 +134,29 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
         worklist         = make([dynamic]Work, context.temp_allocator),
         names            = make(map[^ast.Proc_Lit]string, context.temp_allocator),
         used_names       = make(map[string]int, context.temp_allocator),
+        run_roots        = make(map[^check.Run_Data]ir.Global, context.temp_allocator),
+        run_blocks       = make(map[^check.Run_Data][]ir.Global, context.temp_allocator),
     }
 }
 
-// Lowers the code of a #run and only the procedures and globals it can reach. ref is a procedure
-// __run(out: *result), or __run() for a void result. missing is the first reachable procedure
-// whose body is not checked (or has errors); then the module is incomplete.
-lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: ^check.Run_Info, allocator := context.allocator) -> (m: ^ir.Module, ref: ir.Proc_Ref, missing: ^check.Proc_Info) {
+// The module of a #run. ref is a procedure __run(out: *result), or __run() for a void result.
+// missing is the first reachable procedure whose body is not checked or has errors; then the
+// module is incomplete.
+Run_Module :: struct {
+    m:        ^ir.Module,
+    ref:      ir.Proc_Ref,
+    missing:  ^check.Proc_Info,
+    entities: []^check.Entity, // by ir.Global: the variable of the global; nil for other globals
+    lits:     []^ast.Proc_Lit, // by ir.Proc_Ref: the procedure literal; nil for __run
+}
+
+// Lowers the code of a #run and only the procedures and globals it can reach.
+lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: ^check.Run_Info, allocator := context.allocator) -> (r: Run_Module) {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
     context.allocator = allocator
     l := make_lowerer(file, checked)
     l.lazy = true
-    m = l.m
+    m := l.m
     init_names(&l)
     for lib in checked.libraries {
         append(&m.libraries, ir.Library{name = lib.name, system = lib.system})
@@ -151,7 +165,7 @@ lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: 
 
     body, body_ref := ir.make_proc(m, "__run_body", run.info.type)
     append(&l.worklist, Work{body, run.info})
-    ref = body_ref
+    ref := body_ref
     if run.result != types.t_void {
         // __run(out: *T) { out.* = __run_body(); }
         wt    := types.proc_type(&checked.table, {types.pointer_to(&checked.table, run.result)}, nil)
@@ -171,7 +185,81 @@ lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: 
             }
         }
     }
-    return m, ref, l.missing
+
+    r = {m = m, ref = ref, missing = l.missing}
+    r.entities = make([]^check.Entity, len(m.globals))
+    for e, g in l.globals {
+        r.entities[g] = e
+    }
+    r.lits = make([]^ast.Proc_Lit, len(m.procs))
+    for lit, p in l.proc_refs {
+        r.lits[p] = lit
+    }
+    return r
+}
+
+// The global of a constant whose value is #run data.
+@(private)
+run_data_global :: proc(l: ^Lowerer, data: ^check.Run_Data) -> ir.Global {
+    if g, ok := l.run_roots[data]; ok {
+        return g
+    }
+    append(&l.m.globals, ir.Global_Info{name = "run_data", type = data.blocks[0].type})
+    g := ir.Global(len(l.m.globals) - 1)
+    l.run_roots[data] = g
+    set_run_root(l, data, g)
+    return g
+}
+
+// Sets the data of g to block 0 of data. The other blocks are globals that all roots share.
+@(private)
+set_run_root :: proc(l: ^Lowerer, data: ^check.Run_Data, g: ir.Global) {
+    d := run_const_data(l, data.blocks[0], run_block_globals(l, data))
+    l.m.globals[g].data = d
+}
+
+// The globals of blocks 1.. of data. Index 0 is not used.
+@(private)
+run_block_globals :: proc(l: ^Lowerer, data: ^check.Run_Data) -> []ir.Global {
+    if globals, ok := l.run_blocks[data]; ok {
+        return globals
+    }
+    globals := make([]ir.Global, len(data.blocks))
+    for b, i in data.blocks[1:] {
+        append(&l.m.globals, ir.Global_Info{name = "run_data", type = b.type})
+        globals[i + 1] = ir.Global(len(l.m.globals) - 1)
+    }
+    l.run_blocks[data] = globals
+    for b, i in data.blocks[1:] {
+        // run_const_data can add globals, so the element is found after it.
+        d := run_const_data(l, b, globals)
+        l.m.globals[globals[i + 1]].data = d
+    }
+    return globals
+}
+
+// The bytes and relocations of one block of a #run result. globals has the global of each block.
+@(private)
+run_const_data :: proc(l: ^Lowerer, b: check.Run_Block, globals: []ir.Global) -> ^ir.Const_Data {
+    d := new(ir.Const_Data)
+    d.bytes = b.bytes
+    d.relocs = make([]ir.Data_Reloc, len(b.relocs))
+    for r, i in b.relocs {
+        target: ir.Value
+        addend := r.addend
+        switch r.kind {
+        case .Block:
+            assert(r.block > 0)
+            target = globals[r.block]
+        case .Global:
+            target = global_ref(l, r.global)
+        case .Proc:
+            target = proc_ref(l, r.lit)
+            addend = 0
+        }
+        d.relocs[i] = {offset = r.offset, target = target, addend = addend}
+    }
+    return d
 }
 
 // The IR procedure of lit. The first use makes it and queues its body.
@@ -232,6 +320,12 @@ global_ref :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Global {
     g := ir.Global(len(l.m.globals) - 1)
     l.globals[e] = g
 
+    if e.run != nil {
+        if e.run.data != nil {
+            set_run_root(l, e.run.data, g)
+        }
+        return g
+    }
     value: ir.Value
     d := e.decl
     if e.index < len(d.values) {

@@ -1029,12 +1029,12 @@ lower_run_reachable_only :: proc(t: ^testing.T) {
     eval :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnostics, user_data: rawptr) -> check.Run_Outcome {
         rec := (^Record)(user_data)
         rec.calls += 1
-        m, _, missing := lower_run(run.file, check.session_output(s), run)
-        if missing != nil {
+        r := lower_run(run.file, check.session_output(s), run)
+        if r.missing != nil {
             append(&rec.missing, "missing")
-            return {missing = missing}
+            return {missing = r.missing}
         }
-        for p in m.procs {
+        for p in r.m.procs {
             append(&rec.procs, p.name)
         }
         run.value = i128(1)

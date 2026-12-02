@@ -143,6 +143,7 @@ Entity :: struct {
     overloads:        [dynamic]^Entity, // Overload_Set: the members in declaration order
     overload_set:     ^Entity,          // the set that declares this procedure; nil when the name has one procedure
     library:          ^Library,         // Library
+    run:              ^Run_Info,        // Const, Var: a #run whose result is global data
 }
 
 // A C library from #library (a file path without extension) or #system_library (a name).
@@ -392,6 +393,7 @@ Checker :: struct {
     entity_waiters:      map[^Entity][dynamic]^Task,
     type_waiters:        map[^types.Type][dynamic]^Task,
     proc_waiters:        map[^Proc_Info][dynamic]^Task,
+    implicit_runs:       map[^ast.Node]^ast.Directive, // by initializer of a global variable
     name_waiters:        [dynamic]^Task,
     open_producers:      int,
     yielded:             bool,
@@ -493,6 +495,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         entity_waiters      = make(map[^Entity][dynamic]^Task),
         type_waiters        = make(map[^types.Type][dynamic]^Task),
         proc_waiters        = make(map[^Proc_Info][dynamic]^Task),
+        implicit_runs       = make(map[^ast.Node]^ast.Directive),
         name_waiters        = make([dynamic]^Task),
         active_types        = make([dynamic]^types.Type),
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
@@ -966,6 +969,15 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         e.value = op.value
         return
     case .Value:
+        if run := run_data_of(c.out, value); run != nil {
+            if declared != nil && declared != op.type {
+                mismatch(c, value.span, op.type, declared)
+                return
+            }
+            e.type = op.type
+            e.run = run
+            return
+        }
         if lit := resolve_const_proc_lit(c, value); lit != nil {
             e.kind = .Proc
             e.proc_lit = lit
@@ -1055,8 +1067,9 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         return
     }
     if e.owner == nil && !is_const_default_expr(c, value, op) {
-        // @Incomplete: non-constant global initializers need #run.
-        error(c, value.span, "the value of a global variable must be a constant")
+        if !run_global_init(c, e, value, &op) {
+            return
+        }
     }
     if declared != nil {
         convert(c, &op, declared, value)

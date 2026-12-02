@@ -473,6 +473,9 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     }
     switch e.kind {
     case .Const:
+        if e.run != nil {
+            return {mode = .Value, type = e.type}
+        }
         return {mode = .Const, type = e.type, value = e.value}
     case .Var, .Field_Alias:
         if e.owner != nil && c.proc_info != nil && c.proc_info.is_run && e.owner != c.proc_info.lit {
@@ -2350,7 +2353,7 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
     }
 
     if !types.is_record(tu) {
-        error(c, v.span, "a literal .{...} needs a struct type, found %s", type_name(t))
+        error(c, v.span, "a literal %s needs a struct type, found %s", ".{...}", type_name(t))
         check_elems(c, v.elems)
         return invalid()
     }
@@ -2767,11 +2770,12 @@ is_const_default_node :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     case ^ast.Proc_Lit:
         return true
     case ^ast.Ident:
+        // A constant with #run data is not a constant value.
         e := c.out.uses[v]
-        return e != nil && (e.kind == .Const || e.kind == .Proc)
+        return e != nil && ((e.kind == .Const && e.run == nil) || e.kind == .Proc)
     case ^ast.Selector:
         e := c.out.module_selectors[v]
-        return e != nil && (e.kind == .Const || e.kind == .Proc)
+        return e != nil && ((e.kind == .Const && e.run == nil) || e.kind == .Proc)
     case ^ast.Compound_Lit:
         for elem in v.elems {
             val := elem

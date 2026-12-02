@@ -233,6 +233,9 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         if v.name == "procedure_of_call" {
             return proc_ref(l, l.checked.proc_of_call[v])
         }
+        if run := check.run_data_of(l.checked, v); run != nil {
+            return emit(l, {op = .Load, type = t}, run_data_global(l, run.data))
+        }
     case ^ast.Cast:
         from := final_type(l, v.expr)
         if types.underlying(from).kind == .Relative_Ptr && types.underlying(t).kind == .Pointer {
@@ -488,6 +491,9 @@ var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
     if e.kind == .Context {
         return l.ctx
     }
+    if e.kind == .Const && e.run != nil {
+        return run_data_global(l, e.run.data)
+    }
     if e.owner == nil {
         return global_ref(l, e)
     }
@@ -520,6 +526,10 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return lower_field_alias_addr(l, e)
         }
         return var_addr(l, e)
+    case ^ast.Directive:
+        if run := check.run_data_of(l.checked, v); run != nil {
+            return run_data_global(l, run.data)
+        }
     case ^ast.Deref:
         et := type_of(l, v.expr)
         if types.underlying(et).kind == .Relative_Ptr {
@@ -604,8 +614,10 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
             return has_address(l, chosen)
         }
     case ^ast.Ident:
-        k := l.checked.uses[v].kind
-        return k == .Var || k == .Field_Alias || k == .Context
+        e := l.checked.uses[v]
+        return e.kind == .Var || e.kind == .Field_Alias || e.kind == .Context || e.run != nil
+    case ^ast.Directive:
+        return check.run_data_of(l.checked, v) != nil
     case ^ast.Deref:
         return true
     case ^ast.Index:

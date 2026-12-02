@@ -211,3 +211,65 @@ proc_display_name :: proc(c: ^Checker, info: ^Proc_Info) -> string {
     }
     return "a procedure literal"
 }
+
+// The #run with a data result that n names: the directive, or a constant declared with it.
+run_data_of :: proc(out: ^Checked_File, n: ^ast.Node) -> ^Run_Info {
+    run: ^Run_Info
+    #partial switch v in n.derived {
+    case ^ast.Paren:
+        return run_data_of(out, v.expr)
+    case ^ast.Directive:
+        run = out.runs[v]
+    case ^ast.Ident:
+        if e := out.uses[v]; e != nil && e.kind == .Const {
+            run = e.run
+        }
+    case ^ast.Selector:
+        if e, ok := out.module_selectors[v]; ok && e.kind == .Const {
+            run = e.run
+        }
+    }
+    if run != nil && run.data != nil {
+        return run
+    }
+    return nil
+}
+
+// A global variable whose initializer is not a constant: the initializer runs as an implicit #run.
+// A scalar result becomes the constant value of the initializer; other results become the data of
+// the global. Returns false on an error or a yield.
+@(private)
+run_global_init :: proc(c: ^Checker, e: ^Entity, value: ^ast.Node, op: ^Operand) -> bool {
+    if run := run_data_of(c.out, value); run != nil {
+        e.run = run
+        return true
+    }
+    if op.mode == .No_Value || op.mode == .Type || op.mode == .Overloaded {
+        // The checks after this give the error.
+        return true
+    }
+    d := c.implicit_runs[value]
+    if d == nil {
+        d = ast.new_node(ast.Directive, value.span)
+        d.name = "run"
+        d.operand = value
+        c.implicit_runs[value] = d
+    }
+    res := check_run(c, d)
+    if c.yielded || res.mode == .Invalid {
+        return false
+    }
+    run := c.out.runs[d]
+    if res.mode == .Const {
+        c.out.values[value] = res.value
+        op.mode = .Const
+        op.value = res.value
+        return true
+    }
+    if run.result != op.type {
+        error(c, value.span, "the initializer has the type %s, but its #run result has the type %s", type_name(op.type), type_name(run.result))
+        return false
+    }
+    e.run = run
+    return true
+}

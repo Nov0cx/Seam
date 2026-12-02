@@ -46,10 +46,11 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     }
     defer vmem.arena_destroy(&arena)
 
-    m, ref, missing := lower.lower_run(run.file, checked, run, vmem.arena_allocator(&arena))
-    if missing != nil {
-        return {missing = missing}
+    rm := lower.lower_run(run.file, checked, run, vmem.arena_allocator(&arena))
+    if rm.missing != nil {
+        return {missing = rm.missing}
     }
+    m, ref := rm.m, rm.ref
 
     mach: interp.Machine
     defer interp.machine_destroy(&mach)
@@ -67,7 +68,7 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
         ok = interp.machine_call(&mach, ref, args)
     }
     if ok && out != 0 {
-        ok = read_result(&mach, run, out, diags)
+        ok = read_result(&mach, &rm, run, out, diags, &checked.table)
     }
     if !ok {
         diag.add(diags, .Note, run.file, run.node.span, "while running this #run")
@@ -77,7 +78,7 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
 
 // Copies the result at addr out of the machine.
 @(private)
-read_result :: proc(mach: ^interp.Machine, run: ^check.Run_Info, addr: uintptr, diags: ^diag.Diagnostics) -> bool {
+read_result :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, run: ^check.Run_Info, addr: uintptr, diags: ^diag.Diagnostics, table: ^types.Table) -> bool {
     t := types.underlying(run.result)
     #partial switch t.kind {
     case .Bool:
@@ -104,9 +105,9 @@ read_result :: proc(mach: ^interp.Machine, run: ^check.Run_Info, addr: uintptr, 
         run.value = strings.clone(string(raw.data[:raw.len]))
         return true
     }
-    // @Incomplete: results that become global data.
-    diag.error(diags, run.file, run.node.span, "a #run result of type '%s' is not supported yet", types.to_string(run.result, context.temp_allocator))
-    return false
+    data, ok := serialize(mach, rm, run, addr, diags, table)
+    run.data = data
+    return ok
 }
 
 @(private)
