@@ -15,9 +15,10 @@ import "seam:compiler/types"
 DEFAULT_MAX_CALL_DEPTH :: 1024
 
 Options :: struct {
-    max_call_depth: int, // 0 uses DEFAULT_MAX_CALL_DEPTH
-    max_steps:      i64, // executed instructions; 0: no limit
-    max_memory:     int, // bytes of globals, strings and dynamic arrays; 0: no limit
+    max_call_depth: int,              // 0 uses DEFAULT_MAX_CALL_DEPTH
+    max_steps:      i64,              // executed instructions; 0: no limit
+    max_memory:     int,              // bytes of globals, strings and dynamic arrays; 0: no limit
+    resolver:       Foreign_Resolver, // #foreign calls; without resolve they are an error
 }
 @(private = "file")
 Raw_Slice :: struct {
@@ -62,7 +63,7 @@ Proc_Layout :: struct {
     tuples:       []Tuple_Layout,
 }
 
-@(private = "file")
+@(private)
 Frame :: struct {
     p:        ^ir.Proc,
     regs:     []Reg_Value,
@@ -90,6 +91,8 @@ Machine :: struct {
     string_ptrs:    []uintptr,
     layouts:        []Proc_Layout,
     frames:         [dynamic]Frame,
+    resolver:       Foreign_Resolver,
+    foreign_fns:    map[ir.Proc_Ref]rawptr,
 }
 
 // Finds and runs 'main' in m. Output from Print goes to out.
@@ -134,6 +137,7 @@ machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, ou
         max_call_depth = opts.max_call_depth > 0 ? opts.max_call_depth : DEFAULT_MAX_CALL_DEPTH,
         max_steps      = opts.max_steps,
         max_memory     = opts.max_memory,
+        resolver       = opts.resolver,
     }
     if vmem.arena_init_growing(&mach.data_arena) != nil || vmem.arena_init_growing(&mach.stack_arena) != nil {
         diag.error(diags, m.file, {0, 0}, "out of memory")
@@ -388,6 +392,9 @@ write_const_mem :: proc(interp: ^Machine, addr: uintptr, val: ir.Value, t: ^type
 
 @(private = "file")
 build_proc_layout :: proc(p: ^ir.Proc, alloc: mem.Allocator) -> Proc_Layout {
+    if ir.is_foreign(p) {
+        return {}
+    }
     layout := Proc_Layout{
         slot_offsets = make([]int, len(p.slots), alloc),
         slots_align  = 1,
@@ -629,8 +636,10 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             }
             callee_ref := ir.Proc_Ref(bits - 1)
             if callee := interp.m.procs[callee_ref]; ir.is_foreign(callee) {
-                // @Incomplete: #foreign calls through libffi (phase 2).
-                return runtime_error(interp, instr.span, "cannot call the #foreign procedure '%s' in the interpreter; foreign calls need libffi (phase 2)", callee.c_name)
+                if !call_foreign(interp, frame, callee_ref, callee, instr) {
+                    return false
+                }
+                continue
             }
             dst := instr.dst != ir.NO_REG ? &frame.regs[instr.dst] : nil
             if !push_frame(interp, callee_ref, frame, instr.args[1:], dst, instr.type, instr.span) {
@@ -1199,7 +1208,7 @@ write_reg :: proc(interp: ^Machine, src_frame: ^Frame, dst: ^Reg_Value, val: ir.
     }
 }
 
-@(private = "file")
+@(private)
 store_aggregate :: proc(interp: ^Machine, frame: ^Frame, addr: uintptr, val: ir.Value, t: ^types.Type) {
     #partial switch x in val {
     case ir.Zero:
@@ -1214,7 +1223,7 @@ store_aggregate :: proc(interp: ^Machine, frame: ^Frame, addr: uintptr, val: ir.
     }
 }
 
-@(private = "file")
+@(private)
 eval_scalar :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value, t: ^types.Type) -> u64 {
     switch x in val {
     case ir.Reg:
@@ -1343,7 +1352,7 @@ field_offset :: proc(base: ^types.Type, index: int) -> int {
     return index * 8
 }
 
-@(private = "file")
+@(private)
 runtime_error :: proc(interp: ^Machine, span: source.Span, format: string, args: ..any) -> bool {
     file := interp.m.file
     if len(interp.frames) > 0 && interp.frames[len(interp.frames) - 1].p.file != nil {
@@ -1353,7 +1362,7 @@ runtime_error :: proc(interp: ^Machine, span: source.Span, format: string, args:
     return false
 }
 
-@(private = "file")
+@(private)
 int_base :: proc(t: ^types.Type) -> ^types.Type {
     u := types.underlying(t)
     if u.kind == .Enum {
@@ -1365,7 +1374,7 @@ int_base :: proc(t: ^types.Type) -> ^types.Type {
     return u
 }
 
-@(private = "file")
+@(private)
 is_aggregate :: proc(t: ^types.Type) -> bool {
     #partial switch types.underlying(t).kind {
     case .Struct, .Union, .Array, .String, .Slice, .Dynamic_Array:
@@ -1374,7 +1383,7 @@ is_aggregate :: proc(t: ^types.Type) -> bool {
     return false
 }
 
-@(private = "file")
+@(private)
 mask_for_size :: proc(size: int) -> u64 {
     switch size {
     case 1:

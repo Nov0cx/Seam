@@ -87,6 +87,7 @@ check_timed :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Dia
     if o.run_eval == nil {
         comptime.install(&o, &state)
     }
+    defer comptime.destroy(&state)
     if timings == nil || !timings.enabled {
         return check.check_file(file, root, diags, allocator, o)
     }

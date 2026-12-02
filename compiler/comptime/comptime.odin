@@ -18,11 +18,12 @@ DEFAULT_MAX_STEPS  :: 250_000_000
 DEFAULT_MAX_MEMORY :: 1 << 30
 
 State :: struct {
-    out:  io.Writer, // where print in #run code writes
-    opts: interp.Options,
+    out:   io.Writer, // where print in #run code writes
+    opts:  interp.Options,
+    cache: Foreign_Cache,
 }
 
-// Sets the #run callback of opts. state must live until check_file returns.
+// Sets the #run callback of opts. state must live until check_file returns; then call destroy.
 install :: proc(opts: ^check.Options, state: ^State) {
     if state.opts.max_steps == 0 {
         state.opts.max_steps = DEFAULT_MAX_STEPS
@@ -30,6 +31,7 @@ install :: proc(opts: ^check.Options, state: ^State) {
     if state.opts.max_memory == 0 {
         state.opts.max_memory = DEFAULT_MAX_MEMORY
     }
+    state.opts.resolver = {resolve_foreign, state}
     opts.run_eval = evaluate
     opts.run_user_data = state
 }
@@ -70,6 +72,7 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     if ok && out != 0 {
         ok = read_result(&mach, &rm, run, out, diags, &checked.table)
     }
+    flush_c_output(state)
     if !ok {
         diag.add(diags, .Note, run.file, run.node.span, "while running this #run")
     }

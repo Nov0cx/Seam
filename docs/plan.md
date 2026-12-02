@@ -272,7 +272,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Results become constants or global data; pointers inside results are written as relocated data
   - [x] Global variables with initializers that are not constant run through `#run` (`@Incomplete` in `check/check.odin`)
   - [x] `libffi` in `vendor/libffi/` (Windows x64, Linux x64) and an Odin binding
-  - [ ] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
+  - [x] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
   - [ ] `#run` code gets a compile-time context whose allocators belong to the interpreter
 - [ ] `#compile_time` procedures; `#assert`
 - [ ] Reflection: full `Type_Info`, `type_info(T)`

@@ -259,11 +259,12 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         return true
     }
 
-    // A C file next to the program becomes a static library that '#library' finds.
+    // A C file next to the program becomes a static library that '#library' finds, and with
+    // '// suite: dynamic-library' also a dynamic library for #foreign calls in #run.
     library_paths: []string
     c_path := strings.concatenate({strings.trim_suffix(path, ".sm"), ".c"}, alloc)
     if have_clang && os.exists(c_path) {
-        if lib_err := build_c_library(clang_exe, c_path, tmp_dir, alloc); lib_err != "" {
+        if lib_err := build_c_library(clang_exe, c_path, tmp_dir, has_suite_marker(file.text, "dynamic-library"), alloc); lib_err != "" {
             add_failure(s, path, "c-library", lib_err, out_alloc)
             return false
         }
@@ -280,6 +281,7 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     run_out    := strings.builder_make(alloc)
     run_state  := comptime.State{out = strings.to_writer(&run_out)}
     comptime.install(&check_opts, &run_state)
+    defer comptime.destroy(&run_state)
     checked := check.check_file(file, root, &diags, alloc, check_opts)
     if diags.error_count > 0 {
         add_failure(s, path, "check", strings.trim_space(diag.to_string(&diags, alloc)), out_alloc)
@@ -354,7 +356,7 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
 // Compiles c_path with clang into a static library in out_dir: <name>.lib made by llvm-lib on Windows,
 // <name>.a made by llvm-ar on other systems. The archive tool is next to clang.
 @(private = "file")
-build_c_library :: proc(clang_exe, c_path, out_dir: string, alloc: runtime.Allocator) -> (err_msg: string) {
+build_c_library :: proc(clang_exe, c_path, out_dir: string, shared: bool, alloc: runtime.Allocator) -> (err_msg: string) {
     _, file_name := os.split_path(c_path)
     stem         := strings.trim_suffix(file_name, ".c")
     obj_ext      := ODIN_OS == .Windows ? ".obj" : ".o"
@@ -382,17 +384,34 @@ build_c_library :: proc(clang_exe, c_path, out_dir: string, alloc: runtime.Alloc
         tool, _ = os.join_path({clang_dir, tool_name}, alloc)
     }
     when ODIN_OS == .Windows {
-        return run({tool, "/nologo", strings.concatenate({"/out:", lib}, alloc), obj}, alloc)
+        msg := run({tool, "/nologo", strings.concatenate({"/out:", lib}, alloc), obj}, alloc)
     } else {
-        return run({tool, "rcs", lib, obj}, alloc)
+        msg := run({tool, "rcs", lib, obj}, alloc)
+    }
+    if msg != "" || !shared {
+        return msg
+    }
+    base, _ := os.join_path({out_dir, stem}, alloc)
+    when ODIN_OS == .Windows {
+        // The import library gets another name, so it does not replace the static library.
+        implib := strings.concatenate({"-Wl,/implib:", base, "_dll.lib"}, alloc)
+        return run({clang_exe, "-shared", "-O1", "-Wall", "-Werror", c_path, "-o", strings.concatenate({base, ".dll"}, alloc), implib}, alloc)
+    } else {
+        return run({clang_exe, "-shared", "-fPIC", "-O1", "-Wall", "-Werror", c_path, "-o", strings.concatenate({base, ".so"}, alloc)}, alloc)
     }
 }
 
 // True when a line of text is '// suite: llvm-only'. Such a program calls C and runs only as an LLVM build.
 is_llvm_only :: proc(text: string) -> bool {
+    return has_suite_marker(text, "llvm-only")
+}
+
+// True when a line of text is '// suite: <marker>'.
+has_suite_marker :: proc(text, marker: string) -> bool {
     rest := text
     for line in strings.split_lines_iterator(&rest) {
-        if strings.trim_space(line) == "// suite: llvm-only" {
+        l := strings.trim_space(line)
+        if strings.has_prefix(l, "// suite: ") && l[len("// suite: "):] == marker {
             return true
         }
     }
@@ -506,6 +525,7 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
         run_out    := strings.builder_make(alloc)
         run_state  := comptime.State{out = strings.to_writer(&run_out)}
         comptime.install(&check_opts, &run_state)
+        defer comptime.destroy(&run_state)
         check.check_file(file, root, &diags, alloc, check_opts)
     }
 
