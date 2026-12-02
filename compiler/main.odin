@@ -30,9 +30,10 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>
     run <file> [-- args]  build a program through LLVM, run it with args and return its exit code
                         flags: as build
-    build <file>        compile a program through LLVM to an executable
-                        flags: -o <exe>, -release (-O2), -clang <path>, -keep-ll, -module-path <dir>,
-                        -library-path <dir>
+    build <file>        compile a program through LLVM to an executable or a library
+                        flags: -o <path>, -build-mode exe|dll|lib, -release (-O2), -clang <path>, -keep-ll,
+                        -module-path <dir>, -library-path <dir>
+                        dll: shared library (.dll, .so, .dylib); lib: static library (.lib, .a)
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
                         flags: -clang <path>, -module-path <dir>, -update-golden
 
@@ -418,6 +419,23 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
             }
             i += 1
             b.opts.output_path = args[i]
+        case "-build-mode":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -build-mode requires exe, dll or lib")
+                return {}, false
+            }
+            i += 1
+            switch args[i] {
+            case "exe":
+                b.opts.mode = .Executable
+            case "dll", "shared":
+                b.opts.mode = .Shared_Library
+            case "lib", "static":
+                b.opts.mode = .Static_Library
+            case:
+                fmt.eprintfln("error: unknown build mode '%s'; expected exe, dll or lib", args[i])
+                return {}, false
+            }
         case "-clang":
             if i + 1 >= len(args) {
                 fmt.eprintln("error: -clang requires a path")
@@ -457,14 +475,15 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
         fmt.eprintfln("error: %s requires an input file", command)
         return {}, false
     }
+    if command == "run" && b.opts.mode != .Executable {
+        fmt.eprintln("error: run builds only executables; use build for a library")
+        return {}, false
+    }
     if b.opts.output_path == "" {
         base := os.base(b.path)
         ext  := os.ext(base)
         stem := ext != "" ? base[:len(base) - len(ext)] : base
-        exe  := stem
-        when ODIN_OS == .Windows {
-            exe = fmt.aprintf("%s.exe", stem)
-        }
+        exe  := default_output_name(stem, b.opts.mode)
         b.opts.output_path = exe
         if command == "run" {
             // One directory per compiler process, so that two runs do not write the same files.
@@ -481,7 +500,32 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
     return b, true
 }
 
-// Parses, checks, lowers and builds an executable with one arena per phase.
+// The output file name for stem in the convention of the host: foo.exe, foo.dll and foo.lib on
+// Windows; foo, libfoo.so (libfoo.dylib on macOS) and libfoo.a elsewhere.
+default_output_name :: proc(stem: string, mode: llvm.Build_Mode) -> string {
+    when ODIN_OS == .Windows {
+        switch mode {
+        case .Executable:
+            return fmt.aprintf("%s.exe", stem)
+        case .Shared_Library:
+            return fmt.aprintf("%s.dll", stem)
+        case .Static_Library:
+            return fmt.aprintf("%s.lib", stem)
+        }
+    } else {
+        switch mode {
+        case .Executable:
+            return stem
+        case .Shared_Library:
+            return fmt.aprintf("lib%s.%s", stem, ODIN_OS == .Darwin ? "dylib" : "so")
+        case .Static_Library:
+            return fmt.aprintf("lib%s.a", stem)
+        }
+    }
+    return stem
+}
+
+// Parses, checks, lowers and builds an executable or a library with one arena per phase.
 build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options, paths: Search_Paths, timings: ^Timings) -> bool {
     source_alloc := context.allocator
 

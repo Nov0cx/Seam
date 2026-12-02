@@ -1244,3 +1244,109 @@ main :: () {
     testing.expect(t, strings.contains(text, `= internal global <{ ptr, [8 x i8], ptr }> <{ ptr getelementptr (i8, ptr @seam.g.`), text)
     testing.expect(t, strings.contains(text, `.target, i64 8), [8 x i8] c"\03\00\00\00\00\00\00\00", ptr @`), text)
 }
+
+// Shared and static libraries: a C program calls the #export procedures. The library has no main,
+// keeps a global, calls a Seam procedure through push_context and needs the C runtime (string compare).
+@(test)
+shared_and_static_libraries :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    clang, _, clang_err := find_clang("", context.temp_allocator)
+    if clang_err != "" {
+        return
+    }
+    m := compile_to_ir(t, `
+calls: s64;
+ctx: Context;
+
+square :: (x: s64) -> s64 { return x * x; }
+
+lib_add :: (a: s32, b: s32) -> s32 #export #c_call {
+    calls += 1;
+    return a + b;
+}
+
+sum_squares :: (values: *s64, count: s64) -> s64 #export "lib_sum_squares" #c_call {
+    calls += 1;
+    total: s64 = 0;
+    push_context ctx {
+        for i: 0..<count  total += square((values + i).*);
+    }
+    return total;
+}
+
+lib_is_seam :: (name: *u8, count: s64) -> bool #export #c_call {
+    s: string;
+    s.data = name;
+    s.count = count;
+    return s == "seam";
+}
+
+lib_calls :: () -> s64 #export #c_call { return calls; }
+`, "lib.sm")
+    host :: `#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+int32_t lib_add(int32_t a, int32_t b);
+int64_t lib_sum_squares(int64_t *values, int64_t count);
+bool lib_is_seam(const char *name, int64_t count);
+int64_t lib_calls(void);
+int main(void) {
+    int64_t v[3] = {1, 2, 3};
+    int32_t sum = lib_add(2, 3);
+    int64_t squares = lib_sum_squares(v, 3);
+    printf("%d %lld %d %d %lld\n", sum, (long long)squares, lib_is_seam("seam", 4), lib_is_seam("sea", 3), (long long)lib_calls());
+    return 0;
+}
+`
+    dir := make_test_dir(t, "libraries")
+    defer os.remove_all(dir)
+    host_c, _ := os.join_path({dir, "host.c"}, context.temp_allocator)
+    testing.expect(t, os.write_entire_file(host_c, transmute([]byte)string(host)) == nil)
+
+    for mode in ([?]Build_Mode{.Shared_Library, .Static_Library}) {
+        for release in ([?]bool{false, true}) {
+            sub, _ := os.join_path({dir, fmt.tprintf("%v_%v", mode, release)}, context.temp_allocator)
+            testing.expect(t, os.make_directory(sub) == nil)
+            name: string
+            when ODIN_OS == .Windows {
+                name = mode == .Shared_Library ? "lib.dll" : "lib.lib"
+            } else {
+                name = mode == .Shared_Library ? "liblib.so" : "liblib.a"
+            }
+            lib_path, _ := os.join_path({sub, name}, context.temp_allocator)
+            exe_path, _ := os.join_path({sub, ODIN_OS == .Windows ? "host.exe" : "host"}, context.temp_allocator)
+
+            diags: diag.Diagnostics
+            diag.init(&diags)
+            err_msg, ok := build_module(m, &diags, Build_Options{output_path = lib_path, mode = mode, release = release})
+            if !ok {
+                testing.fail_now(t, diags.error_count > 0 ? diag.to_string(&diags) : err_msg)
+            }
+
+            cmd := make([dynamic]string)
+            append(&cmd, clang, host_c, "-o", exe_path)
+            when ODIN_OS == .Windows {
+                // A DLL build writes the import library lib.lib next to lib.dll.
+                append(&cmd, mode == .Shared_Library ? strings.concatenate({lib_path[:len(lib_path) - len(".dll")], ".lib"}) : lib_path)
+            } else {
+                if mode == .Shared_Library {
+                    append(&cmd, strings.concatenate({"-L", sub}), "-llib", strings.concatenate({"-Wl,-rpath,", sub}))
+                } else {
+                    append(&cmd, lib_path)
+                }
+            }
+            state, _, stderr, err := os.process_exec({command = cmd[:]}, context.temp_allocator)
+            if err != nil || state.exit_code != 0 {
+                testing.fail_now(t, fmt.tprintf("%v: linking the C host failed:\n%s", mode, string(stderr)))
+            }
+
+            run_state, stdout, stderr2, run_err := os.process_exec({command = {exe_path}}, context.temp_allocator)
+            if run_err != nil || run_state.exit_code != 0 {
+                testing.fail_now(t, fmt.tprintf("%v: the C host failed:\n%s", mode, string(stderr2)))
+            }
+            actual, _ := strings.replace_all(string(stdout), "\r\n", "\n")
+            testing.expect_value(t, actual, "5 14 1 0 2\n")
+        }
+    }
+}

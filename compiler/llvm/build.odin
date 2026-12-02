@@ -24,8 +24,15 @@ Build_Timings :: struct {
     clang:   time.Duration, // clang discovery, compilation and linking
 }
 
+Build_Mode :: enum u8 {
+    Executable,
+    Shared_Library, // .dll on Windows, .so on Linux, .dylib on macOS
+    Static_Library, // .lib on Windows, .a elsewhere
+}
+
 Build_Options :: struct {
     output_path: string,
+    mode:        Build_Mode,
     clang_path:  string,         // empty searches PATH
     runtime_c:   string,         // empty searches next to the compiler and in the working directory
     cache_dir:   string,         // empty uses a directory inside the OS temp directory
@@ -97,7 +104,9 @@ parse_clang_version :: proc(output: string) -> (version: Clang_Version, ok: bool
     return Clang_Version{major = major, minor = minor, patch = patch, raw = raw}, true
 }
 
-// Emits LLVM IR for m, compiles and caches the C runtime, and links an executable with clang.
+// Emits LLVM IR for m, compiles and caches the C runtime, and links an executable or a library with clang.
+// A library has no entry point and exports the #export procedures. A static library holds the
+// object of m and the C runtime, but not the libraries of #library and #system_library.
 // Returns an empty error string on success, or a diagnostic/build error message.
 // Compiler errors on m (such as a missing or invalid main) are added to diags.
 build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Options, allocator := context.allocator) -> (err_msg: string, ok: bool) {
@@ -123,7 +132,8 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         t0 = time.tick_now()
     }
     ir_text, emit_ok := emit_module(m, diags, Emit_Options{
-        emit_entry_point = true,
+        emit_entry_point = opts.mode == .Executable,
+        shared_library   = opts.mode == .Shared_Library,
         emit_debug       = !opts.release,
         release          = opts.release,
     }, context.temp_allocator)
@@ -145,7 +155,8 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         return strings.clone(rt_err, allocator), false
     }
 
-    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, context.temp_allocator)
+    pic                    := opts.mode == .Shared_Library && ODIN_OS != .Windows
+    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, pic, context.temp_allocator)
     if opts.timings != nil {
         opts.timings.runtime += time.tick_since(t0)
     }
@@ -180,7 +191,7 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         os.remove(ll_path)
     }
 
-    cmd := make([dynamic]string, 0, 12, context.temp_allocator)
+    cmd := make([dynamic]string, 0, 16, context.temp_allocator)
     append(&cmd, clang_exe)
     append(&cmd, opts.release ? "-O2" : "-O0")
     if !opts.release {
@@ -188,29 +199,83 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     }
     append(&cmd, "-Wno-override-module")
     append(&cmd, ll_path)
-    append(&cmd, runtime_obj)
-    append_library_args(&cmd, m.libraries[:])
-    append(&cmd, "-o")
-    append(&cmd, opts.output_path)
+
+    obj_path: string
+    switch opts.mode {
+    case .Executable:
+        append(&cmd, runtime_obj)
+        append_library_args(&cmd, m.libraries[:])
+        append(&cmd, "-o", opts.output_path)
+    case .Shared_Library:
+        append(&cmd, "-shared")
+        if pic {
+            append(&cmd, "-fPIC")
+        }
+        append(&cmd, runtime_obj)
+        append_library_args(&cmd, m.libraries[:])
+        append(&cmd, "-o", opts.output_path)
+    case .Static_Library:
+        obj_path = fmt.tprintf("%s.%s", ll_path[:len(ll_path) - len(".ll")], ODIN_OS == .Windows ? "obj" : "o")
+        append(&cmd, "-c", "-o", obj_path)
+    }
+    defer if obj_path != "" {
+        os.remove(obj_path)
+    }
 
     if opts.timings != nil {
         t0 = time.tick_now()
     }
-    state, _, stderr, exec_err := os.process_exec({command = cmd[:]}, context.temp_allocator)
-    if opts.timings != nil {
+    defer if opts.timings != nil {
         opts.timings.clang += time.tick_since(t0)
     }
+    if msg := run_tool(cmd[:], allocator); msg != "" {
+        return msg, false
+    }
+    if opts.mode == .Static_Library {
+        if msg := make_static_library(clang_exe, opts.output_path, {obj_path, runtime_obj}, allocator); msg != "" {
+            return msg, false
+        }
+    }
+    return "", true
+}
+
+// Writes a static library of the objects with llvm-lib (Windows) or llvm-ar, which is taken from
+// the directory of clang_exe, else from PATH. An old file at lib_path is replaced.
+make_static_library :: proc(clang_exe, lib_path: string, objects: []string, allocator := context.allocator) -> (err_msg: string) {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+    tool_name    := ODIN_OS == .Windows ? "llvm-lib" : "llvm-ar"
+    tool         := tool_name
+    clang_dir, _ := os.split_path(clang_exe)
+    if clang_dir != "" {
+        tool, _ = os.join_path({clang_dir, tool_name}, context.temp_allocator)
+    }
+    // llvm-ar adds to an archive that exists.
+    os.remove(lib_path)
+    cmd := make([dynamic]string, 0, len(objects) + 3, context.temp_allocator)
+    when ODIN_OS == .Windows {
+        append(&cmd, tool, "/nologo", strings.concatenate({"/out:", lib_path}, context.temp_allocator))
+    } else {
+        append(&cmd, tool, "rcs", lib_path)
+    }
+    append(&cmd, ..objects)
+    return run_tool(cmd[:], allocator)
+}
+
+// Runs a tool. Returns an empty string on success, else an error with the output on stderr.
+@(private = "file")
+run_tool :: proc(cmd: []string, allocator := context.allocator) -> (err_msg: string) {
+    state, _, stderr, exec_err := os.process_exec({command = cmd}, context.temp_allocator)
     if exec_err != nil {
-        return fmt.aprintf("failed to start clang: %v", exec_err, allocator = allocator), false
+        return fmt.aprintf("cannot run '%s': %v", cmd[0], exec_err, allocator = allocator)
     }
     if state.exit_code != 0 {
         msg := strings.trim_space(string(stderr))
         if msg != "" {
-            return fmt.aprintf("clang failed (exit %d):\n%s", state.exit_code, msg, allocator = allocator), false
+            return fmt.aprintf("'%s' failed (exit %d):\n%s", cmd[0], state.exit_code, msg, allocator = allocator)
         }
-        return fmt.aprintf("clang failed (exit %d)", state.exit_code, allocator = allocator), false
+        return fmt.aprintf("'%s' failed (exit %d)", cmd[0], state.exit_code, allocator = allocator)
     }
-    return "", true
+    return ""
 }
 
 // Link arguments for the C libraries. A file path is passed as it is.
@@ -268,7 +333,7 @@ locate_runtime_c :: proc(explicit_path: string, allocator := context.allocator) 
 }
 
 @(private = "file")
-ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, release: bool, allocator := context.allocator) -> (obj_path: string, err_msg: string) {
+ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, release, pic: bool, allocator := context.allocator) -> (obj_path: string, err_msg: string) {
     cache_dir := cache_dir_opt
     if cache_dir == "" {
         tmp, err := os.temp_directory(context.temp_allocator)
@@ -288,7 +353,8 @@ ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, relea
 
     ext       := ODIN_OS == .Windows ? "obj" : "o"
     opt_tag   := release ? "O2" : "O0"
-    obj_name  := fmt.tprintf("seam_runtime_llvm%d_%s.%s", PINNED_LLVM_MAJOR, opt_tag, ext)
+    pic_tag   := pic ? "_pic" : ""
+    obj_name  := fmt.tprintf("seam_runtime_llvm%d_%s%s.%s", PINNED_LLVM_MAJOR, opt_tag, pic_tag, ext)
     obj, jerr := os.join_path({cache_dir, obj_name}, context.temp_allocator)
     if jerr != nil {
         return "", strings.clone("out of memory", allocator)
@@ -311,7 +377,14 @@ ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, relea
     if tjerr != nil {
         return "", strings.clone("out of memory", allocator)
     }
-    state, _, stderr, exec_err := os.process_exec({command = {clang_exe, "-c", opt_flag, runtime_c, "-o", tmp_obj}}, context.temp_allocator)
+    cmd := make([dynamic]string, 0, 8, context.temp_allocator)
+    append(&cmd, clang_exe, "-c", opt_flag)
+    if pic {
+        // Only the #export procedures leave a shared library.
+        append(&cmd, "-fPIC", "-fvisibility=hidden")
+    }
+    append(&cmd, runtime_c, "-o", tmp_obj)
+    state, _, stderr, exec_err := os.process_exec({command = cmd[:]}, context.temp_allocator)
     if exec_err != nil {
         os.remove(tmp_obj)
         return "", fmt.aprintf("failed to compile runtime with clang: %v", exec_err, allocator = allocator)
@@ -356,7 +429,8 @@ ensure_dir :: proc(dir: string) -> os.Error {
 @(private = "file")
 ll_path_for_output :: proc(output_path: string, allocator := context.allocator) -> string {
     ext := os.ext(output_path)
-    if ext == ".exe" || ext == ".out" {
+    switch ext {
+    case ".exe", ".out", ".dll", ".so", ".dylib", ".lib", ".a":
         return fmt.aprintf("%s.ll", output_path[:len(output_path) - len(ext)], allocator = allocator)
     }
     return fmt.aprintf("%s.ll", output_path, allocator = allocator)

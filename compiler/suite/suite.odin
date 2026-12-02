@@ -377,17 +377,7 @@ build_c_library :: proc(clang_exe, c_path, out_dir: string, shared: bool, alloc:
     if msg := run({clang_exe, "-c", "-O1", "-Wall", "-Werror", c_path, "-o", obj}, alloc); msg != "" {
         return msg
     }
-    clang_dir, _ := os.split_path(clang_exe)
-    tool_name    := ODIN_OS == .Windows ? "llvm-lib" : "llvm-ar"
-    tool         := tool_name
-    if clang_dir != "" {
-        tool, _ = os.join_path({clang_dir, tool_name}, alloc)
-    }
-    when ODIN_OS == .Windows {
-        msg := run({tool, "/nologo", strings.concatenate({"/out:", lib}, alloc), obj}, alloc)
-    } else {
-        msg := run({tool, "rcs", lib, obj}, alloc)
-    }
+    msg := llvm.make_static_library(clang_exe, lib, {obj}, alloc)
     if msg != "" || !shared {
         return msg
     }

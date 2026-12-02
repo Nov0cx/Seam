@@ -21,6 +21,7 @@ Debug_Format :: enum u8 {
 
 Emit_Options :: struct {
     emit_entry_point: bool, // generate C main() calling Seam main()
+    shared_library:   bool, // #export procedures are exported from a shared library
     emit_debug:       bool, // emit DICompileUnit, DIFile, DISubprogram, DILocation
     release:          bool, // sets isOptimized in DICompileUnit
     debug_format:     Debug_Format,
@@ -710,7 +711,16 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     param_entry := strings.to_string(e.b)
     e.b = out
 
-    strings.write_string(&e.b, p.export ? "define dso_local " : "define internal ")
+    if !p.export {
+        strings.write_string(&e.b, "define internal ")
+    } else if !e.opts.shared_library {
+        strings.write_string(&e.b, "define dso_local ")
+    } else if (e.opts.c_target == .Host ? host_c_target() : e.opts.c_target) == .Win64 {
+        strings.write_string(&e.b, "define dllexport ")
+    } else {
+        // Not dso_local: an ELF shared library symbol can be preempted.
+        strings.write_string(&e.b, "define ")
+    }
     write_abi_return_type(e, p.type, abi)
     strings.write_byte(&e.b, ' ')
     write_proc_name(&e.b, p)
