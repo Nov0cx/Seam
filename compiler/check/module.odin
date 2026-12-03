@@ -146,7 +146,6 @@ find_module_entry :: proc(c: ^Checker, name: string) -> (path: string, is_interf
     }
     saw_interface := false
     base          := os.base(name)
-    lower         := strings.to_lower(base, context.temp_allocator)
 
     for dir in c.search_paths {
         // Single-file module: <dir>/<Name>.sm
@@ -154,29 +153,20 @@ find_module_entry :: proc(c: ^Checker, name: string) -> (path: string, is_interf
             return strings.clone(cand), false, true
         }
 
-        // Folder module: <dir>/<Name>/module.sm, <dir>/<Name>/<name>.sm, or <dir>/<Name>/<Name>.sm
+        // Folder module: <dir>/<Name>/Module.sm or <dir>/<Name>/<Name>.sm
         mod_dir, derr := os.join_path({dir, name}, context.temp_allocator)
         if derr != nil || !os.is_directory(mod_dir) {
             continue
         }
-        if cand, err := os.join_path({mod_dir, "module.sm"}, context.temp_allocator); err == nil && is_regular_file(cand) {
+        if cand, err := os.join_path({mod_dir, "Module.sm"}, context.temp_allocator); err == nil && is_regular_file(cand) {
             return strings.clone(cand), false, true
         }
-        if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.sm", lower)}, context.temp_allocator); err == nil && is_regular_file(cand) {
+        if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.sm", base)}, context.temp_allocator); err == nil && is_regular_file(cand) {
             return strings.clone(cand), false, true
-        }
-        if base != lower {
-            if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.sm", base)}, context.temp_allocator); err == nil && is_regular_file(cand) {
-                return strings.clone(cand), false, true
-            }
         }
         // Check for an interface file (.smi) so we can give a clear message.
-        if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.smi", lower)}, context.temp_allocator); err == nil && is_regular_file(cand) {
+        if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.smi", base)}, context.temp_allocator); err == nil && is_regular_file(cand) {
             saw_interface = true
-        } else if base != lower {
-            if cand2, err2 := os.join_path({mod_dir, fmt.tprintf("%s.smi", base)}, context.temp_allocator); err2 == nil && is_regular_file(cand2) {
-                saw_interface = true
-            }
         }
     }
 

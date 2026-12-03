@@ -709,8 +709,8 @@ run_context_task :: proc(c: ^Checker) {
     fields     := make([dynamic]types.Field)
     defaults   := make([dynamic]Pending_Field_Default, context.temp_allocator)
     used_names := make(map[string]bool, context.temp_allocator)
-    append(&fields, types.Field{name = "thread_index", type = types.t_u32})
-    used_names["thread_index"] = true
+    append(&fields, types.Field{name = "ThreadIndex", type = types.t_u32})
+    used_names["ThreadIndex"] = true
 
     for ac in c.add_contexts {
         c.file = ac.file

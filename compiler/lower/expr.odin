@@ -293,7 +293,7 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return emit(l, {op = .Extract, type = t, index = string_field(v)}, x)
         }
         if base.kind == .Array {
-            if v.field.derived.(^ast.Ident).name == "count" {
+            if v.field.derived.(^ast.Ident).name == "Count" {
                 lower_expr(l, v.expr)
                 return ir.Const_Int{i128(base.len)}
             }
@@ -636,11 +636,11 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
 @(private)
 string_field :: proc(v: ^ast.Selector) -> int {
     switch v.field.derived.(^ast.Ident).name {
-    case "data":
+    case "Data":
         return 0
-    case "count":
+    case "Count":
         return 1
-    case "allocated":
+    case "Allocated":
         return 2
     }
     return 1

@@ -89,7 +89,7 @@ module_search_paths_and_precedence :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
 
     root := make_temp_project(t, "search", {
-        // Local modules/ next to program: single-file, folder/<lower>.sm, folder/module.sm, and override of -module-path.
+        // Local modules/ next to program: single-file, folder/<Name>.sm, folder/Module.sm, and override of -module-path.
         {
             "app/main.sm",
             `
@@ -97,7 +97,7 @@ Single :: #import "Single";
 Lower  :: #import "Lower";
 Jai    :: #import "Jai";
 Extra  :: #import "Extra";
-Std    :: #import "Std_Only";
+Std    :: #import "StdOnly";
 Over   :: #import "Override";
 
 main :: () {
@@ -105,26 +105,26 @@ main :: () {
     // Override resolves to local modules/ (V = 1), not -module-path (V = 2) or std (V = 3).
     arr: [Over.V] u8;
     _ = a;
-    _ = arr.count;
+    _ = arr.Count;
 }
 `,
         },
         {"app/modules/Single.sm", "V :: 10;\n"},
-        {"app/modules/Lower/lower.sm", "V :: 20;\n"},
-        {"app/modules/Jai/module.sm", "V :: 30;\n"},
-        {"app/modules/Override/override.sm", "V :: 1;\n"},
+        {"app/modules/Lower/Lower.sm", "V :: 20;\n"},
+        {"app/modules/Jai/Module.sm", "V :: 30;\n"},
+        {"app/modules/Override/Override.sm", "V :: 1;\n"},
         // -module-path directory.
-        {"extra_mods/Extra/extra.sm", "V :: 40;\n"},
-        {"extra_mods/Override/override.sm", "V :: 2;\n"},
-        {"extra_mods/Over_Std/over_std.sm", "V :: 2;\n"},
+        {"extra_mods/Extra/Extra.sm", "V :: 40;\n"},
+        {"extra_mods/Override/Override.sm", "V :: 2;\n"},
+        {"extra_mods/OverStd/OverStd.sm", "V :: 2;\n"},
         // Standard modules directory.
-        {"std_mods/Std_Only/std_only.sm", "V :: 50;\n"},
-        {"std_mods/Override/override.sm", "V :: 3;\n"},
-        {"std_mods/Over_Std/over_std.sm", "V :: 3;\n"},
+        {"std_mods/StdOnly/StdOnly.sm", "V :: 50;\n"},
+        {"std_mods/Override/Override.sm", "V :: 3;\n"},
+        {"std_mods/OverStd/OverStd.sm", "V :: 3;\n"},
         // Interface-only module should produce a clear message.
-        {"app/modules/Iface/iface.smi", "#interface Iface;\n"},
+        {"app/modules/Iface/Iface.smi", "#interface Iface;\n"},
         {"app/use_iface.sm", "#import \"Iface\";\n"},
-        {"app/use_missing.sm", "#import \"Does_Not_Exist\";\n"},
+        {"app/use_missing.sm", "#import \"DoesNotExist\";\n"},
     })
     defer os.remove_all(root)
 
@@ -134,7 +134,7 @@ main :: () {
 
     expect_project_ok(t, root, "app/main.sm", opts)
     expect_project_error(t, root, "app/use_iface.sm", "interface module 'Iface' (.smi) is not supported yet", opts)
-    expect_project_error(t, root, "app/use_missing.sm", "cannot find module 'Does_Not_Exist'", opts)
+    expect_project_error(t, root, "app/use_missing.sm", "cannot find module 'DoesNotExist'", opts)
 }
 
 @(test)
@@ -157,8 +157,8 @@ helper :: () -> s32 { return 10; }
 
 #scope_export
 main :: () {
-    x: s32 = helper() + b_helper() + sub_call(3);
-    p := Pair.{a = A_FROM_MAIN, b = PRIVATE};
+    x: s32 = helper() + bHelper() + subCall(3);
+    p := Pair.{A = A_FROM_MAIN, B = PRIVATE};
     _ = x;
     _ = p;
 }
@@ -171,14 +171,14 @@ main :: () {
 #load "sub/common.sm";
 
 B_VAL :: COMMON_VAL + 5;
-Pair :: struct { a: s64; b: s64; }
+Pair :: struct { A: s64; B: s64; }
 
 #scope_file
 PRIVATE :: 2;
 helper :: () -> s32 { return 20; }
 
 #scope_export
-b_helper :: () -> s32 { return helper() + cast(s32) PRIVATE; }
+bHelper :: () -> s32 { return helper() + cast(s32) PRIVATE; }
 `,
         },
         {
@@ -187,9 +187,9 @@ b_helper :: () -> s32 { return helper() + cast(s32) PRIVATE; }
 #load "common.sm"; // relative to sub/, diamond with b.sm
 
 SUB_VAL :: COMMON_VAL * 2;
-sub_call :: (n: s32) -> s32 {
+subCall :: (n: s32) -> s32 {
     if n <= 0  return 0;
-    return n + sub_call(n - 1);
+    return n + subCall(n - 1);
 }
 `,
         },
@@ -220,31 +220,31 @@ imports_visibility_ambiguity_and_cycles :: proc(t: ^testing.T) {
     root := make_temp_project(t, "imports", {
         // Mutual #import between ModA and ModB, non-transitive bare #import, and ambiguity detection.
         {
-            "modules/ModA/moda.sm",
+            "modules/ModA/ModA.sm",
             `
 #import "ModB";
 #import "Internal"; // not re-exported to importers of ModA
 
-from_a :: (n: s32) -> s32 {
+fromA :: (n: s32) -> s32 {
     if n <= 0  return INTERNAL_CONST;
-    return from_b(n - 1);
+    return fromB(n - 1);
 }
 SHARED :: 1;
 `,
         },
         {
-            "modules/ModB/modb.sm",
+            "modules/ModB/ModB.sm",
             `
 #import "ModA";
 
-from_b :: (n: s32) -> s32 {
+fromB :: (n: s32) -> s32 {
     if n <= 0  return 0;
-    return from_a(n - 1);
+    return fromA(n - 1);
 }
 SHARED :: 2;
 `,
         },
-        {"modules/Internal/internal.sm", "INTERNAL_CONST :: 99;\n"},
+        {"modules/Internal/Internal.sm", "INTERNAL_CONST :: 99;\n"},
         // Valid: both ModA and ModB imported, SHARED is not referenced; local shadowing works; local #import works.
         {
             "ok.sm",
@@ -254,7 +254,7 @@ SHARED :: 2;
 
 main :: () {
     A :: #import "ModA";
-    x := from_a(3) + A.SHARED;
+    x := fromA(3) + A.SHARED;
     {
         #import "Internal";
         y := INTERNAL_CONST;
@@ -285,25 +285,25 @@ module_parameters_and_instance_identity :: proc(t: ^testing.T) {
 
     root := make_temp_project(t, "params", {
         {
-            "modules/Buf/buf.sm",
+            "modules/Buf/Buf.sm",
             `
 #module_parameters(N: s64 = 4, TAG := "def");
 
 Buf :: struct {
-    data: [N] s32;
+    Data: [N] s32;
 }
 size :: () -> s64 { return N; }
 tag  :: () -> string { return TAG; }
 `,
         },
         {
-            "modules/Req/req.sm",
+            "modules/Req/Req.sm",
             `
 #module_parameters(K: s32, M := 2);
 VAL :: K * cast(s32) M;
 `,
         },
-        {"modules/NoParam/noparam.sm", "X :: 1;\n"},
+        {"modules/NoParam/NoParam.sm", "X :: 1;\n"},
         // Valid: defaults, named, positional, out-of-order constant, same-instance type identity.
         {
             "ok.sm",
@@ -360,7 +360,7 @@ main :: () { a: A.Buf; b: B.Buf; a = b; }
         // Error: type argument not supported yet in phase 1.
         {"err_type_arg.sm", "A :: #import \"Buf\"(N = s64);\n"},
         // Error: #module_parameters inside a #loaded file.
-        {"modules/BadLoad/badload.sm", "#load \"part.sm\";\n"},
+        {"modules/BadLoad/BadLoad.sm", "#load \"part.sm\";\n"},
         {"modules/BadLoad/part.sm", "#module_parameters(N := 1);\n"},
         {"err_param_in_loaded.sm", "B :: #import \"BadLoad\";\n"},
     })
@@ -386,7 +386,7 @@ cross_module_out_of_order_wait_resume :: proc(t: ^testing.T) {
     root := make_temp_project(t, "wait_resume", {
         // Parameterized bare import whose arg comes from a later #if, plus #if consuming imported const.
         {
-            "modules/Cfg/cfg.sm",
+            "modules/Cfg/Cfg.sm",
             `
 #module_parameters(N := 2);
 #if N > 10 {
@@ -397,7 +397,7 @@ cross_module_out_of_order_wait_resume :: proc(t: ^testing.T) {
 `,
         },
         {
-            "modules/Gen/gen.sm",
+            "modules/Gen/Gen.sm",
             `
 #if ENABLED {
     GEN_VAL :: 99;
@@ -426,11 +426,11 @@ USE_BIG :: true;
 
 main :: () {
     a: [TAG] u8;
-    _ = a.count;
-    local_import();
+    _ = a.Count;
+    localImport();
 }
 
-local_import :: () {
+localImport :: () {
     #import "Gen";
     x: s64 = GEN_VAL;
     _ = x;
@@ -450,7 +450,7 @@ module_timings_track_nested_files :: proc(t: ^testing.T) {
     root := make_temp_project(t, "timings", {
         {"main.sm", "#load \"helper.sm\";\nM :: #import \"Mod\";\nM2 :: #import \"Mod\";\nmain :: () { x := H + M.V + M2.V; _ = x; }\n"},
         {"helper.sm", "H :: 1;\n"},
-        {"modules/Mod/mod.sm", "V :: 2;\n"},
+        {"modules/Mod/Mod.sm", "V :: 2;\n"},
     })
     defer os.remove_all(root)
 
@@ -470,26 +470,26 @@ module_timings_track_nested_files :: proc(t: ^testing.T) {
 overloads_across_imports :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
     root := make_temp_project(t, "overloads", {
-        {"modules/A/a.sm", "f :: (x: s64) -> s64 { return 1; }\nsame :: (x: s64) {}\nc :: 1;\n"},
-        {"modules/B/b.sm", "f :: (x: string) -> s64 { return 2; }\nsame :: (x: s64) {}\nc :: 2;\n"},
+        {"modules/A/A.sm", "f :: (x: s64) -> s64 { return 1; }\nsame :: (x: s64) {}\nC :: 1;\n"},
+        {"modules/B/B.sm", "f :: (x: string) -> s64 { return 2; }\nsame :: (x: s64) {}\nC :: 2;\n"},
         {"ok.sm", "#import \"A\";\n#import \"B\";\nf :: (x: bool) -> s64 { return 3; }\nmain :: () { _ = f(1) + f(\"s\") + f(true); }\n"},
         {"ambiguous.sm", "#import \"A\";\n#import \"B\";\nmain :: () { same(1); }\n"},
-        {"constant.sm", "#import \"A\";\n#import \"B\";\nmain :: () { x := c; }\n"},
+        {"constant.sm", "#import \"A\";\n#import \"B\";\nmain :: () { x := C; }\n"},
     })
     defer os.remove_all(root)
     expect_project_ok(t, root, "ok.sm")
     expect_project_error(t, root, "ambiguous.sm", "the call of 'same' is ambiguous")
-    expect_project_error(t, root, "constant.sm", "'c' is ambiguous")
+    expect_project_error(t, root, "constant.sm", "'C' is ambiguous")
 }
 
 @(test)
 module_main_c_call_and_proc_body_add_context :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
     root := make_temp_project(t, "ctx_rules", {
-        {"modules/Mod_Main/mod_main.sm", "main :: () #c_call {}\n"},
-        {"modules/Late_Ctx/late_ctx.sm", "#add_context late_val: s32 = 1;\nVAL :: 7;\n"},
-        {"ok_mod_main.sm", "M :: #import \"Mod_Main\";\nmain :: () { M.main(); }\n"},
-        {"proc_import.sm", "main :: () {\n    L :: #import \"Late_Ctx\";\n    _ = L.VAL;\n}\n"},
+        {"modules/ModMain/ModMain.sm", "main :: () #c_call {}\n"},
+        {"modules/LateCtx/LateCtx.sm", "#add_context LateVal: s32 = 1;\nVAL :: 7;\n"},
+        {"ok_mod_main.sm", "M :: #import \"ModMain\";\nmain :: () { M.main(); }\n"},
+        {"proc_import.sm", "main :: () {\n    L :: #import \"LateCtx\";\n    _ = L.VAL;\n}\n"},
     })
     defer os.remove_all(root)
     expect_project_ok(t, root, "ok_mod_main.sm")

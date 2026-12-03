@@ -46,29 +46,29 @@ expect_error_lines :: proc(t: ^testing.T, text: string, lines: ..int, loc := #ca
 @(test)
 declaration_order :: proc(t: ^testing.T) {
     expect_ok(t, "f :: () -> s64 { return g() + N; }\ng :: () -> s64 { return f(); }\nN :: 2;")
-    expect_ok(t, "Node :: struct { next: *Node; value: s64; }")
+    expect_ok(t, "Node :: struct { Next: *Node; Value: s64; }")
     expect_error_lines(t, "A :: B;\nB :: A;", 1)
-    expect_error_lines(t, "S :: struct {\n s: S;\n}", 2)
+    expect_error_lines(t, "S :: struct {\n S: S;\n}", 2)
     expect_error_lines(t, "x := 1;\nx := 2;", 2)
 }
 
 @(test)
 constants :: proc(t: ^testing.T) {
-    expect_ok(t, "x: u8 : 255;\ny: s8 : -128;\nz :: 1 << 62;\nw: f32 : 1;")
+    expect_ok(t, "X: u8 : 255;\nY: s8 : -128;\nZ :: 1 << 62;\nw: f32 : 1;")
     expect_ok(t, "K :: 3;\nA :: [K * 2] s32;\nf :: () { a: A; b: s32 = a[5]; }")
     expect_error_lines(t, "x: u8 : 300;", 1)
     expect_error_lines(t, "x: s8 : -129;", 1)
-    expect_error_lines(t, "x: u8 : 200;\ny :: x + 100;", 2)
-    expect_error_lines(t, "x :: 1 / 0;", 1)
+    expect_error_lines(t, "X: u8 : 200;\nY :: X + 100;", 2)
+    expect_error_lines(t, "X :: 1 / 0;", 1)
     expect_error_lines(t, "x: int : 2.5;", 1)
     expect_ok(t, "x: int : 2.0;")
     expect_error_lines(t, "f :: () { a: [3] s32; b := a[3]; }", 1)
     // A cast of a constant wraps as at run time.
-    expect_ok(t, "x :: cast(u8) 300;\ny :: cast(u64) -1;")
+    expect_ok(t, "X :: cast(u8) 300;\nY :: cast(u64) -1;")
     // Array .count is constant only when the base has no side effects.
-    expect_ok(t, "S :: struct { b: [4] s32; }\nf :: () { a: [3] s32; s: S; n :: a.count; m :: s.b.count; k :: .[1, 2].count; x: u8 = a.count; }")
-    expect_error_lines(t, "S :: struct { b: [4] s32; }\nmk :: () -> S { s: S; return s; }\nf :: () {\n n :: mk().b.count;\n}", 4)
-    expect_error_lines(t, "S :: struct { b: [4] s32; }\nf :: (p: *S) {\n n :: p.b.count;\n}", 3)
+    expect_ok(t, "S :: struct { B: [4] s32; }\nf :: () { a: [3] s32; s: S; N :: a.Count; M :: s.B.Count; K :: .[1, 2].Count; X: u8 = a.Count; }")
+    expect_error_lines(t, "S :: struct { B: [4] s32; }\nmk :: () -> S { s: S; return s; }\nf :: () {\n N :: mk().B.Count;\n}", 4)
+    expect_error_lines(t, "S :: struct { B: [4] s32; }\nf :: (p: *S) {\n N :: p.B.Count;\n}", 3)
 }
 
 @(test)
@@ -140,15 +140,15 @@ loops :: proc(t: ^testing.T) {
 
 @(test)
 structs_and_enums :: proc(t: ^testing.T) {
-    expect_ok(t, "V :: struct { x: f32; y: f32; }\nf :: (p: *V) -> f32 { v := V.{1, 2}; w := V.{y = 3}; p.x = v.x; return p.y + w.x; }")
-    expect_error_lines(t, "V :: struct { x: f32; }\nf :: (v: V) {\n a := v.z;\n}", 3)
-    expect_error_lines(t, "V :: struct { x: f32; }\nf :: () {\n v := V.{x = 1, x = 2};\n}", 3)
-    expect_error_lines(t, "V :: struct { x: f32; }\nf :: () {\n v := V.{1, 2};\n}", 3)
+    expect_ok(t, "V :: struct { X: f32; Y: f32; }\nf :: (p: *V) -> f32 { v := V.{1, 2}; w := V.{Y = 3}; p.X = v.X; return p.Y + w.X; }")
+    expect_error_lines(t, "V :: struct { X: f32; }\nf :: (v: V) {\n a := v.Z;\n}", 3)
+    expect_error_lines(t, "V :: struct { X: f32; }\nf :: () {\n v := V.{X = 1, X = 2};\n}", 3)
+    expect_error_lines(t, "V :: struct { X: f32; }\nf :: () {\n v := V.{1, 2};\n}", 3)
     expect_ok(t, "E :: enum u8 { A; B :: 5; C; }\nf :: (e: E) -> bool { x: E = .C; return e == .B || x == E.A; }")
     expect_error_lines(t, "E :: enum u8 {\n A :: 255;\n B;\n}", 3)
     expect_error_lines(t, "E :: enum { A; }\nf :: () {\n x: s64 = E.A;\n}", 3)
     expect_ok(t, "E :: enum { A; }\nf :: () { x := cast(s64) E.A; }")
-    expect_ok(t, "Empty :: struct {}\nS :: struct { a: u8; e: Empty; b: u8; }\nf :: () { e: Empty; s := S.{1, e, 2}; }")
+    expect_ok(t, "Empty :: struct {}\nS :: struct { A: u8; E: Empty; B: u8; }\nf :: () { e: Empty; s := S.{1, e, 2}; }")
 }
 
 @(test)
@@ -196,12 +196,12 @@ switch_static_if_and_using :: proc(t: ^testing.T) {
 
     // using: direct field colliding with earlier using, local var colliding with using param,
     // closure ban on using param fields, and side-effect check on array .count through using pointer.
-    expect_error_lines(t, "A :: struct { x: s32; }\nB :: struct {\n using a: A;\n x: s32;\n}", 4)
-    expect_error_lines(t, "A :: struct { x: s32; }\nf :: (using a: A) {\n x := 1;\n}", 3)
-    expect_error_lines(t, "A :: struct { x: s32; }\nf :: (using a: A) {\n g :: () -> s32 { return x; };\n}", 3)
-    expect_error_lines(t, "Box :: struct { items: [3] s32; }\nf :: (using b: *Box) {\n N :: items.count;\n}", 3)
-    expect_error_lines(t, "Box :: struct { items: [3] s32; }\nHolder :: struct { using b: *Box; }\nf :: (h: Holder) {\n N :: h.items.count;\n}", 4)
-    expect_ok(t, "Box :: struct { items: [3] s32; }\nHolder :: struct { using b: Box; }\nf :: (h: Holder) { N :: h.items.count; }")
+    expect_error_lines(t, "A :: struct { X: s32; }\nB :: struct {\n using A: A;\n X: s32;\n}", 4)
+    expect_error_lines(t, "A :: struct { X: s32; }\nf :: (using a: A) {\n X := 1;\n}", 3)
+    expect_error_lines(t, "A :: struct { X: s32; }\nf :: (using a: A) {\n g :: () -> s32 { return X; };\n}", 3)
+    expect_error_lines(t, "Box :: struct { Items: [3] s32; }\nf :: (using b: *Box) {\n N :: Items.Count;\n}", 3)
+    expect_error_lines(t, "Box :: struct { Items: [3] s32; }\nHolder :: struct { using B: *Box; }\nf :: (h: Holder) {\n N :: h.Items.Count;\n}", 4)
+    expect_ok(t, "Box :: struct { Items: [3] s32; }\nHolder :: struct { using B: Box; }\nf :: (h: Holder) { N :: h.Items.Count; }")
 }
 
 @(test)
@@ -229,7 +229,7 @@ arr: [SIZE] u8;
 }
 MODE :: 1;
 main :: () {
-    n: s64 = arr.count;
+    n: s64 = arr.Count;
     _ = n;
 }
 `)
@@ -237,20 +237,20 @@ main :: () {
     // Mutually recursive struct pointers, type aliases, and out-of-order using structs.
     expect_ok(t, `
 P :: *B;
-A :: struct { next: P; }
-B :: struct { prev: *A; }
+A :: struct { Next: P; }
+B :: struct { Prev: *A; }
 Alias :: S;
-S :: struct { self_ptr: *Alias; }
-Outer :: struct { using inner: Inner; using p: *Extra; }
-Inner :: struct { x: s32; }
-Extra :: struct { y: s32; }
-use_outer :: (o: Outer) -> s32 { return o.x + o.y; }
+S :: struct { SelfPtr: *Alias; }
+Outer :: struct { using Inner: Inner; using P: *Extra; }
+Inner :: struct { X: s32; }
+Extra :: struct { Y: s32; }
+useOuter :: (o: Outer) -> s32 { return o.X + o.Y; }
 `)
 
     // Value containment cycles and three-way constant cycle.
-    expect_error_lines(t, "A :: struct {\n b: B;\n}\nB :: struct {\n a: A;\n}", 2)
-    expect_error_lines(t, "Alias :: S;\nS :: struct {\n a: Alias;\n}", 3)
-    expect_error_lines(t, "A :: struct {\n using b: *B;\n}\nB :: struct {\n using a: *A;\n}", 2)
+    expect_error_lines(t, "A :: struct {\n B: B;\n}\nB :: struct {\n A: A;\n}", 2)
+    expect_error_lines(t, "Alias :: S;\nS :: struct {\n A: Alias;\n}", 3)
+    expect_error_lines(t, "A :: struct {\n using B: *B;\n}\nB :: struct {\n using A: *A;\n}", 2)
     expect_error_lines(t, "A :: B;\nB :: C;\nC :: B;", 2)
 
     // Declarations and procedure bodies pausing on unresolved names and resuming after dynamic injection.
@@ -268,17 +268,17 @@ use_outer :: (o: Outer) -> s32 { return o.x + o.y; }
                 return inject_source(s, "gen1.sm", "GEN_SIZE :: 12;\nGEN_VAL :: 40;\n")
             case 1:
                 st.step = 2
-                return inject_source(s, "gen2.sm", "gen_helper :: () -> s64 { return 2; }\n")
+                return inject_source(s, "gen2.sm", "genHelper :: () -> s64 { return 2; }\n")
             }
             return false
         }
 
         src  := `
 buf: [GEN_SIZE] u8;
-S :: struct { items: [GEN_SIZE] s32; }
+S :: struct { Items: [GEN_SIZE] s32; }
 main :: () {
     s: S;
-    x: s64 = GEN_VAL + gen_helper() + s.items.count + buf.count;
+    x: s64 = GEN_VAL + genHelper() + s.Items.Count + buf.Count;
     _ = x;
 }
 `
@@ -338,12 +338,12 @@ procedures_force_inline_and_hints :: proc(t: ^testing.T) {
     // Procedure values, unnamed proc-type params, returning procs, proc defaults, aliases, #force_inline, #cold, hints.
     expect_ok(t, `Bin :: #type (s64, s64) -> s64;
 add :: (a: s64, b: s64) -> s64 #force_inline { return a + b; }
-alias_add :: add;
+aliasAdd :: add;
 pick :: (flag: bool) -> (x: s64) -> s64 {
     if #likely flag return (x: s64) -> s64 { return x + 1; };
     return (x: s64) -> s64 { return x - 1; };
 }
-apply :: (x: s64, y: s64, fn: Bin = alias_add) -> s64 { return fn(x, y); }
+apply :: (x: s64, y: s64, fn: Bin = aliasAdd) -> s64 { return fn(x, y); }
 fatal :: (msg: string) #cold { print("%\n", msg); }
 main :: () {
     r := #force_inline apply(1, 2);
@@ -374,7 +374,7 @@ main :: () {
 main_c_call_and_late_add_context :: proc(t: ^testing.T) {
     // Root top-level main cannot be #c_call (directly, via #foreign, or via alias).
     expect_error_lines(t, "main :: () #c_call {}", 1)
-    expect_error_lines(t, "libc :: #system_library \"libc\";\nmain :: () #foreign libc;", 2)
+    expect_error_lines(t, "LIBC :: #system_library \"libc\";\nmain :: () #foreign LIBC;", 2)
     expect_error_lines(t, "cb :: () #c_call {}\nmain :: cb;", 2)
     // A local procedure named main can be #c_call.
     expect_ok(t, "helper :: () { main :: () #c_call {} _ = main; }\nmain :: () { helper(); }")
@@ -392,7 +392,7 @@ main_c_call_and_late_add_context :: proc(t: ^testing.T) {
                 return false
             }
             st.injected = true
-            return inject_source(s, "gen.sm", "#add_context late_field: s32 = 1;\nLATE :: 1;\n")
+            return inject_source(s, "gen.sm", "#add_context LateField: s32 = 1;\nLATE :: 1;\n")
         }
         src  := "main :: () { _ = LATE; }\n"
         file := source.make_file("stall_ctx.sm", src, context.temp_allocator)

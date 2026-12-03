@@ -169,7 +169,7 @@ proc f(r0: [2] s32, r1: [] u8, r2: context *Context)
     slot s0: [2] s32 ; a
     slot s1: [] u8 ; s
     slot s2: s64
-    slot s3: s64 ; it_index
+    slot s3: s64 ; itIndex
     slot s4: *s32 ; it
     slot s5: s64
     slot s6: s64 ; i
@@ -505,20 +505,20 @@ b0:
 strings_structs_and_names :: proc(t: ^testing.T) {
     expect_ir(
         t,
-        `S :: struct { a: u8; b: [3] s16; }
+        `S :: struct { A: u8; B: [3] s16; }
 E :: enum u8 { A; B; }
 G: S;
 H := "hi";
 f :: (s: string, e: E) -> u8 {
     g :: () -> s64 { return 1; }
-    n := s.count + H.count + mk().b.count;
+    n := s.Count + H.Count + mk().B.Count;
     arr: [2] s16 = .[1, 2];
-    k := mk().b[1];
-    G.b[2] = arr[1];
+    k := mk().B[1];
+    G.B[2] = arr[1];
     print("% %!", e, e < .B);
     return s[n];
 }
-mk :: () -> S { g :: () {} return .{a = 1}; }
+mk :: () -> S { g :: () {} return .{A = 1}; }
 `,
         `global g0 G: S
 global g1 H: string = str0
@@ -613,8 +613,8 @@ verifier_edge_cases :: proc(t: ^testing.T) {
 
     text := `f :: (c: bool, x: s32, p: *[2] s32) -> s32 {
     a: [2] s32 = .[1, 2];
-    q: *s32 = a.data;
-    r: *s32 = p.*.data;
+    q: *s32 = a.Data;
+    r: *s32 = p.*.Data;
     u: u32 = cast(u32) x;
     u >>= x;
     fn := id;
@@ -680,14 +680,14 @@ fact :: (n: s64) -> s64 #force_inline {
     if n <= 1  return 1;
     return n * fact(n - 1);
 }
-use_inline :: (x: s64) -> s64 {
+useInline :: (x: s64) -> s64 {
     return add(x, 1) + #force_inline mul(x, 2);
 }
-use_normal :: (x: s64) -> s64 {
+useNormal :: (x: s64) -> s64 {
     fn := add;
     return fn(x, 1) + mul(x, 2);
 }
-use_rec :: (n: s64) -> s64 {
+useRec :: (n: s64) -> s64 {
     return fact(n);
 }
 `
@@ -725,11 +725,11 @@ use_rec :: (n: s64) -> s64 {
     }
 
     // Both add (#force_inline proc) and #force_inline mul(...) inline cleanly: 0 calls.
-    testing.expect_value(t, count_calls(find_proc(m, "use_inline")), 0)
+    testing.expect_value(t, count_calls(find_proc(m, "useInline")), 0)
     // Indirect call through proc pointer + non-inlined mul: 2 calls.
-    testing.expect_value(t, count_calls(find_proc(m, "use_normal")), 2)
+    testing.expect_value(t, count_calls(find_proc(m, "useNormal")), 2)
     // Recursive fact inlines once into use_rec, and the recursive step stays a normal call: 1 call.
-    testing.expect_value(t, count_calls(find_proc(m, "use_rec")), 1)
+    testing.expect_value(t, count_calls(find_proc(m, "useRec")), 1)
     testing.expect_value(t, count_calls(find_proc(m, "fact")), 1)
 }
 
@@ -738,11 +738,11 @@ branch_weights_and_cold_propagation :: proc(t: ^testing.T) {
     context.allocator = context.temp_allocator
     defer free_all(context.temp_allocator)
 
-    text := `report_fatal :: (code: s64) #cold {
+    text := `reportFatal :: (code: s64) #cold {
     print("fatal %\n", code);
 }
 
-test_hints :: (ok: bool, err: bool, x: s64) -> s64 {
+testHints :: (ok: bool, err: bool, x: s64) -> s64 {
     if #likely ok {
         x += 1;
     }
@@ -750,22 +750,22 @@ test_hints :: (ok: bool, err: bool, x: s64) -> s64 {
         x += 2;
     }
     if err {
-        report_fatal(1);
+        reportFatal(1);
     }
     if ok {
         x += 3;
     } else {
-        report_fatal(2);
+        reportFatal(2);
     }
     // Early return before cold call: branch does not always call cold.
     if err {
         if ok  return x;
-        report_fatal(3);
+        reportFatal(3);
     }
     if x == {
         case #likely 1;   return 10;
         case #unlikely 2; return 20;
-        case 3;           report_fatal(4); return 30;
+        case 3;           reportFatal(4); return 30;
         case;             return 0;
     }
 }
@@ -786,10 +786,10 @@ test_hints :: (ok: bool, err: bool, x: s64) -> s64 {
     var_weights := make([dynamic]ir.Branch_Weight, context.temp_allocator)
     found_cold  := false
     for p in m.procs {
-        if p.name == "report_fatal" {
+        if p.name == "reportFatal" {
             found_cold = p.cold
         }
-        if p.name == "test_hints" {
+        if p.name == "testHints" {
             testing.expect(t, !p.cold)
             for b in p.blocks {
                 for instr in b.instrs {
@@ -827,23 +827,23 @@ generics_instance_cache_and_stable_names :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
 
     text := `Pair :: struct ($A: Type, $B: Type) {
-    a: A;
-    b: B;
+    A: A;
+    B: B;
 }
 
 id :: (x: $T) -> T {
     return x;
 }
 
-make_pair :: (a: $A, b: $B) -> Pair(A, B) {
-    return Pair(A, B).{ a = a, b = b };
+makePair :: (a: $A, b: $B) -> Pair(A, B) {
+    return Pair(A, B).{ A = a, B = b };
 }
 
 first :: (xs: [] $T) -> T {
     return xs[0];
 }
 
-zero_of :: ($T: Type) -> T {
+zeroOf :: ($T: Type) -> T {
     v: T;
     return v;
 }
@@ -853,14 +853,14 @@ main :: () {
     _ = id(cast(int) 2);
     _ = id(cast(s64) 3);
     _ = id(cast(s32) 4);
-    p1 := make_pair(10, 2.5);
-    p2 := make_pair(b = 3.5, a = 20);
+    p1 := makePair(10, 2.5);
+    p2 := makePair(b = 3.5, a = 20);
     _ = p1;
     _ = p2;
     arr: [2] s32 = .[1, 2];
     _ = first(arr[0..<2]);
-    _ = zero_of(s32);
-    _ = zero_of(s32);
+    _ = zeroOf(s32);
+    _ = zeroOf(s32);
 }
 `
     file := source.make_file("test.sm", text)
@@ -885,9 +885,9 @@ main :: () {
         {"main", "", 0},
         {"id$s64", "id(s64)", 1},
         {"id$s32", "id(s32)", 1},
-        {"make_pair$s64$f32", "make_pair(s64, f32)", 2},
+        {"makePair$s64$f32", "makePair(s64, f32)", 2},
         {"first$s32", "first(s32)", 1},
-        {"zero_of$s32", "zero_of(s32)", 0},
+        {"zeroOf$s32", "zeroOf(s32)", 0},
     }
     testing.expect_value(t, len(m.procs), len(expected_names))
     if len(m.procs) == len(expected_names) {
@@ -912,13 +912,13 @@ overload_names_and_trials :: proc(t: ^testing.T) {
     }
     for d in decls {
         text := fmt.tprintf(`%s
-V :: struct {{ x: s64; }}
-operator + :: (a: V, b: V) -> V {{ return .{{a.x + b.x}}; }}
-operator - :: (a: V) -> V {{ return .{{-a.x}}; }}
-A :: struct {{ x: s64; }}
-B :: struct {{ x: s32; }}
+V :: struct {{ X: s64; }}
+operator + :: (a: V, b: V) -> V {{ return .{{a.X + b.X}}; }}
+operator - :: (a: V) -> V {{ return .{{-a.X}}; }}
+A :: struct {{ X: s64; }}
+B :: struct {{ X: s32; }}
 g :: (p: A, q: string) -> s32 {{ return 0; }}
-g :: (p: B, q: s64) -> s32 {{ return p.x; }}
+g :: (p: B, q: s64) -> s32 {{ return p.X; }}
 main :: () {{
     _ = f(1) + f("a") + f(1, 2);
     v := V.{{1}} + -V.{{2}};
@@ -942,12 +942,12 @@ main :: () {{
         for p in m.procs {
             names[p.name] = p.debug_name
         }
-        for name in ([?]string{"f$s64", "f$string", "operator_add$V$V", "operator_sub$V", "g$A$string", "g$B$s64", "main"}) {
+        for name in ([?]string{"f$s64", "f$string", "operatorAdd$V$V", "operatorSub$V", "g$A$string", "g$B$s64", "main"}) {
             testing.expectf(t, name in names, "missing IR procedure %s", name)
         }
         poly_name := d[9] == '$' ? "f.0$s64" : "f.2$s64"
         testing.expectf(t, poly_name in names, "missing IR procedure %s", poly_name)
-        testing.expect_value(t, names["operator_add$V$V"], "operator +(V, V)")
+        testing.expect_value(t, names["operatorAdd$V$V"], "operator +(V, V)")
     }
 }
 
@@ -957,14 +957,14 @@ cold_operator_calls :: proc(t: ^testing.T) {
     context.allocator = context.temp_allocator
     defer free_all(context.temp_allocator)
 
-    text := `V :: struct { x: s64; }
-G :: struct { x: s64; }
+    text := `V :: struct { X: s64; }
+G :: struct { X: s64; }
 operator + :: (a: V, b: V) -> V #cold { return a; }
-operator += :: (a: *G, b: s64) #cold { a.x += b; }
-operator []= :: (g: *G, i: s64, v: s64) #cold { g.x = v; }
+operator += :: (a: *G, b: s64) #cold { a.X += b; }
+operator []= :: (g: *G, i: s64, v: s64) #cold { g.X = v; }
 operator - :: (a: V, b: V) -> V { return a; }
 
-test_ops :: (ok: bool, v: V, g: *G) -> V {
+testOps :: (ok: bool, v: V, g: *G) -> V {
     r := v;
     if ok {
         r = v + v;
@@ -995,7 +995,7 @@ test_ops :: (ok: bool, v: V, g: *G) -> V {
     }
     weights := make([dynamic]ir.Branch_Weight)
     for p in m.procs {
-        if p.name != "test_ops" {
+        if p.name != "testOps" {
             continue
         }
         for b in p.blocks {

@@ -666,27 +666,27 @@ same_types :: proc(a, b: []^types.Type) -> bool {
     return true
 }
 
-// The base of the IR symbol of an operator: "operator_add", "operator_index_set", ...
+// The base of the IR symbol of an operator: "operatorAdd", "operatorIndexSet", ...
 @(private)
 operator_symbol :: proc(name: string) -> string {
     op := name[8:]
     switch op {
     case "[]":
-        return "operator_index"
+        return "operatorIndex"
     case "[]=":
-        return "operator_index_set"
+        return "operatorIndexSet"
     case "*[]":
-        return "operator_index_addr"
+        return "operatorIndexAddr"
     case "==":
-        return "operator_eq"
+        return "operatorEq"
     case "<":
-        return "operator_lt"
+        return "operatorLt"
     case "<=":
-        return "operator_le"
+        return "operatorLe"
     case ">":
-        return "operator_gt"
+        return "operatorGt"
     case ">=":
-        return "operator_ge"
+        return "operatorGe"
     }
     base   := op
     assign := false
@@ -697,31 +697,31 @@ operator_symbol :: proc(name: string) -> string {
     word: string
     switch base {
     case "+":
-        word = "add"
+        word = "Add"
     case "-":
-        word = "sub"
+        word = "Sub"
     case "*":
-        word = "mul"
+        word = "Mul"
     case "/":
-        word = "div"
+        word = "Div"
     case "%":
-        word = "mod"
+        word = "Mod"
     case "&":
-        word = "and"
+        word = "And"
     case "|":
-        word = "or"
+        word = "Or"
     case "^":
-        word = "xor"
+        word = "Xor"
     case "<<":
-        word = "shl"
+        word = "Shl"
     case ">>":
-        word = "shr"
+        word = "Shr"
     case "~":
-        word = "not"
+        word = "Not"
     case:
-        word = "op"
+        word = "Op"
     }
-    return strings.concatenate({"operator_", word, assign ? "_assign" : ""})
+    return strings.concatenate({"operator", word, assign ? "Assign" : ""})
 }
 
 // The base name of the IR symbol of a member of an overload set or an operator.

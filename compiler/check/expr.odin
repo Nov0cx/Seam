@@ -1236,9 +1236,9 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         case .Array_Reserve:
             return check_array_reserve(c, v)
         case .Array_Free:
-            return check_array_free_or_reset(c, v, "array_free")
+            return check_array_free_or_reset(c, v, "arrayFree")
         case .Array_Reset:
-            return check_array_free_or_reset(c, v, "array_reset")
+            return check_array_free_or_reset(c, v, "arrayReset")
         case .Array_Pop:
             return check_array_pop(c, v)
         case .Size_Of:
@@ -1513,7 +1513,7 @@ convert_c_vararg :: proc(c: ^Checker, x: ^Operand, n: ^ast.Node) -> bool {
         error(c, n.span, "cannot pass bool to a C variadic parameter; use cast(s32)")
         return false
     case .String, .Untyped_String:
-        error(c, n.span, "cannot pass a string to a C variadic parameter; pass a *u8 such as 's.data'")
+        error(c, n.span, "cannot pass a string to a C variadic parameter; pass a *u8 such as 's.Data'")
         return false
     case:
         error(c, n.span, "cannot pass %s to a C variadic parameter", type_name(x.type))
@@ -1736,13 +1736,13 @@ check_dyn_array_ptr_arg :: proc(c: ^Checker, arg: ^ast.Node, name: string) -> (^
 @(private)
 check_array_add :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if len(v.args) != 1 && len(v.args) != 2 {
-        error(c, v.span, "'array_add' expects 1 or 2 arguments, found %d", len(v.args))
+        error(c, v.span, "'arrayAdd' expects 1 or 2 arguments, found %d", len(v.args))
         for arg in v.args {
             check_expr(c, arg, nil)
         }
         return invalid()
     }
-    arr_t, ok := check_dyn_array_ptr_arg(c, v.args[0], "array_add")
+    arr_t, ok := check_dyn_array_ptr_arg(c, v.args[0], "arrayAdd")
     if !ok {
         if len(v.args) == 2 {
             check_expr(c, v.args[1], nil)
@@ -1760,13 +1760,13 @@ check_array_add :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
 @(private)
 check_array_reserve :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if len(v.args) != 2 {
-        error(c, v.span, "'array_reserve' expects 2 arguments, found %d", len(v.args))
+        error(c, v.span, "'arrayReserve' expects 2 arguments, found %d", len(v.args))
         for arg in v.args {
             check_expr(c, arg, nil)
         }
         return invalid()
     }
-    _, ok  := check_dyn_array_ptr_arg(c, v.args[0], "array_reserve")
+    _, ok  := check_dyn_array_ptr_arg(c, v.args[0], "arrayReserve")
     cap_op := check_expr(c, v.args[1], types.t_s64)
     if use_as_value(c, &cap_op, v.args[1]) && !is_bad(cap_op) {
         if !types.is_integer(cap_op.type) {
@@ -1794,13 +1794,13 @@ check_array_free_or_reset :: proc(c: ^Checker, v: ^ast.Call, name: string) -> Op
 @(private)
 check_array_pop :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if len(v.args) != 1 {
-        error(c, v.span, "'array_pop' expects 1 argument, found %d", len(v.args))
+        error(c, v.span, "'arrayPop' expects 1 argument, found %d", len(v.args))
         for arg in v.args {
             check_expr(c, arg, nil)
         }
         return invalid()
     }
-    arr_t, ok := check_dyn_array_ptr_arg(c, v.args[0], "array_pop")
+    arr_t, ok := check_dyn_array_ptr_arg(c, v.args[0], "arrayPop")
     if !ok {
         return invalid()
     }
@@ -1811,7 +1811,7 @@ check_array_pop :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
 @(private)
 check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if len(v.args) != 1 {
-        error(c, v.span, "'type_info' expects 1 argument, found %d", len(v.args))
+        error(c, v.span, "'typeInfo' expects 1 argument, found %d", len(v.args))
         return invalid()
     }
     t := check_type(c, v.args[0])
@@ -1823,7 +1823,7 @@ check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             yield_type_complete(c, types.underlying(t))
             return invalid()
         }
-        error(c, v.args[0].span, "cannot take type_info of incomplete type %s", type_name(t))
+        error(c, v.args[0].span, "cannot take typeInfo of incomplete type %s", type_name(t))
         return invalid()
     }
     return {mode = .Value, type = types.pointer_to(&c.out.table, c.out.table.t_type_info)}
@@ -1831,7 +1831,7 @@ check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
 
 @(private)
 check_size_or_align_of :: proc(c: ^Checker, v: ^ast.Call, is_align: bool) -> Operand {
-    name := is_align ? "align_of" : "size_of"
+    name := is_align ? "alignOf" : "sizeOf"
     if len(v.args) != 1 {
         error(c, v.span, "'%s' expects 1 argument, found %d", name, len(v.args))
         return invalid()
@@ -1856,7 +1856,7 @@ check_size_or_align_of :: proc(c: ^Checker, v: ^ast.Call, is_align: bool) -> Ope
 @(private)
 check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if len(v.args) != 2 {
-        error(c, v.span, "'offset_of' expects 2 arguments, found %d", len(v.args))
+        error(c, v.span, "'offsetOf' expects 2 arguments, found %d", len(v.args))
         return invalid()
     }
     t := check_type(c, v.args[0])
@@ -1865,7 +1865,7 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     }
     tu := types.underlying(t)
     if tu.kind != .Struct && tu.kind != .Union {
-        error(c, v.args[0].span, "'offset_of' expects a struct or union type, found %s", type_name(t))
+        error(c, v.args[0].span, "'offsetOf' expects a struct or union type, found %s", type_name(t))
         return invalid()
     }
     if !tu.complete {
@@ -1873,12 +1873,12 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             yield_type_complete(c, tu)
             return invalid()
         }
-        error(c, v.args[0].span, "cannot take offset_of on incomplete type %s", type_name(t))
+        error(c, v.args[0].span, "cannot take offsetOf on incomplete type %s", type_name(t))
         return invalid()
     }
     field, is_ident := v.args[1].derived.(^ast.Ident)
     if !is_ident {
-        error(c, v.args[1].span, "'offset_of' expects a field name")
+        error(c, v.args[1].span, "'offsetOf' expects a field name")
         return invalid()
     }
     path, _, found := lookup_struct_field(tu, field.name)
@@ -1890,11 +1890,11 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     cur   := tu
     for step in path {
         if step.deref {
-            error(c, field.span, "cannot take offset_of field '%s' through a 'using' pointer", field.name)
+            error(c, field.span, "cannot take offsetOf field '%s' through a 'using' pointer", field.name)
             return invalid()
         }
         if step.bit_size > 0 {
-            error(c, field.span, "cannot take offset_of the '#bits' field '%s'", field.name)
+            error(c, field.span, "cannot take offsetOf the '#bits' field '%s'", field.name)
             return invalid()
         }
         total += cur.fields[step.index].offset
@@ -2214,7 +2214,7 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             return {mode = mode, type = ft}
         }
     case .String, .Untyped_String, .Slice, .Dynamic_Array:
-        if x.mode == .Const && t.kind == .Untyped_String && field.name == "count" {
+        if x.mode == .Const && t.kind == .Untyped_String && field.name == "Count" {
             return {mode = .Const, type = types.t_untyped_int, value = i128(len(x.value.(string)))}
         }
         if x.mode == .Const {
@@ -2222,24 +2222,24 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             mode = .Value
         }
         switch field.name {
-        case "count":
+        case "Count":
             return {mode = mode, type = types.t_s64}
-        case "data":
+        case "Data":
             elem := (tu.kind == .Slice || tu.kind == .Dynamic_Array) ? tu.elem : types.t_u8
             return {mode = mode, type = types.pointer_to(&c.out.table, elem)}
-        case "allocated":
+        case "Allocated":
             if tu.kind == .Dynamic_Array {
                 return {mode = mode, type = types.t_s64}
             }
         }
     case .Array:
         switch field.name {
-        case "count":
+        case "Count":
             if may_have_side_effects(c, v.expr) {
                 return {mode = .Value, type = types.t_s64}
             }
             return {mode = .Const, type = types.t_untyped_int, value = i128(tu.len)}
-        case "data":
+        case "Data":
             if x.mode == .Var {
                 return {mode = .Value, type = types.pointer_to(&c.out.table, tu.elem)}
             }

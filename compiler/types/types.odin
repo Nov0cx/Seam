@@ -245,59 +245,59 @@ init :: proc(t: ^Table, allocator := context.allocator) {
 
 @(private)
 init_runtime_types :: proc(t: ^Table) {
-    tag_names   := [?]string{"VOID", "INTEGER", "FLOAT", "BOOL", "STRING", "POINTER", "RELATIVE_POINTER", "PROCEDURE", "STRUCT", "UNION", "ARRAY", "ENUM", "DISTINCT", "ANY", "TYPE"}
+    tag_names   := [?]string{"Void", "Integer", "Float", "Bool", "String", "Pointer", "RelativePointer", "Procedure", "Struct", "Union", "Array", "Enum", "Distinct", "Any", "Type"}
     tag_members := make([]Enum_Member, len(tag_names), t.allocator)
     for name, i in tag_names {
         tag_members[i] = {name = name, value = i128(i)}
     }
-    t.t_type_info_tag = new_enum(t, "Type_Info_Tag", t_u32, tag_members)
+    t.t_type_info_tag = new_enum(t, "TypeInfoTag", t_u32, tag_members)
 
-    ti := runtime_struct(t, "Type_Info", {{name = "type", type = t.t_type_info_tag}, {name = "runtime_size", type = t_s64}})
+    ti := runtime_struct(t, "TypeInfo", {{name = "Type", type = t.t_type_info_tag}, {name = "RuntimeSize", type = t_s64}})
     t.t_type_info = ti
     ti_ptr       := pointer_to(t, ti)
     ti_ptr_slice := slice_of(t, ti_ptr)
-    info         := Field{name = "info", type = ti, is_using = true}
+    info         := Field{name = "Info", type = ti, is_using = true}
 
-    t.t_any = runtime_struct(t, "Any", {{name = "type", type = ti_ptr}, {name = "value_pointer", type = pointer_to(t, t_void)}})
+    t.t_any = runtime_struct(t, "Any", {{name = "Type", type = ti_ptr}, {name = "ValuePointer", type = pointer_to(t, t_void)}})
     t.t_any.is_any = true
 
-    t.t_note_arg = runtime_struct(t, "Note_Arg", {{name = "name", type = t_string}, {name = "value", type = t.t_any}})
-    t.t_note = runtime_struct(t, "Note", {{name = "name", type = t_string}, {name = "args", type = slice_of(t, t.t_note_arg)}})
+    t.t_note_arg = runtime_struct(t, "NoteArg", {{name = "Name", type = t_string}, {name = "Value", type = t.t_any}})
+    t.t_note = runtime_struct(t, "Note", {{name = "Name", type = t_string}, {name = "Args", type = slice_of(t, t.t_note_arg)}})
     notes := slice_of(t, t.t_note)
 
-    t.t_type_info_int = runtime_struct(t, "Type_Info_Integer", {info, {name = "signed", type = t_bool}})
-    t.t_type_info_ptr = runtime_struct(t, "Type_Info_Pointer", {info, {name = "pointer_to", type = ti_ptr}})
-    t.t_type_info_rel_ptr = runtime_struct(t, "Type_Info_Relative_Pointer", {info, {name = "pointer_to", type = ti_ptr}, {name = "offset_type", type = pointer_to(t, t.t_type_info_int)}})
-    t.t_type_info_proc = runtime_struct(t, "Type_Info_Procedure", {
+    t.t_type_info_int = runtime_struct(t, "TypeInfoInteger", {info, {name = "Signed", type = t_bool}})
+    t.t_type_info_ptr = runtime_struct(t, "TypeInfoPointer", {info, {name = "PointerTo", type = ti_ptr}})
+    t.t_type_info_rel_ptr = runtime_struct(t, "TypeInfoRelativePointer", {info, {name = "PointerTo", type = ti_ptr}, {name = "OffsetType", type = pointer_to(t, t.t_type_info_int)}})
+    t.t_type_info_proc = runtime_struct(t, "TypeInfoProcedure", {
         info,
-        {name = "argument_types", type = ti_ptr_slice},
-        {name = "return_types", type = ti_ptr_slice},
-        {name = "is_variadic", type = t_bool},
-        {name = "is_c_call", type = t_bool},
-        {name = "is_c_variadic", type = t_bool},
+        {name = "ArgumentTypes", type = ti_ptr_slice},
+        {name = "ReturnTypes", type = ti_ptr_slice},
+        {name = "IsVariadic", type = t_bool},
+        {name = "IsCCall", type = t_bool},
+        {name = "IsCVariadic", type = t_bool},
     })
-    t.t_type_info_member = runtime_struct(t, "Type_Info_Struct_Member", {
-        {name = "name", type = t_string},
-        {name = "type", type = ti_ptr},
-        {name = "offset", type = t_s64},
-        {name = "bit_offset", type = t_s64},
-        {name = "bit_size", type = t_s64},
-        {name = "is_using", type = t_bool},
-        {name = "notes", type = notes},
+    t.t_type_info_member = runtime_struct(t, "TypeInfoStructMember", {
+        {name = "Name", type = t_string},
+        {name = "Type", type = ti_ptr},
+        {name = "Offset", type = t_s64},
+        {name = "BitOffset", type = t_s64},
+        {name = "BitSize", type = t_s64},
+        {name = "IsUsing", type = t_bool},
+        {name = "Notes", type = notes},
     })
-    t.t_type_info_struct = runtime_struct(t, "Type_Info_Struct", {info, {name = "name", type = t_string}, {name = "members", type = slice_of(t, t.t_type_info_member)}, {name = "notes", type = notes}})
-    t.t_type_info_enum = runtime_struct(t, "Type_Info_Enum", {
+    t.t_type_info_struct = runtime_struct(t, "TypeInfoStruct", {info, {name = "Name", type = t_string}, {name = "Members", type = slice_of(t, t.t_type_info_member)}, {name = "Notes", type = notes}})
+    t.t_type_info_enum = runtime_struct(t, "TypeInfoEnum", {
         info,
-        {name = "name", type = t_string},
-        {name = "internal_type", type = pointer_to(t, t.t_type_info_int)},
-        {name = "names", type = slice_of(t, t_string)},
-        {name = "values", type = slice_of(t, t_s64)},
-        {name = "is_flags", type = t_bool},
-        {name = "notes", type = notes},
-        {name = "member_notes", type = slice_of(t, notes)},
+        {name = "Name", type = t_string},
+        {name = "InternalType", type = pointer_to(t, t.t_type_info_int)},
+        {name = "Names", type = slice_of(t, t_string)},
+        {name = "Values", type = slice_of(t, t_s64)},
+        {name = "IsFlags", type = t_bool},
+        {name = "Notes", type = notes},
+        {name = "MemberNotes", type = slice_of(t, notes)},
     })
-    t.t_type_info_array = runtime_struct(t, "Type_Info_Array", {info, {name = "element_type", type = ti_ptr}, {name = "array_count", type = t_s64}, {name = "is_dynamic", type = t_bool}})
-    t.t_type_info_distinct = runtime_struct(t, "Type_Info_Distinct", {info, {name = "name", type = t_string}, {name = "base_type", type = ti_ptr}, {name = "notes", type = notes}})
+    t.t_type_info_array = runtime_struct(t, "TypeInfoArray", {info, {name = "ElementType", type = ti_ptr}, {name = "ArrayCount", type = t_s64}, {name = "IsDynamic", type = t_bool}})
+    t.t_type_info_distinct = runtime_struct(t, "TypeInfoDistinct", {info, {name = "Name", type = t_string}, {name = "BaseType", type = ti_ptr}, {name = "Notes", type = notes}})
 }
 
 // A built-in struct with the fields in order.

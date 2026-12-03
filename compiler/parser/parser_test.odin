@@ -47,7 +47,7 @@ precedence :: proc(t: ^testing.T) {
     expect_tree(t, "x := a + b * c;", "(:= (x) _ (+ a (* b c)))")
     expect_tree(t, "x := a - b - c;", "(:= (x) _ (- (- a b) c))")
     expect_tree(t, "x := !a && b || c;", "(:= (x) _ (|| (&& (! a) b) c))")
-    expect_tree(t, "x := -p.y;", "(:= (x) _ (- (. p y)))")
+    expect_tree(t, "x := -p.Y;", "(:= (x) _ (- (. p Y)))")
     expect_tree(t, "x := a & b == c;", "(:= (x) _ (== (& a b) c))")
     expect_tree(t, "x := cast(*u8) p + n;", "(:= (x) _ (+ (cast (* u8) p) n))")
     expect_tree(t, "for 0..<n - 1 {}", "(for (..< 0 (- n 1)) (block))")
@@ -60,16 +60,16 @@ procedures :: proc(t: ^testing.T) {
     // Proc literal against parenthesized expression.
     expect_tree(t, "f :: (a: s32, b := 2) -> s32 { return a; }", "(:: (f) _ (proc ((a s32) (b _ = 2)) -> ((_ s32)) (block\n    (return a))))")
     expect_tree(t, "x := (a + b) * c;", "(:= (x) _ (* (paren (+ a b)) c))")
-    expect_tree(t, "x := (cast(*T) p).y;", "(:= (x) _ (. (paren (cast (* T) p)) y))")
+    expect_tree(t, "x := (cast(*T) p).Y;", "(:= (x) _ (. (paren (cast (* T) p)) Y))")
     // Signature without a body, as in an .smi file.
     expect_tree(t, "f :: (a: *Device) @destroys(a);", "(:: (f) _ (proc-type ((a (* Device))) -> () @destroys (a)))")
     // Several results at the top; one result inside a parameter list.
     expect_tree(t, "f :: () -> *T, ok: bool;", "(:: (f) _ (proc-type () -> ((_ (* T)) (ok bool))))")
-    expect_tree(t, "g :: (cb: (x: int) -> int, y: int);", "(:: (g) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))")
+    expect_tree(t, "G :: (cb: (x: int) -> int, y: int);", "(:: (G) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))")
     expect_tree(t, "lerp :: (a: $T) -> T #modify { return true; } { return a; }", "(:: (lerp) _ (proc ((a $T)) -> ((_ T)) (#modify (block\n    (return true))) (block\n    (return a))))")
     expect_tree(t, "f :: (x: s32) -> s32 #force_inline { return x; }", "(:: (f) _ (proc ((x s32)) -> ((_ s32)) (#force_inline) (block\n    (return x))))")
     expect_tree(t, "f :: (msg: string) #cold { return; }", "(:: (f) _ (proc ((msg string)) -> () (#cold) (block\n    (return))))")
-    expect_tree(t, "g :: (cb: (s64, s64) -> s64, x: s64);", "(:: (g) _ (proc-type ((cb (proc-type ((_ s64) (_ s64)) -> ((_ s64)))) (x s64)) -> ()))")
+    expect_tree(t, "G :: (cb: (s64, s64) -> s64, x: s64);", "(:: (G) _ (proc-type ((cb (proc-type ((_ s64) (_ s64)) -> ((_ s64)))) (x s64)) -> ()))")
     expect_tree(t, "pick :: (flag: bool) -> (x: s64) -> s64 { return inc; }", "(:: (pick) _ (proc ((flag bool)) -> ((_ (proc-type ((x s64)) -> ((_ s64))))) (block\n    (return inc))))")
     expect_tree(t, "y := #force_inline f(x) + 1;", "(:= (y) _ (+ (#force_inline (call f x)) 1))")
     expect_tree(t, "#force_inline a.f();", "(#force_inline (call (. a f)))")
@@ -87,8 +87,8 @@ procedures :: proc(t: ^testing.T) {
 
 @(test)
 trailing_blocks :: proc(t: ^testing.T) {
-    expect_tree(t, "with_temp_mark { a(); }", "(call with_temp_mark (block\n    (call a)))")
-    expect_tree(t, "with_allocator(temp) { a(); }", "(call with_allocator temp (block\n    (call a)))")
+    expect_tree(t, "withTempMark { a(); }", "(call withTempMark (block\n    (call a)))")
+    expect_tree(t, "withAllocator(temp) { a(); }", "(call withAllocator temp (block\n    (call a)))")
     // In a header, "x {" is the body.
     expect_tree(t, "if x { a(); }", "(if x (block\n    (call a)))")
     expect_tree(t, "for running { a(); }", "(for running (block\n    (call a)))")
@@ -117,7 +117,7 @@ statements :: proc(t: ^testing.T) {
 
 @(test)
 types_and_directives :: proc(t: ^testing.T) {
-    expect_tree(t, "B :: struct { size: u64 @save; #if L  label: string; #impl; }", "(:: (B) _ (struct\n    (: (size) u64 @save)\n    (#if L (: (label) string))\n    (#impl)))")
+    expect_tree(t, "B :: struct { Size: u64 @save; #if L  Label: string; #impl; }", "(:: (B) _ (struct\n    (: (Size) u64 @save)\n    (#if L (: (Label) string))\n    (#impl)))")
     expect_tree(t, "D :: struct #opaque;", "(:: (D) _ (struct (#opaque)))")
     expect_tree(t, "K :: enum u16 { A; B :: 2; }", "(:: (K) _ (enum u16\n    A\n    (:: (B) _ 2)))")
     expect_tree(t, "#interface Gfx(P: Platform);", "(#interface Gfx ((P Platform)))")
@@ -150,7 +150,7 @@ operators :: proc(t: ^testing.T) {
 @(test)
 errors :: proc(t: ^testing.T) {
     // One error per statement; parsing goes on with the next statement.
-    expect_error_lines(t, "main :: () {\n    x := 1 +;\n    y := (2;\n    z := 3\n}\nok :: 1;\nbad :: ;", 2, 3, 5, 7)
+    expect_error_lines(t, "main :: () {\n    x := 1 +;\n    y := (2;\n    z := 3\n}\nOK :: 1;\nBAD :: ;", 2, 3, 5, 7)
     expect_error_lines(t, "x := #nope 1;", 1)
     expect_error_lines(t, "case 1;", 1)
     expect_error_lines(t, "for i: 0..n {}", 1)

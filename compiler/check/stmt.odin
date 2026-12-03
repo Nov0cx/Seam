@@ -624,14 +624,14 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
                 error(c, f.iter.span, "cannot iterate by value over '#no_copy' type %s; use 'for *'", type_name(elem))
             }
             info.value = loop_var(c, f, 0, "it", elem)
-            info.index = loop_var(c, f, 1, "it_index", types.t_s64)
+            info.index = loop_var(c, f, 1, "itIndex", types.t_s64)
         case:
             if valid {
                 error(c, f.iter.span, "cannot iterate over %s", type_name(t))
             }
             info.kind = .Array
             info.value = loop_var(c, f, 0, "it", types.t_invalid)
-            info.index = loop_var(c, f, 1, "it_index", types.t_invalid)
+            info.index = loop_var(c, f, 1, "itIndex", types.t_invalid)
         }
     }
     c.out.fors[f] = info

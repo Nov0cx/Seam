@@ -148,14 +148,14 @@ emitted_ir_structure_and_debug_metadata :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
 
     m := compile_to_ir(t, `Padded :: struct {
-    a: u8;
-    b: s32;
-    c: u8;
+    A: u8;
+    B: s32;
+    C: u8;
 }
 
 main :: () {
     p: Padded;
-    print("hi %\n", p.b);
+    print("hi %\n", p.B);
 }
 `, "pad.sm")
 
@@ -211,21 +211,21 @@ arithmetic_floats_and_conversions :: proc(t: ^testing.T) {
     expect_same_as_interp(
         t,
         "arith_floats",
-        `add_s8  :: (a: s8, b: s8) -> s8   { return a + b; }
-sub_s8  :: (a: s8, b: s8) -> s8   { return a - b; }
-neg_s8  :: (a: s8) -> s8          { return -a; }
-add_u8  :: (a: u8, b: u8) -> u8   { return a + b; }
-sub_u8  :: (a: u8, b: u8) -> u8   { return a - b; }
-mul_u16 :: (a: u16, b: u16) -> u16 { return a * b; }
-div_s8  :: (a: s8, b: s8) -> s8, s8 { return a / b, a % b; }
-div_u8  :: (a: u8, b: u8) -> u8, u8 { return a / b, a % b; }
+        `addS8  :: (a: s8, b: s8) -> s8   { return a + b; }
+subS8  :: (a: s8, b: s8) -> s8   { return a - b; }
+negS8  :: (a: s8) -> s8          { return -a; }
+addU8  :: (a: u8, b: u8) -> u8   { return a + b; }
+subU8  :: (a: u8, b: u8) -> u8   { return a - b; }
+mulU16 :: (a: u16, b: u16) -> u16 { return a * b; }
+divS8  :: (a: s8, b: s8) -> s8, s8 { return a / b, a % b; }
+divU8  :: (a: u8, b: u8) -> u8, u8 { return a / b, a % b; }
 
 main :: () {
-    print("% % %\n", add_s8(127, 1), sub_s8(-128, 1), neg_s8(-128));
-    print("% % %\n", add_u8(255, 1), sub_u8(0, 1), mul_u16(256, 256));
+    print("% % %\n", addS8(127, 1), subS8(-128, 1), negS8(-128));
+    print("% % %\n", addU8(255, 1), subU8(0, 1), mulU16(256, 256));
 
-    q1, r1 := div_s8(-7, 2);
-    q2, r2 := div_u8(250, 7);
+    q1, r1 := divS8(-7, 2);
+    q2, r2 := divU8(250, 7);
     print("%,% %,%\n", q1, r1, q2, r2);
 
     a: u8 = 0xF0;
@@ -242,35 +242,35 @@ main :: () {
     back: f32 = cast(f32) d;
     print("% % % %\n", fa + fb, -fa, d, back);
 
-    s8_val: s8 = -5;
-    u8_val: u8 = 200;
-    w_s: s64 = s8_val;
-    w_u: u64 = u8_val;
-    tr_u: u8 = cast(u8) (w_s + 261);
-    tr_s: s8 = cast(s8) u8_val;
-    print("% % % %\n", w_s, w_u, tr_u, tr_s);
+    s8Val: s8 = -5;
+    u8Val: u8 = 200;
+    wS: s64 = s8Val;
+    wU: u64 = u8Val;
+    trU: u8 = cast(u8) (wS + 261);
+    trS: s8 = cast(s8) u8Val;
+    print("% % % %\n", wS, wU, trU, trS);
 
-    fs: f64 = cast(f64) s8_val;
-    fu: f32 = cast(f32) u8_val;
+    fs: f64 = cast(f64) s8Val;
+    fu: f32 = cast(f32) u8Val;
     is: s32 = cast(s32) (-12.75);
     iu: u16 = cast(u16) 42.9;
     print("% % % %\n", fs, fu, is, iu);
 
     // Extreme integer print values (min s64, max u64).
     min64: s64 = -9223372036854775807 - 1;
-    max_u64: u64 = 18446744073709551615;
-    print("% %\n", min64, max_u64);
+    maxU64: u64 = 18446744073709551615;
+    print("% %\n", min64, maxU64);
 
     // Signed/unsigned compares and NaN compares.
-    s_neg: s8 = -1;
-    s_pos: s8 = 1;
-    u_hi: u8 = 255;
-    u_lo: u8 = 1;
+    sNeg: s8 = -1;
+    sPos: s8 = 1;
+    uHi: u8 = 255;
+    uLo: u8 = 1;
     z32: f32 = 0.0;
     nan32 := z32 / z32;
     z64: f64 = 0.0;
     nan64 := z64 / z64;
-    print("% % % % %\n", s_neg < s_pos, u_hi < u_lo, !false, nan32 == nan32, nan32 != nan32);
+    print("% % % % %\n", sNeg < sPos, uHi < uLo, !false, nan32 == nan32, nan32 != nan32);
     print("% %\n", nan64 < 0.0, nan64 >= 0.0);
 }
 `,
@@ -296,61 +296,61 @@ structs_padding_memory_and_zero_size :: proc(t: ^testing.T) {
         t,
         "structs_mem",
         `Padded :: struct {
-    a: u8;
-    b: s32;
-    c: u8;
-    d: s64;
+    A: u8;
+    B: s32;
+    C: u8;
+    D: s64;
 }
 
-Tail_Pad :: struct {
-    x: s64;
-    y: u8;
+TailPad :: struct {
+    X: s64;
+    Y: u8;
 }
 
 Empty :: struct {}
 
-With_Empty :: struct {
-    e: Empty;
-    v: s32;
+WithEmpty :: struct {
+    E: Empty;
+    V: s32;
 }
 
 Node :: struct {
-    next: *Node;
-    val: s64;
+    Next: *Node;
+    Val: s64;
 }
 
 inc :: (p: *s32) { p.* += 1; }
 
 main :: () {
-    p: Padded = .{a = 0x11, b = 0x04030201, c = 0x22, d = 123456789};
+    p: Padded = .{A = 0x11, B = 0x04030201, C = 0x22, D = 123456789};
     base := cast(u64) *p;
-    print("% % % %\n", (cast(u64) *p.a) - base, (cast(u64) *p.b) - base, (cast(u64) *p.c) - base, (cast(u64) *p.d) - base);
+    print("% % % %\n", (cast(u64) *p.A) - base, (cast(u64) *p.B) - base, (cast(u64) *p.C) - base, (cast(u64) *p.D) - base);
 
     // Array of structs with trailing padding: stride must be 16.
-    arr: [2] Tail_Pad;
-    arr[0].x = 11;
-    arr[0].y = 1;
-    arr[1].x = 22;
-    arr[1].y = 2;
+    arr: [2] TailPad;
+    arr[0].X = 11;
+    arr[0].Y = 1;
+    arr[1].X = 22;
+    arr[1].Y = 2;
     stride := (cast(u64) *arr[1]) - (cast(u64) *arr[0]);
-    print("% % %\n", stride, arr[0].x + arr[1].x, arr[1].y);
+    print("% % %\n", stride, arr[0].X + arr[1].X, arr[1].Y);
 
     // Inspect raw little-endian bytes via *void -> *u8 cast.
-    vp: *void = *p.b;
+    vp: *void = *p.B;
     bp := cast(*u8) vp;
     print("% % % %\n", bp.*, (bp + 1).*, (bp + 2).*, (bp + 3).*);
 
-    // Ptr_To_Int -> Int_To_Ptr round-trip mutates the stack slot.
-    addr := cast(u64) *p.b;
+    // PtrToInt -> IntToPtr round-trip mutates the stack slot.
+    addr := cast(u64) *p.B;
     pb := cast(*s32) addr;
     pb.* = 41;
     inc(pb);
-    print("%\n", p.b);
+    print("%\n", p.B);
 
     // Aggregate value copy is independent.
     copy := p;
-    copy.d = 999;
-    print("% %\n", p.d, copy.d);
+    copy.D = 999;
+    print("% %\n", p.D, copy.D);
 
     // Zero-size slots get distinct non-null addresses; zero-size field adds no offset.
     e1: Empty;
@@ -358,14 +358,14 @@ main :: () {
     pe1 := *e1;
     pe2 := *e2;
     e1 = e2;
-    we: With_Empty = .{v = 77};
-    we_off := (cast(u64) *we.v) - (cast(u64) *we);
-    print("% % % % %\n", pe1 != null, pe2 != null, pe1 != pe2, we_off, we.v);
+    we: WithEmpty = .{V = 77};
+    weOff := (cast(u64) *we.V) - (cast(u64) *we);
+    print("% % % % %\n", pe1 != null, pe2 != null, pe1 != pe2, weOff, we.V);
 
     // Self-referential pointer struct.
-    n2: Node = .{next = null, val = 20};
-    n1: Node = .{next = *n2, val = 10};
-    print("%\n", n1.val + n1.next.val);
+    n2: Node = .{Next = null, Val = 20};
+    n1: Node = .{Next = *n2, Val = 10};
+    print("%\n", n1.Val + n1.Next.Val);
 }
 `,
         `0 4 8 16
@@ -388,31 +388,31 @@ globals_strings_slices_and_loops :: proc(t: ^testing.T) {
         "globals_loops",
         `Counter: s64 = 10;
 Greeting := "Seam";
-Empty_Str := "";
+EmptyStr := "";
 Escaped := "a\tb\"\\";
-Fn_Global: (x: s64) -> s64;
+FnGlobal: (x: s64) -> s64;
 
-double_it :: (x: s64) -> s64 { return x * 2; }
+doubleIt :: (x: s64) -> s64 { return x * 2; }
 bump :: (n: s64) { Counter += n; }
 
 main :: () {
-    Fn_Global = double_it;
+    FnGlobal = doubleIt;
     bump(5);
-    print("%:%:%:%:%:%\n", Greeting, Greeting.count, Greeting[0], Empty_Str.count, Counter, Fn_Global(7));
+    print("%:%:%:%:%:%\n", Greeting, Greeting.Count, Greeting[0], EmptyStr.Count, Counter, FnGlobal(7));
     print("%|%\n", Escaped, ("xyz")[1]);
 
-    // Mutate string fields in place via Field_Addr.
+    // Mutate string fields in place via FieldAddr.
     ms := "hello";
-    ms.data += 1;
-    ms.count -= 1;
-    print("% %\n", ms, ms.count);
+    ms.Data += 1;
+    ms.Count -= 1;
+    print("% %\n", ms, ms.Count);
 
     arr: [4] s32 = .[10, 20, 30, 40];
     for * arr  it.* += 1;
 
     s: [] s32;
-    s.data = arr.data + 1;
-    s.count = 2;
+    s.Data = arr.Data + 1;
+    s.Count = 2;
     s[0] += 100;
 
     for x, i: s  print("%=% ", i, x);
@@ -429,11 +429,11 @@ main :: () {
     for < i: cast(u8) 0 ..= cast(u8) 3 {
         sum = sum * 10 + cast(s64) i;
     }
-    rev_excl: s64 = 0;
+    revExcl: s64 = 0;
     for < i: 1..<4 {
-        rev_excl = rev_excl * 10 + i;
+        revExcl = revExcl * 10 + i;
     }
-    print("% % %\n", count, sum, rev_excl);
+    print("% % %\n", count, sum, revExcl);
 
     n := 0;
     total := 0;
@@ -464,16 +464,16 @@ calls_tuples_defers_and_enums :: proc(t: ^testing.T) {
         t,
         "calls_tuples",
         `Pair :: struct {
-    label: string;
-    value: s64;
+    Label: string;
+    Value: s64;
 }
 
 Big :: struct {
-    data: [64] s64;
+    Data: [64] s64;
 }
 
 Holder :: struct {
-    fn: (x: s64) -> s64;
+    Fn: (x: s64) -> s64;
 }
 
 Color :: enum u8 { Red; Green :: 5; Blue; }
@@ -486,14 +486,14 @@ apply :: (fn: (a: s64, b: s64) -> s64, x: s64, y: s64) -> s64 {
     return fn(x, y);
 }
 
-make_pair :: (x: s64) -> Pair, bool {
-    return .{label = "sum", value = x}, x > 0;
+makePair :: (x: s64) -> Pair, bool {
+    return .{Label = "sum", Value = x}, x > 0;
 }
 
-make_big :: (v: s64) -> Big {
+makeBig :: (v: s64) -> Big {
     b: Big;
-    b.data[0] = v;
-    b.data[63] = v * 2;
+    b.Data[0] = v;
+    b.Data[63] = v * 2;
     return b;
 }
 
@@ -502,7 +502,7 @@ fib :: (n: s64) -> s64 {
     return fib(n - 1) + fib(n - 2);
 }
 
-defer_return :: () -> s64 {
+deferReturn :: () -> s64 {
     x := 10;
     defer {
         x = 99;
@@ -521,14 +521,14 @@ defer_return :: () -> s64 {
 
 main :: () {
     inc :: (x: s64) -> s64 { return x + 1; }
-    h: Holder = .{fn = inc};
+    h: Holder = .{Fn = inc};
     fn: (a: s64, b: s64) -> s64 = add;
-    null_fn: (a: s64, b: s64) -> s64 = null;
-    print("% % % % %\n", h.fn(41), add(5), apply(fn, 3, 4), apply(mul, 3, 4), fn != null_fn && fn == add);
+    nullFn: (a: s64, b: s64) -> s64 = null;
+    print("% % % % %\n", h.Fn(41), add(5), apply(fn, 3, 4), apply(mul, 3, 4), fn != nullFn && fn == add);
 
-    p, ok := make_pair(fib(7));
-    b := make_big(10);
-    print("%=%(%) %\n", p.label, p.value, ok, b.data[0] + b.data[63]);
+    p, ok := makePair(fib(7));
+    b := makeBig(10);
+    print("%=%(%) %\n", p.Label, p.Value, ok, b.Data[0] + b.Data[63]);
 
     a, bv := 1, 2;
     a, bv = bv, a;
@@ -540,7 +540,7 @@ main :: () {
     c2 := true || (10 / z == 1);
     print("% %\n", c1, c2);
 
-    res := defer_return();
+    res := deferReturn();
     print(" %\n", res);
 
     np: *s32 = null;
@@ -548,7 +548,7 @@ main :: () {
     FMT :: "%% %\% \\% \\\% \%a\%0 %\n";
     print(FMT, 1, 2, 50, 7, "100%");
     ep := "a\%b";
-    print("% %\n", ep.count, ep[1]);
+    print("% %\n", ep.Count, ep[1]);
 }
 `,
         `42 15 7 12 true
@@ -620,7 +620,7 @@ division_overflow_and_zero_trap :: proc(t: ^testing.T) {
 div16 :: (a: s16, b: s16) -> s16, s16 { return a / b, a % b; }
 div32 :: (a: s32, b: s32) -> s32, s32 { return a / b, a % b; }
 div64 :: (a: s64, b: s64) -> s64, s64 { return a / b, a % b; }
-div64_const :: (a: s64) -> s64, s64   { return a / -1, a % -1; }
+div64Const :: (a: s64) -> s64, s64   { return a / -1, a % -1; }
 
 main :: () {
     q8, r8   := div8(-128, -1);
@@ -629,7 +629,7 @@ main :: () {
     q32, r32 := div32(min32, -1);
     min64: s64 = -9223372036854775807 - 1;
     q64, r64 := div64(min64, -1);
-    qc, rc   := div64_const(min64);
+    qc, rc   := div64Const(min64);
     print("%,% %,% %,% %,% %,%\n", q8, r8, q16, r16, q32, r32, q64, r64, qc, rc);
 }
 `, "-128,0 -32768,0 -2147483648,0 -9223372036854775808,0 -9223372036854775808,0\n")
@@ -743,15 +743,15 @@ main :: () {
     expect_llvm_trap(t, "oob_str_dbg", oob_str, false, 2, "index -1 out of bounds 0..<2")
 
     // #no_bounds_check disables bounds checks in both interpreter and debug/release LLVM builds.
-    expect_same_as_interp(t, "no_bounds_check_dir", `read_proc :: (s: [] s32, i: s64) -> s32 #no_bounds_check {
+    expect_same_as_interp(t, "no_bounds_check_dir", `readProc :: (s: [] s32, i: s64) -> s32 #no_bounds_check {
     return s[i];
 }
 main :: () {
     a: [4] s32 = .[10, 20, 30, 40];
     s: [] s32;
-    s.data = a.data;
-    s.count = 1;
-    v1 := read_proc(s, 2);
+    s.Data = a.Data;
+    s.Count = 1;
+    v1 := readProc(s, 2);
     #no_bounds_check v2 := s[3];
     print("% %\n", v1, v2);
 }
@@ -831,10 +831,10 @@ multi_file_debug_info_and_traps :: proc(t: ^testing.T) {
     mod_dir, _ := os.join_path({dir, "modules", "Mod"}, context.temp_allocator)
     os.make_directory_all(mod_dir)
 
-    mod_path, _  := os.join_path({mod_dir, "mod.sm"}, context.temp_allocator)
+    mod_path, _  := os.join_path({mod_dir, "Mod.sm"}, context.temp_allocator)
     main_path, _ := os.join_path({dir, "main.sm"}, context.temp_allocator)
     if werr := os.write_entire_file(mod_path, transmute([]byte)string("div :: (a: s32, b: s32) -> s32 {\n    return a / b;\n}\n")); werr != nil {
-        testing.fail_now(t, "cannot write mod.sm")
+        testing.fail_now(t, "cannot write Mod.sm")
     }
     if werr := os.write_entire_file(main_path, transmute([]byte)string("M :: #import \"Mod\";\nmain :: () { print(\"%\\n\", M.div(8, 2)); }\n")); werr != nil {
         testing.fail_now(t, "cannot write main.sm")
@@ -855,7 +855,7 @@ multi_file_debug_info_and_traps :: proc(t: ^testing.T) {
     ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
     testing.expect(t, ok)
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"main.sm\""))
-    testing.expect(t, strings.contains(ll, "!DIFile(filename: \"mod.sm\""))
+    testing.expect(t, strings.contains(ll, "!DIFile(filename: \"Mod.sm\""))
     testing.expect(t, strings.contains(ll, "@.seam.file.1 = private unnamed_addr constant"))
 }
 
@@ -900,13 +900,13 @@ branch_weights_cold_and_force_inline_ir :: proc(t: ^testing.T) {
     print("fail %\n", x);
 }
 
-fast_add :: (a: s64, b: s64) -> s64 #force_inline {
+fastAdd :: (a: s64, b: s64) -> s64 #force_inline {
     return a + b;
 }
 
 work :: (a: [] s64, i: s64, d: s64, sh: s64, ok: bool) -> s64 {
     if #likely ok {
-        x := fast_add(a[i], 1);
+        x := fastAdd(a[i], 1);
         assert(x != 0, "non-zero");
         return (x / d) << sh;
     }
@@ -945,7 +945,7 @@ main :: () {
         testing.expect(t, strings.contains(ll, ", !prof !"))
 
         // #force_inline fast_add has no call instruction in @seam.work.
-        testing.expect(t, !strings.contains(ll, "call i64 @seam.fast_add"))
+        testing.expect(t, !strings.contains(ll, "call i64 @seam.fastAdd"))
     }
 
     // Both interpreter and native debug/release builds produce identical output.
@@ -1006,23 +1006,23 @@ generics_llvm_symbols_and_debug_info :: proc(t: ^testing.T) {
     context.allocator = context.temp_allocator
     defer free_all(context.temp_allocator)
 
-    src := `Typed_Buffer :: struct ($T: Type) {
-    data:  *T;
-    count: s64;
+    src := `TypedBuffer :: struct ($T: Type) {
+    Data:  *T;
+    Count: s64;
 }
 
 id :: (x: $T) -> T {
     return x;
 }
 
-buf_count :: (b: *Typed_Buffer($T)) -> s64 {
-    return b.count;
+bufCount :: (b: *TypedBuffer($T)) -> s64 {
+    return b.Count;
 }
 
 main :: () {
     v: s32 = 12;
-    b := Typed_Buffer(s32).{ data = *v, count = 3 };
-    print("% %\n", id(cast(s64) 7), buf_count(*b));
+    b := TypedBuffer(s32).{ Data = *v, Count = 3 };
+    print("% %\n", id(cast(s64) 7), bufCount(*b));
 }
 `
     m   := compile_to_ir(t, src, "generics_dbg.sm")
@@ -1034,42 +1034,42 @@ main :: () {
     })
     testing.expect(t, ok)
 
-    testing.expect(t, strings.contains(ll, "%struct.Typed_Buffer$s32 = type <{"))
+    testing.expect(t, strings.contains(ll, "%struct.TypedBuffer$s32 = type <{"))
     testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0, ptr %r1)"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.buf_count$s32(ptr %r0, ptr %r1)"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.bufCount$s32(ptr %r0, ptr %r1)"))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "id(s64)", linkageName: "seam.id$s64"`))
-    testing.expect(t, strings.contains(ll, `!DISubprogram(name: "buf_count(s32)", linkageName: "seam.buf_count$s32"`))
+    testing.expect(t, strings.contains(ll, `!DISubprogram(name: "bufCount(s32)", linkageName: "seam.bufCount$s32"`))
 
     expect_same_as_interp(t, "generics_dbg", src, "7 3\n")
 }
 
 @(private = "file")
 C_ABI_SOURCE :: `
-lib :: #system_library "c";
-S3  :: struct { a: u8; b: u8; c: u8; }
-F3  :: struct { x: f32; y: f32; z: f32; }
-DI  :: struct { d: f64; i: s32; }
-FD  :: struct { a: f32; b: f32; c: f64; }
-I16 :: struct { a: s64; b: s64; }
-D2  :: struct { x: f64; y: f64; }
-I24 :: struct { a: s64; b: s64; c: s64; }
-U4  :: union { i: s32; f: f32; }
+LIB :: #system_library "c";
+S3  :: struct { A: u8; B: u8; C: u8; }
+F3  :: struct { X: f32; Y: f32; Z: f32; }
+DI  :: struct { D: f64; I: s32; }
+FD  :: struct { A: f32; B: f32; C: f64; }
+I16 :: struct { A: s64; B: s64; }
+D2  :: struct { X: f64; Y: f64; }
+I24 :: struct { A: s64; B: s64; C: s64; }
+U4  :: union { I: s32; F: f32; }
 E   :: struct { }
 
-make_S3  :: (seed: s32) -> S3 #foreign lib;
-check_S3 :: (v: S3, seed: s32) -> s32 #foreign lib;
-make_F3  :: (seed: s32) -> F3 #foreign lib;
-check_F3 :: (v: F3, seed: s32) -> s32 #foreign lib;
-make_DI  :: (seed: s32) -> DI #foreign lib;
-check_DI :: (v: DI, seed: s32) -> s32 #foreign lib;
-make_FD  :: (seed: s32) -> FD #foreign lib;
-check_FD :: (v: FD, seed: s32) -> s32 #foreign lib;
-make_I24 :: (seed: s32) -> I24 #foreign lib;
-check_I24 :: (v: I24, seed: s32) -> s32 #foreign lib;
-check_U4 :: (v: U4) -> s32 #foreign lib;
-empty    :: (e: E, x: s32) #foreign lib;
-small    :: (a: u8, b: s16, c: bool) -> s8 #foreign lib;
-many     :: (a: I16, b: I16, c: I16, d: I16, e: D2, f: s64, g: f64, h: I16) -> s64 #foreign lib;
+make_S3  :: (seed: s32) -> S3 #foreign LIB;
+check_S3 :: (v: S3, seed: s32) -> s32 #foreign LIB;
+make_F3  :: (seed: s32) -> F3 #foreign LIB;
+check_F3 :: (v: F3, seed: s32) -> s32 #foreign LIB;
+make_DI  :: (seed: s32) -> DI #foreign LIB;
+check_DI :: (v: DI, seed: s32) -> s32 #foreign LIB;
+make_FD  :: (seed: s32) -> FD #foreign LIB;
+check_FD :: (v: FD, seed: s32) -> s32 #foreign LIB;
+make_I24 :: (seed: s32) -> I24 #foreign LIB;
+check_I24 :: (v: I24, seed: s32) -> s32 #foreign LIB;
+check_U4 :: (v: U4) -> s32 #foreign LIB;
+empty    :: (e: E, x: s32) #foreign LIB;
+small    :: (a: u8, b: s16, c: bool) -> s8 #foreign LIB;
+many     :: (a: I16, b: I16, c: I16, d: I16, e: D2, f: s64, g: f64, h: I16) -> s64 #foreign LIB;
 `
 
 // System V x86-64 classification. The expected signatures are clang's for the same C declarations
@@ -1143,17 +1143,17 @@ c_abi_ir_compiles :: proc(t: ^testing.T) {
     src := strings.concatenate({
         C_ABI_SOURCE,
         `
-export_F3 :: (v: F3, d: DI, big: I24, e: E, u: U4) -> FD #export #c_call {
+exportF3 :: (v: F3, d: DI, big: I24, e: E, u: U4) -> FD #export #c_call {
     r: FD;
-    r.c = d.d + cast(f64) big.a + v.x + u.f;
+    r.C = d.D + cast(f64) big.A + v.X + u.F;
     return r;
 }
-export_I24 :: (seed: s32, b: u8) -> I24 #export #c_call {
+exportI24 :: (seed: s32, b: u8) -> I24 #export #c_call {
     r: I24;
-    r.a = seed + cast(s32) b;
+    r.A = seed + cast(s32) b;
     return r;
 }
-export_small :: (a: u8, b: s16) -> s8 #export #c_call { return cast(s8) (cast(s16) a + b); }
+exportSmall :: (a: u8, b: s16) -> s8 #export #c_call { return cast(s8) (cast(s16) a + b); }
 
 main :: () {
     f3 := make_F3(1);
@@ -1161,12 +1161,12 @@ main :: () {
     big := make_I24(3);
     e: E;
     u: U4;
-    fd := export_F3(f3, di, big, e, u);
-    p := export_I24;
+    fd := exportF3(f3, di, big, e, u);
+    p := exportI24;
     big = p(4, 5);
     x: I16;
     y: D2;
-    print("% % % %\n", fd.c, check_I24(big, 1), many(x, x, x, x, y, 7, 0.5, x), small(1, 2, true));
+    print("% % % %\n", fd.C, check_I24(big, 1), many(x, x, x, x, y, 7, 0.5, x), small(1, 2, true));
 }
 `,
     })
@@ -1219,17 +1219,17 @@ data_globals_with_relocations :: proc(t: ^testing.T) {
 
     src := `
 Pair :: struct {
-    p: *s64;
-    n: s64;
-    f: () -> s64;
+    P: *s64;
+    N: s64;
+    F: () -> s64;
 }
 target: [2] s64 = .[5, 7];
 d: Pair;
 seven :: () -> s64 { return 7; }
 main :: () {
-    print("% % %\n", d.p.*, d.n, d.f());
+    print("% % %\n", d.P.*, d.N, d.F());
     target[1] = 9;
-    print("%\n", d.p.*);
+    print("%\n", d.P.*);
 }
 `
     expect_same_as_interp(t, "data_globals", src, "7 3 7\n9\n", patch)
@@ -1261,12 +1261,12 @@ ctx: Context;
 
 square :: (x: s64) -> s64 { return x * x; }
 
-lib_add :: (a: s32, b: s32) -> s32 #export #c_call {
+libAdd :: (a: s32, b: s32) -> s32 #export #c_call {
     calls += 1;
     return a + b;
 }
 
-sum_squares :: (values: *s64, count: s64) -> s64 #export "lib_sum_squares" #c_call {
+sumSquares :: (values: *s64, count: s64) -> s64 #export "lib_sum_squares" #c_call {
     calls += 1;
     total: s64 = 0;
     push_context ctx {
@@ -1275,27 +1275,27 @@ sum_squares :: (values: *s64, count: s64) -> s64 #export "lib_sum_squares" #c_ca
     return total;
 }
 
-lib_is_seam :: (name: *u8, count: s64) -> bool #export #c_call {
+libIsSeam :: (name: *u8, count: s64) -> bool #export #c_call {
     s: string;
-    s.data = name;
-    s.count = count;
+    s.Data = name;
+    s.Count = count;
     return s == "seam";
 }
 
-lib_calls :: () -> s64 #export #c_call { return calls; }
+libCalls :: () -> s64 #export #c_call { return calls; }
 `, "lib.sm")
     host :: `#include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
-int32_t lib_add(int32_t a, int32_t b);
+int32_t libAdd(int32_t a, int32_t b);
 int64_t lib_sum_squares(int64_t *values, int64_t count);
-bool lib_is_seam(const char *name, int64_t count);
-int64_t lib_calls(void);
+bool libIsSeam(const char *name, int64_t count);
+int64_t libCalls(void);
 int main(void) {
     int64_t v[3] = {1, 2, 3};
-    int32_t sum = lib_add(2, 3);
+    int32_t sum = libAdd(2, 3);
     int64_t squares = lib_sum_squares(v, 3);
-    printf("%d %lld %d %d %lld\n", sum, (long long)squares, lib_is_seam("seam", 4), lib_is_seam("sea", 3), (long long)lib_calls());
+    printf("%d %lld %d %d %lld\n", sum, (long long)squares, libIsSeam("seam", 4), libIsSeam("sea", 3), (long long)libCalls());
     return 0;
 }
 `

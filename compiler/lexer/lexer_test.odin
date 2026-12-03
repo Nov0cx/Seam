@@ -57,9 +57,9 @@ numbers :: proc(t: ^testing.T) {
 
 @(test)
 operators :: proc(t: ^testing.T) {
-    expect_kinds(t, "a :: b", .Ident, .Colon_Colon, .Ident)
+    expect_kinds(t, "A :: b", .Ident, .Colon_Colon, .Ident)
     expect_kinds(t, "a : : b", .Ident, .Colon, .Colon, .Ident)
-    expect_kinds(t, "a := b", .Ident, .Colon_Eq, .Ident)
+    expect_kinds(t, "A := b", .Ident, .Colon_Eq, .Ident)
     expect_kinds(t, "x <<= 1 >>= <= <<", .Ident, .Shl_Eq, .Int, .Shr_Eq, .Lt_Eq, .Shl)
     expect_kinds(t, "p.* = .{}", .Ident, .Dot, .Star, .Eq, .Dot, .Open_Brace, .Close_Brace)
     expect_kinds(t, "a -> ..", .Ident, .Arrow, .Dot_Dot)
@@ -71,7 +71,7 @@ operators :: proc(t: ^testing.T) {
 identifiers_and_keywords :: proc(t: ^testing.T) {
     expect_kinds(t, "if ifx enum_flags proc while push_context", .If, .Ifx, .Enum_Flags, .Ident, .Ident, .Push_Context)
     expect_kinds(t, "defer errdefer or_return or_else or_break", .Defer, .Errdefer, .Or_Return, .Or_Else, .Or_Break)
-    expect_kinds(t, "größe_1 :: 2;", .Ident, .Colon_Colon, .Int, .Semicolon)
+    expect_kinds(t, "GRÖSSE_1 :: 2;", .Ident, .Colon_Colon, .Int, .Semicolon)
     defer free_all(context.temp_allocator)
     r := lex("#import @creates(x)")
     testing.expect_value(t, r.tokens[0].text, "import")
