@@ -228,7 +228,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Operator overloading syntax: `operator` keyword in lexer; `operator <op> ::` (`[]`, `[]=`, `*[]`) and `#symmetric` in parser and AST
   - [x] Operator overloading semantics and lowering: user-defined operand check, `#symmetric`, `!=` from `==`, compound assignment (`*T` or fallback to binary op), subscript read/write/address, lowering to calls with unique IR names
 - [x] Implicit context
-  - [x] `Context` struct and hidden context pointer on every Seam procedure
+  - [x] `Context` struct and hidden context pointer on every Seam procedure in a dedicated register (`r13` on x86-64, LLVM `swiftself`)
   - [x] `push_context`, `#add_context`
   - [x] `#c_call` procedures have no context
 - [x] Threads and atomics (design document, "Threads and atomics")

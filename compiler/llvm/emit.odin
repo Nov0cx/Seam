@@ -732,7 +732,8 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
         if len(p.type.params) > 0 {
             strings.write_string(&e.b, ", ")
         }
-        fmt.sbprintf(&e.b, "ptr %%r%d", ir.context_param(p))
+        // Pass the implicit context in the dedicated swiftself register (r13 on x86-64).
+        fmt.sbprintf(&e.b, "ptr swiftself %%r%d", ir.context_param(p))
     }
     strings.write_string(&e.b, ") uwtable")
     if e.opts.sanitize_thread {
@@ -789,7 +790,7 @@ emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
     }
     strings.write_string(&e.b, "    call void ")
     write_proc_name(&e.b, p)
-    strings.write_string(&e.b, with_ctx ? "(ptr %ctx)\n" : "()\n")
+    strings.write_string(&e.b, with_ctx ? "(ptr swiftself %ctx)\n" : "()\n")
     strings.write_string(&e.b, "    ret i32 0\n")
     strings.write_string(&e.b, "}\n")
 }
@@ -1790,6 +1791,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     }
     for arg, i in args {
         pt: ^types.Type
+        is_ctx := false
         switch {
         case i < len(callee_type.params):
             pt = callee_type.params[i]
@@ -1797,6 +1799,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
             pt = value_type(e, arg)
         case:
             pt = e.m.context_ptr
+            is_ctx = true
         }
         a := Abi_Arg{kind = .Direct}
         if abi != nil && i < len(callee_type.params) {
@@ -1812,7 +1815,9 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         switch a.kind {
         case .Direct, .Ignore:
             write_type(e, pt)
-            if a.ext != "" {
+            if is_ctx {
+                strings.write_string(&e.b, " swiftself")
+            } else if a.ext != "" {
                 fmt.sbprintf(&e.b, " %s", a.ext)
             }
             strings.write_byte(&e.b, ' ')

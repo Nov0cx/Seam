@@ -170,7 +170,7 @@ main :: () {
     testing.expect(t, strings.contains(ll, "alloca %struct.Padded, align 4"))
     testing.expect(t, strings.contains(ll, "zeroinitializer"))
     testing.expect(t, strings.contains(ll, "define dso_local i32 @main()"))
-    testing.expect(t, strings.contains(ll, "call void @seam.main(ptr %ctx)"))
+    testing.expect(t, strings.contains(ll, "call void @seam.main(ptr swiftself %ctx)"))
     testing.expect(t, strings.contains(ll, "!DICompileUnit("))
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"pad.sm\""))
     testing.expect(t, strings.contains(ll, "!DISubprogram(name: \"main\""))
@@ -932,7 +932,7 @@ main :: () {
         testing.expect(t, ok)
 
         // Cold attribute on #cold proc and trap declarations.
-        testing.expect(t, strings.contains(ll, "define internal void @seam.fail(i64 %r0, ptr %r1) uwtable cold"))
+        testing.expect(t, strings.contains(ll, "define internal void @seam.fail(i64 %r0, ptr swiftself %r1) uwtable cold"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn"))
@@ -1034,8 +1034,8 @@ main :: () {
     testing.expect(t, ok)
 
     testing.expect(t, strings.contains(ll, "%struct.TypedBuffer$s32 = type <{"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0, ptr %r1)"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.bufCount$s32(ptr %r0, ptr %r1)"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0, ptr swiftself %r1)"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.bufCount$s32(ptr %r0, ptr swiftself %r1)"))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "id(s64)", linkageName: "seam.id$s64"`))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "bufCount(s32)", linkageName: "seam.bufCount$s32"`))
 
@@ -1346,4 +1346,87 @@ int main(void) {
             testing.expect_value(t, actual, "5 14 1 0 2\n")
         }
     }
+}
+
+// The implicit context passes in a dedicated swiftself register (r13 on x86-64) so it does not
+// occupy an argument register across direct calls, indirect calls, push_context and #c_call.
+@(test)
+context_dedicated_register :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    src := `
+#add_context Bias: s64 = 10;
+
+mix :: (a: s64, b: s64, c: s64, d: s64, e: s64, f: s64) -> s64 {
+    context.Bias += 1;
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + context.Bias;
+}
+
+MixProc :: #type (s64, s64, s64, s64, s64, s64) -> s64;
+
+mixPtr: MixProc = mix;
+
+// Escape mix's address so -O2 keeps seam.mix with its real ABI for the assembly check.
+getMix :: () -> MixProc #export #c_call {
+    return mix;
+}
+
+viaC :: (ctx: *Context, a: s64, b: s64, c: s64, d: s64, e: s64, f: s64) -> s64 #c_call {
+    push_context ctx.* {
+        return mixPtr(a, b, c, d, e, f);
+    }
+}
+
+main :: () {
+    r1 := mix(1, 2, 3, 4, 5, 6);
+    r2 := mixPtr(1, 2, 3, 4, 5, 6);
+    other := Context.{ Bias = 100 };
+    r3: s64;
+    push_context other {
+        r3 = mixPtr(1, 2, 3, 4, 5, 6);
+    }
+    r4 := viaC(*context, 1, 2, 3, 4, 5, 6);
+    print("% % % % % %\n", r1, r2, r3, r4, context.Bias, other.Bias);
+}
+`
+    m := compile_to_ir(t, src, "ctx_reg.sm")
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})
+    testing.expect(t, ok)
+
+    // Seam procs and calls pass context with swiftself; #c_call procs do not.
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.mix(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, ptr swiftself %r6) uwtable"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.viaC(ptr %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, i64 %r6) uwtable"))
+    testing.expect(t, strings.contains(ll, "call i64 @seam.mix(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, ptr swiftself %r0)"))
+    testing.expect(t, strings.contains(ll, ", ptr swiftself %"))
+    testing.expect(t, strings.contains(ll, "call void @seam.main(ptr swiftself %ctx)"))
+
+    // Check generated x86-64 assembly when clang is present: seam.mix reads context via %r13.
+    if clang, _, clang_err := find_clang("", context.temp_allocator); clang_err == "" {
+        dir := make_test_dir(t, "ctx_reg_asm")
+        defer os.remove_all(dir)
+        ll_path, _ := os.join_path({dir, "ctx_reg.ll"}, context.temp_allocator)
+        s_path, _  := os.join_path({dir, "ctx_reg.s"}, context.temp_allocator)
+        testing.expect(t, os.write_entire_file(ll_path, transmute([]byte)ll) == nil)
+        state, _, stderr, exec_err := os.process_exec({command = {clang, "-O2", "-S", "-Wno-override-module", ll_path, "-o", s_path}}, context.temp_allocator)
+        if exec_err != nil || state.exit_code != 0 {
+            testing.fail_now(t, fmt.tprintf("clang -S failed: %s", string(stderr)))
+        }
+        asm_bytes, read_err := os.read_entire_file(s_path, context.temp_allocator)
+        testing.expect(t, read_err == nil)
+        asm_text := string(asm_bytes)
+        idx      := strings.index(asm_text, "seam.mix:")
+        testing.expect(t, idx >= 0, "expected seam.mix in assembly")
+        if idx >= 0 {
+            rest := asm_text[idx:]
+            if end := strings.index(rest, "-- End function"); end > 0 {
+                rest = rest[:end]
+            }
+            testing.expect(t, strings.contains(rest, "%r13"), rest)
+        }
+    }
+
+    expect_same_as_interp(t, "ctx_reg", src, "102 103 192 104 13 101\n")
 }

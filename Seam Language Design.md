@@ -591,7 +591,7 @@ Context :: struct {
 
 | Rule | Detail |
 | --- | --- |
-| Passing | A hidden pointer parameter on every Seam procedure; one register, no copying |
+| Passing | A hidden pointer parameter on every Seam procedure in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`), so it does not use an argument register and is not copied |
 | Scope | `push_context c { ... }` swaps the whole context for a block; `pushAllocator(a)` swaps just the allocator |
 | Extension | `#add_context Name: T = default;` in any module adds a field, as in Jai |
 | Threads | A new thread starts from a copy of the parent's context with its own temp storage |
@@ -1268,7 +1268,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the `OSMemory` interface), per-thread temp, tracking |
 | Allocator protocol | Built-in `AllocatorMode`, `AllocatorCaps` (`Free`, `FreeAll`, `MarkRewind`, `StableAddresses`), `AllocatorProc` (with context) and `Allocator`; `.Caps` returns the flags cast to `*void` |
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
-| Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
+| Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`, passed in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`) so it does not use an argument register; writes are visible to the caller, as in Jai |
 | `push_context` | Aliases an addressable operand; copies any other value |
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
