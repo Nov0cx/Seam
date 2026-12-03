@@ -60,7 +60,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 - The IR interpreter comes in stage A, before stage B needs it for `#run`. It is also the first test oracle for the LLVM backend.
 - Until the x86-64 backend exists, debug builds use the LLVM backend at `-O0`. The LLVM backend writes debug metadata from stage A, so the bootstrap compiler output can be debugged.
 - The x86-64 backend comes before phases 5 to 7, so that work gets fast debug builds and every new feature is tested on both backends from the start.
-- The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `llvm` impl. Stage E adds an `x64` impl. The compiler is then a user of its own main feature.
+- The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `LLVM` impl. Stage E adds an `X64` impl. The compiler is then a user of its own main feature.
 
 ## Compiler architecture
 
@@ -99,12 +99,36 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 
 The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it.
 
+## Naming
+
+The compiler does not enforce these names. All code in this repository and all built-in names use them.
+
+| Item | Style | Example |
+| --- | --- | --- |
+| Structs, unions, enums, distinct and alias types, interfaces, modules, import names | CamelCase | `ArenaChunk`, `TypeInfo`, `OsMemory`, `RBig` |
+| Struct and union members, tagged union variants, `#add_context` fields | CamelCase | `ChunkSize`, `s.Count`, `context.ThreadIndex` |
+| Enum members, also `OS` values and message kinds | CamelCase | `.Allocate`, `.Windows`, `.InterfaceInstance` |
+| Procedures, procedure aliases, variables, parameters, named results | camelCase | `arenaInit`, `sizeOf`, `itIndex`, `new` |
+| Value constants, also local ones, and value module parameters | UPPER\_SNAKE\_CASE | `PAGE_SIZE`, `HEAP`, `TEMP` |
+| Units | As written | `KiB`, `MiB`, `GiB` |
+| `#` directives | lower\_snake\_case | `#caller_location` |
+| `@` notes and note arguments | camelCase | `@rateLimit(perSecond = 2)` |
+| Generic parameters, variables and parameters of type `Type`, interface instance parameters | CamelCase | `$T`, `ElemType`, `P`, `Inner` |
+| Module folders, module files, interface files and implementation files | CamelCase | `OsMemory/OsMemory.smi`, `Gfx/Vulkan/Vulkan.sm`, `Module.sm` |
+| Implementation names that name an OS | As written | `win32`, `posix`, `linux_x11` |
+| All other implementation names | CamelCase | `"Vulkan"`, `"D3D12"`, `"Null"` |
+| Programs, tests, examples and files for `#load` | lower\_snake\_case | `error_handling.sm`, `vk_memory.sm` |
+| `#foreign` symbols and declarations that mirror an external C library | The C spelling | `VirtualAlloc`, `ma_device_config` |
+
+- Acronyms stay in upper case: `GPUBuffer`, `RGBA8Unorm`, `loadGPUData`. An acronym at the start of a camelCase name is in lower case: `gpuBuffer`.
+- Primitive types (`s32`, `f32`, `string`, ...), keywords, `context`, `it` and `main` are as written.
+
 ## Syntax and module system
 
 Syntax and modules follow Jai. Declarations use `::` for constants and `:=` for variables; directives start with `#`.
 
 ```
-Vertex :: struct { pos: [3] f32; color: [4] f32; }
+Vertex :: struct { Pos: [3] f32; Color: [4] f32; }
 
 add :: (a: s32, b: s32) -> s32 { return a + b; }
 
@@ -147,11 +171,11 @@ main :: () {
 | `for i: 0..<n { }` | `i` from 0 to n - 1. `..<` excludes the end |
 | `for i: 1..=n { }` | `i` from 1 to n. `..=` includes the end |
 | `for 0..<n { }` | The same with the counter named `it` |
-| `for items { }` | Each element as `it`, its index as `it_index` |
+| `for items { }` | Each element as `it`, its index as `itIndex` |
 | `for x, i: items { }` | Named element and index |
 | `for * items { }` | `it` is a pointer to the element |
 | `for < items { }` | Reverse order |
-| `for <=COND items { }` | Reverse order when the constant `COND` is true. For `for_expansion` macros that forward their flags |
+| `for <=COND items { }` | Reverse order when the constant `COND` is true. For `forExpansion` macros that forward their flags |
 | `for cond { }` | `cond` is a `bool`: loop while it is true. Other types are not tested for zero: write `for p != null { }` |
 
 A range always includes its start. It must use `..<` or `..=`; `a..b` is an error. A lone `..` only spreads arguments (`f(..args)`), marks variadic parameters (`args: ..Any`) and dynamic arrays (`[..] T`).
@@ -170,9 +194,9 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `S :: struct #no_copy { }` | Struct cannot be copied implicitly. Moving requires `move(x)`, which leaves `x` zeroed. Passing by pointer is unrestricted |
 | `#thread_local` | Thread-local global variable (`x: int #thread_local;`) |
 
-**Procedures are definitions. There are no closures.** A procedure literal such as `(n: *Code_Node) -> *Code_Node { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
+**Procedures are definitions. There are no closures.** A procedure literal such as `(n: *CodeNode) -> *CodeNode { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
 
-- A callback that needs state takes it as an explicit parameter, as `Allocator` does with `data: *void`. A polymorphic `data: *$T` keeps it typed.
+- A callback that needs state takes it as an explicit parameter, as `Allocator` does with `Data: *void`. A polymorphic `data: *$T` keeps it typed.
 - Where other languages use a lambda inline, Seam uses an `#expand` macro with a `Code` parameter (see "Macros"). The block is pasted at the call site, so it can use the caller's variables, and nothing is allocated:
 
 ```
@@ -185,15 +209,15 @@ retry(3) {                         // retry :: (times: int, body: Code) #expand
 
 - The set contains all visible procedures with the name at one lookup level: the procedures of a block, or of the file, the module and the imported modules together. An inner block hides the procedures of the outer scopes. A name that is not a procedure keeps the normal rules: the module hides the imports, and the same name from two imports is ambiguous.
 - Ranking: the candidate with the lowest conversion cost wins. An exact type, and an untyped constant to its default type, cost 0. An untyped constant to another type of the same kind (`1` to `s32`) costs 1. Any other implicit conversion costs more. Concrete over polymorphic only decides between candidates with the same cost, so `f(1)` selects `f :: (x: $T)` before `f :: (x: float)`.
-- Overloads get IR names from their parameter types (`f$s64`, `operator_add$Vec2$Vec2`). When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
+- Overloads get IR names from their parameter types (`f$s64`, `operatorAdd$Vec2$Vec2`). When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
 
 **Operator overloading.** User-defined types (structs, unions, enums and `#type,distinct` types) can overload operators with `operator <op> :: (params) -> Return { ... }`. At least one operand must be a user-defined type; built-in operators on core types cannot be redefined. Operators keep their precedence and participate in overload resolution and polymorphism.
 
 ```
-operator +  :: (a: Vec2, b: Vec2) -> Vec2 { return .{ a.x + b.x, a.y + b.y }; }
-operator *  :: (v: Vec2, s: float) -> Vec2 #symmetric { return .{ v.x * s, v.y * s }; }
-operator += :: (a: *Vec2, b: Vec2) { a.x += b.x; a.y += b.y; }
-operator == :: (a: Vec2, b: Vec2) -> bool { return a.x == b.x && a.y == b.y; }
+operator +  :: (a: Vec2, b: Vec2) -> Vec2 { return .{ a.X + b.X, a.Y + b.Y }; }
+operator *  :: (v: Vec2, s: float) -> Vec2 #symmetric { return .{ v.X * s, v.Y * s }; }
+operator += :: (a: *Vec2, b: Vec2) { a.X += b.X; a.Y += b.Y; }
+operator == :: (a: Vec2, b: Vec2) -> bool { return a.X == b.X && a.Y == b.Y; }
 ```
 
 - Overloadable operators: binary `+` `-` `*` `/` `%` `&` `|` `^` `<<` `>>`; unary `-` `~`; comparisons `==` `<` `<=` `>` `>=`; compound assignment `+=` `-=` `*=` `/=` `%=` `&=` `|=` `^=` `<<=` `>>=`; subscript `[]`, `[]=` and `*[]`.
@@ -208,20 +232,20 @@ operator == :: (a: Vec2, b: Vec2) -> bool { return a.x == b.x && a.y == b.y; }
 
 ```
 if #unlikely !ok {
-    log_error("load failed: %", path);
+    logError("load failed: %", path);
     return null, false;
 }
 
-if #likely index < cache.count  return cache[index];
+if #likely index < cache.Count  return cache[index];
 
 switch event {
-    case .Mouse_Move;            handle_move(event);
-    case #unlikely .Device_Lost; recover_device();
+    case .MouseMove;            handleMove(event);
+    case #unlikely .DeviceLost; recoverDevice();
 }
 
-report_fatal :: (msg: string, loc := #caller_location) #cold { ... }
+reportFatal :: (msg: string, loc := #caller_location) #cold { ... }
 
-if err  report_fatal("bad header");   // unlikely branch, no hint needed
+if err  reportFatal("bad header");   // unlikely branch, no hint needed
 ```
 
 - `#likely` and `#unlikely` go before an `if` condition or a `case` label. `#cold` goes on a procedure.
@@ -244,15 +268,15 @@ if err  report_fatal("bad header");   // unlikely branch, no hint needed
 | `.sm` | Ordinary source and implementations |
 | `.smi` | Interface files |
 
-**Module layout.** A module folder holds its interface and its implementations. Implementations are found by file name: `null.sm` is impl `"null"`, and a folder `vulkan/` with `vulkan.sm` inside is impl `"vulkan"` (for multi-file impls).
+**Module layout.** A module folder holds its interface and its implementations. Implementations are found by file name: `Null.sm` is impl `"Null"`, and a folder `Vulkan/` with `Vulkan.sm` inside is impl `"Vulkan"` (for multi-file impls).
 
 ```
 modules/Gfx/
-    gfx.smi          interface
-    null.sm          impl "null"
-    trace.sm         impl "trace" (wrapper)
-    vulkan/
-        vulkan.sm    impl "vulkan", #loads the rest of the folder
+    Gfx.smi          interface
+    Null.sm          impl "Null"
+    Trace.sm         impl "Trace" (wrapper)
+    Vulkan/
+        Vulkan.sm    impl "Vulkan", #loads the rest of the folder
         vk_memory.sm
 ```
 
@@ -266,12 +290,12 @@ modules/Gfx/
 | `f32` `f64` | Floating point |
 | `float` | The same type as `f32` |
 | `bool` | `true` or `false`, 1 byte |
-| `string` | `struct { data: *u8; count: s64; }`. Not zero terminated |
-| `void` | No value. `size_of(void)` is 0 |
+| `string` | `struct { Data: *u8; Count: s64; }`. Not zero terminated |
+| `void` | No value. `sizeOf(void)` is 0 |
 | `*T` | Pointer to `T`. `null` is the zero value |
 | `~T` / `~s16 T` | Jai-style relative pointer stored as a signed offset (`s32` by default) from its own address, for data files loaded with one read and no pointer fixups |
 | `[N] T` | Fixed array of `N` elements, stored inline |
-| `[] T` | Slice: `struct { data: *T; count: s64; }` |
+| `[] T` | Slice: `struct { Data: *T; Count: s64; }` |
 
 **Constants.** A literal is an untyped constant: untyped int, float, bool or string. An untyped constant converts implicitly to every type that holds its value. The compiler checks the range: `x: u8 = 300;` is an error. An untyped float converts to an int type only when it has no fraction part. A constant expression of untyped operands stays untyped. When nothing gives a type, an untyped constant gets its default type: `int`, `float`, `bool` or `string`.
 
@@ -286,7 +310,7 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
-**Array `.count` and bounds checks.** On a fixed array `[N] T`, `a.count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
+**Array `.Count` and bounds checks.** On a fixed array `[N] T`, `a.Count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.Count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
 
 **Integer arithmetic, division and shifts.** Signed and unsigned addition, subtraction, multiplication and negation wrap at the type width. Integer division and remainder by zero trap with a runtime error in both debug and release builds and in the interpreter. Signed `min / -1` wraps to `min` and `min % -1` gives `0` in all builds and in the interpreter. A constant shift count outside `0..<bits` is a compile error. At runtime, a shift count less than `0` or at or above the bit width traps in debug builds and in the interpreter; release builds mask the shift count with `count & (bits - 1)`.
 
@@ -321,33 +345,33 @@ Platform :: #interface "Platform";      // the interface itself, not an instance
 
 ```
 Buffer :: struct {
-    size:  u64;
-    usage: Buffer_Usage;
-    #if DEBUG_LABELS  label: string;   // params can shape types
+    Size:  u64;
+    Usage: BufferUsage;
+    #if DEBUG_LABELS  Label: string;   // params can shape types
     #impl;                               // impl fields go here
 }
 
-create_buffer  :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer  @creates;
-destroy_buffer :: (device: *Device, buffer: *Buffer)                           @destroys(buffer);
+createBuffer  :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer  @creates;
+destroyBuffer :: (device: *Device, buffer: *Buffer)                           @destroys(buffer);
 
-create_typed_buffer :: (device: *Device, data: [] $T) -> Typed_Buffer(T) #default { ... }
+createTypedBuffer :: (device: *Device, data: [] $T) -> TypedBuffer(T) #default { ... }
 
-draw_mesh_tasks :: (frame: *Frame, x: u32, y: u32, z: u32) #optional #required_if SUPPORTS_MESH_SHADERS;
+drawMeshTasks :: (frame: *Frame, x: u32, y: u32, z: u32) #optional #required_if SUPPORTS_MESH_SHADERS;
 
-compile_shader :: (source: string, stage: Shader_Stage) -> Shader_Blob #compile_time;
+compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_time;
 ```
 
 **Rules**
 
 - Default procs may only use interface members, never impl internals.
-- Compile-time procs let each impl bring its own toolchain: `#run Gfx.compile_shader(...)` produces SPIR-V, DXIL or MSL depending on the bound impl.
+- Compile-time procs let each impl bring its own toolchain: `#run Gfx.compileShader(...)` produces SPIR-V, DXIL or MSL depending on the bound impl.
 - Interface files may use `#insert`, but only to produce declarations (see Metaprogramming).
 
 **Dependencies between interfaces are explicit.** An interface that needs another one takes it as a parameter. There is no implicit "the program's Platform".
 
 ```
 Plat :: #import "Platform"(impl = "win32");
-Gfx  :: #import "Gfx"(impl = "vulkan", P = Plat);
+Gfx  :: #import "Gfx"(impl = "Vulkan", P = Plat);
 ```
 
 **Interfaces as capabilities.** Standard library modules expose OS services (`Fs`, `Clock`, `Random`, `Net`) as interfaces passed as interface parameters instead of calling the OS directly. Tests can bind a memory file system and a fixed clock, replays and lockstep netcode stay deterministic, and modules without `Net` cannot reach the network. This is a standard library convention and needs no new syntax.
@@ -357,19 +381,19 @@ Gfx  :: #import "Gfx"(impl = "vulkan", P = Plat);
 An implementation file starts with `#implements Interface, "name";`, where the name must match its file or folder name. It defines every required member with exactly the interface's signatures. Anything else in the file is private: users cannot reach impl fields or helper procs, and there is no escape hatch.
 
 ```
-#implements Gfx, "vulkan";
-#where OS == .WINDOWS || OS == .LINUX;          // compile-time gate
-#where #exists(P.vulkan_create_surface);        // requirement on the Platform instance
+#implements Gfx, "Vulkan";
+#where OS == .Windows || OS == .Linux;          // compile-time gate
+#where #exists(P.vulkanCreateSurface);        // requirement on the Platform instance
 
 #import "Vulkan";                               // private to this impl
 
-IMPL_NAME             :: "vulkan";
+IMPL_NAME             :: "Vulkan";
 SUPPORTS_MESH_SHADERS :: true;
 
-Device :: struct { instance: VkInstance; logical: VkDevice; /* ... */ }
-Buffer :: #fill { handle: VkBuffer; allocation: Vk_Allocation; }
+Device :: struct { Instance: VkInstance; Logical: VkDevice; /* ... */ }
+Buffer :: #fill { Handle: VkBuffer; Allocation: VkAllocation; }
 
-create_buffer :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer { ... }
+createBuffer :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer { ... }
 ```
 
 **Directives**
@@ -385,10 +409,10 @@ create_buffer :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer { .
 **Impl parameters.** An impl can take its own parameters, including another instance of the same interface. This allows generic wrapper impls:
 
 ```
-#implements Gfx, "trace"(inner: Gfx);
+#implements Gfx, "Trace"(inner: Gfx);
 #where inner.P == P;
 #forward inner;
-#insert #run generate_wrappers(type_info(#interface "Gfx"));   // one logging wrapper per proc
+#insert #run generateWrappers(typeInfo(#interface "Gfx"));   // one logging wrapper per proc
 ```
 
 Impls may also satisfy procs directly with foreign C symbols (see C interop).
@@ -399,13 +423,13 @@ An interface is bound at the import, through the implicit `impl` parameter. One 
 
 ```
 // static: direct calls, zero cost
-Gfx :: #import "Gfx"(impl = "vulkan", P = Platform);
+Gfx :: #import "Gfx"(impl = "Vulkan", P = Platform);
 
-// chosen by the build (RENDERER comes from build.sm via add_build_string)
+// chosen by the build (RENDERER comes from build.sm via addBuildString)
 Gfx :: #import "Gfx"(impl = RENDERER, P = Platform);
 
 // runtime: all listed impls compiled in, one picked at startup
-Gfx :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform);
+Gfx :: #import "Gfx"(impl = #dynamic .["D3D12", "Vulkan", "Null"], P = Platform);
 ```
 
 **Static vs dynamic**
@@ -445,8 +469,8 @@ Gfx :: #import "Gfx"(impl = #dynamic .["d3d12", "vulkan", "null"], P = Platform)
 The only legal path from one impl to another runs through unselect(), and only when every object from the old impl has been destroyed.
 
 ```
-Gfx.unselect(): 2 objects from impl 'vulkan' still alive:
-  Buffer  created at editor.sm:88  (create_typed_buffer)
+Gfx.unselect(): 2 objects from impl 'Vulkan' still alive:
+  Buffer  created at editor.sm:88  (createTypedBuffer)
   Shader  created at main_dynamic.sm:57
 ```
 
@@ -454,7 +478,7 @@ Gfx.unselect(): 2 objects from impl 'vulkan' still alive:
 
 ```
 note: Gfx.Buffer (#dynamic at main_dynamic.sm:9)
-      d3d12 64 B | vulkan 48 B | null 32 B  ->  64 B, align 8
+      D3D12 64 B | Vulkan 48 B | Null 32 B  ->  64 B, align 8
 ```
 
 Opaque types are pointer-only in both modes and need no special layout.
@@ -464,8 +488,8 @@ Opaque types are pointer-only in both modes and need no special layout.
 An interface can be imported several times, with different impls or parameters, the same way a Jai module can be loaded more than once. Each import is its own namespace.
 
 ```
-Ref  :: #import "Gfx"(impl = "null",   P = Platform);
-Real :: #import "Gfx"(impl = "vulkan", P = Platform, DEBUG_LABELS = true);
+Ref  :: #import "Gfx"(impl = "Null",   P = Platform);
+Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 ```
 
 **Type identity**
@@ -474,7 +498,7 @@ Real :: #import "Gfx"(impl = "vulkan", P = Platform, DEBUG_LABELS = true);
 | --- | --- | --- |
 | Shared types | One per interface | `Ref.Color == Real.Color` |
 | Opaque and partial types | One per instance | `Ref.Buffer != Real.Buffer` |
-| Polymorphic types over instance types | One per instance | `Ref.Typed_Buffer(V) != Real.Typed_Buffer(V)` |
+| Polymorphic types over instance types | One per instance | `Ref.TypedBuffer(V) != Real.TypedBuffer(V)` |
 
 Passing a `Ref.Buffer` to a `Real` proc is a compile error, so objects from different backends cannot be mixed by accident.
 
@@ -483,11 +507,11 @@ Passing a `Ref.Buffer` to a `Real` proc is a compile error, so objects from diff
 ```
 Gfx :: #interface "Gfx";
 
-run :: ($G: Gfx, device: *G.Device, buf: *G.Typed_Buffer($T), color: Gfx.Color) {
-    frame := G.begin_frame(device);
+run :: ($G: Gfx, device: *G.Device, buf: *G.TypedBuffer($T), color: Gfx.Color) {
+    frame := G.beginFrame(device);
     G.clear(frame, color);
-    G.draw_typed(frame, buf);
-    G.end_frame(device, frame);
+    G.drawTyped(frame, buf);
+    G.endFrame(device, frame);
 }
 ```
 
@@ -498,7 +522,7 @@ run :: ($G: Gfx, device: *G.Device, buf: *G.Typed_Buffer($T), color: Gfx.Color) 
 - There are no implicit conversions between instances, ever.
 - `$G: Gfx` constraints give abstraction over backends without inheritance, classes or a trait system.
 
-**What counts as the same instance.** An instance is identified by its interface, its impl and every argument. Two imports with identical arguments are the same instance, even in different files. Otherwise every file that imports `Gfx` would get its own incompatible `Gfx.Buffer`, and passing a buffer between two files of one program would fail to compile. To get a separate instance with the same arguments on purpose, mark the import: `#import "Gfx"(impl = "vulkan", P = Plat) #distinct`.
+**What counts as the same instance.** An instance is identified by its interface, its impl and every argument. Two imports with identical arguments are the same instance, even in different files. Otherwise every file that imports `Gfx` would get its own incompatible `Gfx.Buffer`, and passing a buffer between two files of one program would fail to compile. To get a separate instance with the same arguments on purpose, mark the import: `#import "Gfx"(impl = "Vulkan", P = Plat) #distinct`.
 
 ## Generics
 
@@ -507,7 +531,7 @@ Generics are Jai polymorphs: `$T` introduces a type parameter that is inferred a
 ```
 lerp :: (a: $T, b: T, t: float) -> T
 #modify {
-    if (cast(*Type_Info) T).type == .FLOAT  return true;
+    if (cast(*TypeInfo) T).Type == .Float  return true;
     return false, tprint("lerp: % has no * float / + operators", T);
 }
 { return a * (1 - t) + b * t; }
@@ -532,30 +556,30 @@ dot :: (a: $T, b: T) -> T
 
 | Member | Static binding | `#dynamic` binding |
 | --- | --- | --- |
-| Polymorphic struct, e.g. `Typed_Buffer($T)` | Yes | Yes |
+| Polymorphic struct, e.g. `TypedBuffer($T)` | Yes | Yes |
 | Required polymorphic proc | Yes; each impl is instantiated per `T`; `#modify` is inherited by impls | Compile error at the call: an endless family of procs cannot go in a dispatch table |
 | Polymorphic `#default` proc | Yes | Yes: compiled on the interface side, calling only non-polymorphic members |
 | `$G: Gfx` instance parameter | Yes | Yes |
 
 ```
 // required polymorphic proc with an inherited constraint
-set_push_constants :: (frame: *Frame, value: $T)
-    #modify { return size_of(T) <= 128, "push constants max 128 bytes"; };
+setPushConstants :: (frame: *Frame, value: $T)
+    #modify { return sizeOf(T) <= 128, "push constants max 128 bytes"; };
 ```
 
 ## Context and allocators
 
-Every Seam procedure receives an implicit `context`, as in Jai and Odin. It carries the allocator, the temp allocator, the logger and other per-thread state. Code that allocates uses `context.allocator` unless told otherwise, so the caller decides where memory comes from without threading an allocator through every call.
+Every Seam procedure receives an implicit `context`, as in Jai and Odin. It carries the allocator, the temp allocator, the logger and other per-thread state. Code that allocates uses `context.Allocator` unless told otherwise, so the caller decides where memory comes from without threading an allocator through every call.
 
 ### The context
 
 ```
 Context :: struct {
-    allocator:          Allocator;            // default for New, NewArray, array_add, ...
-    temporary_storage:  *Temporary_Storage;   // per-thread temp arena
-    logger:             Logger;
-    assertion_failed:   Assertion_Proc;
-    thread_index:       u32;
+    Allocator:          Allocator;            // default for new, newArray, arrayAdd, ...
+    TemporaryStorage:  *TemporaryStorage;   // per-thread temp arena
+    Logger:             Logger;
+    AssertionFailed:   AssertionProc;
+    ThreadIndex:       u32;
     // + fields added with #add_context
 }
 ```
@@ -563,22 +587,22 @@ Context :: struct {
 | Rule | Detail |
 | --- | --- |
 | Passing | A hidden pointer parameter on every Seam procedure; one register, no copying |
-| Scope | `push_context c { ... }` swaps the whole context for a block; `push_allocator(a)` swaps just the allocator |
-| Extension | `#add_context name: T = default;` in any module adds a field, as in Jai |
+| Scope | `push_context c { ... }` swaps the whole context for a block; `pushAllocator(a)` swaps just the allocator |
+| Extension | `#add_context Name: T = default;` in any module adds a field, as in Jai |
 | Threads | A new thread starts from a copy of the parent's context with its own temp storage |
 | C | `#c_call` procs have no context; callbacks from C restore one with `push_context` |
 | Exported instances | Entry points made by `#export_instance` create a default context on entry, so C callers need nothing extra |
 | Compile time | `#run` code gets a compile-time context: a copy of the default context, whose allocators belong to the interpreter |
-| Writes | `context.x = v` writes through the pointer, so the caller and later callees see it. Code that changes a field for a scope restores it with `defer` |
+| Writes | `context.X = v` writes through the pointer, so the caller and later callees see it. Code that changes a field for a scope restores it with `defer` |
 | `push_context` operand | An addressable operand becomes the context itself: no copy, and writes in the block change the operand. Any other value is copied into a temporary first |
 | `#add_context` defaults | The default must be a constant. Without a default the field is zero. Field names are unique, also against the built-in fields |
 | `#add_context` scope | Must come from top-level code or top-level imports discovered before `Context` is laid out. `#add_context` from a procedure-body import, from source injected after layout, or in a `#dynamic` or `#plugin` interface impl is a compile error |
 
 ```
-load_level :: (path: string) -> Level {
+loadLevel :: (path: string) -> Level {
     // everything allocated in here, by any callee, goes into the level arena
-    with_allocator(arena_allocator(*level_arena)) {
-        return parse_level(path);
+    withAllocator(arenaAllocator(*levelArena)) {
+        return parseLevel(path);
     }
 }
 ```
@@ -588,57 +612,57 @@ load_level :: (path: string) -> Level {
 An allocator is a value: a procedure plus a data pointer. That makes it different from an interface instance, which is chosen per import, not per value. Several arenas of the same kind live side by side.
 
 ```
-Allocator_Mode :: enum u8 { ALLOCATE; RESIZE; FREE; FREE_ALL; MARK; REWIND; CAPS; }
+AllocatorMode :: enum u8 { Allocate; Resize; Free; FreeAll; Mark; Rewind; Caps; }
 
-Allocator_Proc :: #type (mode: Allocator_Mode, size: s64, old_size: s64,
-                         old_memory: *void, alignment: s64, data: *void) -> *void;
+AllocatorProc :: #type (mode: AllocatorMode, size: s64, oldSize: s64,
+                         oldMemory: *void, alignment: s64, data: *void) -> *void;
 
-Allocator :: struct { proc: Allocator_Proc; data: *void; }
+Allocator :: struct { Proc: AllocatorProc; Data: *void; }
 ```
 
-`CAPS` reports what an allocator supports (individual `FREE`, `MARK` / `REWIND`, stable addresses), so code can check instead of assuming.
+`Caps` reports what an allocator supports (individual `Free`, `Mark` / `Rewind`, stable addresses), so code can check instead of assuming.
 
 ### Built-in allocators
 
 | Allocator | Backing | Free one | Free all | Addresses stable | Use |
 | --- | --- | --- | --- | --- | --- |
-| Heap | OS / malloc | Yes | No | Yes | Default `context.allocator` |
+| Heap | OS / malloc | Yes | No | Yes | Default `context.Allocator` |
 | Arena | Fixed buffer or growing chunks | No | Yes, plus mark / rewind | Yes | Per-level, per-request, per-phase data |
 | Virtual arena | One reserved address range, pages committed on demand | No | Yes, plus mark / rewind | Yes, never moves | Big or unbounded data with one lifetime |
-| Temp | Per-thread virtual arena | No | Yes, `reset_temporary_storage()` | Until reset | Scratch data for one frame or one call |
+| Temp | Per-thread virtual arena | No | Yes, `resetTemporaryStorage()` | Until reset | Scratch data for one frame or one call |
 | Tracking | Wraps another allocator | As the wrapped one | As the wrapped one | As the wrapped one | Debug: leaks and double frees with call sites |
 
 **Arena**
 
 ```
 arena: Arena;
-arena_init(*arena, chunk_size = 1 * MiB, backing = context.allocator);   // grows in chunks
-defer arena_free(*arena);
+arenaInit(*arena, chunkSize = 1 * MiB, backing = context.Allocator);   // grows in chunks
+defer arenaFree(*arena);
 
-with_allocator(arena_allocator(*arena)) {
-    mark := arena_mark(*arena);
+withAllocator(arenaAllocator(*arena)) {
+    mark := arenaMark(*arena);
     tokens := tokenize(src);           // into the arena
     ast    := parse(tokens);
-    arena_rewind(*arena, mark);        // drop both at once
+    arenaRewind(*arena, mark);        // drop both at once
 }
 ```
 
 **Virtual arena.** It reserves a large address range up front and commits memory page by page as it grows. Nothing is ever copied or moved, so pointers into it stay valid for its whole life, and growth needs no chunk list.
 
 ```
-va: Virtual_Arena;
-virtual_arena_init(*va, reserve = 64 * GiB, commit_step = 64 * KiB);   // reserves, commits nothing yet
-defer virtual_arena_release(*va);
+va: VirtualArena;
+virtualArenaInit(*va, reserve = 64 * GiB, commitStep = 64 * KiB);   // reserves, commits nothing yet
+defer virtualArenaRelease(*va);
 
-entities := NewArray(1_000_000, Entity, allocator = virtual_arena_allocator(*va));
+entities := newArray(1_000_000, Entity, allocator = virtualArenaAllocator(*va));
 // only the touched pages are committed; the array never moves
 ```
 
 The page operations come from an interface, so the virtual arena is itself an example of Seam's interfaces:
 
 ```
-// modules/Os_Memory/os_memory.smi
-#interface Os_Memory;
+// modules/OsMemory/OsMemory.smi
+#interface OsMemory;
 PAGE_SIZE :: u64;
 reserve  :: (size: u64) -> *void;
 commit   :: (base: *void, size: u64) -> bool;
@@ -652,14 +676,14 @@ release  :: (base: *void, size: u64);
 ```
 for running {
     label := tprint("fps: %", fps);           // temp
-    path  := temp_c_string(file_name);        // temp
-    draw_frame();
-    reset_temporary_storage();                // everything from this frame is gone
+    path  := tempCString(fileName);        // temp
+    drawFrame();
+    resetTemporaryStorage();                // everything from this frame is gone
 }
 
 // scoped: allocate freely, rewind at the end of the block
-with_temp_mark {
-    big := NewArray(100_000, u8, allocator = temp);
+withTempMark {
+    big := newArray(100_000, u8, allocator = TEMP);
     process(big);
 }                                            // rewound here, earlier temp data survives
 ```
@@ -677,7 +701,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#run expr` | Execute at compile time; result is baked into the binary |
 | `#insert "string"` | Paste source text, parsed in place |
 | `#insert code` | Paste a `Code` value (syntax tree) |
-| `type_info(T)` | Full reflection, including notes |
+| `typeInfo(T)` | Full reflection, including notes |
 | `@note(args)` | Typed notes on declarations and fields; args are constant expressions |
 | `#modify` | Run code on polymorph parameters |
 | `#compile_time` | Procs that may only run inside the compiler |
@@ -688,13 +712,13 @@ Any Seam code can run at compile time, and its results can become data, declarat
 CRC32_TABLE :: #run -> [256] u32 { ... };
 
 Light :: struct {
-    color:     Vector3 @color @save;
-    intensity: float   @range(0, 100) @save;
-    dirty:     bool;                         // no @save: transient
+    Color:     Vector3 @color @save;
+    Intensity: float   @range(0, 100) @save;
+    Dirty:     bool;                         // no @save: transient
 }
 
-save    :: (b: *String_Builder, value: $T) { #insert #run generate_save(T); }
-inspect :: (value: *$T)                    { #insert #run generate_inspector(T); }
+save    :: (b: *StringBuilder, value: $T) { #insert #run generateSave(T); }
+inspect :: (value: *$T)                    { #insert #run generateInspector(T); }
 ```
 
 **`#run` rules**
@@ -717,46 +741,46 @@ inspect :: (value: *$T)                    { #insert #run generate_inspector(T);
 
 **`#assert`.** `#assert cond;` or `#assert cond, "message";`, at file scope or in a procedure body. The condition must be a `bool`. It runs at compile time as an implicit `#run`, so it can call procedures, and it follows the `#run` scope rule. The message must be a constant string. A false condition is a compile error at the `#assert` that shows the message. An `#assert` has no runtime cost.
 
-**Reflection.** `type_info(T)` gives a `*Type_Info` for any type `T`. Cast it to the struct for its tag. The pointer for a type is the same everywhere: in `#run`, at runtime, in `Any.type` and in `#run` results. All `Type_Info` data is read-only.
+**Reflection.** `typeInfo(T)` gives a `*TypeInfo` for any type `T`. Cast it to the struct for its tag. The pointer for a type is the same everywhere: in `#run`, at runtime, in `Any.Type` and in `#run` results. All `TypeInfo` data is read-only.
 
 ```
-Type_Info_Tag :: enum u32 { VOID; INTEGER; FLOAT; BOOL; STRING; POINTER; RELATIVE_POINTER;
-                            PROCEDURE; STRUCT; UNION; ARRAY; ENUM; DISTINCT; ANY; TYPE; }
+TypeInfoTag :: enum u32 { Void; Integer; Float; Bool; String; Pointer; RelativePointer;
+                            Procedure; Struct; Union; Array; Enum; Distinct; Any; Type; }
 
-Type_Info                  :: struct { type: Type_Info_Tag; runtime_size: s64; }
-Type_Info_Integer          :: struct { using info: Type_Info; signed: bool; }
-Type_Info_Pointer          :: struct { using info: Type_Info; pointer_to: *Type_Info; }
-Type_Info_Relative_Pointer :: struct { using info: Type_Info; pointer_to: *Type_Info; offset_type: *Type_Info_Integer; }
-Type_Info_Procedure        :: struct { using info: Type_Info; argument_types: [] *Type_Info; return_types: [] *Type_Info;
-                                       is_variadic: bool; is_c_call: bool; is_c_variadic: bool; }
-Type_Info_Struct           :: struct { using info: Type_Info; name: string; members: [] Type_Info_Struct_Member; notes: [] Note; }  // also UNION
-Type_Info_Struct_Member    :: struct { name: string; type: *Type_Info; offset: s64; bit_offset: s64; bit_size: s64;
-                                       is_using: bool; notes: [] Note; }
-Type_Info_Enum             :: struct { using info: Type_Info; name: string; internal_type: *Type_Info_Integer;
-                                       names: [] string; values: [] s64; is_flags: bool; notes: [] Note; member_notes: [] [] Note; }
-Type_Info_Array            :: struct { using info: Type_Info; element_type: *Type_Info; array_count: s64; is_dynamic: bool; }  // array_count -1: slice or [..]
-Type_Info_Distinct         :: struct { using info: Type_Info; name: string; base_type: *Type_Info; notes: [] Note; }
+TypeInfo                  :: struct { Type: TypeInfoTag; RuntimeSize: s64; }
+TypeInfoInteger          :: struct { using Info: TypeInfo; Signed: bool; }
+TypeInfoPointer          :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; }
+TypeInfoRelativePointer :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; OffsetType: *TypeInfoInteger; }
+TypeInfoProcedure        :: struct { using Info: TypeInfo; ArgumentTypes: [] *TypeInfo; ReturnTypes: [] *TypeInfo;
+                                       IsVariadic: bool; IsCCall: bool; IsCVariadic: bool; }
+TypeInfoStruct           :: struct { using Info: TypeInfo; Name: string; Members: [] TypeInfoStructMember; Notes: [] Note; }  // also UNION
+TypeInfoStructMember    :: struct { Name: string; Type: *TypeInfo; Offset: s64; BitOffset: s64; BitSize: s64;
+                                       IsUsing: bool; Notes: [] Note; }
+TypeInfoEnum             :: struct { using Info: TypeInfo; Name: string; InternalType: *TypeInfoInteger;
+                                       Names: [] string; Values: [] s64; IsFlags: bool; Notes: [] Note; MemberNotes: [] [] Note; }
+TypeInfoArray            :: struct { using Info: TypeInfo; ElementType: *TypeInfo; ArrayCount: s64; IsDynamic: bool; }  // ArrayCount -1: slice or [..]
+TypeInfoDistinct         :: struct { using Info: TypeInfo; Name: string; BaseType: *TypeInfo; Notes: [] Note; }
 ```
 
-`FLOAT`, `BOOL`, `STRING`, `VOID`, `ANY` and `TYPE` use `Type_Info` only. `bit_size` is 0 for a field that is not a bitfield.
+`Float`, `Bool`, `String`, `Void`, `Any` and `Type` use `TypeInfo` only. `BitSize` is 0 for a field that is not a bitfield.
 
-**`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*Type_Info` of the type, so `cast(*Type_Info) T` has no cost and gives the same pointer as `type_info(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*Type_Info`. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pick_handle_type();`. A `$T: Type` parameter stays a compile-time type.
+**`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*TypeInfo` of the type, so `cast(*TypeInfo) T` has no cost and gives the same pointer as `typeInfo(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*TypeInfo`. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pickHandleType();`. A `$T: Type` parameter stays a compile-time type.
 
-**`#caller_location`.** `#caller_location` has the built-in type `Source_Code_Location`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. Anywhere else, it gives the location of the directive.
+**`#caller_location`.** `#caller_location` has the built-in type `SourceCodeLocation`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. Anywhere else, it gives the location of the directive.
 
 ```
-Source_Code_Location :: struct { fully_pathed_filename: string; line_number: s64; character_number: s64; }
+SourceCodeLocation :: struct { FullyPathedFilename: string; LineNumber: s64; CharacterNumber: s64; }
 ```
 
-**`compiler_report`.** `compiler_report(message: string, loc := #caller_location)` is a built-in `#compile_time` procedure. It adds a compile error with `message` at `loc` and stops the `#run` that called it. A `#compile_time` procedure that takes `loc := #caller_location` and gives it to `compiler_report` reports its errors at the user code. `compiler_report` moves to a `Compiler` module with the standard modules.
+**`compilerReport`.** `compilerReport(message: string, loc := #caller_location)` is a built-in `#compile_time` procedure. It adds a compile error with `message` at `loc` and stops the `#run` that called it. A `#compile_time` procedure that takes `loc := #caller_location` and gives it to `compilerReport` reports its errors at the user code. `compilerReport` moves to a `Compiler` module with the standard modules.
 
 **`#compiles(expr)`.** A constant `bool`: `true` when `expr` type checks without errors. The check is the same as an overload trial: no instances are made and no `#run` executes, but `#modify` blocks run. Errors in `expr` are not reported.
 
-**Notes.** A note is `@name` or `@name(args)`. It goes after a declaration, a struct or union field, an enum member or a procedure type. Notes are not declared. Each argument is a constant expression, positional or `name = value`. An untyped constant gets its default type. `type_info` gives the notes of struct and union fields, enum members, and struct, union, enum and distinct declarations.
+**Notes.** A note is `@name` or `@name(args)`. It goes after a declaration, a struct or union field, an enum member or a procedure type. Notes are not declared. Each argument is a constant expression, positional or `name = value`. An untyped constant gets its default type. `typeInfo` gives the notes of struct and union fields, enum members, and struct, union, enum and distinct declarations.
 
 ```
-Note     :: struct { name: string; args: [] Note_Arg; }
-Note_Arg :: struct { name: string; value: Any; }   // name is empty for a positional argument
+Note     :: struct { Name: string; Args: [] NoteArg; }
+NoteArg :: struct { Name: string; Value: Any; }   // name is empty for a positional argument
 ```
 
 **Code as syntax trees.** `Code` values can be read, built and changed, not just pasted as strings.
@@ -766,102 +790,102 @@ Note_Arg :: struct { name: string; value: Any; }   // name is empty for a positi
 | `#code expr` / `#code { ... }` | Quasi-quote: produces a `Code` value |
 | `#unquote(x)` | Inside `#code`: splice a `Code`, constant, `Type` or identifier |
 | `#unquote(..list)` | Splice a list |
-| `compiler_get_nodes(code)` | Read the tree |
-| `code_rewrite(code, visitor)` | Return a new `Code` with nodes replaced. `code_rewrite(code, data, visitor)` also passes `data` to the visitor |
-| `make_ident`, `make_call`, `make_procedure`, `make_block` | Build nodes directly |
-| `Typed_Code` parameter | Typechecked in the caller's scope first, so nodes carry `.type` |
+| `compilerGetNodes(code)` | Read the tree |
+| `codeRewrite(code, visitor)` | Return a new `Code` with nodes replaced. `codeRewrite(code, data, visitor)` also passes `data` to the visitor |
+| `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock` | Build nodes directly |
+| `TypedCode` parameter | Typechecked in the caller's scope first, so nodes carry `.Type` |
 
 Identifiers in a quasi-quote resolve where the `#code` is written, unless backticked to resolve at the insertion site (Jai macro hygiene).
 
 ```
-make_checked :: (body: Typed_Code) -> Code #compile_time {
-    return code_rewrite(body, (n: *Code_Node) -> *Code_Node {
-        if n.kind != .BINARY_OPERATOR  return n;
-        op := cast(*Code_Binary_Operator) n;
-        if !is_integer(op.type) || op.operator_type != #char "+"  return n;
-        return compiler_get_nodes(#code add_checked(#unquote(op.left), #unquote(op.right), `loc));
+makeChecked :: (body: TypedCode) -> Code #compile_time {
+    return codeRewrite(body, (n: *CodeNode) -> *CodeNode {
+        if n.Kind != .BinaryOperator  return n;
+        op := cast(*CodeBinaryOperator) n;
+        if !isInteger(op.Type) || op.OperatorType != #char "+"  return n;
+        return compilerGetNodes(#code addChecked(#unquote(op.Left), #unquote(op.Right), `loc));
     });
 }
 ```
 
 **Interfaces in metaprogramming**
 
-- `type_info(#interface "Gfx")` lists parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name.
-- `type_info(instance)` adds what the bound impl decided: name, constant values, sizes.
+- `typeInfo(#interface "Gfx")` lists parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name.
+- `typeInfo(instance)` adds what the bound impl decided: name, constant values, sizes.
 - `#compile_time` interface procs let each impl bring its own toolchain, such as shader compilers.
-- Generated wrapper impls (`trace.sm`) are built from interface type info.
+- Generated wrapper impls (`Trace.sm`) are built from interface type info.
 
 **Generated interfaces.** An `.smi` may use `#insert`, limited to declarations. Generation runs before any impl is checked, and `seam --expand file.smi` prints the expanded interface. Example: one spec struct produces the interface, a call-ID enum and the network impl.
 
 ```
-// spec.sm
-Api_Spec :: struct {
-    spawn:   (kind: Entity_Kind, pos: Vector3) -> Entity_Id;
-    get_pos: (id: Entity_Id) -> Vector3            @cached(frames = 1);
-    set_pos: (id: Entity_Id, pos: Vector3)         @unreliable;
+// Spec.sm
+APISpec :: struct {
+    Spawn:   (kind: EntityKind, pos: Vector3) -> EntityID;
+    GetPos: (id: EntityID) -> Vector3            @cached(frames = 1);
+    SetPos: (id: EntityID, pos: Vector3)         @unreliable;
 }
 
-// game_api.smi
-#interface Game_Api(Net: #interface "Net");
-#load "spec.sm";
-#insert #run interface_from_spec(Api_Spec);
-#insert #run call_id_enum(Api_Spec);
+// GameAPI.smi
+#interface GameAPI(Net: #interface "Net");
+#load "Spec.sm";
+#insert #run interfaceFromSpec(APISpec);
+#insert #run callIDEnum(APISpec);
 ```
 
-**Build metaprogram.** `build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.INTERFACE_INSTANCE`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `check_all_implementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
+**Build metaprogram.** `build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.InterfaceInstance`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `Null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `checkAllImplementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
 
-**Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `check_all_implementations` by checking that impls behave the same, not only that they compile.
+**Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
-**Library features via `#insert` and `Typed_Code`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature. A shader module reads `Typed_Code` and `Type_Info` at compile time to emit SPIR-V, HLSL/DXIL, MSL and GLSL from Seam procedures and structs.
+**Library features via `#insert` and `TypedCode`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature. A shader module reads `TypedCode` and `TypeInfo` at compile time to emit SPIR-V, HLSL/DXIL, MSL and GLSL from Seam procedures and structs.
 
 ## Macros
 
 Macros are Jai macros: `#expand` procs are inlined at the call site and are hygienic. A backtick (`` `name ``) reaches into the caller's scope on purpose: to declare variables there, `defer` until the caller's scope ends, or `return` from the caller.
 
 ```
-profile_scope :: (name := "", loc := #caller_location) #expand {
-    __start := get_time();
-    `defer record_zone(ifx name else #procedure_name(-1), get_time() - __start, loc);
+profileScope :: (name := "", loc := #caller_location) #expand {
+    __start := getTime();
+    `defer recordZone(ifx name else #procedure_name(-1), getTime() - __start, loc);
 }
 
-read_or_return :: (path: string) #expand {
-    `data, `ok := read_entire_file(path);
-    if !`ok { log_error("couldn't read %", path); `return; }
+readOrReturn :: (path: string) #expand {
+    `data, `ok := readEntireFile(path);
+    if !`ok { logError("couldn't read %", path); `return; }
 }
 ```
 
-**Custom iteration.** A `for_expansion` macro makes any type iterable, including `*` (by pointer), `<` (reverse) and custom statements such as `remove`:
+**Custom iteration.** A `forExpansion` macro makes any type iterable, including `*` (by pointer), `<` (reverse) and custom statements such as `remove`:
 
 ```
-for_expansion :: (set: *Sparse_Set($T), body: Code, flags: For_Flags) #expand {
-    for i: 0..<set.dense.count {
-        `it       := *set.dense[i];
-        `it_index := set.entities[i];
-        #insert(remove = { remove_at(set, i); }) body;
+forExpansion :: (set: *SparseSet($T), body: Code, flags: ForFlags) #expand {
+    for i: 0..<set.Dense.Count {
+        `it       := *set.Dense[i];
+        `itIndex := set.Entities[i];
+        #insert(remove = { removeAt(set, i); }) body;
     }
 }
 ```
 
-**Trailing blocks.** If a macro's last parameter is `body: Code` or `body: Typed_Code`, it can be called with a block after the parentheses. Parentheses can be dropped when there are no other arguments. This is the syntax for allocator blocks and similar scoped constructs.
+**Trailing blocks.** If a macro's last parameter is `body: Code` or `body: TypedCode`, it can be called with a block after the parentheses. Parentheses can be dropped when there are no other arguments. This is the syntax for allocator blocks and similar scoped constructs.
 
 ```
-with_allocator(arena_allocator(arena)) {
-    names := NewArray(64, string);    // allocated in the arena
+withAllocator(arenaAllocator(arena)) {
+    names := newArray(64, string);    // allocated in the arena
 }
 
 unroll { for i: 0..<4  r += a[i] * b[i]; }
 
-checked_math {
-    for items  sum += it.price * it.count;
+checkedMath {
+    for items  sum += it.Price * it.Count;
 }
 ```
 
 **Macros and interfaces.** A macro can take an instance parameter:
 
 ```
-frame_scope :: ($G: Gfx_I, device: *G.Device) #expand {
-    `frame := G.begin_frame(device);
-    `defer G.end_frame(device, `frame);
+frameScope :: ($G: GfxI, device: *G.Device) #expand {
+    `frame := G.beginFrame(device);
+    `defer G.endFrame(device, `frame);
 }
 ```
 
@@ -870,12 +894,12 @@ frame_scope :: ($G: Gfx_I, device: *G.Device) #expand {
 C interop follows Jai: libraries are declared with `#library` / `#system_library`, functions with `#foreign`. Plain structs use the C layout by default. Seam adds header-driven bindings and ways to connect C to interfaces.
 
 ```
-stb_image :: #library "vendor/stb_image";
-libc      :: #system_library "libc";
+STB_IMAGE :: #library "vendor/stb_image";
+LIBC      :: #system_library "libc";
 
-stbi_load :: (filename: *u8, x: *s32, y: *s32, ch: *s32, desired: s32) -> *u8 #foreign stb_image;
-c_malloc  :: (size: u64) -> *void #foreign libc "malloc";          // renamed symbol
-printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
+stbi_load :: (filename: *u8, x: *s32, y: *s32, ch: *s32, desired: s32) -> *u8 #foreign STB_IMAGE;
+cMalloc   :: (size: u64) -> *void #foreign LIBC "malloc";          // renamed symbol
+printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
 ```
 
 | Feature | Purpose |
@@ -885,9 +909,9 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 | `push_context ctx { ... }` | Restore a Seam context inside a C callback |
 | `#c_layout` | Struct must match C; checked against the header when bindings are generated |
 | `#bits N` | Bitfields, for C interop only |
-| `temp_c_string(s)` | Seam strings are `{data, count}`, not NUL-terminated |
+| `tempCString(s)` | Seam strings are `{Data, Count}`, not NUL-terminated |
 | `#export "name"` | Export a proc with C ABI |
-| `write_c_header(path, procs)` | Generate a header for exported procs |
+| `writeCHeader(path, procs)` | Generate a header for exported procs |
 
 **Rules**
 
@@ -897,17 +921,17 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 - `args: ..` (no type) is allowed only as the last parameter of a `#foreign #c_variadic` proc. Extra arguments get the C default promotions: `f32` to `f64`; integers and enums smaller than 32 bits to `s32`; untyped integer constants to `s32` when they fit, else `s64`; untyped floats to `f64`. Pointers, enums (as their backing type) and `#c_call` proc values are allowed. `bool` (use `cast(s32)`), strings, slices, structs and `Any` are errors.
 - `#library "path"` is relative to the declaring file, then to each `-library-path <dir>` of the compiler command. Windows links `path.lib`; Linux links `path.a`, else `path.so`. A missing file is a compile error at the directive.
 - `#system_library "X"`: Linux links `-l` with `X` without a `lib` prefix; Windows links `X.lib`. `libc` and `libm` are the C runtime on Windows, which is always linked.
-- `#c_layout` does not change the layout (plain structs already use the C layout). It allows `#bits N` fields. On a union it has no effect and gives a warning (a union already has the C layout). The check against a header comes with `c_bindings`.
-- `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offset_of`. The directive comes after the type and before a default value: `mask: u32 #bits 8 = 0xFF;`.
+- `#c_layout` does not change the layout (plain structs already use the C layout). It allows `#bits N` fields. On a union it has no effect and gives a warning (a union already has the C layout). The check against a header comes with `cBindings`.
+- `#bits N` is allowed only in `#c_layout` structs, only on integer fields, with `1 <= N <=` the bit width of the field type. Bitfields use the layout of the C compiler of the target: MSVC rules on Windows, System V rules on Linux. A bitfield has no address and no `offsetOf`. The directive comes after the type and before a default value: `mask: u32 #bits 8 = 0xFF;`.
 - The interpreter calls `#foreign` procs through `libffi`. It loads the symbol from a dynamic library: first the declared library (`path.dll` on Windows, `path.so` on Linux), then the system library (`X.dll`, `libX.so`), then the C runtime. A library that has only a static file is an error at the call. A Seam procedure value given to C in `#run` is an error.
 - C calls and `#c_call` procs follow the C calling convention and the struct passing rules of the target (Windows x64 or System V).
 - `seam build` writes an executable. `-build-mode dll` writes a shared library (`.dll` on Windows, `.so` on Linux, `.dylib` on macOS) and `-build-mode lib` writes a static library (`.lib` on Windows, `.a` elsewhere). A library needs no `main` and exports only the `#export` procs. A static library holds the program and the Seam runtime, but not the libraries of `#library` and `#system_library`: the C program links them.
 
-**Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `size_of` / `offset_of` asserts:
+**Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `sizeOf` / `offsetOf` asserts:
 
 ```
-#insert #run c_bindings("vendor/miniaudio.h", .{
-    library = "miniaudio", include = .["ma_*", "MA_*"], verify_layouts = true,
+#insert #run cBindings("vendor/miniaudio.h", .{
+    Library = "miniaudio", Include = .["ma_*", "MA_*"], VerifyLayouts = true,
 });
 ```
 
@@ -917,11 +941,11 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
 
    ```
    #implements Audio, "fmod";
-   play :: (sound: *Sound, volume: f32) #foreign fmod "fmod_shim_play";
+   play :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
    ```
 2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Opaque types become incomplete C types; partial types become structs with public fields and a byte block. Polymorphic and `#compile_time` procs are skipped.
-3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["vulkan", #plugin "gfx_*.dll"]`. Plugin sizes are unknown at compile time, so partial types must declare `#plugin_size(N)` as an upper bound.
-4. **Hot reload.** Code behind a `#dynamic` interface with a plugin DLL (such as `Game.smi`) can reload at runtime: call `unselect()` (which runs the `@creates` leak check), call `Game.reload(.GAME, "game_v2.dll")` to load the new DLL into that entry, then call `select()`. State in host-owned memory (such as a virtual arena) survives the reload.
+3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["Vulkan", #plugin "gfx_*.dll"]`. Plugin sizes are unknown at compile time, so partial types must declare `#plugin_size(N)` as an upper bound.
+4. **Hot reload.** Code behind a `#dynamic` interface with a plugin DLL (such as `Game.smi`) can reload at runtime: call `unselect()` (which runs the `@creates` leak check), call `Game.reload(.Game, "game_v2.dll")` to load the new DLL into that entry, then call `select()`. State in host-owned memory (such as a virtual arena) survives the reload.
 
 ## Design review: points to tighten
 
@@ -938,7 +962,7 @@ I disagree with making resource types non-copyable by default. Seam is Jai-shape
 **Proposal:**
 
 1. **Storage rule (Rejected).** Public fields keep their declared offsets. The `#fill` block starts at the end of the public fields, rounded up to the largest fill alignment among the listed impls, and is as large as the largest fill. Each impl's code is compiled against its own fill layout at that offset.
-2. **Ownership rule, opt-in (Accepted).** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
+2. **Ownership rule, opt-in (Accepted).** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `Gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
 3. **Plugins (Rejected).** An interface used with plugins declares `PLUGIN_ABI :: N;`. A plugin exports the value it was built against, and `select()` refuses a mismatch. `#plugin_size(N)` is part of that versioned contract: growing it is an ABI break.
 
 ### B. `@creates` / `@destroys` (Accepted)
@@ -972,7 +996,7 @@ Later, `#no_copy` from A combined with `@creates` could grow into compiler-check
 
 **Rule (accepted):** on a `#dynamic` instance, calling an optional proc outside a guard is a compile error. Two guards count:
 
-- `if Gfx.has(.draw_mesh_tasks) { ... }`, where `has` is generated per instance and takes an enum of the optional procs.
+- `if Gfx.has(.drawMeshTasks) { ... }`, where `has` is generated per instance and takes an enum of the optional procs.
 - `if Gfx.SUPPORTS_MESH_SHADERS { ... }`, when the proc is linked to that constant through `#required_if`.
 
 With that rule, the runtime crash path only remains as a safety net and can't happen in code that compiles.
@@ -1004,10 +1028,10 @@ A declaration in the wrapper always wins. Nothing else is generated. `seam --exp
 
 ```
 // full form: checked exactly against the interface
-create_buffer :: (device: *Device, size: u64, usage: Buffer_Usage) -> Buffer { ... }
+createBuffer :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer { ... }
 
 // shorthand: signature and parameter names come from the interface
-create_buffer :: #signature { ... }
+createBuffer :: #signature { ... }
 ```
 
 The forms differ when the interface changes: a changed signature is a compile error for a full form and is picked up silently by a shorthand. `seam fmt --expand-signatures` converts between the two forms.
@@ -1019,6 +1043,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Topic | Decision |
 | --- | --- |
 | Name | Seam (working name); `.sm` / `.smi` |
+| Naming | CamelCase types, members and enum members; camelCase procedures, variables and notes; UPPER\_SNAKE\_CASE constants; lower\_snake\_case directives; CamelCase module and implementation files. Table in "Naming" |
 | Compile speed | Long-term target of 1 million lines of code per second; not a requirement for any stage |
 | Operator precedence | Odin levels; table in "Syntax and module system" |
 | Loops | `for` only, no `while`; `for cond` needs a `bool` |
@@ -1037,7 +1062,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
 | Thread-local storage | `#thread_local` on global variables |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
-| Shaders in Seam | Standard module using `Typed_Code` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
+| Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
 | SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
@@ -1065,7 +1090,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#insert` in interfaces | Allowed, declarations only |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes, with `#plugin_size(N)` |
-| Hot reload | `#dynamic` plugin impls support `reload(.ENTRY, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
+| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
@@ -1074,14 +1099,14 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
-| Zero-size types | A struct without fields has size 0; `size_of(void)` is 0 |
+| Zero-size types | A struct without fields has size 0; `sizeOf(void)` is 0 |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
-| Array `.count` | Compile-time constant when the base expression has no side effects; otherwise the base runs and returns `s64` |
+| Array `.Count` | Compile-time constant when the base expression has no side effects; otherwise the base runs and returns `s64` |
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
-| Allocator parameter | A procedure that allocates takes `allocator := context.allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
+| Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
 | `push_context` | Aliases an addressable operand; copies any other value |
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |
@@ -1096,14 +1121,14 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Global initializers | A global whose initializer is not constant runs it as an implicit `#run` |
 | `#compile_time` uses | Only in `#run` code and in other `#compile_time` procs; never sent to the backend |
 | `#assert` | `#assert cond[, "message"];` with a `bool` condition, evaluated as an implicit `#run`; file scope and procedure bodies |
-| `Type_Info` | Built in by the compiler; `type_info(T)` returns `*Type_Info`; one pointer per type everywhere, also in `#run` results |
-| Note representation | Notes are not declared; `Note { name; args: [] Note_Arg }`, `Note_Arg { name; value: Any }`; arguments are constant expressions |
+| `TypeInfo` | Built in by the compiler; `typeInfo(T)` returns `*TypeInfo`; one pointer per type everywhere, also in `#run` results |
+| Note representation | Notes are not declared; `Note { Name; Args: [] NoteArg }`, `NoteArg { Name; Value: Any }`; arguments are constant expressions |
 | `#modify` | Runs at each call after inference; polymorph names are variables; returns `bool` or `bool, string`; assignments rewrite the instance arguments; a rejected overload candidate does not match |
-| `Type` values | `Type` is a value type represented as `*Type_Info`; `==`, `!=` and `cast(*Type_Info)` only; a `#run` with a `Type` result gives a type |
-| `#caller_location` | Built-in `Source_Code_Location { fully_pathed_filename; line_number; character_number }`; a parameter default is evaluated at the call; built-in `#compile_time` `compiler_report(message, loc := #caller_location)` until the `Compiler` module exists |
+| `Type` values | `Type` is a value type represented as `*TypeInfo`; `==`, `!=` and `cast(*TypeInfo)` only; a `#run` with a `Type` result gives a type |
+| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
-| `temp_c_string` | Comes with the Allocators step, because it needs temp storage |
+| `tempCString` | Comes with the Allocators step, because it needs temp storage |
 
 **Open**
 

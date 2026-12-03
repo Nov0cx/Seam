@@ -9,6 +9,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 - Each stage uses only earlier stages. Do not start a later stage before the earlier one is complete.
 - Before a test is written, list realistic inputs and usages. Test only cases that can break.
 - When a step is done, set its checkbox in the same commit.
+- Long-term compile speed target: 1 million lines of code per second. No stage must meet it, now or soon, and it is not shown that it is possible. The compile-speed benchmarks (stage B and stage C) show the distance to it.
 
 **Decisions taken** (from the design document, "Decided")
 
@@ -33,11 +34,11 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
 | Thread-local storage | `#thread_local` on global variables |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
-| Shaders in Seam | Standard module using `Typed_Code` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
+| Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
 | SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
 | Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
-| Hot reload | `#dynamic` plugin impls support `reload(.ENTRY, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
+| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
@@ -172,7 +173,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 | Seam IR | One arena per module | After the backend wrote it, or end of `#run` use |
 | Scratch | `context.temp_allocator` | Before it leaves its scope |
 
-- [x] Procedures that return allocated memory take `allocator := context.allocator` last
+- [x] Procedures that return allocated memory take `allocator := context.Allocator` last
 - [x] Tracking allocator in debug builds; a leak is a bug
 - [x] Per-phase arenas in the driver when more than one phase runs (`run`, `build`)
 
@@ -206,8 +207,8 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Dynamic arrays `[..] T`, slicing `a[i..<j]`
   - [x] String compare
   - [x] Named arguments and spread `f(..args)`
-  - [x] Variadic parameters `..T` and `..Any`; `Any` and a minimal `Type_Info` for printing
-  - [x] `size_of`, `align_of`, `offset_of`
+  - [x] Variadic parameters `..T` and `..Any`; `Any` and a minimal `TypeInfo` for printing
+  - [x] `sizeOf`, `alignOf`, `offsetOf`
   - [x] Explicit error handling: lexer, parser, checker and lowering for `or_return`, `or_else`, `or_break` and `errdefer`
 - [x] Procedures
   - [x] Procedure values and procedure types as parameters
@@ -216,7 +217,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Bounds checks (rule from stage A open issues)
 - [x] Generics
   - [x] Polymorphic procedures `$T`, inferred at the call site, one instance per distinct `T`
-  - [x] Polymorphic structs `Typed_Buffer($T)`
+  - [x] Polymorphic structs `TypedBuffer($T)`
   - [x] Instance cache and stable instance names for the IR and debug info
 - [x] Overloading
   - [x] Procedure overloading: overload sets in scopes and across imports; duplicate signature errors
@@ -230,7 +231,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#c_call` procedures have no context
 - [ ] Threads and atomics
   - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
-  - [ ] A new thread starts from a copy of the parent's context with its own temp storage and `thread_index`
+  - [ ] A new thread starts from a copy of the parent's context with its own temp storage and `ThreadIndex`
   - [ ] Thread-local variables (`#thread_local`); LLVM `thread_local`
   - [ ] Atomics: load, store, exchange, compare-exchange, add, with memory order; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [ ] Mutex, condition variable, semaphore, once
@@ -238,14 +239,14 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
   - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
 - [ ] Allocators
-  - [ ] `Allocator`, `Allocator_Mode`, `Allocator_Proc` as in the design document; `CAPS`
-  - [ ] `#run`: `context.allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
-  - [ ] Heap allocator (default `context.allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
+  - [ ] `Allocator`, `AllocatorMode`, `AllocatorProc` as in the design document; `Caps`
+  - [ ] `#run`: `context.Allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
+  - [ ] Heap allocator (default `context.Allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [ ] Arena with mark / rewind
-  - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `Os_Memory` interface
-  - [ ] Per-thread temp storage, `temp`, `reset_temporary_storage`, `with_temp_mark`
+  - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OsMemory` interface
+  - [ ] Per-thread temp storage, `TEMP`, `resetTemporaryStorage`, `withTempMark`
   - [ ] Tracking allocator with `#caller_location`
-  - [ ] `temp_c_string` (moved from C interop: needs temp storage)
+  - [ ] `tempCString` (moved from C interop: needs temp storage)
   - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
 - [x] C interop
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
@@ -258,8 +259,8 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Phase 1 open issues
 
-- [ ] `Context` has only `thread_index`. The Allocators step adds `allocator` and `temporary_storage`; the `Core` step (Standard modules, after phase 3) adds `logger` and `assertion_failed` (design document, "The context").
-- [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.allocator`. `[..] T` has no `allocator` field yet (the sketches set `w.entities.allocator`). Fix in the Allocators step.
+- [ ] `Context` has only `ThreadIndex`. The Allocators step adds `Allocator` and `TemporaryStorage`; the `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
+- [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.Allocator`. `[..] T` has no `Allocator` field yet (the sketches set `w.Entities.Allocator`). Fix in the Allocators step.
 - [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
 - [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
 - [x] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decision: keep the error; `#add_context` must come from top-level code or top-level imports discovered before `Context` is laid out.
@@ -277,18 +278,18 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Global variables with initializers that are not constant run through `#run`
   - [x] `libffi` in `vendor/libffi/` (Windows x64, Linux x64) and an Odin binding
   - [x] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
-  - [x] `#run` code gets a compile-time context whose allocators belong to the interpreter (a copy of the default context; dynamic arrays allocate in the interpreter; `context.allocator` follows in the Allocators step)
+  - [x] `#run` code gets a compile-time context whose allocators belong to the interpreter (a copy of the default context; dynamic arrays allocate in the interpreter; `context.Allocator` follows in the Allocators step)
 - [x] `#compile_time` procedures; `#assert`
-- [x] Reflection: full `Type_Info`, `type_info(T)`
-- [x] Typed notes `@name(args)` with constant arguments, readable through `type_info`
+- [x] Reflection: full `TypeInfo`, `typeInfo(T)`
+- [x] Typed notes `@name(args)` with constant arguments, readable through `typeInfo`
 - [ ] `#modify` on polymorph parameters: reject with a message, or rewrite
 - [ ] `#compiles(expr)`
 - [ ] `#caller_location`; errors from `#run` code point at the user code
-- [ ] Build metaprogram: `build.sm`, workspaces, message loop, `add_build_string`
+- [ ] Build metaprogram: `build.sm`, workspaces, message loop, `addBuildString`
 
 ### Phase 3: Interfaces
 
-- [ ] Module folders: `<name>.smi` interface; impls by file or folder name
+- [ ] Module folders: `<Name>.smi` interface; impls by file or folder name
 - [ ] `#interface Name(params)`; parameters visible to the interface and every impl
 - [ ] Member kinds: shared type, opaque type, partial type with `#impl;` slot, required constant, required proc, `#default` proc, `#optional` with `#required_if`, `#compile_time` proc
 - [ ] `#implements Interface, "name"`; name matches the file or folder; impl parameters
@@ -301,17 +302,17 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [ ] Polymorphic members (static binding)
 - [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
-- [ ] `type_info(#interface "X")` and `type_info(instance)`
-- [ ] `.INTERFACE_INSTANCE` build message; `check_all_implementations(w)`
+- [ ] `typeInfo(#interface "X")` and `typeInfo(instance)`
+- [ ] `.InterfaceInstance` build message; `checkAllImplementations(w)`
 - [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
-- [ ] Virtual arena moves behind `Os_Memory` (`win32.sm`, `posix.sm`)
+- [ ] Virtual arena moves behind `OsMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
 
 ### Standard modules (zlib, after phase 3)
 
-Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
+Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
-- [ ] `Core`: `print`, `tprint`, `String_Builder`, `assert`, `log` with `%` formats
+- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
@@ -324,12 +325,12 @@ Open issues:
 
 - [ ] `#insert "string"` (parsed in place) and `#insert code`
 - [ ] `Code` values: `#code expr`, `#code { }`, `#unquote(x)`, `#unquote(..list)`
-- [ ] `compiler_get_nodes`, `code_rewrite` (with and without data), `make_ident`, `make_call`, `make_procedure`, `make_block`
-- [ ] `Typed_Code` parameters
+- [ ] `compilerGetNodes`, `codeRewrite` (with and without data), `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock`
+- [ ] `TypedCode` parameters
 - [ ] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``
 - [ ] Trailing blocks for a last `body: Code` parameter
 - [ ] `#insert(name = code) body`, `#insert(break = break)`
-- [ ] `for_expansion` with `*`, `<` and `<=COND`
+- [ ] `forExpansion` with `*`, `<` and `<=COND`
 - [ ] `#insert` in `.smi` files, declarations only; generation before impl checks
 - [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
 - [ ] `seam --expand file.smi`
@@ -338,6 +339,7 @@ Open issues:
 
 - [ ] These sketch files compile and run: `src/main.sm`, `examples/allocators.sm`, `examples/c_interop.sm`, `examples/meta.sm`, `examples/macros.sm`, `examples/code_ast.sm`, `modules/*` used by them, `tests/gfx_tests.sm`, `tools/render_diff.sm`, `build.sm`. (`src/main_dynamic.sm` needs phase 5.)
 - [ ] All `tests/run` programs give the same output in the interpreter and the LLVM build.
+- [x] Naming convention (design document, "Naming") applied to built-ins, module file lookup, tests, examples, sketches and documents
 - [ ] Compile-speed benchmarks (baseline before self-hosting): run a release build of the Odin compiler over multiple runs and record average compile time (total wall time and per-phase times: lex, parse, check, lower, backend) for:
   - [ ] Building the standard library into a library
   - [ ] Compiling `seam-sketch` and larger multi-module projects
@@ -391,18 +393,18 @@ Each feature is tested on both backends.
 
 ### Native heap allocator (standard modules)
 
-A heap allocator written in Seam, faster than the platform `malloc` and thread safe. It is a standard module, not a language feature. It needs threads and atomics (phase 1) and the `Os_Memory` interface (phase 3).
+A heap allocator written in Seam, faster than the platform `malloc` and thread safe. It is a standard module, not a language feature. It needs threads and atomics (phase 1) and the `OsMemory` interface (phase 3).
 
 - [ ] Size classes for small allocations; one page group per size class with a free list
 - [ ] One heap per thread: allocation and free from the own thread take no lock
 - [ ] Remote free: a free from another thread goes to an atomic list of the owning heap, which collects it at its next allocation
-- [ ] Large allocations go directly to `Os_Memory` reserve and commit
+- [ ] Large allocations go directly to `OsMemory` reserve and commit
 - [ ] Empty pages return to the OS after a delay; a heap of a finished thread is given to another thread
 - [ ] `RESIZE` in place when the size class or the committed pages allow it; `CAPS` reports what the heap supports
 - [ ] Works with the tracking allocator (wrapped like every other allocator)
 - [ ] Tests: free from other threads, double free in debug builds, fragmentation, release of memory to the OS, a stress test under the thread sanitizer
 - [ ] Benchmarks against the platform `malloc` and mimalloc on Windows and Linux: single thread, many threads, producer and consumer threads
-- [ ] It becomes the default `context.allocator` only when the benchmarks show it is faster on both platforms
+- [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms
 
 ### Phase 5: Dynamic interfaces
 
@@ -419,10 +421,10 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 ### Phase 6: Advanced interfaces
 
 - [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; `seam --expand`
-- [ ] Generated interfaces (`game_api.smi`)
+- [ ] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`; disallow `#add_context` in `#plugin` impls
-- [ ] Hot reload for `#dynamic` plugin impls: `reload(.ENTRY, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
+- [ ] Hot reload for `#dynamic` plugin impls: `reload(.Entry, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
 
 ### SIMD
 
@@ -436,11 +438,11 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 
 ### Shaders in Seam (standard modules)
 
-- [ ] `Shader` standard module (`zlib`): write vertex, fragment, compute and mesh shaders in Seam with `Typed_Code`, structs and typed notes (`@location`, `@binding`, `@builtin`, `@workgroup_size`)
+- [ ] `Shader` standard module (`zlib`): write vertex, fragment, compute and mesh shaders in Seam with `TypedCode`, structs and typed notes (`@location`, `@binding`, `@builtin`, `@workgroupSize`)
 - [ ] Shader subset validation at compile time: reject recursion, dynamic allocation, raw pointers, `context` use and unsupported host calls with errors at `#caller_location`
-- [ ] Emitters from `Typed_Code` and `Type_Info` for SPIR-V (Vulkan), HLSL/DXIL (D3D12), MSL (Metal) and GLSL (OpenGL)
+- [ ] Emitters from `TypedCode` and `TypeInfo` for SPIR-V (Vulkan), HLSL/DXIL (D3D12), MSL (Metal) and GLSL (OpenGL)
 - [ ] Host and shader struct layout checks (`std140`, `std430` and push constants)
-- [ ] Integration with `#compile_time` `Gfx.compile_shader` for static and `#dynamic` bindings
+- [ ] Integration with `#compile_time` `Gfx.compileShader` for static and `#dynamic` bindings
 - [ ] Tests: validate generated SPIR-V, DXIL, MSL and GLSL outputs with target shader tools and `Gfx` conformance tests
 
 ### Solver (standard modules)
@@ -450,12 +452,12 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Iterative linear solvers: Conjugate Gradient (CG), BiCGSTAB and GMRES with preconditioners (Jacobi, incomplete LU)
 - [ ] Eigenvalue solvers and nonlinear solvers (Newton, Gauss-Newton, Levenberg-Marquardt)
 - [ ] Sparse matrix storage (CSR, CSC) with sparse direct and iterative solves
-- [ ] Memory rules: procedures that allocate take `allocator := context.allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
+- [ ] Memory rules: procedures that allocate take `allocator := context.Allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
 - [ ] Tests: residual checks, singular and ill-conditioned matrices, non-square systems, and comparison against reference results
 
 ### Phase 7: Ecosystem
 
-- [ ] C header parser: `c_bindings` with layout asserts
+- [ ] C header parser: `cBindings` with layout asserts
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support
