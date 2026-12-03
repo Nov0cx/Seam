@@ -1,0 +1,171 @@
+// suite: llvm-only
+// Threads: a shared atomic counter, ThreadIndex, the copied context, #thread_local globals,
+// mutex, condition variable, semaphore and once.
+
+#import "Thread";
+
+#add_context Tag: s64 = 1;
+
+THREADS :: 8;
+ROUNDS  :: 10_000;
+
+counter: s64;
+perThread: s64 #thread_local = 100;
+
+Worker :: struct {
+    Index:      u32;
+    Tag:        s64;
+    LocalStart: s64;
+    LocalEnd:   s64;
+}
+
+countUp :: (data: *void) {
+    w := cast(*Worker) data;
+    w.Index = context.ThreadIndex;
+    w.Tag = context.Tag;
+    context.Tag = 99;              // the copy of this thread only
+    w.LocalStart = perThread;
+    for 0..<ROUNDS {
+        atomicAdd(*counter, 1, .Relaxed);
+        perThread += 1;
+    }
+    w.LocalEnd = perThread;
+}
+
+// A counter without atomics, under a mutex.
+Locked :: struct { Lock: Mutex; Value: s64; }
+
+lockedAdd :: (data: *void) {
+    l := cast(*Locked) data;
+    for 0..<ROUNDS {
+        mutexLock(*l.Lock);
+        l.Value += 1;
+        mutexUnlock(*l.Lock);
+    }
+}
+
+// One producer, one consumer, a queue of one slot.
+Channel :: struct {
+    Lock:  Mutex;
+    Ready: Condition;
+    Full:  bool;
+    Value: s64;
+    Sum:   s64;
+    Count: s64;
+}
+
+ITEMS :: 1000;
+
+consume :: (data: *void) {
+    ch := cast(*Channel) data;
+    for 0..<ITEMS {
+        mutexLock(*ch.Lock);
+        for !ch.Full  conditionWait(*ch.Ready, *ch.Lock);
+        if ch.Value == ch.Count + 1  ch.Count += 1;    // in order
+        ch.Sum += ch.Value;
+        ch.Full = false;
+        conditionBroadcast(*ch.Ready);
+        mutexUnlock(*ch.Lock);
+    }
+}
+
+// At most LIMIT workers run at the same time.
+LIMIT :: 3;
+
+Limited :: struct {
+    Slots:     Semaphore;
+    Active:    s64;
+    MaxActive: s64;
+}
+
+limitedWork :: (data: *void) {
+    l := cast(*Limited) data;
+    semaphoreWait(*l.Slots);
+    now := atomicAdd(*l.Active, 1) + 1;
+    atomicMax(*l.MaxActive, now);
+    sleepMilliseconds(5);
+    atomicSub(*l.Active, 1);
+    semaphorePost(*l.Slots);
+}
+
+initCount: s64;
+initOnce: Once;
+
+init :: (data: *void) {
+    initCount += 1;
+}
+
+callOnce :: (data: *void) {
+    once(*initOnce, init, null);
+}
+
+main :: () {
+    context.Tag = 7;
+    workers: [THREADS] Worker;
+    threads: [THREADS] Thread;
+    for i: 0..<THREADS  threadStart(*threads[i], countUp, *workers[i]);
+    for * threads  threadJoin(it);
+
+    seen: u64;
+    tagsOk := true;
+    localOk := true;
+    for workers {
+        seen |= cast(u64) 1 << it.Index;
+        tagsOk = tagsOk && it.Tag == 7;
+        localOk = localOk && it.LocalStart == 100 && it.LocalEnd == 100 + ROUNDS;
+    }
+    print("counter %\n", counter);
+    print("indices % main %\n", seen == 0b1_1111_1110, context.ThreadIndex);
+    print("context % %\n", tagsOk, context.Tag);
+    print("thread_local % %\n", localOk, perThread);
+
+    locked: Locked;
+    mutexInit(*locked.Lock);
+    for * threads  threadStart(it, lockedAdd, *locked);
+    for * threads  threadJoin(it);
+    print("mutex %\n", locked.Value);
+    print("trylock % ", mutexTryLock(*locked.Lock));
+    print("%\n", mutexTryLock(*locked.Lock));
+    mutexUnlock(*locked.Lock);
+    mutexDestroy(*locked.Lock);
+
+    ch: Channel;
+    consumer: Thread;
+    threadStart(*consumer, consume, *ch);
+    for i: 1..=ITEMS {
+        mutexLock(*ch.Lock);
+        for ch.Full  conditionWait(*ch.Ready, *ch.Lock);
+        ch.Value = i;
+        ch.Full = true;
+        conditionBroadcast(*ch.Ready);
+        mutexUnlock(*ch.Lock);
+    }
+    threadJoin(*consumer);
+    print("channel % %\n", ch.Count, ch.Sum);
+
+    limited: Limited;
+    semaphoreInit(*limited.Slots, LIMIT);
+    for * threads  threadStart(it, limitedWork, *limited);
+    for * threads  threadJoin(it);
+    semaphoreDestroy(*limited.Slots);
+    print("semaphore % %\n", limited.MaxActive <= LIMIT, limited.Active);
+
+    for * threads  threadStart(it, callOnce, null);
+    for * threads  threadJoin(it);
+    print("once %\n", initCount);
+
+    print("thread id %\n", currentThreadId() != 0);
+}
+
+/* expected
+counter 80000
+indices true main 0
+context true 7
+thread_local true 100
+mutex 80000
+trylock true false
+channel 1000 500500
+semaphore true 0
+once 1
+thread id true
+*/

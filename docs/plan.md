@@ -233,14 +233,14 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#c_call` procedures have no context
 - [ ] Threads and atomics (design document, "Threads and atomics")
   - [x] Built-in constant `OS` and type `OperatingSystem`
-  - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
-  - [ ] A new thread starts from a copy of the parent's context with its own `ThreadIndex` (its temp storage comes with the Allocators step)
+  - [x] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
+  - [x] A new thread starts from a copy of the parent's context with its own `ThreadIndex` (its temp storage comes with the Allocators step)
   - [x] Thread-local variables (`#thread_local`); LLVM `thread_local`
   - [x] Atomics as `#intrinsic` procedures of the `Thread` module, with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
-  - [ ] Mutex, condition variable, semaphore, once
+  - [x] Mutex, condition variable, semaphore, once
   - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
-  - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
+  - [x] Procedures that allocate follow the allocator parameter rule (see "Standard modules"): the `Thread` module allocates nothing
 - [ ] Allocators
   - [ ] `Allocator`, `AllocatorMode`, `AllocatorProc` as in the design document; `Caps`
   - [ ] `#run`: `context.Allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
