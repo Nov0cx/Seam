@@ -120,7 +120,7 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 
 - Parameters are assigned from left to right, one part at a time. A part goes into the next free register of its class. When no register of its class is free, the part goes on the stack. A value can have one part in a register and one part on the stack.
 - Each stack part uses one 8-byte slot. Stack slots are in parameter order, from the lowest address.
-- A parameter larger than 16 bytes is passed as a read-only pointer to the value of the caller. The callee copies the value only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee.
+- A parameter larger than 16 bytes is passed as a read-only pointer to the value of the caller. The callee copies the value only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee. The caller takes the address when it evaluates the argument, not when it makes the call: in `f(x, g())`, a change that `g` makes to `x` is visible to `f`.
 - `..T` parameters are a slice: two INTEGER parts.
 
 **Results.**
