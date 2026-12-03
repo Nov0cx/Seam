@@ -450,8 +450,14 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
     } else {
         expect(p, .Colon)
         type = parse_type(p)
-        for at_directive(p, "bits") {
-            append(&directives, parse_bits_directive(p))
+        for {
+            if at_directive(p, "bits") {
+                append(&directives, parse_bits_directive(p))
+            } else if at_directive(p, "thread_local") {
+                append(&directives, parse_flag_directive(p))
+            } else {
+                break
+            }
         }
         if allow(p, .Colon) {
             is_constant = true
@@ -466,6 +472,9 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
         if at_directive(p, "bits") {
             error(p, p.tok, "'#bits' goes after the type: name: T #bits N = value")
             parse_bits_directive(p)
+        } else if at_directive(p, "thread_local") {
+            error(p, p.tok, "'#thread_local' goes after the type: name: T #thread_local = value")
+            next(p)
         } else if at(p, .Note) {
             append(&notes, parse_note(p))
         } else {
@@ -477,6 +486,17 @@ parse_decl :: proc(p: ^Parser, lo: u32, names: []^ast.Node) -> ^ast.Decl {
     n.names, n.type, n.values, n.is_constant = names, type, values, is_constant
     n.directives, n.notes = directives[:], notes[:]
     return n
+}
+
+// A directive without an operand, such as #thread_local. The current token is the directive.
+@(private)
+parse_flag_directive :: proc(p: ^Parser) -> ^ast.Directive {
+    d_lo := p.tok.lo
+    name := p.tok.text
+    next(p)
+    d := new_node(p, ast.Directive, d_lo)
+    d.name = name
+    return d
 }
 
 // #bits N. The current token is the directive.

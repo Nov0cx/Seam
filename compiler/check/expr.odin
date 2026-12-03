@@ -3312,7 +3312,9 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
         }
         bits_dir: ^ast.Directive
         for dir in d.directives {
-            if dir.name != "bits" {
+            if dir.name == "thread_local" {
+                error(c, dir.span, "'#thread_local' is only allowed on a global variable, not on a %s member", is_union ? "union" : "struct")
+            } else if dir.name != "bits" {
                 not_supported(c, dir, "this directive")
             } else if bits_dir != nil {
                 error(c, dir.span, "the field already has '#bits'")

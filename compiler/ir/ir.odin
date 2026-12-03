@@ -208,10 +208,11 @@ Proc :: struct {
 }
 
 Global_Info :: struct {
-    name:  string,
-    type:  ^types.Type,
-    value: Value,       // nil: zero
-    data:  ^Const_Data, // the initializer as bytes; value is nil when set
+    name:         string,
+    type:         ^types.Type,
+    value:        Value,       // nil: zero
+    data:         ^Const_Data, // the initializer as bytes; value is nil when set
+    thread_local: bool,        // each thread has its own copy
 }
 
 // The bytes of a global initializer, with pointers to fill in. A #run result becomes this form.

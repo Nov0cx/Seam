@@ -375,7 +375,7 @@ global_ref :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Global {
         gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
     }
     // Registered before the initializer, which can use the address of the global.
-    append(&l.m.globals, ir.Global_Info{name = gname, type = e.type})
+    append(&l.m.globals, ir.Global_Info{name = gname, type = e.type, thread_local = e.thread_local})
     g := ir.Global(len(l.m.globals) - 1)
     l.globals[e] = g
 

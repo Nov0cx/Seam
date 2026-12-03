@@ -603,7 +603,7 @@ emit_globals :: proc(e: ^Emitter) {
     }
     for g, i in e.m.globals {
         write_global_name(&e.b, i, g.name)
-        strings.write_string(&e.b, " = internal global ")
+        strings.write_string(&e.b, g.thread_local ? " = internal thread_local global " : " = internal global ")
         if g.type.size == 0 {
             // Allocate 1 byte so zero-size globals have distinct addresses.
             strings.write_string(&e.b, "i8 0, align 1\n")

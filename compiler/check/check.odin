@@ -122,6 +122,7 @@ Entity :: struct {
     scope:            ^Scope,
     module:           ^Module,
     is_file_private:  bool,
+    thread_local:     bool,      // Var: a #thread_local global
     decl:             ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
     index:            int,       // the position of the name in decl.names
     type:             ^types.Type,
@@ -725,9 +726,20 @@ new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity 
 
 // Makes one entity for each name of a declaration and adds it to the current scope.
 @(private)
-declare_decl :: proc(c: ^Checker, d: ^ast.Decl, add := true) -> []^Entity {
-    if len(d.directives) > 0 {
-        not_supported(c, d.directives[0], "this directive")
+declare_decl :: proc(c: ^Checker, d: ^ast.Decl, add := true, top_level := false) -> []^Entity {
+    thread_local := false
+    for dir in d.directives {
+        if dir.name != "thread_local" {
+            not_supported(c, dir, "this directive")
+        } else if d.is_constant {
+            error(c, dir.span, "'#thread_local' is only allowed on a global variable, not on a constant")
+        } else if !top_level {
+            error(c, dir.span, "'#thread_local' is only allowed on a global variable, not on a local variable")
+        } else if thread_local {
+            error(c, dir.span, "the variable already has '#thread_local'")
+        } else {
+            thread_local = true
+        }
     }
     if !d.is_constant && len(d.values) > 1 && len(d.values) != len(d.names) {
         error(c, d.span, "%d names but %d values", len(d.names), len(d.values))
@@ -746,6 +758,7 @@ declare_decl :: proc(c: ^Checker, d: ^ast.Decl, add := true) -> []^Entity {
         e := new_entity(c, kind, name)
         e.decl = d
         e.index = i
+        e.thread_local = thread_local
         list[i] = e
         if add {
             add_entity(c, e)

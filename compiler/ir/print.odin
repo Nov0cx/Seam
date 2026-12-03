@@ -9,7 +9,7 @@ import "seam:compiler/types"
 to_string :: proc(m: ^Module, allocator := context.allocator) -> string {
     b := strings.builder_make(allocator)
     for g, i in m.globals {
-        fmt.sbprintf(&b, "global g%d %s: ", i, g.name)
+        fmt.sbprintf(&b, "%sglobal g%d %s: ", g.thread_local ? "thread_local " : "", i, g.name)
         types.write(&b, g.type)
         if g.value != nil {
             strings.write_string(&b, " = ")

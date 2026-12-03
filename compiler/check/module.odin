@@ -358,7 +358,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
 
 @(private)
 declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scope, in_file_scope: bool) {
-    entities := declare_decl(c, d, add = false)
+    entities := declare_decl(c, d, add = false, top_level = true)
     for e in entities {
         if e == nil {
             continue
