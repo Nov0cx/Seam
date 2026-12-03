@@ -74,6 +74,7 @@ check_run_code :: proc(c: ^Checker, run: ^Run_Info, d: ^ast.Directive) -> bool {
     c.has_context = true
 
     err_before := c.diags.error_count
+    info.uses_failed = false
     switch {
     case d.operand != nil:
         op := check_expr(c, d.operand, nil)
@@ -137,7 +138,7 @@ check_run_code :: proc(c: ^Checker, run: ^Run_Info, d: ^ast.Directive) -> bool {
             return false
         }
     }
-    if c.diags.error_count > err_before {
+    if c.diags.error_count > err_before || info.uses_failed {
         return false
     }
     info.body_state = .Done

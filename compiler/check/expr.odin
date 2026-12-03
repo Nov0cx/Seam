@@ -482,6 +482,9 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         }
         return invalid()
     }
+    if c.proc_info != nil && e.type != nil && e.type.kind == .Invalid {
+        c.proc_info.uses_failed = true
+    }
     switch e.kind {
     case .Const:
         if e.run != nil {

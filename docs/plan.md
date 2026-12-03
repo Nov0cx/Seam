@@ -265,7 +265,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 - [ ] `Context` has only `ThreadIndex`. The Allocators step adds `Allocator` and `TemporaryStorage`; the `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
 - [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.Allocator`. `[..] T` has no `Allocator` field yet (the sketches set `w.Entities.Allocator`). Fix in the Allocators step.
-- [ ] `#run` of code that uses a constant with a type error panics in lowering (`slot s0 has invalid type`): `BAD :: cast(*void) true;` used in a procedure that a `#run` calls. The `#run` must not start when its code has errors.
+- [x] `#run` of code that uses a constant with a type error panics in lowering (`slot s0 has invalid type`): `BAD :: cast(*void) true;` used in a procedure that a `#run` calls. Fix: a body that names a failed declaration fails, so the `#run` does not start.
 - [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
 - [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
 - [x] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decision: keep the error; `#add_context` must come from top-level code or top-level imports discovered before `Context` is laid out.

@@ -251,6 +251,7 @@ Proc_Info :: struct {
     compiler_proc:   ir.Compiler_Proc, // a #compiler procedure; it has no body
     export_name:     string,           // the C symbol of an #export procedure
     body_state:      Body_State,
+    uses_failed:     bool, // the body names a declaration that failed; its error is reported there
     is_run:          bool, // the frame of #run code
     compile_time:    bool, // #compile_time: only #run code and other #compile_time procedures use it
     is_modify:       bool, // the frame of a #modify block: 'return b;' gives an empty message
@@ -1757,6 +1758,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     }
     err_before := c.diags.error_count
     body       := info.lit.body
+    info.uses_failed = false
     check_stmt_list(c, body.stmts)
     if c.yielded {
         return
@@ -1764,7 +1766,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     if len(info.type.results) > 0 && !terminates_list(c, body.stmts) {
         error(c, {body.span.hi - 1, body.span.hi}, "the procedure does not return a value on every path")
     }
-    failed := c.diags.error_count > err_before
+    failed := c.diags.error_count > err_before || info.uses_failed
     if failed && info.inst_file != nil {
         diag.add(c.diags, .Note, info.inst_file, info.inst_span, "in instantiation of '%s'", info.display_name)
     }
