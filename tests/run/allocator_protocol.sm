@@ -1,0 +1,84 @@
+// The built-in allocator protocol: a user allocator called through Allocator values, .Caps, reflection.
+
+#add_context Calls: s64 = 0;
+
+Bump :: struct {
+    Buffer: [64] u8;
+    Used:   s64;
+    Frees:  s64;
+}
+
+bumpProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    context.Calls += 1;
+    b := cast(*Bump) data;
+    if mode == {
+        case .Allocate;
+            start := (b.Used + alignment - 1) & ~(alignment - 1);
+            if start + size > b.Buffer.Count  return null;
+            b.Used = start + size;
+            return *b.Buffer[start];
+        case .Free;
+            b.Frees += 1;
+            return null;
+        case .Caps;
+            return cast(*void) cast(u64) (AllocatorCaps.Free | .MarkRewind);
+    }
+    return null;
+}
+
+capsOf :: (a: Allocator) -> AllocatorCaps {
+    return cast(AllocatorCaps) cast(u64) a.Proc(.Caps, 0, 0, null, 0, a.Data);
+}
+
+used :: (a: Allocator, size: s64) -> s64 {
+    a.Proc(.Allocate, size, 0, null, 8, a.Data);
+    return (cast(*Bump) a.Data).Used;
+}
+
+RUN_USED :: #run -> s64 {
+    b: Bump;
+    a := Allocator.{ bumpProc, *b };
+    used(a, 3);
+    return used(a, 3);
+}
+
+main :: () {
+    first, second: Bump;
+    a := Allocator.{ bumpProc, *first };
+    b := Allocator.{ Proc = bumpProc, Data = *second };
+
+    p := cast(*u8) a.Proc(.Allocate, 5, 0, null, 1, a.Data);
+    q := cast(*u8) a.Proc(.Allocate, 4, 0, null, 8, a.Data);
+    p.* = 7;
+    print("% % %\n", first.Used, cast(s64) cast(u64) q - cast(s64) cast(u64) p, p.*);
+    print("% %\n", used(b, 16), first.Used);
+    print("%\n", a.Proc(.Allocate, 100, 0, null, 1, a.Data) == null);
+    a.Proc(.Free, 0, 5, p, 0, a.Data);
+    print("% %\n", first.Frees, second.Frees);
+
+    caps := capsOf(b);
+    print("% % %\n", caps & .Free != 0, caps & .MarkRewind != 0, caps & .StableAddresses != 0);
+    print("% %\n", context.Calls, RUN_USED);
+
+    mode := AllocatorMode.Rewind;
+    print("% % % %\n", mode, sizeOf(Allocator), sizeOf(AllocatorMode), sizeOf(AllocatorCaps));
+    proc: AllocatorProc = bumpProc;
+    print("%\n", proc == a.Proc);
+
+    info := cast(*TypeInfoStruct) typeInfo(Allocator);
+    print("%:", info.Name);
+    for info.Members  print(" %@%", it.Name, it.Offset);
+    print("\n");
+}
+
+/* expected
+12 8 7
+16 12
+true
+1 0
+true true false
+6 11
+Rewind 16 1 1
+true
+Allocator: Proc@0 Data@8
+*/

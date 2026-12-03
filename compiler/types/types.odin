@@ -142,6 +142,10 @@ Table :: struct {
     t_source_code_location: ^Type,
     t_any:                  ^Type,
     t_operating_system:     ^Type,
+    t_allocator_mode:       ^Type,
+    t_allocator_caps:       ^Type,
+    t_allocator_proc:       ^Type,
+    t_allocator:            ^Type,
     t_memory_order:         ^Type, // MemoryOrder of the Thread module; nil until its #intrinsic procedures are resolved
 }
 
@@ -275,6 +279,14 @@ init_runtime_types :: proc(t: ^Table) {
     t.t_type_info_tag = new_enum(t, "TypeInfoTag", t_u32, tag_members)
     os_members := []Enum_Member{{name = "Windows", value = 0}, {name = "Linux", value = 1}, {name = "MacOS", value = 2}}
     t.t_operating_system = new_enum(t, "OperatingSystem", t_u8, slice.clone(os_members, t.allocator))
+
+    mode_members := []Enum_Member{{name = "Allocate", value = 0}, {name = "Resize", value = 1}, {name = "Free", value = 2}, {name = "FreeAll", value = 3}, {name = "Mark", value = 4}, {name = "Rewind", value = 5}, {name = "Caps", value = 6}}
+    t.t_allocator_mode = new_enum(t, "AllocatorMode", t_u8, slice.clone(mode_members, t.allocator))
+    caps_members := []Enum_Member{{name = "Free", value = 1}, {name = "FreeAll", value = 2}, {name = "MarkRewind", value = 4}, {name = "StableAddresses", value = 8}}
+    t.t_allocator_caps = new_enum(t, "AllocatorCaps", t_u8, slice.clone(caps_members, t.allocator), is_flags = true)
+    void_ptr := pointer_to(t, t_void)
+    t.t_allocator_proc = proc_type(t, {t.t_allocator_mode, t_s64, t_s64, void_ptr, t_s64, void_ptr}, {void_ptr})
+    t.t_allocator = runtime_struct(t, "Allocator", {{name = "Proc", type = t.t_allocator_proc}, {name = "Data", type = void_ptr}})
 
     ti := runtime_struct(t, "TypeInfo", {{name = "Type", type = t.t_type_info_tag}, {name = "RuntimeSize", type = t_s64}})
     t.t_type_info = ti
