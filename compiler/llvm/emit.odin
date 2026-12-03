@@ -439,8 +439,8 @@ write_abi_return_type :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi) {
 // The parameter list of a procedure type: with the C calling convention when abi is not nil.
 // names writes the parameter names of a definition: %rN for direct parameters, %abi.pN for the others.
 @(private = "file")
-write_abi_params :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi, names: bool) {
-    pt := types.underlying(pt)
+write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names: bool) {
+    pt := types.underlying(proc_type)
     n  := 0
     sep :: proc(e: ^Emitter, n: ^int) {
         if n^ > 0 {

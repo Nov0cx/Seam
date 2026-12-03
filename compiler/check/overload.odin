@@ -1150,41 +1150,39 @@ check_op_assign_operator :: proc(c: ^Checker, a: ^ast.Assign, l, r: ^ast.Node, x
     if x.mode != .Var {
         return false
     }
-    {
-        added := !(l in c.arg_cache)
-        if added {
-            c.arg_cache[l] = x
+    added := !(l in c.arg_cache)
+    if added {
+        c.arg_cache[l] = x
+    }
+    defer if added {
+        delete_key(&c.arg_cache, l)
+    }
+    args := [2]^ast.Node{synthetic_addr(l), r}
+    ops  := [2]Operand{invalid(), y}
+    if call, res, _, ok := try_operator(c, operator_name(a.op), a.span, args[:], ops[:]); ok || c.yielded {
+        if res.mode != .Invalid && !c.yielded {
+            c.out.assign_ops[a] = {kind = .Compound, call = call}
         }
-        defer if added {
-            delete_key(&c.arg_cache, l)
-        }
-        args := [2]^ast.Node{synthetic_addr(l), r}
-        ops  := [2]Operand{invalid(), y}
-        if call, res, _, ok := try_operator(c, operator_name(a.op), a.span, args[:], ops[:]); ok || c.yielded {
-            if res.mode != .Invalid && !c.yielded {
-                c.out.assign_ops[a] = {kind = .Compound, call = call}
-            }
-            return true
-        }
-        bargs            := [2]^ast.Node{l, r}
-        bops             := [2]Operand{x, y}
-        call, res, _, ok := try_operator(c, operator_name(bin), a.span, bargs[:], bops[:], try_swapped = true)
-        if c.yielded {
-            return true
-        }
-        if !ok {
-            return false
-        }
-        if res.mode == .Invalid {
-            return true
-        }
-        if res.mode != .Value || res.type != x.type {
-            error(c, a.span, "'%s' gives %s, but the left side has the type %s", display_name(operator_name(bin)), res.mode == .Value ? type_name(res.type) : "no value", type_name(x.type))
-            return true
-        }
-        c.out.assign_ops[a] = {kind = .Binary_Fallback, call = call}
         return true
     }
+    bargs            := [2]^ast.Node{l, r}
+    bops             := [2]Operand{x, y}
+    call, res, _, ok := try_operator(c, operator_name(bin), a.span, bargs[:], bops[:], try_swapped = true)
+    if c.yielded {
+        return true
+    }
+    if !ok {
+        return false
+    }
+    if res.mode == .Invalid {
+        return true
+    }
+    if res.mode != .Value || res.type != x.type {
+        error(c, a.span, "'%s' gives %s, but the left side has the type %s", display_name(operator_name(bin)), res.mode == .Value ? type_name(res.type) : "no value", type_name(x.type))
+        return true
+    }
+    c.out.assign_ops[a] = {kind = .Binary_Fallback, call = call}
+    return true
 }
 
 // a[i] op= r where a[i] is read with 'operator []': computes the value and writes it with 'operator []='.

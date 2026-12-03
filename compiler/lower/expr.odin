@@ -978,11 +978,11 @@ bit_mask :: proc(step: check.Field_Step) -> ir.Const_Int {
 // v as a constant of type t: two's complement for a signed type.
 @(private)
 wrap_const :: proc(v: u128, width: int, t: ^types.Type) -> ir.Const_Int {
-    v := v & ((u128(1) << u128(width)) - 1)
-    if types.underlying(t).signed && v >> u128(width - 1) != 0 {
-        return {i128(v) - (i128(1) << u128(width))}
+    low := v & ((u128(1) << u128(width)) - 1)
+    if types.underlying(t).signed && low >> u128(width - 1) != 0 {
+        return {i128(low) - (i128(1) << u128(width))}
     }
-    return {i128(v)}
+    return {i128(low)}
 }
 
 // Reads a #bits field from its storage unit at unit: shifts it down and extends the sign
