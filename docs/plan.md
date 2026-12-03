@@ -285,7 +285,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] `#modify` on polymorph parameters: reject with a message, or rewrite
 - [x] `#compiles(expr)`
 - [x] `#caller_location`; errors from `#run` code point at the user code
-- [ ] Build metaprogram: `build.sm`, workspaces, message loop, `addBuildString`
+- [ ] Build metaprogram: `Build.sm`, workspaces, message loop, `addBuildString`
 
 ### Phase 3: Interfaces
 
@@ -337,7 +337,7 @@ Open issues:
 
 ### Stage B done when
 
-- [ ] These sketch files compile and run: `src/main.sm`, `examples/allocators.sm`, `examples/c_interop.sm`, `examples/meta.sm`, `examples/macros.sm`, `examples/code_ast.sm`, `modules/*` used by them, `tests/gfx_tests.sm`, `tools/render_diff.sm`, `build.sm`. (`src/main_dynamic.sm` needs phase 5.)
+- [ ] These sketch files compile and run: `src/main.sm`, `examples/allocators.sm`, `examples/c_interop.sm`, `examples/meta.sm`, `examples/macros.sm`, `examples/code_ast.sm`, `modules/*` used by them, `tests/gfx_tests.sm`, `tools/render_diff.sm`, `Build.sm`. (`src/main_dynamic.sm` needs phase 5.)
 - [ ] All `tests/run` programs give the same output in the interpreter and the LLVM build.
 - [x] Naming convention (design document, "Naming") applied to built-ins, module file lookup, tests, examples, sketches and documents
 - [ ] Compile-speed benchmarks (baseline before self-hosting): run a release build of the Odin compiler over multiple runs and record average compile time (total wall time and per-phase times: lex, parse, check, lower, backend) for:

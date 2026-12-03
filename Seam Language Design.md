@@ -118,6 +118,7 @@ The compiler does not enforce these names. All code in this repository and all b
 | Implementation names that name an OS | As written | `win32`, `posix`, `linux_x11` |
 | All other implementation names | CamelCase | `"Vulkan"`, `"D3D12"`, `"Null"` |
 | Programs, tests, examples and files for `#load` | lower\_snake\_case | `error_handling.sm`, `vk_memory.sm` |
+| Build metaprogram file | CamelCase | `Build.sm` |
 | `#foreign` symbols and declarations that mirror an external C library | The C spelling | `VirtualAlloc`, `ma_device_config` |
 
 - Acronyms stay in upper case: `GPUBuffer`, `RGBA8Unorm`, `loadGPUData`. An acronym at the start of a camelCase name is in lower case: `gpuBuffer`.
@@ -425,7 +426,7 @@ An interface is bound at the import, through the implicit `impl` parameter. One 
 // static: direct calls, zero cost
 Gfx :: #import "Gfx"(impl = "Vulkan", P = Platform);
 
-// chosen by the build (RENDERER comes from build.sm via addBuildString)
+// chosen by the build (RENDERER comes from Build.sm via addBuildString)
 Gfx :: #import "Gfx"(impl = RENDERER, P = Platform);
 
 // runtime: all listed impls compiled in, one picked at startup
@@ -832,7 +833,7 @@ APISpec :: struct {
 #insert #run callIDEnum(APISpec);
 ```
 
-**Build metaprogram.** `build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.InterfaceInstance`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `Null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `checkAllImplementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
+**Build metaprogram.** `Build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.InterfaceInstance`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `Null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `checkAllImplementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
 
 **Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
