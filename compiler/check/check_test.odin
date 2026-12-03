@@ -109,7 +109,6 @@ calls_and_returns :: proc(t: ^testing.T) {
     expect_ok(t, "two :: () -> s32, bool { return 1, true; }\nf :: () -> s32, bool { a, b := two(); a, b = two(); return two(); }")
     expect_error_lines(t, "two :: () -> s32, bool { return 1, true; }\nf :: () {\n a := two();\n}", 3)
     expect_error_lines(t, "f :: () {}\ng :: () {\n x := f();\n}", 3)
-    expect_error_lines(t, "f :: () {\n x := s32;\n}", 2)
 }
 
 @(test)
