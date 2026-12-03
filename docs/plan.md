@@ -243,7 +243,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `#run`: `context.Allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
   - [ ] Heap allocator (default `context.Allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [ ] Arena with mark / rewind
-  - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OsMemory` interface
+  - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OSMemory` interface
   - [ ] Per-thread temp storage, `TEMP`, `resetTemporaryStorage`, `withTempMark`
   - [ ] Tracking allocator with `#caller_location`
   - [ ] `tempCString` (moved from C interop: needs temp storage)
@@ -305,7 +305,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [ ] `typeInfo(#interface "X")` and `typeInfo(instance)`
 - [ ] `.InterfaceInstance` build message; `checkAllImplementations(w)`
 - [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
-- [ ] Virtual arena moves behind `OsMemory` (`win32.sm`, `posix.sm`)
+- [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
 
 ### Standard modules (zlib, after phase 3)
@@ -393,12 +393,12 @@ Each feature is tested on both backends.
 
 ### Native heap allocator (standard modules)
 
-A heap allocator written in Seam, faster than the platform `malloc` and thread safe. It is a standard module, not a language feature. It needs threads and atomics (phase 1) and the `OsMemory` interface (phase 3).
+A heap allocator written in Seam, faster than the platform `malloc` and thread safe. It is a standard module, not a language feature. It needs threads and atomics (phase 1) and the `OSMemory` interface (phase 3).
 
 - [ ] Size classes for small allocations; one page group per size class with a free list
 - [ ] One heap per thread: allocation and free from the own thread take no lock
 - [ ] Remote free: a free from another thread goes to an atomic list of the owning heap, which collects it at its next allocation
-- [ ] Large allocations go directly to `OsMemory` reserve and commit
+- [ ] Large allocations go directly to `OSMemory` reserve and commit
 - [ ] Empty pages return to the OS after a delay; a heap of a finished thread is given to another thread
 - [ ] `RESIZE` in place when the size class or the committed pages allow it; `CAPS` reports what the heap supports
 - [ ] Works with the tracking allocator (wrapped like every other allocator)

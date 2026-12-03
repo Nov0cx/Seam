@@ -105,7 +105,7 @@ The compiler does not enforce these names. All code in this repository and all b
 
 | Item | Style | Example |
 | --- | --- | --- |
-| Structs, unions, enums, distinct and alias types, interfaces, modules, import names | CamelCase | `ArenaChunk`, `TypeInfo`, `OsMemory`, `RBig` |
+| Structs, unions, enums, distinct and alias types, interfaces, modules, import names | CamelCase | `ArenaChunk`, `TypeInfo`, `OSMemory`, `RBig` |
 | Struct and union members, tagged union variants, `#add_context` fields | CamelCase | `ChunkSize`, `s.Count`, `context.ThreadIndex` |
 | Enum members, also `OS` values and message kinds | CamelCase | `.Allocate`, `.Windows`, `.InterfaceInstance` |
 | Procedures, procedure aliases, variables, parameters, named results | camelCase | `arenaInit`, `sizeOf`, `itIndex`, `new` |
@@ -114,7 +114,7 @@ The compiler does not enforce these names. All code in this repository and all b
 | `#` directives | lower\_snake\_case | `#caller_location` |
 | `@` notes and note arguments | camelCase | `@rateLimit(perSecond = 2)` |
 | Generic parameters, variables and parameters of type `Type`, interface instance parameters | CamelCase | `$T`, `ElemType`, `P`, `Inner` |
-| Module folders, module files, interface files and implementation files | CamelCase | `OsMemory/OsMemory.smi`, `Gfx/Vulkan/Vulkan.sm`, `Module.sm` |
+| Module folders, module files, interface files and implementation files | CamelCase | `OSMemory/OSMemory.smi`, `Gfx/Vulkan/Vulkan.sm`, `Module.sm` |
 | Implementation names that name an OS | As written | `win32`, `posix`, `linux_x11` |
 | All other implementation names | CamelCase | `"Vulkan"`, `"D3D12"`, `"Null"` |
 | Programs, tests, examples and files for `#load` | lower\_snake\_case | `error_handling.sm`, `vk_memory.sm` |
@@ -661,8 +661,8 @@ entities := newArray(1_000_000, Entity, allocator = virtualArenaAllocator(*va));
 The page operations come from an interface, so the virtual arena is itself an example of Seam's interfaces:
 
 ```
-// modules/OsMemory/OsMemory.smi
-#interface OsMemory;
+// modules/OSMemory/OSMemory.smi
+#interface OSMemory;
 PAGE_SIZE :: u64;
 reserve  :: (size: u64) -> *void;
 commit   :: (base: *void, size: u64) -> bool;
@@ -1105,7 +1105,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
-| Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the Os\_Memory interface), per-thread temp, tracking |
+| Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the `OSMemory` interface), per-thread temp, tracking |
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
 | `push_context` | Aliases an addressable operand; copies any other value |
