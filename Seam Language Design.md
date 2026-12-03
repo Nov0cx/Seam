@@ -615,7 +615,22 @@ loadLevel :: (path: string) -> Level {
 An allocator is a value: a procedure plus a data pointer. That makes it different from an interface instance, which is chosen per import, not per value. Several arenas of the same kind live side by side.
 
 ```
-AllocatorMode :: enum u8 { Allocate; Resize; Free; FreeAll; Mark; Rewind; Caps; }
+AllocatorMode :: enum u8 {
+    Allocate;    // new block of `size`, zeroed
+    Resize;      // grow or shrink oldMemory from oldSize to size (can move)
+    Free;        // give back oldMemory
+    FreeAll;     // give back everything this allocator gave out
+    Mark;        // return a mark (cast to *void)
+    Rewind;      // free everything allocated after the mark in oldMemory
+    Caps;        // return AllocatorCaps (cast to *void)
+}
+
+AllocatorCaps :: enum_flags u8 {
+    Free;             // individual Free
+    FreeAll;
+    MarkRewind;
+    StableAddresses;  // Resize never moves blocks
+}
 
 AllocatorProc :: #type (mode: AllocatorMode, size: s64, oldSize: s64,
                          oldMemory: *void, alignment: s64, data: *void) -> *void;
@@ -623,7 +638,7 @@ AllocatorProc :: #type (mode: AllocatorMode, size: s64, oldSize: s64,
 Allocator :: struct { Proc: AllocatorProc; Data: *void; }
 ```
 
-`Caps` reports what an allocator supports (individual `Free`, `Mark` / `Rewind`, stable addresses), so code can check instead of assuming.
+These four types are built-in, as `Context` is: they need no import. `Caps` reports what an allocator supports, so code can check instead of assuming. A `.Caps` call ignores the other arguments and returns the flags as `cast(*void) cast(u64) caps`.
 
 ### Built-in allocators
 
@@ -1249,6 +1264,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the `OSMemory` interface), per-thread temp, tracking |
+| Allocator protocol | Built-in `AllocatorMode`, `AllocatorCaps` (`Free`, `FreeAll`, `MarkRewind`, `StableAddresses`), `AllocatorProc` (with context) and `Allocator`; `.Caps` returns the flags cast to `*void` |
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`; writes are visible to the caller, as in Jai |
 | `push_context` | Aliases an addressable operand; copies any other value |
