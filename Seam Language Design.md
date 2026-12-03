@@ -239,8 +239,8 @@ if #unlikely !ok {
 if #likely index < cache.Count  return cache[index];
 
 switch event {
-    case .MouseMove;            handleMove(event);
-    case #unlikely .DeviceLost; recoverDevice();
+    case .MouseMove;             handleMove(event);
+    case #unlikely .DeviceLost;  recoverDevice();
 }
 
 reportFatal :: (msg: string, loc := #caller_location) #cold { ... }
@@ -351,8 +351,8 @@ Buffer :: struct {
     #impl;                               // impl fields go here
 }
 
-createBuffer  :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer  @creates;
-destroyBuffer :: (device: *Device, buffer: *Buffer)                           @destroys(buffer);
+createBuffer   :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer   @creates;
+destroyBuffer  :: (device: *Device, buffer: *Buffer)                           @destroys(buffer);
 
 createTypedBuffer :: (device: *Device, data: [] $T) -> TypedBuffer(T) #default { ... }
 
@@ -383,7 +383,7 @@ An implementation file starts with `#implements Interface, "name";`, where the n
 ```
 #implements Gfx, "Vulkan";
 #where OS == .Windows || OS == .Linux;          // compile-time gate
-#where #exists(P.vulkanCreateSurface);        // requirement on the Platform instance
+#where #exists(P.vulkanCreateSurface);          // requirement on the Platform instance
 
 #import "Vulkan";                               // private to this impl
 
@@ -576,10 +576,10 @@ Every Seam procedure receives an implicit `context`, as in Jai and Odin. It carr
 ```
 Context :: struct {
     Allocator:          Allocator;            // default for new, newArray, arrayAdd, ...
-    TemporaryStorage:  *TemporaryStorage;   // per-thread temp arena
+    TemporaryStorage:   *TemporaryStorage;    // per-thread temp arena
     Logger:             Logger;
-    AssertionFailed:   AssertionProc;
-    ThreadIndex:       u32;
+    AssertionFailed:    AssertionProc;
+    ThreadIndex:        u32;
     // + fields added with #add_context
 }
 ```
@@ -676,7 +676,7 @@ release  :: (base: *void, size: u64);
 ```
 for running {
     label := tprint("fps: %", fps);           // temp
-    path  := tempCString(fileName);        // temp
+    path  := tempCString(fileName);           // temp
     drawFrame();
     resetTemporaryStorage();                // everything from this frame is gone
 }
@@ -717,7 +717,7 @@ Light :: struct {
     Dirty:     bool;                         // no @save: transient
 }
 
-save    :: (b: *StringBuilder, value: $T) { #insert #run generateSave(T); }
+save    :: (b: *StringBuilder, value: $T)  { #insert #run generateSave(T); }
 inspect :: (value: *$T)                    { #insert #run generateInspector(T); }
 ```
 
@@ -747,19 +747,19 @@ inspect :: (value: *$T)                    { #insert #run generateInspector(T); 
 TypeInfoTag :: enum u32 { Void; Integer; Float; Bool; String; Pointer; RelativePointer;
                             Procedure; Struct; Union; Array; Enum; Distinct; Any; Type; }
 
-TypeInfo                  :: struct { Type: TypeInfoTag; RuntimeSize: s64; }
-TypeInfoInteger          :: struct { using Info: TypeInfo; Signed: bool; }
-TypeInfoPointer          :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; }
-TypeInfoRelativePointer :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; OffsetType: *TypeInfoInteger; }
-TypeInfoProcedure        :: struct { using Info: TypeInfo; ArgumentTypes: [] *TypeInfo; ReturnTypes: [] *TypeInfo;
+TypeInfo                   :: struct { Type: TypeInfoTag; RuntimeSize: s64; }
+TypeInfoInteger            :: struct { using Info: TypeInfo; Signed: bool; }
+TypeInfoPointer            :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; }
+TypeInfoRelativePointer    :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; OffsetType: *TypeInfoInteger; }
+TypeInfoProcedure          :: struct { using Info: TypeInfo; ArgumentTypes: [] *TypeInfo; ReturnTypes: [] *TypeInfo;
                                        IsVariadic: bool; IsCCall: bool; IsCVariadic: bool; }
-TypeInfoStruct           :: struct { using Info: TypeInfo; Name: string; Members: [] TypeInfoStructMember; Notes: [] Note; }  // also UNION
-TypeInfoStructMember    :: struct { Name: string; Type: *TypeInfo; Offset: s64; BitOffset: s64; BitSize: s64;
+TypeInfoStruct             :: struct { using Info: TypeInfo; Name: string; Members: [] TypeInfoStructMember; Notes: [] Note; }  // also UNION
+TypeInfoStructMember       :: struct { Name: string; Type: *TypeInfo; Offset: s64; BitOffset: s64; BitSize: s64;
                                        IsUsing: bool; Notes: [] Note; }
 TypeInfoEnum             :: struct { using Info: TypeInfo; Name: string; InternalType: *TypeInfoInteger;
                                        Names: [] string; Values: [] s64; IsFlags: bool; Notes: [] Note; MemberNotes: [] [] Note; }
-TypeInfoArray            :: struct { using Info: TypeInfo; ElementType: *TypeInfo; ArrayCount: s64; IsDynamic: bool; }  // ArrayCount -1: slice or [..]
-TypeInfoDistinct         :: struct { using Info: TypeInfo; Name: string; BaseType: *TypeInfo; Notes: [] Note; }
+TypeInfoArray              :: struct { using Info: TypeInfo; ElementType: *TypeInfo; ArrayCount: s64; IsDynamic: bool; }  // ArrayCount -1: slice or [..]
+TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseType: *TypeInfo; Notes: [] Note; }
 ```
 
 `Float`, `Bool`, `String`, `Void`, `Any` and `Type` use `TypeInfo` only. `BitSize` is 0 for a field that is not a bitfield.
@@ -780,7 +780,7 @@ SourceCodeLocation :: struct { FullyPathedFilename: string; LineNumber: s64; Cha
 
 ```
 Note     :: struct { Name: string; Args: [] NoteArg; }
-NoteArg :: struct { Name: string; Value: Any; }   // name is empty for a positional argument
+NoteArg  :: struct { Name: string; Value: Any; }   // name is empty for a positional argument
 ```
 
 **Code as syntax trees.** `Code` values can be read, built and changed, not just pasted as strings.
@@ -821,8 +821,8 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
 // Spec.sm
 APISpec :: struct {
     Spawn:   (kind: EntityKind, pos: Vector3) -> EntityID;
-    GetPos: (id: EntityID) -> Vector3            @cached(frames = 1);
-    SetPos: (id: EntityID, pos: Vector3)         @unreliable;
+    GetPos:  (id: EntityID) -> Vector3             @cached(frames = 1);
+    SetPos:  (id: EntityID, pos: Vector3)          @unreliable;
 }
 
 // GameAPI.smi
@@ -860,7 +860,7 @@ readOrReturn :: (path: string) #expand {
 forExpansion :: (set: *SparseSet($T), body: Code, flags: ForFlags) #expand {
     for i: 0..<set.Dense.Count {
         `it       := *set.Dense[i];
-        `itIndex := set.Entities[i];
+        `itIndex  := set.Entities[i];
         #insert(remove = { removeAt(set, i); }) body;
     }
 }
