@@ -285,7 +285,13 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] `#modify` on polymorph parameters: reject with a message, or rewrite
 - [x] `#compiles(expr)`
 - [x] `#caller_location`; errors from `#run` code point at the user code
-- [ ] Build metaprogram: `Build.sm`, workspaces, message loop, `addBuildString`
+- [x] Build metaprogram: `Build.sm`, workspaces, message loop, `addBuildString`
+  - [x] `#compiler` procedures and the `Compiler_Call` IR op; the interpreter calls the host for them
+  - [x] Checker session API: `begin`, `step` (`Typechecked`, `Idle`, `Done`), `add_file`, `add_string`, `finish`
+  - [x] `Compiler` module (`modules/Compiler/Compiler.sm`): workspaces, build options, messages
+  - [x] Workspace host (`compiler/workspace`): `compilerWaitForMessage` steps the workspace; `TypeInfo` and notes are written into the metaprogram
+  - [x] Driver: `seam build Build.sm - args` gives `CompileTimeCommandLine`; workspaces without intercept compile after the default workspace
+  - [x] Tests: `tests/build/*.sm`
 
 ### Phase 3: Interfaces
 
