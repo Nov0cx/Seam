@@ -706,6 +706,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `@note(args)` | Typed notes on declarations and fields; args are constant expressions |
 | `#modify` | Run code on polymorph parameters |
 | `#compile_time` | Procs that may only run inside the compiler |
+| `#compiler` | `#compile_time` procs that the compiler implements; only in the `Compiler` module |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
 
@@ -833,7 +834,55 @@ APISpec :: struct {
 #insert #run callIDEnum(APISpec);
 ```
 
-**Build metaprogram.** `Build.sm` configures workspaces and runs the compiler's message loop, as in Jai. New message: `.InterfaceInstance`, fired once per interface import, with interface name, impl names, parameters and location. Used for build policies (no `Null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`. `checkAllImplementations(w)` typechecks every impl, including ones not imported, which catches stale backends in CI.
+**Build metaprogram.** `Build.sm` configures workspaces and runs the compiler's message loop, as in Jai. It is a normal program: its `#run` code calls the procedures of the `Compiler` module. Uses: build policies (no `Null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`.
+
+- **Workspaces.** A workspace is one compilation with its own build options, modules and output. The file given to `seam build` or `seam run` is the default workspace. `compilerCreateWorkspace(name)` makes a new workspace with a copy of the options of the default workspace. `addBuildFile(path, w)` and `addBuildString(text, w)` add source to the root module of `w`. Each file and each string gets its own file scope. A relative path starts at the directory of the file of the default workspace.
+- **Command line.** `seam build Build.sm - renderer=Null trace`: the arguments after a lone `-` are `CompileTimeCommandLine` in the build options of every workspace.
+- **Output.** The default workspace writes its output, as any program, unless its `#run` calls `setBuildOptionsDc(.{DoOutput = false})`. A created workspace writes the output that its `OutputType` gives. `setBuildOptions` after the workspace started to compile is an error.
+- **Message loop.** `compilerBeginIntercept(w)` sends the messages of `w` to the metaprogram. `compilerWaitForMessage()` gives the next message. An intercepted workspace compiles only inside `compilerWaitForMessage`, so the metaprogram and the workspace never run at the same time. A message and the data it points to are valid until the next wait. `compilerEndIntercept(w)` stops the messages.
+- **Order.** A workspace that is not intercepted, or that is not complete when the default workspace is checked, compiles after the default workspace is checked.
+- **`.Typechecked`.** Sent for the top-level declarations of all modules of the workspace, after each is checked. A procedure is sent when its header is checked. `Type` is the declared type for a type declaration, and the type of the value for the other kinds. Polymorphic procedures and their instances are not sent yet.
+- **`.Phase`.** `TypecheckedAllWeCan` is sent each time the workspace has no work that can continue and has made progress since the last one. Code added before the next wait can declare the names that the workspace waits for. When no code is added, each name that is still missing is an error. `PreWriteExecutable` and `PostWriteExecutable` come before and after the output is written, with its file name.
+- **`.Complete`.** The last message of a workspace. `Failed` is true when the workspace has errors.
+- **`Type` values.** A primitive type gives the same `Type` as `typeInfo(T)` in the metaprogram. The other types of a workspace get their own `TypeInfo` in the interpreter of the metaprogram, so they are not equal to a type of the metaprogram.
+- **Errors.** An unknown workspace, source added to a workspace that is complete, and a wait without an intercepted workspace that is not complete are compile errors at the call.
+- **`#compiler`.** The procedures of the `Compiler` module that the compiler implements have no body and end with `#compile_time #compiler`. `#compiler` is allowed only in the `Compiler` module. A `#compiler` procedure cannot be a procedure value.
+
+```
+// Compiler module (types)
+Workspace                 :: #type,distinct s64;
+BuildOutputType           :: enum u32 { Executable; DynamicLibrary; StaticLibrary; NoOutput; }
+OptimizationLevel         :: enum u32 { Debug; Optimized; }
+BuildOptions              :: struct { OutputType: BuildOutputType; OutputExecutableName: string;  // no extension
+                                      OutputPath: string; Optimization: OptimizationLevel;
+                                      ImportPath: [] string; CompileTimeCommandLine: [] string; }
+BuildOptionsDuringCompile :: struct { DoOutput := true; }
+
+MessageKind               :: enum u32 { Typechecked; Phase; Complete; }
+Message                   :: struct { Kind: MessageKind; Workspace: Workspace; }
+DeclarationKind           :: enum u32 { Procedure; Type; Constant; Variable; }
+TypecheckedDeclaration    :: struct { Name: string; Kind: DeclarationKind; Type: Type;
+                                      Location: SourceCodeLocation; Notes: [] Note; }
+MessageTypechecked        :: struct { using Base: Message; Declarations: [] TypecheckedDeclaration; }
+CompilePhase              :: enum u32 { TypecheckedAllWeCan; PreWriteExecutable; PostWriteExecutable; }
+MessagePhase              :: struct { using Base: Message; Phase: CompilePhase; ExecutableName: string; }
+MessageComplete           :: struct { using Base: Message; Failed: bool; }
+```
+
+| Procedure | Purpose |
+| --- | --- |
+| `compilerCreateWorkspace(name := "") -> Workspace` | New workspace |
+| `getCurrentWorkspace() -> Workspace` | The workspace of the running `#run` |
+| `getBuildOptions(w := getCurrentWorkspace()) -> BuildOptions` | Options of `w` |
+| `setBuildOptions(opts, w)` | Options of a created workspace, before it compiles |
+| `setBuildOptionsDc(opts: BuildOptionsDuringCompile)` | Options of the current workspace |
+| `setOptimization(opts: *BuildOptions, level)` | Sets `opts.Optimization` |
+| `addBuildFile(path, w)`, `addBuildString(text, w)` | Add source to `w` |
+| `compilerBeginIntercept(w)`, `compilerEndIntercept(w)` | Start and stop the messages of `w` |
+| `compilerWaitForMessage() -> *Message` | The next message |
+| `hasNote(notes: [] Note, name) -> bool` | True when a note has the name |
+
+Phase 3 adds the message `.InterfaceInstance`, sent once per interface import with interface name, impl names, parameters and location, and `checkAllImplementations(w)`, which typechecks every impl, including ones not imported, which catches stale backends in CI. Phase 4 adds the `Code` of each declaration to `.Typechecked`.
 
 **Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
@@ -1130,6 +1179,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `tempCString` | Comes with the Allocators step, because it needs temp storage |
+| Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes |
+| `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
 
 **Open**
 
