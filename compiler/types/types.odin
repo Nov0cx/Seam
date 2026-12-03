@@ -24,8 +24,7 @@ Kind :: enum u8 {
     Enum,
     Distinct,
     Proc,
-    Tuple,     // the results of a call with more than one result
-    Type_Meta, // compile-time Type meta-type (for $T: Type parameters)
+    Tuple, // the results of a call with more than one result
     Untyped_Int,
     Untyped_Float,
     Untyped_Bool,
@@ -186,7 +185,10 @@ t_f64 := &_t_f64
 _t_string := Type{kind = .String, name = "string", size = 16, align = 8, complete = true}
 t_string := &_t_string
 @(private)
-_t_type := Type{kind = .Type_Meta, name = "Type", complete = true}
+_t_type_ptr := Type{kind = .Pointer, elem = &_t_void, size = POINTER_SIZE, align = POINTER_SIZE, complete = true}
+// Type: a value is the *Type_Info of the type. The representation is a pointer.
+@(private)
+_t_type := Type{kind = .Distinct, name = "Type", elem = &_t_type_ptr, size = POINTER_SIZE, align = POINTER_SIZE, complete = true}
 t_type := &_t_type
 @(private)
 _t_untyped_int := Type{kind = .Untyped_Int, name = "untyped int", complete = true}
@@ -243,7 +245,7 @@ init :: proc(t: ^Table, allocator := context.allocator) {
 
 @(private)
 init_runtime_types :: proc(t: ^Table) {
-    tag_names   := [?]string{"VOID", "INTEGER", "FLOAT", "BOOL", "STRING", "POINTER", "RELATIVE_POINTER", "PROCEDURE", "STRUCT", "UNION", "ARRAY", "ENUM", "DISTINCT", "ANY"}
+    tag_names   := [?]string{"VOID", "INTEGER", "FLOAT", "BOOL", "STRING", "POINTER", "RELATIVE_POINTER", "PROCEDURE", "STRUCT", "UNION", "ARRAY", "ENUM", "DISTINCT", "ANY", "TYPE"}
     tag_members := make([]Enum_Member, len(tag_names), t.allocator)
     for name, i in tag_names {
         tag_members[i] = {name = name, value = i128(i)}
@@ -609,7 +611,7 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
     if from == to || from.kind == .Invalid || to.kind == .Invalid {
         return true
     }
-    if to.is_any && from.kind != .Void && from.kind != .Tuple && from.kind != .Type_Meta && !is_untyped(from) {
+    if to.is_any && from.kind != .Void && from.kind != .Tuple && !is_untyped(from) {
         return true
     }
     if from.kind == .Distinct || to.kind == .Distinct {

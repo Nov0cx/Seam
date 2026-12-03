@@ -266,15 +266,6 @@ nominal_symbol_name :: proc(mod: ^Module, name: string, allocator := context.all
     return strings.to_string(b)
 }
 
-@(private)
-reject_meta_type :: proc(c: ^Checker, t: ^types.Type, span: source.Span) -> bool {
-    if t != nil && t.kind == .Type_Meta {
-        error(c, span, "'Type' is only allowed for compile-time polymorphic parameters")
-        return true
-    }
-    return false
-}
-
 // True when a type expression AST contains any $T node.
 @(private)
 ast_contains_poly :: proc(n: ^ast.Node) -> bool {
@@ -425,7 +416,7 @@ make_poly_struct_template :: proc(c: ^Checker, v: ^ast.Struct_Type, name: string
             if c.yielded {
                 return nil
             }
-            if pt.kind == .Type_Meta {
+            if pt == types.t_type {
                 spec.is_type = true
             } else if pt.kind != .Invalid {
                 spec.type = pt
@@ -575,9 +566,6 @@ eval_poly_param_arg :: proc(c: ^Checker, node: ^ast.Node, p: Poly_Struct_Param) 
         if c.yielded || t.kind == .Invalid {
             return {}, false
         }
-        if reject_meta_type(c, t, node.span) {
-            return {}, false
-        }
         return {is_type = true, type = t}, true
     }
     if p.type != nil {
@@ -600,9 +588,6 @@ eval_poly_param_arg :: proc(c: ^Checker, node: ^ast.Node, p: Poly_Struct_Param) 
         return {}, false
     }
     if op.mode == .Type {
-        if reject_meta_type(c, op.type, node.span) {
-            return {}, false
-        }
         return {is_type = true, type = op.type}, true
     }
     if op.mode == .Const {
@@ -1059,7 +1044,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             if c.yielded {
                 return invalid()
             }
-            if pt_t.kind == .Type_Meta {
+            if pt_t == types.t_type {
                 is_type_param = true
             } else if pt_t.kind != .Invalid {
                 param_const_t = pt_t
@@ -1070,9 +1055,6 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             if c.yielded || t.kind == .Invalid {
                 return invalid()
             }
-            if reject_meta_type(c, t, arg_node.span) {
-                return invalid()
-            }
             bindings[f.name.name] = {is_type = true, type = t}
         } else {
             op := check_expr(c, arg_node, param_const_t)
@@ -1080,9 +1062,6 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
                 return invalid()
             }
             if f.type == nil && op.mode == .Type {
-                if reject_meta_type(c, op.type, arg_node.span) {
-                    return invalid()
-                }
                 bindings[f.name.name] = {is_type = true, type = op.type}
             } else {
                 if op.mode != .Const {
@@ -1258,7 +1237,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             if f.type != nil {
                 pt_t := check_type(c, f.type)
                 if !c.yielded {
-                    if pt_t.kind == .Type_Meta {
+                    if pt_t == types.t_type {
                         spec.is_type = true
                     } else if pt_t.kind != .Invalid {
                         spec.type = pt_t

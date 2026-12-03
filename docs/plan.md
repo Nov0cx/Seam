@@ -443,6 +443,16 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Integration with `#compile_time` `Gfx.compile_shader` for static and `#dynamic` bindings
 - [ ] Tests: validate generated SPIR-V, DXIL, MSL and GLSL outputs with target shader tools and `Gfx` conformance tests
 
+### Solver (standard modules)
+
+- [ ] `Solver` standard module (`zlib`): dense and sparse numerical solvers (`f32`, `f64`), built on `Math` and `Simd`
+- [ ] Direct linear solvers and factorizations: LU with partial pivoting, Cholesky (`LL^T`, `LDL^T`), QR, SVD and linear least squares
+- [ ] Iterative linear solvers: Conjugate Gradient (CG), BiCGSTAB and GMRES with preconditioners (Jacobi, incomplete LU)
+- [ ] Eigenvalue solvers and nonlinear solvers (Newton, Gauss-Newton, Levenberg-Marquardt)
+- [ ] Sparse matrix storage (CSR, CSC) with sparse direct and iterative solves
+- [ ] Memory rules: procedures that allocate take `allocator := context.allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
+- [ ] Tests: residual checks, singular and ill-conditioned matrices, non-square systems, and comparison against reference results
+
 ### Phase 7: Ecosystem
 
 - [ ] C header parser: `c_bindings` with layout asserts

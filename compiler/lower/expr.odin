@@ -1673,7 +1673,7 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
     ti_type := tbl.t_type_info
     tag: i128
     switch t.kind {
-    case .Void, .Invalid, .Tuple, .Type_Meta, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
+    case .Void, .Invalid, .Tuple, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
         tag = 0
     case .Int:
         ti_type, tag = tbl.t_type_info_int, 1

@@ -822,9 +822,6 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         if c.yielded {
             return
         }
-        if reject_meta_type(c, declared, d.type.span) {
-            declared = types.t_invalid
-        }
     }
 
     if pt, is_pt := value.derived.(^ast.Proc_Type); is_pt && has_proc_directive(pt, "foreign") {
@@ -1012,9 +1009,6 @@ resolve_variable :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         declared = check_type(c, d.type)
         if c.yielded {
             return
-        }
-        if reject_meta_type(c, declared, d.type.span) {
-            declared = types.t_invalid
         }
     }
 
@@ -1521,9 +1515,6 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
     }
     t := check_type(c, f.type)
     if c.yielded {
-        return types.t_invalid
-    }
-    if reject_meta_type(c, t, f.type.span) {
         return types.t_invalid
     }
     if f.default_value != nil {

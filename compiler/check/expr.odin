@@ -657,9 +657,6 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
         case .Invalid:
             return invalid()
         case .Type:
-            if reject_meta_type(c, x.type, v.expr.span) {
-                return invalid()
-            }
             return {mode = .Type, type = types.pointer_to(&c.out.table, x.type)}
         case .Var:
             if _, is_bits := bitfield_step(c.out, v.expr); is_bits {
@@ -686,9 +683,6 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
 
     x := check_expr(c, v.expr, expected)
     if v.op == .Tilde && x.mode == .Type {
-        if reject_meta_type(c, x.type, v.expr.span) {
-            return invalid()
-        }
         return {mode = .Type, type = types.relative_pointer_to(&c.out.table, x.type, types.t_s32)}
     }
     if !use_as_value(c, &x, v.expr) || is_bad(x) {
@@ -1824,9 +1818,6 @@ check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if c.yielded || t.kind == .Invalid {
         return invalid()
     }
-    if reject_meta_type(c, t, v.args[0].span) {
-        return invalid()
-    }
     if !types.underlying(t).complete {
         if !c.final_pass {
             yield_type_complete(c, types.underlying(t))
@@ -1847,9 +1838,6 @@ check_size_or_align_of :: proc(c: ^Checker, v: ^ast.Call, is_align: bool) -> Ope
     }
     t := check_type(c, v.args[0])
     if c.yielded || t.kind == .Invalid {
-        return invalid()
-    }
-    if reject_meta_type(c, t, v.args[0].span) {
         return invalid()
     }
     tu := types.underlying(t)
@@ -1873,9 +1861,6 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     }
     t := check_type(c, v.args[0])
     if c.yielded || t.kind == .Invalid {
-        return invalid()
-    }
-    if reject_meta_type(c, t, v.args[0].span) {
         return invalid()
     }
     tu := types.underlying(t)
@@ -2717,7 +2702,7 @@ check_switch_ifx :: proc(c: ^Checker, v: ^ast.Ifx, sw: ^ast.Switch, expected: ^t
 @(private)
 check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
     elem := check_type(c, v.elem)
-    if elem.kind == .Invalid || reject_meta_type(c, elem, v.elem.span) {
+    if elem.kind == .Invalid {
         return invalid()
     }
     if v.is_dynamic {
@@ -2758,9 +2743,6 @@ check_relative_ptr_type :: proc(c: ^Checker, v: ^ast.Relative_Ptr_Type) -> Opera
     }
     elem := check_type(c, v.elem)
     if c.yielded || off.kind == .Invalid || elem.kind == .Invalid {
-        return invalid()
-    }
-    if reject_meta_type(c, elem, v.elem.span) {
         return invalid()
     }
     if off.kind != .Int || !off.signed {
@@ -2912,9 +2894,6 @@ check_distinct_type :: proc(c: ^Checker, v: ^ast.Directive, name: string) -> ^ty
             return types.t_invalid
         }
         error(c, v.operand.span, "the %s %s contains itself", u.kind == .Union ? "union" : "struct", type_name(u))
-        return types.t_invalid
-    }
-    if reject_meta_type(c, base, v.operand.span) {
         return types.t_invalid
     }
     if u.kind == .Void {
@@ -3071,9 +3050,6 @@ validate_field_type :: proc(c: ^Checker, ft: ^types.Type, span: source.Span) -> 
     }
     if ft.kind == .Void {
         error(c, span, "a field cannot have the type void")
-        return types.t_invalid
-    }
-    if reject_meta_type(c, ft, span) {
         return types.t_invalid
     }
     return ft

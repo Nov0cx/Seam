@@ -561,7 +561,7 @@ overload_params :: proc(c: ^Checker, e: ^Entity) -> (t: ^types.Type, ok: bool) {
             if c.yielded {
                 return nil, false
             }
-            if pt.kind != .Type_Meta {
+            if pt != types.t_type {
                 if !types.is_integer(pt) {
                     tmpl.canon_done = true
                     return nil, false
