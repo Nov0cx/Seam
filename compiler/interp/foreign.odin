@@ -16,6 +16,10 @@ Foreign_Resolver :: struct {
 // Calls a #foreign procedure through libffi. The arguments are instr.args[1:].
 @(private)
 call_foreign :: proc(interp: ^Machine, frame: ^Frame, ref: ir.Proc_Ref, callee: ^ir.Proc, instr: ir.Instr) -> bool {
+    switch callee.c_name {
+    case "CreateThread", "_beginthreadex", "pthread_create":
+        return runtime_error(interp, instr.span, "threads cannot be started in #run ('%s')", callee.c_name)
+    }
     fn, found := interp.foreign_fns[ref]
     if !found {
         if interp.resolver.resolve == nil {

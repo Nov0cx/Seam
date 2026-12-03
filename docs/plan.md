@@ -238,7 +238,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Thread-local variables (`#thread_local`); LLVM `thread_local`
   - [x] Atomics as `#intrinsic` procedures of the `Thread` module, with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [x] Mutex, condition variable, semaphore, once
-  - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
+  - [x] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
   - [x] Procedures that allocate follow the allocator parameter rule (see "Standard modules"): the `Thread` module allocates nothing
 - [ ] Allocators
