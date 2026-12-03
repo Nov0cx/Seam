@@ -1,0 +1,64 @@
+// modules/APIGen/APIGen.sm
+//
+// Generators used by GameAPI. They return Code (the AST option), built with
+// quasi-quotes. See examples/code_ast.sm.
+
+#import "Basic";
+#import "Compiler";
+
+interfaceFromSpec :: (Spec: Type) -> Code #compile_time {
+    decls: [..] Code;
+    for member: structMembers(Spec) {
+        P := member.Type;                      // a procedure type
+        arrayAdd(*decls, #code {
+            `#unquote(makeIdent(toCamel(member.Name))) :: #unquote(P);    // declaration with no body = required proc
+        });
+    }
+    return makeBlock(decls, scope = .Enclosing);   // declarations land in the interface's scope
+}
+
+callIDEnum :: (Spec: Type) -> Code #compile_time {
+    names: [..] Code;
+    for structMembers(Spec)  arrayAdd(*names, makeIdent(it.Name));
+    return #code { `CallID :: enum u16 { #unquote(..names); } };   // #unquote(..x) splices a list
+}
+
+remoteImplFromSpec :: (Spec: Type) -> Code #compile_time {
+    procs: [..] Code;
+    for member: structMembers(Spec) {
+        info  := cast(*TypeInfoProcedure) member.Type;
+        id    := makeIdent(member.Name);
+        args  := paramIdents(info);           // [] Code: one ident per param
+        mode  := ifx hasNote(member, "unreliable") then #code .Unreliable else #code .Reliable;
+
+        send := #code {
+            w := `Net.beginMessage(#unquote(mode));
+            write(w, `CallID.#unquote(id));
+            #unquote(..map(args, (a: Code) -> Code { return #code write(w, #unquote(a)); }));
+        };
+
+        body: Code;
+        if !info.ReturnTypes.Count {
+            body = #code { #unquote(send); `Net.send(w); };
+        } else {
+            R := info.ReturnTypes[0];
+            body = #code { #unquote(send); r := `Net.callAndWait(w); return read(r, #unquote(R)); };
+        }
+
+        if hasNote(member, "cached") {
+            frames := noteArg(member, "cached", "frames", int);
+            body = wrapWithCache(toCamel(member.Name), args, frames, body);
+        }
+        if hasNote(member, "rateLimit") {
+            perS := noteArg(member, "rateLimit", "perSecond", int);
+            body = #code { if !rateOk(#unquote(member.Name), #unquote(perS)) return; #unquote(body); };
+        }
+
+        arrayAdd(*procs, makeProcedure(toCamel(member.Name), info, body));
+    }
+    return makeBlock(procs, scope = .Enclosing);
+}
+
+specHash :: (Spec: Type) -> u32 #compile_time {
+    return hash(typeToStringFull(Spec));    // includes notes
+}

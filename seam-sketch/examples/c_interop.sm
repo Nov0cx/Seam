@@ -9,25 +9,25 @@
 // 1. Calling C: declare the library, then foreign procs.
 // ===========================================================================
 
-libc     :: #system_library "libc";
-stb_image :: #library "vendor/stb_image";      // links vendor/stb_image.{a,lib,so,dll}
+LIBC     :: #system_library "libc";
+STB_IMAGE :: #library "vendor/stb_image";      // links vendor/stb_image.{a,lib,so,dll}
 
 // The Seam name and the C symbol can differ.
-c_malloc :: (size: u64) -> *void #foreign libc "malloc";
-c_free   :: (ptr: *void)         #foreign libc "free";
+cMalloc :: (size: u64) -> *void #foreign LIBC "malloc";
+cFree    :: (ptr: *void)         #foreign LIBC "free";
 
 // Variadic C functions need #c_variadic. Seam's own `..Any` variadics are a different ABI.
-printf :: (fmt: *u8, args: ..) -> s32 #foreign libc #c_variadic;
+printf :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
 
-stbi_load       :: (filename: *u8, x: *s32, y: *s32, channels: *s32, desired: s32) -> *u8 #foreign stb_image;
-stbi_image_free :: (data: *void) #foreign stb_image;
+stbi_load       :: (filename: *u8, x: *s32, y: *s32, channels: *s32, desired: s32) -> *u8 #foreign STB_IMAGE;
+stbi_image_free :: (data: *void) #foreign STB_IMAGE;
 
 // Seam strings are {count, data}, not NUL-terminated. Convert explicitly.
-load_image :: (path: string) -> Image, ok: bool {
+loadImage :: (path: string) -> Image, ok: bool {
     w, h, ch: s32;
-    pixels := stbi_load(temp_c_string(path), *w, *h, *ch, 4);
+    pixels := stbi_load(tempCString(path), *w, *h, *ch, 4);
     if !pixels  return .{}, false;
-    return .{ width = w, height = h, pixels = pixels }, true;
+    return .{ Width = w, Height = h, Pixels = pixels }, true;
 }
 
 // ===========================================================================
@@ -66,9 +66,9 @@ VkGeometryInstance :: struct #c_layout {
 
 ma_device_data_proc :: #type (device: *ma_device, out: *void, in: *void, frames: u32) #c_call;
 
-audio_callback :: (device: *ma_device, out: *void, in: *void, frames: u32) #c_call {
+audioCallback :: (device: *ma_device, out: *void, in: *void, frames: u32) #c_call {
     mixer := cast(*Mixer) device.user_data;
-    push_context mixer.ctx {                 // the context saved when the device was created
+    push_context mixer.Ctx {                 // the context saved when the device was created
         mix(mixer, cast(*f32) out, frames);
     }
 }
@@ -80,39 +80,39 @@ audio_callback :: (device: *ma_device, out: *void, in: *void, frames: u32) #c_ca
 //    each one can be filtered or renamed.
 // ===========================================================================
 
-miniaudio :: #library "vendor/miniaudio";
+MINIAUDIO :: #library "vendor/miniaudio";
 
-#insert #run c_bindings("vendor/miniaudio.h", .{
-    library    = "miniaudio",
-    include    = .["ma_*", "MA_*"],
-    strip_prefix = "",                       // keep names identical to C
-    rename     = (name: string) -> string { return name; },
-    verify_layouts = true,                   // emit #assert size_of/offset_of for each struct
+#insert #run cBindings("vendor/miniaudio.h", .{
+    Library    = "miniaudio",
+    Include    = .["ma_*", "MA_*"],
+    StripPrefix = "",                       // keep names identical to C
+    Rename     = (name: string) -> string { return name; },
+    VerifyLayouts = true,                   // emit #assert sizeOf/offsetOf for each struct
 });
 
 // ===========================================================================
 // 5. Exporting Seam to C: #export with a C ABI + a generated header.
 // ===========================================================================
 
-seam_add :: (a: s32, b: s32) -> s32 #export "seam_add" #c_call { return a + b; }
+seamAdd :: (a: s32, b: s32) -> s32 #export "seam_add" #c_call { return a + b; }
 
-#run write_c_header("out/seam_api.h", .[ seam_add ]);
+#run writeCHeader("out/seam_api.h", .[ seamAdd ]);
 
 // ===========================================================================
 // 6. NEW: C and interfaces.
 // ===========================================================================
 
 // 6a. An impl can satisfy interface procs directly with foreign symbols.
-//     No wrapper needed if the C signature matches. File: modules/Audio/fmod.sm
+//     No wrapper needed if the C signature matches. File: modules/Audio/FMOD.sm
 //
-//     #implements Audio, "fmod";
-//     fmod :: #library "vendor/fmod";
+//     #implements Audio, "FMOD";
+//     FMOD :: #library "vendor/fmod";
 //
-//     Sound :: struct { handle: *FMOD_SOUND; }
-//     init     :: () -> bool                 #foreign fmod "fmod_shim_init";
-//     shutdown :: ()                          #foreign fmod "fmod_shim_shutdown";
-//     play     :: (sound: *Sound, volume: f32) #foreign fmod "fmod_shim_play";
-//     // signatures checked against audio.smi like any other impl
+//     Sound :: struct { Handle: *FMOD_SOUND; }
+//     init     :: () -> bool                 #foreign FMOD "fmod_shim_init";
+//     shutdown :: ()                          #foreign FMOD "fmod_shim_shutdown";
+//     play     :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
+//     // signatures checked against Audio.smi like any other impl
 
 // 6b. Export an interface INSTANCE to C. Generates C-ABI entry points named
 //     prefix + proc name, opaque handle typedefs, and a header. C code
@@ -121,10 +121,10 @@ seam_add :: (a: s32, b: s32) -> s32 #export "seam_add" #c_call { return a + b; }
 //       #export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";
 //
 //     out/gfx.h:
-//       typedef struct gfx_Device gfx_Device;            // #opaque  -> incomplete type
-//       typedef struct gfx_Buffer { uint64_t size; uint8_t usage; uint8_t _impl[40]; } gfx_Buffer;
-//       gfx_Device *gfx_create_device(void *window, bool *ok);
-//       gfx_Buffer  gfx_create_buffer(gfx_Device *d, uint64_t size, uint8_t usage);
+//       typedef struct gfx_Device gfx_Device;          // #opaque  -> incomplete type
+//       typedef struct gfx_Buffer { uint64_t Size; uint8_t Usage; uint8_t _impl[40]; } gfx_Buffer;
+//       gfx_Device *gfx_createDevice(void *window, bool *ok);
+//       gfx_Buffer  gfx_createBuffer(gfx_Device *d, uint64_t size, uint8_t usage);
 //       ...
 //     Polymorphic and #compile_time procs are skipped (with a note).
 //     Default procs are exported like any other proc.
@@ -133,7 +133,7 @@ seam_add :: (a: s32, b: s32) -> s32 #export "seam_add" #c_call { return a + b; }
 //     loaded at runtime (plugins). The library must export the symbols
 //     6b would generate for that interface.
 //
-//       Gfx :: #import "Gfx"(impl = #dynamic .["vulkan", "d3d12", #plugin "gfx_*.dll"], P = Platform);
+//       Gfx :: #import "Gfx"(impl = #dynamic .["Vulkan", "D3D12", #plugin "gfx_*.dll"], P = Platform);
 //
 //     Plugin structs can't take part in the max-size layout (unknown at compile
 //     time), so plugins only work for interfaces whose partial types are

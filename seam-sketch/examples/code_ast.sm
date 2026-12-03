@@ -2,16 +2,16 @@
 //
 // Working with Code as a TREE, not strings. Both remain legal for #insert:
 //   #insert "x := 1;"       string: quick, parsed in place
-//   #insert some_code       Code:   built and changed as nodes
+//   #insert someCode       Code:   built and changed as nodes
 //
 // Building blocks:
 //   #code expr  /  #code { stmts }   quasi-quote: produces a Code value
 //   #unquote(x)                              unquote inside #code: splices a Code or
 //                                     a constant (number, string, Type, ident)
-//   compiler_get_nodes(code)          Code -> *Code_Node tree (read)
-//   code_rewrite(code, visitor)       returns a NEW Code with nodes replaced
-//   code_rewrite(code, data, visitor) the same; the visitor also gets data
-//   make_ident / make_call / ...      build single nodes by hand
+//   compilerGetNodes(code)          Code -> *CodeNode tree (read)
+//   codeRewrite(code, visitor)       returns a NEW Code with nodes replaced
+//   codeRewrite(code, data, visitor) the same; the visitor also gets data
+//   makeIdent / makeCall / ...      build single nodes by hand
 //
 // Hygiene follows Jai macros: identifiers in a quasi-quote resolve where the
 // #code is WRITTEN, unless backticked (`name) to resolve at the insertion site.
@@ -23,19 +23,19 @@
 // 1. Quasi-quote basics: generate accessors.
 // ---------------------------------------------------------------------------
 
-make_getter :: (T: Type, field: string) -> Code #compile_time {
-    name := tprint("get_%", field);
-    F    := type_of_member(T, field);
+makeGetter :: (T: Type, field: string) -> Code #compile_time {
+    name := tprint("get%", field);
+    F    := typeOfMember(T, field);
     return #code {
-        `#unquote(make_ident(name)) :: (self: *#unquote(T)) -> #unquote(F) {
-            return self.#unquote(make_ident(field));
+        `#unquote(makeIdent(name)) :: (self: *#unquote(T)) -> #unquote(F) {
+            return self.#unquote(makeIdent(field));
         }
     };
 }
 
-Player :: struct { hp: s32; name: string; }
-#insert #run make_getter(Player, "hp");       // get_hp :: (self: *Player) -> s32
-#insert #run make_getter(Player, "name");     // get_name :: (self: *Player) -> string
+Player :: struct { Hp: s32; Name: string; }
+#insert #run makeGetter(Player, "Hp");       // getHp :: (self: *Player) -> s32
+#insert #run makeGetter(Player, "Name");     // getName :: (self: *Player) -> string
 
 // ---------------------------------------------------------------------------
 // 2. `check` again, now returning Code instead of formatting strings.
@@ -43,22 +43,22 @@ Player :: struct { hp: s32; name: string; }
 
 check :: (condition: Code, loc := #caller_location) #expand {
     if !(#insert condition) {
-        print("%:%: check failed: %\n", loc.fully_pathed_filename, loc.line_number,
-              #run code_to_string(condition));
+        print("%:%: check failed: %\n", loc.FullyPathedFilename, loc.LineNumber,
+              #run codeToString(condition));
         #insert #run explain(condition);
-        debug_break();
+        debugBreak();
     }
 }
 
 explain :: (condition: Code) -> Code #compile_time {
-    root := compiler_get_nodes(condition);
-    if root.kind != .BINARY_OPERATOR  return #code {};
-    op := cast(*Code_Binary_Operator) root;
+    root := compilerGetNodes(condition);
+    if root.Kind != .BinaryOperator  return #code {};
+    op := cast(*CodeBinaryOperator) root;
 
-    l, r := compiler_get_code(op.left), compiler_get_code(op.right);
+    l, r := compilerGetCode(op.Left), compilerGetCode(op.Right);
     return #code {
-        print("    left:  % = %\n", #unquote(code_to_string(l)), #unquote(l));
-        print("    right: % = %\n", #unquote(code_to_string(r)), #unquote(r));
+        print("    left:  % = %\n", #unquote(codeToString(l)), #unquote(l));
+        print("    right: % = %\n", #unquote(codeToString(r)), #unquote(r));
     };
 }
 
@@ -68,28 +68,28 @@ explain :: (condition: Code) -> Code #compile_time {
 // ---------------------------------------------------------------------------
 
 unroll :: (body: Code) #expand {
-    #insert #run unroll_loop(body);
+    #insert #run unrollLoop(body);
 }
 
-unroll_loop :: (body: Code) -> Code #compile_time {
-    loop := compiler_get_nodes(body);
-    assert(loop.kind == .FOR, "unroll expects a for loop");
-    f := cast(*Code_For) loop;
-    lo, hi := constant_int(f.range_start), constant_int(f.range_end);   // compile error if not constant
-    if f.range_includes_end  hi += 1;                                   // ..= instead of ..<
+unrollLoop :: (body: Code) -> Code #compile_time {
+    loop := compilerGetNodes(body);
+    assert(loop.Kind == .For, "unroll expects a for loop");
+    f := cast(*CodeFor) loop;
+    lo, hi := constantInt(f.RangeStart), constantInt(f.RangeEnd);   // compile error if not constant
+    if f.RangeIncludesEnd  hi += 1;                                   // ..= instead of ..<
 
     // No closures: the visitor gets its state through the data parameter.
-    Unroll_Step :: struct { name: string; value: s64; }
+    UnrollStep :: struct { Name: string; Value: s64; }
 
     out: [..] Code;
     for i: lo..<hi {
-        step := Unroll_Step.{ f.iterator_name, i };
-        array_add(*out, code_rewrite(compiler_get_code(f.block), *step, (n: *Code_Node, step: *Unroll_Step) -> *Code_Node {
-            if is_ident(n, step.name)  return make_literal(step.value);
+        step := UnrollStep.{ f.IteratorName, i };
+        arrayAdd(*out, codeRewrite(compilerGetCode(f.Block), *step, (n: *CodeNode, step: *UnrollStep) -> *CodeNode {
+            if isIdent(n, step.Name)  return makeLiteral(step.Value);
             return n;                                     // unchanged
         }));
     }
-    return make_block(out);
+    return makeBlock(out);
 }
 
 dot4 :: (a: [4] f32, b: [4] f32) -> f32 {
@@ -101,38 +101,38 @@ dot4 :: (a: [4] f32, b: [4] f32) -> f32 {
 
 // ---------------------------------------------------------------------------
 // 4. TYPED rewrite: checked integer math in a block.
-//    `typed_body: Typed_Code` is typechecked in the caller's scope BEFORE the
-//    macro sees it, so nodes carry .type. Then + - * on integers are rewritten
+//    `typedBody: TypedCode` is typechecked in the caller's scope BEFORE the
+//    macro sees it, so nodes carry .Type. Then + - * on integers are rewritten
 //    into overflow-checked calls. Floats stay as they are.
 // ---------------------------------------------------------------------------
 
-checked_math :: (body: Typed_Code, loc := #caller_location) #expand {
-    #insert #run make_checked(body);
+checkedMath :: (body: TypedCode, loc := #caller_location) #expand {
+    #insert #run makeChecked(body);
 }
 
-make_checked :: (body: Typed_Code) -> Code #compile_time {
-    return code_rewrite(body, (n: *Code_Node) -> *Code_Node {
-        if n.kind != .BINARY_OPERATOR  return n;
-        op := cast(*Code_Binary_Operator) n;
-        if !is_integer(op.type)  return n;
+makeChecked :: (body: TypedCode) -> Code #compile_time {
+    return codeRewrite(body, (n: *CodeNode) -> *CodeNode {
+        if n.Kind != .BinaryOperator  return n;
+        op := cast(*CodeBinaryOperator) n;
+        if !isInteger(op.Type)  return n;
 
-        fn := ifx op.operator_type == {
-            case #char "+"; "add_checked";
-            case #char "-"; "sub_checked";
-            case #char "*"; "mul_checked";
+        fn := ifx op.OperatorType == {
+            case #char "+"; "addChecked";
+            case #char "-"; "subChecked";
+            case #char "*"; "mulChecked";
             case;           "";
         };
         if !fn  return n;
-        // add_checked(a, b, loc) traps with the source location on overflow
-        return compiler_get_nodes(#code #unquote(make_ident(fn))(#unquote(op.left), #unquote(op.right), `loc));
+        // addChecked(a, b, loc) traps with the source location on overflow
+        return compilerGetNodes(#code #unquote(makeIdent(fn))(#unquote(op.Left), #unquote(op.Right), `loc));
     });
 }
 
-total_cost :: (items: [] Item) -> u32 {
+totalCost :: (items: [] Item) -> u32 {
     sum: u32;
-    with_allocator(temp) {          // allocator block (trailing-block sugar)
-        checked_math {
-            for items  sum += it.price * it.count;    // both ops checked
+    withAllocator(TEMP) {          // allocator block (trailing-block sugar)
+        checkedMath {
+            for items  sum += it.Price * it.Count;    // both ops checked
         }
     }
     return sum;
@@ -143,18 +143,18 @@ total_cost :: (items: [] Item) -> u32 {
 //    build.sm example: every proc marked @hot gets profiling inserted at
 //    its top, without the author touching the body.
 //
-//   case .TYPECHECKED;
-//     for tc.procedure_bodies {
-//       if !has_note(it.expression.header, "hot")  continue;
-//       body := it.expression.block;
-//       new_body := #code {
-//           profile_scope(#unquote(it.expression.header.name));
-//           #unquote(compiler_get_code(body));
+//   case .Typechecked;
+//     for tc.ProcedureBodies {
+//       if !hasNote(it.Expression.Header, "hot")  continue;
+//       body := it.Expression.Block;
+//       newBody := #code {
+//           profileScope(#unquote(it.Expression.Header.Name));
+//           #unquote(compilerGetCode(body));
 //       };
-//       compiler_modify_procedure(it.expression, new_body);   // re-typechecks
+//       compilerModifyProcedure(it.Expression, newBody);   // re-typechecks
 //     }
 // ---------------------------------------------------------------------------
 
 simulate :: (world: *World, dt: f32) @hot {
-    // gets profile_scope("simulate"); injected by build.sm
+    // gets profileScope("simulate"); injected by build.sm
 }

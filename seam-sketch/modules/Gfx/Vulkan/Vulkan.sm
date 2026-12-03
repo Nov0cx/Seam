@@ -1,0 +1,181 @@
+// modules/Gfx/Vulkan/Vulkan.sm
+//
+// IMPLEMENTATION of Gfx using Vulkan. An impl can span several files.
+// Sealed: nothing here is reachable by users except what Gfx.smi declares.
+
+#implements Gfx, "Vulkan";
+#where OS == .Windows || OS == .Linux || OS == .Android;   // compile-time gate
+#where #exists(P.vulkanCreateSurface);                    // the Platform instance we were given must support it
+
+#import "Basic";
+#import "Vulkan";                 // private to this impl
+#load "vk_memory.sm";
+#load "vk_swapchain.sm";
+
+// Optional runtime gate, used by dynamic binding: `Gfx.available()` calls it,
+// and `Gfx.select("Vulkan")` fails if it returns false.
+// Under static binding it's still callable as `Gfx.probe()`.
+#probe () -> bool {
+    return vulkanLoaderPresent();
+}
+
+// Optional: runs on Gfx.unselect() (dynamic binding only), after the leak check.
+#on_unselect () {
+    unloadVulkanLoader();
+}
+
+// Interface parameters are in scope here: P, DEBUG_LABELS, MAX_VERTEX_STREAMS.
+
+// ---- required constants --------------------------------------------------
+
+IMPL_NAME             :: "Vulkan";
+MAX_FRAMES_IN_FLIGHT  :: 2;
+SUPPORTS_MESH_SHADERS :: true;
+
+// ---- opaque types --------------------------------------------------------
+
+Device :: struct {
+    Instance:       VkInstance;
+    Physical:       VkPhysicalDevice;
+    Logical:        VkDevice;
+    GraphicsQueue: VkQueue;
+    Swapchain:      Swapchain;
+    Allocator:      VkAllocator;           // GPU memory
+    HostAllocator: Allocator;             // CPU memory: the caller's context.allocator at creation
+    Frames:         [MAX_FRAMES_IN_FLIGHT] Frame;
+    FrameIndex:    u32;
+}
+
+Frame :: struct {
+    Cmd:             VkCommandBuffer;
+    Layout:          VkPipelineLayout;
+    Fence:           VkFence;
+    ImageAvailable: VkSemaphore;
+    RenderFinished: VkSemaphore;
+    ImageIndex:     u32;
+}
+
+// ---- partial types -------------------------------------------------------
+
+Buffer :: #fill {
+    Handle:     VkBuffer;
+    Allocation: VkAllocation;
+}
+
+Texture :: #fill {
+    Image:      VkImage;
+    View:       VkImageView;
+    Allocation: VkAllocation;
+}
+
+// ---- required procedures -------------------------------------------------
+
+createDevice :: (window: *P.Window) -> *Device, ok: bool {
+    // Remember where the Device came from: destroyDevice may run under a
+    // different context.allocator, and free() must go to the same allocator.
+    device := new(Device);
+    device.HostAllocator = context.Allocator;
+
+    ok := createInstance(*device.Instance) && pickPhysicalDevice(device) && createLogicalDevice(device);
+    if !ok { free(device, allocator = device.HostAllocator); return null, false; }
+
+    surface := P.vulkanCreateSurface(window, device.Instance);
+    device.Swapchain = createSwapchain(device, surface);
+    initAllocator(*device.Allocator, device);
+    for * device.Frames  initFrame(device, it);
+    return device, true;
+}
+
+destroyDevice :: (device: *Device) {
+    vkDeviceWaitIdle(device.Logical);
+    // ...
+    free(device, allocator = device.HostAllocator);
+}
+
+createBuffer :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer {
+    info := VkBufferCreateInfo.{ size = size, usage = toVkUsage(usage) };
+    b: Buffer;
+    b.Size, b.Usage = size, usage;
+    vkCreateBuffer(device.Logical, *info, null, *b.Handle);
+    b.Allocation = allocateForBuffer(*device.Allocator, b.Handle);
+    #if DEBUG_LABELS  setDebugName(device, b.Handle, b.Label);
+    return b;
+}
+
+destroyBuffer :: (device: *Device, buffer: *Buffer)                                 { /* ... */ }
+uploadBytes   :: (device: *Device, buffer: *Buffer, data: [] u8, offset: u64 = 0)    { /* staging copy ... */ }
+
+beginFrame :: (device: *Device) -> *Frame {
+    frame := *device.Frames[device.FrameIndex];
+    vkWaitForFences(device.Logical, 1, *frame.Fence, VK_TRUE, U64_MAX);
+    return frame;
+}
+
+endFrame :: (device: *Device, frame: *Frame) {
+    // submit, present ...
+    device.FrameIndex = (device.FrameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
+}
+
+clear              :: (frame: *Frame, color: Color)                     { /* ... */ }
+bindVertexBuffer :: (frame: *Frame, buffer: *Buffer, slot: u32 = 0)   { /* ... */ }
+draw               :: (frame: *Frame, vertexCount: u32, firstVertex: u32 = 0) {
+    vkCmdDraw(frame.Cmd, vertexCount, 1, firstVertex, 0);
+}
+
+// Required polymorphic proc: instantiated per T like any Jai polymorph.
+// The #modify from the interface is inherited automatically.
+setPushConstants :: (frame: *Frame, value: $T) {
+    vkCmdPushConstants(frame.Cmd, frame.Layout, .ALL, 0, sizeOf(T), *value);
+}
+
+drawMeshTasks :: (frame: *Frame, x: u32, y: u32, z: u32) {
+    vkCmdDrawMeshTasksEXT(frame.Cmd, x, y, z);
+}
+
+// createTypedBuffer / drawTyped: not overridden, so the #defaults are used.
+
+// ---- compile-time procs ------------------------------------------------------
+// Runs inside the compiler. It may call external tools; the result is baked
+// into the binary as constant data.
+
+Shader :: struct { Module: VkShaderModule; Stage: ShaderStage; }
+
+compileShader :: (source: string, stage: ShaderStage, entry := "main", loc := #caller_location) -> ShaderBlob #compile_time {
+    #import "Process";
+    #import "Compiler";
+    result, spirv := runCommand("slangc", "-target", "spirv", "-stage", stageName(stage),
+                                 "-entry", entry, "-", input = source, captureOutput = true);
+    if result.ExitCode != 0 {
+        compilerReport(tprint("shader compile failed:\n%", spirv), loc);   // error points at the CALLER
+    }
+    return .{ stage, cast([] u8) spirv };
+}
+
+createShader :: (device: *Device, blob: ShaderBlob) -> *Shader {
+    s := new(Shader);
+    s.Stage = blob.Stage;
+    info := VkShaderModuleCreateInfo.{ codeSize = xx blob.Bytes.Count, pCode = xx blob.Bytes.Data };
+    vkCreateShaderModule(device.Logical, *info, null, *s.Module);
+    return s;
+}
+
+destroyShader :: (device: *Device, shader: *Shader) {
+    vkDestroyShaderModule(device.Logical, shader.Module, null);
+    free(shader);
+}
+
+// ---- private helpers (invisible to users) ----------------------------------
+
+toVkUsage :: (u: BufferUsage) -> VkBufferUsageFlags {
+    r: VkBufferUsageFlags;
+    if u & .Vertex   r |= .VERTEX_BUFFER_BIT;
+    if u & .Index    r |= .INDEX_BUFFER_BIT;
+    if u & .Uniform  r |= .UNIFORM_BUFFER_BIT;
+    if u & .Storage  r |= .STORAGE_BUFFER_BIT;
+    return r;
+}
+
+createInstance       :: (out: *VkInstance) -> bool { /* ... */ return true; }
+pickPhysicalDevice  :: (d: *Device) -> bool       { /* ... */ return true; }
+createLogicalDevice :: (d: *Device) -> bool       { /* ... */ return true; }
+initFrame            :: (d: *Device, f: *Frame)    { /* ... */ }

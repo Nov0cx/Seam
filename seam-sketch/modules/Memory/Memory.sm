@@ -1,0 +1,357 @@
+// modules/Memory/Memory.sm
+//
+// The allocator protocol, the implicit context's memory fields, and the
+// built-in allocators: heap, arena, virtual arena, temp, tracking.
+// Part of the runtime: every program imports it implicitly.
+
+#import "Basic";
+
+// The page layer is an interface; the runtime binds it by OS.
+OsMem :: #import "OsMemory"(impl = #if OS == .Windows then "win32" else "posix");
+
+KiB :: 1024;
+MiB :: 1024 * KiB;
+GiB :: 1024 * MiB;
+
+// ===========================================================================
+// Protocol
+// ===========================================================================
+
+AllocatorMode :: enum u8 {
+    Allocate;    // new block of `size`, zeroed
+    Resize;      // grow/shrink oldMemory from oldSize to size (may move)
+    Free;        // give back oldMemory
+    FreeAll;    // give back everything this allocator handed out
+    Mark;        // return an opaque mark (cast to *void)
+    Rewind;      // free everything allocated after the mark in oldMemory
+    Caps;        // return AllocatorCaps (cast to *void)
+}
+
+AllocatorCaps :: enum_flags u8 {
+    Free;              // supports individual Free
+    FreeAll;
+    MarkRewind;
+    StableAddresses;  // Resize never moves blocks
+}
+
+AllocatorProc :: #type (mode: AllocatorMode, size: s64, oldSize: s64,
+                         oldMemory: *void, alignment: s64, data: *void) -> *void;
+
+Allocator :: struct {
+    Proc: AllocatorProc;
+    Data: *void;
+}
+
+// Convenience wrappers used everywhere. They default to context.allocator and
+// record the call site in context.AllocLocation (read by the tracking allocator).
+alloc :: (size: s64, alignment := 16, allocator := context.Allocator, loc := #caller_location) -> *void {
+    context.AllocLocation = loc;
+    return allocator.Proc(.Allocate, size, 0, null, alignment, allocator.Data);
+}
+
+free :: (memory: *void, size: s64 = 0, allocator := context.Allocator, loc := #caller_location) {
+    context.AllocLocation = loc;
+    if memory  allocator.Proc(.Free, 0, size, memory, 0, allocator.Data);
+}
+
+new :: ($T: Type, allocator := context.Allocator, loc := #caller_location) -> *T {
+    p := cast(*T) alloc(sizeOf(T), alignOf(T), allocator, loc);
+    p.* = initializerOf(T);
+    return p;
+}
+
+newArray :: (count: s64, $T: Type, allocator := context.Allocator, loc := #caller_location) -> [] T {
+    return .{ count, cast(*T) alloc(count * sizeOf(T), alignOf(T), allocator, loc) };
+}
+
+#add_context AllocLocation: SourceCodeLocation;
+
+caps :: (a: Allocator) -> AllocatorCaps {
+    return cast(AllocatorCaps) cast(u64) a.Proc(.Caps, 0, 0, null, 0, a.Data);
+}
+
+// pushAllocator: swap context.allocator until the end of the CALLER's scope.
+pushAllocator :: (a: Allocator) #expand {
+    __old := context.Allocator;
+    context.Allocator = a;
+    `defer context.Allocator = __old;
+}
+
+// withAllocator(a) { ... }: the same, for one block (trailing-block macro).
+withAllocator :: (a: Allocator, body: Code) #expand {
+    __old := context.Allocator;
+    context.Allocator = a;
+    defer context.Allocator = __old;
+    #insert body;
+}
+
+// ===========================================================================
+// Heap
+// ===========================================================================
+
+HEAP :: Allocator.{ heapProc, null };
+
+heapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment: s64, data: *void) -> *void {
+    if mode == {
+        case .Allocate;  return cAlignedAllocZeroed(size, alignment);
+        case .Resize;    return cAlignedRealloc(old, oldSize, size, alignment);
+        case .Free;      cAlignedFree(old); return null;
+        case .Caps;      return cast(*void) cast(u64) AllocatorCaps.Free;
+        case;            return null;     // FreeAll / Mark / Rewind unsupported
+    }
+}
+
+// ===========================================================================
+// Arena: bump allocation in chunks taken from a backing allocator
+// ===========================================================================
+
+Arena :: struct {
+    First, Current: *ArenaChunk;
+    ChunkSize:     s64;
+    Backing:        Allocator;
+}
+
+ArenaChunk :: struct {
+    Next:  *ArenaChunk;
+    Size:  s64;           // usable bytes after the header
+    Used:  s64;
+}
+
+ArenaMark :: struct { Chunk: *ArenaChunk; Used: s64; }
+
+arenaInit :: (a: *Arena, chunkSize := 1 * MiB, backing := context.Allocator) {
+    a.* = .{ ChunkSize = chunkSize, Backing = backing };
+}
+
+arenaAllocator :: (a: *Arena) -> Allocator { return .{ arenaProc, a }; }
+
+arenaMark :: (a: *Arena) -> ArenaMark {
+    return .{ a.Current, ifx a.Current then a.Current.Used else 0 };
+}
+
+arenaRewind :: (a: *Arena, m: ArenaMark) {
+    // chunks after the marked one are kept for reuse, just emptied
+    c := ifx m.Chunk then m.Chunk else a.First;
+    if !c  return;
+    c.Used = m.Used;
+    next := c.Next;
+    for next != null { next.Used = 0; next = next.Next; }
+    a.Current = c;
+}
+
+arenaReset :: (a: *Arena) { arenaRewind(a, .{ a.First, 0 }); }
+
+arenaFree :: (a: *Arena) {
+    c := a.First;
+    for c != null { next := c.Next; free(c, sizeOf(ArenaChunk) + c.Size, a.Backing); c = next; }
+    a.First, a.Current = null, null;
+}
+
+arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment: s64, data: *void) -> *void {
+    a := cast(*Arena) data;
+    if mode == {
+        case .Allocate;
+            return arenaPush(a, size, alignment);
+        case .Resize;
+            p := arenaPush(a, size, alignment);                // arenas never shrink in place
+            if old  memcpy(p, old, min(oldSize, size));
+            return p;
+        case .Free;      return null;                          // no-op
+        case .FreeAll;  arenaReset(a); return null;
+        case .Mark;
+            // the mark lives in the arena itself, right where it rewinds to
+            state := arenaMark(a);
+            m := cast(*ArenaMark) arenaPush(a, sizeOf(ArenaMark), alignOf(ArenaMark));
+            m.* = state;
+            return m;
+        case .Rewind;    arenaRewind(a, (cast(*ArenaMark) old).*); return null;
+        case .Caps;      return cast(*void) cast(u64) (AllocatorCaps.FreeAll | .MarkRewind);
+    }
+    return null;
+}
+
+arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
+    c := a.Current;
+    for c != null {
+        start := alignForward(c.Used, alignment);
+        if start + size <= c.Size {
+            c.Used = start + size;
+            p := arenaChunkData(c) + start;
+            memset(p, 0, size);                     // reused chunks hold old data
+            return p;
+        }
+        if !c.Next  break;
+        c = c.Next;
+        a.Current = c;
+    }
+    // new chunk, at least big enough for this request
+    want := max(a.ChunkSize, size + alignment);
+    nc := cast(*ArenaChunk) alloc(sizeOf(ArenaChunk) + want, 16, a.Backing);
+    nc.Size = want;
+    if c  c.Next = nc; else a.First = nc;
+    a.Current = nc;
+    return arenaPush(a, size, alignment);
+}
+
+// ===========================================================================
+// Virtual arena: one reserved range, committed page by page. Never moves.
+// ===========================================================================
+
+VirtualArena :: struct {
+    Base:        *u8;
+    Reserved:    u64;
+    Committed:   u64;
+    Used:        u64;
+    CommitStep: u64;
+}
+
+virtualArenaInit :: (va: *VirtualArena, reserve := 64 * GiB, commitStep := 64 * KiB) -> bool {
+    size := alignForward(reserve, OsMem.RESERVE_GRANULE);
+    base := OsMem.reserve(size);
+    if !base  return false;
+    va.* = .{ Base = base, Reserved = size, CommitStep = alignForward(commitStep, OsMem.PAGE_SIZE) };
+    return true;
+}
+
+virtualArenaRelease :: (va: *VirtualArena) {
+    if va.Base  OsMem.release(va.Base, va.Reserved);
+    va.* = .{};
+}
+
+virtualArenaAllocator :: (va: *VirtualArena) -> Allocator { return .{ virtualArenaProc, va }; }
+
+virtualArenaPush :: (va: *VirtualArena, size: s64, alignment: s64) -> *void {
+    start := alignForward(va.Used, cast(u64) alignment);
+    end   := start + cast(u64) size;
+    if end > va.Reserved  return null;                     // out of reserved space
+
+    if end > va.Committed {
+        newCommitted := min(alignForward(end, va.CommitStep), va.Reserved);
+        if !OsMem.commit(va.Base + va.Committed, newCommitted - va.Committed)  return null;
+        va.Committed = newCommitted;                       // fresh OS pages are zeroed
+    }
+    va.Used = end;
+    return va.Base + start;
+}
+
+virtualArenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment: s64, data: *void) -> *void {
+    va := cast(*VirtualArena) data;
+    if mode == {
+        case .Allocate;
+            return virtualArenaPush(va, size, alignment);
+        case .Resize;
+            // last block grows in place: addresses stay stable
+            if old && cast(*u8) old + oldSize == va.Base + va.Used {
+                if virtualArenaPush(va, size - oldSize, 1)  return old;
+                return null;
+            }
+            p := virtualArenaPush(va, size, alignment);
+            if p && old  memcpy(p, old, min(oldSize, size));
+            return p;
+        case .Free;      return null;
+        case .FreeAll;  virtualArenaRewind(va, 0); return null;
+        case .Mark;      return cast(*void) va.Used;
+        case .Rewind;    virtualArenaRewind(va, cast(u64) old); return null;
+        case .Caps;      return cast(*void) cast(u64) (AllocatorCaps.FreeAll | .MarkRewind | .StableAddresses);
+    }
+    return null;
+}
+
+// Rewinding zeroes what was used and gives most of the memory back to the OS,
+// keeping one commitStep committed so the next push doesn't fault immediately.
+virtualArenaRewind :: (va: *VirtualArena, to: u64) {
+    memset(va.Base + to, 0, va.Used - to);
+    va.Used = to;
+    keep := min(alignForward(to, va.CommitStep) + va.CommitStep, va.Reserved);
+    if keep < va.Committed {
+        OsMem.decommit(va.Base + keep, va.Committed - keep);
+        va.Committed = keep;
+    }
+}
+
+// ===========================================================================
+// Temp storage: a per-thread virtual arena reachable through the context
+// ===========================================================================
+
+TemporaryStorage :: struct {
+    Arena:     VirtualArena;
+    HighWater: u64;              // most ever used, for tuning and stats
+}
+
+TEMP :: Allocator.{ tempProc, null };
+
+tempProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment: s64, data: *void) -> *void {
+    ts := context.TemporaryStorage;
+    r := virtualArenaProc(mode, size, oldSize, old, alignment, *ts.Arena);
+    ts.HighWater = max(ts.HighWater, ts.Arena.Used);
+    return r;
+}
+
+resetTemporaryStorage :: () {
+    virtualArenaRewind(*context.TemporaryStorage.Arena, 0);
+}
+
+// withTempMark { ... }: allocate from temp freely, rewind at the end of the block.
+withTempMark :: (body: Code) #expand {
+    __mark := context.TemporaryStorage.Arena.Used;
+    defer virtualArenaRewind(*context.TemporaryStorage.Arena, __mark);
+    #insert body;
+}
+
+// Called by the runtime when a thread starts (including the main thread).
+initThreadTemporaryStorage :: (ts: *TemporaryStorage) {
+    virtualArenaInit(*ts.Arena, reserve = 16 * GiB, commitStep = 256 * KiB);
+    context.TemporaryStorage = ts;
+}
+
+tprint :: (format: string, args: ..Any) -> string {
+    return sprint(format, ..args, allocator = TEMP);
+}
+
+// ===========================================================================
+// Tracking allocator: wraps another, records every live block with its site
+// ===========================================================================
+
+TrackingAllocator :: struct {
+    Inner:     Allocator;
+    Live:      Table(*void, TrackedBlock);     // its own storage comes from `HEAP`, never from `Inner`
+    Total:     s64;
+    Peak:      s64;
+}
+
+TrackedBlock :: struct { Size: s64; Loc: SourceCodeLocation; }
+
+trackingInit :: (t: *TrackingAllocator, inner := context.Allocator) {
+    t.* = .{ Inner = inner };
+    t.Live.Allocator = HEAP;                    // bookkeeping never goes through `Inner`
+}
+
+trackingAllocator :: (t: *TrackingAllocator) -> Allocator { return .{ trackingProc, t }; }
+
+// The location comes from context.AllocLocation, set by alloc/free/new/newArray.
+trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment: s64, data: *void) -> *void {
+    t := cast(*TrackingAllocator) data;
+    r := t.Inner.Proc(mode, size, oldSize, old, alignment, t.Inner.Data);
+    if mode == {
+        case .Allocate;
+            if r { tableSet(*t.Live, r, .{ size, context.AllocLocation }); t.Total += size; }
+        case .Resize;
+            if old  { b, ok := tableFind(*t.Live, old); if ok { t.Total -= b.Size; tableRemove(*t.Live, old); } }
+            if r    { tableSet(*t.Live, r, .{ size, context.AllocLocation }); t.Total += size; }
+        case .Free;
+            b, ok := tableFind(*t.Live, old);
+            if !ok  panic("free of a pointer this allocator never returned (or freed twice)", context.AllocLocation);
+            t.Total -= b.Size;
+            tableRemove(*t.Live, old);
+        case .FreeAll;
+            tableReset(*t.Live);
+            t.Total = 0;
+    }
+    t.Peak = max(t.Peak, t.Total);
+    return r;
+}
+
+trackingReport :: (t: *TrackingAllocator) -> leaks: s64 {
+    for t.Live  print("leak: % bytes from %:%\n", it.Size, it.Loc.FullyPathedFilename, it.Loc.LineNumber);
+    return t.Live.Count;
+}
