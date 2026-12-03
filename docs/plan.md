@@ -231,7 +231,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `Context` struct and hidden context pointer on every Seam procedure
   - [x] `push_context`, `#add_context`
   - [x] `#c_call` procedures have no context
-- [ ] Threads and atomics (design document, "Threads and atomics")
+- [x] Threads and atomics (design document, "Threads and atomics")
   - [x] Built-in constant `OS` and type `OperatingSystem`
   - [x] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
   - [x] A new thread starts from a copy of the parent's context with its own `ThreadIndex` (its temp storage comes with the Allocators step)
@@ -239,7 +239,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Atomics as `#intrinsic` procedures of the `Thread` module, with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [x] Mutex, condition variable, semaphore, once
   - [x] Interpreter: threads in `#run` are an error until there is a reason to support them
-  - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
+  - [x] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang; Linux only, `-sanitize thread`, suite markers `tsan` and `tsan-race`)
   - [x] Procedures that allocate follow the allocator parameter rule (see "Standard modules"): the `Thread` module allocates nothing
 - [ ] Allocators
   - [ ] `Allocator`, `AllocatorMode`, `AllocatorProc` as in the design document; `Caps`

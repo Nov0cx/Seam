@@ -33,7 +33,7 @@ commands:
                         flags: as build
     build <file>        compile a program through LLVM to an executable or a library
                         flags: -o <path>, -build-mode exe|dll|lib, -release (-O2), -clang <path>, -keep-ll,
-                        -module-path <dir>, -library-path <dir>
+                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux)
                         dll: shared library (.dll, .so, .dylib); lib: static library (.lib, .a)
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
                         flags: -clang <path>, -module-path <dir>, -update-golden
@@ -528,6 +528,17 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
             b.opts.release = false
         case "-keep-ll":
             b.opts.keep_ll = true
+        case "-sanitize":
+            if i + 1 >= len(args) || args[i + 1] != "thread" {
+                fmt.eprintln("error: -sanitize requires 'thread'")
+                return {}, false
+            }
+            i += 1
+            when ODIN_OS == .Windows {
+                fmt.eprintln("error: the thread sanitizer needs Linux; clang does not support it on Windows")
+                return {}, false
+            }
+            b.opts.sanitize = .Thread
         case "-timings":
             b.show_timings = true
         case:

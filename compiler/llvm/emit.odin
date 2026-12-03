@@ -26,6 +26,7 @@ Emit_Options :: struct {
     release:          bool, // sets isOptimized in DICompileUnit
     debug_format:     Debug_Format,
     c_target:         C_Target, // calling convention of #c_call procedures
+    sanitize_thread:  bool,     // procedures get the sanitize_thread attribute
 }
 
 DEFAULT_EMIT_OPTIONS :: Emit_Options{
@@ -734,6 +735,9 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
         fmt.sbprintf(&e.b, "ptr %%r%d", ir.context_param(p))
     }
     strings.write_string(&e.b, ") uwtable")
+    if e.opts.sanitize_thread {
+        strings.write_string(&e.b, " sanitize_thread")
+    }
     if p.cold {
         strings.write_string(&e.b, " cold")
     }

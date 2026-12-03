@@ -30,14 +30,20 @@ Build_Mode :: enum u8 {
     Static_Library, // .lib on Windows, .a elsewhere
 }
 
+Sanitizer :: enum u8 {
+    None,
+    Thread, // -fsanitize=thread; clang supports it on Linux, not on Windows
+}
+
 Build_Options :: struct {
     output_path: string,
     mode:        Build_Mode,
-    clang_path:  string,         // empty searches PATH
-    runtime_c:   string,         // empty searches next to the compiler and in the working directory
-    cache_dir:   string,         // empty uses a directory inside the OS temp directory
-    release:     bool,           // false: -O0 with debug info, true: -O2
-    keep_ll:     bool,           // keep the generated .ll file next to output_path
+    clang_path:  string, // empty searches PATH
+    runtime_c:   string, // empty searches next to the compiler and in the working directory
+    cache_dir:   string, // empty uses a directory inside the OS temp directory
+    release:     bool,   // false: -O0 with debug info, true: -O2
+    keep_ll:     bool,   // keep the generated .ll file next to output_path
+    sanitize:    Sanitizer,
     timings:     ^Build_Timings, // optional per-subphase timing collector
 }
 
@@ -136,6 +142,7 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         shared_library   = opts.mode == .Shared_Library,
         emit_debug       = !opts.release,
         release          = opts.release,
+        sanitize_thread  = opts.sanitize == .Thread,
     }, context.temp_allocator)
     if opts.timings != nil {
         opts.timings.emit += time.tick_since(t0)
@@ -156,7 +163,7 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     }
 
     pic                    := opts.mode == .Shared_Library && ODIN_OS != .Windows
-    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, pic, context.temp_allocator)
+    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, pic, opts.sanitize, context.temp_allocator)
     if opts.timings != nil {
         opts.timings.runtime += time.tick_since(t0)
     }
@@ -198,6 +205,9 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
         append(&cmd, "-g")
     }
     append(&cmd, "-Wno-override-module")
+    if opts.sanitize == .Thread {
+        append(&cmd, "-fsanitize=thread")
+    }
     append(&cmd, ll_path)
 
     obj_path: string
@@ -338,7 +348,7 @@ locate_runtime_c :: proc(explicit_path: string, allocator := context.allocator) 
 }
 
 @(private = "file")
-ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, release, pic: bool, allocator := context.allocator) -> (obj_path: string, err_msg: string) {
+ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, release, pic: bool, sanitize: Sanitizer, allocator := context.allocator) -> (obj_path: string, err_msg: string) {
     cache_dir := cache_dir_opt
     if cache_dir == "" {
         tmp, err := os.temp_directory(context.temp_allocator)
@@ -359,7 +369,8 @@ ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, relea
     ext       := ODIN_OS == .Windows ? "obj" : "o"
     opt_tag   := release ? "O2" : "O0"
     pic_tag   := pic ? "_pic" : ""
-    obj_name  := fmt.tprintf("seam_runtime_llvm%d_%s%s.%s", PINNED_LLVM_MAJOR, opt_tag, pic_tag, ext)
+    san_tag   := sanitize == .Thread ? "_tsan" : ""
+    obj_name  := fmt.tprintf("seam_runtime_llvm%d_%s%s%s.%s", PINNED_LLVM_MAJOR, opt_tag, pic_tag, san_tag, ext)
     obj, jerr := os.join_path({cache_dir, obj_name}, context.temp_allocator)
     if jerr != nil {
         return "", strings.clone("out of memory", allocator)
@@ -387,6 +398,9 @@ ensure_runtime_object :: proc(clang_exe, runtime_c, cache_dir_opt: string, relea
     if pic {
         // Only the #export procedures leave a shared library.
         append(&cmd, "-fPIC", "-fvisibility=hidden")
+    }
+    if sanitize == .Thread {
+        append(&cmd, "-fsanitize=thread")
     }
     append(&cmd, runtime_c, "-o", tmp_obj)
     state, _, stderr, exec_err := os.process_exec({command = cmd[:]}, context.temp_allocator)

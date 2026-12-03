@@ -363,6 +363,47 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         }
     }
 
+    // 3. Thread sanitizer build (Linux only; clang has no thread sanitizer on Windows).
+    // '// suite: tsan': no report and the expected output. '// suite: tsan-race': a data race report.
+    when ODIN_OS == .Linux {
+        tsan      := has_suite_marker(file.text, "tsan")
+        tsan_race := has_suite_marker(file.text, "tsan-race")
+        if tsan || tsan_race {
+            exe_path, _ := os.join_path({tmp_dir, fmt.tprintf("run_%d_tsan", idx)}, alloc)
+            build_diags: diag.Diagnostics
+            diag.init(&build_diags, alloc)
+            err_msg, ok := llvm.build_module(m, &build_diags, llvm.Build_Options{
+                output_path = exe_path,
+                clang_path  = clang_exe,
+                runtime_c   = runtime_c,
+                sanitize    = .Thread,
+            }, alloc)
+            if !ok {
+                msg := build_diags.error_count > 0 ? strings.trim_space(diag.to_string(&build_diags, alloc)) : err_msg
+                add_failure(s, path, "tsan", msg, out_alloc)
+                return false
+            }
+            state, stdout, stderr, exec_err := os.process_exec({command = {exe_path}}, alloc)
+            if exec_err != nil {
+                add_failure(s, path, "tsan", fmt.tprintf("failed to run executable: %v", exec_err), out_alloc)
+                return false
+            }
+            reported := strings.contains(string(stderr), "WARNING: ThreadSanitizer")
+            if tsan_race {
+                if !strings.contains(string(stderr), "WARNING: ThreadSanitizer: data race") {
+                    add_failure(s, path, "tsan", fmt.tprintf("expected a data race report, got exit %d: %s", state.exit_code, strings.trim_space(string(stderr))), out_alloc)
+                    return false
+                }
+            } else if reported || state.exit_code != 0 {
+                add_failure(s, path, "tsan", fmt.tprintf("exited with %d: %s", state.exit_code, strings.trim_space(string(stderr))), out_alloc)
+                return false
+            } else if string(stdout) != expected {
+                add_failure(s, path, "tsan", fmt.tprintf("output mismatch\nexpected:\n%s\ngot:\n%s", expected, string(stdout)), out_alloc)
+                return false
+            }
+        }
+    }
+
     return true
 }
 
