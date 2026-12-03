@@ -29,11 +29,7 @@ Options :: struct {
     std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
     source_allocator: mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
-    // Optional callback invoked when all ready tasks are paused waiting on unresolved names.
-    // Return true after injecting new declarations (via inject_source) to resume checking.
-    on_stall:         proc(session: ^Session, user_data: rawptr) -> bool,
-    user_data:        rawptr,
-    timings:          ^Timings, // optional per-phase timing collector
+    timings:          ^Timings,      // optional per-phase timing collector
     // Runs the code of a #run and sets run.value or run.data. The driver sets it (package comptime).
     // Without it a #run is an error. Errors go to diags.
     run_eval:         proc(s: ^Session, run: ^Run_Info, diags: ^diag.Diagnostics, user_data: rawptr) -> Run_Outcome,
@@ -409,6 +405,14 @@ Checker :: struct {
     wait:                Wait_Info,
     final_pass:          bool,
     stall_exhausted:     bool,
+    // Session state (begin, step, finish).
+    allocator:           mem.Allocator,
+    session:             ^Session,
+    intercept:           bool,             // step returns Typechecked and Idle events
+    idle_tasks:          int,              // len(tasks) at the last Idle event; -1 when there is none to answer
+    typechecked:         [dynamic]^Entity, // top-level entities checked since the last step
+    check_start:         time.Tick,
+    timings_before:      Timings,
     active_task:         ^Task,
     active_entity:       ^Entity,
     active_types:        [dynamic]^types.Type,
@@ -443,16 +447,14 @@ Pending_Add_Context :: struct {
 // Checks a program starting from its entry file, following #load and #import directives.
 // All checker results live in allocator.
 check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator, opts := Options{}) -> ^Checked_File {
-    check_start: time.Tick
-    load_before, lex_before, parse_before, run_before: time.Duration
-    if opts.timings != nil {
-        check_start = time.tick_now()
-        load_before = opts.timings.load
-        lex_before = opts.timings.lex
-        parse_before = opts.timings.parse
-        run_before = opts.timings.run
-    }
+    s := begin(file, root, diags, allocator, opts)
+    for step(s) != .Done {}
+    return finish(s)
+}
 
+// Starts a check at the entry file. Call step until it gives Done, then finish.
+// All checker results live in allocator.
+begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator, opts := Options{}) -> ^Session {
     context.allocator = allocator
     out := new(Checked_File)
     out.expr_types = make(map[^ast.Node]^types.Type)
@@ -484,7 +486,8 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     src_alloc   := opts.source_allocator.procedure != nil ? opts.source_allocator : allocator
     parse_alloc := opts.parse_allocator.procedure != nil ? opts.parse_allocator : allocator
 
-    c := Checker{
+    c := new(Checker)
+    c^ = Checker{
         ctx                 = {file = file},
         diags               = diags,
         out_diags           = diags,
@@ -514,13 +517,22 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         spec_converts       = make([dynamic]^ast.Node),
         add_contexts        = make([dynamic]Pending_Add_Context),
         c_symbols           = make(map[string]^Proc_Info),
+        allocator           = allocator,
+        idle_tasks          = -1,
+        typechecked         = make([dynamic]^Entity),
+    }
+    c.session = new(Session)
+    c.session.checker = c
+    if opts.timings != nil {
+        c.check_start = time.tick_now()
+        c.timings_before = opts.timings^
     }
     c.universe = make_universe(&out.table, out.context_type)
 
     root_canon := canonical_path(file.path)
     c.source_files[root_canon] = file
 
-    root_schema := extract_module_schema(&c, file, root)
+    root_schema := extract_module_schema(c, file, root)
     c.module_schemas[root_canon] = root_schema
     root_vals := make([]Value, len(root_schema.params))
     for p, i in root_schema.params {
@@ -531,27 +543,32 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
         }
     }
 
-    root_mod := new_module(&c, "", root_canon, is_root = true)
+    root_mod := new_module(c, "", root_canon, is_root = true)
     c.root_mod = root_mod
     c.module_cache[instance_key(root_canon, root_schema.params, root_vals)] = root_mod
 
-    load_module(&c, root_mod, file, root, root_schema, root_vals)
-    run_scheduler(&c)
+    load_module(c, root_mod, file, root, root_schema, root_vals)
+    return c.session
+}
 
+// Ends a check after step gave Done and gives its results.
+finish :: proc(s: ^Session) -> ^Checked_File {
+    c := s.checker
+    context.allocator = c.allocator
     for e in c.all_top_decls {
         if e.kind == .Var {
-            append(&out.globals, e)
+            append(&c.out.globals, e)
         }
     }
-
-    if opts.timings != nil {
-        total_check := time.tick_since(check_start)
-        nested      := (opts.timings.load - load_before) + (opts.timings.lex - lex_before) + (opts.timings.parse - parse_before) + (opts.timings.run - run_before)
+    if t := c.opts.timings; t != nil {
+        b           := c.timings_before
+        total_check := time.tick_since(c.check_start)
+        nested      := (t.load - b.load) + (t.lex - b.lex) + (t.parse - b.parse) + (t.run - b.run) + (t.check - b.check)
         if total_check > nested {
-            opts.timings.check += total_check - nested
+            t.check += total_check - nested
         }
     }
-    return out
+    return c.out
 }
 
 @(private)
@@ -781,6 +798,7 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
         error(c, span, "'main' cannot be #c_call")
     }
     e.state = .Resolved
+    record_typechecked(c, e)
     wake_entity_waiters(c, e)
 }
 

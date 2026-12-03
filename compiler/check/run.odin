@@ -163,8 +163,7 @@ execute_run :: proc(c: ^Checker, run: ^Run_Info) -> bool {
     if c.timings != nil {
         t0 = time.tick_now()
     }
-    session := Session{checker = c}
-    outcome := c.opts.run_eval(&session, run, c.out_diags, c.opts.run_user_data)
+    outcome := c.opts.run_eval(c.session, run, c.out_diags, c.opts.run_user_data)
     if c.timings != nil {
         c.timings.run += time.tick_since(t0)
     }

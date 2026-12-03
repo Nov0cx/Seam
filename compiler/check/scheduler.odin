@@ -4,15 +4,23 @@
 // once the dependency becomes ready.
 package check
 
+import "core:os"
+
 import "seam:compiler/ast"
 import "seam:compiler/diag"
 import "seam:compiler/source"
 import "seam:compiler/types"
 
-// Handle passed to Options.on_stall so a build loop or code generator can
-// inject new top-level declarations while tasks wait on unresolved names.
+// One check from begin to finish. step runs it; add_file and add_string add source to the root module.
 Session :: struct {
     checker: ^Checker,
+}
+
+// What step stopped for.
+Step_Event :: enum u8 {
+    Done,        // the check is complete; call finish
+    Typechecked, // intercept only: session_typechecked gives the top-level declarations checked by this step
+    Idle,        // intercept only: no task can continue; code added before the next step can declare missing names
 }
 
 @(private)
@@ -79,36 +87,48 @@ session_file :: proc(s: ^Session, path: string) -> ^source.Source_File {
     return s.checker.source_files[canonical_path(path, context.temp_allocator)] or_else nil
 }
 
-// Parses and injects top-level Seam source into the root module's entry file scope,
-// waking any tasks paused on unresolved names.
-inject_source :: proc(s: ^Session, name, text: string) -> bool {
+// With intercept, step stops for Typechecked and Idle events. Without it, names that are missing
+// when no task can continue are errors.
+set_intercept :: proc(s: ^Session, on: bool) {
+    s.checker.intercept = on
+}
+
+// The top-level declarations that the last step checked. Valid until the next step.
+session_typechecked :: proc(s: ^Session) -> []^Entity {
+    return s.checker.typechecked[:]
+}
+
+// Adds Seam source text as a file of the root module, with its own file scope.
+add_string :: proc(s: ^Session, name, text: string) {
     c := s.checker
-    if c == nil || c.root_mod == nil || c.root_file_scope == nil {
-        return false
+    context.allocator = c.allocator
+    file := source.make_file(name, text, c.source_allocator)
+    c.source_files[canonical_path(name)] = file
+    add_source_file(c, file)
+}
+
+// Loads a file and adds it to the root module, with its own file scope. A file that the
+// root module has already is not added again.
+add_file :: proc(s: ^Session, path: string) -> (err: os.Error) {
+    c := s.checker
+    context.allocator = c.allocator
+    file, canon := load_source_cached(c, path) or_return
+    if c.root_mod.loaded_files[canon] {
+        return nil
     }
+    add_source_file(c, file)
+    return nil
+}
+
+@(private)
+add_source_file :: proc(c: ^Checker, file: ^source.Source_File) {
     saved := c.ctx
     defer c.ctx = saved
-
-    file := source.make_file(name, text, c.source_allocator)
-    root := parse_file_timed(c, file)
-    if root == nil {
-        return false
-    }
-
-    c.file = file
-    c.file_scope = c.root_file_scope
-    c.scope = c.root_file_scope
-    c.module = c.root_mod
-    c.proc_info = nil
-    c.loop_depth = 0
-    c.defer_depth = 0
-
-    queue         := make([dynamic]Pending_File, context.temp_allocator)
-    in_file_scope := false
-    process_file_stmts(c, root.stmts, c.root_mod, c.root_file_scope, is_entry = false, in_static_if = false, in_file_scope = &in_file_scope, queue = &queue)
+    c.root_mod.loaded_files[canonical_path(file.path)] = true
+    queue := make([dynamic]Pending_File, context.temp_allocator)
+    append(&queue, Pending_File{file = file})
     drain_loaded_files(c, c.root_mod, &queue)
     wake_name_waiters(c)
-    return true
 }
 
 @(private)
@@ -184,7 +204,7 @@ can_wait_for_name :: proc(c: ^Checker) -> bool {
     if c.final_pass {
         return false
     }
-    return c.open_producers > 0 || (c.opts.on_stall != nil && !c.stall_exhausted)
+    return c.open_producers > 0 || c.intercept && !c.stall_exhausted
 }
 
 @(private)
@@ -192,7 +212,7 @@ can_wait_for_module_member :: proc(c: ^Checker, mod: ^Module) -> bool {
     if c.final_pass {
         return false
     }
-    return mod.open_producers > 0 || (c.opts.on_stall != nil && !c.stall_exhausted)
+    return mod.open_producers > 0 || c.intercept && !c.stall_exhausted
 }
 
 @(private)
@@ -314,9 +334,26 @@ finish_producer :: proc(c: ^Checker, mod: ^Module) {
     wake_name_waiters(c)
 }
 
-@(private)
-run_scheduler :: proc(c: ^Checker) {
+// Runs tasks until the check is complete or, with intercept, until an event.
+step :: proc(s: ^Session) -> Step_Event {
+    c := s.checker
+    context.allocator = c.allocator
+    clear(&c.typechecked)
+
+    // After an Idle event: when no code came, the missing names are errors.
+    if c.idle_tasks >= 0 {
+        if len(c.tasks) == c.idle_tasks {
+            c.stall_exhausted = true
+            wake_name_waiters(c)
+        }
+        c.idle_tasks = -1
+    }
+
     for {
+        if c.intercept && len(c.typechecked) > 0 {
+            return .Typechecked
+        }
+
         // 1. Run all ready declaration, #if and bare #import tasks first.
         if len(c.ready_decls) > 0 {
             t := c.ready_decls[0]
@@ -334,15 +371,11 @@ run_scheduler :: proc(c: ^Checker) {
             continue
         }
 
-        // 3. If declaration/producer tasks are stalled before procedures start,
-        // give any stall hook a chance to inject declarations, or break the stall.
-        if has_waiting_decl_task(c) {
-            if try_stall_hook(c) {
-                continue
-            }
-            if break_decl_stall(c) {
-                continue
-            }
+        // 3. Declaration tasks that wait before procedures start: break the stall, unless
+        // the metaprogram can still add the names they wait for.
+        can_add := c.intercept && !c.stall_exhausted
+        if !can_add && has_waiting_decl_task(c) && break_decl_stall(c) {
+            continue
         }
 
         // 4. Run ready procedure body tasks.
@@ -356,38 +389,31 @@ run_scheduler :: proc(c: ^Checker) {
             continue
         }
 
-        // 5. All ready queues are empty: check if any tasks remain paused.
+        // 5. All ready queues are empty.
         if !c.context_queued {
             queue_context_task(c)
             continue
         }
-        if !has_any_waiting_task(c) {
-            break
+        if can_add {
+            c.idle_tasks = len(c.tasks)
+            return .Idle
         }
-        if try_stall_hook(c) {
-            continue
-        }
-        if !break_any_stall(c) {
-            break
+        if !has_any_waiting_task(c) || !break_any_stall(c) {
+            return .Done
         }
     }
 }
 
+// Records a checked top-level declaration for the Typechecked event.
 @(private)
-try_stall_hook :: proc(c: ^Checker) -> bool {
-    if c.opts.on_stall == nil || c.stall_exhausted {
-        return false
+record_typechecked :: proc(c: ^Checker, e: ^Entity) {
+    if !c.intercept {
+        return
     }
-    before  := len(c.tasks)
-    session := Session{checker = c}
-    if c.opts.on_stall(&session, c.opts.user_data) {
-        if len(c.tasks) > before || len(c.ready_decls) > 0 || len(c.ready_procs) > 0 {
-            return true
-        }
+    #partial switch e.kind {
+    case .Proc, .Type, .Const, .Var:
+        append(&c.typechecked, e)
     }
-    c.stall_exhausted = true
-    wake_name_waiters(c)
-    return len(c.ready_decls) > 0 || len(c.ready_procs) > 0
 }
 
 @(private)

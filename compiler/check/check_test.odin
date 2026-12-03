@@ -1,9 +1,12 @@
 package check
 
+import "core:fmt"
 import "core:log"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
+import "seam:compiler/ast"
 import "seam:compiler/diag"
 import "seam:compiler/parser"
 import "seam:compiler/source"
@@ -254,23 +257,6 @@ useOuter :: (o: Outer) -> s32 { return o.X + o.Y; }
     // Declarations and procedure bodies pausing on unresolved names and resuming after dynamic injection.
     {
         defer free_all(context.temp_allocator)
-        Inject_State :: struct {
-            step: int,
-        }
-        state := Inject_State{}
-        on_stall :: proc(s: ^Session, user_data: rawptr) -> bool {
-            st := (^Inject_State)(user_data)
-            switch st.step {
-            case 0:
-                st.step = 1
-                return inject_source(s, "gen1.sm", "GEN_SIZE :: 12;\nGEN_VAL :: 40;\n")
-            case 1:
-                st.step = 2
-                return inject_source(s, "gen2.sm", "genHelper :: () -> s64 { return 2; }\n")
-            }
-            return false
-        }
-
         src  := `
 buf: [GEN_SIZE] u8;
 S :: struct { Items: [GEN_SIZE] s32; }
@@ -285,16 +271,27 @@ main :: () {
         diag.init(&diags, context.temp_allocator)
         root := parser.parse_file(file, &diags, context.temp_allocator)
         testing.expect_value(t, diags.error_count, 0)
-        checked := check_file(file, root, &diags, context.temp_allocator, Options{
-            source_allocator = context.temp_allocator,
-            parse_allocator  = context.temp_allocator,
-            on_stall         = on_stall,
-            user_data        = &state,
-        })
+        s := begin(file, root, &diags, context.temp_allocator, Options{source_allocator = context.temp_allocator, parse_allocator = context.temp_allocator})
+        set_intercept(s, true)
+        idles := 0
+        for ev := step(s); ev != .Done; ev = step(s) {
+            if ev != .Idle {
+                continue
+            }
+            idles += 1
+            switch idles {
+            case 1:
+                add_string(s, "gen1.sm", "GEN_SIZE :: 12;\nGEN_VAL :: 40;\n")
+            case 2:
+                add_string(s, "gen2.sm", "genHelper :: () -> s64 { return 2; }\n")
+            }
+        }
+        checked := finish(s)
         if diags.error_count > 0 {
             testing.fail_now(t, diag.to_string(&diags, context.temp_allocator))
         }
-        testing.expect_value(t, state.step, 2)
+        // An Idle event after each added string, and one more that adds nothing.
+        testing.expect_value(t, idles, 3)
         // Resumed procedure body must appear only once in checked.procs.
         testing.expect_value(t, len(checked.procs), 2)
     }
@@ -302,33 +299,70 @@ main :: () {
     // Diagnostic rollback on yield: an error before a paused name is reported only once.
     {
         defer free_all(context.temp_allocator)
-        injected := false
-        on_stall :: proc(s: ^Session, user_data: rawptr) -> bool {
-            done := (^bool)(user_data)
-            if done^ {
-                return false
-            }
-            done^ = true
-            return inject_source(s, "gen.sm", "LATE_CONST :: 7;\n")
-        }
-
         src  := "main :: () {\n bad: s32 = \"oops\";\n ok: s64 = LATE_CONST;\n _ = bad;\n _ = ok;\n}\n"
         file := source.make_file("test.sm", src, context.temp_allocator)
         diags: diag.Diagnostics
         diag.init(&diags, context.temp_allocator)
         root := parser.parse_file(file, &diags, context.temp_allocator)
-        check_file(file, root, &diags, context.temp_allocator, Options{
-            source_allocator = context.temp_allocator,
-            parse_allocator  = context.temp_allocator,
-            on_stall         = on_stall,
-            user_data        = &injected,
-        })
-        testing.expect(t, injected)
+        check_with_strings(file, root, &diags, "LATE_CONST :: 7;\n")
         testing.expect_value(t, len(diags.list), 1)
         if len(diags.list) == 1 {
             testing.expect_value(t, source.line_col(diags.list[0].file, diags.list[0].span.lo).line, 2)
         }
     }
+}
+
+@(test)
+session_events :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+    // Every top-level declaration kind gives a Typechecked event; an import and a polymorphic
+    // procedure do not. Idle comes once when nothing waits and nothing is added.
+    src  := "A :: 1;\nf :: () {}\nS :: struct { X: s32; }\nv: s32 = 2;\ng :: (x: $T) {}\n"
+    file := source.make_file("events.sm", src, context.temp_allocator)
+    diags: diag.Diagnostics
+    diag.init(&diags, context.temp_allocator)
+    root := parser.parse_file(file, &diags, context.temp_allocator)
+    s    := begin(file, root, &diags, context.temp_allocator)
+    set_intercept(s, true)
+    names := make([dynamic]string, context.temp_allocator)
+    idles := 0
+    for ev := step(s); ev != .Done; ev = step(s) {
+        switch ev {
+        case .Typechecked:
+            for e in session_typechecked(s) {
+                append(&names, e.name)
+            }
+        case .Idle:
+            idles += 1
+        case .Done:
+        }
+    }
+    finish(s)
+    testing.expect_value(t, diags.error_count, 0)
+    testing.expect_value(t, idles, 1)
+    slice.sort(names[:])
+    testing.expect(t, slice.equal(names[:], []string{"A", "S", "f", "v"}), fmt.tprint(names))
+
+    // A missing name: Idle, nothing added, then the error.
+    diags2: diag.Diagnostics
+    diag.init(&diags2, context.temp_allocator)
+    file2 := source.make_file("missing.sm", "main :: () { _ = MISSING; }\n", context.temp_allocator)
+    check_with_strings(file2, parser.parse_file(file2, &diags2, context.temp_allocator), &diags2)
+    testing.expect_value(t, diags2.error_count, 1)
+}
+
+// Checks with intercept and adds each text at an Idle event, in order.
+check_with_strings :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, texts: ..string) -> ^Checked_File {
+    s := begin(file, root, diags, context.temp_allocator, Options{source_allocator = context.temp_allocator, parse_allocator = context.temp_allocator})
+    set_intercept(s, true)
+    next := 0
+    for ev := step(s); ev != .Done; ev = step(s) {
+        if ev == .Idle && next < len(texts) {
+            add_string(s, fmt.tprintf("gen%d.sm", next), texts[next])
+            next += 1
+        }
+    }
+    return finish(s)
 }
 
 @(test)
@@ -380,24 +414,12 @@ main_c_call_and_late_add_context :: proc(t: ^testing.T) {
     // #add_context injected by on_stall after Context is laid out is an error.
     {
         defer free_all(context.temp_allocator)
-        State :: struct {
-            injected: bool,
-        }
-        st   := State{}
-        hook := proc(s: ^Session, data: rawptr) -> bool {
-            st := (^State)(data)
-            if st.injected {
-                return false
-            }
-            st.injected = true
-            return inject_source(s, "gen.sm", "#add_context LateField: s32 = 1;\nLATE :: 1;\n")
-        }
         src  := "main :: () { _ = LATE; }\n"
         file := source.make_file("stall_ctx.sm", src, context.temp_allocator)
         diags: diag.Diagnostics
         diag.init(&diags, context.temp_allocator)
         root := parser.parse_file(file, &diags, context.temp_allocator)
-        check_file(file, root, &diags, context.temp_allocator, Options{on_stall = hook, user_data = &st})
+        check_with_strings(file, root, &diags, "#add_context LateField: s32 = 1;\nLATE :: 1;\n")
         testing.expect(t, diags.error_count > 0)
         found := false
         for d in diags.list {
