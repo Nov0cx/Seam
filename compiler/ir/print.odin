@@ -73,6 +73,9 @@ write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
             strings.write_string(b, ", ")
         }
         fmt.sbprintf(b, "r%d: ", i)
+        if param_by_ref(p.type, i) {
+            strings.write_string(b, "ref ")
+        }
         types.write(b, t)
     }
     if has_context_param(m, p.type) {

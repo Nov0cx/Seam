@@ -458,8 +458,14 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     clear(&l.inline_frames)
     append(&l.inline_stack, info.lit)
 
+    by_ref := make([dynamic]By_Ref_Param, context.temp_allocator)
     for e, i in info.params {
-        if e != nil {
+        if e == nil {
+            continue
+        }
+        if ir.param_by_ref(p.type, i) {
+            append(&by_ref, By_Ref_Param{slot_for(l, e), i})
+        } else {
             emit(l, {op = .Store, type = e.type}, slot_for(l, e), ir.param(i))
         }
     }
@@ -469,6 +475,131 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
         l.span = {body.span.hi - 1, body.span.hi}
         emit(l, {op = len(info.type.results) == 0 ? .Ret : .Unreachable})
     }
+    if len(by_ref) > 0 {
+        bind_by_ref_params(l, by_ref[:])
+    }
+}
+
+@(private)
+By_Ref_Param :: struct {
+    slot:  ir.Slot,
+    index: int,
+}
+
+// A by-reference parameter that the procedure only reads uses the address from the caller in place of
+// its slot. When the procedure writes to the parameter or takes its address, the entry block copies
+// the value into the slot.
+@(private)
+bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param) {
+    p      := l.p
+    copies := make([dynamic]ir.Instr, context.temp_allocator)
+    // The new index of each slot; -1 for a removed slot.
+    remap  := make([]int, len(p.slots), context.temp_allocator)
+    for bp in params {
+        if slot_is_read_only(l.m, p, bp.slot) {
+            remap[bp.slot] = -1
+            for &block in p.blocks {
+                for &instr in block.instrs {
+                    for &arg in instr.args {
+                        if s, is_slot := arg.(ir.Slot); is_slot && s == bp.slot {
+                            arg = ir.param(bp.index)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        t := p.slots[bp.slot].type
+        append(&p.reg_types, t)
+        r         := ir.Reg(len(p.reg_types) - 1)
+        load_args := make([]ir.Value, 1, p.blocks.allocator)
+        load_args[0] = ir.param(bp.index)
+        store_args := make([]ir.Value, 2, p.blocks.allocator)
+        store_args[0] = bp.slot
+        store_args[1] = r
+        append(&copies, ir.Instr{op = .Load, dst = r, type = t, args = load_args, span = p.span})
+        append(&copies, ir.Instr{op = .Store, dst = ir.NO_REG, type = t, args = store_args, span = p.span})
+    }
+    inject_at(&p.blocks[0].instrs, 0, ..copies[:])
+
+    n := 0
+    for &r, i in remap {
+        if r == -1 {
+            continue
+        }
+        r = n
+        p.slots[n] = p.slots[i]
+        n += 1
+    }
+    if n == len(p.slots) {
+        return
+    }
+    resize(&p.slots, n)
+    for &block in p.blocks {
+        for &instr in block.instrs {
+            for &arg in instr.args {
+                if s, is_slot := arg.(ir.Slot); is_slot {
+                    arg = ir.Slot(remap[s])
+                }
+            }
+        }
+    }
+}
+
+// True when the code of p only reads the slot s: it loads from s and from field and element addresses
+// of s, and passes these addresses only as by-reference arguments.
+@(private)
+slot_is_read_only :: proc(m: ^ir.Module, p: ^ir.Proc, s: ir.Slot) -> bool {
+    derived := make([]bool, len(p.reg_types), context.temp_allocator)
+    is_addr :: proc(derived: []bool, s: ir.Slot, v: ir.Value) -> bool {
+        #partial switch x in v {
+        case ir.Slot:
+            return x == s
+        case ir.Reg:
+            return derived[x]
+        }
+        return false
+    }
+    // Field and element addresses of s. Blocks are not in dominance order, so repeat until no change.
+    for changed := true; changed; {
+        changed = false
+        for block in p.blocks {
+            for instr in block.instrs {
+                if (instr.op == .Field_Addr || instr.op == .Index_Addr) && !derived[instr.dst] && is_addr(derived, s, instr.args[0]) {
+                    derived[instr.dst] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    for block in p.blocks {
+        for instr in block.instrs {
+            for arg, k in instr.args {
+                if !is_addr(derived, s, arg) {
+                    continue
+                }
+                #partial switch instr.op {
+                case .Load, .Field_Addr, .Index_Addr:
+                    if k == 0 {
+                        continue
+                    }
+                case .Call:
+                    callee: ^types.Type
+                    #partial switch x in instr.args[0] {
+                    case ir.Proc_Ref:
+                        callee = m.procs[x].type
+                    case ir.Reg:
+                        callee = p.reg_types[x]
+                    }
+                    if k > 0 && callee != nil && k - 1 < len(types.underlying(callee).params) && ir.param_by_ref(callee, k - 1) {
+                        continue
+                    }
+                }
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // Appends an instruction to the current block.

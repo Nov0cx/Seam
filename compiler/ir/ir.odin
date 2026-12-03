@@ -336,6 +336,17 @@ context_param :: proc(p: ^Proc) -> Reg {
     return Reg(len(p.type.params))
 }
 
+// The largest parameter that a procedure which is not #c_call gets as a value.
+MAX_VALUE_PARAM_SIZE :: 16
+
+// True when parameter i of procedures of type t is passed by reference: a larger parameter of a
+// procedure that is not #c_call. The caller passes the address of the value and the parameter
+// register is an address of the parameter type. The callee does not write through it.
+param_by_ref :: proc(t: ^types.Type, i: int) -> bool {
+    pt := types.underlying(t)
+    return !pt.c_call && pt.params[i].size > MAX_VALUE_PARAM_SIZE
+}
+
 // The number of parameter registers of p, with the context.
 param_count :: proc(m: ^Module, p: ^Proc) -> int {
     return len(p.type.params) + (has_context_param(m, p.type) ? 1 : 0)

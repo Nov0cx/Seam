@@ -1503,11 +1503,19 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     }
     args := make([]ir.Value, len(pt.params) + 1, context.temp_allocator)
     args[0] = callee
-    plan := l.checked.call_plans[v]
+    // by_addr: the argument is already the address of a by-reference parameter.
+    by_addr := make([]bool, len(pt.params), context.temp_allocator)
+    plan    := l.checked.call_plans[v]
     for ev in plan.evals {
         switch ev.kind {
         case .Expr:
-            args[ev.param_index + 1] = lower_expr(l, ev.expr)
+            pi := ev.param_index
+            if !do_inline && ir.param_by_ref(pt, pi) && has_address(l, ev.expr) && types.underlying(final_type(l, ev.expr)) == types.underlying(pt.params[pi]) {
+                args[pi + 1] = lower_addr(l, ev.expr)
+                by_addr[pi] = true
+                continue
+            }
+            args[pi + 1] = lower_expr(l, ev.expr)
         case .Spread_Fixed:
             arr_t    := types.underlying(final_type(l, ev.expr))
             arr_addr := addr_of_operand(l, ev.expr)
@@ -1574,6 +1582,13 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     }
     if do_inline {
         return inline_proc_call(l, target_info, args[1:], t, v.span)
+    }
+    for pi in 0 ..< len(pt.params) {
+        if !by_addr[pi] && ir.param_by_ref(pt, pi) {
+            s := temp_slot(l, pt.params[pi])
+            emit(l, {op = .Store, type = pt.params[pi]}, s, args[pi + 1])
+            args[pi + 1] = s
+        }
     }
     if ir.has_context_param(l.m, pt) {
         with_ctx := make([]ir.Value, len(args) + 1, context.temp_allocator)

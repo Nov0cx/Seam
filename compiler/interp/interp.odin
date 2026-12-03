@@ -451,7 +451,7 @@ build_proc_layout :: proc(p: ^ir.Proc, alloc: mem.Allocator) -> Proc_Layout {
 
     reg_buf := 0
     for t, i in p.type.params {
-        if is_aggregate(t) && t.size > 0 {
+        if is_aggregate(t) && t.size > 0 && !ir.param_by_ref(p.type, i) {
             reg_buf = types.align_forward(reg_buf, max(t.align, 1))
             layout.reg_offsets[i] = reg_buf
             reg_buf += t.size
@@ -550,7 +550,11 @@ push_frame :: proc(interp: ^Machine, ref: ir.Proc_Ref, caller: ^Frame, call_args
     // Parameters are the first registers of the frame.
     if caller != nil {
         for arg, i in call_args {
-            write_reg(interp, caller, &frame.regs[i], arg, p.reg_types[i])
+            if i < len(p.type.params) && ir.param_by_ref(p.type, i) {
+                frame.regs[i].bits = u64(eval_addr(interp, caller, arg))
+            } else {
+                write_reg(interp, caller, &frame.regs[i], arg, p.reg_types[i])
+            }
         }
     }
 

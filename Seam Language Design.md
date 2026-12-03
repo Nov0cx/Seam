@@ -94,6 +94,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - Each instruction has a source location for line info.
 - Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
 - `zero` is the zero value of every type, also of structs and arrays.
+- A parameter larger than 16 bytes of a procedure that is not `#c_call` is by reference: the caller passes the address of the value, and the parameter register is that address. The procedure only reads through it. When the body writes to the parameter or takes its address, the entry block copies the value into the slot of the parameter.
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 - `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 

@@ -758,7 +758,12 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: call has %d arguments, expected %d", p.name, bi, ii, len(call_args), expected)
         } else {
             for arg, ai in call_args[:len(pt.params)] {
-                if !check_value(pv, arg, pt.params[ai]) {
+                if param_by_ref(pt, ai) {
+                    pointee, is_addr := address_pointee(pv, arg)
+                    if !is_addr || types.underlying(pointee) != types.underlying(pt.params[ai]) {
+                        verror(v, "proc %s, b%d[%d]: call argument %d must be the address of %s", p.name, bi, ii, ai, type_str(pt.params[ai]))
+                    }
+                } else if !check_value(pv, arg, pt.params[ai]) {
                     verror(v, "proc %s, b%d[%d]: call argument %d does not match %s", p.name, bi, ii, ai, type_str(pt.params[ai]))
                 }
             }
@@ -1215,6 +1220,9 @@ int_base :: proc(t: ^types.Type) -> ^types.Type {
 
 @(private = "file")
 is_addr_reg :: proc(pv: ^Proc_Verifier, r: Reg) -> bool {
+    if int(r) < len(pv.p.type.params) {
+        return param_by_ref(pv.p.type, int(r))
+    }
     op := pv.def_op[r]
     return op == .Field_Addr || op == .Index_Addr
 }

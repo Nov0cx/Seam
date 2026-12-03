@@ -467,7 +467,11 @@ write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names
         sep(e, &n)
         switch kind {
         case .Direct, .Ignore:
-            write_type(e, t)
+            if abi == nil && ir.param_by_ref(pt, i) {
+                strings.write_string(&e.b, "ptr readonly")
+            } else {
+                write_type(e, t)
+            }
             if abi != nil && abi.params[i].ext != "" {
                 fmt.sbprintf(&e.b, " %s", abi.params[i].ext)
             }
@@ -1814,6 +1818,11 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         n += 1
         switch a.kind {
         case .Direct, .Ignore:
+            if abi == nil && !is_ctx && ir.param_by_ref(callee_type, i) {
+                strings.write_string(&e.b, "ptr readonly ")
+                write_addr(e, arg)
+                continue
+            }
             write_type(e, pt)
             if is_ctx {
                 strings.write_string(&e.b, " swiftself")
