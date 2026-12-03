@@ -33,6 +33,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `#no_copy` (review A) | Opt-in `#no_copy` on any struct; moving requires `move(x)` which zeroes the source; passing by pointer is unrestricted |
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
 | Thread-local storage | `#thread_local` on global variables |
+| Atomics | Built-in procedures with a constant `MemoryOrder`; RMW procedures return the old value |
+| `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once`; no allocation; phase 1 uses `#if OS` and `#foreign`; threads in `#run` are an error |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
 | SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
@@ -229,11 +231,12 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `Context` struct and hidden context pointer on every Seam procedure
   - [x] `push_context`, `#add_context`
   - [x] `#c_call` procedures have no context
-- [ ] Threads and atomics
+- [ ] Threads and atomics (design document, "Threads and atomics")
+  - [ ] Built-in constant `OS` and type `OperatingSystem`
   - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
-  - [ ] A new thread starts from a copy of the parent's context with its own temp storage and `ThreadIndex`
+  - [ ] A new thread starts from a copy of the parent's context with its own `ThreadIndex` (its temp storage comes with the Allocators step)
   - [ ] Thread-local variables (`#thread_local`); LLVM `thread_local`
-  - [ ] Atomics: load, store, exchange, compare-exchange, add, with memory order; LLVM `atomicrmw`, `cmpxchg`, `fence`
+  - [ ] Atomic built-ins with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [ ] Mutex, condition variable, semaphore, once
   - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)
@@ -244,7 +247,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] Heap allocator (default `context.Allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [ ] Arena with mark / rewind
   - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OSMemory` interface
-  - [ ] Per-thread temp storage, `TEMP`, `resetTemporaryStorage`, `withTempMark`
+  - [ ] Per-thread temp storage, `TEMP`, `resetTemporaryStorage`, `withTempMark`; `threadStart` gives the new thread its own temp storage
   - [ ] Tracking allocator with `#caller_location`
   - [ ] `tempCString` (moved from C interop: needs temp storage)
   - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")

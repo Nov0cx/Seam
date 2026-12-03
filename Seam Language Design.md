@@ -32,7 +32,7 @@ Seam is built in seven phases. Each phase only depends on earlier ones, so every
 
 | Phase | Features |
 | --- | --- |
-| 1. Core | Types, procedures, overloading, structs, pointers, arrays, generics, basic modules, implicit context, allocators (heap, arena, virtual arena, temp), C interop |
+| 1. Core | Types, procedures, overloading, structs, pointers, arrays, generics, basic modules, implicit context, threads and atomics, allocators (heap, arena, virtual arena, temp), C interop |
 | 2. Compile-time | `#run`, reflection, `#modify`, compile-time evaluation, typed notes, `#compiles` |
 | 3. Interfaces | `.smi`, `.sm`, static binding, instance identity, interface parameters |
 | 4. Metaprogramming | `#insert`, syntax trees, typed code, macros |
@@ -320,6 +320,8 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 ```
 print("% of % files, 100\%\n", done, total);
 ```
+
+**Target constant.** The built-in constant `OS` is the operating system of the target, of the built-in type `OperatingSystem :: enum { Windows; Linux; MacOS; }`. Code selects OS code with `#if OS == .Windows`. `#run` code sees the `OS` of the target, not of the compiler host.
 
 ## Interface files
 
@@ -690,6 +692,93 @@ withTempMark {
 ```
 
 **Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`. Debug builds can install it as the default for the whole program, the same way the `@creates` notes track interface objects.
+
+## Threads and atomics
+
+Atomics are built-in procedures, like `sizeOf`. Threads, locks and the other synchronization types are in the `Thread` module, which calls the OS (Win32 threads, pthreads).
+
+### Atomics
+
+Each atomic procedure takes a pointer to the value and a memory order. An order parameter defaults to `.SeqCst` and must be a constant.
+
+```
+MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }   // built in
+```
+
+| Procedure | Result | Operation |
+| --- | --- | --- |
+| `atomicLoad(p, order)` | `T` | Load |
+| `atomicStore(p, v, order)` | | Store |
+| `atomicExchange(p, v, order)` | Old value | Store `v` |
+| `atomicCompareExchange(p, expected, desired, success, failure)` | Old value, `bool` | Store `desired` if the value is `expected`; the `bool` is true when it stored |
+| `atomicCompareExchangeWeak(p, expected, desired, success, failure)` | Old value, `bool` | The same, but it can fail when the value is `expected`. For retry loops |
+| `atomicAdd`, `atomicSub(p, v, order)` | Old value | Integer add and subtract wrap; float add and subtract |
+| `atomicAnd`, `atomicOr`, `atomicXor`, `atomicNand(p, v, order)` | Old value | Bitwise operation |
+| `atomicMin`, `atomicMax(p, v, order)` | Old value | Signed or unsigned compare from the type; float compare on floats |
+| `atomicIncrementWrap(p, limit, order)` | Old value | `ifx old >= limit then 0 else old + 1`, unsigned |
+| `atomicDecrementWrap(p, limit, order)` | Old value | `ifx old == 0 \|\| old > limit then limit else old - 1`, unsigned |
+| `atomicFence(order)` | | Memory fence between threads |
+| `atomicSignalFence(order)` | | Fence between a thread and a signal handler on the same thread (compiler barrier) |
+| `cpuRelax()` | | Hint in a spin-wait loop (`pause` on x86-64) |
+
+| Rule | Detail |
+| --- | --- |
+| Types | Integers, enums, pointers, `bool`, `f32` and `f64`. `p` is `*T`; `v`, `expected`, `desired` and `limit` convert to `T` |
+| Operations per type | `bool`: load, store, exchange, compare-exchange. Floats: these and add, sub, min, max. Pointers: these and add, sub (in bytes, `v` is `s64`), min, max. Bitwise operations and the wrap operations: integers and enums only (wrap: unsigned only) |
+| Alignment | `p` must be aligned to the size of `T`. The atomic procedures do not check it |
+| Load order | Not `.Release` or `.AcqRel` |
+| Store order | Not `.Acquire` or `.AcqRel` |
+| Failure order | Not `.Release` or `.AcqRel`, and not stronger than the success order |
+| Fence order | Not `.Relaxed` |
+| Interpreter | Runs the operations as plain memory operations, because `#run` code has one thread |
+
+```
+counter: s64;
+old := atomicAdd(*counter, 1);
+
+value, swapped := atomicCompareExchange(*state, State.Idle, State.Busy, .AcqRel, .Acquire);
+```
+
+### Threads
+
+```
+#import "Thread";
+
+ThreadProc :: #type (data: *void);
+
+worker :: (data: *void) {
+    count := cast(*s64) data;
+    atomicAdd(count, 1);
+}
+
+main :: () {
+    count: s64;
+    threads: [4] Thread;
+    for * threads  threadStart(it, worker, *count);
+    for * threads  threadJoin(it);
+}
+```
+
+| Procedure or type | Detail |
+| --- | --- |
+| `Thread` | One thread. The caller owns it. It must not move between `threadStart` and `threadJoin`, because it holds the start data and the context of the new thread |
+| `threadStart(t, proc, data) -> bool` | Starts `proc(data)` on a new thread. False when the OS cannot start it |
+| `threadJoin(t)` | Waits until the thread ends and frees its OS handle |
+| `sleepMilliseconds(ms)` | Stops the current thread for at least `ms` milliseconds |
+| `currentThreadId() -> u64` | The OS id of the current thread |
+| `Mutex` | `mutexInit`, `mutexDestroy`, `mutexLock`, `mutexUnlock`, `mutexTryLock -> bool`. Not recursive |
+| `Condition` | `conditionInit`, `conditionDestroy`, `conditionWait(c, m)`, `conditionSignal`, `conditionBroadcast`. A wait can wake without a signal: test the condition in a loop |
+| `Semaphore` | `semaphoreInit(s, count)`, `semaphoreDestroy`, `semaphoreWait`, `semaphorePost(s, n := 1)` |
+| `Once` | `once(o, proc, data)` calls `proc(data)` one time, also when many threads call it at the same time. The others wait until it returns |
+
+| Rule | Detail |
+| --- | --- |
+| Context | `threadStart` copies the context of the caller into the `Thread`. The new thread uses this copy, so writes in one thread do not change the context of the other |
+| `ThreadIndex` | The main thread has `0`. Each started thread gets the next free number |
+| Allocation | The `Thread` module allocates no memory |
+| `#thread_local` | Only on global variables. Each thread has its own copy, which starts with the initializer of the global |
+| `#run` | Starting a thread in `#run` code is an error |
+| Phase 1 | The module selects the OS code with `#if OS == ...` and calls the OS with `#foreign` |
 
 ## Metaprogramming
 
@@ -1182,6 +1271,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `tempCString` | Comes with the Allocators step, because it needs temp storage |
 | Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
+| `OS` constant | Built-in constant `OS` of type `OperatingSystem` (`Windows`, `Linux`, `MacOS`): the target OS |
+| Atomics | Built-in procedures (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
+| Memory order | Built-in `MemoryOrder` (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
+| `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
+| Threads in `#run` | An error |
 
 **Open**
 
