@@ -17,8 +17,8 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 - `Seam Language Design.md`: the specification, roadmap, compiler architecture, review proposals, decisions and open questions.
 - `docs/plan.md`: the implementation plan with done and open work. Update the checklist when a step is done.
-- `seam-sketch/build.sm`: build metaprogram (Jai style message loop, `.INTERFACE_INSTANCE` messages, `@test` collection).
-- `seam-sketch/modules/<Name>/`: one module per folder. `<name>.smi` is the interface. `<impl>.sm` or `<impl>/<impl>.sm` is an implementation. The impl name is the file or folder name.
+- `seam-sketch/build.sm`: build metaprogram (Jai style message loop, `.InterfaceInstance` messages, `@test` collection).
+- `seam-sketch/modules/<Name>/`: one module per folder. `<Name>.smi` is the interface. `<Impl>.sm` or `<Impl>/<Impl>.sm` is an implementation. The impl name is the file or folder name.
 - `seam-sketch/src/`: user programs (`main.sm` static binding, `main_dynamic.sm` `#dynamic` binding).
 - `seam-sketch/examples/`: one file per language feature (allocators, C interop, code trees, macros, meta).
 - `seam-sketch/tests/`, `seam-sketch/tools/`: test and tool programs written in Seam.
@@ -31,6 +31,11 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - Protect the type rules for interfaces: instance identity for opaque and partial types, shared types identical across instances, no implicit conversions between instances.
 - No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
 - Static and `#dynamic` binding use the same user code. A feature that breaks this needs a reason in the document.
+- Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, sketches, tests and Seam code in Odin test strings:
+  - CamelCase: types, modules, struct and union members, enum members, generic parameters, module and implementation files.
+  - camelCase: procedures, variables, parameters, `@` notes.
+  - UPPER_SNAKE_CASE: constants. lower_snake_case: `#` directives.
+  - Acronyms stay in upper case (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`) and C names keep their spelling.
 - Sketch code must be correct under the current design: only declared members, correct `#where` gates, `@creates` / `@destroys` on interface procs that create or destroy objects.
 
 ## Compiler (when it starts)
