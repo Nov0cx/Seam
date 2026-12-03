@@ -270,6 +270,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
 - [x] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decision: keep the error; `#add_context` must come from top-level code or top-level imports discovered before `Context` is laid out.
 - [x] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
+- [ ] Seam calling convention: results that fit go in registers (integers and pointers in RAX, RDX; floats in XMM0, XMM1; a mixed struct in one of each); larger results go through a hidden pointer. `#c_call` procs keep the C rules
 
 ### Phase 2: Compile-time
 
@@ -390,7 +391,6 @@ Goal: the compiler builds itself with the x86-64 backend. All tests pass on both
 
 - [ ] `x64` impl of `Backend.smi`
 - [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Seam IR
-- [ ] Seam calling convention: results that fit go in registers (integers and pointers in RAX, RDX; floats in XMM0, XMM1; a mixed struct in one of each); larger results go through a hidden pointer. `#c_call` procs keep the C rules
 - [ ] Encoder; bytes checked against `llvm-mc --show-encoding`
 - [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
 - [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
