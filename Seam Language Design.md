@@ -64,7 +64,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 
 ## Compiler architecture
 
-The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that writes IR as text. The bootstrap compiler has only the interpreter and the LLVM backend. The x86-64 backend is written after the swap, in the self-hosted compiler.
+The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The bootstrap compiler has only the interpreter and the LLVM backend. The x86-64 backend is written after the swap, in the self-hosted compiler.
 
 &#91;embedded content: compiler pipeline · one IR, three consumers\]
 
@@ -76,7 +76,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | Seam IR | The one format every consumer reads | No LLVM or x64 types in it; designed to be easy to interpret |
 | IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs via `libffi` |
 | x86-64 backend | Fast debug builds | Self-hosted compiler only. Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
-| LLVM backend | Optimized release builds | Writes `.ll` text, compiled by `clang` / `llc`; one pinned LLVM version, no LLVM libraries linked |
+| LLVM backend | Optimized release builds | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, linked as a shared library (`LLVM-C.dll` on Windows, `libLLVM-23.so` on Linux); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
 
 **Consequences of this choice**
 
@@ -1316,6 +1316,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`, passed in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`) so it does not use an argument register; writes are visible to the caller, as in Jai |
 | Seam calling convention | One convention for all Seam procedures per platform: the Windows x64 register rules on Windows (more saved XMM registers), System V on Linux. No choice by signature: a Windows procedure that calls a System V procedure saves XMM6 to XMM15, RSI and RDI |
 | Seam ABI | Values split into 8-byte INTEGER or SSE parts, passed as scalars (no LLVM aggregates); one part at a time into the next free register, else the stack; parameters larger than 16 bytes as a read-only pointer to the caller's value; results in RAX, RDX, XMM0, XMM1, else through hidden pointers to the destination as the first parameters; context in R13. Rules in "Seam ABI" |
+| LLVM backend interface | The LLVM C API, linked as a shared library of the pinned LLVM version; no `.ll` text and no `clang` compile step between the backend and the object file. Reading the text and the process start took about 40% of the `clang` time of a `-O0` build |
 | `push_context` | Aliases an addressable operand; copies any other value |
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |

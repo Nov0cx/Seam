@@ -40,12 +40,12 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 ## Compiler (when it starts)
 
-- Bootstrap compiler in Odin: frontend, Seam IR, IR interpreter for `#run`, LLVM backend that writes `.ll` text. Read "Compiler architecture" first.
+- Bootstrap compiler in Odin: frontend, Seam IR, IR interpreter for `#run`, LLVM backend through the LLVM C API. Read "Compiler architecture" first.
 - The custom x86-64 backend (COFF/ELF, CodeView/DWARF, unwind info) is written only in the self-hosted Seam compiler, after the swap. Do not add it to the Odin compiler.
 - Seam IR has no LLVM or x86-64 types.
 - `#run` executes only in the interpreter. It never depends on a backend.
 - Use LLVM tools as test oracles: `llvm-mc --show-encoding` for encoder bytes, `llvm-objdump` and `llvm-readobj` for objects.
-- One pinned LLVM version. Do not link LLVM libraries.
+- One pinned LLVM version. The LLVM backend links the LLVM C API as a shared library: `LLVM-C.dll` / `LLVM-C.lib` on Windows, `libLLVM-23.so` on Linux.
 
 ### Memory
 

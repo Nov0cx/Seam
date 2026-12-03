@@ -19,8 +19,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | `#run` | Runs only in the IR interpreter, never in a backend |
-| Backends | LLVM `.ll` text (bootstrap and release); x86-64 written only in the Seam compiler |
-| LLVM | Pinned to LLVM 23 (major version 23); no LLVM libraries linked; LLVM tools are test oracles |
+| Backends | LLVM through the LLVM C API (bootstrap and release); x86-64 written only in the Seam compiler |
+| LLVM | Pinned to LLVM 23 (major version 23); the LLVM C API linked as a shared library; LLVM tools are test oracles |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Array `.count` | Compile-time constant when the base has no side effects; otherwise evaluates the base and returns `s64` |
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
@@ -273,6 +273,8 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] Seam ABI: write the register rules for Seam procedures in the design document (arguments, results, hidden pointers, context register) for Windows x64 and System V. The LLVM emitter splits structs into registers itself instead of passing LLVM aggregates, so the ABI does not depend on how LLVM lowers aggregates. The x86-64 backend and `#dynamic` libraries follow the same rules. `#c_call` procs keep the C rules
 - [x] Seam ABI: a struct parameter larger than 16 bytes is passed as a read-only pointer to the caller's value. The callee copies it only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee
 - [x] Seam ABI: a result larger than 16 bytes is written through a hidden pointer to its destination (the variable of `x := f()`, the result of the caller for `return f()`), with no temporary copy
+- [ ] LLVM backend: build the module through the LLVM C API instead of writing `.ll` text and compiling it with `clang`. An Odin binding for the C API functions that the emitter uses, linked against `LLVM-C.lib` / `LLVM-C.dll` on Windows and `libLLVM-23.so` on Linux. Optimize with `LLVMRunPasses` (`default<O0>`, `default<O2>`) and write the object with `LLVMTargetMachineEmitToFile`. `clang` still compiles the runtime and links. `-keep-ll` prints the module; the emitter tests read the printed module. Measure against the text path with the generated benchmark (93k lines: `clang` 4.4 s at `-O0`, of which about 1.5 to 2 s read the 37 MB `.ll` text)
+- [ ] Seam ABI: the LLVM emitter splits values of up to 16 bytes into 8-byte INTEGER and SSE parts and passes and returns them as scalars, as in "Seam ABI". Today it passes LLVM aggregates (a `{f32, f32, f32}` goes into XMM0, XMM1 and XMM2, not two parts) and returns more than one result as an LLVM aggregate. Copy aggregates with `memcpy` or field by field, not with aggregate `load` / `store`, so `-O0` code generation does not fall back from FastISel to SelectionDAG
 - [ ] Seam ABI: `#cold` procs use `coldcc` (preserve_most), so their callers keep values in registers across the call
 - [ ] `#tail` on a call: a guaranteed tail call (LLVM `tailcc` and `musttail`); an error when the call cannot be a tail call. Add to the design document first
 
