@@ -15,6 +15,7 @@ The point is to make platform layers, renderer backends and similar seams first-
 - The same user code works for compile-time and runtime binding
 - Full compile-time metaprogramming that also understands interfaces
 - First-class C interop
+- Fast compilation. The long-term target is 1 million lines of code per second. It is a direction, not a requirement: no stage must meet it, now or soon, and it is not shown that it is possible
 
 **Non-goals**
 
@@ -1018,6 +1019,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Topic | Decision |
 | --- | --- |
 | Name | Seam (working name); `.sm` / `.smi` |
+| Compile speed | Long-term target of 1 million lines of code per second; not a requirement for any stage |
 | Operator precedence | Odin levels; table in "Syntax and module system" |
 | Loops | `for` only, no `while`; `for cond` needs a `bool` |
 | Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |
