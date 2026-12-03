@@ -390,6 +390,7 @@ Goal: the compiler builds itself with the x86-64 backend. All tests pass on both
 
 - [ ] `x64` impl of `Backend.smi`
 - [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Seam IR
+- [ ] Seam calling convention: results that fit go in registers (integers and pointers in RAX, RDX; floats in XMM0, XMM1; a mixed struct in one of each); larger results go through a hidden pointer. `#c_call` procs keep the C rules
 - [ ] Encoder; bytes checked against `llvm-mc --show-encoding`
 - [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
 - [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
