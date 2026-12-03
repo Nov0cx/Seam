@@ -133,6 +133,25 @@ write_instr :: proc(b: ^strings.Builder, m: ^Module, i: Instr) {
         fmt.sbprintf(b, " %s", cmp_names[i.cmp])
     }
     #partial switch i.op {
+    case .Atomic_RMW:
+        fmt.sbprintf(b, " %s", atomic_op_names[Atomic_Op(i.index)])
+    case .Atomic_Cmpxchg:
+        if i.index & CMPXCHG_WEAK != 0 {
+            strings.write_string(b, " weak")
+        }
+    }
+    #partial switch i.op {
+    case .Atomic_Load, .Atomic_Store, .Atomic_RMW:
+        fmt.sbprintf(b, " %s", order_names[i.order])
+    case .Atomic_Cmpxchg:
+        fmt.sbprintf(b, " %s %s", order_names[i.order], order_names[Memory_Order(i.index & 0xFF)])
+    case .Fence:
+        fmt.sbprintf(b, "%s %s", i.index == 1 ? " single_thread" : "", order_names[i.order])
+        return
+    case .Cpu_Relax:
+        return
+    }
+    #partial switch i.op {
     case .Br:
         fmt.sbprintf(b, " b%d", i.then_block)
         return
@@ -233,6 +252,12 @@ op_names := [Op]string{
     .Assert_Check       = "assert_check",
     .Compiler_Report    = "compiler_report",
     .Compiler_Call      = "compiler_call",
+    .Atomic_Load        = "atomic_load",
+    .Atomic_Store       = "atomic_store",
+    .Atomic_RMW         = "atomic_rmw",
+    .Atomic_Cmpxchg     = "atomic_cmpxchg",
+    .Fence              = "fence",
+    .Cpu_Relax          = "cpu_relax",
     .Array_Reserve      = "array_reserve",
     .Array_Free         = "array_free",
     .Print              = "print",
@@ -240,6 +265,28 @@ op_names := [Op]string{
     .Br_If              = "br_if",
     .Ret                = "ret",
     .Unreachable        = "unreachable",
+}
+
+atomic_op_names := [Atomic_Op]string{
+    .Xchg     = "xchg",
+    .Add      = "add",
+    .Sub      = "sub",
+    .And      = "and",
+    .Or       = "or",
+    .Xor      = "xor",
+    .Nand     = "nand",
+    .Min      = "min",
+    .Max      = "max",
+    .Inc_Wrap = "inc_wrap",
+    .Dec_Wrap = "dec_wrap",
+}
+
+order_names := [Memory_Order]string{
+    .Relaxed = "relaxed",
+    .Acquire = "acquire",
+    .Release = "release",
+    .Acq_Rel = "acq_rel",
+    .Seq_Cst = "seq_cst",
 }
 
 cmp_names := [Cmp_Kind]string{

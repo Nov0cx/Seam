@@ -364,6 +364,7 @@ declare void @__seam_array_reserve(ptr, i64, i64)
 declare void @__seam_array_free(ptr)
 declare i8 @__seam_str_eq(ptr, i64, ptr, i64)
 declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
+declare void @llvm.x86.sse2.pause()
 
 `,
     )
@@ -836,6 +837,14 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_addr(e, instr.args[0])
         fmt.sbprintf(&e.b, ", align %d", max(instr.type.align, 1))
         write_dbg_end(e)
+    case .Atomic_Load, .Atomic_Store, .Atomic_RMW, .Atomic_Cmpxchg:
+        emit_atomic(e, instr)
+    case .Fence:
+        fmt.sbprintf(&e.b, "    fence %s%s", instr.index == 1 ? "syncscope(\"singlethread\") " : "", llvm_order(instr.order))
+        write_dbg_end(e)
+    case .Cpu_Relax:
+        strings.write_string(&e.b, "    call void @llvm.x86.sse2.pause()")
+        write_dbg_end(e)
     case .Field_Addr:
         base := address_pointee(e, instr.args[0])
         if base.kind == .Struct && base.fields[instr.index].bit_size > 0 {
@@ -921,6 +930,203 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         strings.write_string(&e.b, "    unreachable")
         write_dbg_end(e)
     }
+}
+
+@(private = "file")
+llvm_order :: proc(order: ir.Memory_Order) -> string {
+    switch order {
+    case .Relaxed:
+        return "monotonic"
+    case .Acquire:
+        return "acquire"
+    case .Release:
+        return "release"
+    case .Acq_Rel:
+        return "acq_rel"
+    case .Seq_Cst:
+        return "seq_cst"
+    }
+    return ""
+}
+
+@(private = "file")
+emit_atomic :: proc(e: ^Emitter, instr: ir.Instr) {
+    t     := instr.op == .Atomic_Cmpxchg ? instr.type.results[0] : instr.type
+    base  := int_base(t)
+    align := max(t.size, 1)
+    order := llvm_order(instr.order)
+    #partial switch instr.op {
+    case .Atomic_Load:
+        fmt.sbprintf(&e.b, "    %%r%d = load atomic ", instr.dst)
+        write_type(e, t)
+        strings.write_string(&e.b, ", ptr ")
+        write_addr(e, instr.args[0])
+        fmt.sbprintf(&e.b, " %s, align %d", order, align)
+        write_dbg_end(e)
+    case .Atomic_Store:
+        strings.write_string(&e.b, "    store atomic ")
+        write_type(e, t)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, instr.args[1], t)
+        strings.write_string(&e.b, ", ptr ")
+        write_addr(e, instr.args[0])
+        fmt.sbprintf(&e.b, " %s, align %d", order, align)
+        write_dbg_end(e)
+    case .Atomic_RMW:
+        emit_atomic_rmw(e, instr, t, base, order, align)
+    case .Atomic_Cmpxchg:
+        // cmpxchg works on integers and pointers: a float compares and stores its bits.
+        is_float := base.kind == .Float
+        int_t    := base.size == 4 ? "i32" : "i64"
+        expected := emit_float_bits(e, instr.args[1], t, is_float)
+        desired  := emit_float_bits(e, instr.args[2], t, is_float)
+        pair     := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = cmpxchg %sptr ", pair, instr.index & ir.CMPXCHG_WEAK != 0 ? "weak " : "")
+        write_addr(e, instr.args[0])
+        vt := is_float ? int_t : type_text(e, t)
+        fmt.sbprintf(&e.b, ", %s %s, %s %s %s %s, align %d", vt, expected, vt, desired, order, llvm_order(ir.Memory_Order(instr.index & 0xFF)), align)
+        write_dbg_end(e)
+        pair_type := strings.concatenate({"{ ", vt, ", i1 }"}, context.temp_allocator)
+        old       := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, 0", old, pair_type, pair)
+        write_dbg_end(e)
+        if is_float {
+            bits := old
+            old = next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = bitcast %s %%t%d to ", old, vt, bits)
+            write_type(e, t)
+            write_dbg_end(e)
+        }
+        ok := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, 1", ok, pair_type, pair)
+        write_dbg_end(e)
+        ok8 := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = zext i1 %%t%d to i8", ok8, ok)
+        write_dbg_end(e)
+        first := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", first)
+        write_type(e, instr.type)
+        strings.write_string(&e.b, " poison, ")
+        write_type(e, t)
+        fmt.sbprintf(&e.b, " %%t%d, 0", old)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    %%r%d = insertvalue ", instr.dst)
+        write_type(e, instr.type)
+        fmt.sbprintf(&e.b, " %%t%d, i8 %%t%d, 1", first, ok8)
+        write_dbg_end(e)
+    case:
+        unreachable()
+    }
+}
+
+// The operand as text; a float operand becomes an integer of its size when as_bits is set.
+@(private = "file")
+emit_float_bits :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type, as_bits: bool) -> string {
+    if !as_bits {
+        return value_text(e, val, t)
+    }
+    tmp := next_tmp(e)
+    fmt.sbprintf(&e.b, "    %%t%d = bitcast ", tmp)
+    write_type(e, t)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, val, t)
+    fmt.sbprintf(&e.b, " to %s", t.size == 4 ? "i32" : "i64")
+    write_dbg_end(e)
+    return fmt.tprintf("%%t%d", tmp)
+}
+
+// The text that write_value writes for val.
+@(private = "file")
+value_text :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) -> string {
+    saved := e.b
+    e.b = strings.builder_make(context.temp_allocator)
+    write_value(e, val, t)
+    text := strings.to_string(e.b)
+    e.b = saved
+    return text
+}
+
+// The text that write_type writes for t.
+@(private = "file")
+type_text :: proc(e: ^Emitter, t: ^types.Type) -> string {
+    saved := e.b
+    e.b = strings.builder_make(context.temp_allocator)
+    write_type(e, t)
+    text := strings.to_string(e.b)
+    e.b = saved
+    return text
+}
+
+@(private = "file")
+emit_atomic_rmw :: proc(e: ^Emitter, instr: ir.Instr, t, base: ^types.Type, order: string, align: int) {
+    aop := ir.Atomic_Op(instr.index)
+    if base.kind == .Pointer && aop != .Xchg {
+        // Pointer arithmetic and compares run on the address as i64.
+        operand: string
+        if aop == .Add || aop == .Sub {
+            operand = value_text(e, instr.args[1], types.t_s64)
+        } else {
+            tmp := next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = ptrtoint ptr ", tmp)
+            write_value(e, instr.args[1], t)
+            strings.write_string(&e.b, " to i64")
+            write_dbg_end(e)
+            operand = fmt.tprintf("%%t%d", tmp)
+        }
+        name: string
+        #partial switch aop {
+        case .Add:
+            name = "add"
+        case .Sub:
+            name = "sub"
+        case .Min:
+            name = "umin"
+        case .Max:
+            name = "umax"
+        }
+        old := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = atomicrmw %s ptr ", old, name)
+        write_addr(e, instr.args[0])
+        fmt.sbprintf(&e.b, ", i64 %s %s, align %d", operand, order, align)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    %%r%d = inttoptr i64 %%t%d to ptr", instr.dst, old)
+        write_dbg_end(e)
+        return
+    }
+    float := base.kind == .Float
+    name: string
+    switch aop {
+    case .Xchg:
+        name = "xchg"
+    case .Add:
+        name = float ? "fadd" : "add"
+    case .Sub:
+        name = float ? "fsub" : "sub"
+    case .And:
+        name = "and"
+    case .Or:
+        name = "or"
+    case .Xor:
+        name = "xor"
+    case .Nand:
+        name = "nand"
+    case .Min:
+        name = float ? "fmin" : base.signed ? "min" : "umin"
+    case .Max:
+        name = float ? "fmax" : base.signed ? "max" : "umax"
+    case .Inc_Wrap:
+        name = "uinc_wrap"
+    case .Dec_Wrap:
+        name = "udec_wrap"
+    }
+    fmt.sbprintf(&e.b, "    %%r%d = atomicrmw %s ptr ", instr.dst, name)
+    write_addr(e, instr.args[0])
+    strings.write_string(&e.b, ", ")
+    write_type(e, t)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, instr.args[1], t)
+    fmt.sbprintf(&e.b, " %s, align %d", order, align)
+    write_dbg_end(e)
 }
 
 @(private = "file")

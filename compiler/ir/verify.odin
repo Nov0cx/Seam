@@ -653,6 +653,20 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: store value type does not match %s", p.name, bi, ii, type_str(instr.type))
         }
 
+    case .Atomic_Load, .Atomic_Store, .Atomic_RMW, .Atomic_Cmpxchg:
+        verify_atomic(pv, bi, ii, instr)
+
+    case .Fence:
+        if !expect_args(pv, bi, ii, instr, 0) {
+            return
+        }
+        if instr.order == .Relaxed {
+            verror(v, "proc %s, b%d[%d]: fence cannot be relaxed", p.name, bi, ii)
+        }
+
+    case .Cpu_Relax:
+        expect_args(pv, bi, ii, instr, 0)
+
     case .Field_Addr:
         if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
             return
@@ -1078,6 +1092,94 @@ verify_field_type :: proc(pv: ^Proc_Verifier, bi, ii: int, op_name: string, base
         }
     case:
         verror(v, "proc %s, b%d[%d]: %s base %s has no fields", p.name, bi, ii, op_name, type_str(base))
+    }
+}
+
+@(private = "file")
+verify_atomic :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr) {
+    v    := pv.v
+    p    := pv.p
+    name := op_names[instr.op]
+    n    := 2
+    #partial switch instr.op {
+    case .Atomic_Load:
+        n = 1
+    case .Atomic_Cmpxchg:
+        n = 3
+    }
+    if !expect_args(pv, bi, ii, instr, n) || !expect_type(pv, bi, ii, instr) {
+        return
+    }
+    t := instr.type
+    if instr.op == .Atomic_Cmpxchg {
+        if t.kind != .Tuple || len(t.results) != 2 || types.underlying(t.results[1]).kind != .Bool {
+            verror(v, "proc %s, b%d[%d]: %s type must be a tuple {T, bool}", p.name, bi, ii, name)
+            return
+        }
+        t = t.results[0]
+    }
+    base := int_base(t)
+    #partial switch base.kind {
+    case .Int, .Bool, .Pointer, .Float:
+    case:
+        verror(v, "proc %s, b%d[%d]: %s does not accept type %s", p.name, bi, ii, name, type_str(t))
+        return
+    }
+    pointee, is_addr := address_pointee(pv, instr.args[0])
+    if !is_addr {
+        verror(v, "proc %s, b%d[%d]: %s operand is not an address", p.name, bi, ii, name)
+    } else if types.underlying(pointee) != types.underlying(t) {
+        verror(v, "proc %s, b%d[%d]: %s type %s does not match address type %s", p.name, bi, ii, name, type_str(t), type_str(pointee))
+    }
+
+    #partial switch instr.op {
+    case .Atomic_Load:
+        if instr.order == .Release || instr.order == .Acq_Rel {
+            verror(v, "proc %s, b%d[%d]: %s cannot have order %s", p.name, bi, ii, name, order_names[instr.order])
+        }
+    case .Atomic_Store:
+        if instr.order == .Acquire || instr.order == .Acq_Rel {
+            verror(v, "proc %s, b%d[%d]: %s cannot have order %s", p.name, bi, ii, name, order_names[instr.order])
+        }
+        if !check_value(pv, instr.args[1], t) {
+            verror(v, "proc %s, b%d[%d]: %s value type does not match %s", p.name, bi, ii, name, type_str(t))
+        }
+    case .Atomic_RMW:
+        if instr.index < 0 || instr.index > int(max(Atomic_Op)) {
+            verror(v, "proc %s, b%d[%d]: %s has no operation %d", p.name, bi, ii, name, instr.index)
+            return
+        }
+        aop   := Atomic_Op(instr.index)
+        ok    := true
+        arg_t := t
+        #partial switch aop {
+        case .Xchg:
+        case .Add, .Sub:
+            ok = base.kind == .Int || base.kind == .Float || base.kind == .Pointer
+            if base.kind == .Pointer {
+                arg_t = types.t_s64
+            }
+        case .Min, .Max:
+            ok = base.kind == .Int || base.kind == .Float || base.kind == .Pointer
+        case .And, .Or, .Xor, .Nand:
+            ok = base.kind == .Int
+        case .Inc_Wrap, .Dec_Wrap:
+            ok = base.kind == .Int && !base.signed
+        }
+        if !ok {
+            verror(v, "proc %s, b%d[%d]: %s %s does not accept type %s", p.name, bi, ii, name, atomic_op_names[aop], type_str(t))
+        }
+        if !check_value(pv, instr.args[1], arg_t) {
+            verror(v, "proc %s, b%d[%d]: %s operand type does not match %s", p.name, bi, ii, name, type_str(arg_t))
+        }
+    case .Atomic_Cmpxchg:
+        fail := instr.index & 0xFF
+        if fail > int(max(Memory_Order)) || Memory_Order(fail) == .Release || Memory_Order(fail) == .Acq_Rel {
+            verror(v, "proc %s, b%d[%d]: %s has an invalid failure order", p.name, bi, ii, name)
+        }
+        if !check_value(pv, instr.args[1], t) || !check_value(pv, instr.args[2], t) {
+            verror(v, "proc %s, b%d[%d]: %s operand type does not match %s", p.name, bi, ii, name, type_str(t))
+        }
     }
 }
 

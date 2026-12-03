@@ -111,6 +111,54 @@ Builtin :: enum u8 {
     Align_Of,
     Offset_Of,
     Type_Info,
+    // Atomics. Keep the order: Atomic_Load .. Cpu_Relax is a range.
+    Atomic_Load,
+    Atomic_Store,
+    Atomic_Exchange,
+    Atomic_Compare_Exchange,
+    Atomic_Compare_Exchange_Weak,
+    Atomic_Add,
+    Atomic_Sub,
+    Atomic_And,
+    Atomic_Or,
+    Atomic_Xor,
+    Atomic_Nand,
+    Atomic_Min,
+    Atomic_Max,
+    Atomic_Increment_Wrap,
+    Atomic_Decrement_Wrap,
+    Atomic_Fence,
+    Atomic_Signal_Fence,
+    Cpu_Relax,
+}
+
+// The Seam names of the atomic built-ins.
+ATOMIC_BUILTIN_NAMES := #partial [Builtin]string{
+    .Atomic_Load                  = "atomicLoad",
+    .Atomic_Store                 = "atomicStore",
+    .Atomic_Exchange              = "atomicExchange",
+    .Atomic_Compare_Exchange      = "atomicCompareExchange",
+    .Atomic_Compare_Exchange_Weak = "atomicCompareExchangeWeak",
+    .Atomic_Add                   = "atomicAdd",
+    .Atomic_Sub                   = "atomicSub",
+    .Atomic_And                   = "atomicAnd",
+    .Atomic_Or                    = "atomicOr",
+    .Atomic_Xor                   = "atomicXor",
+    .Atomic_Nand                  = "atomicNand",
+    .Atomic_Min                   = "atomicMin",
+    .Atomic_Max                   = "atomicMax",
+    .Atomic_Increment_Wrap        = "atomicIncrementWrap",
+    .Atomic_Decrement_Wrap        = "atomicDecrementWrap",
+    .Atomic_Fence                 = "atomicFence",
+    .Atomic_Signal_Fence          = "atomicSignalFence",
+    .Cpu_Relax                    = "cpuRelax",
+}
+
+// A checked call of an atomic built-in. type is T, the pointed-to type; nil for fences.
+Atomic_Call :: struct {
+    type:       ^types.Type,
+    order:      types.Memory_Order,
+    fail_order: types.Memory_Order, // compare-exchange
 }
 
 Entity :: struct {
@@ -337,6 +385,7 @@ Checked_File :: struct {
     compound_paths:   map[^ast.Field_Value][]Field_Step,
     field_defaults:   map[Field_Default_Key]^ast.Node,
     call_plans:       map[^ast.Call]Call_Plan,
+    atomic_calls:     map[^ast.Call]Atomic_Call,
     poly_calls:       map[^ast.Call]^ast.Proc_Lit, // polymorphic call -> instantiated Proc_Lit
     operator_calls:   map[^ast.Node]Operator_Call,
     assign_ops:       map[^ast.Assign]Assign_Op,
@@ -469,6 +518,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
     out.compound_paths = make(map[^ast.Field_Value][]Field_Step)
     out.field_defaults = make(map[Field_Default_Key]^ast.Node)
     out.call_plans = make(map[^ast.Call]Call_Plan)
+    out.atomic_calls = make(map[^ast.Call]Atomic_Call)
     out.poly_calls = make(map[^ast.Call]^ast.Proc_Lit)
     out.operator_calls = make(map[^ast.Node]Operator_Call)
     out.assign_ops = make(map[^ast.Assign]Assign_Op)
@@ -612,6 +662,9 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Builtin, name = "typeInfo", builtin = .Type_Info})
     add_builtin_entity(s, {kind = .Builtin, name = "alignOf", builtin = .Align_Of})
     add_builtin_entity(s, {kind = .Builtin, name = "offsetOf", builtin = .Offset_Of})
+    for b in Builtin.Atomic_Load ..= Builtin.Cpu_Relax {
+        add_builtin_entity(s, {kind = .Builtin, name = ATOMIC_BUILTIN_NAMES[b], builtin = b})
+    }
     return s
 }
 

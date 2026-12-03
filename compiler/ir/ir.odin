@@ -103,6 +103,16 @@ Op :: enum u8 {
     Compiler_Report,    // args: message (string), file (string), line (s64), column (s64); only in compile-time code
     Compiler_Call,      // a #compiler procedure, Compiler_Proc in index; args: the address of each argument, then of the result; only in compile-time code
 
+    // Atomics. The memory order is in order. T is an integer, enum, pointer, bool or float.
+    Atomic_Load,    // args[0] address; type is T
+    Atomic_Store,   // args[0] address, args[1] value; type is T
+    Atomic_RMW,     // args[0] address, args[1] operand; type is T; Atomic_Op in index; result: the old value.
+    //                 A pointer T with Add or Sub has an s64 operand (bytes).
+    Atomic_Cmpxchg, // args[0] address, args[1] expected, args[2] desired; type is Tuple{T, bool}; the failure
+    //                 order in index (bits 0..7), weak when bit 8 is set; result: the old value, true when stored
+    Fence,          // index 1: only against a signal handler on the same thread
+    Cpu_Relax,      // a hint in a spin-wait loop
+
     // Dynamic array storage operations.
     Array_Reserve, // args[0] addr of [..] T, args[1] new_cap (s64); type is [..] T
     Array_Free,    // args[0] addr of [..] T; type is [..] T
@@ -171,14 +181,34 @@ Branch_Weight :: enum u8 {
     Unlikely,
 }
 
+// The operation of Atomic_RMW. Min and Max compare signed or unsigned by the type, or as floats.
+Atomic_Op :: enum u8 {
+    Xchg,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Nand,
+    Min,
+    Max,
+    Inc_Wrap, // old >= operand ? 0 : old + 1 (unsigned)
+    Dec_Wrap, // old == 0 || old > operand ? operand : old - 1 (unsigned)
+}
+
+Memory_Order :: types.Memory_Order
+
+CMPXCHG_WEAK :: 0x100
+
 Instr :: struct {
     op:         Op,
     cmp:        Cmp_Kind,
     weight:     Branch_Weight, // Br_If
+    order:      Memory_Order,  // atomics and Fence
     dst:        Reg,           // NO_REG when the instruction writes no register
     type:       ^types.Type,   // the result type; for Store and Cmp the operand type
     args:       []Value,
-    index:      int, // Field_Addr, Extract
+    index:      int, // Field_Addr, Extract, Atomic_RMW, Atomic_Cmpxchg, Fence
     then_block: Block_Id,
     else_block: Block_Id,
     span:       source.Span,
@@ -339,7 +369,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

@@ -1452,6 +1452,8 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
             case .Type_Info:
                 ti := emit_type_info(l, l.checked.expr_types[v.args[0]])
                 return emit(l, {op = .Ptr_Cast, type = t}, ti)
+            case .Atomic_Load ..= .Cpu_Relax:
+                return lower_atomic(l, v, e.builtin, t)
             }
             return nil
         }
@@ -1982,6 +1984,64 @@ lower_array_add :: proc(l: ^Lowerer, v: ^ast.Call) -> ir.Value {
     next_cnt := emit(l, {op = .Add, type = types.t_s64}, cnt, ir.Const_Int{1})
     emit(l, {op = .Store, type = types.t_s64}, cnt_addr, next_cnt)
     return has_val ? nil : elem_addr
+}
+
+// A call of an atomic built-in. t is the type of the call.
+@(private)
+lower_atomic :: proc(l: ^Lowerer, v: ^ast.Call, b: check.Builtin, t: ^types.Type) -> ir.Value {
+    info := l.checked.atomic_calls[v]
+    #partial switch b {
+    case .Atomic_Fence, .Atomic_Signal_Fence:
+        emit(l, {op = .Fence, order = info.order, index = b == .Atomic_Signal_Fence ? 1 : 0})
+        return nil
+    case .Cpu_Relax:
+        emit(l, {op = .Cpu_Relax})
+        return nil
+    }
+    addr := lower_expr(l, v.args[0])
+    #partial switch b {
+    case .Atomic_Load:
+        return emit(l, {op = .Atomic_Load, type = info.type, order = info.order}, addr)
+    case .Atomic_Store:
+        val := lower_expr(l, v.args[1])
+        emit(l, {op = .Atomic_Store, type = info.type, order = info.order}, addr, val)
+        return nil
+    case .Atomic_Compare_Exchange, .Atomic_Compare_Exchange_Weak:
+        expected := lower_expr(l, v.args[1])
+        desired  := lower_expr(l, v.args[2])
+        index    := int(info.fail_order)
+        if b == .Atomic_Compare_Exchange_Weak {
+            index |= ir.CMPXCHG_WEAK
+        }
+        return emit(l, {op = .Atomic_Cmpxchg, type = t, order = info.order, index = index}, addr, expected, desired)
+    }
+    aop: ir.Atomic_Op
+    #partial switch b {
+    case .Atomic_Exchange:
+        aop = .Xchg
+    case .Atomic_Add:
+        aop = .Add
+    case .Atomic_Sub:
+        aop = .Sub
+    case .Atomic_And:
+        aop = .And
+    case .Atomic_Or:
+        aop = .Or
+    case .Atomic_Xor:
+        aop = .Xor
+    case .Atomic_Nand:
+        aop = .Nand
+    case .Atomic_Min:
+        aop = .Min
+    case .Atomic_Max:
+        aop = .Max
+    case .Atomic_Increment_Wrap:
+        aop = .Inc_Wrap
+    case .Atomic_Decrement_Wrap:
+        aop = .Dec_Wrap
+    }
+    val := lower_expr(l, v.args[1])
+    return emit(l, {op = .Atomic_RMW, type = info.type, order = info.order, index = int(aop)}, addr, val)
 }
 
 @(private)

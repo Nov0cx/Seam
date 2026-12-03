@@ -624,6 +624,14 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                 mem.copy(rawptr(addr), &v, t.size)
             }
 
+        // #run code has one thread: atomics are plain memory operations.
+        case .Atomic_Load, .Atomic_Store, .Atomic_RMW, .Atomic_Cmpxchg:
+            if !exec_atomic(interp, frame, instr) {
+                return false
+            }
+
+        case .Fence, .Cpu_Relax:
+
         case .Field_Addr:
             base_addr := eval_addr(interp, frame, instr.args[0])
             if base_addr == 0 {
@@ -809,6 +817,141 @@ exec_loop :: proc(interp: ^Machine) -> bool {
         }
     }
     return true
+}
+
+@(private = "file")
+exec_atomic :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
+    addr := eval_addr(interp, frame, instr.args[0])
+    if addr == 0 {
+        return runtime_error(interp, instr.span, "null pointer dereference")
+    }
+    t    := instr.op == .Atomic_Cmpxchg ? instr.type.results[0] : instr.type
+    size := t.size
+    mask := mask_for_size(size)
+    old: u64
+    mem.copy(&old, rawptr(addr), size)
+
+    #partial switch instr.op {
+    case .Atomic_Load:
+        frame.regs[instr.dst].bits = old
+    case .Atomic_Store:
+        v := eval_scalar(interp, frame, instr.args[1], t)
+        mem.copy(rawptr(addr), &v, size)
+    case .Atomic_Cmpxchg:
+        expected := eval_scalar(interp, frame, instr.args[1], t) & mask
+        desired  := eval_scalar(interp, frame, instr.args[2], t)
+        swapped  := old == expected
+        if swapped {
+            mem.copy(rawptr(addr), &desired, size)
+        }
+        dst := &frame.regs[instr.dst]
+        dst.tuple[0].bits = old
+        dst.tuple[1].bits = swapped ? 1 : 0
+    case .Atomic_RMW:
+        aop   := ir.Atomic_Op(instr.index)
+        base  := int_base(t)
+        arg_t := t
+        if base.kind == .Pointer && (aop == .Add || aop == .Sub) {
+            arg_t = types.t_s64
+        }
+        x   := eval_scalar(interp, frame, instr.args[1], arg_t)
+        res := atomic_rmw_result(aop, base, old, x) & mask
+        mem.copy(rawptr(addr), &res, size)
+        frame.regs[instr.dst].bits = old
+    }
+    return true
+}
+
+// The new value of an Atomic_RMW from the old value and the operand x.
+@(private = "file")
+atomic_rmw_result :: proc(aop: ir.Atomic_Op, base: ^types.Type, old, x: u64) -> u64 {
+    size := base.size
+    mask := mask_for_size(size)
+    if base.kind == .Float {
+        if size == 4 {
+            a := transmute(f32)u32(old)
+            b := transmute(f32)u32(x)
+            r: f32
+            #partial switch aop {
+            case .Xchg:
+                r = b
+            case .Add:
+                r = a + b
+            case .Sub:
+                r = a - b
+            case .Min:
+                r = float_min(a, b)
+            case .Max:
+                r = float_max(a, b)
+            }
+            return u64(transmute(u32)r)
+        }
+        a := transmute(f64)old
+        b := transmute(f64)x
+        r: f64
+        #partial switch aop {
+        case .Xchg:
+            r = b
+        case .Add:
+            r = a + b
+        case .Sub:
+            r = a - b
+        case .Min:
+            r = float_min(a, b)
+        case .Max:
+            r = float_max(a, b)
+        }
+        return transmute(u64)r
+    }
+    a := old & mask
+    b := x & mask
+    switch aop {
+    case .Xchg:
+        return b
+    case .Add:
+        return a + x
+    case .Sub:
+        return a - x
+    case .And:
+        return a & b
+    case .Or:
+        return a | b
+    case .Xor:
+        return a ~ b
+    case .Nand:
+        return ~(a & b)
+    case .Min, .Max:
+        less := base.signed ? to_signed(a, size) < to_signed(b, size) : a < b
+        return (aop == .Min) == less ? a : b
+    case .Inc_Wrap:
+        return a >= b ? 0 : a + 1
+    case .Dec_Wrap:
+        return a == 0 || a > b ? b : a - 1
+    }
+    unreachable()
+}
+
+// LLVM minnum and maxnum: a NaN operand gives the other operand.
+@(private = "file")
+float_min :: proc(a, b: $T) -> T {
+    if a != a {
+        return b
+    }
+    if b != b {
+        return a
+    }
+    return a < b ? a : b
+}
+
+@(private = "file")
+float_max :: proc(a, b: $T) -> T {
+    if a != a {
+        return b
+    }
+    if b != b {
+        return a
+    }
+    return a > b ? a : b
 }
 
 @(private = "file")

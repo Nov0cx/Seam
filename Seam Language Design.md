@@ -699,7 +699,7 @@ Atomics are built-in procedures, like `sizeOf`. Threads, locks and the other syn
 
 ### Atomics
 
-Each atomic procedure takes a pointer to the value and a memory order. An order parameter defaults to `.SeqCst` and must be a constant.
+Each atomic procedure takes a pointer to the value and a memory order. An order parameter must be a constant. The order defaults to `.SeqCst`; the failure order of a compare-exchange has its own default (see the rules below).
 
 ```
 MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }   // built in
@@ -728,7 +728,7 @@ MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }   // built
 | Alignment | `p` must be aligned to the size of `T`. The atomic procedures do not check it |
 | Load order | Not `.Release` or `.AcqRel` |
 | Store order | Not `.Acquire` or `.AcqRel` |
-| Failure order | Not `.Release` or `.AcqRel`, and not stronger than the success order |
+| Failure order | Not `.Release` or `.AcqRel`. Without a failure order, it is the success order with `.Release` as `.Relaxed` and `.AcqRel` as `.Acquire` |
 | Fence order | Not `.Relaxed` |
 | Interpreter | Runs the operations as plain memory operations, because `#run` code has one thread |
 

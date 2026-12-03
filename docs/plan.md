@@ -236,7 +236,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
   - [ ] A new thread starts from a copy of the parent's context with its own `ThreadIndex` (its temp storage comes with the Allocators step)
   - [x] Thread-local variables (`#thread_local`); LLVM `thread_local`
-  - [ ] Atomic built-ins with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
+  - [x] Atomic built-ins with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [ ] Mutex, condition variable, semaphore, once
   - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)

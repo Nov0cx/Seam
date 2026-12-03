@@ -1,0 +1,165 @@
+// Atomic built-ins with one thread: each operation gives the old value and stores the new one.
+// Signed and unsigned compares, wrap at the type width, floats, pointers, bool, enums and distinct types.
+
+Color :: enum u8 { Red; Green; Blue; }
+Handle :: #type,distinct u32;
+
+Counter :: struct { Name: string; Count: s64; }
+
+main :: () {
+    // Load and store with each allowed order.
+    a: s32 = 5;
+    l1 := atomicLoad(*a);
+    l2 := atomicLoad(*a, .Relaxed);
+    atomicStore(*a, -7, .Release);
+    print("load % % %\n", l1, l2, atomicLoad(*a, .Acquire));
+
+    // Integer add and sub wrap at the type width.
+    b: s8 = 120;
+    o8 := atomicAdd(*b, 10);
+    print("add s8 % %\n", o8, b);
+    o8 = atomicSub(*b, 2, .Relaxed);
+    print("sub s8 % %\n", o8, b);
+
+    // Bitwise operations.
+    c: u16 = 0xF0F0;
+    o16 := atomicAnd(*c, 0xFF00);
+    print("and % %\n", o16, c);
+    o16 = atomicOr(*c, 0x000F, .AcqRel);
+    print("or % %\n", o16, c);
+    o16 = atomicXor(*c, 0xFFFF);
+    print("xor % %\n", o16, c);
+    o16 = atomicNand(*c, 0x00FF);
+    print("nand % %\n", o16, c);
+
+    // Min and max compare signed or unsigned by the type.
+    s: s32 = -1;
+    u: u32 = 0xFFFF_FFFF;
+    os := atomicMax(*s, 1);
+    ou := atomicMax(*u, 1);
+    print("max % % % %\n", os, s, ou, u);
+    os = atomicMin(*s, -5);
+    ou = atomicMin(*u, 1);
+    print("min % % % %\n", os, s, ou, u);
+
+    // Increment and decrement wrap at the limit.
+    w: u64 = 3;
+    w1 := atomicIncrementWrap(*w, 4);
+    w2 := atomicIncrementWrap(*w, 4);
+    print("inc % % %\n", w1, w2, w);
+    w1 = atomicDecrementWrap(*w, 4);
+    w2 = atomicDecrementWrap(*w, 4);
+    print("dec % % %\n", w1, w2, w);
+    w1 = atomicExchange(*w, 0xFFFF_FFFF_FFFF_FFFF);
+    print("xchg % %\n", w1, w);
+
+    // Compare-exchange: the old value, and true when it stored.
+    v: s64 = 10;
+    prev, swapped := atomicCompareExchange(*v, 10, 20);
+    print("cas % % %\n", prev, swapped, v);
+    prev, swapped = atomicCompareExchange(*v, 10, 30, .AcqRel, .Acquire);
+    print("cas % % %\n", prev, swapped, v);
+    prev, swapped = atomicCompareExchange(*v, 20, 25, .Release);
+    print("cas % % %\n", prev, swapped, v);
+    for true {
+        cur := atomicLoad(*v, .Relaxed);
+        old, ok := atomicCompareExchangeWeak(*v, cur, cur * 2, .Release, .Relaxed);
+        if ok  break;
+    }
+    print("weak %\n", v);
+
+    // bool and enums.
+    flag := false;
+    of := atomicExchange(*flag, true);
+    print("bool % %\n", of, flag);
+    pf, sf := atomicCompareExchange(*flag, true, false);
+    print("bool cas % % %\n", pf, sf, flag);
+    col := Color.Red;
+    oc := atomicExchange(*col, .Blue);
+    pc, sc := atomicCompareExchange(*col, .Green, .Red);
+    print("enum % % % % %\n", oc, col, pc, sc, cast(u8) atomicOr(*col, Color.Green));
+
+    // Floats.
+    f: f32 = 1.5;
+    ff := atomicAdd(*f, 2.25);
+    print("f32 % %\n", ff, f);
+    ff = atomicSub(*f, 0.75);
+    print("f32 % %\n", ff, f);
+    ff = atomicMax(*f, 10);
+    print("f32 % %\n", ff, f);
+    ff = atomicMin(*f, -1);
+    print("f32 % %\n", ff, f);
+    d: f64 = 0.5;
+    od, sd := atomicCompareExchange(*d, 0.5, 8.0);
+    print("f64 % % %\n", od, sd, d);
+    od, sd = atomicCompareExchange(*d, 0.5, 1.0);
+    print("f64 % % %\n", od, sd, d);
+    od = atomicExchange(*d, 2.5);
+    print("f64 % %\n", od, d);
+
+    // Pointers: add and sub in bytes, min and max compare addresses.
+    arr: [4] s32;
+    for i: 0..<4  arr[i] = cast(s32) (i + 1) * 10;
+    p := *arr[0];
+    op := atomicAdd(*p, 8);
+    print("ptr % %\n", op.*, p.*);
+    op = atomicSub(*p, 4);
+    print("ptr % %\n", op.*, p.*);
+    op = atomicMax(*p, *arr[3]);
+    print("ptr % %\n", op.*, p.*);
+    op = atomicMin(*p, *arr[0]);
+    print("ptr % %\n", op.*, p.*);
+    pp, ps := atomicCompareExchange(*p, *arr[0], *arr[1]);
+    op = atomicExchange(*p, *arr[2]);
+    print("ptr % % % %\n", pp.*, ps, op.*, p.*);
+
+    // Distinct types and struct fields.
+    h: Handle = 7;
+    oh := atomicAdd(*h, 1);
+    counter := Counter.{ "c", 41 };
+    oc2 := atomicAdd(*counter.Count, 1);
+    print("distinct % % field % %\n", cast(u32) oh, cast(u32) h, oc2, counter.Count);
+
+    atomicFence(.Acquire);
+    atomicFence(.Release);
+    atomicFence();
+    atomicSignalFence(.SeqCst);
+    cpuRelax();
+    print("done\n");
+}
+
+/* expected
+load 5 5 -7
+add s8 120 -126
+sub s8 -126 -128
+and 61680 61440
+or 61440 61455
+xor 61455 4080
+nand 4080 65295
+max -1 1 4294967295 4294967295
+min 1 -5 4294967295 1
+inc 3 4 0
+dec 0 4 3
+xchg 3 18446744073709551615
+cas 10 true 20
+cas 20 false 20
+cas 20 true 25
+weak 50
+bool false true
+bool cas true true false
+enum Red Blue Blue false 2
+f32 1.5 3.75
+f32 3.75 3
+f32 3 10
+f32 10 -1
+f64 0.5 true 8
+f64 8 false 8
+f64 8 2.5
+ptr 10 30
+ptr 30 20
+ptr 20 40
+ptr 40 10
+ptr 10 true 20 30
+distinct 7 8 field 41 42
+done
+*/

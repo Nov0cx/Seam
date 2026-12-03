@@ -370,3 +370,62 @@ verify_and_print_data_globals :: proc(t: ^testing.T) {
     bad_target := Const_Data{bytes = bytes, relocs = {{offset = 0, target = Const_Int{1}}}}
     expect_verify_error(t, make_module(pair, arr, &bad_target), "target must be a global or a procedure")
 }
+
+@(test)
+verify_atomics :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    void_fn := types.proc_type(&table, nil, nil)
+    pair    := types.tuple(&table, {types.t_u32, types.t_bool})
+
+    // Valid instructions print with their operation and orders.
+    {
+        m: Module
+        p, _ := make_proc(&m, "ok", void_fn)
+        s    := add_slot(p, types.t_u32, "x")
+        emit(p, 0, {op = .Atomic_RMW, type = types.t_u32, order = .Relaxed, index = int(Atomic_Op.Max), args = {s, Const_Int{2}}})
+        emit(p, 0, {op = .Atomic_Cmpxchg, type = pair, order = .Acq_Rel, index = int(Memory_Order.Acquire) | CMPXCHG_WEAK, args = {s, Const_Int{1}, Const_Int{3}}})
+        emit(p, 0, {op = .Fence, order = .Seq_Cst, index = 1})
+        emit(p, 0, {op = .Ret})
+        if err, ok := verify(&m); !ok {
+            testing.fail_now(t, err)
+        }
+        text := to_string(&m)
+        testing.expect(t, strings.contains(text, "r0 = atomic_rmw max relaxed u32 s0, 2"), text)
+        testing.expect(t, strings.contains(text, "r1 = atomic_cmpxchg weak acq_rel acquire (u32, bool) s0, 1, 3"), text)
+        testing.expect(t, strings.contains(text, "fence single_thread seq_cst"), text)
+    }
+
+    // A load cannot release.
+    {
+        m: Module
+        p, _ := make_proc(&m, "load_release", void_fn)
+        s    := add_slot(p, types.t_u32, "x")
+        emit(p, 0, {op = .Atomic_Load, type = types.t_u32, order = .Release, args = {s}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "cannot have order release")
+    }
+
+    // Bitwise operations need integers.
+    {
+        m: Module
+        p, _ := make_proc(&m, "and_float", void_fn)
+        s    := add_slot(p, types.t_f32, "f")
+        emit(p, 0, {op = .Atomic_RMW, type = types.t_f32, index = int(Atomic_Op.And), args = {s, Const_Float{1}}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "and does not accept type f32")
+    }
+
+    // The type must match the address.
+    {
+        m: Module
+        p, _ := make_proc(&m, "mismatch", void_fn)
+        s    := add_slot(p, types.t_u64, "x")
+        emit(p, 0, {op = .Atomic_Cmpxchg, type = pair, args = {s, Const_Int{1}, Const_Int{3}}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "does not match address type u64")
+    }
+}

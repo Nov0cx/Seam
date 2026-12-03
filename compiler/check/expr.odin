@@ -1314,6 +1314,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_offset_of(c, v)
         case .Type_Info:
             return check_type_info(c, v)
+        case .Atomic_Load ..= .Cpu_Relax:
+            return check_atomic(c, v, callee.builtin)
         }
         return invalid()
     case .Type:
