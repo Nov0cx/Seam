@@ -85,6 +85,15 @@ write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
         fmt.sbprintf(b, "r%d: context ", context_param(p))
         types.write(b, m.context_ptr)
     }
+    for t, i in p.type.results {
+        if result_by_ref(p.type, i) {
+            if result_param(m, p, i) > 0 {
+                strings.write_string(b, ", ")
+            }
+            fmt.sbprintf(b, "r%d: result ", result_param(m, p, i))
+            types.write(b, t)
+        }
+    }
     strings.write_byte(b, ')')
     if p.type.c_call {
         strings.write_string(b, " #c_call")

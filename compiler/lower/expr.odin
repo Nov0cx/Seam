@@ -200,6 +200,10 @@ lower_store_to :: proc(l: ^Lowerer, dst_addr: ir.Value, rhs: ^ast.Node, dst_type
             return
         }
     }
+    if call, fi, is_call := direct_call(l, rhs); is_call {
+        lower_call_into(l, call, fi, dst_type, dst_addr)
+        return
+    }
     emit(l, {op = .Store, type = dst_type}, dst_addr, lower_expr(l, rhs))
 }
 
@@ -1401,7 +1405,8 @@ inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Val
 }
 
 @(private)
-lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := false) -> ir.Value {
+// A call. When dest is not nil and the call writes its by-reference result to dest, the result is nil.
+lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := false, dest: ir.Value = nil) -> ir.Value {
     callee_node := v.expr
     for {
         p, is_paren := callee_node.derived.(^ast.Paren)
@@ -1515,6 +1520,13 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                 by_addr[pi] = true
                 continue
             }
+            if call, fi, is_call := direct_call(l, ev.expr); is_call && !do_inline && ir.param_by_ref(pt, pi) {
+                s := temp_slot(l, pt.params[pi])
+                lower_call_into(l, call, fi, pt.params[pi], s)
+                args[pi + 1] = s
+                by_addr[pi] = true
+                continue
+            }
             args[pi + 1] = lower_expr(l, ev.expr)
         case .Spread_Fixed:
             arr_t    := types.underlying(final_type(l, ev.expr))
@@ -1594,9 +1606,101 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         with_ctx := make([]ir.Value, len(args) + 1, context.temp_allocator)
         copy(with_ctx, args)
         with_ctx[len(args)] = l.ctx
-        return emit(l, {op = .Call, type = t}, ..with_ctx)
+        args = with_ctx
     }
-    return emit(l, {op = .Call, type = t}, ..args)
+    if ir.by_ref_result_count(pt) == 0 {
+        return emit(l, {op = .Call, type = t}, ..args)
+    }
+    return emit_by_ref_call(l, pt, t, args, dest)
+}
+
+// A call of a procedure with by-reference results. A single result goes to dest when it is not nil,
+// and the result is nil. Other by-reference results go to temporaries, and the result is the
+// value of type t.
+@(private)
+emit_by_ref_call :: proc(l: ^Lowerer, pt, t: ^types.Type, args: []ir.Value, dest: ir.Value) -> ir.Value {
+    results   := types.underlying(pt).results
+    dests     := make([]ir.Value, len(results), context.temp_allocator)
+    with_dest := make([dynamic]ir.Value, 0, len(args) + len(results), context.temp_allocator)
+    append(&with_dest, ..args)
+    for rt, k in results {
+        if !ir.result_by_ref(pt, k) {
+            continue
+        }
+        dests[k] = dest != nil && len(results) == 1 ? dest : ir.Value(temp_slot(l, rt))
+        append(&with_dest, dests[k])
+    }
+    vr := ir.value_results(pt)
+    ct := types.t_void
+    if len(vr) == 1 {
+        ct = vr[0]
+    } else if len(vr) > 1 {
+        ct = types.tuple(&l.checked.table, vr)
+    }
+    res := emit(l, {op = .Call, type = ct}, ..with_dest[:])
+    if dest != nil && len(results) == 1 {
+        return nil
+    }
+    if len(results) == 1 {
+        return emit(l, {op = .Load, type = results[0]}, dests[0])
+    }
+    vals := make([]ir.Value, len(results), context.temp_allocator)
+    vi   := 0
+    for rt, k in results {
+        switch {
+        case dests[k] != nil:
+            vals[k] = emit(l, {op = .Load, type = rt}, dests[k])
+        case len(vr) == 1:
+            vals[k] = res
+        case:
+            vals[k] = emit(l, {op = .Extract, type = rt, index = vi}, res)
+            vi += 1
+        }
+    }
+    return emit(l, {op = .Make_Tuple, type = t}, ..vals)
+}
+
+// The call of n, when lower_expr of n is that call with no conversion.
+@(private)
+direct_call :: proc(l: ^Lowerer, n: ^ast.Node) -> (call: ^ast.Call, force_inline: bool, ok: bool) {
+    x := n
+    for {
+        if _, pre := l.precomputed[x]; pre {
+            return
+        }
+        if _, is_const := l.checked.values[x]; is_const {
+            return
+        }
+        if _, conv := l.checked.converts[x]; conv {
+            return
+        }
+        if _, is_type := l.checked.type_values[x]; is_type {
+            return
+        }
+        #partial switch v in x.derived {
+        case ^ast.Paren:
+            x = v.expr
+            continue
+        case ^ast.Call:
+            return v, false, true
+        case ^ast.Directive:
+            if v.name == "force_inline" {
+                return v.operand.derived.(^ast.Call), true, true
+            }
+        }
+        return
+    }
+}
+
+// Lowers the call of n into dest. A by-reference result is written to dest with no copy.
+@(private)
+lower_call_into :: proc(l: ^Lowerer, call: ^ast.Call, force_inline: bool, t: ^types.Type, dest: ir.Value) {
+    saved := l.span
+    l.span = call.span
+    defer l.span = saved
+    if v := lower_call(l, call, t, force_inline, dest); v != nil {
+        emit(l, {op = .Store, type = t}, dest, v)
+    }
 }
 
 // v in a register of type t, for a use without a parameter type (C varargs). A constant goes through a slot.

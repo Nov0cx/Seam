@@ -550,7 +550,7 @@ push_frame :: proc(interp: ^Machine, ref: ir.Proc_Ref, caller: ^Frame, call_args
     // Parameters are the first registers of the frame.
     if caller != nil {
         for arg, i in call_args {
-            if i < len(p.type.params) && ir.param_by_ref(p.type, i) {
+            if ir.is_addr_param(interp.m, p, ir.Reg(i)) {
                 frame.regs[i].bits = u64(eval_addr(interp, caller, arg))
             } else {
                 write_reg(interp, caller, &frame.regs[i], arg, p.reg_types[i])

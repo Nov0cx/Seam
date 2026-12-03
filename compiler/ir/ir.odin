@@ -293,7 +293,8 @@ make_foreign_proc :: proc(m: ^Module, name, c_name: string, type: ^types.Type, a
     return p, Proc_Ref(len(m.procs) - 1)
 }
 
-// A procedure with one register for each parameter (and the context) and one empty entry block.
+// A procedure with one register for each parameter, the context and each by-reference result, and one
+// empty entry block.
 make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := context.allocator) -> (^Proc, Proc_Ref) {
     p := new(Proc, allocator)
     p.name = name
@@ -306,6 +307,11 @@ make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := cont
     }
     if has_context_param(m, type) {
         append(&p.reg_types, m.context_ptr)
+    }
+    for t, i in type.results {
+        if result_by_ref(type, i) {
+            append(&p.reg_types, t)
+        }
     }
     add_block(p)
     append(&m.procs, p)
@@ -336,20 +342,71 @@ context_param :: proc(p: ^Proc) -> Reg {
     return Reg(len(p.type.params))
 }
 
-// The largest parameter that a procedure which is not #c_call gets as a value.
-MAX_VALUE_PARAM_SIZE :: 16
+// The largest parameter or result that a procedure which is not #c_call passes as a value.
+MAX_BY_VALUE_SIZE :: 16
 
 // True when parameter i of procedures of type t is passed by reference: a larger parameter of a
 // procedure that is not #c_call. The caller passes the address of the value and the parameter
 // register is an address of the parameter type. The callee does not write through it.
 param_by_ref :: proc(t: ^types.Type, i: int) -> bool {
     pt := types.underlying(t)
-    return !pt.c_call && pt.params[i].size > MAX_VALUE_PARAM_SIZE
+    return !pt.c_call && pt.params[i].size > MAX_BY_VALUE_SIZE
 }
 
-// The number of parameter registers of p, with the context.
+// True when result i of procedures of type t is returned by reference: a larger result of a
+// procedure that is not #c_call. The caller passes the address of the destination in a hidden
+// parameter, after the context. The callee writes the result through it before Ret. Ret and the
+// result of Call hold only the other results.
+result_by_ref :: proc(t: ^types.Type, i: int) -> bool {
+    pt := types.underlying(t)
+    return !pt.c_call && pt.results[i].size > MAX_BY_VALUE_SIZE
+}
+
+// The number of results of procedures of type t that are returned by reference.
+by_ref_result_count :: proc(t: ^types.Type) -> int {
+    n := 0
+    for _, i in types.underlying(t).results {
+        if result_by_ref(t, i) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The results of procedures of type t that Ret and Call hold: the results not returned by reference.
+value_results :: proc(t: ^types.Type, allocator := context.temp_allocator) -> []^types.Type {
+    pt  := types.underlying(t)
+    res := make([dynamic]^types.Type, 0, len(pt.results), allocator)
+    for rt, i in pt.results {
+        if !result_by_ref(t, i) {
+            append(&res, rt)
+        }
+    }
+    return res[:]
+}
+
+// The hidden parameter of p with the address of result i. Valid only when result_by_ref(p.type, i).
+result_param :: proc(m: ^Module, p: ^Proc, i: int) -> Reg {
+    r := len(p.type.params) + (has_context_param(m, p.type) ? 1 : 0)
+    for k in 0 ..< i {
+        if result_by_ref(p.type, k) {
+            r += 1
+        }
+    }
+    return Reg(r)
+}
+
+// True when parameter register r of p holds an address: a by-reference parameter or result.
+is_addr_param :: proc(m: ^Module, p: ^Proc, r: Reg) -> bool {
+    if int(r) < len(p.type.params) {
+        return param_by_ref(p.type, int(r))
+    }
+    return int(r) >= len(p.type.params) + (has_context_param(m, p.type) ? 1 : 0) && int(r) < param_count(m, p)
+}
+
+// The number of parameter registers of p, with the context and the by-reference results.
 param_count :: proc(m: ^Module, p: ^Proc) -> int {
-    return len(p.type.params) + (has_context_param(m, p.type) ? 1 : 0)
+    return len(p.type.params) + (has_context_param(m, p.type) ? 1 : 0) + by_ref_result_count(p.type)
 }
 
 add_string :: proc(m: ^Module, s: string) -> String_Ref {

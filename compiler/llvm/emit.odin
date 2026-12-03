@@ -450,6 +450,20 @@ write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names
         }
         n^ += 1
     }
+    if abi == nil {
+        // The addresses of the by-reference results come first.
+        r := len(pt.params) + (ir.has_context_param(e.m, pt) ? 1 : 0)
+        for _, i in pt.results {
+            if ir.result_by_ref(pt, i) {
+                sep(e, &n)
+                strings.write_string(&e.b, "ptr noalias")
+                if names {
+                    fmt.sbprintf(&e.b, " %%r%d", r)
+                }
+                r += 1
+            }
+        }
+    }
     if abi != nil && len(pt.results) == 1 && abi.ret.kind == .Indirect {
         sep(e, &n)
         strings.write_string(&e.b, "ptr sret(")
@@ -1793,6 +1807,18 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         fmt.sbprintf(&e.b, ") align %d %%abi.%d", abi.ret.align, sret)
         n += 1
     }
+    if n_ref := ir.by_ref_result_count(callee_type); n_ref > 0 {
+        // The destinations of the by-reference results are the last IR arguments and the first LLVM arguments.
+        for dst in args[len(args) - n_ref:] {
+            if n > 0 {
+                strings.write_string(&e.b, ", ")
+            }
+            n += 1
+            strings.write_string(&e.b, "ptr noalias ")
+            write_addr(e, dst)
+        }
+        args = args[:len(args) - n_ref]
+    }
     for arg, i in args {
         pt: ^types.Type
         is_ctx := false
@@ -2001,7 +2027,7 @@ emit_br_if :: proc(e: ^Emitter, instr: ir.Instr) {
 
 @(private = "file")
 emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
-    results := e.p.type.results
+    results := ir.value_results(e.p.type)
     switch len(results) {
     case 0:
         strings.write_string(&e.b, "    ret void")
@@ -2121,13 +2147,14 @@ write_type :: proc(e: ^Emitter, t_in: ^types.Type) {
 
 @(private = "file")
 write_proc_return_type :: proc(e: ^Emitter, pt: ^types.Type) {
-    switch len(pt.results) {
+    results := ir.value_results(pt)
+    switch len(results) {
     case 0:
         strings.write_string(&e.b, "void")
     case 1:
-        write_type(e, pt.results[0])
+        write_type(e, results[0])
     case:
-        write_tuple_type(e, pt.results)
+        write_tuple_type(e, results)
     }
 }
 

@@ -268,6 +268,11 @@ verify_proc :: proc(v: ^Verifier, p: ^Proc) {
     if has_context_param(v.m, p.type) && p.reg_types[context_param(p)] != v.m.context_ptr {
         verror(v, "proc %s: context parameter r%d must have type %s", p.name, context_param(p), type_str(v.m.context_ptr))
     }
+    for t, i in p.type.results {
+        if result_by_ref(p.type, i) && p.reg_types[result_param(v.m, p, i)] != t {
+            verror(v, "proc %s: result address r%d type does not match signature", p.name, result_param(v.m, p, i))
+        }
+    }
 
     pv := Proc_Verifier{
         v         = v,
@@ -744,7 +749,8 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         }
         call_args := instr.args[1:]
         with_ctx  := has_context_param(v.m, pt)
-        expected  := len(pt.params) + (with_ctx ? 1 : 0)
+        n_ref     := by_ref_result_count(pt)
+        expected  := len(pt.params) + (with_ctx ? 1 : 0) + n_ref
         if pt.c_variadic && len(call_args) > expected {
             // C varargs: registers or procedures, so that each one has a type.
             for arg, ai in call_args[expected:] {
@@ -770,21 +776,33 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             if with_ctx && !check_value(pv, call_args[len(pt.params)], v.m.context_ptr) {
                 verror(v, "proc %s, b%d[%d]: call context argument must have type %s", p.name, bi, ii, type_str(v.m.context_ptr))
             }
+            ai := len(pt.params) + (with_ctx ? 1 : 0)
+            for rt, ri in pt.results {
+                if !result_by_ref(pt, ri) {
+                    continue
+                }
+                pointee, is_addr := address_pointee(pv, call_args[ai])
+                if !is_addr || types.underlying(pointee) != types.underlying(rt) {
+                    verror(v, "proc %s, b%d[%d]: call result %d destination must be the address of %s", p.name, bi, ii, ri, type_str(rt))
+                }
+                ai += 1
+            }
         }
-        switch len(pt.results) {
+        results := value_results(pt)
+        switch len(results) {
         case 0:
             if instr.type != nil && instr.type != types.t_void {
                 verror(v, "proc %s, b%d[%d]: void call has result type %s", p.name, bi, ii, type_str(instr.type))
             }
         case 1:
-            if instr.type != pt.results[0] {
-                verror(v, "proc %s, b%d[%d]: call result type does not match %s", p.name, bi, ii, type_str(pt.results[0]))
+            if instr.type != results[0] {
+                verror(v, "proc %s, b%d[%d]: call result type does not match %s", p.name, bi, ii, type_str(results[0]))
             }
         case:
-            if instr.type == nil || instr.type.kind != .Tuple || len(instr.type.results) != len(pt.results) {
+            if instr.type == nil || instr.type.kind != .Tuple || len(instr.type.results) != len(results) {
                 verror(v, "proc %s, b%d[%d]: multi-result call must have matching tuple type", p.name, bi, ii)
             } else {
-                for rt, ri in pt.results {
+                for rt, ri in results {
                     if instr.type.results[ri] != rt {
                         verror(v, "proc %s, b%d[%d]: call result %d does not match %s", p.name, bi, ii, ri, type_str(rt))
                     }
@@ -913,13 +931,14 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
         }
 
     case .Ret:
-        if len(instr.args) != len(p.type.results) {
-            verror(v, "proc %s, b%d[%d]: ret has %d values, expected %d", p.name, bi, ii, len(instr.args), len(p.type.results))
+        results := value_results(p.type)
+        if len(instr.args) != len(results) {
+            verror(v, "proc %s, b%d[%d]: ret has %d values, expected %d", p.name, bi, ii, len(instr.args), len(results))
             return
         }
         for arg, ri in instr.args {
-            if !check_value(pv, arg, p.type.results[ri]) {
-                verror(v, "proc %s, b%d[%d]: ret value %d does not match %s", p.name, bi, ii, ri, type_str(p.type.results[ri]))
+            if !check_value(pv, arg, results[ri]) {
+                verror(v, "proc %s, b%d[%d]: ret value %d does not match %s", p.name, bi, ii, ri, type_str(results[ri]))
             }
         }
 
@@ -1220,8 +1239,8 @@ int_base :: proc(t: ^types.Type) -> ^types.Type {
 
 @(private = "file")
 is_addr_reg :: proc(pv: ^Proc_Verifier, r: Reg) -> bool {
-    if int(r) < len(pv.p.type.params) {
-        return param_by_ref(pv.p.type, int(r))
+    if int(r) < param_count(pv.v.m, pv.p) {
+        return is_addr_param(pv.v.m, pv.p, r)
     }
     op := pv.def_op[r]
     return op == .Field_Addr || op == .Index_Addr

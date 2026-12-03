@@ -221,8 +221,12 @@ lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: 
         w, wr := ir.make_proc(m, "__run", wt)
         w.file = run.file
         w.span = run.node.span
-        res := ir.emit(w, 0, {op = .Call, type = run.result, args = {body_ref, ir.context_param(w)}, span = run.node.span})
-        ir.emit(w, 0, {op = .Store, type = run.result, args = {ir.param(0), res}, span = run.node.span})
+        if ir.result_by_ref(run.info.type, 0) {
+            ir.emit(w, 0, {op = .Call, type = types.t_void, args = {body_ref, ir.context_param(w), ir.param(0)}, span = run.node.span})
+        } else {
+            res := ir.emit(w, 0, {op = .Call, type = run.result, args = {body_ref, ir.context_param(w)}, span = run.node.span})
+            ir.emit(w, 0, {op = .Store, type = run.result, args = {ir.param(0), res}, span = run.node.span})
+        }
         ir.emit(w, 0, {op = .Ret, span = run.node.span})
         ref = wr
     }
@@ -650,7 +654,20 @@ emit_return :: proc(l: ^Lowerer, values: []ir.Value) {
         emit(l, {op = .Br, then_block = frame.exit_block})
         return
     }
-    emit(l, {op = .Ret}, ..values)
+    if ir.by_ref_result_count(l.p.type) == 0 {
+        emit(l, {op = .Ret}, ..values)
+        return
+    }
+    // A by-reference result is stored through its address; nil: it is already there.
+    rets := make([dynamic]ir.Value, 0, len(values), context.temp_allocator)
+    for v, i in values {
+        if !ir.result_by_ref(l.p.type, i) {
+            append(&rets, v)
+        } else if v != nil {
+            emit(l, {op = .Store, type = l.p.type.results[i]}, ir.result_param(l.m, l.p, i), v)
+        }
+    }
+    emit(l, {op = .Ret}, ..rets[:])
 }
 
 @(private)
@@ -864,8 +881,8 @@ lower_local_decl :: proc(l: ^Lowerer, d: ^ast.Decl) {
         }
         return
     }
-    // Single variable declaration with relative pointers: construct directly in place.
-    if len(list) == 1 && types.has_relative_ptr(list[0].type) {
+    // A single variable: construct compound literals, relative pointers and call results in place.
+    if len(list) == 1 {
         lower_store_to(l, slot_for(l, list[0]), d.values[0], list[0].type)
         return
     }
@@ -1335,14 +1352,24 @@ lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
             values[i] = convert_value(l, x, tt.results[i], t)
         }
     } else {
+        by_ref := len(l.inline_frames) == 0
         for x, i in r.results {
+            if by_ref && ir.result_by_ref(l.p.type, i) {
+                // Written to the destination of the caller; values[i] stays nil.
+                lower_store_to(l, ir.result_param(l.m, l.p, i), x, results[i])
+                continue
+            }
             values[i] = lower_expr(l, x)
         }
     }
     is_err: ir.Value
     if len(results) > 0 && has_errdefer(l, defer_base) {
         last := len(results) - 1
-        is_err = lower_is_error(l, values[last], results[last])
+        err  := values[last]
+        if err == nil {
+            err = emit(l, {op = .Load, type = results[last]}, ir.result_param(l.m, l.p, last))
+        }
+        is_err = lower_is_error(l, err, results[last])
     }
     run_defers(l, defer_base, is_err)
     if !terminated(l) {
