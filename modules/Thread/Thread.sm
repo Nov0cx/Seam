@@ -1,0 +1,90 @@
+// Thread module: threads, atomics, mutex, condition variable, semaphore and once
+// (zlib license, see LICENSE-ZLIB).
+//
+// Windows uses Win32 threads, SRW locks and condition variables (windows.sm). Linux uses pthreads
+// (posix.sm). Both files declare Mutex, Condition, threadStart, threadJoin, sleepMilliseconds,
+// currentThreadId and the mutex and condition procedures.
+// The module allocates no memory: the caller owns each Thread, Mutex, Condition, Semaphore and Once.
+
+#load "atomics.sm";
+
+#if OS == .Windows {
+    #load "windows.sm";
+} else {
+    #load "posix.sm";
+}
+
+ThreadProc :: #type (data: *void);
+
+// One thread. It holds the start data and the context of the new thread, so it must not move
+// between threadStart and threadJoin.
+Thread :: struct {
+    Proc:         ThreadProc;
+    Data:         *void;
+    StartContext: Context;
+    Handle:       u64;     // HANDLE on Windows, pthread_t on Linux
+    Index:        u32;     // context.ThreadIndex of the new thread
+}
+
+// A zero Mutex is ready to use; mutexInit makes it zero. Not recursive.
+mutexInit :: (m: *Mutex) {
+    m.* = .{};
+}
+
+// A zero Condition is ready to use; conditionInit makes it zero.
+// A wait can wake without a signal: test the condition in a loop.
+conditionInit :: (c: *Condition) {
+    c.* = .{};
+}
+
+// A counting semaphore.
+Semaphore :: struct {
+    Lock:      Mutex;
+    Available: Condition;
+    Count:     s64;
+}
+
+semaphoreInit :: (s: *Semaphore, count: s64 = 0) {
+    mutexInit(*s.Lock);
+    conditionInit(*s.Available);
+    s.Count = count;
+}
+
+semaphoreDestroy :: (s: *Semaphore) {
+    conditionDestroy(*s.Available);
+    mutexDestroy(*s.Lock);
+}
+
+// Waits until the count is not zero, then decrements it.
+semaphoreWait :: (s: *Semaphore) {
+    mutexLock(*s.Lock);
+    for s.Count == 0  conditionWait(*s.Available, *s.Lock);
+    s.Count -= 1;
+    mutexUnlock(*s.Lock);
+}
+
+// Adds n to the count and wakes waiting threads.
+semaphorePost :: (s: *Semaphore, n: s64 = 1) {
+    mutexLock(*s.Lock);
+    s.Count += n;
+    if n == 1  conditionSignal(*s.Available);
+    else       conditionBroadcast(*s.Available);
+    mutexUnlock(*s.Lock);
+}
+
+// Runs a procedure one time. A zero Once is ready to use.
+Once :: struct {
+    Done: bool;
+    Lock: Mutex;
+}
+
+// Calls proc(data) the first time. Other threads that call once at the same time wait until it returns.
+once :: (o: *Once, proc: ThreadProc, data: *void) {
+    if atomicLoad(*o.Done, .Acquire)  return;
+    mutexLock(*o.Lock);
+    if !o.Done {
+        proc(data);
+        atomicStore(*o.Done, true, .Release);
+    }
+    mutexUnlock(*o.Lock);
+}

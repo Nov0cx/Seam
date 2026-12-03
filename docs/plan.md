@@ -33,7 +33,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `#no_copy` (review A) | Opt-in `#no_copy` on any struct; moving requires `move(x)` which zeroes the source; passing by pointer is unrestricted |
 | Relative pointers | Jai-style relative pointers (`~T`, `~s16 T`) stored as a signed offset from their own address |
 | Thread-local storage | `#thread_local` on global variables |
-| Atomics | Built-in procedures with a constant `MemoryOrder`; RMW procedures return the old value |
+| Atomics | `#intrinsic` procedures of the `Thread` module with a constant `MemoryOrder`; RMW procedures return the old value |
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once`; no allocation; phase 1 uses `#if OS` and `#foreign`; threads in `#run` are an error |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
@@ -236,7 +236,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [ ] `Thread` module: create, join, sleep, current thread; Windows threads and pthreads behind one API
   - [ ] A new thread starts from a copy of the parent's context with its own `ThreadIndex` (its temp storage comes with the Allocators step)
   - [x] Thread-local variables (`#thread_local`); LLVM `thread_local`
-  - [x] Atomic built-ins with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
+  - [x] Atomics as `#intrinsic` procedures of the `Thread` module, with `MemoryOrder`: load, store, exchange, compare-exchange (strong and weak), add, sub, and, or, xor, nand, min, max, increment and decrement wrap, fences, `cpuRelax`; LLVM `atomicrmw`, `cmpxchg`, `fence`
   - [ ] Mutex, condition variable, semaphore, once
   - [ ] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [ ] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang)

@@ -1,0 +1,107 @@
+// Thread module, Linux: pthreads (zlib license, see LICENSE-ZLIB).
+
+// pthread_mutex_t (40 bytes on x86-64 glibc). A zero value is PTHREAD_MUTEX_INITIALIZER.
+Mutex :: struct { Storage: [5] u64; }
+
+// pthread_cond_t (48 bytes on x86-64 glibc). A zero value is PTHREAD_COND_INITIALIZER.
+Condition :: struct { Storage: [6] u64; }
+
+mutexDestroy :: (m: *Mutex) {
+    pthread_mutex_destroy(m);
+}
+
+conditionDestroy :: (c: *Condition) {
+    pthread_cond_destroy(c);
+}
+
+sleepMilliseconds :: (ms: u32) {
+    request := Timespec.{ cast(s64) (ms / 1000), cast(s64) (ms % 1000) * 1_000_000 };
+    // An interrupted sleep writes the remaining time into request.
+    for nanosleep(*request, *request) != 0 {}
+}
+
+currentThreadId :: () -> u64 {
+    return cast(u64) gettid();
+}
+
+// Starts proc(data) on a new thread. The thread gets a copy of the context of the caller and the next
+// free ThreadIndex. Returns false when the OS cannot start the thread.
+threadStart :: (t: *Thread, proc: ThreadProc, data: *void) -> bool {
+    t.Proc = proc;
+    t.Data = data;
+    t.StartContext = context;
+    t.Index = atomicAdd(*threadCount, 1) + 1;
+    t.StartContext.ThreadIndex = t.Index;
+    return pthread_create(*t.Handle, null, threadEntry, t) == 0;
+}
+
+// Waits until the thread ends and frees its OS handle.
+threadJoin :: (t: *Thread) {
+    pthread_join(t.Handle, null);
+    t.Handle = 0;
+}
+
+// Waits until no other thread holds the lock, then takes it.
+mutexLock :: (m: *Mutex) {
+    pthread_mutex_lock(m);
+}
+
+mutexUnlock :: (m: *Mutex) {
+    pthread_mutex_unlock(m);
+}
+
+// Takes the lock when it is free. Returns false when another thread holds it.
+mutexTryLock :: (m: *Mutex) -> bool {
+    return pthread_mutex_trylock(m) == 0;
+}
+
+// Unlocks m, waits for a signal, and locks m again. The caller must hold m.
+conditionWait :: (c: *Condition, m: *Mutex) {
+    pthread_cond_wait(c, m);
+}
+
+// Wakes one waiting thread.
+conditionSignal :: (c: *Condition) {
+    pthread_cond_signal(c);
+}
+
+// Wakes all waiting threads.
+conditionBroadcast :: (c: *Condition) {
+    pthread_cond_broadcast(c);
+}
+
+#scope_file
+
+// The number of threads started; the main thread has ThreadIndex 0.
+threadCount: u32;
+
+// glibc 2.34 and later has pthreads in libc.
+LIBC :: #system_library "libc";
+
+Timespec :: struct { Seconds: s64; Nanoseconds: s64; }
+
+ThreadStartRoutine :: #type (arg: *void) -> *void #c_call;
+
+pthread_create :: (thread: *u64, attr: *void, start: ThreadStartRoutine, arg: *void) -> s32 #foreign LIBC;
+pthread_join :: (thread: u64, result: **void) -> s32 #foreign LIBC;
+nanosleep :: (request: *Timespec, remaining: *Timespec) -> s32 #foreign LIBC;
+gettid :: () -> s32 #foreign LIBC;
+
+pthread_mutex_lock :: (m: *Mutex) -> s32 #foreign LIBC;
+pthread_mutex_unlock :: (m: *Mutex) -> s32 #foreign LIBC;
+pthread_mutex_trylock :: (m: *Mutex) -> s32 #foreign LIBC;
+pthread_mutex_destroy :: (m: *Mutex) -> s32 #foreign LIBC;
+
+pthread_cond_wait :: (c: *Condition, m: *Mutex) -> s32 #foreign LIBC;
+pthread_cond_signal :: (c: *Condition) -> s32 #foreign LIBC;
+pthread_cond_broadcast :: (c: *Condition) -> s32 #foreign LIBC;
+pthread_cond_destroy :: (c: *Condition) -> s32 #foreign LIBC;
+
+threadEntry :: (arg: *void) -> *void #c_call {
+    t := cast(*Thread) arg;
+    push_context t.StartContext {
+        t.Proc(t.Data);
+    }
+    return null;
+}
+

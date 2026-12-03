@@ -142,7 +142,7 @@ Table :: struct {
     t_source_code_location: ^Type,
     t_any:                  ^Type,
     t_operating_system:     ^Type,
-    t_memory_order:         ^Type,
+    t_memory_order:         ^Type, // MemoryOrder of the Thread module; nil until its #intrinsic procedures are resolved
 }
 
 // The members of the built-in enum OperatingSystem, in order.
@@ -152,7 +152,7 @@ Operating_System :: enum u8 {
     MacOS,
 }
 
-// The members of the built-in enum MemoryOrder, in order.
+// The members of MemoryOrder in the Thread module, in order.
 Memory_Order :: enum u8 {
     Relaxed,
     Acquire,
@@ -275,8 +275,6 @@ init_runtime_types :: proc(t: ^Table) {
     t.t_type_info_tag = new_enum(t, "TypeInfoTag", t_u32, tag_members)
     os_members := []Enum_Member{{name = "Windows", value = 0}, {name = "Linux", value = 1}, {name = "MacOS", value = 2}}
     t.t_operating_system = new_enum(t, "OperatingSystem", t_u8, slice.clone(os_members, t.allocator))
-    order_members := []Enum_Member{{name = "Relaxed", value = 0}, {name = "Acquire", value = 1}, {name = "Release", value = 2}, {name = "AcqRel", value = 3}, {name = "SeqCst", value = 4}}
-    t.t_memory_order = new_enum(t, "MemoryOrder", t_u8, slice.clone(order_members, t.allocator))
 
     ti := runtime_struct(t, "TypeInfo", {{name = "Type", type = t.t_type_info_tag}, {name = "RuntimeSize", type = t_s64}})
     t.t_type_info = ti

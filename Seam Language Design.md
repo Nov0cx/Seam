@@ -695,14 +695,16 @@ withTempMark {
 
 ## Threads and atomics
 
-Atomics are built-in procedures, like `sizeOf`. Threads, locks and the other synchronization types are in the `Thread` module, which calls the OS (Win32 threads, pthreads).
+Threads, atomics, locks and the other synchronization types are in the `Thread` module. The atomics are `#intrinsic` procedures: the module declares them and the compiler implements them. The rest of the module calls the OS (Win32 threads, pthreads).
 
 ### Atomics
 
-Each atomic procedure takes a pointer to the value and a memory order. An order parameter must be a constant. The order defaults to `.SeqCst`; the failure order of a compare-exchange has its own default (see the rules below).
+Each atomic procedure takes a pointer to the value and a memory order of the type `MemoryOrder` of the `Thread` module. An order parameter must be a constant. The order defaults to `.SeqCst`; the failure order of a compare-exchange has its own default (see the rules below).
 
 ```
-MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }   // built in
+MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }
+
+atomicAdd :: (p: *$T, value: T, order: MemoryOrder = .SeqCst) -> T #intrinsic;
 ```
 
 | Procedure | Result | Operation |
@@ -796,6 +798,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#modify` | Run code on polymorph parameters |
 | `#compile_time` | Procs that may only run inside the compiler |
 | `#compiler` | `#compile_time` procs that the compiler implements; only in the `Compiler` module |
+| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in the `Thread` module (the atomics) |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
 
@@ -1271,9 +1274,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `tempCString` | Comes with the Allocators step, because it needs temp storage |
 | Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
+| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread` module; the declared names select the intrinsic; not a procedure value |
 | `OS` constant | Built-in constant `OS` of type `OperatingSystem` (`Windows`, `Linux`, `MacOS`): the target OS |
-| Atomics | Built-in procedures (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
-| Memory order | Built-in `MemoryOrder` (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
+| Atomics | `#intrinsic` procedures of the `Thread` module (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
+| Memory order | `MemoryOrder` of the `Thread` module (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
 | Threads in `#run` | An error |
 

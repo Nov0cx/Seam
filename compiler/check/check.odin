@@ -111,7 +111,7 @@ Builtin :: enum u8 {
     Align_Of,
     Offset_Of,
     Type_Info,
-    // Atomics. Keep the order: Atomic_Load .. Cpu_Relax is a range.
+    // The #intrinsic procedures of the Thread module. Keep the order: Atomic_Load .. Cpu_Relax is a range.
     Atomic_Load,
     Atomic_Store,
     Atomic_Exchange,
@@ -132,7 +132,7 @@ Builtin :: enum u8 {
     Cpu_Relax,
 }
 
-// The Seam names of the atomic built-ins.
+// The Seam names of the #intrinsic procedures.
 ATOMIC_BUILTIN_NAMES := #partial [Builtin]string{
     .Atomic_Load                  = "atomicLoad",
     .Atomic_Store                 = "atomicStore",
@@ -645,7 +645,6 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "SourceCodeLocation", type = table.t_source_code_location})
     add_builtin_entity(s, {kind = .Type, name = "OperatingSystem", type = table.t_operating_system})
     add_builtin_entity(s, {kind = .Const, name = "OS", type = table.t_operating_system, value = i128(types.TARGET_OS)})
-    add_builtin_entity(s, {kind = .Type, name = "MemoryOrder", type = table.t_memory_order})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
     // @Incomplete: print and assert move to Core module when ..Any exists.
@@ -662,9 +661,6 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Builtin, name = "typeInfo", builtin = .Type_Info})
     add_builtin_entity(s, {kind = .Builtin, name = "alignOf", builtin = .Align_Of})
     add_builtin_entity(s, {kind = .Builtin, name = "offsetOf", builtin = .Offset_Of})
-    for b in Builtin.Atomic_Load ..= Builtin.Cpu_Relax {
-        add_builtin_entity(s, {kind = .Builtin, name = ATOMIC_BUILTIN_NAMES[b], builtin = b})
-    }
     return s
 }
 
@@ -929,6 +925,10 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     }
     if pt, is_pt := value.derived.(^ast.Proc_Type); is_pt && has_proc_directive(pt, "compiler") {
         resolve_compiler_proc(c, e, pt, declared)
+        return
+    }
+    if pt, is_pt := value.derived.(^ast.Proc_Type); is_pt && has_proc_directive(pt, "intrinsic") {
+        resolve_intrinsic_proc(c, e, pt)
         return
     }
 
@@ -1334,6 +1334,10 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             } else if !is_compiler {
                 error(c, d.span, "'#compiler' is only allowed on a procedure constant")
             }
+            continue
+        }
+        if d.name == "intrinsic" {
+            error(c, d.span, is_def ? "an #intrinsic procedure cannot have a body" : "'#intrinsic' is only allowed on a procedure constant")
             continue
         }
         if d.name == "compile_time" {

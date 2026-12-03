@@ -1,0 +1,104 @@
+// Thread module, Windows: Win32 threads, SRW locks and condition variables
+// (zlib license, see LICENSE-ZLIB).
+
+// SRWLOCK. A zero value is SRWLOCK_INIT.
+Mutex :: struct { Lock: *void; }
+
+// CONDITION_VARIABLE. A zero value is CONDITION_VARIABLE_INIT.
+Condition :: struct { Variable: *void; }
+
+// SRW locks and condition variables have no resources to free.
+mutexDestroy :: (m: *Mutex) {}
+conditionDestroy :: (c: *Condition) {}
+
+sleepMilliseconds :: (ms: u32) {
+    Sleep(ms);
+}
+
+currentThreadId :: () -> u64 {
+    return GetCurrentThreadId();
+}
+
+// Starts proc(data) on a new thread. The thread gets a copy of the context of the caller and the next
+// free ThreadIndex. Returns false when the OS cannot start the thread.
+threadStart :: (t: *Thread, proc: ThreadProc, data: *void) -> bool {
+    t.Proc = proc;
+    t.Data = data;
+    t.StartContext = context;
+    t.Index = atomicAdd(*threadCount, 1) + 1;
+    t.StartContext.ThreadIndex = t.Index;
+    handle := CreateThread(null, 0, threadEntry, t, 0, null);
+    t.Handle = cast(u64) handle;
+    return handle != null;
+}
+
+// Waits until the thread ends and frees its OS handle.
+threadJoin :: (t: *Thread) {
+    handle := cast(*void) t.Handle;
+    WaitForSingleObject(handle, INFINITE);
+    CloseHandle(handle);
+    t.Handle = 0;
+}
+
+// Waits until no other thread holds the lock, then takes it.
+mutexLock :: (m: *Mutex) {
+    AcquireSRWLockExclusive(m);
+}
+
+mutexUnlock :: (m: *Mutex) {
+    ReleaseSRWLockExclusive(m);
+}
+
+// Takes the lock when it is free. Returns false when another thread holds it.
+mutexTryLock :: (m: *Mutex) -> bool {
+    return TryAcquireSRWLockExclusive(m) != 0;
+}
+
+// Unlocks m, waits for a signal, and locks m again. The caller must hold m.
+conditionWait :: (c: *Condition, m: *Mutex) {
+    SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+
+// Wakes one waiting thread.
+conditionSignal :: (c: *Condition) {
+    WakeConditionVariable(c);
+}
+
+// Wakes all waiting threads.
+conditionBroadcast :: (c: *Condition) {
+    WakeAllConditionVariable(c);
+}
+
+#scope_file
+
+// The number of threads started; the main thread has ThreadIndex 0.
+threadCount: u32;
+
+KERNEL32 :: #system_library "kernel32";
+
+INFINITE :: 0xFFFF_FFFF;
+
+ThreadStartRoutine :: #type (parameter: *void) -> u32 #c_call;
+
+CreateThread :: (attributes: *void, stackSize: u64, start: ThreadStartRoutine, parameter: *void, flags: u32, threadId: *u32) -> *void #foreign KERNEL32;
+WaitForSingleObject :: (handle: *void, ms: u32) -> u32 #foreign KERNEL32;
+CloseHandle :: (handle: *void) -> s32 #foreign KERNEL32;
+Sleep :: (ms: u32) #foreign KERNEL32;
+GetCurrentThreadId :: () -> u32 #foreign KERNEL32;
+
+AcquireSRWLockExclusive :: (lock: *Mutex) #foreign KERNEL32;
+ReleaseSRWLockExclusive :: (lock: *Mutex) #foreign KERNEL32;
+TryAcquireSRWLockExclusive :: (lock: *Mutex) -> u8 #foreign KERNEL32;
+
+SleepConditionVariableSRW :: (cv: *Condition, lock: *Mutex, ms: u32, flags: u32) -> s32 #foreign KERNEL32;
+WakeConditionVariable :: (cv: *Condition) #foreign KERNEL32;
+WakeAllConditionVariable :: (cv: *Condition) #foreign KERNEL32;
+
+threadEntry :: (parameter: *void) -> u32 #c_call {
+    t := cast(*Thread) parameter;
+    push_context t.StartContext {
+        t.Proc(t.Data);
+    }
+    return 0;
+}
+

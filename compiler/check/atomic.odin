@@ -123,7 +123,11 @@ check_atomic :: proc(c: ^Checker, v: ^ast.Call, b: Builtin) -> Operand {
         arg := v.args[next]
         next += 1
         mo := c.out.table.t_memory_order
-        x  := check_expr(c, arg, mo)
+        if mo == nil {
+            error(c, arg.span, "'%s' has no order parameter in the Thread module", name)
+            return invalid()
+        }
+        x := check_expr(c, arg, mo)
         if !use_as_value(c, &x, arg) || is_bad(x) {
             ok = false
             given += 1
@@ -229,4 +233,56 @@ ORDER_NAMES := [types.Memory_Order]string{
     .Release = "Release",
     .Acq_Rel = "AcqRel",
     .Seq_Cst = "SeqCst",
+}
+
+// name :: (...) #intrinsic; a procedure of the Thread module that the compiler implements.
+// The entity becomes the built-in with the name. The type of a parameter named 'order' is MemoryOrder.
+@(private)
+resolve_intrinsic_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type) {
+    dir := find_proc_directive(pt, "intrinsic")
+    if e.module == nil || e.module.name != "Thread" {
+        error(c, dir.span, "'#intrinsic' is only allowed in the Thread module")
+        return
+    }
+    b := Builtin.None
+    for name, id in ATOMIC_BUILTIN_NAMES {
+        if name != "" && name == e.name {
+            b = id
+            break
+        }
+    }
+    if b == .None {
+        error(c, e.span, "the compiler has no intrinsic '%s'", e.name)
+        return
+    }
+    for f in pt.params {
+        if f.name == nil || f.name.name != "order" || f.type == nil {
+            continue
+        }
+        t := check_type(c, f.type)
+        if c.yielded {
+            return
+        }
+        if !is_memory_order_type(t) {
+            error(c, f.type.span, "the order parameter must have the type MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }")
+            return
+        }
+        c.out.table.t_memory_order = t
+    }
+    e.kind = .Builtin
+    e.builtin = b
+}
+
+// Reports whether t is an enum with the members of types.Memory_Order, in order.
+@(private = "file")
+is_memory_order_type :: proc(t: ^types.Type) -> bool {
+    if t.kind != .Enum || len(t.members) != len(types.Memory_Order) {
+        return false
+    }
+    for m, i in t.members {
+        if m.name != ORDER_NAMES[types.Memory_Order(i)] || m.value != i128(i) {
+            return false
+        }
+    }
+    return true
 }

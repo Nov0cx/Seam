@@ -1405,8 +1405,14 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         }
         callee_node = p.expr
     }
-    if cn, is_ident := callee_node.derived.(^ast.Ident); is_ident {
-        e := l.checked.uses[cn]
+    callee_entity: ^check.Entity
+    #partial switch cn in callee_node.derived {
+    case ^ast.Ident:
+        callee_entity = l.checked.uses[cn]
+    case ^ast.Selector:
+        callee_entity = l.checked.module_selectors[cn] // an #intrinsic procedure of a named import
+    }
+    if e := callee_entity; e != nil {
         if e.kind == .Builtin {
             #partial switch e.builtin {
             case .Print:
