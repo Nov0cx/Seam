@@ -592,6 +592,9 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "NoteArg", type = table.t_note_arg})
     add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})
     add_builtin_entity(s, {kind = .Type, name = "SourceCodeLocation", type = table.t_source_code_location})
+    add_builtin_entity(s, {kind = .Type, name = "OperatingSystem", type = table.t_operating_system})
+    add_builtin_entity(s, {kind = .Const, name = "OS", type = table.t_operating_system, value = i128(types.TARGET_OS)})
+    add_builtin_entity(s, {kind = .Type, name = "MemoryOrder", type = table.t_memory_order})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
     // @Incomplete: print and assert move to Core module when ..Any exists.

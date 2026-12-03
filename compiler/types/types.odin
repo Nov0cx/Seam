@@ -141,7 +141,28 @@ Table :: struct {
     t_type_info_distinct:   ^Type,
     t_source_code_location: ^Type,
     t_any:                  ^Type,
+    t_operating_system:     ^Type,
+    t_memory_order:         ^Type,
 }
+
+// The members of the built-in enum OperatingSystem, in order.
+Operating_System :: enum u8 {
+    Windows,
+    Linux,
+    MacOS,
+}
+
+// The members of the built-in enum MemoryOrder, in order.
+Memory_Order :: enum u8 {
+    Relaxed,
+    Acquire,
+    Release,
+    Acq_Rel,
+    Seq_Cst,
+}
+
+// The operating system of the target. The target is the host.
+TARGET_OS :: Operating_System.Windows when ODIN_OS == .Windows else Operating_System.MacOS when ODIN_OS == .Darwin else Operating_System.Linux
 
 @(private)
 _t_invalid := Type{kind = .Invalid, name = "invalid", complete = true}
@@ -252,6 +273,10 @@ init_runtime_types :: proc(t: ^Table) {
         tag_members[i] = {name = name, value = i128(i)}
     }
     t.t_type_info_tag = new_enum(t, "TypeInfoTag", t_u32, tag_members)
+    os_members := []Enum_Member{{name = "Windows", value = 0}, {name = "Linux", value = 1}, {name = "MacOS", value = 2}}
+    t.t_operating_system = new_enum(t, "OperatingSystem", t_u8, slice.clone(os_members, t.allocator))
+    order_members := []Enum_Member{{name = "Relaxed", value = 0}, {name = "Acquire", value = 1}, {name = "Release", value = 2}, {name = "AcqRel", value = 3}, {name = "SeqCst", value = 4}}
+    t.t_memory_order = new_enum(t, "MemoryOrder", t_u8, slice.clone(order_members, t.allocator))
 
     ti := runtime_struct(t, "TypeInfo", {{name = "Type", type = t.t_type_info_tag}, {name = "RuntimeSize", type = t_s64}})
     t.t_type_info = ti
