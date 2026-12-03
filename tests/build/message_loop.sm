@@ -1,0 +1,71 @@
+// The message loop: @test procedures are collected from .Typechecked messages, and at
+// TypecheckedAllWeCan the build adds the missing runAllTests. The written program runs.
+// build-args: fast trace=2
+#import "Compiler";
+
+#run build();
+
+build :: () #compile_time {
+    setBuildOptionsDc(.{DoOutput = false});
+    for getBuildOptions().CompileTimeCommandLine  print("arg %\n", it);
+
+    w := compilerCreateWorkspace("tests");
+    compilerBeginIntercept(w);
+    addBuildString("main :: () {\n    print(\"main\\n\");\n    runAllTests();\n}\n", w);
+    addBuildString("addOne :: (x: s64) -> s64 @test { return x + 1; }\ntwice :: (x: s64) -> s64 @test { return x * 2; }\nhelper :: () {}\n", w);
+
+    tests: [..] string;
+    added := false;
+    for true {
+        msg := compilerWaitForMessage();
+        if msg.Workspace != w  print("wrong workspace\n");
+        if msg.Kind == {
+            case .Typechecked;
+                tc := cast(*MessageTypechecked) msg;
+                for tc.Declarations {
+                    if it.Kind == .Procedure && hasNote(it.Notes, "test")  arrayAdd(*tests, it.Name);
+                }
+            case .Phase;
+                p := cast(*MessagePhase) msg;
+                print("phase %\n", p.Phase);
+                if p.Phase == .TypecheckedAllWeCan && !added {
+                    added = true;
+                    code: [..] u8;
+                    addText(*code, "runAllTests :: () {\n");
+                    for tests {
+                        addText(*code, "    print(\"");
+                        addText(*code, it);
+                        addText(*code, " %\\n\", ");
+                        addText(*code, it);
+                        addText(*code, "(20));\n");
+                    }
+                    addText(*code, "}\n");
+                    text: string;
+                    text.Data = code.Data;
+                    text.Count = code.Count;
+                    addBuildString(text, w);
+                }
+            case .Complete;
+                print("complete failed=%\n", (cast(*MessageComplete) msg).Failed);
+                break;
+        }
+    }
+}
+
+addText :: (b: *[..] u8, s: string) {
+    for 0..<s.Count  arrayAdd(b, s[it]);
+}
+
+/* expected
+arg fast
+arg trace=2
+phase TypecheckedAllWeCan
+phase TypecheckedAllWeCan
+phase PreWriteExecutable
+phase PostWriteExecutable
+complete failed=false
+== tests
+main
+addOne 21
+twice 40
+*/

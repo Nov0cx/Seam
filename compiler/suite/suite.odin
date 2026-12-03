@@ -20,6 +20,7 @@ import "seam:compiler/llvm"
 import "seam:compiler/lower"
 import "seam:compiler/parser"
 import "seam:compiler/source"
+import "seam:compiler/workspace"
 
 Options :: struct {
     dir:            string,   // root directory holding run/ and error/ (default "tests")
@@ -39,6 +40,8 @@ Failure :: struct {
 Summary :: struct {
     run_total:     int,
     run_passed:    int,
+    build_total:   int,
+    build_passed:  int,
     error_total:   int,
     error_passed:  int,
     llvm_skipped:  bool,
@@ -106,6 +109,16 @@ run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator)
         }
     }
 
+    build_dir, _ := os.join_path({root_dir, "build"}, context.temp_allocator)
+    if os.is_directory(build_dir) {
+        for path, idx in collect_sm_files(build_dir, context.temp_allocator) {
+            s.build_total += 1
+            if run_one_build(&s, path, idx, have_clang, clang_exe, opts, allocator) {
+                s.build_passed += 1
+            }
+        }
+    }
+
     err_dir, _ := os.join_path({root_dir, "error"}, context.temp_allocator)
     if os.is_directory(err_dir) {
         err_files := collect_sm_files(err_dir, context.temp_allocator)
@@ -120,7 +133,7 @@ run_suite :: proc(opts: Options, out: io.Writer, allocator := context.allocator)
     for f in s.failures {
         fmt.wprintfln(out, "FAIL [%s] %s: %s", f.kind, f.path, f.message)
     }
-    fmt.wprintfln(out, "suite: %d/%d run, %d/%d error passed", s.run_passed, s.run_total, s.error_passed, s.error_total)
+    fmt.wprintfln(out, "suite: %d/%d run, %d/%d build, %d/%d error passed", s.run_passed, s.run_total, s.build_passed, s.build_total, s.error_passed, s.error_total)
     return s
 }
 
@@ -353,6 +366,104 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     return true
 }
 
+// Builds a metaprogram in tests/build. The compared output is the print output of its #run code,
+// then '== <file name without .exe>' and the output of each executable that a workspace wrote, then '== errors' and
+// the diagnostics. '// build-args: a b' gives CompileTimeCommandLine. Needs clang.
+@(private = "file")
+run_one_build :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, clang_exe: string, opts: Options, out_alloc: runtime.Allocator) -> bool {
+    if !have_clang {
+        return true
+    }
+    arena: vmem.Arena
+    if vmem.arena_init_growing(&arena) != nil {
+        add_failure(s, path, "io", "out of memory", out_alloc)
+        return false
+    }
+    defer vmem.arena_destroy(&arena)
+    alloc := vmem.arena_allocator(&arena)
+    context.allocator = alloc
+
+    file, load_err := source.load_file(path, alloc)
+    if load_err != nil {
+        add_failure(s, path, "io", fmt.tprintf("cannot read file: %v", load_err), out_alloc)
+        return false
+    }
+    expected, fmt_err := extract_expected_output(file.text, alloc)
+    if fmt_err != "" {
+        add_failure(s, path, "format", fmt_err, out_alloc)
+        return false
+    }
+
+    cli_args: []string
+    rest := file.text
+    for line in strings.split_lines_iterator(&rest) {
+        l := strings.trim_space(line)
+        if strings.has_prefix(l, "// build-args:") {
+            cli_args = strings.fields(l[len("// build-args:"):])
+        }
+    }
+
+    tmp, tmp_err := os.temp_directory(alloc)
+    if tmp_err != nil {
+        add_failure(s, path, "io", fmt.tprintf("cannot find the temporary directory: %v", tmp_err), out_alloc)
+        return false
+    }
+    out_dir, _ := os.join_path({tmp, fmt.tprintf("seam-build-%d-%d-%d", os.get_pid(), time.now()._nsec, idx)}, alloc)
+    if err := os.make_directory_all(out_dir); err != nil {
+        add_failure(s, path, "io", fmt.tprintf("cannot make '%s': %v", out_dir, err), out_alloc)
+        return false
+    }
+    defer os.remove_all(out_dir)
+    default_exe, _ := os.join_path({out_dir, workspace.output_file_name("default", .Executable)}, alloc)
+
+    out := strings.builder_make(alloc)
+    h: workspace.Host
+    workspace.init(&h, {
+        build        = {output_path = default_exe, clang_path = clang_exe, runtime_c = opts.runtime_c},
+        module_paths = opts.module_paths,
+        cli_args     = cli_args,
+        out_dir      = out_dir,
+        write        = true,
+        out          = &out,
+    }, alloc)
+    defer workspace.destroy(&h)
+
+    diags: diag.Diagnostics
+    diag.init(&diags, alloc)
+    def := workspace.add_default(&h, file)
+    workspace.run_until(&h, def, .Checked)
+    workspace.complete_all(&h)
+    workspace.write_diagnostics(&h, &diags)
+
+    for ws in h.workspaces {
+        if !ws.written || ws.output_type != .Executable {
+            continue
+        }
+        fmt.sbprintfln(&out, "== %s", strings.trim_suffix(os.base(ws.exe_path), ".exe"))
+        state, stdout, stderr, exec_err := os.process_exec({command = {ws.exe_path}}, alloc)
+        if exec_err != nil {
+            add_failure(s, path, "build", fmt.tprintf("cannot run '%s': %v", ws.exe_path, exec_err), out_alloc)
+            return false
+        }
+        text, _ := strings.replace_all(string(stdout), "\r\n", "\n", alloc)
+        strings.write_string(&out, text)
+        if state.exit_code != 0 {
+            fmt.sbprintfln(&out, "exit %d: %s", state.exit_code, strings.trim_space(string(stderr)))
+        }
+    }
+    if len(diags.list) > 0 {
+        dir, _ := os.split_path(path)
+        strings.write_string(&out, "== errors\n")
+        strings.write_string(&out, format_golden_diagnostics(&diags, dir, alloc))
+    }
+
+    if actual := strings.to_string(out); actual != expected {
+        add_failure(s, path, "build", fmt.tprintf("output mismatch\nexpected:\n%s\ngot:\n%s", expected, actual), out_alloc)
+        return false
+    }
+    return true
+}
+
 // Compiles c_path with clang into a static library in out_dir: <name>.lib made by llvm-lib on Windows,
 // <name>.a made by llvm-ar on other systems. The archive tool is next to clang.
 @(private = "file")
@@ -422,6 +533,10 @@ format_golden_diagnostics :: proc(diags: ^diag.Diagnostics, base_dir: string, al
     b := strings.builder_make(allocator)
     w := strings.to_writer(&b)
     for d in diags.list {
+        if d.file == nil {
+            diag.write(w, d)
+            continue
+        }
         rel      := normalize_diag_path(d.file.path, base_dir, context.temp_allocator)
         tmp_file := d.file^
         tmp_file.path = rel
