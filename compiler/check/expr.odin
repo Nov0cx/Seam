@@ -1195,6 +1195,10 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
         }
         return {mode = .Const, type = t, value = value}
     }
+    // An integer constant casts to a pointer constant with the same bits as a u64.
+    if x.mode == .Const && tu.kind == .Pointer && types.is_integer(from) {
+        return {mode = .Const, type = t, value = wrap(x.value.(i128), types.t_u64)}
+    }
     if types.is_untyped(from) && x.mode == .Const {
         value, ok := represent(c, x.value, from, t, n)
         if !ok {

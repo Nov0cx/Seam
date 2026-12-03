@@ -32,7 +32,7 @@ Const_Agg :: struct {
 // The zero value of the instruction type. Also for structs, arrays, strings and slices.
 Zero :: struct {}
 
-// A null pointer is Const_Int 0 with a pointer type.
+// A pointer constant is a Const_Int with a pointer type; null is 0. A procedure constant is only null.
 Value :: union {
     Reg,
     Const_Int,

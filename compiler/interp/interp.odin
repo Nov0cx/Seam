@@ -1438,7 +1438,10 @@ eval_scalar :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value, t: ^types.Ty
         if tu.kind == .Bool {
             return x.value != 0 ? 1 : 0
         }
-        if tu.kind == .Pointer || tu.kind == .Proc {
+        if tu.kind == .Pointer {
+            return u64(x.value)
+        }
+        if tu.kind == .Proc {
             return 0
         }
         return u64(x.value) & mask_for_size(int_base(t).size)
@@ -1470,7 +1473,9 @@ eval_addr :: proc(interp: ^Machine, frame: ^Frame, val: ir.Value) -> uintptr {
         return interp.globals[x]
     case ir.Reg:
         return uintptr(frame.regs[x].bits)
-    case ir.Const_Int, ir.Zero:
+    case ir.Const_Int:
+        return uintptr(x.value)
+    case ir.Zero:
         return 0
     }
     unreachable()

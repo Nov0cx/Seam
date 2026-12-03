@@ -1279,11 +1279,11 @@ check_value :: proc(pv: ^Proc_Verifier, val: Value, expected: ^types.Type) -> bo
     switch x in val {
     case Const_Int:
         #partial switch eu.kind {
-        case .Int, .Enum, .Relative_Ptr:
+        case .Int, .Enum, .Relative_Ptr, .Pointer:
             return true
         case .Bool:
             return x.value == 0 || x.value == 1
-        case .Pointer, .Proc:
+        case .Proc:
             return x.value == 0
         }
         return false
