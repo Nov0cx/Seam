@@ -17,6 +17,7 @@ import "seam:compiler/lexer"
 import "seam:compiler/llvm"
 import "seam:compiler/source"
 import "seam:compiler/suite"
+import "seam:compiler/workspace"
 
 USAGE :: `usage: seam <command> [args]
 
@@ -124,7 +125,22 @@ run :: proc(args: []string) -> int {
         defer if b.temp_dir != "" {
             os.remove_all(b.temp_dir)
         }
-        built := build_file(file, &diags, b.opts, b.paths, &timings)
+        h: workspace.Host
+        workspace.init(&h, {
+            build         = b.opts,
+            module_paths  = b.paths.modules,
+            library_paths = b.paths.libraries,
+            cli_args      = b.compile_time_args,
+            out_dir       = b.temp_dir == "" ? os.dir(b.opts.output_path) : "",
+            write         = true,
+            timed         = timings.enabled,
+        })
+        defer workspace.destroy(&h)
+        def := workspace.add_default(&h, file)
+        workspace.run_until(&h, def, .Checked)
+        workspace.complete_all(&h)
+        workspace.write_diagnostics(&h, &diags)
+        add_host_timings(&timings, &h)
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
@@ -132,10 +148,14 @@ run :: proc(args: []string) -> int {
         if timings.enabled {
             write_timings(os.to_stream(os.stderr), &timings)
         }
-        if !built || diags.error_count > 0 {
+        if diags.error_count > 0 {
             return 1
         }
         if command == "run" {
+            if !def.do_output {
+                fmt.eprintln("error: the program writes no executable to run (setBuildOptionsDc)")
+                return 1
+            }
             return run_executable(b.opts.output_path, b.program_args)
         }
         return 0
@@ -191,10 +211,12 @@ run :: proc(args: []string) -> int {
         if !loaded {
             return 1
         }
-        root := parse_timed(file, &diags, &timings)
-        if diags.error_count == 0 {
-            check_timed(file, root, &diags, &timings, context.allocator, check.Options{module_paths = paths.modules, library_paths = paths.libraries})
-        }
+        h: workspace.Host
+        check_program(&h, file, paths, &timings)
+        defer workspace.destroy(&h)
+        workspace.complete_all(&h)
+        workspace.write_diagnostics(&h, &diags)
+        add_host_timings(&timings, &h)
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
@@ -211,14 +233,16 @@ run :: proc(args: []string) -> int {
         if !loaded {
             return 1
         }
-        root := parse_timed(file, &diags, &timings)
+        h: workspace.Host
+        def := check_program(&h, file, paths, &timings)
+        defer workspace.destroy(&h)
         m: ^ir.Module
-        if diags.error_count == 0 {
-            checked := check_timed(file, root, &diags, &timings, context.allocator, check.Options{module_paths = paths.modules, library_paths = paths.libraries})
-            if diags.error_count == 0 {
-                m = lower_timed(file, checked, &timings)
-            }
+        if workspace.error_count(&h) == 0 {
+            m = lower_timed(file, def.checked, &timings)
         }
+        workspace.complete_all(&h)
+        workspace.write_diagnostics(&h, &diags)
+        add_host_timings(&timings, &h)
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
@@ -251,6 +275,45 @@ run :: proc(args: []string) -> int {
         write_timings(os.to_stream(os.stderr), &timings)
     }
     return diags.error_count > 0 ? 1 : 0
+}
+
+// Checks the program in file and completes the workspaces that its #run code makes, without output.
+// The default workspace stays checked, with its syntax tree.
+check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, timings: ^Timings) -> ^workspace.Workspace {
+    workspace.init(h, {module_paths = paths.modules, library_paths = paths.libraries, timed = timings.enabled})
+    def := workspace.add_default(h, file)
+    workspace.run_until(h, def, .Checked)
+    workspace.complete_created(h)
+    return def
+}
+
+// Adds the times that the workspaces collected.
+add_host_timings :: proc(timings: ^Timings, h: ^workspace.Host) {
+    if !timings.enabled {
+        return
+    }
+    ct := &h.timings.check
+    timings.files += ct.files
+    if ct.load > 0 || ct.files > 0 {
+        add_phase(&timings.load, ct.load)
+    }
+    if ct.lex > 0 {
+        add_phase(&timings.lex, ct.lex)
+    }
+    if ct.parse > 0 {
+        add_phase(&timings.parse, ct.parse)
+    }
+    add_phase(&timings.check, ct.check)
+    if ct.run > 0 {
+        add_phase(&timings.run, ct.run)
+    }
+    if h.timings.lower > 0 {
+        add_phase(&timings.lower, h.timings.lower)
+    }
+    if h.timings.backend > 0 {
+        add_phase(&timings.backend, h.timings.backend)
+        timings.llvm_timings = h.timings.llvm
+    }
 }
 
 // Runs the executable with the standard streams of the compiler and returns its exit code.
@@ -391,12 +454,13 @@ parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
 
 // The arguments of 'build' and 'run'.
 Build_Args :: struct {
-    path:         string,
-    opts:         llvm.Build_Options,
-    paths:        Search_Paths,
-    show_timings: bool,
-    program_args: []string, // run: the arguments after '--'
-    temp_dir:     string,   // run without -o: the directory of the executable, deleted after the run
+    path:              string,
+    opts:              llvm.Build_Options,
+    paths:             Search_Paths,
+    show_timings:      bool,
+    program_args:      []string, // run: the arguments after '--'
+    temp_dir:          string,   // run without -o: the directory of the executable, deleted after the run
+    compile_time_args: []string, // the arguments after '-' and before '--': CompileTimeCommandLine
 }
 
 parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok: bool) {
@@ -405,6 +469,13 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
     loop: for i := 0; i < len(args); i += 1 {
         a := args[i]
         switch a {
+        case "-":
+            end := i + 1
+            for end < len(args) && args[end] != "--" {
+                end += 1
+            }
+            b.compile_time_args = args[i + 1:end]
+            i = end - 1
         case "--":
             if command != "run" {
                 fmt.eprintfln("error: unknown %s flag '--'", command)
@@ -483,7 +554,7 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
         base := os.base(b.path)
         ext  := os.ext(base)
         stem := ext != "" ? base[:len(base) - len(ext)] : base
-        exe  := default_output_name(stem, b.opts.mode)
+        exe  := workspace.output_file_name(stem, b.opts.mode)
         b.opts.output_path = exe
         if command == "run" {
             // One directory per compiler process, so that two runs do not write the same files.
@@ -498,100 +569,6 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
     }
     b.paths = {mod_paths[:], lib_paths[:]}
     return b, true
-}
-
-// The output file name for stem in the convention of the host: foo.exe, foo.dll and foo.lib on
-// Windows; foo, libfoo.so (libfoo.dylib on macOS) and libfoo.a elsewhere.
-default_output_name :: proc(stem: string, mode: llvm.Build_Mode) -> string {
-    when ODIN_OS == .Windows {
-        switch mode {
-        case .Executable:
-            return fmt.aprintf("%s.exe", stem)
-        case .Shared_Library:
-            return fmt.aprintf("%s.dll", stem)
-        case .Static_Library:
-            return fmt.aprintf("%s.lib", stem)
-        }
-    } else {
-        switch mode {
-        case .Executable:
-            return stem
-        case .Shared_Library:
-            return fmt.aprintf("lib%s.%s", stem, ODIN_OS == .Darwin ? "dylib" : "so")
-        case .Static_Library:
-            return fmt.aprintf("lib%s.a", stem)
-        }
-    }
-    return stem
-}
-
-// Parses, checks, lowers and builds an executable or a library with one arena per phase.
-build_file :: proc(file: ^source.Source_File, diags: ^diag.Diagnostics, opts: llvm.Build_Options, paths: Search_Paths, timings: ^Timings) -> bool {
-    source_alloc := context.allocator
-
-    parse_arena: vmem.Arena
-    if vmem.arena_init_growing(&parse_arena) != nil {
-        fmt.eprintln("error: out of memory")
-        return false
-    }
-    parse_alive := true
-    defer if parse_alive {
-        vmem.arena_destroy(&parse_arena)
-    }
-
-    parse_alloc := vmem.arena_allocator(&parse_arena)
-    root        := parse_timed(file, diags, timings, parse_alloc)
-    if diags.error_count > 0 {
-        return true
-    }
-
-    check_arena: vmem.Arena
-    if vmem.arena_init_growing(&check_arena) != nil {
-        fmt.eprintln("error: out of memory")
-        return false
-    }
-    defer vmem.arena_destroy(&check_arena)
-
-    checked := check_timed(file, root, diags, timings, vmem.arena_allocator(&check_arena), check.Options{
-        module_paths     = paths.modules,
-        library_paths    = paths.libraries,
-        source_allocator = source_alloc,
-        parse_allocator  = parse_alloc,
-    })
-    if diags.error_count > 0 {
-        return true
-    }
-
-    ir_arena: vmem.Arena
-    if vmem.arena_init_growing(&ir_arena) != nil {
-        fmt.eprintln("error: out of memory")
-        return false
-    }
-    defer vmem.arena_destroy(&ir_arena)
-
-    m := lower_timed(file, checked, timings, vmem.arena_allocator(&ir_arena))
-
-    // The syntax tree is no longer needed once the IR is built.
-    vmem.arena_destroy(&parse_arena)
-    parse_alive = false
-
-    build_opts := opts
-    t0: time.Tick
-    if timings != nil && timings.enabled {
-        build_opts.timings = &timings.llvm_timings
-        t0 = time.tick_now()
-    }
-    err_msg, ok := llvm.build_module(m, diags, build_opts)
-    if timings != nil && timings.enabled {
-        add_phase(&timings.backend, time.tick_since(t0))
-    }
-    if !ok {
-        if err_msg != "" {
-            fmt.eprintfln("error: %s", err_msg)
-        }
-        return false
-    }
-    return true
 }
 
 // Parses one file or every .sm and .smi file below a directory.

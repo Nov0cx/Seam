@@ -61,9 +61,9 @@ error :: proc(d: ^Diagnostics, file: ^source.Source_File, span: source.Span, for
     add(d, .Error, file, span, format, ..args)
 }
 
-// Writes "path:line:col: error: message", the source line and a caret line.
+// Writes "path:line:col: error: message", the source line and a caret line. A diagnostic without
+// a file (a failed backend build) is "error: message".
 write :: proc(w: io.Writer, diag: Diagnostic) {
-    lc := source.line_col(diag.file, diag.span.lo)
     label: string
     switch diag.severity {
     case .Error:
@@ -73,6 +73,11 @@ write :: proc(w: io.Writer, diag: Diagnostic) {
     case .Note:
         label = "note"
     }
+    if diag.file == nil {
+        fmt.wprintf(w, "%s: %s\n", label, diag.message)
+        return
+    }
+    lc := source.line_col(diag.file, diag.span.lo)
     fmt.wprintf(w, "%s:%d:%d: %s: %s\n", diag.file.path, lc.line, lc.col, label, diag.message)
 
     line := source.line_text(diag.file, diag.span.lo)

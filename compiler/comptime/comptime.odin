@@ -19,9 +19,10 @@ DEFAULT_MAX_STEPS  :: 250_000_000
 DEFAULT_MAX_MEMORY :: 1 << 30
 
 State :: struct {
-    out:   io.Writer, // where print in #run code writes
-    opts:  interp.Options,
+    out:   io.Writer,      // where print in #run code writes
+    opts:  interp.Options, // opts.compiler runs #compiler calls
     cache: Foreign_Cache,
+    runs:  [dynamic]^Active_Run, // the #runs that run now; a #compiler call can start a nested one
 }
 
 // Sets the #run callback of opts. state must live until check_file returns; then call destroy.
@@ -59,7 +60,13 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     defer interp.machine_destroy(&mach)
     opts := state.opts
     opts.files = {find_file, s}
-    ok := interp.machine_init(&mach, m, diags, state.out, opts)
+    ok     := interp.machine_init(&mach, m, diags, state.out, opts)
+    active := Active_Run{mach = &mach, rm = &rm, session = s}
+    append(&state.runs, &active)
+    defer {
+        pop(&state.runs)
+        delete(active.type_infos)
+    }
     out: uintptr
     if ok && run.result != types.t_void {
         out = interp.machine_alloc(&mach, run.result.size, run.result.align)

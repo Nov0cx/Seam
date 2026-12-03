@@ -35,6 +35,7 @@ destroy :: proc(state: ^State) {
     }
     delete(state.cache.libs)
     delete(state.cache.symbols)
+    delete(state.runs)
 }
 
 // Finds the C function of p: in the dynamic form of each library of the program, then in the C runtime.
