@@ -552,7 +552,7 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
             return var_addr(l, e)
         }
         base := types.underlying(type_of(l, v.expr))
-        if base.kind == .String || base.kind == .Slice || base.kind == .Dynamic_Array {
+        if base.kind == .Slice || base.kind == .Dynamic_Array {
             return emit(l, {op = .Field_Addr, type = type_of(l, n), index = string_field(v)}, addr_of_operand(l, v.expr))
         }
         addr: ir.Value
@@ -638,7 +638,8 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
         if e, is_mod := l.checked.module_selectors[v]; is_mod {
             return e.kind == .Var
         }
-        return types.underlying(type_of(l, v.expr)).kind != .Array // a.data is a value
+        base_kind := types.underlying(type_of(l, v.expr)).kind
+        return base_kind != .Array && base_kind != .String // a.Data, s.Data and s.Count are values
     }
     return false
 }
@@ -889,8 +890,12 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     if fu == tu {
         return v
     }
-    if fu.kind == .Dynamic_Array && tu.kind == .Slice {
-        ptr_t := types.pointer_to(&l.checked.table, tu.elem)
+    is_slice_like :: proc(k: types.Kind) -> bool {
+        return k == .String || k == .Slice || k == .Dynamic_Array
+    }
+    if is_slice_like(fu.kind) && is_slice_like(tu.kind) {
+        elem  := tu.kind == .String ? types.t_u8 : tu.elem
+        ptr_t := types.pointer_to(&l.checked.table, elem)
         data  := emit(l, {op = .Extract, type = ptr_t, index = 0}, v)
         count := emit(l, {op = .Extract, type = types.t_s64, index = 1}, v)
         s     := temp_slot(l, to)

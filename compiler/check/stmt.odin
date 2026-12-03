@@ -337,6 +337,24 @@ check_assignable :: proc(c: ^Checker, x: Operand, n: ^ast.Node) -> bool {
             }
         }
     }
+    if idx, ok := n.derived.(^ast.Index); ok {
+        if bt, has := c.out.expr_types[idx.expr]; has {
+            if u := types.underlying(bt); u.kind == .String || u.kind == .Untyped_String {
+                error(c, n.span, "cannot assign to an element of a string; strings are immutable")
+                return false
+            }
+        }
+    }
+    if sel, ok := n.derived.(^ast.Selector); ok {
+        if bt, has := c.out.expr_types[sel.expr]; has {
+            if u := types.underlying(bt); u.kind == .String || u.kind == .Untyped_String {
+                if field, fok := sel.field.derived.(^ast.Ident); fok {
+                    error(c, n.span, "cannot assign to '.%s' of a string; strings are immutable", field.name)
+                    return false
+                }
+            }
+        }
+    }
     error(c, n.span, "cannot assign to this expression")
     return false
 }

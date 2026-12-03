@@ -401,10 +401,9 @@ main :: () {
     print("%:%:%:%:%:%\n", Greeting, Greeting.Count, Greeting[0], EmptyStr.Count, Counter, FnGlobal(7));
     print("%|%\n", Escaped, ("xyz")[1]);
 
-    // Mutate string fields in place via FieldAddr.
+    // Rebind string via slice.
     ms := "hello";
-    ms.Data += 1;
-    ms.Count -= 1;
+    ms = ms[1..<ms.Count];
     print("% %\n", ms, ms.Count);
 
     arr: [4] s32 = .[10, 20, 30, 40];
@@ -1276,9 +1275,7 @@ sumSquares :: (values: *s64, count: s64) -> s64 #export "lib_sum_squares" #c_cal
 }
 
 libIsSeam :: (name: *u8, count: s64) -> bool #export #c_call {
-    s: string;
-    s.Data = name;
-    s.Count = count;
+    s := cast(string) name[0..<count];
     return s == "seam";
 }
 

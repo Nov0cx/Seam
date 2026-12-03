@@ -411,10 +411,9 @@ main :: () {
     }
     print("%\n", acc);
 
-    // Mutate string fields in place via FieldAddr (advance past first byte).
+    // Rebind string via slice (advance past first byte).
     s := "hello";
-    s.Data += 1;
-    s.Count -= 1;
+    s = s[1..<s.Count];
     print("% %\n", s, s.Count);
 
     // Float NaN comparisons (f32 and f64).
@@ -879,4 +878,45 @@ keep :: () {
 
     x: i64
     testing.expect_value(t, machine_region(&mach, uintptr(&x), 8).kind, Region_Kind.None)
+}
+
+@(test)
+string_literal_read_only :: proc(t: ^testing.T) {
+    // Write through s.Data pointer traps.
+    expect_runtime_error(t, `
+main :: () {
+    s := "hello";
+    s.Data.* = 65;
+}
+`, 4, "write to read-only string memory")
+
+    // Write through cast([] u8) on a string literal traps.
+    expect_runtime_error(t, `
+main :: () {
+    b := cast([] u8) "hello";
+    b[1] = 65;
+}
+`, 4, "write to read-only string memory")
+
+    // Multi-byte write into string literal traps.
+    expect_runtime_error(t, `
+main :: () {
+    s := "hello world";
+    p := cast(*u32) s.Data;
+    p.* = 0;
+}
+`, 5, "write to read-only string memory")
+
+    // Writing to heap-allocated bytes viewed as a string still works.
+    expect_output(t, `
+main :: () {
+    buf: [..] u8;
+    arrayAdd(*buf, 97);
+    arrayAdd(*buf, 98);
+    s := cast(string) buf;
+    b := cast([] u8) s;
+    b[0] = 65;
+    print("%\n", s);
+}
+`, "Ab\n")
 }

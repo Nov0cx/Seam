@@ -291,7 +291,7 @@ modules/Gfx/
 | `f32` `f64` | Floating point |
 | `float` | The same type as `f32` |
 | `bool` | `true` or `false`, 1 byte |
-| `string` | `struct { Data: *u8; Count: s64; }`. Not zero terminated |
+| `string` | Immutable byte slice `{ Data: *u8; Count: s64; }`. Not zero terminated |
 | `void` | No value. `sizeOf(void)` is 0 |
 | `*T` | Pointer to `T`. `null` is the zero value |
 | `~T` / `~s16 T` | Jai-style relative pointer stored as a signed offset (`s32` by default) from its own address, for data files loaded with one read and no pointer fixups |
@@ -312,6 +312,8 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
 **Array `.Count` and bounds checks.** On a fixed array `[N] T`, `a.Count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.Count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
+
+**Strings.** A `string` is immutable. Indexing `s[i]` returns a `u8` value; `s[i] = b` and `*s[i]` are compile errors. The fields `s.Data` and `s.Count` are read-only values; assigning to them or taking their address is a compile error. String literals live in read-only memory, and writing to string literal memory through a pointer traps in the interpreter and in compiled builds. Ordinary code builds strings with `StringBuilder`. At low-level boundaries, `cast(string) bytes` converts `[] u8` or `[..] u8` to `string` without copying (from a pointer and length, slice first: `cast(string) ptr[0..<count]`), and `cast([] u8) s` views the bytes of a `string` as `[] u8`. Slicing `s[lo..<hi]` returns a `string`.
 
 **Integer arithmetic, division and shifts.** Signed and unsigned addition, subtraction, multiplication and negation wrap at the type width. Integer division and remainder by zero trap with a runtime error in both debug and release builds and in the interpreter. Signed `min / -1` wraps to `min` and `min % -1` gives `0` in all builds and in the interpreter. A constant shift count outside `0..<bits` is a compile error. At runtime, a shift count less than `0` or at or above the bit width traps in debug builds and in the interpreter; release builds mask the shift count with `count & (bits - 1)`.
 
@@ -1296,6 +1298,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Memory order | `MemoryOrder` of the `Thread` module (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
 | Threads in `#run` | An error |
+| Immutable strings | `s[i]`, `s.Data` and `s.Count` are read-only values; string literals live in read-only memory and writes trap in the interpreter; ordinary code builds strings with `StringBuilder`; `cast(string)` converts `[] u8` or `[..] u8` to `string`, and `cast([] u8)` views a `string` as bytes |
 
 **Open**
 

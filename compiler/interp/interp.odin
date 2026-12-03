@@ -105,6 +105,8 @@ Machine :: struct {
     stack_arena:    vmem.Arena,
     globals:        []uintptr,
     string_ptrs:    []uintptr,
+    strings_start:  uintptr,
+    strings_end:    uintptr,
     layouts:        []Proc_Layout,
     frames:         [dynamic]Frame,
     resolver:       Foreign_Resolver,
@@ -273,19 +275,30 @@ init_module :: proc(interp: ^Machine) -> bool {
     m     := interp.m
     alloc := vmem.arena_allocator(&interp.data_arena)
 
-    // String constants in real host memory.
+    // String constants in one contiguous block of real host memory.
     interp.string_ptrs = make([]uintptr, len(m.strings), alloc)
-    for s, i in m.strings {
-        if len(s) == 0 {
-            continue
-        }
-        buf, err := mem.alloc_bytes(len(s), 1, alloc)
+    total_str := 0
+    for s in m.strings {
+        total_str += len(s)
+    }
+    if total_str > 0 {
+        buf, err := mem.alloc_bytes(total_str, 1, alloc)
         if err != nil {
             diag.error(interp.diags, m.file, {0, 0}, "out of memory")
             return false
         }
-        copy(buf, s)
-        interp.string_ptrs[i] = uintptr(raw_data(buf))
+        base := uintptr(raw_data(buf))
+        interp.strings_start = base
+        interp.strings_end = base + uintptr(total_str)
+        pos := 0
+        for s, i in m.strings {
+            if len(s) == 0 {
+                continue
+            }
+            copy(buf[pos:], s)
+            interp.string_ptrs[i] = base + uintptr(pos)
+            pos += len(s)
+        }
     }
 
     // Pass 1: lay out all globals in real host memory so forward references resolve.
@@ -617,6 +630,8 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             t := instr.type
             if t.size == 0 {
                 // Nothing to write for zero-size types.
+            } else if !check_writable(interp, addr, t.size, instr.span) {
+                return false
             } else if is_aggregate(t) {
                 store_aggregate(interp, frame, addr, instr.args[1], t)
             } else {
@@ -724,6 +739,9 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                     arr.data = uintptr(raw_data(buf))
                 }
                 arr.allocated = new_cap
+                if !check_writable(interp, addr, size_of(Raw_Dyn_Array), instr.span) {
+                    return false
+                }
                 mem.copy(rawptr(addr), &arr, size_of(Raw_Dyn_Array))
                 if !check_memory(interp, instr.span) {
                     return false
@@ -734,6 +752,9 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             addr := eval_addr(interp, frame, instr.args[0])
             if addr == 0 {
                 return runtime_error(interp, instr.span, "null pointer dereference")
+            }
+            if !check_writable(interp, addr, size_of(Raw_Dyn_Array), instr.span) {
+                return false
             }
             mem.zero(rawptr(addr), size_of(Raw_Dyn_Array))
 
@@ -820,6 +841,14 @@ exec_loop :: proc(interp: ^Machine) -> bool {
 }
 
 @(private = "file")
+check_writable :: proc(interp: ^Machine, addr: uintptr, size: int, span: source.Span) -> bool {
+    if addr < interp.strings_end && size > 0 && addr + uintptr(size) > interp.strings_start {
+        return runtime_error(interp, span, "write to read-only string memory")
+    }
+    return true
+}
+
+@(private = "file")
 exec_atomic :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
     addr := eval_addr(interp, frame, instr.args[0])
     if addr == 0 {
@@ -827,6 +856,9 @@ exec_atomic :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
     }
     t    := instr.op == .Atomic_Cmpxchg ? instr.type.results[0] : instr.type
     size := t.size
+    if instr.op != .Atomic_Load && !check_writable(interp, addr, size, instr.span) {
+        return false
+    }
     mask := mask_for_size(size)
     old: u64
     mem.copy(&old, rawptr(addr), size)

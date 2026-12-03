@@ -707,6 +707,24 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
             }
             return {mode = .Value, type = types.pointer_to(&c.out.table, x.type)}
         }
+        if idx, ok := v.expr.derived.(^ast.Index); ok {
+            if bt, has := c.out.expr_types[idx.expr]; has {
+                if u := types.underlying(bt); u.kind == .String || u.kind == .Untyped_String {
+                    error(c, v.expr.span, "cannot take the address of an element of a string; strings are immutable")
+                    return invalid()
+                }
+            }
+        }
+        if sel, ok := v.expr.derived.(^ast.Selector); ok {
+            if bt, has := c.out.expr_types[sel.expr]; has {
+                if u := types.underlying(bt); u.kind == .String || u.kind == .Untyped_String {
+                    if field, fok := sel.field.derived.(^ast.Ident); fok {
+                        error(c, v.expr.span, "cannot take the address of '.%s' of a string; strings are immutable", field.name)
+                        return invalid()
+                    }
+                }
+            }
+        }
         error(c, v.expr.span, "cannot take the address of this value")
         return invalid()
     case .Xx:
@@ -1202,6 +1220,13 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
     if x.mode == .Const && tu.kind == .Pointer && types.is_integer(from) {
         return {mode = .Const, type = t, value = wrap(x.value.(i128), types.t_u64)}
     }
+    // Casting a string (including a constant or untyped string) to [] u8 gives a runtime slice value.
+    if (from.kind == .Untyped_String || types.underlying(from).kind == .String) && tu.kind == .Slice && tu.elem == types.t_u8 {
+        if from.kind == .Untyped_String {
+            finalize(c, &x, n)
+        }
+        return {mode = .Value, type = t}
+    }
     if types.is_untyped(from) && x.mode == .Const {
         value, ok := represent(c, x.value, from, t, n)
         if !ok {
@@ -1250,6 +1275,10 @@ can_cast :: proc(from, to: ^types.Type) -> bool {
     case fu.kind == .Relative_Ptr && tu.kind == .Int:
         return true
     case fu.kind == .Pointer && word_int(tu), word_int(fu) && tu.kind == .Pointer:
+        return true
+    case fu.kind == .String && tu.kind == .Slice && tu.elem == types.t_u8:
+        return true
+    case (fu.kind == .Slice || fu.kind == .Dynamic_Array) && fu.elem == types.t_u8 && tu.kind == .String:
         return true
     }
     return false
@@ -2338,6 +2367,9 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
         }
         if x.mode == .Const {
             finalize(c, &x, v.expr)
+            mode = .Value
+        }
+        if tu.kind == .String || tu.kind == .Untyped_String {
             mode = .Value
         }
         switch field.name {
