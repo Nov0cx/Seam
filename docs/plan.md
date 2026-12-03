@@ -321,7 +321,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
-- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`
+- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
