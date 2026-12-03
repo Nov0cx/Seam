@@ -1461,7 +1461,10 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     target_lit  := poly_lit != nil ? poly_lit : direct_proc_lit(l, callee_node)
     target_info := target_lit != nil ? l.checked.lits[target_lit] : nil
     fields      := target_lit != nil ? target_lit.type.params : nil
-    do_inline   := target_info != nil && (force_inline || target_info.force_inline) && can_inline(l, target_lit)
+    if target_info != nil && target_info.compiler_proc != .None {
+        return lower_compiler_call(l, v, target_info, fields, t)
+    }
+    do_inline := target_info != nil && (force_inline || target_info.force_inline) && can_inline(l, target_lit)
 
     callee: ir.Value
     pt: ^types.Type
@@ -1714,6 +1717,37 @@ lower_compiler_report :: proc(l: ^Lowerer, v: ^ast.Call) {
         return emit(l, {op = .Load, type = t}, emit(l, {op = .Field_Addr, type = t, index = index}, s))
     }
     emit(l, {op = .Compiler_Report, type = types.t_void}, message, field(l, s, 0, types.t_string), field(l, s, 1, types.t_s64), field(l, s, 2, types.t_s64))
+}
+
+// A call of a #compiler procedure: each argument and the result go through a slot.
+@(private)
+lower_compiler_call :: proc(l: ^Lowerer, v: ^ast.Call, info: ^check.Proc_Info, fields: []^ast.Field, t: ^types.Type) -> ir.Value {
+    pt   := info.type
+    vals := make([]ir.Value, len(pt.params), context.temp_allocator)
+    plan := l.checked.call_plans[v]
+    for ev in plan.evals {
+        vals[ev.param_index] = lower_expr(l, ev.expr)
+    }
+    for pi in plan.defaults {
+        vals[pi] = lower_default_arg(l, v, fields[pi].default_value, pt.params[pi])
+    }
+    has_result := t != nil && t != types.t_void
+    args       := make([]ir.Value, len(pt.params) + (has_result ? 1 : 0), context.temp_allocator)
+    for val, i in vals {
+        s := temp_slot(l, pt.params[i])
+        emit(l, {op = .Store, type = pt.params[i]}, s, val)
+        args[i] = s
+    }
+    result: ir.Value
+    if has_result {
+        result = temp_slot(l, t)
+        args[len(args) - 1] = result
+    }
+    emit(l, {op = .Compiler_Call, type = types.t_void, index = int(info.compiler_proc)}, ..args)
+    if !has_result {
+        return nil
+    }
+    return emit(l, {op = .Load, type = t}, result)
 }
 
 // The Type value of t.

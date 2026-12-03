@@ -267,7 +267,7 @@ new_directive :: proc(p: ^Parser, name: string, lo: u32) -> ^ast.Directive {
 @(private)
 is_proc_directive :: proc(name: string) -> bool {
     switch name {
-    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "cold", "symmetric":
+    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "compiler", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "cold", "symmetric":
         return true
     }
     return false

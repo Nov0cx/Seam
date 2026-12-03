@@ -501,11 +501,15 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     case .Type:
         return {mode = .Type, type = e.type}
     case .Proc:
-        if e.proc_lit != nil && is_compile_time_lit(e.proc_lit) && (c.proc_info == nil || !c.proc_info.is_run && !c.proc_info.compile_time) {
+        if e.proc_lit != nil && is_compile_time_lit(e.proc_lit) && !in_compile_time_code(c) {
             error(c, use_node.span, "'%s' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it", use_node.name)
             if !c.yielded {
                 diag.add(c.diags, .Note, e.file, e.span, "'%s' is declared here", e.name)
             }
+            return invalid()
+        }
+        if info := c.out.lits[e.proc_lit]; info != nil && info.compiler_proc != .None && !is_callee(c, use_node) {
+            error(c, use_node.span, "'%s' is a #compiler procedure. It can only be called, not used as a value", use_node.name)
             return invalid()
         }
         return {mode = .Value, type = e.type}
@@ -551,6 +555,31 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Var, type = e.type}
     }
     return invalid()
+}
+
+// True in #run code, in #compile_time procedures and in the default values of their parameters.
+@(private)
+in_compile_time_code :: proc(c: ^Checker) -> bool {
+    return c.compile_time_sig || c.proc_info != nil && (c.proc_info.is_run || c.proc_info.compile_time)
+}
+
+// True when n is the callee of the call that is checked now.
+@(private)
+is_callee :: proc(c: ^Checker, n: ^ast.Ident) -> bool {
+    for callee := c.callee; callee != nil; {
+        if callee == n {
+            return true
+        }
+        #partial switch x in callee.derived {
+        case ^ast.Paren:
+            callee = x.expr
+        case ^ast.Selector:
+            callee = x.field
+        case:
+            return false
+        }
+    }
+    return false
 }
 
 @(private)
@@ -1237,7 +1266,10 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
 
+    saved_callee := c.callee
+    c.callee = v.expr
     callee := check_expr(c, v.expr, nil)
+    c.callee = saved_callee
     #partial switch callee.mode {
     case .Invalid:
         for arg in v.args {
@@ -1755,7 +1787,7 @@ check_compiles :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
 // compilerReport(message: string, loc := #caller_location)
 @(private)
 check_compiler_report :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
-    if c.proc_info == nil || !c.proc_info.is_run && !c.proc_info.compile_time {
+    if !in_compile_time_code(c) {
         error(c, v.span, "'compilerReport' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it")
     }
     if len(v.args) != 1 && len(v.args) != 2 {

@@ -851,6 +851,7 @@ APISpec :: struct {
 ```
 // Compiler module (types)
 Workspace                 :: #type,distinct s64;
+CURRENT_WORKSPACE         :: cast(Workspace) 0;
 BuildOutputType           :: enum u32 { Executable; DynamicLibrary; StaticLibrary; NoOutput; }
 OptimizationLevel         :: enum u32 { Debug; Optimized; }
 BuildOptions              :: struct { OutputType: BuildOutputType; OutputExecutableName: string;  // no extension
@@ -873,7 +874,7 @@ MessageComplete           :: struct { using Base: Message; Failed: bool; }
 | --- | --- |
 | `compilerCreateWorkspace(name := "") -> Workspace` | New workspace |
 | `getCurrentWorkspace() -> Workspace` | The workspace of the running `#run` |
-| `getBuildOptions(w := getCurrentWorkspace()) -> BuildOptions` | Options of `w` |
+| `getBuildOptions(w := CURRENT_WORKSPACE) -> BuildOptions` | Options of `w`; `CURRENT_WORKSPACE` is the workspace of the running `#run` |
 | `setBuildOptions(opts, w)` | Options of a created workspace, before it compiles |
 | `setBuildOptionsDc(opts: BuildOptionsDuringCompile)` | Options of the current workspace |
 | `setOptimization(opts: *BuildOptions, level)` | Sets `opts.Optimization` |

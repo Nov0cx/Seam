@@ -101,6 +101,7 @@ Op :: enum u8 {
     Shift_Check,        // args[0] count, type is count type, index is target bit width (8/16/32/64)
     Assert_Check,       // args[0] cond (bool), optional args[1] msg (string); type is bool
     Compiler_Report,    // args: message (string), file (string), line (s64), column (s64); only in compile-time code
+    Compiler_Call,      // a #compiler procedure, Compiler_Proc in index; args: the address of each argument, then of the result; only in compile-time code
 
     // Dynamic array storage operations.
     Array_Reserve, // args[0] addr of [..] T, args[1] new_cap (s64); type is [..] T
@@ -115,6 +116,36 @@ Op :: enum u8 {
     Br_If, // args[0] cond, then_block, else_block
     Ret,   // args are the results
     Unreachable,
+}
+
+// The #compiler procedures of the Compiler module.
+Compiler_Proc :: enum u8 {
+    None,
+    Create_Workspace,     // (name: string) -> Workspace
+    Current_Workspace,    // () -> Workspace
+    Get_Build_Options,    // (w: Workspace) -> BuildOptions
+    Set_Build_Options,    // (opts: BuildOptions, w: Workspace)
+    Set_Build_Options_Dc, // (opts: BuildOptionsDuringCompile)
+    Add_Build_File,       // (path: string, w: Workspace)
+    Add_Build_String,     // (text: string, w: Workspace)
+    Begin_Intercept,      // (w: Workspace)
+    End_Intercept,        // (w: Workspace)
+    Wait_For_Message,     // () -> *Message
+}
+
+// The Seam name of each #compiler procedure.
+COMPILER_PROC_NAMES := [Compiler_Proc]string{
+    .None                 = "",
+    .Create_Workspace     = "compilerCreateWorkspace",
+    .Current_Workspace    = "getCurrentWorkspace",
+    .Get_Build_Options    = "getBuildOptions",
+    .Set_Build_Options    = "setBuildOptions",
+    .Set_Build_Options_Dc = "setBuildOptionsDc",
+    .Add_Build_File       = "addBuildFile",
+    .Add_Build_String     = "addBuildString",
+    .Begin_Intercept      = "compilerBeginIntercept",
+    .End_Intercept        = "compilerEndIntercept",
+    .Wait_For_Message     = "compilerWaitForMessage",
 }
 
 Cmp_Kind :: enum u8 {
@@ -307,7 +338,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

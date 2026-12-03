@@ -21,12 +21,20 @@ File_Resolver :: struct {
     data: rawptr,
 }
 
+// Runs a #compiler procedure. args are the addresses of the arguments, then of the result.
+// Errors go to the machine through call_error; the call returns false after one.
+Compiler_Handler :: struct {
+    call: proc(data: rawptr, mach: ^Machine, id: ir.Compiler_Proc, args: []uintptr, span: source.Span) -> bool,
+    data: rawptr,
+}
+
 Options :: struct {
     max_call_depth: int,              // 0 uses DEFAULT_MAX_CALL_DEPTH
     max_steps:      i64,              // executed instructions; 0: no limit
     max_memory:     int,              // bytes of globals, strings and dynamic arrays; 0: no limit
     resolver:       Foreign_Resolver, // #foreign calls; without resolve they are an error
     files:          File_Resolver,    // the files of compilerReport locations
+    compiler:       Compiler_Handler, // #compiler calls; without call they are an error
 }
 @(private = "file")
 Raw_Slice :: struct {
@@ -101,6 +109,7 @@ Machine :: struct {
     frames:         [dynamic]Frame,
     resolver:       Foreign_Resolver,
     files:          File_Resolver,
+    compiler:       Compiler_Handler,
     foreign_fns:    map[ir.Proc_Ref]rawptr,
 }
 
@@ -148,6 +157,7 @@ machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, ou
         max_memory     = opts.max_memory,
         resolver       = opts.resolver,
         files          = opts.files,
+        compiler       = opts.compiler,
     }
     if vmem.arena_init_growing(&mach.data_arena) != nil || vmem.arena_init_growing(&mach.stack_arena) != nil {
         diag.error(diags, m.file, {0, 0}, "out of memory")
@@ -737,6 +747,21 @@ exec_loop :: proc(interp: ^Machine) -> bool {
 
         case .Compiler_Report:
             return exec_compiler_report(interp, frame, instr)
+
+        case .Compiler_Call:
+            id := ir.Compiler_Proc(instr.index)
+            if interp.compiler.call == nil {
+                return runtime_error(interp, instr.span, "'%s' needs a build of a program; this compiler command has no workspaces", ir.COMPILER_PROC_NAMES[id])
+            }
+            // On the stack: the handler can run a whole compilation, which can free temp memory.
+            addrs: [8]uintptr
+            assert(len(instr.args) <= len(addrs))
+            for arg, i in instr.args {
+                addrs[i] = eval_addr(interp, frame, arg)
+            }
+            if !interp.compiler.call(interp.compiler.data, interp, id, addrs[:len(instr.args)], instr.span) {
+                return false
+            }
 
         case .Assert_Check:
             cond := eval_scalar(interp, frame, instr.args[0], types.t_bool)
@@ -1387,6 +1412,11 @@ field_offset :: proc(base: ^types.Type, index: int) -> int {
     }
     // String, Slice and Dynamic_Array: data at 0, count at 8, allocated at 16.
     return index * 8
+}
+
+// A compile error at span in the running procedure, for a Compiler_Handler. Returns false.
+call_error :: proc(mach: ^Machine, span: source.Span, format: string, args: ..any) -> bool {
+    return runtime_error(mach, span, format, ..args)
 }
 
 @(private)

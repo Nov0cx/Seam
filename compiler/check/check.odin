@@ -9,6 +9,7 @@ import "core:time"
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
+import "seam:compiler/ir"
 import "seam:compiler/source"
 import "seam:compiler/types"
 
@@ -201,8 +202,9 @@ Proc_Info :: struct {
     poly_depth:      int,    // instantiation nesting depth
     inst_file:       ^source.Source_File,
     inst_span:       source.Span,
-    foreign_name:    string, // the C symbol of a #foreign procedure; it has no body
-    export_name:     string, // the C symbol of an #export procedure
+    foreign_name:    string,           // the C symbol of a #foreign procedure; it has no body
+    compiler_proc:   ir.Compiler_Proc, // a #compiler procedure; it has no body
+    export_name:     string,           // the C symbol of an #export procedure
     body_state:      Body_State,
     is_run:          bool, // the frame of #run code
     compile_time:    bool, // #compile_time: only #run code and other #compile_time procedures use it
@@ -360,15 +362,16 @@ Checked_File :: struct {
 // Per-location cursor saved and restored across lazy resolution and procedure bodies.
 @(private)
 Check_Context :: struct {
-    file:        ^source.Source_File,
-    file_scope:  ^Scope,
-    scope:       ^Scope,
-    module:      ^Module,
-    proc_info:   ^Proc_Info,
-    loop_depth:  int,
-    defer_depth: int,
-    has_context: bool, // false at file scope and in #c_call procedures outside of push_context
-    c_call_sig:  bool, // checking the parameters of a #c_call procedure
+    file:             ^source.Source_File,
+    file_scope:       ^Scope,
+    scope:            ^Scope,
+    module:           ^Module,
+    proc_info:        ^Proc_Info,
+    loop_depth:       int,
+    defer_depth:      int,
+    has_context:      bool, // false at file scope and in #c_call procedures outside of push_context
+    c_call_sig:       bool, // checking the parameters of a #c_call procedure
+    compile_time_sig: bool, // checking the parameters of a #compile_time procedure
 }
 
 @(private)
@@ -419,6 +422,7 @@ Checker :: struct {
     trial_call:          ^ast.Call,
     trial_cost:          int,
     index_addr:          ^ast.Index,           // the Index node that must give an address ('*a[i]', 'a[i] += v')
+    callee:              ^ast.Node,            // the callee expression while check_call checks it
     poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
     // Implicit context.
     add_contexts:        [dynamic]Pending_Add_Context,
@@ -836,6 +840,10 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         resolve_foreign_proc(c, e, pt, declared)
         return
     }
+    if pt, is_pt := value.derived.(^ast.Proc_Type); is_pt && has_proc_directive(pt, "compiler") {
+        resolve_compiler_proc(c, e, pt, declared)
+        return
+    }
 
     // A procedure: the type comes from the signature, the body is checked later.
     if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
@@ -1196,7 +1204,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
 }
 
 @(private)
-check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_foreign := false) -> ^types.Type {
+check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_foreign := false, is_compiler := false) -> ^types.Type {
     if !is_def && !c.in_poly_sig && is_poly_proc_type(pt) {
         error(c, pt.span, "a procedure type cannot be polymorphic")
         return types.t_invalid
@@ -1233,8 +1241,16 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
-        if d.name == "compile_time" {
+        if d.name == "compiler" {
             if is_def {
+                error(c, d.span, "a #compiler procedure cannot have a body")
+            } else if !is_compiler {
+                error(c, d.span, "'#compiler' is only allowed on a procedure constant")
+            }
+            continue
+        }
+        if d.name == "compile_time" {
+            if is_def || is_compiler {
                 compile_time_d = d
             } else {
                 error(c, d.span, "'#compile_time' is only allowed on a procedure definition")
@@ -1254,9 +1270,9 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
         error(c, compile_time_d.span, "a #compile_time procedure cannot be #c_call")
     }
     // Default values are evaluated in the caller; a #c_call procedure has no context for them.
-    saved_has_context, saved_c_call_sig := c.has_context, c.c_call_sig
-    c.has_context, c.c_call_sig = !is_c_call, is_c_call
-    defer c.has_context, c.c_call_sig = saved_has_context, saved_c_call_sig
+    saved_has_context, saved_c_call_sig, saved_compile_time_sig := c.has_context, c.c_call_sig, c.compile_time_sig
+    c.has_context, c.c_call_sig, c.compile_time_sig = !is_c_call, is_c_call, compile_time_d != nil
+    defer c.has_context, c.c_call_sig, c.compile_time_sig = saved_has_context, saved_c_call_sig, saved_compile_time_sig
     params      := make([]^types.Type, len(pt.params), context.temp_allocator)
     is_variadic := false
     c_variadic  := false
@@ -1333,6 +1349,68 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
         results = nil
     }
     return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call, c_variadic = c_variadic)
+}
+
+// name :: (...) #compile_time #compiler; a procedure of the Compiler module that the compiler implements.
+@(private)
+resolve_compiler_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, declared: ^types.Type) {
+    dir := find_proc_directive(pt, "compiler")
+    if e.module == nil || e.module.name != "Compiler" {
+        error(c, dir.span, "'#compiler' is only allowed in the Compiler module")
+        return
+    }
+    id := ir.Compiler_Proc.None
+    for name, p in ir.COMPILER_PROC_NAMES {
+        if p != .None && name == e.name {
+            id = p
+            break
+        }
+    }
+    if id == .None {
+        error(c, e.span, "the compiler has no procedure '%s'", e.name)
+        return
+    }
+    if is_poly_proc_type(pt) {
+        error(c, pt.span, "a #compiler procedure cannot be polymorphic")
+        return
+    }
+    if find_proc_directive(pt, "compile_time") == nil {
+        error(c, dir.span, "a #compiler procedure must be #compile_time")
+    }
+    t := check_proc_type(c, pt, is_compiler = true)
+    if c.yielded {
+        return
+    }
+    if t.kind != .Proc {
+        return
+    }
+
+    lit := new(ast.Proc_Lit)
+    lit.derived = lit
+    lit.span = pt.span
+    lit.type = pt
+    info := new(Proc_Info)
+    info.lit = lit
+    info.file = c.file
+    info.file_scope = c.file_scope
+    info.scope = c.scope
+    info.module = c.module
+    info.type = t
+    info.compiler_proc = id
+    info.compile_time = true
+    info.body_state = .Done
+    c.out.lits[lit] = info
+
+    e.kind = .Proc
+    e.proc_lit = lit
+    e.type = t
+    if declared != nil && declared != t {
+        error(c, e.decl.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(t))
+    }
+    if e.overload_set != nil {
+        name_overload(e, info)
+    }
+    check_duplicate_overload(c, e)
 }
 
 // name :: (...) #foreign lib ["symbol"]; a procedure without a body that calls a C function.
