@@ -99,6 +99,49 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 
 The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it.
 
+### Seam ABI
+
+The Seam ABI is the calling convention of every procedure that is not `#c_call`: direct calls, calls through procedure values, interface procedures of `#dynamic` libraries and plugins. The LLVM backend and the x86-64 backend use the same rules, so their objects link together. `#c_call` and `#foreign` procedures keep the C rules of the target (see "C interop"). The interpreter does not use the Seam ABI.
+
+The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits each value into its parts and passes them as scalars, so the ABI does not depend on how LLVM lowers aggregates.
+
+**Parts.** The layout of a value is divided into 8-byte parts. A value of 1 to 16 bytes has one or two parts.
+
+| Rule | Detail |
+| --- | --- |
+| Class | A part that holds only `f32` and `f64` bytes (of any struct field, array element or union member) is SSE. Every other part is INTEGER. Padding bytes do not change the class |
+| Scalars | Integers, `bool`, enums and pointers are one INTEGER part. `f32` and `f64` are one SSE part. `string`, slices and `Any` are two INTEGER parts |
+| Size 0 | A zero-size value has no parts and uses no register and no stack |
+| Upper bits | In a register or a stack slot, the bits above the size of the part are undefined. The callee does not read them |
+| Large values | A value larger than 16 bytes is not split. It is passed as a pointer (one INTEGER part) |
+
+**Parameters.**
+
+- Parameters are assigned from left to right, one part at a time. A part goes into the next free register of its class. When no register of its class is free, the part goes on the stack. A value can have one part in a register and one part on the stack.
+- Each stack part uses one 8-byte slot. Stack slots are in parameter order, from the lowest address.
+- A parameter larger than 16 bytes is passed as a read-only pointer to the value of the caller. The callee copies the value only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee.
+- `..T` parameters are a slice: two INTEGER parts.
+
+**Results.**
+
+- A procedure can return two INTEGER parts (RAX, then RDX) and two SSE parts (XMM0, then XMM1). The parts of the results are assigned from left to right.
+- A result that is larger than 16 bytes, or whose parts do not fit in the free result registers, is written through a hidden pointer to its destination: the variable of `x := f()`, or the result destination of the caller for `return f()`. There is no temporary copy. When the destination can be read during the call (an assignment to an existing variable), the caller passes a temporary.
+- The hidden result pointers are the first parameters, in result order, before the declared parameters. The callee does not return the pointer in RAX.
+
+**Context.** The context pointer is not a parameter in the order above. It is in R13 on entry and R13 is callee-saved, so the caller does not reload it after a call (LLVM `swiftself`).
+
+**Registers.**
+
+| | Windows x64 | System V (Linux) |
+| --- | --- | --- |
+| Argument registers | Four positional slots: RCX/XMM0, RDX/XMM1, R8/XMM2, R9/XMM3. Each part uses the next slot: the integer register of the slot for INTEGER, the XMM register for SSE | INTEGER: RDI, RSI, RDX, RCX, R8, R9. SSE: XMM0 to XMM7. Separate counters for the two classes |
+| Result registers | RAX, RDX; XMM0, XMM1 | RAX, RDX; XMM0, XMM1 |
+| Context | R13 | R13 |
+| Callee-saved | RBX, RBP, RDI, RSI, R12 to R15, XMM6 to XMM15 | RBX, RBP, R12 to R15 |
+| Stack | 16-byte aligned at the call. The caller reserves 32 bytes of shadow space above the return address; stack parts start after it | 16-byte aligned at the call. Stack parts start at the return address + 8. 128-byte red zone |
+
+**Cold procedures.** A `#cold` procedure uses LLVM `coldcc` (`preserve_most`): it saves more registers than the table shows, so its callers keep their values in registers across the call. The argument and result rules do not change.
+
 ## Naming
 
 The compiler does not enforce these names. All code in this repository and all built-in names use them.
@@ -1270,6 +1313,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`, passed in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`) so it does not use an argument register; writes are visible to the caller, as in Jai |
 | Seam calling convention | One convention for all Seam procedures per platform: the Windows x64 register rules on Windows (more saved XMM registers), System V on Linux. No choice by signature: a Windows procedure that calls a System V procedure saves XMM6 to XMM15, RSI and RDI |
+| Seam ABI | Values split into 8-byte INTEGER or SSE parts, passed as scalars (no LLVM aggregates); one part at a time into the next free register, else the stack; parameters larger than 16 bytes as a read-only pointer to the caller's value; results in RAX, RDX, XMM0, XMM1, else through hidden pointers to the destination as the first parameters; context in R13. Rules in "Seam ABI" |
 | `push_context` | Aliases an addressable operand; copies any other value |
 | `#add_context` | Constant defaults only; zero without a default; names unique across all modules and the built-in fields; top-level code and top-level imports before `Context` layout only (later imports or injected source are an error); disallowed in `#dynamic` and `#plugin` interface impls |
 | `#c_call` procedure types | `#c_call` is part of the procedure type; no implicit conversion to or from Seam procedure types |
