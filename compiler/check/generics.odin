@@ -69,6 +69,8 @@ Poly_Proc_Template :: struct {
     symbol_base: string,      // base of the instance symbols when it differs from name (overloads and operators)
     canon_type:  ^types.Type, // the parameter types with placeholders for the polymorphic names (duplicate check)
     canon_done:  bool,
+    modify:      ^ast.Directive, // #modify { }
+    modify_runs: [dynamic]^Run_Info,
 }
 
 @(private)
@@ -701,6 +703,7 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
     pt := lit.type
     force_inline_dir: ^ast.Directive
     cold_dir: ^ast.Directive
+    modify_dir: ^ast.Directive
     for d in pt.directives {
         switch d.name {
         case "no_bounds_check":
@@ -709,6 +712,11 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
         case "cold":
             cold_dir = d
         case "symmetric", "c_call":
+        case "modify":
+            if modify_dir != nil {
+                error(c, d.span, "a procedure can have only one '#modify'")
+            }
+            modify_dir = d
         case "foreign":
             error(c, d.span, "a #foreign procedure cannot have a body")
         case "export":
@@ -791,6 +799,8 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
     tmpl := new(Poly_Proc_Template)
     tmpl.name = name != "" ? name : "lit"
     tmpl.lit = lit
+    tmpl.modify = modify_dir
+    tmpl.modify_runs = make([dynamic]^Run_Info)
     tmpl.file = c.file
     tmpl.file_scope = c.file_scope
     tmpl.scope = c.scope
@@ -1287,6 +1297,14 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             return invalid()
         }
         ordered_args[i] = arg
+    }
+
+    if tmpl.modify != nil {
+        modified, accepted := apply_modify(c, tmpl, ordered_args, v.span)
+        if !accepted {
+            return invalid()
+        }
+        ordered_args = modified
     }
 
     // Step 3: Instantiate (or hit cache for) the concrete procedure. An overload trial only checks the signature.

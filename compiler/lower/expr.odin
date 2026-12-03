@@ -205,6 +205,9 @@ lower_store_to :: proc(l: ^Lowerer, dst_addr: ir.Value, rhs: ^ast.Node, dst_type
 
 @(private)
 lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
+    if of, ok := l.checked.type_values[n]; ok {
+        return type_value(l, of)
+    }
     t := type_of(l, n)
     #partial switch v in n.derived {
     case ^ast.Paren:
@@ -232,6 +235,14 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
         if v.name == "procedure_of_call" {
             return proc_ref(l, l.checked.proc_of_call[v])
+        }
+        if v.name == "caller_location" {
+            // The directive's own location. In an inlined body it is in the file of the callee.
+            file := l.p.file
+            if len(l.inline_stack) > 0 {
+                file = l.checked.lits[l.inline_stack[len(l.inline_stack) - 1]].file
+            }
+            return source_location(l, file, v.span)
         }
         if run := check.run_data_of(l.checked, v); run != nil {
             return emit(l, {op = .Load, type = t}, run_data_global(l, run.data))
@@ -1146,6 +1157,9 @@ default_struct_elems :: proc(l: ^Lowerer, t: ^types.Type) -> []ir.Value {
 // Lowers a compile-time constant expression (scalar, proc ref, or compound literal) for globals.
 @(private)
 lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> ir.Value {
+    if of, ok := l.checked.type_values[n]; ok {
+        return emit_type_info(l, of)
+    }
     if v, ok := l.checked.values[n]; ok {
         return const_value(l, v, expected_t)
     }
@@ -1290,7 +1304,10 @@ direct_proc_lit :: proc(l: ^Lowerer, n: ^ast.Node) -> ^ast.Proc_Lit {
 }
 
 @(private)
-lower_default_arg :: proc(l: ^Lowerer, n: ^ast.Node, param_t: ^types.Type) -> ir.Value {
+lower_default_arg :: proc(l: ^Lowerer, call, n: ^ast.Node, param_t: ^types.Type) -> ir.Value {
+    if d, ok := n.derived.(^ast.Directive); ok && d.name == "caller_location" {
+        return call_location(l, call.span)
+    }
     if val, ok := l.checked.values[n]; ok {
         return const_value(l, val, param_t)
     }
@@ -1404,6 +1421,9 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                     emit(l, {op = .Assert_Check, type = types.t_bool}, cond)
                 }
                 return nil
+            case .Compiler_Report:
+                lower_compiler_report(l, v)
+                return nil
             case .Move:
                 p   := lower_place(l, v.args[0])
                 val := load_place(l, p, t)
@@ -1484,7 +1504,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         }
     }
     for pi in plan.defaults {
-        args[pi + 1] = lower_default_arg(l, fields[pi].default_value, pt.params[pi])
+        args[pi + 1] = lower_default_arg(l, v, fields[pi].default_value, pt.params[pi])
     }
     if plan.variadic_param >= 0 {
         vi        := plan.variadic_param
@@ -1661,6 +1681,47 @@ pack_any :: proc(l: ^Lowerer, v: ir.Value, from, any_t: ^types.Type) -> ir.Value
     return emit(l, {op = .Load, type = any_t}, any_slot)
 }
 
+// The location of the call at span. In an inlined body it is the outermost call that is not inlined.
+@(private)
+call_location :: proc(l: ^Lowerer, span: source.Span) -> ir.Value {
+    return source_location(l, l.p.file, len(l.inline_frames) > 0 ? l.inline_call_span : span)
+}
+
+// A SourceCodeLocation value.
+@(private)
+source_location :: proc(l: ^Lowerer, file: ^source.Source_File, span: source.Span) -> ir.Value {
+    t    := l.checked.table.t_source_code_location
+    lc   := source.line_col(file, span.lo)
+    path := check.full_path(file.path, context.temp_allocator)
+    s    := temp_slot(l, t)
+    pa   := emit(l, {op = .Field_Addr, type = types.t_string, index = 0}, s)
+    la   := emit(l, {op = .Field_Addr, type = types.t_s64, index = 1}, s)
+    ca   := emit(l, {op = .Field_Addr, type = types.t_s64, index = 2}, s)
+    emit(l, {op = .Store, type = types.t_string}, pa, const_value(l, strings.clone(path), types.t_string))
+    emit(l, {op = .Store, type = types.t_s64}, la, ir.Const_Int{i128(lc.line)})
+    emit(l, {op = .Store, type = types.t_s64}, ca, ir.Const_Int{i128(lc.col)})
+    return emit(l, {op = .Load, type = t}, s)
+}
+
+@(private)
+lower_compiler_report :: proc(l: ^Lowerer, v: ^ast.Call) {
+    t       := l.checked.table.t_source_code_location
+    message := lower_expr(l, v.args[0])
+    loc     := len(v.args) == 2 ? lower_expr(l, v.args[1]) : call_location(l, v.span)
+    s       := temp_slot(l, t)
+    emit(l, {op = .Store, type = t}, s, loc)
+    field :: proc(l: ^Lowerer, s: ir.Value, index: int, t: ^types.Type) -> ir.Value {
+        return emit(l, {op = .Load, type = t}, emit(l, {op = .Field_Addr, type = t, index = index}, s))
+    }
+    emit(l, {op = .Compiler_Report, type = types.t_void}, message, field(l, s, 0, types.t_string), field(l, s, 1, types.t_s64), field(l, s, 2, types.t_s64))
+}
+
+// The Type value of t.
+@(private)
+type_value :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Value {
+    return emit(l, {op = .Ptr_Cast, type = types.t_type}, emit_type_info(l, t))
+}
+
 // Emits (or returns cached) global constant Type_Info for Seam type t.
 @(private)
 emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
@@ -1672,7 +1733,9 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
     // The specific Type_Info_* struct and the Type_Info_Tag value.
     ti_type := tbl.t_type_info
     tag: i128
-    switch t.kind {
+    // Type has no data past the tag.
+    kind := t == types.t_type ? types.Kind.Void : t.kind
+    switch kind {
     case .Void, .Invalid, .Tuple, .Untyped_Int, .Untyped_Float, .Untyped_Bool, .Untyped_String, .Untyped_Null:
         tag = 0
     case .Int:
@@ -1705,6 +1768,10 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
         ti_type, tag = tbl.t_type_info_distinct, 12
     }
 
+    if t == types.t_type {
+        tag = 14
+    }
+
     // The global exists before its value, so that cyclic types (Node -> *Node) refer to it.
     g_idx := ir.Global(len(l.m.globals))
     append(&l.m.globals, ir.Global_Info{name = "__ti", type = ti_type})
@@ -1713,7 +1780,7 @@ emit_type_info :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Global {
     base_agg := ir.add_aggregate(l.m, tbl.t_type_info, {ir.Const_Int{tag}, ir.Const_Int{i128(t.size)}})
     val: ir.Value = base_agg
 
-    #partial switch t.kind {
+    #partial switch kind {
     case .Int:
         val = ir.add_aggregate(l.m, ti_type, {base_agg, ir.Const_Int{t.signed ? 1 : 0}})
     case .Pointer:

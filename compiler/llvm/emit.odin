@@ -890,6 +890,9 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         emit_slice_bounds_check(e, instr)
     case .Shift_Check:
         emit_shift_check(e, instr)
+    case .Compiler_Report:
+        // Only #compile_time code has it, and the backend never gets that.
+        panic("compiler_report in a program")
     case .Assert_Check:
         emit_assert_check(e, instr)
     case .Array_Reserve:

@@ -229,6 +229,7 @@ op_names := [Op]string{
     .Slice_Bounds_Check = "slice_bounds_check",
     .Shift_Check        = "shift_check",
     .Assert_Check       = "assert_check",
+    .Compiler_Report    = "compiler_report",
     .Array_Reserve      = "array_reserve",
     .Array_Free         = "array_free",
     .Print              = "print",

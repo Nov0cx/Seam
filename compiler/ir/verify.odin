@@ -841,6 +841,11 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: shift_check bit width %d is invalid", p.name, bi, ii, instr.index)
         }
 
+    case .Compiler_Report:
+        if len(instr.args) != 4 || !check_value(pv, instr.args[0], types.t_string) || !check_value(pv, instr.args[1], types.t_string) || !check_value(pv, instr.args[2], types.t_s64) || !check_value(pv, instr.args[3], types.t_s64) {
+            verror(v, "proc %s, b%d[%d]: compiler_report expects message, file, line and column", p.name, bi, ii)
+        }
+
     case .Assert_Check:
         if (len(instr.args) != 1 && len(instr.args) != 2) || !expect_type(pv, bi, ii, instr) {
             if len(instr.args) != 1 && len(instr.args) != 2 {

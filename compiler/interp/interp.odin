@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:mem"
 import vmem "core:mem/virtual"
+import "core:strings"
 
 import "seam:compiler/diag"
 import "seam:compiler/ir"
@@ -14,11 +15,18 @@ import "seam:compiler/types"
 
 DEFAULT_MAX_CALL_DEPTH :: 1024
 
+// Gives the source file with a path, or nil.
+File_Resolver :: struct {
+    find: proc(user_data: rawptr, path: string) -> ^source.Source_File,
+    data: rawptr,
+}
+
 Options :: struct {
     max_call_depth: int,              // 0 uses DEFAULT_MAX_CALL_DEPTH
     max_steps:      i64,              // executed instructions; 0: no limit
     max_memory:     int,              // bytes of globals, strings and dynamic arrays; 0: no limit
     resolver:       Foreign_Resolver, // #foreign calls; without resolve they are an error
+    files:          File_Resolver,    // the files of compilerReport locations
 }
 @(private = "file")
 Raw_Slice :: struct {
@@ -92,6 +100,7 @@ Machine :: struct {
     layouts:        []Proc_Layout,
     frames:         [dynamic]Frame,
     resolver:       Foreign_Resolver,
+    files:          File_Resolver,
     foreign_fns:    map[ir.Proc_Ref]rawptr,
 }
 
@@ -138,6 +147,7 @@ machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, ou
         max_steps      = opts.max_steps,
         max_memory     = opts.max_memory,
         resolver       = opts.resolver,
+        files          = opts.files,
     }
     if vmem.arena_init_growing(&mach.data_arena) != nil || vmem.arena_init_growing(&mach.stack_arena) != nil {
         diag.error(diags, m.file, {0, 0}, "out of memory")
@@ -725,6 +735,9 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                 }
             }
 
+        case .Compiler_Report:
+            return exec_compiler_report(interp, frame, instr)
+
         case .Assert_Check:
             cond := eval_scalar(interp, frame, instr.args[0], types.t_bool)
             if cond == 0 {
@@ -877,6 +890,28 @@ exec_binary :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> (u64, b
         return from_signed(sa >> uint(ub), size), true
     }
     unreachable()
+}
+
+// compilerReport: a compile error at the given location. It always stops the run.
+@(private = "file")
+exec_compiler_report :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
+    text :: proc(r: Raw_Slice) -> string {
+        return r.count > 0 && r.data != 0 ? string(([^]byte)(r.data)[:r.count]) : ""
+    }
+    message := strings.clone(text(eval_string_raw(interp, frame, instr.args[0])), interp.diags.allocator)
+    path    := text(eval_string_raw(interp, frame, instr.args[1]))
+    line    := int(i64(eval_scalar(interp, frame, instr.args[2], types.t_s64)))
+    column  := int(i64(eval_scalar(interp, frame, instr.args[3], types.t_s64)))
+    files   := interp.files
+    if files.find != nil {
+        file := files.find(files.data, path)
+        if file != nil && line >= 1 && line <= len(file.line_starts) && column >= 1 {
+            lo := min(file.line_starts[line - 1] + u32(column - 1), u32(len(file.text)))
+            diag.error(interp.diags, file, {lo, lo + 1}, "%s", message)
+            return false
+        }
+    }
+    return runtime_error(interp, instr.span, "%s:%d:%d: %s", path, line, column, message)
 }
 
 @(private = "file")

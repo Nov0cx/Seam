@@ -280,7 +280,7 @@ check_op_assign :: proc(c: ^Checker, a: ^ast.Assign) {
     }
 
     // p += n on a pointer.
-    if (a.op == .Plus_Eq || a.op == .Minus_Eq) && types.underlying(t).kind == .Pointer {
+    if (a.op == .Plus_Eq || a.op == .Minus_Eq) && types.underlying(t).kind == .Pointer && !types.is_type_value(t) {
         y := check_expr(c, r, types.t_s64)
         if use_as_value(c, &y, r) && !is_bad(y) {
             if !types.is_integer(y.type) {
@@ -442,7 +442,10 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
             finalize(c, &subj, sw.subject)
             #partial switch types.underlying(subj.type).kind {
             case .Int, .Enum, .Bool, .Float, .Pointer, .Proc, .String, .Untyped_String:
-                subj_ok = true
+                subj_ok = !types.is_type_value(subj.type)
+                if !subj_ok {
+                    error(c, sw.subject.span, "cannot switch on a value of type %s", type_name(subj.type))
+                }
             case:
                 error(c, sw.subject.span, "cannot switch on a value of type %s", type_name(subj.type))
             }
@@ -668,6 +671,27 @@ check_return :: proc(c: ^Checker, r: ^ast.Return) {
         error(c, r.span, "'return' is not allowed in a defer")
     }
     results := c.proc_info.type.results
+
+    // 'return b;' in a #modify block gives an empty message.
+    if c.proc_info.is_modify && len(r.results) == 1 {
+        x := check_expr(c, r.results[0], types.t_bool)
+        if c.yielded {
+            return
+        }
+        if x.mode == .Invalid || x.type.kind != .Tuple {
+            convert(c, &x, types.t_bool, r.results[0])
+            message := ast.new_node(ast.Basic_Lit, r.span)
+            message.kind = .String
+            message.text = `""`
+            op := check_expr(c, message, types.t_string)
+            convert(c, &op, types.t_string, message)
+            both := make([]^ast.Node, 2)
+            both[0] = r.results[0]
+            both[1] = message
+            r.results = both
+            return
+        }
+    }
 
     // return f(); f gives all results.
     if len(r.results) == 1 && len(results) > 1 {

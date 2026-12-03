@@ -138,6 +138,10 @@ walk :: proc(s: ^Serializer, addr: uintptr, t: ^types.Type) {
         if target == 0 {
             return
         }
+        if types.is_type_value(t) {
+            reach(s, addr, target, s.table.t_type_info, 1)
+            return
+        }
         if elem.kind == .Void {
             fail(s, "the #run result has a '*void' pointer; its memory has no type, so it cannot be copied")
             return

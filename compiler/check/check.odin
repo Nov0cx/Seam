@@ -109,6 +109,7 @@ Builtin :: enum u8 {
     Array_Free,
     Array_Reset,
     Array_Pop,
+    Compiler_Report,
     Size_Of,
     Align_Of,
     Offset_Of,
@@ -205,18 +206,21 @@ Proc_Info :: struct {
     body_state:      Body_State,
     is_run:          bool, // the frame of #run code
     compile_time:    bool, // #compile_time: only #run code and other #compile_time procedures use it
+    is_modify:       bool, // the frame of a #modify block: 'return b;' gives an empty message
 }
 
 // A #run, or the initializer of a global that is not constant. The code is the body of info.lit,
 // a procedure literal made by the checker: () -> result. For #run expr the body is "return expr;".
 Run_Info :: struct {
-    node:   ^ast.Node, // the #run directive or the global initializer
-    file:   ^source.Source_File,
-    info:   ^Proc_Info,  // the code; not in Checked_File.procs
-    result: ^types.Type, // void for #run { }
-    state:  Run_State,
-    value:  Value,     // the result when it is a constant
-    data:   ^Run_Data, // the result when it is not a constant
+    node:       ^ast.Node, // the #run directive or the global initializer
+    file:       ^source.Source_File,
+    info:       ^Proc_Info,  // the code; not in Checked_File.procs
+    result:     ^types.Type, // void for #run { }
+    state:      Run_State,
+    value:      Value,        // the result when it is a constant
+    data:       ^Run_Data,    // the result when it is not a constant
+    type_value: ^types.Type,  // the result of a #run that gives a Type
+    modify:     ^Modify_Call, // set when this runs a #modify block; result is its output struct
 }
 
 Run_State :: enum u8 {
@@ -325,7 +329,8 @@ Checked_File :: struct {
     expr_types:       map[^ast.Node]^types.Type,
     // The target type of a value that converts implicitly.
     converts:         map[^ast.Node]^types.Type,
-    values:           map[^ast.Node]Value, // constant expressions
+    type_values:      map[^ast.Node]^types.Type, // type expressions used as Type values
+    values:           map[^ast.Node]Value,       // constant expressions
     uses:             map[^ast.Ident]^Entity,
     defs:             map[^ast.Ident]^Entity,
     module_selectors: map[^ast.Selector]^Entity,
@@ -448,6 +453,7 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
     out := new(Checked_File)
     out.expr_types = make(map[^ast.Node]^types.Type)
     out.converts = make(map[^ast.Node]^types.Type)
+    out.type_values = make(map[^ast.Node]^types.Type)
     out.values = make(map[^ast.Node]Value)
     out.uses = make(map[^ast.Ident]^Entity)
     out.defs = make(map[^ast.Ident]^Entity)
@@ -564,12 +570,14 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "Note", type = table.t_note})
     add_builtin_entity(s, {kind = .Type, name = "NoteArg", type = table.t_note_arg})
     add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})
+    add_builtin_entity(s, {kind = .Type, name = "SourceCodeLocation", type = table.t_source_code_location})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
     // @Incomplete: print and assert move to Core module when ..Any exists.
     add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
     add_builtin_entity(s, {kind = .Builtin, name = "assert", builtin = .Assert})
     add_builtin_entity(s, {kind = .Builtin, name = "move", builtin = .Move})
+    add_builtin_entity(s, {kind = .Builtin, name = "compilerReport", builtin = .Compiler_Report})
     add_builtin_entity(s, {kind = .Builtin, name = "arrayAdd", builtin = .Array_Add})
     add_builtin_entity(s, {kind = .Builtin, name = "arrayReserve", builtin = .Array_Reserve})
     add_builtin_entity(s, {kind = .Builtin, name = "arrayFree", builtin = .Array_Free})
@@ -1218,6 +1226,13 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
+        if d.name == "modify" {
+            // The directive of a polymorphic procedure stays on the signature of its instances.
+            if !c.in_poly_sig {
+                error(c, d.span, "'#modify' needs a polymorphic procedure")
+            }
+            continue
+        }
         if d.name == "compile_time" {
             if is_def {
                 compile_time_d = d
@@ -1530,7 +1545,7 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
 
 @(private)
 check_default :: proc(c: ^Checker, op: Operand, node: ^ast.Node) {
-    if op.mode != .Const && op.mode != .Invalid && resolve_const_proc_lit(c, node) == nil && !is_context_expr(c, node) {
+    if op.mode != .Const && op.mode != .Invalid && op.mode != .Type && node not_in c.out.type_values && resolve_const_proc_lit(c, node) == nil && !is_context_expr(c, node) && !is_caller_location(node) {
         error(c, node.span, "a default value must be a constant")
     }
 }
@@ -1666,6 +1681,13 @@ type_name :: proc(t: ^types.Type) -> string {
 }
 
 // True for 'context' and field selections of it: a parameter default the caller evaluates.
+// '#caller_location'. As a parameter default the caller evaluates it.
+@(private)
+is_caller_location :: proc(n: ^ast.Node) -> bool {
+    d, ok := n.derived.(^ast.Directive)
+    return ok && d.name == "caller_location"
+}
+
 @(private)
 is_context_expr :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     #partial switch v in n.derived {

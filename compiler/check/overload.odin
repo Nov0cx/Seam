@@ -300,26 +300,43 @@ call_member :: proc(c: ^Checker, v: ^ast.Call, m: ^Entity) -> Operand {
 // Checks the call with m as the callee without errors and without instances. Returns the conversion cost.
 @(private)
 try_overload :: proc(c: ^Checker, v: ^ast.Call, m: ^Entity) -> (ok: bool, cost: int) {
-    list_len, err_count := len(c.diags.list), c.diags.error_count
-    conv_mark := len(c.spec_converts)
-    saved_call, saved_cost := c.trial_call, c.trial_cost
-    c.speculative += 1
-    c.trial_call = v
-    c.trial_cost = 0
-
+    trial := begin_trial(c, v)
     record_overload_choice(c, v.expr, m)
     call_member(c, v, m)
-    ok = c.diags.error_count == err_count
-    cost = c.trial_cost
+    return end_trial(c, trial)
+}
 
+// A check whose errors, instances and conversions are not kept.
+@(private)
+Trial :: struct {
+    list_len, err_count, conv_mark: int,
+    call:                           ^ast.Call,
+    cost:                           int,
+}
+
+// call is the call whose argument conversions are counted, or nil.
+@(private)
+begin_trial :: proc(c: ^Checker, call: ^ast.Call) -> Trial {
+    t := Trial{len(c.diags.list), c.diags.error_count, len(c.spec_converts), c.trial_call, c.trial_cost}
+    c.speculative += 1
+    c.trial_call = call
+    c.trial_cost = 0
+    return t
+}
+
+// Drops what the trial recorded. ok is true when it gave no errors.
+@(private)
+end_trial :: proc(c: ^Checker, t: Trial) -> (ok: bool, cost: int) {
+    ok = c.diags.error_count == t.err_count
+    cost = c.trial_cost
     c.speculative -= 1
-    c.trial_call = saved_call
-    c.trial_cost = saved_cost
-    diag.truncate(c.diags, list_len, err_count)
-    for n in c.spec_converts[conv_mark:] {
+    c.trial_call = t.call
+    c.trial_cost = t.cost
+    diag.truncate(c.diags, t.list_len, t.err_count)
+    for n in c.spec_converts[t.conv_mark:] {
         delete_key(&c.out.converts, n)
     }
-    resize(&c.spec_converts, conv_mark)
+    resize(&c.spec_converts, t.conv_mark)
     return
 }
 
@@ -634,6 +651,10 @@ check_duplicate_overload :: proc(c: ^Checker, e: ^Entity) {
             continue
         }
         if e.kind == .Poly_Proc && !same_poly_positions(e, other) {
+            continue
+        }
+        // #modify tells procedures with the same parameter types apart at the call.
+        if e.kind == .Poly_Proc && (e.poly_proc.modify != nil || other.poly_proc.modify != nil) {
             continue
         }
         o_type, o_ok := overload_params(c, other)

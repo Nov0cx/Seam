@@ -11,6 +11,7 @@ import "seam:compiler/check"
 import "seam:compiler/diag"
 import "seam:compiler/interp"
 import "seam:compiler/lower"
+import "seam:compiler/source"
 import "seam:compiler/types"
 
 // About 15 seconds in a debug build of the compiler.
@@ -56,7 +57,9 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
 
     mach: interp.Machine
     defer interp.machine_destroy(&mach)
-    ok := interp.machine_init(&mach, m, diags, state.out, state.opts)
+    opts := state.opts
+    opts.files = {find_file, s}
+    ok := interp.machine_init(&mach, m, diags, state.out, opts)
     out: uintptr
     if ok && run.result != types.t_void {
         out = interp.machine_alloc(&mach, run.result.size, run.result.align)
@@ -70,18 +73,114 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
         ok = interp.machine_call(&mach, ref, args)
     }
     if ok && out != 0 {
-        ok = read_result(&mach, &rm, run, out, diags, &checked.table)
+        if run.modify != nil {
+            ok = read_modify(&mach, &rm, run, out, diags)
+        } else {
+            ok = read_result(&mach, &rm, run, out, diags, &checked.table)
+        }
     }
     flush_c_output(state)
     if !ok {
-        diag.add(diags, .Note, run.file, run.node.span, "while running this #run")
+        diag.add(diags, .Note, run.file, run.node.span, "while running this %s", run.modify != nil ? "#modify" : "#run")
     }
     return {ok = ok}
+}
+
+@(private)
+find_file :: proc(user_data: rawptr, path: string) -> ^source.Source_File {
+    return check.session_file((^check.Session)(user_data), path)
+}
+
+// Reads the answer of a #modify block and the polymorph names at its end.
+@(private)
+read_modify :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, run: ^check.Run_Info, addr: uintptr, diags: ^diag.Diagnostics) -> bool {
+    m      := run.modify
+    fields := run.result.fields
+    m.accepted = (^u8)(addr + uintptr(fields[0].offset))^ != 0
+    message, ok := read_string(mach, run, addr + uintptr(fields[1].offset), diags)
+    if !ok {
+        return false
+    }
+    m.message = message
+    if !m.accepted {
+        return true
+    }
+    for &arg, i in m.out {
+        at := addr + uintptr(fields[i + 2].offset)
+        if arg.is_type {
+            t := type_at(mach, rm, at)
+            if t == nil {
+                diag.error(diags, run.file, run.node.span, "#modify left '%s' without a type", fields[i + 2].name)
+                return false
+            }
+            arg.type = t
+            continue
+        }
+        base := types.underlying(arg.type)
+        if base.kind == .Enum {
+            base = types.underlying(base.elem)
+        }
+        #partial switch base.kind {
+        case .Bool:
+            arg.value = (^u8)(at)^ != 0
+        case .Int:
+            arg.value = read_int(at, base.size, base.signed)
+        case .Float:
+            arg.value = base.size == 4 ? f64((^f32)(at)^) : (^f64)(at)^
+        case .String:
+            value := read_string(mach, run, at, diags) or_return
+            arg.value = value
+        case:
+            // Only null is a constant of the other types.
+            if (^uintptr)(at)^ != 0 {
+                diag.error(diags, run.file, run.node.span, "#modify cannot rewrite '%s' to a value that is not a constant", fields[i + 2].name)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// The type of the Type value at addr, or nil.
+@(private)
+type_at :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, addr: uintptr) -> ^types.Type {
+    target := (^uintptr)(addr)^
+    if target == 0 {
+        return nil
+    }
+    r := interp.machine_region(mach, target, 1)
+    if r.kind != .Global || target != r.base {
+        return nil
+    }
+    return rm.type_infos[r.index]
+}
+
+// A copy of the string at addr.
+@(private)
+read_string :: proc(mach: ^interp.Machine, run: ^check.Run_Info, addr: uintptr, diags: ^diag.Diagnostics) -> (string, bool) {
+    raw := (^mem.Raw_String)(addr)^
+    if raw.len == 0 {
+        return "", true
+    }
+    r := interp.machine_region(mach, uintptr(raw.data), raw.len)
+    if r.kind != .Global && r.kind != .String && r.kind != .Data {
+        diag.error(diags, run.file, run.node.span, "the string result of %s points to memory that does not live after it", run.modify != nil ? "#modify" : "#run")
+        return "", false
+    }
+    return strings.clone(string(raw.data[:raw.len])), true
 }
 
 // Copies the result at addr out of the machine.
 @(private)
 read_result :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, run: ^check.Run_Info, addr: uintptr, diags: ^diag.Diagnostics, table: ^types.Table) -> bool {
+    if types.is_type_value(run.result) {
+        run.type_value = type_at(mach, rm, addr)
+        if run.type_value != nil {
+            return true
+        }
+        diag.error(diags, run.file, run.node.span, "the Type result of #run is not a type")
+        return false
+    }
     t := types.underlying(run.result)
     #partial switch t.kind {
     case .Bool:
@@ -95,18 +194,9 @@ read_result :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, run: ^check.Ru
         run.value = t.size == 4 ? f64((^f32)(addr)^) : (^f64)(addr)^
         return true
     case .String:
-        raw := (^mem.Raw_String)(addr)^
-        if raw.len == 0 {
-            run.value = ""
-            return true
-        }
-        r := interp.machine_region(mach, uintptr(raw.data), raw.len)
-        if r.kind != .Global && r.kind != .String && r.kind != .Data {
-            diag.error(diags, run.file, run.node.span, "the string result of #run points to memory that does not live after the #run")
-            return false
-        }
-        run.value = strings.clone(string(raw.data[:raw.len]))
-        return true
+        value, ok := read_string(mach, run, addr, diags)
+        run.value = value
+        return ok
     }
     data, ok := serialize(mach, rm, run, addr, diags, table)
     run.data = data

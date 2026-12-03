@@ -282,9 +282,9 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] `#compile_time` procedures; `#assert`
 - [x] Reflection: full `TypeInfo`, `typeInfo(T)`
 - [x] Typed notes `@name(args)` with constant arguments, readable through `typeInfo`
-- [ ] `#modify` on polymorph parameters: reject with a message, or rewrite
-- [ ] `#compiles(expr)`
-- [ ] `#caller_location`; errors from `#run` code point at the user code
+- [x] `#modify` on polymorph parameters: reject with a message, or rewrite
+- [x] `#compiles(expr)`
+- [x] `#caller_location`; errors from `#run` code point at the user code
 - [ ] Build metaprogram: `build.sm`, workspaces, message loop, `addBuildString`
 
 ### Phase 3: Interfaces

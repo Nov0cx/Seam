@@ -84,7 +84,11 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
     case .No_Value:
         error(c, n.span, "the expression has no value")
     case .Type:
-        error(c, n.span, "%s is a type, not a value", type_name(op.type))
+        // A type used as a value is a Type value.
+        c.out.type_values[n] = op.type
+        c.out.expr_types[n] = types.t_type
+        op^ = {mode = .Value, type = types.t_type}
+        return true
     case .Poly_Struct:
         error(c, n.span, "polymorphic %s '%s' is a type, not a value", op.poly_struct.node.is_union ? "union" : "struct", op.poly_struct.name)
     case .Poly_Proc:
@@ -298,7 +302,7 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             }
             return {mode = .Var, type = xu.elem}
         }
-        if xu.kind != .Pointer {
+        if xu.kind != .Pointer || types.is_type_value(x.type) {
             error(c, v.expr.span, "cannot dereference a value of type %s", type_name(x.type))
             return invalid()
         }
@@ -375,6 +379,12 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         }
         if v.name == "run" {
             return check_run(c, v)
+        }
+        if v.name == "compiles" {
+            return check_compiles(c, v)
+        }
+        if v.name == "caller_location" {
+            return {mode = .Value, type = c.out.table.t_source_code_location}
         }
         if v.name == "library" || v.name == "system_library" {
             error(c, n.span, "'#%s' is only allowed in a constant declaration: 'name :: #%s \"...\";'", v.name, v.name)
@@ -775,6 +785,9 @@ needs_hint :: proc(n: ^ast.Node) -> bool {
 
 @(private)
 typed_hint :: proc(op: Operand, fallback: ^types.Type) -> ^types.Type {
+    if op.mode == .Type {
+        return types.t_type
+    }
     if op.mode != .Invalid && op.type != nil && !types.is_untyped(op.type) && op.type.kind != .Invalid {
         return op.type
     }
@@ -846,6 +859,15 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
         hint = nil
     }
     x, y := check_pair(c, v.left, v.right, hint)
+    if x.mode == .Type && y.mode == .Type && (v.op == .Eq_Eq || v.op == .Not_Eq) {
+        return {mode = .Const, type = types.t_bool, value = (x.type == y.type) == (v.op == .Eq_Eq)}
+    }
+    if x.mode == .Type {
+        use_as_value(c, &x, v.left)
+    }
+    if y.mode == .Type {
+        use_as_value(c, &y, v.right)
+    }
     if op, handled := check_binary_operator(c, v, x, y); handled {
         return op
     }
@@ -853,7 +875,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     // Pointer arithmetic: p + n, p - n (also on relative pointers, yielding *T).
     if (v.op == .Plus || v.op == .Minus) && x.mode != .Invalid && y.mode != .Invalid && types.is_integer(y.type) {
         xu := types.underlying(x.type)
-        if xu.kind == .Pointer {
+        if xu.kind == .Pointer && !types.is_type_value(x.type) {
             if y.mode == .Const && types.is_untyped(y.type) {
                 convert(c, &y, types.t_s64, v.right)
             }
@@ -1101,6 +1123,15 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
     if from == t {
         return {mode = x.mode == .Const ? .Const : .Value, type = t, value = x.value}
     }
+    // Type casts only to *TypeInfo and back.
+    if types.is_type_value(from) || types.is_type_value(t) {
+        other := types.underlying(types.is_type_value(from) ? t : from)
+        if types.is_type_value(from) && types.is_type_value(t) || other.kind == .Pointer && other.elem == c.out.table.t_type_info {
+            return {mode = .Value, type = t}
+        }
+        error(c, n.span, "cannot cast %s to %s", type_name(from), type_name(t))
+        return invalid()
+    }
 
     // A constant number converts as at run time: ints wrap, floats lose the fraction.
     tu := types.underlying(t)
@@ -1229,6 +1260,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_print(c, v)
         case .Assert:
             return check_assert(c, v)
+        case .Compiler_Report:
+            return check_compiler_report(c, v)
         case .Move:
             return check_move(c, v)
         case .Array_Add:
@@ -1653,6 +1686,10 @@ check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         finalize(c, &x, arg)
         #partial switch types.underlying(x.type).kind {
         case .Int, .Float, .Bool, .String, .Enum, .Pointer:
+            if types.is_type_value(x.type) {
+                error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
+                ok = false
+            }
         case .Relative_Ptr:
             if x.mode != .Var && x.mode != .Const {
                 error(c, arg.span, "a relative pointer must be in memory to resolve its address")
@@ -1694,6 +1731,44 @@ check_assert :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     if len(v.args) == 2 {
         msg := check_expr(c, v.args[1], types.t_string)
         convert(c, &msg, types.t_string, v.args[1])
+    }
+    return {mode = .No_Value}
+}
+
+// #compiles(expr): true when expr type checks without errors.
+@(private)
+check_compiles :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
+    if len(d.args) != 1 {
+        error(c, d.span, "'#compiles' takes one expression")
+        return invalid()
+    }
+    trial := begin_trial(c, nil)
+    op    := check_expr(c, d.args[0], nil)
+    ok, _ := end_trial(c, trial)
+    if c.yielded {
+        // A name that is not resolved yet: the answer is not known.
+        return invalid()
+    }
+    return {mode = .Const, type = types.t_bool, value = ok && op.mode != .Invalid}
+}
+
+// compilerReport(message: string, loc := #caller_location)
+@(private)
+check_compiler_report :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
+    if c.proc_info == nil || !c.proc_info.is_run && !c.proc_info.compile_time {
+        error(c, v.span, "'compilerReport' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it")
+    }
+    if len(v.args) != 1 && len(v.args) != 2 {
+        error(c, v.span, "'compilerReport' expects 1 or 2 arguments, found %d", len(v.args))
+        for arg in v.args {
+            check_expr(c, arg, nil)
+        }
+        return invalid()
+    }
+    types_of := [2]^types.Type{types.t_string, c.out.table.t_source_code_location}
+    for arg, i in v.args {
+        op := check_expr(c, arg, types_of[i])
+        convert(c, &op, types_of[i], arg)
     }
     return {mode = .No_Value}
 }
@@ -2126,6 +2201,9 @@ check_slice_expr :: proc(c: ^Checker, v: ^ast.Index, b: ^ast.Binary) -> Operand 
         }
         return {mode = .Value, type = types.t_string}
     case .Pointer:
+        if types.is_type_value(t) {
+            break
+        }
         if tu.elem == types.t_void {
             error(c, v.expr.span, "cannot slice *void")
             return invalid()
@@ -2561,6 +2639,9 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
 
 @(private)
 is_truthy_type :: proc(t: ^types.Type) -> bool {
+    if types.is_type_value(t) {
+        return false
+    }
     #partial switch types.underlying(t).kind {
     case .Bool, .Int, .Float, .Pointer, .Relative_Ptr, .Proc, .Enum, .String, .Slice, .Dynamic_Array, .Untyped_Bool, .Untyped_Int, .Untyped_Float, .Untyped_String, .Untyped_Null:
         return true
@@ -2770,7 +2851,7 @@ Pending_Field_Default :: struct {
 
 @(private)
 is_const_default_expr :: proc(c: ^Checker, n: ^ast.Node, op: Operand) -> bool {
-    if op.mode == .Invalid || op.mode == .Const {
+    if op.mode == .Invalid || op.mode == .Const || op.mode == .Type {
         return true
     }
     return is_const_default_node(c, n)
@@ -2781,7 +2862,7 @@ is_const_default_node :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     if n == nil {
         return false
     }
-    if _, ok := c.out.values[n]; ok {
+    if n in c.out.values || n in c.out.type_values {
         return true
     }
     #partial switch v in n.derived {

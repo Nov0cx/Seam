@@ -64,13 +64,20 @@ Pending_If :: struct {
     is_file_private: bool,
 }
 
-@(private)
-canonical_path :: proc(path: string, allocator := context.allocator) -> string {
+// The absolute path of a file with '/' separators.
+full_path :: proc(path: string, allocator := context.allocator) -> string {
     abs := path
     if a, err := os.get_absolute_path(path, context.temp_allocator); err == nil {
         abs = a
     }
     norm, _ := strings.replace_all(abs, "\\", "/", context.temp_allocator)
+    return strings.clone(norm, allocator)
+}
+
+// The key of a source file. The case of a Windows path does not matter.
+@(private)
+canonical_path :: proc(path: string, allocator := context.allocator) -> string {
+    norm := full_path(path, context.temp_allocator)
     when ODIN_OS == .Windows {
         return strings.to_lower(norm, allocator)
     } else {

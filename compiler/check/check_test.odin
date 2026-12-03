@@ -207,7 +207,6 @@ switch_static_if_and_using :: proc(t: ^testing.T) {
 @(test)
 not_supported_constructs :: proc(t: ^testing.T) {
     expect_error_lines(t, "#import \"Basic\";", 1)
-    expect_error_lines(t, "f :: (x: $T) #modify { return true; } {}", 1)
     expect_error_lines(t, "f :: () {\n using x: s32;\n}", 2)
     expect_error_lines(t, "S :: struct #opaque;", 1)
 }

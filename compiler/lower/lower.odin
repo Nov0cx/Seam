@@ -156,6 +156,47 @@ Run_Module :: struct {
     type_info_data: []bool,          // by ir.Global: true for the arrays that Type_Info globals point to
 }
 
+// __run(out: *ModifyResult) { out.Names = args; out.Ok, out.Message = __run_body(*out.Names); }
+@(private)
+add_modify_wrapper :: proc(l: ^Lowerer, run: ^check.Run_Info, body_ref: ir.Proc_Ref) -> ir.Proc_Ref {
+    table  := &l.checked.table
+    wt     := types.proc_type(table, {types.pointer_to(table, run.result)}, nil)
+    w, ref := ir.make_proc(l.m, "__run", wt)
+    w.file = run.file
+    w.span = run.node.span
+    span   := run.node.span
+    fields := run.result.fields
+    field :: proc(w: ^ir.Proc, span: source.Span, t: ^types.Type, index: int) -> ir.Value {
+        args := make([]ir.Value, 1, context.temp_allocator)
+        args[0] = ir.param(0)
+        return ir.emit(w, 0, {op = .Field_Addr, type = t, index = index, args = args, span = span})
+    }
+    args := make([dynamic]ir.Value)
+    append(&args, body_ref)
+    for arg, i in run.modify.args {
+        t    := fields[i + 2].type
+        addr := field(w, span, t, i + 2)
+        value: ir.Value
+        if arg.is_type {
+            ti := emit_type_info(l, arg.type)
+            value = ir.emit(w, 0, {op = .Ptr_Cast, type = t, args = {ti}, span = span})
+        } else {
+            value = const_value(l, arg.value, t)
+        }
+        ir.emit(w, 0, {op = .Store, type = t, args = {addr, value}, span = span})
+        append(&args, addr)
+    }
+    append(&args, ir.context_param(w))
+    results := run.info.type.results
+    res     := ir.emit(w, 0, {op = .Call, type = types.tuple(table, results), args = args[:], span = span})
+    for t, i in results {
+        value := ir.emit(w, 0, {op = .Extract, type = t, index = i, args = {res}, span = span})
+        ir.emit(w, 0, {op = .Store, type = t, args = {field(w, span, t, i), value}, span = span})
+    }
+    ir.emit(w, 0, {op = .Ret, span = span})
+    return ref
+}
+
 // Lowers the code of a #run and only the procedures and globals it can reach.
 lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: ^check.Run_Info, allocator := context.allocator) -> (r: Run_Module) {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
@@ -172,7 +213,9 @@ lower_run :: proc(file: ^source.Source_File, checked: ^check.Checked_File, run: 
     body, body_ref := ir.make_proc(m, "__run_body", run.info.type)
     append(&l.worklist, Work{body, run.info})
     ref := body_ref
-    if run.result != types.t_void {
+    if run.modify != nil {
+        ref = add_modify_wrapper(&l, run, body_ref)
+    } else if run.result != types.t_void {
         // __run(out: *T) { out.* = __run_body(); }
         wt    := types.proc_type(&checked.table, {types.pointer_to(&checked.table, run.result)}, nil)
         w, wr := ir.make_proc(m, "__run", wt)

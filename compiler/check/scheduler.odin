@@ -74,6 +74,11 @@ session_output :: proc(s: ^Session) -> ^Checked_File {
     return s.checker.out
 }
 
+// The loaded source file with this path, or nil.
+session_file :: proc(s: ^Session, path: string) -> ^source.Source_File {
+    return s.checker.source_files[canonical_path(path, context.temp_allocator)] or_else nil
+}
+
 // Parses and injects top-level Seam source into the root module's entry file scope,
 // waking any tasks paused on unresolved names.
 inject_source :: proc(s: ^Session, name, text: string) -> bool {

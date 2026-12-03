@@ -549,7 +549,7 @@ dot :: (a: $T, b: T) -> T
 - In the block, each polymorph name is a variable: `$T` is a `Type`, `$N: int` is an `int`. It starts with the inferred value.
 - The block returns `bool` or `bool, string`. `false` rejects the call: a compile error at the call, with the message if there is one.
 - An assignment to a polymorph name rewrites it. The instance is made with the values at the end of the block, and two calls that give the same values share one instance. The arguments then convert to the rewritten parameter types as at any call.
-- In an overload set, a candidate that `#modify` rejects does not match. `#compiles` also runs `#modify`.
+- In an overload set, a candidate that `#modify` rejects does not match. So two polymorphic procedures with the same parameter types can overload when one of them has `#modify`; a call that both accept is ambiguous. `#compiles` also runs `#modify`.
 - The block runs once for each distinct set of inferred values.
 
 **Generics in interfaces**
@@ -564,7 +564,7 @@ dot :: (a: $T, b: T) -> T
 ```
 // required polymorphic proc with an inherited constraint
 setPushConstants :: (frame: *Frame, value: $T)
-    #modify { return sizeOf(T) <= 128, "push constants max 128 bytes"; };
+    #modify { return (cast(*TypeInfo) T).RuntimeSize <= 128, "push constants max 128 bytes"; };
 ```
 
 ## Context and allocators
@@ -764,7 +764,7 @@ TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseT
 
 `Float`, `Bool`, `String`, `Void`, `Any` and `Type` use `TypeInfo` only. `BitSize` is 0 for a field that is not a bitfield.
 
-**`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*TypeInfo` of the type, so `cast(*TypeInfo) T` has no cost and gives the same pointer as `typeInfo(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*TypeInfo`. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pickHandleType();`. A `$T: Type` parameter stays a compile-time type.
+**`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*TypeInfo` of the type, so `cast(*TypeInfo) T` has no cost and gives the same pointer as `typeInfo(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*TypeInfo`. `cast(Type)` of a `*TypeInfo` gives the `Type` back. A comparison of two type names is a constant. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pickHandleType();`. A `$T: Type` parameter stays a compile-time type.
 
 **`#caller_location`.** `#caller_location` has the built-in type `SourceCodeLocation`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. Anywhere else, it gives the location of the directive.
 
@@ -1124,7 +1124,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `TypeInfo` | Built in by the compiler; `typeInfo(T)` returns `*TypeInfo`; one pointer per type everywhere, also in `#run` results |
 | Note representation | Notes are not declared; `Note { Name; Args: [] NoteArg }`, `NoteArg { Name; Value: Any }`; arguments are constant expressions |
 | `#modify` | Runs at each call after inference; polymorph names are variables; returns `bool` or `bool, string`; assignments rewrite the instance arguments; a rejected overload candidate does not match |
-| `Type` values | `Type` is a value type represented as `*TypeInfo`; `==`, `!=` and `cast(*TypeInfo)` only; a `#run` with a `Type` result gives a type |
+| `Type` values | `Type` is a value type represented as `*TypeInfo`; `==`, `!=` and casts to and from `*TypeInfo` only; a `#run` with a `Type` result gives a type |
 | `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |

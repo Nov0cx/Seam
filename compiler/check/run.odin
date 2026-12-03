@@ -81,6 +81,11 @@ check_run_code :: proc(c: ^Checker, run: ^Run_Info, d: ^ast.Directive) -> bool {
             return false
         }
         #partial switch op.mode {
+        case .Type:
+            run.result = types.t_type
+            run.type_value = op.type
+            run.state = .Done
+            return true
         case .No_Value:
             run.result = types.t_void
             stmt := ast.new_node(ast.Expr_Stmt, d.operand.span)
@@ -236,6 +241,8 @@ run_operand :: proc(run: ^Run_Info) -> Operand {
         return invalid()
     case run.result == types.t_void:
         return {mode = .No_Value}
+    case run.type_value != nil:
+        return {mode = .Type, type = run.type_value}
     case run.data != nil:
         return {mode = .Value, type = run.result}
     }
@@ -304,6 +311,12 @@ run_global_init :: proc(c: ^Checker, e: ^Entity, value: ^ast.Node, op: ^Operand)
         return false
     }
     run := c.out.runs[d]
+    if res.mode == .Type {
+        c.out.type_values[value] = res.type
+        op.mode = .Value
+        op.type = types.t_type
+        return true
+    }
     if res.mode == .Const {
         c.out.values[value] = res.value
         op.mode = .Const

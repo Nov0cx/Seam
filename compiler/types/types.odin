@@ -117,29 +117,30 @@ Rel_Ptr_Key :: struct {
 
 // Interned types and the primitives. One table per compilation.
 Table :: struct {
-    pointers:             map[^Type]^Type,
-    rel_ptrs:             map[Rel_Ptr_Key]^Type,
-    slices:               map[^Type]^Type,
-    dyn_arrays:           map[^Type]^Type,
-    arrays:               map[Array_Key]^Type,
-    procs:                [dynamic]^Type,
-    tuples:               [dynamic]^Type,
-    allocator:            mem.Allocator,
+    pointers:               map[^Type]^Type,
+    rel_ptrs:               map[Rel_Ptr_Key]^Type,
+    slices:                 map[^Type]^Type,
+    dyn_arrays:             map[^Type]^Type,
+    arrays:                 map[Array_Key]^Type,
+    procs:                  [dynamic]^Type,
+    tuples:                 [dynamic]^Type,
+    allocator:              mem.Allocator,
     // Built-in runtime reflection / Any types (created per compilation).
-    t_type_info_tag:      ^Type,
-    t_type_info:          ^Type,
-    t_type_info_int:      ^Type,
-    t_type_info_ptr:      ^Type,
-    t_type_info_rel_ptr:  ^Type,
-    t_type_info_proc:     ^Type,
-    t_type_info_enum:     ^Type,
-    t_type_info_struct:   ^Type,
-    t_type_info_member:   ^Type,
-    t_note:               ^Type,
-    t_note_arg:           ^Type,
-    t_type_info_array:    ^Type,
-    t_type_info_distinct: ^Type,
-    t_any:                ^Type,
+    t_type_info_tag:        ^Type,
+    t_type_info:            ^Type,
+    t_type_info_int:        ^Type,
+    t_type_info_ptr:        ^Type,
+    t_type_info_rel_ptr:    ^Type,
+    t_type_info_proc:       ^Type,
+    t_type_info_enum:       ^Type,
+    t_type_info_struct:     ^Type,
+    t_type_info_member:     ^Type,
+    t_note:                 ^Type,
+    t_note_arg:             ^Type,
+    t_type_info_array:      ^Type,
+    t_type_info_distinct:   ^Type,
+    t_source_code_location: ^Type,
+    t_any:                  ^Type,
 }
 
 @(private)
@@ -186,7 +187,7 @@ _t_string := Type{kind = .String, name = "string", size = 16, align = 8, complet
 t_string := &_t_string
 @(private)
 _t_type_ptr := Type{kind = .Pointer, elem = &_t_void, size = POINTER_SIZE, align = POINTER_SIZE, complete = true}
-// Type: a value is the *Type_Info of the type. The representation is a pointer.
+// Type: a value is the *TypeInfo of the type. The representation is a pointer.
 @(private)
 _t_type := Type{kind = .Distinct, name = "Type", elem = &_t_type_ptr, size = POINTER_SIZE, align = POINTER_SIZE, complete = true}
 t_type := &_t_type
@@ -264,6 +265,8 @@ init_runtime_types :: proc(t: ^Table) {
     t.t_note_arg = runtime_struct(t, "NoteArg", {{name = "Name", type = t_string}, {name = "Value", type = t.t_any}})
     t.t_note = runtime_struct(t, "Note", {{name = "Name", type = t_string}, {name = "Args", type = slice_of(t, t.t_note_arg)}})
     notes := slice_of(t, t.t_note)
+
+    t.t_source_code_location = runtime_struct(t, "SourceCodeLocation", {{name = "FullyPathedFilename", type = t_string}, {name = "LineNumber", type = t_s64}, {name = "CharacterNumber", type = t_s64}})
 
     t.t_type_info_int = runtime_struct(t, "TypeInfoInteger", {info, {name = "Signed", type = t_bool}})
     t.t_type_info_ptr = runtime_struct(t, "TypeInfoPointer", {info, {name = "PointerTo", type = ti_ptr}})
@@ -521,6 +524,11 @@ has_relative_ptr :: proc(t: ^Type) -> bool {
         return has_relative_ptr(u.elem)
     }
     return false
+}
+
+// True for Type and distinct types of it. The underlying pointer allows no pointer operations.
+is_type_value :: proc(t: ^Type) -> bool {
+    return underlying(t) == &_t_type_ptr
 }
 
 // True when a type cannot be copied implicitly (#no_copy struct, or contains one).
