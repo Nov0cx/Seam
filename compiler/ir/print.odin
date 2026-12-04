@@ -141,6 +141,9 @@ write_instr :: proc(b: ^strings.Builder, m: ^Module, i: Instr) {
         fmt.sbprintf(b, "r%d = ", i.dst)
     }
     strings.write_string(b, op_names[i.op])
+    if i.tail {
+        strings.write_string(b, " tail")
+    }
     if i.op == .Cmp {
         fmt.sbprintf(b, " %s", cmp_names[i.cmp])
     }

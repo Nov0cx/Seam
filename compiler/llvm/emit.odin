@@ -718,6 +718,10 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
                 e.cur_dbg_id = get_loc_id(e, e.proc_sp_ids[proc_idx], instr.span)
             }
             emit_instr(e, instr)
+            if instr.tail {
+                // The call also returns: the Extracts and the Ret after it are not needed.
+                break
+            }
         }
     }
     body := strings.to_string(e.b)
@@ -1986,7 +1990,14 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
     direct := len(values) == 1 && abi.results[0].kind == .Direct
     res    := -1
     strings.write_string(&e.b, "    ")
-    if instr.dst != ir.NO_REG && abi.ret_count > 0 {
+    if instr.tail {
+        // A tail call returns the return value of the callee, which has the return type of the caller.
+        if abi.ret_count > 0 {
+            res = next_tmp(e)
+            fmt.sbprintf(&e.b, "%%t%d = ", res)
+        }
+        strings.write_string(&e.b, "musttail ")
+    } else if instr.dst != ir.NO_REG && abi.ret_count > 0 {
         if direct {
             fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
         } else {
@@ -2047,6 +2058,15 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
     strings.write_byte(&e.b, ')')
     write_dbg_end(e)
 
+    if instr.tail {
+        if res < 0 {
+            strings.write_string(&e.b, "    ret void")
+        } else {
+            fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret, res)
+        }
+        write_dbg_end(e)
+        return
+    }
     if instr.dst == ir.NO_REG || direct || len(values) == 0 {
         return
     }

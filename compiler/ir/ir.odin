@@ -208,7 +208,8 @@ Instr :: struct {
     dst:        Reg,           // NO_REG when the instruction writes no register
     type:       ^types.Type,   // the result type; for Store and Cmp the operand type
     args:       []Value,
-    index:      int, // Field_Addr, Extract, Atomic_RMW, Atomic_Cmpxchg, Fence
+    index:      int,  // Field_Addr, Extract, Atomic_RMW, Atomic_Cmpxchg, Fence
+    tail:       bool, // Call: a guaranteed tail call; only Extracts of its result and a Ret of them follow
     then_block: Block_Id,
     else_block: Block_Id,
     span:       source.Span,
@@ -381,6 +382,94 @@ result_by_ref :: proc(t: ^types.Type, i: int) -> bool {
         }
     }
     unreachable()
+}
+
+// True when procedures of types a and b, which are not #c_call, take their parameters and give their
+// results in the same registers and stack slots: a tail call from one to the other can reuse the frame.
+same_abi_signature :: proc(a, b: ^types.Type) -> bool {
+    sa := abi_signature(a, context.temp_allocator)
+    sb := abi_signature(b, context.temp_allocator)
+    if len(sa.params) != len(sb.params) || len(sa.results) != len(sb.results) {
+        return false
+    }
+    for x, i in sa.params {
+        if x != sb.params[i] {
+            return false
+        }
+    }
+    for x, i in sa.results {
+        if x != sb.results[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// One register or stack value of the Seam ABI: an integer, a float or a pointer of a number of bits.
+Abi_Value :: struct {
+    kind: enum u8 {
+        Int,
+        Float,
+        Ptr,
+    },
+    bits: int,
+}
+
+// The values that a procedure of type t, not #c_call, takes and gives: the by-reference result
+// addresses and the parameters (a scalar, a part, or the address of a by-reference value), and the
+// parts of the value results.
+abi_signature :: proc(t: ^types.Type, allocator := context.allocator) -> (sig: struct {
+    params, results: [dynamic]Abi_Value,
+}) {
+    pt := types.underlying(t)
+    sig.params = make([dynamic]Abi_Value, allocator)
+    sig.results = make([dynamic]Abi_Value, allocator)
+    for _, i in pt.results {
+        if result_by_ref(t, i) {
+            append(&sig.params, Abi_Value{.Ptr, 64})
+        }
+    }
+    for p, i in pt.params {
+        if param_by_ref(t, i) {
+            append(&sig.params, Abi_Value{.Ptr, 64})
+        } else {
+            append_abi_values(&sig.params, p)
+        }
+    }
+    for r, i in pt.results {
+        if !result_by_ref(t, i) {
+            append_abi_values(&sig.results, r)
+        }
+    }
+    return
+}
+
+@(private = "file")
+append_abi_values :: proc(list: ^[dynamic]Abi_Value, t: ^types.Type) {
+    u := types.underlying(t)
+    #partial switch u.kind {
+    case .Bool:
+        append(list, Abi_Value{.Int, 8})
+    case .Int:
+        append(list, Abi_Value{.Int, u.size * 8})
+    case .Enum:
+        append(list, Abi_Value{.Int, u.elem.size * 8})
+    case .Relative_Ptr:
+        append(list, Abi_Value{.Int, u.offset_type.size * 8})
+    case .Float:
+        append(list, Abi_Value{.Float, u.size * 8})
+    case .Pointer, .Proc:
+        append(list, Abi_Value{.Ptr, 64})
+    case:
+        p := types.parts_of(t)
+        for i in 0 ..< p.count {
+            if p.class[i] == .Integer {
+                append(list, Abi_Value{.Int, p.data_end[i] * 8})
+            } else {
+                append(list, Abi_Value{.Float, p.data_end[i] <= 4 ? 32 : 64})
+            }
+        }
+    }
 }
 
 // The result registers of a procedure that is not #c_call: RAX and RDX, XMM0 and XMM1.

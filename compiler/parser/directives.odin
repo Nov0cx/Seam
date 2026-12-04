@@ -205,11 +205,11 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
     case "dynamic":
         d.operand = parse_unary(p)
 
-    case "force_inline":
-        // At a call site: #force_inline f(x)
+    case "force_inline", "tail":
+        // At a call site: #force_inline f(x), return #tail f(x)
         d.operand = parse_unary(p)
         if _, ok := d.operand.derived.(^ast.Call); !ok {
-            error_at(p, d.operand.span, "expected a call after '#force_inline'")
+            error_at(p, d.operand.span, "expected a call after '#%s'", name)
         }
 
     case "procedure_of_call":

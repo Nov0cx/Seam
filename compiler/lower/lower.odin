@@ -639,6 +639,18 @@ bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param, removed: []bool)
             }
             continue
         }
+        // The checker allows a #tail call to pass only a parameter that the procedure does not change.
+        for block in p.blocks {
+            for instr in block.instrs {
+                if !instr.tail {
+                    continue
+                }
+                for arg in instr.args {
+                    s, is_slot := arg.(ir.Slot)
+                    assert(!is_slot || s != bp.slot, "a #tail call passes a by-reference parameter that is copied")
+                }
+            }
+        }
         t := p.slots[bp.slot].type
         append(&p.reg_types, t)
         r         := ir.Reg(len(p.reg_types) - 1)
@@ -1463,6 +1475,13 @@ lower_for_each :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
 // The results are computed before the deferred statements run.
 @(private)
 lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
+    // An inlined body makes a #tail call as a normal call.
+    if len(r.results) == 1 && len(l.inline_frames) == 0 {
+        if d, is_dir := r.results[0].derived.(^ast.Directive); is_dir && d.name == "tail" {
+            lower_call(l, d.operand.derived.(^ast.Call), type_of(l, d.operand), tail = true)
+            return
+        }
+    }
     results    := current_results(l)
     defer_base := current_defer_base(l)
     values     := make([]ir.Value, len(results), context.temp_allocator)

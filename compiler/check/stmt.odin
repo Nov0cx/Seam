@@ -56,6 +56,7 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
         // A break or continue in a defer cannot leave a loop outside of it.
         saved_loops := c.loop_depth
         c.loop_depth = 0
+        c.scope.defers += 1
         c.defer_depth += 1
         check_body(c, v.stmt)
         c.defer_depth -= 1
@@ -162,6 +163,9 @@ check_local_decl :: proc(c: ^Checker, d: ^ast.Decl) {
 
 @(private)
 check_assign :: proc(c: ^Checker, a: ^ast.Assign) {
+    defer for lhs in a.lhs {
+        note_change(c, lhs)
+    }
     if a.op != .Eq {
         check_op_assign(c, a)
         return
@@ -640,6 +644,7 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
                 if tu.kind == .Array && x.mode != .Var {
                     error(c, f.iter.span, "'for *' needs an array in a variable")
                 }
+                note_change(c, f.iter)
                 elem = types.pointer_to(&c.out.table, elem)
             } else if types.is_no_copy(elem) {
                 error(c, f.iter.span, "cannot iterate by value over '#no_copy' type %s; use 'for *'", type_name(elem))
@@ -688,6 +693,12 @@ check_return :: proc(c: ^Checker, r: ^ast.Return) {
     if c.defer_depth > 0 {
         error(c, r.span, "'return' is not allowed in a defer")
     }
+    if len(r.results) == 1 {
+        if d, is_dir := r.results[0].derived.(^ast.Directive); is_dir && d.name == "tail" {
+            c.tail_return = d
+        }
+    }
+    defer c.tail_return = nil
     results := c.proc_info.type.results
 
     // 'return b;' in a #modify block gives an empty message.
@@ -815,7 +826,7 @@ expr_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     case ^ast.Paren:
         return expr_always_calls_cold(c, v.expr)
     case ^ast.Directive:
-        return v.name == "force_inline" && expr_always_calls_cold(c, v.operand)
+        return (v.name == "force_inline" || v.name == "tail") && expr_always_calls_cold(c, v.operand)
     case ^ast.Call:
         if is_cold_call(c, v) || expr_always_calls_cold(c, v.expr) {
             return true
@@ -1073,7 +1084,7 @@ expr_may_exit_early :: proc(n: ^ast.Node) -> bool {
     case ^ast.Paren:
         return expr_may_exit_early(v.expr)
     case ^ast.Directive:
-        return v.name == "force_inline" && expr_may_exit_early(v.operand)
+        return (v.name == "force_inline" || v.name == "tail") && expr_may_exit_early(v.operand)
     case ^ast.Unary:
         return expr_may_exit_early(v.expr)
     case ^ast.Deref:
@@ -1145,12 +1156,15 @@ check_push_context :: proc(c: ^Checker, v: ^ast.Push_Context) {
     if x.mode != .Invalid {
         if x.mode == .Var && x.type == ctx_t {
             c.out.push_aliases[v] = true
+            note_change(c, v.expr)
         } else if use_as_value(c, &x, v.expr) && !is_bad(x) && convert(c, &x, ctx_t, v.expr) {
             c.out.push_aliases[v] = false
         }
     }
     saved := c.has_context
     c.has_context = true
+    c.push_depth += 1
     check_body(c, v.body)
+    c.push_depth -= 1
     c.has_context = saved
 }

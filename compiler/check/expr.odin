@@ -399,6 +399,24 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             }
             return invalid()
         }
+        if v.name == "tail" {
+            if v.operand == nil {
+                return invalid()
+            }
+            call, ok := v.operand.derived.(^ast.Call)
+            if !ok {
+                return invalid()
+            }
+            is_return := c.tail_return == v
+            c.tail_return = nil
+            x := check_call(c, call)
+            if !is_return {
+                error(c, v.span, "'#tail' is only allowed on the value of a 'return': 'return #tail f(x);'")
+            } else if !c.yielded {
+                check_tail_call(c, v, call, x)
+            }
+            return x
+        }
         not_supported(c, n, "#%s", v.name)
     case ^ast.Bad:
     case ^ast.Switch:
@@ -695,6 +713,7 @@ check_unary :: proc(c: ^Checker, v: ^ast.Unary, expected: ^types.Type) -> Operan
         }
         x := check_expr(c, v.expr, hint)
         c.index_addr = saved_index_addr
+        note_change(c, v.expr)
         #partial switch x.mode {
         case .Invalid:
             return invalid()
@@ -2228,6 +2247,7 @@ check_index :: proc(c: ^Checker, v: ^ast.Index) -> Operand {
 
 @(private)
 check_slice_expr :: proc(c: ^Checker, v: ^ast.Index, b: ^ast.Binary) -> Operand {
+    defer note_change(c, v.expr)
     x  := check_expr(c, v.expr, nil)
     lo := check_expr(c, b.left, types.t_s64)
     hi := check_expr(c, b.right, types.t_s64)
@@ -2392,6 +2412,7 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             return {mode = .Const, type = types.t_untyped_int, value = i128(tu.len)}
         case "Data":
             if x.mode == .Var {
+                note_change(c, v.expr)
                 return {mode = .Value, type = types.pointer_to(&c.out.table, tu.elem)}
             }
             error(c, v.span, "'.data' needs an array in a variable")

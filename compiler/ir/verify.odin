@@ -809,6 +809,9 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
                 }
             }
         }
+        if instr.tail {
+            verify_tail_call(v, p, bi, ii, pt)
+        }
 
     case .Bounds_Check:
         if !expect_args(pv, bi, ii, instr, 2) || !expect_type(pv, bi, ii, instr) {
@@ -944,6 +947,54 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
 
     case .Unreachable:
         expect_args(pv, bi, ii, instr, 0)
+    }
+}
+
+// A tail call passes the by-reference results of p, and the block returns its value results.
+@(private = "file")
+verify_tail_call :: proc(v: ^Verifier, p: ^Proc, bi, ii: int, pt: ^types.Type) {
+    instr := p.blocks[bi].instrs[ii]
+    if p.type.c_call || pt.c_call || !same_abi_signature(pt, p.type) {
+        verror(v, "proc %s, b%d[%d]: tail call of a procedure with another signature", p.name, bi, ii)
+        return
+    }
+    ai := len(instr.args) - by_ref_result_count(pt)
+    for _, k in pt.results {
+        if !result_by_ref(pt, k) {
+            continue
+        }
+        if r, is_reg := instr.args[ai].(Reg); !is_reg || r != result_param(v.m, p, k) {
+            verror(v, "proc %s, b%d[%d]: tail call does not pass the result %d of the procedure", p.name, bi, ii, k)
+        }
+        ai += 1
+    }
+    rest := p.blocks[bi].instrs[ii + 1:]
+    n    := len(value_results(pt, context.temp_allocator))
+    if len(rest) == 0 || rest[len(rest) - 1].op != .Ret || len(rest[len(rest) - 1].args) != n {
+        verror(v, "proc %s, b%d[%d]: a tail call must be followed by a return of its results", p.name, bi, ii)
+        return
+    }
+    ret := rest[len(rest) - 1]
+    if len(rest) - 1 != (n > 1 ? n : 0) {
+        verror(v, "proc %s, b%d[%d]: only extracts of the results can follow a tail call", p.name, bi, ii)
+        return
+    }
+    for x, i in rest[:len(rest) - 1] {
+        ok := x.op == .Extract && x.index == i && len(x.args) == 1
+        if ok {
+            src, is_reg := x.args[0].(Reg)
+            dst, is_dst := ret.args[i].(Reg)
+            ok = is_reg && src == instr.dst && is_dst && dst == x.dst
+        }
+        if !ok {
+            verror(v, "proc %s, b%d[%d]: only extracts of the results can follow a tail call", p.name, bi, ii)
+            return
+        }
+    }
+    if n == 1 {
+        if r, is_reg := ret.args[0].(Reg); !is_reg || r != instr.dst {
+            verror(v, "proc %s, b%d[%d]: a tail call must be followed by a return of its results", p.name, bi, ii)
+        }
     }
 }
 

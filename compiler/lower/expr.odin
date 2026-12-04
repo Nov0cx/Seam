@@ -271,6 +271,9 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         if v.name == "force_inline" {
             return lower_call(l, v.operand.derived.(^ast.Call), t, force_inline = true)
         }
+        if v.name == "tail" {
+            return lower_call(l, v.operand.derived.(^ast.Call), t)
+        }
         if v.name == "procedure_of_call" {
             return proc_ref(l, l.checked.proc_of_call[v])
         }
@@ -1440,7 +1443,9 @@ inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Val
 
 @(private)
 // A call. When dest is not nil and the call writes its by-reference result to dest, the result is nil.
-lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := false, dest: ir.Value = nil) -> ir.Value {
+// With tail, the call is a #tail call that ends the procedure: it passes the by-reference results of the
+// procedure and returns the value results.
+lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := false, dest: ir.Value = nil, tail := false) -> ir.Value {
     callee_node := v.expr
     for {
         p, is_paren := callee_node.derived.(^ast.Paren)
@@ -1642,10 +1647,44 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         with_ctx[len(args)] = l.ctx
         args = with_ctx
     }
+    if tail {
+        emit_tail_call(l, pt, args)
+        return nil
+    }
     if ir.by_ref_result_count(pt) == 0 {
         return emit(l, {op = .Call, type = t}, ..args)
     }
     return emit_by_ref_call(l, pt, t, args, dest)
+}
+
+// A #tail call: the callee writes the by-reference results of the procedure, and the procedure
+// returns the value results of the call.
+@(private = "file")
+emit_tail_call :: proc(l: ^Lowerer, pt: ^types.Type, args: []ir.Value) {
+    with_dest := make([dynamic]ir.Value, 0, len(args) + len(pt.results), context.temp_allocator)
+    append(&with_dest, ..args)
+    for _, k in pt.results {
+        if ir.result_by_ref(pt, k) {
+            append(&with_dest, ir.result_param(l.m, l.p, k))
+        }
+    }
+    vr := ir.value_results(pt)
+    ct := types.t_void
+    if len(vr) == 1 {
+        ct = vr[0]
+    } else if len(vr) > 1 {
+        ct = types.tuple(&l.checked.table, vr)
+    }
+    res  := emit(l, {op = .Call, type = ct, tail = true}, ..with_dest[:])
+    rets := make([]ir.Value, len(vr), context.temp_allocator)
+    if len(vr) == 1 {
+        rets[0] = res
+    } else {
+        for rt, i in vr {
+            rets[i] = emit(l, {op = .Extract, type = rt, index = i}, res)
+        }
+    }
+    emit(l, {op = .Ret}, ..rets)
 }
 
 // A call of a procedure with by-reference results. A single result goes to dest when it is not nil,

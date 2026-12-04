@@ -109,6 +109,7 @@ Machine :: struct {
     strings_end:    uintptr,
     layouts:        []Proc_Layout,
     frames:         [dynamic]Frame,
+    tail_args:      [dynamic][2]u64, // the arguments of a tail call while its caller frame is removed
     resolver:       Foreign_Resolver,
     files:          File_Resolver,
     compiler:       Compiler_Handler,
@@ -562,6 +563,49 @@ push_frame :: proc(interp: ^Machine, ref: ir.Proc_Ref, caller: ^Frame, call_args
     return true
 }
 
+// Replaces frame, the last frame, with a frame of the callee that gives its results to the caller of
+// frame. A by-value argument is at most 16 bytes.
+@(private = "file")
+tail_call :: proc(interp: ^Machine, frame: ^Frame, ref: ir.Proc_Ref, instr: ir.Instr) -> bool {
+    p    := interp.m.procs[ref]
+    args := instr.args[1:]
+    if interp.tail_args.allocator.procedure == nil {
+        interp.tail_args = make([dynamic][2]u64, vmem.arena_allocator(&interp.data_arena))
+    }
+    resize(&interp.tail_args, len(args))
+    for arg, i in args {
+        staged := &interp.tail_args[i]
+        t      := p.reg_types[i]
+        switch {
+        case ir.is_addr_param(interp.m, p, ir.Reg(i)):
+            staged[0] = u64(eval_addr(interp, frame, arg))
+        case is_aggregate(t):
+            if t.size > 0 {
+                store_aggregate(interp, frame, uintptr(staged), arg, t)
+            }
+        case:
+            staged[0] = eval_scalar(interp, frame, arg, t)
+        }
+    }
+
+    out_dst, out_type, mark := frame.out_dst, frame.out_type, frame.mark
+    pop(&interp.frames)
+    vmem.arena_temp_end(mark)
+    if !push_frame(interp, ref, nil, nil, out_dst, out_type, instr.span) {
+        return false
+    }
+    callee := &interp.frames[len(interp.frames) - 1]
+    for &staged, i in interp.tail_args {
+        t := p.reg_types[i]
+        if is_aggregate(t) && !ir.is_addr_param(interp.m, p, ir.Reg(i)) {
+            mem.copy(raw_data(callee.regs[i].bytes), &staged, t.size)
+        } else {
+            callee.regs[i].bits = staged[0]
+        }
+    }
+    return true
+}
+
 @(private = "file")
 exec_loop :: proc(interp: ^Machine) -> bool {
     for len(interp.frames) > 0 {
@@ -686,6 +730,12 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             callee_ref := ir.Proc_Ref(bits - 1)
             if callee := interp.m.procs[callee_ref]; ir.is_foreign(callee) {
                 if !call_foreign(interp, frame, callee_ref, callee, instr) {
+                    return false
+                }
+                continue
+            }
+            if instr.tail {
+                if !tail_call(interp, frame, callee_ref, instr) {
                     return false
                 }
                 continue

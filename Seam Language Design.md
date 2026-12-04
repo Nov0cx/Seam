@@ -237,9 +237,22 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro |
 | `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
 | `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
+| `return #tail f(x);` | A guaranteed tail call: `f` uses the stack frame of the caller (see "Tail calls") |
 | `#no_bounds_check` | Disables runtime bounds checks on a procedure (`f :: (...) #no_bounds_check { }`) or before a statement or block (`#no_bounds_check { ... }`) |
 | `S :: struct #no_copy { }` | Struct cannot be copied implicitly. Moving requires `move(x)`, which leaves `x` zeroed. Passing by pointer is unrestricted |
 | `#thread_local` | Thread-local global variable (`x: int #thread_local;`) |
+
+**Tail calls.** `return #tail f(args);` is a guaranteed tail call: `f` takes the place of the caller on the stack, so a recursion through `#tail` calls does not grow the stack. The LLVM backend writes `musttail`; the interpreter reuses the frame. It is a compile error at the call when:
+
+- the call is not the whole value of a `return`;
+- the caller or `f` is `#c_call` or `#force_inline`;
+- the parameters and results of the caller and of `f` do not cross the call in the same registers and stack slots (see "Seam ABI"): the same parts, by-reference parameters and by-reference results;
+- the caller or `f` is `#cold`: LLVM does not make a correct `musttail` call with `coldcc`, which restores the argument registers after the arguments are set. A `#cold` procedure as a value has the default convention, so a call through a procedure value is allowed;
+- a `defer` of the caller is pending, or the call is inside `push_context`;
+- the results of `f` do not have the result types of the caller;
+- an argument points into the frame of the caller without a `*` in the code: a by-reference argument (a value larger than 16 bytes) that is not a global variable, a value through a pointer, or a by-reference parameter of the caller that the caller does not assign and of which it does not take the address; the default value of a by-reference parameter; a value converted to `Any`; a fixed array converted to a slice; variadic arguments that are not a spread slice.
+
+A pointer to a local variable of the caller is not valid in `f`, as in C.
 
 **Procedures are definitions. There are no closures.** A procedure literal such as `(n: *CodeNode) -> *CodeNode { ... }` is the only way to write an anonymous procedure, and it cannot use the local variables of the procedure around it. There is no short lambda syntax.
 
@@ -1259,6 +1272,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Anonymous procedures | Procedure literals only; no lambda syntax |
 | Closures | None. Callbacks take an explicit data parameter; `#expand` macros with `Code` parameters cover inline lambda uses |
 | Forced inlining | `#force_inline` on a procedure (every call) or before a call (that call) |
+| Tail calls | `return #tail f(args);` is a guaranteed tail call (LLVM `musttail`, frame reuse in the interpreter); caller and callee must pass parameters and results the same way in the Seam ABI; not with `#cold` (LLVM `coldcc` and `musttail` do not work together); error at the call when the frame of the caller is still needed |
 | Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; optimization hints only, ignored by the interpreter |
 | Procedure overloading | As in Jai: automatic overload sets by name; exact match beats implicit conversion, concrete beats polymorphic; `#procedure_of_call` selects an overload as a value |
 | Overload ranking | Lowest conversion cost first; concrete over polymorphic only breaks a tie |

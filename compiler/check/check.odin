@@ -189,6 +189,7 @@ Entity :: struct {
     library:          ^Library,         // Library
     run:              ^Run_Info,        // Const, Var: a #run whose result is global data
     notes:            []types.Note,
+    changed:          bool, // Var: the procedure assigns to it or takes its address
 }
 
 // A C library from #library (a file path without extension) or #system_library (a name).
@@ -202,6 +203,7 @@ Scope :: struct {
     entities: map[string]^Entity,
     imports:  [dynamic]^Module,
     module:   ^Module, // non-nil on a file scope: looks up module exports before imports
+    defers:   int,     // the defer statements checked in this scope so far
 }
 
 Mode :: enum u8 {
@@ -251,10 +253,17 @@ Proc_Info :: struct {
     compiler_proc:   ir.Compiler_Proc, // a #compiler procedure; it has no body
     export_name:     string,           // the C symbol of an #export procedure
     body_state:      Body_State,
-    uses_failed:     bool, // the body names a declaration that failed; its error is reported there
-    is_run:          bool, // the frame of #run code
-    compile_time:    bool, // #compile_time: only #run code and other #compile_time procedures use it
-    is_modify:       bool, // the frame of a #modify block: 'return b;' gives an empty message
+    uses_failed:     bool,                // the body names a declaration that failed; its error is reported there
+    is_run:          bool,                // the frame of #run code
+    compile_time:    bool,                // #compile_time: only #run code and other #compile_time procedures use it
+    is_modify:       bool,                // the frame of a #modify block: 'return b;' gives an empty message
+    tail_params:     [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
+}
+
+// A by-reference parameter of a procedure that a #tail call passes as a by-reference argument.
+Tail_Param :: struct {
+    param: ^Entity,
+    span:  source.Span, // the argument
 }
 
 // A #run, or the initializer of a global that is not constant. The code is the body of info.lit,
@@ -416,6 +425,7 @@ Check_Context :: struct {
     proc_info:        ^Proc_Info,
     loop_depth:       int,
     defer_depth:      int,
+    push_depth:       int,  // push_context blocks around the current statement
     has_context:      bool, // false at file scope and in #c_call procedures outside of push_context
     c_call_sig:       bool, // checking the parameters of a #c_call procedure
     compile_time_sig: bool, // checking the parameters of a #compile_time procedure
@@ -478,6 +488,7 @@ Checker :: struct {
     trial_cost:          int,
     index_addr:          ^ast.Index,           // the Index node that must give an address ('*a[i]', 'a[i] += v')
     callee:              ^ast.Node,            // the callee expression while check_call checks it
+    tail_return:         ^ast.Directive,       // the #tail directive that is the value of the current return
     poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
     // Implicit context.
     add_contexts:        [dynamic]Pending_Add_Context,
@@ -840,6 +851,7 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
     c.proc_info = nil
     c.loop_depth = 0
     c.defer_depth = 0
+    c.push_depth = 0
     defer c.ctx = saved
 
     d := e.decl
@@ -1735,7 +1747,9 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.proc_info = info
     c.loop_depth = 0
     c.defer_depth = 0
+    c.push_depth = 0
     c.has_context = !info.type.c_call
+    clear(&info.tail_params)
     for e in info.params {
         if e != nil {
             add_entity(c, e)
@@ -1766,6 +1780,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     if len(info.type.results) > 0 && !terminates_list(c, body.stmts) {
         error(c, {body.span.hi - 1, body.span.hi}, "the procedure does not return a value on every path")
     }
+    check_tail_params(c, info)
     failed := c.diags.error_count > err_before || info.uses_failed
     if failed && info.inst_file != nil {
         diag.add(c.diags, .Note, info.inst_file, info.inst_span, "in instantiation of '%s'", info.display_name)
