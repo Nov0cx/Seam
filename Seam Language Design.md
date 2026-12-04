@@ -356,6 +356,8 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
+**Zero initialization.** A variable without a value is zero: a local `x: T;`, a global `g: T;`, the fields and elements that a compound literal does not give, and `#add_context` fields without a default. Struct field defaults are written after the zero. Every byte is zero, also the padding. A declaration in a loop is zero again on each iteration. There is no syntax for a variable without initialization.
+
 **Array `.Count` and bounds checks.** On a fixed array `[N] T`, `a.Count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.Count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
 
 **Strings.** A `string` is immutable. Indexing `s[i]` returns a `u8` value; `s[i] = b` and `*s[i]` are compile errors. The fields `s.Data` and `s.Count` are read-only values; assigning to them or taking their address is a compile error. String literals live in read-only memory, and writing to string literal memory through a pointer traps in the interpreter and in compiled builds. Ordinary code builds strings with `StringBuilder`. At low-level boundaries, `cast(string) bytes` converts `[] u8` or `[..] u8` to `string` without copying (from a pointer and length, slice first: `cast(string) ptr[0..<count]`), and `cast([] u8) s` views the bytes of a `string` as `[] u8`. Slicing `s[lo..<hi]` returns a `string`.
@@ -1305,6 +1307,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
 | Zero-size types | A struct without fields has size 0; `sizeOf(void)` is 0 |
+| Zero initialization | Every variable without a value is zero, padding included, then gets its field defaults; no syntax for a variable without initialization |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | Array `.Count` | Compile-time constant when the base expression has no side effects; otherwise the base runs and returns `s64` |
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
