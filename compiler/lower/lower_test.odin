@@ -1059,3 +1059,41 @@ main :: () { print("% %\n", X, h()); }
     testing.expect_value(t, len(rec.missing), 2)
     testing.expect_value(t, fmt.tprint(rec.procs[:]), `["__run_body", "__run", "f", "g"]`)
 }
+
+// x := f() and x := T.{...} build in the slot of x only when the address of x is not taken.
+@(test)
+in_place_decl_needs_local_address :: proc(t: ^testing.T) {
+    expect_ir(t, `Big :: struct { A: s64; B: s64; C: s64; }
+mk :: () -> Big { return .{}; }
+f :: () -> *Big {
+    a := mk();
+    b := Big.{a.A, 1, 2};
+    return *b;
+}
+`, `global g0 __seam_default_context: Context
+
+proc mk(r0: context *Context, r1: result Big) -> Big
+b0:
+    store Big r1, zero
+    ret
+
+proc f(r0: context *Context) -> *Big
+    slot s0: Big ; a
+    slot s1: Big
+    slot s2: Big ; b
+b0:
+    call void @mk, r0, s0
+    store Big s1, zero
+    r1 = field_addr s64 s1, 0
+    r2 = field_addr s64 s0, 0
+    r3 = load s64 r2
+    store s64 r1, r3
+    r4 = field_addr s64 s1, 1
+    store s64 r4, 1
+    r5 = field_addr s64 s1, 2
+    store s64 r5, 2
+    r6 = load Big s1
+    store Big s2, r6
+    ret s2
+`)
+}

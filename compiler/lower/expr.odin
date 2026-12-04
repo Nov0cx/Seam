@@ -207,6 +207,40 @@ lower_store_to :: proc(l: ^Lowerer, dst_addr: ir.Value, rhs: ^ast.Node, dst_type
     emit(l, {op = .Store, type = dst_type}, dst_addr, lower_expr(l, rhs))
 }
 
+// True when lower_store_to writes parts of the value to the destination before the value is complete:
+// a compound literal, or a call with a by-reference result.
+@(private)
+builds_in_place :: proc(l: ^Lowerer, rhs: ^ast.Node, dst_type: ^types.Type) -> bool {
+    if has_relative_ptr(dst_type) {
+        // A relative pointer is an offset from its own address: the value cannot move after it is built.
+        return false
+    }
+    if _, is_comp := rhs.derived.(^ast.Compound_Lit); is_comp {
+        _, has_conv := l.checked.converts[rhs]
+        return !has_conv
+    }
+    _, _, is_call := direct_call(l, rhs)
+    return is_call && dst_type.size > ir.MAX_BY_VALUE_SIZE
+}
+
+@(private)
+has_relative_ptr :: proc(t: ^types.Type) -> bool {
+    u := types.underlying(t)
+    #partial switch u.kind {
+    case .Relative_Ptr:
+        return true
+    case .Array:
+        return has_relative_ptr(u.elem)
+    case .Struct, .Union:
+        for f in u.fields {
+            if has_relative_ptr(f.type) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 @(private)
 lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
     if of, ok := l.checked.type_values[n]; ok {

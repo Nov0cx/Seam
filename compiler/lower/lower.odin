@@ -55,6 +55,7 @@ Lowerer :: struct {
     inline_stack:     [dynamic]^ast.Proc_Lit,
     inline_frames:    [dynamic]Inline_Frame,
     inline_call_span: source.Span,
+    in_place:         [dynamic]In_Place_Decl,
     // Values and addresses computed before an operator call that uses the nodes again.
     precomputed:      map[^ast.Node]ir.Value,
     precomputed_addr: map[^ast.Node]ir.Value,
@@ -133,6 +134,7 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
         loops            = make([dynamic]Loop, context.temp_allocator),
         inline_stack     = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
         inline_frames    = make([dynamic]Inline_Frame, context.temp_allocator),
+        in_place         = make([dynamic]In_Place_Decl, context.temp_allocator),
         precomputed      = make(map[^ast.Node]ir.Value, context.temp_allocator),
         precomputed_addr = make(map[^ast.Node]ir.Value, context.temp_allocator),
         worklist         = make([dynamic]Work, context.temp_allocator),
@@ -460,6 +462,7 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     clear(&l.loops)
     clear(&l.inline_stack)
     clear(&l.inline_frames)
+    clear(&l.in_place)
     append(&l.inline_stack, info.lit)
 
     by_ref := make([dynamic]By_Ref_Param, context.temp_allocator)
@@ -479,8 +482,118 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
         l.span = {body.span.hi - 1, body.span.hi}
         emit(l, {op = len(info.type.results) == 0 ? .Ret : .Unreachable})
     }
+    removed := make([]bool, len(p.slots), context.temp_allocator)
     if len(by_ref) > 0 {
-        bind_by_ref_params(l, by_ref[:])
+        bind_by_ref_params(l, by_ref[:], removed)
+    }
+    if len(l.in_place) > 0 {
+        merge_in_place_decls(l, removed)
+    }
+    remove_slots(p, removed)
+}
+
+// A declaration x := f() or x := T.{...} that built its value in tmp and copied it to the slot of x with
+// the load to copy and a store.
+@(private)
+In_Place_Decl :: struct {
+    tmp, var: ir.Slot,
+    copy:     ir.Reg,
+}
+
+// The value of x := f() or x := T.{...} is built in the slot of x when the procedure does not take the
+// address of x. Else a pointer from an earlier loop iteration could read the value while it is built,
+// so the value stays in its temporary.
+@(private)
+merge_in_place_decls :: proc(l: ^Lowerer, removed: []bool) {
+    p        := l.p
+    dead_reg := make([]bool, len(p.reg_types), context.temp_allocator)
+    any_dead := false
+    for d in l.in_place {
+        if !slot_is_local(l.m, p, d.var, allow_writes = true) {
+            continue
+        }
+        removed[d.tmp] = true
+        dead_reg[d.copy] = true
+        any_dead = true
+        for &block in p.blocks {
+            #reverse for &instr, i in block.instrs {
+                if instr.op == .Load && instr.dst == d.copy {
+                    ordered_remove(&block.instrs, i)
+                    continue
+                }
+                if instr.op == .Store && len(instr.args) == 2 {
+                    if r, is_reg := instr.args[1].(ir.Reg); is_reg && r == d.copy {
+                        ordered_remove(&block.instrs, i)
+                        continue
+                    }
+                }
+                for &arg in instr.args {
+                    if s, is_slot := arg.(ir.Slot); is_slot && s == d.tmp {
+                        arg = d.var
+                    }
+                }
+            }
+        }
+    }
+    if any_dead {
+        remove_regs(p, dead_reg)
+    }
+}
+
+// Removes the registers marked in dead, which no instruction writes or reads, and renumbers the others.
+@(private)
+remove_regs :: proc(p: ^ir.Proc, dead: []bool) {
+    remap := make([]ir.Reg, len(p.reg_types), context.temp_allocator)
+    n     := 0
+    for d, i in dead {
+        if d {
+            continue
+        }
+        remap[i] = ir.Reg(n)
+        p.reg_types[n] = p.reg_types[i]
+        n += 1
+    }
+    resize(&p.reg_types, n)
+    for &block in p.blocks {
+        for &instr in block.instrs {
+            if instr.dst != ir.NO_REG {
+                instr.dst = remap[instr.dst]
+            }
+            for &arg in instr.args {
+                if r, is_reg := arg.(ir.Reg); is_reg {
+                    arg = remap[r]
+                }
+            }
+        }
+    }
+}
+
+// Removes the slots marked in removed and renumbers the other slots.
+@(private)
+remove_slots :: proc(p: ^ir.Proc, removed: []bool) {
+    remap := make([]int, len(p.slots), context.temp_allocator)
+    n     := 0
+    for r, i in removed {
+        if r {
+            remap[i] = -1
+            continue
+        }
+        remap[i] = n
+        p.slots[n] = p.slots[i]
+        n += 1
+    }
+    if n == len(p.slots) {
+        return
+    }
+    resize(&p.slots, n)
+    for &block in p.blocks {
+        for &instr in block.instrs {
+            for &arg in instr.args {
+                if s, is_slot := arg.(ir.Slot); is_slot {
+                    arg = ir.Slot(remap[s])
+                }
+            }
+        }
     }
 }
 
@@ -494,14 +607,12 @@ By_Ref_Param :: struct {
 // its slot. When the procedure writes to the parameter or takes its address, the entry block copies
 // the value into the slot.
 @(private)
-bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param) {
+bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param, removed: []bool) {
     p      := l.p
     copies := make([dynamic]ir.Instr, context.temp_allocator)
-    // The new index of each slot; -1 for a removed slot.
-    remap  := make([]int, len(p.slots), context.temp_allocator)
     for bp in params {
-        if slot_is_read_only(l.m, p, bp.slot) {
-            remap[bp.slot] = -1
+        if slot_is_local(l.m, p, bp.slot, allow_writes = false) {
+            removed[bp.slot] = true
             for &block in p.blocks {
                 for &instr in block.instrs {
                     for &arg in instr.args {
@@ -525,35 +636,13 @@ bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param) {
         append(&copies, ir.Instr{op = .Store, dst = ir.NO_REG, type = t, args = store_args, span = p.span})
     }
     inject_at(&p.blocks[0].instrs, 0, ..copies[:])
-
-    n := 0
-    for &r, i in remap {
-        if r == -1 {
-            continue
-        }
-        r = n
-        p.slots[n] = p.slots[i]
-        n += 1
-    }
-    if n == len(p.slots) {
-        return
-    }
-    resize(&p.slots, n)
-    for &block in p.blocks {
-        for &instr in block.instrs {
-            for &arg in instr.args {
-                if s, is_slot := arg.(ir.Slot); is_slot {
-                    arg = ir.Slot(remap[s])
-                }
-            }
-        }
-    }
 }
 
-// True when the code of p only reads the slot s: it loads from s and from field and element addresses
-// of s, and passes these addresses only as by-reference arguments.
+// True when the address of the slot s does not leave the instructions that use it: p loads from s and
+// from field and element addresses of s, and passes these addresses only as by-reference arguments.
+// With allow_writes, p can also store to them and pass them as by-reference result destinations.
 @(private)
-slot_is_read_only :: proc(m: ^ir.Module, p: ^ir.Proc, s: ir.Slot) -> bool {
+slot_is_local :: proc(m: ^ir.Module, p: ^ir.Proc, s: ir.Slot, allow_writes: bool) -> bool {
     derived := make([]bool, len(p.reg_types), context.temp_allocator)
     is_addr :: proc(derived: []bool, s: ir.Slot, v: ir.Value) -> bool {
         #partial switch x in v {
@@ -587,6 +676,10 @@ slot_is_read_only :: proc(m: ^ir.Module, p: ^ir.Proc, s: ir.Slot) -> bool {
                     if k == 0 {
                         continue
                     }
+                case .Store:
+                    if allow_writes && k == 0 {
+                        continue
+                    }
                 case .Call:
                     callee: ^types.Type
                     #partial switch x in instr.args[0] {
@@ -596,6 +689,10 @@ slot_is_read_only :: proc(m: ^ir.Module, p: ^ir.Proc, s: ir.Slot) -> bool {
                         callee = p.reg_types[x]
                     }
                     if k > 0 && callee != nil && k - 1 < len(types.underlying(callee).params) && ir.param_by_ref(callee, k - 1) {
+                        continue
+                    }
+                    // The by-reference result destinations are the last arguments.
+                    if allow_writes && k > 0 && callee != nil && k >= len(instr.args) - ir.by_ref_result_count(callee) {
                         continue
                     }
                 }
@@ -883,7 +980,17 @@ lower_local_decl :: proc(l: ^Lowerer, d: ^ast.Decl) {
     }
     // A single variable: construct compound literals, relative pointers and call results in place.
     if len(list) == 1 {
-        lower_store_to(l, slot_for(l, list[0]), d.values[0], list[0].type)
+        e := list[0]
+        if !builds_in_place(l, d.values[0], e.type) {
+            lower_store_to(l, slot_for(l, e), d.values[0], e.type)
+            return
+        }
+        // Built in a temporary; merge_in_place_decls uses the slot of e when its address is not taken.
+        tmp := temp_slot(l, e.type)
+        lower_store_to(l, tmp, d.values[0], e.type)
+        r := emit(l, {op = .Load, type = e.type}, tmp)
+        emit(l, {op = .Store, type = e.type}, slot_for(l, e), r)
+        append(&l.in_place, In_Place_Decl{tmp, slot_for(l, e), r})
         return
     }
     // All values are computed before the new names exist.

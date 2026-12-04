@@ -96,6 +96,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - `zero` is the zero value of every type, also of structs and arrays.
 - A parameter larger than 16 bytes of a procedure that is not `#c_call` is by reference: the caller passes the address of the value, and the parameter register is that address. The procedure only reads through it. When the body writes to the parameter or takes its address, the entry block copies the value into the slot of the parameter.
 - A result larger than 16 bytes of a procedure that is not `#c_call` is by reference: the caller passes the address of the destination as a hidden parameter after the context, and the procedure writes the result through it. `ret` and the result of `call` hold only the other results. The destination is the variable of `x := f()`, a field of a compound literal, or the destination of the caller for `return f()`. Other uses get a temporary.
+- A declaration `x := f()` or `x := T.{...}` builds the value in the slot of `x` only when the procedure does not take the address of `x`: it only loads and stores `x` and its fields and elements, and passes their addresses only as by-reference arguments or result destinations. Else the value is built in a temporary and copied to `x`, because a pointer from an earlier loop iteration can read the slot while the value is built. A value that contains relative pointers is always built in the slot of `x`.
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 - `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 
@@ -127,7 +128,7 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 **Results.**
 
 - A procedure can return two INTEGER parts (RAX, then RDX) and two SSE parts (XMM0, then XMM1). The parts of the results are assigned from left to right.
-- A result that is larger than 16 bytes, or whose parts do not fit in the free result registers, is written through a hidden pointer to its destination: the variable of `x := f()`, or the result destination of the caller for `return f()`. There is no temporary copy. When the destination can be read during the call (an assignment to an existing variable), the caller passes a temporary.
+- A result that is larger than 16 bytes, or whose parts do not fit in the free result registers, is written through a hidden pointer to its destination: the variable of `x := f()`, or the result destination of the caller for `return f()`. There is no temporary copy. When the destination can be read during the call, the caller passes a temporary: for an assignment to an existing variable, and for `x := f()` when the procedure takes the address of `x` (see "Seam IR").
 - The hidden result pointers are the first parameters, in result order, before the declared parameters. The callee does not return the pointer in RAX.
 
 **Context.** The context pointer is not a parameter in the order above. It is in R13 on entry and R13 is callee-saved, so the caller does not reload it after a call (LLVM `swiftself`).
