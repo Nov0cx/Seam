@@ -546,7 +546,7 @@ var_addr :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Value {
     if e.kind == .Const && e.run != nil {
         return run_data_global(l, e.run.data)
     }
-    if e.owner == nil {
+    if e.owner == nil || e.aggregate {
         return global_ref(l, e)
     }
     return slot_for(l, e)
@@ -667,7 +667,7 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
         }
     case ^ast.Ident:
         e := l.checked.uses[v]
-        return e.kind == .Var || e.kind == .Field_Alias || e.kind == .Context || e.run != nil
+        return e.kind == .Var || e.kind == .Field_Alias || e.kind == .Context || e.run != nil || e.aggregate
     case ^ast.Directive:
         return check.run_data_of(l.checked, v) != nil
     case ^ast.Deref:
@@ -1224,9 +1224,15 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
         if e != nil && e.kind == .Proc {
             return proc_ref(l, e.proc_lit)
         }
+        if e != nil && e.aggregate {
+            return lower_const_expr(l, e.decl.values[e.index], e.type)
+        }
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod && e.kind == .Proc {
             return proc_ref(l, e.proc_lit)
+        }
+        if e, is_mod := l.checked.module_selectors[v]; is_mod && e.aggregate {
+            return lower_const_expr(l, e.decl.values[e.index], e.type)
         }
     case ^ast.Compound_Lit:
         t  := expected_t != nil ? expected_t : type_of(l, n)

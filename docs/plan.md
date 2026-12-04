@@ -243,7 +243,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Procedures that allocate follow the allocator parameter rule (see "Standard modules"): the `Thread` module allocates nothing
 - [ ] Allocators
   - [x] `Allocator`, `AllocatorMode`, `AllocatorProc` as in the design document; `Caps` with `AllocatorCaps` (built-in types)
-  - [ ] Struct and array constants: a compound literal of constants is a constant (`HEAP :: Allocator.{ heapProc, null };`)
+  - [x] Struct and array constants: a compound literal of constants is a constant (`HEAP :: Allocator.{ heapProc, null };`)
   - [ ] `Memory` module (`modules/Memory/Memory.sm`) loaded into every program; the protocol types move from the compiler into it; only used procedures are lowered
   - [ ] `caps(a)`, `alloc`, `free`, `new`, `newArray` in the `Memory` module; `#add_context` fields `Allocator` and `TemporaryStorage`
   - [ ] `#run`: `context.Allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)

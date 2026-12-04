@@ -505,7 +505,7 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     }
     switch e.kind {
     case .Const:
-        if e.run != nil {
+        if e.run != nil || e.aggregate {
             return {mode = .Value, type = e.type}
         }
         return {mode = .Const, type = e.type, value = e.value}
@@ -2989,6 +2989,17 @@ is_const_default_node :: proc(c: ^Checker, n: ^ast.Node) -> bool {
             }
         }
         return true
+    }
+    return false
+}
+
+// True when n is a struct, union or array value made only of constants: a compound literal
+// or the name of such a constant.
+@(private)
+is_aggregate_const :: proc(c: ^Checker, n: ^ast.Node, t: ^types.Type) -> bool {
+    #partial switch types.underlying(t).kind {
+    case .Struct, .Union, .Array:
+        return is_const_default_node(c, n)
     }
     return false
 }

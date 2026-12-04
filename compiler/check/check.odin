@@ -188,6 +188,7 @@ Entity :: struct {
     overload_set:     ^Entity,          // the set that declares this procedure; nil when the name has one procedure
     library:          ^Library,         // Library
     run:              ^Run_Info,        // Const, Var: a #run whose result is global data
+    aggregate:        bool,             // Const: a compound literal of constants, without a Value
     notes:            []types.Note,
     changed:          bool, // Var: the procedure assigns to it or takes its address
 }
@@ -1117,6 +1118,11 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             }
             return
         }
+        if is_aggregate_const(c, value, op.type) {
+            e.type = op.type
+            e.aggregate = true
+            return
+        }
     case .Var, .No_Value:
     }
     error(c, value.span, "the value of a constant must be known at compile time")
@@ -1731,7 +1737,7 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
 
 @(private)
 check_default :: proc(c: ^Checker, op: Operand, node: ^ast.Node) {
-    if op.mode != .Const && op.mode != .Invalid && op.mode != .Type && node not_in c.out.type_values && resolve_const_proc_lit(c, node) == nil && !is_context_expr(c, node) && !is_caller_location(node) {
+    if op.mode != .Const && op.mode != .Invalid && op.mode != .Type && node not_in c.out.type_values && resolve_const_proc_lit(c, node) == nil && !is_context_expr(c, node) && !is_caller_location(node) && !is_const_default_node(c, node) {
         error(c, node.span, "a default value must be a constant")
     }
 }
