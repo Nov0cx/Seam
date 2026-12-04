@@ -1,0 +1,59 @@
+// suite: llvm-only
+// Virtual arena: commit in steps, stable addresses, resize in place, rewind gives memory back.
+
+sum :: (p: *u8, count: s64) -> s64 {
+    total := 0;
+    for p[0..<count]  total += cast(s64) it;
+    return total;
+}
+
+fill :: (p: *u8, count: s64, value: u8) {
+    for * p[0..<count]  it.* = value;
+}
+
+main :: () {
+    va: VirtualArena;
+    print("%\n", virtualArenaInit(*va, reserve = 1 * MiB, commitStep = 64 * KiB));
+    a := virtualArenaAllocator(*va);
+    print("% %\n", va.Committed, caps(a) == AllocatorCaps.FreeAll | .MarkRewind | .StableAddresses);
+
+    // The first block commits one step; a large block commits more.
+    first := cast(*u8) alloc(100, 16, a);
+    print("% %\n", va.Committed, sum(first, 100));
+    big := cast(*u8) alloc(200 * KiB, 4096, a);
+    print("% %\n", va.Committed, (cast(u64) big) & 4095);
+    fill(big, 200 * KiB, 1);
+
+    // The last block grows in place.
+    grown := cast(*u8) resize(big, 200 * KiB, 300 * KiB, 4096, a);
+    print("% % %\n", grown == big, sum(grown, 200 * KiB), va.Committed);
+
+    // A rewind zeroes the dropped bytes and gives back the memory after one step.
+    mark := a.Proc(.Mark, 0, 0, null, 0, a.Data);
+    after := cast(*u8) alloc(64, 16, a);
+    fill(after, 64, 7);
+    a.Proc(.Rewind, 0, 0, mark, 0, a.Data);
+    print("% %\n", va.Used, sum(after, 64));
+    virtualArenaRewind(*va, 100);
+    print("% %\n", va.Committed, sum(first, 100));
+    again := cast(*u8) alloc(200 * KiB, 16, a);
+    print("%\n", sum(again, 200 * KiB));
+
+    // The reserved range is the limit.
+    print("%\n", alloc(2 * MiB, 16, a) == null);
+    virtualArenaRelease(*va);
+    print("% %\n", va.Base == null, va.Committed);
+}
+
+/* expected
+true
+0 true
+65536 0
+262144 0
+true 204800 327680
+311296 0
+131072 0
+0
+true
+true 0
+*/

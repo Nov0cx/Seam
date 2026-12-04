@@ -275,3 +275,165 @@ arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
 arenaChunkData :: (c: *ArenaChunk) -> *u8 {
     return cast(*u8) c + ARENA_CHUNK_HEADER;
 }
+
+// Virtual arena: one reserved address range, committed in steps. Blocks never move ============
+
+VirtualArena :: struct {
+    Base:       *u8;
+    Reserved:   s64;
+    Committed:  s64;
+    Used:       s64;
+    CommitStep: s64;
+}
+
+// Reserves the range; commits nothing yet. False when the OS gives no range.
+virtualArenaInit :: (va: *VirtualArena, reserve: s64 = 64 * GiB, commitStep: s64 = 64 * KiB) -> bool {
+    size := cast(s64) alignForward(cast(u64) reserve, OS_RESERVE_GRANULE);
+    base := cast(*u8) osReserve(size);
+    if base == null  return false;
+    va.Base = base;
+    va.Reserved = size;
+    va.Committed = 0;
+    va.Used = 0;
+    va.CommitStep = cast(s64) alignForward(cast(u64) commitStep, OS_PAGE_SIZE);
+    return true;
+}
+
+virtualArenaRelease :: (va: *VirtualArena) {
+    if va.Base != null  osRelease(va.Base, va.Reserved);
+    va.Base = null;
+    va.Reserved = 0;
+    va.Committed = 0;
+    va.Used = 0;
+}
+
+virtualArenaAllocator :: (va: *VirtualArena) -> Allocator {
+    return .{ virtualArenaProc, va };
+}
+
+// size zeroed bytes at alignment, or null when the reserved range is full.
+virtualArenaPush :: (va: *VirtualArena, size: s64, alignment: s64) -> *void {
+    align := cast(u64) (ifx alignment > 0 then alignment else 16);
+    start := cast(s64) alignForward(cast(u64) va.Used, align);
+    end   := start + size;
+    if end > va.Reserved  return null;
+    if end > va.Committed {
+        committed := cast(s64) alignForward(cast(u64) end, cast(u64) va.CommitStep);
+        if committed > va.Reserved  committed = va.Reserved;
+        if !osCommit(va.Base + va.Committed, committed - va.Committed)  return null;
+        va.Committed = committed;
+    }
+    va.Used = end;
+    return va.Base + start;
+}
+
+// Frees everything after the position to. The freed bytes are zero again; the memory after one
+// commit step is given back to the OS.
+virtualArenaRewind :: (va: *VirtualArena, to: s64) {
+    if to >= va.Used  return;
+    keep := cast(s64) alignForward(cast(u64) to, cast(u64) va.CommitStep) + va.CommitStep;
+    if keep > va.Committed  keep = va.Committed;
+    zeroEnd := ifx va.Used < keep then va.Used else keep;
+    zeroMemory(va.Base + to, zeroEnd - to);
+    if keep < va.Committed {
+        osDecommit(va.Base + keep, va.Committed - keep);
+        va.Committed = keep;
+    }
+    va.Used = to;
+}
+
+virtualArenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    va := cast(*VirtualArena) data;
+    if mode == {
+        case .Allocate;
+            return virtualArenaPush(va, size, alignment);
+        case .Resize;
+            // The last block grows or shrinks in place, so addresses stay stable.
+            if oldMemory != null && cast(*u8) oldMemory + oldSize == va.Base + va.Used {
+                start := va.Used - oldSize;
+                if size <= oldSize {
+                    virtualArenaRewind(va, start + size);
+                    return oldMemory;
+                }
+                va.Used = start;
+                if virtualArenaPush(va, size, 1) != null  return oldMemory;
+                va.Used = start + oldSize;
+                return null;
+            }
+            p := virtualArenaPush(va, size, alignment);
+            if p != null && oldMemory != null  copyMemory(p, oldMemory, ifx oldSize < size then oldSize else size);
+            return p;
+        case .FreeAll;
+            virtualArenaRewind(va, 0);
+        case .Mark;
+            return cast(*void) cast(u64) va.Used;
+        case .Rewind;
+            virtualArenaRewind(va, cast(s64) cast(u64) oldMemory);
+        case .Caps;
+            return cast(*void) cast(u64) (AllocatorCaps.FreeAll | .MarkRewind | .StableAddresses);
+    }
+    return null;
+}
+
+// Temp storage: a virtual arena per thread ==================================================
+
+TemporaryStorage :: struct {
+    Arena:     VirtualArena;
+    HighWater: s64;  // the most bytes used since the start
+}
+
+TEMPORARY_STORAGE_RESERVE :: 16 * GiB;
+TEMPORARY_STORAGE_COMMIT_STEP :: 256 * KiB;
+
+// The temp storage of the thread. Null until the first temp allocation of the thread.
+#add_context TemporaryStorage: *TemporaryStorage;
+
+TEMP :: Allocator.{ tempProc, null };
+
+tempProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    ts := temporaryStorage();
+    r  := virtualArenaProc(mode, size, oldSize, oldMemory, alignment, *ts.Arena);
+    if ts.Arena.Used > ts.HighWater  ts.HighWater = ts.Arena.Used;
+    return r;
+}
+
+// The temp storage of the thread. The first call reserves its range and sets context.TemporaryStorage.
+temporaryStorage :: () -> *TemporaryStorage {
+    ts := context.TemporaryStorage;
+    if ts == null {
+        ts = *threadTemporaryStorage;
+        context.TemporaryStorage = ts;
+    }
+    if ts.Arena.Base == null {
+        virtualArenaInit(*ts.Arena, TEMPORARY_STORAGE_RESERVE, TEMPORARY_STORAGE_COMMIT_STEP);
+    }
+    return ts;
+}
+
+// Frees all temp memory of the thread.
+resetTemporaryStorage :: () {
+    ts := context.TemporaryStorage;
+    if ts != null  virtualArenaRewind(*ts.Arena, 0);
+}
+
+// The current position of the temp storage, for tempRewind.
+tempMark :: () -> s64 {
+    return temporaryStorage().Arena.Used;
+}
+
+// Frees the temp memory allocated after the mark.
+tempRewind :: (mark: s64) {
+    virtualArenaRewind(*temporaryStorage().Arena, mark);
+}
+
+// Gives the range of the temp storage of this thread back to the OS. The Thread module calls it when
+// a thread ends.
+releaseThreadTemporaryStorage :: () {
+    virtualArenaRelease(*threadTemporaryStorage.Arena);
+    threadTemporaryStorage.HighWater = 0;
+    context.TemporaryStorage = null;
+}
+
+#scope_file
+
+threadTemporaryStorage: TemporaryStorage #thread_local;

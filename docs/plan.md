@@ -249,8 +249,8 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `#run`: `context.Allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`); also for programs that the interpreter runs
   - [x] Heap allocator (default `context.Allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [x] Arena with mark / rewind
-  - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OSMemory` interface
-  - [ ] Per-thread temp storage (`#add_context` field `TemporaryStorage`), `TEMP`, `resetTemporaryStorage`, `tempMark`, `tempRewind`; `threadStart` gives the new thread its own temp storage
+  - [x] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OSMemory` interface
+  - [x] Per-thread temp storage (`#add_context` field `TemporaryStorage`), `TEMP`, `resetTemporaryStorage`, `tempMark`, `tempRewind`; `threadStart` gives the new thread its own temp storage
   - [ ] Tracking allocator with `#caller_location`
   - [ ] `tempCString` (moved from C interop: needs temp storage)
   - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
