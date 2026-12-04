@@ -253,7 +253,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Per-thread temp storage (`#add_context` field `TemporaryStorage`), `TEMP`, `resetTemporaryStorage`, `tempMark`, `tempRewind`; `threadStart` gives the new thread its own temp storage
   - [x] Tracking allocator with `#caller_location`
   - [x] `tempCString` (moved from C interop: needs temp storage)
-  - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
+  - [x] Procedures that allocate follow the allocator parameter rule (see "Standard modules")
 - [x] C interop
   - [x] `#library`, `#system_library`, `#foreign` (with symbol rename); interpreter calls are a runtime error; `// suite: llvm-only` tests
   - [x] `#c_variadic` with C default promotions
@@ -265,7 +265,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 ### Phase 1 open issues
 
-- [ ] `Context` has only `ThreadIndex`. The Allocators step adds `Allocator` and `TemporaryStorage`; the `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
+- [ ] `Context` has `ThreadIndex` and the `Memory` fields `Allocator`, `TemporaryStorage` and `AllocLocation`. The `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
 - [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.Allocator`. `[..] T` has no `Allocator` field yet (the sketches set `w.Entities.Allocator`). Fix in the Allocators step.
 - [x] `#run` of code that uses a constant with a type error panics in lowering (`slot s0 has invalid type`): `BAD :: cast(*void) true;` used in a procedure that a `#run` calls. Fix: a body that names a failed declaration fails, so the `#run` does not start.
 - [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.

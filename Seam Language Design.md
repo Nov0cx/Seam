@@ -773,7 +773,7 @@ withTempMark {
 }                                            // rewound here, earlier temp data survives
 ```
 
-**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`. Debug builds can install it as the default for the whole program, the same way the `@creates` notes track interface objects.
+**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`: `alloc`, `resize`, `free`, `new` and `newArray` write their location into `context.AllocLocation`, a field that the `Memory` module adds. Debug builds can install it as the default for the whole program, the same way the `@creates` notes track interface objects.
 
 ## Threads and atomics
 
