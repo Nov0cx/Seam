@@ -100,7 +100,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 - `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 
-The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it.
+The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it. A register of an aggregate type (struct, array, union, string, slice, tuple) is an `alloca` too: the backend copies aggregates with `memcpy` and `memset` and reads their fields with scalar loads, never with an aggregate `load` or `store`, so `-O0` code generation stays in FastISel.
 
 ### Seam ABI
 

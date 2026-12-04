@@ -10,7 +10,7 @@ import "seam:compiler/types"
 
 Seam_Abi :: struct {
     // Direct: the LLVM type of the Seam type, or a read-only pointer for a by-reference parameter.
-    // Coerce: one LLVM parameter per part.
+    // Coerce: one LLVM parameter per part. Ignore: a value of size 0, not passed.
     params:    []Abi_Arg,
     // One entry for each value result (ir.value_results), with its first element in the return type.
     results:   []Seam_Result,
@@ -33,10 +33,6 @@ seam_abi :: proc(pt: ^types.Type, allocator := context.allocator) -> Seam_Abi {
             continue
         }
         abi.params[i] = seam_arg(t, allocator)
-        if abi.params[i].kind == .Ignore {
-            // An empty LLVM struct uses no register.
-            abi.params[i].kind = .Direct
-        }
     }
 
     values := ir.value_results(pt, context.temp_allocator)

@@ -94,6 +94,7 @@ Emitter :: struct {
     // C calling convention.
     abi_cache:        map[^types.Type]^C_Abi,
     seam_abi_cache:   map[^types.Type]^Seam_Abi,
+    mem_regs:         []bool,          // the registers of the current procedure that are addresses of aggregate values
     abi_allocas:      strings.Builder, // entry block allocas for C argument copies: %abi.N
     next_abi:         int,
 }
@@ -368,6 +369,8 @@ declare void @__seam_array_free(ptr)
 declare i8 @__seam_str_eq(ptr, i64, ptr, i64)
 declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
 declare void @llvm.x86.sse2.pause()
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 
 `,
     )
@@ -527,27 +530,19 @@ emit_abi_param_entry :: proc(e: ^Emitter, p: ^ir.Proc, abi: ^C_Abi) {
         a := abi.params[i]
         switch a.kind {
         case .Direct:
+        // An aggregate parameter register is the address of the value.
         case .Coerce:
             tmp := abi_temp(e, t)
-            if a.count == 1 {
-                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%abi.%d\n", a.coerce, i, tmp)
-            } else {
-                fmt.sbprintf(&e.b, "    %%abi.p%d.s = insertvalue %s poison, %s %%abi.p%d.0, 0\n", i, a.coerce, a.parts[0], i)
-                fmt.sbprintf(&e.b, "    %%abi.p%d.v = insertvalue %s %%abi.p%d.s, %s %%abi.p%d.1, 1\n", i, a.coerce, i, a.parts[1], i)
-                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.v, ptr %%abi.%d\n", a.coerce, i, tmp)
+            fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%abi.%d\n", a.parts[0], i, tmp)
+            if a.count == 2 {
+                fmt.sbprintf(&e.b, "    %%abi.p%d.g = getelementptr i8, ptr %%abi.%d, i64 8\n", i, tmp)
+                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.1, ptr %%abi.p%d.g\n", a.parts[1], i, i)
             }
-            fmt.sbprintf(&e.b, "    %%r%d = load ", i)
-            write_type(e, t)
-            fmt.sbprintf(&e.b, ", ptr %%abi.%d\n", tmp)
+            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr %%abi.%d, i64 0\n", i, tmp)
         case .Indirect:
-            fmt.sbprintf(&e.b, "    %%r%d = load ", i)
-            write_type(e, t)
-            fmt.sbprintf(&e.b, ", ptr %%abi.p%d\n", i)
+            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr %%abi.p%d, i64 0\n", i, i)
         case .Ignore:
-            tmp := abi_temp(e, t)
-            fmt.sbprintf(&e.b, "    %%r%d = load ", i)
-            write_type(e, t)
-            fmt.sbprintf(&e.b, ", ptr %%abi.%d\n", tmp)
+            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr %%abi.%d, i64 0\n", i, abi_temp(e, t))
         }
     }
 }
@@ -705,6 +700,7 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     e.next_abi = 0
     e.abi_allocas = strings.builder_make(context.temp_allocator)
     abi := proc_c_abi(e, p.type)
+    mark_mem_regs(e, p)
 
     // The body first: C calls and returns add copies to the entry block.
     out := e.b
@@ -778,6 +774,13 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
             fmt.sbprintf(&e.b, ", align %d\n", max(s.type.align, 1))
         }
     }
+    // An aggregate register is the address of its value: an alloca, written by its instruction.
+    for is_mem, r in e.mem_regs {
+        if is_mem && r >= ir.param_count(e.m, p) {
+            fmt.sbprintf(&e.b, "    %%r%d = alloca ", r)
+            write_mem_alloca_type(e, p.reg_types[r])
+        }
+    }
     strings.write_string(&e.b, strings.to_string(e.abi_allocas))
     strings.write_string(&e.b, param_entry)
     strings.write_string(&e.b, "    br label %b0\n")
@@ -798,14 +801,11 @@ emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
         strings.write_string(&e.b, "    %ctx = alloca ")
         write_type(e, ctx_t)
         fmt.sbprintf(&e.b, ", align %d\n", align)
-        strings.write_string(&e.b, "    %ctx.init = load ")
-        write_type(e, ctx_t)
-        strings.write_string(&e.b, ", ptr ")
-        write_value(e, e.m.default_context, e.m.context_ptr)
-        fmt.sbprintf(&e.b, ", align %d\n", align)
-        strings.write_string(&e.b, "    store ")
-        write_type(e, ctx_t)
-        fmt.sbprintf(&e.b, " %%ctx.init, ptr %%ctx, align %d\n", align)
+        if ctx_t.size > 0 {
+            fmt.sbprintf(&e.b, "    call void @llvm.memcpy.p0.p0.i64(ptr align %d %%ctx, ptr align %d ", align, align)
+            write_value(e, e.m.default_context, e.m.context_ptr)
+            fmt.sbprintf(&e.b, ", i64 %d, i1 false)\n", ctx_t.size)
+        }
     }
     strings.write_string(&e.b, "    call void ")
     write_proc_name(&e.b, p)
@@ -846,6 +846,10 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
     case .Trunc, .Zext, .Sext, .F_Trunc, .F_Ext, .S_To_F, .U_To_F, .F_To_S, .F_To_U, .Ptr_To_Int, .Int_To_Ptr, .Ptr_Cast:
         emit_conv(e, instr)
     case .Load:
+        if is_mem_type(instr.type) {
+            emit_memcpy(e, fmt.tprintf("%%r%d", instr.dst), addr_text(e, instr.args[0]), instr.type)
+            break
+        }
         fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
         write_type(e, instr.type)
         strings.write_string(&e.b, ", ptr ")
@@ -853,6 +857,10 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         fmt.sbprintf(&e.b, ", align %d", max(instr.type.align, 1))
         write_dbg_end(e)
     case .Store:
+        if is_mem_type(instr.type) {
+            emit_copy_value(e, addr_text(e, instr.args[0]), instr.args[1], instr.type)
+            break
+        }
         strings.write_string(&e.b, "    store ")
         write_type(e, instr.type)
         strings.write_byte(&e.b, ' ')
@@ -906,13 +914,9 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         write_value(e, instr.args[1], types.t_s64)
         write_dbg_end(e)
     case .Extract:
-        base := value_type(e, instr.args[0])
-        fmt.sbprintf(&e.b, "    %%r%d = extractvalue ", instr.dst)
-        write_type(e, base)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[0], base)
-        fmt.sbprintf(&e.b, ", %d", instr.index)
-        write_dbg_end(e)
+        base  := value_type(e, instr.args[0])
+        field := emit_elem_ptr(e, value_ptr(e, instr.args[0], base), base, instr.index)
+        emit_load_to_reg(e, instr.dst, field, instr.type)
     case .Make_Tuple:
         emit_make_tuple(e, instr)
     case .Call:
@@ -1027,16 +1031,14 @@ emit_atomic :: proc(e: ^Emitter, instr: ir.Instr) {
         ok8 := next_tmp(e)
         fmt.sbprintf(&e.b, "    %%t%d = zext i1 %%t%d to i8", ok8, ok)
         write_dbg_end(e)
-        first := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", first)
-        write_type(e, instr.type)
-        strings.write_string(&e.b, " poison, ")
+        dst    := fmt.tprintf("%%r%d", instr.dst)
+        old_at := emit_elem_ptr(e, dst, instr.type, 0)
+        ok_at  := emit_elem_ptr(e, dst, instr.type, 1)
+        strings.write_string(&e.b, "    store ")
         write_type(e, t)
-        fmt.sbprintf(&e.b, " %%t%d, 0", old)
+        fmt.sbprintf(&e.b, " %%t%d, ptr %s", old, old_at)
         write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%r%d = insertvalue ", instr.dst)
-        write_type(e, instr.type)
-        fmt.sbprintf(&e.b, " %%t%d, i8 %%t%d, 1", first, ok8)
+        fmt.sbprintf(&e.b, "    store i8 %%t%d, ptr %s", ok8, ok_at)
         write_dbg_end(e)
     case:
         unreachable()
@@ -1552,9 +1554,11 @@ emit_string_parts :: proc(e: ^Emitter, arg: ir.Value) -> (ptr_s, len_s: string) 
     case ir.Reg:
         t_ptr := next_tmp(e)
         t_len := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 0", t_ptr, x)
+        fmt.sbprintf(&e.b, "    %%t%d = load ptr, ptr %%r%d", t_ptr, x)
         write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 1", t_len, x)
+        fmt.sbprintf(&e.b, "    %%t%d.p = getelementptr i8, ptr %%r%d, i64 8", t_len, x)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    %%t%d = load i64, ptr %%t%d.p", t_len, t_len)
         write_dbg_end(e)
         return fmt.tprintf("%%t%d", t_ptr), fmt.tprintf("%%t%d", t_len)
     }
@@ -1772,7 +1776,12 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     if instr.dst != ir.NO_REG {
         switch ret_kind {
         case .Direct:
-            fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
+            if is_mem_type(instr.type) {
+                res = next_tmp(e)
+                fmt.sbprintf(&e.b, "%%t%d = ", res)
+            } else {
+                fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
+            }
         case .Coerce:
             res = next_tmp(e)
             fmt.sbprintf(&e.b, "%%t%d = ", res)
@@ -1841,31 +1850,26 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         return
     }
     #partial switch ret_kind {
+    case .Direct:
+        if res >= 0 {
+            // More than one result: an LLVM struct of the Seam types.
+            fmt.sbprintf(&e.b, "    store %s %%t%d, ptr %%r%d", type_text(e, instr.type), res, instr.dst)
+            write_dbg_end(e)
+        }
     case .Coerce:
         tmp := abi_temp(e, instr.type)
         fmt.sbprintf(&e.b, "    store %s %%t%d, ptr %%abi.%d", abi.ret.coerce, res, tmp)
         write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
-        write_type(e, instr.type)
-        fmt.sbprintf(&e.b, ", ptr %%abi.%d", tmp)
-        write_dbg_end(e)
+        emit_memcpy(e, fmt.tprintf("%%r%d", instr.dst), fmt.tprintf("%%abi.%d", tmp), instr.type)
     case .Indirect:
-        fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
-        write_type(e, instr.type)
-        fmt.sbprintf(&e.b, ", ptr %%abi.%d", sret)
-        write_dbg_end(e)
+        emit_memcpy(e, fmt.tprintf("%%r%d", instr.dst), fmt.tprintf("%%abi.%d", sret), instr.type)
     }
 }
 
 // Stores a Seam value to a C argument copy.
 @(private = "file")
 emit_store_to_abi :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, ptr: string) {
-    strings.write_string(&e.b, "    store ")
-    write_type(e, t)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, v, t)
-    fmt.sbprintf(&e.b, ", ptr %s", ptr)
-    write_dbg_end(e)
+    emit_store_value(e, ptr, v, t)
 }
 
 // The parameters of a Seam procedure definition: the by-reference result addresses, the parameters
@@ -1897,6 +1901,9 @@ write_seam_params :: proc(e: ^Emitter, pt: ^types.Type, abi: ^Seam_Abi) {
             }
             continue
         }
+        if a.kind == .Ignore {
+            continue
+        }
         sep(e, &n)
         if ir.param_by_ref(pt, i) {
             strings.write_string(&e.b, "ptr readonly")
@@ -1917,40 +1924,38 @@ write_seam_params :: proc(e: ^Emitter, pt: ^types.Type, abi: ^Seam_Abi) {
 emit_seam_param_entry :: proc(e: ^Emitter, p: ^ir.Proc, abi: ^Seam_Abi) {
     for t, i in p.type.params {
         a := abi.params[i]
-        if a.kind != .Coerce {
+        if a.kind == .Direct {
             continue
         }
-        tmp := abi_temp(e, t)
+        // An aggregate parameter register is the address of the value.
+        fmt.sbprintf(&e.b, "    %%r%d = alloca ", i)
+        write_mem_alloca_type(e, t)
         for part, k in a.parts[:a.count] {
             if k == 0 {
-                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%abi.%d\n", part, i, tmp)
+                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%r%d\n", part, i, i)
             } else {
-                fmt.sbprintf(&e.b, "    %%abi.p%d.g = getelementptr i8, ptr %%abi.%d, i64 8\n", i, tmp)
+                fmt.sbprintf(&e.b, "    %%abi.p%d.g = getelementptr i8, ptr %%r%d, i64 8\n", i, i)
                 fmt.sbprintf(&e.b, "    store %s %%abi.p%d.1, ptr %%abi.p%d.g\n", part, i, i)
             }
         }
-        fmt.sbprintf(&e.b, "    %%r%d = load ", i)
-        write_type(e, t)
-        fmt.sbprintf(&e.b, ", ptr %%abi.%d\n", tmp)
     }
 }
 
-// Stores v of type t to a new ABI copy and loads its parts: the ids of the %t registers.
+// Loads the parts of the aggregate value v of type t: the ids of the %t registers.
 @(private = "file")
 emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: Abi_Arg) -> (ids: [2]int) {
-    tmp := abi_temp(e, t)
-    emit_store_to_abi(e, v, t, fmt.tprintf("%%abi.%d", tmp))
+    base  := value_ptr(e, v, t)
+    align := min(max(t.align, 1), 8)
     for k in 0 ..< a.count {
-        part := a.parts[k]
-        ptr  := fmt.tprintf("%%abi.%d", tmp)
+        ptr := base
         if k > 0 {
             gep := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %%abi.%d, i64 8", gep, tmp)
+            fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 8", gep, base)
             write_dbg_end(e)
             ptr = fmt.tprintf("%%t%d", gep)
         }
         ids[k] = next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %s", ids[k], part, ptr)
+        fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %s, align %d", ids[k], a.parts[k], ptr, align)
         write_dbg_end(e)
     }
     return
@@ -2006,6 +2011,9 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
             }
             continue
         }
+        if a.kind == .Ignore {
+            continue
+        }
         sep(e, &n)
         if ir.param_by_ref(pt, i) {
             strings.write_string(&e.b, "ptr readonly ")
@@ -2027,30 +2035,27 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
     if instr.dst == ir.NO_REG || direct || len(values) == 0 {
         return
     }
-    // The value of each result in a %t register; a single result in the destination.
+    // The results go to the memory of the destination: a single aggregate or the tuple.
+    dst    := fmt.tprintf("%%r%d", instr.dst)
     single := len(values) == 1
-    ids    := make([]int, len(values), context.temp_allocator)
     for t, i in values {
-        r    := abi.results[i]
-        name := fmt.tprintf("%%r%d", instr.dst)
-        if !single {
-            ids[i] = next_tmp(e)
-            name = fmt.tprintf("%%t%d", ids[i])
-        }
-        switch r.kind {
+        r     := abi.results[i]
+        ptr   := single ? dst : emit_elem_ptr(e, dst, instr.type, i)
+        align := min(max(t.align, 1), 8)
+        #partial switch r.kind {
         case .Direct:
-            fmt.sbprintf(&e.b, "    %s = extractvalue %s %%t%d, %d", name, abi.ret, res, r.first)
-            write_dbg_end(e)
-        case .Ignore:
-            // A value of size 0 is not returned.
-            tmp := abi_temp(e, t)
-            fmt.sbprintf(&e.b, "    %s = load ", name)
+            val := fmt.tprintf("%%t%d", res)
+            if abi.ret_count > 1 {
+                x := next_tmp(e)
+                fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, %d", x, abi.ret, res, r.first)
+                write_dbg_end(e)
+                val = fmt.tprintf("%%t%d", x)
+            }
+            strings.write_string(&e.b, "    store ")
             write_type(e, t)
-            fmt.sbprintf(&e.b, ", ptr %%abi.%d", tmp)
+            fmt.sbprintf(&e.b, " %s, ptr %s", val, ptr)
             write_dbg_end(e)
         case .Coerce:
-            // The parts go to a copy and the value loads from it.
-            tmp := abi_temp(e, t)
             for part, k in r.parts[:r.count] {
                 val := fmt.tprintf("%%t%d", res)
                 if abi.ret_count > 1 {
@@ -2059,46 +2064,17 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
                     write_dbg_end(e)
                     val = fmt.tprintf("%%t%d", x)
                 }
-                ptr := fmt.tprintf("%%abi.%d", tmp)
+                part_ptr := ptr
                 if k > 0 {
                     gep := next_tmp(e)
-                    fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %%abi.%d, i64 8", gep, tmp)
+                    fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 8", gep, ptr)
                     write_dbg_end(e)
-                    ptr = fmt.tprintf("%%t%d", gep)
+                    part_ptr = fmt.tprintf("%%t%d", gep)
                 }
-                fmt.sbprintf(&e.b, "    store %s %s, ptr %s", part, val, ptr)
+                fmt.sbprintf(&e.b, "    store %s %s, ptr %s, align %d", part, val, part_ptr, align)
                 write_dbg_end(e)
             }
-            fmt.sbprintf(&e.b, "    %s = load ", name)
-            write_type(e, t)
-            fmt.sbprintf(&e.b, ", ptr %%abi.%d", tmp)
-            write_dbg_end(e)
-        case .Indirect:
-            unreachable()
         }
-    }
-    if single {
-        return
-    }
-    prev := -1
-    for t, i in values {
-        last := i == len(values) - 1
-        cur  := last ? -1 : next_tmp(e)
-        if last {
-            fmt.sbprintf(&e.b, "    %%r%d = insertvalue ", instr.dst)
-        } else {
-            fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", cur)
-        }
-        write_type(e, instr.type)
-        if prev < 0 {
-            strings.write_string(&e.b, " poison, ")
-        } else {
-            fmt.sbprintf(&e.b, " %%t%d, ", prev)
-        }
-        write_type(e, t)
-        fmt.sbprintf(&e.b, " %%t%d, %d", ids[i], i)
-        write_dbg_end(e)
-        prev = cur
     }
 }
 
@@ -2185,13 +2161,8 @@ emit_print :: proc(e: ^Emitter, instr: ir.Instr) {
             strings.write_string(&e.b, "    call void @__seam_print_str(ptr null, i64 0)")
             write_dbg_end(e)
         case ir.Reg:
-            t_ptr := next_tmp(e)
-            t_len := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 0", t_ptr, x)
-            write_dbg_end(e)
-            fmt.sbprintf(&e.b, "    %%t%d = extractvalue {{ ptr, i64 }} %%r%d, 1", t_len, x)
-            write_dbg_end(e)
-            fmt.sbprintf(&e.b, "    call void @__seam_print_str(ptr %%t%d, i64 %%t%d)", t_ptr, t_len)
+            data, count := emit_string_parts(e, arg)
+            fmt.sbprintf(&e.b, "    call void @__seam_print_str(ptr %s, i64 %s)", data, count)
             write_dbg_end(e)
         }
     case .Bool:
@@ -2323,55 +2294,182 @@ emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
             write_dbg_end(e)
         }
     case:
-        prev := -1
+        // More than one result of a #c_call procedure: an LLVM struct of the Seam types, built in memory.
+        tuple := types.Type{kind = .Tuple, results = results}
+        ret_t := type_text(e, &tuple)
+        tmp   := e.next_abi
+        e.next_abi += 1
+        fmt.sbprintf(&e.abi_allocas, "    %%abi.%d = alloca %s, align 8\n", tmp, ret_t)
         for rt, i in results {
-            cur := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", cur)
-            write_proc_return_type(e, e.p.type)
-            if prev < 0 {
-                strings.write_string(&e.b, " poison, ")
-            } else {
-                fmt.sbprintf(&e.b, " %%t%d, ", prev)
-            }
-            write_type(e, rt)
-            strings.write_byte(&e.b, ' ')
-            write_value(e, instr.args[i], rt)
-            fmt.sbprintf(&e.b, ", %d", i)
-            write_dbg_end(e)
-            prev = cur
+            emit_store_value(e, emit_elem_ptr(e, fmt.tprintf("%%abi.%d", tmp), &tuple, i), instr.args[i], rt)
         }
-        strings.write_string(&e.b, "    ret ")
-        write_proc_return_type(e, e.p.type)
-        fmt.sbprintf(&e.b, " %%t%d", prev)
+        val := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%abi.%d", val, ret_t, tmp)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    ret %s %%t%d", ret_t, val)
         write_dbg_end(e)
     }
 }
 
 @(private = "file")
 emit_make_tuple :: proc(e: ^Emitter, instr: ir.Instr) {
-    results := instr.type.results
-    prev    := -1
-    for rt, i in results {
-        is_last := i == len(results) - 1
-        cur     := is_last ? -1 : next_tmp(e)
-        if is_last {
-            fmt.sbprintf(&e.b, "    %%r%d = insertvalue ", instr.dst)
-        } else {
-            fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", cur)
-        }
-        write_type(e, instr.type)
-        if prev < 0 {
-            strings.write_string(&e.b, " poison, ")
-        } else {
-            fmt.sbprintf(&e.b, " %%t%d, ", prev)
-        }
-        write_type(e, rt)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[i], rt)
-        fmt.sbprintf(&e.b, ", %d", i)
-        write_dbg_end(e)
-        prev = cur
+    dst := fmt.tprintf("%%r%d", instr.dst)
+    for rt, i in instr.type.results {
+        emit_store_value(e, emit_elem_ptr(e, dst, instr.type, i), instr.args[i], rt)
     }
+}
+
+// True for the types whose values the emitter keeps in memory: an IR register of such a type is the
+// address of an alloca, and instructions copy the value with memcpy, not with an aggregate load or store.
+@(private = "file")
+is_mem_type :: proc(t: ^types.Type) -> bool {
+    #partial switch types.underlying(t).kind {
+    case .String, .Slice, .Dynamic_Array, .Array, .Struct, .Union, .Tuple:
+        return true
+    }
+    return false
+}
+
+// Marks the registers that hold aggregate values: the aggregate parameters that are not by reference
+// and the results of instructions with an aggregate type. Field_Addr and Index_Addr have the type of
+// the element, but their result is an address; Cmp has the type of the operands.
+@(private = "file")
+mark_mem_regs :: proc(e: ^Emitter, p: ^ir.Proc) {
+    e.mem_regs = make([]bool, len(p.reg_types), context.temp_allocator)
+    for t, i in p.type.params {
+        e.mem_regs[i] = is_mem_type(t) && !ir.param_by_ref(p.type, i)
+    }
+    for block in p.blocks {
+        for instr in block.instrs {
+            if instr.dst != ir.NO_REG && instr.op != .Cmp && instr.op != .Field_Addr && instr.op != .Index_Addr && is_mem_type(instr.type) {
+                e.mem_regs[instr.dst] = true
+            }
+        }
+    }
+}
+
+// The type and alignment of the alloca of an aggregate register, without the leading "alloca ".
+// The alignment is at least 8, so the 8-byte parts of the ABI load and store without a smaller alignment.
+@(private = "file")
+write_mem_alloca_type :: proc(e: ^Emitter, t: ^types.Type) {
+    // A tuple has no size in the type table; LLVM lays out its literal struct.
+    if t.size == 0 && types.underlying(t).kind != .Tuple {
+        strings.write_string(&e.b, "i8, align 8\n")
+        return
+    }
+    write_type(e, t)
+    fmt.sbprintf(&e.b, ", align %d\n", max(t.align, 8))
+}
+
+// The text of an address operand.
+@(private = "file")
+addr_text :: proc(e: ^Emitter, v: ir.Value) -> string {
+    b := e.b
+    e.b = strings.builder_make(context.temp_allocator)
+    write_addr(e, v)
+    text := strings.to_string(e.b)
+    e.b = b
+    return text
+}
+
+@(private = "file")
+emit_memcpy :: proc(e: ^Emitter, dst, src: string, t: ^types.Type) {
+    assert(types.underlying(t).kind != .Tuple)
+    if t.size == 0 {
+        return
+    }
+    align := max(t.align, 1)
+    fmt.sbprintf(&e.b, "    call void @llvm.memcpy.p0.p0.i64(ptr align %d %s, ptr align %d %s, i64 %d, i1 false)", align, dst, align, src, t.size)
+    write_dbg_end(e)
+}
+
+// Writes the value v of the aggregate type t to the address dst.
+@(private = "file")
+emit_copy_value :: proc(e: ^Emitter, dst: string, v: ir.Value, t: ^types.Type) {
+    if t.size == 0 {
+        return
+    }
+    #partial switch x in v {
+    case ir.Reg:
+        emit_memcpy(e, dst, fmt.tprintf("%%r%d", x), t)
+        return
+    case ir.Zero:
+        fmt.sbprintf(&e.b, "    call void @llvm.memset.p0.i64(ptr align %d %s, i8 0, i64 %d, i1 false)", max(t.align, 1), dst, t.size)
+        write_dbg_end(e)
+        return
+    case ir.String_Ref:
+        data, count := emit_string_parts(e, v)
+        fmt.sbprintf(&e.b, "    store ptr %s, ptr %s", data, dst)
+        write_dbg_end(e)
+        tmp := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 8", tmp, dst)
+        write_dbg_end(e)
+        fmt.sbprintf(&e.b, "    store i64 %s, ptr %%t%d", count, tmp)
+        write_dbg_end(e)
+        return
+    }
+    // A constant aggregate.
+    strings.write_string(&e.b, "    store ")
+    write_type(e, t)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, v, t)
+    fmt.sbprintf(&e.b, ", ptr %s, align %d", dst, max(t.align, 1))
+    write_dbg_end(e)
+}
+
+// Writes the value v of type t to the address dst: a scalar with a store, an aggregate as emit_copy_value.
+@(private = "file")
+emit_store_value :: proc(e: ^Emitter, dst: string, v: ir.Value, t: ^types.Type) {
+    if is_mem_type(t) {
+        emit_copy_value(e, dst, v, t)
+        return
+    }
+    strings.write_string(&e.b, "    store ")
+    write_type(e, t)
+    strings.write_byte(&e.b, ' ')
+    write_value(e, v, t)
+    fmt.sbprintf(&e.b, ", ptr %s", dst)
+    write_dbg_end(e)
+}
+
+// The address of the memory of the aggregate value v of type t. A constant goes to a new copy.
+@(private = "file")
+value_ptr :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type) -> string {
+    if r, is_reg := v.(ir.Reg); is_reg {
+        return fmt.tprintf("%%r%d", r)
+    }
+    tmp := fmt.tprintf("%%abi.%d", abi_temp(e, t))
+    emit_copy_value(e, tmp, v, t)
+    return tmp
+}
+
+// The address of element i of a tuple, string or slice at ptr.
+@(private = "file")
+emit_elem_ptr :: proc(e: ^Emitter, ptr: string, t: ^types.Type, i: int) -> string {
+    u   := types.underlying(t)
+    tmp := next_tmp(e)
+    if u.kind == .Tuple {
+        fmt.sbprintf(&e.b, "    %%t%d = getelementptr ", tmp)
+        write_type(e, u)
+        fmt.sbprintf(&e.b, ", ptr %s, i32 0, i32 %d", ptr, i)
+    } else {
+        fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 %d", tmp, ptr, i * 8)
+    }
+    write_dbg_end(e)
+    return fmt.tprintf("%%t%d", tmp)
+}
+
+// Loads a value of type t from ptr into register dst: a scalar with a load, an aggregate with memcpy.
+@(private = "file")
+emit_load_to_reg :: proc(e: ^Emitter, dst: ir.Reg, ptr: string, t: ^types.Type) {
+    if is_mem_type(t) {
+        emit_memcpy(e, fmt.tprintf("%%r%d", dst), ptr, t)
+        return
+    }
+    fmt.sbprintf(&e.b, "    %%r%d = load ", dst)
+    write_type(e, t)
+    fmt.sbprintf(&e.b, ", ptr %s", ptr)
+    write_dbg_end(e)
 }
 
 @(private = "file")
@@ -2438,6 +2536,8 @@ write_tuple_type :: proc(e: ^Emitter, elems: []^types.Type) {
 write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
     switch x in val {
     case ir.Reg:
+        // An aggregate register is an address; its value is read with memcpy or field loads.
+        assert(t == nil || !is_mem_type(t) || !e.mem_regs[x])
         fmt.sbprintf(&e.b, "%%r%d", x)
     case ir.Slot:
         fmt.sbprintf(&e.b, "%%s%d", x)
