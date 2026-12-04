@@ -94,7 +94,10 @@ Emitter :: struct {
     // C calling convention.
     abi_cache:        map[^types.Type]^C_Abi,
     seam_abi_cache:   map[^types.Type]^Seam_Abi,
-    mem_regs:         []bool,          // the registers of the current procedure that are addresses of aggregate values
+    mem_regs:         []bool, // the registers of the current procedure that are addresses of aggregate values
+    // The coldcc procedures used as values: each gets a wrapper with the default convention.
+    cold_values:      [dynamic]ir.Proc_Ref,
+    cold_value_set:   map[ir.Proc_Ref]bool,
     abi_allocas:      strings.Builder, // entry block allocas for C argument copies: %abi.N
     next_abi:         int,
 }
@@ -146,6 +149,8 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         locs             = make([dynamic]Loc_Entry, context.temp_allocator),
         abi_cache        = make(map[^types.Type]^C_Abi, context.temp_allocator),
         seam_abi_cache   = make(map[^types.Type]^Seam_Abi, context.temp_allocator),
+        cold_values      = make([dynamic]ir.Proc_Ref, context.temp_allocator),
+        cold_value_set   = make(map[ir.Proc_Ref]bool, context.temp_allocator),
     }
 
     collect_source_files(&e)
@@ -173,6 +178,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
             emit_proc(&e, p, i)
         }
     }
+    emit_cold_wrappers(&e)
 
     if opts.emit_entry_point {
         emit_entry_point(&e, main_ref)
@@ -727,7 +733,9 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     param_entry := strings.to_string(e.b)
     e.b = out
 
-    if !p.export {
+    if is_coldcc(p) {
+        strings.write_string(&e.b, "define internal coldcc ")
+    } else if !p.export {
         strings.write_string(&e.b, "define internal ")
     } else if !e.opts.shared_library {
         strings.write_string(&e.b, "define dso_local ")
@@ -807,7 +815,7 @@ emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
             fmt.sbprintf(&e.b, ", i64 %d, i1 false)\n", ctx_t.size)
         }
     }
-    strings.write_string(&e.b, "    call void ")
+    strings.write_string(&e.b, is_coldcc(p) ? "    call coldcc void " : "    call void ")
     write_proc_name(&e.b, p)
     strings.write_string(&e.b, with_ctx ? "(ptr swiftself %ctx)\n" : "()\n")
     strings.write_string(&e.b, "    ret i32 0\n")
@@ -1986,8 +1994,15 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
             fmt.sbprintf(&e.b, "%%t%d = ", res)
         }
     }
-    fmt.sbprintf(&e.b, "call %s ", abi.ret)
-    write_value(e, instr.args[0], pt)
+    if ref, is_ref := instr.args[0].(ir.Proc_Ref); is_ref {
+        // A direct call: a #cold procedure uses coldcc.
+        callee := e.m.procs[ref]
+        fmt.sbprintf(&e.b, "call %s%s ", is_coldcc(callee) ? "coldcc " : "", abi.ret)
+        write_proc_name(&e.b, callee)
+    } else {
+        fmt.sbprintf(&e.b, "call %s ", abi.ret)
+        write_value(e, instr.args[0], pt)
+    }
     strings.write_byte(&e.b, '(')
     n := 0
     sep :: proc(e: ^Emitter, n: ^int) {
@@ -2544,7 +2559,7 @@ write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
     case ir.Global:
         write_global_name(&e.b, int(x), e.m.globals[x].name)
     case ir.Proc_Ref:
-        write_proc_name(&e.b, e.m.procs[x])
+        write_proc_value(e, x)
     case ir.String_Ref:
         s := e.m.strings[x]
         if len(s) == 0 {
@@ -2739,7 +2754,7 @@ write_addr :: proc(e: ^Emitter, val: ir.Value) {
     case ir.Reg:
         fmt.sbprintf(&e.b, "%%r%d", x)
     case ir.Proc_Ref:
-        write_proc_name(&e.b, e.m.procs[x])
+        write_proc_value(e, x)
     case ir.Zero:
         strings.write_string(&e.b, "null")
     case ir.Const_Int:
@@ -2885,6 +2900,53 @@ write_proc_name :: proc(b: ^strings.Builder, p: ^ir.Proc) {
         return
     }
     fmt.sbprintf(b, "@seam.%s", p.name)
+}
+
+// True for a #cold Seam procedure: it uses coldcc (preserve_most), so its callers keep their values
+// in registers across the call. #c_call and #export procedures keep the C convention.
+@(private = "file")
+is_coldcc :: proc(p: ^ir.Proc) -> bool {
+    return p.cold && p.c_name == "" && !types.underlying(p.type).c_call
+}
+
+// A procedure used as a value. A coldcc procedure is used through its wrapper with the default
+// convention, because a call through a procedure value does not know the convention of the callee.
+@(private = "file")
+write_proc_value :: proc(e: ^Emitter, ref: ir.Proc_Ref) {
+    p := e.m.procs[ref]
+    if !is_coldcc(p) {
+        write_proc_name(&e.b, p)
+        return
+    }
+    if !e.cold_value_set[ref] {
+        e.cold_value_set[ref] = true
+        append(&e.cold_values, ref)
+    }
+    fmt.sbprintf(&e.b, "@seam.%s.value", p.name)
+}
+
+// The wrappers of the coldcc procedures used as values: they call the procedure with the same arguments.
+@(private = "file")
+emit_cold_wrappers :: proc(e: ^Emitter) {
+    for ref in e.cold_values {
+        p   := e.m.procs[ref]
+        abi := proc_seam_abi(e, p.type)
+        out := e.b
+        e.b = strings.builder_make(context.temp_allocator)
+        write_seam_params(e, p.type, abi)
+        params := strings.to_string(e.b)
+        e.b = out
+        fmt.sbprintf(&e.b, "define internal %s @seam.%s.value(%s) uwtable {{\nentry:\n", abi.ret, p.name, params)
+        if abi.ret == "void" {
+            strings.write_string(&e.b, "    tail call coldcc void ")
+            write_proc_name(&e.b, p)
+            fmt.sbprintf(&e.b, "(%s)\n    ret void\n}}\n\n", params)
+        } else {
+            fmt.sbprintf(&e.b, "    %%v = tail call coldcc %s ", abi.ret)
+            write_proc_name(&e.b, p)
+            fmt.sbprintf(&e.b, "(%s)\n    ret %s %%v\n}}\n\n", params, abi.ret)
+        }
+    }
 }
 
 @(private = "file")

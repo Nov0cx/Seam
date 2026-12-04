@@ -220,6 +220,33 @@ main :: () {
     expect(t, ll, "define internal { i8, double, i8, double } @seam.mixed(i64 %abi.p0.0, i64 %abi.p0.1, ptr swiftself %r1)")
 }
 
+// A #cold procedure uses coldcc for direct calls; as a value it is a wrapper with the default convention.
+@(test)
+cold_procedures_use_coldcc :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    m := compile_to_ir(t, `fail :: (code: s64) -> s64 #cold { return code; }
+main :: () {
+    _ = fail(1);
+    f := fail;
+    _ = f(2);
+}
+`)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true})
+    testing.expect(t, ok)
+    expect :: proc(t: ^testing.T, ll, s: string, loc := #caller_location) {
+        testing.expectf(t, strings.contains(ll, s), "missing %q", s, loc = loc)
+    }
+    expect(t, ll, "define internal coldcc i64 @seam.fail(i64 %r0, ptr swiftself %r1)")
+    expect(t, ll, "call coldcc i64 @seam.fail(i64 1, ptr swiftself %r0)")
+    expect(t, ll, "store ptr @seam.fail.value, ptr")
+    expect(t, ll, "define internal i64 @seam.fail.value(i64 %r0, ptr swiftself %r1)")
+    expect(t, ll, "%v = tail call coldcc i64 @seam.fail(i64 %r0, ptr swiftself %r1)")
+}
+
 // Missing or invalid main procedure reports diagnostics.
 @(test)
 invalid_main_reports_error :: proc(t: ^testing.T) {
@@ -970,7 +997,7 @@ main :: () {
         testing.expect(t, ok)
 
         // Cold attribute on #cold proc and trap declarations.
-        testing.expect(t, strings.contains(ll, "define internal void @seam.fail(i64 %r0, ptr swiftself %r1) uwtable cold"))
+        testing.expect(t, strings.contains(ll, "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) uwtable cold"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn"))

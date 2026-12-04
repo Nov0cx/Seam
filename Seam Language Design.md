@@ -143,7 +143,7 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 | Callee-saved | RBX, RBP, RDI, RSI, R12 to R15, XMM6 to XMM15 | RBX, RBP, R12 to R15 |
 | Stack | 16-byte aligned at the call. The caller reserves 32 bytes of shadow space above the return address; stack parts start after it | 16-byte aligned at the call. Stack parts start at the return address + 8. 128-byte red zone |
 
-**Cold procedures.** A `#cold` procedure uses LLVM `coldcc` (`preserve_most`): it saves more registers than the table shows, so its callers keep their values in registers across the call. The argument and result rules do not change.
+**Cold procedures.** A `#cold` procedure uses LLVM `coldcc` (`preserve_most`): it saves more registers than the table shows, so its callers keep their values in registers across the call. The argument and result rules do not change. A procedure type does not record `#cold`, so a call through a procedure value uses the default convention: when a `#cold` procedure is used as a value, the value is a wrapper with the default convention that calls it. `#c_call` and `#export` procedures keep the C convention, also with `#cold`.
 
 ## Naming
 
