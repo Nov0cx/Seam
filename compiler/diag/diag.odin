@@ -95,9 +95,50 @@ write :: proc(w: io.Writer, diag: Diagnostic) {
 }
 
 write_all :: proc(w: io.Writer, d: ^Diagnostics) {
-    for diag in d.list {
+    for diag in sorted(d, context.temp_allocator) {
         write(w, diag)
     }
+}
+
+// The diagnostics in the order of file and position, so the order does not depend on the order of
+// checking. A note stays after the diagnostic before it. Diagnostics without a file come last.
+sorted :: proc(d: ^Diagnostics, allocator := context.allocator) -> []Diagnostic {
+    Group :: struct {
+        first, end: int,
+    }
+    groups := make([dynamic]Group, 0, len(d.list), context.temp_allocator)
+    for diag, i in d.list {
+        if diag.severity == .Note && len(groups) > 0 {
+            groups[len(groups) - 1].end = i + 1
+        } else {
+            append(&groups, Group{i, i + 1})
+        }
+    }
+    less :: proc(list: []Diagnostic, a, b: Group) -> bool {
+        x, y := list[a.first], list[b.first]
+        if (x.file == nil) != (y.file == nil) {
+            return y.file == nil
+        }
+        if x.file == nil || x.file.path != y.file.path {
+            return x.file != nil && x.file.path < y.file.path
+        }
+        return x.span.lo < y.span.lo
+    }
+    // Insertion sort: stable, and the lists are short.
+    for i in 1 ..< len(groups) {
+        g := groups[i]
+        j := i
+        for j > 0 && less(d.list[:], g, groups[j - 1]) {
+            groups[j] = groups[j - 1]
+            j -= 1
+        }
+        groups[j] = g
+    }
+    out := make([dynamic]Diagnostic, 0, len(d.list), allocator)
+    for g in groups {
+        append(&out, ..d.list[g.first:g.end])
+    }
+    return out[:]
 }
 
 to_string :: proc(d: ^Diagnostics, allocator := context.allocator) -> string {

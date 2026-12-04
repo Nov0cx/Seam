@@ -573,7 +573,7 @@ golden_path_for :: proc(sm_path: string, allocator := context.allocator) -> stri
 format_golden_diagnostics :: proc(diags: ^diag.Diagnostics, base_dir: string, allocator := context.allocator) -> string {
     b := strings.builder_make(allocator)
     w := strings.to_writer(&b)
-    for d in diags.list {
+    for d in diag.sorted(diags, context.temp_allocator) {
         if d.file == nil {
             diag.write(w, d)
             continue
