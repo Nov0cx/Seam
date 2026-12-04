@@ -190,9 +190,24 @@ add_modify_wrapper :: proc(l: ^Lowerer, run: ^check.Run_Info, body_ref: ir.Proc_
     }
     append(&args, ir.context_param(w))
     results := run.info.type.results
-    res     := ir.emit(w, 0, {op = .Call, type = types.tuple(table, results), args = args[:], span = span})
     for t, i in results {
-        value := ir.emit(w, 0, {op = .Extract, type = t, index = i, args = {res}, span = span})
+        if ir.result_by_ref(run.info.type, i) {
+            append(&args, field(w, span, t, i))
+        }
+    }
+    values := ir.value_results(run.info.type)
+    call_t := len(values) == 1 ? values[0] : types.tuple(table, values)
+    res    := ir.emit(w, 0, {op = .Call, type = len(values) == 0 ? types.t_void : call_t, args = args[:], span = span})
+    vi     := 0
+    for t, i in results {
+        if ir.result_by_ref(run.info.type, i) {
+            continue
+        }
+        value := res
+        if len(values) > 1 {
+            value = ir.emit(w, 0, {op = .Extract, type = t, index = vi, args = {res}, span = span})
+        }
+        vi += 1
         ir.emit(w, 0, {op = .Store, type = t, args = {field(w, span, t, i), value}, span = span})
     }
     ir.emit(w, 0, {op = .Ret, span = span})

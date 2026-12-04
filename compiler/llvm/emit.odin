@@ -93,6 +93,7 @@ Emitter :: struct {
     cur_dbg_id:       int, // 0 when no !dbg attachment
     // C calling convention.
     abi_cache:        map[^types.Type]^C_Abi,
+    seam_abi_cache:   map[^types.Type]^Seam_Abi,
     abi_allocas:      strings.Builder, // entry block allocas for C argument copies: %abi.N
     next_abi:         int,
 }
@@ -143,6 +144,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         loc_map          = make(map[Loc_Key]int, context.temp_allocator),
         locs             = make([dynamic]Loc_Entry, context.temp_allocator),
         abi_cache        = make(map[^types.Type]^C_Abi, context.temp_allocator),
+        seam_abi_cache   = make(map[^types.Type]^Seam_Abi, context.temp_allocator),
     }
 
     collect_source_files(&e)
@@ -410,6 +412,19 @@ proc_c_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^C_Abi {
     return abi
 }
 
+// The Seam calling convention of a procedure type that is not #c_call.
+@(private = "file")
+proc_seam_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^Seam_Abi {
+    pt := types.underlying(t)
+    if abi, ok := e.seam_abi_cache[pt]; ok {
+        return abi
+    }
+    abi := new(Seam_Abi, context.temp_allocator)
+    abi^ = seam_abi(pt, context.temp_allocator)
+    e.seam_abi_cache[pt] = abi
+    return abi
+}
+
 // A stack copy for a C argument or result in the entry block: %abi.N. Large enough for the coerce type.
 @(private = "file")
 abi_temp :: proc(e: ^Emitter, t: ^types.Type) -> int {
@@ -421,7 +436,7 @@ abi_temp :: proc(e: ^Emitter, t: ^types.Type) -> int {
 
 @(private = "file")
 write_abi_return_type :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi) {
-    if abi == nil || len(pt.results) != 1 {
+    if len(pt.results) != 1 {
         write_proc_return_type(e, pt)
         return
     }
@@ -438,8 +453,7 @@ write_abi_return_type :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi) {
     }
 }
 
-// The parameter list of a procedure type: with the C calling convention when abi is not nil.
-// names writes the parameter names of a definition: %rN for direct parameters, %abi.pN for the others.
+// The parameter list of a #c_call procedure type. names writes the parameter names of a definition: %rN for direct parameters, %abi.pN for the others.
 @(private = "file")
 write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names: bool) {
     pt := types.underlying(proc_type)
@@ -450,21 +464,7 @@ write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names
         }
         n^ += 1
     }
-    if abi == nil {
-        // The addresses of the by-reference results come first.
-        r := len(pt.params) + (ir.has_context_param(e.m, pt) ? 1 : 0)
-        for _, i in pt.results {
-            if ir.result_by_ref(pt, i) {
-                sep(e, &n)
-                strings.write_string(&e.b, "ptr noalias")
-                if names {
-                    fmt.sbprintf(&e.b, " %%r%d", r)
-                }
-                r += 1
-            }
-        }
-    }
-    if abi != nil && len(pt.results) == 1 && abi.ret.kind == .Indirect {
+    if len(pt.results) == 1 && abi.ret.kind == .Indirect {
         sep(e, &n)
         strings.write_string(&e.b, "ptr sret(")
         write_type(e, pt.results[0])
@@ -474,19 +474,15 @@ write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names
         }
     }
     for t, i in pt.params {
-        kind := abi != nil ? abi.params[i].kind : Abi_Kind.Direct
+        kind := abi.params[i].kind
         if kind == .Ignore {
             continue
         }
         sep(e, &n)
         switch kind {
         case .Direct, .Ignore:
-            if abi == nil && ir.param_by_ref(pt, i) {
-                strings.write_string(&e.b, "ptr readonly")
-            } else {
-                write_type(e, t)
-            }
-            if abi != nil && abi.params[i].ext != "" {
+            write_type(e, t)
+            if abi.params[i].ext != "" {
                 fmt.sbprintf(&e.b, " %s", abi.params[i].ext)
             }
             if names {
@@ -725,8 +721,12 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     body := strings.to_string(e.b)
     e.b = strings.builder_make(context.temp_allocator)
     e.cur_dbg_id = 0
+    sabi: ^Seam_Abi
     if abi != nil {
         emit_abi_param_entry(e, p, abi)
+    } else {
+        sabi = proc_seam_abi(e, p.type)
+        emit_seam_param_entry(e, p, sabi)
     }
     param_entry := strings.to_string(e.b)
     e.b = out
@@ -741,17 +741,18 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
         // Not dso_local: an ELF shared library symbol can be preempted.
         strings.write_string(&e.b, "define ")
     }
-    write_abi_return_type(e, p.type, abi)
+    if abi != nil {
+        write_abi_return_type(e, p.type, abi)
+    } else {
+        strings.write_string(&e.b, sabi.ret)
+    }
     strings.write_byte(&e.b, ' ')
     write_proc_name(&e.b, p)
     strings.write_byte(&e.b, '(')
-    write_abi_params(e, p.type, abi, names = true)
-    if ir.has_context_param(e.m, p.type) {
-        if len(p.type.params) > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        // Pass the implicit context in the dedicated swiftself register (r13 on x86-64).
-        fmt.sbprintf(&e.b, "ptr swiftself %%r%d", ir.context_param(p))
+    if abi != nil {
+        write_abi_params(e, p.type, abi, names = true)
+    } else {
+        write_seam_params(e, p.type, sabi)
     }
     strings.write_string(&e.b, ") uwtable")
     if e.opts.sanitize_thread {
@@ -1740,40 +1741,29 @@ conv_source_type :: proc(e: ^Emitter, instr: ir.Instr) -> ^types.Type {
 emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     callee_type := types.underlying(value_type(e, instr.args[0]))
     abi         := proc_c_abi(e, callee_type)
-    args        := instr.args[1:]
-    ret_kind    := Abi_Kind.Direct
-    if abi != nil && len(callee_type.results) == 1 {
+    if abi == nil {
+        emit_seam_call(e, instr, callee_type)
+        return
+    }
+    args     := instr.args[1:]
+    ret_kind := Abi_Kind.Direct
+    if len(callee_type.results) == 1 {
         ret_kind = abi.ret.kind
     }
 
-    // Copies for C parameters that do not pass directly: the id of the %t load or the %abi copy.
-    ids  := make([]int, len(callee_type.params), context.temp_allocator)
+    // Copies for C parameters that do not pass directly: the ids of the %t part loads or of the %abi copy.
+    ids  := make([][2]int, len(callee_type.params), context.temp_allocator)
     sret := -1
-    if abi != nil {
-        if ret_kind == .Indirect {
-            sret = abi_temp(e, callee_type.results[0])
-        }
-        for t, i in callee_type.params {
-            #partial switch abi.params[i].kind {
-            case .Coerce:
-                // The parts load from the copy at offsets 0 and 8: %t<id> and %t<id + 2>.
-                a   := abi.params[i]
-                tmp := abi_temp(e, t)
-                emit_store_to_abi(e, args[i], t, fmt.tprintf("%%abi.%d", tmp))
-                ids[i] = next_tmp(e)
-                fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%abi.%d", ids[i], a.parts[0], tmp)
-                write_dbg_end(e)
-                if a.count == 2 {
-                    gep := next_tmp(e)
-                    fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %%abi.%d, i64 8", gep, tmp)
-                    write_dbg_end(e)
-                    fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%t%d", next_tmp(e), a.parts[1], gep)
-                    write_dbg_end(e)
-                }
-            case .Indirect:
-                ids[i] = abi_temp(e, t)
-                emit_store_to_abi(e, args[i], t, fmt.tprintf("%%abi.%d", ids[i]))
-            }
+    if ret_kind == .Indirect {
+        sret = abi_temp(e, callee_type.results[0])
+    }
+    for t, i in callee_type.params {
+        #partial switch abi.params[i].kind {
+        case .Coerce:
+            ids[i] = emit_load_parts(e, args[i], t, abi.params[i])
+        case .Indirect:
+            ids[i][0] = abi_temp(e, t)
+            emit_store_to_abi(e, args[i], t, fmt.tprintf("%%abi.%d", ids[i][0]))
         }
     }
 
@@ -1807,32 +1797,11 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         fmt.sbprintf(&e.b, ") align %d %%abi.%d", abi.ret.align, sret)
         n += 1
     }
-    if n_ref := ir.by_ref_result_count(callee_type); n_ref > 0 {
-        // The destinations of the by-reference results are the last IR arguments and the first LLVM arguments.
-        for dst in args[len(args) - n_ref:] {
-            if n > 0 {
-                strings.write_string(&e.b, ", ")
-            }
-            n += 1
-            strings.write_string(&e.b, "ptr noalias ")
-            write_addr(e, dst)
-        }
-        args = args[:len(args) - n_ref]
-    }
     for arg, i in args {
-        pt: ^types.Type
-        is_ctx := false
-        switch {
-        case i < len(callee_type.params):
-            pt = callee_type.params[i]
-        case callee_type.c_variadic:
-            pt = value_type(e, arg)
-        case:
-            pt = e.m.context_ptr
-            is_ctx = true
-        }
-        a := Abi_Arg{kind = .Direct}
-        if abi != nil && i < len(callee_type.params) {
+        // The arguments after the parameters are C varargs.
+        pt := i < len(callee_type.params) ? callee_type.params[i] : value_type(e, arg)
+        a  := Abi_Arg{kind = .Direct}
+        if i < len(callee_type.params) {
             a = abi.params[i]
         }
         if a.kind == .Ignore {
@@ -1844,31 +1813,24 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         n += 1
         switch a.kind {
         case .Direct, .Ignore:
-            if abi == nil && !is_ctx && ir.param_by_ref(callee_type, i) {
-                strings.write_string(&e.b, "ptr readonly ")
-                write_addr(e, arg)
-                continue
-            }
             write_type(e, pt)
-            if is_ctx {
-                strings.write_string(&e.b, " swiftself")
-            } else if a.ext != "" {
+            if a.ext != "" {
                 fmt.sbprintf(&e.b, " %s", a.ext)
             }
             strings.write_byte(&e.b, ' ')
             write_value(e, arg, pt)
         case .Coerce:
-            fmt.sbprintf(&e.b, "%s %%t%d", a.parts[0], ids[i])
+            fmt.sbprintf(&e.b, "%s %%t%d", a.parts[0], ids[i][0])
             if a.count == 2 {
-                fmt.sbprintf(&e.b, ", %s %%t%d", a.parts[1], ids[i] + 2)
+                fmt.sbprintf(&e.b, ", %s %%t%d", a.parts[1], ids[i][1])
             }
         case .Indirect:
             if a.byval {
                 strings.write_string(&e.b, "ptr byval(")
                 write_type(e, pt)
-                fmt.sbprintf(&e.b, ") align %d %%abi.%d", a.align, ids[i])
+                fmt.sbprintf(&e.b, ") align %d %%abi.%d", a.align, ids[i][0])
             } else {
-                fmt.sbprintf(&e.b, "ptr %%abi.%d", ids[i])
+                fmt.sbprintf(&e.b, "ptr %%abi.%d", ids[i][0])
             }
         }
     }
@@ -1903,6 +1865,304 @@ emit_store_to_abi :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, ptr: string)
     strings.write_byte(&e.b, ' ')
     write_value(e, v, t)
     fmt.sbprintf(&e.b, ", ptr %s", ptr)
+    write_dbg_end(e)
+}
+
+// The parameters of a Seam procedure definition: the by-reference result addresses, the parameters
+// (a Coerce parameter as its parts %abi.pN.K) and the context.
+@(private = "file")
+write_seam_params :: proc(e: ^Emitter, pt: ^types.Type, abi: ^Seam_Abi) {
+    n := 0
+    sep :: proc(e: ^Emitter, n: ^int) {
+        if n^ > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        n^ += 1
+    }
+    has_ctx := ir.has_context_param(e.m, pt)
+    r       := len(pt.params) + (has_ctx ? 1 : 0)
+    for _, i in pt.results {
+        if ir.result_by_ref(pt, i) {
+            sep(e, &n)
+            fmt.sbprintf(&e.b, "ptr noalias %%r%d", r)
+            r += 1
+        }
+    }
+    for t, i in pt.params {
+        a := abi.params[i]
+        if a.kind == .Coerce {
+            for part, k in a.parts[:a.count] {
+                sep(e, &n)
+                fmt.sbprintf(&e.b, "%s %%abi.p%d.%d", part, i, k)
+            }
+            continue
+        }
+        sep(e, &n)
+        if ir.param_by_ref(pt, i) {
+            strings.write_string(&e.b, "ptr readonly")
+        } else {
+            write_type(e, t)
+        }
+        fmt.sbprintf(&e.b, " %%r%d", i)
+    }
+    if has_ctx {
+        sep(e, &n)
+        // The context is in the dedicated swiftself register (r13 on x86-64).
+        fmt.sbprintf(&e.b, "ptr swiftself %%r%d", len(pt.params))
+    }
+}
+
+// Entry block code of a Seam procedure: makes the parameter registers from the parts.
+@(private = "file")
+emit_seam_param_entry :: proc(e: ^Emitter, p: ^ir.Proc, abi: ^Seam_Abi) {
+    for t, i in p.type.params {
+        a := abi.params[i]
+        if a.kind != .Coerce {
+            continue
+        }
+        tmp := abi_temp(e, t)
+        for part, k in a.parts[:a.count] {
+            if k == 0 {
+                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%abi.%d\n", part, i, tmp)
+            } else {
+                fmt.sbprintf(&e.b, "    %%abi.p%d.g = getelementptr i8, ptr %%abi.%d, i64 8\n", i, tmp)
+                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.1, ptr %%abi.p%d.g\n", part, i, i)
+            }
+        }
+        fmt.sbprintf(&e.b, "    %%r%d = load ", i)
+        write_type(e, t)
+        fmt.sbprintf(&e.b, ", ptr %%abi.%d\n", tmp)
+    }
+}
+
+// Stores v of type t to a new ABI copy and loads its parts: the ids of the %t registers.
+@(private = "file")
+emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: Abi_Arg) -> (ids: [2]int) {
+    tmp := abi_temp(e, t)
+    emit_store_to_abi(e, v, t, fmt.tprintf("%%abi.%d", tmp))
+    for k in 0 ..< a.count {
+        part := a.parts[k]
+        ptr  := fmt.tprintf("%%abi.%d", tmp)
+        if k > 0 {
+            gep := next_tmp(e)
+            fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %%abi.%d, i64 8", gep, tmp)
+            write_dbg_end(e)
+            ptr = fmt.tprintf("%%t%d", gep)
+        }
+        ids[k] = next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %s", ids[k], part, ptr)
+        write_dbg_end(e)
+    }
+    return
+}
+
+@(private = "file")
+emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
+    abi   := proc_seam_abi(e, pt)
+    args  := instr.args[1:]
+    n_ref := ir.by_ref_result_count(pt)
+    parts := make([][2]int, len(pt.params), context.temp_allocator)
+    for t, i in pt.params {
+        if abi.params[i].kind == .Coerce {
+            parts[i] = emit_load_parts(e, args[i], t, abi.params[i])
+        }
+    }
+
+    values := ir.value_results(pt)
+    // One Direct result is the call itself.
+    direct := len(values) == 1 && abi.results[0].kind == .Direct
+    res    := -1
+    strings.write_string(&e.b, "    ")
+    if instr.dst != ir.NO_REG && abi.ret_count > 0 {
+        if direct {
+            fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
+        } else {
+            res = next_tmp(e)
+            fmt.sbprintf(&e.b, "%%t%d = ", res)
+        }
+    }
+    fmt.sbprintf(&e.b, "call %s ", abi.ret)
+    write_value(e, instr.args[0], pt)
+    strings.write_byte(&e.b, '(')
+    n := 0
+    sep :: proc(e: ^Emitter, n: ^int) {
+        if n^ > 0 {
+            strings.write_string(&e.b, ", ")
+        }
+        n^ += 1
+    }
+    // The destinations of the by-reference results are the last IR arguments and the first LLVM arguments.
+    for dst in args[len(args) - n_ref:] {
+        sep(e, &n)
+        strings.write_string(&e.b, "ptr noalias ")
+        write_addr(e, dst)
+    }
+    for t, i in pt.params {
+        a := abi.params[i]
+        if a.kind == .Coerce {
+            for part, k in a.parts[:a.count] {
+                sep(e, &n)
+                fmt.sbprintf(&e.b, "%s %%t%d", part, parts[i][k])
+            }
+            continue
+        }
+        sep(e, &n)
+        if ir.param_by_ref(pt, i) {
+            strings.write_string(&e.b, "ptr readonly ")
+            write_addr(e, args[i])
+            continue
+        }
+        write_type(e, t)
+        strings.write_byte(&e.b, ' ')
+        write_value(e, args[i], t)
+    }
+    if ir.has_context_param(e.m, pt) {
+        sep(e, &n)
+        strings.write_string(&e.b, "ptr swiftself ")
+        write_value(e, args[len(pt.params)], e.m.context_ptr)
+    }
+    strings.write_byte(&e.b, ')')
+    write_dbg_end(e)
+
+    if instr.dst == ir.NO_REG || direct || len(values) == 0 {
+        return
+    }
+    // The value of each result in a %t register; a single result in the destination.
+    single := len(values) == 1
+    ids    := make([]int, len(values), context.temp_allocator)
+    for t, i in values {
+        r    := abi.results[i]
+        name := fmt.tprintf("%%r%d", instr.dst)
+        if !single {
+            ids[i] = next_tmp(e)
+            name = fmt.tprintf("%%t%d", ids[i])
+        }
+        switch r.kind {
+        case .Direct:
+            fmt.sbprintf(&e.b, "    %s = extractvalue %s %%t%d, %d", name, abi.ret, res, r.first)
+            write_dbg_end(e)
+        case .Ignore:
+            // A value of size 0 is not returned.
+            tmp := abi_temp(e, t)
+            fmt.sbprintf(&e.b, "    %s = load ", name)
+            write_type(e, t)
+            fmt.sbprintf(&e.b, ", ptr %%abi.%d", tmp)
+            write_dbg_end(e)
+        case .Coerce:
+            // The parts go to a copy and the value loads from it.
+            tmp := abi_temp(e, t)
+            for part, k in r.parts[:r.count] {
+                val := fmt.tprintf("%%t%d", res)
+                if abi.ret_count > 1 {
+                    x := next_tmp(e)
+                    fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, %d", x, abi.ret, res, r.first + k)
+                    write_dbg_end(e)
+                    val = fmt.tprintf("%%t%d", x)
+                }
+                ptr := fmt.tprintf("%%abi.%d", tmp)
+                if k > 0 {
+                    gep := next_tmp(e)
+                    fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %%abi.%d, i64 8", gep, tmp)
+                    write_dbg_end(e)
+                    ptr = fmt.tprintf("%%t%d", gep)
+                }
+                fmt.sbprintf(&e.b, "    store %s %s, ptr %s", part, val, ptr)
+                write_dbg_end(e)
+            }
+            fmt.sbprintf(&e.b, "    %s = load ", name)
+            write_type(e, t)
+            fmt.sbprintf(&e.b, ", ptr %%abi.%d", tmp)
+            write_dbg_end(e)
+        case .Indirect:
+            unreachable()
+        }
+    }
+    if single {
+        return
+    }
+    prev := -1
+    for t, i in values {
+        last := i == len(values) - 1
+        cur  := last ? -1 : next_tmp(e)
+        if last {
+            fmt.sbprintf(&e.b, "    %%r%d = insertvalue ", instr.dst)
+        } else {
+            fmt.sbprintf(&e.b, "    %%t%d = insertvalue ", cur)
+        }
+        write_type(e, instr.type)
+        if prev < 0 {
+            strings.write_string(&e.b, " poison, ")
+        } else {
+            fmt.sbprintf(&e.b, " %%t%d, ", prev)
+        }
+        write_type(e, t)
+        fmt.sbprintf(&e.b, " %%t%d, %d", ids[i], i)
+        write_dbg_end(e)
+        prev = cur
+    }
+}
+
+@(private = "file")
+emit_seam_ret :: proc(e: ^Emitter, instr: ir.Instr) {
+    abi    := proc_seam_abi(e, e.p.type)
+    values := ir.value_results(e.p.type)
+    if abi.ret_count == 0 {
+        strings.write_string(&e.b, "    ret void")
+        write_dbg_end(e)
+        return
+    }
+    if abi.ret_count == 1 {
+        for t, i in values {
+            r := abi.results[i]
+            #partial switch r.kind {
+            case .Direct:
+                strings.write_string(&e.b, "    ret ")
+                write_type(e, t)
+                strings.write_byte(&e.b, ' ')
+                write_value(e, instr.args[i], t)
+                write_dbg_end(e)
+                return
+            case .Coerce:
+                ids := emit_load_parts(e, instr.args[i], t, r)
+                fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret, ids[0])
+                write_dbg_end(e)
+                return
+            }
+        }
+        unreachable()
+    }
+    prev := -1
+    // Starts the line of the next insertvalue into the return value.
+    insert :: proc(e: ^Emitter, abi: ^Seam_Abi, prev: ^int) {
+        cur := next_tmp(e)
+        fmt.sbprintf(&e.b, "    %%t%d = insertvalue %s ", cur, abi.ret)
+        if prev^ < 0 {
+            strings.write_string(&e.b, "poison, ")
+        } else {
+            fmt.sbprintf(&e.b, "%%t%d, ", prev^)
+        }
+        prev^ = cur
+    }
+    for t, i in values {
+        r := abi.results[i]
+        #partial switch r.kind {
+        case .Direct:
+            insert(e, abi, &prev)
+            write_type(e, t)
+            strings.write_byte(&e.b, ' ')
+            write_value(e, instr.args[i], t)
+            fmt.sbprintf(&e.b, ", %d", r.first)
+            write_dbg_end(e)
+        case .Coerce:
+            ids := emit_load_parts(e, instr.args[i], t, r)
+            for part, k in r.parts[:r.count] {
+                insert(e, abi, &prev)
+                fmt.sbprintf(&e.b, "%s %%t%d, %d", part, ids[k], r.first + k)
+                write_dbg_end(e)
+            }
+        }
+    }
+    fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret, prev)
     write_dbg_end(e)
 }
 
@@ -2027,6 +2287,10 @@ emit_br_if :: proc(e: ^Emitter, instr: ir.Instr) {
 
 @(private = "file")
 emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
+    if !types.underlying(e.p.type).c_call {
+        emit_seam_ret(e, instr)
+        return
+    }
     results := ir.value_results(e.p.type)
     switch len(results) {
     case 0:
@@ -2034,7 +2298,7 @@ emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
         write_dbg_end(e)
     case 1:
         abi  := proc_c_abi(e, e.p.type)
-        kind := abi != nil ? abi.ret.kind : Abi_Kind.Direct
+        kind := abi.ret.kind
         switch kind {
         case .Direct:
             strings.write_string(&e.b, "    ret ")

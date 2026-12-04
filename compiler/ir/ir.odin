@@ -353,14 +353,39 @@ param_by_ref :: proc(t: ^types.Type, i: int) -> bool {
     return !pt.c_call && pt.params[i].size > MAX_BY_VALUE_SIZE
 }
 
-// True when result i of procedures of type t is returned by reference: a larger result of a
-// procedure that is not #c_call. The caller passes the address of the destination in a hidden
+// True when result i of procedures of type t is returned by reference: a result of a procedure that is
+// not #c_call that is larger than 16 bytes or does not fit in the result registers. The caller passes the address of the destination in a hidden
 // parameter, after the context. The callee writes the result through it before Ret. Ret and the
 // result of Call hold only the other results.
 result_by_ref :: proc(t: ^types.Type, i: int) -> bool {
     pt := types.underlying(t)
-    return !pt.c_call && pt.results[i].size > MAX_BY_VALUE_SIZE
+    if pt.c_call {
+        return false
+    }
+    // The parts of the results go into two INTEGER and two SSE result registers, from left to right.
+    // A result that does not fit in the free registers is returned by reference.
+    free_int, free_sse := MAX_RESULT_INT_PARTS, MAX_RESULT_SSE_PARTS
+    for r, k in pt.results {
+        by_ref := r.size > MAX_BY_VALUE_SIZE
+        if !by_ref {
+            n_int, n_sse := types.part_counts(types.parts_of(r))
+            if n_int <= free_int && n_sse <= free_sse {
+                free_int -= n_int
+                free_sse -= n_sse
+            } else {
+                by_ref = true
+            }
+        }
+        if k == i {
+            return by_ref
+        }
+    }
+    unreachable()
 }
+
+// The result registers of a procedure that is not #c_call: RAX and RDX, XMM0 and XMM1.
+MAX_RESULT_INT_PARTS :: 2
+MAX_RESULT_SSE_PARTS :: 2
 
 // The number of results of procedures of type t that are returned by reference.
 by_ref_result_count :: proc(t: ^types.Type) -> int {

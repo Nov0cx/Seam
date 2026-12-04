@@ -182,6 +182,44 @@ main :: () {
     testing.expect(t, strings.contains(ll_dwarf, "!\"Dwarf Version\", i32 5"))
 }
 
+// Seam procedures pass values of up to 16 bytes as 8-byte parts and return at most two INTEGER and two
+// SSE parts; the other results go through hidden pointers.
+@(test)
+seam_abi_signatures :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    m := compile_to_ir(t, `V3 :: struct { X: f32; Y: f32; Z: f32; }
+V4 :: struct { X: f32; Y: f32; Z: f32; W: f32; }
+ByteDouble :: struct { A: u8; B: f64; }
+addV3 :: (a: V3, b: V3) -> V3 { return a; }
+scaleV4 :: (v: V4) -> V4 { return v; }
+threeInts :: () -> s64, s64, s64 { return 1, 2, 3; }
+threeFloats :: () -> f32, f32, f32 { return 1, 2, 3; }
+mixed :: (s: string) -> ByteDouble, bool, f64 { return .{}, true, 1; }
+main :: () {
+    _ = addV3(.{}, .{});
+    _ = scaleV4(.{});
+    _, _, _ = threeInts();
+    _, _, _ = threeFloats();
+    _, _, _ = mixed("");
+}
+`)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true})
+    testing.expect(t, ok)
+    expect :: proc(t: ^testing.T, ll, s: string, loc := #caller_location) {
+        testing.expectf(t, strings.contains(ll, s), "missing %q", s, loc = loc)
+    }
+    expect(t, ll, "define internal { double, float } @seam.addV3(double %abi.p0.0, float %abi.p0.1, double %abi.p1.0, float %abi.p1.1, ptr swiftself %r2)")
+    expect(t, ll, "define internal { double, double } @seam.scaleV4(double %abi.p0.0, double %abi.p0.1, ptr swiftself %r1)")
+    expect(t, ll, "define internal { i64, i64 } @seam.threeInts(ptr noalias %r1, ptr swiftself %r0)")
+    expect(t, ll, "define internal { float, float } @seam.threeFloats(ptr noalias %r1, ptr swiftself %r0)")
+    // ByteDouble takes one INTEGER and one SSE part, bool the second INTEGER part, f64 the second SSE part.
+    expect(t, ll, "define internal { i8, double, i8, double } @seam.mixed(i64 %abi.p0.0, i64 %abi.p0.1, ptr swiftself %r1)")
+}
+
 // Missing or invalid main procedure reports diagnostics.
 @(test)
 invalid_main_reports_error :: proc(t: ^testing.T) {
@@ -1390,7 +1428,7 @@ main :: () {
     print("% % % % % %\n", r1, r2, r3, r4, context.Bias, other.Bias);
 }
 `
-    m := compile_to_ir(t, src, "ctx_reg.sm")
+    m   := compile_to_ir(t, src, "ctx_reg.sm")
     diags: diag.Diagnostics
     diag.init(&diags)
     ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})

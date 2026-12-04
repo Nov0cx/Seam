@@ -69,7 +69,7 @@ c_abi :: proc(target: C_Target, pt: ^types.Type, allocator := context.allocator)
 }
 
 // True for types that C passes as a struct.
-@(private = "file")
+@(private)
 is_aggregate :: proc(t: ^types.Type) -> bool {
     #partial switch types.underlying(t).kind {
     case .String, .Slice, .Dynamic_Array, .Array, .Struct, .Union:
@@ -94,88 +94,12 @@ win64_arg :: proc(t: ^types.Type, is_result := false, allocator := context.alloc
     return {kind = .Indirect, align = max(t.align, 1)}
 }
 
-@(private = "file")
-Class :: enum u8 {
-    None,
-    Integer,
-    Sse,
-}
-
-// The classes of the two eightbytes of a System V aggregate of at most 16 bytes.
-@(private = "file")
-Eightbytes :: struct {
-    class:      [2]Class,
-    has_double: [2]bool,
-    data_end:   [2]int, // the end of the last data byte in the eightbyte, relative to it
-}
-
-@(private = "file")
-merge_class :: proc(a, b: Class) -> Class {
-    if a == b || b == .None {
-        return a
-    }
-    if a == .None {
-        return b
-    }
-    return .Integer
-}
-
-@(private = "file")
-classify :: proc(eb: ^Eightbytes, t: ^types.Type, offset: int) {
-    u := types.underlying(t)
-    #partial switch u.kind {
-    case .Bool, .Int, .Enum, .Relative_Ptr, .Pointer, .Proc:
-        i := offset / 8
-        eb.class[i] = merge_class(eb.class[i], .Integer)
-        eb.data_end[i] = max(eb.data_end[i], offset - i * 8 + u.size)
-    case .Float:
-        i := offset / 8
-        eb.class[i] = merge_class(eb.class[i], .Sse)
-        eb.data_end[i] = max(eb.data_end[i], offset - i * 8 + u.size)
-        if u.size == 8 {
-            eb.has_double[i] = true
-        }
-    case .String, .Slice, .Dynamic_Array:
-        for k in 0 ..< u.size / 8 {
-            classify(eb, types.t_u64, offset + k * 8)
-        }
-    case .Array:
-        for k in 0 ..< u.len {
-            classify(eb, u.elem, offset + k * u.elem.size)
-        }
-    case .Struct:
-        for f in u.fields {
-            classify(eb, f.type, offset + f.offset)
-        }
-    case .Union:
-        for f in u.fields {
-            classify(eb, f.type, offset)
-        }
-    }
-}
-
-// The eightbytes of a System V aggregate, or ok == false when it goes to memory.
-@(private = "file")
-sys_v_eightbytes :: proc(t: ^types.Type) -> (eb: Eightbytes, count: int, ok: bool) {
-    if t.size > 16 {
-        return {}, 0, false
-    }
-    classify(&eb, t, 0)
-    count = (t.size + 7) / 8
-    for i in 0 ..< count {
-        if eb.class[i] == .None {
-            eb.class[i] = .Integer
-            eb.data_end[i] = min(8, t.size - i * 8)
-        }
-    }
-    return eb, count, true
-}
-
 // The coerce type for the eightbytes in registers, as clang writes it.
 // An integer eightbyte covers its data up to the last data byte.
 @(private = "file")
-sys_v_coerce :: proc(eb: Eightbytes, count: int, allocator := context.allocator) -> Abi_Arg {
-    a := Abi_Arg{kind = .Coerce, count = count}
+sys_v_coerce :: proc(eb: types.Parts, allocator := context.allocator) -> Abi_Arg {
+    count := eb.count
+    a     := Abi_Arg{kind = .Coerce, count = count}
     for i in 0 ..< count {
         bytes := eb.data_end[i]
         switch {
@@ -222,11 +146,11 @@ sys_v_result :: proc(t: ^types.Type, allocator := context.allocator) -> Abi_Arg 
     if t.size == 0 {
         return {kind = .Ignore}
     }
-    eb, count, ok := sys_v_eightbytes(t)
-    if !ok {
+    eb := types.parts_of(t)
+    if eb.count == 0 {
         return {kind = .Indirect, align = max(t.align, 8)}
     }
-    return sys_v_coerce(eb, count, allocator)
+    return sys_v_coerce(eb, allocator)
 }
 
 // A parameter takes registers while they are free. An aggregate that does not fit in the free
@@ -244,20 +168,13 @@ sys_v_param :: proc(t: ^types.Type, free_int, free_sse: ^int, allocator := conte
     if t.size == 0 {
         return {kind = .Ignore}
     }
-    eb, count, ok := sys_v_eightbytes(t)
-    if ok {
-        need_int, need_sse := 0, 0
-        for i in 0 ..< count {
-            if eb.class[i] == .Integer {
-                need_int += 1
-            } else {
-                need_sse += 1
-            }
-        }
+    eb := types.parts_of(t)
+    if eb.count > 0 {
+        need_int, need_sse := types.part_counts(eb)
         if need_int <= free_int^ && need_sse <= free_sse^ {
             free_int^ -= need_int
             free_sse^ -= need_sse
-            return sys_v_coerce(eb, count, allocator)
+            return sys_v_coerce(eb, allocator)
         }
     }
     return {kind = .Indirect, byval = true, align = max(t.align, 8)}
