@@ -7,6 +7,7 @@ import "core:strings"
 import "core:time"
 
 import "seam:compiler/ast"
+import "seam:compiler/diag"
 import "seam:compiler/lexer"
 import "seam:compiler/parser"
 import "seam:compiler/source"
@@ -18,6 +19,7 @@ Module :: struct {
     name:           string, // module name or "" for the root program module
     entry_path:     string, // canonical path of the entry file
     is_root:        bool,
+    implicit:       bool,   // the Memory module, which every program uses without an import
     export_scope:   ^Scope, // exported declarations, module parameters and module-level bare imports
     loaded_files:   map[string]bool,
     open_producers: int, // unresolved top-level #if and bare #import tasks in this module
@@ -125,19 +127,67 @@ build_search_paths :: proc(entry_path: string, opts: Options) -> []string {
     if opts.std_modules_dir != "" {
         add_dir(&paths, &seen, opts.std_modules_dir)
     } else {
-        if exe_path, err := os.get_executable_path(context.temp_allocator); err == nil {
-            exe_dir := os.dir(exe_path)
-            if cand, jerr := os.join_path({exe_dir, "modules"}, context.temp_allocator); jerr == nil {
-                add_dir(&paths, &seen, cand)
-            }
-            if cand, jerr := os.join_path({exe_dir, "..", "modules"}, context.temp_allocator); jerr == nil {
-                add_dir(&paths, &seen, cand)
-            }
+        for dir in default_std_dirs() {
+            add_dir(&paths, &seen, dir)
         }
-        add_dir(&paths, &seen, "modules")
     }
 
     return paths[:]
+}
+
+// The standard modules directories without -std-modules-dir: next to the executable, one
+// level above it, and modules/ in the current directory. In context.temp_allocator.
+@(private)
+default_std_dirs :: proc() -> []string {
+    dirs := make([dynamic]string, context.temp_allocator)
+    if exe_path, err := os.get_executable_path(context.temp_allocator); err == nil {
+        exe_dir := os.dir(exe_path)
+        if cand, jerr := os.join_path({exe_dir, "modules"}, context.temp_allocator); jerr == nil {
+            append(&dirs, cand)
+        }
+        if cand, jerr := os.join_path({exe_dir, "..", "modules"}, context.temp_allocator); jerr == nil {
+            append(&dirs, cand)
+        }
+    }
+    append(&dirs, "modules")
+    return dirs[:]
+}
+
+MEMORY_MODULE :: "Memory"
+
+// Loads the Memory module, which every program uses without an import. Its names are visible in
+// every file, below the names of the program. An explicit #import "Memory" gives the same module.
+@(private)
+load_memory_module :: proc(c: ^Checker, root_file: ^source.Source_File) {
+    path, _, found := find_module_entry(c, MEMORY_MODULE)
+    if !found && c.opts.std_modules_dir != "" {
+        // A replaced standard modules directory still gets the Memory module of the compiler.
+        saved := c.search_paths
+        c.search_paths = default_std_dirs()
+        path, _, found = find_module_entry(c, MEMORY_MODULE)
+        c.search_paths = saved
+    }
+    if !found {
+        diag.error(c.out_diags, root_file, {}, "cannot find the module 'Memory' (modules/Memory/Memory.sm), which every program uses")
+        return
+    }
+    if canonical_path(path, context.temp_allocator) == c.root_mod.entry_path {
+        return // the program is the Memory module
+    }
+    file, canon, err := load_source_cached(c, path)
+    if err != nil {
+        diag.error(c.out_diags, root_file, {}, "cannot read the module 'Memory' at '%s'", path)
+        return
+    }
+    root   := parse_file_timed(c, file)
+    schema := extract_module_schema(c, file, root)
+    c.module_schemas[canon] = schema
+    mod := new_module(c, MEMORY_MODULE, canon, is_root = false)
+    mod.implicit = true
+    c.memory_mod = mod
+    c.module_cache[instance_key(canon, schema.params, nil)] = mod
+    load_module(c, mod, file, root, schema, nil)
+    append(&c.universe.imports, mod)
 }
 
 @(private)
@@ -584,6 +634,9 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     }
 
     entry_path, is_iface, found := find_module_entry(c, mod_name)
+    if !found && mod_name == MEMORY_MODULE && c.memory_mod != nil {
+        return c.memory_mod
+    }
     if !found {
         if is_iface {
             error(c, d.span, "interface module '%s' (.smi) is not supported yet", mod_name)

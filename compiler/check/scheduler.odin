@@ -404,10 +404,11 @@ step :: proc(s: ^Session) -> Step_Event {
     }
 }
 
-// Records a checked top-level declaration for the Typechecked event.
+// Records a checked top-level declaration for the Typechecked event. The declarations of the
+// implicit Memory module give no event.
 @(private)
 record_typechecked :: proc(c: ^Checker, e: ^Entity) {
-    if !c.intercept {
+    if !c.intercept || (e.module != nil && e.module.implicit) {
         return
     }
     #partial switch e.kind {

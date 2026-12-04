@@ -451,6 +451,7 @@ Checker :: struct {
     all_top_decls:       [dynamic]^Entity,
     import_depth:        int,
     root_mod:            ^Module,
+    memory_mod:          ^Module, // the implicit Memory module
     root_file_scope:     ^Scope,
     // Out-of-order wait/resume scheduler state.
     tasks:               [dynamic]^Task,
@@ -611,6 +612,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
     c.root_mod = root_mod
     c.module_cache[instance_key(root_canon, root_schema.params, root_vals)] = root_mod
 
+    load_memory_module(c, file)
     load_module(c, root_mod, file, root, root_schema, root_vals)
     return c.session
 }
@@ -658,10 +660,6 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "SourceCodeLocation", type = table.t_source_code_location})
     add_builtin_entity(s, {kind = .Type, name = "OperatingSystem", type = table.t_operating_system})
     add_builtin_entity(s, {kind = .Const, name = "OS", type = table.t_operating_system, value = i128(types.TARGET_OS)})
-    add_builtin_entity(s, {kind = .Type, name = "AllocatorMode", type = table.t_allocator_mode})
-    add_builtin_entity(s, {kind = .Type, name = "AllocatorCaps", type = table.t_allocator_caps})
-    add_builtin_entity(s, {kind = .Type, name = "AllocatorProc", type = table.t_allocator_proc})
-    add_builtin_entity(s, {kind = .Type, name = "Allocator", type = table.t_allocator})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
     // @Incomplete: print and assert move to Core module when ..Any exists.

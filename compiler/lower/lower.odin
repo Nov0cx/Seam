@@ -86,20 +86,25 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
 
     init_names(&l)
     // Every procedure, foreign procedure and global first, in the order of the checker, so that
-    // the names and the IR order do not depend on the order of use.
+    // the names and the IR order do not depend on the order of use. The Memory module gives only
+    // what the program uses.
     for info in checked.procs {
-        if !info.compile_time {
+        if !info.compile_time && !is_implicit(info.module) {
             proc_ref(&l, info.lit)
         }
     }
     for info in checked.foreign_procs {
-        proc_ref(&l, info.lit)
+        if !is_implicit(info.module) {
+            proc_ref(&l, info.lit)
+        }
     }
     for lib in checked.libraries {
         append(&m.libraries, ir.Library{name = lib.name, system = lib.system})
     }
     for e in checked.globals {
-        global_ref(&l, e)
+        if !is_implicit(e.module) {
+            global_ref(&l, e)
+        }
     }
     add_default_context(&l)
     lower_worklist(&l)
@@ -109,6 +114,11 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
         }
     }
     return m
+}
+
+@(private)
+is_implicit :: proc(m: ^check.Module) -> bool {
+    return m != nil && m.implicit
 }
 
 // A lowerer with a new module in context.allocator. Its maps are in context.temp_allocator.

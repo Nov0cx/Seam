@@ -456,7 +456,7 @@ module_timings_track_nested_files :: proc(t: ^testing.T) {
 
     timings: Timings
     expect_project_ok(t, root, "main.sm", Options{timings = &timings})
-    testing.expect_value(t, timings.files, 2)
+    testing.expect_value(t, timings.files, 3) // main.sm, Mod.sm and the Memory module
     testing.expect(t, timings.load >= 0)
     testing.expect(t, timings.lex >= 0)
     testing.expect(t, timings.parse >= 0)
@@ -494,4 +494,26 @@ module_main_c_call_and_proc_body_add_context :: proc(t: ^testing.T) {
     defer os.remove_all(root)
     expect_project_ok(t, root, "ok_mod_main.sm")
     expect_project_error(t, root, "proc_import.sm", "#add_context comes after the Context type is complete")
+}
+
+@(test)
+module_memory_is_implicit :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "memory", {
+        // A replaced standard modules directory without Memory still gets it.
+        {"app/use.sm", "main :: () { a: Allocator; m: AllocatorMode = .Caps; _ = a; _ = m; }\n"},
+        // An explicit import gives the same module and the same types.
+        {"app/explicit.sm", "M :: #import \"Memory\";\nmain :: () { a: M.Allocator; b: Allocator = a; _ = b; }\n"},
+        // A declaration of the program hides the name of Memory.
+        {"app/hide.sm", "Allocator :: struct { X: s32; }\nmain :: () { a := Allocator.{ X = 1 }; _ = a; }\n"},
+        {"std_mods/Other/Other.sm", "V :: 1;\n"},
+    })
+    defer os.remove_all(root)
+
+    std_dir, _ := os.join_path({root, "std_mods"}, context.temp_allocator)
+    opts       := Options{std_modules_dir = std_dir}
+    expect_project_ok(t, root, "app/use.sm", opts)
+    expect_project_ok(t, root, "app/explicit.sm", opts)
+    expect_project_ok(t, root, "app/hide.sm", opts)
 }
