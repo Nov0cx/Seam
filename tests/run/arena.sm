@@ -1,0 +1,85 @@
+// Arena: chunks from a backing allocator, alignment, mark / rewind, resize in place, free.
+
+Counting :: struct {
+    Inner:  Allocator;
+    Allocs: s64;
+    Frees:  s64;
+    Bytes:  s64;
+}
+
+countingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    c := cast(*Counting) data;
+    if mode == .Allocate { c.Allocs += 1; c.Bytes += size; }
+    if mode == .Free     { c.Frees += 1; c.Bytes -= oldSize; }
+    return c.Inner.Proc(mode, size, oldSize, oldMemory, alignment, c.Inner.Data);
+}
+
+fill :: (p: *u8, count: s64, value: u8) {
+    bytes := p[0..<count];
+    for * bytes  it.* = value;
+}
+
+sum :: (p: *u8, count: s64) -> s64 {
+    total := 0;
+    for p[0..<count]  total += cast(s64) it;
+    return total;
+}
+
+main :: () {
+    counting := Counting.{ Inner = context.Allocator };
+    arena: Arena;
+    arenaInit(*arena, chunkSize = 64, backing = Allocator.{ countingProc, *counting });
+    a := arenaAllocator(*arena);
+
+    // Three blocks of 24 bytes need two chunks of 64 bytes.
+    x := cast(*u8) alloc(24, 8, a);
+    y := cast(*u8) alloc(24, 8, a);
+    z := cast(*u8) alloc(24, 8, a);
+    print("% % %\n", counting.Allocs, y == x + 24, arena.First.Next == arena.Current);
+
+    // A block larger than a chunk gets its own chunk; alignment is kept.
+    big := alloc(200, 64, a);
+    print("% % %\n", counting.Allocs, (cast(u64) big) & 63, arena.Current.Size >= 200);
+
+    // Rewind drops the blocks after the mark and zeroes them; earlier data stays.
+    fill(x, 24, 1);
+    mark := arenaMark(*arena);
+    w := cast(*u8) alloc(16, 8, a);
+    fill(w, 16, 5);
+    arenaRewind(*arena, mark);
+    again := cast(*u8) alloc(16, 8, a);
+    print("% % %\n", again == w, sum(again, 16), sum(x, 24));
+
+    // The protocol forms of mark and rewind.
+    m := a.Proc(.Mark, 0, 0, null, 0, a.Data);
+    v := cast(*u8) alloc(8, 8, a);
+    fill(v, 8, 3);
+    a.Proc(.Rewind, 0, 0, m, 0, a.Data);
+    print("% %\n", sum(v, 8), caps(a) == AllocatorCaps.FreeAll | .MarkRewind);
+
+    // The last block grows in place; another block moves and keeps its bytes.
+    last := cast(*u8) alloc(4, 1, a);
+    fill(last, 4, 2);
+    grown := cast(*u8) resize(last, 4, 12, 1, a);
+    moved := cast(*u8) resize(x, 24, 32, 8, a);
+    print("% % % %\n", grown == last, sum(grown, 12), moved != x, sum(moved, 32));
+
+    // Reset keeps the chunks; free gives all of them back.
+    chunks := counting.Allocs;
+    arenaReset(*arena);
+    _ = alloc(24, 8, a);
+    print("% %\n", counting.Allocs == chunks, arena.Current == arena.First);
+    arenaFree(*arena);
+    print("% % %\n", counting.Frees == counting.Allocs, counting.Bytes, arena.First == null);
+    _ = z;
+}
+
+/* expected
+2 true true
+3 0 true
+true 0 24
+0 true
+true 8 true 24
+true true
+true 0 true
+*/

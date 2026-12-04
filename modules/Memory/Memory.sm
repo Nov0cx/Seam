@@ -115,3 +115,163 @@ heapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, ali
 } else {
     #load "posix.sm";
 }
+
+// Memory helpers ============================================================================
+
+// @Speed: byte loops, so the interpreter can run them. The heap uses the C functions.
+zeroMemory :: (memory: *void, size: s64) {
+    bytes := (cast(*u8) memory)[0..<size];
+    for * bytes  it.* = 0;
+}
+
+// The ranges can overlap.
+copyMemory :: (to: *void, from: *void, size: s64) {
+    d := (cast(*u8) to)[0..<size];
+    s := (cast(*u8) from)[0..<size];
+    if cast(u64) to < cast(u64) from {
+        for i: 0..<size  d[i] = s[i];
+    } else {
+        for < i: 0..<size  d[i] = s[i];
+    }
+}
+
+// x rounded up to a multiple of alignment, a power of two.
+alignForward :: (x: u64, alignment: u64) -> u64 {
+    return (x + alignment - 1) & ~(alignment - 1);
+}
+
+// Arena: bump allocation in chunks from a backing allocator =================================
+
+Arena :: struct {
+    First:     *ArenaChunk;
+    Current:   *ArenaChunk;
+    ChunkSize: s64;
+    Backing:   Allocator;
+}
+
+// The header of a chunk. The bytes follow at ARENA_CHUNK_HEADER.
+ArenaChunk :: struct {
+    Next: *ArenaChunk;
+    Size: s64;  // usable bytes
+    Used: s64;
+}
+
+ARENA_CHUNK_HEADER :: 32;
+
+ArenaMark :: struct {
+    Chunk: *ArenaChunk;
+    Used:  s64;
+}
+
+arenaInit :: (a: *Arena, chunkSize: s64 = 1 * MiB, backing := context.Allocator) {
+    a.First = null;
+    a.Current = null;
+    a.ChunkSize = chunkSize;
+    a.Backing = backing;
+}
+
+arenaAllocator :: (a: *Arena) -> Allocator {
+    return .{ arenaProc, a };
+}
+
+arenaMark :: (a: *Arena) -> ArenaMark {
+    if a.Current == null  return .{};
+    return .{ a.Current, a.Current.Used };
+}
+
+// Frees everything allocated after the mark. The chunks stay for later use; their freed bytes are zeroed.
+arenaRewind :: (a: *Arena, mark: ArenaMark) {
+    c    := ifx mark.Chunk != null then mark.Chunk else a.First;
+    used := ifx mark.Chunk != null then mark.Used else 0;
+    if c == null  return;
+    zeroMemory(arenaChunkData(c) + used, c.Used - used);
+    c.Used = used;
+    next := c.Next;
+    for next != null {
+        zeroMemory(arenaChunkData(next), next.Used);
+        next.Used = 0;
+        next = next.Next;
+    }
+    a.Current = c;
+}
+
+arenaReset :: (a: *Arena) {
+    arenaRewind(a, .{});
+}
+
+// Gives all chunks back to the backing allocator.
+arenaFree :: (a: *Arena) {
+    c := a.First;
+    for c != null {
+        next := c.Next;
+        free(c, ARENA_CHUNK_HEADER + c.Size, a.Backing);
+        c = next;
+    }
+    a.First = null;
+    a.Current = null;
+}
+
+arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    a := cast(*Arena) data;
+    if mode == {
+        case .Allocate;
+            return arenaPush(a, size, alignment);
+        case .Resize;
+            // The last block grows or shrinks in place when its chunk has the space.
+            c := a.Current;
+            if oldMemory != null && c != null && cast(*u8) oldMemory + oldSize == arenaChunkData(c) + c.Used {
+                start := c.Used - oldSize;
+                if start + size <= c.Size {
+                    if size < oldSize  zeroMemory(cast(*u8) oldMemory + size, oldSize - size);
+                    c.Used = start + size;
+                    return oldMemory;
+                }
+            }
+            p := arenaPush(a, size, alignment);
+            if p != null && oldMemory != null  copyMemory(p, oldMemory, ifx oldSize < size then oldSize else size);
+            return p;
+        case .FreeAll;
+            arenaReset(a);
+        case .Mark;
+            // The mark lives in the arena, after the position it rewinds to.
+            state := arenaMark(a);
+            m := cast(*ArenaMark) arenaPush(a, sizeOf(ArenaMark), alignOf(ArenaMark));
+            if m != null  m.* = state;
+            return m;
+        case .Rewind;
+            arenaRewind(a, (cast(*ArenaMark) oldMemory).*);
+        case .Caps;
+            return cast(*void) cast(u64) (AllocatorCaps.FreeAll | .MarkRewind);
+    }
+    return null;
+}
+
+// size zeroed bytes at alignment. A new chunk when the current one is full.
+arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
+    align := cast(u64) (ifx alignment > 0 then alignment else 16);
+    c := a.Current;
+    for c != null {
+        base  := cast(u64) arenaChunkData(c);
+        start := cast(s64) (alignForward(base + cast(u64) c.Used, align) - base);
+        if start + size <= c.Size {
+            c.Used = start + size;
+            return arenaChunkData(c) + start;
+        }
+        if c.Next == null  break;
+        c = c.Next;
+        a.Current = c;
+    }
+    want := size + cast(s64) align;
+    if want < a.ChunkSize  want = a.ChunkSize;
+    chunk := cast(*ArenaChunk) alloc(ARENA_CHUNK_HEADER + want, 16, a.Backing);
+    if chunk == null  return null;
+    chunk.Size = want;
+    if c != null  c.Next = chunk;
+    else          a.First = chunk;
+    a.Current = chunk;
+    return arenaPush(a, size, alignment);
+}
+
+arenaChunkData :: (c: *ArenaChunk) -> *u8 {
+    return cast(*u8) c + ARENA_CHUNK_HEADER;
+}
