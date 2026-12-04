@@ -434,6 +434,112 @@ releaseThreadTemporaryStorage :: () {
     context.TemporaryStorage = null;
 }
 
+// Tracking allocator: wraps another allocator and records each live block with its call site ===
+
+TrackingAllocator :: struct {
+    Inner: Allocator;
+    First: *TrackedBlock;  // the live blocks, the newest first
+    Count: s64;
+    Total: s64;            // live bytes
+    Peak:  s64;
+}
+
+// The header before each block of a TrackingAllocator.
+TrackedBlock :: struct {
+    Next:     *TrackedBlock;
+    Previous: *TrackedBlock;
+    Size:     s64;
+    Padding:  s64;  // bytes from the start of the inner block to the block
+    Location: SourceCodeLocation;
+    Live:     u64;
+}
+
+TRACKED_LIVE :: 0x5EA3_A110_C8ED_0001;
+TRACKED_FREED :: 0x5EA3_F4EE_D000_0002;
+
+trackingInit :: (t: *TrackingAllocator, inner := context.Allocator) {
+    t.Inner = inner;
+    t.First = null;
+    t.Count = 0;
+    t.Total = 0;
+    t.Peak = 0;
+}
+
+trackingAllocator :: (t: *TrackingAllocator) -> Allocator {
+    return .{ trackingProc, t };
+}
+
+// The location comes from context.AllocLocation, which alloc, resize, free, new and newArray set.
+// A free of a block that is not live is an assertion failure. Mark and Rewind are not supported.
+trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    t := cast(*TrackingAllocator) data;
+    if mode == {
+        case .Allocate;
+            align   := ifx alignment > 16 then alignment else 16;
+            padding := cast(s64) alignForward(cast(u64) sizeOf(TrackedBlock), cast(u64) align);
+            inner   := cast(*u8) t.Inner.Proc(.Allocate, size + padding, 0, null, align, t.Inner.Data);
+            if inner == null  return null;
+            memory := inner + padding;
+            b := trackedBlock(memory);
+            b.Size = size;
+            b.Padding = padding;
+            b.Location = context.AllocLocation;
+            b.Live = TRACKED_LIVE;
+            b.Next = t.First;
+            b.Previous = null;
+            if t.First != null  t.First.Previous = b;
+            t.First = b;
+            t.Count += 1;
+            t.Total += size;
+            if t.Total > t.Peak  t.Peak = t.Total;
+            return memory;
+        case .Resize;
+            p := trackingProc(.Allocate, size, 0, null, alignment, data);
+            if p != null && oldMemory != null {
+                copyMemory(p, oldMemory, ifx oldSize < size then oldSize else size);
+                trackingProc(.Free, 0, oldSize, oldMemory, 0, data);
+            }
+            return p;
+        case .Free;
+            if oldMemory == null  return null;
+            b := trackedBlock(oldMemory);
+            if b.Live != TRACKED_LIVE {
+                loc := context.AllocLocation;
+                print("tracking allocator: free of a block that is not live (freed twice or never allocated) at %:%\n", loc.FullyPathedFilename, loc.LineNumber);
+                assert(false, "free of a block that is not live");
+            }
+            if b.Previous != null  b.Previous.Next = b.Next;
+            else                   t.First = b.Next;
+            if b.Next != null  b.Next.Previous = b.Previous;
+            b.Live = TRACKED_FREED;
+            t.Count -= 1;
+            t.Total -= b.Size;
+            t.Inner.Proc(.Free, 0, b.Size + b.Padding, cast(*u8) oldMemory - b.Padding, 0, t.Inner.Data);
+        case .FreeAll;
+            t.Inner.Proc(.FreeAll, 0, 0, null, 0, t.Inner.Data);
+            t.First = null;
+            t.Count = 0;
+            t.Total = 0;
+        case .Caps;
+            return cast(*void) cast(u64) (caps(t.Inner) & (.Free | .FreeAll));
+    }
+    return null;
+}
+
+// Prints each live block with its call site and returns their number.
+trackingReport :: (t: *TrackingAllocator) -> s64 {
+    b := t.First;
+    for b != null {
+        print("leak: % bytes from %:%\n", b.Size, b.Location.FullyPathedFilename, b.Location.LineNumber);
+        b = b.Next;
+    }
+    return t.Count;
+}
+
+trackedBlock :: (memory: *void) -> *TrackedBlock {
+    return cast(*TrackedBlock) (cast(*u8) memory - sizeOf(TrackedBlock));
+}
+
 #scope_file
 
 threadTemporaryStorage: TemporaryStorage #thread_local;
