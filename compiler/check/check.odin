@@ -27,6 +27,7 @@ Options :: struct {
     module_paths:     []string,      // extra -module-path directories
     library_paths:    []string,      // directories for '#library' after the directory of the declaring file
     std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
+    no_memory_module: bool,          // tests: do not load the Memory module
     source_allocator: mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
     timings:          ^Timings,      // optional per-phase timing collector
@@ -612,7 +613,9 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
     c.root_mod = root_mod
     c.module_cache[instance_key(root_canon, root_schema.params, root_vals)] = root_mod
 
-    load_memory_module(c, file)
+    if !opts.no_memory_module {
+        load_memory_module(c, file)
+    }
     load_module(c, root_mod, file, root, root_schema, root_vals)
     return c.session
 }

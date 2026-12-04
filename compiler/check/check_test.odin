@@ -293,7 +293,13 @@ main :: () {
         // An Idle event after each added string, and one more that adds nothing.
         testing.expect_value(t, idles, 3)
         // Resumed procedure body must appear only once in checked.procs.
-        testing.expect_value(t, len(checked.procs), 2)
+        own := 0
+        for info in checked.procs {
+            if !info.module.implicit {
+                own += 1
+            }
+        }
+        testing.expect_value(t, own, 2)
     }
 
     // Diagnostic rollback on yield: an error before a paused name is reported only once.

@@ -29,3 +29,89 @@ Allocator :: struct {
     Proc: AllocatorProc;
     Data: *void;
 }
+
+KiB :: 1024;
+MiB :: 1024 * KiB;
+GiB :: 1024 * MiB;
+
+// The allocator of the program. alloc, free, new and newArray use it unless they get another.
+#add_context Allocator: Allocator = HEAP;
+
+// The location of the last alloc, resize or free call, for the tracking allocator.
+#add_context AllocLocation: SourceCodeLocation;
+
+// The operations of an allocator ===========================================================
+
+caps :: (a: Allocator) -> AllocatorCaps {
+    return cast(AllocatorCaps) cast(u64) a.Proc(.Caps, 0, 0, null, 0, a.Data);
+}
+
+// A new zeroed block of size bytes, or null.
+alloc :: (size: s64, alignment: s64 = 16, allocator := context.Allocator, loc := #caller_location) -> *void {
+    context.AllocLocation = loc;
+    return allocator.Proc(.Allocate, size, 0, null, alignment, allocator.Data);
+}
+
+// Grows or shrinks a block. The block can move; the new bytes are zero. Null when it fails.
+resize :: (memory: *void, oldSize: s64, size: s64, alignment: s64 = 16, allocator := context.Allocator, loc := #caller_location) -> *void {
+    context.AllocLocation = loc;
+    return allocator.Proc(.Resize, size, oldSize, memory, alignment, allocator.Data);
+}
+
+// Gives a block back. Null does nothing.
+free :: (memory: *void, size: s64 = 0, allocator := context.Allocator, loc := #caller_location) {
+    if memory == null  return;
+    context.AllocLocation = loc;
+    allocator.Proc(.Free, 0, size, memory, 0, allocator.Data);
+}
+
+// A new T with its field defaults, or null.
+new :: ($T: Type, allocator := context.Allocator, loc := #caller_location) -> *T {
+    p := cast(*T) alloc(sizeOf(T), alignOf(T), allocator, loc);
+    if p != null {
+        value: T;
+        p.* = value;
+    }
+    return p;
+}
+
+// count new elements. They are zero: newArray does not write field defaults. Empty when it fails.
+newArray :: (count: s64, $T: Type, allocator := context.Allocator, loc := #caller_location) -> [] T {
+    p := cast(*T) alloc(count * sizeOf(T), alignOf(T), allocator, loc);
+    if p == null {
+        empty: [] T;
+        return empty;
+    }
+    return p[0..<count];
+}
+
+// Heap: the C heap ==========================================================================
+
+HEAP :: Allocator.{ heapProc, null };
+
+heapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    align := ifx alignment > 16 then alignment else 16;
+    if mode == {
+        case .Allocate;
+            p := heapAllocate(size, align);
+            if p != null  zeroBytes(p, size);
+            return p;
+        case .Resize;
+            if oldMemory == null  return heapProc(.Allocate, size, 0, null, alignment, data);
+            p := heapResize(oldMemory, oldSize, size, align);
+            if p != null && size > oldSize  zeroBytes(cast(*u8) p + oldSize, size - oldSize);
+            return p;
+        case .Free;
+            heapFree(oldMemory);
+            return null;
+        case .Caps;
+            return cast(*void) cast(u64) AllocatorCaps.Free;
+    }
+    return null;
+}
+
+#if OS == .Windows {
+    #load "windows.sm";
+} else {
+    #load "posix.sm";
+}

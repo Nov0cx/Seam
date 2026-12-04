@@ -245,12 +245,12 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] `Allocator`, `AllocatorMode`, `AllocatorProc` as in the design document; `Caps` with `AllocatorCaps` (built-in types)
   - [x] Struct and array constants: a compound literal of constants is a constant (`HEAP :: Allocator.{ heapProc, null };`)
   - [x] `Memory` module (`modules/Memory/Memory.sm`) loaded into every program; the protocol types move from the compiler into it; only used procedures are lowered
-  - [ ] `caps(a)`, `alloc`, `free`, `new`, `newArray` in the `Memory` module; `#add_context` fields `Allocator` and `TemporaryStorage`
+  - [x] `caps(a)`, `alloc`, `resize`, `free`, `new`, `newArray` in the `Memory` module; `#add_context` field `Allocator`
   - [ ] `#run`: `context.Allocator` of the compile-time context allocates in the interpreter (`@Incomplete` in `interp.machine_call`)
-  - [ ] Heap allocator (default `context.Allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
+  - [x] Heap allocator (default `context.Allocator`): wraps the C `malloc` / `realloc` / `free`. A native heap follows after the swap (stage F)
   - [ ] Arena with mark / rewind
   - [ ] Virtual arena. Phase 1 calls the OS directly; phase 3 moves it behind the `OSMemory` interface
-  - [ ] Per-thread temp storage, `TEMP`, `resetTemporaryStorage`, `tempMark`, `tempRewind`; `threadStart` gives the new thread its own temp storage
+  - [ ] Per-thread temp storage (`#add_context` field `TemporaryStorage`), `TEMP`, `resetTemporaryStorage`, `tempMark`, `tempRewind`; `threadStart` gives the new thread its own temp storage
   - [ ] Tracking allocator with `#caller_location`
   - [ ] `tempCString` (moved from C interop: needs temp storage)
   - [ ] Procedures that allocate follow the allocator parameter rule (see "Standard modules")

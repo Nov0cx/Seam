@@ -9,6 +9,10 @@ import "seam:compiler/ir"
 import "seam:compiler/parser"
 import "seam:compiler/source"
 
+// The IR text of the tests does not show the Memory module.
+@(private = "file")
+NO_MEMORY :: check.Options{no_memory_module = true}
+
 @(private = "file")
 expect_ir :: proc(t: ^testing.T, text: string, expected: string, loc := #caller_location) {
     context.allocator = context.temp_allocator
@@ -17,7 +21,7 @@ expect_ir :: proc(t: ^testing.T, text: string, expected: string, loc := #caller_
     diags: diag.Diagnostics
     diag.init(&diags)
     root    := parser.parse_file(file, &diags)
-    checked := check.check_file(file, root, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags), loc)
     }
@@ -630,7 +634,7 @@ id :: (v: s32) -> s32 { return v; }
     diags: diag.Diagnostics
     diag.init(&diags)
     root    := parser.parse_file(file, &diags)
-    checked := check.check_file(file, root, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags))
     }
@@ -692,7 +696,7 @@ useRec :: (n: s64) -> s64 {
     diags: diag.Diagnostics
     diag.init(&diags)
     root    := parser.parse_file(file, &diags)
-    checked := check.check_file(file, root, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags))
     }
@@ -771,7 +775,7 @@ testHints :: (ok: bool, err: bool, x: s64) -> s64 {
     diags: diag.Diagnostics
     diag.init(&diags)
     root    := parser.parse_file(file, &diags)
-    checked := check.check_file(file, root, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags))
     }
@@ -864,7 +868,7 @@ main :: () {
     diags: diag.Diagnostics
     diag.init(&diags)
     root    := parser.parse_file(file, &diags)
-    checked := check.check_file(file, root, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags))
     }
@@ -927,7 +931,7 @@ main :: () {{
         diags: diag.Diagnostics
         diag.init(&diags)
         root    := parser.parse_file(file, &diags)
-        checked := check.check_file(file, root, &diags)
+        checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
         if diags.error_count > 0 {
             testing.fail_now(t, diag.to_string(&diags))
         }
@@ -982,7 +986,7 @@ testOps :: (ok: bool, v: V, g: *G) -> V {
     diags: diag.Diagnostics
     diag.init(&diags)
     root    := parser.parse_file(file, &diags)
-    checked := check.check_file(file, root, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags))
     }
@@ -1049,7 +1053,7 @@ main :: () { print("% %\n", X, h()); }
     diag.init(&diags)
     root := parser.parse_file(file, &diags)
     rec: Record
-    checked := check.check_file(file, root, &diags, context.allocator, check.Options{run_eval = eval, run_user_data = &rec})
+    checked := check.check_file(file, root, &diags, context.allocator, check.Options{run_eval = eval, run_user_data = &rec, no_memory_module = true})
     if diags.error_count > 0 {
         testing.fail_now(t, diag.to_string(&diags))
     }

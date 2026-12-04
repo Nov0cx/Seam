@@ -456,7 +456,7 @@ module_timings_track_nested_files :: proc(t: ^testing.T) {
 
     timings: Timings
     expect_project_ok(t, root, "main.sm", Options{timings = &timings})
-    testing.expect_value(t, timings.files, 3) // main.sm, Mod.sm and the Memory module
+    testing.expect_value(t, timings.files, 4) // main.sm, Mod.sm, Memory.sm and its OS file
     testing.expect(t, timings.load >= 0)
     testing.expect(t, timings.lex >= 0)
     testing.expect(t, timings.parse >= 0)

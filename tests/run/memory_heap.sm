@@ -1,0 +1,91 @@
+// suite: llvm-only
+// The heap (C malloc) as context.Allocator; alloc, resize, free, new, newArray and caps.
+
+Node :: struct {
+    Value: s64 = 5;
+    Next:  *Node;
+    Tag:   u8 = 9;
+}
+
+Counting :: struct {
+    Inner:  Allocator;
+    Allocs: s64;
+    Frees:  s64;
+}
+
+countingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    c := cast(*Counting) data;
+    if mode == .Allocate  c.Allocs += 1;
+    if mode == .Free      c.Frees += 1;
+    return c.Inner.Proc(mode, size, oldSize, oldMemory, alignment, c.Inner.Data);
+}
+
+makeList :: (n: s64) -> *Node {
+    head: *Node;
+    for i: 0..<n {
+        node := new(Node);
+        node.Value = i;
+        node.Next = head;
+        head = node;
+    }
+    return head;
+}
+
+main :: () {
+    // new writes the field defaults; alloc and newArray give zeroed memory.
+    n := new(Node);
+    print("% % %\n", n.Value, n.Next == null, n.Tag);
+    free(n);
+
+    bytes := (cast(*u8) alloc(1000))[0..<1000];
+    sum := 0;
+    for bytes  sum += cast(s64) it;
+    print("zero %\n", sum);
+
+    // Alignment above the malloc alignment.
+    wide := alloc(100, 64);
+    print("aligned %\n", (cast(u64) wide) & 63);
+
+    // resize keeps the old bytes and zeroes the new ones, also with a large alignment.
+    w := (cast(*u8) wide)[0..<100];
+    for i: 0..<100  w[i] = cast(u8) i;
+    wide = resize(wide, 100, 5000, 64);
+    v := (cast(*u8) wide)[0..<5000];
+    print("% % % %\n", v[99], v[4999], v[100], (cast(u64) wide) & 63);
+    free(wide);
+    free(bytes.Data);
+
+    numbers := newArray(10, s32);
+    numbers[9] = 4;
+    print("% % %\n", numbers.Count, numbers[0], numbers[9]);
+    free(numbers.Data);
+
+    print("%\n", caps(HEAP) & .Free != 0);
+
+    // A wrapping allocator as context.Allocator: callees use it without a parameter.
+    counting := Counting.{ Inner = context.Allocator };
+    old := context.Allocator;
+    context.Allocator = Allocator.{ countingProc, *counting };
+    list := makeList(4);
+    print("% % %\n", list.Value, list.Next.Next.Next.Value, counting.Allocs);
+    for list != null {
+        next := list.Next;
+        free(list);
+        list = next;
+    }
+    context.Allocator = old;
+    other := new(Node);
+    print("% %\n", counting.Frees, counting.Allocs);
+    free(other, allocator = HEAP);
+}
+
+/* expected
+5 true 9
+zero 0
+aligned 0
+99 0 0 0
+10 0 4
+true
+3 0 4
+4 4
+*/
