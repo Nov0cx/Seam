@@ -191,17 +191,67 @@ machine_call :: proc(mach: ^Machine, ref: ir.Proc_Ref, args: []u64) -> bool {
         mach.frames[0].regs[i].bits = a
     }
     if ir.has_context_param(m, p.type) {
-        // The code gets a copy of the default context. Dynamic arrays allocate in data_arena.
-        // @Incomplete: set context.allocator to an allocator of this machine when Context has one (Allocators step).
+        // The code gets a copy of the default context whose allocator is the machine allocator.
+        // Dynamic arrays allocate in data_arena.
         ctx_t := m.globals[m.default_context].type
         ctx   := machine_alloc(mach, ctx_t.size, ctx_t.align)
         if ctx == 0 {
             return false
         }
         mem.copy(rawptr(ctx), rawptr(mach.globals[m.default_context]), ctx_t.size)
+        for f in types.underlying(ctx_t).fields {
+            if f.name == "Allocator" && f.type.size == 16 {
+                (^[2]u64)(ctx + uintptr(f.offset))^ = {MACHINE_ALLOCATOR, 0}
+            }
+        }
         mach.frames[0].regs[ir.context_param(p)].bits = u64(ctx)
     }
     return exec_loop(mach)
+}
+
+// The procedure value of the machine allocator, which machine_call puts into context.Allocator.
+// It is no procedure of the module: Call runs machine_allocator_call for it.
+MACHINE_ALLOCATOR :: max(u64)
+
+// An AllocatorProc call to the machine allocator. Blocks come from machine_alloc and live until
+// machine_destroy, so a #run result can point into them. Free does nothing.
+@(private = "file")
+machine_allocator_call :: proc(interp: ^Machine, frame: ^Frame, instr: ^ir.Instr) -> bool {
+    // The values of AllocatorMode in modules/Memory/Memory.sm.
+    ALLOCATE  :: 0
+    RESIZE    :: 1
+    CAPS      :: 6
+    CAPS_FREE :: 1
+
+    args     := instr.args[1:]
+    mode     := eval_scalar(interp, frame, args[0], types.t_u8)
+    size     := to_signed(eval_scalar(interp, frame, args[1], types.t_s64), 8)
+    old_size := to_signed(eval_scalar(interp, frame, args[2], types.t_s64), 8)
+    old      := uintptr(eval_scalar(interp, frame, args[3], types.t_u64))
+    align    := to_signed(eval_scalar(interp, frame, args[4], types.t_s64), 8)
+    result: uintptr
+    switch mode {
+    case ALLOCATE, RESIZE:
+        if size < 0 {
+            return runtime_error(interp, instr.span, "allocation of a negative size %d", size)
+        }
+        if align <= 0 || align & (align - 1) != 0 {
+            align = 16
+        }
+        result = machine_alloc(interp, int(size), int(align))
+        if result == 0 {
+            return false
+        }
+        if mode == RESIZE && old != 0 {
+            mem.copy(rawptr(result), rawptr(old), int(min(old_size, size)))
+        }
+    case CAPS:
+        result = CAPS_FREE
+    }
+    if instr.dst != ir.NO_REG {
+        frame.regs[instr.dst].bits = u64(result)
+    }
+    return true
 }
 
 // Zeroed memory that lives until machine_destroy. Returns 0 and adds an error when there is no memory.
@@ -723,6 +773,12 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             bits := eval_proc_bits(frame, instr.args[0])
             if bits == 0 {
                 return runtime_error(interp, instr.span, "call to null procedure")
+            }
+            if bits == MACHINE_ALLOCATOR {
+                if !machine_allocator_call(interp, frame, &instr) {
+                    return false
+                }
+                continue
             }
             if bits - 1 >= u64(len(interp.m.procs)) {
                 return runtime_error(interp, instr.span, "call of a procedure value that is not a procedure of the program")
