@@ -359,6 +359,8 @@ modules/Gfx/
 
 **Constants.** A literal is an untyped constant: untyped int, float, bool or string. An untyped constant converts implicitly to every type that holds its value. The compiler checks the range: `x: u8 = 300;` is an error. An untyped float converts to an int type only when it has no fraction part. A constant expression of untyped operands stays untyped. When nothing gives a type, an untyped constant gets its default type: `int`, `float`, `bool` or `string`.
 
+**Struct and array constants.** A compound literal whose elements are all constants (constant values, procedure names, `null` and other such literals) is a constant: `HEAP :: Allocator.{ heapProc, null };`. Such a constant can be a parameter default, a field default and an `#add_context` default. Each use is a new value of the type; its address cannot be taken.
+
 **Implicit conversions.** Only these conversions are implicit:
 
 - A smaller integer to a larger integer of the same sign: `u8` to `u32`, `s16` to `s64`.
@@ -650,6 +652,8 @@ Context :: struct {
 }
 ```
 
+The compiler declares only `ThreadIndex`. The other fields come from `#add_context` in modules: `Allocator` and `TemporaryStorage` from the `Memory` module (see "The allocator protocol"), `Logger` and `AssertionFailed` from the `Core` module.
+
 | Rule | Detail |
 | --- | --- |
 | Passing | A hidden pointer parameter on every Seam procedure in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`), so it does not use an argument register and is not copied |
@@ -701,7 +705,7 @@ AllocatorProc :: #type (mode: AllocatorMode, size: s64, oldSize: s64,
 Allocator :: struct { Proc: AllocatorProc; Data: *void; }
 ```
 
-These four types are built-in, as `Context` is: they need no import. `Caps` reports what an allocator supports, so code can check instead of assuming. A `.Caps` call ignores the other arguments and returns the flags as `cast(*void) cast(u64) caps`.
+These four types are declared in the `Memory` module (`modules/Memory/Memory.sm`), together with the context fields, the allocators below and `alloc`, `free`, `new` and `newArray`. The compiler loads `Memory` into every program: its names are visible in every file without an import, and a declaration of the same name in the program hides them. `Caps` reports what an allocator supports, so code can check instead of assuming. A `.Caps` call ignores the other arguments and returns the flags as `cast(*void) cast(u64) caps`.
 
 ### Built-in allocators
 
@@ -752,7 +756,7 @@ release  :: (base: *void, size: u64);
 // impls: win32.sm (VirtualAlloc / VirtualFree), posix.sm (mmap / mprotect / munmap)
 ```
 
-**Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `temp` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame.
+**Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `TEMP` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame. The storage of a thread is a `#thread_local` variable of the `Memory` module: the first temp allocation of the thread reserves its address range and sets `context.TemporaryStorage`. A thread that the `Thread` module started releases it when its procedure returns. `tempMark()` and `tempRewind(mark)` are the procedures under `withTempMark`.
 
 ```
 for running {
@@ -1329,8 +1333,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the `OSMemory` interface), per-thread temp, tracking |
-| Allocator protocol | Built-in `AllocatorMode`, `AllocatorCaps` (`Free`, `FreeAll`, `MarkRewind`, `StableAddresses`), `AllocatorProc` (with context) and `Allocator`; `.Caps` returns the flags cast to `*void` |
-| Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name |
+| Allocator protocol | `AllocatorMode`, `AllocatorCaps` (`Free`, `FreeAll`, `MarkRewind`, `StableAddresses`), `AllocatorProc` (with context) and `Allocator`, declared in the `Memory` module; `.Caps` returns the flags cast to `*void` |
+| `Memory` module | Seam code in `modules/Memory/Memory.sm`, loaded into every program without an import (as Jai's preload). It declares the allocator protocol, the context fields `Allocator` and `TemporaryStorage` with `#add_context`, the heap, arena, virtual arena, temp and tracking allocators, `alloc`, `free`, `new`, `newArray` and `tempCString`. Program declarations hide its names. Only procedures that the program uses are compiled |
+| Allocator blocks | `withAllocator`, `withTempMark` and `pushAllocator` are `#expand` macros and come with phase 4. Until then code saves `context.Allocator`, sets it and restores it with `defer`, and uses `tempMark` / `tempRewind` |
+| Struct and array constants | A compound literal whose elements are all constants is a constant, also as a parameter, field or `#add_context` default (`HEAP :: Allocator.{ heapProc, null };`) |
+| Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name. Only a `loc := #caller_location` parameter can come after it |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`, passed in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`) so it does not use an argument register; writes are visible to the caller, as in Jai |
 | Seam calling convention | One convention for all Seam procedures per platform: the Windows x64 register rules on Windows (more saved XMM registers), System V on Linux. No choice by signature: a Windows procedure that calls a System V procedure saves XMM6 to XMM15, RSI and RDI |
 | Seam ABI | Values split into 8-byte INTEGER or SSE parts, passed as scalars (no LLVM aggregates); one part at a time into the next free register, else the stack; parameters larger than 16 bytes as a read-only pointer to the caller's value; results in RAX, RDX, XMM0, XMM1, else through hidden pointers to the destination as the first parameters; context in R13. Rules in "Seam ABI" |
@@ -1355,7 +1362,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
-| `tempCString` | Comes with the Allocators step, because it needs temp storage |
+| `tempCString` | In the `Memory` module, because it needs temp storage |
 | Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
 | `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread` module; the declared names select the intrinsic; not a procedure value |
