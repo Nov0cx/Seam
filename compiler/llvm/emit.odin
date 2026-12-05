@@ -3,7 +3,6 @@ package llvm
 
 import "base:runtime"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 
 import "seam:compiler/diag"
@@ -67,11 +66,11 @@ Enum_Entry :: struct {
     table: llvmc.ValueRef,
 }
 
-@(private = "file")
+@(private)
 Loc_Key :: struct {
-    sp:   int,
-    line: int,
-    col:  int,
+    scope: llvmc.MetadataRef,
+    line:  int,
+    col:   int,
 }
 
 // A function type with the attributes of its parameters and result.
@@ -150,7 +149,7 @@ ATTR_NAMES := [Attr_Kind]string{
     .Sanitize_Thread = "sanitize_thread",
 }
 
-@(private = "file")
+@(private)
 Emitter :: struct {
     m:              ^ir.Module,
     opts:           Emit_Options,
@@ -201,7 +200,10 @@ Emitter :: struct {
     file_mds:       []llvmc.MetadataRef,
     proc_sps:       []llvmc.MetadataRef,
     locs:           map[Loc_Key]llvmc.MetadataRef,
+    di_cu:          llvmc.MetadataRef,
+    di_types:       map[^types.Type]llvmc.MetadataRef,
     // Per-procedure state.
+    scope_mds:      []llvmc.MetadataRef, // debug info: by ir.Scope_Id
     p:              ^ir.Proc,
     proc_idx:       int,
     fn:             llvmc.ValueRef,
@@ -262,6 +264,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         cold_values    = make([dynamic]ir.Proc_Ref, context.temp_allocator),
         cold_wrappers  = make(map[ir.Proc_Ref]llvmc.ValueRef, context.temp_allocator),
         locs           = make(map[Loc_Key]llvmc.MetadataRef, context.temp_allocator),
+        di_types       = make(map[^types.Type]llvmc.MetadataRef, context.temp_allocator),
         debug_enabled  = opts.emit_debug && m.file != nil,
     }
 
@@ -1096,6 +1099,7 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     }
     if e.debug_enabled {
         llvmc.SetSubprogram(e.fn, e.proc_sps[proc_idx])
+        init_proc_scopes(e)
     }
 
     // A dedicated entry block holds one alloca per stack slot.
@@ -1130,13 +1134,16 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     } else {
         bind_seam_params(e, p)
     }
+    if e.debug_enabled {
+        declare_variables(e, br)
+    }
 
     // A register is defined before its uses when the blocks are built in reverse post-order.
     for bi in block_order(p) {
         llvmc.PositionBuilderAtEnd(e.b, e.blocks[bi])
         for instr in p.blocks[bi].instrs {
             if e.debug_enabled {
-                llvmc.SetCurrentDebugLocation2(e.b, get_loc(e, instr.span))
+                llvmc.SetCurrentDebugLocation2(e.b, get_loc(e, instr.span, instr.scope))
             }
             emit_instr(e, instr)
             if instr.tail {
@@ -2718,7 +2725,7 @@ rname :: proc(e: ^Emitter, r: ir.Reg) -> cstring {
     return e.names ? fmt.ctprintf("r%d", r) : ""
 }
 
-@(private = "file")
+@(private)
 vname :: proc(e: ^Emitter, format: string, args: ..any) -> cstring {
     return e.names ? fmt.ctprintf(format, ..args) : ""
 }
@@ -2822,81 +2829,10 @@ collect_source_files :: proc(e: ^Emitter) {
         append(&e.source_files, f)
     }
     add_file(e, e.m.file)
+    for g in e.m.globals {
+        add_file(e, g.file)
+    }
     for p in e.m.procs {
         add_file(e, p.file)
     }
-}
-
-// The compile unit, one file per source file, one subprogram per defined procedure and the module flags.
-@(private = "file")
-init_debug :: proc(e: ^Emitter) {
-    e.dib = llvmc.CreateDIBuilder(e.mod)
-    e.file_mds = make([]llvmc.MetadataRef, len(e.source_files), context.temp_allocator)
-    for f, i in e.source_files {
-        e.file_mds[i] = di_file(e, f.path)
-    }
-    producer := "seam"
-    llvmc.DIBuilderCreateCompileUnit(e.dib, .C11, e.file_mds[0], raw_data(producer), len(producer), b32(e.opts.release), nil, 0, 0, nil, 0, .Full, 0, false, false, nil, 0, nil, 0)
-
-    use_codeview := e.opts.debug_format == .CodeView || (e.opts.debug_format == .Default && ODIN_OS == .Windows)
-    if use_codeview {
-        module_flag(e, .Warning, "CodeView", 1)
-    } else {
-        module_flag(e, .Warning, "Dwarf Version", 5)
-    }
-    module_flag(e, .Warning, "Debug Info Version", 3)
-    module_flag(e, .Warning, "uwtable", 2)
-
-    sub_type := llvmc.DIBuilderCreateSubroutineType(e.dib, e.file_mds[0], nil, 0, 0)
-    e.proc_sps = make([]llvmc.MetadataRef, len(e.m.procs), context.temp_allocator)
-    for p, i in e.m.procs {
-        if ir.is_foreign(p) {
-            continue
-        }
-        pf      := p.file != nil ? p.file : e.m.file
-        file    := e.file_mds[e.file_index[pf]]
-        line    := u32(source.line_col(pf, p.span.lo).line)
-        name    := p.debug_name != "" ? p.debug_name : p.name
-        linkage := p.export ? p.c_name : fmt.tprintf("seam.%s", p.name)
-        e.proc_sps[i] = llvmc.DIBuilderCreateFunction(e.dib, file, raw_data(name), len(name), raw_data(linkage), len(linkage), file, line, sub_type, !p.export, true, line, 0, b32(e.opts.release))
-    }
-}
-
-@(private = "file")
-module_flag :: proc(e: ^Emitter, behavior: llvmc.ModuleFlagBehavior, key: string, v: u64) {
-    llvmc.AddModuleFlag(e.mod, behavior, raw_data(key), len(key), llvmc.ValueAsMetadata(llvmc.ConstInt(e.t_i32, v, false)))
-}
-
-@(private = "file")
-di_file :: proc(e: ^Emitter, path: string) -> llvmc.MetadataRef {
-    file_path := path
-    if os.exists(file_path) {
-        if abs, err := os.get_absolute_path(file_path, context.temp_allocator); err == nil {
-            file_path = abs
-        }
-    }
-    dir, name := os.split_path(file_path)
-    if dir == "" {
-        dir = "."
-    }
-    // Strip trailing separator from dir unless it is a root like "/" or "C:\".
-    if len(dir) > 1 && (dir[len(dir) - 1] == '/' || dir[len(dir) - 1] == '\\') {
-        if !(len(dir) == 3 && dir[1] == ':') {
-            dir = dir[:len(dir) - 1]
-        }
-    }
-    return llvmc.DIBuilderCreateFile(e.dib, raw_data(name), len(name), raw_data(dir), len(dir))
-}
-
-@(private = "file")
-get_loc :: proc(e: ^Emitter, span: source.Span) -> llvmc.MetadataRef {
-    f   := e.p.file != nil ? e.p.file : e.m.file
-    lc  := source.line_col(f, span.lo)
-    key := Loc_Key{sp = e.proc_idx, line = lc.line, col = lc.col}
-    if loc, exists := e.locs[key]; exists {
-        return loc
-    }
-    loc := llvmc.DIBuilderCreateDebugLocation(e.ctx, u32(lc.line), u32(lc.col), e.proc_sps[e.proc_idx], nil)
-    e.locs[key] = loc
-    return loc
 }

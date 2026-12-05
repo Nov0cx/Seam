@@ -1498,3 +1498,87 @@ main :: () {
 
     expect_same_as_interp(t, "ctx_reg", src, "102 103 192 104 13 101\n")
 }
+
+// Variables, their scopes and their types in the debug metadata.
+@(test)
+debug_info_variables_and_types :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    src := `Color :: enum u8 { Red; Blue; }
+Node :: struct { Value: s32; Next: *Node; }
+Bits :: struct #c_layout { Low: u32 #bits 3; High: u32 #bits 5; }
+Big :: struct { A: s64; B: s64; C: s64; }
+
+counter: s64 = 7;
+
+hiddenCallee :: (x: s64) -> s64 #force_inline {
+    hidden := x;
+    return hidden;
+}
+
+pick :: (read: Big, written: Big, n: s64) -> s64 {
+    written.A += n;
+    return read.A + written.A;
+}
+
+leave :: (ok: bool) {
+    defer {
+        deferred := 1;
+        counter += deferred;
+    }
+    if ok  return;
+}
+
+main :: () {
+    node: Node;
+    color := Color.Blue;
+    bits: Bits;
+    text := "a";
+    fixed: [3] s32;
+    view: [] s32;
+    list: [..] s32;
+    if counter > 0 {
+        inner: s64 = 1;
+        counter += inner;
+    }
+    if counter > 1 {
+        inner: f32 = 2;
+        print("%\n", inner);
+    }
+    leave(color == .Blue);
+    print("% %\n", pick(.{1, 2, 3}, .{4, 5, 6}, hiddenCallee(8)), counter);
+}
+`
+    m   := compile_to_ir(t, src, "debug_vars.sm")
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .DWARF})
+    testing.expect(t, ok)
+
+    for part in ([?]string{
+        `!DILocalVariable(name: "read", arg: 1,`,
+        `!DILocalVariable(name: "written", arg: 2,`,
+        `!DILocalVariable(name: "n", arg: 3,`,
+        // The by-reference parameter without a slot is declared through a copy of its address.
+        `#dbg_declare(ptr %ref0.addr, `,
+        `!DIExpression(DW_OP_deref)`,
+        `!DIGlobalVariable(name: "counter",`,
+        `!DICompositeType(tag: DW_TAG_structure_type, name: "Node",`,
+        `!DICompositeType(tag: DW_TAG_enumeration_type, name: "Color",`,
+        `!DICompositeType(tag: DW_TAG_structure_type, name: "[] s32",`,
+        `!DICompositeType(tag: DW_TAG_structure_type, name: "[..] s32",`,
+        `!DICompositeType(tag: DW_TAG_array_type,`,
+        `flags: DIFlagBitField`,
+        `!DILexicalBlock(`,
+    }) {
+        testing.expectf(t, strings.contains(ll, part), "missing %s", part)
+    }
+    // Sibling blocks each declare their variable; a deferred statement with two exits declares it once.
+    testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "inner",`), 2)
+    testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "deferred",`), 1)
+    // Only the procedure itself declares the variable of a #force_inline body, not its inlined copy.
+    testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "hidden",`), 1)
+
+    expect_same_as_interp(t, "debug_vars", src, "2\n13 9\n")
+}

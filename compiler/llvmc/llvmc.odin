@@ -168,6 +168,19 @@ DWARFEmissionKind :: enum u32 {
 
 DIFlags :: distinct u32
 
+DI_FLAG_FWD_DECL :: DIFlags(1 << 2)
+
+DwarfTypeEncoding :: enum u32 {
+    Boolean  = 2,
+    Float    = 4,
+    Signed   = 5,
+    Unsigned = 7,
+}
+
+DW_TAG_STRUCTURE_TYPE :: 0x13
+DW_TAG_UNION_TYPE     :: 0x17
+DW_OP_DEREF           :: 0x06
+
 CodeGenOptLevel :: enum u32 {
     None,
     Less,
@@ -333,6 +346,27 @@ foreign lib {
     DIBuilderCreateSubroutineType :: proc(Builder: DIBuilderRef, File: MetadataRef, ParameterTypes: [^]MetadataRef, NumParameterTypes: u32, Flags: DIFlags) -> MetadataRef ---
     DIBuilderCreateFunction       :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, LinkageName: [^]u8, LinkageNameLen: uint, File: MetadataRef, LineNo: u32, Ty: MetadataRef, IsLocalToUnit: Bool, IsDefinition: Bool, ScopeLine: u32, Flags: DIFlags, IsOptimized: Bool) -> MetadataRef ---
     DIBuilderCreateDebugLocation  :: proc(Ctx: ContextRef, Line: u32, Column: u32, Scope: MetadataRef, InlinedAt: MetadataRef) -> MetadataRef ---
+
+    DIBuilderCreateBasicType                :: proc(Builder: DIBuilderRef, Name: [^]u8, NameLen: uint, SizeInBits: u64, Encoding: DwarfTypeEncoding, Flags: DIFlags) -> MetadataRef ---
+    DIBuilderCreatePointerType              :: proc(Builder: DIBuilderRef, PointeeTy: MetadataRef, SizeInBits: u64, AlignInBits: u32, AddressSpace: u32, Name: [^]u8, NameLen: uint) -> MetadataRef ---
+    DIBuilderCreateStructType               :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNumber: u32, SizeInBits: u64, AlignInBits: u32, Flags: DIFlags, DerivedFrom: MetadataRef, Elements: [^]MetadataRef, NumElements: u32, RunTimeLang: u32, VTableHolder: MetadataRef, UniqueId: [^]u8, UniqueIdLen: uint) -> MetadataRef ---
+    DIBuilderCreateUnionType                :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNumber: u32, SizeInBits: u64, AlignInBits: u32, Flags: DIFlags, Elements: [^]MetadataRef, NumElements: u32, RunTimeLang: u32, UniqueId: [^]u8, UniqueIdLen: uint) -> MetadataRef ---
+    DIBuilderCreateMemberType               :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNo: u32, SizeInBits: u64, AlignInBits: u32, OffsetInBits: u64, Flags: DIFlags, Ty: MetadataRef) -> MetadataRef ---
+    DIBuilderCreateBitFieldMemberType       :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNumber: u32, SizeInBits: u64, OffsetInBits: u64, StorageOffsetInBits: u64, Flags: DIFlags, Type: MetadataRef) -> MetadataRef ---
+    DIBuilderCreateEnumerationType          :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNumber: u32, SizeInBits: u64, AlignInBits: u32, Elements: [^]MetadataRef, NumElements: u32, ClassTy: MetadataRef) -> MetadataRef ---
+    DIBuilderCreateEnumerator               :: proc(Builder: DIBuilderRef, Name: [^]u8, NameLen: uint, Value: i64, IsUnsigned: Bool) -> MetadataRef ---
+    DIBuilderCreateArrayType                :: proc(Builder: DIBuilderRef, Size: u64, AlignInBits: u32, Ty: MetadataRef, Subscripts: [^]MetadataRef, NumSubscripts: u32) -> MetadataRef ---
+    DIBuilderGetOrCreateSubrange            :: proc(Builder: DIBuilderRef, LowerBound: i64, Count: i64) -> MetadataRef ---
+    DIBuilderCreateTypedef                  :: proc(Builder: DIBuilderRef, Type: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNo: u32, Scope: MetadataRef, AlignInBits: u32) -> MetadataRef ---
+    DIBuilderCreateReplaceableCompositeType :: proc(Builder: DIBuilderRef, Tag: u32, Name: [^]u8, NameLen: uint, Scope: MetadataRef, File: MetadataRef, Line: u32, RuntimeLang: u32, SizeInBits: u64, AlignInBits: u32, Flags: DIFlags, UniqueIdentifier: [^]u8, UniqueIdentifierLen: uint) -> MetadataRef ---
+    MetadataReplaceAllUsesWith              :: proc(TempTargetMetadata: MetadataRef, Replacement: MetadataRef) ---
+    DIBuilderCreateLexicalBlock             :: proc(Builder: DIBuilderRef, Scope: MetadataRef, File: MetadataRef, Line: u32, Column: u32) -> MetadataRef ---
+    DIBuilderCreateAutoVariable             :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, File: MetadataRef, LineNo: u32, Ty: MetadataRef, AlwaysPreserve: Bool, Flags: DIFlags, AlignInBits: u32) -> MetadataRef ---
+    DIBuilderCreateParameterVariable        :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, ArgNo: u32, File: MetadataRef, LineNo: u32, Ty: MetadataRef, AlwaysPreserve: Bool, Flags: DIFlags) -> MetadataRef ---
+    DIBuilderCreateExpression               :: proc(Builder: DIBuilderRef, Addr: [^]u64, Length: uint) -> MetadataRef ---
+    DIBuilderInsertDeclareRecordBefore      :: proc(Builder: DIBuilderRef, Storage: ValueRef, VarInfo: MetadataRef, Expr: MetadataRef, DebugLoc: MetadataRef, Instr: ValueRef) -> rawptr ---
+    DIBuilderCreateGlobalVariableExpression :: proc(Builder: DIBuilderRef, Scope: MetadataRef, Name: [^]u8, NameLen: uint, Linkage: [^]u8, LinkLen: uint, File: MetadataRef, LineNo: u32, Ty: MetadataRef, LocalToUnit: Bool, Expr: MetadataRef, Decl: MetadataRef, AlignInBits: u32) -> MetadataRef ---
+    GlobalSetMetadata                       :: proc(Global: ValueRef, Kind: u32, MD: MetadataRef) ---
 
     // Targets.
     InitializeX86TargetInfo :: proc() ---
