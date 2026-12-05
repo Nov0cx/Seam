@@ -707,6 +707,13 @@ Allocator :: struct { Proc: AllocatorProc; Data: *void; }
 
 These four types are declared in the `Memory` module (`modules/Memory/Memory.sm`), together with the context fields, the allocators below and `alloc`, `free`, `new` and `newArray`. The compiler loads `Memory` into every program: its names are visible in every file without an import, and a declaration of the same name in the program hides them. `Caps` reports what an allocator supports, so code can check instead of assuming. A `.Caps` call ignores the other arguments and returns the flags as `cast(*void) cast(u64) caps`.
 
+**Dynamic arrays.** A `[..] T` has the fields `Data: *T`, `Count: s64`, `Allocated: s64` and `Allocator: Allocator`, in this order (40 bytes, the layout of `RawArray` in the `Memory` module). It allocates only through its `Allocator`. When the field is not set, the first growth sets it to `context.Allocator`, so later growth and `arrayFree` use the same allocator when the context changes. `arrayAdd` and `arrayReserve` grow the array with `growArray` and a `Resize` call; `arrayFree` gives the block back with `freeArray` and keeps the allocator. These built-ins need a context.
+
+```
+w.Entities.Allocator = virtualArenaAllocator(*w.Storage);   // before the first growth
+arrayAdd(*w.Entities, e);                                    // grows in the virtual arena
+```
+
 ### Built-in allocators
 
 | Allocator | Backing | Free one | Free all | Addresses stable | Use |
@@ -1334,10 +1341,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the `OSMemory` interface), per-thread temp, tracking |
 | Allocator protocol | `AllocatorMode`, `AllocatorCaps` (`Free`, `FreeAll`, `MarkRewind`, `StableAddresses`), `AllocatorProc` (with context) and `Allocator`, declared in the `Memory` module; `.Caps` returns the flags cast to `*void` |
-| `Memory` module | Seam code in `modules/Memory/Memory.sm`, loaded into every program without an import (as Jai's preload). It declares the allocator protocol, the context fields `Allocator` and `TemporaryStorage` with `#add_context`, the heap, arena, virtual arena, temp and tracking allocators, `alloc`, `free`, `new`, `newArray` and `tempCString`. Program declarations hide its names. Only procedures that the program uses are compiled. Its declarations give no `.Typechecked` messages |
+| `Memory` module | Seam code in `modules/Memory/Memory.sm`, loaded into every program without an import (as Jai's preload). It declares the allocator protocol, the context fields `Allocator` and `TemporaryStorage` with `#add_context`, the heap, arena, virtual arena, temp and tracking allocators, `alloc`, `free`, `new`, `newArray`, `tempCString`, and `RawArray`, `growArray` and `freeArray` for dynamic arrays. Program declarations hide its names. Only procedures that the program uses are compiled. Its declarations give no `.Typechecked` messages |
 | Allocator blocks | `withAllocator`, `withTempMark` and `pushAllocator` are `#expand` macros and come with phase 4. Until then code saves `context.Allocator`, sets it and restores it with `defer`, and uses `tempMark` / `tempRewind` |
 | Struct and array constants | A compound literal whose elements are all constants is a constant, also as a parameter, field or `#add_context` default (`HEAP :: Allocator.{ heapProc, null };`) |
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name. Only a `loc := #caller_location` parameter can come after it |
+| Dynamic arrays | `[..] T` is `Data`, `Count`, `Allocated`, `Allocator` (40 bytes). It allocates only through its `Allocator`; an unset allocator becomes `context.Allocator` at the first growth. `arrayFree` keeps the allocator. Growth calls `growArray` of the `Memory` module, so `arrayAdd`, `arrayReserve` and `arrayFree` need a context |
 | Context passing | Hidden last parameter (`*Context`) on every procedure that is not `#c_call`, passed in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`) so it does not use an argument register; writes are visible to the caller, as in Jai |
 | Seam calling convention | One convention for all Seam procedures per platform: the Windows x64 register rules on Windows (more saved XMM registers), System V on Linux. No choice by signature: a Windows procedure that calls a System V procedure saves XMM6 to XMM15, RSI and RDI |
 | Seam ABI | Values split into 8-byte INTEGER or SSE parts, passed as scalars (no LLVM aggregates); one part at a time into the next free register, else the stack; parameters larger than 16 bytes as a read-only pointer to the caller's value; results in RAX, RDX, XMM0, XMM1, else through hidden pointers to the destination as the first parameters; context in R13. Rules in "Seam ABI" |

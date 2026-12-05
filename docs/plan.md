@@ -266,7 +266,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 ### Phase 1 open issues
 
 - [ ] `Context` has `ThreadIndex` and the `Memory` fields `Allocator`, `TemporaryStorage` and `AllocLocation`. The `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
-- [ ] Dynamic arrays allocate through the C runtime (`__seam_array_reserve`), not through `context.Allocator`. `[..] T` has no `Allocator` field yet (the sketches set `w.Entities.Allocator`). Fix in the Allocators step.
+- [x] Dynamic arrays allocate through their `Allocator` field (`growArray` and `freeArray` in the `Memory` module), not through the C runtime. An unset allocator becomes `context.Allocator` at the first growth.
 - [x] `#run` of code that uses a constant with a type error panics in lowering (`slot s0 has invalid type`): `BAD :: cast(*void) true;` used in a procedure that a `#run` calls. Fix: a body that names a failed declaration fails, so the `#run` does not start.
 - [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
 - [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
