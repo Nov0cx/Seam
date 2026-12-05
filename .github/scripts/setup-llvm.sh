@@ -43,3 +43,17 @@ fi
 if [ "$RUNNER_OS" = macOS ]; then
     echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
 fi
+
+# The compiler links the shared library of the LLVM C API: libLLVM-23.so on Linux, libLLVM.dylib
+# on macOS. On Windows LLVM-C.dll is in bin.
+lib="$temp/llvm/lib"
+if [ "$RUNNER_OS" = Linux ]; then
+    if [ ! -e "$lib/libLLVM-${version%%.*}.so" ]; then
+        ln -s "$(basename "$(ls "$lib"/libLLVM.so.* | head -n 1)")" "$lib/libLLVM-${version%%.*}.so"
+    fi
+    echo "LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+    echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+elif [ "$RUNNER_OS" = macOS ]; then
+    echo "LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+    echo "DYLD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+fi
