@@ -48,7 +48,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
 | Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
 | Partial types | None. Interfaces have shared and opaque types; create procs return `*T` and take `allocator := context.Allocator` |
-| IR layers | Seam IR holds language semantics; a Lowered IR is added only when there is a concrete need |
+| IR layers | Seam IR holds language semantics; the Lowered IR holds the code generation decisions and is what both backends read, in both compilers |
 | Targets and platforms | One `Target` value; one folder per platform; LLVM knows nothing of the SDK |
 | Compile-time tooling | `seam build -trace-run`, `seam build -profile-run`, `seam expand`, `seam explain-call` |
 | `#run` determinism | Declared inputs are recorded; `#foreign` calls are untracked and prevent caching |
@@ -57,8 +57,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 
 ```
  .sm / .smi ──► lexer ──► parser ──► checker ──► lowering ──► Seam IR ──┬──► IR interpreter (#run, tests)
-                                        ▲                               ├──► LLVM backend (C API) ──► .obj ──► clang (link) ──► exe
-                                        └──── #run results, #insert ◄───┘    (x86-64 backend: Seam compiler only)
+                                        ▲                               ├──► codegen ──► Lowered IR ──► LLVM backend (C API) ──► .obj ──► clang (link) ──► exe
+                                        └──── #run results, #insert ◄───┘                 (x86-64 backend: Seam compiler only)
 ```
 
 **Packages** (`compiler/`, Odin, Apache 2.0)
@@ -75,7 +75,9 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `ir` | Seam IR definition and text printer | Done for the core subset |
 | `lower` | Checked tree to Seam IR | Core subset |
 | `interp` | IR interpreter | Done for the core subset |
-| `llvm` | LLVM backend: builds the module through the C API, writes the object, links with `clang` | Done for the core subset |
+| `lir` | Lowered IR definition, verifier and text printer | Open |
+| `codegen` | Seam IR to Lowered IR for one target: ABI parts, slots, expansions | Open |
+| `llvm` | LLVM backend: builds the module through the C API, writes the object, links with `clang` | Done for the core subset; reads Seam IR until `codegen` is done |
 | `llvmc` | Binding of the LLVM C API functions that `llvm` uses | Done |
 | `suite` | Test runner for `tests/run` and `tests/error` | Done |
 | `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run`, `build`, `test-suite` |
@@ -193,6 +195,19 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] Out-of-order checker (wait and resume): allow a procedure or declaration to pause on an unresolved name and resume later (Jai-style), supporting `#insert`, generated interfaces, the build message loop, and later multi-threaded compilation
 - [x] Golden tests for error messages: compare full diagnostic output against golden files in `tests/error` so error messages stay stable as the checker changes
 - [ ] Differential fuzzing: generate random valid Seam programs and compare output between the interpreter and the LLVM build (any difference is a bug because traps are defined)
+
+### Lowered IR
+
+The code generation decisions move from `llvm/emit.odin` into the Lowered IR (design document, "IR layers" and "Lowered IR"). The `define` and `declare` lines of the LLVM ABI tests must not change.
+
+- [ ] `lir`: types, values, instructions, procedures, globals; verifier and text printer; tests
+- [ ] The Seam ABI and C ABI classification moves from `llvm/seam_abi.odin` and `llvm/c_abi.odin` to `codegen`, with no change in behavior
+- [ ] `codegen`: slots, aggregate registers as slots, field and element addresses as byte offsets, `copy` and `fill`
+- [ ] `codegen`: Seam and C conventions, hidden result pointers, context, `#cold` wrappers, tail calls, entry point, linkage
+- [ ] `codegen`: checks, division and shift traps, string compare, `print` and atomics expanded
+- [ ] `codegen`: globals and constants as bytes with relocations, default context, scopes and variables for debug info
+- [ ] The LLVM backend reads only the Lowered IR; the old paths are removed
+- [ ] `seam lir <file>`; the unit tests of `lir` and `codegen` run in Thor and CI
 
 ### CI and ports
 
@@ -467,7 +482,7 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 
 Goal: the compiler builds itself with the x86-64 backend. All tests pass on both backends.
 
-- [ ] Decide on a Lowered IR (design document, "IR layers"); if added, the Seam ABI split moves into it and both backends read it
+- [ ] The x86-64 backend reads the Lowered IR (design document, "IR layers"), ported to Seam in stage C
 - [ ] `x64` impl of `Backend.smi`
 - [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Seam IR
 - [ ] Encoder; bytes checked against `llvm-mc --show-encoding`

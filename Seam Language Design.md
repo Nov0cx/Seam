@@ -50,7 +50,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 | --- | --- | --- | --- |
 | A. Base | Odin | Lexer, parser, diagnostics, Seam IR, IR interpreter, LLVM backend (LLVM C API, with debug metadata), test runner | A small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info. |
 | B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
-| C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
+| C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
 | D. Swap | Seam | The Seam compiler becomes the only compiler in development. The Odin compiler is frozen and gets only fixes that the bootstrap needs. | New compiler work goes into the Seam compiler only |
 | E. x86-64 backend | Seam | Encoder, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the x86-64 backend. All tests pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
 | F. Phases 5 to 7 | Seam | Language phases 5 to 7 | Each phase as in the table above, tested on both backends |
@@ -64,7 +64,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 
 ## Compiler architecture
 
-The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The bootstrap compiler has only the interpreter and the LLVM backend. The x86-64 backend is written after the swap, in the self-hosted compiler.
+The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The backends read it through the Lowered IR (see "IR layers"). The bootstrap compiler has only the interpreter and the LLVM backend. The x86-64 backend is written after the swap, in the self-hosted compiler.
 
 &#91;embedded content: compiler pipeline · one IR, three consumers\]
 
@@ -73,7 +73,8 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | Part | Role | Notes |
 | --- | --- | --- |
 | Frontend | Parse, resolve, typecheck, bind interfaces | Also drives the build metaprogram and its message loop |
-| Seam IR | The one format every consumer reads | No LLVM or x64 types in it; designed to be easy to interpret |
+| Seam IR | The one format that the interpreter reads and that the Lowered IR is made from | No LLVM or x64 types in it; designed to be easy to interpret |
+| Lowered IR | The format that both backends read | Machine types, ABI parts, expanded checks; target-specific |
 | IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs via `libffi` |
 | x86-64 backend | Fast debug builds | Self-hosted compiler only. Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
 | LLVM backend | Optimized release builds | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, linked as a shared library (`LLVM-C.dll` on Windows, `libLLVM-23.so` on Linux); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
@@ -100,7 +101,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 - `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 
-The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it. A register of an aggregate type (struct, array, union, string, slice, tuple) is an `alloca` too: the backend copies aggregates with `memcpy` and `memset` and reads their fields with scalar loads, never with an aggregate `load` or `store`, so `-O0` code generation stays in FastISel.
+The interpreter executes this form directly. The backends read the Lowered IR that is made from it.
 
 ### IR layers
 
@@ -115,7 +116,22 @@ AST -> typed AST -> Seam IR -> Lowered IR -> backend
 
 - The frontend makes no code generation decisions.
 - Seam IR keeps stack slots with explicit `load` and `store`. LLVM `mem2reg` makes SSA.
-- A new representation is added only when there is a concrete need. Until then the backend reads Seam IR. The first candidate is stage E: the LLVM and x86-64 backends then both need the Seam ABI split that the LLVM backend has.
+- The Lowered IR is in both compilers. The backends read only the Lowered IR, so the LLVM and x86-64 backends use the same ABI split and the same expansions.
+- The rules for by-reference parameters, by-reference results and the context pointer stay in Seam IR (see "Seam IR"). They are language semantics: the interpreter uses them, and aliasing and in-place construction depend on them.
+- The Lowered IR is target-specific. One pass makes it from Seam IR for one `Target` and one build mode (debug or release).
+
+### Lowered IR
+
+- Types are machine types: `iN` (N is a multiple of 8 from 8 to 64, for parts such as `i24`), `f32`, `f64` and `ptr`. There are no aggregate types.
+- A procedure holds stack slots, basic blocks and scalar registers. A slot has a size and an alignment, and for debug info a link to its Seam type. A register of an aggregate type in Seam IR is a slot in Lowered IR. The size and alignment of a slot are final. The backend assigns the offsets.
+- `load` and `store` move one machine type. `ptr_add` adds a constant offset and an index times a scale to an address. Struct fields, array elements and bitfield storage units are byte offsets. `copy` and `fill` copy and set memory (`memcpy` and `memset`).
+- A procedure has a convention (`seam`, `seam_cold` or `c`) and a linkage (internal, export, foreign or DLL export). Its parameters and results are lists of parts (see "Seam ABI" and "C interop"). Each part has a machine type and attributes: `sret`, `byval(size, align)`, `signext`, `zeroext`, `noalias`, `readonly` and `context`.
+- A call passes parts and receives parts. A variadic C argument has a mark.
+- Checks, the traps of division and shifts, string compares and `print` are expanded into compares, branches, `trap` and runtime calls. Checks that the build mode omits are not in the Lowered IR.
+- Globals, strings and constant aggregates are bytes with relocations.
+- Each instruction keeps its source location and scope. Variables keep their Seam types for debug info.
+
+The LLVM backend translates each instruction directly. It writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it. It copies memory with `memcpy` and `memset` and reads fields with scalar loads, never with an aggregate `load` or `store`, so `-O0` code generation stays in FastISel.
 
 ### Targets and platforms
 
@@ -133,7 +149,7 @@ Target :: struct {
 ```
 
 ```
-source -> Seam IR -> target-independent lowering -> target-specific lowering
+source -> Seam IR -> target-independent lowering -> target-specific lowering (Lowered IR)
        -> LLVM IR -> LLVM code generation -> objects -> platform linker -> packaging
 ```
 
@@ -1433,7 +1449,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
 | Threads in `#run` | An error |
 | Immutable strings | `s[i]`, `s.Data` and `s.Count` are read-only values; string literals live in read-only memory and writes trap in the interpreter; ordinary code builds strings with `StringBuilder`; `cast(string)` converts `[] u8` or `[..] u8` to `string`, and `cast([] u8)` views a `string` as bytes |
-| IR layers | Seam IR holds language semantics and is what the interpreter reads; a Lowered IR for code generation decisions is added only when there is a concrete need, first candidate stage E |
+| IR layers | Seam IR holds language semantics and is what the interpreter reads; the Lowered IR holds the code generation decisions (machine types, ABI parts, stack slots, expansions) and is what both backends read; it is in the Odin compiler and the Seam compiler (decided 2026-12-05) |
 | Targets and platforms | One `Target` value; one folder per platform for triple, data layout, ABI, runtime, libraries, linker, entry point and packaging; LLVM knows nothing of the SDK; closed platform folders live outside the repository |
 | Compile-time tooling | `seam build -trace-run`, `seam build -profile-run`, `seam expand`; errors in generated code show the chain of invocations |
 | Call explanation | `seam explain-call <file> <name>` shows candidates, inferred parameters, `#modify` results, rejections and the selection |
