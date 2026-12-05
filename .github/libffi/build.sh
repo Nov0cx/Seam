@@ -44,7 +44,7 @@ else
     cc=cc
     case "$target" in
         # The clang of Xcode rejects the call frame directives in src/aarch64/sysv.S of 3.4.6.
-        darwin-arm64) cc="clang -arch arm64";  flags=(--host=aarch64-apple-darwin libffi_cv_as_cfi_pseudo_op=no) ;;
+        darwin-arm64) cc="clang -arch arm64";  flags=(--host=aarch64-apple-darwin gcc_cv_as_cfi_pseudo_op=no) ;;
         darwin-amd64) cc="clang -arch x86_64"; flags=(--host=x86_64-apple-darwin) ;;
         linux-arm64) ;;
         *) echo "unknown target $target"; exit 1 ;;
