@@ -10,6 +10,8 @@ return {
         { name = "build example", command = "build/seam.exe build examples/hello.sm -o build/hello.exe" },
         { name = "ir example", command = "build/seam.exe ir examples/hello.sm" },
         { name = "check sketches", command = "build/seam.exe check seam-sketch" },
-        { name = "fmt", command = "thor fmt -w compiler" },
+        { name = "bench gen", command = "odin build tools/gen_bench -out:build/bench/gen_bench.exe -o:speed && build/bench/gen_bench.exe 93000 build/bench/bench.sm" },
+        { name = "bench", command = "odin build compiler -collection:seam=. -out:build/bench/seam.exe -o:speed && build/bench/seam.exe build build/bench/bench.sm -o build/bench/bench.exe -timings && build/bench/seam.exe build build/bench/bench.sm -o build/bench/bench.exe -release -timings" },
+        { name = "fmt", command = "thor fmt -w compiler tools" },
     },
 }
