@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs the pinned LLVM of the host and adds its bin directory to PATH. Linux takes the major
-# version from apt.llvm.org: the Linux release archives have no shared libLLVM. The other hosts
-# take the release.
+# Installs the pinned LLVM of the host and adds its bin directory to PATH. The Linux and macOS
+# release archives have no shared libLLVM: Linux takes the major version from apt.llvm.org, macOS
+# from Homebrew. Windows takes the release.
 set -euo pipefail
 
 version=23.1.4
@@ -26,10 +26,21 @@ if [ "$RUNNER_OS" = Linux ]; then
     exit 0
 fi
 
+if [ "$RUNNER_OS" = macOS ]; then
+    brew install "llvm@$major"
+    llvm="$(brew --prefix "llvm@$major")"
+    "$llvm/bin/clang" --version
+    "$llvm/bin/clang" --version | grep -q "clang version $major\."
+    echo "$llvm/bin" >> "$GITHUB_PATH"
+    # The compiler links libLLVM.dylib.
+    echo "LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
+    echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+    exit 0
+fi
+
 case "$RUNNER_OS-$RUNNER_ARCH" in
     Windows-X64)   asset="clang+llvm-$version-x86_64-pc-windows-msvc" ;;
     Windows-ARM64) asset="clang+llvm-$version-aarch64-pc-windows-msvc" ;;
-    macOS-ARM64)   asset="LLVM-$version-macOS-ARM64" ;;
     *) echo "no LLVM release for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
 esac
 # The architecture of the tools can differ from the architecture of the runner.
@@ -37,10 +48,7 @@ if [ -n "${LLVM_ASSET:-}" ]; then
     asset="${LLVM_ASSET//VERSION/$version}"
 fi
 
-temp="$RUNNER_TEMP"
-if [ "$RUNNER_OS" = Windows ]; then
-    temp="$(cygpath -u "$RUNNER_TEMP")"
-fi
+temp="$(cygpath -u "$RUNNER_TEMP")"
 mkdir -p "$temp/llvm"
 cd "$temp"
 gh release download "llvmorg-$version" -R llvm/llvm-project -p "$asset.tar.zst"
@@ -52,19 +60,8 @@ zstd -dc --long=31 "$asset.tar.zst" | tar -xf - -C llvm --strip-components=1 \
     --exclude='*/lib/flang*.lib' --exclude='*/lib/lldb*.lib'
 rm "$asset.tar.zst"
 
+# The compiler links LLVM-C.lib (vendor/llvm) and loads LLVM-C.dll from bin.
 bin="$temp/llvm/bin"
 "$bin/clang" --version
 "$bin/clang" --version | grep -q "clang version $major\."
-if [ "$RUNNER_OS" = Windows ]; then
-    cygpath -w "$bin" >> "$GITHUB_PATH"
-else
-    echo "$bin" >> "$GITHUB_PATH"
-fi
-
-# The compiler links the shared library of the LLVM C API. On Windows LLVM-C.dll is in bin. On macOS
-# libLLVM.dylib is a fallback path: DYLD_LIBRARY_PATH would replace the system libc++ for odin.
-if [ "$RUNNER_OS" = macOS ]; then
-    echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
-    echo "LIBRARY_PATH=$temp/llvm/lib" >> "$GITHUB_ENV"
-    echo "DYLD_FALLBACK_LIBRARY_PATH=$temp/llvm/lib" >> "$GITHUB_ENV"
-fi
+cygpath -w "$bin" >> "$GITHUB_PATH"

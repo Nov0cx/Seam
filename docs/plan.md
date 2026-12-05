@@ -209,7 +209,7 @@ Their CI jobs may fail. When all items of a target are done, set `required: true
 ARM64 (Linux and macOS)
 
 - [ ] LLVM target of the host: `llvm/target.odin` and `llvmc` initialize only the X86 target and create the machine for the CPU `x86-64`
-- [ ] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI. Linux ARM64 links the packages of apt.llvm.org. On macOS the link fails: `library 'LLVM' not found`
+- [ ] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI. Linux ARM64 links the packages of apt.llvm.org, macOS ARM64 the formula of Homebrew
 - [ ] Design document, "Seam ABI": register rules for AArch64, with the context register; then `llvm/seam_abi.odin`
 - [ ] Calling conventions that the AArch64 backend of LLVM rejects (`unsupported calling convention`: `cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`); check `#cold` and `#tail`
 - [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
@@ -225,7 +225,7 @@ macOS
 - [ ] `Memory/posix.sm`: `mmap` flags, page size of 16 KiB on ARM64, zero pages after a decommit (`virtual_arena.sm`)
 - [ ] `os_constant.sm` has no expected name for `.MacOS`
 - [ ] Debug info: break and step in lldb
-- [ ] macOS x64: LLVM 23.1.4 has no release for it. The cross-built compiler cannot link an ARM64 `libLLVM.dylib`, and `clang` produces ARM64 code. Get an x86-64 LLVM, or remove the target
+- [ ] macOS x64: LLVM 23.1.4 has no release for it, and Homebrew has no x86-64 macOS bottle of LLVM 23. The cross-built compiler cannot link an ARM64 `libLLVM.dylib`, and `clang` produces ARM64 code. Get an x86-64 LLVM, or remove the target
 - [ ] `libffi` for macOS ARM64 is built without call frame information (`.github/libffi/build.sh`); a newer libffi release can remove this
 
 Windows ARM64
