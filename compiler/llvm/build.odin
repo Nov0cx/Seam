@@ -137,12 +137,13 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     if opts.timings != nil {
         t0 = time.tick_now()
     }
-    ir_text, emit_ok := emit_module(m, diags, Emit_Options{
+    ir_text, emit_ok := emit_module_text(m, diags, Emit_Options{
         emit_entry_point = opts.mode == .Executable,
         shared_library   = opts.mode == .Shared_Library,
         emit_debug       = !opts.release,
         release          = opts.release,
         sanitize_thread  = opts.sanitize == .Thread,
+        discard_names    = !opts.keep_ll,
     }, context.temp_allocator)
     if opts.timings != nil {
         opts.timings.emit += time.tick_since(t0)

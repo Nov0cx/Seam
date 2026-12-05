@@ -249,6 +249,7 @@ foreign lib {
     StructCreateNamed    :: proc(C: ContextRef, Name: cstring) -> TypeRef ---
     StructSetBody        :: proc(StructTy: TypeRef, ElementTypes: [^]TypeRef, ElementCount: u32, Packed: Bool) ---
     FunctionType         :: proc(ReturnType: TypeRef, ParamTypes: [^]TypeRef, ParamCount: u32, IsVarArg: Bool) -> TypeRef ---
+    TypeOf               :: proc(Val: ValueRef) -> TypeRef ---
 
     // Constants.
     ConstInt              :: proc(IntTy: TypeRef, N: u64, SignExtend: Bool) -> ValueRef ---
@@ -259,6 +260,7 @@ foreign lib {
     ConstStructInContext  :: proc(C: ContextRef, ConstantVals: [^]ValueRef, Count: u32, Packed: Bool) -> ValueRef ---
     ConstNamedStruct      :: proc(StructTy: TypeRef, ConstantVals: [^]ValueRef, Count: u32) -> ValueRef ---
     ConstArray2           :: proc(ElementTy: TypeRef, ConstantVals: [^]ValueRef, Length: u64) -> ValueRef ---
+    ConstGEP2             :: proc(Ty: TypeRef, ConstantVal: ValueRef, ConstantIndices: [^]ValueRef, NumIndices: u32) -> ValueRef ---
     ConstInBoundsGEP2     :: proc(Ty: TypeRef, ConstantVal: ValueRef, ConstantIndices: [^]ValueRef, NumIndices: u32) -> ValueRef ---
     ConstIntToPtr         :: proc(ConstantVal: ValueRef, ToType: TypeRef) -> ValueRef ---
 
@@ -275,6 +277,7 @@ foreign lib {
     SetFunctionCallConv       :: proc(Fn: ValueRef, CC: CallConv) ---
     GetParam                  :: proc(Fn: ValueRef, Index: u32) -> ValueRef ---
     AppendBasicBlockInContext :: proc(C: ContextRef, Fn: ValueRef, Name: cstring) -> BasicBlockRef ---
+    MoveBasicBlockAfter       :: proc(BB: BasicBlockRef, MovePos: BasicBlockRef) ---
     SetSubprogram             :: proc(Func: ValueRef, SP: MetadataRef) ---
     SetValueName2             :: proc(Val: ValueRef, Name: [^]u8, NameLen: uint) ---
 
@@ -340,6 +343,7 @@ foreign lib {
     GetTargetFromTriple     :: proc(Triple: cstring, T: ^TargetRef, ErrorMessage: ^cstring) -> Bool ---
     CreateTargetMachine     :: proc(T: TargetRef, Triple: cstring, CPU: cstring, Features: cstring, Level: CodeGenOptLevel, Reloc: RelocMode, CodeModel: CodeModel) -> TargetMachineRef ---
     DisposeTargetMachine    :: proc(T: TargetMachineRef) ---
+    GetTargetMachineTriple  :: proc(T: TargetMachineRef) -> cstring ---
     CreateTargetDataLayout  :: proc(T: TargetMachineRef) -> TargetDataRef ---
     DisposeTargetData       :: proc(TD: TargetDataRef) ---
     TargetMachineEmitToFile :: proc(T: TargetMachineRef, M: ModuleRef, Filename: cstring, codegen: CodeGenFileType, ErrorMessage: ^cstring) -> Bool ---

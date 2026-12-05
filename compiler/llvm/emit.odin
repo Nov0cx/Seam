@@ -1,4 +1,4 @@
-// LLVM IR text emitter for Seam IR (pinned to LLVM 23).
+// LLVM IR emitter for Seam IR: builds an LLVM module through the LLVM C API (pinned to LLVM 23).
 package llvm
 
 import "base:runtime"
@@ -8,6 +8,7 @@ import "core:strings"
 
 import "seam:compiler/diag"
 import "seam:compiler/ir"
+import "seam:compiler/llvmc"
 import "seam:compiler/source"
 import "seam:compiler/types"
 
@@ -25,8 +26,10 @@ Emit_Options :: struct {
     emit_debug:       bool, // emit DICompileUnit, DIFile, DISubprogram, DILocation
     release:          bool, // sets isOptimized in DICompileUnit
     debug_format:     Debug_Format,
-    c_target:         C_Target, // calling convention of #c_call procedures
-    sanitize_thread:  bool,     // procedures get the sanitize_thread attribute
+    c_target:         C_Target,               // calling convention of #c_call procedures
+    sanitize_thread:  bool,                   // procedures get the sanitize_thread attribute
+    discard_names:    bool,                   // no names of values and blocks (%rN, %sN, %tN, bN): faster, but harder to read
+    machine:          llvmc.TargetMachineRef, // gives the triple and data layout; nil uses a host machine
 }
 
 DEFAULT_EMIT_OPTIONS :: Emit_Options{
@@ -34,77 +37,187 @@ DEFAULT_EMIT_OPTIONS :: Emit_Options{
     emit_debug       = true,
 }
 
+// An LLVM module and its context. dispose_module frees both.
+Emitted_Module :: struct {
+    ctx: llvmc.ContextRef,
+    mod: llvmc.ModuleRef,
+}
+
+dispose_module :: proc(em: Emitted_Module) {
+    if em.mod != nil {
+        llvmc.DisposeModule(em.mod)
+    }
+    if em.ctx != nil {
+        llvmc.ContextDispose(em.ctx)
+    }
+}
+
 @(private = "file")
 Struct_Entry :: struct {
     type:          ^types.Type,
     name:          string,
     field_indices: []int, // Seam field index -> LLVM packed struct element index
+    llvm:          llvmc.TypeRef,
 }
 
 @(private = "file")
 Enum_Entry :: struct {
-    type: ^types.Type,
-    id:   int,
+    type:  ^types.Type,
+    id:    int,
+    table: llvmc.ValueRef,
 }
 
 @(private = "file")
 Loc_Key :: struct {
-    sp_id: int,
-    line:  int,
-    col:   int,
+    sp:   int,
+    line: int,
+    col:  int,
+}
+
+// A function type with the attributes of its parameters and result.
+@(private = "file")
+Sig :: struct {
+    type:     llvmc.TypeRef,
+    ret_void: bool,
+    n_params: int,
+    attrs:    []Sig_Attr,
 }
 
 @(private = "file")
-Loc_Entry :: struct {
-    id:    int,
-    sp_id: int,
-    line:  int,
-    col:   int,
+Sig_Attr :: struct {
+    index: u32,
+    attr:  llvmc.AttributeRef,
+}
+
+@(private = "file")
+Runtime_Fn :: enum u8 {
+    Print_Str,
+    Print_Bool,
+    Print_S64,
+    Print_U64,
+    Print_F32,
+    Print_F64,
+    Print_Ptr,
+    Print_Enum_S64,
+    Print_Enum_U64,
+    Print_Enum_Flags_U64,
+    Trap_Div_Zero,
+    Trap_Bounds,
+    Trap_Shift_S64,
+    Trap_Shift_U64,
+    Trap_Slice_Bounds,
+    Trap_Assert,
+    Str_Eq,
+    Str_Cmp,
+    Pause,
+}
+
+@(private = "file")
+Fn :: struct {
+    value: llvmc.ValueRef,
+    type:  llvmc.TypeRef,
+}
+
+@(private = "file")
+Attr_Kind :: enum u8 {
+    Swiftself,
+    Noalias,
+    Readonly,
+    Sret,
+    Byval,
+    Align,
+    Signext,
+    Zeroext,
+    Uwtable,
+    Cold,
+    Noreturn,
+    Sanitize_Thread,
+}
+
+@(private = "file")
+ATTR_NAMES := [Attr_Kind]string{
+    .Swiftself       = "swiftself",
+    .Noalias         = "noalias",
+    .Readonly        = "readonly",
+    .Sret            = "sret",
+    .Byval           = "byval",
+    .Align           = "align",
+    .Signext         = "signext",
+    .Zeroext         = "zeroext",
+    .Uwtable         = "uwtable",
+    .Cold            = "cold",
+    .Noreturn        = "noreturn",
+    .Sanitize_Thread = "sanitize_thread",
 }
 
 @(private = "file")
 Emitter :: struct {
-    m:                ^ir.Module,
-    opts:             Emit_Options,
-    b:                strings.Builder,
-    structs:          [dynamic]Struct_Entry,
-    struct_map:       map[^types.Type]int,
-    struct_names:     map[string]int,
-    print_enums:      [dynamic]Enum_Entry,
-    print_enum_id:    map[^types.Type]int,
-    source_files:     [dynamic]^source.Source_File,
-    file_index:       map[^source.Source_File]int,
-    // Debug and profile metadata state.
-    debug_enabled:    bool,
-    next_md:          int,
-    cu_id:            int,
-    file_id:          int,
-    sub_type_id:      int,
-    empty_md_id:      int,
-    prof_likely_id:   int,
-    prof_unlikely_id: int,
-    file_md_ids:      []int,
-    proc_sp_ids:      []int,
-    loc_map:          map[Loc_Key]int,
-    locs:             [dynamic]Loc_Entry,
-    // Per-procedure state.
-    p:                ^ir.Proc,
-    next_temp:        int,
-    cur_dbg_id:       int, // 0 when no !dbg attachment
-    // C calling convention.
-    abi_cache:        map[^types.Type]^C_Abi,
-    seam_abi_cache:   map[^types.Type]^Seam_Abi,
-    mem_regs:         []bool, // the registers of the current procedure that are addresses of aggregate values
+    m:              ^ir.Module,
+    opts:           Emit_Options,
+    names:          bool,
+    ctx:            llvmc.ContextRef,
+    mod:            llvmc.ModuleRef,
+    b:              llvmc.BuilderRef, // instructions of the body
+    ab:             llvmc.BuilderRef, // entry block: allocas and parameter copies, before its branch
+    // Types.
+    t_void:         llvmc.TypeRef,
+    t_i1:           llvmc.TypeRef,
+    t_i8:           llvmc.TypeRef,
+    t_i16:          llvmc.TypeRef,
+    t_i32:          llvmc.TypeRef,
+    t_i64:          llvmc.TypeRef,
+    t_f32:          llvmc.TypeRef,
+    t_f64:          llvmc.TypeRef,
+    t_ptr:          llvmc.TypeRef,
+    t_str:          llvmc.TypeRef, // { ptr, i64 }
+    t_dyn:          llvmc.TypeRef, // { ptr, i64, i64, { ptr, ptr } }
+    t_enum_entry:   llvmc.TypeRef, // { i64, ptr, i64 }
+    structs:        [dynamic]Struct_Entry,
+    struct_map:     map[^types.Type]int,
+    struct_names:   map[string]int,
+    print_enums:    [dynamic]Enum_Entry,
+    print_enum_id:  map[^types.Type]int,
+    source_files:   [dynamic]^source.Source_File,
+    file_index:     map[^source.Source_File]int,
+    file_strings:   []llvmc.ValueRef,
+    strings:        []llvmc.ValueRef, // nil for an empty string
+    globals:        []llvmc.ValueRef,
+    procs:          []llvmc.ValueRef,
+    rt:             [Runtime_Fn]Fn,
+    attr_kinds:     [Attr_Kind]u32,
+    c_sigs:         map[^types.Type]^Sig,
+    seam_sigs:      map[^types.Type]^Sig,
+    abi_cache:      map[^types.Type]^C_Abi,
+    seam_abi_cache: map[^types.Type]^Seam_Abi,
     // The coldcc procedures used as values: each gets a wrapper with the default convention.
-    cold_values:      [dynamic]ir.Proc_Ref,
-    cold_value_set:   map[ir.Proc_Ref]bool,
-    abi_allocas:      strings.Builder, // entry block allocas for C argument copies: %abi.N
-    next_abi:         int,
+    cold_values:    [dynamic]ir.Proc_Ref,
+    cold_wrappers:  map[ir.Proc_Ref]llvmc.ValueRef,
+    // Profile and debug metadata.
+    prof_kind:      u32,
+    prof_likely:    llvmc.ValueRef,
+    prof_unlikely:  llvmc.ValueRef,
+    debug_enabled:  bool,
+    dib:            llvmc.DIBuilderRef,
+    file_mds:       []llvmc.MetadataRef,
+    proc_sps:       []llvmc.MetadataRef,
+    locs:           map[Loc_Key]llvmc.MetadataRef,
+    // Per-procedure state.
+    p:              ^ir.Proc,
+    proc_idx:       int,
+    fn:             llvmc.ValueRef,
+    regs:           []llvmc.ValueRef,
+    slots:          []llvmc.ValueRef,
+    blocks:         []llvmc.BasicBlockRef,
+    sret:           llvmc.ValueRef, // the sret parameter of a #c_call procedure
+    next_temp:      int,
+    mem_regs:       []bool, // the registers of the current procedure that are addresses of aggregate values
 }
 
-// Emits LLVM IR text for m. Returns ok == false if entry point checks fail.
-emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMIT_OPTIONS, allocator := context.allocator) -> (ir_text: string, ok: bool) {
-    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
+// Builds the LLVM module for m. Returns ok == false if entry point checks fail.
+// The caller disposes the result with dispose_module.
+emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMIT_OPTIONS) -> (em: Emitted_Module, ok: bool) {
+    // Diagnostics can be in the temp allocator.
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = context.allocator == context.temp_allocator)
 
     main_ref := ir.Proc_Ref(0)
     if opts.emit_entry_point {
@@ -115,11 +228,11 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
             }
             if len(p.type.params) != 0 || len(p.type.results) != 0 {
                 diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' must have no parameters and no return values")
-                return "", false
+                return {}, false
             }
             if p.type.c_call {
                 diag.error(diags, p.file != nil ? p.file : m.file, p.span, "'main' cannot be #c_call")
-                return "", false
+                return {}, false
             }
             main_ref = ir.Proc_Ref(i)
             found = true
@@ -127,69 +240,134 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         }
         if !found {
             diag.error(diags, m.file, {0, 0}, "no 'main' procedure found")
-            return "", false
+            return {}, false
         }
     }
 
     e := Emitter{
-        m                = m,
-        opts             = opts,
-        b                = strings.builder_make(allocator),
-        structs          = make([dynamic]Struct_Entry, context.temp_allocator),
-        struct_map       = make(map[^types.Type]int, context.temp_allocator),
-        struct_names     = make(map[string]int, context.temp_allocator),
-        print_enums      = make([dynamic]Enum_Entry, context.temp_allocator),
-        print_enum_id    = make(map[^types.Type]int, context.temp_allocator),
-        source_files     = make([dynamic]^source.Source_File, context.temp_allocator),
-        file_index       = make(map[^source.Source_File]int, context.temp_allocator),
-        debug_enabled    = opts.emit_debug && m.file != nil,
-        prof_likely_id   = -1,
-        prof_unlikely_id = -1,
-        loc_map          = make(map[Loc_Key]int, context.temp_allocator),
-        locs             = make([dynamic]Loc_Entry, context.temp_allocator),
-        abi_cache        = make(map[^types.Type]^C_Abi, context.temp_allocator),
-        seam_abi_cache   = make(map[^types.Type]^Seam_Abi, context.temp_allocator),
-        cold_values      = make([dynamic]ir.Proc_Ref, context.temp_allocator),
-        cold_value_set   = make(map[ir.Proc_Ref]bool, context.temp_allocator),
+        m              = m,
+        opts           = opts,
+        names          = !opts.discard_names,
+        structs        = make([dynamic]Struct_Entry, context.temp_allocator),
+        struct_map     = make(map[^types.Type]int, context.temp_allocator),
+        struct_names   = make(map[string]int, context.temp_allocator),
+        print_enums    = make([dynamic]Enum_Entry, context.temp_allocator),
+        print_enum_id  = make(map[^types.Type]int, context.temp_allocator),
+        source_files   = make([dynamic]^source.Source_File, context.temp_allocator),
+        file_index     = make(map[^source.Source_File]int, context.temp_allocator),
+        c_sigs         = make(map[^types.Type]^Sig, context.temp_allocator),
+        seam_sigs      = make(map[^types.Type]^Sig, context.temp_allocator),
+        abi_cache      = make(map[^types.Type]^C_Abi, context.temp_allocator),
+        seam_abi_cache = make(map[^types.Type]^Seam_Abi, context.temp_allocator),
+        cold_values    = make([dynamic]ir.Proc_Ref, context.temp_allocator),
+        cold_wrappers  = make(map[ir.Proc_Ref]llvmc.ValueRef, context.temp_allocator),
+        locs           = make(map[Loc_Key]llvmc.MetadataRef, context.temp_allocator),
+        debug_enabled  = opts.emit_debug && m.file != nil,
     }
 
+    e.ctx = llvmc.ContextCreate()
+    if !e.names {
+        llvmc.ContextSetDiscardValueNames(e.ctx, true)
+    }
+    module_name := m.file != nil ? m.file.path : "seam"
+    e.mod = llvmc.ModuleCreateWithNameInContext(strings.clone_to_cstring(module_name, context.temp_allocator), e.ctx)
+    if m.file != nil {
+        llvmc.SetSourceFileName(e.mod, raw_data(m.file.path), len(m.file.path))
+    }
+    set_target(&e)
+    e.b = llvmc.CreateBuilderInContext(e.ctx)
+    e.ab = llvmc.CreateBuilderInContext(e.ctx)
+    defer llvmc.DisposeBuilder(e.b)
+    defer llvmc.DisposeBuilder(e.ab)
+
+    init_types(&e)
     collect_source_files(&e)
     collect_module_info(&e)
-    if e.debug_enabled {
-        init_debug_ids(&e)
-    }
-
-    // Header.
-    if m.file != nil {
-        strings.write_string(&e.b, "source_filename = \"")
-        write_escaped(&e.b, m.file.path)
-        strings.write_string(&e.b, "\"\n\n")
-    }
-
     emit_struct_types(&e)
     emit_runtime_decls(&e)
     emit_strings(&e)
     emit_enum_tables(&e)
-    emit_globals(&e)
-
-    emit_foreign_decls(&e)
+    declare_globals(&e)
+    declare_procs(&e)
+    if e.debug_enabled {
+        init_debug(&e)
+    }
+    init_globals(&e)
     for p, i in m.procs {
         if !ir.is_foreign(p) {
             emit_proc(&e, p, i)
         }
     }
+    llvmc.SetCurrentDebugLocation2(e.b, nil)
     emit_cold_wrappers(&e)
-
     if opts.emit_entry_point {
         emit_entry_point(&e, main_ref)
     }
-
     if e.debug_enabled {
-        emit_debug_metadata(&e)
+        llvmc.DIBuilderFinalize(e.dib)
+        llvmc.DisposeDIBuilder(e.dib)
     }
-    emit_prof_metadata(&e)
 
-    return strings.to_string(e.b), true
+    when ODIN_DEBUG {
+        msg: cstring
+        if llvmc.VerifyModule(e.mod, .Return_Status, &msg) {
+            fmt.panicf("LLVM module does not verify:\n%s\n%s", msg, llvmc.PrintModuleToString(e.mod))
+        }
+        llvmc.DisposeMessage(msg)
+    }
+    return {e.ctx, e.mod}, true
+}
+
+// Builds the LLVM module for m and returns it as LLVM IR text.
+emit_module_text :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMIT_OPTIONS, allocator := context.allocator) -> (ir_text: string, ok: bool) {
+    em := emit_module(m, diags, opts) or_return
+    defer dispose_module(em)
+    text := llvmc.PrintModuleToString(em.mod)
+    defer llvmc.DisposeMessage(text)
+    return strings.clone_from_cstring(text, allocator), true
+}
+
+// The triple and data layout of the target machine, so the builder knows the ABI alignments.
+@(private = "file")
+set_target :: proc(e: ^Emitter) {
+    tm := e.opts.machine
+    if tm == nil {
+        made, err := create_target_machine(e.opts.release, false, context.temp_allocator)
+        if err != "" {
+            panic(err)
+        }
+        tm = made
+    }
+    defer if tm != e.opts.machine {
+        llvmc.DisposeTargetMachine(tm)
+    }
+    triple := llvmc.GetTargetMachineTriple(tm)
+    llvmc.SetTarget(e.mod, triple)
+    llvmc.DisposeMessage(triple)
+    dl := llvmc.CreateTargetDataLayout(tm)
+    llvmc.SetModuleDataLayout(e.mod, dl)
+    llvmc.DisposeTargetData(dl)
+}
+
+@(private = "file")
+init_types :: proc(e: ^Emitter) {
+    c := e.ctx
+    e.t_void = llvmc.VoidTypeInContext(c)
+    e.t_i1 = llvmc.IntTypeInContext(c, 1)
+    e.t_i8 = llvmc.IntTypeInContext(c, 8)
+    e.t_i16 = llvmc.IntTypeInContext(c, 16)
+    e.t_i32 = llvmc.IntTypeInContext(c, 32)
+    e.t_i64 = llvmc.IntTypeInContext(c, 64)
+    e.t_f32 = llvmc.FloatTypeInContext(c)
+    e.t_f64 = llvmc.DoubleTypeInContext(c)
+    e.t_ptr = llvmc.PointerTypeInContext(c, 0)
+    e.t_str = struct_type(e, {e.t_ptr, e.t_i64})
+    e.t_dyn = struct_type(e, {e.t_ptr, e.t_i64, e.t_i64, struct_type(e, {e.t_ptr, e.t_ptr})})
+    e.t_enum_entry = struct_type(e, {e.t_i64, e.t_ptr, e.t_i64})
+    for name, k in ATTR_NAMES {
+        e.attr_kinds[k] = llvmc.GetEnumAttributeKindForName(raw_data(name), len(name))
+    }
+    e.prof_kind = llvmc.GetMDKindIDInContext(c, raw_data(string("prof")), 4)
 }
 
 @(private = "file")
@@ -254,10 +432,10 @@ collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
         name: string
         if n, used := e.struct_names[key]; used {
             e.struct_names[key] = n + 1
-            name = fmt.tprintf("%%%s.%d", key, n + 1)
+            name = fmt.tprintf("%s.%d", key, n + 1)
         } else {
             e.struct_names[key] = 0
-            name = fmt.tprintf("%%%s", key)
+            name = key
         }
 
         // Compute LLVM packed struct field indices with explicit padding (structs only).
@@ -292,114 +470,232 @@ collect_type :: proc(e: ^Emitter, t_in: ^types.Type) {
     }
 }
 
+// Named packed structs with explicit padding. All are created first, because a body can name another struct.
 @(private = "file")
 emit_struct_types :: proc(e: ^Emitter) {
-    if len(e.structs) == 0 {
-        return
+    for &entry in e.structs {
+        entry.llvm = llvmc.StructCreateNamed(e.ctx, strings.clone_to_cstring(entry.name, context.temp_allocator))
     }
     for entry in e.structs {
-        s := entry.type
+        s     := entry.type
+        elems := make([dynamic]llvmc.TypeRef, context.temp_allocator)
         if s.kind == .Union {
-            if s.size == 0 {
-                fmt.sbprintf(&e.b, "%s = type <{{}}>\n", entry.name)
-            } else {
-                fmt.sbprintf(&e.b, "%s = type <{{ [%d x i8] }}>\n", entry.name, s.size)
+            if s.size > 0 {
+                append(&elems, llvmc.ArrayType2(e.t_i8, u64(s.size)))
             }
-            continue
-        }
-        fmt.sbprintf(&e.b, "%s = type <{{", entry.name)
-        cur_off := 0
-        first   := true
-        for f in s.fields {
-            if f.bit_size > 0 {
-                continue
-            }
-            if f.offset > cur_off {
-                if !first {
-                    strings.write_string(&e.b, ", ")
-                } else {
-                    strings.write_byte(&e.b, ' ')
+        } else {
+            cur_off := 0
+            for f in s.fields {
+                if f.bit_size > 0 {
+                    continue
                 }
-                fmt.sbprintf(&e.b, "[%d x i8]", f.offset - cur_off)
-                first = false
-                cur_off = f.offset
+                if f.offset > cur_off {
+                    append(&elems, llvmc.ArrayType2(e.t_i8, u64(f.offset - cur_off)))
+                    cur_off = f.offset
+                }
+                append(&elems, ty(e, f.type))
+                cur_off += f.type.size
             }
-            if !first {
-                strings.write_string(&e.b, ", ")
-            } else {
-                strings.write_byte(&e.b, ' ')
+            if s.size > cur_off {
+                append(&elems, llvmc.ArrayType2(e.t_i8, u64(s.size - cur_off)))
             }
-            write_type(e, f.type)
-            first = false
-            cur_off += f.type.size
         }
-        if s.size > cur_off {
-            if !first {
-                strings.write_string(&e.b, ", ")
-            } else {
-                strings.write_byte(&e.b, ' ')
-            }
-            fmt.sbprintf(&e.b, "[%d x i8]", s.size - cur_off)
-            first = false
-        }
-        if !first {
-            strings.write_byte(&e.b, ' ')
-        }
-        strings.write_string(&e.b, "}>\n")
+        llvmc.StructSetBody(entry.llvm, raw_data(elems), u32(len(elems)), true)
     }
-    strings.write_byte(&e.b, '\n')
 }
 
 @(private = "file")
 emit_runtime_decls :: proc(e: ^Emitter) {
-    strings.write_string(
-        &e.b,
-        `declare void @__seam_print_str(ptr, i64)
-declare void @__seam_print_bool(i8)
-declare void @__seam_print_s64(i64)
-declare void @__seam_print_u64(i64)
-declare void @__seam_print_f32(float)
-declare void @__seam_print_f64(double)
-declare void @__seam_print_ptr(ptr)
-declare void @__seam_print_enum_s64(i64, ptr, i64)
-declare void @__seam_print_enum_u64(i64, ptr, i64)
-declare void @__seam_print_enum_flags_u64(i64, ptr, i64)
-declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn
-declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn
-declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn
-declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) cold noreturn
-declare void @__seam_trap_slice_bounds(ptr, i64, i64, i64, i64, i64, i64) cold noreturn
-declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) cold noreturn
-declare i8 @__seam_str_eq(ptr, i64, ptr, i64)
-declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
-declare void @llvm.x86.sse2.pause()
-declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
-declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
-
-`,
-    )
+    decl :: proc(e: ^Emitter, f: Runtime_Fn, name: cstring, ret: llvmc.TypeRef, params: ..llvmc.TypeRef, trap := false) {
+        ft := llvmc.FunctionType(ret, raw_data(params), u32(len(params)), false)
+        fn := llvmc.AddFunction(e.mod, name, ft)
+        if trap {
+            add_fn_attr(e, fn, .Cold)
+            add_fn_attr(e, fn, .Noreturn)
+        }
+        e.rt[f] = {fn, ft}
+    }
+    v, p, i8, i32, i64 := e.t_void, e.t_ptr, e.t_i8, e.t_i32, e.t_i64
+    decl(e, .Print_Str, "__seam_print_str", v, p, i64)
+    decl(e, .Print_Bool, "__seam_print_bool", v, i8)
+    decl(e, .Print_S64, "__seam_print_s64", v, i64)
+    decl(e, .Print_U64, "__seam_print_u64", v, i64)
+    decl(e, .Print_F32, "__seam_print_f32", v, e.t_f32)
+    decl(e, .Print_F64, "__seam_print_f64", v, e.t_f64)
+    decl(e, .Print_Ptr, "__seam_print_ptr", v, p)
+    decl(e, .Print_Enum_S64, "__seam_print_enum_s64", v, i64, p, i64)
+    decl(e, .Print_Enum_U64, "__seam_print_enum_u64", v, i64, p, i64)
+    decl(e, .Print_Enum_Flags_U64, "__seam_print_enum_flags_u64", v, i64, p, i64)
+    decl(e, .Trap_Div_Zero, "__seam_trap_div_zero", v, p, i64, i64, trap = true)
+    decl(e, .Trap_Bounds, "__seam_trap_bounds", v, p, i64, i64, i64, i64, trap = true)
+    decl(e, .Trap_Shift_S64, "__seam_trap_shift_s64", v, p, i64, i64, i64, i64, trap = true)
+    decl(e, .Trap_Shift_U64, "__seam_trap_shift_u64", v, p, i64, i64, i64, i64, trap = true)
+    decl(e, .Trap_Slice_Bounds, "__seam_trap_slice_bounds", v, p, i64, i64, i64, i64, i64, i64, trap = true)
+    decl(e, .Trap_Assert, "__seam_trap_assert", v, p, i64, i64, p, i64, trap = true)
+    decl(e, .Str_Eq, "__seam_str_eq", i8, p, i64, p, i64)
+    decl(e, .Str_Cmp, "__seam_str_cmp", i32, p, i64, p, i64)
+    decl(e, .Pause, "llvm.x86.sse2.pause", v)
 }
 
-// One declaration for each C symbol. The checker makes sure that all procedures with one symbol have one type.
 @(private = "file")
-emit_foreign_decls :: proc(e: ^Emitter) {
-    seen := make(map[string]bool, context.temp_allocator)
-    for p in e.m.procs {
-        if !ir.is_foreign(p) || p.c_name in seen {
-            continue
-        }
-        seen[p.c_name] = true
-        abi := proc_c_abi(e, p.type)
-        strings.write_string(&e.b, "declare ")
-        write_abi_return_type(e, p.type, abi)
-        strings.write_byte(&e.b, ' ')
-        write_proc_name(&e.b, p)
-        strings.write_byte(&e.b, '(')
-        write_abi_params(e, p.type, abi, names = false)
-        strings.write_string(&e.b, ")\n")
+call_rt :: proc(e: ^Emitter, f: Runtime_Fn, args: ..llvmc.ValueRef, name: cstring = "") -> llvmc.ValueRef {
+    return llvmc.BuildCall2(e.b, e.rt[f].type, e.rt[f].value, raw_data(args), u32(len(args)), name)
+}
+
+// The parameters and the result of a #c_call procedure type, as clang passes them.
+@(private = "file")
+c_sig :: proc(e: ^Emitter, proc_type: ^types.Type) -> ^Sig {
+    pt := types.underlying(proc_type)
+    if sig, ok := e.c_sigs[pt]; ok {
+        return sig
     }
-    if len(seen) > 0 {
-        strings.write_byte(&e.b, '\n')
+    abi    := proc_c_abi(e, pt)
+    attrs  := make([dynamic]Sig_Attr, context.temp_allocator)
+    params := make([dynamic]llvmc.TypeRef, context.temp_allocator)
+    ret: llvmc.TypeRef
+    if len(pt.results) != 1 {
+        ret = proc_return_type(e, pt)
+    } else {
+        switch abi.ret.kind {
+        case .Direct:
+            ret = ty(e, pt.results[0])
+            append_ext(e, &attrs, 0, abi.ret.ext)
+        case .Coerce:
+            ret = coerce_type(e, abi.ret)
+        case .Indirect, .Ignore:
+            ret = e.t_void
+        }
+        if abi.ret.kind == .Indirect {
+            append(&params, e.t_ptr)
+            append(&attrs, Sig_Attr{1, type_attr(e, .Sret, ty(e, pt.results[0]))}, Sig_Attr{1, int_attr(e, .Align, u64(abi.ret.align))})
+        }
+    }
+    for t, i in pt.params {
+        a := abi.params[i]
+        switch a.kind {
+        case .Ignore:
+        case .Direct:
+            append(&params, ty(e, t))
+            append_ext(e, &attrs, u32(len(params)), a.ext)
+        case .Coerce:
+            for part in a.parts[:a.count] {
+                append(&params, part_type(e, part))
+            }
+        case .Indirect:
+            append(&params, e.t_ptr)
+            if a.byval {
+                idx := u32(len(params))
+                append(&attrs, Sig_Attr{idx, type_attr(e, .Byval, ty(e, t))}, Sig_Attr{idx, int_attr(e, .Align, u64(a.align))})
+            }
+        }
+    }
+    sig := new(Sig, context.temp_allocator)
+    sig^ = {
+        type     = llvmc.FunctionType(ret, raw_data(params), u32(len(params)), b32(pt.c_variadic)),
+        ret_void = ret == e.t_void,
+        n_params = len(params),
+        attrs    = attrs[:],
+    }
+    e.c_sigs[pt] = sig
+    return sig
+}
+
+// The parameters and the result of a Seam procedure type: the by-reference result addresses, the
+// parameters (a Coerce parameter as its parts) and the context.
+@(private = "file")
+seam_sig :: proc(e: ^Emitter, proc_type: ^types.Type) -> ^Sig {
+    pt := types.underlying(proc_type)
+    if sig, ok := e.seam_sigs[pt]; ok {
+        return sig
+    }
+    abi    := proc_seam_abi(e, pt)
+    attrs  := make([dynamic]Sig_Attr, context.temp_allocator)
+    params := make([dynamic]llvmc.TypeRef, context.temp_allocator)
+    for _, i in pt.results {
+        if ir.result_by_ref(pt, i) {
+            append(&params, e.t_ptr)
+            append(&attrs, Sig_Attr{u32(len(params)), enum_attr(e, .Noalias)})
+        }
+    }
+    for t, i in pt.params {
+        a := abi.params[i]
+        switch {
+        case a.kind == .Coerce:
+            for part in a.parts[:a.count] {
+                append(&params, part_type(e, part))
+            }
+        case a.kind == .Ignore:
+        case ir.param_by_ref(pt, i):
+            append(&params, e.t_ptr)
+            append(&attrs, Sig_Attr{u32(len(params)), enum_attr(e, .Readonly)})
+        case:
+            append(&params, ty(e, t))
+        }
+    }
+    if ir.has_context_param(e.m, pt) {
+        // The context is in the dedicated swiftself register (r13 on x86-64).
+        append(&params, e.t_ptr)
+        append(&attrs, Sig_Attr{u32(len(params)), enum_attr(e, .Swiftself)})
+    }
+    ret := ret_type(e, abi.ret)
+    sig := new(Sig, context.temp_allocator)
+    sig^ = {
+        type     = llvmc.FunctionType(ret, raw_data(params), u32(len(params)), false),
+        ret_void = ret == e.t_void,
+        n_params = len(params),
+        attrs    = attrs[:],
+    }
+    e.seam_sigs[pt] = sig
+    return sig
+}
+
+@(private = "file")
+proc_sig :: proc(e: ^Emitter, t: ^types.Type) -> ^Sig {
+    return types.underlying(t).c_call ? c_sig(e, t) : seam_sig(e, t)
+}
+
+@(private = "file")
+append_ext :: proc(e: ^Emitter, attrs: ^[dynamic]Sig_Attr, index: u32, ext: Ext) {
+    switch ext {
+    case .None:
+    case .Sign:
+        append(attrs, Sig_Attr{index, enum_attr(e, .Signext)})
+    case .Zero:
+        append(attrs, Sig_Attr{index, enum_attr(e, .Zeroext)})
+    }
+}
+
+@(private = "file")
+enum_attr :: proc(e: ^Emitter, k: Attr_Kind) -> llvmc.AttributeRef {
+    return llvmc.CreateEnumAttribute(e.ctx, e.attr_kinds[k], 0)
+}
+
+@(private = "file")
+int_attr :: proc(e: ^Emitter, k: Attr_Kind, value: u64) -> llvmc.AttributeRef {
+    return llvmc.CreateEnumAttribute(e.ctx, e.attr_kinds[k], value)
+}
+
+@(private = "file")
+type_attr :: proc(e: ^Emitter, k: Attr_Kind, t: llvmc.TypeRef) -> llvmc.AttributeRef {
+    return llvmc.CreateTypeAttribute(e.ctx, e.attr_kinds[k], t)
+}
+
+@(private = "file")
+add_fn_attr :: proc(e: ^Emitter, fn: llvmc.ValueRef, k: Attr_Kind, value: u64 = 0) {
+    llvmc.AddAttributeAtIndex(fn, llvmc.ATTRIBUTE_FUNCTION_INDEX, int_attr(e, k, value))
+}
+
+@(private = "file")
+apply_sig :: proc(fn: llvmc.ValueRef, sig: ^Sig) {
+    for a in sig.attrs {
+        llvmc.AddAttributeAtIndex(fn, a.index, a.attr)
+    }
+}
+
+@(private = "file")
+apply_call_sig :: proc(call: llvmc.ValueRef, sig: ^Sig) {
+    for a in sig.attrs {
+        llvmc.AddCallSiteAttribute(call, a.index, a.attr)
     }
 }
 
@@ -432,288 +728,415 @@ proc_seam_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^Seam_Abi {
     return abi
 }
 
-// A stack copy for a C argument or result in the entry block: %abi.N. Large enough for the coerce type.
+// A stack copy for a C argument or result in the entry block. Large enough for the coerce type.
 @(private = "file")
-abi_temp :: proc(e: ^Emitter, t: ^types.Type) -> int {
-    id := e.next_abi
-    e.next_abi += 1
-    fmt.sbprintf(&e.abi_allocas, "    %%abi.%d = alloca [%d x i8], align %d\n", id, max(t.size, 16), max(t.align, 8))
-    return id
+abi_temp :: proc(e: ^Emitter, t: ^types.Type) -> llvmc.ValueRef {
+    a := llvmc.BuildAlloca(e.ab, llvmc.ArrayType2(e.t_i8, u64(max(t.size, 16))), e.names ? "abi" : "")
+    llvmc.SetAlignment(a, u32(max(t.align, 8)))
+    return a
 }
 
 @(private = "file")
-write_abi_return_type :: proc(e: ^Emitter, pt: ^types.Type, abi: ^C_Abi) {
-    if len(pt.results) != 1 {
-        write_proc_return_type(e, pt)
-        return
+emit_strings :: proc(e: ^Emitter) {
+    e.file_strings = make([]llvmc.ValueRef, len(e.source_files), context.temp_allocator)
+    for f, i in e.source_files {
+        name := i == 0 ? cstring(".seam.file") : fmt.ctprintf(".seam.file.%d", i)
+        init := llvmc.ConstStringInContext2(e.ctx, raw_data(f.path), len(f.path), false)
+        e.file_strings[i] = private_constant(e, name, init, 1)
     }
-    switch abi.ret.kind {
-    case .Direct:
-        if abi.ret.ext != "" {
-            fmt.sbprintf(&e.b, "%s ", abi.ret.ext)
+    e.strings = make([]llvmc.ValueRef, len(e.m.strings), context.temp_allocator)
+    for s, i in e.m.strings {
+        if len(s) == 0 {
+            continue
         }
-        write_type(e, pt.results[0])
-    case .Coerce:
-        strings.write_string(&e.b, abi.ret.coerce)
-    case .Indirect, .Ignore:
-        strings.write_string(&e.b, "void")
+        init := llvmc.ConstStringInContext2(e.ctx, raw_data(s), len(s), true)
+        e.strings[i] = private_constant(e, fmt.ctprintf(".str.%d", i), init, 1)
     }
 }
 
-// The parameter list of a #c_call procedure type. names writes the parameter names of a definition: %rN for direct parameters, %abi.pN for the others.
 @(private = "file")
-write_abi_params :: proc(e: ^Emitter, proc_type: ^types.Type, abi: ^C_Abi, names: bool) {
-    pt := types.underlying(proc_type)
-    n  := 0
-    sep :: proc(e: ^Emitter, n: ^int) {
-        if n^ > 0 {
-            strings.write_string(&e.b, ", ")
+private_constant :: proc(e: ^Emitter, name: cstring, init: llvmc.ValueRef, align: u32) -> llvmc.ValueRef {
+    g := llvmc.AddGlobal(e.mod, llvmc.TypeOf(init), name)
+    llvmc.SetInitializer(g, init)
+    llvmc.SetLinkage(g, .Private)
+    llvmc.SetGlobalConstant(g, true)
+    llvmc.SetUnnamedAddress(g, .Global)
+    llvmc.SetAlignment(g, align)
+    return g
+}
+
+@(private = "file")
+emit_enum_tables :: proc(e: ^Emitter) {
+    for &entry in e.print_enums {
+        t       := entry.type
+        backing := t.elem
+        rows    := make([]llvmc.ValueRef, len(t.members), context.temp_allocator)
+        for member, j in t.members {
+            val_bits := i64_const(e, enum_member_bits(member.value, backing))
+            if len(member.name) == 0 {
+                rows[j] = const_struct(e, val_bits, llvmc.ConstNull(e.t_ptr), i64_const(e, 0))
+                continue
+            }
+            init := llvmc.ConstStringInContext2(e.ctx, raw_data(member.name), len(member.name), true)
+            name := private_constant(e, fmt.ctprintf(".enum.%d.name.%d", entry.id, j), init, 1)
+            rows[j] = const_struct(e, val_bits, name, i64_const(e, i64(len(member.name))))
         }
-        n^ += 1
+        table := llvmc.ConstArray2(e.t_enum_entry, raw_data(rows), u64(len(rows)))
+        entry.table = private_constant(e, fmt.ctprintf(".enum.%d.table", entry.id), table, 8)
     }
-    if len(pt.results) == 1 && abi.ret.kind == .Indirect {
-        sep(e, &n)
-        strings.write_string(&e.b, "ptr sret(")
-        write_type(e, pt.results[0])
-        fmt.sbprintf(&e.b, ") align %d", abi.ret.align)
-        if names {
-            strings.write_string(&e.b, " %abi.sret")
+}
+
+// The globals first, without initializers: an initializer can name a global or a procedure.
+@(private = "file")
+declare_globals :: proc(e: ^Emitter) {
+    e.globals = make([]llvmc.ValueRef, len(e.m.globals), context.temp_allocator)
+    for g, i in e.m.globals {
+        t: llvmc.TypeRef
+        switch {
+        case g.type.size == 0:
+            // 1 byte, so zero-size globals have distinct addresses.
+            t = e.t_i8
+        case g.data != nil:
+            t = data_type(e, g.data)
+        case:
+            t = ty(e, g.type)
+        }
+        v := llvmc.AddGlobal(e.mod, t, fmt.ctprintf("seam.g.%d.%s", i, g.name))
+        llvmc.SetLinkage(v, .Internal)
+        llvmc.SetAlignment(v, u32(g.type.size == 0 ? 1 : max(g.type.align, 1)))
+        if g.thread_local {
+            llvmc.SetThreadLocal(v, true)
+        }
+        e.globals[i] = v
+    }
+}
+
+@(private = "file")
+init_globals :: proc(e: ^Emitter) {
+    for g, i in e.m.globals {
+        init: llvmc.ValueRef
+        switch {
+        case g.type.size == 0:
+            init = llvmc.ConstNull(e.t_i8)
+        case g.data != nil:
+            init = data_init(e, g.data)
+        case g.value == nil:
+            init = llvmc.ConstNull(ty(e, g.type))
+        case:
+            init = value(e, g.value, g.type)
+        }
+        llvmc.SetInitializer(e.globals[i], init)
+    }
+}
+
+// Data as a packed literal struct of byte arrays and pointers: <{ [n x i8] c"...", ptr @g, ... }>.
+// Accesses use the Seam type of the global; the pointer is opaque.
+@(private = "file")
+Data_Part :: struct {
+    lo, hi: int, // a byte run; hi < 0 marks the pointer of relocs[lo]
+}
+
+@(private = "file")
+data_parts :: proc(data: ^ir.Const_Data) -> []Data_Part {
+    parts := make([dynamic]Data_Part, context.temp_allocator)
+    pos   := 0
+    for r, i in data.relocs {
+        if r.offset > pos {
+            append(&parts, Data_Part{pos, r.offset})
+        }
+        append(&parts, Data_Part{i, -1})
+        pos = r.offset + types.POINTER_SIZE
+    }
+    if pos < len(data.bytes) {
+        append(&parts, Data_Part{pos, len(data.bytes)})
+    }
+    return parts[:]
+}
+
+@(private = "file")
+data_type :: proc(e: ^Emitter, data: ^ir.Const_Data) -> llvmc.TypeRef {
+    parts := data_parts(data)
+    elems := make([]llvmc.TypeRef, len(parts), context.temp_allocator)
+    for part, i in parts {
+        elems[i] = part.hi >= 0 ? llvmc.ArrayType2(e.t_i8, u64(part.hi - part.lo)) : e.t_ptr
+    }
+    return llvmc.StructTypeInContext(e.ctx, raw_data(elems), u32(len(elems)), true)
+}
+
+@(private = "file")
+data_init :: proc(e: ^Emitter, data: ^ir.Const_Data) -> llvmc.ValueRef {
+    parts := data_parts(data)
+    vals  := make([]llvmc.ValueRef, len(parts), context.temp_allocator)
+    for part, i in parts {
+        if part.hi >= 0 {
+            vals[i] = llvmc.ConstStringInContext2(e.ctx, raw_data(data.bytes[part.lo:]), uint(part.hi - part.lo), true)
+            continue
+        }
+        r      := data.relocs[part.lo]
+        target := value(e, r.target, nil)
+        if r.addend != 0 {
+            idx := i64_const(e, i64(r.addend))
+            target = llvmc.ConstGEP2(e.t_i8, target, &idx, 1)
+        }
+        vals[i] = target
+    }
+    return llvmc.ConstStructInContext(e.ctx, raw_data(vals), u32(len(vals)), true)
+}
+
+@(private = "file")
+proc_name :: proc(p: ^ir.Proc) -> cstring {
+    if p.c_name != "" {
+        return strings.clone_to_cstring(p.c_name, context.temp_allocator)
+    }
+    return fmt.ctprintf("seam.%s", p.name)
+}
+
+// All procedures first, without bodies: a body or an initializer can name any procedure.
+// One declaration for each C symbol. The checker makes sure that all procedures with one symbol have one type.
+@(private = "file")
+declare_procs :: proc(e: ^Emitter) {
+    e.procs = make([]llvmc.ValueRef, len(e.m.procs), context.temp_allocator)
+    foreign_fns := make(map[string]llvmc.ValueRef, context.temp_allocator)
+    win64_dll   := e.opts.shared_library && (e.opts.c_target == .Host ? host_c_target() : e.opts.c_target) == .Win64
+    for p, i in e.m.procs {
+        sig := proc_sig(e, p.type)
+        if ir.is_foreign(p) {
+            if fn, seen := foreign_fns[p.c_name]; seen {
+                e.procs[i] = fn
+                continue
+            }
+            fn := llvmc.AddFunction(e.mod, proc_name(p), sig.type)
+            apply_sig(fn, sig)
+            foreign_fns[p.c_name] = fn
+            e.procs[i] = fn
+            continue
+        }
+        fn := llvmc.AddFunction(e.mod, proc_name(p), sig.type)
+        switch {
+        case is_coldcc(p):
+            llvmc.SetLinkage(fn, .Internal)
+            llvmc.SetFunctionCallConv(fn, .Cold)
+        case !p.export:
+            llvmc.SetLinkage(fn, .Internal)
+        case win64_dll:
+            llvmc.SetDLLStorageClass(fn, .Export)
+        }
+        // An exported definition of an ELF shared library can be preempted, so it is not dso_local.
+        add_fn_attr(e, fn, .Uwtable, 2)
+        if e.opts.sanitize_thread {
+            add_fn_attr(e, fn, .Sanitize_Thread)
+        }
+        if p.cold {
+            add_fn_attr(e, fn, .Cold)
+        }
+        apply_sig(fn, sig)
+        e.procs[i] = fn
+    }
+}
+
+// The names of the LLVM parameters of a Seam procedure: %rN for a register, %abi.pN.K for a part.
+@(private = "file")
+name_seam_params :: proc(e: ^Emitter, fn: llvmc.ValueRef, pt: ^types.Type) {
+    abi     := proc_seam_abi(e, pt)
+    has_ctx := ir.has_context_param(e.m, pt)
+    k       := u32(0)
+    r       := len(pt.params) + (has_ctx ? 1 : 0)
+    for _, i in pt.results {
+        if ir.result_by_ref(pt, i) {
+            set_name(llvmc.GetParam(fn, k), fmt.tprintf("r%d", r))
+            r += 1
+            k += 1
+        }
+    }
+    for _, i in pt.params {
+        a := abi.params[i]
+        switch a.kind {
+        case .Coerce:
+            for part in 0 ..< a.count {
+                set_name(llvmc.GetParam(fn, k), fmt.tprintf("abi.p%d.%d", i, part))
+                k += 1
+            }
+        case .Ignore:
+        case .Direct, .Indirect:
+            set_name(llvmc.GetParam(fn, k), fmt.tprintf("r%d", i))
+            k += 1
+        }
+    }
+    if has_ctx {
+        set_name(llvmc.GetParam(fn, k), fmt.tprintf("r%d", len(pt.params)))
+    }
+}
+
+@(private = "file")
+set_name :: proc(v: llvmc.ValueRef, name: string) {
+    llvmc.SetValueName2(v, raw_data(name), len(name))
+}
+
+// Entry block code of a Seam procedure: makes the parameter registers from the LLVM parameters.
+@(private = "file")
+bind_seam_params :: proc(e: ^Emitter, p: ^ir.Proc) {
+    pt      := p.type
+    abi     := proc_seam_abi(e, pt)
+    has_ctx := ir.has_context_param(e.m, pt)
+    k       := u32(0)
+    r       := len(pt.params) + (has_ctx ? 1 : 0)
+    for _, i in pt.results {
+        if ir.result_by_ref(pt, i) {
+            e.regs[r] = llvmc.GetParam(e.fn, k)
+            r += 1
+            k += 1
         }
     }
     for t, i in pt.params {
-        kind := abi.params[i].kind
-        if kind == .Ignore {
+        a := abi.params[i]
+        if a.kind == .Direct {
+            e.regs[i] = llvmc.GetParam(e.fn, k)
+            k += 1
             continue
         }
-        sep(e, &n)
-        switch kind {
-        case .Direct, .Ignore:
-            write_type(e, t)
-            if abi.params[i].ext != "" {
-                fmt.sbprintf(&e.b, " %s", abi.params[i].ext)
+        // An aggregate parameter register is the address of the value.
+        mem := mem_alloca(e, t, rname(e, ir.Reg(i)))
+        e.regs[i] = mem
+        for part in 0 ..< a.count {
+            dst := mem
+            if part > 0 {
+                dst = gep_i8(e, e.ab, mem, 8, vname(e, "abi.p%d.g", i))
             }
-            if names {
-                fmt.sbprintf(&e.b, " %%r%d", i)
-            }
-            continue
-        case .Coerce:
-            a := abi.params[i]
-            for part, k in a.parts[:a.count] {
-                if k > 0 {
-                    strings.write_string(&e.b, ", ")
-                }
-                strings.write_string(&e.b, part)
-                if names {
-                    fmt.sbprintf(&e.b, " %%abi.p%d.%d", i, k)
-                }
-            }
-            continue
-        case .Indirect:
-            if abi.params[i].byval {
-                strings.write_string(&e.b, "ptr byval(")
-                write_type(e, t)
-                fmt.sbprintf(&e.b, ") align %d", abi.params[i].align)
-            } else {
-                strings.write_string(&e.b, "ptr")
-            }
-        }
-        if names {
-            fmt.sbprintf(&e.b, " %%abi.p%d", i)
+            llvmc.BuildStore(e.ab, llvmc.GetParam(e.fn, k), dst)
+            k += 1
         }
     }
-    if pt.c_variadic {
-        sep(e, &n)
-        strings.write_string(&e.b, "...")
+    if has_ctx {
+        e.regs[len(pt.params)] = llvmc.GetParam(e.fn, k)
+    }
+}
+
+// The names of the LLVM parameters of a #c_call procedure: %rN for a direct parameter, %abi.pN or
+// %abi.pN.K for the others, %abi.sret for the result address.
+@(private = "file")
+name_c_params :: proc(e: ^Emitter, fn: llvmc.ValueRef, pt: ^types.Type) {
+    abi := proc_c_abi(e, pt)
+    k   := u32(0)
+    if len(pt.results) == 1 && abi.ret.kind == .Indirect {
+        set_name(llvmc.GetParam(fn, 0), "abi.sret")
+        k = 1
+    }
+    for _, i in pt.params {
+        a := abi.params[i]
+        switch a.kind {
+        case .Direct:
+            set_name(llvmc.GetParam(fn, k), fmt.tprintf("r%d", i))
+            k += 1
+        case .Coerce:
+            for part in 0 ..< a.count {
+                set_name(llvmc.GetParam(fn, k), fmt.tprintf("abi.p%d.%d", i, part))
+                k += 1
+            }
+        case .Indirect:
+            set_name(llvmc.GetParam(fn, k), fmt.tprintf("abi.p%d", i))
+            k += 1
+        case .Ignore:
+        }
     }
 }
 
 // Entry block code of a #c_call procedure: makes the Seam parameter registers from the C parameters.
 @(private = "file")
-emit_abi_param_entry :: proc(e: ^Emitter, p: ^ir.Proc, abi: ^C_Abi) {
-    for t, i in p.type.params {
+bind_c_params :: proc(e: ^Emitter, p: ^ir.Proc) {
+    pt  := p.type
+    abi := proc_c_abi(e, pt)
+    k   := u32(0)
+    if len(pt.results) == 1 && abi.ret.kind == .Indirect {
+        e.sret = llvmc.GetParam(e.fn, 0)
+        k = 1
+    }
+    for t, i in pt.params {
         a := abi.params[i]
         switch a.kind {
         case .Direct:
-        // An aggregate parameter register is the address of the value.
+            // An aggregate parameter register is the address of the value.
+            e.regs[i] = llvmc.GetParam(e.fn, k)
+            k += 1
         case .Coerce:
             tmp := abi_temp(e, t)
-            fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%abi.%d\n", a.parts[0], i, tmp)
+            llvmc.BuildStore(e.ab, llvmc.GetParam(e.fn, k), tmp)
             if a.count == 2 {
-                fmt.sbprintf(&e.b, "    %%abi.p%d.g = getelementptr i8, ptr %%abi.%d, i64 8\n", i, tmp)
-                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.1, ptr %%abi.p%d.g\n", a.parts[1], i, i)
+                llvmc.BuildStore(e.ab, llvmc.GetParam(e.fn, k + 1), gep_i8(e, e.ab, tmp, 8, vname(e, "abi.p%d.g", i)))
             }
-            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr %%abi.%d, i64 0\n", i, tmp)
+            k += u32(a.count)
+            e.regs[i] = tmp
         case .Indirect:
-            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr %%abi.p%d, i64 0\n", i, i)
+            e.regs[i] = llvmc.GetParam(e.fn, k)
+            k += 1
         case .Ignore:
-            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr %%abi.%d, i64 0\n", i, abi_temp(e, t))
+            e.regs[i] = abi_temp(e, t)
         }
     }
-}
-
-@(private = "file")
-emit_strings :: proc(e: ^Emitter) {
-    wrote := false
-    for f, i in e.source_files {
-        if i == 0 {
-            fmt.sbprintf(&e.b, "@.seam.file = private unnamed_addr constant [%d x i8] c\"", len(f.path) + 1)
-        } else {
-            fmt.sbprintf(&e.b, "@.seam.file.%d = private unnamed_addr constant [%d x i8] c\"", i, len(f.path) + 1)
-        }
-        write_escaped(&e.b, f.path)
-        strings.write_string(&e.b, "\\00\", align 1\n")
-        wrote = true
-    }
-    for s, i in e.m.strings {
-        if len(s) == 0 {
-            continue
-        }
-        fmt.sbprintf(&e.b, "@.str.%d = private unnamed_addr constant [%d x i8] c\"", i, len(s))
-        write_escaped(&e.b, s)
-        strings.write_string(&e.b, "\", align 1\n")
-        wrote = true
-    }
-    if wrote {
-        strings.write_byte(&e.b, '\n')
-    }
-}
-
-@(private = "file")
-emit_enum_tables :: proc(e: ^Emitter) {
-    if len(e.print_enums) == 0 {
-        return
-    }
-    for entry in e.print_enums {
-        t       := entry.type
-        backing := t.elem
-        for member, j in t.members {
-            if len(member.name) == 0 {
-                continue
-            }
-            fmt.sbprintf(&e.b, "@.enum.%d.name.%d = private unnamed_addr constant [%d x i8] c\"", entry.id, j, len(member.name))
-            write_escaped(&e.b, member.name)
-            strings.write_string(&e.b, "\", align 1\n")
-        }
-        fmt.sbprintf(&e.b, "@.enum.%d.table = private unnamed_addr constant [%d x {{ i64, ptr, i64 }}] [", entry.id, len(t.members))
-        for member, j in t.members {
-            if j > 0 {
-                strings.write_string(&e.b, ", ")
-            }
-            val_bits := enum_member_bits(member.value, backing)
-            if len(member.name) == 0 {
-                fmt.sbprintf(&e.b, "{{ i64, ptr, i64 }} {{ i64 %d, ptr null, i64 0 }}", val_bits)
-            } else {
-                fmt.sbprintf(&e.b, "{{ i64, ptr, i64 }} {{ i64 %d, ptr @.enum.%d.name.%d, i64 %d }}", val_bits, entry.id, j, len(member.name))
-            }
-        }
-        strings.write_string(&e.b, "], align 8\n")
-    }
-    strings.write_byte(&e.b, '\n')
-}
-
-@(private = "file")
-emit_globals :: proc(e: ^Emitter) {
-    if len(e.m.globals) == 0 {
-        return
-    }
-    for g, i in e.m.globals {
-        write_global_name(&e.b, i, g.name)
-        strings.write_string(&e.b, g.thread_local ? " = internal thread_local global " : " = internal global ")
-        if g.type.size == 0 {
-            // Allocate 1 byte so zero-size globals have distinct addresses.
-            strings.write_string(&e.b, "i8 0, align 1\n")
-            continue
-        }
-        if g.data != nil {
-            write_data_init(e, g.data)
-            fmt.sbprintf(&e.b, ", align %d\n", max(g.type.align, 1))
-            continue
-        }
-        write_type(e, g.type)
-        strings.write_byte(&e.b, ' ')
-        if g.value == nil {
-            strings.write_string(&e.b, "zeroinitializer")
-        } else {
-            write_value(e, g.value, g.type)
-        }
-        fmt.sbprintf(&e.b, ", align %d\n", max(g.type.align, 1))
-    }
-    strings.write_byte(&e.b, '\n')
-}
-
-// Writes data as a packed literal struct of byte arrays and pointers: <{ [n x i8] c"...", ptr @g, ... }>.
-// Accesses use the Seam type of the global; the pointer is opaque.
-@(private = "file")
-write_data_init :: proc(e: ^Emitter, data: ^ir.Const_Data) {
-    Part :: struct {
-        lo, hi: int, // a byte run; hi < 0 marks the pointer of relocs[lo]
-    }
-    parts := make([dynamic]Part, context.temp_allocator)
-    pos   := 0
-    for r, i in data.relocs {
-        if r.offset > pos {
-            append(&parts, Part{pos, r.offset})
-        }
-        append(&parts, Part{i, -1})
-        pos = r.offset + types.POINTER_SIZE
-    }
-    if pos < len(data.bytes) {
-        append(&parts, Part{pos, len(data.bytes)})
-    }
-
-    strings.write_string(&e.b, "<{ ")
-    for part, i in parts {
-        if i > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        if part.hi >= 0 {
-            fmt.sbprintf(&e.b, "[%d x i8]", part.hi - part.lo)
-        } else {
-            strings.write_string(&e.b, "ptr")
-        }
-    }
-    strings.write_string(&e.b, " }> <{ ")
-    for part, i in parts {
-        if i > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        if part.hi >= 0 {
-            fmt.sbprintf(&e.b, "[%d x i8] c\"", part.hi - part.lo)
-            write_escaped(&e.b, string(data.bytes[part.lo:part.hi]))
-            strings.write_byte(&e.b, '"')
-            continue
-        }
-        r := data.relocs[part.lo]
-        strings.write_string(&e.b, "ptr ")
-        if r.addend != 0 {
-            strings.write_string(&e.b, "getelementptr (i8, ptr ")
-            write_value(e, r.target, nil)
-            fmt.sbprintf(&e.b, ", i64 %d)", r.addend)
-        } else {
-            write_value(e, r.target, nil)
-        }
-    }
-    strings.write_string(&e.b, " }>")
 }
 
 @(private = "file")
 emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
     e.p = p
+    e.proc_idx = proc_idx
+    e.fn = e.procs[proc_idx]
     e.next_temp = 0
-    e.cur_dbg_id = 0
-    e.next_abi = 0
-    e.abi_allocas = strings.builder_make(context.temp_allocator)
-    abi := proc_c_abi(e, p.type)
+    e.sret = nil
     mark_mem_regs(e, p)
+    e.regs = make([]llvmc.ValueRef, len(p.reg_types), context.temp_allocator)
+    e.slots = make([]llvmc.ValueRef, len(p.slots), context.temp_allocator)
+    e.blocks = make([]llvmc.BasicBlockRef, len(p.blocks), context.temp_allocator)
 
-    // The body first: C calls and returns add copies to the entry block.
-    out := e.b
-    e.b = strings.builder_make(context.temp_allocator)
-    for block, bi in p.blocks {
-        fmt.sbprintf(&e.b, "b%d:\n", bi)
-        for instr in block.instrs {
+    c_call := types.underlying(p.type).c_call
+    if e.names {
+        if c_call {
+            name_c_params(e, e.fn, p.type)
+        } else {
+            name_seam_params(e, e.fn, p.type)
+        }
+    }
+    if e.debug_enabled {
+        llvmc.SetSubprogram(e.fn, e.proc_sps[proc_idx])
+    }
+
+    // A dedicated entry block holds one alloca per stack slot.
+    entry := llvmc.AppendBasicBlockInContext(e.ctx, e.fn, "entry")
+    for _, i in p.blocks {
+        e.blocks[i] = llvmc.AppendBasicBlockInContext(e.ctx, e.fn, vname(e, "b%d", i))
+    }
+    llvmc.PositionBuilderAtEnd(e.ab, entry)
+    for s, i in p.slots {
+        a: llvmc.ValueRef
+        if s.type.size == 0 {
+            // 1 byte, so zero-size slots get distinct stack addresses.
+            a = llvmc.BuildAlloca(e.ab, e.t_i8, vname(e, "s%d", i))
+            llvmc.SetAlignment(a, 1)
+        } else {
+            a = llvmc.BuildAlloca(e.ab, ty(e, s.type), vname(e, "s%d", i))
+            llvmc.SetAlignment(a, u32(max(s.type.align, 1)))
+        }
+        e.slots[i] = a
+    }
+    // An aggregate register is the address of its value: an alloca, written by its instruction.
+    for is_mem, r in e.mem_regs {
+        if is_mem && r >= ir.param_count(e.m, p) {
+            e.regs[r] = mem_alloca(e, p.reg_types[r], rname(e, ir.Reg(r)))
+        }
+    }
+    br := llvmc.BuildBr(e.ab, e.blocks[0])
+    // C calls and returns add copies to the entry block, before its branch.
+    llvmc.PositionBuilderBefore(e.ab, br)
+    if c_call {
+        bind_c_params(e, p)
+    } else {
+        bind_seam_params(e, p)
+    }
+
+    // A register is defined before its uses when the blocks are built in reverse post-order.
+    for bi in block_order(p) {
+        llvmc.PositionBuilderAtEnd(e.b, e.blocks[bi])
+        for instr in p.blocks[bi].instrs {
             if e.debug_enabled {
-                e.cur_dbg_id = get_loc_id(e, e.proc_sp_ids[proc_idx], instr.span)
+                llvmc.SetCurrentDebugLocation2(e.b, get_loc(e, instr.span))
             }
             emit_instr(e, instr)
             if instr.tail {
@@ -722,106 +1145,94 @@ emit_proc :: proc(e: ^Emitter, p: ^ir.Proc, proc_idx: int) {
             }
         }
     }
-    body := strings.to_string(e.b)
-    e.b = strings.builder_make(context.temp_allocator)
-    e.cur_dbg_id = 0
-    sabi: ^Seam_Abi
-    if abi != nil {
-        emit_abi_param_entry(e, p, abi)
-    } else {
-        sabi = proc_seam_abi(e, p.type)
-        emit_seam_param_entry(e, p, sabi)
-    }
-    param_entry := strings.to_string(e.b)
-    e.b = out
+}
 
-    if is_coldcc(p) {
-        strings.write_string(&e.b, "define internal coldcc ")
-    } else if !p.export {
-        strings.write_string(&e.b, "define internal ")
-    } else if !e.opts.shared_library {
-        strings.write_string(&e.b, "define dso_local ")
-    } else if (e.opts.c_target == .Host ? host_c_target() : e.opts.c_target) == .Win64 {
-        strings.write_string(&e.b, "define dllexport ")
-    } else {
-        // Not dso_local: an ELF shared library symbol can be preempted.
-        strings.write_string(&e.b, "define ")
+// The blocks in reverse post-order from the first block, then the blocks that it does not reach.
+@(private = "file")
+block_order :: proc(p: ^ir.Proc) -> []int {
+    n       := len(p.blocks)
+    visited := make([]bool, n, context.temp_allocator)
+    post    := make([dynamic]int, 0, n, context.temp_allocator)
+    Frame :: struct {
+        block, next: int,
     }
-    if abi != nil {
-        write_abi_return_type(e, p.type, abi)
-    } else {
-        strings.write_string(&e.b, sabi.ret)
+    stack := make([dynamic]Frame, context.temp_allocator)
+    visited[0] = true
+    append(&stack, Frame{0, 0})
+    for len(stack) > 0 {
+        top   := &stack[len(stack) - 1]
+        succs := successors(p, top.block)
+        if top.next < len(succs) {
+            s := succs[top.next]
+            top.next += 1
+            if !visited[s] {
+                visited[s] = true
+                append(&stack, Frame{s, 0})
+            }
+            continue
+        }
+        append(&post, top.block)
+        pop(&stack)
     }
-    strings.write_byte(&e.b, ' ')
-    write_proc_name(&e.b, p)
-    strings.write_byte(&e.b, '(')
-    if abi != nil {
-        write_abi_params(e, p.type, abi, names = true)
-    } else {
-        write_seam_params(e, p.type, sabi)
+    order := make([dynamic]int, 0, n, context.temp_allocator)
+    #reverse for b in post {
+        append(&order, b)
     }
-    strings.write_string(&e.b, ") uwtable")
-    if e.opts.sanitize_thread {
-        strings.write_string(&e.b, " sanitize_thread")
-    }
-    if p.cold {
-        strings.write_string(&e.b, " cold")
-    }
-    if e.debug_enabled {
-        fmt.sbprintf(&e.b, " !dbg !%d", e.proc_sp_ids[proc_idx])
-    }
-    strings.write_string(&e.b, " {\n")
-
-    // Dedicated entry block holds one alloca per stack slot.
-    strings.write_string(&e.b, "entry:\n")
-    for s, i in p.slots {
-        if s.type.size == 0 {
-            // Allocate 1 byte so zero-size slots get distinct stack addresses.
-            fmt.sbprintf(&e.b, "    %%s%d = alloca i8, align 1\n", i)
-        } else {
-            fmt.sbprintf(&e.b, "    %%s%d = alloca ", i)
-            write_type(e, s.type)
-            fmt.sbprintf(&e.b, ", align %d\n", max(s.type.align, 1))
+    for v, b in visited {
+        if !v {
+            append(&order, b)
         }
     }
-    // An aggregate register is the address of its value: an alloca, written by its instruction.
-    for is_mem, r in e.mem_regs {
-        if is_mem && r >= ir.param_count(e.m, p) {
-            fmt.sbprintf(&e.b, "    %%r%d = alloca ", r)
-            write_mem_alloca_type(e, p.reg_types[r])
-        }
+    return order[:]
+}
+
+@(private = "file")
+successors :: proc(p: ^ir.Proc, b: int) -> []int {
+    @(static)
+    buf: [2]int
+    instrs := p.blocks[b].instrs
+    if len(instrs) == 0 {
+        return nil
     }
-    strings.write_string(&e.b, strings.to_string(e.abi_allocas))
-    strings.write_string(&e.b, param_entry)
-    strings.write_string(&e.b, "    br label %b0\n")
-    strings.write_string(&e.b, body)
-    strings.write_string(&e.b, "}\n\n")
+    last := instrs[len(instrs) - 1]
+    #partial switch last.op {
+    case .Br:
+        buf[0] = int(last.then_block)
+        return buf[:1]
+    case .Br_If:
+        buf[0] = int(last.then_block)
+        buf[1] = int(last.else_block)
+        return buf[:2]
+    }
+    return nil
 }
 
 @(private = "file")
 emit_entry_point :: proc(e: ^Emitter, main_ref: ir.Proc_Ref) {
-    p := e.m.procs[main_ref]
-    strings.write_string(&e.b, "define dso_local i32 @main() uwtable {\n")
-    strings.write_string(&e.b, "entry:\n")
-    with_ctx := ir.has_context_param(e.m, p.type)
-    if with_ctx {
+    p  := e.m.procs[main_ref]
+    ft := llvmc.FunctionType(e.t_i32, nil, 0, false)
+    fn := llvmc.AddFunction(e.mod, "main", ft)
+    add_fn_attr(e, fn, .Uwtable, 2)
+    llvmc.PositionBuilderAtEnd(e.b, llvmc.AppendBasicBlockInContext(e.ctx, fn, "entry"))
+    args := make([dynamic]llvmc.ValueRef, context.temp_allocator)
+    if ir.has_context_param(e.m, p.type) {
         // main gets a copy of the default context.
         ctx_t := e.m.globals[e.m.default_context].type
-        align := max(ctx_t.align, 1)
-        strings.write_string(&e.b, "    %ctx = alloca ")
-        write_type(e, ctx_t)
-        fmt.sbprintf(&e.b, ", align %d\n", align)
+        align := u32(max(ctx_t.align, 1))
+        ctx   := llvmc.BuildAlloca(e.b, ty(e, ctx_t), vname(e, "ctx"))
+        llvmc.SetAlignment(ctx, align)
         if ctx_t.size > 0 {
-            fmt.sbprintf(&e.b, "    call void @llvm.memcpy.p0.p0.i64(ptr align %d %%ctx, ptr align %d ", align, align)
-            write_value(e, e.m.default_context, e.m.context_ptr)
-            fmt.sbprintf(&e.b, ", i64 %d, i1 false)\n", ctx_t.size)
+            llvmc.BuildMemCpy(e.b, ctx, align, e.globals[e.m.default_context], align, i64_const(e, i64(ctx_t.size)))
         }
+        append(&args, ctx)
     }
-    strings.write_string(&e.b, is_coldcc(p) ? "    call coldcc void " : "    call void ")
-    write_proc_name(&e.b, p)
-    strings.write_string(&e.b, with_ctx ? "(ptr swiftself %ctx)\n" : "()\n")
-    strings.write_string(&e.b, "    ret i32 0\n")
-    strings.write_string(&e.b, "}\n")
+    sig  := seam_sig(e, p.type)
+    call := llvmc.BuildCall2(e.b, sig.type, e.procs[main_ref], raw_data(args), u32(len(args)), "")
+    if is_coldcc(p) {
+        llvmc.SetInstructionCallConv(call, .Cold)
+    }
+    apply_call_sig(call, sig)
+    llvmc.BuildRet(e.b, llvmc.ConstInt(e.t_i32, 0, false))
 }
 
 @(private = "file")
@@ -830,99 +1241,62 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
     case .Add, .Sub, .Mul, .Div_S, .Div_U, .Div_F, .Rem_S, .Rem_U, .And, .Or, .Xor, .Shl, .Shr_S, .Shr_U:
         emit_binary(e, instr)
     case .Neg:
-        base := int_base(instr.type)
-        fmt.sbprintf(&e.b, "    %%r%d = ", instr.dst)
-        if base.kind == .Float {
-            strings.write_string(&e.b, "fneg ")
-            write_type(e, instr.type)
-            strings.write_byte(&e.b, ' ')
-            write_value(e, instr.args[0], instr.type)
+        x := value(e, instr.args[0], instr.type)
+        if int_base(instr.type).kind == .Float {
+            e.regs[instr.dst] = llvmc.BuildFNeg(e.b, x, rname(e, instr.dst))
         } else {
-            strings.write_string(&e.b, "sub ")
-            write_type(e, instr.type)
-            strings.write_string(&e.b, " 0, ")
-            write_value(e, instr.args[0], instr.type)
+            e.regs[instr.dst] = llvmc.BuildBinOp(e.b, .Sub, llvmc.ConstNull(ty(e, instr.type)), x, rname(e, instr.dst))
         }
-        write_dbg_end(e)
     case .Not:
-        fmt.sbprintf(&e.b, "    %%r%d = xor ", instr.dst)
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[0], instr.type)
-        strings.write_string(&e.b, types.underlying(instr.type).kind == .Bool ? ", 1" : ", -1")
-        write_dbg_end(e)
+        t    := ty(e, instr.type)
+        ones := types.underlying(instr.type).kind == .Bool ? llvmc.ConstInt(t, 1, false) : llvmc.ConstInt(t, max(u64), true)
+        e.regs[instr.dst] = llvmc.BuildBinOp(e.b, .Xor, value(e, instr.args[0], instr.type), ones, rname(e, instr.dst))
     case .Cmp:
         emit_cmp(e, instr)
     case .Trunc, .Zext, .Sext, .F_Trunc, .F_Ext, .S_To_F, .U_To_F, .F_To_S, .F_To_U, .Ptr_To_Int, .Int_To_Ptr, .Ptr_Cast:
         emit_conv(e, instr)
     case .Load:
         if is_mem_type(instr.type) {
-            emit_memcpy(e, fmt.tprintf("%%r%d", instr.dst), addr_text(e, instr.args[0]), instr.type)
+            emit_memcpy(e, e.regs[instr.dst], addr(e, instr.args[0]), instr.type)
             break
         }
-        fmt.sbprintf(&e.b, "    %%r%d = load ", instr.dst)
-        write_type(e, instr.type)
-        strings.write_string(&e.b, ", ptr ")
-        write_addr(e, instr.args[0])
-        fmt.sbprintf(&e.b, ", align %d", max(instr.type.align, 1))
-        write_dbg_end(e)
+        ld := llvmc.BuildLoad2(e.b, ty(e, instr.type), addr(e, instr.args[0]), rname(e, instr.dst))
+        llvmc.SetAlignment(ld, u32(max(instr.type.align, 1)))
+        e.regs[instr.dst] = ld
     case .Store:
         if is_mem_type(instr.type) {
-            emit_copy_value(e, addr_text(e, instr.args[0]), instr.args[1], instr.type)
+            emit_copy_value(e, addr(e, instr.args[0]), instr.args[1], instr.type)
             break
         }
-        strings.write_string(&e.b, "    store ")
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[1], instr.type)
-        strings.write_string(&e.b, ", ptr ")
-        write_addr(e, instr.args[0])
-        fmt.sbprintf(&e.b, ", align %d", max(instr.type.align, 1))
-        write_dbg_end(e)
+        st := llvmc.BuildStore(e.b, value(e, instr.args[1], instr.type), addr(e, instr.args[0]))
+        llvmc.SetAlignment(st, u32(max(instr.type.align, 1)))
     case .Atomic_Load, .Atomic_Store, .Atomic_RMW, .Atomic_Cmpxchg:
         emit_atomic(e, instr)
     case .Fence:
-        fmt.sbprintf(&e.b, "    fence %s%s", instr.index == 1 ? "syncscope(\"singlethread\") " : "", llvm_order(instr.order))
-        write_dbg_end(e)
+        llvmc.BuildFence(e.b, llvm_order(instr.order), instr.index == 1, "")
     case .Cpu_Relax:
-        strings.write_string(&e.b, "    call void @llvm.x86.sse2.pause()")
-        write_dbg_end(e)
+        call_rt(e, .Pause)
     case .Field_Addr:
         base := address_pointee(e, instr.args[0])
-        if base.kind == .Struct && base.fields[instr.index].bit_size > 0 {
+        ptr  := addr(e, instr.args[0])
+        name := rname(e, instr.dst)
+        switch {
+        case base.kind == .Struct && base.fields[instr.index].bit_size > 0:
             // The storage unit of a #bits field is in the padding bytes.
-            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr ", instr.dst)
-            write_addr(e, instr.args[0])
-            fmt.sbprintf(&e.b, ", i64 %d", base.fields[instr.index].offset)
-            write_dbg_end(e)
-            break
+            e.regs[instr.dst] = gep_i8(e, e.b, ptr, base.fields[instr.index].offset, name)
+        case base.kind == .Union:
+            e.regs[instr.dst] = gep_i8(e, e.b, ptr, 0, name)
+        case:
+            field := instr.index
+            if base.kind == .Struct {
+                field = e.structs[e.struct_map[base]].field_indices[instr.index]
+            }
+            idx := [2]llvmc.ValueRef{llvmc.ConstInt(e.t_i32, 0, false), llvmc.ConstInt(e.t_i32, u64(field), false)}
+            e.regs[instr.dst] = llvmc.BuildGEP2(e.b, ty(e, base), ptr, &idx[0], 2, name)
         }
-        if base.kind == .Union {
-            fmt.sbprintf(&e.b, "    %%r%d = getelementptr i8, ptr ", instr.dst)
-            write_addr(e, instr.args[0])
-            strings.write_string(&e.b, ", i64 0")
-            write_dbg_end(e)
-            break
-        }
-        fmt.sbprintf(&e.b, "    %%r%d = getelementptr ", instr.dst)
-        write_type(e, base)
-        strings.write_string(&e.b, ", ptr ")
-        write_addr(e, instr.args[0])
-        if base.kind == .Struct {
-            entry := e.structs[e.struct_map[base]]
-            fmt.sbprintf(&e.b, ", i32 0, i32 %d", entry.field_indices[instr.index])
-        } else {
-            fmt.sbprintf(&e.b, ", i32 0, i32 %d", instr.index)
-        }
-        write_dbg_end(e)
     case .Index_Addr:
-        fmt.sbprintf(&e.b, "    %%r%d = getelementptr ", instr.dst)
-        write_type(e, instr.type)
-        strings.write_string(&e.b, ", ptr ")
-        write_addr(e, instr.args[0])
-        strings.write_string(&e.b, ", i64 ")
-        write_value(e, instr.args[1], types.t_s64)
-        write_dbg_end(e)
+        idx := value(e, instr.args[1], types.t_s64)
+        e.regs[instr.dst] = llvmc.BuildGEP2(e.b, ty(e, instr.type), addr(e, instr.args[0]), &idx, 1, rname(e, instr.dst))
     case .Extract:
         base  := value_type(e, instr.args[0])
         field := emit_elem_ptr(e, value_ptr(e, instr.args[0], base), base, instr.index)
@@ -945,211 +1319,136 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
     case .Print:
         emit_print(e, instr)
     case .Br:
-        fmt.sbprintf(&e.b, "    br label %%b%d", instr.then_block)
-        write_dbg_end(e)
+        llvmc.BuildBr(e.b, e.blocks[instr.then_block])
     case .Br_If:
         emit_br_if(e, instr)
     case .Ret:
         emit_ret(e, instr)
     case .Unreachable:
-        strings.write_string(&e.b, "    unreachable")
-        write_dbg_end(e)
+        llvmc.BuildUnreachable(e.b)
     }
 }
 
 @(private = "file")
-llvm_order :: proc(order: ir.Memory_Order) -> string {
+llvm_order :: proc(order: ir.Memory_Order) -> llvmc.AtomicOrdering {
     switch order {
     case .Relaxed:
-        return "monotonic"
+        return .Monotonic
     case .Acquire:
-        return "acquire"
+        return .Acquire
     case .Release:
-        return "release"
+        return .Release
     case .Acq_Rel:
-        return "acq_rel"
+        return .Acquire_Release
     case .Seq_Cst:
-        return "seq_cst"
+        return .Sequentially_Consistent
     }
-    return ""
+    return .Sequentially_Consistent
 }
 
 @(private = "file")
 emit_atomic :: proc(e: ^Emitter, instr: ir.Instr) {
     t     := instr.op == .Atomic_Cmpxchg ? instr.type.results[0] : instr.type
     base  := int_base(t)
-    align := max(t.size, 1)
+    align := u32(max(t.size, 1))
     order := llvm_order(instr.order)
     #partial switch instr.op {
     case .Atomic_Load:
-        fmt.sbprintf(&e.b, "    %%r%d = load atomic ", instr.dst)
-        write_type(e, t)
-        strings.write_string(&e.b, ", ptr ")
-        write_addr(e, instr.args[0])
-        fmt.sbprintf(&e.b, " %s, align %d", order, align)
-        write_dbg_end(e)
+        ld := llvmc.BuildLoad2(e.b, ty(e, t), addr(e, instr.args[0]), rname(e, instr.dst))
+        llvmc.SetOrdering(ld, order)
+        llvmc.SetAlignment(ld, align)
+        e.regs[instr.dst] = ld
     case .Atomic_Store:
-        strings.write_string(&e.b, "    store atomic ")
-        write_type(e, t)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[1], t)
-        strings.write_string(&e.b, ", ptr ")
-        write_addr(e, instr.args[0])
-        fmt.sbprintf(&e.b, " %s, align %d", order, align)
-        write_dbg_end(e)
+        st := llvmc.BuildStore(e.b, value(e, instr.args[1], t), addr(e, instr.args[0]))
+        llvmc.SetOrdering(st, order)
+        llvmc.SetAlignment(st, align)
     case .Atomic_RMW:
         emit_atomic_rmw(e, instr, t, base, order, align)
     case .Atomic_Cmpxchg:
         // cmpxchg works on integers and pointers: a float compares and stores its bits.
         is_float := base.kind == .Float
-        int_t    := base.size == 4 ? "i32" : "i64"
-        expected := emit_float_bits(e, instr.args[1], t, is_float)
-        desired  := emit_float_bits(e, instr.args[2], t, is_float)
-        pair     := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = cmpxchg %sptr ", pair, instr.index & ir.CMPXCHG_WEAK != 0 ? "weak " : "")
-        write_addr(e, instr.args[0])
-        vt := is_float ? int_t : type_text(e, t)
-        fmt.sbprintf(&e.b, ", %s %s, %s %s %s %s, align %d", vt, expected, vt, desired, order, llvm_order(ir.Memory_Order(instr.index & 0xFF)), align)
-        write_dbg_end(e)
-        pair_type := strings.concatenate({"{ ", vt, ", i1 }"}, context.temp_allocator)
-        old       := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, 0", old, pair_type, pair)
-        write_dbg_end(e)
+        int_t    := base.size == 4 ? e.t_i32 : e.t_i64
+        expected := value(e, instr.args[1], t)
+        desired  := value(e, instr.args[2], t)
         if is_float {
-            bits := old
-            old = next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = bitcast %s %%t%d to ", old, vt, bits)
-            write_type(e, t)
-            write_dbg_end(e)
+            expected = llvmc.BuildCast(e.b, .BitCast, expected, int_t, tname(e))
+            desired = llvmc.BuildCast(e.b, .BitCast, desired, int_t, tname(e))
         }
-        ok := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, 1", ok, pair_type, pair)
-        write_dbg_end(e)
-        ok8 := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = zext i1 %%t%d to i8", ok8, ok)
-        write_dbg_end(e)
-        dst    := fmt.tprintf("%%r%d", instr.dst)
-        old_at := emit_elem_ptr(e, dst, instr.type, 0)
-        ok_at  := emit_elem_ptr(e, dst, instr.type, 1)
-        strings.write_string(&e.b, "    store ")
-        write_type(e, t)
-        fmt.sbprintf(&e.b, " %%t%d, ptr %s", old, old_at)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    store i8 %%t%d, ptr %s", ok8, ok_at)
-        write_dbg_end(e)
+        fail := llvm_order(ir.Memory_Order(instr.index & 0xFF))
+        pair := llvmc.BuildAtomicCmpXchg(e.b, addr(e, instr.args[0]), expected, desired, order, fail, false)
+        llvmc.SetWeak(pair, instr.index & ir.CMPXCHG_WEAK != 0)
+        llvmc.SetAlignment(pair, align)
+        old := llvmc.BuildExtractValue(e.b, pair, 0, tname(e))
+        if is_float {
+            old = llvmc.BuildCast(e.b, .BitCast, old, ty(e, t), tname(e))
+        }
+        ok  := llvmc.BuildExtractValue(e.b, pair, 1, tname(e))
+        ok8 := llvmc.BuildCast(e.b, .ZExt, ok, e.t_i8, tname(e))
+        dst := e.regs[instr.dst]
+        llvmc.BuildStore(e.b, old, emit_elem_ptr(e, dst, instr.type, 0))
+        llvmc.BuildStore(e.b, ok8, emit_elem_ptr(e, dst, instr.type, 1))
     case:
         unreachable()
     }
 }
 
-// The operand as text; a float operand becomes an integer of its size when as_bits is set.
 @(private = "file")
-emit_float_bits :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type, as_bits: bool) -> string {
-    if !as_bits {
-        return value_text(e, val, t)
-    }
-    tmp := next_tmp(e)
-    fmt.sbprintf(&e.b, "    %%t%d = bitcast ", tmp)
-    write_type(e, t)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, val, t)
-    fmt.sbprintf(&e.b, " to %s", t.size == 4 ? "i32" : "i64")
-    write_dbg_end(e)
-    return fmt.tprintf("%%t%d", tmp)
-}
-
-// The text that write_value writes for val.
-@(private = "file")
-value_text :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) -> string {
-    saved := e.b
-    e.b = strings.builder_make(context.temp_allocator)
-    write_value(e, val, t)
-    text := strings.to_string(e.b)
-    e.b = saved
-    return text
-}
-
-// The text that write_type writes for t.
-@(private = "file")
-type_text :: proc(e: ^Emitter, t: ^types.Type) -> string {
-    saved := e.b
-    e.b = strings.builder_make(context.temp_allocator)
-    write_type(e, t)
-    text := strings.to_string(e.b)
-    e.b = saved
-    return text
-}
-
-@(private = "file")
-emit_atomic_rmw :: proc(e: ^Emitter, instr: ir.Instr, t, base: ^types.Type, order: string, align: int) {
+emit_atomic_rmw :: proc(e: ^Emitter, instr: ir.Instr, t, base: ^types.Type, order: llvmc.AtomicOrdering, align: u32) {
     aop := ir.Atomic_Op(instr.index)
+    ptr := addr(e, instr.args[0])
     if base.kind == .Pointer && aop != .Xchg {
         // Pointer arithmetic and compares run on the address as i64.
-        operand: string
+        operand: llvmc.ValueRef
         if aop == .Add || aop == .Sub {
-            operand = value_text(e, instr.args[1], types.t_s64)
+            operand = value(e, instr.args[1], types.t_s64)
         } else {
-            tmp := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = ptrtoint ptr ", tmp)
-            write_value(e, instr.args[1], t)
-            strings.write_string(&e.b, " to i64")
-            write_dbg_end(e)
-            operand = fmt.tprintf("%%t%d", tmp)
+            operand = llvmc.BuildCast(e.b, .PtrToInt, value(e, instr.args[1], t), e.t_i64, tname(e))
         }
-        name: string
+        op: llvmc.AtomicRMWBinOp
         #partial switch aop {
         case .Add:
-            name = "add"
+            op = .Add
         case .Sub:
-            name = "sub"
+            op = .Sub
         case .Min:
-            name = "umin"
+            op = .UMin
         case .Max:
-            name = "umax"
+            op = .UMax
         }
-        old := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = atomicrmw %s ptr ", old, name)
-        write_addr(e, instr.args[0])
-        fmt.sbprintf(&e.b, ", i64 %s %s, align %d", operand, order, align)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%r%d = inttoptr i64 %%t%d to ptr", instr.dst, old)
-        write_dbg_end(e)
+        old := llvmc.BuildAtomicRMW(e.b, op, ptr, operand, order, false)
+        llvmc.SetAlignment(old, align)
+        e.regs[instr.dst] = llvmc.BuildCast(e.b, .IntToPtr, old, e.t_ptr, rname(e, instr.dst))
         return
     }
     float := base.kind == .Float
-    name: string
+    op: llvmc.AtomicRMWBinOp
     switch aop {
     case .Xchg:
-        name = "xchg"
+        op = .Xchg
     case .Add:
-        name = float ? "fadd" : "add"
+        op = float ? .FAdd : .Add
     case .Sub:
-        name = float ? "fsub" : "sub"
+        op = float ? .FSub : .Sub
     case .And:
-        name = "and"
+        op = .And
     case .Or:
-        name = "or"
+        op = .Or
     case .Xor:
-        name = "xor"
+        op = .Xor
     case .Nand:
-        name = "nand"
+        op = .Nand
     case .Min:
-        name = float ? "fmin" : base.signed ? "min" : "umin"
+        op = float ? .FMin : base.signed ? .Min : .UMin
     case .Max:
-        name = float ? "fmax" : base.signed ? "max" : "umax"
+        op = float ? .FMax : base.signed ? .Max : .UMax
     case .Inc_Wrap:
-        name = "uinc_wrap"
+        op = .UInc_Wrap
     case .Dec_Wrap:
-        name = "udec_wrap"
+        op = .UDec_Wrap
     }
-    fmt.sbprintf(&e.b, "    %%r%d = atomicrmw %s ptr ", instr.dst, name)
-    write_addr(e, instr.args[0])
-    strings.write_string(&e.b, ", ")
-    write_type(e, t)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[1], t)
-    fmt.sbprintf(&e.b, " %s, align %d", order, align)
-    write_dbg_end(e)
+    rmw := llvmc.BuildAtomicRMW(e.b, op, ptr, value(e, instr.args[1], t), order, false)
+    llvmc.SetAlignment(rmw, align)
+    e.regs[instr.dst] = rmw
 }
 
 @(private = "file")
@@ -1162,44 +1461,60 @@ emit_binary :: proc(e: ^Emitter, instr: ir.Instr) {
         emit_shift(e, instr)
         return
     }
-    base  := int_base(instr.type)
-    float := base.kind == .Float
-    op: string
+    float := int_base(instr.type).kind == .Float
+    op: llvmc.Opcode
     #partial switch instr.op {
     case .Add:
-        op = float ? "fadd" : "add"
+        op = float ? .FAdd : .Add
     case .Sub:
-        op = float ? "fsub" : "sub"
+        op = float ? .FSub : .Sub
     case .Mul:
-        op = float ? "fmul" : "mul"
+        op = float ? .FMul : .Mul
     case .Div_F:
-        op = "fdiv"
+        op = .FDiv
     case .And:
-        op = "and"
+        op = .And
     case .Or:
-        op = "or"
+        op = .Or
     case .Xor:
-        op = "xor"
+        op = .Xor
     }
-    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
-    write_type(e, instr.type)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[0], instr.type)
-    strings.write_string(&e.b, ", ")
-    write_value(e, instr.args[1], instr.type)
-    write_dbg_end(e)
+    lhs := value(e, instr.args[0], instr.type)
+    rhs := value(e, instr.args[1], instr.type)
+    e.regs[instr.dst] = llvmc.BuildBinOp(e.b, op, lhs, rhs, rname(e, instr.dst))
+}
+
+// The source file string, line and column of a trap at span.
+@(private = "file")
+trap_location :: proc(e: ^Emitter, span: source.Span) -> (file_ptr, line, col: llvmc.ValueRef) {
+    f := e.p != nil && e.p.file != nil ? e.p.file : e.m.file
+    if f == nil {
+        return llvmc.ConstNull(e.t_ptr), i64_const(e, 0), i64_const(e, 0)
+    }
+    lc := source.line_col(f, span.lo)
+    return e.file_strings[e.file_index[f]], i64_const(e, i64(lc.line)), i64_const(e, i64(lc.col))
+}
+
+// Branches to a new trap block when cond is true, else to a new block after it. The builder is left
+// in the trap block; the caller calls the trap procedure and continues in the returned block.
+@(private = "file")
+begin_trap :: proc(e: ^Emitter, cond: llvmc.ValueRef) -> (ok: llvmc.BasicBlockRef) {
+    id   := next_tmp(e)
+    cur  := llvmc.GetInsertBlock(e.b)
+    trap := llvmc.AppendBasicBlockInContext(e.ctx, e.fn, vname(e, "trap.%d", id))
+    ok = llvmc.AppendBasicBlockInContext(e.ctx, e.fn, vname(e, "ok.%d", id))
+    llvmc.MoveBasicBlockAfter(trap, cur)
+    llvmc.MoveBasicBlockAfter(ok, trap)
+    br := llvmc.BuildCondBr(e.b, cond, trap, ok)
+    set_prof(e, br, .Unlikely)
+    llvmc.PositionBuilderAtEnd(e.b, trap)
+    return ok
 }
 
 @(private = "file")
-trap_location :: proc(e: ^Emitter, span: source.Span) -> (file_ptr: string, line: int, col: int) {
-    f := e.p != nil && e.p.file != nil ? e.p.file : e.m.file
-    if f == nil {
-        return "null", 0, 0
-    }
-    lc  := source.line_col(f, span.lo)
-    idx := e.file_index[f]
-    sym := idx == 0 ? "@.seam.file" : fmt.tprintf("@.seam.file.%d", idx)
-    return sym, lc.line, lc.col
+end_trap :: proc(e: ^Emitter, ok: llvmc.BasicBlockRef) {
+    llvmc.BuildUnreachable(e.b)
+    llvmc.PositionBuilderAtEnd(e.b, ok)
 }
 
 // Emits integer division or remainder. Traps on division by zero in all builds,
@@ -1208,16 +1523,16 @@ trap_location :: proc(e: ^Emitter, span: source.Span) -> (file_ptr: string, line
 emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
     base      := int_base(instr.type)
     is_signed := instr.op == .Div_S || instr.op == .Rem_S
-    op: string
+    op: llvmc.Opcode
     #partial switch instr.op {
     case .Div_S:
-        op = "sdiv"
+        op = .SDiv
     case .Div_U:
-        op = "udiv"
+        op = .UDiv
     case .Rem_S:
-        op = "srem"
+        op = .SRem
     case .Rem_U:
-        op = "urem"
+        op = .URem
     }
 
     // Determine whether the divisor is a known constant so safe checks can be skipped.
@@ -1235,29 +1550,15 @@ emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
         }
     }
 
+    t   := ty(e, instr.type)
+    lhs := value(e, instr.args[0], instr.type)
+    rhs := value(e, instr.args[1], instr.type)
     if need_zero_check {
-        t_zero := next_tmp(e)
-        lbl    := next_tmp(e)
-        strings.write_string(&e.b, "    %t")
-        fmt.sbprintf(&e.b, "%d = icmp eq ", t_zero)
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[1], instr.type)
-        strings.write_string(&e.b, ", 0")
-        write_dbg_end(e)
-
-        fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_zero, lbl, lbl)
-        write_prof(e, .Unlikely)
-        write_dbg_end(e)
-
+        zero                := llvmc.BuildICmp(e.b, .EQ, rhs, llvmc.ConstNull(t), tname(e))
+        ok                  := begin_trap(e, zero)
         file_ptr, line, col := trap_location(e, instr.span)
-        fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
-        fmt.sbprintf(&e.b, "    call void @__seam_trap_div_zero(ptr %s, i64 %d, i64 %d)", file_ptr, line, col)
-        write_dbg_end(e)
-        strings.write_string(&e.b, "    unreachable")
-        write_dbg_end(e)
-
-        fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+        call_rt(e, .Trap_Div_Zero, file_ptr, line, col)
+        end_trap(e, ok)
     }
 
     if need_ovf_check {
@@ -1272,53 +1573,13 @@ emit_div_rem :: proc(e: ^Emitter, instr: ir.Instr) {
         case:
             min_val = min(i64)
         }
-        t_min := next_tmp(e)
-        t_m1  := next_tmp(e)
-        t_ovf := next_tmp(e)
-        t_div := next_tmp(e)
-
-        fmt.sbprintf(&e.b, "    %%t%d = icmp eq ", t_min)
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[0], instr.type)
-        fmt.sbprintf(&e.b, ", %d", min_val)
-        write_dbg_end(e)
-
-        fmt.sbprintf(&e.b, "    %%t%d = icmp eq ", t_m1)
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[1], instr.type)
-        strings.write_string(&e.b, ", -1")
-        write_dbg_end(e)
-
-        fmt.sbprintf(&e.b, "    %%t%d = and i1 %%t%d, %%t%d", t_ovf, t_min, t_m1)
-        write_dbg_end(e)
-
+        is_min   := llvmc.BuildICmp(e.b, .EQ, lhs, int_const(e, t, base.size, i128(min_val)), tname(e))
+        is_m1    := llvmc.BuildICmp(e.b, .EQ, rhs, llvmc.ConstInt(t, max(u64), true), tname(e))
+        overflow := llvmc.BuildBinOp(e.b, .And, is_min, is_m1, tname(e))
         // Replace -1 with 1 on min / -1 so sdiv yields min and srem yields 0 without UB.
-        fmt.sbprintf(&e.b, "    %%t%d = select i1 %%t%d, ", t_div, t_ovf)
-        write_type(e, instr.type)
-        strings.write_string(&e.b, " 1, ")
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[1], instr.type)
-        write_dbg_end(e)
-
-        fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[0], instr.type)
-        fmt.sbprintf(&e.b, ", %%t%d", t_div)
-        write_dbg_end(e)
-        return
+        rhs = llvmc.BuildSelect(e.b, overflow, llvmc.ConstInt(t, 1, false), rhs, tname(e))
     }
-
-    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
-    write_type(e, instr.type)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[0], instr.type)
-    strings.write_string(&e.b, ", ")
-    write_value(e, instr.args[1], instr.type)
-    write_dbg_end(e)
+    e.regs[instr.dst] = llvmc.BuildBinOp(e.b, op, lhs, rhs, rname(e, instr.dst))
 }
 
 // Emits an array/slice/string bounds check trap in debug builds. Omitted in release builds.
@@ -1327,41 +1588,15 @@ emit_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
     if e.opts.release {
         return
     }
-    t_lt  := next_tmp(e)
-    t_ge  := next_tmp(e)
-    t_bad := next_tmp(e)
-    lbl   := next_tmp(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = icmp slt i64 ", t_lt)
-    write_value(e, instr.args[0], types.t_s64)
-    strings.write_string(&e.b, ", 0")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = icmp sge i64 ", t_ge)
-    write_value(e, instr.args[0], types.t_s64)
-    strings.write_string(&e.b, ", ")
-    write_value(e, instr.args[1], types.t_s64)
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = or i1 %%t%d, %%t%d", t_bad, t_lt, t_ge)
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
-    write_prof(e, .Unlikely)
-    write_dbg_end(e)
-
+    idx                 := value(e, instr.args[0], types.t_s64)
+    count               := value(e, instr.args[1], types.t_s64)
+    lt                  := llvmc.BuildICmp(e.b, .SLT, idx, i64_const(e, 0), tname(e))
+    ge                  := llvmc.BuildICmp(e.b, .SGE, idx, count, tname(e))
+    bad                 := llvmc.BuildBinOp(e.b, .Or, lt, ge, tname(e))
+    ok                  := begin_trap(e, bad)
     file_ptr, line, col := trap_location(e, instr.span)
-    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
-    fmt.sbprintf(&e.b, "    call void @__seam_trap_bounds(ptr %s, i64 %d, i64 %d, i64 ", file_ptr, line, col)
-    write_value(e, instr.args[0], types.t_s64)
-    strings.write_string(&e.b, ", i64 ")
-    write_value(e, instr.args[1], types.t_s64)
-    strings.write_byte(&e.b, ')')
-    write_dbg_end(e)
-    strings.write_string(&e.b, "    unreachable")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+    call_rt(e, .Trap_Bounds, file_ptr, line, col, idx, count)
+    end_trap(e, ok)
 }
 
 // Emits a slice bounds check trap in debug builds. Omitted in release builds.
@@ -1372,63 +1607,21 @@ emit_slice_bounds_check :: proc(e: ^Emitter, instr: ir.Instr) {
     }
     inclusive := instr.index != 0
     has_count := len(instr.args) == 3
-
-    t_lt0 := next_tmp(e)
-    t_gt  := next_tmp(e)
-    t_b1  := next_tmp(e)
-    t_bad := t_b1
-    lbl   := next_tmp(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = icmp slt i64 ", t_lt0)
-    write_value(e, instr.args[0], types.t_s64)
-    strings.write_string(&e.b, ", 0")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = icmp sgt i64 ", t_gt)
-    write_value(e, instr.args[0], types.t_s64)
-    strings.write_string(&e.b, ", ")
-    write_value(e, instr.args[1], types.t_s64)
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = or i1 %%t%d, %%t%d", t_b1, t_lt0, t_gt)
-    write_dbg_end(e)
-
+    lo        := value(e, instr.args[0], types.t_s64)
+    hi        := value(e, instr.args[1], types.t_s64)
+    lt0       := llvmc.BuildICmp(e.b, .SLT, lo, i64_const(e, 0), tname(e))
+    gt        := llvmc.BuildICmp(e.b, .SGT, lo, hi, tname(e))
+    bad       := llvmc.BuildBinOp(e.b, .Or, lt0, gt, tname(e))
+    count     := i64_const(e, -1)
     if has_count {
-        t_hi := next_tmp(e)
-        t_bad = next_tmp(e)
-        pred := inclusive ? "sge" : "sgt"
-        fmt.sbprintf(&e.b, "    %%t%d = icmp %s i64 ", t_hi, pred)
-        write_value(e, instr.args[1], types.t_s64)
-        strings.write_string(&e.b, ", ")
-        write_value(e, instr.args[2], types.t_s64)
-        write_dbg_end(e)
-
-        fmt.sbprintf(&e.b, "    %%t%d = or i1 %%t%d, %%t%d", t_bad, t_b1, t_hi)
-        write_dbg_end(e)
+        count = value(e, instr.args[2], types.t_s64)
+        above := llvmc.BuildICmp(e.b, inclusive ? .SGE : .SGT, hi, count, tname(e))
+        bad = llvmc.BuildBinOp(e.b, .Or, bad, above, tname(e))
     }
-
-    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
-    write_prof(e, .Unlikely)
-    write_dbg_end(e)
-
+    ok                  := begin_trap(e, bad)
     file_ptr, line, col := trap_location(e, instr.span)
-    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
-    fmt.sbprintf(&e.b, "    call void @__seam_trap_slice_bounds(ptr %s, i64 %d, i64 %d, i64 ", file_ptr, line, col)
-    write_value(e, instr.args[0], types.t_s64)
-    strings.write_string(&e.b, ", i64 ")
-    write_value(e, instr.args[1], types.t_s64)
-    strings.write_string(&e.b, ", i64 ")
-    if has_count {
-        write_value(e, instr.args[2], types.t_s64)
-    } else {
-        strings.write_string(&e.b, "-1")
-    }
-    fmt.sbprintf(&e.b, ", i64 %d)", inclusive ? 1 : 0)
-    write_dbg_end(e)
-    strings.write_string(&e.b, "    unreachable")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+    call_rt(e, .Trap_Slice_Bounds, file_ptr, line, col, lo, hi, count, i64_const(e, inclusive ? 1 : 0))
+    end_trap(e, ok)
 }
 
 // Emits a shift count trap in debug builds. Omitted in release builds.
@@ -1437,127 +1630,70 @@ emit_shift_check :: proc(e: ^Emitter, instr: ir.Instr) {
     if e.opts.release {
         return
     }
-    base  := int_base(instr.type)
-    t_bad := next_tmp(e)
-    lbl   := next_tmp(e)
-
+    base                := int_base(instr.type)
     // Unsigned compare catches both negative signed counts and counts >= bits,
     // because bits <= 64 < 128 fits as a positive value in every integer width.
-    fmt.sbprintf(&e.b, "    %%t%d = icmp uge ", t_bad)
-    write_type(e, instr.type)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[0], instr.type)
-    fmt.sbprintf(&e.b, ", %d", instr.index)
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_bad, lbl, lbl)
-    write_prof(e, .Unlikely)
-    write_dbg_end(e)
-
+    t                   := ty(e, instr.type)
+    bad                 := llvmc.BuildICmp(e.b, .UGE, value(e, instr.args[0], instr.type), llvmc.ConstInt(t, u64(instr.index), false), tname(e))
+    ok                  := begin_trap(e, bad)
     file_ptr, line, col := trap_location(e, instr.span)
-    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
-    w64 := emit_widen_to_i64(e, instr.args[0], base, base.signed)
-    fn  := base.signed ? "@__seam_trap_shift_s64" : "@__seam_trap_shift_u64"
-    fmt.sbprintf(&e.b, "    call void %s(ptr %s, i64 %d, i64 %d, i64 %s, i64 %d)", fn, file_ptr, line, col, w64, instr.index)
-    write_dbg_end(e)
-    strings.write_string(&e.b, "    unreachable")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+    w64                 := emit_widen_to_i64(e, instr.args[0], base, base.signed)
+    call_rt(e, base.signed ? .Trap_Shift_S64 : .Trap_Shift_U64, file_ptr, line, col, w64, i64_const(e, i64(instr.index)))
+    end_trap(e, ok)
 }
 
 @(private = "file")
 emit_assert_check :: proc(e: ^Emitter, instr: ir.Instr) {
-    t_fail := next_tmp(e)
-    lbl    := next_tmp(e)
-
-    fmt.sbprintf(&e.b, "    %%t%d = icmp eq i8 ", t_fail)
-    write_value(e, instr.args[0], types.t_bool)
-    strings.write_string(&e.b, ", 0")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%trap.%d, label %%ok.%d", t_fail, lbl, lbl)
-    write_prof(e, .Unlikely)
-    write_dbg_end(e)
-
+    fail                := llvmc.BuildICmp(e.b, .EQ, value(e, instr.args[0], types.t_bool), llvmc.ConstNull(e.t_i8), tname(e))
+    ok                  := begin_trap(e, fail)
     file_ptr, line, col := trap_location(e, instr.span)
-    fmt.sbprintf(&e.b, "trap.%d:\n", lbl)
-    mp, ml := "null", "0"
+    mp, ml := llvmc.ConstNull(e.t_ptr), i64_const(e, 0)
     if len(instr.args) == 2 {
         mp, ml = emit_string_parts(e, instr.args[1])
     }
-    fmt.sbprintf(&e.b, "    call void @__seam_trap_assert(ptr %s, i64 %d, i64 %d, ptr %s, i64 %s)", file_ptr, line, col, mp, ml)
-    write_dbg_end(e)
-    strings.write_string(&e.b, "    unreachable")
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "ok.%d:\n", lbl)
+    call_rt(e, .Trap_Assert, file_ptr, line, col, mp, ml)
+    end_trap(e, ok)
 }
 
 // Emits shl/ashr/lshr with the shift count masked to 0..<bits so LLVM never produces poison.
 @(private = "file")
 emit_shift :: proc(e: ^Emitter, instr: ir.Instr) {
     base := int_base(instr.type)
-    bits := base.size * 8
-    mask := bits - 1
-    op: string
+    mask := u64(base.size * 8 - 1)
+    op: llvmc.Opcode
     #partial switch instr.op {
     case .Shl:
-        op = "shl"
+        op = .Shl
     case .Shr_S:
-        op = "ashr"
+        op = .AShr
     case .Shr_U:
-        op = "lshr"
+        op = .LShr
     }
-
+    t   := ty(e, instr.type)
+    lhs := value(e, instr.args[0], instr.type)
+    count: llvmc.ValueRef
     if ci, is_const := instr.args[1].(ir.Const_Int); is_const {
-        masked := u64(ci.value) & u64(mask)
-        fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
-        write_type(e, instr.type)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, instr.args[0], instr.type)
-        fmt.sbprintf(&e.b, ", %d", masked)
-        write_dbg_end(e)
-        return
+        count = llvmc.ConstInt(t, u64(ci.value) & mask, false)
+    } else {
+        count = llvmc.BuildBinOp(e.b, .And, value(e, instr.args[1], instr.type), llvmc.ConstInt(t, mask, false), tname(e))
     }
-
-    t_masked := next_tmp(e)
-    fmt.sbprintf(&e.b, "    %%t%d = and ", t_masked)
-    write_type(e, instr.type)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[1], instr.type)
-    fmt.sbprintf(&e.b, ", %d", mask)
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
-    write_type(e, instr.type)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[0], instr.type)
-    fmt.sbprintf(&e.b, ", %%t%d", t_masked)
-    write_dbg_end(e)
+    e.regs[instr.dst] = llvmc.BuildBinOp(e.b, op, lhs, count, rname(e, instr.dst))
 }
 
 @(private = "file")
-emit_string_parts :: proc(e: ^Emitter, arg: ir.Value) -> (ptr_s, len_s: string) {
+emit_string_parts :: proc(e: ^Emitter, arg: ir.Value) -> (ptr, count: llvmc.ValueRef) {
     #partial switch x in arg {
     case ir.String_Ref:
-        s := e.m.strings[x]
-        if len(s) == 0 {
-            return "null", "0"
+        if e.strings[x] == nil {
+            return llvmc.ConstNull(e.t_ptr), i64_const(e, 0)
         }
-        return fmt.tprintf("@.str.%d", x), fmt.tprintf("%d", len(s))
+        return e.strings[x], i64_const(e, i64(len(e.m.strings[x])))
     case ir.Zero:
-        return "null", "0"
+        return llvmc.ConstNull(e.t_ptr), i64_const(e, 0)
     case ir.Reg:
-        t_ptr := next_tmp(e)
-        t_len := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = load ptr, ptr %%r%d", t_ptr, x)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%t%d.p = getelementptr i8, ptr %%r%d, i64 8", t_len, x)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%t%d = load i64, ptr %%t%d.p", t_len, t_len)
-        write_dbg_end(e)
-        return fmt.tprintf("%%t%d", t_ptr), fmt.tprintf("%%t%d", t_len)
+        ptr = llvmc.BuildLoad2(e.b, e.t_ptr, e.regs[x], tname(e))
+        count = llvmc.BuildLoad2(e.b, e.t_i64, gep_i8(e, e.b, e.regs[x], 8, tname(e)), tname(e))
+        return
     }
     unreachable()
 }
@@ -1570,154 +1706,120 @@ emit_cmp :: proc(e: ^Emitter, instr: ir.Instr) {
         bp, bl := emit_string_parts(e, instr.args[1])
         #partial switch instr.cmp {
         case .Eq:
-            fmt.sbprintf(&e.b, "    %%r%d = call i8 @__seam_str_eq(ptr %s, i64 %s, ptr %s, i64 %s)", instr.dst, ap, al, bp, bl)
-            write_dbg_end(e)
+            e.regs[instr.dst] = call_rt(e, .Str_Eq, ap, al, bp, bl, name = rname(e, instr.dst))
             return
         case .Ne:
-            t_eq := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = call i8 @__seam_str_eq(ptr %s, i64 %s, ptr %s, i64 %s)", t_eq, ap, al, bp, bl)
-            write_dbg_end(e)
-            fmt.sbprintf(&e.b, "    %%r%d = xor i8 %%t%d, 1", instr.dst, t_eq)
-            write_dbg_end(e)
+            eq := call_rt(e, .Str_Eq, ap, al, bp, bl, name = tname(e))
+            e.regs[instr.dst] = llvmc.BuildBinOp(e.b, .Xor, eq, llvmc.ConstInt(e.t_i8, 1, false), rname(e, instr.dst))
             return
         }
-        t_cmp := next_tmp(e)
-        t_res := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = call i32 @__seam_str_cmp(ptr %s, i64 %s, ptr %s, i64 %s)", t_cmp, ap, al, bp, bl)
-        write_dbg_end(e)
-        pred: string
+        cmp := call_rt(e, .Str_Cmp, ap, al, bp, bl, name = tname(e))
+        pred: llvmc.IntPredicate
         #partial switch instr.cmp {
         case .Lt_U:
-            pred = "slt"
+            pred = .SLT
         case .Le_U:
-            pred = "sle"
+            pred = .SLE
         case .Gt_U:
-            pred = "sgt"
+            pred = .SGT
         case .Ge_U:
-            pred = "sge"
+            pred = .SGE
         }
-        fmt.sbprintf(&e.b, "    %%t%d = icmp %s i32 %%t%d, 0", t_res, pred, t_cmp)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    %%r%d = zext i1 %%t%d to i8", instr.dst, t_res)
-        write_dbg_end(e)
+        res := llvmc.BuildICmp(e.b, pred, cmp, llvmc.ConstInt(e.t_i32, 0, false), tname(e))
+        e.regs[instr.dst] = llvmc.BuildCast(e.b, .ZExt, res, e.t_i8, rname(e, instr.dst))
         return
     }
-    tmp := next_tmp(e)
+    lhs := value(e, instr.args[0], instr.type)
+    rhs := value(e, instr.args[1], instr.type)
+    res: llvmc.ValueRef
     if base.kind == .Float {
-        pred: string
+        pred: llvmc.RealPredicate
         #partial switch instr.cmp {
         case .Eq:
-            pred = "oeq"
+            pred = .OEQ
         case .Ne:
-            pred = "une"
+            pred = .UNE
         case .Lt_F:
-            pred = "olt"
+            pred = .OLT
         case .Le_F:
-            pred = "ole"
+            pred = .OLE
         case .Gt_F:
-            pred = "ogt"
+            pred = .OGT
         case .Ge_F:
-            pred = "oge"
+            pred = .OGE
         }
-        fmt.sbprintf(&e.b, "    %%t%d = fcmp %s ", tmp, pred)
+        res = llvmc.BuildFCmp(e.b, pred, lhs, rhs, tname(e))
     } else {
-        pred: string
+        pred: llvmc.IntPredicate
         #partial switch instr.cmp {
         case .Eq:
-            pred = "eq"
+            pred = .EQ
         case .Ne:
-            pred = "ne"
+            pred = .NE
         case .Lt_S:
-            pred = "slt"
+            pred = .SLT
         case .Le_S:
-            pred = "sle"
+            pred = .SLE
         case .Gt_S:
-            pred = "sgt"
+            pred = .SGT
         case .Ge_S:
-            pred = "sge"
+            pred = .SGE
         case .Lt_U:
-            pred = "ult"
+            pred = .ULT
         case .Le_U:
-            pred = "ule"
+            pred = .ULE
         case .Gt_U:
-            pred = "ugt"
+            pred = .UGT
         case .Ge_U:
-            pred = "uge"
+            pred = .UGE
         }
-        fmt.sbprintf(&e.b, "    %%t%d = icmp %s ", tmp, pred)
+        res = llvmc.BuildICmp(e.b, pred, lhs, rhs, tname(e))
     }
-    write_type(e, instr.type)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[0], instr.type)
-    strings.write_string(&e.b, ", ")
-    write_value(e, instr.args[1], instr.type)
-    write_dbg_end(e)
-
-    fmt.sbprintf(&e.b, "    %%r%d = zext i1 %%t%d to i8", instr.dst, tmp)
-    write_dbg_end(e)
+    e.regs[instr.dst] = llvmc.BuildCast(e.b, .ZExt, res, e.t_i8, rname(e, instr.dst))
 }
 
 @(private = "file")
 emit_conv :: proc(e: ^Emitter, instr: ir.Instr) {
     arg := instr.args[0]
-    if instr.op == .Ptr_Cast {
-        fmt.sbprintf(&e.b, "    %%r%d = bitcast ptr ", instr.dst)
-        write_addr(e, arg)
-        strings.write_string(&e.b, " to ptr")
-        write_dbg_end(e)
+    #partial switch instr.op {
+    case .Ptr_Cast:
+        e.regs[instr.dst] = addr(e, arg)
         return
-    }
-    if instr.op == .Ptr_To_Int {
-        fmt.sbprintf(&e.b, "    %%r%d = ptrtoint ptr ", instr.dst)
-        write_addr(e, arg)
-        strings.write_string(&e.b, " to ")
-        write_type(e, instr.type)
-        write_dbg_end(e)
+    case .Ptr_To_Int:
+        e.regs[instr.dst] = llvmc.BuildCast(e.b, .PtrToInt, addr(e, arg), ty(e, instr.type), rname(e, instr.dst))
         return
+    case .Trunc, .Zext, .Sext:
+        // A constant integer operand has no source width: it is a constant of the result type.
+        if _, is_ci := arg.(ir.Const_Int); is_ci {
+            e.regs[instr.dst] = value(e, arg, instr.type)
+            return
+        }
     }
-
-    // Constant integer operand to trunc/zext/sext has no source register width;
-    // fold into a width-matched identity add.
-    if _, is_ci := arg.(ir.Const_Int); is_ci && (instr.op == .Trunc || instr.op == .Zext || instr.op == .Sext) {
-        fmt.sbprintf(&e.b, "    %%r%d = add ", instr.dst)
-        write_type(e, instr.type)
-        strings.write_string(&e.b, " 0, ")
-        write_value(e, arg, instr.type)
-        write_dbg_end(e)
-        return
-    }
-
     from := conv_source_type(e, instr)
-    op: string
+    op: llvmc.Opcode
     #partial switch instr.op {
     case .Trunc:
-        op = "trunc"
+        op = .Trunc
     case .Zext:
-        op = "zext"
+        op = .ZExt
     case .Sext:
-        op = "sext"
+        op = .SExt
     case .F_Trunc:
-        op = "fptrunc"
+        op = .FPTrunc
     case .F_Ext:
-        op = "fpext"
+        op = .FPExt
     case .S_To_F:
-        op = "sitofp"
+        op = .SIToFP
     case .U_To_F:
-        op = "uitofp"
+        op = .UIToFP
     case .F_To_S:
-        op = "fptosi"
+        op = .FPToSI
     case .F_To_U:
-        op = "fptoui"
+        op = .FPToUI
     case .Int_To_Ptr:
-        op = "inttoptr"
+        op = .IntToPtr
     }
-    fmt.sbprintf(&e.b, "    %%r%d = %s ", instr.dst, op)
-    write_type(e, from)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, arg, from)
-    strings.write_string(&e.b, " to ")
-    write_type(e, instr.type)
-    write_dbg_end(e)
+    e.regs[instr.dst] = llvmc.BuildCast(e.b, op, value(e, arg, from), ty(e, instr.type), rname(e, instr.dst))
 }
 
 @(private = "file")
@@ -1746,62 +1848,18 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         emit_seam_call(e, instr, callee_type)
         return
     }
+    sig      := c_sig(e, callee_type)
     args     := instr.args[1:]
     ret_kind := Abi_Kind.Direct
     if len(callee_type.results) == 1 {
         ret_kind = abi.ret.kind
     }
 
-    // Copies for C parameters that do not pass directly: the ids of the %t part loads or of the %abi copy.
-    ids  := make([][2]int, len(callee_type.params), context.temp_allocator)
-    sret := -1
+    llargs := make([dynamic]llvmc.ValueRef, 0, len(args) + 1, context.temp_allocator)
+    sret: llvmc.ValueRef
     if ret_kind == .Indirect {
         sret = abi_temp(e, callee_type.results[0])
-    }
-    for t, i in callee_type.params {
-        #partial switch abi.params[i].kind {
-        case .Coerce:
-            ids[i] = emit_load_parts(e, args[i], t, abi.params[i])
-        case .Indirect:
-            ids[i][0] = abi_temp(e, t)
-            emit_store_to_abi(e, args[i], t, fmt.tprintf("%%abi.%d", ids[i][0]))
-        }
-    }
-
-    res := -1
-    strings.write_string(&e.b, "    ")
-    if instr.dst != ir.NO_REG {
-        switch ret_kind {
-        case .Direct:
-            if is_mem_type(instr.type) {
-                res = next_tmp(e)
-                fmt.sbprintf(&e.b, "%%t%d = ", res)
-            } else {
-                fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
-            }
-        case .Coerce:
-            res = next_tmp(e)
-            fmt.sbprintf(&e.b, "%%t%d = ", res)
-        case .Indirect, .Ignore:
-        }
-    }
-    strings.write_string(&e.b, "call ")
-    write_abi_return_type(e, callee_type, abi)
-    if callee_type.c_variadic {
-        // A varargs call names the function type.
-        strings.write_string(&e.b, " (")
-        write_abi_params(e, callee_type, abi, names = false)
-        strings.write_byte(&e.b, ')')
-    }
-    strings.write_byte(&e.b, ' ')
-    write_value(e, instr.args[0], callee_type)
-    strings.write_byte(&e.b, '(')
-    n := 0
-    if sret >= 0 {
-        strings.write_string(&e.b, "ptr sret(")
-        write_type(e, callee_type.results[0])
-        fmt.sbprintf(&e.b, ") align %d %%abi.%d", abi.ret.align, sret)
-        n += 1
+        append(&llargs, sret)
     }
     for arg, i in args {
         // The arguments after the parameters are C varargs.
@@ -1810,150 +1868,59 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
         if i < len(callee_type.params) {
             a = abi.params[i]
         }
-        if a.kind == .Ignore {
-            continue
-        }
-        if n > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        n += 1
         switch a.kind {
-        case .Direct, .Ignore:
-            write_type(e, pt)
-            if a.ext != "" {
-                fmt.sbprintf(&e.b, " %s", a.ext)
-            }
-            strings.write_byte(&e.b, ' ')
-            write_value(e, arg, pt)
+        case .Ignore:
+        case .Direct:
+            append(&llargs, value(e, arg, pt))
         case .Coerce:
-            fmt.sbprintf(&e.b, "%s %%t%d", a.parts[0], ids[i][0])
-            if a.count == 2 {
-                fmt.sbprintf(&e.b, ", %s %%t%d", a.parts[1], ids[i][1])
-            }
+            parts := emit_load_parts(e, arg, pt, a)
+            append(&llargs, ..parts[:a.count])
         case .Indirect:
-            if a.byval {
-                strings.write_string(&e.b, "ptr byval(")
-                write_type(e, pt)
-                fmt.sbprintf(&e.b, ") align %d %%abi.%d", a.align, ids[i][0])
-            } else {
-                fmt.sbprintf(&e.b, "ptr %%abi.%d", ids[i][0])
-            }
+            tmp := abi_temp(e, pt)
+            emit_store_value(e, tmp, arg, pt)
+            append(&llargs, tmp)
         }
     }
-    strings.write_byte(&e.b, ')')
-    write_dbg_end(e)
+
+    name: cstring = ""
+    if instr.dst != ir.NO_REG && !sig.ret_void {
+        name = ret_kind == .Direct && !is_mem_type(instr.type) ? rname(e, instr.dst) : tname(e)
+    }
+    call := llvmc.BuildCall2(e.b, sig.type, value(e, instr.args[0], callee_type), raw_data(llargs), u32(len(llargs)), name)
+    apply_call_sig(call, sig)
 
     if instr.dst == ir.NO_REG {
         return
     }
     #partial switch ret_kind {
     case .Direct:
-        if res >= 0 {
+        if is_mem_type(instr.type) {
             // More than one result: an LLVM struct of the Seam types.
-            fmt.sbprintf(&e.b, "    store %s %%t%d, ptr %%r%d", type_text(e, instr.type), res, instr.dst)
-            write_dbg_end(e)
+            llvmc.BuildStore(e.b, call, e.regs[instr.dst])
+        } else {
+            e.regs[instr.dst] = call
         }
     case .Coerce:
         tmp := abi_temp(e, instr.type)
-        fmt.sbprintf(&e.b, "    store %s %%t%d, ptr %%abi.%d", abi.ret.coerce, res, tmp)
-        write_dbg_end(e)
-        emit_memcpy(e, fmt.tprintf("%%r%d", instr.dst), fmt.tprintf("%%abi.%d", tmp), instr.type)
+        llvmc.BuildStore(e.b, call, tmp)
+        emit_memcpy(e, e.regs[instr.dst], tmp, instr.type)
     case .Indirect:
-        emit_memcpy(e, fmt.tprintf("%%r%d", instr.dst), fmt.tprintf("%%abi.%d", sret), instr.type)
+        emit_memcpy(e, e.regs[instr.dst], sret, instr.type)
     }
 }
 
-// Stores a Seam value to a C argument copy.
+// Loads the parts of the aggregate value v of type t.
 @(private = "file")
-emit_store_to_abi :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, ptr: string) {
-    emit_store_value(e, ptr, v, t)
-}
-
-// The parameters of a Seam procedure definition: the by-reference result addresses, the parameters
-// (a Coerce parameter as its parts %abi.pN.K) and the context.
-@(private = "file")
-write_seam_params :: proc(e: ^Emitter, pt: ^types.Type, abi: ^Seam_Abi) {
-    n := 0
-    sep :: proc(e: ^Emitter, n: ^int) {
-        if n^ > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        n^ += 1
-    }
-    has_ctx := ir.has_context_param(e.m, pt)
-    r       := len(pt.params) + (has_ctx ? 1 : 0)
-    for _, i in pt.results {
-        if ir.result_by_ref(pt, i) {
-            sep(e, &n)
-            fmt.sbprintf(&e.b, "ptr noalias %%r%d", r)
-            r += 1
-        }
-    }
-    for t, i in pt.params {
-        a := abi.params[i]
-        if a.kind == .Coerce {
-            for part, k in a.parts[:a.count] {
-                sep(e, &n)
-                fmt.sbprintf(&e.b, "%s %%abi.p%d.%d", part, i, k)
-            }
-            continue
-        }
-        if a.kind == .Ignore {
-            continue
-        }
-        sep(e, &n)
-        if ir.param_by_ref(pt, i) {
-            strings.write_string(&e.b, "ptr readonly")
-        } else {
-            write_type(e, t)
-        }
-        fmt.sbprintf(&e.b, " %%r%d", i)
-    }
-    if has_ctx {
-        sep(e, &n)
-        // The context is in the dedicated swiftself register (r13 on x86-64).
-        fmt.sbprintf(&e.b, "ptr swiftself %%r%d", len(pt.params))
-    }
-}
-
-// Entry block code of a Seam procedure: makes the parameter registers from the parts.
-@(private = "file")
-emit_seam_param_entry :: proc(e: ^Emitter, p: ^ir.Proc, abi: ^Seam_Abi) {
-    for t, i in p.type.params {
-        a := abi.params[i]
-        if a.kind == .Direct {
-            continue
-        }
-        // An aggregate parameter register is the address of the value.
-        fmt.sbprintf(&e.b, "    %%r%d = alloca ", i)
-        write_mem_alloca_type(e, t)
-        for part, k in a.parts[:a.count] {
-            if k == 0 {
-                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.0, ptr %%r%d\n", part, i, i)
-            } else {
-                fmt.sbprintf(&e.b, "    %%abi.p%d.g = getelementptr i8, ptr %%r%d, i64 8\n", i, i)
-                fmt.sbprintf(&e.b, "    store %s %%abi.p%d.1, ptr %%abi.p%d.g\n", part, i, i)
-            }
-        }
-    }
-}
-
-// Loads the parts of the aggregate value v of type t: the ids of the %t registers.
-@(private = "file")
-emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: Abi_Arg) -> (ids: [2]int) {
+emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: Abi_Arg) -> (parts: [2]llvmc.ValueRef) {
     base  := value_ptr(e, v, t)
-    align := min(max(t.align, 1), 8)
+    align := u32(min(max(t.align, 1), 8))
     for k in 0 ..< a.count {
         ptr := base
         if k > 0 {
-            gep := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 8", gep, base)
-            write_dbg_end(e)
-            ptr = fmt.tprintf("%%t%d", gep)
+            ptr = gep_i8(e, e.b, base, 8, tname(e))
         }
-        ids[k] = next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %s, align %d", ids[k], a.parts[k], ptr, align)
-        write_dbg_end(e)
+        parts[k] = llvmc.BuildLoad2(e.b, part_type(e, a.parts[k]), ptr, tname(e))
+        llvmc.SetAlignment(parts[k], align)
     }
     return
 }
@@ -1961,138 +1928,92 @@ emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: Abi_Arg) ->
 @(private = "file")
 emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
     abi   := proc_seam_abi(e, pt)
+    sig   := seam_sig(e, pt)
     args  := instr.args[1:]
     n_ref := ir.by_ref_result_count(pt)
-    parts := make([][2]int, len(pt.params), context.temp_allocator)
+
+    llargs := make([dynamic]llvmc.ValueRef, 0, sig.n_params, context.temp_allocator)
+    // The destinations of the by-reference results are the last IR arguments and the first LLVM arguments.
+    for dst in args[len(args) - n_ref:] {
+        append(&llargs, addr(e, dst))
+    }
     for t, i in pt.params {
-        if abi.params[i].kind == .Coerce {
-            parts[i] = emit_load_parts(e, args[i], t, abi.params[i])
+        a := abi.params[i]
+        switch {
+        case a.kind == .Coerce:
+            parts := emit_load_parts(e, args[i], t, a)
+            append(&llargs, ..parts[:a.count])
+        case a.kind == .Ignore:
+        case ir.param_by_ref(pt, i):
+            append(&llargs, addr(e, args[i]))
+        case:
+            append(&llargs, value(e, args[i], t))
         }
+    }
+    if ir.has_context_param(e.m, pt) {
+        append(&llargs, value(e, args[len(pt.params)], e.m.context_ptr))
     }
 
     values := ir.value_results(pt)
     // One Direct result is the call itself.
     direct := len(values) == 1 && abi.results[0].kind == .Direct
-    res    := -1
-    strings.write_string(&e.b, "    ")
-    if instr.tail {
-        // A tail call returns the return value of the callee, which has the return type of the caller.
-        if abi.ret_count > 0 {
-            res = next_tmp(e)
-            fmt.sbprintf(&e.b, "%%t%d = ", res)
-        }
-        strings.write_string(&e.b, "musttail ")
-    } else if instr.dst != ir.NO_REG && abi.ret_count > 0 {
-        if direct {
-            fmt.sbprintf(&e.b, "%%r%d = ", instr.dst)
-        } else {
-            res = next_tmp(e)
-            fmt.sbprintf(&e.b, "%%t%d = ", res)
-        }
+    name: cstring = ""
+    if !sig.ret_void && (instr.tail || instr.dst != ir.NO_REG) {
+        name = !instr.tail && direct ? rname(e, instr.dst) : tname(e)
     }
+    callee: llvmc.ValueRef
+    cold := false
     if ref, is_ref := instr.args[0].(ir.Proc_Ref); is_ref {
         // A direct call: a #cold procedure uses coldcc.
-        callee := e.m.procs[ref]
-        fmt.sbprintf(&e.b, "call %s%s ", is_coldcc(callee) ? "coldcc " : "", abi.ret)
-        write_proc_name(&e.b, callee)
+        callee = e.procs[ref]
+        cold = is_coldcc(e.m.procs[ref])
     } else {
-        fmt.sbprintf(&e.b, "call %s ", abi.ret)
-        write_value(e, instr.args[0], pt)
+        callee = value(e, instr.args[0], pt)
     }
-    strings.write_byte(&e.b, '(')
-    n := 0
-    sep :: proc(e: ^Emitter, n: ^int) {
-        if n^ > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        n^ += 1
+    call := llvmc.BuildCall2(e.b, sig.type, callee, raw_data(llargs), u32(len(llargs)), name)
+    if cold {
+        llvmc.SetInstructionCallConv(call, .Cold)
     }
-    // The destinations of the by-reference results are the last IR arguments and the first LLVM arguments.
-    for dst in args[len(args) - n_ref:] {
-        sep(e, &n)
-        strings.write_string(&e.b, "ptr noalias ")
-        write_addr(e, dst)
-    }
-    for t, i in pt.params {
-        a := abi.params[i]
-        if a.kind == .Coerce {
-            for part, k in a.parts[:a.count] {
-                sep(e, &n)
-                fmt.sbprintf(&e.b, "%s %%t%d", part, parts[i][k])
-            }
-            continue
-        }
-        if a.kind == .Ignore {
-            continue
-        }
-        sep(e, &n)
-        if ir.param_by_ref(pt, i) {
-            strings.write_string(&e.b, "ptr readonly ")
-            write_addr(e, args[i])
-            continue
-        }
-        write_type(e, t)
-        strings.write_byte(&e.b, ' ')
-        write_value(e, args[i], t)
-    }
-    if ir.has_context_param(e.m, pt) {
-        sep(e, &n)
-        strings.write_string(&e.b, "ptr swiftself ")
-        write_value(e, args[len(pt.params)], e.m.context_ptr)
-    }
-    strings.write_byte(&e.b, ')')
-    write_dbg_end(e)
+    apply_call_sig(call, sig)
 
     if instr.tail {
-        if res < 0 {
-            strings.write_string(&e.b, "    ret void")
+        // A tail call returns the return value of the callee, which has the return type of the caller.
+        llvmc.SetTailCallKind(call, .Must_Tail)
+        if sig.ret_void {
+            llvmc.BuildRetVoid(e.b)
         } else {
-            fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret, res)
+            llvmc.BuildRet(e.b, call)
         }
-        write_dbg_end(e)
         return
     }
-    if instr.dst == ir.NO_REG || direct || len(values) == 0 {
+    if instr.dst == ir.NO_REG || len(values) == 0 {
+        return
+    }
+    if direct {
+        e.regs[instr.dst] = call
         return
     }
     // The results go to the memory of the destination: a single aggregate or the tuple.
-    dst    := fmt.tprintf("%%r%d", instr.dst)
+    dst    := e.regs[instr.dst]
     single := len(values) == 1
+    multi  := len(abi.ret) > 1
     for t, i in values {
         r     := abi.results[i]
         ptr   := single ? dst : emit_elem_ptr(e, dst, instr.type, i)
-        align := min(max(t.align, 1), 8)
+        align := u32(min(max(t.align, 1), 8))
         #partial switch r.kind {
         case .Direct:
-            val := fmt.tprintf("%%t%d", res)
-            if abi.ret_count > 1 {
-                x := next_tmp(e)
-                fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, %d", x, abi.ret, res, r.first)
-                write_dbg_end(e)
-                val = fmt.tprintf("%%t%d", x)
-            }
-            strings.write_string(&e.b, "    store ")
-            write_type(e, t)
-            fmt.sbprintf(&e.b, " %s, ptr %s", val, ptr)
-            write_dbg_end(e)
+            val := multi ? llvmc.BuildExtractValue(e.b, call, u32(r.first), tname(e)) : call
+            llvmc.BuildStore(e.b, val, ptr)
         case .Coerce:
-            for part, k in r.parts[:r.count] {
-                val := fmt.tprintf("%%t%d", res)
-                if abi.ret_count > 1 {
-                    x := next_tmp(e)
-                    fmt.sbprintf(&e.b, "    %%t%d = extractvalue %s %%t%d, %d", x, abi.ret, res, r.first + k)
-                    write_dbg_end(e)
-                    val = fmt.tprintf("%%t%d", x)
-                }
+            for k in 0 ..< r.count {
+                val      := multi ? llvmc.BuildExtractValue(e.b, call, u32(r.first + k), tname(e)) : call
                 part_ptr := ptr
                 if k > 0 {
-                    gep := next_tmp(e)
-                    fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 8", gep, ptr)
-                    write_dbg_end(e)
-                    part_ptr = fmt.tprintf("%%t%d", gep)
+                    part_ptr = gep_i8(e, e.b, ptr, 8, tname(e))
                 }
-                fmt.sbprintf(&e.b, "    store %s %s, ptr %s, align %d", part, val, part_ptr, align)
-                write_dbg_end(e)
+                st := llvmc.BuildStore(e.b, val, part_ptr)
+                llvmc.SetAlignment(st, align)
             }
         }
     }
@@ -2102,64 +2023,39 @@ emit_seam_call :: proc(e: ^Emitter, instr: ir.Instr, pt: ^types.Type) {
 emit_seam_ret :: proc(e: ^Emitter, instr: ir.Instr) {
     abi    := proc_seam_abi(e, e.p.type)
     values := ir.value_results(e.p.type)
-    if abi.ret_count == 0 {
-        strings.write_string(&e.b, "    ret void")
-        write_dbg_end(e)
+    if len(abi.ret) == 0 {
+        llvmc.BuildRetVoid(e.b)
         return
     }
-    if abi.ret_count == 1 {
+    if len(abi.ret) == 1 {
         for t, i in values {
             r := abi.results[i]
             #partial switch r.kind {
             case .Direct:
-                strings.write_string(&e.b, "    ret ")
-                write_type(e, t)
-                strings.write_byte(&e.b, ' ')
-                write_value(e, instr.args[i], t)
-                write_dbg_end(e)
+                llvmc.BuildRet(e.b, value(e, instr.args[i], t))
                 return
             case .Coerce:
-                ids := emit_load_parts(e, instr.args[i], t, r)
-                fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret, ids[0])
-                write_dbg_end(e)
+                parts := emit_load_parts(e, instr.args[i], t, r)
+                llvmc.BuildRet(e.b, parts[0])
                 return
             }
         }
         unreachable()
     }
-    prev := -1
-    // Starts the line of the next insertvalue into the return value.
-    insert :: proc(e: ^Emitter, abi: ^Seam_Abi, prev: ^int) {
-        cur := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = insertvalue %s ", cur, abi.ret)
-        if prev^ < 0 {
-            strings.write_string(&e.b, "poison, ")
-        } else {
-            fmt.sbprintf(&e.b, "%%t%d, ", prev^)
-        }
-        prev^ = cur
-    }
+    agg := llvmc.GetPoison(ret_type(e, abi.ret))
     for t, i in values {
         r := abi.results[i]
         #partial switch r.kind {
         case .Direct:
-            insert(e, abi, &prev)
-            write_type(e, t)
-            strings.write_byte(&e.b, ' ')
-            write_value(e, instr.args[i], t)
-            fmt.sbprintf(&e.b, ", %d", r.first)
-            write_dbg_end(e)
+            agg = llvmc.BuildInsertValue(e.b, agg, value(e, instr.args[i], t), u32(r.first), tname(e))
         case .Coerce:
-            ids := emit_load_parts(e, instr.args[i], t, r)
-            for part, k in r.parts[:r.count] {
-                insert(e, abi, &prev)
-                fmt.sbprintf(&e.b, "%s %%t%d, %d", part, ids[k], r.first + k)
-                write_dbg_end(e)
+            parts := emit_load_parts(e, instr.args[i], t, r)
+            for k in 0 ..< r.count {
+                agg = llvmc.BuildInsertValue(e.b, agg, parts[k], u32(r.first + k), tname(e))
             }
         }
     }
-    fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret, prev)
-    write_dbg_end(e)
+    llvmc.BuildRet(e.b, agg)
 }
 
 @(private = "file")
@@ -2168,112 +2064,62 @@ emit_print :: proc(e: ^Emitter, instr: ir.Instr) {
     arg := instr.args[0]
     #partial switch t.kind {
     case .String:
-        #partial switch x in arg {
-        case ir.String_Ref:
-            s := e.m.strings[x]
-            if len(s) == 0 {
-                strings.write_string(&e.b, "    call void @__seam_print_str(ptr null, i64 0)")
-            } else {
-                fmt.sbprintf(&e.b, "    call void @__seam_print_str(ptr @.str.%d, i64 %d)", x, len(s))
-            }
-            write_dbg_end(e)
-        case ir.Zero:
-            strings.write_string(&e.b, "    call void @__seam_print_str(ptr null, i64 0)")
-            write_dbg_end(e)
-        case ir.Reg:
-            data, count := emit_string_parts(e, arg)
-            fmt.sbprintf(&e.b, "    call void @__seam_print_str(ptr %s, i64 %s)", data, count)
-            write_dbg_end(e)
-        }
+        data, count := emit_string_parts(e, arg)
+        call_rt(e, .Print_Str, data, count)
     case .Bool:
-        strings.write_string(&e.b, "    call void @__seam_print_bool(i8 ")
-        write_value(e, arg, t)
-        strings.write_byte(&e.b, ')')
-        write_dbg_end(e)
+        call_rt(e, .Print_Bool, value(e, arg, t))
     case .Int:
-        v64 := emit_widen_to_i64(e, arg, t, t.signed)
-        fn  := t.signed ? "@__seam_print_s64" : "@__seam_print_u64"
-        fmt.sbprintf(&e.b, "    call void %s(i64 %s)", fn, v64)
-        write_dbg_end(e)
+        call_rt(e, t.signed ? .Print_S64 : .Print_U64, emit_widen_to_i64(e, arg, t, t.signed))
     case .Float:
-        if t.size == 4 {
-            strings.write_string(&e.b, "    call void @__seam_print_f32(float ")
-        } else {
-            strings.write_string(&e.b, "    call void @__seam_print_f64(double ")
-        }
-        write_value(e, arg, t)
-        strings.write_byte(&e.b, ')')
-        write_dbg_end(e)
+        call_rt(e, t.size == 4 ? .Print_F32 : .Print_F64, value(e, arg, t))
     case .Pointer:
-        strings.write_string(&e.b, "    call void @__seam_print_ptr(ptr ")
-        write_addr(e, arg)
-        strings.write_byte(&e.b, ')')
-        write_dbg_end(e)
+        call_rt(e, .Print_Ptr, addr(e, arg))
     case .Enum:
         backing := t.elem
         v64     := emit_widen_to_i64(e, arg, backing, backing.signed)
-        if t.is_flags {
-            if len(t.members) == 0 {
-                fmt.sbprintf(&e.b, "    call void @__seam_print_enum_flags_u64(i64 %s, ptr null, i64 0)", v64)
-            } else {
-                eid := e.print_enum_id[t]
-                fmt.sbprintf(&e.b, "    call void @__seam_print_enum_flags_u64(i64 %s, ptr @.enum.%d.table, i64 %d)", v64, eid, len(t.members))
-            }
-        } else if len(t.members) == 0 {
-            fn := backing.signed ? "@__seam_print_s64" : "@__seam_print_u64"
-            fmt.sbprintf(&e.b, "    call void %s(i64 %s)", fn, v64)
-        } else {
-            eid := e.print_enum_id[t]
-            fn  := backing.signed ? "@__seam_print_enum_s64" : "@__seam_print_enum_u64"
-            fmt.sbprintf(&e.b, "    call void %s(i64 %s, ptr @.enum.%d.table, i64 %d)", fn, v64, eid, len(t.members))
+        switch {
+        case t.is_flags && len(t.members) == 0:
+            call_rt(e, .Print_Enum_Flags_U64, v64, llvmc.ConstNull(e.t_ptr), i64_const(e, 0))
+        case t.is_flags:
+            call_rt(e, .Print_Enum_Flags_U64, v64, e.print_enums[e.print_enum_id[t]].table, i64_const(e, i64(len(t.members))))
+        case len(t.members) == 0:
+            call_rt(e, backing.signed ? .Print_S64 : .Print_U64, v64)
+        case:
+            table := e.print_enums[e.print_enum_id[t]].table
+            call_rt(e, backing.signed ? .Print_Enum_S64 : .Print_Enum_U64, v64, table, i64_const(e, i64(len(t.members))))
         }
-        write_dbg_end(e)
     }
 }
 
 @(private = "file")
-emit_widen_to_i64 :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type, signed: bool) -> string {
+emit_widen_to_i64 :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type, signed: bool) -> llvmc.ValueRef {
     #partial switch x in val {
     case ir.Zero:
-        return "0"
+        return i64_const(e, 0)
     case ir.Const_Int:
-        bits := enum_member_bits(x.value, t)
-        return fmt.tprintf("%d", bits)
+        return i64_const(e, enum_member_bits(x.value, t))
     case ir.Reg:
         if t.size == 8 {
-            return fmt.tprintf("%%r%d", x)
+            return e.regs[x]
         }
-        tmp := next_tmp(e)
-        op  := signed ? "sext" : "zext"
-        fmt.sbprintf(&e.b, "    %%t%d = %s ", tmp, op)
-        write_type(e, t)
-        fmt.sbprintf(&e.b, " %%r%d to i64", x)
-        write_dbg_end(e)
-        return fmt.tprintf("%%t%d", tmp)
+        return llvmc.BuildCast(e.b, signed ? .SExt : .ZExt, e.regs[x], e.t_i64, tname(e))
     }
     unreachable()
 }
 
 @(private = "file")
 emit_br_if :: proc(e: ^Emitter, instr: ir.Instr) {
+    cond: llvmc.ValueRef
     #partial switch x in instr.args[0] {
     case ir.Reg:
-        tmp := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = trunc i8 %%r%d to i1", tmp, x)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    br i1 %%t%d, label %%b%d, label %%b%d", tmp, instr.then_block, instr.else_block)
-        write_prof(e, instr.weight)
-        write_dbg_end(e)
+        cond = llvmc.BuildCast(e.b, .Trunc, e.regs[x], e.t_i1, tname(e))
     case ir.Const_Int:
-        cond := x.value != 0 ? "true" : "false"
-        fmt.sbprintf(&e.b, "    br i1 %s, label %%b%d, label %%b%d", cond, instr.then_block, instr.else_block)
-        write_prof(e, instr.weight)
-        write_dbg_end(e)
+        cond = llvmc.ConstInt(e.t_i1, x.value != 0 ? 1 : 0, false)
     case ir.Zero:
-        fmt.sbprintf(&e.b, "    br i1 false, label %%b%d, label %%b%d", instr.then_block, instr.else_block)
-        write_prof(e, instr.weight)
-        write_dbg_end(e)
+        cond = llvmc.ConstInt(e.t_i1, 0, false)
     }
+    br := llvmc.BuildCondBr(e.b, cond, e.blocks[instr.then_block], e.blocks[instr.else_block])
+    set_prof(e, br, instr.weight)
 }
 
 @(private = "file")
@@ -2285,55 +2131,38 @@ emit_ret :: proc(e: ^Emitter, instr: ir.Instr) {
     results := ir.value_results(e.p.type)
     switch len(results) {
     case 0:
-        strings.write_string(&e.b, "    ret void")
-        write_dbg_end(e)
+        llvmc.BuildRetVoid(e.b)
     case 1:
-        abi  := proc_c_abi(e, e.p.type)
-        kind := abi.ret.kind
-        switch kind {
+        abi := proc_c_abi(e, e.p.type)
+        switch abi.ret.kind {
         case .Direct:
-            strings.write_string(&e.b, "    ret ")
-            write_type(e, results[0])
-            strings.write_byte(&e.b, ' ')
-            write_value(e, instr.args[0], results[0])
-            write_dbg_end(e)
+            llvmc.BuildRet(e.b, value(e, instr.args[0], results[0]))
         case .Coerce:
             tmp := abi_temp(e, results[0])
-            emit_store_to_abi(e, instr.args[0], results[0], fmt.tprintf("%%abi.%d", tmp))
-            t := next_tmp(e)
-            fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%abi.%d", t, abi.ret.coerce, tmp)
-            write_dbg_end(e)
-            fmt.sbprintf(&e.b, "    ret %s %%t%d", abi.ret.coerce, t)
-            write_dbg_end(e)
+            emit_store_value(e, tmp, instr.args[0], results[0])
+            llvmc.BuildRet(e.b, llvmc.BuildLoad2(e.b, coerce_type(e, abi.ret), tmp, tname(e)))
         case .Indirect:
-            emit_store_to_abi(e, instr.args[0], results[0], "%abi.sret")
-            strings.write_string(&e.b, "    ret void")
-            write_dbg_end(e)
+            emit_store_value(e, e.sret, instr.args[0], results[0])
+            llvmc.BuildRetVoid(e.b)
         case .Ignore:
-            strings.write_string(&e.b, "    ret void")
-            write_dbg_end(e)
+            llvmc.BuildRetVoid(e.b)
         }
     case:
         // More than one result of a #c_call procedure: an LLVM struct of the Seam types, built in memory.
         tuple := types.Type{kind = .Tuple, results = results}
-        ret_t := type_text(e, &tuple)
-        tmp   := e.next_abi
-        e.next_abi += 1
-        fmt.sbprintf(&e.abi_allocas, "    %%abi.%d = alloca %s, align 8\n", tmp, ret_t)
+        ret_t := ty(e, &tuple)
+        tmp   := llvmc.BuildAlloca(e.ab, ret_t, e.names ? "abi" : "")
+        llvmc.SetAlignment(tmp, 8)
         for rt, i in results {
-            emit_store_value(e, emit_elem_ptr(e, fmt.tprintf("%%abi.%d", tmp), &tuple, i), instr.args[i], rt)
+            emit_store_value(e, emit_elem_ptr(e, tmp, &tuple, i), instr.args[i], rt)
         }
-        val := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = load %s, ptr %%abi.%d", val, ret_t, tmp)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    ret %s %%t%d", ret_t, val)
-        write_dbg_end(e)
+        llvmc.BuildRet(e.b, llvmc.BuildLoad2(e.b, ret_t, tmp, tname(e)))
     }
 }
 
 @(private = "file")
 emit_make_tuple :: proc(e: ^Emitter, instr: ir.Instr) {
-    dst := fmt.tprintf("%%r%d", instr.dst)
+    dst := e.regs[instr.dst]
     for rt, i in instr.type.results {
         emit_store_value(e, emit_elem_ptr(e, dst, instr.type, i), instr.args[i], rt)
     }
@@ -2368,244 +2197,298 @@ mark_mem_regs :: proc(e: ^Emitter, p: ^ir.Proc) {
     }
 }
 
-// The type and alignment of the alloca of an aggregate register, without the leading "alloca ".
-// The alignment is at least 8, so the 8-byte parts of the ABI load and store without a smaller alignment.
+// The alloca of an aggregate register in the entry block. The alignment is at least 8, so the
+// 8-byte parts of the ABI load and store without a smaller alignment.
 @(private = "file")
-write_mem_alloca_type :: proc(e: ^Emitter, t: ^types.Type) {
+mem_alloca :: proc(e: ^Emitter, t: ^types.Type, name: cstring) -> llvmc.ValueRef {
     // A tuple has no size in the type table; LLVM lays out its literal struct.
-    if t.size == 0 && types.underlying(t).kind != .Tuple {
-        strings.write_string(&e.b, "i8, align 8\n")
-        return
-    }
-    write_type(e, t)
-    fmt.sbprintf(&e.b, ", align %d\n", max(t.align, 8))
-}
-
-// The text of an address operand.
-@(private = "file")
-addr_text :: proc(e: ^Emitter, v: ir.Value) -> string {
-    b := e.b
-    e.b = strings.builder_make(context.temp_allocator)
-    write_addr(e, v)
-    text := strings.to_string(e.b)
-    e.b = b
-    return text
+    lt := t.size == 0 && types.underlying(t).kind != .Tuple ? e.t_i8 : ty(e, t)
+    a  := llvmc.BuildAlloca(e.ab, lt, name)
+    llvmc.SetAlignment(a, u32(max(t.align, 8)))
+    return a
 }
 
 @(private = "file")
-emit_memcpy :: proc(e: ^Emitter, dst, src: string, t: ^types.Type) {
+emit_memcpy :: proc(e: ^Emitter, dst, src: llvmc.ValueRef, t: ^types.Type) {
     assert(types.underlying(t).kind != .Tuple)
     if t.size == 0 {
         return
     }
-    align := max(t.align, 1)
-    fmt.sbprintf(&e.b, "    call void @llvm.memcpy.p0.p0.i64(ptr align %d %s, ptr align %d %s, i64 %d, i1 false)", align, dst, align, src, t.size)
-    write_dbg_end(e)
+    align := u32(max(t.align, 1))
+    llvmc.BuildMemCpy(e.b, dst, align, src, align, i64_const(e, i64(t.size)))
 }
 
 // Writes the value v of the aggregate type t to the address dst.
 @(private = "file")
-emit_copy_value :: proc(e: ^Emitter, dst: string, v: ir.Value, t: ^types.Type) {
+emit_copy_value :: proc(e: ^Emitter, dst: llvmc.ValueRef, v: ir.Value, t: ^types.Type) {
     if t.size == 0 {
         return
     }
     #partial switch x in v {
     case ir.Reg:
-        emit_memcpy(e, dst, fmt.tprintf("%%r%d", x), t)
+        emit_memcpy(e, dst, e.regs[x], t)
         return
     case ir.Zero:
-        fmt.sbprintf(&e.b, "    call void @llvm.memset.p0.i64(ptr align %d %s, i8 0, i64 %d, i1 false)", max(t.align, 1), dst, t.size)
-        write_dbg_end(e)
+        llvmc.BuildMemSet(e.b, dst, llvmc.ConstNull(e.t_i8), i64_const(e, i64(t.size)), u32(max(t.align, 1)))
         return
     case ir.String_Ref:
         data, count := emit_string_parts(e, v)
-        fmt.sbprintf(&e.b, "    store ptr %s, ptr %s", data, dst)
-        write_dbg_end(e)
-        tmp := next_tmp(e)
-        fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 8", tmp, dst)
-        write_dbg_end(e)
-        fmt.sbprintf(&e.b, "    store i64 %s, ptr %%t%d", count, tmp)
-        write_dbg_end(e)
+        llvmc.BuildStore(e.b, data, dst)
+        llvmc.BuildStore(e.b, count, gep_i8(e, e.b, dst, 8, tname(e)))
         return
     }
     // A constant aggregate.
-    strings.write_string(&e.b, "    store ")
-    write_type(e, t)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, v, t)
-    fmt.sbprintf(&e.b, ", ptr %s, align %d", dst, max(t.align, 1))
-    write_dbg_end(e)
+    st := llvmc.BuildStore(e.b, value(e, v, t), dst)
+    llvmc.SetAlignment(st, u32(max(t.align, 1)))
 }
 
 // Writes the value v of type t to the address dst: a scalar with a store, an aggregate as emit_copy_value.
 @(private = "file")
-emit_store_value :: proc(e: ^Emitter, dst: string, v: ir.Value, t: ^types.Type) {
+emit_store_value :: proc(e: ^Emitter, dst: llvmc.ValueRef, v: ir.Value, t: ^types.Type) {
     if is_mem_type(t) {
         emit_copy_value(e, dst, v, t)
         return
     }
-    strings.write_string(&e.b, "    store ")
-    write_type(e, t)
-    strings.write_byte(&e.b, ' ')
-    write_value(e, v, t)
-    fmt.sbprintf(&e.b, ", ptr %s", dst)
-    write_dbg_end(e)
+    llvmc.BuildStore(e.b, value(e, v, t), dst)
 }
 
 // The address of the memory of the aggregate value v of type t. A constant goes to a new copy.
 @(private = "file")
-value_ptr :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type) -> string {
+value_ptr :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type) -> llvmc.ValueRef {
     if r, is_reg := v.(ir.Reg); is_reg {
-        return fmt.tprintf("%%r%d", r)
+        return e.regs[r]
     }
-    tmp := fmt.tprintf("%%abi.%d", abi_temp(e, t))
+    tmp := abi_temp(e, t)
     emit_copy_value(e, tmp, v, t)
     return tmp
 }
 
 // The address of element i of a tuple, string or slice at ptr.
 @(private = "file")
-emit_elem_ptr :: proc(e: ^Emitter, ptr: string, t: ^types.Type, i: int) -> string {
-    u   := types.underlying(t)
-    tmp := next_tmp(e)
+emit_elem_ptr :: proc(e: ^Emitter, ptr: llvmc.ValueRef, t: ^types.Type, i: int) -> llvmc.ValueRef {
+    u := types.underlying(t)
     if u.kind == .Tuple {
-        fmt.sbprintf(&e.b, "    %%t%d = getelementptr ", tmp)
-        write_type(e, u)
-        fmt.sbprintf(&e.b, ", ptr %s, i32 0, i32 %d", ptr, i)
-    } else {
-        fmt.sbprintf(&e.b, "    %%t%d = getelementptr i8, ptr %s, i64 %d", tmp, ptr, i * 8)
+        idx := [2]llvmc.ValueRef{llvmc.ConstInt(e.t_i32, 0, false), llvmc.ConstInt(e.t_i32, u64(i), false)}
+        return llvmc.BuildGEP2(e.b, ty(e, u), ptr, &idx[0], 2, tname(e))
     }
-    write_dbg_end(e)
-    return fmt.tprintf("%%t%d", tmp)
+    return gep_i8(e, e.b, ptr, i * 8, tname(e))
+}
+
+// getelementptr i8, ptr, i64 offset
+@(private = "file")
+gep_i8 :: proc(e: ^Emitter, b: llvmc.BuilderRef, ptr: llvmc.ValueRef, offset: int, name: cstring) -> llvmc.ValueRef {
+    idx := i64_const(e, i64(offset))
+    return llvmc.BuildGEP2(b, e.t_i8, ptr, &idx, 1, name)
 }
 
 // Loads a value of type t from ptr into register dst: a scalar with a load, an aggregate with memcpy.
 @(private = "file")
-emit_load_to_reg :: proc(e: ^Emitter, dst: ir.Reg, ptr: string, t: ^types.Type) {
+emit_load_to_reg :: proc(e: ^Emitter, dst: ir.Reg, ptr: llvmc.ValueRef, t: ^types.Type) {
     if is_mem_type(t) {
-        emit_memcpy(e, fmt.tprintf("%%r%d", dst), ptr, t)
+        emit_memcpy(e, e.regs[dst], ptr, t)
         return
     }
-    fmt.sbprintf(&e.b, "    %%r%d = load ", dst)
-    write_type(e, t)
-    fmt.sbprintf(&e.b, ", ptr %s", ptr)
-    write_dbg_end(e)
+    e.regs[dst] = llvmc.BuildLoad2(e.b, ty(e, t), ptr, rname(e, dst))
 }
 
+// The LLVM type of a Seam type.
 @(private = "file")
-write_type :: proc(e: ^Emitter, t_in: ^types.Type) {
+ty :: proc(e: ^Emitter, t_in: ^types.Type) -> llvmc.TypeRef {
     t := types.underlying(t_in)
     #partial switch t.kind {
     case .Void:
-        strings.write_string(&e.b, "void")
+        return e.t_void
     case .Bool:
-        strings.write_string(&e.b, "i8")
+        return e.t_i8
     case .Int:
-        fmt.sbprintf(&e.b, "i%d", t.size * 8)
+        return int_type(e, t.size * 8)
     case .Enum:
-        fmt.sbprintf(&e.b, "i%d", t.elem.size * 8)
+        return int_type(e, t.elem.size * 8)
     case .Relative_Ptr:
-        fmt.sbprintf(&e.b, "i%d", t.offset_type.size * 8)
+        return int_type(e, t.offset_type.size * 8)
     case .Float:
-        strings.write_string(&e.b, t.size == 4 ? "float" : "double")
+        return t.size == 4 ? e.t_f32 : e.t_f64
     case .Pointer, .Proc:
-        strings.write_string(&e.b, "ptr")
+        return e.t_ptr
     case .String, .Slice:
-        strings.write_string(&e.b, "{ ptr, i64 }")
+        return e.t_str
     case .Dynamic_Array:
-        strings.write_string(&e.b, "{ ptr, i64, i64, { ptr, ptr } }")
+        return e.t_dyn
     case .Array:
-        fmt.sbprintf(&e.b, "[%d x ", t.len)
-        write_type(e, t.elem)
-        strings.write_byte(&e.b, ']')
+        return llvmc.ArrayType2(ty(e, t.elem), u64(t.len))
     case .Struct, .Union:
-        strings.write_string(&e.b, e.structs[e.struct_map[t]].name)
+        return e.structs[e.struct_map[t]].llvm
     case .Tuple:
-        write_tuple_type(e, t.results)
-    case:
-        unreachable()
+        return tuple_type(e, t.results)
     }
+    unreachable()
 }
 
 @(private = "file")
-write_proc_return_type :: proc(e: ^Emitter, pt: ^types.Type) {
+int_type :: proc(e: ^Emitter, bits: int) -> llvmc.TypeRef {
+    switch bits {
+    case 8:
+        return e.t_i8
+    case 16:
+        return e.t_i16
+    case 32:
+        return e.t_i32
+    case 64:
+        return e.t_i64
+    }
+    return llvmc.IntTypeInContext(e.ctx, u32(bits))
+}
+
+@(private = "file")
+part_type :: proc(e: ^Emitter, p: Part) -> llvmc.TypeRef {
+    switch p.kind {
+    case .Int:
+        return int_type(e, p.bits)
+    case .Float:
+        return e.t_f32
+    case .Double:
+        return e.t_f64
+    case .V2_Float:
+        return llvmc.VectorType(e.t_f32, 2)
+    case .Ptr:
+        return e.t_ptr
+    }
+    unreachable()
+}
+
+// The LLVM type of a Coerce value in memory: its part, or a struct of its two parts.
+@(private = "file")
+coerce_type :: proc(e: ^Emitter, a: Abi_Arg) -> llvmc.TypeRef {
+    if a.count == 1 {
+        return part_type(e, a.parts[0])
+    }
+    return struct_type(e, {part_type(e, a.parts[0]), part_type(e, a.parts[1])})
+}
+
+// The LLVM return type of a Seam procedure: void, one element, or a literal struct of the elements.
+@(private = "file")
+ret_type :: proc(e: ^Emitter, elems: []Part) -> llvmc.TypeRef {
+    switch len(elems) {
+    case 0:
+        return e.t_void
+    case 1:
+        return part_type(e, elems[0])
+    }
+    types := make([]llvmc.TypeRef, len(elems), context.temp_allocator)
+    for p, i in elems {
+        types[i] = part_type(e, p)
+    }
+    return llvmc.StructTypeInContext(e.ctx, raw_data(types), u32(len(types)), false)
+}
+
+@(private = "file")
+proc_return_type :: proc(e: ^Emitter, pt: ^types.Type) -> llvmc.TypeRef {
     results := ir.value_results(pt)
     switch len(results) {
     case 0:
-        strings.write_string(&e.b, "void")
+        return e.t_void
     case 1:
-        write_type(e, results[0])
-    case:
-        write_tuple_type(e, results)
+        return ty(e, results[0])
     }
+    return tuple_type(e, results)
 }
 
 @(private = "file")
-write_tuple_type :: proc(e: ^Emitter, elems: []^types.Type) {
-    strings.write_string(&e.b, "{ ")
+tuple_type :: proc(e: ^Emitter, elems: []^types.Type) -> llvmc.TypeRef {
+    lts := make([]llvmc.TypeRef, len(elems), context.temp_allocator)
     for rt, i in elems {
-        if i > 0 {
-            strings.write_string(&e.b, ", ")
-        }
-        write_type(e, rt)
+        lts[i] = ty(e, rt)
     }
-    strings.write_string(&e.b, " }")
+    return llvmc.StructTypeInContext(e.ctx, raw_data(lts), u32(len(lts)), false)
 }
 
 @(private = "file")
-write_value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) {
+struct_type :: proc(e: ^Emitter, elems: []llvmc.TypeRef) -> llvmc.TypeRef {
+    return llvmc.StructTypeInContext(e.ctx, raw_data(elems), u32(len(elems)), false)
+}
+
+@(private = "file")
+const_struct :: proc(e: ^Emitter, vals: ..llvmc.ValueRef) -> llvmc.ValueRef {
+    return llvmc.ConstStructInContext(e.ctx, raw_data(vals), u32(len(vals)), false)
+}
+
+@(private = "file")
+i64_const :: proc(e: ^Emitter, v: i64) -> llvmc.ValueRef {
+    return llvmc.ConstInt(e.t_i64, u64(v), true)
+}
+
+// An integer constant of the low size bytes of v.
+@(private = "file")
+int_const :: proc(e: ^Emitter, t: llvmc.TypeRef, size: int, v: i128) -> llvmc.ValueRef {
+    raw := u64(v)
+    if size < 8 {
+        raw &= (u64(1) << uint(size * 8)) - 1
+    }
+    return llvmc.ConstInt(t, raw, false)
+}
+
+// The LLVM value of val. t is the Seam type of val; it can be nil for addresses.
+@(private = "file")
+value :: proc(e: ^Emitter, val: ir.Value, t: ^types.Type) -> llvmc.ValueRef {
     switch x in val {
     case ir.Reg:
         // An aggregate register is an address; its value is read with memcpy or field loads.
         assert(t == nil || !is_mem_type(t) || !e.mem_regs[x])
-        fmt.sbprintf(&e.b, "%%r%d", x)
+        if v := e.regs[x]; v != nil {
+            return v
+        }
+        // A use in a block that the first block does not reach, before its definition.
+        return llvmc.GetPoison(ty(e, e.p.reg_types[x]))
     case ir.Slot:
-        fmt.sbprintf(&e.b, "%%s%d", x)
+        return e.slots[x]
     case ir.Global:
-        write_global_name(&e.b, int(x), e.m.globals[x].name)
+        return e.globals[x]
     case ir.Proc_Ref:
-        write_proc_value(e, x)
+        return proc_value(e, x)
     case ir.String_Ref:
-        s := e.m.strings[x]
-        if len(s) == 0 {
-            strings.write_string(&e.b, "zeroinitializer")
-        } else {
-            fmt.sbprintf(&e.b, "{{ ptr @.str.%d, i64 %d }}", x, len(s))
+        if e.strings[x] == nil {
+            return llvmc.ConstNull(e.t_str)
         }
+        return const_struct(e, e.strings[x], i64_const(e, i64(len(e.m.strings[x]))))
     case ir.Zero:
-        #partial switch types.underlying(t).kind {
-        case .Pointer, .Proc:
-            strings.write_string(&e.b, "null")
-        case .Int, .Enum, .Relative_Ptr, .Bool:
-            strings.write_byte(&e.b, '0')
-        case .Float:
-            strings.write_string(&e.b, "0.0")
-        case:
-            strings.write_string(&e.b, "zeroinitializer")
-        }
+        return llvmc.ConstNull(ty(e, t))
     case ir.Const_Int:
-        write_const_int(&e.b, x.value, t)
+        return const_int(e, x.value, t)
     case ir.Const_Float:
-        write_const_float(&e.b, x.value, t)
+        return llvmc.ConstReal(ty(e, t), t.size == 4 ? f64(f32(x.value)) : x.value)
     case ir.Agg_Ref:
-        write_agg_value(e, x)
+        return agg_value(e, x)
     }
+    unreachable()
+}
+
+@(private = "file")
+const_int :: proc(e: ^Emitter, value: i128, t: ^types.Type) -> llvmc.ValueRef {
+    tu := types.underlying(t)
+    #partial switch tu.kind {
+    case .Bool:
+        return llvmc.ConstInt(e.t_i8, value != 0 ? 1 : 0, false)
+    case .Pointer, .Proc:
+        if value == 0 {
+            return llvmc.ConstNull(e.t_ptr)
+        }
+        return llvmc.ConstIntToPtr(llvmc.ConstInt(e.t_i64, u64(value), false), e.t_ptr)
+    }
+    base := int_base(t)
+    return int_const(e, ty(e, base), base.size, value)
 }
 
 // The padding bytes lo..<hi of a constant struct: zero, or the bytes of its #bits fields.
 @(private = "file")
-write_padding_value :: proc(e: ^Emitter, bytes: []byte, lo, hi: int) {
+padding_value :: proc(e: ^Emitter, bytes: []byte, lo, hi: int) -> llvmc.ValueRef {
     if bytes == nil {
-        fmt.sbprintf(&e.b, "[%d x i8] zeroinitializer", hi - lo)
-        return
+        return llvmc.ConstNull(llvmc.ArrayType2(e.t_i8, u64(hi - lo)))
     }
-    fmt.sbprintf(&e.b, "[%d x i8] c\"", hi - lo)
-    write_escaped(&e.b, string(bytes[lo:hi]))
-    strings.write_byte(&e.b, '"')
+    return llvmc.ConstStringInContext2(e.ctx, raw_data(bytes[lo:]), uint(hi - lo), true)
 }
 
 @(private = "file")
-write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
+agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) -> llvmc.ValueRef {
     agg := e.m.aggregates[ref]
     t   := types.underlying(agg.type)
     #partial switch t.kind {
@@ -2616,74 +2499,48 @@ write_agg_value :: proc(e: ^Emitter, ref: ir.Agg_Ref) {
             bytes = make([]byte, t.size, context.temp_allocator)
             encode_const_bytes(e.m, bytes, 0, ref, agg.type)
         }
-        strings.write_string(&e.b, "<{")
+        vals    := make([dynamic]llvmc.ValueRef, context.temp_allocator)
         cur_off := 0
-        first   := true
         for f, i in t.fields {
             if f.bit_size > 0 {
                 continue
             }
             if f.offset > cur_off {
-                strings.write_string(&e.b, first ? " " : ", ")
-                write_padding_value(e, bytes, cur_off, f.offset)
-                first = false
+                append(&vals, padding_value(e, bytes, cur_off, f.offset))
                 cur_off = f.offset
             }
-            strings.write_string(&e.b, first ? " " : ", ")
-            write_type(e, f.type)
-            strings.write_byte(&e.b, ' ')
-            write_value(e, agg.elems[i], f.type)
-            first = false
+            append(&vals, value(e, agg.elems[i], f.type))
             cur_off += f.type.size
         }
         if t.size > cur_off {
-            strings.write_string(&e.b, first ? " " : ", ")
-            write_padding_value(e, bytes, cur_off, t.size)
-            first = false
+            append(&vals, padding_value(e, bytes, cur_off, t.size))
         }
-        if !first {
-            strings.write_byte(&e.b, ' ')
-        }
-        strings.write_string(&e.b, "}>")
+        return llvmc.ConstNamedStruct(ty(e, t), raw_data(vals), u32(len(vals)))
     case .Array:
         if t.len == 0 {
-            strings.write_string(&e.b, "zeroinitializer")
-            return
+            return llvmc.ConstNull(ty(e, t))
         }
-        strings.write_string(&e.b, "[ ")
+        vals := make([]llvmc.ValueRef, len(agg.elems), context.temp_allocator)
         for elem, i in agg.elems {
-            if i > 0 {
-                strings.write_string(&e.b, ", ")
-            }
-            write_type(e, t.elem)
-            strings.write_byte(&e.b, ' ')
-            write_value(e, elem, t.elem)
+            vals[i] = value(e, elem, t.elem)
         }
-        strings.write_string(&e.b, " ]")
+        return llvmc.ConstArray2(ty(e, t.elem), raw_data(vals), u64(len(vals)))
     case .Union:
         if t.size == 0 || len(agg.elems) == 0 {
-            strings.write_string(&e.b, "zeroinitializer")
-            return
+            return llvmc.ConstNull(ty(e, t))
         }
         buf := make([]byte, t.size, context.temp_allocator)
         f   := t.fields[agg.union_field]
         encode_const_bytes(e.m, buf, 0, agg.elems[0], f.type)
-        fmt.sbprintf(&e.b, "<{{ [%d x i8] c\"", t.size)
-        write_escaped(&e.b, string(buf))
-        strings.write_string(&e.b, "\" }}>")
+        bytes := llvmc.ConstStringInContext2(e.ctx, raw_data(buf), uint(len(buf)), true)
+        return llvmc.ConstNamedStruct(ty(e, t), &bytes, 1)
     case .Slice:
         if len(agg.elems) != 2 {
-            strings.write_string(&e.b, "zeroinitializer")
-            return
+            return llvmc.ConstNull(e.t_str)
         }
-        strings.write_string(&e.b, "{ ptr ")
-        write_addr(e, agg.elems[0])
-        strings.write_string(&e.b, ", i64 ")
-        write_value(e, agg.elems[1], types.t_s64)
-        strings.write_string(&e.b, " }")
-    case:
-        strings.write_string(&e.b, "zeroinitializer")
+        return const_struct(e, addr(e, agg.elems[0]), value(e, agg.elems[1], types.t_s64))
     }
+    return llvmc.ConstNull(ty(e, t))
 }
 
 @(private = "file")
@@ -2749,80 +2606,30 @@ encode_const_bytes :: proc(m: ^ir.Module, buf: []byte, offset: int, val: ir.Valu
     }
 }
 
+// The LLVM pointer of an address operand.
 @(private = "file")
-write_addr :: proc(e: ^Emitter, val: ir.Value) {
+addr :: proc(e: ^Emitter, val: ir.Value) -> llvmc.ValueRef {
     #partial switch x in val {
     case ir.Slot:
-        fmt.sbprintf(&e.b, "%%s%d", x)
+        return e.slots[x]
     case ir.Global:
-        write_global_name(&e.b, int(x), e.m.globals[x].name)
+        return e.globals[x]
     case ir.Reg:
-        fmt.sbprintf(&e.b, "%%r%d", x)
+        if v := e.regs[x]; v != nil {
+            return v
+        }
+        return llvmc.GetPoison(e.t_ptr)
     case ir.Proc_Ref:
-        write_proc_value(e, x)
+        return proc_value(e, x)
     case ir.Zero:
-        strings.write_string(&e.b, "null")
+        return llvmc.ConstNull(e.t_ptr)
     case ir.Const_Int:
         if x.value == 0 {
-            strings.write_string(&e.b, "null")
-        } else {
-            fmt.sbprintf(&e.b, "inttoptr (i64 %d to ptr)", i64(u64(x.value)))
+            return llvmc.ConstNull(e.t_ptr)
         }
-    case:
-        unreachable()
+        return llvmc.ConstIntToPtr(llvmc.ConstInt(e.t_i64, u64(x.value), false), e.t_ptr)
     }
-}
-
-@(private = "file")
-write_const_int :: proc(b: ^strings.Builder, value: i128, t: ^types.Type) {
-    tu := types.underlying(t)
-    if tu.kind == .Bool {
-        strings.write_byte(b, value != 0 ? '1' : '0')
-        return
-    }
-    if tu.kind == .Pointer || tu.kind == .Proc {
-        if value == 0 {
-            strings.write_string(b, "null")
-        } else {
-            fmt.sbprintf(b, "inttoptr (i64 %d to ptr)", i64(u64(value)))
-        }
-        return
-    }
-    base := int_base(t)
-    if base.signed {
-        switch base.size {
-        case 1:
-            fmt.sbprintf(b, "%d", i8(u8(value)))
-        case 2:
-            fmt.sbprintf(b, "%d", i16(u16(value)))
-        case 4:
-            fmt.sbprintf(b, "%d", i32(u32(value)))
-        case 8:
-            fmt.sbprintf(b, "%d", i64(u64(value)))
-        }
-    } else {
-        switch base.size {
-        case 1:
-            fmt.sbprintf(b, "%d", u8(value))
-        case 2:
-            fmt.sbprintf(b, "%d", u16(value))
-        case 4:
-            fmt.sbprintf(b, "%d", u32(value))
-        case 8:
-            fmt.sbprintf(b, "%d", u64(value))
-        }
-    }
-}
-
-@(private = "file")
-write_const_float :: proc(b: ^strings.Builder, value: f64, t: ^types.Type) {
-    bits: u64
-    if t.size == 4 {
-        bits = transmute(u64)f64(f32(value))
-    } else {
-        bits = transmute(u64)value
-    }
-    fmt.sbprintf(b, "0x%016X", bits)
+    unreachable()
 }
 
 @(private = "file")
@@ -2898,13 +2705,22 @@ next_tmp :: proc(e: ^Emitter) -> int {
     return id
 }
 
+// The name of a temporary value: %tN, or no name.
 @(private = "file")
-write_proc_name :: proc(b: ^strings.Builder, p: ^ir.Proc) {
-    if p.c_name != "" {
-        fmt.sbprintf(b, "@\"%s\"", p.c_name)
-        return
-    }
-    fmt.sbprintf(b, "@seam.%s", p.name)
+tname :: proc(e: ^Emitter) -> cstring {
+    id := next_tmp(e)
+    return e.names ? fmt.ctprintf("t%d", id) : ""
+}
+
+// The name of a register: %rN, or no name.
+@(private = "file")
+rname :: proc(e: ^Emitter, r: ir.Reg) -> cstring {
+    return e.names ? fmt.ctprintf("r%d", r) : ""
+}
+
+@(private = "file")
+vname :: proc(e: ^Emitter, format: string, args: ..any) -> cstring {
+    return e.names ? fmt.ctprintf(format, ..args) : ""
 }
 
 // True for a #cold Seam procedure: it uses coldcc (preserve_most), so its callers keep their values
@@ -2917,17 +2733,22 @@ is_coldcc :: proc(p: ^ir.Proc) -> bool {
 // A procedure used as a value. A coldcc procedure is used through its wrapper with the default
 // convention, because a call through a procedure value does not know the convention of the callee.
 @(private = "file")
-write_proc_value :: proc(e: ^Emitter, ref: ir.Proc_Ref) {
+proc_value :: proc(e: ^Emitter, ref: ir.Proc_Ref) -> llvmc.ValueRef {
     p := e.m.procs[ref]
     if !is_coldcc(p) {
-        write_proc_name(&e.b, p)
-        return
+        return e.procs[ref]
     }
-    if !e.cold_value_set[ref] {
-        e.cold_value_set[ref] = true
-        append(&e.cold_values, ref)
+    if fn, ok := e.cold_wrappers[ref]; ok {
+        return fn
     }
-    fmt.sbprintf(&e.b, "@seam.%s.value", p.name)
+    sig := seam_sig(e, p.type)
+    fn  := llvmc.AddFunction(e.mod, fmt.ctprintf("seam.%s.value", p.name), sig.type)
+    llvmc.SetLinkage(fn, .Internal)
+    add_fn_attr(e, fn, .Uwtable, 2)
+    apply_sig(fn, sig)
+    e.cold_wrappers[ref] = fn
+    append(&e.cold_values, ref)
+    return fn
 }
 
 // The wrappers of the coldcc procedures used as values: they call the procedure with the same arguments.
@@ -2935,95 +2756,57 @@ write_proc_value :: proc(e: ^Emitter, ref: ir.Proc_Ref) {
 emit_cold_wrappers :: proc(e: ^Emitter) {
     for ref in e.cold_values {
         p   := e.m.procs[ref]
-        abi := proc_seam_abi(e, p.type)
-        out := e.b
-        e.b = strings.builder_make(context.temp_allocator)
-        write_seam_params(e, p.type, abi)
-        params := strings.to_string(e.b)
-        e.b = out
-        fmt.sbprintf(&e.b, "define internal %s @seam.%s.value(%s) uwtable {{\nentry:\n", abi.ret, p.name, params)
-        if abi.ret == "void" {
-            strings.write_string(&e.b, "    tail call coldcc void ")
-            write_proc_name(&e.b, p)
-            fmt.sbprintf(&e.b, "(%s)\n    ret void\n}}\n\n", params)
+        fn  := e.cold_wrappers[ref]
+        sig := seam_sig(e, p.type)
+        if e.names {
+            name_seam_params(e, fn, p.type)
+        }
+        llvmc.PositionBuilderAtEnd(e.b, llvmc.AppendBasicBlockInContext(e.ctx, fn, "entry"))
+        args := make([]llvmc.ValueRef, sig.n_params, context.temp_allocator)
+        for &a, i in args {
+            a = llvmc.GetParam(fn, u32(i))
+        }
+        call := llvmc.BuildCall2(e.b, sig.type, e.procs[ref], raw_data(args), u32(len(args)), sig.ret_void ? "" : vname(e, "v"))
+        llvmc.SetInstructionCallConv(call, .Cold)
+        llvmc.SetTailCallKind(call, .Tail)
+        apply_call_sig(call, sig)
+        if sig.ret_void {
+            llvmc.BuildRetVoid(e.b)
         } else {
-            fmt.sbprintf(&e.b, "    %%v = tail call coldcc %s ", abi.ret)
-            write_proc_name(&e.b, p)
-            fmt.sbprintf(&e.b, "(%s)\n    ret %s %%v\n}}\n\n", params, abi.ret)
+            llvmc.BuildRet(e.b, call)
         }
     }
 }
 
 @(private = "file")
-write_global_name :: proc(b: ^strings.Builder, idx: int, name: string) {
-    fmt.sbprintf(b, "@seam.g.%d.%s", idx, name)
-}
-
-@(private = "file")
-write_escaped :: proc(b: ^strings.Builder, s: string) {
-    for i in 0 ..< len(s) {
-        ch := s[i]
-        if ch == '\\' {
-            strings.write_string(b, "\\\\")
-        } else if ch >= 0x20 && ch <= 0x7E && ch != '"' {
-            strings.write_byte(b, ch)
-        } else {
-            fmt.sbprintf(b, "\\%02X", ch)
-        }
-    }
-}
-
-@(private = "file")
-get_prof_id :: proc(e: ^Emitter, w: ir.Branch_Weight) -> int {
+set_prof :: proc(e: ^Emitter, br: llvmc.ValueRef, w: ir.Branch_Weight) {
+    node: llvmc.ValueRef
     switch w {
     case .None:
-        return -1
-    case .Likely:
-        if e.prof_likely_id < 0 {
-            e.prof_likely_id = e.next_md
-            e.next_md += 1
-        }
-        return e.prof_likely_id
-    case .Unlikely:
-        if e.prof_unlikely_id < 0 {
-            e.prof_unlikely_id = e.next_md
-            e.next_md += 1
-        }
-        return e.prof_unlikely_id
-    }
-    return -1
-}
-
-@(private = "file")
-write_prof :: proc(e: ^Emitter, w: ir.Branch_Weight) {
-    if id := get_prof_id(e, w); id >= 0 {
-        fmt.sbprintf(&e.b, ", !prof !%d", id)
-    }
-}
-
-@(private = "file")
-emit_prof_metadata :: proc(e: ^Emitter) {
-    if e.prof_likely_id < 0 && e.prof_unlikely_id < 0 {
         return
+    case .Likely:
+        if e.prof_likely == nil {
+            e.prof_likely = branch_weights(e, 2000, 1)
+        }
+        node = e.prof_likely
+    case .Unlikely:
+        if e.prof_unlikely == nil {
+            e.prof_unlikely = branch_weights(e, 1, 2000)
+        }
+        node = e.prof_unlikely
     }
-    if !e.debug_enabled {
-        strings.write_byte(&e.b, '\n')
-    }
-    if e.prof_likely_id >= 0 {
-        fmt.sbprintf(&e.b, "!%d = !{{!\"branch_weights\", i32 2000, i32 1}}\n", e.prof_likely_id)
-    }
-    if e.prof_unlikely_id >= 0 {
-        fmt.sbprintf(&e.b, "!%d = !{{!\"branch_weights\", i32 1, i32 2000}}\n", e.prof_unlikely_id)
-    }
+    llvmc.SetMetadata(br, e.prof_kind, node)
 }
 
 @(private = "file")
-write_dbg_end :: proc(e: ^Emitter) {
-    if e.cur_dbg_id > 0 {
-        fmt.sbprintf(&e.b, ", !dbg !%d\n", e.cur_dbg_id)
-    } else {
-        strings.write_byte(&e.b, '\n')
+branch_weights :: proc(e: ^Emitter, then_weight, else_weight: u64) -> llvmc.ValueRef {
+    name := "branch_weights"
+    mds  := [3]llvmc.MetadataRef{
+        llvmc.MDStringInContext2(e.ctx, raw_data(name), len(name)),
+        llvmc.ValueAsMetadata(llvmc.ConstInt(e.t_i32, then_weight, false)),
+        llvmc.ValueAsMetadata(llvmc.ConstInt(e.t_i32, else_weight, false)),
     }
+    return llvmc.MetadataAsValue(e.ctx, llvmc.MDNodeInContext2(e.ctx, &mds[0], 3))
 }
 
 @(private = "file")
@@ -3044,55 +2827,48 @@ collect_source_files :: proc(e: ^Emitter) {
     }
 }
 
+// The compile unit, one file per source file, one subprogram per defined procedure and the module flags.
 @(private = "file")
-init_debug_ids :: proc(e: ^Emitter) {
-    // Fixed IDs:
-    // !0 = DICompileUnit
-    // !1 = DIFile (entry file)
-    // !2 = Debug format module flag (CodeView or Dwarf Version)
-    // !3 = Debug Info Version
-    // !4 = uwtable module flag
-    // !5 = DISubroutineType (empty)
-    // !6 = empty metadata tuple !{}
-    e.cu_id = 0
-    e.file_id = 1
-    e.sub_type_id = 5
-    e.empty_md_id = 6
-    e.next_md = 7
-
-    e.file_md_ids = make([]int, len(e.source_files), context.temp_allocator)
-    if len(e.source_files) > 0 {
-        e.file_md_ids[0] = e.file_id
+init_debug :: proc(e: ^Emitter) {
+    e.dib = llvmc.CreateDIBuilder(e.mod)
+    e.file_mds = make([]llvmc.MetadataRef, len(e.source_files), context.temp_allocator)
+    for f, i in e.source_files {
+        e.file_mds[i] = di_file(e, f.path)
     }
-    for i in 1 ..< len(e.source_files) {
-        e.file_md_ids[i] = e.next_md
-        e.next_md += 1
-    }
+    producer := "seam"
+    llvmc.DIBuilderCreateCompileUnit(e.dib, .C11, e.file_mds[0], raw_data(producer), len(producer), b32(e.opts.release), nil, 0, 0, nil, 0, .Full, 0, false, false, nil, 0, nil, 0)
 
-    e.proc_sp_ids = make([]int, len(e.m.procs), context.temp_allocator)
-    for i in 0 ..< len(e.m.procs) {
-        e.proc_sp_ids[i] = e.next_md
-        e.next_md += 1
+    use_codeview := e.opts.debug_format == .CodeView || (e.opts.debug_format == .Default && ODIN_OS == .Windows)
+    if use_codeview {
+        module_flag(e, .Warning, "CodeView", 1)
+    } else {
+        module_flag(e, .Warning, "Dwarf Version", 5)
+    }
+    module_flag(e, .Warning, "Debug Info Version", 3)
+    module_flag(e, .Warning, "uwtable", 2)
+
+    sub_type := llvmc.DIBuilderCreateSubroutineType(e.dib, e.file_mds[0], nil, 0, 0)
+    e.proc_sps = make([]llvmc.MetadataRef, len(e.m.procs), context.temp_allocator)
+    for p, i in e.m.procs {
+        if ir.is_foreign(p) {
+            continue
+        }
+        pf      := p.file != nil ? p.file : e.m.file
+        file    := e.file_mds[e.file_index[pf]]
+        line    := u32(source.line_col(pf, p.span.lo).line)
+        name    := p.debug_name != "" ? p.debug_name : p.name
+        linkage := p.export ? p.c_name : fmt.tprintf("seam.%s", p.name)
+        e.proc_sps[i] = llvmc.DIBuilderCreateFunction(e.dib, file, raw_data(name), len(name), raw_data(linkage), len(linkage), file, line, sub_type, !p.export, true, line, 0, b32(e.opts.release))
     }
 }
 
 @(private = "file")
-get_loc_id :: proc(e: ^Emitter, sp_id: int, span: source.Span) -> int {
-    f   := e.p != nil && e.p.file != nil ? e.p.file : e.m.file
-    lc  := source.line_col(f, span.lo)
-    key := Loc_Key{sp_id = sp_id, line = lc.line, col = lc.col}
-    if id, exists := e.loc_map[key]; exists {
-        return id
-    }
-    id := e.next_md
-    e.next_md += 1
-    e.loc_map[key] = id
-    append(&e.locs, Loc_Entry{id = id, sp_id = sp_id, line = lc.line, col = lc.col})
-    return id
+module_flag :: proc(e: ^Emitter, behavior: llvmc.ModuleFlagBehavior, key: string, v: u64) {
+    llvmc.AddModuleFlag(e.mod, behavior, raw_data(key), len(key), llvmc.ValueAsMetadata(llvmc.ConstInt(e.t_i32, v, false)))
 }
 
 @(private = "file")
-write_di_file :: proc(e: ^Emitter, md_id: int, path: string) {
+di_file :: proc(e: ^Emitter, path: string) -> llvmc.MetadataRef {
     file_path := path
     if os.exists(file_path) {
         if abs, err := os.get_absolute_path(file_path, context.temp_allocator); err == nil {
@@ -3109,57 +2885,18 @@ write_di_file :: proc(e: ^Emitter, md_id: int, path: string) {
             dir = dir[:len(dir) - 1]
         }
     }
-    fmt.sbprintf(&e.b, "!%d = !DIFile(filename: \"", md_id)
-    write_escaped(&e.b, name)
-    strings.write_string(&e.b, "\", directory: \"")
-    write_escaped(&e.b, dir)
-    strings.write_string(&e.b, "\")\n")
+    return llvmc.DIBuilderCreateFile(e.dib, raw_data(name), len(name), raw_data(dir), len(dir))
 }
 
 @(private = "file")
-emit_debug_metadata :: proc(e: ^Emitter) {
-    use_codeview := e.opts.debug_format == .CodeView || (e.opts.debug_format == .Default && ODIN_OS == .Windows)
-
-    strings.write_string(&e.b, "\n!llvm.dbg.cu = !{!0}\n")
-    strings.write_string(&e.b, "!llvm.module.flags = !{!2, !3, !4}\n\n")
-    fmt.sbprintf(&e.b, "!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: \"seam\", isOptimized: %s, runtimeVersion: 0, emissionKind: FullDebug)\n", e.opts.release ? "true" : "false")
-    write_di_file(e, 1, e.source_files[0].path)
-    if use_codeview {
-        strings.write_string(&e.b, "!2 = !{i32 2, !\"CodeView\", i32 1}\n")
-    } else {
-        strings.write_string(&e.b, "!2 = !{i32 7, !\"Dwarf Version\", i32 5}\n")
+get_loc :: proc(e: ^Emitter, span: source.Span) -> llvmc.MetadataRef {
+    f   := e.p.file != nil ? e.p.file : e.m.file
+    lc  := source.line_col(f, span.lo)
+    key := Loc_Key{sp = e.proc_idx, line = lc.line, col = lc.col}
+    if loc, exists := e.locs[key]; exists {
+        return loc
     }
-    strings.write_string(&e.b, "!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n")
-    strings.write_string(&e.b, "!4 = !{i32 7, !\"uwtable\", i32 2}\n")
-    strings.write_string(&e.b, "!5 = !DISubroutineType(types: !6)\n")
-    strings.write_string(&e.b, "!6 = !{}\n")
-
-    for i in 1 ..< len(e.source_files) {
-        write_di_file(e, e.file_md_ids[i], e.source_files[i].path)
-    }
-
-    for p, i in e.m.procs {
-        if ir.is_foreign(p) {
-            continue
-        }
-        pf   := p.file != nil ? p.file : e.m.file
-        f_md := e.file_md_ids[e.file_index[pf]]
-        lc   := source.line_col(pf, p.span.lo)
-        disp := p.debug_name != "" ? p.debug_name : p.name
-        fmt.sbprintf(&e.b, "!%d = distinct !DISubprogram(name: \"", e.proc_sp_ids[i])
-        write_escaped(&e.b, disp)
-        if p.export {
-            strings.write_string(&e.b, "\", linkageName: \"")
-            write_escaped(&e.b, p.c_name)
-        } else {
-            strings.write_string(&e.b, "\", linkageName: \"seam.")
-            write_escaped(&e.b, p.name)
-        }
-        flags := p.export ? "DISPFlagDefinition" : "DISPFlagLocalToUnit | DISPFlagDefinition"
-        fmt.sbprintf(&e.b, "\", scope: !%d, file: !%d, line: %d, type: !5, scopeLine: %d, spFlags: %s, unit: !0, retainedNodes: !6)\n", f_md, f_md, lc.line, lc.line, flags)
-    }
-
-    for loc in e.locs {
-        fmt.sbprintf(&e.b, "!%d = !DILocation(line: %d, column: %d, scope: !%d)\n", loc.id, loc.line, loc.col, loc.sp_id)
-    }
+    loc := llvmc.DIBuilderCreateDebugLocation(e.ctx, u32(lc.line), u32(lc.col), e.proc_sps[e.proc_idx], nil)
+    e.locs[key] = loc
+    return loc
 }

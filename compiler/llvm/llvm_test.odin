@@ -161,7 +161,7 @@ main :: () {
 
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .CodeView})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .CodeView})
     testing.expect(t, ok)
 
     // Explicit padding between a (u8) and b (s32), plus trailing padding after c (u8) to align 4 -> size 12.
@@ -169,7 +169,7 @@ main :: () {
     testing.expect(t, strings.contains(ll, "private unnamed_addr constant"))
     testing.expect(t, strings.contains(ll, "alloca %struct.Padded, align 4"))
     testing.expect(t, strings.contains(ll, "zeroinitializer"))
-    testing.expect(t, strings.contains(ll, "define dso_local i32 @main()"))
+    testing.expect(t, strings.contains(ll, "define i32 @main()"))
     testing.expect(t, strings.contains(ll, "call void @seam.main(ptr swiftself %ctx)"))
     testing.expect(t, strings.contains(ll, "!DICompileUnit("))
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"pad.sm\""))
@@ -177,7 +177,7 @@ main :: () {
     testing.expect(t, strings.contains(ll, "!DILocation("))
     testing.expect(t, strings.contains(ll, "!\"CodeView\", i32 1"))
 
-    ll_dwarf, ok_d := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .DWARF})
+    ll_dwarf, ok_d := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .DWARF})
     testing.expect(t, ok_d)
     testing.expect(t, strings.contains(ll_dwarf, "!\"Dwarf Version\", i32 5"))
 }
@@ -207,7 +207,7 @@ main :: () {
 `)
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true})
     testing.expect(t, ok)
     expect :: proc(t: ^testing.T, ll, s: string, loc := #caller_location) {
         testing.expectf(t, strings.contains(ll, s), "missing %q", s, loc = loc)
@@ -235,7 +235,7 @@ main :: () {
 `)
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true})
     testing.expect(t, ok)
     expect :: proc(t: ^testing.T, ll, s: string, loc := #caller_location) {
         testing.expectf(t, strings.contains(ll, s), "missing %q", s, loc = loc)
@@ -256,7 +256,7 @@ invalid_main_reports_error :: proc(t: ^testing.T) {
     m1 := compile_to_ir(t, "helper :: () {}\n")
     d1: diag.Diagnostics
     diag.init(&d1)
-    _, ok1 := emit_module(m1, &d1)
+    _, ok1 := emit_module_text(m1, &d1)
     testing.expect(t, !ok1)
     testing.expect(t, d1.error_count == 1)
     testing.expect(t, strings.contains(d1.list[0].message, "no 'main' procedure"))
@@ -264,7 +264,7 @@ invalid_main_reports_error :: proc(t: ^testing.T) {
     m2 := compile_to_ir(t, "main :: (x: s64) { print(\"%\", x); }\n")
     d2: diag.Diagnostics
     diag.init(&d2)
-    _, ok2 := emit_module(m2, &d2)
+    _, ok2 := emit_module_text(m2, &d2)
     testing.expect(t, !ok2)
     testing.expect(t, d2.error_count == 1)
     testing.expect(t, strings.contains(d2.list[0].message, "'main' must have no parameters"))
@@ -827,10 +827,10 @@ main :: () {
     m := compile_to_ir(t, oob_array, "oob_rel.sm")
     d: diag.Diagnostics
     diag.init(&d)
-    ll_dbg, ok_dbg := emit_module(m, &d, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
+    ll_dbg, ok_dbg := emit_module_text(m, &d, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
     testing.expect(t, ok_dbg)
     testing.expect(t, strings.contains(ll_dbg, "call void @__seam_trap_bounds("))
-    ll_rel, ok_rel := emit_module(m, &d, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})
+    ll_rel, ok_rel := emit_module_text(m, &d, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})
     testing.expect(t, ok_rel)
     testing.expect(t, !strings.contains(ll_rel, "call void @__seam_trap_bounds("))
 }
@@ -916,7 +916,7 @@ multi_file_debug_info_and_traps :: proc(t: ^testing.T) {
     testing.expect_value(t, diags.error_count, 0)
     m := lower.lower_file(file, checked)
 
-    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, release = false})
     testing.expect(t, ok)
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"main.sm\""))
     testing.expect(t, strings.contains(ll, "!DIFile(filename: \"Mod.sm\""))
@@ -989,7 +989,7 @@ main :: () {
     for debug_mode in ([?]bool{true, false}) {
         diags: diag.Diagnostics
         diag.init(&diags)
-        ll, ok := emit_module(m, &diags, Emit_Options{
+        ll, ok := emit_module_text(m, &diags, Emit_Options{
             emit_entry_point = true,
             emit_debug       = debug_mode,
             release          = !debug_mode,
@@ -997,11 +997,13 @@ main :: () {
         testing.expect(t, ok)
 
         // Cold attribute on #cold proc and trap declarations.
-        testing.expect(t, strings.contains(ll, "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) uwtable cold"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) cold noreturn"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) cold noreturn"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) cold noreturn"))
+        testing.expect(t, strings.contains(ll, "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) #2"))
+        testing.expect(t, strings.contains(ll, "attributes #2 = { cold uwtable }"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) #0"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) #0"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) #0"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) #0"))
+        testing.expect(t, strings.contains(ll, "attributes #0 = { cold noreturn }"))
 
         // Branch weights metadata emitted in both debug and release builds.
         testing.expect(t, strings.contains(ll, "!{!\"branch_weights\", i32 2000, i32 1}"))
@@ -1092,15 +1094,15 @@ main :: () {
     m   := compile_to_ir(t, src, "generics_dbg.sm")
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{
+    ll, ok := emit_module_text(m, &diags, Emit_Options{
         emit_entry_point = true,
         emit_debug       = true,
     })
     testing.expect(t, ok)
 
-    testing.expect(t, strings.contains(ll, "%struct.TypedBuffer$s32 = type <{"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.id$s64(i64 %r0, ptr swiftself %r1)"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.bufCount$s32(ptr %r0, ptr swiftself %r1)"))
+    testing.expect(t, strings.contains(ll, `%"struct.TypedBuffer$s32" = type <{`))
+    testing.expect(t, strings.contains(ll, `define internal i64 @"seam.id$s64"(i64 %r0, ptr swiftself %r1)`))
+    testing.expect(t, strings.contains(ll, `define internal i64 @"seam.bufCount$s32"(ptr %r0, ptr swiftself %r1)`))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "id(s64)", linkageName: "seam.id$s64"`))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "bufCount(s32)", linkageName: "seam.bufCount$s32"`))
 
@@ -1145,23 +1147,23 @@ c_abi_sys_v_signatures :: proc(t: ^testing.T) {
     m := compile_to_ir(t, C_ABI_SOURCE)
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{c_target = .Sys_V})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{c_target = .Sys_V})
     testing.expect(t, ok)
     expected := []string{
-        `declare i24 @"make_S3"(i32)`,
-        `declare i32 @"check_S3"(i24, i32)`,
-        `declare { <2 x float>, float } @"make_F3"(i32)`,
-        `declare i32 @"check_F3"(<2 x float>, float, i32)`,
-        `declare { double, i32 } @"make_DI"(i32)`,
-        `declare i32 @"check_DI"(double, i32, i32)`,
-        `declare { <2 x float>, double } @"make_FD"(i32)`,
-        `declare i32 @"check_FD"(<2 x float>, double, i32)`,
-        `declare void @"make_I24"(ptr sret(%struct.I24) align 8, i32)`,
-        `declare i32 @"check_I24"(ptr byval(%struct.I24) align 8, i32)`,
-        `declare i32 @"check_U4"(i32)`,
-        `declare void @"empty"(i32)`,
-        `declare signext i8 @"small"(i8 zeroext, i16 signext, i8 zeroext)`,
-        `declare i64 @"many"(i64, i64, i64, i64, i64, i64, ptr byval(%struct.I16) align 8, double, double, i64, double, ptr byval(%struct.I16) align 8)`,
+        `declare i24 @make_S3(i32)`,
+        `declare i32 @check_S3(i24, i32)`,
+        `declare { <2 x float>, float } @make_F3(i32)`,
+        `declare i32 @check_F3(<2 x float>, float, i32)`,
+        `declare { double, i32 } @make_DI(i32)`,
+        `declare i32 @check_DI(double, i32, i32)`,
+        `declare { <2 x float>, double } @make_FD(i32)`,
+        `declare i32 @check_FD(<2 x float>, double, i32)`,
+        `declare void @make_I24(ptr sret(%struct.I24) align 8, i32)`,
+        `declare i32 @check_I24(ptr byval(%struct.I24) align 8, i32)`,
+        `declare i32 @check_U4(i32)`,
+        `declare void @empty(i32)`,
+        `declare signext i8 @small(i8 zeroext, i16 signext, i8 zeroext)`,
+        `declare i64 @many(i64, i64, i64, i64, i64, i64, ptr byval(%struct.I16) align 8, double, double, i64, double, ptr byval(%struct.I16) align 8)`,
     }
     for line in expected {
         testing.expectf(t, strings.contains(ll, line), "missing: %s", line)
@@ -1176,18 +1178,18 @@ c_abi_win64_signatures :: proc(t: ^testing.T) {
     m := compile_to_ir(t, C_ABI_SOURCE)
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{c_target = .Win64})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{c_target = .Win64})
     testing.expect(t, ok)
     expected := []string{
-        `declare void @"make_S3"(ptr sret(%struct.S3) align 1, i32)`,
-        `declare i32 @"check_S3"(ptr, i32)`,
-        `declare void @"make_F3"(ptr sret(%struct.F3) align 4, i32)`,
-        `declare void @"make_DI"(ptr sret(%struct.DI) align 8, i32)`,
-        `declare i32 @"check_DI"(ptr, i32)`,
-        `declare i32 @"check_U4"(i32)`,
-        `declare void @"empty"(i32)`,
-        `declare i8 @"small"(i8, i16, i8)`,
-        `declare i64 @"many"(ptr, ptr, ptr, ptr, ptr, i64, double, ptr)`,
+        `declare void @make_S3(ptr sret(%struct.S3) align 1, i32)`,
+        `declare i32 @check_S3(ptr, i32)`,
+        `declare void @make_F3(ptr sret(%struct.F3) align 4, i32)`,
+        `declare void @make_DI(ptr sret(%struct.DI) align 8, i32)`,
+        `declare i32 @check_DI(ptr, i32)`,
+        `declare i32 @check_U4(i32)`,
+        `declare void @empty(i32)`,
+        `declare i8 @small(i8, i16, i8)`,
+        `declare i64 @many(ptr, ptr, ptr, ptr, ptr, i64, double, ptr)`,
     }
     for line in expected {
         testing.expectf(t, strings.contains(ll, line), "missing: %s", line)
@@ -1240,7 +1242,7 @@ main :: () {
     for target in ([?]C_Target{.Win64, .Sys_V}) {
         diags: diag.Diagnostics
         diag.init(&diags)
-        ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, c_target = target})
+        ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, c_target = target})
         testing.expect(t, ok)
         ll_path, _ := os.join_path({dir, fmt.tprintf("abi_%v.ll", target)}, context.temp_allocator)
         obj_path   := strings.concatenate({ll_path, ".o"})
@@ -1304,7 +1306,7 @@ main :: () {
     patch(m)
     diags: diag.Diagnostics
     diag.init(&diags)
-    text, _ := emit_module(m, &diags)
+    text, _ := emit_module_text(m, &diags)
     testing.expect(t, strings.contains(text, `= internal global <{ ptr, [8 x i8], ptr }> <{ ptr getelementptr (i8, ptr @seam.g.`), text)
     testing.expect(t, strings.contains(text, `.target, i64 8), [8 x i8] c"\03\00\00\00\00\00\00\00", ptr @`), text)
 }
@@ -1458,12 +1460,12 @@ main :: () {
     m   := compile_to_ir(t, src, "ctx_reg.sm")
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = false, release = true})
     testing.expect(t, ok)
 
     // Seam procs and calls pass context with swiftself; #c_call procs do not.
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.mix(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, ptr swiftself %r6) uwtable"))
-    testing.expect(t, strings.contains(ll, "define internal i64 @seam.viaC(ptr %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, i64 %r6) uwtable"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.mix(i64 %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, ptr swiftself %r6) #"))
+    testing.expect(t, strings.contains(ll, "define internal i64 @seam.viaC(ptr %r0, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, i64 %r6) #"))
     testing.expect(t, strings.contains(ll, "call i64 @seam.mix(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, ptr swiftself %r0)"))
     testing.expect(t, strings.contains(ll, ", ptr swiftself %"))
     testing.expect(t, strings.contains(ll, "call void @seam.main(ptr swiftself %ctx)"))
