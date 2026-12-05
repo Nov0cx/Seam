@@ -118,7 +118,7 @@ statements :: proc(t: ^testing.T) {
 
 @(test)
 types_and_directives :: proc(t: ^testing.T) {
-    expect_tree(t, "B :: struct { Size: u64 @save; #if L  Label: string; #impl; }", "(:: (B) _ (struct\n    (: (Size) u64 @save)\n    (#if L (: (Label) string))\n    (#impl)))")
+    expect_tree(t, "B :: struct { Size: u64 @save; #if L  Label: string; }", "(:: (B) _ (struct\n    (: (Size) u64 @save)\n    (#if L (: (Label) string))))")
     expect_tree(t, "D :: struct #opaque;", "(:: (D) _ (struct (#opaque)))")
     expect_tree(t, "K :: enum u16 { A; B :: 2; }", "(:: (K) _ (enum u16\n    A\n    (:: (B) _ 2)))")
     expect_tree(t, "#interface Gfx(P: Platform);", "(#interface Gfx ((P Platform)))")

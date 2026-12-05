@@ -36,7 +36,7 @@ Seam is built in seven phases. Each phase only depends on earlier ones, so every
 | 2. Compile-time | `#run`, reflection, `#modify`, compile-time evaluation, typed notes, `#compiles` |
 | 3. Interfaces | `.smi`, `.sm`, static binding, instance identity, interface parameters |
 | 4. Metaprogramming | `#insert`, syntax trees, typed code, macros |
-| 5. Dynamic interfaces | Dispatch tables, selection, partial-type layout, lifecycle checks |
+| 5. Dynamic interfaces | Dispatch tables, selection, lifecycle checks |
 | 6. Advanced interfaces | Wrappers, `#forward`, generated interfaces, runtime plugins |
 | 7. Ecosystem | C header parser, SIMD, shader module, tooling, debugger, formatter, documentation, package and build ecosystem |
 
@@ -404,7 +404,6 @@ Platform :: #interface "Platform";      // the interface itself, not an instance
 | --- | --- | --- | --- |
 | Shared type | Full definition | Nothing | Full access; same type across all instances |
 | Opaque type | `Device :: struct #opaque;` | Define the whole struct | Pointer only |
-| Partial type | Public fields + `#impl;` slot | Append fields with `#fill` | Public fields only; by value |
 | Required constant | `MAX_FRAMES :: u32;` | Give a value | Constant at compile time (static binding) |
 | Required proc | Signature, no body | Provide a body with an exact match | Call |
 | Default proc | Body marked `#default` | May override | Call |
@@ -412,22 +411,22 @@ Platform :: #interface "Platform";      // the interface itself, not an instance
 | Compile-time proc | `#compile_time` | Provide a body | Only inside `#run` |
 
 ```
-Buffer :: struct {
-    Size:  u64;
-    Usage: BufferUsage;
-    #if DEBUG_LABELS  Label: string;   // params can shape types
-    #impl;                               // impl fields go here
-}
+Buffer :: struct #opaque;
 
-createBuffer   :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer   @creates;
-destroyBuffer  :: (device: *Device, buffer: *Buffer)                           @destroys(buffer);
+createBuffer  :: (device: *Device, size: u64, usage: BufferUsage, allocator := context.Allocator) -> *Buffer   @creates;
+destroyBuffer :: (device: *Device, buffer: *Buffer)                                                           @destroys(buffer);
+bufferSize    :: (buffer: *Buffer) -> u64;
 
-createTypedBuffer :: (device: *Device, data: [] $T) -> TypedBuffer(T) #default { ... }
+#if DEBUG_LABELS  setBufferLabel :: (buffer: *Buffer, label: string);   // params can shape members
+
+createTypedBuffer :: (device: *Device, data: [] $T, allocator := context.Allocator) -> TypedBuffer(T) #default { ... }
 
 drawMeshTasks :: (frame: *Frame, x: u32, y: u32, z: u32) #optional #required_if SUPPORTS_MESH_SHADERS;
 
 compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_time;
 ```
+
+**Resources.** A resource such as a buffer is an opaque type. The create proc returns `*T` and takes `allocator := context.Allocator`. The impl keeps the allocator in the object, so the destroy proc takes none. User code reads public data of a resource through interface procs.
 
 **Rules**
 
@@ -459,9 +458,9 @@ IMPL_NAME             :: "Vulkan";
 SUPPORTS_MESH_SHADERS :: true;
 
 Device :: struct { Instance: VkInstance; Logical: VkDevice; /* ... */ }
-Buffer :: #fill { Handle: VkBuffer; Allocation: VkAllocation; }
+Buffer :: struct { Handle: VkBuffer; Allocation: VkAllocation; HostAllocator: Allocator; }
 
-createBuffer :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer { ... }
+createBuffer :: (device: *Device, size: u64, usage: BufferUsage, allocator := context.Allocator) -> *Buffer { ... }
 ```
 
 **Directives**
@@ -469,7 +468,6 @@ createBuffer :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer { ...
 | Directive | Purpose |
 | --- | --- |
 | `#where cond` | Compile error if bound where cond is false (OS, required hooks on dependencies) |
-| `#fill { ... }` | Fields appended to a partial type |
 | `#probe () -> bool` | Runtime availability check, used by `Gfx.available()` and `Gfx.select()` |
 | `#on_unselect ()` | Runs on `Gfx.unselect()`, after the leak check |
 | `#forward inner` | Wrapper impls: copy constants and alias types from another instance |
@@ -506,7 +504,6 @@ Gfx :: #import "Gfx"(impl = #dynamic .["D3D12", "Vulkan", "Null"], P = Platform)
 | --- | --- | --- |
 | Calls | Direct, inlinable | Through a generated dispatch table |
 | Impl constants | Compile-time; `#if` works | Read-only runtime values; `#if` is an error |
-| Partial types | Exact impl layout | Max-size layout (below) |
 | Required polymorphic procs | Allowed | Compile error; defaults still work |
 | `#compile_time` procs | Run once for the bound impl | Run once per listed impl; result is a per-impl table |
 | Optional procs | `#if #exists(...)` | Must guard with `if Gfx.has(.proc)` or linked `#required_if` flag; runtime crash safety net |
@@ -524,7 +521,7 @@ Gfx :: #import "Gfx"(impl = #dynamic .["D3D12", "Vulkan", "Null"], P = Platform)
 | `Gfx.unselect()` | Leak check, `#on_unselect`, back to nothing selected |
 | `Gfx.has(.proc) -> bool` | True if the active impl provides the optional proc |
 | `Gfx.reload(.X, path) -> bool` | Replace a plugin impl entry at runtime (after `unselect()`) for hot reload |
-| `Gfx.impl(.X)` | Compile-time only: the static instance behind entry X, for layout checks |
+| `Gfx.impl(.X)` | Compile-time only: the static instance behind entry X, for checks per impl |
 
 **Select rules (always enforced, debug and release)**
 
@@ -542,15 +539,6 @@ Gfx.unselect(): 2 objects from impl 'Vulkan' still alive:
   Shader  created at main_dynamic.sm:57
 ```
 
-**Max-size layout.** Under `#dynamic`, a partial type such as `Gfx.Buffer` takes the largest size and alignment of all listed impls. Public fields keep the same offsets in every impl. The `#fill` area is a fixed block that each impl reads with its own layout. Value semantics stay the same as static binding: no boxing, no hidden allocation, copies are copies. The compiler reports the result:
-
-```
-note: Gfx.Buffer (#dynamic at main_dynamic.sm:9)
-      D3D12 64 B | Vulkan 48 B | Null 32 B  ->  64 B, align 8
-```
-
-Opaque types are pointer-only in both modes and need no special layout.
-
 ## Multiple instances and type identity
 
 An interface can be imported several times, with different impls or parameters, the same way a Jai module can be loaded more than once. Each import is its own namespace.
@@ -565,7 +553,7 @@ Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 | Type | Identity | Example |
 | --- | --- | --- |
 | Shared types | One per interface | `Ref.Color == Real.Color` |
-| Opaque and partial types | One per instance | `Ref.Buffer != Real.Buffer` |
+| Opaque types | One per instance | `Ref.Buffer != Real.Buffer` |
 | Polymorphic types over instance types | One per instance | `Ref.TypedBuffer(V) != Real.TypedBuffer(V)` |
 
 Passing a `Ref.Buffer` to a `Real` proc is a compile error, so objects from different backends cannot be mixed by accident.
@@ -585,7 +573,7 @@ run :: ($G: Gfx, device: *G.Device, buf: *G.TypedBuffer($T), color: Gfx.Color) {
 
 **Principles to protect.** The type system around interfaces is the part of the design to protect most.
 
-- Instance-specific identity for opaque and partial types prevents a subtle class of bugs: passing a resource from one backend into another.
+- Instance-specific identity for opaque types prevents a subtle class of bugs: passing a resource from one backend into another.
 - Shared types stay identical across instances, so plain data such as `Color` needs no conversion.
 - There are no implicit conversions between instances, ever.
 - `$G: Gfx` constraints give abstraction over backends without inheritance, classes or a trait system.
@@ -994,7 +982,7 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
 **Interfaces in metaprogramming**
 
 - `typeInfo(#interface "Gfx")` lists parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name.
-- `typeInfo(instance)` adds what the bound impl decided: name, constant values, sizes.
+- `typeInfo(instance)` adds what the bound impl decided: name and constant values.
 - `#compile_time` interface procs let each impl bring its own toolchain, such as shader compilers.
 - Generated wrapper impls (`Trace.sm`) are built from interface type info.
 
@@ -1175,27 +1163,21 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
    #implements Audio, "fmod";
    play :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
    ```
-2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Opaque types become incomplete C types; partial types become structs with public fields and a byte block. Polymorphic and `#compile_time` procs are skipped.
-3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["Vulkan", #plugin "gfx_*.dll"]`. Plugin sizes are unknown at compile time, so partial types must declare `#plugin_size(N)` as an upper bound.
+2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Opaque types become incomplete C types. Polymorphic and `#compile_time` procs are skipped.
+3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["Vulkan", #plugin "gfx_*.dll"]`. Opaque types are pointer-only, so the program does not need the sizes of a plugin.
 4. **Hot reload.** Code behind a `#dynamic` interface with a plugin DLL (such as `Game.smi`) can reload at runtime: call `unselect()` (which runs the `@creates` leak check), call `Game.reload(.Game, "game_v2.dll")` to load the new DLL into that entry, then call `select()`. State in host-owned memory (such as a virtual arena) survives the reload.
 
 ## Design review: points to tighten
 
 A review of the draft named five areas that need more precision. Each entry below gives the concern, a response, and a proposal to accept or reject.
 
-### A. Partial types under dynamic binding
+### A. Ownership of structs (Accepted)
 
-**Concern:** the max-size layout raises questions about alignment, copying of ownership-bearing state, the ABI of runtime plugins, and versioning.
+**Concern:** a struct that owns a resource copies bit for bit, and two copies then share one handle.
 
-**Response:** copying isn't specific to dynamic binding. A statically bound `Buffer` already copies bit for bit, and two copies then share one `VkBuffer` handle, the same as copying a pointer. Max-size layout keeps that behavior and doesn't make it worse. The concern is real, but it is about ownership, not about storage, and the two should be specified separately, as the review suggests.
+**Response:** I disagree with making structs non-copyable by default. Seam is Jai-shaped: structs are plain data, and there are no move semantics or destructors. A default copy ban would require move semantics for every return by value, which is an ownership system through the back door.
 
-I disagree with making resource types non-copyable by default. Seam is Jai-shaped: structs are plain data, and there are no move semantics or destructors. A default copy ban would require move semantics for every return by value, which is an ownership system through the back door.
-
-**Proposal:**
-
-1. **Storage rule (Rejected).** Public fields keep their declared offsets. The `#fill` block starts at the end of the public fields, rounded up to the largest fill alignment among the listed impls, and is as large as the largest fill. Each impl's code is compiled against its own fill layout at that offset.
-2. **Ownership rule, opt-in (Accepted).** A struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The `Gfx.Buffer` / `Texture` declarations in `Gfx.smi` would use it. The rule applies to any struct, not only partial ones, and works the same under static and dynamic binding.
-3. **Plugins (Rejected).** An interface used with plugins declares `PLUGIN_ABI :: N;`. A plugin exports the value it was built against, and `select()` refuses a mismatch. `#plugin_size(N)` is part of that versioned contract: growing it is an ABI break.
+**Rule (accepted):** a struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The rule applies to any struct and works the same under static and dynamic binding. Interface resources are opaque, so user code holds only pointers to them.
 
 ### B. `@creates` / `@destroys` (Accepted)
 
@@ -1205,7 +1187,7 @@ I disagree with making resource types non-copyable by default. Seam is Jai-shape
 
 **Rule (accepted):** the compiler checks the notes.
 
-- Every interface proc that returns an opaque or partial type must carry `@creates` or `@borrows` (returns an existing object). Missing either is a compile error.
+- Every interface proc that returns a pointer to an opaque type must carry `@creates` or `@borrows` (returns an existing object). Missing either is a compile error.
 - Every type that is ever created must have exactly one `@destroys` proc.
 
 **Defined semantics:**
@@ -1244,7 +1226,7 @@ With that rule, the runtime crash path only remains as a safety net and can't ha
 | Member | Generated |
 | --- | --- |
 | Constant | `NAME :: inner.NAME;` |
-| Opaque or partial type | An alias of `inner`'s type |
+| Opaque type | An alias of `inner`'s type |
 | Required or default proc | `name :: inner.name;` |
 | Optional proc | `name :: inner.name;` only if `inner` has it, so the wrapper's optional procs mirror `inner`'s |
 
@@ -1305,11 +1287,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Impl lookup | By file or folder name |
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |
-| Dynamic partial-type layout | Max size and alignment over listed impls |
+| Partial types | None. An interface has shared and opaque types. A resource is opaque: the create proc returns `*T` and takes `allocator := context.Allocator`; the impl keeps the allocator in the object; public data is read through interface procs |
 | Calls before `select()` | Always crash with a message |
 | Switching impls | `unselect()` with leak check, then `select()` |
-| Lifecycle notes (review B) | Every interface proc returning an opaque or partial type must carry `@creates` (with optional `when = flag`) or `@borrows`; every created type must have one `@destroys` proc; double-destroy crashes under `#dynamic` |
-| Review A storage and plugin ABI | Rejected: keep max-size layout and `#plugin_size(N)` without `PLUGIN_ABI` or separate storage rules |
+| Lifecycle notes (review B) | Every interface proc returning a pointer to an opaque type must carry `@creates` (with optional `when = flag`) or `@borrows`; every created type must have one `@destroys` proc; double-destroy crashes under `#dynamic` |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
@@ -1322,7 +1303,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#insert` | Strings and `Code` trees; quasi-quote with `#unquote` |
 | `#insert` in interfaces | Allowed, declarations only |
 | `#compiles(expr)` | Yes |
-| C plugin impls | Yes, with `#plugin_size(N)` |
+| C plugin impls | Yes |
 | Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |

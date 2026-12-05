@@ -13,11 +13,8 @@ parse_directive_stmt :: proc(p: ^Parser) -> (^ast.Node, bool) {
         next(p)
         return parse_if(p, lo, true), true
 
-    case "scope_file", "scope_export", "impl":
+    case "scope_file", "scope_export":
         next(p)
-        if name == "impl" {
-            end_stmt(p)
-        }
         return new_directive(p, name, lo), true
 
     case "load", "where", "forward":
@@ -219,7 +216,7 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
             error_at(p, d.operand.span, "expected a call after '#procedure_of_call'")
         }
 
-    case "fill", "signature":
+    case "signature":
         d.block = parse_block(p)
 
     case "if":
@@ -304,7 +301,7 @@ parse_proc_directive :: proc(p: ^Parser) -> ^ast.Directive {
 @(private)
 is_struct_directive :: proc(name: string) -> bool {
     switch name {
-    case "opaque", "c_layout", "no_copy", "plugin_size", "align":
+    case "opaque", "c_layout", "no_copy", "align":
         return true
     }
     return false
@@ -316,7 +313,7 @@ parse_struct_directive :: proc(p: ^Parser) -> ^ast.Directive {
     name := p.tok.text
     next(p)
     args: []^ast.Node
-    if name == "plugin_size" || name == "align" {
+    if name == "align" {
         args = parse_args(p, .Open_Paren, .Close_Paren)
     }
     d := new_directive(p, name, lo)

@@ -45,9 +45,9 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
-| Review A storage and plugin ABI | Rejected: keep max-size layout and `#plugin_size(N)` without `PLUGIN_ABI` or separate storage rules |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
 | Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
+| Partial types | None. Interfaces have shared and opaque types; create procs return `*T` and take `allocator := context.Allocator` |
 
 **Pipeline**
 
@@ -357,14 +357,13 @@ Release packages
 
 - [ ] Module folders: `<Name>.smi` interface; impls by file or folder name
 - [ ] `#interface Name(params)`; parameters visible to the interface and every impl
-- [ ] Member kinds: shared type, opaque type, partial type with `#impl;` slot, required constant, required proc, `#default` proc, `#optional` with `#required_if`, `#compile_time` proc
+- [ ] Member kinds: shared type, opaque type, required constant, required proc, `#default` proc, `#optional` with `#required_if`, `#compile_time` proc
 - [ ] `#implements Interface, "name"`; name matches the file or folder; impl parameters
 - [ ] Exact signature check of each required member; `#signature` shorthand (review E); sealed impls
 - [ ] `#where` gates; `#exists`
-- [ ] `#fill` on partial types; static layout is the impl layout
 - [ ] Static binding at the import: `impl = "x"` or a build constant
 - [ ] Instance identity: interface, impl and all arguments; `#distinct`
-- [ ] Type identity: shared types one per interface; opaque and partial types one per instance; no implicit conversion between instances
+- [ ] Type identity: shared types one per interface; opaque types one per instance; no implicit conversion between instances
 - [ ] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [ ] Polymorphic members (static binding)
 - [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
@@ -478,7 +477,6 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] `#dynamic .[...]` binding; dispatch tables
 - [ ] Generated API: `Impl`, `available()`, `select()`, `selected()`, `unselect()`, `has(.proc)`, `impl(.X)`
 - [ ] Select rules: crash with a message for calls before `select()`, double `select()`, leaks at `unselect()` (crash paths marked cold automatically)
-- [ ] Max-size layout of partial types and the compiler note
 - [ ] Impl constants as runtime values; `#if` on them is an error
 - [ ] `#compile_time` procs once per listed impl
 - [ ] Live-object counts from `@creates` / `@destroys`; `#probe`, `#on_unselect`
@@ -490,7 +488,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; `seam --expand`
 - [ ] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
-- [ ] Runtime plugins: `#plugin "gfx_*.dll"`, `#plugin_size(N)`; disallow `#add_context` in `#plugin` impls
+- [ ] Runtime plugins: `#plugin "gfx_*.dll"`; disallow `#add_context` in `#plugin` impls
 - [ ] Hot reload for `#dynamic` plugin impls: `reload(.Entry, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
 
 ### SIMD

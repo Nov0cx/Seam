@@ -28,7 +28,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - The design document is the source of truth. When a sketch and the document do not agree, the document is correct. Update the sketch, or propose a change to the document.
 - A syntax or semantics change goes into the document first, then into the sketches. Update every sketch file that uses the changed construct.
 - Record each decision in the "Decided" table. Close the item in "Open" when it is decided. Do not decide an open question without the user.
-- Protect the type rules for interfaces: instance identity for opaque and partial types, shared types identical across instances, no implicit conversions between instances.
+- Protect the type rules for interfaces: instance identity for opaque types, shared types identical across instances, no implicit conversions between instances.
 - No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
 - Static and `#dynamic` binding use the same user code. A feature that breaks this needs a reason in the document.
 - Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, sketches, tests and Seam code in Odin test strings:

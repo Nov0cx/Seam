@@ -266,7 +266,7 @@ Directive :: struct {
     args:       []^Node,  // #unquote(x), #insert(remove = ...)
     params:     []^Field, // #interface Name(params), #implements X, "y"(params)
     operand:    ^Node,    // #run expr, #import "X", #where cond
-    block:      ^Block,   // #run { }, #code { }, #modify { }, #fill { }
+    block:      ^Block,   // #run { }, #code { }, #modify { }, #signature { }
     result:     ^Node,    // #run -> T { }
     flag:       bool,     // #import ... #distinct, #type,distinct
 }

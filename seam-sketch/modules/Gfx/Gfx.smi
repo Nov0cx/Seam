@@ -47,36 +47,10 @@ Color        :: struct        { R, G, B, A: f32; }
 // Per INSTANCE: `GL.Device` and `VK.Device` are different types.
 // ---------------------------------------------------------------------------
 
-Device :: struct #opaque;
-Frame  :: struct #opaque;
-
-// ---------------------------------------------------------------------------
-// Partial types: public fields here; the impl appends at `#impl`.
-// Per instance, like opaque types.
-// Static binding:  usable by value, size = public fields + that impl's #fill.
-// Dynamic binding: MAX-SIZE LAYOUT. The impl list is closed at compile time,
-//   so the compiler lays out Buffer with the largest size and alignment of all
-//   listed impls. Public fields keep the same offsets everywhere; the #fill area
-//   is a fixed block that each impl's code views with its own layout.
-//   Value semantics are identical to static binding: no boxing, no allocation.
-//   The compiler reports the layout so growth is never silent:
-//
-//     note: Gfx.Buffer (#dynamic at main_dynamic.sm:9)
-//           d3d12 64 B | vulkan 48 B | null 32 B  ->  64 B, align 8
-// ---------------------------------------------------------------------------
-
-Buffer :: struct {
-    Size:  u64;
-    Usage: BufferUsage;
-    #if DEBUG_LABELS  Label: string;     // interface params can shape types
-    #impl;
-}
-
-Texture :: struct {
-    Width, Height: u32;
-    Format:        Format;
-    #impl;
-}
+Device  :: struct #opaque;
+Frame   :: struct #opaque;
+Buffer  :: struct #opaque;
+Texture :: struct #opaque;
 
 // ---------------------------------------------------------------------------
 // Generics, Jai style.
@@ -85,7 +59,7 @@ Texture :: struct {
 // Polymorphic struct declared by the interface; shared shape, wraps an
 // instance type. Users get type safety for free.
 TypedBuffer :: struct ($T: Type) {
-    using Raw: Buffer;
+    Raw:   *Buffer;
     Count: s64;
 }
 
@@ -101,9 +75,14 @@ TypedBuffer :: struct ($T: Type) {
 createDevice   :: (window: *P.Window) -> *Device, ok: bool            @creates(when = ok);
 destroyDevice  :: (device: *Device)                                    @destroys(device);
 
-createBuffer   :: (device: *Device, size: u64, usage: BufferUsage) -> Buffer    @creates;
-destroyBuffer  :: (device: *Device, buffer: *Buffer)                            @destroys(buffer);
+// A resource is allocated with the given allocator; the impl keeps it for the destroy.
+createBuffer   :: (device: *Device, size: u64, usage: BufferUsage, allocator := context.Allocator) -> *Buffer    @creates;
+destroyBuffer  :: (device: *Device, buffer: *Buffer)                                                             @destroys(buffer);
 uploadBytes    :: (device: *Device, buffer: *Buffer, data: [] u8, offset: u64 = 0);
+bufferSize     :: (buffer: *Buffer) -> u64;
+bufferUsage    :: (buffer: *Buffer) -> BufferUsage;
+
+#if DEBUG_LABELS  setBufferLabel :: (buffer: *Buffer, label: string);     // interface params can shape members
 
 beginFrame         :: (device: *Device) -> *Frame @borrows;
 endFrame           :: (device: *Device, frame: *Frame);
@@ -123,17 +102,17 @@ setPushConstants :: (frame: *Frame, value: $T) #modify { return (cast(*TypeInfo)
 // compiled once on the interface side and only call non-polymorphic members.
 // ---------------------------------------------------------------------------
 
-createTypedBuffer :: (device: *Device, data: [] $T, usage := BufferUsage.Vertex) -> TypedBuffer(T) #default {
+createTypedBuffer :: (device: *Device, data: [] $T, usage := BufferUsage.Vertex, allocator := context.Allocator) -> TypedBuffer(T) #default {
     bytes := cast(u64) (data.Count * sizeOf(T));
     result: TypedBuffer(T);
-    result.Raw   = createBuffer(device, bytes, usage);
+    result.Raw   = createBuffer(device, bytes, usage, allocator = allocator);
     result.Count = data.Count;
-    uploadBytes(device, *result.Raw, .{ cast(s64) bytes, cast(*u8) data.Data });
+    uploadBytes(device, result.Raw, .{ cast(s64) bytes, cast(*u8) data.Data });
     return result;
 }
 
 drawTyped :: (frame: *Frame, buffer: *TypedBuffer($T)) #default {
-    bindVertexBuffer(frame, *buffer.Raw);
+    bindVertexBuffer(frame, buffer.Raw);
     draw(frame, cast(u32) buffer.Count);
 }
 
