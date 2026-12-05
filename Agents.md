@@ -77,7 +77,7 @@ Before a test is written, list realistic inputs and usages. Test only cases that
 
 ### CI
 
-`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs must pass. The other targets may fail (`docs/plan.md`, "CI and ports"). The Odin and LLVM versions are in `.github/scripts/`. A tag `v*` makes a release.
+`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs must pass. The other targets may fail (`docs/plan.md`, "ARM64 and macOS"). The Odin and LLVM versions are in `.github/scripts/`. A tag `v*` makes a release.
 
 ### Linux (WSL)
 

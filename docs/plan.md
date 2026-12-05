@@ -195,16 +195,44 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] GitHub Actions (`.github/workflows/ci.yml`): build, unit tests, test suite, sketch check and a package for six targets; a tag `v*` makes a release of the targets that pass
 - [x] `libffi` for Windows, Linux and macOS, x64 and ARM64 (`vendor/libffi/`)
 - [x] Windows x64 and Linux x64 pass (required jobs). Windows ARM64 passes with the x64 compiler under emulation
-- [ ] Linux ARM64 and macOS (the jobs may fail until these are done; then make them required):
-  - [ ] AAPCS64 and Apple C calling conventions in `llvm/c_abi.odin` (`c_abi.sm`, `c_bits_abi.sm`, `run_ffi.sm` crash or differ)
-  - [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
-  - [ ] `clang` rejects a calling convention of the emitted module on AArch64 (`cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`)
-  - [ ] `context_dedicated_register` and `branch_weights_cold_and_force_inline_ir` in `llvm/llvm_test.odin` expect x86-64
-  - [ ] macOS: names of the C runtime and of dynamic libraries (`comptime/foreign.odin`, `check/check.odin`, `suite/suite.odin`)
-  - [ ] macOS: `Memory/posix.sm` constants and page size, `Thread/posix.sm` mutex and condition layout and `gettid`
-  - [ ] Linux ARM64: `Thread/posix.sm` mutex size
-  - [ ] macOS: `os_constant.sm` has no expected name for `.MacOS`
-- [ ] Windows ARM64 native: Odin has no `windows_arm64` target
+
+### ARM64 and macOS
+
+Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. The LLVM backend covers all of them. The x86-64 backend of stage E does not.
+
+Their CI jobs may fail. When all items of a target are done, set `required: true` for its job in `.github/workflows/ci.yml`. The failures named here are from the last run before the backend moved to the LLVM C API.
+
+ARM64 (Linux and macOS)
+
+- [ ] LLVM target of the host: `llvm/target.odin` and `llvmc` initialize only the X86 target and create the machine for the CPU `x86-64`
+- [ ] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI
+- [ ] Design document, "Seam ABI": register rules for AArch64, with the context register; then `llvm/seam_abi.odin`
+- [ ] Calling conventions that the AArch64 backend of LLVM rejects (`unsupported calling convention`: `cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`); check `#cold` and `#tail`
+- [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
+- [ ] C calling conventions in `llvm/c_abi.odin`: AAPCS64 and the Apple variant (`c_abi.sm`, `c_bits_abi.sm`, `c_foreign.sm`, `run_ffi.sm`)
+- [ ] C bitfield layout on AArch64 against the layouts of `clang` (`types/types_test.odin`)
+- [ ] `context_dedicated_register` and `branch_weights_cold_and_force_inline_ir` in `llvm/llvm_test.odin` expect x86-64
+- [ ] Linux ARM64: size of the mutex in `Thread/posix.sm`
+
+macOS
+
+- [ ] Names of the C runtime and of dynamic libraries (`comptime/foreign.odin`, `check/check.odin`, `suite/suite.odin`, the library tests in `llvm/llvm_test.odin`) (`run_ffi.sm`)
+- [ ] `Thread/posix.sm`: `gettid` does not exist (undefined symbol `_gettid`); layout and initial value of the mutex and the condition
+- [ ] `Memory/posix.sm`: `mmap` flags, page size of 16 KiB on ARM64, zero pages after a decommit (`virtual_arena.sm`)
+- [ ] `os_constant.sm` has no expected name for `.MacOS`
+- [ ] Debug info: break and step in lldb
+- [ ] macOS x64: LLVM 23.1.4 has no release for it. The cross-built compiler cannot link an ARM64 `libLLVM.dylib`, and `clang` produces ARM64 code. Get an x86-64 LLVM, or remove the target
+- [ ] `libffi` for macOS ARM64 is built without call frame information (`.github/libffi/build.sh`); a newer libffi release can remove this
+
+Windows ARM64
+
+- [x] The x64 compiler passes under emulation (CI)
+- [ ] Native build: Odin has no `windows_arm64` target
+- [ ] After that: `LLVM-C.lib` for ARM64 and the Windows ARM64 C calling convention (`libffi` is in `vendor/libffi/windows-arm64/`)
+
+Release packages
+
+- [ ] The compiler needs the LLVM shared library at run time. Put it into the package, or document the LLVM install as a requirement, for each target
 
 ### Phase 1: Core
 
