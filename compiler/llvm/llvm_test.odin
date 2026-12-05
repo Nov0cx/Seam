@@ -950,7 +950,8 @@ build_timings_recorded :: proc(t: ^testing.T) {
     }
     testing.expect(t, bt.emit > 0)
     testing.expect(t, bt.runtime >= 0)
-    testing.expect(t, bt.clang > 0)
+    testing.expect(t, bt.codegen > 0)
+    testing.expect(t, bt.link > 0)
 }
 
 // Branch weights (!prof branch_weights 2000/1), cold attribute, automatic cold trap weights,

@@ -41,8 +41,3 @@ create_target_machine :: proc(release, pic: bool, allocator := context.allocator
     }
     return tm, ""
 }
-
-// True when executables of the host are position independent.
-host_pie :: proc() -> bool {
-    return ODIN_OS != .Windows
-}

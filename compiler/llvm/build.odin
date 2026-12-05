@@ -1,4 +1,5 @@
-// Clang discovery, LLVM version pin check, C runtime cache, and executable linking.
+// Builds: LLVM passes and the object file in the process; clang discovery, the LLVM version pin
+// check, the C runtime cache and linking with clang.
 package llvm
 
 import "base:runtime"
@@ -10,6 +11,7 @@ import "core:time"
 
 import "seam:compiler/diag"
 import "seam:compiler/ir"
+import "seam:compiler/llvmc"
 
 Clang_Version :: struct {
     major: int,
@@ -19,9 +21,11 @@ Clang_Version :: struct {
 }
 
 Build_Timings :: struct {
-    emit:    time.Duration, // emitting LLVM IR text and writing the .ll file
-    runtime: time.Duration, // locating and compiling the cached C runtime
-    clang:   time.Duration, // clang discovery, compilation and linking
+    emit:     time.Duration, // building the LLVM module (and writing the .ll file for -keep-ll)
+    optimize: time.Duration, // the LLVM pass pipeline
+    codegen:  time.Duration, // machine code and the object file
+    runtime:  time.Duration, // locating and compiling the cached C runtime
+    link:     time.Duration, // clang discovery and linking
 }
 
 Build_Mode :: enum u8 {
@@ -42,7 +46,7 @@ Build_Options :: struct {
     runtime_c:   string, // empty searches next to the compiler and in the working directory
     cache_dir:   string, // empty uses a directory inside the OS temp directory
     release:     bool,   // false: -O0 with debug info, true: -O2
-    keep_ll:     bool,   // keep the generated .ll file next to output_path
+    keep_ll:     bool,   // write the LLVM module as .ll text next to output_path
     sanitize:    Sanitizer,
     timings:     ^Build_Timings, // optional per-subphase timing collector
 }
@@ -110,7 +114,8 @@ parse_clang_version :: proc(output: string) -> (version: Clang_Version, ok: bool
     return Clang_Version{major = major, minor = minor, patch = patch, raw = raw}, true
 }
 
-// Emits LLVM IR for m, compiles and caches the C runtime, and links an executable or a library with clang.
+// Builds the LLVM module for m, runs the LLVM passes and writes the object file in the process,
+// compiles and caches the C runtime, and links an executable or a library with clang.
 // A library has no entry point and exports the #export procedures. A static library holds the
 // object of m and the C runtime, but not the libraries of #library and #system_library.
 // Returns an empty error string on success, or a diagnostic/build error message.
@@ -121,133 +126,153 @@ build_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Build_Option
     if opts.output_path == "" {
         return strings.clone("missing output path", allocator), false
     }
+    timed :: proc(opts: Build_Options, field: ^time.Duration, t0: time.Tick) {
+        if opts.timings != nil {
+            field^ += time.tick_since(t0)
+        }
+    }
+    timings: Build_Timings
 
-    t0: time.Tick
-    if opts.timings != nil {
-        t0 = time.tick_now()
-    }
+    t0                      := time.tick_now()
     clang_exe, _, clang_err := find_clang(opts.clang_path, context.temp_allocator)
-    if opts.timings != nil {
-        opts.timings.clang += time.tick_since(t0)
-    }
+    timed(opts, &timings.link, t0)
     if clang_err != "" {
         return strings.clone(clang_err, allocator), false
     }
-
-    if opts.timings != nil {
-        t0 = time.tick_now()
+    defer if opts.timings != nil {
+        opts.timings.emit += timings.emit
+        opts.timings.optimize += timings.optimize
+        opts.timings.codegen += timings.codegen
+        opts.timings.runtime += timings.runtime
+        opts.timings.link += timings.link
     }
-    ir_text, emit_ok := emit_module_text(m, diags, Emit_Options{
+
+    // Linux and macOS executables are position independent (PIE), as clang makes them.
+    pic := ODIN_OS != .Windows
+    t0 = time.tick_now()
+    tm, tm_err := create_target_machine(opts.release, pic, context.temp_allocator)
+    if tm_err != "" {
+        return strings.clone(tm_err, allocator), false
+    }
+    defer llvmc.DisposeTargetMachine(tm)
+    em, emit_ok := emit_module(m, diags, Emit_Options{
         emit_entry_point = opts.mode == .Executable,
         shared_library   = opts.mode == .Shared_Library,
         emit_debug       = !opts.release,
         release          = opts.release,
         sanitize_thread  = opts.sanitize == .Thread,
         discard_names    = !opts.keep_ll,
-    }, context.temp_allocator)
-    if opts.timings != nil {
-        opts.timings.emit += time.tick_since(t0)
-    }
+        machine          = tm,
+    })
     if !emit_ok {
         return "", false
     }
-
-    if opts.timings != nil {
-        t0 = time.tick_now()
+    defer dispose_module(em)
+    if pic {
+        add_pic_flags(em, opts.mode == .Executable)
     }
+
+    out_dir := os.dir(opts.output_path)
+    if out_dir != "" && out_dir != "." {
+        if mk_err := ensure_dir(out_dir); mk_err != nil {
+            return fmt.aprintf("cannot create output directory '%s': %v", out_dir, mk_err, allocator = allocator), false
+        }
+    }
+    if opts.keep_ll {
+        ll_path := output_with_ext(opts.output_path, "ll", context.temp_allocator)
+        msg: cstring
+        if llvmc.PrintModuleToFile(em.mod, strings.clone_to_cstring(ll_path, context.temp_allocator), &msg) {
+            defer llvmc.DisposeMessage(msg)
+            return fmt.aprintf("cannot write '%s': %s", ll_path, msg, allocator = allocator), false
+        }
+    }
+    timed(opts, &timings.emit, t0)
+
+    t0 = time.tick_now()
+    if msg := run_passes(em, tm, opts, allocator); msg != "" {
+        return msg, false
+    }
+    timed(opts, &timings.optimize, t0)
+
+    t0 = time.tick_now()
+    obj_path := output_with_ext(opts.output_path, ODIN_OS == .Windows ? "obj" : "o", context.temp_allocator)
+    msg: cstring
+    if llvmc.TargetMachineEmitToFile(tm, em.mod, strings.clone_to_cstring(obj_path, context.temp_allocator), .Object, &msg) {
+        defer llvmc.DisposeMessage(msg)
+        return fmt.aprintf("cannot write '%s': %s", obj_path, msg, allocator = allocator), false
+    }
+    defer os.remove(obj_path)
+    timed(opts, &timings.codegen, t0)
+
+    t0 = time.tick_now()
     runtime_c, rt_err := locate_runtime_c(opts.runtime_c, context.temp_allocator)
     if rt_err != "" {
-        if opts.timings != nil {
-            opts.timings.runtime += time.tick_since(t0)
-        }
         return strings.clone(rt_err, allocator), false
     }
-
-    pic                    := opts.mode == .Shared_Library && ODIN_OS != .Windows
-    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, pic, opts.sanitize, context.temp_allocator)
-    if opts.timings != nil {
-        opts.timings.runtime += time.tick_since(t0)
-    }
+    shared_pic             := opts.mode == .Shared_Library && ODIN_OS != .Windows
+    runtime_obj, cache_err := ensure_runtime_object(clang_exe, runtime_c, opts.cache_dir, opts.release, shared_pic, opts.sanitize, context.temp_allocator)
+    timed(opts, &timings.runtime, t0)
     if cache_err != "" {
         return strings.clone(cache_err, allocator), false
     }
 
-    if opts.timings != nil {
-        t0 = time.tick_now()
-    }
-    out_dir := os.dir(opts.output_path)
-    if out_dir != "" && out_dir != "." {
-        if mk_err := ensure_dir(out_dir); mk_err != nil {
-            if opts.timings != nil {
-                opts.timings.emit += time.tick_since(t0)
-            }
-            return fmt.aprintf("cannot create output directory '%s': %v", out_dir, mk_err, allocator = allocator), false
-        }
-    }
-
-    ll_path := ll_path_for_output(opts.output_path, context.temp_allocator)
-    if write_err := os.write_entire_file(ll_path, transmute([]byte)ir_text); write_err != nil {
-        if opts.timings != nil {
-            opts.timings.emit += time.tick_since(t0)
-        }
-        return fmt.aprintf("cannot write '%s': %v", ll_path, write_err, allocator = allocator), false
-    }
-    if opts.timings != nil {
-        opts.timings.emit += time.tick_since(t0)
-    }
-    defer if !opts.keep_ll {
-        os.remove(ll_path)
-    }
-
-    cmd := make([dynamic]string, 0, 16, context.temp_allocator)
-    append(&cmd, clang_exe)
-    append(&cmd, opts.release ? "-O2" : "-O0")
-    if !opts.release {
-        append(&cmd, "-g")
-    }
-    append(&cmd, "-Wno-override-module")
-    if opts.sanitize == .Thread {
-        append(&cmd, "-fsanitize=thread")
-    }
-    append(&cmd, ll_path)
-
-    obj_path: string
-    switch opts.mode {
-    case .Executable:
-        append(&cmd, runtime_obj)
-        append_library_args(&cmd, m.libraries[:])
-        append(&cmd, "-o", opts.output_path)
-    case .Shared_Library:
-        append(&cmd, "-shared")
-        if pic {
-            append(&cmd, "-fPIC")
-        }
-        append(&cmd, runtime_obj)
-        append_library_args(&cmd, m.libraries[:])
-        append(&cmd, "-o", opts.output_path)
-    case .Static_Library:
-        obj_path = fmt.tprintf("%s.%s", ll_path[:len(ll_path) - len(".ll")], ODIN_OS == .Windows ? "obj" : "o")
-        append(&cmd, "-c", "-o", obj_path)
-    }
-    defer if obj_path != "" {
-        os.remove(obj_path)
-    }
-
-    if opts.timings != nil {
-        t0 = time.tick_now()
-    }
-    defer if opts.timings != nil {
-        opts.timings.clang += time.tick_since(t0)
-    }
-    if msg := run_tool(cmd[:], allocator); msg != "" {
-        return msg, false
-    }
+    t0 = time.tick_now()
+    defer timed(opts, &timings.link, t0)
     if opts.mode == .Static_Library {
         if msg := make_static_library(clang_exe, opts.output_path, {obj_path, runtime_obj}, allocator); msg != "" {
             return msg, false
         }
+        return "", true
+    }
+    cmd := make([dynamic]string, 0, 16, context.temp_allocator)
+    append(&cmd, clang_exe)
+    if !opts.release {
+        // The linker writes the debug information (a PDB on Windows).
+        append(&cmd, "-g")
+    }
+    if opts.sanitize == .Thread {
+        append(&cmd, "-fsanitize=thread")
+    }
+    if opts.mode == .Shared_Library {
+        append(&cmd, "-shared")
+    }
+    append(&cmd, obj_path, runtime_obj)
+    append_library_args(&cmd, m.libraries[:])
+    append(&cmd, "-o", opts.output_path)
+    if msg := run_tool(cmd[:], allocator); msg != "" {
+        return msg, false
     }
     return "", true
+}
+
+// The LLVM pass pipeline of the build: the default O0 or O2 pipeline, then the thread sanitizer.
+@(private = "file")
+run_passes :: proc(em: Emitted_Module, tm: llvmc.TargetMachineRef, opts: Build_Options, allocator := context.allocator) -> (err_msg: string) {
+    passes: cstring = opts.release ? "default<O2>" : "default<O0>"
+    if opts.sanitize == .Thread {
+        passes = opts.release ? "default<O2>,tsan-module,function(tsan)" : "default<O0>,tsan-module,function(tsan)"
+    }
+    pbo := llvmc.CreatePassBuilderOptions()
+    defer llvmc.DisposePassBuilderOptions(pbo)
+    if err := llvmc.RunPasses(em.mod, passes, tm, pbo); err != nil {
+        msg := llvmc.GetErrorMessage(err)
+        defer llvmc.DisposeErrorMessage(msg)
+        return fmt.aprintf("LLVM passes failed: %s", msg, allocator = allocator)
+    }
+    return ""
+}
+
+// Position independent code: "PIC Level" 2, and "PIE Level" 2 for an executable, as clang writes them.
+// With them a definition of the module is local, also without dso_local.
+@(private = "file")
+add_pic_flags :: proc(em: Emitted_Module, pie: bool) {
+    two       := llvmc.ValueAsMetadata(llvmc.ConstInt(llvmc.IntTypeInContext(em.ctx, 32), 2, false))
+    pic_level := "PIC Level"
+    llvmc.AddModuleFlag(em.mod, .Warning, raw_data(pic_level), len(pic_level), two)
+    if pie {
+        pie_level := "PIE Level"
+        llvmc.AddModuleFlag(em.mod, .Warning, raw_data(pie_level), len(pie_level), two)
+    }
 }
 
 // Writes a static library of the objects with llvm-lib (Windows) or llvm-ar, which is taken from
@@ -446,12 +471,13 @@ ensure_dir :: proc(dir: string) -> os.Error {
     return err
 }
 
+// output_path with its extension of an executable or library replaced by ext.
 @(private = "file")
-ll_path_for_output :: proc(output_path: string, allocator := context.allocator) -> string {
-    ext := os.ext(output_path)
-    switch ext {
+output_with_ext :: proc(output_path, ext: string, allocator := context.allocator) -> string {
+    out_ext := os.ext(output_path)
+    switch out_ext {
     case ".exe", ".out", ".dll", ".so", ".dylib", ".lib", ".a":
-        return fmt.aprintf("%s.ll", output_path[:len(output_path) - len(ext)], allocator = allocator)
+        return fmt.aprintf("%s.%s", output_path[:len(output_path) - len(out_ext)], ext, allocator = allocator)
     }
-    return fmt.aprintf("%s.ll", output_path, allocator = allocator)
+    return fmt.aprintf("%s.%s", output_path, ext, allocator = allocator)
 }

@@ -176,8 +176,10 @@ write_timings :: proc(w: io.Writer, t: ^Timings) {
     if t.backend.ran {
         write_timing_row(w, "backend", t.backend.duration, total)
         write_timing_subrow(w, "llvm emit", t.llvm_timings.emit, total)
+        write_timing_subrow(w, "llvm opt", t.llvm_timings.optimize, total)
+        write_timing_subrow(w, "llvm obj", t.llvm_timings.codegen, total)
         write_timing_subrow(w, "runtime", t.llvm_timings.runtime, total)
-        write_timing_subrow(w, "clang", t.llvm_timings.clang, total)
+        write_timing_subrow(w, "link", t.llvm_timings.link, total)
     }
 
     fmt.wprintln(w, "  ----------------------------------")

@@ -21,9 +21,11 @@ timings_report_formatting :: proc(t: ^testing.T) {
         lower        = {ran = true, duration = 5 * time.Millisecond},
         backend      = {ran = true, duration = 85 * time.Millisecond},
         llvm_timings = llvm.Build_Timings{
-            emit    = 2 * time.Millisecond,
-            runtime = 3 * time.Millisecond,
-            clang   = 80 * time.Millisecond,
+            emit     = 2 * time.Millisecond,
+            optimize = 10 * time.Millisecond,
+            codegen  = 20 * time.Millisecond,
+            runtime  = 3 * time.Millisecond,
+            link     = 50 * time.Millisecond,
         },
         total        = 100 * time.Millisecond,
     }
@@ -42,7 +44,9 @@ timings_report_formatting :: proc(t: ^testing.T) {
     testing.expect(t, strings.contains(out, "  backend"))
     testing.expect(t, strings.contains(out, "    llvm emit"))
     testing.expect(t, strings.contains(out, "    runtime"))
-    testing.expect(t, strings.contains(out, "    clang"))
+    testing.expect(t, strings.contains(out, "    llvm opt"))
+    testing.expect(t, strings.contains(out, "    llvm obj"))
+    testing.expect(t, strings.contains(out, "    link"))
     testing.expect(t, strings.contains(out, "  total         100.000 ms"))
 
     // Zero total must not produce NaN or Inf, and singular file count formats cleanly.
