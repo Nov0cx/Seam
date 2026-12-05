@@ -492,7 +492,10 @@ lower_switch_ifx :: proc(l: ^Lowerer, sw: ^ast.Switch, t: ^types.Type) -> ir.Val
 
     for clause, ci in sw.cases {
         l.block = body_blocks[ci]
-        base := len(l.defers)
+        base  := len(l.defers)
+        saved := l.scope
+        defer l.scope = saved
+        enter_decl_scope(l, clause.body)
         for s in clause.body[:len(clause.body) - 1] {
             if terminated(l) {
                 break

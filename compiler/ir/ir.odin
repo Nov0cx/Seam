@@ -209,15 +209,36 @@ Instr :: struct {
     then_block: Block_Id,
     else_block: Block_Id,
     span:       source.Span,
+    scope:      Scope_Id,
 }
 
 Block :: struct {
     instrs: [dynamic]Instr, // the last one is a terminator
 }
 
+// A lexical scope of a procedure. 0 is the body; n > 0 is Proc.scopes[n - 1].
+Scope_Id :: distinct int
+
+Scope_Info :: struct {
+    parent: Scope_Id, // less than the id of the scope
+    span:   source.Span,
+}
+
 Slot_Info :: struct {
-    type: ^types.Type,
-    name: string, // for reading the IR and for debug info
+    type:   ^types.Type,
+    name:   string, // for reading the IR and for debug info
+    // Debug info of a slot that holds a variable of the source. A temporary has is_var == false.
+    is_var: bool,
+    span:   source.Span, // the declaration of the variable
+    scope:  Scope_Id,
+    arg:    int, // 1 + the parameter index; 0 for a local variable
+}
+
+// A by-reference parameter that the procedure only reads: the parameter register is the address of the
+// variable, and there is no slot.
+Ref_Param :: struct {
+    index: int,
+    info:  Slot_Info,
 }
 
 Proc :: struct {
@@ -225,6 +246,8 @@ Proc :: struct {
     debug_name: string,      // optional human-readable name for debug info (e.g. polymorphic instances)
     type:       ^types.Type, // a Proc type
     slots:      [dynamic]Slot_Info,
+    scopes:     [dynamic]Scope_Info,
+    ref_params: [dynamic]Ref_Param,
     blocks:     [dynamic]Block,
     reg_types:  [dynamic]^types.Type, // indexed by Reg
     file:       ^source.Source_File,  // nil falls back to Module.file
@@ -240,6 +263,9 @@ Global_Info :: struct {
     value:        Value,       // nil: zero
     data:         ^Const_Data, // the initializer as bytes; value is nil when set
     thread_local: bool,        // each thread has its own copy
+    // The declaration of a variable of the source; file is nil for a global of the compiler.
+    file:         ^source.Source_File,
+    span:         source.Span,
 }
 
 // The bytes of a global initializer, with pointers to fill in. A #run result becomes this form.
@@ -297,6 +323,8 @@ make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := cont
     p.name = name
     p.type = type
     p.slots = make([dynamic]Slot_Info, allocator)
+    p.scopes = make([dynamic]Scope_Info, allocator)
+    p.ref_params = make([dynamic]Ref_Param, allocator)
     p.blocks = make([dynamic]Block, allocator)
     p.reg_types = make([dynamic]^types.Type, allocator)
     for t in type.params {
@@ -321,8 +349,14 @@ add_block :: proc(p: ^Proc) -> Block_Id {
 }
 
 add_slot :: proc(p: ^Proc, type: ^types.Type, name: string) -> Slot {
-    append(&p.slots, Slot_Info{type, name})
+    append(&p.slots, Slot_Info{type = type, name = name})
     return Slot(len(p.slots) - 1)
+}
+
+// A new scope inside parent.
+add_scope :: proc(p: ^Proc, parent: Scope_Id, span: source.Span) -> Scope_Id {
+    append(&p.scopes, Scope_Info{parent, span})
+    return Scope_Id(len(p.scopes))
 }
 
 param :: proc(i: int) -> Reg {

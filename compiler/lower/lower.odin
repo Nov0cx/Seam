@@ -23,6 +23,7 @@ Defer_Entry :: struct {
     stmt:   ^ast.Node,
     is_err: bool,
     ctx:    ir.Value, // the context of the scope of the defer
+    scope:  ir.Scope_Id,
 }
 
 @(private)
@@ -49,6 +50,10 @@ Lowerer :: struct {
     span:             source.Span,
     ctx:              ir.Value, // the address of the current context; nil in a #c_call procedure outside of push_context
     slots:            map[^check.Entity]ir.Slot,
+    scope:            ir.Scope_Id,
+    // The scope of a statement that declares variables. A deferred statement is lowered at each exit
+    // and uses one scope.
+    scopes:           map[^ast.Node]ir.Scope_Id,
     defers:           [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
     loops:            [dynamic]Loop,
     no_bounds_check:  bool,
@@ -140,6 +145,7 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
         type_infos       = make(map[^types.Type]ir.Global, context.temp_allocator),
         type_info_data   = make([dynamic]ir.Global, context.temp_allocator),
         slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+        scopes           = make(map[^ast.Node]ir.Scope_Id, context.temp_allocator),
         defers           = make([dynamic]Defer_Entry, context.temp_allocator),
         loops            = make([dynamic]Loop, context.temp_allocator),
         inline_stack     = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
@@ -406,7 +412,7 @@ global_ref :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Global {
         gname = fmt.aprintf("%s.%s", sanitize_symbol(e.module.name), e.name)
     }
     // Registered before the initializer, which can use the address of the global.
-    append(&l.m.globals, ir.Global_Info{name = gname, type = e.type, thread_local = e.thread_local})
+    append(&l.m.globals, ir.Global_Info{name = gname, type = e.type, thread_local = e.thread_local, file = e.file, span = e.span})
     g := ir.Global(len(l.m.globals) - 1)
     l.globals[e] = g
 
@@ -483,6 +489,8 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     l.no_bounds_check = info.no_bounds_check
     l.ctx = ir.has_context_param(l.m, p.type) ? ir.context_param(p) : nil
     clear(&l.slots)
+    l.scope = 0
+    clear(&l.scopes)
     clear(&l.defers)
     clear(&l.loops)
     clear(&l.inline_stack)
@@ -495,14 +503,16 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
         if e == nil {
             continue
         }
+        s := slot_for(l, e)
+        p.slots[s].arg = i + 1
         if ir.param_by_ref(p.type, i) {
-            append(&by_ref, By_Ref_Param{slot_for(l, e), i})
+            append(&by_ref, By_Ref_Param{s, i})
         } else {
-            emit(l, {op = .Store, type = e.type}, slot_for(l, e), ir.param(i))
+            emit(l, {op = .Store, type = e.type}, s, ir.param(i))
         }
     }
     body := info.lit.body
-    lower_block(l, body.stmts)
+    lower_stmts(l, body.stmts)
     if !terminated(l) {
         l.span = {body.span.hi - 1, body.span.hi}
         emit(l, {op = len(info.type.results) == 0 ? .Ret : .Unreachable})
@@ -638,6 +648,7 @@ bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param, removed: []bool)
     for bp in params {
         if slot_is_local(l.m, p, bp.slot, allow_writes = false) {
             removed[bp.slot] = true
+            append(&p.ref_params, ir.Ref_Param{bp.index, p.slots[bp.slot]})
             for &block in p.blocks {
                 for &instr in block.instrs {
                     for &arg in instr.args {
@@ -746,6 +757,7 @@ emit :: proc(l: ^Lowerer, instr: ir.Instr, args: ..ir.Value) -> ir.Reg {
     i := instr
     i.args = args
     i.span = len(l.inline_frames) > 0 ? l.inline_call_span : l.span
+    i.scope = l.scope
     return ir.emit(l.p, l.block, i)
 }
 
@@ -824,6 +836,13 @@ slot_for :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Slot {
         return s
     }
     s := ir.add_slot(l.p, e.type, e.name)
+    // The variables of an inlined body have no debug info: its instructions have the location of the call.
+    if len(l.inline_frames) == 0 && e.name != "" && e.name != "_" {
+        info := &l.p.slots[s]
+        info.is_var = true
+        info.span = e.span
+        info.scope = l.scope
+    }
     l.slots[e] = s
     return s
 }
@@ -837,6 +856,40 @@ temp_slot :: proc(l: ^Lowerer, t: ^types.Type) -> ir.Slot {
 // Statements after a terminator cannot run and are not lowered.
 @(private)
 lower_block :: proc(l: ^Lowerer, stmts: []^ast.Node) {
+    saved := l.scope
+    defer l.scope = saved
+    enter_decl_scope(l, stmts)
+    lower_stmts(l, stmts)
+}
+
+// Enters a new scope when a statement of stmts declares a variable. The caller restores l.scope.
+@(private)
+enter_decl_scope :: proc(l: ^Lowerer, stmts: []^ast.Node) {
+    for s in stmts {
+        if d, is_decl := s.derived.(^ast.Decl); is_decl && !d.is_constant {
+            enter_scope(l, stmts[0])
+            return
+        }
+    }
+}
+
+// Makes the scope of the statement n the current scope. The caller restores l.scope.
+@(private)
+enter_scope :: proc(l: ^Lowerer, n: ^ast.Node) {
+    if len(l.inline_frames) > 0 {
+        return
+    }
+    if s, ok := l.scopes[n]; ok {
+        l.scope = s
+        return
+    }
+    l.scope = ir.add_scope(l.p, l.scope, n.span)
+    l.scopes[n] = l.scope
+}
+
+// lower_block without a new scope.
+@(private)
+lower_stmts :: proc(l: ^Lowerer, stmts: []^ast.Node) {
     base := len(l.defers)
     for s in stmts {
         if terminated(l) {
@@ -872,11 +925,11 @@ run_defers :: proc(l: ^Lowerer, base: int, is_err: ir.Value = nil) {
             has_dyn = true
         }
     }
-    saved_ctx := l.ctx
-    defer l.ctx = saved_ctx
+    saved_ctx, saved_scope := l.ctx, l.scope
+    defer l.ctx, l.scope = saved_ctx, saved_scope
     for i := len(l.defers) - 1; i >= base && !terminated(l); i -= 1 {
         entry := l.defers[i]
-        l.ctx = entry.ctx
+        l.ctx, l.scope = entry.ctx, entry.scope
         if !entry.is_err {
             lower_body(l, entry.stmt)
             continue
@@ -959,7 +1012,7 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     case ^ast.Return:
         lower_return(l, v)
     case ^ast.Defer:
-        append(&l.defers, Defer_Entry{stmt = v.stmt, is_err = v.is_err, ctx = l.ctx})
+        append(&l.defers, Defer_Entry{stmt = v.stmt, is_err = v.is_err, ctx = l.ctx, scope = l.scope})
     case ^ast.Push_Context:
         lower_push_context(l, v)
     case ^ast.Branch:
@@ -1309,7 +1362,12 @@ loop_body :: proc(l: ^Lowerer, f: ^ast.For, break_to, continue_to: ir.Block_Id) 
 
 @(private)
 lower_for :: proc(l: ^Lowerer, f: ^ast.For) {
-    info := l.checked.fors[f]
+    info  := l.checked.fors[f]
+    saved := l.scope
+    defer l.scope = saved
+    if info.kind != .Cond {
+        enter_scope(l, f) // of the loop variables
+    }
     switch info.kind {
     case .Cond:
         cond_b, body_b, exit_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)

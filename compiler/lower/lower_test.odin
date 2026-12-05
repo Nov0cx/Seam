@@ -1101,3 +1101,53 @@ b0:
     ret s2
 `)
 }
+
+// Debug info of variables: a deferred statement is lowered at each exit and keeps one scope, and a
+// by-reference parameter that is only read moves from its slot to ref_params.
+@(test)
+variable_scopes_and_ref_params :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `Big :: struct { A: s64; B: s64; C: s64; }
+f :: (read: Big, written: Big, ok: bool) -> s64 {
+    defer {
+        x := read.A;
+        written.A = x;
+    }
+    if ok  return 1;
+    return 2;
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+    p := m.procs[0]
+    testing.expect_value(t, len(p.scopes), 1)
+    testing.expect_value(t, len(p.ref_params), 1)
+    if len(p.ref_params) == 1 {
+        testing.expect_value(t, p.ref_params[0].info.name, "read")
+        testing.expect_value(t, p.ref_params[0].index, 0)
+    }
+    vars := make(map[string]ir.Slot_Info)
+    for s in p.slots {
+        if s.is_var {
+            testing.expectf(t, !(s.name in vars), "two slots for %s", s.name)
+            vars[s.name] = s
+        }
+    }
+    testing.expect_value(t, len(vars), 3)
+    testing.expect_value(t, vars["written"].arg, 2)
+    testing.expect_value(t, vars["ok"].arg, 3)
+    testing.expect_value(t, vars["x"].arg, 0)
+    testing.expect_value(t, vars["x"].scope, ir.Scope_Id(1))
+}

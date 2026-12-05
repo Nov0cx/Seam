@@ -253,6 +253,26 @@ verify_proc :: proc(v: ^Verifier, p: ^Proc) {
         if s.type == nil || s.type.kind == .Void || s.type.kind == .Invalid {
             verror(v, "proc %s: slot s%d has invalid type", p.name, i)
         }
+        if int(s.scope) > len(p.scopes) || s.arg > len(p.type.params) {
+            verror(v, "proc %s: slot s%d has an invalid scope or parameter number", p.name, i)
+        }
+    }
+    for s, i in p.scopes {
+        if int(s.parent) > i {
+            verror(v, "proc %s: the parent of scope %d is not an earlier scope", p.name, i + 1)
+        }
+    }
+    for r in p.ref_params {
+        if r.index >= len(p.type.params) || !param_by_ref(p.type, r.index) || int(r.info.scope) > len(p.scopes) {
+            verror(v, "proc %s: invalid by-reference parameter %d", p.name, r.index)
+        }
+    }
+    for block, bi in p.blocks {
+        for instr in block.instrs {
+            if int(instr.scope) > len(p.scopes) {
+                verror(v, "proc %s, b%d: invalid scope %d", p.name, bi, int(instr.scope))
+            }
+        }
     }
 
     param_count := param_count(v.m, p)
