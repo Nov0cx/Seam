@@ -11,6 +11,8 @@ odin build compiler -collection:seam=. -out:build/seam.exe -debug
 
 On Linux, use `-out:build/seam`. For an optimized build, use `-o:speed` instead of `-debug`.
 
+CI builds and tests the compiler on Windows and Linux (x64). Linux ARM64 and macOS builds are not ported yet.
+
 ## Run
 
 ```

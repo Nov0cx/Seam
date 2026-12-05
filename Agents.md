@@ -75,6 +75,10 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 Before a test is written, list realistic inputs and usages. Test only cases that can break. No tests for trivial code.
 
+### CI
+
+`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs must pass. The other targets may fail (`docs/plan.md`, "CI and ports"). The Odin and LLVM versions are in `.github/scripts/`. A tag `v*` makes a release.
+
 ### Linux (WSL)
 
 - The host is Windows. Linux behavior (System V calling convention, System V bitfield layout, `.a` / `.so` libraries, `-l` names) is tested in the WSL distribution `Ubuntu-24.04`. It has the same Odin nightly and clang 23 as the Windows side.

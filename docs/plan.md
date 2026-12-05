@@ -189,6 +189,22 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] Golden tests for error messages: compare full diagnostic output against golden files in `tests/error` so error messages stay stable as the checker changes
 - [ ] Differential fuzzing: generate random valid Seam programs and compare output between the interpreter and the LLVM build (any difference is a bug because traps are defined)
 
+### CI and ports
+
+- [x] GitHub Actions (`.github/workflows/ci.yml`): build, unit tests, test suite, sketch check and a package for six targets; a tag `v*` makes a release of the targets that pass
+- [x] `libffi` for Windows, Linux and macOS, x64 and ARM64 (`vendor/libffi/`)
+- [x] Windows x64 and Linux x64 pass (required jobs). Windows ARM64 passes with the x64 compiler under emulation
+- [ ] Linux ARM64 and macOS (the jobs may fail until these are done; then make them required):
+  - [ ] AAPCS64 and Apple C calling conventions in `llvm/c_abi.odin` (`c_abi.sm`, `c_bits_abi.sm`, `run_ffi.sm` crash or differ)
+  - [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
+  - [ ] `clang` rejects a calling convention of the emitted module on AArch64 (`cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`)
+  - [ ] `context_dedicated_register` and `branch_weights_cold_and_force_inline_ir` in `llvm/llvm_test.odin` expect x86-64
+  - [ ] macOS: names of the C runtime and of dynamic libraries (`comptime/foreign.odin`, `check/check.odin`, `suite/suite.odin`)
+  - [ ] macOS: `Memory/posix.sm` constants and page size, `Thread/posix.sm` mutex and condition layout and `gettid`
+  - [ ] Linux ARM64: `Thread/posix.sm` mutex size
+  - [ ] macOS: `os_constant.sm` has no expected name for `.MacOS`
+- [ ] Windows ARM64 native: Odin has no `windows_arm64` target
+
 ### Phase 1: Core
 
 - [x] Modules and files
@@ -291,7 +307,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Checker: `#run expr`, `#run -> T { }`, `#run { }`, file-scope `#run f();`; wait for callee bodies; cycles are errors
   - [x] Results become constants or global data; pointers inside results are written as relocated data
   - [x] Global variables with initializers that are not constant run through `#run`
-  - [x] `libffi` in `vendor/libffi/` (Windows x64, Linux x64) and an Odin binding
+  - [x] `libffi` in `vendor/libffi/` and an Odin binding
   - [x] `#foreign` calls from the interpreter via `libffi`; symbols from dynamic libraries
   - [x] `#run` code gets a compile-time context whose allocators belong to the interpreter (a copy of the default context; dynamic arrays allocate in the interpreter; `context.Allocator` follows in the Allocators step)
 - [x] `#compile_time` procedures; `#assert`
