@@ -1,0 +1,142 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    # A target that is not required is not ported yet (docs/plan.md, "CI and ports").
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64,   runner: windows-2025,     required: true,  release: true }
+          - { name: linux-x64,     runner: ubuntu-24.04,     required: true,  release: true }
+          - { name: linux-arm64,   runner: ubuntu-24.04-arm, required: false, release: true }
+          - { name: macos-arm64,   runner: macos-15,         required: false, release: true }
+          # Odin has no release for Intel Macs: cross build, runs under Rosetta.
+          - { name: macos-x64,     runner: macos-15,         required: false, release: true, odin-flags: "-target:darwin_amd64" }
+          # Odin has no windows_arm64 target: the x64 compiler and x64 LLVM under emulation.
+          - { name: windows-arm64, runner: windows-11-arm,   required: false, release: false, llvm-asset: "clang+llvm-VERSION-x86_64-pc-windows-msvc" }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LLVM_ASSET: ${{ matrix.llvm-asset }}
+      ODIN_FLAGS: -collection:seam=. ${{ matrix.odin-flags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The expected outputs of the tests have LF line endings.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - run: .github/scripts/setup-odin.sh
+      - run: .github/scripts/setup-llvm.sh
+      - name: Set the executable suffix
+        run: echo "EXE=${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
+
+      - name: Build
+        id: build
+        run: |
+          mkdir -p build
+          odin build compiler $ODIN_FLAGS -out:build/seam$EXE -debug -vet -strict-style
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          failed=()
+          for package in compiler compiler/{lexer,parser,types,check,ir,lower,interp,llvm,ffi,suite}; do
+              echo "::group::$package"
+              odin test "$package" $ODIN_FLAGS -debug || failed+=("$package")
+              echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -ne 0 ]; then
+              echo "::error::failed packages: ${failed[*]}"
+              exit 1
+          fi
+
+      - name: Test suite
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          build/seam$EXE test-suite 2>&1 | tee build/test-suite.log
+          # The suite skips the LLVM half without a usable clang and does not fail.
+          if grep -q "skipping LLVM" build/test-suite.log; then
+              echo "::error::the test suite skipped the LLVM half"
+              exit 1
+          fi
+
+      - name: Check the sketches
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: build/seam$EXE check seam-sketch
+
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          name="seam-${{ matrix.name }}"
+          mkdir -p "dist/$name"
+          odin build compiler $ODIN_FLAGS -out:"dist/$name/seam$EXE" -o:speed -vet -strict-style
+          cp -R runtime modules examples README.md LICENSE LICENSE-ZLIB "dist/$name/"
+          cp vendor/libffi/LICENSE "dist/$name/LICENSE-libffi"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+              7z a -bso0 "$name.zip" "$name"
+          else
+              tar -czf "$name.tar.gz" "$name"
+          fi
+
+      - name: Run the package
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          cd "dist/seam-${{ matrix.name }}"
+          ./seam$EXE run examples/hello.sm
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: seam-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+      # Only a target that passed all steps goes into a release.
+      - uses: actions/upload-artifact@v7
+        if: ${{ success() && matrix.release && startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
