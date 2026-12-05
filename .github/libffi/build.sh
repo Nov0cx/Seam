@@ -11,10 +11,11 @@ out="$root/out/$target"
 mkdir -p "$out" work
 cd work
 gh release download "v$version" -R libffi/libffi -p "libffi-$version.tar.gz"
-if command -v sha256sum > /dev/null; then
-    echo "$sha256  libffi-$version.tar.gz" | sha256sum -c
+echo "$sha256  libffi-$version.tar.gz" > libffi.sha256
+if command -v shasum > /dev/null; then
+    shasum -a 256 -c libffi.sha256
 else
-    echo "$sha256  libffi-$version.tar.gz" | shasum -a 256 -c
+    sha256sum -c libffi.sha256
 fi
 tar -xzf "libffi-$version.tar.gz"
 cd "libffi-$version"

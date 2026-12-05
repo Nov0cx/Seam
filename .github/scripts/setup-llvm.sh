@@ -25,7 +25,7 @@ mkdir -p "$temp/llvm"
 cd "$temp"
 gh release download "llvmorg-$version" -R llvm/llvm-project -p "$asset.tar.zst"
 # The static libraries of LLVM itself are not used and fill the disk.
-zstd -dc "$asset.tar.zst" | tar -xf - -C llvm --strip-components=1 \
+zstd -dc --long=31 "$asset.tar.zst" | tar -xf - -C llvm --strip-components=1 \
     --exclude='*/lib/libLLVM*.a' --exclude='*/lib/libclang[A-Z]*.a' --exclude='*/lib/liblld*.a' \
     --exclude='*/lib/libMLIR*.a' --exclude='*/lib/libflang*' --exclude='*/lib/liblldb*.a' \
     --exclude='*/lib/LLVM*.lib' --exclude='*/lib/clang[A-Z]*.lib' --exclude='*/lib/MLIR*.lib' \
