@@ -241,7 +241,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
   - [x] Interpreter: threads in `#run` are an error until there is a reason to support them
   - [x] Tests: data race tests with a thread sanitizer build (`-fsanitize=thread` through clang; Linux only, `-sanitize thread`, suite markers `tsan` and `tsan-race`)
   - [x] Procedures that allocate follow the allocator parameter rule (see "Standard modules"): the `Thread` module allocates nothing
-- [ ] Allocators
+- [x] Allocators
   - [x] `Allocator`, `AllocatorMode`, `AllocatorProc` as in the design document; `Caps` with `AllocatorCaps` (built-in types)
   - [x] Struct and array constants: a compound literal of constants is a constant (`HEAP :: Allocator.{ heapProc, null };`)
   - [x] `Memory` module (`modules/Memory/Memory.sm`) loaded into every program; the protocol types move from the compiler into it; only used procedures are lowered
