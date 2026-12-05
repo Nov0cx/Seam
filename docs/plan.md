@@ -209,7 +209,7 @@ Their CI jobs may fail. When all items of a target are done, set `required: true
 ARM64 (Linux and macOS)
 
 - [ ] LLVM target of the host: `llvm/target.odin` and `llvmc` initialize only the X86 target and create the machine for the CPU `x86-64`
-- [ ] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI. Linux ARM64 links the packages of apt.llvm.org, macOS ARM64 the formula of Homebrew
+- [x] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI. Linux ARM64 links the packages of apt.llvm.org, macOS ARM64 the formula of Homebrew
 - [ ] Design document, "Seam ABI": register rules for AArch64, with the context register; then `llvm/seam_abi.odin`
 - [ ] Calling conventions that the AArch64 backend of LLVM rejects (`unsupported calling convention`: `cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`); check `#cold` and `#tail`
 - [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
