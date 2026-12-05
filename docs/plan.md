@@ -204,12 +204,12 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. The LLVM backend covers all of them. The x86-64 backend of stage E does not.
 
-Their CI jobs may fail. When all items of a target are done, set `required: true` for its job in `.github/workflows/ci.yml`. The failures named here are from the last run before the backend moved to the LLVM C API.
+Their CI jobs may fail. When all items of a target are done, set `required: true` for its job in `.github/workflows/ci.yml`. The failures named in the items are from the last run before the backend moved to the LLVM C API.
 
 ARM64 (Linux and macOS)
 
 - [ ] LLVM target of the host: `llvm/target.odin` and `llvmc` initialize only the X86 target and create the machine for the CPU `x86-64`
-- [ ] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI
+- [ ] Link the LLVM C API on Linux ARM64 and macOS ARM64 in CI. Linux ARM64 links the packages of apt.llvm.org. On macOS the link fails: `library 'LLVM' not found`
 - [ ] Design document, "Seam ABI": register rules for AArch64, with the context register; then `llvm/seam_abi.odin`
 - [ ] Calling conventions that the AArch64 backend of LLVM rejects (`unsupported calling convention`: `cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`); check `#cold` and `#tail`
 - [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
@@ -315,7 +315,10 @@ Release packages
   - [x] Library output: `seam build -build-mode dll|lib` writes a shared or static library with the `#export` procs
   - [x] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
   - [x] `#c_layout`, `#bits N` with the target C bitfield layout
-- [ ] Debug info: locals, parameters and types in LLVM debug metadata
+- [x] Debug info: locals, parameters and types in LLVM debug metadata. Also globals, lexical scopes and procedure types. Debug builds only. Seam IR keeps the scopes and the declaration of each variable; `llvm/debug.odin` writes the metadata
+  - [ ] `context` and the members that a `using` parameter brings in are not variables
+  - [ ] A `#force_inline` body has no variables in the caller, and the caller has no inline record
+  - [ ] Types have no declaration file and line
 
 ### Phase 1 open issues
 
