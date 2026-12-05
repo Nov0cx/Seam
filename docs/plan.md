@@ -53,7 +53,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 
 ```
  .sm / .smi ──► lexer ──► parser ──► checker ──► lowering ──► Seam IR ──┬──► IR interpreter (#run, tests)
-                                        ▲                               ├──► LLVM backend ──► .ll ──► clang ──► exe
+                                        ▲                               ├──► LLVM backend (C API) ──► .obj ──► clang (link) ──► exe
                                         └──── #run results, #insert ◄───┘    (x86-64 backend: Seam compiler only)
 ```
 
@@ -71,7 +71,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `ir` | Seam IR definition and text printer | Done for the core subset |
 | `lower` | Checked tree to Seam IR | Core subset |
 | `interp` | IR interpreter | Done for the core subset |
-| `llvm` | LLVM `.ll` writer | Done for the core subset |
+| `llvm` | LLVM backend: builds the module through the C API, writes the object, links with `clang` | Done for the core subset |
+| `llvmc` | Binding of the LLVM C API functions that `llvm` uses | Done |
 | `suite` | Test runner for `tests/run` and `tests/error` | Done |
 | `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run`, `build`, `test-suite` |
 
@@ -292,7 +293,7 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 - [x] Seam ABI: a struct parameter larger than 16 bytes is passed as a read-only pointer to the caller's value. The callee copies it only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee
 - [x] Seam ABI: a result larger than 16 bytes is written through a hidden pointer to its destination (the variable of `x := f()`, the result of the caller for `return f()`), with no temporary copy
 - [x] Seam ABI bug (from the by-reference result step): a declaration `x := f()` or `x := T.{...}` writes into the slot of `x` during the call or while it builds the literal. In a loop, the slot of `x` is the storage of the previous iteration, so a pointer saved from it (`seen = *x;`) reads the new, partly written value: `x := T.{i, seen.A, 0}` gives `seen.A == x.A`. Before, the value was built in a temporary. Use the variable as the destination only when its address is not taken in the procedure, else a temporary. Add this condition to "Seam ABI" and "Seam IR" in the design document. A test in `tests/run` with a loop and a saved pointer
-- [ ] LLVM backend: build the module through the LLVM C API instead of writing `.ll` text and compiling it with `clang`. An Odin binding for the C API functions that the emitter uses, linked against `LLVM-C.lib` / `LLVM-C.dll` on Windows and `libLLVM-23.so` on Linux. Optimize with `LLVMRunPasses` (`default<O0>`, `default<O2>`) and write the object with `LLVMTargetMachineEmitToFile`. `clang` still compiles the runtime and links. `-keep-ll` prints the module; the emitter tests read the printed module. Measure against the text path with the generated benchmark (93k lines: `clang` 4.4 s at `-O0`, of which about 1.5 to 2 s read the 37 MB `.ll` text)
+- [x] LLVM backend: build the module through the LLVM C API instead of writing `.ll` text and compiling it with `clang`. An Odin binding for the C API functions that the emitter uses, linked against `LLVM-C.lib` / `LLVM-C.dll` on Windows and `libLLVM-23.so` on Linux. Optimize with `LLVMRunPasses` (`default<O0>`, `default<O2>`) and write the object with `LLVMTargetMachineEmitToFile`. `clang` still compiles the runtime and links. `-keep-ll` prints the module; the emitter tests read the printed module. Measure against the text path with the generated benchmark (93k lines: `clang` 4.4 s at `-O0`, of which about 1.5 to 2 s read the 37 MB `.ll` text). Result (`thor bench`, 92,982 lines, compiler built with `-o:speed`): debug build 5.4 s to 2.8 s (backend 4.7 s to 2.1 s: emit 0.24 s, passes 0.02 s, object 1.5 s, link 0.28 s); release build 123 s to 118.5 s (the `default<O2>` passes on the large `main` take 104 s)
 - [x] Seam ABI: the LLVM emitter splits values of up to 16 bytes into 8-byte INTEGER and SSE parts and passes and returns them as scalars, as in "Seam ABI". Today it passes LLVM aggregates (a `{f32, f32, f32}` goes into XMM0, XMM1 and XMM2, not two parts) and returns more than one result as an LLVM aggregate. Results use only RAX, RDX, XMM0 and XMM1; the other results go through hidden pointers. Today LLVM returns three `s64` results in RAX, RDX and RCX, and puts the third `f32` of three `f32` results and the last two fields of a `{f32, f32, f32, f32}` result on the x87 stack (Windows). Copy aggregates with `memcpy` or field by field, not with aggregate `load` / `store`, so `-O0` code generation does not fall back from FastISel to SelectionDAG
 - [x] Seam ABI: `#cold` procs use `coldcc` (preserve_most), so their callers keep values in registers across the call
 - [x] `#tail` on a call: a guaranteed tail call (LLVM `musttail` with the Seam convention, frame reuse in the interpreter); an error when the call cannot be a tail call. Not with `#cold`: LLVM restores the argument registers of a `coldcc` `musttail` call
