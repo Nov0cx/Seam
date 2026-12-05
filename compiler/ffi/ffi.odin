@@ -1,12 +1,25 @@
 // Binding of the parts of libffi (vendor/libffi) that the interpreter uses: call a C function.
 package ffi
 
-when ODIN_OS == .Windows {
-    foreign import lib "../../vendor/libffi/windows/ffi.lib"
+// DEFAULT_ABI is FFI_DEFAULT_ABI of ffitarget.h for the target.
+when ODIN_OS == .Windows && ODIN_ARCH == .amd64 {
+    foreign import lib "../../vendor/libffi/windows-amd64/ffi.lib"
     DEFAULT_ABI :: Abi(1) // FFI_WIN64
-} else when ODIN_OS == .Linux {
-    foreign import lib "../../vendor/libffi/linux/libffi.a"
+} else when ODIN_OS == .Windows && ODIN_ARCH == .arm64 {
+    foreign import lib "../../vendor/libffi/windows-arm64/ffi.lib"
+    DEFAULT_ABI :: Abi(2) // FFI_WIN64
+} else when ODIN_OS == .Linux && ODIN_ARCH == .amd64 {
+    foreign import lib "../../vendor/libffi/linux-amd64/libffi.a"
     DEFAULT_ABI :: Abi(2) // FFI_UNIX64
+} else when ODIN_OS == .Linux && ODIN_ARCH == .arm64 {
+    foreign import lib "../../vendor/libffi/linux-arm64/libffi.a"
+    DEFAULT_ABI :: Abi(1) // FFI_SYSV
+} else when ODIN_OS == .Darwin && ODIN_ARCH == .amd64 {
+    foreign import lib "../../vendor/libffi/darwin-amd64/libffi.a"
+    DEFAULT_ABI :: Abi(2) // FFI_UNIX64
+} else when ODIN_OS == .Darwin && ODIN_ARCH == .arm64 {
+    foreign import lib "../../vendor/libffi/darwin-arm64/libffi.a"
+    DEFAULT_ABI :: Abi(1) // FFI_SYSV
 }
 
 Abi :: distinct i32
@@ -47,6 +60,7 @@ Cif :: struct {
     rtype:     ^Type,
     bytes:     u32,
     flags:     u32,
+    extra:     u32, // FFI_EXTRA_CIF_FIELDS of aarch64 on Windows and macOS
 }
 
 // The return value buffer of call must have at least this size: small integers are widened to it.
