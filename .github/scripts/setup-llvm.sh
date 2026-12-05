@@ -1,14 +1,34 @@
 #!/usr/bin/env bash
-# Downloads the pinned LLVM release of the host and adds its bin directory to PATH.
+# Installs the pinned LLVM of the host and adds its bin directory to PATH. Linux takes the major
+# version from apt.llvm.org: the Linux release archives have no shared libLLVM. The other hosts
+# take the release.
 set -euo pipefail
 
 version=23.1.4
+major="${version%%.*}"
+
+if [ "$RUNNER_OS" = Linux ]; then
+    codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+    key=/usr/share/keyrings/llvm-archive-keyring.asc
+    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee "$key" > /dev/null
+    echo "deb [signed-by=$key] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$major main" |
+        sudo tee "/etc/apt/sources.list.d/llvm-$major.list" > /dev/null
+    sudo apt-get update
+    sudo apt-get install -y "clang-$major" "llvm-$major" "llvm-$major-dev" "libclang-rt-$major-dev"
+
+    llvm="/usr/lib/llvm-$major"
+    "$llvm/bin/clang" --version
+    "$llvm/bin/clang" --version | grep -q "clang version $major\."
+    echo "$llvm/bin" >> "$GITHUB_PATH"
+    # The compiler links libLLVM-$major.so.
+    echo "LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
+    echo "LD_LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
+    exit 0
+fi
 
 case "$RUNNER_OS-$RUNNER_ARCH" in
     Windows-X64)   asset="clang+llvm-$version-x86_64-pc-windows-msvc" ;;
     Windows-ARM64) asset="clang+llvm-$version-aarch64-pc-windows-msvc" ;;
-    Linux-X64)     asset="LLVM-$version-Linux-X64" ;;
-    Linux-ARM64)   asset="LLVM-$version-Linux-ARM64" ;;
     macOS-ARM64)   asset="LLVM-$version-macOS-ARM64" ;;
     *) echo "no LLVM release for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
 esac
@@ -34,26 +54,17 @@ rm "$asset.tar.zst"
 
 bin="$temp/llvm/bin"
 "$bin/clang" --version
-"$bin/clang" --version | grep -q "clang version ${version%%.*}\."
+"$bin/clang" --version | grep -q "clang version $major\."
 if [ "$RUNNER_OS" = Windows ]; then
     cygpath -w "$bin" >> "$GITHUB_PATH"
 else
     echo "$bin" >> "$GITHUB_PATH"
 fi
+
+# The compiler links the shared library of the LLVM C API. On Windows LLVM-C.dll is in bin. On macOS
+# libLLVM.dylib is a fallback path: DYLD_LIBRARY_PATH would replace the system libc++ for odin.
 if [ "$RUNNER_OS" = macOS ]; then
     echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
-fi
-
-# The compiler links the shared library of the LLVM C API: libLLVM-23.so on Linux, libLLVM.dylib
-# on macOS. On Windows LLVM-C.dll is in bin.
-lib="$temp/llvm/lib"
-if [ "$RUNNER_OS" = Linux ]; then
-    if [ ! -e "$lib/libLLVM-${version%%.*}.so" ]; then
-        ln -s "$(basename "$(ls "$lib"/libLLVM.so.* | head -n 1)")" "$lib/libLLVM-${version%%.*}.so"
-    fi
-    echo "LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
-    echo "LD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
-elif [ "$RUNNER_OS" = macOS ]; then
-    echo "LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
-    echo "DYLD_LIBRARY_PATH=$lib" >> "$GITHUB_ENV"
+    echo "LIBRARY_PATH=$temp/llvm/lib" >> "$GITHUB_ENV"
+    echo "DYLD_FALLBACK_LIBRARY_PATH=$temp/llvm/lib" >> "$GITHUB_ENV"
 fi
