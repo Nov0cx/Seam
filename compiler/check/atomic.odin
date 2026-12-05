@@ -94,7 +94,7 @@ check_atomic :: proc(c: ^Checker, v: ^ast.Call, b: Builtin) -> Operand {
     }
 
     // The value arguments convert to T; a pointer offset is s64.
-    for i in 0 ..< nvalues {
+    for _ in 0 ..< nvalues {
         arg := v.args[next]
         next += 1
         if !ok {

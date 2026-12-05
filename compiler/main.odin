@@ -10,7 +10,6 @@ import "core:strings"
 import "core:time"
 
 import "seam:compiler/ast"
-import "seam:compiler/check"
 import "seam:compiler/diag"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
