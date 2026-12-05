@@ -158,41 +158,6 @@ void __seam_trap_assert(const char *file, int64_t line, int64_t col, const char 
     exit(1);
 }
 
-typedef struct {
-    void   *data;
-    int64_t count;
-    int64_t allocated;
-} Seam_Dyn_Array;
-
-void __seam_array_reserve(Seam_Dyn_Array *arr, int64_t new_cap, int64_t elem_size) {
-    if (new_cap < 0) {
-        fprintf(stderr, "runtime error: negative array capacity %" PRId64 "\n", new_cap);
-        fflush(stderr);
-        exit(1);
-    }
-    if (new_cap <= arr->allocated) {
-        return;
-    }
-    if (elem_size > 0) {
-        size_t bytes = (size_t)new_cap * (size_t)elem_size;
-        void *p = realloc(arr->data, bytes);
-        if (!p) {
-            fprintf(stderr, "runtime error: out of memory\n");
-            fflush(stderr);
-            exit(1);
-        }
-        arr->data = p;
-    }
-    arr->allocated = new_cap;
-}
-
-void __seam_array_free(Seam_Dyn_Array *arr) {
-    free(arr->data);
-    arr->data = NULL;
-    arr->count = 0;
-    arr->allocated = 0;
-}
-
 uint8_t __seam_str_eq(const char *a_data, int64_t a_count, const char *b_data, int64_t b_count) {
     if (a_count != b_count) return 0;
     if (a_count == 0) return 1;

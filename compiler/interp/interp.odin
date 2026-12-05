@@ -46,17 +46,6 @@ Raw_Slice :: struct {
 #assert(offset_of(Raw_Slice, count) == 8)
 
 @(private = "file")
-Raw_Dyn_Array :: struct {
-    data:      uintptr,
-    count:     i64,
-    allocated: i64,
-}
-#assert(size_of(Raw_Dyn_Array) == 24)
-#assert(offset_of(Raw_Dyn_Array, data) == 0)
-#assert(offset_of(Raw_Dyn_Array, count) == 8)
-#assert(offset_of(Raw_Dyn_Array, allocated) == 16)
-
-@(private = "file")
 Reg_Value :: struct {
     bits:  u64,
     bytes: []byte,
@@ -192,7 +181,6 @@ machine_call :: proc(mach: ^Machine, ref: ir.Proc_Ref, args: []u64) -> bool {
     }
     if ir.has_context_param(m, p.type) {
         // The code gets a copy of the default context whose allocator is the machine allocator.
-        // Dynamic arrays allocate in data_arena.
         ctx_t := m.globals[m.default_context].type
         ctx   := machine_alloc(mach, ctx_t.size, ctx_t.align)
         if ctx == 0 {
@@ -261,7 +249,17 @@ machine_alloc :: proc(mach: ^Machine, size, align: int) -> uintptr {
         diag.error(mach.diags, mach.m.file, {0, 0}, "out of memory")
         return 0
     }
-    if !check_memory(mach, {}) {
+    if mach.max_memory > 0 && int(vmem.arena_total_used(&mach.data_arena)) > mach.max_memory {
+        // The error points at the code that asked for the memory, not into the Memory module.
+        file, span := mach.m.file, source.Span{}
+        #reverse for &f in mach.frames {
+            if f.pc > 0 && !strings.has_prefix(f.p.name, "Memory.") {
+                file = f.p.file != nil ? f.p.file : mach.m.file
+                span = f.p.blocks[f.block].instrs[f.pc - 1].span
+                break
+            }
+        }
+        diag.error(mach.diags, file, span, "memory limit of %d bytes exceeded", mach.max_memory)
         return 0
     }
     return uintptr(raw_data(buf))
@@ -822,52 +820,6 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                 return runtime_error(interp, instr.span, "slice bounds %d%s%d are invalid", lo, inclusive ? "..=" : "..<", hi)
             }
 
-        case .Array_Reserve:
-            addr := eval_addr(interp, frame, instr.args[0])
-            if addr == 0 {
-                return runtime_error(interp, instr.span, "null pointer dereference")
-            }
-            new_cap := to_signed(eval_scalar(interp, frame, instr.args[1], types.t_s64), 8)
-            if new_cap < 0 {
-                return runtime_error(interp, instr.span, "negative array capacity %d", new_cap)
-            }
-            arr: Raw_Dyn_Array
-            mem.copy(&arr, rawptr(addr), size_of(Raw_Dyn_Array))
-            if new_cap > arr.allocated {
-                elem_t    := types.underlying(instr.type).elem
-                elem_size := max(elem_t.size, 0)
-                elem_aln  := max(elem_t.align, 1)
-                if elem_size > 0 {
-                    alloc    := vmem.arena_allocator(&interp.data_arena)
-                    buf, err := mem.alloc_bytes(int(new_cap) * elem_size, elem_aln, alloc)
-                    if err != nil {
-                        return runtime_error(interp, instr.span, "out of memory")
-                    }
-                    if arr.count > 0 && arr.data != 0 {
-                        mem.copy(raw_data(buf), rawptr(arr.data), int(arr.count) * elem_size)
-                    }
-                    arr.data = uintptr(raw_data(buf))
-                }
-                arr.allocated = new_cap
-                if !check_writable(interp, addr, size_of(Raw_Dyn_Array), instr.span) {
-                    return false
-                }
-                mem.copy(rawptr(addr), &arr, size_of(Raw_Dyn_Array))
-                if !check_memory(interp, instr.span) {
-                    return false
-                }
-            }
-
-        case .Array_Free:
-            addr := eval_addr(interp, frame, instr.args[0])
-            if addr == 0 {
-                return runtime_error(interp, instr.span, "null pointer dereference")
-            }
-            if !check_writable(interp, addr, size_of(Raw_Dyn_Array), instr.span) {
-                return false
-            }
-            mem.zero(rawptr(addr), size_of(Raw_Dyn_Array))
-
         case .Shift_Check:
             base := int_base(instr.type)
             raw  := eval_scalar(interp, frame, instr.args[0], instr.type)
@@ -1412,11 +1364,15 @@ exec_extract :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) {
                 dst.bits = elem.bits
             }
         } else {
-            // String, Slice or Dynamic_Array: {data, count, [allocated]} at offsets 0, 8, 16.
+            // String, Slice or Dynamic_Array: {data, count, [allocated, allocator]} at offsets 0, 8, 16, 24.
             offset := instr.index * 8
-            v: u64 = 0
-            mem.copy(&v, raw_data(frame.regs[x].bytes[offset:]), 8)
-            dst.bits = v
+            if is_aggregate(t) {
+                mem.copy(raw_data(dst.bytes), raw_data(frame.regs[x].bytes[offset:]), t.size)
+            } else {
+                v: u64 = 0
+                mem.copy(&v, raw_data(frame.regs[x].bytes[offset:]), 8)
+                dst.bits = v
+            }
         }
     case:
         unreachable()
@@ -1700,7 +1656,7 @@ field_offset :: proc(base: ^types.Type, index: int) -> int {
     if bu.kind == .Struct || bu.kind == .Union {
         return bu.fields[index].offset
     }
-    // String, Slice and Dynamic_Array: data at 0, count at 8, allocated at 16.
+    // String, Slice and Dynamic_Array: data at 0, count at 8, allocated at 16, allocator at 24.
     return index * 8
 }
 

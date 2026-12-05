@@ -374,7 +374,7 @@ dyn_array_of :: proc(t: ^Table, elem: ^Type) -> ^Type {
     if d, ok := t.dyn_arrays[elem]; ok {
         return d
     }
-    d := new_type(t, {kind = .Dynamic_Array, elem = elem, size = 24, align = 8, complete = true})
+    d := new_type(t, {kind = .Dynamic_Array, elem = elem, size = 40, align = 8, complete = true})
     t.dyn_arrays[elem] = d
     return d
 }

@@ -411,6 +411,8 @@ Checked_File :: struct {
     globals:          [dynamic]^Entity,
     push_aliases:     map[^ast.Push_Context]bool, // true when the operand is addressable and becomes the context
     context_type:     ^types.Type,
+    grow_array:       ^ast.Proc_Lit, // growArray and freeArray of the Memory module, when a program uses them
+    free_array:       ^ast.Proc_Lit,
     foreign_procs:    [dynamic]^Proc_Info, // #foreign procedures; their lit has no body
     libraries:        [dynamic]^Library,
     runs:             map[^ast.Node]^Run_Info, // #run directives and global initializers that run

@@ -695,6 +695,8 @@ string_field :: proc(v: ^ast.Selector) -> int {
         return 1
     case "Allocated":
         return 2
+    case "Allocator":
+        return 3
     }
     return 1
 }
@@ -1496,12 +1498,12 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                 arr_ptr := lower_expr(l, v.args[0])
                 arr_t   := types.underlying(final_type(l, v.args[0])).elem
                 cap_val := to_s64(l, lower_expr(l, v.args[1]), final_type(l, v.args[1]))
-                emit(l, {op = .Array_Reserve, type = arr_t}, arr_ptr, cap_val)
+                grow_array(l, arr_ptr, arr_t, cap_val, v.span)
                 return nil
             case .Array_Free:
                 arr_ptr := lower_expr(l, v.args[0])
-                arr_t   := types.underlying(final_type(l, v.args[0])).elem
-                emit(l, {op = .Array_Free, type = arr_t}, arr_ptr)
+                elem    := types.underlying(types.underlying(final_type(l, v.args[0])).elem).elem
+                call_array_proc(l, l.checked.free_array, arr_ptr, v.span, ir.Const_Int{i128(elem.size)})
                 return nil
             case .Array_Reset:
                 arr_ptr  := lower_expr(l, v.args[0])
@@ -2171,7 +2173,7 @@ lower_array_add :: proc(l: ^Lowerer, v: ^ast.Call) -> ir.Value {
     emit(l, {op = .Br, then_block = do_res_b})
     l.block = do_res_b
     new_cap := emit(l, {op = .Load, type = types.t_s64}, cap_slot)
-    emit(l, {op = .Array_Reserve, type = arr_t}, arr_ptr, new_cap)
+    grow_array(l, arr_ptr, arr_t, new_cap, v.span)
     emit(l, {op = .Br, then_block = ready_b})
 
     l.block = ready_b
@@ -2193,6 +2195,34 @@ lower_array_add :: proc(l: ^Lowerer, v: ^ast.Call) -> ir.Value {
     next_cnt := emit(l, {op = .Add, type = types.t_s64}, cnt, ir.Const_Int{1})
     emit(l, {op = .Store, type = types.t_s64}, cnt_addr, next_cnt)
     return has_val ? nil : elem_addr
+}
+
+// Grows the dynamic array of type arr_t at arr_ptr to capacity elements.
+@(private)
+grow_array :: proc(l: ^Lowerer, arr_ptr: ir.Value, arr_t: ^types.Type, capacity: ir.Value, span: source.Span) {
+    elem := types.underlying(arr_t).elem
+    call_array_proc(l, l.checked.grow_array, arr_ptr, span, capacity, ir.Const_Int{i128(elem.size)}, ir.Const_Int{i128(max(elem.align, 1))})
+}
+
+// A call of growArray or freeArray of the Memory module: the array, args, the location of span
+// and the context.
+@(private)
+call_array_proc :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit, arr_ptr: ir.Value, span: source.Span, args: ..ir.Value) {
+    pt   := l.checked.lits[lit].type
+    call := make([dynamic]ir.Value, 0, len(pt.params) + 2, context.temp_allocator)
+    append(&call, proc_ref(l, lit))
+    append(&call, emit(l, {op = .Ptr_Cast, type = pt.params[0]}, arr_ptr))
+    append(&call, ..args)
+    append(&call, call_location(l, span))
+    for pi in 0 ..< len(pt.params) {
+        if ir.param_by_ref(pt, pi) {
+            s := temp_slot(l, pt.params[pi])
+            emit(l, {op = .Store, type = pt.params[pi]}, s, call[pi + 1])
+            call[pi + 1] = s
+        }
+    }
+    append(&call, l.ctx)
+    emit(l, {op = .Call, type = types.t_void}, ..call[:])
 }
 
 // A call of an atomic built-in. t is the type of the call.

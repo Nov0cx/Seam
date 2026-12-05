@@ -113,10 +113,6 @@ Op :: enum u8 {
     Fence,          // index 1: only against a signal handler on the same thread
     Cpu_Relax,      // a hint in a spin-wait loop
 
-    // Dynamic array storage operations.
-    Array_Reserve, // args[0] addr of [..] T, args[1] new_cap (s64); type is [..] T
-    Array_Free,    // args[0] addr of [..] T; type is [..] T
-
     // Writes args[0] to the standard output; type is its type.
     // @Incomplete: remove when print is a module procedure with ..Any.
     Print,
@@ -551,7 +547,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Array_Reserve, .Array_Free, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

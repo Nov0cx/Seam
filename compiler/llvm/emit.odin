@@ -370,8 +370,6 @@ declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) cold noreturn
 declare void @__seam_trap_shift_u64(ptr, i64, i64, i64, i64) cold noreturn
 declare void @__seam_trap_slice_bounds(ptr, i64, i64, i64, i64, i64, i64) cold noreturn
 declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) cold noreturn
-declare void @__seam_array_reserve(ptr, i64, i64)
-declare void @__seam_array_free(ptr)
 declare i8 @__seam_str_eq(ptr, i64, ptr, i64)
 declare i32 @__seam_str_cmp(ptr, i64, ptr, i64)
 declare void @llvm.x86.sse2.pause()
@@ -944,19 +942,6 @@ emit_instr :: proc(e: ^Emitter, instr: ir.Instr) {
         panic("compile-time instruction in a program")
     case .Assert_Check:
         emit_assert_check(e, instr)
-    case .Array_Reserve:
-        elem_size := types.underlying(instr.type).elem.size
-        strings.write_string(&e.b, "    call void @__seam_array_reserve(ptr ")
-        write_addr(e, instr.args[0])
-        strings.write_string(&e.b, ", i64 ")
-        write_value(e, instr.args[1], types.t_s64)
-        fmt.sbprintf(&e.b, ", i64 %d)", elem_size)
-        write_dbg_end(e)
-    case .Array_Free:
-        strings.write_string(&e.b, "    call void @__seam_array_free(ptr ")
-        write_addr(e, instr.args[0])
-        strings.write_byte(&e.b, ')')
-        write_dbg_end(e)
     case .Print:
         emit_print(e, instr)
     case .Br:
@@ -2528,7 +2513,7 @@ write_type :: proc(e: ^Emitter, t_in: ^types.Type) {
     case .String, .Slice:
         strings.write_string(&e.b, "{ ptr, i64 }")
     case .Dynamic_Array:
-        strings.write_string(&e.b, "{ ptr, i64, i64 }")
+        strings.write_string(&e.b, "{ ptr, i64, i64, { ptr, ptr } }")
     case .Array:
         fmt.sbprintf(&e.b, "[%d x ", t.len)
         write_type(e, t.elem)

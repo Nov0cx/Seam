@@ -1913,6 +1913,9 @@ check_array_add :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         }
         return invalid()
     }
+    if !use_array_proc(c, v, "growArray", &c.out.grow_array) {
+        return invalid()
+    }
     if len(v.args) == 1 {
         return {mode = .Value, type = types.pointer_to(&c.out.table, arr_t.elem)}
     }
@@ -1939,7 +1942,10 @@ check_array_reserve :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             convert(c, &cap_op, types.t_s64, v.args[1])
         }
     }
-    return ok ? Operand{mode = .No_Value} : invalid()
+    if !ok || !use_array_proc(c, v, "growArray", &c.out.grow_array) {
+        return invalid()
+    }
+    return {mode = .No_Value}
 }
 
 @(private)
@@ -1952,7 +1958,49 @@ check_array_free_or_reset :: proc(c: ^Checker, v: ^ast.Call, name: string) -> Op
         return invalid()
     }
     _, ok := check_dyn_array_ptr_arg(c, v.args[0], name)
-    return ok ? Operand{mode = .No_Value} : invalid()
+    if !ok || (name == "arrayFree" && !use_array_proc(c, v, "freeArray", &c.out.free_array)) {
+        return invalid()
+    }
+    return {mode = .No_Value}
+}
+
+// A dynamic array built-in that allocates calls the procedure name of the Memory module with the
+// context. Records its literal in lit. False when the checker waits or on an error.
+@(private)
+use_array_proc :: proc(c: ^Checker, v: ^ast.Call, name: string, lit: ^^ast.Proc_Lit) -> bool {
+    check_call_has_context(c, v)
+    e := memory_entity(c, name, v.span)
+    if e == nil {
+        return false
+    }
+    if e.kind != .Proc || e.proc_lit == nil {
+        error(c, v.span, "'%s' of the Memory module is not a procedure", name)
+        return false
+    }
+    lit^ = e.proc_lit
+    return true
+}
+
+// The resolved top-level entity name of the Memory module, for code that the compiler generates.
+// Nil when the checker waits or on an error at span.
+@(private)
+memory_entity :: proc(c: ^Checker, name: string, span: source.Span) -> ^Entity {
+    if c.memory_mod == nil {
+        error(c, span, "this needs '%s' of the Memory module, which is not loaded", name)
+        return nil
+    }
+    e := c.memory_mod.export_scope.entities[name]
+    if e == nil {
+        error(c, span, "the Memory module has no '%s'", name)
+        return nil
+    }
+    if e.state != .Resolved {
+        if !c.final_pass {
+            yield_entity(c, e)
+        }
+        return nil
+    }
+    return e
 }
 
 @(private)
@@ -2401,6 +2449,14 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
         case "Allocated":
             if tu.kind == .Dynamic_Array {
                 return {mode = mode, type = types.t_s64}
+            }
+        case "Allocator":
+            if tu.kind == .Dynamic_Array {
+                e := memory_entity(c, "Allocator", v.span)
+                if e == nil || e.kind != .Type {
+                    return invalid()
+                }
+                return {mode = mode, type = e.type}
             }
         }
     case .Array:
