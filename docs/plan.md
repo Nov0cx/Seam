@@ -42,12 +42,16 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
 | Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
-| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
+| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
 | Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
 | Partial types | None. Interfaces have shared and opaque types; create procs return `*T` and take `allocator := context.Allocator` |
+| IR layers | Seam IR holds language semantics; a Lowered IR is added only when there is a concrete need |
+| Targets and platforms | One `Target` value; one folder per platform; LLVM knows nothing of the SDK |
+| Compile-time tooling | `seam build -trace-run`, `seam build -profile-run`, `seam expand`, `seam explain-call` |
+| `#run` determinism | Declared inputs are recorded; `#foreign` calls are untracked and prevent caching |
 
 **Pipeline**
 
@@ -230,6 +234,11 @@ Windows ARM64
 - [ ] Native build: Odin has no `windows_arm64` target
 - [ ] After that: `LLVM-C.lib` for ARM64 and the Windows ARM64 C calling convention (`libffi` is in `vendor/libffi/windows-arm64/`)
 
+Platform folders (self-hosted compiler)
+
+- [ ] `platforms/macos`
+- [ ] A build option for platform folders outside the repository (consoles)
+
 Release packages
 
 - [ ] The compiler needs the LLVM shared library at run time. Put it into the package, or document the LLVM install as a requirement, for each target
@@ -399,7 +408,17 @@ Open issues:
 - [ ] `forExpansion` with `*`, `<` and `<=COND`
 - [ ] `#insert` in `.smi` files, declarations only; generation before impl checks
 - [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
-- [ ] `seam --expand file.smi`
+- [ ] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
+
+### Compile-time tooling
+
+Design document, "Compile-time tooling". It comes with phase 4 and does not block phase 3.
+
+- [ ] `seam build -trace-run`: location, reason, inputs and untracked `#foreign` calls of each `#run`
+- [ ] `seam build -profile-run`: time and peak memory of each compile-time block
+- [ ] `seam explain-call <file> <name>`
+- [ ] `compilerReadFile`, `compilerListFiles`, `compilerGetEnv` in the `Compiler` module; the build records the declared inputs
+- [ ] Errors in generated code show the chain of `#insert` and macro invocations
 
 ### Stage B done when
 
@@ -417,6 +436,8 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 - [ ] Port in the same order as stage A: source and diagnostics, lexer, parser, types, checker, lowering, IR, interpreter, LLVM backend, driver
 - [ ] Use phases 1 to 4 only
 - [ ] The backend is an interface: `Backend.smi` with an `llvm` impl
+- [ ] `Target` value and platform folders `platforms/windows` and `platforms/linux` (design document, "Targets and platforms")
+- [ ] Port the compile-time tooling
 - [ ] Allocators: one arena per compiler phase or work unit; tracking allocator in debug builds
 - [ ] Multi-threaded compilation (using the `Thread` module and per-work-unit arenas):
   - [ ] Worker thread pool with `-jobs N` (defaults to host core count; `-jobs 1` runs single-threaded)
@@ -425,7 +446,7 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
   - [ ] Parallel backend code generation per module or procedure batch
   - [ ] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
   - [ ] Thread-safety tests under the thread sanitizer (`-fsanitize=thread`)
-- [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with `#run` external inputs tracked or declared to the build)
+- [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with the declared `#run` inputs; a `#run` with untracked `#foreign` calls is not cached)
 - [ ] The test suite runs against both compilers during the port
 - [ ] Bootstrap check: Odin compiler builds stage 1; stage 1 builds stage 2; stage 2 builds stage 3; stage 2 and stage 3 `.ll` are byte-identical
 - [ ] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs (both `-jobs 1` and multi-threaded) and compare average compile times (total and per-phase) against the Odin baseline:
@@ -443,6 +464,7 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 
 Goal: the compiler builds itself with the x86-64 backend. All tests pass on both backends.
 
+- [ ] Decide on a Lowered IR (design document, "IR layers"); if added, the Seam ABI split moves into it and both backends read it
 - [ ] `x64` impl of `Backend.smi`
 - [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Seam IR
 - [ ] Encoder; bytes checked against `llvm-mc --show-encoding`
@@ -485,7 +507,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 
 ### Phase 6: Advanced interfaces
 
-- [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; `seam --expand`
+- [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; shown by `seam expand`
 - [ ] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`; disallow `#add_context` in `#plugin` impls

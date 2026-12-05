@@ -102,6 +102,52 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 
 The interpreter executes this form directly. The LLVM backend writes one `alloca` for each slot; LLVM `mem2reg` makes SSA from it. A register of an aggregate type (struct, array, union, string, slice, tuple) is an `alloca` too: the backend copies aggregates with `memcpy` and `memset` and reads their fields with scalar loads, never with an aggregate `load` or `store`, so `-O0` code generation stays in FastISel.
 
+### IR layers
+
+```
+AST -> typed AST -> Seam IR -> Lowered IR -> backend
+```
+
+| Layer | Holds | Read by |
+| --- | --- | --- |
+| Seam IR | Language semantics | Interpreter, lowering for code generation |
+| Lowered IR | Code generation decisions: aggregate decomposition, calling convention lowering, register classes, ABI result handling, stack layout, intrinsic expansion | LLVM backend, x86-64 backend |
+
+- The frontend makes no code generation decisions.
+- Seam IR keeps stack slots with explicit `load` and `store`. LLVM `mem2reg` makes SSA.
+- A new representation is added only when there is a concrete need. Until then the backend reads Seam IR. The first candidate is stage E: the LLVM and x86-64 backends then both need the Seam ABI split that the LLVM backend has.
+
+### Targets and platforms
+
+A target is one value that the backends read:
+
+```
+Target :: struct {
+    Architecture:      Architecture;
+    OperatingSystem:   OperatingSystem;
+    ABI:               ABI;
+    ObjectFormat:      ObjectFormat;
+    CallingConvention: CallingConvention;
+    SDK:               *TargetSDK;
+}
+```
+
+```
+source -> Seam IR -> target-independent lowering -> target-specific lowering
+       -> LLVM IR -> LLVM code generation -> objects -> platform linker -> packaging
+```
+
+Each platform has one folder (`platforms/windows/`, `platforms/linux/`, `platforms/macos/`) that provides:
+
+- target triple and data layout
+- ABI configuration
+- runtime and system libraries
+- linker configuration
+- entry point
+- packaging
+
+LLVM gets the triple, the data layout and the code. It knows nothing of the platform SDK. Consoles (Xbox, PlayStation, Switch) have closed SDKs: their platform folders are not in this repository, and a build option gives their path. A platform folder is part of the toolchain. It is not the `Platform` interface of a program.
+
 ### Seam ABI
 
 The Seam ABI is the calling convention of every procedure that is not `#c_call`: direct calls, calls through procedure values, interface procedures of `#dynamic` libraries and plugins. The LLVM backend and the x86-64 backend use the same rules, so their objects link together. `#c_call` and `#foreign` procedures keep the C rules of the target (see "C interop"). The interpreter does not use the Seam ABI.
@@ -986,7 +1032,7 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
 - `#compile_time` interface procs let each impl bring its own toolchain, such as shader compilers.
 - Generated wrapper impls (`Trace.sm`) are built from interface type info.
 
-**Generated interfaces.** An `.smi` may use `#insert`, limited to declarations. Generation runs before any impl is checked, and `seam --expand file.smi` prints the expanded interface. Example: one spec struct produces the interface, a call-ID enum and the network impl.
+**Generated interfaces.** An `.smi` may use `#insert`, limited to declarations. Generation runs before any impl is checked, and `seam expand file.smi` prints the expanded interface. Example: one spec struct produces the interface, a call-ID enum and the network impl.
 
 ```
 // Spec.sm
@@ -1057,6 +1103,32 @@ Phase 3 adds the message `.InterfaceInstance`, sent once per interface import wi
 **Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
 **Library features via `#insert` and `TypedCode`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature. A shader module reads `TypedCode` and `TypeInfo` at compile time to emit SPIR-V, HLSL/DXIL, MSL and GLSL from Seam procedures and structs.
+
+### Compile-time tooling
+
+| Tool | Behavior |
+| --- | --- |
+| `seam build -trace-run` | For each `#run`: its location, why it ran (constant, `#assert`, global initializer, `#insert`, `#modify`, build metaprogram), its inputs and its untracked `#foreign` calls |
+| `seam build -profile-run` | Time and peak memory of each compile-time block |
+| `seam expand <file>` | Prints the program after `#insert`, macros, generated interfaces and `#forward` |
+| `seam explain-call <file> <name>` | For each call of `name`: the candidates, the inferred polymorph parameters, the result and message of each `#modify`, why a candidate was rejected and why the winner was selected |
+
+```
+seam explain-call src/main.sm lerp
+
+main.sm:12:10  lerp(1, 2, 0.5)
+  lerp :: (a: $T, b: T, t: float)          T = s64
+      #modify: false, "lerp: s64 has no * float / + operators"
+      rejected by #modify
+  lerp :: (a: s64, b: s64, t: float)       selected: the only candidate that matches
+```
+
+**Determinism.** The same sources and the same declared inputs give the same result.
+
+- The declared inputs are `CompileTimeCommandLine` and the results of the `Compiler` procedures `compilerReadFile`, `compilerListFiles` and `compilerGetEnv`. The build records them.
+- `#foreign` calls in `#run` stay allowed. They are untracked: the trace shows them, and the result of a `#run` that makes one is not cached.
+
+**Errors in generated code.** The error shows the location in the generated code and the chain of `#insert` and macro invocations that made it.
 
 ## Macros
 
@@ -1230,7 +1302,7 @@ With that rule, the runtime crash path only remains as a safety net and can't ha
 | Required or default proc | `name :: inner.name;` |
 | Optional proc | `name :: inner.name;` only if `inner` has it, so the wrapper's optional procs mirror `inner`'s |
 
-A declaration in the wrapper always wins. Nothing else is generated. `seam --expand` shows the result.
+A declaration in the wrapper always wins. Nothing else is generated. `seam expand` shows the result.
 
 ### E. Signature repetition (Accepted)
 
@@ -1292,7 +1364,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Switching impls | `unselect()` with leak check, then `select()` |
 | Lifecycle notes (review B) | Every interface proc returning a pointer to an opaque type must carry `@creates` (with optional `when = flag`) or `@borrows`; every created type must have one `@destroys` proc; double-destroy crashes under `#dynamic` |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
-| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam --expand` shows the result |
+| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
 | Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
@@ -1361,6 +1433,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
 | Threads in `#run` | An error |
 | Immutable strings | `s[i]`, `s.Data` and `s.Count` are read-only values; string literals live in read-only memory and writes trap in the interpreter; ordinary code builds strings with `StringBuilder`; `cast(string)` converts `[] u8` or `[..] u8` to `string`, and `cast([] u8)` views a `string` as bytes |
+| IR layers | Seam IR holds language semantics and is what the interpreter reads; a Lowered IR for code generation decisions is added only when there is a concrete need, first candidate stage E |
+| Targets and platforms | One `Target` value; one folder per platform for triple, data layout, ABI, runtime, libraries, linker, entry point and packaging; LLVM knows nothing of the SDK; closed platform folders live outside the repository |
+| Compile-time tooling | `seam build -trace-run`, `seam build -profile-run`, `seam expand`; errors in generated code show the chain of invocations |
+| Call explanation | `seam explain-call <file> <name>` shows candidates, inferred parameters, `#modify` results, rejections and the selection |
+| `#run` determinism | Declared inputs (`CompileTimeCommandLine`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`) are recorded; `#foreign` calls stay allowed, are untracked and prevent caching of the result |
 
 **Open**
 
