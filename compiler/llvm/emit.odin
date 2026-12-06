@@ -5,8 +5,10 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 
+import "seam:compiler/codegen"
 import "seam:compiler/diag"
 import "seam:compiler/ir"
+import "seam:compiler/lir"
 import "seam:compiler/llvmc"
 import "seam:compiler/source"
 import "seam:compiler/types"
@@ -25,7 +27,7 @@ Emit_Options :: struct {
     emit_debug:       bool, // emit DICompileUnit, DIFile, DISubprogram, DILocation
     release:          bool, // sets isOptimized in DICompileUnit
     debug_format:     Debug_Format,
-    c_target:         C_Target,               // calling convention of #c_call procedures
+    c_target:         codegen.Target,         // calling convention of #c_call procedures
     sanitize_thread:  bool,                   // procedures get the sanitize_thread attribute
     discard_names:    bool,                   // no names of values and blocks (%rN, %sN, %tN, bN): faster, but harder to read
     machine:          llvmc.TargetMachineRef, // gives the triple and data layout; nil uses a host machine
@@ -186,8 +188,8 @@ Emitter :: struct {
     attr_kinds:     [Attr_Kind]u32,
     c_sigs:         map[^types.Type]^Sig,
     seam_sigs:      map[^types.Type]^Sig,
-    abi_cache:      map[^types.Type]^C_Abi,
-    seam_abi_cache: map[^types.Type]^Seam_Abi,
+    abi_cache:      map[^types.Type]^codegen.C_Abi,
+    seam_abi_cache: map[^types.Type]^codegen.Seam_Abi,
     // The coldcc procedures used as values: each gets a wrapper with the default convention.
     cold_values:    [dynamic]ir.Proc_Ref,
     cold_wrappers:  map[ir.Proc_Ref]llvmc.ValueRef,
@@ -259,8 +261,8 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         file_index     = make(map[^source.Source_File]int, context.temp_allocator),
         c_sigs         = make(map[^types.Type]^Sig, context.temp_allocator),
         seam_sigs      = make(map[^types.Type]^Sig, context.temp_allocator),
-        abi_cache      = make(map[^types.Type]^C_Abi, context.temp_allocator),
-        seam_abi_cache = make(map[^types.Type]^Seam_Abi, context.temp_allocator),
+        abi_cache      = make(map[^types.Type]^codegen.C_Abi, context.temp_allocator),
+        seam_abi_cache = make(map[^types.Type]^codegen.Seam_Abi, context.temp_allocator),
         cold_values    = make([dynamic]ir.Proc_Ref, context.temp_allocator),
         cold_wrappers  = make(map[ir.Proc_Ref]llvmc.ValueRef, context.temp_allocator),
         locs           = make(map[Loc_Key]llvmc.MetadataRef, context.temp_allocator),
@@ -658,7 +660,7 @@ proc_sig :: proc(e: ^Emitter, t: ^types.Type) -> ^Sig {
 }
 
 @(private = "file")
-append_ext :: proc(e: ^Emitter, attrs: ^[dynamic]Sig_Attr, index: u32, ext: Ext) {
+append_ext :: proc(e: ^Emitter, attrs: ^[dynamic]Sig_Attr, index: u32, ext: codegen.Ext) {
     switch ext {
     case .None:
     case .Sign:
@@ -704,7 +706,7 @@ apply_call_sig :: proc(call: llvmc.ValueRef, sig: ^Sig) {
 
 // The C calling convention of a #c_call procedure type. nil for Seam procedure types.
 @(private = "file")
-proc_c_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^C_Abi {
+proc_c_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^codegen.C_Abi {
     pt := types.underlying(t)
     if !pt.c_call {
         return nil
@@ -712,21 +714,21 @@ proc_c_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^C_Abi {
     if abi, ok := e.abi_cache[pt]; ok {
         return abi
     }
-    abi := new(C_Abi, context.temp_allocator)
-    abi^ = c_abi(e.opts.c_target, pt, context.temp_allocator)
+    abi := new(codegen.C_Abi, context.temp_allocator)
+    abi^ = codegen.c_abi(e.opts.c_target, pt, context.temp_allocator)
     e.abi_cache[pt] = abi
     return abi
 }
 
 // The Seam calling convention of a procedure type that is not #c_call.
 @(private = "file")
-proc_seam_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^Seam_Abi {
+proc_seam_abi :: proc(e: ^Emitter, t: ^types.Type) -> ^codegen.Seam_Abi {
     pt := types.underlying(t)
     if abi, ok := e.seam_abi_cache[pt]; ok {
         return abi
     }
-    abi := new(Seam_Abi, context.temp_allocator)
-    abi^ = seam_abi(pt, context.temp_allocator)
+    abi := new(codegen.Seam_Abi, context.temp_allocator)
+    abi^ = codegen.seam_abi(pt, context.temp_allocator)
     e.seam_abi_cache[pt] = abi
     return abi
 }
@@ -900,7 +902,7 @@ proc_name :: proc(p: ^ir.Proc) -> cstring {
 declare_procs :: proc(e: ^Emitter) {
     e.procs = make([]llvmc.ValueRef, len(e.m.procs), context.temp_allocator)
     foreign_fns := make(map[string]llvmc.ValueRef, context.temp_allocator)
-    win64_dll   := e.opts.shared_library && (e.opts.c_target == .Host ? host_c_target() : e.opts.c_target) == .Win64
+    win64_dll   := e.opts.shared_library && (e.opts.c_target == .Host ? codegen.host_target() : e.opts.c_target) == .Win64
     for p, i in e.m.procs {
         sig := proc_sig(e, p.type)
         if ir.is_foreign(p) {
@@ -1857,7 +1859,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     }
     sig      := c_sig(e, callee_type)
     args     := instr.args[1:]
-    ret_kind := Abi_Kind.Direct
+    ret_kind := codegen.Abi_Kind.Direct
     if len(callee_type.results) == 1 {
         ret_kind = abi.ret.kind
     }
@@ -1871,7 +1873,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
     for arg, i in args {
         // The arguments after the parameters are C varargs.
         pt := i < len(callee_type.params) ? callee_type.params[i] : value_type(e, arg)
-        a  := Abi_Arg{kind = .Direct}
+        a  := codegen.Abi_Arg{kind = .Direct}
         if i < len(callee_type.params) {
             a = abi.params[i]
         }
@@ -1918,7 +1920,7 @@ emit_call :: proc(e: ^Emitter, instr: ir.Instr) {
 
 // Loads the parts of the aggregate value v of type t.
 @(private = "file")
-emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: Abi_Arg) -> (parts: [2]llvmc.ValueRef) {
+emit_load_parts :: proc(e: ^Emitter, v: ir.Value, t: ^types.Type, a: codegen.Abi_Arg) -> (parts: [2]llvmc.ValueRef) {
     base  := value_ptr(e, v, t)
     align := u32(min(max(t.align, 1), 8))
     for k in 0 ..< a.count {
@@ -2347,15 +2349,13 @@ int_type :: proc(e: ^Emitter, bits: int) -> llvmc.TypeRef {
 }
 
 @(private = "file")
-part_type :: proc(e: ^Emitter, p: Part) -> llvmc.TypeRef {
+part_type :: proc(e: ^Emitter, p: lir.Type) -> llvmc.TypeRef {
     switch p.kind {
     case .Int:
-        return int_type(e, p.bits)
+        return int_type(e, int(p.bits))
     case .Float:
-        return e.t_f32
-    case .Double:
-        return e.t_f64
-    case .V2_Float:
+        return p.bits == 32 ? e.t_f32 : e.t_f64
+    case .F32x2:
         return llvmc.VectorType(e.t_f32, 2)
     case .Ptr:
         return e.t_ptr
@@ -2365,7 +2365,7 @@ part_type :: proc(e: ^Emitter, p: Part) -> llvmc.TypeRef {
 
 // The LLVM type of a Coerce value in memory: its part, or a struct of its two parts.
 @(private = "file")
-coerce_type :: proc(e: ^Emitter, a: Abi_Arg) -> llvmc.TypeRef {
+coerce_type :: proc(e: ^Emitter, a: codegen.Abi_Arg) -> llvmc.TypeRef {
     if a.count == 1 {
         return part_type(e, a.parts[0])
     }
@@ -2374,7 +2374,7 @@ coerce_type :: proc(e: ^Emitter, a: Abi_Arg) -> llvmc.TypeRef {
 
 // The LLVM return type of a Seam procedure: void, one element, or a literal struct of the elements.
 @(private = "file")
-ret_type :: proc(e: ^Emitter, elems: []Part) -> llvmc.TypeRef {
+ret_type :: proc(e: ^Emitter, elems: []lir.Type) -> llvmc.TypeRef {
     switch len(elems) {
     case 0:
         return e.t_void

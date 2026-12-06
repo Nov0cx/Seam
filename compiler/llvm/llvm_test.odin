@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 
 import "seam:compiler/check"
+import "seam:compiler/codegen"
 import "seam:compiler/diag"
 import "seam:compiler/interp"
 import "seam:compiler/ir"
@@ -1240,7 +1241,7 @@ main :: () {
     m   := compile_to_ir(t, src)
     dir := make_test_dir(t, "c_abi_ir")
     defer os.remove_all(dir)
-    for target in ([?]C_Target{.Win64, .Sys_V}) {
+    for target in ([?]codegen.Target{.Win64, .Sys_V}) {
         diags: diag.Diagnostics
         diag.init(&diags)
         ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, c_target = target})

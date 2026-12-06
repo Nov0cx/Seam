@@ -200,8 +200,8 @@ Goal: the `seam-sketch/` files that use only phases 1 to 4 compile, and their te
 
 The code generation decisions move from `llvm/emit.odin` into the Lowered IR (design document, "IR layers" and "Lowered IR"). The `define` and `declare` lines of the LLVM ABI tests must not change.
 
-- [ ] `lir`: types, values, instructions, procedures, globals; verifier and text printer; tests
-- [ ] The Seam ABI and C ABI classification moves from `llvm/seam_abi.odin` and `llvm/c_abi.odin` to `codegen`, with no change in behavior
+- [x] `lir`: types, values, instructions, procedures, globals; verifier and text printer; tests
+- [x] The Seam ABI and C ABI classification moves from `llvm/seam_abi.odin` and `llvm/c_abi.odin` to `codegen`, with no change in behavior
 - [ ] `codegen`: slots, aggregate registers as slots, field and element addresses as byte offsets, `copy` and `fill`
 - [ ] `codegen`: Seam and C conventions, hidden result pointers, context, `#cold` wrappers, tail calls, entry point, linkage
 - [ ] `codegen`: checks, division and shift traps, string compare, `print` and atomics expanded
