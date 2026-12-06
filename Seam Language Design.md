@@ -385,6 +385,33 @@ if err  reportFatal("bad header");   // unlikely branch, no hint needed
 - `or_break`: breaks out of the enclosing loop when a call fails.
 - `errdefer`: like `defer`, but runs on scope exit only when the enclosing procedure returns an error.
 
+**Warnings.** Each compiler warning carries a `lower_snake_case` name in brackets (`[unused_var]`). `-Werror` turns warnings into errors and `-no-warnings` suppresses all warnings. In code, `#no_warnings` suppresses all warnings and `#no_warnings("name", ...)` suppresses named warnings:
+
+- Before a statement, declaration or block: `#no_warnings { ... }`, `#no_warnings("self_assign") a = a;`.
+- On a procedure definition: `f :: (x: s32) #no_warnings("unused_param") { ... }`.
+- At file scope for the rest of the file: `#no_warnings;` or `#no_warnings("unused_private");`.
+
+| Name | Meaning |
+| --- | --- |
+| `unused_expr` | Unused expression statement (with `=` / `<op>=` hints when the left side is assignable) or unused `sizeOf`, `alignOf`, `offsetOf` or `typeInfo` call |
+| `reversed_assign` | `=` followed immediately by `-` with space after `-` (`a =- b;`) |
+| `self_assign` | Pure assignable expression assigned to itself (`a = a;`) |
+| `identical_operands` | Identical pure operands on both sides of a non-constant binary operator (skips float `==` and `!=`) |
+| `duplicate_branch` | Repeated pure condition in an `if` / `else if` chain, or identical pure branches in `ifx` |
+| `precedence` | Unparenthesized `+` or `-` mixed with `<<`, `>>`, `&`, `\|` or `^` |
+| `unreachable` | Statement after `return`, `break`, `continue` or an exhaustive terminating `if` / `switch` |
+| `unsigned_compare` | Unsigned integer compared with `0` (`< 0`, `>= 0`, `<= 0` and reversed forms); skipped in generic instantiations |
+| `constant_condition` | Runtime `if` with a constant `bool` condition (suggests `#if`); skipped in generic instantiations and `for true` |
+| `incomplete_switch` | `switch` on a plain `enum` without `#complete` or default `case;` that omits members |
+| `unused_var` | Local variable that is never read, or assigned and never read (excludes `_` and implicit `it` / `itIndex`) |
+| `unused_const` | Local constant declared inside a procedure and never referenced |
+| `unused_param` | Procedure parameter never read (excludes `_`, `#c_call`, `#export`, `#foreign`, `#compiler`, interface impls and procedures used as values) |
+| `unused_import` | Named or bare `#import` with no referenced symbols (excludes modules with `#add_context`) |
+| `unused_private` | File-private (`#scope_file`) procedure, variable, constant or type never referenced |
+| `shadow` | Local variable in an inner block with the same name as a local variable or parameter in the same procedure |
+| `redundant_cast` | `cast(T) x` when `x` already has type `T` (skipped in generic instantiations and when the cast supplies an expected type) |
+| `c_layout_union` | `#c_layout` on a `union` (a union already has the C layout) |
+
 **Files**
 
 | Extension | Contains |
