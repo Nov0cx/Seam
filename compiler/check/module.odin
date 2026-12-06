@@ -41,6 +41,7 @@ Module_Param :: struct {
     type:        ^types.Type,
     has_default: bool,
     default_val: Value,
+    iface:       ^Interface_Schema, // an interface-typed parameter: its argument is an instance of iface
 }
 
 @(private)
@@ -289,7 +290,7 @@ new_module :: proc(c: ^Checker, name, entry_path: string, is_root: bool) -> ^Mod
 // Loads all files of mod (entry file + transitive #loads) and schedules top-level
 // declarations, #if directives and bare #imports onto the checker scheduler.
 @(private)
-load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, entry_root: ^ast.File, schema: Module_Schema, param_values: []Value) {
+load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, entry_root: ^ast.File, schema: Module_Schema, param_values: []Value, param_mods: []^Module = nil) {
     saved := c.ctx
     defer c.ctx = saved
 
@@ -304,6 +305,10 @@ load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, 
         e.module = mod
         e.type = p.type
         e.value = i < len(param_values) ? param_values[i] : p.default_val
+        if p.iface != nil {
+            e.kind = .Module
+            e.mod = param_mods[i]
+        }
         mod.export_scope.entities[e.name] = e
     }
 
@@ -555,7 +560,7 @@ extract_module_schema :: proc(c: ^Checker, entry_file: ^source.Source_File, root
 // Checks the constant parameters of #module_parameters, #interface or #implements and appends them to params.
 // Call it with c.file set to file and c.scope set to the universe.
 @(private)
-check_param_fields :: proc(c: ^Checker, file: ^source.Source_File, fields: []^ast.Field, params: ^[dynamic]Module_Param) {
+check_param_fields :: proc(c: ^Checker, file: ^source.Source_File, fields: []^ast.Field, params: ^[dynamic]Module_Param, pi := Param_Interfaces{}) {
     for f in fields {
         if f.is_poly || f.is_using {
             not_supported(c, f, "this kind of module parameter")
@@ -583,6 +588,16 @@ check_param_fields :: proc(c: ^Checker, file: ^source.Source_File, fields: []^as
             type = types.t_invalid,
         }
 
+        if iface, is_iface := param_interface(c, f.type, pi); is_iface {
+            if f.default_value != nil {
+                error(c, f.default_value.span, "the interface parameter '%s' cannot have a default value; every import passes an instance", f.name.name)
+            } else if iface != nil {
+                mp.type = types.t_void
+                mp.iface = iface
+            }
+            append(params, mp)
+            continue
+        }
         if f.type == nil {
             // P := default
             if f.default_value == nil {
@@ -689,13 +704,13 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     }
 
     // Evaluate and match import arguments in the caller's scope.
-    param_values, args_ok := check_import_args(c, d, mod_name, schema)
+    param_values, param_mods, args_ok := check_import_args(c, d, mod_name, schema)
     if c.yielded || !args_ok {
         return nil
     }
 
     // Deduplicate identical module instances unless #distinct is specified.
-    key := instance_key(canon, schema.params, param_values)
+    key := instance_key(canon, schema.params, param_values, param_mods)
     if d.flag {
         if cached, exists := c.distinct_imports[d]; exists {
             return cached
@@ -727,15 +742,16 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
         saved_diags := c.diags
         c.diags = c.out_diags
         defer c.diags = saved_diags
-        load_module(c, mod, entry_file, first_root, schema, param_values)
+        load_module(c, mod, entry_file, first_root, schema, param_values, param_mods)
     }
     return mod
 }
 
 @(private)
-check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, schema: Module_Schema) -> ([]Value, bool) {
+check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, schema: Module_Schema) -> ([]Value, []^Module, bool) {
     nparams  := len(schema.params)
     values   := make([]Value, nparams)
+    mods     := make([]^Module, nparams)
     assigned := make([]bool, nparams, context.temp_allocator)
     all_ok   := true
 
@@ -771,13 +787,14 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
                 all_ok = false
                 continue
             }
-            val, vok := check_module_arg_value(c, fv.value, schema.params[idx])
+            val, mod, vok := check_module_arg_value(c, fv.value, schema.params[idx])
             if c.yielded {
-                return nil, false
+                return nil, nil, false
             }
             assigned[idx] = true
             if vok {
                 values[idx] = val
+                mods[idx] = mod
             } else {
                 all_ok = false
             }
@@ -806,13 +823,14 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
             all_ok = false
             continue
         }
-        val, vok := check_module_arg_value(c, arg, schema.params[pos_idx])
+        val, mod, vok := check_module_arg_value(c, arg, schema.params[pos_idx])
         if c.yielded {
-            return nil, false
+            return nil, nil, false
         }
         assigned[pos_idx] = true
         if vok {
             values[pos_idx] = val
+            mods[pos_idx] = mod
         } else {
             all_ok = false
         }
@@ -823,6 +841,8 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
         if !assigned[i] {
             if p.has_default {
                 values[i] = p.default_val
+            } else if p.type.kind == .Invalid {
+                all_ok = false // the declaration of the parameter has an error
             } else {
                 error(c, d.span, "missing required module parameter '%s'", p.name)
                 all_ok = false
@@ -830,44 +850,79 @@ check_import_args :: proc(c: ^Checker, d: ^ast.Directive, mod_name: string, sche
         }
     }
 
-    return values, all_ok
+    return values, mods, all_ok
 }
 
 @(private)
-check_module_arg_value :: proc(c: ^Checker, node: ^ast.Node, param: Module_Param) -> (Value, bool) {
+check_module_arg_value :: proc(c: ^Checker, node: ^ast.Node, param: Module_Param) -> (Value, ^Module, bool) {
+    if param.iface != nil {
+        return check_instance_arg(c, node, param)
+    }
+    if param.type.kind == .Invalid {
+        check_expr(c, node, nil)
+        return nil, nil, false
+    }
     op := check_expr(c, node, param.type)
     if c.yielded {
-        return nil, false
+        return nil, nil, false
     }
     switch op.mode {
     case .Invalid:
-        return nil, false
+        return nil, nil, false
     case .Type:
         not_supported(c, node, "a type module parameter")
-        return nil, false
+        return nil, nil, false
     case .Module:
         not_supported(c, node, "a module parameter of module type")
-        return nil, false
+        return nil, nil, false
     case .Const:
         if param.type.kind == .Invalid {
-            return nil, false
+            return nil, nil, false
         }
         if !convert(c, &op, param.type, node) {
-            return nil, false
+            return nil, nil, false
         }
-        return op.value, true
-    case .Value, .Var, .No_Value, .Builtin, .Poly_Struct, .Poly_Proc, .Overloaded, .Library:
+        return op.value, nil, true
+    case .Value, .Var, .No_Value, .Builtin, .Poly_Struct, .Poly_Proc, .Overloaded, .Library, .Interface:
     }
     error(c, node.span, "a module parameter argument must be a constant")
-    return nil, false
+    return nil, nil, false
+}
+
+// The argument of an interface-typed parameter: an instance of its interface.
+@(private = "file")
+check_instance_arg :: proc(c: ^Checker, node: ^ast.Node, param: Module_Param) -> (Value, ^Module, bool) {
+    op := check_expr(c, node, nil)
+    if c.yielded || op.mode == .Invalid {
+        return nil, nil, false
+    }
+    if op.mode != .Module {
+        error(c, node.span, "the parameter '%s' needs an instance of the interface '%s', such as '#import \"%s\"(impl = \"Name\")'", param.name, param.iface.name, param.iface.name)
+        return nil, nil, false
+    }
+    if op.mod.iface == nil {
+        error(c, node.span, "the parameter '%s' needs an instance of the interface '%s'; '%s' is a module, not an interface instance", param.name, param.iface.name, op.mod.name)
+        return nil, nil, false
+    }
+    if op.mod.iface != param.iface {
+        error(c, node.span, "the parameter '%s' needs an instance of the interface '%s', not of '%s'", param.name, param.iface.name, op.mod.iface.name)
+        return nil, nil, false
+    }
+    return nil, op.mod, true
 }
 
 @(private)
-instance_key :: proc(canon: string, params: []Module_Param, values: []Value) -> string {
+instance_key :: proc(canon: string, params: []Module_Param, values: []Value, mods: []^Module = nil) -> string {
     b := strings.builder_make()
     strings.write_string(&b, canon)
     strings.write_byte(&b, 0)
     for p, i in params {
+        if p.iface != nil {
+            // An instance argument: the identity of the instance.
+            fmt.sbprintf(&b, "m:%p", mods[i])
+            strings.write_byte(&b, 0)
+            continue
+        }
         v := values[i]
         switch x in v {
         case i128:

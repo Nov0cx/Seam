@@ -99,6 +99,8 @@ use_as_value :: proc(c: ^Checker, op: ^Operand, n: ^ast.Node) -> bool {
         error(c, n.span, "module '%s' is not a value", op.mod.name)
     case .Library:
         error(c, n.span, "a library is not a value; use it in '#foreign'")
+    case .Interface:
+        error(c, n.span, "the interface '%s' is not a value; it is the type of an interface parameter, such as 'P: %s'", op.iface.name, op.iface.name)
     case .Overloaded:
         error(c, n.span, "'%s' is overloaded: an expected procedure type or '#procedure_of_call' selects one overload", op.overloads[0].name)
     }
@@ -389,6 +391,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if v.name == "exists" {
             return check_exists(c, v)
         }
+        if v.name == "interface" {
+            return check_interface_value(c, v)
+        }
         if v.name == "caller_location" {
             return {mode = .Value, type = c.out.table.t_source_code_location}
         }
@@ -554,6 +559,8 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Module, mod = e.mod}
     case .Library:
         return {mode = .Library, library = e.library}
+    case .Interface:
+        return {mode = .Interface, iface = e.iface}
     case .Overload_Set:
         members, ok := resolve_overloads(c, e.overloads[:])
         if !ok || len(members) == 0 {
@@ -940,6 +947,9 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     x, y := check_pair(c, v.left, v.right, hint)
     if x.mode == .Type && y.mode == .Type && (v.op == .Eq_Eq || v.op == .Not_Eq) {
         return {mode = .Const, type = types.t_bool, value = (x.type == y.type) == (v.op == .Eq_Eq)}
+    }
+    if x.mode == .Module && y.mode == .Module && (v.op == .Eq_Eq || v.op == .Not_Eq) {
+        return {mode = .Const, type = types.t_bool, value = (x.mod == y.mod) == (v.op == .Eq_Eq)}
     }
     if x.mode == .Type {
         use_as_value(c, &x, v.left)

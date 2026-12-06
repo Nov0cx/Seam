@@ -62,6 +62,7 @@ Entity_Kind :: enum u8 {
     Overload_Set, // procedures with the same name in one scope
     Context,      // the implicit 'context'
     Library,      // #library or #system_library
+    Interface,    // #interface "X": the interface itself, not an instance
 }
 
 Field_Step :: struct {
@@ -181,15 +182,16 @@ Entity :: struct {
     poly_proc:        ^Poly_Proc_Template,   // Poly_Proc
     mod:              ^Module,               // Module
     builtin:          Builtin,
-    owner:            ^ast.Proc_Lit,    // the procedure of a local variable; nil for globals
-    using_base:       ^Entity,          // Field_Alias: the 'using' parameter entity
-    using_base_deref: bool,             // Field_Alias: true when using_base.type is *Struct
-    using_steps:      []Field_Step,     // Field_Alias: field path from using_base
-    overloads:        [dynamic]^Entity, // Overload_Set: the members in declaration order
-    overload_set:     ^Entity,          // the set that declares this procedure; nil when the name has one procedure
-    library:          ^Library,         // Library
-    run:              ^Run_Info,        // Const, Var: a #run whose result is global data
-    aggregate:        bool,             // Const: a compound literal of constants, without a Value
+    owner:            ^ast.Proc_Lit,     // the procedure of a local variable; nil for globals
+    using_base:       ^Entity,           // Field_Alias: the 'using' parameter entity
+    using_base_deref: bool,              // Field_Alias: true when using_base.type is *Struct
+    using_steps:      []Field_Step,      // Field_Alias: field path from using_base
+    overloads:        [dynamic]^Entity,  // Overload_Set: the members in declaration order
+    overload_set:     ^Entity,           // the set that declares this procedure; nil when the name has one procedure
+    library:          ^Library,          // Library
+    iface:            ^Interface_Schema, // Interface
+    run:              ^Run_Info,         // Const, Var: a #run whose result is global data
+    aggregate:        bool,              // Const: a compound literal of constants, without a Value
     notes:            []types.Note,
     changed:          bool, // Var: the procedure assigns to it or takes its address
     missing_optional: bool, // Proc: an #optional interface procedure that the bound impl does not declare
@@ -222,6 +224,7 @@ Mode :: enum u8 {
     Module,
     Overloaded, // an overload set; a call or an expected procedure type selects one member
     Library,
+    Interface, // #interface "X"
 }
 
 Operand :: struct {
@@ -234,6 +237,7 @@ Operand :: struct {
     poly_proc:   ^Poly_Proc_Template,
     overloads:   []^Entity, // Overloaded: the resolved Proc and Poly_Proc members
     library:     ^Library,
+    iface:       ^Interface_Schema, // Interface
 }
 
 Proc_Info :: struct {
@@ -454,6 +458,7 @@ Checker :: struct {
     module_cache:        map[string]^Module,
     interface_schemas:   map[string]^Interface_Schema, // by the path of the .smi; nil when the file has errors
     impl_schemas:        map[string]^Impl_Schema,      // by the path of the impl entry file; nil when it has errors
+    open_schemas:        map[string]bool,              // the .smi files whose schema is being extracted
     distinct_imports:    map[^ast.Directive]^Module,
     all_top_decls:       [dynamic]^Entity,
     import_depth:        int,
@@ -575,6 +580,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         module_schemas      = make(map[string]Module_Schema),
         module_cache        = make(map[string]^Module),
         interface_schemas   = make(map[string]^Interface_Schema),
+        open_schemas        = make(map[string]bool),
         impl_schemas        = make(map[string]^Impl_Schema),
         distinct_imports    = make(map[^ast.Directive]^Module),
         all_top_decls       = make([dynamic]^Entity),
@@ -1129,6 +1135,14 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         }
         e.kind = .Module
         e.mod = op.mod
+        e.type = types.t_void
+        return
+    case .Interface:
+        if declared != nil {
+            error(c, d.type.span, "an interface cannot have an explicit type")
+        }
+        e.kind = .Interface
+        e.iface = op.iface
         e.type = types.t_void
         return
     case .Builtin:

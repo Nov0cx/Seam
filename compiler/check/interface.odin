@@ -36,19 +36,7 @@ Impl_Schema :: struct {
 // Resolves #import "X"(impl = "Y", ...) of an interface module and returns the interface instance.
 @(private)
 resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_path: string) -> ^Module {
-    smi_file, smi_canon, load_err := load_source_cached(c, smi_path)
-    if load_err != nil {
-        error(c, d.span, "cannot read the interface '%s'", mod_name)
-        return nil
-    }
-    schema, has_schema := c.interface_schemas[smi_canon]
-    if !has_schema {
-        saved_diags := c.diags
-        c.diags = c.out_diags
-        schema = extract_interface_schema(c, smi_file)
-        c.diags = saved_diags
-        c.interface_schemas[smi_canon] = schema
-    }
+    schema, smi_canon := load_interface_schema(c, mod_name, smi_path, d.span)
     if schema == nil {
         return nil
     }
@@ -114,12 +102,12 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
     append(&params, ..schema.params)
     append(&params, Module_Param{name = IMPL_PARAM, type = types.t_string})
     append(&params, ..impl_schema.params)
-    values, args_ok := check_import_args(c, d, mod_name, Module_Schema{params = params[:]})
+    values, mods, args_ok := check_import_args(c, d, mod_name, Module_Schema{params = params[:]})
     if c.yielded || !args_ok {
         return nil
     }
 
-    key := instance_key(fmt.tprintf("%s|%s", smi_canon, impl_canon), params[:], values)
+    key := instance_key(fmt.tprintf("%s|%s", smi_canon, impl_canon), params[:], values, mods)
     if d.flag {
         if cached, exists := c.distinct_imports[d]; exists {
             return cached
@@ -157,12 +145,68 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
         n          := len(schema.params)
         iface_root := schema.root
         schema.root = nil
-        load_module(c, inst, schema.entry_file, iface_root, Module_Schema{params = schema.params, entry_file = schema.entry_file}, values[:n])
+        load_module(c, inst, schema.entry_file, iface_root, Module_Schema{params = schema.params, entry_file = schema.entry_file}, values[:n], mods[:n])
         impl_root := impl_schema.root
         impl_schema.root = nil
-        load_module(c, impl, impl_schema.entry_file, impl_root, Module_Schema{params = impl_schema.params, entry_file = impl_schema.entry_file}, values[n + 1:])
+        load_module(c, impl, impl_schema.entry_file, impl_root, Module_Schema{params = impl_schema.params, entry_file = impl_schema.entry_file}, values[n + 1:], mods[n + 1:])
     }
     return inst
+}
+
+// The schema of the interface file smi_path, extracted once. nil after an error at span, or
+// when the file has errors.
+@(private = "file")
+load_interface_schema :: proc(c: ^Checker, mod_name, smi_path: string, span: source.Span) -> (^Interface_Schema, string) {
+    smi_file, smi_canon, load_err := load_source_cached(c, smi_path)
+    if load_err != nil {
+        error(c, span, "cannot read the interface '%s'", mod_name)
+        return nil, smi_canon
+    }
+    if schema, has_schema := c.interface_schemas[smi_canon]; has_schema {
+        return schema, smi_canon
+    }
+    if c.open_schemas[smi_canon] {
+        error(c, span, "the interface '%s' takes an instance of itself through its parameters", mod_name)
+        return nil, smi_canon
+    }
+    c.open_schemas[smi_canon] = true
+    saved_diags := c.diags
+    c.diags = c.out_diags
+    schema := extract_interface_schema(c, smi_file)
+    c.diags = saved_diags
+    delete_key(&c.open_schemas, smi_canon)
+    c.interface_schemas[smi_canon] = schema
+    return schema, smi_canon
+}
+
+// The schema of the interface module name. nil after an error at span.
+@(private = "file")
+interface_schema_of :: proc(c: ^Checker, name: string, span: source.Span) -> ^Interface_Schema {
+    path, is_iface, found := find_module_entry(c, name)
+    if !found {
+        error(c, span, "cannot find the interface '%s'", name)
+        return nil
+    }
+    if !is_iface {
+        error(c, span, "'%s' is a module, not an interface: its folder has no '%s.smi'", name, os.base(name))
+        return nil
+    }
+    schema, _ := load_interface_schema(c, name, path, span)
+    return schema
+}
+
+// #interface "X": the interface itself.
+@(private)
+check_interface_value :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
+    name, ok := extract_string_lit(c, d.operand, "#interface")
+    if !ok {
+        return invalid()
+    }
+    schema := interface_schema_of(c, name, d.span)
+    if schema == nil {
+        return invalid()
+    }
+    return {mode = .Interface, iface = schema}
 }
 
 // The entry file of impl name in the interface folder dir: <dir>/<name>.sm or <dir>/<name>/<name>.sm.
@@ -256,14 +300,10 @@ extract_interface_schema :: proc(c: ^Checker, file: ^source.Source_File) -> ^Int
             error(c, f.name.span, "'impl' is the parameter that binds the impl of every interface; use another name")
             continue
         }
-        if names_interface(root, f.type) {
-            not_supported(c, f.type, "an interface as a parameter type")
-            continue
-        }
         append(&fields, f)
     }
     params := make([dynamic]Module_Param)
-    check_param_fields(c, file, fields[:], &params)
+    check_param_fields(c, file, fields[:], &params, Param_Interfaces{root = root, own = name})
 
     s := new(Interface_Schema)
     s^ = {
@@ -277,17 +317,29 @@ extract_interface_schema :: proc(c: ^Checker, file: ^source.Source_File) -> ^Int
     return s
 }
 
-// True when the parameter type t is '#interface "X"' or a name that the file declares as one.
-@(private = "file")
-names_interface :: proc(root: ^ast.File, t: ^ast.Node) -> bool {
-    if t == nil {
-        return false
+// How check_param_fields finds interface-typed parameters of an interface or impl file.
+@(private)
+Param_Interfaces :: struct {
+    root:       ^ast.File,         // the file; nil for a module without interface parameters
+    own:        string,            // the name of the interface of the file
+    own_schema: ^Interface_Schema, // an impl: the type 'own' names its interface; nil in the interface file
+}
+
+// The interface of a parameter type t: '#interface "X"', a name that the file declares as one,
+// or in an impl the name of its interface. is_iface is false for other types; schema is nil
+// after an error.
+@(private)
+param_interface :: proc(c: ^Checker, t: ^ast.Node, pi: Param_Interfaces) -> (schema: ^Interface_Schema, is_iface: bool) {
+    if t == nil || pi.root == nil {
+        return nil, false
     }
     #partial switch v in t.derived {
     case ^ast.Directive:
-        return v.name == "interface"
+        if v.name == "interface" {
+            return param_interface_named(c, v, pi), true
+        }
     case ^ast.Ident:
-        for stmt in root.stmts {
+        for stmt in pi.root.stmts {
             decl, is_decl := stmt.derived.(^ast.Decl)
             if !is_decl || !decl.is_constant || len(decl.names) != len(decl.values) {
                 continue
@@ -295,12 +347,36 @@ names_interface :: proc(root: ^ast.File, t: ^ast.Node) -> bool {
             for n, i in decl.names {
                 if id, ok := n.derived.(^ast.Ident); ok && id.name == v.name {
                     dir, is_dir := decl.values[i].derived.(^ast.Directive)
-                    return is_dir && dir.name == "interface"
+                    if !is_dir || dir.name != "interface" {
+                        return nil, false
+                    }
+                    return param_interface_named(c, dir, pi), true
                 }
             }
         }
+        if v.name == pi.own {
+            if pi.own_schema == nil {
+                error(c, t.span, "the interface '%s' cannot take an instance of itself", pi.own)
+            }
+            return pi.own_schema, true
+        }
     }
-    return false
+    return nil, false
+}
+
+@(private = "file")
+param_interface_named :: proc(c: ^Checker, d: ^ast.Directive, pi: Param_Interfaces) -> ^Interface_Schema {
+    name, ok := extract_string_lit(c, d.operand, "#interface")
+    if !ok {
+        return nil
+    }
+    if name == pi.own {
+        if pi.own_schema == nil {
+            error(c, d.span, "the interface '%s' cannot take an instance of itself", pi.own)
+        }
+        return pi.own_schema
+    }
+    return interface_schema_of(c, name, d.span)
 }
 
 // Parses the entry file of an impl and checks its #implements directive. nil when it has errors.
@@ -348,14 +424,10 @@ extract_impl_schema :: proc(c: ^Checker, file: ^source.Source_File, iface: ^Inte
                 continue
             }
         }
-        if names_interface(root, f.type) {
-            not_supported(c, f.type, "an interface as a parameter type")
-            continue
-        }
         append(&fields, f)
     }
     params := make([dynamic]Module_Param)
-    check_param_fields(c, file, fields[:], &params)
+    check_param_fields(c, file, fields[:], &params, Param_Interfaces{root = root, own = iface.name, own_schema = iface})
 
     s := new(Impl_Schema)
     s^ = {
