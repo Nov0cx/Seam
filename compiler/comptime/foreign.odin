@@ -28,10 +28,14 @@ Foreign_Cache :: struct {
 
 // Unloads the libraries that #run code loaded.
 destroy :: proc(state: ^State) {
-    for _, lib in state.cache.libs {
+    for path, lib in state.cache.libs {
         if lib != nil {
             dynlib.unload_library(lib)
         }
+        delete(path, state.allocator)
+    }
+    for symbol in state.cache.symbols {
+        delete(symbol, state.allocator)
     }
     delete(state.cache.libs)
     delete(state.cache.symbols)
@@ -111,7 +115,7 @@ find_symbol :: proc(cache: ^Foreign_Cache, path, symbol: string) -> rawptr {
     lib, seen := cache.libs[path]
     if !seen {
         lib, _ = dynlib.load_library(path)
-        cache.libs[strings.clone(path)] = lib
+        cache.libs[strings.clone(path, cache.libs.allocator)] = lib
     }
     if lib == nil {
         return nil
@@ -120,6 +124,6 @@ find_symbol :: proc(cache: ^Foreign_Cache, path, symbol: string) -> rawptr {
     if !found {
         return nil
     }
-    cache.symbols[strings.clone(symbol)] = fn
+    cache.symbols[strings.clone(symbol, cache.symbols.allocator)] = fn
     return fn
 }

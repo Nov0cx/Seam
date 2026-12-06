@@ -127,6 +127,7 @@ init :: proc(h: ^Host, opts: Host_Options, allocator := context.allocator) {
         workspaces = make([dynamic]^Workspace, allocator),
         sessions   = make(map[^check.Session]^Workspace, allocator = allocator),
     }
+    h.state.allocator = allocator
     h.state.out = opts.out != nil ? strings.to_writer(opts.out) : os.to_stream(os.stdout)
     h.state.opts.compiler = {call_compiler, h}
 }

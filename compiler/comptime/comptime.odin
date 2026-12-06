@@ -2,6 +2,7 @@
 // module and runs in a new interpreter machine. The result is copied out before the machine goes away.
 package comptime
 
+import "core:dynlib"
 import "core:io"
 import "core:mem"
 import vmem "core:mem/virtual"
@@ -19,10 +20,13 @@ DEFAULT_MAX_STEPS  :: 250_000_000
 DEFAULT_MAX_MEMORY :: 1 << 30
 
 State :: struct {
-    out:   io.Writer,      // where print in #run code writes
-    opts:  interp.Options, // opts.compiler runs #compiler calls
-    cache: Foreign_Cache,
-    runs:  [dynamic]^Active_Run, // the #runs that run now; a #compiler call can start a nested one
+    // The cache and the list of runs. They live longer than the memory of a #run or of a workspace.
+    // Empty: the context.allocator of the first install.
+    allocator: mem.Allocator,
+    out:       io.Writer,      // where print in #run code writes
+    opts:      interp.Options, // opts.compiler runs #compiler calls
+    cache:     Foreign_Cache,
+    runs:      [dynamic]^Active_Run, // the #runs that run now; a #compiler call can start a nested one
 }
 
 // Sets the #run callback of opts. state must live until check_file returns; then call destroy.
@@ -32,6 +36,14 @@ install :: proc(opts: ^check.Options, state: ^State) {
     }
     if state.opts.max_memory == 0 {
         state.opts.max_memory = DEFAULT_MAX_MEMORY
+    }
+    if state.allocator.procedure == nil {
+        state.allocator = context.allocator
+    }
+    if state.runs.allocator.procedure == nil {
+        state.runs = make([dynamic]^Active_Run, state.allocator)
+        state.cache.libs = make(map[string]dynlib.Library, state.allocator)
+        state.cache.symbols = make(map[string]rawptr, state.allocator)
     }
     state.opts.resolver = {resolve_foreign, state}
     opts.run_eval = evaluate
