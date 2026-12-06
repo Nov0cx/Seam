@@ -627,6 +627,7 @@ Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 | Type | Identity | Example |
 | --- | --- | --- |
 | Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
+| Interface type info | `typeInfo(#interface "X")` gives `*TypeInfoInterface` from the interface file alone (signatures as text); `typeInfo(instance)` gives `*TypeInfoInterfaceInstance` with impl name, arguments and required constant values (decided 2026-12-06) |
 | Instance parameters | `$G: X` takes an instance of the interface `X`, given explicitly at the call, not inferred; one procedure instance per instance (decided 2026-12-06) |
 | Shared types | One per interface | `Ref.Color == Real.Color` |
 | Opaque types | One per instance | `Ref.Buffer != Real.Buffer` |
@@ -1070,8 +1071,31 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
 
 **Interfaces in metaprogramming**
 
-- `typeInfo(#interface "Gfx")` lists parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name.
-- `typeInfo(instance)` adds what the bound impl decided: name and constant values.
+- `typeInfo(#interface "Gfx")` gives a `*TypeInfoInterface`: parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name. It comes from the interface file alone, so it needs no instance: proc signatures and constant types are source text, and the top-level declarations inside an `#if` are not listed.
+- `typeInfo(instance)` gives a `*TypeInfoInterfaceInstance`. It adds what the import and the bound impl decided: impl name, arguments and the values of the required constants.
+
+```
+InterfaceProcedureKind     :: enum u32 { Required; Default; Optional; CompileTime; }
+InterfaceLifecycle         :: enum u32 { None; Creates; Borrows; Destroys; }
+TypeInfoInterfaceParameter :: struct { Name: string; Type: *TypeInfo;          // null for an instance parameter
+                                       InterfaceName: string; }                // the interface of an instance parameter
+TypeInfoInterfaceProcedure :: struct { Name: string; Kind: InterfaceProcedureKind;
+                                       SignatureText: string;                  // parsed again where it is inserted, so it names
+                                       ParameterNames: [] string;              // the types of the scope there (a wrapper impl)
+                                       Lifecycle: InterfaceLifecycle; LifecycleArgument: string; }  // when = ok, the parameter of #destroys
+TypeInfoInterfaceConstant  :: struct { Name: string; IsRequired: bool; Text: string; }  // the text after '::'
+TypeInfoInterfaceType      :: struct { Name: string; IsOpaque: bool; }
+TypeInfoInterface          :: struct { Name: string; Parameters: [] TypeInfoInterfaceParameter;
+                                       Procedures: [] TypeInfoInterfaceProcedure; Constants: [] TypeInfoInterfaceConstant;
+                                       Types: [] TypeInfoInterfaceType; Implementations: [] string; }
+TypeInfoInterfaceArgument  :: struct { Name: string; Value: string; }    // printed value; an instance gives 'Interface.Impl'
+TypeInfoInterfaceValue     :: struct { Name: string; Value: Any; }
+TypeInfoInterfaceInstance  :: struct { Interface: *TypeInfoInterface; ImplName: string;
+                                       Arguments: [] TypeInfoInterfaceArgument;      // interface and impl parameters
+                                       Constants: [] TypeInfoInterfaceValue; }       // the required constants
+```
+
+These are built-in types. They are not `TypeInfo` values: an interface and an instance are not types.
 - `#compile_time` interface procs let each impl bring its own toolchain, such as shader compilers.
 - Generated wrapper impls (`Trace.sm`) are built from interface type info.
 
