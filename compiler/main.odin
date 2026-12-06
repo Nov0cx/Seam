@@ -10,9 +10,11 @@ import "core:strings"
 import "core:time"
 
 import "seam:compiler/ast"
+import "seam:compiler/codegen"
 import "seam:compiler/diag"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
+import "seam:compiler/lir"
 import "seam:compiler/llvm"
 import "seam:compiler/source"
 import "seam:compiler/suite"
@@ -27,6 +29,8 @@ commands:
     typecheck <file>    parse and type check a program
                         flags: -module-path <dir>, -library-path <dir>
     ir <file>           print the Seam IR of a program
+                        flags: -module-path <dir>, -library-path <dir>
+    lir <file>          print the Lowered IR of a program for the host (debug build)
                         flags: -module-path <dir>, -library-path <dir>
     run <file> [-- args]  build a program through LLVM, run it with args and return its exit code
                         flags: as build
@@ -219,7 +223,7 @@ run :: proc(args: []string) -> int {
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
-    case "ir":
+    case "ir", "lir":
         path, paths, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
             return 2
@@ -245,8 +249,18 @@ run :: proc(args: []string) -> int {
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
-        if m != nil {
+        if m != nil && command == "ir" {
             fmt.print(ir.to_string(m))
+        }
+        if m != nil && command == "lir" {
+            lm, lowered := codegen.lower_module(m, &diags, {checks = true, entry_point = true})
+            if lowered {
+                fmt.print(lir.to_string(lm))
+                if err, valid := lir.verify(lm); !valid {
+                    fmt.eprint(err)
+                    return 1
+                }
+            }
         }
     case "check":
         path, show_timings, ok := parse_path_args(command, args[2:])
