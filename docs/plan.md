@@ -400,19 +400,6 @@ Release packages
 - [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
 
-### Standard modules (zlib, after phase 3)
-
-Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
-
-- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct (maybe move to after metaprogramming)
-- [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
-- [ ] `print` built-in and the IR `Print` instruction are removed
-- [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
-
-Open issues:
-
-- [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
-
 ### Phase 4: Metaprogramming
 
 - [ ] `#insert "string"` (parsed in place) and `#insert code`
@@ -428,6 +415,19 @@ Open issues:
 - [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
 - [ ] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
 - [ ] give errors at expaned location and at original in the program (see compile time tooling)
+
+### Standard modules (zlib, after phase 4)
+
+Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
+
+- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct (maybe move to after metaprogramming)
+- [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
+- [ ] `print` built-in and the IR `Print` instruction are removed
+- [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
+
+Open issues:
+
+- [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
 
 ### Compile-time tooling
 
