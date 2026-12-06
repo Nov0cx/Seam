@@ -40,13 +40,13 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and Seam backend (x86-64 SSE/AVX, later ARM64 NEON) |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
 | Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
-| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
+| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `#creates` leak checks |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
-| Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
+| Generation handles | None built in; `#creates` / `#destroys` object counts handle lifecycle checks |
 | Partial types | None. Interfaces have shared and opaque types; create procs return `*T` and take `allocator := context.Allocator` |
 | IR layers | Seam IR holds language semantics; the Lowered IR holds the code generation decisions and is what both backends read, in both compilers |
 | Targets and platforms | One `Target` value; one folder per platform; LLVM knows nothing of the SDK |
@@ -398,7 +398,7 @@ Release packages
 - [x] Type identity: shared types one per interface; opaque types one per instance; no implicit conversion between instances
 - [x] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [x] Polymorphic members (static binding)
-- [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
+- [x] `#creates` / `#destroys` / `#borrows` directives: syntax and compiler checks (review B)
 - [ ] `typeInfo(#interface "X")` and `typeInfo(instance)`
 - [ ] `.InterfaceInstance` build message; `checkAllImplementations(w)`
 - [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
@@ -531,7 +531,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Select rules: crash with a message for calls before `select()`, double `select()`, leaks at `unselect()` (crash paths marked cold automatically)
 - [ ] Impl constants as runtime values; `#if` on them is an error
 - [ ] `#compile_time` procs once per listed impl
-- [ ] Live-object counts from `@creates` / `@destroys`; `#probe`, `#on_unselect`
+- [ ] Live-object counts from `#creates` / `#destroys`; `#probe`, `#on_unselect`
 - [ ] Optional procs under `#dynamic` (review C): require `if Gfx.has(.proc)` or linked `#required_if` guard at compile time; runtime crash as safety net
 - [ ] Disallow `#add_context` in `#dynamic` interface impls
 
@@ -541,7 +541,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`; disallow `#add_context` in `#plugin` impls
-- [ ] Hot reload for `#dynamic` plugin impls: `reload(.Entry, "path.dll")` between `unselect()` (with `@creates` leak check) and `select()`, preserving host-owned state
+- [ ] Hot reload for `#dynamic` plugin impls: `reload(.Entry, "path.dll")` between `unselect()` (with `#creates` leak check) and `select()`, preserving host-owned state
 
 ### SIMD
 

@@ -24,6 +24,7 @@ Interface_Schema :: struct {
     params:         []Module_Param,
     independent:    Shared_Independent, // shared declarations that are one per interface
     shared_types:   map[string]^Entity, // their entities in the first instance that declares them
+    first_instance: ^Module,
 }
 
 // The entry file of an impl: the name and the parameters of #implements.
@@ -126,6 +127,9 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
 
     inst := new_module(c, mod_name, smi_canon, is_root = false)
     inst.iface = schema
+    if schema.first_instance == nil {
+        schema.first_instance = inst
+    }
     impl := new_module(c, fmt.tprintf("%s.%s", mod_name, impl_name), impl_canon, is_root = false)
     impl.instance = inst
     impl.impl_schema = impl_schema
@@ -1171,7 +1175,7 @@ signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_
     dirs := make([dynamic]^ast.Directive, c.parse_allocator)
     for d in sig.directives {
         switch d.name {
-        case "default", "optional", "required_if", "modify":
+        case "default", "optional", "required_if", "modify", "creates", "borrows", "destroys":
         case:
             append(&dirs, d)
         }

@@ -264,7 +264,7 @@ new_directive :: proc(p: ^Parser, name: string, lo: u32) -> ^ast.Directive {
 @(private)
 is_proc_directive :: proc(name: string) -> bool {
     switch name {
-    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "compiler", "intrinsic", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "cold", "symmetric":
+    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "compiler", "intrinsic", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "cold", "symmetric", "creates", "borrows", "destroys":
         return true
     }
     return false
@@ -292,6 +292,11 @@ parse_proc_directive :: proc(p: ^Parser) -> ^ast.Directive {
         }
     case "modify":
         d.block = parse_block(p)
+    case "creates", "borrows", "destroys":
+        // #creates(when = ok), #destroys(buffer)
+        if at(p, .Open_Paren) {
+            d.args = parse_args(p, .Open_Paren, .Close_Paren)
+        }
     }
     d.span = {lo, p.prev.hi}
     return d

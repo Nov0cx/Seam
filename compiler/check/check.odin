@@ -647,6 +647,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
 finish :: proc(s: ^Session) -> ^Checked_File {
     c := s.checker
     context.allocator = c.allocator
+    check_lifecycle_directives(c)
     for e in c.all_top_decls {
         if e.kind == .Var {
             append(&c.out.globals, e)
@@ -1440,7 +1441,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
         if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
             continue
         }
-        if d.name == "default" || d.name == "optional" || d.name == "required_if" {
+        if d.name == "default" || d.name == "optional" || d.name == "required_if" || is_lifecycle_directive(d.name) {
             if c.module == nil || c.module.iface == nil {
                 error(c, d.span, "'#%s' is only allowed on a procedure of an interface file (.smi)", d.name)
             }

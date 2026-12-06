@@ -744,7 +744,7 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
                 error(c, d.span, "a procedure can have only one '#modify'")
             }
             modify_dir = d
-        case "default", "optional", "required_if":
+        case "default", "optional", "required_if", "creates", "borrows", "destroys":
             if c.module == nil || c.module.iface == nil {
                 not_supported(c, d, "this procedure directive")
             }
