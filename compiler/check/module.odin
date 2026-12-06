@@ -31,8 +31,9 @@ Module :: struct {
     impl_schema:    ^Impl_Schema,
     import_dir:     ^ast.Directive, // the import that bound the impl
     import_file:    ^source.Source_File,
-    type_info:      ^Instance_Info, // typeInfo of an interface instance, made at its first use
-    check_only:     ^Check_Only,    // an instance and impl of checkAllImplementations: checked, not lowered
+    type_info:       ^Instance_Info, // typeInfo of an interface instance, made at its first use
+    check_only:      ^Check_Only,    // an instance and impl of checkAllImplementations: checked, not lowered
+    has_add_context: bool,           // module adds fields to Context via #add_context
 }
 
 @(private)
@@ -59,6 +60,7 @@ Pending_Import :: struct {
     scope:           ^Scope,
     module:          ^Module,
     is_file_private: bool,
+    suppressed:      Warning_Set,
 }
 
 @(private)
@@ -75,6 +77,7 @@ Pending_If :: struct {
     scope:           ^Scope,
     module:          ^Module,
     is_file_private: bool,
+    suppressed:      Warning_Set,
 }
 
 // The absolute path of a file with '/' separators.
@@ -348,13 +351,17 @@ drain_loaded_files :: proc(c: ^Checker, mod: ^Module, queue: ^[dynamic]Pending_F
         c.defer_depth = 0
 
         in_file_scope := false
-        process_file_stmts(c, root.stmts, mod, fscope, item.is_entry, false, &in_file_scope, queue)
+        file_suppressed: Warning_Set
+        process_file_stmts(c, root.stmts, mod, fscope, item.is_entry, false, &in_file_scope, &file_suppressed, queue)
     }
 }
 
 @(private)
-process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope: ^Scope, is_entry: bool, in_static_if: bool, in_file_scope: ^bool, queue: ^[dynamic]Pending_File) {
+process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope: ^Scope, is_entry: bool, in_static_if: bool, in_file_scope: ^bool, file_suppressed: ^Warning_Set, queue: ^[dynamic]Pending_File) {
+    saved_suppressed := c.suppressed_warnings
+    defer c.suppressed_warnings = saved_suppressed
     for stmt in stmts {
+        c.suppressed_warnings = file_suppressed^
         #partial switch s in stmt.derived {
         case ^ast.Decl:
             declare_top_level(c, s, mod, fscope, in_file_scope^)
@@ -369,6 +376,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                         scope           = fscope,
                         module          = mod,
                         is_file_private = in_file_scope^,
+                        suppressed      = file_suppressed^,
                     })
                 }
             } else {
@@ -380,6 +388,16 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 in_file_scope^ = true
             case "scope_export":
                 in_file_scope^ = false
+            case "no_warnings":
+                extra := parse_no_warnings(c, s)
+                if s.operand == nil {
+                    file_suppressed^ += extra
+                } else {
+                    prev := file_suppressed^
+                    file_suppressed^ += extra
+                    process_file_stmts(c, {s.operand}, mod, fscope, is_entry, in_static_if, in_file_scope, file_suppressed, queue)
+                    file_suppressed^ = prev
+                }
             case "module_parameters":
                 if in_static_if {
                     error(c, s.span, "#module_parameters cannot be inside '#if'")
@@ -391,7 +409,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
             case "add_context":
                 collect_add_context(c, s, mod, fscope)
             case "assert":
-                enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod})
+                enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
             case "interface":
                 if mod.is_root {
                     error(c, s.span, "an interface file is checked through an import that binds an impl: '#import \"Name\"(impl = \"Impl\")'")
@@ -406,7 +424,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 if !is_entry || in_static_if || mod.instance == nil {
                     error(c, s.span, "'#where' is only allowed at file scope of the entry file of an impl")
                 } else {
-                    enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod})
+                    enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
                 }
             case:
                 not_supported_at_file_scope(c, stmt)
@@ -419,9 +437,10 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                     scope           = fscope,
                     module          = mod,
                     is_file_private = in_file_scope^,
+                    suppressed      = file_suppressed^,
                 })
             } else if is_dir && d.name == "run" {
-                enqueue_run_stmt(c, Pending_Run{directive = d, file = c.file, scope = fscope, module = mod})
+                enqueue_run_stmt(c, Pending_Run{directive = d, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
             } else {
                 error(c, stmt.span, "only declarations can be at file scope")
             }
@@ -975,5 +994,6 @@ collect_add_context :: proc(c: ^Checker, d: ^ast.Directive, mod: ^Module, fscope
         error(c, d.span, "#add_context comes after the Context type is complete")
         return
     }
+    mod.has_add_context = true
     append(&c.add_contexts, Pending_Add_Context{directive = d, decl = decl, file = c.file, scope = fscope, module = mod})
 }

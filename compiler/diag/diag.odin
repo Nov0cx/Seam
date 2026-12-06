@@ -19,12 +19,14 @@ Diagnostic :: struct {
     file:     ^source.Source_File,
     span:     source.Span,
     message:  string,
+    tag:      string, // optional warning name printed as "[tag]"
 }
 
 Diagnostics :: struct {
-    list:        [dynamic]Diagnostic,
-    error_count: int,
-    allocator:   mem.Allocator,
+    list:          [dynamic]Diagnostic,
+    error_count:   int,
+    warning_count: int,
+    allocator:     mem.Allocator,
 }
 
 init :: proc(d: ^Diagnostics, allocator := context.allocator) {
@@ -43,6 +45,9 @@ destroy :: proc(d: ^Diagnostics) {
 // Removes diagnostics appended after count, used when a paused checker task rolls back.
 truncate :: proc(d: ^Diagnostics, count: int, error_count: int) {
     for i in count ..< len(d.list) {
+        if d.list[i].severity == .Warning {
+            d.warning_count -= 1
+        }
         delete(d.list[i].message, d.allocator)
     }
     resize(&d.list, count)
@@ -50,10 +55,16 @@ truncate :: proc(d: ^Diagnostics, count: int, error_count: int) {
 }
 
 add :: proc(d: ^Diagnostics, severity: Severity, file: ^source.Source_File, span: source.Span, format: string, args: ..any) {
+    add_tagged(d, severity, file, span, "", format, ..args)
+}
+
+add_tagged :: proc(d: ^Diagnostics, severity: Severity, file: ^source.Source_File, span: source.Span, tag: string, format: string, args: ..any) {
     message := fmt.aprintf(format, ..args, allocator = d.allocator)
-    append(&d.list, Diagnostic{severity, file, span, message})
+    append(&d.list, Diagnostic{severity, file, span, message, tag})
     if severity == .Error {
         d.error_count += 1
+    } else if severity == .Warning {
+        d.warning_count += 1
     }
 }
 
@@ -74,11 +85,19 @@ write :: proc(w: io.Writer, diag: Diagnostic) {
         label = "note"
     }
     if diag.file == nil {
-        fmt.wprintf(w, "%s: %s\n", label, diag.message)
+        if diag.tag != "" {
+            fmt.wprintf(w, "%s: %s [%s]\n", label, diag.message, diag.tag)
+        } else {
+            fmt.wprintf(w, "%s: %s\n", label, diag.message)
+        }
         return
     }
     lc := source.line_col(diag.file, diag.span.lo)
-    fmt.wprintf(w, "%s:%d:%d: %s: %s\n", diag.file.path, lc.line, lc.col, label, diag.message)
+    if diag.tag != "" {
+        fmt.wprintf(w, "%s:%d:%d: %s: %s [%s]\n", diag.file.path, lc.line, lc.col, label, diag.message, diag.tag)
+    } else {
+        fmt.wprintf(w, "%s:%d:%d: %s: %s\n", diag.file.path, lc.line, lc.col, label, diag.message)
+    }
 
     line := source.line_text(diag.file, diag.span.lo)
     fmt.wprintf(w, "    %s\n    ", line)

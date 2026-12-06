@@ -8,11 +8,20 @@ import "seam:compiler/types"
 
 @(private)
 check_stmt_list :: proc(c: ^Checker, stmts: []^ast.Node) {
+    dead := false
+    warned_dead := false
     for s in stmts {
         if c.yielded {
             return
         }
+        if dead && !warned_dead {
+            emit_warning(c, .Unreachable, s.span, "unreachable statement")
+            warned_dead = true
+        }
         check_stmt(c, s)
+        if !c.yielded && !dead && stmt_terminates_flow(c, s) {
+            dead = true
+        }
     }
 }
 
@@ -29,14 +38,22 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
     case ^ast.Expr_Stmt:
         if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "import" {
             if mod := resolve_import(c, d); mod != nil {
+                tr := new(Tracked_Import)
+                tr^ = {
+                    file       = c.file,
+                    span       = d.span,
+                    module     = c.module,
+                    target     = mod,
+                    suppressed = c.suppressed_warnings,
+                }
+                append(&c.tracked_imports, tr)
                 append(&c.scope.imports, mod)
+                c.scope.import_trackers[mod] = tr
             }
             return
         }
         x := check_expr(c, v.expr, nil)
-        if x.mode != .Invalid && x.mode != .No_Value && !is_call(v.expr) {
-            error(c, v.expr.span, "the value of the expression is not used")
-        }
+        check_unused_expr_stmt(c, v.expr, &x)
     case ^ast.Decl:
         check_local_decl(c, v)
     case ^ast.Assign:
@@ -72,6 +89,16 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
                 check_stmt(c, v.operand)
                 return
             }
+        case "no_warnings":
+            if v.operand == nil {
+                error(c, n.span, "'#no_warnings;' without a statement is only allowed at file scope")
+                return
+            }
+            saved := c.suppressed_warnings
+            c.suppressed_warnings += parse_no_warnings(c, v)
+            check_stmt(c, v.operand)
+            c.suppressed_warnings = saved
+            return
         case "scope_file", "scope_export", "load", "module_parameters", "add_context":
             error(c, n.span, "#%s is only allowed at file scope", v.name)
             return
@@ -115,18 +142,19 @@ is_call :: proc(n: ^ast.Node) -> bool {
 }
 
 @(private)
-check_cond :: proc(c: ^Checker, n: ^ast.Node) {
+check_cond :: proc(c: ^Checker, n: ^ast.Node) -> Operand {
     x := check_expr(c, n, types.t_bool)
     if !use_as_value(c, &x, n) || is_bad(x) {
-        return
+        return invalid()
     }
     if !types.is_boolean(x.type) {
         error(c, n.span, "the condition must be a bool, found %s", type_name(x.type))
-        return
+        return invalid()
     }
     if types.is_untyped(x.type) {
         convert(c, &x, types.t_bool, n)
     }
+    return x
 }
 
 // A constant is in scope before its value is checked, so a local procedure can call itself.
@@ -139,6 +167,9 @@ check_local_decl :: proc(c: ^Checker, d: ^ast.Decl) {
                 resolve_local_entity(c, e)
                 if c.yielded {
                     return
+                }
+                if c.proc_info != nil && e.name != "_" {
+                    append(&c.proc_info.locals, e)
                 }
             }
         }
@@ -156,7 +187,12 @@ check_local_decl :: proc(c: ^Checker, d: ^ast.Decl) {
     }
     for e in list {
         if e != nil {
-            add_entity(c, e)
+            if add_entity(c, e) {
+                check_shadowing(c, e)
+                if c.proc_info != nil && e.name != "_" {
+                    append(&c.proc_info.locals, e)
+                }
+            }
         }
     }
 }
@@ -180,7 +216,12 @@ check_assign :: proc(c: ^Checker, a: ^ast.Assign) {
             if is_blank(l) {
                 continue
             }
+            saved_lhs := c.lhs_write_ident
+            if id, ok := unwrap_parens(l).derived.(^ast.Ident); ok {
+                c.lhs_write_ident = id
+            }
             x := check_expr(c, l, nil)
+            c.lhs_write_ident = saved_lhs
             if !check_assignable(c, x, l) || !ok {
                 continue
             }
@@ -226,13 +267,21 @@ check_assign :: proc(c: ^Checker, a: ^ast.Assign) {
             convert(c, &y, x.type, r)
             continue
         }
+        saved_lhs := c.lhs_write_ident
+        if id, ok := unwrap_parens(l).derived.(^ast.Ident); ok {
+            c.lhs_write_ident = id
+        }
         x := check_expr(c, l, nil)
+        c.lhs_write_ident = saved_lhs
         if !check_assignable(c, x, l) {
             check_expr(c, r, nil)
             continue
         }
         y := check_expr(c, r, x.type)
         convert(c, &y, x.type, r)
+    }
+    if !c.yielded {
+        check_assign_warnings(c, a)
     }
 }
 
@@ -392,7 +441,7 @@ check_static_branch :: proc(c: ^Checker, n: ^ast.Node) {
 }
 
 @(private)
-check_if :: proc(c: ^Checker, v: ^ast.If) {
+check_if :: proc(c: ^Checker, v: ^ast.If, in_else_if := false) {
     if v.is_static {
         if _, is_switch := v.cond.derived.(^ast.Switch); is_switch {
             not_supported(c, v, "a static switch")
@@ -414,13 +463,27 @@ check_if :: proc(c: ^Checker, v: ^ast.If) {
         check_switch_stmt(c, sw)
         return
     }
-    check_cond(c, v.cond)
+    cond_op := check_cond(c, v.cond)
+    if !c.yielded && cond_op.mode == .Const && !in_poly_instance(c) {
+        if bv, ok := cond_op.value.(bool); ok {
+            emit_warning(c, .Constant_Condition, v.cond.span, "condition is always %s; use '#if' for a compile-time branch", bv ? "true" : "false")
+        }
+    }
     check_body(c, v.body)
     if v.else_stmt != nil {
-        check_body(c, v.else_stmt)
+        if else_if, is_elif := v.else_stmt.derived.(^ast.If); is_elif && !else_if.is_static {
+            open_scope(c)
+            check_if(c, else_if, in_else_if = true)
+            close_scope(c)
+        } else {
+            check_body(c, v.else_stmt)
+        }
     }
     if c.yielded {
         return
+    }
+    if !in_else_if {
+        check_if_chain_warnings(c, v)
     }
     if v.hint != .None {
         c.out.branch_hints[v] = v.hint
@@ -578,6 +641,27 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
                 error(c, sw.span, "incomplete switch on %s: missing %s", type_name(subj.type), strings.to_string(b))
             }
         }
+    } else if !is_expr && !sw.is_complete && !has_default && subj_ok && subj_u.kind == .Enum && !subj_u.is_flags && all_const {
+        missing      := make([dynamic]string, context.temp_allocator)
+        missing_vals := make(map[i128]bool, context.temp_allocator)
+        for m in subj_u.members {
+            if !seen_int[m.value] && !missing_vals[m.value] {
+                missing_vals[m.value] = true
+                append(&missing, m.name)
+            }
+        }
+        if len(missing) > 0 {
+            b := strings.builder_make(context.temp_allocator)
+            for name, i in missing {
+                if i > 0 {
+                    strings.write_string(&b, ", ")
+                }
+                strings.write_string(&b, "'.")
+                strings.write_string(&b, name)
+                strings.write_byte(&b, '\'')
+            }
+            emit_warning(c, .Incomplete_Switch, sw.span, "switch on %s does not handle %s; add the missing cases or a default 'case;'", type_name(subj.type), strings.to_string(b))
+        }
     } else if is_expr && !has_default && subj_ok {
         if !(subj_u.kind == .Bool && seen_bool[0] && seen_bool[1]) {
             if len(sw.cases) == 0 {
@@ -678,13 +762,19 @@ loop_var :: proc(c: ^Checker, f: ^ast.For, index: int, implicit: string, t: ^typ
         e.kind = .Var
         e.name = implicit
         e.span = f.span
+        e.implicit = true
         if c.proc_info != nil {
             e.owner = c.proc_info.lit
         }
     }
     e.type = t
     e.state = .Resolved
-    add_entity(c, e)
+    if add_entity(c, e) && !e.implicit {
+        check_shadowing(c, e)
+        if c.proc_info != nil && e.name != "_" {
+            append(&c.proc_info.locals, e)
+        }
+    }
     return e
 }
 
@@ -792,7 +882,7 @@ terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         }
         return v.body != nil && v.else_stmt != nil && terminates(c, v.body) && terminates(c, v.else_stmt)
     case ^ast.Directive:
-        return v.name == "no_bounds_check" && v.operand != nil && terminates(c, v.operand)
+        return (v.name == "no_bounds_check" || v.name == "no_warnings") && v.operand != nil && terminates(c, v.operand)
     case ^ast.Push_Context:
         return terminates(c, v.body)
     }
@@ -973,7 +1063,7 @@ stmt_always_calls_cold :: proc(c: ^Checker, n: ^ast.Node) -> bool {
     case ^ast.Push_Context:
         return expr_always_calls_cold(c, v.expr) || stmt_always_calls_cold(c, v.body)
     case ^ast.Directive:
-        return v.name == "no_bounds_check" && stmt_always_calls_cold(c, v.operand)
+        return (v.name == "no_bounds_check" || v.name == "no_warnings") && stmt_always_calls_cold(c, v.operand)
     case ^ast.If:
         if v.is_static {
             if taken, ok := c.out.static_ifs[v]; ok {
@@ -1045,7 +1135,7 @@ stmt_may_exit_early :: proc(c: ^Checker, n: ^ast.Node) -> bool {
         }
         return false
     case ^ast.Directive:
-        return v.name == "no_bounds_check" && stmt_may_exit_early(c, v.operand)
+        return (v.name == "no_bounds_check" || v.name == "no_warnings") && stmt_may_exit_early(c, v.operand)
     case ^ast.Push_Context:
         return expr_may_exit_early(v.expr) || stmt_may_exit_early(c, v.body)
     case ^ast.If:

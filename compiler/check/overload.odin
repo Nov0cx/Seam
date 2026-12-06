@@ -166,6 +166,7 @@ resolve_overloads :: proc(c: ^Checker, members: []^Entity) -> ([]^Entity, bool) 
 // Records the selected member for the callee expression: the name use, the module selector and the type.
 @(private)
 record_overload_choice :: proc(c: ^Checker, n: ^ast.Node, m: ^Entity) {
+    m.used = true
     cur := n
     for {
         if m.kind == .Proc {
@@ -199,6 +200,9 @@ select_overload :: proc(c: ^Checker, op: Operand, target: ^types.Type, n: ^ast.N
     for m in op.overloads {
         if m.kind == .Proc && (m.type == target || m.type == tu) {
             record_overload_choice(c, n, m)
+            if info := c.out.lits[m.proc_lit]; info != nil {
+                info.used_as_value = true
+            }
             return {mode = .Value, type = m.type}
         }
     }
@@ -541,6 +545,7 @@ check_procedure_of_call :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
     if !ok {
         return invalid()
     }
+    info.used_as_value = true
     c.out.proc_of_call[d] = lit
     return {mode = .Value, type = info.type}
 }

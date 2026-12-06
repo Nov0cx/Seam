@@ -282,6 +282,8 @@ flush_check_all :: proc(c: ^Checker) {
                 seen[key] = true
                 if keep && d.severity == .Error {
                     c.out_diags.error_count += 1
+                } else if keep && d.severity == .Warning {
+                    c.out_diags.warning_count += 1
                 }
             }
             if keep {

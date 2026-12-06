@@ -1082,6 +1082,12 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
             l.no_bounds_check = saved_nbc
             return
         }
+        if v.name == "no_warnings" {
+            if v.operand != nil {
+                lower_stmt(l, v.operand)
+            }
+            return
+        }
         if v.name == "assert" {
             // The checker evaluated it.
             return

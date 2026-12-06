@@ -27,8 +27,10 @@ Options :: struct {
     module_paths:     []string,      // extra -module-path directories
     library_paths:    []string,      // directories for '#library' after the directory of the declaring file
     std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
-    no_memory_module: bool,          // tests: do not load the Memory module
-    source_allocator: mem.Allocator, // where loaded Source_Files live (defaults to allocator)
+    no_memory_module:   bool,          // tests: do not load the Memory module
+    no_warnings:        bool,          // suppress all compiler warnings
+    warnings_as_errors: bool,          // treat warnings as errors (-Werror)
+    source_allocator:   mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
     timings:          ^Timings,      // optional per-phase timing collector
     // Runs the code of a #run and sets run.value or run.data. The driver sets it (package comptime).
@@ -193,9 +195,13 @@ Entity :: struct {
     run:              ^Run_Info,         // Const, Var: a #run whose result is global data
     aggregate:        bool,              // Const: a compound literal of constants, without a Value
     const_impl:       ^Entity,           // Const: a required aggregate constant of an interface; the impl constant gives the value
-    notes:            []types.Note,
-    changed:          bool, // Var: the procedure assigns to it or takes its address
-    missing_optional: bool, // Proc: an #optional interface procedure that the bound impl does not declare
+    notes:               []types.Note,
+    changed:             bool, // Var: the procedure assigns to it or takes its address
+    missing_optional:    bool, // Proc: an #optional interface procedure that the bound impl does not declare
+    used:                bool, // read or referenced
+    written:             bool, // Var: assigned to
+    implicit:            bool, // implicit loop variable (it, itIndex)
+    suppressed_warnings: Warning_Set,
 }
 
 // The entity whose declaration gives the value of the aggregate constant e.
@@ -210,11 +216,12 @@ Library :: struct {
 }
 
 Scope :: struct {
-    parent:   ^Scope,
-    entities: map[string]^Entity,
-    imports:  [dynamic]^Module,
-    module:   ^Module, // non-nil on a file scope: looks up module exports before imports
-    defers:   int,     // the defer statements checked in this scope so far
+    parent:          ^Scope,
+    entities:        map[string]^Entity,
+    imports:         [dynamic]^Module,
+    import_trackers: map[^Module]^Tracked_Import,
+    module:          ^Module, // non-nil on a file scope: looks up module exports before imports
+    defers:          int,     // the defer statements checked in this scope so far
 }
 
 Mode :: enum u8 {
@@ -270,8 +277,11 @@ Proc_Info :: struct {
     is_run:          bool,                // the frame of #run code
     compile_time:    bool,                // #compile_time: only #run code and other #compile_time procedures use it
     is_modify:       bool,                // the frame of a #modify block: 'return b;' gives an empty message
-    tail_params:     [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
-    using_aliases:   [dynamic]^Entity,    // members brought into scope by 'using' parameters
+    tail_params:         [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
+    using_aliases:       [dynamic]^Entity,    // members brought into scope by 'using' parameters
+    suppressed_warnings: Warning_Set,
+    used_as_value:       bool,             // referenced as a procedure value (e.g. callback)
+    locals:              [dynamic]^Entity, // local variables and constants declared in this procedure
 }
 
 // A by-reference parameter of a procedure that a #tail call passes as a by-reference argument.
@@ -444,9 +454,11 @@ Check_Context :: struct {
     loop_depth:       int,
     defer_depth:      int,
     push_depth:       int,  // push_context blocks around the current statement
-    has_context:      bool, // false at file scope and in #c_call procedures outside of push_context
-    c_call_sig:       bool, // checking the parameters of a #c_call procedure
-    compile_time_sig: bool, // checking the parameters of a #compile_time procedure
+    has_context:         bool, // false at file scope and in #c_call procedures outside of push_context
+    c_call_sig:          bool, // checking the parameters of a #c_call procedure
+    compile_time_sig:    bool, // checking the parameters of a #compile_time procedure
+    suppressed_warnings: Warning_Set,
+    lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
 }
 
 @(private)
@@ -469,6 +481,7 @@ Checker :: struct {
     open_schemas:        map[string]bool,              // the .smi files whose schema is being extracted
     distinct_imports:    map[^ast.Directive]^Module,
     all_top_decls:       [dynamic]^Entity,
+    tracked_imports:     [dynamic]^Tracked_Import,
     import_depth:        int,
     root_mod:            ^Module,
     memory_mod:          ^Module, // the implicit Memory module
@@ -603,6 +616,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         impl_schemas        = make(map[string]^Impl_Schema),
         distinct_imports    = make(map[^ast.Directive]^Module),
         all_top_decls       = make([dynamic]^Entity),
+        tracked_imports     = make([dynamic]^Tracked_Import),
         tasks               = make([dynamic]^Task),
         ready_decls         = make([dynamic]^Task),
         ready_procs         = make([dynamic]^Task),
@@ -665,6 +679,7 @@ finish :: proc(s: ^Session) -> ^Checked_File {
     c := s.checker
     context.allocator = c.allocator
     check_lifecycle_directives(c)
+    check_post_warnings(c)
     for e in c.all_top_decls {
         if e.kind == .Var {
             append(&c.out.globals, e)
@@ -777,6 +792,7 @@ lookup :: proc(s: ^Scope, name: string) -> Lookup_Result {
             }
             level_add(&lv, e, own = true)
         }
+        used_trackers: [dynamic]^Tracked_Import
         if scope.module != nil {
             if e, ok := scope.module.export_scope.entities[name]; ok {
                 if lv.first == nil && !is_overloadable(e) {
@@ -796,27 +812,56 @@ lookup :: proc(s: ^Scope, name: string) -> Lookup_Result {
             for m in scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
                     level_add(&lv, e, own = false)
+                    if tr := scope.import_trackers[m]; tr != nil {
+                        if used_trackers == nil {
+                            used_trackers = make([dynamic]^Tracked_Import, 0, 2, context.temp_allocator)
+                        }
+                        append(&used_trackers, tr)
+                    }
                 }
             }
             for m in scope.module.export_scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
                     level_add(&lv, e, own = false)
+                    if tr := scope.module.export_scope.import_trackers[m]; tr != nil {
+                        if used_trackers == nil {
+                            used_trackers = make([dynamic]^Tracked_Import, 0, 2, context.temp_allocator)
+                        }
+                        append(&used_trackers, tr)
+                    }
                 }
             }
         } else {
             for m in scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
                     level_add(&lv, e, own = false)
+                    if tr := scope.import_trackers[m]; tr != nil {
+                        if used_trackers == nil {
+                            used_trackers = make([dynamic]^Tracked_Import, 0, 2, context.temp_allocator)
+                        }
+                        append(&used_trackers, tr)
+                    }
                 }
             }
         }
         if lv.ambiguous {
+            for tr in used_trackers {
+                tr.used = true
+            }
             return {ambiguous = true}
         }
         if lv.set != nil {
+            for tr in used_trackers {
+                tr.used = true
+            }
             return {entity = lv.set}
         }
         if lv.first != nil {
+            if !lv.first_own {
+                for tr in used_trackers {
+                    tr.used = true
+                }
+            }
             return {entity = lv.first}
         }
     }
@@ -844,6 +889,7 @@ new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity 
     e.span = name.span
     e.file = c.file
     e.module = c.module
+    e.suppressed_warnings = c.suppressed_warnings
     if c.proc_info != nil {
         e.owner = c.proc_info.lit
     }
@@ -914,6 +960,7 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
     c.loop_depth = 0
     c.defer_depth = 0
     c.push_depth = 0
+    c.suppressed_warnings = e.suppressed_warnings
     defer c.ctx = saved
 
     d := e.decl
@@ -1360,6 +1407,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
     info.scope = c.scope
     info.module = c.module
     info.type = ptype
+    info.suppressed_warnings = c.suppressed_warnings
     c.out.lits[lit] = info
 
     force_inline_dir: ^ast.Directive
@@ -1370,6 +1418,8 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
             check_export(c, info, d, name)
         case "no_bounds_check":
             info.no_bounds_check = true
+        case "no_warnings":
+            info.suppressed_warnings += parse_no_warnings(c, d)
         case "force_inline":
             info.force_inline = true
             force_inline_dir = d
@@ -1465,7 +1515,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
-        if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
+        if is_def && (d.name == "no_bounds_check" || d.name == "no_warnings" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
             continue
         }
         if d.name == "default" || d.name == "optional" || d.name == "required_if" || is_lifecycle_directive(d.name) {
@@ -1474,7 +1524,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
-        if !is_def && (d.name == "force_inline" || d.name == "cold" || d.name == "export") {
+        if !is_def && (d.name == "force_inline" || d.name == "cold" || d.name == "export" || d.name == "no_warnings") {
             error(c, d.span, "'#%s' is only allowed on a procedure definition", d.name)
             continue
         }
@@ -1860,10 +1910,14 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.defer_depth = 0
     c.push_depth = 0
     c.has_context = !info.type.c_call
+    c.suppressed_warnings = info.suppressed_warnings
     clear(&info.tail_params)
     clear(&info.using_aliases)
+    clear(&info.locals)
     for e in info.params {
         if e != nil {
+            e.used = false
+            e.written = false
             add_entity(c, e)
         }
     }

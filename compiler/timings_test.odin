@@ -98,11 +98,13 @@ timings_flag_parsing :: proc(t: ^testing.T) {
     testing.expect_value(t, p2, "seam-sketch")
     testing.expect(t, !tm2)
 
-    p3, paths3, tm3, ok3 := parse_program_args("ir", {"main.sm", "-module-path", "mods", "-library-path", "libs", "-timings"})
+    p3, paths3, warns3, tm3, ok3 := parse_program_args("ir", {"main.sm", "-module-path", "mods", "-library-path", "libs", "-timings", "-Werror"})
     testing.expect(t, ok3)
     testing.expect_value(t, p3, "main.sm")
     testing.expect_value(t, len(paths3.modules), 1)
     testing.expect_value(t, len(paths3.libraries), 1)
+    testing.expect(t, warns3.warnings_as_errors)
+    testing.expect(t, !warns3.no_warnings)
     testing.expect(t, tm3)
 
     b4, ok4 := parse_build_args("build", {"-timings", "main.sm", "-o", "app.exe", "-release", "-library-path", "l", "-module-path", "m"})

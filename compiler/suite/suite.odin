@@ -193,17 +193,27 @@ extract_expected_output :: proc(text: string, allocator := context.allocator) ->
 
 // Parses '// error: line N' and '// error: line N: substring' annotations from text.
 parse_expected_errors :: proc(text: string, allocator := context.allocator) -> (list: []Expected_Error, err_msg: string) {
+    return parse_expected_diags(text, "// error:", allocator)
+}
+
+// Parses '// warning: line N' and '// warning: line N: substring' annotations from text.
+parse_expected_warnings :: proc(text: string, allocator := context.allocator) -> (list: []Expected_Error, err_msg: string) {
+    return parse_expected_diags(text, "// warning:", allocator)
+}
+
+@(private = "file")
+parse_expected_diags :: proc(text, marker: string, allocator := context.allocator) -> (list: []Expected_Error, err_msg: string) {
     res   := make([dynamic]Expected_Error, allocator)
     lines := strings.split_lines(text, context.temp_allocator)
     for line, i in lines {
-        idx := strings.index(line, "// error:")
+        idx := strings.index(line, marker)
         if idx < 0 {
             continue
         }
-        rest := strings.trim_space(line[idx + len("// error:"):])
+        rest := strings.trim_space(line[idx + len(marker):])
         if !strings.has_prefix(rest, "line") {
             delete(res)
-            return nil, fmt.tprintf("line %d: expected '// error: line N'", i + 1)
+            return nil, fmt.tprintf("line %d: expected '%s line N'", i + 1, marker)
         }
         rest = strings.trim_space(rest[len("line"):])
         end := 0
@@ -212,12 +222,12 @@ parse_expected_errors :: proc(text: string, allocator := context.allocator) -> (
         }
         if end == 0 {
             delete(res)
-            return nil, fmt.tprintf("line %d: expected line number after '// error: line'", i + 1)
+            return nil, fmt.tprintf("line %d: expected line number after '%s line'", i + 1, marker)
         }
         line_num, ok := strconv.parse_int(rest[:end])
         if !ok || line_num <= 0 {
             delete(res)
-            return nil, fmt.tprintf("line %d: invalid line number in '// error: line'", i + 1)
+            return nil, fmt.tprintf("line %d: invalid line number in '%s line'", i + 1, marker)
         }
         substr := ""
         after  := strings.trim_space(rest[end:])
@@ -231,7 +241,7 @@ parse_expected_errors :: proc(text: string, allocator := context.allocator) -> (
     }
     if len(res) == 0 {
         delete(res)
-        return nil, "no '// error: line N' annotation found"
+        return nil, fmt.tprintf("no '%s line N' annotation found", marker)
     }
     return res[:], ""
 }
@@ -586,6 +596,7 @@ format_golden_diagnostics :: proc(diags: ^diag.Diagnostics, base_dir: string, al
             file     = &tmp_file,
             span     = d.span,
             message  = d.message,
+            tag      = d.tag,
         })
     }
     raw := strings.to_string(b)
@@ -641,9 +652,10 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
         return false
     }
 
-    gpath       := golden_path_for(path, alloc)
-    has_golden  := os.exists(gpath)
-    has_err_tag := strings.contains(file.text, "// error:")
+    gpath        := golden_path_for(path, alloc)
+    has_golden   := os.exists(gpath)
+    has_err_tag  := strings.contains(file.text, "// error:")
+    has_warn_tag := strings.contains(file.text, "// warning:")
 
     expected: []Expected_Error
     if has_err_tag {
@@ -653,8 +665,18 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
             add_failure(s, path, "format", parse_err, out_alloc)
             return false
         }
-    } else if !has_golden && !opts.update_golden {
-        add_failure(s, path, "format", "no '// error: line N' annotation or .golden file found", out_alloc)
+    }
+    expected_warns: []Expected_Error
+    if has_warn_tag {
+        parse_err: string
+        expected_warns, parse_err = parse_expected_warnings(file.text, alloc)
+        if parse_err != "" {
+            add_failure(s, path, "format", parse_err, out_alloc)
+            return false
+        }
+    }
+    if !has_err_tag && !has_warn_tag && !has_golden && !opts.update_golden {
+        add_failure(s, path, "format", "no '// error: line N', '// warning: line N' annotation or .golden file found", out_alloc)
         return false
     }
 
@@ -678,7 +700,7 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
     ok  := true
     msg := strings.builder_make(alloc)
 
-    if has_err_tag {
+    check_diags :: proc(diags: ^diag.Diagnostics, sev: diag.Severity, label: string, expected: []Expected_Error, ok: ^bool, msg: ^strings.Builder, alloc: runtime.Allocator) {
         Actual :: struct {
             line:    int,
             message: string,
@@ -686,13 +708,13 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
         }
         actuals := make([dynamic]Actual, alloc)
         for d in diags.list {
-            if d.severity != .Error {
+            if d.severity != sev {
                 continue
             }
             lc := source.line_col(d.file, d.span.lo)
-            append(&actuals, Actual{line = lc.line, message = d.message})
+            text := d.tag != "" ? fmt.tprintf("%s [%s]", d.message, d.tag) : d.message
+            append(&actuals, Actual{line = lc.line, message = text})
         }
-
         for exp in expected {
             found := false
             for &act in actuals {
@@ -707,20 +729,29 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
                 break
             }
             if !found {
-                ok = false
+                ok^ = false
                 if exp.substr != "" {
-                    fmt.sbprintf(&msg, "\n  missing expected error on line %d containing %q", exp.line, exp.substr)
+                    fmt.sbprintf(msg, "\n  missing expected %s on line %d containing %q", label, exp.line, exp.substr)
                 } else {
-                    fmt.sbprintf(&msg, "\n  missing expected error on line %d", exp.line)
+                    fmt.sbprintf(msg, "\n  missing expected %s on line %d", label, exp.line)
                 }
             }
         }
         for act in actuals {
             if !act.matched {
-                ok = false
-                fmt.sbprintf(&msg, "\n  unexpected error on line %d: %s", act.line, act.message)
+                ok^ = false
+                fmt.sbprintf(msg, "\n  unexpected %s on line %d: %s", label, act.line, act.message)
             }
         }
+    }
+
+    if has_err_tag {
+        check_diags(&diags, .Error, "error", expected, &ok, &msg, alloc)
+    } else if has_warn_tag && diags.error_count > 0 {
+        check_diags(&diags, .Error, "error", nil, &ok, &msg, alloc)
+    }
+    if has_warn_tag {
+        check_diags(&diags, .Warning, "warning", expected_warns, &ok, &msg, alloc)
     }
 
     actual_golden := format_golden_diagnostics(&diags, err_dir, alloc)

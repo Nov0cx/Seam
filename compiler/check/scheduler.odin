@@ -72,10 +72,11 @@ Task :: struct {
 // A #run statement at file scope.
 @(private)
 Pending_Run :: struct {
-    directive: ^ast.Directive,
-    file:      ^source.Source_File,
-    scope:     ^Scope,
-    module:    ^Module,
+    directive:  ^ast.Directive,
+    file:       ^source.Source_File,
+    scope:      ^Scope,
+    module:     ^Module,
+    suppressed: Warning_Set,
 }
 
 // The output of the checker so far, for Options.run_eval.
@@ -649,10 +650,40 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
         return
     }
 
+    // Deduplicate tagged diagnostics (warnings, or warnings promoted by -Werror) from multiple
+    // polymorphic instantiations of the same code.
+    skip_notes := false
     for d in task_diags.list {
+        if d.severity == .Note {
+            if skip_notes {
+                delete(d.message, out_diags.allocator)
+                continue
+            }
+            append(&out_diags.list, d)
+            continue
+        }
+        skip_notes = false
+        if d.tag != "" {
+            dup := false
+            for prev in out_diags.list {
+                if prev.tag == d.tag && prev.file == d.file && prev.span.lo == d.span.lo && prev.message == d.message {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                delete(d.message, out_diags.allocator)
+                skip_notes = true
+                continue
+            }
+        }
         append(&out_diags.list, d)
+        if d.severity == .Error {
+            out_diags.error_count += 1
+        } else if d.severity == .Warning {
+            out_diags.warning_count += 1
+        }
     }
-    out_diags.error_count += task_diags.error_count
     t.done = true
     t.waiting = {}
 }
@@ -669,6 +700,7 @@ run_static_if_task :: proc(c: ^Checker, pif: Pending_If) {
     c.proc_info = nil
     c.loop_depth = 0
     c.defer_depth = 0
+    c.suppressed_warnings = pif.suppressed
 
     taken, ok := check_static_cond(c, pif.node.cond)
     if c.yielded {
@@ -678,12 +710,13 @@ run_static_if_task :: proc(c: ^Checker, pif: Pending_If) {
         c.out.static_ifs[pif.node] = taken
         branch := taken ? pif.node.body : pif.node.else_stmt
         if branch != nil {
-            queue         := make([dynamic]Pending_File, context.temp_allocator)
-            in_file_scope := pif.is_file_private
+            queue           := make([dynamic]Pending_File, context.temp_allocator)
+            in_file_scope   := pif.is_file_private
+            file_suppressed := pif.suppressed
             if b, is_block := branch.derived.(^ast.Block); is_block {
-                process_file_stmts(c, b.stmts, pif.module, pif.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, queue = &queue)
+                process_file_stmts(c, b.stmts, pif.module, pif.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, file_suppressed = &file_suppressed, queue = &queue)
             } else {
-                process_file_stmts(c, {branch}, pif.module, pif.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, queue = &queue)
+                process_file_stmts(c, {branch}, pif.module, pif.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, file_suppressed = &file_suppressed, queue = &queue)
             }
             drain_loaded_files(c, pif.module, &queue)
         }
@@ -704,6 +737,7 @@ run_run_stmt_task :: proc(c: ^Checker, pr: Pending_Run) {
     c.loop_depth = 0
     c.defer_depth = 0
     c.has_context = false
+    c.suppressed_warnings = pr.suppressed
     if pr.directive.name == "assert" {
         check_static_assert(c, pr.directive)
         return
@@ -727,16 +761,28 @@ run_bare_import_task :: proc(c: ^Checker, imp: Pending_Import) {
     c.proc_info = nil
     c.loop_depth = 0
     c.defer_depth = 0
+    c.suppressed_warnings = imp.suppressed
 
     target := resolve_import(c, imp.directive)
     if c.yielded {
         return
     }
     if target != nil {
+        tr := new(Tracked_Import)
+        tr^ = {
+            file       = imp.file,
+            span       = imp.directive.span,
+            module     = imp.module,
+            target     = target,
+            suppressed = imp.suppressed,
+        }
+        append(&c.tracked_imports, tr)
         if imp.is_file_private {
             append(&imp.scope.imports, target)
+            imp.scope.import_trackers[target] = tr
         } else {
             append(&imp.module.export_scope.imports, target)
+            imp.module.export_scope.import_trackers[target] = tr
         }
     }
     finish_producer(c, imp.module)

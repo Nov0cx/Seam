@@ -331,6 +331,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Cast:
         t := check_type(c, v.type)
         x := check_expr(c, v.expr, t)
+        if !c.yielded {
+            check_cast_warnings(c, v, x, t)
+        }
         return explicit_convert(c, x, t, v.expr)
     case ^ast.Ifx:
         return check_ifx(c, v, expected)
@@ -346,6 +349,7 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if c.yielded || info == nil {
             return invalid()
         }
+        info.used_as_value = true
         return {mode = .Value, type = info.type}
     case ^ast.Proc_Type:
         return {mode = .Type, type = check_proc_type(c, v)}
@@ -497,6 +501,7 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     } else if e.state != .Resolved {
         // A top-level struct stub can be named before its fields complete (for pointers such as *Node).
         if e.kind == .Type && e.type != nil {
+            e.used = true
             return {mode = .Type, type = e.type}
         }
         if e == c.active_entity {
@@ -516,23 +521,38 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     }
     switch e.kind {
     case .Const:
+        e.used = true
         if e.run != nil || e.aggregate {
             return {mode = .Value, type = e.type}
         }
         return {mode = .Const, type = e.type, value = e.value}
     case .Var, .Field_Alias:
         if e.owner != nil && c.proc_info != nil && c.proc_info.is_run && e.owner != c.proc_info.lit {
+            e.used = true
             error(c, use_node.span, "'%s' is a local variable. #run code runs at compile time and cannot use the variables around it", use_node.name)
             return invalid()
         }
         if e.owner != nil && (c.proc_info == nil || e.owner != c.proc_info.lit) {
+            e.used = true
             error(c, use_node.span, "'%s' is a local variable of another procedure. A procedure cannot use the variables around it", use_node.name)
             return invalid()
         }
+        if e.kind == .Field_Alias {
+            e.used = true
+            if e.using_base != nil {
+                e.using_base.used = true
+            }
+        } else if use_node == c.lhs_write_ident {
+            e.written = true
+        } else {
+            e.used = true
+        }
         return {mode = .Var, type = e.type}
     case .Type:
+        e.used = true
         return {mode = .Type, type = e.type}
     case .Proc:
+        e.used = true
         if e.missing_optional {
             error(c, use_node.span, "the impl does not declare the optional procedure '%s'; guard its use with '#if #exists(...)'", use_node.name)
             return invalid()
@@ -544,18 +564,26 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
             }
             return invalid()
         }
-        if info := c.out.lits[e.proc_lit]; info != nil && info.compiler_proc != .None && !is_callee(c, use_node) {
-            error(c, use_node.span, "'%s' is a #compiler procedure. It can only be called, not used as a value", use_node.name)
-            return invalid()
+        if info := c.out.lits[e.proc_lit]; info != nil {
+            if !is_callee(c, use_node) {
+                if info.compiler_proc != .None {
+                    error(c, use_node.span, "'%s' is a #compiler procedure. It can only be called, not used as a value", use_node.name)
+                    return invalid()
+                }
+                info.used_as_value = true
+            }
         }
         return {mode = .Value, type = e.type}
     case .Poly_Struct:
+        e.used = true
         return {mode = .Poly_Struct, poly_struct = e.poly_struct}
     case .Poly_Proc:
+        e.used = true
         return {mode = .Poly_Proc, poly_proc = e.poly_proc}
     case .Builtin:
         return {mode = .Builtin, builtin = e.builtin}
     case .Module:
+        e.used = true
         return {mode = .Module, mod = e.mod}
     case .Library:
         return {mode = .Library, library = e.library}
@@ -1025,6 +1053,7 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     if !ok {
         return bad_operand(c, v, v.op, t)
     }
+    check_binary_warnings(c, v, x, y, t)
 
     result_type := t
     if is_compare {
@@ -2822,6 +2851,7 @@ check_ifx :: proc(c: ^Checker, v: ^ast.Ifx, expected: ^types.Type) -> Operand {
         }
     }
     if !c.yielded {
+        check_ifx_warnings(c, v)
         if v.hint != .None {
             c.out.branch_hints[v] = v.hint
         } else {
@@ -3124,7 +3154,7 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         case d.name == "no_copy":
             no_copy = true
         case d.name == "c_layout" && v.is_union:
-            warning(c, d.span, "'#c_layout' has no effect on a union: a union already has the C layout")
+            emit_warning(c, .C_Layout_Union, d.span, "'#c_layout' has no effect on a union: a union already has the C layout")
         case d.name == "c_layout":
             c_layout = true
         case d.name == "opaque":

@@ -27,16 +27,16 @@ commands:
     parse <file>        print the syntax tree of a file
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
     typecheck <file>    parse and type check a program
-                        flags: -module-path <dir>, -library-path <dir>
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     ir <file>           print the Seam IR of a program
-                        flags: -module-path <dir>, -library-path <dir>
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     lir <file>          print the Lowered IR of a program for the host (debug build)
-                        flags: -module-path <dir>, -library-path <dir>
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     run <file> [-- args]  build a program through LLVM, run it with args and return its exit code
                         flags: as build
     build <file>        compile a program through LLVM to an executable or a library
                         flags: -o <path>, -build-mode exe|dll|lib, -release (-O2), -clang <path>, -keep-ll,
-                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux)
+                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux), -Werror, -no-warnings
                         dll: shared library (.dll, .so, .dylib); lib: static library (.lib, .a)
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
                         flags: -clang <path>, -module-path <dir>, -update-golden
@@ -130,13 +130,15 @@ run :: proc(args: []string) -> int {
         }
         h: workspace.Host
         workspace.init(&h, {
-            build         = b.opts,
-            module_paths  = b.paths.modules,
-            library_paths = b.paths.libraries,
-            cli_args      = b.compile_time_args,
-            out_dir       = b.temp_dir == "" ? os.dir(b.opts.output_path) : "",
-            write         = true,
-            timed         = timings.enabled,
+            build              = b.opts,
+            module_paths       = b.paths.modules,
+            library_paths      = b.paths.libraries,
+            cli_args           = b.compile_time_args,
+            out_dir            = b.temp_dir == "" ? os.dir(b.opts.output_path) : "",
+            write              = true,
+            timed              = timings.enabled,
+            no_warnings        = b.warnings.no_warnings,
+            warnings_as_errors = b.warnings.warnings_as_errors,
         })
         defer workspace.destroy(&h)
         def := workspace.add_default(&h, file)
@@ -202,7 +204,7 @@ run :: proc(args: []string) -> int {
         }
         fmt.print(ast.to_string(root))
     case "typecheck":
-        path, paths, show_timings, ok := parse_program_args(command, args[2:])
+        path, paths, warns, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
             return 2
         }
@@ -215,7 +217,7 @@ run :: proc(args: []string) -> int {
             return 1
         }
         h: workspace.Host
-        check_program(&h, file, paths, &timings)
+        check_program(&h, file, paths, warns, &timings)
         defer workspace.destroy(&h)
         workspace.complete_all(&h)
         workspace.write_diagnostics(&h, &diags)
@@ -224,7 +226,7 @@ run :: proc(args: []string) -> int {
             timings.total = time.tick_since(total_start)
         }
     case "ir", "lir":
-        path, paths, show_timings, ok := parse_program_args(command, args[2:])
+        path, paths, warns, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
             return 2
         }
@@ -237,7 +239,7 @@ run :: proc(args: []string) -> int {
             return 1
         }
         h: workspace.Host
-        def := check_program(&h, file, paths, &timings)
+        def := check_program(&h, file, paths, warns, &timings)
         defer workspace.destroy(&h)
         m: ^ir.Module
         if workspace.error_count(&h) == 0 {
@@ -292,8 +294,14 @@ run :: proc(args: []string) -> int {
 
 // Checks the program in file and completes the workspaces that its #run code makes, without output.
 // The default workspace stays checked, with its syntax tree.
-check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, timings: ^Timings) -> ^workspace.Workspace {
-    workspace.init(h, {module_paths = paths.modules, library_paths = paths.libraries, timed = timings.enabled})
+check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, warns: Warning_Flags, timings: ^Timings) -> ^workspace.Workspace {
+    workspace.init(h, {
+        module_paths       = paths.modules,
+        library_paths      = paths.libraries,
+        no_warnings        = warns.no_warnings,
+        warnings_as_errors = warns.warnings_as_errors,
+        timed              = timings.enabled,
+    })
     def := workspace.add_default(h, file)
     workspace.run_until(h, def, .Checked)
     workspace.complete_created(h)
@@ -378,6 +386,11 @@ Search_Paths :: struct {
     libraries: []string,
 }
 
+Warning_Flags :: struct {
+    no_warnings:        bool,
+    warnings_as_errors: bool,
+}
+
 // Takes the value of -module-path or -library-path at args[i^] and moves i past it.
 parse_search_path :: proc(args: []string, i: ^int, out: ^[dynamic]string) -> bool {
     if i^ + 1 >= len(args) {
@@ -389,7 +402,7 @@ parse_search_path :: proc(args: []string, i: ^int, out: ^[dynamic]string) -> boo
     return true
 }
 
-parse_program_args :: proc(command: string, args: []string) -> (path: string, paths: Search_Paths, show_timings: bool, ok: bool) {
+parse_program_args :: proc(command: string, args: []string) -> (path: string, paths: Search_Paths, warns: Warning_Flags, show_timings: bool, ok: bool) {
     mod_paths := make([dynamic]string)
     lib_paths := make([dynamic]string)
     for i := 0; i < len(args); i += 1 {
@@ -397,31 +410,35 @@ parse_program_args :: proc(command: string, args: []string) -> (path: string, pa
         switch a {
         case "-module-path":
             if !parse_search_path(args, &i, &mod_paths) {
-                return "", {}, false, false
+                return "", {}, {}, false, false
             }
         case "-library-path":
             if !parse_search_path(args, &i, &lib_paths) {
-                return "", {}, false, false
+                return "", {}, {}, false, false
             }
+        case "-Werror":
+            warns.warnings_as_errors = true
+        case "-no-warnings":
+            warns.no_warnings = true
         case "-timings":
             show_timings = true
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown %s flag '%s'", command, a)
-                return "", {}, false, false
+                return "", {}, {}, false, false
             }
             if path != "" {
                 fmt.eprintln("error: expected only one input file")
-                return "", {}, false, false
+                return "", {}, {}, false, false
             }
             path = a
         }
     }
     if path == "" {
         fmt.eprintfln("error: %s requires an input file", command)
-        return "", {}, false, false
+        return "", {}, {}, false, false
     }
-    return path, {mod_paths[:], lib_paths[:]}, show_timings, true
+    return path, {mod_paths[:], lib_paths[:]}, warns, show_timings, true
 }
 
 parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
@@ -470,6 +487,7 @@ Build_Args :: struct {
     path:              string,
     opts:              llvm.Build_Options,
     paths:             Search_Paths,
+    warnings:          Warning_Flags,
     show_timings:      bool,
     program_args:      []string, // run: the arguments after '--'
     temp_dir:          string,   // run without -o: the directory of the executable, deleted after the run
@@ -552,6 +570,10 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
                 return {}, false
             }
             b.opts.sanitize = .Thread
+        case "-Werror":
+            b.warnings.warnings_as_errors = true
+        case "-no-warnings":
+            b.warnings.no_warnings = true
         case "-timings":
             b.show_timings = true
         case:

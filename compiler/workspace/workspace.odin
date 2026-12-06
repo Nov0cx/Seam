@@ -28,8 +28,10 @@ Host_Options :: struct {
     cli_args:      []string,         // CompileTimeCommandLine
     out_dir:       string,           // OutputPath of the workspaces that #run code makes
     write:         bool,             // false: workspaces are only checked
-    out:           ^strings.Builder, // print in #run code; nil writes to the standard output
-    timed:         bool,             // collect Host.timings
+    out:                ^strings.Builder, // print in #run code; nil writes to the standard output
+    timed:              bool,             // collect Host.timings
+    no_warnings:        bool,             // -no-warnings
+    warnings_as_errors: bool,             // -Werror
 }
 
 Host_Timings :: struct {
@@ -222,6 +224,7 @@ write_diagnostics :: proc(h: ^Host, out: ^diag.Diagnostics) {
             append(&out.list, d)
         }
         out.error_count += ws.diags.error_count
+        out.warning_count += ws.diags.warning_count
     }
 }
 
@@ -374,10 +377,12 @@ start :: proc(h: ^Host, ws: ^Workspace) {
     }
 
     opts := check.Options{
-        module_paths     = ws.module_paths,
-        library_paths    = h.opts.library_paths,
-        source_allocator = h.allocator,
-        parse_allocator  = parse_alloc,
+        module_paths       = ws.module_paths,
+        library_paths      = h.opts.library_paths,
+        no_warnings        = h.opts.no_warnings,
+        warnings_as_errors = h.opts.warnings_as_errors,
+        source_allocator   = h.allocator,
+        parse_allocator    = parse_alloc,
     }
     if h.opts.timed {
         opts.timings = &h.timings.check

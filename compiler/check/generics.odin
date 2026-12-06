@@ -394,7 +394,7 @@ make_poly_struct_template :: proc(c: ^Checker, v: ^ast.Struct_Type, name: string
         case d.name == "no_copy":
             no_copy = true
         case d.name == "c_layout" && v.is_union:
-            warning(c, d.span, "'#c_layout' has no effect on a union: a union already has the C layout")
+            emit_warning(c, .C_Layout_Union, d.span, "'#c_layout' has no effect on a union: a union already has the C layout")
         case d.name == "c_layout":
             c_layout = true
         case:
@@ -733,7 +733,7 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
     modify_dir: ^ast.Directive
     for d in pt.directives {
         switch d.name {
-        case "no_bounds_check":
+        case "no_bounds_check", "no_warnings":
         case "force_inline":
             force_inline_dir = d
         case "cold":
@@ -1881,6 +1881,8 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
         switch d.name {
         case "no_bounds_check":
             info.no_bounds_check = true
+        case "no_warnings":
+            info.suppressed_warnings += parse_no_warnings(c, d)
         case "force_inline":
             info.force_inline = true
         case "cold":
