@@ -36,6 +36,25 @@ Inline_Frame :: struct {
 }
 
 @(private)
+Push_Ctx_Key :: struct {
+    scope: ir.Scope_Id,
+    node:  ^ast.Push_Context,
+}
+
+@(private)
+Inline_Cache_Key :: struct {
+    parent: ir.Scope_Id,
+    call:   ^ast.Call,
+}
+
+@(private)
+Inline_Cache_Entry :: struct {
+    scope:  ir.Scope_Id,
+    slots:  map[^check.Entity]ir.Slot,
+    scopes: map[^ast.Node]ir.Scope_Id,
+}
+
+@(private)
 Lowerer :: struct {
     m:                ^ir.Module,
     checked:          ^check.Checked_File,
@@ -54,6 +73,8 @@ Lowerer :: struct {
     // The scope of a statement that declares variables. A deferred statement is lowered at each exit
     // and uses one scope.
     scopes:           map[^ast.Node]ir.Scope_Id,
+    push_ctx_slots:   map[Push_Ctx_Key]ir.Slot,
+    inline_cache:     map[Inline_Cache_Key]Inline_Cache_Entry,
     defers:           [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
     loops:            [dynamic]Loop,
     no_bounds_check:  bool,
@@ -146,6 +167,8 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
         type_info_data   = make([dynamic]ir.Global, context.temp_allocator),
         slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
         scopes           = make(map[^ast.Node]ir.Scope_Id, context.temp_allocator),
+        push_ctx_slots   = make(map[Push_Ctx_Key]ir.Slot, context.temp_allocator),
+        inline_cache     = make(map[Inline_Cache_Key]Inline_Cache_Entry, context.temp_allocator),
         defers           = make([dynamic]Defer_Entry, context.temp_allocator),
         loops            = make([dynamic]Loop, context.temp_allocator),
         inline_stack     = make([dynamic]^ast.Proc_Lit, context.temp_allocator),
@@ -358,6 +381,19 @@ run_const_data :: proc(l: ^Lowerer, b: check.Run_Block, globals: []ir.Global) ->
     return d
 }
 
+// Base IR name of a procedure before deduplication.
+@(private)
+proc_base_name :: proc(l: ^Lowerer, info: ^check.Proc_Info) -> string {
+    if info.instance_name != "" {
+        return info.instance_name
+    }
+    name := l.names[info.lit] or_else "lit"
+    if info.module != nil && !info.module.is_root {
+        return fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
+    }
+    return name
+}
+
 // The IR procedure of lit. The first use makes it and queues its body.
 @(private)
 proc_ref :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> ir.Proc_Ref {
@@ -372,15 +408,7 @@ proc_ref :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> ir.Proc_Ref {
         l.proc_refs[lit] = ref
         return ref
     }
-    name: string
-    if info.instance_name != "" {
-        name = info.instance_name
-    } else {
-        name = l.names[lit] or_else "lit"
-        if info.module != nil && !info.module.is_root {
-            name = fmt.aprintf("%s.%s", sanitize_symbol(info.module.name), name)
-        }
-    }
+    name := proc_base_name(l, info)
     if n, exists := l.used_names[name]; exists {
         l.used_names[name] = n + 1
         name = fmt.aprintf("%s.%d", name, n + 1)
@@ -491,6 +519,8 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     clear(&l.slots)
     l.scope = 0
     clear(&l.scopes)
+    clear(&l.push_ctx_slots)
+    clear(&l.inline_cache)
     clear(&l.defers)
     clear(&l.loops)
     clear(&l.inline_stack)
@@ -511,6 +541,10 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
             emit(l, {op = .Store, type = e.type}, s, ir.param(i))
         }
     }
+    if ir.has_context_param(l.m, p.type) {
+        add_context_debug_var(l, ir.context_param(p), p.span)
+    }
+    add_using_debug_vars(l, info)
     body := info.lit.body
     lower_stmts(l, body.stmts)
     if !terminated(l) {
@@ -569,6 +603,11 @@ merge_in_place_decls :: proc(l: ^Lowerer, removed: []bool) {
                 }
             }
         }
+        for &dv in p.debug_vars {
+            if s, is_slot := dv.base.(ir.Slot); is_slot && s == d.tmp {
+                dv.base = d.var
+            }
+        }
     }
     if any_dead {
         remove_regs(p, dead_reg)
@@ -601,6 +640,11 @@ remove_regs :: proc(p: ^ir.Proc, dead: []bool) {
             }
         }
     }
+    for &dv in p.debug_vars {
+        if r, is_reg := dv.base.(ir.Reg); is_reg {
+            dv.base = remap[r]
+        }
+    }
 }
 
 // Removes the slots marked in removed and renumbers the other slots.
@@ -630,6 +674,11 @@ remove_slots :: proc(p: ^ir.Proc, removed: []bool) {
             }
         }
     }
+    for &dv in p.debug_vars {
+        if s, is_slot := dv.base.(ir.Slot); is_slot {
+            dv.base = ir.Slot(remap[s])
+        }
+    }
 }
 
 @(private)
@@ -656,6 +705,11 @@ bind_by_ref_params :: proc(l: ^Lowerer, params: []By_Ref_Param, removed: []bool)
                             arg = ir.param(bp.index)
                         }
                     }
+                }
+            }
+            for &dv in p.debug_vars {
+                if s, is_slot := dv.base.(ir.Slot); is_slot && s == bp.slot {
+                    dv.base = ir.param(bp.index)
                 }
             }
             continue
@@ -756,7 +810,7 @@ slot_is_local :: proc(m: ^ir.Module, p: ^ir.Proc, s: ir.Slot, allow_writes: bool
 emit :: proc(l: ^Lowerer, instr: ir.Instr, args: ..ir.Value) -> ir.Reg {
     i := instr
     i.args = args
-    i.span = len(l.inline_frames) > 0 ? l.inline_call_span : l.span
+    i.span = l.span
     i.scope = l.scope
     return ir.emit(l.p, l.block, i)
 }
@@ -836,8 +890,7 @@ slot_for :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Slot {
         return s
     }
     s := ir.add_slot(l.p, e.type, e.name)
-    // The variables of an inlined body have no debug info: its instructions have the location of the call.
-    if len(l.inline_frames) == 0 && e.name != "" && e.name != "_" {
+    if e.name != "" && e.name != "_" {
         info := &l.p.slots[s]
         info.is_var = true
         info.span = e.span
@@ -876,9 +929,6 @@ enter_decl_scope :: proc(l: ^Lowerer, stmts: []^ast.Node) {
 // Makes the scope of the statement n the current scope. The caller restores l.scope.
 @(private)
 enter_scope :: proc(l: ^Lowerer, n: ^ast.Node) {
-    if len(l.inline_frames) > 0 {
-        return
-    }
     if s, ok := l.scopes[n]; ok {
         l.scope = s
         return
@@ -1586,20 +1636,100 @@ lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
     }
 }
 
+// Records 'context' as a debug variable in the current scope when ctx is a Slot, Reg or Global.
+@(private)
+add_context_debug_var :: proc(l: ^Lowerer, ctx: ir.Value, span: source.Span) {
+    #partial switch _ in ctx {
+    case ir.Slot, ir.Reg, ir.Global:
+        append(&l.p.debug_vars, ir.Debug_Var{
+            info = {
+                type   = l.checked.context_type,
+                name   = "context",
+                is_var = true,
+                span   = span,
+                scope  = l.scope,
+            },
+            base = ctx,
+        })
+    }
+}
+
+// Records the members brought into scope by 'using' parameters as debug variables in the current scope.
+@(private)
+add_using_debug_vars :: proc(l: ^Lowerer, info: ^check.Proc_Info) {
+    for alias in info.using_aliases {
+        if alias.name == "" || alias.name == "_" || len(alias.using_steps) == 0 {
+            continue
+        }
+        // A #bits field shares a storage unit with other fields and has no byte address of its own.
+        if alias.using_steps[len(alias.using_steps) - 1].bit_size > 0 {
+            continue
+        }
+        base_slot, ok := l.slots[alias.using_base]
+        if !ok {
+            continue
+        }
+        steps := make([dynamic]ir.Addr_Step, 0, len(alias.using_steps), l.p.debug_vars.allocator)
+        cur_t := types.underlying(alias.using_base.type)
+        if alias.using_base_deref {
+            cur_t = types.underlying(cur_t.elem)
+        }
+        for step in alias.using_steps {
+            f := cur_t.fields[step.index]
+            if len(steps) > 0 && !steps[len(steps) - 1].deref {
+                steps[len(steps) - 1].offset += f.offset
+                steps[len(steps) - 1].deref = step.deref
+            } else {
+                append(&steps, ir.Addr_Step{offset = f.offset, deref = step.deref})
+            }
+            ft := types.underlying(f.type)
+            cur_t = step.deref ? types.underlying(ft.elem) : ft
+        }
+        append(&l.p.debug_vars, ir.Debug_Var{
+            info = {
+                type   = alias.type,
+                name   = alias.name,
+                is_var = true,
+                span   = alias.span,
+                scope  = l.scope,
+            },
+            base  = base_slot,
+            deref = alias.using_base_deref,
+            steps = steps[:],
+        })
+    }
+}
+
 // push_context x { ... }: an addressable x becomes the context; any other value is copied first.
 @(private)
 lower_push_context :: proc(l: ^Lowerer, v: ^ast.Push_Context) {
     ctx: ir.Value
+    key := Push_Ctx_Key{l.scope, v}
     if l.checked.push_aliases[v] {
         ctx = lower_addr(l, v.expr)
     } else {
         t := l.checked.context_type
-        s := temp_slot(l, t)
+        s, exists := l.push_ctx_slots[key]
+        if !exists {
+            s = temp_slot(l, t)
+            l.push_ctx_slots[key] = s
+        }
         emit(l, {op = .Store, type = t}, s, lower_expr(l, v.expr))
         ctx = s
     }
-    saved := l.ctx
+    saved_ctx   := l.ctx
+    saved_scope := l.scope
+    is_new      := !(v in l.scopes)
+    enter_scope(l, v)
+    if is_new {
+        add_context_debug_var(l, ctx, v.span)
+    }
     l.ctx = ctx
-    lower_body(l, v.body)
-    l.ctx = saved
+    if b, is_block := v.body.derived.(^ast.Block); is_block {
+        lower_stmts(l, b.stmts)
+    } else {
+        lower_stmts(l, {v.body})
+    }
+    l.ctx = saved_ctx
+    l.scope = saved_scope
 }

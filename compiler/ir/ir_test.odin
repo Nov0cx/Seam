@@ -429,3 +429,49 @@ verify_atomics :: proc(t: ^testing.T) {
         expect_verify_error(t, &m, "does not match address type u64")
     }
 }
+
+@(test)
+verify_debug_info :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    void_fn := types.proc_type(&table, nil, nil)
+    one_arg := types.proc_type(&table, {types.t_s64}, nil)
+
+    // Slot arg index in an inline scope is checked against the inline callee's parameter count.
+    {
+        m: Module
+        p, _ := make_proc(&m, "caller", void_fn)
+        inl  := add_inline_scope(p, 0, {}, Inline_Info{name = "callee", type = one_arg})
+        s    := add_slot(p, types.t_s64, "x")
+        p.slots[s].is_var = true
+        p.slots[s].scope = inl
+        p.slots[s].arg = 1
+        emit(p, 0, {op = .Ret})
+        if err, ok := verify(&m); !ok {
+            testing.fail_now(t, err)
+        }
+        p.slots[s].arg = 2
+        expect_verify_error(t, &m, "invalid scope or parameter number")
+    }
+
+    // Invalid Debug_Var base.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_dv", void_fn)
+        append(&p.debug_vars, Debug_Var{info = {type = types.t_s64, name = "x", is_var = true}, base = Const_Int{0}})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "has invalid base")
+    }
+
+    // Out-of-range inline callee reference.
+    {
+        m: Module
+        p, _ := make_proc(&m, "bad_inl", void_fn)
+        add_inline_scope(p, 0, {}, Inline_Info{callee = Proc_Ref(9), has_callee = true, type = void_fn})
+        emit(p, 0, {op = .Ret})
+        expect_verify_error(t, &m, "invalid callee 9")
+    }
+}

@@ -1392,7 +1392,7 @@ can_inline :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> bool {
 }
 
 @(private)
-inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Value, res_t: ^types.Type, call_span: source.Span) -> ir.Value {
+inline_proc_call :: proc(l: ^Lowerer, call_node: ^ast.Call, info: ^check.Proc_Info, arg_vals: []ir.Value, res_t: ^types.Type, call_span: source.Span) -> ir.Value {
     results      := info.type.results
     result_slots := make([]ir.Slot, len(results), context.temp_allocator)
     for rt, i in results {
@@ -1404,10 +1404,37 @@ inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Val
         l.inline_call_span = call_span
     }
 
-    saved_slots := l.slots
-    saved_nbc   := l.no_bounds_check
-    defer_base  := len(l.defers)
-    l.slots = make(map[^check.Entity]ir.Slot, context.temp_allocator)
+    key := Inline_Cache_Key{l.scope, call_node}
+    entry, cached := l.inline_cache[key]
+    if !cached {
+        inl := ir.Inline_Info{
+            name       = proc_base_name(l, info),
+            debug_name = info.display_name,
+            type       = info.type,
+            file       = info.file,
+            span       = info.lit.span,
+        }
+        if ref, has_ref := l.proc_refs[info.lit]; has_ref {
+            inl.callee = ref
+            inl.has_callee = true
+        }
+        entry = {
+            scope  = ir.add_inline_scope(l.p, l.scope, call_span, inl),
+            slots  = make(map[^check.Entity]ir.Slot, context.temp_allocator),
+            scopes = make(map[^ast.Node]ir.Scope_Id, context.temp_allocator),
+        }
+    }
+
+    saved_slots  := l.slots
+    saved_scopes := l.scopes
+    saved_scope  := l.scope
+    saved_span   := l.span
+    saved_nbc    := l.no_bounds_check
+    defer_base   := len(l.defers)
+    l.slots  = entry.slots
+    l.scopes = entry.scopes
+    l.scope  = entry.scope
+    l.span   = info.lit.span
     l.no_bounds_check = info.no_bounds_check
 
     append(&l.inline_stack, info.lit)
@@ -1421,11 +1448,20 @@ inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Val
 
     for e, i in info.params {
         if e != nil {
-            emit(l, {op = .Store, type = e.type}, slot_for(l, e), arg_vals[i])
+            s := slot_for(l, e)
+            l.p.slots[s].arg = i + 1
+            emit(l, {op = .Store, type = e.type}, s, arg_vals[i])
         }
     }
-    lower_block(l, info.lit.body.stmts)
+    if !cached {
+        if !info.type.c_call && l.ctx != nil {
+            add_context_debug_var(l, l.ctx, info.lit.span)
+        }
+        add_using_debug_vars(l, info)
+    }
+    lower_stmts(l, info.lit.body.stmts)
     if !terminated(l) {
+        l.span = {info.lit.body.span.hi - 1, info.lit.body.span.hi}
         if len(results) == 0 {
             emit(l, {op = .Br, then_block = exit_b})
         } else {
@@ -1433,9 +1469,13 @@ inline_proc_call :: proc(l: ^Lowerer, info: ^check.Proc_Info, arg_vals: []ir.Val
         }
     }
 
+    l.inline_cache[key] = {scope = entry.scope, slots = l.slots, scopes = l.scopes}
     pop(&l.inline_frames)
     pop(&l.inline_stack)
     l.slots = saved_slots
+    l.scopes = saved_scopes
+    l.scope = saved_scope
+    l.span = saved_span
     l.no_bounds_check = saved_nbc
 
     l.block = exit_b
@@ -1643,7 +1683,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         args = with_var
     }
     if do_inline {
-        return inline_proc_call(l, target_info, args[1:], t, v.span)
+        return inline_proc_call(l, v, target_info, args[1:], t, v.span)
     }
     for pi in 0 ..< len(pt.params) {
         if !by_addr[pi] && ir.param_by_ref(pt, pi) {

@@ -1151,3 +1151,168 @@ f :: (read: Big, written: Big, ok: bool) -> s64 {
     testing.expect_value(t, vars["x"].arg, 0)
     testing.expect_value(t, vars["x"].scope, ir.Scope_Id(1))
 }
+
+// Debug info for 'context', 'push_context', and members brought in by 'using' parameters
+// (including nested pointer 'using' and read-only by-reference 'using' parameters).
+@(test)
+debug_vars_context_and_using :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `Inner :: struct { X: s32; Y: s32; }
+PtrOuter :: struct { Tag: u8; using InPtr: *Inner; }
+Big :: struct { A: s64; B: s64; C: s64; }
+
+usePtr :: (using po: PtrOuter) -> s32 {
+    return X + Y;
+}
+
+useRef :: (using big: Big) -> s64 {
+    return A + C;
+}
+
+cPush :: (cp: *Context) #c_call {
+    push_context cp.* {
+        _ = context.ThreadIndex;
+    }
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+
+    find_proc :: proc(m: ^ir.Module, name: string) -> ^ir.Proc {
+        for p in m.procs {
+            if p.name == name {
+                return p
+            }
+        }
+        return nil
+    }
+
+    // usePtr: context, Tag, InPtr, X (offset 8 -> deref -> 0), Y (offset 8 -> deref -> 4).
+    p_ptr := find_proc(m, "usePtr")
+    testing.expect(t, p_ptr != nil)
+    ptr_vars := make(map[string]ir.Debug_Var)
+    for dv in p_ptr.debug_vars {
+        ptr_vars[dv.info.name] = dv
+    }
+    testing.expect(t, "context" in ptr_vars)
+    testing.expect(t, "Tag" in ptr_vars)
+    testing.expect(t, "InPtr" in ptr_vars)
+    testing.expect(t, "X" in ptr_vars)
+    testing.expect(t, "Y" in ptr_vars)
+    if y, ok := ptr_vars["Y"]; ok {
+        testing.expect_value(t, len(y.steps), 2)
+        if len(y.steps) == 2 {
+            testing.expect_value(t, y.steps[0], ir.Addr_Step{offset = 8, deref = true})
+            testing.expect_value(t, y.steps[1], ir.Addr_Step{offset = 4, deref = false})
+        }
+    }
+
+    // useRef: read-only by-ref 'big' moves to ref_params; A, B, C base becomes Reg(0).
+    p_ref := find_proc(m, "useRef")
+    testing.expect(t, p_ref != nil)
+    testing.expect_value(t, len(p_ref.ref_params), 1)
+    ref_vars := make(map[string]ir.Debug_Var)
+    for dv in p_ref.debug_vars {
+        ref_vars[dv.info.name] = dv
+    }
+    if c_var, ok := ref_vars["C"]; ok {
+        testing.expect_value(t, c_var.base, ir.Value(ir.Reg(0)))
+        testing.expect_value(t, c_var.deref, false)
+        testing.expect_value(t, len(c_var.steps), 1)
+        if len(c_var.steps) == 1 {
+            testing.expect_value(t, c_var.steps[0], ir.Addr_Step{offset = 16, deref = false})
+        }
+    }
+
+    // cPush: #c_call has no context at scope 0, only inside push_context scope 1.
+    p_c := find_proc(m, "cPush")
+    testing.expect(t, p_c != nil)
+    testing.expect_value(t, len(p_c.debug_vars), 1)
+    if len(p_c.debug_vars) == 1 {
+        testing.expect_value(t, p_c.debug_vars[0].info.name, "context")
+        testing.expect_value(t, p_c.debug_vars[0].info.scope, ir.Scope_Id(1))
+    }
+}
+
+// A #force_inline body records inline scopes and variables in the caller; a deferred #force_inline
+// call lowered at two exits reuses one inline scope and one set of variables.
+@(test)
+debug_info_force_inline_scopes_and_vars :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    text := `cleanup :: (a: s64) -> s64 #force_inline {
+    b := a + 1;
+    return b;
+}
+
+leave :: (ok: bool) -> s64 {
+    defer {
+        _ = cleanup(1);
+    }
+    if ok  return cleanup(2);
+    return cleanup(3);
+}
+`
+    file := source.make_file("test.sm", text)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root    := parser.parse_file(file, &diags)
+    checked := check.check_file(file, root, &diags, opts = NO_MEMORY)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower_file(file, checked)
+    if err, ok := ir.verify(m); !ok {
+        testing.fail_now(t, err)
+    }
+
+    var_leave: ^ir.Proc
+    for p in m.procs {
+        if p.name == "leave" {
+            var_leave = p
+            break
+        }
+    }
+    testing.expect(t, var_leave != nil)
+
+    inline_scopes := 0
+    for s in var_leave.scopes {
+        if s.inlined != nil {
+            inline_scopes += 1
+            testing.expect_value(t, s.inlined.name, "cleanup")
+        }
+    }
+    // 1 for the deferred call (reused across both returns), plus 2 for cleanup(2) and cleanup(3).
+    testing.expect_value(t, inline_scopes, 3)
+
+    a_count, b_count := 0, 0
+    for s in var_leave.slots {
+        if !s.is_var {
+            continue
+        }
+        if s.name == "a" {
+            a_count += 1
+            testing.expect_value(t, s.arg, 1)
+            testing.expect(t, s.scope > 0)
+        } else if s.name == "b" {
+            b_count += 1
+            testing.expect_value(t, s.arg, 0)
+            testing.expect(t, s.scope > 0)
+        }
+    }
+    testing.expect_value(t, a_count, 3)
+    testing.expect_value(t, b_count, 3)
+}

@@ -216,12 +216,24 @@ Block :: struct {
     instrs: [dynamic]Instr, // the last one is a terminator
 }
 
+// Callee information for an inline scope (one #force_inline call site).
+Inline_Info :: struct {
+    callee:     Proc_Ref, // valid when has_callee is true
+    has_callee: bool,
+    name:       string,   // IR name when !has_callee
+    debug_name: string,   // display name when !has_callee
+    type:       ^types.Type,
+    file:       ^source.Source_File,
+    span:       source.Span,
+}
+
 // A lexical scope of a procedure. 0 is the body; n > 0 is Proc.scopes[n - 1].
 Scope_Id :: distinct int
 
 Scope_Info :: struct {
-    parent: Scope_Id, // less than the id of the scope
-    span:   source.Span,
+    parent:  Scope_Id,     // less than the id of the scope
+    span:    source.Span,  // lexical block start, or call site span when inlined != nil
+    inlined: ^Inline_Info, // non-nil: root scope of an inlined procedure call
 }
 
 Slot_Info :: struct {
@@ -241,6 +253,21 @@ Ref_Param :: struct {
     info:  Slot_Info,
 }
 
+// One step from a base address to a derived variable: add byte offset, then dereference when deref is true.
+Addr_Step :: struct {
+    offset: int,
+    deref:  bool,
+}
+
+// A debug variable whose address comes from a Slot, Reg or Global plus optional dereference and offset steps.
+// Used for 'context' and members brought in by 'using' parameters.
+Debug_Var :: struct {
+    info:  Slot_Info,
+    base:  Value, // Slot, Reg or Global
+    deref: bool,  // true when base holds a pointer to the struct (e.g. a 'using p: *S' parameter slot)
+    steps: []Addr_Step,
+}
+
 Proc :: struct {
     name:       string,
     debug_name: string,      // optional human-readable name for debug info (e.g. polymorphic instances)
@@ -248,6 +275,7 @@ Proc :: struct {
     slots:      [dynamic]Slot_Info,
     scopes:     [dynamic]Scope_Info,
     ref_params: [dynamic]Ref_Param,
+    debug_vars: [dynamic]Debug_Var,
     blocks:     [dynamic]Block,
     reg_types:  [dynamic]^types.Type, // indexed by Reg
     file:       ^source.Source_File,  // nil falls back to Module.file
@@ -325,6 +353,7 @@ make_proc :: proc(m: ^Module, name: string, type: ^types.Type, allocator := cont
     p.slots = make([dynamic]Slot_Info, allocator)
     p.scopes = make([dynamic]Scope_Info, allocator)
     p.ref_params = make([dynamic]Ref_Param, allocator)
+    p.debug_vars = make([dynamic]Debug_Var, allocator)
     p.blocks = make([dynamic]Block, allocator)
     p.reg_types = make([dynamic]^types.Type, allocator)
     for t in type.params {
@@ -355,8 +384,42 @@ add_slot :: proc(p: ^Proc, type: ^types.Type, name: string) -> Slot {
 
 // A new scope inside parent.
 add_scope :: proc(p: ^Proc, parent: Scope_Id, span: source.Span) -> Scope_Id {
-    append(&p.scopes, Scope_Info{parent, span})
+    append(&p.scopes, Scope_Info{parent = parent, span = span})
     return Scope_Id(len(p.scopes))
+}
+
+// A new inline scope inside parent for a #force_inline call at call_span.
+add_inline_scope :: proc(p: ^Proc, parent: Scope_Id, call_span: source.Span, info: Inline_Info) -> Scope_Id {
+    inl := new(Inline_Info, p.scopes.allocator)
+    inl^ = info
+    append(&p.scopes, Scope_Info{parent = parent, span = call_span, inlined = inl})
+    return Scope_Id(len(p.scopes))
+}
+
+// The source file of instructions and variables in scope s of p.
+scope_file :: proc(m: ^Module, p: ^Proc, s: Scope_Id) -> ^source.Source_File {
+    cur := s
+    for cur > 0 {
+        info := p.scopes[cur - 1]
+        if info.inlined != nil {
+            return info.inlined.file != nil ? info.inlined.file : m.file
+        }
+        cur = info.parent
+    }
+    return p.file != nil ? p.file : m.file
+}
+
+// The procedure type of the procedure (or inlined callee) that owns scope s.
+scope_proc_type :: proc(p: ^Proc, s: Scope_Id) -> ^types.Type {
+    cur := s
+    for cur > 0 {
+        info := p.scopes[cur - 1]
+        if info.inlined != nil {
+            return info.inlined.type
+        }
+        cur = info.parent
+    }
+    return p.type
 }
 
 param :: proc(i: int) -> Reg {

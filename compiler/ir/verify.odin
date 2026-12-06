@@ -249,22 +249,59 @@ verify_proc :: proc(v: ^Verifier, p: ^Proc) {
         verror(v, "proc %s: has no blocks", p.name)
         return
     }
+    scopes_ok := true
+    for s, i in p.scopes {
+        if int(s.parent) > i {
+            verror(v, "proc %s: the parent of scope %d is not an earlier scope", p.name, i + 1)
+            scopes_ok = false
+        }
+        if s.inlined != nil {
+            if s.inlined.type == nil || s.inlined.type.kind != .Proc {
+                verror(v, "proc %s: inline scope %d has invalid callee type", p.name, i + 1)
+                scopes_ok = false
+            }
+            if s.inlined.has_callee && (int(s.inlined.callee) >= len(v.m.procs) || is_foreign(v.m.procs[s.inlined.callee])) {
+                verror(v, "proc %s: inline scope %d has invalid callee %d", p.name, i + 1, s.inlined.callee)
+            }
+        }
+    }
     for s, i in p.slots {
         if s.type == nil || s.type.kind == .Void || s.type.kind == .Invalid {
             verror(v, "proc %s: slot s%d has invalid type", p.name, i)
         }
-        if int(s.scope) > len(p.scopes) || s.arg > len(p.type.params) {
+        if int(s.scope) > len(p.scopes) {
             verror(v, "proc %s: slot s%d has an invalid scope or parameter number", p.name, i)
-        }
-    }
-    for s, i in p.scopes {
-        if int(s.parent) > i {
-            verror(v, "proc %s: the parent of scope %d is not an earlier scope", p.name, i + 1)
+        } else if scopes_ok && s.arg > len(scope_proc_type(p, s.scope).params) {
+            verror(v, "proc %s: slot s%d has an invalid scope or parameter number", p.name, i)
         }
     }
     for r in p.ref_params {
         if r.index >= len(p.type.params) || !param_by_ref(p.type, r.index) || int(r.info.scope) > len(p.scopes) {
             verror(v, "proc %s: invalid by-reference parameter %d", p.name, r.index)
+        }
+    }
+    for dv, i in p.debug_vars {
+        if dv.info.type == nil || dv.info.type.kind == .Void || dv.info.type.kind == .Invalid {
+            verror(v, "proc %s: debug variable %d (%s) has invalid type", p.name, i, dv.info.name)
+        }
+        if int(dv.info.scope) > len(p.scopes) {
+            verror(v, "proc %s: debug variable %d (%s) has invalid scope %d", p.name, i, dv.info.name, int(dv.info.scope))
+        }
+        #partial switch b in dv.base {
+        case Slot:
+            if int(b) >= len(p.slots) {
+                verror(v, "proc %s: debug variable %d (%s) base slot s%d out of range", p.name, i, dv.info.name, b)
+            }
+        case Reg:
+            if int(b) >= len(p.reg_types) {
+                verror(v, "proc %s: debug variable %d (%s) base reg r%d out of range", p.name, i, dv.info.name, b)
+            }
+        case Global:
+            if int(b) >= len(v.m.globals) {
+                verror(v, "proc %s: debug variable %d (%s) base global g%d out of range", p.name, i, dv.info.name, b)
+            }
+        case:
+            verror(v, "proc %s: debug variable %d (%s) has invalid base", p.name, i, dv.info.name)
         }
     }
     for block, bi in p.blocks {

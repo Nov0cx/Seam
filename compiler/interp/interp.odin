@@ -254,8 +254,9 @@ machine_alloc :: proc(mach: ^Machine, size, align: int) -> uintptr {
         file, span := mach.m.file, source.Span{}
         #reverse for &f in mach.frames {
             if f.pc > 0 && !strings.has_prefix(f.p.name, "Memory.") {
-                file = f.p.file != nil ? f.p.file : mach.m.file
-                span = f.p.blocks[f.block].instrs[f.pc - 1].span
+                instr := f.p.blocks[f.block].instrs[f.pc - 1]
+                file = ir.scope_file(mach.m, f.p, instr.scope)
+                span = instr.span
                 break
             }
         }
@@ -1668,8 +1669,13 @@ call_error :: proc(mach: ^Machine, span: source.Span, format: string, args: ..an
 @(private)
 runtime_error :: proc(interp: ^Machine, span: source.Span, format: string, args: ..any) -> bool {
     file := interp.m.file
-    if len(interp.frames) > 0 && interp.frames[len(interp.frames) - 1].p.file != nil {
-        file = interp.frames[len(interp.frames) - 1].p.file
+    if len(interp.frames) > 0 {
+        f := &interp.frames[len(interp.frames) - 1]
+        if f.pc > 0 {
+            file = ir.scope_file(interp.m, f.p, f.p.blocks[f.block].instrs[f.pc - 1].scope)
+        } else if f.p.file != nil {
+            file = f.p.file
+        }
     }
     diag.error(interp.diags, file, span, format, ..args)
     return false
