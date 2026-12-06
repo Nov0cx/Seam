@@ -79,7 +79,7 @@ call_runtime :: proc(g: ^Gen, f: Runtime_Fn, args: ..lir.Value) -> lir.Reg {
 // The source file, line and column of the current instruction, for a trap.
 @(private = "file")
 trap_location :: proc(g: ^Gen) -> (file, line, col: lir.Value) {
-    f := g.p.file != nil ? g.p.file : g.m.file
+    f := g.scope != lir.NO_SCOPE ? ir.scope_file(g.m, g.p, ir.Scope_Id(g.scope)) : (g.p.file != nil ? g.p.file : g.m.file)
     if f == nil {
         return lir.Const_Int{0}, lir.Const_Int{0}, lir.Const_Int{0}
     }

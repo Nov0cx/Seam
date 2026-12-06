@@ -16,6 +16,7 @@ import "seam:compiler/types"
 Options :: struct {
     target:         Target,
     checks:         bool, // bounds, slice bounds and shift count checks (debug builds)
+    debug:          bool, // emit debug address slots and derived variables for debug info
     entry_point:    bool, // a C main that calls the Seam main
     shared_library: bool, // the #export procedures leave a shared library
 }
@@ -49,6 +50,9 @@ NO_GLOBAL :: lir.Global(max(u32))
 NO_BLOCK :: lir.Block_Id(max(u32))
 
 @(private)
+NO_SLOT :: lir.Slot(max(u32))
+
+@(private)
 Gen :: struct {
     m:              ^ir.Module,
     out:            ^lir.Module,
@@ -74,6 +78,7 @@ Gen :: struct {
     vals:           []lir.Value,             // by ir.Reg: the value, or the address of an aggregate value
     is_mem:         []bool,                  // by ir.Reg: an aggregate value in a slot
     slots:          []lir.Slot,              // by ir.Slot
+    dbg_reg_slots:  []lir.Slot,              // by ir.Reg: debug address slot (NO_SLOT when none)
     blocks:         []lir.Block_Id,          // by ir.Block_Id; NO_BLOCK when not reachable
     block_extra:    [][dynamic]lir.Block_Id, // the blocks that the expansions of each block add
     cur_seam_block: int,                     // -1 in the entry block
@@ -173,6 +178,11 @@ declare_file_strings :: proc(g: ^Gen) {
     }
     for p in g.m.procs {
         add(g, p.file)
+        for s in p.scopes {
+            if s.inlined != nil {
+                add(g, s.inlined.file)
+            }
+        }
     }
 }
 

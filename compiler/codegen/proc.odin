@@ -22,7 +22,23 @@ gen_proc :: proc(g: ^Gen, index: int) {
     }
 
     for s in p.scopes {
-        append(&lp.scopes, lir.Scope_Info{lir.Scope_Id(s.parent), s.span})
+        ls := lir.Scope_Info{parent = lir.Scope_Id(s.parent), span = s.span}
+        if s.inlined != nil {
+            inl := new(lir.Inline_Info, g.allocator)
+            inl^ = {
+                name       = name(g, "seam.%s", s.inlined.name),
+                debug_name = s.inlined.debug_name != "" ? s.inlined.debug_name : s.inlined.name,
+                type       = s.inlined.type,
+                file       = s.inlined.file != nil ? s.inlined.file : g.m.file,
+                span       = s.inlined.span,
+            }
+            if s.inlined.has_callee {
+                inl.callee = g.procs[s.inlined.callee]
+                inl.has_callee = true
+            }
+            ls.inlined = inl
+        }
+        append(&lp.scopes, ls)
     }
     for s, i in p.slots {
         g.slots[i] = lir.add_slot(lp, s.type.size, s.type.size == 0 ? 1 : s.type.align, name(g, "s%d", i))
@@ -53,14 +69,23 @@ gen_proc :: proc(g: ^Gen, index: int) {
     for t, i in p.type.params {
         g.is_mem[i] = is_mem_type(t) && !ir.param_by_ref(p.type, i)
     }
-    // A by-reference parameter without a slot: the debugger reads the address from a slot.
-    for r in p.ref_params {
-        if !r.info.is_var {
-            continue
+    g.dbg_reg_slots = nil
+    if g.opts.debug {
+        g.dbg_reg_slots = make([]lir.Slot, len(p.reg_types), context.temp_allocator)
+        for &slot in g.dbg_reg_slots {
+            slot = NO_SLOT
         }
-        s := lir.add_slot(lp, types.POINTER_SIZE, types.POINTER_SIZE, name(g, "ref%d.addr", r.index))
-        lp.slots[s].var = {type = r.info.type, name = r.info.name, span = r.info.span, scope = lir.Scope_Id(r.info.scope), arg = r.index + 1, deref = true}
-        emit(g, {op = .Store, type = lir.PTR, args = {s, g.vals[r.index]}, align = types.POINTER_SIZE})
+        // A by-reference parameter without a slot: the debugger reads the address from a slot.
+        for r in p.ref_params {
+            if !r.info.is_var {
+                continue
+            }
+            s := lir.add_slot(lp, types.POINTER_SIZE, types.POINTER_SIZE, name(g, "ref%d.addr", r.index))
+            lp.slots[s].var = {type = r.info.type, name = r.info.name, span = r.info.span, scope = lir.Scope_Id(r.info.scope), arg = r.index + 1, deref = true}
+            emit(g, {op = .Store, type = lir.PTR, args = {s, g.vals[r.index]}, align = types.POINTER_SIZE})
+            g.dbg_reg_slots[r.index] = s
+        }
+        lower_debug_vars(g)
     }
 
     // One block for each block that the first block reaches. The other blocks are not needed.
@@ -86,9 +111,77 @@ gen_proc :: proc(g: ^Gen, index: int) {
                 // The call also returns: the Extracts and the Ret after it are not needed.
                 break
             }
+            if g.opts.debug && instr.dst != ir.NO_REG {
+                if s := g.dbg_reg_slots[instr.dst]; s != NO_SLOT {
+                    emit(g, {op = .Store, type = lir.PTR, args = {s, g.vals[instr.dst]}, align = types.POINTER_SIZE})
+                }
+            }
         }
     }
     layout_blocks(g)
+}
+
+// Lowers Seam IR derived debug variables ('context' and 'using' parameter members) into LIR Debug_Vars.
+// Reg and Global bases get pointer slots; parameter Regs and Globals are stored here in the entry block,
+// and non-parameter Regs are stored right after their defining instruction.
+@(private = "file")
+lower_debug_vars :: proc(g: ^Gen) {
+    p, lp := g.p, g.lp
+    n_params := ir.param_count(g.m, p)
+    g_slots  := make(map[ir.Global]lir.Slot, context.temp_allocator)
+    for dv in p.debug_vars {
+        slot: lir.Slot
+        extra_deref := false
+        #partial switch b in dv.base {
+        case ir.Slot:
+            slot = g.slots[b]
+        case ir.Global:
+            s, ok := g_slots[b]
+            if !ok {
+                s = lir.add_slot(lp, types.POINTER_SIZE, types.POINTER_SIZE, name(g, "dbg.g%d.addr", int(b)))
+                emit(g, {op = .Store, type = lir.PTR, args = {s, g.globals[b]}, align = types.POINTER_SIZE})
+                g_slots[b] = s
+            }
+            slot = s
+            extra_deref = true
+        case ir.Reg:
+            s := g.dbg_reg_slots[b]
+            if s == NO_SLOT {
+                is_ctx := ir.has_context_param(g.m, p.type) && b == ir.context_param(p)
+                sname  := is_ctx ? name(g, "ctx.addr") : name(g, "dbg.r%d.addr", int(b))
+                s = lir.add_slot(lp, types.POINTER_SIZE, types.POINTER_SIZE, sname)
+                if int(b) < n_params {
+                    emit(g, {op = .Store, type = lir.PTR, args = {s, g.vals[b]}, align = types.POINTER_SIZE})
+                }
+                g.dbg_reg_slots[b] = s
+            }
+            slot = s
+            extra_deref = true
+        }
+        prefix := extra_deref && dv.deref ? 1 : 0
+        steps: []lir.Addr_Step
+        if len(dv.steps) + prefix > 0 {
+            steps = make([]lir.Addr_Step, len(dv.steps) + prefix, g.allocator)
+            if prefix == 1 {
+                steps[0] = {offset = 0, deref = true}
+            }
+            for step, i in dv.steps {
+                steps[i + prefix] = {offset = step.offset, deref = step.deref}
+            }
+        }
+        append(&lp.debug_vars, lir.Debug_Var{
+            var   = {
+                type  = dv.info.type,
+                name  = dv.info.name,
+                span  = dv.info.span,
+                scope = lir.Scope_Id(dv.info.scope),
+                arg   = dv.info.arg,
+                deref = extra_deref || dv.deref,
+            },
+            slot  = slot,
+            steps = steps,
+        })
+    }
 }
 
 // The blocks that the first block reaches, in reverse post-order.

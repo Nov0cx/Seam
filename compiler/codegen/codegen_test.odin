@@ -244,3 +244,42 @@ b3:
         Options{checks = false},
     )
 }
+
+// Debug mode lowers context, push_context, using parameter members, and #force_inline scopes into LIR.
+@(test)
+debug_vars_and_inline_scopes :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    src :: `Vec :: struct { X: s32; Y: s32; }
+PtrOuter :: struct { Tag: u8; using InPtr: *Vec; }
+Big :: struct { A: s64; B: s64; C: s64; }
+
+bump :: (a: s64) -> s64 #force_inline {
+    b := a + 1;
+    return b;
+}
+
+work :: (using po: PtrOuter, using big: Big, cp: *Context) -> s64 {
+    res := cast(s64) Y + C + bump(A);
+    push_context cp.* {
+        res += cast(s64) context.ThreadIndex;
+    }
+    return res;
+}
+`
+    text := proc_text(t, src, "work", Options{checks = true, debug = true})
+    for part in ([?]string{
+        "slot s",
+        "; ctx.addr",
+        "var big arg 2 deref",
+        "var context = s",
+        "var Y = s0 +8 deref +4",
+        "var C = s",
+        "deref +16",
+        "var a arg 1",
+        "var b",
+    }) {
+        testing.expectf(t, strings.contains(text, part), "missing %q in:\n%s", part, text)
+    }
+}

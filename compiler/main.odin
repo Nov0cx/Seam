@@ -253,7 +253,7 @@ run :: proc(args: []string) -> int {
             fmt.print(ir.to_string(m))
         }
         if m != nil && command == "lir" {
-            lm, lowered := codegen.lower_module(m, &diags, {checks = true, entry_point = true})
+            lm, lowered := codegen.lower_module(m, &diags, {checks = true, debug = true, entry_point = true})
             if lowered {
                 fmt.print(lir.to_string(lm))
                 if err, valid := lir.verify(lm); !valid {
