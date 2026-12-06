@@ -75,9 +75,9 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `ir` | Seam IR definition and text printer | Done for the core subset |
 | `lower` | Checked tree to Seam IR | Core subset |
 | `interp` | IR interpreter | Done for the core subset |
-| `lir` | Lowered IR definition, verifier and text printer | Open |
-| `codegen` | Seam IR to Lowered IR for one target: ABI parts, slots, expansions | Open |
-| `llvm` | LLVM backend: builds the module through the C API, writes the object, links with `clang` | Done for the core subset; reads Seam IR until `codegen` is done |
+| `lir` | Lowered IR definition, verifier and text printer | Done |
+| `codegen` | Seam IR to Lowered IR for one target: ABI parts, slots, expansions | Done for the core subset |
+| `llvm` | LLVM backend: builds the module through the C API, writes the object, links with `clang` | Done for the core subset; reads the Lowered IR |
 | `llvmc` | Binding of the LLVM C API functions that `llvm` uses | Done |
 | `suite` | Test runner for `tests/run` and `tests/error` | Done |
 | `main` | Driver: `seam <command>` | `tokens`, `parse`, `check`, `typecheck`, `ir`, `run`, `build`, `test-suite` |
@@ -202,12 +202,12 @@ The code generation decisions move from `llvm/emit.odin` into the Lowered IR (de
 
 - [x] `lir`: types, values, instructions, procedures, globals; verifier and text printer; tests
 - [x] The Seam ABI and C ABI classification moves from `llvm/seam_abi.odin` and `llvm/c_abi.odin` to `codegen`, with no change in behavior
-- [ ] `codegen`: slots, aggregate registers as slots, field and element addresses as byte offsets, `copy` and `fill`
-- [ ] `codegen`: Seam and C conventions, hidden result pointers, context, `#cold` wrappers, tail calls, entry point, linkage
-- [ ] `codegen`: checks, division and shift traps, string compare, `print` and atomics expanded
-- [ ] `codegen`: globals and constants as bytes with relocations, default context, scopes and variables for debug info
-- [ ] The LLVM backend reads only the Lowered IR; the old paths are removed
-- [ ] `seam lir <file>`; the unit tests of `lir` and `codegen` run in Thor and CI
+- [x] `codegen`: slots, aggregate registers as slots, field and element addresses as byte offsets, `copy` and `fill`
+- [x] `codegen`: Seam and C conventions, hidden result pointers, context, `#cold` wrappers, tail calls, entry point, linkage
+- [x] `codegen`: checks, division and shift traps, string compare, `print` and atomics expanded
+- [x] `codegen`: globals and constants as bytes with relocations, default context, scopes and variables for debug info
+- [x] The LLVM backend reads only the Lowered IR; the old paths are removed
+- [x] `seam lir <file>`; the unit tests of `lir` and `codegen` run in Thor and CI
 
 ### CI and ports
 
