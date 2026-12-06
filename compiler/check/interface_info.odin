@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:strings"
 
 import "seam:compiler/ast"
+import "seam:compiler/diag"
 import "seam:compiler/source"
 import "seam:compiler/types"
 
@@ -70,6 +71,32 @@ Instance_Info :: struct {
 Instance_Arg_Info :: struct {
     name:  string,
     value: string,
+}
+
+// An interface instance that an import made, for the .InterfaceInstance message.
+Instance_Event :: struct {
+    iface_name: string,
+    impl_name:  string,
+    args:       []Instance_Arg_Info,
+    file:       ^source.Source_File, // the import
+    span:       source.Span,
+}
+
+// An instance made by an import, for checkAllImplementations: its interface arguments.
+@(private)
+Instance_Record :: struct {
+    inst:      ^Module,
+    smi_canon: string,
+    values:    []Value,
+    mods:      []^Module,
+}
+
+// An instance of checkAllImplementations. Its diagnostics wait here until the check is done.
+@(private)
+Check_Only :: struct {
+    diags:       diag.Diagnostics,
+    smi_file:    ^source.Source_File,
+    where_false: bool,
 }
 
 // The argument of typeInfo for an interface or an instance: one of the two is set.
@@ -227,6 +254,15 @@ instance_info_of :: proc(c: ^Checker, inst: ^Module) -> (^Instance_Info, bool) {
         }
     }
 
+    info := new(Instance_Info)
+    info^ = {iface = iface, impl_name = inst.impl_mod.impl_schema.name, args = instance_args(inst), consts = consts[:]}
+    inst.type_info = info
+    return info, true
+}
+
+// The arguments of inst as text: the interface parameters, then the impl parameters.
+@(private)
+instance_args :: proc(inst: ^Module) -> []Instance_Arg_Info {
     impl := inst.impl_mod
     args := make([dynamic]Instance_Arg_Info)
     for p in inst.iface.params {
@@ -235,11 +271,7 @@ instance_info_of :: proc(c: ^Checker, inst: ^Module) -> (^Instance_Info, bool) {
     for p in impl.impl_schema.params {
         append(&args, Instance_Arg_Info{name = p.name, value = param_value_text(impl, p.name)})
     }
-
-    info := new(Instance_Info)
-    info^ = {iface = iface, impl_name = impl.impl_schema.name, args = args[:], consts = consts[:]}
-    inst.type_info = info
-    return info, true
+    return args[:]
 }
 
 // The value of the parameter name of mod as text: a constant, or 'Interface.Impl' for an instance.

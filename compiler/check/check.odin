@@ -491,9 +491,19 @@ Checker :: struct {
     // Session state (begin, step, finish).
     allocator:           mem.Allocator,
     session:             ^Session,
-    intercept:           bool,             // step returns Typechecked and Idle events
-    idle_tasks:          int,              // len(tasks) at the last Idle event; -1 when there is none to answer
-    typechecked:         [dynamic]^Entity, // top-level entities checked since the last step
+    intercept:           bool,                     // step returns Typechecked and Idle events
+    idle_tasks:          int,                      // len(tasks) at the last Idle event; -1 when there is none to answer
+    typechecked:         [dynamic]^Entity,         // top-level entities checked since the last step
+    instances:           [dynamic]Instance_Record, // the instances that imports made
+    new_instances:       [dynamic]Instance_Event,  // intercept only: instances for .InterfaceInstance messages
+    sent_instance:       bool,                     // the last step gave new_instances[0]
+    check_all:           [dynamic]^Check_Only,     // check-only instances whose diagnostics wait
+    check_all_keys:      map[string]bool,
+    check_all_state:     enum u8 {
+        Off,
+        Requested,
+        Added,
+    },
     check_start:         time.Tick,
     timings_before:      Timings,
     active_task:         ^Task,
@@ -612,6 +622,10 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         allocator           = allocator,
         idle_tasks          = -1,
         typechecked         = make([dynamic]^Entity),
+        instances           = make([dynamic]Instance_Record),
+        new_instances       = make([dynamic]Instance_Event),
+        check_all           = make([dynamic]^Check_Only),
+        check_all_keys      = make(map[string]bool),
     }
     c.session = new(Session)
     c.session.checker = c
@@ -1746,7 +1760,9 @@ resolve_library :: proc(c: ^Checker, e: ^Entity, d: ^ast.Directive) {
         }
         lib.name = path
     }
-    append(&c.out.libraries, lib)
+    if e.module == nil || e.module.check_only == nil {
+        append(&c.out.libraries, lib)
+    }
     e.kind = .Library
     e.library = lib
     e.type = types.t_void

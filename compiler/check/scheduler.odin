@@ -18,9 +18,10 @@ Session :: struct {
 
 // What step stopped for.
 Step_Event :: enum u8 {
-    Done,        // the check is complete; call finish
-    Typechecked, // intercept only: session_typechecked gives the top-level declarations checked by this step
-    Idle,        // intercept only: no task can continue; code added before the next step can declare missing names
+    Done,               // the check is complete; call finish
+    Typechecked,        // intercept only: session_typechecked gives the top-level declarations checked by this step
+    Idle,               // intercept only: no task can continue; code added before the next step can declare missing names
+    Interface_Instance, // intercept only: session_instance gives an instance that an import made
 }
 
 @(private)
@@ -91,6 +92,18 @@ session_file :: proc(s: ^Session, path: string) -> ^source.Source_File {
 // when no task can continue are errors.
 set_intercept :: proc(s: ^Session, on: bool) {
     s.checker.intercept = on
+}
+
+// The interface instance of an Interface_Instance event. Valid until the next step.
+session_instance :: proc(s: ^Session) -> Instance_Event {
+    return s.checker.new_instances[0]
+}
+
+// checkAllImplementations: when the check is done, the other impls of each instance are checked.
+set_check_all :: proc(s: ^Session) {
+    if s.checker.check_all_state == .Off {
+        s.checker.check_all_state = .Requested
+    }
 }
 
 // The top-level declarations that the last step checked. Valid until the next step.
@@ -338,7 +351,12 @@ finish_producer :: proc(c: ^Checker, mod: ^Module) {
 step :: proc(s: ^Session) -> Step_Event {
     c := s.checker
     context.allocator = c.allocator
-    clear(&c.typechecked)
+    if c.sent_instance {
+        ordered_remove(&c.new_instances, 0)
+        c.sent_instance = false
+    } else {
+        clear(&c.typechecked)
+    }
 
     // After an Idle event: when no code came, the missing names are errors.
     if c.idle_tasks >= 0 {
@@ -350,6 +368,10 @@ step :: proc(s: ^Session) -> Step_Event {
     }
 
     for {
+        if c.intercept && len(c.new_instances) > 0 {
+            c.sent_instance = true
+            return .Interface_Instance
+        }
         if c.intercept && len(c.typechecked) > 0 {
             return .Typechecked
         }
@@ -399,6 +421,12 @@ step :: proc(s: ^Session) -> Step_Event {
             return .Idle
         }
         if !has_any_waiting_task(c) || !break_any_stall(c) {
+            if c.check_all_state == .Requested {
+                c.check_all_state = .Added
+                add_check_all_instances(c)
+                continue
+            }
+            flush_check_all(c)
             return .Done
         }
     }
@@ -408,7 +436,7 @@ step :: proc(s: ^Session) -> Step_Event {
 // implicit Memory module give no event.
 @(private)
 record_typechecked :: proc(c: ^Checker, e: ^Entity) {
-    if !c.intercept || (e.module != nil && e.module.implicit) {
+    if !c.intercept || (e.module != nil && (e.module.implicit || e.module.check_only != nil)) {
         return
     }
     #partial switch e.kind {
@@ -571,6 +599,11 @@ report_entity_cycle :: proc(c: ^Checker, t: ^Task) {
 
 @(private)
 run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
+    saved_out := c.out_diags
+    if m := task_module(t); m != nil && m.check_only != nil {
+        c.out_diags = &m.check_only.diags
+    }
+    defer c.out_diags = saved_out
     out_diags  := c.out_diags
     task_diags := diag.Diagnostics{
         list      = make([dynamic]diag.Diagnostic, out_diags.allocator),
@@ -765,4 +798,23 @@ run_context_task :: proc(c: ^Checker) {
         c.out.field_defaults[{t, def.index}] = def.expr
     }
     wake_type_waiters(c, t)
+}
+
+// The module whose code t checks, or nil.
+@(private)
+task_module :: proc(t: ^Task) -> ^Module {
+    switch t.kind {
+    case .Top_Decl:
+        return t.entity != nil ? t.entity.module : nil
+    case .Proc_Body:
+        return t.proc_info != nil ? t.proc_info.module : nil
+    case .Static_If:
+        return t.static_if.module
+    case .Bare_Import:
+        return t.bare_import.module
+    case .Run_Stmt:
+        return t.run.module
+    case .Context_Type:
+    }
+    return nil
 }

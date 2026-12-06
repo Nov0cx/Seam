@@ -125,39 +125,172 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
         error(c, d.span, "module import depth limit exceeded while importing '%s'", mod_name)
         return nil
     }
-
-    inst := new_module(c, mod_name, smi_canon, is_root = false)
-    inst.iface = schema
-    if schema.first_instance == nil {
-        schema.first_instance = inst
-    }
-    impl := new_module(c, fmt.tprintf("%s.%s", mod_name, impl_name), impl_canon, is_root = false)
-    impl.instance = inst
-    impl.impl_schema = impl_schema
-    impl.import_dir = d
-    impl.import_file = c.file
-    inst.impl_mod = impl
+    inst := make_instance(c, schema, impl_schema, mod_name, smi_canon, impl_canon, values, mods, d, c.file, nil)
     if d.flag {
         c.distinct_imports[d] = inst
     } else {
         c.module_cache[key] = inst
     }
-
-    c.import_depth += 1
-    defer c.import_depth -= 1
-    {
-        saved_diags := c.diags
-        c.diags = c.out_diags
-        defer c.diags = saved_diags
-        n          := len(schema.params)
-        iface_root := schema.root
-        schema.root = nil
-        load_module(c, inst, schema.entry_file, iface_root, Module_Schema{params = schema.params, entry_file = schema.entry_file}, values[:n], mods[:n])
-        impl_root := impl_schema.root
-        impl_schema.root = nil
-        load_module(c, impl, impl_schema.entry_file, impl_root, Module_Schema{params = impl_schema.params, entry_file = impl_schema.entry_file}, values[n + 1:], mods[n + 1:])
+    n := len(schema.params)
+    append(&c.instances, Instance_Record{inst = inst, smi_canon = smi_canon, values = values[:n], mods = mods[:n]})
+    load_instance(c, inst, values, mods)
+    if c.intercept {
+        append(&c.new_instances, instance_event(inst))
     }
     return inst
+}
+
+// An instance of schema bound to impl_schema, imported by d in file. A check-only instance
+// (checkAllImplementations) has check_only.
+@(private = "file")
+make_instance :: proc(c: ^Checker, schema: ^Interface_Schema, impl_schema: ^Impl_Schema, mod_name, smi_canon, impl_canon: string, values: []Value, mods: []^Module, d: ^ast.Directive, file: ^source.Source_File, check_only: ^Check_Only) -> ^Module {
+    inst := new_module(c, mod_name, smi_canon, is_root = false)
+    inst.iface = schema
+    inst.check_only = check_only
+    if schema.first_instance == nil {
+        schema.first_instance = inst
+    }
+    impl := new_module(c, fmt.tprintf("%s.%s", mod_name, impl_schema.name), impl_canon, is_root = false)
+    impl.instance = inst
+    impl.impl_schema = impl_schema
+    impl.import_dir = d
+    impl.import_file = file
+    impl.check_only = check_only
+    inst.impl_mod = impl
+    return inst
+}
+
+// Declares the interface file and the impl of inst with the arguments values: the interface
+// parameters, impl, then the impl parameters.
+@(private = "file")
+load_instance :: proc(c: ^Checker, inst: ^Module, values: []Value, mods: []^Module) {
+    schema, impl := inst.iface, inst.impl_mod
+    impl_schema := impl.impl_schema
+    c.import_depth += 1
+    defer c.import_depth -= 1
+    saved_diags := c.diags
+    c.diags = c.out_diags
+    defer c.diags = saved_diags
+    n          := len(schema.params)
+    iface_root := schema.root
+    schema.root = nil
+    load_module(c, inst, schema.entry_file, iface_root, Module_Schema{params = schema.params, entry_file = schema.entry_file}, values[:n], mods[:n])
+    impl_root := impl_schema.root
+    impl_schema.root = nil
+    load_module(c, impl, impl_schema.entry_file, impl_root, Module_Schema{params = impl_schema.params, entry_file = impl_schema.entry_file}, values[n + 1:], mods[n + 1:])
+}
+
+// The .InterfaceInstance message of inst.
+@(private = "file")
+instance_event :: proc(inst: ^Module) -> Instance_Event {
+    impl := inst.impl_mod
+    return {
+        iface_name = inst.iface.name,
+        impl_name  = impl.impl_schema.name,
+        args       = instance_args(inst),
+        file       = impl.import_file,
+        span       = impl.import_dir.span,
+    }
+}
+
+// checkAllImplementations: each impl of the interface of each instance, other than the bound impl,
+// with the interface arguments of the instance and the defaults of the impl parameters. An impl
+// with a parameter without a default is not checked. The diagnostics of these instances wait in
+// their Check_Only until flush_check_all.
+@(private)
+add_check_all_instances :: proc(c: ^Checker) {
+    count := len(c.instances)
+    for ri in 0 ..< count {
+        rec    := c.instances[ri]
+        schema := rec.inst.iface
+        bound  := rec.inst.impl_mod
+        impls: for name in list_impls(schema.dir) {
+            if name == bound.impl_schema.name {
+                continue
+            }
+            impl_path, found := find_impl_entry(schema.dir, name)
+            if !found {
+                continue
+            }
+            impl_file, impl_canon, err := load_source_cached(c, impl_path)
+            if err != nil {
+                continue
+            }
+            impl_schema, has_impl := c.impl_schemas[impl_canon]
+            if !has_impl {
+                saved_diags := c.diags
+                c.diags = c.out_diags
+                impl_schema = extract_impl_schema(c, impl_file, schema, name)
+                c.diags = saved_diags
+                c.impl_schemas[impl_canon] = impl_schema
+            }
+            if impl_schema == nil {
+                continue
+            }
+            params := make([dynamic]Module_Param, context.temp_allocator)
+            values := make([dynamic]Value)
+            mods   := make([dynamic]^Module)
+            append(&params, ..schema.params)
+            append(&values, ..rec.values)
+            append(&mods, ..rec.mods)
+            append(&params, Module_Param{name = IMPL_PARAM, type = types.t_string})
+            append(&values, strings.clone(name))
+            append(&mods, nil)
+            for p in impl_schema.params {
+                if !p.has_default {
+                    continue impls
+                }
+                append(&params, p)
+                append(&values, p.default_val)
+                append(&mods, nil)
+            }
+            key := instance_key(fmt.tprintf("%s|%s", rec.smi_canon, impl_canon), params[:], values[:], mods[:])
+            if key in c.module_cache || key in c.check_all_keys {
+                continue
+            }
+            c.check_all_keys[key] = true
+            co := new(Check_Only)
+            co.diags = {list = make([dynamic]diag.Diagnostic, c.out_diags.allocator), allocator = c.out_diags.allocator}
+            co.smi_file = schema.entry_file
+            inst := make_instance(c, schema, impl_schema, schema.name, rec.smi_canon, impl_canon, values[:], mods[:], bound.import_dir, bound.import_file, co)
+            append(&c.check_all, co)
+            saved_out := c.out_diags
+            c.out_diags = &co.diags
+            load_instance(c, inst, values[:], mods[:])
+            c.out_diags = saved_out
+        }
+    }
+}
+
+// Adds the diagnostics of the check-only instances to the diagnostics of the check. An impl whose
+// #where is false gives none; errors in the interface file come from the imported instance. A
+// diagnostic that an impl gives for more than one instance is added once.
+@(private)
+flush_check_all :: proc(c: ^Checker) {
+    Seen :: struct {
+        file:    ^source.Source_File,
+        lo:      u32,
+        message: string,
+    }
+    seen := make(map[Seen]bool, context.temp_allocator)
+    for co in c.check_all {
+        keep := false
+        for d in co.diags.list {
+            if d.severity != .Note {
+                key := Seen{d.file, d.span.lo, d.message}
+                keep = !co.where_false && d.file != co.smi_file && !(key in seen)
+                seen[key] = true
+                if keep && d.severity == .Error {
+                    c.out_diags.error_count += 1
+                }
+            }
+            if keep {
+                append(&c.out_diags.list, d)
+            }
+        }
+        clear(&co.diags.list)
+    }
+    clear(&c.check_all)
 }
 
 // The schema of the interface file smi_path, extracted once. nil after an error at span, or
@@ -1219,6 +1352,10 @@ check_where :: proc(c: ^Checker, pr: Pending_Run) {
         return
     }
     impl := pr.module
+    if impl.check_only != nil {
+        impl.check_only.where_false = true
+        return
+    }
     error_in(c, impl.import_file, impl.import_dir.span, "the impl '%s' of the interface '%s' cannot be bound here: its '#where' condition is false", impl.impl_schema.name, impl.instance.iface.name)
     note_in(c, pr.file, d.span, "the condition is here")
 }

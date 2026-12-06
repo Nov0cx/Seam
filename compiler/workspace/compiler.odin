@@ -74,10 +74,26 @@ Seam_Message_Complete :: struct {
     failed:     bool,
 }
 
+Seam_Interface_Argument :: struct {
+    name:  Seam_String,
+    value: Seam_String,
+}
+
+Seam_Message_Interface_Instance :: struct {
+    using base:     Seam_Message,
+    interface_name: Seam_String,
+    impl_names:     Seam_Slice, // [] string
+    arguments:      Seam_Slice, // [] InterfaceArgument
+    location:       Seam_Location,
+}
+#assert(size_of(Seam_Message_Interface_Instance) == 96)
+#assert(offset_of(Seam_Message_Interface_Instance, location) == 64)
+
 // Seam MessageKind and DeclarationKind values.
-MESSAGE_TYPECHECKED :: 0
-MESSAGE_PHASE       :: 1
-MESSAGE_COMPLETE    :: 2
+MESSAGE_TYPECHECKED        :: 0
+MESSAGE_PHASE              :: 1
+MESSAGE_COMPLETE           :: 2
+MESSAGE_INTERFACE_INSTANCE :: 3
 
 // Runs a #compiler call: args are the addresses of the arguments, then of the result.
 @(private)
@@ -142,6 +158,15 @@ call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc,
             return interp.call_error(mach, span, "a workspace cannot get its own messages")
         }
         ws.intercepted = id == .Begin_Intercept
+    case .Check_All_Impls:
+        ws := find_workspace(h, cur, mach, span, args[0]) or_return
+        if ws.state > .Checking {
+            return interp.call_error(mach, span, "workspace %d is checked; call checkAllImplementations before its check ends", ws.id)
+        }
+        ws.check_all = true
+        if ws.session != nil {
+            check.set_check_all(ws.session)
+        }
     case .Wait_For_Message:
         for {
             ws := waiting_workspace(h)
@@ -291,6 +316,27 @@ write_message :: proc(h: ^Host, w: ^comptime.Machine_Writer, ws: ^Workspace, ev:
         if ev.phase != .Typechecked_All_We_Can {
             msg.executable_name = comptime.machine_string(w, ws.exe_path)
         }
+        return uintptr(msg)
+    case .Interface_Instance:
+        msg := (^Seam_Message_Interface_Instance)(comptime.machine_alloc(w, size_of(Seam_Message_Interface_Instance), 8))
+        if msg == nil {
+            return 0
+        }
+        inst := ev.instance
+        msg.base = {MESSAGE_INTERFACE_INSTANCE, ws.id}
+        msg.interface_name = comptime.machine_string(w, inst.iface_name)
+        msg.impl_names = write_strings(w, {inst.impl_name})
+        n    := len(inst.args)
+        args := comptime.machine_alloc(w, n * size_of(Seam_Interface_Argument), 8)
+        for a, i in inst.args {
+            if !w.ok {
+                break
+            }
+            (^Seam_Interface_Argument)(args + uintptr(i * size_of(Seam_Interface_Argument)))^ = {comptime.machine_string(w, a.name), comptime.machine_string(w, a.value)}
+        }
+        msg.arguments = {args, n}
+        lc := source.line_col(inst.file, inst.span.lo)
+        msg.location = {comptime.machine_string(w, check.full_path(inst.file.path)), i64(lc.line), i64(lc.col)}
         return uintptr(msg)
     case .Complete:
         msg := (^Seam_Message_Complete)(comptime.machine_alloc(w, size_of(Seam_Message_Complete), 8))

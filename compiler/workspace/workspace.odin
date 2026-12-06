@@ -83,6 +83,7 @@ Workspace :: struct {
     release:       bool,
     module_paths:  []string,
     do_output:     bool,            // setBuildOptionsDc
+    check_all:     bool,            // checkAllImplementations
     exe_path:      string,          // the output file; the default workspace has it from the command line
     written:       bool,            // the output file was written
     // Compilation.
@@ -105,6 +106,7 @@ Event_Kind :: enum u8 {
     Typechecked,
     Phase,
     Complete,
+    Interface_Instance,
 }
 
 Phase :: enum u32 {
@@ -116,6 +118,7 @@ Phase :: enum u32 {
 Event :: struct {
     kind:     Event_Kind,
     entities: []^check.Entity,
+    instance: check.Instance_Event,
     phase:    Phase,
     failed:   bool,
 }
@@ -238,6 +241,8 @@ next_event :: proc(h: ^Host, ws: ^Workspace) -> Event {
             switch ev {
             case .Typechecked:
                 return {kind = .Typechecked, entities = check.session_typechecked(ws.session)}
+            case .Interface_Instance:
+                return {kind = .Interface_Instance, instance = check.session_instance(ws.session)}
             case .Idle:
                 return {kind = .Phase, phase = .Typechecked_All_We_Can}
             case .Done:
@@ -379,6 +384,9 @@ start :: proc(h: ^Host, ws: ^Workspace) {
     }
     comptime.install(&opts, &h.state)
     ws.session = check.begin(ws.entry, root, &ws.diags, vmem.arena_allocator(&ws.check_arena), opts)
+    if ws.check_all {
+        check.set_check_all(ws.session)
+    }
     h.sessions[ws.session] = ws
     for src in ws.sources[1:] {
         add_source(h, ws, src)

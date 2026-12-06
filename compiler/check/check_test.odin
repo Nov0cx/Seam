@@ -340,7 +340,7 @@ session_events :: proc(t: ^testing.T) {
             }
         case .Idle:
             idles += 1
-        case .Done:
+        case .Done, .Interface_Instance:
         }
     }
     finish(s)

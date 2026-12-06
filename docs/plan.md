@@ -400,7 +400,7 @@ Release packages
 - [x] Polymorphic members (static binding)
 - [x] `#creates` / `#destroys` / `#borrows` directives: syntax and compiler checks (review B)
 - [x] `typeInfo(#interface "X")` and `typeInfo(instance)`
-- [ ] `.InterfaceInstance` build message; `checkAllImplementations(w)`
+- [x] `.InterfaceInstance` build message; `checkAllImplementations(w)`
 - [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
 - [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
@@ -413,6 +413,7 @@ Release packages
 - [ ] The shared type dependency test is on names (`find_independent_decls`, `check/shared_types.odin`): after a `#load`, an `#insert` or a bare `#import` that names the parameters, every name that the interface file does not declare makes a shared type one per instance, also names of other modules
 - [ ] A type mismatch between two instances names the type without the instance ("cannot convert *Handle to *Handle: two types with one name, ..."). Name the instance (`Ref.Buffer`) in the message
 - [ ] `TypeInfoInterface` lists no notes of the procedures and no declarations inside a top-level `#if`; a required constant is found by the form of its value (a type expression), so `B :: A` with a constant `A` is listed as required
+- [ ] `checkAllImplementations`: a module that only a check-only impl imports is lowered into the program; errors in the interface file of a check-only instance are dropped, also errors that only that impl causes there
 - [ ] Run the Linux (WSL) unit tests and suite for the Phase 3 interface work
 
 ### Phase 4: Metaprogramming

@@ -32,6 +32,7 @@ Module :: struct {
     import_dir:     ^ast.Directive, // the import that bound the impl
     import_file:    ^source.Source_File,
     type_info:      ^Instance_Info, // typeInfo of an interface instance, made at its first use
+    check_only:     ^Check_Only,    // an instance and impl of checkAllImplementations: checked, not lowered
 }
 
 @(private)

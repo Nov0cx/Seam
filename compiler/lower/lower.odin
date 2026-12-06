@@ -146,7 +146,7 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
 
 @(private)
 is_implicit :: proc(m: ^check.Module) -> bool {
-    return m != nil && m.implicit
+    return m != nil && (m.implicit || m.check_only != nil)
 }
 
 // A lowerer with a new module in context.allocator. Its maps are in context.temp_allocator.

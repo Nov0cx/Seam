@@ -137,6 +137,7 @@ Compiler_Proc :: enum u8 {
     Begin_Intercept,      // (w: Workspace)
     End_Intercept,        // (w: Workspace)
     Wait_For_Message,     // () -> *Message
+    Check_All_Impls,      // (w: Workspace)
 }
 
 // The Seam name of each #compiler procedure.
@@ -152,6 +153,7 @@ COMPILER_PROC_NAMES := [Compiler_Proc]string{
     .Begin_Intercept      = "compilerBeginIntercept",
     .End_Intercept        = "compilerEndIntercept",
     .Wait_For_Message     = "compilerWaitForMessage",
+    .Check_All_Impls      = "checkAllImplementations",
 }
 
 Cmp_Kind :: enum u8 {
@@ -220,8 +222,8 @@ Block :: struct {
 Inline_Info :: struct {
     callee:     Proc_Ref, // valid when has_callee is true
     has_callee: bool,
-    name:       string,   // IR name when !has_callee
-    debug_name: string,   // display name when !has_callee
+    name:       string, // IR name when !has_callee
+    debug_name: string, // display name when !has_callee
     type:       ^types.Type,
     file:       ^source.Source_File,
     span:       source.Span,
