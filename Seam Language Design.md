@@ -624,6 +624,7 @@ Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 
 | Type | Identity | Example |
 | --- | --- | --- |
+| Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
 | Instance parameters | `$G: X` takes an instance of the interface `X`, given explicitly at the call, not inferred; one procedure instance per instance (decided 2026-12-06) |
 | Shared types | One per interface | `Ref.Color == Real.Color` |
 | Opaque types | One per instance | `Ref.Buffer != Real.Buffer` |
@@ -693,6 +694,14 @@ dot :: (a: $T, b: T) -> T
 | Required polymorphic proc | Yes; each impl is instantiated per `T`; `#modify` is inherited by impls | Compile error at the call: an endless family of procs cannot go in a dispatch table |
 | Polymorphic `#default` proc | Yes | Yes: compiled on the interface side, calling only non-polymorphic members |
 | `$G: Gfx` instance parameter | Yes | Yes |
+
+Rules for static binding:
+
+- The impl gives a required polymorphic procedure as a polymorphic procedure with the same polymorph names in the same order, the same parameter and result names and types, and the same default values. `#signature` copies the signature.
+- The `#modify` of the interface procedure is the `#modify` of the impl procedure. An impl procedure cannot have its own `#modify`.
+- An impl can override a polymorphic `#default` procedure with a polymorphic procedure of the same signature.
+- A polymorphic opaque type (`Cell :: struct($T: Type) #opaque;`) is given by a polymorphic struct or union of the impl with the same parameters. Each of its instances is opaque and one per instance of the interface.
+- An overloaded polymorphic interface procedure is not supported yet.
 
 ```
 // required polymorphic proc with an inherited constraint

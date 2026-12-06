@@ -493,11 +493,6 @@ resolve_interface_member :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool 
         if ie == nil {
             return false // the default body is the procedure
         }
-        if is_poly_proc_type(v.type) {
-            not_supported(c, v.type, "an impl of a polymorphic #default procedure")
-            e.type = types.t_invalid
-            return true
-        }
         resolve_member_proc(c, e, v.type, ie)
         return true
     case ^ast.Struct_Type:
@@ -635,8 +630,7 @@ resolve_member_opaque :: proc(c: ^Checker, e: ^Entity, v: ^ast.Struct_Type) {
         return
     }
     if len(v.poly_params) > 0 {
-        not_supported(c, v, "a polymorphic opaque type")
-        e.type = types.t_invalid
+        resolve_member_poly_opaque(c, e, v)
         return
     }
     ie, ok := find_impl_member(c, e, accept_stub = true)
@@ -676,18 +670,82 @@ has_struct_directive :: proc(v: ^ast.Struct_Type, name: string) -> bool {
     return false
 }
 
-// Marks the struct of an impl as opaque when its interface declares it with #opaque.
-@(private)
-mark_impl_opaque :: proc(e: ^Entity, t: ^types.Type) {
-    inst := e.module != nil ? e.module.instance : nil
-    if inst == nil || e.is_file_private || (t.kind != .Struct && t.kind != .Union) {
+// X :: struct($T: Type) #opaque; in an interface: the impl declares the polymorphic struct or
+// union with the same parameters. Each of its instances is opaque.
+@(private = "file")
+resolve_member_poly_opaque :: proc(c: ^Checker, e: ^Entity, v: ^ast.Struct_Type) {
+    ie, ok := find_impl_member(c, e, accept_stub = false)
+    if !ok {
         return
+    }
+    if ie == nil {
+        report_missing_member(c, e, "opaque type")
+        return
+    }
+    impl_name := e.module.impl_mod.impl_schema.name
+    if ie.kind != .Poly_Struct || ie.poly_struct == nil || !ie.poly_struct.node.has_body {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must be a polymorphic struct or union: the interface '%s' declares a polymorphic opaque type", e.name, impl_name, e.module.iface.name)
+        note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+        e.type = types.t_invalid
+        return
+    }
+    tmpl := ie.poly_struct
+    same := len(tmpl.params) == len(v.poly_params)
+    for f, i in v.poly_params {
+        if !same {
+            break
+        }
+        p := tmpl.params[i]
+        if f.name == nil || f.name.name != p.name {
+            same = false
+            break
+        }
+        is_type := false
+        pt: ^types.Type
+        if f.type != nil {
+            t := check_type(c, f.type)
+            if c.yielded {
+                return
+            }
+            if t == types.t_type {
+                is_type = true
+            } else {
+                pt = t
+            }
+        }
+        same = is_type == p.is_type && pt == p.type && same_default(c, e.file, f.default_value, tmpl.file, p.default_node)
+    }
+    if !same {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must have the parameters of the polymorphic opaque type of the interface '%s'", e.name, impl_name, e.module.iface.name)
+        note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+        e.type = types.t_invalid
+        return
+    }
+    tmpl.opaque = true
+    e.kind = .Poly_Struct
+    e.poly_struct = tmpl
+    e.type = types.t_void
+}
+
+// True when e is a struct of an impl that its interface declares with #opaque.
+@(private)
+is_impl_opaque :: proc(e: ^Entity) -> bool {
+    inst := e.module != nil ? e.module.instance : nil
+    if inst == nil || e.is_file_private {
+        return false
     }
     me, found := inst.export_scope.entities[e.name]
     if !found || me.decl == nil || me.index >= len(me.decl.values) {
-        return
+        return false
     }
-    if s, ok := me.decl.values[me.index].derived.(^ast.Struct_Type); ok && !s.has_body {
+    s, ok := me.decl.values[me.index].derived.(^ast.Struct_Type)
+    return ok && !s.has_body
+}
+
+// Marks the struct of an impl as opaque when its interface declares it with #opaque.
+@(private)
+mark_impl_opaque :: proc(e: ^Entity, t: ^types.Type) {
+    if (t.kind == .Struct || t.kind == .Union) && is_impl_opaque(e) {
         t.opaque_owner = e.module
     }
 }
@@ -698,11 +756,6 @@ mark_impl_opaque :: proc(e: ^Entity, t: ^types.Type) {
 resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^Entity) {
     ie := ie
     e.kind = .Proc
-    if is_poly_proc_type(pt) {
-        not_supported(c, pt, "a polymorphic interface procedure")
-        e.type = types.t_invalid
-        return
-    }
     for d in pt.directives {
         switch d.name {
         case "foreign", "compiler", "intrinsic", "export", "c_variadic", "expand":
@@ -710,6 +763,10 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
             e.type = types.t_invalid
             return
         }
+    }
+    if is_poly_proc_type(pt) {
+        resolve_member_poly_proc(c, e, pt, ie)
+        return
     }
     t := check_proc_type(c, pt, is_def = true)
     if c.yielded {
@@ -783,6 +840,156 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
         return
     }
     e.proc_lit = ie.proc_lit
+}
+
+// A polymorphic procedure of an interface: the member is the polymorphic procedure of the impl,
+// made for each set of polymorph arguments in the impl. The impl procedure has the signature of the
+// interface and inherits its #modify. ie is the impl procedure when the caller found it.
+@(private = "file")
+resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^Entity) {
+    ie := ie
+    if e.overload_set != nil {
+        not_supported(c, pt, "an overloaded polymorphic interface procedure")
+        e.type = types.t_invalid
+        return
+    }
+    lit := ast.new_node(ast.Proc_Lit, pt.span, c.parse_allocator)
+    lit.type = pt
+    itmpl := make_poly_proc_template(c, lit, e.name)
+    if c.yielded {
+        return
+    }
+    optional    := find_proc_directive(pt, "optional")
+    required_if := find_proc_directive(pt, "required_if")
+    required    := false
+    if required_if != nil {
+        if optional == nil {
+            error(c, required_if.span, "'#required_if' needs '#optional'")
+        }
+        flag, ok := check_required_if(c, required_if)
+        if c.yielded {
+            return
+        }
+        required = ok && flag
+    }
+    if ie == nil {
+        ok: bool
+        ie, ok = find_impl_member(c, e, accept_stub = false)
+        if !ok {
+            return
+        }
+    }
+    impl := e.module.impl_mod
+    if ie == nil {
+        if optional == nil {
+            report_missing_member(c, e, "procedure")
+            return
+        }
+        if required {
+            error_in(c, impl.impl_schema.entry_file, impl.impl_schema.directive_span, "the impl '%s' of the interface '%s' does not declare '%s', which is required when its '#required_if' condition is true", impl.impl_schema.name, e.module.iface.name, e.name)
+            note_in(c, e.file, required_if.span, "the condition is here")
+        }
+        e.kind = .Proc
+        e.type = types.t_invalid
+        e.missing_optional = true
+        return
+    }
+    if ie.kind != .Poly_Proc || ie.poly_proc == nil {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must be a polymorphic procedure: the interface '%s' declares one", e.name, impl.impl_schema.name, e.module.iface.name)
+        note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+        e.type = types.t_invalid
+        return
+    }
+    ptmpl := ie.poly_proc
+    ok    := check_poly_member_signature(c, e, itmpl, ie)
+    if c.yielded {
+        return
+    }
+    if ptmpl.modify != nil && ptmpl.modify_from == nil {
+        error_in(c, ie.file, ptmpl.modify.span, "'%s' in the impl '%s' cannot have '#modify': only the interface '%s' gives the '#modify' of its procedures", e.name, impl.impl_schema.name, e.module.iface.name)
+        ok = false
+    }
+    if !ok {
+        e.type = types.t_invalid
+        return
+    }
+    // @Incomplete: a call in the impl that is checked before this member does not run the #modify.
+    if itmpl.modify != nil {
+        ptmpl.modify = itmpl.modify
+        ptmpl.modify_from = itmpl
+    }
+    e.kind = .Poly_Proc
+    e.poly_proc = ptmpl
+    e.type = types.t_void
+}
+
+// The polymorphic impl procedure ie has the signature of the interface template itmpl: the same
+// polymorph names, parameter and result names and types, and default values. Errors point at the impl.
+@(private = "file")
+check_poly_member_signature :: proc(c: ^Checker, e: ^Entity, itmpl: ^Poly_Proc_Template, ie: ^Entity) -> bool {
+    ptmpl := ie.poly_proc
+    pt, ipt := itmpl.lit.type, ptmpl.lit.type
+    impl_name := e.module.impl_mod.impl_schema.name
+    iface     := e.module.iface.name
+    same      := len(pt.params) == len(ipt.params) && len(pt.results) == len(ipt.results) && len(itmpl.poly_names) == len(ptmpl.poly_names)
+    for i in 0 ..< len(itmpl.poly_names) {
+        if !same {
+            break
+        }
+        same = itmpl.poly_names[i] == ptmpl.poly_names[i]
+    }
+    if same {
+        ie_entity := new(Entity, context.temp_allocator)
+        ie_entity^ = {kind = .Poly_Proc, poly_proc = itmpl}
+        it, iok := overload_params(c, ie_entity)
+        if c.yielded {
+            return false
+        }
+        pt_, pok := overload_params(c, ie)
+        if c.yielded {
+            return false
+        }
+        if iok && pok {
+            same = it == pt_
+        } else {
+            for list, k in ([2][]^ast.Field{pt.params, pt.results}) {
+                other := k == 0 ? ipt.params : ipt.results
+                for f, i in list {
+                    g := other[i]
+                    if f.is_poly != g.is_poly || (f.type == nil) != (g.type == nil) || f.type != nil && strip_space(node_text(e.file, f.type)) != strip_space(node_text(ie.file, g.type)) {
+                        same = false
+                    }
+                }
+            }
+        }
+    }
+    if !same {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' does not have the signature of the polymorphic procedure of the interface '%s'", e.name, impl_name, iface)
+        note_in(c, e.file, e.span, "the interface declares '%s' here", e.name)
+        return false
+    }
+    ok := true
+    for f, i in pt.params {
+        g := ipt.params[i]
+        if field_name(f) != field_name(g) || f.is_poly != g.is_poly {
+            error_in(c, ie.file, g.span, "parameter %d of '%s' is '%s' in the impl '%s' and '%s' in the interface '%s'", i + 1, e.name, field_name(g), impl_name, field_name(f), iface)
+            ok = false
+        } else if !same_default(c, e.file, f.default_value, ie.file, g.default_value) {
+            error_in(c, ie.file, g.span, "the default value of the parameter '%s' of '%s' in the impl '%s' is not the one of the interface '%s'", field_name(g), e.name, impl_name, iface)
+            ok = false
+        }
+    }
+    for f, i in pt.results {
+        g := ipt.results[i]
+        if field_name(f) != field_name(g) {
+            error_in(c, ie.file, g.span, "result %d of '%s' is '%s' in the impl '%s' and '%s' in the interface '%s'", i + 1, e.name, field_name(g), impl_name, field_name(f), iface)
+            ok = false
+        }
+    }
+    if !ok {
+        note_in(c, e.file, e.span, "the interface declares '%s' here", e.name)
+    }
+    return ok
 }
 
 // The procedure of the impl declaration ie (a procedure or an overload set) with the type t, or
@@ -959,16 +1166,12 @@ signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_
         error(c, sd.span, "'%s' is not a procedure of the interface '%s'", e.name, inst.iface.name)
         return nil
     }
-    if is_poly_proc_type(pt) {
-        not_supported(c, sd, "'#signature' for a polymorphic procedure")
-        return nil
-    }
     sig  := ast.clone_node(pt, c.parse_allocator).derived.(^ast.Proc_Type)
     // The member directives stay in the interface. The names point at #signature.
     dirs := make([dynamic]^ast.Directive, c.parse_allocator)
     for d in sig.directives {
         switch d.name {
-        case "default", "optional", "required_if":
+        case "default", "optional", "required_if", "modify":
         case:
             append(&dirs, d)
         }

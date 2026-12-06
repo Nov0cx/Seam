@@ -70,7 +70,8 @@ apply_modify :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, c
         _, name := format_instance_names(tmpl.module, tmpl.name, args, context.temp_allocator)
         error(c, call_span, "'#modify' rejected '%s'", name)
     }
-    diag.add(c.diags, .Note, tmpl.file, tmpl.modify.span, "rejected by this #modify")
+    src := tmpl.modify_from != nil ? tmpl.modify_from : tmpl
+    diag.add(c.diags, .Note, src.file, tmpl.modify.span, "rejected by this #modify")
     return nil, false
 }
 
@@ -79,16 +80,17 @@ apply_modify :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, c
 @(private)
 new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg) -> ^Run_Info {
     d   := tmpl.modify
+    src := tmpl.modify_from != nil ? tmpl.modify_from : tmpl
     lit := ast.new_node(ast.Proc_Lit, d.span)
     lit.type = ast.new_node(ast.Proc_Type, d.span)
     lit.body = ast.clone_node(d.block).derived.(^ast.Block)
 
     info := new(Proc_Info)
     info.lit = lit
-    info.file = tmpl.file
-    info.file_scope = tmpl.file_scope
-    info.module = tmpl.module
-    info.scope = new_scope(tmpl.scope)
+    info.file = src.file
+    info.file_scope = src.file_scope
+    info.module = src.module
+    info.scope = new_scope(src.scope)
     info.is_run = true
     info.is_modify = true
 
@@ -100,15 +102,15 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
     for arg, i in args {
         t := arg.is_type ? types.t_type : arg.type
         param_types[i] = types.pointer_to(&c.out.table, t)
-        fields[i + 2] = {name = tmpl.poly_names[i], type = t}
+        fields[i + 2] = {name = src.poly_names[i], type = t}
 
         p := new(Entity)
         p.kind = .Var
         p.state = .Resolved
-        p.name = tmpl.poly_names[i]
+        p.name = src.poly_names[i]
         p.span = d.span
-        p.file = tmpl.file
-        p.module = tmpl.module
+        p.file = src.file
+        p.module = src.module
         p.type = param_types[i]
         p.owner = lit
         params[i] = p
@@ -130,7 +132,7 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
 
     run := new(Run_Info)
     run.node = d
-    run.file = tmpl.file
+    run.file = src.file
     run.info = info
     run.result = out
     run.modify = new(Modify_Call)

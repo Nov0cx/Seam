@@ -44,6 +44,7 @@ Poly_Struct_Template :: struct {
     module:     ^Module,
     no_copy:    bool,
     c_layout:   bool,
+    opaque:     bool, // the impl struct of a polymorphic opaque type of its interface
     params:     []Poly_Struct_Param,
     instances:  [dynamic]Poly_Struct_Instance,
 }
@@ -73,6 +74,8 @@ Poly_Proc_Template :: struct {
     canon_done:  bool,
     modify:      ^ast.Directive, // #modify { }
     modify_runs: [dynamic]^Run_Info,
+    // The #modify of an interface procedure that the impl template inherits: its file and scopes.
+    modify_from: ^Poly_Proc_Template,
 }
 
 @(private)
@@ -670,6 +673,9 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
         t = tmpl.node.is_union ? types.new_union(&c.out.table, disp_name) : types.new_struct(&c.out.table, disp_name)
         t.symbol_name = sym_name
         t.no_copy = tmpl.no_copy
+        if tmpl.opaque {
+            t.opaque_owner = tmpl.module
+        }
         t.file = tmpl.file
         t.span = tmpl.span
         append(&tmpl.instances, Poly_Struct_Instance{args = args, type = t})
@@ -738,6 +744,10 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
                 error(c, d.span, "a procedure can have only one '#modify'")
             }
             modify_dir = d
+        case "default", "optional", "required_if":
+            if c.module == nil || c.module.iface == nil {
+                not_supported(c, d, "this procedure directive")
+            }
         case "foreign":
             error(c, d.span, "a #foreign procedure cannot have a body")
         case "export":

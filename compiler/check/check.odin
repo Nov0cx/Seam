@@ -1061,6 +1061,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             }
             if tmpl != nil {
                 tmpl.span = e.span
+                tmpl.opaque = is_impl_opaque(e)
                 e.kind = .Poly_Struct
                 e.poly_struct = tmpl
                 e.type = types.t_void

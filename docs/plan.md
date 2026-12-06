@@ -397,7 +397,7 @@ Release packages
 - [x] Instance identity: interface, impl and all arguments; `#distinct`
 - [x] Type identity: shared types one per interface; opaque types one per instance; no implicit conversion between instances
 - [x] `#interface "X"` as a value and as a constraint `$G: Gfx`
-- [ ] Polymorphic members (static binding)
+- [x] Polymorphic members (static binding)
 - [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
 - [ ] `typeInfo(#interface "X")` and `typeInfo(instance)`
 - [ ] `.InterfaceInstance` build message; `checkAllImplementations(w)`
