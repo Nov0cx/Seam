@@ -22,6 +22,8 @@ Interface_Schema :: struct {
     root:           ^ast.File, // the syntax tree for the first instance; the next instances parse the file again
     directive_span: source.Span,
     params:         []Module_Param,
+    independent:    Shared_Independent, // shared declarations that are one per interface
+    shared_types:   map[string]^Entity, // their entities in the first instance that declares them
 }
 
 // The entry file of an impl: the name and the parameters of #implements.
@@ -313,6 +315,7 @@ extract_interface_schema :: proc(c: ^Checker, file: ^source.Source_File) -> ^Int
         root           = root,
         directive_span = d.span,
         params         = params[:],
+        independent    = find_independent_decls(root, params[:], c.universe),
     }
     return s
 }

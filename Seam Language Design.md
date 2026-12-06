@@ -630,6 +630,8 @@ Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 
 Passing a `Ref.Buffer` to a `Real` proc is a compile error, so objects from different backends cannot be mixed by accident.
 
+**Shared types that depend on the instance.** A shared type depends on the instance when its declaration names an interface parameter, `impl`, an opaque type, a required constant, a procedure or another shared type that depends on the instance, or when it is declared inside an `#if`. After a `#load`, an `#insert` or a bare `#import` that names the parameters, a name that the interface file does not declare also counts. Such a type is one per instance, as an opaque type is. The test is on the names in the declaration, so a shared type that uses a parameter is one per instance also when two instances give the parameter the same value.
+
 **Generic over instances.** `#interface "Gfx"` names the interface itself. Used as a constraint, `$G: Gfx` accepts any instance and is instantiated once per instance:
 
 ```
@@ -1410,6 +1412,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Impl parameters | Passed by name at the import together with the interface parameters; names must differ from the interface parameters (decided 2026-12-06) |
 | Interface parameters | `P: Platform` takes an instance of the interface, no default; `#interface "X"` names the interface; `==` compares instances; an instance argument is part of the instance identity (decided 2026-12-06) |
 | Overloaded interface procedures | Each interface overload matches the impl procedure of the same type; other impl overloads are private; no `#signature` for an overloaded name (decided 2026-12-06) |
+| Shared types | One per interface; one per instance when the declaration depends on the instance (names a parameter, an opaque type, a required constant, a procedure or such a type, or is inside an `#if`) (decided 2026-12-06) |
 | Required aggregate constants | A required constant of struct or array type; the impl constant has exactly that type (decided 2026-12-06) |
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |

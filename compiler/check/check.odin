@@ -967,7 +967,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         return
     }
     value := d.values[e.index]
-    if e.owner == nil && e.module != nil && e.module.iface != nil && resolve_interface_member(c, e, d) {
+    if e.owner == nil && e.module != nil && e.module.iface != nil && (resolve_interface_member(c, e, d) || resolve_shared_type(c, e, d)) {
         return
     }
     if sd, is_dir := value.derived.(^ast.Directive); is_dir && sd.name == "signature" {
@@ -1944,7 +1944,12 @@ error :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
 
 @(private)
 mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
-    error(c, span, "cannot convert %s to %s", type_name(from), type_name(to))
+    from_name, to_name := type_name(from), type_name(to)
+    if from_name == to_name {
+        error(c, span, "cannot convert %s to %s: two types with one name, from different declarations or interface instances", from_name, to_name)
+        return
+    }
+    error(c, span, "cannot convert %s to %s", from_name, to_name)
 }
 
 @(private)
