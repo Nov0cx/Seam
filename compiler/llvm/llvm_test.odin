@@ -166,7 +166,7 @@ main :: () {
     testing.expect(t, ok)
 
     // Padding between A (u8) and B (s32), and after C (u8) to align 4: size 12.
-    testing.expect(t, strings.contains(ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Padded", scope: !1, file: !1, size: 96, align: 32`))
+    testing.expect(t, strings.contains(ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Padded", scope: !1, file: !1, line: 1, size: 96, align: 32`))
     testing.expect(t, strings.contains(ll, "private unnamed_addr constant"))
     testing.expect(t, strings.contains(ll, "alloca [12 x i8], align 4"))
     testing.expect(t, strings.contains(ll, "zeroinitializer"))
@@ -1562,8 +1562,10 @@ main :: () {
         `!DILocalVariable(name: "read", arg: 1,`,
         `!DILocalVariable(name: "written", arg: 2,`,
         `!DILocalVariable(name: "n", arg: 3,`,
-        // The by-reference parameter without a slot is declared through a copy of its address.
+        `!DILocalVariable(name: "context",`,
+        // The by-reference parameter without a slot and 'context' are declared through address copies.
         `#dbg_declare(ptr %ref0.addr, `,
+        `#dbg_declare(ptr %ctx.addr, `,
         `!DIExpression(DW_OP_deref)`,
         `!DIGlobalVariable(name: "counter",`,
         `!DICompositeType(tag: DW_TAG_structure_type, name: "Node",`,
@@ -1573,14 +1575,255 @@ main :: () {
         `!DICompositeType(tag: DW_TAG_array_type,`,
         `flags: DIFlagBitField`,
         `!DILexicalBlock(`,
+        `inlinedAt: `,
     }) {
         testing.expectf(t, strings.contains(ll, part), "missing %s", part)
     }
+    // Check declaration file and line on types.
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_enumeration_type, name: "Color",`, "debug_vars.sm", 1)
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Node",`, "debug_vars.sm", 2)
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Bits",`, "debug_vars.sm", 3)
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Big",`, "debug_vars.sm", 4)
     // Sibling blocks each declare their variable; a deferred statement with two exits declares it once.
     testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "inner",`), 2)
     testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "deferred",`), 1)
-    // Only the procedure itself declares the variable of a #force_inline body, not its inlined copy.
+    // LLVM uniques !DILocalVariable for 'hidden', while both hiddenCallee and its inlined copy in main emit #dbg_declare.
     testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "hidden",`), 1)
+    // Verify main contains an inlined #dbg_declare for hiddenCallee's variables.
+    if main_idx := strings.index(ll, "define internal void @seam.main("); main_idx >= 0 {
+        main_body := ll[main_idx:]
+        if end_idx := strings.index(main_body, "\n}\n"); end_idx >= 0 {
+            main_body = main_body[:end_idx]
+        }
+        testing.expect(t, strings.contains(main_body, "#dbg_declare(ptr %s"))
+    } else {
+        testing.fail(t)
+    }
 
     expect_same_as_interp(t, "debug_vars", src, "2\n13 9\n")
+}
+
+// Finds the !N metadata ID of !DIFile(filename: "<filename>", ...) in LLVM IR text.
+@(private = "file")
+find_di_file_id :: proc(ll, filename: string) -> (string, bool) {
+    needle := fmt.tprintf(`!DIFile(filename: "%s"`, filename)
+    rest   := ll
+    for line in strings.split_lines_iterator(&rest) {
+        if strings.contains(line, needle) {
+            if eq := strings.index(line, " = "); eq > 0 {
+                return line[:eq], true
+            }
+        }
+    }
+    return "", false
+}
+
+// Checks that the metadata line containing needle references the !DIFile of filename and line_no.
+@(private = "file")
+expect_di_entry :: proc(t: ^testing.T, ll, needle, filename: string, line_no: int, loc := #caller_location) {
+    file_id, found_file := find_di_file_id(ll, filename)
+    testing.expectf(t, found_file, "missing !DIFile for %s", filename, loc = loc)
+    if !found_file {
+        return
+    }
+    want_file := fmt.tprintf("file: %s, line: %d,", file_id, line_no)
+    rest      := ll
+    for line in strings.split_lines_iterator(&rest) {
+        if strings.contains(line, needle) {
+            testing.expectf(t, strings.contains(line, want_file), "expected %q in %s", want_file, line, loc = loc)
+            return
+        }
+    }
+    testing.expectf(t, false, "missing metadata line %q", needle, loc = loc)
+}
+
+// Debug info for context (including push_context and #c_call), using parameter members,
+// #force_inline variables and inline records (nested, repeated, deferred, cross-file),
+// and declaration file and line of types (struct, union, enum, distinct, poly struct, imported type-only module).
+@(test)
+debug_info_context_using_inline_and_type_locations :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    dir := make_test_dir(t, "debug_full")
+    defer os.remove_all(dir)
+
+    types_mod_dir, _  := os.join_path({dir, "TypesMod"}, context.temp_allocator)
+    helper_mod_dir, _ := os.join_path({dir, "HelperMod"}, context.temp_allocator)
+    testing.expect(t, os.make_directory_all(types_mod_dir) == nil)
+    testing.expect(t, os.make_directory_all(helper_mod_dir) == nil)
+
+    types_mod_path, _  := os.join_path({types_mod_dir, "TypesMod.sm"}, context.temp_allocator)
+    helper_mod_path, _ := os.join_path({helper_mod_dir, "HelperMod.sm"}, context.temp_allocator)
+    main_path, _       := os.join_path({dir, "main.sm"}, context.temp_allocator)
+
+    // Type-only module: no procedures or globals lowered, only a struct type used by main.
+    types_mod_src  := "// line 1\n// line 2\nExported :: struct {\n    Val: s64;\n}\n"
+    helper_mod_src := "addOffset :: (x: s64) -> s64 #force_inline {\n    step := x + 10;\n    return step;\n}\n"
+    main_src       := `#import "TypesMod";
+#import "HelperMod";
+
+#add_context Bias: s64 = 3;
+
+Meter :: #type,distinct s64;
+Choice :: union { I: s64; F: f64; }
+Box :: struct ($T: Type) { Item: T; }
+Vec :: struct { X: s32; Y: s32; }
+PtrOuter :: struct { Tag: u8; using InPtr: *Vec; }
+Big :: struct { A: s64; B: s64; C: s64; }
+
+GlobalCtx: Context = .{ Bias = 50 };
+
+useVal :: (using v: Vec) -> s32 { return X + Y; }
+usePtr :: (using p: *Vec) -> s32 { return X + Y; }
+useNested :: (using po: PtrOuter) -> s32 { return X + Y + cast(s32) Tag; }
+useBigRef :: (using b: Big) -> s64 { return A + C; }
+
+innerInl :: (a: s64) -> s64 #force_inline {
+    if a > 0 {
+        bump := a + 1;
+        return bump;
+    }
+    return 0;
+}
+
+outerInl :: (using v: Vec) -> s64 #force_inline {
+    first := innerInl(cast(s64) X);
+    second := innerInl(cast(s64) Y);
+    return first + second + context.Bias;
+}
+
+cHelper :: (cp: *Context) -> s64 #c_call {
+    res: s64;
+    push_context cp.* {
+        res = context.Bias;
+    }
+    return res;
+}
+
+main :: () {
+    ex := Exported.{ Val = 7 };
+    m: Meter = 4;
+    ch := Choice.{ I = 9 };
+    bx := Box(s32).{ Item = 2 };
+    v := Vec.{ X = 1, Y = 2 };
+    po := PtrOuter.{ Tag = 5, InPtr = *v };
+    big := Big.{ A = 10, B = 20, C = 30 };
+
+    s1 := useVal(v) + usePtr(*v) + useNested(po);
+    s2 := useBigRef(big) + outerInl(v) + addOffset(ex.Val);
+
+    localCtx := Context.{ Bias = 11 };
+    c1, c2, c3: s64;
+    push_context localCtx {
+        c1 = context.Bias;
+    }
+    push_context GlobalCtx {
+        c2 = context.Bias;
+    }
+    push_context Context.{ Bias = 22 } {
+        c3 = context.Bias;
+    }
+    c4 := cHelper(*localCtx);
+
+    print("% % % % % % % % %\n", s1, s2, c1, c2, c3, c4, cast(s64) m, ch.I, bx.Item);
+}
+`
+    testing.expect(t, os.write_entire_file(types_mod_path, transmute([]byte)types_mod_src) == nil)
+    testing.expect(t, os.write_entire_file(helper_mod_path, transmute([]byte)helper_mod_src) == nil)
+    testing.expect(t, os.write_entire_file(main_path, transmute([]byte)main_src) == nil)
+
+    file := source.make_file(main_path, main_src)
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    root := parser.parse_file(file, &diags)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    checked := check.check_file(file, root, &diags, opts = {module_paths = {dir}})
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags))
+    }
+    m := lower.lower_file(file, checked)
+    if err, valid := ir.verify(m); !valid {
+        testing.fail_now(t, err)
+    }
+
+    // Check DWARF metadata.
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .DWARF})
+    testing.expect(t, ok)
+
+    for part in ([?]string{
+        // Declaration files and lines for types and fields.
+        `!DIFile(filename: "TypesMod.sm",`,
+        `!DIFile(filename: "HelperMod.sm",`,
+        `!DICompositeType(tag: DW_TAG_structure_type, name: "Exported",`,
+        `line: 3,`,
+        `!DIDerivedType(tag: DW_TAG_member, name: "Val",`,
+        `!DIDerivedType(tag: DW_TAG_typedef, name: "Meter",`,
+        `!DICompositeType(tag: DW_TAG_union_type, name: "Choice",`,
+        `!DICompositeType(tag: DW_TAG_structure_type, name: "Box(s32)",`,
+        `!DIDerivedType(tag: DW_TAG_member, name: "Bias",`,
+        // Using parameter members with offset and deref expressions.
+        `!DILocalVariable(name: "X",`,
+        `!DILocalVariable(name: "Y",`,
+        `!DILocalVariable(name: "A",`,
+        `!DILocalVariable(name: "C",`,
+        `!DIExpression(DW_OP_plus_uconst, 4)`,
+        `!DIExpression(DW_OP_deref, DW_OP_plus_uconst, 4)`,
+        `!DIExpression(DW_OP_plus_uconst, 8, DW_OP_deref, DW_OP_plus_uconst, 4)`,
+        `!DIExpression(DW_OP_deref, DW_OP_plus_uconst, 16)`,
+        // Context variables (entry, push_context copy/local/global/ptr).
+        `!DILocalVariable(name: "context",`,
+        `#dbg_declare(ptr %ctx.addr,`,
+        `#dbg_declare(ptr %dbg.g`,
+        // Inlined variables and inline records (nested + cross-file).
+        `!DILocalVariable(name: "bump",`,
+        `!DILocalVariable(name: "first",`,
+        `!DILocalVariable(name: "second",`,
+        `!DILocalVariable(name: "step",`,
+        `inlinedAt: `,
+    }) {
+        testing.expectf(t, strings.contains(ll, part), "missing %s", part)
+    }
+
+    // Verify exact declaration file and line on every type and field (including type-only imported module and #add_context).
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Exported",`, "TypesMod.sm", 3)
+    expect_di_entry(t, ll, `!DIDerivedType(tag: DW_TAG_member, name: "Val",`, "TypesMod.sm", 4)
+    expect_di_entry(t, ll, `!DIDerivedType(tag: DW_TAG_member, name: "Bias",`, "main.sm", 4)
+    expect_di_entry(t, ll, `!DIDerivedType(tag: DW_TAG_typedef, name: "Meter",`, "main.sm", 6)
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_union_type, name: "Choice",`, "main.sm", 7)
+    expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Box(s32)",`, "main.sm", 8)
+    expect_di_entry(t, ll, `!DILocalVariable(name: "step",`, "HelperMod.sm", 2)
+
+    // Interpreter oracle.
+    expected := "14 65 11 50 22 11 4 9 2\n"
+    interp_diags: diag.Diagnostics
+    diag.init(&interp_diags)
+    interp_out := strings.builder_make()
+    if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out)) {
+        testing.fail_now(t, diag.to_string(&interp_diags))
+    }
+    testing.expect_value(t, strings.to_string(interp_out), expected)
+
+    // Native build and run (CodeView on Windows, DWARF on Linux) in debug and release modes.
+    if _, _, clang_err := find_clang("", context.temp_allocator); clang_err == "" {
+        ext := ODIN_OS == .Windows ? ".exe" : ""
+        for release in ([?]bool{false, true}) {
+            mode        := release ? "rel" : "dbg"
+            exe_path, _ := os.join_path({dir, fmt.tprintf("debug_full_%s%s", mode, ext)}, context.temp_allocator)
+            bdiags: diag.Diagnostics
+            diag.init(&bdiags)
+            err_msg, bok := build_module(m, &bdiags, Build_Options{output_path = exe_path, release = release})
+            if !bok {
+                testing.fail_now(t, bdiags.error_count > 0 ? diag.to_string(&bdiags) : err_msg)
+            }
+            state, stdout, stderr, exec_err := os.process_exec({command = {exe_path}}, context.temp_allocator)
+            if exec_err != nil || state.exit_code != 0 {
+                testing.fail_now(t, fmt.tprintf("run failed (%d): %s", state.exit_code, string(stderr)))
+            }
+            actual, _ := strings.replace_all(string(stdout), "\r\n", "\n", context.temp_allocator)
+            testing.expect_value(t, actual, expected)
+        }
+    }
 }

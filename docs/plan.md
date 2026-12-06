@@ -331,9 +331,9 @@ Release packages
   - [x] LLVM: C calling convention and struct passing rules for Windows x64 and System V; C helper files for run tests
   - [x] `#c_layout`, `#bits N` with the target C bitfield layout
 - [x] Debug info: locals, parameters and types in LLVM debug metadata. Also globals, lexical scopes and procedure types. Debug builds only. Seam IR keeps the scopes and the declaration of each variable; `llvm/debug.odin` writes the metadata
-  - [ ] `context` and the members that a `using` parameter brings in are not variables
-  - [ ] A `#force_inline` body has no variables in the caller, and the caller has no inline record
-  - [ ] Types have no declaration file and line
+  - [x] `context` (including `push_context`) and the members that a `using` parameter brings in are variables (`Debug_Var` with byte offsets and dereference steps)
+  - [x] A `#force_inline` body has variables and inline records (`inlinedAt`) in the caller
+  - [x] Types and their fields have declaration file and line
 
 ### Phase 1 open issues
 

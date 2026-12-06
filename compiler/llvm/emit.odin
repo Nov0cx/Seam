@@ -57,9 +57,17 @@ dispose_module :: proc(em: Emitted_Module) {
 
 @(private)
 Loc_Key :: struct {
-    scope: llvmc.MetadataRef,
-    line:  int,
-    col:   int,
+    scope:      llvmc.MetadataRef,
+    inlined_at: llvmc.MetadataRef,
+    line:       int,
+    col:        int,
+}
+
+@(private)
+Inline_SP_Key :: struct {
+    file: ^source.Source_File,
+    span: source.Span,
+    name: string,
 }
 
 @(private = "file")
@@ -102,51 +110,53 @@ Sig_Attr :: struct {
 
 @(private)
 Emitter :: struct {
-    m:             ^lir.Module,
-    opts:          Emit_Options,
-    names:         bool,
-    ctx:           llvmc.ContextRef,
-    mod:           llvmc.ModuleRef,
-    b:             llvmc.BuilderRef,
-    t_void:        llvmc.TypeRef,
-    t_i1:          llvmc.TypeRef,
-    t_i8:          llvmc.TypeRef,
-    t_i32:         llvmc.TypeRef,
-    t_i64:         llvmc.TypeRef,
-    t_f32:         llvmc.TypeRef,
-    t_f64:         llvmc.TypeRef,
-    t_ptr:         llvmc.TypeRef,
-    attr_kinds:    [Attr_Kind]u32,
-    fn_types:      []llvmc.TypeRef, // by lir.Sig_Ref
-    sig_attrs:     [][]Sig_Attr,    // by lir.Sig_Ref
-    globals:       []llvmc.ValueRef,
-    procs:         []llvmc.ValueRef,
-    pause:         llvmc.ValueRef,
-    pause_type:    llvmc.TypeRef,
+    m:                ^lir.Module,
+    opts:             Emit_Options,
+    names:            bool,
+    ctx:              llvmc.ContextRef,
+    mod:              llvmc.ModuleRef,
+    b:                llvmc.BuilderRef,
+    t_void:           llvmc.TypeRef,
+    t_i1:             llvmc.TypeRef,
+    t_i8:             llvmc.TypeRef,
+    t_i32:            llvmc.TypeRef,
+    t_i64:            llvmc.TypeRef,
+    t_f32:            llvmc.TypeRef,
+    t_f64:            llvmc.TypeRef,
+    t_ptr:            llvmc.TypeRef,
+    attr_kinds:       [Attr_Kind]u32,
+    fn_types:         []llvmc.TypeRef, // by lir.Sig_Ref
+    sig_attrs:        [][]Sig_Attr,    // by lir.Sig_Ref
+    globals:          []llvmc.ValueRef,
+    procs:            []llvmc.ValueRef,
+    pause:            llvmc.ValueRef,
+    pause_type:       llvmc.TypeRef,
     // Profile and debug metadata.
-    prof_kind:     u32,
-    prof_likely:   llvmc.ValueRef,
-    prof_unlikely: llvmc.ValueRef,
-    debug_enabled: bool,
-    dib:           llvmc.DIBuilderRef,
-    source_files:  [dynamic]^source.Source_File,
-    file_index:    map[^source.Source_File]int,
-    file_mds:      []llvmc.MetadataRef,
-    proc_sps:      []llvmc.MetadataRef,
-    locs:          map[Loc_Key]llvmc.MetadataRef,
-    di_cu:         llvmc.MetadataRef,
-    di_types:      map[^types.Type]llvmc.MetadataRef,
-    di_names:      map[string]int, // the unique names of the composite types
+    prof_kind:        u32,
+    prof_likely:      llvmc.ValueRef,
+    prof_unlikely:    llvmc.ValueRef,
+    debug_enabled:    bool,
+    dib:              llvmc.DIBuilderRef,
+    di_file:          llvmc.MetadataRef,
+    di_files:         map[^source.Source_File]llvmc.MetadataRef,
+    proc_sps:         []llvmc.MetadataRef,
+    inline_sps:       map[Inline_SP_Key]llvmc.MetadataRef,
+    locs:             map[Loc_Key]llvmc.MetadataRef,
+    di_cu:            llvmc.MetadataRef,
+    di_types:         map[^types.Type]llvmc.MetadataRef,
+    di_names:         map[string]int, // the unique names of the composite types
     // The current procedure.
-    p:             ^lir.Proc,
-    proc_idx:      int,
-    fn:            llvmc.ValueRef,
-    regs:          []llvmc.ValueRef,
-    slots:         []llvmc.ValueRef,
-    blocks:        []llvmc.BasicBlockRef,
-    scope_mds:     []llvmc.MetadataRef, // debug info: by lir.Scope_Id
-    entry_term:    llvmc.ValueRef,      // the terminator of the entry block
-    skip_ret:      bool,                // a guaranteed tail call returned; the Ret after it is not needed
+    p:                ^lir.Proc,
+    proc_idx:         int,
+    fn:               llvmc.ValueRef,
+    regs:             []llvmc.ValueRef,
+    slots:            []llvmc.ValueRef,
+    blocks:           []llvmc.BasicBlockRef,
+    scope_mds:        []llvmc.MetadataRef,   // debug info: by lir.Scope_Id
+    scope_inlined_at: []llvmc.MetadataRef,   // debug info: inlinedAt location by lir.Scope_Id
+    scope_files:      []^source.Source_File, // debug info: source file by lir.Scope_Id
+    entry_term:       llvmc.ValueRef,        // the terminator of the entry block
+    skip_ret:         bool,                  // a guaranteed tail call returned; the Ret after it is not needed
 }
 
 // Makes the Lowered IR of m and builds the LLVM module from it. Returns ok == false if the entry
@@ -157,6 +167,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
     cg_opts := codegen.Options{
         target         = opts.c_target,
         checks         = !opts.release,
+        debug          = opts.emit_debug && m.file != nil,
         entry_point    = opts.emit_entry_point,
         shared_library = opts.shared_library,
     }
@@ -185,8 +196,8 @@ emit_lir :: proc(m: ^lir.Module, opts: Emit_Options) -> Emitted_Module {
         m             = m,
         opts          = opts,
         names         = !opts.discard_names,
-        source_files  = make([dynamic]^source.Source_File, context.temp_allocator),
-        file_index    = make(map[^source.Source_File]int, context.temp_allocator),
+        di_files      = make(map[^source.Source_File]llvmc.MetadataRef, context.temp_allocator),
+        inline_sps    = make(map[Inline_SP_Key]llvmc.MetadataRef, context.temp_allocator),
         locs          = make(map[Loc_Key]llvmc.MetadataRef, context.temp_allocator),
         di_types      = make(map[^types.Type]llvmc.MetadataRef, context.temp_allocator),
         di_names      = make(map[string]int, context.temp_allocator),
@@ -206,7 +217,6 @@ emit_lir :: proc(m: ^lir.Module, opts: Emit_Options) -> Emitted_Module {
     defer llvmc.DisposeBuilder(e.b)
 
     init_types(&e)
-    collect_source_files(&e)
     declare_sigs(&e)
     declare_globals(&e)
     declare_procs(&e)
@@ -274,24 +284,6 @@ init_types :: proc(e: ^Emitter) {
 }
 
 // The source files with debug information: the module file first.
-@(private = "file")
-collect_source_files :: proc(e: ^Emitter) {
-    add_file :: proc(e: ^Emitter, f: ^source.Source_File) {
-        if f == nil || f in e.file_index {
-            return
-        }
-        e.file_index[f] = len(e.source_files)
-        append(&e.source_files, f)
-    }
-    add_file(e, e.m.file)
-    for g in e.m.globals {
-        add_file(e, g.file)
-    }
-    for p in e.m.procs {
-        add_file(e, p.file)
-    }
-}
-
 // The LLVM type of a machine type.
 @(private)
 ty :: proc(e: ^Emitter, t: lir.Type) -> llvmc.TypeRef {

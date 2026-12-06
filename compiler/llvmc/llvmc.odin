@@ -180,6 +180,7 @@ DwarfTypeEncoding :: enum u32 {
 DW_TAG_STRUCTURE_TYPE :: 0x13
 DW_TAG_UNION_TYPE     :: 0x17
 DW_OP_DEREF           :: 0x06
+DW_OP_PLUS_UCONST     :: 0x23
 
 CodeGenOptLevel :: enum u32 {
     None,
