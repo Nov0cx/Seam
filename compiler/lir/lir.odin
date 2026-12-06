@@ -419,11 +419,9 @@ emit :: proc(m: ^Module, p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
     if i.n_dst > 0 {
         i.dst = first
     }
-    if len(i.args) > 0 {
-        args := make([]Value, len(i.args), p.blocks.allocator)
-        copy(args, i.args)
-        i.args = args
-    }
+    args := make([]Value, len(i.args), p.blocks.allocator)
+    copy(args, i.args)
+    i.args = args
     append(&p.blocks[b].instrs, i)
     return i.dst
 }
