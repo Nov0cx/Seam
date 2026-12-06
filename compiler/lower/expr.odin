@@ -1230,14 +1230,16 @@ lower_const_expr :: proc(l: ^Lowerer, n: ^ast.Node, expected_t: ^types.Type) -> 
             return proc_ref(l, e.proc_lit)
         }
         if e != nil && e.aggregate {
-            return lower_const_expr(l, e.decl.values[e.index], e.type)
+            src := check.aggregate_source(e)
+            return lower_const_expr(l, src.decl.values[src.index], e.type)
         }
     case ^ast.Selector:
         if e, is_mod := l.checked.module_selectors[v]; is_mod && e.kind == .Proc {
             return proc_ref(l, e.proc_lit)
         }
         if e, is_mod := l.checked.module_selectors[v]; is_mod && e.aggregate {
-            return lower_const_expr(l, e.decl.values[e.index], e.type)
+            src := check.aggregate_source(e)
+            return lower_const_expr(l, src.decl.values[src.index], e.type)
         }
     case ^ast.Compound_Lit:
         t  := expected_t != nil ? expected_t : type_of(l, n)
@@ -1404,7 +1406,7 @@ inline_proc_call :: proc(l: ^Lowerer, call_node: ^ast.Call, info: ^check.Proc_In
         l.inline_call_span = call_span
     }
 
-    key := Inline_Cache_Key{l.scope, call_node}
+    key           := Inline_Cache_Key{l.scope, call_node}
     entry, cached := l.inline_cache[key]
     if !cached {
         inl := ir.Inline_Info{
@@ -1431,10 +1433,10 @@ inline_proc_call :: proc(l: ^Lowerer, call_node: ^ast.Call, info: ^check.Proc_In
     saved_span   := l.span
     saved_nbc    := l.no_bounds_check
     defer_base   := len(l.defers)
-    l.slots  = entry.slots
+    l.slots = entry.slots
     l.scopes = entry.scopes
-    l.scope  = entry.scope
-    l.span   = info.lit.span
+    l.scope = entry.scope
+    l.span = info.lit.span
     l.no_bounds_check = info.no_bounds_check
 
     append(&l.inline_stack, info.lit)

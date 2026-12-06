@@ -598,8 +598,15 @@ resolve_member_const :: proc(c: ^Checker, e: ^Entity, t: ^types.Type) {
         return
     }
     if ie.aggregate {
-        not_supported(c, e.decl.values[e.index], "a required constant of type %s", type_name(t))
-        e.type = types.t_invalid
+        // No conversion: the impl constant has the type of the interface constant.
+        if ie.type != t {
+            error_in(c, ie.file, ie.span, "'%s' in the impl '%s' has the type %s; the interface '%s' declares %s", e.name, e.module.impl_mod.impl_schema.name, type_name(ie.type), e.module.iface.name, type_name(t))
+            note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+            e.type = types.t_invalid
+            return
+        }
+        e.aggregate = true
+        e.const_impl = ie
         return
     }
     op         := Operand{mode = .Const, type = ie.type, value = ie.value}

@@ -192,9 +192,15 @@ Entity :: struct {
     iface:            ^Interface_Schema, // Interface
     run:              ^Run_Info,         // Const, Var: a #run whose result is global data
     aggregate:        bool,              // Const: a compound literal of constants, without a Value
+    const_impl:       ^Entity,           // Const: a required aggregate constant of an interface; the impl constant gives the value
     notes:            []types.Note,
     changed:          bool, // Var: the procedure assigns to it or takes its address
     missing_optional: bool, // Proc: an #optional interface procedure that the bound impl does not declare
+}
+
+// The entity whose declaration gives the value of the aggregate constant e.
+aggregate_source :: proc(e: ^Entity) -> ^Entity {
+    return e.const_impl != nil ? e.const_impl : e
 }
 
 // A C library from #library (a file path without extension) or #system_library (a name).

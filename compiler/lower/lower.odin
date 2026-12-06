@@ -432,6 +432,7 @@ proc_ref :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> ir.Proc_Ref {
 // The IR global of e. The first use makes it with its initializer.
 @(private)
 global_ref :: proc(l: ^Lowerer, e: ^check.Entity) -> ir.Global {
+    e := check.aggregate_source(e)
     if g, ok := l.globals[e]; ok {
         return g
     }
@@ -1686,7 +1687,7 @@ add_using_debug_vars :: proc(l: ^Lowerer, info: ^check.Proc_Info) {
             cur_t = step.deref ? types.underlying(ft.elem) : ft
         }
         append(&l.p.debug_vars, ir.Debug_Var{
-            info = {
+            info  = {
                 type   = alias.type,
                 name   = alias.name,
                 is_var = true,
@@ -1708,7 +1709,7 @@ lower_push_context :: proc(l: ^Lowerer, v: ^ast.Push_Context) {
     if l.checked.push_aliases[v] {
         ctx = lower_addr(l, v.expr)
     } else {
-        t := l.checked.context_type
+        t         := l.checked.context_type
         s, exists := l.push_ctx_slots[key]
         if !exists {
             s = temp_slot(l, t)
