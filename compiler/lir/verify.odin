@@ -218,8 +218,8 @@ compute_dominators :: proc(v: ^Verifier) {
     append(&stack, Frame{0, 0})
     for len(stack) > 0 {
         top      := &stack[len(stack) - 1]
-        succs, n := successors(p, top.block)
-        if top.next < n {
+        succs, k := successors(p, top.block)
+        if top.next < k {
             s := succs[top.next]
             top.next += 1
             if !visited[s] {
@@ -241,8 +241,8 @@ compute_dominators :: proc(v: ^Verifier) {
         list.allocator = context.temp_allocator
     }
     for b in rpo {
-        succs, n := successors(p, b)
-        for s in succs[:n] {
+        succs, k := successors(p, b)
+        for s in succs[:k] {
             append(&preds[s], b)
         }
     }
@@ -551,8 +551,8 @@ verify_instr :: proc(v: ^Verifier, bi, ii: int, instr: Instr) {
             verror(v, "%s: %d values for %d results", loc, len(instr.args), len(results))
             return
         }
-        for t, i in results {
-            expect(v, loc, instr, i, t)
+        for rt, i in results {
+            expect(v, loc, instr, i, rt)
         }
     }
 }
