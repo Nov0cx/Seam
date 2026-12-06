@@ -491,9 +491,12 @@ compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_tim
 
 **Resources.** A resource such as a buffer is an opaque type. The create proc returns `*T` and takes `allocator := context.Allocator`. The impl keeps the allocator in the object, so the destroy proc takes none. User code reads public data of a resource through interface procs.
 
+**Constants and aliases.** In an interface, `X :: T;` with a type `T` that is not a `struct`, `enum`, `enum_flags` or `union` literal is a required constant of type `T`. A shared type alias is written `X :: #type T;`. A constant with a value (`MAX_LAYERS :: 8;`) is a shared constant: the impl does not declare it.
+
 **Rules**
 
 - Default procs may only use interface members, never impl internals.
+- An impl cannot declare a shared member (type, alias or constant) of its interface.
 - Compile-time procs let each impl bring its own toolchain: `#run Gfx.compileShader(...)` produces SPIR-V, DXIL or MSL depending on the bound impl.
 - Interface files may use `#insert`, but only to produce declarations (see Metaprogramming).
 
@@ -535,7 +538,9 @@ createBuffer :: (device: *Device, size: u64, usage: BufferUsage, allocator := co
 | `#on_unselect ()` | Runs on `Gfx.unselect()`, after the leak check |
 | `#forward inner` | Wrapper impls: copy constants and alias types from another instance |
 
-**Impl parameters.** An impl can take its own parameters, including another instance of the same interface. This allows generic wrapper impls:
+**`#exists(name)`** is a constant `bool`: true when `name` (an identifier or a selector such as `P.vulkanCreateSurface`) names a declaration. An optional proc that the bound impl omits does not exist.
+
+**Impl parameters.** An impl can take its own parameters, including another instance of the same interface. The import passes them by name together with the interface parameters: `#import "Gfx"(impl = "Trace", inner = Real)`. An impl parameter cannot have the name of an interface parameter. This allows generic wrapper impls:
 
 ```
 #implements Gfx, "Trace"(inner: Gfx);
@@ -1375,6 +1380,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
 | Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
 | Impl lookup | By file or folder name |
+| Required constants | In an interface, `X :: T;` with a type that is not a `struct`, `enum`, `enum_flags` or `union` literal is a required constant; a shared alias is `X :: #type T;`; `X :: value;` is a shared constant (decided 2026-12-06) |
+| Impl parameters | Passed by name at the import together with the interface parameters; names must differ from the interface parameters (decided 2026-12-06) |
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |
 | Partial types | None. An interface has shared and opaque types. A resource is opaque: the create proc returns `*T` and takes `allocator := context.Allocator`; the impl keeps the allocator in the object; public data is read through interface procs |
