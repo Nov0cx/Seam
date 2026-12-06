@@ -384,17 +384,17 @@ Release packages
 
 - [x] Module folders: `<Name>.smi` interface; impls by file or folder name
 - [x] `#interface Name(params)`; parameters visible to the interface and every impl
-  - [ ] Interface-typed parameters (`P: Platform`, impl parameter `inner: Gfx`): with `#interface "X"` as a value
+  - [x] Interface-typed parameters (`P: Platform`, impl parameter `inner: Gfx`): with `#interface "X"` as a value
 - [x] Member kinds: shared type, opaque type, required constant, required proc, `#default` proc, `#optional` with `#required_if`, `#compile_time` proc
   - [x] `X :: T;` is a required constant; a shared alias is `X :: #type T;`
   - [x] Opaque types: code outside the impl uses only pointers (selectors, `.*`, literals, `sizeOf`, values, polymorphic type arguments)
-  - [ ] Overloaded interface procedures; required constants of struct or array type
+  - [x] Overloaded interface procedures; required constants of struct or array type
 - [x] `#implements Interface, "name"`; name matches the file or folder; impl parameters
 - [x] Exact signature check of each required member; `#signature` shorthand (review E); sealed impls
 - [x] `#where` gates; `#exists`
 - [x] Static binding at the import: `impl = "x"` or a build constant
   - [ ] `#dynamic` binding (a later phase)
-- [ ] Instance identity: interface, impl and all arguments; `#distinct`
+- [x] Instance identity: interface, impl and all arguments; `#distinct`
 - [ ] Type identity: shared types one per interface; opaque types one per instance; no implicit conversion between instances
 - [ ] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [ ] Polymorphic members (static binding)

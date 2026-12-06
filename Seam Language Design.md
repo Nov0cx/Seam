@@ -491,7 +491,9 @@ compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_tim
 
 **Resources.** A resource such as a buffer is an opaque type. The create proc returns `*T` and takes `allocator := context.Allocator`. The impl keeps the allocator in the object, so the destroy proc takes none. User code reads public data of a resource through interface procs.
 
-**Constants and aliases.** In an interface, `X :: T;` with a type `T` that is not a `struct`, `enum`, `enum_flags` or `union` literal is a required constant of type `T`. A shared type alias is written `X :: #type T;`. A constant with a value (`MAX_LAYERS :: 8;`) is a shared constant: the impl does not declare it.
+**Constants and aliases.** In an interface, `X :: T;` with a type `T` that is not a `struct`, `enum`, `enum_flags` or `union` literal is a required constant of type `T`. A shared type alias is written `X :: #type T;`. A constant with a value (`MAX_LAYERS :: 8;`) is a shared constant: the impl does not declare it. A required constant can have a struct or array type (`ORIGIN :: Point;`); the impl constant then has exactly that type, without conversion.
+
+**Overloaded procedures.** An interface can declare several procedures with one name and different parameter types. The impl gives each one with the same type. Other impl procedures with the name are private to the impl. `#signature` is not allowed for a name with more than one procedure, in the interface or in the impl.
 
 **Rules**
 
@@ -501,6 +503,8 @@ compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_tim
 - Interface files may use `#insert`, but only to produce declarations (see Metaprogramming).
 
 **Dependencies between interfaces are explicit.** An interface that needs another one takes it as a parameter. There is no implicit "the program's Platform".
+
+**Interface parameters.** A parameter whose type is an interface (`P: Platform`, `Net: #interface "Net"`) takes an instance of that interface. It has no default value. In the interface and its impls, the parameter is the instance: `P.Window`, `P.openWindow(...)`, `#exists(P.x)`. `==` and `!=` on two instances are constant: true when they are the same instance. An interface cannot take an instance of itself, also not through other interfaces. An impl parameter can have the type of its own interface by name (`inner: Gfx`).
 
 ```
 Plat :: #import "Platform"(impl = "win32");
@@ -1404,6 +1408,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Impl lookup | By file or folder name |
 | Required constants | In an interface, `X :: T;` with a type that is not a `struct`, `enum`, `enum_flags` or `union` literal is a required constant; a shared alias is `X :: #type T;`; `X :: value;` is a shared constant (decided 2026-12-06) |
 | Impl parameters | Passed by name at the import together with the interface parameters; names must differ from the interface parameters (decided 2026-12-06) |
+| Interface parameters | `P: Platform` takes an instance of the interface, no default; `#interface "X"` names the interface; `==` compares instances; an instance argument is part of the instance identity (decided 2026-12-06) |
+| Overloaded interface procedures | Each interface overload matches the impl procedure of the same type; other impl overloads are private; no `#signature` for an overloaded name (decided 2026-12-06) |
+| Required aggregate constants | A required constant of struct or array type; the impl constant has exactly that type (decided 2026-12-06) |
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |
 | Partial types | None. An interface has shared and opaque types. A resource is opaque: the create proc returns `*T` and takes `allocator := context.Allocator`; the impl keeps the allocator in the object; public data is read through interface procs |
