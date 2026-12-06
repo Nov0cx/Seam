@@ -152,12 +152,14 @@ gen_div_rem :: proc(g: ^Gen, instr: ir.Instr) {
     // A constant divisor needs fewer checks.
     need_zero_check := true
     need_ovf_check  := signed
+    const_m1        := false
     if c, is_const := instr.args[1].(ir.Const_Int); is_const {
         bits := uint(base.size * 8)
         mask := bits == 64 ? ~u64(0) : (u64(1) << bits) - 1
         raw  := u64(c.value) & mask
         need_zero_check = raw == 0
         need_ovf_check = signed && raw == mask
+        const_m1 = need_ovf_check
     }
     lhs := val(g, instr.args[0], base)
     rhs := val(g, instr.args[1], base)
@@ -177,9 +179,11 @@ gen_div_rem :: proc(g: ^Gen, instr: ir.Instr) {
         case 4:
             min_val = i64(min(i32))
         }
-        is_min   := cmp(g, .Eq, mt, lhs, lir.Const_Int{min_val})
-        is_m1    := cmp(g, .Eq, mt, rhs, lir.Const_Int{-1})
-        overflow := emit(g, {op = .And, type = lir.I8, args = {is_min, is_m1}})
+        overflow := cmp(g, .Eq, mt, lhs, lir.Const_Int{min_val})
+        if !const_m1 {
+            is_m1 := cmp(g, .Eq, mt, rhs, lir.Const_Int{-1})
+            overflow = emit(g, {op = .And, type = lir.I8, args = {overflow, is_m1}})
+        }
         // min / 1 is min and min % 1 is 0.
         rhs = emit(g, {op = .Select, type = mt, args = {overflow, lir.Const_Int{1}, rhs}})
     }
