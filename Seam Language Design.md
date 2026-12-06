@@ -626,10 +626,7 @@ Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 
 | Type | Identity | Example |
 | --- | --- | --- |
-| Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
-| Interface type info | `typeInfo(#interface "X")` gives `*TypeInfoInterface` from the interface file alone (signatures as text); `typeInfo(instance)` gives `*TypeInfoInterfaceInstance` with impl name, arguments and required constant values (decided 2026-12-06) |
-| Instance parameters | `$G: X` takes an instance of the interface `X`, given explicitly at the call, not inferred; one procedure instance per instance (decided 2026-12-06) |
-| Shared types | One per interface | `Ref.Color == Real.Color` |
+| Shared types | One per interface; one per instance when the declaration depends on the instance | `Ref.Color == Real.Color` |
 | Opaque types | One per instance | `Ref.Buffer != Real.Buffer` |
 | Polymorphic types over instance types | One per instance | `Ref.TypedBuffer(V) != Real.TypedBuffer(V)` |
 
@@ -1141,7 +1138,7 @@ BuildOptions              :: struct { OutputType: BuildOutputType; OutputExecuta
                                       ImportPath: [] string; CompileTimeCommandLine: [] string; }
 BuildOptionsDuringCompile :: struct { DoOutput := true; }
 
-MessageKind               :: enum u32 { Typechecked; Phase; Complete; }
+MessageKind               :: enum u32 { Typechecked; Phase; Complete; InterfaceInstance; }
 Message                   :: struct { Kind: MessageKind; Workspace: Workspace; }
 DeclarationKind           :: enum u32 { Procedure; Type; Constant; Variable; }
 TypecheckedDeclaration    :: struct { Name: string; Kind: DeclarationKind; Type: Type;
@@ -1150,6 +1147,10 @@ MessageTypechecked        :: struct { using Base: Message; Declarations: [] Type
 CompilePhase              :: enum u32 { TypecheckedAllWeCan; PreWriteExecutable; PostWriteExecutable; }
 MessagePhase              :: struct { using Base: Message; Phase: CompilePhase; ExecutableName: string; }
 MessageComplete           :: struct { using Base: Message; Failed: bool; }
+InterfaceArgument         :: struct { Name: string; Value: string; }   // the value as text; an instance gives 'Interface.Impl'
+MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string; ImplNames: [] string;
+                                      Arguments: [] InterfaceArgument;  // interface parameters, then impl parameters
+                                      Location: SourceCodeLocation; }   // the import
 ```
 
 | Procedure | Purpose |
@@ -1164,8 +1165,12 @@ MessageComplete           :: struct { using Base: Message; Failed: bool; }
 | `compilerBeginIntercept(w)`, `compilerEndIntercept(w)` | Start and stop the messages of `w` |
 | `compilerWaitForMessage() -> *Message` | The next message |
 | `hasNote(notes: [] Note, name) -> bool` | True when a note has the name |
+| `checkAllImplementations(w)` | Typechecks every impl of the interfaces that `w` imports |
 
-Phase 3 adds the message `.InterfaceInstance`, sent once per interface import with interface name, impl names, parameters and location, and `checkAllImplementations(w)`, which typechecks every impl, including ones not imported, which catches stale backends in CI. Phase 4 adds the `Code` of each declaration to `.Typechecked`.
+- **`.InterfaceInstance`.** Sent once per interface instance, when the import makes it, before the `.Typechecked` messages of its declarations. Two imports with the same arguments are one instance and give one message; a `#distinct` import gives its own. `ImplNames` has one name under static binding and the listed impls under `#dynamic`.
+- **`checkAllImplementations(w)`.** Typechecks every impl of the interfaces that `w` imports, also the impls that it does not import, so that CI finds impls that no longer compile. After `w` is checked, each impl of the interface folder is checked once for each instance with other arguments: with the interface arguments of the instance and the default values of its own parameters. An impl with a parameter without a default value (a wrapper such as `Trace(inner: Gfx)`) is not checked. An impl whose `#where` is false is not checked and gives no error: it does not build on this host. The errors are errors of `w`. These impls give no messages and no code. Call it before `w` compiles (as `setBuildOptions`) or from code that `w` runs.
+
+Phase 4 adds the `Code` of each declaration to `.Typechecked`.
 
 **Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
@@ -1452,6 +1457,11 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Interface parameters | `P: Platform` takes an instance of the interface, no default; `#interface "X"` names the interface; `==` compares instances; an instance argument is part of the instance identity (decided 2026-12-06) |
 | Overloaded interface procedures | Each interface overload matches the impl procedure of the same type; other impl overloads are private; no `#signature` for an overloaded name (decided 2026-12-06) |
 | Shared types | One per interface; one per instance when the declaration depends on the instance (names a parameter, an opaque type, a required constant, a procedure or such a type, or is inside an `#if`) (decided 2026-12-06) |
+| Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
+| `checkAllImplementations` | Checks every other impl of each instance that the workspace imports, with the interface arguments of the instance and impl parameter defaults; impls without defaults for their parameters and impls with a false `#where` are skipped (decided 2026-12-06) |
+| `.InterfaceInstance` | One message per instance, when the import makes it; `Arguments` as name and text (decided 2026-12-06) |
+| Interface type info | `typeInfo(#interface "X")` gives `*TypeInfoInterface` from the interface file alone (signatures as text); `typeInfo(instance)` gives `*TypeInfoInterfaceInstance` with impl name, arguments and required constant values (decided 2026-12-06) |
+| Instance parameters | `$G: X` takes an instance of the interface `X`, given explicitly at the call, not inferred; one procedure instance per instance (decided 2026-12-06) |
 | Required aggregate constants | A required constant of struct or array type; the impl constant has exactly that type (decided 2026-12-06) |
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |
