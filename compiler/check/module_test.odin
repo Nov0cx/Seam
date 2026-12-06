@@ -85,6 +85,57 @@ expect_project_error :: proc(t: ^testing.T, root, entry_rel: string, substr: str
 }
 
 @(test)
+interface_discovery :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "iface", {
+        // An impl as a file and as a folder with a loaded file.
+        {"modules/Store/Store.smi", "#interface Store(LIMIT := 4);\nCAP :: s64;\nget :: () -> s64;\n"},
+        {"modules/Store/Small.sm", "#implements Store, \"Small\";\nCAP :: LIMIT;\nget :: () -> s64 { return CAP; }\n"},
+        {"modules/Store/Big/Big.sm", "#implements Store, \"Big\";\n#load \"extra.sm\";\nCAP :: LIMIT * 100;\nget :: () -> s64 { return twice(CAP); }\n"},
+        {"modules/Store/Big/extra.sm", "twice :: (x: s64) -> s64 { return 2 * x; }\n"},
+        {"ok.sm", "A :: #import \"Store\"(impl = \"Small\");\nB :: #import \"Store\"(impl = \"Big\", LIMIT = 2);\nX :: A.CAP + B.CAP;\nmain :: () { y := A.get() + B.get(); }\n"},
+        // A folder with an interface and a module file of the same name.
+        {"modules/Both/Both.smi", "#interface Both;\n"},
+        {"modules/Both/Both.sm", "#implements Both, \"Both\";\n"},
+        {"both.sm", "B :: #import \"Both\"(impl = \"Both\");\n"},
+        // The name of #interface is not the folder name.
+        {"modules/Named/Named.smi", "#interface Other;\n"},
+        {"modules/Named/X.sm", "#implements Named, \"X\";\n"},
+        {"named.sm", "N :: #import \"Named\"(impl = \"X\");\n"},
+        // The interface file does not start with #interface.
+        {"modules/Late/Late.smi", "V :: s64;\n#interface Late;\n"},
+        {"modules/Late/X.sm", "#implements Late, \"X\";\nV :: 1;\n"},
+        {"late.sm", "L :: #import \"Late\"(impl = \"X\");\n"},
+        // The impl file does not start with #implements; an impl of another interface.
+        {"modules/Plain/Plain.smi", "#interface Plain;\n"},
+        {"modules/Plain/NoDir.sm", "V :: 1;\n"},
+        {"modules/Plain/Other.sm", "#implements Store, \"Other\";\n"},
+        {"nodir.sm", "P :: #import \"Plain\"(impl = \"NoDir\");\n"},
+        {"other.sm", "P :: #import \"Plain\"(impl = \"Other\");\n"},
+        // 'impl' as an interface parameter; an impl parameter with the name of an interface parameter.
+        {"modules/Param/Param.smi", "#interface Param(impl := 1, N := 2);\n"},
+        {"param.sm", "P :: #import \"Param\"(impl = \"X\");\n"},
+        {"modules/Clash/Clash.smi", "#interface Clash(N := 2);\n"},
+        {"modules/Clash/X.sm", "#implements Clash, \"X\"(N := 3);\n"},
+        {"clash.sm", "C :: #import \"Clash\"(impl = \"X\");\n"},
+        // #where outside an impl.
+        {"where.sm", "#where true;\n"},
+    })
+    defer os.remove_all(root)
+
+    expect_project_ok(t, root, "ok.sm")
+    expect_project_error(t, root, "both.sm", "has both 'Both.smi' and 'Both.sm'")
+    expect_project_error(t, root, "named.sm", "must have the name of its folder")
+    expect_project_error(t, root, "late.sm", "must start with '#interface Late;'")
+    expect_project_error(t, root, "nodir.sm", "must start with '#implements Plain, \"NoDir\";'")
+    expect_project_error(t, root, "other.sm", "this impl is in the folder of the interface 'Plain'")
+    expect_project_error(t, root, "param.sm", "'impl' is the parameter that binds the impl")
+    expect_project_error(t, root, "clash.sm", "has the name of a parameter of the interface 'Clash'")
+    expect_project_error(t, root, "where.sm", "'#where' is only allowed")
+}
+
+@(test)
 module_search_paths_and_precedence :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
 
@@ -121,7 +172,7 @@ main :: () {
         {"std_mods/StdOnly/StdOnly.sm", "V :: 50;\n"},
         {"std_mods/Override/Override.sm", "V :: 3;\n"},
         {"std_mods/OverStd/OverStd.sm", "V :: 3;\n"},
-        // Interface-only module should produce a clear message.
+        // An interface module needs an impl at the import.
         {"app/modules/Iface/Iface.smi", "#interface Iface;\n"},
         {"app/use_iface.sm", "#import \"Iface\";\n"},
         {"app/use_missing.sm", "#import \"DoesNotExist\";\n"},
@@ -133,7 +184,7 @@ main :: () {
     opts         := Options{module_paths = {extra_dir}, std_modules_dir = std_dir}
 
     expect_project_ok(t, root, "app/main.sm", opts)
-    expect_project_error(t, root, "app/use_iface.sm", "interface module 'Iface' (.smi) is not supported yet", opts)
+    expect_project_error(t, root, "app/use_iface.sm", "the interface 'Iface' needs an impl", opts)
     expect_project_error(t, root, "app/use_missing.sm", "cannot find module 'DoesNotExist'", opts)
 }
 
