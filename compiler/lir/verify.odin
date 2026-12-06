@@ -137,9 +137,45 @@ verify_proc :: proc(v: ^Verifier, p: ^Proc) {
             verror(v, "proc %s: parameter register r%d has type %v, the signature %v", p.name, i, p.reg_types[i], param.type)
         }
     }
+    scopes_ok := true
+    for s, i in p.scopes {
+        if int(s.parent) < 0 || int(s.parent) > i {
+            verror(v, "proc %s: the parent of scope %d is not an earlier scope", p.name, i + 1)
+            scopes_ok = false
+        }
+        if s.inlined != nil {
+            if s.inlined.type == nil || s.inlined.type.kind != .Proc {
+                verror(v, "proc %s: inline scope %d has invalid callee type", p.name, i + 1)
+                scopes_ok = false
+            }
+            if s.inlined.has_callee && (int(s.inlined.callee) >= len(v.m.procs) || v.m.procs[s.inlined.callee].linkage == .Foreign) {
+                verror(v, "proc %s: inline scope %d has invalid callee %d", p.name, i + 1, s.inlined.callee)
+            }
+        }
+    }
     for s, i in p.slots {
         if s.size < 1 || !is_pow2(s.align) {
             verror(v, "proc %s: slot s%d has size %d align %d", p.name, i, s.size, s.align)
+        }
+        if s.var.type != nil {
+            if int(s.var.scope) < 0 || int(s.var.scope) > len(p.scopes) {
+                verror(v, "proc %s: slot s%d has invalid scope %d", p.name, i, int(s.var.scope))
+            } else if scopes_ok && s.var.arg > 0 {
+                if pt := scope_proc_type(p, s.var.scope); pt != nil && s.var.arg > len(pt.params) {
+                    verror(v, "proc %s: slot s%d has invalid parameter number %d", p.name, i, s.var.arg)
+                }
+            }
+        }
+    }
+    for dv, i in p.debug_vars {
+        if dv.var.type == nil || dv.var.type.kind == .Void || dv.var.type.kind == .Invalid {
+            verror(v, "proc %s: debug variable %d (%s) has invalid type", p.name, i, dv.var.name)
+        }
+        if int(dv.var.scope) < 0 || int(dv.var.scope) > len(p.scopes) {
+            verror(v, "proc %s: debug variable %d (%s) has invalid scope %d", p.name, i, dv.var.name, int(dv.var.scope))
+        }
+        if int(dv.slot) >= len(p.slots) {
+            verror(v, "proc %s: debug variable %d (%s) base slot s%d out of range", p.name, i, dv.var.name, dv.slot)
         }
     }
 

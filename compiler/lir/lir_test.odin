@@ -3,6 +3,8 @@ package lir
 import "core:strings"
 import "core:testing"
 
+import "seam:compiler/types"
+
 // A module with a C function and a Seam procedure that loops, calls it and returns two parts.
 @(private = "file")
 build_module :: proc() -> (m: ^Module, p: ^Proc, callee: Proc_Ref) {
@@ -118,4 +120,41 @@ verify_errors :: proc(t: ^testing.T) {
         p.blocks[1].instrs[2].args = {callee, param(0), Const_Int{1}, param(2)}
         expect_error(t, m, "the signature is not the signature of puts")
     }
+}
+
+@(test)
+debug_vars_and_inline_scopes :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+
+    table: types.Table
+    types.init(&table)
+    void_fn := types.proc_type(&table, nil, nil)
+    one_arg := types.proc_type(&table, {types.t_s64}, nil)
+
+    m, p, _ := build_module()
+    p.debug_type = void_fn
+    inl := add_inline_scope(p, 0, {}, Inline_Info{name = "helper", type = one_arg})
+    s   := add_slot(p, 8, 8, "x")
+    p.slots[s].var = {type = types.t_s64, name = "x", scope = inl, arg = 1}
+    steps := []Addr_Step{{offset = 8, deref = true}, {offset = 4, deref = false}}
+    append(&p.debug_vars, Debug_Var{var = {type = types.t_s32, name = "Y", scope = inl, deref = true}, slot = s, steps = steps})
+    err, ok := verify(m)
+    testing.expectf(t, ok, "verify: %s", err)
+    text := to_string(m)
+    testing.expect(t, strings.contains(text, "var Y = s1 deref +8 deref +4"), text)
+
+    // Invalid parameter index for inline scope.
+    p.slots[s].var.arg = 2
+    expect_error(t, m, "invalid parameter number 2")
+    p.slots[s].var.arg = 1
+
+    // Out-of-range Debug_Var slot.
+    p.debug_vars[0].slot = Slot(99)
+    expect_error(t, m, "base slot s99 out of range")
+    p.debug_vars[0].slot = s
+
+    // Invalid inline callee reference.
+    add_inline_scope(p, 0, {}, Inline_Info{callee = Proc_Ref(0), has_callee = true, type = void_fn})
+    expect_error(t, m, "invalid callee 0")
 }

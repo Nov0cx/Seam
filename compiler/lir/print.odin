@@ -93,6 +93,21 @@ write_proc :: proc(b: ^strings.Builder, m: ^Module, p: ^Proc) {
         }
         strings.write_byte(b, '\n')
     }
+    for dv in p.debug_vars {
+        fmt.sbprintf(b, "    var %s = s%d", dv.var.name, dv.slot)
+        if dv.var.deref {
+            strings.write_string(b, " deref")
+        }
+        for step in dv.steps {
+            if step.offset != 0 {
+                fmt.sbprintf(b, " +%d", step.offset)
+            }
+            if step.deref {
+                strings.write_string(b, " deref")
+            }
+        }
+        strings.write_byte(b, '\n')
+    }
     for block, i in p.blocks {
         fmt.sbprintf(b, "b%d:\n", i)
         for instr in block.instrs {
