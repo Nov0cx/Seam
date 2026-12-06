@@ -165,10 +165,10 @@ main :: () {
     ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, emit_debug = true, debug_format = .CodeView})
     testing.expect(t, ok)
 
-    // Explicit padding between a (u8) and b (s32), plus trailing padding after c (u8) to align 4 -> size 12.
-    testing.expect(t, strings.contains(ll, "%struct.Padded = type <{ i8, [3 x i8], i32, i8, [3 x i8] }>"))
+    // Padding between A (u8) and B (s32), and after C (u8) to align 4: size 12.
+    testing.expect(t, strings.contains(ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Padded", scope: !1, file: !1, size: 96, align: 32`))
     testing.expect(t, strings.contains(ll, "private unnamed_addr constant"))
-    testing.expect(t, strings.contains(ll, "alloca %struct.Padded, align 4"))
+    testing.expect(t, strings.contains(ll, "alloca [12 x i8], align 4"))
     testing.expect(t, strings.contains(ll, "zeroinitializer"))
     testing.expect(t, strings.contains(ll, "define i32 @main()"))
     testing.expect(t, strings.contains(ll, "call void @seam.main(ptr swiftself %ctx)"))
@@ -245,7 +245,7 @@ main :: () {
     expect(t, ll, "call coldcc i64 @seam.fail(i64 1, ptr swiftself %r0)")
     expect(t, ll, "store ptr @seam.fail.value, ptr")
     expect(t, ll, "define internal i64 @seam.fail.value(i64 %r0, ptr swiftself %r1)")
-    expect(t, ll, "%v = tail call coldcc i64 @seam.fail(i64 %r0, ptr swiftself %r1)")
+    expect(t, ll, "= tail call coldcc i64 @seam.fail(i64 %r0, ptr swiftself %r1)")
 }
 
 // Missing or invalid main procedure reports diagnostics.
@@ -999,13 +999,14 @@ main :: () {
         testing.expect(t, ok)
 
         // Cold attribute on #cold proc and trap declarations.
-        testing.expect(t, strings.contains(ll, "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) #2"))
-        testing.expect(t, strings.contains(ll, "attributes #2 = { cold uwtable }"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) #0"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) #0"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) #0"))
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) #0"))
-        testing.expect(t, strings.contains(ll, "attributes #0 = { cold noreturn }"))
+        testing.expect(t, strings.contains(ll, "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) #0"))
+        testing.expect(t, strings.contains(ll, "attributes #0 = { cold uwtable }"))
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) #2"))
+        // Release builds have no bounds and shift checks, so they do not declare these traps.
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) #2") == debug_mode)
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) #2") == debug_mode)
+        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) #2"))
+        testing.expect(t, strings.contains(ll, "attributes #2 = { cold noreturn }"))
 
         // Branch weights metadata emitted in both debug and release builds.
         testing.expect(t, strings.contains(ll, "!{!\"branch_weights\", i32 2000, i32 1}"))
@@ -1102,7 +1103,7 @@ main :: () {
     })
     testing.expect(t, ok)
 
-    testing.expect(t, strings.contains(ll, `%"struct.TypedBuffer$s32" = type <{`))
+    testing.expect(t, strings.contains(ll, `identifier: "struct.TypedBuffer$s32"`))
     testing.expect(t, strings.contains(ll, `define internal i64 @"seam.id$s64"(i64 %r0, ptr swiftself %r1)`))
     testing.expect(t, strings.contains(ll, `define internal i64 @"seam.bufCount$s32"(ptr %r0, ptr swiftself %r1)`))
     testing.expect(t, strings.contains(ll, `!DISubprogram(name: "id(s64)", linkageName: "seam.id$s64"`))
@@ -1160,12 +1161,12 @@ c_abi_sys_v_signatures :: proc(t: ^testing.T) {
         `declare i32 @check_DI(double, i32, i32)`,
         `declare { <2 x float>, double } @make_FD(i32)`,
         `declare i32 @check_FD(<2 x float>, double, i32)`,
-        `declare void @make_I24(ptr sret(%struct.I24) align 8, i32)`,
-        `declare i32 @check_I24(ptr byval(%struct.I24) align 8, i32)`,
+        `declare void @make_I24(ptr sret([24 x i8]) align 8, i32)`,
+        `declare i32 @check_I24(ptr byval([24 x i8]) align 8, i32)`,
         `declare i32 @check_U4(i32)`,
         `declare void @empty(i32)`,
         `declare signext i8 @small(i8 zeroext, i16 signext, i8 zeroext)`,
-        `declare i64 @many(i64, i64, i64, i64, i64, i64, ptr byval(%struct.I16) align 8, double, double, i64, double, ptr byval(%struct.I16) align 8)`,
+        `declare i64 @many(i64, i64, i64, i64, i64, i64, ptr byval([16 x i8]) align 8, double, double, i64, double, ptr byval([16 x i8]) align 8)`,
     }
     for line in expected {
         testing.expectf(t, strings.contains(ll, line), "missing: %s", line)
@@ -1183,10 +1184,10 @@ c_abi_win64_signatures :: proc(t: ^testing.T) {
     ll, ok := emit_module_text(m, &diags, Emit_Options{c_target = .Win64})
     testing.expect(t, ok)
     expected := []string{
-        `declare void @make_S3(ptr sret(%struct.S3) align 1, i32)`,
+        `declare void @make_S3(ptr sret([3 x i8]) align 1, i32)`,
         `declare i32 @check_S3(ptr, i32)`,
-        `declare void @make_F3(ptr sret(%struct.F3) align 4, i32)`,
-        `declare void @make_DI(ptr sret(%struct.DI) align 8, i32)`,
+        `declare void @make_F3(ptr sret([12 x i8]) align 4, i32)`,
+        `declare void @make_DI(ptr sret([16 x i8]) align 8, i32)`,
         `declare i32 @check_DI(ptr, i32)`,
         `declare i32 @check_U4(i32)`,
         `declare void @empty(i32)`,

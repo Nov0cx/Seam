@@ -4,7 +4,7 @@ package llvm
 import "core:fmt"
 import "core:os"
 
-import "seam:compiler/ir"
+import "seam:compiler/lir"
 import "seam:compiler/llvmc"
 import "seam:compiler/source"
 import "seam:compiler/types"
@@ -34,15 +34,15 @@ init_debug :: proc(e: ^Emitter) {
 
     e.proc_sps = make([]llvmc.MetadataRef, len(e.m.procs), context.temp_allocator)
     for p, i in e.m.procs {
-        if ir.is_foreign(p) {
+        if p.linkage == .Foreign || p.debug_type == nil {
             continue
         }
-        pf      := proc_file(e, p)
-        file    := file_md(e, pf)
-        line    := u32(source.line_col(pf, p.span.lo).line)
-        name    := p.debug_name != "" ? p.debug_name : p.name
-        linkage := p.export ? p.c_name : fmt.tprintf("seam.%s", p.name)
-        e.proc_sps[i] = llvmc.DIBuilderCreateFunction(e.dib, file, raw_data(name), len(name), raw_data(linkage), len(linkage), file, line, di_subroutine(e, p.type), !p.export, true, line, 0, b32(e.opts.release))
+        pf    := proc_file(e, p)
+        file  := file_md(e, pf)
+        line  := u32(source.line_col(pf, p.span.lo).line)
+        name  := p.debug_name != "" ? p.debug_name : p.name
+        local := p.linkage == .Internal
+        e.proc_sps[i] = llvmc.DIBuilderCreateFunction(e.dib, file, raw_data(name), len(name), raw_data(p.name), len(p.name), file, line, di_subroutine(e, p.debug_type), b32(local), true, line, 0, b32(e.opts.release))
     }
 }
 
@@ -73,7 +73,7 @@ di_file :: proc(e: ^Emitter, path: string) -> llvmc.MetadataRef {
 }
 
 @(private = "file")
-proc_file :: proc(e: ^Emitter, p: ^ir.Proc) -> ^source.Source_File {
+proc_file :: proc(e: ^Emitter, p: ^lir.Proc) -> ^source.Source_File {
     return p.file != nil ? p.file : e.m.file
 }
 
@@ -84,7 +84,7 @@ file_md :: proc(e: ^Emitter, f: ^source.Source_File) -> llvmc.MetadataRef {
 
 // The location of span in the current procedure, in the scope s.
 @(private)
-get_loc :: proc(e: ^Emitter, span: source.Span, s: ir.Scope_Id) -> llvmc.MetadataRef {
+get_loc :: proc(e: ^Emitter, span: source.Span, s: lir.Scope_Id) -> llvmc.MetadataRef {
     lc    := source.line_col(proc_file(e, e.p), span.lo)
     scope := e.scope_mds[s]
     key   := Loc_Key{scope, lc.line, lc.col}
@@ -109,47 +109,37 @@ init_proc_scopes :: proc(e: ^Emitter) {
     }
 }
 
-// Declares the variables of the current procedure. The declarations and the copies of the parameter
-// addresses go before br, the branch of the entry block.
+// Declares the variables of the current procedure before term, the terminator of the entry block.
 @(private)
-declare_variables :: proc(e: ^Emitter, br: llvmc.ValueRef) {
+declare_variables :: proc(e: ^Emitter, term: llvmc.ValueRef) {
     for s, i in e.p.slots {
-        if s.is_var {
-            declare_variable(e, br, e.slots[i], s, nil)
-        }
-    }
-    // A by-reference parameter without a slot: the debugger reads the address from a copy.
-    for r in e.p.ref_params {
-        if !r.info.is_var {
+        if s.var.type == nil {
             continue
         }
-        a := llvmc.BuildAlloca(e.ab, e.t_ptr, vname(e, "ref%d.addr", r.index))
-        llvmc.SetAlignment(a, types.POINTER_SIZE)
-        llvmc.BuildStore(e.ab, e.regs[r.index], a)
-        info := r.info
-        info.arg = r.index + 1
-        declare_variable(e, br, a, info, {llvmc.DW_OP_DEREF})
+        // A slot with the address of a by-reference parameter: the debugger reads through it.
+        ops := s.var.deref ? []u64{llvmc.DW_OP_DEREF} : nil
+        declare_variable(e, term, e.slots[i], s.var, ops)
     }
 }
 
 @(private = "file")
-declare_variable :: proc(e: ^Emitter, br, storage: llvmc.ValueRef, s: ir.Slot_Info, ops: []u64) {
+declare_variable :: proc(e: ^Emitter, term, storage: llvmc.ValueRef, v: lir.Var_Info, ops: []u64) {
     pf    := proc_file(e, e.p)
     file  := file_md(e, pf)
-    lc    := source.line_col(pf, s.span.lo)
+    lc    := source.line_col(pf, v.span.lo)
     line  := u32(lc.line)
-    scope := e.scope_mds[s.scope]
-    t     := di_type(e, s.type)
-    v: llvmc.MetadataRef
-    if s.arg > 0 {
-        v = llvmc.DIBuilderCreateParameterVariable(e.dib, scope, raw_data(s.name), len(s.name), u32(s.arg), file, line, t, true, 0)
+    scope := e.scope_mds[v.scope]
+    t     := di_type(e, v.type)
+    md: llvmc.MetadataRef
+    if v.arg > 0 {
+        md = llvmc.DIBuilderCreateParameterVariable(e.dib, scope, raw_data(v.name), len(v.name), u32(v.arg), file, line, t, true, 0)
     } else {
-        v = llvmc.DIBuilderCreateAutoVariable(e.dib, scope, raw_data(s.name), len(s.name), file, line, t, true, 0, 0)
+        md = llvmc.DIBuilderCreateAutoVariable(e.dib, scope, raw_data(v.name), len(v.name), file, line, t, true, 0, 0)
     }
     ops  := ops
     expr := llvmc.DIBuilderCreateExpression(e.dib, raw_data(ops), len(ops))
     loc  := llvmc.DIBuilderCreateDebugLocation(e.ctx, line, u32(lc.col), scope, nil)
-    llvmc.DIBuilderInsertDeclareRecordBefore(e.dib, storage, v, expr, loc, br)
+    llvmc.DIBuilderInsertDeclareRecordBefore(e.dib, storage, md, expr, loc, term)
 }
 
 @(private = "file")
@@ -157,11 +147,12 @@ declare_global_variables :: proc(e: ^Emitter) {
     kind := llvmc.GetMDKindIDInContext(e.ctx, raw_data(string("dbg")), 3)
     expr := llvmc.DIBuilderCreateExpression(e.dib, nil, 0)
     for g, i in e.m.globals {
-        if g.file == nil {
+        if g.file == nil || g.debug_type == nil {
             continue
         }
         line := u32(source.line_col(g.file, g.span.lo).line)
-        gv   := llvmc.DIBuilderCreateGlobalVariableExpression(e.dib, e.di_cu, raw_data(g.name), len(g.name), nil, 0, file_md(e, g.file), line, di_type(e, g.type), true, expr, nil, 0)
+        name := g.debug_name != "" ? g.debug_name : g.name
+        gv   := llvmc.DIBuilderCreateGlobalVariableExpression(e.dib, e.di_cu, raw_data(name), len(name), nil, 0, file_md(e, g.file), line, di_type(e, g.debug_type), true, expr, nil, 0)
         llvmc.GlobalSetMetadata(e.globals[i], kind, gv)
     }
 }
@@ -299,10 +290,15 @@ di_tuple :: proc(e: ^Emitter, results: []^types.Type) -> llvmc.MetadataRef {
 // because a member can point to the type itself.
 @(private = "file")
 di_composite :: proc(e: ^Emitter, t: ^types.Type) -> llvmc.MetadataRef {
-    // The LLVM struct name is unique, also for types with the same name.
-    unique: string
-    if i, ok := e.struct_map[t]; ok {
-        unique = e.structs[i].name
+    // The identifier is unique, also for types with the same name.
+    prefix := t.kind == .Union ? "union" : "struct"
+    key    := fmt.tprintf("%s.%s", prefix, t.symbol_name != "" ? t.symbol_name : (t.name != "" ? t.name : "anon"))
+    unique := key
+    if n, used := e.di_names[key]; used {
+        e.di_names[key] = n + 1
+        unique = fmt.tprintf("%s.%d", key, n + 1)
+    } else {
+        e.di_names[key] = 0
     }
     name  := t.name
     file  := e.file_mds[0]
