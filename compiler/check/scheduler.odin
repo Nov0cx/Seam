@@ -675,6 +675,10 @@ run_run_stmt_task :: proc(c: ^Checker, pr: Pending_Run) {
         check_static_assert(c, pr.directive)
         return
     }
+    if pr.directive.name == "where" {
+        check_where(c, pr)
+        return
+    }
     check_expr(c, pr.directive, nil)
 }
 

@@ -192,6 +192,7 @@ Entity :: struct {
     aggregate:        bool,             // Const: a compound literal of constants, without a Value
     notes:            []types.Note,
     changed:          bool, // Var: the procedure assigns to it or takes its address
+    missing_optional: bool, // Proc: an #optional interface procedure that the bound impl does not declare
 }
 
 // A C library from #library (a file path without extension) or #system_library (a name).
@@ -451,6 +452,8 @@ Checker :: struct {
     source_files:        map[string]^source.Source_File,
     module_schemas:      map[string]Module_Schema,
     module_cache:        map[string]^Module,
+    interface_schemas:   map[string]^Interface_Schema, // by the path of the .smi; nil when the file has errors
+    impl_schemas:        map[string]^Impl_Schema,      // by the path of the impl entry file; nil when it has errors
     distinct_imports:    map[^ast.Directive]^Module,
     all_top_decls:       [dynamic]^Entity,
     import_depth:        int,
@@ -501,6 +504,8 @@ Checker :: struct {
     context_queued:      bool,                  // the Context_Type task exists; later #add_context is an error
     // C interop.
     c_symbols:           map[string]^Proc_Info, // #foreign symbol -> first declaration
+    // Interfaces.
+    signature_lits:      map[^ast.Directive]^ast.Proc_Lit, // name :: #signature { } in an impl
 }
 
 @(private)
@@ -569,6 +574,8 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         source_files        = make(map[string]^source.Source_File),
         module_schemas      = make(map[string]Module_Schema),
         module_cache        = make(map[string]^Module),
+        interface_schemas   = make(map[string]^Interface_Schema),
+        impl_schemas        = make(map[string]^Impl_Schema),
         distinct_imports    = make(map[^ast.Directive]^Module),
         all_top_decls       = make([dynamic]^Entity),
         tasks               = make([dynamic]^Task),
@@ -586,6 +593,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         spec_converts       = make([dynamic]^ast.Node),
         add_contexts        = make([dynamic]Pending_Add_Context),
         c_symbols           = make(map[string]^Proc_Info),
+        signature_lits      = make(map[^ast.Directive]^ast.Proc_Lit),
         allocator           = allocator,
         idle_tasks          = -1,
         typechecked         = make([dynamic]^Entity),
@@ -736,6 +744,15 @@ lookup :: proc(s: ^Scope, name: string) -> Lookup_Result {
                 }
                 level_add(&lv, e, own = true)
             }
+            // An impl sees the parameters and members of its interface after its own names.
+            if inst := scope.module.instance; inst != nil && lv.first == nil {
+                if e, ok := inst.export_scope.entities[name]; ok {
+                    if !is_overloadable(e) {
+                        return {entity = e}
+                    }
+                    level_add(&lv, e, own = true)
+                }
+            }
             for m in scope.imports {
                 if e, ok := m.export_scope.entities[name]; ok {
                     level_add(&lv, e, own = false)
@@ -875,6 +892,9 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
     if e.type == nil {
         e.type = types.t_invalid
     }
+    if e.kind == .Var && !check_opaque_use(c, e.type, e.span) {
+        e.type = types.t_invalid
+    }
     if e.module != nil && e.module.is_root && e.name == "main" && e.kind == .Proc && e.type.kind == .Proc && e.type.c_call {
         span := e.span
         if e.proc_lit != nil && e.decl != nil && e.index < len(e.decl.values) && e.decl.values[e.index] == e.proc_lit {
@@ -920,6 +940,9 @@ resolve_local_entity :: proc(c: ^Checker, e: ^Entity) {
     if e.type == nil {
         e.type = types.t_invalid
     }
+    if e.kind == .Var && !check_opaque_use(c, e.type, e.span) {
+        e.type = types.t_invalid
+    }
     e.state = .Resolved
 }
 
@@ -932,6 +955,16 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         return
     }
     value := d.values[e.index]
+    if e.owner == nil && e.module != nil && e.module.iface != nil && resolve_interface_member(c, e, d) {
+        return
+    }
+    if sd, is_dir := value.derived.(^ast.Directive); is_dir && sd.name == "signature" {
+        lit := signature_lit(c, e, sd)
+        if lit == nil {
+            return
+        }
+        value = lit
+    }
 
     declared: ^types.Type
     if d.type != nil {
@@ -1026,6 +1059,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         if c.yielded {
             return
         }
+        mark_impl_opaque(e, t)
         e.kind = .Type
         e.type = t
         return
@@ -1385,6 +1419,12 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
         if is_def && (d.name == "no_bounds_check" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
             continue
         }
+        if d.name == "default" || d.name == "optional" || d.name == "required_if" {
+            if c.module == nil || c.module.iface == nil {
+                error(c, d.span, "'#%s' is only allowed on a procedure of an interface file (.smi)", d.name)
+            }
+            continue
+        }
         if !is_def && (d.name == "force_inline" || d.name == "cold" || d.name == "export") {
             error(c, d.span, "'#%s' is only allowed on a procedure definition", d.name)
             continue
@@ -1733,6 +1773,9 @@ check_field :: proc(c: ^Checker, f: ^ast.Field, allow_using := false) -> ^types.
     }
     t := check_type(c, f.type)
     if c.yielded {
+        return types.t_invalid
+    }
+    if !check_opaque_use(c, t, f.type.span) {
         return types.t_invalid
     }
     if f.default_value != nil {

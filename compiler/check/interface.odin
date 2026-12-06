@@ -1,0 +1,938 @@
+// Interface files (.smi), impls, static binding at the import and the members of an interface instance.
+package check
+
+import "core:fmt"
+import "core:os"
+import "core:slice"
+import "core:strings"
+
+import "seam:compiler/ast"
+import "seam:compiler/diag"
+import "seam:compiler/source"
+import "seam:compiler/types"
+
+// The implicit parameter of every interface that names the impl.
+IMPL_PARAM :: "impl"
+
+// An interface file: the name and the parameters of #interface.
+Interface_Schema :: struct {
+    name:           string, // the name of the module folder
+    dir:            string, // the module folder, which holds the impls
+    entry_file:     ^source.Source_File,
+    root:           ^ast.File, // the syntax tree for the first instance; the next instances parse the file again
+    directive_span: source.Span,
+    params:         []Module_Param,
+}
+
+// The entry file of an impl: the name and the parameters of #implements.
+Impl_Schema :: struct {
+    name:           string,
+    entry_file:     ^source.Source_File,
+    root:           ^ast.File,
+    directive_span: source.Span,
+    params:         []Module_Param,
+}
+
+// Resolves #import "X"(impl = "Y", ...) of an interface module and returns the interface instance.
+@(private)
+resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_path: string) -> ^Module {
+    smi_file, smi_canon, load_err := load_source_cached(c, smi_path)
+    if load_err != nil {
+        error(c, d.span, "cannot read the interface '%s'", mod_name)
+        return nil
+    }
+    schema, has_schema := c.interface_schemas[smi_canon]
+    if !has_schema {
+        saved_diags := c.diags
+        c.diags = c.out_diags
+        schema = extract_interface_schema(c, smi_file)
+        c.diags = saved_diags
+        c.interface_schemas[smi_canon] = schema
+    }
+    if schema == nil {
+        return nil
+    }
+
+    // The impl: a constant string, given by name.
+    impl_node: ^ast.Node
+    for arg in d.args {
+        fv, is_named := arg.derived.(^ast.Field_Value)
+        if !is_named {
+            continue
+        }
+        if id, is_ident := fv.name.derived.(^ast.Ident); is_ident && id.name == IMPL_PARAM {
+            impl_node = fv.value
+            break
+        }
+    }
+    if impl_node == nil {
+        error(c, d.span, "the interface '%s' needs an impl: '#import \"%s\"(impl = \"Name\")'", mod_name, mod_name)
+        return nil
+    }
+    if dyn, is_dir := impl_node.derived.(^ast.Directive); is_dir && dyn.name == "dynamic" {
+        not_supported(c, impl_node, "'#dynamic' binding")
+        return nil
+    }
+    op := check_expr(c, impl_node, types.t_string)
+    if c.yielded || op.mode == .Invalid {
+        return nil
+    }
+    impl_name, is_str := op.value.(string)
+    if op.mode != .Const || !is_str {
+        error(c, impl_node.span, "the impl of an interface must be a constant string, such as \"Null\"")
+        return nil
+    }
+    impl_path, impl_found := find_impl_entry(schema.dir, impl_name)
+    if !impl_found {
+        names := list_impls(schema.dir)
+        if len(names) == 0 {
+            error(c, impl_node.span, "the interface '%s' has no impl '%s'; its folder has no impls", mod_name, impl_name)
+        } else {
+            error(c, impl_node.span, "the interface '%s' has no impl '%s'; its impls are: %s", mod_name, impl_name, strings.join(names, ", ", context.temp_allocator))
+        }
+        return nil
+    }
+    impl_file, impl_canon, impl_err := load_source_cached(c, impl_path)
+    if impl_err != nil {
+        error(c, impl_node.span, "cannot read the impl '%s' of the interface '%s'", impl_name, mod_name)
+        return nil
+    }
+    impl_schema, has_impl := c.impl_schemas[impl_canon]
+    if !has_impl {
+        saved_diags := c.diags
+        c.diags = c.out_diags
+        impl_schema = extract_impl_schema(c, impl_file, schema, impl_name)
+        c.diags = saved_diags
+        c.impl_schemas[impl_canon] = impl_schema
+    }
+    if impl_schema == nil {
+        return nil
+    }
+
+    // The arguments: the interface parameters, impl, then the impl parameters.
+    params := make([dynamic]Module_Param, context.temp_allocator)
+    append(&params, ..schema.params)
+    append(&params, Module_Param{name = IMPL_PARAM, type = types.t_string})
+    append(&params, ..impl_schema.params)
+    values, args_ok := check_import_args(c, d, mod_name, Module_Schema{params = params[:]})
+    if c.yielded || !args_ok {
+        return nil
+    }
+
+    key := instance_key(fmt.tprintf("%s|%s", smi_canon, impl_canon), params[:], values)
+    if d.flag {
+        if cached, exists := c.distinct_imports[d]; exists {
+            return cached
+        }
+    } else {
+        if cached, exists := c.module_cache[key]; exists {
+            return cached
+        }
+    }
+    if c.import_depth >= MAX_IMPORT_DEPTH {
+        error(c, d.span, "module import depth limit exceeded while importing '%s'", mod_name)
+        return nil
+    }
+
+    inst := new_module(c, mod_name, smi_canon, is_root = false)
+    inst.iface = schema
+    impl := new_module(c, fmt.tprintf("%s.%s", mod_name, impl_name), impl_canon, is_root = false)
+    impl.instance = inst
+    impl.impl_schema = impl_schema
+    impl.import_dir = d
+    impl.import_file = c.file
+    inst.impl_mod = impl
+    if d.flag {
+        c.distinct_imports[d] = inst
+    } else {
+        c.module_cache[key] = inst
+    }
+
+    c.import_depth += 1
+    defer c.import_depth -= 1
+    {
+        saved_diags := c.diags
+        c.diags = c.out_diags
+        defer c.diags = saved_diags
+        n          := len(schema.params)
+        iface_root := schema.root
+        schema.root = nil
+        load_module(c, inst, schema.entry_file, iface_root, Module_Schema{params = schema.params, entry_file = schema.entry_file}, values[:n])
+        impl_root := impl_schema.root
+        impl_schema.root = nil
+        load_module(c, impl, impl_schema.entry_file, impl_root, Module_Schema{params = impl_schema.params, entry_file = impl_schema.entry_file}, values[n + 1:])
+    }
+    return inst
+}
+
+// The entry file of impl name in the interface folder dir: <dir>/<name>.sm or <dir>/<name>/<name>.sm.
+@(private)
+find_impl_entry :: proc(dir, name: string) -> (string, bool) {
+    if name == "" || strings.contains_any(name, "/\\:") || name == "." || name == ".." {
+        return "", false
+    }
+    if cand, err := os.join_path({dir, fmt.tprintf("%s.sm", name)}, context.temp_allocator); err == nil && is_regular_file(cand) {
+        return strings.clone(cand), true
+    }
+    if cand, err := os.join_path({dir, name, fmt.tprintf("%s.sm", name)}, context.temp_allocator); err == nil && is_regular_file(cand) {
+        return strings.clone(cand), true
+    }
+    return "", false
+}
+
+// The names of the impls in the interface folder dir, sorted. In context.temp_allocator.
+@(private)
+list_impls :: proc(dir: string) -> []string {
+    names        := make([dynamic]string, context.temp_allocator)
+    entries, err := os.read_all_directory_by_path(dir, context.temp_allocator)
+    if err != nil {
+        return names[:]
+    }
+    for info in entries {
+        if info.type == .Directory {
+            if cand, jerr := os.join_path({info.fullpath, fmt.tprintf("%s.sm", info.name)}, context.temp_allocator); jerr == nil && is_regular_file(cand) {
+                append(&names, info.name)
+            }
+        } else if strings.has_suffix(info.name, ".sm") {
+            append(&names, info.name[:len(info.name) - len(".sm")])
+        }
+    }
+    slice.sort(names[:])
+    return names[:]
+}
+
+// The first statement of a file, or nil.
+@(private = "file")
+first_stmt :: proc(root: ^ast.File) -> ^ast.Node {
+    return len(root.stmts) > 0 ? root.stmts[0] : nil
+}
+
+// n when it is the directive #name, else nil.
+@(private = "file")
+first_directive :: proc(n: ^ast.Node, name: string) -> ^ast.Directive {
+    if n == nil {
+        return nil
+    }
+    d, is_dir := n.derived.(^ast.Directive)
+    return is_dir && d.name == name ? d : nil
+}
+
+// Parses an interface file and checks its #interface directive. nil when it has errors.
+@(private)
+extract_interface_schema :: proc(c: ^Checker, file: ^source.Source_File) -> ^Interface_Schema {
+    saved := c.ctx
+    defer c.ctx = saved
+    c.file = file
+    c.file_scope = c.universe
+    c.scope = c.universe
+    c.module = nil
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+
+    dir  := os.dir(file.path)
+    name := os.base(file.path)
+    name = name[:len(name) - len(".smi")]
+    root := parse_file_timed(c, file)
+
+    if sibling, err := os.join_path({dir, fmt.tprintf("%s.sm", name)}, context.temp_allocator); err == nil && is_regular_file(sibling) {
+        diag.error(c.diags, file, {}, "the module folder '%s' has both '%s.smi' and '%s.sm'; a module is an interface or a module, not both", name, name, name)
+        return nil
+    }
+    first := first_stmt(root)
+    d     := first_directive(first, "interface")
+    if d == nil {
+        diag.error(c.diags, file, first != nil ? first.span : {}, "an interface file must start with '#interface %s;'", name)
+        return nil
+    }
+    if id, is_ident := d.target.derived.(^ast.Ident); !is_ident || id.name != name {
+        error(c, d.target.span, "the interface in '%s.smi' must have the name of its folder: '#interface %s'", name, name)
+        return nil
+    }
+
+    fields := make([dynamic]^ast.Field, context.temp_allocator)
+    for f in d.params {
+        if f.name != nil && f.name.name == IMPL_PARAM {
+            error(c, f.name.span, "'impl' is the parameter that binds the impl of every interface; use another name")
+            continue
+        }
+        if names_interface(root, f.type) {
+            not_supported(c, f.type, "an interface as a parameter type")
+            continue
+        }
+        append(&fields, f)
+    }
+    params := make([dynamic]Module_Param)
+    check_param_fields(c, file, fields[:], &params)
+
+    s := new(Interface_Schema)
+    s^ = {
+        name           = strings.clone(name),
+        dir            = strings.clone(dir),
+        entry_file     = file,
+        root           = root,
+        directive_span = d.span,
+        params         = params[:],
+    }
+    return s
+}
+
+// True when the parameter type t is '#interface "X"' or a name that the file declares as one.
+@(private = "file")
+names_interface :: proc(root: ^ast.File, t: ^ast.Node) -> bool {
+    if t == nil {
+        return false
+    }
+    #partial switch v in t.derived {
+    case ^ast.Directive:
+        return v.name == "interface"
+    case ^ast.Ident:
+        for stmt in root.stmts {
+            decl, is_decl := stmt.derived.(^ast.Decl)
+            if !is_decl || !decl.is_constant || len(decl.names) != len(decl.values) {
+                continue
+            }
+            for n, i in decl.names {
+                if id, ok := n.derived.(^ast.Ident); ok && id.name == v.name {
+                    dir, is_dir := decl.values[i].derived.(^ast.Directive)
+                    return is_dir && dir.name == "interface"
+                }
+            }
+        }
+    }
+    return false
+}
+
+// Parses the entry file of an impl and checks its #implements directive. nil when it has errors.
+@(private)
+extract_impl_schema :: proc(c: ^Checker, file: ^source.Source_File, iface: ^Interface_Schema, impl_name: string) -> ^Impl_Schema {
+    saved := c.ctx
+    defer c.ctx = saved
+    c.file = file
+    c.file_scope = c.universe
+    c.scope = c.universe
+    c.module = nil
+    c.proc_info = nil
+    c.loop_depth = 0
+    c.defer_depth = 0
+
+    root  := parse_file_timed(c, file)
+    first := first_stmt(root)
+    d     := first_directive(first, "implements")
+    if d == nil {
+        diag.error(c.diags, file, first != nil ? first.span : {}, "the entry file of an impl must start with '#implements %s, \"%s\";'", iface.name, impl_name)
+        return nil
+    }
+    if id, is_ident := d.target.derived.(^ast.Ident); !is_ident || id.name != iface.name {
+        error(c, d.target.span, "this impl is in the folder of the interface '%s': '#implements %s, \"%s\";'", iface.name, iface.name, impl_name)
+        return nil
+    }
+    name, ok := extract_string_lit(c, d.operand, "#implements")
+    if !ok {
+        return nil
+    }
+    if name != impl_name {
+        error(c, d.operand.span, "the impl name must be \"%s\", the name of its file or folder", impl_name)
+        return nil
+    }
+
+    fields := make([dynamic]^ast.Field, context.temp_allocator)
+    for f in d.params {
+        if f.name != nil {
+            clash := f.name.name == IMPL_PARAM
+            for p in iface.params {
+                clash ||= p.name == f.name.name
+            }
+            if clash {
+                error(c, f.name.span, "the impl parameter '%s' has the name of a parameter of the interface '%s'", f.name.name, iface.name)
+                continue
+            }
+        }
+        if names_interface(root, f.type) {
+            not_supported(c, f.type, "an interface as a parameter type")
+            continue
+        }
+        append(&fields, f)
+    }
+    params := make([dynamic]Module_Param)
+    check_param_fields(c, file, fields[:], &params)
+
+    s := new(Impl_Schema)
+    s^ = {
+        name           = strings.clone(name),
+        entry_file     = file,
+        root           = root,
+        directive_span = d.span,
+        params         = params[:],
+    }
+    return s
+}
+
+// An error in file at span, also outside the current file. Nothing while the task yields.
+@(private = "file")
+error_in :: proc(c: ^Checker, file: ^source.Source_File, span: source.Span, format: string, args: ..any) {
+    if !c.yielded {
+        diag.error(c.diags, file, span, format, ..args)
+    }
+}
+
+@(private = "file")
+note_in :: proc(c: ^Checker, file: ^source.Source_File, span: source.Span, format: string, args: ..any) {
+    if !c.yielded {
+        diag.add(c.diags, .Note, file, span, format, ..args)
+    }
+}
+
+// Resolves a top-level constant of an interface file. False when it is a shared member that
+// resolve_constant checks as usual.
+@(private)
+resolve_interface_member :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool {
+    if e.name == "_" {
+        return false
+    }
+    value := d.values[e.index]
+    #partial switch v in value.derived {
+    case ^ast.Proc_Type:
+        resolve_member_proc(c, e, v, nil)
+        return true
+    case ^ast.Proc_Lit:
+        if find_proc_directive(v.type, "default") == nil {
+            error(c, e.span, "a procedure of an interface has no body, or it is '#default'")
+            return false
+        }
+        ie, ok := find_impl_member(c, e, accept_stub = false)
+        if !ok {
+            return true
+        }
+        if ie == nil {
+            return false // the default body is the procedure
+        }
+        if is_poly_proc_type(v.type) {
+            not_supported(c, v.type, "an impl of a polymorphic #default procedure")
+            e.type = types.t_invalid
+            return true
+        }
+        resolve_member_proc(c, e, v.type, ie)
+        return true
+    case ^ast.Struct_Type:
+        if !v.has_body {
+            resolve_member_opaque(c, e, v)
+            return true
+        }
+    case ^ast.Directive:
+        if v.name == "signature" {
+            error(c, v.span, "'#signature' is only allowed in an impl")
+            e.type = types.t_invalid
+            return true
+        }
+    case ^ast.Enum_Type, ^ast.Basic_Lit, ^ast.Compound_Lit:
+    case:
+        // A type that is not a struct, enum or union literal: a required constant.
+        op := check_expr(c, value, nil)
+        if c.yielded {
+            return true
+        }
+        if op.mode == .Type {
+            resolve_member_const(c, e, op.type)
+            return true
+        }
+    }
+    check_shared_member(c, e)
+    return false
+}
+
+// The impl declaration with the name of the interface member e. ok is false when the task
+// yields or the declaration has an error; ie is nil when the impl does not declare the name.
+// With accept_stub, a type that is still being declared is enough.
+@(private = "file")
+find_impl_member :: proc(c: ^Checker, e: ^Entity, accept_stub: bool) -> (ie: ^Entity, ok: bool) {
+    impl  := e.module.impl_mod
+    found := false
+    ie, found = impl.export_scope.entities[e.name]
+    if !found {
+        if impl.open_producers > 0 && !c.final_pass {
+            yield_module_member(c, impl, e.name)
+            return nil, false
+        }
+        return nil, true
+    }
+    if ie.kind == .Overload_Set {
+        error_in(c, ie.overloads[0].file, ie.overloads[0].span, "the impl '%s' declares more than one '%s'; the interface '%s' declares one", impl.impl_schema.name, e.name, e.module.iface.name)
+        e.type = types.t_invalid
+        return nil, false
+    }
+    if ie.state != .Resolved && !(accept_stub && ie.kind == .Type && ie.type != nil) {
+        if !c.final_pass {
+            yield_entity(c, ie)
+        } else {
+            e.type = types.t_invalid
+        }
+        return nil, false
+    }
+    if ie.type == nil || ie.type.kind == .Invalid {
+        e.type = types.t_invalid
+        return nil, false
+    }
+    return ie, true
+}
+
+@(private = "file")
+report_missing_member :: proc(c: ^Checker, e: ^Entity, what: string) {
+    impl := e.module.impl_mod
+    error_in(c, impl.impl_schema.entry_file, impl.impl_schema.directive_span, "the impl '%s' of the interface '%s' does not declare the %s '%s'", impl.impl_schema.name, e.module.iface.name, what, e.name)
+    note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+    e.type = types.t_invalid
+}
+
+// An impl cannot declare a shared member of its interface.
+@(private = "file")
+check_shared_member :: proc(c: ^Checker, e: ^Entity) {
+    impl := e.module.impl_mod
+    if ie, found := impl.export_scope.entities[e.name]; found {
+        at := ie.kind == .Overload_Set ? ie.overloads[0] : ie
+        error_in(c, at.file, at.span, "'%s' is a shared member of the interface '%s'; an impl cannot declare it", e.name, e.module.iface.name)
+        note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+    }
+}
+
+// X :: T; in an interface: the impl gives a constant that converts to T.
+@(private = "file")
+resolve_member_const :: proc(c: ^Checker, e: ^Entity, t: ^types.Type) {
+    e.type = t
+    if t.kind == .Invalid {
+        return
+    }
+    ie, ok := find_impl_member(c, e, accept_stub = false)
+    if !ok {
+        return
+    }
+    if ie == nil {
+        report_missing_member(c, e, "constant")
+        return
+    }
+    if ie.kind != .Const || ie.run != nil || ie.decl == nil {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must be a constant of type %s", e.name, e.module.impl_mod.impl_schema.name, type_name(t))
+        note_in(c, e.file, e.span, "the interface '%s' declares it here", e.module.iface.name)
+        e.type = types.t_invalid
+        return
+    }
+    if ie.aggregate {
+        not_supported(c, e.decl.values[e.index], "a required constant of type %s", type_name(t))
+        e.type = types.t_invalid
+        return
+    }
+    op         := Operand{mode = .Const, type = ie.type, value = ie.value}
+    saved_file := c.file
+    c.file = ie.file
+    converted := convert(c, &op, t, ie.decl.values[ie.index])
+    c.file = saved_file
+    if !converted {
+        note_in(c, e.file, e.span, "the interface '%s' declares '%s' with type %s", e.module.iface.name, e.name, type_name(t))
+        e.type = types.t_invalid
+        return
+    }
+    e.value = op.value
+}
+
+// X :: struct #opaque; in an interface: the impl declares the struct or union.
+@(private = "file")
+resolve_member_opaque :: proc(c: ^Checker, e: ^Entity, v: ^ast.Struct_Type) {
+    e.kind = .Type
+    if !has_struct_directive(v, "opaque") {
+        error(c, v.span, "a struct without a body in an interface must be '#opaque': 'struct #opaque;'")
+        e.type = types.t_invalid
+        return
+    }
+    if len(v.poly_params) > 0 {
+        not_supported(c, v, "a polymorphic opaque type")
+        e.type = types.t_invalid
+        return
+    }
+    ie, ok := find_impl_member(c, e, accept_stub = true)
+    if !ok {
+        return
+    }
+    if ie == nil {
+        report_missing_member(c, e, "opaque type")
+        return
+    }
+    if ie.kind != .Type || (ie.type.kind != .Struct && ie.type.kind != .Union) || !is_struct_decl(ie) {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must be a struct or union: the interface '%s' declares an opaque type", e.name, e.module.impl_mod.impl_schema.name, e.module.iface.name)
+        note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+        e.type = types.t_invalid
+        return
+    }
+    ie.type.opaque_owner = e.module.impl_mod
+    e.type = ie.type
+}
+
+@(private = "file")
+is_struct_decl :: proc(e: ^Entity) -> bool {
+    if e.decl == nil || e.index >= len(e.decl.values) {
+        return false
+    }
+    s, ok := e.decl.values[e.index].derived.(^ast.Struct_Type)
+    return ok && s.has_body && len(s.poly_params) == 0
+}
+
+@(private = "file")
+has_struct_directive :: proc(v: ^ast.Struct_Type, name: string) -> bool {
+    for d in v.directives {
+        if d.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Marks the struct of an impl as opaque when its interface declares it with #opaque.
+@(private)
+mark_impl_opaque :: proc(e: ^Entity, t: ^types.Type) {
+    inst := e.module != nil ? e.module.instance : nil
+    if inst == nil || e.is_file_private || (t.kind != .Struct && t.kind != .Union) {
+        return
+    }
+    me, found := inst.export_scope.entities[e.name]
+    if !found || me.decl == nil || me.index >= len(me.decl.values) {
+        return
+    }
+    if s, ok := me.decl.values[me.index].derived.(^ast.Struct_Type); ok && !s.has_body {
+        t.opaque_owner = e.module
+    }
+}
+
+// f :: (sig); or f :: (sig) #default { } that the impl overrides, #optional or #compile_time.
+// ie is the impl procedure when the caller found it.
+@(private = "file")
+resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^Entity) {
+    ie := ie
+    e.kind = .Proc
+    if e.overload_set != nil {
+        not_supported(c, pt, "an overloaded interface procedure")
+        e.type = types.t_invalid
+        return
+    }
+    if is_poly_proc_type(pt) {
+        not_supported(c, pt, "a polymorphic interface procedure")
+        e.type = types.t_invalid
+        return
+    }
+    for d in pt.directives {
+        switch d.name {
+        case "foreign", "compiler", "intrinsic", "export", "c_variadic", "expand":
+            error(c, d.span, "'#%s' is not allowed on a procedure of an interface", d.name)
+            e.type = types.t_invalid
+            return
+        }
+    }
+    t := check_proc_type(c, pt, is_def = true)
+    if c.yielded {
+        return
+    }
+    e.type = t
+    if t.kind == .Invalid {
+        return
+    }
+    optional    := find_proc_directive(pt, "optional")
+    required_if := find_proc_directive(pt, "required_if")
+    required    := false
+    if required_if != nil {
+        if optional == nil {
+            error(c, required_if.span, "'#required_if' needs '#optional'")
+        }
+        flag, ok := check_required_if(c, required_if)
+        if c.yielded {
+            return
+        }
+        required = ok && flag
+    }
+    if ie == nil {
+        ok: bool
+        ie, ok = find_impl_member(c, e, accept_stub = false)
+        if !ok {
+            return
+        }
+    }
+    if ie == nil {
+        if optional == nil {
+            report_missing_member(c, e, "procedure")
+            return
+        }
+        if required {
+            impl := e.module.impl_mod
+            error_in(c, impl.impl_schema.entry_file, impl.impl_schema.directive_span, "the impl '%s' of the interface '%s' does not declare '%s', which is required when its '#required_if' condition is true", impl.impl_schema.name, e.module.iface.name, e.name)
+            note_in(c, e.file, required_if.span, "the condition is here")
+        }
+        e.missing_optional = true
+        return
+    }
+    if ie.kind != .Proc || ie.proc_lit == nil {
+        if ie.kind == .Poly_Proc {
+            not_supported(c, pt, "a polymorphic impl of an interface procedure")
+        } else {
+            error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must be a procedure: the interface '%s' declares a procedure", e.name, e.module.impl_mod.impl_schema.name, e.module.iface.name)
+            note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+        }
+        e.type = types.t_invalid
+        return
+    }
+    if !check_member_signature(c, e, pt, t, ie) {
+        e.type = types.t_invalid
+        return
+    }
+    e.proc_lit = ie.proc_lit
+}
+
+// #required_if FLAG: a constant bool.
+@(private = "file")
+check_required_if :: proc(c: ^Checker, d: ^ast.Directive) -> (bool, bool) {
+    if d.operand == nil {
+        return false, false
+    }
+    x := check_expr(c, d.operand, types.t_bool)
+    if !use_as_value(c, &x, d.operand) || is_bad(x) {
+        return false, false
+    }
+    if x.mode != .Const || !types.is_boolean(x.type) {
+        error(c, d.operand.span, "'#required_if' needs a constant bool, such as a required constant of the interface")
+        return false, false
+    }
+    convert(c, &x, types.t_bool, d.operand)
+    return x.value.(bool), true
+}
+
+// The impl procedure ie has exactly the signature of the interface procedure: types, names,
+// default values and #compile_time. Errors point at the impl.
+@(private = "file")
+check_member_signature :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, t: ^types.Type, ie: ^Entity) -> bool {
+    ipt       := ie.proc_lit.type
+    impl_name := e.module.impl_mod.impl_schema.name
+    iface     := e.module.iface.name
+    ok        := true
+    if ie.type != t {
+        error_in(c, ie.file, ie.span, "'%s' in the impl '%s' has the type %s; the interface '%s' declares %s", e.name, impl_name, type_name(ie.type), iface, type_name(t))
+        ok = false
+    } else {
+        for f, i in pt.params {
+            if i >= len(ipt.params) {
+                break
+            }
+            g := ipt.params[i]
+            if field_name(f) != field_name(g) {
+                error_in(c, ie.file, g.span, "parameter %d of '%s' is '%s' in the impl '%s' and '%s' in the interface '%s'", i + 1, e.name, field_name(g), impl_name, field_name(f), iface)
+                ok = false
+            } else if !same_default(c, e.file, f.default_value, ie.file, g.default_value) {
+                error_in(c, ie.file, g.span, "the default value of the parameter '%s' of '%s' in the impl '%s' is not the one of the interface '%s'", field_name(g), e.name, impl_name, iface)
+                ok = false
+            }
+        }
+        for f, i in pt.results {
+            if i >= len(ipt.results) {
+                break
+            }
+            g := ipt.results[i]
+            if field_name(f) != field_name(g) {
+                error_in(c, ie.file, g.span, "result %d of '%s' is '%s' in the impl '%s' and '%s' in the interface '%s'", i + 1, e.name, field_name(g), impl_name, field_name(f), iface)
+                ok = false
+            }
+        }
+        if has_proc_directive(pt, "compile_time") != is_compile_time_lit(ie.proc_lit) {
+            if has_proc_directive(pt, "compile_time") {
+                error_in(c, ie.file, ie.span, "'%s' in the impl '%s' must be '#compile_time', as in the interface '%s'", e.name, impl_name, iface)
+            } else {
+                error_in(c, ie.file, ie.span, "'%s' in the impl '%s' cannot be '#compile_time': the interface '%s' declares a procedure for runtime", e.name, impl_name, iface)
+            }
+            ok = false
+        }
+    }
+    if !ok {
+        note_in(c, e.file, e.span, "the interface declares '%s' here", e.name)
+    }
+    return ok
+}
+
+@(private = "file")
+field_name :: proc(f: ^ast.Field) -> string {
+    return f.name != nil ? f.name.name : ""
+}
+
+// Two parameter defaults are the same: both absent, the same constant, or the same text.
+@(private = "file")
+same_default :: proc(c: ^Checker, file_a: ^source.Source_File, a: ^ast.Node, file_b: ^source.Source_File, b: ^ast.Node) -> bool {
+    if a == nil || b == nil {
+        return a == b
+    }
+    va, has_a := c.out.values[a]
+    vb, has_b := c.out.values[b]
+    if has_a && has_b {
+        return va == vb
+    }
+    return strip_space(node_text(file_a, a)) == strip_space(node_text(file_b, b))
+}
+
+@(private = "file")
+node_text :: proc(file: ^source.Source_File, n: ^ast.Node) -> string {
+    text := file.text
+    if int(n.span.hi) > len(text) || n.span.lo > n.span.hi {
+        return ""
+    }
+    return text[n.span.lo:n.span.hi]
+}
+
+@(private = "file")
+strip_space :: proc(s: string) -> string {
+    b := strings.builder_make(context.temp_allocator)
+    for ch in transmute([]byte)s {
+        if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+            strings.write_byte(&b, ch)
+        }
+    }
+    return strings.to_string(b)
+}
+
+// f :: #signature { ... } in an impl: a procedure with the signature of the interface procedure f.
+@(private)
+signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_Lit {
+    if lit, ok := c.signature_lits[sd]; ok {
+        return lit
+    }
+    inst := e.module != nil ? e.module.instance : nil
+    if inst == nil || e.owner != nil || e.is_file_private {
+        error(c, sd.span, "'#signature' is only allowed for a procedure of the interface in an impl")
+        return nil
+    }
+    pt: ^ast.Proc_Type
+    if me, found := inst.export_scope.entities[e.name]; found && me.decl != nil && me.index < len(me.decl.values) {
+        #partial switch v in me.decl.values[me.index].derived {
+        case ^ast.Proc_Type:
+            pt = v
+        case ^ast.Proc_Lit:
+            pt = v.type
+        }
+    }
+    if pt == nil {
+        error(c, sd.span, "'%s' is not a procedure of the interface '%s'", e.name, inst.iface.name)
+        return nil
+    }
+    if is_poly_proc_type(pt) {
+        not_supported(c, sd, "'#signature' for a polymorphic procedure")
+        return nil
+    }
+    sig := ast.clone_node(pt, c.parse_allocator).derived.(^ast.Proc_Type)
+    // The member directives stay in the interface. The names point at #signature.
+    dirs := make([dynamic]^ast.Directive, c.parse_allocator)
+    for d in sig.directives {
+        switch d.name {
+        case "default", "optional", "required_if":
+        case:
+            append(&dirs, d)
+        }
+    }
+    sig.directives = dirs[:]
+    sig.span = sd.span
+    for list in ([2][]^ast.Field{sig.params, sig.results}) {
+        for f in list {
+            f.span = sd.span
+            if f.name != nil {
+                f.name.span = sd.span
+            }
+        }
+    }
+    lit := ast.new_node(ast.Proc_Lit, sd.span, c.parse_allocator)
+    lit.type = sig
+    lit.body = sd.block
+    c.signature_lits[sd] = lit
+    return lit
+}
+
+// #where cond; in an impl: the impl can be bound only when cond is true.
+@(private)
+check_where :: proc(c: ^Checker, pr: Pending_Run) {
+    d := pr.directive
+    if d.operand == nil {
+        return
+    }
+    x := check_expr(c, d.operand, types.t_bool)
+    if !use_as_value(c, &x, d.operand) || is_bad(x) {
+        return
+    }
+    if x.mode != .Const || !types.is_boolean(x.type) {
+        error(c, d.operand.span, "the condition of '#where' must be a constant bool")
+        return
+    }
+    convert(c, &x, types.t_bool, d.operand)
+    if x.value.(bool) {
+        return
+    }
+    impl := pr.module
+    error_in(c, impl.import_file, impl.import_dir.span, "the impl '%s' of the interface '%s' cannot be bound here: its '#where' condition is false", impl.impl_schema.name, impl.instance.iface.name)
+    note_in(c, pr.file, d.span, "the condition is here")
+}
+
+// #exists(name) or #exists(Module.name): a constant bool.
+@(private)
+check_exists :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
+    if len(d.args) != 1 {
+        error(c, d.span, "'#exists' takes one name")
+        return invalid()
+    }
+    e: ^Entity
+    #partial switch v in d.args[0].derived {
+    case ^ast.Ident:
+        res := lookup(c.scope, v.name)
+        if res.ambiguous {
+            return {mode = .Const, type = types.t_bool, value = true}
+        }
+        if res.entity == nil && can_wait_for_name(c) {
+            yield_name(c, c.scope, v.name)
+            return invalid()
+        }
+        e = res.entity
+    case ^ast.Selector:
+        field, is_ident := v.field.derived.(^ast.Ident)
+        x := check_expr(c, v.expr, nil)
+        if x.mode == .Invalid {
+            return invalid()
+        }
+        if x.mode != .Module || !is_ident {
+            error(c, d.args[0].span, "'#exists' takes a name or a module member, such as 'Gfx.drawMeshTasks'")
+            return invalid()
+        }
+        found: bool
+        e, found = x.mod.export_scope.entities[field.name]
+        if !found && can_wait_for_module_member(c, x.mod) {
+            yield_module_member(c, x.mod, field.name)
+            return invalid()
+        }
+    case:
+        error(c, d.args[0].span, "'#exists' takes a name or a module member, such as 'Gfx.drawMeshTasks'")
+        return invalid()
+    }
+    if e != nil && e.state != .Resolved && is_optional_member(e) {
+        if !c.final_pass {
+            yield_entity(c, e)
+            return invalid()
+        }
+    }
+    return {mode = .Const, type = types.t_bool, value = e != nil && !e.missing_optional}
+}
+
+// True for an #optional procedure of an interface instance.
+@(private = "file")
+is_optional_member :: proc(e: ^Entity) -> bool {
+    if e.module == nil || e.module.iface == nil || e.decl == nil || e.index >= len(e.decl.values) {
+        return false
+    }
+    pt, ok := e.decl.values[e.index].derived.(^ast.Proc_Type)
+    return ok && has_proc_directive(pt, "optional")
+}
+
+// Code outside the impl uses an opaque interface type only through pointers.
+@(private)
+check_opaque_use :: proc(c: ^Checker, t: ^types.Type, span: source.Span) -> bool {
+    if t == nil || t.opaque_owner == nil || t.opaque_owner == rawptr(c.module) {
+        return true
+    }
+    error(c, span, "%s is an opaque type of an interface: code outside its impl can only use a pointer to it", type_name(t))
+    return false
+}

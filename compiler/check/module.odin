@@ -23,6 +23,14 @@ Module :: struct {
     export_scope:   ^Scope, // exported declarations, module parameters and module-level bare imports
     loaded_files:   map[string]bool,
     open_producers: int, // unresolved top-level #if and bare #import tasks in this module
+    // An interface instance: its export scope holds the interface parameters and members.
+    iface:          ^Interface_Schema,
+    impl_mod:       ^Module, // the module of the bound impl
+    // An impl: it sees the export scope of its instance after its own names.
+    instance:       ^Module,
+    impl_schema:    ^Impl_Schema,
+    import_dir:     ^ast.Directive, // the import that bound the impl
+    import_file:    ^source.Source_File,
 }
 
 @(private)
@@ -159,15 +167,15 @@ MEMORY_MODULE :: "Memory"
 // every file, below the names of the program. An explicit #import "Memory" gives the same module.
 @(private)
 load_memory_module :: proc(c: ^Checker, root_file: ^source.Source_File) {
-    path, _, found := find_module_entry(c, MEMORY_MODULE)
+    path, is_iface, found := find_module_entry(c, MEMORY_MODULE)
     if !found && c.opts.std_modules_dir != "" {
         // A replaced standard modules directory still gets the Memory module of the compiler.
         saved := c.search_paths
         c.search_paths = default_std_dirs()
-        path, _, found = find_module_entry(c, MEMORY_MODULE)
+        path, is_iface, found = find_module_entry(c, MEMORY_MODULE)
         c.search_paths = saved
     }
-    if !found {
+    if !found || is_iface {
         diag.error(c.out_diags, root_file, {}, "cannot find the module 'Memory' (modules/Memory/Memory.sm), which every program uses")
         return
     }
@@ -201,8 +209,7 @@ find_module_entry :: proc(c: ^Checker, name: string) -> (path: string, is_interf
     if name == "" {
         return "", false, false
     }
-    saw_interface := false
-    base          := os.base(name)
+    base := os.base(name)
 
     for dir in c.search_paths {
         // Single-file module: <dir>/<Name>.sm
@@ -210,10 +217,13 @@ find_module_entry :: proc(c: ^Checker, name: string) -> (path: string, is_interf
             return strings.clone(cand), false, true
         }
 
-        // Folder module: <dir>/<Name>/Module.sm or <dir>/<Name>/<Name>.sm
+        // Folder module: <dir>/<Name>/<Name>.smi (an interface), <dir>/<Name>/Module.sm or <dir>/<Name>/<Name>.sm
         mod_dir, derr := os.join_path({dir, name}, context.temp_allocator)
         if derr != nil || !os.is_directory(mod_dir) {
             continue
+        }
+        if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.smi", base)}, context.temp_allocator); err == nil && is_regular_file(cand) {
+            return strings.clone(cand), true, true
         }
         if cand, err := os.join_path({mod_dir, "Module.sm"}, context.temp_allocator); err == nil && is_regular_file(cand) {
             return strings.clone(cand), false, true
@@ -221,14 +231,6 @@ find_module_entry :: proc(c: ^Checker, name: string) -> (path: string, is_interf
         if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.sm", base)}, context.temp_allocator); err == nil && is_regular_file(cand) {
             return strings.clone(cand), false, true
         }
-        // Check for an interface file (.smi) so we can give a clear message.
-        if cand, err := os.join_path({mod_dir, fmt.tprintf("%s.smi", base)}, context.temp_allocator); err == nil && is_regular_file(cand) {
-            saw_interface = true
-        }
-    }
-
-    if saw_interface {
-        return "", true, false
     }
     return "", false, false
 }
@@ -382,6 +384,22 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 collect_add_context(c, s, mod, fscope)
             case "assert":
                 enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod})
+            case "interface":
+                if mod.is_root {
+                    error(c, s.span, "an interface file is checked through an import that binds an impl: '#import \"Name\"(impl = \"Impl\")'")
+                } else if !is_entry || in_static_if || mod.iface == nil || s.span != mod.iface.directive_span {
+                    error(c, s.span, "'#interface' is only allowed once, at the start of an interface file (.smi)")
+                }
+            case "implements":
+                if !is_entry || in_static_if || mod.impl_schema == nil || s.span != mod.impl_schema.directive_span {
+                    error(c, s.span, "'#implements' is only allowed once, at the start of the entry file of an impl")
+                }
+            case "where":
+                if !is_entry || in_static_if || mod.instance == nil {
+                    error(c, s.span, "'#where' is only allowed at file scope of the entry file of an impl")
+                } else {
+                    enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod})
+                }
             case:
                 not_supported_at_file_scope(c, stmt)
             }
@@ -524,91 +542,97 @@ extract_module_schema :: proc(c: ^Checker, entry_file: ^source.Source_File, root
             continue
         }
         found_dir = true
-
-        for f in d.params {
-            if f.is_poly || f.is_using {
-                not_supported(c, f, "this kind of module parameter")
-                continue
-            }
-            if f.name == nil {
-                continue
-            }
-            dup := false
-            for prev in params {
-                if prev.name == f.name.name {
-                    error(c, f.name.span, "the module parameter '%s' is declared more than once", f.name.name)
-                    dup = true
-                    break
-                }
-            }
-            if dup {
-                continue
-            }
-
-            mp := Module_Param{
-                name = f.name.name,
-                span = f.name.span,
-                file = entry_file,
-                type = types.t_invalid,
-            }
-
-            if f.type == nil {
-                // P := default
-                if f.default_value == nil {
-                    error(c, f.span, "module parameter '%s' needs a type or a default value", f.name.name)
-                    append(&params, mp)
-                    continue
-                }
-                op := check_expr(c, f.default_value, nil)
-                if op.mode == .Invalid {
-                    append(&params, mp)
-                    continue
-                }
-                if op.mode != .Const {
-                    error(c, f.default_value.span, "the default value of a module parameter must be a constant")
-                    append(&params, mp)
-                    continue
-                }
-                if op.type.kind == .Untyped_Null {
-                    error(c, f.default_value.span, "module parameter '%s' cannot default to null", f.name.name)
-                    append(&params, mp)
-                    continue
-                }
-                finalize(c, &op, f.default_value)
-                if !is_const_param_type(op.type) {
-                    error(c, f.default_value.span, "module parameter '%s' of type %s is not supported yet", f.name.name, type_name(op.type))
-                    append(&params, mp)
-                    continue
-                }
-                mp.type = op.type
-                mp.has_default = true
-                mp.default_val = op.value
-            } else {
-                pt := check_type(c, f.type)
-                if pt.kind != .Invalid && !is_const_param_type(pt) {
-                    error(c, f.type.span, "module parameter '%s' of type %s is not supported yet", f.name.name, type_name(pt))
-                    pt = types.t_invalid
-                }
-                mp.type = pt
-                if f.default_value != nil {
-                    op := check_expr(c, f.default_value, pt)
-                    if op.mode != .Invalid {
-                        if op.mode != .Const {
-                            error(c, f.default_value.span, "the default value of a module parameter must be a constant")
-                        } else if pt.kind != .Invalid && convert(c, &op, pt, f.default_value) {
-                            mp.has_default = true
-                            mp.default_val = op.value
-                        }
-                    }
-                }
-            }
-            append(&params, mp)
-        }
+        check_param_fields(c, entry_file, d.params, &params)
     }
 
     return Module_Schema{
         params     = params[:],
         entry_file = entry_file,
+    }
+}
+
+// Checks the constant parameters of #module_parameters, #interface or #implements and appends them to params.
+// Call it with c.file set to file and c.scope set to the universe.
+@(private)
+check_param_fields :: proc(c: ^Checker, file: ^source.Source_File, fields: []^ast.Field, params: ^[dynamic]Module_Param) {
+    for f in fields {
+        if f.is_poly || f.is_using {
+            not_supported(c, f, "this kind of module parameter")
+            continue
+        }
+        if f.name == nil {
+            continue
+        }
+        dup := false
+        for prev in params {
+            if prev.name == f.name.name {
+                error(c, f.name.span, "the module parameter '%s' is declared more than once", f.name.name)
+                dup = true
+                break
+            }
+        }
+        if dup {
+            continue
+        }
+
+        mp := Module_Param{
+            name = f.name.name,
+            span = f.name.span,
+            file = file,
+            type = types.t_invalid,
+        }
+
+        if f.type == nil {
+            // P := default
+            if f.default_value == nil {
+                error(c, f.span, "module parameter '%s' needs a type or a default value", f.name.name)
+                append(params, mp)
+                continue
+            }
+            op := check_expr(c, f.default_value, nil)
+            if op.mode == .Invalid {
+                append(params, mp)
+                continue
+            }
+            if op.mode != .Const {
+                error(c, f.default_value.span, "the default value of a module parameter must be a constant")
+                append(params, mp)
+                continue
+            }
+            if op.type.kind == .Untyped_Null {
+                error(c, f.default_value.span, "module parameter '%s' cannot default to null", f.name.name)
+                append(params, mp)
+                continue
+            }
+            finalize(c, &op, f.default_value)
+            if !is_const_param_type(op.type) {
+                error(c, f.default_value.span, "module parameter '%s' of type %s is not supported yet", f.name.name, type_name(op.type))
+                append(params, mp)
+                continue
+            }
+            mp.type = op.type
+            mp.has_default = true
+            mp.default_val = op.value
+        } else {
+            pt := check_type(c, f.type)
+            if pt.kind != .Invalid && !is_const_param_type(pt) {
+                error(c, f.type.span, "module parameter '%s' of type %s is not supported yet", f.name.name, type_name(pt))
+                pt = types.t_invalid
+            }
+            mp.type = pt
+            if f.default_value != nil {
+                op := check_expr(c, f.default_value, pt)
+                if op.mode != .Invalid {
+                    if op.mode != .Const {
+                        error(c, f.default_value.span, "the default value of a module parameter must be a constant")
+                    } else if pt.kind != .Invalid && convert(c, &op, pt, f.default_value) {
+                        mp.has_default = true
+                        mp.default_val = op.value
+                    }
+                }
+            }
+        }
+        append(params, mp)
     }
 }
 
@@ -638,12 +662,11 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
         return c.memory_mod
     }
     if !found {
-        if is_iface {
-            error(c, d.span, "interface module '%s' (.smi) is not supported yet", mod_name)
-        } else {
-            error(c, d.span, "cannot find module '%s'", mod_name)
-        }
+        error(c, d.span, "cannot find module '%s'", mod_name)
         return nil
+    }
+    if is_iface {
+        return resolve_interface_import(c, d, mod_name, entry_path)
     }
 
     entry_file, canon, load_err := load_source_cached(c, entry_path)

@@ -946,6 +946,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#intrinsic` | Procs without a body that the compiler implements as instructions; only in the `Thread` module (the atomics) |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
+| `#caller_context` | Parameter type on an `#expand` macro that exposes the caller's lexical scope as `c.name` |
 
 ```
 CRC32_TABLE :: #run -> [256] u32 { ... };
@@ -1167,6 +1168,27 @@ readOrReturn :: (path: string) #expand {
     if !`ok { logError("couldn't read %", path); `return; }
 }
 ```
+
+**Caller context (`#caller_context`).** A macro parameter of type `#caller_context` exposes the caller's lexical scope through member access (`c.name`), alongside backtick escapes. The caller passes no argument for it; the compiler binds it at the call site.
+
+```
+f :: (c: #caller_context) #expand {
+    f1();
+}
+
+f1 :: (c: #caller_context) #expand {
+    c.value += 1;
+}
+
+main :: () {
+    value := 10;
+    f();                  // updates `value` in `main` to 11
+}
+```
+
+- `c.name` resolves `name` in the caller's scope at the call site, for reading, assigning or taking its address (`*c.value`).
+- Nesting: when a macro with `#caller_context` calls another macro with `#caller_context`, the inner macro's `#caller_context` chains through the outer macro's scope into the outer macro's `#caller_context`. Lookup checks the nearest caller scope first and walks outward through the chain. A macro without `#caller_context` stays hygienic and does not expose its own caller's scope to macros it calls.
+- `#caller_context` is allowed only as the type of a parameter on an `#expand` macro (at most one per macro). It is compile-time only: `c` cannot be stored in a variable, passed as a value or used with `sizeOf`.
 
 **Custom iteration.** A `forExpansion` macro makes any type iterable, including `*` (by pointer), `<` (reverse) and custom statements such as `remove`:
 
@@ -1464,6 +1486,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Compile-time tooling | `seam build -trace-run`, `seam build -profile-run`, `seam expand`; errors in generated code show the chain of invocations |
 | Call explanation | `seam explain-call <file> <name>` shows candidates, inferred parameters, `#modify` results, rejections and the selection |
 | `#run` determinism | Declared inputs (`CompileTimeCommandLine`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`) are recorded; `#foreign` calls stay allowed, are untracked and prevent caching of the result |
+| `#caller_context` | Parameter type on an `#expand` macro (`c: #caller_context`) that exposes the caller's lexical scope via `c.name` alongside backticks; bound implicitly at the call site; chains across nested macros that declare `#caller_context`; compile-time only (decided 2026-12-06) |
 
 **Open**
 

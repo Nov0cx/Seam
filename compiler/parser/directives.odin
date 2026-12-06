@@ -171,7 +171,7 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
             d.args = parse_args(p, .Open_Paren, .Close_Paren)
         }
 
-    case "caller_location", "filepath", "file", "line":
+    case "caller_location", "caller_context", "filepath", "file", "line":
 
     case "char", "plugin", "library", "system_library", "interface":
         d.operand = parse_string(p)

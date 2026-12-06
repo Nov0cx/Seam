@@ -310,6 +310,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             error(c, n.span, "cannot dereference *void")
             return invalid()
         }
+        if !check_opaque_use(c, xu.elem, n.span) {
+            return invalid()
+        }
         return {mode = .Var, type = xu.elem}
     case ^ast.Or_Branch:
         return check_or_branch(c, v)
@@ -382,6 +385,9 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         }
         if v.name == "compiles" {
             return check_compiles(c, v)
+        }
+        if v.name == "exists" {
+            return check_exists(c, v)
         }
         if v.name == "caller_location" {
             return {mode = .Value, type = c.out.table.t_source_code_location}
@@ -522,6 +528,10 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     case .Type:
         return {mode = .Type, type = e.type}
     case .Proc:
+        if e.missing_optional {
+            error(c, use_node.span, "the impl does not declare the optional procedure '%s'; guard its use with '#if #exists(...)'", use_node.name)
+            return invalid()
+        }
         if e.proc_lit != nil && is_compile_time_lit(e.proc_lit) && !in_compile_time_code(c) {
             error(c, use_node.span, "'%s' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it", use_node.name)
             if !c.yielded {
@@ -2049,7 +2059,7 @@ check_size_or_align_of :: proc(c: ^Checker, v: ^ast.Call, is_align: bool) -> Ope
         return invalid()
     }
     t := check_type(c, v.args[0])
-    if c.yielded || t.kind == .Invalid {
+    if c.yielded || t.kind == .Invalid || !check_opaque_use(c, t, v.args[0].span) {
         return invalid()
     }
     tu := types.underlying(t)
@@ -2072,7 +2082,7 @@ check_offset_of :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     }
     t := check_type(c, v.args[0])
-    if c.yielded || t.kind == .Invalid {
+    if c.yielded || t.kind == .Invalid || !check_opaque_use(c, t, v.args[0].span) {
         return invalid()
     }
     tu := types.underlying(t)
@@ -2412,6 +2422,9 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     }
     #partial switch tu.kind {
     case .Struct, .Union:
+        if !check_opaque_use(c, tu, v.span) {
+            return invalid()
+        }
         if !tu.complete {
             if !c.final_pass {
                 yield_type_complete(c, tu)
@@ -2584,7 +2597,7 @@ check_compound :: proc(c: ^Checker, v: ^ast.Compound_Lit, expected: ^types.Type)
         check_elems(c, v.elems)
         return invalid()
     }
-    if t.kind == .Invalid {
+    if t.kind == .Invalid || !check_opaque_use(c, t, v.span) {
         check_elems(c, v.elems)
         return invalid()
     }
@@ -2933,7 +2946,7 @@ check_switch_ifx :: proc(c: ^Checker, v: ^ast.Ifx, sw: ^ast.Switch, expected: ^t
 @(private)
 check_array_type :: proc(c: ^Checker, v: ^ast.Array_Type) -> Operand {
     elem := check_type(c, v.elem)
-    if elem.kind == .Invalid {
+    if elem.kind == .Invalid || !check_opaque_use(c, elem, v.elem.span) {
         return invalid()
     }
     if v.is_dynamic {
@@ -3077,6 +3090,9 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
             warning(c, d.span, "'#c_layout' has no effect on a union: a union already has the C layout")
         case d.name == "c_layout":
             c_layout = true
+        case d.name == "opaque":
+            error(c, d.span, "'#opaque' is only allowed on a member of an interface file (.smi): 'Name :: struct #opaque;'")
+            return types.t_invalid
         case:
             not_supported(c, d, "#%s", d.name)
             return types.t_invalid
@@ -3466,6 +3482,7 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
             if c.yielded {
                 return
             }
+            check_opaque_use(c, ft, d.type.span)
             declared = validate_field_type(c, ft, d.type.span)
             if c.yielded {
                 return
