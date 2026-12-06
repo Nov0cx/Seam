@@ -40,7 +40,7 @@ Seam is built in seven phases. Each phase only depends on earlier ones, so every
 | 6. Advanced interfaces | Wrappers, `#forward`, generated interfaces, runtime plugins |
 | 7. Ecosystem | C header parser, SIMD, shader module, tooling, debugger, formatter, documentation, package and build ecosystem |
 
-Typed notes and `#compiles` sit in phase 2 because phase 3 already relies on them: `#where`, `@creates` / `@destroys` and the interface tests use them.
+Typed notes and `#compiles` sit in phase 2 because phase 3 already relies on them: `#where` and the interface tests use them.
 
 ### Compiler stages
 
@@ -476,8 +476,8 @@ Platform :: #interface "Platform";      // the interface itself, not an instance
 ```
 Buffer :: struct #opaque;
 
-createBuffer  :: (device: *Device, size: u64, usage: BufferUsage, allocator := context.Allocator) -> *Buffer   @creates;
-destroyBuffer :: (device: *Device, buffer: *Buffer)                                                           @destroys(buffer);
+createBuffer  :: (device: *Device, size: u64, usage: BufferUsage, allocator := context.Allocator) -> *Buffer   #creates;
+destroyBuffer :: (device: *Device, buffer: *Buffer)                                                           #destroys(buffer);
 bufferSize    :: (buffer: *Buffer) -> u64;
 
 #if DEBUG_LABELS  setBufferLabel :: (buffer: *Buffer, label: string);   // params can shape members
@@ -488,6 +488,8 @@ drawMeshTasks :: (frame: *Frame, x: u32, y: u32, z: u32) #optional #required_if 
 
 compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_time;
 ```
+
+**Lifecycle directives.** `#creates` marks a proc that returns a new object of an opaque type; `#creates(when = ok)` names a `bool` result that is false when the creation failed. `#borrows` marks a proc that returns an existing object. `#destroys(buffer)` names the parameter whose object the proc destroys. They go after the signature, as the other proc directives, and only on interface procs (see review B).
 
 **Resources.** A resource such as a buffer is an opaque type. The create proc returns `*T` and takes `allocator := context.Allocator`. The impl keeps the allocator in the object, so the destroy proc takes none. User code reads public data of a resource through interface procs.
 
@@ -579,7 +581,7 @@ Gfx :: #import "Gfx"(impl = #dynamic .["D3D12", "Vulkan", "Null"], P = Platform)
 | Required polymorphic procs | Allowed | Compile error; defaults still work |
 | `#compile_time` procs | Run once for the bound impl | Run once per listed impl; result is a per-impl table |
 | Optional procs | `#if #exists(...)` | Must guard with `if Gfx.has(.proc)` or linked `#required_if` flag; runtime crash safety net |
-| `@creates` / `@destroys` | Ignored | Live-object counts for `unselect()` |
+| `#creates` / `#destroys` | Ignored | Live-object counts for `unselect()` |
 | `#add_context` | Allowed | Compile error (also in `#plugin` impls) |
 
 **Generated API for `#dynamic` instances**
@@ -599,7 +601,7 @@ Gfx :: #import "Gfx"(impl = #dynamic .["D3D12", "Vulkan", "Null"], P = Platform)
 
 - Any interface call with nothing selected crashes with a message naming the proc, the call site, the import line and the impl list.
 - `select()` while an impl is selected crashes. Switching requires `unselect()` first.
-- `unselect()` crashes if objects created through the current impl are still alive. Debug builds list each object with its creation site; release builds give counts per type. Liveness comes from `@creates` / `@destroys` notes in the interface; without them `unselect()` cannot check leaks and the compiler warns at the import.
+- `unselect()` crashes if objects created through the current impl are still alive. Debug builds list each object with its creation site; release builds give counts per type. Liveness comes from the `#creates` / `#destroys` directives in the interface; without them `unselect()` cannot check leaks and the compiler warns at the import.
 
 &#91;embedded content: #dynamic instance lifecycle · 3 states, 3 crash paths\]
 
@@ -854,7 +856,7 @@ withTempMark {
 }                                            // rewound here, earlier temp data survives
 ```
 
-**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`: `alloc`, `resize`, `free`, `new` and `newArray` write their location into `context.AllocLocation`, a field that the `Memory` module adds. Debug builds can install it as the default for the whole program, the same way the `@creates` notes track interface objects.
+**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`: `alloc`, `resize`, `free`, `new` and `newArray` write their location into `context.AllocLocation`, a field that the `Memory` module adds. Debug builds can install it as the default for the whole program, the same way the `#creates` directives track interface objects.
 
 ## Threads and atomics
 
@@ -1300,7 +1302,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
    ```
 2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Opaque types become incomplete C types. Polymorphic and `#compile_time` procs are skipped.
 3. **Plugin impls.** A `#dynamic` list may include C shared libraries loaded at runtime, which export the symbols from (2): `#dynamic .["Vulkan", #plugin "gfx_*.dll"]`. Opaque types are pointer-only, so the program does not need the sizes of a plugin.
-4. **Hot reload.** Code behind a `#dynamic` interface with a plugin DLL (such as `Game.smi`) can reload at runtime: call `unselect()` (which runs the `@creates` leak check), call `Game.reload(.Game, "game_v2.dll")` to load the new DLL into that entry, then call `select()`. State in host-owned memory (such as a virtual arena) survives the reload.
+4. **Hot reload.** Code behind a `#dynamic` interface with a plugin DLL (such as `Game.smi`) can reload at runtime: call `unselect()` (which runs the `#creates` leak check), call `Game.reload(.Game, "game_v2.dll")` to load the new DLL into that entry, then call `select()`. State in host-owned memory (such as a virtual arena) survives the reload.
 
 ## Design review: points to tighten
 
@@ -1314,28 +1316,29 @@ A review of the draft named five areas that need more precision. Each entry belo
 
 **Rule (accepted):** a struct marked `#no_copy` cannot be copied implicitly. Moving it requires `move(x)`, and the source is left zeroed. Passing it by pointer is unrestricted. The rule applies to any struct and works the same under static and dynamic binding. Interface resources are opaque, so user code holds only pointers to them.
 
-### B. `@creates` / `@destroys` (Accepted)
+### B. `#creates` / `#destroys` (Accepted)
 
 **Concern:** annotations can be wrong, for example when an implementation creates a resource through an unannotated helper, and their semantics are undefined.
 
-**Response:** the notes sit on the interface, not on impls, and live-object counting happens in the generated dispatcher at the interface boundary. Helpers inside an impl are invisible to it, so the helper case can't occur: a user can only obtain a `Buffer` through an interface proc. The risk that remains is a wrong or missing note in the `.smi`. The compiler can check that.
+**Response:** the directives sit on the interface, not on impls, and live-object counting happens in the generated dispatcher at the interface boundary. Helpers inside an impl are invisible to it, so the helper case can't occur: a user can only obtain a `Buffer` through an interface proc. The risk that remains is a wrong or missing directive in the `.smi`. The compiler can check that.
 
-**Rule (accepted):** the compiler checks the notes.
+**Rule (accepted):** the compiler checks the directives.
 
-- Every interface proc that returns a pointer to an opaque type must carry `@creates` or `@borrows` (returns an existing object). Missing either is a compile error.
-- Every type that is ever created must have exactly one `@destroys` proc.
+- Every interface proc that returns a pointer to an opaque type must carry `#creates` or `#borrows` (returns an existing object). Missing either is a compile error.
+- Every type that is ever created must have exactly one `#destroys` proc.
+- `#creates`, `#borrows` and `#destroys` are allowed only on interface procs.
 
 **Defined semantics:**
 
 | Case | Rule |
 | --- | --- |
-| Creation can fail | `@creates(when = ok)` names the success flag; a null pointer also counts as failure. Failed creations aren't counted. |
+| Creation can fail | `#creates(when = ok)` names the success flag; a null pointer also counts as failure. Failed creations aren't counted. |
 | Moves and copies between variables | Not tracked: counts are per object, not per variable. |
 | Passing to another instance | A compile error already: instance identity. |
 | Destroyed twice | Debug: the dispatcher keeps a set of live objects and crashes with both destruction sites. Release: a counter below zero crashes. |
 | Ownership transfer between threads or systems | Not modeled; out of scope for the counter. |
 
-Later, `#no_copy` from A combined with `@creates` could grow into compiler-checked linear resources. Until then this table is the contract.
+Later, `#no_copy` from A combined with `#creates` could grow into compiler-checked linear resources. Until then this table is the contract.
 
 ### C. Optional procedures under dynamic binding (Accepted)
 
@@ -1431,12 +1434,12 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Partial types | None. An interface has shared and opaque types. A resource is opaque: the create proc returns `*T` and takes `allocator := context.Allocator`; the impl keeps the allocator in the object; public data is read through interface procs |
 | Calls before `select()` | Always crash with a message |
 | Switching impls | `unselect()` with leak check, then `select()` |
-| Lifecycle notes (review B) | Every interface proc returning a pointer to an opaque type must carry `@creates` (with optional `when = flag`) or `@borrows`; every created type must have one `@destroys` proc; double-destroy crashes under `#dynamic` |
+| Lifecycle directives (review B) | Every interface proc returning a pointer to an opaque type must carry `#creates` (with optional `when = flag`) or `#borrows`; every created type must have one `#destroys` proc; double-destroy crashes under `#dynamic`; directives, not notes, because they are rules that the compiler checks (changed 2026-12-06) |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
-| Generation handles | None built in; `@creates` / `@destroys` object counts handle lifecycle checks |
+| Generation handles | None built in; `#creates` / `#destroys` object counts handle lifecycle checks |
 | Generics | Jai polymorphs and `#modify` |
 | Macros | Jai macros: hygienic, backtick escapes |
 | Trailing-block macro calls | Yes (allocator blocks) |
@@ -1445,7 +1448,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#insert` in interfaces | Allowed, declarations only |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes |
-| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
+| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `#creates` leak checks |
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |

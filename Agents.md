@@ -36,7 +36,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
   - camelCase: procedures, variables, parameters, `@` notes.
   - UPPER_SNAKE_CASE: constants. lower_snake_case: `#` directives.
   - Acronyms stay in upper case (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`) and C names keep their spelling.
-- Sketch code must be correct under the current design: only declared members, correct `#where` gates, `@creates` / `@destroys` on interface procs that create or destroy objects.
+- Sketch code must be correct under the current design: only declared members, correct `#where` gates, `#creates` / `#destroys` on interface procs that create or destroy objects.
 
 ## Compiler (when it starts)
 
