@@ -3094,6 +3094,8 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         t = v.is_union ? types.new_union(&c.out.table, name) : types.new_struct(&c.out.table, name)
         t.symbol_name = nominal_symbol_name(c.module, name)
         t.no_copy = no_copy
+        t.file = c.file
+        t.span = e != nil ? e.span : v.span
         if e != nil {
             e.kind = .Type
             e.type = t
@@ -3144,6 +3146,8 @@ check_distinct_type :: proc(c: ^Checker, v: ^ast.Directive, name: string) -> ^ty
     }
     dt := types.new_distinct(&c.out.table, name, base)
     dt.symbol_name = nominal_symbol_name(c.module, name)
+    dt.file = c.file
+    dt.span = v.span
     return dt
 }
 
@@ -3385,7 +3389,7 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
                 collect_using_names(c, sub, used_names, name.span)
             }
             field_idx := len(fields)
-            append(fields, types.Field{name = name.name, type = ft, is_using = true, has_default = has_def})
+            append(fields, types.Field{name = name.name, type = ft, is_using = true, has_default = has_def, file = c.file, span = name.span})
             if has_def {
                 append(defaults, Pending_Field_Default{index = field_idx, expr = def_node})
             }
@@ -3398,7 +3402,7 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
         if sub, _, sub_ok := unwrap_using_struct(ft); sub_ok {
             collect_using_names(c, sub, used_names, s.expr.span)
         }
-        append(fields, types.Field{name = "", type = ft, is_using = true})
+        append(fields, types.Field{name = "", type = ft, is_using = true, file = c.file, span = s.expr.span})
     case:
         error(c, u.span, "expected a field declaration after 'using'")
     }
@@ -3505,7 +3509,7 @@ check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynami
                 used_names[name.name] = true
             }
             field_idx := len(fields)
-            append(fields, types.Field{name = name.name, type = ft, has_default = has_def, bit_size = bit_size, notes = notes})
+            append(fields, types.Field{name = name.name, type = ft, has_default = has_def, bit_size = bit_size, notes = notes, file = c.file, span = name.span})
             if has_def {
                 append(defaults, Pending_Field_Default{index = field_idx, expr = def_node})
             }
@@ -3688,6 +3692,8 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
     }
     et := types.new_enum(&c.out.table, name, backing, members[:], is_flags = v.is_flags)
     et.symbol_name = nominal_symbol_name(c.module, name)
+    et.file = c.file
+    et.span = v.span
     return et
 }
 

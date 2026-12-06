@@ -7,6 +7,8 @@ import "core:mem"
 import "core:slice"
 import "core:strings"
 
+import "seam:compiler/source"
+
 Kind :: enum u8 {
     Invalid, // the type of code with an error; converts to and from all types
     Void,
@@ -41,6 +43,8 @@ Field :: struct {
     is_using:    bool,
     has_default: bool,
     notes:       []Note,
+    file:        ^source.Source_File, // declaration file; nil for built-in fields
+    span:        source.Span,
 }
 
 // A checked note: @name or @name(args).
@@ -98,9 +102,11 @@ Type :: struct {
     fields:      []Field,       // Struct, Union
     members:     []Enum_Member, // Enum
     notes:       []Note,        // Struct, Union, Enum, Distinct: the notes of the declaration
-    params:      []^Type,       // Proc
-    results:     []^Type,       // Proc, Tuple
-    complete:    bool,          // false while a struct or union lays out its fields
+    params:      []^Type,             // Proc
+    results:     []^Type,             // Proc, Tuple
+    complete:    bool,                // false while a struct or union lays out its fields
+    file:        ^source.Source_File, // declaration file for Struct, Union, Enum, Distinct; nil for built-ins
+    span:        source.Span,
 }
 
 POINTER_SIZE :: 8

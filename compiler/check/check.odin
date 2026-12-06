@@ -260,6 +260,7 @@ Proc_Info :: struct {
     compile_time:    bool,                // #compile_time: only #run code and other #compile_time procedures use it
     is_modify:       bool,                // the frame of a #modify block: 'return b;' gives an empty message
     tail_params:     [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
+    using_aliases:   [dynamic]^Entity,    // members brought into scope by 'using' parameters
 }
 
 // A by-reference parameter of a procedure that a #tail call passes as a by-reference argument.
@@ -1014,6 +1015,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
                 return
             }
             if tmpl != nil {
+                tmpl.span = e.span
                 e.kind = .Poly_Struct
                 e.poly_struct = tmpl
                 e.type = types.t_void
@@ -1032,6 +1034,9 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         if c.yielded {
             return
         }
+        if t.kind == .Enum {
+            t.span = e.span
+        }
         e.kind = .Type
         e.type = t
         return
@@ -1040,6 +1045,9 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             t := v.flag ? check_distinct_type(c, v, e.name) : check_type(c, v.operand)
             if c.yielded {
                 return
+            }
+            if v.flag && t.kind == .Distinct {
+                t.span = e.span
             }
             e.kind = .Type
             e.type = t
@@ -1759,6 +1767,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.push_depth = 0
     c.has_context = !info.type.c_call
     clear(&info.tail_params)
+    clear(&info.using_aliases)
     for e in info.params {
         if e != nil {
             add_entity(c, e)
@@ -1825,6 +1834,7 @@ add_using_param_fields :: proc(c: ^Checker, param: ^Entity, base_deref: bool, s:
                 error(c, param.span, "'%s' from 'using %s' collides with another name in this scope", f.name, param.name)
             } else {
                 c.scope.entities[f.name] = alias
+                append(&c.proc_info.using_aliases, alias)
             }
         }
         if f.is_using {
