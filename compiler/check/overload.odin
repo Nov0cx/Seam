@@ -34,7 +34,8 @@ is_overloadable :: proc(e: ^Entity) -> bool {
     case ^ast.Proc_Lit:
         return true
     case ^ast.Proc_Type:
-        return has_proc_directive(v, "foreign")
+        // A procedure of an interface file has no body.
+        return has_proc_directive(v, "foreign") || e.module != nil && e.module.iface != nil
     }
     return is_operator_name(e.name)
 }

@@ -476,6 +476,17 @@ resolve_interface_member :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool 
         if !ok {
             return true
         }
+        if ie != nil && (ie.kind == .Overload_Set || e.overload_set != nil) && !is_poly_proc_type(v.type) {
+            // The impl overrides the default with the procedure of the same type.
+            t := check_proc_type(c, v.type, is_def = true)
+            if c.yielded {
+                return true
+            }
+            ie, ok = pick_impl_proc(c, ie, t)
+            if !ok {
+                return true
+            }
+        }
         if ie == nil {
             return false // the default body is the procedure
         }
@@ -529,9 +540,7 @@ find_impl_member :: proc(c: ^Checker, e: ^Entity, accept_stub: bool) -> (ie: ^En
         return nil, true
     }
     if ie.kind == .Overload_Set {
-        error_in(c, ie.overloads[0].file, ie.overloads[0].span, "the impl '%s' declares more than one '%s'; the interface '%s' declares one", impl.impl_schema.name, e.name, e.module.iface.name)
-        e.type = types.t_invalid
-        return nil, false
+        return ie, true // pick_impl_proc selects the member by type
     }
     if ie.state != .Resolved && !(accept_stub && ie.kind == .Type && ie.type != nil) {
         if !c.final_pass {
@@ -679,11 +688,6 @@ mark_impl_opaque :: proc(e: ^Entity, t: ^types.Type) {
 resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^Entity) {
     ie := ie
     e.kind = .Proc
-    if e.overload_set != nil {
-        not_supported(c, pt, "an overloaded interface procedure")
-        e.type = types.t_invalid
-        return
-    }
     if is_poly_proc_type(pt) {
         not_supported(c, pt, "a polymorphic interface procedure")
         e.type = types.t_invalid
@@ -705,6 +709,7 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
     if t.kind == .Invalid {
         return
     }
+    check_duplicate_overload(c, e)
     optional    := find_proc_directive(pt, "optional")
     required_if := find_proc_directive(pt, "required_if")
     required    := false
@@ -718,14 +723,29 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
         }
         required = ok && flag
     }
+    by_type := e.overload_set != nil
     if ie == nil {
         ok: bool
         ie, ok = find_impl_member(c, e, accept_stub = false)
         if !ok {
             return
         }
+        if ie != nil && (ie.kind == .Overload_Set || by_type) {
+            by_type = true
+            ie, ok = pick_impl_proc(c, ie, t)
+            if !ok {
+                return
+            }
+        }
     }
     if ie == nil {
+        if optional == nil && by_type {
+            impl := e.module.impl_mod
+            error_in(c, impl.impl_schema.entry_file, impl.impl_schema.directive_span, "the impl '%s' of the interface '%s' does not declare '%s' with the type %s", impl.impl_schema.name, e.module.iface.name, e.name, type_name(t))
+            note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+            e.type = types.t_invalid
+            return
+        }
         if optional == nil {
             report_missing_member(c, e, "procedure")
             return
@@ -753,6 +773,25 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
         return
     }
     e.proc_lit = ie.proc_lit
+}
+
+// The procedure of the impl declaration ie (a procedure or an overload set) with the type t, or
+// nil. Other procedures with the name are private to the impl. ok is false when the task yields.
+@(private = "file")
+pick_impl_proc :: proc(c: ^Checker, ie: ^Entity, t: ^types.Type) -> (^Entity, bool) {
+    if ie.kind != .Overload_Set {
+        return ie.type == t ? ie : nil, true
+    }
+    members, ok := resolve_overloads(c, ie.overloads[:])
+    if !ok {
+        return nil, false
+    }
+    for m in members {
+        if m.kind == .Proc && m.type == t {
+            return m, true
+        }
+    }
+    return nil, true
 }
 
 // #required_if FLAG: a constant bool.
@@ -895,7 +934,10 @@ signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_
         return nil
     }
     pt: ^ast.Proc_Type
-    if me, found := inst.export_scope.entities[e.name]; found && me.decl != nil && me.index < len(me.decl.values) {
+    if me, found := inst.export_scope.entities[e.name]; found && me.kind == .Overload_Set {
+        error(c, sd.span, "'%s' is overloaded in the interface '%s'; '#signature' is not allowed for an overloaded procedure. Write the signature", e.name, inst.iface.name)
+        return nil
+    } else if found && me.decl != nil && me.index < len(me.decl.values) {
         #partial switch v in me.decl.values[me.index].derived {
         case ^ast.Proc_Type:
             pt = v

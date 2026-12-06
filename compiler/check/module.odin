@@ -445,21 +445,41 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
         if e.name != "_" {
             if in_file_scope {
                 if existing, exp_exists := mod.export_scope.entities[e.name]; exp_exists && existing.file == c.file && !(is_overloadable(existing) && is_overloadable(e)) {
-                    error(c, e.span, "'%s' is declared more than once in this file", e.name)
+                    report_duplicate(c, e, existing, "file")
                 } else if !add_overload(c, &fscope.entities, e) {
-                    error(c, e.span, "'%s' is declared more than once in this file", e.name)
+                    report_duplicate(c, e, fscope.entities[e.name], "file")
                 }
             } else {
                 if existing, priv_exists := fscope.entities[e.name]; priv_exists && !(is_overloadable(existing) && is_overloadable(e)) {
-                    error(c, e.span, "'%s' is declared more than once in this file", e.name)
+                    report_duplicate(c, e, existing, "file")
                 } else if !add_overload(c, &mod.export_scope.entities, e) {
-                    error(c, e.span, "'%s' is declared more than once in this scope", e.name)
+                    report_duplicate(c, e, mod.export_scope.entities[e.name], "scope")
                 }
             }
         }
         append(&c.all_top_decls, e)
         enqueue_top_decl(c, e)
     }
+}
+
+// A second top-level declaration of e.name. '#signature' gives one procedure, so it cannot
+// overload a name.
+@(private = "file")
+report_duplicate :: proc(c: ^Checker, e, existing: ^Entity, where_: string) {
+    if is_signature_decl(e) || is_signature_decl(existing) || existing.kind == .Overload_Set && is_signature_decl(existing.overloads[0]) {
+        error(c, e.span, "'%s' is declared more than once; '#signature' is not allowed for an overloaded procedure. Write the signature", e.name)
+        return
+    }
+    error(c, e.span, "'%s' is declared more than once in this %s", e.name, where_)
+}
+
+@(private = "file")
+is_signature_decl :: proc(e: ^Entity) -> bool {
+    if e == nil || e.decl == nil || e.index >= len(e.decl.values) {
+        return false
+    }
+    d, is_dir := e.decl.values[e.index].derived.(^ast.Directive)
+    return is_dir && d.name == "signature"
 }
 
 @(private)
