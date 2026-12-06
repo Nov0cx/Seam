@@ -19,6 +19,12 @@ Modify_Call :: struct {
 // yield, an error or a rejection. The block runs also in overload trials, once for each args.
 @(private)
 apply_modify :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, call_span: source.Span) -> ([]Poly_Arg, bool) {
+    for arg in args {
+        if arg.mod != nil {
+            not_supported(c, tmpl.modify, "'#modify' on a procedure with an instance parameter")
+            return nil, false
+        }
+    }
     run: ^Run_Info
     index := -1
     for r, i in tmpl.modify_runs {

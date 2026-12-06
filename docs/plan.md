@@ -396,7 +396,7 @@ Release packages
   - [ ] `#dynamic` binding (a later phase)
 - [x] Instance identity: interface, impl and all arguments; `#distinct`
 - [x] Type identity: shared types one per interface; opaque types one per instance; no implicit conversion between instances
-- [ ] `#interface "X"` as a value and as a constraint `$G: Gfx`
+- [x] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [ ] Polymorphic members (static binding)
 - [ ] `@creates` / `@destroys` / `@borrows` notes: syntax and compiler checks (review B)
 - [ ] `typeInfo(#interface "X")` and `typeInfo(instance)`

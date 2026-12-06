@@ -13,11 +13,12 @@ import "seam:compiler/types"
 MAX_POLY_INST_DEPTH :: 64
 
 // A concrete compile-time argument to a polymorphic struct or procedure:
-// either a type (is_type == true) or a typed constant value.
+// a type (is_type == true), an interface instance (mod != nil) or a typed constant value.
 Poly_Arg :: struct {
     is_type: bool,
     type:    ^types.Type,
     value:   Value,
+    mod:     ^Module,
 }
 
 Poly_Struct_Param :: struct {
@@ -76,10 +77,10 @@ Poly_Proc_Template :: struct {
 
 @(private)
 poly_arg_equal :: proc(a, b: Poly_Arg) -> bool {
-    if a.is_type != b.is_type || a.type != b.type {
+    if a.is_type != b.is_type || a.type != b.type || a.mod != b.mod {
         return false
     }
-    if a.is_type {
+    if a.is_type || a.mod != nil {
         return true
     }
     return a.value == b.value
@@ -178,6 +179,11 @@ mangle_poly_arg :: proc(b: ^strings.Builder, arg: Poly_Arg) {
         mangle_type(b, arg.type)
         return
     }
+    if arg.mod != nil {
+        strings.write_string(b, "inst$")
+        sanitize_ident_chars(b, instance_display_name(arg.mod))
+        return
+    }
     switch v in arg.value {
     case i128:
         if v < 0 {
@@ -214,6 +220,10 @@ mangle_poly_arg :: proc(b: ^strings.Builder, arg: Poly_Arg) {
 display_poly_arg :: proc(b: ^strings.Builder, arg: Poly_Arg) {
     if arg.is_type {
         types.write(b, arg.type)
+        return
+    }
+    if arg.mod != nil {
+        strings.write_string(b, instance_display_name(arg.mod))
         return
     }
     switch v in arg.value {
@@ -617,6 +627,10 @@ bind_poly_entity :: proc(scope: ^Scope, name: string, span: source.Span, file: ^
     e.type = arg.type
     if arg.is_type {
         e.kind = .Type
+    } else if arg.mod != nil {
+        e.kind = .Module
+        e.mod = arg.mod
+        e.type = types.t_void
     } else {
         e.kind = .Const
         e.value = arg.value
@@ -1056,10 +1070,22 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             c.scope = tmpl.scope
             c.module = tmpl.module
             c.proc_info = nil
-            pt_t := check_type(c, f.type)
+            iface, is_iface := poly_param_interface(c, f.type)
+            pt_t: ^types.Type
+            if !is_iface && !c.yielded {
+                pt_t = check_type(c, f.type)
+            }
             c.ctx = saved
             if c.yielded {
                 return invalid()
+            }
+            if is_iface {
+                mod, mod_ok := check_poly_instance_arg(c, arg_node, f.name.name, iface)
+                if c.yielded || !mod_ok {
+                    return invalid()
+                }
+                bindings[f.name.name] = {mod = mod}
+                continue
             }
             if pt_t == types.t_type {
                 is_type_param = true
@@ -1531,7 +1557,7 @@ direct_poly_var_name :: proc(n: ^ast.Node, tmpl: ^Poly_Proc_Template) -> (string
 
 // Resolves a polymorphic struct template reference inside a parameter pattern (e.g. Typed_Buffer or Mod.Typed_Buffer).
 @(private)
-resolve_pattern_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, n: ^ast.Node) -> ^Poly_Struct_Template {
+resolve_pattern_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, n: ^ast.Node, bindings: ^map[string]Poly_Arg) -> ^Poly_Struct_Template {
     #partial switch v in n.derived {
     case ^ast.Ident:
         res := lookup(tmpl.scope, v.name)
@@ -1548,6 +1574,18 @@ resolve_pattern_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, n: ^
         mod_ident, is_mod   := v.expr.derived.(^ast.Ident)
         field_ident, is_fld := v.field.derived.(^ast.Ident)
         if is_mod && is_fld {
+            if arg, bound := bindings[mod_ident.name]; bound && arg.mod != nil {
+                // An instance parameter '$G: X': G.Name
+                me, ok := arg.mod.export_scope.entities[field_ident.name]
+                if !ok {
+                    return nil
+                }
+                if me.owner == nil && me.state != .Resolved && !c.final_pass {
+                    yield_entity(c, me)
+                    return nil
+                }
+                return me.kind == .Poly_Struct ? me.poly_struct : nil
+            }
             res := lookup(tmpl.scope, mod_ident.name)
             if res.entity != nil {
                 if res.entity.owner == nil && res.entity.state != .Resolved && !c.final_pass {
@@ -1656,7 +1694,7 @@ match_type_pattern :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, pattern: ^ast
         }
         return false
     case ^ast.Call:
-        pst := resolve_pattern_poly_struct(c, tmpl, v.expr)
+        pst := resolve_pattern_poly_struct(c, tmpl, v.expr, bindings)
         if pst == nil {
             return true
         }
@@ -1864,4 +1902,50 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     c.out.lits[inst_lit] = info
     enqueue_proc_body(c, info)
     return info
+}
+
+// The interface of a parameter type '$G: X' when X names an interface. is_iface is false for other types.
+@(private = "file")
+poly_param_interface :: proc(c: ^Checker, t: ^ast.Node) -> (iface: ^Interface_Schema, is_iface: bool) {
+    #partial switch v in t.derived {
+    case ^ast.Directive:
+        if v.name != "interface" {
+            return nil, false
+        }
+    case ^ast.Ident, ^ast.Selector:
+    case:
+        return nil, false
+    }
+    op := check_expr(c, t, nil)
+    if c.yielded || op.mode != .Interface {
+        return nil, false
+    }
+    return op.iface, true
+}
+
+// The argument of an instance parameter '$G: X': an instance of the interface X.
+@(private = "file")
+check_poly_instance_arg :: proc(c: ^Checker, node: ^ast.Node, name: string, iface: ^Interface_Schema) -> (^Module, bool) {
+    op := check_expr(c, node, nil)
+    if c.yielded || op.mode == .Invalid {
+        return nil, false
+    }
+    if op.mode != .Module || op.mod.iface == nil {
+        error(c, node.span, "the parameter '$%s' needs an instance of the interface '%s', such as '#import \"%s\"(impl = \"Name\")'", name, iface.name, iface.name)
+        return nil, false
+    }
+    if op.mod.iface != iface {
+        error(c, node.span, "the parameter '$%s' needs an instance of the interface '%s', not of '%s'", name, iface.name, op.mod.iface.name)
+        return nil, false
+    }
+    return op.mod, true
+}
+
+// The name of an interface instance in symbols and messages: the interface and the impl.
+@(private)
+instance_display_name :: proc(m: ^Module) -> string {
+    if m.impl_mod != nil {
+        return m.impl_mod.name
+    }
+    return m.name
 }

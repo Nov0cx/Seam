@@ -624,6 +624,7 @@ Real :: #import "Gfx"(impl = "Vulkan", P = Platform, DEBUG_LABELS = true);
 
 | Type | Identity | Example |
 | --- | --- | --- |
+| Instance parameters | `$G: X` takes an instance of the interface `X`, given explicitly at the call, not inferred; one procedure instance per instance (decided 2026-12-06) |
 | Shared types | One per interface | `Ref.Color == Real.Color` |
 | Opaque types | One per instance | `Ref.Buffer != Real.Buffer` |
 | Polymorphic types over instance types | One per instance | `Ref.TypedBuffer(V) != Real.TypedBuffer(V)` |
@@ -644,6 +645,8 @@ run :: ($G: Gfx, device: *G.Device, buf: *G.TypedBuffer($T), color: Gfx.Color) {
     G.endFrame(device, frame);
 }
 ```
+
+The argument of `$G` is an instance: an import constant, an interface parameter or another instance parameter. The call gives it explicitly (`run(Real, device, buf, color)`); it is not inferred from the other arguments. In the procedure, `G` is the instance: `G.Device`, `G.beginFrame(...)`, `#exists(G.drawMeshTasks)`, `G == H`. Two calls with the same instance share one procedure instance. `#modify` on a procedure with an instance parameter is not supported yet.
 
 **Principles to protect.** The type system around interfaces is the part of the design to protect most.
 
