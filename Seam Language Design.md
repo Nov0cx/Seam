@@ -302,6 +302,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
 | `return #tail f(x);` | A guaranteed tail call: `f` uses the stack frame of the caller (see "Tail calls") |
 | `#no_bounds_check` | Disables runtime bounds checks on a procedure (`f :: (...) #no_bounds_check { }`) or before a statement or block (`#no_bounds_check { ... }`) |
+| `#no_warnings` | Suppresses compiler warnings on a procedure (`f :: (...) #no_warnings { }`), before a statement, declaration or block (`#no_warnings { ... }`), or for the rest of a file (`#no_warnings;`). Optional string arguments name specific warnings (`#no_warnings("unused_var", "shadow")`) |
 | `S :: struct #no_copy { }` | Struct cannot be copied implicitly. Moving requires `move(x)`, which leaves `x` zeroed. Passing by pointer is unrestricted |
 | `#thread_local` | Thread-local global variable (`x: int #thread_local;`) |
 
@@ -1546,6 +1547,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Call explanation | `seam explain-call <file> <name>` shows candidates, inferred parameters, `#modify` results, rejections and the selection |
 | `#run` determinism | Declared inputs (`CompileTimeCommandLine`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`) are recorded; `#foreign` calls stay allowed, are untracked and prevent caching of the result |
 | `#caller_context` | Parameter type on an `#expand` macro (`c: #caller_context`) that exposes the caller's lexical scope via `c.name` alongside backticks; bound implicitly at the call site; chains across nested macros that declare `#caller_context`; compile-time only (decided 2026-12-06) |
+| Compiler warnings and `#no_warnings` | Warnings carry a `lower_snake_case` tag (`[unused_var]`, `[self_assign]`, ...); `#no_warnings` / `#no_warnings("name", ...)` disables warnings on a procedure, statement, declaration, block or rest of file; `-Werror` treats warnings as errors and `-no-warnings` suppresses them; unused non-call expression statements are a warning (`unused_expr`) with assignment typo hints (decided 2026-12-06) |
 
 **Open**
 
