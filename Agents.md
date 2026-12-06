@@ -11,7 +11,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>`, `seam lir <file>`, `seam run <file>` (builds through LLVM and runs the executable) and `seam build <file> -o <path>` (`-build-mode dll|lib` for a shared or static library). Arguments after a lone `-` are `CompileTimeCommandLine` of the build metaprogram. `compiler/workspace` runs the workspaces and the `#compiler` procedures of the `Compiler` module (`modules/Compiler/Compiler.sm`). The interpreter runs only `#run` code and the test suite. `seam test-suite` runs `tests/run`, `tests/build` (build metaprograms) and `tests/error`. `seam check seam-sketch` must report no errors.
 - `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
-- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the x86-64 backend, then phases 5 to 7.
+- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the Seam backend, then phases 5 to 7.
 
 ## Layout
 
@@ -41,8 +41,8 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 ## Compiler (when it starts)
 
 - Bootstrap compiler in Odin: frontend, Seam IR, IR interpreter for `#run`, LLVM backend through the LLVM C API. Read "Compiler architecture" first.
-- The custom x86-64 backend (COFF/ELF, CodeView/DWARF, unwind info) is written only in the self-hosted Seam compiler, after the swap. Do not add it to the Odin compiler.
-- Seam IR has no LLVM or x86-64 types.
+- The Seam backend (multi-target machine-code backend: x86-64 first, then ARM64 and others; COFF/ELF/Mach-O, CodeView/DWARF, unwind info; long-term goal to become the only backend) is written only in the self-hosted Seam compiler, after the swap. Do not add it to the Odin compiler.
+- Seam IR has no LLVM or target machine types.
 - `#run` executes only in the interpreter. It never depends on a backend.
 - Use LLVM tools as test oracles: `llvm-mc --show-encoding` for encoder bytes, `llvm-objdump` and `llvm-readobj` for objects.
 - One pinned LLVM version. The LLVM backend links the LLVM C API as a shared library: `LLVM-C.dll` / `LLVM-C.lib` on Windows, `libLLVM-23.so` on Linux.

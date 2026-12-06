@@ -44,7 +44,7 @@ Typed notes and `#compiles` sit in phase 2 because phase 3 already relies on the
 
 ### Compiler stages
 
-The language phases say what Seam has. The compiler stages say which compiler implements them and in which order. The Odin compiler implements phases 1 to 4. Then the compiler moves to Seam. The x86-64 backend and phases 5 to 7 are written only in the Seam compiler, so no work is done two times.
+The language phases say what Seam has. The compiler stages say which compiler implements them and in which order. The Odin compiler implements phases 1 to 4. Then the compiler moves to Seam. The Seam backend and phases 5 to 7 are written only in the Seam compiler, so no work is done two times.
 
 | Stage | Compiler | Work | Done when |
 | --- | --- | --- | --- |
@@ -52,19 +52,20 @@ The language phases say what Seam has. The compiler stages say which compiler im
 | B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
 | C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
 | D. Swap | Seam | The Seam compiler becomes the only compiler in development. The Odin compiler is frozen and gets only fixes that the bootstrap needs. | New compiler work goes into the Seam compiler only |
-| E. x86-64 backend | Seam | Encoder, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the x86-64 backend. All tests pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
+| E. Seam backend | Seam | Multi-target backend framework, x86-64 encoder first, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the Seam backend (x86-64). All tests pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
 | F. Phases 5 to 7 | Seam | Language phases 5 to 7 | Each phase as in the table above, tested on both backends |
 
 **Notes**
 
 - The IR interpreter comes in stage A, before stage B needs it for `#run`. It is also the first test oracle for the LLVM backend.
-- Until the x86-64 backend exists, debug builds use the LLVM backend at `-O0`. The LLVM backend writes debug metadata from stage A, so the bootstrap compiler output can be debugged.
-- The x86-64 backend comes before phases 5 to 7, so that work gets fast debug builds and every new feature is tested on both backends from the start.
-- The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `LLVM` impl. Stage E adds an `X64` impl. The compiler is then a user of its own main feature.
+- Until the Seam backend exists, debug builds use the LLVM backend at `-O0`. The LLVM backend writes debug metadata from stage A, so the bootstrap compiler output can be debugged.
+- The Seam backend comes before phases 5 to 7, so that work gets fast debug builds and every new feature is tested on both backends from the start.
+- The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `LLVM` impl. Stage E adds the `Seam` impl. The compiler is then a user of its own main feature.
+- Long term, the Seam backend adds ARM64, other targets and optimization passes, with the goal to replace LLVM and become the only backend.
 
 ## Compiler architecture
 
-The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, a custom x86-64 backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The backends read it through the Lowered IR (see "IR layers"). The bootstrap compiler has only the interpreter and the LLVM backend. The x86-64 backend is written after the swap, in the self-hosted compiler.
+The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, the Seam backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The backends read it through the Lowered IR (see "IR layers"). The bootstrap compiler has only the interpreter and the LLVM backend. The Seam backend is written after the swap, in the self-hosted compiler.
 
 &#91;embedded content: compiler pipeline · one IR, three consumers\]
 
@@ -73,16 +74,16 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | Part | Role | Notes |
 | --- | --- | --- |
 | Frontend | Parse, resolve, typecheck, bind interfaces | Also drives the build metaprogram and its message loop |
-| Seam IR | The one format that the interpreter reads and that the Lowered IR is made from | No LLVM or x64 types in it; designed to be easy to interpret |
+| Seam IR | The one format that the interpreter reads and that the Lowered IR is made from | No LLVM or target machine types in it; designed to be easy to interpret |
 | Lowered IR | The format that both backends read | Machine types, ABI parts, expanded checks; target-specific |
 | IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs via `libffi` |
-| x86-64 backend | Fast debug builds | Self-hosted compiler only. Encodes machine code itself and writes COFF (Windows) or ELF (Linux) objects with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB |
-| LLVM backend | Optimized release builds | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, linked as a shared library (`LLVM-C.dll` on Windows, `libLLVM-23.so` on Linux); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
+| Seam backend | Fast debug builds first; all targets and release builds long term | Self-hosted compiler only. Multi-target machine-code backend (x86-64 first, then ARM64 and other architectures). Encodes machine code itself and writes object files (COFF, ELF, Mach-O) with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB. Long-term goal: become the only backend |
+| LLVM backend | Bootstrap, optimized release builds, and targets not yet in the Seam backend | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, linked as a shared library (`LLVM-C.dll` on Windows, `libLLVM-23.so` on Linux); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
 
 **Consequences of this choice**
 
-- The custom backend targets x86-64 only; other targets go through LLVM. An ARM64 backend would be a second encoder reading the same Seam IR.
-- The backend writes its own object files and debug info: COFF with CodeView sections (.debug$S, .debug$T) on Windows, ELF with DWARF on Linux. Line info comes first; locals and types follow. It also writes unwind info (.pdata / .xdata on Windows, .eh\_frame on Linux), which debuggers, profilers and crash handlers need to walk the stack.
+- The Seam backend supports multiple targets over the shared Lowered IR and shared object and debug writers. Stage E implements x86-64 first; ARM64 and other architectures follow as target encoders inside the Seam backend. Until the Seam backend covers a target or release optimizations, LLVM handles it. The long-term goal is for the Seam backend to replace LLVM and become the only backend.
+- The Seam backend writes its own object files and debug info: COFF with CodeView sections (.debug$S, .debug$T) on Windows, ELF with DWARF on Linux, and Mach-O with DWARF on macOS when that target is added. Line info comes first; locals and types follow. It also writes unwind info (.pdata / .xdata on Windows, .eh\_frame on Linux), which debuggers, profilers and crash handlers need to walk the stack.
 - `#run` never depends on a backend: it runs in the interpreter, so compile-time code behaves the same whichever backend builds the program.
 - LLVM's tools stay as test oracles: the encoder's bytes are checked against llvm-mc --show-encoding, and objects are checked with llvm-objdump and llvm-readobj. The backend can also print its output as assembly text for reading and diffing against the LLVM path.
 
@@ -112,11 +113,11 @@ AST -> typed AST -> Seam IR -> Lowered IR -> backend
 | Layer | Holds | Read by |
 | --- | --- | --- |
 | Seam IR | Language semantics | Interpreter, lowering for code generation |
-| Lowered IR | Code generation decisions: aggregate decomposition, calling convention lowering, register classes, ABI result handling, stack layout, intrinsic expansion | LLVM backend, x86-64 backend |
+| Lowered IR | Code generation decisions: aggregate decomposition, calling convention lowering, register classes, ABI result handling, stack layout, intrinsic expansion | LLVM backend, Seam backend |
 
 - The frontend makes no code generation decisions.
 - Seam IR keeps stack slots with explicit `load` and `store`. LLVM `mem2reg` makes SSA.
-- The Lowered IR is in both compilers. The backends read only the Lowered IR, so the LLVM and x86-64 backends use the same ABI split and the same expansions.
+- The Lowered IR is in both compilers. The backends read only the Lowered IR, so the LLVM and Seam backends use the same ABI split and the same expansions.
 - The rules for by-reference parameters, by-reference results and the context pointer stay in Seam IR (see "Seam IR"). They are language semantics: the interpreter uses them, and aliasing and in-place construction depend on them.
 - The Lowered IR is target-specific. One pass makes it from Seam IR for one `Target` and one build mode (debug or release).
 
@@ -166,7 +167,7 @@ LLVM gets the triple, the data layout and the code. It knows nothing of the plat
 
 ### Seam ABI
 
-The Seam ABI is the calling convention of every procedure that is not `#c_call`: direct calls, calls through procedure values, interface procedures of `#dynamic` libraries and plugins. The LLVM backend and the x86-64 backend use the same rules, so their objects link together. `#c_call` and `#foreign` procedures keep the C rules of the target (see "C interop"). The interpreter does not use the Seam ABI.
+The Seam ABI is the calling convention of every procedure that is not `#c_call`: direct calls, calls through procedure values, interface procedures of `#dynamic` libraries and plugins. The LLVM backend and the Seam backend use the same rules, so their objects link together. `#c_call` and `#foreign` procedures keep the C rules of the target (see "C interop"). The interpreter does not use the Seam ABI.
 
 The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits each value into its parts and passes them as scalars, so the ABI does not depend on how LLVM lowers aggregates. An INTEGER part is an LLVM integer up to its last data byte (`i64`, `i24`). An SSE part is `float` when it holds one `f32`, else `double`, also for two `f32` (Windows x64 passes a `<2 x float>` vector through memory). The results are one LLVM struct of their parts, or one scalar.
 
@@ -374,7 +375,7 @@ if err  reportFatal("bad header");   // unlikely branch, no hint needed
 - `#force_inline` and `#cold` together are a compile error.
 - A branch that always calls a `#cold` procedure counts as unlikely.
 - Compiler-made error paths are cold automatically: bounds-check traps, division-by-zero traps, shift traps, failed asserts, calls before `select()`, and lifecycle crashes.
-- In Seam IR, `br_if` stores a branch weight (`likely`, `unlikely` or `none`) and a procedure stores a `cold` flag. LLVM writes `!prof !{!"branch_weights", i32 2000, i32 1}` metadata and the `cold` function attribute. The x86-64 backend orders blocks so likely paths fall through and unlikely blocks sit at the end of the procedure.
+- In Seam IR, `br_if` stores a branch weight (`likely`, `unlikely` or `none`) and a procedure stores a `cold` flag. LLVM writes `!prof !{!"branch_weights", i32 2000, i32 1}` metadata and the `cold` function attribute. The Seam backend orders blocks so likely paths fall through and unlikely blocks sit at the end of the procedure.
 
 **Error handling.** Seam has no exceptions. Procedures return multiple values, typically with a trailing `bool` or error value. Four forms remove error-check boilerplate:
 
@@ -1367,7 +1368,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Thread-local storage | `#thread_local` on global variables |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
-| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
+| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and Seam backend (x86-64 SSE/AVX, later ARM64 NEON) |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
@@ -1398,7 +1399,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
-| x86-64 backend | Written after the swap, in the self-hosted compiler; phases 5 to 7 follow it |
+| Seam backend | Multi-target machine-code backend (`Seam` impl of `Backend.smi`), written after the swap in the self-hosted compiler; stage E implements x86-64 first, phases 5 to 7 follow it; later adds ARM64, other targets and optimization passes with the long-term goal to replace LLVM and become the only backend (updated 2026-12-06) |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |

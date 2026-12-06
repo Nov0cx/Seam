@@ -19,7 +19,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | `#run` | Runs only in the IR interpreter, never in a backend |
-| Backends | LLVM through the LLVM C API (bootstrap and release); x86-64 written only in the Seam compiler |
+| Backends | LLVM through the LLVM C API (bootstrap, release, targets not yet in the Seam backend); Seam backend written only in the Seam compiler (x86-64 first, then ARM64 and other targets; long-term goal: become the only backend) |
 | LLVM | Pinned to LLVM 23 (major version 23); the LLVM C API linked as a shared library; LLVM tools are test oracles |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Array `.count` | Compile-time constant when the base has no side effects; otherwise evaluates the base and returns `s64` |
@@ -37,7 +37,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once`; no allocation; phase 1 uses `#if OS` and `#foreign`; threads in `#run` are an error |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
-| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and x86-64 SSE/AVX |
+| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and Seam backend (x86-64 SSE/AVX, later ARM64 NEON) |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
 | Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
 | Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `@creates` leak checks |
@@ -58,7 +58,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 ```
  .sm / .smi ──► lexer ──► parser ──► checker ──► lowering ──► Seam IR ──┬──► IR interpreter (#run, tests)
                                         ▲                               ├──► codegen ──► Lowered IR ──► LLVM backend (C API) ──► .obj ──► clang (link) ──► exe
-                                        └──── #run results, #insert ◄───┘                 (x86-64 backend: Seam compiler only)
+                                        └──── #run results, #insert ◄───┘                 (Seam backend: Seam compiler only)
 ```
 
 **Packages** (`compiler/`, Odin, Apache 2.0)
@@ -217,7 +217,7 @@ The code generation decisions move from `llvm/emit.odin` into the Lowered IR (de
 
 ### ARM64 and macOS
 
-Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. The LLVM backend covers all of them. The x86-64 backend of stage E does not.
+Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. The LLVM backend covers all of them first. The Seam backend starts with x86-64 in stage E and adds ARM64 and other targets later.
 
 Their CI jobs may fail. When all items of a target are done, set `required: true` for its job in `.github/workflows/ci.yml`. The failures named in the items are from the last run before the backend moved to the LLVM C API.
 
@@ -344,7 +344,7 @@ Release packages
 - [x] `main :: () #c_call` is reported only by `seam run` and `seam build` (interpreter and LLVM entry checks), not by the checker.
 - [x] `#add_context` after `Context` is laid out is an error: a module imported only inside a procedure body, or source injected by the stall hook. Decision: keep the error; `#add_context` must come from top-level code or top-level imports discovered before `Context` is laid out.
 - [x] `#c_call` procedures use the default LLVM calling convention without the C struct passing rules (`@Incomplete` in `llvm/emit.odin`). Done with "LLVM: C calling convention and struct passing rules" in C interop.
-- [x] Seam ABI: write the register rules for Seam procedures in the design document (arguments, results, hidden pointers, context register) for Windows x64 and System V. The LLVM emitter splits structs into registers itself instead of passing LLVM aggregates, so the ABI does not depend on how LLVM lowers aggregates. The x86-64 backend and `#dynamic` libraries follow the same rules. `#c_call` procs keep the C rules
+- [x] Seam ABI: write the register rules for Seam procedures in the design document (arguments, results, hidden pointers, context register) for Windows x64 and System V. The LLVM emitter splits structs into registers itself instead of passing LLVM aggregates, so the ABI does not depend on how LLVM lowers aggregates. The Seam backend and `#dynamic` libraries follow the same rules. `#c_call` procs keep the C rules
 - [x] Seam ABI: a struct parameter larger than 16 bytes is passed as a read-only pointer to the caller's value. The callee copies it only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee
 - [x] Seam ABI: a result larger than 16 bytes is written through a hidden pointer to its destination (the variable of `x := f()`, the result of the caller for `return f()`), with no temporary copy
 - [x] Seam ABI bug (from the by-reference result step): a declaration `x := f()` or `x := T.{...}` writes into the slot of `x` during the call or while it builds the literal. In a loop, the slot of `x` is the storage of the previous iteration, so a pointer saved from it (`seen = *x;`) reads the new, partly written value: `x := T.{i, seen.A, 0}` gives `seen.A == x.A`. Before, the value was built in a temporary. Use the variable as the destination only when its address is not taken in the procedure, else a temporary. Add this condition to "Seam ABI" and "Seam IR" in the design document. A test in `tests/run` with a loop and a saved pointer
@@ -404,7 +404,7 @@ Release packages
 
 Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
-- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
+- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct (maybe move to after metaprogramming)
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
@@ -427,6 +427,7 @@ Open issues:
 - [ ] `#insert` in `.smi` files, declarations only; generation before impl checks
 - [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
 - [ ] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
+- [ ] give errors at expaned location and at original in the program (see compile time tooling)
 
 ### Compile-time tooling
 
@@ -453,7 +454,7 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 
 - [ ] Port in the same order as stage A: source and diagnostics, lexer, parser, types, checker, lowering, IR, interpreter, LLVM backend, driver
 - [ ] Use phases 1 to 4 only
-- [ ] The backend is an interface: `Backend.smi` with an `llvm` impl
+- [ ] The backend is an interface: `Backend.smi` with an `LLVM` impl
 - [ ] `Target` value and platform folders `platforms/windows` and `platforms/linux` (design document, "Targets and platforms")
 - [ ] Port the compile-time tooling
 - [ ] Allocators: one arena per compiler phase or work unit; tracking allocator in debug builds
@@ -478,20 +479,25 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
 - [ ] The Odin compiler is frozen; it gets only fixes that the bootstrap needs
 - [ ] Decide the bootstrap path for new checkouts (design document, Open: chain of tagged versions or a checked-in `.ll` build)
 
-## Stage E: x86-64 backend (Seam compiler only)
+## Stage E: Seam backend (Seam compiler only)
 
-Goal: the compiler builds itself with the x86-64 backend. All tests pass on both backends.
+Goal: the compiler builds itself with the Seam backend (x86-64 first). All tests pass on both backends.
 
-- [ ] The x86-64 backend reads the Lowered IR (design document, "IR layers"), ported to Seam in stage C
-- [ ] `x64` impl of `Backend.smi`
-- [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Seam IR
-- [ ] Encoder; bytes checked against `llvm-mc --show-encoding`
+- [ ] The Seam backend reads the Lowered IR (design document, "IR layers"), ported to Seam in stage C
+- [ ] `Seam` impl of `Backend.smi`, structured with shared codegen, object and debug writers and per-architecture target encoders (x86-64 in stage E; ARM64 and others later)
+- [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Lowered IR
+- [ ] x86-64 encoder; bytes checked against `llvm-mc --show-encoding`
 - [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
 - [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
 - [ ] Unwind info: `.pdata` / `.xdata` and `.eh_frame`
 - [ ] Assembly text output for reading and diffs against the LLVM path
 - [ ] Link with link.exe, lld-link or ld
-- [ ] Differential fuzzing compares the interpreter, the LLVM build and the x86-64 backend
+- [ ] Differential fuzzing compares the interpreter, the LLVM build and the Seam backend
+
+Long term (after stage E, toward replacing LLVM as the only backend):
+
+- [ ] ARM64 target encoder (AArch64) and Mach-O object writer; other architectures as needed
+- [ ] Optimization passes and release-grade register allocation so the Seam backend covers release builds and removes the LLVM dependency
 
 ## Stage F: Language phases 5 to 7 (Seam compiler)
 
@@ -538,8 +544,8 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Portable `Simd` standard module: shuffles, blends, horizontal reductions, masked load and store, FMA, conversions
 - [ ] Target intrinsics module (`x86_64` SSE2, SSE4.1, AVX, AVX2 and FMA, gated with `#if`)
 - [ ] LLVM backend: vector types, vector instructions and target intrinsics
-- [ ] x86-64 backend: XMM/YMM register allocation, SSE/AVX instruction selection and encoding (checked against `llvm-mc --show-encoding`)
-- [ ] Tests across the interpreter, LLVM and x86-64 backends
+- [ ] Seam backend: XMM/YMM register allocation, SSE/AVX instruction selection and encoding for x86-64 (checked against `llvm-mc --show-encoding`), later ARM64 NEON
+- [ ] Tests across the interpreter, LLVM and Seam backends
 
 ### Shaders in Seam (standard modules)
 
