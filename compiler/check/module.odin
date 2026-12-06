@@ -31,6 +31,7 @@ Module :: struct {
     impl_schema:    ^Impl_Schema,
     import_dir:     ^ast.Directive, // the import that bound the impl
     import_file:    ^source.Source_File,
+    type_info:      ^Instance_Info, // typeInfo of an interface instance, made at its first use
 }
 
 @(private)

@@ -1558,6 +1558,10 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
             case .Array_Pop:
                 return lower_array_pop(l, v, t)
             case .Type_Info:
+                if use, is_iface := l.checked.interface_infos[v.args[0]]; is_iface {
+                    g := use.iface != nil ? emit_interface_info(l, use.iface) : emit_instance_info(l, use.instance)
+                    return emit(l, {op = .Ptr_Cast, type = t}, g)
+                }
                 ti := emit_type_info(l, l.checked.expr_types[v.args[0]])
                 return emit(l, {op = .Ptr_Cast, type = t}, ti)
             case .Atomic_Load ..= .Cpu_Relax:
@@ -2178,6 +2182,106 @@ type_info_slice :: proc(l: ^Lowerer, name: string, elem: ^types.Type, elems: []i
     append(&l.m.globals, ir.Global_Info{name = name, type = arr_t, value = ir.add_aggregate(l.m, arr_t, elems)})
     append(&l.type_info_data, g)
     return ir.add_aggregate(l.m, types.slice_of(tbl, elem), {g, ir.Const_Int{i128(len(elems))}})
+}
+
+// The TypeInfoInterface global of info.
+@(private)
+emit_interface_info :: proc(l: ^Lowerer, info: ^check.Interface_Info) -> ir.Global {
+    if g, ok := l.iface_infos[info]; ok {
+        return g
+    }
+    tbl  := &l.checked.table
+    str  := proc(l: ^Lowerer, s: string) -> ir.Value {
+        return const_value(l, s, types.t_string)
+    }
+    null := ir.Value(ir.Const_Int{0})
+
+    params := make([]ir.Value, len(info.params), context.temp_allocator)
+    for p, i in info.params {
+        t := p.type != nil ? ir.Value(emit_type_info(l, p.type)) : null
+        params[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_param, {str(l, p.name), t, str(l, p.interface_name)})
+    }
+    procs := make([]ir.Value, len(info.procs), context.temp_allocator)
+    for p, i in info.procs {
+        names := make([]ir.Value, len(p.param_names), context.temp_allocator)
+        for n, j in p.param_names {
+            names[j] = str(l, n)
+        }
+        procs[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_proc, {
+            str(l, p.name),
+            ir.Const_Int{i128(p.kind)},
+            str(l, p.signature),
+            type_info_slice(l, "__ti_iface_param_names", types.t_string, names),
+            ir.Const_Int{i128(p.lifecycle)},
+            str(l, p.lifecycle_arg),
+        })
+    }
+    consts := make([]ir.Value, len(info.consts), context.temp_allocator)
+    for k, i in info.consts {
+        consts[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_const, {str(l, k.name), ir.Const_Int{k.required ? 1 : 0}, str(l, k.text)})
+    }
+    tys := make([]ir.Value, len(info.types), context.temp_allocator)
+    for t, i in info.types {
+        tys[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_type, {str(l, t.name), ir.Const_Int{t.opaque ? 1 : 0}})
+    }
+    impls := make([]ir.Value, len(info.impls), context.temp_allocator)
+    for name, i in info.impls {
+        impls[i] = str(l, name)
+    }
+    value := ir.add_aggregate(l.m, tbl.t_ti_interface, {
+        str(l, info.name),
+        type_info_slice(l, "__ti_iface_params", tbl.t_ti_iface_param, params),
+        type_info_slice(l, "__ti_iface_procs", tbl.t_ti_iface_proc, procs),
+        type_info_slice(l, "__ti_iface_consts", tbl.t_ti_iface_const, consts),
+        type_info_slice(l, "__ti_iface_types", tbl.t_ti_iface_type, tys),
+        type_info_slice(l, "__ti_iface_impls", types.t_string, impls),
+    })
+    g     := ir.Global(len(l.m.globals))
+    append(&l.m.globals, ir.Global_Info{name = "__ti_interface", type = tbl.t_ti_interface, value = value})
+    append(&l.type_info_data, g)
+    l.iface_infos[info] = g
+    return g
+}
+
+// The TypeInfoInterfaceInstance global of info. The value of each constant is an Any that points
+// to a global with the constant.
+@(private)
+emit_instance_info :: proc(l: ^Lowerer, info: ^check.Instance_Info) -> ir.Global {
+    if g, ok := l.instance_infos[info]; ok {
+        return g
+    }
+    tbl := &l.checked.table
+    str := proc(l: ^Lowerer, s: string) -> ir.Value {
+        return const_value(l, s, types.t_string)
+    }
+
+    args := make([]ir.Value, len(info.args), context.temp_allocator)
+    for a, i in info.args {
+        args[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_arg, {str(l, a.name), str(l, a.value)})
+    }
+    consts := make([]ir.Value, len(info.consts), context.temp_allocator)
+    for e, i in info.consts {
+        value: ir.Global
+        if e.aggregate {
+            value = global_ref(l, e)
+        } else {
+            value = ir.Global(len(l.m.globals))
+            append(&l.m.globals, ir.Global_Info{name = "__ti_iface_value", type = e.type, value = const_value(l, e.value, e.type)})
+        }
+        any := ir.add_aggregate(l.m, tbl.t_any, {emit_type_info(l, e.type), value})
+        consts[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_value, {str(l, e.name), any})
+    }
+    value := ir.add_aggregate(l.m, tbl.t_ti_iface_instance, {
+        emit_interface_info(l, info.iface),
+        str(l, info.impl_name),
+        type_info_slice(l, "__ti_iface_args", tbl.t_ti_iface_arg, args),
+        type_info_slice(l, "__ti_iface_values", tbl.t_ti_iface_value, consts),
+    })
+    g     := ir.Global(len(l.m.globals))
+    append(&l.m.globals, ir.Global_Info{name = "__ti_instance", type = tbl.t_ti_iface_instance, value = value})
+    append(&l.type_info_data, g)
+    l.instance_infos[info] = g
+    return g
 }
 
 @(private)

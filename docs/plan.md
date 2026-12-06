@@ -399,7 +399,7 @@ Release packages
 - [x] `#interface "X"` as a value and as a constraint `$G: Gfx`
 - [x] Polymorphic members (static binding)
 - [x] `#creates` / `#destroys` / `#borrows` directives: syntax and compiler checks (review B)
-- [ ] `typeInfo(#interface "X")` and `typeInfo(instance)`
+- [x] `typeInfo(#interface "X")` and `typeInfo(instance)`
 - [ ] `.InterfaceInstance` build message; `checkAllImplementations(w)`
 - [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
 - [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
@@ -412,6 +412,7 @@ Release packages
 - [ ] `#modify` on a procedure with an instance parameter `$G: X` is "not supported yet": the `#modify` block has no variable for an instance
 - [ ] The shared type dependency test is on names (`find_independent_decls`, `check/shared_types.odin`): after a `#load`, an `#insert` or a bare `#import` that names the parameters, every name that the interface file does not declare makes a shared type one per instance, also names of other modules
 - [ ] A type mismatch between two instances names the type without the instance ("cannot convert *Handle to *Handle: two types with one name, ..."). Name the instance (`Ref.Buffer`) in the message
+- [ ] `TypeInfoInterface` lists no notes of the procedures and no declarations inside a top-level `#if`; a required constant is found by the form of its value (a type expression), so `B :: A` with a constant `A` is listed as required
 - [ ] Run the Linux (WSL) unit tests and suite for the Phase 3 interface work
 
 ### Phase 4: Metaprogramming

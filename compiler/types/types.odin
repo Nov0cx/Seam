@@ -150,6 +150,17 @@ Table :: struct {
     t_any:                  ^Type,
     t_operating_system:     ^Type,
     t_memory_order:         ^Type, // MemoryOrder of the Thread module; nil until its #intrinsic procedures are resolved
+    // typeInfo of an interface and of an interface instance.
+    t_interface_proc_kind:  ^Type,
+    t_interface_lifecycle:  ^Type,
+    t_ti_iface_param:       ^Type,
+    t_ti_iface_proc:        ^Type,
+    t_ti_iface_const:       ^Type,
+    t_ti_iface_type:        ^Type,
+    t_ti_interface:         ^Type,
+    t_ti_iface_arg:         ^Type,
+    t_ti_iface_value:       ^Type,
+    t_ti_iface_instance:    ^Type,
 }
 
 // The members of the built-in enum OperatingSystem, in order.
@@ -331,6 +342,39 @@ init_runtime_types :: proc(t: ^Table) {
     })
     t.t_type_info_array = runtime_struct(t, "TypeInfoArray", {info, {name = "ElementType", type = ti_ptr}, {name = "ArrayCount", type = t_s64}, {name = "IsDynamic", type = t_bool}})
     t.t_type_info_distinct = runtime_struct(t, "TypeInfoDistinct", {info, {name = "Name", type = t_string}, {name = "BaseType", type = ti_ptr}, {name = "Notes", type = notes}})
+
+    kinds := []Enum_Member{{name = "Required", value = 0}, {name = "Default", value = 1}, {name = "Optional", value = 2}, {name = "CompileTime", value = 3}}
+    t.t_interface_proc_kind = new_enum(t, "InterfaceProcedureKind", t_u32, slice.clone(kinds, t.allocator))
+    lifecycle := []Enum_Member{{name = "None", value = 0}, {name = "Creates", value = 1}, {name = "Borrows", value = 2}, {name = "Destroys", value = 3}}
+    t.t_interface_lifecycle = new_enum(t, "InterfaceLifecycle", t_u32, slice.clone(lifecycle, t.allocator))
+    strings_slice := slice_of(t, t_string)
+    t.t_ti_iface_param = runtime_struct(t, "TypeInfoInterfaceParameter", {{name = "Name", type = t_string}, {name = "Type", type = ti_ptr}, {name = "InterfaceName", type = t_string}})
+    t.t_ti_iface_proc = runtime_struct(t, "TypeInfoInterfaceProcedure", {
+        {name = "Name", type = t_string},
+        {name = "Kind", type = t.t_interface_proc_kind},
+        {name = "SignatureText", type = t_string},
+        {name = "ParameterNames", type = strings_slice},
+        {name = "Lifecycle", type = t.t_interface_lifecycle},
+        {name = "LifecycleArgument", type = t_string},
+    })
+    t.t_ti_iface_const = runtime_struct(t, "TypeInfoInterfaceConstant", {{name = "Name", type = t_string}, {name = "IsRequired", type = t_bool}, {name = "Text", type = t_string}})
+    t.t_ti_iface_type = runtime_struct(t, "TypeInfoInterfaceType", {{name = "Name", type = t_string}, {name = "IsOpaque", type = t_bool}})
+    t.t_ti_interface = runtime_struct(t, "TypeInfoInterface", {
+        {name = "Name", type = t_string},
+        {name = "Parameters", type = slice_of(t, t.t_ti_iface_param)},
+        {name = "Procedures", type = slice_of(t, t.t_ti_iface_proc)},
+        {name = "Constants", type = slice_of(t, t.t_ti_iface_const)},
+        {name = "Types", type = slice_of(t, t.t_ti_iface_type)},
+        {name = "Implementations", type = strings_slice},
+    })
+    t.t_ti_iface_arg = runtime_struct(t, "TypeInfoInterfaceArgument", {{name = "Name", type = t_string}, {name = "Value", type = t_string}})
+    t.t_ti_iface_value = runtime_struct(t, "TypeInfoInterfaceValue", {{name = "Name", type = t_string}, {name = "Value", type = t.t_any}})
+    t.t_ti_iface_instance = runtime_struct(t, "TypeInfoInterfaceInstance", {
+        {name = "Interface", type = pointer_to(t, t.t_ti_interface)},
+        {name = "ImplName", type = t_string},
+        {name = "Arguments", type = slice_of(t, t.t_ti_iface_arg)},
+        {name = "Constants", type = slice_of(t, t.t_ti_iface_value)},
+    })
 }
 
 // A built-in struct with the fields in order.

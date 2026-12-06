@@ -2046,8 +2046,35 @@ check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         error(c, v.span, "'typeInfo' expects 1 argument, found %d", len(v.args))
         return invalid()
     }
+    // An interface or an interface instance.
+    #partial switch a in v.args[0].derived {
+    case ^ast.Ident, ^ast.Selector, ^ast.Directive:
+        if d, is_dir := a.(^ast.Directive); is_dir && d.name != "interface" {
+            break
+        }
+        op := check_expr(c, v.args[0], nil)
+        if c.yielded || op.mode == .Invalid {
+            return invalid()
+        }
+        if op.mode == .Interface {
+            c.out.interface_infos[v.args[0]] = {iface = op.iface.info}
+            return {mode = .Value, type = types.pointer_to(&c.out.table, c.out.table.t_ti_interface)}
+        }
+        if op.mode == .Module {
+            if op.mod.iface == nil {
+                error(c, v.args[0].span, "'typeInfo' takes a type, an interface or an interface instance; '%s' is a module", op.mod.name)
+                return invalid()
+            }
+            info, ok := instance_info_of(c, op.mod)
+            if !ok {
+                return invalid()
+            }
+            c.out.interface_infos[v.args[0]] = {instance = info}
+            return {mode = .Value, type = types.pointer_to(&c.out.table, c.out.table.t_ti_iface_instance)}
+        }
+    }
     t := check_type(c, v.args[0])
-    if c.yielded || t.kind == .Invalid {
+    if c.yielded || t.kind == .Invalid || !check_opaque_use(c, t, v.args[0].span) {
         return invalid()
     }
     if !types.underlying(t).complete {

@@ -428,6 +428,8 @@ Checked_File :: struct {
     foreign_procs:    [dynamic]^Proc_Info, // #foreign procedures; their lit has no body
     libraries:        [dynamic]^Library,
     runs:             map[^ast.Node]^Run_Info, // #run directives and global initializers that run
+    // typeInfo of an interface or an interface instance: the argument node -> its info.
+    interface_infos:  map[^ast.Node]Interface_Type_Info_Use,
     table:            types.Table,
 }
 
@@ -564,6 +566,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
     out.branch_hints = make(map[^ast.Node]ast.Branch_Hint)
     out.push_aliases = make(map[^ast.Push_Context]bool)
     out.runs = make(map[^ast.Node]^Run_Info)
+    out.interface_infos = make(map[^ast.Node]Interface_Type_Info_Use)
     types.init(&out.table)
     out.context_type = types.new_struct(&out.table, "Context")
     out.context_type.symbol_name = "Context"
@@ -681,6 +684,16 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoRelativePointer", type = table.t_type_info_rel_ptr})
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoProcedure", type = table.t_type_info_proc})
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoStructMember", type = table.t_type_info_member})
+    add_builtin_entity(s, {kind = .Type, name = "InterfaceProcedureKind", type = table.t_interface_proc_kind})
+    add_builtin_entity(s, {kind = .Type, name = "InterfaceLifecycle", type = table.t_interface_lifecycle})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceParameter", type = table.t_ti_iface_param})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceProcedure", type = table.t_ti_iface_proc})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceConstant", type = table.t_ti_iface_const})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceType", type = table.t_ti_iface_type})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterface", type = table.t_ti_interface})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceArgument", type = table.t_ti_iface_arg})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceValue", type = table.t_ti_iface_value})
+    add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceInstance", type = table.t_ti_iface_instance})
     add_builtin_entity(s, {kind = .Type, name = "Note", type = table.t_note})
     add_builtin_entity(s, {kind = .Type, name = "NoteArg", type = table.t_note_arg})
     add_builtin_entity(s, {kind = .Type, name = "Any", type = table.t_any})

@@ -62,7 +62,9 @@ Lowerer :: struct {
     globals:          map[^check.Entity]ir.Global,
     strings:          map[string]ir.String_Ref,
     type_infos:       map[^types.Type]ir.Global,
-    type_info_data:   [dynamic]ir.Global, // the arrays that Type_Info globals point to
+    type_info_data:   [dynamic]ir.Global,                  // the arrays that Type_Info globals point to
+    iface_infos:      map[^check.Interface_Info]ir.Global, // TypeInfoInterface globals
+    instance_infos:   map[^check.Instance_Info]ir.Global,  // TypeInfoInterfaceInstance globals
     // State of the current procedure.
     p:                ^ir.Proc,
     block:            ir.Block_Id,
@@ -165,6 +167,8 @@ make_lowerer :: proc(file: ^source.Source_File, checked: ^check.Checked_File) ->
         strings          = make(map[string]ir.String_Ref, context.temp_allocator),
         type_infos       = make(map[^types.Type]ir.Global, context.temp_allocator),
         type_info_data   = make([dynamic]ir.Global, context.temp_allocator),
+        iface_infos      = make(map[^check.Interface_Info]ir.Global, context.temp_allocator),
+        instance_infos   = make(map[^check.Instance_Info]ir.Global, context.temp_allocator),
         slots            = make(map[^check.Entity]ir.Slot, context.temp_allocator),
         scopes           = make(map[^ast.Node]ir.Scope_Id, context.temp_allocator),
         push_ctx_slots   = make(map[Push_Ctx_Key]ir.Slot, context.temp_allocator),

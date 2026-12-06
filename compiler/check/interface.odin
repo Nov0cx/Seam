@@ -25,6 +25,7 @@ Interface_Schema :: struct {
     independent:    Shared_Independent, // shared declarations that are one per interface
     shared_types:   map[string]^Entity, // their entities in the first instance that declares them
     first_instance: ^Module,
+    info:           ^Interface_Info, // typeInfo(#interface "X")
 }
 
 // The entry file of an impl: the name and the parameters of #implements.
@@ -320,6 +321,7 @@ extract_interface_schema :: proc(c: ^Checker, file: ^source.Source_File) -> ^Int
         directive_span = d.span,
         params         = params[:],
         independent    = find_independent_decls(root, params[:], c.universe),
+        info           = make_interface_info(c, file, root, name, dir, params[:]),
     }
     return s
 }
