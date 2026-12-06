@@ -245,7 +245,8 @@ load_source_cached :: proc(c: ^Checker, path: string) -> (file: ^source.Source_F
     if c.timings != nil {
         t0 = time.tick_now()
     }
-    loaded, load_err := source.load_file(path, c.source_allocator)
+    // The file keeps its path, which must live as long as the file.
+    loaded, load_err := source.load_file(strings.clone(path, c.source_allocator), c.source_allocator)
     if c.timings != nil {
         c.timings.load += time.tick_since(t0)
     }
