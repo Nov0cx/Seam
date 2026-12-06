@@ -501,9 +501,9 @@ Checker :: struct {
     poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
     // Implicit context.
     add_contexts:        [dynamic]Pending_Add_Context,
-    context_queued:      bool,                  // the Context_Type task exists; later #add_context is an error
+    context_queued:      bool,                             // the Context_Type task exists; later #add_context is an error
     // C interop.
-    c_symbols:           map[string]^Proc_Info, // #foreign symbol -> first declaration
+    c_symbols:           map[string]^Proc_Info,            // #foreign symbol -> first declaration
     // Interfaces.
     signature_lits:      map[^ast.Directive]^ast.Proc_Lit, // name :: #signature { } in an impl
 }

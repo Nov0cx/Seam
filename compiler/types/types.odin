@@ -84,30 +84,30 @@ Enum_Member :: struct {
 }
 
 Type :: struct {
-    kind:        Kind,
-    size:        int,
-    align:       int,
-    signed:      bool,          // Int
-    is_flags:    bool,          // Enum (enum_flags)
-    is_variadic: bool,          // Proc (last param is variadic ..T, stored as [] T)
-    c_call:      bool,          // Proc: #c_call, no hidden context parameter
-    c_variadic:  bool,          // Proc: #c_variadic, C varargs after params
-    is_any:      bool,          // built-in Any struct
-    no_copy:     bool,          // Struct, Union (#no_copy)
-    opaque_owner: rawptr,       // Struct, Union: the impl module of an opaque interface type; other code uses only pointers to it
-    name:        string,        // primitives, structs, unions and enums
-    symbol_name: string,        // stable mangled name for IR and LLVM (polymorphic instances)
-    elem:        ^Type,         // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
-    offset_type: ^Type,         // Relative_Ptr: signed integer offset type (default s32)
-    len:         int,           // Array
-    fields:      []Field,       // Struct, Union
-    members:     []Enum_Member, // Enum
-    notes:       []Note,        // Struct, Union, Enum, Distinct: the notes of the declaration
-    params:      []^Type,             // Proc
-    results:     []^Type,             // Proc, Tuple
-    complete:    bool,                // false while a struct or union lays out its fields
-    file:        ^source.Source_File, // declaration file for Struct, Union, Enum, Distinct; nil for built-ins
-    span:        source.Span,
+    kind:         Kind,
+    size:         int,
+    align:        int,
+    signed:       bool,                // Int
+    is_flags:     bool,                // Enum (enum_flags)
+    is_variadic:  bool,                // Proc (last param is variadic ..T, stored as [] T)
+    c_call:       bool,                // Proc: #c_call, no hidden context parameter
+    c_variadic:   bool,                // Proc: #c_variadic, C varargs after params
+    is_any:       bool,                // built-in Any struct
+    no_copy:      bool,                // Struct, Union (#no_copy)
+    opaque_owner: rawptr,              // Struct, Union: the impl module of an opaque interface type; other code uses only pointers to it
+    name:         string,              // primitives, structs, unions and enums
+    symbol_name:  string,              // stable mangled name for IR and LLVM (polymorphic instances)
+    elem:         ^Type,               // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
+    offset_type:  ^Type,               // Relative_Ptr: signed integer offset type (default s32)
+    len:          int,                 // Array
+    fields:       []Field,             // Struct, Union
+    members:      []Enum_Member,       // Enum
+    notes:        []Note,              // Struct, Union, Enum, Distinct: the notes of the declaration
+    params:       []^Type,             // Proc
+    results:      []^Type,             // Proc, Tuple
+    complete:     bool,                // false while a struct or union lays out its fields
+    file:         ^source.Source_File, // declaration file for Struct, Union, Enum, Distinct; nil for built-ins
+    span:         source.Span,
 }
 
 POINTER_SIZE :: 8

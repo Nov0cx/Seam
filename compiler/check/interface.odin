@@ -709,6 +709,9 @@ check_member_signature :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, t: ^
     impl_name := e.module.impl_mod.impl_schema.name
     iface     := e.module.iface.name
     ok        := true
+    if has_invalid_part(t) {
+        return false // the interface declaration has an error
+    }
     if ie.type != t {
         error_in(c, ie.file, ie.span, "'%s' in the impl '%s' has the type %s; the interface '%s' declares %s", e.name, impl_name, type_name(ie.type), iface, type_name(t))
         ok = false
@@ -749,6 +752,24 @@ check_member_signature :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, t: ^
         note_in(c, e.file, e.span, "the interface declares '%s' here", e.name)
     }
     return ok
+}
+
+// True when a parameter or result type of the procedure type t is invalid or points to an invalid type.
+@(private = "file")
+has_invalid_part :: proc(t: ^types.Type) -> bool {
+    for list in ([2][]^types.Type{t.params, t.results}) {
+        for p in list {
+            for x := p; x != nil; x = x.elem {
+                if x.kind == .Invalid {
+                    return true
+                }
+                if x.kind != .Pointer && x.kind != .Slice && x.kind != .Array && x.kind != .Dynamic_Array {
+                    break
+                }
+            }
+        }
+    }
+    return false
 }
 
 @(private = "file")
@@ -818,7 +839,7 @@ signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_
         not_supported(c, sd, "'#signature' for a polymorphic procedure")
         return nil
     }
-    sig := ast.clone_node(pt, c.parse_allocator).derived.(^ast.Proc_Type)
+    sig  := ast.clone_node(pt, c.parse_allocator).derived.(^ast.Proc_Type)
     // The member directives stay in the interface. The names point at #signature.
     dirs := make([dynamic]^ast.Directive, c.parse_allocator)
     for d in sig.directives {
@@ -890,7 +911,7 @@ check_exists :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
         e = res.entity
     case ^ast.Selector:
         field, is_ident := v.field.derived.(^ast.Ident)
-        x := check_expr(c, v.expr, nil)
+        x               := check_expr(c, v.expr, nil)
         if x.mode == .Invalid {
             return invalid()
         }
@@ -927,12 +948,29 @@ is_optional_member :: proc(e: ^Entity) -> bool {
     return ok && has_proc_directive(pt, "optional")
 }
 
-// Code outside the impl uses an opaque interface type only through pointers.
+// Code outside the impl uses an opaque interface type only through pointers. Polymorphic code
+// is checked at the call: a type argument of a call outside the impl cannot be opaque.
 @(private)
 check_opaque_use :: proc(c: ^Checker, t: ^types.Type, span: source.Span) -> bool {
-    if t == nil || t.opaque_owner == nil || t.opaque_owner == rawptr(c.module) {
+    if t == nil || t.opaque_owner == nil || t.opaque_owner == rawptr(c.module) || in_poly_instance(c) {
         return true
     }
     error(c, span, "%s is an opaque type of an interface: code outside its impl can only use a pointer to it", type_name(t))
     return false
+}
+
+@(private)
+check_opaque_args :: proc(c: ^Checker, args: []Poly_Arg, span: source.Span) -> bool {
+    for arg in args {
+        if arg.is_type && !check_opaque_use(c, arg.type, span) {
+            return false
+        }
+    }
+    return true
+}
+
+// True while the checker is in the signature or body of a polymorphic instance.
+@(private = "file")
+in_poly_instance :: proc(c: ^Checker) -> bool {
+    return c.in_poly_sig || c.poly_struct_depth > 0 || c.proc_info != nil && c.proc_info.poly_depth > 0
 }

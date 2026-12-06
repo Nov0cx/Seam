@@ -626,6 +626,9 @@ bind_poly_entity :: proc(scope: ^Scope, name: string, span: source.Span, file: ^
 
 @(private)
 instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: []Poly_Arg, inst_scope: ^Scope, call_file: ^source.Source_File, call_span: source.Span) -> ^types.Type {
+    if !check_opaque_args(c, args, call_span) {
+        return types.t_invalid
+    }
     existing: ^types.Type
     for inst in tmpl.instances {
         if poly_args_equal(inst.args, args) {
@@ -1783,6 +1786,9 @@ poly_instance_signature :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []
 // Instantiates (or returns cached) concrete Proc_Info for a polymorphic procedure template.
 @(private)
 instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, call_file: ^source.Source_File, call_span: source.Span) -> ^Proc_Info {
+    if !check_opaque_args(c, args, call_span) {
+        return nil
+    }
     for inst in tmpl.instances {
         if poly_args_equal(inst.args, args) {
             return inst.info
