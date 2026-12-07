@@ -85,8 +85,6 @@ newArray :: (count: s64, $T: Type, allocator := context.Allocator, loc := #calle
     return p[0..<count];
 }
 
-// Dynamic arrays ============================================================================
-
 // The layout of every [..] T. arrayAdd, arrayReserve and arrayFree call growArray and freeArray.
 RawArray :: struct {
     Data:      *void;
@@ -114,8 +112,6 @@ freeArray :: (array: *RawArray, elementSize: s64, loc := #caller_location) {
     array.Count = 0;
     array.Allocated = 0;
 }
-
-// Heap: the C heap ==========================================================================
 
 HEAP :: Allocator.{ heapProc, null };
 
@@ -304,8 +300,6 @@ arenaChunkData :: (c: *ArenaChunk) -> *u8 {
     return cast(*u8) c + ARENA_CHUNK_HEADER;
 }
 
-// Virtual arena: one reserved address range, committed in steps. Blocks never move ============
-
 VirtualArena :: struct {
     Base:       *u8;
     Reserved:   s64;
@@ -316,19 +310,19 @@ VirtualArena :: struct {
 
 // Reserves the range; commits nothing yet. False when the OS gives no range.
 virtualArenaInit :: (va: *VirtualArena, reserve: s64 = 64 * GiB, commitStep: s64 = 64 * KiB) -> bool {
-    size := cast(s64) alignForward(cast(u64) reserve, OS_RESERVE_GRANULE);
-    base := cast(*u8) osReserve(size);
+    size := cast(s64) alignForward(cast(u64) reserve, OSMem.RESERVE_GRANULE);
+    base := cast(*u8) OSMem.reserve(cast(u64) size);
     if base == null  return false;
     va.Base = base;
     va.Reserved = size;
     va.Committed = 0;
     va.Used = 0;
-    va.CommitStep = cast(s64) alignForward(cast(u64) commitStep, OS_PAGE_SIZE);
+    va.CommitStep = cast(s64) alignForward(cast(u64) commitStep, OSMem.PAGE_SIZE);
     return true;
 }
 
 virtualArenaRelease :: (va: *VirtualArena) {
-    if va.Base != null  osRelease(va.Base, va.Reserved);
+    if va.Base != null  OSMem.release(va.Base, cast(u64) va.Reserved);
     va.Base = null;
     va.Reserved = 0;
     va.Committed = 0;
@@ -348,7 +342,7 @@ virtualArenaPush :: (va: *VirtualArena, size: s64, alignment: s64) -> *void {
     if end > va.Committed {
         committed := cast(s64) alignForward(cast(u64) end, cast(u64) va.CommitStep);
         if committed > va.Reserved  committed = va.Reserved;
-        if !osCommit(va.Base + va.Committed, committed - va.Committed)  return null;
+        if !OSMem.commit(va.Base + va.Committed, cast(u64) (committed - va.Committed))  return null;
         va.Committed = committed;
     }
     va.Used = end;
@@ -364,7 +358,7 @@ virtualArenaRewind :: (va: *VirtualArena, to: s64) {
     zeroEnd := ifx va.Used < keep then va.Used else keep;
     zeroMemory(va.Base + to, zeroEnd - to);
     if keep < va.Committed {
-        osDecommit(va.Base + keep, va.Committed - keep);
+        OSMem.decommit(va.Base + keep, cast(u64) (va.Committed - keep));
         va.Committed = keep;
     }
     va.Used = to;
@@ -576,5 +570,7 @@ trackedBlock :: (memory: *void) -> *TrackedBlock {
 }
 
 #scope_file
+
+OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
 
 threadTemporaryStorage: TemporaryStorage #thread_local;

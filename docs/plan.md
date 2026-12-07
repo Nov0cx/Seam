@@ -411,7 +411,7 @@ Release packages
   - [x] Design: `modules/Prelude/`, `Rand`, capability interface APIs, `OSMemory` `RESERVE_GRANULE` in the design document
   - [x] `modules/Memory/` moves to `modules/Prelude/Memory/`; the compiler loads every prelude module, `Memory` first
   - [x] Imports inside a prelude module look only in the standard modules directory; their modules are implicit (lazy lowering, no `.Typechecked` and `.InterfaceInstance` messages, no unused warnings)
-- [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
+- [x] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (design document, "Capability interfaces")
   - [ ] `Random` (`OS`, `Fixed`) and the prelude module `Rand` with `context.RandomState`; `threadStart` gives a deterministic child a jump of the parent's state
   - [ ] `Clock` (`OS`, `Fixed`)
