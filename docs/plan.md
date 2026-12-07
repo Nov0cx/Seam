@@ -458,6 +458,7 @@ Design document, "Compile-time tooling". It comes with phase 4 and does not bloc
 
 ### Stage B done when
 
+- [ ] Language specification (`md`, `html`, `pdf`)
 - [ ] These sketch files compile and run: `src/main.sm`, `examples/allocators.sm`, `examples/c_interop.sm`, `examples/meta.sm`, `examples/macros.sm`, `examples/code_ast.sm`, `modules/*` used by them, `tests/gfx_tests.sm`, `tools/render_diff.sm`, `Build.sm`. (`src/main_dynamic.sm` needs phase 5.)
 - [ ] All `tests/run` programs give the same output in the interpreter and the LLVM build.
 - [x] Naming convention (design document, "Naming") applied to built-ins, module file lookup, tests, examples, sketches and documents
@@ -590,7 +591,6 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support
 - [ ] Documentation generator tool written in Seam: builds `html` and `pdf` from Markdown sources, with Seam syntax highlighting and checked code examples
-- [ ] Language specification (`md`, `html`, `pdf`)
 - [ ] User documentation (`md`, `html`, `pdf`): language guide, interfaces, metaprogramming, standard modules, CLI and build reference
 - [ ] Tutorial (`html`): step-by-step guide to Seam
 - [ ] Agent reference (`md` / `llms.txt`): compact single-file guide with syntax tables, type and interface rules, standard library signatures, and differences from Jai, Odin and C, with checked snippets
