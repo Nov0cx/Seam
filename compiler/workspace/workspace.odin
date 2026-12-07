@@ -22,12 +22,12 @@ import "seam:compiler/parser"
 import "seam:compiler/source"
 
 Host_Options :: struct {
-    build:         llvm.Build_Options, // of the default workspace; clang_path, runtime_c and cache_dir are for all
-    module_paths:  []string,
-    library_paths: []string,
-    cli_args:      []string,         // CompileTimeCommandLine
-    out_dir:       string,           // OutputPath of the workspaces that #run code makes
-    write:         bool,             // false: workspaces are only checked
+    build:              llvm.Build_Options, // of the default workspace; clang_path, runtime_c and cache_dir are for all
+    module_paths:       []string,
+    library_paths:      []string,
+    cli_args:           []string,         // CompileTimeCommandLine
+    out_dir:            string,           // OutputPath of the workspaces that #run code makes
+    write:              bool,             // false: workspaces are only checked
     out:                ^strings.Builder, // print in #run code; nil writes to the standard output
     timed:              bool,             // collect Host.timings
     no_warnings:        bool,             // -no-warnings
@@ -43,13 +43,19 @@ Host_Timings :: struct {
 
 // All workspaces of one compiler run. Data lives in allocator until destroy.
 Host :: struct {
-    opts:       Host_Options,
-    allocator:  mem.Allocator,
-    state:      comptime.State,
-    workspaces: [dynamic]^Workspace, // workspaces[id - 1]
-    sessions:   map[^check.Session]^Workspace,
-    base_dir:   string, // relative paths of addBuildFile start here
-    timings:    Host_Timings,
+    opts:          Host_Options,
+    allocator:     mem.Allocator,
+    state:         comptime.State,
+    workspaces:    [dynamic]^Workspace, // workspaces[id - 1]
+    sessions:      map[^check.Session]^Workspace,
+    base_dir:      string, // relative paths of addBuildFile start here
+    timings:       Host_Timings,
+    // The .InterfaceInstance message that the last compilerWaitForMessage gave, for implementationsOf.
+    last_instance: struct {
+        msg:      uintptr,
+        ws:       ^Workspace,
+        instance: ^check.Module,
+    },
 }
 
 Workspace_State :: enum u8 {

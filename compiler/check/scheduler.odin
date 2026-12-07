@@ -377,20 +377,8 @@ step :: proc(s: ^Session) -> Step_Event {
             return .Typechecked
         }
 
-        // 1. Run all ready declaration, #if and bare #import tasks first.
-        if len(c.ready_decls) > 0 {
-            t := c.ready_decls[0]
-            ordered_remove(&c.ready_decls, 0)
-            t.in_queue = false
-            if !t.done {
-                run_task(c, t, final_pass = false)
-            }
-            continue
-        }
-
-        // 2. When no producer can add an #add_context field, lay out Context.
-        if !c.context_queued && len(c.ready_decls) == 0 && c.open_producers == 0 && !has_waiting_import_decl(c) {
-            queue_context_task(c)
+        // 1. and 2. Ready declaration, #if and bare #import tasks, then the Context layout.
+        if run_ready_decl(c) {
             continue
         }
 
@@ -402,13 +390,7 @@ step :: proc(s: ^Session) -> Step_Event {
         }
 
         // 4. Run ready procedure body tasks.
-        if len(c.ready_procs) > 0 {
-            t := c.ready_procs[0]
-            ordered_remove(&c.ready_procs, 0)
-            t.in_queue = false
-            if !t.done {
-                run_task(c, t, final_pass = false)
-            }
+        if run_ready_proc(c) {
             continue
         }
 
@@ -431,6 +413,41 @@ step :: proc(s: ^Session) -> Step_Event {
             return .Done
         }
     }
+}
+
+// Runs a ready declaration, #if or bare #import task, or, when no producer can add an
+// #add_context field, queues the Context layout. false when there is nothing to do.
+@(private)
+run_ready_decl :: proc(c: ^Checker) -> bool {
+    if len(c.ready_decls) > 0 {
+        t := c.ready_decls[0]
+        ordered_remove(&c.ready_decls, 0)
+        t.in_queue = false
+        if !t.done {
+            run_task(c, t, final_pass = false)
+        }
+        return true
+    }
+    if !c.context_queued && c.open_producers == 0 && !has_waiting_import_decl(c) {
+        queue_context_task(c)
+        return true
+    }
+    return false
+}
+
+// Runs a ready procedure body task. false when there is none.
+@(private)
+run_ready_proc :: proc(c: ^Checker) -> bool {
+    if len(c.ready_procs) == 0 {
+        return false
+    }
+    t := c.ready_procs[0]
+    ordered_remove(&c.ready_procs, 0)
+    t.in_queue = false
+    if !t.done {
+        run_task(c, t, final_pass = false)
+    }
+    return true
 }
 
 // Records a checked top-level declaration for the Typechecked event. The declarations of the

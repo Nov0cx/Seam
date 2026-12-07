@@ -178,6 +178,7 @@ instance_event :: proc(inst: ^Module) -> Instance_Event {
         args       = instance_args(inst),
         file       = impl.import_file,
         span       = impl.import_dir.span,
+        instance   = inst,
     }
 }
 
@@ -289,6 +290,9 @@ flush_check_all :: proc(c: ^Checker) {
         message: string,
     }
     seen := make(map[Seen]bool, context.temp_allocator)
+    for d in c.out_diags.list {
+        seen[{d.file, d.span.lo, d.message}] = true
+    }
     for co in c.check_all {
         keep := false
         for d in co.diags.list {
@@ -1366,10 +1370,12 @@ check_where :: proc(c: ^Checker, pr: Pending_Run) {
         return
     }
     convert(c, &x, types.t_bool, d.operand)
+    impl := pr.module
     if x.value.(bool) {
+        impl.where_true += 1
         return
     }
-    impl := pr.module
+    impl.where_false = true
     if co := impl.check_only; co != nil && co.impl == impl {
         co.where_false = true
         return

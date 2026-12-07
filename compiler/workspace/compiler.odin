@@ -185,8 +185,22 @@ call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc,
                 return false
             }
             (^uintptr)(args[0])^ = msg
+            h.last_instance = {}
+            if ev.kind == .Interface_Instance {
+                h.last_instance = {msg, ws, ev.instance.instance}
+            }
             break
         }
+    case .Implementations_Of:
+        last := h.last_instance
+        if last.msg == 0 || (^uintptr)(args[0])^ != last.msg || last.ws.state != .Checking {
+            return interp.call_error(mach, span, "implementationsOf takes the .InterfaceInstance message that the last compilerWaitForMessage returned")
+        }
+        check.set_intercept(last.ws.session, last.ws.intercepted)
+        last.ws.busy = true
+        names := check.session_implementations(last.ws.session, last.instance, context.temp_allocator)
+        last.ws.busy = false
+        (^Seam_Slice)(args[1])^ = write_strings(&w, names)
     }
     return w.ok
 }

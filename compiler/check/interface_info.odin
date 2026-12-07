@@ -80,6 +80,7 @@ Instance_Event :: struct {
     args:       []Instance_Arg_Info,
     file:       ^source.Source_File, // the import
     span:       source.Span,
+    instance:   ^Module, // for implementationsOf
 }
 
 // An instance made by an import, for checkAllImplementations: its interface arguments.

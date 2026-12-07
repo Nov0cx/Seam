@@ -34,6 +34,10 @@ Module :: struct {
     type_info:       ^Instance_Info, // typeInfo of an interface instance, made at its first use
     check_only:      ^Check_Only,    // checkAllImplementations or implementationsOf, and its imports: checked, not lowered
     has_add_context: bool,           // module adds fields to Context via #add_context
+    // An impl: its #where tasks and their results.
+    where_tasks:     [dynamic]^Task,
+    where_true:      int,
+    where_false:     bool,
 }
 
 @(private)
@@ -424,7 +428,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 if !is_entry || in_static_if || mod.instance == nil {
                     error(c, s.span, "'#where' is only allowed at file scope of the entry file of an impl")
                 } else {
-                    enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
+                    append(&mod.where_tasks, enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^}))
                 }
             case:
                 not_supported_at_file_scope(c, stmt)

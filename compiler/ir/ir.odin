@@ -138,6 +138,7 @@ Compiler_Proc :: enum u8 {
     End_Intercept,        // (w: Workspace)
     Wait_For_Message,     // () -> *Message
     Check_All_Impls,      // (w: Workspace)
+    Implementations_Of,   // (inst: *MessageInterfaceInstance) -> [] string
 }
 
 // The Seam name of each #compiler procedure.
@@ -154,6 +155,7 @@ COMPILER_PROC_NAMES := [Compiler_Proc]string{
     .End_Intercept        = "compilerEndIntercept",
     .Wait_For_Message     = "compilerWaitForMessage",
     .Check_All_Impls      = "checkAllImplementations",
+    .Implementations_Of   = "implementationsOf",
 }
 
 Cmp_Kind :: enum u8 {
