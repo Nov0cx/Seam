@@ -1173,6 +1173,20 @@ c_abi_sys_v_signatures :: proc(t: ^testing.T) {
     }
 }
 
+// The bool of __seam_print_bool is a C uint8_t: the caller extends it, else a bool next to it in
+// memory can be in the upper bits of the register.
+@(test)
+runtime_bool_param_zeroext :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    defer free_all(context.temp_allocator)
+    m := compile_to_ir(t, "main :: () { b := true; print(\"%\", b); }\n")
+    diags: diag.Diagnostics
+    diag.init(&diags)
+    ll, ok := emit_module_text(m, &diags, Emit_Options{c_target = .Sys_V})
+    testing.expect(t, ok)
+    testing.expect(t, strings.contains(ll, "declare void @__seam_print_bool(i8 zeroext)"))
+}
+
 // Windows x64: aggregates of 1, 2, 4 or 8 bytes in an integer, all others by pointer; no extension attributes.
 @(test)
 c_abi_win64_signatures :: proc(t: ^testing.T) {

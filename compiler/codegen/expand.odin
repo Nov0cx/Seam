@@ -57,6 +57,10 @@ runtime_fn :: proc(g: ^Gen, f: Runtime_Fn) -> lir.Proc_Ref {
     sig_params := make([]lir.Param, len(params), context.temp_allocator)
     for t, i in params {
         sig_params[i] = {type = t}
+        if t == I8 {
+            // uint8_t in C: the caller extends it to 32 bits (System V)
+            sig_params[i].attrs = {.Zeroext}
+        }
     }
     sig     := lir.add_sig(g.out, {conv = .C, params = sig_params, results = result})
     lp, ref := lir.add_proc(g.out, symbol, sig, .Foreign, g.allocator)
