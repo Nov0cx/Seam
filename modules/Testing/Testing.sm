@@ -1,0 +1,141 @@
+// Testing module: collects @test procedures in the build metaprogram and adds a runner to the
+// workspace (zlib license, see LICENSE-ZLIB).
+
+#import "Compiler";
+
+// A @test procedure. Interface is the interface of the instance parameter of a conformance test,
+// "" for a test without one.
+TestProcedure :: struct {
+    Name:      string;
+    Interface: string;
+    Valid:     bool; // no parameters, or one instance parameter
+}
+
+// An instance that the conformance tests of Interface run with.
+TestInstance :: struct {
+    Interface: string;
+    ImplName:  string;
+    Alias:     string; // the name of the import in the workspace
+    Import:    string;
+}
+
+Testing :: struct {
+    Tests:     [..] TestProcedure;
+    Instances: [..] TestInstance;
+    Generated: bool;
+}
+
+// Adds 'importText' to w under a new name; the conformance tests of interfaceName run with it.
+// The same importText again does nothing.
+testingAddInstance :: (t: *Testing, w: Workspace, interfaceName: string, implName: string, importText: string) #compile_time {
+    for t.Instances {
+        if it.Import == importText  return;
+    }
+    alias: [..] u8;
+    addText(*alias, "Test");
+    addText(*alias, interfaceName);
+    addText(*alias, "_");
+    addText(*alias, implName);
+    addText(*alias, "_");
+    addNumber(*alias, t.Instances.Count);
+    inst: TestInstance;
+    inst.Interface = copyText(interfaceName);
+    inst.ImplName  = copyText(implName);
+    inst.Alias     = cast(string) alias;
+    inst.Import    = copyText(importText);
+    arrayAdd(*t.Instances, inst);
+
+    code: [..] u8;
+    addText(*code, inst.Alias);
+    addText(*code, " :: ");
+    addText(*code, inst.Import);
+    addText(*code, ";\n");
+    addBuildString(cast(string) code, w);
+}
+
+// Collects the @test procedures of w from .Typechecked and adds 'runAllTests :: () -> s64' to w at
+// the first TypecheckedAllWeCan. The runner calls each test without an instance parameter once and
+// each conformance test once for each instance of its interface, prints 'test name(Impl)... ok' or
+// 'FAIL', and returns the count of failed tests. A test must be in the files and strings of w.
+testingHandleMessage :: (t: *Testing, w: Workspace, msg: *Message) #compile_time {
+    if msg.Workspace != w  return;
+    if msg.Kind == .Typechecked {
+        for (cast(*MessageTypechecked) msg).Declarations {
+            if it.Kind != .Procedure || !hasNote(it.Notes, "test")  continue;
+            test: TestProcedure;
+            test.Name  = copyText(it.Name);
+            test.Valid = !it.Polymorphic || it.InstanceParameters.Count == 1;
+            if it.Polymorphic && it.InstanceParameters.Count == 1  test.Interface = copyText(it.InstanceParameters[0]);
+            arrayAdd(*t.Tests, test);
+        }
+        return;
+    }
+    if msg.Kind != .Phase || t.Generated  return;
+    if (cast(*MessagePhase) msg).Phase != .TypecheckedAllWeCan  return;
+    t.Generated = true;
+    addBuildString(runnerText(t), w);
+}
+
+#scope_file
+
+runnerText :: (t: *Testing) -> string #compile_time {
+    code: [..] u8;
+    addText(*code, "runAllTests :: () -> s64 {\n    failed := 0;\n");
+    for test: t.Tests {
+        if !test.Valid {
+            addText(*code, "    print(\"test ");
+            addText(*code, test.Name);
+            addText(*code, "... FAIL: a test has no parameters or one instance parameter\\n\");\n    failed += 1;\n");
+            continue;
+        }
+        if test.Interface == "" {
+            addCall(*code, test.Name, "", "");
+            continue;
+        }
+        count := 0;
+        for inst: t.Instances {
+            if inst.Interface != test.Interface  continue;
+            addCall(*code, test.Name, inst.ImplName, inst.Alias);
+            count += 1;
+        }
+        if count == 0 {
+            addText(*code, "    print(\"test ");
+            addText(*code, test.Name);
+            addText(*code, "... skipped: no instance of ");
+            addText(*code, test.Interface);
+            addText(*code, "\\n\");\n");
+        }
+    }
+    addText(*code, "    return failed;\n}\n");
+    return cast(string) code;
+}
+
+addCall :: (code: *[..] u8, name: string, implName: string, alias: string) #compile_time {
+    addText(code, "    print(\"test ");
+    addText(code, name);
+    if implName != "" {
+        addText(code, "(");
+        addText(code, implName);
+        addText(code, ")");
+    }
+    addText(code, "... \");\n    if ");
+    addText(code, name);
+    addText(code, "(");
+    addText(code, alias);
+    addText(code, ") { print(\"ok\\n\"); } else { print(\"FAIL\\n\"); failed += 1; }\n");
+}
+
+addText :: (b: *[..] u8, s: string) #compile_time {
+    for 0..<s.Count  arrayAdd(b, s[it]);
+}
+
+addNumber :: (b: *[..] u8, n: s64) #compile_time {
+    if n >= 10  addNumber(b, n / 10);
+    arrayAdd(b, cast(u8) (n % 10 + 48)); // 48: '0'
+}
+
+copyText :: (s: string) -> string #compile_time {
+    b: [..] u8;
+    addText(*b, s);
+    return cast(string) b;
+}
