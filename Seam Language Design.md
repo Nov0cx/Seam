@@ -728,7 +728,7 @@ Rules for static binding:
 - The `#modify` of the interface procedure is the `#modify` of the impl procedure. An impl procedure cannot have its own `#modify`.
 - An impl can override a polymorphic `#default` procedure with a polymorphic procedure of the same signature.
 - A polymorphic opaque type (`Cell :: struct($T: Type) #opaque;`) is given by a polymorphic struct or union of the impl with the same parameters. Each of its instances is opaque and one per instance of the interface.
-- An overloaded polymorphic interface procedure is not supported yet.
+- An overloaded polymorphic interface procedure: the impl gives each overload as a polymorphic procedure with the parameter types of that overload. Other impl procedures with the name are private to the impl. Two polymorphic overloads of the interface with the same parameter types are an error, also when their `#modify` blocks differ.
 
 ```
 // required polymorphic proc with an inherited constraint
@@ -1513,6 +1513,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Overloaded interface procedures | Each interface overload matches the impl procedure of the same type; other impl overloads are private; no `#signature` for an overloaded name (decided 2026-12-06) |
 | Shared types | One per interface; one per instance when the declaration depends on the instance (names a parameter, an opaque type, a required constant, a procedure or such a type, or is inside an `#if`) (decided 2026-12-06) |
 | Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
+| Overloaded polymorphic interface procedures | The impl gives each overload with its parameter types; other impl overloads are private; interface overloads with the same parameter types are an error (decided 2026-12-07) |
 | `checkAllImplementations` | Checks every other impl of each instance that the workspace imports, with the interface arguments of the instance and impl parameter defaults; impls without defaults for their parameters and impls with a false `#where` are skipped (decided 2026-12-06) |
 | `.InterfaceInstance` | One message per instance, when the import makes it; `Arguments` as name and text (decided 2026-12-06) |
 | Interface type info | `typeInfo(#interface "X")` gives `*TypeInfoInterface` from the interface file alone (signatures as text); `typeInfo(instance)` gives `*TypeInfoInterfaceInstance` with impl name, arguments and required constant values (decided 2026-12-06) |

@@ -413,7 +413,7 @@ Release packages
 ### Phase 3 open issues
 
 - [x] A call of a polymorphic interface procedure inside its impl that is checked before the interface member is resolved does not run the `#modify` of the interface: the call resolves the interface member first (`resolve_impl_template_member`)
-- [ ] Overloaded polymorphic interface procedures are "not supported yet"
+- [x] Overloaded polymorphic interface procedures: the impl gives each overload with its parameter types
 - [ ] `#modify` on a procedure with an instance parameter `$G: X` is "not supported yet": the `#modify` block has no variable for an instance
 - [ ] The shared type dependency test is on names (`find_independent_decls`, `check/shared_types.odin`): after a `#load`, an `#insert` or a bare `#import` that names the parameters, every name that the interface file does not declare makes a shared type one per instance, also names of other modules
 - [ ] A type mismatch between two instances names the type without the instance ("cannot convert *Handle to *Handle: two types with one name, ..."). Name the instance (`Ref.Buffer`) in the message

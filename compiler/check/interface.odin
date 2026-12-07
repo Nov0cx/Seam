@@ -650,6 +650,18 @@ resolve_interface_member :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool 
             if !ok {
                 return true
             }
+        } else if ie != nil && (ie.kind == .Overload_Set || e.overload_set != nil) {
+            // The errors of the signature come where the procedure is resolved.
+            trial := begin_trial(c, nil)
+            itmpl := make_poly_proc_template(c, v, e.name)
+            end_trial(c, trial)
+            if c.yielded {
+                return true
+            }
+            ie, ok = pick_impl_poly_proc(c, ie, e, itmpl)
+            if !ok {
+                return true
+            }
         }
         if ie == nil {
             return false // the default body is the procedure
@@ -1008,12 +1020,7 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
 // interface and inherits its #modify. ie is the impl procedure when the caller found it.
 @(private = "file")
 resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^Entity) {
-    ie := ie
-    if e.overload_set != nil {
-        not_supported(c, pt, "an overloaded polymorphic interface procedure")
-        e.type = types.t_invalid
-        return
-    }
+    ie  := ie
     lit := ast.new_node(ast.Proc_Lit, pt.span, c.parse_allocator)
     lit.type = pt
     itmpl := make_poly_proc_template(c, lit, e.name)
@@ -1040,8 +1047,27 @@ resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie
             return
         }
     }
+    by_signature := e.overload_set != nil || ie != nil && ie.kind == .Overload_Set
+    declared     := ie
+    if by_signature && ie != nil {
+        ok: bool
+        ie, ok = pick_impl_poly_proc(c, ie, e, itmpl)
+        if !ok {
+            return
+        }
+    }
     impl := e.module.impl_mod
     if ie == nil {
+        if optional == nil && by_signature {
+            error_in(c, impl.impl_schema.entry_file, impl.impl_schema.directive_span, "the impl '%s' of the interface '%s' does not declare '%s' with the signature %s", impl.impl_schema.name, e.module.iface.name, e.name, node_text(e.file, pt))
+            note_in(c, e.file, e.span, "'%s' is declared here", e.name)
+            if declared != nil {
+                at := declared.kind == .Overload_Set ? declared.overloads[0] : declared
+                note_in(c, at.file, at.span, "'%s' of the impl has other parameter types", e.name)
+            }
+            e.type = types.t_invalid
+            return
+        }
         if optional == nil {
             report_missing_member(c, e, "procedure")
             return
@@ -1073,6 +1099,16 @@ resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie
     if !ok {
         e.type = types.t_invalid
         return
+    }
+    if set := e.overload_set; set != nil {
+        for other in set.overloads {
+            if other != e && other.state == .Resolved && other.kind == .Poly_Proc && other.poly_proc == ptmpl {
+                error(c, e.span, "'%s' has two polymorphic procedures with the same parameter types in the interface '%s': an impl cannot give one procedure for each", e.name, e.module.iface.name)
+                note_in(c, other.file, other.span, "the other procedure is here")
+                e.type = types.t_invalid
+                return
+            }
+        }
     }
     if itmpl.modify != nil {
         ptmpl.modify = itmpl.modify
@@ -1184,6 +1220,63 @@ check_poly_member_signature :: proc(c: ^Checker, e: ^Entity, itmpl: ^Poly_Proc_T
         note_in(c, e.file, e.span, "the interface declares '%s' here", e.name)
     }
     return ok
+}
+
+// The polymorphic procedure of the impl declaration ie (a procedure or an overload set) with the
+// parameter types of the interface template itmpl, or nil. Without canonical parameter types the
+// signature text decides. ok is false when the task yields.
+@(private = "file")
+pick_impl_poly_proc :: proc(c: ^Checker, ie: ^Entity, e: ^Entity, itmpl: ^Poly_Proc_Template) -> (^Entity, bool) {
+    members := []^Entity{ie}
+    if ie.kind == .Overload_Set {
+        list, ok := resolve_overloads(c, ie.overloads[:])
+        if !ok {
+            return nil, false
+        }
+        members = list
+    }
+    it_entity := Entity{
+        kind      = .Poly_Proc,
+        poly_proc = itmpl,
+    }
+    it, it_ok := overload_params(c, &it_entity)
+    if c.yielded {
+        return nil, false
+    }
+    for m in members {
+        if m.kind != .Poly_Proc || m.poly_proc == nil || !same_poly_positions(&it_entity, m) {
+            continue
+        }
+        if !it_ok {
+            if same_params_text(e.file, itmpl.lit.type, m.file, m.poly_proc.lit.type) {
+                return m, true
+            }
+            continue
+        }
+        mt, m_ok := overload_params(c, m)
+        if c.yielded {
+            return nil, false
+        }
+        if m_ok && mt.is_variadic == it.is_variadic && same_types(mt.params, it.params) {
+            return m, true
+        }
+    }
+    return nil, true
+}
+
+// True when the parameters of two procedure types have the same compile-time flags and type text.
+@(private = "file")
+same_params_text :: proc(file: ^source.Source_File, pt: ^ast.Proc_Type, other_file: ^source.Source_File, other: ^ast.Proc_Type) -> bool {
+    if len(pt.params) != len(other.params) {
+        return false
+    }
+    for f, i in pt.params {
+        g := other.params[i]
+        if f.is_poly != g.is_poly || (f.type == nil) != (g.type == nil) || f.type != nil && strip_space(node_text(file, f.type)) != strip_space(node_text(other_file, g.type)) {
+            return false
+        }
+    }
+    return true
 }
 
 // The procedure of the impl declaration ie (a procedure or an overload set) with the type t, or
