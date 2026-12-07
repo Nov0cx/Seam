@@ -500,6 +500,18 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
   - [ ] Parallel backend code generation per module or procedure batch
   - [ ] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
   - [ ] Thread-safety tests under the thread sanitizer (`-fsanitize=thread`)
+- [ ] Faster interpreter (compact register bytecode VM):
+  - [ ] Lazy per-procedure lowering from Seam IR to a flat bytecode array with direct PC branch targets
+  - [ ] Type-specialized opcodes (by kind and width) with precomputed field byte offsets and element strides
+  - [ ] Uniform 64-bit register file and per-procedure constant pool (no `ir.Value` union switching or aggregate `Reg_Value` structs)
+  - [ ] Contiguous call stack with a bump frame pointer for registers and slots (no per-call arena allocations)
+  - [ ] Tail-call threaded dispatch using `#tail` (one handler procedure per opcode)
+  - [ ] Out-of-line PC-indexed debug and span table, read only on traps, `compilerReport` and `-profile-run`
+  - [ ] Safepoint step-limit checks on calls and backward branches instead of every instruction
+- [ ] Remove C runtime and `libc` dependencies where possible (macOS keeps `libSystem` because it has no stable syscall ABI; the compiler binary still links `libLLVM` and `libffi` until stage E replaces them):
+  - [ ] Replace `runtime/seam_runtime.c` with Seam runtime code (traps, string compare, memory helpers, program entry points)
+  - [ ] Windows: drop `libc` / CRT from Seam programs (use Win32 system DLLs, with `kernel32` `HeapAlloc` / `HeapReAlloc` / `HeapFree` until the native heap allocator replaces it)
+  - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`)
 - [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with the declared `#run` inputs; a `#run` with untracked `#foreign` calls is not cached)
 - [ ] The test suite runs against both compilers during the port
 - [ ] Bootstrap check: Odin compiler builds stage 1; stage 1 builds stage 2; stage 2 builds stage 3; stage 2 and stage 3 `.ll` are byte-identical
@@ -507,6 +519,7 @@ Goal: stage 2 and stage 3 builds of the compiler write identical `.ll` files. Al
   - [ ] Building the standard library into a library
   - [ ] Compiling `seam-sketch` and larger multi-module projects
   - [ ] Compiling the Seam compiler itself (cold build and incremental build with the content-hash cache)
+  - [ ] Heavy `#run` workload comparing the bytecode VM against the Odin IR interpreter
 
 ## Stage D: Swap
 
@@ -533,6 +546,8 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 
 - [ ] ARM64 target encoder (AArch64) and Mach-O object writer; other architectures as needed
 - [ ] Optimization passes and release-grade register allocation so the Seam backend covers release builds and removes the LLVM dependency
+- [ ] Optional baseline JIT for hot `#run` procedures reusing the Seam backend encoders (x86-64, later ARM64), keeping all `#run` safety checks and safepoint limits, with the bytecode VM as the portable default and fallback
+- [ ] Replace `libffi` for `#run` `#foreign` calls with a native Seam ABI call thunk built on the Seam backend encoders, removing the last C library dependency from the compiler binary on Windows and Linux once LLVM is removed
 
 ## Stage F: Language phases 5 to 7 (Seam compiler)
 
