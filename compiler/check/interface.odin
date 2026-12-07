@@ -282,8 +282,8 @@ add_check_all_instances :: proc(c: ^Checker) {
 }
 
 // Adds the diagnostics of the check-only instances to the diagnostics of the check. An impl whose
-// #where is false gives none; errors in the interface file come from the imported instance. A
-// diagnostic that an impl gives for more than one instance is added once.
+// #where is false gives none. A diagnostic that the program or an impl gives for more than one
+// instance is added once. A diagnostic in the interface file gets a note at the impl.
 @(private)
 flush_check_all :: proc(c: ^Checker) {
     Seen :: struct {
@@ -296,11 +296,20 @@ flush_check_all :: proc(c: ^Checker) {
         seen[{d.file, d.span.lo, d.message}] = true
     }
     for co in c.check_all {
-        keep := false
+        keep   := false
+        in_smi := false
+        add_impl_note :: proc(c: ^Checker, co: ^Check_Only) {
+            schema := co.impl.impl_schema
+            diag.add(c.out_diags, .Note, schema.entry_file, schema.directive_span, "with the impl '%s' (checkAllImplementations)", schema.name)
+        }
         for d in co.diags.list {
             if d.severity != .Note {
+                if in_smi {
+                    add_impl_note(c, co)
+                }
                 key := Seen{d.file, d.span.lo, d.message}
-                keep = !co.where_false && d.file != co.smi_file && !(key in seen)
+                keep = !co.where_false && !(key in seen)
+                in_smi = keep && d.file == co.smi_file
                 seen[key] = true
                 if keep && d.severity == .Error {
                     c.out_diags.error_count += 1
@@ -311,6 +320,9 @@ flush_check_all :: proc(c: ^Checker) {
             if keep {
                 append(&c.out_diags.list, d)
             }
+        }
+        if in_smi {
+            add_impl_note(c, co)
         }
         clear(&co.diags.list)
     }
