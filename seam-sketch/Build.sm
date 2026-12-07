@@ -7,10 +7,12 @@
 //   seam build Build.sm - renderer=Null trace   -> headless with call tracing
 //   seam build Build.sm - dynamic               -> builds src/main_dynamic.sm
 //   seam build Build.sm - checkAll              -> type-check every impl (CI)
-//   seam build Build.sm - test                  -> build + run all @test procs
+//   seam build Build.sm - test                  -> builds tests/gfx_tests.sm: all @test procs,
+//                                                  the Gfx conformance tests once per impl
 
 #import "Basic";
 #import "Compiler";
+#import "Testing";
 
 #run build();
 
@@ -34,62 +36,42 @@ build :: () #compile_time {
 
     if hasFlag(args, "checkAll")  checkAllImplementations(w);
 
-    // ---- message loop: watch the compiler work ------------------------------
     compilerBeginIntercept(w);
-    addBuildFile(ifx dynamic then "src/main_dynamic.sm" else "src/main.sm", w);
+    if testing                 addBuildFile("tests/gfx_tests.sm", w);
+    else if dynamic            addBuildFile("src/main_dynamic.sm", w);
+    else                       addBuildFile("src/main.sm", w);
 
-    tests: [..] string;
-    instances: [..] *MessageInterfaceInstance;
+    tests: Testing;
+    bound: [..] string;   // a message is valid until the next wait: keep copies
 
     for true {
         msg := compilerWaitForMessage();
-        if msg.Kind == {
-
+        if msg.Kind == .InterfaceInstance {
             // Sent once per interface instance, when its import makes it.
-            case .InterfaceInstance;
-                inst := cast(*MessageInterfaceInstance) msg;
-                arrayAdd(*instances, inst);
+            inst := cast(*MessageInterfaceInstance) msg;
+            arrayAdd(*bound, tprint("%  -> %  (%:%)", inst.InterfaceName, join(inst.ImplNames, ", "),
+                                    inst.Location.FullyPathedFilename, inst.Location.LineNumber));
 
-                // Build policy: no stub backends in release builds.
-                if release && inst.InterfaceName == "Gfx" && arrayFind(inst.ImplNames, "Null")
-                    compilerReport("the null renderer can't ship in release builds", inst.Location);
+            // Build policy: no stub backends in release builds.
+            if release && inst.InterfaceName == "Gfx" && arrayFind(inst.ImplNames, "Null")
+                compilerReport("the null renderer can't ship in release builds", inst.Location);
 
-            // Collect every proc tagged @test.
-            case .Typechecked;
-                tc := cast(*MessageTypechecked) msg;
-                for tc.Declarations {
-                    if it.Kind == .Procedure && hasNote(it.Notes, "test")  arrayAdd(*tests, it.Name);
-                }
-
-            // All code is typechecked: last chance to add generated code.
-            case .Phase;
-                phase := cast(*MessagePhase) msg;
-                if phase.Phase == .TypecheckedAllWeCan && testing && tests.Count {
-                    addBuildString(generateTestRunner(tests), w);
-                    tests.Count = 0;      // only generate once
-                }
-
-            case .Complete;
-                break;
+            // The Gfx conformance tests run with each impl that builds on this host.
+            if testing && inst.InterfaceName == "Gfx" {
+                for implementationsOf(inst)
+                    testingAddInstance(*tests, w, "Gfx", it, tprint("#import \"Gfx\"(impl = \"%\", P = Plat)", it));
+            }
         }
+
+        // Collects the @test procs and adds runAllTests when all code is typechecked.
+        if testing  testingHandleMessage(*tests, w, msg);
+
+        if msg.Kind == .Complete  break;
     }
     compilerEndIntercept(w);
 
     // Summary of what got bound, e.g.:
     //   Platform  -> linux_x11        (src/main.sm:7)
-    //   Gfx       -> Vulkan           (src/main.sm:13)  P=Platform DEBUG_LABELS=false
-    for instances
-        print("%  -> %  (%:%)\n", it.InterfaceName, join(it.ImplNames, ", "),
-              it.Location.FullyPathedFilename, it.Location.LineNumber);
-}
-
-generateTestRunner :: (tests: [] string) -> string {
-    b: StringBuilder;
-    print(*b, "runAllTests :: () -> failed: int {\n    failed := 0;\n");
-    for tests {
-        print(*b, "    print(\"test \%... \", \"%\");\n", it);
-        print(*b, "    if %() print(\"ok\\n\"); else { print(\"FAIL\\n\"); failed += 1; }\n", it);
-    }
-    print(*b, "    return failed;\n}\n");
-    return builderToString(*b);
+    //   Gfx       -> Vulkan           (src/main.sm:13)
+    for bound  print("%\n", it);
 }
