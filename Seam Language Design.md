@@ -1177,6 +1177,19 @@ NoteArg  :: struct { Name: string; Value: Any; }   // name is empty for a positi
 
 Identifiers in a quasi-quote resolve where the `#code` is written, unless backticked to resolve at the insertion site (Jai macro hygiene).
 
+**`Code` and `#insert` rules**
+
+| Rule | Detail |
+| --- | --- |
+| Compile time only | `Code` is a built-in type. Its values exist only in `#compile_time` procedures, `#run` code, constants and `#insert` operands. Any other use is an error at the use. A `#run` can give a `Code` result. `Code` inside a data result is an error |
+| Constant | A `#code` without `#unquote` is a constant. A `#code` with `#unquote` is allowed only in compile-time code |
+| `#insert` operand | A constant `string` or `Code`, usually `#run f()` |
+| Position | In a procedure body the statements go into the current scope. At file scope the code can contain only what file scope allows. In an expression the code must be one expression |
+| `#unquote(x)` | A `Code` splices its tree. An integer, float, `bool` or `string` value becomes a literal. A `Type` becomes the type. `#unquote(..list)` with a `[] Code` splices each element into a list of statements, arguments or enum members. In a declaration name or after `.`, the `Code` must be one identifier. `#unquote` outside `#code` is an error |
+| Hygiene | A name without backtick in inserted `Code` resolves first among the declarations of the same insertion, then in the scope of its `#code`. A declaration without backtick is visible only to the code of the same insertion. A backticked name resolves, and a backticked declaration is declared, at the insertion site |
+| Locals | A `#code` cannot use the local variables of the procedure around it (no closures). Use `#unquote` to splice their values |
+| Strings | `#insert "string"` has no hygiene: all names resolve at the insertion site |
+
 ```
 makeChecked :: (body: TypedCode) -> Code #compile_time {
     return codeRewrite(body, (n: *CodeNode) -> *CodeNode {
@@ -1641,6 +1654,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Notes | Typed arguments: `@range(0, 100)` |
 | `#insert` | Strings and `Code` trees; quasi-quote with `#unquote` |
 | `#insert` in interfaces | Allowed, declarations only |
+| `Code` values | Compile time only; a `#code` without `#unquote` is a constant; inserted `Code` is hygienic, backticked names resolve and declare at the insertion site |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes |
 | Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `#creates` leak checks |
