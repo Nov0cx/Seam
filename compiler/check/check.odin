@@ -24,19 +24,19 @@ Timings :: struct {
 }
 
 Options :: struct {
-    module_paths:     []string,      // extra -module-path directories
-    library_paths:    []string,      // directories for '#library' after the directory of the declaring file
-    std_modules_dir:  string,        // override standard modules directory (empty uses default lookup)
+    module_paths:       []string,      // extra -module-path directories
+    library_paths:      []string,      // directories for '#library' after the directory of the declaring file
+    std_modules_dir:    string,        // override standard modules directory (empty uses default lookup)
     no_memory_module:   bool,          // tests: do not load the Memory module
     no_warnings:        bool,          // suppress all compiler warnings
     warnings_as_errors: bool,          // treat warnings as errors (-Werror)
     source_allocator:   mem.Allocator, // where loaded Source_Files live (defaults to allocator)
-    parse_allocator:  mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
-    timings:          ^Timings,      // optional per-phase timing collector
+    parse_allocator:    mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
+    timings:            ^Timings,      // optional per-phase timing collector
     // Runs the code of a #run and sets run.value or run.data. The driver sets it (package comptime).
     // Without it a #run is an error. Errors go to diags.
-    run_eval:         proc(s: ^Session, run: ^Run_Info, diags: ^diag.Diagnostics, user_data: rawptr) -> Run_Outcome,
-    run_user_data:    rawptr,
+    run_eval:           proc(s: ^Session, run: ^Run_Info, diags: ^diag.Diagnostics, user_data: rawptr) -> Run_Outcome,
+    run_user_data:      rawptr,
 }
 
 Run_Outcome :: struct {
@@ -166,35 +166,35 @@ Atomic_Call :: struct {
 }
 
 Entity :: struct {
-    kind:             Entity_Kind,
-    state:            Entity_State,
-    name:             string,
-    span:             source.Span,
-    file:             ^source.Source_File,
-    scope:            ^Scope,
-    module:           ^Module,
-    is_file_private:  bool,
-    thread_local:     bool,      // Var: a #thread_local global
-    decl:             ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
-    index:            int,       // the position of the name in decl.names
-    type:             ^types.Type,
-    value:            Value,                 // Const
-    proc_lit:         ^ast.Proc_Lit,         // Proc
-    poly_struct:      ^Poly_Struct_Template, // Poly_Struct
-    poly_proc:        ^Poly_Proc_Template,   // Poly_Proc
-    mod:              ^Module,               // Module
-    builtin:          Builtin,
-    owner:            ^ast.Proc_Lit,     // the procedure of a local variable; nil for globals
-    using_base:       ^Entity,           // Field_Alias: the 'using' parameter entity
-    using_base_deref: bool,              // Field_Alias: true when using_base.type is *Struct
-    using_steps:      []Field_Step,      // Field_Alias: field path from using_base
-    overloads:        [dynamic]^Entity,  // Overload_Set: the members in declaration order
-    overload_set:     ^Entity,           // the set that declares this procedure; nil when the name has one procedure
-    library:          ^Library,          // Library
-    iface:            ^Interface_Schema, // Interface
-    run:              ^Run_Info,         // Const, Var: a #run whose result is global data
-    aggregate:        bool,              // Const: a compound literal of constants, without a Value
-    const_impl:       ^Entity,           // Const: a required aggregate constant of an interface; the impl constant gives the value
+    kind:                Entity_Kind,
+    state:               Entity_State,
+    name:                string,
+    span:                source.Span,
+    file:                ^source.Source_File,
+    scope:               ^Scope,
+    module:              ^Module,
+    is_file_private:     bool,
+    thread_local:        bool,      // Var: a #thread_local global
+    decl:                ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
+    index:               int,       // the position of the name in decl.names
+    type:                ^types.Type,
+    value:               Value,                 // Const
+    proc_lit:            ^ast.Proc_Lit,         // Proc
+    poly_struct:         ^Poly_Struct_Template, // Poly_Struct
+    poly_proc:           ^Poly_Proc_Template,   // Poly_Proc
+    mod:                 ^Module,               // Module
+    builtin:             Builtin,
+    owner:               ^ast.Proc_Lit,     // the procedure of a local variable; nil for globals
+    using_base:          ^Entity,           // Field_Alias: the 'using' parameter entity
+    using_base_deref:    bool,              // Field_Alias: true when using_base.type is *Struct
+    using_steps:         []Field_Step,      // Field_Alias: field path from using_base
+    overloads:           [dynamic]^Entity,  // Overload_Set: the members in declaration order
+    overload_set:        ^Entity,           // the set that declares this procedure; nil when the name has one procedure
+    library:             ^Library,          // Library
+    iface:               ^Interface_Schema, // Interface
+    run:                 ^Run_Info,         // Const, Var: a #run whose result is global data
+    aggregate:           bool,              // Const: a compound literal of constants, without a Value
+    const_impl:          ^Entity,           // Const: a required aggregate constant of an interface; the impl constant gives the value
     notes:               []types.Note,
     changed:             bool, // Var: the procedure assigns to it or takes its address
     missing_optional:    bool, // Proc: an #optional interface procedure that the bound impl does not declare
@@ -254,29 +254,29 @@ Operand :: struct {
 }
 
 Proc_Info :: struct {
-    lit:             ^ast.Proc_Lit,
-    type:            ^types.Type,
-    params:          []^Entity,
-    file:            ^source.Source_File,
-    file_scope:      ^Scope,
-    scope:           ^Scope, // the scope around the literal
-    module:          ^Module,
-    no_bounds_check: bool,
-    force_inline:    bool,
-    cold:            bool,
-    instance_name:   string, // stable IR/LLVM name for polymorphic instances
-    display_name:    string, // human-readable debug name for polymorphic instances
-    poly_depth:      int,    // instantiation nesting depth
-    inst_file:       ^source.Source_File,
-    inst_span:       source.Span,
-    foreign_name:    string,           // the C symbol of a #foreign procedure; it has no body
-    compiler_proc:   ir.Compiler_Proc, // a #compiler procedure; it has no body
-    export_name:     string,           // the C symbol of an #export procedure
-    body_state:      Body_State,
-    uses_failed:     bool,                // the body names a declaration that failed; its error is reported there
-    is_run:          bool,                // the frame of #run code
-    compile_time:    bool,                // #compile_time: only #run code and other #compile_time procedures use it
-    is_modify:       bool,                // the frame of a #modify block: 'return b;' gives an empty message
+    lit:                 ^ast.Proc_Lit,
+    type:                ^types.Type,
+    params:              []^Entity,
+    file:                ^source.Source_File,
+    file_scope:          ^Scope,
+    scope:               ^Scope, // the scope around the literal
+    module:              ^Module,
+    no_bounds_check:     bool,
+    force_inline:        bool,
+    cold:                bool,
+    instance_name:       string, // stable IR/LLVM name for polymorphic instances
+    display_name:        string, // human-readable debug name for polymorphic instances
+    poly_depth:          int,    // instantiation nesting depth
+    inst_file:           ^source.Source_File,
+    inst_span:           source.Span,
+    foreign_name:        string,           // the C symbol of a #foreign procedure; it has no body
+    compiler_proc:       ir.Compiler_Proc, // a #compiler procedure; it has no body
+    export_name:         string,           // the C symbol of an #export procedure
+    body_state:          Body_State,
+    uses_failed:         bool,                // the body names a declaration that failed; its error is reported there
+    is_run:              bool,                // the frame of #run code
+    compile_time:        bool,                // #compile_time: only #run code and other #compile_time procedures use it
+    is_modify:           bool,                // the frame of a #modify block: 'return b;' gives an empty message
     tail_params:         [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
     using_aliases:       [dynamic]^Entity,    // members brought into scope by 'using' parameters
     suppressed_warnings: Warning_Set,
@@ -446,14 +446,14 @@ Checked_File :: struct {
 // Per-location cursor saved and restored across lazy resolution and procedure bodies.
 @(private)
 Check_Context :: struct {
-    file:             ^source.Source_File,
-    file_scope:       ^Scope,
-    scope:            ^Scope,
-    module:           ^Module,
-    proc_info:        ^Proc_Info,
-    loop_depth:       int,
-    defer_depth:      int,
-    push_depth:       int,  // push_context blocks around the current statement
+    file:                ^source.Source_File,
+    file_scope:          ^Scope,
+    scope:               ^Scope,
+    module:              ^Module,
+    proc_info:           ^Proc_Info,
+    loop_depth:          int,
+    defer_depth:         int,
+    push_depth:          int,  // push_context blocks around the current statement
     has_context:         bool, // false at file scope and in #c_call procedures outside of push_context
     c_call_sig:          bool, // checking the parameters of a #c_call procedure
     compile_time_sig:    bool, // checking the parameters of a #compile_time procedure
@@ -1078,6 +1078,13 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
     if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
         is_operator := is_operator_name(e.name)
         if is_poly_proc_type(lit.type) {
+            instance_params: []string
+            if c.intercept {
+                instance_params = template_instance_params(c, lit)
+                if c.yielded {
+                    return
+                }
+            }
             if declared != nil {
                 error(c, d.type.span, "a polymorphic procedure cannot have an explicit type")
             }
@@ -1085,6 +1092,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             if c.yielded {
                 return
             }
+            tmpl.instance_params = instance_params
             if is_operator || e.overload_set != nil {
                 tmpl.symbol_base = poly_overload_base(e)
             }

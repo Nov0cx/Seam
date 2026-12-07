@@ -321,8 +321,8 @@ main :: () {
 @(test)
 session_events :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
-    // Every top-level declaration kind gives a Typechecked event; an import and a polymorphic
-    // procedure do not. Idle comes once when nothing waits and nothing is added.
+    // Every top-level declaration kind gives a Typechecked event, also a polymorphic procedure; an
+    // import does not. Idle comes once when nothing waits and nothing is added.
     src  := "A :: 1;\nf :: () {}\nS :: struct { X: s32; }\nv: s32 = 2;\ng :: (x: $T) {}\n"
     file := source.make_file("events.sm", src, context.temp_allocator)
     diags: diag.Diagnostics
@@ -347,7 +347,7 @@ session_events :: proc(t: ^testing.T) {
     testing.expect_value(t, diags.error_count, 0)
     testing.expect_value(t, idles, 1)
     slice.sort(names[:])
-    testing.expect(t, slice.equal(names[:], []string{"A", "S", "f", "v"}), fmt.tprint(names))
+    testing.expect(t, slice.equal(names[:], []string{"A", "S", "f", "g", "v"}), fmt.tprint(names))
 
     // A missing name: Idle, nothing added, then the error.
     diags2: diag.Diagnostics

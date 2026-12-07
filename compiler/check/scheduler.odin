@@ -441,7 +441,7 @@ record_typechecked :: proc(c: ^Checker, e: ^Entity) {
         return
     }
     #partial switch e.kind {
-    case .Proc, .Type, .Const, .Var:
+    case .Proc, .Poly_Proc, .Type, .Const, .Var:
         append(&c.typechecked, e)
     }
 }

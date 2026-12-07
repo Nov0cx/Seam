@@ -48,14 +48,17 @@ Seam_Location :: struct {
 }
 
 Seam_Declaration :: struct {
-    name:     Seam_String,
-    kind:     u32,
-    type:     uintptr,
-    location: Seam_Location,
-    notes:    Seam_Slice,
+    name:                Seam_String,
+    kind:                u32,
+    polymorphic:         bool,
+    type:                uintptr,
+    location:            Seam_Location,
+    notes:               Seam_Slice,
+    instance_parameters: Seam_Slice, // [] string
 }
-#assert(size_of(Seam_Declaration) == 80)
+#assert(size_of(Seam_Declaration) == 96)
 #assert(offset_of(Seam_Declaration, location) == 32)
+#assert(offset_of(Seam_Declaration, instance_parameters) == 80)
 
 Seam_Message_Typechecked :: struct {
     using base:   Seam_Message,
@@ -298,7 +301,12 @@ write_message :: proc(h: ^Host, w: ^comptime.Machine_Writer, ws: ^Workspace, ev:
             d := (^Seam_Declaration)(decls + uintptr(i * size_of(Seam_Declaration)))
             d.name = comptime.machine_string(w, e.name)
             d.kind = declaration_kind(e.kind)
-            d.type = comptime.machine_type_info(w, e.type)
+            if e.kind == .Poly_Proc {
+                d.polymorphic = true
+                d.instance_parameters = write_strings(w, e.poly_proc.instance_params)
+            } else {
+                d.type = comptime.machine_type_info(w, e.type)
+            }
             lc := source.line_col(e.file, e.span.lo)
             d.location = {comptime.machine_string(w, check.full_path(e.file.path)), i64(lc.line), i64(lc.col)}
             notes, count := comptime.machine_notes(w, e.notes)
@@ -353,7 +361,7 @@ write_message :: proc(h: ^Host, w: ^comptime.Machine_Writer, ws: ^Workspace, ev:
 @(private)
 declaration_kind :: proc(k: check.Entity_Kind) -> u32 {
     #partial switch k {
-    case .Proc:
+    case .Proc, .Poly_Proc:
         return 0
     case .Type:
         return 1

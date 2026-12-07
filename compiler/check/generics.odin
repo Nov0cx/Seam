@@ -61,21 +61,23 @@ Poly_Proc_Instance :: struct {
 }
 
 Poly_Proc_Template :: struct {
-    name:        string,
-    lit:         ^ast.Proc_Lit,
-    file:        ^source.Source_File,
-    file_scope:  ^Scope,
-    scope:       ^Scope,
-    module:      ^Module,
-    poly_names:  []string, // introduced polymorphic names in declaration order
-    instances:   [dynamic]Poly_Proc_Instance,
-    symbol_base: string,      // base of the instance symbols when it differs from name (overloads and operators)
-    canon_type:  ^types.Type, // the parameter types with placeholders for the polymorphic names (duplicate check)
-    canon_done:  bool,
-    modify:      ^ast.Directive, // #modify { }
-    modify_runs: [dynamic]^Run_Info,
+    name:            string,
+    lit:             ^ast.Proc_Lit,
+    file:            ^source.Source_File,
+    file_scope:      ^Scope,
+    scope:           ^Scope,
+    module:          ^Module,
+    poly_names:      []string, // introduced polymorphic names in declaration order
+    instances:       [dynamic]Poly_Proc_Instance,
+    symbol_base:     string,      // base of the instance symbols when it differs from name (overloads and operators)
+    canon_type:      ^types.Type, // the parameter types with placeholders for the polymorphic names (duplicate check)
+    canon_done:      bool,
+    modify:          ^ast.Directive, // #modify { }
+    modify_runs:     [dynamic]^Run_Info,
     // The #modify of an interface procedure that the impl template inherits: its file and scopes.
-    modify_from: ^Poly_Proc_Template,
+    modify_from:     ^Poly_Proc_Template,
+    // The interface names of the instance parameters '$G: X', in order. Only under intercept.
+    instance_params: []string,
 }
 
 @(private)
@@ -722,6 +724,29 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
     }
     wake_type_waiters(c, t)
     return t
+}
+
+// The interface names of the instance parameters '$G: X' of lit, for the Typechecked event. Errors
+// are dropped: the calls report them. Can yield.
+@(private)
+template_instance_params :: proc(c: ^Checker, lit: ^ast.Proc_Lit) -> []string {
+    names := make([dynamic]string)
+    for f in lit.type.params {
+        if !f.is_poly || f.type == nil || ast_contains_poly(f.type) {
+            continue
+        }
+        trial           := begin_trial(c, nil)
+        iface, is_iface := poly_param_interface(c, f.type)
+        end_trial(c, trial)
+        if c.yielded {
+            delete(names)
+            return nil
+        }
+        if is_iface {
+            append(&names, iface.name)
+        }
+    }
+    return names[:]
 }
 
 // Creates a polymorphic procedure template from an ast.Proc_Lit whose signature contains $.
