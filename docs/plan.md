@@ -39,7 +39,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
 | SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and Seam backend (x86-64 SSE/AVX, later ARM64 NEON) |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
-| Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
+| Conformance tests | `@test` procedures with one instance parameter `$G: X`; the `Testing` module collects them in the build metaprogram and runs each once per instance that the build file gives (usually from `implementationsOf`) |
 | Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `#creates` leak checks |
 | Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
@@ -401,7 +401,12 @@ Release packages
 - [x] `#creates` / `#destroys` / `#borrows` directives: syntax and compiler checks (review B)
 - [x] `typeInfo(#interface "X")` and `typeInfo(instance)`
 - [x] `.InterfaceInstance` build message; `checkAllImplementations(w)`
-- [ ] Conformance tests per interface: `seam test` runs tests generic over `$G: Interface` against every impl whose `#where` passes on the host
+- [ ] Conformance tests per interface: `@test` procedures generic over `$G: Interface` run against every impl whose `#where` passes on the host
+  - [ ] `.Typechecked` sends polymorphic procedures with `Polymorphic` and `InstanceParameters`
+  - [ ] Imports inside check-only impls are check-only (no messages, libraries or code)
+  - [ ] `implementationsOf(inst)` in the `Compiler` module
+  - [ ] `Testing` module (`modules/Testing/Testing.sm`): `testingAddInstance`, `testingHandleMessage`, generated `runAllTests`
+  - [ ] Sketch: `Build.sm` and `tests/gfx_tests.sm` use `Testing`
 - [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
 

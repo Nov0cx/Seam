@@ -1147,7 +1147,7 @@ APISpec :: struct {
 - **Output.** The default workspace writes its output, as any program, unless its `#run` calls `setBuildOptionsDc(.{DoOutput = false})`. A created workspace writes the output that its `OutputType` gives. `setBuildOptions` after the workspace started to compile is an error.
 - **Message loop.** `compilerBeginIntercept(w)` sends the messages of `w` to the metaprogram. `compilerWaitForMessage()` gives the next message. An intercepted workspace compiles only inside `compilerWaitForMessage`, so the metaprogram and the workspace never run at the same time. A message and the data it points to are valid until the next wait. `compilerEndIntercept(w)` stops the messages.
 - **Order.** A workspace that is not intercepted, or that is not complete when the default workspace is checked, compiles after the default workspace is checked.
-- **`.Typechecked`.** Sent for the top-level declarations of all modules of the workspace, after each is checked. A procedure is sent when its header is checked. `Type` is the declared type for a type declaration, and the type of the value for the other kinds. Polymorphic procedures and their instances are not sent yet.
+- **`.Typechecked`.** Sent for the top-level declarations of all modules of the workspace, after each is checked. A procedure is sent when its header is checked. `Type` is the declared type for a type declaration, and the type of the value for the other kinds. A polymorphic procedure is sent when its header is checked, with `Polymorphic` true, `Type` null and in `InstanceParameters` the interface names of its instance parameters (`$G: X`) in order. The instances of a polymorphic procedure are not sent.
 - **`.Phase`.** `TypecheckedAllWeCan` is sent each time the workspace has no work that can continue and has made progress since the last one. Code added before the next wait can declare the names that the workspace waits for. When no code is added, each name that is still missing is an error. `PreWriteExecutable` and `PostWriteExecutable` come before and after the output is written, with its file name.
 - **`.Complete`.** The last message of a workspace. `Failed` is true when the workspace has errors.
 - **`Type` values.** A primitive type gives the same `Type` as `typeInfo(T)` in the metaprogram. The other types of a workspace get their own `TypeInfo` in the interpreter of the metaprogram, so they are not equal to a type of the metaprogram.
@@ -1168,8 +1168,9 @@ BuildOptionsDuringCompile :: struct { DoOutput := true; }
 MessageKind               :: enum u32 { Typechecked; Phase; Complete; InterfaceInstance; }
 Message                   :: struct { Kind: MessageKind; Workspace: Workspace; }
 DeclarationKind           :: enum u32 { Procedure; Type; Constant; Variable; }
-TypecheckedDeclaration    :: struct { Name: string; Kind: DeclarationKind; Type: Type;
-                                      Location: SourceCodeLocation; Notes: [] Note; }
+TypecheckedDeclaration    :: struct { Name: string; Kind: DeclarationKind; Polymorphic: bool; Type: Type;
+                                      Location: SourceCodeLocation; Notes: [] Note;
+                                      InstanceParameters: [] string; }  // interface names of the '$G: X' parameters
 MessageTypechecked        :: struct { using Base: Message; Declarations: [] TypecheckedDeclaration; }
 CompilePhase              :: enum u32 { TypecheckedAllWeCan; PreWriteExecutable; PostWriteExecutable; }
 MessagePhase              :: struct { using Base: Message; Phase: CompilePhase; ExecutableName: string; }
@@ -1193,13 +1194,39 @@ MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string
 | `compilerWaitForMessage() -> *Message` | The next message |
 | `hasNote(notes: [] Note, name) -> bool` | True when a note has the name |
 | `checkAllImplementations(w)` | Typechecks every impl of the interfaces that `w` imports |
+| `implementationsOf(inst: *MessageInterfaceInstance) -> [] string` | The impls of the interface of `inst` that can be bound with its arguments on this host |
 
 - **`.InterfaceInstance`.** Sent once per interface instance, when the import makes it, before the `.Typechecked` messages of its declarations. Two imports with the same arguments are one instance and give one message; a `#distinct` import gives its own. `ImplNames` has one name under static binding and the listed impls under `#dynamic`.
 - **`checkAllImplementations(w)`.** Typechecks every impl of the interfaces that `w` imports, also the impls that it does not import, so that CI finds impls that no longer compile. After `w` is checked, each impl of the interface folder is checked once for each instance with other arguments: with the interface arguments of the instance and the default values of its own parameters. An impl with a parameter without a default value (a wrapper such as `Trace(inner: Gfx)`) is not checked. An impl whose `#where` is false is not checked and gives no error: it does not build on this host. The errors are errors of `w`. These impls give no messages and no code. Call it before `w` compiles (as `setBuildOptions`) or from code that `w` runs.
+- **`implementationsOf(inst)`.** The sorted names of the impls of the interface folder of `inst` whose `#where` is true with the interface arguments of `inst` and the default values of the impl parameters, as for `checkAllImplementations`. An impl with a parameter without a default value is not in the list. The bound impl of `inst` is in the list when its `#where` is true. The workspace of `inst` compiles during the call to find the `#where` results; the messages that it makes come at the next waits. The impls that the call checks give no messages and no code, and their errors are not errors of the workspace, except errors in a `#where` and in the `#implements` line. `inst` must be the `.InterfaceInstance` message that the last `compilerWaitForMessage` returned. Another argument is an error at the call.
 
 Phase 4 adds the `Code` of each declaration to `.Typechecked`.
 
-**Conformance tests per interface.** Tests written once against a generic instance (`$G: Gfx`) are run by `seam test` for every impl whose `#where` passes on the host. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
+**Conformance tests per interface.** A test is a procedure with the note `@test` that returns `bool`. A conformance test has one instance parameter: it is written once against a generic instance and runs for each impl. The compiler has no test command. The standard module `Testing` is a metaprogram for the build file: it collects the tests from the `.Typechecked` messages, and the build file gives it the instances to test, usually one per name from `implementationsOf`. At the first `TypecheckedAllWeCan`, `Testing` adds `runAllTests :: () -> s64` to the workspace. It calls each test without an instance parameter once and each conformance test once for each instance of its interface, prints `test name(Impl)... ok` or `FAIL`, and returns the count of failed tests. A test must be in the files and strings of the workspace. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
+
+```
+// gfx_tests.sm
+roundtrip :: ($G: #interface "Gfx") -> bool @test {
+    device, ok := G.createDevice(null);
+    if !ok  return false;
+    defer G.destroyDevice(device);
+    buf := G.createBuffer(device, 16, .Vertex);
+    defer G.destroyBuffer(device, buf);
+    return G.bufferSize(buf) == 16;
+}
+
+// Build.sm, in the message loop
+case .InterfaceInstance;
+    inst := cast(*MessageInterfaceInstance) msg;
+    if inst.InterfaceName == "Gfx"
+        for implementationsOf(inst)
+            testingAddInstance(*tests, w, "Gfx", it, tprint("#import \"Gfx\"(impl = \"%\", P = Plat)", it));
+```
+
+| Procedure of `Testing` | Purpose |
+| --- | --- |
+| `testingAddInstance(t: *Testing, w, interfaceName, implName, importText)` | Adds the import `importText` to `w` under a new name; conformance tests of `interfaceName` run with it. The same `importText` again does nothing |
+| `testingHandleMessage(t: *Testing, w, msg: *Message)` | Collects `@test` procedures of `w`; adds `runAllTests` at the first `TypecheckedAllWeCan` |
 
 **Library features via `#insert` and `TypedCode`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature. A shader module reads `TypedCode` and `TypeInfo` at compile time to emit SPIR-V, HLSL/DXIL, MSL and GLSL from Seam procedures and structs.
 
@@ -1477,7 +1504,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
-| Conformance tests | Tests generic over `$G: Interface` run by `seam test` against every impl that builds on the host |
+| Conformance tests | A `@test` procedure with one instance parameter `$G: X`; no compiler test command; the standard module `Testing` collects the tests in the build metaprogram, the build file gives the instances (usually from `implementationsOf`), and the generated `runAllTests` runs each conformance test once per instance (decided 2026-12-07) |
+| `implementationsOf` | `#compiler` procedure of the `Compiler` module: the impls whose `#where` is true with the arguments of an `.InterfaceInstance` message and impl parameter defaults; only the message of the last wait (decided 2026-12-07) |
 | Impl lookup | By file or folder name |
 | Required constants | In an interface, `X :: T;` with a type that is not a `struct`, `enum`, `enum_flags` or `union` literal is a required constant; a shared alias is `X :: #type T;`; `X :: value;` is a shared constant (decided 2026-12-06) |
 | Impl parameters | Passed by name at the import together with the interface parameters; names must differ from the interface parameters (decided 2026-12-06) |
@@ -1558,7 +1586,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `tempCString` | In the `Memory` module, because it needs temp storage |
-| Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes |
+| Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes, and for a polymorphic procedure its instance parameters |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
 | `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread` module; the declared names select the intrinsic; not a procedure value |
 | `OS` constant | Built-in constant `OS` of type `OperatingSystem` (`Windows`, `Linux`, `MacOS`): the target OS |
