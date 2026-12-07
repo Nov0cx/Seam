@@ -117,7 +117,7 @@ lower_file :: proc(file: ^source.Source_File, checked: ^check.Checked_File, allo
     // the names and the IR order do not depend on the order of use. The Memory module gives only
     // what the program uses.
     for info in checked.procs {
-        if !info.compile_time && !is_implicit(info.module) {
+        if !info.compile_time && info.check_only == nil && !is_implicit(info.module) {
             proc_ref(&l, info.lit)
         }
     }

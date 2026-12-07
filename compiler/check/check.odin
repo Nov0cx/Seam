@@ -283,6 +283,10 @@ Proc_Info :: struct {
     suppressed_warnings: Warning_Set,
     used_as_value:       bool,             // referenced as a procedure value (e.g. callback)
     locals:              [dynamic]^Entity, // local variables and constants declared in this procedure
+    // A procedure of a module that only check-only code uses: a polymorphic instance that it made,
+    // or a literal in the body of one. It is not lowered.
+    check_only:          ^Check_Only,
+    made:                [dynamic]^Proc_Info, // check-only procedures that this one made
 }
 
 // A by-reference parameter of a procedure that a #tail call passes as a by-reference argument.
@@ -1420,6 +1424,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
     info.type = ptype
     info.suppressed_warnings = c.suppressed_warnings
     c.out.lits[lit] = info
+    mark_check_only(c, info)
 
     force_inline_dir: ^ast.Directive
     cold_dir: ^ast.Directive

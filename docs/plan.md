@@ -419,7 +419,7 @@ Release packages
 - [x] A type mismatch between two instances names each instance by its import constant (`*G.Handle` to `*G2.Handle`) with a note at each import
 - [x] `TypeInfoInterface`: procedure `Notes`, declarations inside a top-level `#if` with `IsConditional`, `IsRequired` from the checked value (`complete_interface_info`)
 - [x] `checkAllImplementations`: errors in the interface file of a check-only instance are kept, with a note at the impl
-- [ ] A polymorphic procedure instance that check-only code makes from a procedure of the program is lowered into the program
+- [x] A polymorphic procedure instance that only check-only code makes from a procedure of the program is check-only and not lowered (`Proc_Info.check_only`)
 - [ ] The `Testing` runner prints `name(Impl)` for each instance: two instances of one impl with other arguments give the same line
 - [x] Run the Linux (WSL) unit tests and suite for the Phase 3 interface work
 

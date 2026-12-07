@@ -568,3 +568,48 @@ module_memory_is_implicit :: proc(t: ^testing.T) {
     expect_project_ok(t, root, "app/explicit.sm", opts)
     expect_project_ok(t, root, "app/hide.sm", opts)
 }
+
+// A polymorphic procedure instance that only a check-only impl makes is check-only, so it is not
+// lowered; when the program makes the same instance, it is not.
+@(test)
+check_only_poly_instances :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+    files := []File_Spec{
+        {"modules/Log/Log.smi", "#interface Log;\nnote :: (value: $T) -> s64 #default { return sizeOf(T); }\n"},
+        {"modules/Log/Quiet.sm", "#implements Log, \"Quiet\";\n"},
+        {"modules/Stack/Stack.smi", "#interface Stack(L: Log);\nLog :: #interface \"Log\";\npush :: (value: s64) -> s64;\n"},
+        {"modules/Stack/A.sm", "#implements Stack, \"A\";\npush :: (value: s64) -> s64 { return L.note(value); }\n"},
+        {"modules/Stack/B.sm", "#implements Stack, \"B\";\npush :: (value: s64) -> s64 { return L.note(cast(u16) value); }\n"},
+        {"main.sm", "Log :: #import \"Log\"(impl = \"Quiet\");\nS :: #import \"Stack\"(impl = \"A\", L = Log);\nmain :: () { n := S.push(1); }\n"},
+        {"both.sm", "Log :: #import \"Log\"(impl = \"Quiet\");\nS :: #import \"Stack\"(impl = \"A\", L = Log);\nmain :: () { n := S.push(1) + Log.note(cast(u16) 2); }\n"},
+    }
+    root  := make_temp_project(t, "checkonlypoly", files)
+    defer os.remove_all(root)
+
+    for entry in ([]string{"main.sm", "both.sm"}) {
+        entry_path, _ := os.join_path({root, entry}, context.temp_allocator)
+        file, _       := source.load_file(entry_path, context.temp_allocator)
+        diags: diag.Diagnostics
+        diag.init(&diags, context.temp_allocator)
+        ast_root := parser.parse_file(file, &diags, context.temp_allocator)
+        s        := begin(file, ast_root, &diags, context.temp_allocator, {source_allocator = context.temp_allocator, parse_allocator = context.temp_allocator})
+        set_check_all(s)
+        for step(s) != .Done {}
+        checked := finish(s)
+        testing.expect_value(t, diags.error_count, 0)
+        found_u16, found_s64 := false, false
+        for info in checked.procs {
+            if !strings.contains(info.display_name, "note") {
+                continue
+            }
+            if strings.contains(info.display_name, "u16") {
+                found_u16 = true
+                testing.expectf(t, (info.check_only != nil) == (entry == "main.sm"), "%s: %s check-only %v", entry, info.display_name, info.check_only != nil)
+            } else if strings.contains(info.display_name, "s64") {
+                found_s64 = true
+                testing.expect(t, info.check_only == nil)
+            }
+        }
+        testing.expect(t, found_u16 && found_s64)
+    }
+}

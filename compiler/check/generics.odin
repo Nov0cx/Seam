@@ -1868,6 +1868,9 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     }
     for inst in tmpl.instances {
         if poly_args_equal(inst.args, args) {
+            if inst.info.check_only != nil && caller_check_only(c) == nil {
+                clear_check_only(inst.info)
+            }
             return inst.info
         }
     }
@@ -1905,6 +1908,7 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     info.poly_depth = next_depth
     info.inst_file = call_file
     info.inst_span = call_span
+    mark_check_only(c, info)
 
     for d in inst_lit.type.directives {
         switch d.name {
@@ -1943,6 +1947,40 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     c.out.lits[inst_lit] = info
     enqueue_proc_body(c, info)
     return info
+}
+
+// The check-only instance whose code is being checked, or nil for code of the program.
+@(private)
+caller_check_only :: proc(c: ^Checker) -> ^Check_Only {
+    if c.proc_info != nil && c.proc_info.check_only != nil {
+        return c.proc_info.check_only
+    }
+    return c.module != nil ? c.module.check_only : nil
+}
+
+// Marks info, a procedure of a module of the program that check-only code makes, as check-only.
+@(private)
+mark_check_only :: proc(c: ^Checker, info: ^Proc_Info) {
+    co := caller_check_only(c)
+    if co == nil || info.module == nil || info.module.check_only != nil {
+        return
+    }
+    info.check_only = co
+    if c.proc_info != nil && c.proc_info.check_only != nil {
+        append(&c.proc_info.made, info)
+    }
+}
+
+// The program uses info: it and the procedures that its body made are lowered.
+@(private)
+clear_check_only :: proc(info: ^Proc_Info) {
+    if info.check_only == nil {
+        return
+    }
+    info.check_only = nil
+    for m in info.made {
+        clear_check_only(m)
+    }
 }
 
 // The interface of a parameter type '$G: X' when X names an interface. is_iface is false for other types.
