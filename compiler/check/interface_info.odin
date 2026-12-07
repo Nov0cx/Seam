@@ -91,12 +91,15 @@ Instance_Record :: struct {
     mods:      []^Module,
 }
 
-// An instance of checkAllImplementations. Its diagnostics wait here until the check is done.
+// An instance of checkAllImplementations or implementationsOf, with the modules that its impl
+// imports. Its diagnostics wait here until the check is done.
 @(private)
 Check_Only :: struct {
-    diags:       diag.Diagnostics,
-    smi_file:    ^source.Source_File,
-    where_false: bool,
+    diags:        diag.Diagnostics,
+    smi_file:     ^source.Source_File,
+    impl:         ^Module, // the impl whose #where decides where_false
+    where_false:  bool,    // the tasks of these modules are not run
+    in_check_all: bool,    // in Checker.check_all
 }
 
 // The argument of typeInfo for an interface or an instance: one of the two is set.

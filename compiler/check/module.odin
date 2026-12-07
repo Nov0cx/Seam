@@ -16,23 +16,23 @@ import "seam:compiler/types"
 MAX_IMPORT_DEPTH :: 64
 
 Module :: struct {
-    name:           string, // module name or "" for the root program module
-    entry_path:     string, // canonical path of the entry file
-    is_root:        bool,
-    implicit:       bool,   // the Memory module, which every program uses without an import
-    export_scope:   ^Scope, // exported declarations, module parameters and module-level bare imports
-    loaded_files:   map[string]bool,
-    open_producers: int, // unresolved top-level #if and bare #import tasks in this module
+    name:            string, // module name or "" for the root program module
+    entry_path:      string, // canonical path of the entry file
+    is_root:         bool,
+    implicit:        bool,   // the Memory module, which every program uses without an import
+    export_scope:    ^Scope, // exported declarations, module parameters and module-level bare imports
+    loaded_files:    map[string]bool,
+    open_producers:  int, // unresolved top-level #if and bare #import tasks in this module
     // An interface instance: its export scope holds the interface parameters and members.
-    iface:          ^Interface_Schema,
-    impl_mod:       ^Module, // the module of the bound impl
+    iface:           ^Interface_Schema,
+    impl_mod:        ^Module, // the module of the bound impl
     // An impl: it sees the export scope of its instance after its own names.
-    instance:       ^Module,
-    impl_schema:    ^Impl_Schema,
-    import_dir:     ^ast.Directive, // the import that bound the impl
-    import_file:    ^source.Source_File,
+    instance:        ^Module,
+    impl_schema:     ^Impl_Schema,
+    import_dir:      ^ast.Directive, // the import that bound the impl
+    import_file:     ^source.Source_File,
     type_info:       ^Instance_Info, // typeInfo of an interface instance, made at its first use
-    check_only:      ^Check_Only,    // an instance and impl of checkAllImplementations: checked, not lowered
+    check_only:      ^Check_Only,    // checkAllImplementations or implementationsOf, and its imports: checked, not lowered
     has_add_context: bool,           // module adds fields to Context via #add_context
 }
 
@@ -752,14 +752,8 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
 
     // Deduplicate identical module instances unless #distinct is specified.
     key := instance_key(canon, schema.params, param_values, param_mods)
-    if d.flag {
-        if cached, exists := c.distinct_imports[d]; exists {
-            return cached
-        }
-    } else {
-        if cached, exists := c.module_cache[key]; exists {
-            return cached
-        }
+    if cached, exists := cached_import(c, d, key); exists {
+        return cached
     }
 
     if c.import_depth >= MAX_IMPORT_DEPTH {
@@ -768,11 +762,8 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     }
 
     mod := new_module(c, mod_name, canon, is_root = false)
-    if d.flag {
-        c.distinct_imports[d] = mod
-    } else {
-        c.module_cache[key] = mod
-    }
+    mod.check_only = importer_check_only(c)
+    cache_import(c, d, key, mod)
 
     c.import_depth += 1
     defer c.import_depth -= 1
@@ -786,6 +777,42 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
         load_module(c, mod, entry_file, first_root, schema, param_values, param_mods)
     }
     return mod
+}
+
+// The Check_Only of the module that imports: a module that only check-only code imports is
+// check-only too.
+@(private)
+importer_check_only :: proc(c: ^Checker) -> ^Check_Only {
+    return c.module != nil ? c.module.check_only : nil
+}
+
+// The module of an earlier import with the instance key, or of this #distinct import. Check-only
+// code also uses the check-only modules.
+@(private)
+cached_import :: proc(c: ^Checker, d: ^ast.Directive, key: string) -> (^Module, bool) {
+    if d.flag {
+        cached, exists := c.distinct_imports[d]
+        return cached, exists
+    }
+    if cached, exists := c.module_cache[key]; exists {
+        return cached, true
+    }
+    if importer_check_only(c) != nil {
+        cached, exists := c.check_only_cache[key]
+        return cached, exists
+    }
+    return nil, false
+}
+
+@(private)
+cache_import :: proc(c: ^Checker, d: ^ast.Directive, key: string, mod: ^Module) {
+    if d.flag {
+        c.distinct_imports[d] = mod
+    } else if mod.check_only != nil {
+        c.check_only_cache[key] = mod
+    } else {
+        c.module_cache[key] = mod
+    }
 }
 
 @(private)

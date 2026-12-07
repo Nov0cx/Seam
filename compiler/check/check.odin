@@ -511,7 +511,7 @@ Checker :: struct {
     new_instances:       [dynamic]Instance_Event,  // intercept only: instances for .InterfaceInstance messages
     sent_instance:       bool,                     // the last step gave new_instances[0]
     check_all:           [dynamic]^Check_Only,     // check-only instances whose diagnostics wait
-    check_all_keys:      map[string]bool,
+    check_only_cache:    map[string]^Module,       // check-only modules by instance key
     check_all_state:     enum u8 {
         Off,
         Requested,
@@ -639,7 +639,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         instances           = make([dynamic]Instance_Record),
         new_instances       = make([dynamic]Instance_Event),
         check_all           = make([dynamic]^Check_Only),
-        check_all_keys      = make(map[string]bool),
+        check_only_cache    = make(map[string]^Module),
     }
     c.session = new(Session)
     c.session.checker = c

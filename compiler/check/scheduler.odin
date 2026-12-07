@@ -589,8 +589,12 @@ find_entity_cycle :: proc(c: ^Checker, start: ^Task) -> ^Task {
 
 @(private)
 report_entity_cycle :: proc(c: ^Checker, t: ^Task) {
-    e := t.entity
-    diag.error(c.diags, e.file != nil ? e.file : c.file, e.span, "the declaration of '%s' depends on itself", e.name)
+    e     := t.entity
+    diags := c.diags
+    if e.module != nil && e.module.check_only != nil {
+        diags = &e.module.check_only.diags
+    }
+    diag.error(diags, e.file != nil ? e.file : c.file, e.span, "the declaration of '%s' depends on itself", e.name)
     e.type = types.t_invalid
     e.state = .Resolved
     t.done = true
@@ -602,6 +606,12 @@ report_entity_cycle :: proc(c: ^Checker, t: ^Task) {
 run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
     saved_out := c.out_diags
     if m := task_module(t); m != nil && m.check_only != nil {
+        // An impl that does not build on this host is not checked further.
+        if m.check_only.where_false {
+            t.done = true
+            t.waiting = {}
+            return
+        }
         c.out_diags = &m.check_only.diags
     }
     defer c.out_diags = saved_out
