@@ -1,0 +1,203 @@
+// Net of the OS, Linux and macOS: BSD sockets of libc (zlib license, see LICENSE-ZLIB).
+
+Socket :: struct {
+    Descriptor: s32;
+    Allocator:  Allocator;
+}
+
+resolve :: (host: string, port: u16) -> Address, NetError {
+    a: Address;
+    mark := tempMark();
+    defer tempRewind(mark);
+    hints: AddrInfo;
+    hints.SocketType = SOCK_STREAM;
+    result: *AddrInfo;
+    if getaddrinfo(tempCString(host), null, *hints, *result) != 0 || result == null  return a, .NotFound;
+    a = fromSocketAddress(result.Address);
+    freeaddrinfo(result);
+    a.Port = port;
+    return a, .None;
+}
+
+tcpConnect :: (to: Address, allocator := context.Allocator) -> *Socket, NetError {
+    fd, err := open(to, SOCK_STREAM);
+    if err != .None  return null, err;
+    sa, size := toSocketAddress(to);
+    if connect(fd, *sa, size) != 0 {
+        e := lastError();
+        cClose(fd);
+        return null, e;
+    }
+    return newSocket(fd, allocator), .None;
+}
+
+tcpListen :: (at: Address, backlog: s32 = 16, allocator := context.Allocator) -> *Socket, NetError {
+    fd, err := open(at, SOCK_STREAM);
+    if err != .None  return null, err;
+    sa, size := toSocketAddress(at);
+    if bind(fd, *sa, size) != 0 || listen(fd, backlog) != 0 {
+        e := lastError();
+        cClose(fd);
+        return null, e;
+    }
+    return newSocket(fd, allocator), .None;
+}
+
+tcpAccept :: (listener: *Socket, allocator := context.Allocator) -> *Socket, NetError {
+    fd := accept(listener.Descriptor, null, null);
+    if fd < 0  return null, lastError();
+    return newSocket(fd, allocator), .None;
+}
+
+udpOpen :: (at: Address, allocator := context.Allocator) -> *Socket, NetError {
+    fd, err := open(at, SOCK_DGRAM);
+    if err != .None  return null, err;
+    sa, size := toSocketAddress(at);
+    if bind(fd, *sa, size) != 0 {
+        e := lastError();
+        cClose(fd);
+        return null, e;
+    }
+    return newSocket(fd, allocator), .None;
+}
+
+close :: (s: *Socket) {
+    cClose(s.Descriptor);
+    free(s, sizeOf(Socket), s.Allocator);
+}
+
+send :: (s: *Socket, data: [] u8) -> s64, NetError {
+    n := cSend(s.Descriptor, data.Data, cast(u64) data.Count, MSG_NOSIGNAL);
+    if n < 0  return 0, lastError();
+    return n, .None;
+}
+
+receive :: (s: *Socket, buffer: [] u8) -> s64, NetError {
+    n := recv(s.Descriptor, buffer.Data, cast(u64) buffer.Count, 0);
+    if n < 0  return 0, lastError();
+    if n == 0 && buffer.Count > 0  return 0, .Closed;
+    return n, .None;
+}
+
+sendTo :: (s: *Socket, to: Address, data: [] u8) -> s64, NetError {
+    sa, size := toSocketAddress(to);
+    n := sendto(s.Descriptor, data.Data, cast(u64) data.Count, MSG_NOSIGNAL, *sa, size);
+    if n < 0  return 0, lastError();
+    return n, .None;
+}
+
+receiveFrom :: (s: *Socket, buffer: [] u8) -> s64, Address, NetError {
+    sa: SocketAddress;
+    size: u32 = sa.Bytes.Count;
+    n := recvfrom(s.Descriptor, buffer.Data, cast(u64) buffer.Count, 0, *sa, *size);
+    if n < 0  return 0, .{}, lastError();
+    return n, fromSocketAddress(sa.Bytes.Data), .None;
+}
+
+setBlocking :: (s: *Socket, blocking: bool) -> NetError {
+    flags := fcntl(s.Descriptor, F_GETFL, cast(s32) 0);
+    if flags < 0  return lastError();
+    flags = ifx blocking then flags & ~O_NONBLOCK else flags | O_NONBLOCK;
+    if fcntl(s.Descriptor, F_SETFL, flags) < 0  return lastError();
+    return .None;
+}
+
+localAddress :: (s: *Socket) -> Address {
+    sa: SocketAddress;
+    size: u32 = sa.Bytes.Count;
+    getsockname(s.Descriptor, *sa, *size);
+    return fromSocketAddress(sa.Bytes.Data);
+}
+
+#scope_file
+
+LIBC :: #system_library "libc";
+
+SOCK_STREAM :: 1;
+SOCK_DGRAM :: 2;
+F_GETFL :: 3;
+F_SETFL :: 4;
+O_NONBLOCK : s32 : #if OS == .MacOS then 0x4 else 0x800;
+MSG_NOSIGNAL :: #if OS == .MacOS then 0 else 0x4000;
+
+#if OS == .MacOS {
+    AddrInfo :: struct #c_layout {
+        Flags:         s32;
+        Family:        s32;
+        SocketType:    s32;
+        Protocol:      s32;
+        AddressLength: u32;
+        CanonicalName: *u8;
+        Address:       *u8;
+        Next:          *AddrInfo;
+    }
+} else {
+    AddrInfo :: struct #c_layout {
+        Flags:         s32;
+        Family:        s32;
+        SocketType:    s32;
+        Protocol:      s32;
+        AddressLength: u32;
+        Address:       *u8;
+        CanonicalName: *u8;
+        Next:          *AddrInfo;
+    }
+}
+
+open :: (a: Address, type: s32) -> s32, NetError {
+    fd := socket(addressFamily(a), type, 0);
+    if fd < 0  return fd, lastError();
+    return fd, .None;
+}
+
+newSocket :: (fd: s32, allocator: Allocator) -> *Socket {
+    s := new(Socket, allocator);
+    s.Descriptor = fd;
+    s.Allocator = allocator;
+    return s;
+}
+
+lastError :: () -> NetError {
+    code := errnoLocation().*;
+    #if OS == .MacOS {
+        if code == {
+            case 35; return .WouldBlock;    // EAGAIN
+            case 48; return .AddressInUse;  // EADDRINUSE
+            case 61; return .Refused;       // ECONNREFUSED
+            case 54; return .Closed;        // ECONNRESET
+            case 32; return .Closed;        // EPIPE
+            case;
+        }
+    } else {
+        if code == {
+            case 11; return .WouldBlock;    // EAGAIN
+            case 98; return .AddressInUse;  // EADDRINUSE
+            case 111; return .Refused;      // ECONNREFUSED
+            case 104; return .Closed;       // ECONNRESET
+            case 32; return .Closed;        // EPIPE
+            case;
+        }
+    }
+    return .Other;
+}
+
+#if OS == .MacOS {
+    errnoLocation :: () -> *s32 #foreign LIBC "__error";
+} else {
+    errnoLocation :: () -> *s32 #foreign LIBC "__errno_location";
+}
+
+socket :: (family: s32, type: s32, protocol: s32) -> s32 #foreign LIBC;
+cClose :: (fd: s32) -> s32 #foreign LIBC "close";
+connect :: (fd: s32, address: *SocketAddress, size: s32) -> s32 #foreign LIBC;
+bind :: (fd: s32, address: *SocketAddress, size: s32) -> s32 #foreign LIBC;
+listen :: (fd: s32, backlog: s32) -> s32 #foreign LIBC;
+accept :: (fd: s32, address: *SocketAddress, size: *u32) -> s32 #foreign LIBC;
+cSend :: (fd: s32, buffer: *u8, count: u64, flags: s32) -> s64 #foreign LIBC "send";
+recv :: (fd: s32, buffer: *u8, count: u64, flags: s32) -> s64 #foreign LIBC;
+sendto :: (fd: s32, buffer: *u8, count: u64, flags: s32, to: *SocketAddress, size: s32) -> s64 #foreign LIBC;
+recvfrom :: (fd: s32, buffer: *u8, count: u64, flags: s32, from: *SocketAddress, size: *u32) -> s64 #foreign LIBC;
+fcntl :: (fd: s32, command: s32, args: ..) -> s32 #foreign LIBC #c_variadic;
+getsockname :: (fd: s32, address: *SocketAddress, size: *u32) -> s32 #foreign LIBC;
+getaddrinfo :: (node: *u8, service: *u8, hints: *AddrInfo, result: **AddrInfo) -> s32 #foreign LIBC;
+freeaddrinfo :: (info: *AddrInfo) #foreign LIBC;

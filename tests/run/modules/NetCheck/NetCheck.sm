@@ -1,0 +1,65 @@
+// The same network checks for each Net impl, over the loopback address.
+
+exercise :: ($N: #interface "Net") {
+    home, resolveErr := N.resolve("127.0.0.1", 0);
+    _, badErr := N.resolve("no.such.host.invalid", 0);
+    print("resolve % % % % %\n", resolveErr, home.Ip[0], home.Ip[3], home.IsIPv6, badErr);
+
+    // TCP on one thread: the connect completes before the accept.
+    listener, listenErr := N.tcpListen(home);
+    at := N.localAddress(listener);
+    print("listen % %\n", listenErr, at.Port != 0);
+    _, inUse := N.tcpListen(at);
+    print("in use %\n", inUse);
+    client, connectErr := N.tcpConnect(at);
+    server, acceptErr := N.tcpAccept(listener);
+    print("connect % %\n", connectErr, acceptErr);
+
+    sent, sendErr := N.send(client, xx "ping");
+    buffer: [16] u8;
+    got := receiveAll(N, server, buffer[0..<16], 4);
+    print("stream % % %\n", sent, sendErr, cast(string) buffer[0..<got]);
+    N.send(server, xx "pong!");
+    got = receiveAll(N, client, buffer[0..<16], 5);
+    print("reply %\n", cast(string) buffer[0..<got]);
+
+    // Without blocking, an empty socket and a listener without connections give WouldBlock.
+    N.setBlocking(server, false);
+    N.setBlocking(listener, false);
+    n, emptyErr := N.receive(server, buffer[0..<16]);
+    _, noConnection := N.tcpAccept(listener);
+    print("would block % % %\n", n, emptyErr, noConnection);
+
+    // The end of the stream.
+    N.close(client);
+    N.setBlocking(server, true);
+    last, endErr := N.receive(server, buffer[0..<16]);
+    print("end % %\n", last, endErr);
+    N.close(server);
+    N.close(listener);
+
+    // A connect without a listener is refused.
+    _, refused := N.tcpConnect(at);
+    print("refused %\n", refused);
+
+    // UDP.
+    a, aErr := N.udpOpen(home);
+    b, bErr := N.udpOpen(home);
+    bAt := N.localAddress(b);
+    N.sendTo(a, bAt, xx "datagram");
+    small: [4] u8;
+    count, from, fromErr := N.receiveFrom(b, small[0..<4]);
+    print("udp % % % % % %\n", aErr, bErr, fromErr, count, cast(string) small[0..<count], from.Port == N.localAddress(a).Port);
+    N.close(a);
+    N.close(b);
+}
+
+receiveAll :: ($N: #interface "Net", s: *N.Socket, buffer: [] u8, want: s64) -> s64 {
+    got := 0;
+    for got < want {
+        n, err := N.receive(s, buffer[got..<buffer.Count]);
+        if err != .None  break;
+        got += n;
+    }
+    return got;
+}

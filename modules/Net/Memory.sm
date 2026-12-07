@@ -1,0 +1,219 @@
+// Net in memory: sockets in the process, without OS calls. Each instance is its own network; every
+// address is on one host. No call blocks: a receive or accept without data gives .WouldBlock
+// (zlib license, see LICENSE-ZLIB).
+//
+// The connections and datagrams are in HEAP.
+
+#implements Net, "Memory";
+
+Socket :: struct {
+    Kind:      SocketKind;
+    Local:     Address;
+    Link:      *Link;    // Stream: the connection
+    Side:      s64;      // Stream: 0 for the end that connected, 1 for the accepted end
+    Pending:   [..] *Link;  // Listener: connections that are not accepted
+    Datagrams: [..] Datagram;
+    Allocator: Allocator;
+}
+
+resolve :: (host: string, port: u16) -> Address, NetError {
+    a: Address;
+    a.Port = port;
+    if host == "localhost" {
+        a.Ip[0] = 127;
+        a.Ip[3] = 1;
+        return a, .None;
+    }
+    part := 0;
+    value := 0;
+    digits := 0;
+    for i: 0..<host.Count + 1 {
+        c := ifx i < host.Count then cast(s64) host[i] else 46;
+        if c >= 48 && c <= 57 {
+            value = value * 10 + c - 48;
+            digits += 1;
+            if value > 255  return a, .NotFound;
+        } else if c == 46 && digits > 0 && part < 4 {
+            a.Ip[part] = cast(u8) value;
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else {
+            return a, .NotFound;
+        }
+    }
+    if part != 4  return a, .NotFound;
+    return a, .None;
+}
+
+tcpConnect :: (to: Address, allocator := context.Allocator) -> *Socket, NetError {
+    listener := findBound(.Listener, to.Port);
+    if listener == null  return null, .Refused;
+    link := new(Link, HEAP);
+    link.Buffers[0].Allocator = HEAP;
+    link.Buffers[1].Allocator = HEAP;
+    if listener.Pending.Allocator.Proc == null  listener.Pending.Allocator = HEAP;
+    arrayAdd(*listener.Pending, link);
+    s := newSocket(.Stream, loopback(nextPort()), allocator);
+    s.Link = link;
+    return s, .None;
+}
+
+tcpListen :: (at: Address, backlog: s32 = 16, allocator := context.Allocator) -> *Socket, NetError {
+    return bind(.Listener, at, allocator);
+}
+
+tcpAccept :: (listener: *Socket, allocator := context.Allocator) -> *Socket, NetError {
+    if listener.Pending.Count == 0  return null, .WouldBlock;
+    link := listener.Pending[0];
+    for i: 1..<listener.Pending.Count  listener.Pending[i - 1] = listener.Pending[i];
+    listener.Pending.Count -= 1;
+    s := newSocket(.Stream, listener.Local, allocator);
+    s.Link = link;
+    s.Side = 1;
+    return s, .None;
+}
+
+udpOpen :: (at: Address, allocator := context.Allocator) -> *Socket, NetError {
+    return bind(.Datagram, at, allocator);
+}
+
+close :: (s: *Socket) {
+    if s.Kind == .Stream {
+        closeSide(s.Link, s.Side);
+    } else {
+        for i: 0..<bound.Count {
+            if bound[i] != s  continue;
+            bound[i] = bound[bound.Count - 1];
+            bound.Count -= 1;
+            break;
+        }
+        for s.Pending  closeSide(it, 1);
+        arrayFree(*s.Pending);
+        for s.Datagrams  free(it.Data.Data, it.Data.Count, HEAP);
+        arrayFree(*s.Datagrams);
+    }
+    free(s, sizeOf(Socket), s.Allocator);
+}
+
+send :: (s: *Socket, data: [] u8) -> s64, NetError {
+    if s.Kind != .Stream  return 0, .Other;
+    link := s.Link;
+    if link.Closed[1 - s.Side]  return 0, .Closed;
+    for data  arrayAdd(*link.Buffers[1 - s.Side], it);
+    return data.Count, .None;
+}
+
+receive :: (s: *Socket, buffer: [] u8) -> s64, NetError {
+    if s.Kind != .Stream  return 0, .Other;
+    link := s.Link;
+    count := link.Buffers[s.Side].Count;
+    if count == 0 {
+        if link.Closed[1 - s.Side]  return 0, .Closed;
+        return 0, .WouldBlock;
+    }
+    n := ifx count < buffer.Count then count else buffer.Count;
+    for i: 0..<n  buffer[i] = link.Buffers[s.Side][i];
+    for i: n..<count  link.Buffers[s.Side][i - n] = link.Buffers[s.Side][i];
+    link.Buffers[s.Side].Count -= n;
+    return n, .None;
+}
+
+sendTo :: (s: *Socket, to: Address, data: [] u8) -> s64, NetError {
+    if s.Kind != .Datagram  return 0, .Other;
+    target := findBound(.Datagram, to.Port);
+    if target == null  return data.Count, .None;  // a datagram without a receiver is lost
+    copy := newArray(data.Count, u8, HEAP);
+    for data  copy[itIndex] = it;
+    if target.Datagrams.Allocator.Proc == null  target.Datagrams.Allocator = HEAP;
+    arrayAdd(*target.Datagrams, Datagram.{ s.Local, copy });
+    return data.Count, .None;
+}
+
+receiveFrom :: (s: *Socket, buffer: [] u8) -> s64, Address, NetError {
+    from: Address;
+    if s.Kind != .Datagram       return 0, from, .Other;
+    if s.Datagrams.Count == 0    return 0, from, .WouldBlock;
+    d := s.Datagrams[0];
+    for i: 1..<s.Datagrams.Count  s.Datagrams[i - 1] = s.Datagrams[i];
+    s.Datagrams.Count -= 1;
+    n := ifx d.Data.Count < buffer.Count then d.Data.Count else buffer.Count;
+    for i: 0..<n  buffer[i] = d.Data[i];
+    free(d.Data.Data, d.Data.Count, HEAP);
+    return n, d.From, .None;
+}
+
+setBlocking :: (s: *Socket, blocking: bool) -> NetError #no_warnings("unused_param") {
+    return .None;
+}
+
+localAddress :: (s: *Socket) -> Address {
+    return s.Local;
+}
+
+#scope_file
+
+SocketKind :: enum u8 {
+    Stream;
+    Listener;
+    Datagram;
+}
+
+Link :: struct {
+    Buffers: [2] [..] u8;  // the bytes that each side receives
+    Closed:  [2] bool;
+}
+
+Datagram :: struct {
+    From: Address;
+    Data: [] u8;
+}
+
+bound: [..] *Socket;  // the listeners and datagram sockets
+lastPort: u16 = 49151;
+
+nextPort :: () -> u16 {
+    lastPort += 1;
+    return lastPort;
+}
+
+loopback :: (port: u16) -> Address {
+    a: Address;
+    a.Ip[0] = 127;
+    a.Ip[3] = 1;
+    a.Port = port;
+    return a;
+}
+
+newSocket :: (kind: SocketKind, local: Address, allocator: Allocator) -> *Socket {
+    s := new(Socket, allocator);
+    s.Kind = kind;
+    s.Local = local;
+    s.Allocator = allocator;
+    return s;
+}
+
+findBound :: (kind: SocketKind, port: u16) -> *Socket {
+    for bound {
+        if it.Kind == kind && it.Local.Port == port  return it;
+    }
+    return null;
+}
+
+bind :: (kind: SocketKind, at: Address, allocator: Allocator) -> *Socket, NetError {
+    local := at;
+    if local.Port == 0  local.Port = nextPort();
+    else if findBound(kind, local.Port) != null  return null, .AddressInUse;
+    s := newSocket(kind, local, allocator);
+    if bound.Allocator.Proc == null  bound.Allocator = HEAP;
+    arrayAdd(*bound, s);
+    return s, .None;
+}
+
+closeSide :: (link: *Link, side: s64) {
+    link.Closed[side] = true;
+    if !link.Closed[1 - side]  return;
+    arrayFree(*link.Buffers[0]);
+    arrayFree(*link.Buffers[1]);
+    free(link, sizeOf(Link), HEAP);
+}

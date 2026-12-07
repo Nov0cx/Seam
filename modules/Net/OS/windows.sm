@@ -1,0 +1,200 @@
+// Net of the OS, Windows: Winsock 2. The first call starts Winsock (zlib license, see LICENSE-ZLIB).
+
+Socket :: struct {
+    Handle:    u64;
+    Allocator: Allocator;
+}
+
+resolve :: (host: string, port: u16) -> Address, NetError {
+    a: Address;
+    if !startup()  return a, .Other;
+    mark := tempMark();
+    defer tempRewind(mark);
+    hints: AddrInfo;
+    hints.SocketType = SOCK_STREAM;
+    result: *AddrInfo;
+    if getaddrinfo(tempCString(host), null, *hints, *result) != 0 || result == null  return a, .NotFound;
+    a = fromSocketAddress(result.Address);
+    freeaddrinfo(result);
+    a.Port = port;
+    return a, .None;
+}
+
+tcpConnect :: (to: Address, allocator := context.Allocator) -> *Socket, NetError {
+    h, err := open(to, SOCK_STREAM, IPPROTO_TCP);
+    if err != .None  return null, err;
+    sa, size := toSocketAddress(to);
+    if connect(h, *sa, size) != 0 {
+        e := lastError();
+        closesocket(h);
+        return null, e;
+    }
+    return newSocket(h, allocator), .None;
+}
+
+tcpListen :: (at: Address, backlog: s32 = 16, allocator := context.Allocator) -> *Socket, NetError {
+    h, err := open(at, SOCK_STREAM, IPPROTO_TCP);
+    if err != .None  return null, err;
+    exclusive: s32 = 1;
+    setsockopt(h, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, cast(*u8) *exclusive, 4);
+    sa, size := toSocketAddress(at);
+    if bind(h, *sa, size) != 0 || listen(h, backlog) != 0 {
+        e := lastError();
+        closesocket(h);
+        return null, e;
+    }
+    return newSocket(h, allocator), .None;
+}
+
+tcpAccept :: (listener: *Socket, allocator := context.Allocator) -> *Socket, NetError {
+    h := accept(listener.Handle, null, null);
+    if h == INVALID_SOCKET  return null, lastError();
+    return newSocket(h, allocator), .None;
+}
+
+udpOpen :: (at: Address, allocator := context.Allocator) -> *Socket, NetError {
+    h, err := open(at, SOCK_DGRAM, IPPROTO_UDP);
+    if err != .None  return null, err;
+    sa, size := toSocketAddress(at);
+    if bind(h, *sa, size) != 0 {
+        e := lastError();
+        closesocket(h);
+        return null, e;
+    }
+    return newSocket(h, allocator), .None;
+}
+
+close :: (s: *Socket) {
+    closesocket(s.Handle);
+    free(s, sizeOf(Socket), s.Allocator);
+}
+
+send :: (s: *Socket, data: [] u8) -> s64, NetError {
+    n := cSend(s.Handle, data.Data, clampCount(data.Count), 0);
+    if n < 0  return 0, lastError();
+    return cast(s64) n, .None;
+}
+
+receive :: (s: *Socket, buffer: [] u8) -> s64, NetError {
+    n := recv(s.Handle, buffer.Data, clampCount(buffer.Count), 0);
+    if n < 0  return 0, lastError();
+    if n == 0 && buffer.Count > 0  return 0, .Closed;
+    return cast(s64) n, .None;
+}
+
+sendTo :: (s: *Socket, to: Address, data: [] u8) -> s64, NetError {
+    sa, size := toSocketAddress(to);
+    n := sendto(s.Handle, data.Data, clampCount(data.Count), 0, *sa, size);
+    if n < 0  return 0, lastError();
+    return cast(s64) n, .None;
+}
+
+receiveFrom :: (s: *Socket, buffer: [] u8) -> s64, Address, NetError {
+    sa: SocketAddress;
+    size: s32 = sa.Bytes.Count;
+    n := recvfrom(s.Handle, buffer.Data, clampCount(buffer.Count), 0, *sa, *size);
+    if n < 0 {
+        // A datagram larger than the buffer fills the buffer.
+        if WSAGetLastError() != WSAEMSGSIZE  return 0, .{}, lastError();
+        n = clampCount(buffer.Count);
+    }
+    return cast(s64) n, fromSocketAddress(sa.Bytes.Data), .None;
+}
+
+setBlocking :: (s: *Socket, blocking: bool) -> NetError {
+    mode: u32 = ifx blocking then 0 else 1;
+    if ioctlsocket(s.Handle, FIONBIO, *mode) != 0  return lastError();
+    return .None;
+}
+
+localAddress :: (s: *Socket) -> Address {
+    sa: SocketAddress;
+    size: s32 = sa.Bytes.Count;
+    getsockname(s.Handle, *sa, *size);
+    return fromSocketAddress(sa.Bytes.Data);
+}
+
+#scope_file
+
+WS2 :: #system_library "ws2_32";
+
+INVALID_SOCKET : u64 : 0xFFFF_FFFF_FFFF_FFFF;
+SOCK_STREAM :: 1;
+SOCK_DGRAM :: 2;
+IPPROTO_TCP :: 6;
+IPPROTO_UDP :: 17;
+SOL_SOCKET :: 0xFFFF;
+SO_EXCLUSIVEADDRUSE :: -5;  // ~SO_REUSEADDR
+FIONBIO : u32 : 0x8004_667E;
+WSAEMSGSIZE :: 10040;
+
+// ADDRINFOA
+AddrInfo :: struct #c_layout {
+    Flags:         s32;
+    Family:        s32;
+    SocketType:    s32;
+    Protocol:      s32;
+    AddressLength: u64;
+    CanonicalName: *u8;
+    Address:       *u8;
+    Next:          *AddrInfo;
+}
+
+started: bool;
+
+startup :: () -> bool {
+    if started  return true;
+    data: [512] u8;  // WSADATA
+    started = WSAStartup(0x0202, data.Data) == 0;
+    return started;
+}
+
+open :: (a: Address, type: s32, protocol: s32) -> u64, NetError {
+    if !startup()  return INVALID_SOCKET, .Other;
+    h := socket(addressFamily(a), type, protocol);
+    if h == INVALID_SOCKET  return h, lastError();
+    return h, .None;
+}
+
+newSocket :: (h: u64, allocator: Allocator) -> *Socket {
+    s := new(Socket, allocator);
+    s.Handle = h;
+    s.Allocator = allocator;
+    return s;
+}
+
+clampCount :: (count: s64) -> s32 {
+    return cast(s32) (ifx count > 0x7FFF_FFFF then 0x7FFF_FFFF else count);
+}
+
+lastError :: () -> NetError {
+    code := WSAGetLastError();
+    if code == {
+        case 10035; return .WouldBlock;    // WSAEWOULDBLOCK
+        case 10048; return .AddressInUse;  // WSAEADDRINUSE
+        case 10061; return .Refused;       // WSAECONNREFUSED
+        case 10053; return .Closed;        // WSAECONNABORTED
+        case 10054; return .Closed;        // WSAECONNRESET
+        case 11001; return .NotFound;      // WSAHOST_NOT_FOUND
+        case;
+    }
+    return .Other;
+}
+
+WSAStartup :: (version: u16, data: *u8) -> s32 #foreign WS2;
+WSAGetLastError :: () -> s32 #foreign WS2;
+socket :: (family: s32, type: s32, protocol: s32) -> u64 #foreign WS2;
+closesocket :: (s: u64) -> s32 #foreign WS2;
+connect :: (s: u64, address: *SocketAddress, size: s32) -> s32 #foreign WS2;
+bind :: (s: u64, address: *SocketAddress, size: s32) -> s32 #foreign WS2;
+listen :: (s: u64, backlog: s32) -> s32 #foreign WS2;
+accept :: (s: u64, address: *SocketAddress, size: *s32) -> u64 #foreign WS2;
+cSend :: (s: u64, buffer: *u8, count: s32, flags: s32) -> s32 #foreign WS2 "send";
+recv :: (s: u64, buffer: *u8, count: s32, flags: s32) -> s32 #foreign WS2;
+sendto :: (s: u64, buffer: *u8, count: s32, flags: s32, to: *SocketAddress, size: s32) -> s32 #foreign WS2;
+recvfrom :: (s: u64, buffer: *u8, count: s32, flags: s32, from: *SocketAddress, size: *s32) -> s32 #foreign WS2;
+ioctlsocket :: (s: u64, command: u32, argument: *u32) -> s32 #foreign WS2;
+getsockname :: (s: u64, address: *SocketAddress, size: *s32) -> s32 #foreign WS2;
+setsockopt :: (s: u64, level: s32, name: s32, value: *u8, size: s32) -> s32 #foreign WS2;
+getaddrinfo :: (node: *u8, service: *u8, hints: *AddrInfo, result: **AddrInfo) -> s32 #foreign WS2;
+freeaddrinfo :: (info: *AddrInfo) #foreign WS2;
