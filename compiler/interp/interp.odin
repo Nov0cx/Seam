@@ -205,7 +205,7 @@ MACHINE_ALLOCATOR :: max(u64)
 // machine_destroy, so a #run result can point into them. Free does nothing.
 @(private = "file")
 machine_allocator_call :: proc(interp: ^Machine, frame: ^Frame, instr: ^ir.Instr) -> bool {
-    // The values of AllocatorMode in modules/Memory/Memory.sm.
+    // The values of AllocatorMode in modules/Prelude/Memory/Memory.sm.
     ALLOCATE  :: 0
     RESIZE    :: 1
     CAPS      :: 6

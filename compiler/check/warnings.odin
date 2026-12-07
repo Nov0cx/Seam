@@ -662,7 +662,7 @@ check_post_warnings :: proc(c: ^Checker) {
         if info.body_state != .Done {
             continue
         }
-        if info.module != nil && info.module == c.memory_mod {
+        if info.module != nil && info.module.implicit {
             continue
         }
         check_proc_local_warnings(c, info, &used_locs, &warned_locs)
@@ -712,7 +712,7 @@ check_post_warnings :: proc(c: ^Checker) {
         if tr.used || tr.target == nil || used_at[{tr.file, tr.span.lo}] {
             continue
         }
-        if tr.module != nil && tr.module == c.memory_mod {
+        if tr.module != nil && tr.module.implicit {
             continue
         }
         if tr.target.has_add_context {
@@ -726,7 +726,7 @@ check_post_warnings :: proc(c: ^Checker) {
         if e == nil || e.used || e.name == "_" || e.name == "main" {
             continue
         }
-        if e.module != nil && e.module == c.memory_mod {
+        if e.module != nil && e.module.implicit {
             continue
         }
         if e.kind == .Module {

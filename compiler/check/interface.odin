@@ -106,7 +106,7 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
         return nil
     }
 
-    key := instance_key(fmt.tprintf("%s|%s", smi_canon, impl_canon), params[:], values, mods)
+    key := import_key(c, instance_key(fmt.tprintf("%s|%s", smi_canon, impl_canon), params[:], values, mods))
     if cached, exists := cached_import(c, d, key); exists {
         return cached
     }
@@ -115,9 +115,9 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
         return nil
     }
     co   := importer_check_only(c)
-    inst := make_instance(c, schema, impl_schema, mod_name, smi_canon, impl_canon, values, mods, d, c.file, co)
+    inst := make_instance(c, schema, impl_schema, mod_name, smi_canon, impl_canon, values, mods, d, c.file, co, importer_implicit(c))
     cache_import(c, d, key, inst)
-    if co != nil {
+    if co != nil || inst.implicit {
         load_instance(c, inst, values, mods)
         return inst
     }
@@ -133,11 +133,11 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
 // An instance of schema bound to impl_schema, imported by d in file. A check-only instance
 // (checkAllImplementations) has check_only.
 @(private = "file")
-make_instance :: proc(c: ^Checker, schema: ^Interface_Schema, impl_schema: ^Impl_Schema, mod_name, smi_canon, impl_canon: string, values: []Value, mods: []^Module, d: ^ast.Directive, file: ^source.Source_File, check_only: ^Check_Only) -> ^Module {
+make_instance :: proc(c: ^Checker, schema: ^Interface_Schema, impl_schema: ^Impl_Schema, mod_name, smi_canon, impl_canon: string, values: []Value, mods: []^Module, d: ^ast.Directive, file: ^source.Source_File, check_only: ^Check_Only, implicit := false) -> ^Module {
     inst := new_module(c, mod_name, smi_canon, is_root = false)
     inst.iface = schema
     inst.check_only = check_only
-    if schema.first_instance == nil && check_only == nil {
+    if schema.first_instance == nil && check_only == nil && !implicit {
         schema.first_instance = inst
     }
     impl := new_module(c, fmt.tprintf("%s.%s", mod_name, impl_schema.name), impl_canon, is_root = false)
@@ -146,6 +146,8 @@ make_instance :: proc(c: ^Checker, schema: ^Interface_Schema, impl_schema: ^Impl
     impl.import_dir = d
     impl.import_file = file
     impl.check_only = check_only
+    inst.implicit = implicit
+    impl.implicit = inst.implicit
     inst.impl_mod = impl
     return inst
 }

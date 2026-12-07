@@ -3,6 +3,7 @@ package check
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -19,7 +20,7 @@ Module :: struct {
     name:            string, // module name or "" for the root program module
     entry_path:      string, // canonical path of the entry file
     is_root:         bool,
-    implicit:        bool,   // the Memory module, which every program uses without an import
+    implicit:        bool,   // a prelude module, which every program uses without an import, or a module that one imports
     export_scope:    ^Scope, // exported declarations, module parameters and module-level bare imports
     loaded_files:    map[string]bool,
     open_producers:  int, // unresolved top-level #if and bare #import tasks in this module
@@ -172,40 +173,121 @@ default_std_dirs :: proc() -> []string {
 }
 
 MEMORY_MODULE :: "Memory"
+PRELUDE_DIR   :: "Prelude"
 
-// Loads the Memory module, which every program uses without an import. Its names are visible in
-// every file, below the names of the program. An explicit #import "Memory" gives the same module.
+// Loads each module in the Prelude folder of the standard modules directory, Memory first. Every
+// program uses them without an import. Their names are visible in every file, below the names of
+// the program. An explicit #import of a prelude module gives the same module.
 @(private)
-load_memory_module :: proc(c: ^Checker, root_file: ^source.Source_File) {
-    path, is_iface, found := find_module_entry(c, MEMORY_MODULE)
-    if !found && c.opts.std_modules_dir != "" {
-        // A replaced standard modules directory still gets the Memory module of the compiler.
-        saved := c.search_paths
-        c.search_paths = default_std_dirs()
-        path, is_iface, found = find_module_entry(c, MEMORY_MODULE)
-        c.search_paths = saved
+load_prelude_modules :: proc(c: ^Checker, root_file: ^source.Source_File) {
+    dirs := make([dynamic]string, context.temp_allocator)
+    if c.opts.std_modules_dir != "" {
+        append(&dirs, c.opts.std_modules_dir)
     }
-    if !found || is_iface {
-        diag.error(c.out_diags, root_file, {}, "cannot find the module 'Memory' (modules/Memory/Memory.sm), which every program uses")
+    // A replaced standard modules directory without a Prelude folder gets the one of the compiler.
+    append(&dirs, ..default_std_dirs())
+    prelude_dir: string
+    for dir in dirs {
+        cand, err := os.join_path({dir, PRELUDE_DIR}, context.temp_allocator)
+        if err == nil && os.is_directory(cand) {
+            c.prelude_root = strings.clone(dir)
+            prelude_dir = cand
+            break
+        }
+    }
+    if prelude_dir == "" {
+        diag.error(c.out_diags, root_file, {}, "cannot find the folder 'modules/Prelude' with the module 'Memory', which every program uses")
         return
     }
-    if canonical_path(path, context.temp_allocator) == c.root_mod.entry_path {
-        return // the program is the Memory module
+
+    names := make([dynamic]string, context.temp_allocator)
+    if entries, err := os.read_all_directory_by_path(prelude_dir, context.temp_allocator); err == nil {
+        for fi in entries {
+            name := fi.name
+            if fi.type == .Directory {
+                append(&names, name)
+            } else if strings.has_suffix(name, ".sm") {
+                append(&names, name[:len(name) - 3])
+            }
+        }
     }
-    file, canon, err := load_source_cached(c, path)
-    if err != nil {
-        diag.error(c.out_diags, root_file, {}, "cannot read the module 'Memory' at '%s'", path)
+    slice.sort_by(names[:], proc(a, b: string) -> bool {
+        if (a == MEMORY_MODULE) != (b == MEMORY_MODULE) {
+            return a == MEMORY_MODULE
+        }
+        return a < b
+    })
+    if len(names) == 0 || names[0] != MEMORY_MODULE {
+        diag.error(c.out_diags, root_file, {}, "the folder '%s' has no module 'Memory', which every program uses", prelude_dir)
         return
     }
-    root   := parse_file_timed(c, file)
-    schema := extract_module_schema(c, file, root)
-    c.module_schemas[canon] = schema
-    mod := new_module(c, MEMORY_MODULE, canon, is_root = false)
-    mod.implicit = true
-    c.memory_mod = mod
-    c.module_cache[instance_key(canon, schema.params, nil)] = mod
-    load_module(c, mod, file, root, schema, nil)
-    append(&c.universe.imports, mod)
+
+    saved := c.search_paths
+    c.search_paths = {prelude_dir}
+    defer c.search_paths = saved
+    for name in names {
+        path, is_iface, found := find_module_entry(c, name)
+        if !found || is_iface {
+            continue
+        }
+        if canonical_path(path, context.temp_allocator) == c.root_mod.entry_path {
+            continue // the program is the prelude module
+        }
+        file, canon, err := load_source_cached(c, path)
+        if err != nil {
+            diag.error(c.out_diags, root_file, {}, "cannot read the prelude module '%s' at '%s'", name, path)
+            continue
+        }
+        root   := parse_file_timed(c, file)
+        schema := extract_module_schema(c, file, root)
+        c.module_schemas[canon] = schema
+        mod := new_module(c, name, canon, is_root = false)
+        mod.implicit = true
+        if name == MEMORY_MODULE {
+            c.memory_mod = mod
+        }
+        append(&c.prelude_mods, mod)
+        c.module_cache[instance_key(canon, schema.params, nil)] = mod
+        load_module(c, mod, file, root, schema, nil)
+        append(&c.universe.imports, mod)
+    }
+}
+
+// The prelude module with the name, or nil.
+@(private)
+prelude_module :: proc(c: ^Checker, name: string) -> ^Module {
+    for m in c.prelude_mods {
+        if m.name == name {
+            return m
+        }
+    }
+    return nil
+}
+
+// True when the module that imports is a prelude module or a module that one imports. Its imports
+// look only in the standard modules directory, and their modules are implicit too.
+@(private)
+importer_implicit :: proc(c: ^Checker) -> bool {
+    return c.module != nil && c.module.implicit
+}
+
+// Finds the entry of an import: for an implicit importer, only in the standard modules directory.
+@(private)
+find_import_entry :: proc(c: ^Checker, name: string) -> (path: string, is_interface: bool, found: bool) {
+    if !importer_implicit(c) || c.prelude_root == "" {
+        return find_module_entry(c, name)
+    }
+    saved := c.search_paths
+    c.search_paths = {c.prelude_root}
+    defer c.search_paths = saved
+    return find_module_entry(c, name)
+}
+
+// The instance key of an import. An implicit importer gets its own instances, so the instances of
+// the program are the same with or without the prelude.
+@(private)
+import_key :: proc(c: ^Checker, key: string) -> string {
+    return importer_implicit(c) ? fmt.tprintf("prelude|%s", key) : key
 }
 
 @(private)
@@ -719,9 +801,11 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
         return nil
     }
 
-    entry_path, is_iface, found := find_module_entry(c, mod_name)
-    if !found && mod_name == MEMORY_MODULE && c.memory_mod != nil {
-        return c.memory_mod
+    entry_path, is_iface, found := find_import_entry(c, mod_name)
+    if !found {
+        if m := prelude_module(c, mod_name); m != nil {
+            return m
+        }
     }
     if !found {
         error(c, d.span, "cannot find module '%s'", mod_name)
@@ -756,7 +840,7 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     }
 
     // Deduplicate identical module instances unless #distinct is specified.
-    key := instance_key(canon, schema.params, param_values, param_mods)
+    key := import_key(c, instance_key(canon, schema.params, param_values, param_mods))
     if cached, exists := cached_import(c, d, key); exists {
         return cached
     }
@@ -768,6 +852,7 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
 
     mod := new_module(c, mod_name, canon, is_root = false)
     mod.check_only = importer_check_only(c)
+    mod.implicit = importer_implicit(c)
     cache_import(c, d, key, mod)
 
     c.import_depth += 1

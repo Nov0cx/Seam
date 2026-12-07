@@ -27,7 +27,7 @@ Options :: struct {
     module_paths:       []string,      // extra -module-path directories
     library_paths:      []string,      // directories for '#library' after the directory of the declaring file
     std_modules_dir:    string,        // override standard modules directory (empty uses default lookup)
-    no_memory_module:   bool,          // tests: do not load the Memory module
+    no_memory_module:   bool,          // tests: do not load the prelude modules
     no_warnings:        bool,          // suppress all compiler warnings
     warnings_as_errors: bool,          // treat warnings as errors (-Werror)
     source_allocator:   mem.Allocator, // where loaded Source_Files live (defaults to allocator)
@@ -489,7 +489,9 @@ Checker :: struct {
     tracked_imports:     [dynamic]^Tracked_Import,
     import_depth:        int,
     root_mod:            ^Module,
-    memory_mod:          ^Module, // the implicit Memory module
+    memory_mod:          ^Module, // the prelude module Memory
+    prelude_mods:        [dynamic]^Module,
+    prelude_root:        string, // the standard modules directory with the Prelude folder
     root_file_scope:     ^Scope,
     // Out-of-order wait/resume scheduler state.
     tasks:               [dynamic]^Task,
@@ -675,7 +677,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
     c.module_cache[instance_key(root_canon, root_schema.params, root_vals)] = root_mod
 
     if !opts.no_memory_module {
-        load_memory_module(c, file)
+        load_prelude_modules(c, file)
     }
     load_module(c, root_mod, file, root, root_schema, root_vals)
     return c.session

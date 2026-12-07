@@ -569,6 +569,53 @@ module_memory_is_implicit :: proc(t: ^testing.T) {
     expect_project_ok(t, root, "app/hide.sm", opts)
 }
 
+// An import inside a prelude module looks only in the standard modules directory, and its instance
+// is implicit: no .InterfaceInstance event, and a program import of the same arguments is its own.
+@(test)
+prelude_imports :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "prelude", {
+        {"std_mods/Prelude/Memory/Memory.sm", "MEMORY_V :: 1;\n"},
+        {"std_mods/Prelude/Uses/Uses.sm", "#scope_file\nC :: #import \"Choice\"(impl = \"Std\");\n#scope_export\nchosen :: () -> s64 { return C.value(); }\n"},
+        {"std_mods/Choice/Choice.smi", "#interface Choice;\nvalue :: () -> s64;\n"},
+        {"std_mods/Choice/Std.sm", "#implements Choice, \"Std\";\nvalue :: () -> s64 { return 1; }\n"},
+        // The program has its own Choice, which the prelude import does not see.
+        {"app/modules/Choice/Choice.smi", "#interface Choice;\nother :: () -> s64;\n"},
+        {"app/modules/Choice/Std.sm", "#implements Choice, \"Std\";\nother :: () -> s64 { return 2; }\n"},
+        {"app/main.sm", "main :: () { x := chosen() + MEMORY_V; _ = x; }\n"},
+        {"app/both.sm", "C :: #import \"Choice\"(impl = \"Std\");\nmain :: () { x := chosen() + C.other(); _ = x; }\n"},
+        {"app/explicit.sm", "U :: #import \"Uses\";\nmain :: () { x := U.chosen(); _ = x; }\n"},
+    })
+    defer os.remove_all(root)
+
+    std_dir, _ := os.join_path({root, "std_mods"}, context.temp_allocator)
+    opts       := Options{std_modules_dir = std_dir}
+    expect_project_ok(t, root, "app/main.sm", opts)
+    expect_project_ok(t, root, "app/explicit.sm", opts)
+
+    entry_path, _ := os.join_path({root, "app/both.sm"}, context.temp_allocator)
+    file, _       := source.load_file(entry_path, context.temp_allocator)
+    diags: diag.Diagnostics
+    diag.init(&diags, context.temp_allocator)
+    ast_root := parser.parse_file(file, &diags, context.temp_allocator)
+    opts.source_allocator = context.temp_allocator
+    opts.parse_allocator = context.temp_allocator
+    s := begin(file, ast_root, &diags, context.temp_allocator, opts)
+    set_intercept(s, true)
+    instances := 0
+    for ev := step(s); ev != .Done; ev = step(s) {
+        if ev == .Interface_Instance {
+            instances += 1
+        }
+    }
+    finish(s)
+    if diags.error_count > 0 {
+        testing.fail_now(t, diag.to_string(&diags, context.temp_allocator))
+    }
+    testing.expect_value(t, instances, 1)
+}
+
 // A polymorphic procedure instance that only a check-only impl makes is check-only, so it is not
 // lowered; when the program makes the same instance, it is not.
 @(test)
