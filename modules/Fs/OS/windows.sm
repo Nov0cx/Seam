@@ -1,0 +1,201 @@
+// Fs of the OS, Windows: the wide-character file functions of kernel32. Paths are converted from
+// UTF-8 to UTF-16 in temp storage (zlib license, see LICENSE-ZLIB).
+
+File :: struct {
+    Handle:    *void;
+    Append:    bool;
+    Allocator: Allocator;
+}
+
+open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    wide := toWide(path);
+    attributes := GetFileAttributesW(wide);
+    if attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY != 0  return null, .IsDirectory;
+
+    access: u32;
+    if mode & .Read != 0                     access |= GENERIC_READ;
+    if mode & (.Write | .Append) != 0        access |= GENERIC_WRITE;
+    disposition: u32 = OPEN_EXISTING;
+    if mode & .Create != 0 && mode & .Truncate != 0  disposition = CREATE_ALWAYS;
+    else if mode & .Create != 0                      disposition = OPEN_ALWAYS;
+    else if mode & .Truncate != 0                    disposition = TRUNCATE_EXISTING;
+    handle := CreateFileW(wide, access, FILE_SHARE_ALL, null, disposition, FILE_ATTRIBUTE_NORMAL, null);
+    if cast(s64) cast(u64) handle == -1  return null, lastError();
+
+    f := new(File, allocator);
+    f.Handle = handle;
+    f.Append = mode & .Append != 0;
+    f.Allocator = allocator;
+    return f, .None;
+}
+
+close :: (f: *File) {
+    CloseHandle(f.Handle);
+    free(f, sizeOf(File), f.Allocator);
+}
+
+read :: (f: *File, buffer: [] u8) -> s64, FsError {
+    count := ifx buffer.Count > MAX_IO then MAX_IO else buffer.Count;
+    done: u32;
+    if ReadFile(f.Handle, buffer.Data, cast(u32) count, *done, null) == 0  return 0, lastError();
+    return cast(s64) done, .None;
+}
+
+write :: (f: *File, data: [] u8) -> s64, FsError {
+    if f.Append  SetFilePointerEx(f.Handle, 0, null, FILE_END);
+    count := ifx data.Count > MAX_IO then MAX_IO else data.Count;
+    done: u32;
+    if WriteFile(f.Handle, data.Data, cast(u32) count, *done, null) == 0  return 0, lastError();
+    return cast(s64) done, .None;
+}
+
+seek :: (f: *File, offset: s64) -> FsError {
+    if SetFilePointerEx(f.Handle, offset, null, FILE_BEGIN) == 0  return lastError();
+    return .None;
+}
+
+size :: (f: *File) -> s64 {
+    result: s64;
+    GetFileSizeEx(f.Handle, *result);
+    return result;
+}
+
+exists :: (path: string) -> bool, isDirectory: bool {
+    mark := tempMark();
+    defer tempRewind(mark);
+    attributes := GetFileAttributesW(toWide(path));
+    if attributes == INVALID_FILE_ATTRIBUTES  return false, false;
+    return true, attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+}
+
+remove :: (path: string) -> FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    wide := toWide(path);
+    attributes := GetFileAttributesW(wide);
+    if attributes == INVALID_FILE_ATTRIBUTES  return lastError();
+    ok := ifx attributes & FILE_ATTRIBUTE_DIRECTORY != 0 then RemoveDirectoryW(wide) else DeleteFileW(wide);
+    if ok == 0  return lastError();
+    return .None;
+}
+
+makeDirectory :: (path: string) -> FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    if CreateDirectoryW(toWide(path), null) == 0  return lastError();
+    return .None;
+}
+
+listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError {
+    entries: [..] DirEntry;
+    entries.Allocator = allocator;
+    mark := tempMark();
+    defer tempRewind(mark);
+    pattern := newArray(path.Count + 2, u8, TEMP);
+    for i: 0..<path.Count  pattern[i] = path[i];
+    pattern[path.Count] = 47;  // '/'
+    pattern[path.Count + 1] = 42;  // '*'
+    data: Win32FindData;
+    handle := FindFirstFileW(toWide(cast(string) pattern), *data);
+    if cast(s64) cast(u64) handle == -1 {
+        e := lastError();
+        if e == .Other  e = .NotDirectory;
+        return entries, e;
+    }
+    for true {
+        nameCount := 0;
+        for data.FileName[nameCount] != 0  nameCount += 1;
+        dot := data.FileName[0] == 46;
+        if !(dot && (nameCount == 1 || nameCount == 2 && data.FileName[1] == 46)) {
+            e: DirEntry;
+            e.Name = fromWide(data.FileName.Data, nameCount, allocator);
+            e.IsDirectory = data.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            if !e.IsDirectory  e.Size = cast(s64) ((cast(u64) data.FileSizeHigh << 32) | cast(u64) data.FileSizeLow);
+            arrayAdd(*entries, e);
+        }
+        if FindNextFileW(handle, *data) == 0  break;
+    }
+    FindClose(handle);
+    return entries, .None;
+}
+
+#scope_file
+
+KERNEL32 :: #system_library "kernel32";
+
+MAX_IO :: 0x4000_0000;
+INVALID_FILE_ATTRIBUTES : u32 : 0xFFFF_FFFF;
+FILE_ATTRIBUTE_DIRECTORY : u32 : 0x10;
+FILE_ATTRIBUTE_NORMAL : u32 : 0x80;
+GENERIC_READ : u32 : 0x8000_0000;
+GENERIC_WRITE : u32 : 0x4000_0000;
+FILE_SHARE_ALL : u32 : 7;
+CREATE_ALWAYS : u32 : 2;
+OPEN_EXISTING : u32 : 3;
+OPEN_ALWAYS : u32 : 4;
+TRUNCATE_EXISTING : u32 : 5;
+FILE_BEGIN : u32 : 0;
+FILE_END : u32 : 2;
+CP_UTF8 : u32 : 65001;
+
+Win32FindData :: struct #c_layout {
+    FileAttributes:    u32;
+    CreationTime:      [2] u32;
+    LastAccessTime:    [2] u32;
+    LastWriteTime:     [2] u32;
+    FileSizeHigh:      u32;
+    FileSizeLow:       u32;
+    Reserved0:         u32;
+    Reserved1:         u32;
+    FileName:          [260] u16;
+    AlternateFileName: [14] u16;
+}
+
+// path as a UTF-16 string with a zero at the end, in temp storage.
+toWide :: (path: string) -> *u16 {
+    count := MultiByteToWideChar(CP_UTF8, 0, path.Data, cast(s32) path.Count, null, 0);
+    wide := cast(*u16) alloc((cast(s64) count + 1) * 2, 2, TEMP);
+    MultiByteToWideChar(CP_UTF8, 0, path.Data, cast(s32) path.Count, wide, count);
+    return wide;
+}
+
+fromWide :: (wide: *u16, count: s64, allocator: Allocator) -> string {
+    size := WideCharToMultiByte(CP_UTF8, 0, wide, cast(s32) count, null, 0, null, null);
+    bytes := newArray(cast(s64) size, u8, allocator);
+    WideCharToMultiByte(CP_UTF8, 0, wide, cast(s32) count, bytes.Data, size, null, null);
+    return cast(string) bytes;
+}
+
+lastError :: () -> FsError {
+    code := GetLastError();
+    if code == {
+        case 2; return .NotFound;      // ERROR_FILE_NOT_FOUND
+        case 3; return .NotFound;      // ERROR_PATH_NOT_FOUND
+        case 5; return .AccessDenied;  // ERROR_ACCESS_DENIED
+        case 80; return .Exists;       // ERROR_FILE_EXISTS
+        case 183; return .Exists;      // ERROR_ALREADY_EXISTS
+        case 145; return .NotEmpty;    // ERROR_DIR_NOT_EMPTY
+        case 267; return .NotDirectory; // ERROR_DIRECTORY
+        case;
+    }
+    return .Other;
+}
+
+GetLastError :: () -> u32 #foreign KERNEL32;
+GetFileAttributesW :: (path: *u16) -> u32 #foreign KERNEL32;
+CreateFileW :: (path: *u16, access: u32, share: u32, security: *void, disposition: u32, flags: u32, template: *void) -> *void #foreign KERNEL32;
+CloseHandle :: (handle: *void) -> s32 #foreign KERNEL32;
+ReadFile :: (handle: *void, buffer: *u8, count: u32, done: *u32, overlapped: *void) -> s32 #foreign KERNEL32;
+WriteFile :: (handle: *void, buffer: *u8, count: u32, done: *u32, overlapped: *void) -> s32 #foreign KERNEL32;
+SetFilePointerEx :: (handle: *void, distance: s64, newPosition: *s64, method: u32) -> s32 #foreign KERNEL32;
+GetFileSizeEx :: (handle: *void, size: *s64) -> s32 #foreign KERNEL32;
+DeleteFileW :: (path: *u16) -> s32 #foreign KERNEL32;
+RemoveDirectoryW :: (path: *u16) -> s32 #foreign KERNEL32;
+CreateDirectoryW :: (path: *u16, security: *void) -> s32 #foreign KERNEL32;
+FindFirstFileW :: (pattern: *u16, data: *Win32FindData) -> *void #foreign KERNEL32;
+FindNextFileW :: (handle: *void, data: *Win32FindData) -> s32 #foreign KERNEL32;
+FindClose :: (handle: *void) -> s32 #foreign KERNEL32;
+MultiByteToWideChar :: (codePage: u32, flags: u32, text: *u8, count: s32, wide: *u16, wideCount: s32) -> s32 #foreign KERNEL32;
+WideCharToMultiByte :: (codePage: u32, flags: u32, wide: *u16, count: s32, text: *u8, size: s32, defaultChar: *u8, usedDefault: *s32) -> s32 #foreign KERNEL32;

@@ -1,0 +1,185 @@
+// Fs in memory: files and directories in the process, empty at the start. Each instance has its own
+// files (zlib license, see LICENSE-ZLIB).
+//
+// The nodes and their contents are in HEAP and live until the program ends or remove frees them.
+
+#implements Fs, "Memory";
+
+File :: struct {
+    Node:      *Node;
+    Position:  s64;
+    Mode:      OpenMode;
+    Allocator: Allocator;
+}
+
+open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError {
+    p := normalize(path);
+    node := find(p);
+    if node == null {
+        if mode & .Create == 0  return null, .NotFound;
+        parentErr := checkParent(p);
+        if parentErr != .None  return null, parentErr;
+        node = addNode(p, false);
+    } else if node.IsDirectory {
+        return null, .IsDirectory;
+    }
+    if mode & .Truncate != 0  node.Data.Count = 0;
+    f := new(File, allocator);
+    f.Node = node;
+    f.Mode = mode;
+    f.Allocator = allocator;
+    return f, .None;
+}
+
+close :: (f: *File) {
+    free(f, sizeOf(File), f.Allocator);
+}
+
+read :: (f: *File, buffer: [] u8) -> s64, FsError {
+    if f.Mode & .Read == 0  return 0, .AccessDenied;
+    node := f.Node;
+    n := node.Data.Count - f.Position;
+    if n > buffer.Count  n = buffer.Count;
+    if n <= 0  return 0, .None;
+    for i: 0..<n  buffer[i] = node.Data[f.Position + i];
+    f.Position += n;
+    return n, .None;
+}
+
+write :: (f: *File, data: [] u8) -> s64, FsError {
+    if f.Mode & (.Write | .Append) == 0  return 0, .AccessDenied;
+    node := f.Node;
+    if f.Mode & .Append != 0  f.Position = node.Data.Count;
+    end := f.Position + data.Count;
+    arrayReserve(*node.Data, end);
+    for node.Data.Count < end  arrayAdd(*node.Data, 0);
+    for i: 0..<data.Count  node.Data[f.Position + i] = data[i];
+    f.Position = end;
+    return data.Count, .None;
+}
+
+seek :: (f: *File, offset: s64) -> FsError {
+    if offset < 0  return .Other;
+    f.Position = offset;
+    return .None;
+}
+
+size :: (f: *File) -> s64 {
+    return f.Node.Data.Count;
+}
+
+exists :: (path: string) -> bool, isDirectory: bool {
+    p := normalize(path);
+    if p.Count == 0  return true, true;
+    node := find(p);
+    if node == null  return false, false;
+    return true, node.IsDirectory;
+}
+
+remove :: (path: string) -> FsError {
+    p := normalize(path);
+    for i: 0..<nodes.Count {
+        node := nodes[i];
+        if node.Path != p  continue;
+        if node.IsDirectory && hasChildren(p)  return .NotEmpty;
+        nodes[i] = nodes[nodes.Count - 1];
+        nodes.Count -= 1;
+        arrayFree(*node.Data);
+        free(cast(*void) node.Path.Data, node.Path.Count, HEAP);
+        free(node, sizeOf(Node), HEAP);
+        return .None;
+    }
+    return .NotFound;
+}
+
+makeDirectory :: (path: string) -> FsError {
+    p := normalize(path);
+    if p.Count == 0 || find(p) != null  return .Exists;
+    parentErr := checkParent(p);
+    if parentErr != .None  return parentErr;
+    addNode(p, true);
+    return .None;
+}
+
+listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError {
+    p := normalize(path);
+    entries: [..] DirEntry;
+    entries.Allocator = allocator;
+    if p.Count != 0 {
+        dir := find(p);
+        if dir == null          return entries, .NotFound;
+        if !dir.IsDirectory     return entries, .NotDirectory;
+    }
+    for nodes {
+        if parentOf(it.Path) != p  continue;
+        name := it.Path[(ifx p.Count == 0 then 0 else p.Count + 1)..<it.Path.Count];
+        copy := newArray(name.Count, u8, allocator);
+        for i: 0..<name.Count  copy[i] = name[i];
+        arrayAdd(*entries, DirEntry.{ cast(string) copy, it.IsDirectory, it.Data.Count });
+    }
+    return entries, .None;
+}
+
+#scope_file
+
+Node :: struct {
+    Path:        string;  // normalized, in HEAP
+    IsDirectory: bool;
+    Data:        [..] u8;
+}
+
+nodes: [..] *Node;
+
+DOT :: 46;
+SLASH :: 47;
+
+// Without "./" at the start and '/' at the end.
+normalize :: (path: string) -> string {
+    p := path;
+    for p.Count >= 2 && p[0] == DOT && p[1] == SLASH  p = p[2..<p.Count];
+    for p.Count > 0 && p[p.Count - 1] == SLASH  p = p[0..<p.Count - 1];
+    if p.Count == 1 && p[0] == DOT  p = p[0..<0];
+    return p;
+}
+
+parentOf :: (p: string) -> string {
+    for < i: 0..<p.Count {
+        if p[i] == SLASH  return p[0..<i];
+    }
+    return p[0..<0];
+}
+
+find :: (p: string) -> *Node {
+    for nodes {
+        if it.Path == p  return it;
+    }
+    return null;
+}
+
+checkParent :: (p: string) -> FsError {
+    parent := parentOf(p);
+    if parent.Count == 0  return .None;
+    node := find(parent);
+    if node == null          return .NotFound;
+    if !node.IsDirectory     return .NotDirectory;
+    return .None;
+}
+
+hasChildren :: (p: string) -> bool {
+    for nodes {
+        if parentOf(it.Path) == p  return true;
+    }
+    return false;
+}
+
+addNode :: (p: string, isDirectory: bool) -> *Node {
+    if nodes.Allocator.Proc == null  nodes.Allocator = HEAP;
+    node := new(Node, HEAP);
+    path := newArray(p.Count, u8, HEAP);
+    for i: 0..<p.Count  path[i] = p[i];
+    node.Path = cast(string) path;
+    node.IsDirectory = isDirectory;
+    node.Data.Allocator = HEAP;
+    arrayAdd(*nodes, node);
+    return node;
+}

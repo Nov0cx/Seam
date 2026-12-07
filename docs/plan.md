@@ -415,7 +415,7 @@ Release packages
 - [ ] Capability interfaces in standard modules (design document, "Capability interfaces")
   - [x] `Random` (`OS`, `Fixed`) and the prelude module `Rand` with `context.RandomState`; `threadStart` gives a deterministic child a jump of the parent's state
   - [x] `Clock` (`OS`, `Fixed`)
-  - [ ] `Fs` (`OS`, `Memory`)
+  - [x] `Fs` (`OS`, `Memory`)
   - [ ] `Net` (`OS`, `Memory`)
   - [ ] Conformance tests with `Testing` over the impls of each interface (`tests/build`)
   - [ ] Sketch: `modules/Prelude/Memory`; `Platform.smi` without `readEntireFile` and `nowSeconds`; `GameAPI` uses the `Net` procedures

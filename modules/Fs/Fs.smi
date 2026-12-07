@@ -1,0 +1,84 @@
+// Fs: the file system as a capability (zlib license, see LICENSE-ZLIB).
+// Impls: OS (the file system of the OS) and Memory (files in memory, empty at the start).
+//
+// Paths are UTF-8 with '/' separators.
+
+#interface Fs;
+
+File :: struct #opaque;
+
+FsError :: enum u8 {
+    None;
+    NotFound;
+    Exists;
+    AccessDenied;
+    IsDirectory;
+    NotDirectory;
+    NotEmpty;
+    Other;
+}
+
+OpenMode :: enum_flags u8 {
+    Read;
+    Write;
+    Create;    // make the file when it does not exist
+    Truncate;  // make the file empty
+    Append;    // each write goes to the end
+}
+
+DirEntry :: struct {
+    Name:        string;
+    IsDirectory: bool;
+    Size:        s64;
+}
+
+open  :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError #creates;
+close :: (f: *File) #destroys(f);
+
+// Reads at most buffer.Count bytes at the position. 0 at the end of the file.
+read  :: (f: *File, buffer: [] u8) -> s64, FsError;
+write :: (f: *File, data: [] u8) -> s64, FsError;
+
+// Sets the position to offset bytes from the start.
+seek  :: (f: *File, offset: s64) -> FsError;
+size  :: (f: *File) -> s64;
+
+exists        :: (path: string) -> bool, isDirectory: bool;
+remove        :: (path: string) -> FsError;  // a file or an empty directory
+makeDirectory :: (path: string) -> FsError;
+
+// The entries of the directory, without "." and "..", in no fixed order. The names and the array are
+// allocated with allocator.
+listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError;
+
+readEntireFile :: (path: string, allocator := context.Allocator) -> [] u8, FsError #default {
+    empty: [] u8;
+    f, err := open(path, .Read);
+    if err != .None  return empty, err;
+    defer close(f);
+    data := newArray(size(f), u8, allocator);
+    done := 0;
+    for done < data.Count {
+        n, readErr := read(f, data[done..<data.Count]);
+        if readErr != .None {
+            free(data.Data, data.Count, allocator);
+            return empty, readErr;
+        }
+        if n == 0  break;
+        done += n;
+    }
+    return data[0..<done], .None;
+}
+
+writeEntireFile :: (path: string, data: [] u8) -> FsError #default {
+    f, err := open(path, .Write | .Create | .Truncate);
+    if err != .None  return err;
+    defer close(f);
+    done := 0;
+    for done < data.Count {
+        n, writeErr := write(f, data[done..<data.Count]);
+        if writeErr != .None  return writeErr;
+        done += n;
+    }
+    return .None;
+}

@@ -1,0 +1,181 @@
+// Fs of the OS, Linux and macOS: the POSIX file functions of libc. Paths are copied to C strings in
+// temp storage (zlib license, see LICENSE-ZLIB).
+
+File :: struct {
+    Descriptor: s32;
+    Allocator:  Allocator;
+}
+
+open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    cPath := tempCString(path);
+    if isDirectory(cPath)  return null, .IsDirectory;
+
+    flags: s32 = O_RDONLY;
+    writes := mode & (.Write | .Append) != 0;
+    if writes && mode & .Read != 0  flags = O_RDWR;
+    else if writes                 flags = O_WRONLY;
+    if mode & .Create != 0    flags |= O_CREAT;
+    if mode & .Truncate != 0  flags |= O_TRUNC;
+    if mode & .Append != 0    flags |= O_APPEND;
+    fd := cOpen(cPath, flags, cast(s32) 420);  // 0644
+    if fd < 0  return null, lastError();
+
+    f := new(File, allocator);
+    f.Descriptor = fd;
+    f.Allocator = allocator;
+    return f, .None;
+}
+
+close :: (f: *File) {
+    cClose(f.Descriptor);
+    free(f, sizeOf(File), f.Allocator);
+}
+
+read :: (f: *File, buffer: [] u8) -> s64, FsError {
+    n := cRead(f.Descriptor, buffer.Data, cast(u64) buffer.Count);
+    if n < 0  return 0, lastError();
+    return n, .None;
+}
+
+write :: (f: *File, data: [] u8) -> s64, FsError {
+    n := cWrite(f.Descriptor, data.Data, cast(u64) data.Count);
+    if n < 0  return 0, lastError();
+    return n, .None;
+}
+
+seek :: (f: *File, offset: s64) -> FsError {
+    if lseek(f.Descriptor, offset, SEEK_SET) < 0  return lastError();
+    return .None;
+}
+
+size :: (f: *File) -> s64 {
+    return descriptorSize(f.Descriptor);
+}
+
+exists :: (path: string) -> bool, isDirectory: bool {
+    mark := tempMark();
+    defer tempRewind(mark);
+    cPath := tempCString(path);
+    if access(cPath, F_OK) != 0  return false, false;
+    return true, isDirectory(cPath);
+}
+
+remove :: (path: string) -> FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    if cRemove(tempCString(path)) != 0  return lastError();
+    return .None;
+}
+
+makeDirectory :: (path: string) -> FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    if mkdir(tempCString(path), 493) != 0  return lastError();  // 0755
+    return .None;
+}
+
+listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError {
+    entries: [..] DirEntry;
+    entries.Allocator = allocator;
+    mark := tempMark();
+    defer tempRewind(mark);
+    dir := opendir(tempCString(path));
+    if dir == null  return entries, lastError();
+    for true {
+        entry := readdir(dir);
+        if entry == null  break;
+        name := cast(*u8) entry + DIRENT_NAME;
+        count := 0;
+        for name[count] != 0  count += 1;
+        if name[0] == 46 && (count == 1 || count == 2 && name[1] == 46)  continue;
+        e: DirEntry;
+        bytes := newArray(count, u8, allocator);
+        for i: 0..<count  bytes[i] = name[i];
+        e.Name = cast(string) bytes;
+        e.IsDirectory = (cast(*u8) entry + DIRENT_TYPE).* == DT_DIR;
+        if !e.IsDirectory {
+            full := newArray(path.Count + count + 2, u8, TEMP);
+            for i: 0..<path.Count  full[i] = path[i];
+            full[path.Count] = 47;  // '/'
+            for i: 0..<count  full[path.Count + 1 + i] = name[i];
+            fd := cOpen(full.Data, O_RDONLY, cast(s32) 0);
+            if fd >= 0 {
+                e.Size = descriptorSize(fd);
+                cClose(fd);
+            }
+        }
+        arrayAdd(*entries, e);
+    }
+    closedir(dir);
+    return entries, .None;
+}
+
+#scope_file
+
+LIBC :: #system_library "libc";
+
+O_RDONLY :: 0;
+O_WRONLY :: 1;
+O_RDWR :: 2;
+O_CREAT :: #if OS == .MacOS then 0x200 else 0x40;
+O_TRUNC :: #if OS == .MacOS then 0x400 else 0x200;
+O_APPEND :: #if OS == .MacOS then 0x8 else 0x400;
+SEEK_SET :: 0;
+SEEK_CUR :: 1;
+SEEK_END :: 2;
+F_OK :: 0;
+DT_DIR :: 4;
+
+// The offsets of d_type and d_name in struct dirent.
+DIRENT_TYPE :: #if OS == .MacOS then 20 else 18;
+DIRENT_NAME :: #if OS == .MacOS then 21 else 19;
+
+isDirectory :: (cPath: *u8) -> bool {
+    dir := opendir(cPath);
+    if dir == null  return false;
+    closedir(dir);
+    return true;
+}
+
+descriptorSize :: (fd: s32) -> s64 {
+    position := lseek(fd, 0, SEEK_CUR);
+    end := lseek(fd, 0, SEEK_END);
+    lseek(fd, position, SEEK_SET);
+    return end;
+}
+
+lastError :: () -> FsError {
+    code := errnoLocation().*;
+    if code == {
+        case 1; return .AccessDenied;   // EPERM
+        case 2; return .NotFound;       // ENOENT
+        case 13; return .AccessDenied;  // EACCES
+        case 17; return .Exists;        // EEXIST
+        case 20; return .NotDirectory;  // ENOTDIR
+        case 21; return .IsDirectory;   // EISDIR
+        case 39; return .NotEmpty;      // ENOTEMPTY on Linux
+        case 66; return .NotEmpty;      // ENOTEMPTY on macOS
+        case;
+    }
+    return .Other;
+}
+
+#if OS == .MacOS {
+    errnoLocation :: () -> *s32 #foreign LIBC "__error";
+} else {
+    errnoLocation :: () -> *s32 #foreign LIBC "__errno_location";
+}
+
+cOpen :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
+cClose :: (fd: s32) -> s32 #foreign LIBC "close";
+cRead :: (fd: s32, buffer: *u8, count: u64) -> s64 #foreign LIBC "read";
+cWrite :: (fd: s32, buffer: *u8, count: u64) -> s64 #foreign LIBC "write";
+cRemove :: (path: *u8) -> s32 #foreign LIBC "remove";
+lseek :: (fd: s32, offset: s64, whence: s32) -> s64 #foreign LIBC;
+access :: (path: *u8, mode: s32) -> s32 #foreign LIBC;
+mkdir :: (path: *u8, mode: u32) -> s32 #foreign LIBC;
+opendir :: (path: *u8) -> *void #foreign LIBC;
+readdir :: (dir: *void) -> *void #foreign LIBC;
+closedir :: (dir: *void) -> s32 #foreign LIBC;
