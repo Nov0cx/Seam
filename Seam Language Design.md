@@ -542,6 +542,76 @@ Gfx  :: #import "Gfx"(impl = "Vulkan", P = Plat);
 
 **Interfaces as capabilities.** Standard library modules expose OS services (`Fs`, `Clock`, `Random`, `Net`) as interfaces passed as interface parameters instead of calling the OS directly. Tests can bind a memory file system and a fixed clock, replays and lockstep netcode stay deterministic, and modules without `Net` cannot reach the network. This is a standard library convention and needs no new syntax.
 
+### Capability interfaces
+
+The standard modules `Random`, `Clock`, `Fs` and `Net` are interfaces. A program loads one only with an `#import` and binds an impl there. A module that needs one takes it as an interface parameter. Every impl name is the same on each OS: `OS` is a folder impl (`Fs/OS/OS.sm`) that loads `windows.sm` or `posix.sm`, so user code does not select by OS. The test impls (`Fixed`, `Memory`) do not call the OS and give the same results on each run.
+
+| Interface | Impls | Test impl behavior |
+| --- | --- | --- |
+| `Random` | `OS` (`BCryptGenRandom`, `getrandom`), `Fixed(SEED: u64 = 0)` | A SplitMix64 stream from `SEED` |
+| `Clock` | `OS` (`QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`, `Sleep`; `clock_gettime`, `nanosleep`), `Fixed(START: s64 = 0)` | `now()` is `START` plus the sum of all `sleep` calls; `sleep` returns at once |
+| `Fs` | `OS`, `Memory` | Files and directories in memory, empty at the start |
+| `Net` | `OS` (Winsock2, BSD sockets), `Memory` | Sockets in the process; a connect needs a listener at the address; no OS calls |
+
+```
+// modules/Random/Random.smi: entropy
+#interface Random;
+fill    :: (bytes: [] u8) -> bool;
+nextU64 :: () -> u64 #default;            // from fill
+
+// modules/Clock/Clock.smi
+#interface Clock;
+now       :: () -> s64;                   // monotonic, nanoseconds
+wallClock :: () -> s64;                   // nanoseconds since 1970-01-01 UTC
+sleep     :: (nanoseconds: s64);
+
+// modules/Fs/Fs.smi: paths are UTF-8 with '/' separators
+#interface Fs;
+File     :: struct #opaque;
+FsError  :: enum u8 { None; NotFound; Exists; AccessDenied; IsDirectory; NotDirectory; NotEmpty; Other; }
+OpenMode :: enum_flags u8 { Read; Write; Create; Truncate; Append; }
+DirEntry :: struct { Name: string; IsDirectory: bool; Size: s64; }
+
+open            :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError #creates;
+close           :: (f: *File) #destroys(f);
+read            :: (f: *File, buffer: [] u8) -> s64, FsError;
+write           :: (f: *File, data: [] u8) -> s64, FsError;
+seek            :: (f: *File, offset: s64) -> FsError;
+size            :: (f: *File) -> s64;
+exists          :: (path: string) -> bool, isDirectory: bool;
+remove          :: (path: string) -> FsError;   // a file or an empty directory
+makeDirectory   :: (path: string) -> FsError;
+listDirectory   :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError;
+readEntireFile  :: (path: string, allocator := context.Allocator) -> [] u8, FsError #default;
+writeEntireFile :: (path: string, data: [] u8) -> FsError #default;
+
+// modules/Net/Net.smi
+#interface Net;
+Socket   :: struct #opaque;
+NetError :: enum u8 { None; WouldBlock; Refused; Closed; AddressInUse; NotFound; Other; }
+Address  :: struct { Ip: [16] u8; IsIPv6: bool; Port: u16; }   // IPv4 in the first 4 bytes
+
+resolve      :: (host: string, port: u16) -> Address, NetError;
+tcpConnect   :: (to: Address, allocator := context.Allocator) -> *Socket, NetError #creates;
+tcpListen    :: (at: Address, backlog: s32 = 16, allocator := context.Allocator) -> *Socket, NetError #creates;
+tcpAccept    :: (listener: *Socket, allocator := context.Allocator) -> *Socket, NetError #creates;
+udpOpen      :: (at: Address, allocator := context.Allocator) -> *Socket, NetError #creates;
+close        :: (s: *Socket) #destroys(s);
+send         :: (s: *Socket, data: [] u8) -> s64, NetError;
+receive      :: (s: *Socket, buffer: [] u8) -> s64, NetError;   // 0 and .Closed at the end of a stream
+sendTo       :: (s: *Socket, to: Address, data: [] u8) -> s64, NetError;
+receiveFrom  :: (s: *Socket, buffer: [] u8) -> s64, Address, NetError;
+setBlocking  :: (s: *Socket, blocking: bool) -> NetError;      // sockets block at the start
+localAddress :: (s: *Socket) -> Address;
+```
+
+```
+Files  :: #import "Fs"(impl = "OS");             // the program binds the OS
+Loader :: #import "Loader"(impl = "Text", F = Files);   // Loader.smi: #interface Loader(F: Fs);
+```
+
+A test binds `Fs(impl = "Memory")` and `Clock(impl = "Fixed")` and runs the same module code. A `Memory` file system that returns an allocated `File` keeps the allocator in it, as for every resource.
+
 ## Implementations
 
 An implementation file starts with `#implements Interface, "name";`, where the name must match its file or folder name. It defines every required member with exactly the interface's signatures. Anything else in the file is private: users cannot reach impl fields or helper procs, and there is no escape hatch.
@@ -746,6 +816,7 @@ Every Seam procedure receives an implicit `context`, as in Jai and Odin. It carr
 Context :: struct {
     Allocator:          Allocator;            // default for new, newArray, arrayAdd, ...
     TemporaryStorage:   *TemporaryStorage;    // per-thread temp arena
+    RandomState:        *RandomState;         // per-thread random numbers
     Logger:             Logger;
     AssertionFailed:    AssertionProc;
     ThreadIndex:        u32;
@@ -753,14 +824,14 @@ Context :: struct {
 }
 ```
 
-The compiler declares only `ThreadIndex`. The other fields come from `#add_context` in modules: `Allocator` and `TemporaryStorage` from the `Memory` module (see "The allocator protocol"), `Logger` and `AssertionFailed` from the `Core` module.
+The compiler declares only `ThreadIndex`. The other fields come from `#add_context` in modules: `Allocator` and `TemporaryStorage` from the `Memory` module (see "The allocator protocol"), `RandomState` from the `Rand` module (see "Prelude modules"), `Logger` and `AssertionFailed` from the `Core` module.
 
 | Rule | Detail |
 | --- | --- |
 | Passing | A hidden pointer parameter on every Seam procedure in a dedicated callee-saved register (`r13` on x86-64, via LLVM `swiftself`), so it does not use an argument register and is not copied |
 | Scope | `push_context c { ... }` swaps the whole context for a block; `pushAllocator(a)` swaps just the allocator |
 | Extension | `#add_context Name: T = default;` in any module adds a field, as in Jai |
-| Threads | A new thread starts from a copy of the parent's context with its own temp storage |
+| Threads | A new thread starts from a copy of the parent's context with its own temp storage and random state |
 | C | `#c_call` procs have no context; callbacks from C restore one with `push_context` |
 | Exported instances | Entry points made by `#export_instance` create a default context on entry, so C callers need nothing extra |
 | Compile time | `#run` code gets a compile-time context: a copy of the default context, whose allocators belong to the interpreter |
@@ -856,13 +927,16 @@ The page operations come from an interface, so the virtual arena is itself an ex
 ```
 // modules/OSMemory/OSMemory.smi
 #interface OSMemory;
-PAGE_SIZE :: u64;
+PAGE_SIZE       :: u64;   // commit granularity
+RESERVE_GRANULE :: u64;   // reserve granularity: 64 KiB on Windows, PAGE_SIZE on POSIX
 reserve  :: (size: u64) -> *void;
 commit   :: (base: *void, size: u64) -> bool;
 decommit :: (base: *void, size: u64);
 release  :: (base: *void, size: u64);
 // impls: win32.sm (VirtualAlloc / VirtualFree), posix.sm (mmap / mprotect / munmap)
 ```
+
+The `Memory` module binds it with `#import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix")` in its own file scope.
 
 **Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `TEMP` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame. The storage of a thread is a `#thread_local` variable of the `Memory` module: the first temp allocation of the thread reserves its address range and sets `context.TemporaryStorage`. A thread that the `Thread` module started releases it when its procedure returns. `tempMark()` and `tempRewind(mark)` are the procedures under `withTempMark`.
 
@@ -882,6 +956,27 @@ withTempMark {
 ```
 
 **Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`: `alloc`, `resize`, `free`, `new` and `newArray` write their location into `context.AllocLocation`, a field that the `Memory` module adds. Debug builds can install it as the default for the whole program, the same way the `#creates` directives track interface objects.
+
+### Prelude modules
+
+The compiler loads each module in `modules/Prelude/` into every program, without an import: `Memory` first, then the others by name. Program declarations hide their names. Only the procedures that the program uses are compiled, and their declarations give no `.Typechecked` messages. An import inside a prelude module looks only in the standard modules directory, so a module of the program with the same name does not replace it. The interface instances that a prelude module binds give no `.InterfaceInstance` messages.
+
+| Module | Contents |
+| --- | --- |
+| `Memory` | Allocator protocol and allocators (see "The allocator protocol") |
+| `Rand` | Per-thread random numbers in the context |
+
+**Rand.** `context.RandomState` points at a `#thread_local` xoshiro256** state of the thread. It is null until the first use. Without `randomSeed`, the first use seeds the state from OS entropy: `Rand` binds `Random(impl = "OS")` in its own file scope. `randomSeed(seed)` sets the state of the thread from `seed` and makes it deterministic. A thread that the `Thread` module starts from a deterministic parent gets a jump of the parent's state (the parent continues after the jump), so the program gives the same numbers on each run. Else the new thread seeds from OS entropy at its first use.
+
+```
+RandomState :: struct { S: [4] u64; Seeded: bool; Deterministic: bool; }
+#add_context RandomState: *RandomState;
+
+randomSeed  :: (seed: u64);
+randomU64   :: () -> u64;
+randomRange :: (lo: s64, hi: s64) -> s64;    // lo ..< hi
+randomF64   :: () -> f64;                    // [0, 1)
+```
 
 ## Threads and atomics
 
@@ -1506,6 +1601,10 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Binding modes | Static and `#dynamic`, same user code |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
 | Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
+| Capability interface APIs | `Random`, `Clock`, `Fs`, `Net` as in "Capability interfaces"; impls `OS` (one folder impl for every OS) and the test impls `Fixed` (`Random`, `Clock`) and `Memory` (`Fs`, `Net`); loaded only by an explicit `#import` (decided 2026-12-07) |
+| Prelude modules | Every module in `modules/Prelude/` is loaded into every program, `Memory` first; imports inside a prelude module look only in the standard modules directory; their instances give no `.InterfaceInstance` messages (decided 2026-12-07) |
+| Context random | Prelude module `Rand`: a per-thread xoshiro256** state in `context.RandomState`, seeded from OS entropy at the first use; `randomSeed(seed)` makes the thread deterministic, and its new threads get jumps of its state (decided 2026-12-07) |
+| `OSMemory` | Required constants `PAGE_SIZE` and `RESERVE_GRANULE`; procs `reserve`, `commit`, `decommit`, `release`; impls `win32` and `posix`; `Memory` binds it by OS (decided 2026-12-07) |
 | Conformance tests | A `@test` procedure with one instance parameter `$G: X`; no compiler test command; the standard module `Testing` collects the tests in the build metaprogram, the build file gives the instances (usually from `implementationsOf`), and the generated `runAllTests` runs each conformance test once per instance (decided 2026-12-07) |
 | `implementationsOf` | `#compiler` procedure of the `Compiler` module: the impls whose `#where` is true with the arguments of an `.InterfaceInstance` message and impl parameter defaults; only the message of the last wait (decided 2026-12-07) |
 | Impl lookup | By file or folder name |
@@ -1562,7 +1661,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
 | Context and allocators | Implicit context as in Jai/Odin; allocator = proc + data; built-in heap, arena, virtual arena (via the `OSMemory` interface), per-thread temp, tracking |
 | Allocator protocol | `AllocatorMode`, `AllocatorCaps` (`Free`, `FreeAll`, `MarkRewind`, `StableAddresses`), `AllocatorProc` (with context) and `Allocator`, declared in the `Memory` module; `.Caps` returns the flags cast to `*void` |
-| `Memory` module | Seam code in `modules/Memory/Memory.sm`, loaded into every program without an import (as Jai's preload). It declares the allocator protocol, the context fields `Allocator` and `TemporaryStorage` with `#add_context`, the heap, arena, virtual arena, temp and tracking allocators, `alloc`, `free`, `new`, `newArray`, `tempCString`, and `RawArray`, `growArray` and `freeArray` for dynamic arrays. Program declarations hide its names. Only procedures that the program uses are compiled. Its declarations give no `.Typechecked` messages |
+| `Memory` module | Seam code in `modules/Prelude/Memory/Memory.sm`, loaded into every program without an import (as Jai's preload). It declares the allocator protocol, the context fields `Allocator` and `TemporaryStorage` with `#add_context`, the heap, arena, virtual arena, temp and tracking allocators, `alloc`, `free`, `new`, `newArray`, `tempCString`, and `RawArray`, `growArray` and `freeArray` for dynamic arrays. Program declarations hide its names. Only procedures that the program uses are compiled. Its declarations give no `.Typechecked` messages |
 | Allocator blocks | `withAllocator`, `withTempMark` and `pushAllocator` are `#expand` macros and come with phase 4. Until then code saves `context.Allocator`, sets it and restores it with `defer`, and uses `tempMark` / `tempRewind` |
 | Struct and array constants | A compound literal whose elements are all constants is a constant, also as a parameter, field or `#add_context` default (`HEAP :: Allocator.{ heapProc, null };`) |
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name. Only a `loc := #caller_location` parameter can come after it |

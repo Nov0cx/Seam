@@ -407,8 +407,18 @@ Release packages
   - [x] `implementationsOf(inst)` in the `Compiler` module
   - [x] `Testing` module (`modules/Testing/Testing.sm`): `testingAddInstance`, `testingHandleMessage`, generated `runAllTests`
   - [x] Sketch: `Build.sm` and `tests/gfx_tests.sm` use `Testing`
+- [ ] Prelude modules (design document, "Prelude modules")
+  - [x] Design: `modules/Prelude/`, `Rand`, capability interface APIs, `OSMemory` `RESERVE_GRANULE` in the design document
+  - [ ] `modules/Memory/` moves to `modules/Prelude/Memory/`; the compiler loads every prelude module, `Memory` first
+  - [ ] Imports inside a prelude module look only in the standard modules directory; their modules are implicit (lazy lowering, no `.Typechecked` and `.InterfaceInstance` messages, no unused warnings)
 - [ ] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
-- [ ] Capability interfaces in standard modules (`Fs`, `Clock`, `Random`, `Net`) with OS and memory/fixed test impls
+- [ ] Capability interfaces in standard modules (design document, "Capability interfaces")
+  - [ ] `Random` (`OS`, `Fixed`) and the prelude module `Rand` with `context.RandomState`; `threadStart` gives a deterministic child a jump of the parent's state
+  - [ ] `Clock` (`OS`, `Fixed`)
+  - [ ] `Fs` (`OS`, `Memory`)
+  - [ ] `Net` (`OS`, `Memory`)
+  - [ ] Conformance tests with `Testing` over the impls of each interface (`tests/build`)
+  - [ ] Sketch: `modules/Prelude/Memory`; `Platform.smi` without `readEntireFile` and `nowSeconds`; `GameAPI` uses the `Net` procedures
 
 ### Phase 3 open issues
 
