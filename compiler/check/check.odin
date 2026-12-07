@@ -524,6 +524,7 @@ Checker :: struct {
     active_entity:       ^Entity,
     active_types:        [dynamic]^types.Type,
     poly_struct_origins: map[^types.Type]Poly_Struct_Origin,
+    type_instances:      map[^types.Type]^Module, // the interface instance of a named type declared in it or in its impl
     in_poly_sig:         bool,
     poly_struct_depth:   int,
     // Overload resolution.
@@ -629,6 +630,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         name_waiters        = make([dynamic]^Task),
         active_types        = make([dynamic]^types.Type),
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
+        type_instances      = make(map[^types.Type]^Module),
         arg_cache           = make(map[^ast.Node]Operand),
         spec_converts       = make([dynamic]^ast.Node),
         add_contexts        = make([dynamic]Pending_Add_Context),
@@ -2039,11 +2041,76 @@ error :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
 @(private)
 mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
     from_name, to_name := type_name(from), type_name(to)
-    if from_name == to_name {
+    if from_name != to_name {
+        error(c, span, "cannot convert %s to %s", from_name, to_name)
+        return
+    }
+    from_base, to_base := named_base(from), named_base(to)
+    from_inst, to_inst := c.type_instances[from_base], c.type_instances[to_base]
+    if from_inst == nil || to_inst == nil || from_inst == to_inst || c.yielded {
         error(c, span, "cannot convert %s to %s: two types with one name, from different declarations or interface instances", from_name, to_name)
         return
     }
-    error(c, span, "cannot convert %s to %s", from_name, to_name)
+    from_alias, to_alias := instance_alias(c, from_inst), instance_alias(c, to_inst)
+    error(c, span, "cannot convert %s to %s: the types are of two interface instances", qualify_type_name(from_name, from_base.name, from_alias), qualify_type_name(to_name, to_base.name, to_alias))
+    for inst, i in ([2]^Module{from_inst, to_inst}) {
+        if impl := inst.impl_mod; impl != nil && impl.import_dir != nil {
+            diag.add(c.diags, .Note, impl.import_file, impl.import_dir.span, "the instance '%s' is made here", i == 0 ? from_alias : to_alias)
+        }
+    }
+}
+
+// Records the interface instance of the named type t that the current module declares.
+@(private)
+record_type_instance :: proc(c: ^Checker, t: ^types.Type, mod: ^Module) {
+    if mod == nil {
+        return
+    }
+    if mod.iface != nil {
+        c.type_instances[t] = mod
+    } else if mod.instance != nil {
+        c.type_instances[t] = mod.instance
+    }
+}
+
+// The named type under pointers, arrays and slices of t.
+@(private = "file")
+named_base :: proc(t: ^types.Type) -> ^types.Type {
+    t := t
+    for t != nil && t.name == "" && t.elem != nil {
+        t = t.elem
+    }
+    return t
+}
+
+// The first name of an import constant of inst that the current file sees, else the impl name.
+@(private = "file")
+instance_alias :: proc(c: ^Checker, inst: ^Module) -> string {
+    for scope in ([2]^Scope{c.file_scope, c.module != nil ? c.module.export_scope : nil}) {
+        if scope == nil {
+            continue
+        }
+        alias := ""
+        for name, e in scope.entities {
+            if e.kind == .Module && e.mod == inst && (alias == "" || name < alias) {
+                alias = name
+            }
+        }
+        if alias != "" {
+            return alias
+        }
+    }
+    return instance_display_name(inst)
+}
+
+// The type name text with alias before the last occurrence of the base name.
+@(private = "file")
+qualify_type_name :: proc(text, base, alias: string) -> string {
+    i := strings.last_index(text, base)
+    if i < 0 {
+        return text
+    }
+    return strings.concatenate({text[:i], alias, ".", text[i:]}, context.temp_allocator)
 }
 
 @(private)

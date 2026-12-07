@@ -674,6 +674,7 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
     if t == nil {
         t = tmpl.node.is_union ? types.new_union(&c.out.table, disp_name) : types.new_struct(&c.out.table, disp_name)
         t.symbol_name = sym_name
+        record_type_instance(c, t, tmpl.module)
         t.no_copy = tmpl.no_copy
         if tmpl.opaque {
             t.opaque_owner = tmpl.module

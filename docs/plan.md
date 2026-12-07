@@ -416,7 +416,7 @@ Release packages
 - [x] Overloaded polymorphic interface procedures: the impl gives each overload with its parameter types
 - [x] `#modify` on a procedure with an instance parameter `$G: X`: `G` is the instance in the block, not assignable
 - [x] Shared types after a `#load` or a bare `#import`: the instance decides the names that the interface file does not declare (`name_depends`, `check/shared_types.odin`)
-- [ ] A type mismatch between two instances names the type without the instance ("cannot convert *Handle to *Handle: two types with one name, ..."). Name the instance (`Ref.Buffer`) in the message
+- [x] A type mismatch between two instances names each instance by its import constant (`*G.Handle` to `*G2.Handle`) with a note at each import
 - [ ] `TypeInfoInterface` lists no notes of the procedures and no declarations inside a top-level `#if`; a required constant is found by the form of its value (a type expression), so `B :: A` with a constant `A` is listed as required
 - [ ] `checkAllImplementations`: errors in the interface file of a check-only instance are dropped, also errors that only that impl causes there
 - [ ] A polymorphic procedure instance that check-only code makes from a procedure of the program is lowered into the program

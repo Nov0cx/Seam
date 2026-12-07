@@ -3176,6 +3176,7 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         name := e != nil ? e.name : ""
         t = v.is_union ? types.new_union(&c.out.table, name) : types.new_struct(&c.out.table, name)
         t.symbol_name = nominal_symbol_name(c.module, name)
+        record_type_instance(c, t, c.module)
         t.no_copy = no_copy
         t.file = c.file
         t.span = e != nil ? e.span : v.span
@@ -3229,6 +3230,7 @@ check_distinct_type :: proc(c: ^Checker, v: ^ast.Directive, name: string) -> ^ty
     }
     dt := types.new_distinct(&c.out.table, name, base)
     dt.symbol_name = nominal_symbol_name(c.module, name)
+    record_type_instance(c, dt, c.module)
     dt.file = c.file
     dt.span = v.span
     return dt
@@ -3776,6 +3778,7 @@ check_enum_type :: proc(c: ^Checker, v: ^ast.Enum_Type, name: string) -> ^types.
     }
     et := types.new_enum(&c.out.table, name, backing, members[:], is_flags = v.is_flags)
     et.symbol_name = nominal_symbol_name(c.module, name)
+    record_type_instance(c, et, c.module)
     et.file = c.file
     et.span = v.span
     return et
