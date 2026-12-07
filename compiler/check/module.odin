@@ -368,7 +368,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
         c.suppressed_warnings = file_suppressed^
         #partial switch s in stmt.derived {
         case ^ast.Decl:
-            declare_top_level(c, s, mod, fscope, in_file_scope^)
+            declare_top_level(c, s, mod, fscope, in_file_scope^, in_static_if)
         case ^ast.If:
             if s.is_static {
                 if _, is_switch := s.cond.derived.(^ast.Switch); is_switch {
@@ -456,7 +456,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
 }
 
 @(private)
-declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scope, in_file_scope: bool) {
+declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scope, in_file_scope: bool, in_static_if: bool) {
     entities := declare_decl(c, d, add = false, top_level = true)
     for e in entities {
         if e == nil {
@@ -466,6 +466,7 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
         e.scope = fscope
         e.module = mod
         e.is_file_private = in_file_scope
+        e.in_static_if = in_static_if
 
         if e.name != "_" {
             if in_file_scope {

@@ -23,6 +23,7 @@ Interface_Schema :: struct {
     directive_span: source.Span,
     params:         []Module_Param,
     independent:    Shared_Independent, // shared declarations that are one per interface
+    unknown_dep:    map[string]bool,    // by shared declaration with unknown names: whether they depend on the instance
     shared_types:   map[string]^Entity, // their entities in the first instance that declares them
     first_instance: ^Module,
     info:           ^Interface_Info, // typeInfo(#interface "X")

@@ -1,6 +1,7 @@
 package check
 
 import "core:slice"
+import "core:strings"
 import "core:testing"
 
 import "seam:compiler/diag"
@@ -24,10 +25,19 @@ independent_names :: proc(t: ^testing.T, text: string, params: ..string) -> []st
         universe.entities[name] = nil
     }
     found := find_independent_decls(root, ps, universe)
-    defer delete(found)
+    defer {
+        for _, sd in found {
+            delete(sd.unknown)
+        }
+        delete(found)
+    }
     names := make([dynamic]string, context.temp_allocator)
-    for name in found {
-        append(&names, name)
+    for name, sd in found {
+        if len(sd.unknown) == 0 {
+            append(&names, name)
+        } else {
+            append(&names, strings.concatenate({name, "?", strings.join(sd.unknown, ",", context.temp_allocator)}, context.temp_allocator))
+        }
     }
     slice.sort(names[:])
     return names[:]
@@ -59,7 +69,8 @@ D     :: struct { F: #type () -> s64 = f; }
 `)
     testing.expect(t, slice.equal(got, []string{"C", "MAX"}))
 
-    // A declaration in '#if'; '#load' makes names the file does not declare depend on the instance.
+    // A declaration in '#if' depends on the instance. After '#load' or a bare '#import', the instance
+    // decides the names that the file does not declare: 'Name?unknown names'.
     got = independent_names(t, `#interface X(FLAG := false);
 #if FLAG { Extra :: struct { A: s64; } }
 UsesExtra :: struct { E: Extra; }
@@ -71,5 +82,14 @@ Local     :: struct { A: s64; }
 Outer :: struct { M: More; }
 Inner :: struct { A: s64; }
 `)
-    testing.expect(t, slice.equal(got, []string{"Inner"}))
+    testing.expect(t, slice.equal(got, []string{"Inner", "Outer?More"}))
+    got = independent_names(t, `#interface X(N := 1);
+#import "Other"(COUNT = N);
+Uses  :: struct { O: OtherThing; M: Mine; }
+Later :: struct { M: [N] Mine; }
+Wrap  :: struct { U: Uses; L: Later; }
+Over  :: struct { U: Uses; }
+Own   :: struct { A: s64; }
+`, "N")
+    testing.expect(t, slice.equal(got, []string{"Over?Mine,OtherThing", "Own", "Uses?Mine,OtherThing"}))
 }

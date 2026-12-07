@@ -174,6 +174,7 @@ Entity :: struct {
     scope:               ^Scope,
     module:              ^Module,
     is_file_private:     bool,
+    in_static_if:        bool,      // a top-level declaration inside a top-level '#if'
     thread_local:        bool,      // Var: a #thread_local global
     decl:                ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
     index:               int,       // the position of the name in decl.names

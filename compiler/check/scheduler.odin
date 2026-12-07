@@ -799,6 +799,8 @@ run_bare_import_task :: proc(c: ^Checker, imp: Pending_Import) {
         tr^ = {
             file       = imp.file,
             span       = imp.directive.span,
+            directive  = imp.directive,
+            scope      = imp.scope,
             module     = imp.module,
             target     = target,
             suppressed = imp.suppressed,

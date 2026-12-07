@@ -415,7 +415,7 @@ Release packages
 - [x] A call of a polymorphic interface procedure inside its impl that is checked before the interface member is resolved does not run the `#modify` of the interface: the call resolves the interface member first (`resolve_impl_template_member`)
 - [x] Overloaded polymorphic interface procedures: the impl gives each overload with its parameter types
 - [x] `#modify` on a procedure with an instance parameter `$G: X`: `G` is the instance in the block, not assignable
-- [ ] The shared type dependency test is on names (`find_independent_decls`, `check/shared_types.odin`): after a `#load`, an `#insert` or a bare `#import` that names the parameters, every name that the interface file does not declare makes a shared type one per instance, also names of other modules
+- [x] Shared types after a `#load` or a bare `#import`: the instance decides the names that the interface file does not declare (`name_depends`, `check/shared_types.odin`)
 - [ ] A type mismatch between two instances names the type without the instance ("cannot convert *Handle to *Handle: two types with one name, ..."). Name the instance (`Ref.Buffer`) in the message
 - [ ] `TypeInfoInterface` lists no notes of the procedures and no declarations inside a top-level `#if`; a required constant is found by the form of its value (a type expression), so `B :: A` with a constant `A` is listed as required
 - [ ] `checkAllImplementations`: errors in the interface file of a check-only instance are dropped, also errors that only that impl causes there
@@ -435,7 +435,7 @@ Release packages
 - [ ] `withAllocator`, `withTempMark` and `pushAllocator` macros in the `Memory` module (moved from the Allocators step)
 - [ ] `#insert(name = code) body`, `#insert(break = break)`
 - [ ] `forExpansion` with `*`, `<` and `<=COND`
-- [ ] `#insert` in `.smi` files, declarations only; generation before impl checks
+- [ ] `#insert` in `.smi` files, declarations only; generation before impl checks. The shared type test decides the names of inserted code in the instance, as for `#load` (`@Incomplete` in `find_independent_decls`)
 - [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
 - [ ] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
 - [ ] give errors at expaned location and at original in the program (see compile time tooling)

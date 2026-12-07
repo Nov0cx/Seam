@@ -58,6 +58,8 @@ WARNING_NAMES := [Warning_Kind]string{
 Tracked_Import :: struct {
     file:       ^source.Source_File,
     span:       source.Span,
+    directive:  ^ast.Directive, // a bare import
+    scope:      ^Scope,         // the scope of a bare import
     module:     ^Module,
     target:     ^Module,
     suppressed: Warning_Set,
@@ -689,9 +691,25 @@ check_post_warnings :: proc(c: ^Checker) {
         }
     }
 
-    // 2. Unused bare #import directives.
+    // 2. Unused bare #import directives. The instances of an interface parse its files once each: an
+    // import is used when one of them uses it.
+    Position :: struct {
+        file: ^source.Source_File,
+        lo:   u32,
+    }
+    used_at := make(map[Position]bool, context.temp_allocator)
     for tr in c.tracked_imports {
-        if tr.used || tr.target == nil {
+        if tr.used {
+            used_at[{tr.file, tr.span.lo}] = true
+        }
+    }
+    for e in c.all_top_decls {
+        if e != nil && e.used && e.kind == .Module {
+            used_at[{e.file, e.span.lo}] = true
+        }
+    }
+    for tr in c.tracked_imports {
+        if tr.used || tr.target == nil || used_at[{tr.file, tr.span.lo}] {
             continue
         }
         if tr.module != nil && tr.module == c.memory_mod {
@@ -712,7 +730,7 @@ check_post_warnings :: proc(c: ^Checker) {
             continue
         }
         if e.kind == .Module {
-            if e.mod != nil && e.mod.has_add_context {
+            if e.mod != nil && e.mod.has_add_context || used_at[{e.file, e.span.lo}] {
                 continue
             }
             emit_warning_at(c, .Unused_Import, e.file, e.span, e.suppressed_warnings, "unused import '%s'", e.name)
