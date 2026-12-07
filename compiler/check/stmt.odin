@@ -8,7 +8,7 @@ import "seam:compiler/types"
 
 @(private)
 check_stmt_list :: proc(c: ^Checker, stmts: []^ast.Node) {
-    dead := false
+    dead        := false
     warned_dead := false
     for s in stmts {
         if c.yielded {
@@ -388,6 +388,11 @@ check_assignable :: proc(c: ^Checker, x: Operand, n: ^ast.Node) -> bool {
                     return false
                 }
             }
+        }
+    case .Module:
+        if ident, ok := n.derived.(^ast.Ident); ok && c.proc_info != nil && c.proc_info.is_modify {
+            error(c, n.span, "'%s' is an instance parameter: '#modify' cannot assign to it", ident.name)
+            return false
         }
     }
     if idx, ok := n.derived.(^ast.Index); ok {

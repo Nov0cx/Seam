@@ -125,11 +125,15 @@ read_modify :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, run: ^check.Ru
         return true
     }
     for &arg, i in m.out {
-        at := addr + uintptr(fields[i + 2].offset)
+        fi := m.fields[i]
+        if fi < 0 {
+            continue
+        }
+        at := addr + uintptr(fields[fi].offset)
         if arg.is_type {
             t := type_at(mach, rm, at)
             if t == nil {
-                diag.error(diags, run.file, run.node.span, "#modify left '%s' without a type", fields[i + 2].name)
+                diag.error(diags, run.file, run.node.span, "#modify left '%s' without a type", fields[fi].name)
                 return false
             }
             arg.type = t
@@ -152,7 +156,7 @@ read_modify :: proc(mach: ^interp.Machine, rm: ^lower.Run_Module, run: ^check.Ru
         case:
             // Only null is a constant of the other types.
             if (^uintptr)(at)^ != 0 {
-                diag.error(diags, run.file, run.node.span, "#modify cannot rewrite '%s' to a value that is not a constant", fields[i + 2].name)
+                diag.error(diags, run.file, run.node.span, "#modify cannot rewrite '%s' to a value that is not a constant", fields[fi].name)
                 return false
             }
         }

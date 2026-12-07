@@ -219,8 +219,12 @@ add_modify_wrapper :: proc(l: ^Lowerer, run: ^check.Run_Info, body_ref: ir.Proc_
     args := make([dynamic]ir.Value)
     append(&args, body_ref)
     for arg, i in run.modify.args {
-        t    := fields[i + 2].type
-        addr := field(w, span, t, i + 2)
+        fi := run.modify.fields[i]
+        if fi < 0 {
+            continue
+        }
+        t    := fields[fi].type
+        addr := field(w, span, t, fi)
         value: ir.Value
         if arg.is_type {
             ti := emit_type_info(l, arg.type)

@@ -11,6 +11,7 @@ import "seam:compiler/types"
 Modify_Call :: struct {
     args:     []Poly_Arg, // the inferred arguments, in the order of the polymorph names
     out:      []Poly_Arg, // the arguments at the end of the block
+    fields:   []int,      // by argument: its field in the result struct; -1 for an instance, which the block cannot change
     accepted: bool,
     message:  string, // the reason of a rejection; can be empty
 }
@@ -19,12 +20,6 @@ Modify_Call :: struct {
 // yield, an error or a rejection. The block runs also in overload trials, once for each args.
 @(private)
 apply_modify :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, call_span: source.Span) -> ([]Poly_Arg, bool) {
-    for arg in args {
-        if arg.mod != nil {
-            not_supported(c, tmpl.modify, "'#modify' on a procedure with an instance parameter")
-            return nil, false
-        }
-    }
     run: ^Run_Info
     index := -1
     for r, i in tmpl.modify_runs {
@@ -76,7 +71,7 @@ apply_modify :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, c
 }
 
 // The frame of the block: a procedure that takes a pointer to each polymorph name and returns
-// (bool, string).
+// (bool, string). An instance parameter is the instance itself, as in the procedure body.
 @(private)
 new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg) -> ^Run_Info {
     d   := tmpl.modify
@@ -94,15 +89,30 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
     info.is_run = true
     info.is_modify = true
 
-    params      := make([]^Entity, len(args))
-    param_types := make([]^types.Type, len(args), context.temp_allocator)
-    fields      := make([]types.Field, len(args) + 2)
-    fields[0] = {name = "Ok", type = types.t_bool}
-    fields[1] = {name = "Message", type = types.t_string}
+    params      := make([dynamic]^Entity)
+    param_types := make([dynamic]^types.Type, context.temp_allocator)
+    fields      := make([dynamic]types.Field)
+    field_of    := make([]int, len(args))
+    append(&fields, types.Field{name = "Ok", type = types.t_bool}, types.Field{name = "Message", type = types.t_string})
     for arg, i in args {
+        if arg.mod != nil {
+            m := new(Entity)
+            m.kind = .Module
+            m.state = .Resolved
+            m.name = src.poly_names[i]
+            m.span = d.span
+            m.file = src.file
+            m.module = src.module
+            m.mod = arg.mod
+            m.type = types.t_invalid
+            info.scope.entities[m.name] = m
+            field_of[i] = -1
+            continue
+        }
         t := arg.is_type ? types.t_type : arg.type
-        param_types[i] = types.pointer_to(&c.out.table, t)
-        fields[i + 2] = {name = src.poly_names[i], type = t}
+        field_of[i] = len(fields)
+        append(&param_types, types.pointer_to(&c.out.table, t))
+        append(&fields, types.Field{name = src.poly_names[i], type = t})
 
         p := new(Entity)
         p.kind = .Var
@@ -111,9 +121,9 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
         p.span = d.span
         p.file = src.file
         p.module = src.module
-        p.type = param_types[i]
+        p.type = param_types[len(param_types) - 1]
         p.owner = lit
-        params[i] = p
+        append(&params, p)
 
         // The polymorph name is the variable that the parameter points to.
         v := new(Entity)
@@ -124,11 +134,11 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
         v.using_base_deref = true
         info.scope.entities[v.name] = v
     }
-    info.params = params
-    info.type = types.proc_type(&c.out.table, param_types, []^types.Type{types.t_bool, types.t_string})
+    info.params = params[:]
+    info.type = types.proc_type(&c.out.table, param_types[:], []^types.Type{types.t_bool, types.t_string})
 
     out := types.new_struct(&c.out.table, "ModifyResult")
-    types.set_fields(out, fields)
+    types.set_fields(out, fields[:])
 
     run := new(Run_Info)
     run.node = d
@@ -137,6 +147,7 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
     run.result = out
     run.modify = new(Modify_Call)
     run.modify.args = args
+    run.modify.fields = field_of
     run.modify.out = make([]Poly_Arg, len(args))
     copy(run.modify.out, args)
     return run

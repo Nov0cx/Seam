@@ -674,7 +674,7 @@ run :: ($G: Gfx, device: *G.Device, buf: *G.TypedBuffer($T), color: Gfx.Color) {
 }
 ```
 
-The argument of `$G` is an instance: an import constant, an interface parameter or another instance parameter. The call gives it explicitly (`run(Real, device, buf, color)`); it is not inferred from the other arguments. In the procedure, `G` is the instance: `G.Device`, `G.beginFrame(...)`, `#exists(G.drawMeshTasks)`, `G == H`. Two calls with the same instance share one procedure instance. `#modify` on a procedure with an instance parameter is not supported yet.
+The argument of `$G` is an instance: an import constant, an interface parameter or another instance parameter. The call gives it explicitly (`run(Real, device, buf, color)`); it is not inferred from the other arguments. In the procedure, `G` is the instance: `G.Device`, `G.beginFrame(...)`, `#exists(G.drawMeshTasks)`, `G == H`. Two calls with the same instance share one procedure instance. In a `#modify` block, `G` is the instance as in the procedure: the block can read it (`#exists(G.extra)`, `G.COUNT`, `G == H`) but cannot assign to it.
 
 **Principles to protect.** The type system around interfaces is the part of the design to protect most.
 
@@ -707,7 +707,7 @@ dot :: (a: $T, b: T) -> T
 
 - `#modify { ... }` goes after the result types of a polymorphic procedure. A procedure that is not polymorphic cannot have it.
 - The block runs in the interpreter after the polymorph parameters are inferred at a call, and before the instance is made. It follows the `#run` rules.
-- In the block, each polymorph name is a variable: `$T` is a `Type`, `$N: int` is an `int`. It starts with the inferred value.
+- In the block, each polymorph name is a variable: `$T` is a `Type`, `$N: int` is an `int`. It starts with the inferred value. An instance parameter `$G: X` is the instance, not a variable.
 - The block returns `bool` or `bool, string`. `false` rejects the call: a compile error at the call, with the message if there is one.
 - An assignment to a polymorph name rewrites it. The instance is made with the values at the end of the block, and two calls that give the same values share one instance. The arguments then convert to the rewritten parameter types as at any call.
 - In an overload set, a candidate that `#modify` rejects does not match. So two polymorphic procedures with the same parameter types can overload when one of them has `#modify`; a call that both accept is ambiguous. `#compiles` also runs `#modify`.
@@ -1514,6 +1514,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Shared types | One per interface; one per instance when the declaration depends on the instance (names a parameter, an opaque type, a required constant, a procedure or such a type, or is inside an `#if`) (decided 2026-12-06) |
 | Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
 | Overloaded polymorphic interface procedures | The impl gives each overload with its parameter types; other impl overloads are private; interface overloads with the same parameter types are an error (decided 2026-12-07) |
+| `#modify` with an instance parameter | `$G: X` is the instance in the block: readable (`#exists(G.f)`, `G.NAME`, `G == H`), not assignable (decided 2026-12-07) |
 | `checkAllImplementations` | Checks every other impl of each instance that the workspace imports, with the interface arguments of the instance and impl parameter defaults; impls without defaults for their parameters and impls with a false `#where` are skipped (decided 2026-12-06) |
 | `.InterfaceInstance` | One message per instance, when the import makes it; `Arguments` as name and text (decided 2026-12-06) |
 | Interface type info | `typeInfo(#interface "X")` gives `*TypeInfoInterface` from the interface file alone (signatures as text); `typeInfo(instance)` gives `*TypeInfoInterfaceInstance` with impl name, arguments and required constant values (decided 2026-12-06) |
