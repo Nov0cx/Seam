@@ -1769,7 +1769,8 @@ resolve_foreign_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, declar
     } else if first.export_name != "" {
         error(c, dir.span, "C symbol '%s' is already defined by an #export procedure", symbol)
         diag.add(c.diags, .Note, first.file, first.lit.span, "the #export procedure is here")
-    } else if first.type != t {
+    } else if first.type != t && !(first.file == info.file && first.lit.span == lit.span) {
+        // Each instance of an impl declares the symbol again, with the types of the instance.
         error(c, dir.span, "C symbol '%s' is already declared with the type %s", symbol, type_name(first.type))
         diag.add(c.diags, .Note, first.file, first.lit.span, "the first declaration is here")
     }

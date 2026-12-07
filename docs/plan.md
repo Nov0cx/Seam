@@ -417,7 +417,7 @@ Release packages
   - [x] `Clock` (`OS`, `Fixed`)
   - [x] `Fs` (`OS`, `Memory`)
   - [x] `Net` (`OS`, `Memory`)
-  - [ ] Conformance tests with `Testing` over the impls of each interface (`tests/build`)
+  - [x] Conformance tests with `Testing` over the impls of each interface (`tests/build`)
   - [ ] Sketch: `modules/Prelude/Memory`; `Platform.smi` without `readEntireFile` and `nowSeconds`; `GameAPI` uses the `Net` procedures
 
 ### Phase 3 open issues
