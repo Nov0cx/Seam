@@ -356,9 +356,11 @@ init_runtime_types :: proc(t: ^Table) {
         {name = "ParameterNames", type = strings_slice},
         {name = "Lifecycle", type = t.t_interface_lifecycle},
         {name = "LifecycleArgument", type = t_string},
+        {name = "Notes", type = notes},
+        {name = "IsConditional", type = t_bool},
     })
-    t.t_ti_iface_const = runtime_struct(t, "TypeInfoInterfaceConstant", {{name = "Name", type = t_string}, {name = "IsRequired", type = t_bool}, {name = "Text", type = t_string}})
-    t.t_ti_iface_type = runtime_struct(t, "TypeInfoInterfaceType", {{name = "Name", type = t_string}, {name = "IsOpaque", type = t_bool}})
+    t.t_ti_iface_const = runtime_struct(t, "TypeInfoInterfaceConstant", {{name = "Name", type = t_string}, {name = "IsRequired", type = t_bool}, {name = "Text", type = t_string}, {name = "IsConditional", type = t_bool}})
+    t.t_ti_iface_type = runtime_struct(t, "TypeInfoInterfaceType", {{name = "Name", type = t_string}, {name = "IsOpaque", type = t_bool}, {name = "IsConditional", type = t_bool}})
     t.t_ti_interface = runtime_struct(t, "TypeInfoInterface", {
         {name = "Name", type = t_string},
         {name = "Parameters", type = slice_of(t, t.t_ti_iface_param)},

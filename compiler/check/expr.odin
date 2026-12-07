@@ -2086,6 +2086,9 @@ check_type_info :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return invalid()
         }
         if op.mode == .Interface {
+            if !complete_interface_info(c, op.iface, v.args[0].span) {
+                return invalid()
+            }
             c.out.interface_infos[v.args[0]] = {iface = op.iface.info}
             return {mode = .Value, type = types.pointer_to(&c.out.table, c.out.table.t_ti_interface)}
         }

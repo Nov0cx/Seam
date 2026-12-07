@@ -16,17 +16,18 @@ IMPL_PARAM :: "impl"
 
 // An interface file: the name and the parameters of #interface.
 Interface_Schema :: struct {
-    name:           string, // the name of the module folder
-    dir:            string, // the module folder, which holds the impls
-    entry_file:     ^source.Source_File,
-    root:           ^ast.File, // the syntax tree for the first instance; the next instances parse the file again
-    directive_span: source.Span,
-    params:         []Module_Param,
-    independent:    Shared_Independent, // shared declarations that are one per interface
-    unknown_dep:    map[string]bool,    // by shared declaration with unknown names: whether they depend on the instance
-    shared_types:   map[string]^Entity, // their entities in the first instance that declares them
-    first_instance: ^Module,
-    info:           ^Interface_Info, // typeInfo(#interface "X")
+    name:            string, // the name of the module folder
+    dir:             string, // the module folder, which holds the impls
+    entry_file:      ^source.Source_File,
+    root:            ^ast.File, // the syntax tree for the first instance; the next instances parse the file again
+    directive_span:  source.Span,
+    params:          []Module_Param,
+    independent:     Shared_Independent, // shared declarations that are one per interface
+    unknown_dep:     map[string]bool,    // by shared declaration with unknown names: whether they depend on the instance
+    required_consts: map[string]bool,    // by constant whose value is checked: whether it is a required constant (a type)
+    shared_types:    map[string]^Entity, // their entities in the first instance that declares them
+    first_instance:  ^Module,
+    info:            ^Interface_Info, // typeInfo(#interface "X")
 }
 
 // The entry file of an impl: the name and the parameters of #implements.
@@ -687,6 +688,7 @@ resolve_interface_member :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool 
         if c.yielded {
             return true
         }
+        e.module.iface.required_consts[e.name] = op.mode == .Type
         if op.mode == .Type {
             resolve_member_const(c, e, op.type)
             return true

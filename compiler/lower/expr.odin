@@ -2214,15 +2214,17 @@ emit_interface_info :: proc(l: ^Lowerer, info: ^check.Interface_Info) -> ir.Glob
             type_info_slice(l, "__ti_iface_param_names", types.t_string, names),
             ir.Const_Int{i128(p.lifecycle)},
             str(l, p.lifecycle_arg),
+            type_info_notes(l, p.notes),
+            ir.Const_Int{p.conditional ? 1 : 0},
         })
     }
     consts := make([]ir.Value, len(info.consts), context.temp_allocator)
     for k, i in info.consts {
-        consts[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_const, {str(l, k.name), ir.Const_Int{k.required ? 1 : 0}, str(l, k.text)})
+        consts[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_const, {str(l, k.name), ir.Const_Int{k.required ? 1 : 0}, str(l, k.text), ir.Const_Int{k.conditional ? 1 : 0}})
     }
     tys := make([]ir.Value, len(info.types), context.temp_allocator)
     for t, i in info.types {
-        tys[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_type, {str(l, t.name), ir.Const_Int{t.opaque ? 1 : 0}})
+        tys[i] = ir.add_aggregate(l.m, tbl.t_ti_iface_type, {str(l, t.name), ir.Const_Int{t.opaque ? 1 : 0}, ir.Const_Int{t.conditional ? 1 : 0}})
     }
     impls := make([]ir.Value, len(info.impls), context.temp_allocator)
     for name, i in info.impls {

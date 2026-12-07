@@ -10,8 +10,11 @@ import "seam:compiler/types"
 decl_note_nodes :: proc(d: ^ast.Decl, value: ^ast.Node) -> []^ast.Note {
     pt: ^ast.Proc_Type
     if value != nil {
-        if lit, is_lit := value.derived.(^ast.Proc_Lit); is_lit {
-            pt = lit.type
+        #partial switch v in value.derived {
+        case ^ast.Proc_Lit:
+            pt = v.type
+        case ^ast.Proc_Type:
+            pt = v // a procedure of an interface
         }
     }
     if pt == nil && d.type != nil {

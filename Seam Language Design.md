@@ -1095,7 +1095,7 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
 
 **Interfaces in metaprogramming**
 
-- `typeInfo(#interface "Gfx")` gives a `*TypeInfoInterface`: parameters, procs (with kind: required, default, optional, compile-time), constants, types and the impls found by file name. It comes from the interface file alone, so it needs no instance: proc signatures and constant types are source text, and the top-level declarations inside an `#if` are not listed.
+- `typeInfo(#interface "Gfx")` gives a `*TypeInfoInterface`: parameters, procs (with kind: required, default, optional, compile-time, and notes), constants, types and the impls found by file name. The list comes from the interface file: proc signatures and constant texts are source text, and the declarations inside a top-level `#if` are listed with `IsConditional`. The notes of the procs and which constants are required (a value that is a type) come from the first instance, so the interface must be imported with an impl.
 - `typeInfo(instance)` gives a `*TypeInfoInterfaceInstance`. It adds what the import and the bound impl decided: impl name, arguments and the values of the required constants.
 
 ```
@@ -1106,9 +1106,11 @@ TypeInfoInterfaceParameter :: struct { Name: string; Type: *TypeInfo;          /
 TypeInfoInterfaceProcedure :: struct { Name: string; Kind: InterfaceProcedureKind;
                                        SignatureText: string;                  // parsed again where it is inserted, so it names
                                        ParameterNames: [] string;              // the types of the scope there (a wrapper impl)
-                                       Lifecycle: InterfaceLifecycle; LifecycleArgument: string; }  // when = ok, the parameter of #destroys
-TypeInfoInterfaceConstant  :: struct { Name: string; IsRequired: bool; Text: string; }  // the text after '::'
-TypeInfoInterfaceType      :: struct { Name: string; IsOpaque: bool; }
+                                       Lifecycle: InterfaceLifecycle; LifecycleArgument: string;  // when = ok, the parameter of #destroys
+                                       Notes: [] Note; IsConditional: bool; }  // IsConditional: inside a top-level #if
+TypeInfoInterfaceConstant  :: struct { Name: string; IsRequired: bool; Text: string;  // the text after '::'
+                                       IsConditional: bool; }
+TypeInfoInterfaceType      :: struct { Name: string; IsOpaque: bool; IsConditional: bool; }
 TypeInfoInterface          :: struct { Name: string; Parameters: [] TypeInfoInterfaceParameter;
                                        Procedures: [] TypeInfoInterfaceProcedure; Constants: [] TypeInfoInterfaceConstant;
                                        Types: [] TypeInfoInterfaceType; Implementations: [] string; }
@@ -1515,6 +1517,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Polymorphic interface members | The impl gives the same polymorph names, parameters and defaults; the interface `#modify` is the only `#modify`; polymorphic opaque types are polymorphic impl structs with the same parameters (decided 2026-12-06) |
 | Overloaded polymorphic interface procedures | The impl gives each overload with its parameter types; other impl overloads are private; interface overloads with the same parameter types are an error (decided 2026-12-07) |
 | Shared types and `#load` / bare `#import` | A name from a `#load` file of the interface depends on the instance by the same test; a name from a bare `#import` depends when the import arguments name the parameters; names of other modules do not (decided 2026-12-07) |
+| `TypeInfoInterface` completeness | Declarations inside a top-level `#if` are listed with `IsConditional`; procedures have `Notes`; notes and `IsRequired` come from the first instance; `typeInfo` of an interface without an instance is an error (decided 2026-12-07) |
 | `#modify` with an instance parameter | `$G: X` is the instance in the block: readable (`#exists(G.f)`, `G.NAME`, `G == H`), not assignable (decided 2026-12-07) |
 | `checkAllImplementations` | Checks every other impl of each instance that the workspace imports, with the interface arguments of the instance and impl parameter defaults; impls without defaults for their parameters and impls with a false `#where` are skipped (decided 2026-12-06) |
 | `.InterfaceInstance` | One message per instance, when the import makes it; `Arguments` as name and text (decided 2026-12-06) |

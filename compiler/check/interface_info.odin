@@ -24,14 +24,16 @@ Interface_Lifecycle :: enum u32 {
     Destroys,
 }
 
-// An interface as its file declares it, without an instance.
+// An interface as its file declares it. The notes of the procedures and which constants are required
+// come from the first instance (complete_interface_info).
 Interface_Info :: struct {
-    name:   string,
-    params: []Interface_Param_Info,
-    procs:  []Interface_Proc_Info,
-    consts: []Interface_Const_Info,
-    types:  []Interface_Type_Info,
-    impls:  []string,
+    name:     string,
+    params:   []Interface_Param_Info,
+    procs:    []Interface_Proc_Info,
+    consts:   []Interface_Const_Info,
+    types:    []Interface_Type_Info,
+    impls:    []string,
+    complete: bool,
 }
 
 Interface_Param_Info :: struct {
@@ -47,17 +49,23 @@ Interface_Proc_Info :: struct {
     param_names:   []string,
     lifecycle:     Interface_Lifecycle,
     lifecycle_arg: string,
+    notes:         []types.Note,
+    conditional:   bool,        // declared inside a top-level '#if'
+    span:          source.Span, // the declaration
 }
 
 Interface_Const_Info :: struct {
-    name:     string,
-    required: bool,
-    text:     string, // the source text after '::'
+    name:        string,
+    required:    bool,
+    text:        string, // the source text after '::'
+    conditional: bool,
+    span:        source.Span,
 }
 
 Interface_Type_Info :: struct {
-    name:   string,
-    opaque: bool,
+    name:        string,
+    opaque:      bool,
+    conditional: bool,
 }
 
 // An interface instance: the import arguments and the required constants of the bound impl.
@@ -124,42 +132,13 @@ make_interface_info :: proc(c: ^Checker, file: ^source.Source_File, root: ^ast.F
     }
     info.params = ps
 
-    procs  := make([dynamic]Interface_Proc_Info)
-    consts := make([dynamic]Interface_Const_Info)
-    tys    := make([dynamic]Interface_Type_Info)
-    for stmt in root.stmts {
-        d, is_decl := stmt.derived.(^ast.Decl)
-        if !is_decl || !d.is_constant || len(d.names) != len(d.values) {
-            continue
-        }
-        for n, i in d.names {
-            id, ok := n.derived.(^ast.Ident)
-            if !ok || id.name == "_" {
-                continue
-            }
-            value := d.values[i]
-            #partial switch v in value.derived {
-            case ^ast.Proc_Type:
-                append(&procs, proc_info_of(file, id.name, v, false))
-            case ^ast.Proc_Lit:
-                append(&procs, proc_info_of(file, id.name, v.type, true))
-            case ^ast.Struct_Type:
-                append(&tys, Interface_Type_Info{name = id.name, opaque = !v.has_body})
-            case ^ast.Enum_Type:
-                append(&tys, Interface_Type_Info{name = id.name})
-            case ^ast.Directive:
-                if v.name == "type" {
-                    append(&tys, Interface_Type_Info{name = id.name})
-                }
-            case ^ast.Ident, ^ast.Selector, ^ast.Array_Type, ^ast.Relative_Ptr_Type:
-                append(&consts, Interface_Const_Info{name = id.name, required = true, text = source_text(file, value)})
-            case ^ast.Unary:
-                append(&consts, Interface_Const_Info{name = id.name, required = v.op == .Star || v.op == .Tilde, text = source_text(file, value)})
-            case:
-                append(&consts, Interface_Const_Info{name = id.name, text = source_text(file, value)})
-            }
-        }
+    lists := Member_Lists{
+        procs  = make([dynamic]Interface_Proc_Info),
+        consts = make([dynamic]Interface_Const_Info),
+        types  = make([dynamic]Interface_Type_Info),
     }
+    add_member_infos(file, root.stmts, false, &lists)
+    procs, consts, tys := lists.procs, lists.consts, lists.types
     info.procs = procs[:]
     info.consts = consts[:]
     info.types = tys[:]
@@ -173,8 +152,135 @@ make_interface_info :: proc(c: ^Checker, file: ^source.Source_File, root: ^ast.F
 }
 
 @(private = "file")
-proc_info_of :: proc(file: ^source.Source_File, name: string, pt: ^ast.Proc_Type, has_body: bool) -> Interface_Proc_Info {
-    p := Interface_Proc_Info{name = name}
+Member_Lists :: struct {
+    procs:  [dynamic]Interface_Proc_Info,
+    consts: [dynamic]Interface_Const_Info,
+    types:  [dynamic]Interface_Type_Info,
+}
+
+// Adds the constant declarations of stmts to lists, also those inside top-level '#if' (conditional).
+// A constant whose value has the form of a type is required until complete_interface_info decides.
+@(private = "file")
+add_member_infos :: proc(file: ^source.Source_File, stmts: []^ast.Node, conditional: bool, lists: ^Member_Lists) {
+    for stmt in stmts {
+        #partial switch s in stmt.derived {
+        case ^ast.If:
+            if !s.is_static {
+                continue
+            }
+            for branch in ([2]^ast.Node{s.body, s.else_stmt}) {
+                if branch == nil {
+                    continue
+                }
+                if b, is_block := branch.derived.(^ast.Block); is_block {
+                    add_member_infos(file, b.stmts, true, lists)
+                } else {
+                    add_member_infos(file, {branch}, true, lists)
+                }
+            }
+            continue
+        case ^ast.Decl:
+        case:
+            continue
+        }
+        d := stmt.derived.(^ast.Decl)
+        if !d.is_constant || len(d.names) != len(d.values) {
+            continue
+        }
+        for n, i in d.names {
+            id, ok := n.derived.(^ast.Ident)
+            if !ok || id.name == "_" {
+                continue
+            }
+            value := d.values[i]
+            #partial switch v in value.derived {
+            case ^ast.Proc_Type:
+                append(&lists.procs, proc_info_of(file, id.name, v, false, conditional, d.span))
+            case ^ast.Proc_Lit:
+                append(&lists.procs, proc_info_of(file, id.name, v.type, true, conditional, d.span))
+            case ^ast.Struct_Type:
+                append(&lists.types, Interface_Type_Info{name = id.name, opaque = !v.has_body, conditional = conditional})
+            case ^ast.Enum_Type:
+                append(&lists.types, Interface_Type_Info{name = id.name, conditional = conditional})
+            case ^ast.Directive:
+                if v.name == "type" {
+                    append(&lists.types, Interface_Type_Info{name = id.name, conditional = conditional})
+                }
+            case ^ast.Ident, ^ast.Selector, ^ast.Array_Type, ^ast.Relative_Ptr_Type:
+                append(&lists.consts, Interface_Const_Info{name = id.name, required = true, text = source_text(file, value), conditional = conditional, span = d.span})
+            case ^ast.Unary:
+                append(&lists.consts, Interface_Const_Info{name = id.name, required = v.op == .Star || v.op == .Tilde, text = source_text(file, value), conditional = conditional, span = d.span})
+            case:
+                append(&lists.consts, Interface_Const_Info{name = id.name, text = source_text(file, value), conditional = conditional, span = d.span})
+            }
+        }
+    }
+}
+
+// Takes the notes of the procedures and which constants are required from the first instance of
+// the interface s, whose members are checked. ok is false when the task yields or an error is
+// reported at span.
+@(private)
+complete_interface_info :: proc(c: ^Checker, s: ^Interface_Schema, span: source.Span) -> bool {
+    info := s.info
+    if info.complete {
+        return true
+    }
+    inst := s.first_instance
+    if inst == nil {
+        error(c, span, "typeInfo of the interface '%s' needs an import of it that binds an impl", s.name)
+        return false
+    }
+    for &p in info.procs {
+        m := member_at(inst, p.name, p.span)
+        if m == nil {
+            continue
+        }
+        if m.state != .Resolved && !c.final_pass {
+            yield_entity(c, m)
+            return false
+        }
+        p.notes = m.notes
+    }
+    for &k in info.consts {
+        m := member_at(inst, k.name, k.span)
+        if m == nil {
+            continue
+        }
+        if m.state != .Resolved && !c.final_pass {
+            yield_entity(c, m)
+            return false
+        }
+        if required, decided := s.required_consts[k.name]; decided {
+            k.required = required
+        }
+    }
+    info.complete = true
+    return true
+}
+
+// The member of the instance inst with the name that the declaration at span declares, or nil
+// when the instance does not have it (a declaration inside a false '#if').
+@(private = "file")
+member_at :: proc(inst: ^Module, name: string, span: source.Span) -> ^Entity {
+    e, found := inst.export_scope.entities[name]
+    if !found {
+        return nil
+    }
+    if e.kind == .Overload_Set {
+        for m in e.overloads {
+            if m.decl != nil && m.decl.span == span {
+                return m
+            }
+        }
+        return nil
+    }
+    return e.decl != nil && e.decl.span == span ? e : nil
+}
+
+@(private = "file")
+proc_info_of :: proc(file: ^source.Source_File, name: string, pt: ^ast.Proc_Type, has_body: bool, conditional: bool, span: source.Span) -> Interface_Proc_Info {
+    p := Interface_Proc_Info{name = name, conditional = conditional, span = span}
     switch {
     case has_body:
         p.kind = .Default
@@ -234,6 +340,9 @@ source_text :: proc(file: ^source.Source_File, n: ^ast.Node) -> string {
 instance_info_of :: proc(c: ^Checker, inst: ^Module) -> (^Instance_Info, bool) {
     if inst.type_info != nil {
         return inst.type_info, true
+    }
+    if !complete_interface_info(c, inst.iface, {}) {
+        return nil, false
     }
     iface  := inst.iface.info
     consts := make([dynamic]^Entity)
