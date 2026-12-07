@@ -413,7 +413,7 @@ Release packages
   - [x] Imports inside a prelude module look only in the standard modules directory; their modules are implicit (lazy lowering, no `.Typechecked` and `.InterfaceInstance` messages, no unused warnings)
 - [x] Virtual arena moves behind `OSMemory` (`win32.sm`, `posix.sm`)
 - [ ] Capability interfaces in standard modules (design document, "Capability interfaces")
-  - [ ] `Random` (`OS`, `Fixed`) and the prelude module `Rand` with `context.RandomState`; `threadStart` gives a deterministic child a jump of the parent's state
+  - [x] `Random` (`OS`, `Fixed`) and the prelude module `Rand` with `context.RandomState`; `threadStart` gives a deterministic child a jump of the parent's state
   - [ ] `Clock` (`OS`, `Fixed`)
   - [ ] `Fs` (`OS`, `Memory`)
   - [ ] `Net` (`OS`, `Memory`)
