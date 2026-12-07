@@ -1367,6 +1367,9 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
         ordered_args[i] = arg
     }
 
+    if !resolve_impl_template_member(c, tmpl) {
+        return invalid()
+    }
     if tmpl.modify != nil {
         modified, accepted := apply_modify(c, tmpl, ordered_args, v.span)
         if !accepted {

@@ -412,7 +412,7 @@ Release packages
 
 ### Phase 3 open issues
 
-- [ ] A call of a polymorphic interface procedure inside its impl that is checked before the interface member is resolved does not run the `#modify` of the interface (`@Incomplete` in `resolve_member_poly_proc`, `check/interface.odin`). Fix: install the inherited `#modify` when the impl template is made, not when the member is resolved
+- [x] A call of a polymorphic interface procedure inside its impl that is checked before the interface member is resolved does not run the `#modify` of the interface: the call resolves the interface member first (`resolve_impl_template_member`)
 - [ ] Overloaded polymorphic interface procedures are "not supported yet"
 - [ ] `#modify` on a procedure with an instance parameter `$G: X` is "not supported yet": the `#modify` block has no variable for an instance
 - [ ] The shared type dependency test is on names (`find_independent_decls`, `check/shared_types.odin`): after a `#load`, an `#insert` or a bare `#import` that names the parameters, every name that the interface file does not declare makes a shared type one per instance, also names of other modules

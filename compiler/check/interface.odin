@@ -1074,7 +1074,6 @@ resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie
         e.type = types.t_invalid
         return
     }
-    // @Incomplete: a call in the impl that is checked before this member does not run the #modify.
     if itmpl.modify != nil {
         ptmpl.modify = itmpl.modify
         ptmpl.modify_from = itmpl
@@ -1082,6 +1081,40 @@ resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie
     e.kind = .Poly_Proc
     e.poly_proc = ptmpl
     e.type = types.t_void
+}
+
+// A call of the polymorphic impl procedure tmpl needs the #modify of its interface procedure:
+// resolves the interface member first, which installs it. False when the task yields.
+@(private)
+resolve_impl_template_member :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template) -> bool {
+    inst := tmpl.module != nil ? tmpl.module.instance : nil
+    if inst == nil {
+        return true
+    }
+    ie, found := tmpl.module.export_scope.entities[tmpl.name]
+    if !found {
+        return true
+    }
+    own := ie.kind == .Poly_Proc && ie.poly_proc == tmpl
+    if ie.kind == .Overload_Set {
+        for m in ie.overloads {
+            own ||= m.kind == .Poly_Proc && m.poly_proc == tmpl
+        }
+    }
+    me: ^Entity
+    me, found = inst.export_scope.entities[tmpl.name]
+    if !own || !found {
+        return true
+    }
+    members := me.kind == .Overload_Set ? me.overloads[:] : []^Entity{me}
+    for m in members {
+        if m.state == .Resolved || m == c.active_entity || c.final_pass {
+            continue
+        }
+        yield_entity(c, m)
+        return false
+    }
+    return true
 }
 
 // The polymorphic impl procedure ie has the signature of the interface template itmpl: the same
