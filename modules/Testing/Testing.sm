@@ -56,7 +56,9 @@ testingAddInstance :: (t: *Testing, w: Workspace, interfaceName: string, implNam
 // Collects the @test procedures of w from .Typechecked and adds 'runAllTests :: () -> s64' to w at
 // the first TypecheckedAllWeCan. The runner calls each test without an instance parameter once and
 // each conformance test once for each instance of its interface, prints 'test name(Impl)... ok' or
-// 'FAIL', and returns the count of failed tests. A test must be in the files and strings of w.
+// 'FAIL', and returns the count of failed tests. When an impl has more than one instance of the
+// interface, the import arguments are in the parentheses. A test must be in the files and strings
+// of w.
 testingHandleMessage :: (t: *Testing, w: Workspace, msg: *Message) #compile_time {
     if msg.Workspace != w  return;
     if msg.Kind == .Typechecked {
@@ -89,13 +91,13 @@ runnerText :: (t: *Testing) -> string #compile_time {
             continue;
         }
         if test.Interface == "" {
-            addCall(*code, test.Name, "", "");
+            addCall(*code, test.Name, .{}, false, "");
             continue;
         }
         count := 0;
         for inst: t.Instances {
             if inst.Interface != test.Interface  continue;
-            addCall(*code, test.Name, inst.ImplName, inst.Alias);
+            addCall(*code, test.Name, inst, sharesImpl(t, inst), inst.Alias);
             count += 1;
         }
         if count == 0 {
@@ -110,12 +112,26 @@ runnerText :: (t: *Testing) -> string #compile_time {
     return cast(string) code;
 }
 
-addCall :: (code: *[..] u8, name: string, implName: string, alias: string) #compile_time {
+// True when another instance of the interface of inst has its impl.
+sharesImpl :: (t: *Testing, inst: TestInstance) -> bool #compile_time {
+    for t.Instances {
+        if it.Import != inst.Import && it.Interface == inst.Interface && it.ImplName == inst.ImplName  return true;
+    }
+    return false;
+}
+
+// Prints 'test name(Impl)', or 'test name(<import arguments>)' when the impl has more than one
+// instance of the interface.
+addCall :: (code: *[..] u8, name: string, inst: TestInstance, withArguments: bool, alias: string) #compile_time {
     addText(code, "    print(\"test ");
     addText(code, name);
-    if implName != "" {
+    if withArguments {
         addText(code, "(");
-        addText(code, implName);
+        addArguments(code, inst.Import);
+        addText(code, ")");
+    } else if inst.ImplName != "" {
+        addText(code, "(");
+        addText(code, inst.ImplName);
         addText(code, ")");
     }
     addText(code, "... \");\n    if ");
@@ -123,6 +139,25 @@ addCall :: (code: *[..] u8, name: string, implName: string, alias: string) #comp
     addText(code, "(");
     addText(code, alias);
     addText(code, ") { print(\"ok\\n\"); } else { print(\"FAIL\\n\"); failed += 1; }\n");
+}
+
+// The text between the first '(' and the last ')' of importText, escaped for a string literal.
+addArguments :: (b: *[..] u8, importText: string) #compile_time {
+    first := -1;
+    last  := -1;
+    for 0..<importText.Count {
+        if importText[it] == 40 && first < 0  first = it; // '('
+        if importText[it] == 41  last = it;               // ')'
+    }
+    if first < 0 || last < first {
+        addText(b, importText);
+        return;
+    }
+    for first + 1..<last {
+        c := importText[it];
+        if c == 34 || c == 92  arrayAdd(b, 92); // '"' and '' get a ''
+        arrayAdd(b, c);
+    }
 }
 
 addText :: (b: *[..] u8, s: string) #compile_time {
