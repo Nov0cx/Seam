@@ -641,27 +641,6 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
                 error(c, sw.span, "incomplete switch on %s: missing %s", type_name(subj.type), strings.to_string(b))
             }
         }
-    } else if !is_expr && !sw.is_complete && !has_default && subj_ok && subj_u.kind == .Enum && !subj_u.is_flags && all_const {
-        missing      := make([dynamic]string, context.temp_allocator)
-        missing_vals := make(map[i128]bool, context.temp_allocator)
-        for m in subj_u.members {
-            if !seen_int[m.value] && !missing_vals[m.value] {
-                missing_vals[m.value] = true
-                append(&missing, m.name)
-            }
-        }
-        if len(missing) > 0 {
-            b := strings.builder_make(context.temp_allocator)
-            for name, i in missing {
-                if i > 0 {
-                    strings.write_string(&b, ", ")
-                }
-                strings.write_string(&b, "'.")
-                strings.write_string(&b, name)
-                strings.write_byte(&b, '\'')
-            }
-            emit_warning(c, .Incomplete_Switch, sw.span, "switch on %s does not handle %s; add the missing cases or a default 'case;'", type_name(subj.type), strings.to_string(b))
-        }
     } else if is_expr && !has_default && subj_ok {
         if !(subj_u.kind == .Bool && seen_bool[0] && seen_bool[1]) {
             if len(sw.cases) == 0 {

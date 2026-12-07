@@ -402,7 +402,6 @@ if err  reportFatal("bad header");   // unlikely branch, no hint needed
 | `unreachable` | Statement after `return`, `break`, `continue` or an exhaustive terminating `if` / `switch` |
 | `unsigned_compare` | Unsigned integer compared with `0` (`< 0`, `>= 0`, `<= 0` and reversed forms); skipped in generic instantiations |
 | `constant_condition` | Runtime `if` with a constant `bool` condition (suggests `#if`); skipped in generic instantiations and `for true` |
-| `incomplete_switch` | `switch` on a plain `enum` without `#complete` or default `case;` that omits members |
 | `unused_var` | Local variable that is never read, or assigned and never read (excludes `_` and implicit `it` / `itIndex`) |
 | `unused_const` | Local constant declared inside a procedure and never referenced |
 | `unused_param` | Procedure parameter never read (excludes `_`, `#c_call`, `#export`, `#foreign`, `#compiler`, interface impls and procedures used as values) |
