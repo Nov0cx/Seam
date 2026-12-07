@@ -29,20 +29,23 @@ remoteImplFromSpec :: (Spec: Type) -> Code #compile_time {
         info  := cast(*TypeInfoProcedure) member.Type;
         id    := makeIdent(member.Name);
         args  := paramIdents(info);           // [] Code: one ident per param
-        mode  := ifx hasNote(member, "unreliable") then #code .Unreliable else #code .Reliable;
+        unreliable := hasNote(member, "unreliable");
 
         send := #code {
-            w := `Net.beginMessage(#unquote(mode));
+            w := beginMessage();               // a message buffer in temp storage
             write(w, `CallID.#unquote(id));
             #unquote(..map(args, (a: Code) -> Code { return #code write(w, #unquote(a)); }));
         };
 
+        // `connection (TCP), `datagrams (UDP) and `server are the state of the impl.
         body: Code;
-        if !info.ReturnTypes.Count {
-            body = #code { #unquote(send); `Net.send(w); };
+        if !info.ReturnTypes.Count && unreliable {
+            body = #code { #unquote(send); `Net.sendTo(`datagrams, `server, messageBytes(w)); };
+        } else if !info.ReturnTypes.Count {
+            body = #code { #unquote(send); `Net.send(`connection, messageBytes(w)); };
         } else {
             R := info.ReturnTypes[0];
-            body = #code { #unquote(send); r := `Net.callAndWait(w); return read(r, #unquote(R)); };
+            body = #code { #unquote(send); r := callAndWait(`Net, `connection, w); return read(r, #unquote(R)); };
         }
 
         if hasNote(member, "cached") {
@@ -61,4 +64,58 @@ remoteImplFromSpec :: (Spec: Type) -> Code #compile_time {
 
 specHash :: (Spec: Type) -> u32 #compile_time {
     return hash(typeToStringFull(Spec));    // includes notes
+}
+
+// The runtime side of the generated code: a message is a call ID and its arguments as bytes.
+Message :: struct {
+    Bytes: [..] u8;
+}
+
+// A reply that read takes values from.
+Reader :: struct {
+    Bytes:    [] u8;
+    Position: s64;
+}
+
+beginMessage :: () -> *Message {
+    m := new(Message, allocator = TEMP);
+    m.Bytes.Allocator = TEMP;
+    return m;
+}
+
+messageBytes :: (m: *Message) -> [] u8 {
+    return m.Bytes;
+}
+
+write :: (m: *Message, value: $T) {
+    bytes := (cast(*u8) *value)[0..<sizeOf(T)];
+    for bytes  arrayAdd(*m.Bytes, it);
+}
+
+read :: (r: *Reader, $T: Type) -> T {
+    value: T;
+    bytes := (cast(*u8) *value)[0..<sizeOf(T)];
+    for * bytes  it.* = r.Bytes[r.Position + itIndex];
+    r.Position += sizeOf(T);
+    return value;
+}
+
+// Sends the call and waits for the reply: an s64 size, then the bytes. The reply is in temp storage.
+callAndWait :: ($N: #interface "Net", s: *N.Socket, m: *Message) -> *Reader {
+    N.send(s, messageBytes(m));
+    size: s64;
+    receiveExactly(N, s, (cast(*u8) *size)[0..<8]);
+    r := new(Reader, allocator = TEMP);
+    r.Bytes = newArray(size, u8, allocator = TEMP);
+    receiveExactly(N, s, r.Bytes);
+    return r;
+}
+
+receiveExactly :: ($N: #interface "Net", s: *N.Socket, buffer: [] u8) {
+    done := 0;
+    for done < buffer.Count {
+        n, err := N.receive(s, buffer[done..<buffer.Count]);
+        if err != .None  return;
+        done += n;
+    }
 }

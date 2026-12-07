@@ -1364,8 +1364,8 @@ profileScope :: (name := "", loc := #caller_location) #expand {
 }
 
 readOrReturn :: (path: string) #expand {
-    `data, `ok := readEntireFile(path);
-    if !`ok { logError("couldn't read %", path); `return; }
+    `data, `err := Files.readEntireFile(path);   // Files :: #import "Fs"(impl = "OS");
+    if `err != .None { logError("couldn't read %: %", path, `err); `return; }
 }
 ```
 
