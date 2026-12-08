@@ -60,6 +60,9 @@ Any_Node :: union {
     // Parts
     ^Field,
     ^Note,
+
+    // Inserted code
+    ^Type_Ref,
 }
 
 File :: struct {
@@ -375,6 +378,12 @@ Note :: struct {
     using node: Node,
     name:       string,
     args:       []^Node,
+}
+
+// A type that #unquote spliced into inserted code. type is the ^types.Type.
+Type_Ref :: struct {
+    using node: Node,
+    type:       rawptr,
 }
 
 new_node :: proc($T: typeid, span: source.Span, allocator := context.allocator) -> ^T {

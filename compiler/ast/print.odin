@@ -422,6 +422,8 @@ write :: proc(p: ^Printer, n: ^Node, depth: int) {
         if v.args != nil {
             group(p, v.args, depth)
         }
+    case ^Type_Ref:
+        str(p, "(type)")
     }
 }
 
