@@ -42,10 +42,11 @@ Poly_Struct_Template :: struct {
     file_scope: ^Scope,
     scope:      ^Scope,
     module:     ^Module,
-    no_copy:    bool,
-    c_layout:   bool,
-    opaque:     bool, // the impl struct of a polymorphic opaque type of its interface
-    params:     []Poly_Struct_Param,
+    no_copy:         bool,
+    c_layout:        bool,
+    opaque:          bool, // the impl struct of a polymorphic opaque type of its interface
+    is_file_private: bool,
+    params:          []Poly_Struct_Param,
     instances:  [dynamic]Poly_Struct_Instance,
 }
 
@@ -78,6 +79,7 @@ Poly_Proc_Template :: struct {
     modify_from:     ^Poly_Proc_Template,
     // The interface names of the instance parameters '$G: X', in order. Only under intercept.
     instance_params: []string,
+    is_exported:     bool,
 }
 
 @(private)
@@ -676,6 +678,7 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
         t.symbol_name = sym_name
         record_type_instance(c, t, tmpl.module)
         t.no_copy = tmpl.no_copy
+        t.is_file_private = tmpl.is_file_private
         if tmpl.opaque {
             t.opaque_owner = tmpl.module
         }
@@ -1891,6 +1894,18 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     ptype, inst_scope := check_instance_signature(c, tmpl, args, inst_lit.type)
     if c.yielded {
         return nil
+    }
+    if tmpl.is_exported {
+        saved_file := c.file
+        c.file = tmpl.file
+        allowed := make(map[^types.Type]bool, context.temp_allocator)
+        for arg in args {
+            if arg.is_type {
+                collect_file_private_types(c, arg.type, &allowed)
+            }
+        }
+        check_exported_proc_results(c, inst_lit.type, ptype, &allowed)
+        c.file = saved_file
     }
     if c.diags.error_count > err_before && call_file != nil {
         diag.add(c.diags, .Note, call_file, call_span, "in instantiation of '%s'", disp_name)

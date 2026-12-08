@@ -93,8 +93,9 @@ Type :: struct {
     c_call:       bool,                // Proc: #c_call, no hidden context parameter
     c_variadic:   bool,                // Proc: #c_variadic, C varargs after params
     is_any:       bool,                // built-in Any struct
-    no_copy:      bool,                // Struct, Union (#no_copy)
-    opaque_owner: rawptr,              // Struct, Union: the impl module of an opaque interface type; other code uses only pointers to it
+    no_copy:         bool,                // Struct, Union (#no_copy)
+    is_file_private: bool,                // Struct, Union, Enum, Distinct: declared under #scope_file
+    opaque_owner:    rawptr,              // Struct, Union: the impl module of an opaque interface type; other code uses only pointers to it
     name:         string,              // primitives, structs, unions and enums
     symbol_name:  string,              // stable mangled name for IR and LLVM (polymorphic instances)
     elem:         ^Type,               // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum

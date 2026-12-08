@@ -259,6 +259,8 @@ main :: () {
 | `#scope_file` | Following declarations are file-private |
 | `#scope_export` | Following declarations are exported (default) |
 
+An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside a pointer, relative pointer, array, slice, dynamic array, procedure type or polymorphic struct argument. A `#scope_file` procedure can return `#scope_file` types. An exported procedure can return a `#scope_file` procedure as a value when its signature contains no `#scope_file` types.
+
 **Operator precedence.** The levels follow Odin. Binary operators are left-associative.
 
 | Level | Operators |
@@ -1171,8 +1173,9 @@ NoteArg  :: struct { Name: string; Value: Any; }   // name is empty for a positi
 | `#unquote(x)` | Inside `#code`: splice a `Code`, constant, `Type` or identifier |
 | `#unquote(..list)` | Splice a list |
 | `compilerGetNodes(code)` | Read the tree |
+| `compilerGetCode(node)` | The `Code` of a node |
 | `codeRewrite(code, visitor)` | Return a new `Code` with nodes replaced. `codeRewrite(code, data, visitor)` also passes `data` to the visitor |
-| `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock` | Build nodes directly |
+| `makeIdent`, `makeLiteral`, `makeCall`, `makeProcedure`, `makeBlock` | Build nodes directly |
 | `TypedCode` parameter | Typechecked in the caller's scope first, so nodes carry `.Type` |
 
 Identifiers in a quasi-quote resolve where the `#code` is written, unless backticked to resolve at the insertion site (Jai macro hygiene).
@@ -1185,7 +1188,7 @@ Identifiers in a quasi-quote resolve where the `#code` is written, unless backti
 | Constant | A `#code` without `#unquote` is a constant. A `#code` with `#unquote` is allowed only in compile-time code |
 | `#insert` operand | A constant `string` or `Code`, usually `#run f()` |
 | Position | In a procedure body the statements go into the current scope. At file scope the code can contain only what file scope allows. In an expression the code must be one expression |
-| `#unquote(x)` | A `Code` splices its tree. An integer, float, `bool` or `string` value becomes a literal. A `Type` becomes the type. `#unquote(..list)` with a `[] Code` splices each element into a list of statements, arguments or enum members. In a declaration name or after `.`, the `Code` must be one identifier. `#unquote` outside `#code` is an error |
+| `#unquote(x)` | A `Code` or a `*CodeNode` splices its tree. An integer, float, `bool` or `string` value becomes a literal. A `Type` becomes the type. `#unquote(..list)` with a `[] Code` splices each element into a list of statements, arguments or enum members. In a declaration name or after `.`, the `Code` must be one identifier. `#unquote` outside `#code` is an error |
 | Hygiene | A name without backtick in inserted `Code` resolves first among the declarations of the same insertion, then in the scope of its `#code`. A declaration without backtick is visible only to the code of the same insertion. A backticked name resolves, and a backticked declaration is declared, at the insertion site |
 | Locals | A `#code` cannot use the local variables of the procedure around it (no closures). Use `#unquote` to splice their values |
 | Strings | `#insert "string"` has no hygiene: all names resolve at the insertion site |
@@ -1195,11 +1198,105 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
     return codeRewrite(body, (n: *CodeNode) -> *CodeNode #compile_time {
         if n.Kind != .BinaryOperator  return n;
         op := cast(*CodeBinaryOperator) n;
-        if !isInteger(op.Type) || op.OperatorType != #char "+"  return n;
+        if !isInteger(op.Type) || op.OperatorType != .Add  return n;
         return compilerGetNodes(#code addChecked(#unquote(op.Left), #unquote(op.Right), `loc));
     });
 }
 ```
+
+**Code nodes.** `compilerGetNodes(code)` gives the tree of a `Code` value as `CodeNode` structs of the `Compiler` module. There is one struct for each kind of syntax node, with the parts of that node. Cast a `*CodeNode` to the struct for its `Kind`.
+
+```
+CodeNodeKind :: enum u32 { Ident; Literal; Unary; Binary; Paren; Call; FieldValue; Spread; Index; Selector; Deref;
+                           OrBranch; OrElse; ImplicitSelector; CompoundLiteral; Cast; Ifx; Switch; Procedure;
+                           ProcedureType; StructType; EnumType; ArrayType; RelativePointerType; VariadicType;
+                           Poly; Directive; Block; ExpressionStatement; Declaration; Assign; If; CaseClause;
+                           For; Return; Defer; Branch; Using; PushContext; Backtick; Field; Note; TypeReference; }
+
+CodeOperator :: enum u32 { None; Add; Subtract; Multiply; Divide; Modulo; BitAnd; BitOr; BitXor; ShiftLeft; ShiftRight;
+                           Equal; NotEqual; Less; LessEqual; Greater; GreaterEqual; LogicalAnd; LogicalOr;
+                           Negate; Not; BitNot; AddressOf; Autocast; Backtick; Range; RangeExclusive; RangeInclusive;
+                           OrReturn; OrBreak; Assign; AddAssign; SubtractAssign; MultiplyAssign; DivideAssign;
+                           ModuloAssign; BitAndAssign; BitOrAssign; BitXorAssign; ShiftLeftAssign; ShiftRightAssign; }
+LiteralKind  :: enum u32 { Integer; Float; String; Bool; Null; }
+BranchHint   :: enum u32 { None; Likely; Unlikely; }
+
+CodeNode :: struct { Kind: CodeNodeKind; Location: SourceCodeLocation;
+                     Type: Type; }                       // null except in TypedCode
+CodeIdent               :: struct { using Base: CodeNode; Name: string; Backtick: bool; }
+CodeLiteral             :: struct { using Base: CodeNode; LiteralKind: LiteralKind; Text: string; }  // Text: the source text
+CodeUnaryOperator       :: struct { using Base: CodeNode; OperatorType: CodeOperator; Expression: *CodeNode; }
+CodeBinaryOperator      :: struct { using Base: CodeNode; OperatorType: CodeOperator; Left: *CodeNode; Right: *CodeNode; }
+CodeParen               :: struct { using Base: CodeNode; Expression: *CodeNode; }
+CodeCall                :: struct { using Base: CodeNode; Procedure: *CodeNode; Arguments: [] *CodeNode;
+                                    TrailingBlock: *CodeBlock; }
+CodeFieldValue          :: struct { using Base: CodeNode; Name: *CodeNode; Value: *CodeNode; }    // name = value
+CodeSpread              :: struct { using Base: CodeNode; Expression: *CodeNode; }                // ..x
+CodeIndex               :: struct { using Base: CodeNode; Expression: *CodeNode; Index: *CodeNode; }
+CodeSelector            :: struct { using Base: CodeNode; Expression: *CodeNode; Field: *CodeNode; }
+CodeDeref               :: struct { using Base: CodeNode; Expression: *CodeNode; }                // p.*
+CodeOrBranch            :: struct { using Base: CodeNode; OperatorType: CodeOperator; Expression: *CodeNode; }
+CodeOrElse              :: struct { using Base: CodeNode; Expression: *CodeNode; Fallback: *CodeNode; }
+CodeImplicitSelector    :: struct { using Base: CodeNode; Name: *CodeIdent; }                     // .NAME
+CodeCompoundLiteral     :: struct { using Base: CodeNode; TypeExpression: *CodeNode; Elements: [] *CodeNode; IsArray: bool; }
+CodeCast                :: struct { using Base: CodeNode; TypeExpression: *CodeNode; Expression: *CodeNode; }
+CodeIfx                 :: struct { using Base: CodeNode; Condition: *CodeNode; Then: *CodeNode; Else: *CodeNode;
+                                    IsStatic: bool; Hint: BranchHint; }
+CodeSwitch              :: struct { using Base: CodeNode; Subject: *CodeNode; Cases: [] *CodeCaseClause; IsComplete: bool; }
+CodeProcedure           :: struct { using Base: CodeNode; Header: *CodeProcedureType; Block: *CodeBlock; }
+CodeProcedureType       :: struct { using Base: CodeNode; Parameters: [] *CodeField; Results: [] *CodeField;
+                                    Directives: [] *CodeDirective; Notes: [] *CodeNote; }
+CodeStructType          :: struct { using Base: CodeNode; IsUnion: bool; PolymorphicParameters: [] *CodeField;
+                                    Directives: [] *CodeDirective; Members: [] *CodeNode; HasBody: bool; }
+CodeEnumType            :: struct { using Base: CodeNode; IsFlags: bool; Backing: *CodeNode; Members: [] *CodeNode; }
+CodeArrayType           :: struct { using Base: CodeNode; Count: *CodeNode; IsDynamic: bool; Element: *CodeNode; }
+CodeRelativePointerType :: struct { using Base: CodeNode; OffsetType: *CodeNode; Element: *CodeNode; }
+CodeVariadicType        :: struct { using Base: CodeNode; Element: *CodeNode; }
+CodePoly                :: struct { using Base: CodeNode; Name: *CodeIdent; }                     // $T
+CodeDirective           :: struct { using Base: CodeNode; Name: string; Target: *CodeNode; Arguments: [] *CodeNode;
+                                    Parameters: [] *CodeField; Operand: *CodeNode; Block: *CodeBlock;
+                                    Result: *CodeNode; Flag: bool; }
+CodeBlock               :: struct { using Base: CodeNode; Statements: [] *CodeNode; }
+CodeExpressionStatement :: struct { using Base: CodeNode; Expression: *CodeNode; }
+CodeDeclaration         :: struct { using Base: CodeNode; Names: [] *CodeNode; TypeExpression: *CodeNode;
+                                    Values: [] *CodeNode; IsConstant: bool; Directives: [] *CodeDirective;
+                                    Notes: [] *CodeNote; }
+CodeAssign              :: struct { using Base: CodeNode; OperatorType: CodeOperator; Left: [] *CodeNode; Right: [] *CodeNode; }
+CodeIf                  :: struct { using Base: CodeNode; Condition: *CodeNode; Then: *CodeNode; Else: *CodeNode;
+                                    IsStatic: bool; Hint: BranchHint; }
+CodeCaseClause          :: struct { using Base: CodeNode; Values: [] *CodeNode; Statements: [] *CodeNode; Hint: BranchHint; }
+CodeFor                 :: struct { using Base: CodeNode; Names: [] *CodeIdent; ByPointer: bool; Reverse: bool;
+                                    ReverseIf: *CodeNode; Iterator: *CodeNode; Body: *CodeNode; }
+CodeReturn              :: struct { using Base: CodeNode; Results: [] *CodeNode; }
+CodeDefer               :: struct { using Base: CodeNode; Statement: *CodeNode; IsErrdefer: bool; }
+CodeBranch              :: struct { using Base: CodeNode; IsContinue: bool; }                     // break, continue
+CodeUsing               :: struct { using Base: CodeNode; Statement: *CodeNode; }
+CodePushContext         :: struct { using Base: CodeNode; Expression: *CodeNode; Block: *CodeBlock; }
+CodeBacktick            :: struct { using Base: CodeNode; Statement: *CodeNode; }                 // `defer, `return
+CodeField               :: struct { using Base: CodeNode; Name: *CodeIdent; IsPolymorphic: bool; IsUsing: bool;
+                                    TypeExpression: *CodeNode; DefaultValue: *CodeNode; }
+CodeNote                :: struct { using Base: CodeNode; Name: string; Arguments: [] *CodeNode; }
+CodeTypeReference       :: struct { using Base: CodeNode; Referenced: Type; }                     // a spliced Type
+```
+
+A `for` range such as `0..<n` is a `CodeBinaryOperator` with `RangeExclusive` (`..=` is `RangeInclusive`, `..` is `Range`). A `switch` is a `CodeIf` with a `CodeSwitch` condition.
+
+| Procedure (all `#compile_time`, `Compiler` module) | Purpose |
+| --- | --- |
+| `compilerGetNodes(code: Code) -> *CodeNode` | The tree of `code`. Its memory belongs to the `#run`. A `Code` of a block gives a `CodeBlock` |
+| `compilerGetCode(node: *CodeNode) -> Code` | The `Code` of a node and its children |
+| `codeRewrite(code: Code, visitor: (*CodeNode) -> *CodeNode) -> Code` | Calls `visitor` for each node, children first, and gives the `Code` of the result. When the visitor returns its argument, the node stays |
+| `codeRewrite(code: Code, data: *$T, visitor: (*CodeNode, *T) -> *CodeNode) -> Code` | The same; the visitor also gets `data` |
+| `makeIdent(name: string) -> Code` | A name. It resolves at the insertion site, as a backticked name |
+| `makeLiteral(value) -> Code` | A literal of an integer, float, `bool` or `string` value |
+| `makeCall(procedure: Code, arguments: [] Code) -> Code` | A call |
+| `makeBlock(statements: [] Code) -> Code` | A block. An expression becomes an expression statement |
+| `makeProcedure(parameters: [] Code, results: [] Code, body: Code) -> Code` | A procedure literal. Each parameter is a declaration `name: T` or `name := value`; each result is a type |
+
+- A visitor makes new nodes with `#code` or a `make` procedure and `compilerGetNodes`, or changes the nodes it gets. A changed node and its parents become new code. A node that is not changed keeps its hygiene: its names resolve as in the `Code` it came from.
+- A null node, a node that `compilerGetNodes` did not make in this `#run`, and a node of the wrong kind in a part (a statement where an expression must be) are errors at the call.
+
+**`TypedCode`.** `TypedCode` is a built-in type with the same rules as `Code`. It converts implicitly to `Code`. A `TypedCode` parameter of an `#expand` macro is type checked in the caller's scope at the call, before the macro expands. Errors in it are errors at the call. No `#run` executes and no instances are made in this check. Each node that has a value has its type in `Type`. An `#insert` of the code, changed or not, checks it again where it is inserted.
 
 **Interfaces in metaprogramming**
 
@@ -1382,6 +1479,21 @@ readOrReturn :: (path: string) #expand {
 }
 ```
 
+**Macro rules**
+
+| Rule | Detail |
+| --- | --- |
+| Expansion | Each call of an `#expand` procedure puts a copy of its body at the call. The copy is type checked there, so polymorphic and instance parameters are bound for each call |
+| Parameters | A parameter that is not `Code` or `TypedCode` is evaluated once, in order, at the call, as for a procedure. A `Code` parameter gets the argument as code, not evaluated: its names resolve at the call. In the body it is a constant, so `#insert body` and `#run f(body)` can use it |
+| Hygiene | A name without backtick in the body resolves in the scope of the macro declaration. A declaration without backtick is local to the expansion |
+| Backtick | `` `name `` resolves in the caller's scope. `` `name := v `` declares `name` in the caller's scope. A backtick outside an `#expand` body is an error |
+| Results | A macro with results is an expression. `return x` leaves the macro with the value `x` |
+| `` `return `` | Returns from the caller, with the result types of the caller. When the caller is a macro, it leaves that macro. The deferred statements of the macro and of the caller run |
+| `` `defer `` | Runs when the caller's scope ends, not when the macro ends |
+| Nesting | A macro can call macros. More than 64 nested expansions is an error at the call, with the chain of calls |
+| Restrictions | An `#expand` procedure is not a procedure value. It cannot have `#c_call`, `#foreign`, `#export` or `#compile_time` |
+| Errors | An error in an expansion points at the macro code, with a note at the call |
+
 **Caller context (`#caller_context`).** A macro parameter of type `#caller_context` exposes the caller's lexical scope through member access (`c.name`), alongside backtick escapes. The caller passes no argument for it; the compiler binds it at the call site.
 
 ```
@@ -1400,7 +1512,7 @@ main :: () {
 ```
 
 - `c.name` resolves `name` in the caller's scope at the call site, for reading, assigning or taking its address (`*c.value`).
-- Nesting: when a macro with `#caller_context` calls another macro with `#caller_context`, the inner macro's `#caller_context` chains through the outer macro's scope into the outer macro's `#caller_context`. Lookup checks the nearest caller scope first and walks outward through the chain. A macro without `#caller_context` stays hygienic and does not expose its own caller's scope to macros it calls.
+- Nesting: when a macro with `#caller_context` calls another macro with `#caller_context`, the inner macro's `#caller_context` chains through the outer macro's scope into the outer macro's `#caller_context`. Lookup checks the nearest caller scope first and walks outward through the chain. The scopes of a macro in the chain are only the scopes of its expansion, not the scope of its declaration. The last link is the first caller that is not a macro with `#caller_context`; there the lookup uses its full scope, file scope included. A macro without `#caller_context` stays hygienic and does not expose its own caller's scope to macros it calls.
 - `#caller_context` is allowed only as the type of a parameter on an `#expand` macro (at most one per macro). It is compile-time only: `c` cannot be stored in a variable, passed as a value or used with `sizeOf`.
 
 **Custom iteration.** A `forExpansion` macro makes any type iterable, including `*` (by pointer), `<` (reverse) and custom statements such as `remove`:
@@ -1649,12 +1761,14 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
 | Generation handles | None built in; `#creates` / `#destroys` object counts handle lifecycle checks |
 | Generics | Jai polymorphs and `#modify` |
-| Macros | Jai macros: hygienic, backtick escapes |
+| Macros | Jai macros: hygienic, backtick escapes; a macro with results is an expression, `return` leaves the macro and `` `return `` the caller; arguments that are not `Code` are evaluated once (decided 2026-12-08) |
 | Trailing-block macro calls | Yes (allocator blocks) |
 | Notes | Typed arguments: `@range(0, 100)` |
 | `#insert` | Strings and `Code` trees; quasi-quote with `#unquote` |
 | `#insert` in interfaces | Allowed, declarations only |
 | `Code` values | Compile time only; a `#code` without `#unquote` is a constant; inserted `Code` is hygienic, backticked names resolve and declare at the insertion site |
+| Code nodes | `compilerGetNodes` gives one `CodeNode` struct for each kind of syntax node (a full mirror of the syntax tree); operators are the enum `CodeOperator`; `make` procedures give `Code` (decided 2026-12-08) |
+| `TypedCode` | Built-in type with the rules of `Code`; converts implicitly to `Code`; a macro argument is checked in the caller's scope at the call and its nodes carry `Type` (decided 2026-12-08) |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes |
 | Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `#creates` leak checks |
@@ -1722,6 +1836,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#run` determinism | Declared inputs (`CompileTimeCommandLine`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`) are recorded; `#foreign` calls stay allowed, are untracked and prevent caching of the result |
 | `#caller_context` | Parameter type on an `#expand` macro (`c: #caller_context`) that exposes the caller's lexical scope via `c.name` alongside backticks; bound implicitly at the call site; chains across nested macros that declare `#caller_context`; compile-time only (decided 2026-12-06) |
 | Compiler warnings and `#no_warnings` | Warnings carry a `lower_snake_case` tag (`[unused_var]`, `[self_assign]`, ...); `#no_warnings` / `#no_warnings("name", ...)` disables warnings on a procedure, statement, declaration, block or rest of file; `-Werror` treats warnings as errors and `-no-warnings` suppresses them; unused non-call expression statements are a warning (`unused_expr`) with assignment typo hints (decided 2026-12-06) |
+| `#scope_file` return types | An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside compound types or polymorphic struct arguments; a `#scope_file` procedure can return `#scope_file` types, and an exported procedure can return a `#scope_file` procedure value when its signature contains no `#scope_file` types (decided 2026-12-08) |
 
 **Open**
 

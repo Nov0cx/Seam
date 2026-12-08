@@ -1118,6 +1118,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
                 return
             }
             tmpl.instance_params = instance_params
+            tmpl.is_exported = e.owner == nil && !e.is_file_private
             if is_operator || e.overload_set != nil {
                 tmpl.symbol_base = poly_overload_base(e)
             }
@@ -1140,6 +1141,9 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         e.type = info.type
         if declared != nil && declared != e.type {
             error(c, d.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(e.type))
+        }
+        if (e.owner == nil && !e.is_file_private) || info.export_name != "" {
+            check_exported_proc_results(c, lit.type, info.type)
         }
         if is_operator || e.overload_set != nil {
             name_overload(e, info)
@@ -1170,6 +1174,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             if tmpl != nil {
                 tmpl.span = e.span
                 tmpl.opaque = is_impl_opaque(e)
+                tmpl.is_file_private = e.is_file_private
                 e.kind = .Poly_Struct
                 e.poly_struct = tmpl
                 e.type = types.t_void
@@ -1191,6 +1196,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         }
         if t.kind == .Enum {
             t.span = e.span
+            t.is_file_private = e.is_file_private
         }
         e.kind = .Type
         e.type = t
@@ -1203,6 +1209,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             }
             if v.flag && t.kind == .Distinct {
                 t.span = e.span
+                t.is_file_private = e.is_file_private
             }
             e.kind = .Type
             e.type = t
@@ -1662,6 +1669,111 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
     return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call, c_variadic = c_variadic)
 }
 
+// First #scope_file named type contained in t, or nil.
+// Skips types in allowed (polymorphic type arguments supplied by the caller).
+@(private)
+find_file_private_type :: proc(c: ^Checker, t: ^types.Type, allowed: ^map[^types.Type]bool = nil) -> ^types.Type {
+    if t == nil || t.kind == .Invalid {
+        return nil
+    }
+    if t.is_file_private {
+        if allowed != nil && allowed[t] {
+            return nil
+        }
+        return t
+    }
+    #partial switch t.kind {
+    case .Pointer, .Array, .Slice, .Dynamic_Array:
+        return find_file_private_type(c, t.elem, allowed)
+    case .Relative_Ptr:
+        if priv := find_file_private_type(c, t.elem, allowed); priv != nil {
+            return priv
+        }
+        return find_file_private_type(c, t.offset_type, allowed)
+    case .Proc:
+        for p in t.params {
+            if priv := find_file_private_type(c, p, allowed); priv != nil {
+                return priv
+            }
+        }
+        for r in t.results {
+            if priv := find_file_private_type(c, r, allowed); priv != nil {
+                return priv
+            }
+        }
+    case .Tuple:
+        for r in t.results {
+            if priv := find_file_private_type(c, r, allowed); priv != nil {
+                return priv
+            }
+        }
+    case .Struct, .Union:
+        if origin, ok := c.poly_struct_origins[t]; ok {
+            for arg in origin.args {
+                if arg.is_type {
+                    if priv := find_file_private_type(c, arg.type, allowed); priv != nil {
+                        return priv
+                    }
+                }
+            }
+        }
+    }
+    return nil
+}
+
+// Collects all #scope_file named types appearing in t into out.
+@(private)
+collect_file_private_types :: proc(c: ^Checker, t: ^types.Type, out: ^map[^types.Type]bool) {
+    if t == nil || t.kind == .Invalid {
+        return
+    }
+    if t.is_file_private {
+        out[t] = true
+    }
+    #partial switch t.kind {
+    case .Pointer, .Array, .Slice, .Dynamic_Array:
+        collect_file_private_types(c, t.elem, out)
+    case .Relative_Ptr:
+        collect_file_private_types(c, t.elem, out)
+        collect_file_private_types(c, t.offset_type, out)
+    case .Proc:
+        for p in t.params {
+            collect_file_private_types(c, p, out)
+        }
+        for r in t.results {
+            collect_file_private_types(c, r, out)
+        }
+    case .Tuple:
+        for r in t.results {
+            collect_file_private_types(c, r, out)
+        }
+    case .Struct, .Union:
+        if origin, ok := c.poly_struct_origins[t]; ok {
+            for arg in origin.args {
+                if arg.is_type {
+                    collect_file_private_types(c, arg.type, out)
+                }
+            }
+        }
+    }
+}
+
+// Rejects #scope_file named types in the return types of an exported procedure.
+@(private)
+check_exported_proc_results :: proc(c: ^Checker, pt: ^ast.Proc_Type, ptype: ^types.Type, allowed: ^map[^types.Type]bool = nil) {
+    if ptype == nil || ptype.kind != .Proc {
+        return
+    }
+    for r, i in ptype.results {
+        priv := find_file_private_type(c, r, allowed)
+        if priv == nil {
+            continue
+        }
+        span := i < len(pt.results) ? pt.results[i].span : pt.span
+        error(c, span, "exported procedure cannot return #scope_file type '%s'", type_name(priv))
+    }
+}
+
 // name :: (...) #compile_time #compiler; a procedure of the Compiler module that the compiler implements.
 @(private)
 resolve_compiler_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, declared: ^types.Type) {
@@ -1717,6 +1829,9 @@ resolve_compiler_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, decla
     e.type = t
     if declared != nil && declared != t {
         error(c, e.decl.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(t))
+    }
+    if e.owner == nil && !e.is_file_private {
+        check_exported_proc_results(c, pt, t)
     }
     if e.overload_set != nil {
         name_overload(e, info)
@@ -1787,6 +1902,9 @@ resolve_foreign_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, declar
     e.type = t
     if declared != nil && declared != t {
         error(c, e.decl.type.span, "the type %s does not match the procedure type %s", type_name(declared), type_name(t))
+    }
+    if e.owner == nil && !e.is_file_private {
+        check_exported_proc_results(c, pt, t)
     }
     if e.overload_set != nil {
         name_overload(e, info)

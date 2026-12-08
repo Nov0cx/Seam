@@ -662,3 +662,83 @@ check_only_poly_instances :: proc(t: ^testing.T) {
         testing.expect(t, found_u16 && found_s64)
     }
 }
+
+@(test)
+scope_file_return_types :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+
+    root := make_temp_project(t, "scope_file_ret", {
+        {
+            "ok.sm",
+            `
+PublicBox :: struct ($T: Type) { V: T; }
+PublicWrap :: struct { Inner: PrivateStruct; }
+
+#scope_file
+PrivateStruct :: struct { X: s32; }
+PrivateUnion :: union { A: s32; B: f32; }
+PrivateEnum :: enum u8 { A; B; }
+PrivateDistinct :: #type,distinct s32;
+PrivateBox :: struct ($T: Type) { V: T; }
+AliasToInt :: s32;
+
+privRetStruct :: () -> PrivateStruct { return .{ X = 1 }; }
+privRetPtr :: () -> *PrivateStruct { return null; }
+privRetProc :: () -> (x: s32) -> s32 { return privFn; }
+privFn :: (x: s32) -> s32 { return x + 1; }
+
+#scope_export
+getPrivFn :: () -> (x: s32) -> s32 { return privFn; }
+takePrivParam :: (p: PrivateStruct) -> s32 { return p.X; }
+retAliasToPublic :: () -> AliasToInt { return 7; }
+retPublicWrap :: () -> PublicWrap { return .{ Inner = privRetStruct() }; }
+id :: (x: $T) -> T { return x; }
+
+main :: () {
+    localHelper :: () -> PrivateStruct { return .{ X = 2 }; }
+    fn := getPrivFn();
+    _ = fn(takePrivParam(localHelper()));
+    _ = retAliasToPublic();
+    _ = retPublicWrap();
+    p := privRetStruct();
+    _ = id(p);
+    _ = id(privRetPtr());
+    _ = privRetProc();
+}
+`,
+        },
+        {"err_struct.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> S { return .{}; }\n"},
+        {"err_union.sm", "#scope_file\nU :: union { X: s32; }\n#scope_export\nf :: () -> U { return .{}; }\n"},
+        {"err_enum.sm", "#scope_file\nE :: enum { A; }\n#scope_export\nf :: () -> E { return .A; }\n"},
+        {"err_distinct.sm", "#scope_file\nD :: #type,distinct s32;\n#scope_export\nf :: () -> D { return cast(D) 0; }\n"},
+        {"err_ptr.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> *S { return null; }\n"},
+        {"err_slice.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> [] S { s: [] S; return s; }\n"},
+        {"err_array.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> [2] S { a: [2] S; return a; }\n"},
+        {"err_dyn_array.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> [..] S { a: [..] S; return a; }\n"},
+        {"err_proc_param.sm", "#scope_file\nS :: struct { X: s32; }\ng :: (s: S) -> s32 { return s.X; }\n#scope_export\nf :: () -> (s: S) -> s32 { return g; }\n"},
+        {"err_proc_ret.sm", "#scope_file\nS :: struct { X: s32; }\ng :: () -> S { return .{}; }\n#scope_export\nf :: () -> () -> S { return g; }\n"},
+        {"err_poly_struct.sm", "#scope_file\nP :: struct ($T: Type) { V: T; }\n#scope_export\nf :: () -> P(s32) { return .{}; }\n"},
+        {"err_poly_arg.sm", "Box :: struct ($T: Type) { V: T; }\n#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> Box(S) { return .{}; }\n"},
+        {"err_poly_proc.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: ($T: Type) -> S { return .{}; }\nmain :: () { _ = f(s32); }\n"},
+        {"err_multi_ret.sm", "#scope_file\nS :: struct { X: s32; }\n#scope_export\nf :: () -> s32, S { return 1, .{}; }\n"},
+        {"err_c_export.sm", "#scope_file\nS :: struct { X: s32; }\nf :: () -> S #c_call #export { return .{}; }\n"},
+    })
+    defer os.remove_all(root)
+
+    expect_project_ok(t, root, "ok.sm")
+    expect_project_error(t, root, "err_struct.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_union.sm", "exported procedure cannot return #scope_file type 'U'")
+    expect_project_error(t, root, "err_enum.sm", "exported procedure cannot return #scope_file type 'E'")
+    expect_project_error(t, root, "err_distinct.sm", "exported procedure cannot return #scope_file type 'D'")
+    expect_project_error(t, root, "err_ptr.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_slice.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_array.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_dyn_array.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_proc_param.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_proc_ret.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_poly_struct.sm", "exported procedure cannot return #scope_file type 'P(s32)'")
+    expect_project_error(t, root, "err_poly_arg.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_poly_proc.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_multi_ret.sm", "exported procedure cannot return #scope_file type 'S'")
+    expect_project_error(t, root, "err_c_export.sm", "exported procedure cannot return #scope_file type 'S'")
+}

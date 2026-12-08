@@ -3233,6 +3233,7 @@ check_struct_type :: proc(c: ^Checker, v: ^ast.Struct_Type, e: ^Entity) -> ^type
         t.file = c.file
         t.span = e != nil ? e.span : v.span
         if e != nil {
+            t.is_file_private = e.is_file_private
             e.kind = .Type
             e.type = t
             wake_entity_waiters(c, e)
