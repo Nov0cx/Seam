@@ -84,31 +84,31 @@ Enum_Member :: struct {
 }
 
 Type :: struct {
-    kind:         Kind,
-    size:         int,
-    align:        int,
-    signed:       bool,                // Int
-    is_flags:     bool,                // Enum (enum_flags)
-    is_variadic:  bool,                // Proc (last param is variadic ..T, stored as [] T)
-    c_call:       bool,                // Proc: #c_call, no hidden context parameter
-    c_variadic:   bool,                // Proc: #c_variadic, C varargs after params
-    is_any:       bool,                // built-in Any struct
+    kind:            Kind,
+    size:            int,
+    align:           int,
+    signed:          bool,                // Int
+    is_flags:        bool,                // Enum (enum_flags)
+    is_variadic:     bool,                // Proc (last param is variadic ..T, stored as [] T)
+    c_call:          bool,                // Proc: #c_call, no hidden context parameter
+    c_variadic:      bool,                // Proc: #c_variadic, C varargs after params
+    is_any:          bool,                // built-in Any struct
     no_copy:         bool,                // Struct, Union (#no_copy)
     is_file_private: bool,                // Struct, Union, Enum, Distinct: declared under #scope_file
     opaque_owner:    rawptr,              // Struct, Union: the impl module of an opaque interface type; other code uses only pointers to it
-    name:         string,              // primitives, structs, unions and enums
-    symbol_name:  string,              // stable mangled name for IR and LLVM (polymorphic instances)
-    elem:         ^Type,               // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
-    offset_type:  ^Type,               // Relative_Ptr: signed integer offset type (default s32)
-    len:          int,                 // Array
-    fields:       []Field,             // Struct, Union
-    members:      []Enum_Member,       // Enum
-    notes:        []Note,              // Struct, Union, Enum, Distinct: the notes of the declaration
-    params:       []^Type,             // Proc
-    results:      []^Type,             // Proc, Tuple
-    complete:     bool,                // false while a struct or union lays out its fields
-    file:         ^source.Source_File, // declaration file for Struct, Union, Enum, Distinct; nil for built-ins
-    span:         source.Span,
+    name:            string,              // primitives, structs, unions and enums
+    symbol_name:     string,              // stable mangled name for IR and LLVM (polymorphic instances)
+    elem:            ^Type,               // Pointer, Relative_Ptr, Array, Slice; the backing type of an Enum
+    offset_type:     ^Type,               // Relative_Ptr: signed integer offset type (default s32)
+    len:             int,                 // Array
+    fields:          []Field,             // Struct, Union
+    members:         []Enum_Member,       // Enum
+    notes:           []Note,              // Struct, Union, Enum, Distinct: the notes of the declaration
+    params:          []^Type,             // Proc
+    results:         []^Type,             // Proc, Tuple
+    complete:        bool,                // false while a struct or union lays out its fields
+    file:            ^source.Source_File, // declaration file for Struct, Union, Enum, Distinct; nil for built-ins
+    span:            source.Span,
 }
 
 POINTER_SIZE :: 8
@@ -237,6 +237,10 @@ _t_code_handle := Type{kind = .Int, name = "s64", size = 8, align = 8, signed = 
 @(private)
 _t_code := Type{kind = .Distinct, name = "Code", elem = &_t_code_handle, size = 8, align = 8, complete = true}
 t_code := &_t_code
+// #caller_context: the type of a macro parameter that names the scope of the caller. It has no values.
+@(private)
+_t_caller_context := Type{kind = .Distinct, name = "#caller_context", elem = &_t_void, complete = true}
+t_caller_context := &_t_caller_context
 @(private)
 _t_untyped_int := Type{kind = .Untyped_Int, name = "untyped int", complete = true}
 t_untyped_int := &_t_untyped_int

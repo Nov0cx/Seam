@@ -2,6 +2,7 @@
 package check
 
 import "core:fmt"
+import "core:strings"
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
@@ -12,16 +13,17 @@ MAX_EXPANSION_DEPTH :: 64
 
 // The expansion of one call of an #expand procedure.
 Expansion :: struct {
-    call:    ^ast.Call,
-    info:    ^Proc_Info,  // the macro; for a polymorphic macro, its instance
-    body:    []^ast.Node, // the copied statements, checked in the scope of the call
-    mark:    int,
-    params:  []^Entity, // the parameters in the order of the macro; nil for an unnamed one
-    results: []^types.Type,
-    caller:  ^Scope,     // the scope of the call
-    parent:  ^Expansion, // the expansion that has the call, or nil
-    depth:   int,
-    name:    string, // the name of the macro at the call
+    call:          ^ast.Call,
+    info:          ^Proc_Info,  // the macro; for a polymorphic macro, its instance
+    body:          []^ast.Node, // the copied statements, checked in the scope of the call
+    mark:          int,
+    params:        []^Entity, // the parameters in the order of the macro; nil for an unnamed one
+    results:       []^types.Type,
+    caller:        ^Scope,     // the scope of the call
+    parent:        ^Expansion, // the expansion that has the call, or nil
+    depth:         int,
+    name:          string,  // the name of the macro at the call
+    context_param: ^Entity, // the #caller_context parameter, or nil
 }
 
 // The macro that the call v calls after its check, or nil.
@@ -202,6 +204,7 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     // The parameters: hygienic names of the expansion in the scope of the call.
     plan := c.out.call_plans[v]
     exp.params = make([]^Entity, len(info.lit.type.params), c.allocator)
+    exp.context_param = nil
     for f, i in info.lit.type.params {
         if f.name == nil {
             continue
@@ -217,7 +220,11 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
         e.state = .Resolved
         e.used = true
         e.kind = .Var
-        if types.is_code(e.type) {
+        if e.type == types.t_caller_context {
+            e.kind = .Const
+            e.value = i128(0)
+            exp.context_param = e
+        } else if types.is_code(e.type) {
             e.kind = .Const
             e.value = i128(0)
             if d, is_dir := plan_arg(plan, i).derived.(^ast.Directive); is_dir && d.name == "code" {
@@ -370,5 +377,84 @@ check_macro_directives :: proc(c: ^Checker, pt: ^ast.Proc_Type) {
         case "c_call", "foreign", "export", "compile_time":
             error(c, d.span, "an #expand procedure cannot be #%s", d.name)
         }
+    }
+}
+
+@(private)
+is_caller_context_syntax :: proc(n: ^ast.Node) -> bool {
+    d, is_dir := n.derived.(^ast.Directive)
+    return is_dir && d.name == "caller_context"
+}
+
+// c.name of a #caller_context parameter c: the declaration of name at the call of the macro.
+@(private)
+check_context_member :: proc(c: ^Checker, v: ^ast.Selector, field: ^ast.Ident) -> Operand {
+    base := c.out.uses[v.expr.derived.(^ast.Ident)] if is_ident(v.expr) else nil
+    exp  := c.expansion
+    for exp != nil && (base == nil || exp.context_param != base) {
+        exp = exp.parent
+    }
+    if exp == nil {
+        error(c, v.span, "the #caller_context parameter is not bound here")
+        return invalid()
+    }
+    first    := exp
+    e, scope := lookup_caller_context(c, exp, field.name)
+    if e == nil {
+        if scope != nil && can_wait_for_name(c) {
+            yield_name(c, scope, field.name)
+            return invalid()
+        }
+        // The macros of the chain, the nearest first.
+        names := strings.builder_make(context.temp_allocator)
+        count := 0
+        for p := first; p != nil; p = p.parent {
+            fmt.sbprintf(&names, "%s'%s'", count > 0 ? ", " : "", p.name)
+            count += 1
+            if p.parent == nil || p.parent.context_param == nil {
+                break
+            }
+        }
+        error(c, field.span, "'%s' is not declared at the call%s of %s", field.name, count > 1 ? "s" : "", strings.to_string(names))
+        return invalid()
+    }
+    c.out.uses[field] = e
+    c.out.module_selectors[v] = e
+    return entity_operand(c, e, field)
+}
+
+@(private)
+is_ident :: proc(n: ^ast.Node) -> bool {
+    _, ok := n.derived.(^ast.Ident)
+    return ok
+}
+
+// The lookup of c.name, from the call of the expansion exp outward. A caller that is a macro with a
+// #caller_context parameter gives only the declarations of its expansion and then its own caller.
+// The first other caller gives its full scope. scope is the scope of a full lookup, for a wait.
+@(private)
+lookup_caller_context :: proc(c: ^Checker, exp: ^Expansion, name: string) -> (e: ^Entity, scope: ^Scope) {
+    exp := exp
+    for {
+        p := exp.parent
+        if p == nil {
+            return lookup(exp.caller, name).entity, exp.caller
+        }
+        key := fmt.tprintf("%s`%d", name, p.mark)
+        if p.context_param == nil {
+            if r := lookup(exp.caller, key); r.entity != nil {
+                return r.entity, nil
+            }
+            return lookup(p.info.scope, name).entity, p.info.scope
+        }
+        for s := exp.caller; s != nil; s = s.parent {
+            if found, ok := s.entities[key]; ok {
+                return found, nil
+            }
+            if s == p.caller {
+                break
+            }
+        }
+        exp = p
     }
 }

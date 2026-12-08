@@ -954,6 +954,12 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
                 ok = false
                 continue
             }
+            if pt.params[pi].type != nil && is_caller_context_syntax(pt.params[pi].type) {
+                error(c, fv.span, "the call passes no argument for the #caller_context parameter '%s'", name.name)
+                check_expr(c, fv.value, nil)
+                ok = false
+                continue
+            }
             if mapped[pi].present {
                 error(c, name.span, "parameter '%s' is specified more than once", name.name)
                 check_expr(c, fv.value, nil)
@@ -1053,6 +1059,9 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             continue
         }
 
+        for pos_idx < fixed_count && pt.params[pos_idx].type != nil && is_caller_context_syntax(pt.params[pos_idx].type) {
+            pos_idx += 1
+        }
         if pos_idx >= fixed_count {
             error(c, v.span, "too many arguments: expected %d, found %d", num_params, len(v.args))
             check_expr(c, arg, nil)
@@ -1073,7 +1082,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             if mapped[pi].present {
                 continue
             }
-            if pt.params[pi].default_value != nil {
+            if pt.params[pi].default_value != nil || pt.params[pi].type != nil && is_caller_context_syntax(pt.params[pi].type) {
                 continue
             }
             if seen_named && pt.params[pi].name != nil {
@@ -1453,7 +1462,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
     }
 
     for pi in 0 ..< fixed_count {
-        if pt.params[pi].is_poly || mapped[pi].present {
+        if pt.params[pi].is_poly || mapped[pi].present || pt.params[pi].default_value == nil {
             continue
         }
         append(&defaults, runtime_idx[pi])

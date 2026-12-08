@@ -424,6 +424,10 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if v.name == "caller_location" {
             return {mode = .Value, type = c.out.table.t_source_code_location}
         }
+        if v.name == "caller_context" {
+            error(c, n.span, "'#caller_context' is only allowed as the type of a parameter of an #expand procedure")
+            return invalid()
+        }
         if v.name == "library" || v.name == "system_library" {
             error(c, n.span, "'#%s' is only allowed in a constant declaration: 'name :: #%s \"...\";'", v.name, v.name)
             return invalid()
@@ -568,6 +572,10 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     switch e.kind {
     case .Const:
         e.used = true
+        if e.type == types.t_caller_context && use_node != c.selector_base {
+            error(c, use_node.span, "'%s' is a #caller_context parameter; it can only be used as '%s.name'", use_node.name, use_node.name)
+            return invalid()
+        }
         if e.run != nil || e.aggregate {
             return {mode = .Value, type = e.type}
         }
@@ -1583,6 +1591,12 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
                 filled[pi] = true
                 continue
             }
+            if pt.params[pi] == types.t_caller_context {
+                error(c, fv.span, "the call passes no argument for the #caller_context parameter '%s'", name.name)
+                check_expr(c, fv.value, nil)
+                ok = false
+                continue
+            }
             filled[pi] = true
             x := check_expr(c, fv.value, pt.params[pi])
             convert_arg(c, v, &x, pt.params[pi], fv.value)
@@ -1668,6 +1682,9 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
             append(&c_var_args, arg)
             continue
         }
+        for pos_idx < fixed_count && pt.params[pos_idx] == types.t_caller_context {
+            pos_idx += 1
+        }
         if pos_idx >= fixed_count {
             error(c, v.span, "too many arguments: expected %d, found %d", num_params, len(v.args))
             check_expr(c, arg, nil)
@@ -1684,7 +1701,7 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
     defaults := make([dynamic]int)
     if ok {
         for pi in 0 ..< fixed_count {
-            if filled[pi] {
+            if filled[pi] || pt.params[pi] == types.t_caller_context {
                 continue
             }
             if fields != nil && pi < len(fields) && fields[pi].default_value != nil {
@@ -2513,9 +2530,15 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
         not_supported(c, v.field, "this kind of field name")
         return invalid()
     }
+    saved_base := c.selector_base
+    c.selector_base = v.expr
     x := check_expr(c, v.expr, nil)
+    c.selector_base = saved_base
     if x.mode == .Invalid {
         return invalid()
+    }
+    if x.type == types.t_caller_context {
+        return check_context_member(c, v, field)
     }
     if x.mode == .Module {
         e, ok := x.mod.export_scope.entities[field.name]
