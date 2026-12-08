@@ -435,8 +435,8 @@ Release packages
 
 ### Phase 4: Metaprogramming
 
-- [ ] `#insert "string"` (parsed in place) and `#insert code`
-- [ ] `Code` values: `#code expr`, `#code { }`, `#unquote(x)`, `#unquote(..list)`
+- [x] `#insert "string"` (parsed in place) and `#insert code`
+- [x] `Code` values: `#code expr`, `#code { }`, `#unquote(x)`, `#unquote(..list)`, with hygiene
 - [ ] `compilerGetNodes`, `codeRewrite` (with and without data), `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock`
 - [ ] `TypedCode` parameters
 - [ ] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``

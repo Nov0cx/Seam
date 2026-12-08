@@ -1181,7 +1181,7 @@ Identifiers in a quasi-quote resolve where the `#code` is written, unless backti
 
 | Rule | Detail |
 | --- | --- |
-| Compile time only | `Code` is a built-in type. Its values exist only in `#compile_time` procedures, `#run` code, constants and `#insert` operands. Any other use is an error at the use. A `#run` can give a `Code` result. `Code` inside a data result is an error |
+| Compile time only | `Code` is a built-in type. Its values exist only in `#compile_time` procedures, `#run` code, constants, `#insert` operands and the parameters of `#expand` macros. Any other use is an error at the use. A `#run` can give a `Code` result. `Code` inside a data result is an error |
 | Constant | A `#code` without `#unquote` is a constant. A `#code` with `#unquote` is allowed only in compile-time code |
 | `#insert` operand | A constant `string` or `Code`, usually `#run f()` |
 | Position | In a procedure body the statements go into the current scope. At file scope the code can contain only what file scope allows. In an expression the code must be one expression |
@@ -1192,7 +1192,7 @@ Identifiers in a quasi-quote resolve where the `#code` is written, unless backti
 
 ```
 makeChecked :: (body: TypedCode) -> Code #compile_time {
-    return codeRewrite(body, (n: *CodeNode) -> *CodeNode {
+    return codeRewrite(body, (n: *CodeNode) -> *CodeNode #compile_time {
         if n.Kind != .BinaryOperator  return n;
         op := cast(*CodeBinaryOperator) n;
         if !isInteger(op.Type) || op.OperatorType != #char "+"  return n;
