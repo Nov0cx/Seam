@@ -9,9 +9,10 @@
 //   #unquote(x)                              unquote inside #code: splices a Code or
 //                                     a constant (number, string, Type, ident)
 //   compilerGetNodes(code)          Code -> *CodeNode tree (read)
+//   compilerGetCode(node)           *CodeNode -> Code
 //   codeRewrite(code, visitor)       returns a NEW Code with nodes replaced
 //   codeRewrite(code, data, visitor) the same; the visitor also gets data
-//   makeIdent / makeCall / ...      build single nodes by hand
+//   makeIdent / makeCall / ...      build single nodes by hand (they give Code)
 //
 // Hygiene follows Jai macros: identifiers in a quasi-quote resolve where the
 // #code is WRITTEN, unless backticked (`name) to resolve at the insertion site.
@@ -72,20 +73,23 @@ unroll :: (body: Code) #expand {
 }
 
 unrollLoop :: (body: Code) -> Code #compile_time {
-    loop := compilerGetNodes(body);
-    assert(loop.Kind == .For, "unroll expects a for loop");
-    f := cast(*CodeFor) loop;
-    lo, hi := constantInt(f.RangeStart), constantInt(f.RangeEnd);       // compile error if not constant
-    if f.RangeIncludesEnd  hi += 1;                                     // ..= instead of ..<
+    block := cast(*CodeBlock) compilerGetNodes(body);                   // a trailing block gives a CodeBlock
+    loop  := block.Statements[0];
+    assert(block.Statements.Count == 1 && loop.Kind == .For, "unroll expects one for loop");
+    f     := cast(*CodeFor) loop;
+    range := cast(*CodeBinaryOperator) f.Iterator;                      // 0..<4 is a range operator
+    lo, hi := constantInt(range.Left), constantInt(range.Right);        // compile error if not constant
+    if range.OperatorType == .RangeInclusive  hi += 1;                  // ..= instead of ..<
 
     // No closures: the visitor gets its state through the data parameter.
     UnrollStep :: struct { Name: string; Value: s64; }
 
     out: [..] Code;
     for i: lo..<hi {
-        step := UnrollStep.{ f.IteratorName, i };
-        arrayAdd(*out, codeRewrite(compilerGetCode(f.Block), *step, (n: *CodeNode, step: *UnrollStep) -> *CodeNode {
-            if isIdent(n, step.Name)  return makeLiteral(step.Value);
+        step := UnrollStep.{ f.Names[0].Name, i };
+        arrayAdd(*out, codeRewrite(compilerGetCode(f.Body), *step, (n: *CodeNode, step: *UnrollStep) -> *CodeNode #compile_time {
+            if n.Kind == .Ident && (cast(*CodeIdent) n).Name == step.Name
+                return compilerGetNodes(makeLiteral(step.Value));
             return n;                                     // unchanged
         }));
     }
@@ -117,9 +121,9 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
         if !isInteger(op.Type)  return n;
 
         fn := ifx op.OperatorType == {
-            case #char "+"; "addChecked";
-            case #char "-"; "subChecked";
-            case #char "*"; "mulChecked";
+            case .Add;      "addChecked";
+            case .Subtract; "subChecked";
+            case .Multiply; "mulChecked";
             case;           "";
         };
         if !fn  return n;

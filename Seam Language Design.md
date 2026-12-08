@@ -1290,8 +1290,9 @@ A `for` range such as `0..<n` is a `CodeBinaryOperator` with `RangeExclusive` (`
 | `makeIdent(name: string) -> Code` | A name. It resolves at the insertion site, as a backticked name |
 | `makeLiteral(value) -> Code` | A literal of an integer, float, `bool` or `string` value |
 | `makeCall(procedure: Code, arguments: [] Code) -> Code` | A call |
-| `makeBlock(statements: [] Code) -> Code` | A block. An expression becomes an expression statement |
+| `makeBlock(statements: [] Code) -> Code` | A block. An expression becomes an expression statement. At file scope, an `#insert` of it puts the statements at the insertion |
 | `makeProcedure(parameters: [] Code, results: [] Code, body: Code) -> Code` | A procedure literal. Each parameter is a declaration `name: T` or `name := value`; each result is a type |
+| `makeProcedure(signature: string, body: Code) -> Code` | A procedure literal with the header `signature`, such as `SignatureText` of an interface procedure. The text is parsed where the code is inserted, so its names resolve there |
 
 - A visitor makes new nodes with `#code` or a `make` procedure and `compilerGetNodes`, or changes the nodes it gets. A changed node and its parents become new code. A node that is not changed keeps its hygiene: its names resolve as in the `Code` it came from.
 - A null node, a node that `compilerGetNodes` did not make in this `#run`, and a node of the wrong kind in a part (a statement where an expression must be) are errors at the call.
