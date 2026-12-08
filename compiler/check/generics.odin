@@ -35,19 +35,19 @@ Poly_Struct_Instance :: struct {
 }
 
 Poly_Struct_Template :: struct {
-    name:       string,
-    node:       ^ast.Struct_Type,
-    file:       ^source.Source_File,
-    span:       source.Span,
-    file_scope: ^Scope,
-    scope:      ^Scope,
-    module:     ^Module,
+    name:            string,
+    node:            ^ast.Struct_Type,
+    file:            ^source.Source_File,
+    span:            source.Span,
+    file_scope:      ^Scope,
+    scope:           ^Scope,
+    module:          ^Module,
     no_copy:         bool,
     c_layout:        bool,
     opaque:          bool, // the impl struct of a polymorphic opaque type of its interface
     is_file_private: bool,
     params:          []Poly_Struct_Param,
-    instances:  [dynamic]Poly_Struct_Instance,
+    instances:       [dynamic]Poly_Struct_Instance,
 }
 
 // Records which polymorphic struct template and arguments produced a concrete struct/union Type.
@@ -767,7 +767,7 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
             force_inline_dir = d
         case "cold":
             cold_dir = d
-        case "symmetric", "c_call":
+        case "symmetric", "c_call", "compile_time":
         case "modify":
             if modify_dir != nil {
                 error(c, d.span, "a procedure can have only one '#modify'")
@@ -1935,6 +1935,8 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
             info.force_inline = true
         case "cold":
             info.cold = true
+        case "compile_time":
+            info.compile_time = true
         }
     }
 

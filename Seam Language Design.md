@@ -1285,6 +1285,7 @@ A `for` range such as `0..<n` is a `CodeBinaryOperator` with `RangeExclusive` (`
 | --- | --- |
 | `compilerGetNodes(code: Code) -> *CodeNode` | The tree of `code`. Its memory belongs to the `#run`. A `Code` of a block gives a `CodeBlock` |
 | `compilerGetCode(node: *CodeNode) -> Code` | The `Code` of a node and its children |
+| `codeNodeChildren(node: *CodeNode) -> [] **CodeNode` | The addresses of the child pointers of a node: its node fields (also the null ones), then the elements of its lists. `codeRewrite` uses it |
 | `codeRewrite(code: Code, visitor: (*CodeNode) -> *CodeNode) -> Code` | Calls `visitor` for each node, children first, and gives the `Code` of the result. When the visitor returns its argument, the node stays |
 | `codeRewrite(code: Code, data: *$T, visitor: (*CodeNode, *T) -> *CodeNode) -> Code` | The same; the visitor also gets `data` |
 | `makeIdent(name: string) -> Code` | A name. It resolves at the insertion site, as a backticked name |

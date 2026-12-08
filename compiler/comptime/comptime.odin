@@ -71,10 +71,14 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     mach: interp.Machine
     defer interp.machine_destroy(&mach)
     opts := state.opts
+    if opts.compiler.call == nil {
+        opts.compiler = {call_without_workspaces, state}
+    }
     opts.files = {find_file, s}
     opts.code = {quote_code, state}
     ok     := interp.machine_init(&mach, m, diags, state.out, opts)
-    active := Active_Run{mach = &mach, rm = &rm, session = s}
+    active := Active_Run{mach = &mach, rm = &rm, session = s, file = run.file, allocator = vmem.arena_allocator(&arena)}
+    active.code_nodes = make(map[uintptr]Code_Origin, active.allocator)
     append(&state.runs, &active)
     defer {
         pop(&state.runs)

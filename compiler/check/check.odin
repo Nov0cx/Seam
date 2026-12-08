@@ -558,6 +558,7 @@ Checker :: struct {
     signature_lits:      map[^ast.Directive]^ast.Proc_Lit, // name :: #signature { } in an impl
     // Inserted code.
     hygiene:             map[^ast.Ident]Hygiene,           // the identifiers of inserted Code without backtick
+    compiler_mod:        ^Module,                          // the Compiler module, after its first #compiler procedure
     marks:               int,                              // the last mark of an insertion
 }
 
@@ -1784,7 +1785,7 @@ resolve_compiler_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, decla
     }
     id := ir.Compiler_Proc.None
     for name, p in ir.COMPILER_PROC_NAMES {
-        if p != .None && name == e.name {
+        if p != .None && name == e.name && ir.COMPILER_PROC_PARAMS[p] == len(pt.params) {
             id = p
             break
         }
@@ -1793,6 +1794,7 @@ resolve_compiler_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, decla
         error(c, e.span, "the compiler has no procedure '%s'", e.name)
         return
     }
+    c.compiler_mod = e.module
     if is_poly_proc_type(pt) {
         error(c, pt.span, "a #compiler procedure cannot be polymorphic")
         return

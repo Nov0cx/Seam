@@ -140,6 +140,15 @@ Compiler_Proc :: enum u8 {
     Wait_For_Message,     // () -> *Message
     Check_All_Impls,      // (w: Workspace)
     Implementations_Of,   // (inst: *MessageInterfaceInstance) -> [] string
+    Get_Nodes,            // (code: Code) -> *CodeNode
+    Get_Code,             // (node: *CodeNode) -> Code
+    Node_Children,        // (node: *CodeNode) -> [] **CodeNode
+    Make_Ident,           // (name: string) -> Code
+    Make_Literal,         // (value: Any) -> Code
+    Make_Call,            // (procedure: Code, arguments: [] Code) -> Code
+    Make_Block,           // (statements: [] Code) -> Code
+    Make_Procedure,       // (parameters: [] Code, results: [] Code, body: Code) -> Code
+    Make_Procedure_Text,  // (signature: string, body: Code) -> Code
 }
 
 // The Seam name of each #compiler procedure.
@@ -157,6 +166,41 @@ COMPILER_PROC_NAMES := [Compiler_Proc]string{
     .Wait_For_Message     = "compilerWaitForMessage",
     .Check_All_Impls      = "checkAllImplementations",
     .Implementations_Of   = "implementationsOf",
+    .Get_Nodes            = "compilerGetNodes",
+    .Get_Code             = "compilerGetCode",
+    .Node_Children        = "codeNodeChildren",
+    .Make_Ident           = "makeIdent",
+    .Make_Literal         = "makeLiteral",
+    .Make_Call            = "makeCall",
+    .Make_Block           = "makeBlock",
+    .Make_Procedure       = "makeProcedure",
+    .Make_Procedure_Text  = "makeProcedure",
+}
+
+// The parameter count of each #compiler procedure: it tells overloads with one name apart.
+COMPILER_PROC_PARAMS := [Compiler_Proc]int{
+    .None                 = 0,
+    .Create_Workspace     = 1,
+    .Current_Workspace    = 0,
+    .Get_Build_Options    = 1,
+    .Set_Build_Options    = 2,
+    .Set_Build_Options_Dc = 1,
+    .Add_Build_File       = 2,
+    .Add_Build_String     = 2,
+    .Begin_Intercept      = 1,
+    .End_Intercept        = 1,
+    .Wait_For_Message     = 0,
+    .Check_All_Impls      = 1,
+    .Implementations_Of   = 1,
+    .Get_Nodes            = 1,
+    .Get_Code             = 1,
+    .Node_Children        = 1,
+    .Make_Ident           = 1,
+    .Make_Literal         = 1,
+    .Make_Call            = 2,
+    .Make_Block           = 1,
+    .Make_Procedure       = 3,
+    .Make_Procedure_Text  = 2,
 }
 
 Cmp_Kind :: enum u8 {

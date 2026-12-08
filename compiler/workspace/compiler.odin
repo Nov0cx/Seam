@@ -103,6 +103,9 @@ MESSAGE_INTERFACE_INSTANCE :: 3
 call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc, args: []uintptr, span: source.Span) -> bool {
     h := (^Host)(data)
     context.allocator = h.allocator
+    if id >= .Get_Nodes {
+        return comptime.call_code(&h.state, mach, id, args, span)
+    }
     cur, run := current_workspace(h, mach)
     if cur == nil {
         return interp.call_error(mach, span, "'%s' can only run in #run code of a workspace", ir.COMPILER_PROC_NAMES[id])
@@ -191,6 +194,7 @@ call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc,
             }
             break
         }
+    case .Get_Nodes, .Get_Code, .Node_Children, .Make_Ident, .Make_Literal, .Make_Call, .Make_Block, .Make_Procedure, .Make_Procedure_Text:
     case .Implementations_Of:
         last := h.last_instance
         if last.msg == 0 || (^uintptr)(args[0])^ != last.msg || last.ws.state != .Checking {

@@ -7,6 +7,7 @@ import "core:mem"
 import "seam:compiler/check"
 import "seam:compiler/interp"
 import "seam:compiler/lower"
+import "seam:compiler/source"
 import "seam:compiler/types"
 
 // A #run that runs now.
@@ -15,6 +16,9 @@ Active_Run :: struct {
     rm:         ^lower.Run_Module,
     session:    ^check.Session,
     type_infos: map[^types.Type]uintptr, // TypeInfo in the machine; filled at the first use
+    file:       ^source.Source_File,     // the file of the #run
+    allocator:  mem.Allocator,           // memory that lives as long as the run
+    code_nodes: map[uintptr]Code_Origin, // the nodes that compilerGetNodes wrote
 }
 
 // The running #run of mach, or nil.

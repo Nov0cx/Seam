@@ -1,0 +1,107 @@
+// compilerGetNodes, compilerGetCode, codeRewrite and the make procedures of the Compiler module.
+#import "Compiler";
+
+// The kinds and operators of a tree as text.
+describe :: () -> string #compile_time {
+    root := compilerGetNodes(#code (a + b * 2));
+    if root.Kind != .Paren  return "not a parenthesis";
+    add := cast(*CodeBinaryOperator) (cast(*CodeParen) root).Expression;
+    mul := cast(*CodeBinaryOperator) add.Right;
+    left := cast(*CodeIdent) add.Left;
+    two := cast(*CodeLiteral) mul.Right;
+    ok := add.OperatorType == .Add && mul.OperatorType == .Multiply && left.Name == "a" && two.LiteralKind == .Integer && two.Text == "2";
+    return ifx ok then "a + b * 2" else "wrong tree";
+}
+
+addPlain :: (a: s64, b: s64) -> s64 { return a + b + 1000; }
+
+// Every + becomes a call of addPlain. The operands are rewritten first.
+plusToCall :: (code: Code) -> Code #compile_time {
+    return codeRewrite(code, (n: *CodeNode) -> *CodeNode #compile_time {
+        if n.Kind != .Binary  return n;
+        op := cast(*CodeBinaryOperator) n;
+        if op.OperatorType != .Add  return n;
+        return compilerGetNodes(#code addPlain(#unquote(op.Left), #unquote(op.Right)));
+    });
+}
+
+Step :: struct { Name: string; Value: s64; }
+
+// The body once for each value of the name, with the name replaced by a literal.
+unroll :: (name: string, count: s64, body: Code) -> Code #compile_time {
+    out: [..] Code;
+    for i: 0..<count {
+        step := Step.{name, i};
+        arrayAdd(*out, codeRewrite(body, *step, (n: *CodeNode, step: *Step) -> *CodeNode #compile_time {
+            if n.Kind == .Ident && (cast(*CodeIdent) n).Name == step.Name
+                return compilerGetNodes(makeLiteral(step.Value));
+            return n;
+        }));
+    }
+    return makeBlock(out);
+}
+
+// A procedure built from parameter and result Code, and one from signature text. Names from
+// makeIdent and from the text resolve at the insertion site, so the other names are backticked.
+procedures :: () -> Code #compile_time {
+    params: [..] Code;
+    arrayAdd(*params, #code { `x: s64; });
+    arrayAdd(*params, #code { `y := 3; });
+    results: [..] Code;
+    arrayAdd(*results, #code s64);
+    args: [..] Code;
+    arrayAdd(*args, makeIdent("x"));
+    arrayAdd(*args, makeIdent("y"));
+    call := makeCall(makeIdent("mul"), args);
+    body := #code { return #unquote(call); };
+    scaled := makeProcedure(params, results, body);
+    text := makeProcedure("(s: string) -> s64", #code { return `s.Count + #unquote(makeLiteral(100)); });
+    return #code {
+        `scale :: #unquote(scaled);
+        `measure :: #unquote(text);
+    };
+}
+
+mul :: (a: s64, b: s64) -> s64 { return a * b; }
+
+// A node that is not changed keeps its hygiene: LIMIT resolves where the #code is.
+LIMIT :: 7;
+hygiene :: () -> Code #compile_time {
+    return compilerGetCode(compilerGetNodes(#code (LIMIT * 2)));
+}
+
+// Changed in place: the operator and a literal.
+inPlace :: () -> Code #compile_time {
+    root := cast(*CodeBinaryOperator) (cast(*CodeParen) compilerGetNodes(#code (40 - 2))).Expression;
+    root.OperatorType = .Add;
+    (cast(*CodeLiteral) root.Right).Text = "3";
+    return compilerGetCode(cast(*CodeNode) root);
+}
+
+// The child slots of a call: its procedure, its arguments and its trailing block (null).
+childCount :: () -> s64 #compile_time {
+    return codeNodeChildren(compilerGetNodes(#code f(1, 2, 3))).Count;
+}
+
+#insert #run procedures();
+
+main :: () {
+    print("%\n", #run describe());
+    print("%\n", #insert #run plusToCall(#code (1 + 2 + 3)));
+    total := 0;
+    #insert #run unroll("i", 4, #code { `total += i * 10; });
+    print("%\n", total);
+    print("% % %\n", scale(5), scale(5, 4), measure("seam"));
+    LIMIT :: 1;
+    print("% %\n", #insert #run hygiene(), LIMIT);
+    print("% %\n", #insert #run inPlace(), #run childCount());
+}
+
+/* expected
+a + b * 2
+2006
+60
+15 20 104
+14 1
+43 5
+*/

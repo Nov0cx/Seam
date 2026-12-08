@@ -437,7 +437,7 @@ Release packages
 
 - [x] `#insert "string"` (parsed in place) and `#insert code`
 - [x] `Code` values: `#code expr`, `#code { }`, `#unquote(x)`, `#unquote(..list)`, with hygiene
-- [ ] `compilerGetNodes`, `codeRewrite` (with and without data), `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock`
+- [x] `compilerGetNodes`, `codeRewrite` (with and without data), `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock`
 - [ ] `TypedCode` parameters
 - [ ] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``
 - [ ] Macro `#caller_context` parameter: implicit call-site binding, `c.name` lookup, chaining across nested `#expand` macros

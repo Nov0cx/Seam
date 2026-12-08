@@ -26,6 +26,12 @@ quote_code :: proc(data: rawptr, mach: ^interp.Machine, template: int, args: []u
                 return interp.call_error(mach, span, "the value of '#unquote' is not a type")
             }
             splices[i] = tt
+        case u.kind == .Pointer:
+            h := code_of_node(active, (^uintptr)(at)^, span)
+            if h == 0 {
+                return false
+            }
+            splices[i] = h
         case u.kind == .Slice || u.kind == .Dynamic_Array:
             raw := (^mem.Raw_Slice)(at)^
             if raw.len > 0 && interp.machine_region(mach, uintptr(raw.data), raw.len * size_of(i64)).kind == .None {

@@ -2,6 +2,7 @@
 package check
 
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 
@@ -26,10 +27,12 @@ Splice :: union {
 }
 
 // A template is the code of a #code. A quote is a template with the values of its #unquote directives.
+// A tree is code that the Code node procedures made: its names keep the hygiene they had.
 Code_Value :: struct {
     template:      Code_Handle, // a quote: its template; 0 for a template
-    node:          ^ast.Node,   // a template: an expression, or a ^ast.Block for '#code { }'
+    node:          ^ast.Node,   // a template or a tree: an expression, or a ^ast.Block for a block
     is_block:      bool,
+    is_tree:       bool,
     file:          ^source.Source_File,
     home:          ^Scope,           // where the names without backtick resolve
     unquotes:      []^ast.Directive, // a template: its #unquote directives in order
@@ -203,11 +206,27 @@ check_unquote :: proc(c: ^Checker, u: ^ast.Directive) -> ^types.Type {
         return nil
     }
     t := x.type
-    if types.is_code(t) || types.is_type_value(t) || types.is_integer(t) || types.is_float(t) || types.is_boolean(t) || types.underlying(t).kind == .String {
+    if types.is_code(t) || types.is_type_value(t) || types.is_integer(t) || types.is_float(t) || types.is_boolean(t) || types.underlying(t).kind == .String || is_code_node_pointer(c, t) {
         return t
     }
-    error(c, arg.span, "'#unquote' cannot splice a value of type %s; it splices Code, an integer, a float, a bool, a string or a Type", type_name(t))
+    error(c, arg.span, "'#unquote' cannot splice a value of type %s; it splices Code, a *CodeNode, an integer, a float, a bool, a string or a Type", type_name(t))
     return nil
+}
+
+// True for a pointer to CodeNode or to a node struct of the Compiler module, which starts with it.
+is_code_node_pointer :: proc(c: ^Checker, t: ^types.Type) -> bool {
+    if c.compiler_mod == nil {
+        return false
+    }
+    base, _ := c.compiler_mod.export_scope.entities["CodeNode"]
+    u       := types.underlying(t)
+    if base == nil || u.kind != .Pointer || u.elem == nil {
+        return false
+    }
+    if u.elem == base.type {
+        return true
+    }
+    return u.elem.kind == .Struct && len(u.elem.fields) > 0 && u.elem.fields[0].is_using && u.elem.fields[0].type == base.type
 }
 
 @(private)
@@ -235,8 +254,11 @@ materialize :: proc(c: ^Checker, h: Code_Handle, mark := 0) -> (nodes: []^ast.No
         c.marks += 1
         mark = c.marks
     }
-    m          := Materializer{c = c, template = &t, splices = q.splices, mark = mark}
-    hook       := ast.Clone_Hook{replace = splice_node, ident = mark_ident, data = &m}
+    m    := Materializer{c = c, template = &t, splices = q.splices, mark = mark}
+    hook := ast.Clone_Hook{replace = splice_node, ident = mark_ident, data = &m}
+    if t.is_tree {
+        hook = {ident = remark_ident, data = &m}
+    }
     saved_file := c.file
     c.file = t.file
     defer c.file = saved_file
@@ -263,6 +285,71 @@ mark_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
         return
     }
     m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = m.template.home}
+}
+
+// A name of a tree keeps its home with the mark of the new insertion.
+@(private)
+remark_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
+    m := (^Materializer)(data)
+    if h, ok := m.c.hygiene[original]; ok {
+        m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = h.home}
+    }
+}
+
+// The syntax tree of Code h, made new: a ^ast.Block for a block, else one expression. nil for
+// the empty code.
+code_tree :: proc(s: ^Session, h: Code_Handle) -> (root: ^ast.Node, file: ^source.Source_File) {
+    c := s.checker
+    if h <= 0 || int(h) > len(c.out.codes) {
+        return nil, nil
+    }
+    q := c.out.codes[h - 1]
+    file = q.file
+    if q.template != 0 {
+        file = c.out.codes[q.template - 1].file
+    }
+    nodes, is_block := materialize(c, h)
+    if !is_block && len(nodes) == 1 {
+        return nodes[0], file
+    }
+    span: source.Span
+    if len(nodes) > 0 {
+        span = {nodes[0].span.lo, nodes[len(nodes) - 1].span.hi}
+    }
+    block := ast.new_node(ast.Block, span, c.parse_allocator)
+    block.stmts = nodes
+    c.out.node_files[block] = file
+    return block, file
+}
+
+// A new Code value of the tree root. A ^ast.Block is a block of statements.
+add_tree_code :: proc(s: ^Session, root: ^ast.Node, file: ^source.Source_File) -> Code_Handle {
+    c           := s.checker
+    _, is_block := root.derived.(^ast.Block)
+    append(&c.out.codes, Code_Value{node = root, is_block = is_block, is_tree = true, file = file})
+    return Code_Handle(len(c.out.codes))
+}
+
+// The allocator of the syntax trees of a session.
+session_parse_allocator :: proc(s: ^Session) -> mem.Allocator {
+    return s.checker.parse_allocator
+}
+
+// The file of node n of inserted code, or nil.
+session_node_file :: proc(s: ^Session, n: ^ast.Node) -> ^source.Source_File {
+    return s.checker.out.node_files[n]
+}
+
+// A struct type that the Compiler module declares, or nil when the program does not use the module.
+session_compiler_type :: proc(s: ^Session, name: string) -> ^types.Type {
+    m := s.checker.compiler_mod
+    if m == nil {
+        return nil
+    }
+    if e, ok := m.export_scope.entities[name]; ok && e.kind == .Type {
+        return e.type
+    }
+    return nil
 }
 
 @(private)
@@ -358,42 +445,12 @@ splice_node :: proc(data: rawptr, n: ^ast.Node, in_list: bool) -> ([]^ast.Node, 
                 append(&out, ..code_nodes(m, h, v, as_stmts = false))
             }
             return out[:], true
-        case i128:
-            lit := ast.new_node(ast.Basic_Lit, v.span, c.parse_allocator)
-            lit.kind = .Int
-            lit.text = fmt.aprintf("%d", s < 0 ? -s : s, allocator = c.parse_allocator)
-            if s >= 0 {
-                return one_node(m, lit), true
-            }
-            neg := ast.new_node(ast.Unary, v.span, c.parse_allocator)
-            neg.op = .Minus
-            neg.expr = lit
-            return one_node(m, neg), true
-        case f64:
-            text := fmt.aprintf("%v", s, allocator = c.parse_allocator)
-            if strings.contains_any(text, "IiNn") {
-                error(c, v.span, "'#unquote' cannot splice the float %s", text)
+        case i128, f64, bool, string:
+            lit := literal_node(c, s, v.span)
+            if lit == nil {
+                error(c, v.span, "'#unquote' cannot splice the float %v", s)
                 return bad_node(m, v.span), true
             }
-            lit := ast.new_node(ast.Basic_Lit, v.span, c.parse_allocator)
-            lit.kind = .Float
-            lit.text = strings.trim_prefix(text, "-")
-            if text[0] != '-' {
-                return one_node(m, lit), true
-            }
-            neg := ast.new_node(ast.Unary, v.span, c.parse_allocator)
-            neg.op = .Minus
-            neg.expr = lit
-            return one_node(m, neg), true
-        case bool:
-            lit := ast.new_node(ast.Basic_Lit, v.span, c.parse_allocator)
-            lit.kind = s ? .True : .False
-            lit.text = s ? "true" : "false"
-            return one_node(m, lit), true
-        case string:
-            lit := ast.new_node(ast.Basic_Lit, v.span, c.parse_allocator)
-            lit.kind = .Raw_String
-            lit.text = s
             return one_node(m, lit), true
         case ^types.Type:
             ref := ast.new_node(ast.Type_Ref, v.span, c.parse_allocator)
@@ -426,6 +483,72 @@ code_nodes :: proc(m: ^Materializer, h: Code_Handle, d: ^ast.Directive, as_stmts
         c.out.node_files[st] = c.out.node_files[n]
     }
     return out
+}
+
+// The literal of an integer, float, bool or string value; nil for an infinite float or NaN.
+@(private)
+literal_node :: proc(c: ^Checker, value: Splice, span: source.Span) -> ^ast.Node {
+    lit := ast.new_node(ast.Basic_Lit, span, c.parse_allocator)
+    negative: bool
+    #partial switch v in value {
+    case i128:
+        lit.kind = .Int
+        lit.text = fmt.aprintf("%d", v < 0 ? -v : v, allocator = c.parse_allocator)
+        negative = v < 0
+    case f64:
+        text := fmt.aprintf("%v", v, allocator = c.parse_allocator)
+        if strings.contains_any(text, "IiNn") {
+            return nil
+        }
+        lit.kind = .Float
+        lit.text = strings.trim_prefix(text, "-")
+        negative = text[0] == '-'
+    case bool:
+        lit.kind = v ? .True : .False
+        lit.text = v ? "true" : "false"
+    case string:
+        lit.kind = .Raw_String
+        lit.text = strings.clone(v, c.parse_allocator)
+    case:
+        return nil
+    }
+    if !negative {
+        return lit
+    }
+    neg := ast.new_node(ast.Unary, span, c.parse_allocator)
+    neg.op = .Minus
+    neg.expr = lit
+    return neg
+}
+
+// The literal of value, or nil for an infinite float or NaN.
+session_literal :: proc(s: ^Session, value: Splice, span: source.Span) -> ^ast.Node {
+    return literal_node(s.checker, value, span)
+}
+
+// The procedure type that text gives, such as '(a: s32) -> s32 #expand', or nil after a parse
+// error. The errors are at the text, with a note at span of file.
+session_parse_signature :: proc(s: ^Session, text: string, file: ^source.Source_File, span: source.Span) -> ^ast.Proc_Type {
+    c      := s.checker
+    lc     := source.line_col(file, span.lo)
+    name   := fmt.aprintf("%s(%d:%d makeProcedure)", file.path, lc.line, lc.col, allocator = c.allocator)
+    code   := strings.concatenate({"_ :: ", text, " {}"}, c.source_allocator)
+    sf     := source.make_file(name, code, c.source_allocator)
+    errors := c.diags.error_count
+    c.source_files[canonical_path(name)] = sf
+    root := parse_file_timed(c, sf)
+    if c.diags.error_count != errors || len(root.stmts) != 1 {
+        return nil
+    }
+    d, is_decl := root.stmts[0].derived.(^ast.Decl)
+    if !is_decl || len(d.values) != 1 {
+        return nil
+    }
+    lit, is_lit := d.values[0].derived.(^ast.Proc_Lit)
+    if !is_lit || lit.type == nil {
+        return nil
+    }
+    return lit.type
 }
 
 // The code of an #insert: statements, or one expression when expr is true. Cached, so a task

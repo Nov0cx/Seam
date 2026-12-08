@@ -625,6 +625,13 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
         return {mode = .Poly_Struct, poly_struct = e.poly_struct}
     case .Poly_Proc:
         e.used = true
+        if is_compile_time_lit(e.poly_proc.lit) && !in_compile_time_code(c) {
+            error(c, use_node.span, "'%s' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it", use_node.name)
+            if !c.yielded {
+                diag.add(c.diags, .Note, e.file, e.span, "'%s' is declared here", e.name)
+            }
+            return invalid()
+        }
         return {mode = .Poly_Proc, poly_proc = e.poly_proc}
     case .Builtin:
         return {mode = .Builtin, builtin = e.builtin}
@@ -745,7 +752,7 @@ check_basic_lit :: proc(c: ^Checker, v: ^ast.Basic_Lit) -> Operand {
     return invalid()
 }
 
-@(private)
+// The value of a string literal with its quotes and escapes.
 unquote_string :: proc(text: string, allocator := context.allocator) -> (string, bool) {
     if len(text) < 2 || text[0] != '"' || text[len(text) - 1] != '"' {
         return "", false
