@@ -102,6 +102,7 @@ Op :: enum u8 {
     Assert_Check,       // args[0] cond (bool), optional args[1] msg (string); type is bool
     Compiler_Report,    // args: message (string), file (string), line (s64), column (s64); only in compile-time code
     Compiler_Call,      // a #compiler procedure, Compiler_Proc in index; args: the address of each argument, then of the result; only in compile-time code
+    Code_Quote,         // a #code with #unquote; index: the Code of its template; args: the address of each #unquote value, then of the Code result; only in compile-time code
 
     // Atomics. The memory order is in order. T is an integer, enum, pointer, bool or float.
     Atomic_Load,    // args[0] address; type is T
@@ -648,7 +649,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Code_Quote, .Print, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

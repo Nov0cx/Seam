@@ -918,6 +918,17 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: compiler_report expects message, file, line and column", p.name, bi, ii)
         }
 
+    case .Code_Quote:
+        if instr.index <= 0 || len(instr.args) == 0 {
+            verror(v, "proc %s, b%d[%d]: code_quote needs a template and a result address", p.name, bi, ii)
+        }
+        for arg in instr.args {
+            if _, ok := address_pointee(pv, arg); !ok {
+                verror(v, "proc %s, b%d[%d]: code_quote operands must be addresses", p.name, bi, ii)
+                break
+            }
+        }
+
     case .Compiler_Call:
         if instr.index <= int(Compiler_Proc.None) || instr.index > int(max(Compiler_Proc)) {
             verror(v, "proc %s, b%d[%d]: compiler_call has no #compiler procedure", p.name, bi, ii)

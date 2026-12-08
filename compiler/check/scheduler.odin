@@ -32,6 +32,7 @@ Task_Kind :: enum u8 {
     Bare_Import,
     Context_Type, // lays out Context after all #add_context directives are known
     Run_Stmt,     // a #run statement at file scope
+    Insert,       // an #insert at file scope
 }
 
 @(private)
@@ -67,6 +68,7 @@ Task :: struct {
     static_if:   Pending_If,
     bare_import: Pending_Import,
     run:         Pending_Run,
+    insert:      Pending_Insert,
 }
 
 // A #run statement at file scope.
@@ -199,6 +201,16 @@ enqueue_static_if :: proc(c: ^Checker, pif: Pending_If) -> ^Task {
     t.static_if = pif
     c.open_producers += 1
     pif.module.open_producers += 1
+    enqueue_task(c, t)
+    return t
+}
+
+@(private)
+enqueue_insert :: proc(c: ^Checker, pi: Pending_Insert) -> ^Task {
+    t := new_task(c, .Insert)
+    t.insert = pi
+    c.open_producers += 1
+    pi.module.open_producers += 1
     enqueue_task(c, t)
     return t
 }
@@ -345,6 +357,7 @@ wake_name_waiters :: proc(c: ^Checker) {
 finish_producer :: proc(c: ^Checker, mod: ^Module) {
     c.open_producers -= 1
     mod.open_producers -= 1
+    c.producers_blocked = false
     wake_name_waiters(c)
 }
 
@@ -501,12 +514,15 @@ break_decl_stall :: proc(c: ^Checker) -> bool {
         if earliest == nil {
             earliest = t
         }
-        if earliest_producer == nil && (t.kind == .Static_If || t.kind == .Bare_Import) {
+        if earliest_producer == nil && (t.kind == .Static_If || t.kind == .Bare_Import || t.kind == .Insert) {
             earliest_producer = t
         }
     }
     if earliest == nil {
         return false
+    }
+    if unblock_producers(c) {
+        return true
     }
 
     // Check if earliest (or any decl task) is stuck in an Entity wait cycle.
@@ -541,6 +557,9 @@ break_decl_stall :: proc(c: ^Checker) -> bool {
 
 @(private)
 break_any_stall :: proc(c: ^Checker) -> bool {
+    if unblock_producers(c) {
+        return true
+    }
     // Nothing is ready, so a #run that waits for a procedure body waits for itself.
     // The final pass reports the cycle.
     for t in c.tasks {
@@ -559,6 +578,27 @@ break_any_stall :: proc(c: ^Checker) -> bool {
         }
     }
     return false
+}
+
+// When each open producer (#if, bare #import, #insert) waits for a name or a procedure body, such
+// as '#insert #run f()', no producer can add a name before the others go on. Then the overload
+// sets that exist are complete, and the tasks that wait for them go on.
+@(private)
+unblock_producers :: proc(c: ^Checker) -> bool {
+    if c.producers_blocked || c.open_producers == 0 {
+        return false
+    }
+    for t in c.tasks {
+        if t.done || t.kind != .Static_If && t.kind != .Bare_Import && t.kind != .Insert {
+            continue
+        }
+        if t.in_queue || t.waiting.kind != .Name_In_Scope && t.waiting.kind != .Module_Member && !waits_for_body(c, t) {
+            return false
+        }
+    }
+    c.producers_blocked = true
+    wake_name_waiters(c)
+    return true
 }
 
 // True when t waits for a procedure body, directly or through the declarations it waits for.
@@ -663,6 +703,8 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
         run_context_task(c)
     case .Run_Stmt:
         run_run_stmt_task(c, t.run)
+    case .Insert:
+        run_insert_task(c, t.insert)
     }
 
     if c.yielded {
@@ -889,6 +931,8 @@ task_module :: proc(t: ^Task) -> ^Module {
         return t.bare_import.module
     case .Run_Stmt:
         return t.run.module
+    case .Insert:
+        return t.insert.module
     case .Context_Type:
     }
     return nil

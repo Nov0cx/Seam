@@ -44,9 +44,10 @@ is_overloadable :: proc(e: ^Entity) -> bool {
 // Returns false when the name exists and one of the two is not a procedure.
 @(private)
 add_overload :: proc(c: ^Checker, m: ^map[string]^Entity, e: ^Entity) -> bool {
-    existing, exists := m[e.name]
+    key              := scope_key(e)
+    existing, exists := m[key]
     if !exists {
-        m[e.name] = e
+        m[key] = e
         return true
     }
     if !is_overloadable(existing) || !is_overloadable(e) {
@@ -58,6 +59,7 @@ add_overload :: proc(c: ^Checker, m: ^map[string]^Entity, e: ^Entity) -> bool {
         set.kind = .Overload_Set
         set.state = .Resolved
         set.name = e.name
+        set.key = e.key
         set.span = existing.span
         set.file = existing.file
         set.scope = existing.scope
@@ -67,7 +69,7 @@ add_overload :: proc(c: ^Checker, m: ^map[string]^Entity, e: ^Entity) -> bool {
         set.type = types.t_void
         append(&set.overloads, existing)
         existing.overload_set = set
-        m[e.name] = set
+        m[key] = set
         // A local procedure is resolved at its declaration, before the set exists.
         if existing.kind == .Proc {
             if info, ok := c.out.lits[existing.proc_lit]; ok {
@@ -596,7 +598,7 @@ overload_params :: proc(c: ^Checker, e: ^Entity) -> (t: ^types.Type, ok: bool) {
     }
     list_len, err_count := len(c.diags.list), c.diags.error_count
     c.speculative += 1
-    pt     := ast.clone_node(tmpl.lit.type).derived.(^ast.Proc_Type)
+    pt     := ast.clone_node(tmpl.lit.type, hook = hygiene_hook(c)).derived.(^ast.Proc_Type)
     sig, _ := check_instance_signature(c, tmpl, args, pt)
     c.speculative -= 1
     failed := c.diags.error_count != err_count
@@ -941,7 +943,7 @@ synthetic_call :: proc(name: string, span: source.Span, args: []^ast.Node) -> ^a
 @(private)
 try_operator :: proc(c: ^Checker, name: string, span: source.Span, args: []^ast.Node, ops: []Operand, try_swapped := false) -> (call: ^ast.Call, result: Operand, swapped: bool, ok: bool) {
     res := lookup(c.scope, name)
-    if c.open_producers > 0 && !c.final_pass && (res.entity == nil || res.entity.owner == nil) {
+    if c.open_producers > 0 && !c.final_pass && !c.producers_blocked && (res.entity == nil || res.entity.owner == nil) {
         // An open #if or bare #import can add an overload.
         yield_name(c, c.scope, name)
         return

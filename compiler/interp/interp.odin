@@ -28,6 +28,13 @@ Compiler_Handler :: struct {
     data: rawptr,
 }
 
+// Makes the Code value of a #code with #unquote. args are the addresses of the #unquote values,
+// then of the result. The call returns false after an error.
+Code_Handler :: struct {
+    quote: proc(data: rawptr, mach: ^Machine, template: int, args: []uintptr, span: source.Span) -> bool,
+    data:  rawptr,
+}
+
 Options :: struct {
     max_call_depth: int,              // 0 uses DEFAULT_MAX_CALL_DEPTH
     max_steps:      i64,              // executed instructions; 0: no limit
@@ -35,6 +42,7 @@ Options :: struct {
     resolver:       Foreign_Resolver, // #foreign calls; without resolve they are an error
     files:          File_Resolver,    // the files of compilerReport locations
     compiler:       Compiler_Handler, // #compiler calls; without call they are an error
+    code:           Code_Handler,     // #code with #unquote; without quote it is an error
 }
 @(private = "file")
 Raw_Slice :: struct {
@@ -102,6 +110,7 @@ Machine :: struct {
     resolver:       Foreign_Resolver,
     files:          File_Resolver,
     compiler:       Compiler_Handler,
+    code:           Code_Handler,
     foreign_fns:    map[ir.Proc_Ref]rawptr,
 }
 
@@ -150,6 +159,7 @@ machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, ou
         resolver       = opts.resolver,
         files          = opts.files,
         compiler       = opts.compiler,
+        code           = opts.code,
     }
     if vmem.arena_init_growing(&mach.data_arena) != nil || vmem.arena_init_growing(&mach.stack_arena) != nil {
         diag.error(diags, m.file, {0, 0}, "out of memory")
@@ -852,6 +862,18 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                 addrs[i] = eval_addr(interp, frame, arg)
             }
             if !interp.compiler.call(interp.compiler.data, interp, id, addrs[:len(instr.args)], instr.span) {
+                return false
+            }
+
+        case .Code_Quote:
+            if interp.code.quote == nil {
+                return runtime_error(interp, instr.span, "'#code' with '#unquote' needs the compiler")
+            }
+            addrs := make([]uintptr, len(instr.args), context.temp_allocator)
+            for arg, i in instr.args {
+                addrs[i] = eval_addr(interp, frame, arg)
+            }
+            if !interp.code.quote(interp.code.data, interp, instr.index, addrs, instr.span) {
                 return false
             }
 

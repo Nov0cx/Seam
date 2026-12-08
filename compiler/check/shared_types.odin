@@ -205,7 +205,7 @@ collect_names :: proc(n: ^ast.Node, out: ^[dynamic]string) {
         return
     }
     switch v in n.derived {
-    case ^ast.File, ^ast.Bad, ^ast.Basic_Lit, ^ast.Implicit_Selector, ^ast.Poly, ^ast.Branch:
+    case ^ast.File, ^ast.Bad, ^ast.Basic_Lit, ^ast.Implicit_Selector, ^ast.Poly, ^ast.Branch, ^ast.Type_Ref:
     case ^ast.Ident:
         append(out, v.name)
     case ^ast.Unary:

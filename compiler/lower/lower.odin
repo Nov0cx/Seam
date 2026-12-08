@@ -80,6 +80,7 @@ Lowerer :: struct {
     defers:           [dynamic]Defer_Entry, // the deferred statements of all open scopes, in order
     loops:            [dynamic]Loop,
     no_bounds_check:  bool,
+    inserted:         int, // > 0 in the code of an #insert: instructions keep the span of the #insert
     inline_stack:     [dynamic]^ast.Proc_Lit,
     inline_frames:    [dynamic]Inline_Frame,
     inline_call_span: source.Span,
@@ -524,6 +525,7 @@ lower_proc :: proc(l: ^Lowerer, p: ^ir.Proc, info: ^check.Proc_Info) {
     p.span = info.lit.span
     p.cold = info.cold
     l.no_bounds_check = info.no_bounds_check
+    l.inserted = 0
     l.ctx = ir.has_context_param(l.m, p.type) ? ir.context_param(p) : nil
     clear(&l.slots)
     l.scope = 0
@@ -1045,10 +1047,18 @@ lower_is_error :: proc(l: ^Lowerer, val: ir.Value, t: ^types.Type) -> ir.Value {
     return emit(l, {op = .Cmp, cmp = .Ne, type = t}, val, ir.Zero{})
 }
 
+// The span of the next instructions. Inserted code keeps the span of its #insert.
+@(private)
+set_span :: proc(l: ^Lowerer, span: source.Span) {
+    if l.inserted == 0 {
+        l.span = span
+    }
+}
+
 @(private)
 lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     saved := l.span
-    l.span = n.span
+    set_span(l, n.span)
     defer l.span = saved
 
     #partial switch v in n.derived {
@@ -1057,6 +1067,11 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
     case ^ast.Expr_Stmt:
         // #run ran during checking; an unused result needs no code.
         if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && (d.name == "import" || d.name == "run") {
+            return
+        } else if is_dir && d.name == "insert" {
+            l.inserted += 1
+            lower_stmts(l, l.checked.inserts[d])
+            l.inserted -= 1
             return
         }
         lower_expr(l, v.expr)

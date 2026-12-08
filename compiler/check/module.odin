@@ -445,9 +445,17 @@ drain_loaded_files :: proc(c: ^Checker, mod: ^Module, queue: ^[dynamic]Pending_F
 @(private)
 process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope: ^Scope, is_entry: bool, in_static_if: bool, in_file_scope: ^bool, file_suppressed: ^Warning_Set, queue: ^[dynamic]Pending_File) {
     saved_suppressed := c.suppressed_warnings
-    defer c.suppressed_warnings = saved_suppressed
+    saved_file       := c.file
+    defer c.suppressed_warnings, c.file = saved_suppressed, saved_file
     for stmt in stmts {
         c.suppressed_warnings = file_suppressed^
+        c.file = saved_file
+        if len(c.out.node_files) > 0 {
+            // Inserted code from another file.
+            if f := c.out.node_files[stmt]; f != nil {
+                c.file = f
+            }
+        }
         #partial switch s in stmt.derived {
         case ^ast.Decl:
             declare_top_level(c, s, mod, fscope, in_file_scope^, in_static_if)
@@ -527,6 +535,15 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                 })
             } else if is_dir && d.name == "run" {
                 enqueue_run_stmt(c, Pending_Run{directive = d, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
+            } else if is_dir && d.name == "insert" {
+                enqueue_insert(c, Pending_Insert{
+                    directive       = d,
+                    file            = c.file,
+                    scope           = fscope,
+                    module          = mod,
+                    is_file_private = in_file_scope^,
+                    suppressed      = file_suppressed^,
+                })
             } else {
                 error(c, stmt.span, "only declarations can be at file scope")
             }
@@ -552,16 +569,16 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
 
         if e.name != "_" {
             if in_file_scope {
-                if existing, exp_exists := mod.export_scope.entities[e.name]; exp_exists && existing.file == c.file && !(is_overloadable(existing) && is_overloadable(e)) {
+                if existing, exp_exists := mod.export_scope.entities[scope_key(e)]; exp_exists && existing.file == c.file && !(is_overloadable(existing) && is_overloadable(e)) {
                     report_duplicate(c, e, existing, "file")
                 } else if !add_overload(c, &fscope.entities, e) {
-                    report_duplicate(c, e, fscope.entities[e.name], "file")
+                    report_duplicate(c, e, fscope.entities[scope_key(e)], "file")
                 }
             } else {
-                if existing, priv_exists := fscope.entities[e.name]; priv_exists && !(is_overloadable(existing) && is_overloadable(e)) {
+                if existing, priv_exists := fscope.entities[scope_key(e)]; priv_exists && !(is_overloadable(existing) && is_overloadable(e)) {
                     report_duplicate(c, e, existing, "file")
                 } else if !add_overload(c, &mod.export_scope.entities, e) {
-                    report_duplicate(c, e, mod.export_scope.entities[e.name], "scope")
+                    report_duplicate(c, e, mod.export_scope.entities[scope_key(e)], "scope")
                 }
             }
         }

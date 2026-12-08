@@ -185,6 +185,8 @@ write_instr :: proc(b: ^strings.Builder, m: ^Module, i: Instr) {
     case .Ret, .Unreachable:
     case .Compiler_Call:
         fmt.sbprintf(b, " %s", COMPILER_PROC_NAMES[Compiler_Proc(i.index)])
+    case .Code_Quote:
+        fmt.sbprintf(b, " code%d", i.index)
     case:
         if i.type != nil {
             strings.write_byte(b, ' ')
@@ -267,6 +269,7 @@ op_names := [Op]string{
     .Assert_Check       = "assert_check",
     .Compiler_Report    = "compiler_report",
     .Compiler_Call      = "compiler_call",
+    .Code_Quote         = "code_quote",
     .Atomic_Load        = "atomic_load",
     .Atomic_Store       = "atomic_store",
     .Atomic_RMW         = "atomic_rmw",

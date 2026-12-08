@@ -16,6 +16,15 @@ check_expr :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Operand 
     if c.yielded {
         return invalid()
     }
+    if len(c.out.node_files) > 0 {
+        if f := c.out.node_files[n]; f != nil && f != c.file {
+            // Inserted code from another file.
+            saved := c.file
+            c.file = f
+            defer c.file = saved
+            return check_expr(c, n, expected)
+        }
+    }
     op: Operand
     cached := false
     if len(c.arg_cache) > 0 {
@@ -389,6 +398,20 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if v.name == "run" {
             return check_run(c, v)
         }
+        if v.name == "code" {
+            return check_code(c, v)
+        }
+        if v.name == "insert" {
+            nodes, ok := insert_code(c, v, expr = true)
+            if !ok || len(nodes) != 1 {
+                return invalid()
+            }
+            return check_expr(c, nodes[0], expected)
+        }
+        if v.name == "unquote" {
+            error(c, v.span, "'#unquote' is only allowed inside '#code'")
+            return invalid()
+        }
         if v.name == "compiles" {
             return check_compiles(c, v)
         }
@@ -436,6 +459,8 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
     case ^ast.Bad:
     case ^ast.Switch:
         not_supported(c, n, "a switch")
+    case ^ast.Type_Ref:
+        return {mode = .Type, type = (^types.Type)(v.type)}
     case ^ast.Spread, ^ast.Field_Value:
         error(c, n.span, "this is only allowed as a call argument")
     case ^ast.Variadic_Type:
@@ -465,7 +490,24 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         error(c, v.span, "'_' cannot be used as a value")
         return invalid()
     }
-    res := lookup(c.scope, v.name)
+    scope     := c.scope
+    from_home := false
+    res: Lookup_Result
+    if h, marked := c.hygiene[v]; len(c.hygiene) > 0 && marked {
+        // A name of inserted Code: the declarations of its insertion, an implicit loop variable,
+        // then the scope of its #code.
+        res = lookup(c.scope, h.key)
+        if res.entity == nil && !res.ambiguous {
+            if r := lookup(c.scope, v.name); r.entity != nil && r.entity.implicit {
+                res = r
+            } else {
+                scope, from_home = h.home, true
+                res = lookup(scope, v.name)
+            }
+        }
+    } else {
+        res = lookup(scope, v.name)
+    }
     if res.ambiguous {
         error(c, v.span, "'%s' is ambiguous: declared in more than one imported module", v.name)
         return invalid()
@@ -473,15 +515,19 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
     e := res.entity
     if e == nil {
         if can_wait_for_name(c) {
-            yield_name(c, c.scope, v.name)
+            yield_name(c, scope, v.name)
             return invalid()
         }
         error(c, v.span, "undeclared name '%s'", v.name)
         return invalid()
     }
-    if e.owner == nil && is_overloadable(e) && c.open_producers > 0 && !c.final_pass {
+    if from_home && e.owner != nil {
+        error(c, v.span, "'%s' is a local declaration of the procedure around the '#code'; splice its value with '#unquote(%s)'", v.name, v.name)
+        return invalid()
+    }
+    if e.owner == nil && is_overloadable(e) && c.open_producers > 0 && !c.final_pass && !c.producers_blocked {
         // An open #if or bare #import can add an overload.
-        yield_name(c, c.scope, v.name)
+        yield_name(c, scope, v.name)
         return invalid()
     }
     c.out.uses[v] = e
@@ -1015,6 +1061,9 @@ check_binary :: proc(c: ^Checker, v: ^ast.Binary, expected: ^types.Type) -> Oper
     }
     t  := x.type
     tu := types.underlying(t)
+    if types.is_code(t) {
+        return bad_operand(c, v, v.op, t)
+    }
 
     ok: bool
     #partial switch v.op {
@@ -2452,7 +2501,7 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
             error(c, field.span, "module '%s' has no exported member '%s'", x.mod.name, field.name)
             return invalid()
         }
-        if is_overloadable(e) && x.mod.open_producers > 0 && !c.final_pass {
+        if is_overloadable(e) && x.mod.open_producers > 0 && !c.final_pass && !c.producers_blocked {
             yield_module_member(c, x.mod, field.name)
             return invalid()
         }

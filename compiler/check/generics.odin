@@ -550,7 +550,7 @@ check_poly_struct_inst :: proc(c: ^Checker, call: ^ast.Call, tmpl: ^Poly_Struct_
             c.proc_info = nil
             c.loop_depth = 0
             c.defer_depth = 0
-            def_clone   := ast.clone_node(p.default_node)
+            def_clone   := ast.clone_node(p.default_node, hook = hygiene_hook(c))
             arg, arg_ok := eval_poly_param_arg(c, def_clone, p)
             c.ctx = saved
             if c.yielded {
@@ -704,7 +704,7 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
     }
 
     err_before     := c.diags.error_count
-    cloned_members := ast.clone_nodes(tmpl.node.members)
+    cloned_members := ast.clone_nodes(tmpl.node.members, hook = hygiene_hook(c))
     fields         := make([dynamic]types.Field)
     defaults       := make([dynamic]Pending_Field_Default, context.temp_allocator)
     used_names     := make(map[string]bool, context.temp_allocator)
@@ -1311,7 +1311,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             c.scope = inst_scope
             c.module = tmpl.module
             c.proc_info = nil
-            def_clone := ast.clone_node(f.default_value)
+            def_clone := ast.clone_node(f.default_value, hook = hygiene_hook(c))
             spec      := Poly_Struct_Param{name = f.name.name, span = f.name.span}
             if f.type != nil {
                 pt_t := check_type(c, f.type)
@@ -1340,7 +1340,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             c.scope = inst_scope
             c.module = tmpl.module
             c.proc_info = nil
-            def_clone := ast.clone_node(f.default_value)
+            def_clone := ast.clone_node(f.default_value, hook = hygiene_hook(c))
             op        := check_expr(c, def_clone, nil)
             c.ctx = saved
             if c.yielded {
@@ -1855,7 +1855,7 @@ poly_instance_signature :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []
             return inst.info.type
         }
     }
-    pt   := ast.clone_node(tmpl.lit.type).derived.(^ast.Proc_Type)
+    pt   := ast.clone_node(tmpl.lit.type, hook = hygiene_hook(c)).derived.(^ast.Proc_Type)
     t, _ := check_instance_signature(c, tmpl, args, pt)
     return t
 }
@@ -1882,7 +1882,7 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     }
 
     // Clone the template AST and remove compile-time ($T: Type / $N: int) parameters from runtime params.
-    inst_lit            := ast.clone_proc_lit(tmpl.lit)
+    inst_lit            := ast.clone_proc_lit(tmpl.lit, hook = hygiene_hook(c))
     sym_name, disp_name := format_instance_names(tmpl.module, tmpl.name, args)
     if tmpl.symbol_base != "" {
         sym_name, _ = format_instance_names(tmpl.module, tmpl.symbol_base, args)
@@ -1932,6 +1932,7 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
         e.kind = .Var
         e.state = .Resolved
         e.name = f.name.name
+        e.key = ident_key(c, f.name)
         e.span = f.name.span
         e.file = tmpl.file
         e.module = tmpl.module

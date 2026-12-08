@@ -30,6 +30,16 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
     if c.yielded {
         return
     }
+    if len(c.out.node_files) > 0 {
+        if f := c.out.node_files[n]; f != nil && f != c.file {
+            // Inserted code from another file.
+            saved := c.file
+            c.file = f
+            defer c.file = saved
+            check_stmt(c, n)
+            return
+        }
+    }
     #partial switch v in n.derived {
     case ^ast.Block:
         open_scope(c)
@@ -49,6 +59,12 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
                 append(&c.tracked_imports, tr)
                 append(&c.scope.imports, mod)
                 c.scope.import_trackers[mod] = tr
+            }
+            return
+        }
+        if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "insert" {
+            if nodes, ok := insert_code(c, d, expr = false); ok {
+                check_stmt_list(c, nodes)
             }
             return
         }

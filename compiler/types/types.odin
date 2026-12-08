@@ -231,6 +231,12 @@ _t_type_ptr := Type{kind = .Pointer, elem = &_t_void, size = POINTER_SIZE, align
 _t_type := Type{kind = .Distinct, name = "Type", elem = &_t_type_ptr, size = POINTER_SIZE, align = POINTER_SIZE, complete = true}
 t_type := &_t_type
 @(private)
+_t_code_handle := Type{kind = .Int, name = "s64", size = 8, align = 8, signed = true, complete = true}
+// Code: a value is a handle of a syntax tree of the compiler. It has no operators.
+@(private)
+_t_code := Type{kind = .Distinct, name = "Code", elem = &_t_code_handle, size = 8, align = 8, complete = true}
+t_code := &_t_code
+@(private)
 _t_untyped_int := Type{kind = .Untyped_Int, name = "untyped int", complete = true}
 t_untyped_int := &_t_untyped_int
 @(private)
@@ -269,6 +275,7 @@ primitives := [?]Named{
     {"float", t_f32},
     {"string", t_string},
     {"Type", t_type},
+    {"Code", t_code},
 }
 
 init :: proc(t: ^Table, allocator := context.allocator) {
@@ -607,6 +614,10 @@ is_type_value :: proc(t: ^Type) -> bool {
     return underlying(t) == &_t_type_ptr
 }
 
+is_code :: proc(t: ^Type) -> bool {
+    return underlying(t) == &_t_code_handle
+}
+
 // True when a type cannot be copied implicitly (#no_copy struct, or contains one).
 is_no_copy :: proc(t: ^Type) -> bool {
     u := underlying(t)
@@ -658,7 +669,7 @@ is_untyped :: proc(t: ^Type) -> bool {
 
 is_integer :: proc(t: ^Type) -> bool {
     u := underlying(t)
-    return u.kind == .Int || u.kind == .Untyped_Int
+    return u.kind == .Int && u != &_t_code_handle || u.kind == .Untyped_Int
 }
 
 is_float :: proc(t: ^Type) -> bool {

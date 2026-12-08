@@ -522,7 +522,7 @@ check_shadowing :: proc(c: ^Checker, e: ^Entity) {
         return
     }
     for s := c.scope.parent; s != nil; s = s.parent {
-        if outer, ok := s.entities[e.name]; ok && outer.owner == e.owner && outer.kind == .Var && !outer.implicit {
+        if outer, ok := s.entities[scope_key(e)]; ok && outer.owner == e.owner && outer.kind == .Var && !outer.implicit {
             if emit_warning(c, .Shadow, e.span, "local variable '%s' shadows an earlier declaration in this procedure", e.name) {
                 diag.add(c.diags, .Note, outer.file, outer.span, "'%s' is declared here", outer.name)
             }

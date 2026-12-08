@@ -72,6 +72,7 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     defer interp.machine_destroy(&mach)
     opts := state.opts
     opts.files = {find_file, s}
+    opts.code = {quote_code, state}
     ok     := interp.machine_init(&mach, m, diags, state.out, opts)
     active := Active_Run{mach = &mach, rm = &rm, session = s}
     append(&state.runs, &active)

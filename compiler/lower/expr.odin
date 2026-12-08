@@ -61,7 +61,7 @@ lower_expr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
     }
     saved := l.span
-    l.span = n.span
+    set_span(l, n.span)
     defer l.span = saved
 
     if value, ok := l.checked.values[n]; ok {
@@ -276,6 +276,14 @@ lower_value :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
         if v.name == "procedure_of_call" {
             return proc_ref(l, l.checked.proc_of_call[v])
+        }
+        if v.name == "insert" {
+            l.inserted += 1
+            defer l.inserted -= 1
+            return lower_expr(l, l.checked.inserts[v][0])
+        }
+        if v.name == "code" {
+            return lower_quote(l, v)
         }
         if v.name == "caller_location" {
             // The directive's own location. In an inlined body it is in the file of the callee.
@@ -564,7 +572,7 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
     }
     saved := l.span
-    l.span = n.span
+    set_span(l, n.span)
     defer l.span = saved
 
     #partial switch v in n.derived {
@@ -582,6 +590,11 @@ lower_addr :: proc(l: ^Lowerer, n: ^ast.Node) -> ir.Value {
         }
         return var_addr(l, e)
     case ^ast.Directive:
+        if v.name == "insert" {
+            l.inserted += 1
+            defer l.inserted -= 1
+            return lower_addr(l, l.checked.inserts[v][0])
+        }
         if run := check.run_data_of(l.checked, v); run != nil {
             return run_data_global(l, run.data)
         }
@@ -672,6 +685,9 @@ has_address :: proc(l: ^Lowerer, n: ^ast.Node) -> bool {
         e := l.checked.uses[v]
         return e.kind == .Var || e.kind == .Field_Alias || e.kind == .Context || e.run != nil || e.aggregate
     case ^ast.Directive:
+        if v.name == "insert" {
+            return has_address(l, l.checked.inserts[v][0])
+        }
         return check.run_data_of(l.checked, v) != nil
     case ^ast.Deref:
         return true
@@ -1432,12 +1448,14 @@ inline_proc_call :: proc(l: ^Lowerer, call_node: ^ast.Call, info: ^check.Proc_In
     saved_scope  := l.scope
     saved_span   := l.span
     saved_nbc    := l.no_bounds_check
+    saved_insert := l.inserted
     defer_base   := len(l.defers)
     l.slots = entry.slots
     l.scopes = entry.scopes
     l.scope = entry.scope
     l.span = info.lit.span
     l.no_bounds_check = info.no_bounds_check
+    l.inserted = 0
 
     append(&l.inline_stack, info.lit)
     append(&l.inline_frames, Inline_Frame{
@@ -1479,6 +1497,7 @@ inline_proc_call :: proc(l: ^Lowerer, call_node: ^ast.Call, info: ^check.Proc_In
     l.scope = saved_scope
     l.span = saved_span
     l.no_bounds_check = saved_nbc
+    l.inserted = saved_insert
 
     l.block = exit_b
     switch len(results) {
@@ -1826,7 +1845,7 @@ direct_call :: proc(l: ^Lowerer, n: ^ast.Node) -> (call: ^ast.Call, force_inline
 @(private)
 lower_call_into :: proc(l: ^Lowerer, call: ^ast.Call, force_inline: bool, t: ^types.Type, dest: ir.Value) {
     saved := l.span
-    l.span = call.span
+    set_span(l, call.span)
     defer l.span = saved
     if v := lower_call(l, call, t, force_inline, dest); v != nil {
         emit(l, {op = .Store, type = t}, dest, v)
@@ -1979,6 +1998,28 @@ lower_compiler_report :: proc(l: ^Lowerer, v: ^ast.Call) {
         return emit(l, {op = .Load, type = t}, emit(l, {op = .Field_Addr, type = t, index = index}, s))
     }
     emit(l, {op = .Compiler_Report, type = types.t_void}, message, field(l, s, 0, types.t_string), field(l, s, 1, types.t_s64), field(l, s, 2, types.t_s64))
+}
+
+// A #code with #unquote: each value and the result go through a slot.
+@(private)
+lower_quote :: proc(l: ^Lowerer, d: ^ast.Directive) -> ir.Value {
+    h    := l.checked.quotes[d]
+    t    := l.checked.codes[h - 1]
+    args := make([]ir.Value, len(t.unquotes) + 1, context.temp_allocator)
+    for u, i in t.unquotes {
+        arg := u.args[0]
+        if sp, is_spread := arg.derived.(^ast.Spread); is_spread {
+            arg = sp.expr
+        }
+        ut := t.unquote_types[i]
+        s  := temp_slot(l, ut)
+        emit(l, {op = .Store, type = ut}, s, lower_expr(l, arg))
+        args[i] = s
+    }
+    result := temp_slot(l, types.t_code)
+    args[len(args) - 1] = result
+    emit(l, {op = .Code_Quote, type = types.t_void, index = int(h)}, ..args)
+    return emit(l, {op = .Load, type = types.t_code}, result)
 }
 
 // A call of a #compiler procedure: each argument and the result go through a slot.

@@ -169,6 +169,7 @@ Entity :: struct {
     kind:                Entity_Kind,
     state:               Entity_State,
     name:                string,
+    key:                 string, // the key in its scope when it is not name: a hygienic name of inserted code
     span:                source.Span,
     file:                ^source.Source_File,
     scope:               ^Scope,
@@ -442,7 +443,11 @@ Checked_File :: struct {
     free_array:       ^ast.Proc_Lit,
     foreign_procs:    [dynamic]^Proc_Info, // #foreign procedures; their lit has no body
     libraries:        [dynamic]^Library,
-    runs:             map[^ast.Node]^Run_Info, // #run directives and global initializers that run
+    runs:             map[^ast.Node]^Run_Info,           // #run directives and global initializers that run
+    codes:            [dynamic]Code_Value,               // by Code handle - 1
+    quotes:           map[^ast.Directive]Code_Handle,    // the template of each #code
+    inserts:          map[^ast.Directive][]^ast.Node,    // the code of each #insert
+    node_files:       map[^ast.Node]^source.Source_File, // the file of each root of inserted code
     // typeInfo of an interface or an interface instance: the argument node -> its info.
     interface_infos:  map[^ast.Node]Interface_Type_Info_Use,
     table:            types.Table,
@@ -504,6 +509,7 @@ Checker :: struct {
     implicit_runs:       map[^ast.Node]^ast.Directive, // by initializer of a global variable, and by #assert
     name_waiters:        [dynamic]^Task,
     open_producers:      int,
+    producers_blocked:   bool, // each open producer waits for a name or a procedure body: overload sets are complete
     yielded:             bool,
     wait:                Wait_Info,
     final_pass:          bool,
@@ -550,6 +556,9 @@ Checker :: struct {
     c_symbols:           map[string]^Proc_Info,            // #foreign symbol -> first declaration
     // Interfaces.
     signature_lits:      map[^ast.Directive]^ast.Proc_Lit, // name :: #signature { } in an impl
+    // Inserted code.
+    hygiene:             map[^ast.Ident]Hygiene,           // the identifiers of inserted Code without backtick
+    marks:               int,                              // the last mark of an insertion
 }
 
 @(private)
@@ -895,6 +904,7 @@ new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity 
     e := new(Entity)
     e.kind = kind
     e.name = name.name
+    e.key = ident_key(c, name)
     e.span = name.span
     e.file = c.file
     e.module = c.module
@@ -977,6 +987,9 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
         resolve_constant(c, e, d)
     } else {
         resolve_variable(c, e, d)
+        if !c.yielded {
+            check_code_var(c, e)
+        }
     }
     if !c.yielded {
         check_entity_notes(c, e, d)
@@ -1025,6 +1038,9 @@ resolve_local_entity :: proc(c: ^Checker, e: ^Entity) {
         resolve_constant(c, e, d)
     } else {
         resolve_variable(c, e, d)
+        if !c.yielded {
+            check_code_var(c, e)
+        }
     }
     if !c.yielded {
         check_entity_notes(c, e, d)
@@ -1462,6 +1478,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
         e.kind = .Var
         e.state = .Resolved
         e.name = f.name.name
+        e.key = ident_key(c, f.name)
         e.span = f.name.span
         e.file = c.file
         e.module = c.module
@@ -1629,6 +1646,18 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
     }
     if len(results) == 1 && results[0] == types.t_void {
         results = nil
+    }
+    if is_def && compile_time_d == nil && find_proc_directive(pt, "expand") == nil {
+        for t, i in params {
+            if types.is_code(t) {
+                error(c, pt.params[i].span, "a procedure with a Code parameter must be #compile_time: a Code value exists only at compile time")
+            }
+        }
+        for t, i in results {
+            if types.is_code(t) {
+                error(c, pt.results[i].span, "a procedure with a Code result must be #compile_time: a Code value exists only at compile time")
+            }
+        }
     }
     return types.proc_type(&c.out.table, params, results, is_variadic = is_variadic, c_call = is_c_call, c_variadic = c_variadic)
 }
