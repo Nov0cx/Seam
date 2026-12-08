@@ -768,6 +768,8 @@ make_poly_proc_template :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name: string) -
         case "cold":
             cold_dir = d
         case "symmetric", "c_call", "compile_time":
+        case "expand":
+            check_macro_directives(c, pt)
         case "modify":
             if modify_dir != nil {
                 error(c, d.span, "a procedure can have only one '#modify'")
@@ -1937,6 +1939,8 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
             info.cold = true
         case "compile_time":
             info.compile_time = true
+        case "expand":
+            info.is_macro = true
         }
     }
 
@@ -1963,6 +1967,10 @@ instantiate_poly_proc :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Po
     // Cache before enqueuing body so recursive calls to the same instance hit the cache immediately.
     append(&tmpl.instances, Poly_Proc_Instance{args = args, info = info})
     c.out.lits[inst_lit] = info
+    if info.is_macro {
+        info.body_state = .Done
+        return info
+    }
     enqueue_proc_body(c, info)
     return info
 }

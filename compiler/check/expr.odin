@@ -483,7 +483,7 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
 @(private)
 check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
     if v.backtick {
-        not_supported(c, v, "a backtick name")
+        error(c, v.span, "a backtick name is only allowed in the body of an #expand procedure or in '#code'")
         return invalid()
     }
     if v.name == "_" {
@@ -521,7 +521,7 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         error(c, v.span, "undeclared name '%s'", v.name)
         return invalid()
     }
-    if from_home && e.owner != nil {
+    if from_home && e.owner != nil && (c.proc_info == nil || e.owner != c.proc_info.lit) {
         error(c, v.span, "'%s' is a local declaration of the procedure around the '#code'; splice its value with '#unquote(%s)'", v.name, v.name)
         return invalid()
     }
@@ -611,6 +611,10 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
             return invalid()
         }
         if info := c.out.lits[e.proc_lit]; info != nil {
+            if info.is_macro && !is_callee(c, use_node) {
+                error(c, use_node.span, "'%s' is an #expand procedure; it cannot be a procedure value", use_node.name)
+                return invalid()
+            }
             if !is_callee(c, use_node) {
                 if info.compiler_proc != .None {
                     error(c, use_node.span, "'%s' is a #compiler procedure. It can only be called, not used as a value", use_node.name)
@@ -1430,6 +1434,14 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
     c.callee = v.expr
     callee := check_expr(c, v.expr, nil)
     c.callee = saved_callee
+    if callee.mode == .Value || callee.mode == .Poly_Proc || callee.mode == .Overloaded {
+        quote_macro_args(c, v, callee)
+        x := check_call_target(c, v, callee)
+        if info := macro_of_call(c, v); info != nil && !c.yielded {
+            return check_expansion(c, v, info, x)
+        }
+        return x
+    }
     #partial switch callee.mode {
     case .Invalid:
         for arg in v.args {
@@ -1483,6 +1495,13 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
         return invalid()
     case .Poly_Struct:
         return check_poly_struct_inst(c, v, callee.poly_struct)
+    }
+    return check_call_with(c, v, callee)
+}
+
+@(private)
+check_call_target :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
+    #partial switch callee.mode {
     case .Poly_Proc:
         return check_poly_proc_call(c, v, callee.poly_proc)
     case .Overloaded:

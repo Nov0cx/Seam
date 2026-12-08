@@ -1,0 +1,150 @@
+// #expand macros: expansion at the call, hygiene, backtick names, `defer and `return.
+#import "Compiler";
+Dev   :: #import "Dev"(impl = "Fast");
+Iface :: #interface "Dev";
+
+log :: (s: string) { print("%\n", s); }
+
+// A value macro. Its tmp does not hide the tmp of the caller.
+twice :: (x: s64) -> s64 #expand {
+    tmp := x * 2;
+    return tmp;
+}
+
+// The arguments are evaluated once, before the body.
+calls := 0;
+next :: () -> s64 { calls += 1; return calls; }
+square :: (x: s64) -> s64 #expand { return x * x; }
+
+// `name declares in the caller; `defer runs when the scope of the caller ends.
+scope :: (name: string) #expand {
+    defer log("macro end");
+    `defer log(name);
+    `entered := true;
+    log("macro body");
+}
+
+orReturn :: (ok: bool) #expand {
+    defer log("macro defer");
+    if !ok `return;
+}
+
+orReturnValue :: (ok: bool, value: s64) #expand {
+    if !ok `return value;
+}
+
+run :: (ok: bool) {
+    defer log("run defer");
+    orReturn(ok);
+    log("after orReturn");
+}
+
+compute :: (ok: bool) -> s64 {
+    orReturnValue(ok, -1);
+    return 7;
+}
+
+// A Code parameter is not evaluated; its names resolve at the call.
+check :: (cond: Code) #expand {
+    if !(#insert cond)  log(#run describe(cond));
+}
+
+describe :: (cond: Code) -> string #compile_time {
+    root := compilerGetNodes(cond);
+    return ifx root.Kind == .Binary then "failed: comparison" else "failed: other";
+}
+
+// A backtick name in a nested macro resolves in the macro that calls it.
+increment :: () #expand {
+    `count += 1;
+}
+countTwice :: () #expand {
+    count := 100;
+    increment();
+    increment();
+    `total = count;
+}
+
+// `return in a nested macro leaves the macro that calls it.
+firstPositive :: (a: s64, b: s64) -> s64 #expand {
+    pick(a);
+    pick(b);
+    return 0;
+}
+pick :: (x: s64) #expand {
+    if x > 0 `return x;
+}
+
+swap :: (a: *$T, b: *T) #expand {
+    tmp := a.*;
+    a.* = b.*;
+    b.* = tmp;
+}
+
+readDevice :: ($G: Iface, device: *G.Device) -> s64 #expand {
+    return G.read(device) + G.LIMIT;
+}
+
+line :: (loc := #caller_location) -> s64 #expand {
+    return loc.LineNumber;
+}
+
+atCompileTime :: () -> s64 {
+    return twice(4) + square(3);
+}
+
+main :: () {
+    tmp := 1;
+    print("% %\n", twice(21), tmp);
+    print("% %\n", square(next()), calls);
+    {
+        scope("block end");
+        log("block");
+        print("%\n", entered);
+    }
+    run(true);
+    run(false);
+    print("% %\n", compute(true), compute(false));
+    x := 3;
+    check(x > 5);
+    check(x < 5);
+    ready := true;
+    check(!ready);
+    total := 0;
+    countTwice();
+    print("%\n", total);
+    print("% % %\n", firstPositive(-1, 5), firstPositive(2, 5), firstPositive(-1, -2));
+    a, b := 1, 2;
+    swap(*a, *b);
+    f, g := 1.5, 2.5;
+    swap(*f, *g);
+    print("% % % %\n", a, b, f, g);
+    device := Dev.open(1);
+    print("%\n", readDevice(Dev, device));
+    print("%\n", line());
+    print("%\n", #run atCompileTime());
+}
+
+/* expected
+42 1
+1 1
+macro body
+macro end
+block
+true
+block end
+macro defer
+after orReturn
+run defer
+macro defer
+run defer
+7 -1
+failed: comparison
+failed: other
+102
+5 2 0
+2 1 2.5 1.5
+11
+124
+17
+*/

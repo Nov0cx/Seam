@@ -128,7 +128,7 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
     case ^ast.Push_Context:
         check_push_context(c, v)
     case ^ast.Backtick_Stmt:
-        not_supported(c, n, "a backtick statement")
+        check_backtick_stmt(c, v)
     case ^ast.Bad:
     case:
         error(c, n.span, "expected a statement")
@@ -789,7 +789,7 @@ check_return :: proc(c: ^Checker, r: ^ast.Return) {
         }
     }
     defer c.tail_return = nil
-    results := c.proc_info.type.results
+    results := current_results(c)
 
     // 'return b;' in a #modify block gives an empty message.
     if c.proc_info.is_modify && len(r.results) == 1 {

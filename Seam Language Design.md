@@ -1491,7 +1491,7 @@ readOrReturn :: (path: string) #expand {
 | Backtick | `` `name `` resolves in the caller's scope. `` `name := v `` declares `name` in the caller's scope. A backtick outside an `#expand` body is an error |
 | Results | A macro with results is an expression. `return x` leaves the macro with the value `x` |
 | `` `return `` | Returns from the caller, with the result types of the caller. When the caller is a macro, it leaves that macro. The deferred statements of the macro and of the caller run |
-| `` `defer `` | Runs when the caller's scope ends, not when the macro ends |
+| `` `defer `` | Runs when the caller's scope ends, not when the macro ends. It must be a statement of the macro body, not inside a block or a branch |
 | Nesting | A macro can call macros. More than 64 nested expansions is an error at the call, with the chain of calls |
 | Restrictions | An `#expand` procedure is not a procedure value. It cannot have `#c_call`, `#foreign`, `#export` or `#compile_time` |
 | Errors | An error in an expansion points at the macro code, with a note at the call |

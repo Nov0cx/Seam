@@ -278,6 +278,7 @@ Proc_Info :: struct {
     uses_failed:         bool,                // the body names a declaration that failed; its error is reported there
     is_run:              bool,                // the frame of #run code
     compile_time:        bool,                // #compile_time: only #run code and other #compile_time procedures use it
+    is_macro:            bool,                // #expand: its body is checked at each call; it is not lowered
     is_modify:           bool,                // the frame of a #modify block: 'return b;' gives an empty message
     tail_params:         [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
     using_aliases:       [dynamic]^Entity,    // members brought into scope by 'using' parameters
@@ -447,6 +448,7 @@ Checked_File :: struct {
     codes:            [dynamic]Code_Value,               // by Code handle - 1
     quotes:           map[^ast.Directive]Code_Handle,    // the template of each #code
     inserts:          map[^ast.Directive][]^ast.Node,    // the code of each #insert
+    expansions:       map[^ast.Call]^Expansion,          // the calls of #expand procedures
     node_files:       map[^ast.Node]^source.Source_File, // the file of each root of inserted code
     // typeInfo of an interface or an interface instance: the argument node -> its info.
     interface_infos:  map[^ast.Node]Interface_Type_Info_Use,
@@ -469,6 +471,7 @@ Check_Context :: struct {
     compile_time_sig:    bool, // checking the parameters of a #compile_time procedure
     suppressed_warnings: Warning_Set,
     lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
+    expansion:           ^Expansion, // the macro expansion that is checked now, or nil
 }
 
 @(private)
@@ -559,6 +562,7 @@ Checker :: struct {
     // Inserted code.
     hygiene:             map[^ast.Ident]Hygiene,           // the identifiers of inserted Code without backtick
     compiler_mod:        ^Module,                          // the Compiler module, after its first #compiler procedure
+    expansion_overflow:  bool,                             // an expansion did not end; its notes are reported
     marks:               int,                              // the last mark of an insertion
 }
 
@@ -1470,7 +1474,12 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
             cold_dir = d
         case "compile_time":
             info.compile_time = true
+        case "expand":
+            info.is_macro = true
         }
+    }
+    if info.is_macro {
+        check_macro_directives(c, pt)
     }
     if info.force_inline && info.cold {
         err_dir := cold_dir.span.lo > force_inline_dir.span.lo ? cold_dir : force_inline_dir
@@ -1496,6 +1505,10 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
         params[i] = e
     }
     info.params = params
+    if info.is_macro {
+        info.body_state = .Done
+        return info
+    }
     enqueue_proc_body(c, info)
     return info
 }
@@ -1559,6 +1572,12 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             continue
         }
         if is_def && (d.name == "no_bounds_check" || d.name == "no_warnings" || d.name == "force_inline" || d.name == "cold" || d.name == "symmetric" || d.name == "export") {
+            continue
+        }
+        if d.name == "expand" {
+            if !is_def {
+                error(c, d.span, "'#expand' is only allowed on a procedure definition")
+            }
             continue
         }
         if d.name == "default" || d.name == "optional" || d.name == "required_if" || is_lifecycle_directive(d.name) {

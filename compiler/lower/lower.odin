@@ -28,11 +28,14 @@ Defer_Entry :: struct {
 
 @(private)
 Inline_Frame :: struct {
-    lit:          ^ast.Proc_Lit,
-    type:         ^types.Type,
-    result_slots: []ir.Slot,
-    exit_block:   ir.Block_Id,
-    defer_base:   int,
+    lit:           ^ast.Proc_Lit,
+    type:          ^types.Type,
+    result_slots:  []ir.Slot,
+    exit_block:    ir.Block_Id,
+    defer_base:    int,
+    // A macro expansion: its `defer statements, which join the scope of the call when it ends.
+    is_macro:      bool,
+    caller_defers: [dynamic]Defer_Entry,
 }
 
 @(private)
@@ -1085,6 +1088,8 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
         lower_for(l, v)
     case ^ast.Return:
         lower_return(l, v)
+    case ^ast.Backtick_Stmt:
+        lower_backtick(l, v)
     case ^ast.Defer:
         append(&l.defers, Defer_Entry{stmt = v.stmt, is_err = v.is_err, ctx = l.ctx, scope = l.scope})
     case ^ast.Push_Context:

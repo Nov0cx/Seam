@@ -284,6 +284,11 @@ mark_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
         clone.backtick = false
         return
     }
+    // Code written in inserted code or in a macro keeps the hygiene of that code.
+    if h, ok := m.c.hygiene[original]; ok {
+        m.c.hygiene[clone] = h
+        return
+    }
     m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = m.template.home}
 }
 

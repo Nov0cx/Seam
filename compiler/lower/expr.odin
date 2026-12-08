@@ -1513,6 +1513,91 @@ inline_proc_call :: proc(l: ^Lowerer, call_node: ^ast.Call, info: ^check.Proc_In
     return emit(l, {op = .Make_Tuple, type = res_t}, ..vals)
 }
 
+// The code of a macro call: its body with the argument values in its parameters.
+@(private)
+lower_expansion :: proc(l: ^Lowerer, exp: ^check.Expansion, arg_vals: []ir.Value, res_t: ^types.Type) -> ir.Value {
+    results      := exp.results
+    result_slots := make([]ir.Slot, len(results), context.temp_allocator)
+    for rt, i in results {
+        result_slots[i] = temp_slot(l, rt)
+    }
+    exit_b := ir.add_block(l.p)
+    if len(l.inline_frames) == 0 {
+        l.inline_call_span = exp.call.span
+    }
+    saved_span   := l.span
+    saved_insert := l.inserted
+    saved_scope  := l.scope
+    // A macro of another file keeps the span of the call.
+    if exp.info.file != l.p.file {
+        l.span = exp.call.span
+        l.inserted += 1
+    }
+    append(&l.inline_frames, Inline_Frame{
+        lit           = exp.info.lit,
+        type          = exp.info.type,
+        result_slots  = result_slots,
+        exit_block    = exit_b,
+        defer_base    = len(l.defers),
+        is_macro      = true,
+        caller_defers = make([dynamic]Defer_Entry, context.temp_allocator),
+    })
+    for e, i in exp.params {
+        if e != nil && e.kind == .Var && arg_vals[i] != nil {
+            emit(l, {op = .Store, type = e.type}, slot_for(l, e), arg_vals[i])
+        }
+    }
+    enter_decl_scope(l, exp.body)
+    lower_stmts(l, exp.body)
+    if !terminated(l) {
+        if len(results) == 0 {
+            emit(l, {op = .Br, then_block = exit_b})
+        } else {
+            emit(l, {op = .Unreachable})
+        }
+    }
+    frame := pop(&l.inline_frames)
+    l.scope = saved_scope
+    l.span = saved_span
+    l.inserted = saved_insert
+    l.block = exit_b
+    append(&l.defers, ..frame.caller_defers[:])
+    switch len(results) {
+    case 0:
+        return nil
+    case 1:
+        return emit(l, {op = .Load, type = results[0]}, result_slots[0])
+    }
+    vals := make([]ir.Value, len(results), context.temp_allocator)
+    for rt, i in results {
+        vals[i] = emit(l, {op = .Load, type = rt}, result_slots[i])
+    }
+    return emit(l, {op = .Make_Tuple, type = res_t}, ..vals)
+}
+
+// `defer and `return in a macro body.
+@(private)
+lower_backtick :: proc(l: ^Lowerer, v: ^ast.Backtick_Stmt) {
+    frame := &l.inline_frames[len(l.inline_frames) - 1]
+    #partial switch s in v.stmt.derived {
+    case ^ast.Defer:
+        append(&frame.caller_defers, Defer_Entry{stmt = s.stmt, is_err = s.is_err, ctx = l.ctx, scope = l.scope})
+    case ^ast.Return:
+        // A return of the caller. The deferred statements run in order: those of the macro, its
+        // `defer statements, then those of the caller.
+        outer := pop(&l.inline_frames)
+        saved := l.defers
+        all   := make([dynamic]Defer_Entry, 0, len(saved) + len(outer.caller_defers), context.temp_allocator)
+        append(&all, ..saved[:outer.defer_base])
+        append(&all, ..outer.caller_defers[:])
+        append(&all, ..saved[outer.defer_base:])
+        l.defers = all
+        lower_return(l, s)
+        l.defers = saved
+        append(&l.inline_frames, outer)
+    }
+}
+
 @(private)
 // A call. When dest is not nil and the call writes its by-reference result to dest, the result is nil.
 // With tail, the call is a #tail call that ends the procedure: it passes the by-reference results of the
@@ -1597,7 +1682,8 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     if target_info != nil && target_info.compiler_proc != .None {
         return lower_compiler_call(l, v, target_info, fields, t)
     }
-    do_inline := target_info != nil && (force_inline || target_info.force_inline) && can_inline(l, target_lit)
+    expansion := l.checked.expansions[v]
+    do_inline := expansion != nil || target_info != nil && (force_inline || target_info.force_inline) && can_inline(l, target_lit)
 
     callee: ir.Value
     pt: ^types.Type
@@ -1630,6 +1716,9 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         switch ev.kind {
         case .Expr:
             pi := ev.param_index
+            if expansion != nil && types.is_code(pt.params[pi]) {
+                continue
+            }
             if !do_inline && ir.param_by_ref(pt, pi) && has_address(l, ev.expr) && types.underlying(final_type(l, ev.expr)) == types.underlying(pt.params[pi]) {
                 args[pi + 1] = lower_addr(l, ev.expr)
                 by_addr[pi] = true
@@ -1706,6 +1795,9 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
             with_var[len(args) + j] = typed_value(l, lower_expr(l, n), final_type(l, n))
         }
         args = with_var
+    }
+    if expansion != nil {
+        return lower_expansion(l, expansion, args[1:], t)
     }
     if do_inline {
         return inline_proc_call(l, v, target_info, args[1:], t, v.span)
