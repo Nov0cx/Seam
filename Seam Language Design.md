@@ -1196,7 +1196,7 @@ Identifiers in a quasi-quote resolve where the `#code` is written, unless backti
 ```
 makeChecked :: (body: TypedCode) -> Code #compile_time {
     return codeRewrite(body, (n: *CodeNode) -> *CodeNode #compile_time {
-        if n.Kind != .BinaryOperator  return n;
+        if n.Kind != .Binary  return n;
         op := cast(*CodeBinaryOperator) n;
         if !isInteger(op.Type) || op.OperatorType != .Add  return n;
         return compilerGetNodes(#code addChecked(#unquote(op.Left), #unquote(op.Right), `loc));
