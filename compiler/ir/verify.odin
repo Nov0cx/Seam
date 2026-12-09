@@ -940,23 +940,6 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             }
         }
 
-    case .Assert_Check:
-        if (len(instr.args) != 1 && len(instr.args) != 2) || !expect_type(pv, bi, ii, instr) {
-            if len(instr.args) != 1 && len(instr.args) != 2 {
-                verror(v, "proc %s, b%d[%d]: assert_check expects 1 or 2 operands, got %d", p.name, bi, ii, len(instr.args))
-            }
-            return
-        }
-        if instr.type != types.t_bool {
-            verror(v, "proc %s, b%d[%d]: assert_check type must be bool", p.name, bi, ii)
-        }
-        if !check_value(pv, instr.args[0], types.t_bool) {
-            verror(v, "proc %s, b%d[%d]: assert_check condition must be bool", p.name, bi, ii)
-        }
-        if len(instr.args) == 2 && !check_value(pv, instr.args[1], types.t_string) {
-            verror(v, "proc %s, b%d[%d]: assert_check message must be string", p.name, bi, ii)
-        }
-
     case .Br:
         expect_args(pv, bi, ii, instr, 0)
 

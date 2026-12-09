@@ -1615,15 +1615,6 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     if e := callee_entity; e != nil {
         if e.kind == .Builtin {
             #partial switch e.builtin {
-            case .Assert:
-                cond := lower_expr(l, v.args[0])
-                if len(v.args) == 2 {
-                    msg := lower_expr(l, v.args[1])
-                    emit(l, {op = .Assert_Check, type = types.t_bool}, cond, msg)
-                } else {
-                    emit(l, {op = .Assert_Check, type = types.t_bool}, cond)
-                }
-                return nil
             case .Compiler_Report:
                 lower_compiler_report(l, v)
                 return nil
@@ -2574,4 +2565,3 @@ lower_array_pop :: proc(l: ^Lowerer, v: ^ast.Call, elem_t: ^types.Type) -> ir.Va
     elem_addr := emit(l, {op = .Index_Addr, type = elem_t}, data, new_cnt)
     return emit(l, {op = .Load, type = elem_t}, elem_addr)
 }
-

@@ -979,7 +979,6 @@ fastAdd :: (a: s64, b: s64) -> s64 #force_inline {
 work :: (a: [] s64, i: s64, d: s64, sh: s64, ok: bool) -> s64 {
     if #likely ok {
         x := fastAdd(a[i], 1);
-        assert(x != 0, "non-zero");
         return (x / d) << sh;
     }
     if d == 0  fail(d);
@@ -1011,7 +1010,6 @@ main :: () {
         // Release builds have no bounds and shift checks, so they do not declare these traps.
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_bounds(ptr, i64, i64, i64, i64) #2") == debug_mode)
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_shift_s64(ptr, i64, i64, i64, i64) #2") == debug_mode)
-        testing.expect(t, strings.contains(ll, "declare void @__seam_trap_assert(ptr, i64, i64, ptr, i64) #2"))
         testing.expect(t, strings.contains(ll, "attributes #2 = { cold noreturn }"))
 
         // Branch weights metadata emitted in both debug and release builds.
@@ -1025,54 +1023,6 @@ main :: () {
 
     // Both interpreter and native debug/release builds produce identical output.
     expect_same_as_interp(t, "hints_run", src, "10\n")
-}
-
-// Runtime assert trap matches between interpreter and compiled LLVM executables (debug and release).
-@(test)
-assert_trap_interp_and_llvm :: proc(t: ^testing.T) {
-    context.allocator = context.temp_allocator
-    defer free_all(context.temp_allocator)
-
-    src := `main :: () {
-    x := 5;
-    assert(x == 5, "ok");
-    assert(x == 6, "bad x");
-}
-`
-    m   := compile_to_ir(t, src, "assert_trap.sm")
-
-    interp_diags: diag.Diagnostics
-    diag.init(&interp_diags)
-    interp_out := strings.builder_make()
-    ok_i       := interp.run_main(m, &interp_diags, strings.to_writer(&interp_out))
-    testing.expect(t, !ok_i)
-    testing.expect(t, strings.contains(diag.to_string(&interp_diags), "assertion failed: bad x"))
-
-    _, _, clang_err := find_clang("", context.temp_allocator)
-    if clang_err != "" {
-        return
-    }
-
-    dir := make_test_dir(t, "assert_trap")
-    defer os.remove_all(dir)
-    ext := ODIN_OS == .Windows ? ".exe" : ""
-
-    for release in ([?]bool{false, true}) {
-        exe, _ := os.join_path({dir, fmt.tprintf("a_%v%s", release, ext)}, context.temp_allocator)
-        diags: diag.Diagnostics
-        diag.init(&diags)
-        err, ok := build_module(m, &diags, Build_Options{output_path = exe, release = release})
-        if !ok {
-            testing.fail_now(t, err)
-        }
-        state, _, stderr, exec_err := os.process_exec({command = {exe}}, context.temp_allocator)
-        if exec_err != nil {
-            testing.fail_now(t, fmt.tprintf("failed to run %s: %v", exe, exec_err))
-        }
-        testing.expect(t, state.exit_code != 0)
-        testing.expect(t, strings.contains(string(stderr), "assert_trap.sm:4:"))
-        testing.expect(t, strings.contains(string(stderr), "assertion failed: bad x"))
-    }
 }
 
 // Polymorphic structs and procedures emit stable LLVM symbol names and human-readable debug info.

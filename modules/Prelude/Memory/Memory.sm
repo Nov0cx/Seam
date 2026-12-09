@@ -78,7 +78,7 @@ new :: ($T: Type, allocator := context.Allocator, loc := #caller_location) -> *T
 // count new elements. They are zero: newArray does not write field defaults. Empty when it fails.
 newArray :: (count: s64, $T: Type, allocator := context.Allocator, loc := #caller_location) -> [] T {
     p := cast(*T) alloc(count * sizeOf(T), alignOf(T), allocator, loc);
-    if p == null {
+    if #unlikely p == null {
         empty: [] T;
         return empty;
     }
@@ -114,7 +114,7 @@ growArray :: (array: *RawArray, capacity: s64, elementSize: s64, alignment: s64,
     if array.Allocator.Proc == null  array.Allocator = context.Allocator;
     if elementSize > 0 {
         data := resize(array.Data, array.Allocated * elementSize, capacity * elementSize, alignment, array.Allocator, loc);
-        assert(data != null, "out of memory in a dynamic array");
+        if #unlikely data == null  memoryPanic(loc, "out of memory in a dynamic array");
         array.Data = data;
     }
     array.Allocated = capacity;
@@ -303,7 +303,7 @@ arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
     want := size + cast(s64) align;
     if want < a.ChunkSize  want = a.ChunkSize;
     chunk := cast(*ArenaChunk) alloc(ARENA_CHUNK_HEADER + want, 16, a.Backing);
-    if chunk == null  return null;
+    if #unlikely chunk == null  return null;
     chunk.Size = want;
     if c != null  c.Next = chunk;
     else          a.First = chunk;
@@ -327,7 +327,7 @@ VirtualArena :: struct {
 virtualArenaInit :: (va: *VirtualArena, reserve: s64 = 64 * GiB, commitStep: s64 = 64 * KiB) -> bool {
     size := cast(s64) alignForward(cast(u64) reserve, OSMem.RESERVE_GRANULE);
     base := cast(*u8) OSMem.reserve(cast(u64) size);
-    if base == null  return false;
+    if #unlikely base == null  return false;
     va.Base = base;
     va.Reserved = size;
     va.Committed = 0;
@@ -353,11 +353,11 @@ virtualArenaPush :: (va: *VirtualArena, size: s64, alignment: s64) -> *void {
     align := cast(u64) (ifx alignment > 0 then alignment else 16);
     start := cast(s64) alignForward(cast(u64) va.Used, align);
     end   := start + size;
-    if end > va.Reserved  return null;
+    if #unlikely end > va.Reserved  return null;
     if end > va.Committed {
         committed := cast(s64) alignForward(cast(u64) end, cast(u64) va.CommitStep);
         if committed > va.Reserved  committed = va.Reserved;
-        if !OSMem.commit(va.Base + va.Committed, cast(u64) (committed - va.Committed))  return null;
+        if #unlikely !OSMem.commit(va.Base + va.Committed, cast(u64) (committed - va.Committed))  return null;
         va.Committed = committed;
     }
     va.Used = end;
@@ -528,7 +528,7 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
             align   := ifx alignment > 16 then alignment else 16;
             padding := cast(s64) alignForward(cast(u64) sizeOf(TrackedBlock), cast(u64) align);
             inner   := cast(*u8) t.Inner.Proc(.Allocate, size + padding, 0, null, align, t.Inner.Data);
-            if inner == null  return null;
+            if #unlikely inner == null  return null;
             memory := inner + padding;
             b := trackedBlock(memory);
             b.Size = size;
@@ -553,14 +553,14 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
         case .Free;
             if oldMemory == null  return null;
             b := trackedBlock(oldMemory);
-            if b.Live != TRACKED_LIVE {
+            if #unlikely b.Live != TRACKED_LIVE {
                 loc := context.AllocLocation;
                 writeStdout("tracking allocator: free of a block that is not live (freed twice or never allocated) at ");
                 writeStdout(loc.FullyPathedFilename);
                 writeStdout(":");
                 writeDecimal(loc.LineNumber);
                 writeStdout("\n");
-                assert(false, "free of a block that is not live");
+                memoryPanic(loc, "free of a block that is not live");
             }
             if b.Previous != null  b.Previous.Next = b.Next;
             else                   t.First = b.Next;
@@ -604,6 +604,32 @@ trackedBlock :: (memory: *void) -> *TrackedBlock {
 #scope_file
 
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
+
+memoryPanic :: (loc: SourceCodeLocation, message: string) #cold {
+    if loc.FullyPathedFilename.Count > 0 {
+        memoryWriteStderr(loc.FullyPathedFilename);
+        memoryWriteStderr(":");
+        buf: [24] u8;
+        i := 24;
+        n := loc.LineNumber;
+        if n <= 0 {
+            i -= 1;
+            buf[i] = 48;
+        } else {
+            for n > 0 {
+                i -= 1;
+                buf[i] = cast(u8) (48 + n % 10);
+                n /= 10;
+            }
+        }
+        memoryWriteStderr(cast(string) buf[i..<24]);
+        memoryWriteStderr(": ");
+    }
+    memoryWriteStderr("memory error: ");
+    memoryWriteStderr(message);
+    memoryWriteStderr("\n");
+    memoryExit(1);
+}
 
 writeDecimal :: (value: s64) {
     buf: [24] u8;

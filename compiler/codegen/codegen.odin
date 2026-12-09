@@ -28,7 +28,6 @@ Runtime_Fn :: enum u8 {
     Trap_Shift_S64,
     Trap_Shift_U64,
     Trap_Slice_Bounds,
-    Trap_Assert,
     Str_Eq,
     Str_Cmp,
 }

@@ -266,7 +266,6 @@ op_names := [Op]string{
     .Bounds_Check       = "bounds_check",
     .Slice_Bounds_Check = "slice_bounds_check",
     .Shift_Check        = "shift_check",
-    .Assert_Check       = "assert_check",
     .Compiler_Report    = "compiler_report",
     .Compiler_Call      = "compiler_call",
     .Code_Quote         = "code_quote",

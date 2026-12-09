@@ -99,7 +99,6 @@ Op :: enum u8 {
     Bounds_Check,       // args[0] index (s64), args[1] count (s64); type is s64
     Slice_Bounds_Check, // args[0] lo (s64), args[1] hi (s64), optional args[2] count (s64); index 0 = ..<, 1 = ..=
     Shift_Check,        // args[0] count, type is count type, index is target bit width (8/16/32/64)
-    Assert_Check,       // args[0] cond (bool), optional args[1] msg (string); type is bool
     Compiler_Report,    // args: message (string), file (string), line (s64), column (s64); only in compile-time code
     Compiler_Call,      // a #compiler procedure, Compiler_Proc in index; args: the address of each argument, then of the result; only in compile-time code
     Code_Quote,         // a #code with #unquote; index: the Code of its template; args: the address of each #unquote value, then of the Code result; only in compile-time code
@@ -689,7 +688,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Code_Quote, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Compiler_Report, .Compiler_Call, .Code_Quote, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

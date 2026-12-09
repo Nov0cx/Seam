@@ -377,7 +377,6 @@ apply :: (x: s64, y: s64, fn: Bin = aliasAdd) -> s64 { return fn(x, y); }
 fatal :: (msg: string) #cold { _ = msg; }
 main :: () {
     r := #force_inline apply(1, 2);
-    assert(r == 3, "sum");
     if r == 0  fatal("zero");
     if #unlikely r < 0 { fatal("neg"); }
     if r == {
@@ -396,8 +395,6 @@ main :: () {
     expect_error_lines(t, "f :: (s64) -> s64 {\n    return 0;\n}", 1)
     // Closure attempt in anonymous procedure passed as argument.
     expect_error_lines(t, "apply :: (fn: (s64) -> s64, x: s64) -> s64 { return fn(x); }\nmain :: () {\n    k := 1;\n    _ = apply((x: s64) -> s64 { return x + k; }, 5);\n}", 4)
-    // assert validation.
-    expect_error_lines(t, "main :: () {\n    assert();\n    assert(1);\n    assert(true, 42);\n}", 2, 3, 4)
 }
 
 @(test)

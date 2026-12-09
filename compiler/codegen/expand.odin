@@ -27,8 +27,6 @@ runtime_fn :: proc(g: ^Gen, f: Runtime_Fn) -> lir.Proc_Ref {
         symbol, params, trap = "__seam_trap_shift_u64", {P, I64, I64, I64, I64}, true
     case .Trap_Slice_Bounds:
         symbol, params, trap = "__seam_trap_slice_bounds", {P, I64, I64, I64, I64, I64, I64}, true
-    case .Trap_Assert:
-        symbol, params, trap = "__seam_trap_assert", {P, I64, I64, P, I64}, true
     case .Str_Eq:
         symbol, params, result = "__seam_str_eq", {P, I64, P, I64}, {I8}
     case .Str_Cmp:
@@ -244,19 +242,6 @@ gen_shift_check :: proc(g: ^Gen, instr: ir.Instr) {
     file, line, col := trap_location(g)
     count           := widen_to_i64(g, instr.args[0], base, base.signed)
     call_runtime(g, base.signed ? .Trap_Shift_S64 : .Trap_Shift_U64, file, line, col, count, lir.Const_Int{i64(instr.index)})
-    end_trap(g, ok)
-}
-
-@(private)
-gen_assert_check :: proc(g: ^Gen, instr: ir.Instr) {
-    fail            := cmp(g, .Eq, lir.I8, val(g, instr.args[0], types.t_bool), lir.Const_Int{0})
-    ok              := begin_trap(g, fail)
-    file, line, col := trap_location(g)
-    msg, msg_len := lir.Value(lir.Const_Int{0}), lir.Value(lir.Const_Int{0})
-    if len(instr.args) == 2 {
-        msg, msg_len = string_parts(g, instr.args[1])
-    }
-    call_runtime(g, .Trap_Assert, file, line, col, msg, msg_len)
     end_trap(g, ok)
 }
 

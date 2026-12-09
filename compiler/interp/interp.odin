@@ -808,9 +808,7 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                     frame.regs[instr.dst].bits = 0
                 }
                 continue
-            } else if callee.name == "Memory.tempRewind" ||
-                      callee.name == "Memory.resetTemporaryStorage" ||
-                      callee.name == "Memory.releaseThreadTemporaryStorage" {
+            } else if callee.name == "Memory.tempRewind" || callee.name == "Memory.resetTemporaryStorage" || callee.name == "Memory.releaseThreadTemporaryStorage" {
                 continue
             }
             if instr.tail {
@@ -889,19 +887,6 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             }
             if !interp.code.quote(interp.code.data, interp, instr.index, addrs, instr.span) {
                 return false
-            }
-
-        case .Assert_Check:
-            cond := eval_scalar(interp, frame, instr.args[0], types.t_bool)
-            if cond == 0 {
-                if len(instr.args) == 2 {
-                    raw := eval_string_raw(interp, frame, instr.args[1])
-                    bs  := raw.count > 0 && raw.data != 0 ? ([^]byte)(raw.data)[:raw.count] : nil
-                    if len(bs) > 0 {
-                        return runtime_error(interp, instr.span, "assertion failed: %s", string(bs))
-                    }
-                }
-                return runtime_error(interp, instr.span, "assertion failed")
             }
 
         case .Br:

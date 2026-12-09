@@ -334,8 +334,6 @@ gen_instr :: proc(g: ^Gen, instr: ir.Instr) {
         gen_slice_bounds_check(g, instr)
     case .Shift_Check:
         gen_shift_check(g, instr)
-    case .Assert_Check:
-        gen_assert_check(g, instr)
     case .Compiler_Report, .Compiler_Call, .Code_Quote:
         // Only #compile_time code has them, and code generation never gets that.
         panic("compile-time instruction in a program")

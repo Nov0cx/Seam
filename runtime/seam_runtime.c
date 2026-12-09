@@ -46,18 +46,6 @@ void __seam_trap_slice_bounds(const char *file, int64_t line, int64_t col, int64
     exit(1);
 }
 
-void __seam_trap_assert(const char *file, int64_t line, int64_t col, const char *msg, int64_t msg_len) {
-    if (msg != NULL && msg_len > 0) {
-        fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: assertion failed: %.*s\n",
-                file ? file : "<unknown>", line, col, (int)msg_len, msg);
-    } else {
-        fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": runtime error: assertion failed\n",
-                file ? file : "<unknown>", line, col);
-    }
-    fflush(stderr);
-    exit(1);
-}
-
 uint8_t __seam_str_eq(const char *a_data, int64_t a_count, const char *b_data, int64_t b_count) {
     if (a_count != b_count) return 0;
     if (a_count == 0) return 1;

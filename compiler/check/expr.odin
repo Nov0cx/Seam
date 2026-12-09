@@ -407,7 +407,7 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
                 return invalid()
             }
             saved_origin := push_origin(c, .Insert, c.file, v.span)
-            res := check_expr(c, nodes[0], expected)
+            res          := check_expr(c, nodes[0], expected)
             c.origin = saved_origin
             return res
         }
@@ -1522,8 +1522,6 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             }
         }
         #partial switch callee.builtin {
-        case .Assert:
-            return check_assert(c, v)
         case .Compiler_Report:
             return check_compiler_report(c, v)
         case .Move:
@@ -1927,23 +1925,6 @@ proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
         return nil
     }
     return lit.type.params
-}
-
-@(private)
-check_assert :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
-    if len(v.args) != 1 && len(v.args) != 2 {
-        error(c, v.span, "'assert' expects 1 or 2 arguments, found %d", len(v.args))
-        for arg in v.args {
-            check_expr(c, arg, nil)
-        }
-        return invalid()
-    }
-    check_cond(c, v.args[0])
-    if len(v.args) == 2 {
-        msg := check_expr(c, v.args[1], types.t_string)
-        convert(c, &msg, types.t_string, v.args[1])
-    }
-    return {mode = .No_Value}
 }
 
 // #compiles(expr): true when expr type checks without errors.
