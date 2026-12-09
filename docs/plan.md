@@ -458,7 +458,7 @@ Rule for all Seam modules in this repository, also the phase 1 `Thread` module a
 - [x] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `CLI` using reflection on struct
 - [x] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [x] `print` built-in and the IR `Print` instruction are removed
-- [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
+- [x] `Math`: scalar math, vectors (`Vec2`/`Vec3`/`Vec4`, `f64`, `s32`), column-major matrices (`Mat2`/`Mat3`/`Mat4` with transforms and projections), complex numbers (`Complex`/`Complexd`), and quaternions (`Quat`/`Quatd`)
 - [x] `HashMap` interface (`modules/HashMap/HashMap.smi` with `SwissSWAR`, `BackwardShift` and `LinearTombstone` impls, pointer-based opaque handle)
 - [x] Improved `Testing` module: expectation helpers (`expect`, `expectEq`, `expectNe`, `expectLt`, `expectLe`, `expectGt`, `expectGe`, `expectFail`) with file/line and value output, plus `void`-returning `@test` procedures alongside `bool`-returning tests
 - [x] Precise sleep: `Clock.sleepPrecise` (`OS` uses `CreateWaitableTimerExW` / `clock_nanosleep` with a spin-wait tail; `Fixed` advances virtual time)

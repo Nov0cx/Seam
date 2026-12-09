@@ -1,0 +1,322 @@
+// Quaternions (f32 and f64, Hamilton convention, scalar-last W) with rotations and interpolation
+// (zlib license, see LICENSE-ZLIB).
+
+Quat :: struct {
+    X: f32;
+    Y: f32;
+    Z: f32;
+    W: f32;
+}
+
+Quaternion :: Quat;
+
+Quatd :: struct {
+    X: f64;
+    Y: f64;
+    Z: f64;
+    W: f64;
+}
+
+QUAT_IDENTITY  :: Quat.{0, 0, 0, 1};
+QUATD_IDENTITY :: Quatd.{0, 0, 0, 1};
+
+quat :: (x: f32, y: f32, z: f32, w: f32) -> Quat { return .{x, y, z, w}; }
+quatIdentity :: () -> Quat { return QUAT_IDENTITY; }
+
+quat :: (x: f64, y: f64, z: f64, w: f64) -> Quatd { return .{x, y, z, w}; }
+quatdIdentity :: () -> Quatd { return QUATD_IDENTITY; }
+
+// Quat (f32) operators and operations.
+
+operator +  :: (a: Quat, b: Quat) -> Quat { return .{a.X + b.X, a.Y + b.Y, a.Z + b.Z, a.W + b.W}; }
+operator -  :: (a: Quat, b: Quat) -> Quat { return .{a.X - b.X, a.Y - b.Y, a.Z - b.Z, a.W - b.W}; }
+operator -  :: (q: Quat) -> Quat { return .{-q.X, -q.Y, -q.Z, -q.W}; }
+operator *  :: (q: Quat, s: f32) -> Quat #symmetric { return .{q.X * s, q.Y * s, q.Z * s, q.W * s}; }
+operator /  :: (q: Quat, s: f32) -> Quat { return .{q.X / s, q.Y / s, q.Z / s, q.W / s}; }
+operator == :: (a: Quat, b: Quat) -> bool { return a.X == b.X && a.Y == b.Y && a.Z == b.Z && a.W == b.W; }
+
+operator * :: (a: Quat, b: Quat) -> Quat {
+    return .{
+        a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y,
+        a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
+        a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W,
+        a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z,
+    };
+}
+
+operator * :: (q: Quat, v: Vec3) -> Vec3 {
+    return rotateVec(q, v);
+}
+
+operator += :: (a: *Quat, b: Quat) { a.X += b.X; a.Y += b.Y; a.Z += b.Z; a.W += b.W; }
+operator -= :: (a: *Quat, b: Quat) { a.X -= b.X; a.Y -= b.Y; a.Z -= b.Z; a.W -= b.W; }
+operator *= :: (a: *Quat, b: Quat) { a.* = a.* * b; }
+operator *= :: (a: *Quat, s: f32)  { a.X *= s; a.Y *= s; a.Z *= s; a.W *= s; }
+
+conjugate :: (q: Quat) -> Quat { return .{-q.X, -q.Y, -q.Z, q.W}; }
+dot :: (a: Quat, b: Quat) -> f32 { return a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W; }
+lengthSq :: (q: Quat) -> f32 { return dot(q, q); }
+length :: (q: Quat) -> f32 { return sqrt(dot(q, q)); }
+
+normalize :: (q: Quat) -> Quat {
+    len := length(q);
+    if len == 0.0  return QUAT_IDENTITY;
+    return q / len;
+}
+
+inverse :: (q: Quat) -> Quat {
+    lsq := lengthSq(q);
+    if lsq == 0.0  return QUAT_IDENTITY;
+    return conjugate(q) / lsq;
+}
+
+rotateVec :: (q: Quat, v: Vec3) -> Vec3 {
+    qv := Vec3.{q.X, q.Y, q.Z};
+    t := 2.0 * cross(qv, v);
+    return v + q.W * t + cross(qv, t);
+}
+
+quatFromAxisAngle :: (axis: Vec3, radians: f32) -> Quat {
+    a := normalize(axis);
+    s, c := sinCos(radians * 0.5);
+    return .{a.X * s, a.Y * s, a.Z * s, c};
+}
+
+quatToAxisAngle :: (q: Quat) -> axis: Vec3, radians: f32 {
+    n := normalize(q);
+    if n.W < 0.0  n = -n;
+    sinHalf := sqrt(max(cast(f32) 0.0, 1.0 - n.W * n.W));
+    if sinHalf < 1.0e-6 {
+        return VEC3_UNIT_X, 0.0;
+    }
+    return Vec3.{n.X / sinHalf, n.Y / sinHalf, n.Z / sinHalf}, 2.0 * acos(clamp(n.W, cast(f32) -1.0, cast(f32) 1.0));
+}
+
+// Constructs a rotation quaternion from Euler angles (intrinsic ZYX / extrinsic XYZ: roll * yaw * pitch).
+quatFromEuler :: (pitchX: f32, yawY: f32, rollZ: f32) -> Quat {
+    sx, cx := sinCos(pitchX * 0.5);
+    sy, cy := sinCos(yawY * 0.5);
+    sz, cz := sinCos(rollZ * 0.5);
+
+    return .{
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    };
+}
+
+// Extracts Euler angles (pitchX, yawY, rollZ) matching quatFromEuler.
+quatToEuler :: (q: Quat) -> pitchX: f32, yawY: f32, rollZ: f32 {
+    n := normalize(q);
+
+    sinp := 2.0 * (n.W * n.Y - n.Z * n.X);
+    yawY: f32;
+    if abs(sinp) >= 1.0 {
+        yawY = copySign(cast(f32) HALF_PI, sinp);
+    } else {
+        yawY = asin(sinp);
+    }
+
+    sinrCosp := 2.0 * (n.W * n.X + n.Y * n.Z);
+    cosrCosp := 1.0 - 2.0 * (n.X * n.X + n.Y * n.Y);
+    pitchX := atan2(sinrCosp, cosrCosp);
+
+    sinyCosp := 2.0 * (n.W * n.Z + n.X * n.Y);
+    cosyCosp := 1.0 - 2.0 * (n.Y * n.Y + n.Z * n.Z);
+    rollZ := atan2(sinyCosp, cosyCosp);
+
+    return pitchX, yawY, rollZ;
+}
+
+quatToMat3 :: (q: Quat) -> Mat3 {
+    n := normalize(q);
+    x2 := n.X * n.X;
+    y2 := n.Y * n.Y;
+    z2 := n.Z * n.Z;
+    xy := n.X * n.Y;
+    xz := n.X * n.Z;
+    yz := n.Y * n.Z;
+    wx := n.W * n.X;
+    wy := n.W * n.Y;
+    wz := n.W * n.Z;
+
+    return .{
+        Cols = .[
+            .{1.0 - 2.0 * (y2 + z2), 2.0 * (xy + wz),       2.0 * (xz - wy)},
+            .{2.0 * (xy - wz),       1.0 - 2.0 * (x2 + z2), 2.0 * (yz + wx)},
+            .{2.0 * (xz + wy),       2.0 * (yz - wx),       1.0 - 2.0 * (x2 + y2)},
+        ],
+    };
+}
+
+quatToMat4 :: (q: Quat) -> Mat4 {
+    return mat4FromMat3(quatToMat3(q));
+}
+
+quatFromMat3 :: (m: Mat3) -> Quat {
+    m00 := m.Cols[0].X;
+    m10 := m.Cols[0].Y;
+    m20 := m.Cols[0].Z;
+    m01 := m.Cols[1].X;
+    m11 := m.Cols[1].Y;
+    m21 := m.Cols[1].Z;
+    m02 := m.Cols[2].X;
+    m12 := m.Cols[2].Y;
+    m22 := m.Cols[2].Z;
+
+    tr := m00 + m11 + m22;
+    if tr > 0.0 {
+        s := sqrt(tr + 1.0) * 2.0;
+        return .{
+            (m21 - m12) / s,
+            (m02 - m20) / s,
+            (m10 - m01) / s,
+            0.25 * s,
+        };
+    }
+    if m00 > m11 && m00 > m22 {
+        s := sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        return .{
+            0.25 * s,
+            (m01 + m10) / s,
+            (m02 + m20) / s,
+            (m21 - m12) / s,
+        };
+    }
+    if m11 > m22 {
+        s := sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        return .{
+            (m01 + m10) / s,
+            0.25 * s,
+            (m12 + m21) / s,
+            (m02 - m20) / s,
+        };
+    }
+    s := sqrt(1.0 + m22 - m00 - m11) * 2.0;
+    return .{
+        (m02 + m20) / s,
+        (m12 + m21) / s,
+        0.25 * s,
+        (m10 - m01) / s,
+    };
+}
+
+quatFromMat4 :: (m: Mat4) -> Quat {
+    return quatFromMat3(mat3FromMat4(m));
+}
+
+lerp :: (a: Quat, b: Quat, t: f32) -> Quat {
+    target := b;
+    if dot(a, b) < 0.0  target = -b;
+    return a + (target - a) * t;
+}
+
+nlerp :: (a: Quat, b: Quat, t: f32) -> Quat {
+    return normalize(lerp(a, b, t));
+}
+
+slerp :: (a: Quat, b: Quat, t: f32) -> Quat {
+    q0 := normalize(a);
+    q1 := normalize(b);
+    d := dot(q0, q1);
+    if d < 0.0 {
+        q1 = -q1;
+        d = -d;
+    }
+    if d > 0.9995 {
+        return normalize(q0 + (q1 - q0) * t);
+    }
+    theta0 := acos(clamp(d, cast(f32) -1.0, cast(f32) 1.0));
+    theta := theta0 * t;
+    sinTheta := sin(theta);
+    sinTheta0 := sin(theta0);
+    s0 := cos(theta) - d * sinTheta / sinTheta0;
+    s1 := sinTheta / sinTheta0;
+    return q0 * s0 + q1 * s1;
+}
+
+approxEq :: (a: Quat, b: Quat, eps: f32 = EPSILON_F32) -> bool {
+    return approxEq(a.X, b.X, eps)
+        && approxEq(a.Y, b.Y, eps)
+        && approxEq(a.Z, b.Z, eps)
+        && approxEq(a.W, b.W, eps);
+}
+
+// Quatd (f64) operators and operations.
+
+operator +  :: (a: Quatd, b: Quatd) -> Quatd { return .{a.X + b.X, a.Y + b.Y, a.Z + b.Z, a.W + b.W}; }
+operator -  :: (a: Quatd, b: Quatd) -> Quatd { return .{a.X - b.X, a.Y - b.Y, a.Z - b.Z, a.W - b.W}; }
+operator -  :: (q: Quatd) -> Quatd { return .{-q.X, -q.Y, -q.Z, -q.W}; }
+operator *  :: (q: Quatd, s: f64) -> Quatd #symmetric { return .{q.X * s, q.Y * s, q.Z * s, q.W * s}; }
+operator /  :: (q: Quatd, s: f64) -> Quatd { return .{q.X / s, q.Y / s, q.Z / s, q.W / s}; }
+operator == :: (a: Quatd, b: Quatd) -> bool { return a.X == b.X && a.Y == b.Y && a.Z == b.Z && a.W == b.W; }
+
+operator * :: (a: Quatd, b: Quatd) -> Quatd {
+    return .{
+        a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y,
+        a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
+        a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W,
+        a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z,
+    };
+}
+
+operator * :: (q: Quatd, v: Vec3d) -> Vec3d {
+    return rotateVec(q, v);
+}
+
+conjugate :: (q: Quatd) -> Quatd { return .{-q.X, -q.Y, -q.Z, q.W}; }
+dot :: (a: Quatd, b: Quatd) -> f64 { return a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W; }
+lengthSq :: (q: Quatd) -> f64 { return dot(q, q); }
+length :: (q: Quatd) -> f64 { return sqrt(dot(q, q)); }
+
+normalize :: (q: Quatd) -> Quatd {
+    len := length(q);
+    if len == 0.0  return QUATD_IDENTITY;
+    return q / len;
+}
+
+inverse :: (q: Quatd) -> Quatd {
+    lsq := lengthSq(q);
+    if lsq == 0.0  return QUATD_IDENTITY;
+    return conjugate(q) / lsq;
+}
+
+rotateVec :: (q: Quatd, v: Vec3d) -> Vec3d {
+    qv := Vec3d.{q.X, q.Y, q.Z};
+    t := 2.0 * cross(qv, v);
+    return v + q.W * t + cross(qv, t);
+}
+
+quatFromAxisAngle :: (axis: Vec3d, radians: f64) -> Quatd {
+    a := normalize(axis);
+    s, c := sinCos(radians * 0.5);
+    return .{a.X * s, a.Y * s, a.Z * s, c};
+}
+
+slerp :: (a: Quatd, b: Quatd, t: f64) -> Quatd {
+    q0 := normalize(a);
+    q1 := normalize(b);
+    d := dot(q0, q1);
+    if d < 0.0 {
+        q1 = -q1;
+        d = -d;
+    }
+    if d > 0.999999999 {
+        return normalize(q0 + (q1 - q0) * t);
+    }
+    theta0 := acos(clamp(d, -1.0, 1.0));
+    theta := theta0 * t;
+    sinTheta := sin(theta);
+    sinTheta0 := sin(theta0);
+    s0 := cos(theta) - d * sinTheta / sinTheta0;
+    s1 := sinTheta / sinTheta0;
+    return q0 * s0 + q1 * s1;
+}
+
+approxEq :: (a: Quatd, b: Quatd, eps: f64 = EPSILON_F64) -> bool {
+    return approxEq(a.X, b.X, eps)
+        && approxEq(a.Y, b.Y, eps)
+        && approxEq(a.Z, b.Z, eps)
+        && approxEq(a.W, b.W, eps);
+}
