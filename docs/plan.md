@@ -440,10 +440,10 @@ Release packages
 - [x] `compilerGetNodes`, `codeRewrite` (with and without data), `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock`
 - [ ] `TypedCode` parameters
 - [x] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``
-  - [ ] Code parameters of overloaded `#expand` procedures (`@Incomplete` in `quote_macro_args`)
+  - [x] Code parameters of overloaded `#expand` procedures (`@Incomplete` in `quote_macro_args`)
 - [x] Macro `#caller_scope` parameter: implicit call-site binding, explicit forwarding across nested `#expand` macros, multiple `#caller_scope` parameters, direct `c.name` lookup
-- [ ] Trailing blocks for a last `body: Code` parameter
-- [ ] `withAllocator`, `withTempMark` and `pushAllocator` macros in the `Memory` module (moved from the Allocators step)
+- [x] Trailing blocks for a last `body: Code` parameter
+- [x] `withAllocator`, `withTempMark` and `pushAllocator` macros in the `Memory` module (moved from the Allocators step)
 - [ ] `#insert(name = code) body`, `#insert(break = break)`
 - [ ] `forExpansion` with `*`, `<` and `<=COND`
 - [ ] `#insert` in `.smi` files, declarations only; generation before impl checks. The shared type test decides the names of inserted code in the instance, as for `#load` (`@Incomplete` in `find_independent_decls`)

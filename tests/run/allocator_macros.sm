@@ -1,0 +1,76 @@
+// suite: llvm-only
+// withAllocator, withTempMark and pushAllocator macros from the prelude Memory module.
+
+allocInArena :: (a: *Arena) -> *s64 {
+    withAllocator(arenaAllocator(a)) {
+        p := new(s64);
+        p.* = 77;
+        return p;
+    }
+}
+
+tempAndReturn :: () -> s64 {
+    withTempMark {
+        buf := newArray(64, u8, allocator = TEMP);
+        buf[0] = 55;
+        return cast(s64) buf[0];
+    }
+}
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, chunkSize = 4096);
+    defer arenaFree(*arena);
+
+    // Caller variables named 'old' and 'mark' do not collide with the macros.
+    old := 111;
+    mark := 222;
+
+    beforeProc := context.Allocator.Proc;
+    withAllocator(arenaAllocator(*arena)) {
+        assert(context.Allocator.Proc == arenaProc);
+        xs := newArray(4, s64);
+        xs[0] = 10;
+        print("inside=% used>0=%\n", xs[0], arena.Current != null && arena.Current.Used > 0);
+    }
+    assert(context.Allocator.Proc == beforeProc);
+
+    // Early return from withAllocator restores context.Allocator.
+    p := allocInArena(*arena);
+    assert(context.Allocator.Proc == beforeProc);
+    print("returned=%\n", p.*);
+
+    // pushAllocator applies to the rest of the current block scope.
+    {
+        pushAllocator(arenaAllocator(*arena));
+        assert(context.Allocator.Proc == arenaProc);
+        q := new(s64);
+        q.* = 88;
+        print("pushed=%\n", q.*);
+    }
+    assert(context.Allocator.Proc == beforeProc);
+
+    // withTempMark rewinds temp storage after the block while keeping earlier temp allocations.
+    keep := newArray(16, u8, allocator = TEMP);
+    keep[0] = 9;
+    m0 := tempMark();
+    withTempMark {
+        scratch := newArray(1024, u8, allocator = TEMP);
+        scratch[0] = 1;
+        assert(tempMark() > m0);
+    }
+    assert(tempMark() == m0);
+    assert(keep[0] == 9);
+
+    // Early return from withTempMark rewinds temp storage.
+    v := tempAndReturn();
+    assert(tempMark() == m0);
+    print("temp=% old=% mark=%\n", v, old, mark);
+}
+
+/* expected
+inside=10 used>0=true
+returned=77
+pushed=88
+temp=55 old=111 mark=222
+*/
