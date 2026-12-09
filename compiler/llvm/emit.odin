@@ -131,6 +131,8 @@ Emitter :: struct {
     procs:            []llvmc.ValueRef,
     pause:            llvmc.ValueRef,
     pause_type:       llvmc.TypeRef,
+    math_fns:         [7][2]llvmc.ValueRef,
+    math_fn_types:    [7][2]llvmc.TypeRef,
     // Profile and debug metadata.
     prof_kind:        u32,
     prof_likely:      llvmc.ValueRef,
@@ -783,6 +785,8 @@ emit_instr :: proc(e: ^Emitter, instr: lir.Instr) -> (term: llvmc.ValueRef) {
             e.pause = llvmc.AddFunction(e.mod, "llvm.x86.sse2.pause", e.pause_type)
         }
         llvmc.BuildCall2(e.b, e.pause_type, e.pause, nil, 0, "")
+    case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs, .Math_Fma:
+        emit_math_intrinsic(e, instr)
     case .Call:
         return emit_call(e, instr)
     case .Br:
@@ -1048,4 +1052,48 @@ rname :: proc(e: ^Emitter, r: lir.Reg) -> cstring {
 @(private)
 vname :: proc(e: ^Emitter, format: string, args: ..any) -> cstring {
     return e.names ? fmt.ctprintf(format, ..args) : ""
+}
+
+@(private = "file")
+MATH_INTRINSIC_NAMES := [7][2]cstring{
+    {"llvm.sqrt.f32", "llvm.sqrt.f64"},
+    {"llvm.floor.f32", "llvm.floor.f64"},
+    {"llvm.ceil.f32", "llvm.ceil.f64"},
+    {"llvm.trunc.f32", "llvm.trunc.f64"},
+    {"llvm.round.f32", "llvm.round.f64"},
+    {"llvm.fabs.f32", "llvm.fabs.f64"},
+    {"llvm.fma.f32", "llvm.fma.f64"},
+}
+
+@(private = "file")
+emit_math_intrinsic :: proc(e: ^Emitter, instr: lir.Instr) {
+    slot   := int(instr.op) - int(lir.Op.Math_Sqrt)
+    is_f64 := instr.type.bits == 64
+    ti     := is_f64 ? 1 : 0
+    ft     := is_f64 ? e.t_f64 : e.t_f32
+    is_fma := instr.op == .Math_Fma
+    if e.math_fns[slot][ti] == nil {
+        if is_fma {
+            params := [3]llvmc.TypeRef{ft, ft, ft}
+            e.math_fn_types[slot][ti] = llvmc.FunctionType(ft, &params[0], 3, false)
+        } else {
+            params := [1]llvmc.TypeRef{ft}
+            e.math_fn_types[slot][ti] = llvmc.FunctionType(ft, &params[0], 1, false)
+        }
+        e.math_fns[slot][ti] = llvmc.AddFunction(e.mod, MATH_INTRINSIC_NAMES[slot][ti], e.math_fn_types[slot][ti])
+    }
+    name := rname(e, instr.dst)
+    if is_fma {
+        args := [3]llvmc.ValueRef{
+            value(e, instr.args[0], instr.type),
+            value(e, instr.args[1], instr.type),
+            value(e, instr.args[2], instr.type),
+        }
+        res  := llvmc.BuildCall2(e.b, e.math_fn_types[slot][ti], e.math_fns[slot][ti], &args[0], 3, name)
+        set_reg(e, instr, res)
+        return
+    }
+    args := [1]llvmc.ValueRef{value(e, instr.args[0], instr.type)}
+    res  := llvmc.BuildCall2(e.b, e.math_fn_types[slot][ti], e.math_fns[slot][ti], &args[0], 1, name)
+    set_reg(e, instr, res)
 }

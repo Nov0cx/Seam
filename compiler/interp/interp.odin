@@ -2,8 +2,10 @@
 // with the layout from types, so pointers are real host addresses.
 package interp
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:io"
+import "core:math"
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:strings"
@@ -753,6 +755,9 @@ exec_loop :: proc(interp: ^Machine) -> bool {
             }
 
         case .Fence, .Cpu_Relax:
+
+        case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs, .Math_Fma:
+            exec_math(interp, frame, instr)
 
         case .Field_Addr:
             base_addr := eval_addr(interp, frame, instr.args[0])
@@ -1646,4 +1651,74 @@ min_signed :: proc(size: int) -> i64 {
         return min(i64)
     }
     unreachable()
+}
+
+@(private = "file")
+exec_math :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) {
+    t := types.underlying(instr.type)
+    if t.size == 4 {
+        a := transmute(f32)u32(eval_scalar(interp, frame, instr.args[0], t))
+        res: f32
+        #partial switch instr.op {
+        case .Math_Sqrt:
+            res = math.sqrt_f32(a)
+        case .Math_Floor:
+            res = math.floor_f32(a)
+        case .Math_Ceil:
+            res = math.ceil_f32(a)
+        case .Math_Trunc:
+            res = math.trunc_f32(a)
+        case .Math_Round:
+            if math.is_nan(a) || math.is_inf(a) {
+                res = a
+            } else {
+                tr := math.trunc_f32(a)
+                if a >= 0 {
+                    res = a - tr >= 0.5 ? tr + 1 : tr
+                } else {
+                    res = tr - a >= 0.5 ? tr - 1 : tr
+                }
+            }
+        case .Math_Abs:
+            frame.regs[instr.dst].bits = u64(transmute(u32)a & 0x7FFF_FFFF)
+            return
+        case .Math_Fma:
+            b := transmute(f32)u32(eval_scalar(interp, frame, instr.args[1], t))
+            c := transmute(f32)u32(eval_scalar(interp, frame, instr.args[2], t))
+            res = intrinsics.fused_mul_add(a, b, c)
+        }
+        frame.regs[instr.dst].bits = u64(transmute(u32)res)
+        return
+    }
+    a := transmute(f64)eval_scalar(interp, frame, instr.args[0], t)
+    res: f64
+    #partial switch instr.op {
+    case .Math_Sqrt:
+        res = math.sqrt_f64(a)
+    case .Math_Floor:
+        res = math.floor_f64(a)
+    case .Math_Ceil:
+        res = math.ceil_f64(a)
+    case .Math_Trunc:
+        res = math.trunc_f64(a)
+    case .Math_Round:
+        if math.is_nan(a) || math.is_inf(a) {
+            res = a
+        } else {
+            tr := math.trunc_f64(a)
+            if a >= 0 {
+                res = a - tr >= 0.5 ? tr + 1 : tr
+            } else {
+                res = tr - a >= 0.5 ? tr - 1 : tr
+            }
+        }
+    case .Math_Abs:
+        frame.regs[instr.dst].bits = transmute(u64)a & 0x7FFF_FFFF_FFFF_FFFF
+        return
+    case .Math_Fma:
+        b := transmute(f64)eval_scalar(interp, frame, instr.args[1], t)
+        c := transmute(f64)eval_scalar(interp, frame, instr.args[2], t)
+        res = intrinsics.fused_mul_add(a, b, c)
+    }
+    frame.regs[instr.dst].bits = transmute(u64)res
 }

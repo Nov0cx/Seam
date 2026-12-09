@@ -118,6 +118,15 @@ Op :: enum u8 {
     Fence,
     Cpu_Relax, // a hint in a spin-wait loop
 
+    // Floating-point math intrinsics on f32 or f64.
+    Math_Sqrt,  // args[0]
+    Math_Floor, // args[0]
+    Math_Ceil,  // args[0]
+    Math_Trunc, // args[0]
+    Math_Round, // args[0]
+    Math_Abs,   // args[0]
+    Math_Fma,   // args[0] * args[1] + args[2]
+
     // A call of args[0] (a Proc_Ref or a pointer) with the signature sig. args[1:] are the parts of
     // the parameters, then the C variadic arguments. The results are n_dst registers from dst, one
     // for each result part of the signature.

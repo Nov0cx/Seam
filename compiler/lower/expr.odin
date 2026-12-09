@@ -1400,6 +1400,11 @@ MAX_INLINE_DEPTH :: 32
 
 @(private)
 can_inline :: proc(l: ^Lowerer, lit: ^ast.Proc_Lit) -> bool {
+    if l.lazy {
+        if info := l.checked.lits[lit]; info != nil && info.body_state != .Done {
+            return false
+        }
+    }
     if len(l.inline_frames) >= MAX_INLINE_DEPTH {
         return false
     }
@@ -1652,6 +1657,8 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                 return emit(l, {op = .Ptr_Cast, type = t}, ti)
             case .Atomic_Load ..= .Cpu_Relax:
                 return lower_atomic(l, v, e.builtin, t)
+            case .Math_Sqrt ..= .Math_Fma:
+                return lower_math_intrinsic(l, v, e.builtin, t)
             }
             return nil
         }
@@ -2547,6 +2554,35 @@ lower_atomic :: proc(l: ^Lowerer, v: ^ast.Call, b: check.Builtin, t: ^types.Type
     }
     val := lower_expr(l, v.args[1])
     return emit(l, {op = .Atomic_RMW, type = info.type, order = info.order, index = int(aop)}, addr, val)
+}
+
+@(private = "file")
+lower_math_intrinsic :: proc(l: ^Lowerer, v: ^ast.Call, b: check.Builtin, t: ^types.Type) -> ir.Value {
+    op: ir.Op
+    #partial switch b {
+    case .Math_Sqrt:
+        op = .Math_Sqrt
+    case .Math_Floor:
+        op = .Math_Floor
+    case .Math_Ceil:
+        op = .Math_Ceil
+    case .Math_Trunc:
+        op = .Math_Trunc
+    case .Math_Round:
+        op = .Math_Round
+    case .Math_Abs:
+        op = .Math_Abs
+    case .Math_Fma:
+        op = .Math_Fma
+    }
+    if op == .Math_Fma {
+        a    := lower_expr(l, v.args[0])
+        bval := lower_expr(l, v.args[1])
+        c    := lower_expr(l, v.args[2])
+        return emit(l, {op = .Math_Fma, type = t}, a, bval, c)
+    }
+    x := lower_expr(l, v.args[0])
+    return emit(l, {op = op, type = t}, x)
 }
 
 @(private)

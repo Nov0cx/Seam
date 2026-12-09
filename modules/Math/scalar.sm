@@ -1,6 +1,18 @@
 // Scalar math constants, classification, rounding, interpolation, and transcendental functions
 // (zlib license, see LICENSE-ZLIB).
 
+#scope_file
+
+intrinsicSqrt  :: (x: $T) -> T #intrinsic;
+intrinsicFloor :: (x: $T) -> T #intrinsic;
+intrinsicCeil  :: (x: $T) -> T #intrinsic;
+intrinsicTrunc :: (x: $T) -> T #intrinsic;
+intrinsicRound :: (x: $T) -> T #intrinsic;
+intrinsicFabs  :: (x: $T) -> T #intrinsic;
+intrinsicFma   :: (a: $T, b: T, c: T) -> T #intrinsic;
+
+#scope_export
+
 PI         :: 3.14159265358979323846264338327950288;
 TAU        :: 6.28318530717958647692528676655900577;
 HALF_PI    :: 1.57079632679489661923132169163975144;
@@ -73,12 +85,20 @@ copySign :: (mag: f32, sgn: f32) -> f32 {
     return floatFromBits(bits);
 }
 
-abs :: (x: f64) -> f64 {
-    return floatFromBits(floatBits(x) & 0x7FFF_FFFF_FFFF_FFFF);
+abs :: (x: f64) -> f64 #force_inline {
+    return intrinsicFabs(x);
 }
 
-abs :: (x: f32) -> f32 {
-    return floatFromBits(floatBits(x) & 0x7FFF_FFFF);
+abs :: (x: f32) -> f32 #force_inline {
+    return intrinsicFabs(x);
+}
+
+fma :: (a: f64, b: f64, c: f64) -> f64 #force_inline {
+    return intrinsicFma(a, b, c);
+}
+
+fma :: (a: f32, b: f32, c: f32) -> f32 #force_inline {
+    return intrinsicFma(a, b, c);
 }
 
 abs :: (x: $T) -> T {
@@ -131,72 +151,18 @@ toRadians :: (deg: f32) -> f32 { return deg * cast(f32) DEG_TO_RAD; }
 toDegrees :: (rad: f64) -> f64 { return rad * RAD_TO_DEG; }
 toDegrees :: (rad: f32) -> f32 { return rad * cast(f32) RAD_TO_DEG; }
 
-trunc :: (x: f64) -> f64 {
-    bits := floatBits(x);
-    exp := cast(s64) ((bits >> 52) & 0x7FF) - 1023;
-    if exp < 0   return copySign(0.0, x);
-    if exp >= 52 return x;
-    fracMask := (cast(u64) 1 << cast(u64) (52 - exp)) - 1;
-    return floatFromBits(bits & ~fracMask);
-}
+trunc :: (x: f64) -> f64 #force_inline { return intrinsicTrunc(x); }
+trunc :: (x: f32) -> f32 #force_inline { return intrinsicTrunc(x); }
 
-trunc :: (x: f32) -> f32 {
-    bits := floatBits(x);
-    exp := cast(s32) ((bits >> 23) & 0xFF) - 127;
-    if exp < 0   return copySign(cast(f32) 0.0, x);
-    if exp >= 23 return x;
-    fracMask := (cast(u32) 1 << cast(u32) (23 - exp)) - 1;
-    return floatFromBits(bits & ~fracMask);
-}
+floor :: (x: f64) -> f64 #force_inline { return intrinsicFloor(x); }
+floor :: (x: f32) -> f32 #force_inline { return intrinsicFloor(x); }
 
-floor :: (x: f64) -> f64 {
-    t := trunc(x);
-    if x < t  return t - 1.0;
-    return t;
-}
-
-floor :: (x: f32) -> f32 {
-    t := trunc(x);
-    if x < t  return t - 1.0;
-    return t;
-}
-
-ceil :: (x: f64) -> f64 {
-    t := trunc(x);
-    if x > t  return t + 1.0;
-    return t;
-}
-
-ceil :: (x: f32) -> f32 {
-    t := trunc(x);
-    if x > t  return t + 1.0;
-    return t;
-}
+ceil :: (x: f64) -> f64 #force_inline { return intrinsicCeil(x); }
+ceil :: (x: f32) -> f32 #force_inline { return intrinsicCeil(x); }
 
 // Rounds to the nearest integer, halfway cases away from zero.
-round :: (x: f64) -> f64 {
-    if !isFinite(x)  return x;
-    if x >= 0.0 {
-        t := trunc(x);
-        if x - t >= 0.5  return t + 1.0;
-        return t;
-    }
-    t := trunc(x);
-    if t - x >= 0.5  return t - 1.0;
-    return t;
-}
-
-round :: (x: f32) -> f32 {
-    if !isFinite(x)  return x;
-    if x >= 0.0 {
-        t := trunc(x);
-        if x - t >= 0.5  return t + 1.0;
-        return t;
-    }
-    t := trunc(x);
-    if t - x >= 0.5  return t - 1.0;
-    return t;
-}
+round :: (x: f64) -> f64 #force_inline { return intrinsicRound(x); }
+round :: (x: f32) -> f32 #force_inline { return intrinsicRound(x); }
 
 fract :: (x: f64) -> f64 { return x - floor(x); }
 fract :: (x: f32) -> f32 { return x - floor(x); }
@@ -264,45 +230,8 @@ ldexp :: (x: f64, exp: s64) -> f64 {
     return val * scale;
 }
 
-sqrt :: (x: f64) -> f64 {
-    if x == 0.0  return x;
-    if #unlikely x < 0.0 || isNaN(x)  return nanF64();
-    if #unlikely isInf(x)  return x;
-
-    // Normalize subnormals before extracting the exponent.
-    val := x;
-    expAdj: s64 = 0;
-    bits := floatBits(val);
-    rawExp := cast(s64) ((bits >> 52) & 0x7FF);
-    if rawExp == 0 {
-        val *= 4503599627370496.0; // 2^52
-        expAdj = -52;
-        bits = floatBits(val);
-        rawExp = cast(s64) ((bits >> 52) & 0x7FF);
-    }
-
-    e := rawExp - 1023 + expAdj;
-    // Set exponent to 0 so mantissa m is in [1, 2).
-    m := floatFromBits((bits & 0x000F_FFFF_FFFF_FFFF) | (cast(u64) 1023 << 52));
-    if (e & 1) != 0 {
-        m *= 2.0;
-        e -= 1;
-    }
-
-    // Initial approximation in [1, 2) and Newton-Raphson refinement.
-    y := 0.5901620678 + 0.41731 * m;
-    y = 0.5 * (y + m / y);
-    y = 0.5 * (y + m / y);
-    y = 0.5 * (y + m / y);
-    y = 0.5 * (y + m / y);
-    y = 0.5 * (y + m / y);
-
-    return ldexp(y, e >> 1);
-}
-
-sqrt :: (x: f32) -> f32 {
-    return cast(f32) sqrt(cast(f64) x);
-}
+sqrt :: (x: f64) -> f64 #force_inline { return intrinsicSqrt(x); }
+sqrt :: (x: f32) -> f32 #force_inline { return intrinsicSqrt(x); }
 
 rsqrt :: (x: f64) -> f64 { return 1.0 / sqrt(x); }
 rsqrt :: (x: f32) -> f32 { return cast(f32) (1.0 / sqrt(cast(f64) x)); }

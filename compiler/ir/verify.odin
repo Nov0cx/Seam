@@ -729,6 +729,32 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
     case .Cpu_Relax:
         expect_args(pv, bi, ii, instr, 0)
 
+    case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs:
+        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        if types.underlying(instr.type).kind != .Float {
+            verror(v, "proc %s, b%d[%d]: %s expects a float type, got %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+            return
+        }
+        if !check_value(pv, instr.args[0], instr.type) {
+            verror(v, "proc %s, b%d[%d]: %s argument type does not match %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
+        }
+
+    case .Math_Fma:
+        if !expect_args(pv, bi, ii, instr, 3) || !expect_type(pv, bi, ii, instr) {
+            return
+        }
+        if types.underlying(instr.type).kind != .Float {
+            verror(v, "proc %s, b%d[%d]: math_fma expects a float type, got %s", p.name, bi, ii, type_str(instr.type))
+            return
+        }
+        for arg in instr.args {
+            if !check_value(pv, arg, instr.type) {
+                verror(v, "proc %s, b%d[%d]: math_fma argument type does not match %s", p.name, bi, ii, type_str(instr.type))
+            }
+        }
+
     case .Field_Addr:
         if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
             return

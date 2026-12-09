@@ -1546,6 +1546,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_type_info(c, v)
         case .Atomic_Load ..= .Cpu_Relax:
             return check_atomic(c, v, callee.builtin)
+        case .Math_Sqrt ..= .Math_Fma:
+            return check_math_intrinsic(c, v, callee.builtin)
         }
         return invalid()
     case .Type:

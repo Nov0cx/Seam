@@ -133,6 +133,14 @@ Builtin :: enum u8 {
     Atomic_Fence,
     Atomic_Signal_Fence,
     Cpu_Relax,
+    // The #intrinsic procedures of the Math module. Keep the order: Math_Sqrt .. Math_Fma is a range.
+    Math_Sqrt,
+    Math_Floor,
+    Math_Ceil,
+    Math_Trunc,
+    Math_Round,
+    Math_Abs,
+    Math_Fma,
 }
 
 // The Seam names of the #intrinsic procedures.
@@ -155,6 +163,16 @@ ATOMIC_BUILTIN_NAMES := #partial [Builtin]string{
     .Atomic_Fence                 = "atomicFence",
     .Atomic_Signal_Fence          = "atomicSignalFence",
     .Cpu_Relax                    = "cpuRelax",
+}
+
+MATH_BUILTIN_NAMES := #partial [Builtin]string{
+    .Math_Sqrt  = "intrinsicSqrt",
+    .Math_Floor = "intrinsicFloor",
+    .Math_Ceil  = "intrinsicCeil",
+    .Math_Trunc = "intrinsicTrunc",
+    .Math_Round = "intrinsicRound",
+    .Math_Abs   = "intrinsicFabs",
+    .Math_Fma   = "intrinsicFma",
 }
 
 // A checked call of an atomic built-in. type is T, the pointed-to type; nil for fences.

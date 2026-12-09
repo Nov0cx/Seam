@@ -547,6 +547,20 @@ verify_instr :: proc(v: ^Verifier, bi, ii: int, instr: Instr) {
         }
     case .Fence, .Cpu_Relax, .Unreachable, .Br:
         nargs(v, loc, instr, 0)
+    case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs:
+        nargs(v, loc, instr, 1)
+        if instr.type.kind != .Float {
+            verror(v, "%s: %s on %v", loc, op_names[instr.op], instr.type)
+        }
+        expect(v, loc, instr, 0, instr.type)
+    case .Math_Fma:
+        nargs(v, loc, instr, 3)
+        if instr.type.kind != .Float {
+            verror(v, "%s: math_fma on %v", loc, instr.type)
+        }
+        expect(v, loc, instr, 0, instr.type)
+        expect(v, loc, instr, 1, instr.type)
+        expect(v, loc, instr, 2, instr.type)
     case .Br_If:
         nargs(v, loc, instr, 1)
         expect(v, loc, instr, 0, I8)

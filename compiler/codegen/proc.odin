@@ -309,6 +309,34 @@ gen_instr :: proc(g: ^Gen, instr: ir.Instr) {
         emit(g, {op = .Fence, order = instr.order, flags = flags})
     case .Cpu_Relax:
         emit(g, {op = .Cpu_Relax})
+    case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs, .Math_Fma:
+        mt := machine_type(instr.type)
+        lop: lir.Op
+        #partial switch instr.op {
+        case .Math_Sqrt:
+            lop = .Math_Sqrt
+        case .Math_Floor:
+            lop = .Math_Floor
+        case .Math_Ceil:
+            lop = .Math_Ceil
+        case .Math_Trunc:
+            lop = .Math_Trunc
+        case .Math_Round:
+            lop = .Math_Round
+        case .Math_Abs:
+            lop = .Math_Abs
+        case .Math_Fma:
+            lop = .Math_Fma
+        }
+        if lop == .Math_Fma {
+            a := val(g, instr.args[0], instr.type)
+            b := val(g, instr.args[1], instr.type)
+            c := val(g, instr.args[2], instr.type)
+            g.vals[instr.dst] = emit(g, {op = .Math_Fma, type = mt, args = {a, b, c}})
+        } else {
+            x := val(g, instr.args[0], instr.type)
+            g.vals[instr.dst] = emit(g, {op = lop, type = mt, args = {x}})
+        }
     case .Field_Addr:
         g.vals[instr.dst] = ptr_add(g, addr(g, instr.args[0]), elem_offset(address_pointee(g, instr.args[0]), instr.index))
     case .Index_Addr:

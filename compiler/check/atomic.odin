@@ -235,42 +235,90 @@ ORDER_NAMES := [types.Memory_Order]string{
     .Seq_Cst = "SeqCst",
 }
 
-// name :: (...) #intrinsic; a procedure of the Thread module that the compiler implements.
+// name :: (...) #intrinsic; a procedure of the Thread or Math module that the compiler implements.
 // The entity becomes the built-in with the name. The type of a parameter named 'order' is MemoryOrder.
 @(private)
 resolve_intrinsic_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type) {
     dir := find_proc_directive(pt, "intrinsic")
-    if e.module == nil || e.module.name != "Thread" {
-        error(c, dir.span, "'#intrinsic' is only allowed in the Thread module")
+    if e.module == nil || (e.module.name != "Thread" && e.module.name != "Math") {
+        error(c, dir.span, "'#intrinsic' is only allowed in the Thread and Math modules")
         return
     }
     b := Builtin.None
-    for name, id in ATOMIC_BUILTIN_NAMES {
-        if name != "" && name == e.name {
-            b = id
-            break
+    if e.module.name == "Thread" {
+        for name, id in ATOMIC_BUILTIN_NAMES {
+            if name != "" && name == e.name {
+                b = id
+                break
+            }
+        }
+    } else {
+        for name, id in MATH_BUILTIN_NAMES {
+            if name != "" && name == e.name {
+                b = id
+                break
+            }
         }
     }
     if b == .None {
         error(c, e.span, "the compiler has no intrinsic '%s'", e.name)
         return
     }
-    for f in pt.params {
-        if f.name == nil || f.name.name != "order" || f.type == nil {
-            continue
+    if e.module.name == "Thread" {
+        for f in pt.params {
+            if f.name == nil || f.name.name != "order" || f.type == nil {
+                continue
+            }
+            t := check_type(c, f.type)
+            if c.yielded {
+                return
+            }
+            if !is_memory_order_type(t) {
+                error(c, f.type.span, "the order parameter must have the type MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }")
+                return
+            }
+            c.out.table.t_memory_order = t
         }
-        t := check_type(c, f.type)
-        if c.yielded {
-            return
-        }
-        if !is_memory_order_type(t) {
-            error(c, f.type.span, "the order parameter must have the type MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }")
-            return
-        }
-        c.out.table.t_memory_order = t
     }
     e.kind = .Builtin
     e.builtin = b
+    e.type = types.t_void
+}
+
+// Checks a call to a Math #intrinsic procedure (unary float op or ternary fma).
+@(private)
+check_math_intrinsic :: proc(c: ^Checker, call: ^ast.Call, b: Builtin) -> Operand {
+    name := MATH_BUILTIN_NAMES[b]
+    want := b == .Math_Fma ? 3 : 1
+    if len(call.args) != want {
+        error(c, call.span, "'%s' expects %d %s, got %d", name, want, want == 1 ? "argument" : "arguments", len(call.args))
+        return invalid()
+    }
+    args: [3]Operand
+    for arg, i in call.args {
+        op := check_expr(c, arg, nil)
+        if c.yielded {
+            return invalid()
+        }
+        if !use_as_value(c, &op, arg) || is_bad(op) {
+            return invalid()
+        }
+        if !types.is_float(op.type) {
+            error(c, arg.span, "'%s' expects a float argument, got %s", name, type_name(op.type))
+            return invalid()
+        }
+        args[i] = op
+    }
+    res_type := args[0].type
+    if types.is_untyped(res_type) {
+        res_type = types.default_type(res_type)
+    }
+    for i in 0 ..< want {
+        if !convert(c, &args[i], res_type, call.args[i]) {
+            return invalid()
+        }
+    }
+    return {mode = .Value, type = res_type}
 }
 
 // Reports whether t is an enum with the members of types.Memory_Order, in order.
