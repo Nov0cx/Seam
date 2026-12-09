@@ -579,6 +579,9 @@ write_node :: proc(cv: ^Converter, n: ^ast.Node, file: ^source.Source_File) -> u
         (^i64)(loc + 16)^ = i64(lc.line)
         (^i64)(loc + 24)^ = i64(lc.col)
     }
+    if t := check.session_node_type(cv.s, n); t != nil {
+        set_ptr(cv, addr, st, "Type", machine_type_info(&cv.w, t))
+    }
 
     list :: proc(cv: ^Converter, nodes: []^$T, file: ^source.Source_File) -> []uintptr {
         out := make([]uintptr, len(nodes), context.temp_allocator)

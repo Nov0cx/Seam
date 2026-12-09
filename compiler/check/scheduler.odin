@@ -395,10 +395,18 @@ step :: proc(s: ^Session) -> Step_Event {
             continue
         }
 
+        // When a producer (#insert, #if, bare #import) needs Context to run, lay out Context
+        // before breaking declaration stalls or running procedure bodies.
+        if !c.context_queued && has_producer_waiting_for_context(c) {
+            queue_context_task(c)
+            continue
+        }
+
         // 3. Declaration tasks that wait before procedures start: break the stall, unless
-        // the metaprogram can still add the names they wait for.
+        // the metaprogram can still add the names they wait for or a producer waits for a
+        // procedure body that can still run.
         can_add := c.intercept && !c.stall_exhausted
-        if !can_add && has_waiting_decl_task(c) && break_decl_stall(c) {
+        if !can_add && !((len(c.ready_procs) > 0 || !c.context_queued) && has_producer_waiting_for_body(c)) && has_waiting_decl_task(c) && break_decl_stall(c) {
             continue
         }
 
@@ -477,6 +485,32 @@ record_typechecked :: proc(c: ^Checker, e: ^Entity) {
 }
 
 @(private)
+has_producer_waiting_for_context :: proc(c: ^Checker) -> bool {
+    if c.open_producers == 0 {
+        return false
+    }
+    for t in c.tasks {
+        if !t.done && !t.in_queue && (t.kind == .Static_If || t.kind == .Bare_Import || t.kind == .Insert) && t.waiting.kind == .Type_Complete && t.waiting.type == c.out.context_type {
+            return true
+        }
+    }
+    return false
+}
+
+@(private)
+has_producer_waiting_for_body :: proc(c: ^Checker) -> bool {
+    if c.open_producers == 0 {
+        return false
+    }
+    for t in c.tasks {
+        if !t.done && !t.in_queue && (t.kind == .Static_If || t.kind == .Bare_Import || t.kind == .Insert) && waits_for_body(c, t) {
+            return true
+        }
+    }
+    return false
+}
+
+@(private)
 has_waiting_decl_task :: proc(c: ^Checker) -> bool {
     for t in c.tasks {
         // A task that waits for a procedure body continues when the bodies run.
@@ -508,7 +542,7 @@ break_decl_stall :: proc(c: ^Checker) -> bool {
         if t.done || t.in_queue || t.kind == .Proc_Body || waits_for_body(c, t) {
             continue
         }
-        if !c.context_queued && t.waiting.kind == .Type_Complete && t.waiting.type == c.out.context_type {
+        if !c.out.context_type.complete && t.waiting.kind == .Type_Complete && t.waiting.type == c.out.context_type {
             continue
         }
         if earliest == nil {
@@ -592,7 +626,8 @@ unblock_producers :: proc(c: ^Checker) -> bool {
         if t.done || t.kind != .Static_If && t.kind != .Bare_Import && t.kind != .Insert {
             continue
         }
-        if t.in_queue || t.waiting.kind != .Name_In_Scope && t.waiting.kind != .Module_Member && !waits_for_body(c, t) {
+        is_ctx_wait := t.waiting.kind == .Type_Complete && t.waiting.type == c.out.context_type
+        if t.in_queue || t.waiting.kind != .Name_In_Scope && t.waiting.kind != .Module_Member && !waits_for_body(c, t) && !is_ctx_wait {
             return false
         }
     }
@@ -690,21 +725,26 @@ run_task :: proc(c: ^Checker, t: ^Task, final_pass: bool) {
         c.active_task = nil
     }
 
-    switch t.kind {
-    case .Top_Decl:
-        resolve_top_entity(c, t.entity)
-    case .Proc_Body:
-        check_proc_body(c, t.proc_info)
-    case .Static_If:
-        run_static_if_task(c, t.static_if)
-    case .Bare_Import:
-        run_bare_import_task(c, t.bare_import)
-    case .Context_Type:
-        run_context_task(c)
-    case .Run_Stmt:
-        run_run_stmt_task(c, t.run)
-    case .Insert:
-        run_insert_task(c, t.insert)
+    if m := task_module(t); m != nil && m.instance != nil && m.instance.open_producers > 0 && !final_pass {
+        // Interface generation (#insert / #if / bare #import) finishes before any impl task runs.
+        yield_module_member(c, m.instance, "")
+    } else {
+        switch t.kind {
+        case .Top_Decl:
+            resolve_top_entity(c, t.entity)
+        case .Proc_Body:
+            check_proc_body(c, t.proc_info)
+        case .Static_If:
+            run_static_if_task(c, t.static_if)
+        case .Bare_Import:
+            run_bare_import_task(c, t.bare_import)
+        case .Context_Type:
+            run_context_task(c)
+        case .Run_Stmt:
+            run_run_stmt_task(c, t.run)
+        case .Insert:
+            run_insert_task(c, t.insert)
+        }
     }
 
     if c.yielded {

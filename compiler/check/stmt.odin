@@ -93,15 +93,26 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
         }
         // A break or continue in a defer cannot leave a loop outside of it.
         saved_loops := c.loop_depth
+        saved_loop  := c.current_loop
         c.loop_depth = 0
+        c.current_loop = nil
         c.scope.defers += 1
         c.defer_depth += 1
         check_body(c, v.stmt)
         c.defer_depth -= 1
         c.loop_depth = saved_loops
+        c.current_loop = saved_loop
     case ^ast.Branch:
-        if c.loop_depth == 0 {
+        if target, has_target := c.insert_branch_targets[v]; has_target {
+            if target == nil || c.defer_depth > 0 {
+                error(c, v.span, "'%s' is outside of a loop", lexer.token_kind_string[v.kind])
+            } else {
+                c.out.branch_targets[v] = target
+            }
+        } else if c.loop_depth == 0 {
             error(c, v.span, "'%s' is outside of a loop", lexer.token_kind_string[v.kind])
+        } else {
+            delete_key(&c.out.branch_targets, v)
         }
     case ^ast.Directive:
         switch v.name {
@@ -684,14 +695,25 @@ check_switch_header :: proc(c: ^Checker, sw: ^ast.Switch, is_expr: bool) -> (sub
 
 @(private)
 check_for :: proc(c: ^Checker, f: ^ast.For) {
+    reverse := f.reverse
     if f.reverse_if != nil {
-        not_supported(c, f.reverse_if, "'for <=COND'")
-        return
+        rc := check_expr(c, f.reverse_if, types.t_bool)
+        if c.yielded {
+            return
+        }
+        if rc.mode != .Const || !types.is_boolean(rc.type) {
+            if !is_bad(rc) {
+                error(c, f.reverse_if.span, "'for <=COND' needs a constant bool")
+            }
+        } else {
+            reverse ||= rc.value.(bool)
+        }
     }
     open_scope(c)
     defer close_scope(c)
 
     info: For_Info
+    info.reverse = reverse
     if r, is_range := f.iter.derived.(^ast.Binary); is_range && (r.op == .Dot_Dot_Lt || r.op == .Dot_Dot_Eq) {
         info.kind = .Range
         if f.by_pointer {
@@ -713,14 +735,17 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
         }
         info.value = loop_var(c, f, 0, "it", t)
     } else {
-        x     := check_expr(c, f.iter, nil)
+        x := check_expr(c, f.iter, nil)
+        if c.yielded {
+            return
+        }
         valid := use_as_value(c, &x, f.iter) && !is_bad(x)
         t     := x.type
         tu    := types.underlying(t)
         switch {
         case valid && types.is_boolean(t):
             info.kind = .Cond
-            if len(f.names) > 0 || f.by_pointer || f.reverse {
+            if len(f.names) > 0 || f.by_pointer || f.reverse || f.reverse_if != nil {
                 error(c, f.span, "a 'for' with a condition takes no names, '*' or '<'")
             }
             if types.is_untyped(t) {
@@ -742,6 +767,14 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
             info.index = loop_var(c, f, 1, "itIndex", types.t_s64)
         case:
             if valid {
+                if call, matched := check_for_expansion(c, f, x, reverse); matched {
+                    if !c.yielded {
+                        info.kind = .Expansion
+                        info.call = call
+                        c.out.fors[f] = info
+                    }
+                    return
+                }
                 error(c, f.iter.span, "cannot iterate over %s", type_name(t))
             }
             info.kind = .Array
@@ -751,9 +784,112 @@ check_for :: proc(c: ^Checker, f: ^ast.For) {
     }
     c.out.fors[f] = info
 
+    saved_loop := c.current_loop
+    c.current_loop = f
     c.loop_depth += 1
     check_body(c, f.body)
     c.loop_depth -= 1
+    c.current_loop = saved_loop
+}
+
+// Resolves a forExpansion macro for a 'for' statement over a custom type.
+@(private)
+check_for_expansion :: proc(c: ^Checker, f: ^ast.For, x: Operand, reverse: bool) -> (call: ^ast.Call, matched: bool) {
+    res := lookup(c.scope, "forExpansion")
+    if c.open_producers > 0 && !c.final_pass && !c.producers_blocked && (res.entity == nil || res.entity.owner == nil) {
+        yield_name(c, c.scope, "forExpansion")
+        return nil, true
+    }
+    if res.entity == nil || res.ambiguous {
+        return nil, false
+    }
+    found := []^Entity{res.entity}
+    if res.entity.kind == .Overload_Set {
+        found = res.entity.overloads[:]
+    }
+    members, rok := resolve_overloads(c, found)
+    if c.yielded {
+        return nil, true
+    }
+    if !rok || len(members) == 0 {
+        return nil, false
+    }
+
+    body_block: ^ast.Block
+    if b, is_block := f.body.derived.(^ast.Block); is_block {
+        body_block = b
+    } else {
+        body_block = ast.new_node(ast.Block, f.body.span, c.parse_allocator)
+        stmts := make([]^ast.Node, 1, c.parse_allocator)
+        stmts[0] = f.body
+        body_block.stmts = stmts
+    }
+    body_quote := make_code_quote(c, body_block, is_typed = false, auto_quote = false)
+    c.for_body_quotes[body_quote] = true
+
+    flags_idx   := (f.by_pointer ? 1 : 0) | (reverse ? 2 : 0)
+    flags_texts := [4]string{"0", "1", "2", "3"}
+    flags_lit   := ast.new_node(ast.Basic_Lit, f.span, c.parse_allocator)
+    flags_lit.kind = .Int
+    flags_lit.text = flags_texts[flags_idx]
+    flags_type := ast.new_node(ast.Ident, f.span, c.parse_allocator)
+    flags_type.name = "ForFlags"
+    flags_cast := ast.new_node(ast.Cast, f.span, c.parse_allocator)
+    flags_cast.type = flags_type
+    flags_cast.expr = flags_lit
+
+    args   := [3]^ast.Node{f.iter, body_quote, flags_cast}
+    cached := make([dynamic]^ast.Node, context.temp_allocator)
+    defer uncache(c, cached[:])
+    if !(f.iter in c.arg_cache) {
+        c.arg_cache[f.iter] = x
+        append(&cached, f.iter)
+    }
+
+    call = synthetic_call("forExpansion", f.span, args[:])
+    best, status, tied := pick_overload(c, call, members)
+    if c.yielded {
+        return nil, true
+    }
+    if status == .No_Match && x.mode == .Var {
+        addr_arg  := synthetic_addr(f.iter)
+        addr_args := [3]^ast.Node{addr_arg, body_quote, flags_cast}
+        addr_call := synthetic_call("forExpansion", f.span, addr_args[:])
+        best, status, tied = pick_overload(c, addr_call, members)
+        if c.yielded {
+            return nil, true
+        }
+        if status != .No_Match {
+            call = addr_call
+        }
+    }
+    switch status {
+    case .No_Match:
+        return nil, false
+    case .Ambiguous:
+        report_ambiguous(c, f.span, "forExpansion", tied)
+        return call, true
+    case .Ok:
+    }
+    if len(f.names) > 2 {
+        error(c, f.names[2].span, "'for' takes at most two names")
+    }
+    pt := member_proc_type(best)
+    if pt == nil || !has_proc_directive(pt, "expand") {
+        error(c, f.span, "'forExpansion' must be an #expand procedure")
+        return call, true
+    }
+    c.for_expansion_calls[call] = f
+    record_overload_choice(c, call.expr, best)
+    errors := c.diags.error_count
+    res_op := call_member(c, call, best)
+    if c.yielded || c.diags.error_count != errors {
+        return call, true
+    }
+    if info := macro_of_call(c, call); info != nil {
+        check_expansion(c, call, info, res_op)
+    }
+    return call, true
 }
 
 // A loop variable: the name at index in the for, or the implicit name.

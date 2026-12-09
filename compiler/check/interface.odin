@@ -1454,6 +1454,10 @@ signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_
         error(c, sd.span, "'#signature' is only allowed for a procedure of the interface in an impl")
         return nil
     }
+    if inst.open_producers > 0 && !c.final_pass {
+        yield_module_member(c, inst, e.name)
+        return nil
+    }
     pt: ^ast.Proc_Type
     if me, found := inst.export_scope.entities[e.name]; found && me.kind == .Overload_Set {
         error(c, sd.span, "'%s' is overloaded in the interface '%s'; '#signature' is not allowed for an overloaded procedure. Write the signature", e.name, inst.iface.name)

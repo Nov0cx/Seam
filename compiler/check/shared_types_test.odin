@@ -92,4 +92,11 @@ Over  :: struct { U: Uses; }
 Own   :: struct { A: s64; }
 `, "N")
     testing.expect(t, slice.equal(got, []string{"Over?Mine,OtherThing", "Own", "Uses?Mine,OtherThing"}))
+    // After '#insert', the instance decides unknown names, as for '#load'.
+    got = independent_names(t, `#interface X;
+#insert #run gen();
+Packet :: struct { Id: CallID; }
+Plain  :: struct { A: s64; }
+`)
+    testing.expect(t, slice.equal(got, []string{"Packet?CallID", "Plain"}))
 }

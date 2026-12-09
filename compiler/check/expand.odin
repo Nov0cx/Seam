@@ -116,6 +116,9 @@ make_code_quote :: proc(c: ^Checker, value: ^ast.Node, is_typed: bool, auto_quot
     } else {
         quote.operand = value
     }
+    if is_typed {
+        c.typed_quotes[quote] = true
+    }
     if auto_quote {
         c.auto_quoted[quote] = true
     }
@@ -268,7 +271,7 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
         exp.info = info
         c.marks += 1
         exp.mark = c.marks
-        mc   := Macro_Copy{c = c, mark = exp.mark, home = info.scope, outer = c.expansion}
+        mc   := Macro_Copy{c = c, mark = exp.mark, home = info.scope, outer = c.expansion, for_stmt = c.for_expansion_calls[v]}
         hook := ast.Clone_Hook{ident = mark_macro_ident, data = &mc}
         exp.body = ast.clone_nodes(info.lit.body.stmts, c.parse_allocator, &hook)
         for n in exp.body {
@@ -332,6 +335,13 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
             if d, is_dir := plan_arg(plan, i).derived.(^ast.Directive); is_dir && d.name == "code" {
                 e.value = i128(c.out.quotes[d])
             }
+        } else if e.type == c.out.table.t_for_flags {
+            if arg := plan_arg(plan, i); arg != nil {
+                if val, is_const := c.out.values[arg]; is_const {
+                    e.kind = .Const
+                    e.value = val
+                }
+            }
         }
         if !add_overload(c, &c.scope.entities, e) {
             error(c, v.span, "the parameter '%s' of the macro is declared twice in this scope", e.name)
@@ -344,16 +354,19 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     saved_expansion := c.expansion
     saved_ret_exp   := c.return_expansion
     saved_loops     := c.loop_depth
+    saved_loop      := c.current_loop
     saved_defers    := c.defer_depth
     c.expansion = exp
     c.return_expansion = exp
     c.loop_depth = 0
+    c.current_loop = nil
     c.defer_depth = 0
     errors := c.diags.error_count
     check_stmt_list(c, exp.body)
     c.expansion = saved_expansion
     c.return_expansion = saved_ret_exp
     c.loop_depth = saved_loops
+    c.current_loop = saved_loop
     c.defer_depth = saved_defers
     if c.yielded {
         return invalid()
@@ -374,10 +387,11 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
 
 @(private)
 Macro_Copy :: struct {
-    c:     ^Checker,
-    mark:  int,
-    home:  ^Scope,
-    outer: ^Expansion, // the expansion that has the call, or nil
+    c:        ^Checker,
+    mark:     int,
+    home:     ^Scope,
+    outer:    ^Expansion, // the expansion that has the call, or nil
+    for_stmt: ^ast.For,   // non-nil when expanding forExpansion
 }
 
 // A name of a macro body without backtick resolves in the scope of the macro. A backticked name
@@ -392,8 +406,23 @@ mark_macro_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
         return
     }
     clone.backtick = false
+    if m.for_stmt != nil {
+        if clone.name == "it" {
+            if len(m.for_stmt.names) >= 1 {
+                clone.name = m.for_stmt.names[0].name
+            } else {
+                c.implicit_idents[clone] = true
+            }
+        } else if clone.name == "itIndex" {
+            if len(m.for_stmt.names) >= 2 {
+                clone.name = m.for_stmt.names[1].name
+            } else {
+                c.implicit_idents[clone] = true
+            }
+        }
+    }
     if m.outer != nil {
-        c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.outer.mark, allocator = c.allocator), home = m.outer.info.scope}
+        c.hygiene[clone] = {key = fmt.aprintf("%s`%d", clone.name, m.outer.mark, allocator = c.allocator), home = m.outer.info.scope}
     }
 }
 

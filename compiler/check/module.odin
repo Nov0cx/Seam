@@ -542,6 +542,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                     scope           = fscope,
                     module          = mod,
                     is_file_private = in_file_scope^,
+                    in_static_if    = in_static_if,
                     suppressed      = file_suppressed^,
                 })
             } else {
@@ -566,6 +567,7 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
         e.module = mod
         e.is_file_private = in_file_scope
         e.in_static_if = in_static_if
+        e.insert_dir = c.current_insert_dir
 
         if e.name != "_" {
             if in_file_scope {

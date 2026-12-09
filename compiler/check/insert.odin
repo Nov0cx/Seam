@@ -35,9 +35,11 @@ Code_Value :: struct {
     is_tree:       bool,
     file:           ^source.Source_File,
     home:           ^Scope,           // where the names without backtick resolve
-    return_exp:     ^Expansion,       // the return_expansion where #code was evaluated, when has_return_exp
-    has_return_exp: bool,
-    unquotes:       []^ast.Directive, // a template: its #unquote directives in order
+    return_exp:      ^Expansion,       // the return_expansion where #code was evaluated, when has_return_exp
+    has_return_exp:  bool,
+    loop_target:     ^ast.For,         // the enclosing loop where #code was evaluated, when has_loop_target
+    has_loop_target: bool,
+    unquotes:        []^ast.Directive, // a template: its #unquote directives in order
     unquote_types: []^types.Type,    // a template: the type of each #unquote value
     splices:       []Splice,         // a quote: one for each #unquote of its template
 }
@@ -77,7 +79,7 @@ add_quote :: proc(s: ^Session, template: Code_Handle, splices: []Splice) -> Code
 @(private)
 check_code_var :: proc(c: ^Checker, e: ^Entity) {
     if e.type != nil && types.is_code(e.type) && (e.owner == nil || !in_compile_time_code(c)) {
-        error(c, e.span, "'%s' cannot be a variable of type Code here: a Code value exists only at compile time, in #run code and #compile_time procedures", e.name)
+        error(c, e.span, "'%s' cannot be a variable of type %s here: a Code value exists only at compile time, in #run code and #compile_time procedures", e.name, type_name(e.type))
     }
 }
 
@@ -98,6 +100,64 @@ copy_hygiene :: proc(data: rawptr, original, clone: ^ast.Ident) {
     if h, ok := c.hygiene[original]; ok {
         c.hygiene[clone] = h
     }
+}
+
+// Checks the code of a TypedCode argument in a new scope of the call. The types of its nodes stay
+// in expr_types. It runs no #run and makes no instances. Its errors are reported.
+@(private)
+check_typed_code :: proc(c: ^Checker, cv: Code_Value) -> bool {
+    saved_scope := c.scope
+    c.scope = new_scope(c.scope)
+    locals    := c.proc_info != nil ? len(c.proc_info.locals) : 0
+    conv_mark := len(c.spec_converts)
+    errors    := c.diags.error_count
+    c.speculative += 1
+    if cv.is_block {
+        check_stmt_list(c, cv.node.derived.(^ast.Block).stmts)
+    } else {
+        op := check_expr(c, cv.node, nil)
+        if op.mode == .Const || op.mode == .Value || op.mode == .Var {
+            finalize(c, &op, cv.node)
+        }
+    }
+    c.speculative -= 1
+    record := ast.Clone_Hook{cloned = record_node_type, data = c}
+    ast.clone_node(cv.node, context.temp_allocator, &record)
+    for n in c.spec_converts[conv_mark:] {
+        delete_key(&c.out.converts, n)
+    }
+    resize(&c.spec_converts, conv_mark)
+    if c.proc_info != nil {
+        resize(&c.proc_info.locals, locals)
+    }
+    c.scope = saved_scope
+    return !c.yielded && c.diags.error_count == errors
+}
+
+@(private)
+record_node_type :: proc(data: rawptr, original, clone: ^ast.Node) {
+    c := (^Checker)(data)
+    if t := c.out.expr_types[original]; t != nil {
+        c.node_types[original] = t
+    }
+}
+
+// A copy of a node of TypedCode keeps the type of the node, for compilerGetNodes.
+@(private)
+copy_node_type :: proc(data: rawptr, original, clone: ^ast.Node) {
+    m := (^Materializer)(data)
+    if t, ok := m.c.node_types[original]; ok {
+        m.c.node_types[clone] = t
+    }
+}
+
+// The type of a node of TypedCode, or nil.
+session_node_type :: proc(s: ^Session, n: ^ast.Node) -> ^types.Type {
+    t := s.checker.node_types[n]
+    if t == nil || t.kind == .Tuple || t.kind == .Void || t.kind == .Invalid {
+        return nil
+    }
+    return types.is_untyped(t) ? types.default_type(t) : t
 }
 
 // The scope key of an entity.
@@ -147,6 +207,10 @@ check_code :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
     if c.proc_info != nil {
         c.out.codes[handle - 1].return_exp = c.return_expansion
         c.out.codes[handle - 1].has_return_exp = true
+        if !c.for_body_quotes[d] {
+            c.out.codes[handle - 1].loop_target = c.current_loop
+            c.out.codes[handle - 1].has_loop_target = true
+        }
     }
     unquotes := c.out.codes[handle - 1].unquotes
     utypes   := make([]^types.Type, len(unquotes), c.allocator)
@@ -161,6 +225,12 @@ check_code :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
     c.out.codes[handle - 1].unquote_types = utypes
     if !ok {
         return invalid()
+    }
+    if c.typed_quotes[d] {
+        if !check_typed_code(c, c.out.codes[handle - 1]) {
+            return invalid()
+        }
+        return {mode = .Const, type = types.t_typed_code, value = i128(handle)}
     }
     if len(unquotes) == 0 {
         return {mode = .Const, type = types.t_code, value = i128(handle)}
@@ -267,6 +337,7 @@ materialize :: proc(c: ^Checker, h: Code_Handle, mark := 0) -> (nodes: []^ast.No
     if t.is_tree {
         hook = {ident = remark_ident, data = &m}
     }
+    hook.cloned = copy_node_type
     saved_file := c.file
     c.file = t.file
     defer c.file = saved_file
@@ -544,7 +615,7 @@ session_literal :: proc(s: ^Session, value: Splice, span: source.Span) -> ^ast.N
 session_parse_signature :: proc(s: ^Session, text: string, file: ^source.Source_File, span: source.Span) -> ^ast.Proc_Type {
     c      := s.checker
     lc     := source.line_col(file, span.lo)
-    name   := fmt.aprintf("%s(%d:%d makeProcedure)", file.path, lc.line, lc.col, allocator = c.allocator)
+    name   := fmt.aprintf("%s(%d:%d makeProcedure)", file.path, lc.line, lc.col, allocator = c.source_allocator)
     code   := strings.concatenate({"_ :: ", text, " {}"}, c.source_allocator)
     sf     := source.make_file(name, code, c.source_allocator)
     errors := c.diags.error_count
@@ -571,9 +642,33 @@ insert_code :: proc(c: ^Checker, d: ^ast.Directive, expr: bool) -> ([]^ast.Node,
     if nodes, ok := c.out.inserts[d]; ok {
         return nodes, true
     }
+    replacements: map[string]^ast.Node
     if len(d.args) > 0 {
-        not_supported(c, d, "'#insert' with arguments")
-        return nil, false
+        if expr {
+            error(c, d.span, "'#insert(...)' is only allowed as a statement")
+            return nil, false
+        }
+        if c.proc_info == nil {
+            error(c, d.span, "'#insert(...)' is only allowed in a procedure body")
+            return nil, false
+        }
+        replacements = make(map[string]^ast.Node, len(d.args), context.temp_allocator)
+        for arg in d.args {
+            fv, is_fv := arg.derived.(^ast.Field_Value)
+            id: ^ast.Ident
+            if is_fv && fv.name != nil {
+                id, _ = fv.name.derived.(^ast.Ident)
+            }
+            if !is_fv || id == nil || fv.value == nil {
+                error(c, arg.span, "'#insert' arguments must have the form 'name = code'")
+                return nil, false
+            }
+            if id.name in replacements {
+                error(c, id.span, "duplicate '#insert' replacement '%s'", id.name)
+                return nil, false
+            }
+            replacements[id.name] = fv.value
+        }
     }
     if d.operand == nil {
         return nil, false
@@ -584,6 +679,8 @@ insert_code :: proc(c: ^Checker, d: ^ast.Directive, expr: bool) -> ([]^ast.Node,
     }
     errors := c.diags.error_count
     nodes: []^ast.Node
+    has_loop_target := false
+    loop_target: ^ast.For
     if x.mode == .Const && types.is_code(x.type) {
         h := Code_Handle(x.value.(i128))
         is_block: bool
@@ -593,6 +690,10 @@ insert_code :: proc(c: ^Checker, d: ^ast.Directive, expr: bool) -> ([]^ast.Node,
             t := q.template != 0 ? c.out.codes[q.template - 1] : q
             if t.has_return_exp {
                 c.insert_return_exps[d] = t.return_exp
+            }
+            if t.has_loop_target {
+                has_loop_target = true
+                loop_target = t.loop_target
             }
         }
         if expr && (is_block || len(nodes) != 1) {
@@ -617,15 +718,105 @@ insert_code :: proc(c: ^Checker, d: ^ast.Directive, expr: bool) -> ([]^ast.Node,
     if c.diags.error_count != errors {
         return nil, false
     }
+    if !expr && (len(replacements) > 0 || has_loop_target) {
+        rewrite_insert_stmts(c, nodes, replacements, has_loop_target, loop_target, 0)
+    }
     c.out.inserts[d] = nodes
     return nodes, true
+}
+
+@(private)
+clone_insert_replacement :: proc(c: ^Checker, rep: ^ast.Node, file: ^source.Source_File) -> ^ast.Node {
+    hook := hygiene_hook(c)
+    #partial switch v in rep.derived {
+    case ^ast.Block, ^ast.Branch:
+        cl := ast.clone_node(rep, c.parse_allocator, hook)
+        c.out.node_files[cl] = file
+        return cl
+    case ^ast.Directive:
+        if v.name == "code" && v.block != nil {
+            cl := ast.clone_node(v.block, c.parse_allocator, hook)
+            c.out.node_files[cl] = file
+            return cl
+        }
+        if v.name == "code" && v.operand != nil {
+            st := ast.new_node(ast.Expr_Stmt, v.operand.span, c.parse_allocator)
+            st.expr = ast.clone_node(v.operand, c.parse_allocator, hook)
+            c.out.node_files[st] = file
+            return st
+        }
+    }
+    st := ast.new_node(ast.Expr_Stmt, rep.span, c.parse_allocator)
+    st.expr = ast.clone_node(rep, c.parse_allocator, hook)
+    c.out.node_files[st] = file
+    return st
+}
+
+@(private)
+rewrite_insert_stmts :: proc(c: ^Checker, stmts: []^ast.Node, replacements: map[string]^ast.Node, has_loop_target: bool, loop_target: ^ast.For, inner_loop: int) {
+    for stmt, i in stmts {
+        stmts[i] = rewrite_insert_stmt(c, stmt, replacements, has_loop_target, loop_target, inner_loop)
+    }
+}
+
+@(private)
+rewrite_insert_stmt :: proc(c: ^Checker, n: ^ast.Node, replacements: map[string]^ast.Node, has_loop_target: bool, loop_target: ^ast.For, inner_loop: int) -> ^ast.Node {
+    if n == nil {
+        return nil
+    }
+    #partial switch v in n.derived {
+    case ^ast.Branch:
+        if inner_loop == 0 {
+            name := v.kind == .Break ? "break" : "continue"
+            if rep, ok := replacements[name]; ok {
+                return clone_insert_replacement(c, rep, c.file)
+            }
+            if has_loop_target {
+                c.insert_branch_targets[v] = loop_target
+            }
+        }
+    case ^ast.Expr_Stmt:
+        if id, is_ident := v.expr.derived.(^ast.Ident); is_ident {
+            if rep, ok := replacements[id.name]; ok {
+                return clone_insert_replacement(c, rep, c.file)
+            }
+        }
+    case ^ast.Block:
+        rewrite_insert_stmts(c, v.stmts, replacements, has_loop_target, loop_target, inner_loop)
+    case ^ast.If:
+        if sw, is_sw := v.cond.derived.(^ast.Switch); is_sw {
+            for cc in sw.cases {
+                rewrite_insert_stmts(c, cc.body, replacements, has_loop_target, loop_target, inner_loop)
+            }
+        } else {
+            v.body = rewrite_insert_stmt(c, v.body, replacements, has_loop_target, loop_target, inner_loop)
+            v.else_stmt = rewrite_insert_stmt(c, v.else_stmt, replacements, has_loop_target, loop_target, inner_loop)
+        }
+    case ^ast.For:
+        v.body = rewrite_insert_stmt(c, v.body, replacements, has_loop_target, loop_target, inner_loop + 1)
+    case ^ast.Defer:
+        v.stmt = rewrite_insert_stmt(c, v.stmt, replacements, has_loop_target, loop_target, inner_loop + 1)
+    case ^ast.Push_Context:
+        if v.body != nil {
+            rewrite_insert_stmts(c, v.body.stmts, replacements, has_loop_target, loop_target, inner_loop)
+        }
+    case ^ast.Directive:
+        if v.operand != nil && (v.name == "no_bounds_check" || v.name == "no_warnings") {
+            v.operand = rewrite_insert_stmt(c, v.operand, replacements, has_loop_target, loop_target, inner_loop)
+        }
+    case ^ast.Backtick_Stmt:
+        v.stmt = rewrite_insert_stmt(c, v.stmt, replacements, has_loop_target, loop_target, inner_loop)
+    case ^ast.Using:
+        v.stmt = rewrite_insert_stmt(c, v.stmt, replacements, has_loop_target, loop_target, inner_loop)
+    }
+    return n
 }
 
 // Parses the string of an #insert as a file of its own.
 @(private)
 parse_inserted :: proc(c: ^Checker, d: ^ast.Directive, text: string, expr: bool) -> []^ast.Node {
     lc   := source.line_col(c.file, d.span.lo)
-    name := fmt.aprintf("%s(%d:%d #insert)", c.file.path, lc.line, lc.col, allocator = c.allocator)
+    name := fmt.aprintf("%s(%d:%d #insert)", c.file.path, lc.line, lc.col, allocator = c.source_allocator)
     code := strings.concatenate({text, expr ? ";" : ""}, c.source_allocator)
     file := source.make_file(name, code, c.source_allocator)
     c.source_files[canonical_path(name)] = file
@@ -657,6 +848,7 @@ Pending_Insert :: struct {
     scope:           ^Scope,
     module:          ^Module,
     is_file_private: bool,
+    in_static_if:    bool,
     suppressed:      Warning_Set,
 }
 
@@ -671,6 +863,7 @@ run_insert_task :: proc(c: ^Checker, pi: Pending_Insert) {
     c.module = pi.module
     c.proc_info = nil
     c.loop_depth = 0
+    c.current_loop = nil
     c.defer_depth = 0
     c.suppressed_warnings = pi.suppressed
 
@@ -679,11 +872,76 @@ run_insert_task :: proc(c: ^Checker, pi: Pending_Insert) {
         return
     }
     if ok {
+        if pi.module.iface != nil && !check_smi_insert_stmts(c, nodes) {
+            finish_producer(c, pi.module)
+            return
+        }
         queue           := make([dynamic]Pending_File, context.temp_allocator)
         in_file_scope   := pi.is_file_private
         file_suppressed := pi.suppressed
-        process_file_stmts(c, nodes, pi.module, pi.scope, is_entry = false, in_static_if = true, in_file_scope = &in_file_scope, file_suppressed = &file_suppressed, queue = &queue)
+        c.current_insert_dir = pi.directive
+        process_file_stmts(c, nodes, pi.module, pi.scope, is_entry = false, in_static_if = pi.in_static_if, in_file_scope = &in_file_scope, file_suppressed = &file_suppressed, queue = &queue)
+        c.current_insert_dir = nil
         drain_loaded_files(c, pi.module, &queue)
+        if pi.module.iface != nil && pi.module == pi.module.iface.first_instance {
+            add_inserted_interface_info(c, pi.module, nodes, pi.in_static_if)
+        }
     }
     finish_producer(c, pi.module)
+}
+
+// Checks that every statement produced by #insert in an interface file (.smi) is a declaration.
+@(private)
+check_smi_insert_stmts :: proc(c: ^Checker, stmts: []^ast.Node) -> bool {
+    ok := true
+    for stmt in stmts {
+        if stmt == nil {
+            continue
+        }
+        saved_file := c.file
+        if len(c.out.node_files) > 0 {
+            if f := c.out.node_files[stmt]; f != nil {
+                c.file = f
+            }
+        }
+        defer c.file = saved_file
+        #partial switch s in stmt.derived {
+        case ^ast.Decl:
+            if !s.is_constant {
+                error(c, stmt.span, "'#insert' in an interface file (.smi) can only produce declarations")
+                ok = false
+            }
+        case ^ast.If:
+            if !s.is_static {
+                error(c, stmt.span, "'#insert' in an interface file (.smi) can only produce declarations")
+                ok = false
+            } else {
+                ok &&= check_smi_insert_branch(c, s.body)
+                ok &&= check_smi_insert_branch(c, s.else_stmt)
+            }
+        case ^ast.Directive:
+            if s.name == "no_warnings" && s.operand != nil {
+                ok &&= check_smi_insert_stmts(c, {s.operand})
+            } else {
+                error(c, stmt.span, "'#insert' in an interface file (.smi) can only produce declarations")
+                ok = false
+            }
+        case ^ast.Bad:
+        case:
+            error(c, stmt.span, "'#insert' in an interface file (.smi) can only produce declarations")
+            ok = false
+        }
+    }
+    return ok
+}
+
+@(private)
+check_smi_insert_branch :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    if n == nil {
+        return true
+    }
+    if b, is_block := n.derived.(^ast.Block); is_block {
+        return check_smi_insert_stmts(c, b.stmts)
+    }
+    return check_smi_insert_stmts(c, {n})
 }

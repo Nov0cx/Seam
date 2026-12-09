@@ -485,6 +485,19 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
 }
 
 @(private)
+is_expansion_caller_scope :: proc(exp: ^Expansion, sc: ^Scope) -> bool {
+    if sc == nil {
+        return false
+    }
+    for e := exp; e != nil; e = e.parent {
+        if e.caller == sc {
+            return true
+        }
+    }
+    return false
+}
+
+@(private)
 check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
     if v.backtick {
         error(c, v.span, "a backtick name is only allowed in the body of an #expand procedure or in '#code'")
@@ -498,9 +511,20 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
     from_home := false
     res: Lookup_Result
     if h, marked := c.hygiene[v]; len(c.hygiene) > 0 && marked {
-        // A name of inserted Code: the declarations of its insertion, an implicit loop variable,
-        // then the scope of its #code.
+        // A name of inserted Code: the declarations of its insertion, backtick declarations in
+        // enclosing macro scopes between c.scope and h.home, an implicit loop variable, then the
+        // scope of its #code.
         res = lookup(c.scope, h.key)
+        if res.entity == nil && !res.ambiguous {
+            if is_expansion_caller_scope(c.expansion, h.home) {
+                for sc := c.scope; sc != nil && sc != h.home; sc = sc.parent {
+                    if e, ok := sc.entities[v.name]; ok {
+                        res = {entity = e}
+                        break
+                    }
+                }
+            }
+        }
         if res.entity == nil && !res.ambiguous {
             if r := lookup(c.scope, v.name); r.entity != nil && r.entity.implicit {
                 res = r
@@ -1363,6 +1387,10 @@ explicit_convert :: proc(c: ^Checker, x: Operand, t: ^types.Type, n: ^ast.Node) 
         }
         return {mode = .Value, type = t}
     }
+    // Casting an integer or enum constant to bool gives value != 0.
+    if fu := types.underlying(from); x.mode == .Const && tu.kind == .Bool && (fu.kind == .Int || fu.kind == .Enum || from.kind == .Untyped_Int) {
+        return {mode = .Const, type = t, value = x.value.(i128) != 0}
+    }
     if types.is_untyped(from) && x.mode == .Const {
         value, ok := represent(c, x.value, from, t, n)
         if !ok {
@@ -1404,6 +1432,8 @@ can_cast :: proc(from, to: ^types.Type) -> bool {
     case num_or_enum(fu) && num_or_enum(tu):
         // An enum converts to and from integers, not floats.
         return !(fu.kind == .Enum && tu.kind == .Float) && !(fu.kind == .Float && tu.kind == .Enum)
+    case (fu.kind == .Int || fu.kind == .Enum) && tu.kind == .Bool:
+        return true
     case fu.kind == .Pointer && tu.kind == .Pointer:
         return true
     case fu.kind == .Relative_Ptr && tu.kind == .Pointer:

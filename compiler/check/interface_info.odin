@@ -217,6 +217,30 @@ add_member_infos :: proc(file: ^source.Source_File, stmts: []^ast.Node, conditio
     }
 }
 
+// Adds declarations produced by '#insert' in the first instance of an interface to its Interface_Info.
+@(private)
+add_inserted_interface_info :: proc(c: ^Checker, inst: ^Module, nodes: []^ast.Node, conditional: bool) {
+    info := inst.iface.info
+    lists := Member_Lists{
+        procs  = make([dynamic]Interface_Proc_Info, len(info.procs)),
+        consts = make([dynamic]Interface_Const_Info, len(info.consts)),
+        types  = make([dynamic]Interface_Type_Info, len(info.types)),
+    }
+    copy(lists.procs[:], info.procs)
+    copy(lists.consts[:], info.consts)
+    copy(lists.types[:], info.types)
+    for stmt in nodes {
+        f := inst.iface.entry_file
+        if nf := c.out.node_files[stmt]; nf != nil {
+            f = nf
+        }
+        add_member_infos(f, {stmt}, conditional, &lists)
+    }
+    info.procs = lists.procs[:]
+    info.consts = lists.consts[:]
+    info.types = lists.types[:]
+}
+
 // Takes the notes of the procedures and which constants are required from the first instance of
 // the interface s, whose members are checked. ok is false when the task yields or an error is
 // reported at span.
@@ -229,6 +253,10 @@ complete_interface_info :: proc(c: ^Checker, s: ^Interface_Schema, span: source.
     inst := s.first_instance
     if inst == nil {
         error(c, span, "typeInfo of the interface '%s' needs an import of it that binds an impl", s.name)
+        return false
+    }
+    if inst.open_producers > 0 && !c.final_pass {
+        yield_module_member(c, inst, "")
         return false
     }
     for &p in info.procs {

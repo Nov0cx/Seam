@@ -13,6 +13,7 @@ import "seam:compiler/types"
 
 @(private)
 Loop :: struct {
+    node:        ^ast.For,
     break_to:    ir.Block_Id,
     continue_to: ir.Block_Id,
     defer_count: int, // the deferred statements outside of the loop
@@ -1097,6 +1098,14 @@ lower_stmt :: proc(l: ^Lowerer, n: ^ast.Node) {
         lower_push_context(l, v)
     case ^ast.Branch:
         loop := l.loops[len(l.loops) - 1]
+        if target, has_target := l.checked.branch_targets[v]; has_target {
+            for i := len(l.loops) - 1; i >= 0; i -= 1 {
+                if l.loops[i].node == target {
+                    loop = l.loops[i]
+                    break
+                }
+            }
+        }
         run_defers(l, loop.defer_count)
         branch_to(l, v.kind == .Break ? loop.break_to : loop.continue_to)
     case ^ast.Directive:
@@ -1440,7 +1449,7 @@ lower_switch_stmt :: proc(l: ^Lowerer, sw: ^ast.Switch) {
 // Lowers the loop body with break and continue targets.
 @(private)
 loop_body :: proc(l: ^Lowerer, f: ^ast.For, break_to, continue_to: ir.Block_Id) {
-    append(&l.loops, Loop{break_to, continue_to, len(l.defers)})
+    append(&l.loops, Loop{f, break_to, continue_to, len(l.defers)})
     lower_body(l, f.body)
     pop(&l.loops)
     branch_to(l, continue_to)
@@ -1451,7 +1460,7 @@ lower_for :: proc(l: ^Lowerer, f: ^ast.For) {
     info  := l.checked.fors[f]
     saved := l.scope
     defer l.scope = saved
-    if info.kind != .Cond {
+    if info.kind != .Cond && info.kind != .Expansion {
         enter_scope(l, f) // of the loop variables
     }
     switch info.kind {
@@ -1468,6 +1477,8 @@ lower_for :: proc(l: ^Lowerer, f: ^ast.For) {
         lower_range(l, f, info)
     case .Array, .Slice:
         lower_for_each(l, f, info)
+    case .Expansion:
+        lower_call(l, info.call, nil)
     }
 }
 
@@ -1483,11 +1494,11 @@ lower_range :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
     it        := slot_for(l, info.value)
     // The loop compares with the end, which is hi forward and lo in reverse.
     end_slot  := temp_slot(l, t)
-    emit(l, {op = .Store, type = t}, end_slot, f.reverse ? lo : hi)
+    emit(l, {op = .Store, type = t}, end_slot, info.reverse ? lo : hi)
 
     one := ir.Const_Int{1}
     cond_b, body_b, step_b, exit_b := ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p), ir.add_block(l.p)
-    if !f.reverse {
+    if !info.reverse {
         // it = lo; for it < hi (it <= hi) { body; if it == hi break; it += 1 }
         emit(l, {op = .Store, type = t}, it, lo)
         branch_to(l, cond_b)
@@ -1589,7 +1600,7 @@ lower_for_each :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
         }
     }
 
-    if !f.reverse {
+    if !info.reverse {
         // it_index = 0; for it_index < count { it = data[it_index]; body; it_index += 1 }
         emit(l, {op = .Store, type = s64}, idx, ir.Const_Int{0})
         branch_to(l, cond_b)

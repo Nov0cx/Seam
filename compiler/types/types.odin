@@ -150,6 +150,7 @@ Table :: struct {
     t_source_code_location: ^Type,
     t_any:                  ^Type,
     t_operating_system:     ^Type,
+    t_for_flags:            ^Type,
     t_memory_order:         ^Type, // MemoryOrder of the Thread module; nil until its #intrinsic procedures are resolved
     // typeInfo of an interface and of an interface instance.
     t_interface_proc_kind:  ^Type,
@@ -237,7 +238,10 @@ _t_code_handle := Type{kind = .Int, name = "s64", size = 8, align = 8, signed = 
 @(private)
 _t_code := Type{kind = .Distinct, name = "Code", elem = &_t_code_handle, size = 8, align = 8, complete = true}
 t_code := &_t_code
+// TypedCode: Code that is type checked at the call of a macro. It converts implicitly to Code.
 @(private)
+_t_typed_code := Type{kind = .Distinct, name = "TypedCode", elem = &_t_code_handle, size = 8, align = 8, complete = true}
+t_typed_code := &_t_typed_code
 // #caller_scope: the type of a macro parameter that names a caller's scope. It has no values.
 @(private)
 _t_caller_scope := Type{kind = .Distinct, name = "#caller_scope", elem = &_t_void, complete = true}
@@ -282,6 +286,7 @@ primitives := [?]Named{
     {"string", t_string},
     {"Type", t_type},
     {"Code", t_code},
+    {"TypedCode", t_typed_code},
 }
 
 init :: proc(t: ^Table, allocator := context.allocator) {
@@ -306,6 +311,9 @@ init_runtime_types :: proc(t: ^Table) {
     t.t_type_info_tag = new_enum(t, "TypeInfoTag", t_u32, tag_members)
     os_members := []Enum_Member{{name = "Windows", value = 0}, {name = "Linux", value = 1}, {name = "MacOS", value = 2}}
     t.t_operating_system = new_enum(t, "OperatingSystem", t_u8, slice.clone(os_members, t.allocator))
+
+    for_flags_members := []Enum_Member{{name = "Pointer", value = 1}, {name = "Reverse", value = 2}}
+    t.t_for_flags = new_enum(t, "ForFlags", t_u32, slice.clone(for_flags_members, t.allocator), is_flags = true)
 
     ti := runtime_struct(t, "TypeInfo", {{name = "Type", type = t.t_type_info_tag}, {name = "RuntimeSize", type = t_s64}})
     t.t_type_info = ti
@@ -713,6 +721,9 @@ can_convert_implicit :: proc(from, to: ^Type) -> bool {
         return true
     }
     if to.is_any && from.kind != .Void && from.kind != .Tuple && !is_untyped(from) {
+        return true
+    }
+    if from == t_typed_code && to == t_code {
         return true
     }
     if from.kind == .Distinct || to.kind == .Distinct {

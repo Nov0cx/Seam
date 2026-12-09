@@ -25,9 +25,9 @@ Shared_Independent :: map[string]Shared_Decl
 // Finds the declarations of the interface file root that do not depend on the instance. A declaration
 // depends on the instance when it names a parameter, 'impl', a procedure, an opaque type, a required
 // constant or a declaration that depends on the instance. A declaration in a top-level '#if' depends on
-// the instance. After a top-level '#insert', a name that the file does not declare and that is not in
-// universe also depends on it. After a '#load' or a bare '#import', such a name is in the unknown list
-// of the declaration.
+// the instance. After a '#load', a bare '#import' or a top-level '#insert', a name that the file does
+// not declare and that is not in universe is in the unknown list of the declaration and decided in the
+// instance.
 @(private)
 find_independent_decls :: proc(root: ^ast.File, params: []Module_Param, universe: ^Scope) -> Shared_Independent {
     decls := make(map[string]^ast.Node, context.temp_allocator) // name -> value
@@ -37,8 +37,7 @@ find_independent_decls :: proc(root: ^ast.File, params: []Module_Param, universe
         dep[p.name] = true
     }
     dep[IMPL_PARAM] = true
-    unknown_dep := false // after #insert: unknown names depend on the instance
-    undecided   := false // after #load or a bare #import: the instance decides unknown names
+    undecided := false // after #load, a bare #import or #insert: the instance decides unknown names
 
     for stmt in root.stmts {
         #partial switch s in stmt.derived {
@@ -69,13 +68,10 @@ find_independent_decls :: proc(root: ^ast.File, params: []Module_Param, universe
         case ^ast.If:
             mark_declared_names(stmt, &dep)
         case ^ast.Directive:
-            // @Incomplete: decide the names of '#insert' code in the instance when #insert exists (Phase 4).
-            unknown_dep ||= s.name == "insert"
-            undecided ||= s.name == "load"
+            undecided ||= s.name == "load" || s.name == "insert"
         case ^ast.Expr_Stmt:
             if d, ok := s.expr.derived.(^ast.Directive); ok {
-                unknown_dep ||= d.name == "insert"
-                undecided ||= d.name == "load" || d.name == "import"
+                undecided ||= d.name == "load" || d.name == "import" || d.name == "insert"
             }
         }
     }
@@ -98,8 +94,7 @@ find_independent_decls :: proc(root: ^ast.File, params: []Module_Param, universe
                 continue
             }
             for n in names {
-                is_dep := dep[n] || (unknown_dep && !(n in decls) && !(n in universe.entities))
-                if is_dep {
+                if dep[n] {
                     dep[name] = true
                     changed = true
                     break
@@ -110,7 +105,7 @@ find_independent_decls :: proc(root: ^ast.File, params: []Module_Param, universe
 
     // The unknown names of each declaration, also through the declarations it names.
     unknown := make(map[string]map[string]bool, context.temp_allocator)
-    if undecided && !unknown_dep {
+    if undecided {
         for name, names in refs {
             set := make(map[string]bool, context.temp_allocator)
             for n in names {
@@ -353,13 +348,16 @@ collect_list :: proc(list: []^ast.Node, out: ^[dynamic]string) {
 // the declaration.
 @(private)
 resolve_shared_type :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool {
-    s               := e.module.iface
-    sd, independent := s.independent[e.name]
-    if !independent || e.file != s.entry_file || d.span != sd.span {
+    s := e.module.iface
+    if e.in_static_if {
         return false
     }
     #partial switch v in d.values[e.index].derived {
-    case ^ast.Struct_Type, ^ast.Enum_Type:
+    case ^ast.Struct_Type:
+        if !v.has_body {
+            return false
+        }
+    case ^ast.Enum_Type:
     case ^ast.Directive:
         if v.name != "type" || !v.flag {
             return false
@@ -367,18 +365,37 @@ resolve_shared_type :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool {
     case:
         return false
     }
-    if len(sd.unknown) > 0 {
-        dep, decided := s.unknown_dep[e.name]
-        if !decided {
-            ok: bool
-            dep, ok = unknown_names_depend(c, e, sd.unknown)
-            if !ok {
-                return true
-            }
-            s.unknown_dep[e.name] = dep
+    if e.insert_dir != nil {
+        // A type produced by a top-level '#insert' in the interface file is shared across
+        // instances unless the '#insert' operand or the declaration itself depends on the instance.
+        names := make([dynamic]string, context.temp_allocator)
+        collect_names(e.insert_dir.operand, &names)
+        collect_names(d.values[e.index], &names)
+        dep, ok := unknown_names_depend(c, e, names[:])
+        if !ok {
+            return true
         }
         if dep {
             return false
+        }
+    } else {
+        sd, independent := s.independent[e.name]
+        if !independent || e.file != s.entry_file || d.span != sd.span {
+            return false
+        }
+        if len(sd.unknown) > 0 {
+            dep, decided := s.unknown_dep[e.name]
+            if !decided {
+                ok: bool
+                dep, ok = unknown_names_depend(c, e, sd.unknown)
+                if !ok {
+                    return true
+                }
+                s.unknown_dep[e.name] = dep
+            }
+            if dep {
+                return false
+            }
         }
     }
     first, has_first := s.shared_types[e.name]
@@ -470,7 +487,7 @@ name_depends :: proc(c: ^Checker, inst: ^Module, scope: ^Scope, name: string, vi
     if d == nil || ent.in_static_if || ent.kind == .Overload_Set {
         return true, true
     }
-    if ent.file == s.entry_file {
+    if ent.insert_dir == nil && ent.file == s.entry_file {
         sd, independent := s.independent[ent.name]
         if !independent || d.span != sd.span {
             return true, true
@@ -482,11 +499,14 @@ name_depends :: proc(c: ^Checker, inst: ^Module, scope: ^Scope, name: string, vi
         }
         return false, true
     }
-    // A declaration of a #load file.
+    // A declaration of a #load file or an #insert in the interface.
     if !d.is_constant || ent.index >= len(d.values) || !shared_value_kind(d.values[ent.index]) {
         return true, true
     }
     names := make([dynamic]string, context.temp_allocator)
+    if ent.insert_dir != nil {
+        collect_names(ent.insert_dir.operand, &names)
+    }
     collect_names(d.values[ent.index], &names)
     for n in names {
         if name_depends(c, inst, ent.scope, n, visited) or_return {

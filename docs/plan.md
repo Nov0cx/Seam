@@ -438,15 +438,15 @@ Release packages
 - [x] `#insert "string"` (parsed in place) and `#insert code`
 - [x] `Code` values: `#code expr`, `#code { }`, `#unquote(x)`, `#unquote(..list)`, with hygiene
 - [x] `compilerGetNodes`, `codeRewrite` (with and without data), `makeIdent`, `makeCall`, `makeProcedure`, `makeBlock`
-- [ ] `TypedCode` parameters
+- [x] `TypedCode` parameters
 - [x] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``
   - [x] Code parameters of overloaded `#expand` procedures (`@Incomplete` in `quote_macro_args`)
 - [x] Macro `#caller_scope` parameter: implicit call-site binding, explicit forwarding across nested `#expand` macros, multiple `#caller_scope` parameters, direct `c.name` lookup
 - [x] Trailing blocks for a last `body: Code` parameter
 - [x] `withAllocator`, `withTempMark` and `pushAllocator` macros in the `Memory` module (moved from the Allocators step)
-- [ ] `#insert(name = code) body`, `#insert(break = break)`
-- [ ] `forExpansion` with `*`, `<` and `<=COND`
-- [ ] `#insert` in `.smi` files, declarations only; generation before impl checks. The shared type test decides the names of inserted code in the instance, as for `#load` (`@Incomplete` in `find_independent_decls`)
+- [x] `#insert(name = code) body`, `#insert(break = break)`
+- [x] `forExpansion` with `*`, `<` and `<=COND`
+- [x] `#insert` in `.smi` files, declarations only; generation before impl checks. The shared type test decides the names of inserted code in the instance, as for `#load`
 - [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
 - [ ] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
 - [ ] give errors at expaned location and at original in the program (see compile time tooling)

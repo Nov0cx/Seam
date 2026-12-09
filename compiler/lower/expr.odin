@@ -971,6 +971,8 @@ convert_value :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Val
     t := tu.kind == .Enum ? tu.elem : tu.kind == .Relative_Ptr ? tu.offset_type : tu
     op: ir.Op
     switch {
+    case f.kind == .Int && t.kind == .Bool:
+        return emit(l, {op = .Cmp, cmp = .Ne, type = to}, v, ir.Const_Int{0})
     case f.kind == .Int && t.kind == .Int:
         switch {
         case t.size < f.size:
@@ -1708,7 +1710,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         switch ev.kind {
         case .Expr:
             pi := ev.param_index
-            if expansion != nil && (types.is_code(pt.params[pi]) || pt.params[pi] == types.t_caller_scope) {
+            if expansion != nil && (types.is_code(pt.params[pi]) || pt.params[pi] == types.t_caller_scope || (pi < len(expansion.params) && expansion.params[pi] != nil && expansion.params[pi].kind == .Const)) {
                 continue
             }
             if !do_inline && ir.param_by_ref(pt, pi) && has_address(l, ev.expr) && types.underlying(final_type(l, ev.expr)) == types.underlying(pt.params[pi]) {

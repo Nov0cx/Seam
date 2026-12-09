@@ -175,7 +175,8 @@ Entity :: struct {
     scope:               ^Scope,
     module:              ^Module,
     is_file_private:     bool,
-    in_static_if:        bool,      // a top-level declaration inside a top-level '#if'
+    in_static_if:        bool,           // a top-level declaration inside a top-level '#if'
+    insert_dir:          ^ast.Directive, // top-level '#insert' that produced this declaration, or nil
     thread_local:        bool,      // Var: a #thread_local global
     decl:                ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
     index:               int,       // the position of the name in decl.names
@@ -204,6 +205,7 @@ Entity :: struct {
     written:             bool, // Var: assigned to
     implicit:            bool, // implicit loop variable (it, itIndex)
     suppressed_warnings: Warning_Set,
+    current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
 }
 
 // The entity whose declaration gives the value of the aggregate constant e.
@@ -283,6 +285,7 @@ Proc_Info :: struct {
     tail_params:         [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
     using_aliases:       [dynamic]^Entity,    // members brought into scope by 'using' parameters
     suppressed_warnings: Warning_Set,
+    current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
     used_as_value:       bool,             // referenced as a procedure value (e.g. callback)
     locals:              [dynamic]^Entity, // local variables and constants declared in this procedure
     // A procedure of a module that only check-only code uses: a polymorphic instance that it made,
@@ -357,12 +360,15 @@ For_Kind :: enum u8 {
     Range,
     Array,
     Slice,
+    Expansion,
 }
 
 For_Info :: struct {
-    kind:  For_Kind,
-    value: ^Entity, // it or the first name; nil for Cond
-    index: ^Entity, // it_index or the second name; Array and Slice only
+    kind:    For_Kind,
+    reverse: bool,
+    value:   ^Entity,   // it or the first name; nil for Cond and Expansion
+    index:   ^Entity,   // it_index or the second name; Array and Slice only
+    call:    ^ast.Call, // Expansion only: the synthetic call to forExpansion
 }
 
 Field_Default_Key :: struct {
@@ -450,6 +456,7 @@ Checked_File :: struct {
     inserts:          map[^ast.Directive][]^ast.Node,    // the code of each #insert
     expansions:       map[^ast.Call]^Expansion,          // the calls of #expand procedures
     return_targets:   map[^ast.Return]^Expansion,        // a return in inserted Code targeting an outer expansion or proc (nil)
+    branch_targets:   map[^ast.Branch]^ast.For,          // a break/continue in inserted Code targeting an outer loop
     node_files:       map[^ast.Node]^source.Source_File, // the file of each root of inserted code
     // typeInfo of an interface or an interface instance: the argument node -> its info.
     interface_infos:  map[^ast.Node]Interface_Type_Info_Use,
@@ -465,12 +472,14 @@ Check_Context :: struct {
     module:              ^Module,
     proc_info:           ^Proc_Info,
     loop_depth:          int,
+    current_loop:        ^ast.For,
     defer_depth:         int,
     push_depth:          int,  // push_context blocks around the current statement
     has_context:         bool, // false at file scope and in #c_call procedures outside of push_context
     c_call_sig:          bool, // checking the parameters of a #c_call procedure
     compile_time_sig:    bool, // checking the parameters of a #compile_time procedure
     suppressed_warnings: Warning_Set,
+    current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
     lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
     expansion:           ^Expansion, // the macro expansion that is checked now, or nil
     return_expansion:    ^Expansion, // the expansion that plain 'return' targets, or nil for the enclosing proc
@@ -566,9 +575,15 @@ Checker :: struct {
     // Inserted code.
     hygiene:             map[^ast.Ident]Hygiene,           // the identifiers of inserted Code without backtick
     compiler_mod:        ^Module,                          // the Compiler module, after its first #compiler procedure
+    typed_quotes:        map[^ast.Directive]bool,          // the '#code' of each TypedCode argument of a macro call
     auto_quoted:         map[^ast.Directive]bool,             // synthetic '#code' directives created for macro Code arguments
     macro_quotes:        map[Macro_Quote_Key]^ast.Directive,  // cached synthetic '#code' per argument node so re-checks reuse the handle
-    insert_return_exps:  map[^ast.Directive]^Expansion,       // #insert of a Code from a proc -> its return_expansion
+    insert_return_exps:    map[^ast.Directive]^Expansion,     // #insert of a Code from a proc -> its return_expansion
+    insert_branch_targets: map[^ast.Branch]^ast.For,          // unreplaced break/continue in inserted Code -> target loop (or nil)
+    for_body_quotes:       map[^ast.Directive]bool,           // synthetic '#code' of a forExpansion body
+    for_expansion_calls:   map[^ast.Call]^ast.For,            // synthetic forExpansion call -> its ast.For
+    implicit_idents:       map[^ast.Ident]bool,               // unnamed `it / `itIndex in a forExpansion body
+    node_types:            map[^ast.Node]^types.Type,         // the nodes of TypedCode and their copies: the type of each
     expansion_overflow:  bool,                             // an expansion did not end; its notes are reported
     marks:               int,                              // the last mark of an insertion
 }
@@ -765,6 +780,7 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "SourceCodeLocation", type = table.t_source_code_location})
     add_builtin_entity(s, {kind = .Type, name = "OperatingSystem", type = table.t_operating_system})
     add_builtin_entity(s, {kind = .Const, name = "OS", type = table.t_operating_system, value = i128(types.TARGET_OS)})
+    add_builtin_entity(s, {kind = .Type, name = "ForFlags", type = table.t_for_flags})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
     // @Incomplete: print and assert move to Core module when ..Any exists.
@@ -927,6 +943,9 @@ new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity 
     e.file = c.file
     e.module = c.module
     e.suppressed_warnings = c.suppressed_warnings
+    if c.implicit_idents[name] {
+        e.implicit = true
+    }
     if c.proc_info != nil {
         e.owner = c.proc_info.lit
     }
@@ -2116,6 +2135,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.module = info.module
     c.proc_info = info
     c.loop_depth = 0
+    c.current_loop = nil
     c.defer_depth = 0
     c.push_depth = 0
     c.has_context = !info.type.c_call

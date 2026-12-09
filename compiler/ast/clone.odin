@@ -10,6 +10,8 @@ import "core:mem"
 Clone_Hook :: struct {
     replace: proc(data: rawptr, n: ^Node, in_list: bool) -> ([]^Node, bool),
     ident:   proc(data: rawptr, original, clone: ^Ident),
+    // Called for each node that is copied, after its children.
+    cloned:  proc(data: rawptr, original, clone: ^Node),
     data:    rawptr,
 }
 
@@ -28,6 +30,15 @@ clone_node :: proc(n: ^Node, allocator := context.allocator, hook: ^Clone_Hook =
 
 @(private)
 clone_node_only :: proc(n: ^Node, allocator: mem.Allocator, hook: ^Clone_Hook) -> ^Node {
+    c := clone_by_kind(n, allocator, hook)
+    if hook != nil && hook.cloned != nil && c != nil {
+        hook.cloned(hook.data, n, c)
+    }
+    return c
+}
+
+@(private)
+clone_by_kind :: proc(n: ^Node, allocator: mem.Allocator, hook: ^Clone_Hook) -> ^Node {
     switch v in n.derived {
     case ^File:
         c := new_node(File, v.span, allocator)
