@@ -178,9 +178,9 @@ Entity :: struct {
     is_file_private:     bool,
     in_static_if:        bool,           // a top-level declaration inside a top-level '#if'
     insert_dir:          ^ast.Directive, // top-level '#insert' that produced this declaration, or nil
-    thread_local:        bool,      // Var: a #thread_local global
-    decl:                ^ast.Decl, // nil for built-in names, parameters, module params and loop variables
-    index:               int,       // the position of the name in decl.names
+    thread_local:        bool,           // Var: a #thread_local global
+    decl:                ^ast.Decl,      // nil for built-in names, parameters, module params and loop variables
+    index:               int,            // the position of the name in decl.names
     type:                ^types.Type,
     value:               Value,                 // Const
     proc_lit:            ^ast.Proc_Lit,         // Proc
@@ -288,7 +288,7 @@ Proc_Info :: struct {
     using_aliases:       [dynamic]^Entity,    // members brought into scope by 'using' parameters
     suppressed_warnings: Warning_Set,
     origin:              ^Origin,
-    current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
+    current_insert_dir:  ^ast.Directive,   // non-nil while declaring top-level statements of an #insert
     used_as_value:       bool,             // referenced as a procedure value (e.g. callback)
     locals:              [dynamic]^Entity, // local variables and constants declared in this procedure
     // A procedure of a module that only check-only code uses: a polymorphic instance that it made,
@@ -484,114 +484,114 @@ Check_Context :: struct {
     c_call_sig:          bool, // checking the parameters of a #c_call procedure
     compile_time_sig:    bool, // checking the parameters of a #compile_time procedure
     suppressed_warnings: Warning_Set,
-    origin:              ^Origin, // active chain of #insert and #expand invocations
+    origin:              ^Origin,        // active chain of #insert and #expand invocations
     current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
-    lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
-    expansion:           ^Expansion, // the macro expansion that is checked now, or nil
-    return_expansion:    ^Expansion, // the expansion that plain 'return' targets, or nil for the enclosing proc
-    selector_base:       ^ast.Node,  // the left side of the selector that is checked now
-    caller_scope_arg:    ^ast.Node,  // the argument expression checked for a #caller_scope parameter
+    lhs_write_ident:     ^ast.Ident,     // plain '=' target ident (writes do not mark a local variable as read)
+    expansion:           ^Expansion,     // the macro expansion that is checked now, or nil
+    return_expansion:    ^Expansion,     // the expansion that plain 'return' targets, or nil for the enclosing proc
+    selector_base:       ^ast.Node,      // the left side of the selector that is checked now
+    caller_scope_arg:    ^ast.Node,      // the argument expression checked for a #caller_scope parameter
 }
 
 @(private)
 Checker :: struct {
-    using ctx:           Check_Context,
-    diags:               ^diag.Diagnostics,
-    out_diags:           ^diag.Diagnostics, // persistent diagnostics; c.diags points to a task buffer during run_task
-    out:                 ^Checked_File,
-    universe:            ^Scope,
-    opts:                Options,
-    timings:             ^Timings,
-    search_paths:        []string,
-    source_allocator:    mem.Allocator,
-    parse_allocator:     mem.Allocator,
-    source_files:        map[string]^source.Source_File,
-    module_schemas:      map[string]Module_Schema,
-    module_cache:        map[string]^Module,
-    interface_schemas:   map[string]^Interface_Schema, // by the path of the .smi; nil when the file has errors
-    impl_schemas:        map[string]^Impl_Schema,      // by the path of the impl entry file; nil when it has errors
-    open_schemas:        map[string]bool,              // the .smi files whose schema is being extracted
-    distinct_imports:    map[^ast.Directive]^Module,
-    all_top_decls:       [dynamic]^Entity,
-    tracked_imports:     [dynamic]^Tracked_Import,
-    import_depth:        int,
-    root_mod:            ^Module,
-    memory_mod:          ^Module, // the prelude module Memory
-    prelude_mods:        [dynamic]^Module,
-    prelude_root:        string, // the standard modules directory with the Prelude folder
-    root_file_scope:     ^Scope,
+    using ctx:             Check_Context,
+    diags:                 ^diag.Diagnostics,
+    out_diags:             ^diag.Diagnostics, // persistent diagnostics; c.diags points to a task buffer during run_task
+    out:                   ^Checked_File,
+    universe:              ^Scope,
+    opts:                  Options,
+    timings:               ^Timings,
+    search_paths:          []string,
+    source_allocator:      mem.Allocator,
+    parse_allocator:       mem.Allocator,
+    source_files:          map[string]^source.Source_File,
+    module_schemas:        map[string]Module_Schema,
+    module_cache:          map[string]^Module,
+    interface_schemas:     map[string]^Interface_Schema, // by the path of the .smi; nil when the file has errors
+    impl_schemas:          map[string]^Impl_Schema,      // by the path of the impl entry file; nil when it has errors
+    open_schemas:          map[string]bool,              // the .smi files whose schema is being extracted
+    distinct_imports:      map[^ast.Directive]^Module,
+    all_top_decls:         [dynamic]^Entity,
+    tracked_imports:       [dynamic]^Tracked_Import,
+    import_depth:          int,
+    root_mod:              ^Module,
+    memory_mod:            ^Module, // the prelude module Memory
+    prelude_mods:          [dynamic]^Module,
+    prelude_root:          string, // the standard modules directory with the Prelude folder
+    root_file_scope:       ^Scope,
     // Out-of-order wait/resume scheduler state.
-    tasks:               [dynamic]^Task,
-    ready_decls:         [dynamic]^Task,
-    ready_procs:         [dynamic]^Task,
-    entity_tasks:        map[^Entity]^Task,
-    entity_waiters:      map[^Entity][dynamic]^Task,
-    type_waiters:        map[^types.Type][dynamic]^Task,
-    proc_waiters:        map[^Proc_Info][dynamic]^Task,
-    implicit_runs:       map[^ast.Node]^ast.Directive, // by initializer of a global variable, and by #assert
-    name_waiters:        [dynamic]^Task,
-    open_producers:      int,
-    producers_blocked:   bool, // each open producer waits for a name or a procedure body: overload sets are complete
-    yielded:             bool,
-    wait:                Wait_Info,
-    final_pass:          bool,
-    stall_exhausted:     bool,
+    tasks:                 [dynamic]^Task,
+    ready_decls:           [dynamic]^Task,
+    ready_procs:           [dynamic]^Task,
+    entity_tasks:          map[^Entity]^Task,
+    entity_waiters:        map[^Entity][dynamic]^Task,
+    type_waiters:          map[^types.Type][dynamic]^Task,
+    proc_waiters:          map[^Proc_Info][dynamic]^Task,
+    implicit_runs:         map[^ast.Node]^ast.Directive, // by initializer of a global variable, and by #assert
+    name_waiters:          [dynamic]^Task,
+    open_producers:        int,
+    producers_blocked:     bool, // each open producer waits for a name or a procedure body: overload sets are complete
+    yielded:               bool,
+    wait:                  Wait_Info,
+    final_pass:            bool,
+    stall_exhausted:       bool,
     // Session state (begin, step, finish).
-    allocator:           mem.Allocator,
-    session:             ^Session,
-    intercept:           bool,                     // step returns Typechecked and Idle events
-    idle_tasks:          int,                      // len(tasks) at the last Idle event; -1 when there is none to answer
-    typechecked:         [dynamic]^Entity,         // top-level entities checked since the last step
-    instances:           [dynamic]Instance_Record, // the instances that imports made
-    new_instances:       [dynamic]Instance_Event,  // intercept only: instances for .InterfaceInstance messages
-    sent_instance:       bool,                     // the last step gave new_instances[0]
-    check_all:           [dynamic]^Check_Only,     // check-only instances whose diagnostics wait
-    check_only_cache:    map[string]^Module,       // check-only modules by instance key
-    check_all_state:     enum u8 {
+    allocator:             mem.Allocator,
+    session:               ^Session,
+    intercept:             bool,                     // step returns Typechecked and Idle events
+    idle_tasks:            int,                      // len(tasks) at the last Idle event; -1 when there is none to answer
+    typechecked:           [dynamic]^Entity,         // top-level entities checked since the last step
+    instances:             [dynamic]Instance_Record, // the instances that imports made
+    new_instances:         [dynamic]Instance_Event,  // intercept only: instances for .InterfaceInstance messages
+    sent_instance:         bool,                     // the last step gave new_instances[0]
+    check_all:             [dynamic]^Check_Only,     // check-only instances whose diagnostics wait
+    check_only_cache:      map[string]^Module,       // check-only modules by instance key
+    check_all_state:       enum u8 {
         Off,
         Requested,
         Added,
     },
-    check_start:         time.Tick,
-    timings_before:      Timings,
-    active_task:         ^Task,
-    active_entity:       ^Entity,
-    active_types:        [dynamic]^types.Type,
-    poly_struct_origins: map[^types.Type]Poly_Struct_Origin,
-    type_instances:      map[^types.Type]^Module, // the interface instance of a named type declared in it or in its impl
-    in_poly_sig:         bool,
-    poly_struct_depth:   int,
+    check_start:           time.Tick,
+    timings_before:        Timings,
+    active_task:           ^Task,
+    active_entity:         ^Entity,
+    active_types:          [dynamic]^types.Type,
+    poly_struct_origins:   map[^types.Type]Poly_Struct_Origin,
+    type_instances:        map[^types.Type]^Module, // the interface instance of a named type declared in it or in its impl
+    in_poly_sig:           bool,
+    poly_struct_depth:     int,
     // Overload resolution.
-    arg_cache:           map[^ast.Node]Operand, // operands checked before the trials; check_expr returns them
-    speculative:         int,                   // > 0 during an overload trial: no instances, errors are removed
-    spec_converts:       [dynamic]^ast.Node,    // nodes written to out.converts during trials
-    trial_call:          ^ast.Call,
-    trial_cost:          int,
-    index_addr:          ^ast.Index,           // the Index node that must give an address ('*a[i]', 'a[i] += v')
-    callee:              ^ast.Node,            // the callee expression while check_call checks it
-    tail_return:         ^ast.Directive,       // the #tail directive that is the value of the current return
-    poly_placeholders:   [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
+    arg_cache:             map[^ast.Node]Operand, // operands checked before the trials; check_expr returns them
+    speculative:           int,                   // > 0 during an overload trial: no instances, errors are removed
+    spec_converts:         [dynamic]^ast.Node,    // nodes written to out.converts during trials
+    trial_call:            ^ast.Call,
+    trial_cost:            int,
+    index_addr:            ^ast.Index,           // the Index node that must give an address ('*a[i]', 'a[i] += v')
+    callee:                ^ast.Node,            // the callee expression while check_call checks it
+    tail_return:           ^ast.Directive,       // the #tail directive that is the value of the current return
+    poly_placeholders:     [dynamic]^types.Type, // opaque types for comparing polymorphic signatures
     // Implicit context.
-    add_contexts:        [dynamic]Pending_Add_Context,
-    context_queued:      bool,                             // the Context_Type task exists; later #add_context is an error
+    add_contexts:          [dynamic]Pending_Add_Context,
+    context_queued:        bool,                               // the Context_Type task exists; later #add_context is an error
     // C interop.
-    c_symbols:           map[string]^Proc_Info,            // #foreign symbol -> first declaration
+    c_symbols:             map[string]^Proc_Info,              // #foreign symbol -> first declaration
     // Interfaces.
-    signature_lits:      map[^ast.Directive]^ast.Proc_Lit, // name :: #signature { } in an impl
+    signature_lits:        map[^ast.Directive]^ast.Proc_Lit,   // name :: #signature { } in an impl
     // Inserted code.
-    hygiene:             map[^ast.Ident]Hygiene,           // the identifiers of inserted Code without backtick
-    compiler_mod:        ^Module,                          // the Compiler module, after its first #compiler procedure
-    typed_quotes:        map[^ast.Directive]bool,          // the '#code' of each TypedCode argument of a macro call
-    auto_quoted:         map[^ast.Directive]bool,             // synthetic '#code' directives created for macro Code arguments
-    macro_quotes:        map[Macro_Quote_Key]^ast.Directive,  // cached synthetic '#code' per argument node so re-checks reuse the handle
-    insert_return_exps:    map[^ast.Directive]^Expansion,     // #insert of a Code from a proc -> its return_expansion
-    insert_branch_targets: map[^ast.Branch]^ast.For,          // unreplaced break/continue in inserted Code -> target loop (or nil)
-    for_body_quotes:       map[^ast.Directive]bool,           // synthetic '#code' of a forExpansion body
-    for_expansion_calls:   map[^ast.Call]^ast.For,            // synthetic forExpansion call -> its ast.For
-    implicit_idents:       map[^ast.Ident]bool,               // unnamed `it / `itIndex in a forExpansion body
-    node_types:            map[^ast.Node]^types.Type,         // the nodes of TypedCode and their copies: the type of each
-    expansion_overflow:  bool,                             // an expansion did not end; its notes are reported
-    marks:               int,                              // the last mark of an insertion
+    hygiene:               map[^ast.Ident]Hygiene,             // the identifiers of inserted Code without backtick
+    compiler_mod:          ^Module,                            // the Compiler module, after its first #compiler procedure
+    typed_quotes:          map[^ast.Directive]bool,            // the '#code' of each TypedCode argument of a macro call
+    auto_quoted:           map[^ast.Directive]bool,            // synthetic '#code' directives created for macro Code arguments
+    macro_quotes:          map[Macro_Quote_Key]^ast.Directive, // cached synthetic '#code' per argument node so re-checks reuse the handle
+    insert_return_exps:    map[^ast.Directive]^Expansion,      // #insert of a Code from a proc -> its return_expansion
+    insert_branch_targets: map[^ast.Branch]^ast.For,           // unreplaced break/continue in inserted Code -> target loop (or nil)
+    for_body_quotes:       map[^ast.Directive]bool,            // synthetic '#code' of a forExpansion body
+    for_expansion_calls:   map[^ast.Call]^ast.For,             // synthetic forExpansion call -> its ast.For
+    implicit_idents:       map[^ast.Ident]bool,                // unnamed `it / `itIndex in a forExpansion body
+    node_types:            map[^ast.Node]^types.Type,          // the nodes of TypedCode and their copies: the type of each
+    expansion_overflow:    bool,                               // an expansion did not end; its notes are reported
+    marks:                 int,                                // the last mark of an insertion
 }
 
 @(private)
@@ -1260,9 +1260,20 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             return
         }
     case ^ast.Enum_Type:
-        t := check_enum_type(c, v, e.name)
-        if c.yielded {
-            return
+        t: ^types.Type
+        if e.module != nil {
+            for se in e.module.schema_enums {
+                if se.name == e.name {
+                    t = se.type
+                    break
+                }
+            }
+        }
+        if t == nil {
+            t = check_enum_type(c, v, e.name)
+            if c.yielded {
+                return
+            }
         }
         if t.kind == .Enum {
             t.span = e.span

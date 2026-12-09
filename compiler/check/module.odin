@@ -35,6 +35,7 @@ Module :: struct {
     type_info:       ^Instance_Info, // typeInfo of an interface instance, made at its first use
     check_only:      ^Check_Only,    // checkAllImplementations or implementationsOf, and its imports: checked, not lowered
     has_add_context: bool,           // module adds fields to Context via #add_context
+    schema_enums:    []Schema_Enum,  // top-level enums pre-checked for #module_parameters
     // An impl: its #where tasks and their results.
     where_tasks:     [dynamic]^Task,
     where_true:      int,
@@ -53,9 +54,16 @@ Module_Param :: struct {
 }
 
 @(private)
+Schema_Enum :: struct {
+    name: string,
+    type: ^types.Type,
+}
+
+@(private)
 Module_Schema :: struct {
-    params:     []Module_Param,
-    entry_file: ^source.Source_File,
+    params:       []Module_Param,
+    entry_file:   ^source.Source_File,
+    schema_enums: []Schema_Enum,
 }
 
 @(private)
@@ -508,8 +516,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
             case "assert":
                 enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
             case "interface":
-                if mod.is_root && c.opts.expand_smi && is_entry && !in_static_if {
-                } else if mod.is_root {
+                if mod.is_root && c.opts.expand_smi && is_entry && !in_static_if {} else if mod.is_root {
                     error(c, s.span, "an interface file is checked through an import that binds an impl: '#import \"Name\"(impl = \"Impl\")'")
                 } else if !is_entry || in_static_if || mod.iface == nil || s.span != mod.iface.directive_span {
                     error(c, s.span, "'#interface' is only allowed once, at the start of an interface file (.smi)")
@@ -688,6 +695,45 @@ extract_module_schema :: proc(c: ^Checker, entry_file: ^source.Source_File, root
     c.loop_depth = 0
     c.defer_depth = 0
 
+    // Pre-check top-level enum declarations so #module_parameters can use them as parameter types.
+    schema_scope := new_scope(c.universe)
+    schema_enums := make([dynamic]Schema_Enum)
+    for stmt in root.stmts {
+        decl, is_decl := stmt.derived.(^ast.Decl)
+        if !is_decl || !decl.is_constant || len(decl.names) != 1 || decl.type != nil || len(decl.values) != 1 {
+            continue
+        }
+        enum_node, is_enum := decl.values[0].derived.(^ast.Enum_Type)
+        if !is_enum {
+            continue
+        }
+        ident, is_ident := decl.names[0].derived.(^ast.Ident)
+        if !is_ident {
+            continue
+        }
+        name := ident.name
+        if name in schema_scope.entities {
+            continue
+        }
+        trial := begin_trial(c, nil)
+        t     := check_enum_type(c, enum_node, name)
+        ok, _ := end_trial(c, trial)
+        if !ok || c.yielded || t.kind != .Enum {
+            c.yielded = false
+            continue
+        }
+        e := new(Entity)
+        e.kind = .Type
+        e.name = name
+        e.type = t
+        e.state = .Resolved
+        e.file = entry_file
+        e.span = decl.names[0].span
+        schema_scope.entities[name] = e
+        append(&schema_enums, Schema_Enum{name = name, type = t})
+    }
+
+    c.scope = schema_scope
     params    := make([dynamic]Module_Param)
     found_dir := false
 
@@ -705,8 +751,9 @@ extract_module_schema :: proc(c: ^Checker, entry_file: ^source.Source_File, root
     }
 
     return Module_Schema{
-        params     = params[:],
-        entry_file = entry_file,
+        params       = params[:],
+        entry_file   = entry_file,
+        schema_enums = schema_enums[:],
     }
 }
 
@@ -808,7 +855,7 @@ check_param_fields :: proc(c: ^Checker, file: ^source.Source_File, fields: []^as
 @(private)
 is_const_param_type :: proc(t: ^types.Type) -> bool {
     #partial switch t.kind {
-    case .Int, .Float, .Bool, .String:
+    case .Int, .Float, .Bool, .String, .Enum:
         return true
     }
     return false
@@ -878,6 +925,7 @@ resolve_import :: proc(c: ^Checker, d: ^ast.Directive) -> ^Module {
     mod := new_module(c, mod_name, canon, is_root = false)
     mod.check_only = importer_check_only(c)
     mod.implicit = importer_implicit(c)
+    mod.schema_enums = schema.schema_enums
     cache_import(c, d, key, mod)
 
     c.import_depth += 1
