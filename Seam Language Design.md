@@ -1088,7 +1088,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#intrinsic` | Procs without a body that the compiler implements as instructions; only in the `Thread` module (the atomics) |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
-| `#caller_context` | Parameter type on an `#expand` macro that exposes the caller's lexical scope as `c.name` |
+| `#caller_scope` | Parameter type on an `#expand` macro that exposes a caller's lexical scope as `c.name` |
 
 ```
 CRC32_TABLE :: #run -> [256] u32 { ... };
@@ -1496,26 +1496,28 @@ readOrReturn :: (path: string) #expand {
 | Restrictions | An `#expand` procedure is not a procedure value. It cannot have `#c_call`, `#foreign`, `#export` or `#compile_time` |
 | Errors | An error in an expansion points at the macro code, with a note at the call |
 
-**Caller context (`#caller_context`).** A macro parameter of type `#caller_context` exposes the caller's lexical scope through member access (`c.name`), alongside backtick escapes. The caller passes no argument for it; the compiler binds it at the call site.
+**Caller scope (`#caller_scope`).** A macro parameter of type `#caller_scope` exposes a caller's lexical scope through member access (`c.name`), alongside backtick escapes. When the call omits an argument for a `#caller_scope` parameter, the compiler binds it to the immediate caller's scope at the call site. A macro can also forward its own `#caller_scope` parameter as an argument to another `#expand` macro.
 
 ```
-f :: (c: #caller_context) #expand {
-    f1();
+outer :: (c1: #caller_scope) #expand {
+    local := 100;
+    nested(c1);
 }
 
-f1 :: (c: #caller_context) #expand {
-    c.value += 1;
+nested :: (c1: #caller_scope, c2: #caller_scope) #expand {
+    c1.value += 1;        // updates `value` in `main` (forwarded from `outer`)
+    c2.local += 1;        // updates `local` in `outer` (implicit immediate caller)
 }
 
 main :: () {
     value := 10;
-    f();                  // updates `value` in `main` to 11
+    outer();              // updates `value` in `main` to 11
 }
 ```
 
-- `c.name` resolves `name` in the caller's scope at the call site, for reading, assigning or taking its address (`*c.value`).
-- Nesting: when a macro with `#caller_context` calls another macro with `#caller_context`, the inner macro's `#caller_context` chains through the outer macro's scope into the outer macro's `#caller_context`. Lookup checks the nearest caller scope first and walks outward through the chain. The scopes of a macro in the chain are only the scopes of its expansion, not the scope of its declaration. The last link is the first caller that is not a macro with `#caller_context`; there the lookup uses its full scope, file scope included. A macro without `#caller_context` stays hygienic and does not expose its own caller's scope to macros it calls.
-- `#caller_context` is allowed only as the type of a parameter on an `#expand` macro (at most one per macro). It is compile-time only: `c` cannot be stored in a variable, passed as a value or used with `sizeOf`.
+- `c.name` resolves `name` directly in the scope bound to `c`, for reading, assigning or taking its address (`*c.value`). There is no implicit chaining across outer macros: each `#caller_scope` parameter looks up only in its own bound scope (for a macro caller, the scopes of its expansion and its declaration scope; for a normal procedure caller, its full lexical scope, file scope included).
+- An `#expand` macro can declare any number of `#caller_scope` parameters. Passing a `#caller_scope` parameter to another `#expand` macro binds the callee's parameter to that same scope; omitting an argument binds the callee's parameter to the immediate caller's scope.
+- `#caller_scope` is allowed only as the type of a parameter on an `#expand` macro, and cannot have a default value. It is compile-time only: `c` can only be used as `c.name` or passed to a `#caller_scope` parameter, and cannot be stored in a variable or used with `sizeOf`.
 
 **Custom iteration.** A `forExpansion` macro makes any type iterable, including `*` (by pointer), `<` (reverse) and custom statements such as `remove`:
 
@@ -1836,7 +1838,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Compile-time tooling | `seam build -trace-run`, `seam build -profile-run`, `seam expand`; errors in generated code show the chain of invocations |
 | Call explanation | `seam explain-call <file> <name>` shows candidates, inferred parameters, `#modify` results, rejections and the selection |
 | `#run` determinism | Declared inputs (`CompileTimeCommandLine`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`) are recorded; `#foreign` calls stay allowed, are untracked and prevent caching of the result |
-| `#caller_context` | Parameter type on an `#expand` macro (`c: #caller_context`) that exposes the caller's lexical scope via `c.name` alongside backticks; bound implicitly at the call site; chains across nested macros that declare `#caller_context`; compile-time only (decided 2026-12-06) |
+| `#caller_scope` | Parameter type on an `#expand` macro (`c: #caller_scope`) that exposes a caller's lexical scope via `c.name` alongside backticks; omitted arguments bind implicitly to the immediate caller's scope; `#caller_scope` parameters can be forwarded explicitly to nested macros (`nested(c1)`) and multiple `#caller_scope` parameters are allowed; direct scope lookup only with no implicit chaining; compile-time only (decided 2026-12-06, updated 2026-12-09) |
 | Compiler warnings and `#no_warnings` | Warnings carry a `lower_snake_case` tag (`[unused_var]`, `[self_assign]`, ...); `#no_warnings` / `#no_warnings("name", ...)` disables warnings on a procedure, statement, declaration, block or rest of file; `-Werror` treats warnings as errors and `-no-warnings` suppresses them; unused non-call expression statements are a warning (`unused_expr`) with assignment typo hints (decided 2026-12-06) |
 | `#scope_file` return types | An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside compound types or polymorphic struct arguments; a `#scope_file` procedure can return `#scope_file` types, and an exported procedure can return a `#scope_file` procedure value when its signature contains no `#scope_file` types (decided 2026-12-08) |
 

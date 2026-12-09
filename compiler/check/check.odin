@@ -421,7 +421,7 @@ Checked_File :: struct {
     values:           map[^ast.Node]Value,       // constant expressions
     uses:             map[^ast.Ident]^Entity,
     defs:             map[^ast.Ident]^Entity,
-    module_selectors: map[^ast.Selector]^Entity, // also 'c.name' of a #caller_context parameter c
+    module_selectors: map[^ast.Selector]^Entity, // also 'c.name' of a #caller_scope parameter c
     selector_paths:   map[^ast.Selector][]Field_Step,
     compound_paths:   map[^ast.Field_Value][]Field_Step,
     field_defaults:   map[Field_Default_Key]^ast.Node,
@@ -473,6 +473,7 @@ Check_Context :: struct {
     lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
     expansion:           ^Expansion, // the macro expansion that is checked now, or nil
     selector_base:       ^ast.Node,  // the left side of the selector that is checked now
+    caller_scope_arg:    ^ast.Node,  // the argument expression checked for a #caller_scope parameter
 }
 
 @(private)
@@ -1603,18 +1604,14 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
     params      := make([]^types.Type, len(pt.params), context.temp_allocator)
     is_variadic := false
     c_variadic  := false
-    context_param: ^ast.Field
     for f, i in pt.params {
-        if f.type != nil && is_caller_context_syntax(f.type) {
-            params[i] = types.t_caller_context
+        if f.type != nil && is_caller_scope_syntax(f.type) {
+            params[i] = types.t_caller_scope
             if !has_proc_directive(pt, "expand") {
-                error(c, f.type.span, "'#caller_context' is only allowed as the type of a parameter of an #expand procedure")
-            } else if context_param != nil {
-                error(c, f.span, "an #expand procedure can have only one #caller_context parameter")
+                error(c, f.type.span, "'#caller_scope' is only allowed as the type of a parameter of an #expand procedure")
             } else if f.default_value != nil {
-                error(c, f.default_value.span, "a #caller_context parameter cannot have a default value")
+                error(c, f.default_value.span, "a #caller_scope parameter cannot have a default value")
             }
-            context_param = f
             continue
         }
         if f.type != nil {

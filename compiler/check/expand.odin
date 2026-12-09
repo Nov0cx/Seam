@@ -2,7 +2,6 @@
 package check
 
 import "core:fmt"
-import "core:strings"
 
 import "seam:compiler/ast"
 import "seam:compiler/diag"
@@ -10,6 +9,13 @@ import "seam:compiler/source"
 import "seam:compiler/types"
 
 MAX_EXPANSION_DEPTH :: 64
+
+// The lexical scope bound to one #caller_scope parameter of an expansion.
+Caller_Scope :: struct {
+    scope: ^Scope,     // the lexical scope at the call site that bound this parameter
+    owner: ^Expansion, // the expansion that made that call, or nil for a non-macro caller
+    name:  string,     // the name of the macro whose call bound this scope
+}
 
 // The expansion of one call of an #expand procedure.
 Expansion :: struct {
@@ -22,8 +28,8 @@ Expansion :: struct {
     caller:        ^Scope,     // the scope of the call
     parent:        ^Expansion, // the expansion that has the call, or nil
     depth:         int,
-    name:          string,  // the name of the macro at the call
-    context_param: ^Entity, // the #caller_context parameter, or nil
+    name:          string,                   // the name of the macro at the call
+    caller_scopes: map[^Entity]Caller_Scope, // each #caller_scope parameter -> its bound scope
 }
 
 // The macro that the call v calls after its check, or nil.
@@ -204,7 +210,9 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     // The parameters: hygienic names of the expansion in the scope of the call.
     plan := c.out.call_plans[v]
     exp.params = make([]^Entity, len(info.lit.type.params), c.allocator)
-    exp.context_param = nil
+    if exp.caller_scopes != nil {
+        clear(&exp.caller_scopes)
+    }
     for f, i in info.lit.type.params {
         if f.name == nil {
             continue
@@ -220,10 +228,27 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
         e.state = .Resolved
         e.used = true
         e.kind = .Var
-        if e.type == types.t_caller_context {
+        if e.type == types.t_caller_scope {
             e.kind = .Const
             e.value = i128(0)
-            exp.context_param = e
+            if exp.caller_scopes == nil {
+                exp.caller_scopes = make(map[^Entity]Caller_Scope, allocator = c.allocator)
+            }
+            arg := plan_arg(plan, i)
+            if id, is_id := arg.derived.(^ast.Ident); is_id {
+                if arg_e := c.out.uses[id]; arg_e != nil {
+                    if cs, found := find_caller_scope(c.expansion, arg_e); found {
+                        exp.caller_scopes[e] = cs
+                    }
+                }
+            }
+            if _, bound := exp.caller_scopes[e]; !bound {
+                exp.caller_scopes[e] = Caller_Scope{
+                    scope = exp.caller,
+                    owner = exp.parent,
+                    name  = exp.name,
+                }
+            }
         } else if types.is_code(e.type) {
             e.kind = .Const
             e.value = i128(0)
@@ -381,41 +406,69 @@ check_macro_directives :: proc(c: ^Checker, pt: ^ast.Proc_Type) {
 }
 
 @(private)
-is_caller_context_syntax :: proc(n: ^ast.Node) -> bool {
-    d, is_dir := n.derived.(^ast.Directive)
-    return is_dir && d.name == "caller_context"
+check_call_arg_expr :: proc(c: ^Checker, arg: ^ast.Node, target: ^types.Type) -> Operand {
+    if target == types.t_caller_scope {
+        saved := c.caller_scope_arg
+        c.caller_scope_arg = arg
+        x := check_expr(c, arg, target)
+        c.caller_scope_arg = saved
+        return x
+    }
+    return check_expr(c, arg, target)
 }
 
-// c.name of a #caller_context parameter c: the declaration of name at the call of the macro.
 @(private)
-check_context_member :: proc(c: ^Checker, v: ^ast.Selector, field: ^ast.Ident) -> Operand {
-    base := c.out.uses[v.expr.derived.(^ast.Ident)] if is_ident(v.expr) else nil
-    exp  := c.expansion
-    for exp != nil && (base == nil || exp.context_param != base) {
-        exp = exp.parent
+is_caller_scope_syntax :: proc(n: ^ast.Node) -> bool {
+    d, is_dir := n.derived.(^ast.Directive)
+    return is_dir && d.name == "caller_scope"
+}
+
+// True when n is an identifier that names a #caller_scope parameter in the current scope.
+@(private)
+is_caller_scope_ident :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+    id, ok := n.derived.(^ast.Ident)
+    if !ok || id.backtick {
+        return false
     }
-    if exp == nil {
-        error(c, v.span, "the #caller_context parameter is not bound here")
+    res: Lookup_Result
+    if h, marked := c.hygiene[id]; len(c.hygiene) > 0 && marked {
+        res = lookup(c.scope, h.key)
+    } else {
+        res = lookup(c.scope, id.name)
+    }
+    return res.entity != nil && res.entity.type == types.t_caller_scope
+}
+
+// Finds the Caller_Scope bound to parameter entity e in exp or an enclosing expansion.
+@(private)
+find_caller_scope :: proc(exp: ^Expansion, e: ^Entity) -> (cs: Caller_Scope, ok: bool) {
+    if e == nil {
+        return {}, false
+    }
+    for p := exp; p != nil; p = p.parent {
+        if found, has := p.caller_scopes[e]; has {
+            return found, true
+        }
+    }
+    return {}, false
+}
+
+// c.name of a #caller_scope parameter c: the declaration of name in the scope bound to c.
+@(private)
+check_caller_scope_member :: proc(c: ^Checker, v: ^ast.Selector, field: ^ast.Ident) -> Operand {
+    base := c.out.uses[v.expr.derived.(^ast.Ident)] if is_ident(v.expr) else nil
+    cs, found := find_caller_scope(c.expansion, base)
+    if !found {
+        error(c, v.span, "the #caller_scope parameter is not bound here")
         return invalid()
     }
-    first    := exp
-    e, scope := lookup_caller_context(c, exp, field.name)
+    e, scope := lookup_caller_scope(cs, field.name)
     if e == nil {
         if scope != nil && can_wait_for_name(c) {
             yield_name(c, scope, field.name)
             return invalid()
         }
-        // The macros of the chain, the nearest first.
-        names := strings.builder_make(context.temp_allocator)
-        count := 0
-        for p := first; p != nil; p = p.parent {
-            fmt.sbprintf(&names, "%s'%s'", count > 0 ? ", " : "", p.name)
-            count += 1
-            if p.parent == nil || p.parent.context_param == nil {
-                break
-            }
-        }
-        error(c, field.span, "'%s' is not declared at the call%s of %s", field.name, count > 1 ? "s" : "", strings.to_string(names))
+        error(c, field.span, "'%s' is not declared at the call of '%s'", field.name, cs.name)
         return invalid()
     }
     c.out.uses[field] = e
@@ -429,32 +482,17 @@ is_ident :: proc(n: ^ast.Node) -> bool {
     return ok
 }
 
-// The lookup of c.name, from the call of the expansion exp outward. A caller that is a macro with a
-// #caller_context parameter gives only the declarations of its expansion and then its own caller.
-// The first other caller gives its full scope. scope is the scope of a full lookup, for a wait.
+// Direct lookup of name in one Caller_Scope binding (no implicit chaining).
+// For a macro caller, searches its expansion scopes and its declaration scope.
+// For a non-macro caller, searches its full lexical scope.
 @(private)
-lookup_caller_context :: proc(c: ^Checker, exp: ^Expansion, name: string) -> (e: ^Entity, scope: ^Scope) {
-    exp := exp
-    for {
-        p := exp.parent
-        if p == nil {
-            return lookup(exp.caller, name).entity, exp.caller
-        }
-        key := fmt.tprintf("%s`%d", name, p.mark)
-        if p.context_param == nil {
-            if r := lookup(exp.caller, key); r.entity != nil {
-                return r.entity, nil
-            }
-            return lookup(p.info.scope, name).entity, p.info.scope
-        }
-        for s := exp.caller; s != nil; s = s.parent {
-            if found, ok := s.entities[key]; ok {
-                return found, nil
-            }
-            if s == p.caller {
-                break
-            }
-        }
-        exp = p
+lookup_caller_scope :: proc(cs: Caller_Scope, name: string) -> (e: ^Entity, scope: ^Scope) {
+    if cs.owner == nil {
+        return lookup(cs.scope, name).entity, cs.scope
     }
+    key := fmt.tprintf("%s`%d", name, cs.owner.mark)
+    if r := lookup(cs.scope, key); r.entity != nil {
+        return r.entity, nil
+    }
+    return lookup(cs.owner.info.scope, name).entity, cs.owner.info.scope
 }

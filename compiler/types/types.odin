@@ -237,10 +237,11 @@ _t_code_handle := Type{kind = .Int, name = "s64", size = 8, align = 8, signed = 
 @(private)
 _t_code := Type{kind = .Distinct, name = "Code", elem = &_t_code_handle, size = 8, align = 8, complete = true}
 t_code := &_t_code
-// #caller_context: the type of a macro parameter that names the scope of the caller. It has no values.
 @(private)
-_t_caller_context := Type{kind = .Distinct, name = "#caller_context", elem = &_t_void, complete = true}
-t_caller_context := &_t_caller_context
+// #caller_scope: the type of a macro parameter that names a caller's scope. It has no values.
+@(private)
+_t_caller_scope := Type{kind = .Distinct, name = "#caller_scope", elem = &_t_void, complete = true}
+t_caller_scope := &_t_caller_scope
 @(private)
 _t_untyped_int := Type{kind = .Untyped_Int, name = "untyped int", complete = true}
 t_untyped_int := &_t_untyped_int

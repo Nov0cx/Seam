@@ -954,12 +954,6 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
                 ok = false
                 continue
             }
-            if pt.params[pi].type != nil && is_caller_context_syntax(pt.params[pi].type) {
-                error(c, fv.span, "the call passes no argument for the #caller_context parameter '%s'", name.name)
-                check_expr(c, fv.value, nil)
-                ok = false
-                continue
-            }
             if mapped[pi].present {
                 error(c, name.span, "parameter '%s' is specified more than once", name.name)
                 check_expr(c, fv.value, nil)
@@ -1059,7 +1053,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             continue
         }
 
-        for pos_idx < fixed_count && pt.params[pos_idx].type != nil && is_caller_context_syntax(pt.params[pos_idx].type) {
+        for pos_idx < fixed_count && pt.params[pos_idx].type != nil && is_caller_scope_syntax(pt.params[pos_idx].type) && !is_caller_scope_ident(c, arg) {
             pos_idx += 1
         }
         if pos_idx >= fixed_count {
@@ -1082,7 +1076,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             if mapped[pi].present {
                 continue
             }
-            if pt.params[pi].default_value != nil || pt.params[pi].type != nil && is_caller_context_syntax(pt.params[pi].type) {
+            if pt.params[pi].default_value != nil || pt.params[pi].type != nil && is_caller_scope_syntax(pt.params[pi].type) {
                 continue
             }
             if seen_named && pt.params[pi].name != nil {
@@ -1438,7 +1432,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
             if mapped[item.tmpl_param].checked {
                 op = mapped[item.tmpl_param].op
             } else {
-                op = check_expr(c, item.expr, target_t)
+                op = check_call_arg_expr(c, item.expr, target_t)
                 if c.yielded {
                     return invalid()
                 }

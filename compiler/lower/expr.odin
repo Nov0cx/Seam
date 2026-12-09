@@ -1716,7 +1716,7 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
         switch ev.kind {
         case .Expr:
             pi := ev.param_index
-            if expansion != nil && types.is_code(pt.params[pi]) {
+            if expansion != nil && (types.is_code(pt.params[pi]) || pt.params[pi] == types.t_caller_scope) {
                 continue
             }
             if !do_inline && ir.param_by_ref(pt, pi) && has_address(l, ev.expr) && types.underlying(final_type(l, ev.expr)) == types.underlying(pt.params[pi]) {

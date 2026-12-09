@@ -424,8 +424,8 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
         if v.name == "caller_location" {
             return {mode = .Value, type = c.out.table.t_source_code_location}
         }
-        if v.name == "caller_context" {
-            error(c, n.span, "'#caller_context' is only allowed as the type of a parameter of an #expand procedure")
+        if v.name == "caller_scope" {
+            error(c, n.span, "'#caller_scope' is only allowed as the type of a parameter of an #expand procedure")
             return invalid()
         }
         if v.name == "library" || v.name == "system_library" {
@@ -572,8 +572,8 @@ entity_operand :: proc(c: ^Checker, e: ^Entity, use_node: ^ast.Ident) -> Operand
     switch e.kind {
     case .Const:
         e.used = true
-        if e.type == types.t_caller_context && use_node != c.selector_base {
-            error(c, use_node.span, "'%s' is a #caller_context parameter; it can only be used as '%s.name'", use_node.name, use_node.name)
+        if e.type == types.t_caller_scope && use_node != c.selector_base && use_node != c.caller_scope_arg {
+            error(c, use_node.span, "'%s' is a #caller_scope parameter; it can only be used as '%s.name' or passed to a #caller_scope parameter", use_node.name, use_node.name)
             return invalid()
         }
         if e.run != nil || e.aggregate {
@@ -1591,14 +1591,8 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
                 filled[pi] = true
                 continue
             }
-            if pt.params[pi] == types.t_caller_context {
-                error(c, fv.span, "the call passes no argument for the #caller_context parameter '%s'", name.name)
-                check_expr(c, fv.value, nil)
-                ok = false
-                continue
-            }
             filled[pi] = true
-            x := check_expr(c, fv.value, pt.params[pi])
+            x := check_call_arg_expr(c, fv.value, pt.params[pi])
             convert_arg(c, v, &x, pt.params[pi], fv.value)
             append(&evals, Call_Eval{kind = .Expr, expr = fv.value, param_index = pi})
             continue
@@ -1682,7 +1676,7 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
             append(&c_var_args, arg)
             continue
         }
-        for pos_idx < fixed_count && pt.params[pos_idx] == types.t_caller_context {
+        for pos_idx < fixed_count && pt.params[pos_idx] == types.t_caller_scope && !is_caller_scope_ident(c, arg) {
             pos_idx += 1
         }
         if pos_idx >= fixed_count {
@@ -1691,7 +1685,7 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
             ok = false
             break
         }
-        x := check_expr(c, arg, pt.params[pos_idx])
+        x := check_call_arg_expr(c, arg, pt.params[pos_idx])
         convert_arg(c, v, &x, pt.params[pos_idx], arg)
         filled[pos_idx] = true
         append(&evals, Call_Eval{kind = .Expr, expr = arg, param_index = pos_idx})
@@ -1701,7 +1695,7 @@ check_call_with :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
     defaults := make([dynamic]int)
     if ok {
         for pi in 0 ..< fixed_count {
-            if filled[pi] || pt.params[pi] == types.t_caller_context {
+            if filled[pi] || pt.params[pi] == types.t_caller_scope {
                 continue
             }
             if fields != nil && pi < len(fields) && fields[pi].default_value != nil {
@@ -2537,8 +2531,8 @@ check_selector :: proc(c: ^Checker, v: ^ast.Selector) -> Operand {
     if x.mode == .Invalid {
         return invalid()
     }
-    if x.type == types.t_caller_context {
-        return check_context_member(c, v, field)
+    if x.type == types.t_caller_scope {
+        return check_caller_scope_member(c, v, field)
     }
     if x.mode == .Module {
         e, ok := x.mod.export_scope.entities[field.name]

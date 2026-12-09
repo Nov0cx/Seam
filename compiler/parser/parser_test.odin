@@ -134,8 +134,8 @@ types_and_directives :: proc(t: ^testing.T) {
     expect_tree(t, "x := a() or_else b() or_else 1 + 2;", "(:= (x) _ (or_else (call a) (or_else (call b) (+ 1 2))))")
     expect_tree(t, "x := a() or_else b() or_return;", "(:= (x) _ (or_else (call a) (or_return (call b))))")
     expect_tree(t, "x := next() or_break;", "(:= (x) _ (or_break (call next)))")
-    expect_tree(t, "f :: (c: #caller_context) #expand { f1(); }", "(:: (f) _ (proc ((c (#caller_context))) -> () (#expand) (block\n    (call f1))))")
-    expect_tree(t, "f1 :: (x: int, c: #caller_context) #expand { c.value += x; }", "(:: (f1) _ (proc ((x int) (c (#caller_context))) -> () (#expand) (block\n    (+= ((. c value)) (x)))))")
+    expect_tree(t, "f :: (c: #caller_scope) #expand { f1(c); }", "(:: (f) _ (proc ((c (#caller_scope))) -> () (#expand) (block\n    (call f1 c))))")
+    expect_tree(t, "f1 :: (c1: #caller_scope, c2: #caller_scope) #expand { c1.value += c2.x; }", "(:: (f1) _ (proc ((c1 (#caller_scope)) (c2 (#caller_scope))) -> () (#expand) (block\n    (+= ((. c1 value)) ((. c2 x))))))")
 }
 
 @(test)

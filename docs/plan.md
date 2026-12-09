@@ -441,7 +441,7 @@ Release packages
 - [ ] `TypedCode` parameters
 - [x] Macros: `#expand`, hygiene, backtick names, `` `defer ``, `` `return ``
   - [ ] Code parameters of overloaded `#expand` procedures (`@Incomplete` in `quote_macro_args`)
-- [x] Macro `#caller_context` parameter: implicit call-site binding, `c.name` lookup, chaining across nested `#expand` macros
+- [x] Macro `#caller_scope` parameter: implicit call-site binding, explicit forwarding across nested `#expand` macros, multiple `#caller_scope` parameters, direct `c.name` lookup
 - [ ] Trailing blocks for a last `body: Code` parameter
 - [ ] `withAllocator`, `withTempMark` and `pushAllocator` macros in the `Memory` module (moved from the Allocators step)
 - [ ] `#insert(name = code) body`, `#insert(break = break)`
