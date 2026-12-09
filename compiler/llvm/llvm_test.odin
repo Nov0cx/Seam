@@ -16,7 +16,11 @@ import "seam:compiler/source"
 
 @(private = "file")
 compile_to_ir :: proc(t: ^testing.T, text: string, filename := "test.sm", loc := #caller_location) -> ^ir.Module {
-    file := source.make_file(filename, text)
+    src := text
+    if strings.contains(src, "print(") && !strings.contains(src, "#import \"Core\"") {
+        src = strings.concatenate({src, "\n#import \"Core\";\n"})
+    }
+    file := source.make_file(filename, src)
     diags: diag.Diagnostics
     diag.init(&diags)
     root := parser.parse_file(file, &diags)
@@ -156,7 +160,9 @@ emitted_ir_structure_and_debug_metadata :: proc(t: ^testing.T) {
 
 main :: () {
     p: Padded;
-    print("hi %\n", p.B);
+    s := "hi";
+    _ = s;
+    _ = p.B;
 }
 `, "pad.sm")
 
@@ -901,7 +907,7 @@ multi_file_debug_info_and_traps :: proc(t: ^testing.T) {
     if werr := os.write_entire_file(mod_path, transmute([]byte)string("div :: (a: s32, b: s32) -> s32 {\n    return a / b;\n}\n")); werr != nil {
         testing.fail_now(t, "cannot write Mod.sm")
     }
-    if werr := os.write_entire_file(main_path, transmute([]byte)string("M :: #import \"Mod\";\nmain :: () { print(\"%\\n\", M.div(8, 2)); }\n")); werr != nil {
+    if werr := os.write_entire_file(main_path, transmute([]byte)string("#import \"Core\";\nM :: #import \"Mod\";\nmain :: () { print(\"%\\n\", M.div(8, 2)); }\n")); werr != nil {
         testing.fail_now(t, "cannot write main.sm")
     }
 
@@ -1171,20 +1177,6 @@ c_abi_sys_v_signatures :: proc(t: ^testing.T) {
     for line in expected {
         testing.expectf(t, strings.contains(ll, line), "missing: %s", line)
     }
-}
-
-// The bool of __seam_print_bool is a C uint8_t: the caller extends it, else a bool next to it in
-// memory can be in the upper bits of the register.
-@(test)
-runtime_bool_param_zeroext :: proc(t: ^testing.T) {
-    context.allocator = context.temp_allocator
-    defer free_all(context.temp_allocator)
-    m := compile_to_ir(t, "main :: () { b := true; print(\"%\", b); }\n")
-    diags: diag.Diagnostics
-    diag.init(&diags)
-    ll, ok := emit_module_text(m, &diags, Emit_Options{c_target = .Sys_V})
-    testing.expect(t, ok)
-    testing.expect(t, strings.contains(ll, "declare void @__seam_print_bool(i8 zeroext)"))
 }
 
 // Windows x64: aggregates of 1, 2, 4 or 8 bytes in an integer, all others by pointer; no extension attributes.
@@ -1555,12 +1547,12 @@ main :: () {
     view: [] s32;
     list: [..] s32;
     if counter > 0 {
-        inner: s64 = 1;
-        counter += inner;
+        sibling: s64 = 1;
+        counter += sibling;
     }
     if counter > 1 {
-        inner: f32 = 2;
-        print("%\n", inner);
+        sibling: f32 = 2;
+        print("%\n", sibling);
     }
     leave(color == .Blue);
     print("% %\n", pick(.{1, 2, 3}, .{4, 5, 6}, hiddenCallee(8)), counter);
@@ -1599,7 +1591,7 @@ main :: () {
     expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Bits",`, "debug_vars.sm", 3)
     expect_di_entry(t, ll, `!DICompositeType(tag: DW_TAG_structure_type, name: "Big",`, "debug_vars.sm", 4)
     // Sibling blocks each declare their variable; a deferred statement with two exits declares it once.
-    testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "inner",`), 2)
+    testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "sibling",`), 2)
     testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "deferred",`), 1)
     // LLVM uniques !DILocalVariable for 'hidden', while both hiddenCallee and its inlined copy in main emit #dbg_declare.
     testing.expect_value(t, strings.count(ll, `!DILocalVariable(name: "hidden",`), 1)
@@ -1742,6 +1734,7 @@ main :: () {
 
     print("% % % % % % % % %\n", s1, s2, c1, c2, c3, c4, cast(s64) m, ch.I, bx.Item);
 }
+#import "Core";
 `
     testing.expect(t, os.write_entire_file(types_mod_path, transmute([]byte)types_mod_src) == nil)
     testing.expect(t, os.write_entire_file(helper_mod_path, transmute([]byte)helper_mod_src) == nil)

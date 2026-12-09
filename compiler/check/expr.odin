@@ -517,10 +517,11 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
         // A name of inserted Code: the declarations of its insertion, backtick declarations in
         // enclosing macro scopes between c.scope and h.home, an implicit loop variable, then the
         // scope of its #code.
+        home := hygiene_home(c, h)
         res = lookup(c.scope, h.key)
         if res.entity == nil && !res.ambiguous {
-            if is_expansion_caller_scope(c.expansion, h.home) {
-                for sc := c.scope; sc != nil && sc != h.home; sc = sc.parent {
+            if is_expansion_caller_scope(c.expansion, home) {
+                for sc := c.scope; sc != nil && sc != home; sc = sc.parent {
                     if e, ok := sc.entities[v.name]; ok {
                         res = {entity = e}
                         break
@@ -532,7 +533,7 @@ check_ident :: proc(c: ^Checker, v: ^ast.Ident) -> Operand {
             if r := lookup(c.scope, v.name); r.entity != nil && r.entity.implicit {
                 res = r
             } else {
-                scope, from_home = h.home, true
+                scope, from_home = home, true
                 res = lookup(scope, v.name)
             }
         }
@@ -1521,8 +1522,6 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             }
         }
         #partial switch callee.builtin {
-        case .Print:
-            return check_print(c, v)
         case .Assert:
             return check_assert(c, v)
         case .Compiler_Report:
@@ -1928,71 +1927,6 @@ proc_fields :: proc(c: ^Checker, callee: ^ast.Node) -> []^ast.Field {
         return nil
     }
     return lit.type.params
-}
-
-// print(format, values): each % in the constant format takes one value.
-// \% becomes ESCAPED_PERCENT (0x10) during unescaping and writes a literal %.
-// @Incomplete: the format must be a constant until variadic ..Any exists.
-@(private)
-check_print :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
-    if len(v.args) == 0 {
-        error(c, v.span, "print needs a format string")
-        return invalid()
-    }
-    ok     := true
-    format := v.args[0]
-    f      := check_expr(c, format, types.t_string)
-    if f.mode != .Invalid {
-        if f.mode != .Const || !(f.type.kind == .String || f.type.kind == .Untyped_String) {
-            not_supported(c, format, "a format that is not a constant string")
-            ok = false
-        } else {
-            convert(c, &f, types.t_string, format)
-        }
-    } else {
-        ok = false
-    }
-
-    values := v.args[1:]
-    for arg in values {
-        x := check_expr(c, arg, nil)
-        if !use_as_value(c, &x, arg) || is_bad(x) {
-            ok = false
-            continue
-        }
-        finalize(c, &x, arg)
-        #partial switch types.underlying(x.type).kind {
-        case .Int, .Float, .Bool, .String, .Enum, .Pointer:
-            if types.is_type_value(x.type) {
-                error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
-                ok = false
-            }
-        case .Relative_Ptr:
-            if x.mode != .Var && x.mode != .Const {
-                error(c, arg.span, "a relative pointer must be in memory to resolve its address")
-                ok = false
-            }
-        case:
-            error(c, arg.span, "print cannot print a value of type %s", type_name(x.type))
-            ok = false
-        }
-    }
-    if !ok {
-        return invalid()
-    }
-
-    count := 0
-    text  := f.value.(string)
-    for i := 0; i < len(text); i += 1 {
-        if text[i] == '%' {
-            count += 1
-        }
-    }
-    if count != len(values) {
-        error(c, format.span, "the format has %d '%%' but %d values follow", count, len(values))
-        return invalid()
-    }
-    return {mode = .No_Value}
 }
 
 @(private)

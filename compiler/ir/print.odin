@@ -276,7 +276,6 @@ op_names := [Op]string{
     .Atomic_Cmpxchg     = "atomic_cmpxchg",
     .Fence              = "fence",
     .Cpu_Relax          = "cpu_relax",
-    .Print              = "print",
     .Br                 = "br",
     .Br_If              = "br_if",
     .Ret                = "ret",

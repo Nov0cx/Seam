@@ -1615,9 +1615,6 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
     if e := callee_entity; e != nil {
         if e.kind == .Builtin {
             #partial switch e.builtin {
-            case .Print:
-                lower_print(l, v)
-                return nil
             case .Assert:
                 cond := lower_expr(l, v.args[0])
                 if len(v.args) == 2 {
@@ -2578,43 +2575,3 @@ lower_array_pop :: proc(l: ^Lowerer, v: ^ast.Call, elem_t: ^types.Type) -> ir.Va
     return emit(l, {op = .Load, type = elem_t}, elem_addr)
 }
 
-// print(format, values): the values are computed first; then each text part
-// and each value is one Print instruction.
-@(private)
-lower_print :: proc(l: ^Lowerer, v: ^ast.Call) {
-    values      := make([]ir.Value, len(v.args), context.temp_allocator)
-    value_types := make([]^types.Type, len(v.args), context.temp_allocator)
-    for arg, i in v.args[1:] {
-        ft := final_type(l, arg)
-        if ftu := types.underlying(ft); ftu.kind == .Relative_Ptr {
-            values[i] = resolve_rel_ptr_node(l, arg, ft)
-            value_types[i] = types.pointer_to(&l.checked.table, ftu.elem)
-        } else {
-            values[i] = lower_expr(l, arg)
-            value_types[i] = ft
-        }
-    }
-    format := l.checked.values[v.args[0]].(string)
-    part   := make([dynamic]u8, context.temp_allocator)
-    next   := 0
-    flush :: proc(l: ^Lowerer, part: ^[dynamic]u8) {
-        if len(part) > 0 {
-            s := string(part[:])
-            emit(l, {op = .Print, type = types.t_string}, const_value(l, s, types.t_string))
-            clear(part)
-        }
-    }
-    for i := 0; i < len(format); i += 1 {
-        switch format[i] {
-        case '%':
-            flush(l, &part)
-            emit(l, {op = .Print, type = value_types[next]}, values[next])
-            next += 1
-        case check.ESCAPED_PERCENT:
-            append(&part, '%')
-        case:
-            append(&part, format[i])
-        }
-    }
-    flush(l, &part)
-}

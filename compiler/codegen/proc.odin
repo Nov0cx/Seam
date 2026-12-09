@@ -339,8 +339,6 @@ gen_instr :: proc(g: ^Gen, instr: ir.Instr) {
     case .Compiler_Report, .Compiler_Call, .Code_Quote:
         // Only #compile_time code has them, and code generation never gets that.
         panic("compile-time instruction in a program")
-    case .Print:
-        gen_print(g, instr)
     case .Br:
         emit(g, {op = .Br, then_block = g.blocks[instr.then_block]})
     case .Br_If:

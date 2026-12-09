@@ -957,14 +957,6 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: assert_check message must be string", p.name, bi, ii)
         }
 
-    case .Print:
-        if !expect_args(pv, bi, ii, instr, 1) || !expect_type(pv, bi, ii, instr) {
-            return
-        }
-        if !check_value(pv, instr.args[0], instr.type) {
-            verror(v, "proc %s, b%d[%d]: print operand does not match %s", p.name, bi, ii, type_str(instr.type))
-        }
-
     case .Br:
         expect_args(pv, bi, ii, instr, 0)
 

@@ -15,7 +15,11 @@ import "seam:compiler/types"
 
 @(private = "file")
 run_source :: proc(t: ^testing.T, text: string, opts := Options{}, loc := #caller_location) -> (output: string, diags: diag.Diagnostics, ok: bool) {
-    file := source.make_file("test.sm", text)
+    src := text
+    if strings.contains(src, "print(") && !strings.contains(src, "#import \"Core\"") {
+        src = strings.concatenate({src, "\n#import \"Core\";\n"})
+    }
+    file := source.make_file("test.sm", src)
     diag.init(&diags)
     root := parser.parse_file(file, &diags)
     if diags.error_count > 0 {
@@ -829,6 +833,7 @@ machine_regions :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
 
     m   := compile_source(t, `
+#import "Core";
 G: [4] s64;
 P: *s64;
 S :: "hello";

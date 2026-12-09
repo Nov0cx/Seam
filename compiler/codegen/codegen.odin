@@ -23,16 +23,6 @@ Options :: struct {
 
 // The procedures of the C runtime (runtime/seam_runtime.c) that the Lowered IR calls.
 Runtime_Fn :: enum u8 {
-    Print_Str,
-    Print_Bool,
-    Print_S64,
-    Print_U64,
-    Print_F32,
-    Print_F64,
-    Print_Ptr,
-    Print_Enum_S64,
-    Print_Enum_U64,
-    Print_Enum_Flags_U64,
     Trap_Div_Zero,
     Trap_Bounds,
     Trap_Shift_S64,
@@ -64,7 +54,6 @@ Gen :: struct {
     strings:        []lir.Global,   // by ir.String_Ref; NO_GLOBAL for an empty string
     file_strings:   map[^source.Source_File]lir.Global,
     agg_globals:    map[ir.Agg_Ref]lir.Global,
-    enum_tables:    map[^types.Type]lir.Global,
     seam_sigs:      map[^types.Type]lir.Sig_Ref,
     c_sigs:         map[^types.Type]lir.Sig_Ref,
     seam_abis:      map[^types.Type]^Seam_Abi,
@@ -102,7 +91,6 @@ lower_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts: Options, all
         allocator     = allocator,
         file_strings  = make(map[^source.Source_File]lir.Global, context.temp_allocator),
         agg_globals   = make(map[ir.Agg_Ref]lir.Global, context.temp_allocator),
-        enum_tables   = make(map[^types.Type]lir.Global, context.temp_allocator),
         seam_sigs     = make(map[^types.Type]lir.Sig_Ref, context.temp_allocator),
         c_sigs        = make(map[^types.Type]lir.Sig_Ref, context.temp_allocator),
         seam_abis     = make(map[^types.Type]^Seam_Abi, context.temp_allocator),
@@ -330,35 +318,6 @@ agg_global :: proc(g: ^Gen, ref: ir.Agg_Ref) -> lir.Global {
     }
     gl := lir.add_global(g.out, {name = name(g, ".agg.%d", ref), size = len(bytes), align = max(t.align, 1), bytes = bytes, relocs = relocs, private = true})
     g.agg_globals[ref] = gl
-    return gl
-}
-
-// The table of the members of an enum for print: {value: s64, name: *u8, count: s64} for each member.
-@(private)
-enum_table :: proc(g: ^Gen, t: ^types.Type) -> lir.Global {
-    if gl, ok := g.enum_tables[t]; ok {
-        return gl
-    }
-    id     := len(g.enum_tables)
-    bytes  := make([]byte, 24 * len(t.members), g.allocator)
-    relocs := make([dynamic]lir.Reloc, g.allocator)
-    for member, j in t.members {
-        bits := u64(enum_member_bits(member.value, t.elem))
-        for k in 0 ..< 8 {
-            bytes[24 * j + k] = byte(bits >> uint(k * 8))
-        }
-        if len(member.name) == 0 {
-            continue
-        }
-        str := private_constant(g, name(g, ".enum.%d.name.%d", id, j), transmute([]byte)strings.clone(member.name, g.allocator), 1)
-        append(&relocs, lir.Reloc{offset = 24 * j + 8, target = str})
-        n := u64(len(member.name))
-        for k in 0 ..< 8 {
-            bytes[24 * j + 16 + k] = byte(n >> uint(k * 8))
-        }
-    }
-    gl := private_constant(g, name(g, ".enum.%d.table", id), bytes, 8, relocs[:])
-    g.enum_tables[t] = gl
     return gl
 }
 

@@ -798,6 +798,20 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                     return false
                 }
                 continue
+            } else if callee.name == "Memory.tempProc" {
+                if !machine_allocator_call(interp, frame, &instr) {
+                    return false
+                }
+                continue
+            } else if callee.name == "Memory.tempMark" {
+                if instr.dst != ir.NO_REG {
+                    frame.regs[instr.dst].bits = 0
+                }
+                continue
+            } else if callee.name == "Memory.tempRewind" ||
+                      callee.name == "Memory.resetTemporaryStorage" ||
+                      callee.name == "Memory.releaseThreadTemporaryStorage" {
+                continue
             }
             if instr.tail {
                 if !tail_call(interp, frame, callee_ref, instr) {
@@ -888,11 +902,6 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                     }
                 }
                 return runtime_error(interp, instr.span, "assertion failed")
-            }
-
-        case .Print:
-            if !exec_print(interp, frame, instr) {
-                return false
             }
 
         case .Br:
@@ -1399,126 +1408,6 @@ exec_extract :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) {
         }
     case:
         unreachable()
-    }
-}
-
-@(private = "file")
-exec_print :: proc(interp: ^Machine, frame: ^Frame, instr: ir.Instr) -> bool {
-    t := types.underlying(instr.type)
-    #partial switch t.kind {
-    case .String:
-        raw: Raw_Slice
-        #partial switch x in instr.args[0] {
-        case ir.String_Ref:
-            raw = {interp.string_ptrs[x], i64(len(interp.m.strings[x]))}
-        case ir.Zero:
-            raw = {}
-        case ir.Reg:
-            mem.copy(&raw, raw_data(frame.regs[x].bytes), size_of(Raw_Slice))
-        case:
-            unreachable()
-        }
-        if raw.count > 0 {
-            if raw.data == 0 {
-                return runtime_error(interp, instr.span, "null pointer dereference")
-            }
-            io.write(interp.out, ([^]byte)(raw.data)[:raw.count])
-        }
-    case .Bool:
-        v := eval_scalar(interp, frame, instr.args[0], t)
-        io.write_string(interp.out, v != 0 ? "true" : "false")
-    case .Int:
-        v := eval_scalar(interp, frame, instr.args[0], t)
-        if t.signed {
-            fmt.wprintf(interp.out, "%d", to_signed(v, t.size))
-        } else {
-            fmt.wprintf(interp.out, "%d", v & mask_for_size(t.size))
-        }
-    case .Float:
-        v := eval_scalar(interp, frame, instr.args[0], t)
-        if t.size == 4 {
-            fmt.wprintf(interp.out, "%g", transmute(f32)u32(v))
-        } else {
-            fmt.wprintf(interp.out, "%g", transmute(f64)v)
-        }
-    case .Enum:
-        backing := t.elem
-        v       := eval_scalar(interp, frame, instr.args[0], t)
-        if t.is_flags {
-            uval := v & mask_for_size(backing.size)
-            print_enum_flags(interp.out, uval, t.members)
-            break
-        }
-        ival  := backing.signed ? i128(to_signed(v, backing.size)) : i128(v & mask_for_size(backing.size))
-        found := false
-        for member in t.members {
-            if member.value == ival {
-                io.write_string(interp.out, member.name)
-                found = true
-                break
-            }
-        }
-        if !found {
-            fmt.wprintf(interp.out, "%v", ival)
-        }
-    case .Pointer:
-        v := eval_scalar(interp, frame, instr.args[0], t)
-        if v == 0 {
-            io.write_string(interp.out, "null")
-        } else {
-            fmt.wprintf(interp.out, "0x%x", v)
-        }
-    case:
-        unreachable()
-    }
-    return true
-}
-
-@(private = "file")
-print_enum_flags :: proc(w: io.Writer, value: u64, members: []types.Enum_Member) {
-    if value == 0 {
-        for m in members {
-            if m.value == 0 {
-                io.write_string(w, m.name)
-                return
-            }
-        }
-        io.write_byte(w, '0')
-        return
-    }
-    rem     := value
-    printed := false
-    // Pass 1: single-bit flags in declaration order.
-    for m in members {
-        mv := u64(m.value)
-        if mv != 0 && (mv & (mv - 1)) == 0 && (rem & mv) == mv {
-            if printed {
-                io.write_string(w, " | ")
-            }
-            io.write_string(w, m.name)
-            rem &= ~mv
-            printed = true
-        }
-    }
-    // Pass 2: multi-bit masks if any bits remain.
-    if rem != 0 {
-        for m in members {
-            mv := u64(m.value)
-            if mv != 0 && (mv & (mv - 1)) != 0 && (rem & mv) == mv {
-                if printed {
-                    io.write_string(w, " | ")
-                }
-                io.write_string(w, m.name)
-                rem &= ~mv
-                printed = true
-            }
-        }
-    }
-    if rem != 0 {
-        if printed {
-            io.write_string(w, " | ")
-        }
-        fmt.wprintf(w, "%d", rem)
     }
 }
 

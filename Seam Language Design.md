@@ -100,7 +100,6 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - A result of a procedure that is not `#c_call` is by reference when it is larger than 16 bytes or its parts do not fit in the free result registers (see "Seam ABI"): the caller passes the address of the destination as a hidden parameter after the context, and the procedure writes the result through it. `ret` and the result of `call` hold only the other results. The destination is the variable of `x := f()`, a field of a compound literal, or the destination of the caller for `return f()`. Other uses get a temporary.
 - A declaration `x := f()` or `x := T.{...}` builds the value in the slot of `x` only when the procedure does not take the address of `x`: it only loads and stores `x` and its fields and elements, and passes their addresses only as by-reference arguments or result destinations. Else the value is built in a temporary and copied to `x`, because a pointer from an earlier loop iteration can read the slot while the value is built. A value that contains relative pointers is always built in the slot of `x`.
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
-- `print` writes one value. It is a temporary instruction until `print` is a module procedure. A constant format is split into `print` instructions at compile time.
 
 The interpreter executes this form directly. The backends read the Lowered IR that is made from it.
 
@@ -128,7 +127,7 @@ AST -> typed AST -> Seam IR -> Lowered IR -> backend
 - `load` and `store` move one machine type. `ptr_add` adds a constant offset and an index times a scale to an address. Struct fields, array elements and bitfield storage units are byte offsets. `copy` and `fill` copy and set memory (`memcpy` and `memset`).
 - A procedure has a convention (`seam`, `seam_cold` or `c`) and a linkage (internal, export, foreign or DLL export). Its parameters and results are lists of parts (see "Seam ABI" and "C interop"). Each part has a machine type and attributes: `sret`, `byval(size, align)`, `signext`, `zeroext`, `noalias`, `readonly` and `context`.
 - A call passes parts and receives parts. A variadic C argument has a mark.
-- Checks, the traps of division and shifts, string compares and `print` are expanded into compares, branches, `trap` and runtime calls. Checks that the build mode omits are not in the Lowered IR.
+- Checks, the traps of division and shifts and string compares are expanded into compares, branches, `trap` and runtime calls. Checks that the build mode omits are not in the Lowered IR.
 - Globals, strings and constant aggregates are bytes with relocations.
 - Each instruction keeps its source location and scope. Variables keep their Seam types for debug info.
 

@@ -88,7 +88,7 @@ annotations_and_failure_detection :: proc(t: ^testing.T) {
     os.make_directory_all(err_dir)
 
     bad_run, _ := os.join_path({run_dir, "wrong_output.sm"}, context.temp_allocator)
-    if werr := os.write_entire_file(bad_run, transmute([]byte)string("main :: () { print(\"actual\\n\"); }\n/* expected\ndifferent\n*/\n")); werr != nil {
+    if werr := os.write_entire_file(bad_run, transmute([]byte)string("#import \"Core\";\nmain :: () { print(\"actual\\n\"); }\n/* expected\ndifferent\n*/\n")); werr != nil {
         testing.fail_now(t, "cannot write temp run test")
     }
 

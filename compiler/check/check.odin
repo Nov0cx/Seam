@@ -103,7 +103,6 @@ Entity_State :: enum u8 {
 
 Builtin :: enum u8 {
     None,
-    Print,
     Assert,
     Move,
     Array_Add,
@@ -791,8 +790,7 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "ForFlags", type = table.t_for_flags})
     add_builtin_entity(s, {kind = .Type, name = "Context", type = context_type})
     add_builtin_entity(s, {kind = .Context, name = "context", type = context_type})
-    // @Incomplete: print and assert move to Core module when ..Any exists.
-    add_builtin_entity(s, {kind = .Builtin, name = "print", builtin = .Print})
+    // @Incomplete: assert moves to Core module.
     add_builtin_entity(s, {kind = .Builtin, name = "assert", builtin = .Assert})
     add_builtin_entity(s, {kind = .Builtin, name = "move", builtin = .Move})
     add_builtin_entity(s, {kind = .Builtin, name = "compilerReport", builtin = .Compiler_Report})

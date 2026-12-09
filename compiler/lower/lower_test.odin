@@ -519,8 +519,8 @@ f :: (s: string, e: E) -> u8 {
     arr: [2] s16 = .[1, 2];
     k := mk().B[1];
     G.B[2] = arr[1];
-    print("% %!", e, e < .B);
-    return s[n];
+    if e < .B  return s[n];
+    return s[0];
 }
 mk :: () -> S { g :: () {} return .{A = 1}; }
 `,
@@ -528,8 +528,6 @@ mk :: () -> S { g :: () {} return .{A = 1}; }
 global g1 H: string = str0
 global g2 __seam_default_context: Context
 string str0 = "hi"
-string str1 = " "
-string str2 = "!"
 
 proc f(r0: string, r1: E, r2: context *Context) -> u8
     slot s0: string ; s
@@ -570,20 +568,25 @@ b0:
     r21 = index_addr s16 r20, 2
     store s16 r21, r19
     r22 = load E s1
-    r23 = load E s1
-    r24 = cmp lt_u E r23, 1
-    print E r22
-    print string str1
-    print bool r24
-    print string str2
-    r25 = load s64 s2
-    r26 = load string s0
-    r27 = extract *u8 r26, 0
-    r28 = extract s64 r26, 1
-    bounds_check s64 r25, r28
-    r29 = index_addr u8 r27, r25
-    r30 = load u8 r29
-    ret r30
+    r23 = cmp lt_u E r22, 1
+    br_if r23, b1, b2
+b1:
+    r24 = load s64 s2
+    r25 = load string s0
+    r26 = extract *u8 r25, 0
+    r27 = extract s64 r25, 1
+    bounds_check s64 r24, r27
+    r28 = index_addr u8 r26, r24
+    r29 = load u8 r28
+    ret r29
+b2:
+    r30 = load string s0
+    r31 = extract *u8 r30, 0
+    r32 = extract s64 r30, 1
+    bounds_check s64 0, r32
+    r33 = index_addr u8 r31, 0
+    r34 = load u8 r33
+    ret r34
 
 proc mk(r0: context *Context) -> S
     slot s0: S
@@ -642,32 +645,6 @@ id :: (v: s32) -> s32 { return v; }
     if err, ok := ir.verify(m); !ok {
         testing.fail_now(t, err)
     }
-}
-
-@(test)
-print_escaped_percent :: proc(t: ^testing.T) {
-    expect_ir(t, `f :: (a: s64, b: s64) {
-    print("100\% %% \\%", a, b, 3);
-}
-`, `global g0 __seam_default_context: Context
-string str0 = "100% "
-string str1 = " \\"
-
-proc f(r0: s64, r1: s64, r2: context *Context)
-    slot s0: s64 ; a
-    slot s1: s64 ; b
-b0:
-    store s64 s0, r0
-    store s64 s1, r1
-    r3 = load s64 s0
-    r4 = load s64 s1
-    print string str0
-    print s64 r3
-    print s64 r4
-    print string str1
-    print s64 3
-    ret
-`)
 }
 
 @(test)
@@ -740,7 +717,7 @@ branch_weights_and_cold_propagation :: proc(t: ^testing.T) {
     defer free_all(context.temp_allocator)
 
     text := `reportFatal :: (code: s64) #cold {
-    print("fatal %\n", code);
+    _ = code;
 }
 
 testHints :: (ok: bool, err: bool, x: s64) -> s64 {
@@ -1047,7 +1024,7 @@ X :: #run f();
 f :: () -> s64 { return g(); }
 g :: () -> s64 { return 2; }
 h :: () -> s64 { return 3; }
-main :: () { print("% %\n", X, h()); }
+main :: () -> s64 { return X + h(); }
 `)
     diags: diag.Diagnostics
     diag.init(&diags)

@@ -155,27 +155,19 @@ structs_and_enums :: proc(t: ^testing.T) {
 
 @(test)
 scopes :: proc(t: ^testing.T) {
-    expect_error_lines(t, "f :: () {\n print(\"%\", y);\n}", 2)
-    expect_error_lines(t, "f :: () {\n { y := 1; }\n print(\"%\", y);\n}", 3)
-    expect_error_lines(t, "f :: () {\n a := 1;\n g :: () { print(\"%\", a); };\n}", 3)
-    expect_ok(t, "f :: () { K :: 2; g :: () -> s64 { return K; }; print(\"%\", g()); }")
+    expect_error_lines(t, "f :: () {\n _ = y;\n}", 2)
+    expect_error_lines(t, "f :: () {\n { y := 1; }\n _ = y;\n}", 3)
+    expect_error_lines(t, "f :: () {\n a := 1;\n g :: () { _ = a; };\n}", 3)
+    expect_ok(t, "f :: () { K :: 2; g :: () -> s64 { return K; }; _ = g(); }")
     expect_ok(t, "f :: (n: s64) -> s64 { if n <= 1 { return 1; } return n * f(n - 1); }")
     expect_ok(t, "f :: (a: [] s32, i: s64) -> s32 #no_bounds_check { return a[i]; }\ng :: (a: [] s32, i: s64) -> s32 { #no_bounds_check return a[i]; }\nh :: (a: [] s32, i: s64) -> s32 { #no_bounds_check x := a[i]; return x; }")
     expect_error_lines(t, "f :: () {\n fn: () #no_bounds_check;\n}", 2)
 }
 
 @(test)
-print_format :: proc(t: ^testing.T) {
-    expect_ok(t, "E :: enum { A; }\nf :: (p: *s32) { print(\"% and %, 100\\%, % % %\\n\", 1, 2.5, E.A, p, \"x\"); print(\"done\\n\"); }")
-    expect_ok(t, "FMT :: \"a=% b=\\%\";\nf :: () { print(\"%%\", 1, 2); print(\"\\%\\\\%\", 1); print(\"100\\%a\\%0\"); print(FMT, 1); }")
-    expect_error_lines(t, "f :: () {\n print(\"% %\", 1);\n}", 2)
-    expect_error_lines(t, "f :: () {\n print(\"%%\", 1);\n}", 2)
-    expect_error_lines(t, "f :: () {\n print(\"100%\");\n}", 2)
-    expect_error_lines(t, "f :: () {\n print(\"\\%\", 1);\n}", 2)
-    expect_error_lines(t, "f :: () {\n print(\"\\%\\q\");\n}", 2)
-    expect_error_lines(t, "f :: () {\n s := \"%\";\n print(s, 1);\n}", 3)
-    expect_error_lines(t, "S :: struct {}\nf :: (s: S) {\n print(\"%\", s);\n}", 3)
-    expect_error_lines(t, "f :: () {\n print();\n}", 2)
+escaped_percent_literal :: proc(t: ^testing.T) {
+    expect_ok(t, "FMT :: \"a=% b=\\%\";\nf :: () { _ = FMT; _ = \"100\\%a\\%0\"; }")
+    expect_error_lines(t, "f :: () {\n _ = \"\\%\\q\";\n}", 2)
 }
 
 @(test)
@@ -382,7 +374,7 @@ pick :: (flag: bool) -> (x: s64) -> s64 {
     return (x: s64) -> s64 { return x - 1; };
 }
 apply :: (x: s64, y: s64, fn: Bin = aliasAdd) -> s64 { return fn(x, y); }
-fatal :: (msg: string) #cold { print("%\n", msg); }
+fatal :: (msg: string) #cold { _ = msg; }
 main :: () {
     r := #force_inline apply(1, 2);
     assert(r == 3, "sum");

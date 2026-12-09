@@ -49,6 +49,15 @@ Code_Value :: struct {
 Hygiene :: struct {
     key:  string, // the name with the mark of its insertion
     home: ^Scope,
+    code: Code_Handle, // when non-zero, home follows c.out.codes[code - 1].home across re-checks
+}
+
+@(private)
+hygiene_home :: proc(c: ^Checker, h: Hygiene) -> ^Scope {
+    if h.code > 0 && int(h.code) <= len(c.out.codes) {
+        return c.out.codes[h.code - 1].home
+    }
+    return h.home
 }
 
 // The #unquote directives of a template and the types of their values.
@@ -309,10 +318,11 @@ is_code_node_pointer :: proc(c: ^Checker, t: ^types.Type) -> bool {
 
 @(private)
 Materializer :: struct {
-    c:        ^Checker,
-    template: ^Code_Value,
-    splices:  []Splice,
-    mark:     int,
+    c:               ^Checker,
+    template:        ^Code_Value,
+    template_handle: Code_Handle,
+    splices:         []Splice,
+    mark:            int,
 }
 
 // The syntax tree of Code h: the statements of a block, or one expression. Each call makes new
@@ -324,7 +334,9 @@ materialize :: proc(c: ^Checker, h: Code_Handle, mark := 0) -> (nodes: []^ast.No
     }
     q := c.out.codes[h - 1]
     t := q
+    th := h
     if q.template != 0 {
+        th = q.template
         t = c.out.codes[q.template - 1]
     }
     mark := mark
@@ -332,7 +344,7 @@ materialize :: proc(c: ^Checker, h: Code_Handle, mark := 0) -> (nodes: []^ast.No
         c.marks += 1
         mark = c.marks
     }
-    m    := Materializer{c = c, template = &t, splices = q.splices, mark = mark}
+    m    := Materializer{c = c, template = &t, template_handle = th, splices = q.splices, mark = mark}
     hook := ast.Clone_Hook{replace = splice_node, ident = mark_ident, data = &m}
     if t.is_tree {
         hook = {ident = remark_ident, data = &m}
@@ -368,7 +380,7 @@ mark_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
         m.c.hygiene[clone] = h
         return
     }
-    m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = m.template.home}
+    m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = m.template.home, code = m.template_handle}
 }
 
 // A name of a tree keeps its home with the mark of the new insertion.
@@ -376,7 +388,7 @@ mark_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
 remark_ident :: proc(data: rawptr, original, clone: ^ast.Ident) {
     m := (^Materializer)(data)
     if h, ok := m.c.hygiene[original]; ok {
-        m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = h.home}
+        m.c.hygiene[clone] = {key = fmt.aprintf("%s`%d", original.name, m.mark, allocator = m.c.allocator), home = h.home, code = h.code}
     }
 }
 

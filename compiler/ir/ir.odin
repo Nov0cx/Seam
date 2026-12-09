@@ -114,10 +114,6 @@ Op :: enum u8 {
     Fence,          // index 1: only against a signal handler on the same thread
     Cpu_Relax,      // a hint in a spin-wait loop
 
-    // Writes args[0] to the standard output; type is its type.
-    // @Incomplete: remove when print is a module procedure with ..Any.
-    Print,
-
     // Terminators.
     Br,    // to then_block
     Br_If, // args[0] cond, then_block, else_block
@@ -693,7 +689,7 @@ emit :: proc(p: ^Proc, b: Block_Id, instr: Instr) -> Reg {
 
 has_result :: proc(i: Instr) -> bool {
     #partial switch i.op {
-    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Code_Quote, .Print, .Br, .Br_If, .Ret, .Unreachable:
+    case .Store, .Atomic_Store, .Fence, .Cpu_Relax, .Bounds_Check, .Slice_Bounds_Check, .Shift_Check, .Assert_Check, .Compiler_Report, .Compiler_Call, .Code_Quote, .Br, .Br_If, .Ret, .Unreachable:
         return false
     case .Call:
         return i.type != nil && i.type != types.t_void

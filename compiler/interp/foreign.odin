@@ -1,7 +1,9 @@
 package interp
 
 import "base:runtime"
+import "core:io"
 import "core:mem"
+import "core:os"
 
 import "seam:compiler/ffi"
 import "seam:compiler/ir"
@@ -13,12 +15,88 @@ Foreign_Resolver :: struct {
     user_data: rawptr,
 }
 
+@(private = "file")
+INTERP_STDOUT_HANDLE :: ~u64(0) - 10
+@(private = "file")
+INTERP_STDERR_HANDLE :: ~u64(0) - 11
+
 // Calls a #foreign procedure through libffi. The arguments are instr.args[1:].
 @(private)
 call_foreign :: proc(interp: ^Machine, frame: ^Frame, ref: ir.Proc_Ref, callee: ^ir.Proc, instr: ir.Instr) -> bool {
+    args := instr.args[1:]
     switch callee.c_name {
     case "CreateThread", "_beginthreadex", "pthread_create":
         return runtime_error(interp, instr.span, "threads cannot be started in #run ('%s')", callee.c_name)
+    case "GetStdHandle":
+        if len(args) == 1 {
+            which := u32(eval_scalar(interp, frame, args[0], types.t_u32))
+            if which == 0xFFFF_FFF5 {
+                if instr.dst != ir.NO_REG {
+                    frame.regs[instr.dst].bits = INTERP_STDOUT_HANDLE
+                }
+                return true
+            }
+            if which == 0xFFFF_FFF4 {
+                if instr.dst != ir.NO_REG {
+                    frame.regs[instr.dst].bits = INTERP_STDERR_HANDLE
+                }
+                return true
+            }
+        }
+    case "WriteFile":
+        if len(args) == 5 {
+            handle := eval_scalar(interp, frame, args[0], types.t_u64)
+            if handle == INTERP_STDOUT_HANDLE || handle == INTERP_STDERR_HANDLE {
+                buf     := uintptr(eval_scalar(interp, frame, args[1], types.t_u64))
+                count   := u32(eval_scalar(interp, frame, args[2], types.t_u32))
+                written := uintptr(eval_scalar(interp, frame, args[3], types.t_u64))
+                if count > 0 && buf != 0 {
+                    bs := ([^]byte)(buf)[:count]
+                    if handle == INTERP_STDOUT_HANDLE {
+                        if interp.out.procedure != nil {
+                            io.write(interp.out, bs)
+                        }
+                    } else {
+                        io.write(os.to_stream(os.stderr), bs)
+                    }
+                }
+                if written != 0 {
+                    (^u32)(written)^ = count
+                }
+                if instr.dst != ir.NO_REG {
+                    frame.regs[instr.dst].bits = 1
+                }
+                return true
+            }
+        }
+    case "write":
+        if len(args) == 3 {
+            fd := i32(eval_scalar(interp, frame, args[0], types.t_s32))
+            if fd == 1 || fd == 2 {
+                buf   := uintptr(eval_scalar(interp, frame, args[1], types.t_u64))
+                count := eval_scalar(interp, frame, args[2], types.t_u64)
+                if count > 0 && buf != 0 {
+                    bs := ([^]byte)(buf)[:count]
+                    if fd == 1 {
+                        if interp.out.procedure != nil {
+                            io.write(interp.out, bs)
+                        }
+                    } else {
+                        io.write(os.to_stream(os.stderr), bs)
+                    }
+                }
+                if instr.dst != ir.NO_REG {
+                    frame.regs[instr.dst].bits = count
+                }
+                return true
+            }
+        }
+    case "ExitProcess", "exit":
+        code: u64
+        if len(args) >= 1 {
+            code = eval_scalar(interp, frame, args[0], types.t_u32)
+        }
+        return runtime_error(interp, instr.span, "process exited with code %d", code)
     }
     fn, found := interp.foreign_fns[ref]
     if !found {
@@ -36,7 +114,6 @@ call_foreign :: proc(interp: ^Machine, frame: ^Frame, ref: ir.Proc_Ref, callee: 
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     alloc := context.temp_allocator
     pt    := callee.type
-    args  := instr.args[1:]
 
     atypes  := make([]^ffi.Type, len(args), alloc)
     avalues := make([]rawptr, len(args), alloc)

@@ -17,26 +17,6 @@ runtime_fn :: proc(g: ^Gen, f: Runtime_Fn) -> lir.Proc_Ref {
     symbol: string
     trap := false
     switch f {
-    case .Print_Str:
-        symbol, params = "__seam_print_str", {P, I64}
-    case .Print_Bool:
-        symbol, params = "__seam_print_bool", {I8}
-    case .Print_S64:
-        symbol, params = "__seam_print_s64", {I64}
-    case .Print_U64:
-        symbol, params = "__seam_print_u64", {I64}
-    case .Print_F32:
-        symbol, params = "__seam_print_f32", {lir.F32}
-    case .Print_F64:
-        symbol, params = "__seam_print_f64", {lir.F64}
-    case .Print_Ptr:
-        symbol, params = "__seam_print_ptr", {P}
-    case .Print_Enum_S64:
-        symbol, params = "__seam_print_enum_s64", {I64, P, I64}
-    case .Print_Enum_U64:
-        symbol, params = "__seam_print_enum_u64", {I64, P, I64}
-    case .Print_Enum_Flags_U64:
-        symbol, params = "__seam_print_enum_flags_u64", {I64, P, I64}
     case .Trap_Div_Zero:
         symbol, params, trap = "__seam_trap_div_zero", {P, I64, I64}, true
     case .Trap_Bounds:
@@ -314,39 +294,6 @@ gen_cmp :: proc(g: ^Gen, instr: ir.Instr) {
     a  := base.kind == .Pointer || base.kind == .Proc ? addr(g, instr.args[0]) : val(g, instr.args[0], base)
     b  := base.kind == .Pointer || base.kind == .Proc ? addr(g, instr.args[1]) : val(g, instr.args[1], base)
     g.vals[instr.dst] = cmp(g, lir.Cmp_Kind(instr.cmp), mt, a, b)
-}
-
-@(private)
-gen_print :: proc(g: ^Gen, instr: ir.Instr) {
-    t   := types.underlying(instr.type)
-    arg := instr.args[0]
-    #partial switch t.kind {
-    case .String:
-        data, count := string_parts(g, arg)
-        call_runtime(g, .Print_Str, data, count)
-    case .Bool:
-        call_runtime(g, .Print_Bool, val(g, arg, t))
-    case .Int:
-        call_runtime(g, t.signed ? .Print_S64 : .Print_U64, widen_to_i64(g, arg, t, t.signed))
-    case .Float:
-        call_runtime(g, t.size == 4 ? .Print_F32 : .Print_F64, val(g, arg, t))
-    case .Pointer:
-        call_runtime(g, .Print_Ptr, addr(g, arg))
-    case .Enum:
-        backing := t.elem
-        v64     := widen_to_i64(g, arg, backing, backing.signed)
-        n       := lir.Const_Int{i64(len(t.members))}
-        switch {
-        case t.is_flags && len(t.members) == 0:
-            call_runtime(g, .Print_Enum_Flags_U64, v64, lir.Const_Int{0}, lir.Const_Int{0})
-        case t.is_flags:
-            call_runtime(g, .Print_Enum_Flags_U64, v64, enum_table(g, t), n)
-        case len(t.members) == 0:
-            call_runtime(g, backing.signed ? .Print_S64 : .Print_U64, v64)
-        case:
-            call_runtime(g, backing.signed ? .Print_Enum_S64 : .Print_Enum_U64, v64, enum_table(g, t), n)
-        }
-    }
 }
 
 @(private)

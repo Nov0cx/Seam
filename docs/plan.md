@@ -170,7 +170,7 @@ Goal: a small program runs in the interpreter and as an LLVM build, with the sam
 - [x] Bounds checks for array, slice and string index are not emitted. Decide the rule (always, debug only, `#no_bounds_check`) before stage B code depends on it.
 - [x] Shift by a count at or above the bit width has no defined result in the IR. Decide: mask the count, or a runtime error in debug builds.
 - [x] Integer division by zero and signed overflow of `min / -1`: define the result for both the interpreter and LLVM, so the two agree.
-- [ ] `print` is a built-in and an IR instruction. It moves to a module procedure with the `Core` module (Standard modules, after phase 3).
+- [x] `print` is a built-in and an IR instruction. It moves to a module procedure with the `Core` module (Standard modules, after phase 3).
 
 ### Compiler memory
 
@@ -456,14 +456,14 @@ Release packages
 Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
 - [x] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
-- [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
-- [ ] `print` built-in and the IR `Print` instruction are removed
+- [x] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
+- [x] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
 - [ ] imporved Testing module
 
 Open issues:
 
-- [ ] `print` and `assert` are built-ins; the `print` format must be a constant (`@Incomplete` in `check/check.odin` and `check/expr.odin`). Done with the `Core` module.
+- [ ] `assert` is a built-in (`@Incomplete` in `check/check.odin`). `print` moved to the `Core` module and was removed.
 
 ### Compile-time tooling
 
