@@ -103,6 +103,9 @@ MESSAGE_INTERFACE_INSTANCE :: 3
 call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc, args: []uintptr, span: source.Span) -> bool {
     h := (^Host)(data)
     context.allocator = h.allocator
+    if id == .Read_File || id == .List_Files || id == .Get_Env {
+        return comptime.call_input(&h.state, mach, id, args, span)
+    }
     if id >= .Get_Nodes {
         return comptime.call_code(&h.state, mach, id, args, span)
     }
@@ -121,6 +124,7 @@ call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc,
         (^i64)(args[0])^ = cur.id
     case .Get_Build_Options:
         ws := find_workspace(h, cur, mach, span, args[0]) or_return
+        comptime.record_command_line(run, h.opts.cli_args)
         write_build_options(h, &w, ws, (^Seam_Build_Options)(args[1]))
     case .Set_Build_Options:
         ws := find_workspace(h, cur, mach, span, args[1]) or_return
@@ -194,7 +198,7 @@ call_compiler :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc,
             }
             break
         }
-    case .Get_Nodes, .Get_Code, .Node_Children, .Make_Ident, .Make_Literal, .Make_Call, .Make_Block, .Make_Procedure, .Make_Procedure_Text:
+    case .Read_File, .List_Files, .Get_Env, .Get_Nodes, .Get_Code, .Node_Children, .Make_Ident, .Make_Literal, .Make_Call, .Make_Block, .Make_Procedure, .Make_Procedure_Text:
     case .Implementations_Of:
         last := h.last_instance
         if last.msg == 0 || (^uintptr)(args[0])^ != last.msg || last.ws.state != .Checking {

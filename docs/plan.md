@@ -471,10 +471,10 @@ Open issues:
 
 Design document, "Compile-time tooling". It comes with phase 4 and does not block phase 3.
 
-- [ ] `seam build -trace-run`: location, reason, inputs and untracked `#foreign` calls of each `#run`
-- [ ] `seam build -profile-run`: time and peak memory of each compile-time block
-- [ ] `seam explain-call <file> <name>`
-- [ ] `compilerReadFile`, `compilerListFiles`, `compilerGetEnv` in the `Compiler` module; the build records the declared inputs
+- [x] `seam build -trace-run`: location, reason, inputs and untracked `#foreign` calls of each `#run`
+- [x] `seam build -profile-run`: time and peak memory of each compile-time block
+- [x] `seam explain-call <file> <name>`
+- [x] `compilerReadFile`, `compilerListFiles`, `compilerGetEnv` in the `Compiler` module; the build records the declared inputs
 - [x] Errors in generated code show the chain of `#insert` and macro invocations
 
 ### Stage B done when

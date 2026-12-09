@@ -33,6 +33,7 @@ Host_Options :: struct {
     no_warnings:        bool,             // -no-warnings
     warnings_as_errors: bool,             // -Werror
     expand_smi:         bool,             // expand a standalone .smi file
+    explain_call:       string,           // record call resolution details for calls to this name
 }
 
 Host_Timings :: struct {
@@ -155,6 +156,7 @@ destroy :: proc(h: ^Host) {
 add_default :: proc(h: ^Host, file: ^source.Source_File) -> ^Workspace {
     context.allocator = h.allocator
     h.base_dir = os.dir(check.full_path(file.path))
+    h.state.base_dir = h.base_dir
     ws := new_workspace(h, "")
     ws.do_output = true
     ws.exe_path = h.opts.build.output_path
@@ -389,6 +391,7 @@ start :: proc(h: ^Host, ws: ^Workspace) {
         no_warnings        = h.opts.no_warnings,
         warnings_as_errors = h.opts.warnings_as_errors,
         expand_smi         = h.opts.expand_smi && ws == default_workspace(h),
+        explain_call       = ws == default_workspace(h) ? h.opts.explain_call : "",
         source_allocator   = h.allocator,
         parse_allocator    = parse_alloc,
     }

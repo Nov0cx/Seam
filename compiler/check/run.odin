@@ -56,6 +56,7 @@ new_run :: proc(c: ^Checker, d: ^ast.Directive) -> ^Run_Info {
     run.node = d
     run.file = c.file
     run.info = info
+    run.reason = c.run_reason
     c.out.runs[d] = run
     return run
 }
@@ -72,6 +73,7 @@ check_run_code :: proc(c: ^Checker, run: ^Run_Info, d: ^ast.Directive) -> bool {
     c.loop_depth = 0
     c.defer_depth = 0
     c.has_context = true
+    c.run_reason = .Constant
 
     err_before := c.diags.error_count
     info.uses_failed = false
@@ -217,7 +219,10 @@ check_static_assert :: proc(c: ^Checker, d: ^ast.Directive) {
         rd.operand = d.operand
         c.implicit_runs[d] = rd
     }
+    saved_reason := c.run_reason
+    c.run_reason = .Assert
     op := check_run(c, rd)
+    c.run_reason = saved_reason
     if c.yielded || op.mode == .Invalid {
         return
     }
@@ -306,7 +311,10 @@ run_global_init :: proc(c: ^Checker, e: ^Entity, value: ^ast.Node, op: ^Operand)
         d.operand = value
         c.implicit_runs[value] = d
     }
+    saved_reason := c.run_reason
+    c.run_reason = .Global_Init
     res := check_run(c, d)
+    c.run_reason = saved_reason
     if c.yielded || res.mode == .Invalid {
         return false
     }

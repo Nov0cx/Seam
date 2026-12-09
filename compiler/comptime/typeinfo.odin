@@ -19,6 +19,7 @@ Active_Run :: struct {
     file:       ^source.Source_File,     // the file of the #run
     allocator:  mem.Allocator,           // memory that lives as long as the run
     code_nodes: map[uintptr]Code_Origin, // the nodes that compilerGetNodes wrote
+    inputs:     [dynamic]Declared_Input, // declared inputs recorded during this #run
 }
 
 // The running #run of mach, or nil.

@@ -111,6 +111,17 @@ call_foreign :: proc(interp: ^Machine, frame: ^Frame, ref: ir.Proc_Ref, callee: 
         interp.foreign_fns[ref] = fn
     }
 
+    already_recorded := false
+    for name in interp.foreign_calls {
+        if name == callee.c_name {
+            already_recorded = true
+            break
+        }
+    }
+    if !already_recorded {
+        append(&interp.foreign_calls, callee.c_name)
+    }
+
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     alloc := context.temp_allocator
     pt    := callee.type

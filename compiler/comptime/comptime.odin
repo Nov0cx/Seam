@@ -7,6 +7,7 @@ import "core:io"
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:strings"
+import "core:time"
 
 import "seam:compiler/check"
 import "seam:compiler/diag"
@@ -25,8 +26,10 @@ State :: struct {
     allocator: mem.Allocator,
     out:       io.Writer,      // where print in #run code writes
     opts:      interp.Options, // opts.compiler runs #compiler calls
+    base_dir:  string,         // base directory for relative paths in compilerReadFile / compilerListFiles
     cache:     Foreign_Cache,
     runs:      [dynamic]^Active_Run, // the #runs that run now; a #compiler call can start a nested one
+    records:   [dynamic]Run_Record,  // completed #run blocks, in start order
 }
 
 // Sets the #run callback of opts. state must live until check_file returns; then call destroy.
@@ -42,6 +45,7 @@ install :: proc(opts: ^check.Options, state: ^State) {
     }
     if state.runs.allocator.procedure == nil {
         state.runs = make([dynamic]^Active_Run, state.allocator)
+        state.records = make([dynamic]Run_Record, state.allocator)
         state.cache.libs = make(map[string]dynlib.Library, state.allocator)
         state.cache.symbols = make(map[string]rawptr, state.allocator)
     }
@@ -68,6 +72,10 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     }
     m, ref := rm.m, rm.ref
 
+    t0        := time.tick_now()
+    rec_index := len(state.records)
+    append(&state.records, Run_Record{file = run.file, span = run.node.span, reason = run.reason, cacheable = true})
+
     mach: interp.Machine
     defer interp.machine_destroy(&mach)
     opts := state.opts
@@ -79,6 +87,7 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
     ok     := interp.machine_init(&mach, m, diags, state.out, opts)
     active := Active_Run{mach = &mach, rm = &rm, session = s, file = run.file, allocator = vmem.arena_allocator(&arena)}
     active.code_nodes = make(map[uintptr]Code_Origin, active.allocator)
+    active.inputs = make([dynamic]Declared_Input, active.allocator)
     append(&state.runs, &active)
     defer {
         pop(&state.runs)
@@ -104,6 +113,33 @@ evaluate :: proc(s: ^check.Session, run: ^check.Run_Info, diags: ^diag.Diagnosti
         }
     }
     flush_c_output(state)
+
+    rec := &state.records[rec_index]
+    rec.duration = time.tick_since(t0)
+    rec.peak_memory = interp.machine_peak_memory(&mach)
+    rec.ok = ok
+    if len(active.inputs) > 0 {
+        rec.inputs = make([]Declared_Input, len(active.inputs), state.allocator)
+        for inp, i in active.inputs {
+            copy := inp
+            if copy.key != "" {
+                copy.key = strings.clone(copy.key, state.allocator)
+            }
+            if copy.value != "" {
+                copy.value = strings.clone(copy.value, state.allocator)
+            }
+            rec.inputs[i] = copy
+        }
+    }
+    fcalls := interp.machine_foreign_calls(&mach)
+    if len(fcalls) > 0 {
+        rec.foreign_calls = make([]string, len(fcalls), state.allocator)
+        for name, i in fcalls {
+            rec.foreign_calls[i] = strings.clone(name, state.allocator)
+        }
+        rec.cacheable = false
+    }
+
     if !ok {
         diag.add(diags, .Note, run.file, run.node.span, "while running this %s", run.modify != nil ? "#modify" : "#run")
     }

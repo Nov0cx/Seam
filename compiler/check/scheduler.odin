@@ -858,6 +858,7 @@ run_run_stmt_task :: proc(c: ^Checker, pr: Pending_Run) {
         check_where(c, pr)
         return
     }
+    c.run_reason = .Build_Metaprogram
     check_expr(c, pr.directive, nil)
 }
 

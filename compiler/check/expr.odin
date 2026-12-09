@@ -1561,13 +1561,96 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
 
 @(private)
 check_call_target :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) -> Operand {
-    #partial switch callee.mode {
-    case .Poly_Proc:
-        return check_poly_proc_call(c, v, callee.poly_proc)
-    case .Overloaded:
+    if callee.mode == .Overloaded {
         return check_overloaded_call(c, v, callee.overloads)
     }
-    return check_call_with(c, v, callee)
+    explain := should_explain_call(c, v)
+    if !explain {
+        if callee.mode == .Poly_Proc {
+            return check_poly_proc_call(c, v, callee.poly_proc)
+        }
+        return check_call_with(c, v, callee)
+    }
+    e     := callee_entity(c, v.expr)
+    cands := make([]Explain_Candidate, 1, c.allocator)
+    if e != nil {
+        cands[0] = {
+            entity    = e,
+            signature = format_candidate_signature(c, e),
+            is_poly   = callee.mode == .Poly_Proc,
+        }
+    } else {
+        cands[0] = {
+            signature = format_fallback_signature(c, call_callee_name(v.expr), callee.type),
+            is_poly   = callee.mode == .Poly_Proc,
+        }
+    }
+    err_before  := c.diags.error_count
+    list_before := len(c.diags.list)
+    c.active_explain = &cands[0]
+    res: Operand
+    if callee.mode == .Poly_Proc {
+        res = check_poly_proc_call(c, v, callee.poly_proc)
+    } else {
+        res = check_call_with(c, v, callee)
+    }
+    c.active_explain = nil
+    if c.yielded {
+        return res
+    }
+    if c.diags.error_count == err_before && res.mode != .Invalid {
+        cands[0].matched = true
+        cands[0].selected = true
+        cands[0].select_reason = "the only candidate"
+        record_explanation(c, {
+            call       = v,
+            file       = c.file,
+            span       = v.span,
+            call_text  = format_call_text(c, v),
+            candidates = cands,
+            outcome    = .Ok,
+        })
+    } else {
+        if cands[0].modify.ran && !cands[0].modify.accepted {
+            cands[0].reject_reason = "rejected by #modify"
+        } else {
+            for d in c.diags.list[list_before:] {
+                if d.severity == .Error {
+                    cands[0].reject_reason = strings.clone(d.message, c.allocator)
+                    break
+                }
+            }
+        }
+        record_explanation(c, {
+            call       = v,
+            file       = c.file,
+            span       = v.span,
+            call_text  = format_call_text(c, v),
+            candidates = cands,
+            outcome    = .No_Match,
+        })
+    }
+    return res
+}
+
+@(private)
+callee_entity :: proc(c: ^Checker, n: ^ast.Node) -> ^Entity {
+    cur := n
+    for cur != nil {
+        #partial switch v in cur.derived {
+        case ^ast.Paren:
+            cur = v.expr
+            continue
+        case ^ast.Ident:
+            return c.out.uses[v]
+        case ^ast.Selector:
+            if e, ok := c.out.module_selectors[v]; ok {
+                return e
+            }
+        }
+        break
+    }
+    return nil
 }
 
 // Checks a call of a procedure value: maps the arguments to the parameters and records the call plan.

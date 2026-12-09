@@ -144,6 +144,9 @@ Compiler_Proc :: enum u8 {
     Wait_For_Message,     // () -> *Message
     Check_All_Impls,      // (w: Workspace)
     Implementations_Of,   // (inst: *MessageInterfaceInstance) -> [] string
+    Read_File,            // (path: string) -> string, bool
+    List_Files,           // (dir: string) -> [] string, bool
+    Get_Env,              // (name: string) -> string, bool
     Get_Nodes,            // (code: Code) -> *CodeNode
     Get_Code,             // (node: *CodeNode) -> Code
     Node_Children,        // (node: *CodeNode) -> [] **CodeNode
@@ -170,6 +173,9 @@ COMPILER_PROC_NAMES := [Compiler_Proc]string{
     .Wait_For_Message     = "compilerWaitForMessage",
     .Check_All_Impls      = "checkAllImplementations",
     .Implementations_Of   = "implementationsOf",
+    .Read_File            = "compilerReadFile",
+    .List_Files           = "compilerListFiles",
+    .Get_Env              = "compilerGetEnv",
     .Get_Nodes            = "compilerGetNodes",
     .Get_Code             = "compilerGetCode",
     .Node_Children        = "codeNodeChildren",
@@ -196,6 +202,9 @@ COMPILER_PROC_PARAMS := [Compiler_Proc]int{
     .Wait_For_Message     = 0,
     .Check_All_Impls      = 1,
     .Implementations_Of   = 1,
+    .Read_File            = 1,
+    .List_Files           = 1,
+    .Get_Env              = 1,
     .Get_Nodes            = 1,
     .Get_Code             = 1,
     .Node_Children        = 1,

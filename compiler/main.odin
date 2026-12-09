@@ -12,6 +12,7 @@ import "core:time"
 import "seam:compiler/ast"
 import "seam:compiler/check"
 import "seam:compiler/codegen"
+import "seam:compiler/comptime"
 import "seam:compiler/diag"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
@@ -31,6 +32,9 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     expand <file>       print a program or interface (.smi) after #insert and macros
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    explain-call <file> <name>
+                        explain overload resolution, polymorph inference and #modify for each call of <name>
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     ir <file>           print the Seam IR of a program
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     lir <file>          print the Lowered IR of a program for the host (debug build)
@@ -39,7 +43,8 @@ commands:
                         flags: as build
     build <file>        compile a program through LLVM to an executable or a library
                         flags: -o <path>, -build-mode exe|dll|lib, -release (-O2), -clang <path>, -keep-ll,
-                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux), -Werror, -no-warnings
+                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux), -Werror, -no-warnings,
+                        -trace-run, -profile-run
                         dll: shared library (.dll, .so, .dylib); lib: static library (.lib, .a)
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
                         flags: -clang <path>, -module-path <dir>, -update-golden
@@ -153,6 +158,12 @@ run :: proc(args: []string) -> int {
             timings.total = time.tick_since(total_start)
         }
         diag.write_all(os.to_stream(os.stderr), &diags)
+        if b.trace_run {
+            comptime.write_trace_run(os.to_stream(os.stderr), h.state.records[:])
+        }
+        if b.profile_run {
+            comptime.write_profile_run(os.to_stream(os.stderr), h.state.records[:])
+        }
         if timings.enabled {
             write_timings(os.to_stream(os.stderr), &timings)
         }
@@ -257,6 +268,31 @@ run :: proc(args: []string) -> int {
         if expanded != "" {
             fmt.print(expanded)
         }
+    case "explain-call":
+        path, name, paths, warns, show_timings, ok := parse_explain_call_args(args[2:])
+        if !ok {
+            return 2
+        }
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
+        if !loaded {
+            return 1
+        }
+        h: workspace.Host
+        def := check_program(&h, file, paths, warns, &timings, explain_call = name)
+        defer workspace.destroy(&h)
+        if def.checked != nil {
+            check.write_explanations(os.to_stream(os.stdout), def.checked.explanations[:], name)
+        }
+        workspace.complete_all(&h)
+        workspace.write_diagnostics(&h, &diags)
+        add_host_timings(&timings, &h)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
     case "ir", "lir":
         path, paths, warns, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
@@ -326,13 +362,14 @@ run :: proc(args: []string) -> int {
 
 // Checks the program in file and completes the workspaces that its #run code makes, without output.
 // The default workspace stays checked, with its syntax tree.
-check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, warns: Warning_Flags, timings: ^Timings, expand_smi := false) -> ^workspace.Workspace {
+check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, warns: Warning_Flags, timings: ^Timings, expand_smi := false, explain_call := "") -> ^workspace.Workspace {
     workspace.init(h, {
         module_paths       = paths.modules,
         library_paths      = paths.libraries,
         no_warnings        = warns.no_warnings,
         warnings_as_errors = warns.warnings_as_errors,
         expand_smi         = expand_smi,
+        explain_call       = explain_call,
         timed              = timings.enabled,
     })
     def := workspace.add_default(h, file)
@@ -474,6 +511,48 @@ parse_program_args :: proc(command: string, args: []string) -> (path: string, pa
     return path, {mod_paths[:], lib_paths[:]}, warns, show_timings, true
 }
 
+parse_explain_call_args :: proc(args: []string) -> (path: string, name: string, paths: Search_Paths, warns: Warning_Flags, show_timings: bool, ok: bool) {
+    mod_paths := make([dynamic]string)
+    lib_paths := make([dynamic]string)
+    for i := 0; i < len(args); i += 1 {
+        a := args[i]
+        switch a {
+        case "-module-path":
+            if !parse_search_path(args, &i, &mod_paths) {
+                return "", "", {}, {}, false, false
+            }
+        case "-library-path":
+            if !parse_search_path(args, &i, &lib_paths) {
+                return "", "", {}, {}, false, false
+            }
+        case "-Werror":
+            warns.warnings_as_errors = true
+        case "-no-warnings":
+            warns.no_warnings = true
+        case "-timings":
+            show_timings = true
+        case:
+            if strings.has_prefix(a, "-") {
+                fmt.eprintfln("error: unknown explain-call flag '%s'", a)
+                return "", "", {}, {}, false, false
+            }
+            if path == "" {
+                path = a
+            } else if name == "" {
+                name = a
+            } else {
+                fmt.eprintln("error: explain-call takes a file and a procedure name")
+                return "", "", {}, {}, false, false
+            }
+        }
+    }
+    if path == "" || name == "" {
+        fmt.eprintln("error: explain-call requires <file> and <name>")
+        return "", "", {}, {}, false, false
+    }
+    return path, name, {mod_paths[:], lib_paths[:]}, warns, show_timings, true
+}
+
 parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
     mod_paths := make([dynamic]string)
     for i := 0; i < len(args); i += 1 {
@@ -522,6 +601,8 @@ Build_Args :: struct {
     paths:             Search_Paths,
     warnings:          Warning_Flags,
     show_timings:      bool,
+    trace_run:         bool,
+    profile_run:       bool,
     program_args:      []string, // run: the arguments after '--'
     temp_dir:          string,   // run without -o: the directory of the executable, deleted after the run
     compile_time_args: []string, // the arguments after '-' and before '--': CompileTimeCommandLine
@@ -609,6 +690,10 @@ parse_build_args :: proc(command: string, args: []string) -> (b: Build_Args, ok:
             b.warnings.no_warnings = true
         case "-timings":
             b.show_timings = true
+        case "-trace-run":
+            b.trace_run = true
+        case "-profile-run":
+            b.profile_run = true
         case:
             if strings.has_prefix(a, "-") {
                 fmt.eprintfln("error: unknown %s flag '%s'", command, a)

@@ -100,6 +100,7 @@ Machine :: struct {
     max_steps:      i64,
     steps:          i64,
     max_memory:     int,
+    peak_memory:    int,
     data_arena:     vmem.Arena,
     stack_arena:    vmem.Arena,
     globals:        []uintptr,
@@ -114,6 +115,7 @@ Machine :: struct {
     compiler:       Compiler_Handler,
     code:           Code_Handler,
     foreign_fns:    map[ir.Proc_Ref]rawptr,
+    foreign_calls:  [dynamic]string, // unique C symbol names called through libffi
 }
 
 // Finds and runs 'main' in m. Output from Print goes to out.
@@ -171,7 +173,25 @@ machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, ou
         return false
     }
     mach.frames = make([dynamic]Frame, 0, min(mach.max_call_depth, 64), vmem.arena_allocator(&mach.data_arena))
+    mach.foreign_calls = make([dynamic]string, 0, 0, vmem.arena_allocator(&mach.data_arena))
+    update_peak_memory(mach)
     return check_memory(mach, {})
+}
+
+machine_peak_memory :: proc(mach: ^Machine) -> int {
+    return mach.peak_memory
+}
+
+machine_foreign_calls :: proc(mach: ^Machine) -> []string {
+    return mach.foreign_calls[:]
+}
+
+@(private)
+update_peak_memory :: proc(mach: ^Machine) {
+    used := int(vmem.arena_total_used(&mach.data_arena) + vmem.arena_total_used(&mach.stack_arena))
+    if used > mach.peak_memory {
+        mach.peak_memory = used
+    }
 }
 
 machine_destroy :: proc(mach: ^Machine) {
@@ -261,6 +281,7 @@ machine_alloc :: proc(mach: ^Machine, size, align: int) -> uintptr {
         diag.error(mach.diags, mach.m.file, {0, 0}, "out of memory")
         return 0
     }
+    update_peak_memory(mach)
     if mach.max_memory > 0 && int(vmem.arena_total_used(&mach.data_arena)) > mach.max_memory {
         // The error points at the code that asked for the memory, not into the Memory module.
         file, span := mach.m.file, source.Span{}
@@ -621,6 +642,7 @@ push_frame :: proc(interp: ^Machine, ref: ir.Proc_Ref, caller: ^Frame, call_args
     }
 
     append(&interp.frames, frame)
+    update_peak_memory(interp)
     return true
 }
 

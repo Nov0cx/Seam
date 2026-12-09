@@ -349,6 +349,18 @@ begin_trial :: proc(c: ^Checker, call: ^ast.Call) -> Trial {
 end_trial :: proc(c: ^Checker, t: Trial) -> (ok: bool, cost: int) {
     ok = c.diags.error_count == t.err_count
     cost = c.trial_cost
+    if !ok && c.active_explain != nil {
+        if c.active_explain.modify.ran && !c.active_explain.modify.accepted {
+            c.active_explain.reject_reason = "rejected by #modify"
+        } else {
+            for d in c.diags.list[t.list_len:] {
+                if d.severity == .Error {
+                    c.active_explain.reject_reason = strings.clone(d.message, c.allocator)
+                    break
+                }
+            }
+        }
+    }
     c.speculative -= 1
     c.trial_call = t.call
     c.trial_cost = t.cost
@@ -384,14 +396,32 @@ is_symmetric :: proc(m: ^Entity) -> bool {
 // Tries every member on the call. The lowest conversion cost wins, then a concrete procedure over a polymorphic one.
 @(private)
 pick_overload :: proc(c: ^Checker, v: ^ast.Call, members: []^Entity, only_symmetric := false) -> (best: ^Entity, result: Overload_Result, tied: []^Entity) {
-    oks    := make([]bool, len(members), context.temp_allocator)
-    costs  := make([]int, len(members), context.temp_allocator)
+    oks     := make([]bool, len(members), context.temp_allocator)
+    costs   := make([]int, len(members), context.temp_allocator)
+    explain := !only_symmetric && should_explain_call(c, v)
+    cands: []Explain_Candidate
+    if explain {
+        cands = make([]Explain_Candidate, len(members), c.allocator)
+    }
     best_i := -1
     for m, i in members {
         if only_symmetric && !is_symmetric(m) {
             continue
         }
+        if explain {
+            cands[i] = {
+                entity    = m,
+                signature = format_candidate_signature(c, m),
+                is_poly   = m.kind == .Poly_Proc,
+            }
+            c.active_explain = &cands[i]
+        }
         oks[i], costs[i] = try_overload(c, v, m)
+        if explain {
+            c.active_explain = nil
+            cands[i].matched = oks[i]
+            cands[i].cost = costs[i]
+        }
         if c.yielded {
             return nil, .No_Match, nil
         }
@@ -403,6 +433,16 @@ pick_overload :: proc(c: ^Checker, v: ^ast.Call, members: []^Entity, only_symmet
         }
     }
     if best_i < 0 {
+        if explain {
+            record_explanation(c, {
+                call       = v,
+                file       = c.file,
+                span       = v.span,
+                call_text  = format_call_text(c, v),
+                candidates = cands,
+                outcome    = .No_Match,
+            })
+        }
         return nil, .No_Match, nil
     }
     best = members[best_i]
@@ -414,7 +454,29 @@ pick_overload :: proc(c: ^Checker, v: ^ast.Call, members: []^Entity, only_symmet
         }
     }
     if len(list) > 1 {
+        if explain {
+            record_explanation(c, {
+                call       = v,
+                file       = c.file,
+                span       = v.span,
+                call_text  = format_call_text(c, v),
+                candidates = cands,
+                outcome    = .Ambiguous,
+            })
+        }
         return best, .Ambiguous, list[:]
+    }
+    if explain {
+        cands[best_i].selected = true
+        cands[best_i].select_reason = explain_select_reason(c, cands, best_i)
+        record_explanation(c, {
+            call       = v,
+            file       = c.file,
+            span       = v.span,
+            call_text  = format_call_text(c, v),
+            candidates = cands,
+            outcome    = .Ok,
+        })
     }
     return best, .Ok, nil
 }

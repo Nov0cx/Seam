@@ -37,6 +37,18 @@ destroy :: proc(state: ^State) {
     for symbol in state.cache.symbols {
         delete(symbol, state.allocator)
     }
+    for rec in state.records {
+        for inp in rec.inputs {
+            delete(inp.key, state.allocator)
+            delete(inp.value, state.allocator)
+        }
+        delete(rec.inputs, state.allocator)
+        for name in rec.foreign_calls {
+            delete(name, state.allocator)
+        }
+        delete(rec.foreign_calls, state.allocator)
+    }
+    delete(state.records)
     delete(state.cache.libs)
     delete(state.cache.symbols)
     delete(state.runs)

@@ -57,8 +57,10 @@ apply_modify :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg, c
     case run.state != .Done:
         return nil, false
     case run.modify.accepted:
+        explain_record_modify(c, tmpl, run)
         return run.modify.out, true
     }
+    explain_record_modify(c, tmpl, run)
     if run.modify.message != "" {
         error(c, call_span, "%s", run.modify.message)
     } else {
@@ -145,6 +147,7 @@ new_modify_run :: proc(c: ^Checker, tmpl: ^Poly_Proc_Template, args: []Poly_Arg)
     run.file = src.file
     run.info = info
     run.result = out
+    run.reason = .Modify
     run.modify = new(Modify_Call)
     run.modify.args = args
     run.modify.fields = field_of

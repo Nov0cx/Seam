@@ -29,19 +29,19 @@ Splice :: union {
 // A template is the code of a #code. A quote is a template with the values of its #unquote directives.
 // A tree is code that the Code node procedures made: its names keep the hygiene they had.
 Code_Value :: struct {
-    template:      Code_Handle, // a quote: its template; 0 for a template
-    node:          ^ast.Node,   // a template or a tree: an expression, or a ^ast.Block for a block
-    is_block:      bool,
-    is_tree:       bool,
-    file:           ^source.Source_File,
-    home:           ^Scope,           // where the names without backtick resolve
-    return_exp:      ^Expansion,       // the return_expansion where #code was evaluated, when has_return_exp
+    template:        Code_Handle, // a quote: its template; 0 for a template
+    node:            ^ast.Node,   // a template or a tree: an expression, or a ^ast.Block for a block
+    is_block:        bool,
+    is_tree:         bool,
+    file:            ^source.Source_File,
+    home:            ^Scope,     // where the names without backtick resolve
+    return_exp:      ^Expansion, // the return_expansion where #code was evaluated, when has_return_exp
     has_return_exp:  bool,
-    loop_target:     ^ast.For,         // the enclosing loop where #code was evaluated, when has_loop_target
+    loop_target:     ^ast.For, // the enclosing loop where #code was evaluated, when has_loop_target
     has_loop_target: bool,
     unquotes:        []^ast.Directive, // a template: its #unquote directives in order
-    unquote_types: []^types.Type,    // a template: the type of each #unquote value
-    splices:       []Splice,         // a quote: one for each #unquote of its template
+    unquote_types:   []^types.Type,    // a template: the type of each #unquote value
+    splices:         []Splice,         // a quote: one for each #unquote of its template
 }
 
 // A name without backtick in inserted Code.
@@ -332,8 +332,8 @@ materialize :: proc(c: ^Checker, h: Code_Handle, mark := 0) -> (nodes: []^ast.No
     if h <= 0 || int(h) > len(c.out.codes) {
         return nil, true
     }
-    q := c.out.codes[h - 1]
-    t := q
+    q  := c.out.codes[h - 1]
+    t  := q
     th := h
     if q.template != 0 {
         th = q.template
@@ -690,7 +690,10 @@ insert_code :: proc(c: ^Checker, d: ^ast.Directive, expr: bool) -> ([]^ast.Node,
     if d.operand == nil {
         return nil, false
     }
+    saved_reason := c.run_reason
+    c.run_reason = .Insert
     x := check_expr(c, d.operand, nil)
+    c.run_reason = saved_reason
     if c.yielded || is_bad(x) {
         return nil, false
     }

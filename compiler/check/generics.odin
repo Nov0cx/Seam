@@ -706,15 +706,15 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
         c.in_poly_sig = saved_poly_sig
     }
 
-    err_before := c.diags.error_count
+    err_before     := c.diags.error_count
     cloned_members := tmpl.instances[inst_idx].members
     if cloned_members == nil {
         cloned_members = ast.clone_nodes(tmpl.node.members, c.parse_allocator, hook = hygiene_hook(c))
         tmpl.instances[inst_idx].members = cloned_members
     }
-    fields         := make([dynamic]types.Field)
-    defaults       := make([dynamic]Pending_Field_Default, context.temp_allocator)
-    used_names     := make(map[string]bool, context.temp_allocator)
+    fields     := make([dynamic]types.Field)
+    defaults   := make([dynamic]Pending_Field_Default, context.temp_allocator)
+    used_names := make(map[string]bool, context.temp_allocator)
     check_struct_members(c, cloned_members, &fields, &defaults, &used_names, tmpl.node.is_union, tmpl.c_layout)
     if c.yielded {
         return types.t_invalid
@@ -1379,6 +1379,7 @@ check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Templat
     if !resolve_impl_template_member(c, tmpl) {
         return invalid()
     }
+    explain_record_bindings(c, tmpl, ordered_args)
     if tmpl.modify != nil {
         modified, accepted := apply_modify(c, tmpl, ordered_args, v.span)
         if !accepted {

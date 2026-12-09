@@ -239,29 +239,29 @@ Code_Origin :: struct {
 
 @(private = "file")
 Converter :: struct {
-    run:   ^Active_Run,
-    w:     Machine_Writer,
+    run:          ^Active_Run,
+    w:            Machine_Writer,
     s:            ^check.Session,
     alloc:        mem.Allocator, // the syntax trees
     source_alloc: mem.Allocator, // strings that outlive the syntax tree (types, IR, debug info)
     span:         source.Span,   // the call
-    err:   string,        // the first error
-    base:  ^types.Type,   // CodeNode
+    err:          string,        // the first error
+    base:         ^types.Type,   // CodeNode
     // compilerGetCode: the nodes that are not changed, and the nodes made from each struct.
-    same:  map[uintptr]bool,
-    built: map[uintptr]^ast.Node,
+    same:         map[uintptr]bool,
+    built:        map[uintptr]^ast.Node,
 }
 
 @(private = "file")
 converter :: proc(run: ^Active_Run, span: source.Span) -> Converter {
     cv := Converter{
-        run   = run,
-        w     = machine_writer(run),
+        run          = run,
+        w            = machine_writer(run),
         s            = run.session,
         alloc        = check.session_parse_allocator(run.session),
         source_alloc = check.session_source_allocator(run.session),
         span         = span,
-        base  = check.session_compiler_type(run.session, "CodeNode"),
+        base         = check.session_compiler_type(run.session, "CodeNode"),
     }
     cv.same = make(map[uintptr]bool, context.temp_allocator)
     cv.built = make(map[uintptr]^ast.Node, context.temp_allocator)
@@ -1448,8 +1448,11 @@ call_code :: proc(state: ^State, mach: ^interp.Machine, id: ir.Compiler_Proc, ar
     return cv.w.ok
 }
 
-// The #compiler calls of a compiler command without workspaces: only the Code node procedures.
+// The #compiler calls of a compiler command without workspaces: input and Code node procedures.
 call_without_workspaces :: proc(data: rawptr, mach: ^interp.Machine, id: ir.Compiler_Proc, args: []uintptr, span: source.Span) -> bool {
+    if id == .Read_File || id == .List_Files || id == .Get_Env {
+        return call_input((^State)(data), mach, id, args, span)
+    }
     if id >= .Get_Nodes {
         return call_code((^State)(data), mach, id, args, span)
     }

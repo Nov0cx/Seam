@@ -2116,22 +2116,31 @@ lower_compiler_call :: proc(l: ^Lowerer, v: ^ast.Call, info: ^check.Proc_Info, f
         vals[pi] = lower_default_arg(l, v, fields[pi].default_value, pt.params[pi])
     }
     has_result := t != nil && t != types.t_void
-    args       := make([]ir.Value, len(pt.params) + (has_result ? 1 : 0), context.temp_allocator)
+    res_types  := has_result ? (t.kind == .Tuple ? t.results : []^types.Type{t}) : nil
+    args       := make([]ir.Value, len(pt.params) + len(res_types), context.temp_allocator)
     for val, i in vals {
         s := temp_slot(l, pt.params[i])
         emit(l, {op = .Store, type = pt.params[i]}, s, val)
         args[i] = s
     }
-    result: ir.Value
-    if has_result {
-        result = temp_slot(l, t)
-        args[len(args) - 1] = result
+    res_slots := make([]ir.Value, len(res_types), context.temp_allocator)
+    for rt, i in res_types {
+        s := temp_slot(l, rt)
+        res_slots[i] = s
+        args[len(pt.params) + i] = s
     }
     emit(l, {op = .Compiler_Call, type = types.t_void, index = int(info.compiler_proc)}, ..args)
     if !has_result {
         return nil
     }
-    return emit(l, {op = .Load, type = t}, result)
+    if t.kind != .Tuple {
+        return emit(l, {op = .Load, type = t}, res_slots[0])
+    }
+    res_vals := make([]ir.Value, len(res_types), context.temp_allocator)
+    for rt, i in res_types {
+        res_vals[i] = emit(l, {op = .Load, type = rt}, res_slots[i])
+    }
+    return emit(l, {op = .Make_Tuple, type = t}, ..res_vals)
 }
 
 // The Type value of t.

@@ -31,6 +31,7 @@ Options :: struct {
     no_warnings:        bool,          // suppress all compiler warnings
     warnings_as_errors: bool,          // treat warnings as errors (-Werror)
     expand_smi:         bool,          // expand a standalone .smi file without binding an impl
+    explain_call:       string,        // record call resolution details for calls to this name
     source_allocator:   mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:    mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
     timings:            ^Timings,      // optional per-phase timing collector
@@ -319,6 +320,24 @@ Tail_Param :: struct {
     span:  source.Span, // the argument
 }
 
+Run_Reason :: enum u8 {
+    Constant,          // constant or expression #run
+    Assert,            // #assert
+    Global_Init,       // global initializer
+    Insert,            // #insert
+    Modify,            // #modify
+    Build_Metaprogram, // file-scope #run statement
+}
+
+RUN_REASON_NAMES := [Run_Reason]string{
+    .Constant          = "constant",
+    .Assert            = "#assert",
+    .Global_Init       = "global initializer",
+    .Insert            = "#insert",
+    .Modify            = "#modify",
+    .Build_Metaprogram = "build metaprogram",
+}
+
 // A #run, or the initializer of a global that is not constant. The code is the body of info.lit,
 // a procedure literal made by the checker: () -> result. For #run expr the body is "return expr;".
 Run_Info :: struct {
@@ -326,6 +345,7 @@ Run_Info :: struct {
     file:       ^source.Source_File,
     info:       ^Proc_Info,  // the code; not in Checked_File.procs
     result:     ^types.Type, // void for #run { }
+    reason:     Run_Reason,
     state:      Run_State,
     value:      Value,        // the result when it is a constant
     data:       ^Run_Data,    // the result when it is not a constant
@@ -471,6 +491,7 @@ Checked_File :: struct {
     libraries:        [dynamic]^Library,
     runs:             map[^ast.Node]^Run_Info,           // #run directives and global initializers that run
     codes:            [dynamic]Code_Value,               // by Code handle - 1
+    explanations:     [dynamic]Call_Explanation,         // recorded when Options.explain_call is set
     quotes:           map[^ast.Directive]Code_Handle,    // the template of each #code
     inserts:          map[^ast.Directive][]^ast.Node,    // the code of each #insert
     expansions:       map[^ast.Call]^Expansion,          // the calls of #expand procedures
@@ -507,6 +528,7 @@ Check_Context :: struct {
     return_expansion:    ^Expansion,     // the expansion that plain 'return' targets, or nil for the enclosing proc
     selector_base:       ^ast.Node,      // the left side of the selector that is checked now
     caller_scope_arg:    ^ast.Node,      // the argument expression checked for a #caller_scope parameter
+    run_reason:          Run_Reason,     // why the #run currently being checked is running
 }
 
 @(private)
@@ -535,7 +557,9 @@ Checker :: struct {
     memory_mod:            ^Module, // the prelude module Memory
     prelude_mods:          [dynamic]^Module,
     prelude_root:          string, // the standard modules directory with the Prelude folder
+    root_file:             ^source.Source_File,
     root_file_scope:       ^Scope,
+    active_explain:        ^Explain_Candidate,
     // Out-of-order wait/resume scheduler state.
     tasks:                 [dynamic]^Task,
     ready_decls:           [dynamic]^Task,
@@ -678,6 +702,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         out_diags           = diags,
         out                 = out,
         opts                = opts,
+        root_file           = file,
         timings             = opts.timings,
         search_paths        = build_search_paths(file.path, opts),
         source_allocator    = src_alloc,
