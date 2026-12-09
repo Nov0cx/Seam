@@ -1,0 +1,84 @@
+// suite: llvm-only
+// Core assert and log with custom context handlers.
+
+Core :: #import "Core";
+
+LogCapture :: struct {
+    Out: Core.StringBuilder;
+}
+
+captureLog :: (message: string, level: Core.LogLevel, data: *void) {
+    cap := cast(*LogCapture) data;
+    Core.print(*cap.Out, "[%] %\n", level, message);
+}
+
+lastAssertMsg:  string;
+lastAssertLine: s64;
+assertCount:    s64;
+
+captureAssert :: (loc: SourceCodeLocation, message: string) {
+    assertCount += 1;
+    lastAssertLine = loc.LineNumber;
+    // Copy out of temp storage so it survives tempRewind in assert.
+    b: Core.StringBuilder;
+    Core.builderAppend(*b, message);
+    lastAssertMsg = Core.builderStringView(*b);
+}
+
+testPushLogger :: (cap: *LogCapture) {
+    Core.pushLogger(Core.Logger.{ captureLog, cast(*void) cap, .Debug });
+    Core.logDebug("debug %", 1);
+}
+
+main :: () {
+    // Custom logger with MinLevel = .Info.
+    cap: LogCapture;
+    defer Core.builderFree(*cap.Out);
+
+    infoLogger := Core.Logger.{ captureLog, cast(*void) *cap, .Info };
+    Core.withLogger(infoLogger) {
+        Core.logDebug("hidden");
+        Core.log("hello %", "world");
+        Core.logInfo("count=%", 7);
+        Core.logWarning("warn 100\%");
+        Core.logError("err %", 404);
+        testPushLogger(*cap);
+        Core.logDebug("hidden again");
+    }
+    print("%", Core.builderStringView(*cap.Out));
+
+    // Custom AssertionFailed handler.
+    oldAssert := context.AssertionFailed;
+    context.AssertionFailed = captureAssert;
+    defer context.AssertionFailed = oldAssert;
+
+    Core.assert(true);
+    Core.assert(true, "not triggered");
+    Core.assert(true, "not triggered %", 1);
+    print("pass_count=%\n", assertCount);
+
+    Core.assert(false);
+    print("a1=% line_ok=% msg='%'\n", assertCount, lastAssertLine > 0, lastAssertMsg);
+
+    Core.assert(false, "bad state");
+    print("a2=% line_ok=% msg='%'\n", assertCount, lastAssertLine > 0, lastAssertMsg);
+    free(cast(*void) lastAssertMsg.Data, lastAssertMsg.Count);
+
+    Core.assert(false, "expected %, got % (100\%)", 10, 20);
+    print("a3=% msg='%'\n", assertCount, lastAssertMsg);
+    free(cast(*void) lastAssertMsg.Data, lastAssertMsg.Count);
+
+    resetTemporaryStorage();
+}
+
+/* expected
+[Info] hello world
+[Info] count=7
+[Warning] warn 100%
+[Error] err 404
+[Debug] debug 1
+pass_count=0
+a1=1 line_ok=true msg=''
+a2=2 line_ok=true msg='bad state'
+a3=3 msg='expected 10, got 20 (100%)'
+*/

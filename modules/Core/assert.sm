@@ -1,0 +1,77 @@
+// Runtime assertions with context.AssertionFailed (zlib license, see LICENSE-ZLIB).
+
+AssertionProc :: #type (loc: SourceCodeLocation, message: string);
+
+#add_context AssertionFailed: AssertionProc = defaultAssertionFailed;
+
+defaultAssertionFailed :: (loc: SourceCodeLocation, message: string) #cold {
+    mark := tempMark();
+    defer tempRewind(mark);
+    b: StringBuilder;
+    builderInit(*b, 128, TEMP);
+    if loc.FullyPathedFilename.Count > 0 {
+        formatToBuilder(*b, "%:%:%: ", loc.FullyPathedFilename, loc.LineNumber, loc.CharacterNumber);
+    }
+    if message.Count > 0 {
+        formatToBuilder(*b, "assertion failed: %\n", message);
+    } else {
+        builderAppend(*b, "assertion failed\n");
+    }
+    writeStderr(builderStringView(*b));
+    exitProcess(1);
+}
+
+assert :: (condition: bool, message: string = "", loc := #caller_location) {
+    if #unlikely !condition  assertFailSimple(loc, message);
+}
+
+assert :: (condition: bool, format: string, first: Any, rest: ..Any) {
+    if #unlikely !condition  assertFailFormatted(format, first, ..rest);
+}
+
+#scope_file
+
+assertFailSimple :: (loc: SourceCodeLocation, message: string) #cold {
+    mark := tempMark();
+    defer tempRewind(mark);
+    b: StringBuilder;
+    builderInit(*b, message.Count + 16, TEMP);
+    formatToBuilder(*b, message);
+    msg := builderStringView(*b);
+    if context.AssertionFailed != null  context.AssertionFailed(loc, msg);
+    else                                defaultAssertionFailed(loc, msg);
+}
+
+assertFailFormatted :: (format: string, first: Any, rest: ..Any) #cold {
+    mark := tempMark();
+    defer tempRewind(mark);
+    b: StringBuilder;
+    builderInit(*b, format.Count + 32, TEMP);
+    argIndex: s64 = 0;
+    chunkStart: s64 = 0;
+    for i: 0..<format.Count {
+        ch := format[i];
+        if ch == 37 { // '%'
+            if i > chunkStart  builderAppend(*b, format[chunkStart..<i]);
+            if argIndex == 0 {
+                formatValue(*b, first);
+                argIndex = 1;
+            } else if argIndex - 1 < rest.Count {
+                formatValue(*b, rest[argIndex - 1]);
+                argIndex += 1;
+            } else {
+                builderAppendByte(*b, 37);
+            }
+            chunkStart = i + 1;
+        } else if ch == 0x10 {
+            if i > chunkStart  builderAppend(*b, format[chunkStart..<i]);
+            builderAppendByte(*b, 37);
+            chunkStart = i + 1;
+        }
+    }
+    if chunkStart < format.Count  builderAppend(*b, format[chunkStart..<format.Count]);
+    loc: SourceCodeLocation;
+    msg := builderStringView(*b);
+    if context.AssertionFailed != null  context.AssertionFailed(loc, msg);
+    else                                defaultAssertionFailed(loc, msg);
+}

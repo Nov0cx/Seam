@@ -1,0 +1,120 @@
+// Shared hashing: wyhash for strings/bytes and direct mix for integer keys
+// (zlib license, see LICENSE-ZLIB).
+
+wyhash :: (data: *u8, len: s64) -> u64 {
+    seed := WY_S0 ^ wymix(WY_S0, WY_S1);
+    p := data;
+    a: u64 = 0;
+    b: u64 = 0;
+    if len <= 16 {
+        if len >= 4 {
+            shift := (len >> 3) << 2;
+            a = (wyr4(p) << 32) | wyr4(p + shift);
+            b = (wyr4(p + len - 4) << 32) | wyr4(p + len - 4 - shift);
+        } else if len > 0 {
+            a = wyr3(p, len);
+        }
+    } else {
+        i := len;
+        if i > 48 {
+            see1 := seed;
+            see2 := seed;
+            for i > 48 {
+                seed = wymix(wyr8(p) ^ WY_S1, wyr8(p + 8) ^ seed);
+                see1 = wymix(wyr8(p + 16) ^ WY_S2, wyr8(p + 24) ^ see1);
+                see2 = wymix(wyr8(p + 32) ^ WY_S3, wyr8(p + 40) ^ see2);
+                p += 48;
+                i -= 48;
+            }
+            seed ^= see1 ^ see2;
+        }
+        for i > 16 {
+            seed = wymix(wyr8(p) ^ WY_S1, wyr8(p + 8) ^ seed);
+            i -= 16;
+            p += 16;
+        }
+        a = wyr8(p + i - 16);
+        b = wyr8(p + i - 8);
+    }
+    a ^= WY_S1;
+    b ^= seed;
+    lo, hi := wymum(a, b);
+    return wymix(lo ^ WY_S0 ^ cast(u64) len, hi ^ WY_S1);
+}
+
+mixU64 :: (x: u64) -> u64 #force_inline {
+    h := x * 0x9E37_79B9_7F4A_7C15;
+    h ^= h >> 32;
+    h *= 0xBF58_476D_1CE4_E5B9;
+    h ^= h >> 31;
+    return h;
+}
+
+hashKey :: (key: $K) -> u64 #force_inline {
+    #if K == string {
+        return wyhash(key.Data, key.Count);
+    } else #if K == s64 || K == u64 || K == s32 || K == u32 || K == s16 || K == u16 || K == s8 || K == u8 {
+        return mixU64(cast(u64) key);
+    } else #if K == bool {
+        return mixU64(ifx key then cast(u64) 1 else cast(u64) 0);
+    } else {
+        ti := typeInfo(K);
+        for ti.Type == .Distinct {
+            ti = (cast(*TypeInfoDistinct) ti).BaseType;
+        }
+        if ti.Type == .String {
+            s := (cast(*string) *key).*;
+            return wyhash(s.Data, s.Count);
+        }
+        if ti.Type == .Integer || ti.Type == .Enum || ti.Type == .Pointer || ti.Type == .Bool {
+            sz := sizeOf(K);
+            if sz == 8  return mixU64((cast(*u64) *key).*);
+            if sz == 4  return mixU64(cast(u64) (cast(*u32) *key).*);
+            if sz == 2  return mixU64(cast(u64) (cast(*u16) *key).*);
+            if sz == 1  return mixU64(cast(u64) (cast(*u8) *key).*);
+        }
+        return wyhash(cast(*u8) *key, sizeOf(K));
+    }
+}
+
+#scope_file
+#no_warnings("unused_private");
+
+WY_S0 :: cast(u64) 0xa076_1d64_78bd_642f;
+WY_S1 :: cast(u64) 0xe703_7ed1_a0b4_28db;
+WY_S2 :: cast(u64) 0x8ebc_6af0_9c88_c6e3;
+WY_S3 :: cast(u64) 0x5899_65cc_7537_4cc3;
+
+wymum :: (a: u64, b: u64) -> u64, u64 #force_inline {
+    aLo := a & 0xFFFF_FFFF;
+    aHi := a >> 32;
+    bLo := b & 0xFFFF_FFFF;
+    bHi := b >> 32;
+
+    p0 := aLo * bLo;
+    p1 := aLo * bHi;
+    p2 := aHi * bLo;
+    p3 := aHi * bHi;
+
+    mid := (p0 >> 32) + (p1 & 0xFFFF_FFFF) + (p2 & 0xFFFF_FFFF);
+    lo  := (p0 & 0xFFFF_FFFF) | (mid << 32);
+    hi  := p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    return lo, hi;
+}
+
+wymix :: (a: u64, b: u64) -> u64 #force_inline {
+    lo, hi := wymum(a, b);
+    return lo ^ hi;
+}
+
+wyr4 :: (p: *u8) -> u64 #force_inline {
+    return cast(u64) (cast(*u32) p).*;
+}
+
+wyr8 :: (p: *u8) -> u64 #force_inline {
+    return (cast(*u64) p).*;
+}
+
+wyr3 :: (p: *u8, k: s64) -> u64 #force_inline {
+    return (cast(u64) p.* << 16) | (cast(u64) (p + (k >> 1)).* << 8) | cast(u64) (p + k - 1).*;
+}

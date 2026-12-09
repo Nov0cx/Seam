@@ -337,7 +337,7 @@ Release packages
 
 ### Phase 1 open issues
 
-- [ ] `Context` has `ThreadIndex` and the `Memory` fields `Allocator`, `TemporaryStorage` and `AllocLocation`. The `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
+- [x] `Context` has `ThreadIndex` and the `Memory` fields `Allocator`, `TemporaryStorage` and `AllocLocation`. The `Core` step (Standard modules, after phase 3) adds `Logger` and `AssertionFailed` (design document, "The context").
 - [x] Dynamic arrays allocate through their `Allocator` field (`growArray` and `freeArray` in the `Memory` module), not through the C runtime. An unset allocator becomes `context.Allocator` at the first growth.
 - [x] `#run` of code that uses a constant with a type error panics in lowering (`slot s0 has invalid type`): `BAD :: cast(*void) true;` used in a procedure that a `#run` calls. Fix: a body that names a failed declaration fails, so the `#run` does not start.
 - [x] A procedure type with parameters in a declaration does not parse: `f: (s32) #c_call = p;` parses `(s32)` as a parenthesized expression. `f: () #c_call` and `#type (code: s32) #c_call` work.
@@ -455,7 +455,7 @@ Release packages
 
 Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
-- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
+- [x] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...

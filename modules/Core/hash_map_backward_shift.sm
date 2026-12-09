@@ -1,0 +1,244 @@
+// HashMap (BackwardShift): single-allocation linear probing with backward-shift deletion
+// (no tombstones) and 7-bit H2 tags (zlib license, see LICENSE-ZLIB).
+
+HashMap :: struct ($K: Type, $V: Type) {
+    Buffer:     *void;
+    BufferSize: s64;
+    Ctrl:       *u8;
+    Keys:       *K;
+    Values:     *V;
+    Count:      s64;
+    Capacity:   s64;
+    Allocator:  Allocator;
+}
+
+hashMapInit :: (m: *HashMap($K, $V), capacity: s64 = 0, allocator := context.Allocator) {
+    m.Allocator = allocator;
+    if capacity > 0  hashMapReserve(m, capacity);
+}
+
+hashMapFree :: (m: *HashMap($K, $V)) {
+    if m.Buffer != null && m.Allocator.Proc != null {
+        free(m.Buffer, m.BufferSize, m.Allocator);
+    }
+    alloc := m.Allocator;
+    empty: HashMap(K, V);
+    m.* = empty;
+    m.Allocator = alloc;
+}
+
+hashMapClear :: (m: *HashMap($K, $V)) {
+    if m.Capacity > 0 {
+        words := cast(*u64) m.Ctrl;
+        wordCount := m.Capacity >> 3;
+        for i: 0..<wordCount {
+            (words + i).* = 0;
+        }
+    }
+    m.Count = 0;
+}
+
+hashMapReserve :: (m: *HashMap($K, $V), minCapacity: s64) {
+    if minCapacity <= 0  return;
+    needed := (minCapacity * 10 + 6) / 7;
+    if needed <= m.Capacity  return;
+    rehash(m, nextPow2(needed));
+}
+
+// Inserts or updates key -> value. Returns true when a new key was inserted.
+hashMapSet :: (m: *HashMap($K, $V), key: K, value: V) -> bool {
+    if m.Capacity == 0 {
+        rehash(m, 16);
+    } else if (m.Count + 1) * 10 >= m.Capacity * 7 {
+        rehash(m, m.Capacity * 2);
+    }
+
+    h := hashKey(key);
+    tag := cast(u8) (0x80 | (h >> 57));
+    mask := cast(u64) (m.Capacity - 1);
+    idx := cast(s64) (h & mask);
+
+    for true {
+        c := (m.Ctrl + idx).*;
+        if c == 0 {
+            (m.Ctrl + idx).*   = tag;
+            (m.Keys + idx).*   = key;
+            (m.Values + idx).* = value;
+            m.Count += 1;
+            return true;
+        }
+        if c == tag && (m.Keys + idx).* == key {
+            (m.Values + idx).* = value;
+            return false;
+        }
+        idx = cast(s64) ((cast(u64) idx + 1) & mask);
+    }
+    return false;
+}
+
+hashMapGetPtr :: (m: *HashMap($K, $V), key: K) -> *V {
+    if m.Count == 0 || m.Capacity == 0  return null;
+
+    h := hashKey(key);
+    tag := cast(u8) (0x80 | (h >> 57));
+    mask := cast(u64) (m.Capacity - 1);
+    idx := cast(s64) (h & mask);
+
+    for true {
+        c := (m.Ctrl + idx).*;
+        if c == 0  return null;
+        if c == tag && (m.Keys + idx).* == key {
+            return m.Values + idx;
+        }
+        idx = cast(s64) ((cast(u64) idx + 1) & mask);
+    }
+    return null;
+}
+
+hashMapGet :: (m: *HashMap($K, $V), key: K) -> V, bool {
+    p := hashMapGetPtr(m, key);
+    if p == null {
+        zero: V;
+        return zero, false;
+    }
+    return p.*, true;
+}
+
+hashMapContains :: (m: *HashMap($K, $V), key: K) -> bool {
+    return hashMapGetPtr(m, key) != null;
+}
+
+hashMapRemove :: (m: *HashMap($K, $V), key: K) -> bool {
+    if m.Count == 0 || m.Capacity == 0  return false;
+
+    h := hashKey(key);
+    tag := cast(u8) (0x80 | (h >> 57));
+    mask := cast(u64) (m.Capacity - 1);
+    idx := cast(s64) (h & mask);
+
+    for true {
+        c := (m.Ctrl + idx).*;
+        if c == 0  return false;
+        if c == tag && (m.Keys + idx).* == key {
+            hole := idx;
+            next := cast(s64) ((cast(u64) hole + 1) & mask);
+            for (m.Ctrl + next).* != 0 {
+                home := cast(s64) (hashKey((m.Keys + next).*) & mask);
+                distHole := (cast(u64) (hole - home)) & mask;
+                distNext := (cast(u64) (next - home)) & mask;
+                if distHole < distNext {
+                    (m.Ctrl + hole).*   = (m.Ctrl + next).*;
+                    (m.Keys + hole).*   = (m.Keys + next).*;
+                    (m.Values + hole).* = (m.Values + next).*;
+                    hole = next;
+                }
+                next = cast(s64) ((cast(u64) next + 1) & mask);
+            }
+            (m.Ctrl + hole).* = 0;
+            m.Count -= 1;
+            return true;
+        }
+        idx = cast(s64) ((cast(u64) idx + 1) & mask);
+    }
+    return false;
+}
+
+operator [] :: (m: HashMap($K, $V), key: K) -> V {
+    local := m;
+    val, _ := hashMapGet(*local, key);
+    return val;
+}
+
+operator []= :: (m: *HashMap($K, $V), key: K, value: V) {
+    hashMapSet(m, key, value);
+}
+
+forExpansion :: (m: *HashMap($K, $V), body: Code, flags: ForFlags) #expand {
+    #if (flags & .Reverse) != 0 {
+        for < i: 0..<m.Capacity {
+            if (m.Ctrl + i).* == 0  continue;
+            #if (flags & .Pointer) != 0 {
+                `it := m.Values + i;
+            } else {
+                `it := (m.Values + i).*;
+            }
+            `itIndex := (m.Keys + i).*;
+            #insert body;
+        }
+    } else {
+        for i: 0..<m.Capacity {
+            if (m.Ctrl + i).* == 0  continue;
+            #if (flags & .Pointer) != 0 {
+                `it := m.Values + i;
+            } else {
+                `it := (m.Values + i).*;
+            }
+            `itIndex := (m.Keys + i).*;
+            #insert body;
+        }
+    }
+}
+
+#scope_file
+#no_warnings("unused_private");
+
+alignUp :: (offset: s64, alignment: s64) -> s64 #force_inline {
+    a := ifx alignment > 0 then alignment else 1;
+    return (offset + a - 1) & ~(a - 1);
+}
+
+nextPow2 :: (n: s64) -> s64 {
+    p: s64 = 16;
+    for p < n  p <<= 1;
+    return p;
+}
+
+rehash :: (m: *HashMap($K, $V), newCap: s64) {
+    if m.Allocator.Proc == null  m.Allocator = context.Allocator;
+
+    oldBuf     := m.Buffer;
+    oldBufSize := m.BufferSize;
+    oldCtrl    := m.Ctrl;
+    oldKeys    := m.Keys;
+    oldValues  := m.Values;
+    oldCap     := m.Capacity;
+
+    kAlign := alignOf(K);
+    vAlign := alignOf(V);
+    maxAlign: s64 = 8;
+    if kAlign > maxAlign  maxAlign = kAlign;
+    if vAlign > maxAlign  maxAlign = vAlign;
+
+    keysOff := alignUp(newCap, kAlign);
+    valsOff := alignUp(keysOff + newCap * sizeOf(K), vAlign);
+    totalBytes := valsOff + newCap * sizeOf(V);
+
+    // alloc returns zeroed memory, so Ctrl is already all 0 (empty).
+    buf := alloc(totalBytes, maxAlign, m.Allocator);
+    base := cast(*u8) buf;
+    m.Buffer     = buf;
+    m.BufferSize = totalBytes;
+    m.Ctrl       = base;
+    m.Keys       = cast(*K) (base + keysOff);
+    m.Values     = cast(*V) (base + valsOff);
+    m.Capacity   = newCap;
+    m.Count      = 0;
+
+    mask := cast(u64) (newCap - 1);
+    for i: 0..<oldCap {
+        c := (oldCtrl + i).*;
+        if c == 0  continue;
+        key := (oldKeys + i).*;
+        h := hashKey(key);
+        idx := cast(s64) (h & mask);
+        for (m.Ctrl + idx).* != 0 {
+            idx = cast(s64) ((cast(u64) idx + 1) & mask);
+        }
+        (m.Ctrl + idx).*   = c;
+        (m.Keys + idx).*   = key;
+        (m.Values + idx).* = (oldValues + i).*;
+        m.Count += 1;
+    }
+
+    if oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
+}

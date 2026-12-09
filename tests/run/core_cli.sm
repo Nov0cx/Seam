@@ -1,0 +1,118 @@
+// suite: llvm-only
+// Core CLI: reflection-based command-line parsing and usage generation.
+
+Core :: #import "Core";
+
+BuildMode :: enum {
+    Debug;
+    Release;
+}
+
+Port :: #type,distinct u16;
+
+Options :: struct {
+    OutputFile: string     = "a.out" @short("o") @help("Output file path");
+    Verbose:    bool                 @short("v") @help("Verbose logging");
+    Jobs:       s64        = 4       @short("j") @help("Parallel jobs");
+    Scale:      f64        = 1.0     @help("Scale factor");
+    Port:       Port       = 8080    @name("port") @help("Listen port");
+    Mode:       BuildMode  = .Debug  @help("Build mode");
+    Include:    [..] string          @short("I") @help("Include dir");
+    Input:      string               @positional @required @help("Input file");
+    Extra:      [..] string          @positional @help("Extra files");
+}
+
+main :: () {
+    // 1. Full valid parse.
+    opts: Options;
+    defer arrayFree(*opts.Include);
+    defer arrayFree(*opts.Extra);
+
+    args1 := [16] string.[
+        "--output-file=app.exe",
+        "-v",
+        "-j", "16",
+        "--scale", "2.5",
+        "--port", "9090",
+        "--mode", "release",
+        "-I", "inc1",
+        "-I=inc2",
+        "main.sm",
+        "a.sm",
+        "b.sm"
+    ];
+    r1 := Core.cliParse(*opts, args1[0..<args1.Count]);
+    defer Core.cliResultFree(*r1);
+    print("ok=% out=% v=% j=% s=% p=% m=% inc=% in=% extra=%\n",
+        r1.Ok, opts.OutputFile, opts.Verbose, opts.Jobs, opts.Scale,
+        cast(u16) opts.Port, opts.Mode, Core.tprint("%", opts.Include),
+        opts.Input, Core.tprint("%", opts.Extra));
+
+    // 2. --no-verbose and -- separator.
+    opts2: Options;
+    opts2.Verbose = true;
+    defer arrayFree(*opts2.Include);
+    defer arrayFree(*opts2.Extra);
+
+    args2 := [3] string.[ "--no-verbose", "--", "--literal-file" ];
+    r2 := Core.cliParse(*opts2, args2[0..<args2.Count]);
+    defer Core.cliResultFree(*r2);
+    print("neg=% v=% in=%\n", r2.Ok, opts2.Verbose, opts2.Input);
+
+    // 3. Help request.
+    opts3: Options;
+    args3 := [1] string.[ "--help" ];
+    r3 := Core.cliParse(*opts3, args3[0..<args3.Count]);
+    defer Core.cliResultFree(*r3);
+    print("help=% req=%\n", r3.Ok, r3.HelpRequested);
+
+    // 4. Error cases: unknown flag, bad int, overflow u16, missing required.
+    opts4: Options;
+    a4 := [1] string.[ "--bogus" ];
+    r4 := Core.cliParse(*opts4, a4[0..<a4.Count]);
+    defer Core.cliResultFree(*r4);
+    print("e1=%:%\n", r4.Ok, r4.Error);
+
+    a5 := [3] string.[ "--jobs", "abc", "x.sm" ];
+    r5 := Core.cliParse(*opts4, a5[0..<a5.Count]);
+    defer Core.cliResultFree(*r5);
+    print("e2=%:%\n", r5.Ok, r5.Error);
+
+    a6 := [3] string.[ "--port", "70000", "x.sm" ];
+    r6 := Core.cliParse(*opts4, a6[0..<a6.Count]);
+    defer Core.cliResultFree(*r6);
+    print("e3=%:%\n", r6.Ok, r6.Error);
+
+    a7 := [1] string.[ "-v" ];
+    r7 := Core.cliParse(*opts4, a7[0..<a7.Count]);
+    defer Core.cliResultFree(*r7);
+    print("e4=%:%\n", r7.Ok, r7.Error);
+
+    // 5. Usage text.
+    usage := Core.cliUsage(Options, "seam");
+    defer free(cast(*void) usage.Data, usage.Count);
+    print("%", usage);
+
+    resetTemporaryStorage();
+}
+
+/* expected
+ok=true out=app.exe v=true j=16 s=2.5 p=9090 m=Release inc=[inc1, inc2] in=main.sm extra=[a.sm, b.sm]
+neg=true v=false in=--literal-file
+help=true req=true
+e1=false:unknown option: --bogus
+e2=false:invalid value 'abc' for option --jobs
+e3=false:invalid value '70000' for option --port
+e4=false:missing required argument: input
+Usage: seam [options] <input> [extra...]
+
+Options:
+  -o, --output-file <string>  Output file path
+  -v, --verbose  Verbose logging
+  -j, --jobs <int>  Parallel jobs
+  --scale <float>  Scale factor
+  --port <int>  Listen port
+  --mode <BuildMode>  Build mode
+  -I, --include <string>  Include dir
+  -h, --help  Show this help message
+*/
