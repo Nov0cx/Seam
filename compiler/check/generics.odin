@@ -30,8 +30,9 @@ Poly_Struct_Param :: struct {
 }
 
 Poly_Struct_Instance :: struct {
-    args: []Poly_Arg,
-    type: ^types.Type,
+    args:    []Poly_Arg,
+    type:    ^types.Type,
+    members: []^ast.Node,
 }
 
 Poly_Struct_Template :: struct {
@@ -647,9 +648,11 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
         return types.t_invalid
     }
     existing: ^types.Type
-    for inst in tmpl.instances {
+    inst_idx := -1
+    for inst, i in tmpl.instances {
         if poly_args_equal(inst.args, args) {
             existing = inst.type
+            inst_idx = i
             break
         }
     }
@@ -680,6 +683,7 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
         }
         t.file = tmpl.file
         t.span = tmpl.span
+        inst_idx = len(tmpl.instances)
         append(&tmpl.instances, Poly_Struct_Instance{args = args, type = t})
         c.poly_struct_origins[t] = Poly_Struct_Origin{tmpl = tmpl, args = args}
     }
@@ -702,8 +706,12 @@ instantiate_poly_struct :: proc(c: ^Checker, tmpl: ^Poly_Struct_Template, args: 
         c.in_poly_sig = saved_poly_sig
     }
 
-    err_before     := c.diags.error_count
-    cloned_members := ast.clone_nodes(tmpl.node.members, hook = hygiene_hook(c))
+    err_before := c.diags.error_count
+    cloned_members := tmpl.instances[inst_idx].members
+    if cloned_members == nil {
+        cloned_members = ast.clone_nodes(tmpl.node.members, c.parse_allocator, hook = hygiene_hook(c))
+        tmpl.instances[inst_idx].members = cloned_members
+    }
     fields         := make([dynamic]types.Field)
     defaults       := make([dynamic]Pending_Field_Default, context.temp_allocator)
     used_names     := make(map[string]bool, context.temp_allocator)

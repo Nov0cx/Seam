@@ -10,6 +10,7 @@ import "core:strings"
 import "core:time"
 
 import "seam:compiler/ast"
+import "seam:compiler/check"
 import "seam:compiler/codegen"
 import "seam:compiler/diag"
 import "seam:compiler/ir"
@@ -27,6 +28,8 @@ commands:
     parse <file>        print the syntax tree of a file
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
     typecheck <file>    parse and type check a program
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    expand <file>       print a program or interface (.smi) after #insert and macros
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     ir <file>           print the Seam IR of a program
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
@@ -225,6 +228,35 @@ run :: proc(args: []string) -> int {
         if timings.enabled {
             timings.total = time.tick_since(total_start)
         }
+    case "expand":
+        path, paths, warns, show_timings, ok := parse_program_args(command, args[2:])
+        if !ok {
+            return 2
+        }
+        timings.enabled = show_timings
+        if timings.enabled {
+            total_start = time.tick_now()
+        }
+        file, loaded := load_timed(path, &timings)
+        if !loaded {
+            return 1
+        }
+        h: workspace.Host
+        def := check_program(&h, file, paths, warns, &timings, expand_smi = strings.has_suffix(path, ".smi"))
+        defer workspace.destroy(&h)
+        expanded: string
+        if workspace.error_count(&h) == 0 && def.checked != nil {
+            expanded = check.expand_to_string(def.checked.root, def.checked)
+        }
+        workspace.complete_all(&h)
+        workspace.write_diagnostics(&h, &diags)
+        add_host_timings(&timings, &h)
+        if timings.enabled {
+            timings.total = time.tick_since(total_start)
+        }
+        if expanded != "" {
+            fmt.print(expanded)
+        }
     case "ir", "lir":
         path, paths, warns, show_timings, ok := parse_program_args(command, args[2:])
         if !ok {
@@ -294,12 +326,13 @@ run :: proc(args: []string) -> int {
 
 // Checks the program in file and completes the workspaces that its #run code makes, without output.
 // The default workspace stays checked, with its syntax tree.
-check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, warns: Warning_Flags, timings: ^Timings) -> ^workspace.Workspace {
+check_program :: proc(h: ^workspace.Host, file: ^source.Source_File, paths: Search_Paths, warns: Warning_Flags, timings: ^Timings, expand_smi := false) -> ^workspace.Workspace {
     workspace.init(h, {
         module_paths       = paths.modules,
         library_paths      = paths.libraries,
         no_warnings        = warns.no_warnings,
         warnings_as_errors = warns.warnings_as_errors,
+        expand_smi         = expand_smi,
         timed              = timings.enabled,
     })
     def := workspace.add_default(h, file)

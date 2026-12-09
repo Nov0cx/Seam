@@ -406,7 +406,10 @@ check_expr_inner :: proc(c: ^Checker, n: ^ast.Node, expected: ^types.Type) -> Op
             if !ok || len(nodes) != 1 {
                 return invalid()
             }
-            return check_expr(c, nodes[0], expected)
+            saved_origin := push_origin(c, .Insert, c.file, v.span)
+            res := check_expr(c, nodes[0], expected)
+            c.origin = saved_origin
+            return res
         }
         if v.name == "unquote" {
             error(c, v.span, "'#unquote' is only allowed inside '#code'")
@@ -3641,9 +3644,27 @@ check_struct_using :: proc(c: ^Checker, u: ^ast.Using, fields: ^[dynamic]types.F
 
 @(private)
 check_struct_members :: proc(c: ^Checker, members: []^ast.Node, fields: ^[dynamic]types.Field, defaults: ^[dynamic]Pending_Field_Default, used_names: ^map[string]bool, is_union: bool, c_layout := false) {
+    saved_file := c.file
+    defer c.file = saved_file
     for m in members {
         if c.yielded {
             return
+        }
+        c.file = saved_file
+        if len(c.out.node_files) > 0 {
+            if f := c.out.node_files[m]; f != nil {
+                c.file = f
+            }
+        }
+        if es, is_es := m.derived.(^ast.Expr_Stmt); is_es {
+            if dir, is_dir := es.expr.derived.(^ast.Directive); is_dir && dir.name == "insert" {
+                if nodes, ok := insert_code(c, dir, expr = false); ok {
+                    saved_origin := push_origin(c, .Insert, c.file, dir.span)
+                    check_struct_members(c, nodes, fields, defaults, used_names, is_union, c_layout)
+                    c.origin = saved_origin
+                }
+                continue
+            }
         }
         if s, is_if := m.derived.(^ast.If); is_if && s.is_static {
             if _, is_switch := s.cond.derived.(^ast.Switch); is_switch {

@@ -30,6 +30,7 @@ Options :: struct {
     no_memory_module:   bool,          // tests: do not load the prelude modules
     no_warnings:        bool,          // suppress all compiler warnings
     warnings_as_errors: bool,          // treat warnings as errors (-Werror)
+    expand_smi:         bool,          // expand a standalone .smi file without binding an impl
     source_allocator:   mem.Allocator, // where loaded Source_Files live (defaults to allocator)
     parse_allocator:    mem.Allocator, // where parsed ASTs of loaded/imported files live (defaults to allocator)
     timings:            ^Timings,      // optional per-phase timing collector
@@ -205,6 +206,7 @@ Entity :: struct {
     written:             bool, // Var: assigned to
     implicit:            bool, // implicit loop variable (it, itIndex)
     suppressed_warnings: Warning_Set,
+    origin:              ^Origin,
     current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
 }
 
@@ -285,6 +287,7 @@ Proc_Info :: struct {
     tail_params:         [dynamic]Tail_Param, // by-reference parameters that #tail calls pass on
     using_aliases:       [dynamic]^Entity,    // members brought into scope by 'using' parameters
     suppressed_warnings: Warning_Set,
+    origin:              ^Origin,
     current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
     used_as_value:       bool,             // referenced as a procedure value (e.g. callback)
     locals:              [dynamic]^Entity, // local variables and constants declared in this procedure
@@ -460,6 +463,8 @@ Checked_File :: struct {
     node_files:       map[^ast.Node]^source.Source_File, // the file of each root of inserted code
     // typeInfo of an interface or an interface instance: the argument node -> its info.
     interface_infos:  map[^ast.Node]Interface_Type_Info_Use,
+    root:             ^ast.File,
+    poly_structs:     map[^ast.Struct_Type]^Poly_Struct_Template,
     table:            types.Table,
 }
 
@@ -479,6 +484,7 @@ Check_Context :: struct {
     c_call_sig:          bool, // checking the parameters of a #c_call procedure
     compile_time_sig:    bool, // checking the parameters of a #compile_time procedure
     suppressed_warnings: Warning_Set,
+    origin:              ^Origin, // active chain of #insert and #expand invocations
     current_insert_dir:  ^ast.Directive, // non-nil while declaring top-level statements of an #insert
     lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
     expansion:           ^Expansion, // the macro expansion that is checked now, or nil
@@ -616,6 +622,8 @@ check_file :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diag
 begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnostics, allocator := context.allocator, opts := Options{}) -> ^Session {
     context.allocator = allocator
     out := new(Checked_File)
+    out.root = root
+    out.poly_structs = make(map[^ast.Struct_Type]^Poly_Struct_Template)
     out.expr_types = make(map[^ast.Node]^types.Type)
     out.converts = make(map[^ast.Node]^types.Type)
     out.type_values = make(map[^ast.Node]^types.Type)
@@ -943,6 +951,7 @@ new_entity :: proc(c: ^Checker, kind: Entity_Kind, name: ^ast.Ident) -> ^Entity 
     e.file = c.file
     e.module = c.module
     e.suppressed_warnings = c.suppressed_warnings
+    e.origin = c.origin
     if c.implicit_idents[name] {
         e.implicit = true
     }
@@ -1017,6 +1026,7 @@ resolve_top_entity :: proc(c: ^Checker, e: ^Entity) {
     c.defer_depth = 0
     c.push_depth = 0
     c.suppressed_warnings = e.suppressed_warnings
+    c.origin = e.origin
     defer c.ctx = saved
 
     d := e.decl
@@ -1215,7 +1225,17 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
                 e.kind = .Poly_Struct
                 e.poly_struct = tmpl
                 e.type = types.t_void
+                c.out.poly_structs[v] = tmpl
             }
+            return
+        }
+        if !v.has_body && c.opts.expand_smi && c.module.is_root {
+            t := v.is_union ? types.new_union(&c.out.table, e.name) : types.new_struct(&c.out.table, e.name)
+            t.opaque_owner = c.module
+            t.file = c.file
+            t.span = e.span
+            e.kind = .Type
+            e.type = t
             return
         }
         t := check_struct_type(c, v, e)
@@ -1226,6 +1246,19 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
         e.kind = .Type
         e.type = t
         return
+    case ^ast.Proc_Type:
+        if c.opts.expand_smi && c.module.is_root {
+            pt := check_proc_type(c, v, is_def = true)
+            if c.yielded {
+                return
+            }
+            lit := ast.new_node(ast.Proc_Lit, v.span, c.parse_allocator)
+            lit.type = v
+            e.kind = .Proc
+            e.proc_lit = lit
+            e.type = pt
+            return
+        }
     case ^ast.Enum_Type:
         t := check_enum_type(c, v, e.name)
         if c.yielded {
@@ -1485,6 +1518,7 @@ check_proc_lit :: proc(c: ^Checker, lit: ^ast.Proc_Lit, name := "") -> ^Proc_Inf
     info.module = c.module
     info.type = ptype
     info.suppressed_warnings = c.suppressed_warnings
+    info.origin = c.origin
     c.out.lits[lit] = info
     mark_check_only(c, info)
 
@@ -1613,7 +1647,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             continue
         }
         if d.name == "default" || d.name == "optional" || d.name == "required_if" || is_lifecycle_directive(d.name) {
-            if c.module == nil || c.module.iface == nil {
+            if c.module == nil || (c.module.iface == nil && !(c.opts.expand_smi && c.module.is_root)) {
                 error(c, d.span, "'#%s' is only allowed on a procedure of an interface file (.smi)", d.name)
             }
             continue
@@ -2140,6 +2174,7 @@ check_proc_body :: proc(c: ^Checker, info: ^Proc_Info) {
     c.push_depth = 0
     c.has_context = !info.type.c_call
     c.suppressed_warnings = info.suppressed_warnings
+    c.origin = info.origin
     clear(&info.tail_params)
     clear(&info.using_aliases)
     clear(&info.locals)
@@ -2249,11 +2284,76 @@ warning :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
     diag.add(c.diags, .Warning, c.file, span, format, ..args)
 }
 
+Origin_Kind :: enum u8 {
+    Insert,
+    Macro,
+}
+
+Origin :: struct {
+    kind:   Origin_Kind,
+    file:   ^source.Source_File,
+    span:   source.Span,
+    name:   string, // macro name for .Macro
+    parent: ^Origin,
+}
+
+@(private)
+make_origin :: proc(c: ^Checker, kind: Origin_Kind, file: ^source.Source_File, span: source.Span, name := "", parent: ^Origin = nil) -> ^Origin {
+    o := new(Origin, c.allocator)
+    o^ = {kind = kind, file = file, span = span, name = name, parent = parent}
+    return o
+}
+
+@(private)
+push_origin :: proc(c: ^Checker, kind: Origin_Kind, file: ^source.Source_File, span: source.Span, name := "") -> ^Origin {
+    prev := c.origin
+    c.origin = make_origin(c, kind, file, span, name, prev)
+    return prev
+}
+
+@(private)
+emit_origin_note :: proc(c: ^Checker, o: ^Origin) {
+    if o == nil || o.file == nil {
+        return
+    }
+    switch o.kind {
+    case .Insert:
+        diag.add(c.diags, .Note, o.file, o.span, "in '#insert' here")
+    case .Macro:
+        diag.add(c.diags, .Note, o.file, o.span, "in the expansion of '%s' here", o.name)
+    }
+}
+
+@(private)
+emit_origin_notes :: proc(c: ^Checker, origin: ^Origin) {
+    for o := origin; o != nil; o = o.parent {
+        emit_origin_note(c, o)
+    }
+}
+
+// Attaches the origin chain to every error appended to c.diags since from_index.
+@(private)
+attach_origin_notes :: proc(c: ^Checker, from_index: int, origin: ^Origin) {
+    if origin == nil || from_index >= len(c.diags.list) {
+        return
+    }
+    added := make([]diag.Diagnostic, len(c.diags.list) - from_index, context.temp_allocator)
+    copy(added, c.diags.list[from_index:])
+    resize(&c.diags.list, from_index)
+    for d in added {
+        append(&c.diags.list, d)
+        if d.severity == .Error {
+            emit_origin_notes(c, origin)
+        }
+    }
+}
+
 error :: proc(c: ^Checker, span: source.Span, format: string, args: ..any) {
     if c.yielded {
         return
     }
     diag.error(c.diags, c.file, span, format, ..args)
+    emit_origin_notes(c, c.origin)
 }
 
 @(private)

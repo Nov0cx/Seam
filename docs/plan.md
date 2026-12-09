@@ -447,18 +447,19 @@ Release packages
 - [x] `#insert(name = code) body`, `#insert(break = break)`
 - [x] `forExpansion` with `*`, `<` and `<=COND`
 - [x] `#insert` in `.smi` files, declarations only; generation before impl checks. The shared type test decides the names of inserted code in the instance, as for `#load`
-- [ ] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
-- [ ] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
-- [ ] give errors at expaned location and at original in the program (see compile time tooling)
+- [x] `SOA` standard library module built with `#insert` and reflection (not a built-in language feature)
+- [x] `seam expand <file>`: the program after `#insert`, macros and generated interfaces; also for `.smi` files
+- [x] give errors at expaned location and at original in the program (see compile time tooling)
 
 ### Standard modules (zlib, after phase 4)
 
 Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
-- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct (maybe move to after metaprogramming)
+- [ ] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
 - [ ] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [ ] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
+- [ ] imporved Testing module
 
 Open issues:
 
@@ -472,7 +473,7 @@ Design document, "Compile-time tooling". It comes with phase 4 and does not bloc
 - [ ] `seam build -profile-run`: time and peak memory of each compile-time block
 - [ ] `seam explain-call <file> <name>`
 - [ ] `compilerReadFile`, `compilerListFiles`, `compilerGetEnv` in the `Compiler` module; the build records the declared inputs
-- [ ] Errors in generated code show the chain of `#insert` and macro invocations
+- [x] Errors in generated code show the chain of `#insert` and macro invocations
 
 ### Stage B done when
 

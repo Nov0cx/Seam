@@ -32,6 +32,7 @@ Host_Options :: struct {
     timed:              bool,             // collect Host.timings
     no_warnings:        bool,             // -no-warnings
     warnings_as_errors: bool,             // -Werror
+    expand_smi:         bool,             // expand a standalone .smi file
 }
 
 Host_Timings :: struct {
@@ -387,6 +388,7 @@ start :: proc(h: ^Host, ws: ^Workspace) {
         library_paths      = h.opts.library_paths,
         no_warnings        = h.opts.no_warnings,
         warnings_as_errors = h.opts.warnings_as_errors,
+        expand_smi         = h.opts.expand_smi && ws == default_workspace(h),
         source_allocator   = h.allocator,
         parse_allocator    = parse_alloc,
     }

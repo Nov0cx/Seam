@@ -1,0 +1,314 @@
+// SOA module: struct-of-arrays containers built with #insert and reflection
+// (zlib license, see LICENSE-ZLIB).
+
+#import "Compiler";
+
+// Fixed-capacity struct-of-arrays: each field F of T becomes 'F: [N] FT;'.
+SOA :: struct ($T: Type, $N: s64) {
+    #insert #run generateFixedSOAFields(T, N);
+}
+
+// Dynamic struct-of-arrays: each field F of T becomes 'F: [] FT;' with length Count.
+DynamicSOA :: struct ($T: Type) {
+    Count:     s64;
+    Allocated: s64;
+    Allocator: Allocator;
+    #insert #run generateDynamicSOAFields(T);
+}
+
+soaGet :: (s: *SOA($T, $N), index: s64) -> T {
+    result: T;
+    #insert #run generateSOAGet(T);
+    return result;
+}
+
+soaSet :: (s: *SOA($T, $N), index: s64, value: T) {
+    #insert #run generateSOASet(T);
+}
+
+soaSwap :: (s: *SOA($T, $N), a: s64, b: s64) {
+    if a == b  return;
+    #insert #run generateSOASwap(T);
+}
+
+operator [] :: (s: SOA($T, $N), index: s64) -> T {
+    result: T;
+    #insert #run generateSOAGet(T);
+    return result;
+}
+
+operator []= :: (s: *SOA($T, $N), index: s64, value: T) {
+    #insert #run generateSOASet(T);
+}
+
+forExpansion :: (s: *SOA($T, $N), body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0, "SOA does not support pointer iteration; iterate over individual field arrays instead";
+    #if (flags & .Reverse) != 0 {
+        for < i: 0..<N {
+            `it      := soaGet(s, i);
+            `itIndex := i;
+            #insert body;
+        }
+    } else {
+        for i: 0..<N {
+            `it      := soaGet(s, i);
+            `itIndex := i;
+            #insert body;
+        }
+    }
+}
+
+soaInit :: (s: *DynamicSOA($T), capacity: s64 = 0, allocator := context.Allocator) {
+    s.Allocator = allocator;
+    if capacity > 0  soaReserve(s, capacity);
+}
+
+soaReserve :: (s: *DynamicSOA($T), newCapacity: s64) {
+    if newCapacity <= s.Allocated  return;
+    if s.Allocator.Proc == null    s.Allocator = context.Allocator;
+    oldCap := s.Allocated;
+    #insert #run generateSOAReserve(T);
+    s.Allocated = newCapacity;
+}
+
+soaAdd :: (s: *DynamicSOA($T), value: T) -> s64 {
+    if s.Count >= s.Allocated {
+        newCap := ifx s.Allocated > 0 then s.Allocated * 2 else 8;
+        soaReserve(s, newCap);
+    }
+    index := s.Count;
+    s.Count += 1;
+    #insert #run generateSOASetCount(T);
+    soaSet(s, index, value);
+    return index;
+}
+
+soaGet :: (s: *DynamicSOA($T), index: s64) -> T {
+    result: T;
+    #insert #run generateSOAGet(T);
+    return result;
+}
+
+soaSet :: (s: *DynamicSOA($T), index: s64, value: T) {
+    #insert #run generateSOASet(T);
+}
+
+soaSwap :: (s: *DynamicSOA($T), a: s64, b: s64) {
+    if a == b  return;
+    #insert #run generateSOASwap(T);
+}
+
+soaClear :: (s: *DynamicSOA($T)) {
+    s.Count = 0;
+    #insert #run generateSOASetCount(T);
+}
+
+soaSwapRemove :: (s: *DynamicSOA($T), index: s64) {
+    last := s.Count - 1;
+    if index != last {
+        #insert #run generateSOACopySlot(T);
+    }
+    s.Count = last;
+    #insert #run generateSOASetCount(T);
+}
+
+soaFree :: (s: *DynamicSOA($T)) {
+    if s.Allocated > 0 && s.Allocator.Proc != null {
+        #insert #run generateSOAFree(T);
+    }
+    s.Count = 0;
+    s.Allocated = 0;
+}
+
+operator [] :: (s: DynamicSOA($T), index: s64) -> T {
+    result: T;
+    #insert #run generateSOAGet(T);
+    return result;
+}
+
+operator []= :: (s: *DynamicSOA($T), index: s64, value: T) {
+    #insert #run generateSOASet(T);
+}
+
+forExpansion :: (s: *DynamicSOA($T), body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0, "DynamicSOA does not support pointer iteration; iterate over individual field arrays instead";
+    #if (flags & .Reverse) != 0 {
+        for < i: 0..<s.Count {
+            `it      := soaGet(s, i);
+            `itIndex := i;
+            #insert body;
+        }
+    } else {
+        for i: 0..<s.Count {
+            `it      := soaGet(s, i);
+            `itIndex := i;
+            #insert body;
+        }
+    }
+}
+
+#scope_file
+
+resizeFieldSlice :: (slice: *[] $E, oldCap: s64, newCap: s64, a: Allocator) {
+    if sizeOf(E) == 0  return;
+    oldBytes := oldCap * sizeOf(E);
+    newBytes := newCap * sizeOf(E);
+    ptr: *void;
+    if slice.*.Data == null {
+        ptr = alloc(newBytes, alignOf(E), a);
+    } else {
+        ptr = resize(slice.*.Data, oldBytes, newBytes, alignOf(E), a);
+    }
+    slice.*.Data = cast(*E) ptr;
+}
+
+freeFieldSlice :: (slice: *[] $E, oldCap: s64, a: Allocator) {
+    if slice.*.Data != null {
+        free(slice.*.Data, oldCap * sizeOf(E), a);
+        slice.*.Data = null;
+    }
+    slice.*.Count = 0;
+}
+
+requireStruct :: (T: Type) -> *TypeInfoStruct #compile_time {
+    info := cast(*TypeInfo) T;
+    if info == null || info.Type != .Struct {
+        compilerReport("SOA requires a struct type");
+        return null;
+    }
+    return cast(*TypeInfoStruct) info;
+}
+
+generateFixedSOAFields :: (T: Type, N: s64) -> Code #compile_time {
+    st := requireStruct(T);
+    if st == null  return #code {};
+    if N < 0 {
+        compilerReport("SOA capacity must be non-negative");
+        return #code {};
+    }
+    stmts: [..] Code;
+    for st.Members {
+        ft   := cast(Type) it.Type;
+        blk  := cast(*CodeBlock) compilerGetNodes(#code { _f: [#unquote(N)] #unquote(ft); });
+        decl := cast(*CodeDeclaration) blk.Statements[0];
+        name := cast(*CodeIdent) decl.Names[0];
+        name.Name = it.Name;
+        arrayAdd(*stmts, compilerGetCode(*decl.Base));
+    }
+    return makeBlock(stmts);
+}
+
+generateDynamicSOAFields :: (T: Type) -> Code #compile_time {
+    st := requireStruct(T);
+    if st == null  return #code {};
+    stmts: [..] Code;
+    for st.Members {
+        ft   := cast(Type) it.Type;
+        blk  := cast(*CodeBlock) compilerGetNodes(#code { _f: [] #unquote(ft); });
+        decl := cast(*CodeDeclaration) blk.Statements[0];
+        name := cast(*CodeIdent) decl.Names[0];
+        name.Name = it.Name;
+        arrayAdd(*stmts, compilerGetCode(*decl.Base));
+    }
+    return makeBlock(stmts);
+}
+
+generateSOAGet :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "result.");
+        addText(*b, it.Name);
+        addText(*b, " = s.");
+        addText(*b, it.Name);
+        addText(*b, "[index];\n");
+    }
+    return cast(string) b;
+}
+
+generateSOASet :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "s.");
+        addText(*b, it.Name);
+        addText(*b, "[index] = value.");
+        addText(*b, it.Name);
+        addText(*b, ";\n");
+    }
+    return cast(string) b;
+}
+
+generateSOASwap :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "{ tmp := s.");
+        addText(*b, it.Name);
+        addText(*b, "[a]; s.");
+        addText(*b, it.Name);
+        addText(*b, "[a] = s.");
+        addText(*b, it.Name);
+        addText(*b, "[b]; s.");
+        addText(*b, it.Name);
+        addText(*b, "[b] = tmp; }\n");
+    }
+    return cast(string) b;
+}
+
+generateSOAReserve :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "resizeFieldSlice(*s.");
+        addText(*b, it.Name);
+        addText(*b, ", oldCap, newCapacity, s.Allocator);\n");
+    }
+    return cast(string) b;
+}
+
+generateSOASetCount :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "s.");
+        addText(*b, it.Name);
+        addText(*b, ".Count = s.Count;\n");
+    }
+    return cast(string) b;
+}
+
+generateSOACopySlot :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "s.");
+        addText(*b, it.Name);
+        addText(*b, "[index] = s.");
+        addText(*b, it.Name);
+        addText(*b, "[last];\n");
+    }
+    return cast(string) b;
+}
+
+generateSOAFree :: (T: Type) -> string #compile_time {
+    st := requireStruct(T);
+    if st == null  return "";
+    b: [..] u8;
+    for st.Members {
+        addText(*b, "freeFieldSlice(*s.");
+        addText(*b, it.Name);
+        addText(*b, ", s.Allocated, s.Allocator);\n");
+    }
+    return cast(string) b;
+}
+
+addText :: (b: *[..] u8, s: string) #compile_time {
+    for 0..<s.Count  arrayAdd(b, s[it]);
+}

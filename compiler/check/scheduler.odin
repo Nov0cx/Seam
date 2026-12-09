@@ -79,6 +79,7 @@ Pending_Run :: struct {
     scope:      ^Scope,
     module:     ^Module,
     suppressed: Warning_Set,
+    origin:     ^Origin,
 }
 
 // The output of the checker so far, for Options.run_eval.
@@ -810,6 +811,7 @@ run_static_if_task :: proc(c: ^Checker, pif: Pending_If) {
     c.loop_depth = 0
     c.defer_depth = 0
     c.suppressed_warnings = pif.suppressed
+    c.origin = pif.origin
 
     taken, ok := check_static_cond(c, pif.node.cond)
     if c.yielded {
@@ -847,6 +849,7 @@ run_run_stmt_task :: proc(c: ^Checker, pr: Pending_Run) {
     c.defer_depth = 0
     c.has_context = false
     c.suppressed_warnings = pr.suppressed
+    c.origin = pr.origin
     if pr.directive.name == "assert" {
         check_static_assert(c, pr.directive)
         return
@@ -871,6 +874,7 @@ run_bare_import_task :: proc(c: ^Checker, imp: Pending_Import) {
     c.loop_depth = 0
     c.defer_depth = 0
     c.suppressed_warnings = imp.suppressed
+    c.origin = imp.origin
 
     target := resolve_import(c, imp.directive)
     if c.yielded {

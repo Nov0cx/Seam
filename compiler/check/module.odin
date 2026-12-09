@@ -66,6 +66,7 @@ Pending_Import :: struct {
     module:          ^Module,
     is_file_private: bool,
     suppressed:      Warning_Set,
+    origin:          ^Origin,
 }
 
 @(private)
@@ -83,6 +84,7 @@ Pending_If :: struct {
     module:          ^Module,
     is_file_private: bool,
     suppressed:      Warning_Set,
+    origin:          ^Origin,
 }
 
 // The absolute path of a file with '/' separators.
@@ -471,6 +473,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                         module          = mod,
                         is_file_private = in_file_scope^,
                         suppressed      = file_suppressed^,
+                        origin          = c.origin,
                     })
                 }
             } else {
@@ -505,7 +508,8 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
             case "assert":
                 enqueue_run_stmt(c, Pending_Run{directive = s, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
             case "interface":
-                if mod.is_root {
+                if mod.is_root && c.opts.expand_smi && is_entry && !in_static_if {
+                } else if mod.is_root {
                     error(c, s.span, "an interface file is checked through an import that binds an impl: '#import \"Name\"(impl = \"Impl\")'")
                 } else if !is_entry || in_static_if || mod.iface == nil || s.span != mod.iface.directive_span {
                     error(c, s.span, "'#interface' is only allowed once, at the start of an interface file (.smi)")
@@ -532,9 +536,10 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                     module          = mod,
                     is_file_private = in_file_scope^,
                     suppressed      = file_suppressed^,
+                    origin          = c.origin,
                 })
             } else if is_dir && d.name == "run" {
-                enqueue_run_stmt(c, Pending_Run{directive = d, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^})
+                enqueue_run_stmt(c, Pending_Run{directive = d, file = c.file, scope = fscope, module = mod, suppressed = file_suppressed^, origin = c.origin})
             } else if is_dir && d.name == "insert" {
                 enqueue_insert(c, Pending_Insert{
                     directive       = d,
@@ -544,6 +549,7 @@ process_file_stmts :: proc(c: ^Checker, stmts: []^ast.Node, mod: ^Module, fscope
                     is_file_private = in_file_scope^,
                     in_static_if    = in_static_if,
                     suppressed      = file_suppressed^,
+                    origin          = c.origin,
                 })
             } else {
                 error(c, stmt.span, "only declarations can be at file scope")

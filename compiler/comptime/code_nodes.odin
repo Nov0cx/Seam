@@ -241,9 +241,10 @@ Code_Origin :: struct {
 Converter :: struct {
     run:   ^Active_Run,
     w:     Machine_Writer,
-    s:     ^check.Session,
-    alloc: mem.Allocator, // the syntax trees
-    span:  source.Span,   // the call
+    s:            ^check.Session,
+    alloc:        mem.Allocator, // the syntax trees
+    source_alloc: mem.Allocator, // strings that outlive the syntax tree (types, IR, debug info)
+    span:         source.Span,   // the call
     err:   string,        // the first error
     base:  ^types.Type,   // CodeNode
     // compilerGetCode: the nodes that are not changed, and the nodes made from each struct.
@@ -256,9 +257,10 @@ converter :: proc(run: ^Active_Run, span: source.Span) -> Converter {
     cv := Converter{
         run   = run,
         w     = machine_writer(run),
-        s     = run.session,
-        alloc = check.session_parse_allocator(run.session),
-        span  = span,
+        s            = run.session,
+        alloc        = check.session_parse_allocator(run.session),
+        source_alloc = check.session_source_allocator(run.session),
+        span         = span,
         base  = check.session_compiler_type(run.session, "CodeNode"),
     }
     cv.same = make(map[uintptr]bool, context.temp_allocator)
@@ -362,7 +364,7 @@ get_string :: proc(cv: ^Converter, addr: uintptr, st: ^types.Type, name: string)
         fail(cv, "the string '%s' of a Code node is not memory of the program", name)
         return ""
     }
-    return strings.clone(string(raw.data[:raw.len]), cv.alloc)
+    return strings.clone(string(raw.data[:raw.len]), cv.source_alloc)
 }
 
 @(private = "file")
@@ -1464,7 +1466,7 @@ string_at :: proc(cv: ^Converter, addr: uintptr) -> string {
         fail(cv, "the string is not memory of the program")
         return ""
     }
-    return strings.clone(string(raw.data[:raw.len]), cv.alloc)
+    return strings.clone(string(raw.data[:raw.len]), cv.source_alloc)
 }
 
 // The literal of the Any at addr.

@@ -256,9 +256,16 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     }
     depth := c.expansion != nil ? c.expansion.depth + 1 : 1
     if depth > MAX_EXPANSION_DEPTH {
-        error(c, v.span, "more than %d nested #expand calls; the expansion does not end", MAX_EXPANSION_DEPTH)
+        diag.error(c.diags, c.file, v.span, "more than %d nested #expand calls; the expansion does not end", MAX_EXPANSION_DEPTH)
         for e := c.expansion; e != nil && e.depth > depth - 4; e = e.parent {
             diag.add(c.diags, .Note, e.parent != nil ? e.parent.info.file : c.proc_info.file, e.call.span, "in the expansion of '%s'", e.name)
+        }
+        outer := c.origin
+        for outer != nil && outer.parent != nil {
+            outer = outer.parent
+        }
+        if outer != nil {
+            emit_origin_note(c, outer)
         }
         c.expansion_overflow = true
         return invalid()
@@ -356,6 +363,8 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     saved_loops     := c.loop_depth
     saved_loop      := c.current_loop
     saved_defers    := c.defer_depth
+    saved_origin    := push_origin(c, .Macro, c.file, v.span, exp.name)
+    exp_origin      := c.origin
     c.expansion = exp
     c.return_expansion = exp
     c.loop_depth = 0
@@ -368,17 +377,17 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     c.loop_depth = saved_loops
     c.current_loop = saved_loop
     c.defer_depth = saved_defers
+    c.origin = saved_origin
     if c.yielded {
         return invalid()
     }
     if len(exp.results) > 0 && !terminates_list(c, exp.body, exp) {
         diag.error(c.diags, info.file, {info.lit.body.span.hi - 1, info.lit.body.span.hi}, "the #expand procedure '%s' does not return a value on every path", exp.name)
+        emit_origin_notes(c, exp_origin)
     }
     if c.diags.error_count != errors {
-        // An expansion that does not end has its notes already.
-        if !c.expansion_overflow || depth == 1 {
+        if c.expansion_overflow && depth == 1 {
             c.expansion_overflow = false
-            diag.add(c.diags, .Note, c.file, v.span, "in the expansion of '%s' here", exp.name)
         }
         return invalid()
     }

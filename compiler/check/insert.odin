@@ -419,6 +419,11 @@ session_parse_allocator :: proc(s: ^Session) -> mem.Allocator {
     return s.checker.parse_allocator
 }
 
+// The allocator of source text (and strings referenced by types/IR/debug info) of a session.
+session_source_allocator :: proc(s: ^Session) -> mem.Allocator {
+    return s.checker.source_allocator
+}
+
 // The file of node n of inserted code, or nil.
 session_node_file :: proc(s: ^Session, n: ^ast.Node) -> ^source.Source_File {
     return s.checker.out.node_files[n]
@@ -820,7 +825,11 @@ parse_inserted :: proc(c: ^Checker, d: ^ast.Directive, text: string, expr: bool)
     code := strings.concatenate({text, expr ? ";" : ""}, c.source_allocator)
     file := source.make_file(name, code, c.source_allocator)
     c.source_files[canonical_path(name)] = file
-    root  := parse_file_timed(c, file)
+    err_start := len(c.diags.list)
+    root      := parse_file_timed(c, file)
+    if len(c.diags.list) > err_start {
+        attach_origin_notes(c, err_start, make_origin(c, .Insert, c.file, d.span, "", c.origin))
+    }
     nodes := root.stmts
     if expr {
         st: ^ast.Expr_Stmt
@@ -850,6 +859,7 @@ Pending_Insert :: struct {
     is_file_private: bool,
     in_static_if:    bool,
     suppressed:      Warning_Set,
+    origin:          ^Origin,
 }
 
 @(private)
@@ -866,13 +876,16 @@ run_insert_task :: proc(c: ^Checker, pi: Pending_Insert) {
     c.current_loop = nil
     c.defer_depth = 0
     c.suppressed_warnings = pi.suppressed
+    c.origin = pi.origin
 
     nodes, ok := insert_code(c, pi.directive, expr = false)
     if c.yielded {
         return
     }
     if ok {
-        if pi.module.iface != nil && !check_smi_insert_stmts(c, nodes) {
+        saved_origin := push_origin(c, .Insert, pi.file, pi.directive.span)
+        defer c.origin = saved_origin
+        if (pi.module.iface != nil || (c.opts.expand_smi && pi.module.is_root)) && !check_smi_insert_stmts(c, nodes) {
             finish_producer(c, pi.module)
             return
         }

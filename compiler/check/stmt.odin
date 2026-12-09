@@ -64,11 +64,13 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
         }
         if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "insert" {
             if nodes, ok := insert_code(c, d, expr = false); ok {
-                saved_ret := c.return_expansion
+                saved_ret    := c.return_expansion
+                saved_origin := push_origin(c, .Insert, c.file, d.span)
                 if ret_exp, has_ret := c.insert_return_exps[d]; has_ret && is_ancestor_expansion(c.expansion, ret_exp) {
                     c.return_expansion = ret_exp
                 }
                 check_stmt_list(c, nodes)
+                c.origin = saved_origin
                 c.return_expansion = saved_ret
             }
             return
