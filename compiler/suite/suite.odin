@@ -322,7 +322,7 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
         interp_diags: diag.Diagnostics
         diag.init(&interp_diags, alloc)
         interp_out := strings.builder_make(alloc)
-        if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out)) {
+        if !interp.run_main(m, &interp_diags, strings.to_writer(&interp_out), interp.Options{resolver = run_state.opts.resolver}) {
             add_failure(s, path, "interp", strings.trim_space(diag.to_string(&interp_diags, alloc)), out_alloc)
             return false
         }
@@ -711,7 +711,7 @@ run_one_error_test :: proc(s: ^Summary, err_dir, path: string, opts: Options, ou
             if d.severity != sev {
                 continue
             }
-            lc := source.line_col(d.file, d.span.lo)
+            lc   := source.line_col(d.file, d.span.lo)
             text := d.tag != "" ? fmt.tprintf("%s [%s]", d.message, d.tag) : d.message
             append(&actuals, Actual{line = lc.line, message = text})
         }

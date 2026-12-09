@@ -116,6 +116,7 @@ Machine :: struct {
     code:           Code_Handler,
     foreign_fns:    map[ir.Proc_Ref]rawptr,
     foreign_calls:  [dynamic]string, // unique C symbol names called through libffi
+    temp_used:      i64,             // simulated byte mark for Memory.tempProc / tempMark / tempRewind
 }
 
 // Finds and runs 'main' in m. Output from Print goes to out.
@@ -173,6 +174,7 @@ machine_init :: proc(mach: ^Machine, m: ^ir.Module, diags: ^diag.Diagnostics, ou
         return false
     }
     mach.frames = make([dynamic]Frame, 0, min(mach.max_call_depth, 64), vmem.arena_allocator(&mach.data_arena))
+    mach.foreign_fns = make(map[ir.Proc_Ref]rawptr, 0, vmem.arena_allocator(&mach.data_arena))
     mach.foreign_calls = make([dynamic]string, 0, 0, vmem.arena_allocator(&mach.data_arena))
     update_peak_memory(mach)
     return check_memory(mach, {})
@@ -236,7 +238,7 @@ MACHINE_ALLOCATOR :: max(u64)
 // An AllocatorProc call to the machine allocator. Blocks come from machine_alloc and live until
 // machine_destroy, so a #run result can point into them. Free does nothing.
 @(private = "file")
-machine_allocator_call :: proc(interp: ^Machine, frame: ^Frame, instr: ^ir.Instr) -> bool {
+machine_allocator_call :: proc(interp: ^Machine, frame: ^Frame, instr: ^ir.Instr, is_temp := false) -> bool {
     // The values of AllocatorMode in modules/Prelude/Memory/Memory.sm.
     ALLOCATE  :: 0
     RESIZE    :: 1
@@ -264,6 +266,10 @@ machine_allocator_call :: proc(interp: ^Machine, frame: ^Frame, instr: ^ir.Instr
         }
         if mode == RESIZE && old != 0 {
             mem.copy(rawptr(result), rawptr(old), int(min(old_size, size)))
+        }
+        if is_temp {
+            step := max(size, 1)
+            interp.temp_used = (interp.temp_used + align - 1) & ~(align - 1) + step
         }
     case CAPS:
         result = CAPS_FREE
@@ -826,16 +832,22 @@ exec_loop :: proc(interp: ^Machine) -> bool {
                 }
                 continue
             } else if callee.name == "Memory.tempProc" {
-                if !machine_allocator_call(interp, frame, &instr) {
+                if !machine_allocator_call(interp, frame, &instr, is_temp = true) {
                     return false
                 }
                 continue
             } else if callee.name == "Memory.tempMark" {
                 if instr.dst != ir.NO_REG {
-                    frame.regs[instr.dst].bits = 0
+                    frame.regs[instr.dst].bits = u64(interp.temp_used)
                 }
                 continue
-            } else if callee.name == "Memory.tempRewind" || callee.name == "Memory.resetTemporaryStorage" || callee.name == "Memory.releaseThreadTemporaryStorage" {
+            } else if callee.name == "Memory.tempRewind" {
+                if len(instr.args) >= 2 {
+                    interp.temp_used = to_signed(eval_scalar(interp, frame, instr.args[1], types.t_s64), 8)
+                }
+                continue
+            } else if callee.name == "Memory.resetTemporaryStorage" || callee.name == "Memory.releaseThreadTemporaryStorage" {
+                interp.temp_used = 0
                 continue
             }
             if instr.tail {
