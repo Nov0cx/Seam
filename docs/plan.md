@@ -459,6 +459,7 @@ Rule for all Seam modules in this repository, also the phase 1 `Thread` module a
 - [x] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [x] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
+- [ ] check if some things should use interfaces
 - [ ] imporved Testing module
 
 Open issues:
@@ -598,6 +599,13 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] LLVM backend: vector types, vector instructions and target intrinsics
 - [ ] Seam backend: XMM/YMM register allocation, SSE/AVX instruction selection and encoding for x86-64 (checked against `llvm-mc --show-encoding`), later ARM64 NEON
 - [ ] Tests across the interpreter, LLVM and Seam backends
+
+### More modules
+
+- [ ] image loading libary (like stdimg)
+- [ ] 3D Object loader for obj, glft, glb, fbx
+- [ ] Format parser (json, ini, xml)
+- [ ] Data only font format (also tool to convert ttf into this format)
 
 ### Shaders in Seam (standard modules)
 
