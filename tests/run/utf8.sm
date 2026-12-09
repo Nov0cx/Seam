@@ -1,0 +1,134 @@
+// Utf8 module: decode, encode, validation, codepoint count and iteration.
+
+#import "Core";
+#import "Utf8";
+
+makeBytes :: (b: [] u8) -> string {
+    return cast(string) b;
+}
+
+main :: () {
+    // 1. Decode 1-, 2-, 3-, and 4-byte valid UTF-8 sequences and boundary codepoints.
+    // ASCII 'A' (0x41), 'é' (U+00E9), '€' (U+20AC), '😀' (U+1F600)
+    sampleBytes := [10] u8.[
+        0x41,
+        0xC3, 0xA9,
+        0xE2, 0x82, 0xAC,
+        0xF0, 0x9F, 0x98, 0x80,
+    ];
+    sample := makeBytes(sampleBytes[0..<10]);
+
+    cp0, sz0, ok0 := decode(sample);
+    cp1, sz1, ok1 := decodeAt(sample, 1);
+    cp2, sz2, ok2 := decodeAt(sample, 3);
+    cp3, sz3, ok3 := decodeAt(sample, 6);
+    cpLast, szLast, okLast := decodeLast(sample);
+    print("decode: %:%:% %:%:% %:%:% %:%:% last=%:%:%\n",
+        cp0, sz0, ok0, cp1, sz1, ok1, cp2, sz2, ok2, cp3, sz3, ok3, cpLast, szLast, okLast);
+
+    // Empty and out-of-range decode.
+    eCp, eSz, eOk := decode("");
+    oCp, oSz, oOk := decodeAt(sample, 10);
+    lCp, lSz, lOk := decodeLast("");
+    print("empty: %:%:% %:%:% %:%:%\n", eCp, eSz, eOk, oCp, oSz, oOk, lCp, lSz, lOk);
+
+    // 2. Encode and roundtrip across all 4 byte widths, plus invalid codepoints.
+    cps := [8] u32.[ 0x00, 0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF ];
+    roundtripOk := true;
+    for cp: cps {
+        buf, n, ok := encode(cp);
+        if !ok || n != encodedSize(cp) { roundtripOk = false; break; }
+        dec, dsz, dok := decode(makeBytes(buf[0..<n]));
+        if !dok || dec != cp || dsz != n { roundtripOk = false; break; }
+    }
+
+    surBuf, surN, surOk := encode(0xD800);
+    bigBuf, bigN, bigOk := encode(0x110000);
+    smallDst: [2] u8;
+    intoSmallN, intoSmallOk := encodeInto(smallDst[0..<2], 0x20AC);
+    goodDst: [4] u8;
+    intoGoodN, intoGoodOk := encodeInto(goodDst[0..<4], 0x1F600);
+    print("encode: rt=% sur=%:%:% big=%:%:% into=%:%/%:%\n",
+        roundtripOk,
+        surOk, surN, surBuf[0] == 0xEF && surBuf[1] == 0xBF && surBuf[2] == 0xBD,
+        bigOk, bigN, bigBuf[0] == 0xEF,
+        intoSmallN, intoSmallOk, intoGoodN, intoGoodOk);
+
+    // 3. Validation: valid strings and malformed sequences (overlong, surrogate, > U+10FFFF, truncated, stray cont).
+    overlong2 := [2] u8.[ 0xC0, 0xAF ];
+    overlong3 := [3] u8.[ 0xE0, 0x9F, 0xBF ];
+    overlong4 := [4] u8.[ 0xF0, 0x8F, 0xBF, 0xBF ];
+    surrogate := [3] u8.[ 0xED, 0xA0, 0x80 ];
+    aboveMax  := [4] u8.[ 0xF4, 0x90, 0x80, 0x80 ];
+    truncated := [2] u8.[ 0xE2, 0x82 ];
+    strayCont := [1] u8.[ 0x80 ];
+
+    print("valid: empty=% sample=% ov2=% ov3=% ov4=% sur=% max=% trunc=% cont=%\n",
+        isValid(""),
+        isValid(sample),
+        isValid(overlong2[0..<2]),
+        isValid(overlong3[0..<3]),
+        isValid(overlong4[0..<4]),
+        isValid(surrogate[0..<3]),
+        isValid(aboveMax[0..<4]),
+        isValid(truncated[0..<2]),
+        isValid(strayCont[0..<1]));
+
+    // 4. Codepoint count and sequenceLength / isValidCodepoint.
+    mixedBytes := [4] u8.[ 0x41, 0xFF, 0xC3, 0xA9 ];
+    mixed := makeBytes(mixedBytes[0..<4]);
+    print("count: sample=% mixed=% empty=% seq=%/%/%/%/% validCp=%/%/%\n",
+        codepointCount(sample),
+        codepointCount(mixed),
+        codepointCount(""),
+        sequenceLength(0x41), sequenceLength(0xC3), sequenceLength(0xE2), sequenceLength(0xF0), sequenceLength(0xC0),
+        isValidCodepoint(0xD7FF), isValidCodepoint(0xD800), isValidCodepoint(0x110000));
+
+    // 5. Codepoint iteration: forExpansion forward, reverse, break/continue, and CodepointIter.
+    print("fwd:");
+    for cp, off: codepoints(sample) {
+        print(" %@%", cp, off);
+    }
+    print("\n");
+
+    print("rev:");
+    for < cp, off: codepoints(sample) {
+        print(" %@%", cp, off);
+    }
+    print("\n");
+
+    print("mixed:");
+    for cp, off: codepoints(mixed) {
+        if cp == REPLACEMENT_CHAR  continue;
+        print(" %@%", cp, off);
+    }
+    print("\n");
+
+    it := iterMake(sample);
+    iterSum: u32 = 0;
+    for true {
+        cp, _, ok := iterNext(*it);
+        if !ok  break;
+        iterSum += cp;
+    }
+    rit := iterMakeReverse(sample);
+    revSum: u32 = 0;
+    for true {
+        cp, _, ok := iterPrev(*rit);
+        if !ok  break;
+        revSum += cp;
+    }
+    print("iter: fwd=% rev=%\n", iterSum, revSum);
+}
+
+/* expected
+decode: 65:1:true 233:2:true 8364:3:true 128512:4:true last=128512:4:true
+empty: 0:0:false 0:0:false 0:0:false
+encode: rt=true sur=false:3:true big=false:3:true into=0:false/4:true
+valid: empty=true sample=true ov2=false ov3=false ov4=false sur=false max=false trunc=false cont=false
+count: sample=4 mixed=3 empty=0 seq=1/2/3/4/0 validCp=true/false/false
+fwd: 65@0 233@1 8364@3 128512@6
+rev: 128512@6 8364@3 233@1 65@0
+mixed: 65@0 233@2
+iter: fwd=137174 rev=137174
+*/

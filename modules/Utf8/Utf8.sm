@@ -1,0 +1,250 @@
+// Utf8 module: UTF-8 decode, encode, validation, codepoint count and iteration
+// (zlib license, see LICENSE-ZLIB).
+
+REPLACEMENT_CHAR :: cast(u32) 0xFFFD;
+MAX_CODEPOINT    :: cast(u32) 0x10FFFF;
+MAX_UTF8_BYTES   :: 4;
+
+// Returns true when cp is a valid Unicode scalar value (not a surrogate, <= 0x10FFFF).
+isValidCodepoint :: (cp: u32) -> bool {
+    return cp <= MAX_CODEPOINT && !(cp >= 0xD800 && cp <= 0xDFFF);
+}
+
+// Returns the UTF-8 byte length (1..4) needed to encode cp, or 0 if cp is not a valid scalar value.
+encodedSize :: (cp: u32) -> s64 {
+    if cp <= 0x7F    return 1;
+    if cp <= 0x7FF   return 2;
+    if cp >= 0xD800 && cp <= 0xDFFF  return 0;
+    if cp <= 0xFFFF  return 3;
+    if cp <= MAX_CODEPOINT  return 4;
+    return 0;
+}
+
+// Returns the expected UTF-8 byte length (1..4) from a lead byte, or 0 if invalid or a continuation byte.
+sequenceLength :: (leadByte: u8) -> s64 {
+    if leadByte < 0x80  return 1;
+    if leadByte >= 0xC2 && leadByte <= 0xDF  return 2;
+    if leadByte >= 0xE0 && leadByte <= 0xEF  return 3;
+    if leadByte >= 0xF0 && leadByte <= 0xF4  return 4;
+    return 0;
+}
+
+// Decodes the first UTF-8 codepoint from s.
+// On empty input, returns (0, 0, false).
+// On an invalid or truncated sequence, returns (REPLACEMENT_CHAR, 1, false).
+decode :: (s: string) -> cp: u32, size: s64, ok: bool {
+    if s.Count <= 0  return 0, 0, false;
+
+    b0 := s[0];
+    if b0 < 0x80 {
+        return cast(u32) b0, 1, true;
+    }
+
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if s.Count < 2  return REPLACEMENT_CHAR, 1, false;
+        b1 := s[1];
+        if (b1 & 0xC0) != 0x80  return REPLACEMENT_CHAR, 1, false;
+        cp := (cast(u32) (b0 & 0x1F) << 6) | cast(u32) (b1 & 0x3F);
+        return cp, 2, true;
+    }
+
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if s.Count < 3  return REPLACEMENT_CHAR, 1, false;
+        b1 := s[1];
+        b2 := s[2];
+        if b0 == 0xE0 {
+            if b1 < 0xA0 || b1 > 0xBF  return REPLACEMENT_CHAR, 1, false;
+        } else if b0 == 0xED {
+            if b1 < 0x80 || b1 > 0x9F  return REPLACEMENT_CHAR, 1, false;
+        } else {
+            if (b1 & 0xC0) != 0x80  return REPLACEMENT_CHAR, 1, false;
+        }
+        if (b2 & 0xC0) != 0x80  return REPLACEMENT_CHAR, 1, false;
+        cp := (cast(u32) (b0 & 0x0F) << 12) | (cast(u32) (b1 & 0x3F) << 6) | cast(u32) (b2 & 0x3F);
+        return cp, 3, true;
+    }
+
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if s.Count < 4  return REPLACEMENT_CHAR, 1, false;
+        b1 := s[1];
+        b2 := s[2];
+        b3 := s[3];
+        if b0 == 0xF0 {
+            if b1 < 0x90 || b1 > 0xBF  return REPLACEMENT_CHAR, 1, false;
+        } else if b0 == 0xF4 {
+            if b1 < 0x80 || b1 > 0x8F  return REPLACEMENT_CHAR, 1, false;
+        } else {
+            if (b1 & 0xC0) != 0x80  return REPLACEMENT_CHAR, 1, false;
+        }
+        if (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80  return REPLACEMENT_CHAR, 1, false;
+        cp := (cast(u32) (b0 & 0x07) << 18) | (cast(u32) (b1 & 0x3F) << 12) | (cast(u32) (b2 & 0x3F) << 6) | cast(u32) (b3 & 0x3F);
+        return cp, 4, true;
+    }
+
+    return REPLACEMENT_CHAR, 1, false;
+}
+
+// Decodes the UTF-8 codepoint starting at byteOffset in s.
+// Returns (0, 0, false) when byteOffset is out of range.
+decodeAt :: (s: string, byteOffset: s64) -> cp: u32, size: s64, ok: bool {
+    if byteOffset < 0 || byteOffset >= s.Count  return 0, 0, false;
+    cp, size, ok := decode(s[byteOffset..<s.Count]);
+    return cp, size, ok;
+}
+
+// Decodes the last UTF-8 codepoint from s.
+// On empty input, returns (0, 0, false).
+// On an invalid trailing byte sequence, returns (REPLACEMENT_CHAR, 1, false).
+decodeLast :: (s: string) -> cp: u32, size: s64, ok: bool {
+    if s.Count <= 0  return 0, 0, false;
+
+    start := s.Count - 1;
+    minStart := ifx s.Count > 4 then s.Count - 4 else 0;
+    for start > minStart && (s[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+
+    cp, size, ok := decode(s[start..<s.Count]);
+    if ok && size == s.Count - start {
+        return cp, size, true;
+    }
+    return REPLACEMENT_CHAR, 1, false;
+}
+
+// Encodes cp as UTF-8 into a 4-byte array and returns the byte count (1..4) and ok.
+// If cp is invalid (surrogate or > 0x10FFFF), writes REPLACEMENT_CHAR (3 bytes) and returns ok = false.
+encode :: (cp: u32) -> bytes: [4] u8, count: s64, ok: bool {
+    buf: [4] u8;
+    if cp <= 0x7F {
+        buf[0] = cast(u8) cp;
+        return buf, 1, true;
+    }
+    if cp <= 0x7FF {
+        buf[0] = cast(u8) (0xC0 | (cp >> 6));
+        buf[1] = cast(u8) (0x80 | (cp & 0x3F));
+        return buf, 2, true;
+    }
+    if (cp >= 0xD800 && cp <= 0xDFFF) || cp > MAX_CODEPOINT {
+        buf[0] = 0xEF;
+        buf[1] = 0xBF;
+        buf[2] = 0xBD;
+        return buf, 3, false;
+    }
+    if cp <= 0xFFFF {
+        buf[0] = cast(u8) (0xE0 | (cp >> 12));
+        buf[1] = cast(u8) (0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = cast(u8) (0x80 | (cp & 0x3F));
+        return buf, 3, true;
+    }
+    buf[0] = cast(u8) (0xF0 | (cp >> 18));
+    buf[1] = cast(u8) (0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = cast(u8) (0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = cast(u8) (0x80 | (cp & 0x3F));
+    return buf, 4, true;
+}
+
+// Encodes cp directly into dst. Returns (0, false) if cp is invalid or dst is too small.
+encodeInto :: (dst: [] u8, cp: u32) -> count: s64, ok: bool {
+    bytes, count, ok := encode(cp);
+    if !ok || dst.Count < count  return 0, false;
+    for i: 0..<count  dst[i] = bytes[i];
+    return count, true;
+}
+
+// Returns true when every byte sequence in s is valid UTF-8.
+isValid :: (s: string) -> bool {
+    pos: s64 = 0;
+    for pos < s.Count {
+        _, size, ok := decode(s[pos..<s.Count]);
+        if !ok  return false;
+        pos += size;
+    }
+    return true;
+}
+
+// Returns true when every byte sequence in bytes is valid UTF-8.
+isValid :: (bytes: [] u8) -> bool {
+    return isValid(cast(string) bytes);
+}
+
+// Counts the number of codepoints in s (each invalid byte counts as one replacement character).
+codepointCount :: (s: string) -> s64 {
+    count: s64 = 0;
+    pos: s64 = 0;
+    for pos < s.Count {
+        _, size, _ := decode(s[pos..<s.Count]);
+        pos += size;
+        count += 1;
+    }
+    return count;
+}
+
+// Stateful UTF-8 codepoint iterator.
+CodepointIter :: struct {
+    Text:   string;
+    Offset: s64;
+}
+
+// Creates an iterator starting at byte offset 0.
+iterMake :: (s: string) -> CodepointIter {
+    return .{ Text = s, Offset = 0 };
+}
+
+// Creates an iterator starting at the end of s for use with iterPrev.
+iterMakeReverse :: (s: string) -> CodepointIter {
+    return .{ Text = s, Offset = s.Count };
+}
+
+// Advances the iterator forward by one codepoint.
+// Returns (cp, byteOffset, true) while codepoints remain, or (0, it.Offset, false) at the end.
+iterNext :: (it: *CodepointIter) -> cp: u32, byteOffset: s64, ok: bool {
+    if it.Offset < 0 || it.Offset >= it.Text.Count  return 0, it.Offset, false;
+    start := it.Offset;
+    cp, size, _ := decode(it.Text[start..<it.Text.Count]);
+    it.Offset = start + size;
+    return cp, start, true;
+}
+
+// Steps the iterator backward by one codepoint.
+// Returns (cp, byteOffset, true) while codepoints remain, or (0, 0, false) at the start.
+iterPrev :: (it: *CodepointIter) -> cp: u32, byteOffset: s64, ok: bool {
+    if it.Offset <= 0  return 0, 0, false;
+    if it.Offset > it.Text.Count  it.Offset = it.Text.Count;
+    cp, size, _ := decodeLast(it.Text[0..<it.Offset]);
+    it.Offset -= size;
+    return cp, it.Offset, true;
+}
+
+// Wrapper for iterating UTF-8 codepoints with a for loop:
+//   for cp, byteOffset: codepoints(s) { ... }
+//   for < cp, byteOffset: codepoints(s) { ... }
+Codepoints :: struct {
+    Text: string;
+}
+
+codepoints :: (s: string) -> Codepoints {
+    return .{ Text = s };
+}
+
+forExpansion :: (c: Codepoints, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0, "Utf8 codepoints cannot be iterated by pointer";
+    #if (flags & .Reverse) != 0 {
+        pos := c.Text.Count;
+        for pos > 0 {
+            cp, size, _ := decodeLast(c.Text[0..<pos]);
+            pos -= size;
+            `it := cp;
+            `itIndex := pos;
+            #insert body;
+        }
+    } else {
+        pos: s64 = 0;
+        for pos < c.Text.Count {
+            cp, size, _ := decode(c.Text[pos..<c.Text.Count]);
+            `it := cp;
+            `itIndex := pos;
+            pos += size;
+            #insert body;
+        }
+    }
+}
