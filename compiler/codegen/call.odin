@@ -345,7 +345,8 @@ gen_call :: proc(g: ^Gen, instr: ir.Instr) {
 @(private = "file")
 callee_value :: proc(g: ^Gen, v: ir.Value) -> (callee: lir.Value, cold: bool) {
     if ref, is_ref := v.(ir.Proc_Ref); is_ref {
-        return g.procs[ref], is_cold_conv(g.m.procs[ref])
+        lref := g.procs[ref]
+        return lref, g.out.procs[lref].cold_conv
     }
     return val(g, v, nil), false
 }

@@ -354,11 +354,24 @@ proc_symbol :: proc(g: ^Gen, p: ^ir.Proc) -> string {
     return name(g, "seam.%s", p.name)
 }
 
-// True for a #cold Seam procedure: it uses the cold convention (preserve_most), so its callers keep
-// their values in registers across the call. #c_call and #export procedures keep the C convention.
+// True for a #cold Seam procedure that can safely use LLVM coldcc, so its callers keep their
+// values in registers across the call. #c_call and #export procedures keep the C convention.
+// On x86-64, LLVM coldcc saves and restores RDX and XMM0/XMM1 in the callee epilogue, clobbering
+// float results and a second register result; those procedures keep the cold attribute and the
+// default Seam convention.
 @(private)
-is_cold_conv :: proc(p: ^ir.Proc) -> bool {
-    return p.cold && p.c_name == "" && !types.underlying(p.type).c_call
+is_cold_conv :: proc(g: ^Gen, p: ^ir.Proc, sig_ref: lir.Sig_Ref) -> bool {
+    if !p.cold || p.c_name != "" || types.underlying(p.type).c_call {
+        return false
+    }
+    results := g.out.sigs[sig_ref].results
+    if len(results) > 1 {
+        return false
+    }
+    if len(results) == 1 && (results[0] == lir.F32 || results[0] == lir.F64) {
+        return false
+    }
+    return true
 }
 
 // All procedures first, without bodies: a body or an initializer can name any procedure. One
@@ -385,7 +398,7 @@ declare_procs :: proc(g: ^Gen) {
         }
         lp, ref := lir.add_proc(g.out, proc_symbol(g, p), sig, linkage, g.allocator)
         lp.cold = p.cold
-        lp.cold_conv = is_cold_conv(p)
+        lp.cold_conv = is_cold_conv(g, p, sig)
         lp.debug_type = p.type
         lp.debug_name = p.debug_name != "" ? p.debug_name : p.name
         lp.file = p.file != nil ? p.file : g.m.file
@@ -399,7 +412,7 @@ declare_procs :: proc(g: ^Gen) {
 @(private)
 proc_value :: proc(g: ^Gen, ref: ir.Proc_Ref) -> lir.Proc_Ref {
     p := g.m.procs[ref]
-    if !is_cold_conv(p) {
+    if !g.out.procs[g.procs[ref]].cold_conv {
         return g.procs[ref]
     }
     if w, ok := g.cold_wrappers[ref]; ok {
@@ -445,7 +458,7 @@ gen_entry_point :: proc(g: ^Gen, main_ref: ir.Proc_Ref) {
         append(&args, ctx)
     }
     flags: lir.Instr_Flags
-    if is_cold_conv(p) {
+    if g.out.procs[g.procs[main_ref]].cold_conv {
         flags = {.Cold_Call}
     }
     emit(g, {op = .Call, sig = g.out.procs[g.procs[main_ref]].sig, flags = flags, args = args[:]})
