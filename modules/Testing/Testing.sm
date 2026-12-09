@@ -1,5 +1,5 @@
-// Testing module: collects @test procedures in the build metaprogram and adds a runner to the
-// workspace (zlib license, see LICENSE-ZLIB).
+// Testing module: collects @test procedures in the build metaprogram, adds a runner to the
+// workspace, and provides runtime expectation helpers (zlib license, see LICENSE-ZLIB).
 
 #import "Compiler";
 
@@ -54,11 +54,11 @@ testingAddInstance :: (t: *Testing, w: Workspace, interfaceName: string, implNam
 }
 
 // Collects the @test procedures of w from .Typechecked and adds 'runAllTests :: () -> s64' to w at
-// the first TypecheckedAllWeCan. The runner calls each test without an instance parameter once and
-// each conformance test once for each instance of its interface, prints 'test name(Impl)... ok' or
-// 'FAIL', and returns the count of failed tests. When an impl has more than one instance of the
-// interface, the import arguments are in the parentheses. A test must be in the files and strings
-// of w.
+// the first TypecheckedAllWeCan. A @test procedure may return bool or void. The runner calls each
+// test without an instance parameter once and each conformance test once for each instance of its
+// interface, prints 'test name(Impl)... ok' or 'FAIL', and returns the count of failed tests.
+// When an impl has more than one instance of the interface, the import arguments are in the
+// parentheses. A test must be in the files and strings of w.
 testingHandleMessage :: (t: *Testing, w: Workspace, msg: *Message) #compile_time {
     if msg.Workspace != w  return;
     if msg.Kind == .Typechecked {
@@ -78,10 +78,150 @@ testingHandleMessage :: (t: *Testing, w: Workspace, msg: *Message) #compile_time
     addBuildString(runnerText(t), w);
 }
 
+// Runtime expectation helpers. Each records a failure for the current test when the check fails
+// and returns whether the check passed.
+
+expect :: (condition: bool, message: string = "", loc := #caller_location) -> bool {
+    if condition  return true;
+    recordFailure(loc, "expect failed", message);
+    return false;
+}
+
+expectFail :: (message: string, loc := #caller_location) {
+    recordFailure(loc, "test failed", message);
+}
+
+expectEq :: (actual: $T, expected: T, message: string = "", loc := #caller_location) -> bool {
+    if actual == expected  return true;
+    recordComparisonFailure(loc, "expectEq failed: expected %, got %", expected, actual, message);
+    return false;
+}
+
+expectNe :: (actual: $T, unexpected: T, message: string = "", loc := #caller_location) -> bool {
+    if actual != unexpected  return true;
+    recordComparisonFailure(loc, "expectNe failed: expected value != %, got %", unexpected, actual, message);
+    return false;
+}
+
+expectLt :: (actual: $T, bound: T, message: string = "", loc := #caller_location) -> bool {
+    if actual < bound  return true;
+    recordComparisonFailure(loc, "expectLt failed: expected < %, got %", bound, actual, message);
+    return false;
+}
+
+expectLe :: (actual: $T, bound: T, message: string = "", loc := #caller_location) -> bool {
+    if actual <= bound  return true;
+    recordComparisonFailure(loc, "expectLe failed: expected <= %, got %", bound, actual, message);
+    return false;
+}
+
+expectGt :: (actual: $T, bound: T, message: string = "", loc := #caller_location) -> bool {
+    if actual > bound  return true;
+    recordComparisonFailure(loc, "expectGt failed: expected > %, got %", bound, actual, message);
+    return false;
+}
+
+expectGe :: (actual: $T, bound: T, message: string = "", loc := #caller_location) -> bool {
+    if actual >= bound  return true;
+    recordComparisonFailure(loc, "expectGe failed: expected >= %, got %", bound, actual, message);
+    return false;
+}
+
+testingCheckBool :: (v: bool) -> bool {
+    return v;
+}
+
+testingBeginTest :: () {
+    inRunner = true;
+    failureCount = 0;
+    Core.builderReset(*failureLog);
+}
+
+testingEndTest :: (returnedOk: bool) -> bool {
+    inRunner = false;
+    return returnedOk && failureCount == 0;
+}
+
+testingFailureCount :: () -> s64 {
+    return failureCount;
+}
+
+testingFlushFailures :: () {
+    out := Core.builderStringView(*failureLog);
+    if out.Count > 0  writeStdout(out);
+    Core.builderFree(*failureLog);
+}
+
 #scope_file
+#no_warnings("unused_private");
+
+Core :: #import "Core";
+
+inRunner:     bool;
+failureCount: s64;
+failureLog:   Core.StringBuilder;
+
+recordFailure :: (loc: SourceCodeLocation, header: string, message: string) #cold {
+    failureCount += 1;
+    b: Core.StringBuilder;
+    mark := tempMark();
+    defer tempRewind(mark);
+    Core.builderInit(*b, 128, TEMP);
+    formatFailurePrefix(*b, loc);
+    Core.builderAppend(*b, header);
+    if message.Count > 0 {
+        Core.builderAppend(*b, " (");
+        Core.builderAppend(*b, message);
+        Core.builderAppend(*b, ")");
+    }
+    Core.builderAppend(*b, "\n");
+    emitFailureLine(Core.builderStringView(*b));
+}
+
+recordComparisonFailure :: (loc: SourceCodeLocation, fmt: string, rhs: $T, lhs: T, message: string) #cold {
+    failureCount += 1;
+    b: Core.StringBuilder;
+    mark := tempMark();
+    defer tempRewind(mark);
+    Core.builderInit(*b, 128, TEMP);
+    formatFailurePrefix(*b, loc);
+    Core.formatToBuilder(*b, fmt, rhs, lhs);
+    if message.Count > 0 {
+        Core.builderAppend(*b, " (");
+        Core.builderAppend(*b, message);
+        Core.builderAppend(*b, ")");
+    }
+    Core.builderAppend(*b, "\n");
+    emitFailureLine(Core.builderStringView(*b));
+}
+
+formatFailurePrefix :: (b: *Core.StringBuilder, loc: SourceCodeLocation) {
+    Core.builderAppend(b, "  ");
+    if loc.FullyPathedFilename.Count > 0 {
+        Core.formatToBuilder(b, "%:%: ", shortFilename(loc.FullyPathedFilename), loc.LineNumber);
+    }
+}
+
+shortFilename :: (path: string) -> string {
+    start: s64 = 0;
+    for i: 0..<path.Count {
+        c := path[i];
+        if c == 47 || c == 92  start = i + 1; // '/' or '\'
+    }
+    return path[start..<path.Count];
+}
+
+emitFailureLine :: (line: string) {
+    if inRunner {
+        Core.builderAppend(*failureLog, line);
+    } else {
+        writeStdout(line);
+    }
+}
 
 runnerText :: (t: *Testing) -> string #compile_time {
     code: [..] u8;
+    addText(*code, "__Testing :: #import \"Testing\";\n");
     addText(*code, "runAllTests :: () -> s64 {\n    failed := 0;\n");
     for test: t.Tests {
         if !test.Valid {
@@ -121,9 +261,9 @@ sharesImpl :: (t: *Testing, inst: TestInstance) -> bool #compile_time {
 }
 
 // Prints 'test name(Impl)', or 'test name(<import arguments>)' when the impl has more than one
-// instance of the interface.
+// instance of the interface. Supports both bool-returning and void-returning @test procedures.
 addCall :: (code: *[..] u8, name: string, inst: TestInstance, withArguments: bool, alias: string) #compile_time {
-    addText(code, "    writeStdout(\"test ");
+    addText(code, "    {\n        writeStdout(\"test ");
     addText(code, name);
     if withArguments {
         addText(code, "(");
@@ -134,11 +274,19 @@ addCall :: (code: *[..] u8, name: string, inst: TestInstance, withArguments: boo
         addText(code, inst.ImplName);
         addText(code, ")");
     }
-    addText(code, "... \");\n    if ");
+    addText(code, "... \");\n        __Testing.testingBeginTest();\n        __ok := true;\n        #if #compiles(__Testing.testingCheckBool(");
     addText(code, name);
     addText(code, "(");
     addText(code, alias);
-    addText(code, ") { writeStdout(\"ok\\n\"); } else { writeStdout(\"FAIL\\n\"); failed += 1; }\n");
+    addText(code, "))) {\n            __ok = ");
+    addText(code, name);
+    addText(code, "(");
+    addText(code, alias);
+    addText(code, ");\n        } else {\n            ");
+    addText(code, name);
+    addText(code, "(");
+    addText(code, alias);
+    addText(code, ");\n        }\n        if __Testing.testingEndTest(__ok) {\n            writeStdout(\"ok\\n\");\n        } else {\n            writeStdout(\"FAIL\\n\");\n            __Testing.testingFlushFailures();\n            failed += 1;\n        }\n    }\n");
 }
 
 // The text between the first '(' and the last ')' of importText, escaped for a string literal.
@@ -155,7 +303,7 @@ addArguments :: (b: *[..] u8, importText: string) #compile_time {
     }
     for first + 1..<last {
         c := importText[it];
-        if c == 34 || c == 92  arrayAdd(b, 92); // '"' and '' get a ''
+        if c == 34 || c == 92  arrayAdd(b, 92); // '"' and '\' get a '\'
         arrayAdd(b, c);
     }
 }
