@@ -1,5 +1,5 @@
-// Clock of the OS, Windows: QueryPerformanceCounter, GetSystemTimePreciseAsFileTime and Sleep
-// (zlib license, see LICENSE-ZLIB).
+// Clock of the OS, Windows: QueryPerformanceCounter, GetSystemTimePreciseAsFileTime, Sleep,
+// and high-resolution waitable timer + QPC spin-wait for sleepPrecise (zlib license, see LICENSE-ZLIB).
 
 now :: () -> s64 {
     counter, frequency: s64;
@@ -20,13 +20,50 @@ sleep :: (nanoseconds: s64) {
     Sleep(cast(u32) ((nanoseconds + 999_999) / 1_000_000));
 }
 
+sleepPrecise :: (nanoseconds: s64) {
+    if nanoseconds <= 0  return;
+    target := now() + nanoseconds;
+    if nanoseconds > SPIN_MARGIN_NS {
+        timer := CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if timer != null {
+            waitNs := target - now() - SPIN_MARGIN_NS;
+            if waitNs >= 100 {
+                dueTime := -(waitNs / 100); // negative: relative time in 100-ns intervals
+                if SetWaitableTimer(timer, *dueTime, 0, null, null, 0) != 0 {
+                    WaitForSingleObject(timer, INFINITE);
+                }
+            }
+            CloseHandle(timer);
+        } else {
+            waitNs := target - now() - SPIN_MARGIN_NS;
+            if waitNs >= 1_000_000 {
+                Sleep(cast(u32) (waitNs / 1_000_000));
+            }
+        }
+    }
+    for now() < target {
+        Th.cpuRelax();
+    }
+}
+
 #scope_file
+
+Th :: #import "Thread";
 
 KERNEL32 :: #system_library "kernel32";
 
 FILE_TIME_1970 :: 116_444_736_000_000_000;
+SPIN_MARGIN_NS :: cast(s64) 2_000_000; // 2 ms spin-wait tail
+
+CREATE_WAITABLE_TIMER_HIGH_RESOLUTION :: cast(u32) 0x0000_0002;
+TIMER_ALL_ACCESS                      :: cast(u32) 0x001F_0003;
+INFINITE                              :: cast(u32) 0xFFFF_FFFF;
 
 QueryPerformanceCounter :: (counter: *s64) -> s32 #foreign KERNEL32;
 QueryPerformanceFrequency :: (frequency: *s64) -> s32 #foreign KERNEL32;
 GetSystemTimePreciseAsFileTime :: (fileTime: *u64) #foreign KERNEL32;
 Sleep :: (milliseconds: u32) #foreign KERNEL32;
+CreateWaitableTimerExW :: (attributes: *void, name: *u16, flags: u32, desiredAccess: u32) -> *void #foreign KERNEL32;
+SetWaitableTimer :: (timer: *void, dueTime: *s64, period: s32, completion: *void, arg: *void, resume: s32) -> s32 #foreign KERNEL32;
+WaitForSingleObject :: (handle: *void, milliseconds: u32) -> u32 #foreign KERNEL32;
+CloseHandle :: (handle: *void) -> s32 #foreign KERNEL32;

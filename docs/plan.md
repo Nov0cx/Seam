@@ -455,17 +455,17 @@ Release packages
 
 Rule for all Seam modules in this repository, also the phase 1 `Thread` module and allocators: a procedure that allocates memory takes `allocator := context.Allocator` as its last parameter. Do not add an overload without the allocator. A `#c_call` export, which has no context, takes the allocator as a normal parameter.
 
-- [x] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `HashMap`, `CLI` using reflection on struct
+- [x] `Core`: `print`, `tprint`, `StringBuilder`, `assert`, `log` with `%` formats, `CLI` using reflection on struct
 - [x] `Utf8`: UTF-8 decode, encode, validation, codepoint count and codepoint iteration
 - [x] `print` built-in and the IR `Print` instruction are removed
 - [ ] `Math`: basic math like Vector, Matrix, ComplexNumbers, Quaternions, ...
-- [ ] check if some things should use interfaces
-- [ ] imporved Testing module
-- [ ] precise sleep
+- [x] `HashMap` interface (`modules/HashMap/HashMap.smi` with `SwissSWAR`, `BackwardShift` and `LinearTombstone` impls, pointer-based opaque handle)
+- [x] Improved `Testing` module: expectation helpers (`expect`, `expectEq`, `expectNe`, `expectLt`, `expectLe`, `expectGt`, `expectGe`, `expectFail`) with file/line and value output, plus `void`-returning `@test` procedures alongside `bool`-returning tests
+- [x] Precise sleep: `Clock.sleepPrecise` (`OS` uses `CreateWaitableTimerExW` / `clock_nanosleep` with a spin-wait tail; `Fixed` advances virtual time)
 
 Open issues:
 
-- [ ] `assert` is a built-in (`@Incomplete` in `check/check.odin`). `print` moved to the `Core` module and was removed.
+- [x] `assert` built-in and IR `Assert_Check` instruction are removed; `assert` lives in the `Core` module.
 
 ### Compile-time tooling
 

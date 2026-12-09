@@ -550,7 +550,7 @@ The standard modules `Random`, `Clock`, `Fs` and `Net` are interfaces. A program
 | Interface | Impls | Test impl behavior |
 | --- | --- | --- |
 | `Random` | `OS` (`BCryptGenRandom`, `getrandom`), `Fixed(SEED: u64 = 0)` | A SplitMix64 stream from `SEED` |
-| `Clock` | `OS` (`QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`, `Sleep`; `clock_gettime`, `nanosleep`), `Fixed(START: s64 = 0)` | `now()` is `START` plus the sum of all `sleep` calls; `sleep` returns at once |
+| `Clock` | `OS` (`QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`, `Sleep`, `CreateWaitableTimerExW`; `clock_gettime`, `nanosleep`, `clock_nanosleep`), `Fixed(START: s64 = 0)` | `now()` is `START` plus the sum of all `sleep` and `sleepPrecise` calls; both return at once |
 | `Fs` | `OS`, `Memory` | Files and directories in memory, empty at the start |
 | `Net` | `OS` (Winsock2, BSD sockets), `Memory` | Sockets in the process; a connect needs a listener at the address; no OS calls |
 
@@ -562,9 +562,10 @@ nextU64 :: () -> u64 #default;            // from fill
 
 // modules/Clock/Clock.smi
 #interface Clock;
-now       :: () -> s64;                   // monotonic, nanoseconds
-wallClock :: () -> s64;                   // nanoseconds since 1970-01-01 UTC
-sleep     :: (nanoseconds: s64);
+now          :: () -> s64;                // monotonic, nanoseconds
+wallClock    :: () -> s64;                // nanoseconds since 1970-01-01 UTC
+sleep        :: (nanoseconds: s64);       // coarse OS sleep
+sleepPrecise :: (nanoseconds: s64);       // high-resolution timer and spin-wait tail
 
 // modules/Fs/Fs.smi: paths are UTF-8 with '/' separators
 #interface Fs;
@@ -1410,7 +1411,7 @@ MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string
 
 Phase 4 adds the `Code` of each declaration to `.Typechecked`.
 
-**Conformance tests per interface.** A test is a procedure with the note `@test` that returns `bool`. A conformance test has one instance parameter: it is written once against a generic instance and runs for each impl. The compiler has no test command. The standard module `Testing` is a metaprogram for the build file: it collects the tests from the `.Typechecked` messages, and the build file gives it the instances to test, usually one per name from `implementationsOf`. At the first `TypecheckedAllWeCan`, `Testing` adds `runAllTests :: () -> s64` to the workspace. It calls each test without an instance parameter once and each conformance test once for each instance of its interface, prints `test name(Impl)... ok` or `FAIL`, and returns the count of failed tests. When an impl has more than one instance of the interface, the parentheses hold the import arguments instead (`test pushPop(impl = "Memory", CAPACITY = 16)... ok`). A test must be in the files and strings of the workspace. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
+**Conformance tests per interface.** A test is a procedure with the note `@test` that returns `bool` or `void`. A conformance test has one instance parameter: it is written once against a generic instance and runs for each impl. The compiler has no test command. The standard module `Testing` is a metaprogram for the build file and provides runtime expectation helpers (`expect`, `expectEq`, `expectNe`, `expectLt`, `expectLe`, `expectGt`, `expectGe`, `expectFail`): it collects the tests from the `.Typechecked` messages, and the build file gives it the instances to test, usually one per name from `implementationsOf`. At the first `TypecheckedAllWeCan`, `Testing` adds `runAllTests :: () -> s64` to the workspace. It calls each test without an instance parameter once and each conformance test once for each instance of its interface, prints `test name(Impl)... ok` or `FAIL` (followed by any recorded expectation failures with file and line), and returns the count of failed tests. When an impl has more than one instance of the interface, the parentheses hold the import arguments instead (`test pushPop(impl = "Memory", CAPACITY = 16)... ok`). A test must be in the files and strings of the workspace. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
 ```
 // gfx_tests.sm

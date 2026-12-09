@@ -1,4 +1,5 @@
-// Clock of the OS, Linux and macOS: clock_gettime and nanosleep (zlib license, see LICENSE-ZLIB).
+// Clock of the OS, Linux and macOS: clock_gettime, nanosleep, and clock_nanosleep + spin-wait
+// for sleepPrecise (zlib license, see LICENSE-ZLIB).
 
 now :: () -> s64 {
     t: Timespec;
@@ -19,17 +20,42 @@ sleep :: (nanoseconds: s64) {
     for nanosleep(*request, *remaining) != 0  request = remaining;
 }
 
+sleepPrecise :: (nanoseconds: s64) {
+    if nanoseconds <= 0  return;
+    target := now() + nanoseconds;
+    waitNs := target - now() - SPIN_MARGIN_NS;
+    if waitNs > 0 {
+        #if OS == .Linux {
+            absTarget := target - SPIN_MARGIN_NS;
+            ts := Timespec.{ absTarget / 1_000_000_000, absTarget % 1_000_000_000 };
+            for clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, *ts, null) != 0 && now() < absTarget {}
+        } else {
+            req := Timespec.{ waitNs / 1_000_000_000, waitNs % 1_000_000_000 };
+            rem: Timespec;
+            for nanosleep(*req, *rem) != 0  req = rem;
+        }
+    }
+    for now() < target {
+        Th.cpuRelax();
+    }
+}
+
 #scope_file
+
+Th :: #import "Thread";
 
 LIBC :: #system_library "libc";
 
-CLOCK_REALTIME :: 0;
+CLOCK_REALTIME  :: 0;
 CLOCK_MONOTONIC :: #if OS == .MacOS then 6 else 1;
+TIMER_ABSTIME   :: 1;
+SPIN_MARGIN_NS  :: cast(s64) 200_000; // 200 us spin-wait tail
 
 Timespec :: struct #c_layout {
     Seconds:     s64;
     Nanoseconds: s64;
 }
 
-clock_gettime :: (clock: s32, t: *Timespec) -> s32 #foreign LIBC;
-nanosleep :: (request: *Timespec, remaining: *Timespec) -> s32 #foreign LIBC;
+clock_gettime   :: (clock: s32, t: *Timespec) -> s32 #foreign LIBC;
+nanosleep       :: (request: *void, remaining: *void) -> s32 #foreign LIBC;
+clock_nanosleep :: (clock: s32, flags: s32, request: *Timespec, remaining: *Timespec) -> s32 #foreign LIBC;
