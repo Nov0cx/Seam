@@ -6,6 +6,7 @@ import "core:mem"
 import vmem "core:mem/virtual"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -14,6 +15,7 @@ import "seam:compiler/check"
 import "seam:compiler/codegen"
 import "seam:compiler/comptime"
 import "seam:compiler/diag"
+import "seam:compiler/fuzz"
 import "seam:compiler/ir"
 import "seam:compiler/lexer"
 import "seam:compiler/lir"
@@ -48,8 +50,11 @@ commands:
                         dll: shared library (.dll, .so, .dylib); lib: static library (.lib, .a)
     test-suite [dir]    run tests/run/*.sm (interpreter and LLVM) and tests/error/*.sm
                         flags: -clang <path>, -module-path <dir>, -update-golden
+    fuzz                differential fuzzing: compare interpreter and LLVM builds on generated programs
+                        flags: -count <N>, -seed <S>, -save <dir>, -clang <path>, -module-path <dir>,
+                        -stop-on-fail, -no-traps, -v
 
-common flags (all commands except test-suite):
+common flags (all commands except test-suite and fuzz):
     -timings            print time per compiler phase to stderr
 `
 
@@ -91,6 +96,17 @@ run :: proc(args: []string) -> int {
         defer delete(opts.module_paths)
         summary := suite.run_suite(opts, os.to_stream(os.stdout))
         defer suite.destroy_summary(&summary)
+        return len(summary.failures) > 0 ? 1 : 0
+    }
+
+    if command == "fuzz" {
+        opts, ok := parse_fuzz_args(args[2:])
+        if !ok {
+            return 2
+        }
+        defer delete(opts.module_paths)
+        summary := fuzz.run_fuzz(opts, os.to_stream(os.stdout))
+        defer fuzz.destroy_summary(&summary)
         return len(summary.failures) > 0 ? 1 : 0
     }
 
@@ -588,6 +604,80 @@ parse_suite_args :: proc(args: []string) -> (opts: suite.Options, ok: bool) {
                 return {}, false
             }
             opts.dir = a
+        }
+    }
+    opts.module_paths = mod_paths[:]
+    return opts, true
+}
+
+parse_fuzz_args :: proc(args: []string) -> (opts: fuzz.Options, ok: bool) {
+    opts.gen.allow_traps = true
+    mod_paths := make([dynamic]string)
+    for i := 0; i < len(args); i += 1 {
+        a := args[i]
+        switch a {
+        case "-count":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -count requires a number")
+                delete(mod_paths)
+                return {}, false
+            }
+            i += 1
+            n, parsed := strconv.parse_int(args[i])
+            if !parsed || n <= 0 {
+                fmt.eprintfln("error: invalid -count '%s'", args[i])
+                delete(mod_paths)
+                return {}, false
+            }
+            opts.count = n
+        case "-seed":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -seed requires a number")
+                delete(mod_paths)
+                return {}, false
+            }
+            i += 1
+            s, parsed := strconv.parse_u64(args[i])
+            if !parsed {
+                fmt.eprintfln("error: invalid -seed '%s'", args[i])
+                delete(mod_paths)
+                return {}, false
+            }
+            opts.seed = s
+        case "-save":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -save requires a directory")
+                delete(mod_paths)
+                return {}, false
+            }
+            i += 1
+            opts.save_dir = args[i]
+        case "-clang":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -clang requires a path")
+                delete(mod_paths)
+                return {}, false
+            }
+            i += 1
+            opts.clang_path = args[i]
+        case "-module-path":
+            if i + 1 >= len(args) {
+                fmt.eprintln("error: -module-path requires a directory")
+                delete(mod_paths)
+                return {}, false
+            }
+            i += 1
+            append(&mod_paths, args[i])
+        case "-stop-on-fail":
+            opts.stop_on_fail = true
+        case "-no-traps":
+            opts.gen.allow_traps = false
+        case "-v", "-verbose":
+            opts.verbose = true
+        case:
+            fmt.eprintfln("error: unknown fuzz flag '%s'", a)
+            delete(mod_paths)
+            return {}, false
         }
     }
     opts.module_paths = mod_paths[:]
