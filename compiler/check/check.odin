@@ -449,6 +449,7 @@ Checked_File :: struct {
     quotes:           map[^ast.Directive]Code_Handle,    // the template of each #code
     inserts:          map[^ast.Directive][]^ast.Node,    // the code of each #insert
     expansions:       map[^ast.Call]^Expansion,          // the calls of #expand procedures
+    return_targets:   map[^ast.Return]^Expansion,        // a return in inserted Code targeting an outer expansion or proc (nil)
     node_files:       map[^ast.Node]^source.Source_File, // the file of each root of inserted code
     // typeInfo of an interface or an interface instance: the argument node -> its info.
     interface_infos:  map[^ast.Node]Interface_Type_Info_Use,
@@ -472,6 +473,7 @@ Check_Context :: struct {
     suppressed_warnings: Warning_Set,
     lhs_write_ident:     ^ast.Ident, // plain '=' target ident (writes do not mark a local variable as read)
     expansion:           ^Expansion, // the macro expansion that is checked now, or nil
+    return_expansion:    ^Expansion, // the expansion that plain 'return' targets, or nil for the enclosing proc
     selector_base:       ^ast.Node,  // the left side of the selector that is checked now
     caller_scope_arg:    ^ast.Node,  // the argument expression checked for a #caller_scope parameter
 }
@@ -564,8 +566,17 @@ Checker :: struct {
     // Inserted code.
     hygiene:             map[^ast.Ident]Hygiene,           // the identifiers of inserted Code without backtick
     compiler_mod:        ^Module,                          // the Compiler module, after its first #compiler procedure
+    auto_quoted:         map[^ast.Directive]bool,             // synthetic '#code' directives created for macro Code arguments
+    macro_quotes:        map[Macro_Quote_Key]^ast.Directive,  // cached synthetic '#code' per argument node so re-checks reuse the handle
+    insert_return_exps:  map[^ast.Directive]^Expansion,       // #insert of a Code from a proc -> its return_expansion
     expansion_overflow:  bool,                             // an expansion did not end; its notes are reported
     marks:               int,                              // the last mark of an insertion
+}
+
+@(private)
+Macro_Quote_Key :: struct {
+    node:     ^ast.Node,
+    is_typed: bool,
 }
 
 @(private)

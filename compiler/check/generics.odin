@@ -463,10 +463,6 @@ make_poly_struct_template :: proc(c: ^Checker, v: ^ast.Struct_Type, name: string
 // Evaluates a polymorphic struct instantiation such as Typed_Buffer(s32) or Fixed_Vec(u8, 16).
 @(private)
 check_poly_struct_inst :: proc(c: ^Checker, call: ^ast.Call, tmpl: ^Poly_Struct_Template) -> Operand {
-    if call.trailing != nil {
-        not_supported(c, call.trailing, "a trailing block")
-        return invalid()
-    }
     num_params := len(tmpl.params)
     arg_nodes  := make([]^ast.Node, num_params, context.temp_allocator)
     filled     := make([]bool, num_params, context.temp_allocator)
@@ -904,10 +900,6 @@ Deferred_Untyped :: struct {
 // and checks runtime arguments against the concrete signature.
 @(private)
 check_poly_proc_call :: proc(c: ^Checker, v: ^ast.Call, tmpl: ^Poly_Proc_Template) -> Operand {
-    if v.trailing != nil {
-        not_supported(c, v.trailing, "a trailing block")
-        return invalid()
-    }
     if !has_proc_directive(tmpl.lit.type, "c_call") {
         check_call_has_context(c, v)
     }

@@ -1433,22 +1433,42 @@ wrap :: proc(i: i128, t: ^types.Type) -> i128 {
 
 @(private)
 check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
-    if v.trailing != nil {
-        not_supported(c, v.trailing, "a trailing block")
-        return invalid()
-    }
-
     saved_callee := c.callee
     c.callee = v.expr
     callee := check_expr(c, v.expr, nil)
     c.callee = saved_callee
     if callee.mode == .Value || callee.mode == .Poly_Proc || callee.mode == .Overloaded {
-        quote_macro_args(c, v, callee)
-        x := check_call_target(c, v, callee)
+        orig_args := v.args
+        defer v.args = orig_args
+        if callee.mode != .Overloaded {
+            pt: ^ast.Proc_Type
+            if callee.mode == .Poly_Proc {
+                pt = callee.poly_proc.lit.type
+            } else if lit := callee_lit(c, v.expr); lit != nil {
+                pt = lit.type
+            }
+            args, ok := prepare_macro_args(c, v, pt)
+            if !ok {
+                return invalid()
+            }
+            v.args = args
+        }
+        errors := c.diags.error_count
+        x      := check_call_target(c, v, callee)
         if info := macro_of_call(c, v); info != nil && !c.yielded {
+            if c.diags.error_count != errors {
+                // An argument has an error: the expansion is not checked.
+                return invalid()
+            }
             return check_expansion(c, v, info, x)
         }
         return x
+    }
+    if v.trailing != nil {
+        if callee.mode != .Invalid {
+            error(c, v.trailing.span, "a trailing block requires an #expand procedure whose last parameter is 'body: Code'")
+        }
+        return invalid()
     }
     #partial switch callee.mode {
     case .Invalid:

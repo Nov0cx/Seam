@@ -35,6 +35,7 @@ Inline_Frame :: struct {
     defer_base:    int,
     // A macro expansion: its `defer statements, which join the scope of the call when it ends.
     is_macro:      bool,
+    expansion:     ^check.Expansion,
     caller_defers: [dynamic]Defer_Entry,
 }
 
@@ -1628,6 +1629,46 @@ lower_for_each :: proc(l: ^Lowerer, f: ^ast.For, info: check.For_Info) {
 // The results are computed before the deferred statements run.
 @(private)
 lower_return :: proc(l: ^Lowerer, r: ^ast.Return) {
+    if target, has_target := l.checked.return_targets[r]; has_target {
+        lower_return_to(l, r, target)
+        return
+    }
+    lower_return_direct(l, r)
+}
+
+// Unwinds inline frames down to target (nil for the enclosing procedure), splicing each popped
+// macro's `defer statements at its defer base, and lowers r into that target.
+@(private)
+lower_return_to :: proc(l: ^Lowerer, r: ^ast.Return, target: ^check.Expansion) {
+    popped := make([dynamic]Inline_Frame, context.temp_allocator)
+    saved  := l.defers
+    all    := make([dynamic]Defer_Entry, len(saved), len(saved), context.temp_allocator)
+    copy(all[:], saved[:])
+    for len(l.inline_frames) > 0 {
+        top := l.inline_frames[len(l.inline_frames) - 1]
+        if top.expansion == target {
+            break
+        }
+        frame := pop(&l.inline_frames)
+        append(&popped, frame)
+        if frame.is_macro && len(frame.caller_defers) > 0 {
+            next_all := make([dynamic]Defer_Entry, 0, len(all) + len(frame.caller_defers), context.temp_allocator)
+            append(&next_all, ..all[:frame.defer_base])
+            append(&next_all, ..frame.caller_defers[:])
+            append(&next_all, ..all[frame.defer_base:])
+            all = next_all
+        }
+    }
+    l.defers = all
+    lower_return_direct(l, r)
+    l.defers = saved
+    for i := len(popped) - 1; i >= 0; i -= 1 {
+        append(&l.inline_frames, popped[i])
+    }
+}
+
+@(private)
+lower_return_direct :: proc(l: ^Lowerer, r: ^ast.Return) {
     // An inlined body makes a #tail call as a normal call.
     if len(r.results) == 1 && len(l.inline_frames) == 0 {
         if d, is_dir := r.results[0].derived.(^ast.Directive); is_dir && d.name == "tail" {

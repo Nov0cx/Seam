@@ -33,9 +33,11 @@ Code_Value :: struct {
     node:          ^ast.Node,   // a template or a tree: an expression, or a ^ast.Block for a block
     is_block:      bool,
     is_tree:       bool,
-    file:          ^source.Source_File,
-    home:          ^Scope,           // where the names without backtick resolve
-    unquotes:      []^ast.Directive, // a template: its #unquote directives in order
+    file:           ^source.Source_File,
+    home:           ^Scope,           // where the names without backtick resolve
+    return_exp:     ^Expansion,       // the return_expansion where #code was evaluated, when has_return_exp
+    has_return_exp: bool,
+    unquotes:       []^ast.Directive, // a template: its #unquote directives in order
     unquote_types: []^types.Type,    // a template: the type of each #unquote value
     splices:       []Splice,         // a quote: one for each #unquote of its template
 }
@@ -139,6 +141,12 @@ check_code :: proc(c: ^Checker, d: ^ast.Directive) -> Operand {
         append(&c.out.codes, Code_Value{node = node, is_block = d.block != nil, file = c.file, home = c.scope, unquotes = unquotes[:]})
         handle = Code_Handle(len(c.out.codes))
         c.out.quotes[d] = handle
+    }
+    // A body that is checked again has new scopes.
+    c.out.codes[handle - 1].home = c.scope
+    if c.proc_info != nil {
+        c.out.codes[handle - 1].return_exp = c.return_expansion
+        c.out.codes[handle - 1].has_return_exp = true
     }
     unquotes := c.out.codes[handle - 1].unquotes
     utypes   := make([]^types.Type, len(unquotes), c.allocator)
@@ -577,8 +585,16 @@ insert_code :: proc(c: ^Checker, d: ^ast.Directive, expr: bool) -> ([]^ast.Node,
     errors := c.diags.error_count
     nodes: []^ast.Node
     if x.mode == .Const && types.is_code(x.type) {
+        h := Code_Handle(x.value.(i128))
         is_block: bool
-        nodes, is_block = materialize(c, Code_Handle(x.value.(i128)))
+        nodes, is_block = materialize(c, h)
+        if h > 0 && int(h) <= len(c.out.codes) {
+            q := c.out.codes[h - 1]
+            t := q.template != 0 ? c.out.codes[q.template - 1] : q
+            if t.has_return_exp {
+                c.insert_return_exps[d] = t.return_exp
+            }
+        }
         if expr && (is_block || len(nodes) != 1) {
             error(c, d.operand.span, "'#insert' needs Code of one expression here, not a block")
             return nil, false

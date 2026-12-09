@@ -1540,6 +1540,7 @@ lower_expansion :: proc(l: ^Lowerer, exp: ^check.Expansion, arg_vals: []ir.Value
         exit_block    = exit_b,
         defer_base    = len(l.defers),
         is_macro      = true,
+        expansion     = exp,
         caller_defers = make([dynamic]Defer_Entry, context.temp_allocator),
     })
     for e, i in exp.params {
@@ -1585,16 +1586,7 @@ lower_backtick :: proc(l: ^Lowerer, v: ^ast.Backtick_Stmt) {
     case ^ast.Return:
         // A return of the caller. The deferred statements run in order: those of the macro, its
         // `defer statements, then those of the caller.
-        outer := pop(&l.inline_frames)
-        saved := l.defers
-        all   := make([dynamic]Defer_Entry, 0, len(saved) + len(outer.caller_defers), context.temp_allocator)
-        append(&all, ..saved[:outer.defer_base])
-        append(&all, ..outer.caller_defers[:])
-        append(&all, ..saved[outer.defer_base:])
-        l.defers = all
-        lower_return(l, s)
-        l.defers = saved
-        append(&l.inline_frames, outer)
+        lower_return_to(l, s, frame.expansion.parent)
     }
 }
 

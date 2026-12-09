@@ -76,53 +76,89 @@ is_code_param_syntax :: proc(n: ^ast.Node) -> bool {
     return is_ident && (id.name == "Code" || id.name == "TypedCode")
 }
 
-// Before the arguments of a macro call are checked: the argument of each Code parameter becomes a
-// '#code' of it, so it is not evaluated and its names resolve at the call.
+// True when a procedure is an #expand macro whose last parameter is 'body: Code' or 'body: TypedCode'.
 @(private)
-quote_macro_args :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) {
-    pt: ^ast.Proc_Type
-    #partial switch callee.mode {
-    case .Poly_Proc:
-        if !has_proc_directive(callee.poly_proc.lit.type, "expand") {
-            return
-        }
-        pt = callee.poly_proc.lit.type
-    case .Overloaded:
-        for e in callee.overloads {
-            lit := e.proc_lit
-            if e.kind == .Poly_Proc {
-                lit = e.poly_proc.lit
-            }
-            if lit == nil || !has_proc_directive(lit.type, "expand") {
-                continue
-            }
-            for f in lit.type.params {
-                if f.type != nil && is_code_param_syntax(f.type) {
-                    // @Incomplete: the Code arguments of an overloaded macro are quoted before the
-                    // overload is selected.
-                    not_supported(c, v, "a call of an overloaded #expand procedure with Code parameters")
-                    return
-                }
-            }
-        }
-        return
-    case:
-        lit := callee_lit(c, v.expr)
-        if lit == nil || !has_proc_directive(lit.type, "expand") {
-            return
-        }
-        pt = lit.type
+accepts_trailing_block :: proc(pt: ^ast.Proc_Type) -> bool {
+    if pt == nil || !has_proc_directive(pt, "expand") || len(pt.params) == 0 {
+        return false
     }
-    has_code := false
+    last := pt.params[len(pt.params) - 1]
+    return last.name != nil && last.name.name == "body" && last.type != nil && is_code_param_syntax(last.type)
+}
+
+// The procedure type syntax of an overload member, or nil.
+@(private)
+member_proc_type :: proc(m: ^Entity) -> ^ast.Proc_Type {
+    if m.kind == .Poly_Proc {
+        return m.poly_proc.lit.type
+    }
+    if m.proc_lit != nil {
+        return m.proc_lit.type
+    }
+    return nil
+}
+
+// Wraps an argument expression or block in a synthetic '#code' directive, cached per node so
+// re-checking a yielded body reuses the same Code handle and updates its home scope.
+@(private)
+make_code_quote :: proc(c: ^Checker, value: ^ast.Node, is_typed: bool, auto_quote := true) -> ^ast.Directive {
+    key := Macro_Quote_Key{node = value, is_typed = is_typed}
+    if existing, ok := c.macro_quotes[key]; ok {
+        if auto_quote {
+            c.auto_quoted[existing] = true
+        }
+        return existing
+    }
+    quote := ast.new_node(ast.Directive, value.span, c.parse_allocator)
+    quote.name = "code"
+    if b, is_block := value.derived.(^ast.Block); is_block {
+        quote.block = b
+    } else {
+        quote.operand = value
+    }
+    if auto_quote {
+        c.auto_quoted[quote] = true
+    }
+    c.macro_quotes[key] = quote
+    return quote
+}
+
+// Prepares the arguments of a call for a candidate procedure type pt:
+// attaches a trailing block as 'body = #code { ... }', and quotes arguments of Code parameters
+// on #expand procedures. Returns false on an invalid trailing block.
+@(private)
+prepare_macro_args :: proc(c: ^Checker, v: ^ast.Call, pt: ^ast.Proc_Type) -> ([]^ast.Node, bool) {
+    trailing_arg: ^ast.Field_Value
+    if v.trailing != nil {
+        if !accepts_trailing_block(pt) {
+            error(c, v.trailing.span, "a trailing block requires an #expand procedure whose last parameter is 'body: Code'")
+            return v.args, false
+        }
+        last     := pt.params[len(pt.params) - 1]
+        is_typed := last.type.derived.(^ast.Ident).name == "TypedCode"
+        quote    := make_code_quote(c, v.trailing, is_typed, auto_quote = false)
+        name     := ast.new_node(ast.Ident, v.trailing.span, c.parse_allocator)
+        name.name = "body"
+        trailing_arg = ast.new_node(ast.Field_Value, v.trailing.span, c.parse_allocator)
+        trailing_arg.name = name
+        trailing_arg.value = quote
+    }
+
+    if pt == nil || !has_proc_directive(pt, "expand") {
+        return v.args, true
+    }
+    has_code := trailing_arg != nil
     for f in pt.params {
         has_code ||= f.type != nil && is_code_param_syntax(f.type)
     }
     if !has_code {
-        return
+        return v.args, true
     }
-    args := make([]^ast.Node, len(v.args), c.parse_allocator)
+
+    extra := trailing_arg != nil ? 1 : 0
+    args  := make([]^ast.Node, len(v.args) + extra, c.parse_allocator)
     copy(args, v.args)
-    for arg, i in args {
+    for arg, i in v.args {
         pi           := i
         value        := arg
         fv, is_named := arg.derived.(^ast.Field_Value)
@@ -139,9 +175,8 @@ quote_macro_args :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) {
         if d, is_dir := value.derived.(^ast.Directive); is_dir && d.name == "code" {
             continue
         }
-        quote := ast.new_node(ast.Directive, value.span, c.parse_allocator)
-        quote.name = "code"
-        quote.operand = value
+        is_typed := pt.params[pi].type.derived.(^ast.Ident).name == "TypedCode"
+        quote    := make_code_quote(c, value, is_typed, auto_quote = true)
         if is_named {
             named := ast.new_node(ast.Field_Value, fv.span, c.parse_allocator)
             named.name = fv.name
@@ -151,16 +186,58 @@ quote_macro_args :: proc(c: ^Checker, v: ^ast.Call, callee: Operand) {
             args[i] = quote
         }
     }
-    v.args = args
+    if trailing_arg != nil {
+        args[len(v.args)] = trailing_arg
+    }
+    return args, true
 }
 
-// The results that a 'return' in the current code gives: of the expansion, else of the procedure.
+// True when any #expand overload in members has a Code or TypedCode parameter at arg's position or name.
+@(private)
+is_possible_code_arg :: proc(members: []^Entity, arg: ^ast.Node, index: int) -> bool {
+    fv, is_named := arg.derived.(^ast.Field_Value)
+    name: string
+    if is_named {
+        id, ok := fv.name.derived.(^ast.Ident)
+        if !ok {
+            return false
+        }
+        name = id.name
+    }
+    for m in members {
+        pt := member_proc_type(m)
+        if pt == nil || !has_proc_directive(pt, "expand") {
+            continue
+        }
+        pi := is_named ? find_param_index(pt.params, name) : index
+        if pi >= 0 && pi < len(pt.params) && pt.params[pi].type != nil && is_code_param_syntax(pt.params[pi].type) {
+            return true
+        }
+    }
+    return false
+}
+
+// The results that a 'return' in the current code gives: of the target expansion, else of the procedure.
 @(private)
 current_results :: proc(c: ^Checker) -> []^types.Type {
-    if c.expansion != nil {
-        return c.expansion.results
+    if c.return_expansion != nil {
+        return c.return_expansion.results
     }
     return c.proc_info.type.results
+}
+
+// True when target is cur or an enclosing expansion of cur (nil is the enclosing procedure).
+@(private)
+is_ancestor_expansion :: proc(cur, target: ^Expansion) -> bool {
+    if target == nil {
+        return true
+    }
+    for p := cur; p != nil; p = p.parent {
+        if p == target {
+            return true
+        }
+    }
+    return false
 }
 
 // Checks the expansion of the macro call v after its arguments are checked. x is the result of
@@ -265,20 +342,23 @@ check_expansion :: proc(c: ^Checker, v: ^ast.Call, info: ^Proc_Info, x: Operand)
     }
 
     saved_expansion := c.expansion
+    saved_ret_exp   := c.return_expansion
     saved_loops     := c.loop_depth
     saved_defers    := c.defer_depth
     c.expansion = exp
+    c.return_expansion = exp
     c.loop_depth = 0
     c.defer_depth = 0
     errors := c.diags.error_count
     check_stmt_list(c, exp.body)
     c.expansion = saved_expansion
+    c.return_expansion = saved_ret_exp
     c.loop_depth = saved_loops
     c.defer_depth = saved_defers
     if c.yielded {
         return invalid()
     }
-    if len(exp.results) > 0 && !terminates_list(c, exp.body) {
+    if len(exp.results) > 0 && !terminates_list(c, exp.body, exp) {
         diag.error(c.diags, info.file, {info.lit.body.span.hi - 1, info.lit.body.span.hi}, "the #expand procedure '%s' does not return a value on every path", exp.name)
     }
     if c.diags.error_count != errors {
@@ -362,9 +442,12 @@ check_backtick_stmt :: proc(c: ^Checker, v: ^ast.Backtick_Stmt) {
         check_stmt(c, s)
     case ^ast.Return:
         // A return of the caller: its results and its expansion.
+        saved_ret := c.return_expansion
         c.expansion = exp.parent
+        c.return_expansion = exp.parent
         check_return(c, s)
         c.expansion = exp
+        c.return_expansion = saved_ret
     case:
         error(c, v.span, "only 'defer' and 'return' can have a backtick")
     }

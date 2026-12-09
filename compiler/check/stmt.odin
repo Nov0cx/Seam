@@ -64,7 +64,12 @@ check_stmt :: proc(c: ^Checker, n: ^ast.Node) {
         }
         if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "insert" {
             if nodes, ok := insert_code(c, d, expr = false); ok {
+                saved_ret := c.return_expansion
+                if ret_exp, has_ret := c.insert_return_exps[d]; has_ret && is_ancestor_expansion(c.expansion, ret_exp) {
+                    c.return_expansion = ret_exp
+                }
                 check_stmt_list(c, nodes)
+                c.return_expansion = saved_ret
             }
             return
         }
@@ -789,6 +794,11 @@ check_return :: proc(c: ^Checker, r: ^ast.Return) {
         }
     }
     defer c.tail_return = nil
+    if c.return_expansion != c.expansion {
+        c.out.return_targets[r] = c.return_expansion
+    } else {
+        delete_key(&c.out.return_targets, r)
+    }
     results := current_results(c)
 
     // 'return b;' in a #modify block gives an empty message.
@@ -839,11 +849,21 @@ check_return :: proc(c: ^Checker, r: ^ast.Return) {
     }
 }
 
-// True when the statements end in a return on every path.
+// True when the statements end in a return targeting target (or an ancestor) on every path.
 @(private)
-terminates_list :: proc(c: ^Checker, stmts: []^ast.Node) -> bool {
+terminates_list :: proc(c: ^Checker, stmts: []^ast.Node, target: ^Expansion = nil) -> bool {
+    return terminates_list_for(c, stmts, target, target)
+}
+
+@(private)
+terminates :: proc(c: ^Checker, n: ^ast.Node, target: ^Expansion = nil) -> bool {
+    return terminates_for(c, n, target, target)
+}
+
+@(private)
+terminates_list_for :: proc(c: ^Checker, stmts: []^ast.Node, current, target: ^Expansion) -> bool {
     for s in stmts {
-        if terminates(c, s) {
+        if terminates_for(c, s, current, target) {
             return true
         }
     }
@@ -851,12 +871,30 @@ terminates_list :: proc(c: ^Checker, stmts: []^ast.Node) -> bool {
 }
 
 @(private)
-terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
+terminates_for :: proc(c: ^Checker, n: ^ast.Node, current, target: ^Expansion) -> bool {
     #partial switch v in n.derived {
     case ^ast.Return:
-        return true
+        if ret_target, has := c.out.return_targets[v]; has {
+            return is_ancestor_expansion(target, ret_target)
+        }
+        return is_ancestor_expansion(target, current)
+    case ^ast.Backtick_Stmt:
+        if _, is_ret := v.stmt.derived.(^ast.Return); is_ret && current != nil {
+            return is_ancestor_expansion(target, current.parent)
+        }
+    case ^ast.Expr_Stmt:
+        if d, is_dir := v.expr.derived.(^ast.Directive); is_dir && d.name == "insert" {
+            if nodes, ok := c.out.inserts[d]; ok {
+                return terminates_list_for(c, nodes, current, target)
+            }
+        }
+        if call, is_call := v.expr.derived.(^ast.Call); is_call {
+            if exp := c.out.expansions[call]; exp != nil {
+                return terminates_list_for(c, exp.body, exp, target)
+            }
+        }
     case ^ast.Block:
-        return terminates_list(c, v.stmts)
+        return terminates_list_for(c, v.stmts, current, target)
     case ^ast.If:
         if v.is_static {
             taken, ok := c.out.static_ifs[v]
@@ -864,9 +902,9 @@ terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
                 return false
             }
             if taken {
-                return v.body != nil && terminates(c, v.body)
+                return v.body != nil && terminates_for(c, v.body, current, target)
             }
-            return v.else_stmt != nil && terminates(c, v.else_stmt)
+            return v.else_stmt != nil && terminates_for(c, v.else_stmt, current, target)
         }
         if sw, is_switch := v.cond.derived.(^ast.Switch); is_switch {
             has_default := false
@@ -874,17 +912,17 @@ terminates :: proc(c: ^Checker, n: ^ast.Node) -> bool {
                 if len(clause.values) == 0 {
                     has_default = true
                 }
-                if !terminates_list(c, clause.body) {
+                if !terminates_list_for(c, clause.body, current, target) {
                     return false
                 }
             }
             return has_default || sw.is_complete
         }
-        return v.body != nil && v.else_stmt != nil && terminates(c, v.body) && terminates(c, v.else_stmt)
+        return v.body != nil && v.else_stmt != nil && terminates_for(c, v.body, current, target) && terminates_for(c, v.else_stmt, current, target)
     case ^ast.Directive:
-        return (v.name == "no_bounds_check" || v.name == "no_warnings") && v.operand != nil && terminates(c, v.operand)
+        return (v.name == "no_bounds_check" || v.name == "no_warnings") && v.operand != nil && terminates_for(c, v.operand, current, target)
     case ^ast.Push_Context:
-        return terminates(c, v.body)
+        return terminates_for(c, v.body, current, target)
     }
     return false
 }

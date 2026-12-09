@@ -248,6 +248,9 @@ conversion_cost :: proc(op: Operand, target: ^types.Type) -> int {
 convert_arg :: proc(c: ^Checker, call: ^ast.Call, op: ^Operand, target: ^types.Type, n: ^ast.Node) -> bool {
     if call == c.trial_call && op.mode != .Invalid {
         c.trial_cost += conversion_cost(op^, target)
+        if d, is_dir := n.derived.(^ast.Directive); is_dir && c.auto_quoted[d] {
+            c.trial_cost += 4
+        }
     }
     return convert(c, op, target, n)
 }
@@ -267,9 +270,12 @@ arg_value_node :: proc(arg: ^ast.Node) -> ^ast.Node {
 
 // Checks the arguments that need no type hint once, with real errors, and caches the operands for the trials.
 @(private)
-cache_call_args :: proc(c: ^Checker, v: ^ast.Call, cached: ^[dynamic]^ast.Node) -> bool {
+cache_call_args :: proc(c: ^Checker, v: ^ast.Call, cached: ^[dynamic]^ast.Node, members: []^Entity) -> bool {
     ok := true
-    for arg in v.args {
+    for arg, i in v.args {
+        if is_possible_code_arg(members, arg, i) {
+            continue
+        }
         node := arg_value_node(arg)
         if needs_hint(node) || node in c.arg_cache {
             continue
@@ -298,6 +304,13 @@ uncache :: proc(c: ^Checker, nodes: []^ast.Node) {
 // Checks the call with one member of an overload set as the callee.
 @(private)
 call_member :: proc(c: ^Checker, v: ^ast.Call, m: ^Entity) -> Operand {
+    orig_args := v.args
+    args, ok  := prepare_macro_args(c, v, member_proc_type(m))
+    if !ok {
+        return invalid()
+    }
+    v.args = args
+    defer v.args = orig_args
     if m.kind == .Poly_Proc {
         return check_poly_proc_call(c, v, m.poly_proc)
     }
@@ -446,7 +459,7 @@ report_ambiguous :: proc(c: ^Checker, span: source.Span, name: string, tied: []^
 
 // The argument types of a call for an error message. An argument that needs a type hint is '?'.
 @(private)
-describe_args :: proc(c: ^Checker, args: []^ast.Node) -> string {
+describe_args :: proc(c: ^Checker, args: []^ast.Node, has_trailing := false) -> string {
     b := strings.builder_make(context.temp_allocator)
     for arg, i in args {
         if i > 0 {
@@ -474,6 +487,12 @@ describe_args :: proc(c: ^Checker, args: []^ast.Node) -> string {
             strings.write_string(&b, type_name(op.type))
         }
     }
+    if has_trailing {
+        if len(args) > 0 {
+            strings.write_string(&b, ", ")
+        }
+        strings.write_string(&b, "{ ... }")
+    }
     return strings.to_string(b)
 }
 
@@ -490,13 +509,9 @@ is_spread_arg :: proc(arg: ^ast.Node) -> bool {
 // A call of an overloaded name: tries each member and checks the call with the best one.
 @(private)
 check_overloaded_call :: proc(c: ^Checker, v: ^ast.Call, members: []^Entity) -> Operand {
-    if v.trailing != nil {
-        not_supported(c, v.trailing, "a trailing block")
-        return invalid()
-    }
     cached := make([dynamic]^ast.Node, context.temp_allocator)
     defer uncache(c, cached[:])
-    if !cache_call_args(c, v, &cached) {
+    if !cache_call_args(c, v, &cached, members) {
         return invalid()
     }
 
@@ -506,7 +521,7 @@ check_overloaded_call :: proc(c: ^Checker, v: ^ast.Call, members: []^Entity) -> 
     }
     switch result {
     case .No_Match:
-        error(c, v.span, "no overload of '%s' matches the arguments (%s)", display_name(members[0].name), describe_args(c, v.args))
+        error(c, v.span, "no overload of '%s' matches the arguments (%s)", display_name(members[0].name), describe_args(c, v.args, v.trailing != nil))
         add_candidate_notes(c, members)
         return invalid()
     case .Ambiguous:
