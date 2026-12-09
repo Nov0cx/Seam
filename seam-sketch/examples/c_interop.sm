@@ -1,139 +1,112 @@
 // examples/c_interop.sm
 //
-// C interop. The base follows Jai (#library, #foreign, #c_call, #export);
-// interface-specific parts are marked with NEW:.
+// C interop: #system_library, #foreign, #c_variadic, #c_layout, #bits, #c_call, and #export.
 
-#import "Basic";
+#import "Core";
 
 // ===========================================================================
 // 1. Calling C: declare the library, then foreign procs.
 // ===========================================================================
 
-LIBC     :: #system_library "libc";
-STB_IMAGE :: #library "vendor/stb_image";      // links vendor/stb_image.{a,lib,so,dll}
+LIBC :: #system_library "libc";
 
 // The Seam name and the C symbol can differ.
-cMalloc  :: (size: u64) -> *void #foreign LIBC "malloc";
-cFree    :: (ptr: *void)         #foreign LIBC "free";
+cMalloc :: (size: u64) -> *void #foreign LIBC "malloc";
+cFree   :: (ptr: *void)         #foreign LIBC "free";
+cStrlen :: (s: *u8) -> u64      #foreign LIBC "strlen";
 
 // Variadic C functions need #c_variadic. Seam's own `..Any` variadics are a different ABI.
-printf :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
-
-stbi_load       :: (filename: *u8, x: *s32, y: *s32, channels: *s32, desired: s32) -> *u8 #foreign STB_IMAGE;
-stbi_image_free :: (data: *void) #foreign STB_IMAGE;
-
-// Seam strings are {count, data}, not NUL-terminated. Convert explicitly.
-loadImage :: (path: string) -> Image, ok: bool {
-    w, h, ch: s32;
-    pixels := stbi_load(tempCString(path), *w, *h, *ch, 4);
-    if !pixels  return .{}, false;
-    return .{ Width = w, Height = h, Pixels = pixels }, true;
-}
+cSnprintf :: (buf: *u8, size: u64, fmt: *u8, args: ..) -> s32 #foreign LIBC "snprintf" #c_variadic;
 
 // ===========================================================================
 // 2. Structs, unions, enums: plain structs already use the C layout.
-//    #c_layout adds a compile-time check against the C header (NEW, see 4).
+//    #c_layout marks structs that match C layout and enables #bits fields.
 // ===========================================================================
 
-ma_device_config :: struct #c_layout {
-    device_type:       ma_device_type;
-    sample_rate:       u32;
-    period_size_ms:    u32;
-    data_callback:     ma_device_data_proc;     // C function pointer
-    user_data:         *void;
-    playback: struct {
-        format:   ma_format;
-        channels: u32;
-    };
+MaDeviceType :: enum s32 { Playback :: 1; Capture :: 2; Duplex :: 3; }
+
+MaDevice :: struct #c_layout {
+    DeviceType: MaDeviceType;
+    SampleRate: u32;
+    UserData:   *void;
 }
 
-ma_device_type :: enum s32 { PLAYBACK :: 1; CAPTURE :: 2; DUPLEX :: 3; }
-
-// Bitfields only for C interop (unusual in Seam code).
+// Bitfields for C interop.
 VkGeometryInstance :: struct #c_layout {
-    transform:      [12] f32;
-    custom_index:   u32 #bits 24;
-    mask:           u32 #bits 8;
-    sbt_offset:     u32 #bits 24;
-    flags:          u32 #bits 8;
-    blas_address:   u64;
+    Transform:    [12] f32;
+    CustomIndex:  u32 #bits 24;
+    Mask:         u32 #bits 8;
+    SbtOffset:    u32 #bits 24;
+    Flags:        u32 #bits 8;
+    BlasAddress:  u64;
 }
+
+#assert sizeOf(VkGeometryInstance) == 64;
 
 // ===========================================================================
 // 3. Callbacks from C: #c_call procs have no Seam `context` (allocator,
 //    logger, temp storage). Push one explicitly, like in Jai.
 // ===========================================================================
 
-ma_device_data_proc :: #type (device: *ma_device, out: *void, in: *void, frames: u32) #c_call;
+MaDeviceDataProc :: #type (device: *MaDevice, out: *void, frames: u32) #c_call;
 
-audioCallback :: (device: *ma_device, out: *void, in: *void, frames: u32) #c_call {
-    mixer := cast(*Mixer) device.user_data;
+Mixer :: struct {
+    Ctx:    Context;
+    Gain:   f32;
+    Frames: u32;
+}
+
+mix :: (mixer: *Mixer, out: *f32, frames: u32) {
+    for i: 0..<cast(s64) frames {
+        p := out + i;
+        p.* = mixer.Gain;
+    }
+    mixer.Frames += frames;
+}
+
+audioCallback :: (device: *MaDevice, out: *void, frames: u32) #c_call {
+    mixer := cast(*Mixer) device.UserData;
     push_context mixer.Ctx {                 // the context saved when the device was created
         mix(mixer, cast(*f32) out, frames);
     }
 }
 
-// ===========================================================================
-// 4. NEW: bindings generated at compile time from C headers.
-//    The generator parses the header (built-in C front end) and returns Code,
-//    not a string, so declarations land with correct source locations and
-//    each one can be filtered or renamed.
-// ===========================================================================
-
-MINIAUDIO :: #library "vendor/miniaudio";
-
-#insert #run cBindings("vendor/miniaudio.h", .{
-    Library    = "miniaudio",
-    Include    = .["ma_*", "MA_*"],
-    StripPrefix = "",                       // keep names identical to C
-    Rename     = (name: string) -> string { return name; },
-    VerifyLayouts = true,                   // emit #assert sizeOf/offsetOf for each struct
-});
+invokeAudio :: (cb: MaDeviceDataProc, device: *MaDevice, out: *void, frames: u32) {
+    cb(device, out, frames);
+}
 
 // ===========================================================================
-// 5. Exporting Seam to C: #export with a C ABI + a generated header.
+// 4. Exporting Seam to C: #export with a C ABI.
 // ===========================================================================
 
 seamAdd :: (a: s32, b: s32) -> s32 #export "seam_add" #c_call { return a + b; }
 
-#run writeCHeader("out/seam_api.h", .[ seamAdd ]);
+main :: () {
+    // Foreign malloc/free and C string interop.
+    mem := cast(*u8) cMalloc(64);
+    assert(mem != null);
+    defer cFree(mem);
 
-// ===========================================================================
-// 6. NEW: C and interfaces.
-// ===========================================================================
+    // Variadic C call with #c_variadic.
+    n := cSnprintf(mem, 64, tempCString("sum=%d"), seamAdd(19, 23));
+    assert(n == 6);
+    assert(cStrlen(mem) == 6);
 
-// 6a. An impl can satisfy interface procs directly with foreign symbols.
-//     No wrapper needed if the C signature matches. File: modules/Audio/FMOD.sm
-//
-//     #implements Audio, "FMOD";
-//     FMOD :: #library "vendor/fmod";
-//
-//     Sound :: struct { Handle: *FMOD_SOUND; }
-//     init     :: () -> bool                 #foreign FMOD "fmod_shim_init";
-//     shutdown :: ()                          #foreign FMOD "fmod_shim_shutdown";
-//     play     :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
-//     // signatures checked against Audio.smi like any other impl
+    // C bitfield layout.
+    inst: VkGeometryInstance;
+    inst.CustomIndex = 0x123456;
+    inst.Mask        = 0xFF;
+    inst.SbtOffset   = 7;
+    inst.Flags       = 3;
+    inst.BlasAddress = 0x1000;
+    assert(inst.CustomIndex == 0x123456 && inst.Mask == 0xFF && inst.Flags == 3);
 
-// 6b. Export an interface INSTANCE to C. Generates C-ABI entry points named
-//     prefix + proc name, opaque handle typedefs, and a header. C code
-//     (or another language) can then drive the Seam renderer:
-//
-//       #export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";
-//
-//     out/gfx.h:
-//       typedef struct gfx_Device gfx_Device;          // #opaque  -> incomplete type
-//       typedef struct gfx_Buffer gfx_Buffer;
-//       gfx_Device *gfx_createDevice(void *window, bool *ok);
-//       gfx_Buffer *gfx_createBuffer(gfx_Device *d, uint64_t size, uint8_t usage, gfx_Allocator allocator);
-//       ...
-//     Polymorphic and #compile_time procs are skipped (with a note).
-//     Default procs are exported like any other proc.
+    // #c_call callback restoring Seam context.
+    mixer := Mixer.{ Ctx = context, Gain = 0.5 };
+    dev   := MaDevice.{ DeviceType = .Playback, SampleRate = 48000, UserData = *mixer };
+    samples: [4] f32;
+    invokeAudio(audioCallback, *dev, *samples[0], 4);
+    assert(mixer.Frames == 4 && samples[3] == 0.5);
 
-// 6c. A #dynamic import can include impls that live in a C shared library
-//     loaded at runtime (plugins). The library must export the symbols
-//     6b would generate for that interface.
-//
-//       Gfx :: #import "Gfx"(impl = #dynamic .["Vulkan", "D3D12", #plugin "gfx_*.dll"], P = Platform);
-//
-//     Resources are opaque, so the program holds only pointers to the objects
-//     of a plugin.
+    print("c_interop ok (seamAdd=%, size=%)\n", seamAdd(19, 23), sizeOf(VkGeometryInstance));
+}

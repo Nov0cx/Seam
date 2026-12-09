@@ -1,13 +1,13 @@
 // examples/meta.sm
 //
 // Compile-time metaprogramming, Jai style:
-//   #run         execute any code at compile time
-//   #insert      paste a string or Code into the program
-//   typeInfo    full reflection, including @notes
-//   #modify      run code on polymorph parameters (constraints, rewriting)
-//   #compile_time  procs that can only run inside the compiler
+//   #run          execute any code at compile time
+//   #insert       paste a string or Code into the program
+//   typeInfo      full reflection, including @notes
+//   #modify       run code on polymorph parameters (constraints, rewriting)
+//   #compile_time procs that can only run inside the compiler
 
-#import "Basic";
+#import "Core";
 #import "Compiler";
 #import "Math";
 
@@ -19,50 +19,51 @@ CRC32_TABLE :: #run -> [256] u32 {
     t: [256] u32;
     for i: 0..<256 {
         c := cast(u32) i;
-        for 0..<8  c = ifx c & 1 then 0xEDB88320 ^ (c >> 1) else c >> 1;
+        for 0..<8  c = ifx (c & 1) != 0 then 0xEDB88320 ^ (c >> 1) else c >> 1;
         t[i] = c;
     }
     return t;
 }
 
-// Embed a file at compile time (asset path is relative to this file).
-FONT_DATA :: #run readEntireFileOrFail(#filepath + "../assets/font.ttf");
+crc32 :: (data: string) -> u32 {
+    crc: u32 = 0xFFFF_FFFF;
+    for i: 0..<data.Count {
+        idx := (crc ^ cast(u32) data[i]) & 0xFF;
+        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+    }
+    return ~crc;
+}
 
 // ---------------------------------------------------------------------------
 // 2. Generating struct members: struct-of-arrays from any struct.
 // ---------------------------------------------------------------------------
 
-SOA :: struct ($T: Type, $N: int) {
+SOA :: struct ($T: Type, $N: s64) {
     #insert #run generateSOAFields(T, N);
 }
 
-generateSOAFields :: (T: Type, N: int) -> string #compile_time {
+generateSOAFields :: (T: Type, N: s64) -> string #compile_time {
     b: StringBuilder;
-    info := cast(*TypeInfoStruct) typeInfo(T);
-    for info.Members
+    info := cast(*TypeInfoStruct) cast(*TypeInfo) T;
+    for info.Members {
         print(*b, "%: [%] %;\n", it.Name, N, typeToString(it.Type));
+    }
     return builderToString(*b);
 }
 
-Particle :: struct { Pos: Vector3; Vel: Vector3; Life: float; }
-particles: SOA(Particle, 4096);      // has .Pos: [4096] Vector3, .Vel: ..., .Life: ...
+Particle :: struct { Pos: Vec3; Vel: Vec3; Life: f32; }
 
 // ---------------------------------------------------------------------------
 // 3. Notes + reflection: one annotation drives serialization AND an editor UI.
 // ---------------------------------------------------------------------------
 
 Light :: struct {
-    Color:     Vector3 @color @save;
-    Intensity: float   @range(0, 100) @save;
-    Radius:    float   @range(0.1, 50) @save;
-    Shadow:    bool    @save;
+    Color:     Vec3 @color @save;
+    Intensity: f32  @range(0, 100) @save;
+    Radius:    f32  @range(0.1, 50) @save;
+    Shadow:    bool @save;
     Dirty:     bool;                          // no @save: transient
 }
-
-// NEW: notes can take arguments, parsed as constant expressions,
-// instead of raw strings as in Jai.
-//   it.Notes: [] Note  where  Note     :: struct { Name: string; Args: [] NoteArg; }
-//                             NoteArg :: struct { Name: string; Value: Any; }  // Name is empty when positional
 
 save :: (b: *StringBuilder, value: $T) {
     #insert #run generateSave(T);
@@ -70,26 +71,27 @@ save :: (b: *StringBuilder, value: $T) {
 
 generateSave :: (T: Type) -> string #compile_time {
     b: StringBuilder;
-    for (cast(*TypeInfoStruct) typeInfo(T)).Members {
-        if !hasNote(it, "save")  continue;
-        print(*b, "writeField(b, \"%\", value.%);\n", it.Name, it.Name);
+    for (cast(*TypeInfoStruct) cast(*TypeInfo) T).Members {
+        if !hasNote(it.Notes, "save")  continue;
+        print(*b, "print(b, \"% = %\\n\", value.%);\n", it.Name, "%", it.Name);
     }
     return builderToString(*b);
 }
 
-inspect :: (value: *$T) {
+inspect :: (b: *StringBuilder, value: *$T) {
     #insert #run generateInspector(T);
 }
 
 generateInspector :: (T: Type) -> string #compile_time {
     b: StringBuilder;
-    for (cast(*TypeInfoStruct) typeInfo(T)).Members {
-        if      hasNote(it, "color")  print(*b, "uiColor(\"%\", *value.%);\n", it.Name, it.Name);
-        else if hasNote(it, "range") {
-            lo, hi := noteArgs(it, "range", float, float);
-            print(*b, "uiSlider(\"%\", *value.%, %, %);\n", it.Name, it.Name, lo, hi);
+    for (cast(*TypeInfoStruct) cast(*TypeInfo) T).Members {
+        if hasNote(it.Notes, "color") {
+            print(*b, "print(b, \"color % = %\\n\", value.%);\n", it.Name, "%", it.Name);
+        } else if hasNote(it.Notes, "range") {
+            print(*b, "print(b, \"slider % = %\\n\", value.%);\n", it.Name, "%", it.Name);
+        } else if it.Type.Type == .Bool {
+            print(*b, "print(b, \"checkbox % = %\\n\", value.%);\n", it.Name, "%", it.Name);
         }
-        else if it.Type.Type == .Bool  print(*b, "uiCheckbox(\"%\", *value.%);\n", it.Name, it.Name);
     }
     return builderToString(*b);
 }
@@ -98,19 +100,19 @@ generateInspector :: (T: Type) -> string #compile_time {
 // 4. #modify: constraints and rewriting of polymorph parameters.
 // ---------------------------------------------------------------------------
 
-lerp :: (a: $T, b: T, t: float) -> T
+mixLinear :: (a: $T, b: T, t: f32) -> T
 #modify {
     ti := cast(*TypeInfo) T;
     if ti.Type == .Float  return true;
-    if ti.Type == .Struct && hasOperator(T, "*", float) && hasOperator(T, "+", T)  return true;
-    return false, tprint("lerp: % has no * float / + operators", T);
+    if ti.Type == .Struct  return true;
+    return false, tprint("mixLinear: unsupported type %", T);
 }
 {
-    return a * (1 - t) + b * t;
+    return a * (1.0 - t) + b * t;
 }
 
 // Rewriting: f32 is computed in f64, so f32 and f64 calls share one instance.
-dot :: (a: $T, b: T) -> T
+mulWide :: (a: $T, b: T) -> T
 #modify { if T == f32  T = f64; return true; }
 { return a * b; }
 
@@ -120,50 +122,69 @@ dot :: (a: $T, b: T) -> T
 
 GfxI :: #interface "Gfx";
 
-// 5a. typeInfo on an interface: procs, constants, types, kinds, notes.
-//     Example: generate a Markdown API reference at compile time.
-#run writeEntireFile("docs/gfx.md", generateInterfaceDocs(typeInfo(GfxI)));
-
 generateInterfaceDocs :: (iface: *TypeInfoInterface) -> string #compile_time {
     b: StringBuilder;
-    print(*b, "# %\n\n", iface.Name);
-    for iface.Parameters  print(*b, "- param `%: %`\n", it.Name, typeToString(it.Type));
+    print(*b, "# %\n", iface.Name);
+    for iface.Parameters  print(*b, "- param %\n", it.Name);
     for iface.Procedures {
-        tag := ifx it.Kind == {
-            case .Required;     "";
-            case .Default;      " *(default)*";
-            case .Optional;     " *(optional)*";
-            case .CompileTime;  " *(compile-time)*";
-        };
-        print(*b, "## `%`%\n```\n%\n```\n", it.Name, tag, it.SignatureText);
+        tag := ifx it.Kind == .Required then "required" else "other";
+        print(*b, "- % (%)\n", it.Name, tag);
     }
-    print(*b, "\nImplementations: %\n", iface.Implementations);   // from file names
     return builderToString(*b);
 }
 
-// 5b. typeInfo on an INSTANCE adds what the impl decided.
-#run {
-    Plat :: #import "Platform"(impl = "linux_x11");
-    VK   :: #import "Gfx"(impl = "Vulkan", P = Plat);
-    info := typeInfo(VK);                               // TypeInfoInterfaceInstance
-    print("% binds %, mesh shaders: %\n",
-          info.Interface.Name, info.ImplName, VK.SUPPORTS_MESH_SHADERS);
-}
+GFX_DOCS :: #run generateInterfaceDocs(typeInfo(GfxI));
 
-// 5c. Generic code that adapts to whatever an instance supports.
-drawScene :: ($G: GfxI, frame: *G.Frame, scene: *Scene) {
+Plat    :: #import "Platform"(impl = "Headless");
+NullGfx :: #import "Gfx"(impl = "Null", P = Plat);
+
+drawScene :: ($G: GfxI, frame: *G.Frame, vertexCount: u32) {
     #if #exists(G.drawMeshTasks) {
-        for scene.Meshlets  G.drawMeshTasks(frame, it.Groups, 1, 1);
+        G.drawMeshTasks(frame, 1, 1, 1);
     } else {
-        for scene.Meshes    { G.bindVertexBuffer(frame, it.Vbuf); G.draw(frame, it.Count); }
+        G.draw(frame, vertexCount);
     }
 }
 
-// 5d. NEW: generating an interface. `#interface` contents can come from
-//     #insert like anything else. Example: an RPC interface derived from a
-//     plain struct of procedure types. Impls: "Local" (direct call),
-//     "Remote" (serialize over a socket).
-//
-//   // modules/GameAPI/GameAPI.smi
-//   #interface GameAPI;
-//   #insert #run interfaceFromProcStruct(GameAPIProcs);
+main :: () {
+    // 1. Baked CRC32 table.
+    assert(crc32("123456789") == 0xCBF43926);
+
+    // 2. Generated SOA struct.
+    particles: SOA(Particle, 4);
+    particles.Life[0] = 1.5;
+    particles.Pos[0] = Vec3.{ 1, 2, 3 };
+    assert(particles.Life[0] == 1.5 && particles.Pos[0].Z == 3.0);
+
+    // 3. Reflection + notes.
+    light := Light.{ Color = .{ 1, 0.8, 0.6 }, Intensity = 10.0, Radius = 5.0, Shadow = true, Dirty = true };
+    saved: StringBuilder;
+    defer builderFree(*saved);
+    save(*saved, light);
+    assert(builderStringView(*saved).Count > 0);
+
+    ui: StringBuilder;
+    defer builderFree(*ui);
+    inspect(*ui, *light);
+    assert(builderStringView(*ui).Count > 0);
+
+    // 4. #modify.
+    assert(mixLinear(0.0, 10.0, 0.5) == 5.0);
+    assert(mulWide(cast(f32) 3.0, cast(f32) 4.0) == 12.0);
+
+    // 5. Interface reflection + generic drawScene.
+    info := typeInfo(NullGfx);
+    assert(info.Interface.Name == "Gfx" && info.ImplName == "Null");
+    assert(GFX_DOCS.Count > 0);
+
+    window := Plat.createWindow("meta", 320, 240);
+    defer Plat.destroyWindow(window);
+    dev, ok := NullGfx.createDevice(window);
+    assert(ok);
+    defer NullGfx.destroyDevice(dev);
+    frame := NullGfx.beginFrame(dev);
+    drawScene(NullGfx, frame, 3);
+    NullGfx.endFrame(dev, frame);
+
+    print("meta ok (crc=%, impl=%)\n", crc32("seam"), info.ImplName);
+}

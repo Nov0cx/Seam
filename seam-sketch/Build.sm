@@ -3,26 +3,51 @@
 // Binding lives at the import site. The build metaprogram passes in config
 // constants and hooks into the compiler's message loop (Jai style).
 //
-//   seam build Build.sm                         -> default renderer for the OS
-//   seam build Build.sm - renderer=Null trace   -> headless with call tracing
-//   seam build Build.sm - dynamic               -> builds src/main_dynamic.sm
-//   seam build Build.sm - checkAll              -> type-check every impl (CI)
+//   seam build Build.sm                         -> default renderer (Software)
+//   seam build Build.sm - renderer=Null         -> headless Null renderer
 //   seam build Build.sm - test                  -> builds tests/gfx_tests.sm: all @test procs,
 //                                                  the Gfx conformance tests once per impl
 
-#import "Basic";
+#import "Core";
 #import "Compiler";
 #import "Testing";
 
 #run build();
 
+hasFlag :: (args: [] string, flag: string) -> bool #compile_time {
+    for args  if it == flag  return true;
+    return false;
+}
+
+getArg :: (args: [] string, key: string, default: string) -> string #compile_time {
+    prefix := tprint("%=", key);
+    for args {
+        if it.Count >= prefix.Count && it[0..<prefix.Count] == prefix {
+            return it[prefix.Count..<it.Count];
+        }
+    }
+    return default;
+}
+
+joinStrings :: (items: [] string, sep: string) -> string #compile_time {
+    b: StringBuilder;
+    for item, i: items {
+        if i > 0  builderAppend(*b, sep);
+        builderAppend(*b, item);
+    }
+    return builderToString(*b);
+}
+
+hasString :: (items: [] string, value: string) -> bool #compile_time {
+    for items  if it == value  return true;
+    return false;
+}
+
 build :: () #compile_time {
-    setBuildOptionsDc(.{DoOutput = false});
+    setBuildOptionsDc(.{ DoOutput = false });
 
     args     := getBuildOptions().CompileTimeCommandLine;
-    renderer := getArg(args, "renderer", default = #if OS == .Windows then "D3D12" else "Vulkan");
-    trace    := hasFlag(args, "trace");
-    dynamic  := hasFlag(args, "dynamic");
+    renderer := getArg(args, "renderer", default = "Software");
     testing  := hasFlag(args, "test");
     release  := hasFlag(args, "release");
 
@@ -32,14 +57,13 @@ build :: () #compile_time {
     if release  setOptimization(*opts, .Optimized);
     setBuildOptions(opts, w);
 
-    addBuildString(tprint("RENDERER :: \"%\";\nTRACE :: %;\nTESTING :: %;\n", renderer, trace, testing), w);
+    addBuildString(tprint("RENDERER :: \"%\";\nDEBUG :: %;\nTESTING :: %;\n", renderer, !release, testing), w);
 
     if hasFlag(args, "checkAll")  checkAllImplementations(w);
 
     compilerBeginIntercept(w);
-    if testing                 addBuildFile("tests/gfx_tests.sm", w);
-    else if dynamic            addBuildFile("src/main_dynamic.sm", w);
-    else                       addBuildFile("src/main.sm", w);
+    if testing  addBuildFile("tests/gfx_tests.sm", w);
+    else        addBuildFile("src/main.sm", w);
 
     tests: Testing;
     bound: [..] string;   // a message is valid until the next wait: keep copies
@@ -49,11 +73,11 @@ build :: () #compile_time {
         if msg.Kind == .InterfaceInstance {
             // Sent once per interface instance, when its import makes it.
             inst := cast(*MessageInterfaceInstance) msg;
-            arrayAdd(*bound, tprint("%  -> %  (%:%)", inst.InterfaceName, join(inst.ImplNames, ", "),
+            arrayAdd(*bound, sprint("%  -> %  (%:%)", inst.InterfaceName, joinStrings(inst.ImplNames, ", "),
                                     inst.Location.FullyPathedFilename, inst.Location.LineNumber));
 
             // Build policy: no stub backends in release builds.
-            if release && inst.InterfaceName == "Gfx" && arrayFind(inst.ImplNames, "Null")
+            if release && inst.InterfaceName == "Gfx" && hasString(inst.ImplNames, "Null")
                 compilerReport("the null renderer can't ship in release builds", inst.Location);
 
             // The Gfx conformance tests run with each impl that builds on this host.
@@ -70,8 +94,5 @@ build :: () #compile_time {
     }
     compilerEndIntercept(w);
 
-    // Summary of what got bound, e.g.:
-    //   Platform  -> linux_x11        (src/main.sm:7)
-    //   Gfx       -> Vulkan           (src/main.sm:13)
     for bound  print("%\n", it);
 }

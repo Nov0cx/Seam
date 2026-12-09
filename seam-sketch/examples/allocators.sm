@@ -1,25 +1,32 @@
 // examples/allocators.sm
 //
 // The implicit context and the built-in allocators in use.
-// Everything here comes from modules/Prelude/Memory (loaded into every program).
+// Allocator types and macros come from modules/Prelude/Memory (loaded into every program).
 
-#import "Basic";
+#import "Core";
 
-Files :: #import "Fs"(impl = "OS");
+Files :: #import "FileSystem"(impl = "Memory");
 
 // ---------------------------------------------------------------------------
 // 1. The implicit context: callees allocate with whatever the caller set.
 // ---------------------------------------------------------------------------
 
 splitWords :: (s: string) -> [] string {
-    words: [..] string;                         // [..] grows with context.allocator
-    for part: split(s, " ")  if part  arrayAdd(*words, part);
+    words: [..] string;                         // [..] grows with context.Allocator
+    start: s64 = 0;
+    for i: 0..<s.Count {
+        if s[i] == 32 { // ' '
+            if i > start  arrayAdd(*words, s[start..<i]);
+            start = i + 1;
+        }
+    }
+    if start < s.Count  arrayAdd(*words, s[start..<s.Count]);
     return words;
 }
 
 contextDemo :: () {
     a := splitWords("the quick brown fox");    // heap (the default)
-    defer arrayFree(a);
+    defer free(a.Data);
 
     withAllocator(TEMP) {
         b := splitWords("jumps over the lazy dog");   // temp: no free needed
@@ -28,6 +35,7 @@ contextDemo :: () {
 
     pushAllocator(TEMP);                       // rest of THIS scope uses temp
     c := splitWords("all temp from here on");
+    print("% temp words\n", c.Count);
 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +66,8 @@ prefixDemo :: () {
 // 3. Arena: one lifetime for a whole phase, freed in one go.
 // ---------------------------------------------------------------------------
 
+NavMesh :: struct { NodeCount: s64; }
+
 Level :: struct {
     Name:     string;
     Entities: [] Entity;
@@ -65,6 +75,24 @@ Level :: struct {
 }
 
 levelArena: Arena;
+
+copyString :: (s: string, allocator := context.Allocator) -> string {
+    if s.Count == 0  return "";
+    buf := newArray(s.Count, u8, allocator = allocator);
+    copyMemory(buf.Data, s.Data, s.Count);
+    return cast(string) buf;
+}
+
+parseEntities :: (src: [] u8) -> [] Entity {
+    count := ifx src.Count > 0 then 2 else 0;
+    return newArray(count, Entity);
+}
+
+buildNavMesh :: (entities: [] Entity) -> *NavMesh {
+    nav := new(NavMesh);
+    nav.NodeCount = entities.Count * 4;
+    return nav;
+}
 
 loadLevel :: (path: string) -> *Level {
     arenaReset(*levelArena);                  // drop the previous level, keep the chunks
@@ -84,10 +112,11 @@ compileDemo :: (src: string) {
     defer arenaFree(*arena);
 
     withAllocator(arenaAllocator(*arena)) {
-        tokens := tokenize(src);
+        tokens := splitWords(src);
         mark := arenaMark(*arena);
-        ast := parse(tokens);
-        if !ast  arenaRewind(*arena, mark);    // parse failed: drop its partial tree, keep tokens
+        ast := newArray(tokens.Count, s64);
+        if ast.Count == 0  arenaRewind(*arena, mark);    // parse failed: drop partial tree, keep tokens
+        print("compiled % tokens\n", tokens.Count);
     }
 }
 
@@ -105,13 +134,14 @@ World :: struct {
 }
 
 worldInit :: (w: *World) -> bool {
-    if !virtualArenaInit(*w.Storage, reserve = 32 * GiB)  return false;
+    if !virtualArenaInit(*w.Storage, reserve = 64 * MiB)  return false;
     w.Entities.Allocator = virtualArenaAllocator(*w.Storage);
     return true;
 }
 
-spawn :: (w: *World, parent: *Entity) -> *Entity {
+spawn :: (w: *World, id: u32, parent: *Entity) -> *Entity {
     e := arrayAdd(*w.Entities);     // may grow the array...
+    e.ID = id;
     e.Parent = parent;              // ...but `parent` is still valid: StableAddresses
     return e;
 }
@@ -126,26 +156,17 @@ worldFree :: (w: *World) {
 // 5. Temp allocator: per-thread scratch, reset once per frame.
 // ---------------------------------------------------------------------------
 
-frame :: (fps: float, fileName: string) {
+frame :: (fps: f32, fileName: string) {
     label := tprint("fps: %", fps);              // temp
-    path  := tempCString(fileName);          // temp, for a C call
-    cOpen(path);
-    drawText(label);
+    path  := tempCString(fileName);              // temp, for a C call
+    assert(label.Count > 0 && path != null);
 
     // nested scratch that should not survive even until the frame ends
     withTempMark {
-        histogram := newArray(65_536, u32, allocator = TEMP);
-        buildHistogram(histogram);
-        drawHistogram(histogram);
-    }                                           // rewound: the 256 KiB are reused next time
-}
-
-mainLoop :: () {
-    for running {
-        frame(fps, "save.dat");
-        resetTemporaryStorage();              // all temp data from this frame is gone
-        context.FrameIndex += 1;
-    }
+        histogram := newArray(256, u32, allocator = TEMP);
+        histogram[0] = 1;
+        assert(histogram[0] == 1);
+    }                                           // rewound: memory is reused next time
 }
 
 // ---------------------------------------------------------------------------
@@ -156,16 +177,17 @@ leakCheckDemo :: () {
     tracker: TrackingAllocator;
     trackingInit(*tracker);                    // wraps the current allocator (heap)
 
+    leaked: *Entity;
     withAllocator(trackingAllocator(*tracker)) {
         a := newArray(100, u8);
-        b := new(Entity);
+        leaked = new(Entity);
         free(a.Data);
-        // b is never freed
+        // leaked is intentionally still live for the report check
     }
 
-    leaks := trackingReport(*tracker);
-    // leak: 32 bytes from examples/allocators.sm:<line of new(Entity)>
-    assert(leaks == 1);
+    assert(tracker.Count == 1);
+    free(leaked, allocator = trackingAllocator(*tracker));
+    assert(trackingReport(*tracker) == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +202,7 @@ Pool :: struct {
 PoolFree :: struct { Next: *PoolFree; }
 
 poolInit :: (p: *Pool, blockSize: s64, count: s64, backing := context.Allocator) {
-    p.BlockSize = max(blockSize, sizeOf(PoolFree));
+    p.BlockSize = ifx blockSize > sizeOf(PoolFree) then blockSize else sizeOf(PoolFree);
     p.Memory = newArray(p.BlockSize * count, u8, backing);
     for i: 0..<count {
         node := cast(*PoolFree) (p.Memory.Data + i * p.BlockSize);
@@ -197,11 +219,12 @@ poolProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment
         case .Allocate;
             assert(size <= p.BlockSize, "pool block is % bytes, asked for %", p.BlockSize, size);
             node := p.FreeList;
-            if !node  return null;
+            if node == null  return null;
             p.FreeList = node.Next;
-            memset(node, 0, p.BlockSize);
+            zeroMemory(node, p.BlockSize);
             return node;
         case .Free;
+            if old == null  return null;
             node := cast(*PoolFree) old;
             node.Next = p.FreeList;
             p.FreeList = node;
@@ -218,9 +241,8 @@ poolProc :: (mode: AllocatorMode, size: s64, oldSize: s64, old: *void, alignment
 
 savedContext: Context;
 
-installCallbacks :: () {
-    savedContext = context;                    // capture allocators, logger, temp storage
-    cLibrarySetCallback(onCEvent);
+invokeCallback :: (cb: (s32, *void) #c_call, code: s32) {
+    cb(code, null);
 }
 
 onCEvent :: (code: s32, user: *void) #c_call {
@@ -233,16 +255,62 @@ onCEvent :: (code: s32, user: *void) #c_call {
 // 9. Interfaces and the context: impl code sees the caller's context too.
 // ---------------------------------------------------------------------------
 
-Platform :: #import "Platform"(impl = "win32");
-Gfx      :: #import "Gfx"(impl = "Vulkan", P = Platform);
+Platform :: #import "Platform"(impl = "Headless");
+Gfx      :: #import "Gfx"(impl = "Null", P = Platform);
 
-gfxDemo :: (window: *Platform.Window) {
-    // Gfx.vulkan's createDevice does `new(Device)`: with this, the Device
+gfxDemo :: () {
+    window := Platform.createWindow("allocators", 640, 480);
+    defer Platform.destroyWindow(window);
+
+    // Gfx's createDevice does `new(Device)`: with this, the Device
     // struct lands in the arena instead of on the heap.
     rendererArena: Arena;
     arenaInit(*rendererArena);
     defer arenaFree(*rendererArena);          // destroyDevice's free() is a no-op in an arena
     withAllocator(arenaAllocator(*rendererArena)) {
         device, ok := Gfx.createDevice(window);
+        assert(ok);
+        Gfx.destroyDevice(device);
     }
+}
+
+main :: () {
+    contextDemo();
+    prefixDemo();
+
+    arenaInit(*levelArena, chunkSize = 64 * KiB);
+    defer arenaFree(*levelArena);
+    Files.writeEntireFile("level1.txt", xx "entity");
+    lvl := loadLevel("level1.txt");
+    print("level %: % entities, % nav nodes\n", lvl.Name, lvl.Entities.Count, lvl.NavMesh.NodeCount);
+
+    compileDemo("a b c");
+
+    world: World;
+    assert(worldInit(*world));
+    defer worldFree(*world);
+    root  := spawn(*world, 1, null);
+    child := spawn(*world, 2, root);
+    assert(child.Parent == root && child.Parent.ID == 1);
+
+    frame(60.0, "save.dat");
+    resetTemporaryStorage();
+    context.FrameIndex += 1;
+
+    leakCheckDemo();
+
+    pool: Pool;
+    poolInit(*pool, sizeOf(Entity), 8);
+    defer free(pool.Memory.Data);
+    withAllocator(poolAllocator(*pool)) {
+        e := new(Entity);
+        e.ID = 42;
+        free(e);
+    }
+
+    savedContext = context;
+    invokeCallback(onCEvent, 7);
+
+    gfxDemo();
+    print("allocators ok\n");
 }

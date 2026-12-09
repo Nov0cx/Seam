@@ -4,26 +4,31 @@
 // by default. A backtick (`name) reaches into the CALLER's scope on purpose.
 // `Code` params are AST nodes, constant at compile time, and get pasted with #insert.
 
-#import "Basic";
+#import "Core";
 #import "Compiler";
+#import "Math";
 
-Files :: #import "Fs"(impl = "OS");
+Files :: #import "FileSystem"(impl = "Memory");
 
 // ---------------------------------------------------------------------------
 // 1. Scope macro: the backtick-defer runs when the CALLER's scope ends.
 // ---------------------------------------------------------------------------
 
-profileScope :: (name := "", loc := #caller_location) #expand {
-    __start := getTime();
-    `defer recordZone(ifx name else #procedure_name(-1), getTime() - __start, loc);
-    //                                 ^ NEW: -1 = name of the caller's procedure
+zonesRecorded: s64 = 0;
+
+recordZone :: (name: string, loc: SourceCodeLocation) {
+    zonesRecorded += 1;
+    assert(name.Count > 0 && loc.LineNumber > 0);
 }
 
-loadLevel :: (path: string) {
-    profileScope();                  // zone "loadLevel", closes at end of proc
+profileScope :: (name: string, loc := #caller_location) #expand {
+    `defer recordZone(name, loc);
+}
+
+loadLevel :: () {
+    profileScope("loadLevel");       // closes at end of proc
     {
         profileScope("parse");       // closes at end of this block
-        // ...
     }
 }
 
@@ -34,115 +39,114 @@ loadLevel :: (path: string) {
 readOrReturn :: (path: string) #expand {
     `data, `err := Files.readEntireFile(path);
     if `err != .None {
-        logError("couldn't read %: %", path, `err);
-        `return;                      // returns from the CALLER
+        `return false;               // returns from the CALLER
     }
 }
 
-loadConfig :: () {
-    readOrReturn("config.txt");     // declares `data` and `err` here
-    parseConfig(cast(string) data);
+loadConfig :: (path: string) -> bool {
+    readOrReturn(path);              // declares `data` and `err` here
+    return data.Count > 0;
 }
 
 // ---------------------------------------------------------------------------
 // 3. Custom iteration: `for` over any type with a forExpansion macro.
 // ---------------------------------------------------------------------------
 
-SparseSet ::  struct ($T: Type) {
+SparseSet :: struct ($T: Type) {
     Dense:    [..] T;
     Entities: [..] u32;
-    Sparse:   [..] s32;
+}
+
+sparseAdd :: (set: *SparseSet($T), entity: u32, value: T) {
+    arrayAdd(*set.Dense, value);
+    arrayAdd(*set.Entities, entity);
+}
+
+removeAt :: (set: *SparseSet($T), idx: s64) {
+    last := set.Dense.Count - 1;
+    if idx < last {
+        set.Dense[idx] = set.Dense[last];
+        set.Entities[idx] = set.Entities[last];
+    }
+    set.Dense.Count -= 1;
+    set.Entities.Count -= 1;
 }
 
 forExpansion :: (set: *SparseSet($T), body: Code, flags: ForFlags) #expand {
     BY_POINTER :: cast(bool)(flags & .Pointer);
     REVERSE    :: cast(bool)(flags & .Reverse);
 
-    for <=REVERSE i: 0..<set.Dense.Count {
-        #if BY_POINTER  `it := *set.Dense[i];
-        else            `it :=  set.Dense[i];
-        `itIndex := set.Entities[i];          // index = entity id, not array slot
-        #insert(remove = { removeAt(set, i); }) body;
+    #if REVERSE {
+        for <=true i: 0..<set.Dense.Count {
+            #if BY_POINTER  `it := *set.Dense[i];
+            else            `it :=  set.Dense[i];
+            `itIndex := set.Entities[i];
+            #insert(remove = { removeAt(set, i); }) body;
+        }
+    } else {
+        i: s64 = 0;
+        for i < set.Dense.Count {
+            removed := false;
+            #if BY_POINTER  `it := *set.Dense[i];
+            else            `it :=  set.Dense[i];
+            `itIndex := set.Entities[i];
+            #insert(remove = { removeAt(set, i); removed = true; }) body;
+            if !removed  i += 1;
+        }
     }
 }
 
-updateVelocities :: (velocities: *SparseSet(Vector3), dt: float) {
+PLAYER :: cast(u32) 1;
+
+updateVelocities :: (velocities: *SparseSet(Vec3), dt: f32) {
     for * velocities {
         it.Y -= 9.81 * dt;
-        if itIndex == PLAYER && it.Y < -50  remove;   // custom `remove` from #insert(remove=...)
+        if itIndex == PLAYER && it.Y < -50.0  remove;   // custom `remove` from #insert(remove=...)
     }
 }
 
 // ---------------------------------------------------------------------------
 // 4. AST-inspecting macro: `check` walks its argument's code tree and, for a
 //    comparison, prints BOTH operands' values on failure.
-//    This version generates a STRING. examples/code_ast.sm shows the same
-//    macro returning Code (the preferred style).
 // ---------------------------------------------------------------------------
+
+checkFailures: s64 = 0;
+
+isComparison :: (op: CodeOperator) -> bool #compile_time {
+    return op == .Equal || op == .NotEqual || op == .Less || op == .LessEqual || op == .Greater || op == .GreaterEqual;
+}
 
 check :: (condition: Code, loc := #caller_location) #expand {
     if !(#insert condition) {
-        print("%:%: check failed: %\n", loc.FullyPathedFilename, loc.LineNumber,
-              #run codeToString(condition));
+        checkFailures += 1;
+        print("%:%: check failed\n", loc.FullyPathedFilename, loc.LineNumber);
         #insert #run explainOperands(condition);
-        debugBreak();
     }
 }
 
-explainOperands :: (condition: Code) -> string #compile_time {
+explainOperands :: (condition: Code) -> Code #compile_time {
     root := compilerGetNodes(condition);
-    if root.Kind != .Binary   return "";
-    op := cast(*CodeBinaryOperator)   root;
-    if !isComparison(op.OperatorType)  return "";
-    l := codeToString(compilerGetCode(op.Left));
-    r := codeToString(compilerGetCode(op.Right));
-    // generates e.g.:  print("    left:  hp = %\n", hp);
-    return tprint(#string DONE
-        print("    left:  % = %\n", %);
-        print("    right: % = %\n", %);
-    DONE, l, "%", l, r, "%", r);
-}
-
-testCheck :: () {
-    hp := 90;
-    maxHp := 80;
-    check(hp <= maxHp);
-    // examples/macros.sm:<line>: check failed: hp <= maxHp
-    //     left:  hp = 90
-    //     right: maxHp = 80
+    if root.Kind != .Binary  return #code {};
+    op := cast(*CodeBinaryOperator) root;
+    if !isComparison(op.OperatorType)  return #code {};
+    l := compilerGetCode(op.Left);
+    r := compilerGetCode(op.Right);
+    return #code {
+        print("    left  = %\n", #unquote(l));
+        print("    right = %\n", #unquote(r));
+    };
 }
 
 // ---------------------------------------------------------------------------
 // 5. Trailing-block syntax ("allocator blocks"). If a macro's LAST param is
 //    `body: Code` (or `TypedCode`), it can be called with a block after the
-//    parens. Sugar for passing `#code { ... }`. With no other args the parens
-//    can be dropped:  unroll { ... }
+//    parens. Sugar for passing `#code { ... }`.
 // ---------------------------------------------------------------------------
 
-// (the real withAllocator lives in modules/Prelude/Memory/Memory.sm)
-withAllocator :: (a: Allocator, body: Code) #expand {
-    __old := context.Allocator;
-    context.Allocator = a;
-    defer context.Allocator = __old;
-    #insert body;
-}
-
-retry :: (times: int, body: Code) #expand {
+retry :: (times: s64, body: Code) #expand {
     for 1..=times {
         `attempt := it;
         #insert(break = break) body;
-    }
-}
-
-buildFrame :: (arena: *Arena) {
-    withAllocator(arenaAllocator(arena))   {
-        names := newArray(64, string);     // goes into the arena
-        // ...
-    }
-
-    retry(3) {
-        if connect("server:4000")  break;
-        log("attempt % failed", attempt);
     }
 }
 
@@ -152,17 +156,13 @@ buildFrame :: (arena: *Arena) {
 // ---------------------------------------------------------------------------
 
 GfxI :: #interface "Gfx";
+Plat :: #import "Platform"(impl = "Headless");
+Gfx  :: #import "Gfx"(impl = "Null", P = Plat);
 
 frameScope :: ($G: GfxI, device: *G.Device) #expand {
-    `frame := G.BeginFrame(device);
-    `defer G.EndFrame(device, `frame);
+    `frame := G.beginFrame(device);
+    `defer G.endFrame(device, `frame);
 }
-
-// usage:
-//   frameScope(Gfx, device);
-//   Gfx.clear(frame, .{0, 0, 0, 1});
-//   Gfx.draw(frame, 3);
-//   // endFrame runs automatically
 
 // ---------------------------------------------------------------------------
 // 7. Caller scope: `c: #caller_scope` exposes a caller's lexical scope
@@ -180,9 +180,58 @@ stepTwice :: (c1: #caller_scope) #expand {
     local := 0;
     nested(c1);
     nested(c1);
+    assert(local == 2);
 }
 
-testCallerScope :: () {
+main :: () {
+    // 1. Scope macro.
+    loadLevel();
+    assert(zonesRecorded == 2);
+
+    // 2. Caller-declaring macro with `return.
+    Files.writeEntireFile("config.txt", xx "ok");
+    assert(loadConfig("config.txt"));
+    assert(!loadConfig("missing.txt"));
+
+    // 3. Custom forExpansion.
+    vels: SparseSet(Vec3);
+    defer arrayFree(*vels.Dense);
+    defer arrayFree(*vels.Entities);
+    sparseAdd(*vels, PLAYER, Vec3.{ 0, -49.0, 0 });
+    sparseAdd(*vels, 2, Vec3.{ 0, 10.0, 0 });
+    updateVelocities(*vels, 1.0);
+    assert(vels.Dense.Count == 1 && vels.Entities[0] == 2);
+
+    // 4. AST-inspecting check macro.
+    hp := 50;
+    maxHp := 80;
+    check(hp <= maxHp);
+    assert(checkFailures == 0);
+
+    // 5. Trailing-block retry macro.
+    tries := 0;
+    retry(5) {
+        tries = attempt;
+        if attempt == 3  break;
+    }
+    assert(tries == 3);
+
+    // 6. Macros + interfaces.
+    win := Plat.createWindow("macros", 320, 240);
+    defer Plat.destroyWindow(win);
+    dev, ok := Gfx.createDevice(win);
+    assert(ok);
+    defer Gfx.destroyDevice(dev);
+    {
+        frameScope(Gfx, dev);
+        Gfx.clear(frame, .{ 0, 0, 0, 1 });
+        Gfx.draw(frame, 3);
+    }
+
+    // 7. #caller_scope forwarding.
     value := 10;
-    stepTwice();                     // updates `value` to 12 via forwarded `c1`
+    stepTwice();
+    assert(value == 12);
+
+    print("macros ok (zones=%, value=%)\n", zonesRecorded, value);
 }

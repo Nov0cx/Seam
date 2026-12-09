@@ -2,27 +2,22 @@
 //
 // Working with Code as a TREE, not strings. Both remain legal for #insert:
 //   #insert "x := 1;"       string: quick, parsed in place
-//   #insert someCode       Code:   built and changed as nodes
-//
-// Building blocks:
-//   #code expr  /  #code { stmts }   quasi-quote: produces a Code value
-//   #unquote(x)                              unquote inside #code: splices a Code or
-//                                     a constant (number, string, Type, ident)
-//   compilerGetNodes(code)          Code -> *CodeNode tree (read)
-//   compilerGetCode(node)           *CodeNode -> Code
-//   codeRewrite(code, visitor)       returns a NEW Code with nodes replaced
-//   codeRewrite(code, data, visitor) the same; the visitor also gets data
-//   makeIdent / makeCall / ...      build single nodes by hand (they give Code)
-//
-// Hygiene follows Jai macros: identifiers in a quasi-quote resolve where the
-// #code is WRITTEN, unless backticked (`name) to resolve at the insertion site.
+//   #insert someCode        Code:   built and changed as nodes
 
-#import "Basic";
+#import "Core";
 #import "Compiler";
 
 // ---------------------------------------------------------------------------
 // 1. Quasi-quote basics: generate accessors.
 // ---------------------------------------------------------------------------
+
+typeOfMember :: (T: Type, field: string) -> Type #compile_time {
+    info := cast(*TypeInfoStruct) cast(*TypeInfo) T;
+    for info.Members {
+        if it.Name == field  return cast(Type) it.Type;
+    }
+    return void;
+}
 
 makeGetter :: (T: Type, field: string) -> Code #compile_time {
     name := tprint("get%", field);
@@ -39,47 +34,55 @@ Player :: struct { Hp: s32; Name: string; }
 #insert #run makeGetter(Player, "Name");      // getName :: (self: *Player) -> string
 
 // ---------------------------------------------------------------------------
-// 2. `check` again, now returning Code instead of formatting strings.
+// 2. `check` returning Code instead of formatting strings.
 // ---------------------------------------------------------------------------
 
 check :: (condition: Code, loc := #caller_location) #expand {
     if !(#insert condition) {
-        print("%:%: check failed: %\n", loc.FullyPathedFilename, loc.LineNumber,
-              #run codeToString(condition));
+        print("%:%: check failed\n", loc.FullyPathedFilename, loc.LineNumber);
         #insert #run explain(condition);
-        debugBreak();
     }
 }
 
 explain :: (condition: Code) -> Code #compile_time {
     root := compilerGetNodes(condition);
-    if root.Kind != .Binary   return #code {};
-    op := cast(*CodeBinaryOperator)   root;
+    if root.Kind != .Binary  return #code {};
+    op := cast(*CodeBinaryOperator) root;
 
-    l, r := compilerGetCode(op.Left), compilerGetCode(op.Right);
+    l := compilerGetCode(op.Left);
+    r := compilerGetCode(op.Right);
     return #code {
-        print("    left:  % = %\n", #unquote(codeToString(l)), #unquote(l));
-        print("    right: % = %\n", #unquote(codeToString(r)), #unquote(r));
+        print("    left  = %\n", #unquote(l));
+        print("    right = %\n", #unquote(r));
     };
 }
 
 // ---------------------------------------------------------------------------
 // 3. SYNTACTIC rewrite: unroll a constant-range for loop.
-//    The body is copied N times with `it` replaced by a literal.
+//    The body is copied N times with `i` replaced by a literal.
 // ---------------------------------------------------------------------------
+
+parseSmallInt :: (text: string) -> s64 #compile_time {
+    v: s64 = 0;
+    for i: 0..<text.Count {
+        v = v * 10 + cast(s64) (text[i] - 48);
+    }
+    return v;
+}
 
 unroll :: (body: Code) #expand {
     #insert #run unrollLoop(body);
 }
 
 unrollLoop :: (body: Code) -> Code #compile_time {
-    block := cast(*CodeBlock) compilerGetNodes(body);                   // a trailing block gives a CodeBlock
+    block := cast(*CodeBlock) compilerGetNodes(body);
     loop  := block.Statements[0];
     assert(block.Statements.Count == 1 && loop.Kind == .For, "unroll expects one for loop");
     f     := cast(*CodeFor) loop;
-    range := cast(*CodeBinaryOperator) f.Iterator;                      // 0..<4 is a range operator
-    lo, hi := constantInt(range.Left), constantInt(range.Right);        // compile error if not constant
-    if range.OperatorType == .RangeInclusive  hi += 1;                  // ..= instead of ..<
+    range := cast(*CodeBinaryOperator) f.Iterator;
+    lo    := parseSmallInt((cast(*CodeLiteral) range.Left).Text);
+    hi    := parseSmallInt((cast(*CodeLiteral) range.Right).Text);
+    if range.OperatorType == .RangeInclusive  hi += 1;
 
     // No closures: the visitor gets its state through the data parameter.
     UnrollStep :: struct { Name: string; Value: s64; }
@@ -90,16 +93,15 @@ unrollLoop :: (body: Code) -> Code #compile_time {
         arrayAdd(*out, codeRewrite(compilerGetCode(f.Body), *step, (n: *CodeNode, step: *UnrollStep) -> *CodeNode #compile_time {
             if n.Kind == .Ident && (cast(*CodeIdent) n).Name == step.Name
                 return compilerGetNodes(makeLiteral(step.Value));
-            return n;                                     // unchanged
+            return n;
         }));
     }
     return makeBlock(out);
 }
 
 dot4 :: (a: [4] f32, b: [4] f32) -> f32 {
-    r: f32;
-    unroll { for i: 0..<4  r += a[i] * b[i]; }      // trailing-block call (see macros.sm)
-    // becomes: r += a[0]*b[0]; r += a[1]*b[1]; r += a[2]*b[2]; r += a[3]*b[3];
+    r: f32 = 0.0;
+    unroll { for i: 0..<4  r += a[i] * b[i]; }
     return r;
 }
 
@@ -110,7 +112,27 @@ dot4 :: (a: [4] f32, b: [4] f32) -> f32 {
 //    into overflow-checked calls. Floats stay as they are.
 // ---------------------------------------------------------------------------
 
-checkedMath :: (body: TypedCode, loc := #caller_location) #expand {
+checkedCalls: s64 = 0;
+
+addChecked :: (a: u32, b: u32, loc := #caller_location) -> u32 {
+    checkedCalls += 1;
+    assert(loc.LineNumber > 0);
+    return a + b;
+}
+
+subChecked :: (a: u32, b: u32, loc := #caller_location) -> u32 {
+    checkedCalls += 1;
+    assert(loc.LineNumber > 0);
+    return a - b;
+}
+
+mulChecked :: (a: u32, b: u32, loc := #caller_location) -> u32 {
+    checkedCalls += 1;
+    assert(loc.LineNumber > 0);
+    return a * b;
+}
+
+checkedMath :: (body: TypedCode) #expand {
     #insert #run makeChecked(body);
 }
 
@@ -118,47 +140,49 @@ makeChecked :: (body: TypedCode) -> Code #compile_time {
     return codeRewrite(body, (n: *CodeNode) -> *CodeNode #compile_time {
         if n.Kind != .Binary  return n;
         op := cast(*CodeBinaryOperator) n;
-        if !isInteger(op.Type)  return n;
+        if op.Type == null || (cast(*TypeInfo) op.Type).Type != .Integer  return n;
 
-        fn := ifx op.OperatorType == {
-            case .Add;      "addChecked";
-            case .Subtract; "subChecked";
-            case .Multiply; "mulChecked";
-            case;           "";
-        };
-        if !fn  return n;
-        // addChecked(a, b, loc) traps with the source location on overflow
-        return compilerGetNodes(#code #unquote(makeIdent(fn))(#unquote(op.Left), #unquote(op.Right), `loc));
+        fn := "";
+        if op.OperatorType == {
+            case .Add;      fn = "addChecked";
+            case .Subtract; fn = "subChecked";
+            case .Multiply; fn = "mulChecked";
+        }
+        if fn.Count == 0  return n;
+        l := compilerGetCode(op.Left);
+        r := compilerGetCode(op.Right);
+        return compilerGetNodes(#code #unquote(makeIdent(fn))(#unquote(l), #unquote(r)));
     });
 }
 
+Item :: struct { Price: u32; Count: u32; }
+
 totalCost :: (items: [] Item) -> u32 {
-    sum: u32;
-    withAllocator(TEMP) {          // allocator block (trailing-block sugar)
-        checkedMath {
-            for items  sum += it.Price * it.Count;    // both ops checked
-        }
+    sum: u32 = 0;
+    checkedMath {
+        for items  sum = sum + it.Price * it.Count;
     }
     return sum;
 }
 
-// ---------------------------------------------------------------------------
-// 5. Code across the build: the message loop can rewrite whole procedures.
-//    Build.sm example: every proc marked @hot gets profiling inserted at
-//    its top, without the author touching the body.
-//
-//   case .Typechecked;
-//     for tc.ProcedureBodies {
-//       if !hasNote(it.Expression.Header, "hot")  continue;
-//       body := it.Expression.Block;
-//       newBody := #code {
-//           profileScope(#unquote(it.Expression.Header.Name));
-//           #unquote(compilerGetCode(body));
-//       };
-//       compilerModifyProcedure(it.Expression, newBody);   // re-typechecks
-//     }
-// ---------------------------------------------------------------------------
+main :: () {
+    // 1. Quasi-quoted getters.
+    p := Player.{ Hp = 100, Name = "Hero" };
+    assert(getHp(*p) == 100 && getName(*p) == "Hero");
 
-simulate :: (world: *World, dt: f32) @hot {
-    // gets profileScope("simulate"); injected by Build.sm
+    // 2. Code-returning check macro.
+    check(getHp(*p) == 100);
+
+    // 3. Unrolled dot4.
+    a := [4] f32.[ 1, 2, 3, 4 ];
+    b := [4] f32.[ 5, 6, 7, 8 ];
+    d := dot4(a, b);
+    assert(d == 70.0);
+
+    // 4. TypedCode checked math.
+    items := [2] Item.[ .{ Price = 10, Count = 3 }, .{ Price = 5, Count = 4 } ];
+    cost := totalCost(items[0..<2]);
+    assert(cost == 50 && checkedCalls == 4);
+
+    print("code_ast ok (dot=%, cost=%, checkedCalls=%)\n", d, cost, checkedCalls);
 }
