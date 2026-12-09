@@ -1,7 +1,9 @@
 // HashMap (SwissSWAR): single-allocation SWAR SwissTable (8 control bytes per u64)
 // (zlib license, see LICENSE-ZLIB).
 
-HashMap :: struct ($K: Type, $V: Type) {
+#implements HashMap, "SwissSWAR";
+
+Map :: struct ($K: Type, $V: Type) {
     Buffer:     *void;
     BufferSize: s64;
     Ctrl:       *u8;
@@ -13,22 +15,33 @@ HashMap :: struct ($K: Type, $V: Type) {
     Allocator:  Allocator;
 }
 
-hashMapInit :: (m: *HashMap($K, $V), capacity: s64 = 0, allocator := context.Allocator) {
+create :: ($K: Type, $V: Type, capacity: s64 = 0, allocator := context.Allocator) -> *Map(K, V) {
+    m := new(Map(K, V), allocator);
     m.Allocator = allocator;
-    if capacity > 0  hashMapReserve(m, capacity);
+    if capacity > 0  reserve(m, capacity);
+    return m;
 }
 
-hashMapFree :: (m: *HashMap($K, $V)) {
-    if m.Buffer != null && m.Allocator.Proc != null {
-        free(m.Buffer, m.BufferSize, m.Allocator);
-    }
+destroy :: (m: *Map($K, $V)) {
+    if m == null  return;
     alloc := m.Allocator;
-    empty: HashMap(K, V);
-    m.* = empty;
-    m.Allocator = alloc;
+    if m.Buffer != null && alloc.Proc != null {
+        free(m.Buffer, m.BufferSize, alloc);
+    }
+    if alloc.Proc != null {
+        free(m, sizeOf(Map(K, V)), alloc);
+    }
 }
 
-hashMapClear :: (m: *HashMap($K, $V)) {
+count :: (m: *Map($K, $V)) -> s64 {
+    return m.Count;
+}
+
+capacity :: (m: *Map($K, $V)) -> s64 {
+    return m.Capacity;
+}
+
+clear :: (m: *Map($K, $V)) {
     if m.Capacity > 0 {
         words := cast(*u64) m.Ctrl;
         wordCount := m.Capacity >> 3;
@@ -40,15 +53,14 @@ hashMapClear :: (m: *HashMap($K, $V)) {
     m.Deleted = 0;
 }
 
-hashMapReserve :: (m: *HashMap($K, $V), minCapacity: s64) {
+reserve :: (m: *Map($K, $V), minCapacity: s64) {
     if minCapacity <= 0  return;
     needed := (minCapacity * 8 + 6) / 7;
     if needed <= m.Capacity  return;
     rehash(m, nextPow2(needed));
 }
 
-// Inserts or updates key -> value. Returns true when a new key was inserted.
-hashMapSet :: (m: *HashMap($K, $V), key: K, value: V) -> bool {
+set :: (m: *Map($K, $V), key: K, value: V) -> bool {
     if m.Capacity == 0 {
         rehash(m, 16);
     } else if (m.Count + m.Deleted + 1) * 8 >= m.Capacity * 7 {
@@ -101,7 +113,7 @@ hashMapSet :: (m: *HashMap($K, $V), key: K, value: V) -> bool {
     return false;
 }
 
-hashMapGetPtr :: (m: *HashMap($K, $V), key: K) -> *V {
+getPtr :: (m: *Map($K, $V), key: K) -> *V {
     if m.Count == 0 || m.Capacity == 0  return null;
 
     h := hashKey(key);
@@ -133,20 +145,7 @@ hashMapGetPtr :: (m: *HashMap($K, $V), key: K) -> *V {
     return null;
 }
 
-hashMapGet :: (m: *HashMap($K, $V), key: K) -> V, bool {
-    p := hashMapGetPtr(m, key);
-    if p == null {
-        zero: V;
-        return zero, false;
-    }
-    return p.*, true;
-}
-
-hashMapContains :: (m: *HashMap($K, $V), key: K) -> bool {
-    return hashMapGetPtr(m, key) != null;
-}
-
-hashMapRemove :: (m: *HashMap($K, $V), key: K) -> bool {
+remove :: (m: *Map($K, $V), key: K) -> bool {
     if m.Count == 0 || m.Capacity == 0  return false;
 
     h := hashKey(key);
@@ -185,44 +184,23 @@ hashMapRemove :: (m: *HashMap($K, $V), key: K) -> bool {
     return false;
 }
 
-operator [] :: (m: HashMap($K, $V), key: K) -> V {
-    local := m;
-    val, _ := hashMapGet(*local, key);
-    return val;
-}
-
-operator []= :: (m: *HashMap($K, $V), key: K, value: V) {
-    hashMapSet(m, key, value);
-}
-
-forExpansion :: (m: *HashMap($K, $V), body: Code, flags: ForFlags) #expand {
-    #if (flags & .Reverse) != 0 {
-        for < i: 0..<m.Capacity {
-            if ((m.Ctrl + i).* & 0x80) != 0  continue;
-            #if (flags & .Pointer) != 0 {
-                `it := m.Values + i;
-            } else {
-                `it := (m.Values + i).*;
-            }
-            `itIndex := (m.Keys + i).*;
-            #insert body;
+nextEntry :: (m: *Map($K, $V), slot: *s64) -> K, *V, bool {
+    i := slot.*;
+    for i < m.Capacity {
+        if ((m.Ctrl + i).* & 0x80) == 0 {
+            slot.* = i + 1;
+            return (m.Keys + i).*, m.Values + i, true;
         }
-    } else {
-        for i: 0..<m.Capacity {
-            if ((m.Ctrl + i).* & 0x80) != 0  continue;
-            #if (flags & .Pointer) != 0 {
-                `it := m.Values + i;
-            } else {
-                `it := (m.Values + i).*;
-            }
-            `itIndex := (m.Keys + i).*;
-            #insert body;
-        }
+        i += 1;
     }
+    slot.* = m.Capacity;
+    zeroKey: K;
+    return zeroKey, null, false;
 }
 
 #scope_file
 #no_warnings("unused_private");
+#load "internal/hash_common.sm";
 
 CTRL_EMPTY      :: cast(u8) 0x80;
 CTRL_DELETED    :: cast(u8) 0xFE;
@@ -233,18 +211,7 @@ firstLane :: (mask: u64) -> s64 #force_inline {
     return cast(s64) (((low >> 7) * 0x0001_0203_0405_0607) >> 56);
 }
 
-alignUp :: (offset: s64, alignment: s64) -> s64 #force_inline {
-    a := ifx alignment > 0 then alignment else 1;
-    return (offset + a - 1) & ~(a - 1);
-}
-
-nextPow2 :: (n: s64) -> s64 {
-    p: s64 = 16;
-    for p < n  p <<= 1;
-    return p;
-}
-
-rehash :: (m: *HashMap($K, $V), newCap: s64) {
+rehash :: (m: *Map($K, $V), newCap: s64) {
     if m.Allocator.Proc == null  m.Allocator = context.Allocator;
 
     oldBuf     := m.Buffer;
