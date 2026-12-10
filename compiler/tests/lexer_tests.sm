@@ -1,0 +1,132 @@
+// Unit tests for the Stage C Lexer module (Apache 2.0 license, see LICENSE).
+
+Lexer :: #import "Lexer";
+
+#scope_file
+
+expectTokenKinds :: (text: string, kinds: ..Lexer.TokenKind) {
+    withTempMark {
+        file := Source.makeFile("test.sm", text, TEMP);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, TEMP);
+        tokens := Lexer.tokenize(file, *diags, TEMP);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(tokens.Count, kinds.Count + 1);
+        if tokens.Count == kinds.Count + 1 {
+            for k, i: kinds {
+                expectEq(tokens[i].Kind, k);
+            }
+            expectEq(tokens[kinds.Count].Kind, .EOF);
+        }
+    }
+}
+
+expectLexErrorAt :: (text: string, offset: u32) {
+    withTempMark {
+        file := Source.makeFile("test.sm", text, TEMP);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, TEMP);
+        _ := Lexer.tokenize(file, *diags, TEMP);
+        expectEq(diags.ErrorCount, cast(s64) 1);
+        if diags.List.Count > 0 {
+            expectEq(diags.List[0].Span.Lo, offset);
+        }
+    }
+}
+
+#scope_export
+
+lexerNumbers :: () @test {
+    expectTokenKinds("1_000_000 0xEDB8_8320 0b1010 0o17", .Int, .Int, .Int, .Int);
+    expectTokenKinds("0.5 9.81 1e-3 2E+8", .Float, .Float, .Float, .Float);
+    expectTokenKinds("0..<n", .Int, .DotDotLt, .Ident);
+    expectTokenKinds("0..=255", .Int, .DotDotEq, .Int);
+    expectTokenKinds("f(..args) [..] T", .Ident, .OpenParen, .DotDot, .Ident, .CloseParen, .OpenBracket, .DotDot, .CloseBracket, .Ident);
+    expectTokenKinds("x.0", .Ident, .Dot, .Int);
+    expectLexErrorAt("a := 12abc;", 5);
+    expectLexErrorAt("0x;", 0);
+    expectLexErrorAt("1e+;", 1);
+}
+
+lexerOperators :: () @test {
+    expectTokenKinds("A :: b", .Ident, .ColonColon, .Ident);
+    expectTokenKinds("a : : b", .Ident, .Colon, .Colon, .Ident);
+    expectTokenKinds("A := b", .Ident, .ColonEq, .Ident);
+    expectTokenKinds("x <<= 1 >>= <= <<", .Ident, .ShlEq, .Int, .ShrEq, .LtEq, .Shl);
+    expectTokenKinds("p.* = .{}", .Ident, .Dot, .Star, .Eq, .Dot, .OpenBrace, .CloseBrace);
+    expectTokenKinds("a -> ..", .Ident, .Arrow, .DotDot);
+    expectTokenKinds("`ok $T", .Backtick, .Ident, .Dollar, .Ident);
+    expectLexErrorAt("a ? b", 2);
+}
+
+lexerIdentifiersAndKeywords :: () @test {
+    expectTokenKinds("if ifx enum_flags proc while push_context", .If, .Ifx, .EnumFlags, .Ident, .Ident, .PushContext);
+    expectTokenKinds("defer errdefer or_return or_else or_break", .Defer, .Errdefer, .OrReturn, .OrElse, .OrBreak);
+    expectTokenKinds("GRÖSSE_1 :: 2;", .Ident, .ColonColon, .Int, .Semicolon);
+
+    withTempMark {
+        file := Source.makeFile("test.sm", "#import @creates(x)", TEMP);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, TEMP);
+        tokens := Lexer.tokenize(file, *diags, TEMP);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(tokens[0].Kind, .Directive);
+        expectEq(tokens[0].Text, "import");
+        expectEq(tokens[1].Kind, .Note);
+        expectEq(tokens[1].Text, "creates");
+    }
+}
+
+lexerComments :: () @test {
+    expectTokenKinds("a /* x /* nested */ y */ b // c\nd", .Ident, .Ident, .Ident);
+    expectTokenKinds("a / b", .Ident, .Slash, .Ident);
+    expectLexErrorAt("a /* x /* y */", 2);
+}
+
+lexerStrings :: () @test {
+    expectTokenKinds("\"a \\\"b\\\" \\\\\" c", .String, .Ident);
+    expectLexErrorAt("x := \"abc\ny := 1;", 5);
+    expectLexErrorAt("x := \"abc", 5);
+}
+
+lexerRawStrings :: () @test {
+    withTempMark {
+        text := "f(#string DONE\n    a \"q\"\n  DONEX\n    DONE, 1);";
+        file := Source.makeFile("test.sm", text, TEMP);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, TEMP);
+        tokens := Lexer.tokenize(file, *diags, TEMP);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(tokens[2].Kind, .RawString);
+        expectEq(tokens[2].Text, "    a \"q\"\n  DONEX");
+        expectEq(tokens[3].Kind, .Comma);
+
+        crlfFile := Source.makeFile("crlf.sm", "#string X\r\nline\r\nX;", TEMP);
+        crlfDiags: Diag.Diagnostics;
+        Diag.init(*crlfDiags, TEMP);
+        crlfTokens := Lexer.tokenize(crlfFile, *crlfDiags, TEMP);
+        expectEq(crlfDiags.ErrorCount, cast(s64) 0);
+        expectEq(crlfTokens[0].Text, "line");
+    }
+    expectLexErrorAt("x := #string END\nabc\n", 5);
+}
+
+lexerZeroLeaks :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        arena: Arena;
+        arenaInit(*arena, 4096);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("leak.sm", "main :: () { x := 42 + 1; }", arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, arenaAllocator(*arena));
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expect(tokens.Count > 5);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

@@ -1,0 +1,193 @@
+// Unit tests for the Stage C Ast and Parser modules (Apache 2.0 license, see LICENSE).
+
+Ast    :: #import "Ast";
+Parser :: #import "Parser";
+
+#scope_file
+
+trimRightNewlines :: (s: string) -> string {
+    end := s.Count;
+    for end > 0 && s[end - 1] == 10 {
+        end -= 1;
+    }
+    return s[0..<end];
+}
+
+expectTree :: (text: string, expected: string) {
+    withTempMark {
+        file := Source.makeFile("test.sm", text, TEMP);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, TEMP);
+        root := Parser.parseFile(file, *diags, TEMP);
+        if diags.ErrorCount > 0 {
+            print("unexpected parse errors:\n%", Diag.toString(*diags, TEMP));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        got := trimRightNewlines(Ast.toString(*root.Base, TEMP));
+        expectEq(got, expected);
+    }
+}
+
+expectErrorLines :: (text: string, lines: ..s64) {
+    withTempMark {
+        file := Source.makeFile("test.sm", text, TEMP);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, TEMP);
+        _ := Parser.parseFile(file, *diags, TEMP);
+        if diags.List.Count != lines.Count {
+            print("expected % diagnostics, got %:\n%", lines.Count, diags.List.Count, Diag.toString(*diags, TEMP));
+        }
+        expectEq(diags.List.Count, lines.Count);
+        if diags.List.Count == lines.Count {
+            for d, i: diags.List {
+                expectEq(Source.lineCol(d.File, d.Span.Lo).Line, lines[i]);
+            }
+        }
+    }
+}
+
+#scope_export
+
+parserPrecedence :: () @test {
+    expectTree("x := a + b * c;", "(:= (x) _ (+ a (* b c)))");
+    expectTree("x := a - b - c;", "(:= (x) _ (- (- a b) c))");
+    expectTree("x := !a && b || c;", "(:= (x) _ (|| (&& (! a) b) c))");
+    expectTree("x := -p.Y;", "(:= (x) _ (- (. p Y)))");
+    expectTree("x := a & b == c;", "(:= (x) _ (== (& a b) c))");
+    expectTree("x := cast(*u8) p + n;", "(:= (x) _ (+ (cast (* u8) p) n))");
+    expectTree("for 0..<n - 1 {}", "(for (..< 0 (- n 1)) (block))");
+    expectTree("for i: 1..=n {}", "(for (i) (..= 1 n) (block))");
+    expectTree("c = ifx a then b + 1 else c;", "(= (c) ((ifx a (+ b 1) c)))");
+}
+
+parserProcedures :: () @test {
+    expectTree("f :: (a: s32, b := 2) -> s32 { return a; }", "(:: (f) _ (proc ((a s32) (b _ = 2)) -> ((_ s32)) (block\n    (return a))))");
+    expectTree("x := (a + b) * c;", "(:= (x) _ (* (paren (+ a b)) c))");
+    expectTree("x := (cast(*T) p).Y;", "(:= (x) _ (. (paren (cast (* T) p)) Y))");
+    expectTree("f :: (a: *Device) @destroys(a);", "(:: (f) _ (proc-type ((a (* Device))) -> () @destroys (a)))");
+    expectTree("f :: () -> *T, ok: bool;", "(:: (f) _ (proc-type () -> ((_ (* T)) (ok bool))))");
+    expectTree("G :: (cb: (x: int) -> int, y: int);", "(:: (G) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))");
+    expectTree("lerp :: (a: $T) -> T #modify { return true; } { return a; }", "(:: (lerp) _ (proc ((a $T)) -> ((_ T)) (#modify (block\n    (return true))) (block\n    (return a))))");
+    expectTree("f :: (x: s32) -> s32 #force_inline { return x; }", "(:: (f) _ (proc ((x s32)) -> ((_ s32)) (#force_inline) (block\n    (return x))))");
+    expectTree("f :: (msg: string) #cold { return; }", "(:: (f) _ (proc ((msg string)) -> () (#cold) (block\n    (return))))");
+    expectTree("G :: (cb: (s64, s64) -> s64, x: s64);", "(:: (G) _ (proc-type ((cb (proc-type ((_ s64) (_ s64)) -> ((_ s64)))) (x s64)) -> ()))");
+    expectTree("pick :: (flag: bool) -> (x: s64) -> s64 { return inc; }", "(:: (pick) _ (proc ((flag bool)) -> ((_ (proc-type ((x s64)) -> ((_ s64))))) (block\n    (return inc))))");
+    expectTree("y := #force_inline f(x) + 1;", "(:= (y) _ (+ (#force_inline (call f x)) 1))");
+    expectTree("#force_inline a.f();", "(#force_inline (call (. a f)))");
+    expectTree("f :: (x: u64) -> *void #foreign libc \"malloc\";", "(:: (f) _ (proc-type ((x u64)) -> ((_ (* void))) (#foreign libc \"malloc\")))");
+    expectTree("f :: () -> s64 #compile_time #compiler;", "(:: (f) _ (proc-type () -> ((_ s64)) (#compile_time) (#compiler)))");
+    expectTree("f: (s32) #c_call = p;", "(:= (f) (proc-type ((_ s32)) -> () (#c_call)) p)");
+    expectTree("f: (s32) = p;", "(:= (f) (proc-type ((_ s32)) -> ()) p)");
+    expectTree("f: (s32, *u8) #c_call;", "(: (f) (proc-type ((_ s32) (_ (* u8))) -> () (#c_call)))");
+    expectTree("F :: (s32) #c_call;", "(:: (F) _ (proc-type ((_ s32)) -> () (#c_call)))");
+    expectTree("x := cast((s32) #c_call) p;", "(:= (x) _ (cast (proc-type ((_ s32)) -> () (#c_call)) p))");
+    expectTree("a: [(1 + 2)] (s32) #c_call;", "(: (a) ([(paren (+ 1 2))] (proc-type ((_ s32)) -> () (#c_call))))");
+    expectTree("x: #run (1 + 2);", "(: (x) (#run (paren (+ 1 2))))");
+    expectTree("x: s32 = (1 + 2);", "(:= (x) s32 (paren (+ 1 2)))");
+}
+
+parserTrailingBlocks :: () @test {
+    expectTree("withTempMark { a(); }", "(call withTempMark (block\n    (call a)))");
+    expectTree("withAllocator(temp) { a(); }", "(call withAllocator temp (block\n    (call a)))");
+    expectTree("if x { a(); }", "(if x (block\n    (call a)))");
+    expectTree("for running { a(); }", "(for running (block\n    (call a)))");
+    expectTree("for items { a(); }", "(for items (block\n    (call a)))");
+    expectTree("f :: () -> Buffer { return b; }", "(:: (f) _ (proc () -> ((_ Buffer)) (block\n    (return b))))");
+}
+
+parserStatements :: () @test {
+    expectTree("if x == { case .A; f(); case; }", "(if (switch x\n    (case (.A)\n        (call f))\n    (case ())))");
+    expectTree("if #complete x == { case .A; f(); }", "(if (switch #complete x\n    (case (.A)\n        (call f))))");
+    expectTree("y := ifx #complete x == { case .A; 1; };", "(:= (y) _ (ifx (switch #complete x\n    (case (.A)\n        1)) _ _))");
+    expectTree("if c  a = 1; else b = 2;", "(if c (= (a) (1)) else (= (b) (2)))");
+    expectTree("if #likely c { a = 1; }", "(if #likely c (block\n    (= (a) (1))))");
+    expectTree("if #unlikely !ok  return;", "(if #unlikely (! ok) (return))");
+    expectTree("if x == { case #likely .A; f(); case #unlikely .B, .C; g(); case #unlikely; h(); }", "(if (switch x\n    (case #likely (.A)\n        (call f))\n    (case #unlikely (.B .C)\n        (call g))\n    (case #unlikely ()\n        (call h))))");
+    expectTree("y := ifx #likely ok then 1 else 0;", "(:= (y) _ (ifx #likely ok 1 0))");
+    expectTree("a.x, b = 1, 2;", "(= ((. a x) b) (1 2))");
+    expectTree("for * < xs {}", "(for * < xs (block))");
+    expectTree("for i, n: xs {}", "(for (i n) xs (block))");
+    expectTree("`defer f();", "(` (defer (call f)))");
+    expectTree("`a, `b := f();", "(:= (`a `b) _ (call f))");
+    expectTree("p.* = .{};", "(= ((.* p)) ((.{} _)))");
+    expectTree("x := [4] u8.{};", "(:= (x) _ (.{} ([4] u8)))");
+}
+
+parserTypesAndDirectives :: () @test {
+    expectTree("B :: struct { Size: u64 @save; #if L  Label: string; }", "(:: (B) _ (struct\n    (: (Size) u64 @save)\n    (#if L (: (Label) string))))");
+    expectTree("D :: struct #opaque;", "(:: (D) _ (struct (#opaque)))");
+    expectTree("K :: enum u16 { A; B :: 2; }", "(:: (K) _ (enum u16\n    A\n    (:: (B) _ 2)))");
+    expectTree("#interface Gfx(P: Platform);", "(#interface Gfx ((P Platform)))");
+    expectTree("#implements Gfx, \"trace\"(inner: Gfx);", "(#implements Gfx \"trace\" ((inner Gfx)))");
+    expectTree("G :: #import \"Gfx\"(impl = #dynamic .[\"a\"]);", "(:: (G) _ (#import \"Gfx\" ((= impl (#dynamic (.[] _ \"a\"))))))");
+    expectTree("#module_parameters(N: s64 = 4, FLAG := true);", "(#module_parameters ((N s64 = 4) (FLAG _ = true)))");
+    expectTree("#insert(break = break) body;", "(#insert body ((= break break)))");
+    expectTree("x := #code f(#unquote(..a));", "(:= (x) _ (#code (call f (#unquote ((.. a))))))");
+    expectTree("T :: #run -> u32 { return 1; }", "(:: (T) _ (#run -> u32 (block\n    (return 1))))");
+    expectTree("I :: #type,distinct u32;", "(:: (I) _ (#type u32 #distinct))");
+    expectTree("errdefer cleanup();", "(errdefer (call cleanup))");
+    expectTree("x := f() or_return + 1;", "(:= (x) _ (+ (or_return (call f)) 1))");
+    expectTree("x := a() or_else b() or_else 1 + 2;", "(:= (x) _ (or_else (call a) (or_else (call b) (+ 1 2))))");
+    expectTree("x := a() or_else b() or_return;", "(:= (x) _ (or_else (call a) (or_return (call b))))");
+    expectTree("x := next() or_break;", "(:= (x) _ (or_break (call next)))");
+    expectTree("f :: (c: #caller_scope) #expand { f1(c); }", "(:: (f) _ (proc ((c (#caller_scope))) -> () (#expand) (block\n    (call f1 c))))");
+    expectTree("f1 :: (c1: #caller_scope, c2: #caller_scope) #expand { c1.value += c2.x; }", "(:: (f1) _ (proc ((c1 (#caller_scope)) (c2 (#caller_scope))) -> () (#expand) (block\n    (+= ((. c1 value)) ((. c2 x))))))");
+}
+
+parserOperators :: () @test {
+    expectTree("operator + :: (a: V, b: V) -> V { return a; }", "(:: (operator+) _ (proc ((a V) (b V)) -> ((_ V)) (block\n    (return a))))");
+    expectTree("operator * :: (v: V, s: float) -> V #symmetric { return v; }", "(:: (operator*) _ (proc ((v V) (s float)) -> ((_ V)) (#symmetric) (block\n    (return v))))");
+    expectTree("operator <<= :: (a: *V, n: int) {}", "(:: (operator<<=) _ (proc ((a (* V)) (n int)) -> () (block)))");
+    expectTree("operator [] :: (a: A, i: int) -> int { return 0; }", "(:: (operator[]) _ (proc ((a A) (i int)) -> ((_ int)) (block\n    (return 0))))");
+    expectTree("operator []= :: (a: *A, i: int, v: int) {}", "(:: (operator[]=) _ (proc ((a (* A)) (i int) (v int)) -> () (block)))");
+    expectTree("operator *[] :: (a: *A, i: int) -> *int { return null; }", "(:: (operator*[]) _ (proc ((a (* A)) (i int)) -> ((_ (* int))) (block\n    (return null))))");
+    expectTree("f :: () { operator - :: (a: V) -> V { return a; } }", "(:: (f) _ (proc () -> () (block\n    (:: (operator-) _ (proc ((a V)) -> ((_ V)) (block\n        (return a)))))))");
+    expectTree("g := #procedure_of_call f(1, x);", "(:= (g) _ (#procedure_of_call (call f 1 x)))");
+}
+
+parserErrors :: () @test {
+    expectErrorLines("main :: () {\n    x := 1 +;\n    y := (2;\n    z := 3\n}\nOK :: 1;\nBAD :: ;", 2, 3, 5, 7);
+    expectErrorLines("x := #nope 1;", 1);
+    expectErrorLines("case 1;", 1);
+    expectErrorLines("for i: 0..n {}", 1);
+    expectErrorLines("x := #force_inline y;", 1);
+    expectErrorLines("f :: () {", 1);
+    expectErrorLines("if #complete x {}", 1);
+    expectErrorLines("y := ifx #complete a else b;", 1);
+    expectErrorLines("if #likely x == { case 1; }", 1);
+    expectErrorLines("x := #unlikely true;", 1);
+    expectErrorLines("x := #cold 1;", 1);
+    expectErrorLines("operator != :: (a: V, b: V) -> bool { return true; }", 1);
+    expectErrorLines("operator && :: (a: V, b: V) -> bool { return true; }", 1);
+    expectErrorLines("operator = :: (a: *V, b: V) {}", 1);
+    expectErrorLines("operator + := (a: V, b: V) {}", 1);
+    expectErrorLines("x := #procedure_of_call f;", 1);
+}
+
+astCloneAndZeroLeaks :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        arena: Arena;
+        arenaInit(*arena, 8192);
+        defer arenaFree(*arena);
+        a := arenaAllocator(*arena);
+
+        src := "f :: (a: s32, b := 2) -> s32 { if #likely a > 0 { return a + b; } return 0; }";
+        file := Source.makeFile("clone.sm", src, a);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags, a);
+        root := Parser.parseFile(file, *diags, a);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+
+        cloned := Ast.cloneNode(*root.Base, a);
+        expect(cloned != null);
+        expect(cloned != *root.Base);
+        origStr := Ast.toString(*root.Base, a);
+        cloneStr := Ast.toString(cloned, a);
+        expectEq(cloneStr, origStr);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

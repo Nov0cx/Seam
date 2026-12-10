@@ -1,0 +1,428 @@
+// S-expression printer for the syntax tree (Apache 2.0 license, see LICENSE).
+
+// Writes the tree as S-expressions. Expressions stay on one line; blocks put
+// each statement on its own line.
+writeToBuilder :: (b: *StringBuilder, n: *Node) {
+    p := Printer.{ B = b };
+    if n != null && n.Kind == .File {
+        file := cast(*File) n;
+        for stmt: file.Stmts {
+            writeNode(*p, stmt, 0);
+            builderAppendByte(b, 10); // '\n'
+        }
+    } else {
+        writeNode(*p, n, 0);
+    }
+}
+
+toString :: (n: *Node, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    defer builderFree(*b);
+    writeToBuilder(*b, n);
+    return builderToString(*b, allocator);
+}
+
+#scope_file
+
+Printer :: struct {
+    B: *StringBuilder;
+}
+
+opText :: (op: Lexer.TokenKind) -> string {
+    return Lexer.tokenKindString(op);
+}
+
+str :: (p: *Printer, s: string) {
+    builderAppend(p.B, s);
+}
+
+newline :: (p: *Printer, depth: s64) {
+    builderAppendByte(p.B, 10); // '\n'
+    for 0..<depth {
+        str(p, "    ");
+    }
+}
+
+items :: (p: *Printer, nodes: [] *Node, depth: s64) {
+    for n: nodes {
+        str(p, " ");
+        writeNode(p, n, depth);
+    }
+}
+
+item :: (p: *Printer, n: *Node, depth: s64) {
+    str(p, " ");
+    writeNode(p, n, depth);
+}
+
+group :: (p: *Printer, nodes: [] *Node, depth: s64) {
+    str(p, " (");
+    for n, i: nodes {
+        if i > 0  str(p, " ");
+        writeNode(p, n, depth);
+    }
+    str(p, ")");
+}
+
+fields :: (p: *Printer, list: [] *Field, depth: s64) {
+    str(p, " (");
+    for f, i: list {
+        if i > 0  str(p, " ");
+        writeNode(p, *f.Base, depth);
+    }
+    str(p, ")");
+}
+
+stmts :: (p: *Printer, list: [] *Node, depth: s64) {
+    for s: list {
+        newline(p, depth + 1);
+        writeNode(p, s, depth + 1);
+    }
+}
+
+writeProcType :: (p: *Printer, t: *ProcType, depth: s64) {
+    fields(p, t.Params, depth);
+    str(p, " ->");
+    fields(p, t.Results, depth);
+    for d: t.Directives {
+        item(p, *d.Base, depth);
+    }
+    for note: t.Notes {
+        item(p, *note.Base, depth);
+    }
+}
+
+writeNode :: (p: *Printer, n: *Node, depth: s64) {
+    if n == null {
+        str(p, "_");
+        return;
+    }
+
+    if n.Kind == {
+        case .File;
+            v := cast(*File) n;
+            str(p, "(file");
+            stmts(p, v.Stmts, depth);
+            str(p, ")");
+        case .Bad;
+            str(p, "(bad)");
+        case .Ident;
+            v := cast(*Ident) n;
+            if v.Backtick  str(p, "`");
+            str(p, v.Name);
+        case .BasicLit;
+            v := cast(*BasicLit) n;
+            if v.TokKind == .RawString {
+                str(p, "#string");
+                Lexer.writeQuoted(p.B, v.Text);
+            } else {
+                str(p, v.Text);
+            }
+        case .Unary;
+            v := cast(*Unary) n;
+            str(p, "(");
+            str(p, opText(v.Op));
+            item(p, v.Expr, depth);
+            str(p, ")");
+        case .Binary;
+            v := cast(*Binary) n;
+            str(p, "(");
+            str(p, opText(v.Op));
+            item(p, v.Left, depth);
+            item(p, v.Right, depth);
+            str(p, ")");
+        case .Paren;
+            v := cast(*Paren) n;
+            str(p, "(paren");
+            item(p, v.Expr, depth);
+            str(p, ")");
+        case .Call;
+            v := cast(*Call) n;
+            str(p, "(call");
+            item(p, v.Expr, depth);
+            items(p, v.Args, depth);
+            if v.Trailing != null  item(p, *v.Trailing.Base, depth);
+            str(p, ")");
+        case .FieldValue;
+            v := cast(*FieldValue) n;
+            str(p, "(=");
+            item(p, v.Name, depth);
+            item(p, v.Value, depth);
+            str(p, ")");
+        case .Spread;
+            v := cast(*Spread) n;
+            str(p, "(..");
+            item(p, v.Expr, depth);
+            str(p, ")");
+        case .Index;
+            v := cast(*Index) n;
+            str(p, "(index");
+            item(p, v.Expr, depth);
+            item(p, v.Index, depth);
+            str(p, ")");
+        case .Selector;
+            v := cast(*Selector) n;
+            str(p, "(.");
+            item(p, v.Expr, depth);
+            item(p, v.Field, depth);
+            str(p, ")");
+        case .Deref;
+            v := cast(*Deref) n;
+            str(p, "(.*");
+            item(p, v.Expr, depth);
+            str(p, ")");
+        case .OrBranch;
+            v := cast(*OrBranch) n;
+            str(p, "(");
+            str(p, opText(v.BranchKind));
+            item(p, v.Expr, depth);
+            str(p, ")");
+        case .OrElse;
+            v := cast(*OrElse) n;
+            str(p, "(or_else");
+            item(p, v.Expr, depth);
+            item(p, v.Fallback, depth);
+            str(p, ")");
+        case .ImplicitSelector;
+            v := cast(*ImplicitSelector) n;
+            str(p, ".");
+            str(p, v.Name.Name);
+        case .CompoundLit;
+            v := cast(*CompoundLit) n;
+            str(p, ifx v.IsArray then "(.[]" else "(.{}");
+            item(p, v.Type, depth);
+            items(p, v.Elems, depth);
+            str(p, ")");
+        case .Cast;
+            v := cast(*Cast) n;
+            str(p, "(cast");
+            item(p, v.Type, depth);
+            item(p, v.Expr, depth);
+            str(p, ")");
+        case .Ifx;
+            v := cast(*Ifx) n;
+            if v.IsStatic {
+                str(p, "(#if");
+            } else {
+                if v.Hint == {
+                    case .None;     str(p, "(ifx");
+                    case .Likely;   str(p, "(ifx #likely");
+                    case .Unlikely; str(p, "(ifx #unlikely");
+                }
+            }
+            item(p, v.Cond, depth);
+            item(p, v.ThenExpr, depth);
+            item(p, v.ElseExpr, depth);
+            str(p, ")");
+        case .Switch;
+            v := cast(*Switch) n;
+            str(p, ifx v.IsComplete then "(switch #complete" else "(switch");
+            item(p, v.Subject, depth);
+            for c: v.Cases {
+                newline(p, depth + 1);
+                writeNode(p, *c.Base, depth + 1);
+            }
+            str(p, ")");
+        case .ProcLit;
+            v := cast(*ProcLit) n;
+            str(p, "(proc");
+            writeProcType(p, v.Type, depth);
+            item(p, *v.Body.Base, depth);
+            str(p, ")");
+        case .ProcType;
+            v := cast(*ProcType) n;
+            str(p, "(proc-type");
+            writeProcType(p, v, depth);
+            str(p, ")");
+        case .StructType;
+            v := cast(*StructType) n;
+            str(p, ifx v.IsUnion then "(union" else "(struct");
+            if v.PolyParams.Count > 0  fields(p, v.PolyParams, depth);
+            for d: v.Directives {
+                item(p, *d.Base, depth);
+            }
+            if v.HasBody  stmts(p, v.Members, depth);
+            str(p, ")");
+        case .EnumType;
+            v := cast(*EnumType) n;
+            str(p, ifx v.IsFlags then "(enum_flags" else "(enum");
+            item(p, v.Backing, depth);
+            stmts(p, v.Members, depth);
+            str(p, ")");
+        case .ArrayType;
+            v := cast(*ArrayType) n;
+            if v.IsDynamic {
+                str(p, "([..]");
+            } else if v.Len == null {
+                str(p, "([]");
+            } else {
+                str(p, "([");
+                writeNode(p, v.Len, depth);
+                str(p, "]");
+            }
+            item(p, v.Elem, depth);
+            str(p, ")");
+        case .RelativePtrType;
+            v := cast(*RelativePtrType) n;
+            str(p, "(~");
+            item(p, v.OffsetType, depth);
+            item(p, v.Elem, depth);
+            str(p, ")");
+        case .VariadicType;
+            v := cast(*VariadicType) n;
+            str(p, "(..");
+            if v.Elem != null  item(p, v.Elem, depth);
+            str(p, ")");
+        case .Poly;
+            v := cast(*Poly) n;
+            str(p, "$");
+            str(p, v.Name.Name);
+        case .Directive;
+            v := cast(*Directive) n;
+            str(p, "(#");
+            str(p, v.Name);
+            if v.Target != null  item(p, v.Target, depth);
+            if v.Operand != null  item(p, v.Operand, depth);
+            if v.Args.Count > 0  group(p, v.Args, depth);
+            if v.Params.Count > 0  fields(p, v.Params, depth);
+            if v.Result != null {
+                str(p, " ->");
+                item(p, v.Result, depth);
+            }
+            if v.Block != null  item(p, *v.Block.Base, depth);
+            if v.Flag  str(p, " #distinct");
+            str(p, ")");
+        case .Block;
+            v := cast(*Block) n;
+            str(p, "(block");
+            stmts(p, v.Stmts, depth);
+            str(p, ")");
+        case .ExprStmt;
+            v := cast(*ExprStmt) n;
+            writeNode(p, v.Expr, depth);
+        case .Decl;
+            v := cast(*Decl) n;
+            if v.IsConstant {
+                str(p, "(::");
+            } else if v.Values.Count == 0 {
+                str(p, "(:");
+            } else {
+                str(p, "(:=");
+            }
+            group(p, v.Names, depth);
+            item(p, v.Type, depth);
+            items(p, v.Values, depth);
+            for d: v.Directives {
+                item(p, *d.Base, depth);
+            }
+            for note: v.Notes {
+                item(p, *note.Base, depth);
+            }
+            str(p, ")");
+        case .Assign;
+            v := cast(*Assign) n;
+            str(p, "(");
+            str(p, opText(v.Op));
+            group(p, v.Lhs, depth);
+            group(p, v.Rhs, depth);
+            str(p, ")");
+        case .If;
+            v := cast(*If) n;
+            if v.IsStatic {
+                str(p, "(#if");
+            } else {
+                if v.Hint == {
+                    case .None;     str(p, "(if");
+                    case .Likely;   str(p, "(if #likely");
+                    case .Unlikely; str(p, "(if #unlikely");
+                }
+            }
+            item(p, v.Cond, depth);
+            if v.Body != null  item(p, v.Body, depth);
+            if v.ElseStmt != null {
+                str(p, " else");
+                item(p, v.ElseStmt, depth);
+            }
+            str(p, ")");
+        case .CaseClause;
+            v := cast(*CaseClause) n;
+            if v.Hint == {
+                case .None;     str(p, "(case");
+                case .Likely;   str(p, "(case #likely");
+                case .Unlikely; str(p, "(case #unlikely");
+            }
+            group(p, v.Values, depth);
+            stmts(p, v.Body, depth);
+            str(p, ")");
+        case .For;
+            v := cast(*For) n;
+            str(p, "(for");
+            if v.ByPointer  str(p, " *");
+            if v.Reverse  str(p, " <");
+            if v.ReverseIf != null {
+                str(p, " <=");
+                item(p, v.ReverseIf, depth);
+            }
+            if v.Names.Count > 0 {
+                str(p, " (");
+                for name, i: v.Names {
+                    if i > 0  str(p, " ");
+                    str(p, name.Name);
+                }
+                str(p, ")");
+            }
+            item(p, v.Iter, depth);
+            item(p, v.Body, depth);
+            str(p, ")");
+        case .Return;
+            v := cast(*Return) n;
+            str(p, "(return");
+            items(p, v.Results, depth);
+            str(p, ")");
+        case .Defer;
+            v := cast(*Defer) n;
+            str(p, ifx v.IsErr then "(errdefer" else "(defer");
+            item(p, v.Stmt, depth);
+            str(p, ")");
+        case .Branch;
+            v := cast(*Branch) n;
+            str(p, opText(v.BranchKind));
+        case .Using;
+            v := cast(*Using) n;
+            str(p, "(using");
+            item(p, v.Stmt, depth);
+            str(p, ")");
+        case .PushContext;
+            v := cast(*PushContext) n;
+            str(p, "(push_context");
+            item(p, v.Expr, depth);
+            item(p, *v.Body.Base, depth);
+            str(p, ")");
+        case .BacktickStmt;
+            v := cast(*BacktickStmt) n;
+            str(p, "(`");
+            item(p, v.Stmt, depth);
+            str(p, ")");
+        case .Field;
+            v := cast(*Field) n;
+            str(p, "(");
+            if v.IsUsing  str(p, "using ");
+            if v.IsPoly  str(p, "$");
+            if v.Name != null  str(p, v.Name.Name);
+            else               str(p, "_");
+            item(p, v.Type, depth);
+            if v.DefaultValue != null {
+                str(p, " =");
+                item(p, v.DefaultValue, depth);
+            }
+            str(p, ")");
+        case .Note;
+            v := cast(*Note) n;
+            str(p, "@");
+            str(p, v.Name);
+            if v.Args.Count > 0  group(p, v.Args, depth);
+        case .TypeRef;
+            str(p, "(type)");
+    }
+}

@@ -1,0 +1,1866 @@
+// Recursive descent parser with precedence climbing for binary expressions
+// (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+Diag   :: #import "Diag";
+Lexer  :: #import "Lexer";
+Ast    :: #import "Ast";
+
+MAX_ERRORS :: 20;
+
+// Parses a file. Tokens and nodes live in allocator. Errors go to diags.
+parseFile :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, allocator := context.Allocator) -> *Ast.File {
+    tokens := Lexer.tokenize(file, diags, allocator);
+    return parseTokens(file, tokens, diags, allocator);
+}
+
+// Parses tokens produced by Lexer.tokenize for file. Nodes live in allocator. Errors go to diags.
+parseTokens :: (file: *Source.SourceFile, tokens: [] Lexer.Token, diags: *Diag.Diagnostics, allocator := context.Allocator) -> *Ast.File {
+    assert(tokens.Count > 0 && tokens[tokens.Count - 1].Kind == .EOF);
+    p: ParserState;
+    p.File = file;
+    p.Tokens = tokens;
+    p.Tok = tokens[0];
+    p.Diags = diags;
+    p.Allocator = allocator;
+
+    stmts := parseStmtList(*p, .EOF);
+    root := Ast.newNode(Ast.File, .File, .{ 0, cast(u32) file.Text.Count }, allocator);
+    root.File = file;
+    root.Stmts = stmts;
+    return root;
+}
+
+#scope_file
+
+// Flags that depend on where an expression is. Parens, brackets and blocks reset them.
+ExprCtx :: struct {
+    NoTrailing:  bool; // in an if/for header "x {" starts the body, not a trailing block
+    AllowSwitch: bool; // "x == {" starts a switch
+    NoCompound:  bool; // in "[N] T.{}" the literal belongs to the array type
+    InList:      bool; // in a list a "," never continues the results of a proc type
+    InType:      bool; // inside a type position: "(...)" is a proc type and never consumes a following "{"
+}
+
+ParserState :: struct #no_copy {
+    InEnum:     bool; // in the members of an enum: "NAME @note;" is a member with notes
+    File:       *Source.SourceFile;
+    Tokens:     [] Lexer.Token;
+    I:          s64;
+    Tok:        Lexer.Token;
+    Prev:       Lexer.Token;
+    Diags:      *Diag.Diagnostics;
+    Allocator:  Allocator;
+    Ctx:        ExprCtx;
+    ErrorCount: s64;
+    NeedSync:   bool; // an error happened; the statement list skips to the next statement
+}
+
+next :: (p: *ParserState) {
+    p.Prev = p.Tok;
+    if #likely p.I < p.Tokens.Count - 1 {
+        p.I += 1;
+    }
+    p.Tok = p.Tokens[p.I];
+}
+
+peek :: (p: *ParserState, n: s64) -> Lexer.TokenKind {
+    idx := p.I + n;
+    last := p.Tokens.Count - 1;
+    if #unlikely idx > last  idx = last;
+    return p.Tokens[idx].Kind;
+}
+
+at :: (p: *ParserState, kind: Lexer.TokenKind) -> bool {
+    return p.Tok.Kind == kind;
+}
+
+atDirective :: (p: *ParserState, name: string) -> bool {
+    return p.Tok.Kind == .Directive && p.Tok.Text == name;
+}
+
+allow :: (p: *ParserState, kind: Lexer.TokenKind) -> bool {
+    if p.Tok.Kind == kind {
+        next(p);
+        return true;
+    }
+    return false;
+}
+
+// True when the current token starts right where the previous one ends.
+adjacent :: (p: *ParserState) -> bool {
+    return p.Tok.Lo == p.Prev.Hi;
+}
+
+expect :: (p: *ParserState, kind: Lexer.TokenKind, ctx: string = "") -> bool {
+    if #likely allow(p, kind)  return true;
+    if ctx.Count == 0 {
+        parseError(p, p.Tok, "expected '%', found %", Lexer.tokenKindString(kind), describe(p, p.Tok));
+    } else {
+        parseError(p, p.Tok, "expected '%' %, found %", Lexer.tokenKindString(kind), ctx, describe(p, p.Tok));
+    }
+    return false;
+}
+
+describe :: (p: *ParserState, tok: Lexer.Token) -> string #cold {
+    if tok.Kind == {
+        case .EOF;
+            return "end of file";
+        case .String;
+            return "a string";
+        case .RawString;
+            return "a string";
+        case .Directive;
+            return aprint(p.Allocator, "'#%'", tok.Text);
+        case .Note;
+            return aprint(p.Allocator, "'@%'", tok.Text);
+    }
+    return aprint(p.Allocator, "'%'", tok.Text);
+}
+
+parseError :: (p: *ParserState, tok: Lexer.Token, format: string, args: ..Any) #cold {
+    hi := ifx tok.Hi > tok.Lo + 1 then tok.Hi else tok.Lo + 1;
+    parseErrorAt(p, .{ tok.Lo, hi }, format, ..args);
+}
+
+parseErrorAt :: (p: *ParserState, span: Source.Span, format: string, args: ..Any) #cold {
+    // One error per statement: the rest of it is skipped.
+    if p.NeedSync || p.ErrorCount >= MAX_ERRORS  return;
+    p.NeedSync = true;
+    p.ErrorCount += 1;
+    Diag.error(p.Diags, p.File, span, format, ..args);
+    if p.ErrorCount == MAX_ERRORS {
+        Diag.add(p.Diags, .Note, p.File, span, "too many errors in this file; parsing stops here");
+        p.I = p.Tokens.Count - 1;
+        p.Tok = p.Tokens[p.I];
+    }
+}
+
+// A node whose span runs from lo to the end of the previous token.
+newNode :: (p: *ParserState, $T: Type, kind: Ast.NodeKind, lo: u32) -> *T {
+    hi := ifx p.Prev.Hi > lo then p.Prev.Hi else lo;
+    return Ast.newNode(T, kind, .{ lo, hi }, p.Allocator);
+}
+
+bad :: (p: *ParserState, lo: u32) -> *Ast.Node {
+    n := newNode(p, Ast.Bad, .Bad, lo);
+    return *n.Base;
+}
+
+ident :: (p: *ParserState) -> *Ast.Ident {
+    tok := p.Tok;
+    if #unlikely !at(p, .Ident) {
+        parseError(p, tok, "expected an identifier, found %", describe(p, tok));
+        n := Ast.newNode(Ast.Ident, .Ident, .{ tok.Lo, tok.Lo }, p.Allocator);
+        n.Name = "_";
+        return n;
+    }
+    next(p);
+    n := newNode(p, Ast.Ident, .Ident, tok.Lo);
+    n.Name = tok.Text;
+    return n;
+}
+
+// Statements up to end (not consumed). In a switch, a "case" also ends the list.
+parseStmtList :: (p: *ParserState, end: Lexer.TokenKind, stopAtCase: bool = false) -> [] *Ast.Node {
+    list: [..] *Ast.Node;
+    list.Allocator = p.Allocator;
+    for !at(p, end) && !at(p, .EOF) && !(stopAtCase && at(p, .Case)) {
+        if allow(p, .Semicolon)  continue;
+        start := p.I;
+        startLo := p.Tok.Lo;
+        stmt := parseStmt(p);
+        if stmt != null  arrayAdd(*list, stmt);
+        if #unlikely p.NeedSync {
+            p.NeedSync = false;
+            if p.Prev.Kind != .Semicolon  sync(p, startLo);
+        }
+        if #unlikely p.I == start  next(p);
+    }
+    return list;
+}
+
+// Skips to the end of the statement that starts at stmtLo: after the next ';',
+// before a '}' that closes the enclosing block, or before a token on a later
+// line that is not indented more than the statement.
+sync :: (p: *ParserState, stmtLo: u32) #cold {
+    p.NeedSync = false;
+    start := Source.lineCol(p.File, stmtLo);
+    depth: s64 = 0;
+    for !at(p, .EOF) {
+        lc := Source.lineCol(p.File, p.Tok.Lo);
+        if lc.Line > start.Line && lc.Col <= start.Col  return;
+        if p.Tok.Kind == {
+            case .OpenBrace;   depth += 1;
+            case .OpenParen;   depth += 1;
+            case .OpenBracket; depth += 1;
+            case .CloseBrace;
+                if depth == 0  return;
+                depth -= 1;
+                if depth == 0 {
+                    next(p);
+                    return;
+                }
+            case .CloseParen;
+                if depth > 0  depth -= 1;
+            case .CloseBracket;
+                if depth > 0  depth -= 1;
+            case .Semicolon;
+                if depth == 0 {
+                    next(p);
+                    return;
+                }
+        }
+        next(p);
+    }
+}
+
+// A statement ends with ';' unless it ends with a block.
+endStmt :: (p: *ParserState) {
+    if #likely allow(p, .Semicolon) || p.Prev.Kind == .CloseBrace  return;
+    parseError(p, p.Tok, "expected ';' after the statement, found %", describe(p, p.Tok));
+}
+
+parseStmt :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    if p.InEnum && at(p, .Ident) && peek(p, 1) == .Note {
+        // NAME @note; becomes a constant declaration without a value.
+        n := newNode(p, Ast.Decl, .Decl, lo);
+        names := newArray(1, *Ast.Node, p.Allocator);
+        id := ident(p);
+        names[0] = *id.Base;
+        n.Names = names;
+        n.IsConstant = true;
+        notes: [..] *Ast.Note;
+        notes.Allocator = p.Allocator;
+        for at(p, .Note) {
+            arrayAdd(*notes, parseNote(p));
+        }
+        n.Notes = notes;
+        n.Span = .{ lo, p.Prev.Hi };
+        endStmt(p);
+        return *n.Base;
+    }
+
+    if p.Tok.Kind == {
+        case .OpenBrace;
+            b := parseBlock(p);
+            return *b.Base;
+        case .If;
+            next(p);
+            return parseIf(p, lo, false);
+        case .For;
+            return parseFor(p);
+        case .Return;
+            next(p);
+            n := newNode(p, Ast.Return, .Return, lo);
+            if !at(p, .Semicolon) && !at(p, .CloseBrace) {
+                n.Results = parseExprList(p);
+            }
+            endStmt(p);
+            n.Span.Hi = p.Prev.Hi;
+            return *n.Base;
+        case .Defer;
+            next(p);
+            stmt := parseStmt(p);
+            n := newNode(p, Ast.Defer, .Defer, lo);
+            n.Stmt = stmt;
+            n.IsErr = false;
+            return *n.Base;
+        case .Errdefer;
+            next(p);
+            stmt := parseStmt(p);
+            n := newNode(p, Ast.Defer, .Defer, lo);
+            n.Stmt = stmt;
+            n.IsErr = true;
+            return *n.Base;
+        case .Break;
+            next(p);
+            n := newNode(p, Ast.Branch, .Branch, lo);
+            n.BranchKind = .Break;
+            endStmt(p);
+            return *n.Base;
+        case .Continue;
+            next(p);
+            n := newNode(p, Ast.Branch, .Branch, lo);
+            n.BranchKind = .Continue;
+            endStmt(p);
+            return *n.Base;
+        case .Using;
+            next(p);
+            stmt := parseSimpleStmt(p);
+            n := newNode(p, Ast.Using, .Using, lo);
+            n.Stmt = stmt;
+            return *n.Base;
+        case .PushContext;
+            next(p);
+            expr := parseHeader(p);
+            body := parseBlock(p);
+            n := newNode(p, Ast.PushContext, .PushContext, lo);
+            n.Expr = expr;
+            n.Body = body;
+            return *n.Base;
+        case .Backtick;
+            k := peek(p, 1);
+            if k == .Defer || k == .Return {
+                next(p);
+                stmt := parseStmt(p);
+                n := newNode(p, Ast.BacktickStmt, .BacktickStmt, lo);
+                n.Stmt = stmt;
+                return *n.Base;
+            }
+        case .Directive;
+            stmt, ok := parseDirectiveStmt(p);
+            if ok  return stmt;
+        case .Case;
+            parseError(p, p.Tok, "'case' outside of a switch");
+            return bad(p, lo);
+        case .Operator;
+            return parseOperatorDecl(p);
+    }
+    return parseSimpleStmt(p);
+}
+
+// operator <op> :: (params) -> R { ... }. The name is an Ident "operator<op>", for example "operator+" or "operator[]=".
+parseOperatorDecl :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    next(p);
+    opTok := p.Tok;
+    text := "";
+
+    if opTok.Kind == {
+        case .Plus;      text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Minus;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Slash;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Percent;   text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Amp;       text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Pipe;      text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Caret;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Shl;       text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Shr;       text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Tilde;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .EqEq;      text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Lt;        text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .LtEq;      text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Gt;        text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .GtEq;      text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .PlusEq;    text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .MinusEq;   text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .StarEq;    text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .SlashEq;   text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .PercentEq; text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .AmpEq;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .PipeEq;    text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .CaretEq;   text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .ShlEq;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .ShrEq;     text = Lexer.tokenKindString(opTok.Kind); next(p);
+        case .Star;
+            next(p);
+            text = "*";
+            if allow(p, .OpenBracket) {
+                expect(p, .CloseBracket);
+                text = "*[]";
+            }
+        case .OpenBracket;
+            next(p);
+            expect(p, .CloseBracket);
+            text = "[]";
+            if allow(p, .Eq)  text = "[]=";
+        case .NotEq;
+            parseError(p, opTok, "'operator !=' cannot be declared: 'operator ==' gives '!='");
+            next(p);
+        case .Eq;
+            parseError(p, opTok, "the operator '%' cannot be overloaded", opTok.Text);
+            next(p);
+        case .AmpAmp;
+            parseError(p, opTok, "the operator '%' cannot be overloaded", opTok.Text);
+            next(p);
+        case .PipePipe;
+            parseError(p, opTok, "the operator '%' cannot be overloaded", opTok.Text);
+            next(p);
+        case .Bang;
+            parseError(p, opTok, "the operator '%' cannot be overloaded", opTok.Text);
+            next(p);
+        case;
+            parseError(p, opTok, "expected an operator after 'operator', found %", describe(p, opTok));
+    }
+
+    name := newNode(p, Ast.Ident, .Ident, opTok.Lo);
+    if text.Count == 0 {
+        name.Name = "_";
+    } else {
+        name.Name = aprint(p.Allocator, "operator%", text);
+    }
+    if #unlikely !at(p, .ColonColon) {
+        parseError(p, p.Tok, "expected '::' after 'operator %', found %", text, describe(p, p.Tok));
+        return bad(p, lo);
+    }
+    names := newArray(1, *Ast.Node, p.Allocator);
+    names[0] = *name.Base;
+    decl := parseDecl(p, lo, names);
+    endStmt(p);
+    return *decl.Base;
+}
+
+// Declaration, assignment or expression statement.
+parseSimpleStmt :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    lhs := parseExprList(p);
+
+    if at(p, .ColonColon) || at(p, .ColonEq) || at(p, .Colon) {
+        decl := parseDecl(p, lo, lhs);
+        endStmt(p);
+        return *decl.Base;
+    }
+
+    if Lexer.isAssignOp(p.Tok.Kind) {
+        op := p.Tok.Kind;
+        next(p);
+        rhs := parseExprList(p);
+        n := newNode(p, Ast.Assign, .Assign, lo);
+        n.Op = op;
+        n.Lhs = lhs;
+        n.Rhs = rhs;
+        endStmt(p);
+        return *n.Base;
+    }
+
+    if #unlikely lhs.Count > 1 {
+        parseError(p, p.Tok, "expected ':=', '::' or '=' after a list of expressions, found %", describe(p, p.Tok));
+    }
+    n := newNode(p, Ast.ExprStmt, .ExprStmt, lo);
+    n.Expr = lhs[0];
+    endStmt(p);
+    return *n.Base;
+}
+
+// a :: v, a := v, a : T, a : T = v, a : T : v. A field has '#bits N' after the type:
+// a : T #bits N = v. The current token is the first ':'.
+parseDecl :: (p: *ParserState, lo: u32, names: [] *Ast.Node) -> *Ast.Decl {
+    for name: names {
+        if #unlikely !isDeclName(name) {
+            parseErrorAt(p, name.Span, "expected a name on the left side of a declaration");
+        }
+    }
+    type: *Ast.Node = null;
+    values: [] *Ast.Node;
+    hasValues := false;
+    isConstant := false;
+    directives: [..] *Ast.Directive;
+    directives.Allocator = p.Allocator;
+
+    if allow(p, .ColonColon) {
+        isConstant = true;
+        values = parseExprList(p);
+        hasValues = true;
+    } else if allow(p, .ColonEq) {
+        values = parseExprList(p);
+        hasValues = true;
+    } else {
+        expect(p, .Colon);
+        type = parseType(p);
+        for true {
+            if atDirective(p, "bits") {
+                arrayAdd(*directives, parseBitsDirective(p));
+            } else if atDirective(p, "thread_local") {
+                arrayAdd(*directives, parseFlagDirective(p));
+            } else {
+                break;
+            }
+        }
+        if allow(p, .Colon) {
+            isConstant = true;
+            values = parseExprList(p);
+            hasValues = true;
+        } else if allow(p, .Eq) {
+            values = parseExprList(p);
+            hasValues = true;
+        }
+    }
+
+    notes: [..] *Ast.Note;
+    notes.Allocator = p.Allocator;
+    for true {
+        if atDirective(p, "bits") {
+            parseError(p, p.Tok, "'#bits' goes after the type: name: T #bits N = value");
+            _ := parseBitsDirective(p);
+        } else if atDirective(p, "thread_local") {
+            parseError(p, p.Tok, "'#thread_local' goes after the type: name: T #thread_local = value");
+            next(p);
+        } else if at(p, .Note) {
+            arrayAdd(*notes, parseNote(p));
+        } else {
+            break;
+        }
+    }
+
+    n := newNode(p, Ast.Decl, .Decl, lo);
+    n.Names = names;
+    n.Type = type;
+    n.Values = values;
+    n.HasValues = hasValues;
+    n.IsConstant = isConstant;
+    n.Directives = directives;
+    n.Notes = notes;
+    return n;
+}
+
+// A directive without an operand, such as #thread_local. The current token is the directive.
+parseFlagDirective :: (p: *ParserState) -> *Ast.Directive {
+    dLo := p.Tok.Lo;
+    name := p.Tok.Text;
+    next(p);
+    d := newNode(p, Ast.Directive, .Directive, dLo);
+    d.Name = name;
+    return d;
+}
+
+// #bits N. The current token is the directive.
+parseBitsDirective :: (p: *ParserState) -> *Ast.Directive {
+    dLo := p.Tok.Lo;
+    next(p);
+    operand := parseUnary(p);
+    d := newNode(p, Ast.Directive, .Directive, dLo);
+    d.Name = "bits";
+    d.Operand = operand;
+    return d;
+}
+
+isDeclName :: (n: *Ast.Node) -> bool {
+    if n.Kind == {
+        case .Ident;
+            return true;
+        case .Unary;
+            return (cast(*Ast.Unary) n).Op == .Backtick;
+        case .Directive;
+            return (cast(*Ast.Directive) n).Name == "unquote";
+    }
+    return false;
+}
+
+parseBlock :: (p: *ParserState) -> *Ast.Block {
+    lo := p.Tok.Lo;
+    saved := p.Ctx;
+    p.Ctx = .{};
+    defer p.Ctx = saved;
+
+    if #unlikely !expect(p, .OpenBrace) {
+        return newNode(p, Ast.Block, .Block, lo);
+    }
+    stmts := parseStmtList(p, .CloseBrace);
+    expect(p, .CloseBrace, "to close the block");
+    n := newNode(p, Ast.Block, .Block, lo);
+    n.Stmts = stmts;
+    return n;
+}
+
+// Body of if and for: a block, "then stmt" or one statement.
+parseBody :: (p: *ParserState) -> *Ast.Node {
+    if at(p, .OpenBrace) {
+        b := parseBlock(p);
+        return *b.Base;
+    }
+    allow(p, .Then);
+    return parseStmt(p);
+}
+
+// Condition of if, for and push_context.
+parseHeader :: (p: *ParserState, allowSwitch: bool = false) -> *Ast.Node {
+    saved := p.Ctx;
+    p.Ctx = .{ NoTrailing = true, AllowSwitch = allowSwitch };
+    defer p.Ctx = saved;
+    return parseExpr(p);
+}
+
+// "if" or "#if" is consumed.
+parseIf :: (p: *ParserState, lo: u32, isStatic: bool) -> *Ast.Node {
+    isComplete := false;
+    completeTok := p.Tok;
+    hint := Ast.BranchHint.None;
+    hintTok: Lexer.Token;
+    if !isStatic && atDirective(p, "complete") {
+        isComplete = true;
+        next(p);
+    } else if !isStatic && (atDirective(p, "likely") || atDirective(p, "unlikely")) {
+        hintTok = p.Tok;
+        hint = ifx p.Tok.Text == "likely" then Ast.BranchHint.Likely else Ast.BranchHint.Unlikely;
+        next(p);
+    }
+    cond := parseHeader(p, allowSwitch = true);
+    n := newNode(p, Ast.If, .If, lo);
+    n.Cond = cond;
+    n.IsStatic = isStatic;
+    n.Hint = hint;
+    if cond.Kind == .Switch {
+        sw := cast(*Ast.Switch) cond;
+        sw.IsComplete = isComplete;
+        if #unlikely hint != .None {
+            parseError(p, hintTok, "'#%' is not allowed on a switch; put it on a 'case' instead", hintTok.Text);
+        }
+        return *n.Base;
+    }
+    if #unlikely isComplete {
+        parseError(p, completeTok, "'#complete' is only allowed on a switch");
+    }
+    n.Body = parseBody(p);
+    if allow(p, .Else) {
+        n.ElseStmt = parseStmt(p);
+    }
+    n.Span.Hi = p.Prev.Hi;
+    return *n.Base;
+}
+
+parseFor :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    next(p);
+    n := Ast.newNode(Ast.For, .For, .{}, p.Allocator);
+    for true {
+        if allow(p, .Star) {
+            n.ByPointer = true;
+        } else if allow(p, .Lt) {
+            n.Reverse = true;
+        } else if allow(p, .LtEq) {
+            saved := p.Ctx;
+            p.Ctx = .{ NoTrailing = true };
+            n.ReverseIf = parseUnary(p);
+            p.Ctx = saved;
+        } else {
+            break;
+        }
+    }
+
+    // for it_name: iter, for name, index_name: iter
+    if at(p, .Ident) && peek(p, 1) == .Colon {
+        names := newArray(1, *Ast.Ident, p.Allocator);
+        names[0] = ident(p);
+        next(p);
+        n.Names = names;
+    } else if at(p, .Ident) && peek(p, 1) == .Comma && peek(p, 2) == .Ident && peek(p, 3) == .Colon {
+        names := newArray(2, *Ast.Ident, p.Allocator);
+        names[0] = ident(p);
+        next(p);
+        names[1] = ident(p);
+        next(p);
+        n.Names = names;
+    }
+    n.Iter = parseHeader(p);
+    n.Body = parseBody(p);
+    n.Span = .{ lo, p.Prev.Hi };
+    return *n.Base;
+}
+
+// x == { case a; ...; case; ... }. The "==" is consumed; the current token is '{'.
+parseSwitch :: (p: *ParserState, subject: *Ast.Node) -> *Ast.Node {
+    saved := p.Ctx;
+    p.Ctx = .{};
+    defer p.Ctx = saved;
+
+    expect(p, .OpenBrace);
+    cases: [..] *Ast.CaseClause;
+    cases.Allocator = p.Allocator;
+    for !at(p, .CloseBrace) && !at(p, .EOF) {
+        if allow(p, .Semicolon)  continue;
+        lo := p.Tok.Lo;
+        if #unlikely !expect(p, .Case, "in a switch") {
+            sync(p, lo);
+            continue;
+        }
+        hint := Ast.BranchHint.None;
+        if atDirective(p, "likely") {
+            hint = .Likely;
+            next(p);
+        } else if atDirective(p, "unlikely") {
+            hint = .Unlikely;
+            next(p);
+        }
+        values: [] *Ast.Node;
+        if !at(p, .Semicolon) {
+            values = parseExprList(p);
+        }
+        expect(p, .Semicolon, "after the case values");
+        body := parseStmtList(p, .CloseBrace, stopAtCase = true);
+        c := newNode(p, Ast.CaseClause, .CaseClause, lo);
+        c.Hint = hint;
+        c.Values = values;
+        c.Body = body;
+        arrayAdd(*cases, c);
+    }
+    expect(p, .CloseBrace, "to close the switch");
+    n := newNode(p, Ast.Switch, .Switch, subject.Span.Lo);
+    n.Subject = subject;
+    n.Cases = cases;
+    return *n.Base;
+}
+
+parseExprList :: (p: *ParserState) -> [] *Ast.Node {
+    list: [..] *Ast.Node;
+    list.Allocator = p.Allocator;
+    arrayAdd(*list, parseExpr(p));
+    for allow(p, .Comma) {
+        arrayAdd(*list, parseExpr(p));
+    }
+    return list;
+}
+
+parseExpr :: (p: *ParserState) -> *Ast.Node {
+    return parseBinary(p, 1);
+}
+
+// Higher binds tighter. 0: not a binary operator.
+binaryPrecedence :: (kind: Lexer.TokenKind) -> s64 {
+    if kind == {
+        case .DotDotLt; return 1;
+        case .DotDotEq; return 1;
+        case .DotDot;   return 1;
+        case .OrElse;   return 2;
+        case .PipePipe; return 3;
+        case .AmpAmp;   return 4;
+        case .EqEq;     return 5;
+        case .NotEq;    return 5;
+        case .Lt;       return 5;
+        case .LtEq;     return 5;
+        case .Gt;       return 5;
+        case .GtEq;     return 5;
+        case .Plus;     return 6;
+        case .Minus;    return 6;
+        case .Pipe;     return 6;
+        case .Caret;    return 6;
+        case .Star;     return 7;
+        case .Slash;    return 7;
+        case .Percent;  return 7;
+        case .Amp;      return 7;
+        case .Shl;      return 7;
+        case .Shr;      return 7;
+    }
+    return 0;
+}
+
+parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
+    left := parseUnary(p);
+    for true {
+        prec := binaryPrecedence(p.Tok.Kind);
+        if prec == 0 || prec < minPrec  return left;
+        op := p.Tok;
+        if #unlikely op.Kind == .DotDot {
+            parseError(p, op, "a range needs '..<' (end excluded) or '..=' (end included)");
+        }
+        next(p);
+        if op.Kind == .EqEq && p.Ctx.AllowSwitch && at(p, .OpenBrace) {
+            return parseSwitch(p, left);
+        }
+        if op.Kind == .OrElse {
+            // Right-associative: a or_else b or_else c -> a or_else (b or_else c).
+            right := parseBinary(p, prec);
+            n := newNode(p, Ast.OrElse, .OrElse, left.Span.Lo);
+            n.Expr = left;
+            n.Fallback = right;
+            left = *n.Base;
+            continue;
+        }
+        right := parseBinary(p, prec + 1);
+        n := newNode(p, Ast.Binary, .Binary, left.Span.Lo);
+        n.Op = op.Kind;
+        n.Left = left;
+        n.Right = right;
+        left = *n.Base;
+    }
+    return left;
+}
+
+parseUnary :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    if p.Tok.Kind == {
+        case .Minus;
+            next(p);
+            expr := parseUnary(p);
+            n := newNode(p, Ast.Unary, .Unary, lo);
+            n.Op = .Minus;
+            n.Expr = expr;
+            return *n.Base;
+        case .Bang;
+            next(p);
+            expr := parseUnary(p);
+            n := newNode(p, Ast.Unary, .Unary, lo);
+            n.Op = .Bang;
+            n.Expr = expr;
+            return *n.Base;
+        case .Star;
+            next(p);
+            expr := parseUnary(p);
+            n := newNode(p, Ast.Unary, .Unary, lo);
+            n.Op = .Star;
+            n.Expr = expr;
+            return *n.Base;
+        case .Xx;
+            next(p);
+            expr := parseUnary(p);
+            n := newNode(p, Ast.Unary, .Unary, lo);
+            n.Op = .Xx;
+            n.Expr = expr;
+            return *n.Base;
+        case .Tilde;
+            next(p);
+            if at(p, .Ident) && isRelPtrOffsetName(p.Tok.Text) && startsRelPtrElem(peek(p, 1)) {
+                off := ident(p);
+                elem := parseUnary(p);
+                n := newNode(p, Ast.RelativePtrType, .RelativePtrType, lo);
+                n.OffsetType = *off.Base;
+                n.Elem = elem;
+                return *n.Base;
+            }
+            expr := parseUnary(p);
+            n := newNode(p, Ast.Unary, .Unary, lo);
+            n.Op = .Tilde;
+            n.Expr = expr;
+            return *n.Base;
+        case .Cast;
+            next(p);
+            expect(p, .OpenParen, "after 'cast'");
+            saved := p.Ctx;
+            p.Ctx = .{ InList = true };
+            type := parseType(p);
+            p.Ctx = saved;
+            expect(p, .CloseParen, "after the type of the cast");
+            expr := parseUnary(p);
+            n := newNode(p, Ast.Cast, .Cast, lo);
+            n.Type = type;
+            n.Expr = expr;
+            return *n.Base;
+        case .Dollar;
+            next(p);
+            name := ident(p);
+            n := newNode(p, Ast.Poly, .Poly, lo);
+            n.Name = name;
+            return *n.Base;
+        case .DotDot;
+            next(p);
+            n := Ast.newNode(Ast.VariadicType, .VariadicType, .{}, p.Allocator);
+            if startsOperand(p.Tok.Kind) {
+                n.Elem = parseUnary(p);
+            }
+            n.Span = .{ lo, p.Prev.Hi };
+            return *n.Base;
+    }
+    return parsePostfix(p, parseOperand(p));
+}
+
+startsOperand :: (kind: Lexer.TokenKind) -> bool {
+    if kind == {
+        case .Ident;       return true;
+        case .Int;         return true;
+        case .Float;       return true;
+        case .String;      return true;
+        case .RawString;   return true;
+        case .Directive;   return true;
+        case .OpenParen;   return true;
+        case .OpenBracket; return true;
+        case .Dot;         return true;
+        case .Star;        return true;
+        case .Tilde;       return true;
+        case .Dollar;      return true;
+        case .Backtick;    return true;
+        case .Struct;      return true;
+        case .Union;       return true;
+        case .Enum;        return true;
+        case .EnumFlags;   return true;
+    }
+    return false;
+}
+
+isRelPtrOffsetName :: (name: string) -> bool {
+    if name == {
+        case "s8";  return true;
+        case "s16"; return true;
+        case "s32"; return true;
+        case "s64"; return true;
+        case "int"; return true;
+        case "u8";  return true;
+        case "u16"; return true;
+        case "u32"; return true;
+        case "u64"; return true;
+    }
+    return false;
+}
+
+startsRelPtrElem :: (kind: Lexer.TokenKind) -> bool {
+    if kind == {
+        case .Ident;       return true;
+        case .Star;        return true;
+        case .OpenBracket; return true;
+        case .Tilde;       return true;
+        case .Dollar;      return true;
+        case .Struct;      return true;
+        case .Union;       return true;
+        case .Enum;        return true;
+        case .EnumFlags;   return true;
+        case .OpenParen;   return true;
+        case .Directive;   return true;
+    }
+    return false;
+}
+
+parseOperand :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    if p.Tok.Kind == {
+        case .Ident;
+            id := ident(p);
+            return *id.Base;
+        case .Int;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .Float;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .String;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .RawString;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .True;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .False;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .Null;
+            tok := p.Tok; next(p);
+            n := newNode(p, Ast.BasicLit, .BasicLit, lo);
+            n.TokKind = tok.Kind; n.Text = tok.Text;
+            return *n.Base;
+        case .OpenParen;
+            if isProcStart(p)  return parseProc(p);
+            next(p);
+            saved := p.Ctx;
+            p.Ctx = .{};
+            expr := parseExpr(p);
+            p.Ctx = saved;
+            expect(p, .CloseParen);
+            n := newNode(p, Ast.Paren, .Paren, lo);
+            n.Expr = expr;
+            return *n.Base;
+        case .Dot;
+            next(p);
+            if at(p, .Ident) {
+                name := ident(p);
+                n := newNode(p, Ast.ImplicitSelector, .ImplicitSelector, lo);
+                n.Name = name;
+                return *n.Base;
+            }
+            if at(p, .OpenBrace) || at(p, .OpenBracket) {
+                return parseCompound(p, lo, null);
+            }
+            parseError(p, p.Tok, "expected a name, '{' or '[' after '.', found %", describe(p, p.Tok));
+            return bad(p, lo);
+        case .OpenBracket;
+            return parseArrayType(p);
+        case .OpenBrace;
+            b := parseBlock(p);
+            return *b.Base;
+        case .Struct;
+            return parseStruct(p);
+        case .Union;
+            return parseStruct(p);
+        case .Enum;
+            return parseEnum(p);
+        case .EnumFlags;
+            return parseEnum(p);
+        case .Ifx;
+            return parseIfx(p);
+        case .Directive;
+            return parseDirectiveExpr(p);
+        case .Backtick;
+            next(p);
+            if at(p, .Ident) {
+                n := ident(p);
+                n.Backtick = true;
+                n.Span.Lo = lo;
+                return *n.Base;
+            }
+            expr := parseOperand(p);
+            n := newNode(p, Ast.Unary, .Unary, lo);
+            n.Op = .Backtick;
+            n.Expr = expr;
+            return *n.Base;
+    }
+    parseError(p, p.Tok, "expected an expression, found %", describe(p, p.Tok));
+    return bad(p, lo);
+}
+
+parsePostfix :: (p: *ParserState, operand: *Ast.Node) -> *Ast.Node {
+    x := operand;
+    lo := operand.Span.Lo;
+    for true {
+        if p.Tok.Kind == {
+            case .OpenParen;
+                args := parseArgs(p, .OpenParen, .CloseParen);
+                n := newNode(p, Ast.Call, .Call, lo);
+                n.Expr = x;
+                n.Args = args;
+                x = *n.Base;
+            case .OpenBracket;
+                next(p);
+                saved := p.Ctx;
+                p.Ctx = .{};
+                index := parseExpr(p);
+                p.Ctx = saved;
+                expect(p, .CloseBracket);
+                n := newNode(p, Ast.Index, .Index, lo);
+                n.Expr = x;
+                n.Index = index;
+                x = *n.Base;
+            case .Dot;
+                pk := peek(p, 1);
+                if pk == .Ident {
+                    next(p);
+                    field := ident(p);
+                    n := newNode(p, Ast.Selector, .Selector, lo);
+                    n.Expr = x;
+                    n.Field = *field.Base;
+                    x = *n.Base;
+                } else if pk == .Directive {
+                    next(p);
+                    field := parseDirectiveExpr(p);
+                    n := newNode(p, Ast.Selector, .Selector, lo);
+                    n.Expr = x;
+                    n.Field = field;
+                    x = *n.Base;
+                } else if pk == .Star {
+                    next(p);
+                    next(p);
+                    n := newNode(p, Ast.Deref, .Deref, lo);
+                    n.Expr = x;
+                    x = *n.Base;
+                } else if pk == .OpenBrace || pk == .OpenBracket {
+                    if p.Ctx.NoCompound  return x;
+                    dotLo := p.Tok.Lo;
+                    next(p);
+                    x = parseCompound(p, dotLo, x);
+                    x.Span.Lo = lo;
+                } else {
+                    next(p);
+                    parseError(p, p.Tok, "expected a name, '*', '{' or '[' after '.', found %", describe(p, p.Tok));
+                    return x;
+                }
+            case .OrReturn;
+                next(p);
+                n := newNode(p, Ast.OrBranch, .OrBranch, lo);
+                n.BranchKind = .OrReturn;
+                n.Expr = x;
+                x = *n.Base;
+            case .OrBreak;
+                next(p);
+                n := newNode(p, Ast.OrBranch, .OrBranch, lo);
+                n.BranchKind = .OrBreak;
+                n.Expr = x;
+                x = *n.Base;
+            case .OpenBrace;
+                if p.Ctx.NoTrailing || !acceptsTrailingBlock(x)  return x;
+                body := parseBlock(p);
+                call: *Ast.Call = null;
+                if x.Kind == .Call {
+                    call = cast(*Ast.Call) x;
+                } else {
+                    call = newNode(p, Ast.Call, .Call, lo);
+                    call.Expr = x;
+                }
+                call.Trailing = body;
+                call.Span.Hi = p.Prev.Hi;
+                x = *call.Base;
+            case;
+                return x;
+        }
+    }
+    return x;
+}
+
+// f(x) { } and f { } call a macro with a trailing block.
+acceptsTrailingBlock :: (x: *Ast.Node) -> bool {
+    if x.Kind == .Ident || x.Kind == .Selector  return true;
+    if x.Kind == .Call  return (cast(*Ast.Call) x).Trailing == null;
+    return false;
+}
+
+// Arguments of a call, a directive or a literal. The current token is open.
+parseArgs :: (p: *ParserState, open: Lexer.TokenKind, close: Lexer.TokenKind) -> [] *Ast.Node {
+    saved := p.Ctx;
+    p.Ctx = .{ InList = true };
+    defer p.Ctx = saved;
+
+    expect(p, open);
+    list: [..] *Ast.Node;
+    list.Allocator = p.Allocator;
+    for !at(p, close) && !at(p, .EOF) {
+        arrayAdd(*list, parseArg(p));
+        if !allow(p, .Comma)  break;
+    }
+    expect(p, close);
+    return list;
+}
+
+// x, name = x, ..x. In #insert(break = break) the name and the value
+// can be "break" or "continue".
+parseArg :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    if at(p, .DotDot) {
+        next(p);
+        expr := parseExpr(p);
+        n := newNode(p, Ast.Spread, .Spread, lo);
+        n.Expr = expr;
+        return *n.Base;
+    }
+    if (at(p, .Ident) || at(p, .Break) || at(p, .Continue)) && peek(p, 1) == .Eq {
+        nameTok := p.Tok;
+        next(p);
+        next(p);
+        name := Ast.newNode(Ast.Ident, .Ident, .{ nameTok.Lo, nameTok.Hi }, p.Allocator);
+        name.Name = nameTok.Text;
+        value := parseArgValue(p);
+        n := newNode(p, Ast.FieldValue, .FieldValue, lo);
+        n.Name = *name.Base;
+        n.Value = value;
+        return *n.Base;
+    }
+    return parseArgValue(p);
+}
+
+parseArgValue :: (p: *ParserState) -> *Ast.Node {
+    if at(p, .DotDot) {
+        lo := p.Tok.Lo;
+        next(p);
+        expr := parseExpr(p);
+        n := newNode(p, Ast.Spread, .Spread, lo);
+        n.Expr = expr;
+        return *n.Base;
+    }
+    if at(p, .Break) || at(p, .Continue) {
+        lo := p.Tok.Lo;
+        kind := p.Tok.Kind;
+        next(p);
+        n := newNode(p, Ast.Branch, .Branch, lo);
+        n.BranchKind = kind;
+        return *n.Base;
+    }
+    return parseExpr(p);
+}
+
+// The current token is '{' or '[' after the '.'.
+parseCompound :: (p: *ParserState, lo: u32, type: *Ast.Node) -> *Ast.Node {
+    isArray := at(p, .OpenBracket);
+    openTok  := ifx isArray then Lexer.TokenKind.OpenBracket else Lexer.TokenKind.OpenBrace;
+    closeTok := ifx isArray then Lexer.TokenKind.CloseBracket else Lexer.TokenKind.CloseBrace;
+    elems := parseArgs(p, openTok, closeTok);
+    n := newNode(p, Ast.CompoundLit, .CompoundLit, lo);
+    n.Type = type;
+    n.Elems = elems;
+    n.IsArray = isArray;
+    return *n.Base;
+}
+
+// A type: an expression without binary operators. "T {" never starts a trailing block.
+parseType :: (p: *ParserState) -> *Ast.Node {
+    saved := p.Ctx;
+    p.Ctx.NoTrailing = true;
+    p.Ctx.AllowSwitch = false;
+    p.Ctx.InType = true;
+    defer p.Ctx = saved;
+    return parseUnary(p);
+}
+
+// [N] T, [] T, [..] T
+parseArrayType :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    next(p);
+    n := Ast.newNode(Ast.ArrayType, .ArrayType, .{}, p.Allocator);
+    if allow(p, .DotDot) {
+        n.IsDynamic = true;
+    } else if !at(p, .CloseBracket) {
+        saved := p.Ctx;
+        p.Ctx = .{};
+        n.Len = parseExpr(p);
+        p.Ctx = saved;
+    }
+    expect(p, .CloseBracket, "after the array length");
+
+    saved := p.Ctx;
+    p.Ctx.NoCompound = true;
+    p.Ctx.NoTrailing = true;
+    p.Ctx.InType = true;
+    n.Elem = parseUnary(p);
+    p.Ctx = saved;
+
+    n.Span = .{ lo, p.Prev.Hi };
+    return *n.Base;
+}
+
+// "ifx cond then a else b", "ifx a else b" and "ifx x == { case ... }".
+parseIfx :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    next(p);
+    isComplete := false;
+    completeTok := p.Tok;
+    hint := Ast.BranchHint.None;
+    hintTok: Lexer.Token;
+    if atDirective(p, "complete") {
+        isComplete = true;
+        next(p);
+    } else if atDirective(p, "likely") || atDirective(p, "unlikely") {
+        hintTok = p.Tok;
+        hint = ifx p.Tok.Text == "likely" then Ast.BranchHint.Likely else Ast.BranchHint.Unlikely;
+        next(p);
+    }
+    cond := parseHeader(p, allowSwitch = true);
+    n := Ast.newNode(Ast.Ifx, .Ifx, .{}, p.Allocator);
+    n.Cond = cond;
+    n.Hint = hint;
+    if cond.Kind == .Switch {
+        sw := cast(*Ast.Switch) cond;
+        sw.IsComplete = isComplete;
+        if #unlikely hint != .None {
+            parseError(p, hintTok, "'#%' is not allowed on a switch; put it on a 'case' instead", hintTok.Text);
+        }
+    } else {
+        if #unlikely isComplete {
+            parseError(p, completeTok, "'#complete' is only allowed on a switch");
+        }
+        if allow(p, .Then) {
+            n.ThenExpr = parseExpr(p);
+        }
+        if expect(p, .Else, "in 'ifx'") {
+            n.ElseExpr = parseExpr(p);
+        }
+    }
+    n.Span = .{ lo, p.Prev.Hi };
+    return *n.Base;
+}
+
+// At '(': a procedure when in a type position, when the list is empty,
+// when it starts like a named parameter, or when followed after its matching ')'
+// by '->' or a procedure directive.
+isProcStart :: (p: *ParserState) -> bool {
+    if p.Ctx.InType  return true;
+    pk := peek(p, 1);
+    if pk == .CloseParen || pk == .Dollar || pk == .Using || pk == .DotDot  return true;
+    if pk == .Ident {
+        k := peek(p, 2);
+        if k == .Colon || k == .ColonEq  return true;
+    }
+    return hasProcTrailerAfterParens(p);
+}
+
+hasProcTrailerAfterParens :: (p: *ParserState) -> bool {
+    depth: s64 = 0;
+    for j: p.I..<p.Tokens.Count {
+        k := p.Tokens[j].Kind;
+        if k == .OpenParen {
+            depth += 1;
+        } else if k == .CloseParen {
+            depth -= 1;
+            if depth == 0 {
+                if j + 1 >= p.Tokens.Count  return false;
+                nextTok := p.Tokens[j + 1];
+                return nextTok.Kind == .Arrow || (nextTok.Kind == .Directive && isProcDirective(nextTok.Text));
+            }
+        } else if k == .EOF {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Procedure literal, or procedure type when no body follows.
+parseProc :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    type := parseProcType(p);
+    if p.Ctx.InType || !at(p, .OpenBrace)  return *type.Base;
+    body := parseBlock(p);
+    n := newNode(p, Ast.ProcLit, .ProcLit, lo);
+    n.Type = type;
+    n.Body = body;
+    return *n.Base;
+}
+
+parseProcType :: (p: *ParserState) -> *Ast.ProcType {
+    lo := p.Tok.Lo;
+    n := Ast.newNode(Ast.ProcType, .ProcType, .{}, p.Allocator);
+    n.Params = parseFields(p, allowUnnamed = true);
+    if allow(p, .Arrow) {
+        n.Results = parseResults(p);
+    }
+
+    directives: [..] *Ast.Directive;
+    directives.Allocator = p.Allocator;
+    notes: [..] *Ast.Note;
+    notes.Allocator = p.Allocator;
+    for true {
+        if at(p, .Directive) && isProcDirective(p.Tok.Text) {
+            arrayAdd(*directives, parseProcDirective(p));
+        } else if at(p, .Note) {
+            arrayAdd(*notes, parseNote(p));
+        } else {
+            break;
+        }
+    }
+    n.Directives = directives;
+    n.Notes = notes;
+    n.Span = .{ lo, p.Prev.Hi };
+    return n;
+}
+
+// Parameter list: (a: T, b := v, $T: Type, using x: T, args: ..Any) or unnamed (T, U) in proc types.
+parseFields :: (p: *ParserState, allowUnnamed: bool = false) -> [] *Ast.Field {
+    saved := p.Ctx;
+    p.Ctx = .{ InList = true };
+    defer p.Ctx = saved;
+
+    expect(p, .OpenParen);
+    list: [..] *Ast.Field;
+    list.Allocator = p.Allocator;
+    for !at(p, .CloseParen) && !at(p, .EOF) {
+        lo := p.Tok.Lo;
+        f := Ast.newNode(Ast.Field, .Field, .{}, p.Allocator);
+        isNamed := at(p, .Using) || at(p, .Dollar) || (at(p, .Ident) && (peek(p, 1) == .Colon || peek(p, 1) == .ColonEq));
+        if isNamed || !allowUnnamed {
+            f.IsUsing = allow(p, .Using);
+            f.IsPoly = allow(p, .Dollar);
+            f.Name = ident(p);
+            if allow(p, .ColonEq) {
+                f.DefaultValue = parseExpr(p);
+            } else if expect(p, .Colon, "after the parameter name") {
+                f.Type = parseType(p);
+                if allow(p, .Eq) {
+                    f.DefaultValue = parseExpr(p);
+                }
+            }
+        } else {
+            f.Type = parseType(p);
+        }
+        f.Span = .{ lo, p.Prev.Hi };
+        arrayAdd(*list, f);
+        if !allow(p, .Comma)  break;
+    }
+    expect(p, .CloseParen, "to close the parameter list");
+    return list;
+}
+
+// -> T, -> name: T, -> T, ok: bool. A list only outside of other lists.
+parseResults :: (p: *ParserState) -> [] *Ast.Field {
+    list: [..] *Ast.Field;
+    list.Allocator = p.Allocator;
+    for true {
+        lo := p.Tok.Lo;
+        f := Ast.newNode(Ast.Field, .Field, .{}, p.Allocator);
+        if at(p, .Ident) && peek(p, 1) == .Colon {
+            f.Name = ident(p);
+            next(p);
+        }
+        f.Type = parseType(p);
+        f.Span = .{ lo, p.Prev.Hi };
+        arrayAdd(*list, f);
+        if p.Ctx.InList || !allow(p, .Comma)  break;
+    }
+    return list;
+}
+
+// struct ($T: Type) #directives { members }, struct #opaque;
+parseStruct :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    n := Ast.newNode(Ast.StructType, .StructType, .{}, p.Allocator);
+    n.IsUnion = at(p, .Union);
+    next(p);
+    if at(p, .OpenParen) {
+        n.PolyParams = parseFields(p);
+    }
+    directives: [..] *Ast.Directive;
+    directives.Allocator = p.Allocator;
+    for at(p, .Directive) && isStructDirective(p.Tok.Text) {
+        arrayAdd(*directives, parseStructDirective(p));
+    }
+    n.Directives = directives;
+    if at(p, .OpenBrace) {
+        n.HasBody = true;
+        n.Members = parseBlock(p).Stmts;
+    }
+    n.Span = .{ lo, p.Prev.Hi };
+    return *n.Base;
+}
+
+// enum u16 { A; B :: 2; }
+parseEnum :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    n := Ast.newNode(Ast.EnumType, .EnumType, .{}, p.Allocator);
+    n.IsFlags = at(p, .EnumFlags);
+    next(p);
+    if !at(p, .OpenBrace) {
+        n.Backing = parseType(p);
+    }
+    savedInEnum := p.InEnum;
+    p.InEnum = true;
+    n.Members = parseBlock(p).Stmts;
+    p.InEnum = savedInEnum;
+    n.Span = .{ lo, p.Prev.Hi };
+    return *n.Base;
+}
+
+// @name or @name(args)
+parseNote :: (p: *ParserState) -> *Ast.Note {
+    lo := p.Tok.Lo;
+    name := p.Tok.Text;
+    next(p);
+    args: [] *Ast.Node;
+    hasArgs := false;
+    if at(p, .OpenParen) && adjacent(p) {
+        args = parseArgs(p, .OpenParen, .CloseParen);
+        hasArgs = true;
+    }
+    n := newNode(p, Ast.Note, .Note, lo);
+    n.Name = name;
+    n.Args = args;
+    n.HasArgs = hasArgs;
+    return n;
+}
+
+// Directives that only stand as statements. Other directives are expressions.
+// Returns false when the directive is an expression; the caller parses a simple statement.
+parseDirectiveStmt :: (p: *ParserState) -> *Ast.Node, bool {
+    lo := p.Tok.Lo;
+    name := p.Tok.Text;
+
+    if name == {
+        case "if";
+            next(p);
+            return parseIf(p, lo, true), true;
+
+        case "scope_file";
+            next(p);
+            d := newDirective(p, name, lo);
+            return *d.Base, true;
+        case "scope_export";
+            next(p);
+            d := newDirective(p, name, lo);
+            return *d.Base, true;
+
+        case "load";
+            next(p);
+            operand := parseExpr(p);
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Operand = operand;
+            return *d.Base, true;
+        case "where";
+            next(p);
+            operand := parseExpr(p);
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Operand = operand;
+            return *d.Base, true;
+        case "forward";
+            next(p);
+            operand := parseExpr(p);
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Operand = operand;
+            return *d.Base, true;
+
+        case "assert";
+            next(p);
+            operand := parseExpr(p);
+            args: [] *Ast.Node;
+            hasArgs := false;
+            if allow(p, .Comma) {
+                args = parseExprList(p);
+                hasArgs = true;
+            }
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Operand = operand;
+            d.Args = args;
+            d.HasArgs = hasArgs;
+            return *d.Base, true;
+
+        case "module_parameters";
+            next(p);
+            params: [] *Ast.Field;
+            hasParams := false;
+            if at(p, .OpenParen) {
+                params = parseFields(p);
+                hasParams = true;
+            } else {
+                expect(p, .OpenParen, "after '#module_parameters'");
+            }
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Params = params;
+            d.HasParams = hasParams;
+            return *d.Base, true;
+
+        case "interface";
+            // #interface "X" is an expression; #interface Name(params); declares one.
+            if peek(p, 1) == .String  return null, false;
+            next(p);
+            target := ident(p);
+            params: [] *Ast.Field;
+            hasParams := false;
+            if at(p, .OpenParen) {
+                params = parseFields(p);
+                hasParams = true;
+            }
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Target = *target.Base;
+            d.Params = params;
+            d.HasParams = hasParams;
+            return *d.Base, true;
+
+        case "implements";
+            // #implements Gfx, "trace"(inner: Gfx);
+            next(p);
+            target := parseType(p);
+            expect(p, .Comma, "after the interface name");
+            operand := parseOperand(p);
+            params: [] *Ast.Field;
+            hasParams := false;
+            if at(p, .OpenParen) {
+                params = parseFields(p);
+                hasParams = true;
+            }
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Target = target;
+            d.Operand = operand;
+            d.Params = params;
+            d.HasParams = hasParams;
+            return *d.Base, true;
+
+        case "add_context";
+            next(p);
+            operand := parseSimpleStmt(p);
+            d := newDirective(p, name, lo);
+            d.Operand = operand;
+            return *d.Base, true;
+
+        case "no_bounds_check";
+            next(p);
+            operand := parseStmt(p);
+            d := newDirective(p, name, lo);
+            d.Operand = operand;
+            return *d.Base, true;
+
+        case "no_warnings";
+            next(p);
+            d := newDirective(p, name, lo);
+            if at(p, .OpenParen) {
+                d.Args = parseArgs(p, .OpenParen, .CloseParen);
+                d.HasArgs = true;
+            }
+            if allow(p, .Semicolon) {
+                d.Span.Hi = p.Prev.Hi;
+                return *d.Base, true;
+            }
+            d.Operand = parseStmt(p);
+            d.Span.Hi = p.Prev.Hi;
+            return *d.Base, true;
+
+        case "probe";
+            return parseHookDirectiveStmt(p, name, lo), true;
+        case "on_unselect";
+            return parseHookDirectiveStmt(p, name, lo), true;
+        case "init";
+            return parseHookDirectiveStmt(p, name, lo), true;
+        case "deinit";
+            return parseHookDirectiveStmt(p, name, lo), true;
+
+        case "export_instance";
+            // #export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";
+            next(p);
+            args: [..] *Ast.Node;
+            args.Allocator = p.Allocator;
+            arrayAdd(*args, parseArg(p));
+            for allow(p, .Comma) {
+                arrayAdd(*args, parseArg(p));
+            }
+            endStmt(p);
+            d := newDirective(p, name, lo);
+            d.Args = args;
+            d.HasArgs = true;
+            return *d.Base, true;
+    }
+    return null, false;
+}
+
+parseHookDirectiveStmt :: (p: *ParserState, name: string, lo: u32) -> *Ast.Node {
+    next(p);
+    operand := parseExpr(p);
+    if operand.Kind != .ProcLit  endStmt(p);
+    d := newDirective(p, name, lo);
+    d.Operand = operand;
+    return *d.Base;
+}
+
+// Directives that are expressions. The current token is the directive.
+parseDirectiveExpr :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    tok := p.Tok;
+    name := tok.Text;
+    next(p);
+    d := Ast.newNode(Ast.Directive, .Directive, .{}, p.Allocator);
+    d.Name = name;
+
+    if name == {
+        case "run";
+            // #run expr, #run { }, #run -> T { }
+            if allow(p, .Arrow) {
+                d.Result = parseType(p);
+                d.Block = parseBlock(p);
+            } else if at(p, .OpenBrace) {
+                d.Block = parseBlock(p);
+            } else {
+                saved := p.Ctx;
+                p.Ctx.InType = false;
+                d.Operand = parseUnary(p);
+                p.Ctx = saved;
+            }
+
+        case "code";
+            if at(p, .OpenBrace) {
+                d.Block = parseBlock(p);
+            } else {
+                saved := p.Ctx;
+                p.Ctx.InType = false;
+                d.Operand = parseUnary(p);
+                p.Ctx = saved;
+            }
+
+        case "insert";
+            // #insert(remove = { ... }) body
+            if at(p, .OpenParen) && adjacent(p) {
+                d.Args = parseArgs(p, .OpenParen, .CloseParen);
+                d.HasArgs = true;
+            }
+            d.Operand = parseUnary(p);
+
+        case "unquote";
+            d.Args = parseArgs(p, .OpenParen, .CloseParen);
+            d.HasArgs = true;
+        case "exists";
+            d.Args = parseArgs(p, .OpenParen, .CloseParen);
+            d.HasArgs = true;
+        case "compiles";
+            d.Args = parseArgs(p, .OpenParen, .CloseParen);
+            d.HasArgs = true;
+
+        case "procedure_name";
+            if at(p, .OpenParen) && adjacent(p) {
+                d.Args = parseArgs(p, .OpenParen, .CloseParen);
+                d.HasArgs = true;
+            }
+
+        case "caller_location";
+        case "caller_scope";
+        case "filepath";
+        case "file";
+        case "line";
+
+        case "char";
+            d.Operand = parseString(p);
+        case "plugin";
+            d.Operand = parseString(p);
+        case "library";
+            d.Operand = parseString(p);
+        case "system_library";
+            d.Operand = parseString(p);
+        case "interface";
+            d.Operand = parseString(p);
+
+        case "import";
+            // #import "X", #import "X"(P = v), with #distinct after it
+            d.Operand = parseString(p);
+            if at(p, .OpenParen) {
+                d.Args = parseArgs(p, .OpenParen, .CloseParen);
+                d.HasArgs = true;
+            }
+            if atDirective(p, "distinct") {
+                next(p);
+                d.Flag = true;
+            }
+
+        case "type";
+            // #type T, #type,distinct T
+            if allow(p, .Comma) {
+                if at(p, .Ident) && p.Tok.Text == "distinct" {
+                    next(p);
+                    d.Flag = true;
+                } else {
+                    parseError(p, p.Tok, "expected 'distinct' after '#type,', found %", describe(p, p.Tok));
+                }
+            }
+            d.Operand = parseType(p);
+
+        case "dynamic";
+            d.Operand = parseUnary(p);
+
+        case "force_inline";
+            // At a call site: #force_inline f(x)
+            d.Operand = parseUnary(p);
+            if #unlikely d.Operand.Kind != .Call {
+                parseErrorAt(p, d.Operand.Span, "expected a call after '#%'", name);
+            }
+        case "tail";
+            // At a call site: return #tail f(x)
+            d.Operand = parseUnary(p);
+            if #unlikely d.Operand.Kind != .Call {
+                parseErrorAt(p, d.Operand.Span, "expected a call after '#%'", name);
+            }
+
+        case "procedure_of_call";
+            // #procedure_of_call f(x): the overload that the call selects, without a call
+            d.Operand = parseUnary(p);
+            if #unlikely d.Operand.Kind != .Call {
+                parseErrorAt(p, d.Operand.Span, "expected a call after '#procedure_of_call'");
+            }
+
+        case "signature";
+            d.Block = parseBlock(p);
+
+        case "if";
+            // #if cond then a else b
+            n := Ast.newNode(Ast.Ifx, .Ifx, .{}, p.Allocator);
+            n.IsStatic = true;
+            n.Cond = parseHeader(p);
+            expect(p, .Then, "in '#if' expression");
+            n.ThenExpr = parseExpr(p);
+            expect(p, .Else, "in '#if' expression");
+            n.ElseExpr = parseExpr(p);
+            n.Span = .{ lo, p.Prev.Hi };
+            return *n.Base;
+
+        case "likely";
+            parseError(p, tok, "'#%' is only allowed before an 'if' condition or a 'case' label", name);
+        case "unlikely";
+            parseError(p, tok, "'#%' is only allowed before an 'if' condition or a 'case' label", name);
+
+        case "cold";
+            parseError(p, tok, "'#cold' is only allowed on a procedure");
+
+        case;
+            parseError(p, tok, "unknown directive '#%'", name);
+    }
+
+    d.Span = .{ lo, p.Prev.Hi };
+    return *d.Base;
+}
+
+parseString :: (p: *ParserState) -> *Ast.Node {
+    if #unlikely !at(p, .String) {
+        parseError(p, p.Tok, "expected a string, found %", describe(p, p.Tok));
+        return bad(p, p.Tok.Lo);
+    }
+    return parseOperand(p);
+}
+
+newDirective :: (p: *ParserState, name: string, lo: u32) -> *Ast.Directive {
+    d := newNode(p, Ast.Directive, .Directive, lo);
+    d.Name = name;
+    return d;
+}
+
+// Directives after the signature of a procedure.
+isProcDirective :: (name: string) -> bool {
+    if name == {
+        case "expand";          return true;
+        case "c_call";          return true;
+        case "default";         return true;
+        case "optional";        return true;
+        case "required_if";     return true;
+        case "compile_time";    return true;
+        case "compiler";        return true;
+        case "intrinsic";       return true;
+        case "c_variadic";      return true;
+        case "foreign";         return true;
+        case "modify";          return true;
+        case "export";          return true;
+        case "no_context";      return true;
+        case "static";          return true;
+        case "force_inline";    return true;
+        case "no_bounds_check"; return true;
+        case "no_warnings";     return true;
+        case "cold";            return true;
+        case "symmetric";       return true;
+        case "creates";         return true;
+        case "borrows";         return true;
+        case "destroys";        return true;
+    }
+    return false;
+}
+
+parseProcDirective :: (p: *ParserState) -> *Ast.Directive {
+    lo := p.Tok.Lo;
+    name := p.Tok.Text;
+    next(p);
+    d := Ast.newNode(Ast.Directive, .Directive, .{}, p.Allocator);
+    d.Name = name;
+
+    if name == {
+        case "required_if";
+            d.Operand = parseUnary(p);
+        case "foreign";
+            // #foreign lib, #foreign lib "symbol"
+            target := ident(p);
+            d.Target = *target.Base;
+            if at(p, .String)  d.Operand = parseOperand(p);
+        case "export";
+            if at(p, .String)  d.Operand = parseOperand(p);
+        case "modify";
+            d.Block = parseBlock(p);
+        case "creates";
+            if at(p, .OpenParen) { d.Args = parseArgs(p, .OpenParen, .CloseParen); d.HasArgs = true; }
+        case "borrows";
+            if at(p, .OpenParen) { d.Args = parseArgs(p, .OpenParen, .CloseParen); d.HasArgs = true; }
+        case "destroys";
+            if at(p, .OpenParen) { d.Args = parseArgs(p, .OpenParen, .CloseParen); d.HasArgs = true; }
+        case "no_warnings";
+            if at(p, .OpenParen) { d.Args = parseArgs(p, .OpenParen, .CloseParen); d.HasArgs = true; }
+    }
+    d.Span = .{ lo, p.Prev.Hi };
+    return d;
+}
+
+// Directives after "struct".
+isStructDirective :: (name: string) -> bool {
+    if name == {
+        case "opaque";   return true;
+        case "c_layout"; return true;
+        case "no_copy";  return true;
+        case "align";    return true;
+    }
+    return false;
+}
+
+parseStructDirective :: (p: *ParserState) -> *Ast.Directive {
+    lo := p.Tok.Lo;
+    name := p.Tok.Text;
+    next(p);
+    args: [] *Ast.Node;
+    hasArgs := false;
+    if name == "align" {
+        args = parseArgs(p, .OpenParen, .CloseParen);
+        hasArgs = true;
+    }
+    d := newDirective(p, name, lo);
+    d.Args = args;
+    d.HasArgs = hasArgs;
+    return d;
+}

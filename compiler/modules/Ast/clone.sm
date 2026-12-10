@@ -1,0 +1,453 @@
+// Deep AST cloning for polymorphic instantiation and inserted code (Apache 2.0 license, see LICENSE).
+
+CloneReplaceProc :: #type (data: *void, n: *Node, inList: bool) -> [] *Node, bool;
+CloneIdentProc   :: #type (data: *void, original: *Ident, clone: *Ident);
+CloneNodeProc    :: #type (data: *void, original: *Node, clone: *Node);
+
+CloneHook :: struct {
+    Replace: CloneReplaceProc;
+    Ident:   CloneIdentProc;
+    Cloned:  CloneNodeProc;
+    Data:    *void;
+}
+
+cloneNode :: (n: *Node, allocator := context.Allocator, hook: *CloneHook = null) -> *Node {
+    if n == null  return null;
+    if hook != null && hook.Replace != null {
+        out, replaced := hook.Replace(hook.Data, n, false);
+        if replaced {
+            assert(out.Count == 1);
+            return out[0];
+        }
+    }
+    return cloneNodeOnly(n, allocator, hook);
+}
+
+cloneNodes :: (list: [] *Node, allocator := context.Allocator, hook: *CloneHook = null) -> [] *Node {
+    if list.Count == 0 {
+        empty: [] *Node;
+        return empty;
+    }
+    if hook != null && hook.Replace != null {
+        out: [..] *Node;
+        out.Allocator = allocator;
+        arrayReserve(*out, list.Count);
+        for n: list {
+            if n == null {
+                arrayAdd(*out, null);
+            } else {
+                nodes, replaced := hook.Replace(hook.Data, n, true);
+                if replaced {
+                    for r: nodes  arrayAdd(*out, r);
+                } else {
+                    arrayAdd(*out, cloneNodeOnly(n, allocator, hook));
+                }
+            }
+        }
+        return out;
+    }
+    out := newArray(list.Count, *Node, allocator);
+    for n, i: list {
+        out[i] = cloneNode(n, allocator, hook);
+    }
+    return out;
+}
+
+cloneIdent :: (v: *Ident, allocator := context.Allocator, hook: *CloneHook = null) -> *Ident {
+    if v == null  return null;
+    c := newNode(Ident, .Ident, v.Span, allocator);
+    c.Name = v.Name;
+    c.Backtick = v.Backtick;
+    if hook != null && hook.Ident != null  hook.Ident(hook.Data, v, c);
+    return c;
+}
+
+cloneIdents :: (list: [] *Ident, allocator := context.Allocator, hook: *CloneHook = null) -> [] *Ident {
+    if list.Count == 0 {
+        empty: [] *Ident;
+        return empty;
+    }
+    out := newArray(list.Count, *Ident, allocator);
+    for id, i: list  out[i] = cloneIdent(id, allocator, hook);
+    return out;
+}
+
+cloneBlock :: (v: *Block, allocator := context.Allocator, hook: *CloneHook = null) -> *Block {
+    if v == null  return null;
+    c := newNode(Block, .Block, v.Span, allocator);
+    c.Stmts = cloneNodes(v.Stmts, allocator, hook);
+    return c;
+}
+
+cloneField :: (v: *Field, allocator := context.Allocator, hook: *CloneHook = null) -> *Field {
+    if v == null  return null;
+    c := newNode(Field, .Field, v.Span, allocator);
+    c.Name = cloneIdent(v.Name, allocator, hook);
+    c.IsPoly = v.IsPoly;
+    c.IsUsing = v.IsUsing;
+    c.Type = cloneNode(v.Type, allocator, hook);
+    c.DefaultValue = cloneNode(v.DefaultValue, allocator, hook);
+    return c;
+}
+
+cloneFields :: (list: [] *Field, allocator := context.Allocator, hook: *CloneHook = null) -> [] *Field {
+    if list.Count == 0 {
+        empty: [] *Field;
+        return empty;
+    }
+    out := newArray(list.Count, *Field, allocator);
+    for f, i: list  out[i] = cloneField(f, allocator, hook);
+    return out;
+}
+
+cloneDirective :: (v: *Directive, allocator := context.Allocator, hook: *CloneHook = null) -> *Directive {
+    if v == null  return null;
+    c := newNode(Directive, .Directive, v.Span, allocator);
+    c.Name = v.Name;
+    c.Target = cloneNode(v.Target, allocator, hook);
+    c.Args = cloneNodes(v.Args, allocator, hook);
+    c.HasArgs = v.HasArgs;
+    c.Params = cloneFields(v.Params, allocator, hook);
+    c.HasParams = v.HasParams;
+    c.Operand = cloneNode(v.Operand, allocator, hook);
+    c.Block = cloneBlock(v.Block, allocator, hook);
+    c.Result = cloneNode(v.Result, allocator, hook);
+    c.Flag = v.Flag;
+    return c;
+}
+
+cloneDirectives :: (list: [] *Directive, allocator := context.Allocator, hook: *CloneHook = null) -> [] *Directive {
+    if list.Count == 0 {
+        empty: [] *Directive;
+        return empty;
+    }
+    out := newArray(list.Count, *Directive, allocator);
+    for d, i: list  out[i] = cloneDirective(d, allocator, hook);
+    return out;
+}
+
+cloneNote :: (v: *Note, allocator := context.Allocator, hook: *CloneHook = null) -> *Note {
+    if v == null  return null;
+    c := newNode(Note, .Note, v.Span, allocator);
+    c.Name = v.Name;
+    c.Args = cloneNodes(v.Args, allocator, hook);
+    c.HasArgs = v.HasArgs;
+    return c;
+}
+
+cloneNotes :: (list: [] *Note, allocator := context.Allocator, hook: *CloneHook = null) -> [] *Note {
+    if list.Count == 0 {
+        empty: [] *Note;
+        return empty;
+    }
+    out := newArray(list.Count, *Note, allocator);
+    for note, i: list  out[i] = cloneNote(note, allocator, hook);
+    return out;
+}
+
+cloneCase :: (v: *CaseClause, allocator := context.Allocator, hook: *CloneHook = null) -> *CaseClause {
+    if v == null  return null;
+    c := newNode(CaseClause, .CaseClause, v.Span, allocator);
+    c.Values = cloneNodes(v.Values, allocator, hook);
+    c.Body = cloneNodes(v.Body, allocator, hook);
+    c.Hint = v.Hint;
+    return c;
+}
+
+cloneCases :: (list: [] *CaseClause, allocator := context.Allocator, hook: *CloneHook = null) -> [] *CaseClause {
+    if list.Count == 0 {
+        empty: [] *CaseClause;
+        return empty;
+    }
+    out := newArray(list.Count, *CaseClause, allocator);
+    for cc, i: list  out[i] = cloneCase(cc, allocator, hook);
+    return out;
+}
+
+cloneProcType :: (v: *ProcType, allocator := context.Allocator, hook: *CloneHook = null) -> *ProcType {
+    if v == null  return null;
+    c := newNode(ProcType, .ProcType, v.Span, allocator);
+    c.Params = cloneFields(v.Params, allocator, hook);
+    c.Results = cloneFields(v.Results, allocator, hook);
+    c.Directives = cloneDirectives(v.Directives, allocator, hook);
+    c.Notes = cloneNotes(v.Notes, allocator, hook);
+    return c;
+}
+
+cloneProcLit :: (v: *ProcLit, allocator := context.Allocator, hook: *CloneHook = null) -> *ProcLit {
+    if v == null  return null;
+    c := newNode(ProcLit, .ProcLit, v.Span, allocator);
+    c.Type = cloneProcType(v.Type, allocator, hook);
+    c.Body = cloneBlock(v.Body, allocator, hook);
+    return c;
+}
+
+#scope_file
+
+cloneNodeOnly :: (n: *Node, allocator: Allocator, hook: *CloneHook) -> *Node {
+    c := cloneByKind(n, allocator, hook);
+    if hook != null && hook.Cloned != null && c != null  hook.Cloned(hook.Data, n, c);
+    return c;
+}
+
+cloneByKind :: (n: *Node, allocator: Allocator, hook: *CloneHook) -> *Node {
+    if n.Kind == {
+        case .File;
+            v := cast(*File) n;
+            c := newNode(File, .File, v.Span, allocator);
+            c.File = v.File;
+            c.Stmts = cloneNodes(v.Stmts, allocator, hook);
+            return *c.Base;
+        case .Bad;
+            c := newNode(Bad, .Bad, n.Span, allocator);
+            return *c.Base;
+        case .Ident;
+            c := cloneIdent(cast(*Ident) n, allocator, hook);
+            return *c.Base;
+        case .BasicLit;
+            v := cast(*BasicLit) n;
+            c := newNode(BasicLit, .BasicLit, v.Span, allocator);
+            c.TokKind = v.TokKind;
+            c.Text = v.Text;
+            return *c.Base;
+        case .Unary;
+            v := cast(*Unary) n;
+            c := newNode(Unary, .Unary, v.Span, allocator);
+            c.Op = v.Op;
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .Binary;
+            v := cast(*Binary) n;
+            c := newNode(Binary, .Binary, v.Span, allocator);
+            c.Op = v.Op;
+            c.Left = cloneNode(v.Left, allocator, hook);
+            c.Right = cloneNode(v.Right, allocator, hook);
+            return *c.Base;
+        case .Paren;
+            v := cast(*Paren) n;
+            c := newNode(Paren, .Paren, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .Call;
+            v := cast(*Call) n;
+            c := newNode(Call, .Call, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            c.Args = cloneNodes(v.Args, allocator, hook);
+            c.Trailing = cloneBlock(v.Trailing, allocator, hook);
+            return *c.Base;
+        case .FieldValue;
+            v := cast(*FieldValue) n;
+            c := newNode(FieldValue, .FieldValue, v.Span, allocator);
+            c.Name = cloneNode(v.Name, allocator, hook);
+            c.Value = cloneNode(v.Value, allocator, hook);
+            return *c.Base;
+        case .Spread;
+            v := cast(*Spread) n;
+            c := newNode(Spread, .Spread, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .Index;
+            v := cast(*Index) n;
+            c := newNode(Index, .Index, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            c.Index = cloneNode(v.Index, allocator, hook);
+            return *c.Base;
+        case .Selector;
+            v := cast(*Selector) n;
+            c := newNode(Selector, .Selector, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            c.Field = cloneNode(v.Field, allocator, hook);
+            return *c.Base;
+        case .Deref;
+            v := cast(*Deref) n;
+            c := newNode(Deref, .Deref, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .OrBranch;
+            v := cast(*OrBranch) n;
+            c := newNode(OrBranch, .OrBranch, v.Span, allocator);
+            c.BranchKind = v.BranchKind;
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .OrElse;
+            v := cast(*OrElse) n;
+            c := newNode(OrElse, .OrElse, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            c.Fallback = cloneNode(v.Fallback, allocator, hook);
+            return *c.Base;
+        case .ImplicitSelector;
+            v := cast(*ImplicitSelector) n;
+            c := newNode(ImplicitSelector, .ImplicitSelector, v.Span, allocator);
+            c.Name = cloneIdent(v.Name, allocator, hook);
+            return *c.Base;
+        case .CompoundLit;
+            v := cast(*CompoundLit) n;
+            c := newNode(CompoundLit, .CompoundLit, v.Span, allocator);
+            c.Type = cloneNode(v.Type, allocator, hook);
+            c.Elems = cloneNodes(v.Elems, allocator, hook);
+            c.IsArray = v.IsArray;
+            return *c.Base;
+        case .Cast;
+            v := cast(*Cast) n;
+            c := newNode(Cast, .Cast, v.Span, allocator);
+            c.Type = cloneNode(v.Type, allocator, hook);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .Ifx;
+            v := cast(*Ifx) n;
+            c := newNode(Ifx, .Ifx, v.Span, allocator);
+            c.Cond = cloneNode(v.Cond, allocator, hook);
+            c.ThenExpr = cloneNode(v.ThenExpr, allocator, hook);
+            c.ElseExpr = cloneNode(v.ElseExpr, allocator, hook);
+            c.IsStatic = v.IsStatic;
+            c.Hint = v.Hint;
+            return *c.Base;
+        case .Switch;
+            v := cast(*Switch) n;
+            c := newNode(Switch, .Switch, v.Span, allocator);
+            c.Subject = cloneNode(v.Subject, allocator, hook);
+            c.Cases = cloneCases(v.Cases, allocator, hook);
+            c.IsComplete = v.IsComplete;
+            return *c.Base;
+        case .ProcLit;
+            c := cloneProcLit(cast(*ProcLit) n, allocator, hook);
+            return *c.Base;
+        case .ProcType;
+            c := cloneProcType(cast(*ProcType) n, allocator, hook);
+            return *c.Base;
+        case .StructType;
+            v := cast(*StructType) n;
+            c := newNode(StructType, .StructType, v.Span, allocator);
+            c.IsUnion = v.IsUnion;
+            c.PolyParams = cloneFields(v.PolyParams, allocator, hook);
+            c.Directives = cloneDirectives(v.Directives, allocator, hook);
+            c.Members = cloneNodes(v.Members, allocator, hook);
+            c.HasBody = v.HasBody;
+            return *c.Base;
+        case .EnumType;
+            v := cast(*EnumType) n;
+            c := newNode(EnumType, .EnumType, v.Span, allocator);
+            c.IsFlags = v.IsFlags;
+            c.Backing = cloneNode(v.Backing, allocator, hook);
+            c.Members = cloneNodes(v.Members, allocator, hook);
+            return *c.Base;
+        case .ArrayType;
+            v := cast(*ArrayType) n;
+            c := newNode(ArrayType, .ArrayType, v.Span, allocator);
+            c.Len = cloneNode(v.Len, allocator, hook);
+            c.IsDynamic = v.IsDynamic;
+            c.Elem = cloneNode(v.Elem, allocator, hook);
+            return *c.Base;
+        case .RelativePtrType;
+            v := cast(*RelativePtrType) n;
+            c := newNode(RelativePtrType, .RelativePtrType, v.Span, allocator);
+            c.OffsetType = cloneNode(v.OffsetType, allocator, hook);
+            c.Elem = cloneNode(v.Elem, allocator, hook);
+            return *c.Base;
+        case .VariadicType;
+            v := cast(*VariadicType) n;
+            c := newNode(VariadicType, .VariadicType, v.Span, allocator);
+            c.Elem = cloneNode(v.Elem, allocator, hook);
+            return *c.Base;
+        case .Poly;
+            v := cast(*Poly) n;
+            c := newNode(Poly, .Poly, v.Span, allocator);
+            c.Name = cloneIdent(v.Name, allocator, hook);
+            return *c.Base;
+        case .Directive;
+            c := cloneDirective(cast(*Directive) n, allocator, hook);
+            return *c.Base;
+        case .Block;
+            c := cloneBlock(cast(*Block) n, allocator, hook);
+            return *c.Base;
+        case .ExprStmt;
+            v := cast(*ExprStmt) n;
+            c := newNode(ExprStmt, .ExprStmt, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            return *c.Base;
+        case .Decl;
+            v := cast(*Decl) n;
+            c := newNode(Decl, .Decl, v.Span, allocator);
+            c.Names = cloneNodes(v.Names, allocator, hook);
+            c.Type = cloneNode(v.Type, allocator, hook);
+            c.Values = cloneNodes(v.Values, allocator, hook);
+            c.HasValues = v.HasValues;
+            c.IsConstant = v.IsConstant;
+            c.Directives = cloneDirectives(v.Directives, allocator, hook);
+            c.Notes = cloneNotes(v.Notes, allocator, hook);
+            return *c.Base;
+        case .Assign;
+            v := cast(*Assign) n;
+            c := newNode(Assign, .Assign, v.Span, allocator);
+            c.Op = v.Op;
+            c.Lhs = cloneNodes(v.Lhs, allocator, hook);
+            c.Rhs = cloneNodes(v.Rhs, allocator, hook);
+            return *c.Base;
+        case .If;
+            v := cast(*If) n;
+            c := newNode(If, .If, v.Span, allocator);
+            c.Cond = cloneNode(v.Cond, allocator, hook);
+            c.Body = cloneNode(v.Body, allocator, hook);
+            c.ElseStmt = cloneNode(v.ElseStmt, allocator, hook);
+            c.IsStatic = v.IsStatic;
+            c.Hint = v.Hint;
+            return *c.Base;
+        case .CaseClause;
+            c := cloneCase(cast(*CaseClause) n, allocator, hook);
+            return *c.Base;
+        case .For;
+            v := cast(*For) n;
+            c := newNode(For, .For, v.Span, allocator);
+            c.Names = cloneIdents(v.Names, allocator, hook);
+            c.ByPointer = v.ByPointer;
+            c.Reverse = v.Reverse;
+            c.ReverseIf = cloneNode(v.ReverseIf, allocator, hook);
+            c.Iter = cloneNode(v.Iter, allocator, hook);
+            c.Body = cloneNode(v.Body, allocator, hook);
+            return *c.Base;
+        case .Return;
+            v := cast(*Return) n;
+            c := newNode(Return, .Return, v.Span, allocator);
+            c.Results = cloneNodes(v.Results, allocator, hook);
+            return *c.Base;
+        case .Defer;
+            v := cast(*Defer) n;
+            c := newNode(Defer, .Defer, v.Span, allocator);
+            c.Stmt = cloneNode(v.Stmt, allocator, hook);
+            c.IsErr = v.IsErr;
+            return *c.Base;
+        case .Branch;
+            v := cast(*Branch) n;
+            c := newNode(Branch, .Branch, v.Span, allocator);
+            c.BranchKind = v.BranchKind;
+            return *c.Base;
+        case .Using;
+            v := cast(*Using) n;
+            c := newNode(Using, .Using, v.Span, allocator);
+            c.Stmt = cloneNode(v.Stmt, allocator, hook);
+            return *c.Base;
+        case .PushContext;
+            v := cast(*PushContext) n;
+            c := newNode(PushContext, .PushContext, v.Span, allocator);
+            c.Expr = cloneNode(v.Expr, allocator, hook);
+            c.Body = cloneBlock(v.Body, allocator, hook);
+            return *c.Base;
+        case .BacktickStmt;
+            v := cast(*BacktickStmt) n;
+            c := newNode(BacktickStmt, .BacktickStmt, v.Span, allocator);
+            c.Stmt = cloneNode(v.Stmt, allocator, hook);
+            return *c.Base;
+        case .Field;
+            c := cloneField(cast(*Field) n, allocator, hook);
+            return *c.Base;
+        case .Note;
+            c := cloneNote(cast(*Note) n, allocator, hook);
+            return *c.Base;
+        case .TypeRef;
+            v := cast(*TypeRef) n;
+            c := newNode(TypeRef, .TypeRef, v.Span, allocator);
+            c.TypePtr = v.TypePtr;
+            return *c.Base;
+    }
+    return null;
+}

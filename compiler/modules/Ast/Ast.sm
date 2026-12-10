@@ -1,0 +1,405 @@
+// Syntax tree. Every node starts with `using Base: Node` and is tagged by `Kind`
+// (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+Lexer  :: #import "Lexer";
+
+#load "print.sm";
+#load "clone.sm";
+
+NodeKind :: enum u8 {
+    File;
+    Bad;
+
+    // Expressions
+    Ident;
+    BasicLit;
+    Unary;
+    Binary;
+    Paren;
+    Call;
+    FieldValue;
+    Spread;
+    Index;
+    Selector;
+    Deref;
+    OrBranch;
+    OrElse;
+    ImplicitSelector;
+    CompoundLit;
+    Cast;
+    Ifx;
+    Switch;
+    ProcLit;
+    ProcType;
+    StructType;
+    EnumType;
+    ArrayType;
+    RelativePtrType;
+    VariadicType;
+    Poly;
+    Directive;
+
+    // Statements
+    Block;
+    ExprStmt;
+    Decl;
+    Assign;
+    If;
+    CaseClause;
+    For;
+    Return;
+    Defer;
+    Branch;
+    Using;
+    PushContext;
+    BacktickStmt;
+
+    // Parts
+    Field;
+    Note;
+
+    // Inserted code
+    TypeRef;
+}
+
+Node :: struct {
+    Kind: NodeKind;
+    Span: Source.Span;
+}
+
+File :: struct {
+    using Base: Node;
+    File:       *Source.SourceFile;
+    Stmts:      [] *Node;
+}
+
+// Stands for code that did not parse.
+Bad :: struct {
+    using Base: Node;
+}
+
+Ident :: struct {
+    using Base: Node;
+    Name:       string;
+    Backtick:   bool; // `name: resolves in the caller's scope
+}
+
+// Int, Float, String, RawString, true, false, null.
+BasicLit :: struct {
+    using Base: Node;
+    TokKind:    Lexer.TokenKind;
+    Text:       string;
+}
+
+// -x, !x, ~x, *x (address of or pointer type), xx x, `x (backtick on a directive).
+Unary :: struct {
+    using Base: Node;
+    Op:         Lexer.TokenKind;
+    Expr:       *Node;
+}
+
+Binary :: struct {
+    using Base: Node;
+    Op:         Lexer.TokenKind;
+    Left:       *Node;
+    Right:      *Node;
+}
+
+Paren :: struct {
+    using Base: Node;
+    Expr:       *Node;
+}
+
+Call :: struct {
+    using Base: Node;
+    Expr:       *Node;
+    Args:       [] *Node;
+    Trailing:   *Block; // f(x) { ... }
+}
+
+// name = value: a named argument or a named literal element.
+FieldValue :: struct {
+    using Base: Node;
+    Name:       *Node;
+    Value:      *Node;
+}
+
+// ..x in a call.
+Spread :: struct {
+    using Base: Node;
+    Expr:       *Node;
+}
+
+Index :: struct {
+    using Base: Node;
+    Expr:       *Node;
+    Index:      *Node;
+}
+
+// a.b; Field is an Ident or a #unquote Directive.
+Selector :: struct {
+    using Base: Node;
+    Expr:       *Node;
+    Field:      *Node;
+}
+
+// p.*
+Deref :: struct {
+    using Base: Node;
+    Expr:       *Node;
+}
+
+// expr or_return, expr or_break
+OrBranch :: struct {
+    using Base: Node;
+    BranchKind: Lexer.TokenKind;
+    Expr:       *Node;
+}
+
+// expr or_else fallback
+OrElse :: struct {
+    using Base: Node;
+    Expr:       *Node;
+    Fallback:   *Node;
+}
+
+// .NAME
+ImplicitSelector :: struct {
+    using Base: Node;
+    Name:       *Ident;
+}
+
+// T.{...}, .{...}, T.[...], .[...]
+CompoundLit :: struct {
+    using Base: Node;
+    Type:       *Node; // null when inferred
+    Elems:      [] *Node;
+    IsArray:    bool;
+}
+
+Cast :: struct {
+    using Base: Node;
+    Type:       *Node;
+    Expr:       *Node;
+}
+
+// Branch likelihood hint on an if, ifx or switch case.
+BranchHint :: enum u8 {
+    None;
+    Likely;
+    Unlikely;
+}
+
+// ifx cond then a else b. #if cond then a else b is the same with IsStatic.
+Ifx :: struct {
+    using Base: Node;
+    Cond:       *Node;
+    ThenExpr:   *Node; // null in "ifx a else b"
+    ElseExpr:   *Node;
+    IsStatic:   bool;
+    Hint:       BranchHint;
+}
+
+// x == { case ...; }: the condition of if and ifx.
+Switch :: struct {
+    using Base: Node;
+    Subject:    *Node;
+    Cases:      [] *CaseClause;
+    IsComplete: bool;
+}
+
+ProcLit :: struct {
+    using Base: Node;
+    Type:       *ProcType;
+    Body:       *Block;
+}
+
+ProcType :: struct {
+    using Base: Node;
+    Params:     [] *Field;
+    Results:    [] *Field;
+    Directives: [] *Directive; // #expand, #c_call, #foreign, #modify, ...
+    Notes:      [] *Note;
+}
+
+StructType :: struct {
+    using Base: Node;
+    IsUnion:    bool;
+    PolyParams: [] *Field;
+    Directives: [] *Directive; // #opaque, #c_layout, ...
+    Members:    [] *Node;
+    HasBody:    bool; // false for "struct #opaque;"
+}
+
+EnumType :: struct {
+    using Base: Node;
+    IsFlags:    bool;
+    Backing:    *Node;
+    Members:    [] *Node;
+}
+
+// [N] T, [] T, [..] T
+ArrayType :: struct {
+    using Base: Node;
+    Len:        *Node; // null for slices and dynamic arrays
+    IsDynamic:  bool;
+    Elem:       *Node;
+}
+
+// ~s16 T (relative pointer with explicit offset type). ~T without an offset type parses as Unary(.Tilde, T).
+RelativePtrType :: struct {
+    using Base: Node;
+    OffsetType: *Node;
+    Elem:       *Node;
+}
+
+// ..T or bare .. for C varargs
+VariadicType :: struct {
+    using Base: Node;
+    Elem:       *Node;
+}
+
+// $T
+Poly :: struct {
+    using Base: Node;
+    Name:       *Ident;
+}
+
+// A directive with its parts. Which parts are set depends on the directive.
+Directive :: struct {
+    using Base: Node;
+    Name:       string;
+    Target:     *Node;       // #interface Name, #implements Name, #foreign lib
+    Args:       [] *Node;    // #unquote(x), #insert(remove = ...)
+    HasArgs:    bool;        // true when parentheses were present, even if Args is empty
+    Params:     [] *Field;   // #interface Name(params), #implements X, "y"(params)
+    HasParams:  bool;        // true when parameter parentheses were present, even if Params is empty
+    Operand:    *Node;       // #run expr, #import "X", #where cond
+    Block:      *Block;      // #run { }, #code { }, #modify { }, #signature { }
+    Result:     *Node;       // #run -> T { }
+    Flag:       bool;        // #import ... #distinct, #type,distinct
+}
+
+Block :: struct {
+    using Base: Node;
+    Stmts:      [] *Node;
+}
+
+ExprStmt :: struct {
+    using Base: Node;
+    Expr:       *Node;
+}
+
+// a :: v, a : T : v, a := v, a : T = v, a : T.
+Decl :: struct {
+    using Base: Node;
+    Names:      [] *Node;
+    Type:       *Node;
+    Values:     [] *Node;
+    HasValues:  bool;
+    IsConstant: bool;
+    Directives: [] *Directive; // #bits N
+    Notes:      [] *Note;
+}
+
+Assign :: struct {
+    using Base: Node;
+    Op:         Lexer.TokenKind;
+    Lhs:        [] *Node;
+    Rhs:        [] *Node;
+}
+
+// if and #if. A switch is an If whose Cond is a Switch and has no Body.
+If :: struct {
+    using Base: Node;
+    Cond:       *Node;
+    Body:       *Node;
+    ElseStmt:   *Node;
+    IsStatic:   bool;
+    Hint:       BranchHint;
+}
+
+// case a, b; stmts. No values: the default case.
+CaseClause :: struct {
+    using Base: Node;
+    Values:     [] *Node;
+    Body:       [] *Node;
+    Hint:       BranchHint;
+}
+
+For :: struct {
+    using Base: Node;
+    Names:      [] *Ident;
+    ByPointer:  bool;
+    Reverse:    bool;
+    ReverseIf:  *Node; // for <=cond
+    Iter:       *Node;
+    Body:       *Node;
+}
+
+Return :: struct {
+    using Base: Node;
+    Results:    [] *Node;
+}
+
+Defer :: struct {
+    using Base: Node;
+    Stmt:       *Node;
+    IsErr:      bool;
+}
+
+// break, continue
+Branch :: struct {
+    using Base: Node;
+    BranchKind: Lexer.TokenKind;
+}
+
+Using :: struct {
+    using Base: Node;
+    Stmt:       *Node;
+}
+
+PushContext :: struct {
+    using Base: Node;
+    Expr:       *Node;
+    Body:       *Block;
+}
+
+// `defer, `return: act in the caller's scope.
+BacktickStmt :: struct {
+    using Base: Node;
+    Stmt:       *Node;
+}
+
+// Procedure parameter or result.
+Field :: struct {
+    using Base:   Node;
+    Name:         *Ident; // null for unnamed results
+    IsPoly:       bool;   // $T
+    IsUsing:      bool;
+    Type:         *Node;
+    DefaultValue: *Node;
+}
+
+// @name or @name(args)
+Note :: struct {
+    using Base: Node;
+    Name:       string;
+    Args:       [] *Node;
+    HasArgs:    bool; // true when parentheses were present, even if Args is empty
+}
+
+// A type that #unquote spliced into inserted code. TypePtr is *Types.Type.
+TypeRef :: struct {
+    using Base: Node;
+    TypePtr:    *void;
+}
+
+newNode :: ($T: Type, kind: NodeKind, span: Source.Span, allocator := context.Allocator) -> *T {
+    n := new(T, allocator);
+    n.Kind = kind;
+    n.Span = span;
+    return n;
+}

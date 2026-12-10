@@ -1,0 +1,605 @@
+// Seam lexer: turns source text into tokens (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+Diag   :: #import "Diag";
+Utf8   :: #import "Utf8";
+
+#load "token.sm";
+
+// Returns all tokens of the file. The last token is EOF.
+// Errors go to diags; the lexer continues after an error.
+tokenize :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, allocator := context.Allocator) -> [] Token {
+    l: LexerState;
+    l.File = file;
+    l.Text = file.Text;
+    l.Diags = diags;
+    l.Tokens.Allocator = allocator;
+    arrayReserve(*l.Tokens, file.Text.Count / 4 + 1);
+
+    for true {
+        tok := nextToken(*l);
+        arrayAdd(*l.Tokens, tok);
+        if #unlikely tok.Kind == .EOF  break;
+    }
+    return l.Tokens;
+}
+
+// Writes tokens in the "line:col kind \"text\"" format used by `seam tokens`.
+writeTokens :: (b: *StringBuilder, file: *Source.SourceFile, tokens: [] Token) {
+    for tok: tokens {
+        lc := Source.lineCol(file, tok.Lo);
+        formatToBuilder(b, "%:% % ", lc.Line, lc.Col, tokenKindString(tok.Kind));
+        writeQuoted(b, tok.Text);
+        builderAppendByte(b, CH_LF);
+    }
+}
+
+// Writes s in Go/Odin %q double-quoted form.
+writeQuoted :: (b: *StringBuilder, s: string) {
+    builderAppendByte(b, CH_QUOTE);
+    pos: s64 = 0;
+    for pos < s.Count {
+        c := s[pos];
+        if #likely c < 0x80 {
+            if c == CH_QUOTE {
+                builderAppend(b, "\\\"");
+            } else if c == CH_BACKSLASH {
+                builderAppend(b, "\\\\");
+            } else if c == CH_LF {
+                builderAppend(b, "\\n");
+            } else if c == CH_CR {
+                builderAppend(b, "\\r");
+            } else if c == CH_TAB {
+                builderAppend(b, "\\t");
+            } else if c == 7 {
+                builderAppend(b, "\\a");
+            } else if c == 8 {
+                builderAppend(b, "\\b");
+            } else if c == 11 {
+                builderAppend(b, "\\v");
+            } else if c == 12 {
+                builderAppend(b, "\\f");
+            } else if c >= 0x20 && c <= 0x7E {
+                builderAppendByte(b, c);
+            } else {
+                writeHexByte(b, c);
+            }
+            pos += 1;
+        } else {
+            _, size, ok := Utf8.decodeAt(s, pos);
+            if ok {
+                builderAppend(b, s[pos..<pos + size]);
+                pos += size;
+            } else {
+                writeHexByte(b, c);
+                pos += 1;
+            }
+        }
+    }
+    builderAppendByte(b, CH_QUOTE);
+}
+
+#scope_file
+
+CH_TAB       :: cast(u8) 9;   // '\t'
+CH_LF        :: cast(u8) 10;  // '\n'
+CH_CR        :: cast(u8) 13;  // '\r'
+CH_SPACE     :: cast(u8) 32;  // ' '
+CH_BANG      :: cast(u8) 33;  // '!'
+CH_QUOTE     :: cast(u8) 34;  // '"'
+CH_HASH      :: cast(u8) 35;  // '#'
+CH_DOLLAR    :: cast(u8) 36;  // '$'
+CH_PERCENT   :: cast(u8) 37;  // '%'
+CH_AMP       :: cast(u8) 38;  // '&'
+CH_LPAREN    :: cast(u8) 40;  // '('
+CH_RPAREN    :: cast(u8) 41;  // ')'
+CH_STAR      :: cast(u8) 42;  // '*'
+CH_PLUS      :: cast(u8) 43;  // '+'
+CH_COMMA     :: cast(u8) 44;  // ','
+CH_MINUS     :: cast(u8) 45;  // '-'
+CH_DOT       :: cast(u8) 46;  // '.'
+CH_SLASH     :: cast(u8) 47;  // '/'
+CH_ZERO      :: cast(u8) 48;  // '0'
+CH_SEVEN     :: cast(u8) 55;  // '7'
+CH_NINE      :: cast(u8) 57;  // '9'
+CH_COLON     :: cast(u8) 58;  // ':'
+CH_SEMI      :: cast(u8) 59;  // ';'
+CH_LT        :: cast(u8) 60;  // '<'
+CH_EQ        :: cast(u8) 61;  // '='
+CH_GT        :: cast(u8) 62;  // '>'
+CH_AT        :: cast(u8) 64;  // '@'
+CH_UPPER_A   :: cast(u8) 65;  // 'A'
+CH_UPPER_B   :: cast(u8) 66;  // 'B'
+CH_UPPER_E   :: cast(u8) 69;  // 'E'
+CH_UPPER_F   :: cast(u8) 70;  // 'F'
+CH_UPPER_O   :: cast(u8) 79;  // 'O'
+CH_UPPER_X   :: cast(u8) 88;  // 'X'
+CH_UPPER_Z   :: cast(u8) 90;  // 'Z'
+CH_LBRACKET  :: cast(u8) 91;  // '['
+CH_BACKSLASH :: cast(u8) 92;  // '\\'
+CH_RBRACKET  :: cast(u8) 93;  // ']'
+CH_CARET     :: cast(u8) 94;  // '^'
+CH_UNDER     :: cast(u8) 95;  // '_'
+CH_BACKTICK  :: cast(u8) 96;  // '`'
+CH_LOWER_A   :: cast(u8) 97;  // 'a'
+CH_LOWER_B   :: cast(u8) 98;  // 'b'
+CH_LOWER_E   :: cast(u8) 101; // 'e'
+CH_LOWER_F   :: cast(u8) 102; // 'f'
+CH_LOWER_O   :: cast(u8) 111; // 'o'
+CH_LOWER_X   :: cast(u8) 120; // 'x'
+CH_LOWER_Z   :: cast(u8) 122; // 'z'
+CH_LBRACE    :: cast(u8) 123; // '{'
+CH_PIPE      :: cast(u8) 124; // '|'
+CH_RBRACE    :: cast(u8) 125; // '}'
+CH_TILDE     :: cast(u8) 126; // '~'
+
+LexerState :: struct #no_copy {
+    File:   *Source.SourceFile;
+    Text:   string;
+    Pos:    s64;
+    Diags:  *Diag.Diagnostics;
+    Tokens: [..] Token;
+}
+
+lexError :: (l: *LexerState, lo: s64, hi: s64, format: string, args: ..Any) #cold {
+    Diag.error(l.Diags, l.File, .{ cast(u32) lo, cast(u32) hi }, format, ..args);
+}
+
+peek :: (l: *LexerState, offset: s64 = 0) -> u8 {
+    i := l.Pos + offset;
+    if #likely i < l.Text.Count  return l.Text[i];
+    return 0;
+}
+
+isAsciiLetter :: (c: u8) -> bool {
+    return (c >= CH_LOWER_A && c <= CH_LOWER_Z) || (c >= CH_UPPER_A && c <= CH_UPPER_Z);
+}
+
+isAsciiDigit :: (c: u8) -> bool {
+    return c >= CH_ZERO && c <= CH_NINE;
+}
+
+// Unicode letter check for non-ASCII scalar values (cp >= 0x80).
+isUnicodeLetter :: (cp: u32) -> bool {
+    if cp == Utf8.REPLACEMENT_CHAR  return false;
+    // Latin-1 Supplement letters (exclude control, symbols, multiplication/division signs).
+    if cp <= 0x00FF {
+        return cp == 0x00AA || cp == 0x00B5 || cp == 0x00BA
+            || (cp >= 0x00C0 && cp <= 0x00D6)
+            || (cp >= 0x00D8 && cp <= 0x00F6)
+            || (cp >= 0x00F8 && cp <= 0x00FF);
+    }
+    // Latin Extended-A, Latin Extended-B, IPA, Spacing Modifier Letters
+    if cp >= 0x0100 && cp <= 0x02FF  return true;
+    // Greek and Coptic, Cyrillic, Armenian, Hebrew, Arabic
+    if cp >= 0x0370 && cp <= 0x052F  return true;
+    if cp >= 0x0531 && cp <= 0x06FF  return true;
+    // General Punctuation, Symbols, Arrows, Math, Box Drawing (not letters)
+    if cp >= 0x2000 && cp <= 0x2BFF  return false;
+    // CJK Unified Ideographs, Hiragana, Katakana, Hangul
+    if cp >= 0x3041 && cp <= 0x30FF  return true;
+    if cp >= 0x3400 && cp <= 0x9FFF  return true;
+    if cp >= 0xAC00 && cp <= 0xD7AF  return true;
+    // Latin Extended Additional, Greek Extended
+    if cp >= 0x1E00 && cp <= 0x1FFF  return true;
+    return false;
+}
+
+isUnicodeDigit :: (cp: u32) -> bool {
+    // Fullwidth digits 0..9
+    if cp >= 0xFF10 && cp <= 0xFF19  return true;
+    return false;
+}
+
+isIdentStart :: (cp: u32) -> bool {
+    if #likely cp < 0x80 {
+        c := cast(u8) cp;
+        return c == CH_UNDER || isAsciiLetter(c);
+    }
+    return isUnicodeLetter(cp);
+}
+
+isIdentChar :: (cp: u32) -> bool {
+    if #likely cp < 0x80 {
+        c := cast(u8) cp;
+        return c == CH_UNDER || isAsciiLetter(c) || isAsciiDigit(c);
+    }
+    return isUnicodeLetter(cp) || isUnicodeDigit(cp);
+}
+
+codepointAt :: (l: *LexerState, pos: s64) -> cp: u32, width: s64 {
+    if #unlikely pos >= l.Text.Count  return 0, 0;
+    b := l.Text[pos];
+    if #likely b < 0x80  return cast(u32) b, 1;
+    cp, size, _ := Utf8.decodeAt(l.Text, pos);
+    return cp, size;
+}
+
+skipIdent :: (l: *LexerState) {
+    for l.Pos < l.Text.Count {
+        b := l.Text[l.Pos];
+        if #likely b < 0x80 {
+            if b == CH_UNDER || isAsciiLetter(b) || isAsciiDigit(b) {
+                l.Pos += 1;
+                continue;
+            }
+            break;
+        }
+        cp, w, _ := Utf8.decodeAt(l.Text, l.Pos);
+        if !isIdentChar(cp)  break;
+        l.Pos += w;
+    }
+}
+
+// Skips spaces, line breaks and comments.
+skipTrivia :: (l: *LexerState) {
+    for l.Pos < l.Text.Count {
+        c := l.Text[l.Pos];
+        if c == CH_SPACE || c == CH_TAB || c == CH_CR || c == CH_LF {
+            l.Pos += 1;
+        } else if c == CH_SLASH {
+            n := peek(l, 1);
+            if n == CH_SLASH {
+                for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF {
+                    l.Pos += 1;
+                }
+            } else if n == CH_STAR {
+                skipBlockComment(l);
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+// Block comments nest.
+skipBlockComment :: (l: *LexerState) {
+    start := l.Pos;
+    depth: s64 = 0;
+    for l.Pos < l.Text.Count {
+        c := l.Text[l.Pos];
+        if c == CH_SLASH && peek(l, 1) == CH_STAR {
+            depth += 1;
+            l.Pos += 2;
+        } else if c == CH_STAR && peek(l, 1) == CH_SLASH {
+            depth -= 1;
+            l.Pos += 2;
+            if depth == 0  return;
+        } else {
+            l.Pos += 1;
+        }
+    }
+    lexError(l, start, start + 2, "block comment is not terminated");
+}
+
+nextToken :: (l: *LexerState) -> Token {
+    skipTrivia(l);
+    start := l.Pos;
+    if #unlikely l.Pos >= l.Text.Count {
+        return .{ .EOF, cast(u32) start, cast(u32) start, "" };
+    }
+
+    c := l.Text[l.Pos];
+    if c >= CH_ZERO && c <= CH_NINE {
+        kind := scanNumber(l);
+        return .{ kind, cast(u32) start, cast(u32) l.Pos, l.Text[start..<l.Pos] };
+    }
+    if c == CH_QUOTE {
+        kind := scanString(l);
+        return .{ kind, cast(u32) start, cast(u32) l.Pos, l.Text[start..<l.Pos] };
+    }
+    if c == CH_HASH {
+        l.Pos += 1;
+        nameStart := l.Pos;
+        skipIdent(l);
+        if #unlikely l.Pos == nameStart {
+            lexError(l, start, start + 1, "expected a directive name after '#'");
+            return .{ .Invalid, cast(u32) start, cast(u32) l.Pos, l.Text[start..<l.Pos] };
+        }
+        name := l.Text[nameStart..<l.Pos];
+        if name == "string"  return scanRawString(l, start);
+        return .{ .Directive, cast(u32) start, cast(u32) l.Pos, name };
+    }
+    if c == CH_AT {
+        l.Pos += 1;
+        nameStart := l.Pos;
+        skipIdent(l);
+        if #unlikely l.Pos == nameStart {
+            lexError(l, start, start + 1, "expected a note name after '@'");
+            return .{ .Invalid, cast(u32) start, cast(u32) l.Pos, l.Text[start..<l.Pos] };
+        }
+        return .{ .Note, cast(u32) start, cast(u32) l.Pos, l.Text[nameStart..<l.Pos] };
+    }
+
+    // Fast path for ASCII identifier start.
+    if #likely c < 0x80 {
+        if c == CH_UNDER || isAsciiLetter(c) {
+            l.Pos += 1;
+            skipIdent(l);
+            text := l.Text[start..<l.Pos];
+            kw, isKw := keywordKind(text);
+            return .{ ifx isKw then kw else TokenKind.Ident, cast(u32) start, cast(u32) l.Pos, text };
+        }
+        kind := scanOperator(l);
+        if #unlikely kind == .Invalid {
+            l.Pos += 1;
+            lexError(l, start, l.Pos, "unexpected character '%'", l.Text[start..<l.Pos]);
+        }
+        return .{ kind, cast(u32) start, cast(u32) l.Pos, l.Text[start..<l.Pos] };
+    }
+
+    // Non-ASCII UTF-8 codepoint.
+    cp, w := codepointAt(l, l.Pos);
+    if isIdentStart(cp) {
+        l.Pos += w;
+        skipIdent(l);
+        text := l.Text[start..<l.Pos];
+        return .{ .Ident, cast(u32) start, cast(u32) l.Pos, text };
+    }
+    step := ifx w > 1 then w else 1;
+    l.Pos += step;
+    lexError(l, start, l.Pos, "unexpected character '%'", l.Text[start..<l.Pos]);
+    return .{ .Invalid, cast(u32) start, cast(u32) l.Pos, l.Text[start..<l.Pos] };
+}
+
+scanOperator :: (l: *LexerState) -> TokenKind {
+    c  := l.Text[l.Pos];
+    n  := peek(l, 1);
+    n2 := peek(l, 2);
+
+    // Two- and three-byte operators.
+    kind  := TokenKind.Invalid;
+    width: s64 = 2;
+
+    if c == {
+        case CH_COLON;
+            if n == CH_COLON      kind = .ColonColon;
+            else if n == CH_EQ    kind = .ColonEq;
+        case CH_DOT;
+            if n == CH_DOT {
+                if n2 == CH_LT {
+                    kind = .DotDotLt;
+                    width = 3;
+                } else if n2 == CH_EQ {
+                    kind = .DotDotEq;
+                    width = 3;
+                } else {
+                    kind = .DotDot;
+                }
+            }
+        case CH_MINUS;
+            if n == CH_GT         kind = .Arrow;
+            else if n == CH_EQ    kind = .MinusEq;
+        case CH_EQ;
+            if n == CH_EQ         kind = .EqEq;
+        case CH_BANG;
+            if n == CH_EQ         kind = .NotEq;
+        case CH_LT;
+            if n == CH_LT && n2 == CH_EQ {
+                kind = .ShlEq;
+                width = 3;
+            } else if n == CH_LT {
+                kind = .Shl;
+            } else if n == CH_EQ {
+                kind = .LtEq;
+            }
+        case CH_GT;
+            if n == CH_GT && n2 == CH_EQ {
+                kind = .ShrEq;
+                width = 3;
+            } else if n == CH_GT {
+                kind = .Shr;
+            } else if n == CH_EQ {
+                kind = .GtEq;
+            }
+        case CH_AMP;
+            if n == CH_AMP        kind = .AmpAmp;
+            else if n == CH_EQ    kind = .AmpEq;
+        case CH_PIPE;
+            if n == CH_PIPE       kind = .PipePipe;
+            else if n == CH_EQ    kind = .PipeEq;
+        case CH_PLUS;
+            if n == CH_EQ         kind = .PlusEq;
+        case CH_STAR;
+            if n == CH_EQ         kind = .StarEq;
+        case CH_SLASH;
+            if n == CH_EQ         kind = .SlashEq;
+        case CH_PERCENT;
+            if n == CH_EQ         kind = .PercentEq;
+        case CH_CARET;
+            if n == CH_EQ         kind = .CaretEq;
+    }
+
+    if kind != .Invalid {
+        l.Pos += width;
+        return kind;
+    }
+
+    if c == {
+        case CH_LPAREN;   kind = .OpenParen;
+        case CH_RPAREN;   kind = .CloseParen;
+        case CH_LBRACE;   kind = .OpenBrace;
+        case CH_RBRACE;   kind = .CloseBrace;
+        case CH_LBRACKET; kind = .OpenBracket;
+        case CH_RBRACKET; kind = .CloseBracket;
+        case CH_COMMA;    kind = .Comma;
+        case CH_SEMI;     kind = .Semicolon;
+        case CH_COLON;    kind = .Colon;
+        case CH_DOT;      kind = .Dot;
+        case CH_DOLLAR;   kind = .Dollar;
+        case CH_BACKTICK; kind = .Backtick;
+        case CH_EQ;       kind = .Eq;
+        case CH_LT;       kind = .Lt;
+        case CH_GT;       kind = .Gt;
+        case CH_PLUS;     kind = .Plus;
+        case CH_MINUS;    kind = .Minus;
+        case CH_STAR;     kind = .Star;
+        case CH_SLASH;    kind = .Slash;
+        case CH_PERCENT;  kind = .Percent;
+        case CH_AMP;      kind = .Amp;
+        case CH_PIPE;     kind = .Pipe;
+        case CH_CARET;    kind = .Caret;
+        case CH_TILDE;    kind = .Tilde;
+        case CH_BANG;     kind = .Bang;
+        case;             return .Invalid;
+    }
+    l.Pos += 1;
+    return kind;
+}
+
+isDigitOfBase :: (c: u8, base: s64) -> bool {
+    if base == 10  return c >= CH_ZERO && c <= CH_NINE;
+    if base == 16  return (c >= CH_ZERO && c <= CH_NINE) || (c >= CH_LOWER_A && c <= CH_LOWER_F) || (c >= CH_UPPER_A && c <= CH_UPPER_F);
+    if base == 2   return c == CH_ZERO || c == (CH_ZERO + 1);
+    if base == 8   return c >= CH_ZERO && c <= CH_SEVEN;
+    return false;
+}
+
+// Digits with '_' separators. Returns the count of digits.
+skipDigits :: (l: *LexerState, base: s64) -> s64 {
+    count: s64 = 0;
+    for l.Pos < l.Text.Count {
+        c := l.Text[l.Pos];
+        if isDigitOfBase(c, base) {
+            count += 1;
+        } else if c != CH_UNDER {
+            break;
+        }
+        l.Pos += 1;
+    }
+    return count;
+}
+
+scanNumber :: (l: *LexerState) -> TokenKind {
+    start := l.Pos;
+    kind  := TokenKind.Int;
+
+    base: s64 = 10;
+    if l.Text[l.Pos] == CH_ZERO {
+        n := peek(l, 1);
+        if n == CH_LOWER_X || n == CH_UPPER_X       base = 16;
+        else if n == CH_LOWER_B || n == CH_UPPER_B  base = 2;
+        else if n == CH_LOWER_O || n == CH_UPPER_O  base = 8;
+    }
+
+    if base != 10 {
+        l.Pos += 2;
+        if #unlikely skipDigits(l, base) == 0 {
+            lexError(l, start, l.Pos, "expected digits after '%'", l.Text[start..<l.Pos]);
+        }
+    } else {
+        skipDigits(l, 10);
+        // A '.' followed by a digit makes a float. "0..n" is a range.
+        if peek(l) == CH_DOT && isAsciiDigit(peek(l, 1)) {
+            kind = .Float;
+            l.Pos += 1;
+            skipDigits(l, 10);
+        }
+        e := peek(l);
+        if e == CH_LOWER_E || e == CH_UPPER_E {
+            expStart := l.Pos;
+            kind = .Float;
+            l.Pos += 1;
+            s := peek(l);
+            if s == CH_PLUS || s == CH_MINUS  l.Pos += 1;
+            if #unlikely skipDigits(l, 10) == 0 {
+                lexError(l, expStart, l.Pos, "expected digits in the exponent");
+            }
+        }
+    }
+
+    // A number must not run into an identifier, as in "12abc" or "0x1g".
+    cp, _ := codepointAt(l, l.Pos);
+    if #unlikely isIdentChar(cp) {
+        skipIdent(l);
+        lexError(l, start, l.Pos, "invalid number '%'", l.Text[start..<l.Pos]);
+    }
+    return kind;
+}
+
+scanString :: (l: *LexerState) -> TokenKind {
+    start := l.Pos;
+    l.Pos += 1;
+    for l.Pos < l.Text.Count {
+        c := l.Text[l.Pos];
+        if c == CH_QUOTE {
+            l.Pos += 1;
+            return .String;
+        } else if c == CH_BACKSLASH {
+            l.Pos += 2;
+        } else if #unlikely c == CH_LF {
+            lexError(l, start, l.Pos, "string is not terminated");
+            return .String;
+        } else {
+            l.Pos += 1;
+        }
+    }
+    l.Pos = l.Text.Count;
+    lexError(l, start, l.Pos, "string is not terminated");
+    return .String;
+}
+
+// #string DELIM, then the body from the next line up to a line whose first
+// non-blank text is DELIM. The text after DELIM on that line is lexed as usual.
+scanRawString :: (l: *LexerState, start: s64) -> Token {
+    for peek(l) == CH_SPACE || peek(l) == CH_TAB {
+        l.Pos += 1;
+    }
+    delimStart := l.Pos;
+    skipIdent(l);
+    delim := l.Text[delimStart..<l.Pos];
+    if #unlikely delim.Count == 0 {
+        lexError(l, start, l.Pos, "expected a delimiter name after #string");
+        return .{ .RawString, cast(u32) start, cast(u32) l.Pos, "" };
+    }
+
+    // The body starts on the next line.
+    for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF {
+        l.Pos += 1;
+    }
+    l.Pos += 1;
+    bodyStart := ifx l.Pos < l.Text.Count then l.Pos else l.Text.Count;
+
+    lineStart := bodyStart;
+    for lineStart < l.Text.Count {
+        i := lineStart;
+        for i < l.Text.Count && (l.Text[i] == CH_SPACE || l.Text[i] == CH_TAB) {
+            i += 1;
+        }
+        end := i + delim.Count;
+        if end <= l.Text.Count && l.Text[i..<end] == delim {
+            cp, _ := codepointAt(l, end);
+            if !isIdentChar(cp) {
+                bodyEnd := lineStart;
+                if bodyEnd > bodyStart {
+                    bodyEnd -= 1; // drop the line break before the terminator
+                    if bodyEnd > bodyStart && l.Text[bodyEnd - 1] == CH_CR {
+                        bodyEnd -= 1;
+                    }
+                }
+                l.Pos = end;
+                return .{ .RawString, cast(u32) start, cast(u32) end, l.Text[bodyStart..<bodyEnd] };
+            }
+        }
+        for i < l.Text.Count && l.Text[i] != CH_LF {
+            i += 1;
+        }
+        lineStart = i + 1;
+    }
+
+    l.Pos = l.Text.Count;
+    lexError(l, start, delimStart + delim.Count, "#string is not terminated: no line starts with '%'", delim);
+    return .{ .RawString, cast(u32) start, cast(u32) l.Pos, l.Text[bodyStart..<l.Text.Count] };
+}
+
+HEX_DIGITS :: "0123456789abcdef";
+
+writeHexByte :: (b: *StringBuilder, v: u8) {
+    builderAppendByte(b, CH_BACKSLASH);
+    builderAppendByte(b, CH_LOWER_X);
+    builderAppendByte(b, HEX_DIGITS[cast(s64) ((v >> 4) & 0xF)]);
+    builderAppendByte(b, HEX_DIGITS[cast(s64) (v & 0xF)]);
+}
