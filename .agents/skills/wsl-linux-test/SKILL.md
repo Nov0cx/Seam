@@ -13,13 +13,13 @@ Linux behavior (System V calling convention, System V bitfield layout, `.a` and 
 ## 1. Build the Linux compiler
 
 ```powershell
-wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c "mkdir -p build/linux && odin build compiler -collection:seam=. -out:build/linux/seam -debug"
+wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c "mkdir -p build/linux && odin build compiler-bootstrap -collection:seam=. -out:build/linux/seam -debug"
 ```
 
 ## 2. Run Linux unit tests
 
 ```powershell
-wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c 'for p in compiler compiler/{lexer,parser,types,check,ir,lower,lir,codegen,interp,llvm,ffi,suite}; do echo "=== $p ==="; odin test "$p" -collection:seam=. -debug || exit 1; done'
+wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c 'for p in compiler-bootstrap compiler-bootstrap/{lexer,parser,types,check,ir,lower,lir,codegen,interp,comptime,workspace,llvm,ffi,suite,fuzz}; do echo "=== $p ==="; odin test "$p" -collection:seam=. -debug || exit 1; done'
 ```
 
 ## 3. Run the Linux test suite

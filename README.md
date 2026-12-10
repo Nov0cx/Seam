@@ -3,15 +3,22 @@ A system programming language inspired by Jai and Odin.
 
 ## Build
 
-The compiler is written in Odin. Run the commands from the repository root.
+The Odin bootstrap compiler is in `compiler-bootstrap/`. Run the commands from the repository root.
 
 ```
-odin build compiler -collection:seam=. -out:build/seam.exe -debug
+odin build compiler-bootstrap -collection:seam=. -out:build/seam.exe -debug
 ```
 
 On Linux, use `-out:build/seam`. For an optimized build, use `-o:speed` instead of `-debug`.
 
 CI builds and tests the compiler on Windows and Linux (x64). Linux ARM64 and macOS builds are not ported yet.
+
+## Runtime requirements
+
+Release archives do not bundle LLVM. Install LLVM 23 (major version 23) and put its `bin/` directory on `PATH`:
+
+- Windows x64: `LLVM-C.dll` and `clang` from the LLVM 23 Windows release on `PATH`.
+- Linux x64: `libLLVM-23.so` and `clang` from LLVM 23 (for example `clang-23` and `llvm-23` from `apt.llvm.org`, with `/usr/lib/llvm-23/bin` on `PATH` and `/usr/lib/llvm-23/lib` on `LD_LIBRARY_PATH` if needed).
 
 ## Run
 
@@ -31,15 +38,20 @@ The compiler has a lexer, parser, type checker, IR lowering, IR interpreter and 
 ## Test
 
 ```
-odin test compiler/lexer -collection:seam=.
-odin test compiler/parser -collection:seam=.
-odin test compiler/types -collection:seam=.
-odin test compiler/check -collection:seam=.
-odin test compiler/ir -collection:seam=.
-odin test compiler/lower -collection:seam=.
-odin test compiler/interp -collection:seam=.
-odin test compiler/llvm -collection:seam=.
-odin test compiler/suite -collection:seam=.
+odin test compiler-bootstrap -collection:seam=.
+odin test compiler-bootstrap/lexer -collection:seam=.
+odin test compiler-bootstrap/parser -collection:seam=.
+odin test compiler-bootstrap/types -collection:seam=.
+odin test compiler-bootstrap/check -collection:seam=.
+odin test compiler-bootstrap/ir -collection:seam=.
+odin test compiler-bootstrap/lower -collection:seam=.
+odin test compiler-bootstrap/lir -collection:seam=.
+odin test compiler-bootstrap/codegen -collection:seam=.
+odin test compiler-bootstrap/interp -collection:seam=.
+odin test compiler-bootstrap/llvm -collection:seam=.
+odin test compiler-bootstrap/ffi -collection:seam=.
+odin test compiler-bootstrap/suite -collection:seam=.
+odin test compiler-bootstrap/fuzz -collection:seam=.
 build/seam.exe test-suite
 build/seam.exe check seam-sketch
 ```

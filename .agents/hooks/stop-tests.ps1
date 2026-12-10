@@ -29,8 +29,8 @@ $root = Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent
 
 Push-Location $root
 try {
-    $diffFiles = @(& git diff --name-only HEAD -- 'compiler/*.odin' 'compiler/**/*.odin' 2>$null)
-    $untracked = @(& git ls-files --others --exclude-standard -- 'compiler/*.odin' 'compiler/**/*.odin' 2>$null)
+    $diffFiles = @(& git diff --name-only HEAD -- 'compiler-bootstrap/*.odin' 'compiler-bootstrap/**/*.odin' 2>$null)
+    $untracked = @(& git ls-files --others --exclude-standard -- 'compiler-bootstrap/*.odin' 'compiler-bootstrap/**/*.odin' 2>$null)
     $files = @($diffFiles + $untracked | Where-Object { $_ -and $_ -match '\.odin$' } | Sort-Object -Unique)
 
     if ($files.Count -eq 0) {
@@ -40,13 +40,14 @@ try {
 
     $pkgs = New-Object System.Collections.Generic.HashSet[string]
     foreach ($f in $files) {
-        if ($f -match '^compiler/([^/]+)/') {
-            $pkg = "compiler/$($Matches[1])"
-            if (Test-Path (Join-Path $root $pkg)) {
+        if ($f -match '^compiler-bootstrap/([^/]+)/') {
+            $pkg = "compiler-bootstrap/$($Matches[1])"
+            $pkgPath = Join-Path $root $pkg
+            if ((Test-Path $pkgPath) -and (Get-ChildItem -Path $pkgPath -Filter '*.odin' | Select-String -Quiet '@\(test\)')) {
                 [void]$pkgs.Add($pkg)
             }
-        } elseif ($f -match '^compiler/[^/]+\.odin$') {
-            [void]$pkgs.Add('compiler')
+        } elseif ($f -match '^compiler-bootstrap/[^/]+\.odin$') {
+            [void]$pkgs.Add('compiler-bootstrap')
         }
     }
 

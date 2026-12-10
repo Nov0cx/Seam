@@ -13,7 +13,7 @@ Run these steps in order. Stop at the first failure.
 ## 1. Build the compiler
 
 ```powershell
-odin build compiler -collection:seam=. -out:build/seam.exe -debug
+odin build compiler-bootstrap -collection:seam=. -out:build/seam.exe -debug
 ```
 
 ## 2. Run all Odin unit tests
@@ -21,14 +21,14 @@ odin build compiler -collection:seam=. -out:build/seam.exe -debug
 Run every compiler package that CI runs (`.github/workflows/ci.yml`):
 
 ```powershell
-$pkgs = @('compiler','compiler/lexer','compiler/parser','compiler/types','compiler/check','compiler/ir','compiler/lower','compiler/lir','compiler/codegen','compiler/interp','compiler/llvm','compiler/ffi','compiler/suite')
+$pkgs = @('compiler-bootstrap','compiler-bootstrap/lexer','compiler-bootstrap/parser','compiler-bootstrap/types','compiler-bootstrap/check','compiler-bootstrap/ir','compiler-bootstrap/lower','compiler-bootstrap/lir','compiler-bootstrap/codegen','compiler-bootstrap/interp','compiler-bootstrap/comptime','compiler-bootstrap/workspace','compiler-bootstrap/llvm','compiler-bootstrap/ffi','compiler-bootstrap/suite','compiler-bootstrap/fuzz')
 foreach ($p in $pkgs) { odin test $p -collection:seam=. -debug; if ($LASTEXITCODE -ne 0) { break } }
 ```
 
 To run a single test:
 
 ```powershell
-odin test compiler/<pkg> -collection:seam=. -debug -define:ODIN_TEST_NAMES=<pkg>.<test_name>
+odin test compiler-bootstrap/<pkg> -collection:seam=. -debug -define:ODIN_TEST_NAMES=<pkg>.<test_name>
 ```
 
 ## 3. Run the Seam test suite
@@ -50,7 +50,7 @@ Must report zero errors.
 ## 5. Check formatting
 
 ```powershell
-thor fmt -w compiler tools
+thor fmt -w compiler-bootstrap tools
 ```
 
 ## 6. Linux (WSL) check when needed

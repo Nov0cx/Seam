@@ -12,7 +12,7 @@ Debug builds of the Seam compiler wrap the heap in Odin's tracking allocator. A 
 ## 1. Check unit tests
 
 ```powershell
-odin test compiler/<pkg> -collection:seam=. -debug
+odin test compiler-bootstrap/<pkg> -collection:seam=. -debug
 ```
 
 Odin's test runner fails the test and prints the allocation location for every leak or bad free.
@@ -22,7 +22,7 @@ Odin's test runner fails the test and prints the allocation location for every l
 Build in debug mode, then run both success and error paths (error paths often skip cleanup):
 
 ```powershell
-odin build compiler -collection:seam=. -out:build/seam.exe -debug
+odin build compiler-bootstrap -collection:seam=. -out:build/seam.exe -debug
 build/seam.exe run examples/hello.sm
 build/seam.exe check seam-sketch
 build/seam.exe test-suite
