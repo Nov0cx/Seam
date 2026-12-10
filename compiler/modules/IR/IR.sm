@@ -1,0 +1,737 @@
+// Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes (Apache 2.0 license, see LICENSE).
+// The bytecode VM and backends read this form.
+
+#import "Core";
+Source :: #import "Source";
+Lexer  :: #import "Lexer";
+Types  :: #import "Types";
+
+#load "print.sm";
+#load "verify.sm";
+
+// A virtual register. Each register is written by one instruction only.
+// The first registers of a procedure are its parameters.
+Reg       :: #type,distinct u32;
+Slot      :: #type,distinct u32; // the address of a stack slot
+Global    :: #type,distinct u32; // the address of a global
+ProcRef   :: #type,distinct u32; // a procedure of the module
+StringRef :: #type,distinct u32; // a string constant of the module
+AggRef    :: #type,distinct u32; // a constant aggregate initializer of the module
+BlockId   :: #type,distinct u32;
+ScopeId   :: #type,distinct s64; // 0 is the body; n > 0 is Proc.Scopes[n - 1]
+
+NO_REG :: cast(Reg) 0xFFFF_FFFF;
+
+ValueKind :: enum u8 {
+    None;
+    Reg;
+    ConstInt;
+    ConstFloat;
+    Zero;
+    Slot;
+    Global;
+    ProcRef;
+    StringRef;
+    AggRef;
+}
+
+// A pointer constant is a ConstInt with a pointer type; null is 0. A procedure constant is only null.
+Value :: struct {
+    Kind: ValueKind;
+    using Payload: union {
+        RegVal:    Reg;
+        IntVal:    Types.S128;
+        FloatVal:  f64;
+        SlotVal:   Slot;
+        GlobalVal: Global;
+        ProcVal:   ProcRef;
+        StringVal: StringRef;
+        AggVal:    AggRef;
+    };
+}
+
+valNone   :: () -> Value               { return .{ Kind = .None }; }
+valReg    :: (r: Reg) -> Value         { return .{ Kind = .Reg, RegVal = r }; }
+valInt    :: (v: Types.S128) -> Value  { return .{ Kind = .ConstInt, IntVal = v }; }
+valS64    :: (v: s64) -> Value         { return .{ Kind = .ConstInt, IntVal = Types.s128FromS64(v) }; }
+valFloat  :: (v: f64) -> Value         { return .{ Kind = .ConstFloat, FloatVal = v }; }
+valZero   :: () -> Value               { return .{ Kind = .Zero }; }
+valSlot   :: (s: Slot) -> Value        { return .{ Kind = .Slot, SlotVal = s }; }
+valGlobal :: (g: Global) -> Value      { return .{ Kind = .Global, GlobalVal = g }; }
+valProc   :: (p: ProcRef) -> Value     { return .{ Kind = .ProcRef, ProcVal = p }; }
+valString :: (s: StringRef) -> Value   { return .{ Kind = .StringRef, StringVal = s }; }
+valAgg    :: (a: AggRef) -> Value      { return .{ Kind = .AggRef, AggVal = a }; }
+
+// Constant aggregate initializer (struct, union, or array) used for globals.
+ConstAgg :: struct {
+    Type:       *Types.Type;
+    Elems:      [] Value; // Struct: one per field; Array: one per element; Union: 0 or 1 element
+    UnionField: s64;      // Union: field index for Elems[0] when Elems.Count == 1
+}
+
+Op :: enum u8 {
+    // Arithmetic. Add, Sub, Mul and Neg work on ints and floats.
+    Add;
+    Sub;
+    Mul;
+    DivS;
+    DivU;
+    DivF;
+    RemS;
+    RemU;
+    Neg;
+    And;
+    Or;
+    Xor;
+    Not; // bitwise not; on bool: logical not
+    Shl;
+    ShrS;
+    ShrU;
+    Cmp; // result bool; the compare kind is in Cmp
+
+    // Conversions to the instruction type.
+    Trunc;
+    Zext;
+    Sext;
+    FTrunc;
+    FExt;
+    SToF;
+    UToF;
+    FToS;
+    FToU;
+    PtrToInt;
+    IntToPtr;
+    PtrCast;
+
+    // Memory. Aggregates load and store as one value.
+    // A string and a slice [] T are {Data, Count}: field index 0 and 1.
+    Load;      // Args[0] address
+    Store;     // Args[0] address, Args[1] value; Type is the stored type
+    FieldAddr; // Args[0] address of a struct, field index in Index; Type is the field type
+    IndexAddr; // Args[0] address of the first element, Args[1] index; Type is the element type
+    Extract;   // Args[0] tuple, string or slice, index in Index
+    MakeTuple; // Args[0..n] tuple elements; Type is Tuple
+
+    // Calls. Args[0] is the callee; the result is a tuple for more than one result.
+    Call;
+
+    // Runtime checks. Bounds and shift checks are omitted by backends in release builds.
+    BoundsCheck;      // Args[0] index (s64), Args[1] count (s64); Type is s64
+    SliceBoundsCheck; // Args[0] lo (s64), Args[1] hi (s64), optional Args[2] count (s64); Index 0 = ..<, 1 = ..=
+    ShiftCheck;       // Args[0] count, Type is count type, Index is target bit width (8/16/32/64)
+    CompilerReport;   // Args: message (string), file (string), line (s64), column (s64); only in compile-time code
+    CompilerCall;     // a #compiler procedure, CompilerProc in Index; Args: address of each arg, then result; compile-time only
+    CodeQuote;        // a #code with #unquote; Index: Code of template; Args: address of each #unquote value, then Code result
+
+    // Atomics. The memory order is in Order. T is an integer, enum, pointer, bool or float.
+    AtomicLoad;    // Args[0] address; Type is T
+    AtomicStore;   // Args[0] address, Args[1] value; Type is T
+    AtomicRMW;     // Args[0] address, Args[1] operand; Type is T; AtomicOp in Index; result: old value
+    AtomicCmpxchg; // Args[0] address, Args[1] expected, Args[2] desired; Type is Tuple{T, bool}; fail order in Index bits 0..7, weak bit 8
+    Fence;         // Index 1: only against a signal handler on the same thread
+    CpuRelax;      // a hint in a spin-wait loop
+
+    // Floating-point math intrinsics. Type is f32 or f64.
+    MathSqrt;
+    MathFloor;
+    MathCeil;
+    MathTrunc;
+    MathRound;
+    MathAbs;
+    MathFma;
+
+    // Terminators.
+    Br;    // to ThenBlock
+    BrIf;  // Args[0] cond, ThenBlock, ElseBlock
+    Ret;   // Args are the results
+    Unreachable;
+}
+
+// The #compiler procedures of the Compiler module.
+CompilerProc :: enum u8 {
+    None;
+    CreateWorkspace;     // (name: string) -> Workspace
+    CurrentWorkspace;    // () -> Workspace
+    GetBuildOptions;     // (w: Workspace) -> BuildOptions
+    SetBuildOptions;     // (opts: BuildOptions, w: Workspace)
+    SetBuildOptionsDc;   // (opts: BuildOptionsDuringCompile)
+    AddBuildFile;        // (path: string, w: Workspace)
+    AddBuildString;      // (text: string, w: Workspace)
+    BeginIntercept;      // (w: Workspace)
+    EndIntercept;        // (w: Workspace)
+    WaitForMessage;      // () -> *Message
+    CheckAllImpls;       // (w: Workspace)
+    ImplementationsOf;   // (inst: *MessageInterfaceInstance) -> [] string
+    ReadFile;            // (path: string) -> string, bool
+    ListFiles;           // (dir: string) -> [] string, bool
+    GetEnv;              // (name: string) -> string, bool
+    GetNodes;            // (code: Code) -> *CodeNode
+    GetCode;             // (node: *CodeNode) -> Code
+    NodeChildren;        // (node: *CodeNode) -> [] **CodeNode
+    MakeIdent;           // (name: string) -> Code
+    MakeLiteral;         // (value: Any) -> Code
+    MakeCall;            // (procedure: Code, arguments: [] Code) -> Code
+    MakeBlock;           // (statements: [] Code) -> Code
+    MakeProcedure;       // (parameters: [] Code, results: [] Code, body: Code) -> Code
+    MakeProcedureText;   // (signature: string, body: Code) -> Code
+}
+
+MAX_COMPILER_PROC :: cast(s64) CompilerProc.MakeProcedureText;
+
+compilerProcName :: (p: CompilerProc) -> string {
+    if p == {
+        case .None;               return "";
+        case .CreateWorkspace;    return "compilerCreateWorkspace";
+        case .CurrentWorkspace;   return "getCurrentWorkspace";
+        case .GetBuildOptions;    return "getBuildOptions";
+        case .SetBuildOptions;    return "setBuildOptions";
+        case .SetBuildOptionsDc;  return "setBuildOptionsDc";
+        case .AddBuildFile;       return "addBuildFile";
+        case .AddBuildString;     return "addBuildString";
+        case .BeginIntercept;     return "compilerBeginIntercept";
+        case .EndIntercept;       return "compilerEndIntercept";
+        case .WaitForMessage;     return "compilerWaitForMessage";
+        case .CheckAllImpls;      return "checkAllImplementations";
+        case .ImplementationsOf;  return "implementationsOf";
+        case .ReadFile;           return "compilerReadFile";
+        case .ListFiles;          return "compilerListFiles";
+        case .GetEnv;             return "compilerGetEnv";
+        case .GetNodes;           return "compilerGetNodes";
+        case .GetCode;            return "compilerGetCode";
+        case .NodeChildren;       return "codeNodeChildren";
+        case .MakeIdent;          return "makeIdent";
+        case .MakeLiteral;        return "makeLiteral";
+        case .MakeCall;           return "makeCall";
+        case .MakeBlock;          return "makeBlock";
+        case .MakeProcedure;      return "makeProcedure";
+        case .MakeProcedureText;  return "makeProcedure";
+        case;                     return "";
+    }
+}
+
+compilerProcParams :: (p: CompilerProc) -> s64 {
+    if p == {
+        case .None, .CurrentWorkspace, .WaitForMessage;  return 0;
+        case .SetBuildOptions, .AddBuildFile, .AddBuildString, .MakeCall, .MakeProcedureText;  return 2;
+        case .MakeProcedure;  return 3;
+        case;  return 1;
+    }
+}
+
+CmpKind :: enum u8 {
+    Eq;
+    Ne;
+    LtS;
+    LeS;
+    GtS;
+    GeS;
+    LtU;
+    LeU;
+    GtU;
+    GeU;
+    LtF;
+    LeF;
+    GtF;
+    GeF;
+}
+
+BranchWeight :: enum u8 {
+    None;
+    Likely;
+    Unlikely;
+}
+
+// The operation of AtomicRMW. Min and Max compare signed or unsigned by the type, or as floats.
+AtomicOp :: enum u8 {
+    Xchg;
+    Add;
+    Sub;
+    And;
+    Or;
+    Xor;
+    Nand;
+    Min;
+    Max;
+    IncWrap; // old >= operand ? 0 : old + 1 (unsigned)
+    DecWrap; // old == 0 || old > operand ? operand : old - 1 (unsigned)
+}
+
+MAX_ATOMIC_OP :: cast(s64) AtomicOp.DecWrap;
+MAX_MEMORY_ORDER :: cast(s64) Types.MemoryOrder.SeqCst;
+
+MemoryOrder :: Types.MemoryOrder;
+
+CMPXCHG_WEAK :: cast(s64) 0x100;
+
+Instr :: struct {
+    Op:        Op;
+    Cmp:       CmpKind;
+    Weight:    BranchWeight; // BrIf
+    Order:     MemoryOrder;  // atomics and Fence
+    Dst:       Reg;          // NO_REG when the instruction writes no register
+    Type:      *Types.Type;  // the result type; for Store and Cmp the operand type
+    Args:      [] Value;
+    Index:     s64;          // FieldAddr, Extract, AtomicRMW, AtomicCmpxchg, Fence, ShiftCheck, SliceBoundsCheck, CompilerCall, CodeQuote
+    Tail:      bool;         // Call: guaranteed tail call; only Extracts of its result and a Ret of them follow
+    ThenBlock: BlockId;
+    ElseBlock: BlockId;
+    Span:      Source.Span;
+    Scope:     ScopeId;
+}
+
+Block :: struct {
+    Instrs: [..] Instr; // the last one is a terminator
+}
+
+// Callee information for an inline scope (one #force_inline call site).
+InlineInfo :: struct {
+    Callee:    ProcRef; // valid when HasCallee is true
+    HasCallee: bool;
+    Name:      string;  // IR name when !HasCallee
+    DebugName: string;  // display name when !HasCallee
+    Type:      *Types.Type;
+    File:      *Source.SourceFile;
+    Span:      Source.Span;
+}
+
+ScopeInfo :: struct {
+    Parent:  ScopeId;     // less than the id of the scope
+    Span:    Source.Span; // lexical block start, or call site span when Inlined != null
+    Inlined: *InlineInfo; // non-null: root scope of an inlined procedure call
+}
+
+SlotInfo :: struct {
+    Type:  *Types.Type;
+    Name:  string; // for reading the IR and for debug info
+    IsVar: bool;   // true for a source variable, false for a temporary
+    Span:  Source.Span;
+    Scope: ScopeId;
+    Arg:   s64;    // 1 + the parameter index; 0 for a local variable
+}
+
+// A by-reference parameter that the procedure only reads: the parameter register is the address of the
+// variable, and there is no slot.
+RefParam :: struct {
+    Index: s64;
+    Info:  SlotInfo;
+}
+
+// One step from a base address to a derived variable: add byte offset, then dereference when Deref is true.
+AddrStep :: struct {
+    Offset: s64;
+    Deref:  bool;
+}
+
+// A debug variable whose address comes from a Slot, Reg or Global plus optional dereference and offset steps.
+DebugVar :: struct {
+    Info:  SlotInfo;
+    Base:  Value; // Slot, Reg or Global
+    Deref: bool;
+    Steps: [] AddrStep;
+}
+
+Proc :: struct {
+    Name:      string;
+    DebugName: string;       // optional human-readable name for debug info
+    Type:      *Types.Type;  // a Proc type
+    Slots:     [..] SlotInfo;
+    Scopes:    [..] ScopeInfo;
+    RefParams: [..] RefParam;
+    DebugVars: [..] DebugVar;
+    Blocks:    [..] Block;
+    RegTypes:  [..] *Types.Type; // indexed by Reg
+    File:      *Source.SourceFile; // null falls back to Module.File
+    Span:      Source.Span;
+    Cold:      bool;
+    CName:     string; // C symbol of a #foreign procedure (no blocks) or an #export procedure
+    Export:    bool;   // CName is a definition with external linkage
+}
+
+// A pointer at Bytes[Offset..<Offset + POINTER_SIZE]: the address of a Global plus Addend, or a ProcRef.
+DataReloc :: struct {
+    Offset: s64;
+    Target: Value; // Global or ProcRef
+    Addend: s64;   // Global only
+}
+
+// The bytes of a global initializer, with pointers to fill in. A #run result becomes this form.
+ConstData :: struct {
+    Bytes:  [] u8; // the size of the global type; pointer fields are zero
+    Relocs: [] DataReloc;
+}
+
+GlobalInfo :: struct {
+    Name:        string;
+    Type:        *Types.Type;
+    Value:       Value;      // Kind == .None: zero
+    Data:        *ConstData; // initializer as bytes; Value.Kind == .None when set
+    ThreadLocal: bool;
+    File:        *Source.SourceFile; // null for a compiler global
+    Span:        Source.Span;
+}
+
+// A C library to link: a file path, or a system library name.
+Library :: struct {
+    Name:   string;
+    System: bool;
+}
+
+// The implicit context: when ContextPtr is set, each procedure whose type is not #c_call
+// has a hidden last parameter of type ContextPtr, and each call of such a procedure
+// passes the context pointer as its last argument.
+Module :: struct #no_copy {
+    Arena:          Arena;
+    Alloc:          Allocator;
+    File:           *Source.SourceFile;
+    ContextPtr:     *Types.Type; // *Context; null: no procedure has a context parameter
+    DefaultContext: Global;      // the Context with all default values; valid when ContextPtr is set
+    Procs:          [..] *Proc;
+    Globals:        [..] GlobalInfo;
+    Strings:        [..] string;
+    Aggregates:     [..] ConstAgg;
+    Libraries:      [..] Library;
+}
+
+init :: (m: *Module, file: *Source.SourceFile = null, allocator := context.Allocator) {
+    zeroBytes(cast(*u8) m, sizeOf(Module));
+    arenaInit(*m.Arena, 64 * KiB, allocator);
+    a := arenaAllocator(*m.Arena);
+    m.Alloc               = a;
+    m.File                = file;
+    m.Procs.Allocator     = a;
+    m.Globals.Allocator   = a;
+    m.Strings.Allocator   = a;
+    m.Aggregates.Allocator = a;
+    m.Libraries.Allocator = a;
+}
+
+destroy :: (m: *Module) {
+    if m == null  return;
+    arenaFree(*m.Arena);
+}
+
+// True for a #foreign procedure: a C function without blocks.
+isForeign :: (p: *Proc) -> bool {
+    return p.CName.Count > 0 && !p.Export;
+}
+
+// A #foreign procedure: a C function without blocks.
+makeForeignProc :: (m: *Module, name: string, cName: string, type: *Types.Type) -> *Proc, ProcRef {
+    p := new(Proc, m.Alloc);
+    p.Name  = name;
+    p.CName = cName;
+    p.Type  = type;
+    arrayAdd(*m.Procs, p);
+    return p, cast(ProcRef) (m.Procs.Count - 1);
+}
+
+// A procedure with one register for each parameter, the context and each by-reference result,
+// and one empty entry block.
+makeProc :: (m: *Module, name: string, type: *Types.Type) -> *Proc, ProcRef {
+    p := new(Proc, m.Alloc);
+    p.Name               = name;
+    p.Type               = type;
+    p.Slots.Allocator     = m.Alloc;
+    p.Scopes.Allocator    = m.Alloc;
+    p.RefParams.Allocator = m.Alloc;
+    p.DebugVars.Allocator = m.Alloc;
+    p.Blocks.Allocator    = m.Alloc;
+    p.RegTypes.Allocator  = m.Alloc;
+
+    for t: type.Params {
+        arrayAdd(*p.RegTypes, t);
+    }
+    if hasContextParam(m, type) {
+        arrayAdd(*p.RegTypes, m.ContextPtr);
+    }
+    for t, i: type.Results {
+        if resultByRef(type, i) {
+            arrayAdd(*p.RegTypes, t);
+        }
+    }
+    addBlock(p);
+    arrayAdd(*m.Procs, p);
+    return p, cast(ProcRef) (m.Procs.Count - 1);
+}
+
+addBlock :: (p: *Proc) -> BlockId {
+    b: Block;
+    b.Instrs.Allocator = p.Blocks.Allocator;
+    arrayAdd(*p.Blocks, b);
+    return cast(BlockId) (p.Blocks.Count - 1);
+}
+
+addSlot :: (p: *Proc, type: *Types.Type, name: string) -> Slot {
+    arrayAdd(*p.Slots, SlotInfo.{ Type = type, Name = name });
+    return cast(Slot) (p.Slots.Count - 1);
+}
+
+// A new scope inside parent.
+addScope :: (p: *Proc, parent: ScopeId, span: Source.Span) -> ScopeId {
+    arrayAdd(*p.Scopes, ScopeInfo.{ Parent = parent, Span = span });
+    return cast(ScopeId) p.Scopes.Count;
+}
+
+// A new inline scope inside parent for a #force_inline call at callSpan.
+addInlineScope :: (p: *Proc, parent: ScopeId, callSpan: Source.Span, info: InlineInfo) -> ScopeId {
+    inl := new(InlineInfo, p.Scopes.Allocator);
+    inl.* = info;
+    arrayAdd(*p.Scopes, ScopeInfo.{ Parent = parent, Span = callSpan, Inlined = inl });
+    return cast(ScopeId) p.Scopes.Count;
+}
+
+// The source file of instructions and variables in scope s of p.
+scopeFile :: (m: *Module, p: *Proc, s: ScopeId) -> *Source.SourceFile {
+    cur := cast(s64) s;
+    for cur > 0 {
+        info := p.Scopes[cur - 1];
+        if info.Inlined != null {
+            return ifx info.Inlined.File != null then info.Inlined.File else m.File;
+        }
+        cur = cast(s64) info.Parent;
+    }
+    return ifx p.File != null then p.File else m.File;
+}
+
+// The procedure type of the procedure (or inlined callee) that owns scope s.
+scopeProcType :: (p: *Proc, s: ScopeId) -> *Types.Type {
+    cur := cast(s64) s;
+    for cur > 0 {
+        info := p.Scopes[cur - 1];
+        if info.Inlined != null  return info.Inlined.Type;
+        cur = cast(s64) info.Parent;
+    }
+    return p.Type;
+}
+
+param :: (i: s64) -> Reg {
+    return cast(Reg) i;
+}
+
+// True when procedures of type t take the hidden context parameter.
+hasContextParam :: (m: *Module, t: *Types.Type) -> bool {
+    return m.ContextPtr != null && !Types.underlying(t).CCall;
+}
+
+// The hidden context parameter of p. Valid only when hasContextParam(m, p.Type).
+contextParam :: (p: *Proc) -> Reg {
+    return cast(Reg) p.Type.Params.Count;
+}
+
+// The largest parameter or result that a procedure which is not #c_call passes as a value.
+MAX_BY_VALUE_SIZE :: 16;
+
+// The result registers of a procedure that is not #c_call: RAX and RDX, XMM0 and XMM1.
+MAX_RESULT_INT_PARTS :: 2;
+MAX_RESULT_SSE_PARTS :: 2;
+
+// True when parameter i of procedures of type t is passed by reference.
+paramByRef :: (t: *Types.Type, i: s64) -> bool {
+    pt := Types.underlying(t);
+    return !pt.CCall && pt.Params[i].Size > MAX_BY_VALUE_SIZE;
+}
+
+// True when result i of procedures of type t is returned by reference.
+resultByRef :: (t: *Types.Type, i: s64) -> bool {
+    pt := Types.underlying(t);
+    if pt.CCall  return false;
+    freeInt: s64 = MAX_RESULT_INT_PARTS;
+    freeSse: s64 = MAX_RESULT_SSE_PARTS;
+    for r, k: pt.Results {
+        byRef := r.Size > MAX_BY_VALUE_SIZE;
+        if !byRef {
+            nInt, nSse := Types.partCounts(Types.partsOf(r));
+            if nInt <= freeInt && nSse <= freeSse {
+                freeInt -= nInt;
+                freeSse -= nSse;
+            } else {
+                byRef = true;
+            }
+        }
+        if k == i  return byRef;
+    }
+    return false;
+}
+
+// One register or stack value of the Seam ABI: an integer, a float or a pointer of a number of bits.
+AbiValueKind :: enum u8 {
+    Int;
+    Float;
+    Ptr;
+}
+
+AbiValue :: struct {
+    Kind: AbiValueKind;
+    Bits: s64;
+}
+
+AbiSignature :: struct {
+    Params:  [..] AbiValue;
+    Results: [..] AbiValue;
+}
+
+// True when procedures of types a and b, which are not #c_call, take their parameters and give their
+// results in the same registers and stack slots: a tail call from one to the other can reuse the frame.
+sameAbiSignature :: (a: *Types.Type, b: *Types.Type) -> bool {
+    mark := tempMark();
+    defer tempRewind(mark);
+    sa := computeAbiSignature(a, TEMP);
+    sb := computeAbiSignature(b, TEMP);
+    if sa.Params.Count != sb.Params.Count || sa.Results.Count != sb.Results.Count  return false;
+    for x, i: sa.Params {
+        if x.Kind != sb.Params[i].Kind || x.Bits != sb.Params[i].Bits  return false;
+    }
+    for x, i: sa.Results {
+        if x.Kind != sb.Results[i].Kind || x.Bits != sb.Results[i].Bits  return false;
+    }
+    return true;
+}
+
+computeAbiSignature :: (t: *Types.Type, allocator := context.Allocator) -> AbiSignature {
+    pt := Types.underlying(t);
+    sig: AbiSignature;
+    sig.Params.Allocator  = allocator;
+    sig.Results.Allocator = allocator;
+    for i: 0..<pt.Results.Count {
+        if resultByRef(t, i)  arrayAdd(*sig.Params, AbiValue.{ .Ptr, 64 });
+    }
+    for p, i: pt.Params {
+        if paramByRef(t, i) {
+            arrayAdd(*sig.Params, AbiValue.{ .Ptr, 64 });
+        } else {
+            appendAbiValues(*sig.Params, p);
+        }
+    }
+    for r, i: pt.Results {
+        if !resultByRef(t, i)  appendAbiValues(*sig.Results, r);
+    }
+    return sig;
+}
+
+byRefResultCount :: (t: *Types.Type) -> s64 {
+    n: s64 = 0;
+    pt := Types.underlying(t);
+    for i: 0..<pt.Results.Count {
+        if resultByRef(t, i)  n += 1;
+    }
+    return n;
+}
+
+// The results of procedures of type t that Ret and Call hold: the results not returned by reference.
+valueResults :: (t: *Types.Type, allocator := TEMP) -> [] *Types.Type {
+    pt := Types.underlying(t);
+    res: [..] *Types.Type;
+    res.Allocator = allocator;
+    for rt, i: pt.Results {
+        if !resultByRef(t, i)  arrayAdd(*res, rt);
+    }
+    return res[0..<res.Count];
+}
+
+// The hidden parameter of p with the address of result i. Valid only when resultByRef(p.Type, i).
+resultParam :: (m: *Module, p: *Proc, i: s64) -> Reg {
+    r := p.Type.Params.Count + (ifx hasContextParam(m, p.Type) then cast(s64) 1 else cast(s64) 0);
+    for k: 0..<i {
+        if resultByRef(p.Type, k)  r += 1;
+    }
+    return cast(Reg) r;
+}
+
+// True when parameter register r of p holds an address: a by-reference parameter or result.
+isAddrParam :: (m: *Module, p: *Proc, r: Reg) -> bool {
+    ri := cast(s64) r;
+    if ri < p.Type.Params.Count  return paramByRef(p.Type, ri);
+    ctxOff := p.Type.Params.Count + (ifx hasContextParam(m, p.Type) then cast(s64) 1 else cast(s64) 0);
+    return ri >= ctxOff && ri < paramCount(m, p);
+}
+
+// The number of parameter registers of p, with the context and the by-reference results.
+paramCount :: (m: *Module, p: *Proc) -> s64 {
+    return p.Type.Params.Count + (ifx hasContextParam(m, p.Type) then cast(s64) 1 else cast(s64) 0) + byRefResultCount(p.Type);
+}
+
+addGlobal :: (m: *Module, info: GlobalInfo) -> Global {
+    arrayAdd(*m.Globals, info);
+    return cast(Global) (m.Globals.Count - 1);
+}
+
+addString :: (m: *Module, s: string) -> StringRef {
+    arrayAdd(*m.Strings, s);
+    return cast(StringRef) (m.Strings.Count - 1);
+}
+
+addAggregate :: (m: *Module, type: *Types.Type, elems: [] Value, unionField: s64 = 0) -> AggRef {
+    cloned := cloneArgs(elems, m.Alloc);
+    arrayAdd(*m.Aggregates, ConstAgg.{ Type = type, Elems = cloned, UnionField = unionField });
+    return cast(AggRef) (m.Aggregates.Count - 1);
+}
+
+// Appends an instruction to a block. A result type gives it a new register.
+emit :: (p: *Proc, b: BlockId, instr: Instr) -> Reg {
+    i := instr;
+    i.Dst = NO_REG;
+    if hasResult(i) {
+        rt := ifx i.Op == .Cmp then Types.tBool else i.Type;
+        arrayAdd(*p.RegTypes, rt);
+        i.Dst = cast(Reg) (p.RegTypes.Count - 1);
+    }
+    if i.Args.Count > 0 {
+        i.Args = cloneArgs(i.Args, p.Blocks.Allocator);
+    }
+    arrayAdd(*p.Blocks[cast(s64) b].Instrs, i);
+    return i.Dst;
+}
+
+hasResult :: (i: Instr) -> bool {
+    if i.Op == {
+        case .Store, .AtomicStore, .Fence, .CpuRelax, .BoundsCheck, .SliceBoundsCheck, .ShiftCheck,
+             .CompilerReport, .CompilerCall, .CodeQuote, .Br, .BrIf, .Ret, .Unreachable;
+            return false;
+        case .Call;
+            return i.Type != null && i.Type != Types.tVoid;
+        case;
+            return true;
+    }
+}
+
+isTerminator :: (op: Op) -> bool {
+    return op == .Br || op == .BrIf || op == .Ret || op == .Unreachable;
+}
+
+#scope_file
+
+cloneArgs :: (args: [] Value, allocator: Allocator) -> [] Value {
+    if args.Count == 0 {
+        empty: [] Value;
+        return empty;
+    }
+    c := newArray(args.Count, Value, allocator);
+    for v, i: args  c[i] = v;
+    return c;
+}
+
+appendAbiValues :: (list: *[..] AbiValue, t: *Types.Type) {
+    u := Types.underlying(t);
+    if u.Kind == .Bool {
+        arrayAdd(list, AbiValue.{ .Int, 8 });
+    } else if u.Kind == .Int {
+        arrayAdd(list, AbiValue.{ .Int, u.Size * 8 });
+    } else if u.Kind == .Enum {
+        arrayAdd(list, AbiValue.{ .Int, u.Elem.Size * 8 });
+    } else if u.Kind == .RelativePtr {
+        arrayAdd(list, AbiValue.{ .Int, u.OffsetType.Size * 8 });
+    } else if u.Kind == .Float {
+        arrayAdd(list, AbiValue.{ .Float, u.Size * 8 });
+    } else if u.Kind == .Pointer || u.Kind == .Proc {
+        arrayAdd(list, AbiValue.{ .Ptr, 64 });
+    } else {
+        p := Types.partsOf(t);
+        for i: 0..<p.Count {
+            if p.Class[i] == .Integer {
+                arrayAdd(list, AbiValue.{ .Int, p.DataEnd[i] * 8 });
+            } else {
+                arrayAdd(list, AbiValue.{ .Float, ifx p.DataEnd[i] <= 4 then cast(s64) 32 else cast(s64) 64 });
+            }
+        }
+    }
+}

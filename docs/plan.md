@@ -218,18 +218,18 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Milestone: type layout and bitfield unit tests match `compiler-bootstrap` and `clang`
 
 4. **Semantic checker**
-   - [ ] Port `Check` (`check/`, ~21,800 lines) in focused files inside `compiler/modules/Check/`:
+   - [x] Port `Check` (`check/`, ~21,800 lines) in focused files inside `compiler/modules/Check/`:
      - [x] Module resolution, `Prelude` (`Memory`, `Rand`), `#import`, `#load`, `#scope_file` (via `FileSystem` interface)
      - [x] Out-of-order wait-and-resume solver and cycle detection
      - [x] Declarations, constants, folding, range checks, expressions, statements, `or_return`/`or_else`/`or_break`/`errdefer`, `#no_copy`, relative pointers, `using`
      - [x] Procedure and operator overloading, generics (`$T`, polymorphic structs, `#modify`, `#compiles`), `TypeInfo` and typed notes
      - [x] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#creates`/`#destroys`/`#borrows`, `#where`/`#exists`, `#signature`, `checkAllImplementations`
      - [x] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`
-     - [ ] Compile-time tooling: `seam expand`, `seam explain-call`, expansion-chain diagnostics
-   - [ ] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/`
+     - [x] Compile-time tooling: `seam expand`, `seam explain-call`, expansion-chain diagnostics
+   - [ ] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/` (72/72 non-`#run` `tests/run/` pass; 59/59 non-`#run` `tests/error/` match exit code; remaining `#run` tests await VM and remaining `tests/error/` golden wording diffs)
 
 5. **Seam IR and lowering**
-   - [ ] Port `IR` (`ir/`, ~2,820 lines): module, procedures, slots, blocks, typed registers, data globals with relocations, verifier and text printer
+   - [x] Port `IR` (`ir/`, ~2,820 lines): module, procedures, slots, blocks, typed registers, data globals with relocations, verifier and text printer
    - [ ] Port `Lower` (`lower/`, ~5,440 lines): full lowering, lazy `lowerRun`, in-place result construction, `defer`/`errdefer`, debug scopes and variables
    - [ ] Milestone: `seam ir` passes the IR verifier on all `tests/run/` and `seam-sketch/`
 

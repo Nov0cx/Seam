@@ -1,0 +1,1352 @@
+// IR verifier: checks block terminators, register dominance, data relocations and operand types (Apache 2.0 license, see LICENSE).
+
+// Verifies all invariants of a module. Returns ok == true when valid,
+// or an error message allocated in allocator when invalid.
+verify :: (m: *Module, allocator := context.Allocator) -> string, bool {
+    v := Verifier.{ M = m, Allocator = allocator };
+    mark := tempMark();
+    defer if allocator.Proc != TEMP.Proc  tempRewind(mark);
+
+    for g, i: m.Globals {
+        verifyGlobal(*v, i, g);
+    }
+    for p: m.Procs {
+        if !isForeign(p)  verifyProc(*v, p);
+    }
+    if v.ErrCount == 0  return "", true;
+    res := builderToString(*v.Errors, allocator);
+    builderFree(*v.Errors);
+    return res, false;
+}
+
+#scope_file
+
+MAX_VERIFY_ERRORS :: 20;
+
+Verifier :: struct {
+    M:        *Module;
+    Allocator: Allocator;
+    Errors:   StringBuilder;
+    ErrCount: s64;
+}
+
+ProcVerifier :: struct {
+    V:        *Verifier;
+    P:        *Proc;
+    DefCount: [] s64;
+    DefBlock: [] s64;
+    DefIndex: [] s64;
+    DefOp:    [] Op;
+    RpoIndex: [] s64;
+    Idom:     [] s64;
+}
+
+verror :: (v: *Verifier, format: string, args: ..Any) #cold {
+    if v.ErrCount >= MAX_VERIFY_ERRORS  return;
+    if v.ErrCount == 0  builderInit(*v.Errors, 256, v.Allocator);
+    v.ErrCount += 1;
+    formatToBuilder(*v.Errors, format, ..args);
+    builderAppendByte(*v.Errors, 10);
+}
+
+verifyGlobal :: (v: *Verifier, idx: s64, g: GlobalInfo) {
+    if g.Type == null || g.Type.Kind == .Void || g.Type.Kind == .Invalid {
+        verror(v, "global g% (%): invalid type", idx, g.Name);
+        return;
+    }
+    if g.Data != null {
+        verifyData(v, idx, g);
+        return;
+    }
+    if g.Value.Kind == .None  return;
+
+    if g.Value.Kind == {
+        case .Reg, .Slot;
+            verror(v, "global g% (%): initializer cannot reference a register or slot", idx, g.Name);
+        case .Global;
+            gv := cast(s64) g.Value.GlobalVal;
+            if gv >= v.M.Globals.Count {
+                verror(v, "global g% (%): initializer global g% out of range", idx, g.Name, gv);
+                return;
+            }
+            pv := ProcVerifier.{ V = v };
+            if !checkValue(*pv, g.Value, g.Type) {
+                verror(v, "global g% (%): initializer type does not match %", idx, g.Name, typeStr(g.Type));
+            }
+        case .ProcRef;
+            pr := cast(s64) g.Value.ProcVal;
+            if pr >= v.M.Procs.Count {
+                verror(v, "global g% (%): initializer proc ref % out of range", idx, g.Name, pr);
+                return;
+            }
+            pv := ProcVerifier.{ V = v };
+            if !checkValue(*pv, g.Value, g.Type) {
+                verror(v, "global g% (%): initializer type does not match %", idx, g.Name, typeStr(g.Type));
+            }
+        case .StringRef;
+            sr := cast(s64) g.Value.StringVal;
+            if sr >= v.M.Strings.Count {
+                verror(v, "global g% (%): initializer string str% out of range", idx, g.Name, sr);
+                return;
+            }
+            pv := ProcVerifier.{ V = v };
+            if !checkValue(*pv, g.Value, g.Type) {
+                verror(v, "global g% (%): initializer type does not match %", idx, g.Name, typeStr(g.Type));
+            }
+        case .AggRef;
+            verifyAggRef(v, idx, g.Name, g.Value.AggVal, g.Type);
+        case .ConstInt, .ConstFloat, .Zero;
+            pv := ProcVerifier.{ V = v };
+            if !checkValue(*pv, g.Value, g.Type) {
+                verror(v, "global g% (%): initializer type does not match %", idx, g.Name, typeStr(g.Type));
+            }
+    }
+}
+
+verifyData :: (v: *Verifier, idx: s64, g: GlobalInfo) {
+    if g.Value.Kind != .None {
+        verror(v, "global g% (%): global has both an initializer value and data", idx, g.Name);
+    }
+    if g.Data.Bytes.Count != g.Type.Size {
+        verror(v, "global g% (%): data has % bytes, expected %", idx, g.Name, g.Data.Bytes.Count, g.Type.Size);
+        return;
+    }
+    end: s64 = 0;
+    for r, i: g.Data.Relocs {
+        if r.Offset < end || (r.Offset % Types.POINTER_SIZE) != 0 || r.Offset + Types.POINTER_SIZE > g.Data.Bytes.Count {
+            verror(v, "global g% (%): relocation % at offset % is not aligned, in order and in range", idx, g.Name, i, r.Offset);
+            continue;
+        }
+        end = r.Offset + Types.POINTER_SIZE;
+        if r.Target.Kind == .Global {
+            t := cast(s64) r.Target.GlobalVal;
+            if t >= v.M.Globals.Count {
+                verror(v, "global g% (%): relocation % target g% out of range", idx, g.Name, i, t);
+            } else if r.Addend < 0 || r.Addend > v.M.Globals[t].Type.Size {
+                verror(v, "global g% (%): relocation % addend % is outside g%", idx, g.Name, i, r.Addend, t);
+            }
+        } else if r.Target.Kind == .ProcRef {
+            t := cast(s64) r.Target.ProcVal;
+            if t >= v.M.Procs.Count {
+                verror(v, "global g% (%): relocation % target proc % out of range", idx, g.Name, i, t);
+            } else if r.Addend != 0 {
+                verror(v, "global g% (%): relocation % to a procedure has an addend", idx, g.Name, i);
+            }
+        } else {
+            verror(v, "global g% (%): relocation % target must be a global or a procedure", idx, g.Name, i);
+        }
+    }
+}
+
+verifyAggRef :: (v: *Verifier, idx: s64, gname: string, ref: AggRef, expected: *Types.Type) {
+    ri := cast(s64) ref;
+    if ri >= v.M.Aggregates.Count {
+        verror(v, "global g% (%): initializer aggregate agg% out of range", idx, gname, ri);
+        return;
+    }
+    agg := v.M.Aggregates[ri];
+    au  := Types.underlying(agg.Type);
+    eu  := Types.underlying(expected);
+    if au != eu {
+        verror(v, "global g% (%): aggregate type % does not match %", idx, gname, typeStr(agg.Type), typeStr(expected));
+        return;
+    }
+    pv := ProcVerifier.{ V = v };
+    if au.Kind == .Struct {
+        if agg.Elems.Count != au.Fields.Count {
+            verror(v, "global g% (%): struct aggregate has % elements, expected %", idx, gname, agg.Elems.Count, au.Fields.Count);
+            return;
+        }
+        for elem, i: agg.Elems {
+            ft := au.Fields[i].Type;
+            if elem.Kind == .AggRef {
+                verifyAggRef(v, idx, gname, elem.AggVal, ft);
+            } else if !checkValue(*pv, elem, ft) {
+                verror(v, "global g% (%): struct field % initializer does not match %", idx, gname, i, typeStr(ft));
+            }
+        }
+    } else if au.Kind == .Array {
+        if agg.Elems.Count != au.Len {
+            verror(v, "global g% (%): array aggregate has % elements, expected %", idx, gname, agg.Elems.Count, au.Len);
+            return;
+        }
+        for elem, i: agg.Elems {
+            if elem.Kind == .AggRef {
+                verifyAggRef(v, idx, gname, elem.AggVal, au.Elem);
+            } else if !checkValue(*pv, elem, au.Elem) {
+                verror(v, "global g% (%): array element % initializer does not match %", idx, gname, i, typeStr(au.Elem));
+            }
+        }
+    } else if au.Kind == .Union {
+        if agg.Elems.Count > 1 {
+            verror(v, "global g% (%): union aggregate has % elements, expected at most 1", idx, gname, agg.Elems.Count);
+        } else if agg.Elems.Count == 1 {
+            if agg.UnionField < 0 || agg.UnionField >= au.Fields.Count {
+                verror(v, "global g% (%): union field index % out of range", idx, gname, agg.UnionField);
+            } else {
+                ft := au.Fields[agg.UnionField].Type;
+                if agg.Elems[0].Kind == .AggRef {
+                    verifyAggRef(v, idx, gname, agg.Elems[0].AggVal, ft);
+                } else if !checkValue(*pv, agg.Elems[0], ft) {
+                    verror(v, "global g% (%): union field initializer does not match %", idx, gname, typeStr(ft));
+                }
+            }
+        }
+    } else if au.Kind == .Slice {
+        if agg.Elems.Count != 2 {
+            verror(v, "global g% (%): slice aggregate has % elements, expected 2", idx, gname, agg.Elems.Count);
+            return;
+        }
+        if !checkValue(*pv, agg.Elems[0], Types.tVoid) {
+            e0 := agg.Elems[0];
+            if e0.Kind != .Zero {
+                if e0.Kind == .Global {
+                    gi := cast(s64) e0.GlobalVal;
+                    if gi >= v.M.Globals.Count {
+                        verror(v, "global g% (%): slice data global out of range", idx, gname);
+                    } else {
+                        gt := Types.underlying(v.M.Globals[gi].Type);
+                        if gt != Types.underlying(au.Elem) && !(gt.Kind == .Array && Types.underlying(gt.Elem) == Types.underlying(au.Elem)) {
+                            verror(v, "global g% (%): slice data global does not match element type %", idx, gname, typeStr(au.Elem));
+                        }
+                    }
+                } else if e0.Kind != .ConstInt || !Types.s128IsZero(e0.IntVal) {
+                    verror(v, "global g% (%): invalid slice data initializer", idx, gname);
+                }
+            }
+        }
+        if !checkValue(*pv, agg.Elems[1], Types.tS64) {
+            verror(v, "global g% (%): slice count initializer must be s64", idx, gname);
+        }
+    } else {
+        verror(v, "global g% (%): invalid aggregate type %", idx, gname, typeStr(agg.Type));
+    }
+}
+
+verifyProc :: (v: *Verifier, p: *Proc) {
+    if p.Type == null || p.Type.Kind != .Proc {
+        verror(v, "proc %: invalid procedure type", p.Name);
+        return;
+    }
+    if p.Blocks.Count == 0 {
+        verror(v, "proc %: has no blocks", p.Name);
+        return;
+    }
+    scopesOk := true;
+    for s, i: p.Scopes {
+        if cast(s64) s.Parent > i {
+            verror(v, "proc %: the parent of scope % is not an earlier scope", p.Name, i + 1);
+            scopesOk = false;
+        }
+        if s.Inlined != null {
+            if s.Inlined.Type == null || s.Inlined.Type.Kind != .Proc {
+                verror(v, "proc %: inline scope % has invalid callee type", p.Name, i + 1);
+                scopesOk = false;
+            }
+            if s.Inlined.HasCallee {
+                ci := cast(s64) s.Inlined.Callee;
+                if ci >= v.M.Procs.Count || isForeign(v.M.Procs[ci]) {
+                    verror(v, "proc %: inline scope % has invalid callee %", p.Name, i + 1, ci);
+                }
+            }
+        }
+    }
+    for s, i: p.Slots {
+        if s.Type == null || s.Type.Kind == .Void || s.Type.Kind == .Invalid {
+            verror(v, "proc %: slot s% has invalid type", p.Name, i);
+        }
+        if cast(s64) s.Scope > p.Scopes.Count {
+            verror(v, "proc %: slot s% has an invalid scope or parameter number", p.Name, i);
+        } else if scopesOk && s.Arg > scopeProcType(p, s.Scope).Params.Count {
+            verror(v, "proc %: slot s% has an invalid scope or parameter number", p.Name, i);
+        }
+    }
+    for r: p.RefParams {
+        if r.Index >= p.Type.Params.Count || !paramByRef(p.Type, r.Index) || cast(s64) r.Info.Scope > p.Scopes.Count {
+            verror(v, "proc %: invalid by-reference parameter %", p.Name, r.Index);
+        }
+    }
+    for dv, i: p.DebugVars {
+        if dv.Info.Type == null || dv.Info.Type.Kind == .Void || dv.Info.Type.Kind == .Invalid {
+            verror(v, "proc %: debug variable % (%) has invalid type", p.Name, i, dv.Info.Name);
+        }
+        if cast(s64) dv.Info.Scope > p.Scopes.Count {
+            verror(v, "proc %: debug variable % (%) has invalid scope %", p.Name, i, dv.Info.Name, cast(s64) dv.Info.Scope);
+        }
+        if dv.Base.Kind == .Slot {
+            if cast(s64) dv.Base.SlotVal >= p.Slots.Count {
+                verror(v, "proc %: debug variable % (%) base slot s% out of range", p.Name, i, dv.Info.Name, cast(u32) dv.Base.SlotVal);
+            }
+        } else if dv.Base.Kind == .Reg {
+            if cast(s64) dv.Base.RegVal >= p.RegTypes.Count {
+                verror(v, "proc %: debug variable % (%) base reg r% out of range", p.Name, i, dv.Info.Name, cast(u32) dv.Base.RegVal);
+            }
+        } else if dv.Base.Kind == .Global {
+            if cast(s64) dv.Base.GlobalVal >= v.M.Globals.Count {
+                verror(v, "proc %: debug variable % (%) base global g% out of range", p.Name, i, dv.Info.Name, cast(u32) dv.Base.GlobalVal);
+            }
+        } else {
+            verror(v, "proc %: debug variable % (%) has invalid base", p.Name, i, dv.Info.Name);
+        }
+    }
+    for block, bi: p.Blocks {
+        for instr: block.Instrs {
+            if cast(s64) instr.Scope > p.Scopes.Count {
+                verror(v, "proc %, b%: invalid scope %", p.Name, bi, cast(s64) instr.Scope);
+            }
+        }
+    }
+
+    pCount := paramCount(v.M, p);
+    if p.RegTypes.Count < pCount {
+        verror(v, "proc %: fewer register types (%) than parameters (%)", p.Name, p.RegTypes.Count, pCount);
+        return;
+    }
+    for t, i: p.Type.Params {
+        if p.RegTypes[i] != t {
+            verror(v, "proc %: parameter r% type does not match signature", p.Name, i);
+        }
+    }
+    if hasContextParam(v.M, p.Type) && p.RegTypes[cast(s64) contextParam(p)] != v.M.ContextPtr {
+        verror(v, "proc %: context parameter r% must have type %", p.Name, cast(u32) contextParam(p), typeStr(v.M.ContextPtr));
+    }
+    for t, i: p.Type.Results {
+        if resultByRef(p.Type, i) && p.RegTypes[cast(s64) resultParam(v.M, p, i)] != t {
+            verror(v, "proc %: result address r% type does not match signature", p.Name, cast(u32) resultParam(v.M, p, i));
+        }
+    }
+
+    pv := ProcVerifier.{
+        V        = v,
+        P        = p,
+        DefCount = newArray(p.RegTypes.Count, s64, TEMP),
+        DefBlock = newArray(p.RegTypes.Count, s64, TEMP),
+        DefIndex = newArray(p.RegTypes.Count, s64, TEMP),
+        DefOp    = newArray(p.RegTypes.Count, Op, TEMP),
+    };
+
+    // Parameters are defined at entry of b0, before instruction 0.
+    for i: 0..<pCount {
+        pv.DefCount[i] = 1;
+        pv.DefBlock[i] = 0;
+        pv.DefIndex[i] = -1;
+    }
+
+    // Pass 1: block terminators, branch targets and register definitions.
+    termOk := true;
+    for block, bi: p.Blocks {
+        if block.Instrs.Count == 0 {
+            verror(v, "proc %, b%: empty block (missing terminator)", p.Name, bi);
+            termOk = false;
+            continue;
+        }
+        last := block.Instrs.Count - 1;
+        for instr, ii: block.Instrs {
+            if ii < last && isTerminator(instr.Op) {
+                verror(v, "proc %, b%[%]: instruction after terminator", p.Name, bi, ii);
+                termOk = false;
+            }
+            if ii == last && !isTerminator(instr.Op) {
+                verror(v, "proc %, b%: block does not end with a terminator", p.Name, bi);
+                termOk = false;
+            }
+            if instr.Op == .Br {
+                if cast(s64) instr.ThenBlock >= p.Blocks.Count {
+                    verror(v, "proc %, b%[%]: branch target b% out of range", p.Name, bi, ii, cast(u32) instr.ThenBlock);
+                    termOk = false;
+                }
+            } else if instr.Op == .BrIf {
+                if cast(s64) instr.ThenBlock >= p.Blocks.Count {
+                    verror(v, "proc %, b%[%]: branch target b% out of range", p.Name, bi, ii, cast(u32) instr.ThenBlock);
+                    termOk = false;
+                }
+                if cast(s64) instr.ElseBlock >= p.Blocks.Count {
+                    verror(v, "proc %, b%[%]: branch target b% out of range", p.Name, bi, ii, cast(u32) instr.ElseBlock);
+                    termOk = false;
+                }
+            }
+
+            wantsDst := hasResult(instr);
+            if wantsDst && instr.Dst == NO_REG {
+                verror(v, "proc %, b%[%]: % requires a destination register", p.Name, bi, ii, opName(instr.Op));
+            } else if !wantsDst && instr.Dst != NO_REG {
+                verror(v, "proc %, b%[%]: % must not write a register", p.Name, bi, ii, opName(instr.Op));
+            }
+            if instr.Dst != NO_REG {
+                r := cast(s64) instr.Dst;
+                if r >= p.RegTypes.Count {
+                    verror(v, "proc %, b%[%]: destination r% out of range", p.Name, bi, ii, r);
+                    continue;
+                }
+                pv.DefCount[r] += 1;
+                if pv.DefCount[r] == 1 {
+                    pv.DefBlock[r] = bi;
+                    pv.DefIndex[r] = ii;
+                    pv.DefOp[r]    = instr.Op;
+                } else {
+                    verror(v, "proc %, b%[%]: register r% is written more than once", p.Name, bi, ii, r);
+                }
+                expectedReg := ifx instr.Op == .Cmp then Types.tBool else instr.Type;
+                if p.RegTypes[r] != expectedReg {
+                    verror(v, "proc %, b%[%]: register r% type does not match instruction", p.Name, bi, ii, r);
+                }
+            }
+        }
+    }
+
+    for count, r: pv.DefCount {
+        if count == 0 {
+            verror(v, "proc %: register r% is never written", p.Name, r);
+        }
+    }
+
+    if termOk  computeDominators(*pv);
+
+    // Pass 2: dominance of register uses and instruction operand types.
+    for block, bi: p.Blocks {
+        for instr, ii: block.Instrs {
+            verifyInstr(*pv, bi, ii, instr, termOk);
+        }
+    }
+}
+
+DomFrame :: struct {
+    Block: s64;
+    State: u8;
+}
+
+// Cooper-Harvey-Kennedy iterative dominator algorithm over reachable blocks.
+computeDominators :: (pv: *ProcVerifier) {
+    p := pv.P;
+    n := p.Blocks.Count;
+
+    pv.RpoIndex = newArray(n, s64, TEMP);
+    for i: 0..<n  pv.RpoIndex[i] = -1;
+
+    visited := newArray(n, bool, TEMP);
+    post: [..] s64;
+    post.Allocator = TEMP;
+    stack: [..] DomFrame;
+    stack.Allocator = TEMP;
+
+    visited[0] = true;
+    arrayAdd(*stack, DomFrame.{ 0, 0 });
+    for stack.Count > 0 {
+        top  := *stack[stack.Count - 1];
+        b    := top.Block;
+        last := p.Blocks[b].Instrs[p.Blocks[b].Instrs.Count - 1];
+        next: s64 = -1;
+        if last.Op == .Br {
+            if top.State == 0 {
+                top.State = 1;
+                next = cast(s64) last.ThenBlock;
+            }
+        } else if last.Op == .BrIf {
+            if top.State == 0 {
+                top.State = 1;
+                next = cast(s64) last.ThenBlock;
+            } else if top.State == 1 {
+                top.State = 2;
+                next = cast(s64) last.ElseBlock;
+            }
+        }
+        if next >= 0 {
+            if !visited[next] {
+                visited[next] = true;
+                arrayAdd(*stack, DomFrame.{ next, 0 });
+            }
+        } else {
+            arrayAdd(*post, b);
+            stack.Count -= 1;
+        }
+    }
+
+    rpo := newArray(post.Count, s64, TEMP);
+    for i: 0..<post.Count {
+        b := post[post.Count - 1 - i];
+        rpo[i] = b;
+        pv.RpoIndex[b] = i;
+    }
+
+    preds := newArray(n, [..] s64, TEMP);
+    for i: 0..<n  preds[i].Allocator = TEMP;
+    for b: rpo {
+        last := p.Blocks[b].Instrs[p.Blocks[b].Instrs.Count - 1];
+        if last.Op == .Br {
+            arrayAdd(*preds[cast(s64) last.ThenBlock], b);
+        } else if last.Op == .BrIf {
+            arrayAdd(*preds[cast(s64) last.ThenBlock], b);
+            if last.ElseBlock != last.ThenBlock {
+                arrayAdd(*preds[cast(s64) last.ElseBlock], b);
+            }
+        }
+    }
+
+    pv.Idom = newArray(n, s64, TEMP);
+    for i: 0..<n  pv.Idom[i] = -1;
+    pv.Idom[0] = 0;
+
+    changed := true;
+    for changed {
+        changed = false;
+        for ri: 1..<rpo.Count {
+            b := rpo[ri];
+            newIdom: s64 = -1;
+            for pred: preds[b] {
+                if pv.Idom[pred] == -1  continue;
+                if newIdom == -1 {
+                    newIdom = pred;
+                } else {
+                    newIdom = domIntersect(pv.RpoIndex, pv.Idom, pred, newIdom);
+                }
+            }
+            if pv.Idom[b] != newIdom {
+                pv.Idom[b] = newIdom;
+                changed = true;
+            }
+        }
+    }
+}
+
+domIntersect :: (rpoIndex: [] s64, idom: [] s64, b1: s64, b2: s64) -> s64 {
+    f1 := b1;
+    f2 := b2;
+    for f1 != f2 {
+        for rpoIndex[f1] > rpoIndex[f2]  f1 = idom[f1];
+        for rpoIndex[f2] > rpoIndex[f1]  f2 = idom[f2];
+    }
+    return f1;
+}
+
+// True when block a dominates block b. Every block dominates an unreachable block.
+dominates :: (pv: *ProcVerifier, a: s64, b: s64) -> bool {
+    if pv.RpoIndex[b] == -1  return true;
+    if pv.RpoIndex[a] == -1  return false;
+    cur := b;
+    for cur != a {
+        if cur == 0  return false;
+        cur = pv.Idom[cur];
+    }
+    return true;
+}
+
+verifyInstr :: (pv: *ProcVerifier, bi: s64, ii: s64, instr: Instr, checkDom: bool) {
+    v := pv.V;
+    p := pv.P;
+
+    refsOk := true;
+    for arg: instr.Args {
+        if arg.Kind == .None {
+            verror(v, "proc %, b%[%]: nil operand in %", p.Name, bi, ii, opName(instr.Op));
+            refsOk = false;
+            continue;
+        }
+        if arg.Kind == {
+            case .Reg;
+                r := cast(s64) arg.RegVal;
+                if r >= p.RegTypes.Count {
+                    verror(v, "proc %, b%[%]: register r% out of range", p.Name, bi, ii, r);
+                    refsOk = false;
+                } else if pv.DefCount[r] == 0 {
+                    refsOk = false; // already reported in pass 1
+                } else if pv.DefBlock[r] == bi {
+                    if pv.DefIndex[r] >= ii {
+                        verror(v, "proc %, b%[%]: register r% used before it is written", p.Name, bi, ii, r);
+                    }
+                } else if checkDom && !dominates(pv, pv.DefBlock[r], bi) {
+                    verror(v, "proc %, b%[%]: register r% defined in b% does not dominate b%", p.Name, bi, ii, r, pv.DefBlock[r], bi);
+                }
+            case .Slot;
+                if cast(s64) arg.SlotVal >= p.Slots.Count {
+                    verror(v, "proc %, b%[%]: slot s% out of range", p.Name, bi, ii, cast(u32) arg.SlotVal);
+                    refsOk = false;
+                }
+            case .Global;
+                if cast(s64) arg.GlobalVal >= v.M.Globals.Count {
+                    verror(v, "proc %, b%[%]: global g% out of range", p.Name, bi, ii, cast(u32) arg.GlobalVal);
+                    refsOk = false;
+                }
+            case .ProcRef;
+                if cast(s64) arg.ProcVal >= v.M.Procs.Count {
+                    verror(v, "proc %, b%[%]: proc ref % out of range", p.Name, bi, ii, cast(u32) arg.ProcVal);
+                    refsOk = false;
+                }
+            case .StringRef;
+                if cast(s64) arg.StringVal >= v.M.Strings.Count {
+                    verror(v, "proc %, b%[%]: string str% out of range", p.Name, bi, ii, cast(u32) arg.StringVal);
+                    refsOk = false;
+                }
+            case .AggRef;
+                verror(v, "proc %, b%[%]: aggregate constant agg% cannot be used in an instruction", p.Name, bi, ii, cast(u32) arg.AggVal);
+                refsOk = false;
+            case .ConstInt, .ConstFloat, .Zero;
+        }
+    }
+    if !refsOk  return;
+
+    if instr.Op == {
+        case .Add, .Sub, .Mul, .DivS, .DivU, .DivF, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
+            if !expectArgs(pv, bi, ii, instr, 2) || !expectType(pv, bi, ii, instr)  return;
+            base := intBase(instr.Type);
+            validType := false;
+            if instr.Op == .Add || instr.Op == .Sub || instr.Op == .Mul {
+                validType = base.Kind == .Int || base.Kind == .Float;
+            } else if instr.Op == .DivF {
+                validType = base.Kind == .Float;
+            } else if instr.Op == .DivS || instr.Op == .RemS || instr.Op == .ShrS {
+                validType = base.Kind == .Int && base.Signed;
+            } else if instr.Op == .DivU || instr.Op == .RemU || instr.Op == .ShrU {
+                validType = base.Kind == .Int && !base.Signed;
+            } else {
+                validType = base.Kind == .Int;
+            }
+            if !validType {
+                verror(v, "proc %, b%[%]: % does not accept type %", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+            }
+            if !checkValue(pv, instr.Args[0], instr.Type) || !checkValue(pv, instr.Args[1], instr.Type) {
+                verror(v, "proc %, b%[%]: % operand type does not match %", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+            }
+
+        case .Neg, .Not;
+            if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+            base := intBase(instr.Type);
+            validType := ifx instr.Op == .Neg then (base.Kind == .Int || base.Kind == .Float) else (base.Kind == .Int || base.Kind == .Bool);
+            if !validType {
+                verror(v, "proc %, b%[%]: % does not accept type %", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+            }
+            if !checkValue(pv, instr.Args[0], instr.Type) {
+                verror(v, "proc %, b%[%]: % operand type does not match %", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+            }
+
+        case .Cmp;
+            if !expectArgs(pv, bi, ii, instr, 2) || !expectType(pv, bi, ii, instr)  return;
+            base := intBase(instr.Type);
+            validType := false;
+            if instr.Cmp == .Eq || instr.Cmp == .Ne {
+                validType = base.Kind == .Int || base.Kind == .Float || base.Kind == .Bool || base.Kind == .Pointer || base.Kind == .Proc || base.Kind == .String;
+            } else if instr.Cmp == .LtS || instr.Cmp == .LeS || instr.Cmp == .GtS || instr.Cmp == .GeS {
+                validType = base.Kind == .Int && base.Signed;
+            } else if instr.Cmp == .LtU || instr.Cmp == .LeU || instr.Cmp == .GtU || instr.Cmp == .GeU {
+                validType = (base.Kind == .Int && !base.Signed) || base.Kind == .String;
+            } else {
+                validType = base.Kind == .Float;
+            }
+            if !validType {
+                verror(v, "proc %, b%[%]: cmp % does not accept type %", p.Name, bi, ii, cmpName(instr.Cmp), typeStr(instr.Type));
+            }
+            if !checkValue(pv, instr.Args[0], instr.Type) || !checkValue(pv, instr.Args[1], instr.Type) {
+                verror(v, "proc %, b%[%]: cmp operand type does not match %", p.Name, bi, ii, typeStr(instr.Type));
+            }
+
+        case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .PtrCast;
+            verifyConv(pv, bi, ii, instr);
+
+        case .Load;
+            if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+            pointee, isAddr := addressPointee(pv, instr.Args[0]);
+            if !isAddr {
+                verror(v, "proc %, b%[%]: load operand is not an address", p.Name, bi, ii);
+            } else if Types.underlying(pointee) != Types.underlying(instr.Type) {
+                verror(v, "proc %, b%[%]: load type % does not match address type %", p.Name, bi, ii, typeStr(instr.Type), typeStr(pointee));
+            }
+
+        case .Store;
+            if !expectArgs(pv, bi, ii, instr, 2) || !expectType(pv, bi, ii, instr)  return;
+            pointee, isAddr := addressPointee(pv, instr.Args[0]);
+            if !isAddr {
+                verror(v, "proc %, b%[%]: store target is not an address", p.Name, bi, ii);
+            } else if Types.underlying(pointee) != Types.underlying(instr.Type) {
+                verror(v, "proc %, b%[%]: store type % does not match address type %", p.Name, bi, ii, typeStr(instr.Type), typeStr(pointee));
+            }
+            if !checkValue(pv, instr.Args[1], instr.Type) {
+                verror(v, "proc %, b%[%]: store value type does not match %", p.Name, bi, ii, typeStr(instr.Type));
+            }
+
+        case .AtomicLoad, .AtomicStore, .AtomicRMW, .AtomicCmpxchg;
+            verifyAtomic(pv, bi, ii, instr);
+
+        case .Fence;
+            if !expectArgs(pv, bi, ii, instr, 0)  return;
+            if instr.Order == .Relaxed {
+                verror(v, "proc %, b%[%]: fence cannot be relaxed", p.Name, bi, ii);
+            }
+
+        case .CpuRelax;
+            expectArgs(pv, bi, ii, instr, 0);
+
+        case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs;
+            if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+            if Types.underlying(instr.Type).Kind != .Float {
+                verror(v, "proc %, b%[%]: % expects a float type, got %", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+                return;
+            }
+            if !checkValue(pv, instr.Args[0], instr.Type) {
+                verror(v, "proc %, b%[%]: % argument type does not match %", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+            }
+
+        case .MathFma;
+            if !expectArgs(pv, bi, ii, instr, 3) || !expectType(pv, bi, ii, instr)  return;
+            if Types.underlying(instr.Type).Kind != .Float {
+                verror(v, "proc %, b%[%]: math_fma expects a float type, got %", p.Name, bi, ii, typeStr(instr.Type));
+                return;
+            }
+            for arg: instr.Args {
+                if !checkValue(pv, arg, instr.Type) {
+                    verror(v, "proc %, b%[%]: math_fma argument type does not match %", p.Name, bi, ii, typeStr(instr.Type));
+                }
+            }
+
+        case .FieldAddr;
+            if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+            base, isAddr := addressPointee(pv, instr.Args[0]);
+            if !isAddr {
+                verror(v, "proc %, b%[%]: field_addr base is not an address", p.Name, bi, ii);
+                return;
+            }
+            verifyFieldType(pv, bi, ii, "field_addr", base, instr.Index, instr.Type);
+
+        case .IndexAddr;
+            if !expectArgs(pv, bi, ii, instr, 2) || !expectType(pv, bi, ii, instr)  return;
+            base, isAddr := addressPointee(pv, instr.Args[0]);
+            if !isAddr {
+                verror(v, "proc %, b%[%]: index_addr base is not an address", p.Name, bi, ii);
+            } else {
+                bu := Types.underlying(base);
+                if bu != Types.underlying(instr.Type) && !(bu.Kind == .Array && Types.underlying(bu.Elem) == Types.underlying(instr.Type)) {
+                    verror(v, "proc %, b%[%]: index_addr type % does not match base %", p.Name, bi, ii, typeStr(instr.Type), typeStr(base));
+                }
+            }
+            if !checkValue(pv, instr.Args[1], Types.tS64) {
+                verror(v, "proc %, b%[%]: index_addr index must be 64-bit integer", p.Name, bi, ii);
+            }
+
+        case .Extract;
+            if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+            base, hasType := directValueType(pv, instr.Args[0]);
+            if !hasType {
+                verror(v, "proc %, b%[%]: extract operand has no aggregate type", p.Name, bi, ii);
+                return;
+            }
+            bu := Types.underlying(base);
+            if bu.Kind == .Tuple {
+                if instr.Index < 0 || instr.Index >= bu.Results.Count {
+                    verror(v, "proc %, b%[%]: extract index % out of range", p.Name, bi, ii, instr.Index);
+                } else if bu.Results[instr.Index] != instr.Type {
+                    verror(v, "proc %, b%[%]: extract type % does not match tuple element %", p.Name, bi, ii, typeStr(instr.Type), typeStr(bu.Results[instr.Index]));
+                }
+            } else if bu.Kind == .String || bu.Kind == .Slice || bu.Kind == .DynamicArray {
+                verifyFieldType(pv, bi, ii, "extract", bu, instr.Index, instr.Type);
+            } else {
+                verror(v, "proc %, b%[%]: cannot extract from %", p.Name, bi, ii, typeStr(base));
+            }
+
+        case .MakeTuple;
+            if instr.Type == null || instr.Type.Kind != .Tuple {
+                verror(v, "proc %, b%[%]: make_tuple type must be a tuple", p.Name, bi, ii);
+                return;
+            }
+            if instr.Args.Count != instr.Type.Results.Count {
+                verror(v, "proc %, b%[%]: make_tuple has % arguments, expected %", p.Name, bi, ii, instr.Args.Count, instr.Type.Results.Count);
+                return;
+            }
+            for arg, ai: instr.Args {
+                if !checkValue(pv, arg, instr.Type.Results[ai]) {
+                    verror(v, "proc %, b%[%]: make_tuple element % does not match %", p.Name, bi, ii, ai, typeStr(instr.Type.Results[ai]));
+                }
+            }
+
+        case .Call;
+            verifyCall(pv, bi, ii, instr);
+
+        case .BoundsCheck;
+            if !expectArgs(pv, bi, ii, instr, 2) || !expectType(pv, bi, ii, instr)  return;
+            if instr.Type != Types.tS64 {
+                verror(v, "proc %, b%[%]: bounds_check type must be s64", p.Name, bi, ii);
+            }
+            if !checkValue(pv, instr.Args[0], Types.tS64) || !checkValue(pv, instr.Args[1], Types.tS64) {
+                verror(v, "proc %, b%[%]: bounds_check operands must be 64-bit integers", p.Name, bi, ii);
+            }
+
+        case .SliceBoundsCheck;
+            if (instr.Args.Count != 2 && instr.Args.Count != 3) || !expectType(pv, bi, ii, instr) {
+                if instr.Args.Count != 2 && instr.Args.Count != 3 {
+                    verror(v, "proc %, b%[%]: slice_bounds_check expects 2 or 3 operands, got %", p.Name, bi, ii, instr.Args.Count);
+                }
+                return;
+            }
+            if instr.Type != Types.tS64 {
+                verror(v, "proc %, b%[%]: slice_bounds_check type must be s64", p.Name, bi, ii);
+            }
+            for arg: instr.Args {
+                if !checkValue(pv, arg, Types.tS64) {
+                    verror(v, "proc %, b%[%]: slice_bounds_check operands must be 64-bit integers", p.Name, bi, ii);
+                }
+            }
+
+        case .ShiftCheck;
+            if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+            if intBase(instr.Type).Kind != .Int {
+                verror(v, "proc %, b%[%]: shift_check count type % is not an integer", p.Name, bi, ii, typeStr(instr.Type));
+            }
+            if !checkValue(pv, instr.Args[0], instr.Type) {
+                verror(v, "proc %, b%[%]: shift_check operand does not match %", p.Name, bi, ii, typeStr(instr.Type));
+            }
+            if instr.Index != 8 && instr.Index != 16 && instr.Index != 32 && instr.Index != 64 {
+                verror(v, "proc %, b%[%]: shift_check bit width % is invalid", p.Name, bi, ii, instr.Index);
+            }
+
+        case .CompilerReport;
+            if instr.Args.Count != 4 || !checkValue(pv, instr.Args[0], Types.tString) || !checkValue(pv, instr.Args[1], Types.tString) || !checkValue(pv, instr.Args[2], Types.tS64) || !checkValue(pv, instr.Args[3], Types.tS64) {
+                verror(v, "proc %, b%[%]: compiler_report expects message, file, line and column", p.Name, bi, ii);
+            }
+
+        case .CodeQuote;
+            if instr.Index <= 0 || instr.Args.Count == 0 {
+                verror(v, "proc %, b%[%]: code_quote needs a template and a result address", p.Name, bi, ii);
+            }
+            for arg: instr.Args {
+                _, ok := addressPointee(pv, arg);
+                if !ok {
+                    verror(v, "proc %, b%[%]: code_quote operands must be addresses", p.Name, bi, ii);
+                    break;
+                }
+            }
+
+        case .CompilerCall;
+            if instr.Index <= 0 || instr.Index > MAX_COMPILER_PROC {
+                verror(v, "proc %, b%[%]: compiler_call has no #compiler procedure", p.Name, bi, ii);
+            }
+            for arg: instr.Args {
+                _, ok := addressPointee(pv, arg);
+                if !ok {
+                    verror(v, "proc %, b%[%]: compiler_call operands must be addresses", p.Name, bi, ii);
+                    break;
+                }
+            }
+
+        case .Br;
+            expectArgs(pv, bi, ii, instr, 0);
+
+        case .BrIf;
+            if !expectArgs(pv, bi, ii, instr, 1)  return;
+            if !checkValue(pv, instr.Args[0], Types.tBool) {
+                verror(v, "proc %, b%[%]: br_if condition must be bool", p.Name, bi, ii);
+            }
+
+        case .Ret;
+            results := valueResults(p.Type, TEMP);
+            if instr.Args.Count != results.Count {
+                verror(v, "proc %, b%[%]: ret has % values, expected %", p.Name, bi, ii, instr.Args.Count, results.Count);
+                return;
+            }
+            for arg, ri: instr.Args {
+                if !checkValue(pv, arg, results[ri]) {
+                    verror(v, "proc %, b%[%]: ret value % does not match %", p.Name, bi, ii, ri, typeStr(results[ri]));
+                }
+            }
+
+        case .Unreachable;
+            expectArgs(pv, bi, ii, instr, 0);
+    }
+}
+
+verifyCall :: (pv: *ProcVerifier, bi: s64, ii: s64, instr: Instr) {
+    v := pv.V;
+    p := pv.P;
+    if instr.Args.Count < 1 {
+        verror(v, "proc %, b%[%]: call missing callee", p.Name, bi, ii);
+        return;
+    }
+    ptRaw, hasType := directValueType(pv, instr.Args[0]);
+    pt := ifx hasType then Types.underlying(ptRaw) else null;
+    if !hasType || pt == null || pt.Kind != .Proc {
+        verror(v, "proc %, b%[%]: call callee is not a procedure", p.Name, bi, ii);
+        return;
+    }
+    callArgs := instr.Args[1..<instr.Args.Count];
+    withCtx  := hasContextParam(v.M, pt);
+    nRef     := byRefResultCount(pt);
+    expected := pt.Params.Count + (ifx withCtx then cast(s64) 1 else cast(s64) 0) + nRef;
+    if pt.CVariadic && callArgs.Count > expected {
+        for ai: expected..<callArgs.Count {
+            _, typed := directValueType(pv, callArgs[ai]);
+            if !typed {
+                verror(v, "proc %, b%[%]: C variadic argument % has no type", p.Name, bi, ii, ai);
+            }
+        }
+        callArgs = callArgs[0..<expected];
+    }
+    if callArgs.Count != expected {
+        verror(v, "proc %, b%[%]: call has % arguments, expected %", p.Name, bi, ii, callArgs.Count, expected);
+    } else {
+        for ai: 0..<pt.Params.Count {
+            arg := callArgs[ai];
+            if paramByRef(pt, ai) {
+                pointee, isAddr := addressPointee(pv, arg);
+                if !isAddr || Types.underlying(pointee) != Types.underlying(pt.Params[ai]) {
+                    verror(v, "proc %, b%[%]: call argument % must be the address of %", p.Name, bi, ii, ai, typeStr(pt.Params[ai]));
+                }
+            } else if !checkValue(pv, arg, pt.Params[ai]) {
+                verror(v, "proc %, b%[%]: call argument % does not match %", p.Name, bi, ii, ai, typeStr(pt.Params[ai]));
+            }
+        }
+        if withCtx && !checkValue(pv, callArgs[pt.Params.Count], v.M.ContextPtr) {
+            verror(v, "proc %, b%[%]: call context argument must have type %", p.Name, bi, ii, typeStr(v.M.ContextPtr));
+        }
+        ai := pt.Params.Count + (ifx withCtx then cast(s64) 1 else cast(s64) 0);
+        for rt, ri: pt.Results {
+            if !resultByRef(pt, ri)  continue;
+            pointee, isAddr := addressPointee(pv, callArgs[ai]);
+            if !isAddr || Types.underlying(pointee) != Types.underlying(rt) {
+                verror(v, "proc %, b%[%]: call result % destination must be the address of %", p.Name, bi, ii, ri, typeStr(rt));
+            }
+            ai += 1;
+        }
+    }
+    results := valueResults(pt, TEMP);
+    if results.Count == 0 {
+        if instr.Type != null && instr.Type != Types.tVoid {
+            verror(v, "proc %, b%[%]: void call has result type %", p.Name, bi, ii, typeStr(instr.Type));
+        }
+    } else if results.Count == 1 {
+        if instr.Type != results[0] {
+            verror(v, "proc %, b%[%]: call result type does not match %", p.Name, bi, ii, typeStr(results[0]));
+        }
+    } else {
+        if instr.Type == null || instr.Type.Kind != .Tuple || instr.Type.Results.Count != results.Count {
+            verror(v, "proc %, b%[%]: multi-result call must have matching tuple type", p.Name, bi, ii);
+        } else {
+            for rt, ri: results {
+                if instr.Type.Results[ri] != rt {
+                    verror(v, "proc %, b%[%]: call result % does not match %", p.Name, bi, ii, ri, typeStr(rt));
+                }
+            }
+        }
+    }
+    if instr.Tail  verifyTailCall(v, p, bi, ii, pt);
+}
+
+verifyTailCall :: (v: *Verifier, p: *Proc, bi: s64, ii: s64, pt: *Types.Type) {
+    instr := p.Blocks[bi].Instrs[ii];
+    if p.Type.CCall || pt.CCall || !sameAbiSignature(pt, p.Type) {
+        verror(v, "proc %, b%[%]: tail call of a procedure with another signature", p.Name, bi, ii);
+        return;
+    }
+    ai := instr.Args.Count - byRefResultCount(pt);
+    for k: 0..<pt.Results.Count {
+        if !resultByRef(pt, k)  continue;
+        a := instr.Args[ai];
+        if a.Kind != .Reg || a.RegVal != resultParam(v.M, p, k) {
+            verror(v, "proc %, b%[%]: tail call does not pass the result % of the procedure", p.Name, bi, ii, k);
+        }
+        ai += 1;
+    }
+    blk := *p.Blocks[bi];
+    restCount := blk.Instrs.Count - (ii + 1);
+    n := valueResults(pt, TEMP).Count;
+    if restCount == 0 || blk.Instrs[blk.Instrs.Count - 1].Op != .Ret || blk.Instrs[blk.Instrs.Count - 1].Args.Count != n {
+        verror(v, "proc %, b%[%]: a tail call must be followed by a return of its results", p.Name, bi, ii);
+        return;
+    }
+    ret := blk.Instrs[blk.Instrs.Count - 1];
+    expectedExtracts := ifx n > 1 then n else cast(s64) 0;
+    if restCount - 1 != expectedExtracts {
+        verror(v, "proc %, b%[%]: only extracts of the results can follow a tail call", p.Name, bi, ii);
+        return;
+    }
+    for i: 0..<expectedExtracts {
+        x := blk.Instrs[ii + 1 + i];
+        ok := x.Op == .Extract && x.Index == i && x.Args.Count == 1;
+        if ok {
+            ok = x.Args[0].Kind == .Reg && x.Args[0].RegVal == instr.Dst &&
+                 ret.Args[i].Kind == .Reg && ret.Args[i].RegVal == x.Dst;
+        }
+        if !ok {
+            verror(v, "proc %, b%[%]: only extracts of the results can follow a tail call", p.Name, bi, ii);
+            return;
+        }
+    }
+    if n == 1 {
+        if ret.Args[0].Kind != .Reg || ret.Args[0].RegVal != instr.Dst {
+            verror(v, "proc %, b%[%]: a tail call must be followed by a return of its results", p.Name, bi, ii);
+        }
+    }
+}
+
+verifyConv :: (pv: *ProcVerifier, bi: s64, ii: s64, instr: Instr) {
+    v := pv.V;
+    p := pv.P;
+    if !expectArgs(pv, bi, ii, instr, 1) || !expectType(pv, bi, ii, instr)  return;
+    to  := intBase(instr.Type);
+    arg := instr.Args[0];
+
+    if instr.Op == .PtrToInt {
+        if to.Kind != .Int {
+            verror(v, "proc %, b%[%]: ptr_to_int target % is not an integer", p.Name, bi, ii, typeStr(instr.Type));
+        }
+        if !isPointerOrNull(pv, arg) {
+            verror(v, "proc %, b%[%]: ptr_to_int operand is not a pointer", p.Name, bi, ii);
+        }
+        return;
+    }
+    if instr.Op == .PtrCast {
+        if to.Kind != .Pointer {
+            verror(v, "proc %, b%[%]: ptr_cast target % is not a pointer", p.Name, bi, ii, typeStr(instr.Type));
+        }
+        if !isPointerOrNull(pv, arg) {
+            verror(v, "proc %, b%[%]: ptr_cast operand is not a pointer", p.Name, bi, ii);
+        }
+        return;
+    }
+    if instr.Op == .IntToPtr {
+        if to.Kind != .Pointer {
+            verror(v, "proc %, b%[%]: int_to_ptr target % is not a pointer", p.Name, bi, ii, typeStr(instr.Type));
+        }
+        from, ok := directValueType(pv, arg);
+        if ok {
+            if intBase(from).Kind != .Int {
+                verror(v, "proc %, b%[%]: int_to_ptr operand % is not an integer", p.Name, bi, ii, typeStr(from));
+            }
+        } else if arg.Kind != .ConstInt {
+            verror(v, "proc %, b%[%]: int_to_ptr operand is not an integer", p.Name, bi, ii);
+        }
+        return;
+    }
+
+    from, hasType := directValueType(pv, arg);
+    if instr.Op == .Trunc {
+        if to.Kind != .Int {
+            verror(v, "proc %, b%[%]: trunc target % is not an integer", p.Name, bi, ii, typeStr(instr.Type));
+        }
+        if hasType {
+            fb := intBase(from);
+            if fb.Kind != .Int || to.Size >= fb.Size {
+                verror(v, "proc %, b%[%]: invalid trunc from % to %", p.Name, bi, ii, typeStr(from), typeStr(instr.Type));
+            }
+        } else if arg.Kind != .ConstInt {
+            verror(v, "proc %, b%[%]: trunc operand is not an integer", p.Name, bi, ii);
+        }
+    } else if instr.Op == .Zext || instr.Op == .Sext {
+        if to.Kind != .Int {
+            verror(v, "proc %, b%[%]: % target % is not an integer", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+        }
+        if hasType {
+            fb := intBase(from);
+            if fb.Kind != .Int || to.Size <= fb.Size {
+                verror(v, "proc %, b%[%]: invalid % from % to %", p.Name, bi, ii, opName(instr.Op), typeStr(from), typeStr(instr.Type));
+            }
+        } else if arg.Kind != .ConstInt {
+            verror(v, "proc %, b%[%]: % operand is not an integer", p.Name, bi, ii, opName(instr.Op));
+        }
+    } else if instr.Op == .FTrunc {
+        if to.Kind != .Float {
+            verror(v, "proc %, b%[%]: f_trunc target % is not a float", p.Name, bi, ii, typeStr(instr.Type));
+        }
+        if hasType {
+            fb := Types.underlying(from);
+            if fb.Kind != .Float || to.Size >= fb.Size {
+                verror(v, "proc %, b%[%]: invalid f_trunc from % to %", p.Name, bi, ii, typeStr(from), typeStr(instr.Type));
+            }
+        } else if arg.Kind != .ConstFloat {
+            verror(v, "proc %, b%[%]: f_trunc operand is not a float", p.Name, bi, ii);
+        }
+    } else if instr.Op == .FExt {
+        if to.Kind != .Float {
+            verror(v, "proc %, b%[%]: f_ext target % is not a float", p.Name, bi, ii, typeStr(instr.Type));
+        }
+        if hasType {
+            fb := Types.underlying(from);
+            if fb.Kind != .Float || to.Size <= fb.Size {
+                verror(v, "proc %, b%[%]: invalid f_ext from % to %", p.Name, bi, ii, typeStr(from), typeStr(instr.Type));
+            }
+        } else if arg.Kind != .ConstFloat {
+            verror(v, "proc %, b%[%]: f_ext operand is not a float", p.Name, bi, ii);
+        }
+    } else if instr.Op == .SToF || instr.Op == .UToF {
+        if to.Kind != .Float {
+            verror(v, "proc %, b%[%]: % target % is not a float", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+        }
+        if hasType {
+            if intBase(from).Kind != .Int {
+                verror(v, "proc %, b%[%]: % operand % is not an integer", p.Name, bi, ii, opName(instr.Op), typeStr(from));
+            }
+        } else if arg.Kind != .ConstInt {
+            verror(v, "proc %, b%[%]: % operand is not an integer", p.Name, bi, ii, opName(instr.Op));
+        }
+    } else if instr.Op == .FToS || instr.Op == .FToU {
+        if to.Kind != .Int {
+            verror(v, "proc %, b%[%]: % target % is not an integer", p.Name, bi, ii, opName(instr.Op), typeStr(instr.Type));
+        }
+        if hasType {
+            if Types.underlying(from).Kind != .Float {
+                verror(v, "proc %, b%[%]: % operand % is not a float", p.Name, bi, ii, opName(instr.Op), typeStr(from));
+            }
+        } else if arg.Kind != .ConstFloat {
+            verror(v, "proc %, b%[%]: % operand is not a float", p.Name, bi, ii, opName(instr.Op));
+        }
+    }
+}
+
+verifyFieldType :: (pv: *ProcVerifier, bi: s64, ii: s64, opStr: string, base: *Types.Type, index: s64, fieldType: *Types.Type) {
+    v  := pv.V;
+    p  := pv.P;
+    bu := Types.underlying(base);
+    if bu.Kind == .Struct || bu.Kind == .Union {
+        if index < 0 || index >= bu.Fields.Count {
+            verror(v, "proc %, b%[%]: % index % out of range for %", p.Name, bi, ii, opStr, index, typeStr(base));
+        } else if bu.Fields[index].Type != fieldType {
+            verror(v, "proc %, b%[%]: % type % does not match field %", p.Name, bi, ii, opStr, typeStr(fieldType), typeStr(bu.Fields[index].Type));
+        }
+    } else if bu.Kind == .String {
+        if index == 0 {
+            if fieldType.Kind != .Pointer || fieldType.Elem != Types.tU8 {
+                verror(v, "proc %, b%[%]: % string.data must have type *u8", p.Name, bi, ii, opStr);
+            }
+        } else if index == 1 {
+            if fieldType != Types.tS64 {
+                verror(v, "proc %, b%[%]: % string.count must have type s64", p.Name, bi, ii, opStr);
+            }
+        } else {
+            verror(v, "proc %, b%[%]: % string index % out of range", p.Name, bi, ii, opStr, index);
+        }
+    } else if bu.Kind == .Slice {
+        if index == 0 {
+            if fieldType.Kind != .Pointer || fieldType.Elem != bu.Elem {
+                verror(v, "proc %, b%[%]: % slice.data does not match element pointer", p.Name, bi, ii, opStr);
+            }
+        } else if index == 1 {
+            if fieldType != Types.tS64 {
+                verror(v, "proc %, b%[%]: % slice.count must have type s64", p.Name, bi, ii, opStr);
+            }
+        } else {
+            verror(v, "proc %, b%[%]: % slice index % out of range", p.Name, bi, ii, opStr, index);
+        }
+    } else if bu.Kind == .DynamicArray {
+        if index == 0 {
+            if fieldType.Kind != .Pointer || fieldType.Elem != bu.Elem {
+                verror(v, "proc %, b%[%]: % dynamic array.data does not match element pointer", p.Name, bi, ii, opStr);
+            }
+        } else if index == 1 || index == 2 {
+            if fieldType != Types.tS64 {
+                verror(v, "proc %, b%[%]: % dynamic array field % must have type s64", p.Name, bi, ii, opStr, index);
+            }
+        } else if index == 3 {
+            if Types.underlying(fieldType).Kind != .Struct || fieldType.Size != 16 {
+                verror(v, "proc %, b%[%]: % dynamic array.allocator must be a 16 byte struct", p.Name, bi, ii, opStr);
+            }
+        } else {
+            verror(v, "proc %, b%[%]: % dynamic array index % out of range", p.Name, bi, ii, opStr, index);
+        }
+    } else {
+        verror(v, "proc %, b%[%]: % base % has no fields", p.Name, bi, ii, opStr, typeStr(base));
+    }
+}
+
+verifyAtomic :: (pv: *ProcVerifier, bi: s64, ii: s64, instr: Instr) {
+    v    := pv.V;
+    p    := pv.P;
+    name := opName(instr.Op);
+    n: s64 = 2;
+    if instr.Op == .AtomicLoad     n = 1;
+    else if instr.Op == .AtomicCmpxchg  n = 3;
+    if !expectArgs(pv, bi, ii, instr, n) || !expectType(pv, bi, ii, instr)  return;
+
+    t := instr.Type;
+    if instr.Op == .AtomicCmpxchg {
+        if t.Kind != .Tuple || t.Results.Count != 2 || Types.underlying(t.Results[1]).Kind != .Bool {
+            verror(v, "proc %, b%[%]: % type must be a tuple {T, bool}", p.Name, bi, ii, name);
+            return;
+        }
+        t = t.Results[0];
+    }
+    base := intBase(t);
+    if base.Kind != .Int && base.Kind != .Bool && base.Kind != .Pointer && base.Kind != .Float {
+        verror(v, "proc %, b%[%]: % does not accept type %", p.Name, bi, ii, name, typeStr(t));
+        return;
+    }
+    pointee, isAddr := addressPointee(pv, instr.Args[0]);
+    if !isAddr {
+        verror(v, "proc %, b%[%]: % operand is not an address", p.Name, bi, ii, name);
+    } else if Types.underlying(pointee) != Types.underlying(t) {
+        verror(v, "proc %, b%[%]: % type % does not match address type %", p.Name, bi, ii, name, typeStr(t), typeStr(pointee));
+    }
+
+    if instr.Op == .AtomicLoad {
+        if instr.Order == .Release || instr.Order == .AcqRel {
+            verror(v, "proc %, b%[%]: % cannot have order %", p.Name, bi, ii, name, orderName(instr.Order));
+        }
+    } else if instr.Op == .AtomicStore {
+        if instr.Order == .Acquire || instr.Order == .AcqRel {
+            verror(v, "proc %, b%[%]: % cannot have order %", p.Name, bi, ii, name, orderName(instr.Order));
+        }
+        if !checkValue(pv, instr.Args[1], t) {
+            verror(v, "proc %, b%[%]: % value type does not match %", p.Name, bi, ii, name, typeStr(t));
+        }
+    } else if instr.Op == .AtomicRMW {
+        if instr.Index < 0 || instr.Index > MAX_ATOMIC_OP {
+            verror(v, "proc %, b%[%]: % has no operation %", p.Name, bi, ii, name, instr.Index);
+            return;
+        }
+        aop := cast(AtomicOp) instr.Index;
+        ok := true;
+        argT := t;
+        if aop == .Add || aop == .Sub {
+            ok = base.Kind == .Int || base.Kind == .Float || base.Kind == .Pointer;
+            if base.Kind == .Pointer  argT = Types.tS64;
+        } else if aop == .Min || aop == .Max {
+            ok = base.Kind == .Int || base.Kind == .Float || base.Kind == .Pointer;
+        } else if aop == .And || aop == .Or || aop == .Xor || aop == .Nand {
+            ok = base.Kind == .Int;
+        } else if aop == .IncWrap || aop == .DecWrap {
+            ok = base.Kind == .Int && !base.Signed;
+        }
+        if !ok {
+            verror(v, "proc %, b%[%]: % % does not accept type %", p.Name, bi, ii, name, atomicOpName(aop), typeStr(t));
+        }
+        if !checkValue(pv, instr.Args[1], argT) {
+            verror(v, "proc %, b%[%]: % operand type does not match %", p.Name, bi, ii, name, typeStr(argT));
+        }
+    } else if instr.Op == .AtomicCmpxchg {
+        fail := instr.Index & 0xFF;
+        if fail > MAX_MEMORY_ORDER || cast(MemoryOrder) fail == .Release || cast(MemoryOrder) fail == .AcqRel {
+            verror(v, "proc %, b%[%]: % has an invalid failure order", p.Name, bi, ii, name);
+        }
+        if !checkValue(pv, instr.Args[1], t) || !checkValue(pv, instr.Args[2], t) {
+            verror(v, "proc %, b%[%]: % operand type does not match %", p.Name, bi, ii, name, typeStr(t));
+        }
+    }
+}
+
+expectArgs :: (pv: *ProcVerifier, bi: s64, ii: s64, instr: Instr, n: s64) -> bool {
+    if instr.Args.Count != n {
+        verror(pv.V, "proc %, b%[%]: % expects % operand(s), got %", pv.P.Name, bi, ii, opName(instr.Op), n, instr.Args.Count);
+        return false;
+    }
+    return true;
+}
+
+expectType :: (pv: *ProcVerifier, bi: s64, ii: s64, instr: Instr) -> bool {
+    if instr.Type == null || instr.Type.Kind == .Void || instr.Type.Kind == .Invalid {
+        verror(pv.V, "proc %, b%[%]: % has invalid type", pv.P.Name, bi, ii, opName(instr.Op));
+        return false;
+    }
+    return true;
+}
+
+intBase :: (t: *Types.Type) -> *Types.Type {
+    u := Types.underlying(t);
+    if u.Kind == .Enum         return u.Elem;
+    if u.Kind == .RelativePtr  return u.OffsetType;
+    return u;
+}
+
+isAddrReg :: (pv: *ProcVerifier, r: Reg) -> bool {
+    ri := cast(s64) r;
+    if ri < paramCount(pv.V.M, pv.P)  return isAddrParam(pv.V.M, pv.P, r);
+    op := pv.DefOp[ri];
+    return op == .FieldAddr || op == .IndexAddr;
+}
+
+addressPointee :: (pv: *ProcVerifier, val: Value) -> *Types.Type, bool {
+    if val.Kind == .Slot    return pv.P.Slots[cast(s64) val.SlotVal].Type, true;
+    if val.Kind == .Global  return pv.V.M.Globals[cast(s64) val.GlobalVal].Type, true;
+    if val.Kind == .Reg {
+        r := val.RegVal;
+        t := pv.P.RegTypes[cast(s64) r];
+        if isAddrReg(pv, r)  return t, true;
+        if t != null {
+            tu := Types.underlying(t);
+            if tu.Kind == .Pointer  return tu.Elem, true;
+        }
+    }
+    return null, false;
+}
+
+directValueType :: (pv: *ProcVerifier, val: Value) -> *Types.Type, bool {
+    if val.Kind == .Reg {
+        r := val.RegVal;
+        if isAddrReg(pv, r)  return null, false;
+        t := pv.P.RegTypes[cast(s64) r];
+        return t, t != null;
+    }
+    if val.Kind == .ProcRef {
+        t := pv.V.M.Procs[cast(s64) val.ProcVal].Type;
+        return t, t != null;
+    }
+    if val.Kind == .StringRef  return Types.tString, true;
+    return null, false;
+}
+
+isPointerOrNull :: (pv: *ProcVerifier, val: Value) -> bool {
+    _, ok := addressPointee(pv, val);
+    if ok  return true;
+    if val.Kind == .ConstInt && Types.s128IsZero(val.IntVal)  return true;
+    return false;
+}
+
+checkValue :: (pv: *ProcVerifier, val: Value, expected: *Types.Type) -> bool {
+    eu := Types.underlying(expected);
+    if val.Kind == {
+        case .ConstInt;
+            if eu.Kind == .Int || eu.Kind == .Enum || eu.Kind == .RelativePtr || eu.Kind == .Pointer  return true;
+            if eu.Kind == .Bool  return Types.s128IsZero(val.IntVal) || Types.s128Eq(val.IntVal, Types.s128FromS64(1));
+            if eu.Kind == .Proc  return Types.s128IsZero(val.IntVal);
+            return false;
+        case .ConstFloat;
+            return eu.Kind == .Float;
+        case .Zero;
+            return eu.Kind != .Void && eu.Kind != .Invalid && eu.Kind != .Tuple;
+        case .Slot;
+            return pointerMatches(pv.P.Slots[cast(s64) val.SlotVal].Type, expected);
+        case .Global;
+            return pointerMatches(pv.V.M.Globals[cast(s64) val.GlobalVal].Type, expected);
+        case .ProcRef;
+            return pv.V.M.Procs[cast(s64) val.ProcVal].Type == eu;
+        case .StringRef;
+            return eu == Types.tString;
+        case .AggRef;
+            ai := cast(s64) val.AggVal;
+            return ai < pv.V.M.Aggregates.Count && Types.underlying(pv.V.M.Aggregates[ai].Type) == eu;
+        case .Reg;
+            r := val.RegVal;
+            t := pv.P.RegTypes[cast(s64) r];
+            if isAddrReg(pv, r)  return pointerMatches(t, expected);
+            return typesCompatible(t, expected);
+        case;
+            return false;
+    }
+}
+
+pointerMatches :: (pointee: *Types.Type, expected: *Types.Type) -> bool {
+    eu := Types.underlying(expected);
+    if eu.Kind != .Pointer  return false;
+    pu  := Types.underlying(pointee);
+    eeu := Types.underlying(eu.Elem);
+    if pu == eeu || eeu.Kind == .Void  return true;
+    if pu.Kind == .Array && Types.underlying(pu.Elem) == eeu  return true;
+    if pu.Kind == .Struct && pu.Fields.Count > 0 && pu.Fields[0].IsUsing && Types.underlying(pu.Fields[0].Type) == eeu {
+        return true;
+    }
+    return false;
+}
+
+typesCompatible :: (actual: *Types.Type, expected: *Types.Type) -> bool {
+    if actual == expected  return true;
+    if actual == null || expected == null  return false;
+    au := Types.underlying(actual);
+    eu := Types.underlying(expected);
+    if au == eu  return true;
+    a := intBase(au);
+    b := intBase(eu);
+    if a.Kind == .Int && b.Kind == .Int && a.Size == b.Size  return true;
+    if au.Kind == .Pointer && eu.Kind == .Pointer {
+        aeu := Types.underlying(au.Elem);
+        if aeu.Kind == .Array && Types.underlying(aeu.Elem) == Types.underlying(eu.Elem)  return true;
+    }
+    return false;
+}
+
+typeStr :: (t: *Types.Type) -> string {
+    if t == null  return "<nil>";
+    return Types.toString(t, TEMP);
+}
