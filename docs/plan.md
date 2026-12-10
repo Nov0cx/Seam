@@ -122,10 +122,10 @@ Freeze the Odin compiler as a clean, reproducible bootstrap artifact before writ
   - [x] Build and test `compiler-bootstrap/` in CI
   - [x] Ensure `windows-x64` and `linux-x64` produce clean release archives (`seam-windows-x64.zip`, `seam-linux-x64.tar.gz`) containing the compiler binary, `runtime/`, `modules/`, `examples/` and license files
   - [x] Check whether the LLVM shared library (`LLVM-C.dll` / `libLLVM-23.so`) is bundled or documented in the release notes (documented in `README.md` and release notes; LLVM 23 is not bundled because `clang` 23 is already required at runtime)
-- [ ] Create and archive the bootstrap branch and release
-  - [ ] Create branch `bootstrap-end` at the verified `compiler-bootstrap/` commit and push it
-  - [ ] Tag the commit (for example `v0.1.0-bootstrap`) and publish the GitHub release with the Linux x64 and Windows x64 binaries
-  - [ ] Protect or archive `bootstrap-end` as the frozen Odin reference
+- [x] Create and archive the bootstrap branch and release
+  - [x] Create branch `bootstrap-end` at the verified `compiler-bootstrap/` commit and push it
+  - [x] Tag the commit (for example `v0.1.0-bootstrap`) and publish the GitHub release with the Linux x64 and Windows x64 binaries
+  - [x] Protect or archive `bootstrap-end` as the frozen Odin reference
 - [x] Add a CI job for the Seam `compiler/` rewrite
   - [x] Download the bootstrap compiler (or build `compiler-bootstrap/`) in CI
   - [x] Build and test the Seam `compiler/` on `windows-x64` and `linux-x64` as packages are added, keeping `compiler-bootstrap/` green throughout the port
