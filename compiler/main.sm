@@ -43,6 +43,11 @@ main :: () {
 
 #scope_file
 
+PathOptions :: struct {
+    Path:    string @positional @required @help("Input file or directory path");
+    Timings: bool   @short("timings")     @help("Print time per compiler phase to stderr");
+}
+
 Timings :: struct {
     Enabled: bool;
     Files:   s64;
@@ -74,13 +79,9 @@ runDriver :: () -> s32 {
     }
 
     command := args[1];
-    if args.Count < 3 {
-        if command != "tokens" && command != "parse" && command != "check" {
-            eprint("error: unknown command '%'\n\n%\n", command, USAGE);
-            return 2;
-        }
+    if command == "-h" || command == "--help" {
         eprint("%\n", USAGE);
-        return 2;
+        return 0;
     }
 
     diags: Diag.Diagnostics;
@@ -90,12 +91,12 @@ runDriver :: () -> s32 {
     totalStart: s64 = 0;
 
     if command == "tokens" {
-        path, showTimings, ok := parsePathArgs(command, args[2..<args.Count]);
-        if !ok  return 2;
-        timings.Enabled = showTimings;
+        opts, exitStatus := parsePathArgs(command, args[2..<args.Count], arenaAlloc);
+        if exitStatus >= 0  return exitStatus;
+        timings.Enabled = opts.Timings;
         if timings.Enabled  totalStart = OSClock.now();
 
-        file, loaded := loadTimed(path, *timings, arenaAlloc);
+        file, loaded := loadTimed(opts.Path, *timings, arenaAlloc);
         if !loaded  return 1;
 
         tokens := lexTimed(file, *diags, *timings, arenaAlloc);
@@ -106,12 +107,12 @@ runDriver :: () -> s32 {
         Lexer.writeTokens(*b, file, tokens);
         writeStdout(builderStringView(*b));
     } else if command == "parse" {
-        path, showTimings, ok := parsePathArgs(command, args[2..<args.Count]);
-        if !ok  return 2;
-        timings.Enabled = showTimings;
+        opts, exitStatus := parsePathArgs(command, args[2..<args.Count], arenaAlloc);
+        if exitStatus >= 0  return exitStatus;
+        timings.Enabled = opts.Timings;
         if timings.Enabled  totalStart = OSClock.now();
 
-        file, loaded := loadTimed(path, *timings, arenaAlloc);
+        file, loaded := loadTimed(opts.Path, *timings, arenaAlloc);
         if !loaded  return 1;
 
         root := parseTimed(file, *diags, *timings, arenaAlloc);
@@ -122,12 +123,12 @@ runDriver :: () -> s32 {
         Ast.writeToBuilder(*b, *root.Base);
         writeStdout(builderStringView(*b));
     } else if command == "check" {
-        path, showTimings, ok := parsePathArgs(command, args[2..<args.Count]);
-        if !ok  return 2;
-        timings.Enabled = showTimings;
+        opts, exitStatus := parsePathArgs(command, args[2..<args.Count], arenaAlloc);
+        if exitStatus >= 0  return exitStatus;
+        timings.Enabled = opts.Timings;
         if timings.Enabled  totalStart = OSClock.now();
 
-        checked := checkFiles(path, *diags, *timings, arenaAlloc);
+        checked := checkFiles(opts.Path, *diags, *timings, arenaAlloc);
         if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
         if !checked  return 1;
     } else {
@@ -147,28 +148,23 @@ runDriver :: () -> s32 {
     return ifx diags.ErrorCount > 0 then cast(s32) 1 else cast(s32) 0;
 }
 
-parsePathArgs :: (command: string, args: [] string) -> path: string, showTimings: bool, ok: bool {
-    path := "";
-    showTimings := false;
-    for a: args {
-        if a == "-timings" {
-            showTimings = true;
-        } else if a.Count > 0 && a[0] == 45 { // '-'
-            eprint("error: unknown % flag '%'\n", command, a);
-            return "", false, false;
-        } else {
-            if path.Count > 0 {
-                eprint("error: expected only one input path\n");
-                return "", false, false;
-            }
-            path = a;
-        }
+// Returns exitStatus < 0 to continue, or >= 0 to exit immediately (0 for --help, 2 for CLI error).
+parsePathArgs :: (command: string, args: [] string, allocator: Allocator) -> PathOptions, s32 {
+    opts: PathOptions;
+    res := cliParse(*opts, args, allocator);
+    if res.HelpRequested {
+        eprint("%", cliUsage(PathOptions, tprint("seam %", command), allocator));
+        return opts, 0;
     }
-    if path.Count == 0 {
-        eprint("error: % requires an input path\n", command);
-        return "", false, false;
+    if !res.Ok {
+        eprint("error: %\n", res.Error);
+        return opts, 2;
     }
-    return path, showTimings, true;
+    if res.Rest.Count > 0 {
+        eprint("error: expected only one input path\n");
+        return opts, 2;
+    }
+    return opts, -1;
 }
 
 loadTimed :: (path: string, timings: *Timings, allocator: Allocator) -> *Source.SourceFile, bool {
