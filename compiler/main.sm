@@ -1,22 +1,374 @@
 // Self-hosted Seam compiler driver (Apache 2.0 license, see LICENSE).
 
 #import "Core";
-Source :: #import "Source";
-Diag   :: #import "Diag";
-Target :: #import "Target";
-OSFS   :: #import "FileSystem"(impl = "OS");
+Source  :: #import "Source";
+Diag    :: #import "Diag";
+Lexer   :: #import "Lexer";
+Ast     :: #import "Ast";
+Parser  :: #import "Parser";
+OSFS    :: #import "FileSystem"(impl = "OS");
+OSClock :: #import "Clock"(impl = "OS");
+
+USAGE :: #string DONE
+usage: seam <command> [args]
+
+commands:
+    tokens <file>       print the tokens of a file
+    parse <file>        print the syntax tree of a file
+    check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
+
+common flags:
+    -timings            print time per compiler phase to stderr
+DONE;
 
 main :: () {
-    target := Target.hostTarget();
-    print("seam (stage C, %)\n", Target.targetName(target));
-    if target.SDK != null {
-        print("  triple: %\n", target.SDK.Triple);
+    exitCode: s32 = 0;
+
+    #if DEBUG {
+        tracker: TrackingAllocator;
+        trackingInit(*tracker);
+        withAllocator(trackingAllocator(*tracker)) {
+            exitCode = runDriver();
+        }
+        leaks := trackingReport(*tracker);
+        if leaks > 0 {
+            eprint("warning: % leaked allocation(s)\n", leaks);
+        }
+    } else {
+        exitCode = runDriver();
     }
 
-    // Smoke-check Source and Diag initialization with zero leaks.
+    if exitCode != 0  exitProcess(exitCode);
+}
+
+#scope_file
+
+Timings :: struct {
+    Enabled: bool;
+    Files:   s64;
+    LoadNs:  s64;
+    LexNs:   s64;
+    ParseNs: s64;
+    TotalNs: s64;
+}
+
+eprint :: (format: string, args: ..Any) {
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, format.Count + 32, TEMP);
+        formatToBuilder(*b, format, ..args);
+        writeStderr(builderStringView(*b));
+    }
+}
+
+runDriver :: () -> s32 {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    arenaAlloc := arenaAllocator(*arena);
+
+    args := getCommandLineArgs(arenaAlloc);
+    if args.Count < 2 {
+        eprint("%\n", USAGE);
+        return 2;
+    }
+
+    command := args[1];
+    if args.Count < 3 {
+        if command != "tokens" && command != "parse" && command != "check" {
+            eprint("error: unknown command '%'\n\n%\n", command, USAGE);
+            return 2;
+        }
+        eprint("%\n", USAGE);
+        return 2;
+    }
+
     diags: Diag.Diagnostics;
-    Diag.init(*diags);
-    defer Diag.destroy(*diags);
-    _ := OSFS.exists;
-    _ := Source.lineCol;
+    Diag.init(*diags, arenaAlloc);
+
+    timings: Timings;
+    totalStart: s64 = 0;
+
+    if command == "tokens" {
+        path, showTimings, ok := parsePathArgs(command, args[2..<args.Count]);
+        if !ok  return 2;
+        timings.Enabled = showTimings;
+        if timings.Enabled  totalStart = OSClock.now();
+
+        file, loaded := loadTimed(path, *timings, arenaAlloc);
+        if !loaded  return 1;
+
+        tokens := lexTimed(file, *diags, *timings, arenaAlloc);
+        if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
+
+        b: StringBuilder;
+        builderInit(*b, file.Text.Count * 2 + 64, arenaAlloc);
+        Lexer.writeTokens(*b, file, tokens);
+        writeStdout(builderStringView(*b));
+    } else if command == "parse" {
+        path, showTimings, ok := parsePathArgs(command, args[2..<args.Count]);
+        if !ok  return 2;
+        timings.Enabled = showTimings;
+        if timings.Enabled  totalStart = OSClock.now();
+
+        file, loaded := loadTimed(path, *timings, arenaAlloc);
+        if !loaded  return 1;
+
+        root := parseTimed(file, *diags, *timings, arenaAlloc);
+        if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
+
+        b: StringBuilder;
+        builderInit(*b, file.Text.Count * 2 + 64, arenaAlloc);
+        Ast.writeToBuilder(*b, *root.Base);
+        writeStdout(builderStringView(*b));
+    } else if command == "check" {
+        path, showTimings, ok := parsePathArgs(command, args[2..<args.Count]);
+        if !ok  return 2;
+        timings.Enabled = showTimings;
+        if timings.Enabled  totalStart = OSClock.now();
+
+        checked := checkFiles(path, *diags, *timings, arenaAlloc);
+        if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
+        if !checked  return 1;
+    } else {
+        eprint("error: unknown command '%'\n\n%\n", command, USAGE);
+        return 2;
+    }
+
+    if diags.List.Count > 0 {
+        db: StringBuilder;
+        builderInit(*db, 256, arenaAlloc);
+        Diag.writeAll(*db, *diags);
+        writeStderr(builderStringView(*db));
+    }
+    if timings.Enabled {
+        writeTimings(*timings);
+    }
+    return ifx diags.ErrorCount > 0 then cast(s32) 1 else cast(s32) 0;
+}
+
+parsePathArgs :: (command: string, args: [] string) -> path: string, showTimings: bool, ok: bool {
+    path := "";
+    showTimings := false;
+    for a: args {
+        if a == "-timings" {
+            showTimings = true;
+        } else if a.Count > 0 && a[0] == 45 { // '-'
+            eprint("error: unknown % flag '%'\n", command, a);
+            return "", false, false;
+        } else {
+            if path.Count > 0 {
+                eprint("error: expected only one input path\n");
+                return "", false, false;
+            }
+            path = a;
+        }
+    }
+    if path.Count == 0 {
+        eprint("error: % requires an input path\n", command);
+        return "", false, false;
+    }
+    return path, showTimings, true;
+}
+
+loadTimed :: (path: string, timings: *Timings, allocator: Allocator) -> *Source.SourceFile, bool {
+    start: s64 = ifx timings.Enabled then OSClock.now() else 0;
+    file, err := Source.loadFile(OSFS, path, allocator);
+    if #unlikely err != .None {
+        eprint("error: cannot read '%': %\n", path, err);
+        return null, false;
+    }
+    if timings.Enabled {
+        timings.Files += 1;
+        timings.LoadNs += OSClock.now() - start;
+    }
+    return file, true;
+}
+
+lexTimed :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, timings: *Timings, allocator: Allocator) -> [] Lexer.Token {
+    start: s64 = ifx timings.Enabled then OSClock.now() else 0;
+    tokens := Lexer.tokenize(file, diags, allocator);
+    if timings.Enabled  timings.LexNs += OSClock.now() - start;
+    return tokens;
+}
+
+parseTimed :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, timings: *Timings, allocator: Allocator) -> *Ast.File {
+    tokens := lexTimed(file, diags, timings, allocator);
+    start: s64 = ifx timings.Enabled then OSClock.now() else 0;
+    root := Parser.parseTokens(file, tokens, diags, allocator);
+    if timings.Enabled  timings.ParseNs += OSClock.now() - start;
+    return root;
+}
+
+// Parses one file or every .sm and .smi file below a directory.
+checkFiles :: (path: string, diags: *Diag.Diagnostics, timings: *Timings, allocator: Allocator) -> bool {
+    paths: [..] string;
+    paths.Allocator = allocator;
+
+    exists, isDir := OSFS.exists(path);
+    if exists && isDir {
+        if !collectSeamFiles(path, *paths, allocator)  return false;
+        sortStrings(paths);
+    } else {
+        arrayAdd(*paths, path);
+    }
+
+    ok := true;
+    fileArena: Arena;
+    arenaInit(*fileArena, 64 * KiB);
+    defer arenaFree(*fileArena);
+    fileAlloc := arenaAllocator(*fileArena);
+
+    for filePath: paths {
+        file, loaded := loadTimed(filePath, timings, allocator);
+        if !loaded {
+            ok = false;
+            continue;
+        }
+        _ := parseTimed(file, diags, timings, fileAlloc);
+        arenaReset(*fileArena);
+    }
+    return ok;
+}
+
+collectSeamFiles :: (dir: string, out: *[..] string, allocator: Allocator) -> bool {
+    entries, err := OSFS.listDirectory(dir, allocator);
+    if #unlikely err != .None {
+        eprint("error: cannot read '%': %\n", dir, err);
+        return false;
+    }
+    for e: entries {
+        full := joinPath(dir, e.Name, allocator);
+        if e.IsDirectory {
+            if !collectSeamFiles(full, out, allocator)  return false;
+        } else if hasSuffix(full, ".sm") || hasSuffix(full, ".smi") {
+            arrayAdd(out, full);
+        }
+    }
+    return true;
+}
+
+joinPath :: (dir: string, name: string, allocator: Allocator) -> string {
+    if dir.Count == 0  return name;
+    last := dir[dir.Count - 1];
+    if last == 47 || last == 92 { // '/' or '\\'
+        return aprint(allocator, "%%", dir, name);
+    }
+    return aprint(allocator, "%/%", dir, name);
+}
+
+hasSuffix :: (s: string, suffix: string) -> bool {
+    if s.Count < suffix.Count  return false;
+    return s[s.Count - suffix.Count..<s.Count] == suffix;
+}
+
+stringLess :: (a: string, b: string) -> bool {
+    n := ifx a.Count < b.Count then a.Count else b.Count;
+    for i: 0..<n {
+        if a[i] != b[i]  return a[i] < b[i];
+    }
+    return a.Count < b.Count;
+}
+
+sortStrings :: (items: [] string) {
+    for i: 1..<items.Count {
+        v := items[i];
+        j := i;
+        for j > 0 && stringLess(v, items[j - 1]) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = v;
+    }
+}
+
+writeTimings :: (t: *Timings) {
+    loadMs  := cast(f64) t.LoadNs  / 1_000_000.0;
+    lexMs   := cast(f64) t.LexNs   / 1_000_000.0;
+    parseMs := cast(f64) t.ParseNs / 1_000_000.0;
+    totalMs := cast(f64) t.TotalNs / 1_000_000.0;
+    eprint("timings (% file(s)):\n", t.Files);
+    eprint("  load:  % ms\n", loadMs);
+    eprint("  lex:   % ms\n", lexMs);
+    eprint("  parse: % ms\n", parseMs);
+    eprint("  total: % ms\n", totalMs);
+}
+
+// OS command-line arguments (argv[0..argc]).
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    SHELL32  :: #system_library "shell32";
+
+    CP_UTF8 :: cast(u32) 65001;
+
+    GetCommandLineW     :: () -> *u16 #foreign KERNEL32;
+    CommandLineToArgvW  :: (cmdLine: *u16, numArgs: *s32) -> **u16 #foreign SHELL32;
+    LocalFree           :: (mem: *void) -> *void #foreign KERNEL32;
+    WideCharToMultiByte :: (codePage: u32, flags: u32, wideStr: *u16, wideLen: s32, multiByteStr: *u8, cbMultiByte: s32, defaultChar: *u8, usedDefaultChar: *s32) -> s32 #foreign KERNEL32;
+
+    getCommandLineArgs :: (allocator: Allocator) -> [] string {
+        argc: s32 = 0;
+        argv := CommandLineToArgvW(GetCommandLineW(), *argc);
+        if #unlikely argv == null || argc <= 0 {
+            empty: [] string;
+            return empty;
+        }
+        defer LocalFree(cast(*void) argv);
+
+        out := newArray(cast(s64) argc, string, allocator);
+        for i: 0..<cast(s64) argc {
+            wstr := (argv + i).*;
+            wlen: s32 = 0;
+            for (wstr + cast(s64) wlen).* != 0  wlen += 1;
+            if wlen == 0 {
+                out[i] = "";
+                continue;
+            }
+            needed := WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, null, 0, null, null);
+            if needed <= 0 {
+                out[i] = "";
+                continue;
+            }
+            buf := newArray(cast(s64) needed, u8, allocator);
+            _ := WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, buf.Data, needed, null, null);
+            out[i] = cast(string) buf;
+        }
+        return out;
+    }
+} else {
+    LIBC :: #system_library "libc";
+
+    O_RDONLY :: cast(s32) 0;
+    cOpen  :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
+    cRead  :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
+    cClose :: (fd: s32) -> s32 #foreign LIBC "close";
+
+    getCommandLineArgs :: (allocator: Allocator) -> [] string {
+        fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY);
+        if #unlikely fd < 0 {
+            empty: [] string;
+            return empty;
+        }
+        defer cClose(fd);
+
+        raw: [..] u8;
+        raw.Allocator = allocator;
+        chunk: [1024] u8;
+        for true {
+            n := cRead(fd, *chunk[0], 1024);
+            if n <= 0  break;
+            for i: 0..<n  arrayAdd(*raw, chunk[i]);
+        }
+
+        out: [..] string;
+        out.Allocator = allocator;
+        start: s64 = 0;
+        for i: 0..<raw.Count {
+            if raw[i] == 0 {
+                arrayAdd(*out, cast(string) raw[start..<i]);
+                start = i + 1;
+            }
+        }
+        return out;
+    }
 }

@@ -207,10 +207,10 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Unit tests with `FileSystem(impl = "Memory")` and `TrackingAllocator` (zero leaks)
 
 2. **Lexer, AST and parser**
-   - [ ] Port `Lexer` (`lexer/`, ~800 lines) using `Utf8` and `#likely`/`#unlikely`
-   - [ ] Port `Ast` (`ast/`, ~1,180 lines) and `Parser` (`parser/`, ~1,760 lines)
-   - [ ] Wire `seam tokens`, `seam parse` and `seam check <file|dir>` in `main.sm`
-   - [ ] Milestone: `seam check seam-sketch` passes with zero errors, and `seam tokens` / `seam parse` match `compiler-bootstrap` on the test corpus
+   - [x] Port `Lexer` (`lexer/`, ~800 lines) using `Utf8` and `#likely`/`#unlikely`
+   - [x] Port `Ast` (`ast/`, ~1,180 lines) and `Parser` (`parser/`, ~1,760 lines)
+   - [x] Wire `seam tokens`, `seam parse` and `seam check <file|dir>` in `main.sm`
+   - [x] Milestone: `seam check seam-sketch` passes with zero errors, and `seam tokens` / `seam parse` match `compiler-bootstrap` on the test corpus
 
 3. **Type system and layout**
    - [ ] Port `Types` (`types/`, ~990 lines) using `HashMap` for interning
