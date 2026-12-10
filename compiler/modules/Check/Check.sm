@@ -9,6 +9,7 @@ Ast    :: #import "Ast";
 Parser :: #import "Parser";
 Target :: #import "Target";
 Types  :: #import "Types";
+IR     :: #import "IR";
 HM     :: #import "HashMap"(impl = "SwissSWAR");
 
 #load "path.sm";
@@ -19,6 +20,7 @@ HM     :: #import "HashMap"(impl = "SwissSWAR");
 #load "decl.sm";
 #load "expr.sm";
 #load "stmt.sm";
+#load "tail.sm";
 #load "notes.sm";
 #load "overload.sm";
 #load "generics.sm";
@@ -238,6 +240,7 @@ Operand :: struct {
     PolyProc:   *PolyProcTemplate;
     Iface:      *InterfaceSchema;
     Library:    *Library;
+    MacroName:  string;
 }
 
 BodyState :: enum u8 {
@@ -490,6 +493,7 @@ Checker :: struct #no_copy {
     ImplSchemas:      *HM.Map(string, *ImplSchema);
     OpenSchemas:      *HM.Map(string, bool);
     SignatureLits:    *HM.Map(*Ast.Directive, *Ast.ProcLit);
+    TypeInstances:    *HM.Map(*Types.Type, *Module);
     Instances:        [..] InstanceRecord;
     CheckOnlyCache:   *HM.Map(string, *Module);
     CheckAll:         [..] *CheckOnly;
@@ -626,6 +630,7 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.ImplSchemas       = HM.create(string, *ImplSchema, 16, scratch);
     c.OpenSchemas       = HM.create(string, bool, 8, scratch);
     c.SignatureLits       = HM.create(*Ast.Directive, *Ast.ProcLit, 8, scratch);
+    c.TypeInstances       = HM.create(*Types.Type, *Module, 16, scratch);
     c.CheckOnlyCache      = HM.create(string, *Module, 8, scratch);
     c.ImplicitRuns        = HM.create(*Ast.Node, *Ast.Directive, 8, scratch);
     c.Hygiene             = HM.create(*Ast.Ident, Hygiene, 32, scratch);
@@ -853,9 +858,91 @@ mismatch :: (c: *Checker, span: Source.Span, got: *Types.Type, want: *Types.Type
     wantName := typeName(want);
     if gotName != wantName {
         checkError(c, span, "cannot convert % to %", gotName, wantName);
-    } else {
-        checkError(c, span, "cannot convert % to %: two types with one name, from different declarations or interface instances", gotName, wantName);
+        return;
     }
+    fromBase := namedBase(got);
+    toBase   := namedBase(want);
+    fromInst, hasFrom := HM.get(c.TypeInstances, fromBase);
+    toInst, hasTo     := HM.get(c.TypeInstances, toBase);
+    if !hasFrom || !hasTo || fromInst == null || toInst == null || fromInst == toInst || c.Yielded {
+        checkError(c, span, "cannot convert % to %: two types with one name, from different declarations or interface instances", gotName, wantName);
+        return;
+    }
+    fromAlias := instanceAlias(c, fromInst);
+    toAlias   := instanceAlias(c, toInst);
+    checkError(c, span, "cannot convert % to %: the types are of two interface instances",
+               qualifyTypeName(gotName, fromBase.Name, fromAlias),
+               qualifyTypeName(wantName, toBase.Name, toAlias));
+    insts := [2] *Module.[ fromInst, toInst ];
+    aliases := [2] string.[ fromAlias, toAlias ];
+    for inst, i: insts {
+        if inst.ImplMod != null && inst.ImplMod.ImportDir != null {
+            Diag.add(c.Diags, .Note, inst.ImplMod.ImportFile, inst.ImplMod.ImportDir.Span, "the instance '%' is made here", aliases[i]);
+        }
+    }
+}
+
+recordTypeInstance :: (c: *Checker, t: *Types.Type, mod: *Module) {
+    if t == null || mod == null  return;
+    if mod.Iface != null {
+        HM.set(c.TypeInstances, t, mod);
+    } else if mod.Instance != null {
+        HM.set(c.TypeInstances, t, mod.Instance);
+    }
+}
+
+namedBase :: (t: *Types.Type) -> *Types.Type {
+    cur := t;
+    for cur != null {
+        if cur.Kind == .Pointer || cur.Kind == .RelativePtr || cur.Kind == .Slice || cur.Kind == .DynamicArray || cur.Kind == .Array {
+            cur = cur.Elem;
+            continue;
+        }
+        return cur;
+    }
+    return t;
+}
+
+instanceAlias :: (c: *Checker, inst: *Module) -> string {
+    s := c.Scope;
+    for s != null {
+        slot: s64 = 0;
+        for true {
+            _, ep, ok := HM.nextEntry(s.Entities, *slot);
+            if !ok  break;
+            e := ep.*;
+            if e != null && e.Kind == .Module && e.Mod == inst  return e.Name;
+        }
+        s = s.Parent;
+    }
+    if c.FileScope != null {
+        slot: s64 = 0;
+        for true {
+            _, ep, ok := HM.nextEntry(c.FileScope.Entities, *slot);
+            if !ok  break;
+            e := ep.*;
+            if e != null && e.Kind == .Module && e.Mod == inst  return e.Name;
+        }
+    }
+    if c.Module != null && c.Module.ExportScope != null {
+        slot: s64 = 0;
+        for true {
+            _, ep, ok := HM.nextEntry(c.Module.ExportScope.Entities, *slot);
+            if !ok  break;
+            e := ep.*;
+            if e != null && e.Kind == .Module && e.Mod == inst  return e.Name;
+        }
+    }
+    return inst.Name;
+}
+
+qualifyTypeName :: (full: string, base: string, alias: string) -> string {
+    if base.Count == 0 || alias.Count == 0  return full;
+    if full.Count < base.Count  return full;
+    if full[(full.Count - base.Count)..<full.Count] != base  return full;
+    prefix := full[0..<(full.Count - base.Count)];
+    if prefix.Count > 0 && prefix[prefix.Count - 1] == 46  return full; // already qualified with '.'
+    return tprint("%.%", tprint("%%", prefix, alias), base);
 }
 
 invalidOp :: () -> Operand {

@@ -377,7 +377,7 @@ listImpls :: (c: *Checker, dir: string) -> [] string {
     names: [..] string;
     names.Allocator = TEMP;
     if c.Fs.ListDirectory == null  return names[0..<0];
-    entries, ok := c.Fs.ListDirectory(dir, TEMP);
+    entries, ok := c.Fs.ListDirectory(dir, c.ScratchAlloc);
     if !ok  return names[0..<0];
     for info: entries {
         if info.IsDirectory {
@@ -845,7 +845,6 @@ resolveMemberProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Entity)
     e.Type = t;
     if t.Kind == .Invalid  return;
 
-    checkDuplicateOverload(c, e);
     optional   := findProcDirective(pt, "optional");
     requiredIf := findProcDirective(pt, "required_if");
     required   := false;
@@ -911,6 +910,32 @@ resolveMemberPolyProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Ent
     lit.Type = pt;
     itmpl := makePolyProcTemplate(c, lit, e.Name);
     if c.Yielded  return;
+    if itmpl == null {
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if e.OverloadSet != null {
+        ieEnt := Entity.{ Kind = .PolyProc, PolyProc = itmpl };
+        it, iok := overloadParams(c, *ieEnt);
+        if c.Yielded  return;
+        if iok {
+            eIndex := indexOfEntity(e.OverloadSet.Overloads[0..<e.OverloadSet.Overloads.Count], e);
+            for other, oi: e.OverloadSet.Overloads {
+                if other == e || other.State != .Resolved || other.Kind != .PolyProc  continue;
+                if !samePolyPositions(*ieEnt, other)  continue;
+                ot, ook := overloadParams(c, other);
+                if c.Yielded  return;
+                if ook && ot.IsVariadic == it.IsVariadic && sameTypeList(ot.Params, it.Params) {
+                    later := ifx oi > eIndex then other else e;
+                    first := ifx oi > eIndex then e else other;
+                    errorIn(c, later.File, later.Span, "'%' has two polymorphic procedures with the same parameter types in the interface '%': an impl cannot give one procedure for each", e.Name, e.Module.Iface.Name);
+                    noteIn(c, first.File, first.Span, "the other procedure is here");
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+            }
+        }
+    }
 
     optional   := findProcDirective(pt, "optional");
     requiredIf := findProcDirective(pt, "required_if");

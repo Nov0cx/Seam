@@ -158,16 +158,126 @@ checkCaseCollision :: (c: *Checker, s: *Scope, e: *Entity, other: *Scope = null,
     }
 }
 
+isPureExpr :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .Ident || n.Kind == .BasicLit || n.Kind == .ImplicitSelector  return true;
+    if n.Kind == .Paren     return isPureExpr(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Selector {
+        s := cast(*Ast.Selector) n;
+        return s.Expr == null || isPureExpr(c, s.Expr);
+    }
+    if n.Kind == .Deref     return isPureExpr(c, (cast(*Ast.Deref) n).Expr);
+    if n.Kind == .Index {
+        ix := cast(*Ast.Index) n;
+        return isPureExpr(c, ix.Expr) && isPureExpr(c, ix.Index);
+    }
+    if n.Kind == .Unary     return isPureExpr(c, (cast(*Ast.Unary) n).Expr);
+    if n.Kind == .Binary {
+        b := cast(*Ast.Binary) n;
+        return isPureExpr(c, b.Left) && isPureExpr(c, b.Right);
+    }
+    if n.Kind == .Cast      return isPureExpr(c, (cast(*Ast.Cast) n).Expr);
+    return false;
+}
+
+sameExpr :: (c: *Checker, aNode: *Ast.Node, bNode: *Ast.Node) -> bool {
+    a := unwrapParens(aNode);
+    b := unwrapParens(bNode);
+    if a == null || b == null  return a == b;
+    if a.Kind != b.Kind  return false;
+    if a.Kind == .Ident {
+        x := cast(*Ast.Ident) a;
+        y := cast(*Ast.Ident) b;
+        ex, hx := HM.get(c.Out.Uses, x);
+        ey, hy := HM.get(c.Out.Uses, y);
+        if (hx && ex != null) || (hy && ey != null)  return ex == ey;
+        return x.Name == y.Name;
+    }
+    if a.Kind == .BasicLit {
+        x := cast(*Ast.BasicLit) a;
+        y := cast(*Ast.BasicLit) b;
+        return x.TokKind == y.TokKind && x.Text == y.Text;
+    }
+    if a.Kind == .ImplicitSelector {
+        x := cast(*Ast.ImplicitSelector) a;
+        y := cast(*Ast.ImplicitSelector) b;
+        return x.Name != null && y.Name != null && x.Name.Name == y.Name.Name;
+    }
+    if a.Kind == .Selector {
+        x := cast(*Ast.Selector) a;
+        y := cast(*Ast.Selector) b;
+        if x.Field == null || y.Field == null || x.Field.Kind != .Ident || y.Field.Kind != .Ident  return false;
+        if (cast(*Ast.Ident) x.Field).Name != (cast(*Ast.Ident) y.Field).Name  return false;
+        return sameExpr(c, x.Expr, y.Expr);
+    }
+    if a.Kind == .Deref  return sameExpr(c, (cast(*Ast.Deref) a).Expr, (cast(*Ast.Deref) b).Expr);
+    if a.Kind == .Index {
+        x := cast(*Ast.Index) a;
+        y := cast(*Ast.Index) b;
+        return sameExpr(c, x.Expr, y.Expr) && sameExpr(c, x.Index, y.Index);
+    }
+    if a.Kind == .Unary {
+        x := cast(*Ast.Unary) a;
+        y := cast(*Ast.Unary) b;
+        return x.Op == y.Op && sameExpr(c, x.Expr, y.Expr);
+    }
+    if a.Kind == .Binary {
+        x := cast(*Ast.Binary) a;
+        y := cast(*Ast.Binary) b;
+        return x.Op == y.Op && sameExpr(c, x.Left, y.Left) && sameExpr(c, x.Right, y.Right);
+    }
+    if a.Kind == .Cast {
+        x := cast(*Ast.Cast) a;
+        y := cast(*Ast.Cast) b;
+        tx, hx := HM.get(c.Out.ExprTypes, a);
+        ty, hy := HM.get(c.Out.ExprTypes, b);
+        return hx && hy && tx != null && tx == ty && sameExpr(c, x.Expr, y.Expr);
+    }
+    return false;
+}
+
+exprIsAssignable :: (c: *Checker, node: *Ast.Node) -> bool {
+    n := unwrapParens(node);
+    if n == null  return false;
+    if n.Kind == .Ident {
+        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
+        return ok && e != null && (e.Kind == .Var || e.Kind == .FieldAlias);
+    }
+    if n.Kind == .Deref  return true;
+    if n.Kind == .Selector {
+        s := cast(*Ast.Selector) n;
+        me, isMod := HM.get(c.Out.ModuleSelectors, s);
+        if isMod  return me != null && me.Kind == .Var;
+        bt, ok := HM.get(c.Out.ExprTypes, s.Expr);
+        if ok && bt != null {
+            u := Types.underlying(bt);
+            if u.Kind == .String || u.Kind == .UntypedString  return false;
+            if u.Kind == .Pointer  return true;
+        }
+        return exprIsAssignable(c, s.Expr);
+    }
+    if n.Kind == .Index {
+        ix := cast(*Ast.Index) n;
+        bt, ok := HM.get(c.Out.ExprTypes, ix.Expr);
+        if ok && bt != null {
+            u := Types.underlying(bt);
+            if u.Kind == .String || u.Kind == .UntypedString  return false;
+            if u.Kind == .Slice || u.Kind == .DynamicArray || u.Kind == .Pointer  return true;
+        }
+        return exprIsAssignable(c, ix.Expr);
+    }
+    return false;
+}
+
 checkShadowing :: (c: *Checker, e: *Entity) {
-    if e == null || e.Name == "_" || e.Implicit || c.Scope == null || c.Scope.Parent == null  return;
-    if c.ProcInfo == null  return;
-    // Check enclosing local scopes (stop before file/module scope).
+    if e == null || e.Kind != .Var || e.Owner == null || e.Implicit || e.Name == "_" || c.Scope == null  return;
+    key := scopeKey(e);
     cur := c.Scope.Parent;
-    for cur != null && cur.Module == null && cur.Parent != null {
-        prev, ok := HM.get(cur.Entities, e.Name);
-        if ok && prev != e && prev.Owner == c.ProcInfo.Lit {
-            if emitWarningAt(c, .Shadow, e.File, e.Span, e.SuppressedWarnings, "'%' shadows an outer declaration", e.Name) {
-                Diag.note(c.Diags, prev.File, prev.Span, "outer '%' is declared here", prev.Name);
+    for cur != null {
+        prev, ok := HM.get(cur.Entities, key);
+        if ok && prev != null && prev != e && prev.Owner == e.Owner && prev.Kind == .Var && !prev.Implicit {
+            if emitWarningAt(c, .Shadow, e.File, e.Span, e.SuppressedWarnings, "local variable '%' shadows an earlier declaration in this procedure", e.Name) {
+                Diag.note(c.Diags, prev.File, prev.Span, "'%' is declared here", prev.Name);
             }
             return;
         }
@@ -176,9 +286,44 @@ checkShadowing :: (c: *Checker, e: *Entity) {
 }
 
 checkUnusedExprStmt :: (c: *Checker, expr: *Ast.Node, x: *Operand) {
-    if x.Mode == .Invalid || x.Mode == .NoValue || x.Type == Types.tVoid  return;
+    if x.Mode == .Invalid || x.Mode == .NoValue  return;
+    inner := unwrapParens(expr);
+    if inner != null && inner.Kind == .Call {
+        call := cast(*Ast.Call) inner;
+        ce := unwrapParens(call.Expr);
+        if ce != null && ce.Kind == .Ident {
+            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) ce);
+            if ok && e != null && e.Kind == .Builtin {
+                if e.Builtin == .SizeOf || e.Builtin == .AlignOf || e.Builtin == .OffsetOf || e.Builtin == .TypeInfo {
+                    emitWarning(c, .UnusedExpr, expr.Span, "the value of '%' is not used", e.Name);
+                }
+            }
+        }
+        return;
+    }
     if isCallLike(expr)  return;
-    emitWarning(c, .UnusedExpr, expr.Span, "expression result is unused");
+    if !useAsValue(c, x, expr) || isBad(x.*)  return;
+    if x.Type.Kind == .UntypedNull {
+        checkError(c, expr.Span, "'null' needs a type");
+        return;
+    }
+    finalize(c, x, expr);
+
+    if inner != null && inner.Kind == .Binary {
+        b := cast(*Ast.Binary) inner;
+        if exprIsAssignable(c, b.Left) {
+            if b.Op == .EqEq {
+                emitWarning(c, .UnusedExpr, expr.Span, "the value of the expression is not used; did you mean '='?");
+                return;
+            }
+            if b.Op == .Plus || b.Op == .Minus || b.Op == .Star || b.Op == .Slash || b.Op == .Percent ||
+               b.Op == .Amp || b.Op == .Pipe || b.Op == .Caret || b.Op == .Shl || b.Op == .Shr {
+                emitWarning(c, .UnusedExpr, expr.Span, "the value of the expression is not used; did you mean '%='?", Lexer.tokenKindString(b.Op));
+                return;
+            }
+        }
+    }
+    emitWarning(c, .UnusedExpr, expr.Span, "the value of the expression is not used");
 }
 
 isCallLike :: (n: *Ast.Node) -> bool {
@@ -192,28 +337,251 @@ isCallLike :: (n: *Ast.Node) -> bool {
     return false;
 }
 
+checkAssignWarnings :: (c: *Checker, a: *Ast.Assign) {
+    if a.Op != .Eq || a.Lhs.Count != a.Rhs.Count  return;
+    if a.Lhs.Count == 1 && c.File != null {
+        l := a.Lhs[0];
+        r := a.Rhs[0];
+        if r.Kind == .Unary {
+            u := cast(*Ast.Unary) r;
+            if u.Op == .Minus && l.Span.Hi <= u.Span.Lo && u.Span.Lo + 1 < u.Expr.Span.Lo && cast(s64) u.Expr.Span.Lo <= c.File.Text.Count {
+                text := c.File.Text;
+                eqIdx: s64 = -1;
+                i := cast(s64) u.Span.Lo - 1;
+                for i >= cast(s64) l.Span.Hi {
+                    if text[i] == 61 { // '='
+                        eqIdx = i;
+                        break;
+                    }
+                    i -= 1;
+                }
+                if eqIdx >= 0 && cast(u32) eqIdx + 1 == u.Span.Lo {
+                    emitWarning(c, .ReversedAssign, .{ Lo = cast(u32) eqIdx, Hi = u.Span.Lo + 1 }, "suspicious '=-'; did you mean '-='?");
+                }
+            }
+        }
+    }
+    for l, i: a.Lhs {
+        r := a.Rhs[i];
+        if isBlankIdent(l)  continue;
+        if isPureExpr(c, l) && sameExpr(c, l, r) {
+            emitWarning(c, .SelfAssign, .{ Lo = l.Span.Lo, Hi = r.Span.Hi }, "assigning a value to itself");
+        }
+    }
+}
+
+checkBinaryWarnings :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand, t: *Types.Type) {
+    checkPrecedenceWarning(c, v);
+
+    if !(x.Mode == .Const && y.Mode == .Const) && isPureExpr(c, v.Left) && sameExpr(c, v.Left, v.Right) {
+        if v.Op == .EqEq || v.Op == .NotEq {
+            if !Types.isFloat(t) {
+                emitWarning(c, .IdenticalOperands, v.Span, "identical operands on both sides of '%'", Lexer.tokenKindString(v.Op));
+            }
+        } else if v.Op == .Lt || v.Op == .LtEq || v.Op == .Gt || v.Op == .GtEq ||
+                  v.Op == .Minus || v.Op == .Slash || v.Op == .Percent ||
+                  v.Op == .Amp || v.Op == .Pipe || v.Op == .Caret ||
+                  v.Op == .AmpAmp || v.Op == .PipePipe {
+            emitWarning(c, .IdenticalOperands, v.Span, "identical operands on both sides of '%'", Lexer.tokenKindString(v.Op));
+        }
+    }
+
+    if !inPolyInstance(c) && !(x.Mode == .Const && y.Mode == .Const) && t != null {
+        tu := Types.underlying(t);
+        if tu.Kind == .Int && !tu.Signed {
+            if y.Mode == .Const && y.Value.Kind == .Int && Types.s128IsZero(y.Value.IntVal) {
+                if v.Op == .Lt       emitWarning(c, .UnsignedCompare, v.Span, "comparison of unsigned % with 0 is always false", typeName(t));
+                else if v.Op == .GtEq emitWarning(c, .UnsignedCompare, v.Span, "comparison of unsigned % with 0 is always true", typeName(t));
+                else if v.Op == .LtEq emitWarning(c, .UnsignedCompare, v.Span, "comparison of unsigned % <= 0 can be written as '== 0'", typeName(t));
+            } else if x.Mode == .Const && x.Value.Kind == .Int && Types.s128IsZero(x.Value.IntVal) {
+                if v.Op == .Gt       emitWarning(c, .UnsignedCompare, v.Span, "comparison of unsigned % with 0 is always false", typeName(t));
+                else if v.Op == .LtEq emitWarning(c, .UnsignedCompare, v.Span, "comparison of unsigned % with 0 is always true", typeName(t));
+                else if v.Op == .GtEq emitWarning(c, .UnsignedCompare, v.Span, "comparison of unsigned 0 >= % can be written as '== 0'", typeName(t));
+            }
+        }
+    }
+}
+
+checkPrecedenceChild :: (c: *Checker, outer: *Ast.Binary, child: *Ast.Node) {
+    if child == null || child.Kind != .Binary  return;
+    sub := cast(*Ast.Binary) child;
+    warn := false;
+    if outer.Op == .Plus || outer.Op == .Minus {
+        if sub.Op == .Shl || sub.Op == .Shr || sub.Op == .Amp || sub.Op == .Pipe || sub.Op == .Caret  warn = true;
+    } else if outer.Op == .Pipe || outer.Op == .Caret {
+        if sub.Op == .Plus || sub.Op == .Minus  warn = true;
+    }
+    if warn {
+        emitWarning(c, .Precedence, outer.Span, "add parentheses around '%' inside '%' to clarify precedence",
+                    Lexer.tokenKindString(sub.Op), Lexer.tokenKindString(outer.Op));
+    }
+}
+
+checkPrecedenceWarning :: (c: *Checker, v: *Ast.Binary) {
+    checkPrecedenceChild(c, v, v.Left);
+    checkPrecedenceChild(c, v, v.Right);
+}
+
+checkIfChainWarnings :: (c: *Checker, root: *Ast.If) {
+    if root.IsStatic || root.ElseStmt == null  return;
+    if root.Cond != null && root.Cond.Kind == .Switch  return;
+    seen: [..] *Ast.Node;
+    seen.Allocator = TEMP;
+    if isPureExpr(c, root.Cond)  arrayAdd(*seen, root.Cond);
+    cur := root.ElseStmt;
+    for cur != null {
+        if cur.Kind != .If  break;
+        nextIf := cast(*Ast.If) cur;
+        if nextIf.IsStatic  break;
+        if nextIf.Cond != null && nextIf.Cond.Kind == .Switch  break;
+        if isPureExpr(c, nextIf.Cond) {
+            dup := false;
+            for prev: seen {
+                if sameExpr(c, prev, nextIf.Cond) {
+                    emitWarning(c, .DuplicateBranch, nextIf.Cond.Span, "duplicate condition in 'if' chain");
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup  arrayAdd(*seen, nextIf.Cond);
+        }
+        cur = nextIf.ElseStmt;
+    }
+}
+
+checkIfxWarnings :: (c: *Checker, v: *Ast.Ifx) {
+    if v.IsStatic || v.ThenExpr == null || v.ElseExpr == null  return;
+    if isPureExpr(c, v.ThenExpr) && sameExpr(c, v.ThenExpr, v.ElseExpr) {
+        emitWarning(c, .DuplicateBranch, v.Span, "'ifx' has identical 'then' and 'else' branches");
+    }
+}
+
+castUsesExpected :: (c: *Checker, node: *Ast.Node) -> bool {
+    n := unwrapParens(node);
+    if n == null  return false;
+    if n.Kind == .ImplicitSelector || n.Kind == .Ifx  return true;
+    if n.Kind == .Selector  return (cast(*Ast.Selector) n).Expr == null;
+    if n.Kind == .CompoundLit  return (cast(*Ast.CompoundLit) n).Type == null;
+    if n.Kind == .Unary  return (cast(*Ast.Unary) n).Op == .Xx;
+    if n.Kind == .Binary {
+        op := (cast(*Ast.Binary) n).Op;
+        return op == .Shl || op == .Shr;
+    }
+    if n.Kind == .Ident {
+        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
+        if ok && e != null && e.OverloadSet != null  return true;
+    }
+    return false;
+}
+
+checkCastWarnings :: (c: *Checker, v: *Ast.Cast, x: Operand, t: *Types.Type) {
+    if inPolyInstance(c) || x.Mode == .Invalid || t == null || t.Kind == .Invalid  return;
+    if x.Type == t && !castUsesExpected(c, v.Expr) {
+        emitWarning(c, .RedundantCast, v.Span, "redundant cast to %", typeName(t));
+    }
+}
+
+locKeyOf :: (file: *Source.SourceFile, lo: u32) -> string {
+    return tprint("%:%", cast(u64) file, lo);
+}
+
+checkProcLocalWarnings :: (c: *Checker, info: *ProcInfo, usedLocs: *HM.Map(string, bool), warnedLocs: *HM.Map(string, bool)) {
+    for e: info.Locals {
+        if e == null || e.Implicit || e.Name == "_" || e.Used  continue;
+        if e.Type == null || e.Type.Kind == .Invalid  continue;
+        key := locKeyOf(e.File, e.Span.Lo);
+        if HM.contains(usedLocs, key) || HM.contains(warnedLocs, key)  continue;
+        HM.set(warnedLocs, key, true);
+        if e.Kind == .Var {
+            if e.Written {
+                emitWarningAt(c, .UnusedVar, e.File, e.Span, e.SuppressedWarnings, "local variable '%' is assigned but never read", e.Name);
+            } else {
+                emitWarningAt(c, .UnusedVar, e.File, e.Span, e.SuppressedWarnings, "unused local variable '%'", e.Name);
+            }
+        } else if e.Kind == .Const {
+            emitWarningAt(c, .UnusedConst, e.File, e.Span, e.SuppressedWarnings, "unused local constant '%'", e.Name);
+        } else if e.Kind == .Module {
+            if e.Mod == null || !e.Mod.HasAddContext {
+                emitWarningAt(c, .UnusedImport, e.File, e.Span, e.SuppressedWarnings, "unused import '%'", e.Name);
+            }
+        }
+    }
+}
+
 checkPostWarnings :: (c: *Checker) {
     if c.Opts.NoWarnings || c.OutDiags.ErrorCount > 0  return;
     savedDiags := c.Diags;
     c.Diags = c.OutDiags;
     defer c.Diags = savedDiags;
 
-    // Unused local variables and constants in checked procedures.
-    for p: c.Out.Procs {
-        if p.Module != null && p.Module.Implicit  continue;
-        for e: p.Locals {
-            if e.Used || e.Implicit || e.Name == "_"  continue;
-            if e.Kind == .Var {
-                emitWarningAt(c, .UnusedVar, e.File, e.Span, e.SuppressedWarnings, "unused variable '%'", e.Name);
-            } else if e.Kind == .Const {
-                emitWarningAt(c, .UnusedConst, e.File, e.Span, e.SuppressedWarnings, "unused constant '%'", e.Name);
-            }
+    usedLocs   := HM.create(string, bool, 32, TEMP);
+    warnedLocs := HM.create(string, bool, 32, TEMP);
+    for info: c.Out.Procs {
+        if info.BodyState != .Done  continue;
+        for e: info.Locals {
+            if e != null && e.Used  HM.set(usedLocs, locKeyOf(e.File, e.Span.Lo), true);
+        }
+        for p: info.Params {
+            if p != null && p.Used  HM.set(usedLocs, locKeyOf(p.File, p.Span.Lo), true);
         }
     }
 
-    // Unused bare imports.
+    // 1. Unused local variables, local constants and procedure parameters.
+    for info: c.Out.Procs {
+        if info.BodyState != .Done  continue;
+        if info.Module != null && info.Module.Implicit  continue;
+        checkProcLocalWarnings(c, info, usedLocs, warnedLocs);
+        if info.IsRun || info.IsModify || info.UsedAsValue  continue;
+        if info.Type.CCall || info.ExportName.Count > 0 || info.ForeignName.Count > 0 || info.CompilerProc != .None  continue;
+        if info.Module != null && (info.Module.Iface != null || info.Module.ImplSchema != null)  continue;
+        for p: info.Params {
+            if p == null || p.Implicit || p.Name == "_" || p.Name.Count == 0 || p.Used  continue;
+            if p.Type == null || p.Type.Kind == .Invalid  continue;
+            key := locKeyOf(p.File, p.Span.Lo);
+            if HM.contains(usedLocs, key) || HM.contains(warnedLocs, key)  continue;
+            HM.set(warnedLocs, key, true);
+            emitWarningAt(c, .UnusedParam, p.File, p.Span, info.SuppressedWarnings | p.SuppressedWarnings, "unused parameter '%'", p.Name);
+        }
+    }
+
+    // 2. Unused bare #import directives.
+    usedAt := HM.create(string, bool, 16, TEMP);
     for tr: c.TrackedImports {
-        if tr.Used || (tr.Module != null && tr.Module.Implicit)  continue;
-        emitWarningAt(c, .UnusedImport, tr.File, tr.Span, tr.Suppressed, "unused import '%'", tr.Target.Name);
+        if tr.Used  HM.set(usedAt, locKeyOf(tr.File, tr.Span.Lo), true);
+    }
+    for e: c.AllTopDecls {
+        if e != null && e.Used && e.Kind == .Module  HM.set(usedAt, locKeyOf(e.File, e.Span.Lo), true);
+    }
+    for tr: c.TrackedImports {
+        if tr.Used || tr.Target == null || HM.contains(usedAt, locKeyOf(tr.File, tr.Span.Lo))  continue;
+        if tr.Module != null && tr.Module.Implicit  continue;
+        if tr.Target.HasAddContext  continue;
+        emitWarningAt(c, .UnusedImport, tr.File, tr.Span, tr.Suppressed, "unused '#import'");
+    }
+
+    // 3. Unused named #import and unused #scope_file declarations.
+    for e: c.AllTopDecls {
+        if e == null || e.Used || e.Name == "_" || e.Name == "main"  continue;
+        if e.Module != null && e.Module.Implicit  continue;
+        if e.Kind == .Module {
+            if (e.Mod != null && e.Mod.HasAddContext) || HM.contains(usedAt, locKeyOf(e.File, e.Span.Lo))  continue;
+            emitWarningAt(c, .UnusedImport, e.File, e.Span, e.SuppressedWarnings, "unused import '%'", e.Name);
+            continue;
+        }
+        if !e.IsFilePrivate  continue;
+        if e.Kind == .Proc && e.ProcLit != null {
+            info, ok := HM.get(c.Out.Lits, e.ProcLit);
+            if ok && info != null && info.ExportName.Count > 0  continue;
+        }
+        if e.Type != null && e.Type.Kind == .Invalid  continue;
+        if e.Kind == .Proc || e.Kind == .PolyProc {
+            emitWarningAt(c, .UnusedPrivate, e.File, e.Span, e.SuppressedWarnings, "unused file-private procedure '%'", e.Name);
+        } else if e.Kind == .Var {
+            emitWarningAt(c, .UnusedPrivate, e.File, e.Span, e.SuppressedWarnings, "unused file-private variable '%'", e.Name);
+        } else if e.Kind == .Const {
+            emitWarningAt(c, .UnusedPrivate, e.File, e.Span, e.SuppressedWarnings, "unused file-private constant '%'", e.Name);
+        } else if e.Kind == .Type || e.Kind == .PolyStruct {
+            emitWarningAt(c, .UnusedPrivate, e.File, e.Span, e.SuppressedWarnings, "unused file-private type '%'", e.Name);
+        }
     }
 }

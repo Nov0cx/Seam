@@ -57,6 +57,12 @@ checkProcBody :: (c: *Checker, info: *ProcInfo) {
         checkError(c, endSpan, "the procedure does not return a value on every path");
     }
 
+    checkTailParams(c, info);
+
+    if c.Diags.ErrorCount > errBefore && info.InstFile != null && info.DisplayName.Count > 0 {
+        Diag.note(c.Diags, info.InstFile, info.InstSpan, "in instantiation of '%'", info.DisplayName);
+    }
+
     failed := c.Diags.ErrorCount > errBefore || info.UsesFailed;
     info.BodyState = ifx failed then BodyState.Failed else BodyState.Done;
     arrayAdd(*c.Out.Procs, info);
@@ -72,8 +78,9 @@ checkStmtList :: (c: *Checker, stmts: [] *Ast.Node) {
             emitWarning(c, .Unreachable, s.Span, "unreachable statement");
             warnedDead = true;
         }
+        errBeforeStmt := c.Diags.ErrorCount;
         checkStmt(c, s);
-        if !c.Yielded && !dead && stmtTerminatesFlow(c, s) {
+        if !c.Yielded && !dead && c.Diags.ErrorCount == errBeforeStmt && stmtTerminatesFlow(c, s) {
             dead = true;
         }
     }
@@ -221,11 +228,11 @@ checkStaticCond :: (c: *Checker, n: *Ast.Node) -> bool, bool {
     if c.Yielded || isBad(x)  return false, false;
     if !useAsValue(c, *x, n)  return false, false;
     if x.Mode != .Const {
-        checkError(c, n.Span, "'#if' condition must be a compile-time constant");
+        checkError(c, n.Span, "the condition of '#if' must be a compile-time constant");
         return false, false;
     }
     if !Types.isBoolean(x.Type) {
-        checkError(c, n.Span, "'#if' condition must be a bool, found %", typeName(x.Type));
+        checkError(c, n.Span, "the condition of '#if' must be a bool, found %", typeName(x.Type));
         return false, false;
     }
     return x.Value.BoolVal, true;
@@ -268,10 +275,23 @@ isBlankIdent :: (n: *Ast.Node) -> bool {
 
 checkAssignable :: (c: *Checker, x: Operand, n: *Ast.Node) -> bool {
     if isBad(x)  return false;
+    if x.Mode == .Module && c.ProcInfo != null && c.ProcInfo.IsModify {
+        u := unwrapParens(n);
+        if u != null && u.Kind == .Ident {
+            checkError(c, n.Span, "'%' is an instance parameter: '#modify' cannot assign to it", (cast(*Ast.Ident) u).Name);
+            return false;
+        }
+    }
     if x.Mode != .Var {
-        checkError(c, n.Span, "cannot assign to a non-addressable expression");
+        reason, isImm := immutableStringReason(c, n);
+        if isImm {
+            checkError(c, n.Span, "cannot assign to %", reason);
+        } else {
+            checkError(c, n.Span, "cannot assign to this expression");
+        }
         return false;
     }
+    noteChange(c, n);
     return true;
 }
 
@@ -316,7 +336,7 @@ checkAssign :: (c: *Checker, a: *Ast.Assign) {
         if isBlankIdent(l) {
             y := checkExpr(c, r, null);
             if c.Yielded  return;
-            if useAsValue(c, *y, r) && checkNoCopy(c, *y, r)  finalize(c, *y, r);
+            if useAsValue(c, *y, r)  finalize(c, *y, r);
             continue;
         }
         if l.Kind == .Index {
@@ -362,6 +382,7 @@ checkAssign :: (c: *Checker, a: *Ast.Assign) {
             convert(c, *y, x.Type, r);
         }
     }
+    checkAssignWarnings(c, a);
 }
 
 checkCompoundAssign :: (c: *Checker, a: *Ast.Assign) {
@@ -390,6 +411,13 @@ checkCompoundAssign :: (c: *Checker, a: *Ast.Assign) {
         if !Types.isInteger(x.Type) || !Types.isInteger(y.Type) {
             checkError(c, a.Span, "shift assignment requires integer operands");
             return;
+        }
+        if y.Mode == .Const && y.Value.Kind == .Int {
+            u := Types.underlying(x.Type);
+            if Types.s128IsNeg(y.Value.IntVal) || Types.s128Ge(y.Value.IntVal, Types.s128FromS64(u.Size * 8)) {
+                checkError(c, a.Rhs[0].Span, "the shift count % is out of range", Types.s128ToS64(y.Value.IntVal));
+                return;
+            }
         }
         if Types.isUntyped(y.Type)  finalize(c, *y, a.Rhs[0]);
         return;
@@ -442,12 +470,17 @@ checkIf :: (c: *Checker, node: *Ast.If) {
         return;
     }
 
-    _ = checkCond(c, node.Cond);
+    condOp := checkCond(c, node.Cond);
     if c.Yielded  return;
     if node.Hint != .None  HM.set(c.Out.BranchHints, *node.Base, node.Hint);
+    if condOp.Mode == .Const && condOp.Value.Kind == .Bool && !inPolyInstance(c) {
+        emitWarning(c, .ConstantCondition, node.Cond.Span, "condition is always %; use '#if' for a compile-time branch",
+                    ifx condOp.Value.BoolVal then "true" else "false");
+    }
 
     if node.Body != null      checkBody(c, node.Body);
     if node.ElseStmt != null  checkBody(c, node.ElseStmt);
+    checkIfChainWarnings(c, node);
 }
 
 checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
@@ -456,19 +489,30 @@ checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
     finalize(c, *subj, sw.Subject);
 
     u := Types.underlying(subj.Type);
-    if !Types.isInteger(subj.Type) && u.Kind != .Enum && u.Kind != .Bool && u.Kind != .String && u.Kind != .Proc && u.Kind != .Pointer {
-        checkError(c, sw.Subject.Span, "cannot switch on type %", typeName(subj.Type));
+    if (!Types.isInteger(subj.Type) && u.Kind != .Enum && u.Kind != .Bool && u.Kind != .String && u.Kind != .Proc && u.Kind != .Pointer) || Types.isTypeValue(subj.Type) {
+        checkError(c, sw.Subject.Span, "cannot switch on a value of type %", typeName(subj.Type));
         return;
+    }
+    if sw.IsComplete {
+        if u.Kind != .Enum {
+            checkError(c, sw.Subject.Span, "'#complete' requires an enum type, found %", typeName(subj.Type));
+        } else if u.IsFlags {
+            checkError(c, sw.Subject.Span, "'#complete' cannot be used with enum_flags %", typeName(subj.Type));
+        }
     }
 
     hasDefault := false;
+    hadBadCase := false;
     covered := HM.create(s64, bool, 16, TEMP);
+    coveredStr := HM.create(string, bool, 16, TEMP);
 
     for cc: sw.Cases {
         if cc.Hint != .None  HM.set(c.Out.BranchHints, *cc.Base, cc.Hint);
         if cc.Values.Count == 0 {
-            if hasDefault {
-                checkError(c, cc.Span, "switch has more than one default case");
+            if sw.IsComplete && u.Kind == .Enum && !u.IsFlags {
+                checkError(c, cc.Span, "a '#complete' switch cannot have a default 'case;'");
+            } else if hasDefault {
+                checkError(c, cc.Span, "more than one default 'case;' in switch");
             }
             hasDefault = true;
         } else {
@@ -477,10 +521,24 @@ checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
                 if c.Yielded  return;
                 if useAsValue(c, *v, valNode) && !isBad(v) {
                     if v.Mode != .Const {
-                        checkError(c, valNode.Span, "case value must be a constant");
+                        hadBadCase = true;
+                        if sw.IsComplete {
+                            checkError(c, valNode.Span, "a case value in a '#complete' switch must be a constant");
+                        } else {
+                            checkError(c, valNode.Span, "case value must be a constant");
+                        }
                     } else if convert(c, *v, subj.Type, valNode) {
                         if v.Value.Kind == .Int {
-                            HM.set(covered, Types.s128ToS64(v.Value.IntVal), true);
+                            iv := Types.s128ToS64(v.Value.IntVal);
+                            if HM.contains(covered, iv) {
+                                checkError(c, valNode.Span, "duplicate case value");
+                            }
+                            HM.set(covered, iv, true);
+                        } else if v.Value.Kind == .String {
+                            if HM.contains(coveredStr, v.Value.StringVal) {
+                                checkError(c, valNode.Span, "duplicate case value");
+                            }
+                            HM.set(coveredStr, v.Value.StringVal, true);
                         }
                     }
                 }
@@ -492,10 +550,10 @@ checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
         if c.Yielded  return;
     }
 
-    if sw.IsComplete && u.Kind == .Enum && !hasDefault {
+    if sw.IsComplete && u.Kind == .Enum && !u.IsFlags && !hasDefault && !hadBadCase {
         for m: u.Members {
             if !HM.contains(covered, Types.s128ToS64(m.Value)) {
-                checkError(c, sw.Span, "#complete switch is missing case '.%'", m.Name);
+                checkError(c, sw.Span, "incomplete switch on %: missing '.%'", typeName(subj.Type), m.Name);
             }
         }
     }
@@ -506,6 +564,17 @@ checkFor :: (c: *Checker, f: *Ast.For) {
     defer closeScope(c);
 
     info := ForInfo.{ Reverse = f.Reverse };
+    if f.ReverseIf != null {
+        revOp := checkExpr(c, f.ReverseIf, Types.tBool);
+        if c.Yielded  return;
+        if !isBad(revOp) {
+            if !useAsValue(c, *revOp, f.ReverseIf) || revOp.Mode != .Const || !Types.isBoolean(revOp.Type) {
+                checkError(c, f.ReverseIf.Span, "'for <=COND' needs a constant bool");
+            } else {
+                info.Reverse = revOp.Value.BoolVal;
+            }
+        }
+    }
 
     if f.Iter == null {
         // Infinite loop: `for { ... }`
@@ -560,10 +629,14 @@ checkFor :: (c: *Checker, f: *Ast.For) {
                     }
                     return;
                 }
-                checkError(c, f.Iter.Span, "cannot iterate over type %", typeName(iter.Type));
+                checkError(c, f.Iter.Span, "cannot iterate over %", typeName(iter.Type));
                 return;
             }
-            if f.ByPointer  elemType = Types.pointerTo(*c.Out.Table, elemType);
+            if f.ByPointer {
+                elemType = Types.pointerTo(*c.Out.Table, elemType);
+            } else if Types.isNoCopy(elemType) {
+                checkError(c, f.Iter.Span, "cannot iterate by value over '#no_copy' type %; use 'for *'", typeName(elemType));
+            }
 
             vIdent := ifx f.Names.Count >= 1 then f.Names[0] else null;
             vName  := ifx vIdent != null then vIdent.Name else "it";
@@ -699,7 +772,7 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
         return;
     }
     if c.DeferDepth > 0 {
-        checkError(c, ret.Span, "'return' is not allowed inside 'defer'");
+        checkError(c, ret.Span, "'return' is not allowed in a defer");
         return;
     }
 
@@ -717,32 +790,20 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
             savedTail := c.TailReturn;
             c.TailReturn = d;
             defer c.TailReturn = savedTail;
-            if c.Scope.Defers > 0 {
-                checkError(c, d.Span, "'#tail' cannot be used when a 'defer' is active");
-            }
             if d.Operand == null || d.Operand.Kind != .Call {
                 checkError(c, d.Span, "'#tail' requires a direct procedure call");
                 return;
             }
+            call := cast(*Ast.Call) d.Operand;
             op := checkExpr(c, *d.Base, ifx expected.Count == 1 then expected[0] else null);
             if c.Yielded || isBad(op)  return;
             if expected.Count == 0 {
                 if op.Mode != .NoValue {
-                    checkError(c, ret.Span, "void procedure cannot return a value");
+                    gotCount: s64 = ifx op.Type.Kind == .Tuple then op.Type.Results.Count else 1;
+                    checkError(c, ret.Span, "expected 0 return values, found %", gotCount);
                 }
-            } else if expected.Count == 1 {
-                if !Types.canConvertImplicit(op.Type, expected[0]) {
-                    mismatch(c, d.Span, op.Type, expected[0]);
-                }
-            } else if op.Type.Kind == .Tuple && op.Type.Results.Count == expected.Count {
-                for i: 0..<expected.Count {
-                    if !Types.canConvertImplicit(op.Type.Results[i], expected[i]) {
-                        mismatch(c, d.Span, op.Type.Results[i], expected[i]);
-                    }
-                }
-            } else {
-                checkError(c, ret.Span, "return count mismatch");
             }
+            checkTailCall(c, d, call, op);
             return;
         }
     }
@@ -750,6 +811,16 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
     if ret.Results.Count == 0 {
         if expected.Count > 0 {
             checkError(c, ret.Span, "expected % return value(s), found 0", expected.Count);
+        }
+        return;
+    }
+
+    // #modify allows `return true;` (1 bool) or `return false, "reason";` (bool, string).
+    if c.ProcInfo.IsModify && c.ReturnExpansion == null && ret.Results.Count == 1 {
+        op := checkExpr(c, ret.Results[0], Types.tBool);
+        if c.Yielded || isBad(op)  return;
+        if useAsValue(c, *op, ret.Results[0]) {
+            convert(c, *op, Types.tBool, ret.Results[0]);
         }
         return;
     }

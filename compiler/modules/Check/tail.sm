@@ -1,0 +1,268 @@
+// Tail call (#tail) validation and mutation tracking (Apache 2.0 license, see LICENSE).
+
+// The rules of 'return #tail f(args);': f takes the stack frame of the caller.
+checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
+    if isBad(x)  return;
+    info := c.ProcInfo;
+    if info == null  return;
+
+    if info.IsModify {
+        checkError(c, d.Span, "'#tail' is not allowed in a #modify block");
+        return;
+    }
+    if info.Type.CCall {
+        checkError(c, d.Span, "a #c_call procedure cannot make a '#tail' call");
+        return;
+    }
+    if info.ForceInline {
+        checkError(c, d.Span, "a #force_inline procedure cannot make a '#tail' call");
+        return;
+    }
+    if c.PushDepth > 0 {
+        checkError(c, d.Span, "'#tail' is not allowed in push_context: the context is in the frame of the caller");
+        return;
+    }
+
+    s := c.Scope;
+    for s != null && s != info.Scope {
+        if s.Defers > 0 {
+            checkError(c, d.Span, "'#tail' is not allowed while a defer of the procedure is pending");
+            return;
+        }
+        s = s.Parent;
+    }
+
+    calleeNode := unwrapParens(call.Expr);
+    calleeEntity: *Entity;
+    if calleeNode != null && calleeNode.Kind == .Ident {
+        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) calleeNode);
+        if ok  calleeEntity = e;
+    } else if calleeNode != null && calleeNode.Kind == .Selector {
+        e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) calleeNode);
+        if ok  calleeEntity = e;
+    }
+    if calleeEntity != null && calleeEntity.Kind == .Builtin {
+        checkError(c, call.Span, "'#tail' needs the call of a procedure, not of a built-in procedure");
+        return;
+    }
+
+    lit, hasPoly := HM.get(c.Out.PolyCalls, call);
+    if !hasPoly || lit == null {
+        lit = resolveConstProcLit(c, call.Expr);
+    }
+    callee: *ProcInfo;
+    if lit != null {
+        ci, ok := HM.get(c.Out.Lits, lit);
+        if ok  callee = ci;
+    }
+    pt: *Types.Type;
+    if callee != null {
+        pt = callee.Type;
+    } else {
+        et, ok := HM.get(c.Out.ExprTypes, call.Expr);
+        if ok && et != null  pt = Types.underlying(et);
+    }
+    if pt == null || pt.Kind != .Proc {
+        checkError(c, call.Span, "'#tail' needs the call of a procedure");
+        return;
+    }
+
+    if callee != null && callee.CompilerProc != .None {
+        checkError(c, call.Span, "'#tail' cannot call a #compiler procedure");
+        return;
+    }
+    if pt.CCall {
+        checkError(c, call.Span, "'#tail' cannot call a #c_call procedure");
+        return;
+    }
+    if callee != null && callee.ForceInline {
+        checkError(c, call.Span, "'#tail' cannot call a #force_inline procedure");
+        return;
+    }
+    if info.Cold {
+        checkError(c, d.Span, "a #cold procedure cannot make a '#tail' call");
+        return;
+    }
+    if callee != null && callee.Cold {
+        checkError(c, call.Span, "'#tail' cannot call a #cold procedure");
+        return;
+    }
+
+    results := info.Type.Results;
+    same := pt.Results.Count == results.Count;
+    for t, i: pt.Results {
+        if same && t != results[i]  same = false;
+    }
+    if !same {
+        checkError(c, call.Span, "the results of a '#tail' call must have the result types of the procedure");
+        return;
+    }
+    if !IR.sameAbiSignature(pt, info.Type) {
+        checkError(c, call.Span, "a '#tail' call needs a procedure that takes its parameters in the same registers and stack slots as the caller");
+        return;
+    }
+
+    plan, hasPlan := HM.get(c.Out.CallPlans, call);
+    if !hasPlan  return;
+    fields: [] *Ast.Field;
+    if lit != null  fields = lit.Type.Params;
+
+    for ev: plan.Evals {
+        if ev.Kind != .Expr  continue;
+        target, hasConv := HM.get(c.Out.Converts, ev.Expr);
+        if hasConv && target != null {
+            et, hasEt := HM.get(c.Out.ExprTypes, ev.Expr);
+            from := ifx hasEt && et != null then Types.underlying(et) else null;
+            to := Types.underlying(target);
+            if to.IsAny || (to.Kind == .Slice && from != null && from.Kind == .Array) {
+                checkError(c, ev.Expr.Span, "the argument converts to %, which points into the frame of the caller", typeName(target));
+                continue;
+            }
+        }
+        if IR.paramByRef(pt, ev.ParamIndex) {
+            checkTailByRefArg(c, ev.Expr, pt.Params[ev.ParamIndex]);
+        }
+    }
+    for pi: plan.Defaults {
+        if IR.paramByRef(pt, pi) {
+            pName := ifx pi < fields.Count && fields[pi].Name != null then fields[pi].Name.Name else "?";
+            checkError(c, call.Span, "the default value of parameter '%' is in the frame of the caller; give the argument", pName);
+        }
+    }
+    if plan.VariadicParam >= 0 {
+        spread := plan.VariadicSpread;
+        if spread == null && plan.VariadicElems.Count > 0 {
+            checkError(c, plan.VariadicElems[0].Span, "the variadic arguments of a '#tail' call are in the frame of the caller; spread a slice");
+        } else if spread != null {
+            st, ok := HM.get(c.Out.ExprTypes, spread);
+            if ok && st != null && Types.underlying(st).Kind == .Array {
+                checkError(c, spread.Span, "a spread array is in the frame of the caller; spread a slice");
+            }
+        }
+    }
+}
+
+checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
+    argT, hasT := HM.get(c.Out.ExprTypes, arg);
+    if !hasT || argT == null || Types.underlying(argT) != Types.underlying(paramType) {
+        checkError(c, arg.Span, "a by-reference argument of a '#tail' call must have the type of the parameter");
+        return;
+    }
+    if HM.contains(c.Out.Values, arg) {
+        tailArgError(c, arg);
+        return;
+    }
+    x := arg;
+    for true {
+        if x == null  break;
+        if x.Kind == .Paren {
+            x = (cast(*Ast.Paren) x).Expr;
+            continue;
+        }
+        if x.Kind == .Deref  return;
+        if x.Kind == .Selector {
+            sel := cast(*Ast.Selector) x;
+            me, isMod := HM.get(c.Out.ModuleSelectors, sel);
+            if isMod && me != null {
+                if me.Kind != .Var  tailArgError(c, arg);
+                return;
+            }
+            bt, ok := HM.get(c.Out.ExprTypes, sel.Expr);
+            if ok && bt != null {
+                bu := Types.underlying(bt);
+                if bu.Kind == .Pointer  return;
+                if bu.Kind == .Struct || bu.Kind == .Union {
+                    x = sel.Expr;
+                    continue;
+                }
+            }
+        }
+        if x.Kind == .Index {
+            idx := cast(*Ast.Index) x;
+            oc, isOp := HM.get(c.Out.OperatorCalls, *idx.Base);
+            if isOp {
+                if !oc.Deref  tailArgError(c, arg);
+                return;
+            }
+            bt, ok := HM.get(c.Out.ExprTypes, idx.Expr);
+            if ok && bt != null {
+                bu := Types.underlying(bt);
+                if bu.Kind == .Slice || bu.Kind == .DynamicArray || bu.Kind == .Pointer  return;
+                if bu.Kind == .Array {
+                    x = idx.Expr;
+                    continue;
+                }
+            }
+        }
+        if x.Kind == .Ident {
+            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) x);
+            if !ok || e == null  return;
+            if e.Kind == .FieldAlias {
+                if e.UsingBaseDeref  return;
+                e = e.UsingBase;
+            }
+            if e == null  return;
+            if e.Kind == .Context  return;
+            if e.Kind == .Var {
+                if e.Owner == null || e.Run != null  return;
+                info := c.ProcInfo;
+                for p, i: info.Params {
+                    if p == e && IR.paramByRef(info.Type, i) {
+                        arrayAdd(*info.TailParams, TailParam.{ Param = e, Span = arg.Span });
+                        return;
+                    }
+                }
+            }
+        }
+        tailArgError(c, arg);
+        return;
+    }
+}
+
+tailArgError :: (c: *Checker, arg: *Ast.Node) {
+    checkError(c, arg.Span, "a by-reference argument of a '#tail' call must be a global variable, a value through a pointer or a by-reference parameter of the caller; a value in the frame of the caller is not valid after the call");
+}
+
+checkTailParams :: (c: *Checker, info: *ProcInfo) {
+    for tp: info.TailParams {
+        if tp.Param.Changed {
+            checkError(c, tp.Span, "a '#tail' call cannot pass parameter '%' by reference: the procedure changes it or takes its address", tp.Param.Name);
+        }
+    }
+}
+
+noteChange :: (c: *Checker, n: *Ast.Node) {
+    if c.ProcInfo == null  return;
+    x := n;
+    for x != null {
+        if x.Kind == .Paren {
+            x = (cast(*Ast.Paren) x).Expr;
+            continue;
+        }
+        if x.Kind == .Selector {
+            sel := cast(*Ast.Selector) x;
+            if HM.contains(c.Out.ModuleSelectors, sel)  return;
+            bt, ok := HM.get(c.Out.ExprTypes, sel.Expr);
+            if !ok || bt == null || Types.underlying(bt).Kind == .Pointer  return;
+            x = sel.Expr;
+            continue;
+        }
+        if x.Kind == .Index {
+            idx := cast(*Ast.Index) x;
+            bt, ok := HM.get(c.Out.ExprTypes, idx.Expr);
+            if !ok || bt == null || Types.underlying(bt).Kind != .Array  return;
+            x = idx.Expr;
+            continue;
+        }
+        if x.Kind == .Ident {
+            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) x);
+            if ok && e != null {
+                if e.Kind == .FieldAlias && !e.UsingBaseDeref  e = e.UsingBase;
+                if e != null && e.Kind == .Var && e.Owner != null {
+                    e.Changed = true;
+                }
+            }
+        }
+        return;
+    }
+}

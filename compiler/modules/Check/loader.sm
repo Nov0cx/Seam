@@ -509,9 +509,10 @@ declareTopLevel :: (c: *Checker, d: *Ast.Decl, mod: *Module, fscope: *Scope, inF
                 existed := HM.contains(fscope.Entities, key);
                 expEnt, expExists := HM.get(mod.ExportScope.Entities, key);
                 if expExists && expEnt.File == c.File && !(isOverloadable(expEnt) && isOverloadable(e)) {
-                    checkError(c, e.Span, "'%' is declared more than once in this file", e.Name);
+                    reportDuplicate(c, e, expEnt, "file");
                 } else if !addToScopeMap(c, fscope.Entities, e) {
-                    checkError(c, e.Span, "'%' is declared more than once in this file", e.Name);
+                    curEnt, _ := HM.get(fscope.Entities, key);
+                    reportDuplicate(c, e, curEnt, "file");
                 } else if !existed {
                     checkCaseCollision(c, fscope, e, mod.ExportScope, sameFileOnly = true);
                 }
@@ -519,9 +520,10 @@ declareTopLevel :: (c: *Checker, d: *Ast.Decl, mod: *Module, fscope: *Scope, inF
                 existed := HM.contains(mod.ExportScope.Entities, key);
                 privEnt, privExists := HM.get(fscope.Entities, key);
                 if privExists && !(isOverloadable(privEnt) && isOverloadable(e)) {
-                    checkError(c, e.Span, "'%' is declared more than once in this file", e.Name);
+                    reportDuplicate(c, e, privEnt, "file");
                 } else if !addToScopeMap(c, mod.ExportScope.Entities, e) {
-                    checkError(c, e.Span, "'%' is declared more than once in this scope", e.Name);
+                    curEnt, _ := HM.get(mod.ExportScope.Entities, key);
+                    reportDuplicate(c, e, curEnt, "scope");
                 } else if !existed {
                     checkCaseCollision(c, mod.ExportScope, e, fscope);
                 }
@@ -713,9 +715,11 @@ checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: []
             ifaceSchema, isIface := paramInterface(c, f.Type, pi);
             if isIface {
                 mp.Iface = ifaceSchema;
-                mp.Type  = Types.tVoid;
+                mp.Type  = ifx ifaceSchema == null then Types.tInvalid else Types.tVoid;
                 if f.DefaultValue != null {
-                    checkError(c, f.DefaultValue.Span, "an interface parameter cannot have a default value");
+                    checkError(c, f.DefaultValue.Span, "the interface parameter '%' cannot have a default value; every import passes an instance", f.Name.Name);
+                    mp.Iface = null;
+                    mp.Type  = Types.tInvalid;
                 }
                 arrayAdd(params, mp);
                 continue;
@@ -930,17 +934,28 @@ checkImportArgsWithMods :: (c: *Checker, d: *Ast.Directive, modName: string, sch
 
 checkModuleArgValueWithMod :: (c: *Checker, node: *Ast.Node, param: ModuleParam) -> Types.ConstValue, *Module, bool {
     if param.Iface != null {
-        op := checkExpr(c, node, null);
-        if c.Yielded || op.Mode == .Invalid  return .{}, null, false;
-        if op.Mode != .Module || op.Mod == null || op.Mod.Iface == null {
-            checkError(c, node.Span, "parameter '%' needs an instance of the interface '%'", param.Name, param.Iface.Name);
+        mod: *Module;
+        if node.Kind == .Directive && (cast(*Ast.Directive) node).Name == "import" {
+            mod = resolveImport(c, cast(*Ast.Directive) node);
+            if c.Yielded || mod == null  return .{}, null, false;
+        } else {
+            op := checkExpr(c, node, null);
+            if c.Yielded || op.Mode == .Invalid  return .{}, null, false;
+            if op.Mode != .Module || op.Mod == null {
+                checkError(c, node.Span, "the parameter '%' needs an instance of the interface '%', such as '#import \"%\"(impl = \"Name\")'", param.Name, param.Iface.Name, param.Iface.Name);
+                return .{}, null, false;
+            }
+            mod = op.Mod;
+        }
+        if mod.Iface == null {
+            checkError(c, node.Span, "the parameter '%' needs an instance of the interface '%'; '%' is a module, not an interface instance", param.Name, param.Iface.Name, mod.Name);
             return .{}, null, false;
         }
-        if op.Mod.Iface != param.Iface {
-            checkError(c, node.Span, "parameter '%' needs an instance of the interface '%', not of '%'", param.Name, param.Iface.Name, op.Mod.Iface.Name);
+        if mod.Iface != param.Iface {
+            checkError(c, node.Span, "the parameter '%' needs an instance of the interface '%', not of '%'", param.Name, param.Iface.Name, mod.Iface.Name);
             return .{}, null, false;
         }
-        return .{}, op.Mod, true;
+        return .{}, mod, true;
     }
     if param.Type.Kind == .Invalid {
         checkExpr(c, node, null);
