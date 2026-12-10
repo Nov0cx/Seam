@@ -411,6 +411,7 @@ if err  reportFatal("bad header");   // unlikely branch, no hint needed
 | `shadow` | Local variable in an inner block with the same name as a local variable or parameter in the same procedure |
 | `redundant_cast` | `cast(T) x` when `x` already has type `T` (skipped in generic instantiations and when the cast supplies an expected type) |
 | `c_layout_union` | `#c_layout` on a `union` (a union already has the C layout) |
+| `case_collision` | Two declarations in the same scope whose names differ only in casing (`print` and `Print`) |
 
 **Files**
 

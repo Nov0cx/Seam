@@ -27,6 +27,7 @@ Warning_Kind :: enum u8 {
     Shadow,
     Redundant_Cast,
     C_Layout_Union,
+    Case_Collision,
 }
 
 Warning_Set :: bit_set[Warning_Kind]
@@ -51,6 +52,7 @@ WARNING_NAMES := [Warning_Kind]string{
     .Shadow             = "shadow",
     .Redundant_Cast     = "redundant_cast",
     .C_Layout_Union     = "c_layout_union",
+    .Case_Collision     = "case_collision",
 }
 
 // Tracks a bare '#import' directive so unused_import can report it after checking.
@@ -527,6 +529,67 @@ check_shadowing :: proc(c: ^Checker, e: ^Entity) {
                 diag.add(c.diags, .Note, outer.file, outer.span, "'%s' is declared here", outer.name)
             }
             return
+        }
+    }
+}
+
+@(private = "file")
+ascii_lower_buf :: proc(s: string, buf: []u8) -> (lower: string, changed: bool) {
+    if len(s) > len(buf) {
+        out := make([]u8, len(s), context.temp_allocator)
+        for i := 0; i < len(s); i += 1 {
+            ch := s[i]
+            if 'A' <= ch && ch <= 'Z' {
+                out[i] = ch + ('a' - 'A')
+                changed = true
+            } else {
+                out[i] = ch
+            }
+        }
+        return string(out), changed
+    }
+    for i := 0; i < len(s); i += 1 {
+        ch := s[i]
+        if 'A' <= ch && ch <= 'Z' {
+            buf[i] = ch + ('a' - 'A')
+            changed = true
+        } else {
+            buf[i] = ch
+        }
+    }
+    return string(buf[:len(s)]), changed
+}
+
+// Warns when a declaration reuses a name in the same scope with different casing (e.g. 'print' and 'Print').
+@(private)
+check_case_collision :: proc(c: ^Checker, scope: ^Scope, e: ^Entity, extra: ^Scope = nil, same_file_only := false) {
+    if c.opts.no_warnings || e == nil || e.implicit || e.name == "_" || e.key != "" {
+        return
+    }
+    if e.module != nil && e.module.implicit {
+        return
+    }
+    buf: [128]u8
+    lower, changed := ascii_lower_buf(e.name, buf[:])
+    warned         := false
+    if existing, ok := scope.lower_entities[lower]; ok {
+        if existing.name != e.name {
+            if emit_warning(c, .Case_Collision, e.span, "'%s' differs only in casing from '%s' in the same scope", e.name, existing.name) {
+                diag.add(c.diags, .Note, existing.file, existing.span, "'%s' is declared here", existing.name)
+            }
+            warned = true
+        }
+    } else {
+        key := changed ? strings.clone(lower) : e.name
+        scope.lower_entities[key] = e
+    }
+    if !warned && extra != nil {
+        if existing, ok := extra.lower_entities[lower]; ok && existing.name != e.name {
+            if !same_file_only || existing.file == e.file {
+                if emit_warning(c, .Case_Collision, e.span, "'%s' differs only in casing from '%s' in the same scope", e.name, existing.name) {
+                    diag.add(c.diags, .Note, existing.file, existing.span, "'%s' is declared here", existing.name)
+                }
+            }
         }
     }
 }

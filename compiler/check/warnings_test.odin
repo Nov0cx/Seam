@@ -72,7 +72,7 @@ poly_warning_dedup_and_conditional_use :: proc(t: ^testing.T) {
             f(cast(f64) 2.0);
         }
     `
-    d1 := check_with_opts(src_used, {})
+    d1       := check_with_opts(src_used, {})
     testing.expect_value(t, d1.error_count, 0)
     testing.expect_value(t, d1.warning_count, 0)
 
@@ -88,7 +88,7 @@ poly_warning_dedup_and_conditional_use :: proc(t: ^testing.T) {
             f(cast(f64) 2.0);
         }
     `
-    d2 := check_with_opts(src_dup, {})
+    d2      := check_with_opts(src_dup, {})
     testing.expect_value(t, d2.error_count, 0)
     testing.expect_value(t, d2.warning_count, 1)
 }
@@ -108,7 +108,48 @@ file_wide_no_warnings :: proc(t: ^testing.T) {
             a = a;
         }
     `
-    d := check_with_opts(src, {})
+    d   := check_with_opts(src, {})
     testing.expect_value(t, d.error_count, 0)
     testing.expect_value(t, d.warning_count, 0)
+}
+
+@(test)
+case_collision_warning :: proc(t: ^testing.T) {
+    defer free_all(context.temp_allocator)
+    context.allocator = context.temp_allocator
+
+    // Local scope: 'print' and 'Print'.
+    d1 := check_with_opts("main :: () { print := 1; Print := 2; _ = print; _ = Print; }", {})
+    testing.expect_value(t, d1.error_count, 0)
+    testing.expect_value(t, d1.warning_count, 1)
+
+    // File scope: procedure 'print' and struct 'Print'.
+    d2 := check_with_opts("print :: () {} Print :: struct { X: s32; } main :: () { print(); p: Print; _ = p; }", {})
+    testing.expect_value(t, d2.error_count, 0)
+    testing.expect_value(t, d2.warning_count, 1)
+
+    // File scope: #scope_file and #scope_export in the same file.
+    d3 := check_with_opts("#scope_file\nhelper :: () {}\n#scope_export\nHelper :: struct { X: s32; }\nmain :: () { helper(); h: Helper; _ = h; }", {})
+    testing.expect_value(t, d3.error_count, 0)
+    testing.expect_value(t, d3.warning_count, 1)
+
+    // Parameters differing only in casing.
+    d4 := check_with_opts("f :: (x: s32, X: s32) -> s32 { return x + X; } main :: () { _ = f(1, 2); }", {})
+    testing.expect_value(t, d4.error_count, 0)
+    testing.expect_value(t, d4.warning_count, 1)
+
+    // Different scopes do not warn (type 'Foo' at file scope, local 'foo' in procedure).
+    d5 := check_with_opts("Foo :: struct { X: s32; } main :: () { foo: Foo; { FOO := 1; _ = FOO; } _ = foo; }", {})
+    testing.expect_value(t, d5.error_count, 0)
+    testing.expect_value(t, d5.warning_count, 0)
+
+    // Overloads with identical casing do not warn; multiple overloads of a colliding name warn once.
+    d6 := check_with_opts("print :: (a: s32) { _ = a; } print :: (a: f64) { _ = a; } Print :: (a: s32) { _ = a; } Print :: (a: f64) { _ = a; } main :: () { print(1); Print(1); }", {})
+    testing.expect_value(t, d6.error_count, 0)
+    testing.expect_value(t, d6.warning_count, 1)
+
+    // Suppressed by #no_warnings("case_collision").
+    d7 := check_with_opts("main :: () { print := 1; #no_warnings(\"case_collision\") Print := 2; _ = print; _ = Print; }", {})
+    testing.expect_value(t, d7.error_count, 0)
+    testing.expect_value(t, d7.warning_count, 0)
 }

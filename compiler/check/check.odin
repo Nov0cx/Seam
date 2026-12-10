@@ -241,6 +241,7 @@ Library :: struct {
 Scope :: struct {
     parent:          ^Scope,
     entities:        map[string]^Entity,
+    lower_entities:  map[string]^Entity,
     imports:         [dynamic]^Module,
     import_trackers: map[^Module]^Tracked_Import,
     module:          ^Module, // non-nil on a file scope: looks up module exports before imports
@@ -972,9 +973,13 @@ add_entity :: proc(c: ^Checker, e: ^Entity) -> bool {
     if e.name == "_" {
         return true
     }
+    existed := scope_key(e) in c.scope.entities
     if !add_overload(c, &c.scope.entities, e) {
         error(c, e.span, "'%s' is declared more than once in this scope", e.name)
         return false
+    }
+    if !existed {
+        check_case_collision(c, c.scope, e)
     }
     return true
 }

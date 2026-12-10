@@ -411,6 +411,7 @@ load_module :: proc(c: ^Checker, mod: ^Module, entry_file: ^source.Source_File, 
             e.mod = param_mods[i]
         }
         mod.export_scope.entities[e.name] = e
+        check_case_collision(c, mod.export_scope, e)
     }
 
     queue       := make([dynamic]Pending_File, context.temp_allocator)
@@ -584,16 +585,22 @@ declare_top_level :: proc(c: ^Checker, d: ^ast.Decl, mod: ^Module, fscope: ^Scop
 
         if e.name != "_" {
             if in_file_scope {
+                existed := scope_key(e) in fscope.entities
                 if existing, exp_exists := mod.export_scope.entities[scope_key(e)]; exp_exists && existing.file == c.file && !(is_overloadable(existing) && is_overloadable(e)) {
                     report_duplicate(c, e, existing, "file")
                 } else if !add_overload(c, &fscope.entities, e) {
                     report_duplicate(c, e, fscope.entities[scope_key(e)], "file")
+                } else if !existed {
+                    check_case_collision(c, fscope, e, mod.export_scope, same_file_only = true)
                 }
             } else {
+                existed := scope_key(e) in mod.export_scope.entities
                 if existing, priv_exists := fscope.entities[scope_key(e)]; priv_exists && !(is_overloadable(existing) && is_overloadable(e)) {
                     report_duplicate(c, e, existing, "file")
                 } else if !add_overload(c, &mod.export_scope.entities, e) {
                     report_duplicate(c, e, mod.export_scope.entities[scope_key(e)], "scope")
+                } else if !existed {
+                    check_case_collision(c, mod.export_scope, e, fscope)
                 }
             }
         }
