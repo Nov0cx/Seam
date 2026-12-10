@@ -53,6 +53,15 @@ Notes:
 
 ## Reproducing
 
+With Thor:
+
+```powershell
+thor bench gen
+thor bench
+```
+
+Or directly:
+
 ```powershell
 odin build compiler -collection:seam=. -out:build/bench/seam.exe -o:speed
 odin build tools/gen_bench -out:build/bench/gen_bench.exe -o:speed
