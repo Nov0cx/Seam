@@ -224,7 +224,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - [x] Declarations, constants, folding, range checks, expressions, statements, `or_return`/`or_else`/`or_break`/`errdefer`, `#no_copy`, relative pointers, `using`
      - [x] Procedure and operator overloading, generics (`$T`, polymorphic structs, `#modify`, `#compiles`), `TypeInfo` and typed notes
      - [x] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#creates`/`#destroys`/`#borrows`, `#where`/`#exists`, `#signature`, `checkAllImplementations`
-     - [ ] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`
+     - [x] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`
      - [ ] Compile-time tooling: `seam expand`, `seam explain-call`, expansion-chain diagnostics
    - [ ] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/`
 

@@ -1,0 +1,937 @@
+// #code, #unquote and #insert: Code values and inserted AST code (Apache 2.0 license, see LICENSE).
+
+// A Code value: index + 1 of its CodeValue in CheckedFile.Codes. 0 is the empty code.
+CodeHandle :: #type,distinct s64;
+
+SpliceKind :: enum u8 {
+    None;
+    Code;
+    CodeList;
+    Int;
+    Float;
+    Bool;
+    String;
+    Type;
+}
+
+// A value that an #unquote splices.
+Splice :: struct {
+    Kind: SpliceKind;
+    using Payload: union {
+        CodeVal:   CodeHandle;
+        ListVal:   [] CodeHandle;
+        IntVal:    Types.S128;
+        FloatVal:  f64;
+        BoolVal:   bool;
+        StringVal: string;
+        TypeVal:   *Types.Type;
+    };
+}
+
+// A template is the code of a #code. A quote is a template with the values of its #unquote directives.
+// A tree is code that the Code node procedures made: its names keep the hygiene they had.
+CodeValue :: struct {
+    Template:      CodeHandle; // a quote: its template; 0 for a template
+    Node:          *Ast.Node;  // a template or tree: an expression, or *Ast.Block for a block
+    IsBlock:       bool;
+    IsTree:        bool;
+    File:          *Source.SourceFile;
+    Home:          *Scope;     // where names without backtick resolve
+    ReturnExp:     *Expansion; // return_expansion where #code was evaluated, when HasReturnExp
+    HasReturnExp:  bool;
+    LoopTarget:    *Ast.For;   // enclosing loop where #code was evaluated, when HasLoopTarget
+    HasLoopTarget: bool;
+    Unquotes:      [] *Ast.Directive; // a template: its #unquote directives in order
+    UnquoteTypes:  [] *Types.Type;    // a template: the type of each #unquote value
+    Splices:       [] Splice;         // a quote: one for each #unquote of its template
+}
+
+// A name without backtick in inserted Code or a macro expansion.
+Hygiene :: struct {
+    Key:  string;     // the name with the mark of its insertion
+    Home: *Scope;
+    Code: CodeHandle; // when non-zero, Home follows c.Out.Codes[Code - 1].Home across re-checks
+}
+
+hygieneHome :: (c: *Checker, h: Hygiene) -> *Scope {
+    idx := cast(s64) h.Code;
+    if idx > 0 && idx <= c.Out.Codes.Count {
+        return c.Out.Codes[idx - 1].Home;
+    }
+    return h.Home;
+}
+
+// The #unquote directives of a template and the types of their values.
+codeUnquotes :: (s: *Session, template: CodeHandle) -> [] *Ast.Directive, [] *Types.Type {
+    t := *s.Checker.Out.Codes[cast(s64) template - 1];
+    return t.Unquotes, t.UnquoteTypes;
+}
+
+// A new Code value: template with the values of its #unquote directives. Copies splices.
+addQuote :: (s: *Session, template: CodeHandle, splices: [] Splice) -> CodeHandle {
+    c := s.Checker;
+    copied := newArray(splices.Count, Splice, c.OutAlloc);
+    for sp, i: splices {
+        copied[i] = sp;
+        if sp.Kind == .CodeList {
+            list := newArray(sp.ListVal.Count, CodeHandle, c.OutAlloc);
+            for h, j: sp.ListVal  list[j] = h;
+            copied[i].ListVal = list;
+        } else if sp.Kind == .String {
+            copied[i].StringVal = cloneString(sp.StringVal, c.OutAlloc);
+        }
+    }
+    cv := CodeValue.{
+        Template = template,
+        Splices  = copied,
+    };
+    arrayAdd(*c.Out.Codes, cv);
+    return cast(CodeHandle) c.Out.Codes.Count;
+}
+
+// A variable of type Code: only a local variable of compile-time code.
+checkCodeVar :: (c: *Checker, e: *Entity) {
+    if e.Type != null && Types.isCode(e.Type) && (e.Owner == null || !inCompileTimeCode(c)) {
+        checkError(c, e.Span, "'%' cannot be a variable of type % here: a Code value exists only at compile time, in #run code and #compile_time procedures", e.Name, typeName(e.Type));
+    }
+}
+
+// A clone hook that keeps the hygiene of inserted names, or null when there is none.
+hygieneHook :: (c: *Checker) -> *Ast.CloneHook {
+    if HM.count(c.Hygiene) == 0  return null;
+    hook := new(Ast.CloneHook, TEMP);
+    hook.Ident = copyHygiene;
+    hook.Data  = cast(*void) c;
+    return hook;
+}
+
+copyHygiene :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
+    c := cast(*Checker) data;
+    h, ok := HM.get(c.Hygiene, original);
+    if ok  HM.set(c.Hygiene, clone, h);
+}
+
+// Checks the code of a TypedCode argument in a new scope of the call.
+// The types of its nodes stay in NodeTypes. Runs no #run and makes no instances.
+checkTypedCode :: (c: *Checker, cv: CodeValue) -> bool {
+    savedScope := c.Scope;
+    c.Scope = newScope(c, c.Scope);
+    locals := ifx c.ProcInfo != null then c.ProcInfo.Locals.Count else 0;
+    convMark := c.SpecConverts.Count;
+    errors := c.Diags.ErrorCount;
+    c.Speculative += 1;
+    if cv.IsBlock {
+        checkStmtList(c, (cast(*Ast.Block) cv.Node).Stmts);
+    } else {
+        op := checkExpr(c, cv.Node, null);
+        if op.Mode == .Const || op.Mode == .Value || op.Mode == .Var {
+            finalize(c, *op, cv.Node);
+        }
+    }
+    c.Speculative -= 1;
+    record := Ast.CloneHook.{ Cloned = recordNodeType, Data = cast(*void) c };
+    _ = Ast.cloneNode(cv.Node, TEMP, *record);
+    for i: convMark..<c.SpecConverts.Count {
+        HM.remove(c.Out.Converts, c.SpecConverts[i]);
+    }
+    c.SpecConverts.Count = convMark;
+    if c.ProcInfo != null {
+        c.ProcInfo.Locals.Count = locals;
+    }
+    c.Scope = savedScope;
+    return !c.Yielded && c.Diags.ErrorCount == errors;
+}
+
+recordNodeType :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+    _ = clone;
+    c := cast(*Checker) data;
+    t, ok := HM.get(c.Out.ExprTypes, original);
+    if ok && t != null  HM.set(c.NodeTypes, original, t);
+}
+
+copyNodeType :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+    m := cast(*Materializer) data;
+    t, ok := HM.get(m.C.NodeTypes, original);
+    if ok  HM.set(m.C.NodeTypes, clone, t);
+}
+
+// The type of a node of TypedCode, or null.
+sessionNodeType :: (s: *Session, n: *Ast.Node) -> *Types.Type {
+    t, ok := HM.get(s.Checker.NodeTypes, n);
+    if !ok || t == null || t.Kind == .Tuple || t.Kind == .Void || t.Kind == .Invalid  return null;
+    if Types.isUntyped(t)  return Types.defaultType(t);
+    return t;
+}
+
+// The scope key of a declared name: empty (use Name), or the hygienic key of inserted Code.
+identKey :: (c: *Checker, name: *Ast.Ident) -> string {
+    if HM.count(c.Hygiene) > 0 {
+        h, ok := HM.get(c.Hygiene, name);
+        if ok  return h.Key;
+    }
+    return "";
+}
+
+// #code expr, #code { }.
+checkCode :: (c: *Checker, d: *Ast.Directive) -> Operand {
+    handle, cached := HM.get(c.Out.Quotes, d);
+    if !cached {
+        node: *Ast.Node = cast(*Ast.Node) d.Block;
+        if node == null  node = d.Operand;
+        if node == null  return invalidOp();
+
+        unquotes: [..] *Ast.Directive;
+        unquotes.Allocator = c.OutAlloc;
+        hook := Ast.CloneHook.{ Replace = collectUnquote, Data = cast(*void) *unquotes };
+        _ = Ast.cloneNode(node, TEMP, *hook);
+        for u: unquotes {
+            if u.Name == "code" {
+                checkError(c, u.Span, "'#code' inside '#code' is not supported");
+                return invalidOp();
+            }
+        }
+        cv := CodeValue.{
+            Node     = node,
+            IsBlock  = d.Block != null,
+            File     = c.File,
+            Home     = c.Scope,
+            Unquotes = unquotes[0..<unquotes.Count],
+        };
+        arrayAdd(*c.Out.Codes, cv);
+        handle = cast(CodeHandle) c.Out.Codes.Count;
+        HM.set(c.Out.Quotes, d, handle);
+    }
+
+    // A body that is checked again has new scopes.
+    cvPtr := *c.Out.Codes[cast(s64) handle - 1];
+    cvPtr.Home = c.Scope;
+    if c.ProcInfo != null {
+        cvPtr.ReturnExp    = c.ReturnExpansion;
+        cvPtr.HasReturnExp = true;
+        isForBody, _ := HM.get(c.ForBodyQuotes, d);
+        if !isForBody {
+            cvPtr.LoopTarget    = c.CurrentLoop;
+            cvPtr.HasLoopTarget = true;
+        }
+    }
+
+    unquotes := cvPtr.Unquotes;
+    utypes := newArray(unquotes.Count, *Types.Type, c.OutAlloc);
+    ok := true;
+    for u, i: unquotes {
+        utypes[i] = checkUnquote(c, u);
+        if c.Yielded  return invalidOp();
+        if utypes[i] == null  ok = false;
+    }
+    cvPtr.UnquoteTypes = utypes;
+    if !ok  return invalidOp();
+
+    isTyped, _ := HM.get(c.TypedQuotes, d);
+    if isTyped {
+        if !checkTypedCode(c, cvPtr.*)  return invalidOp();
+        return .{ Mode = .Const, Type = Types.tTypedCode, Value = Types.constS64(cast(s64) handle) };
+    }
+    if unquotes.Count == 0 {
+        return .{ Mode = .Const, Type = Types.tCode, Value = Types.constS64(cast(s64) handle) };
+    }
+    if !inCompileTimeCode(c) {
+        checkError(c, d.Span, "a '#code' with '#unquote' is only allowed in compile-time code: #run code and #compile_time procedures");
+        return invalidOp();
+    }
+    return .{ Mode = .Value, Type = Types.tCode };
+}
+
+// Collects the #unquote directives of a template without looking into their arguments.
+collectUnquote :: (data: *void, n: *Ast.Node, inList: bool) -> [] *Ast.Node, bool {
+    _ = inList;
+    empty: [] *Ast.Node;
+    if n.Kind != .Directive  return empty, false;
+    d := cast(*Ast.Directive) n;
+    if d.Name != "unquote" && d.Name != "code"  return empty, false;
+    list := cast(*[..] *Ast.Directive) data;
+    arrayAdd(list, d);
+    out := newArray(1, *Ast.Node, TEMP);
+    out[0] = n;
+    return out, true;
+}
+
+// The value of an #unquote. Gives its type, or null after an error.
+checkUnquote :: (c: *Checker, u: *Ast.Directive) -> *Types.Type {
+    if u.Args.Count != 1 {
+        checkError(c, u.Span, "'#unquote' takes one value");
+        return null;
+    }
+    arg := u.Args[0];
+    if arg.Kind == .Spread {
+        sp := cast(*Ast.Spread) arg;
+        x := checkExpr(c, sp.Expr, null);
+        if c.Yielded || isBad(x) || !useAsValue(c, *x, sp.Expr)  return null;
+        xu := Types.underlying(x.Type);
+        if (xu.Kind == .Slice || xu.Kind == .DynamicArray) && Types.isCode(xu.Elem) {
+            return x.Type;
+        }
+        checkError(c, sp.Expr.Span, "'#unquote(..x)' needs a slice or dynamic array of Code, not %", typeName(x.Type));
+        return null;
+    }
+    x := checkExpr(c, arg, null);
+    if c.Yielded || isBad(x)  return null;
+    finalize(c, *x, arg);
+    if !useAsValue(c, *x, arg)  return null;
+    t := x.Type;
+    if Types.isCode(t) || t == Types.tType || Types.isInteger(t) || Types.isFloat(t) || Types.isBoolean(t) || Types.underlying(t).Kind == .String || isCodeNodePointer(c, t) {
+        return t;
+    }
+    checkError(c, arg.Span, "'#unquote' cannot splice a value of type %; it splices Code, a *CodeNode, an integer, a float, a bool, a string or a Type", typeName(t));
+    return null;
+}
+
+// True for a pointer to CodeNode or to a node struct of the Compiler module, which starts with it.
+isCodeNodePointer :: (c: *Checker, t: *Types.Type) -> bool {
+    if c.CompilerMod == null  return false;
+    base, hasBase := HM.get(c.CompilerMod.ExportScope.Entities, "CodeNode");
+    u := Types.underlying(t);
+    if !hasBase || base == null || u.Kind != .Pointer || u.Elem == null  return false;
+    if u.Elem == base.Type  return true;
+    return u.Elem.Kind == .Struct && u.Elem.Fields.Count > 0 && u.Elem.Fields[0].IsUsing && u.Elem.Fields[0].Type == base.Type;
+}
+
+Materializer :: struct {
+    C:              *Checker;
+    Template:       *CodeValue;
+    TemplateHandle: CodeHandle;
+    Splices:        [] Splice;
+    Mark:           s64;
+}
+
+// The syntax tree of Code h: the statements of a block, or one expression.
+// Each call makes new nodes. Names without backtick get the mark of the insertion; 0 makes a new mark.
+materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0) -> [] *Ast.Node, bool {
+    empty: [] *Ast.Node;
+    idx := cast(s64) h;
+    if idx <= 0 || idx > c.Out.Codes.Count  return empty, true;
+
+    q  := c.Out.Codes[idx - 1];
+    t  := q;
+    th := h;
+    if cast(s64) q.Template != 0 {
+        th = q.Template;
+        t  = c.Out.Codes[cast(s64) q.Template - 1];
+    }
+    mMark := mark;
+    if mMark == 0 {
+        c.Marks += 1;
+        mMark = c.Marks;
+    }
+
+    m := Materializer.{
+        C              = c,
+        Template       = *t,
+        TemplateHandle = th,
+        Splices        = q.Splices,
+        Mark           = mMark,
+    };
+    hook := Ast.CloneHook.{
+        Replace = spliceNode,
+        Ident   = markIdent,
+        Cloned  = copyNodeType,
+        Data    = cast(*void) *m,
+    };
+    if t.IsTree {
+        hook.Replace = null;
+        hook.Ident   = remarkIdent;
+    }
+
+    savedFile := c.File;
+    c.File = t.File;
+    defer c.File = savedFile;
+
+    nodes: [] *Ast.Node;
+    if t.IsBlock {
+        nodes = Ast.cloneNodes((cast(*Ast.Block) t.Node).Stmts, c.OutAlloc, *hook);
+    } else {
+        nodes = newArray(1, *Ast.Node, c.OutAlloc);
+        nodes[0] = Ast.cloneNode(t.Node, c.OutAlloc, *hook);
+    }
+    for n: nodes {
+        if n != null  HM.set(c.Out.NodeFiles, n, t.File);
+    }
+    return nodes, t.IsBlock;
+}
+
+markIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
+    m := cast(*Materializer) data;
+    if original.Backtick {
+        clone.Backtick = false;
+        return;
+    }
+    // Code written in inserted code or in a macro keeps the hygiene of that code.
+    h, ok := HM.get(m.C.Hygiene, original);
+    if ok {
+        HM.set(m.C.Hygiene, clone, h);
+        return;
+    }
+    key := cloneString(tprint("%`%", original.Name, m.Mark), m.C.OutAlloc);
+    HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = m.Template.Home, Code = m.TemplateHandle });
+}
+
+remarkIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
+    m := cast(*Materializer) data;
+    h, ok := HM.get(m.C.Hygiene, original);
+    if ok {
+        key := cloneString(tprint("%`%", original.Name, m.Mark), m.C.OutAlloc);
+        HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = h.Home, Code = h.Code });
+    }
+}
+
+// The syntax tree of Code h, made new: *Ast.Block for a block, else one expression. null for empty code.
+codeTree :: (s: *Session, h: CodeHandle) -> *Ast.Node, *Source.SourceFile {
+    c := s.Checker;
+    idx := cast(s64) h;
+    if idx <= 0 || idx > c.Out.Codes.Count  return null, null;
+    q := c.Out.Codes[idx - 1];
+    file := q.File;
+    if cast(s64) q.Template != 0 {
+        file = c.Out.Codes[cast(s64) q.Template - 1].File;
+    }
+    nodes, isBlock := materialize(c, h);
+    if !isBlock && nodes.Count == 1  return nodes[0], file;
+
+    span: Source.Span;
+    if nodes.Count > 0 {
+        span = .{ Lo = nodes[0].Span.Lo, Hi = nodes[nodes.Count - 1].Span.Hi };
+    }
+    block := Ast.newNode(Ast.Block, .Block, span, c.OutAlloc);
+    block.Stmts = nodes;
+    HM.set(c.Out.NodeFiles, cast(*Ast.Node) block, file);
+    return cast(*Ast.Node) block, file;
+}
+
+// A new Code value of the tree root. An *Ast.Block is a block of statements.
+addTreeCode :: (s: *Session, root: *Ast.Node, file: *Source.SourceFile) -> CodeHandle {
+    c := s.Checker;
+    cv := CodeValue.{
+        Node    = root,
+        IsBlock = root != null && root.Kind == .Block,
+        IsTree  = true,
+        File    = file,
+    };
+    arrayAdd(*c.Out.Codes, cv);
+    return cast(CodeHandle) c.Out.Codes.Count;
+}
+
+// The file of node n of inserted code, or null.
+sessionNodeFile :: (s: *Session, n: *Ast.Node) -> *Source.SourceFile {
+    f, ok := HM.get(s.Checker.Out.NodeFiles, n);
+    if ok  return f;
+    return null;
+}
+
+// A struct type that the Compiler module declares, or null when the program does not use the module.
+sessionCompilerType :: (s: *Session, name: string) -> *Types.Type {
+    m := s.Checker.CompilerMod;
+    if m == null  return null;
+    e, ok := HM.get(m.ExportScope.Entities, name);
+    if ok && e != null && e.Kind == .Type  return e.Type;
+    return null;
+}
+
+unquoteOf :: (n: *Ast.Node) -> *Ast.Directive {
+    if n != null && n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        if d.Name == "unquote"  return d;
+    }
+    return null;
+}
+
+spliceOf :: (m: *Materializer, d: *Ast.Directive) -> Splice {
+    for u, i: m.Template.Unquotes {
+        if u == d && i < m.Splices.Count  return m.Splices[i];
+    }
+    return .{};
+}
+
+oneNode :: (m: *Materializer, n: *Ast.Node) -> [] *Ast.Node {
+    out := newArray(1, *Ast.Node, m.C.OutAlloc);
+    out[0] = n;
+    return out;
+}
+
+badNode :: (m: *Materializer, span: Source.Span) -> [] *Ast.Node {
+    return oneNode(m, cast(*Ast.Node) Ast.newNode(Ast.Bad, .Bad, span, m.C.OutAlloc));
+}
+
+// Replaces an #unquote in a template with its value.
+spliceNode :: (data: *void, n: *Ast.Node, inList: bool) -> [] *Ast.Node, bool {
+    empty: [] *Ast.Node;
+    m := cast(*Materializer) data;
+    c := m.C;
+
+    if n.Kind == .ExprStmt {
+        v := cast(*Ast.ExprStmt) n;
+        d := unquoteOf(v.Expr);
+        if d == null || !inList  return empty, false;
+        sp := spliceOf(m, d);
+        if sp.Kind == .Code {
+            return codeNodes(m, sp.CodeVal, d, asStmts = true), true;
+        } else if sp.Kind == .CodeList {
+            out: [..] *Ast.Node;
+            out.Allocator = c.OutAlloc;
+            for h: sp.ListVal {
+                ns := codeNodes(m, h, d, asStmts = true);
+                for x: ns  arrayAdd(*out, x);
+            }
+            return out[0..<out.Count], true;
+        }
+        return empty, false;
+    } else if n.Kind == .Unary {
+        v := cast(*Ast.Unary) n;
+        d := unquoteOf(v.Expr);
+        if v.Op != .Backtick || d == null  return empty, false;
+        sp := spliceOf(m, d);
+        if sp.Kind == .Code {
+            nodes, _ := materialize(c, sp.CodeVal, m.Mark);
+            if nodes.Count == 1 && nodes[0].Kind == .Ident {
+                id := cast(*Ast.Ident) nodes[0];
+                name := Ast.newNode(Ast.Ident, .Ident, v.Span, c.OutAlloc);
+                name.Name = id.Name;
+                return oneNode(m, cast(*Ast.Node) name), true;
+            }
+        }
+        checkError(c, v.Span, "a backticked '#unquote' needs Code of one identifier");
+        return badNode(m, v.Span), true;
+    } else if n.Kind == .Directive {
+        v := cast(*Ast.Directive) n;
+        if v.Name != "unquote"  return empty, false;
+        sp := spliceOf(m, v);
+        if sp.Kind == .Code {
+            nodes := codeNodes(m, sp.CodeVal, v, asStmts = false);
+            if !inList && nodes.Count != 1 {
+                checkError(c, v.Span, "'#unquote' needs Code of one expression here");
+                return badNode(m, v.Span), true;
+            }
+            return nodes, true;
+        } else if sp.Kind == .CodeList {
+            if !inList {
+                checkError(c, v.Span, "'#unquote(..x)' is only allowed in a list of statements, arguments or elements");
+                return badNode(m, v.Span), true;
+            }
+            out: [..] *Ast.Node;
+            out.Allocator = c.OutAlloc;
+            for h: sp.ListVal {
+                ns := codeNodes(m, h, v, asStmts = false);
+                for x: ns  arrayAdd(*out, x);
+            }
+            return out[0..<out.Count], true;
+        } else if sp.Kind == .Int || sp.Kind == .Float || sp.Kind == .Bool || sp.Kind == .String {
+            lit := literalNode(c, sp, v.Span);
+            if lit == null {
+                checkError(c, v.Span, "'#unquote' cannot splice the float %", sp.FloatVal);
+                return badNode(m, v.Span), true;
+            }
+            return oneNode(m, lit), true;
+        } else if sp.Kind == .Type {
+            ref := Ast.newNode(Ast.TypeRef, .TypeRef, v.Span, c.OutAlloc);
+            ref.TypePtr = cast(*void) sp.TypeVal;
+            return oneNode(m, cast(*Ast.Node) ref), true;
+        }
+        return badNode(m, v.Span), true;
+    }
+    return empty, false;
+}
+
+// The nodes of a spliced Code: statements when asStmts, else expressions.
+codeNodes :: (m: *Materializer, h: CodeHandle, d: *Ast.Directive, asStmts: bool) -> [] *Ast.Node {
+    c := m.C;
+    nodes, isBlock := materialize(c, h, m.Mark);
+    if isBlock && !asStmts {
+        checkError(c, d.Span, "'#unquote' cannot splice a block of Code into an expression");
+        return badNode(m, d.Span);
+    }
+    if !asStmts || isBlock  return nodes;
+
+    out := newArray(nodes.Count, *Ast.Node, c.OutAlloc);
+    for n, i: nodes {
+        st := Ast.newNode(Ast.ExprStmt, .ExprStmt, n.Span, c.OutAlloc);
+        st.Expr = n;
+        out[i] = cast(*Ast.Node) st;
+        nf, hasNf := HM.get(c.Out.NodeFiles, n);
+        if hasNf  HM.set(c.Out.NodeFiles, cast(*Ast.Node) st, nf);
+    }
+    return out;
+}
+
+// The literal of an integer, float, bool or string value; null for an infinite float or NaN.
+literalNode :: (c: *Checker, value: Splice, span: Source.Span) -> *Ast.Node {
+    lit := Ast.newNode(Ast.BasicLit, .BasicLit, span, c.OutAlloc);
+    negative := false;
+    if value.Kind == .Int {
+        lit.TokKind = .Int;
+        val := value.IntVal;
+        if Types.s128IsNeg(val) {
+            negative = true;
+            val = Types.s128Neg(val);
+        }
+        b: StringBuilder;
+        builderInit(*b, 32, TEMP);
+        Types.s128Write(*b, val);
+        lit.Text = cloneString(builderStringView(*b), c.OutAlloc);
+    } else if value.Kind == .Float {
+        text := tprint("%", value.FloatVal);
+        for i: 0..<text.Count {
+            ch := text[i];
+            if ch == 73 || ch == 105 || ch == 78 || ch == 110  return null; // I, i, N, n (Inf/NaN)
+        }
+        lit.TokKind = .Float;
+        if text.Count > 0 && text[0] == 45 { // '-'
+            negative = true;
+            lit.Text = cloneString(text[1..<text.Count], c.OutAlloc);
+        } else {
+            lit.Text = cloneString(text, c.OutAlloc);
+        }
+    } else if value.Kind == .Bool {
+        lit.TokKind = ifx value.BoolVal then .True else .False;
+        lit.Text    = ifx value.BoolVal then "true" else "false";
+    } else if value.Kind == .String {
+        lit.TokKind = .RawString;
+        lit.Text    = cloneString(value.StringVal, c.OutAlloc);
+    } else {
+        return null;
+    }
+    if !negative  return cast(*Ast.Node) lit;
+    neg := Ast.newNode(Ast.Unary, .Unary, span, c.OutAlloc);
+    neg.Op   = .Minus;
+    neg.Expr = cast(*Ast.Node) lit;
+    return cast(*Ast.Node) neg;
+}
+
+// The literal of value, or null for an infinite float or NaN.
+sessionLiteral :: (s: *Session, value: Splice, span: Source.Span) -> *Ast.Node {
+    return literalNode(s.Checker, value, span);
+}
+
+// The procedure type that text gives, such as '(a: s32) -> s32 #expand', or null after a parse error.
+sessionParseSignature :: (s: *Session, text: string, file: *Source.SourceFile, span: Source.Span) -> *Ast.ProcType {
+    c := s.Checker;
+    lc := Source.lineCol(file, span.Lo);
+    name := cloneString(tprint("%(%:% makeProcedure)", file.Path, lc.Line, lc.Col), c.OutAlloc);
+    code := cloneString(tprint("_ :: % {}", text), c.OutAlloc);
+    sf := Source.makeFile(name, code, c.OutAlloc);
+    errors := c.Diags.ErrorCount;
+    HM.set(c.SourceFiles, canonicalPath(name, c.OutAlloc), sf);
+    tokens := Lexer.tokenize(sf, c.Diags, c.OutAlloc);
+    root := Parser.parseTokens(sf, tokens, c.Diags, c.OutAlloc);
+    if c.Diags.ErrorCount != errors || root.Stmts.Count != 1  return null;
+    if root.Stmts[0].Kind != .Decl  return null;
+    d := cast(*Ast.Decl) root.Stmts[0];
+    if d.Values.Count != 1 || d.Values[0].Kind != .ProcLit  return null;
+    lit := cast(*Ast.ProcLit) d.Values[0];
+    return lit.Type;
+}
+
+// The code of an #insert: statements, or one expression when expr is true.
+// Cached so a task that checks the code again gets the same nodes.
+insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool {
+    empty: [] *Ast.Node;
+    cached, hasCached := HM.get(c.Out.Inserts, d);
+    if hasCached  return cached, true;
+
+    replacements: *HM.Map(string, *Ast.Node);
+    if d.Args.Count > 0 {
+        if expr {
+            checkError(c, d.Span, "'#insert(...)' is only allowed as a statement");
+            return empty, false;
+        }
+        if c.ProcInfo == null {
+            checkError(c, d.Span, "'#insert(...)' is only allowed in a procedure body");
+            return empty, false;
+        }
+        replacements = HM.create(string, *Ast.Node, d.Args.Count, TEMP);
+        for arg: d.Args {
+            id: *Ast.Ident;
+            val: *Ast.Node;
+            if arg.Kind == .FieldValue {
+                fv := cast(*Ast.FieldValue) arg;
+                if fv.Name != null && fv.Name.Kind == .Ident  id = cast(*Ast.Ident) fv.Name;
+                val = fv.Value;
+            }
+            if id == null || val == null {
+                checkError(c, arg.Span, "'#insert' arguments must have the form 'name = code'");
+                return empty, false;
+            }
+            if HM.contains(replacements, id.Name) {
+                checkError(c, id.Span, "duplicate '#insert' replacement '%'", id.Name);
+                return empty, false;
+            }
+            HM.set(replacements, id.Name, val);
+        }
+    }
+
+    if d.Operand == null  return empty, false;
+    savedReason := c.RunReason;
+    c.RunReason = .Insert;
+    x := checkExpr(c, d.Operand, null);
+    c.RunReason = savedReason;
+    if c.Yielded || isBad(x)  return empty, false;
+
+    errors := c.Diags.ErrorCount;
+    nodes: [] *Ast.Node;
+    hasLoopTarget := false;
+    loopTarget: *Ast.For;
+
+    if x.Mode == .Const && Types.isCode(x.Type) {
+        h := cast(CodeHandle) Types.s128ToS64(x.Value.IntVal);
+        isBlock: bool;
+        nodes, isBlock = materialize(c, h);
+        idx := cast(s64) h;
+        if idx > 0 && idx <= c.Out.Codes.Count {
+            q := c.Out.Codes[idx - 1];
+            t := ifx cast(s64) q.Template != 0 then c.Out.Codes[cast(s64) q.Template - 1] else q;
+            if t.HasReturnExp {
+                HM.set(c.InsertReturnExps, d, t.ReturnExp);
+            }
+            if t.HasLoopTarget {
+                hasLoopTarget = true;
+                loopTarget    = t.LoopTarget;
+            }
+        }
+        if expr && (isBlock || nodes.Count != 1) {
+            checkError(c, d.Operand.Span, "'#insert' needs Code of one expression here, not a block");
+            return empty, false;
+        }
+        if !expr && !isBlock && nodes.Count > 0 {
+            st := Ast.newNode(Ast.ExprStmt, .ExprStmt, nodes[0].Span, c.OutAlloc);
+            st.Expr = nodes[0];
+            nf, hasNf := HM.get(c.Out.NodeFiles, nodes[0]);
+            if hasNf  HM.set(c.Out.NodeFiles, cast(*Ast.Node) st, nf);
+            nodes[0] = cast(*Ast.Node) st;
+        }
+    } else if x.Mode == .Const && x.Value.Kind == .String {
+        nodes = parseInserted(c, d, x.Value.StringVal, expr);
+    } else if x.Mode != .Const {
+        checkError(c, d.Operand.Span, "'#insert' needs a constant string or Code; this value is not a constant");
+        return empty, false;
+    } else {
+        checkError(c, d.Operand.Span, "'#insert' needs a constant string or Code, not %", typeName(x.Type));
+        return empty, false;
+    }
+
+    if c.Diags.ErrorCount != errors  return empty, false;
+
+    if !expr && (replacements != null || hasLoopTarget) {
+        rewriteInsertStmts(c, nodes, replacements, hasLoopTarget, loopTarget, 0);
+    }
+    HM.set(c.Out.Inserts, d, nodes);
+    return nodes, true;
+}
+
+cloneInsertReplacement :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile) -> *Ast.Node {
+    hook := hygieneHook(c);
+    if rep.Kind == .Block || rep.Kind == .Branch {
+        cl := Ast.cloneNode(rep, c.OutAlloc, hook);
+        HM.set(c.Out.NodeFiles, cl, file);
+        return cl;
+    } else if rep.Kind == .Directive {
+        v := cast(*Ast.Directive) rep;
+        if v.Name == "code" && v.Block != null {
+            cl := cast(*Ast.Node) Ast.cloneBlock(v.Block, c.OutAlloc, hook);
+            HM.set(c.Out.NodeFiles, cl, file);
+            return cl;
+        }
+        if v.Name == "code" && v.Operand != null {
+            st := Ast.newNode(Ast.ExprStmt, .ExprStmt, v.Operand.Span, c.OutAlloc);
+            st.Expr = Ast.cloneNode(v.Operand, c.OutAlloc, hook);
+            HM.set(c.Out.NodeFiles, cast(*Ast.Node) st, file);
+            return cast(*Ast.Node) st;
+        }
+    }
+    st := Ast.newNode(Ast.ExprStmt, .ExprStmt, rep.Span, c.OutAlloc);
+    st.Expr = Ast.cloneNode(rep, c.OutAlloc, hook);
+    HM.set(c.Out.NodeFiles, cast(*Ast.Node) st, file);
+    return cast(*Ast.Node) st;
+}
+
+rewriteInsertStmts :: (c: *Checker, stmts: [] *Ast.Node, replacements: *HM.Map(string, *Ast.Node), hasLoopTarget: bool, loopTarget: *Ast.For, innerLoop: s64) {
+    for stmt, i: stmts {
+        stmts[i] = rewriteInsertStmt(c, stmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+    }
+}
+
+rewriteInsertStmt :: (c: *Checker, n: *Ast.Node, replacements: *HM.Map(string, *Ast.Node), hasLoopTarget: bool, loopTarget: *Ast.For, innerLoop: s64) -> *Ast.Node {
+    if n == null  return null;
+    if n.Kind == .Branch {
+        v := cast(*Ast.Branch) n;
+        if innerLoop == 0 {
+            name := ifx v.BranchKind == .Break then "break" else "continue";
+            if replacements != null {
+                rep, ok := HM.get(replacements, name);
+                if ok  return cloneInsertReplacement(c, rep, c.File);
+            }
+            if hasLoopTarget {
+                HM.set(c.InsertBranchTargets, v, loopTarget);
+            }
+        }
+    } else if n.Kind == .ExprStmt {
+        v := cast(*Ast.ExprStmt) n;
+        if replacements != null && v.Expr != null && v.Expr.Kind == .Ident {
+            id := cast(*Ast.Ident) v.Expr;
+            rep, ok := HM.get(replacements, id.Name);
+            if ok  return cloneInsertReplacement(c, rep, c.File);
+        }
+    } else if n.Kind == .Block {
+        v := cast(*Ast.Block) n;
+        rewriteInsertStmts(c, v.Stmts, replacements, hasLoopTarget, loopTarget, innerLoop);
+    } else if n.Kind == .If {
+        v := cast(*Ast.If) n;
+        if v.Cond != null && v.Cond.Kind == .Switch {
+            sw := cast(*Ast.Switch) v.Cond;
+            for cc: sw.Cases {
+                rewriteInsertStmts(c, cc.Body, replacements, hasLoopTarget, loopTarget, innerLoop);
+            }
+        } else {
+            v.Body     = rewriteInsertStmt(c, v.Body, replacements, hasLoopTarget, loopTarget, innerLoop);
+            v.ElseStmt = rewriteInsertStmt(c, v.ElseStmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+        }
+    } else if n.Kind == .For {
+        v := cast(*Ast.For) n;
+        v.Body = rewriteInsertStmt(c, v.Body, replacements, hasLoopTarget, loopTarget, innerLoop + 1);
+    } else if n.Kind == .Defer {
+        v := cast(*Ast.Defer) n;
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, hasLoopTarget, loopTarget, innerLoop + 1);
+    } else if n.Kind == .PushContext {
+        v := cast(*Ast.PushContext) n;
+        if v.Body != null  rewriteInsertStmts(c, v.Body.Stmts, replacements, hasLoopTarget, loopTarget, innerLoop);
+    } else if n.Kind == .Directive {
+        v := cast(*Ast.Directive) n;
+        if v.Operand != null && (v.Name == "no_bounds_check" || v.Name == "no_warnings") {
+            v.Operand = rewriteInsertStmt(c, v.Operand, replacements, hasLoopTarget, loopTarget, innerLoop);
+        }
+    } else if n.Kind == .BacktickStmt {
+        v := cast(*Ast.BacktickStmt) n;
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+    } else if n.Kind == .Using {
+        v := cast(*Ast.Using) n;
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+    }
+    return n;
+}
+
+// Parses the string of an #insert as a file of its own.
+parseInserted :: (c: *Checker, d: *Ast.Directive, text: string, expr: bool) -> [] *Ast.Node {
+    empty: [] *Ast.Node;
+    lc := Source.lineCol(c.File, d.Span.Lo);
+    name := cloneString(tprint("%(%:% #insert)", c.File.Path, lc.Line, lc.Col), c.OutAlloc);
+    code := ifx expr then cloneString(tprint("%;", text), c.OutAlloc) else cloneString(text, c.OutAlloc);
+    file := Source.makeFile(name, code, c.OutAlloc);
+    HM.set(c.SourceFiles, canonicalPath(name, c.OutAlloc), file);
+    tokens := Lexer.tokenize(file, c.Diags, c.OutAlloc);
+    root := Parser.parseTokens(file, tokens, c.Diags, c.OutAlloc);
+    nodes := root.Stmts;
+    if expr {
+        if nodes.Count != 1 || nodes[0].Kind != .ExprStmt {
+            checkError(c, d.Operand.Span, "'#insert' needs a string of one expression here");
+            return empty;
+        }
+        st := cast(*Ast.ExprStmt) nodes[0];
+        out := newArray(1, *Ast.Node, c.OutAlloc);
+        out[0] = st.Expr;
+        nodes = out;
+    }
+    for n: nodes {
+        if n != null  HM.set(c.Out.NodeFiles, n, file);
+    }
+    return nodes;
+}
+
+// A file-scope #insert: its declarations join the file scope.
+PendingInsert :: struct {
+    Directive:     *Ast.Directive;
+    File:          *Source.SourceFile;
+    Scope:         *Scope;
+    Module:        *Module;
+    IsFilePrivate: bool;
+    InStaticIf:    bool;
+    Suppressed:    WarningSet;
+}
+
+runInsertTask :: (c: *Checker, pi: PendingInsert) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = pi.File;
+    c.FileScope          = pi.Scope;
+    c.Scope              = pi.Scope;
+    c.Module             = pi.Module;
+    c.ProcInfo           = null;
+    c.LoopDepth          = 0;
+    c.CurrentLoop        = null;
+    c.DeferDepth         = 0;
+    c.SuppressedWarnings = pi.Suppressed;
+
+    nodes, ok := insertCode(c, pi.Directive, expr = false);
+    if c.Yielded  return;
+    if ok {
+        if pi.Module.Iface != null && !checkSmiInsertStmts(c, nodes) {
+            finishProducer(c, pi.Module);
+            return;
+        }
+        queue: [..] PendingFile;
+        queue.Allocator = TEMP;
+        inFileScope := pi.IsFilePrivate;
+        fileSuppressed := pi.Suppressed;
+        processFileStmts(c, nodes, pi.Module, pi.Scope, isEntry = false, inStaticIf = pi.InStaticIf, inFileScope = *inFileScope, fileSuppressed = *fileSuppressed, queue = *queue);
+        drainLoadedFiles(c, pi.Module, *queue);
+        if pi.Module.Iface != null && pi.Module == pi.Module.Iface.FirstInstance {
+            addInsertedInterfaceInfo(c, pi.Module, nodes, pi.InStaticIf);
+        }
+    }
+    finishProducer(c, pi.Module);
+}
+
+// Checks that every statement produced by #insert in an interface file (.smi) is a declaration.
+checkSmiInsertStmts :: (c: *Checker, stmts: [] *Ast.Node) -> bool {
+    ok := true;
+    for stmt: stmts {
+        if stmt == null  continue;
+        savedFile := c.File;
+        nf, hasNf := HM.get(c.Out.NodeFiles, stmt);
+        if hasNf && nf != null  c.File = nf;
+        defer c.File = savedFile;
+
+        if stmt.Kind == .Decl {
+            s := cast(*Ast.Decl) stmt;
+            if !s.IsConstant {
+                checkError(c, stmt.Span, "'#insert' in an interface file (.smi) can only produce declarations");
+                ok = false;
+            }
+        } else if stmt.Kind == .If {
+            s := cast(*Ast.If) stmt;
+            if !s.IsStatic {
+                checkError(c, stmt.Span, "'#insert' in an interface file (.smi) can only produce declarations");
+                ok = false;
+            } else {
+                if !checkSmiInsertBranch(c, s.Body)      ok = false;
+                if !checkSmiInsertBranch(c, s.ElseStmt)  ok = false;
+            }
+        } else if stmt.Kind == .Directive {
+            s := cast(*Ast.Directive) stmt;
+            if s.Name == "no_warnings" && s.Operand != null {
+                one := [1] *Ast.Node.[ s.Operand ];
+                if !checkSmiInsertStmts(c, one[0..<1])  ok = false;
+            } else {
+                checkError(c, stmt.Span, "'#insert' in an interface file (.smi) can only produce declarations");
+                ok = false;
+            }
+        } else if stmt.Kind != .Bad {
+            checkError(c, stmt.Span, "'#insert' in an interface file (.smi) can only produce declarations");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+checkSmiInsertBranch :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return true;
+    if n.Kind == .Block  return checkSmiInsertStmts(c, (cast(*Ast.Block) n).Stmts);
+    one := [1] *Ast.Node.[ n ];
+    return checkSmiInsertStmts(c, one[0..<1]);
+}

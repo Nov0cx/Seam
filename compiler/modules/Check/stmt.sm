@@ -80,6 +80,13 @@ checkStmtList :: (c: *Checker, stmts: [] *Ast.Node) {
 
 checkStmt :: (c: *Checker, n: *Ast.Node) {
     if n == null || c.Yielded  return;
+    savedFile := c.File;
+    if HM.count(c.Out.NodeFiles) > 0 {
+        nf, hasNf := HM.get(c.Out.NodeFiles, n);
+        if hasNf && nf != null  c.File = nf;
+    }
+    defer c.File = savedFile;
+
     if n.Kind == {
         case .Block;
             openScope(c);
@@ -97,6 +104,19 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
                         arrayAdd(*c.TrackedImports, tr);
                         arrayAdd(*c.Scope.Imports, mod);
                         HM.set(c.Scope.ImportTrackers, mod, tr);
+                    }
+                    return;
+                }
+                if d.Name == "insert" {
+                    nodes, ok := insertCode(c, d, expr = false);
+                    if ok {
+                        savedRet := c.ReturnExpansion;
+                        retExp, hasRet := HM.get(c.InsertReturnExps, d);
+                        if hasRet && isAncestorExpansion(c.Expansion, retExp) {
+                            c.ReturnExpansion = retExp;
+                        }
+                        checkStmtList(c, nodes);
+                        c.ReturnExpansion = savedRet;
                     }
                     return;
                 }
@@ -132,8 +152,17 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
             c.CurrentLoop = savedLoop;
         case .Branch;
             br := cast(*Ast.Branch) n;
-            if c.LoopDepth == 0 {
+            target, hasTarget := HM.get(c.InsertBranchTargets, br);
+            if hasTarget {
+                if target == null || c.DeferDepth > 0 {
+                    checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
+                } else {
+                    HM.set(c.Out.BranchTargets, br, target);
+                }
+            } else if c.LoopDepth == 0 {
                 checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
+            } else {
+                HM.remove(c.Out.BranchTargets, br);
             }
         case .PushContext;
             checkPushContext(c, cast(*Ast.PushContext) n);
@@ -159,6 +188,8 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
             }
         case .Using;
             checkUsingStmt(c, cast(*Ast.Using) n);
+        case .BacktickStmt;
+            checkBacktickStmt(c, cast(*Ast.BacktickStmt) n);
         case .Bad;
         case;
             checkError(c, n.Span, "expected a statement");
@@ -195,20 +226,6 @@ checkStaticCond :: (c: *Checker, n: *Ast.Node) -> bool, bool {
         return false, false;
     }
     return x.Value.BoolVal, true;
-}
-
-checkStaticAssert :: (c: *Checker, d: *Ast.Directive) {
-    if d.Operand == null  return;
-    x := checkExpr(c, d.Operand, Types.tBool);
-    if c.Yielded || isBad(x)  return;
-    if !useAsValue(c, *x, d.Operand)  return;
-    if x.Mode != .Const || !Types.isBoolean(x.Type) {
-        checkError(c, d.Operand.Span, "'#assert' requires a constant boolean expression");
-        return;
-    }
-    if !x.Value.BoolVal {
-        checkError(c, d.Span, "compile-time assertion failed");
-    }
 }
 
 // Constants are in scope before their value is checked; variables after.
@@ -525,6 +542,15 @@ checkFor :: (c: *Checker, f: *Ast.For) {
                 info.Kind = .Slice;
                 elemType = Types.tU8;
             } else {
+                call, matched := checkForExpansion(c, f, iter, f.Reverse);
+                if matched {
+                    if !c.Yielded {
+                        info.Kind = .Expansion;
+                        info.Call = call;
+                        HM.set(c.Out.Fors, f, info);
+                    }
+                    return;
+                }
                 checkError(c, f.Iter.Span, "cannot iterate over type %", typeName(iter.Type));
                 return;
             }
@@ -555,6 +581,91 @@ checkFor :: (c: *Checker, f: *Ast.For) {
     c.CurrentLoop = savedLoop;
 }
 
+// Resolves a forExpansion macro for a 'for' statement over a custom type.
+checkForExpansion :: (c: *Checker, f: *Ast.For, x: Operand, reverse: bool) -> *Ast.Call, bool {
+    res := lookup(c, c.Scope, "forExpansion");
+    if c.OpenProducers > 0 && !c.FinalPass && !c.ProducersBlocked && (res.Entity == null || res.Entity.Owner == null) {
+        yieldName(c, c.Scope, "forExpansion");
+        return null, true;
+    }
+    if res.Entity == null || res.Ambiguous  return null, false;
+
+    foundBuf := [1] *Entity.[ res.Entity ];
+    found := foundBuf[0..<1];
+    if res.Entity.Kind == .OverloadSet {
+        found = res.Entity.Overloads[0..<res.Entity.Overloads.Count];
+    }
+    members, rok := resolveOverloads(c, found);
+    if c.Yielded  return null, true;
+    if !rok || members.Count == 0  return null, false;
+
+    bodyBlock: *Ast.Block;
+    if f.Body != null && f.Body.Kind == .Block {
+        bodyBlock = cast(*Ast.Block) f.Body;
+    } else {
+        bodyBlock = Ast.newNode(Ast.Block, .Block, ifx f.Body != null then f.Body.Span else f.Span, c.OutAlloc);
+        stmts := newArray(1, *Ast.Node, c.OutAlloc);
+        stmts[0] = f.Body;
+        bodyBlock.Stmts = stmts;
+    }
+    bodyQuote := makeCodeQuote(c, cast(*Ast.Node) bodyBlock, isTyped = false, autoQuote = false);
+    HM.set(c.ForBodyQuotes, bodyQuote, true);
+
+    flagsIdx := (ifx f.ByPointer then 1 else 0) | (ifx reverse then 2 else 0);
+    flagsTexts := [4] string.[ "0", "1", "2", "3" ];
+    flagsLit := Ast.newNode(Ast.BasicLit, .BasicLit, f.Span, c.OutAlloc);
+    flagsLit.TokKind = .Int;
+    flagsLit.Text    = flagsTexts[flagsIdx];
+    flagsType := Ast.newNode(Ast.Ident, .Ident, f.Span, c.OutAlloc);
+    flagsType.Name = "ForFlags";
+    flagsCast := Ast.newNode(Ast.Cast, .Cast, f.Span, c.OutAlloc);
+    flagsCast.Type = cast(*Ast.Node) flagsType;
+    flagsCast.Expr = cast(*Ast.Node) flagsLit;
+
+    args := [3] *Ast.Node.[ f.Iter, cast(*Ast.Node) bodyQuote, cast(*Ast.Node) flagsCast ];
+    cached := false;
+    if !HM.contains(c.ArgCache, f.Iter) {
+        HM.set(c.ArgCache, f.Iter, x);
+        cached = true;
+    }
+    defer if cached  HM.remove(c.ArgCache, f.Iter);
+
+    call := syntheticCall(c, "forExpansion", f.Span, args[0..<3]);
+    best, status, tied := pickOverload(c, call, members);
+    if c.Yielded  return null, true;
+    if status == .NoMatch && x.Mode == .Var {
+        addrArg  := syntheticAddr(c, f.Iter);
+        addrArgs := [3] *Ast.Node.[ addrArg, cast(*Ast.Node) bodyQuote, cast(*Ast.Node) flagsCast ];
+        addrCall := syntheticCall(c, "forExpansion", f.Span, addrArgs[0..<3]);
+        best, status, tied = pickOverload(c, addrCall, members);
+        if c.Yielded  return null, true;
+        if status != .NoMatch  call = addrCall;
+    }
+    if status == .NoMatch  return null, false;
+    if status == .Ambiguous {
+        reportAmbiguous(c, f.Span, "forExpansion", tied);
+        return call, true;
+    }
+    if f.Names.Count > 2 {
+        checkError(c, f.Names[2].Span, "'for' takes at most two names");
+    }
+    pt := memberProcType(best);
+    if pt == null || !hasProcDirective(pt, "expand") {
+        checkError(c, f.Span, "'forExpansion' must be an #expand procedure");
+        return call, true;
+    }
+    HM.set(c.ForExpansionCalls, call, f);
+    recordOverloadChoice(c, call.Expr, best);
+    errors := c.Diags.ErrorCount;
+    resOp := callMember(c, call, best);
+    if c.Yielded || c.Diags.ErrorCount != errors  return call, true;
+    info := macroOfCall(c, call);
+    if info != null {
+        checkExpansion(c, call, info, resOp);
+    }
+    return call, true;
+}
+
 makeLoopVar :: (c: *Checker, name: string, span: Source.Span, t: *Types.Type, implicit: bool) -> *Entity {
     e := new(Entity, c.OutAlloc);
     e.Kind     = .Var;
@@ -580,7 +691,12 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
         return;
     }
 
-    expected := c.ProcInfo.Type.Results;
+    if c.ReturnExpansion != c.Expansion {
+        HM.set(c.Out.ReturnTargets, ret, c.ReturnExpansion);
+    } else {
+        HM.remove(c.Out.ReturnTargets, ret);
+    }
+    expected := currentResults(c);
 
     // Handle `#tail call(...)`.
     if ret.Results.Count == 1 && ret.Results[0].Kind == .Directive {
@@ -696,39 +812,79 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
 }
 
 stmtTerminatesFlow :: (c: *Checker, n: *Ast.Node) -> bool {
+    return terminatesFor(c, n, c.Expansion, c.Expansion);
+}
+
+terminatesList :: (c: *Checker, stmts: [] *Ast.Node, target: *Expansion = null) -> bool {
+    return terminatesListFor(c, stmts, target, target);
+}
+
+terminatesListFor :: (c: *Checker, stmts: [] *Ast.Node, current: *Expansion, target: *Expansion) -> bool {
+    for s: stmts {
+        if terminatesFor(c, s, current, target)  return true;
+    }
+    return false;
+}
+
+terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expansion) -> bool {
     if n == null  return false;
-    if n.Kind == .Return || n.Kind == .Branch  return true;
-    if n.Kind == .Block  return terminatesList(c, (cast(*Ast.Block) n).Stmts);
+    if n.Kind == .Return {
+        ret := cast(*Ast.Return) n;
+        retTarget, has := HM.get(c.Out.ReturnTargets, ret);
+        if has  return isAncestorExpansion(target, retTarget);
+        return isAncestorExpansion(target, current);
+    }
+    if n.Kind == .BacktickStmt {
+        bt := cast(*Ast.BacktickStmt) n;
+        if bt.Stmt != null && bt.Stmt.Kind == .Return && current != null {
+            return isAncestorExpansion(target, current.Parent);
+        }
+        return false;
+    }
+    if n.Kind == .ExprStmt {
+        es := cast(*Ast.ExprStmt) n;
+        if es.Expr != null && es.Expr.Kind == .Directive {
+            d := cast(*Ast.Directive) es.Expr;
+            if d.Name == "insert" {
+                nodes, ok := HM.get(c.Out.Inserts, d);
+                if ok  return terminatesListFor(c, nodes, current, target);
+            }
+        }
+        if es.Expr != null && es.Expr.Kind == .Call {
+            exp, ok := HM.get(c.Out.Expansions, cast(*Ast.Call) es.Expr);
+            if ok && exp != null  return terminatesListFor(c, exp.Body, exp, target);
+        }
+        return false;
+    }
+    if n.Kind == .Branch  return true;
+    if n.Kind == .Block   return terminatesListFor(c, (cast(*Ast.Block) n).Stmts, current, target);
     if n.Kind == .If {
         ifn := cast(*Ast.If) n;
         if ifn.IsStatic {
             taken, ok := HM.get(c.Out.StaticIfs, n);
             if !ok  return false;
             branch := ifx taken then ifn.Body else ifn.ElseStmt;
-            return stmtTerminatesFlow(c, branch);
+            return terminatesFor(c, branch, current, target);
         }
         if ifn.Cond != null && ifn.Cond.Kind == .Switch {
             sw := cast(*Ast.Switch) ifn.Cond;
             hasDefault := false;
             for cc: sw.Cases {
                 if cc.Values.Count == 0  hasDefault = true;
-                if !terminatesList(c, cc.Body)  return false;
+                if !terminatesListFor(c, cc.Body, current, target)  return false;
             }
             return (hasDefault || sw.IsComplete) && sw.Cases.Count > 0;
         }
         return ifn.Body != null && ifn.ElseStmt != null &&
-               stmtTerminatesFlow(c, ifn.Body) && stmtTerminatesFlow(c, ifn.ElseStmt);
+               terminatesFor(c, ifn.Body, current, target) && terminatesFor(c, ifn.ElseStmt, current, target);
+    }
+    if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        return (d.Name == "no_bounds_check" || d.Name == "no_warnings") && d.Operand != null && terminatesFor(c, d.Operand, current, target);
     }
     if n.Kind == .PushContext {
         pc := cast(*Ast.PushContext) n;
-        return pc.Body != null && terminatesList(c, pc.Body.Stmts);
-    }
-    return false;
-}
-
-terminatesList :: (c: *Checker, stmts: [] *Ast.Node) -> bool {
-    for s: stmts {
-        if stmtTerminatesFlow(c, s)  return true;
+        return pc.Body != null && terminatesListFor(c, pc.Body.Stmts, current, target);
     }
     return false;
 }

@@ -620,11 +620,11 @@ checkOverloadingAndOperators :: () @test {
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
 
-testModifyEval :: (data: *void, out: *Check.CheckedFile, run: *Check.RunInfo, diags: *Diag.Diagnostics) -> bool {
+testModifyEval :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.Diagnostics) -> Check.RunOutcome {
     _ = data;
-    _ = out;
+    _ = s;
     _ = diags;
-    if run.Modify == null || run.Modify.Args.Count == 0  return false;
+    if run.Modify == null || run.Modify.Args.Count == 0  return .{ Ok = false };
     // Reject bool, accept everything else.
     arg := run.Modify.Args[0];
     if arg.IsType && arg.Type == Types.tBool {
@@ -633,8 +633,7 @@ testModifyEval :: (data: *void, out: *Check.CheckedFile, run: *Check.RunInfo, di
     } else {
         run.Modify.Accepted = true;
     }
-    run.State = .Done;
-    return true;
+    return .{ Ok = true };
 }
 
 checkGenericsCompilesModifyAndNotes :: () @test {
@@ -698,8 +697,15 @@ checkGenericsCompilesModifyAndNotes :: () @test {
                 ti := typeInfo(Tagged);
                 _ = ti;
 
-                #assert #compiles(p.First + 1.0);
-                #assert !#compiles(p.NoSuchField);
+                #if #compiles(p.First + 1.0) {
+                } else {
+                    #assert false;
+                }
+                #if #compiles(p.NoSuchField) {
+                    #assert false;
+                }
+                #assert #compiles(1 + 2);
+                #assert !#compiles(1 + "a");
 
                 okVal := numericOnly(cast(s64) 42);
                 _ = okVal;
@@ -1067,6 +1073,414 @@ checkInterfacesLifecycleAndCheckAll :: () @test {
         defer Check.destroy(out);
 
         expectEq(diags.ErrorCount, cast(s64) 1);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+
+MetaEvalState :: struct {
+    Calls:         s64;
+    DidYieldOnce:  bool;
+    YieldTarget:   *Check.ProcInfo;
+    QuoteResult:   Check.CodeHandle;
+}
+
+testMetaRunEval :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.Diagnostics) -> Check.RunOutcome {
+    _ = diags;
+    st := cast(*MetaEvalState) data;
+    st.Calls += 1;
+
+    // Exercise yield-and-resume on an unchecked procedure body once.
+    if !st.DidYieldOnce && st.YieldTarget != null && st.YieldTarget.BodyState == .Pending {
+        st.DidYieldOnce = true;
+        return .{ Ok = false, Missing = st.YieldTarget };
+    }
+
+    if run.Result == Types.tVoid {
+        return .{ Ok = true };
+    }
+    if run.Result == Types.tBool {
+        run.Value = Types.constBool(true);
+        return .{ Ok = true };
+    }
+    if run.Result == Types.tS64 {
+        run.Value = Types.constS64(42);
+        return .{ Ok = true };
+    }
+    if run.Result == Types.tString {
+        if run.Reason == .Insert {
+            run.Value = Types.constString("INSERTED_CONST :: 99;");
+        } else {
+            run.Value = Types.constString("from_run");
+        }
+        return .{ Ok = true };
+    }
+    if Types.isCode(run.Result) {
+        // Produce a quoted Code value by splicing a constant integer into the first template with an #unquote.
+        out := Check.sessionOutput(s);
+        for cv, i: out.Codes {
+            if cv.Unquotes.Count == 1 {
+                sp := [1] Check.Splice.[ .{ Kind = .Int, IntVal = Types.s128FromS64(123) } ];
+                h := Check.addQuote(s, cast(Check.CodeHandle) (i + 1), sp[0..<1]);
+                st.QuoteResult = h;
+                run.Value = Types.constS64(cast(s64) h);
+                return .{ Ok = true };
+            }
+        }
+        run.Value = Types.constS64(0);
+        return .{ Ok = true };
+    }
+    if run.Result != null && run.Result.Kind == .Struct {
+        // Aggregate #run result stored as RunData in CheckedFile's arena.
+        out := Check.sessionOutput(s);
+        alloc := arenaAllocator(*out.Arena);
+        rd := new(Check.RunData, alloc);
+        rd.Blocks = newArray(1, Check.RunBlock, alloc);
+        rd.Blocks[0].Type = run.Result;
+        run.Data = rd;
+        return .{ Ok = true };
+    }
+    return .{ Ok = true };
+}
+
+checkMetaprogrammingRunInsertAndCode :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Pair :: struct {
+                A: s64;
+                #insert "B: s64;";
+            }
+
+            compute :: () -> s64 { return 40 + 2; }
+            makePair :: () -> Pair { return .{ A = 1, B = 2 }; }
+            makeDecl :: () -> string #compile_time { return "INSERTED_CONST :: 99;"; }
+            makeExpr :: (n: s64) -> Code #compile_time {
+                return #code (#unquote(n) + 1);
+            }
+
+            // Constant #run (no RunEval needed) and non-constant #run (uses RunEval).
+            CONST_RUN :: #run (10 + 20);
+            TYPE_RUN  :: #run s64;
+            CALL_RUN  :: #run compute();
+            BLOCK_RUN :: #run -> s64 { return compute(); };
+
+            // Top-level #run statement and #assert.
+            #run { _ = compute(); }
+            #assert CONST_RUN == 30;
+            #assert CALL_RUN == 42, "call run must be 42";
+
+            // File-scope #insert from string and from #run.
+            #insert "FILE_VAL :: 7;";
+            #insert #run makeDecl();
+
+            // Global initialized by non-constant #run aggregate (RunData).
+            GLOBAL_PAIR :: #run makePair();
+            gPair: Pair = makePair();
+
+            main :: () {
+                x: TYPE_RUN = CONST_RUN + CALL_RUN + BLOCK_RUN + FILE_VAL + INSERTED_CONST;
+                y := #insert "x + 1";
+                z := #insert #run makeExpr(10);
+                #insert "w := y + z;";
+                _ = w;
+                _ = GLOBAL_PAIR.B;
+                _ = gPair.A;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("meta_run.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+
+        evalState: MetaEvalState;
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{
+            NoMemoryModule = true,
+            RunEval        = testMetaRunEval,
+            RunEvalData    = cast(*void) *evalState,
+        });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expect(evalState.Calls > 0);
+        expect(cast(s64) evalState.QuoteResult > 0);
+        expect(Check.HM.count(out.Runs) >= 5);
+        expect(Check.HM.count(out.Inserts) >= 5);
+    }
+
+    // Negative tests: #unquote outside #code, #code with #unquote in runtime proc,
+    // Code var in runtime proc, #run capturing local var, #run missing return,
+    // #insert block as expr, #insert non-const.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            bad :: (a: s64) {
+                _ = #unquote(a);
+                _ = #code (#unquote(a));
+                c: Code;
+                _ = c;
+                _ = #run a;
+                _ = #run -> s64 { if a > 0 { return 1; } };
+                blk :: #code { x := 1; _ = x; };
+                _ = #insert blk;
+                s := "1";
+                _ = #insert s;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("meta_err.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount >= 7);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+checkMetaprogrammingExpandCallerScopeForExpansionAndTypedCode :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            // Basic #expand macro: hygiene, backtick declaration, `defer, `return, value return.
+            addTwice :: (v: s64) -> s64 #expand {
+                tmp := v + v;
+                return tmp;
+            }
+
+            bindAndCheck :: (limit: s64) #expand {
+                `bound := limit * 2;
+                if `bound < 0  `return -1;
+                `defer { _ = `bound; }
+            }
+
+            // Trailing block macro with Code parameter.
+            withBlock :: (n: s64, body: Code) #expand {
+                _ = n;
+                #insert body;
+            }
+
+            // Overloaded #expand macros (one with Code param, one without).
+            pick :: (x: s64) -> s64 #expand { return x + 1; }
+            pick :: (x: s64, body: Code) #expand {
+                _ = x;
+                #insert body;
+            }
+
+            // Polymorphic #expand macro.
+            dup :: (x: $T) -> T #expand {
+                local := x;
+                return local;
+            }
+
+            // #caller_scope: direct member access and forwarding to a helper macro.
+            readOuter :: (cs: #caller_scope) -> s64 #expand {
+                return cs.outerVar + 1;
+            }
+            forwardOuter :: (add: s64, cs: #caller_scope) -> s64 #expand {
+                return readOuter(cs) + add;
+            }
+
+            // forExpansion on a custom Range type.
+            Range :: struct {
+                Lo: s64;
+                Hi: s64;
+            }
+
+            forExpansion :: (r: *Range, body: Code, flags: ForFlags) #expand {
+                idx: s64 = 0;
+                if (flags & .Reverse) == .Reverse {
+                    v := r.Hi - 1;
+                    for v >= r.Lo {
+                        `it := v;
+                        `itIndex := idx;
+                        #insert(break = break, continue = continue) body;
+                        v -= 1;
+                        idx += 1;
+                    }
+                } else {
+                    v := r.Lo;
+                    for v < r.Hi {
+                        `it := v;
+                        `itIndex := idx;
+                        #insert(break = break, continue = continue) body;
+                        v += 1;
+                        idx += 1;
+                    }
+                }
+            }
+
+            // TypedCode macro + implicit conversion to Code + trailing TypedCode block.
+            inspectExpr :: (expr: TypedCode) -> s64 #expand {
+                c: Code : expr;
+                return #insert c;
+            }
+            inspectBlock :: (body: TypedCode) #expand {
+                #insert body;
+            }
+
+            main :: () -> s64 {
+                tmp := 100; // must not collide with hygienic tmp inside addTwice
+                a := addTwice(5);
+                bindAndCheck(a);
+                sum := tmp + bound;
+
+                withBlock(3) {
+                    sum += 1;
+                }
+
+                p1 := pick(10);
+                pick(10) {
+                    sum += p1;
+                }
+
+                d := dup(sum);
+
+                outerVar: s64 = 7;
+                c1 := readOuter();
+                c2 := forwardOuter(3);
+                sum = d + c1 + c2;
+
+                rng := Range.{ Lo = 0, Hi = 4 };
+                for rng {
+                    if it == 2  continue;
+                    sum += it + itIndex;
+                }
+                for < x, i: rng {
+                    if x == 1  break;
+                    sum += x + i;
+                }
+
+                tcVal := inspectExpr(sum + 1);
+                inspectBlock() {
+                    tcVal += 2;
+                }
+                return tcVal;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 96 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("meta_expand.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        s := Check.begin(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        for Check.step(s) != .Done {}
+
+        // Verify TypedCode recorded node types via sessionNodeType before finish().
+        out := Check.sessionOutput(s);
+        foundTypedNode := false;
+        for cv: out.Codes {
+            if !cv.IsBlock && cv.Node != null {
+                nt := Check.sessionNodeType(s, cv.Node);
+                if nt == Types.tS64  foundTypedNode = true;
+            }
+        }
+        out = Check.finish(s);
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expect(foundTypedNode);
+        expect(Check.HM.count(out.Expansions) >= 8);
+
+        // Verify both for loops over Range resolved to ForKind.Expansion.
+        expansionFors: s64 = 0;
+        fSlot: s64 = 0;
+        for true {
+            _, fiPtr, ok := Check.HM.nextEntry(out.Fors, *fSlot);
+            if !ok  break;
+            if fiPtr.Kind == .Expansion && fiPtr.Call != null  expansionFors += 1;
+        }
+        expectEq(expansionFors, cast(s64) 2);
+    }
+
+    // Negative tests: invalid #expand directives, #caller_scope on non-macro,
+    // #caller_scope used as value, `defer in nested block, TypedCode type error,
+    // recursive #expand overflow, missing return in #expand.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            badDirective :: () #expand #compile_time {}
+            badScopeParam :: (cs: #caller_scope) {}
+            badScopeUse :: (cs: #caller_scope) #expand {
+                _ = cs;
+            }
+            badDefer :: () #expand {
+                { `defer {} }
+            }
+            missingRet :: () -> s64 #expand {
+                x := 1;
+                _ = x;
+            }
+            recMacro :: () #expand {
+                recMacro();
+            }
+            takeTyped :: (e: TypedCode) #expand {
+                _ = e;
+            }
+            main :: () {
+                badScopeUse();
+                badDefer();
+                _ = missingRet();
+                recMacro();
+                takeTyped(1 + "bad");
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("meta_expand_err.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount >= 7);
     }
 
     expectEq(trackingReport(*tracker), cast(s64) 0);

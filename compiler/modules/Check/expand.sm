@@ -1,0 +1,552 @@
+// #expand macros, #caller_scope and trailing blocks (Apache 2.0 license, see LICENSE).
+
+MAX_EXPANSION_DEPTH :: 64;
+
+// The lexical scope bound to one #caller_scope parameter of an expansion.
+CallerScope :: struct {
+    Scope: *Scope;     // lexical scope at the call site that bound this parameter
+    Owner: *Expansion; // expansion that made that call, or null for a non-macro caller
+    Name:  string;     // name of the macro whose call bound this scope
+}
+
+// The expansion of one call of an #expand procedure.
+Expansion :: struct {
+    Call:         *Ast.Call;
+    Info:         *ProcInfo;  // the macro; for a polymorphic macro, its instance
+    Body:         [] *Ast.Node;
+    Mark:         s64;
+    Params:       [] *Entity; // parameters in the order of the macro; null for an unnamed one
+    Results:      [] *Types.Type;
+    Caller:       *Scope;     // scope of the call
+    Parent:       *Expansion; // enclosing expansion, or null
+    Depth:        s64;
+    Name:         string;     // name of the macro at the call
+    CallerScopes: *HM.Map(*Entity, CallerScope);
+}
+
+// The macro that the call v calls after its check, or null.
+macroOfCall :: (c: *Checker, v: *Ast.Call) -> *ProcInfo {
+    polyLit, hasPoly := HM.get(c.Out.PolyCalls, v);
+    if hasPoly && polyLit != null {
+        info, ok := HM.get(c.Out.Lits, polyLit);
+        if ok && info != null && info.IsMacro  return info;
+        return null;
+    }
+    lit := calleeLit(c, v.Expr);
+    if lit == null  return null;
+    info, ok := HM.get(c.Out.Lits, lit);
+    if ok && info != null && info.IsMacro  return info;
+    return null;
+}
+
+// The procedure literal that callee n names, or null.
+calleeLit :: (c: *Checker, n: *Ast.Node) -> *Ast.ProcLit {
+    if n == null  return null;
+    if n.Kind == .Paren  return calleeLit(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Ident {
+        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
+        if ok && e != null && e.Kind == .Proc  return e.ProcLit;
+    } else if n.Kind == .Selector {
+        e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) n);
+        if ok && e != null && e.Kind == .Proc  return e.ProcLit;
+    }
+    return null;
+}
+
+// True when a parameter type gets the argument as code: Code or TypedCode.
+isCodeParamSyntax :: (n: *Ast.Node) -> bool {
+    if n == null || n.Kind != .Ident  return false;
+    id := cast(*Ast.Ident) n;
+    return id.Name == "Code" || id.Name == "TypedCode";
+}
+
+// True when a procedure is an #expand macro whose last parameter is 'body: Code' or 'body: TypedCode'.
+acceptsTrailingBlock :: (pt: *Ast.ProcType) -> bool {
+    if pt == null || !hasProcDirective(pt, "expand") || pt.Params.Count == 0  return false;
+    last := pt.Params[pt.Params.Count - 1];
+    return last.Name != null && last.Name.Name == "body" && last.Type != null && isCodeParamSyntax(last.Type);
+}
+
+// The procedure type syntax of an overload member, or null.
+memberProcType :: (m: *Entity) -> *Ast.ProcType {
+    if m == null  return null;
+    if m.Kind == .PolyProc && m.PolyProc != null  return m.PolyProc.Lit.Type;
+    if m.ProcLit != null  return m.ProcLit.Type;
+    return null;
+}
+
+// Wraps an argument expression or block in a synthetic '#code' directive, cached per node so
+// re-checking a yielded body reuses the same Code handle and updates its home scope.
+makeCodeQuote :: (c: *Checker, value: *Ast.Node, isTyped: bool, autoQuote: bool = true) -> *Ast.Directive {
+    table := ifx isTyped then c.MacroTypedQuotes else c.MacroQuotes;
+    existing, ok := HM.get(table, value);
+    if ok {
+        if autoQuote  HM.set(c.AutoQuoted, existing, true);
+        return existing;
+    }
+    quote := Ast.newNode(Ast.Directive, .Directive, value.Span, c.OutAlloc);
+    quote.Name = "code";
+    if value.Kind == .Block {
+        quote.Block = cast(*Ast.Block) value;
+    } else {
+        quote.Operand = value;
+    }
+    if isTyped    HM.set(c.TypedQuotes, quote, true);
+    if autoQuote  HM.set(c.AutoQuoted, quote, true);
+    HM.set(table, value, quote);
+    return quote;
+}
+
+// Prepares the arguments of a call for a candidate procedure type pt:
+// attaches a trailing block as 'body = #code { ... }', and quotes arguments of Code parameters
+// on #expand procedures. Returns false on an invalid trailing block.
+prepareMacroArgs :: (c: *Checker, v: *Ast.Call, pt: *Ast.ProcType) -> [] *Ast.Node, bool {
+    trailingArg: *Ast.FieldValue;
+    if v.Trailing != null {
+        if !acceptsTrailingBlock(pt) {
+            checkError(c, v.Trailing.Span, "a trailing block requires an #expand procedure whose last parameter is 'body: Code'");
+            return v.Args, false;
+        }
+        last    := pt.Params[pt.Params.Count - 1];
+        isTyped := (cast(*Ast.Ident) last.Type).Name == "TypedCode";
+        quote   := makeCodeQuote(c, cast(*Ast.Node) v.Trailing, isTyped, autoQuote = false);
+        name    := Ast.newNode(Ast.Ident, .Ident, v.Trailing.Span, c.OutAlloc);
+        name.Name = "body";
+        trailingArg = Ast.newNode(Ast.FieldValue, .FieldValue, v.Trailing.Span, c.OutAlloc);
+        trailingArg.Name  = cast(*Ast.Node) name;
+        trailingArg.Value = cast(*Ast.Node) quote;
+    }
+
+    if pt == null || !hasProcDirective(pt, "expand")  return v.Args, true;
+
+    hasCode := trailingArg != null;
+    for f: pt.Params {
+        if f.Type != null && isCodeParamSyntax(f.Type)  hasCode = true;
+    }
+    if !hasCode  return v.Args, true;
+
+    extra := ifx trailingArg != null then 1 else 0;
+    args := newArray(v.Args.Count + extra, *Ast.Node, c.OutAlloc);
+    for arg, i: v.Args  args[i] = arg;
+
+    for arg, i: v.Args {
+        pi := i;
+        value := arg;
+        isNamed := arg.Kind == .FieldValue;
+        fv: *Ast.FieldValue;
+        if isNamed {
+            fv = cast(*Ast.FieldValue) arg;
+            pi = -1;
+            if fv.Name != null && fv.Name.Kind == .Ident {
+                pi = findParamIndex(pt.Params, (cast(*Ast.Ident) fv.Name).Name);
+            }
+            value = fv.Value;
+        }
+        if pi < 0 || pi >= pt.Params.Count || pt.Params[pi].Type == null || !isCodeParamSyntax(pt.Params[pi].Type) {
+            continue;
+        }
+        if value != null && value.Kind == .Directive && (cast(*Ast.Directive) value).Name == "code" {
+            continue;
+        }
+        isTyped := (cast(*Ast.Ident) pt.Params[pi].Type).Name == "TypedCode";
+        quote := makeCodeQuote(c, value, isTyped, autoQuote = true);
+        if isNamed {
+            named := Ast.newNode(Ast.FieldValue, .FieldValue, fv.Span, c.OutAlloc);
+            named.Name  = fv.Name;
+            named.Value = cast(*Ast.Node) quote;
+            args[i] = cast(*Ast.Node) named;
+        } else {
+            args[i] = cast(*Ast.Node) quote;
+        }
+    }
+    if trailingArg != null {
+        args[v.Args.Count] = cast(*Ast.Node) trailingArg;
+    }
+    return args, true;
+}
+
+// True when any #expand overload in members has a Code or TypedCode parameter at arg's position or name.
+isPossibleCodeArg :: (members: [] *Entity, arg: *Ast.Node, index: s64) -> bool {
+    isNamed := arg.Kind == .FieldValue;
+    name := "";
+    if isNamed {
+        fv := cast(*Ast.FieldValue) arg;
+        if fv.Name == null || fv.Name.Kind != .Ident  return false;
+        name = (cast(*Ast.Ident) fv.Name).Name;
+    }
+    for m: members {
+        pt := memberProcType(m);
+        if pt == null || !hasProcDirective(pt, "expand")  continue;
+        pi := ifx isNamed then findParamIndex(pt.Params, name) else index;
+        if pi >= 0 && pi < pt.Params.Count && pt.Params[pi].Type != null && isCodeParamSyntax(pt.Params[pi].Type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The results that a 'return' in the current code gives: of the target expansion, else of the procedure.
+currentResults :: (c: *Checker) -> [] *Types.Type {
+    if c.ReturnExpansion != null  return c.ReturnExpansion.Results;
+    return c.ProcInfo.Type.Results;
+}
+
+// True when target is cur or an enclosing expansion of cur (null is the enclosing procedure).
+isAncestorExpansion :: (cur: *Expansion, target: *Expansion) -> bool {
+    if target == null  return true;
+    p := cur;
+    for p != null {
+        if p == target  return true;
+        p = p.Parent;
+    }
+    return false;
+}
+
+// True when sc is the caller scope of exp or any enclosing expansion.
+isExpansionCallerScope :: (exp: *Expansion, sc: *Scope) -> bool {
+    p := exp;
+    for p != null {
+        if p.Caller == sc  return true;
+        p = p.Parent;
+    }
+    return false;
+}
+
+// Checks the expansion of the macro call v after its arguments are checked. x is the result of the call.
+checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Operand {
+    if c.ProcInfo == null {
+        checkError(c, v.Span, "an #expand procedure can only be called in a procedure body");
+        return invalidOp();
+    }
+    plan, planned := HM.get(c.Out.CallPlans, v);
+    if !planned  return invalidOp();
+
+    depth := ifx c.Expansion != null then c.Expansion.Depth + 1 else 1;
+    if depth > MAX_EXPANSION_DEPTH {
+        Diag.error(c.Diags, c.File, v.Span, "more than % nested #expand calls; the expansion does not end", MAX_EXPANSION_DEPTH);
+        e := c.Expansion;
+        for e != null && e.Depth > depth - 4 {
+            noteFile := ifx e.Parent != null then e.Parent.Info.File else c.ProcInfo.File;
+            Diag.note(c.Diags, noteFile, e.Call.Span, "in the expansion of '%'", e.Name);
+            e = e.Parent;
+        }
+        c.ExpansionOverflow = true;
+        return invalidOp();
+    }
+
+    exp, hasExp := HM.get(c.Out.Expansions, v);
+    if !hasExp || exp == null || exp.Info != info {
+        exp = new(Expansion, c.OutAlloc);
+        exp.Call = v;
+        exp.Info = info;
+        c.Marks += 1;
+        exp.Mark = c.Marks;
+        forStmt, _ := HM.get(c.ForExpansionCalls, v);
+        mc := MacroCopy.{
+            C       = c,
+            Mark    = exp.Mark,
+            Home    = info.Scope,
+            Outer   = c.Expansion,
+            ForStmt = forStmt,
+        };
+        hook := Ast.CloneHook.{ Ident = markMacroIdent, Data = cast(*void) *mc };
+        exp.Body = Ast.cloneNodes(info.Lit.Body.Stmts, c.OutAlloc, *hook);
+        for n: exp.Body {
+            if n != null  HM.set(c.Out.NodeFiles, n, info.File);
+        }
+        HM.set(c.Out.Expansions, v, exp);
+    }
+    exp.Results = info.Type.Results;
+    exp.Name    = calleeName(v.Expr);
+    exp.Caller  = c.Scope;
+    exp.Parent  = c.Expansion;
+    exp.Depth   = depth;
+
+    // Parameters: hygienic names of the expansion in the scope of the call.
+    exp.Params = newArray(info.Lit.Type.Params.Count, *Entity, c.OutAlloc);
+    if exp.CallerScopes != null  HM.clear(exp.CallerScopes);
+
+    for f, i: info.Lit.Type.Params {
+        if f.Name == null  continue;
+        e := new(Entity, c.OutAlloc);
+        e.Name   = f.Name.Name;
+        e.Key    = cloneString(tprint("%`%", f.Name.Name, exp.Mark), c.OutAlloc);
+        e.Span   = f.Name.Span;
+        e.File   = info.File;
+        e.Module = info.Module;
+        e.Owner  = c.ProcInfo.Lit;
+        e.Type   = ifx i < info.Type.Params.Count then info.Type.Params[i] else Types.tInvalid;
+        e.State  = .Resolved;
+        e.Used   = true;
+        e.Kind   = .Var;
+        if e.Type == Types.tCallerScope {
+            e.Kind  = .Const;
+            e.Value = Types.constS64(0);
+            if exp.CallerScopes == null {
+                exp.CallerScopes = HM.create(*Entity, CallerScope, 4, c.OutAlloc);
+            }
+            arg := planArg(plan, i);
+            bound := false;
+            if arg != null && arg.Kind == .Ident {
+                argE, hasArgE := HM.get(c.Out.Uses, cast(*Ast.Ident) arg);
+                if hasArgE && argE != null {
+                    cs, foundCs := findCallerScope(c.Expansion, argE);
+                    if foundCs {
+                        HM.set(exp.CallerScopes, e, cs);
+                        bound = true;
+                    }
+                }
+            }
+            if !bound {
+                HM.set(exp.CallerScopes, e, CallerScope.{
+                    Scope = exp.Caller,
+                    Owner = exp.Parent,
+                    Name  = exp.Name,
+                });
+            }
+        } else if Types.isCode(e.Type) {
+            e.Kind  = .Const;
+            e.Value = Types.constS64(0);
+            arg := planArg(plan, i);
+            if arg != null && arg.Kind == .Directive {
+                d := cast(*Ast.Directive) arg;
+                if d.Name == "code" {
+                    q, hasQ := HM.get(c.Out.Quotes, d);
+                    if hasQ  e.Value = Types.constS64(cast(s64) q);
+                }
+            }
+        } else if e.Type == c.Out.Table.TForFlags {
+            arg := planArg(plan, i);
+            if arg != null {
+                val, isConst := HM.get(c.Out.Values, arg);
+                if isConst {
+                    e.Kind  = .Const;
+                    e.Value = val;
+                }
+            }
+        }
+        if !addToScopeMap(c, c.Scope.Entities, e) {
+            checkError(c, v.Span, "the parameter '%' of the macro is declared twice in this scope", e.Name);
+            return invalidOp();
+        }
+        arrayAdd(*c.ProcInfo.Locals, e);
+        exp.Params[i] = e;
+    }
+
+    savedExpansion := c.Expansion;
+    savedRetExp    := c.ReturnExpansion;
+    savedLoops     := c.LoopDepth;
+    savedLoop      := c.CurrentLoop;
+    savedDefers    := c.DeferDepth;
+    c.Expansion       = exp;
+    c.ReturnExpansion = exp;
+    c.LoopDepth       = 0;
+    c.CurrentLoop     = null;
+    c.DeferDepth      = 0;
+
+    errors := c.Diags.ErrorCount;
+    checkStmtList(c, exp.Body);
+
+    c.Expansion       = savedExpansion;
+    c.ReturnExpansion = savedRetExp;
+    c.LoopDepth       = savedLoops;
+    c.CurrentLoop     = savedLoop;
+    c.DeferDepth      = savedDefers;
+
+    if c.Yielded  return invalidOp();
+    if exp.Results.Count > 0 && !terminatesList(c, exp.Body, exp) {
+        endSpan := Source.Span.{ Lo = ifx info.Lit.Body.Span.Hi > 0 then info.Lit.Body.Span.Hi - 1 else 0, Hi = info.Lit.Body.Span.Hi };
+        Diag.error(c.Diags, info.File, endSpan, "the #expand procedure '%' does not return a value on every path", exp.Name);
+    }
+    if c.Diags.ErrorCount != errors {
+        if c.ExpansionOverflow && depth == 1  c.ExpansionOverflow = false;
+        return invalidOp();
+    }
+    return x;
+}
+
+MacroCopy :: struct {
+    C:       *Checker;
+    Mark:    s64;
+    Home:    *Scope;
+    Outer:   *Expansion; // the expansion that has the call, or null
+    ForStmt: *Ast.For;   // non-null when expanding forExpansion
+}
+
+// A name of a macro body without backtick resolves in the scope of the macro. A backticked name
+// resolves at the call: in the code of the caller, which has the hygiene of the outer expansion
+// when the call is in one.
+markMacroIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
+    m := cast(*MacroCopy) data;
+    c := m.C;
+    if !original.Backtick {
+        key := cloneString(tprint("%`%", original.Name, m.Mark), c.OutAlloc);
+        HM.set(c.Hygiene, clone, Hygiene.{ Key = key, Home = m.Home });
+        return;
+    }
+    clone.Backtick = false;
+    if m.ForStmt != null {
+        if clone.Name == "it" {
+            if m.ForStmt.Names.Count >= 1 {
+                clone.Name = m.ForStmt.Names[0].Name;
+            } else {
+                HM.set(c.ImplicitIdents, clone, true);
+            }
+        } else if clone.Name == "itIndex" {
+            if m.ForStmt.Names.Count >= 2 {
+                clone.Name = m.ForStmt.Names[1].Name;
+            } else {
+                HM.set(c.ImplicitIdents, clone, true);
+            }
+        }
+    }
+    if m.Outer != null {
+        key := cloneString(tprint("%`%", clone.Name, m.Outer.Mark), c.OutAlloc);
+        HM.set(c.Hygiene, clone, Hygiene.{ Key = key, Home = m.Outer.Info.Scope });
+    }
+}
+
+// The argument node of parameter pi in a call plan, or null.
+planArg :: (plan: CallPlan, pi: s64) -> *Ast.Node {
+    for ev: plan.Evals {
+        if ev.Kind == .Expr && ev.ParamIndex == pi  return ev.Expr;
+    }
+    return null;
+}
+
+// The name of the callee of a call, for messages.
+calleeName :: (n: *Ast.Node) -> string {
+    if n == null  return "the macro";
+    if n.Kind == .Ident     return (cast(*Ast.Ident) n).Name;
+    if n.Kind == .Selector  return calleeName((cast(*Ast.Selector) n).Field);
+    if n.Kind == .Paren     return calleeName((cast(*Ast.Paren) n).Expr);
+    return "the macro";
+}
+
+// `defer and `return in the body of a macro.
+checkBacktickStmt :: (c: *Checker, v: *Ast.BacktickStmt) {
+    exp := c.Expansion;
+    if exp == null {
+        checkError(c, v.Span, "a backtick statement is only allowed in the body of an #expand procedure");
+        return;
+    }
+    if v.Stmt == null  return;
+    if v.Stmt.Kind == .Defer {
+        if !isTopStatement(exp, cast(*Ast.Node) v) {
+            checkError(c, v.Span, "'`defer' must be a statement of the macro body, not inside a block");
+            return;
+        }
+        checkStmt(c, v.Stmt);
+    } else if v.Stmt.Kind == .Return {
+        savedRet := c.ReturnExpansion;
+        c.Expansion       = exp.Parent;
+        c.ReturnExpansion = exp.Parent;
+        checkReturn(c, cast(*Ast.Return) v.Stmt);
+        c.Expansion       = exp;
+        c.ReturnExpansion = savedRet;
+    } else {
+        checkError(c, v.Span, "only 'defer' and 'return' can have a backtick");
+    }
+}
+
+isTopStatement :: (exp: *Expansion, n: *Ast.Node) -> bool {
+    for s: exp.Body {
+        if s == n  return true;
+    }
+    return false;
+}
+
+// Directives that an #expand procedure cannot have.
+checkMacroDirectives :: (c: *Checker, pt: *Ast.ProcType) {
+    for d: pt.Directives {
+        if d.Name == "c_call" || d.Name == "foreign" || d.Name == "export" || d.Name == "compile_time" {
+            checkError(c, d.Span, "an #expand procedure cannot be #%", d.Name);
+        }
+    }
+}
+
+checkCallArgExpr :: (c: *Checker, arg: *Ast.Node, target: *Types.Type) -> Operand {
+    if target == Types.tCallerScope {
+        saved := c.CallerScopeArg;
+        c.CallerScopeArg = arg;
+        x := checkExpr(c, arg, target);
+        c.CallerScopeArg = saved;
+        return x;
+    }
+    return checkExpr(c, arg, target);
+}
+
+isCallerScopeSyntax :: (n: *Ast.Node) -> bool {
+    if n == null || n.Kind != .Directive  return false;
+    return (cast(*Ast.Directive) n).Name == "caller_scope";
+}
+
+// True when n is an identifier that names a #caller_scope parameter in the current scope.
+isCallerScopeIdent :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null || n.Kind != .Ident  return false;
+    id := cast(*Ast.Ident) n;
+    if id.Backtick  return false;
+    res: LookupResult;
+    if HM.count(c.Hygiene) > 0 {
+        h, marked := HM.get(c.Hygiene, id);
+        if marked {
+            res = lookup(c, c.Scope, h.Key);
+            return res.Entity != null && res.Entity.Type == Types.tCallerScope;
+        }
+    }
+    res = lookup(c, c.Scope, id.Name);
+    return res.Entity != null && res.Entity.Type == Types.tCallerScope;
+}
+
+// Finds the CallerScope bound to parameter entity e in exp or an enclosing expansion.
+findCallerScope :: (exp: *Expansion, e: *Entity) -> CallerScope, bool {
+    if e == null  return .{}, false;
+    p := exp;
+    for p != null {
+        if p.CallerScopes != null {
+            found, has := HM.get(p.CallerScopes, e);
+            if has  return found, true;
+        }
+        p = p.Parent;
+    }
+    return .{}, false;
+}
+
+// c.name of a #caller_scope parameter c: the declaration of name in the scope bound to c.
+checkCallerScopeMember :: (c: *Checker, v: *Ast.Selector, field: *Ast.Ident) -> Operand {
+    base: *Entity;
+    if v.Expr != null && v.Expr.Kind == .Ident {
+        b, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) v.Expr);
+        if ok  base = b;
+    }
+    cs, found := findCallerScope(c.Expansion, base);
+    if !found {
+        checkError(c, v.Span, "the #caller_scope parameter is not bound here");
+        return invalidOp();
+    }
+    e, scope := lookupCallerScope(c, cs, field.Name);
+    if e == null {
+        if scope != null && canWaitForName(c) {
+            yieldName(c, scope, field.Name);
+            return invalidOp();
+        }
+        checkError(c, field.Span, "'%' is not declared at the call of '%'", field.Name, cs.Name);
+        return invalidOp();
+    }
+    HM.set(c.Out.Uses, field, e);
+    HM.set(c.Out.ModuleSelectors, v, e);
+    return resolveEntityOperand(c, e, field, field.Span);
+}
+
+// Direct lookup of name in one CallerScope binding (no implicit chaining).
+// For a macro caller, searches its expansion scopes and its declaration scope.
+// For a non-macro caller, searches its full lexical scope.
+lookupCallerScope :: (c: *Checker, cs: CallerScope, name: string) -> *Entity, *Scope {
+    if cs.Owner == null {
+        return lookup(c, cs.Scope, name).Entity, cs.Scope;
+    }
+    key := tprint("%`%", name, cs.Owner.Mark);
+    r := lookup(c, cs.Scope, key);
+    if r.Entity != null  return r.Entity, null;
+    return lookup(c, cs.Owner.Info.Scope, name).Entity, cs.Owner.Info.Scope;
+}

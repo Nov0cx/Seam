@@ -140,8 +140,55 @@ checkBasicLit :: (c: *Checker, lit: *Ast.BasicLit) -> Operand {
     }
 }
 
+inCompileTimeCode :: (c: *Checker) -> bool {
+    return c.CompileTimeSig || (c.ProcInfo != null && (c.ProcInfo.IsRun || c.ProcInfo.CompileTime));
+}
+
 checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
-    res := lookup(c, c.Scope, id.Name);
+    if id.Name == "_" {
+        checkError(c, id.Span, "'_' cannot be used as a value");
+        return invalidOp();
+    }
+    scope := c.Scope;
+    fromHome := false;
+    res: LookupResult;
+    if HM.count(c.Hygiene) > 0 {
+        h, marked := HM.get(c.Hygiene, id);
+        if marked {
+            // A name of inserted Code: declarations of its insertion, backtick declarations in
+            // enclosing macro scopes between c.Scope and h.Home, an implicit loop variable, then
+            // the scope of its #code.
+            home := hygieneHome(c, h);
+            res = lookup(c, c.Scope, h.Key);
+            if res.Entity == null && !res.Ambiguous {
+                if isExpansionCallerScope(c.Expansion, home) {
+                    sc := c.Scope;
+                    for sc != null && sc != home {
+                        ent, ok := HM.get(sc.Entities, id.Name);
+                        if ok {
+                            res = .{ Entity = ent };
+                            break;
+                        }
+                        sc = sc.Parent;
+                    }
+                }
+            }
+            if res.Entity == null && !res.Ambiguous {
+                r := lookup(c, c.Scope, id.Name);
+                if r.Entity != null && r.Entity.Implicit {
+                    res = r;
+                } else {
+                    scope = home;
+                    fromHome = true;
+                    res = lookup(c, scope, id.Name);
+                }
+            }
+        } else {
+            res = lookup(c, scope, id.Name);
+        }
+    } else {
+        res = lookup(c, scope, id.Name);
+    }
     if res.Ambiguous {
         checkError(c, id.Span, "'%' is ambiguous across imported modules", id.Name);
         return invalidOp();
@@ -149,10 +196,14 @@ checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
     e := res.Entity;
     if e == null {
         if canWaitForName(c) {
-            yieldName(c, c.Scope, id.Name);
+            yieldName(c, scope, id.Name);
             return invalidOp();
         }
         checkError(c, id.Span, "undeclared identifier '%'", id.Name);
+        return invalidOp();
+    }
+    if fromHome && e.Owner != null && (c.ProcInfo == null || e.Owner != c.ProcInfo.Lit) {
+        checkError(c, id.Span, "'%' is a local declaration of the procedure around the '#code'; splice its value with '#unquote(%)'", id.Name, id.Name);
         return invalidOp();
     }
     return resolveEntityOperand(c, e, id, id.Span);
@@ -197,11 +248,30 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
     if e.Kind == {
         case .Const;
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
+            if e.Type == Types.tCallerScope && (id == null || (cast(*Ast.Node) id != c.SelectorBase && cast(*Ast.Node) id != c.CallerScopeArg)) {
+                checkError(c, span, "'%' is a #caller_scope parameter; it can only be used as '%.name' or passed to a #caller_scope parameter", e.Name, e.Name);
+                return invalidOp();
+            }
+            if e.Run != null || e.Aggregate {
+                return .{ Mode = .Value, Type = e.Type };
+            }
             return .{ Mode = .Const, Type = e.Type, Value = e.Value };
         case .Var;
+            if e.Owner != null && c.ProcInfo != null && c.ProcInfo.IsRun && e.Owner != c.ProcInfo.Lit {
+                checkError(c, span, "'%' is a local variable. #run code runs at compile time and cannot use the variables around it", e.Name);
+                return invalidOp();
+            }
+            if e.Owner != null && (c.ProcInfo == null || e.Owner != c.ProcInfo.Lit) {
+                checkError(c, span, "'%' is a local variable of another procedure. A procedure cannot use the variables around it", e.Name);
+                return invalidOp();
+            }
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
             return .{ Mode = .Var, Type = e.Type };
         case .FieldAlias;
+            if e.Owner != null && c.ProcInfo != null && c.ProcInfo.IsRun && e.Owner != c.ProcInfo.Lit {
+                checkError(c, span, "'%' is a local variable. #run code runs at compile time and cannot use the variables around it", e.Name);
+                return invalidOp();
+            }
             if e.UsingBase != null  e.UsingBase.Used = true;
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
             return .{ Mode = .Var, Type = e.Type };
@@ -553,8 +623,15 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
     fieldIdent := cast(*Ast.Ident) sel.Field;
     fieldName := fieldIdent.Name;
 
+    savedBase := c.SelectorBase;
+    c.SelectorBase = sel.Expr;
     x := checkExpr(c, sel.Expr, null);
+    c.SelectorBase = savedBase;
     if c.Yielded || isBad(x)  return invalidOp();
+
+    if x.Type == Types.tCallerScope {
+        return checkCallerScopeMember(c, sel, fieldIdent);
+    }
 
     // Module member: M.foo
     if x.Mode == .Module {
@@ -773,17 +850,47 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
     callee := checkExpr(c, call.Expr, null);
     if c.Yielded || isBad(callee)  return invalidOp();
 
+    if callee.Mode == .Value || callee.Mode == .Const || callee.Mode == .Var || callee.Mode == .PolyProc || callee.Mode == .Overloaded {
+        origArgs := call.Args;
+        defer call.Args = origArgs;
+        if callee.Mode != .Overloaded {
+            pt: *Ast.ProcType;
+            if callee.Mode == .PolyProc {
+                pt = callee.PolyProc.Lit.Type;
+            } else {
+                lit := calleeLit(c, call.Expr);
+                if lit != null  pt = lit.Type;
+            }
+            args, ok := prepareMacroArgs(c, call, pt);
+            if !ok  return invalidOp();
+            call.Args = args;
+        }
+        errors := c.Diags.ErrorCount;
+        x: Operand;
+        if callee.Mode == .PolyProc {
+            x = checkPolyProcCall(c, call, callee.PolyProc);
+        } else if callee.Mode == .Overloaded {
+            x = checkOverloadedCall(c, call, callee.Overloads);
+        } else {
+            x = checkCallWith(c, call, callee, null);
+        }
+        info := macroOfCall(c, call);
+        if info != null && !c.Yielded {
+            if c.Diags.ErrorCount != errors  return invalidOp();
+            return checkExpansion(c, call, info, x);
+        }
+        return x;
+    }
+
+    if call.Trailing != null {
+        checkError(c, call.Trailing.Span, "a trailing block requires an #expand procedure whose last parameter is 'body: Code'");
+        return invalidOp();
+    }
     if callee.Mode == .Builtin {
         return checkBuiltinCall(c, call, callee.Builtin);
     }
     if callee.Mode == .PolyStruct {
         return checkPolyStructInst(c, call, callee.PolyStruct);
-    }
-    if callee.Mode == .PolyProc {
-        return checkPolyProcCall(c, call, callee.PolyProc);
-    }
-    if callee.Mode == .Overloaded {
-        return checkOverloadedCall(c, call, callee.Overloads);
     }
     return checkCallWith(c, call, callee, null);
 }
@@ -854,7 +961,7 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                 checkError(c, fv.Name.Span, "parameter '%' is passed more than once", argName);
                 continue;
             }
-            aOp := checkExpr(c, fv.Value, pt.Params[pIdx]);
+            aOp := checkCallArgExpr(c, fv.Value, pt.Params[pIdx]);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, fv.Value) && checkNoCopy(c, *aOp, fv.Value) {
                 convertArg(c, call, *aOp, pt.Params[pIdx], fv.Value);
@@ -881,8 +988,11 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
             continue;
         }
 
+        for posIdx < fixedCount && pt.Params[posIdx] == Types.tCallerScope && !isCallerScopeIdent(c, arg) {
+            posIdx += 1;
+        }
         if posIdx < fixedCount {
-            aOp := checkExpr(c, arg, pt.Params[posIdx]);
+            aOp := checkCallArgExpr(c, arg, pt.Params[posIdx]);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, arg) && checkNoCopy(c, *aOp, arg) {
                 convertArg(c, call, *aOp, pt.Params[posIdx], arg);
@@ -916,6 +1026,7 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
     defaults.Allocator = c.OutAlloc;
     for i: 0..<fixedCount {
         if !assigned[i] {
+            if pt.Params[i] == Types.tCallerScope  continue;
             if procInfo != null && i < procInfo.Lit.Type.Params.Count && procInfo.Lit.Type.Params[i].DefaultValue != null {
                 arrayAdd(*defaults, i);
             } else {
@@ -1358,6 +1469,25 @@ checkProcLitExpr :: (c: *Checker, lit: *Ast.ProcLit) -> Operand {
 checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) -> Operand {
     if d.Name == "caller_location" {
         return .{ Mode = .Value, Type = c.Out.Table.TSourceCodeLocation };
+    }
+    if d.Name == "caller_scope" {
+        checkError(c, d.Span, "'#caller_scope' is only allowed as the type of a parameter of an #expand procedure");
+        return invalidOp();
+    }
+    if d.Name == "run" {
+        return checkRun(c, d);
+    }
+    if d.Name == "code" {
+        return checkCode(c, d);
+    }
+    if d.Name == "insert" {
+        nodes, ok := insertCode(c, d, expr = true);
+        if !ok || nodes.Count != 1  return invalidOp();
+        return checkExpr(c, nodes[0], expected);
+    }
+    if d.Name == "unquote" {
+        checkError(c, d.Span, "'#unquote' is only allowed inside '#code'");
+        return invalidOp();
     }
     if d.Name == "force_inline" && d.Operand != null {
         return checkExpr(c, d.Operand, expected);

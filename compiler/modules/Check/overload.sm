@@ -133,6 +133,10 @@ conversionCost :: (op: Operand, target: *Types.Type) -> s64 {
 convertArg :: (c: *Checker, call: *Ast.Call, op: *Operand, target: *Types.Type, n: *Ast.Node) -> bool {
     if call == c.TrialCall && op.Mode != .Invalid {
         c.TrialCost += conversionCost(op.*, target);
+        if n != null && n.Kind == .Directive {
+            aq, _ := HM.get(c.AutoQuoted, cast(*Ast.Directive) n);
+            if aq  c.TrialCost += 4;
+        }
     }
     return convert(c, op, target, n);
 }
@@ -178,9 +182,10 @@ isSpreadArg :: (arg: *Ast.Node) -> bool {
 }
 
 // Checks the arguments that need no type hint once, with real errors, and caches the operands for the trials.
-cacheCallArgs :: (c: *Checker, v: *Ast.Call, cached: *[..] *Ast.Node) -> bool {
+cacheCallArgs :: (c: *Checker, v: *Ast.Call, members: [] *Entity, cached: *[..] *Ast.Node) -> bool {
     ok := true;
-    for arg: v.Args {
+    for arg, i: v.Args {
+        if isPossibleCodeArg(members, arg, i)  continue;
         node := argValueNode(arg);
         if node == null || needsHint(node) || HM.contains(c.ArgCache, node)  continue;
         op := checkExpr(c, node, null);
@@ -201,6 +206,11 @@ uncacheArgs :: (c: *Checker, nodes: [] *Ast.Node) {
 
 // Checks the call with one member of an overload set as the callee.
 callMember :: (c: *Checker, v: *Ast.Call, m: *Entity) -> Operand {
+    origArgs := v.Args;
+    defer v.Args = origArgs;
+    args, ok := prepareMacroArgs(c, v, memberProcType(m));
+    if !ok  return invalidOp();
+    v.Args = args;
     if m.Kind == .PolyProc {
         return checkPolyProcCall(c, v, m.PolyProc);
     }
@@ -361,7 +371,7 @@ checkOverloadedCall :: (c: *Checker, v: *Ast.Call, rawMembers: [] *Entity) -> Op
     cached: [..] *Ast.Node;
     cached.Allocator = TEMP;
     defer uncacheArgs(c, cached[0..<cached.Count]);
-    if !cacheCallArgs(c, v, *cached)  return invalidOp();
+    if !cacheCallArgs(c, v, members, *cached)  return invalidOp();
 
     best, result, tied := pickOverload(c, v, members);
     if c.Yielded  return invalidOp();
@@ -480,7 +490,7 @@ overloadParams :: (c: *Checker, e: *Entity) -> *Types.Type, bool {
     listLen  := c.Diags.List.Count;
     errCount := c.Diags.ErrorCount;
     c.Speculative += 1;
-    clonedPt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc);
+    clonedPt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc, hygieneHook(c));
     sig, _ := checkInstanceSignature(c, tmpl, args, clonedPt);
     c.Speculative -= 1;
     failed := c.Diags.ErrorCount != errCount;

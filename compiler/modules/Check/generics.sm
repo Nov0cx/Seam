@@ -506,7 +506,7 @@ checkPolyStructInst :: (c: *Checker, call: *Ast.Call, tmpl: *PolyStructTemplate)
             c.ProcInfo   = null;
             c.LoopDepth  = 0;
             c.DeferDepth = 0;
-            defClone := Ast.cloneNode(p.DefaultNode, c.OutAlloc);
+            defClone := Ast.cloneNode(p.DefaultNode, c.OutAlloc, hygieneHook(c));
             arg, argOk := evalPolyParamArg(c, defClone, p);
             c.Ctx = saved;
             if c.Yielded || !argOk  return invalidOp();
@@ -643,7 +643,7 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     errBefore     := c.Diags.ErrorCount;
     clonedMembers := tmpl.Instances[instIdx].Members;
     if clonedMembers.Count == 0 && tmpl.Node.Members.Count > 0 {
-        clonedMembers = Ast.cloneNodes(tmpl.Node.Members, c.OutAlloc);
+        clonedMembers = Ast.cloneNodes(tmpl.Node.Members, c.OutAlloc, hygieneHook(c));
         tmpl.Instances[instIdx].Members = clonedMembers;
     }
 
@@ -967,6 +967,9 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
             continue;
         }
 
+        for posIdx < fixedCount && pt.Params[posIdx].Type != null && isCallerScopeSyntax(pt.Params[posIdx].Type) && !isCallerScopeIdent(c, arg) {
+            posIdx += 1;
+        }
         if posIdx >= fixedCount {
             checkError(c, v.Span, "too many arguments: expected %, found %", numParams, v.Args.Count);
             checkExpr(c, arg, null);
@@ -984,7 +987,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
 
     if ok {
         for pi: 0..<fixedCount {
-            if mapped[pi].Present || pt.Params[pi].DefaultValue != null  continue;
+            if mapped[pi].Present || pt.Params[pi].DefaultValue != null || (pt.Params[pi].Type != null && isCallerScopeSyntax(pt.Params[pi].Type))  continue;
             if seenNamed && pt.Params[pi].Name != null {
                 checkError(c, v.Span, "missing argument for parameter '%'", pt.Params[pi].Name.Name);
             } else if varIdx >= 0 {
@@ -1187,7 +1190,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
             c.Scope     = instScope;
             c.Module    = tmpl.Module;
             c.ProcInfo  = null;
-            defClone := Ast.cloneNode(f.DefaultValue, c.OutAlloc);
+            defClone := Ast.cloneNode(f.DefaultValue, c.OutAlloc, hygieneHook(c));
             spec := PolyStructParam.{ Name = f.Name.Name, Span = f.Name.Span };
             if f.Type != null {
                 ptT := checkType(c, f.Type);
@@ -1208,7 +1211,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
             c.Scope     = instScope;
             c.Module    = tmpl.Module;
             c.ProcInfo  = null;
-            defClone := Ast.cloneNode(f.DefaultValue, c.OutAlloc);
+            defClone := Ast.cloneNode(f.DefaultValue, c.OutAlloc, hygieneHook(c));
             op := checkExpr(c, defClone, null);
             c.Ctx = saved;
             if c.Yielded  return invalidOp();
@@ -1283,7 +1286,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
             if mapped[item.TmplParam].Checked {
                 op = mapped[item.TmplParam].Op;
             } else {
-                op = checkExpr(c, item.Expr, targetT);
+                op = checkCallArgExpr(c, item.Expr, targetT);
                 if c.Yielded  return invalidOp();
                 if !useAsValue(c, *op, item.Expr) || !checkNoCopy(c, *op, item.Expr) {
                     callOk = false;
@@ -1661,7 +1664,7 @@ polyInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg
     for inst: tmpl.Instances {
         if polyArgsEqual(inst.Args, args)  return inst.Info.Type;
     }
-    pt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc);
+    pt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc, hygieneHook(c));
     t, _ := checkInstanceSignature(c, tmpl, args, pt);
     return t;
 }
@@ -1679,7 +1682,7 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         return null;
     }
 
-    instLit := cast(*Ast.ProcLit) Ast.cloneNode(*tmpl.Lit.Base, c.OutAlloc);
+    instLit := cast(*Ast.ProcLit) Ast.cloneNode(*tmpl.Lit.Base, c.OutAlloc, hygieneHook(c));
     symName, dispName := formatInstanceNames(tmpl.Module, tmpl.Name, args, c.OutAlloc);
     if tmpl.SymbolBase.Count > 0 {
         symName, _ = formatInstanceNames(tmpl.Module, tmpl.SymbolBase, args, c.OutAlloc);
@@ -1717,6 +1720,8 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         else if d.Name == "expand"          info.IsMacro = true;
     }
 
+    if info.IsMacro  checkMacroDirectives(c, instLit.Type);
+
     params := newArray(instLit.Type.Params.Count, *Entity, c.OutAlloc);
     for f, i: instLit.Type.Params {
         if f.Name == null  continue;
@@ -1724,6 +1729,7 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         e.Kind   = .Var;
         e.State  = .Resolved;
         e.Name   = f.Name.Name;
+        e.Key    = identKey(c, f.Name);
         e.Span   = f.Name.Span;
         e.File   = tmpl.File;
         e.Module = tmpl.Module;

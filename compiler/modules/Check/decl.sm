@@ -195,10 +195,15 @@ newEntity :: (c: *Checker, kind: EntityKind, name: *Ast.Ident) -> *Entity {
     e := new(Entity, c.OutAlloc);
     e.Kind               = kind;
     e.Name               = name.Name;
+    e.Key                = identKey(c, name);
     e.Span               = name.Span;
     e.File               = c.File;
     e.Module             = c.Module;
     e.SuppressedWarnings = c.SuppressedWarnings;
+    if HM.count(c.ImplicitIdents) > 0 {
+        isImpl, _ := HM.get(c.ImplicitIdents, name);
+        if isImpl  e.Implicit = true;
+    }
     return e;
 }
 
@@ -357,6 +362,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         e.Type = explicitType;
+        checkCodeVar(c, e);
         return;
     }
 
@@ -610,6 +616,17 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         if op.Mode != .Const {
+            run := runDataOf(c.Out, valNode);
+            if run != null {
+                if explicitType != null && !convert(c, *op, explicitType, valNode) {
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+                e.Kind = .Const;
+                e.Type = ifx explicitType != null then explicitType else op.Type;
+                e.Run  = run;
+                return;
+            }
             checkError(c, valNode.Span, "the value of a constant must be a constant expression");
             e.Type = Types.tInvalid;
             return;
@@ -629,6 +646,12 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     // Variable declaration: a := expr or a : T = expr.
     op := checkExpr(c, valNode, explicitType);
     if c.Yielded  return;
+    if topLevel && op.Mode != .Const && !isBad(op) {
+        if !runGlobalInit(c, e, valNode, *op) {
+            if !c.Yielded  e.Type = ifx explicitType != null then explicitType else Types.tInvalid;
+            return;
+        }
+    }
     if op.Mode == .Overloaded && explicitType != null {
         op = selectOverload(c, op, explicitType, valNode);
     }
@@ -664,6 +687,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
         }
         e.Type = op.Type;
     }
+    checkCodeVar(c, e);
 }
 
 ensureTypeComplete :: (c: *Checker, t: *Types.Type, span: Source.Span) -> bool {
@@ -848,7 +872,27 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
 }
 
 checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.Field, defaults: *[..] PendingFieldDefault, usedNames: *HM.Map(string, bool), isUnion: bool) {
+    savedFile := c.File;
+    defer c.File = savedFile;
     for m: members {
+        if m == null  continue;
+        c.File = savedFile;
+        if HM.count(c.Out.NodeFiles) > 0 {
+            nf, hasNf := HM.get(c.Out.NodeFiles, m);
+            if hasNf && nf != null  c.File = nf;
+        }
+        if m.Kind == .ExprStmt {
+            es := cast(*Ast.ExprStmt) m;
+            if es.Expr != null && es.Expr.Kind == .Directive {
+                dir := cast(*Ast.Directive) es.Expr;
+                if dir.Name == "insert" {
+                    nodes, ok := insertCode(c, dir, expr = false);
+                    if ok  checkStructMembers(c, nodes, fields, defaults, usedNames, isUnion);
+                    if c.Yielded  return;
+                    continue;
+                }
+            }
+        }
         if m.Kind == .Using {
             u := cast(*Ast.Using) m;
             if u.Stmt != null && u.Stmt.Kind == .Decl {
@@ -1166,6 +1210,7 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
     if hasForceInline && hasCold {
         checkError(c, lit.Span, "'#force_inline' and '#cold' cannot be used together");
     }
+    if info.IsMacro  checkMacroDirectives(c, lit.Type);
 
     params := newArray(lit.Type.Params.Count, *Entity, c.OutAlloc);
     for f, i: lit.Type.Params {
@@ -1177,6 +1222,7 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
         pe.Kind   = .Var;
         pe.State  = .Resolved;
         pe.Name   = f.Name.Name;
+        pe.Key    = identKey(c, f.Name);
         pe.Span   = f.Name.Span;
         pe.File   = c.File;
         pe.Module = c.Module;
@@ -1247,6 +1293,15 @@ checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := f
     params := newArray(pt.Params.Count, *Types.Type, TEMP);
     paramCount := pt.Params.Count;
     for f, i: pt.Params {
+        if f.Type != null && isCallerScopeSyntax(f.Type) {
+            params[i] = Types.tCallerScope;
+            if !hasProcDirective(pt, "expand") {
+                checkError(c, f.Type.Span, "'#caller_scope' is only allowed as the type of a parameter of an #expand procedure");
+            } else if f.DefaultValue != null {
+                checkError(c, f.DefaultValue.Span, "a #caller_scope parameter cannot have a default value");
+            }
+            continue;
+        }
         if f.Type != null && f.Type.Kind == .VariadicType {
             vt := cast(*Ast.VariadicType) f.Type;
             if vt.Elem == null {

@@ -22,7 +22,10 @@ HM     :: #import "HashMap"(impl = "SwissSWAR");
 #load "notes.sm";
 #load "overload.sm";
 #load "generics.sm";
+#load "run.sm";
 #load "modify.sm";
+#load "insert.sm";
+#load "expand.sm";
 #load "shared_types.sm";
 #load "interface_info.sm";
 #load "interface.sm";
@@ -130,6 +133,7 @@ Entity :: struct {
     MissingOptional:    bool;
     Notes:              [] Types.Note;
     Library:            *Library;
+    Run:                *RunInfo;
     Aggregate:          bool;
     Changed:            bool;
     Used:               bool;
@@ -232,6 +236,7 @@ ForInfo :: struct {
     Reverse: bool;
     Value:   *Entity;
     Index:   *Entity;
+    Call:    *Ast.Call; // Expansion only: synthetic call to forExpansion
 }
 
 FieldDefaultKey :: struct {
@@ -297,7 +302,14 @@ CheckedFile :: struct #no_copy {
     IndexWrites:     *HM.Map(*Ast.Index, *Ast.Call);
     AssignOps:       *HM.Map(*Ast.Assign, AssignOp);
     InterfaceInfos:  *HM.Map(*Ast.Node, InterfaceTypeInfoUse);
+    Runs:            *HM.Map(*Ast.Directive, *RunInfo);
+    Inserts:         *HM.Map(*Ast.Directive, [] *Ast.Node);
+    Quotes:          *HM.Map(*Ast.Directive, CodeHandle);
+    Expansions:      *HM.Map(*Ast.Call, *Expansion);
+    ReturnTargets:   *HM.Map(*Ast.Return, *Expansion);
+    BranchTargets:   *HM.Map(*Ast.Branch, *Ast.For);
 
+    Codes:           [..] CodeValue;
     Procs:           [..] *ProcInfo;
     Globals:         [..] *Entity;
     ForeignProcs:    [..] *ProcInfo;
@@ -333,6 +345,10 @@ CheckContext :: struct {
     LhsWriteIdent:      *Ast.Ident;
     SelectorBase:       *Ast.Node;
     TailReturn:         *Ast.Directive;
+    RunReason:          RunReason;
+    Expansion:          *Expansion;
+    ReturnExpansion:    *Expansion;
+    CallerScopeArg:     *Ast.Node;
 }
 
 Checker :: struct #no_copy {
@@ -413,6 +429,23 @@ Checker :: struct #no_copy {
     CheckOnlyCache:   *HM.Map(string, *Module);
     CheckAll:         [..] *CheckOnly;
     CheckAllAdded:    bool;
+
+    // Metaprogramming (#run, #code, #insert, #expand, forExpansion).
+    CompilerMod:         *Module;
+    ImplicitRuns:        *HM.Map(*Ast.Node, *Ast.Directive);
+    Hygiene:             *HM.Map(*Ast.Ident, Hygiene);
+    Marks:               s64;
+    NodeTypes:           *HM.Map(*Ast.Node, *Types.Type);
+    TypedQuotes:         *HM.Map(*Ast.Directive, bool);
+    AutoQuoted:          *HM.Map(*Ast.Directive, bool);
+    MacroQuotes:         *HM.Map(*Ast.Node, *Ast.Directive);
+    MacroTypedQuotes:    *HM.Map(*Ast.Node, *Ast.Directive);
+    InsertReturnExps:    *HM.Map(*Ast.Directive, *Expansion);
+    InsertBranchTargets: *HM.Map(*Ast.Branch, *Ast.For);
+    ForBodyQuotes:       *HM.Map(*Ast.Directive, bool);
+    ForExpansionCalls:   *HM.Map(*Ast.Call, *Ast.For);
+    ImplicitIdents:      *HM.Map(*Ast.Ident, bool);
+    ExpansionOverflow:   bool;
 }
 
 PendingAddContext :: struct {
@@ -480,7 +513,14 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.IndexWrites     = HM.create(*Ast.Index, *Ast.Call, 8, outAlloc);
     out.AssignOps       = HM.create(*Ast.Assign, AssignOp, 8, outAlloc);
     out.InterfaceInfos  = HM.create(*Ast.Node, InterfaceTypeInfoUse, 8, outAlloc);
+    out.Runs            = HM.create(*Ast.Directive, *RunInfo, 8, outAlloc);
+    out.Inserts         = HM.create(*Ast.Directive, [] *Ast.Node, 8, outAlloc);
+    out.Quotes          = HM.create(*Ast.Directive, CodeHandle, 8, outAlloc);
+    out.Expansions      = HM.create(*Ast.Call, *Expansion, 8, outAlloc);
+    out.ReturnTargets   = HM.create(*Ast.Return, *Expansion, 8, outAlloc);
+    out.BranchTargets   = HM.create(*Ast.Branch, *Ast.For, 8, outAlloc);
 
+    out.Codes.Allocator        = outAlloc;
     out.Procs.Allocator        = outAlloc;
     out.Globals.Allocator      = outAlloc;
     out.ForeignProcs.Allocator = outAlloc;
@@ -516,8 +556,20 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.InterfaceSchemas  = HM.create(string, *InterfaceSchema, 16, scratch);
     c.ImplSchemas       = HM.create(string, *ImplSchema, 16, scratch);
     c.OpenSchemas       = HM.create(string, bool, 8, scratch);
-    c.SignatureLits     = HM.create(*Ast.Directive, *Ast.ProcLit, 8, scratch);
-    c.CheckOnlyCache    = HM.create(string, *Module, 8, scratch);
+    c.SignatureLits       = HM.create(*Ast.Directive, *Ast.ProcLit, 8, scratch);
+    c.CheckOnlyCache      = HM.create(string, *Module, 8, scratch);
+    c.ImplicitRuns        = HM.create(*Ast.Node, *Ast.Directive, 8, scratch);
+    c.Hygiene             = HM.create(*Ast.Ident, Hygiene, 32, scratch);
+    c.NodeTypes           = HM.create(*Ast.Node, *Types.Type, 16, scratch);
+    c.TypedQuotes         = HM.create(*Ast.Directive, bool, 8, scratch);
+    c.AutoQuoted          = HM.create(*Ast.Directive, bool, 8, scratch);
+    c.MacroQuotes         = HM.create(*Ast.Node, *Ast.Directive, 8, scratch);
+    c.MacroTypedQuotes    = HM.create(*Ast.Node, *Ast.Directive, 8, scratch);
+    c.InsertReturnExps    = HM.create(*Ast.Directive, *Expansion, 8, scratch);
+    c.InsertBranchTargets = HM.create(*Ast.Branch, *Ast.For, 8, scratch);
+    c.ForBodyQuotes       = HM.create(*Ast.Directive, bool, 8, scratch);
+    c.ForExpansionCalls   = HM.create(*Ast.Call, *Ast.For, 8, scratch);
+    c.ImplicitIdents      = HM.create(*Ast.Ident, bool, 8, scratch);
 
     c.AllTopDecls.Allocator      = outAlloc;
     c.TrackedImports.Allocator   = scratch;

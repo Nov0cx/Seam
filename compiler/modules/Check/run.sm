@@ -1,0 +1,372 @@
+// #run and #assert: compile-time execution hooks through Options.RunEval (Apache 2.0 license, see LICENSE).
+
+RunState :: enum u8 {
+    Pending;
+    Done;
+    Failed;
+}
+
+RunReason :: enum u8 {
+    Constant;
+    TopLevel;
+    Assert;
+    GlobalInit;
+    Insert;
+    Modify;
+}
+
+RunRelocKind :: enum u8 {
+    Block;    // the address of Blocks[Block] + Addend
+    Global;   // the address of the global variable Global + Addend
+    Proc;     // the procedure Lit
+    TypeInfo; // the TypeInfo of Type
+}
+
+RunReloc :: struct {
+    Offset: s64;
+    Kind:   RunRelocKind;
+    Block:  s64;
+    Global: *Entity;
+    Lit:    *Ast.ProcLit;
+    Type:   *Types.Type;
+    Addend: s64;
+}
+
+RunBlock :: struct {
+    Type:   *Types.Type;
+    Bytes:  [] u8;
+    Relocs: [] RunReloc;
+}
+
+// A #run result that is not a scalar constant: blocks of memory copied out of the VM.
+// Block 0 is the result. Pointers between blocks, to globals and to procedures are relocations.
+RunData :: struct {
+    Blocks: [] RunBlock;
+}
+
+RunInfo :: struct {
+    Node:      *Ast.Node;
+    File:      *Source.SourceFile;
+    Info:      *ProcInfo;
+    Result:    *Types.Type;
+    TypeValue: *Types.Type;
+    Value:     Types.ConstValue;
+    Data:      *RunData;
+    State:     RunState;
+    Reason:    RunReason;
+    Modify:    *ModifyCall;
+}
+
+RunOutcome :: struct {
+    Ok:      bool;
+    Missing: *ProcInfo; // non-null when the #run called a procedure whose body is not checked yet
+}
+
+// Callback invoked by Check when a #modify or #run block must be executed.
+RunEvalProc :: #type (data: *void, s: *Session, run: *RunInfo, diags: *Diag.Diagnostics) -> RunOutcome;
+
+// Checks and runs '#run expr', '#run -> T { }' and '#run { }'.
+// The result of a run is kept so a task that resumes does not run the code again.
+checkRun :: (c: *Checker, d: *Ast.Directive) -> Operand {
+    run, found := HM.get(c.Out.Runs, d);
+    if found && run != null && run.State != .Pending {
+        return runOperand(run);
+    }
+    if !found || run == null {
+        run = newRun(c, d);
+    }
+    if !checkRunCode(c, run, d)  return invalidOp();
+    if run.State != .Pending {
+        // #run of a constant expression: nothing to run.
+        return runOperand(run);
+    }
+    if c.Speculative > 0 {
+        // An overload trial only needs the type.
+        if run.Result == Types.tVoid  return .{ Mode = .NoValue };
+        return .{ Mode = .Value, Type = run.Result };
+    }
+    if !executeRun(c, run)  return invalidOp();
+    return runOperand(run);
+}
+
+newRun :: (c: *Checker, d: *Ast.Directive) -> *RunInfo {
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, d.Span, c.OutAlloc);
+    lit.Type = Ast.newNode(Ast.ProcType, .ProcType, d.Span, c.OutAlloc);
+    if d.Block != null {
+        lit.Body = d.Block;
+    } else {
+        lit.Body = Ast.newNode(Ast.Block, .Block, d.Span, c.OutAlloc);
+    }
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit       = lit;
+    info.File      = c.File;
+    info.FileScope = c.FileScope;
+    info.Scope     = c.Scope;
+    info.Module    = c.Module;
+    info.IsRun     = true;
+    info.TailParams.Allocator   = c.OutAlloc;
+    info.UsingAliases.Allocator = c.OutAlloc;
+    info.Locals.Allocator       = c.OutAlloc;
+
+    run := new(RunInfo, c.OutAlloc);
+    run.Node   = cast(*Ast.Node) d;
+    run.File   = c.File;
+    run.Info   = info;
+    run.Reason = c.RunReason;
+    HM.set(c.Out.Runs, d, run);
+    return run;
+}
+
+// Checks the code of the #run in its frame. Sets run.Result, and for a constant expression also
+// the value. Returns false on an error or a yield.
+checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    info := run.Info;
+    c.Scope      = newScope(c, info.Scope);
+    c.ProcInfo   = info;
+    c.LoopDepth  = 0;
+    c.CurrentLoop = null;
+    c.DeferDepth = 0;
+    c.HasContext = true;
+    c.RunReason  = .Constant;
+
+    errBefore := c.Diags.ErrorCount;
+    info.UsesFailed = false;
+
+    if d.Operand != null {
+        op := checkExpr(c, d.Operand, null);
+        if c.Yielded || op.Mode == .Invalid  return false;
+
+        if op.Mode == .Type {
+            run.Result    = Types.tType;
+            run.TypeValue = op.Type;
+            run.State     = .Done;
+            return true;
+        } else if op.Mode == .NoValue {
+            run.Result = Types.tVoid;
+            stmt := Ast.newNode(Ast.ExprStmt, .ExprStmt, d.Operand.Span, c.OutAlloc);
+            stmt.Expr = d.Operand;
+            stmts := newArray(1, *Ast.Node, c.OutAlloc);
+            stmts[0] = cast(*Ast.Node) stmt;
+            info.Lit.Body.Stmts = stmts;
+        } else if op.Mode == .Const || op.Mode == .Value || op.Mode == .Var {
+            if op.Type.Kind == .Tuple {
+                checkError(c, d.Operand.Span, "#run of a call with more than one result is not supported");
+                return false;
+            }
+            t := Types.defaultType(op.Type);
+            convert(c, *op, t, d.Operand);
+            run.Result = t;
+            if op.Mode == .Const {
+                run.Value = op.Value;
+                run.State = .Done;
+                return true;
+            }
+            ret := Ast.newNode(Ast.Return, .Return, d.Operand.Span, c.OutAlloc);
+            results := newArray(1, *Ast.Node, c.OutAlloc);
+            results[0] = d.Operand;
+            ret.Results = results;
+            stmts := newArray(1, *Ast.Node, c.OutAlloc);
+            stmts[0] = cast(*Ast.Node) ret;
+            info.Lit.Body.Stmts = stmts;
+        } else {
+            checkError(c, d.Operand.Span, "#run needs a value or a call");
+            return false;
+        }
+
+        emptyParams: [] *Types.Type;
+        if run.Result == Types.tVoid {
+            emptyResults: [] *Types.Type;
+            info.Type = Types.procType(*c.Out.Table, emptyParams, emptyResults);
+        } else {
+            resArr := [1] *Types.Type.[ run.Result ];
+            info.Type = Types.procType(*c.Out.Table, emptyParams, resArr[0..<1]);
+        }
+    } else if d.Result != null {
+        t := checkType(c, d.Result);
+        if c.Yielded || t.Kind == .Invalid  return false;
+        run.Result = t;
+        emptyParams: [] *Types.Type;
+        resArr := [1] *Types.Type.[ t ];
+        info.Type = Types.procType(*c.Out.Table, emptyParams, resArr[0..<1]);
+        checkStmtList(c, d.Block.Stmts);
+        if c.Yielded  return false;
+        if !terminatesList(c, d.Block.Stmts) {
+            endSpan := Source.Span.{ Lo = ifx d.Block.Span.Hi > 0 then d.Block.Span.Hi - 1 else 0, Hi = d.Block.Span.Hi };
+            checkError(c, endSpan, "the #run block does not return a value on every path");
+        }
+    } else {
+        run.Result = Types.tVoid;
+        emptyParams: [] *Types.Type;
+        emptyResults: [] *Types.Type;
+        info.Type = Types.procType(*c.Out.Table, emptyParams, emptyResults);
+        checkStmtList(c, d.Block.Stmts);
+        if c.Yielded  return false;
+    }
+
+    if c.Diags.ErrorCount > errBefore || info.UsesFailed  return false;
+    info.BodyState = .Done;
+    return true;
+}
+
+// Runs the code when every procedure it reaches is checked. Yields for unchecked procedures.
+executeRun :: (c: *Checker, run: *RunInfo) -> bool {
+    // The VM needs the final layout of Context.
+    if !c.Out.ContextType.Complete {
+        if !c.FinalPass {
+            yieldTypeComplete(c, c.Out.ContextType);
+            return false;
+        }
+    }
+    if c.Opts.RunEval == null {
+        Diag.error(c.OutDiags, run.File, run.Node.Span, "#run needs the compile-time interpreter, which this compiler command does not have");
+        run.State = .Failed;
+        return false;
+    }
+    outcome := c.Opts.RunEval(c.Opts.RunEvalData, c.Session, run, c.OutDiags);
+    if outcome.Missing != null {
+        if outcome.Missing.BodyState == .Failed {
+            run.State = .Failed;
+            return false;
+        }
+        if !c.FinalPass {
+            yieldProcBody(c, outcome.Missing);
+            return false;
+        }
+        Diag.error(c.OutDiags, run.File, run.Node.Span, "#run cannot run: it calls '%', which needs the result of this #run", procDisplayName(c, outcome.Missing));
+        run.State = .Failed;
+        return false;
+    }
+    if !outcome.Ok {
+        run.State = .Failed;
+        return false;
+    }
+    run.State = .Done;
+    return true;
+}
+
+// '#assert cond;' or '#assert cond, "message";'. The condition runs as an implicit #run.
+checkStaticAssert :: (c: *Checker, d: *Ast.Directive) {
+    message := "";
+    if d.Args.Count > 1 {
+        checkError(c, d.Args[1].Span, "#assert takes a condition and at most one message");
+        return;
+    }
+    if d.Args.Count == 1 {
+        op := checkExpr(c, d.Args[0], null);
+        if c.Yielded || op.Mode == .Invalid  return;
+        if op.Mode != .Const || op.Value.Kind != .String {
+            checkError(c, d.Args[0].Span, "the message of #assert must be a constant string");
+            return;
+        }
+        message = op.Value.StringVal;
+    }
+    rd, hasRd := HM.get(c.ImplicitRuns, cast(*Ast.Node) d);
+    if !hasRd || rd == null {
+        rd = Ast.newNode(Ast.Directive, .Directive, d.Span, c.OutAlloc);
+        rd.Name    = "run";
+        rd.Operand = d.Operand;
+        HM.set(c.ImplicitRuns, cast(*Ast.Node) d, rd);
+    }
+    savedReason := c.RunReason;
+    c.RunReason = .Assert;
+    op := checkRun(c, rd);
+    c.RunReason = savedReason;
+    if c.Yielded || op.Mode == .Invalid  return;
+    if op.Mode != .Const || op.Type != Types.tBool {
+        got := ifx op.Mode != .NoValue then op.Type else Types.tVoid;
+        checkError(c, d.Operand.Span, "the condition of #assert must be a bool, found %", typeName(got));
+        return;
+    }
+    if !op.Value.BoolVal {
+        if message.Count > 0 {
+            checkError(c, d.Span, "#assert failed: %", message);
+        } else {
+            checkError(c, d.Span, "#assert failed");
+        }
+    }
+}
+
+runOperand :: (run: *RunInfo) -> Operand {
+    if run.State != .Done  return invalidOp();
+    if run.Result == Types.tVoid  return .{ Mode = .NoValue };
+    if run.TypeValue != null  return .{ Mode = .Type, Type = run.TypeValue };
+    if run.Data != null  return .{ Mode = .Value, Type = run.Result };
+    return .{ Mode = .Const, Type = run.Result, Value = run.Value };
+}
+
+procDisplayName :: (c: *Checker, info: *ProcInfo) -> string {
+    if info.DisplayName.Count > 0  return info.DisplayName;
+    for e: c.AllTopDecls {
+        if e.Kind == .Proc && e.ProcLit == info.Lit  return e.Name;
+    }
+    return "a procedure literal";
+}
+
+// The #run with a data result that n names: the directive, or a constant declared with it.
+runDataOf :: (out: *CheckedFile, n: *Ast.Node) -> *RunInfo {
+    if n == null  return null;
+    run: *RunInfo;
+    if n.Kind == .Paren {
+        return runDataOf(out, (cast(*Ast.Paren) n).Expr);
+    } else if n.Kind == .Directive {
+        r, ok := HM.get(out.Runs, cast(*Ast.Directive) n);
+        if ok  run = r;
+    } else if n.Kind == .Ident {
+        e, ok := HM.get(out.Uses, cast(*Ast.Ident) n);
+        if ok && e != null && e.Kind == .Const  run = e.Run;
+    } else if n.Kind == .Selector {
+        e, ok := HM.get(out.ModuleSelectors, cast(*Ast.Selector) n);
+        if ok && e != null && e.Kind == .Const  run = e.Run;
+    }
+    if run != null && run.Data != null  return run;
+    return null;
+}
+
+// A global variable whose initializer is not a constant: the initializer runs as an implicit #run.
+// A scalar result becomes the constant value of the initializer; other results become the data of
+// the global. Returns false on an error or a yield.
+runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bool {
+    existingRun := runDataOf(c.Out, value);
+    if existingRun != null {
+        e.Run = existingRun;
+        return true;
+    }
+    if op.Mode == .NoValue || op.Mode == .Type || op.Mode == .Overloaded {
+        return true;
+    }
+    d, hasD := HM.get(c.ImplicitRuns, value);
+    if !hasD || d == null {
+        d = Ast.newNode(Ast.Directive, .Directive, value.Span, c.OutAlloc);
+        d.Name    = "run";
+        d.Operand = value;
+        HM.set(c.ImplicitRuns, value, d);
+    }
+    savedReason := c.RunReason;
+    c.RunReason = .GlobalInit;
+    res := checkRun(c, d);
+    c.RunReason = savedReason;
+    if c.Yielded || res.Mode == .Invalid  return false;
+    run, _ := HM.get(c.Out.Runs, d);
+    if res.Mode == .Type {
+        HM.set(c.Out.TypeValues, value, res.Type);
+        op.Mode = .Value;
+        op.Type = Types.tType;
+        return true;
+    }
+    if res.Mode == .Const {
+        HM.set(c.Out.Values, value, res.Value);
+        op.Mode  = .Const;
+        op.Value = res.Value;
+        return true;
+    }
+    if run != null && run.Result != op.Type {
+        checkError(c, value.Span, "the initializer has the type %, but its #run result has the type %", typeName(op.Type), typeName(run.Result));
+        return false;
+    }
+    e.Run = run;
+    return true;
+}

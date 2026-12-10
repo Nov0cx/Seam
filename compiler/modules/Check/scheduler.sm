@@ -5,6 +5,7 @@ TaskKind :: enum u8 {
     ProcBody;
     StaticIf;
     BareImport;
+    Insert;
     ContextType;
     RunStmt;
 }
@@ -46,6 +47,7 @@ Task :: struct {
     ProcInfo:   *ProcInfo;
     StaticIf:   PendingIf;
     BareImport: PendingImport;
+    Insert:     PendingInsert;
     Run:        PendingRun;
 }
 
@@ -138,6 +140,19 @@ enqueueBareImport :: (c: *Checker, imp: PendingImport) -> *Task {
     imp.Module.OpenProducers += 1;
     enqueueTask(c, t);
     return t;
+}
+
+enqueueInsert :: (c: *Checker, pi: PendingInsert) -> *Task {
+    t := newTask(c, .Insert);
+    t.Insert = pi;
+    c.OpenProducers += 1;
+    pi.Module.OpenProducers += 1;
+    enqueueTask(c, t);
+    return t;
+}
+
+isProducerTask :: (kind: TaskKind) -> bool {
+    return kind == .StaticIf || kind == .BareImport || kind == .Insert;
 }
 
 canWaitForName :: (c: *Checker) -> bool {
@@ -356,7 +371,7 @@ recordTypechecked :: (c: *Checker, e: *Entity) {
 hasProducerWaitingForContext :: (c: *Checker) -> bool {
     if c.OpenProducers == 0  return false;
     for t: c.Tasks {
-        if !t.Done && !t.InQueue && (t.Kind == .StaticIf || t.Kind == .BareImport) &&
+        if !t.Done && !t.InQueue && isProducerTask(t.Kind) &&
            t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType {
             return true;
         }
@@ -367,7 +382,7 @@ hasProducerWaitingForContext :: (c: *Checker) -> bool {
 hasProducerWaitingForBody :: (c: *Checker) -> bool {
     if c.OpenProducers == 0  return false;
     for t: c.Tasks {
-        if !t.Done && !t.InQueue && (t.Kind == .StaticIf || t.Kind == .BareImport) && waitsForBody(c, t) {
+        if !t.Done && !t.InQueue && isProducerTask(t.Kind) && waitsForBody(c, t) {
             return true;
         }
     }
@@ -395,7 +410,7 @@ breakDeclStall :: (c: *Checker) -> bool {
         if t.Done || t.InQueue || t.Kind == .ProcBody || waitsForBody(c, t)  continue;
         if !c.Out.ContextType.Complete && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType  continue;
         if earliest == null  earliest = t;
-        if earliestProducer == null && (t.Kind == .StaticIf || t.Kind == .BareImport) {
+        if earliestProducer == null && isProducerTask(t.Kind) {
             earliestProducer = t;
         }
     }
@@ -450,7 +465,7 @@ breakAnyStall :: (c: *Checker) -> bool {
 unblockProducers :: (c: *Checker) -> bool {
     if c.ProducersBlocked || c.OpenProducers == 0  return false;
     for t: c.Tasks {
-        if t.Done || (t.Kind != .StaticIf && t.Kind != .BareImport)  continue;
+        if t.Done || !isProducerTask(t.Kind)  continue;
         isCtxWait := t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType;
         if t.InQueue || (t.Waiting.Kind != .NameInScope && t.Waiting.Kind != .ModuleMember && !waitsForBody(c, t) && !isCtxWait) {
             return false;
@@ -515,6 +530,7 @@ taskCheckOnly :: (t: *Task) -> *CheckOnly {
         case .ProcBody;   if t.ProcInfo != null  mod = t.ProcInfo.Module;
         case .StaticIf;   mod = t.StaticIf.Module;
         case .BareImport; mod = t.BareImport.Module;
+        case .Insert;     mod = t.Insert.Module;
         case .RunStmt;    mod = t.Run.Module;
         case;
     }
@@ -548,6 +564,7 @@ runTask :: (c: *Checker, t: *Task, finalPass: bool) {
         case .ProcBody;    checkProcBody(c, t.ProcInfo);
         case .StaticIf;    runStaticIfTask(c, t.StaticIf);
         case .BareImport;  runBareImportTask(c, t.BareImport);
+        case .Insert;      runInsertTask(c, t.Insert);
         case .ContextType; runContextTask(c);
         case .RunStmt;     runRunStmtTask(c, t.Run);
     }
@@ -658,6 +675,7 @@ runRunStmtTask :: (c: *Checker, pr: PendingRun) {
         checkWhere(c, pr);
         return;
     }
+    c.RunReason = .TopLevel;
     checkExpr(c, *pr.Directive.Base, null);
 }
 
