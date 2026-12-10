@@ -304,6 +304,11 @@ step :: (s: *Session) -> StepEvent {
             return .Idle;
         }
         if !hasAnyWaitingTask(c) || !breakAnyStall(c) {
+            if c.Opts.CheckAllImplementations && !c.CheckAllAdded {
+                c.CheckAllAdded = true;
+                addCheckAllInstances(c);
+                if c.ReadyDecls.Count > 0 || c.ReadyProcs.Count > 0  continue;
+            }
             return .Done;
         }
     }
@@ -503,8 +508,32 @@ reportEntityCycle :: (c: *Checker, t: *Task) {
     wakeEntityWaiters(c, e);
 }
 
+taskCheckOnly :: (t: *Task) -> *CheckOnly {
+    mod: *Module;
+    if t.Kind == {
+        case .TopDecl;    if t.Entity != null    mod = t.Entity.Module;
+        case .ProcBody;   if t.ProcInfo != null  mod = t.ProcInfo.Module;
+        case .StaticIf;   mod = t.StaticIf.Module;
+        case .BareImport; mod = t.BareImport.Module;
+        case .RunStmt;    mod = t.Run.Module;
+        case;
+    }
+    if mod != null  return mod.CheckOnly;
+    return null;
+}
+
 runTask :: (c: *Checker, t: *Task, finalPass: bool) {
-    outDiags := c.OutDiags;
+    co := taskCheckOnly(t);
+    if co != null && co.WhereFalse {
+        t.Done = true;
+        t.Waiting = .{};
+        return;
+    }
+    outDiags := ifx co != null then *co.Diags else c.OutDiags;
+    savedOutDiags := c.OutDiags;
+    c.OutDiags = outDiags;
+    defer c.OutDiags = savedOutDiags;
+
     taskDiags: Diag.Diagnostics;
     Diag.init(*taskDiags, outDiags.Allocator);
 
@@ -623,6 +652,10 @@ runRunStmtTask :: (c: *Checker, pr: PendingRun) {
 
     if pr.Directive.Name == "assert" {
         checkStaticAssert(c, pr.Directive);
+        return;
+    }
+    if pr.Directive.Name == "where" {
+        checkWhere(c, pr);
         return;
     }
     checkExpr(c, *pr.Directive.Base, null);

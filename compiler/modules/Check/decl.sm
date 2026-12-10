@@ -24,7 +24,7 @@ isOverloadable :: (e: *Entity) -> bool {
     if v.Kind == .ProcLit  return true;
     if v.Kind == .ProcType {
         pt := cast(*Ast.ProcType) v;
-        return hasProcDirective(pt, "foreign") || hasProcDirective(pt, "compiler");
+        return hasProcDirective(pt, "foreign") || hasProcDirective(pt, "compiler") || (e.Module != null && e.Module.Iface != null);
     }
     return isOperatorName(e.Name);
 }
@@ -225,6 +225,10 @@ declareDecl :: (c: *Checker, d: *Ast.Decl, add := true, topLevel := false) -> []
                     dir := cast(*Ast.Directive) val;
                     if dir.Name == "import" {
                         kind = .Module;
+                    } else if dir.Name == "interface" {
+                        kind = .Interface;
+                    } else if dir.Name == "signature" {
+                        kind = .Proc;
                     } else if dir.Name == "library" || dir.Name == "system_library" {
                         kind = .Library;
                     } else if dir.Name == "type" {
@@ -348,6 +352,10 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         if !ensureTypeComplete(c, explicitType, d.Type.Span)  return;
+        if !checkOpaqueUse(c, explicitType, d.Type.Span) {
+            e.Type = Types.tInvalid;
+            return;
+        }
         e.Type = explicitType;
         return;
     }
@@ -400,6 +408,10 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
 
     // Constant declarations: types, imports, libraries, procedures, values.
     if d.IsConstant {
+        if topLevel && e.Module != null && e.Module.Iface != null {
+            if resolveSharedType(c, e, d)  return;
+            if resolveInterfaceMember(c, e, d)  return;
+        }
         if valNode.Kind == .StructType {
             st := cast(*Ast.StructType) valNode;
             if st.PolyParams.Count > 0 {
@@ -416,6 +428,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             }
             t := checkStructType(c, st, e.Name, e.IsFilePrivate);
             if c.Yielded  return;
+            markImplOpaque(e, t);
             e.Kind = .Type;
             e.Type = t;
             return;
@@ -479,6 +492,50 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 e.Kind = .Module;
                 e.Mod  = mod;
                 e.Type = Types.tVoid;
+                return;
+            }
+            if dir.Name == "interface" {
+                op := checkInterfaceValue(c, dir);
+                if c.Yielded || op.Mode == .Invalid {
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+                e.Kind  = .Interface;
+                e.Iface = op.Iface;
+                e.Type  = Types.tVoid;
+                return;
+            }
+            if dir.Name == "signature" {
+                lit := signatureLit(c, e, dir);
+                if c.Yielded  return;
+                if lit == null {
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+                if isPolyProcType(lit.Type) {
+                    tmpl := makePolyProcTemplate(c, lit, e.Name);
+                    if c.Yielded  return;
+                    tmpl.IsExported = !e.IsFilePrivate;
+                    e.Kind     = .PolyProc;
+                    e.PolyProc = tmpl;
+                    e.Type     = Types.tVoid;
+                    if isOperatorName(e.Name)  validateOperator(c, e, lit, null);
+                    else                       checkSymmetricUse(c, e, lit);
+                    if e.OverloadSet != null || isOperatorName(e.Name) {
+                        tmpl.SymbolBase = polyOverloadBase(c, e);
+                    }
+                    return;
+                }
+                info := registerProcLit(c, lit, e.Name);
+                if c.Yielded  return;
+                e.Kind    = .Proc;
+                e.ProcLit = lit;
+                e.Type    = info.Type;
+                if isOperatorName(e.Name)  validateOperator(c, e, lit, info.Type);
+                else                       checkSymmetricUse(c, e, lit);
+                if e.OverloadSet != null || isOperatorName(e.Name) {
+                    nameOverload(c, e, info);
+                }
                 return;
             }
             if dir.Name == "library" || dir.Name == "system_library" {
@@ -546,6 +603,12 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             e.Type = Types.tVoid;
             return;
         }
+        if op.Mode == .Interface {
+            e.Kind  = .Interface;
+            e.Iface = op.Iface;
+            e.Type  = Types.tVoid;
+            return;
+        }
         if op.Mode != .Const {
             checkError(c, valNode.Span, "the value of a constant must be a constant expression");
             e.Type = Types.tInvalid;
@@ -579,6 +642,10 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     }
     if explicitType != null {
         if !ensureTypeComplete(c, explicitType, d.Type.Span)  return;
+        if !checkOpaqueUse(c, explicitType, d.Type.Span) {
+            e.Type = Types.tInvalid;
+            return;
+        }
         if !convert(c, *op, explicitType, valNode) {
             e.Type = Types.tInvalid;
             return;
@@ -591,6 +658,10 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         if !ensureTypeComplete(c, op.Type, valNode.Span)  return;
+        if !checkOpaqueUse(c, op.Type, valNode.Span) {
+            e.Type = Types.tInvalid;
+            return;
+        }
         e.Type = op.Type;
     }
 }
@@ -858,6 +929,7 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
             ft = Types.tInvalid;
         } else if ft.Kind != .Invalid {
             if !ensureTypeComplete(c, ft, d.Type.Span)  return;
+            checkOpaqueUse(c, ft, d.Type.Span);
         }
     } else if d.HasValues && d.Values.Count == 1 {
         op := checkExpr(c, d.Values[0], null);

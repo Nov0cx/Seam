@@ -1,0 +1,452 @@
+// Shared types of an interface: one type per interface, unless the declaration depends on the instance (Apache 2.0 license, see LICENSE).
+
+// A top-level declaration of an interface file whose shared type is one per interface,
+// unless a name in Unknown depends on the instance.
+SharedDecl :: struct {
+    Span:    Source.Span;
+    Unknown: [] string;
+}
+
+// Finds the declarations of the interface file root that do not depend on the instance.
+findIndependentDecls :: (c: *Checker, root: *Ast.File, params: [] ModuleParam, universe: *Scope) -> *HM.Map(string, SharedDecl) {
+    decls := HM.create(string, *Ast.Node, 16, TEMP);
+    spans := HM.create(string, Source.Span, 16, TEMP);
+    dep   := HM.create(string, bool, 16, TEMP);
+    for p: params  HM.set(dep, p.Name, true);
+    HM.set(dep, IMPL_PARAM, true);
+    undecided := false;
+
+    for stmt: root.Stmts {
+        if stmt.Kind == .Decl {
+            s := cast(*Ast.Decl) stmt;
+            if !s.IsConstant || s.Names.Count != s.Values.Count {
+                for n: s.Names {
+                    if n.Kind == .Ident  HM.set(dep, (cast(*Ast.Ident) n).Name, true);
+                }
+                continue;
+            }
+            for n, i: s.Names {
+                if n.Kind != .Ident  continue;
+                id := cast(*Ast.Ident) n;
+                if HM.contains(decls, id.Name) {
+                    HM.set(dep, id.Name, true);
+                    continue;
+                }
+                HM.set(decls, id.Name, s.Values[i]);
+                HM.set(spans, id.Name, s.Span);
+                if !sharedValueKind(s.Values[i]) {
+                    HM.set(dep, id.Name, true);
+                }
+            }
+        } else if stmt.Kind == .If {
+            markDeclaredNames(stmt, dep);
+        } else if stmt.Kind == .Directive {
+            d := cast(*Ast.Directive) stmt;
+            if d.Name == "load" || d.Name == "insert"  undecided = true;
+        } else if stmt.Kind == .ExprStmt {
+            es := cast(*Ast.ExprStmt) stmt;
+            if es.Expr != null && es.Expr.Kind == .Directive {
+                d := cast(*Ast.Directive) es.Expr;
+                if d.Name == "load" || d.Name == "import" || d.Name == "insert"  undecided = true;
+            }
+        }
+    }
+
+    // The names that each declaration refers to.
+    refs := HM.create(string, [] string, 16, TEMP);
+    slot: s64 = 0;
+    for true {
+        name, val, ok := HM.nextEntry(decls, *slot);
+        if !ok  break;
+        names: [..] string;
+        names.Allocator = TEMP;
+        collectNames(val.*, *names);
+        HM.set(refs, name, names[0..<names.Count]);
+    }
+
+    changed := true;
+    for changed {
+        changed = false;
+        rSlot: s64 = 0;
+        for true {
+            name, namesPtr, ok := HM.nextEntry(refs, *rSlot);
+            if !ok  break;
+            if HM.contains(dep, name)  continue;
+            for n: namesPtr.* {
+                if HM.contains(dep, n) {
+                    HM.set(dep, name, true);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    unknown := HM.create(string, *HM.Map(string, bool), 16, TEMP);
+    if undecided {
+        rSlot: s64 = 0;
+        for true {
+            name, namesPtr, ok := HM.nextEntry(refs, *rSlot);
+            if !ok  break;
+            set := HM.create(string, bool, 8, TEMP);
+            for n: namesPtr.* {
+                if !HM.contains(dep, n) && !HM.contains(decls, n) && !HM.contains(universe.Entities, n) {
+                    HM.set(set, n, true);
+                }
+            }
+            HM.set(unknown, name, set);
+        }
+        changed = true;
+        for changed {
+            changed = false;
+            uSlot: s64 = 0;
+            for true {
+                name, namesPtr, ok := HM.nextEntry(refs, *uSlot);
+                if !ok  break;
+                set, hasSet := HM.get(unknown, name);
+                if !hasSet  continue;
+                for n: namesPtr.* {
+                    if n == name  continue;
+                    otherSet, hasOther := HM.get(unknown, n);
+                    if !hasOther  continue;
+                    oSlot: s64 = 0;
+                    for true {
+                        uName, _, uOk := HM.nextEntry(otherSet, *oSlot);
+                        if !uOk  break;
+                        if !HM.contains(set, uName) {
+                            HM.set(set, uName, true);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out := HM.create(string, SharedDecl, 16, c.ScratchAlloc);
+    sSlot: s64 = 0;
+    for true {
+        name, spanPtr, ok := HM.nextEntry(spans, *sSlot);
+        if !ok  break;
+        if HM.contains(dep, name)  continue;
+        list: [..] string;
+        list.Allocator = c.ScratchAlloc;
+        set, hasSet := HM.get(unknown, name);
+        if hasSet {
+            uSlot: s64 = 0;
+            for true {
+                uName, _, uOk := HM.nextEntry(set, *uSlot);
+                if !uOk  break;
+                arrayAdd(*list, uName);
+            }
+            sortStrings(list[0..<list.Count]);
+        }
+        HM.set(out, name, SharedDecl.{ Span = spanPtr.*, Unknown = list[0..<list.Count] });
+    }
+    return out;
+}
+
+sharedValueKind :: (v: *Ast.Node) -> bool {
+    if v == null  return false;
+    if v.Kind == .StructType  return (cast(*Ast.StructType) v).HasBody;
+    if v.Kind == .EnumType || v.Kind == .BasicLit || v.Kind == .CompoundLit || v.Kind == .Binary || v.Kind == .Cast || v.Kind == .Paren || v.Kind == .Ifx {
+        return true;
+    }
+    if v.Kind == .Unary {
+        u := cast(*Ast.Unary) v;
+        return u.Op != .Star && u.Op != .Tilde;
+    }
+    if v.Kind == .Directive {
+        d := cast(*Ast.Directive) v;
+        return d.Name == "type" || d.Name == "import" || d.Name == "interface";
+    }
+    return false;
+}
+
+markDeclaredNames :: (n: *Ast.Node, dep: *HM.Map(string, bool)) {
+    if n == null  return;
+    if n.Kind == .Decl {
+        d := cast(*Ast.Decl) n;
+        for name: d.Names {
+            if name.Kind == .Ident  HM.set(dep, (cast(*Ast.Ident) name).Name, true);
+        }
+    } else if n.Kind == .If {
+        ifn := cast(*Ast.If) n;
+        markDeclaredNames(ifn.Body, dep);
+        markDeclaredNames(ifn.ElseStmt, dep);
+    } else if n.Kind == .Block {
+        b := cast(*Ast.Block) n;
+        for stmt: b.Stmts  markDeclaredNames(stmt, dep);
+    }
+}
+
+collectNames :: (n: *Ast.Node, out: *[..] string) {
+    if n == null  return;
+    if n.Kind == {
+        case .File, .Bad, .BasicLit, .ImplicitSelector, .Poly, .Branch, .TypeRef;
+        case .Ident;
+            arrayAdd(out, (cast(*Ast.Ident) n).Name);
+        case .Unary;
+            collectNames((cast(*Ast.Unary) n).Expr, out);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            collectNames(b.Left, out);
+            collectNames(b.Right, out);
+        case .Paren;
+            collectNames((cast(*Ast.Paren) n).Expr, out);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            collectNames(v.Expr, out);
+            collectListNames(v.Args, out);
+            if v.Trailing != null  collectNames(*v.Trailing.Base, out);
+        case .FieldValue;
+            collectNames((cast(*Ast.FieldValue) n).Value, out);
+        case .Spread;
+            collectNames((cast(*Ast.Spread) n).Expr, out);
+        case .Index;
+            v := cast(*Ast.Index) n;
+            collectNames(v.Expr, out);
+            collectNames(v.Index, out);
+        case .Selector;
+            collectNames((cast(*Ast.Selector) n).Expr, out);
+        case .Deref;
+            collectNames((cast(*Ast.Deref) n).Expr, out);
+        case .OrBranch;
+            collectNames((cast(*Ast.OrBranch) n).Expr, out);
+        case .OrElse;
+            v := cast(*Ast.OrElse) n;
+            collectNames(v.Expr, out);
+            collectNames(v.Fallback, out);
+        case .CompoundLit;
+            v := cast(*Ast.CompoundLit) n;
+            collectNames(v.Type, out);
+            collectListNames(v.Elems, out);
+        case .Cast;
+            v := cast(*Ast.Cast) n;
+            collectNames(v.Type, out);
+            collectNames(v.Expr, out);
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            collectNames(v.Cond, out);
+            collectNames(v.ThenExpr, out);
+            collectNames(v.ElseExpr, out);
+        case .Switch;
+            v := cast(*Ast.Switch) n;
+            collectNames(v.Subject, out);
+            for cc: v.Cases  collectNames(*cc.Base, out);
+        case .ProcLit;
+            v := cast(*Ast.ProcLit) n;
+            if v.Type != null  collectNames(*v.Type.Base, out);
+            if v.Body != null  collectNames(*v.Body.Base, out);
+        case .ProcType;
+            v := cast(*Ast.ProcType) n;
+            for f: v.Params      collectNames(*f.Base, out);
+            for f: v.Results     collectNames(*f.Base, out);
+            for d: v.Directives  collectNames(*d.Base, out);
+        case .StructType;
+            v := cast(*Ast.StructType) n;
+            for f: v.PolyParams  collectNames(*f.Base, out);
+            for d: v.Directives  collectNames(*d.Base, out);
+            collectListNames(v.Members, out);
+        case .EnumType;
+            v := cast(*Ast.EnumType) n;
+            collectNames(v.Backing, out);
+            for m: v.Members {
+                if m.Kind != .ExprStmt  collectNames(m, out);
+            }
+        case .ArrayType;
+            v := cast(*Ast.ArrayType) n;
+            collectNames(v.Len, out);
+            collectNames(v.Elem, out);
+        case .RelativePtrType;
+            v := cast(*Ast.RelativePtrType) n;
+            collectNames(v.OffsetType, out);
+            collectNames(v.Elem, out);
+        case .VariadicType;
+            collectNames((cast(*Ast.VariadicType) n).Elem, out);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            collectNames(v.Target, out);
+            collectListNames(v.Args, out);
+            for f: v.Params  collectNames(*f.Base, out);
+            collectNames(v.Operand, out);
+            if v.Block != null  collectNames(*v.Block.Base, out);
+            collectNames(v.Result, out);
+        case .Block;
+            collectListNames((cast(*Ast.Block) n).Stmts, out);
+        case .ExprStmt;
+            collectNames((cast(*Ast.ExprStmt) n).Expr, out);
+        case .Decl;
+            v := cast(*Ast.Decl) n;
+            collectNames(v.Type, out);
+            collectListNames(v.Values, out);
+            for d: v.Directives  collectNames(*d.Base, out);
+            for nt: v.Notes      collectNames(*nt.Base, out);
+        case .Assign;
+            v := cast(*Ast.Assign) n;
+            collectListNames(v.Lhs, out);
+            collectListNames(v.Rhs, out);
+        case .If;
+            v := cast(*Ast.If) n;
+            collectNames(v.Cond, out);
+            collectNames(v.Body, out);
+            collectNames(v.ElseStmt, out);
+        case .CaseClause;
+            v := cast(*Ast.CaseClause) n;
+            collectListNames(v.Values, out);
+            collectListNames(v.Body, out);
+        case .For;
+            v := cast(*Ast.For) n;
+            collectNames(v.ReverseIf, out);
+            collectNames(v.Iter, out);
+            collectNames(v.Body, out);
+        case .Return;
+            collectListNames((cast(*Ast.Return) n).Results, out);
+        case .Defer;
+            collectNames((cast(*Ast.Defer) n).Stmt, out);
+        case .Using;
+            collectNames((cast(*Ast.Using) n).Stmt, out);
+        case .PushContext;
+            v := cast(*Ast.PushContext) n;
+            collectNames(v.Expr, out);
+            if v.Body != null  collectNames(*v.Body.Base, out);
+        case .BacktickStmt;
+            collectNames((cast(*Ast.BacktickStmt) n).Stmt, out);
+        case .Field;
+            v := cast(*Ast.Field) n;
+            collectNames(v.Type, out);
+            collectNames(v.DefaultValue, out);
+        case .Note;
+            collectListNames((cast(*Ast.Note) n).Args, out);
+        case;
+    }
+}
+
+collectListNames :: (list: [] *Ast.Node, out: *[..] string) {
+    for n: list  collectNames(n, out);
+}
+
+// A shared type of an interface instance that is one per interface takes the type of the first
+// instance. True when e is resolved here or the task yields; false when resolveDeclEntity checks it.
+resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
+    if e.Module == null || e.Module.Iface == null  return false;
+    s := e.Module.Iface;
+    if e.InStaticIf  return false;
+    if e.Index >= d.Values.Count  return false;
+    val := d.Values[e.Index];
+    if val.Kind == .StructType {
+        if !(cast(*Ast.StructType) val).HasBody  return false;
+    } else if val.Kind == .EnumType {
+        // ok
+    } else if val.Kind == .Directive {
+        dir := cast(*Ast.Directive) val;
+        if dir.Name != "type" || !dir.Flag  return false;
+    } else {
+        return false;
+    }
+
+    sd, independent := HM.get(s.Independent, e.Name);
+    if !independent || e.File != s.EntryFile || d.Span.Lo != sd.Span.Lo || d.Span.Hi != sd.Span.Hi {
+        return false;
+    }
+    if sd.Unknown.Count > 0 {
+        dep, decided := HM.get(s.UnknownDep, e.Name);
+        if !decided {
+            ok: bool;
+            dep, ok = unknownNamesDepend(c, e, sd.Unknown);
+            if !ok  return true;
+            HM.set(s.UnknownDep, e.Name, dep);
+        }
+        if dep  return false;
+    }
+
+    first, hasFirst := HM.get(s.SharedTypes, e.Name);
+    if !hasFirst {
+        HM.set(s.SharedTypes, e.Name, e);
+        return false;
+    }
+    if first == e  return false;
+    if first.State != .Resolved {
+        if !c.FinalPass {
+            yieldEntity(c, first);
+        } else {
+            e.Type = Types.tInvalid;
+        }
+        return true;
+    }
+    e.Kind       = first.Kind;
+    e.Type       = first.Type;
+    e.PolyStruct = first.PolyStruct;
+    return true;
+}
+
+unknownNamesDepend :: (c: *Checker, e: *Entity, names: [] string) -> bool, bool {
+    visited := HM.create(*Entity, bool, 16, TEMP);
+    for n: names {
+        dep, ok := nameDepends(c, e.Module, e.Scope, n, visited);
+        if !ok  return false, false;
+        if dep  return true, true;
+    }
+    return false, true;
+}
+
+nameDepends :: (c: *Checker, inst: *Module, scope: *Scope, name: string, visited: *HM.Map(*Entity, bool)) -> bool, bool {
+    s := inst.Iface;
+    if name == IMPL_PARAM  return true, true;
+    for p: s.Params {
+        if p.Name == name  return true, true;
+    }
+    if HM.contains(c.Universe.Entities, name)  return false, true;
+
+    res := lookup(c, scope, name);
+    if res.Ambiguous  return false, true;
+    if res.Entity == null {
+        if canWaitForName(c) {
+            yieldName(c, scope, name);
+            return false, false;
+        }
+        return false, true;
+    }
+    e := res.Entity;
+    if HM.contains(visited, e)  return false, true;
+    HM.set(visited, e, true);
+
+    if e.Module == inst {
+        if e.InStaticIf  return true, true;
+        if e.File == s.EntryFile {
+            if !HM.contains(s.Independent, e.Name)  return true, true;
+            sd, _ := HM.get(s.Independent, e.Name);
+            for u: sd.Unknown {
+                dep, ok := nameDepends(c, inst, e.Scope, u, visited);
+                if !ok  return false, false;
+                if dep  return true, true;
+            }
+            return false, true;
+        }
+        // Declaration in a #load file of the interface.
+        if e.Decl != null && e.Index < e.Decl.Values.Count {
+            names: [..] string;
+            names.Allocator = TEMP;
+            collectNames(e.Decl.Values[e.Index], *names);
+            for n: names {
+                dep, ok := nameDepends(c, inst, e.Scope, n, visited);
+                if !ok  return false, false;
+                if dep  return true, true;
+            }
+        }
+        return false, true;
+    }
+    return false, true;
+}
+
+sortStrings :: (list: [] string) {
+    for i: 1..<list.Count {
+        key := list[i];
+        j := i - 1;
+        for j >= 0 && strLess(key, list[j]) {
+            list[j + 1] = list[j];
+            j -= 1;
+        }
+        list[j + 1] = key;
+    }
+}

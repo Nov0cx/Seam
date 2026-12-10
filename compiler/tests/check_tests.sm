@@ -768,3 +768,306 @@ checkGenericsCompilesModifyAndNotes :: () @test {
 
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
+
+checkInterfacesStaticBindingIdentityAndFeatures :: () @test {
+    expectEq(MemFS.makeDirectory("iftest"), .None);
+    expectEq(MemFS.makeDirectory("iftest/modules"), .None);
+    expectEq(MemFS.makeDirectory("iftest/modules/Store"), .None);
+    defer {
+        MemFS.remove("iftest/modules/Store/Store.smi");
+        MemFS.remove("iftest/modules/Store/Mem.sm");
+        MemFS.remove("iftest/modules/Store/Disk.sm");
+        MemFS.remove("iftest/modules/Store");
+        MemFS.remove("iftest/modules");
+        MemFS.remove("iftest");
+    }
+
+    smi := #string DONE
+        #interface Store(CAP: s64 = 4);
+
+        MAX_ITEMS :: s64;
+
+        Item :: struct {
+            Id: s64;
+        }
+
+        Bucket :: struct {
+            Slots: [CAP] s64;
+        }
+
+        Handle :: struct #opaque;
+
+        open   :: () -> *Handle #creates;
+        peek   :: (h: *Handle) -> *Handle #borrows;
+        close  :: (h: *Handle) #destroys(h);
+        count  :: (h: *Handle) -> s64 #default {
+            _ = h;
+            return 0;
+        }
+        flush  :: (h: *Handle) #optional;
+    DONE;
+
+    memImpl := #string DONE
+        #implements Store, "Mem";
+        #where CAP > 0;
+
+        MAX_ITEMS :: 64;
+
+        Handle :: struct {
+            Used: s64;
+        }
+
+        open  :: #signature { return null; }
+        peek  :: #signature { return h; }
+        close :: #signature { _ = h; }
+        flush :: #signature { _ = h; }
+    DONE;
+
+    diskImpl := #string DONE
+        #implements Store, "Disk";
+        #where CAP > 0;
+
+        MAX_ITEMS :: 1024;
+
+        Handle :: struct {
+            Fd: s64;
+        }
+
+        open  :: () -> *Handle { return null; }
+        peek  :: (h: *Handle) -> *Handle { return h; }
+        close :: (h: *Handle) { _ = h; }
+        count :: (h: *Handle) -> s64 { return h.Fd; }
+    DONE;
+
+    expectEq(MemFS.writeEntireFile("iftest/modules/Store/Store.smi", cast([] u8) smi), .None);
+    expectEq(MemFS.writeEntireFile("iftest/modules/Store/Mem.sm", cast([] u8) memImpl), .None);
+    expectEq(MemFS.writeEntireFile("iftest/modules/Store/Disk.sm", cast([] u8) diskImpl), .None);
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            StoreIface :: #interface "Store";
+            MemStore   :: #import "Store"(impl = "Mem", CAP = 4);
+            DiskStore  :: #import "Store"(impl = "Disk", CAP = 4);
+            BigStore   :: #import "Store"(impl = "Mem", CAP = 8);
+
+            useStore :: ($S: StoreIface) -> s64 {
+                h := S.open();
+                p := S.peek(h);
+                n := S.count(p);
+                S.close(h);
+                return n + S.MAX_ITEMS;
+            }
+
+            main :: () {
+                // Shared type Item is identical across all instances.
+                a: MemStore.Item = .{ Id = 1 };
+                b: DiskStore.Item = a;
+                c: BigStore.Item = b;
+                _ = c;
+
+                // #exists on #optional proc
+                #assert #exists(MemStore.flush);
+                #assert !#exists(DiskStore.flush);
+
+                // Polymorphic instance parameter
+                r1 := useStore(MemStore);
+                r2 := useStore(DiskStore);
+                _ = r1; _ = r2;
+
+                // typeInfo on interface and instance
+                tiIface := typeInfo(StoreIface);
+                tiInst  := typeInfo(MemStore);
+                _ = tiIface; _ = tiInst;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("iftest/main.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+
+    // Negative tests: opaque identity mismatch, opaque value outside impl,
+    // instance-dependent Bucket mismatch, false #where, calling missing #optional.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            MemStore  :: #import "Store"(impl = "Mem", CAP = 4);
+            DiskStore :: #import "Store"(impl = "Disk", CAP = 4);
+            BigStore  :: #import "Store"(impl = "Mem", CAP = 8);
+            BadWhere  :: #import "Store"(impl = "Mem", CAP = 0);
+
+            bad :: () {
+                // Different opaque instances cannot convert.
+                mh: *MemStore.Handle = MemStore.open();
+                dh: *DiskStore.Handle = mh;
+                _ = dh;
+
+                // Opaque value cannot be instantiated outside impl.
+                val: MemStore.Handle;
+                _ = val;
+
+                // Instance-dependent shared type Bucket differs across CAP=4 and CAP=8.
+                b4: MemStore.Bucket;
+                b8: BigStore.Bucket = b4;
+                _ = b8;
+
+                // Missing optional proc cannot be called.
+                DiskStore.flush(null);
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("iftest/bad.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount >= 5);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+checkInterfacesLifecycleAndCheckAll :: () @test {
+    expectEq(MemFS.makeDirectory("iflife"), .None);
+    expectEq(MemFS.makeDirectory("iflife/modules"), .None);
+    expectEq(MemFS.makeDirectory("iflife/modules/Res"), .None);
+    expectEq(MemFS.makeDirectory("iflife/modules/BadLife"), .None);
+    defer {
+        MemFS.remove("iflife/modules/Res/Res.smi");
+        MemFS.remove("iflife/modules/Res/Good.sm");
+        MemFS.remove("iflife/modules/Res/Broken.sm");
+        MemFS.remove("iflife/modules/Res/Skipped.sm");
+        MemFS.remove("iflife/modules/Res");
+        MemFS.remove("iflife/modules/BadLife/BadLife.smi");
+        MemFS.remove("iflife/modules/BadLife/Impl.sm");
+        MemFS.remove("iflife/modules/BadLife");
+        MemFS.remove("iflife/modules");
+        MemFS.remove("iflife");
+    }
+
+    resSmi := #string DONE
+        #interface Res;
+        ping :: () -> s64;
+    DONE;
+
+    goodImpl := #string DONE
+        #implements Res, "Good";
+        ping :: () -> s64 { return 1; }
+    DONE;
+
+    brokenImpl := #string DONE
+        #implements Res, "Broken";
+        // Missing ping!
+    DONE;
+
+    skippedImpl := #string DONE
+        #implements Res, "Skipped";
+        #where false;
+        // Missing ping, but #where is false so checkAllImplementations skips it.
+    DONE;
+
+    badLifeSmi := #string DONE
+        #interface BadLife;
+        Obj :: struct #opaque;
+        make :: () -> *Obj #creates;
+        // Missing #destroys!
+    DONE;
+
+    badLifeImpl := #string DONE
+        #implements BadLife, "Impl";
+        Obj :: struct { X: s64; }
+        make :: () -> *Obj { return null; }
+    DONE;
+
+    expectEq(MemFS.writeEntireFile("iflife/modules/Res/Res.smi", cast([] u8) resSmi), .None);
+    expectEq(MemFS.writeEntireFile("iflife/modules/Res/Good.sm", cast([] u8) goodImpl), .None);
+    expectEq(MemFS.writeEntireFile("iflife/modules/Res/Broken.sm", cast([] u8) brokenImpl), .None);
+    expectEq(MemFS.writeEntireFile("iflife/modules/Res/Skipped.sm", cast([] u8) skippedImpl), .None);
+    expectEq(MemFS.writeEntireFile("iflife/modules/BadLife/BadLife.smi", cast([] u8) badLifeSmi), .None);
+    expectEq(MemFS.writeEntireFile("iflife/modules/BadLife/Impl.sm", cast([] u8) badLifeImpl), .None);
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    // checkAllImplementations catches Broken.sm while ignoring Skipped.sm (#where false).
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            R :: #import "Res"(impl = "Good");
+            main :: () { _ = R.ping(); }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("iflife/main.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{
+            NoMemoryModule          = true,
+            CheckAllImplementations = true,
+        });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 1);
+    }
+
+    // Lifecycle check catches #creates without #destroys.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            B :: #import "BadLife"(impl = "Impl");
+            main :: () { _ = B.make(); }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("iflife/badlife.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 1);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

@@ -23,6 +23,11 @@ HM     :: #import "HashMap"(impl = "SwissSWAR");
 #load "overload.sm";
 #load "generics.sm";
 #load "modify.sm";
+#load "shared_types.sm";
+#load "interface_info.sm";
+#load "interface.sm";
+#load "lifecycle.sm";
+#load "implementations.sm";
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
 // written back as '%' by format procedures.
@@ -39,8 +44,9 @@ Options :: struct {
     WarningsAsErrors: bool;
     BitfieldRule:     Target.BitfieldRule = Types.HOST_BITFIELD_RULE;
     TargetOS:         u8 = cast(u8) OS;
-    RunEval:          RunEvalProc;
-    RunEvalData:      *void;
+    RunEval:                 RunEvalProc;
+    RunEvalData:             *void;
+    CheckAllImplementations: bool;
 }
 
 EntityKind :: enum u8 {
@@ -120,6 +126,8 @@ Entity :: struct {
     OverloadSet:        *Entity;
     PolyStruct:         *PolyStructTemplate;
     PolyProc:           *PolyProcTemplate;
+    Iface:              *InterfaceSchema;
+    MissingOptional:    bool;
     Notes:              [] Types.Note;
     Library:            *Library;
     Aggregate:          bool;
@@ -152,6 +160,7 @@ Mode :: enum u8 {
     Overloaded;
     PolyStruct;
     PolyProc;
+    Interface;
     Library;
 }
 
@@ -164,6 +173,7 @@ Operand :: struct {
     Overloads:  [] *Entity;
     PolyStruct: *PolyStructTemplate;
     PolyProc:   *PolyProcTemplate;
+    Iface:      *InterfaceSchema;
     Library:    *Library;
 }
 
@@ -286,6 +296,7 @@ CheckedFile :: struct #no_copy {
     OperatorCalls:   *HM.Map(*Ast.Node, OperatorCall);
     IndexWrites:     *HM.Map(*Ast.Index, *Ast.Call);
     AssignOps:       *HM.Map(*Ast.Assign, AssignOp);
+    InterfaceInfos:  *HM.Map(*Ast.Node, InterfaceTypeInfoUse);
 
     Procs:           [..] *ProcInfo;
     Globals:         [..] *Entity;
@@ -392,6 +403,16 @@ Checker :: struct #no_copy {
 
     // C interop.
     CSymbols:         *HM.Map(string, *ProcInfo);
+
+    // Interfaces.
+    InterfaceSchemas: *HM.Map(string, *InterfaceSchema);
+    ImplSchemas:      *HM.Map(string, *ImplSchema);
+    OpenSchemas:      *HM.Map(string, bool);
+    SignatureLits:    *HM.Map(*Ast.Directive, *Ast.ProcLit);
+    Instances:        [..] InstanceRecord;
+    CheckOnlyCache:   *HM.Map(string, *Module);
+    CheckAll:         [..] *CheckOnly;
+    CheckAllAdded:    bool;
 }
 
 PendingAddContext :: struct {
@@ -458,6 +479,7 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.OperatorCalls   = HM.create(*Ast.Node, OperatorCall, 16, outAlloc);
     out.IndexWrites     = HM.create(*Ast.Index, *Ast.Call, 8, outAlloc);
     out.AssignOps       = HM.create(*Ast.Assign, AssignOp, 8, outAlloc);
+    out.InterfaceInfos  = HM.create(*Ast.Node, InterfaceTypeInfoUse, 8, outAlloc);
 
     out.Procs.Allocator        = outAlloc;
     out.Globals.Allocator      = outAlloc;
@@ -491,6 +513,11 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.CSymbols          = HM.create(string, *ProcInfo, 16, scratch);
     c.PolyStructOrigins = HM.create(*Types.Type, PolyStructOrigin, 16, scratch);
     c.ArgCache          = HM.create(*Ast.Node, Operand, 16, scratch);
+    c.InterfaceSchemas  = HM.create(string, *InterfaceSchema, 16, scratch);
+    c.ImplSchemas       = HM.create(string, *ImplSchema, 16, scratch);
+    c.OpenSchemas       = HM.create(string, bool, 8, scratch);
+    c.SignatureLits     = HM.create(*Ast.Directive, *Ast.ProcLit, 8, scratch);
+    c.CheckOnlyCache    = HM.create(string, *Module, 8, scratch);
 
     c.AllTopDecls.Allocator      = outAlloc;
     c.TrackedImports.Allocator   = scratch;
@@ -504,6 +531,8 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.AddContexts.Allocator      = scratch;
     c.PolyPlaceholders.Allocator = scratch;
     c.SpecConverts.Allocator     = scratch;
+    c.Instances.Allocator        = scratch;
+    c.CheckAll.Allocator         = scratch;
 
     c.Session = new(Session, scratch);
     c.Session.Checker = c;
@@ -543,6 +572,8 @@ finish :: (s: *Session) -> *CheckedFile {
     out := c.Out;
     parent := out.ParentAllocator;
 
+    flushCheckAll(c);
+    checkLifecycleDirectives(c);
     checkPostWarnings(c);
     for e: c.AllTopDecls {
         if e.Kind == .Var {
@@ -571,6 +602,16 @@ makeUniverse :: (c: *Checker, table: *Types.Table, contextType: *Types.Type) -> 
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoRelativePointer", Type = table.TTypeInfoRelPtr });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoProcedure", Type = table.TTypeInfoProc });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoStructMember", Type = table.TTypeInfoMember });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "InterfaceProcKind", Type = table.TInterfaceProcKind });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "InterfaceLifecycle", Type = table.TInterfaceLifecycle });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceParam", Type = table.TTiIfaceParam });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceProc", Type = table.TTiIfaceProc });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceConst", Type = table.TTiIfaceConst });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceType", Type = table.TTiIfaceType });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterface", Type = table.TTiInterface });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceArg", Type = table.TTiIfaceArg });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceValue", Type = table.TTiIfaceValue });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInterfaceInstance", Type = table.TTiIfaceInstance });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Note", Type = table.TNote });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "NoteArg", Type = table.TNoteArg });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Any", Type = table.TAny });

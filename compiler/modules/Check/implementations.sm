@@ -1,0 +1,126 @@
+// implementationsOf: the impls of an interface that can be bound with the arguments of an instance (Apache 2.0 license, see LICENSE).
+
+WhereState :: enum u8 {
+    Pending;
+    True;
+    False;
+    Failed;
+}
+
+evalWhereState :: (impl: *Module) -> WhereState {
+    if impl.WhereFalse  return .False;
+    for t: impl.WhereTasks {
+        if !t.Done  return .Pending;
+    }
+    return ifx impl.WhereTrue == impl.WhereTasks.Count then WhereState.True else WhereState.Failed;
+}
+
+ImplCandidate :: struct {
+    Name: string;
+    Impl: *Module;
+}
+
+// The sorted names of the impls of the interface of inst whose #where is true with the interface
+// arguments of inst and the defaults of the impl parameters.
+sessionImplementations :: (s: *Session, inst: *Module, allocator := context.Allocator) -> [] string {
+    c := s.Checker;
+    empty: [] string;
+    rec: InstanceRecord;
+    found := false;
+    for r: c.Instances {
+        if r.Inst == inst {
+            rec = r;
+            found = true;
+            break;
+        }
+    }
+    if !found  return empty;
+
+    candidates: [..] ImplCandidate;
+    candidates.Allocator = TEMP;
+    for name: listImpls(c, inst.Iface.Dir) {
+        if name == inst.ImplMod.ImplSchema.Name {
+            arrayAdd(*candidates, ImplCandidate.{ Name = name, Impl = inst.ImplMod });
+        } else {
+            other := defaultArgsInstance(c, rec, name);
+            if other != null {
+                arrayAdd(*candidates, ImplCandidate.{ Name = name, Impl = other.ImplMod });
+            }
+        }
+    }
+
+    for true {
+        for anyWherePending(candidates[0..<candidates.Count]) && (runReadyDecl(c) || runReadyProc(c)) {}
+        if !anyWherePending(candidates[0..<candidates.Count])  break;
+        progress := false;
+        for cand: candidates {
+            for t: cand.Impl.WhereTasks {
+                if !t.Done {
+                    runTask(c, t, finalPass = true);
+                    if t.Done  progress = true;
+                }
+            }
+        }
+        if !progress && c.ReadyDecls.Count == 0 && c.ReadyProcs.Count == 0  break;
+    }
+
+    names: [..] string;
+    names.Allocator = allocator;
+    for cand: candidates {
+        st := evalWhereState(cand.Impl);
+        if st == .Pending {
+            for t: cand.Impl.WhereTasks {
+                if !t.Done {
+                    Diag.error(c.OutDiags, t.Run.File, t.Run.Directive.Span, "the '#where' condition of the impl '%' depends on declarations that are not checked yet", cand.Name);
+                }
+            }
+        }
+        co := cand.Impl.CheckOnly;
+        if co != null && (st == .Failed || st == .Pending) {
+            reportWhereErrors(c, co, cand.Impl);
+        }
+        if st == .True {
+            arrayAdd(*names, cloneString(cand.Name, allocator));
+        }
+    }
+    sortStrings(names[0..<names.Count]);
+    return names[0..<names.Count];
+}
+
+anyWherePending :: (candidates: [] ImplCandidate) -> bool {
+    for cand: candidates {
+        if evalWhereState(cand.Impl) == .Pending  return true;
+    }
+    return false;
+}
+
+reportWhereErrors :: (c: *Checker, co: *CheckOnly, impl: *Module) {
+    out := c.OutDiags;
+    keep := false;
+    for d: co.Diags.List {
+        if d.Severity != .Note {
+            keep = false;
+            if d.Severity != .Error  continue;
+            for t: impl.WhereTasks {
+                span := t.Run.Directive.Span;
+                if d.File == t.Run.File && d.Span.Lo >= span.Lo && d.Span.Lo < span.Hi {
+                    keep = true;
+                }
+            }
+            if keep {
+                for prev: out.List {
+                    if prev.File == d.File && prev.Span.Lo == d.Span.Lo && prev.Message == d.Message {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep  out.ErrorCount += 1;
+        }
+        if keep {
+            dCopy := d;
+            dCopy.Message = cloneString(d.Message, out.Allocator);
+            arrayAdd(*out.List, dCopy);
+        }
+    }
+}

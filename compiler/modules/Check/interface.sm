@@ -1,0 +1,1370 @@
+// Interface files (.smi), impls (.sm), static binding at the import, instance & type identity,
+// opaque types, #where, #exists, #signature and checkAllImplementations (Apache 2.0 license, see LICENSE).
+
+IMPL_PARAM :: "impl";
+
+InterfaceSchema :: struct {
+    Name:           string;
+    Dir:            string;
+    EntryFile:      *Source.SourceFile;
+    Root:           *Ast.File;
+    DirectiveSpan:  Source.Span;
+    Params:         [] ModuleParam;
+    Independent:    *HM.Map(string, SharedDecl);
+    UnknownDep:     *HM.Map(string, bool);
+    RequiredConsts: *HM.Map(string, bool);
+    SharedTypes:    *HM.Map(string, *Entity);
+    FirstInstance:  *Module;
+    Info:           *InterfaceInfo;
+}
+
+ImplSchema :: struct {
+    Name:          string;
+    EntryFile:     *Source.SourceFile;
+    Root:          *Ast.File;
+    DirectiveSpan: Source.Span;
+    Params:        [] ModuleParam;
+}
+
+ParamInterfaces :: struct {
+    Root:      *Ast.File;
+    Own:       string;
+    OwnSchema: *InterfaceSchema;
+}
+
+findProcDirective :: (pt: *Ast.ProcType, name: string) -> *Ast.Directive {
+    if pt == null  return null;
+    for d: pt.Directives {
+        if d.Name == name  return d;
+    }
+    return null;
+}
+
+importerCheckOnly :: (c: *Checker) -> *CheckOnly {
+    if c.Module != null  return c.Module.CheckOnly;
+    return null;
+}
+
+// Resolves #import "X"(impl = "Y", ...) of an interface module and returns the interface instance.
+resolveInterfaceImport :: (c: *Checker, d: *Ast.Directive, modName: string, smiPath: string) -> *Module {
+    schema, smiCanon := loadInterfaceSchema(c, modName, smiPath, d.Span);
+    if schema == null  return null;
+
+    implNode: *Ast.Node;
+    for arg: d.Args {
+        if arg.Kind != .FieldValue  continue;
+        fv := cast(*Ast.FieldValue) arg;
+        if fv.Name != null && fv.Name.Kind == .Ident && (cast(*Ast.Ident) fv.Name).Name == IMPL_PARAM {
+            implNode = fv.Value;
+            break;
+        }
+    }
+    if implNode == null {
+        checkError(c, d.Span, "the interface '%' needs an impl: '#import \"%\"(impl = \"Name\")'", modName, modName);
+        return null;
+    }
+    if implNode.Kind == .Directive && (cast(*Ast.Directive) implNode).Name == "dynamic" {
+        checkError(c, implNode.Span, "'#dynamic' binding is not supported yet");
+        return null;
+    }
+    op := checkExpr(c, implNode, Types.tString);
+    if c.Yielded || op.Mode == .Invalid  return null;
+    if op.Mode != .Const || op.Value.Kind != .String {
+        checkError(c, implNode.Span, "the impl of an interface must be a constant string, such as \"Null\"");
+        return null;
+    }
+    implName := op.Value.StringVal;
+
+    implPath, implFound := findImplEntry(c, schema.Dir, implName);
+    if !implFound {
+        names := listImpls(c, schema.Dir);
+        if names.Count == 0 {
+            checkError(c, implNode.Span, "the interface '%' has no impl '%'; its folder has no impls", modName, implName);
+        } else {
+            b: StringBuilder;
+            builderInit(*b, 64, TEMP);
+            for nm, i: names {
+                if i > 0  builderAppend(*b, ", ");
+                builderAppend(*b, nm);
+            }
+            checkError(c, implNode.Span, "the interface '%' has no impl '%'; its impls are: %", modName, implName, builderStringView(*b));
+        }
+        return null;
+    }
+
+    implFile, implCanon, implOk := loadSourceCached(c, implPath);
+    if !implOk {
+        checkError(c, implNode.Span, "cannot read the impl '%' of the interface '%'", implName, modName);
+        return null;
+    }
+    implSchema := implSchemaOf(c, schema, implFile, implCanon, implName);
+    if implSchema == null  return null;
+
+    // Arguments: interface params, impl, then impl params.
+    params: [..] ModuleParam;
+    params.Allocator = TEMP;
+    for p: schema.Params      arrayAdd(*params, p);
+    arrayAdd(*params, ModuleParam.{ Name = IMPL_PARAM, Type = Types.tString });
+    for p: implSchema.Params  arrayAdd(*params, p);
+
+    values, mods, argsOk := checkImportArgsWithMods(c, d, modName, ModuleSchema.{ Params = params[0..<params.Count] });
+    if c.Yielded || !argsOk  return null;
+
+    keyBase := tprint("%|%", smiCanon, implCanon);
+    key := importKey(c, instanceKeyWithMods(keyBase, params[0..<params.Count], values, mods, c.ScratchAlloc));
+    if d.Flag {
+        cached, exists := HM.get(c.DistinctImports, d);
+        if exists  return cached;
+    } else {
+        cached, exists := HM.get(c.ModuleCache, key);
+        if exists  return cached;
+    }
+
+    if c.ImportDepth >= MAX_IMPORT_DEPTH {
+        checkError(c, d.Span, "module import depth limit exceeded while importing '%'", modName);
+        return null;
+    }
+
+    co := importerCheckOnly(c);
+    inst := makeInstance(c, schema, implSchema, modName, smiCanon, implCanon, d, c.File, co, importerImplicit(c));
+    if d.Flag {
+        HM.set(c.DistinctImports, d, inst);
+    } else {
+        HM.set(c.ModuleCache, key, inst);
+    }
+
+    if co != null || inst.Implicit {
+        loadInstance(c, inst, values, mods);
+        return inst;
+    }
+    n := schema.Params.Count;
+    arrayAdd(*c.Instances, InstanceRecord.{
+        Inst     = inst,
+        SmiCanon = smiCanon,
+        Values   = values[0..<n],
+        Mods     = mods[0..<n],
+    });
+    loadInstance(c, inst, values, mods);
+    return inst;
+}
+
+makeInstance :: (c: *Checker, schema: *InterfaceSchema, implSchema: *ImplSchema, modName: string, smiCanon: string, implCanon: string, d: *Ast.Directive, file: *Source.SourceFile, checkOnly: *CheckOnly, implicit := false) -> *Module {
+    inst := newModule(c, modName, smiCanon, isRoot = false);
+    inst.Iface     = schema;
+    inst.CheckOnly = checkOnly;
+    if schema.FirstInstance == null && checkOnly == null && !implicit {
+        schema.FirstInstance = inst;
+    }
+    implDisplay: string;
+    withAllocator(c.OutAlloc) {
+        implDisplay = sprint("%.%", modName, implSchema.Name);
+    }
+    impl := newModule(c, implDisplay, implCanon, isRoot = false);
+    impl.Instance   = inst;
+    impl.ImplSchema = implSchema;
+    impl.ImportDir  = d;
+    impl.ImportFile = file;
+    impl.CheckOnly  = checkOnly;
+    inst.Implicit   = implicit;
+    impl.Implicit   = implicit;
+    inst.ImplMod    = impl;
+    return inst;
+}
+
+loadInstance :: (c: *Checker, inst: *Module, values: [] Types.ConstValue, mods: [] *Module) {
+    schema     := inst.Iface;
+    impl       := inst.ImplMod;
+    implSchema := impl.ImplSchema;
+
+    c.ImportDepth += 1;
+    defer c.ImportDepth -= 1;
+
+    savedDiags := c.Diags;
+    c.Diags = c.OutDiags;
+    defer c.Diags = savedDiags;
+
+    n := schema.Params.Count;
+    ifaceRoot := schema.Root;
+    schema.Root = null;
+    loadModuleWithMods(c, inst, schema.EntryFile, ifaceRoot, ModuleSchema.{ Params = schema.Params, EntryFile = schema.EntryFile }, values[0..<n], mods[0..<n]);
+
+    implRoot := implSchema.Root;
+    implSchema.Root = null;
+    loadModuleWithMods(c, impl, implSchema.EntryFile, implRoot, ModuleSchema.{ Params = implSchema.Params, EntryFile = implSchema.EntryFile }, values[(n + 1)..<values.Count], mods[(n + 1)..<mods.Count]);
+}
+
+implSchemaOf :: (c: *Checker, schema: *InterfaceSchema, implFile: *Source.SourceFile, implCanon: string, name: string) -> *ImplSchema {
+    existing, hasImpl := HM.get(c.ImplSchemas, implCanon);
+    if hasImpl  return existing;
+    savedDiags := c.Diags;
+    c.Diags = c.OutDiags;
+    implSchema := extractImplSchema(c, implFile, schema, name);
+    c.Diags = savedDiags;
+    HM.set(c.ImplSchemas, implCanon, implSchema);
+    return implSchema;
+}
+
+defaultArgsInstance :: (c: *Checker, rec: InstanceRecord, name: string) -> *Module {
+    schema := rec.Inst.Iface;
+    bound  := rec.Inst.ImplMod;
+    implPath, found := findImplEntry(c, schema.Dir, name);
+    if !found  return null;
+    implFile, implCanon, loadOk := loadSourceCached(c, implPath);
+    if !loadOk  return null;
+    implSchema := implSchemaOf(c, schema, implFile, implCanon, name);
+    if implSchema == null  return null;
+
+    params: [..] ModuleParam;
+    params.Allocator = TEMP;
+    values: [..] Types.ConstValue;
+    values.Allocator = c.ScratchAlloc;
+    mods: [..] *Module;
+    mods.Allocator = c.ScratchAlloc;
+
+    for p: schema.Params  arrayAdd(*params, p);
+    for v: rec.Values     arrayAdd(*values, v);
+    for m: rec.Mods       arrayAdd(*mods, m);
+
+    arrayAdd(*params, ModuleParam.{ Name = IMPL_PARAM, Type = Types.tString });
+    arrayAdd(*values, Types.constString(cloneString(name, c.OutAlloc)));
+    arrayAdd(*mods, null);
+
+    for p: implSchema.Params {
+        if !p.HasDefault  return null;
+        arrayAdd(*params, p);
+        arrayAdd(*values, p.DefaultVal);
+        arrayAdd(*mods, null);
+    }
+
+    keyBase := tprint("%|%", rec.SmiCanon, implCanon);
+    key := instanceKeyWithMods(keyBase, params[0..<params.Count], values[0..<values.Count], mods[0..<mods.Count], c.ScratchAlloc);
+    cached, exists := HM.get(c.ModuleCache, key);
+    if exists  return cached;
+    coCached, coExists := HM.get(c.CheckOnlyCache, key);
+    if coExists  return coCached;
+
+    co := cast(*CheckOnly) alloc(sizeOf(CheckOnly), alignOf(CheckOnly), c.ScratchAlloc);
+    zeroBytes(cast(*u8) co, sizeOf(CheckOnly));
+    Diag.init(*co.Diags, c.ScratchAlloc);
+    co.SmiFile = schema.EntryFile;
+
+    inst := makeInstance(c, schema, implSchema, schema.Name, rec.SmiCanon, implCanon, bound.ImportDir, bound.ImportFile, co);
+    co.Impl = inst.ImplMod;
+    HM.set(c.CheckOnlyCache, key, inst);
+
+    savedOut := c.OutDiags;
+    c.OutDiags = *co.Diags;
+    loadInstance(c, inst, values[0..<values.Count], mods[0..<mods.Count]);
+    c.OutDiags = savedOut;
+    return inst;
+}
+
+// checkAllImplementations: checks every non-bound impl of each interface instance using default impl params.
+addCheckAllInstances :: (c: *Checker) {
+    count := c.Instances.Count;
+    for ri: 0..<count {
+        rec := c.Instances[ri];
+        for name: listImpls(c, rec.Inst.Iface.Dir) {
+            if name == rec.Inst.ImplMod.ImplSchema.Name  continue;
+            inst := defaultArgsInstance(c, rec, name);
+            if inst == null || inst.CheckOnly == null || inst.CheckOnly.InCheckAll  continue;
+            inst.CheckOnly.InCheckAll = true;
+            arrayAdd(*c.CheckAll, inst.CheckOnly);
+        }
+    }
+}
+
+flushCheckAll :: (c: *Checker) {
+    for co: c.CheckAll {
+        keep  := false;
+        inSmi := false;
+        for d: co.Diags.List {
+            if d.Severity != .Note {
+                if inSmi {
+                    schema := co.Impl.ImplSchema;
+                    Diag.note(c.OutDiags, schema.EntryFile, schema.DirectiveSpan, "with the impl '%' (checkAllImplementations)", schema.Name);
+                }
+                dup := false;
+                for prev: c.OutDiags.List {
+                    if prev.File == d.File && prev.Span.Lo == d.Span.Lo && prev.Message == d.Message {
+                        dup = true;
+                        break;
+                    }
+                }
+                keep  = !co.WhereFalse && !dup;
+                inSmi = keep && d.File == co.SmiFile;
+                if keep && d.Severity == .Error        c.OutDiags.ErrorCount += 1;
+                else if keep && d.Severity == .Warning c.OutDiags.WarningCount += 1;
+            }
+            if keep {
+                dCopy := d;
+                dCopy.Message = cloneString(d.Message, c.OutDiags.Allocator);
+                arrayAdd(*c.OutDiags.List, dCopy);
+            }
+        }
+        if inSmi {
+            schema := co.Impl.ImplSchema;
+            Diag.note(c.OutDiags, schema.EntryFile, schema.DirectiveSpan, "with the impl '%' (checkAllImplementations)", schema.Name);
+        }
+        co.Diags.List.Count = 0;
+    }
+    c.CheckAll.Count = 0;
+}
+
+loadInterfaceSchema :: (c: *Checker, modName: string, smiPath: string, span: Source.Span) -> *InterfaceSchema, string {
+    smiFile, smiCanon, loadOk := loadSourceCached(c, smiPath);
+    if !loadOk {
+        checkError(c, span, "cannot read the interface '%'", modName);
+        return null, smiCanon;
+    }
+    existing, hasSchema := HM.get(c.InterfaceSchemas, smiCanon);
+    if hasSchema  return existing, smiCanon;
+
+    if HM.contains(c.OpenSchemas, smiCanon) {
+        checkError(c, span, "the interface '%' takes an instance of itself through its parameters", modName);
+        return null, smiCanon;
+    }
+    HM.set(c.OpenSchemas, smiCanon, true);
+    savedDiags := c.Diags;
+    c.Diags = c.OutDiags;
+    schema := extractInterfaceSchema(c, smiFile);
+    c.Diags = savedDiags;
+    HM.remove(c.OpenSchemas, smiCanon);
+    HM.set(c.InterfaceSchemas, smiCanon, schema);
+    return schema, smiCanon;
+}
+
+interfaceSchemaOf :: (c: *Checker, name: string, span: Source.Span) -> *InterfaceSchema {
+    path, isIface, found := findModuleEntry(c, name);
+    if !found {
+        checkError(c, span, "cannot find the interface '%'", name);
+        return null;
+    }
+    if !isIface {
+        checkError(c, span, "'%' is a module, not an interface: its folder has no '%.smi'", name, baseOf(name));
+        return null;
+    }
+    schema, _ := loadInterfaceSchema(c, name, path, span);
+    return schema;
+}
+
+// #interface "X": the interface itself.
+checkInterfaceValue :: (c: *Checker, d: *Ast.Directive) -> Operand {
+    name, ok := extractStringLit(c, d.Operand, "#interface");
+    if !ok  return invalidOp();
+    schema := interfaceSchemaOf(c, name, d.Span);
+    if schema == null  return invalidOp();
+    return .{ Mode = .Interface, Type = Types.tVoid, Iface = schema };
+}
+
+findImplEntry :: (c: *Checker, dir: string, name: string) -> string, bool {
+    if name.Count == 0 || name == "." || name == ".."  return "", false;
+    for i: 0..<name.Count {
+        ch := name[i];
+        if ch == 47 || ch == 92 || ch == 58  return "", false;
+    }
+    cand1 := joinPath(dir, tprint("%.sm", name), TEMP);
+    if fsIsRegularFile(c.Fs, cand1)  return cloneString(cand1, c.ScratchAlloc), true;
+
+    subDir := joinPath(dir, name, TEMP);
+    cand2  := joinPath(subDir, tprint("%.sm", name), TEMP);
+    if fsIsRegularFile(c.Fs, cand2)  return cloneString(cand2, c.ScratchAlloc), true;
+
+    return "", false;
+}
+
+listImpls :: (c: *Checker, dir: string) -> [] string {
+    names: [..] string;
+    names.Allocator = TEMP;
+    if c.Fs.ListDirectory == null  return names[0..<0];
+    entries, ok := c.Fs.ListDirectory(dir, TEMP);
+    if !ok  return names[0..<0];
+    for info: entries {
+        if info.IsDirectory {
+            subDir := joinPath(dir, info.Name, TEMP);
+            cand   := joinPath(subDir, tprint("%.sm", info.Name), TEMP);
+            if fsIsRegularFile(c.Fs, cand)  arrayAdd(*names, info.Name);
+        } else if strEndsWith(info.Name, ".sm") {
+            arrayAdd(*names, info.Name[0..<(info.Name.Count - 3)]);
+        }
+    }
+    sortStrings(names[0..<names.Count]);
+    return names[0..<names.Count];
+}
+
+firstStmt :: (root: *Ast.File) -> *Ast.Node {
+    if root == null || root.Stmts.Count == 0  return null;
+    return root.Stmts[0];
+}
+
+firstDirective :: (n: *Ast.Node, name: string) -> *Ast.Directive {
+    if n == null || n.Kind != .Directive  return null;
+    d := cast(*Ast.Directive) n;
+    return ifx d.Name == name then d else null;
+}
+
+extractInterfaceSchema :: (c: *Checker, file: *Source.SourceFile) -> *InterfaceSchema {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+    c.File       = file;
+    c.FileScope  = c.Universe;
+    c.Scope      = c.Universe;
+    c.Module     = null;
+    c.ProcInfo   = null;
+    c.LoopDepth  = 0;
+    c.DeferDepth = 0;
+
+    dir  := dirOf(file.Path);
+    base := baseOf(file.Path);
+    name := ifx strEndsWith(base, ".smi") then base[0..<(base.Count - 4)] else base;
+    root := parseFileForCheck(c, file);
+
+    sibling := joinPath(dir, tprint("%.sm", name), TEMP);
+    if fsIsRegularFile(c.Fs, sibling) {
+        Diag.error(c.Diags, file, .{}, "the module folder '%' has both '%.smi' and '%.sm'; a module is an interface or a module, not both", name, name, name);
+        return null;
+    }
+
+    first := firstStmt(root);
+    d     := firstDirective(first, "interface");
+    if d == null {
+        span := ifx first != null then first.Span else Source.Span.{};
+        Diag.error(c.Diags, file, span, "an interface file must start with '#interface %;'", name);
+        return null;
+    }
+    if d.Target == null || d.Target.Kind != .Ident || (cast(*Ast.Ident) d.Target).Name != name {
+        span := ifx d.Target != null then d.Target.Span else d.Span;
+        checkError(c, span, "the interface in '%.smi' must have the name of its folder: '#interface %'", name, name);
+        return null;
+    }
+
+    fields: [..] *Ast.Field;
+    fields.Allocator = TEMP;
+    for f: d.Params {
+        if f.Name != null && f.Name.Name == IMPL_PARAM {
+            checkError(c, f.Name.Span, "'impl' is the parameter that binds the impl of every interface; use another name");
+            continue;
+        }
+        arrayAdd(*fields, f);
+    }
+
+    params: [..] ModuleParam;
+    params.Allocator = c.OutAlloc;
+    checkParamFieldsWithIfaces(c, file, fields[0..<fields.Count], *params, ParamInterfaces.{ Root = root, Own = name });
+
+    s := new(InterfaceSchema, c.OutAlloc);
+    s.Name           = cloneString(name, c.OutAlloc);
+    s.Dir            = cloneString(dir, c.OutAlloc);
+    s.EntryFile      = file;
+    s.Root           = root;
+    s.DirectiveSpan  = d.Span;
+    s.Params         = params[0..<params.Count];
+    s.Independent    = findIndependentDecls(c, root, s.Params, c.Universe);
+    s.UnknownDep     = HM.create(string, bool, 8, c.ScratchAlloc);
+    s.RequiredConsts = HM.create(string, bool, 8, c.ScratchAlloc);
+    s.SharedTypes    = HM.create(string, *Entity, 16, c.ScratchAlloc);
+    s.Info           = makeInterfaceInfo(c, file, root, name, dir, s.Params);
+    return s;
+}
+
+paramInterface :: (c: *Checker, t: *Ast.Node, pi: ParamInterfaces) -> *InterfaceSchema, bool {
+    if t == null || pi.Root == null  return null, false;
+    if t.Kind == .Directive {
+        d := cast(*Ast.Directive) t;
+        if d.Name == "interface" {
+            return paramInterfaceNamed(c, d, pi), true;
+        }
+    } else if t.Kind == .Ident {
+        id := cast(*Ast.Ident) t;
+        for stmt: pi.Root.Stmts {
+            if stmt.Kind != .Decl  continue;
+            decl := cast(*Ast.Decl) stmt;
+            if !decl.IsConstant || decl.Names.Count != decl.Values.Count  continue;
+            for n, i: decl.Names {
+                if n.Kind == .Ident && (cast(*Ast.Ident) n).Name == id.Name {
+                    if decl.Values[i].Kind != .Directive  return null, false;
+                    dir := cast(*Ast.Directive) decl.Values[i];
+                    if dir.Name != "interface"  return null, false;
+                    return paramInterfaceNamed(c, dir, pi), true;
+                }
+            }
+        }
+        if id.Name == pi.Own {
+            if pi.OwnSchema == null {
+                checkError(c, t.Span, "the interface '%' cannot take an instance of itself", pi.Own);
+            }
+            return pi.OwnSchema, true;
+        }
+    }
+    return null, false;
+}
+
+paramInterfaceNamed :: (c: *Checker, d: *Ast.Directive, pi: ParamInterfaces) -> *InterfaceSchema {
+    name, ok := extractStringLit(c, d.Operand, "#interface");
+    if !ok  return null;
+    if name == pi.Own {
+        if pi.OwnSchema == null {
+            checkError(c, d.Span, "the interface '%' cannot take an instance of itself", pi.Own);
+        }
+        return pi.OwnSchema;
+    }
+    return interfaceSchemaOf(c, name, d.Span);
+}
+
+extractImplSchema :: (c: *Checker, file: *Source.SourceFile, iface: *InterfaceSchema, implName: string) -> *ImplSchema {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+    c.File       = file;
+    c.FileScope  = c.Universe;
+    c.Scope      = c.Universe;
+    c.Module     = null;
+    c.ProcInfo   = null;
+    c.LoopDepth  = 0;
+    c.DeferDepth = 0;
+
+    root  := parseFileForCheck(c, file);
+    first := firstStmt(root);
+    d     := firstDirective(first, "implements");
+    if d == null {
+        span := ifx first != null then first.Span else Source.Span.{};
+        Diag.error(c.Diags, file, span, "the entry file of an impl must start with '#implements %, \"%\";'", iface.Name, implName);
+        return null;
+    }
+    if d.Target == null || d.Target.Kind != .Ident || (cast(*Ast.Ident) d.Target).Name != iface.Name {
+        span := ifx d.Target != null then d.Target.Span else d.Span;
+        checkError(c, span, "this impl is in the folder of the interface '%': '#implements %, \"%\";'", iface.Name, iface.Name, implName);
+        return null;
+    }
+    name, ok := extractStringLit(c, d.Operand, "#implements");
+    if !ok  return null;
+    if name != implName {
+        checkError(c, d.Operand.Span, "the impl name must be \"%\", the name of its file or folder", implName);
+        return null;
+    }
+
+    fields: [..] *Ast.Field;
+    fields.Allocator = TEMP;
+    for f: d.Params {
+        if f.Name != null {
+            clash := f.Name.Name == IMPL_PARAM;
+            for p: iface.Params {
+                if p.Name == f.Name.Name  clash = true;
+            }
+            if clash {
+                checkError(c, f.Name.Span, "the impl parameter '%' has the name of a parameter of the interface '%'", f.Name.Name, iface.Name);
+                continue;
+            }
+        }
+        arrayAdd(*fields, f);
+    }
+
+    params: [..] ModuleParam;
+    params.Allocator = c.OutAlloc;
+    checkParamFieldsWithIfaces(c, file, fields[0..<fields.Count], *params, ParamInterfaces.{ Root = root, Own = iface.Name, OwnSchema = iface });
+
+    s := new(ImplSchema, c.OutAlloc);
+    s.Name          = cloneString(name, c.OutAlloc);
+    s.EntryFile     = file;
+    s.Root          = root;
+    s.DirectiveSpan = d.Span;
+    s.Params        = params[0..<params.Count];
+    return s;
+}
+
+errorIn :: (c: *Checker, file: *Source.SourceFile, span: Source.Span, format: string, args: ..Any) {
+    if !c.Yielded  Diag.error(c.Diags, file, span, format, ..args);
+}
+
+noteIn :: (c: *Checker, file: *Source.SourceFile, span: Source.Span, format: string, args: ..Any) {
+    if !c.Yielded  Diag.note(c.Diags, file, span, format, ..args);
+}
+
+// Resolves a top-level constant of an interface file. False when it is a shared member.
+resolveInterfaceMember :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
+    if e.Name == "_" || e.Index >= d.Values.Count  return false;
+    val := d.Values[e.Index];
+
+    if val.Kind == .ProcType {
+        resolveMemberProc(c, e, cast(*Ast.ProcType) val, null);
+        return true;
+    }
+    if val.Kind == .ProcLit {
+        lit := cast(*Ast.ProcLit) val;
+        if findProcDirective(lit.Type, "default") == null {
+            checkError(c, e.Span, "a procedure of an interface has no body, or it is '#default'");
+            return false;
+        }
+        ie, ok := findImplMember(c, e, acceptStub = false);
+        if !ok  return true;
+        if ie != null && (ie.Kind == .OverloadSet || e.OverloadSet != null) && !isPolyProcType(lit.Type) {
+            t := checkProcType(c, lit.Type, isDef = true);
+            if c.Yielded  return true;
+            ie, ok = pickImplProc(c, ie, t);
+            if !ok  return true;
+        } else if ie != null && (ie.Kind == .OverloadSet || e.OverloadSet != null) {
+            trial := beginTrial(c, null);
+            itmpl := makePolyProcTemplate(c, lit, e.Name);
+            endTrial(c, trial);
+            if c.Yielded  return true;
+            ie, ok = pickImplPolyProc(c, ie, e, itmpl);
+            if !ok  return true;
+        }
+        if ie == null  return false; // default body is used
+        resolveMemberProc(c, e, lit.Type, ie);
+        return true;
+    }
+    if val.Kind == .StructType {
+        st := cast(*Ast.StructType) val;
+        if !st.HasBody {
+            resolveMemberOpaque(c, e, st);
+            return true;
+        }
+    } else if val.Kind == .Directive {
+        dir := cast(*Ast.Directive) val;
+        if dir.Name == "signature" {
+            checkError(c, dir.Span, "'#signature' is only allowed in an impl");
+            e.Type = Types.tInvalid;
+            return true;
+        }
+    } else if val.Kind == .EnumType || val.Kind == .BasicLit || val.Kind == .CompoundLit {
+        // shared
+    } else {
+        // A type expression that is not a struct/enum/union literal: required constant.
+        op := checkExpr(c, val, null);
+        if c.Yielded  return true;
+        HM.set(e.Module.Iface.RequiredConsts, e.Name, op.Mode == .Type);
+        if op.Mode == .Type {
+            resolveMemberConst(c, e, op.Type);
+            return true;
+        }
+    }
+    checkSharedMember(c, e);
+    return false;
+}
+
+findImplMember :: (c: *Checker, e: *Entity, acceptStub: bool) -> *Entity, bool {
+    impl := e.Module.ImplMod;
+    ie, found := HM.get(impl.ExportScope.Entities, e.Name);
+    if !found {
+        if impl.OpenProducers > 0 && !c.FinalPass {
+            yieldModuleMember(c, impl, e.Name);
+            return null, false;
+        }
+        return null, true;
+    }
+    if ie.Kind == .OverloadSet  return ie, true;
+    if ie.State != .Resolved && !(acceptStub && ie.Kind == .Type && ie.Type != null) {
+        if !c.FinalPass {
+            yieldEntity(c, ie);
+        } else {
+            e.Type = Types.tInvalid;
+        }
+        return null, false;
+    }
+    if ie.Type == null || ie.Type.Kind == .Invalid {
+        e.Type = Types.tInvalid;
+        return null, false;
+    }
+    return ie, true;
+}
+
+reportMissingMember :: (c: *Checker, e: *Entity, what: string) {
+    impl := e.Module.ImplMod;
+    errorIn(c, impl.ImplSchema.EntryFile, impl.ImplSchema.DirectiveSpan, "the impl '%' of the interface '%' does not declare the % '%'", impl.ImplSchema.Name, e.Module.Iface.Name, what, e.Name);
+    noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+    e.Type = Types.tInvalid;
+}
+
+checkSharedMember :: (c: *Checker, e: *Entity) {
+    impl := e.Module.ImplMod;
+    ie, found := HM.get(impl.ExportScope.Entities, e.Name);
+    if found {
+        at := ifx ie.Kind == .OverloadSet && ie.Overloads.Count > 0 then ie.Overloads[0] else ie;
+        errorIn(c, at.File, at.Span, "'%' is a shared member of the interface '%'; an impl cannot declare it", e.Name, e.Module.Iface.Name);
+        noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+    }
+}
+
+resolveMemberConst :: (c: *Checker, e: *Entity, t: *Types.Type) {
+    e.Type = t;
+    if t.Kind == .Invalid  return;
+    ie, ok := findImplMember(c, e, acceptStub = false);
+    if !ok  return;
+    if ie == null {
+        reportMissingMember(c, e, "constant");
+        return;
+    }
+    if ie.Kind != .Const || ie.Decl == null {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a constant of type %", e.Name, e.Module.ImplMod.ImplSchema.Name, typeName(t));
+        noteIn(c, e.File, e.Span, "the interface '%' declares it here", e.Module.Iface.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if ie.Aggregate {
+        if ie.Type != t {
+            errorIn(c, ie.File, ie.Span, "'%' in the impl '%' has the type %; the interface '%' declares %", e.Name, e.Module.ImplMod.ImplSchema.Name, typeName(ie.Type), e.Module.Iface.Name, typeName(t));
+            noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+            e.Type = Types.tInvalid;
+            return;
+        }
+        e.Aggregate = true;
+        return;
+    }
+    op := Operand.{ Mode = .Const, Type = ie.Type, Value = ie.Value };
+    savedFile := c.File;
+    c.File = ie.File;
+    converted := convert(c, *op, t, ie.Decl.Values[ie.Index]);
+    c.File = savedFile;
+    if !converted {
+        noteIn(c, e.File, e.Span, "the interface '%' declares '%' with type %", e.Module.Iface.Name, e.Name, typeName(t));
+        e.Type = Types.tInvalid;
+        return;
+    }
+    e.Kind  = .Const;
+    e.Value = op.Value;
+}
+
+hasStructDirective :: (v: *Ast.StructType, name: string) -> bool {
+    for d: v.Directives {
+        if d.Name == name  return true;
+    }
+    return false;
+}
+
+isStructDecl :: (e: *Entity) -> bool {
+    if e.Decl == null || e.Index >= e.Decl.Values.Count  return false;
+    val := e.Decl.Values[e.Index];
+    if val.Kind != .StructType  return false;
+    st := cast(*Ast.StructType) val;
+    return st.HasBody && st.PolyParams.Count == 0;
+}
+
+resolveMemberOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
+    e.Kind = .Type;
+    if !hasStructDirective(v, "opaque") {
+        checkError(c, v.Span, "a struct without a body in an interface must be '#opaque': 'struct #opaque;'");
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if v.PolyParams.Count > 0 {
+        resolveMemberPolyOpaque(c, e, v);
+        return;
+    }
+    ie, ok := findImplMember(c, e, acceptStub = true);
+    if !ok  return;
+    if ie == null {
+        reportMissingMember(c, e, "opaque type");
+        return;
+    }
+    if ie.Kind != .Type || (ie.Type.Kind != .Struct && ie.Type.Kind != .Union) || !isStructDecl(ie) {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a struct or union: the interface '%' declares an opaque type", e.Name, e.Module.ImplMod.ImplSchema.Name, e.Module.Iface.Name);
+        noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    ie.Type.OpaqueOwner = cast(*void) e.Module.ImplMod;
+    e.Type = ie.Type;
+}
+
+resolveMemberPolyOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
+    ie, ok := findImplMember(c, e, acceptStub = false);
+    if !ok  return;
+    if ie == null {
+        reportMissingMember(c, e, "opaque type");
+        return;
+    }
+    implName := e.Module.ImplMod.ImplSchema.Name;
+    if ie.Kind != .PolyStruct || ie.PolyStruct == null || !ie.PolyStruct.Node.HasBody {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a polymorphic struct or union: the interface '%' declares a polymorphic opaque type", e.Name, implName, e.Module.Iface.Name);
+        noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    tmpl := ie.PolyStruct;
+    same := tmpl.Params.Count == v.PolyParams.Count;
+    for f, i: v.PolyParams {
+        if !same  break;
+        p := tmpl.Params[i];
+        if f.Name == null || f.Name.Name != p.Name {
+            same = false;
+            break;
+        }
+        isType := false;
+        pt: *Types.Type;
+        if f.Type != null {
+            t := checkType(c, f.Type);
+            if c.Yielded  return;
+            if t == Types.tType  isType = true;
+            else                 pt = t;
+        }
+        same = isType == p.IsType && pt == p.Type && sameDefault(c, e.File, f.DefaultValue, tmpl.File, p.DefaultNode);
+    }
+    if !same {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must have the parameters of the polymorphic opaque type of the interface '%'", e.Name, implName, e.Module.Iface.Name);
+        noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    tmpl.Opaque  = true;
+    e.Kind       = .PolyStruct;
+    e.PolyStruct = tmpl;
+    e.Type       = Types.tVoid;
+}
+
+isImplOpaque :: (e: *Entity) -> bool {
+    inst := ifx e.Module != null then e.Module.Instance else null;
+    if inst == null || e.IsFilePrivate  return false;
+    me, found := HM.get(inst.ExportScope.Entities, e.Name);
+    if !found || me.Decl == null || me.Index >= me.Decl.Values.Count  return false;
+    val := me.Decl.Values[me.Index];
+    return val.Kind == .StructType && !(cast(*Ast.StructType) val).HasBody;
+}
+
+markImplOpaque :: (e: *Entity, t: *Types.Type) {
+    if t != null && (t.Kind == .Struct || t.Kind == .Union) && isImplOpaque(e) {
+        t.OpaqueOwner = cast(*void) e.Module;
+    }
+}
+
+resolveMemberProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Entity) {
+    ie := ieIn;
+    e.Kind = .Proc;
+    for d: pt.Directives {
+        if d.Name == "foreign" || d.Name == "compiler" || d.Name == "intrinsic" || d.Name == "export" || d.Name == "c_variadic" || d.Name == "expand" {
+            checkError(c, d.Span, "'#%' is not allowed on a procedure of an interface", d.Name);
+            e.Type = Types.tInvalid;
+            return;
+        }
+    }
+    if isPolyProcType(pt) {
+        resolveMemberPolyProc(c, e, pt, ie);
+        return;
+    }
+    t := checkProcType(c, pt, isDef = true);
+    if c.Yielded  return;
+    e.Type = t;
+    if t.Kind == .Invalid  return;
+
+    checkDuplicateOverload(c, e);
+    optional   := findProcDirective(pt, "optional");
+    requiredIf := findProcDirective(pt, "required_if");
+    required   := false;
+    if requiredIf != null {
+        if optional == null {
+            checkError(c, requiredIf.Span, "'#required_if' needs '#optional'");
+        }
+        flag, ok := checkRequiredIf(c, requiredIf);
+        if c.Yielded  return;
+        required = ok && flag;
+    }
+    byType := e.OverloadSet != null;
+    if ie == null {
+        ok: bool;
+        ie, ok = findImplMember(c, e, acceptStub = false);
+        if !ok  return;
+        if ie != null && (ie.Kind == .OverloadSet || byType) {
+            byType = true;
+            ie, ok = pickImplProc(c, ie, t);
+            if !ok  return;
+        }
+    }
+    if ie == null {
+        if optional == null && byType {
+            impl := e.Module.ImplMod;
+            errorIn(c, impl.ImplSchema.EntryFile, impl.ImplSchema.DirectiveSpan, "the impl '%' of the interface '%' does not declare '%' with the type %", impl.ImplSchema.Name, e.Module.Iface.Name, e.Name, typeName(t));
+            noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if optional == null {
+            reportMissingMember(c, e, "procedure");
+            return;
+        }
+        if required {
+            impl := e.Module.ImplMod;
+            errorIn(c, impl.ImplSchema.EntryFile, impl.ImplSchema.DirectiveSpan, "the impl '%' of the interface '%' does not declare '%', which is required when its '#required_if' condition is true", impl.ImplSchema.Name, e.Module.Iface.Name, e.Name);
+            noteIn(c, e.File, requiredIf.Span, "the condition is here");
+        }
+        e.MissingOptional = true;
+        return;
+    }
+    if ie.Kind != .Proc || ie.ProcLit == null {
+        if ie.Kind == .PolyProc {
+            checkError(c, pt.Span, "a polymorphic impl of a non-polymorphic interface procedure is not supported");
+        } else {
+            errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a procedure: the interface '%' declares a procedure", e.Name, e.Module.ImplMod.ImplSchema.Name, e.Module.Iface.Name);
+            noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+        }
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if !checkMemberSignature(c, e, pt, t, ie) {
+        e.Type = Types.tInvalid;
+        return;
+    }
+    e.ProcLit = ie.ProcLit;
+}
+
+resolveMemberPolyProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Entity) {
+    ie  := ieIn;
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, pt.Span, c.OutAlloc);
+    lit.Type = pt;
+    itmpl := makePolyProcTemplate(c, lit, e.Name);
+    if c.Yielded  return;
+
+    optional   := findProcDirective(pt, "optional");
+    requiredIf := findProcDirective(pt, "required_if");
+    required   := false;
+    if requiredIf != null {
+        if optional == null  checkError(c, requiredIf.Span, "'#required_if' needs '#optional'");
+        flag, ok := checkRequiredIf(c, requiredIf);
+        if c.Yielded  return;
+        required = ok && flag;
+    }
+    if ie == null {
+        ok: bool;
+        ie, ok = findImplMember(c, e, acceptStub = false);
+        if !ok  return;
+    }
+    bySig    := e.OverloadSet != null || (ie != null && ie.Kind == .OverloadSet);
+    declared := ie;
+    if bySig && ie != null {
+        ok: bool;
+        ie, ok = pickImplPolyProc(c, ie, e, itmpl);
+        if !ok  return;
+    }
+    impl := e.Module.ImplMod;
+    if ie == null {
+        if optional == null && bySig {
+            errorIn(c, impl.ImplSchema.EntryFile, impl.ImplSchema.DirectiveSpan, "the impl '%' of the interface '%' does not declare '%' with the signature %", impl.ImplSchema.Name, e.Module.Iface.Name, e.Name, nodeText(e.File, *pt.Base));
+            noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+            if declared != null {
+                at := ifx declared.Kind == .OverloadSet && declared.Overloads.Count > 0 then declared.Overloads[0] else declared;
+                noteIn(c, at.File, at.Span, "'%' of the impl has other parameter types", e.Name);
+            }
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if optional == null {
+            reportMissingMember(c, e, "procedure");
+            return;
+        }
+        if required {
+            errorIn(c, impl.ImplSchema.EntryFile, impl.ImplSchema.DirectiveSpan, "the impl '%' of the interface '%' does not declare '%', which is required when its '#required_if' condition is true", impl.ImplSchema.Name, e.Module.Iface.Name, e.Name);
+            noteIn(c, e.File, requiredIf.Span, "the condition is here");
+        }
+        e.Kind            = .Proc;
+        e.Type            = Types.tInvalid;
+        e.MissingOptional = true;
+        return;
+    }
+    if ie.Kind != .PolyProc || ie.PolyProc == null {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a polymorphic procedure: the interface '%' declares one", e.Name, impl.ImplSchema.Name, e.Module.Iface.Name);
+        noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    ptmpl := ie.PolyProc;
+    ok := checkPolyMemberSignature(c, e, itmpl, ie);
+    if c.Yielded  return;
+    if ptmpl.Modify != null && ptmpl.ModifyFrom == null {
+        errorIn(c, ie.File, ptmpl.Modify.Span, "'%' in the impl '%' cannot have '#modify': only the interface '%' gives the '#modify' of its procedures", e.Name, impl.ImplSchema.Name, e.Module.Iface.Name);
+        ok = false;
+    }
+    if !ok {
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if itmpl.Modify != null {
+        ptmpl.Modify     = itmpl.Modify;
+        ptmpl.ModifyFrom = itmpl;
+    }
+    e.Kind     = .PolyProc;
+    e.PolyProc = ptmpl;
+    e.Type     = Types.tVoid;
+}
+
+checkPolyMemberSignature :: (c: *Checker, e: *Entity, itmpl: *PolyProcTemplate, ie: *Entity) -> bool {
+    ptmpl    := ie.PolyProc;
+    pt       := itmpl.Lit.Type;
+    ipt      := ptmpl.Lit.Type;
+    implName := e.Module.ImplMod.ImplSchema.Name;
+    iface    := e.Module.Iface.Name;
+
+    same := pt.Params.Count == ipt.Params.Count && pt.Results.Count == ipt.Results.Count && itmpl.PolyNames.Count == ptmpl.PolyNames.Count;
+    for i: 0..<itmpl.PolyNames.Count {
+        if !same  break;
+        same = itmpl.PolyNames[i] == ptmpl.PolyNames[i];
+    }
+    if same {
+        ieEnt := Entity.{ Kind = .PolyProc, PolyProc = itmpl };
+        it, iok := overloadParams(c, *ieEnt);
+        if c.Yielded  return false;
+        ptType, pok := overloadParams(c, ie);
+        if c.Yielded  return false;
+        if iok && pok {
+            same = it == ptType;
+        } else {
+            same = sameParamsText(e.File, pt, ie.File, ipt);
+        }
+    }
+    if !same {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' does not have the signature of the polymorphic procedure of the interface '%'", e.Name, implName, iface);
+        noteIn(c, e.File, e.Span, "the interface declares '%' here", e.Name);
+        return false;
+    }
+    ok := true;
+    for f, i: pt.Params {
+        g := ipt.Params[i];
+        if fieldName(f) != fieldName(g) || f.IsPoly != g.IsPoly {
+            errorIn(c, ie.File, g.Span, "parameter % of '%' is '%' in the impl '%' and '%' in the interface '%'", i + 1, e.Name, fieldName(g), implName, fieldName(f), iface);
+            ok = false;
+        } else if !sameDefault(c, e.File, f.DefaultValue, ie.File, g.DefaultValue) {
+            errorIn(c, ie.File, g.Span, "the default value of the parameter '%' of '%' in the impl '%' is not the one of the interface '%'", fieldName(g), e.Name, implName, iface);
+            ok = false;
+        }
+    }
+    for f, i: pt.Results {
+        g := ipt.Results[i];
+        if fieldName(f) != fieldName(g) {
+            errorIn(c, ie.File, g.Span, "result % of '%' is '%' in the impl '%' and '%' in the interface '%'", i + 1, e.Name, fieldName(g), implName, fieldName(f), iface);
+            ok = false;
+        }
+    }
+    if !ok  noteIn(c, e.File, e.Span, "the interface declares '%' here", e.Name);
+    return ok;
+}
+
+pickImplPolyProc :: (c: *Checker, ie: *Entity, e: *Entity, itmpl: *PolyProcTemplate) -> *Entity, bool {
+    oneArr := [1] *Entity.[ ie ];
+    members: [] *Entity = oneArr[0..<1];
+    if ie.Kind == .OverloadSet {
+        list, ok := resolveOverloads(c, ie.Overloads[0..<ie.Overloads.Count]);
+        if !ok  return null, false;
+        members = list;
+    }
+    itEntity := Entity.{ Kind = .PolyProc, PolyProc = itmpl };
+    it, itOk := overloadParams(c, *itEntity);
+    if c.Yielded  return null, false;
+    for m: members {
+        if m.Kind != .PolyProc || m.PolyProc == null || !samePolyPositions(*itEntity, m)  continue;
+        if !itOk {
+            if sameParamsText(e.File, itmpl.Lit.Type, m.File, m.PolyProc.Lit.Type)  return m, true;
+            continue;
+        }
+        mt, mOk := overloadParams(c, m);
+        if c.Yielded  return null, false;
+        if mOk && mt.IsVariadic == it.IsVariadic && sameTypeList(mt.Params, it.Params)  return m, true;
+    }
+    return null, true;
+}
+
+sameParamsText :: (file: *Source.SourceFile, pt: *Ast.ProcType, otherFile: *Source.SourceFile, other: *Ast.ProcType) -> bool {
+    if pt.Params.Count != other.Params.Count  return false;
+    for f, i: pt.Params {
+        g := other.Params[i];
+        if f.IsPoly != g.IsPoly || (f.Type == null) != (g.Type == null)  return false;
+        if f.Type != null && stripSpace(nodeText(file, f.Type)) != stripSpace(nodeText(otherFile, g.Type))  return false;
+    }
+    return true;
+}
+
+pickImplProc :: (c: *Checker, ie: *Entity, t: *Types.Type) -> *Entity, bool {
+    if ie.Kind != .OverloadSet {
+        return ifx ie.Type == t then ie else null, true;
+    }
+    members, ok := resolveOverloads(c, ie.Overloads[0..<ie.Overloads.Count]);
+    if !ok  return null, false;
+    for m: members {
+        if m.Kind == .Proc && m.Type == t  return m, true;
+    }
+    return null, true;
+}
+
+checkRequiredIf :: (c: *Checker, d: *Ast.Directive) -> bool, bool {
+    if d.Operand == null  return false, false;
+    x := checkExpr(c, d.Operand, Types.tBool);
+    if c.Yielded || !useAsValue(c, *x, d.Operand) || isBad(x)  return false, false;
+    if x.Mode != .Const || !Types.isBoolean(x.Type) {
+        checkError(c, d.Operand.Span, "'#required_if' needs a constant bool, such as a required constant of the interface");
+        return false, false;
+    }
+    convert(c, *x, Types.tBool, d.Operand);
+    return x.Value.BoolVal, true;
+}
+
+checkMemberSignature :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Types.Type, ie: *Entity) -> bool {
+    ipt      := ie.ProcLit.Type;
+    implName := e.Module.ImplMod.ImplSchema.Name;
+    iface    := e.Module.Iface.Name;
+    ok       := true;
+    if hasInvalidPart(t)  return false;
+
+    if ie.Type != t {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' has the type %; the interface '%' declares %", e.Name, implName, typeName(ie.Type), iface, typeName(t));
+        ok = false;
+    } else {
+        for f, i: pt.Params {
+            if i >= ipt.Params.Count  break;
+            g := ipt.Params[i];
+            if fieldName(f) != fieldName(g) {
+                errorIn(c, ie.File, g.Span, "parameter % of '%' is '%' in the impl '%' and '%' in the interface '%'", i + 1, e.Name, fieldName(g), implName, fieldName(f), iface);
+                ok = false;
+            } else if !sameDefault(c, e.File, f.DefaultValue, ie.File, g.DefaultValue) {
+                errorIn(c, ie.File, g.Span, "the default value of the parameter '%' of '%' in the impl '%' is not the one of the interface '%'", fieldName(g), e.Name, implName, iface);
+                ok = false;
+            }
+        }
+        for f, i: pt.Results {
+            if i >= ipt.Results.Count  break;
+            g := ipt.Results[i];
+            if fieldName(f) != fieldName(g) {
+                errorIn(c, ie.File, g.Span, "result % of '%' is '%' in the impl '%' and '%' in the interface '%'", i + 1, e.Name, fieldName(g), implName, fieldName(f), iface);
+                ok = false;
+            }
+        }
+        if hasProcDirective(pt, "compile_time") != hasProcDirective(ipt, "compile_time") {
+            if hasProcDirective(pt, "compile_time") {
+                errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be '#compile_time', as in the interface '%'", e.Name, implName, iface);
+            } else {
+                errorIn(c, ie.File, ie.Span, "'%' in the impl '%' cannot be '#compile_time': the interface '%' declares a procedure for runtime", e.Name, implName, iface);
+            }
+            ok = false;
+        }
+    }
+    if !ok  noteIn(c, e.File, e.Span, "the interface declares '%' here", e.Name);
+    return ok;
+}
+
+hasInvalidPart :: (t: *Types.Type) -> bool {
+    for p: t.Params {
+        x := p;
+        for x != null {
+            if x.Kind == .Invalid  return true;
+            if x.Kind != .Pointer && x.Kind != .Slice && x.Kind != .Array && x.Kind != .DynamicArray  break;
+            x = x.Elem;
+        }
+    }
+    for r: t.Results {
+        x := r;
+        for x != null {
+            if x.Kind == .Invalid  return true;
+            if x.Kind != .Pointer && x.Kind != .Slice && x.Kind != .Array && x.Kind != .DynamicArray  break;
+            x = x.Elem;
+        }
+    }
+    return false;
+}
+
+fieldName :: (f: *Ast.Field) -> string {
+    return ifx f.Name != null then f.Name.Name else "";
+}
+
+sameDefault :: (c: *Checker, fileA: *Source.SourceFile, a: *Ast.Node, fileB: *Source.SourceFile, b: *Ast.Node) -> bool {
+    if a == null || b == null  return a == b;
+    va, hasA := HM.get(c.Out.Values, a);
+    vb, hasB := HM.get(c.Out.Values, b);
+    if hasA && hasB  return constValueEqual(va, vb);
+    return stripSpace(nodeText(fileA, a)) == stripSpace(nodeText(fileB, b));
+}
+
+nodeText :: (file: *Source.SourceFile, n: *Ast.Node) -> string {
+    if file == null || n == null  return "";
+    return sliceSpan(file.Text, n.Span.Lo, n.Span.Hi);
+}
+
+stripSpace :: (s: string) -> string {
+    b: StringBuilder;
+    builderInit(*b, s.Count, TEMP);
+    for i: 0..<s.Count {
+        ch := s[i];
+        if ch != 32 && ch != 9 && ch != 13 && ch != 10 {
+            builderAppendByte(*b, ch);
+        }
+    }
+    return builderStringView(*b);
+}
+
+// f :: #signature { ... } in an impl: a procedure with the signature of the interface procedure f.
+signatureLit :: (c: *Checker, e: *Entity, sd: *Ast.Directive) -> *Ast.ProcLit {
+    existing, ok := HM.get(c.SignatureLits, sd);
+    if ok  return existing;
+
+    inst := ifx e.Module != null then e.Module.Instance else null;
+    if inst == null || e.Owner != null || e.IsFilePrivate {
+        checkError(c, sd.Span, "'#signature' is only allowed for a procedure of the interface in an impl");
+        return null;
+    }
+    if inst.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inst, e.Name);
+        return null;
+    }
+
+    pt: *Ast.ProcType;
+    me, found := HM.get(inst.ExportScope.Entities, e.Name);
+    if found && me.Kind == .OverloadSet {
+        checkError(c, sd.Span, "'%' is overloaded in the interface '%'; '#signature' is not allowed for an overloaded procedure. Write the signature", e.Name, inst.Iface.Name);
+        return null;
+    } else if found && me.Decl != null && me.Index < me.Decl.Values.Count {
+        val := me.Decl.Values[me.Index];
+        if val.Kind == .ProcType     pt = cast(*Ast.ProcType) val;
+        else if val.Kind == .ProcLit pt = (cast(*Ast.ProcLit) val).Type;
+    }
+    if pt == null {
+        checkError(c, sd.Span, "'%' is not a procedure of the interface '%'", e.Name, inst.Iface.Name);
+        return null;
+    }
+
+    sig := cast(*Ast.ProcType) Ast.cloneNode(*pt.Base, c.OutAlloc);
+    dirs: [..] *Ast.Directive;
+    dirs.Allocator = c.OutAlloc;
+    for d: sig.Directives {
+        if d.Name == "default" || d.Name == "optional" || d.Name == "required_if" || d.Name == "modify" || d.Name == "creates" || d.Name == "borrows" || d.Name == "destroys" {
+            continue;
+        }
+        arrayAdd(*dirs, d);
+    }
+    sig.Directives = dirs[0..<dirs.Count];
+    sig.Span = sd.Span;
+    for f: sig.Params {
+        f.Span = sd.Span;
+        if f.Name != null  f.Name.Span = sd.Span;
+    }
+    for f: sig.Results {
+        f.Span = sd.Span;
+        if f.Name != null  f.Name.Span = sd.Span;
+    }
+
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, sd.Span, c.OutAlloc);
+    lit.Type = sig;
+    lit.Body = sd.Block;
+    HM.set(c.SignatureLits, sd, lit);
+    return lit;
+}
+
+// #where cond; in an impl: the impl can be bound only when cond is true.
+checkWhere :: (c: *Checker, pr: PendingRun) {
+    d := pr.Directive;
+    if d.Operand == null  return;
+    x := checkExpr(c, d.Operand, Types.tBool);
+    if c.Yielded || !useAsValue(c, *x, d.Operand) || isBad(x)  return;
+    if x.Mode != .Const || !Types.isBoolean(x.Type) {
+        checkError(c, d.Operand.Span, "the condition of '#where' must be a constant bool");
+        return;
+    }
+    convert(c, *x, Types.tBool, d.Operand);
+    impl := pr.Module;
+    if x.Value.BoolVal {
+        impl.WhereTrue += 1;
+        return;
+    }
+    impl.WhereFalse = true;
+    if impl.CheckOnly != null && impl.CheckOnly.Impl == impl {
+        impl.CheckOnly.WhereFalse = true;
+        return;
+    }
+    errorIn(c, impl.ImportFile, impl.ImportDir.Span, "the impl '%' of the interface '%' cannot be bound here: its '#where' condition is false", impl.ImplSchema.Name, impl.Instance.Iface.Name);
+    noteIn(c, pr.File, d.Span, "the condition is here");
+}
+
+// #exists(name) or #exists(Module.name): a constant bool.
+checkExists :: (c: *Checker, d: *Ast.Directive) -> Operand {
+    if d.Args.Count != 1 {
+        checkError(c, d.Span, "'#exists' takes one name");
+        return invalidOp();
+    }
+    e: *Entity;
+    arg := d.Args[0];
+    if arg.Kind == .Ident {
+        id := cast(*Ast.Ident) arg;
+        res := lookup(c, c.Scope, id.Name);
+        if res.Ambiguous  return .{ Mode = .Const, Type = Types.tBool, Value = Types.constBool(true) };
+        if res.Entity == null && canWaitForName(c) {
+            yieldName(c, c.Scope, id.Name);
+            return invalidOp();
+        }
+        e = res.Entity;
+    } else if arg.Kind == .Selector {
+        sel := cast(*Ast.Selector) arg;
+        x := checkExpr(c, sel.Expr, null);
+        if c.Yielded || x.Mode == .Invalid  return invalidOp();
+        if x.Mode != .Module || sel.Field == null || sel.Field.Kind != .Ident {
+            checkError(c, arg.Span, "'#exists' takes a name or a module member, such as 'Gfx.drawMeshTasks'");
+            return invalidOp();
+        }
+        fname := (cast(*Ast.Ident) sel.Field).Name;
+        me, found := HM.get(x.Mod.ExportScope.Entities, fname);
+        if !found && canWaitForModuleMember(c, x.Mod) {
+            yieldModuleMember(c, x.Mod, fname);
+            return invalidOp();
+        }
+        if found  e = me;
+    } else {
+        checkError(c, arg.Span, "'#exists' takes a name or a module member, such as 'Gfx.drawMeshTasks'");
+        return invalidOp();
+    }
+    if e != null && e.State != .Resolved && isOptionalMember(e) {
+        if !c.FinalPass {
+            yieldEntity(c, e);
+            return invalidOp();
+        }
+    }
+    return .{ Mode = .Const, Type = Types.tBool, Value = Types.constBool(e != null && !e.MissingOptional) };
+}
+
+isOptionalMember :: (e: *Entity) -> bool {
+    if e.Module == null || e.Module.Iface == null || e.Decl == null || e.Index >= e.Decl.Values.Count  return false;
+    val := e.Decl.Values[e.Index];
+    return val.Kind == .ProcType && hasProcDirective(cast(*Ast.ProcType) val, "optional");
+}
+
+inPolyInstance :: (c: *Checker) -> bool {
+    return c.InPolySig || c.PolyStructDepth > 0 || (c.ProcInfo != null && c.ProcInfo.PolyDepth > 0);
+}
+
+// Code outside the impl uses an opaque interface type only through pointers.
+checkOpaqueUse :: (c: *Checker, t: *Types.Type, span: Source.Span) -> bool {
+    if t == null || t.OpaqueOwner == null || t.OpaqueOwner == cast(*void) c.Module || inPolyInstance(c) {
+        return true;
+    }
+    checkError(c, span, "% is an opaque type of an interface: code outside its impl can only use a pointer to it", typeName(t));
+    return false;
+}
+
+checkOpaqueArgs :: (c: *Checker, args: [] PolyArg, span: Source.Span) -> bool {
+    for arg: args {
+        if arg.IsType && !checkOpaqueUse(c, arg.Type, span)  return false;
+    }
+    return true;
+}
+
+instanceDisplayName :: (m: *Module) -> string {
+    if m == null  return "";
+    if m.ImplMod != null  return m.ImplMod.Name;
+    return m.Name;
+}
+
+polyParamInterface :: (c: *Checker, t: *Ast.Node) -> *InterfaceSchema, bool {
+    if t.Kind == .Directive {
+        if (cast(*Ast.Directive) t).Name != "interface"  return null, false;
+    } else if t.Kind != .Ident && t.Kind != .Selector {
+        return null, false;
+    }
+    op := checkExpr(c, t, null);
+    if c.Yielded || op.Mode != .Interface  return null, false;
+    return op.Iface, true;
+}
+
+checkPolyInstanceArg :: (c: *Checker, node: *Ast.Node, name: string, iface: *InterfaceSchema) -> *Module, bool {
+    op := checkExpr(c, node, null);
+    if c.Yielded || op.Mode == .Invalid  return null, false;
+    if op.Mode != .Module || op.Mod.Iface == null {
+        checkError(c, node.Span, "the parameter '$%' needs an instance of the interface '%', such as '#import \"%\"(impl = \"Name\")'", name, iface.Name, iface.Name);
+        return null, false;
+    }
+    if op.Mod.Iface != iface {
+        checkError(c, node.Span, "the parameter '$%' needs an instance of the interface '%', not of '%'", name, iface.Name, op.Mod.Iface.Name);
+        return null, false;
+    }
+    return op.Mod, true;
+}

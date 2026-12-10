@@ -1,0 +1,202 @@
+// Lifecycle directives of interface procedures: #creates, #creates(when = flag),
+// #borrows, #destroys(param) (Apache 2.0 license, see LICENSE).
+
+isLifecycleDirective :: (name: string) -> bool {
+    return name == "creates" || name == "destroys" || name == "borrows";
+}
+
+LifecycleProc :: struct {
+    Entity: *Entity;
+    Pt:     *Ast.ProcType;
+}
+
+// Checks the lifecycle directives of every interface on its first instance.
+checkLifecycleDirectives :: (c: *Checker) {
+    schemas: [..] *InterfaceSchema;
+    schemas.Allocator = TEMP;
+    slot: s64 = 0;
+    for true {
+        _, sPtr, ok := HM.nextEntry(c.InterfaceSchemas, *slot);
+        if !ok  break;
+        s := sPtr.*;
+        if s != null && s.FirstInstance != null {
+            arrayAdd(*schemas, s);
+        }
+    }
+    // Sort by entry file path for deterministic diagnostic order.
+    for i: 1..<schemas.Count {
+        key := schemas[i];
+        j := i - 1;
+        for j >= 0 && strLess(key.EntryFile.Path, schemas[j].EntryFile.Path) {
+            schemas[j + 1] = schemas[j];
+            j -= 1;
+        }
+        schemas[j + 1] = key;
+    }
+    for s: schemas {
+        checkInstanceLifecycle(c, s.FirstInstance);
+    }
+}
+
+checkInstanceLifecycle :: (c: *Checker, inst: *Module) {
+    opaque := HM.create(string, bool, 16, TEMP);
+    procs: [..] LifecycleProc;
+    procs.Allocator = TEMP;
+
+    slot: s64 = 0;
+    for true {
+        _, ePtr, ok := HM.nextEntry(inst.ExportScope.Entities, *slot);
+        if !ok  break;
+        e := ePtr.*;
+        oneArr := [1] *Entity.[ e ];
+        list: [] *Entity = oneArr[0..<1];
+        if e.Kind == .OverloadSet {
+            list = e.Overloads[0..<e.Overloads.Count];
+        }
+        for m: list {
+            if m.Decl == null || m.Owner != null || m.Index >= m.Decl.Values.Count || m.Module != inst  continue;
+            v := m.Decl.Values[m.Index];
+            if v.Kind == .StructType {
+                if !(cast(*Ast.StructType) v).HasBody  HM.set(opaque, m.Name, true);
+            } else if v.Kind == .ProcType {
+                arrayAdd(*procs, LifecycleProc.{ Entity = m, Pt = cast(*Ast.ProcType) v });
+            } else if v.Kind == .ProcLit {
+                arrayAdd(*procs, LifecycleProc.{ Entity = m, Pt = (cast(*Ast.ProcLit) v).Type });
+            }
+        }
+    }
+
+    // Sort by (file.Path, span.Lo) for deterministic diagnostics.
+    for i: 1..<procs.Count {
+        key := procs[i];
+        j := i - 1;
+        for j >= 0 && lifecycleProcBefore(key, procs[j]) {
+            procs[j + 1] = procs[j];
+            j -= 1;
+        }
+        procs[j + 1] = key;
+    }
+
+    creators   := HM.create(string, LifecycleProc, 8, TEMP);
+    destroyers := HM.create(string, LifecycleProc, 8, TEMP);
+    created: [..] string;
+    created.Allocator = TEMP;
+
+    for p: procs {
+        e    := p.Entity;
+        pt   := p.Pt;
+        file := e.File;
+        creates  := findProcDirective(pt, "creates");
+        borrows  := findProcDirective(pt, "borrows");
+        destroys := findProcDirective(pt, "destroys");
+        result   := ifx pt.Results.Count > 0 then opaquePointerName(pt.Results[0].Type, opaque) else "";
+
+        if creates != null && borrows != null {
+            Diag.error(c.Diags, file, borrows.Span, "'%' cannot have both '#creates' and '#borrows'", e.Name);
+        }
+        if result.Count > 0 && creates == null && borrows == null {
+            Diag.error(c.Diags, file, e.Span, "'%' returns a pointer to the opaque type '%': it needs '#creates' (a new object) or '#borrows' (an existing object)", e.Name, result);
+        }
+        if creates != null && result.Count == 0 {
+            Diag.error(c.Diags, file, creates.Span, "'#creates' is only for a procedure that returns a pointer to an opaque type of the interface");
+        }
+        if borrows != null && result.Count == 0 {
+            Diag.error(c.Diags, file, borrows.Span, "'#borrows' is only for a procedure that returns a pointer to an opaque type of the interface");
+        }
+        if creates != null {
+            checkCreatesArgs(c, file, creates, pt);
+            if result.Count > 0 && !HM.contains(creators, result) {
+                HM.set(creators, result, p);
+                arrayAdd(*created, result);
+            }
+        }
+        if borrows != null && borrows.Args.Count > 0 {
+            Diag.error(c.Diags, file, borrows.Args[0].Span, "'#borrows' takes no arguments");
+        }
+        if destroys != null {
+            name := destroyedType(c, file, destroys, pt, opaque);
+            if name.Count == 0  continue;
+            prev, hasPrev := HM.get(destroyers, name);
+            if hasPrev {
+                Diag.error(c.Diags, file, destroys.Span, "the opaque type '%' has more than one '#destroys' procedure", name);
+                Diag.note(c.Diags, prev.Entity.File, prev.Entity.Span, "'%' destroys it already", prev.Entity.Name);
+                continue;
+            }
+            HM.set(destroyers, name, p);
+        }
+    }
+
+    for name: created {
+        if !HM.contains(destroyers, name) {
+            p, _ := HM.get(creators, name);
+            Diag.error(c.Diags, p.Entity.File, p.Entity.Span, "'%' creates objects of the opaque type '%', but no procedure of the interface has '#destroys' for it", p.Entity.Name, name);
+        }
+    }
+}
+
+lifecycleProcBefore :: (a: LifecycleProc, b: LifecycleProc) -> bool {
+    if a.Entity.File != b.Entity.File  return strLess(a.Entity.File.Path, b.Entity.File.Path);
+    return a.Entity.Span.Lo < b.Entity.Span.Lo;
+}
+
+opaquePointerName :: (t: *Ast.Node, opaque: *HM.Map(string, bool)) -> string {
+    if t == null || t.Kind != .Unary  return "";
+    u := cast(*Ast.Unary) t;
+    if u.Op != .Star  return "";
+    base := u.Expr;
+    if base != null && base.Kind == .Call {
+        base = (cast(*Ast.Call) base).Expr;
+    }
+    if base != null && base.Kind == .Ident {
+        name := (cast(*Ast.Ident) base).Name;
+        if HM.contains(opaque, name)  return name;
+    }
+    return "";
+}
+
+checkCreatesArgs :: (c: *Checker, file: *Source.SourceFile, n: *Ast.Directive, pt: *Ast.ProcType) {
+    for a: n.Args {
+        key: *Ast.Ident;
+        val: *Ast.Node;
+        if a.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) a;
+            if fv.Name != null && fv.Name.Kind == .Ident  key = cast(*Ast.Ident) fv.Name;
+            val = fv.Value;
+        }
+        if key == null || key.Name != "when" {
+            Diag.error(c.Diags, file, a.Span, "'#creates' takes only 'when = flag', where flag is a bool result");
+            continue;
+        }
+        found := false;
+        if val != null && val.Kind == .Ident {
+            flag := cast(*Ast.Ident) val;
+            for f: pt.Results {
+                if f.Name != null && f.Name.Name == flag.Name && f.Type != null && f.Type.Kind == .Ident {
+                    if (cast(*Ast.Ident) f.Type).Name == "bool"  found = true;
+                }
+            }
+        }
+        if !found {
+            Diag.error(c.Diags, file, val.Span, "'when' names a result of type bool of the procedure");
+        }
+    }
+}
+
+destroyedType :: (c: *Checker, file: *Source.SourceFile, n: *Ast.Directive, pt: *Ast.ProcType, opaque: *HM.Map(string, bool)) -> string {
+    if n.Args.Count != 1 || n.Args[0].Kind != .Ident {
+        span := ifx n.Args.Count == 1 then n.Args[0].Span else n.Span;
+        Diag.error(c.Diags, file, span, "'#destroys' takes the name of the parameter that it destroys: '#destroys(buffer)'");
+        return "";
+    }
+    id := cast(*Ast.Ident) n.Args[0];
+    for f: pt.Params {
+        if f.Name == null || f.Name.Name != id.Name  continue;
+        name := opaquePointerName(f.Type, opaque);
+        if name.Count == 0 {
+            Diag.error(c.Diags, file, id.Span, "the parameter '%' is not a pointer to an opaque type of the interface", id.Name);
+        }
+        return name;
+    }
+    Diag.error(c.Diags, file, id.Span, "the procedure has no parameter '%'", id.Name);
+    return "";
+}

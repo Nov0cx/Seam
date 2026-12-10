@@ -209,6 +209,11 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
             return .{ Mode = .Type, Type = e.Type };
         case .Proc;
+            if e.MissingOptional {
+                implName := ifx e.Module != null && e.Module.ImplMod != null && e.Module.ImplMod.ImplSchema != null then e.Module.ImplMod.ImplSchema.Name else "";
+                checkError(c, span, "'%' is an '#optional' procedure that the impl '%' does not provide", e.Name, implName);
+                return invalidOp();
+            }
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
             return .{ Mode = .Const, Type = e.Type };
         case .Builtin;
@@ -231,6 +236,8 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             return .{ Mode = .PolyStruct, Type = Types.tVoid, PolyStruct = e.PolyStruct };
         case .PolyProc;
             return .{ Mode = .PolyProc, Type = Types.tVoid, PolyProc = e.PolyProc };
+        case .Interface;
+            return .{ Mode = .Interface, Type = Types.tVoid, Iface = e.Iface };
         case;
             return invalidOp();
     }
@@ -684,6 +691,7 @@ checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
         checkError(c, d.Span, "cannot dereference *void");
         return invalidOp();
     }
+    if !checkOpaqueUse(c, u.Elem, d.Span)  return invalidOp();
     return .{ Mode = .Var, Type = u.Elem };
 }
 
@@ -954,6 +962,7 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         }
         t := checkType(c, call.Args[0]);
         if c.Yielded || t.Kind == .Invalid  return invalidOp();
+        if !checkOpaqueUse(c, t, call.Args[0].Span)  return invalidOp();
         if !ensureTypeComplete(c, t, call.Args[0].Span)  return invalidOp();
         val := ifx b == .SizeOf then t.Size else t.Align;
         return .{ Mode = .Const, Type = Types.tS64, Value = Types.constS64(val) };
@@ -989,17 +998,37 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             checkError(c, call.Span, "'typeInfo' expects 1 argument, found %", call.Args.Count);
             return invalidOp();
         }
-        t := checkType(c, call.Args[0]);
-        if c.Yielded || t.Kind == .Invalid  return invalidOp();
+        arg0 := call.Args[0];
+        if arg0.Kind == .Ident || arg0.Kind == .Selector || (arg0.Kind == .Directive && (cast(*Ast.Directive) arg0).Name == "interface") {
+            op := checkExpr(c, arg0, null);
+            if c.Yielded || op.Mode == .Invalid  return invalidOp();
+            if op.Mode == .Interface {
+                if !completeInterfaceInfo(c, op.Iface, arg0.Span)  return invalidOp();
+                HM.set(c.Out.InterfaceInfos, arg0, InterfaceTypeInfoUse.{ Iface = op.Iface.Info });
+                return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTiInterface) };
+            }
+            if op.Mode == .Module {
+                if op.Mod.Iface == null {
+                    checkError(c, arg0.Span, "'typeInfo' takes a type, an interface or an interface instance; '%' is a module", op.Mod.Name);
+                    return invalidOp();
+                }
+                info, ok := instanceInfoOf(c, op.Mod);
+                if !ok  return invalidOp();
+                HM.set(c.Out.InterfaceInfos, arg0, InterfaceTypeInfoUse.{ Instance = info });
+                return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTiIfaceInstance) };
+            }
+        }
+        t := checkType(c, arg0);
+        if c.Yielded || t.Kind == .Invalid || !checkOpaqueUse(c, t, arg0.Span)  return invalidOp();
         if !Types.underlying(t).Complete {
             if !c.FinalPass {
                 yieldTypeComplete(c, Types.underlying(t));
                 return invalidOp();
             }
-            checkError(c, call.Args[0].Span, "cannot take typeInfo of incomplete type %", typeName(t));
+            checkError(c, arg0.Span, "cannot take typeInfo of incomplete type %", typeName(t));
             return invalidOp();
         }
-        HM.set(c.Out.TypeValues, call.Args[0], t);
+        HM.set(c.Out.TypeValues, arg0, t);
         return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTypeInfo) };
     }
     if b == .CompilerReport {
@@ -1344,6 +1373,12 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
     }
     if d.Name == "procedure_of_call" {
         return checkProcedureOfCall(c, d);
+    }
+    if d.Name == "interface" {
+        return checkInterfaceValue(c, d);
+    }
+    if d.Name == "exists" {
+        return checkExists(c, d);
     }
     if d.Name == "type_of" && d.Args.Count == 1 {
         t := checkType(c, *d.Base);

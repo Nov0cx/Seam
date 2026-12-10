@@ -14,6 +14,19 @@ Module :: struct {
     OpenProducers: s64;
     HasAddContext: bool;
     SchemaEnums:   [] SchemaEnum;
+
+    // Interface & impl state.
+    Iface:         *InterfaceSchema;
+    ImplMod:       *Module;
+    Instance:      *Module;
+    ImplSchema:    *ImplSchema;
+    ImportDir:     *Ast.Directive;
+    ImportFile:    *Source.SourceFile;
+    TypeInfo:      *InstanceInfo;
+    CheckOnly:     *CheckOnly;
+    WhereTasks:    [..] *Task;
+    WhereTrue:     s64;
+    WhereFalse:    bool;
 }
 
 ModuleParam :: struct {
@@ -21,6 +34,7 @@ ModuleParam :: struct {
     Span:       Source.Span;
     File:       *Source.SourceFile;
     Type:       *Types.Type;
+    Iface:      *InterfaceSchema;
     HasDefault: bool;
     DefaultVal: Types.ConstValue;
 }
@@ -273,25 +287,37 @@ newModule :: (c: *Checker, name: string, entryPath: string, isRoot: bool) -> *Mo
     m.IsRoot      = isRoot;
     m.ExportScope = newScope(c, c.Universe);
     m.LoadedFiles = HM.create(string, bool, 8, c.OutAlloc);
+    m.WhereTasks.Allocator = c.ScratchAlloc;
     return m;
 }
 
 // Loads all files of mod (entry file + transitive #loads) and schedules top-level tasks.
 loadModule :: (c: *Checker, mod: *Module, entryFile: *Source.SourceFile, entryRoot: *Ast.File, schema: ModuleSchema, paramValues: [] Types.ConstValue) {
+    emptyMods: [] *Module;
+    loadModuleWithMods(c, mod, entryFile, entryRoot, schema, paramValues, emptyMods);
+}
+
+loadModuleWithMods :: (c: *Checker, mod: *Module, entryFile: *Source.SourceFile, entryRoot: *Ast.File, schema: ModuleSchema, paramValues: [] Types.ConstValue, paramMods: [] *Module) {
     saved := c.Ctx;
     defer c.Ctx = saved;
 
-    // Bind module parameters as resolved constants in the module's export scope.
+    // Bind module parameters as resolved constants or interface instances in the module's export scope.
     for p, i: schema.Params {
         e := new(Entity, c.OutAlloc);
-        e.Kind   = .Const;
         e.State  = .Resolved;
         e.Name   = p.Name;
         e.Span   = p.Span;
         e.File   = p.File;
         e.Module = mod;
-        e.Type   = p.Type;
-        e.Value  = ifx i < paramValues.Count then paramValues[i] else p.DefaultVal;
+        if p.Iface != null {
+            e.Kind = .Module;
+            e.Mod  = ifx i < paramMods.Count then paramMods[i] else null;
+            e.Type = Types.tVoid;
+        } else {
+            e.Kind  = .Const;
+            e.Type  = p.Type;
+            e.Value = ifx i < paramValues.Count then paramValues[i] else p.DefaultVal;
+        }
         HM.set(mod.ExportScope.Entities, e.Name, e);
         checkCaseCollision(c, mod.ExportScope, e);
     }
@@ -318,6 +344,9 @@ drainLoadedFiles :: (c: *Checker, mod: *Module, queue: *[..] PendingFile) {
 
         fscope := newScope(c, c.Universe);
         fscope.Module = mod;
+        if mod.Instance != null {
+            arrayAdd(*fscope.Imports, mod.Instance);
+        }
         if mod.IsRoot && item.IsEntry && c.RootFileScope == null {
             c.RootFileScope = fscope;
         }
@@ -397,6 +426,21 @@ processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Sc
                     collectAddContext(c, d, mod, fscope);
                 } else if d.Name == "assert" {
                     enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                } else if d.Name == "interface" {
+                    if mod.Iface == null || !isEntry {
+                        checkError(c, d.Span, "'#interface' is only allowed as the first statement of a .smi file");
+                    }
+                } else if d.Name == "implements" {
+                    if mod.Instance == null || !isEntry {
+                        checkError(c, d.Span, "'#implements' is only allowed as the first statement of an impl entry file");
+                    }
+                } else if d.Name == "where" {
+                    if mod.Instance == null {
+                        checkError(c, d.Span, "'#where' is only allowed in an impl of an interface");
+                    } else {
+                        t := enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                        arrayAdd(*mod.WhereTasks, t);
+                    }
                 } else {
                     checkError(c, stmt.Span, "'#%' is not allowed at file scope", d.Name);
                 }
@@ -586,6 +630,10 @@ extractModuleSchema :: (c: *Checker, entryFile: *Source.SourceFile, root: *Ast.F
 }
 
 checkParamFields :: (c: *Checker, file: *Source.SourceFile, fields: [] *Ast.Field, params: *[..] ModuleParam) {
+    checkParamFieldsWithIfaces(c, file, fields, params, ParamInterfaces.{});
+}
+
+checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: [] *Ast.Field, params: *[..] ModuleParam, pi: ParamInterfaces) {
     for f: fields {
         if f.IsPoly || f.IsUsing {
             checkError(c, f.Span, "this kind of module parameter is not supported");
@@ -641,6 +689,16 @@ checkParamFields :: (c: *Checker, file: *Source.SourceFile, fields: [] *Ast.Fiel
             mp.HasDefault = true;
             mp.DefaultVal = op.Value;
         } else {
+            ifaceSchema, isIface := paramInterface(c, f.Type, pi);
+            if isIface {
+                mp.Iface = ifaceSchema;
+                mp.Type  = Types.tVoid;
+                if f.DefaultValue != null {
+                    checkError(c, f.DefaultValue.Span, "an interface parameter cannot have a default value");
+                }
+                arrayAdd(params, mp);
+                continue;
+            }
             pt := checkType(c, f.Type);
             if pt.Kind != .Invalid && !isConstParamType(pt) {
                 checkError(c, f.Type.Span, "module parameter '%' of type % is not supported yet", f.Name.Name, typeName(pt));
@@ -684,8 +742,7 @@ resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
         return null;
     }
     if isIface {
-        checkError(c, d.Span, "interface import '%' is not implemented yet", modName);
-        return null;
+        return resolveInterfaceImport(c, d, modName, entryPath);
     }
 
     entryFile, canon, loadOk := loadSourceCached(c, entryPath);
@@ -742,10 +799,18 @@ resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
 }
 
 checkImportArgs :: (c: *Checker, d: *Ast.Directive, modName: string, schema: ModuleSchema) -> [] Types.ConstValue, bool {
+    vals, _, ok := checkImportArgsWithMods(c, d, modName, schema);
+    return vals, ok;
+}
+
+checkImportArgsWithMods :: (c: *Checker, d: *Ast.Directive, modName: string, schema: ModuleSchema) -> [] Types.ConstValue, [] *Module, bool {
     nparams := schema.Params.Count;
     values   := newArray(nparams, Types.ConstValue, c.ScratchAlloc);
+    mods     := newArray(nparams, *Module, c.ScratchAlloc);
     assigned := newArray(nparams, bool, TEMP);
     allOk    := true;
+    emptyVals: [] Types.ConstValue;
+    emptyMods: [] *Module;
 
     seenNamed := false;
     posIdx: s64 = 0;
@@ -780,14 +845,15 @@ checkImportArgs :: (c: *Checker, d: *Ast.Directive, modName: string, schema: Mod
                 allOk = false;
                 continue;
             }
-            val, vok := checkModuleArgValue(c, fv.Value, schema.Params[idx]);
-            if c.Yielded {
-                empty: [] Types.ConstValue;
-                return empty, false;
-            }
+            val, modArg, vok := checkModuleArgValueWithMod(c, fv.Value, schema.Params[idx]);
+            if c.Yielded  return emptyVals, emptyMods, false;
             assigned[idx] = true;
-            if vok  values[idx] = val;
-            else    allOk = false;
+            if vok {
+                values[idx] = val;
+                mods[idx]   = modArg;
+            } else {
+                allOk = false;
+            }
             continue;
         }
 
@@ -813,14 +879,15 @@ checkImportArgs :: (c: *Checker, d: *Ast.Directive, modName: string, schema: Mod
             allOk = false;
             continue;
         }
-        val, vok := checkModuleArgValue(c, arg, schema.Params[posIdx]);
-        if c.Yielded {
-            empty: [] Types.ConstValue;
-            return empty, false;
-        }
+        val, modArg, vok := checkModuleArgValueWithMod(c, arg, schema.Params[posIdx]);
+        if c.Yielded  return emptyVals, emptyMods, false;
         assigned[posIdx] = true;
-        if vok  values[posIdx] = val;
-        else    allOk = false;
+        if vok {
+            values[posIdx] = val;
+            mods[posIdx]   = modArg;
+        } else {
+            allOk = false;
+        }
         posIdx += 1;
     }
 
@@ -828,7 +895,7 @@ checkImportArgs :: (c: *Checker, d: *Ast.Directive, modName: string, schema: Mod
         if !assigned[i] {
             if p.HasDefault {
                 values[i] = p.DefaultVal;
-            } else if p.Type.Kind == .Invalid {
+            } else if p.Iface == null && p.Type.Kind == .Invalid {
                 allOk = false;
             } else {
                 checkError(c, d.Span, "missing required module parameter '%'", p.Name);
@@ -836,30 +903,53 @@ checkImportArgs :: (c: *Checker, d: *Ast.Directive, modName: string, schema: Mod
             }
         }
     }
-    return values, allOk;
+    return values, mods, allOk;
 }
 
-checkModuleArgValue :: (c: *Checker, node: *Ast.Node, param: ModuleParam) -> Types.ConstValue, bool {
+checkModuleArgValueWithMod :: (c: *Checker, node: *Ast.Node, param: ModuleParam) -> Types.ConstValue, *Module, bool {
+    if param.Iface != null {
+        op := checkExpr(c, node, null);
+        if c.Yielded || op.Mode == .Invalid  return .{}, null, false;
+        if op.Mode != .Module || op.Mod == null || op.Mod.Iface == null {
+            checkError(c, node.Span, "parameter '%' needs an instance of the interface '%'", param.Name, param.Iface.Name);
+            return .{}, null, false;
+        }
+        if op.Mod.Iface != param.Iface {
+            checkError(c, node.Span, "parameter '%' needs an instance of the interface '%', not of '%'", param.Name, param.Iface.Name, op.Mod.Iface.Name);
+            return .{}, null, false;
+        }
+        return .{}, op.Mod, true;
+    }
     if param.Type.Kind == .Invalid {
         checkExpr(c, node, null);
-        return .{}, false;
+        return .{}, null, false;
     }
     op := checkExpr(c, node, param.Type);
-    if c.Yielded || op.Mode == .Invalid  return .{}, false;
+    if c.Yielded || op.Mode == .Invalid  return .{}, null, false;
     if op.Mode == .Const {
-        if !convert(c, *op, param.Type, node)  return .{}, false;
-        return op.Value, true;
+        if !convert(c, *op, param.Type, node)  return .{}, null, false;
+        return op.Value, null, true;
     }
     checkError(c, node.Span, "a module parameter argument must be a constant");
-    return .{}, false;
+    return .{}, null, false;
 }
 
 instanceKey :: (canon: string, params: [] ModuleParam, values: [] Types.ConstValue, allocator: Allocator) -> string {
+    emptyMods: [] *Module;
+    return instanceKeyWithMods(canon, params, values, emptyMods, allocator);
+}
+
+instanceKeyWithMods :: (canon: string, params: [] ModuleParam, values: [] Types.ConstValue, mods: [] *Module, allocator: Allocator) -> string {
     b: StringBuilder;
     builderInit(*b, canon.Count + 32, allocator);
     builderAppend(*b, canon);
     builderAppendByte(*b, 0);
     for p, i: params {
+        if p.Iface != null && i < mods.Count && mods[i] != null {
+            formatToBuilder(*b, "m:%", cast(u64) mods[i]);
+            builderAppendByte(*b, 0);
+            continue;
+        }
         v := values[i];
         if v.Kind == {
             case .Int;

@@ -1,0 +1,375 @@
+// typeInfo(#interface "X") and typeInfo(instance): InterfaceInfo and InstanceInfo metadata (Apache 2.0 license, see LICENSE).
+
+InterfaceProcKind :: enum u32 {
+    Required;
+    Default;
+    Optional;
+    CompileTime;
+}
+
+InterfaceLifecycle :: enum u32 {
+    None;
+    Creates;
+    Borrows;
+    Destroys;
+}
+
+InterfaceInfo :: struct {
+    Name:     string;
+    Params:   [] InterfaceParamInfo;
+    Procs:    [] InterfaceProcInfo;
+    Consts:   [] InterfaceConstInfo;
+    Types:    [] InterfaceTypeInfo;
+    Impls:    [] string;
+    Complete: bool;
+}
+
+InterfaceParamInfo :: struct {
+    Name:          string;
+    Type:          *Types.Type;
+    InterfaceName: string;
+}
+
+InterfaceProcInfo :: struct {
+    Name:         string;
+    Kind:         InterfaceProcKind;
+    Signature:    string;
+    ParamNames:   [] string;
+    Lifecycle:    InterfaceLifecycle;
+    LifecycleArg: string;
+    Notes:        [] Types.Note;
+    Conditional:  bool;
+    Span:         Source.Span;
+}
+
+InterfaceConstInfo :: struct {
+    Name:        string;
+    Required:    bool;
+    Text:        string;
+    Conditional: bool;
+    Span:        Source.Span;
+}
+
+InterfaceTypeInfo :: struct {
+    Name:        string;
+    Opaque:      bool;
+    Conditional: bool;
+}
+
+InstanceInfo :: struct {
+    Iface:    *InterfaceInfo;
+    ImplName: string;
+    Args:     [] InstanceArgInfo;
+    Consts:   [] *Entity;
+}
+
+InstanceArgInfo :: struct {
+    Name:  string;
+    Value: string;
+}
+
+InstanceEvent :: struct {
+    IfaceName: string;
+    ImplName:  string;
+    Args:      [] InstanceArgInfo;
+    File:      *Source.SourceFile;
+    Span:      Source.Span;
+    Instance:  *Module;
+}
+
+InstanceRecord :: struct {
+    Inst:     *Module;
+    SmiCanon: string;
+    Values:   [] Types.ConstValue;
+    Mods:     [] *Module;
+}
+
+// An instance of checkAllImplementations or implementationsOf. Its diagnostics wait here until flush.
+CheckOnly :: struct {
+    Diags:      Diag.Diagnostics;
+    SmiFile:    *Source.SourceFile;
+    Impl:       *Module;
+    WhereFalse: bool;
+    InCheckAll: bool;
+}
+
+InterfaceTypeInfoUse :: struct {
+    Iface:    *InterfaceInfo;
+    Instance: *InstanceInfo;
+}
+
+MemberLists :: struct {
+    Procs:  [..] InterfaceProcInfo;
+    Consts: [..] InterfaceConstInfo;
+    Types:  [..] InterfaceTypeInfo;
+}
+
+makeInterfaceInfo :: (c: *Checker, file: *Source.SourceFile, root: *Ast.File, name: string, dir: string, params: [] ModuleParam) -> *InterfaceInfo {
+    info := new(InterfaceInfo, c.OutAlloc);
+    info.Name = cloneString(name, c.OutAlloc);
+
+    ps := newArray(params.Count, InterfaceParamInfo, c.OutAlloc);
+    for p, i: params {
+        ps[i] = InterfaceParamInfo.{
+            Name          = p.Name,
+            Type          = ifx p.Iface == null then p.Type else null,
+            InterfaceName = ifx p.Iface != null then p.Iface.Name else "",
+        };
+    }
+    info.Params = ps;
+
+    lists: MemberLists;
+    lists.Procs.Allocator  = c.OutAlloc;
+    lists.Consts.Allocator = c.OutAlloc;
+    lists.Types.Allocator  = c.OutAlloc;
+    addMemberInfos(c, file, root.Stmts, false, *lists);
+    info.Procs  = lists.Procs[0..<lists.Procs.Count];
+    info.Consts = lists.Consts[0..<lists.Consts.Count];
+    info.Types  = lists.Types[0..<lists.Types.Count];
+
+    impls := listImpls(c, dir);
+    info.Impls = newArray(impls.Count, string, c.OutAlloc);
+    for impl, i: impls  info.Impls[i] = cloneString(impl, c.OutAlloc);
+    return info;
+}
+
+addMemberInfos :: (c: *Checker, file: *Source.SourceFile, stmts: [] *Ast.Node, conditional: bool, lists: *MemberLists) {
+    for stmt: stmts {
+        if stmt.Kind == .If {
+            s := cast(*Ast.If) stmt;
+            if !s.IsStatic  continue;
+            branches := [2] *Ast.Node.[ s.Body, s.ElseStmt ];
+            for branch: branches {
+                if branch == null  continue;
+                if branch.Kind == .Block {
+                    addMemberInfos(c, file, (cast(*Ast.Block) branch).Stmts, true, lists);
+                } else {
+                    one := [1] *Ast.Node.[ branch ];
+                    addMemberInfos(c, file, one[0..<1], true, lists);
+                }
+            }
+            continue;
+        }
+        if stmt.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) stmt;
+        if !d.IsConstant || d.Names.Count != d.Values.Count  continue;
+        for n, i: d.Names {
+            if n.Kind != .Ident  continue;
+            id := cast(*Ast.Ident) n;
+            if id.Name == "_"  continue;
+            val := d.Values[i];
+            if val.Kind == .ProcType {
+                arrayAdd(*lists.Procs, procInfoOf(c, file, id.Name, cast(*Ast.ProcType) val, false, conditional, d.Span));
+            } else if val.Kind == .ProcLit {
+                arrayAdd(*lists.Procs, procInfoOf(c, file, id.Name, (cast(*Ast.ProcLit) val).Type, true, conditional, d.Span));
+            } else if val.Kind == .StructType {
+                st := cast(*Ast.StructType) val;
+                arrayAdd(*lists.Types, InterfaceTypeInfo.{ Name = id.Name, Opaque = !st.HasBody, Conditional = conditional });
+            } else if val.Kind == .EnumType {
+                arrayAdd(*lists.Types, InterfaceTypeInfo.{ Name = id.Name, Conditional = conditional });
+            } else if val.Kind == .Directive {
+                dir := cast(*Ast.Directive) val;
+                if dir.Name == "type" {
+                    arrayAdd(*lists.Types, InterfaceTypeInfo.{ Name = id.Name, Conditional = conditional });
+                }
+            } else if val.Kind == .Ident || val.Kind == .Selector || val.Kind == .ArrayType || val.Kind == .RelativePtrType {
+                arrayAdd(*lists.Consts, InterfaceConstInfo.{ Name = id.Name, Required = true, Text = sourceTextTrim(file, val), Conditional = conditional, Span = d.Span });
+            } else if val.Kind == .Unary {
+                u := cast(*Ast.Unary) val;
+                arrayAdd(*lists.Consts, InterfaceConstInfo.{ Name = id.Name, Required = u.Op == .Star || u.Op == .Tilde, Text = sourceTextTrim(file, val), Conditional = conditional, Span = d.Span });
+            } else {
+                arrayAdd(*lists.Consts, InterfaceConstInfo.{ Name = id.Name, Text = sourceTextTrim(file, val), Conditional = conditional, Span = d.Span });
+            }
+        }
+    }
+}
+
+completeInterfaceInfo :: (c: *Checker, s: *InterfaceSchema, span: Source.Span) -> bool {
+    info := s.Info;
+    if info.Complete  return true;
+    inst := s.FirstInstance;
+    if inst == null {
+        checkError(c, span, "typeInfo of the interface '%' needs an import of it that binds an impl", s.Name);
+        return false;
+    }
+    if inst.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inst, "");
+        return false;
+    }
+    for i: 0..<info.Procs.Count {
+        p := *info.Procs[i];
+        m := memberAt(inst, p.Name, p.Span);
+        if m == null  continue;
+        if m.State != .Resolved && !c.FinalPass {
+            yieldEntity(c, m);
+            return false;
+        }
+        p.Notes = m.Notes;
+    }
+    for i: 0..<info.Consts.Count {
+        k := *info.Consts[i];
+        m := memberAt(inst, k.Name, k.Span);
+        if m == null  continue;
+        if m.State != .Resolved && !c.FinalPass {
+            yieldEntity(c, m);
+            return false;
+        }
+        req, decided := HM.get(s.RequiredConsts, k.Name);
+        if decided  k.Required = req;
+    }
+    info.Complete = true;
+    return true;
+}
+
+memberAt :: (inst: *Module, name: string, span: Source.Span) -> *Entity {
+    e, found := HM.get(inst.ExportScope.Entities, name);
+    if !found  return null;
+    if e.Kind == .OverloadSet {
+        for m: e.Overloads {
+            if m.Decl != null && m.Decl.Span.Lo == span.Lo && m.Decl.Span.Hi == span.Hi  return m;
+        }
+        return null;
+    }
+    if e.Decl != null && e.Decl.Span.Lo == span.Lo && e.Decl.Span.Hi == span.Hi  return e;
+    return null;
+}
+
+procInfoOf :: (c: *Checker, file: *Source.SourceFile, name: string, pt: *Ast.ProcType, hasBody: bool, conditional: bool, span: Source.Span) -> InterfaceProcInfo {
+    p := InterfaceProcInfo.{ Name = name, Conditional = conditional, Span = span };
+    if hasBody                                       p.Kind = .Default;
+    else if findProcDirective(pt, "compile_time") != null  p.Kind = .CompileTime;
+    else if findProcDirective(pt, "optional") != null      p.Kind = .Optional;
+
+    end := pt.Span.Hi;
+    for d: pt.Directives  if d.Span.Lo < end  end = d.Span.Lo;
+    for n: pt.Notes       if n.Span.Lo < end  end = n.Span.Lo;
+    p.Signature = trimSpace(sliceSpan(file.Text, pt.Span.Lo, end));
+
+    names := newArray(pt.Params.Count, string, c.OutAlloc);
+    for f, i: pt.Params {
+        if f.Name != null  names[i] = f.Name.Name;
+    }
+    p.ParamNames = names;
+
+    createsDir := findProcDirective(pt, "creates");
+    if createsDir != null {
+        p.Lifecycle = .Creates;
+        for a: createsDir.Args {
+            if a.Kind == .FieldValue {
+                fv := cast(*Ast.FieldValue) a;
+                if fv.Value != null && fv.Value.Kind == .Ident {
+                    p.LifecycleArg = (cast(*Ast.Ident) fv.Value).Name;
+                }
+            }
+        }
+    } else if findProcDirective(pt, "borrows") != null {
+        p.Lifecycle = .Borrows;
+    } else {
+        destroysDir := findProcDirective(pt, "destroys");
+        if destroysDir != null {
+            p.Lifecycle = .Destroys;
+            if destroysDir.Args.Count == 1 && destroysDir.Args[0].Kind == .Ident {
+                p.LifecycleArg = (cast(*Ast.Ident) destroysDir.Args[0]).Name;
+            }
+        }
+    }
+    return p;
+}
+
+sliceSpan :: (text: string, lo: u32, hi: u32) -> string {
+    l := cast(s64) lo;
+    h := cast(s64) hi;
+    if l < 0 || h < l || h > text.Count  return "";
+    return text[l..<h];
+}
+
+trimSpace :: (s: string) -> string {
+    lo: s64 = 0;
+    hi := s.Count;
+    for lo < hi && (s[lo] == 32 || s[lo] == 9 || s[lo] == 13 || s[lo] == 10)  lo += 1;
+    for hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9 || s[hi - 1] == 13 || s[hi - 1] == 10)  hi -= 1;
+    return s[lo..<hi];
+}
+
+sourceTextTrim :: (file: *Source.SourceFile, n: *Ast.Node) -> string {
+    return trimSpace(sliceSpan(file.Text, n.Span.Lo, n.Span.Hi));
+}
+
+instanceInfoOf :: (c: *Checker, inst: *Module) -> *InstanceInfo, bool {
+    if inst.TypeInfo != null  return inst.TypeInfo, true;
+    if !completeInterfaceInfo(c, inst.Iface, .{})  return null, false;
+
+    iface := inst.Iface.Info;
+    consts: [..] *Entity;
+    consts.Allocator = c.OutAlloc;
+    for ci: iface.Consts {
+        if !ci.Required  continue;
+        e, found := HM.get(inst.ExportScope.Entities, ci.Name);
+        if !found || e.Kind != .Const  continue;
+        if e.State != .Resolved {
+            if !c.FinalPass {
+                yieldEntity(c, e);
+                return null, false;
+            }
+            continue;
+        }
+        if e.Type != null && e.Type.Kind != .Invalid {
+            arrayAdd(*consts, e);
+        }
+    }
+
+    info := new(InstanceInfo, c.OutAlloc);
+    info.* = InstanceInfo.{
+        Iface    = iface,
+        ImplName = inst.ImplMod.ImplSchema.Name,
+        Args     = instanceArgs(c, inst),
+        Consts   = consts[0..<consts.Count],
+    };
+    inst.TypeInfo = info;
+    return info, true;
+}
+
+instanceArgs :: (c: *Checker, inst: *Module) -> [] InstanceArgInfo {
+    impl := inst.ImplMod;
+    args: [..] InstanceArgInfo;
+    args.Allocator = c.OutAlloc;
+    for p: inst.Iface.Params {
+        arrayAdd(*args, InstanceArgInfo.{ Name = p.Name, Value = paramValueText(c, inst, p.Name) });
+    }
+    for p: impl.ImplSchema.Params {
+        arrayAdd(*args, InstanceArgInfo.{ Name = p.Name, Value = paramValueText(c, impl, p.Name) });
+    }
+    return args[0..<args.Count];
+}
+
+paramValueText :: (c: *Checker, mod: *Module, name: string) -> string {
+    e, found := HM.get(mod.ExportScope.Entities, name);
+    if !found  return "";
+    if e.Kind == .Module && e.Mod != null {
+        return cloneString(instanceDisplayName(e.Mod), c.OutAlloc);
+    }
+    if e.Value.Kind == {
+        case .String;
+            b: StringBuilder;
+            builderInit(*b, e.Value.StringVal.Count + 2, c.OutAlloc);
+            builderAppendByte(*b, 34);
+            builderAppend(*b, e.Value.StringVal);
+            builderAppendByte(*b, 34);
+            return builderStringView(*b);
+        case .Int;
+            b: StringBuilder;
+            builderInit(*b, 24, c.OutAlloc);
+            Types.s128Write(*b, e.Value.IntVal);
+            return builderStringView(*b);
+        case .Float;
+            res: string;
+            withAllocator(c.OutAlloc) {
+                res = sprint("%", e.Value.FloatVal);
+            }
+            return res;
+        case .Bool;
+            return ifx e.Value.BoolVal then "true" else "false";
+        case;
+            return "null";
+    }
+}
