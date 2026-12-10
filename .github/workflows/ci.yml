@@ -53,13 +53,13 @@ jobs:
         id: build
         run: |
           mkdir -p build
-          odin build compiler $ODIN_FLAGS -out:build/seam$EXE -debug -vet -strict-style
+          odin build compiler-bootstrap $ODIN_FLAGS -out:build/seam$EXE -debug -vet -strict-style
 
       - name: Unit tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           failed=()
-          for package in compiler compiler/{lexer,parser,types,check,ir,lower,lir,codegen,interp,llvm,ffi,suite,fuzz}; do
+          for package in compiler-bootstrap compiler-bootstrap/{lexer,parser,types,check,ir,lower,lir,codegen,interp,comptime,workspace,llvm,ffi,suite,fuzz}; do
               echo "::group::$package"
               odin test "$package" $ODIN_FLAGS -debug || failed+=("$package")
               echo "::endgroup::"
@@ -89,9 +89,10 @@ jobs:
         run: |
           name="seam-${{ matrix.name }}"
           mkdir -p "dist/$name"
-          odin build compiler $ODIN_FLAGS -out:"dist/$name/seam$EXE" -o:speed -vet -strict-style
+          odin build compiler-bootstrap $ODIN_FLAGS -out:"dist/$name/seam$EXE" -o:speed -vet -strict-style
           cp -R runtime modules examples README.md LICENSE LICENSE-ZLIB "dist/$name/"
           cp vendor/libffi/LICENSE "dist/$name/LICENSE-libffi"
+          cp vendor/llvm/LICENSE "dist/$name/LICENSE-llvm"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then
               7z a -bso0 "$name.zip" "$name"
@@ -124,6 +125,53 @@ jobs:
             dist/*.tar.gz
           if-no-files-found: error
 
+  seam-compiler:
+    name: seam-compiler (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, runner: windows-2025 }
+          - { name: linux-x64,   runner: ubuntu-24.04 }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - run: .github/scripts/setup-llvm.sh
+      - name: Set the executable suffix
+        run: echo "EXE=${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: seam-${{ matrix.name }}
+          path: build/bootstrap-dist
+
+      - name: Unpack bootstrap compiler
+        run: |
+          mkdir -p build/bootstrap
+          if [ "$RUNNER_OS" = Windows ]; then
+              7z x -bso0 "build/bootstrap-dist/seam-${{ matrix.name }}.zip" -obuild/bootstrap
+          else
+              tar -xzf "build/bootstrap-dist/seam-${{ matrix.name }}.tar.gz" -C build/bootstrap
+          fi
+
+      - name: Build and test Seam compiler
+        run: |
+          boot="build/bootstrap/seam-${{ matrix.name }}/seam$EXE"
+          if [ ! -f compiler/Build.sm ]; then
+              echo "compiler/Build.sm not added yet; skipping Seam compiler build and tests."
+              exit 0
+          fi
+          "$boot" build compiler/Build.sm
+          "$boot" build compiler/Build.sm - test
+
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
@@ -139,4 +187,14 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: |
+          notes="$(cat <<'EOF'
+          ## Runtime requirements
+
+          Release archives contain the `seam` compiler binary, `runtime/`, `modules/`, `examples/` and license files. LLVM 23 is not bundled and must be installed on the host:
+
+          - **Windows x64**: install LLVM 23 with `clang` and `LLVM-C.dll` on `PATH`.
+          - **Linux x64**: install LLVM 23 with `clang` on `PATH` and `libLLVM-23.so` in the library path (for example `clang-23` and `llvm-23` from `apt.llvm.org`).
+          EOF
+          )"
+          gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --notes "$notes" --generate-notes --verify-tag

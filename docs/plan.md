@@ -59,7 +59,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
                                         └──── #run results, #insert ◄───┘                 (Seam backend: Seam compiler only)
 ```
 
-**Bootstrap packages** (`compiler/`, moving to `compiler-bootstrap/`, Odin, Apache 2.0)
+**Bootstrap packages** (`compiler-bootstrap/`, Odin, Apache 2.0)
 
 | Package | Role | State |
 | --- | --- | --- |
@@ -91,7 +91,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 - [x] Core types, single-file checker, Seam IR, lowering, IR verifier, IR interpreter
 - [x] LLVM backend (debug line metadata, C runtime) and `seam test-suite`
 
-## Stage B: Language phases 1 to 4 (Odin) - Done (except baseline benchmarks)
+## Stage B: Language phases 1 to 4 (Odin) - Done
 
 - [x] Infrastructure: out-of-order wait-and-resume checker, golden error tests (`tests/error`), differential fuzzer (`seam fuzz`), Lowered IR (`lir`, `codegen`), LLVM 23 C API backend, CI for Windows x64 and Linux x64
 - [x] Phase 1 (Core): modules, `#import`, `#load`, `#scope_file`, types (`switch`, `#if`, `ifx`, `using`, unions, `enum_flags`, `#no_copy`, relative pointers, dynamic arrays, slices, variadics, `Any`, `or_return`, `or_else`, `or_break`, `errdefer`), overloading (procedures and operators), generics, `#force_inline`, `#likely`/`#unlikely`/`#cold`, `#tail`, implicit context (`r13`), `Thread` and atomics, allocators, C interop (`#foreign`, `#c_variadic`, `#export`, `-build-mode dll|lib`, `#c_layout`, `#bits`), Seam ABI and C ABI (Windows x64 and System V), full LLVM debug info
@@ -113,22 +113,22 @@ Goal: rewrite the compiler in Seam using phases 1 to 4 and the standard modules.
 
 Freeze the Odin compiler as a clean, reproducible bootstrap artifact before writing the Seam compiler in `compiler/`.
 
-- [ ] Finish and record the Stage B compile-speed baseline benchmarks
-- [ ] Move `compiler/` to `compiler-bootstrap/`
-  - [ ] Update Odin package imports from `seam:compiler/...` to `seam:compiler-bootstrap/...`
-  - [ ] Update `.thor/tasks.lua`, `AGENTS.md` and helper scripts to point at `compiler-bootstrap/`
-  - [ ] Verify Windows x64 and Linux x64 (WSL) build, unit tests, `test-suite` and `check seam-sketch`
-- [ ] Update `.github/workflows/ci.yml` for the bootstrap layout and release
-  - [ ] Build and test `compiler-bootstrap/` in CI
-  - [ ] Ensure `windows-x64` and `linux-x64` produce clean release archives (`seam-windows-x64.zip`, `seam-linux-x64.tar.gz`) containing the compiler binary, `runtime/`, `modules/`, `examples/` and license files
-  - [ ] Check whether the LLVM shared library (`LLVM-C.dll` / `libLLVM-23.so`) is bundled or documented in the release notes
+- [x] Finish and record the Stage B compile-speed baseline benchmarks
+- [x] Move `compiler/` to `compiler-bootstrap/`
+  - [x] Update Odin package imports from `seam:compiler/...` to `seam:compiler-bootstrap/...`
+  - [x] Update `.thor/tasks.lua`, `AGENTS.md` and helper scripts to point at `compiler-bootstrap/`
+  - [x] Verify Windows x64 and Linux x64 (WSL) build, unit tests, `test-suite` and `check seam-sketch`
+- [x] Update `.github/workflows/ci.yml` for the bootstrap layout and release
+  - [x] Build and test `compiler-bootstrap/` in CI
+  - [x] Ensure `windows-x64` and `linux-x64` produce clean release archives (`seam-windows-x64.zip`, `seam-linux-x64.tar.gz`) containing the compiler binary, `runtime/`, `modules/`, `examples/` and license files
+  - [x] Check whether the LLVM shared library (`LLVM-C.dll` / `libLLVM-23.so`) is bundled or documented in the release notes (documented in `README.md` and release notes; LLVM 23 is not bundled because `clang` 23 is already required at runtime)
 - [ ] Create and archive the bootstrap branch and release
   - [ ] Create branch `bootstrap-end` at the verified `compiler-bootstrap/` commit and push it
   - [ ] Tag the commit (for example `v0.1.0-bootstrap`) and publish the GitHub release with the Linux x64 and Windows x64 binaries
   - [ ] Protect or archive `bootstrap-end` as the frozen Odin reference
-- [ ] Add a CI job for the Seam `compiler/` rewrite
-  - [ ] Download the bootstrap compiler (or build `compiler-bootstrap/`) in CI
-  - [ ] Build and test the Seam `compiler/` on `windows-x64` and `linux-x64` as packages are added, keeping `compiler-bootstrap/` green throughout the port
+- [x] Add a CI job for the Seam `compiler/` rewrite
+  - [x] Download the bootstrap compiler (or build `compiler-bootstrap/`) in CI
+  - [x] Build and test the Seam `compiler/` on `windows-x64` and `linux-x64` as packages are added, keeping `compiler-bootstrap/` green throughout the port
 
 ### C.1 Architecture, Seam features and algorithm translation
 
