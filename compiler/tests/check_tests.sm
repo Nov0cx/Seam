@@ -1485,3 +1485,163 @@ checkMetaprogrammingExpandCallerScopeForExpansionAndTypedCode :: () @test {
 
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
+
+checkToolingExpandExplainAndOrigins :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    // 1. expandToString: #insert, #expand macro, static #if, standalone .smi.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            FLAG :: true;
+            #if FLAG {
+                A :: 1;
+            } else {
+                A :: 2;
+            }
+            addOne :: (x: s64) -> s64 #expand {
+                return x + 1;
+            }
+            main :: () -> s64 {
+                #insert "v := 10;";
+                return addOne(v);
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Source.makeFile("expand_test.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expanded := Check.expandToString(out.Root, out, alloc);
+        expect(containsStr(expanded, "A :: 1;"));
+        expect(!containsStr(expanded, "A :: 2;"));
+        expect(containsStr(expanded, "v := 10;"));
+        expect(containsStr(expanded, "x := v;"));
+        expect(containsStr(expanded, "return x + 1;"));
+    }
+
+    // 2. expandToString on standalone .smi with ExpandSmi = true.
+    withAllocator(trackingAllocator(*tracker)) {
+        smi := #string DONE
+            #interface Foo;
+            Handle :: struct #opaque;
+            open :: () -> *Handle #creates;
+            close :: (h: *Handle) #destroys(h);
+            #insert "EXTRA :: 42;";
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Source.makeFile("Foo.smi", smi, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true, ExpandSmi = true });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expanded := Check.expandToString(out.Root, out, alloc);
+        expect(containsStr(expanded, "EXTRA :: 42;"));
+        expect(containsStr(expanded, "Handle :: struct #opaque;"));
+    }
+
+    // 3. explain-call: overload ranking, conversion cost, polymorph inference, rejected call.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            pick :: (x: s32) -> s32 { return x; }
+            pick :: (x: s64) -> s64 { return x; }
+            pick :: (x: $T) -> T { return x; }
+
+            main :: () {
+                a: s32 = 1;
+                _ = pick(a);
+                _ = pick("hi");
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Source.makeFile("explain_test.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true, ExplainCall = "pick" });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(out.Explanations.Count, cast(s64) 2);
+        report := Check.explanationsToString(out.Explanations[0..<out.Explanations.Count], "pick", alloc);
+        expect(containsStr(report, "pick(a)"));
+        expect(containsStr(report, "concrete procedure beats polymorphic"));
+        expect(containsStr(report, "T = string"));
+        expect(containsStr(report, "the only candidate that matches"));
+    }
+
+    // 4. Expansion-chain diagnostics: error inside #insert inside #expand macro.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            badMacro :: () #expand {
+                #insert "x: s32 = \"wrong\";";
+            }
+            main :: () {
+                badMacro();
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Source.makeFile("origin_test.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount >= 1);
+        text := Diag.toString(*diags, alloc);
+        expect(containsStr(text, "in '#insert' here"));
+        expect(containsStr(text, "in the expansion of 'badMacro' here"));
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+containsStr :: (haystack: string, needle: string) -> bool {
+    if needle.Count == 0  return true;
+    if needle.Count > haystack.Count  return false;
+    limit := haystack.Count - needle.Count;
+    for i: 0..=limit {
+        if haystack[i..<i + needle.Count] == needle  return true;
+    }
+    return false;
+}

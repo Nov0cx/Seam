@@ -42,7 +42,8 @@ macroOfCall :: (c: *Checker, v: *Ast.Call) -> *ProcInfo {
 // The procedure literal that callee n names, or null.
 calleeLit :: (c: *Checker, n: *Ast.Node) -> *Ast.ProcLit {
     if n == null  return null;
-    if n.Kind == .Paren  return calleeLit(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Paren    return calleeLit(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .ProcLit  return cast(*Ast.ProcLit) n;
     if n.Kind == .Ident {
         e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
         if ok && e != null && e.Kind == .Proc  return e.ProcLit;
@@ -230,6 +231,12 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             Diag.note(c.Diags, noteFile, e.Call.Span, "in the expansion of '%'", e.Name);
             e = e.Parent;
         }
+        outer := c.Origin;
+        for outer != null && outer.Kind == .Macro  outer = outer.Parent;
+        for outer != null {
+            emitOriginNote(c, outer);
+            outer = outer.Parent;
+        }
         c.ExpansionOverflow = true;
         return invalidOp();
     }
@@ -338,6 +345,8 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     savedLoops     := c.LoopDepth;
     savedLoop      := c.CurrentLoop;
     savedDefers    := c.DeferDepth;
+    savedOrigin    := pushOrigin(c, .Macro, c.File, v.Span, exp.Name);
+    expOrigin      := c.Origin;
     c.Expansion       = exp;
     c.ReturnExpansion = exp;
     c.LoopDepth       = 0;
@@ -352,11 +361,13 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     c.LoopDepth       = savedLoops;
     c.CurrentLoop     = savedLoop;
     c.DeferDepth      = savedDefers;
+    c.Origin          = savedOrigin;
 
     if c.Yielded  return invalidOp();
     if exp.Results.Count > 0 && !terminatesList(c, exp.Body, exp) {
         endSpan := Source.Span.{ Lo = ifx info.Lit.Body.Span.Hi > 0 then info.Lit.Body.Span.Hi - 1 else 0, Hi = info.Lit.Body.Span.Hi };
         Diag.error(c.Diags, info.File, endSpan, "the #expand procedure '%' does not return a value on every path", exp.Name);
+        emitOriginNotes(c, expOrigin);
     }
     if c.Diags.ErrorCount != errors {
         if c.ExpansionOverflow && depth == 1  c.ExpansionOverflow = false;

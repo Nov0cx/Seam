@@ -57,6 +57,7 @@ PendingImport :: struct {
     Module:        *Module;
     IsFilePrivate: bool;
     Suppressed:    WarningSet;
+    Origin:        *Origin;
 }
 
 PendingFile :: struct {
@@ -72,6 +73,7 @@ PendingIf :: struct {
     Module:        *Module;
     IsFilePrivate: bool;
     Suppressed:    WarningSet;
+    Origin:        *Origin;
 }
 
 // Builds the module search path list:
@@ -344,9 +346,8 @@ drainLoadedFiles :: (c: *Checker, mod: *Module, queue: *[..] PendingFile) {
 
         fscope := newScope(c, c.Universe);
         fscope.Module = mod;
-        if mod.Instance != null {
-            arrayAdd(*fscope.Imports, mod.Instance);
-        }
+        // An impl sees the parameters and members of its interface after its own names.
+        // Handled in lookup() via cur.Module.Instance when lv.First == null.
         if mod.IsRoot && item.IsEntry && c.RootFileScope == null {
             c.RootFileScope = fscope;
         }
@@ -397,6 +398,7 @@ processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Sc
                             Module        = mod,
                             IsFilePrivate = inFileScope.*,
                             Suppressed    = fileSuppressed.*,
+                            Origin        = c.Origin,
                         });
                     }
                 } else {
@@ -430,9 +432,11 @@ processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Sc
                 } else if d.Name == "add_context" {
                     collectAddContext(c, d, mod, fscope);
                 } else if d.Name == "assert" {
-                    enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                    enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.*, Origin = c.Origin });
                 } else if d.Name == "interface" {
-                    if mod.Iface == null || !isEntry {
+                    if mod.IsRoot && c.Opts.ExpandSmi && isEntry && !inStaticIf {
+                        // Allowed in standalone .smi expansion.
+                    } else if mod.Iface == null || !isEntry {
                         checkError(c, d.Span, "'#interface' is only allowed as the first statement of a .smi file");
                     }
                 } else if d.Name == "implements" {
@@ -443,7 +447,7 @@ processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Sc
                     if mod.Instance == null {
                         checkError(c, d.Span, "'#where' is only allowed in an impl of an interface");
                     } else {
-                        t := enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                        t := enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.*, Origin = c.Origin });
                         arrayAdd(*mod.WhereTasks, t);
                     }
                 } else {
@@ -461,9 +465,10 @@ processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Sc
                             Module        = mod,
                             IsFilePrivate = inFileScope.*,
                             Suppressed    = fileSuppressed.*,
+                            Origin        = c.Origin,
                         });
                     } else if d.Name == "run" {
-                        enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                        enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.*, Origin = c.Origin });
                     } else if d.Name == "insert" {
                         enqueueInsert(c, PendingInsert.{
                             Directive     = d,
@@ -473,6 +478,7 @@ processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Sc
                             IsFilePrivate = inFileScope.*,
                             InStaticIf    = inStaticIf,
                             Suppressed    = fileSuppressed.*,
+                            Origin        = c.Origin,
                         });
                     } else {
                         checkError(c, stmt.Span, "only declarations can be at file scope");

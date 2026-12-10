@@ -1,0 +1,356 @@
+// Call explanation for 'seam explain-call <file> <name>' (Apache 2.0 license, see LICENSE).
+
+ExplainBinding :: struct {
+    Name:  string;
+    Value: string;
+}
+
+ExplainModify :: struct {
+    Ran:       bool;
+    Accepted:  bool;
+    Message:   string;
+    Rewritten: [] ExplainBinding;
+}
+
+ExplainCandidate :: struct {
+    Entity:       *Entity;
+    Signature:    string;
+    IsPoly:       bool;
+    Bindings:     [] ExplainBinding;
+    Modify:       ExplainModify;
+    Matched:      bool;
+    Cost:         s64;
+    RejectReason: string;
+    Selected:     bool;
+    SelectReason: string;
+}
+
+CallExplanation :: struct {
+    Call:       *Ast.Call;
+    File:       *Source.SourceFile;
+    Span:       Source.Span;
+    CallText:   string;
+    Candidates: [] ExplainCandidate;
+    Outcome:    OverloadResult;
+}
+
+// Formats all recorded call explanations to b.
+writeExplanations :: (b: *StringBuilder, explanations: [] CallExplanation, name: string) {
+    if explanations.Count == 0 {
+        formatToBuilder(b, "no calls of '%' found\n", name);
+        return;
+    }
+    for exp, ei: explanations {
+        if ei > 0  builderAppendByte(b, 10);
+        lc := Source.lineCol(exp.File, exp.Span.Lo);
+        formatToBuilder(b, "%:%:%  %\n", exp.File.Path, lc.Line, lc.Col, exp.CallText);
+        maxSig: s64 = 0;
+        for cand: exp.Candidates {
+            if cand.Signature.Count > maxSig  maxSig = cand.Signature.Count;
+        }
+        padCol := ifx maxSig + 4 > 36 then maxSig + 4 else 36;
+        for cand: exp.Candidates {
+            formatToBuilder(b, "  %", cand.Signature);
+            if cand.Bindings.Count > 0 {
+                pad := padCol - cand.Signature.Count;
+                if pad < 2  pad = 2;
+                explainWriteSpaces(b, pad);
+                for bind, bi: cand.Bindings {
+                    if bi > 0  builderAppend(b, ", ");
+                    formatToBuilder(b, "% = %", bind.Name, bind.Value);
+                }
+                builderAppendByte(b, 10);
+                if cand.Modify.Ran {
+                    if cand.Modify.Message.Count > 0 {
+                        formatToBuilder(b, "      #modify: %, ", cand.Modify.Accepted);
+                        Lexer.writeQuoted(b, cand.Modify.Message);
+                        builderAppendByte(b, 10);
+                    } else {
+                        formatToBuilder(b, "      #modify: %\n", cand.Modify.Accepted);
+                    }
+                    if cand.Modify.Rewritten.Count > 0 {
+                        builderAppend(b, "      #modify rewrote: ");
+                        for rw, ri: cand.Modify.Rewritten {
+                            if ri > 0  builderAppend(b, ", ");
+                            formatToBuilder(b, "% = %", rw.Name, rw.Value);
+                        }
+                        builderAppendByte(b, 10);
+                    }
+                }
+                if cand.Selected {
+                    formatToBuilder(b, "      selected: %\n", cand.SelectReason);
+                } else if cand.Matched {
+                    if exp.Outcome == .Ambiguous {
+                        formatToBuilder(b, "      matched (ambiguous, cost %)\n", cand.Cost);
+                    } else {
+                        formatToBuilder(b, "      matched (not selected, cost %)\n", cand.Cost);
+                    }
+                } else if cand.RejectReason.Count > 0 {
+                    formatToBuilder(b, "      %\n", cand.RejectReason);
+                } else {
+                    builderAppend(b, "      rejected\n");
+                }
+            } else {
+                pad := padCol - cand.Signature.Count;
+                if pad < 2  pad = 2;
+                explainWriteSpaces(b, pad);
+                if cand.Selected {
+                    formatToBuilder(b, "selected: %\n", cand.SelectReason);
+                } else if cand.Matched {
+                    if exp.Outcome == .Ambiguous {
+                        formatToBuilder(b, "matched (ambiguous, cost %)\n", cand.Cost);
+                    } else {
+                        formatToBuilder(b, "matched (not selected, cost %)\n", cand.Cost);
+                    }
+                } else if cand.RejectReason.Count > 0 {
+                    formatToBuilder(b, "rejected: %\n", cand.RejectReason);
+                } else {
+                    builderAppend(b, "rejected\n");
+                }
+            }
+        }
+        if exp.Outcome == .Ambiguous {
+            builderAppend(b, "  result: ambiguous\n");
+        } else if exp.Outcome == .NoMatch {
+            builderAppend(b, "  result: no candidate matched\n");
+        }
+    }
+}
+
+explanationsToString :: (explanations: [] CallExplanation, name: string, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    defer builderFree(*b);
+    writeExplanations(*b, explanations, name);
+    return builderToString(*b, allocator);
+}
+
+// True when v is a call in the target file whose callee name matches Opts.ExplainCall.
+shouldExplainCall :: (c: *Checker, v: *Ast.Call) -> bool {
+    if c.Opts.ExplainCall.Count == 0 || c.Speculative > 0 || c.File != c.RootFile {
+        return false;
+    }
+    return callCalleeName(v.Expr) == c.Opts.ExplainCall;
+}
+
+callCalleeName :: (n: *Ast.Node) -> string {
+    cur := n;
+    for cur != null {
+        if cur.Kind == .Paren {
+            cur = (cast(*Ast.Paren) cur).Expr;
+            continue;
+        }
+        if cur.Kind == .Ident {
+            return (cast(*Ast.Ident) cur).Name;
+        }
+        if cur.Kind == .Selector {
+            sel := cast(*Ast.Selector) cur;
+            if sel.Field != null && sel.Field.Kind == .Ident {
+                return (cast(*Ast.Ident) sel.Field).Name;
+            }
+        }
+        break;
+    }
+    return "";
+}
+
+// Records or updates the explanation for v in c.Out.Explanations.
+recordExplanation :: (c: *Checker, exp: CallExplanation) {
+    for i: 0..<c.Out.Explanations.Count {
+        if c.Out.Explanations[i].Call == exp.Call {
+            c.Out.Explanations[i] = exp;
+            return;
+        }
+    }
+    arrayAdd(*c.Out.Explanations, exp);
+}
+
+// Source text of a call expression, flattened to one line.
+formatCallText :: (c: *Checker, v: *Ast.Call) -> string {
+    if c.File == null || cast(s64) v.Span.Hi > c.File.Text.Count || v.Span.Lo >= v.Span.Hi {
+        return callCalleeName(v.Expr);
+    }
+    raw := explainTrimSpace(c.File.Text[cast(s64) v.Span.Lo..<cast(s64) v.Span.Hi]);
+    return explainFlattenSpaces(raw, c.OutAlloc);
+}
+
+formatFallbackSignature :: (c: *Checker, name: string, t: *Types.Type) -> string {
+    tstr := ifx t != null then typeName(t) else "?";
+    return aprint(c.OutAlloc, "% :: %", name, tstr);
+}
+
+// Formats a candidate procedure signature for explain-call output.
+formatCandidateSignature :: (c: *Checker, e: *Entity) -> string {
+    name := displayName(e.Name);
+    pt: *Ast.ProcType;
+    file := e.File;
+    if e.Kind == .PolyProc && e.PolyProc != null {
+        pt = e.PolyProc.Lit.Type;
+        file = e.PolyProc.File;
+    } else if e.ProcLit != null {
+        pt = e.ProcLit.Type;
+    }
+    if pt != null && file != null && cast(s64) pt.Span.Hi <= file.Text.Count && pt.Span.Lo < pt.Span.Hi {
+        sig := explainTrimSpace(file.Text[cast(s64) pt.Span.Lo..<cast(s64) pt.Span.Hi]);
+        idx := explainIndexOf(sig, "#modify");
+        if idx > 0  sig = explainTrimSpace(sig[0..<idx]);
+        flat := explainFlattenSpaces(sig, TEMP);
+        return aprint(c.OutAlloc, "% :: %", name, flat);
+    }
+    if e.Type != null {
+        return aprint(c.OutAlloc, "% :: %", name, typeName(e.Type));
+    }
+    return cloneString(name, c.OutAlloc);
+}
+
+// Formats inferred polymorphic bindings for explain-call.
+formatPolyBindings :: (c: *Checker, names: [] string, args: [] PolyArg) -> [] ExplainBinding {
+    n := ifx names.Count < args.Count then names.Count else args.Count;
+    if n == 0 {
+        empty: [] ExplainBinding;
+        return empty;
+    }
+    out := newArray(n, ExplainBinding, c.OutAlloc);
+    for i: 0..<n {
+        out[i] = ExplainBinding.{
+            Name  = names[i],
+            Value = formatPolyArgValue(c, args[i]),
+        };
+    }
+    return out;
+}
+
+formatPolyArgValue :: (c: *Checker, arg: PolyArg) -> string {
+    if arg.Mod != null {
+        if arg.Mod.ImplMod != null && arg.Mod.ImplMod.ImplSchema != null {
+            return aprint(c.OutAlloc, "%.%", arg.Mod.Name, arg.Mod.ImplMod.ImplSchema.Name);
+        }
+        return cloneString(arg.Mod.Name, c.OutAlloc);
+    }
+    if arg.IsType {
+        return cloneString(typeName(arg.Type), c.OutAlloc);
+    }
+    if arg.Value.Kind == .Int {
+        b: StringBuilder;
+        builderInit(*b, 32, c.OutAlloc);
+        defer builderFree(*b);
+        Types.s128Write(*b, arg.Value.IntVal);
+        return builderToString(*b, c.OutAlloc);
+    }
+    if arg.Value.Kind == .Float {
+        return aprint(c.OutAlloc, "%", arg.Value.FloatVal);
+    }
+    if arg.Value.Kind == .Bool {
+        return ifx arg.Value.BoolVal then "true" else "false";
+    }
+    if arg.Value.Kind == .String {
+        b: StringBuilder;
+        builderInit(*b, arg.Value.StringVal.Count + 4, c.OutAlloc);
+        defer builderFree(*b);
+        Lexer.writeQuoted(*b, arg.Value.StringVal);
+        return builderToString(*b, c.OutAlloc);
+    }
+    return "?";
+}
+
+// Records inferred bindings on the active explanation candidate, if any.
+explainRecordBindings :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) {
+    if c.ActiveExplain == null  return;
+    c.ActiveExplain.Bindings = formatPolyBindings(c, tmpl.PolyNames, args);
+}
+
+// Records the #modify outcome on the active explanation candidate, if any.
+explainRecordModify :: (c: *Checker, tmpl: *PolyProcTemplate, run: *RunInfo) {
+    if c.ActiveExplain == null || run.Modify == null  return;
+    m := run.Modify;
+    rewritten: [..] ExplainBinding;
+    rewritten.Allocator = c.OutAlloc;
+    if m.Accepted {
+        n := ifx tmpl.PolyNames.Count < m.Args.Count then tmpl.PolyNames.Count else m.Args.Count;
+        for i: 0..<n {
+            if !polyArgEqual(m.Args[i], m.Out[i]) {
+                arrayAdd(*rewritten, ExplainBinding.{
+                    Name  = tmpl.PolyNames[i],
+                    Value = formatPolyArgValue(c, m.Out[i]),
+                });
+            }
+        }
+    }
+    c.ActiveExplain.Modify = ExplainModify.{
+        Ran       = true,
+        Accepted  = m.Accepted,
+        Message   = ifx m.Message.Count > 0 then cloneString(m.Message, c.OutAlloc) else "",
+        Rewritten = rewritten[0..<rewritten.Count],
+    };
+}
+
+// Computes the human-readable reason why bestI was selected among candidates.
+explainSelectReason :: (c: *Checker, candidates: [] ExplainCandidate, bestI: s64) -> string {
+    matched: s64 = 0;
+    best := candidates[bestI];
+    MAX_COST :: cast(s64) 0x7FFF_FFFF_FFFF_FFFF;
+    nextCost: s64 = MAX_COST;
+    beatPoly := false;
+    for cand, i: candidates {
+        if !cand.Matched  continue;
+        matched += 1;
+        if i == bestI  continue;
+        if cand.Cost > best.Cost && cand.Cost < nextCost  nextCost = cand.Cost;
+        if cand.Cost == best.Cost && !best.IsPoly && cand.IsPoly  beatPoly = true;
+    }
+    if matched == 1  return "the only candidate that matches";
+    if beatPoly      return "concrete procedure beats polymorphic";
+    if best.Cost == 0 && nextCost > 0 && nextCost < MAX_COST {
+        return aprint(c.OutAlloc, "exact match beats implicit conversion (cost 0 vs %)", nextCost);
+    }
+    if nextCost < MAX_COST {
+        return aprint(c.OutAlloc, "lowest conversion cost (% vs %)", best.Cost, nextCost);
+    }
+    return "selected";
+}
+
+#scope_file
+
+explainWriteSpaces :: (b: *StringBuilder, n: s64) {
+    for 0..<n  builderAppendByte(b, 32);
+}
+
+explainIsSpace :: (ch: u8) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13;
+}
+
+explainTrimSpace :: (s: string) -> string {
+    lo: s64 = 0;
+    hi := s.Count;
+    for lo < hi && explainIsSpace(s[lo])  lo += 1;
+    for hi > lo && explainIsSpace(s[hi - 1])  hi -= 1;
+    return s[lo..<hi];
+}
+
+explainFlattenSpaces :: (raw: string, allocator: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, raw.Count + 8, allocator);
+    defer builderFree(*b);
+    prevSpace := false;
+    for i: 0..<raw.Count {
+        ch := raw[i];
+        if ch == 10 || ch == 13 || ch == 9  ch = 32;
+        if ch == 32 {
+            if prevSpace  continue;
+            prevSpace = true;
+        } else {
+            prevSpace = false;
+        }
+        builderAppendByte(*b, ch);
+    }
+    return builderToString(*b, allocator);
+}
+
+explainIndexOf :: (s: string, sub: string) -> s64 {
+    if sub.Count == 0 || sub.Count > s.Count  return -1;
+    limit := s.Count - sub.Count;
+    for i: 0..=limit {
+        if s[i..<i + sub.Count] == sub  return i;
+    }
+    return -1;
+}

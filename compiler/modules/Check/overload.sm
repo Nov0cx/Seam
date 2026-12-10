@@ -236,6 +236,19 @@ beginTrial :: (c: *Checker, call: *Ast.Call) -> Trial {
 endTrial :: (c: *Checker, t: Trial) -> bool, s64 {
     ok   := c.Diags.ErrorCount == t.ErrCount;
     cost := c.TrialCost;
+    if !ok && c.ActiveExplain != null {
+        if c.ActiveExplain.Modify.Ran && !c.ActiveExplain.Modify.Accepted {
+            c.ActiveExplain.RejectReason = "rejected by #modify";
+        } else {
+            for i: t.ListLen..<c.Diags.List.Count {
+                d := c.Diags.List[i];
+                if d.Severity == .Error {
+                    c.ActiveExplain.RejectReason = cloneString(d.Message, c.OutAlloc);
+                    break;
+                }
+            }
+        }
+    }
     c.Speculative -= 1;
     c.TrialCall = t.Call;
     c.TrialCost = t.Cost;
@@ -268,12 +281,28 @@ isSymmetric :: (m: *Entity) -> bool {
 // Tries every member on the call. The lowest conversion cost wins, then a concrete procedure over a polymorphic one.
 pickOverload :: (c: *Checker, v: *Ast.Call, members: [] *Entity, onlySymmetric := false) -> *Entity, OverloadResult, [] *Entity {
     empty: [] *Entity;
-    oks   := newArray(members.Count, bool, TEMP);
-    costs := newArray(members.Count, s64, TEMP);
+    oks     := newArray(members.Count, bool, TEMP);
+    costs   := newArray(members.Count, s64, TEMP);
+    explain := !onlySymmetric && shouldExplainCall(c, v);
+    cands: [] ExplainCandidate;
+    if explain  cands = newArray(members.Count, ExplainCandidate, c.OutAlloc);
     bestI: s64 = -1;
     for m, i: members {
         if onlySymmetric && !isSymmetric(m)  continue;
+        if explain {
+            cands[i] = ExplainCandidate.{
+                Entity    = m,
+                Signature = formatCandidateSignature(c, m),
+                IsPoly    = m.Kind == .PolyProc,
+            };
+            c.ActiveExplain = *cands[i];
+        }
         ok, cost := tryOverload(c, v, m);
+        if explain {
+            c.ActiveExplain  = null;
+            cands[i].Matched = ok;
+            cands[i].Cost    = cost;
+        }
         oks[i]   = ok;
         costs[i] = cost;
         if c.Yielded  return null, .NoMatch, empty;
@@ -282,7 +311,19 @@ pickOverload :: (c: *Checker, v: *Ast.Call, members: [] *Entity, onlySymmetric :
             bestI = i;
         }
     }
-    if bestI < 0  return null, .NoMatch, empty;
+    if bestI < 0 {
+        if explain {
+            recordExplanation(c, CallExplanation.{
+                Call       = v,
+                File       = c.File,
+                Span       = v.Span,
+                CallText   = formatCallText(c, v),
+                Candidates = cands,
+                Outcome    = .NoMatch,
+            });
+        }
+        return null, .NoMatch, empty;
+    }
 
     best := members[bestI];
     bestCost := costs[bestI];
@@ -294,7 +335,29 @@ pickOverload :: (c: *Checker, v: *Ast.Call, members: [] *Entity, onlySymmetric :
         }
     }
     if tied.Count > 1 {
+        if explain {
+            recordExplanation(c, CallExplanation.{
+                Call       = v,
+                File       = c.File,
+                Span       = v.Span,
+                CallText   = formatCallText(c, v),
+                Candidates = cands,
+                Outcome    = .Ambiguous,
+            });
+        }
         return best, .Ambiguous, tied[0..<tied.Count];
+    }
+    if explain {
+        cands[bestI].Selected     = true;
+        cands[bestI].SelectReason = explainSelectReason(c, cands, bestI);
+        recordExplanation(c, CallExplanation.{
+            Call       = v,
+            File       = c.File,
+            Span       = v.Span,
+            CallText   = formatCallText(c, v),
+            Candidates = cands,
+            Outcome    = .Ok,
+        });
     }
     return best, .Ok, empty;
 }
@@ -422,8 +485,14 @@ resolveConstProcLit :: (c: *Checker, n: *Ast.Node) -> *Ast.ProcLit {
 checkProcedureOfCall :: (c: *Checker, d: *Ast.Directive) -> Operand {
     if d.Operand == null || d.Operand.Kind != .Call  return invalidOp();
     call := cast(*Ast.Call) d.Operand;
+    errBefore := c.Diags.ErrorCount;
     res := checkCall(c, call, null);
-    if c.Yielded || res.Mode == .Invalid  return invalidOp();
+    if c.Yielded  return invalidOp();
+    if (res.Mode == .Invalid || c.Diags.ErrorCount > errBefore) && canWaitForName(c) {
+        yieldName(c, c.Scope, callCalleeName(call.Expr));
+        return invalidOp();
+    }
+    if res.Mode == .Invalid  return invalidOp();
     lit := calledProcLit(c, call);
     if lit == null {
         checkError(c, call.Expr.Span, "'#procedure_of_call' needs a call of a procedure constant");

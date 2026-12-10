@@ -6,6 +6,7 @@ Diag    :: #import "Diag";
 Lexer   :: #import "Lexer";
 Ast     :: #import "Ast";
 Parser  :: #import "Parser";
+Check   :: #import "Check";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
 
@@ -16,6 +17,13 @@ commands:
     tokens <file>       print the tokens of a file
     parse <file>        print the syntax tree of a file
     check <file|dir>    parse files and report errors; a directory means all .sm and .smi files below it
+    typecheck <file>    parse and type check a program
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    expand <file>       print a program or interface (.smi) after #insert and macros
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    explain-call <file> <name>
+                        explain overload resolution, polymorph inference and #modify for each call of <name>
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
 
 common flags:
     -timings            print time per compiler phase to stderr
@@ -54,7 +62,18 @@ Timings :: struct {
     LoadNs:  s64;
     LexNs:   s64;
     ParseNs: s64;
+    CheckNs: s64;
     TotalNs: s64;
+}
+
+ProgramArgs :: struct {
+    Path:             string;
+    Name:             string; // explain-call only
+    ModulePaths:      [] string;
+    LibraryPaths:     [] string;
+    NoWarnings:       bool;
+    WarningsAsErrors: bool;
+    Timings:          bool;
 }
 
 eprint :: (format: string, args: ..Any) {
@@ -131,6 +150,43 @@ runDriver :: () -> s32 {
         checked := checkFiles(opts.Path, *diags, *timings, arenaAlloc);
         if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
         if !checked  return 1;
+    } else if command == "typecheck" || command == "expand" || command == "explain-call" {
+        pargs, ok := parseProgramArgs(command, args[2..<args.Count], command == "explain-call", arenaAlloc);
+        if !ok  return 2;
+        timings.Enabled = pargs.Timings;
+        if timings.Enabled  totalStart = OSClock.now();
+
+        file, loaded := loadTimed(pargs.Path, *timings, arenaAlloc);
+        if !loaded  return 1;
+
+        root := parseTimed(file, *diags, *timings, arenaAlloc);
+        if diags.ErrorCount == 0 {
+            checkStart: s64 = ifx timings.Enabled then OSClock.now() else 0;
+            copts := Check.Options.{
+                ModulePaths      = pargs.ModulePaths,
+                LibraryPaths     = pargs.LibraryPaths,
+                NoWarnings       = pargs.NoWarnings,
+                WarningsAsErrors = pargs.WarningsAsErrors,
+                ExpandSmi        = command == "expand" && hasSuffix(pargs.Path, ".smi"),
+                ExplainCall      = ifx command == "explain-call" then pargs.Name else "",
+            };
+            checked := Check.checkFile(OSFS, file, root, *diags, arenaAlloc, copts);
+            defer Check.destroy(checked);
+            if timings.Enabled  timings.CheckNs += OSClock.now() - checkStart;
+
+            if command == "expand" && diags.ErrorCount == 0 {
+                eb: StringBuilder;
+                builderInit(*eb, file.Text.Count * 2 + 64, arenaAlloc);
+                Check.writeExpanded(*eb, checked.Root, checked);
+                writeStdout(builderStringView(*eb));
+            } else if command == "explain-call" {
+                eb: StringBuilder;
+                builderInit(*eb, 256, arenaAlloc);
+                Check.writeExplanations(*eb, checked.Explanations[0..<checked.Explanations.Count], pargs.Name);
+                writeStdout(builderStringView(*eb));
+            }
+        }
+        if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
     } else {
         eprint("error: unknown command '%'\n\n%\n", command, USAGE);
         return 2;
@@ -165,6 +221,66 @@ parsePathArgs :: (command: string, args: [] string, allocator: Allocator) -> Pat
         return opts, 2;
     }
     return opts, -1;
+}
+
+parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator: Allocator) -> ProgramArgs, bool {
+    out: ProgramArgs;
+    modPaths: [..] string;
+    modPaths.Allocator = allocator;
+    libPaths: [..] string;
+    libPaths.Allocator = allocator;
+
+    i: s64 = 0;
+    for i < args.Count {
+        a := args[i];
+        if a == "-module-path" {
+            if i + 1 >= args.Count {
+                eprint("error: -module-path requires a directory\n");
+                return out, false;
+            }
+            arrayAdd(*modPaths, args[i + 1]);
+            i += 2;
+        } else if a == "-library-path" {
+            if i + 1 >= args.Count {
+                eprint("error: -library-path requires a directory\n");
+                return out, false;
+            }
+            arrayAdd(*libPaths, args[i + 1]);
+            i += 2;
+        } else if a == "-Werror" {
+            out.WarningsAsErrors = true;
+            i += 1;
+        } else if a == "-no-warnings" {
+            out.NoWarnings = true;
+            i += 1;
+        } else if a == "-timings" {
+            out.Timings = true;
+            i += 1;
+        } else if a.Count > 0 && a[0] == 45 { // '-'
+            eprint("error: unknown flag '%' for '%'\n", a, command);
+            return out, false;
+        } else if out.Path.Count == 0 {
+            out.Path = a;
+            i += 1;
+        } else if needName && out.Name.Count == 0 {
+            out.Name = a;
+            i += 1;
+        } else {
+            eprint("error: unexpected argument '%' for '%'\n", a, command);
+            return out, false;
+        }
+    }
+    if out.Path.Count == 0 {
+        eprint("error: '%' requires an input file\n", command);
+        return out, false;
+    }
+    if needName && out.Name.Count == 0 {
+        eprint("error: 'explain-call' requires a procedure name\n");
+        return out, false;
+    }
+    out.ModulePaths  = modPaths[0..<modPaths.Count];
+    out.LibraryPaths = libPaths[0..<libPaths.Count];
+    return out, true;
 }
 
 loadTimed :: (path: string, timings: *Timings, allocator: Allocator) -> *Source.SourceFile, bool {
@@ -282,11 +398,13 @@ writeTimings :: (t: *Timings) {
     loadMs  := cast(f64) t.LoadNs  / 1_000_000.0;
     lexMs   := cast(f64) t.LexNs   / 1_000_000.0;
     parseMs := cast(f64) t.ParseNs / 1_000_000.0;
+    checkMs := cast(f64) t.CheckNs / 1_000_000.0;
     totalMs := cast(f64) t.TotalNs / 1_000_000.0;
     eprint("timings (% file(s)):\n", t.Files);
     eprint("  load:  % ms\n", loadMs);
     eprint("  lex:   % ms\n", lexMs);
     eprint("  parse: % ms\n", parseMs);
+    if t.CheckNs > 0  eprint("  check: % ms\n", checkMs);
     eprint("  total: % ms\n", totalMs);
 }
 

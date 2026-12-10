@@ -131,6 +131,15 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
                 }
                 levelAdd(c, *lv, me, own = true);
             }
+            if cur.Module.Instance != null && lv.First == null {
+                ie, hasIe := HM.get(cur.Module.Instance.ExportScope.Entities, name);
+                if hasIe {
+                    if !isOverloadable(ie) {
+                        return .{ Entity = ie };
+                    }
+                    levelAdd(c, *lv, ie, own = true);
+                }
+            }
             for m: cur.Imports {
                 ie, hasIe := HM.get(m.ExportScope.Entities, name);
                 if hasIe {
@@ -200,6 +209,7 @@ newEntity :: (c: *Checker, kind: EntityKind, name: *Ast.Ident) -> *Entity {
     e.File               = c.File;
     e.Module             = c.Module;
     e.SuppressedWarnings = c.SuppressedWarnings;
+    e.Origin             = c.Origin;
     if HM.count(c.ImplicitIdents) > 0 {
         isImpl, _ := HM.get(c.ImplicitIdents, name);
         if isImpl  e.Implicit = true;
@@ -241,8 +251,10 @@ declareDecl :: (c: *Checker, d: *Ast.Decl, add := true, topLevel := false) -> []
                     }
                 } else if val.Kind == .ProcType {
                     pt := cast(*Ast.ProcType) val;
-                    if hasProcDirective(pt, "foreign") {
+                    if hasProcDirective(pt, "foreign") || hasProcDirective(pt, "compiler") {
                         kind = .Proc;
+                    } else if hasProcDirective(pt, "intrinsic") {
+                        kind = .Builtin;
                     } else {
                         kind = .Type;
                     }
@@ -288,6 +300,7 @@ resolveTopEntity :: (c: *Checker, e: *Entity) {
     c.DeferDepth         = 0;
     c.HasContext         = false;
     c.SuppressedWarnings = e.SuppressedWarnings;
+    c.Origin             = e.Origin;
 
     prevActive := c.ActiveEntity;
     c.ActiveEntity = e;
@@ -325,6 +338,51 @@ resolveLocalEntity :: (c: *Checker, e: *Entity) {
     }
     e.State = .Resolved;
     checkDuplicateOverload(c, e);
+}
+
+isConstDefaultNode :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if HM.contains(c.Out.Values, n) || HM.contains(c.Out.TypeValues, n)  return true;
+    if n.Kind == .BasicLit && (cast(*Ast.BasicLit) n).TokKind == .Null  return true;
+    if n.Kind == .Paren  return isConstDefaultNode(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Ifx {
+        v := cast(*Ast.Ifx) n;
+        if v.IsStatic {
+            taken, ok := HM.get(c.Out.StaticIfs, n);
+            if ok  return isConstDefaultNode(c, ifx taken then v.ThenExpr else v.ElseExpr);
+        }
+        return false;
+    }
+    if n.Kind == .ProcLit  return true;
+    if n.Kind == .Ident {
+        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
+        return ok && e != null && ((e.Kind == .Const && e.Run == null) || e.Kind == .Proc);
+    }
+    if n.Kind == .Selector {
+        e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) n);
+        return ok && e != null && ((e.Kind == .Const && e.Run == null) || e.Kind == .Proc);
+    }
+    if n.Kind == .CompoundLit {
+        cl := cast(*Ast.CompoundLit) n;
+        for elem: cl.Elems {
+            val := elem;
+            if elem != null && elem.Kind == .FieldValue {
+                val = (cast(*Ast.FieldValue) elem).Value;
+            }
+            if !isConstDefaultNode(c, val)  return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+isAggregateConst :: (c: *Checker, n: *Ast.Node, t: *Types.Type) -> bool {
+    if t == null  return false;
+    u := Types.underlying(t);
+    if u.Kind == .Struct || u.Kind == .Union || u.Kind == .Array {
+        return isConstDefaultNode(c, n);
+    }
+    return false;
 }
 
 resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
@@ -430,6 +488,16 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 e.Kind       = .PolyStruct;
                 e.PolyStruct = tmpl;
                 e.Type       = Types.tVoid;
+                HM.set(c.Out.PolyStructs, st, tmpl);
+                return;
+            }
+            if !st.HasBody && c.Opts.ExpandSmi && c.Module != null && c.Module.IsRoot {
+                t := ifx st.IsUnion then Types.newUnion(*c.Out.Table, e.Name) else Types.newStruct(*c.Out.Table, e.Name);
+                t.OpaqueOwner = cast(*void) c.Module;
+                t.File = c.File;
+                t.Span = e.Span;
+                e.Kind = .Type;
+                e.Type = t;
                 return;
             }
             t := checkStructType(c, st, e.Name, e.IsFilePrivate);
@@ -477,6 +545,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             }
             info := registerProcLit(c, lit, e.Name);
             if c.Yielded  return;
+            checkExportedReturnTypes(c, e, lit.Type, info.Type);
             e.Kind    = .Proc;
             e.ProcLit = lit;
             e.Type    = info.Type;
@@ -534,6 +603,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 }
                 info := registerProcLit(c, lit, e.Name);
                 if c.Yielded  return;
+                checkExportedReturnTypes(c, e, lit.Type, info.Type);
                 e.Kind    = .Proc;
                 e.ProcLit = lit;
                 e.Type    = info.Type;
@@ -559,7 +629,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 e.Type    = Types.tVoid;
                 return;
             }
-            if dir.Name == "type" && dir.Flag && dir.Operand != null {
+            if dir.Name == "type" && dir.Operand != null {
                 base := checkType(c, dir.Operand);
                 if c.Yielded  return;
                 if base.Kind == .Invalid {
@@ -567,17 +637,46 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                     e.Type = Types.tInvalid;
                     return;
                 }
-                dt := Types.newDistinct(*c.Out.Table, e.Name, base);
-                dt.IsFilePrivate = e.IsFilePrivate;
-                dt.File          = e.File;
-                dt.Span          = e.Span;
-                e.Kind = .Type;
-                e.Type = dt;
+                if dir.Flag {
+                    if base == Types.tVoid {
+                        checkError(c, dir.Operand.Span, "cannot make a distinct type from void");
+                        e.Kind = .Type;
+                        e.Type = Types.tInvalid;
+                        return;
+                    }
+                    dt := Types.newDistinct(*c.Out.Table, e.Name, base);
+                    dt.IsFilePrivate = e.IsFilePrivate;
+                    dt.File          = e.File;
+                    dt.Span          = e.Span;
+                    e.Kind = .Type;
+                    e.Type = dt;
+                } else {
+                    e.Kind = .Type;
+                    e.Type = base;
+                }
                 return;
             }
         }
         if valNode.Kind == .ProcType {
             pt := cast(*Ast.ProcType) valNode;
+            if c.Opts.ExpandSmi && c.Module != null && c.Module.IsRoot {
+                procTy := checkProcType(c, pt, isDef = true);
+                if c.Yielded  return;
+                lit := Ast.newNode(Ast.ProcLit, .ProcLit, pt.Span, c.OutAlloc);
+                lit.Type = pt;
+                e.Kind = .Proc;
+                e.ProcLit = lit;
+                e.Type = procTy;
+                return;
+            }
+            if hasProcDirective(pt, "compiler") {
+                resolveCompilerProc(c, e, pt, explicitType);
+                return;
+            }
+            if hasProcDirective(pt, "intrinsic") {
+                resolveIntrinsicProc(c, e, pt);
+                return;
+            }
             if hasProcDirective(pt, "foreign") {
                 info := registerForeignProc(c, pt, e.Name);
                 if c.Yielded  return;
@@ -615,6 +714,18 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             e.Type  = Types.tVoid;
             return;
         }
+        if op.Mode == .PolyProc {
+            e.Kind     = .PolyProc;
+            e.PolyProc = op.PolyProc;
+            e.Type     = Types.tVoid;
+            return;
+        }
+        if op.Mode == .PolyStruct {
+            e.Kind       = .PolyStruct;
+            e.PolyStruct = op.PolyStruct;
+            e.Type       = Types.tVoid;
+            return;
+        }
         if op.Mode != .Const {
             run := runDataOf(c.Out, valNode);
             if run != null {
@@ -627,7 +738,22 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 e.Run  = run;
                 return;
             }
-            checkError(c, valNode.Span, "the value of a constant must be a constant expression");
+            if valNode.Kind == .Directive && (cast(*Ast.Directive) valNode).Name == "procedure_of_call" {
+                lit, hasLit := HM.get(c.Out.ProcOfCall, cast(*Ast.Directive) valNode);
+                if hasLit && lit != null {
+                    e.Kind    = .Proc;
+                    e.ProcLit = lit;
+                    e.Type    = op.Type;
+                    return;
+                }
+            }
+            if isAggregateConst(c, valNode, op.Type) {
+                e.Kind      = .Const;
+                e.Type      = ifx explicitType != null then explicitType else op.Type;
+                e.Aggregate = true;
+                return;
+            }
+            checkError(c, valNode.Span, "the value of a constant must be known at compile time");
             e.Type = Types.tInvalid;
             return;
         }
@@ -646,7 +772,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     // Variable declaration: a := expr or a : T = expr.
     op := checkExpr(c, valNode, explicitType);
     if c.Yielded  return;
-    if topLevel && op.Mode != .Const && !isBad(op) {
+    if topLevel && op.Mode != .Const && !isBad(op) && !isAggregateConst(c, valNode, op.Type) {
         if !runGlobalInit(c, e, valNode, *op) {
             if !c.Yielded  e.Type = ifx explicitType != null then explicitType else Types.tInvalid;
             return;
@@ -887,7 +1013,11 @@ checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.F
                 dir := cast(*Ast.Directive) es.Expr;
                 if dir.Name == "insert" {
                     nodes, ok := insertCode(c, dir, expr = false);
-                    if ok  checkStructMembers(c, nodes, fields, defaults, usedNames, isUnion);
+                    if ok {
+                        savedOrigin := pushOrigin(c, .Insert, c.File, dir.Span);
+                        checkStructMembers(c, nodes, fields, defaults, usedNames, isUnion);
+                        c.Origin = savedOrigin;
+                    }
                     if c.Yielded  return;
                     continue;
                 }
@@ -898,6 +1028,24 @@ checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.F
             if u.Stmt != null && u.Stmt.Kind == .Decl {
                 checkStructFieldDecl(c, cast(*Ast.Decl) u.Stmt, fields, defaults, usedNames, isUnion, isUsing = true);
                 if c.Yielded  return;
+            } else if u.Stmt != null && u.Stmt.Kind == .ExprStmt {
+                es := cast(*Ast.ExprStmt) u.Stmt;
+                ft := checkType(c, es.Expr);
+                if c.Yielded  return;
+                if ft.Kind != .Invalid {
+                    if !ensureTypeComplete(c, ft, es.Expr.Span)  return;
+                    checkOpaqueUse(c, ft, es.Expr.Span);
+                    if !isUsingTargetType(ft) {
+                        checkError(c, u.Span, "'using' requires a struct, union or pointer to struct, found %", typeName(ft));
+                    } else {
+                        fieldName := ifx ft.Name.Count > 0 then ft.Name else "_";
+                        arrayAdd(fields, Types.Field.{
+                            Name    = fieldName,
+                            Type    = ft,
+                            IsUsing = true,
+                        });
+                    }
+                }
             } else {
                 checkError(c, m.Span, "'using' in a struct must be followed by a field declaration");
             }
@@ -975,7 +1123,7 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
             if !ensureTypeComplete(c, ft, d.Type.Span)  return;
             checkOpaqueUse(c, ft, d.Type.Span);
         }
-    } else if d.HasValues && d.Values.Count == 1 {
+    } else if d.HasValues && (d.Values.Count == 1 || d.Values.Count == d.Names.Count) {
         op := checkExpr(c, d.Values[0], null);
         if c.Yielded  return;
         if !isBad(op) {
@@ -1076,6 +1224,9 @@ checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate :=
     nextVal := ifx et.IsFlags then Types.s128FromS64(1) else Types.s128FromS64(0);
     maxBits := backing.Size * 8;
 
+    openScope(c);
+    defer closeScope(c);
+
     for m: et.Members {
         mName := "";
         mSpan := m.Span;
@@ -1143,6 +1294,17 @@ checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate :=
             }
         }
         arrayAdd(*members, Types.EnumMember.{ Name = mName, Value = val, Notes = memberNotes });
+        me := new(Entity, c.OutAlloc);
+        me.Kind   = .Const;
+        me.State  = .Resolved;
+        me.Name   = mName;
+        me.Span   = mSpan;
+        me.File   = c.File;
+        me.Module = c.Module;
+        me.Type   = Types.tUntypedInt;
+        me.Value  = Types.constInt(val);
+        me.Used   = true;
+        HM.set(c.Scope.Entities, mName, me);
         if et.IsFlags {
             if Types.s128IsZero(val) {
                 nextVal = Types.s128FromS64(1);
@@ -1183,6 +1345,7 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
     info.Scope              = c.Scope;
     info.Module             = c.Module;
     info.SuppressedWarnings = c.SuppressedWarnings;
+    info.Origin             = c.Origin;
     info.TailParams.Allocator   = c.OutAlloc;
     info.UsingAliases.Allocator = c.OutAlloc;
     info.Locals.Allocator       = c.OutAlloc;
@@ -1239,6 +1402,119 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
         info.BodyState = .Done;
     }
     return info;
+}
+
+checkExportedReturnTypes :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, procTy: *Types.Type) {
+    if e.IsFilePrivate || e.Owner != null || procTy == null || procTy.Kind != .Proc  return;
+    for res, i: procTy.Results {
+        priv := findFilePrivateType(c, res);
+        if priv == null  continue;
+        span := ifx i < pt.Results.Count then pt.Results[i].Span else pt.Span;
+        checkError(c, span, "exported procedure cannot return #scope_file type '%'", typeName(priv));
+    }
+}
+
+findFilePrivateType :: (c: *Checker, t: *Types.Type) -> *Types.Type {
+    if t == null || t.Kind == .Invalid  return null;
+    if t.IsFilePrivate  return t;
+    if t.Kind == .Pointer || t.Kind == .RelativePtr || t.Kind == .Slice || t.Kind == .DynamicArray || t.Kind == .Array {
+        return findFilePrivateType(c, t.Elem);
+    }
+    if t.Kind == .Proc {
+        for p: t.Params {
+            priv := findFilePrivateType(c, p);
+            if priv != null  return priv;
+        }
+        for r: t.Results {
+            priv := findFilePrivateType(c, r);
+            if priv != null  return priv;
+        }
+        return null;
+    }
+    if t.Kind == .Struct || t.Kind == .Union {
+        origin, hasOrigin := HM.get(c.PolyStructOrigins, t);
+        if hasOrigin {
+            for arg: origin.Args {
+                if arg.IsType {
+                    priv := findFilePrivateType(c, arg.Type);
+                    if priv != null  return priv;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+lookupCompilerProc :: (name: string, paramCount: s64) -> CompilerProcId {
+    if name == "compilerCreateWorkspace" && paramCount == 1  return .CreateWorkspace;
+    if name == "getCurrentWorkspace"     && paramCount == 0  return .CurrentWorkspace;
+    if name == "getBuildOptions"         && paramCount == 1  return .GetBuildOptions;
+    if name == "setBuildOptions"         && paramCount == 2  return .SetBuildOptions;
+    if name == "setBuildOptionsDc"       && paramCount == 1  return .SetBuildOptionsDc;
+    if name == "addBuildFile"            && paramCount == 2  return .AddBuildFile;
+    if name == "addBuildString"          && paramCount == 2  return .AddBuildString;
+    if name == "compilerBeginIntercept"  && paramCount == 1  return .BeginIntercept;
+    if name == "compilerEndIntercept"    && paramCount == 1  return .EndIntercept;
+    if name == "compilerWaitForMessage"  && paramCount == 0  return .WaitForMessage;
+    if name == "checkAllImplementations" && paramCount == 1  return .CheckAllImpls;
+    if name == "implementationsOf"       && paramCount == 1  return .ImplementationsOf;
+    if name == "compilerReadFile"        && paramCount == 1  return .ReadFile;
+    if name == "compilerListFiles"       && paramCount == 1  return .ListFiles;
+    if name == "compilerGetEnv"          && paramCount == 1  return .GetEnv;
+    if name == "compilerGetNodes"        && paramCount == 1  return .GetNodes;
+    if name == "compilerGetCode"         && paramCount == 1  return .GetCode;
+    if name == "codeNodeChildren"        && paramCount == 1  return .NodeChildren;
+    if name == "makeIdent"               && paramCount == 1  return .MakeIdent;
+    if name == "makeLiteral"             && paramCount == 1  return .MakeLiteral;
+    if name == "makeCall"                && paramCount == 2  return .MakeCall;
+    if name == "makeBlock"               && paramCount == 1  return .MakeBlock;
+    if name == "makeProcedure"           && paramCount == 3  return .MakeProcedure;
+    if name == "makeProcedure"           && paramCount == 2  return .MakeProcedureText;
+    return .None;
+}
+
+resolveCompilerProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, declared: *Types.Type) {
+    dir := findProcDirective(pt, "compiler");
+    if e.Module == null || e.Module.Name != "Compiler" {
+        checkError(c, dir.Span, "'#compiler' is only allowed in the Compiler module");
+        return;
+    }
+    id := lookupCompilerProc(e.Name, pt.Params.Count);
+    if id == .None {
+        checkError(c, e.Span, "the compiler has no procedure '%'", e.Name);
+        return;
+    }
+    c.CompilerMod = e.Module;
+    if isPolyProcType(pt) {
+        checkError(c, pt.Span, "a #compiler procedure cannot be polymorphic");
+        return;
+    }
+    if findProcDirective(pt, "compile_time") == null {
+        checkError(c, dir.Span, "a #compiler procedure must be #compile_time");
+    }
+    procTy := checkProcType(c, pt, isDef = false);
+    if c.Yielded || procTy.Kind != .Proc  return;
+    if declared != null && declared != procTy {
+        checkError(c, e.Span, "the type % does not match the procedure type %", typeName(declared), typeName(procTy));
+    }
+
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, pt.Span, c.OutAlloc);
+    lit.Type = pt;
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit          = lit;
+    info.Type         = procTy;
+    info.File         = c.File;
+    info.FileScope    = c.FileScope;
+    info.Scope        = c.Scope;
+    info.Module       = c.Module;
+    info.CompileTime  = true;
+    info.CompilerProc = id;
+    info.BodyState    = .Done;
+    HM.set(c.Out.Lits, lit, info);
+    e.Kind    = .Proc;
+    e.ProcLit = lit;
+    e.Type    = procTy;
 }
 
 registerForeignProc :: (c: *Checker, pt: *Ast.ProcType, name: string) -> *ProcInfo {

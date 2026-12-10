@@ -26,6 +26,9 @@ HM     :: #import "HashMap"(impl = "SwissSWAR");
 #load "modify.sm";
 #load "insert.sm";
 #load "expand.sm";
+#load "expand_print.sm";
+#load "explain.sm";
+#load "atomic.sm";
 #load "shared_types.sm";
 #load "interface_info.sm";
 #load "interface.sm";
@@ -50,6 +53,8 @@ Options :: struct {
     RunEval:                 RunEvalProc;
     RunEvalData:             *void;
     CheckAllImplementations: bool;
+    ExpandSmi:               bool;
+    ExplainCall:             string;
 }
 
 EntityKind :: enum u8 {
@@ -87,6 +92,59 @@ Builtin :: enum u8 {
     AlignOf;
     OffsetOf;
     TypeInfo;
+    AtomicLoad;
+    AtomicStore;
+    AtomicExchange;
+    AtomicCompareExchange;
+    AtomicCompareExchangeWeak;
+    AtomicAdd;
+    AtomicSub;
+    AtomicAnd;
+    AtomicOr;
+    AtomicXor;
+    AtomicNand;
+    AtomicMin;
+    AtomicMax;
+    AtomicIncrementWrap;
+    AtomicDecrementWrap;
+    AtomicFence;
+    AtomicSignalFence;
+    CpuRelax;
+    MathSqrt;
+    MathFloor;
+    MathCeil;
+    MathTrunc;
+    MathRound;
+    MathAbs;
+    MathFma;
+}
+
+CompilerProcId :: enum u8 {
+    None;
+    CreateWorkspace;
+    CurrentWorkspace;
+    GetBuildOptions;
+    SetBuildOptions;
+    SetBuildOptionsDc;
+    AddBuildFile;
+    AddBuildString;
+    BeginIntercept;
+    EndIntercept;
+    WaitForMessage;
+    CheckAllImpls;
+    ImplementationsOf;
+    ReadFile;
+    ListFiles;
+    GetEnv;
+    GetNodes;
+    GetCode;
+    NodeChildren;
+    MakeIdent;
+    MakeLiteral;
+    MakeCall;
+    MakeBlock;
+    MakeProcedure;
+    MakeProcedureText;
 }
 
 FieldStep :: struct {
@@ -140,6 +198,7 @@ Entity :: struct {
     Written:            bool;
     Implicit:           bool;
     SuppressedWarnings: WarningSet;
+    Origin:             *Origin;
 }
 
 Scope :: struct {
@@ -221,6 +280,8 @@ ProcInfo :: struct {
     InstSpan:           Source.Span;
     IsRun:              bool;
     IsModify:           bool;
+    CompilerProc:       CompilerProcId;
+    Origin:             *Origin;
 }
 
 ForKind :: enum u8 {
@@ -308,12 +369,15 @@ CheckedFile :: struct #no_copy {
     Expansions:      *HM.Map(*Ast.Call, *Expansion);
     ReturnTargets:   *HM.Map(*Ast.Return, *Expansion);
     BranchTargets:   *HM.Map(*Ast.Branch, *Ast.For);
+    PolyStructs:     *HM.Map(*Ast.StructType, *PolyStructTemplate);
+    AtomicCalls:     *HM.Map(*Ast.Call, AtomicCall);
 
     Codes:           [..] CodeValue;
     Procs:           [..] *ProcInfo;
     Globals:         [..] *Entity;
     ForeignProcs:    [..] *ProcInfo;
     Libraries:       [..] *Library;
+    Explanations:    [..] CallExplanation;
 }
 
 // One check from begin to finish.
@@ -349,6 +413,7 @@ CheckContext :: struct {
     Expansion:          *Expansion;
     ReturnExpansion:    *Expansion;
     CallerScopeArg:     *Ast.Node;
+    Origin:             *Origin;
 }
 
 Checker :: struct #no_copy {
@@ -446,6 +511,7 @@ Checker :: struct #no_copy {
     ForExpansionCalls:   *HM.Map(*Ast.Call, *Ast.For);
     ImplicitIdents:      *HM.Map(*Ast.Ident, bool);
     ExpansionOverflow:   bool;
+    ActiveExplain:       *ExplainCandidate;
 }
 
 PendingAddContext :: struct {
@@ -519,12 +585,15 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.Expansions      = HM.create(*Ast.Call, *Expansion, 8, outAlloc);
     out.ReturnTargets   = HM.create(*Ast.Return, *Expansion, 8, outAlloc);
     out.BranchTargets   = HM.create(*Ast.Branch, *Ast.For, 8, outAlloc);
+    out.PolyStructs     = HM.create(*Ast.StructType, *PolyStructTemplate, 8, outAlloc);
+    out.AtomicCalls     = HM.create(*Ast.Call, AtomicCall, 8, outAlloc);
 
     out.Codes.Allocator        = outAlloc;
     out.Procs.Allocator        = outAlloc;
     out.Globals.Allocator      = outAlloc;
     out.ForeignProcs.Allocator = outAlloc;
     out.Libraries.Allocator    = outAlloc;
+    out.Explanations.Allocator = outAlloc;
 
     c := cast(*Checker) alloc(sizeOf(Checker), alignOf(Checker), allocator);
     zeroBytes(cast(*u8) c, sizeOf(Checker));
@@ -712,9 +781,65 @@ closeScope :: (c: *Checker) {
     c.Scope = c.Scope.Parent;
 }
 
+OriginKind :: enum u8 {
+    Insert;
+    Macro;
+}
+
+Origin :: struct {
+    Kind:   OriginKind;
+    File:   *Source.SourceFile;
+    Span:   Source.Span;
+    Name:   string; // macro name for .Macro
+    Parent: *Origin;
+}
+
+makeOrigin :: (c: *Checker, kind: OriginKind, file: *Source.SourceFile, span: Source.Span, name := "", parent: *Origin = null) -> *Origin {
+    o := new(Origin, c.OutAlloc);
+    o.* = Origin.{ Kind = kind, File = file, Span = span, Name = name, Parent = parent };
+    return o;
+}
+
+pushOrigin :: (c: *Checker, kind: OriginKind, file: *Source.SourceFile, span: Source.Span, name := "") -> *Origin {
+    prev := c.Origin;
+    c.Origin = makeOrigin(c, kind, file, span, name, prev);
+    return prev;
+}
+
+emitOriginNote :: (c: *Checker, o: *Origin) {
+    if o == null || o.File == null  return;
+    if o.Kind == .Insert {
+        Diag.note(c.Diags, o.File, o.Span, "in '#insert' here");
+    } else if o.Kind == .Macro {
+        Diag.note(c.Diags, o.File, o.Span, "in the expansion of '%' here", o.Name);
+    }
+}
+
+emitOriginNotes :: (c: *Checker, origin: *Origin) {
+    o := origin;
+    for o != null {
+        emitOriginNote(c, o);
+        o = o.Parent;
+    }
+}
+
+// Attaches the origin chain to every error appended to c.Diags since fromIndex.
+attachOriginNotes :: (c: *Checker, fromIndex: s64, origin: *Origin) {
+    if origin == null || fromIndex >= c.Diags.List.Count  return;
+    count := c.Diags.List.Count - fromIndex;
+    added := newArray(count, Diag.Diagnostic, TEMP);
+    for i: 0..<count  added[i] = c.Diags.List[fromIndex + i];
+    c.Diags.List.Count = fromIndex;
+    for d: added {
+        arrayAdd(*c.Diags.List, d);
+        if d.Severity == .Error  emitOriginNotes(c, origin);
+    }
+}
+
 checkError :: (c: *Checker, span: Source.Span, format: string, args: ..Any) #cold {
     if c.Yielded  return;
     Diag.error(c.Diags, c.File, span, format, ..args);
+    emitOriginNotes(c, c.Origin);
 }
 
 typeName :: (t: *Types.Type) -> string {
@@ -745,7 +870,7 @@ isBad :: (x: Operand) -> bool {
 isErrorType :: (t: *Types.Type) -> bool {
     if t == null  return false;
     u := Types.underlying(t);
-    return u.Kind == .Bool || u.Kind == .Enum || u.Kind == .Pointer || u.Kind == .RelativePtr;
+    return u.Kind == .Bool || u.Kind == .Enum || u.Kind == .Pointer || u.Kind == .RelativePtr || u.Kind == .String;
 }
 
 setFieldDefault :: (c: *Checker, t: *Types.Type, index: s64, expr: *Ast.Node) {

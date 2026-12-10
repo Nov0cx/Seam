@@ -1,0 +1,353 @@
+// Atomic and Math #intrinsic procedures (Apache 2.0 license, see LICENSE).
+
+AtomicCall :: struct {
+    Type:      *Types.Type;
+    Order:     Types.MemoryOrder;
+    FailOrder: Types.MemoryOrder;
+}
+
+isAtomicBuiltin :: (b: Builtin) -> bool {
+    return b >= .AtomicLoad && b <= .CpuRelax;
+}
+
+isMathBuiltin :: (b: Builtin) -> bool {
+    return b >= .MathSqrt && b <= .MathFma;
+}
+
+atomicBuiltinName :: (b: Builtin) -> string {
+    if b == {
+        case .AtomicLoad;                 return "atomicLoad";
+        case .AtomicStore;                return "atomicStore";
+        case .AtomicExchange;             return "atomicExchange";
+        case .AtomicCompareExchange;      return "atomicCompareExchange";
+        case .AtomicCompareExchangeWeak;  return "atomicCompareExchangeWeak";
+        case .AtomicAdd;                  return "atomicAdd";
+        case .AtomicSub;                  return "atomicSub";
+        case .AtomicAnd;                  return "atomicAnd";
+        case .AtomicOr;                   return "atomicOr";
+        case .AtomicXor;                  return "atomicXor";
+        case .AtomicNand;                 return "atomicNand";
+        case .AtomicMin;                  return "atomicMin";
+        case .AtomicMax;                  return "atomicMax";
+        case .AtomicIncrementWrap;        return "atomicIncrementWrap";
+        case .AtomicDecrementWrap;        return "atomicDecrementWrap";
+        case .AtomicFence;                return "atomicFence";
+        case .AtomicSignalFence;          return "atomicSignalFence";
+        case .CpuRelax;                   return "cpuRelax";
+        case;                             return "";
+    }
+}
+
+mathBuiltinName :: (b: Builtin) -> string {
+    if b == {
+        case .MathSqrt;   return "intrinsicSqrt";
+        case .MathFloor;  return "intrinsicFloor";
+        case .MathCeil;   return "intrinsicCeil";
+        case .MathTrunc;  return "intrinsicTrunc";
+        case .MathRound;  return "intrinsicRound";
+        case .MathAbs;    return "intrinsicFabs";
+        case .MathFma;    return "intrinsicFma";
+        case;             return "";
+    }
+}
+
+lookupAtomicBuiltin :: (name: string) -> Builtin {
+    if name == "atomicLoad"                 return .AtomicLoad;
+    if name == "atomicStore"                return .AtomicStore;
+    if name == "atomicExchange"             return .AtomicExchange;
+    if name == "atomicCompareExchange"      return .AtomicCompareExchange;
+    if name == "atomicCompareExchangeWeak"  return .AtomicCompareExchangeWeak;
+    if name == "atomicAdd"                  return .AtomicAdd;
+    if name == "atomicSub"                  return .AtomicSub;
+    if name == "atomicAnd"                  return .AtomicAnd;
+    if name == "atomicOr"                   return .AtomicOr;
+    if name == "atomicXor"                  return .AtomicXor;
+    if name == "atomicNand"                 return .AtomicNand;
+    if name == "atomicMin"                  return .AtomicMin;
+    if name == "atomicMax"                  return .AtomicMax;
+    if name == "atomicIncrementWrap"        return .AtomicIncrementWrap;
+    if name == "atomicDecrementWrap"        return .AtomicDecrementWrap;
+    if name == "atomicFence"                return .AtomicFence;
+    if name == "atomicSignalFence"          return .AtomicSignalFence;
+    if name == "cpuRelax"                   return .CpuRelax;
+    return .None;
+}
+
+lookupMathBuiltin :: (name: string) -> Builtin {
+    if name == "intrinsicSqrt"   return .MathSqrt;
+    if name == "intrinsicFloor"  return .MathFloor;
+    if name == "intrinsicCeil"   return .MathCeil;
+    if name == "intrinsicTrunc"  return .MathTrunc;
+    if name == "intrinsicRound"  return .MathRound;
+    if name == "intrinsicFabs"   return .MathAbs;
+    if name == "intrinsicFma"    return .MathFma;
+    return .None;
+}
+
+resolveIntrinsicProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
+    dir := findProcDirective(pt, "intrinsic");
+    if e.Module == null || (e.Module.Name != "Thread" && e.Module.Name != "Math") {
+        checkError(c, dir.Span, "'#intrinsic' is only allowed in the Thread and Math modules");
+        return;
+    }
+    b := ifx e.Module.Name == "Thread" then lookupAtomicBuiltin(e.Name) else lookupMathBuiltin(e.Name);
+    if b == .None {
+        checkError(c, e.Span, "the compiler has no intrinsic '%'", e.Name);
+        return;
+    }
+    if e.Module.Name == "Thread" {
+        for f: pt.Params {
+            if f.Name == null || f.Name.Name != "order" || f.Type == null  continue;
+            t := checkType(c, f.Type);
+            if c.Yielded  return;
+            if !isMemoryOrderType(t) {
+                checkError(c, f.Type.Span, "the order parameter must have the type MemoryOrder :: enum u8 { Relaxed; Acquire; Release; AcqRel; SeqCst; }");
+                return;
+            }
+            c.Out.Table.TMemoryOrder = t;
+        }
+    }
+    e.Kind    = .Builtin;
+    e.Builtin = b;
+    e.Type    = Types.tVoid;
+}
+
+checkAtomicCall :: (c: *Checker, v: *Ast.Call, b: Builtin) -> Operand {
+    name            := atomicBuiltinName(b);
+    nvalues, norder := atomicArity(b);
+    hasPtr          := b != .AtomicFence && b != .AtomicSignalFence && b != .CpuRelax;
+    minArgs         := (ifx hasPtr then cast(s64) 1 else cast(s64) 0) + nvalues;
+    maxArgs         := minArgs + norder;
+    if v.Args.Count < minArgs || v.Args.Count > maxArgs {
+        if minArgs == maxArgs {
+            checkError(c, v.Span, "'%' expects % argument(s), found %", name, minArgs, v.Args.Count);
+        } else {
+            checkError(c, v.Span, "'%' expects % to % arguments, found %", name, minArgs, maxArgs, v.Args.Count);
+        }
+        for arg: v.Args  checkExpr(c, arg, null);
+        return invalidOp();
+    }
+
+    ok    := true;
+    info  := AtomicCall.{ Order = .SeqCst };
+    class := AtomicClass.Invalid;
+    next: s64 = 0;
+    if hasPtr {
+        arg := v.Args[0];
+        next = 1;
+        x := checkExpr(c, arg, null);
+        if c.Yielded  return invalidOp();
+        if !useAsValue(c, *x, arg) || isBad(x) {
+            ok = false;
+        } else {
+            xu := Types.underlying(x.Type);
+            if xu.Kind != .Pointer || xu.Elem == null || Types.underlying(xu.Elem).Kind == .Void {
+                checkError(c, arg.Span, "'%' expects a pointer to a value (*T), found %", name, typeName(x.Type));
+                ok = false;
+            } else {
+                info.Type = xu.Elem;
+                class = classifyAtomic(info.Type);
+                if class == .Invalid {
+                    checkError(c, arg.Span, "'%' does not accept *%: atomics work on integers, enums, pointers, bool and floats", name, typeName(info.Type));
+                    ok = false;
+                } else if !atomicAccepts(b, class, info.Type) {
+                    checkError(c, arg.Span, "'%' does not accept *%", name, typeName(info.Type));
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    for 0..<nvalues {
+        arg := v.Args[next];
+        next += 1;
+        if !ok {
+            checkExpr(c, arg, null);
+            continue;
+        }
+        target := info.Type;
+        if class == .Pointer && (b == .AtomicAdd || b == .AtomicSub) {
+            target = Types.tS64;
+        }
+        x := checkExpr(c, arg, target);
+        if c.Yielded  return invalidOp();
+        if !useAsValue(c, *x, arg) || isBad(x) {
+            ok = false;
+            continue;
+        }
+        if !convert(c, *x, target, arg)  ok = false;
+    }
+
+    orders: [2] Types.MemoryOrder = .[ .SeqCst, .SeqCst ];
+    given: s64 = 0;
+    for next < v.Args.Count {
+        arg := v.Args[next];
+        next += 1;
+        mo := c.Out.Table.TMemoryOrder;
+        if mo == null {
+            checkError(c, arg.Span, "'%' has no order parameter in the Thread module", name);
+            return invalidOp();
+        }
+        x := checkExpr(c, arg, mo);
+        if c.Yielded  return invalidOp();
+        if !useAsValue(c, *x, arg) || isBad(x) {
+            ok = false;
+            given += 1;
+            continue;
+        }
+        if !convert(c, *x, mo, arg) {
+            ok = false;
+        } else if x.Mode != .Const || x.Value.Kind != .Int {
+            checkError(c, arg.Span, "the memory order of '%' must be a constant", name);
+            ok = false;
+        } else {
+            ord := cast(Types.MemoryOrder) Types.s128ToS64(x.Value.IntVal);
+            orders[given] = ord;
+            if !atomicOrderAllowed(c, arg, name, b, given, ord)  ok = false;
+        }
+        given += 1;
+    }
+    info.Order = orders[0];
+    if b == .AtomicCompareExchange || b == .AtomicCompareExchangeWeak {
+        if given >= 2 {
+            info.FailOrder = orders[1];
+        } else if info.Order == .Release {
+            info.FailOrder = .Relaxed;
+        } else if info.Order == .AcqRel {
+            info.FailOrder = .Acquire;
+        } else {
+            info.FailOrder = info.Order;
+        }
+    }
+    if !ok  return invalidOp();
+    HM.set(c.Out.AtomicCalls, v, info);
+
+    if b == .AtomicStore || b == .AtomicFence || b == .AtomicSignalFence || b == .CpuRelax {
+        return .{ Mode = .NoValue, Type = Types.tVoid };
+    }
+    if b == .AtomicCompareExchange || b == .AtomicCompareExchangeWeak {
+        results := [2] *Types.Type.[ info.Type, Types.tBool ];
+        return .{ Mode = .Value, Type = Types.tuple(*c.Out.Table, results[0..<2]) };
+    }
+    return .{ Mode = .Value, Type = info.Type };
+}
+
+checkMathIntrinsic :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
+    name := mathBuiltinName(b);
+    want: s64 = ifx b == .MathFma then 3 else 1;
+    if call.Args.Count != want {
+        word := ifx want == 1 then "argument" else "arguments";
+        checkError(c, call.Span, "'%' expects % %, got %", name, want, word, call.Args.Count);
+        return invalidOp();
+    }
+    args: [3] Operand;
+    for arg, i: call.Args {
+        op := checkExpr(c, arg, null);
+        if c.Yielded  return invalidOp();
+        if !useAsValue(c, *op, arg) || isBad(op)  return invalidOp();
+        if !Types.isFloat(op.Type) {
+            checkError(c, arg.Span, "'%' expects a float argument, got %", name, typeName(op.Type));
+            return invalidOp();
+        }
+        args[i] = op;
+    }
+    resType := args[0].Type;
+    if Types.isUntyped(resType)  resType = Types.defaultType(resType);
+    for i: 0..<want {
+        if !convert(c, *args[i], resType, call.Args[i])  return invalidOp();
+    }
+    return .{ Mode = .Value, Type = resType };
+}
+
+#scope_file
+
+AtomicClass :: enum u8 {
+    Invalid;
+    Int;
+    Enum;
+    Pointer;
+    Bool;
+    Float;
+}
+
+classifyAtomic :: (t: *Types.Type) -> AtomicClass {
+    u := Types.underlying(t);
+    if u.Kind == .Int      return .Int;
+    if u.Kind == .Enum     return .Enum;
+    if u.Kind == .Pointer  return .Pointer;
+    if u.Kind == .Bool     return .Bool;
+    if u.Kind == .Float    return .Float;
+    return .Invalid;
+}
+
+atomicArity :: (b: Builtin) -> s64, s64 {
+    if b == .AtomicLoad  return 0, 1;
+    if b == .AtomicCompareExchange || b == .AtomicCompareExchangeWeak  return 2, 2;
+    if b == .AtomicFence || b == .AtomicSignalFence  return 0, 1;
+    if b == .CpuRelax  return 0, 0;
+    return 1, 1;
+}
+
+atomicAccepts :: (b: Builtin, class: AtomicClass, t: *Types.Type) -> bool {
+    if b == .AtomicLoad || b == .AtomicStore || b == .AtomicExchange || b == .AtomicCompareExchange || b == .AtomicCompareExchangeWeak {
+        return true;
+    }
+    if b == .AtomicAdd || b == .AtomicSub || b == .AtomicMin || b == .AtomicMax {
+        return class == .Int || class == .Enum || class == .Pointer || class == .Float;
+    }
+    if b == .AtomicAnd || b == .AtomicOr || b == .AtomicXor || b == .AtomicNand {
+        return class == .Int || class == .Enum;
+    }
+    if b == .AtomicIncrementWrap || b == .AtomicDecrementWrap {
+        base := Types.underlying(t);
+        if base.Kind == .Enum  base = base.Elem;
+        return (class == .Int || class == .Enum) && !base.Signed;
+    }
+    return false;
+}
+
+orderName :: (o: Types.MemoryOrder) -> string {
+    if o == {
+        case .Relaxed; return "Relaxed";
+        case .Acquire; return "Acquire";
+        case .Release; return "Release";
+        case .AcqRel;  return "AcqRel";
+        case .SeqCst;  return "SeqCst";
+        case;          return "SeqCst";
+    }
+}
+
+atomicOrderAllowed :: (c: *Checker, arg: *Ast.Node, name: string, b: Builtin, index: s64, order: Types.MemoryOrder) -> bool {
+    oname := orderName(order);
+    if b == .AtomicLoad {
+        if order == .Release || order == .AcqRel {
+            checkError(c, arg.Span, "'%' cannot have the order .%: a load cannot release", name, oname);
+            return false;
+        }
+    } else if b == .AtomicStore {
+        if order == .Acquire || order == .AcqRel {
+            checkError(c, arg.Span, "'%' cannot have the order .%: a store cannot acquire", name, oname);
+            return false;
+        }
+    } else if b == .AtomicCompareExchange || b == .AtomicCompareExchangeWeak {
+        if index == 1 && (order == .Release || order == .AcqRel) {
+            checkError(c, arg.Span, "the failure order of '%' cannot be .%: a failed compare-exchange only loads", name, oname);
+            return false;
+        }
+    } else if b == .AtomicFence || b == .AtomicSignalFence {
+        if order == .Relaxed {
+            checkError(c, arg.Span, "'%' cannot have the order .Relaxed", name);
+            return false;
+        }
+    }
+    return true;
+}
+
+isMemoryOrderType :: (t: *Types.Type) -> bool {
+    if t == null || t.Kind != .Enum || t.Members.Count != 5  return false;
+    expected := [5] string.[ "Relaxed", "Acquire", "Release", "AcqRel", "SeqCst" ];
+    for m, i: t.Members {
+        if m.Name != expected[i] || Types.s128ToS64(m.Value) != i  return false;
+    }
+    return true;
+}

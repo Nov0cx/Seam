@@ -199,7 +199,7 @@ checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
             yieldName(c, scope, id.Name);
             return invalidOp();
         }
-        checkError(c, id.Span, "undeclared identifier '%'", id.Name);
+        checkError(c, id.Span, "undeclared name '%'", id.Name);
         return invalidOp();
     }
     if fromHome && e.Owner != null && (c.ProcInfo == null || e.Owner != c.ProcInfo.Lit) {
@@ -488,6 +488,12 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
         l := checkExpr(c, bin.Left, null);
         r := checkExpr(c, bin.Right, ifx !isBad(l) && !Types.isUntyped(l.Type) then l.Type else null);
         if c.Yielded  return invalidOp();
+        if l.Mode == .Type && r.Mode == .Type && (bin.Op == .EqEq || bin.Op == .NotEq) {
+            return .{ Mode = .Const, Type = Types.tBool, Value = Types.constBool((l.Type == r.Type) == (bin.Op == .EqEq)) };
+        }
+        if l.Mode == .Module && r.Mode == .Module && (bin.Op == .EqEq || bin.Op == .NotEq) {
+            return .{ Mode = .Const, Type = Types.tBool, Value = Types.constBool((l.Mod == r.Mod) == (bin.Op == .EqEq)) };
+        }
         if !useAsValue(c, *l, bin.Left) || !useAsValue(c, *r, bin.Right) || isBad(l) || isBad(r)  return invalidOp();
 
         opRes, handled := checkBinaryOperator(c, bin, l, r);
@@ -505,7 +511,7 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
                 return invalidOp();
             }
         } else {
-            if !Types.isNumeric(common) && u.Kind != .Enum && u.Kind != .Pointer {
+            if !Types.isNumeric(common) && !(u.Kind == .Enum && !u.IsFlags) && u.Kind != .Pointer && u.Kind != .String && u.Kind != .UntypedString {
                 checkError(c, bin.Span, "cannot order values of type %", typeName(common));
                 return invalidOp();
             }
@@ -533,6 +539,27 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
 
     opRes, handled := checkBinaryOperator(c, bin, l, r);
     if handled  return opRes;
+
+    // Pointer arithmetic: p + n, p - n (also on relative pointers, yielding *T).
+    if (bin.Op == .Plus || bin.Op == .Minus) && Types.isInteger(r.Type) {
+        lu := Types.underlying(l.Type);
+        if lu.Kind == .Pointer && !Types.isTypeValue(l.Type) {
+            if r.Mode == .Const && Types.isUntyped(r.Type) {
+                convert(c, *r, Types.tS64, bin.Right);
+            }
+            return .{ Mode = .Value, Type = l.Type };
+        }
+        if lu.Kind == .RelativePtr {
+            if l.Mode != .Var {
+                checkError(c, bin.Left.Span, "a relative pointer must be in memory to resolve its address");
+                return invalidOp();
+            }
+            if r.Mode == .Const && Types.isUntyped(r.Type) {
+                convert(c, *r, Types.tS64, bin.Right);
+            }
+            return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, lu.Elem) };
+        }
+    }
 
     common := unifyBinaryTypes(c, *l, bin.Left, *r, bin.Right, bin.Span);
     if common == null || common.Kind == .Invalid  return invalidOp();
@@ -588,7 +615,7 @@ unifyBinaryTypes :: (c: *Checker, l: *Operand, ln: *Ast.Node, r: *Operand, rn: *
             r.Type = Types.tUntypedFloat;
             return Types.tUntypedFloat;
         }
-        mismatch(c, span, l.Type, r.Type);
+        checkError(c, span, "mismatched types % and %", typeName(l.Type), typeName(r.Type));
         return Types.tInvalid;
     }
 
@@ -610,7 +637,7 @@ unifyBinaryTypes :: (c: *Checker, l: *Operand, ln: *Ast.Node, r: *Operand, rn: *
         return l.Type;
     }
 
-    mismatch(c, span, l.Type, r.Type);
+    checkError(c, span, "mismatched types % and %", typeName(l.Type), typeName(r.Type));
     return Types.tInvalid;
 }
 
@@ -669,8 +696,11 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
 
     // Built-in fields on string, slice, dynamic array, and fixed array.
     t := Types.underlying(x.Type);
-    if t.Kind == .String {
-        if fieldName == "Data"  return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, Types.tU8) };
+    if t.Kind == .String || t.Kind == .UntypedString {
+        if fieldName == "Data" {
+            if t.Kind == .UntypedString  finalize(c, *x, sel.Expr);
+            return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, Types.tU8) };
+        }
         if fieldName == "Count" {
             if x.Mode == .Const && x.Value.Kind == .String {
                 return .{ Mode = .Const, Type = Types.tS64, Value = Types.constS64(x.Value.StringVal.Count) };
@@ -701,7 +731,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
         return invalidOp();
     }
     if t.Kind == .Array {
-        if fieldName == "Count" return .{ Mode = .Const, Type = Types.tS64, Value = Types.constS64(t.Len) };
+        if fieldName == "Count" return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constS64(t.Len) };
         if fieldName == "Data" {
             if x.Mode != .Var {
                 checkError(c, sel.Span, "cannot take '.Data' of a non-addressable array");
@@ -811,7 +841,7 @@ checkIndex :: (c: *Checker, idx: *Ast.Index, wantAddr := false) -> Operand {
     if u.Kind == .Slice || u.Kind == .DynamicArray {
         return .{ Mode = .Var, Type = u.Elem };
     }
-    if u.Kind == .String {
+    if u.Kind == .String || u.Kind == .UntypedString {
         return .{ Mode = .Value, Type = Types.tU8 };
     }
     if u.Kind == .Pointer && u.Elem != Types.tVoid {
@@ -834,7 +864,7 @@ checkSliceExpr :: (c: *Checker, idx: *Ast.Index, base: Operand, rng: *Ast.Binary
     if Types.isUntyped(hi.Type)  finalize(c, *hi, rng.Right);
 
     u := Types.underlying(base.Type);
-    if u.Kind == .String  return .{ Mode = .Value, Type = Types.tString };
+    if u.Kind == .String || u.Kind == .UntypedString  return .{ Mode = .Value, Type = Types.tString };
     if u.Kind == .Array || u.Kind == .Slice || u.Kind == .DynamicArray {
         return .{ Mode = .Value, Type = Types.sliceOf(*c.Out.Table, u.Elem) };
     }
@@ -866,14 +896,7 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
             call.Args = args;
         }
         errors := c.Diags.ErrorCount;
-        x: Operand;
-        if callee.Mode == .PolyProc {
-            x = checkPolyProcCall(c, call, callee.PolyProc);
-        } else if callee.Mode == .Overloaded {
-            x = checkOverloadedCall(c, call, callee.Overloads);
-        } else {
-            x = checkCallWith(c, call, callee, null);
-        }
+        x := checkCallTarget(c, call, callee);
         info := macroOfCall(c, call);
         if info != null && !c.Yielded {
             if c.Diags.ErrorCount != errors  return invalidOp();
@@ -892,7 +915,98 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
     if callee.Mode == .PolyStruct {
         return checkPolyStructInst(c, call, callee.PolyStruct);
     }
-    return checkCallWith(c, call, callee, null);
+    return checkCallTarget(c, call, callee);
+}
+
+checkCallTarget :: (c: *Checker, call: *Ast.Call, callee: Operand) -> Operand {
+    if callee.Mode == .Overloaded {
+        return checkOverloadedCall(c, call, callee.Overloads);
+    }
+    if !shouldExplainCall(c, call) {
+        if callee.Mode == .PolyProc {
+            return checkPolyProcCall(c, call, callee.PolyProc);
+        }
+        return checkCallWith(c, call, callee, null);
+    }
+    e := calleeEntity(c, call.Expr);
+    cands := newArray(1, ExplainCandidate, c.OutAlloc);
+    if e != null {
+        cands[0] = ExplainCandidate.{
+            Entity    = e,
+            Signature = formatCandidateSignature(c, e),
+            IsPoly    = callee.Mode == .PolyProc,
+        };
+    } else {
+        cands[0] = ExplainCandidate.{
+            Signature = formatFallbackSignature(c, callCalleeName(call.Expr), callee.Type),
+            IsPoly    = callee.Mode == .PolyProc,
+        };
+    }
+    errBefore  := c.Diags.ErrorCount;
+    listBefore := c.Diags.List.Count;
+    c.ActiveExplain = *cands[0];
+    res: Operand;
+    if callee.Mode == .PolyProc {
+        res = checkPolyProcCall(c, call, callee.PolyProc);
+    } else {
+        res = checkCallWith(c, call, callee, null);
+    }
+    c.ActiveExplain = null;
+    if c.Yielded  return res;
+    if c.Diags.ErrorCount == errBefore && res.Mode != .Invalid {
+        cands[0].Matched      = true;
+        cands[0].Selected     = true;
+        cands[0].SelectReason = "the only candidate";
+        recordExplanation(c, CallExplanation.{
+            Call       = call,
+            File       = c.File,
+            Span       = call.Span,
+            CallText   = formatCallText(c, call),
+            Candidates = cands,
+            Outcome    = .Ok,
+        });
+    } else {
+        if cands[0].Modify.Ran && !cands[0].Modify.Accepted {
+            cands[0].RejectReason = "rejected by #modify";
+        } else {
+            for i: listBefore..<c.Diags.List.Count {
+                d := c.Diags.List[i];
+                if d.Severity == .Error {
+                    cands[0].RejectReason = cloneString(d.Message, c.OutAlloc);
+                    break;
+                }
+            }
+        }
+        recordExplanation(c, CallExplanation.{
+            Call       = call,
+            File       = c.File,
+            Span       = call.Span,
+            CallText   = formatCallText(c, call),
+            Candidates = cands,
+            Outcome    = .NoMatch,
+        });
+    }
+    return res;
+}
+
+calleeEntity :: (c: *Checker, n: *Ast.Node) -> *Entity {
+    cur := n;
+    for cur != null {
+        if cur.Kind == .Paren {
+            cur = (cast(*Ast.Paren) cur).Expr;
+            continue;
+        }
+        if cur.Kind == .Ident {
+            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) cur);
+            return ifx ok then e else null;
+        }
+        if cur.Kind == .Selector {
+            e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) cur);
+            return ifx ok then e else null;
+        }
+        break;
+    }
+    return null;
 }
 
 checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *Entity) -> Operand {
@@ -924,16 +1038,10 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
     if directEnt != null && directEnt.Kind == .Proc && directEnt.ProcLit != null {
         pi, hasPi := HM.get(c.Out.Lits, directEnt.ProcLit);
         if hasPi  procInfo = pi;
-    } else if call.Expr.Kind == .Ident {
-        ent, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) call.Expr);
-        if ok && ent.Kind == .Proc && ent.ProcLit != null {
-            pi, hasPi := HM.get(c.Out.Lits, ent.ProcLit);
-            if hasPi  procInfo = pi;
-        }
-    } else if call.Expr.Kind == .Selector {
-        ent, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) call.Expr);
-        if ok && ent.Kind == .Proc && ent.ProcLit != null {
-            pi, hasPi := HM.get(c.Out.Lits, ent.ProcLit);
+    } else {
+        lit := calleeLit(c, call.Expr);
+        if lit != null {
+            pi, hasPi := HM.get(c.Out.Lits, lit);
             if hasPi  procInfo = pi;
         }
     }
@@ -953,8 +1061,36 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                     break;
                 }
             }
-            if pIdx < 0 || pIdx >= fixedCount {
+            if pIdx < 0 || (!pt.IsVariadic && pIdx >= fixedCount) || (pt.IsVariadic && pIdx > fixedCount) {
                 checkError(c, fv.Name.Span, "procedure has no parameter '%'", argName);
+                continue;
+            }
+            if pt.IsVariadic && pIdx == fixedCount {
+                if fv.Value != null && fv.Value.Kind == .Spread {
+                    sp := cast(*Ast.Spread) fv.Value;
+                    varSliceType := pt.Params[fixedCount];
+                    aOp := checkExpr(c, sp.Expr, varSliceType);
+                    if c.Yielded  return invalidOp();
+                    if useAsValue(c, *aOp, sp.Expr) {
+                        au := Types.underlying(aOp.Type);
+                        if au.Kind == .Array && au.Elem == varSliceType.Elem {
+                            // Fixed array spread into variadic slice.
+                        } else {
+                            convertArg(c, call, *aOp, varSliceType, sp.Expr);
+                        }
+                    }
+                    varSpread = sp.Expr;
+                    assigned[fixedCount] = true;
+                } else {
+                    elemType := pt.Params[fixedCount].Elem;
+                    aOp := checkExpr(c, fv.Value, elemType);
+                    if c.Yielded  return invalidOp();
+                    if useAsValue(c, *aOp, fv.Value) && checkNoCopy(c, *aOp, fv.Value) {
+                        convertArg(c, call, *aOp, elemType, fv.Value);
+                    }
+                    arrayAdd(*varElems, fv.Value);
+                    assigned[fixedCount] = true;
+                }
                 continue;
             }
             if assigned[pIdx] {
@@ -973,6 +1109,30 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
 
         if arg.Kind == .Spread {
             sp := cast(*Ast.Spread) arg;
+            if !pt.IsVariadic || posIdx < fixedCount {
+                aOp := checkExpr(c, sp.Expr, null);
+                if c.Yielded  return invalidOp();
+                if useAsValue(c, *aOp, sp.Expr) {
+                    au := Types.underlying(aOp.Type);
+                    if au.Kind == .Array {
+                        if posIdx + au.Len <= fixedCount {
+                            for k: 0..<au.Len {
+                                if !Types.canConvertImplicit(au.Elem, pt.Params[posIdx + k]) {
+                                    mismatch(c, sp.Expr.Span, au.Elem, pt.Params[posIdx + k]);
+                                }
+                                assigned[posIdx + k] = true;
+                            }
+                            arrayAdd(*evals, CallEval.{ Kind = .SpreadFixed, Expr = sp.Expr, ParamIndex = posIdx, SpreadLen = au.Len });
+                            posIdx += au.Len;
+                            continue;
+                        }
+                    }
+                    if !pt.IsVariadic {
+                        checkError(c, arg.Span, "spread argument requires a fixed array or variadic parameter");
+                        continue;
+                    }
+                }
+            }
             if !pt.IsVariadic {
                 checkError(c, arg.Span, "spread argument requires a variadic parameter");
                 continue;
@@ -981,7 +1141,12 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
             aOp := checkExpr(c, sp.Expr, varSliceType);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, sp.Expr) {
-                convertArg(c, call, *aOp, varSliceType, sp.Expr);
+                au := Types.underlying(aOp.Type);
+                if au.Kind == .Array && au.Elem == varSliceType.Elem {
+                    // Fixed array spread into variadic slice.
+                } else {
+                    convertArg(c, call, *aOp, varSliceType, sp.Expr);
+                }
             }
             varSpread = sp.Expr;
             assigned[fixedCount] = true;
@@ -994,6 +1159,9 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
         if posIdx < fixedCount {
             aOp := checkCallArgExpr(c, arg, pt.Params[posIdx]);
             if c.Yielded  return invalidOp();
+            if aOp.Mode == .Overloaded {
+                aOp = selectOverload(c, aOp, pt.Params[posIdx], arg);
+            }
             if useAsValue(c, *aOp, arg) && checkNoCopy(c, *aOp, arg) {
                 convertArg(c, call, *aOp, pt.Params[posIdx], arg);
             }
@@ -1076,7 +1244,7 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         if !checkOpaqueUse(c, t, call.Args[0].Span)  return invalidOp();
         if !ensureTypeComplete(c, t, call.Args[0].Span)  return invalidOp();
         val := ifx b == .SizeOf then t.Size else t.Align;
-        return .{ Mode = .Const, Type = Types.tS64, Value = Types.constS64(val) };
+        return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constS64(val) };
     }
     if b == .OffsetOf {
         if call.Args.Count != 2 {
@@ -1096,13 +1264,28 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             return invalidOp();
         }
         fname := (cast(*Ast.Ident) call.Args[1]).Name;
-        for f: u.Fields {
-            if f.Name == fname {
-                return .{ Mode = .Const, Type = Types.tS64, Value = Types.constS64(f.Offset) };
+        steps, found := findStructField(u, fname, TEMP);
+        if !found {
+            checkError(c, call.Args[1].Span, "% has no field '%'", typeName(u), fname);
+            return invalidOp();
+        }
+        totalOff: s64 = 0;
+        curT := u;
+        for step: steps {
+            if step.Deref {
+                checkError(c, call.Args[1].Span, "cannot take offsetOf field '%' through a pointer", fname);
+                return invalidOp();
+            }
+            if step.BitSize > 0 {
+                checkError(c, call.Args[1].Span, "cannot take offsetOf bitfield '%'", fname);
+                return invalidOp();
+            }
+            if step.Index >= 0 && step.Index < curT.Fields.Count {
+                totalOff += curT.Fields[step.Index].Offset;
+                curT = Types.underlying(curT.Fields[step.Index].Type);
             }
         }
-        checkError(c, call.Args[1].Span, "% has no field '%'", typeName(u), fname);
-        return invalidOp();
+        return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constS64(totalOff) };
     }
     if b == .TypeInfo {
         if call.Args.Count != 1 {
@@ -1150,8 +1333,13 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         for arg: call.Args  checkExpr(c, arg, null);
         return .{ Mode = .NoValue, Type = Types.tVoid };
     }
+    if isAtomicBuiltin(b)  return checkAtomicCall(c, call, b);
+    if isMathBuiltin(b)    return checkMathIntrinsic(c, call, b);
     // Dynamic array built-ins: arrayAdd, arrayReserve, arrayFree, arrayReset, arrayPop.
     if b == .ArrayAdd || b == .ArrayReserve || b == .ArrayFree || b == .ArrayReset || b == .ArrayPop {
+        if (b == .ArrayAdd || b == .ArrayReserve || b == .ArrayFree) && !c.HasContext {
+            checkError(c, call.Span, "this call needs a context, but a #c_call procedure has none; use push_context");
+        }
         if call.Args.Count < 1 {
             checkError(c, call.Span, "array built-in expects a pointer to a dynamic array");
             return invalidOp();
@@ -1165,8 +1353,11 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         }
         elemType := Types.underlying(u.Elem).Elem;
         if b == .ArrayAdd {
+            if call.Args.Count == 1 {
+                return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, elemType) };
+            }
             if call.Args.Count != 2 {
-                checkError(c, call.Span, "arrayAdd expects 2 arguments");
+                checkError(c, call.Span, "arrayAdd expects 1 or 2 arguments");
                 return invalidOp();
             }
             v := checkExpr(c, call.Args[1], elemType);
@@ -1223,12 +1414,13 @@ canExplicitCast :: (from: *Types.Type, to: *Types.Type) -> bool {
     if Types.isNumeric(uf) && Types.isNumeric(ut)  return true;
     if (uf.Kind == .Enum || Types.isInteger(uf)) && (ut.Kind == .Enum || Types.isInteger(ut))  return true;
     if uf.Kind == .Bool && Types.isInteger(ut)  return true;
-    if Types.isInteger(uf) && ut.Kind == .Bool  return true;
+    if (uf.Kind == .Enum || Types.isInteger(uf)) && ut.Kind == .Bool  return true;
     if (uf.Kind == .Pointer || uf.Kind == .RelativePtr) && (ut.Kind == .Pointer || ut.Kind == .RelativePtr || ut.Kind == .Int)  return true;
-    if uf.Kind == .Int && ut.Kind == .Pointer  return true;
+    if Types.isInteger(uf) && ut.Kind == .Pointer  return true;
     if uf.Kind == .UntypedNull && (ut.Kind == .Pointer || ut.Kind == .RelativePtr || ut.Kind == .Proc)  return true;
-    if uf.Kind == .String && ut.Kind == .Slice && ut.Elem == Types.tU8  return true;
-    if uf.Kind == .Slice && uf.Elem == Types.tU8 && ut.Kind == .String  return true;
+    if uf.Kind == .UntypedString && ut.Kind == .String  return true;
+    if (uf.Kind == .String || uf.Kind == .UntypedString) && ut.Kind == .Slice && ut.Elem == Types.tU8  return true;
+    if (uf.Kind == .Slice || uf.Kind == .DynamicArray) && uf.Elem == Types.tU8 && ut.Kind == .String  return true;
     return false;
 }
 
@@ -1246,6 +1438,9 @@ applyCast :: (c: *Checker, x: Operand, target: *Types.Type, span: Source.Span) -
             }
             if ut.Kind == .Bool {
                 return .{ Mode = .Const, Type = target, Value = Types.constBool(!Types.s128IsZero(x.Value.IntVal)) };
+            }
+            if ut.Kind == .Pointer {
+                return .{ Mode = .Const, Type = target, Value = Types.constInt(maskToIntType(x.Value.IntVal, Types.tU64)) };
             }
         }
         if x.Value.Kind == .Float {
@@ -1270,6 +1465,24 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
         if c.Yielded || t.Kind == .Invalid  return invalidOp();
     }
     if t == null || t.Kind == .Invalid {
+        if lit.IsArray && lit.Elems.Count > 0 {
+            first := checkExpr(c, lit.Elems[0], null);
+            if c.Yielded || !useAsValue(c, *first, lit.Elems[0]) || isBad(first)  return invalidOp();
+            elemT := first.Type;
+            if Types.isUntyped(elemT) {
+                finalize(c, *first, lit.Elems[0]);
+                elemT = first.Type;
+            }
+            for i: 1..<lit.Elems.Count {
+                eOp := checkExpr(c, lit.Elems[i], elemT);
+                if c.Yielded  return invalidOp();
+                if useAsValue(c, *eOp, lit.Elems[i]) && checkNoCopy(c, *eOp, lit.Elems[i]) {
+                    convert(c, *eOp, elemT, lit.Elems[i]);
+                }
+            }
+            arrT := Types.arrayOf(*c.Out.Table, elemT, lit.Elems.Count);
+            return .{ Mode = .Value, Type = arrT };
+        }
         checkError(c, lit.Span, "cannot infer type of compound literal");
         return invalidOp();
     }
@@ -1353,11 +1566,36 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
         return checkExpr(c, chosen, expected);
     }
 
+    if ifxNode.Cond != null && ifxNode.Cond.Kind == .Switch {
+        return checkIfxSwitch(c, ifxNode, cast(*Ast.Switch) ifxNode.Cond, expected);
+    }
+
+    if ifxNode.ThenExpr == null {
+        // Two-branch `ifx a else b`: returns a if truthy/non-zero/non-empty, else b.
+        a := checkExpr(c, ifxNode.Cond, expected);
+        b := checkExpr(c, ifxNode.ElseExpr, ifx expected != null then expected else (ifx !isBad(a) && !Types.isUntyped(a.Type) then a.Type else null));
+        if c.Yielded  return invalidOp();
+        if ifxNode.Hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
+        if !useAsValue(c, *a, ifxNode.Cond) || !useAsValue(c, *b, ifxNode.ElseExpr) || isBad(a) || isBad(b)  return invalidOp();
+        if !isTruthyType(a.Type) {
+            checkError(c, ifxNode.Cond.Span, "the condition of 'ifx' must be a bool, number, pointer, string, slice, dynamic array or procedure, found %", typeName(a.Type));
+            return invalidOp();
+        }
+        common := unifyBinaryTypes(c, *a, ifxNode.Cond, *b, ifxNode.ElseExpr, ifxNode.Span);
+        if common == null || common.Kind == .Invalid  return invalidOp();
+        if Types.isUntyped(common) && expected == null {
+            finalize(c, *a, ifxNode.Cond);
+            finalize(c, *b, ifxNode.ElseExpr);
+            common = a.Type;
+        }
+        return .{ Mode = .Value, Type = common };
+    }
+
     cond := checkCond(c, ifxNode.Cond);
     if c.Yielded  return invalidOp();
     if ifxNode.Hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
 
-    tNode := ifx ifxNode.ThenExpr != null then ifxNode.ThenExpr else ifxNode.Cond;
+    tNode := ifxNode.ThenExpr;
     a := checkExpr(c, tNode, expected);
     b := checkExpr(c, ifxNode.ElseExpr, ifx expected != null then expected else (ifx !isBad(a) && !Types.isUntyped(a.Type) then a.Type else null));
     if c.Yielded  return invalidOp();
@@ -1375,6 +1613,133 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
         return .{ Mode = .Const, Type = common, Value = chosen.Value };
     }
     return .{ Mode = .Value, Type = common };
+}
+
+isTruthyType :: (t: *Types.Type) -> bool {
+    if t == null  return false;
+    u := Types.underlying(t);
+    return u.Kind == .Bool || u.Kind == .UntypedBool || u.Kind == .Enum ||
+           Types.isNumeric(u) ||
+           u.Kind == .Pointer || u.Kind == .RelativePtr || u.Kind == .UntypedNull ||
+           u.Kind == .Proc || u.Kind == .String || u.Kind == .UntypedString ||
+           u.Kind == .Slice || u.Kind == .DynamicArray;
+}
+
+checkIfxSwitch :: (c: *Checker, ifxNode: *Ast.Ifx, sw: *Ast.Switch, expected: *Types.Type) -> Operand {
+    if ifxNode.Hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
+    subj := checkExpr(c, sw.Subject, null);
+    if c.Yielded || !useAsValue(c, *subj, sw.Subject) || isBad(subj)  return invalidOp();
+    finalize(c, *subj, sw.Subject);
+
+    u := Types.underlying(subj.Type);
+    if !Types.isInteger(subj.Type) && u.Kind != .Enum && u.Kind != .Bool && u.Kind != .String && u.Kind != .Proc && u.Kind != .Pointer {
+        checkError(c, sw.Subject.Span, "cannot switch on type %", typeName(subj.Type));
+        return invalidOp();
+    }
+
+    hasDefault := false;
+    covered := HM.create(s64, bool, 16, TEMP);
+    coveredTrue  := false;
+    coveredFalse := false;
+    resultType := expected;
+    caseNodes: [..] *Ast.Node;
+    caseNodes.Allocator = TEMP;
+    caseOps: [..] Operand;
+    caseOps.Allocator = TEMP;
+
+    for cc, ci: sw.Cases {
+        if cc.Hint != .None  HM.set(c.Out.BranchHints, *cc.Base, cc.Hint);
+        if cc.Values.Count == 0 {
+            if hasDefault  checkError(c, cc.Span, "switch has more than one default case");
+            hasDefault = true;
+        } else {
+            for valNode: cc.Values {
+                v := checkExpr(c, valNode, subj.Type);
+                if c.Yielded  return invalidOp();
+                if !useAsValue(c, *v, valNode) || isBad(v)  continue;
+                if !convert(c, *v, subj.Type, valNode)  continue;
+                if v.Mode == .Const && v.Value.Kind == .Int {
+                    iv := Types.s128ToS64(v.Value.IntVal);
+                    if HM.contains(covered, iv) {
+                        checkError(c, valNode.Span, "duplicate case value %", iv);
+                    }
+                    HM.set(covered, iv, true);
+                } else if v.Mode == .Const && v.Value.Kind == .Bool {
+                    if v.Value.BoolVal  coveredTrue = true;
+                    else                coveredFalse = true;
+                }
+            }
+        }
+        if cc.Body.Count == 0 && ci + 1 < sw.Cases.Count {
+            // Fallthrough to next case label.
+            continue;
+        }
+        if cc.Body.Count == 0 {
+            checkError(c, cc.Span, "each case of 'ifx' switch must end with an expression");
+            continue;
+        }
+        openScope(c);
+        for si: 0..<(cc.Body.Count - 1) {
+            checkStmt(c, cc.Body[si]);
+            if c.Yielded {
+                closeScope(c);
+                return invalidOp();
+            }
+        }
+        lastStmt := cc.Body[cc.Body.Count - 1];
+        valExpr := ifx lastStmt != null && lastStmt.Kind == .ExprStmt then (cast(*Ast.ExprStmt) lastStmt).Expr else lastStmt;
+        op := checkExpr(c, valExpr, resultType);
+        closeScope(c);
+        if c.Yielded  return invalidOp();
+        if !useAsValue(c, *op, valExpr) || isBad(op)  continue;
+        arrayAdd(*caseNodes, valExpr);
+        arrayAdd(*caseOps, op);
+        if resultType == null && !Types.isUntyped(op.Type) {
+            resultType = op.Type;
+        } else if resultType != null && !Types.isUntyped(op.Type) && Types.canConvertImplicit(resultType, op.Type) {
+            resultType = op.Type;
+        }
+    }
+
+    if sw.IsComplete {
+        if u.Kind != .Enum {
+            checkError(c, sw.Span, "'#complete' switch requires an enum type");
+        } else if hasDefault {
+            checkError(c, sw.Span, "'#complete' switch cannot have a default case");
+        } else {
+            for m: u.Members {
+                if !HM.contains(covered, Types.s128ToS64(m.Value)) {
+                    checkError(c, sw.Span, "'#complete' switch is missing case '.%'", m.Name);
+                }
+            }
+        }
+    } else if !hasDefault {
+        exhaustive := false;
+        if u.Kind == .Enum {
+            exhaustive = true;
+            for m: u.Members {
+                if !HM.contains(covered, Types.s128ToS64(m.Value)) {
+                    exhaustive = false;
+                    break;
+                }
+            }
+        } else if u.Kind == .Bool && coveredTrue && coveredFalse {
+            exhaustive = true;
+        }
+        if !exhaustive {
+            checkError(c, sw.Span, "'ifx' switch requires a default case or '#complete'");
+        }
+    }
+
+    if caseOps.Count == 0  return invalidOp();
+    if resultType == null {
+        resultType = Types.defaultType(caseOps[0].Type);
+    }
+    for i: 0..<caseOps.Count {
+        op := caseOps[i];
+        convert(c, *op, resultType, caseNodes[i]);
+    }
+    return .{ Mode = .Value, Type = resultType };
 }
 
 // Checks `expr or_return` and `expr or_break`.
@@ -1480,10 +1845,25 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
     if d.Name == "code" {
         return checkCode(c, d);
     }
+    if d.Name == "type" && d.Operand != null {
+        base := checkType(c, d.Operand);
+        if c.Yielded || base.Kind == .Invalid  return invalidOp();
+        if d.Flag {
+            if base == Types.tVoid {
+                checkError(c, d.Operand.Span, "cannot make a distinct type from void");
+                return invalidOp();
+            }
+            return .{ Mode = .Type, Type = Types.newDistinct(*c.Out.Table, "", base) };
+        }
+        return .{ Mode = .Type, Type = base };
+    }
     if d.Name == "insert" {
         nodes, ok := insertCode(c, d, expr = true);
         if !ok || nodes.Count != 1  return invalidOp();
-        return checkExpr(c, nodes[0], expected);
+        savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
+        res := checkExpr(c, nodes[0], expected);
+        c.Origin = savedOrigin;
+        return res;
     }
     if d.Name == "unquote" {
         checkError(c, d.Span, "'#unquote' is only allowed inside '#code'");

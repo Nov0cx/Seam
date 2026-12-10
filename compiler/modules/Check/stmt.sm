@@ -18,6 +18,7 @@ checkProcBody :: (c: *Checker, info: *ProcInfo) {
     c.PushDepth          = 0;
     c.HasContext         = !info.Type.CCall;
     c.SuppressedWarnings = info.SuppressedWarnings;
+    c.Origin             = info.Origin;
 
     openScope(c);
     defer closeScope(c);
@@ -110,6 +111,7 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
                 if d.Name == "insert" {
                     nodes, ok := insertCode(c, d, expr = false);
                     if ok {
+                        savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
                         savedRet := c.ReturnExpansion;
                         retExp, hasRet := HM.get(c.InsertReturnExps, d);
                         if hasRet && isAncestorExpansion(c.Expansion, retExp) {
@@ -117,6 +119,7 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
                         }
                         checkStmtList(c, nodes);
                         c.ReturnExpansion = savedRet;
+                        c.Origin = savedOrigin;
                     }
                     return;
                 }
@@ -403,6 +406,11 @@ checkCompoundAssign :: (c: *Checker, a: *Ast.Assign) {
             checkError(c, a.Span, "'%=' requires integer operands, found %", typeName(x.Type));
             return;
         }
+    } else if (a.Op == .PlusEq || a.Op == .MinusEq) && Types.underlying(x.Type).Kind == .Pointer && !Types.isTypeValue(x.Type) && Types.isInteger(y.Type) {
+        if y.Mode == .Const && Types.isUntyped(y.Type) {
+            convert(c, *y, Types.tS64, a.Rhs[0]);
+        }
+        return;
     } else {
         if !Types.isNumeric(x.Type) {
             checkError(c, a.Span, "arithmetic assignment requires numeric operands, found %", typeName(x.Type));
@@ -448,7 +456,7 @@ checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
     finalize(c, *subj, sw.Subject);
 
     u := Types.underlying(subj.Type);
-    if !Types.isInteger(subj.Type) && u.Kind != .Enum && u.Kind != .Bool && u.Kind != .String {
+    if !Types.isInteger(subj.Type) && u.Kind != .Enum && u.Kind != .Bool && u.Kind != .String && u.Kind != .Proc && u.Kind != .Pointer {
         checkError(c, sw.Subject.Span, "cannot switch on type %", typeName(subj.Type));
         return;
     }
@@ -502,7 +510,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
     if f.Iter == null {
         // Infinite loop: `for { ... }`
         info.Kind = .Cond;
-    } else if f.Iter.Kind == .Binary && ((cast(*Ast.Binary) f.Iter).Op == .DotDotLt || (cast(*Ast.Binary) f.Iter).Op == .DotDot) {
+    } else if f.Iter.Kind == .Binary && ((cast(*Ast.Binary) f.Iter).Op == .DotDotLt || (cast(*Ast.Binary) f.Iter).Op == .DotDotEq || (cast(*Ast.Binary) f.Iter).Op == .DotDot) {
         // Range loop: `for i: lo..<hi` or `for lo..hi`
         rng := cast(*Ast.Binary) f.Iter;
         lo := checkExpr(c, rng.Left, Types.tS64);
@@ -515,10 +523,11 @@ checkFor :: (c: *Checker, f: *Ast.For) {
                 common := unifyBinaryTypes(c, *lo, rng.Left, *hi, rng.Right, rng.Span);
                 if Types.isUntyped(common)  common = Types.tS64;
                 info.Kind = .Range;
-                vName := ifx f.Names.Count > 0 then f.Names[0].Name else "it";
-                vSpan := ifx f.Names.Count > 0 then f.Names[0].Span else f.Span;
-                ve := makeLoopVar(c, vName, vSpan, common, f.Names.Count == 0);
-                if f.Names.Count > 0  HM.set(c.Out.Defs, f.Names[0], ve);
+                vIdent := ifx f.Names.Count > 0 then f.Names[0] else null;
+                vName  := ifx vIdent != null then vIdent.Name else "it";
+                vSpan  := ifx vIdent != null then vIdent.Span else f.Span;
+                ve := makeLoopVar(c, vName, vSpan, common, f.Names.Count == 0, vIdent);
+                if vIdent != null  HM.set(c.Out.Defs, vIdent, ve);
                 info.Value = ve;
             }
         }
@@ -556,16 +565,18 @@ checkFor :: (c: *Checker, f: *Ast.For) {
             }
             if f.ByPointer  elemType = Types.pointerTo(*c.Out.Table, elemType);
 
-            vName := ifx f.Names.Count >= 1 then f.Names[0].Name else "it";
-            vSpan := ifx f.Names.Count >= 1 then f.Names[0].Span else f.Span;
-            ve := makeLoopVar(c, vName, vSpan, elemType, f.Names.Count < 1);
-            if f.Names.Count >= 1  HM.set(c.Out.Defs, f.Names[0], ve);
+            vIdent := ifx f.Names.Count >= 1 then f.Names[0] else null;
+            vName  := ifx vIdent != null then vIdent.Name else "it";
+            vSpan  := ifx vIdent != null then vIdent.Span else f.Span;
+            ve := makeLoopVar(c, vName, vSpan, elemType, f.Names.Count < 1, vIdent);
+            if vIdent != null  HM.set(c.Out.Defs, vIdent, ve);
             info.Value = ve;
 
-            iName := ifx f.Names.Count >= 2 then f.Names[1].Name else "itIndex";
-            iSpan := ifx f.Names.Count >= 2 then f.Names[1].Span else f.Span;
-            ie := makeLoopVar(c, iName, iSpan, Types.tS64, f.Names.Count < 2);
-            if f.Names.Count >= 2  HM.set(c.Out.Defs, f.Names[1], ie);
+            iIdent := ifx f.Names.Count >= 2 then f.Names[1] else null;
+            iName  := ifx iIdent != null then iIdent.Name else "itIndex";
+            iSpan  := ifx iIdent != null then iIdent.Span else f.Span;
+            ie := makeLoopVar(c, iName, iSpan, Types.tS64, f.Names.Count < 2, iIdent);
+            if iIdent != null  HM.set(c.Out.Defs, iIdent, ie);
             info.Index = ie;
         }
     }
@@ -666,11 +677,12 @@ checkForExpansion :: (c: *Checker, f: *Ast.For, x: Operand, reverse: bool) -> *A
     return call, true;
 }
 
-makeLoopVar :: (c: *Checker, name: string, span: Source.Span, t: *Types.Type, implicit: bool) -> *Entity {
+makeLoopVar :: (c: *Checker, name: string, span: Source.Span, t: *Types.Type, implicit: bool, ident: *Ast.Ident = null) -> *Entity {
     e := new(Entity, c.OutAlloc);
     e.Kind     = .Var;
     e.State    = .Resolved;
     e.Name     = name;
+    e.Key      = ifx ident != null then identKey(c, ident) else "";
     e.Span     = span;
     e.File     = c.File;
     e.Module   = c.Module;
@@ -806,6 +818,45 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
                 addUsingParamFields(c, e, baseDeref, sub, empty);
             }
         }
+        return;
+    }
+    if u.Stmt.Kind == .ExprStmt {
+        es := cast(*Ast.ExprStmt) u.Stmt;
+        op := checkExpr(c, es.Expr, null);
+        if c.Yielded || isBad(op)  return;
+        if op.Mode == .Type {
+            et := Types.underlying(op.Type);
+            if et.Kind == .Enum {
+                for m: et.Members {
+                    me := new(Entity, c.OutAlloc);
+                    me.Kind   = .Const;
+                    me.State  = .Resolved;
+                    me.Name   = m.Name;
+                    me.Span   = u.Span;
+                    me.File   = c.File;
+                    me.Module = c.Module;
+                    me.Type   = op.Type;
+                    me.Value  = Types.constInt(m.Value);
+                    me.Used   = true;
+                    addEntity(c, me);
+                }
+                return;
+            }
+            checkError(c, u.Span, "'using' on a type requires an enum, found %", typeName(op.Type));
+            return;
+        }
+        if es.Expr != null && es.Expr.Kind == .Ident {
+            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) es.Expr);
+            if ok && e != null && e.Type != null {
+                sub, baseDeref, isStruct := unwrapUsingStruct(e.Type);
+                if isStruct {
+                    empty: [] FieldStep;
+                    addUsingParamFields(c, e, baseDeref, sub, empty);
+                    return;
+                }
+            }
+        }
+        checkError(c, u.Span, "'using' requires an enum type, struct variable or declaration");
         return;
     }
     checkError(c, u.Span, "'using' statement expects a declaration");

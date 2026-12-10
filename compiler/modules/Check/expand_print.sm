@@ -1,0 +1,831 @@
+// Prints a checked Seam file after #insert, #expand macros, forExpansion and generated interfaces (Apache 2.0 license, see LICENSE).
+
+// Returns Seam source code of root after expanding #insert, #expand macros and static #if.
+expandToString :: (root: *Ast.File, out: *CheckedFile, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    defer builderFree(*b);
+    writeExpanded(*b, root, out);
+    return builderToString(*b, allocator);
+}
+
+writeExpanded :: (b: *StringBuilder, root: *Ast.File, out: *CheckedFile) {
+    p := ExpandPrinter.{ B = b, Out = out };
+    if root != null {
+        expandWriteStmtList(*p, root.Stmts, 0);
+    }
+}
+
+#scope_file
+
+ExpandPrinter :: struct {
+    B:   *StringBuilder;
+    Out: *CheckedFile;
+}
+
+epStr :: (p: *ExpandPrinter, s: string) {
+    builderAppend(p.B, s);
+}
+
+epIndent :: (p: *ExpandPrinter, depth: s64) {
+    for 0..<depth  epStr(p, "    ");
+}
+
+expandWriteStmtList :: (p: *ExpandPrinter, stmts: [] *Ast.Node, depth: s64) {
+    for s: stmts  expandWriteStmt(p, s, depth);
+}
+
+expandWriteStmt :: (p: *ExpandPrinter, n: *Ast.Node, depth: s64) {
+    if n == null  return;
+    if n.Kind == {
+        case .ExprStmt;
+            v := cast(*Ast.ExprStmt) n;
+            if v.Expr != null && v.Expr.Kind == .Directive {
+                d := cast(*Ast.Directive) v.Expr;
+                if d.Name == "insert" {
+                    nodes, ok := HM.get(p.Out.Inserts, d);
+                    if ok {
+                        expandWriteStmtList(p, nodes, depth);
+                        return;
+                    }
+                }
+            }
+            if v.Expr != null && v.Expr.Kind == .Call {
+                call := cast(*Ast.Call) v.Expr;
+                exp, ok := HM.get(p.Out.Expansions, call);
+                if ok && exp != null {
+                    expandWriteExpansionBlock(p, exp, depth, false);
+                    return;
+                }
+            }
+            epIndent(p, depth);
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, ";\n");
+        case .Decl;
+            v := cast(*Ast.Decl) n;
+            epIndent(p, depth);
+            expandWriteDecl(p, v, depth);
+            if !expandDeclEndsWithBrace(v)  epStr(p, ";");
+            epStr(p, "\n");
+            // If this declares a polymorphic struct with #insert and it was instantiated,
+            // print each expanded instantiation as a comment + struct body.
+            if v.IsConstant && v.Values.Count == 1 && v.Values[0] != null && v.Values[0].Kind == .StructType {
+                st := cast(*Ast.StructType) v.Values[0];
+                if st.PolyParams.Count > 0 {
+                    tmpl, ok := HM.get(p.Out.PolyStructs, st);
+                    if ok && tmpl != null && expandStructHasInsert(st.Members) {
+                        for inst: tmpl.Instances {
+                            if inst.Members.Count == 0 || inst.Type == null  continue;
+                            epIndent(p, depth);
+                            formatToBuilder(p.B, "// expanded: %\n", inst.Type.Name);
+                            epIndent(p, depth);
+                            epStr(p, ifx st.IsUnion then "union {\n" else "struct {\n");
+                            expandWriteStmtList(p, inst.Members, depth + 1);
+                            epIndent(p, depth);
+                            epStr(p, "}\n");
+                        }
+                    }
+                }
+            }
+        case .Assign;
+            v := cast(*Ast.Assign) n;
+            epIndent(p, depth);
+            expandWriteExprList(p, v.Lhs, depth);
+            epStr(p, " ");
+            epStr(p, Lexer.tokenKindString(v.Op));
+            epStr(p, " ");
+            expandWriteExprList(p, v.Rhs, depth);
+            epStr(p, ";\n");
+        case .Block;
+            v := cast(*Ast.Block) n;
+            epIndent(p, depth);
+            epStr(p, "{\n");
+            expandWriteStmtList(p, v.Stmts, depth + 1);
+            epIndent(p, depth);
+            epStr(p, "}\n");
+        case .If;
+            v := cast(*Ast.If) n;
+            if v.IsStatic {
+                taken, evaluated := HM.get(p.Out.StaticIfs, *v.Base);
+                if evaluated {
+                    branch := ifx taken then v.Body else v.ElseStmt;
+                    if branch != null {
+                        if branch.Kind == .Block {
+                            expandWriteStmtList(p, (cast(*Ast.Block) branch).Stmts, depth);
+                        } else {
+                            expandWriteStmt(p, branch, depth);
+                        }
+                    }
+                    return;
+                }
+            }
+            epIndent(p, depth);
+            expandWriteIf(p, v, depth);
+        case .For;
+            v := cast(*Ast.For) n;
+            info, ok := HM.get(p.Out.Fors, v);
+            if ok && info.Kind == .Expansion && info.Call != null {
+                exp, hasExp := HM.get(p.Out.Expansions, info.Call);
+                if hasExp && exp != null {
+                    expandWriteExpansionBlock(p, exp, depth, false);
+                    return;
+                }
+            }
+            epIndent(p, depth);
+            epStr(p, "for ");
+            if v.ByPointer  epStr(p, "* ");
+            if v.Reverse {
+                if v.ReverseIf != null {
+                    epStr(p, "<=");
+                    expandWriteExpr(p, v.ReverseIf, depth);
+                    epStr(p, " ");
+                } else {
+                    epStr(p, "< ");
+                }
+            }
+            if v.Names.Count > 0 {
+                for name, i: v.Names {
+                    if i > 0  epStr(p, ", ");
+                    expandWriteExpr(p, *name.Base, depth);
+                }
+                epStr(p, ": ");
+            }
+            expandWriteExpr(p, v.Iter, depth);
+            expandWriteBody(p, v.Body, depth);
+        case .Return;
+            v := cast(*Ast.Return) n;
+            epIndent(p, depth);
+            epStr(p, "return");
+            if v.Results.Count > 0 {
+                epStr(p, " ");
+                expandWriteExprList(p, v.Results, depth);
+            }
+            epStr(p, ";\n");
+        case .Defer;
+            v := cast(*Ast.Defer) n;
+            epIndent(p, depth);
+            epStr(p, ifx v.IsErr then "errdefer " else "defer ");
+            expandWriteInlineStmt(p, v.Stmt, depth);
+        case .Branch;
+            v := cast(*Ast.Branch) n;
+            epIndent(p, depth);
+            epStr(p, ifx v.BranchKind == .Break then "break;\n" else "continue;\n");
+        case .Using;
+            v := cast(*Ast.Using) n;
+            epIndent(p, depth);
+            epStr(p, "using ");
+            expandWriteInlineStmt(p, v.Stmt, depth);
+        case .PushContext;
+            v := cast(*Ast.PushContext) n;
+            epIndent(p, depth);
+            epStr(p, "push_context ");
+            expandWriteExpr(p, v.Expr, depth);
+            expandWriteBody(p, cast(*Ast.Node) v.Body, depth);
+        case .BacktickStmt;
+            v := cast(*Ast.BacktickStmt) n;
+            epIndent(p, depth);
+            epStr(p, "`");
+            expandWriteInlineStmt(p, v.Stmt, depth);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            if v.Name == "insert" {
+                nodes, ok := HM.get(p.Out.Inserts, v);
+                if ok {
+                    expandWriteStmtList(p, nodes, depth);
+                    return;
+                }
+            }
+            epIndent(p, depth);
+            expandWriteDirective(p, v, depth);
+            if v.Block == null && (v.Operand == null || !expandNodeIsStmt(v.Operand)) {
+                epStr(p, ";");
+            }
+            epStr(p, "\n");
+        case .Bad;
+            epIndent(p, depth);
+            epStr(p, "/* bad */;\n");
+        case;
+            epIndent(p, depth);
+            expandWriteExpr(p, n, depth);
+            epStr(p, ";\n");
+    }
+}
+
+expandWriteInlineStmt :: (p: *ExpandPrinter, n: *Ast.Node, depth: s64) {
+    if n == null {
+        epStr(p, ";\n");
+        return;
+    }
+    if n.Kind == {
+        case .Block;
+            v := cast(*Ast.Block) n;
+            epStr(p, "{\n");
+            expandWriteStmtList(p, v.Stmts, depth + 1);
+            epIndent(p, depth);
+            epStr(p, "}\n");
+        case .ExprStmt;
+            v := cast(*Ast.ExprStmt) n;
+            if v.Expr != null && v.Expr.Kind == .Call {
+                call := cast(*Ast.Call) v.Expr;
+                exp, ok := HM.get(p.Out.Expansions, call);
+                if ok && exp != null {
+                    epStr(p, "{\n");
+                    expandWriteExpansionContents(p, exp, depth + 1);
+                    epIndent(p, depth);
+                    epStr(p, "}\n");
+                    return;
+                }
+            }
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, ";\n");
+        case .Decl;
+            v := cast(*Ast.Decl) n;
+            expandWriteDecl(p, v, depth);
+            if !expandDeclEndsWithBrace(v)  epStr(p, ";");
+            epStr(p, "\n");
+        case .Assign;
+            v := cast(*Ast.Assign) n;
+            expandWriteExprList(p, v.Lhs, depth);
+            epStr(p, " ");
+            epStr(p, Lexer.tokenKindString(v.Op));
+            epStr(p, " ");
+            expandWriteExprList(p, v.Rhs, depth);
+            epStr(p, ";\n");
+        case .Return;
+            v := cast(*Ast.Return) n;
+            epStr(p, "return");
+            if v.Results.Count > 0 {
+                epStr(p, " ");
+                expandWriteExprList(p, v.Results, depth);
+            }
+            epStr(p, ";\n");
+        case .Defer;
+            v := cast(*Ast.Defer) n;
+            epStr(p, ifx v.IsErr then "errdefer " else "defer ");
+            expandWriteInlineStmt(p, v.Stmt, depth);
+        case .Branch;
+            v := cast(*Ast.Branch) n;
+            epStr(p, ifx v.BranchKind == .Break then "break;\n" else "continue;\n");
+        case;
+            expandWriteExpr(p, n, depth);
+            epStr(p, ";\n");
+    }
+}
+
+expandWriteExpansionBlock :: (p: *ExpandPrinter, exp: *Expansion, depth: s64, inline: bool) {
+    if !inline  epIndent(p, depth);
+    epStr(p, "{\n");
+    expandWriteExpansionContents(p, exp, depth + 1);
+    epIndent(p, depth);
+    epStr(p, ifx inline then "}" else "}\n");
+}
+
+expandWriteExpansionContents :: (p: *ExpandPrinter, exp: *Expansion, depth: s64) {
+    plan, ok := HM.get(p.Out.CallPlans, exp.Call);
+    if ok {
+        for param, i: exp.Params {
+            if param == null || param.Kind != .Var  continue;
+            arg := planArg(plan, i);
+            if arg == null  continue;
+            epIndent(p, depth);
+            epStr(p, param.Name);
+            epStr(p, " := ");
+            expandWriteExpr(p, arg, depth);
+            epStr(p, ";\n");
+        }
+    }
+    expandWriteStmtList(p, exp.Body, depth);
+}
+
+expandWriteIf :: (p: *ExpandPrinter, v: *Ast.If, depth: s64) {
+    epStr(p, ifx v.IsStatic then "#if " else "if ");
+    expandWriteHint(p, v.Hint);
+    if v.Cond != null && v.Cond.Kind == .Switch {
+        sw := cast(*Ast.Switch) v.Cond;
+        if sw.IsComplete  epStr(p, "#complete ");
+        expandWriteExpr(p, sw.Subject, depth);
+        epStr(p, " == {\n");
+        for cc: sw.Cases {
+            epIndent(p, depth + 1);
+            expandWriteHint(p, cc.Hint);
+            epStr(p, "case");
+            if cc.Values.Count > 0 {
+                epStr(p, " ");
+                expandWriteExprList(p, cc.Values, depth + 1);
+            }
+            epStr(p, ";\n");
+            expandWriteStmtList(p, cc.Body, depth + 2);
+        }
+        epIndent(p, depth);
+        epStr(p, "}\n");
+        return;
+    }
+    expandWriteExpr(p, v.Cond, depth);
+    if v.ElseStmt == null {
+        expandWriteBody(p, v.Body, depth);
+        return;
+    }
+    if v.Body != null && v.Body.Kind == .Block {
+        b := cast(*Ast.Block) v.Body;
+        epStr(p, " {\n");
+        expandWriteStmtList(p, b.Stmts, depth + 1);
+        epIndent(p, depth);
+        epStr(p, "} else ");
+    } else {
+        epStr(p, "\n");
+        expandWriteStmt(p, v.Body, depth + 1);
+        epIndent(p, depth);
+        epStr(p, "else ");
+    }
+    if v.ElseStmt.Kind == .If {
+        expandWriteIf(p, cast(*Ast.If) v.ElseStmt, depth);
+    } else if v.ElseStmt.Kind == .Block {
+        eb := cast(*Ast.Block) v.ElseStmt;
+        epStr(p, "{\n");
+        expandWriteStmtList(p, eb.Stmts, depth + 1);
+        epIndent(p, depth);
+        epStr(p, "}\n");
+    } else {
+        expandWriteInlineStmt(p, v.ElseStmt, depth);
+    }
+}
+
+expandWriteBody :: (p: *ExpandPrinter, body: *Ast.Node, depth: s64) {
+    if body == null {
+        epStr(p, " {}\n");
+        return;
+    }
+    if body.Kind == .Block {
+        b := cast(*Ast.Block) body;
+        epStr(p, " {\n");
+        expandWriteStmtList(p, b.Stmts, depth + 1);
+        epIndent(p, depth);
+        epStr(p, "}\n");
+        return;
+    }
+    epStr(p, " ");
+    expandWriteInlineStmt(p, body, depth);
+}
+
+expandWriteDecl :: (p: *ExpandPrinter, v: *Ast.Decl, depth: s64) {
+    expandWriteExprList(p, v.Names, depth);
+    if v.IsConstant {
+        if v.Type != null {
+            epStr(p, ": ");
+            expandWriteExpr(p, v.Type, depth);
+            epStr(p, " : ");
+        } else {
+            epStr(p, " :: ");
+        }
+        expandWriteExprList(p, v.Values, depth);
+    } else if v.Type != null && v.Values.Count > 0 {
+        epStr(p, ": ");
+        expandWriteExpr(p, v.Type, depth);
+        epStr(p, " = ");
+        expandWriteExprList(p, v.Values, depth);
+    } else if v.Type != null {
+        epStr(p, ": ");
+        expandWriteExpr(p, v.Type, depth);
+    } else if v.Values.Count > 0 {
+        epStr(p, " := ");
+        expandWriteExprList(p, v.Values, depth);
+    } else {
+        epStr(p, ":");
+    }
+    for d: v.Directives {
+        epStr(p, " ");
+        expandWriteDirective(p, d, depth);
+    }
+    for note: v.Notes {
+        epStr(p, " ");
+        expandWriteNote(p, note, depth);
+    }
+}
+
+expandWriteExpr :: (p: *ExpandPrinter, n: *Ast.Node, depth: s64) {
+    if n == null  return;
+    if n.Kind == {
+        case .File;
+            expandWriteStmtList(p, (cast(*Ast.File) n).Stmts, depth);
+        case .Bad;
+            epStr(p, "/* bad */");
+        case .Ident;
+            v := cast(*Ast.Ident) n;
+            if v.Backtick  epStr(p, "`");
+            epStr(p, v.Name);
+        case .BasicLit;
+            v := cast(*Ast.BasicLit) n;
+            if v.TokKind == .RawString {
+                Lexer.writeQuoted(p.B, v.Text);
+            } else {
+                epStr(p, v.Text);
+            }
+        case .Unary;
+            v := cast(*Ast.Unary) n;
+            epStr(p, Lexer.tokenKindString(v.Op));
+            if v.Op == .Xx  epStr(p, " ");
+            expandWriteExpr(p, v.Expr, depth);
+        case .Binary;
+            v := cast(*Ast.Binary) n;
+            expandWriteExpr(p, v.Left, depth);
+            if v.Op == .DotDotLt || v.Op == .DotDotEq || v.Op == .DotDot {
+                epStr(p, Lexer.tokenKindString(v.Op));
+            } else {
+                epStr(p, " ");
+                epStr(p, Lexer.tokenKindString(v.Op));
+                epStr(p, " ");
+            }
+            expandWriteExpr(p, v.Right, depth);
+        case .Paren;
+            v := cast(*Ast.Paren) n;
+            epStr(p, "(");
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, ")");
+        case .Call;
+            v := cast(*Ast.Call) n;
+            exp, ok := HM.get(p.Out.Expansions, v);
+            if ok && exp != null {
+                expandWriteExpansionBlock(p, exp, depth, true);
+                return;
+            }
+            expandWriteExpr(p, v.Expr, depth);
+            if v.Trailing == null || v.Args.Count > 0 {
+                epStr(p, "(");
+                expandWriteExprList(p, v.Args, depth);
+                epStr(p, ")");
+            }
+            if v.Trailing != null {
+                epStr(p, " {\n");
+                expandWriteStmtList(p, v.Trailing.Stmts, depth + 1);
+                epIndent(p, depth);
+                epStr(p, "}");
+            }
+        case .FieldValue;
+            v := cast(*Ast.FieldValue) n;
+            expandWriteExpr(p, v.Name, depth);
+            epStr(p, " = ");
+            expandWriteExpr(p, v.Value, depth);
+        case .Spread;
+            v := cast(*Ast.Spread) n;
+            epStr(p, "..");
+            expandWriteExpr(p, v.Expr, depth);
+        case .Index;
+            v := cast(*Ast.Index) n;
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, "[");
+            expandWriteExpr(p, v.Index, depth);
+            epStr(p, "]");
+        case .Selector;
+            v := cast(*Ast.Selector) n;
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, ".");
+            expandWriteExpr(p, v.Field, depth);
+        case .Deref;
+            v := cast(*Ast.Deref) n;
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, ".*");
+        case .OrBranch;
+            v := cast(*Ast.OrBranch) n;
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, " ");
+            epStr(p, Lexer.tokenKindString(v.BranchKind));
+        case .OrElse;
+            v := cast(*Ast.OrElse) n;
+            expandWriteExpr(p, v.Expr, depth);
+            epStr(p, " or_else ");
+            expandWriteExpr(p, v.Fallback, depth);
+        case .ImplicitSelector;
+            v := cast(*Ast.ImplicitSelector) n;
+            epStr(p, ".");
+            if v.Name != null  expandWriteExpr(p, *v.Name.Base, depth);
+        case .CompoundLit;
+            v := cast(*Ast.CompoundLit) n;
+            if v.Type != null  expandWriteExpr(p, v.Type, depth);
+            epStr(p, ifx v.IsArray then ".[" else ".{");
+            expandWriteExprList(p, v.Elems, depth);
+            epStr(p, ifx v.IsArray then "]" else "}");
+        case .Cast;
+            v := cast(*Ast.Cast) n;
+            epStr(p, "cast(");
+            expandWriteExpr(p, v.Type, depth);
+            epStr(p, ") ");
+            expandWriteExpr(p, v.Expr, depth);
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            epStr(p, ifx v.IsStatic then "#ifx " else "ifx ");
+            expandWriteHint(p, v.Hint);
+            expandWriteExpr(p, v.Cond, depth);
+            epStr(p, " then ");
+            expandWriteExpr(p, v.ThenExpr, depth);
+            if v.ElseExpr != null {
+                epStr(p, " else ");
+                expandWriteExpr(p, v.ElseExpr, depth);
+            }
+        case .Switch;
+            v := cast(*Ast.Switch) n;
+            if v.IsComplete  epStr(p, "#complete ");
+            expandWriteExpr(p, v.Subject, depth);
+        case .ProcLit;
+            v := cast(*Ast.ProcLit) n;
+            expandWriteProcType(p, v.Type, depth);
+            if v.Body != null {
+                epStr(p, " {\n");
+                expandWriteStmtList(p, v.Body.Stmts, depth + 1);
+                epIndent(p, depth);
+                epStr(p, "}");
+            }
+        case .ProcType;
+            expandWriteProcType(p, cast(*Ast.ProcType) n, depth);
+        case .StructType;
+            v := cast(*Ast.StructType) n;
+            epStr(p, ifx v.IsUnion then "union" else "struct");
+            if v.PolyParams.Count > 0 {
+                epStr(p, " (");
+                expandWriteFields(p, v.PolyParams, depth);
+                epStr(p, ")");
+            }
+            for d: v.Directives {
+                epStr(p, " ");
+                expandWriteDirective(p, d, depth);
+            }
+            if v.HasBody {
+                epStr(p, " {\n");
+                expandWriteStmtList(p, v.Members, depth + 1);
+                epIndent(p, depth);
+                epStr(p, "}");
+            }
+        case .EnumType;
+            v := cast(*Ast.EnumType) n;
+            epStr(p, ifx v.IsFlags then "enum_flags" else "enum");
+            if v.Backing != null {
+                epStr(p, " ");
+                expandWriteExpr(p, v.Backing, depth);
+            }
+            epStr(p, " {\n");
+            expandWriteStmtList(p, v.Members, depth + 1);
+            epIndent(p, depth);
+            epStr(p, "}");
+        case .ArrayType;
+            v := cast(*Ast.ArrayType) n;
+            epStr(p, "[");
+            if v.IsDynamic {
+                epStr(p, "..");
+            } else if v.Len != null {
+                expandWriteExpr(p, v.Len, depth);
+            }
+            epStr(p, "] ");
+            expandWriteExpr(p, v.Elem, depth);
+        case .RelativePtrType;
+            v := cast(*Ast.RelativePtrType) n;
+            epStr(p, "~");
+            if v.OffsetType != null {
+                expandWriteExpr(p, v.OffsetType, depth);
+                epStr(p, " ");
+            }
+            expandWriteExpr(p, v.Elem, depth);
+        case .VariadicType;
+            v := cast(*Ast.VariadicType) n;
+            epStr(p, "..");
+            expandWriteExpr(p, v.Elem, depth);
+        case .Poly;
+            v := cast(*Ast.Poly) n;
+            epStr(p, "$");
+            if v.Name != null  expandWriteExpr(p, *v.Name.Base, depth);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            if v.Name == "insert" {
+                nodes, ok := HM.get(p.Out.Inserts, v);
+                if ok && nodes.Count == 1 {
+                    expandWriteExpr(p, nodes[0], depth);
+                    return;
+                }
+            }
+            expandWriteDirective(p, v, depth);
+        case .Block;
+            v := cast(*Ast.Block) n;
+            epStr(p, "{\n");
+            expandWriteStmtList(p, v.Stmts, depth + 1);
+            epIndent(p, depth);
+            epStr(p, "}");
+        case .ExprStmt;
+            expandWriteExpr(p, (cast(*Ast.ExprStmt) n).Expr, depth);
+        case .Decl;
+            expandWriteDecl(p, cast(*Ast.Decl) n, depth);
+        case .Assign;
+            v := cast(*Ast.Assign) n;
+            expandWriteExprList(p, v.Lhs, depth);
+            epStr(p, " ");
+            epStr(p, Lexer.tokenKindString(v.Op));
+            epStr(p, " ");
+            expandWriteExprList(p, v.Rhs, depth);
+        case .If;
+            expandWriteIf(p, cast(*Ast.If) n, depth);
+        case .CaseClause;
+            v := cast(*Ast.CaseClause) n;
+            epStr(p, "case ");
+            expandWriteExprList(p, v.Values, depth);
+        case .For;
+            expandWriteStmt(p, n, depth);
+        case .Return;
+            v := cast(*Ast.Return) n;
+            epStr(p, "return");
+            if v.Results.Count > 0 {
+                epStr(p, " ");
+                expandWriteExprList(p, v.Results, depth);
+            }
+        case .Defer;
+            v := cast(*Ast.Defer) n;
+            epStr(p, ifx v.IsErr then "errdefer " else "defer ");
+            expandWriteExpr(p, v.Stmt, depth);
+        case .Branch;
+            v := cast(*Ast.Branch) n;
+            epStr(p, ifx v.BranchKind == .Break then "break" else "continue");
+        case .Using;
+            v := cast(*Ast.Using) n;
+            epStr(p, "using ");
+            expandWriteExpr(p, v.Stmt, depth);
+        case .PushContext;
+            v := cast(*Ast.PushContext) n;
+            epStr(p, "push_context ");
+            expandWriteExpr(p, v.Expr, depth);
+        case .BacktickStmt;
+            v := cast(*Ast.BacktickStmt) n;
+            epStr(p, "`");
+            expandWriteExpr(p, v.Stmt, depth);
+        case .Field;
+            expandWriteField(p, cast(*Ast.Field) n, depth);
+        case .Note;
+            expandWriteNote(p, cast(*Ast.Note) n, depth);
+        case .TypeRef;
+            v := cast(*Ast.TypeRef) n;
+            epStr(p, Types.toString(cast(*Types.Type) v.TypePtr, TEMP));
+    }
+}
+
+expandWriteProcType :: (p: *ExpandPrinter, v: *Ast.ProcType, depth: s64) {
+    epStr(p, "(");
+    expandWriteFields(p, v.Params, depth);
+    epStr(p, ")");
+    if v.Results.Count > 0 {
+        epStr(p, " -> ");
+        if v.Results.Count == 1 && v.Results[0].Name == null {
+            expandWriteField(p, v.Results[0], depth);
+        } else {
+            epStr(p, "(");
+            expandWriteFields(p, v.Results, depth);
+            epStr(p, ")");
+        }
+    }
+    for d: v.Directives {
+        epStr(p, " ");
+        expandWriteDirective(p, d, depth);
+    }
+    for note: v.Notes {
+        epStr(p, " ");
+        expandWriteNote(p, note, depth);
+    }
+}
+
+expandWriteDirective :: (p: *ExpandPrinter, v: *Ast.Directive, depth: s64) {
+    epStr(p, "#");
+    epStr(p, v.Name);
+    if v.Name == "assert" {
+        if v.Operand != null {
+            epStr(p, " ");
+            expandWriteExpr(p, v.Operand, depth);
+        }
+        if v.Args.Count > 0 {
+            epStr(p, ", ");
+            expandWriteExprList(p, v.Args, depth);
+        }
+        return;
+    }
+    if v.Name == "import" {
+        if v.Operand != null {
+            epStr(p, " ");
+            expandWriteExpr(p, v.Operand, depth);
+        }
+        if v.Args.Count > 0 {
+            epStr(p, "(");
+            expandWriteExprList(p, v.Args, depth);
+            epStr(p, ")");
+        }
+        if v.Flag  epStr(p, " #distinct");
+        return;
+    }
+    if v.Name == "type" && v.Flag  epStr(p, ",distinct");
+    if v.Target != null {
+        epStr(p, " ");
+        expandWriteExpr(p, v.Target, depth);
+    }
+    if v.Params.Count > 0 {
+        epStr(p, "(");
+        expandWriteFields(p, v.Params, depth);
+        epStr(p, ")");
+    }
+    if v.Args.Count > 0 {
+        if v.Name == "implements" {
+            epStr(p, ", ");
+            expandWriteExprList(p, v.Args, depth);
+        } else {
+            epStr(p, "(");
+            expandWriteExprList(p, v.Args, depth);
+            epStr(p, ")");
+        }
+    }
+    if v.Result != null {
+        epStr(p, " -> ");
+        expandWriteExpr(p, v.Result, depth);
+    }
+    if v.Operand != null {
+        epStr(p, " ");
+        expandWriteExpr(p, v.Operand, depth);
+    }
+    if v.Block != null {
+        epStr(p, " {\n");
+        expandWriteStmtList(p, v.Block.Stmts, depth + 1);
+        epIndent(p, depth);
+        epStr(p, "}");
+    }
+}
+
+expandWriteField :: (p: *ExpandPrinter, f: *Ast.Field, depth: s64) {
+    if f.IsUsing  epStr(p, "using ");
+    if f.Name != null {
+        if f.IsPoly  epStr(p, "$");
+        expandWriteExpr(p, *f.Name.Base, depth);
+        if f.Type != null && f.DefaultValue != null {
+            epStr(p, ": ");
+            expandWriteExpr(p, f.Type, depth);
+            epStr(p, " = ");
+            expandWriteExpr(p, f.DefaultValue, depth);
+        } else if f.Type != null {
+            epStr(p, ": ");
+            expandWriteExpr(p, f.Type, depth);
+        } else if f.DefaultValue != null {
+            epStr(p, " := ");
+            expandWriteExpr(p, f.DefaultValue, depth);
+        }
+    } else if f.Type != null {
+        expandWriteExpr(p, f.Type, depth);
+    }
+}
+
+expandWriteFields :: (p: *ExpandPrinter, list: [] *Ast.Field, depth: s64) {
+    for f, i: list {
+        if i > 0  epStr(p, ", ");
+        expandWriteField(p, f, depth);
+    }
+}
+
+expandWriteNote :: (p: *ExpandPrinter, n: *Ast.Note, depth: s64) {
+    epStr(p, "@");
+    epStr(p, n.Name);
+    if n.Args.Count > 0 {
+        epStr(p, "(");
+        expandWriteExprList(p, n.Args, depth);
+        epStr(p, ")");
+    }
+}
+
+expandWriteExprList :: (p: *ExpandPrinter, list: [] *Ast.Node, depth: s64) {
+    for n, i: list {
+        if i > 0  epStr(p, ", ");
+        expandWriteExpr(p, n, depth);
+    }
+}
+
+expandWriteHint :: (p: *ExpandPrinter, hint: Ast.BranchHint) {
+    if hint == .Likely    epStr(p, "#likely ");
+    else if hint == .Unlikely  epStr(p, "#unlikely ");
+}
+
+expandDeclEndsWithBrace :: (v: *Ast.Decl) -> bool {
+    if !v.IsConstant || v.Values.Count != 1 || v.Directives.Count > 0 || v.Notes.Count > 0 {
+        return false;
+    }
+    val := v.Values[0];
+    if val == null  return false;
+    if val.Kind == .ProcLit     return (cast(*Ast.ProcLit) val).Body != null;
+    if val.Kind == .StructType  return (cast(*Ast.StructType) val).HasBody;
+    if val.Kind == .EnumType    return true;
+    return false;
+}
+
+expandNodeIsStmt :: (n: *Ast.Node) -> bool {
+    if n == null  return false;
+    return n.Kind == .Block || n.Kind == .If || n.Kind == .For || n.Kind == .PushContext;
+}
+
+expandStructHasInsert :: (members: [] *Ast.Node) -> bool {
+    for m: members {
+        if m == null  continue;
+        if m.Kind == .ExprStmt {
+            es := cast(*Ast.ExprStmt) m;
+            if es.Expr != null && es.Expr.Kind == .Directive && (cast(*Ast.Directive) es.Expr).Name == "insert" {
+                return true;
+            }
+        }
+    }
+    return false;
+}

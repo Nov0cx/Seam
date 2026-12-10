@@ -823,8 +823,12 @@ parseInserted :: (c: *Checker, d: *Ast.Directive, text: string, expr: bool) -> [
     code := ifx expr then cloneString(tprint("%;", text), c.OutAlloc) else cloneString(text, c.OutAlloc);
     file := Source.makeFile(name, code, c.OutAlloc);
     HM.set(c.SourceFiles, canonicalPath(name, c.OutAlloc), file);
+    errStart := c.Diags.List.Count;
     tokens := Lexer.tokenize(file, c.Diags, c.OutAlloc);
     root := Parser.parseTokens(file, tokens, c.Diags, c.OutAlloc);
+    if c.Diags.List.Count > errStart {
+        attachOriginNotes(c, errStart, makeOrigin(c, .Insert, c.File, d.Span, "", c.Origin));
+    }
     nodes := root.Stmts;
     if expr {
         if nodes.Count != 1 || nodes[0].Kind != .ExprStmt {
@@ -851,6 +855,7 @@ PendingInsert :: struct {
     IsFilePrivate: bool;
     InStaticIf:    bool;
     Suppressed:    WarningSet;
+    Origin:        *Origin;
 }
 
 runInsertTask :: (c: *Checker, pi: PendingInsert) {
@@ -866,11 +871,14 @@ runInsertTask :: (c: *Checker, pi: PendingInsert) {
     c.CurrentLoop        = null;
     c.DeferDepth         = 0;
     c.SuppressedWarnings = pi.Suppressed;
+    c.Origin             = pi.Origin;
 
     nodes, ok := insertCode(c, pi.Directive, expr = false);
     if c.Yielded  return;
     if ok {
-        if pi.Module.Iface != null && !checkSmiInsertStmts(c, nodes) {
+        savedOrigin := pushOrigin(c, .Insert, pi.File, pi.Directive.Span);
+        defer c.Origin = savedOrigin;
+        if (pi.Module.Iface != null || (c.Opts.ExpandSmi && pi.Module.IsRoot)) && !checkSmiInsertStmts(c, nodes) {
             finishProducer(c, pi.Module);
             return;
         }
