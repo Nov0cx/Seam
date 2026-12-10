@@ -1,0 +1,268 @@
+// Unit tests for Stage C compiler modules: Source, Diag, Target (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+#import "Testing";
+
+Source :: #import "Source";
+Diag   :: #import "Diag";
+Target :: #import "Target";
+MemFS  :: #import "FileSystem"(impl = "Memory");
+
+sourceLoadAndLineLookup :: () @test {
+    expectEq(MemFS.makeDirectory("src"), .None);
+    content := "first line\r\nsecond\n\nlast";
+    expectEq(MemFS.writeEntireFile("src/sample.sm", cast([] u8) content), .None);
+    defer MemFS.remove("src/sample.sm");
+    defer MemFS.remove("src");
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        file, err := Source.loadFile(MemFS, "src/sample.sm");
+        expectEq(err, .None);
+        expect(file != null);
+        if file != null {
+            defer Source.destroyFile(file);
+
+            expectEq(file.LineStarts.Count, cast(s64) 4);
+
+            // Start of line 1
+            lc0 := Source.lineCol(file, 0);
+            expectEq(lc0.Line, cast(s64) 1);
+            expectEq(lc0.Col, cast(s64) 1);
+            expectEq(Source.lineText(file, 0), "first line");
+
+            // Line 2 ("second" starts at byte 12)
+            lc2 := Source.lineCol(file, 14);
+            expectEq(lc2.Line, cast(s64) 2);
+            expectEq(lc2.Col, cast(s64) 3);
+            expectEq(Source.lineText(file, 14), "second");
+
+            // Empty line 3 (starts at byte 19)
+            lc3 := Source.lineCol(file, 19);
+            expectEq(lc3.Line, cast(s64) 3);
+            expectEq(lc3.Col, cast(s64) 1);
+            expectEq(Source.lineText(file, 19), "");
+
+            // Last line without trailing newline (starts at byte 20)
+            lc4 := Source.lineCol(file, 23);
+            expectEq(lc4.Line, cast(s64) 4);
+            expectEq(lc4.Col, cast(s64) 4);
+            expectEq(Source.lineText(file, 23), "last");
+        }
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+sourceEmptyAndMissingFiles :: () @test {
+    empty: [] u8;
+    expectEq(MemFS.writeEntireFile("empty.sm", empty), .None);
+    defer MemFS.remove("empty.sm");
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        file, err := Source.loadFile(MemFS, "empty.sm");
+        expectEq(err, .None);
+        expect(file != null);
+        if file != null {
+            defer Source.destroyFile(file);
+            expectEq(file.Text.Count, cast(s64) 0);
+            lc := Source.lineCol(file, 0);
+            expectEq(lc.Line, cast(s64) 1);
+            expectEq(lc.Col, cast(s64) 1);
+            expectEq(Source.lineText(file, 0), "");
+        }
+
+        missing, missErr := Source.loadFile(MemFS, "does_not_exist.sm");
+        expect(missing == null);
+        expectEq(missErr, .NotFound);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+diagFormatAndCarets :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        file := Source.makeFile("test.sm", "\tfoo := bar + 1;\nsecond line\n");
+        defer Source.destroyFile(file);
+
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        // Tab-indented multi-character span on "bar" (bytes 8..11)
+        Diag.error(*diags, file, .{ 8, 11 }, "unknown identifier '%'", "bar");
+        // Tagged warning with span extending past end of line (clamped to line end)
+        Diag.warning(*diags, file, .{ 17, 40 }, "unused", "unused line");
+        // Fileless diagnostic
+        Diag.error(*diags, null, .{}, "link failed");
+
+        expectEq(diags.ErrorCount, cast(s64) 2);
+        expectEq(diags.WarningCount, cast(s64) 1);
+
+        rendered := Diag.toString(*diags);
+        defer free(cast(*void) rendered.Data, rendered.Count);
+
+        expected := "test.sm:1:9: error: unknown identifier 'bar'\n    \tfoo := bar + 1;\n    \t       ^~~\ntest.sm:2:1: warning: unused line [unused]\n    second line\n    ^~~~~~~~~~~\nerror: link failed\n";
+        expectEq(rendered, expected);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+diagSortNotesAndTruncate :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        fileA := Source.makeFile("a.sm", "alpha\nbeta\n");
+        defer Source.destroyFile(fileA);
+        fileB := Source.makeFile("b.sm", "gamma\ndelta\n");
+        defer Source.destroyFile(fileB);
+
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        // Added out of order: fileless, b.sm line 2, a.sm line 1 with attached note
+        Diag.error(*diags, null, .{}, "global error");
+        Diag.error(*diags, fileB, .{ 6, 11 }, "in b");
+        Diag.error(*diags, fileA, .{ 0, 5 }, "in a");
+        Diag.note(*diags, fileB, .{ 0, 5 }, "see here");
+
+        // Snapshot before speculative diagnostics, then roll back via truncate.
+        savedCount := diags.List.Count;
+        savedErrors := diags.ErrorCount;
+        Diag.error(*diags, fileA, .{ 6, 10 }, "rolled back error");
+        Diag.warning(*diags, fileA, .{ 6, 10 }, "w", "rolled back warning");
+        expectEq(diags.ErrorCount, cast(s64) 4);
+        expectEq(diags.WarningCount, cast(s64) 1);
+
+        Diag.truncate(*diags, savedCount, savedErrors);
+        expectEq(diags.List.Count, cast(s64) 4);
+        expectEq(diags.ErrorCount, cast(s64) 3);
+        expectEq(diags.WarningCount, cast(s64) 0);
+
+        ordered := Diag.sorted(*diags);
+        defer free(cast(*void) ordered.Data, ordered.Count * sizeOf(Diag.Diagnostic));
+
+        expectEq(ordered.Count, cast(s64) 4);
+        // Order: a.sm error, its attached note (even though note is in b.sm), b.sm error, fileless error
+        expectEq(ordered[0].Message, "in a");
+        expectEq(ordered[1].Severity, .Note);
+        expectEq(ordered[1].Message, "see here");
+        expectEq(ordered[2].Message, "in b");
+        expect(ordered[3].File == null);
+        expectEq(ordered[3].Message, "global error");
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+targetPlatformsAndPackaging :: () @test {
+    host := Target.hostTarget();
+    #if OS == .Windows {
+        expectEq(host.OperatingSystem, .Windows);
+        expectEq(Target.targetName(host), "windows-x64");
+    } else {
+        expectEq(host.OperatingSystem, .Linux);
+        expectEq(Target.targetName(host), "linux-x64");
+    }
+
+    win, winOk := Target.parseTarget("windows-x64");
+    expect(winOk);
+    expectEq(win.ABI, .MSVC);
+    expectEq(win.ObjectFormat, .COFF);
+    expectEq(win.CallingConvention, .Win64);
+    expect(win.SDK != null);
+    if win.SDK != null {
+        expectEq(win.SDK.Triple, "x86_64-pc-windows-msvc");
+        expectEq(win.SDK.ABI.ShadowSpace, cast(u32) 32);
+        expectEq(win.SDK.ABI.SeamIntArgRegs, cast(u32) 4);
+        expect(win.SDK.ABI.PositionalArgSlots);
+        expectEq(win.SDK.ABI.CBitfieldRule, .MSVC);
+        expect(!win.SDK.ABI.PICByDefault);
+        expect(!win.SDK.Runtime.SupportsThreadSanitizer);
+    }
+
+    lin, linOk := Target.targetFor(.Linux, .X86_64);
+    expect(linOk);
+    expectEq(lin.ABI, .SystemV);
+    expectEq(lin.ObjectFormat, .ELF);
+    expectEq(lin.CallingConvention, .SysV64);
+    expect(lin.SDK != null);
+    if lin.SDK != null {
+        expectEq(lin.SDK.Triple, "x86_64-unknown-linux-gnu");
+        expectEq(lin.SDK.ABI.RedZone, cast(u32) 128);
+        expectEq(lin.SDK.ABI.SeamIntArgRegs, cast(u32) 6);
+        expectEq(lin.SDK.ABI.SeamFloatArgRegs, cast(u32) 8);
+        expect(!lin.SDK.ABI.PositionalArgSlots);
+        expectEq(lin.SDK.ABI.CBitfieldRule, .SystemV);
+        expect(lin.SDK.ABI.PICByDefault);
+        expect(lin.SDK.Runtime.SupportsThreadSanitizer);
+    }
+
+    _, badOk := Target.parseTarget("unknown-arch");
+    expect(!badOk);
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        // Library link arguments
+        _, skipLibc := Target.libraryLinkArg(win, "libc", true);
+        expect(!skipLibc);
+        _, skipLibm := Target.libraryLinkArg(win, "libm", true);
+        expect(!skipLibm);
+
+        k32, k32Ok := Target.libraryLinkArg(win, "kernel32", true);
+        defer free(cast(*void) k32.Data, k32.Count);
+        expect(k32Ok);
+        expectEq(k32, "-lkernel32");
+
+        linM, linMOk := Target.libraryLinkArg(lin, "libm", true);
+        defer free(cast(*void) linM.Data, linM.Count);
+        expect(linMOk);
+        expectEq(linM, "-lm");
+
+        // Packaging output names
+        winExe := Target.outputFileName(win, "seam", .Executable);
+        defer free(cast(*void) winExe.Data, winExe.Count);
+        expectEq(winExe, "seam.exe");
+
+        winDll := Target.outputFileName(win, "seam", .SharedLibrary);
+        defer free(cast(*void) winDll.Data, winDll.Count);
+        expectEq(winDll, "seam.dll");
+
+        winLib := Target.outputFileName(win, "seam", .StaticLibrary);
+        defer free(cast(*void) winLib.Data, winLib.Count);
+        expectEq(winLib, "seam.lib");
+
+        linExe := Target.outputFileName(lin, "seam", .Executable);
+        defer free(cast(*void) linExe.Data, linExe.Count);
+        expectEq(linExe, "seam");
+
+        linSo := Target.outputFileName(lin, "seam", .SharedLibrary);
+        defer free(cast(*void) linSo.Data, linSo.Count);
+        expectEq(linSo, "libseam.so");
+
+        linA := Target.outputFileName(lin, "seam", .StaticLibrary);
+        defer free(cast(*void) linA.Data, linA.Count);
+        expectEq(linA, "libseam.a");
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+main :: () {
+    failed := runAllTests();
+    print("% tests failed\n", failed);
+    if failed > 0  exitProcess(1);
+}

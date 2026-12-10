@@ -1,0 +1,230 @@
+// Compiler diagnostics (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+
+Severity :: enum u8 {
+    Error;
+    Warning;
+    Note;
+}
+
+Diagnostic :: struct {
+    Severity: Severity;
+    File:     *Source.SourceFile;
+    Span:     Source.Span;
+    Message:  string;
+    Tag:      string; // optional warning name printed as "[tag]"
+}
+
+Diagnostics :: struct #no_copy {
+    List:         [..] Diagnostic;
+    ErrorCount:   s64;
+    WarningCount: s64;
+    Allocator:    Allocator;
+}
+
+init :: (d: *Diagnostics, allocator := context.Allocator) {
+    empty: [..] Diagnostic;
+    d.List = empty;
+    d.List.Allocator = allocator;
+    d.ErrorCount = 0;
+    d.WarningCount = 0;
+    d.Allocator = allocator;
+}
+
+destroy :: (d: *Diagnostics) {
+    for d.List {
+        if it.Message.Data != null {
+            free(cast(*void) it.Message.Data, it.Message.Count, d.Allocator);
+        }
+    }
+    arrayFree(*d.List);
+    d.ErrorCount = 0;
+    d.WarningCount = 0;
+    d.Allocator = .{};
+}
+
+// Removes diagnostics appended after count, used when a paused checker task rolls back.
+truncate :: (d: *Diagnostics, count: s64, errorCount: s64) {
+    if count < 0  count = 0;
+    if count > d.List.Count  count = d.List.Count;
+    for i: count..<d.List.Count {
+        if d.List[i].Severity == .Warning  d.WarningCount -= 1;
+        msg := d.List[i].Message;
+        if msg.Data != null {
+            free(cast(*void) msg.Data, msg.Count, d.Allocator);
+        }
+    }
+    d.List.Count = count;
+    d.ErrorCount = errorCount;
+}
+
+add :: (d: *Diagnostics, severity: Severity, file: *Source.SourceFile, span: Source.Span, format: string, args: ..Any) #cold {
+    addTagged(d, severity, file, span, "", format, ..args);
+}
+
+addTagged :: (d: *Diagnostics, severity: Severity, file: *Source.SourceFile, span: Source.Span, tag: string, format: string, args: ..Any) #cold {
+    message := aprint(d.Allocator, format, ..args);
+    arrayAdd(*d.List, Diagnostic.{ severity, file, span, message, tag });
+    if severity == .Error {
+        d.ErrorCount += 1;
+    } else if severity == .Warning {
+        d.WarningCount += 1;
+    }
+}
+
+error :: (d: *Diagnostics, file: *Source.SourceFile, span: Source.Span, format: string, args: ..Any) #cold {
+    add(d, .Error, file, span, format, ..args);
+}
+
+warning :: (d: *Diagnostics, file: *Source.SourceFile, span: Source.Span, tag: string, format: string, args: ..Any) #cold {
+    addTagged(d, .Warning, file, span, tag, format, ..args);
+}
+
+note :: (d: *Diagnostics, file: *Source.SourceFile, span: Source.Span, format: string, args: ..Any) #cold {
+    add(d, .Note, file, span, format, ..args);
+}
+
+// Writes "path:line:col: error: message", the source line, and a caret line into b.
+// A diagnostic without a file (for example a failed backend build) is "error: message".
+write :: (b: *StringBuilder, diag: Diagnostic) {
+    label := severityLabel(diag.Severity);
+    if diag.File == null {
+        if diag.Tag.Count > 0 {
+            formatToBuilder(b, "%: % [%]\n", label, diag.Message, diag.Tag);
+        } else {
+            formatToBuilder(b, "%: %\n", label, diag.Message);
+        }
+        return;
+    }
+
+    lc := Source.lineCol(diag.File, diag.Span.Lo);
+    if diag.Tag.Count > 0 {
+        formatToBuilder(b, "%:%:%: %: % [%]\n", diag.File.Path, lc.Line, lc.Col, label, diag.Message, diag.Tag);
+    } else {
+        formatToBuilder(b, "%:%:%: %: %\n", diag.File.Path, lc.Line, lc.Col, label, diag.Message);
+    }
+
+    line := Source.lineText(diag.File, diag.Span.Lo);
+    formatToBuilder(b, "    %\n    ", line);
+
+    indent := lc.Col - 1;
+    if indent > line.Count  indent = line.Count;
+    for i: 0..<indent {
+        builderAppendByte(b, ifx line[i] == 9 then cast(u8) 9 else cast(u8) 32); // '\t' or ' '
+    }
+
+    // The caret line stops at the end of the source line.
+    spanLen: s64 = ifx diag.Span.Hi >= diag.Span.Lo then cast(s64) (diag.Span.Hi - diag.Span.Lo) else 0;
+    avail := line.Count - indent;
+    if avail < 0  avail = 0;
+    width := ifx spanLen < avail then spanLen else avail;
+    if width < 1  width = 1;
+
+    builderAppendByte(b, 94); // '^'
+    for 1..<width {
+        builderAppendByte(b, 126); // '~'
+    }
+    builderAppendByte(b, 10); // '\n'
+}
+
+writeAll :: (b: *StringBuilder, d: *Diagnostics) {
+    if b.Buffer.Allocator.Proc == TEMP.Proc {
+        items := sorted(d, HEAP);
+        defer if items.Data != null  free(items.Data, items.Count * sizeOf(Diagnostic), HEAP);
+        for items  write(b, it);
+        return;
+    }
+    withTempMark {
+        items := sorted(d, TEMP);
+        for items  write(b, it);
+    }
+}
+
+// Diagnostics ordered by file and position so the order does not depend on checking order.
+// A note stays after the diagnostic before it. Diagnostics without a file come last.
+sorted :: (d: *Diagnostics, allocator := context.Allocator) -> [] Diagnostic {
+    if d.List.Count == 0 {
+        empty: [] Diagnostic;
+        return empty;
+    }
+
+    // Allocate out before tempMark so rewinding TEMP never invalidates out when allocator == TEMP.
+    out := newArray(d.List.Count, Diagnostic, allocator);
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    groups: [..] Group;
+    groups.Allocator = TEMP;
+    arrayReserve(*groups, d.List.Count);
+    for diag, i: d.List {
+        if diag.Severity == .Note && groups.Count > 0 {
+            groups[groups.Count - 1].End = i + 1;
+        } else {
+            arrayAdd(*groups, Group.{ i, i + 1 });
+        }
+    }
+
+    // Insertion sort: stable, and diagnostic lists are short.
+    for i: 1..<groups.Count {
+        g := groups[i];
+        j := i;
+        for j > 0 && groupLess(d.List, g, groups[j - 1]) {
+            groups[j] = groups[j - 1];
+            j -= 1;
+        }
+        groups[j] = g;
+    }
+
+    pos: s64 = 0;
+    for g: groups {
+        for i: g.First..<g.End {
+            out[pos] = d.List[i];
+            pos += 1;
+        }
+    }
+    return out;
+}
+
+toString :: (d: *Diagnostics, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    defer builderFree(*b);
+    writeAll(*b, d);
+    return builderToString(*b, allocator);
+}
+
+#scope_file
+
+Group :: struct {
+    First: s64;
+    End:   s64;
+}
+
+severityLabel :: (s: Severity) -> string {
+    if s == {
+        case .Error;   return "error";
+        case .Warning; return "warning";
+        case .Note;    return "note";
+        case;          return "error";
+    }
+}
+
+groupLess :: (list: [] Diagnostic, a: Group, b: Group) -> bool {
+    x := list[a.First];
+    y := list[b.First];
+    if (x.File == null) != (y.File == null)  return y.File == null;
+    if x.File == null  return false;
+    if x.File.Path != y.File.Path  return stringLess(x.File.Path, y.File.Path);
+    return x.Span.Lo < y.Span.Lo;
+}
+
+stringLess :: (a: string, b: string) -> bool {
+    n := ifx a.Count < b.Count then a.Count else b.Count;
+    for i: 0..<n {
+        if a[i] != b[i]  return a[i] < b[i];
+    }
+    return a.Count < b.Count;
+}

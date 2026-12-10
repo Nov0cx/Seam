@@ -1,0 +1,123 @@
+// Build metaprogram for the self-hosted Seam compiler (Apache 2.0 license, see LICENSE).
+//
+// Usage:
+//   seam build compiler/Build.sm                  -> builds build/stage1/seam(.exe)
+//   seam build compiler/Build.sm - test           -> builds and runs build/stage1/compiler_tests(.exe)
+//   seam build compiler/Build.sm - release        -> builds optimized compiler
+//   seam build compiler/Build.sm - out=build/out  -> custom output directory
+
+#import "Core";
+#import "Compiler";
+#import "Testing";
+
+#run build();
+
+#scope_file
+
+LIBC :: #system_library "libc";
+cSystem :: (cmd: *u8) -> s32 #foreign LIBC "system";
+
+hasFlag :: (args: [] string, flag: string) -> bool #compile_time {
+    for args  if it == flag  return true;
+    return false;
+}
+
+getArg :: (args: [] string, key: string, default: string) -> string #compile_time {
+    prefix := tprint("%=", key);
+    for args {
+        if it.Count >= prefix.Count && it[0..<prefix.Count] == prefix {
+            return it[prefix.Count..<it.Count];
+        }
+    }
+    return default;
+}
+
+buildImportPaths :: (existing: [] string) -> [] string #compile_time {
+    paths: [..] string;
+    arrayAdd(*paths, "compiler/modules");
+    arrayAdd(*paths, "modules");
+    for existing  arrayAdd(*paths, it);
+    return paths;
+}
+
+runExecutable :: (exePath: string) -> s32 #compile_time {
+    b: StringBuilder;
+    builderInit(*b, exePath.Count + 8);
+    defer builderFree(*b);
+
+    builderAppendByte(*b, 34); // '"'
+    #if OS == .Windows {
+        for i: 0..<exePath.Count {
+            ch := exePath[i];
+            builderAppendByte(*b, ifx ch == 47 then cast(u8) 92 else ch); // '/' -> '\'
+        }
+    } else {
+        hasSlash := false;
+        for i: 0..<exePath.Count {
+            if exePath[i] == 47 {
+                hasSlash = true;
+                break;
+            }
+        }
+        if !hasSlash  builderAppend(*b, "./");
+        builderAppend(*b, exePath);
+    }
+    builderAppendByte(*b, 34); // '"'
+
+    return cSystem(tempCString(builderStringView(*b)));
+}
+
+build :: () #compile_time {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    args    := getBuildOptions().CompileTimeCommandLine;
+    testing := hasFlag(args, "test");
+    release := hasFlag(args, "release");
+    outDir  := getArg(args, "out", default = "build/stage1");
+
+    wsName := ifx testing then "compiler_tests" else "seam";
+    w      := compilerCreateWorkspace(wsName);
+    opts   := getBuildOptions(w);
+    opts.OutputExecutableName = wsName;
+    opts.OutputPath           = outDir;
+    opts.ImportPath           = buildImportPaths(opts.ImportPath);
+    if release  setOptimization(*opts, .Optimized);
+    setBuildOptions(opts, w);
+
+    addBuildString(tprint("DEBUG :: %;\nTESTING :: %;\n", !release, testing), w);
+
+    compilerBeginIntercept(w);
+    if testing  addBuildFile("tests/compiler_tests.sm", w);
+    else        addBuildFile("main.sm", w);
+
+    tests: Testing;
+    builtExe := "";
+    failed   := false;
+
+    for true {
+        msg := compilerWaitForMessage();
+        if testing  testingHandleMessage(*tests, w, msg);
+
+        if msg.Kind == .Phase {
+            phase := cast(*MessagePhase) msg;
+            if phase.Phase == .PostWriteExecutable {
+                builtExe = sprint("%", phase.ExecutableName);
+            }
+        } else if msg.Kind == .Complete {
+            failed = (cast(*MessageComplete) msg).Failed;
+            break;
+        }
+    }
+    compilerEndIntercept(w);
+
+    if failed {
+        compilerReport(ifx testing then "compiler test build failed" else "compiler build failed");
+    }
+
+    if testing && builtExe.Count > 0 {
+        exitCode := runExecutable(builtExe);
+        if exitCode != 0 {
+            compilerReport(tprint("compiler unit tests failed (exit %)", exitCode));
+        }
+    }
+}

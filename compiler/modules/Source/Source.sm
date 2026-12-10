@@ -1,0 +1,91 @@
+// Source files, spans, and line/column lookup (Apache 2.0 license, see LICENSE).
+
+// Byte range [Lo, Hi) in one source file.
+Span :: struct {
+    Lo: u32;
+    Hi: u32;
+}
+
+Position :: struct {
+    Line: s64; // 1-based
+    Col:  s64; // 1-based, counts bytes
+}
+
+SourceFile :: struct #no_copy {
+    Path:       string;
+    Text:       string;
+    LineStarts: [..] u32; // byte offset of the first byte of each line
+    Allocator:  Allocator;
+    OwnsText:   bool;
+}
+
+// Reads a file through FS. The text and the line table live in allocator.
+loadFile :: ($FS: #interface "FileSystem", path: string, allocator := context.Allocator) -> *SourceFile, FS.FsError {
+    data, err := FS.readEntireFile(path, allocator);
+    if #unlikely err != .None  return null, err;
+    file := makeFile(path, cast(string) data, allocator);
+    file.OwnsText = true;
+    return file, .None;
+}
+
+// Makes a SourceFile from text in memory. The text and path are not copied.
+makeFile :: (path: string, text: string, allocator := context.Allocator) -> *SourceFile {
+    file := cast(*SourceFile) alloc(sizeOf(SourceFile), alignOf(SourceFile), allocator);
+    file.Path = path;
+    file.Text = text;
+    file.Allocator = allocator;
+    file.LineStarts.Allocator = allocator;
+
+    arrayReserve(*file.LineStarts, text.Count / 32 + 1);
+    arrayAdd(*file.LineStarts, 0);
+    for i: 0..<text.Count {
+        if text[i] == 10 { // '\n'
+            arrayAdd(*file.LineStarts, cast(u32) (i + 1));
+        }
+    }
+    return file;
+}
+
+// Frees the line table, the text (when loaded by loadFile), and the SourceFile itself.
+destroyFile :: (file: *SourceFile) {
+    if file == null  return;
+    a := file.Allocator;
+    arrayFree(*file.LineStarts);
+    if file.OwnsText && file.Text.Data != null {
+        free(cast(*void) file.Text.Data, file.Text.Count, a);
+    }
+    free(file, sizeOf(SourceFile), a);
+}
+
+// Returns the 1-based line and byte column for a byte offset in file.
+lineCol :: (file: *SourceFile, offset: u32) -> Position {
+    if file == null || file.LineStarts.Count == 0  return .{ 1, 1 };
+
+    // Binary search for the last line start <= offset.
+    lo: s64 = 0;
+    hi: s64 = file.LineStarts.Count - 1;
+    for lo < hi {
+        mid := lo + (hi - lo + 1) / 2;
+        if file.LineStarts[mid] <= offset {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return .{
+        Line = lo + 1,
+        Col  = cast(s64) (offset - file.LineStarts[lo]) + 1,
+    };
+}
+
+// Text of the line that holds offset, without the line break.
+lineText :: (file: *SourceFile, offset: u32) -> string {
+    if file == null || file.LineStarts.Count == 0  return "";
+    lc := lineCol(file, offset);
+    lo := cast(s64) file.LineStarts[lc.Line - 1];
+    hi := lo;
+    for hi < file.Text.Count && file.Text[hi] != 10 && file.Text[hi] != 13 {
+        hi += 1;
+    }
+    return file.Text[lo..<hi];
+}

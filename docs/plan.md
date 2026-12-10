@@ -201,10 +201,10 @@ compiler/
 Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Build.sm` and compares its output against `compiler-bootstrap/`.
 
 1. **Setup, source, diagnostics and targets**
-   - [ ] Create `compiler/Build.sm` and skeleton `compiler/main.sm` (built by `compiler-bootstrap`)
-   - [ ] Port `Source` (`source/source.odin`) and `Diag` (`diag/diag.odin`) using `FileSystem` and `Core.StringBuilder`
-   - [ ] Implement `Target` and platform folders `platforms/windows/` and `platforms/linux/` (design document, "Targets and platforms")
-   - [ ] Unit tests with `FileSystem(impl = "Memory")` and `TrackingAllocator` (zero leaks)
+   - [x] Create `compiler/Build.sm` and skeleton `compiler/main.sm` (built by `compiler-bootstrap`)
+   - [x] Port `Source` (`source/source.odin`) and `Diag` (`diag/diag.odin`) using `FileSystem` and `Core.StringBuilder`
+   - [x] Implement `Target` and platform folders `platforms/windows/` and `platforms/linux/` (design document, "Targets and platforms")
+   - [x] Unit tests with `FileSystem(impl = "Memory")` and `TrackingAllocator` (zero leaks)
 
 2. **Lexer, AST and parser**
    - [ ] Port `Lexer` (`lexer/`, ~800 lines) using `Utf8` and `#likely`/`#unlikely`

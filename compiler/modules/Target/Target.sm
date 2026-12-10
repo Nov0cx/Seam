@@ -1,0 +1,203 @@
+// Target description and platform selection (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+
+Architecture :: enum u8 {
+    X86_64;
+    ARM64;
+}
+
+OperatingSystem :: enum u8 {
+    Windows;
+    Linux;
+    MacOS;
+}
+
+ABI :: enum u8 {
+    MSVC;
+    SystemV;
+}
+
+ObjectFormat :: enum u8 {
+    COFF;
+    ELF;
+    MachO;
+}
+
+CallingConvention :: enum u8 {
+    Win64;
+    SysV64;
+}
+
+BitfieldRule :: enum u8 {
+    MSVC;
+    SystemV;
+}
+
+OutputKind :: enum u8 {
+    Executable;
+    SharedLibrary;
+    StaticLibrary;
+}
+
+ABIConfig :: struct {
+    PointerSize:        u32;
+    PointerAlign:       u32;
+    StackAlign:         u32;
+    ShadowSpace:        u32;
+    RedZone:            u32;
+    SeamIntArgRegs:     u32;
+    SeamFloatArgRegs:   u32;
+    PositionalArgSlots: bool;
+    SeamIntRetRegs:     u32;
+    SeamFloatRetRegs:   u32;
+    ContextRegister:    string;
+    CBitfieldRule:      BitfieldRule;
+    PICByDefault:       bool;
+}
+
+RuntimeConfig :: struct {
+    RuntimeSource:           string;
+    DefaultSystemLibraries:  [] string;
+    SkippedSystemLibraries:  [] string;
+    StripLibPrefix:          bool;
+    SupportsThreadSanitizer: bool;
+}
+
+LinkerConfig :: struct {
+    Driver:            string;
+    Archiver:          string;
+    ObjectExtension:   string;
+    DebugFlag:         string;
+    SharedFlag:        string;
+    LibraryPrefixFlag: string;
+}
+
+EntryPointConfig :: struct {
+    Symbol:             string;
+    RuntimeEntrySymbol: string;
+}
+
+PackagingConfig :: struct {
+    ExecutableExtension:    string;
+    SharedLibraryPrefix:    string;
+    SharedLibraryExtension: string;
+    StaticLibraryPrefix:    string;
+    StaticLibraryExtension: string;
+    DebugInfoExtension:     string;
+}
+
+TargetSDK :: struct {
+    Name:       string;
+    Triple:     string;
+    DataLayout: string;
+    CPU:        string;
+    ABI:        ABIConfig;
+    Runtime:    RuntimeConfig;
+    Linker:     LinkerConfig;
+    EntryPoint: EntryPointConfig;
+    Packaging:  PackagingConfig;
+}
+
+Target :: struct {
+    Architecture:      Architecture;
+    OperatingSystem:   OperatingSystem;
+    ABI:               ABI;
+    ObjectFormat:      ObjectFormat;
+    CallingConvention: CallingConvention;
+    SDK:               *TargetSDK;
+}
+
+#load "../../platforms/windows/windows.sm";
+#load "../../platforms/linux/linux.sm";
+
+hostTarget :: () -> Target {
+    #if OS == .Windows {
+        return windowsX64Target();
+    } else {
+        return linuxX64Target();
+    }
+}
+
+targetFor :: (os: OperatingSystem, arch: Architecture) -> Target, bool {
+    if os == .Windows && arch == .X86_64  return windowsX64Target(), true;
+    if os == .Linux   && arch == .X86_64  return linuxX64Target(), true;
+    empty: Target;
+    return empty, false;
+}
+
+parseTarget :: (name: string) -> Target, bool {
+    if name == "windows-x64" || name == "windows-x86_64"  return windowsX64Target(), true;
+    if name == "linux-x64"   || name == "linux-x86_64"    return linuxX64Target(), true;
+    empty: Target;
+    return empty, false;
+}
+
+targetName :: (t: Target) -> string {
+    if t.SDK != null && t.SDK.Name.Count > 0  return t.SDK.Name;
+    return "unknown";
+}
+
+// Formats a #library or #system_library entry into a linker argument.
+// Returns "", false when the platform skips the library (for example libc/libm on Windows).
+libraryLinkArg :: (t: Target, name: string, isSystem: bool, allocator := context.Allocator) -> string, bool {
+    if !isSystem {
+        return cloneText(name, allocator), true;
+    }
+    sdk := t.SDK;
+    if sdk == null  return cloneText(name, allocator), true;
+    for sdk.Runtime.SkippedSystemLibraries {
+        if it == name  return "", false;
+    }
+    trimmed := name;
+    if sdk.Runtime.StripLibPrefix && trimmed.Count > 3 && trimmed[0..<3] == "lib" {
+        trimmed = trimmed[3..<trimmed.Count];
+    }
+    return concat2(sdk.Linker.LibraryPrefixFlag, trimmed, allocator), true;
+}
+
+// Formats an output file name from stem in the target's packaging convention.
+outputFileName :: (t: Target, stem: string, kind: OutputKind, allocator := context.Allocator) -> string {
+    sdk := t.SDK;
+    if sdk == null  return cloneText(stem, allocator);
+    pkg := sdk.Packaging;
+    if kind == {
+        case .Executable;
+            return concat2(stem, pkg.ExecutableExtension, allocator);
+        case .SharedLibrary;
+            return concat3(pkg.SharedLibraryPrefix, stem, pkg.SharedLibraryExtension, allocator);
+        case .StaticLibrary;
+            return concat3(pkg.StaticLibraryPrefix, stem, pkg.StaticLibraryExtension, allocator);
+        case;
+            return cloneText(stem, allocator);
+    }
+}
+
+#scope_file
+
+cloneText :: (s: string, allocator: Allocator) -> string {
+    if s.Count <= 0  return "";
+    buf := newArray(s.Count, u8, allocator);
+    for i: 0..<s.Count  buf[i] = s[i];
+    return cast(string) buf;
+}
+
+concat2 :: (a: string, b: string, allocator: Allocator) -> string {
+    total := a.Count + b.Count;
+    if total <= 0  return "";
+    buf := newArray(total, u8, allocator);
+    for i: 0..<a.Count  buf[i] = a[i];
+    for i: 0..<b.Count  buf[a.Count + i] = b[i];
+    return cast(string) buf;
+}
+
+concat3 :: (a: string, b: string, c: string, allocator: Allocator) -> string {
+    total := a.Count + b.Count + c.Count;
+    if total <= 0  return "";
+    buf := newArray(total, u8, allocator);
+    pos: s64 = 0;
+    for i: 0..<a.Count  { buf[pos] = a[i]; pos += 1; }
+    for i: 0..<b.Count  { buf[pos] = b[i]; pos += 1; }
+    for i: 0..<c.Count  { buf[pos] = c[i]; pos += 1; }
+    return cast(string) buf;
+}
