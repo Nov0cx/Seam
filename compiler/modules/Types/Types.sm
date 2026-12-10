@@ -1,0 +1,1085 @@
+// Seam types. Type identity is pointer identity: composite types are interned,
+// structs and enums are nominal (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+Target :: #import "Target";
+HM     :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "s128.sm";
+#load "abi.sm";
+
+Kind :: enum u8 {
+    Invalid; // the type of code with an error; converts to and from all types
+    Void;
+    Bool;
+    Int;
+    Float;
+    String;
+    Pointer;
+    RelativePtr;
+    Array;
+    Slice;
+    DynamicArray;
+    Struct;
+    Union;
+    Enum;
+    Distinct;
+    Proc;
+    Tuple; // the results of a call with more than one result
+    UntypedInt;
+    UntypedFloat;
+    UntypedBool;
+    UntypedString;
+    UntypedNull;
+}
+
+ConstKind :: enum u8 {
+    None;
+    Int;
+    Float;
+    Bool;
+    String;
+}
+
+// The value of a constant expression.
+ConstValue :: struct {
+    Kind: ConstKind;
+    using Payload: union {
+        IntVal:    S128;
+        FloatVal:  f64;
+        BoolVal:   bool;
+        StringVal: string;
+    };
+}
+
+constInt :: (v: S128) -> ConstValue {
+    c: ConstValue;
+    c.Kind = .Int;
+    c.IntVal = v;
+    return c;
+}
+
+constS64 :: (v: s64) -> ConstValue {
+    return constInt(s128FromS64(v));
+}
+
+constU64 :: (v: u64) -> ConstValue {
+    return constInt(s128FromU64(v));
+}
+
+constFloat :: (v: f64) -> ConstValue {
+    c: ConstValue;
+    c.Kind = .Float;
+    c.FloatVal = v;
+    return c;
+}
+
+constBool :: (v: bool) -> ConstValue {
+    c: ConstValue;
+    c.Kind = .Bool;
+    c.BoolVal = v;
+    return c;
+}
+
+constString :: (v: string) -> ConstValue {
+    c: ConstValue;
+    c.Kind = .String;
+    c.StringVal = v;
+    return c;
+}
+
+// A constant argument of a note. Name is empty for a positional argument.
+NoteArg :: struct {
+    Name:  string;
+    Type:  *Type;
+    Value: ConstValue;
+}
+
+// A checked note: @name or @name(args).
+Note :: struct {
+    Name: string;
+    Args: [] NoteArg;
+}
+
+Field :: struct {
+    Name:       string;
+    Type:       *Type;
+    Offset:     s64; // a bitfield: the byte offset of the storage unit of the field type that holds its bits
+    BitOffset:  s64; // a bitfield: the offset of the low bit in the storage unit
+    BitSize:    s64; // #bits N; 0 when the field is not a bitfield
+    IsUsing:    bool;
+    HasDefault: bool;
+    Notes:      [] Note;
+    File:       *Source.SourceFile; // declaration file; null for built-in fields
+    Span:       Source.Span;
+}
+
+EnumMember :: struct {
+    Name:  string;
+    Value: S128;
+    Notes: [] Note;
+}
+
+Type :: struct {
+    Kind:          Kind;
+    Size:          s64;
+    Align:         s64;
+    Signed:        bool;               // Int
+    IsFlags:       bool;               // Enum (enum_flags)
+    IsVariadic:    bool;               // Proc (last param is variadic ..T, stored as [] T)
+    CCall:         bool;               // Proc: #c_call, no hidden context parameter
+    CVariadic:     bool;               // Proc: #c_variadic, C varargs after params
+    IsAny:         bool;               // built-in Any struct
+    NoCopy:        bool;               // Struct, Union (#no_copy)
+    IsFilePrivate: bool;               // Struct, Union, Enum, Distinct: declared under #scope_file
+    OpaqueOwner:   *void;              // Struct, Union: the impl module of an opaque interface type
+    Name:          string;             // primitives, structs, unions and enums
+    SymbolName:    string;             // stable mangled name for IR and LLVM (polymorphic instances)
+    Elem:          *Type;              // Pointer, RelativePtr, Array, Slice, DynamicArray; backing type of Enum; base of Distinct
+    OffsetType:    *Type;              // RelativePtr: signed integer offset type (default s32)
+    Len:           s64;                // Array
+    Fields:        [] Field;           // Struct, Union
+    Members:       [] EnumMember;      // Enum
+    Notes:         [] Note;            // Struct, Union, Enum, Distinct: the notes of the declaration
+    Params:        [] *Type;           // Proc
+    Results:       [] *Type;           // Proc, Tuple
+    Complete:      bool;               // false while a struct or union lays out its fields
+    File:          *Source.SourceFile; // declaration file for Struct, Union, Enum, Distinct; null for built-ins
+    Span:          Source.Span;
+}
+
+POINTER_SIZE :: 8;
+
+#if OS == .Windows {
+    HOST_BITFIELD_RULE :: Target.BitfieldRule.MSVC;
+} else {
+    HOST_BITFIELD_RULE :: Target.BitfieldRule.SystemV;
+}
+
+// The members of MemoryOrder in the Thread module, in order.
+MemoryOrder :: enum u8 {
+    Relaxed;
+    Acquire;
+    Release;
+    AcqRel;
+    SeqCst;
+}
+
+// Interned types and built-in reflection types. One table per compilation.
+Table :: struct #no_copy {
+    Pointers:            *HM.Map(*Type, *Type);
+    RelPtrs:             *HM.Map(*Type, *HM.Map(*Type, *Type));
+    Slices:              *HM.Map(*Type, *Type);
+    DynArrays:           *HM.Map(*Type, *Type);
+    Arrays:              *HM.Map(*Type, *HM.Map(s64, *Type));
+    Procs:               [..] *Type;
+    Tuples:              [..] *Type;
+    Arena:               Arena;
+    Allocator:           Allocator;
+    BitfieldRule:        Target.BitfieldRule;
+
+    // Built-in runtime reflection / Any types (created per compilation).
+    TTypeInfoTag:        *Type;
+    TTypeInfo:           *Type;
+    TTypeInfoInt:        *Type;
+    TTypeInfoPtr:        *Type;
+    TTypeInfoRelPtr:     *Type;
+    TTypeInfoProc:       *Type;
+    TTypeInfoEnum:       *Type;
+    TTypeInfoStruct:     *Type;
+    TTypeInfoMember:     *Type;
+    TNote:               *Type;
+    TNoteArg:            *Type;
+    TTypeInfoArray:      *Type;
+    TTypeInfoDistinct:   *Type;
+    TSourceCodeLocation: *Type;
+    TAny:                *Type;
+    TOperatingSystem:    *Type;
+    TForFlags:           *Type;
+    TMemoryOrder:        *Type; // MemoryOrder of the Thread module; null until its #intrinsic procedures are resolved
+
+    // typeInfo of an interface and of an interface instance.
+    TInterfaceProcKind:  *Type;
+    TInterfaceLifecycle: *Type;
+    TTiIfaceParam:       *Type;
+    TTiIfaceProc:        *Type;
+    TTiIfaceConst:       *Type;
+    TTiIfaceType:        *Type;
+    TTiInterface:        *Type;
+    TTiIfaceArg:         *Type;
+    TTiIfaceValue:       *Type;
+    TTiIfaceInstance:    *Type;
+}
+
+tInvalid:       *Type = *_tInvalid;
+tVoid:          *Type = *_tVoid;
+tBool:          *Type = *_tBool;
+tS8:            *Type = *_tS8;
+tS16:           *Type = *_tS16;
+tS32:           *Type = *_tS32;
+tS64:           *Type = *_tS64;
+tU8:            *Type = *_tU8;
+tU16:           *Type = *_tU16;
+tU32:           *Type = *_tU32;
+tU64:           *Type = *_tU64;
+tF32:           *Type = *_tF32;
+tF64:           *Type = *_tF64;
+tString:        *Type = *_tString;
+tType:          *Type = *_tType;
+tCode:          *Type = *_tCode;
+tTypedCode:     *Type = *_tTypedCode;
+tCallerScope:   *Type = *_tCallerScope;
+tUntypedInt:    *Type = *_tUntypedInt;
+tUntypedFloat:  *Type = *_tUntypedFloat;
+tUntypedBool:   *Type = *_tUntypedBool;
+tUntypedString: *Type = *_tUntypedString;
+tUntypedNull:   *Type = *_tUntypedNull;
+
+Named :: struct {
+    Name: string;
+    Type: *Type;
+}
+
+// The names of the built-in types. int and float are other names for s64 and f32.
+PRIMITIVES := [18] Named.[
+    .{ "void",      *_tVoid },
+    .{ "bool",      *_tBool },
+    .{ "s8",        *_tS8 },
+    .{ "s16",       *_tS16 },
+    .{ "s32",       *_tS32 },
+    .{ "s64",       *_tS64 },
+    .{ "u8",        *_tU8 },
+    .{ "u16",       *_tU16 },
+    .{ "u32",       *_tU32 },
+    .{ "u64",       *_tU64 },
+    .{ "int",       *_tS64 },
+    .{ "f32",       *_tF32 },
+    .{ "f64",       *_tF64 },
+    .{ "float",     *_tF32 },
+    .{ "string",    *_tString },
+    .{ "Type",      *_tType },
+    .{ "Code",      *_tCode },
+    .{ "TypedCode", *_tTypedCode },
+];
+
+init :: (t: *Table, allocator := context.Allocator, bitfieldRule: Target.BitfieldRule = HOST_BITFIELD_RULE) {
+    t.Allocator = allocator;
+    t.BitfieldRule = bitfieldRule;
+    arenaInit(*t.Arena, 16 * KiB, allocator);
+    t.Pointers  = HM.create(*Type, *Type, 64, allocator);
+    t.RelPtrs   = HM.create(*Type, *HM.Map(*Type, *Type), 16, allocator);
+    t.Slices    = HM.create(*Type, *Type, 64, allocator);
+    t.DynArrays = HM.create(*Type, *Type, 32, allocator);
+    t.Arrays    = HM.create(*Type, *HM.Map(s64, *Type), 32, allocator);
+    emptyProcs: [..] *Type;
+    t.Procs = emptyProcs;
+    t.Procs.Allocator = allocator;
+    emptyTuples: [..] *Type;
+    t.Tuples = emptyTuples;
+    t.Tuples.Allocator = allocator;
+    initRuntimeTypes(t);
+}
+
+destroy :: (t: *Table) {
+    if t == null  return;
+    if t.RelPtrs != null {
+        slot: s64 = 0;
+        for true {
+            _, inner, ok := HM.nextEntry(t.RelPtrs, *slot);
+            if !ok  break;
+            HM.destroy(inner.*);
+        }
+    }
+    if t.Arrays != null {
+        slot: s64 = 0;
+        for true {
+            _, inner, ok := HM.nextEntry(t.Arrays, *slot);
+            if !ok  break;
+            HM.destroy(inner.*);
+        }
+    }
+    HM.destroy(t.Pointers);
+    HM.destroy(t.RelPtrs);
+    HM.destroy(t.Slices);
+    HM.destroy(t.DynArrays);
+    HM.destroy(t.Arrays);
+    t.Pointers  = null;
+    t.RelPtrs   = null;
+    t.Slices    = null;
+    t.DynArrays = null;
+    t.Arrays    = null;
+    arrayFree(*t.Procs);
+    arrayFree(*t.Tuples);
+    arenaFree(*t.Arena);
+    t.Allocator = .{};
+}
+
+pointerTo :: (t: *Table, elem: *Type) -> *Type {
+    existing, ok := HM.get(t.Pointers, elem);
+    if ok  return existing;
+    p := newType(t, .{
+        Kind     = .Pointer,
+        Elem     = elem,
+        Size     = POINTER_SIZE,
+        Align    = POINTER_SIZE,
+        Complete = true,
+    });
+    HM.set(t.Pointers, elem, p);
+    return p;
+}
+
+relativePointerTo :: (t: *Table, elem: *Type, offsetType: *Type) -> *Type {
+    byOffset, hasElem := HM.get(t.RelPtrs, elem);
+    if hasElem {
+        existing, ok := HM.get(byOffset, offsetType);
+        if ok  return existing;
+    } else {
+        byOffset = HM.create(*Type, *Type, 4, t.Allocator);
+        HM.set(t.RelPtrs, elem, byOffset);
+    }
+    p := newType(t, .{
+        Kind       = .RelativePtr,
+        Elem       = elem,
+        OffsetType = offsetType,
+        Size       = offsetType.Size,
+        Align      = offsetType.Align,
+        Signed     = offsetType.Signed,
+        Complete   = true,
+    });
+    HM.set(byOffset, offsetType, p);
+    return p;
+}
+
+sliceOf :: (t: *Table, elem: *Type) -> *Type {
+    existing, ok := HM.get(t.Slices, elem);
+    if ok  return existing;
+    s := newType(t, .{
+        Kind     = .Slice,
+        Elem     = elem,
+        Size     = 16,
+        Align    = 8,
+        Complete = true,
+    });
+    HM.set(t.Slices, elem, s);
+    return s;
+}
+
+dynArrayOf :: (t: *Table, elem: *Type) -> *Type {
+    existing, ok := HM.get(t.DynArrays, elem);
+    if ok  return existing;
+    d := newType(t, .{
+        Kind     = .DynamicArray,
+        Elem     = elem,
+        Size     = 40,
+        Align    = 8,
+        Complete = true,
+    });
+    HM.set(t.DynArrays, elem, d);
+    return d;
+}
+
+// The size of elem must be known.
+arrayOf :: (t: *Table, elem: *Type, length: s64) -> *Type {
+    byLen, hasElem := HM.get(t.Arrays, elem);
+    if hasElem {
+        existing, ok := HM.get(byLen, length);
+        if ok  return existing;
+    } else {
+        byLen = HM.create(s64, *Type, 4, t.Allocator);
+        HM.set(t.Arrays, elem, byLen);
+    }
+    a := newType(t, .{
+        Kind     = .Array,
+        Elem     = elem,
+        Len      = length,
+        Size     = elem.Size * length,
+        Align    = ifx elem.Align > 1 then elem.Align else 1,
+        Complete = true,
+    });
+    HM.set(byLen, length, a);
+    return a;
+}
+
+procType :: (t: *Table, params: [] *Type, results: [] *Type, isVariadic := false, cCall := false, cVariadic := false) -> *Type {
+    for p: t.Procs {
+        if p.IsVariadic == isVariadic && p.CCall == cCall && p.CVariadic == cVariadic &&
+           sameTypeList(p.Params, params) && sameTypeList(p.Results, results) {
+            return p;
+        }
+    }
+    p := newType(t, .{
+        Kind       = .Proc,
+        Params     = cloneTypes(t, params),
+        Results    = cloneTypes(t, results),
+        IsVariadic = isVariadic,
+        CCall      = cCall,
+        CVariadic  = cVariadic,
+        Size       = POINTER_SIZE,
+        Align      = POINTER_SIZE,
+        Complete   = true,
+    });
+    arrayAdd(*t.Procs, p);
+    return p;
+}
+
+tuple :: (t: *Table, elems: [] *Type) -> *Type {
+    for tu: t.Tuples {
+        if sameTypeList(tu.Results, elems)  return tu;
+    }
+    tu := newType(t, .{
+        Kind     = .Tuple,
+        Results  = cloneTypes(t, elems),
+        Complete = true,
+    });
+    arrayAdd(*t.Tuples, tu);
+    return tu;
+}
+
+// A new struct type. Call setFields when the field types are known.
+newStruct :: (t: *Table, name: string) -> *Type {
+    return newType(t, .{ Kind = .Struct, Name = name });
+}
+
+// Lays out the fields in order with C alignment rules. Bitfields follow the given rules.
+setFields :: (s: *Type, fields: [] Field, rules: Target.BitfieldRule = HOST_BITFIELD_RULE) {
+    bitPos:   s64 = 0; // the end of the data so far, in bits
+    align:    s64 = 1;
+    unitSize: s64 = 0; // MSVC: the open storage unit size in bytes
+    unitUsed: s64 = 0; // MSVC: used bits in the open storage unit
+    for i: 0..<fields.Count {
+        f := *fields[i];
+        a := ifx f.Type.Align > 1 then f.Type.Align else 1;
+        if a > align  align = a;
+        if f.BitSize == 0 {
+            f.Offset = alignForward((bitPos + 7) / 8, a);
+            bitPos = (f.Offset + f.Type.Size) * 8;
+            unitSize = 0;
+            continue;
+        }
+        size := f.Type.Size;
+        if rules == .MSVC {
+            if unitSize == size && unitUsed + f.BitSize <= size * 8 {
+                f.Offset = bitPos / 8 - size;
+                f.BitOffset = unitUsed;
+            } else {
+                f.Offset = alignForward((bitPos + 7) / 8, a);
+                f.BitOffset = 0;
+                bitPos = (f.Offset + size) * 8;
+                unitSize = size;
+                unitUsed = 0;
+            }
+            unitUsed += f.BitSize;
+        } else {
+            unitBits := a * 8;
+            if bitPos / unitBits != (bitPos + f.BitSize - 1) / unitBits {
+                bitPos = alignForward(bitPos, unitBits);
+            }
+            f.Offset = bitPos / unitBits * a;
+            f.BitOffset = bitPos - f.Offset * 8;
+            bitPos += f.BitSize;
+        }
+    }
+    s.Fields = fields;
+    s.Align = align;
+    s.Size = alignForward((bitPos + 7) / 8, align);
+    s.Complete = true;
+}
+
+// True when the struct has a #bits field.
+hasBitfields :: (s: *Type) -> bool {
+    for f: s.Fields {
+        if f.BitSize > 0  return true;
+    }
+    return false;
+}
+
+// A new union type. Call setUnionFields when the field types are known.
+newUnion :: (t: *Table, name: string) -> *Type {
+    return newType(t, .{ Kind = .Union, Name = name });
+}
+
+// Lays out union fields at offset 0 with C union size and alignment rules.
+setUnionFields :: (u: *Type, fields: [] Field) {
+    size:  s64 = 0;
+    align: s64 = 1;
+    for i: 0..<fields.Count {
+        f := *fields[i];
+        a := ifx f.Type.Align > 1 then f.Type.Align else 1;
+        f.Offset = 0;
+        if f.Type.Size > size  size = f.Type.Size;
+        if a > align           align = a;
+    }
+    u.Fields = fields;
+    u.Align = align;
+    u.Size = alignForward(size, align);
+    u.Complete = true;
+}
+
+newEnum :: (t: *Table, name: string, backing: *Type, members: [] EnumMember, isFlags := false) -> *Type {
+    return newType(t, .{
+        Kind     = .Enum,
+        Name     = name,
+        IsFlags  = isFlags,
+        Elem     = backing,
+        Members  = members,
+        Size     = backing.Size,
+        Align    = backing.Align,
+        Complete = true,
+    });
+}
+
+newDistinct :: (t: *Table, name: string, base: *Type) -> *Type {
+    u := underlying(base);
+    return newType(t, .{
+        Kind     = .Distinct,
+        Name     = name,
+        Elem     = base,
+        Size     = base.Size,
+        Align    = base.Align,
+        Signed   = u.Signed,
+        IsFlags  = u.IsFlags,
+        Complete = base.Complete,
+    });
+}
+
+// Strips all #type,distinct wrappers to get the underlying representation type.
+underlying :: (t: *Type) -> *Type {
+    cur := t;
+    for cur != null && cur.Kind == .Distinct {
+        cur = cur.Elem;
+    }
+    return cur;
+}
+
+isRecord :: (t: *Type) -> bool {
+    u := underlying(t);
+    return u != null && (u.Kind == .Struct || u.Kind == .Union);
+}
+
+isEnumFlags :: (t: *Type) -> bool {
+    u := underlying(t);
+    return u != null && u.Kind == .Enum && u.IsFlags;
+}
+
+// True when t is a relative pointer or an aggregate containing one.
+hasRelativePtr :: (t: *Type) -> bool {
+    u := underlying(t);
+    if u == null  return false;
+    if u.Kind == {
+        case .RelativePtr;
+            return true;
+        case .Struct, .Union;
+            for f: u.Fields {
+                if hasRelativePtr(f.Type)  return true;
+            }
+        case .Array;
+            return hasRelativePtr(u.Elem);
+        case;
+    }
+    return false;
+}
+
+// True for Type and distinct types of it. The underlying pointer allows no pointer operations.
+isTypeValue :: (t: *Type) -> bool {
+    return underlying(t) == *_tTypePtr;
+}
+
+isCode :: (t: *Type) -> bool {
+    return underlying(t) == *_tCodeHandle;
+}
+
+// True when a type cannot be copied implicitly (#no_copy struct, or contains one).
+isNoCopy :: (t: *Type) -> bool {
+    u := underlying(t);
+    if u == null  return false;
+    if u.NoCopy   return true;
+    if u.Kind == {
+        case .Struct, .Union;
+            for f: u.Fields {
+                if isNoCopy(f.Type)  return true;
+            }
+        case .Array;
+            return isNoCopy(u.Elem);
+        case;
+    }
+    return false;
+}
+
+// True when a value of type t needs non-zero default field initialization.
+hasDefaultInit :: (t: *Type) -> bool {
+    u := underlying(t);
+    if u == null  return false;
+    if u.Kind == {
+        case .Struct;
+            for f: u.Fields {
+                if f.HasDefault || hasDefaultInit(f.Type)  return true;
+            }
+        case .Array;
+            return u.Len > 0 && hasDefaultInit(u.Elem);
+        case;
+    }
+    return false;
+}
+
+alignForward :: (x: s64, align: s64) -> s64 {
+    return (x + align - 1) / align * align;
+}
+
+isUntyped :: (t: *Type) -> bool {
+    return t.Kind >= .UntypedInt;
+}
+
+isInteger :: (t: *Type) -> bool {
+    u := underlying(t);
+    return (u.Kind == .Int && u != *_tCodeHandle) || u.Kind == .UntypedInt;
+}
+
+isFloat :: (t: *Type) -> bool {
+    u := underlying(t);
+    return u.Kind == .Float || u.Kind == .UntypedFloat;
+}
+
+isNumeric :: (t: *Type) -> bool {
+    return isInteger(t) || isFloat(t);
+}
+
+isBoolean :: (t: *Type) -> bool {
+    u := underlying(t);
+    return u.Kind == .Bool || u.Kind == .UntypedBool;
+}
+
+// The type of an untyped constant that nothing gives a type to.
+defaultType :: (t: *Type) -> *Type {
+    if t.Kind == {
+        case .UntypedInt;    return tS64;
+        case .UntypedFloat;  return tF32;
+        case .UntypedBool;   return tBool;
+        case .UntypedString; return tString;
+        case;                return t;
+    }
+}
+
+// Implicit conversions between typed values. Untyped constants are checked by value in the checker.
+canConvertImplicit :: (from: *Type, to: *Type) -> bool {
+    if from == to || from.Kind == .Invalid || to.Kind == .Invalid  return true;
+    if to.IsAny && from.Kind != .Void && from.Kind != .Tuple && !isUntyped(from)  return true;
+    if from == tTypedCode && to == tCode  return true;
+    if from.Kind == .Distinct || to.Kind == .Distinct {
+        // Only untyped null converts to a distinct pointer, relative pointer or proc type.
+        if from.Kind == .UntypedNull {
+            u := underlying(to);
+            return u.Kind == .Pointer || u.Kind == .RelativePtr || u.Kind == .Proc;
+        }
+        return false;
+    }
+    if from.Kind == {
+        case .Int;
+            return to.Kind == .Int && to.Signed == from.Signed && to.Size > from.Size;
+        case .Float;
+            return to.Kind == .Float && to.Size > from.Size;
+        case .Pointer;
+            if to.Kind == .Pointer && to.Elem == tVoid  return true;
+            return to.Kind == .RelativePtr && to.Elem == from.Elem;
+        case .RelativePtr;
+            return to.Kind == .Pointer && (to.Elem == from.Elem || to.Elem == tVoid);
+        case .DynamicArray;
+            return to.Kind == .Slice && to.Elem == from.Elem;
+        case .UntypedNull;
+            return to.Kind == .Pointer || to.Kind == .RelativePtr || to.Kind == .Proc;
+        case;
+    }
+    return false;
+}
+
+// The inclusive range [lo, hi] of an integer type.
+intRange :: (t: *Type) -> S128, S128 {
+    u := underlying(t);
+    if u.Signed {
+        if u.Size == 1  return s128FromS64(-128), s128FromS64(127);
+        if u.Size == 2  return s128FromS64(-32768), s128FromS64(32767);
+        if u.Size == 4  return s128FromS64(-2147483648), s128FromS64(2147483647);
+        return s128FromS64(cast(s64) 0x8000_0000_0000_0000), s128FromS64(0x7FFF_FFFF_FFFF_FFFF);
+    }
+    if u.Size == 1  return s128FromU64(0), s128FromU64(0xFF);
+    if u.Size == 2  return s128FromU64(0), s128FromU64(0xFFFF);
+    if u.Size == 4  return s128FromU64(0), s128FromU64(0xFFFF_FFFF);
+    return s128FromU64(0), s128FromU64(0xFFFF_FFFF_FFFF_FFFF);
+}
+
+toString :: (t: *Type, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 64, allocator);
+    write(*b, t);
+    return builderToString(*b);
+}
+
+write :: (b: *StringBuilder, t: *Type) {
+    if t.Name.Count > 0 {
+        builderAppend(b, t.Name);
+        return;
+    }
+    if t.Kind == {
+        case .Pointer;
+            builderAppendByte(b, 42); // '*'
+            write(b, t.Elem);
+        case .RelativePtr;
+            builderAppendByte(b, 126); // '~'
+            if t.OffsetType != tS32 {
+                write(b, t.OffsetType);
+                builderAppendByte(b, 32); // ' '
+            }
+            write(b, t.Elem);
+        case .Array;
+            formatToBuilder(b, "[%] ", t.Len);
+            write(b, t.Elem);
+        case .Slice;
+            builderAppend(b, "[] ");
+            write(b, t.Elem);
+        case .DynamicArray;
+            builderAppend(b, "[..] ");
+            write(b, t.Elem);
+        case .Proc;
+            builderAppendByte(b, 40); // '('
+            for pt, i: t.Params {
+                if i > 0  builderAppend(b, ", ");
+                if t.IsVariadic && i == t.Params.Count - 1 && pt.Kind == .Slice {
+                    builderAppend(b, "..");
+                    write(b, pt.Elem);
+                } else {
+                    write(b, pt);
+                }
+            }
+            if t.CVariadic {
+                builderAppend(b, ifx t.Params.Count > 0 then ", .." else "..");
+            }
+            builderAppendByte(b, 41); // ')'
+            if t.Results.Count > 0 {
+                builderAppend(b, " -> ");
+                writeTypeList(b, t.Results);
+            }
+            if t.CCall {
+                builderAppend(b, " #c_call");
+            }
+        case .Tuple;
+            builderAppendByte(b, 40); // '('
+            writeTypeList(b, t.Results);
+            builderAppendByte(b, 41); // ')'
+        case .Struct;
+            builderAppend(b, "struct");
+        case .Union;
+            builderAppend(b, "union");
+        case .Enum;
+            builderAppend(b, ifx t.IsFlags then "enum_flags" else "enum");
+        case .Distinct;
+            builderAppend(b, "#type,distinct ");
+            write(b, t.Elem);
+        case;
+            formatToBuilder(b, "%", t.Kind);
+    }
+}
+
+#scope_file
+
+_tInvalid       := Type.{ Kind = .Invalid, Name = "invalid", Complete = true };
+_tVoid          := Type.{ Kind = .Void, Name = "void", Complete = true };
+_tBool          := Type.{ Kind = .Bool, Name = "bool", Size = 1, Align = 1, Complete = true };
+_tS8            := Type.{ Kind = .Int, Name = "s8", Size = 1, Align = 1, Signed = true, Complete = true };
+_tS16           := Type.{ Kind = .Int, Name = "s16", Size = 2, Align = 2, Signed = true, Complete = true };
+_tS32           := Type.{ Kind = .Int, Name = "s32", Size = 4, Align = 4, Signed = true, Complete = true };
+_tS64           := Type.{ Kind = .Int, Name = "s64", Size = 8, Align = 8, Signed = true, Complete = true };
+_tU8            := Type.{ Kind = .Int, Name = "u8", Size = 1, Align = 1, Complete = true };
+_tU16           := Type.{ Kind = .Int, Name = "u16", Size = 2, Align = 2, Complete = true };
+_tU32           := Type.{ Kind = .Int, Name = "u32", Size = 4, Align = 4, Complete = true };
+_tU64           := Type.{ Kind = .Int, Name = "u64", Size = 8, Align = 8, Complete = true };
+_tF32           := Type.{ Kind = .Float, Name = "f32", Size = 4, Align = 4, Complete = true };
+_tF64           := Type.{ Kind = .Float, Name = "f64", Size = 8, Align = 8, Complete = true };
+_tString        := Type.{ Kind = .String, Name = "string", Size = 16, Align = 8, Complete = true };
+_tTypePtr       := Type.{ Kind = .Pointer, Elem = *_tVoid, Size = POINTER_SIZE, Align = POINTER_SIZE, Complete = true };
+// Type: a value is the *TypeInfo of the type. The representation is a pointer.
+_tType          := Type.{ Kind = .Distinct, Name = "Type", Elem = *_tTypePtr, Size = POINTER_SIZE, Align = POINTER_SIZE, Complete = true };
+_tCodeHandle    := Type.{ Kind = .Int, Name = "s64", Size = 8, Align = 8, Signed = true, Complete = true };
+// Code: a value is a handle of a syntax tree of the compiler. It has no operators.
+_tCode          := Type.{ Kind = .Distinct, Name = "Code", Elem = *_tCodeHandle, Size = 8, Align = 8, Complete = true };
+// TypedCode: Code that is type checked at the call of a macro. It converts implicitly to Code.
+_tTypedCode     := Type.{ Kind = .Distinct, Name = "TypedCode", Elem = *_tCodeHandle, Size = 8, Align = 8, Complete = true };
+// #caller_scope: the type of a macro parameter that names a caller's scope. It has no values.
+_tCallerScope   := Type.{ Kind = .Distinct, Name = "#caller_scope", Elem = *_tVoid, Complete = true };
+_tUntypedInt    := Type.{ Kind = .UntypedInt, Name = "untyped int", Complete = true };
+_tUntypedFloat  := Type.{ Kind = .UntypedFloat, Name = "untyped float", Complete = true };
+_tUntypedBool   := Type.{ Kind = .UntypedBool, Name = "untyped bool", Complete = true };
+_tUntypedString := Type.{ Kind = .UntypedString, Name = "untyped string", Complete = true };
+_tUntypedNull   := Type.{ Kind = .UntypedNull, Name = "untyped null", Complete = true };
+
+initRuntimeTypes :: (t: *Table) {
+    a := arenaAllocator(*t.Arena);
+
+    tagNames := [15] string.[
+        "Void", "Integer", "Float", "Bool", "String", "Pointer", "RelativePointer",
+        "Procedure", "Struct", "Union", "Array", "Enum", "Distinct", "Any", "Type",
+    ];
+    tagMembers := newArray(tagNames.Count, EnumMember, a);
+    for name, i: tagNames {
+        tagMembers[i] = .{ Name = name, Value = s128FromS64(i) };
+    }
+    t.TTypeInfoTag = newEnum(t, "TypeInfoTag", tU32, tagMembers);
+
+    osMembers := [3] EnumMember.[
+        .{ Name = "Windows", Value = s128FromS64(0) },
+        .{ Name = "Linux",   Value = s128FromS64(1) },
+        .{ Name = "MacOS",   Value = s128FromS64(2) },
+    ];
+    t.TOperatingSystem = newEnum(t, "OperatingSystem", tU8, cloneEnumMembers(t, osMembers[0..<3]));
+
+    forFlagsMembers := [2] EnumMember.[
+        .{ Name = "Pointer", Value = s128FromS64(1) },
+        .{ Name = "Reverse", Value = s128FromS64(2) },
+    ];
+    t.TForFlags = newEnum(t, "ForFlags", tU32, cloneEnumMembers(t, forFlagsMembers[0..<2]), isFlags = true);
+
+    tiFields := [2] Field.[
+        .{ Name = "Type",        Type = t.TTypeInfoTag },
+        .{ Name = "RuntimeSize", Type = tS64 },
+    ];
+    ti := runtimeStruct(t, "TypeInfo", tiFields[0..<2]);
+    t.TTypeInfo = ti;
+    tiPtr      := pointerTo(t, ti);
+    tiPtrSlice := sliceOf(t, tiPtr);
+    info       := Field.{ Name = "Info", Type = ti, IsUsing = true };
+
+    anyFields := [2] Field.[
+        .{ Name = "Type",         Type = tiPtr },
+        .{ Name = "ValuePointer", Type = pointerTo(t, tVoid) },
+    ];
+    t.TAny = runtimeStruct(t, "Any", anyFields[0..<2]);
+    t.TAny.IsAny = true;
+
+    noteArgFields := [2] Field.[
+        .{ Name = "Name",  Type = tString },
+        .{ Name = "Value", Type = t.TAny },
+    ];
+    t.TNoteArg = runtimeStruct(t, "NoteArg", noteArgFields[0..<2]);
+
+    noteFields := [2] Field.[
+        .{ Name = "Name", Type = tString },
+        .{ Name = "Args", Type = sliceOf(t, t.TNoteArg) },
+    ];
+    t.TNote = runtimeStruct(t, "Note", noteFields[0..<2]);
+    notes := sliceOf(t, t.TNote);
+
+    sclFields := [3] Field.[
+        .{ Name = "FullyPathedFilename", Type = tString },
+        .{ Name = "LineNumber",          Type = tS64 },
+        .{ Name = "CharacterNumber",     Type = tS64 },
+    ];
+    t.TSourceCodeLocation = runtimeStruct(t, "SourceCodeLocation", sclFields[0..<3]);
+
+    tiIntFields := [2] Field.[ info, .{ Name = "Signed", Type = tBool } ];
+    t.TTypeInfoInt = runtimeStruct(t, "TypeInfoInteger", tiIntFields[0..<2]);
+
+    tiPtrFields := [2] Field.[ info, .{ Name = "PointerTo", Type = tiPtr } ];
+    t.TTypeInfoPtr = runtimeStruct(t, "TypeInfoPointer", tiPtrFields[0..<2]);
+
+    tiRelPtrFields := [3] Field.[
+        info,
+        .{ Name = "PointerTo",  Type = tiPtr },
+        .{ Name = "OffsetType", Type = pointerTo(t, t.TTypeInfoInt) },
+    ];
+    t.TTypeInfoRelPtr = runtimeStruct(t, "TypeInfoRelativePointer", tiRelPtrFields[0..<3]);
+
+    tiProcFields := [6] Field.[
+        info,
+        .{ Name = "ArgumentTypes", Type = tiPtrSlice },
+        .{ Name = "ReturnTypes",   Type = tiPtrSlice },
+        .{ Name = "IsVariadic",    Type = tBool },
+        .{ Name = "IsCCall",       Type = tBool },
+        .{ Name = "IsCVariadic",   Type = tBool },
+    ];
+    t.TTypeInfoProc = runtimeStruct(t, "TypeInfoProcedure", tiProcFields[0..<6]);
+
+    tiMemberFields := [7] Field.[
+        .{ Name = "Name",      Type = tString },
+        .{ Name = "Type",      Type = tiPtr },
+        .{ Name = "Offset",    Type = tS64 },
+        .{ Name = "BitOffset", Type = tS64 },
+        .{ Name = "BitSize",   Type = tS64 },
+        .{ Name = "IsUsing",   Type = tBool },
+        .{ Name = "Notes",     Type = notes },
+    ];
+    t.TTypeInfoMember = runtimeStruct(t, "TypeInfoStructMember", tiMemberFields[0..<7]);
+
+    tiStructFields := [4] Field.[
+        info,
+        .{ Name = "Name",    Type = tString },
+        .{ Name = "Members", Type = sliceOf(t, t.TTypeInfoMember) },
+        .{ Name = "Notes",   Type = notes },
+    ];
+    t.TTypeInfoStruct = runtimeStruct(t, "TypeInfoStruct", tiStructFields[0..<4]);
+
+    tiEnumFields := [8] Field.[
+        info,
+        .{ Name = "Name",         Type = tString },
+        .{ Name = "InternalType", Type = pointerTo(t, t.TTypeInfoInt) },
+        .{ Name = "Names",        Type = sliceOf(t, tString) },
+        .{ Name = "Values",       Type = sliceOf(t, tS64) },
+        .{ Name = "IsFlags",      Type = tBool },
+        .{ Name = "Notes",        Type = notes },
+        .{ Name = "MemberNotes",  Type = sliceOf(t, notes) },
+    ];
+    t.TTypeInfoEnum = runtimeStruct(t, "TypeInfoEnum", tiEnumFields[0..<8]);
+
+    tiArrayFields := [4] Field.[
+        info,
+        .{ Name = "ElementType", Type = tiPtr },
+        .{ Name = "ArrayCount",  Type = tS64 },
+        .{ Name = "IsDynamic",   Type = tBool },
+    ];
+    t.TTypeInfoArray = runtimeStruct(t, "TypeInfoArray", tiArrayFields[0..<4]);
+
+    tiDistinctFields := [4] Field.[
+        info,
+        .{ Name = "Name",     Type = tString },
+        .{ Name = "BaseType", Type = tiPtr },
+        .{ Name = "Notes",    Type = notes },
+    ];
+    t.TTypeInfoDistinct = runtimeStruct(t, "TypeInfoDistinct", tiDistinctFields[0..<4]);
+
+    kinds := [4] EnumMember.[
+        .{ Name = "Required",    Value = s128FromS64(0) },
+        .{ Name = "Default",     Value = s128FromS64(1) },
+        .{ Name = "Optional",    Value = s128FromS64(2) },
+        .{ Name = "CompileTime", Value = s128FromS64(3) },
+    ];
+    t.TInterfaceProcKind = newEnum(t, "InterfaceProcedureKind", tU32, cloneEnumMembers(t, kinds[0..<4]));
+
+    lifecycle := [4] EnumMember.[
+        .{ Name = "None",     Value = s128FromS64(0) },
+        .{ Name = "Creates",  Value = s128FromS64(1) },
+        .{ Name = "Borrows",  Value = s128FromS64(2) },
+        .{ Name = "Destroys", Value = s128FromS64(3) },
+    ];
+    t.TInterfaceLifecycle = newEnum(t, "InterfaceLifecycle", tU32, cloneEnumMembers(t, lifecycle[0..<4]));
+
+    stringsSlice := sliceOf(t, tString);
+
+    ifaceParamFields := [3] Field.[
+        .{ Name = "Name",          Type = tString },
+        .{ Name = "Type",          Type = tiPtr },
+        .{ Name = "InterfaceName", Type = tString },
+    ];
+    t.TTiIfaceParam = runtimeStruct(t, "TypeInfoInterfaceParameter", ifaceParamFields[0..<3]);
+
+    ifaceProcFields := [8] Field.[
+        .{ Name = "Name",              Type = tString },
+        .{ Name = "Kind",              Type = t.TInterfaceProcKind },
+        .{ Name = "SignatureText",     Type = tString },
+        .{ Name = "ParameterNames",    Type = stringsSlice },
+        .{ Name = "Lifecycle",         Type = t.TInterfaceLifecycle },
+        .{ Name = "LifecycleArgument", Type = tString },
+        .{ Name = "Notes",             Type = notes },
+        .{ Name = "IsConditional",     Type = tBool },
+    ];
+    t.TTiIfaceProc = runtimeStruct(t, "TypeInfoInterfaceProcedure", ifaceProcFields[0..<8]);
+
+    ifaceConstFields := [4] Field.[
+        .{ Name = "Name",          Type = tString },
+        .{ Name = "IsRequired",    Type = tBool },
+        .{ Name = "Text",          Type = tString },
+        .{ Name = "IsConditional", Type = tBool },
+    ];
+    t.TTiIfaceConst = runtimeStruct(t, "TypeInfoInterfaceConstant", ifaceConstFields[0..<4]);
+
+    ifaceTypeFields := [3] Field.[
+        .{ Name = "Name",          Type = tString },
+        .{ Name = "IsOpaque",      Type = tBool },
+        .{ Name = "IsConditional", Type = tBool },
+    ];
+    t.TTiIfaceType = runtimeStruct(t, "TypeInfoInterfaceType", ifaceTypeFields[0..<3]);
+
+    ifaceFields := [6] Field.[
+        .{ Name = "Name",            Type = tString },
+        .{ Name = "Parameters",      Type = sliceOf(t, t.TTiIfaceParam) },
+        .{ Name = "Procedures",      Type = sliceOf(t, t.TTiIfaceProc) },
+        .{ Name = "Constants",       Type = sliceOf(t, t.TTiIfaceConst) },
+        .{ Name = "Types",           Type = sliceOf(t, t.TTiIfaceType) },
+        .{ Name = "Implementations", Type = stringsSlice },
+    ];
+    t.TTiInterface = runtimeStruct(t, "TypeInfoInterface", ifaceFields[0..<6]);
+
+    ifaceArgFields := [2] Field.[
+        .{ Name = "Name",  Type = tString },
+        .{ Name = "Value", Type = tString },
+    ];
+    t.TTiIfaceArg = runtimeStruct(t, "TypeInfoInterfaceArgument", ifaceArgFields[0..<2]);
+
+    ifaceValueFields := [2] Field.[
+        .{ Name = "Name",  Type = tString },
+        .{ Name = "Value", Type = t.TAny },
+    ];
+    t.TTiIfaceValue = runtimeStruct(t, "TypeInfoInterfaceValue", ifaceValueFields[0..<2]);
+
+    ifaceInstFields := [4] Field.[
+        .{ Name = "Interface", Type = pointerTo(t, t.TTiInterface) },
+        .{ Name = "ImplName",  Type = tString },
+        .{ Name = "Arguments", Type = sliceOf(t, t.TTiIfaceArg) },
+        .{ Name = "Constants", Type = sliceOf(t, t.TTiIfaceValue) },
+    ];
+    t.TTiIfaceInstance = runtimeStruct(t, "TypeInfoInterfaceInstance", ifaceInstFields[0..<4]);
+}
+
+runtimeStruct :: (t: *Table, name: string, fields: [] Field) -> *Type {
+    s := newStruct(t, name);
+    setFields(s, cloneFields(t, fields), t.BitfieldRule);
+    return s;
+}
+
+newType :: (t: *Table, value: Type) -> *Type {
+    n := new(Type, arenaAllocator(*t.Arena));
+    n.* = value;
+    return n;
+}
+
+cloneTypes :: (t: *Table, list: [] *Type) -> [] *Type {
+    if list.Count == 0 {
+        empty: [] *Type;
+        return empty;
+    }
+    c := newArray(list.Count, *Type, arenaAllocator(*t.Arena));
+    for x, i: list  c[i] = x;
+    return c;
+}
+
+cloneFields :: (t: *Table, list: [] Field) -> [] Field {
+    if list.Count == 0 {
+        empty: [] Field;
+        return empty;
+    }
+    c := newArray(list.Count, Field, arenaAllocator(*t.Arena));
+    for x, i: list  c[i] = x;
+    return c;
+}
+
+cloneEnumMembers :: (t: *Table, list: [] EnumMember) -> [] EnumMember {
+    if list.Count == 0 {
+        empty: [] EnumMember;
+        return empty;
+    }
+    c := newArray(list.Count, EnumMember, arenaAllocator(*t.Arena));
+    for x, i: list  c[i] = x;
+    return c;
+}
+
+sameTypeList :: (a: [] *Type, b: [] *Type) -> bool {
+    if a.Count != b.Count  return false;
+    for x, i: a {
+        if x != b[i]  return false;
+    }
+    return true;
+}
+
+writeTypeList :: (b: *StringBuilder, list: [] *Type) {
+    for t, i: list {
+        if i > 0  builderAppend(b, ", ");
+        write(b, t);
+    }
+}

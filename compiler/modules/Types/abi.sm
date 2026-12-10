@@ -1,0 +1,88 @@
+// Eightbyte ABI part classification for values of 1 to 16 bytes
+// (Apache 2.0 license, see LICENSE).
+
+// The register class of an 8-byte part of a value.
+PartClass :: enum u8 {
+    None;
+    Integer;
+    SSE;
+}
+
+// The 8-byte parts of a value of 1 to 16 bytes. A part that holds only f32 and f64 data is SSE;
+// every other part is Integer. Padding does not change the class.
+Parts :: struct {
+    Count:     s64;
+    Class:     [2] PartClass;
+    DataEnd:   [2] s64;  // the end of the last data byte in the part, relative to the part
+    HasDouble: [2] bool; // an SSE part with an f64
+}
+
+// The parts of a value of type t; Count is 0 for a value of size 0 or larger than 16 bytes.
+partsOf :: (t: *Type) -> Parts {
+    p: Parts;
+    if t.Size == 0 || t.Size > 16  return p;
+    classifyParts(*p, t, 0);
+    p.Count = (t.Size + 7) / 8;
+    for i: 0..<p.Count {
+        if p.Class[i] == .None {
+            p.Class[i] = .Integer;
+            rem := t.Size - i * 8;
+            p.DataEnd[i] = ifx rem < 8 then rem else 8;
+        }
+    }
+    return p;
+}
+
+// The number of Integer and SSE parts.
+partCounts :: (p: Parts) -> s64, s64 {
+    nInt: s64 = 0;
+    nSSE: s64 = 0;
+    for i: 0..<p.Count {
+        if p.Class[i] == .SSE  nSSE += 1;
+        else                   nInt += 1;
+    }
+    return nInt, nSSE;
+}
+
+#scope_file
+
+mergeClass :: (a: PartClass, b: PartClass) -> PartClass {
+    if a == b || b == .None  return a;
+    if a == .None            return b;
+    return .Integer;
+}
+
+classifyParts :: (p: *Parts, t: *Type, offset: s64) {
+    u := underlying(t);
+    if u == null  return;
+    if u.Kind == {
+        case .Bool, .Int, .Enum, .RelativePtr, .Pointer, .Proc;
+            i := offset / 8;
+            p.Class[i] = mergeClass(p.Class[i], .Integer);
+            end := offset - i * 8 + u.Size;
+            if end > p.DataEnd[i]  p.DataEnd[i] = end;
+        case .Float;
+            i := offset / 8;
+            p.Class[i] = mergeClass(p.Class[i], .SSE);
+            end := offset - i * 8 + u.Size;
+            if end > p.DataEnd[i]  p.DataEnd[i] = end;
+            if u.Size == 8  p.HasDouble[i] = true;
+        case .String, .Slice, .DynamicArray;
+            for k: 0..<(u.Size / 8) {
+                classifyParts(p, tU64, offset + k * 8);
+            }
+        case .Array;
+            for k: 0..<u.Len {
+                classifyParts(p, u.Elem, offset + k * u.Elem.Size);
+            }
+        case .Struct;
+            for f: u.Fields {
+                classifyParts(p, f.Type, offset + f.Offset);
+            }
+        case .Union;
+            for f: u.Fields {
+                classifyParts(p, f.Type, offset);
+            }
+        case;
+    }
+}

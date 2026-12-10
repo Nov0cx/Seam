@@ -1,0 +1,487 @@
+// Unit tests for the Stage C Types module (Apache 2.0 license, see LICENSE).
+
+Types :: #import "Types";
+
+typesInterningAndZeroLeaks :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        table: Types.Table;
+        Types.init(*table);
+        defer Types.destroy(*table);
+
+        // Pointer, slice and dynamic array interning.
+        p1 := Types.pointerTo(*table, Types.tS32);
+        p2 := Types.pointerTo(*table, Types.tS32);
+        p3 := Types.pointerTo(*table, Types.tU32);
+        expect(p1 == p2);
+        expect(p1 != p3);
+        expectEq(p1.Size, cast(s64) 8);
+        expectEq(p1.Align, cast(s64) 8);
+
+        s1 := Types.sliceOf(*table, Types.tU8);
+        s2 := Types.sliceOf(*table, Types.tU8);
+        expect(s1 == s2);
+        expectEq(s1.Size, cast(s64) 16);
+        expectEq(s1.Align, cast(s64) 8);
+
+        d1 := Types.dynArrayOf(*table, Types.tU8);
+        d2 := Types.dynArrayOf(*table, Types.tU8);
+        expect(d1 == d2);
+        expectEq(d1.Size, cast(s64) 40);
+        expectEq(d1.Align, cast(s64) 8);
+
+        // Relative pointer interning distinguishes offset types.
+        rp1 := Types.relativePointerTo(*table, Types.tS32, Types.tS32);
+        rp2 := Types.relativePointerTo(*table, Types.tS32, Types.tS32);
+        rp3 := Types.relativePointerTo(*table, Types.tS32, Types.tS16);
+        expect(rp1 == rp2);
+        expect(rp1 != rp3);
+        expectEq(rp1.Size, cast(s64) 4);
+        expectEq(rp3.Size, cast(s64) 2);
+
+        // Array interning distinguishes length and element type.
+        a1 := Types.arrayOf(*table, Types.tU32, 4);
+        a2 := Types.arrayOf(*table, Types.tU32, 4);
+        a3 := Types.arrayOf(*table, Types.tU32, 0);
+        expect(a1 == a2);
+        expect(a1 != a3);
+        expectEq(a1.Size, cast(s64) 16);
+        expectEq(a1.Align, cast(s64) 4);
+        expectEq(a3.Size, cast(s64) 0);
+        expectEq(a3.Align, cast(s64) 4);
+
+        // Proc interning distinguishes flags and signatures.
+        params1  := [2] *Types.Type.[ Types.tS32, Types.sliceOf(*table, Types.tU8) ];
+        results1 := [1] *Types.Type.[ Types.tBool ];
+        pr1 := Types.procType(*table, params1[0..<2], results1[0..<1]);
+        pr2 := Types.procType(*table, params1[0..<2], results1[0..<1]);
+        pr3 := Types.procType(*table, params1[0..<2], results1[0..<1], isVariadic = true);
+        pr4 := Types.procType(*table, params1[0..<2], results1[0..<1], cCall = true);
+        pr5 := Types.procType(*table, params1[0..<2], results1[0..<1], cCall = true, cVariadic = true);
+        expect(pr1 == pr2);
+        expect(pr1 != pr3);
+        expect(pr1 != pr4);
+        expect(pr4 != pr5);
+
+        // Tuple interning.
+        tu1 := Types.tuple(*table, params1[0..<2]);
+        tu2 := Types.tuple(*table, params1[0..<2]);
+        tu3 := Types.tuple(*table, results1[0..<1]);
+        expect(tu1 == tu2);
+        expect(tu1 != tu3);
+
+        // Nominal types with the same name are distinct.
+        st1 := Types.newStruct(*table, "Foo");
+        st2 := Types.newStruct(*table, "Foo");
+        expect(st1 != st2);
+
+        // Built-in runtime reflection types are populated and complete.
+        expect(table.TAny != null && table.TAny.IsAny && table.TAny.Complete);
+        expectEq(table.TAny.Size, cast(s64) 16);
+        expect(table.TTypeInfo != null && table.TTypeInfo.Complete);
+        expectEq(table.TTypeInfo.Size, cast(s64) 16);
+        expect(table.TSourceCodeLocation != null && table.TSourceCodeLocation.Complete);
+        expectEq(table.TSourceCodeLocation.Size, cast(s64) 32);
+        expect(table.TTiIfaceInstance != null && table.TTiIfaceInstance.Complete);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+typesStructUnionAndZeroSizeLayout :: () @test {
+    withTempMark {
+        table: Types.Table;
+        Types.init(*table, TEMP);
+
+        empty := Types.newStruct(*table, "Empty");
+        emptyFields: [] Types.Field;
+        Types.setFields(empty, emptyFields);
+        expectEq(empty.Size, cast(s64) 0);
+        expectEq(empty.Align, cast(s64) 1);
+        expectEq(Types.arrayOf(*table, empty, 4).Size, cast(s64) 0);
+        expectEq(Types.tVoid.Size, cast(s64) 0);
+
+        // A zero-size field adds no bytes.
+        s := Types.newStruct(*table, "S");
+        sFields := [3] Types.Field.[
+            .{ Name = "A", Type = Types.tU8 },
+            .{ Name = "E", Type = empty },
+            .{ Name = "B", Type = Types.tU8 },
+        ];
+        Types.setFields(s, sFields[0..<3]);
+        expectEq(s.Size, cast(s64) 2);
+        expectEq(s.Fields[2].Offset, cast(s64) 1);
+
+        // Padding before a field and at the end.
+        p := Types.newStruct(*table, "P");
+        pFields := [3] Types.Field.[
+            .{ Name = "A", Type = Types.tU8 },
+            .{ Name = "B", Type = Types.tS32 },
+            .{ Name = "C", Type = Types.tU8 },
+        ];
+        Types.setFields(p, pFields[0..<3]);
+        expectEq(p.Fields[0].Offset, cast(s64) 0);
+        expectEq(p.Fields[1].Offset, cast(s64) 4);
+        expectEq(p.Fields[2].Offset, cast(s64) 8);
+        expectEq(p.Size, cast(s64) 12);
+        expectEq(p.Align, cast(s64) 4);
+
+        // Zero-length array still contributes its element alignment.
+        za := Types.newStruct(*table, "ZeroAligned");
+        zaFields := [3] Types.Field.[
+            .{ Name = "A", Type = Types.tU8 },
+            .{ Name = "Z", Type = Types.arrayOf(*table, Types.tS64, 0) },
+            .{ Name = "B", Type = Types.tU8 },
+        ];
+        Types.setFields(za, zaFields[0..<3]);
+        expectEq(za.Fields[1].Offset, cast(s64) 8);
+        expectEq(za.Fields[2].Offset, cast(s64) 8);
+        expectEq(za.Align, cast(s64) 8);
+        expectEq(za.Size, cast(s64) 16);
+
+        // Union layout: all fields at offset 0, size rounded up to max alignment.
+        uEmpty := Types.newUnion(*table, "EmptyUnion");
+        Types.setUnionFields(uEmpty, emptyFields);
+        expectEq(uEmpty.Size, cast(s64) 0);
+        expectEq(uEmpty.Align, cast(s64) 1);
+
+        u := Types.newUnion(*table, "U");
+        uFields := [2] Types.Field.[
+            .{ Name = "A", Type = Types.tU64 },
+            .{ Name = "B", Type = Types.arrayOf(*table, Types.tU8, 9) },
+        ];
+        Types.setUnionFields(u, uFields[0..<2]);
+        expectEq(u.Fields[0].Offset, cast(s64) 0);
+        expectEq(u.Fields[1].Offset, cast(s64) 0);
+        expectEq(u.Align, cast(s64) 8);
+        expectEq(u.Size, cast(s64) 16);
+    }
+}
+
+// Bitfield layouts where MSVC and System V rules differ, plus packing and boundary cases.
+// Expected bit offsets and sizes match compiler-bootstrap and clang (-fdump-record-layouts-simple)
+// for x86_64-pc-windows-msvc and x86_64-unknown-linux-gnu.
+typesBitfieldLayout :: () @test {
+    BitfieldCase :: struct {
+        Fields:   [3] Types.Field;
+        Count:    s64;
+        MSVC:     [3] s64; // bit offsets
+        SysV:     [3] s64; // bit offsets
+        MSVCSize: s64;
+        SysVSize: s64;
+    }
+
+    withTempMark {
+        table: Types.Table;
+        Types.init(*table, TEMP);
+
+        cases := [8] BitfieldCase.[
+            // A: u8 a : 3; u32 b : 20; u8 c;
+            .{
+                Fields   = .[ .{ Type = Types.tU8, BitSize = 3 }, .{ Type = Types.tU32, BitSize = 20 }, .{ Type = Types.tU8 } ],
+                Count    = 3,
+                MSVC     = .[ 0, 32, 64 ],
+                SysV     = .[ 0, 3, 24 ],
+                MSVCSize = 12,
+                SysVSize = 4,
+            },
+            // B: u16 a : 4; u32 b : 30; u16 c : 12;
+            .{
+                Fields   = .[ .{ Type = Types.tU16, BitSize = 4 }, .{ Type = Types.tU32, BitSize = 30 }, .{ Type = Types.tU16, BitSize = 12 } ],
+                Count    = 3,
+                MSVC     = .[ 0, 32, 64 ],
+                SysV     = .[ 0, 32, 64 ],
+                MSVCSize = 12,
+                SysVSize = 12,
+            },
+            // C: u32 a : 31; u32 b : 2; u8 c : 7;
+            .{
+                Fields   = .[ .{ Type = Types.tU32, BitSize = 31 }, .{ Type = Types.tU32, BitSize = 2 }, .{ Type = Types.tU8, BitSize = 7 } ],
+                Count    = 3,
+                MSVC     = .[ 0, 32, 64 ],
+                SysV     = .[ 0, 32, 40 ],
+                MSVCSize = 12,
+                SysVSize = 8,
+            },
+            // D: u8 a; u64 b : 40; u16 c : 9;
+            .{
+                Fields   = .[ .{ Type = Types.tU8 }, .{ Type = Types.tU64, BitSize = 40 }, .{ Type = Types.tU16, BitSize = 9 } ],
+                Count    = 3,
+                MSVC     = .[ 0, 64, 128 ],
+                SysV     = .[ 0, 8, 48 ],
+                MSVCSize = 24,
+                SysVSize = 8,
+            },
+            // E: s32 a : 5; s16 b : 9; u8 c : 1;
+            .{
+                Fields   = .[ .{ Type = Types.tS32, BitSize = 5 }, .{ Type = Types.tS16, BitSize = 9 }, .{ Type = Types.tU8, BitSize = 1 } ],
+                Count    = 3,
+                MSVC     = .[ 0, 32, 48 ],
+                SysV     = .[ 0, 5, 14 ],
+                MSVCSize = 8,
+                SysVSize = 4,
+            },
+            // F: same-size bitfields filling one 32-bit unit: u32 a : 10; u32 b : 22;
+            .{
+                Fields   = .[ .{ Type = Types.tU32, BitSize = 10 }, .{ Type = Types.tU32, BitSize = 22 }, .{} ],
+                Count    = 2,
+                MSVC     = .[ 0, 10, 0 ],
+                SysV     = .[ 0, 10, 0 ],
+                MSVCSize = 4,
+                SysVSize = 4,
+            },
+            // G: bitfield, normal field, bitfield: u32 a : 5; u8 x; u32 b : 5;
+            .{
+                Fields   = .[ .{ Type = Types.tU32, BitSize = 5 }, .{ Type = Types.tU8 }, .{ Type = Types.tU32, BitSize = 5 } ],
+                Count    = 3,
+                MSVC     = .[ 0, 32, 64 ],
+                SysV     = .[ 0, 8, 16 ],
+                MSVCSize = 12,
+                SysVSize = 4,
+            },
+            // H: full-width bitfields: u8 a : 8; u8 b : 8;
+            .{
+                Fields   = .[ .{ Type = Types.tU8, BitSize = 8 }, .{ Type = Types.tU8, BitSize = 8 }, .{} ],
+                Count    = 2,
+                MSVC     = .[ 0, 8, 0 ],
+                SysV     = .[ 0, 8, 0 ],
+                MSVCSize = 2,
+                SysVSize = 2,
+            },
+        ];
+
+        rules := [2] Target.BitfieldRule.[ .MSVC, .SystemV ];
+        for c, i: cases {
+            for rule: rules {
+                s := Types.newStruct(*table, "S");
+                fields := newArray(c.Count, Types.Field, TEMP);
+                for k: 0..<c.Count  fields[k] = c.Fields[k];
+                Types.setFields(s, fields, rule);
+                expect(Types.hasBitfields(s));
+
+                wantSize := ifx rule == .MSVC then c.MSVCSize else c.SysVSize;
+                for f, k: s.Fields {
+                    wantBit := ifx rule == .MSVC then c.MSVC[k] else c.SysV[k];
+                    gotBit  := f.Offset * 8 + f.BitOffset;
+                    if gotBit != wantBit {
+                        print("bitfield case % rule % field %: bit %, want %\n", i, rule, k, gotBit, wantBit);
+                    }
+                    expectEq(gotBit, wantBit);
+                    if f.BitSize > 0 {
+                        // The storage unit is aligned and holds all bits of the field.
+                        expectEq(f.Offset % f.Type.Align, cast(s64) 0);
+                        expect(f.BitOffset + f.BitSize <= f.Type.Size * 8);
+                    }
+                }
+                if s.Size != wantSize {
+                    print("bitfield case % rule %: size %, want %\n", i, rule, s.Size, wantSize);
+                }
+                expectEq(s.Size, wantSize);
+            }
+        }
+    }
+}
+
+typesImplicitConversions :: () @test {
+    withTempMark {
+        table: Types.Table;
+        Types.init(*table, TEMP);
+
+        // Integer and float widening only.
+        expect(Types.canConvertImplicit(Types.tS8, Types.tS16));
+        expect(Types.canConvertImplicit(Types.tS8, Types.tS64));
+        expect(Types.canConvertImplicit(Types.tU8, Types.tU64));
+        expect(!Types.canConvertImplicit(Types.tS64, Types.tS32));
+        expect(!Types.canConvertImplicit(Types.tS8, Types.tU16));
+        expect(!Types.canConvertImplicit(Types.tU8, Types.tS16));
+        expect(Types.canConvertImplicit(Types.tF32, Types.tF64));
+        expect(!Types.canConvertImplicit(Types.tF64, Types.tF32));
+        expect(!Types.canConvertImplicit(Types.tS32, Types.tF64));
+
+        // Pointers and relative pointers.
+        pS32 := Types.pointerTo(*table, Types.tS32);
+        pU32 := Types.pointerTo(*table, Types.tU32);
+        pVoid := Types.pointerTo(*table, Types.tVoid);
+        rS32 := Types.relativePointerTo(*table, Types.tS32, Types.tS32);
+        rS16 := Types.relativePointerTo(*table, Types.tS32, Types.tS16);
+
+        expect(Types.canConvertImplicit(pS32, pVoid));
+        expect(!Types.canConvertImplicit(pVoid, pS32));
+        expect(!Types.canConvertImplicit(pS32, pU32));
+        expect(Types.canConvertImplicit(pS32, rS32));
+        expect(Types.canConvertImplicit(pS32, rS16));
+        expect(Types.canConvertImplicit(rS32, pS32));
+        expect(Types.canConvertImplicit(rS32, pVoid));
+        expect(!Types.canConvertImplicit(pVoid, rS32));
+        expect(!Types.canConvertImplicit(rS16, rS32));
+
+        // Dynamic array to slice.
+        da := Types.dynArrayOf(*table, Types.tS32);
+        sl := Types.sliceOf(*table, Types.tS32);
+        expect(Types.canConvertImplicit(da, sl));
+        expect(!Types.canConvertImplicit(sl, da));
+
+        // Any conversions.
+        expect(Types.canConvertImplicit(Types.tS32, table.TAny));
+        expect(Types.canConvertImplicit(pS32, table.TAny));
+        expect(!Types.canConvertImplicit(Types.tVoid, table.TAny));
+        expect(!Types.canConvertImplicit(Types.tUntypedInt, table.TAny));
+        expect(!Types.canConvertImplicit(Types.tUntypedNull, table.TAny));
+        tuElems := [2] *Types.Type.[ Types.tS32, Types.tBool ];
+        expect(!Types.canConvertImplicit(Types.tuple(*table, tuElems[0..<2]), table.TAny));
+
+        // TypedCode -> Code.
+        expect(Types.canConvertImplicit(Types.tTypedCode, Types.tCode));
+        expect(!Types.canConvertImplicit(Types.tCode, Types.tTypedCode));
+
+        // Distinct blocks implicit conversions except UntypedNull to pointer/relptr/proc.
+        dInt := Types.newDistinct(*table, "MyInt", Types.tS32);
+        dPtr := Types.newDistinct(*table, "Handle", pS32);
+        expect(!Types.canConvertImplicit(dInt, Types.tS32));
+        expect(!Types.canConvertImplicit(Types.tS32, dInt));
+        expect(!Types.canConvertImplicit(dInt, Types.tS64));
+        expect(!Types.canConvertImplicit(dPtr, pVoid));
+        expect(Types.canConvertImplicit(Types.tUntypedNull, dPtr));
+        expect(!Types.canConvertImplicit(Types.tUntypedNull, dInt));
+
+        // UntypedNull and Invalid.
+        noArgs: [] *Types.Type;
+        pr := Types.procType(*table, noArgs, noArgs);
+        expect(Types.canConvertImplicit(Types.tUntypedNull, pS32));
+        expect(Types.canConvertImplicit(Types.tUntypedNull, rS32));
+        expect(Types.canConvertImplicit(Types.tUntypedNull, pr));
+        expect(!Types.canConvertImplicit(Types.tUntypedNull, Types.tS64));
+        expect(Types.canConvertImplicit(Types.tInvalid, Types.tS32));
+        expect(Types.canConvertImplicit(Types.tS32, Types.tInvalid));
+    }
+}
+
+typesPredicatesRangesAndFormatting :: () @test {
+    withTempMark {
+        table: Types.Table;
+        Types.init(*table, TEMP);
+
+        // Code and Type are not integers/pointers for arithmetic.
+        expect(Types.isCode(Types.tCode));
+        expect(Types.isCode(Types.tTypedCode));
+        expect(!Types.isInteger(Types.tCode));
+        expect(Types.isTypeValue(Types.tType));
+        expect(Types.isInteger(Types.tS32));
+        expect(Types.isInteger(Types.tUntypedInt));
+
+        // Recursive predicates: isNoCopy, hasRelativePtr, hasDefaultInit.
+        inner := Types.newStruct(*table, "Inner");
+        inner.NoCopy = true;
+        innerFields := [2] Types.Field.[
+            .{ Name = "R", Type = Types.relativePointerTo(*table, Types.tU8, Types.tS32) },
+            .{ Name = "X", Type = Types.tS32, HasDefault = true },
+        ];
+        Types.setFields(inner, innerFields[0..<2]);
+
+        outer := Types.newStruct(*table, "Outer");
+        outerFields := [1] Types.Field.[
+            .{ Name = "Arr", Type = Types.arrayOf(*table, inner, 2) },
+        ];
+        Types.setFields(outer, outerFields[0..<1]);
+
+        expect(Types.isNoCopy(outer));
+        expect(Types.hasRelativePtr(outer));
+        expect(Types.hasDefaultInit(outer));
+        expect(!Types.hasDefaultInit(Types.arrayOf(*table, inner, 0)));
+
+        // Integer ranges with S128 (s8, s64, u64 boundaries).
+        s8Lo, s8Hi := Types.intRange(Types.tS8);
+        expect(Types.s128Eq(s8Lo, Types.s128FromS64(-128)));
+        expect(Types.s128Eq(s8Hi, Types.s128FromS64(127)));
+
+        s64Lo, s64Hi := Types.intRange(Types.tS64);
+        u64Lo, u64Hi := Types.intRange(Types.tU64);
+        expect(Types.s128Lt(s64Lo, u64Lo));
+        expect(Types.s128Lt(s64Hi, u64Hi));
+        expect(Types.s128InRange(Types.s128FromU64(0xFFFF_FFFF_FFFF_FFFF), u64Lo, u64Hi));
+        expect(!Types.s128InRange(Types.s128FromU64(0xFFFF_FFFF_FFFF_FFFF), s64Lo, s64Hi));
+        expect(!Types.s128InRange(Types.s128FromS64(-1), u64Lo, u64Hi));
+
+        // Type formatting.
+        expectEq(Types.toString(Types.pointerTo(*table, Types.tS32), TEMP), "*s32");
+        expectEq(Types.toString(Types.relativePointerTo(*table, Types.tU8, Types.tS32), TEMP), "~u8");
+        expectEq(Types.toString(Types.relativePointerTo(*table, Types.tU8, Types.tS16), TEMP), "~s16 u8");
+        expectEq(Types.toString(Types.arrayOf(*table, Types.tF32, 4), TEMP), "[4] f32");
+        expectEq(Types.toString(Types.sliceOf(*table, Types.tU8), TEMP), "[] u8");
+        expectEq(Types.toString(Types.dynArrayOf(*table, Types.tS64), TEMP), "[..] s64");
+
+        pArgs := [2] *Types.Type.[ Types.tS32, Types.sliceOf(*table, Types.tString) ];
+        pRets := [2] *Types.Type.[ Types.tBool, Types.tS64 ];
+        pr := Types.procType(*table, pArgs[0..<2], pRets[0..<2], isVariadic = true);
+        expectEq(Types.toString(pr, TEMP), "(s32, ..string) -> bool, s64");
+
+        cArgs := [1] *Types.Type.[ Types.pointerTo(*table, Types.tU8) ];
+        cRets := [1] *Types.Type.[ Types.tS32 ];
+        cPr := Types.procType(*table, cArgs[0..<1], cRets[0..<1], cCall = true, cVariadic = true);
+        expectEq(Types.toString(cPr, TEMP), "(*u8, ..) -> s32 #c_call");
+    }
+}
+
+typesABIParts :: () @test {
+    withTempMark {
+        table: Types.Table;
+        Types.init(*table, TEMP);
+
+        // Empty and > 16 byte structs have 0 parts.
+        empty := Types.newStruct(*table, "Empty");
+        emptyFields: [] Types.Field;
+        Types.setFields(empty, emptyFields);
+        expectEq(Types.partsOf(empty).Count, cast(s64) 0);
+        expectEq(Types.partsOf(Types.dynArrayOf(*table, Types.tU8)).Count, cast(s64) 0);
+
+        // { f32, f32 } -> 1 SSE part.
+        vec2 := Types.newStruct(*table, "Vec2");
+        v2Fields := [2] Types.Field.[ .{ Name = "X", Type = Types.tF32 }, .{ Name = "Y", Type = Types.tF32 } ];
+        Types.setFields(vec2, v2Fields[0..<2]);
+        p2 := Types.partsOf(vec2);
+        expectEq(p2.Count, cast(s64) 1);
+        expectEq(p2.Class[0], .SSE);
+        expectEq(p2.DataEnd[0], cast(s64) 8);
+        expect(!p2.HasDouble[0]);
+
+        // { f64, f32 } -> 2 SSE parts, first has double, second ends at byte 4.
+        df := Types.newStruct(*table, "DF");
+        dfFields := [2] Types.Field.[ .{ Name = "D", Type = Types.tF64 }, .{ Name = "F", Type = Types.tF32 } ];
+        Types.setFields(df, dfFields[0..<2]);
+        pdf := Types.partsOf(df);
+        expectEq(pdf.Count, cast(s64) 2);
+        expectEq(pdf.Class[0], .SSE);
+        expectEq(pdf.Class[1], .SSE);
+        expect(pdf.HasDouble[0]);
+        expect(!pdf.HasDouble[1]);
+        expectEq(pdf.DataEnd[0], cast(s64) 8);
+        expectEq(pdf.DataEnd[1], cast(s64) 4);
+        nInt, nSSE := Types.partCounts(pdf);
+        expectEq(nInt, cast(s64) 0);
+        expectEq(nSSE, cast(s64) 2);
+
+        // Mixed float + int in one eightbyte merges to Integer.
+        fi := Types.newStruct(*table, "FI");
+        fiFields := [2] Types.Field.[ .{ Name = "F", Type = Types.tF32 }, .{ Name = "I", Type = Types.tS32 } ];
+        Types.setFields(fi, fiFields[0..<2]);
+        pfi := Types.partsOf(fi);
+        expectEq(pfi.Count, cast(s64) 1);
+        expectEq(pfi.Class[0], .Integer);
+
+        // string -> 2 Integer parts.
+        ps := Types.partsOf(Types.tString);
+        expectEq(ps.Count, cast(s64) 2);
+        expectEq(ps.Class[0], .Integer);
+        expectEq(ps.Class[1], .Integer);
+
+        // Union { f64, u64 } -> 1 Integer part.
+        uf := Types.newUnion(*table, "UF");
+        ufFields := [2] Types.Field.[ .{ Name = "F", Type = Types.tF64 }, .{ Name = "U", Type = Types.tU64 } ];
+        Types.setUnionFields(uf, ufFields[0..<2]);
+        puf := Types.partsOf(uf);
+        expectEq(puf.Count, cast(s64) 1);
+        expectEq(puf.Class[0], .Integer);
+    }
+}

@@ -213,9 +213,9 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Milestone: `seam check seam-sketch` passes with zero errors, and `seam tokens` / `seam parse` match `compiler-bootstrap` on the test corpus
 
 3. **Type system and layout**
-   - [ ] Port `Types` (`types/`, ~990 lines) using `HashMap` for interning
-   - [ ] Translate C struct layout, `#bits` bitfield layout (Windows x64 and System V), zero-size types and implicit conversion rules
-   - [ ] Milestone: type layout and bitfield unit tests match `compiler-bootstrap` and `clang`
+   - [x] Port `Types` (`types/`, ~990 lines) using `HashMap` for interning
+   - [x] Translate C struct layout, `#bits` bitfield layout (Windows x64 and System V), zero-size types and implicit conversion rules
+   - [x] Milestone: type layout and bitfield unit tests match `compiler-bootstrap` and `clang`
 
 4. **Semantic checker**
    - [ ] Port `Check` (`check/`, ~21,800 lines) in focused files inside `compiler/modules/Check/`:
