@@ -17,7 +17,16 @@ scopeKey :: (e: *Entity) -> string {
 
 isOverloadable :: (e: *Entity) -> bool {
     if e == null  return false;
-    return e.Kind == .Proc || e.Kind == .PolyProc || e.Kind == .OverloadSet;
+    if e.Kind == .OverloadSet || e.Kind == .Proc || e.Kind == .PolyProc  return true;
+    d := e.Decl;
+    if d == null || !d.IsConstant || e.Index >= d.Values.Count  return false;
+    v := d.Values[e.Index];
+    if v.Kind == .ProcLit  return true;
+    if v.Kind == .ProcType {
+        pt := cast(*Ast.ProcType) v;
+        return hasProcDirective(pt, "foreign") || hasProcDirective(pt, "compiler");
+    }
+    return isOperatorName(e.Name);
 }
 
 addToScopeMap :: (c: *Checker, table: *HM.Map(string, *Entity), e: *Entity) -> bool {
@@ -195,6 +204,7 @@ newEntity :: (c: *Checker, kind: EntityKind, name: *Ast.Ident) -> *Entity {
 
 declareDecl :: (c: *Checker, d: *Ast.Decl, add := true, topLevel := false) -> [] *Entity {
     entities := newArray(d.Names.Count, *Entity, c.ScratchAlloc);
+
     for nameNode, i: d.Names {
         if nameNode.Kind != .Ident  continue;
         ident := cast(*Ast.Ident) nameNode;
@@ -204,8 +214,12 @@ declareDecl :: (c: *Checker, d: *Ast.Decl, add := true, topLevel := false) -> []
             if i < d.Values.Count {
                 val := d.Values[i];
                 if val.Kind == .ProcLit {
-                    kind = .Proc;
-                } else if val.Kind == .StructType || val.Kind == .EnumType {
+                    lit := cast(*Ast.ProcLit) val;
+                    kind = ifx isPolyProcType(lit.Type) then EntityKind.PolyProc else EntityKind.Proc;
+                } else if val.Kind == .StructType {
+                    st := cast(*Ast.StructType) val;
+                    kind = ifx st.PolyParams.Count > 0 then EntityKind.PolyStruct else EntityKind.Type;
+                } else if val.Kind == .EnumType {
                     kind = .Type;
                 } else if val.Kind == .Directive {
                     dir := cast(*Ast.Directive) val;
@@ -276,7 +290,13 @@ resolveTopEntity :: (c: *Checker, e: *Entity) {
         e.State = .Unresolved;
         return;
     }
+    checkEntityNotes(c, e, e.Decl);
+    if c.Yielded {
+        e.State = .Unresolved;
+        return;
+    }
     e.State = .Resolved;
+    checkDuplicateOverload(c, e);
     recordTypechecked(c, e);
     wakeEntityWaiters(c, e);
 }
@@ -289,7 +309,13 @@ resolveLocalEntity :: (c: *Checker, e: *Entity) {
         e.State = .Unresolved;
         return;
     }
+    checkEntityNotes(c, e, e.Decl);
+    if c.Yielded {
+        e.State = .Unresolved;
+        return;
+    }
     e.State = .Resolved;
+    checkDuplicateOverload(c, e);
 }
 
 resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
@@ -375,7 +401,20 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     // Constant declarations: types, imports, libraries, procedures, values.
     if d.IsConstant {
         if valNode.Kind == .StructType {
-            t := checkStructType(c, cast(*Ast.StructType) valNode, e.Name, e.IsFilePrivate);
+            st := cast(*Ast.StructType) valNode;
+            if st.PolyParams.Count > 0 {
+                tmpl := makePolyStructTemplate(c, st, e.Name, e.IsFilePrivate);
+                if c.Yielded  return;
+                if tmpl == null {
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+                e.Kind       = .PolyStruct;
+                e.PolyStruct = tmpl;
+                e.Type       = Types.tVoid;
+                return;
+            }
+            t := checkStructType(c, st, e.Name, e.IsFilePrivate);
             if c.Yielded  return;
             e.Kind = .Type;
             e.Type = t;
@@ -400,11 +439,36 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
         }
         if valNode.Kind == .ProcLit {
             lit := cast(*Ast.ProcLit) valNode;
+            if isPolyProcType(lit.Type) {
+                tmpl := makePolyProcTemplate(c, lit, e.Name);
+                if c.Yielded  return;
+                tmpl.IsExported = !e.IsFilePrivate;
+                e.Kind     = .PolyProc;
+                e.PolyProc = tmpl;
+                e.Type     = Types.tVoid;
+                if isOperatorName(e.Name) {
+                    validateOperator(c, e, lit, null);
+                } else {
+                    checkSymmetricUse(c, e, lit);
+                }
+                if e.OverloadSet != null || isOperatorName(e.Name) {
+                    tmpl.SymbolBase = polyOverloadBase(c, e);
+                }
+                return;
+            }
             info := registerProcLit(c, lit, e.Name);
             if c.Yielded  return;
             e.Kind    = .Proc;
             e.ProcLit = lit;
             e.Type    = info.Type;
+            if isOperatorName(e.Name) {
+                validateOperator(c, e, lit, info.Type);
+            } else {
+                checkSymmetricUse(c, e, lit);
+            }
+            if e.OverloadSet != null || isOperatorName(e.Name) {
+                nameOverload(c, e, info);
+            }
             return;
         }
         if valNode.Kind == .Directive {
@@ -502,6 +566,9 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     // Variable declaration: a := expr or a : T = expr.
     op := checkExpr(c, valNode, explicitType);
     if c.Yielded  return;
+    if op.Mode == .Overloaded && explicitType != null {
+        op = selectOverload(c, op, explicitType, valNode);
+    }
     if !useAsValue(c, *op, valNode) || isBad(op) {
         e.Type = ifx explicitType != null then explicitType else Types.tInvalid;
         return;
@@ -640,6 +707,18 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
             if d.Flag  return Types.newDistinct(*c.Out.Table, "", base);
             return base;
         }
+    }
+
+    if n.Kind == .Poly {
+        p := cast(*Ast.Poly) n;
+        if c.InPolySig {
+            res := lookup(c, c.Scope, p.Name.Name);
+            if res.Entity != null && res.Entity.Kind == .Type {
+                return res.Entity.Type;
+            }
+        }
+        checkError(c, p.Span, "polymorphic '$%' is only allowed in a procedure or struct parameter", p.Name.Name);
+        return Types.tInvalid;
     }
 
     // Named type (Ident or module.Type selector).
@@ -814,6 +893,11 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
         }
     }
 
+    fieldNoteVal: *Ast.Node;
+    if d.HasValues && d.Values.Count > 0  fieldNoteVal = d.Values[0];
+    fieldNotes := checkNotes(c, declNoteNodes(d, fieldNoteVal));
+    if c.Yielded  return;
+
     for nameNode, i: d.Names {
         if nameNode.Kind != .Ident  continue;
         ident := cast(*Ast.Ident) nameNode;
@@ -848,6 +932,7 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
             BitSize    = bitSize,
             IsUsing    = isUsing,
             HasDefault = hasDef,
+            Notes      = fieldNotes,
             File       = c.File,
             Span       = ident.Span,
         });
@@ -933,7 +1018,15 @@ checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate :=
             checkIntRange(c, val, backing, mSpan);
         }
 
-        arrayAdd(*members, Types.EnumMember.{ Name = mName, Value = val });
+        memberNotes: [] Types.Note;
+        if m.Kind == .Decl {
+            dm := cast(*Ast.Decl) m;
+            if dm.Notes.Count > 0 {
+                memberNotes = checkNotes(c, dm.Notes);
+                if c.Yielded  return Types.tInvalid;
+            }
+        }
+        arrayAdd(*members, Types.EnumMember.{ Name = mName, Value = val, Notes = memberNotes });
         if et.IsFlags {
             if Types.s128IsZero(val) {
                 nextVal = Types.s128FromS64(1);

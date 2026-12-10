@@ -299,6 +299,30 @@ checkAssign :: (c: *Checker, a: *Ast.Assign) {
             if useAsValue(c, *y, r) && checkNoCopy(c, *y, r)  finalize(c, *y, r);
             continue;
         }
+        if l.Kind == .Index {
+            idx := cast(*Ast.Index) l;
+            if checkIndexWrite(c, idx, r) {
+                HM.remove(c.ArgCache, idx.Expr);
+                HM.remove(c.ArgCache, idx.Index);
+                continue;
+            }
+            defer {
+                HM.remove(c.ArgCache, idx.Expr);
+                HM.remove(c.ArgCache, idx.Index);
+            }
+            x := checkIndex(c, idx, wantAddr = true);
+            if c.Yielded  return;
+            if !checkAssignable(c, x, l) {
+                checkExpr(c, r, null);
+                continue;
+            }
+            y := checkExpr(c, r, x.Type);
+            if c.Yielded  return;
+            if useAsValue(c, *y, r) && checkNoCopy(c, *y, r) {
+                convert(c, *y, x.Type, r);
+            }
+            continue;
+        }
         savedLhs := c.LhsWriteIdent;
         u := unwrapParens(l);
         if u.Kind == .Ident  c.LhsWriteIdent = cast(*Ast.Ident) u;
@@ -311,6 +335,9 @@ checkAssign :: (c: *Checker, a: *Ast.Assign) {
         }
         y := checkExpr(c, r, x.Type);
         if c.Yielded  return;
+        if y.Mode == .Overloaded {
+            y = selectOverload(c, y, x.Type, r);
+        }
         if useAsValue(c, *y, r) && checkNoCopy(c, *y, r) {
             convert(c, *y, x.Type, r);
         }
@@ -322,8 +349,18 @@ checkCompoundAssign :: (c: *Checker, a: *Ast.Assign) {
         checkError(c, a.Span, "compound assignment expects one value on each side");
         return;
     }
-    x := checkExpr(c, a.Lhs[0], null);
-    if c.Yielded || !checkAssignable(c, x, a.Lhs[0])  return;
+    l := a.Lhs[0];
+    r := a.Rhs[0];
+    x: Operand;
+    if l.Kind == .Index {
+        x = checkIndex(c, cast(*Ast.Index) l, wantAddr = true);
+    } else {
+        x = checkExpr(c, l, null);
+    }
+    if c.Yielded || isBad(x)  return;
+
+    if checkOpAssignOperator(c, a, l, r, x)  return;
+    if !checkAssignable(c, x, l)  return;
 
     isShift := a.Op == .ShlEq || a.Op == .ShrEq;
     y := checkExpr(c, a.Rhs[0], ifx isShift then null else x.Type);

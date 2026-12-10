@@ -1,0 +1,1024 @@
+// Procedure overload sets, overload resolution, #procedure_of_call and operator overloading (Apache 2.0 license, see LICENSE).
+
+OperatorCall :: struct {
+    Call:    *Ast.Call;
+    Swapped: bool;
+    Negate:  bool;
+    Deref:   bool;
+}
+
+AssignOpKind :: enum u8 {
+    Compound;
+    BinaryFallback;
+    IndexUpdate;
+}
+
+AssignOp :: struct {
+    Kind:  AssignOpKind;
+    Call:  *Ast.Call;
+    Value: *Ast.Node;
+}
+
+OverloadResult :: enum u8 {
+    Ok;
+    NoMatch;
+    Ambiguous;
+}
+
+// A check whose errors, instances and conversions are not kept.
+Trial :: struct {
+    ListLen:  s64;
+    ErrCount: s64;
+    ConvMark: s64;
+    Call:     *Ast.Call;
+    Cost:     s64;
+}
+
+// True for the name of an operator declaration, such as "operator+" or "operator[]=".
+isOperatorName :: (name: string) -> bool {
+    if name.Count <= 8  return false;
+    if name[0..<8] != "operator"  return false;
+    ch := name[8];
+    return !((97 <= ch && ch <= 122) || (65 <= ch && ch <= 90) || (48 <= ch && ch <= 57) || ch == 95);
+}
+
+// Resolves the members of an overload set. Returns false when the task must wait.
+// Members with errors are left out.
+resolveOverloads :: (c: *Checker, members: [] *Entity) -> [] *Entity, bool {
+    empty: [] *Entity;
+    list: [..] *Entity;
+    list.Allocator = TEMP;
+    for m: members {
+        if m.Owner != null {
+            resolveLocalEntity(c, m);
+            if c.Yielded  return empty, false;
+        } else if m.State != .Resolved {
+            if m == c.ActiveEntity || c.FinalPass  continue;
+            yieldEntity(c, m);
+            return empty, false;
+        }
+        if m.Kind == .Proc || m.Kind == .PolyProc {
+            arrayAdd(*list, m);
+        }
+    }
+    return list[0..<list.Count], true;
+}
+
+// Records the selected member for the callee expression: the name use, the module selector and the type.
+recordOverloadChoice :: (c: *Checker, n: *Ast.Node, m: *Entity) {
+    m.Used = true;
+    cur := n;
+    for cur != null {
+        if m.Kind == .Proc {
+            HM.set(c.Out.ExprTypes, cur, m.Type);
+        }
+        if cur.Kind == .Paren {
+            cur = (cast(*Ast.Paren) cur).Expr;
+            continue;
+        }
+        if cur.Kind == .Ident {
+            HM.set(c.Out.Uses, cast(*Ast.Ident) cur, m);
+        } else if cur.Kind == .Selector {
+            sel := cast(*Ast.Selector) cur;
+            if sel.Field != null && sel.Field.Kind == .Ident {
+                HM.set(c.Out.Uses, cast(*Ast.Ident) sel.Field, m);
+            }
+            HM.set(c.Out.ModuleSelectors, sel, m);
+        }
+        return;
+    }
+}
+
+// Selects the member of an overloaded name that has the expected procedure type.
+selectOverload :: (c: *Checker, op: Operand, target: *Types.Type, n: *Ast.Node) -> Operand {
+    if op.Overloads.Count == 0  return invalidOp();
+    name := op.Overloads[0].Name;
+    tu   := Types.underlying(target);
+    if tu.Kind != .Proc {
+        checkError(c, n.Span, "'%' is overloaded: an expected procedure type or '#procedure_of_call' selects one overload", name);
+        return invalidOp();
+    }
+    for m: op.Overloads {
+        if m.Kind == .Proc && (m.Type == target || m.Type == tu) {
+            recordOverloadChoice(c, n, m);
+            if m.ProcLit != null {
+                info, ok := HM.get(c.Out.Lits, m.ProcLit);
+                if ok && info != null  info.UsedAsValue = true;
+            }
+            return .{ Mode = .Value, Type = m.Type };
+        }
+    }
+    checkError(c, n.Span, "no overload of '%' has the type %", name, typeName(target));
+    return invalidOp();
+}
+
+// The rank of an implicit argument conversion: 0 is an exact match. Lower is better.
+conversionCost :: (op: Operand, target: *Types.Type) -> s64 {
+    from := op.Type;
+    if op.Mode == .Overloaded || from == target || from == null || target == null || from.Kind == .Invalid || target.Kind == .Invalid {
+        return 0;
+    }
+    if target.IsAny  return 3;
+    if Types.isUntyped(from) {
+        if Types.defaultType(from) == target  return 0;
+        tu := Types.underlying(target);
+        if from.Kind == .UntypedInt && tu.Kind == .Int       return 1;
+        if from.Kind == .UntypedFloat && tu.Kind == .Float   return 1;
+        if from.Kind == .UntypedBool || from.Kind == .UntypedString || from.Kind == .UntypedNull  return 1;
+    }
+    return 2;
+}
+
+// Converts an argument of a call to its parameter type. During an overload trial of the call it adds the cost.
+convertArg :: (c: *Checker, call: *Ast.Call, op: *Operand, target: *Types.Type, n: *Ast.Node) -> bool {
+    if call == c.TrialCall && op.Mode != .Invalid {
+        c.TrialCost += conversionCost(op.*, target);
+    }
+    return convert(c, op, target, n);
+}
+
+// True when an expression needs an expected type hint (e.g. .{...}, .Enum, xx x).
+needsHint :: (n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .Paren  return needsHint((cast(*Ast.Paren) n).Expr);
+    if n.Kind == .ImplicitSelector  return true;
+    if n.Kind == .CompoundLit {
+        cl := cast(*Ast.CompoundLit) n;
+        return cl.Type == null;
+    }
+    if n.Kind == .Unary {
+        u := cast(*Ast.Unary) n;
+        return u.Op == .Xx;
+    }
+    if n.Kind == .Ifx {
+        ix := cast(*Ast.Ifx) n;
+        return needsHint(ix.ThenExpr) || needsHint(ix.ElseExpr);
+    }
+    return false;
+}
+
+// The node of the value of a call argument: without 'name =' and '..'.
+argValueNode :: (arg: *Ast.Node) -> *Ast.Node {
+    node := arg;
+    if node.Kind == .FieldValue {
+        node = (cast(*Ast.FieldValue) node).Value;
+    }
+    if node != null && node.Kind == .Spread {
+        node = (cast(*Ast.Spread) node).Expr;
+    }
+    return node;
+}
+
+isSpreadArg :: (arg: *Ast.Node) -> bool {
+    node := arg;
+    if node.Kind == .FieldValue {
+        node = (cast(*Ast.FieldValue) node).Value;
+    }
+    return node != null && node.Kind == .Spread;
+}
+
+// Checks the arguments that need no type hint once, with real errors, and caches the operands for the trials.
+cacheCallArgs :: (c: *Checker, v: *Ast.Call, cached: *[..] *Ast.Node) -> bool {
+    ok := true;
+    for arg: v.Args {
+        node := argValueNode(arg);
+        if node == null || needsHint(node) || HM.contains(c.ArgCache, node)  continue;
+        op := checkExpr(c, node, null);
+        if c.Yielded  return false;
+        if op.Mode == .Invalid || (op.Type != null && op.Type.Kind == .Invalid) {
+            ok = false;
+            continue;
+        }
+        HM.set(c.ArgCache, node, op);
+        arrayAdd(cached, node);
+    }
+    return ok;
+}
+
+uncacheArgs :: (c: *Checker, nodes: [] *Ast.Node) {
+    for n: nodes  HM.remove(c.ArgCache, n);
+}
+
+// Checks the call with one member of an overload set as the callee.
+callMember :: (c: *Checker, v: *Ast.Call, m: *Entity) -> Operand {
+    if m.Kind == .PolyProc {
+        return checkPolyProcCall(c, v, m.PolyProc);
+    }
+    return checkCallWith(c, v, .{ Mode = .Value, Type = m.Type }, m);
+}
+
+// call is the call whose argument conversions are counted, or null.
+beginTrial :: (c: *Checker, call: *Ast.Call) -> Trial {
+    t := Trial.{
+        ListLen  = c.Diags.List.Count,
+        ErrCount = c.Diags.ErrorCount,
+        ConvMark = c.SpecConverts.Count,
+        Call     = c.TrialCall,
+        Cost     = c.TrialCost,
+    };
+    c.Speculative += 1;
+    c.TrialCall = call;
+    c.TrialCost = 0;
+    return t;
+}
+
+// Drops what the trial recorded. ok is true when it gave no errors.
+endTrial :: (c: *Checker, t: Trial) -> bool, s64 {
+    ok   := c.Diags.ErrorCount == t.ErrCount;
+    cost := c.TrialCost;
+    c.Speculative -= 1;
+    c.TrialCall = t.Call;
+    c.TrialCost = t.Cost;
+    Diag.truncate(c.Diags, t.ListLen, t.ErrCount);
+    for i: t.ConvMark..<c.SpecConverts.Count {
+        HM.remove(c.Out.Converts, c.SpecConverts[i]);
+    }
+    c.SpecConverts.Count = t.ConvMark;
+    return ok, cost;
+}
+
+// Checks the call with m as the callee without errors and without instances. Returns the conversion cost.
+tryOverload :: (c: *Checker, v: *Ast.Call, m: *Entity) -> bool, s64 {
+    trial := beginTrial(c, v);
+    recordOverloadChoice(c, v.Expr, m);
+    callMember(c, v, m);
+    ok, cost := endTrial(c, trial);
+    return ok, cost;
+}
+
+isSymmetric :: (m: *Entity) -> bool {
+    lit := ifx m.Kind == .PolyProc && m.PolyProc != null then m.PolyProc.Lit else m.ProcLit;
+    if lit == null || lit.Type == null  return false;
+    for d: lit.Type.Directives {
+        if d.Name == "symmetric"  return true;
+    }
+    return false;
+}
+
+// Tries every member on the call. The lowest conversion cost wins, then a concrete procedure over a polymorphic one.
+pickOverload :: (c: *Checker, v: *Ast.Call, members: [] *Entity, onlySymmetric := false) -> *Entity, OverloadResult, [] *Entity {
+    empty: [] *Entity;
+    oks   := newArray(members.Count, bool, TEMP);
+    costs := newArray(members.Count, s64, TEMP);
+    bestI: s64 = -1;
+    for m, i: members {
+        if onlySymmetric && !isSymmetric(m)  continue;
+        ok, cost := tryOverload(c, v, m);
+        oks[i]   = ok;
+        costs[i] = cost;
+        if c.Yielded  return null, .NoMatch, empty;
+        if !ok  continue;
+        if bestI < 0 || cost < costs[bestI] || (cost == costs[bestI] && m.Kind == .Proc && members[bestI].Kind == .PolyProc) {
+            bestI = i;
+        }
+    }
+    if bestI < 0  return null, .NoMatch, empty;
+
+    best := members[bestI];
+    bestCost := costs[bestI];
+    tied: [..] *Entity;
+    tied.Allocator = TEMP;
+    for m, i: members {
+        if oks[i] && costs[i] == bestCost && (m.Kind == .Proc) == (best.Kind == .Proc) {
+            arrayAdd(*tied, m);
+        }
+    }
+    if tied.Count > 1 {
+        return best, .Ambiguous, tied[0..<tied.Count];
+    }
+    return best, .Ok, empty;
+}
+
+indexOfEntity :: (list: [] *Entity, e: *Entity) -> s64 {
+    for x, i: list {
+        if x == e  return i;
+    }
+    return -1;
+}
+
+displayName :: (name: string) -> string {
+    if isOperatorName(name) {
+        return tprint("operator %", name[8..<name.Count]);
+    }
+    return name;
+}
+
+addCandidateNotes :: (c: *Checker, list: [] *Entity) {
+    for m: list {
+        if m.Kind == .PolyProc {
+            Diag.note(c.Diags, m.File, m.Span, "candidate '%' (polymorphic)", displayName(m.Name));
+        } else {
+            Diag.note(c.Diags, m.File, m.Span, "candidate '%' with type %", displayName(m.Name), typeName(m.Type));
+        }
+    }
+}
+
+reportAmbiguous :: (c: *Checker, span: Source.Span, name: string, tied: [] *Entity) {
+    if c.Yielded  return;
+    checkError(c, span, "the call of '%' is ambiguous", displayName(name));
+    addCandidateNotes(c, tied);
+}
+
+// The argument types of a call for an error message. An argument that needs a type hint is '?'.
+describeArgs :: (c: *Checker, args: [] *Ast.Node, hasTrailing := false) -> string {
+    b: StringBuilder;
+    builderInit(*b, 64, TEMP);
+    for arg, i: args {
+        if i > 0  builderAppend(*b, ", ");
+        if arg.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) arg;
+            if fv.Name != null && fv.Name.Kind == .Ident {
+                builderAppend(*b, (cast(*Ast.Ident) fv.Name).Name);
+                builderAppend(*b, " = ");
+            }
+        }
+        node := argValueNode(arg);
+        if isSpreadArg(arg)  builderAppend(*b, "..");
+        op, ok := HM.get(c.ArgCache, node);
+        if !ok {
+            builderAppend(*b, "?");
+        } else if op.Mode == .Overloaded {
+            builderAppend(*b, "overloaded procedure");
+        } else if op.Mode == .Type {
+            builderAppend(*b, "Type");
+        } else {
+            builderAppend(*b, typeName(op.Type));
+        }
+    }
+    if hasTrailing {
+        if args.Count > 0  builderAppend(*b, ", ");
+        builderAppend(*b, "{ ... }");
+    }
+    return builderStringView(*b);
+}
+
+// A call of an overloaded name: tries each member and checks the call with the best one.
+checkOverloadedCall :: (c: *Checker, v: *Ast.Call, rawMembers: [] *Entity) -> Operand {
+    members, rok := resolveOverloads(c, rawMembers);
+    if !rok  return invalidOp();
+    if members.Count == 0  return invalidOp();
+
+    cached: [..] *Ast.Node;
+    cached.Allocator = TEMP;
+    defer uncacheArgs(c, cached[0..<cached.Count]);
+    if !cacheCallArgs(c, v, *cached)  return invalidOp();
+
+    best, result, tied := pickOverload(c, v, members);
+    if c.Yielded  return invalidOp();
+    if result == .NoMatch {
+        checkError(c, v.Span, "no overload of '%' matches the arguments (%)", displayName(members[0].Name), describeArgs(c, v.Args, v.Trailing != null));
+        addCandidateNotes(c, members);
+        return invalidOp();
+    }
+    if result == .Ambiguous {
+        reportAmbiguous(c, v.Span, members[0].Name, tied);
+        return invalidOp();
+    }
+    recordOverloadChoice(c, v.Expr, best);
+    return callMember(c, v, best);
+}
+
+// The procedure that a checked call calls: the instance of a polymorphic call or the procedure constant.
+calledProcLit :: (c: *Checker, v: *Ast.Call) -> *Ast.ProcLit {
+    lit, ok := HM.get(c.Out.PolyCalls, v);
+    if ok  return lit;
+    return resolveConstProcLit(c, v.Expr);
+}
+
+resolveConstProcLit :: (c: *Checker, n: *Ast.Node) -> *Ast.ProcLit {
+    cur := n;
+    for cur != null {
+        if cur.Kind == .Paren {
+            cur = (cast(*Ast.Paren) cur).Expr;
+            continue;
+        }
+        if cur.Kind == .ProcLit  return cast(*Ast.ProcLit) cur;
+        if cur.Kind == .Ident {
+            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) cur);
+            if ok && e != null && e.Kind == .Proc  return e.ProcLit;
+            return null;
+        }
+        if cur.Kind == .Selector {
+            e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) cur);
+            if ok && e != null && e.Kind == .Proc  return e.ProcLit;
+            return null;
+        }
+        return null;
+    }
+    return null;
+}
+
+// #procedure_of_call f(args): the procedure that the call selects, as a value. The call is not made.
+checkProcedureOfCall :: (c: *Checker, d: *Ast.Directive) -> Operand {
+    if d.Operand == null || d.Operand.Kind != .Call  return invalidOp();
+    call := cast(*Ast.Call) d.Operand;
+    res := checkCall(c, call, null);
+    if c.Yielded || res.Mode == .Invalid  return invalidOp();
+    lit := calledProcLit(c, call);
+    if lit == null {
+        checkError(c, call.Expr.Span, "'#procedure_of_call' needs a call of a procedure constant");
+        return invalidOp();
+    }
+    info, ok := HM.get(c.Out.Lits, lit);
+    if !ok || info == null  return invalidOp();
+    info.UsedAsValue = true;
+    HM.set(c.Out.ProcOfCall, d, lit);
+    return .{ Mode = .Value, Type = info.Type };
+}
+
+// A distinct opaque type for the i-th polymorphic name of a signature.
+polyPlaceholder :: (c: *Checker, i: s64) -> *Types.Type {
+    for c.PolyPlaceholders.Count <= i {
+        idx := c.PolyPlaceholders.Count;
+        name: string;
+        withAllocator(c.OutAlloc) {
+            name = sprint("$%", idx);
+        }
+        t := Types.newStruct(*c.Out.Table, name);
+        empty: [] Types.Field;
+        Types.setFields(t, empty);
+        arrayAdd(*c.PolyPlaceholders, t);
+    }
+    return c.PolyPlaceholders[i];
+}
+
+// The parameter types of an overload. For a polymorphic procedure, each polymorphic name is bound to a
+// placeholder in the order of introduction, so '(x: $T)' and '(y: $U)' give the same types.
+overloadParams :: (c: *Checker, e: *Entity) -> *Types.Type, bool {
+    if e.Kind == .Proc  return e.Type, true;
+    tmpl := e.PolyProc;
+    if tmpl == null  return null, false;
+    if tmpl.CanonDone  return tmpl.CanonType, tmpl.CanonType != null;
+
+    args := newArray(tmpl.PolyNames.Count, PolyArg, TEMP);
+    for name, i: tmpl.PolyNames {
+        args[i] = .{ IsType = true, Type = polyPlaceholder(c, i) };
+        for f: tmpl.Lit.Type.Params {
+            if !f.IsPoly || f.Name == null || f.Name.Name != name || f.Type == null  continue;
+            if astContainsPoly(f.Type) {
+                tmpl.CanonDone = true;
+                return null, false;
+            }
+            saved := c.Ctx;
+            c.File      = tmpl.File;
+            c.FileScope = tmpl.FileScope;
+            c.Scope     = tmpl.Scope;
+            c.Module    = tmpl.Module;
+            c.ProcInfo  = null;
+            pt := checkType(c, f.Type);
+            c.Ctx = saved;
+            if c.Yielded  return null, false;
+            if pt != Types.tType {
+                if !Types.isInteger(pt) {
+                    tmpl.CanonDone = true;
+                    return null, false;
+                }
+                args[i] = .{ IsType = false, Type = pt, Value = Types.constS64(1_000_003 + i) };
+            }
+        }
+    }
+    listLen  := c.Diags.List.Count;
+    errCount := c.Diags.ErrorCount;
+    c.Speculative += 1;
+    clonedPt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc);
+    sig, _ := checkInstanceSignature(c, tmpl, args, clonedPt);
+    c.Speculative -= 1;
+    failed := c.Diags.ErrorCount != errCount;
+    Diag.truncate(c.Diags, listLen, errCount);
+    if c.Yielded  return null, false;
+    tmpl.CanonDone = true;
+    if !failed && sig != null && sig.Kind == .Proc {
+        tmpl.CanonType = sig;
+    }
+    return tmpl.CanonType, tmpl.CanonType != null;
+}
+
+samePolyPositions :: (a: *Entity, b: *Entity) -> bool {
+    pa := a.PolyProc.Lit.Type.Params;
+    pb := b.PolyProc.Lit.Type.Params;
+    if pa.Count != pb.Count  return false;
+    for f, i: pa {
+        if f.IsPoly != pb[i].IsPoly  return false;
+    }
+    return true;
+}
+
+sameTypeList :: (a: [] *Types.Type, b: [] *Types.Type) -> bool {
+    if a.Count != b.Count  return false;
+    for t, i: a {
+        if t != b[i]  return false;
+    }
+    return true;
+}
+
+// Reports a second member of one overload set with the same parameter types.
+checkDuplicateOverload :: (c: *Checker, e: *Entity) {
+    set := e.OverloadSet;
+    if set == null || (e.Kind != .Proc && e.Kind != .PolyProc)  return;
+    eType, eOk := overloadParams(c, e);
+    if !eOk  return;
+    eIndex := indexOfEntity(set.Overloads[0..<set.Overloads.Count], e);
+    for other, i: set.Overloads {
+        if other == e || other.State != .Resolved || other.Kind != e.Kind  continue;
+        if e.Kind == .PolyProc && !samePolyPositions(e, other)  continue;
+        if e.Kind == .PolyProc && (e.PolyProc.Modify != null || other.PolyProc.Modify != null)  continue;
+        oType, oOk := overloadParams(c, other);
+        if c.Yielded  return;
+        if !oOk || oType.IsVariadic != eType.IsVariadic || !sameTypeList(oType.Params, eType.Params)  continue;
+        later := e;
+        first := other;
+        if i > eIndex {
+            later = other;
+            first = e;
+        }
+        Diag.error(c.Diags, later.File, later.Span, "'%' is already declared with the same parameter types", displayName(e.Name));
+        Diag.note(c.Diags, first.File, first.Span, "the first declaration is here");
+        return;
+    }
+}
+
+// The base of the IR symbol of an operator: "operatorAdd", "operatorIndexSet", ...
+operatorSymbol :: (name: string, allocator := context.Allocator) -> string {
+    op := name[8..<name.Count];
+    if op == "[]"   return "operatorIndex";
+    if op == "[]="  return "operatorIndexSet";
+    if op == "*[]"  return "operatorIndexAddr";
+    if op == "=="   return "operatorEq";
+    if op == "<"    return "operatorLt";
+    if op == "<="   return "operatorLe";
+    if op == ">"    return "operatorGt";
+    if op == ">="   return "operatorGe";
+
+    base := op;
+    assign := false;
+    if op.Count > 1 && op[op.Count - 1] == 61 {
+        base = op[0..<op.Count - 1];
+        assign = true;
+    }
+    word := "Op";
+    if base == "+"       word = "Add";
+    else if base == "-"  word = "Sub";
+    else if base == "*"  word = "Mul";
+    else if base == "/"  word = "Div";
+    else if base == "%"  word = "Mod";
+    else if base == "&"  word = "And";
+    else if base == "|"  word = "Or";
+    else if base == "^"  word = "Xor";
+    else if base == "<<" word = "Shl";
+    else if base == ">>" word = "Shr";
+    else if base == "~"  word = "Not";
+    res: string;
+    withAllocator(allocator) {
+        res = sprint("operator%%", word, ifx assign then "Assign" else "");
+    }
+    return res;
+}
+
+overloadBaseName :: (e: *Entity, allocator := context.Allocator) -> string {
+    if isOperatorName(e.Name)  return operatorSymbol(e.Name, allocator);
+    return e.Name;
+}
+
+// Stable IR and display names of a concrete overload: "[module.]base$T1$T2" and "name(T1, T2)".
+nameOverload :: (c: *Checker, e: *Entity, info: *ProcInfo) {
+    if info.InstanceName.Count > 0  return;
+    sb: StringBuilder;
+    db: StringBuilder;
+    builderInit(*sb, 64, c.OutAlloc);
+    builderInit(*db, 64, c.OutAlloc);
+    mod := e.Module;
+    if mod != null && !mod.IsRoot && mod.Name.Count > 0 {
+        sanitizeIdentChars(*sb, mod.Name);
+        builderAppendByte(*sb, 46);
+        builderAppend(*db, mod.Name);
+        builderAppendByte(*db, 46);
+    }
+    sanitizeIdentChars(*sb, overloadBaseName(e, TEMP));
+    builderAppend(*db, displayName(e.Name));
+    builderAppendByte(*db, 40);
+    for p, i: info.Type.Params {
+        builderAppendByte(*sb, 36);
+        mangleType(*sb, p);
+        if i > 0  builderAppend(*db, ", ");
+        builderAppend(*db, Types.toString(p, TEMP));
+    }
+    builderAppendByte(*db, 41);
+    info.InstanceName = builderStringView(*sb);
+    info.DisplayName  = builderStringView(*db);
+}
+
+polyOverloadBase :: (c: *Checker, e: *Entity) -> string {
+    base := overloadBaseName(e, c.OutAlloc);
+    if e.OverloadSet == null  return base;
+    idx := indexOfEntity(e.OverloadSet.Overloads[0..<e.OverloadSet.Overloads.Count], e);
+    res: string;
+    withAllocator(c.OutAlloc) {
+        res = sprint("%.%", base, idx);
+    }
+    return res;
+}
+
+// The name of the operator declaration for a token: "operator+", "operator+=", ...
+operatorName :: (op: Lexer.TokenKind) -> string {
+    if op == {
+        case .Plus;      return "operator+";
+        case .Minus;     return "operator-";
+        case .Star;      return "operator*";
+        case .Slash;     return "operator/";
+        case .Percent;   return "operator%";
+        case .Amp;       return "operator&";
+        case .Pipe;      return "operator|";
+        case .Caret;     return "operator^";
+        case .Shl;       return "operator<<";
+        case .Shr;       return "operator>>";
+        case .Tilde;     return "operator~";
+        case .EqEq, .NotEq; return "operator==";
+        case .Lt;        return "operator<";
+        case .LtEq;      return "operator<=";
+        case .Gt;        return "operator>";
+        case .GtEq;      return "operator>=";
+        case .PlusEq;    return "operator+=";
+        case .MinusEq;   return "operator-=";
+        case .StarEq;    return "operator*=";
+        case .SlashEq;   return "operator/=";
+        case .PercentEq; return "operator%=";
+        case .AmpEq;     return "operator&=";
+        case .PipeEq;    return "operator|=";
+        case .CaretEq;   return "operator^=";
+        case .ShlEq;     return "operator<<=";
+        case .ShrEq;     return "operator>>=";
+        case;            return "";
+    }
+}
+
+binaryOfAssign :: (op: Lexer.TokenKind) -> Lexer.TokenKind {
+    if op == {
+        case .PlusEq;    return .Plus;
+        case .MinusEq;   return .Minus;
+        case .StarEq;    return .Star;
+        case .SlashEq;   return .Slash;
+        case .PercentEq; return .Percent;
+        case .AmpEq;     return .Amp;
+        case .PipeEq;    return .Pipe;
+        case .CaretEq;   return .Caret;
+        case .ShlEq;     return .Shl;
+        case .ShrEq;     return .Shr;
+        case;            return .Invalid;
+    }
+}
+
+// A struct, union, enum or distinct type. Only these types can have user operators.
+isUserType :: (t: *Types.Type) -> bool {
+    if t == null || t.IsAny  return false;
+    return t.Kind == .Struct || t.Kind == .Union || t.Kind == .Enum || t.Kind == .Distinct;
+}
+
+isOperatorOperand :: (op: Operand) -> bool {
+    return (op.Mode == .Value || op.Mode == .Var || op.Mode == .Const) && op.Type != null && op.Type.Kind != .Invalid && op.Type.Kind != .Tuple;
+}
+
+syntheticAddr :: (c: *Checker, n: *Ast.Node) -> *Ast.Node {
+    u := Ast.newNode(Ast.Unary, .Unary, n.Span, c.OutAlloc);
+    u.Op   = .Star;
+    u.Expr = n;
+    return *u.Base;
+}
+
+syntheticCall :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node) -> *Ast.Call {
+    callee := Ast.newNode(Ast.Ident, .Ident, span, c.OutAlloc);
+    callee.Name = name;
+    call := Ast.newNode(Ast.Call, .Call, span, c.OutAlloc);
+    call.Expr = *callee.Base;
+    call.Args = newArray(args.Count, *Ast.Node, c.OutAlloc);
+    for a, i: args  call.Args[i] = a;
+    return call;
+}
+
+// Resolves 'name' (an operator declaration) for the argument nodes.
+tryOperator :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node, ops: [] Operand, trySwapped := false) -> *Ast.Call, Operand, bool, bool {
+    res := lookup(c, c.Scope, name);
+    if c.OpenProducers > 0 && !c.FinalPass && !c.ProducersBlocked && (res.Entity == null || res.Entity.Owner == null) {
+        yieldName(c, c.Scope, name);
+        return null, .{}, false, false;
+    }
+    if res.Entity == null || res.Ambiguous  return null, .{}, false, false;
+
+    foundArr := [1] *Entity.[ res.Entity ];
+    found: [] *Entity = foundArr[0..<1];
+    if res.Entity.Kind == .OverloadSet {
+        found = res.Entity.Overloads[0..<res.Entity.Overloads.Count];
+    }
+    members, rok := resolveOverloads(c, found);
+    if !rok || members.Count == 0  return null, .{}, false, false;
+
+    cached: [..] *Ast.Node;
+    cached.Allocator = TEMP;
+    defer uncacheArgs(c, cached[0..<cached.Count]);
+    for a, i: args {
+        if ops[i].Mode != .Invalid && !HM.contains(c.ArgCache, a) {
+            HM.set(c.ArgCache, a, ops[i]);
+            arrayAdd(*cached, a);
+        }
+    }
+
+    call := syntheticCall(c, name, span, args);
+    best, status, tied := pickOverload(c, call, members);
+    if c.Yielded  return null, .{}, false, false;
+    swapped := false;
+    if status == .NoMatch && trySwapped && args.Count == 2 {
+        swappedArgs := [2] *Ast.Node.[ args[1], args[0] ];
+        swappedCall := syntheticCall(c, name, span, swappedArgs[0..<2]);
+        best, status, tied = pickOverload(c, swappedCall, members, onlySymmetric = true);
+        if c.Yielded  return null, .{}, false, false;
+        if status != .NoMatch {
+            call = swappedCall;
+            swapped = true;
+        }
+    }
+    if status == .NoMatch  return null, .{}, false, false;
+    if status == .Ambiguous {
+        reportAmbiguous(c, span, name, tied);
+        return call, invalidOp(), swapped, true;
+    }
+    recordOverloadChoice(c, call.Expr, best);
+    result := callMember(c, call, best);
+    if c.Yielded  return null, .{}, false, false;
+    if result.Mode == .Value {
+        HM.set(c.Out.ExprTypes, *call.Base, result.Type);
+    }
+    return call, result, swapped, true;
+}
+
+// A binary operator with a user-defined operand.
+checkBinaryOperator :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand) -> Operand, bool {
+    name := operatorName(v.Op);
+    if name.Count == 0 || !isOperatorOperand(x) || !isOperatorOperand(y) || !(isUserType(x.Type) || isUserType(y.Type)) {
+        return .{}, false;
+    }
+    args := [2] *Ast.Node.[ v.Left, v.Right ];
+    ops  := [2] Operand.[ x, y ];
+    call, res, swapped, ok := tryOperator(c, name, v.Span, args[0..<2], ops[0..<2], trySwapped = true);
+    if c.Yielded  return invalidOp(), true;
+    if !ok  return .{}, false;
+    if res.Mode == .Invalid  return invalidOp(), true;
+    negate := v.Op == .NotEq;
+    HM.set(c.Out.OperatorCalls, *v.Base, OperatorCall.{ Call = call, Swapped = swapped, Negate = negate });
+    if negate  return .{ Mode = .Value, Type = Types.tBool }, true;
+    return res, true;
+}
+
+// Unary '-' or '~' with a user-defined operand.
+checkUnaryOperator :: (c: *Checker, v: *Ast.Unary, x: Operand) -> Operand, bool {
+    if !isOperatorOperand(x) || !isUserType(x.Type)  return .{}, false;
+    name := operatorName(v.Op);
+    if name.Count == 0  return .{}, false;
+    args := [1] *Ast.Node.[ v.Expr ];
+    ops  := [1] Operand.[ x ];
+    call, res, _, ok := tryOperator(c, name, v.Span, args[0..<1], ops[0..<1]);
+    if c.Yielded  return invalidOp(), true;
+    if !ok  return .{}, false;
+    if res.Mode == .Invalid  return invalidOp(), true;
+    HM.set(c.Out.OperatorCalls, *v.Base, OperatorCall.{ Call = call });
+    return res, true;
+}
+
+// a[i] on a user-defined type: 'operator []' gives a value, 'operator *[]' gives an addressable element.
+checkIndexOperator :: (c: *Checker, v: *Ast.Index, x: Operand, idx: Operand, wantAddr: bool) -> Operand, bool {
+    if !isOperatorOperand(x) || !isUserType(x.Type) || !isOperatorOperand(idx)  return .{}, false;
+    for step: 0..<2 {
+        useAddr := (step == 0) == wantAddr;
+        if !useAddr {
+            args := [2] *Ast.Node.[ v.Expr, v.Index ];
+            ops  := [2] Operand.[ x, idx ];
+            call, res, _, ok := tryOperator(c, "operator[]", v.Span, args[0..<2], ops[0..<2]);
+            if c.Yielded  return invalidOp(), true;
+            if ok {
+                if res.Mode == .Invalid  return invalidOp(), true;
+                HM.set(c.Out.OperatorCalls, *v.Base, OperatorCall.{ Call = call });
+                return .{ Mode = .Value, Type = res.Type }, true;
+            }
+            continue;
+        }
+        if x.Mode != .Var  continue;
+        added := !HM.contains(c.ArgCache, v.Expr);
+        if added  HM.set(c.ArgCache, v.Expr, x);
+        args := [2] *Ast.Node.[ syntheticAddr(c, v.Expr), v.Index ];
+        ops  := [2] Operand.[ invalidOp(), idx ];
+        call, res, _, ok := tryOperator(c, "operator*[]", v.Span, args[0..<2], ops[0..<2]);
+        if added  HM.remove(c.ArgCache, v.Expr);
+        if c.Yielded  return invalidOp(), true;
+        if ok {
+            if res.Mode == .Invalid  return invalidOp(), true;
+            rt := Types.underlying(res.Type);
+            if rt.Kind != .Pointer  return invalidOp(), true;
+            HM.set(c.Out.OperatorCalls, *v.Base, OperatorCall.{ Call = call, Deref = true });
+            return .{ Mode = .Var, Type = rt.Elem }, true;
+        }
+    }
+    return .{}, false;
+}
+
+// a[i] = r with 'operator []='. Returns true when the assignment is handled (also after an error).
+checkIndexWrite :: (c: *Checker, idx: *Ast.Index, r: *Ast.Node) -> bool {
+    if idx.Index != null && idx.Index.Kind == .Binary {
+        b := cast(*Ast.Binary) idx.Index;
+        if b.Op == .DotDotLt || b.Op == .DotDot  return false;
+    }
+    if lookup(c, c.Scope, "operator[]=").Entity == null  return false;
+
+    x := checkExpr(c, idx.Expr, null);
+    if c.Yielded || x.Mode == .Invalid  return true;
+    HM.set(c.ArgCache, idx.Expr, x);
+    if x.Mode != .Var || !isUserType(x.Type)  return false;
+
+    iOp := checkExpr(c, idx.Index, null);
+    if c.Yielded || iOp.Mode == .Invalid  return true;
+    HM.set(c.ArgCache, idx.Index, iOp);
+
+    y := invalidOp();
+    if !needsHint(r) {
+        y = checkExpr(c, r, null);
+        if c.Yielded || y.Mode == .Invalid  return true;
+    }
+    args := [3] *Ast.Node.[ syntheticAddr(c, idx.Expr), idx.Index, r ];
+    ops  := [3] Operand.[ invalidOp(), iOp, y ];
+    call, res, _, ok := tryOperator(c, "operator[]=", idx.Span, args[0..<3], ops[0..<3]);
+    if c.Yielded  return true;
+    if !ok  return false;
+    if res.Mode != .Invalid {
+        HM.set(c.Out.IndexWrites, idx, call);
+    }
+    return true;
+}
+
+// a op= r on a user-defined type: 'operator op=' with '*a', else 'a = a op r'.
+checkOpAssignOperator :: (c: *Checker, a: *Ast.Assign, l: *Ast.Node, r: *Ast.Node, x: Operand) -> bool {
+    if !isOperatorOperand(x)  return false;
+    oc, isOp := HM.get(c.Out.OperatorCalls, l);
+    if isOp && !oc.Deref && x.Mode == .Value && l.Kind == .Index {
+        return checkIndexUpdate(c, a, cast(*Ast.Index) l, r, x);
+    }
+    if !isUserType(x.Type)  return false;
+    y := invalidOp();
+    if !needsHint(r) {
+        y = checkExpr(c, r, x.Type);
+        if c.Yielded || y.Mode == .Invalid  return true;
+    }
+    bin := binaryOfAssign(a.Op);
+    if x.Mode != .Var  return false;
+
+    added := !HM.contains(c.ArgCache, l);
+    if added  HM.set(c.ArgCache, l, x);
+    defer if added  HM.remove(c.ArgCache, l);
+
+    args := [2] *Ast.Node.[ syntheticAddr(c, l), r ];
+    ops  := [2] Operand.[ invalidOp(), y ];
+    cCall, cRes, _, cOk := tryOperator(c, operatorName(a.Op), a.Span, args[0..<2], ops[0..<2]);
+    if cOk || c.Yielded {
+        if cRes.Mode != .Invalid && !c.Yielded {
+            HM.set(c.Out.AssignOps, a, AssignOp.{ Kind = .Compound, Call = cCall });
+        }
+        return true;
+    }
+    bargs := [2] *Ast.Node.[ l, r ];
+    bops  := [2] Operand.[ x, y ];
+    call, res, _, ok := tryOperator(c, operatorName(bin), a.Span, bargs[0..<2], bops[0..<2], trySwapped = true);
+    if c.Yielded  return true;
+    if !ok  return false;
+    if res.Mode == .Invalid  return true;
+    if res.Mode != .Value || res.Type != x.Type {
+        gotStr := ifx res.Mode == .Value then typeName(res.Type) else "no value";
+        checkError(c, a.Span, "'%' gives %, but the left side has the type %", displayName(operatorName(bin)), gotStr, typeName(x.Type));
+        return true;
+    }
+    HM.set(c.Out.AssignOps, a, AssignOp.{ Kind = .BinaryFallback, Call = call });
+    return true;
+}
+
+// a[i] op= r where a[i] is read with 'operator []': computes the value and writes it with 'operator []='.
+checkIndexUpdate :: (c: *Checker, a: *Ast.Assign, idx: *Ast.Index, r: *Ast.Node, x: Operand) -> bool {
+    l: *Ast.Node = *idx.Base;
+    bin := binaryOfAssign(a.Op);
+    base := checkExpr(c, idx.Expr, null);
+    if c.Yielded || base.Mode == .Invalid  return true;
+    if base.Mode != .Var {
+        checkError(c, idx.Expr.Span, "cannot assign to an element of a value that is not a variable");
+        return true;
+    }
+    valNode := Ast.newNode(Ast.Binary, .Binary, a.Span, c.OutAlloc);
+    valNode.Op    = bin;
+    valNode.Left  = l;
+    valNode.Right = r;
+
+    added := !HM.contains(c.ArgCache, l);
+    if added  HM.set(c.ArgCache, l, x);
+    nv := checkExpr(c, *valNode.Base, null);
+    if added  HM.remove(c.ArgCache, l);
+    if c.Yielded || nv.Mode == .Invalid  return true;
+
+    HM.set(c.ArgCache, idx.Expr, base);
+    defer HM.remove(c.ArgCache, idx.Expr);
+
+    args := [3] *Ast.Node.[ syntheticAddr(c, idx.Expr), idx.Index, *valNode.Base ];
+    ops  := [3] Operand.[ invalidOp(), invalidOp(), nv ];
+    call, res, _, ok := tryOperator(c, "operator[]=", idx.Span, args[0..<3], ops[0..<3]);
+    if c.Yielded  return true;
+    if !ok {
+        checkError(c, a.Span, "cannot assign to the element: % has no matching 'operator []='", typeName(base.Type));
+        return true;
+    }
+    if res.Mode != .Invalid {
+        HM.set(c.Out.AssignOps, a, AssignOp.{ Kind = .IndexUpdate, Call = call, Value = *valNode.Base });
+    }
+    return true;
+}
+
+// Checks the parameters and results of an operator declaration.
+validateOperator :: (c: *Checker, e: *Entity, lit: *Ast.ProcLit, pt: *Types.Type) {
+    op := e.Name[8..<e.Name.Count];
+    params := lit.Type.Params;
+    n := params.Count;
+    compound := op.Count > 1 && op[op.Count - 1] == 61 && op != "==" && op != "<=" && op != ">=" && op != "[]=";
+    firstPtr := compound || op == "[]=" || op == "*[]";
+    wantResult := !(compound || op == "[]=");
+    countOk := false;
+    expected := "";
+    if op == "~" {
+        countOk = n == 1;
+        expected = "1 parameter";
+    } else if op == "-" {
+        countOk = n == 1 || n == 2;
+        expected = "1 or 2 parameters";
+    } else if op == "[]=" {
+        countOk = n == 3;
+        expected = "3 parameters";
+    } else {
+        countOk = n == 2;
+        expected = "2 parameters";
+    }
+    if !countOk {
+        checkError(c, e.Span, "'%' needs %, found %", displayName(e.Name), expected, n);
+        return;
+    }
+    for f: params {
+        if f.Type != null && f.Type.Kind == .VariadicType {
+            checkError(c, f.Span, "an operator cannot have a variadic parameter");
+            return;
+        }
+    }
+    for d: lit.Type.Directives {
+        if d.Name == "symmetric" && (n != 2 || compound || op == "[]" || op == "*[]") {
+            checkError(c, d.Span, "'#symmetric' needs a binary operator");
+        }
+    }
+    hasResult := ifx pt != null then pt.Results.Count > 0 else lit.Type.Results.Count > 0;
+    if wantResult && !hasResult {
+        checkError(c, e.Span, "'%' must return a value", displayName(e.Name));
+        return;
+    }
+    if !wantResult && hasResult {
+        checkError(c, e.Span, "'%' cannot return a value", displayName(e.Name));
+        return;
+    }
+    if pt == null {
+        if firstPtr && params[0].Type != null {
+            if params[0].Type.Kind != .Unary || (cast(*Ast.Unary) params[0].Type).Op != .Star {
+                checkError(c, params[0].Span, "the first parameter of '%' must be a pointer '*T'", displayName(e.Name));
+            }
+        }
+        return;
+    }
+    if firstPtr && Types.underlying(pt.Params[0]).Kind != .Pointer {
+        checkError(c, params[0].Span, "the first parameter of '%' must be a pointer '*T'", displayName(e.Name));
+        return;
+    }
+    if op == "*[]" && (pt.Results.Count != 1 || Types.underlying(pt.Results[0]).Kind != .Pointer) {
+        checkError(c, e.Span, "'operator *[]' must return a pointer");
+        return;
+    }
+    if op == "==" && (pt.Results.Count != 1 || pt.Results[0] != Types.tBool) {
+        checkError(c, e.Span, "'operator ==' must return bool");
+        return;
+    }
+    user := false;
+    for t, i: pt.Params {
+        ptI := t;
+        if i == 0 && firstPtr && Types.underlying(t).Kind == .Pointer {
+            ptI = Types.underlying(t).Elem;
+        }
+        if isUserType(ptI)  user = true;
+    }
+    if !user {
+        checkError(c, e.Span, "'%' needs a parameter of a user-defined type (struct, union, enum or distinct type)", displayName(e.Name));
+    }
+}
+
+// '#symmetric' on a procedure that is not an operator.
+checkSymmetricUse :: (c: *Checker, e: *Entity, lit: *Ast.ProcLit) {
+    if isOperatorName(e.Name)  return;
+    for d: lit.Type.Directives {
+        if d.Name == "symmetric" {
+            checkError(c, d.Span, "'#symmetric' is only allowed on an operator");
+        }
+    }
+}

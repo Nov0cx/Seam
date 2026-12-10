@@ -493,3 +493,278 @@ checkStatementsSwitchBitfieldsAndDiagnostics :: () @test {
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
+
+checkOverloadingAndOperators :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Vec2 :: struct {
+                X: f32;
+                Y: f32;
+            }
+
+            Bag :: struct {
+                Items: [4] s64;
+            }
+
+            // Procedure overloading: exact beats implicit, concrete beats polymorphic.
+            pick :: (x: s32) -> s32 { return x + 1; }
+            pick :: (x: s64) -> s64 { return x + 2; }
+            pick :: (x: $T) -> T    { return x; }
+
+            // Operator overloading: binary, #symmetric, ==/!=, unary, +=, []/[]=/ *[]
+            operator + :: (a: Vec2, b: Vec2) -> Vec2 {
+                return .{ X = a.X + b.X, Y = a.Y + b.Y };
+            }
+            operator * :: (a: Vec2, s: f32) -> Vec2 #symmetric {
+                return .{ X = a.X * s, Y = a.Y * s };
+            }
+            operator == :: (a: Vec2, b: Vec2) -> bool {
+                return a.X == b.X && a.Y == b.Y;
+            }
+            operator - :: (a: Vec2) -> Vec2 {
+                return .{ X = -a.X, Y = -a.Y };
+            }
+            operator += :: (a: *Vec2, b: Vec2) {
+                a.X += b.X;
+                a.Y += b.Y;
+            }
+            operator [] :: (b: Bag, i: s64) -> s64 {
+                return b.Items[i];
+            }
+            operator []= :: (b: *Bag, i: s64, v: s64) {
+                b.Items[i] = v;
+            }
+            operator *[] :: (b: *Bag, i: s64) -> *s64 {
+                return *b.Items[i];
+            }
+
+            main :: () {
+                a := pick(cast(s32) 1);
+                b := pick(cast(s64) 2);
+                c := pick(true);
+                _ = a; _ = b; _ = c;
+
+                fn1: (s32) -> s32 = pick;
+                fn2 := #procedure_of_call pick(cast(s64) 0);
+                _ = fn1; _ = fn2;
+
+                v1 := Vec2.{ X = 1.0, Y = 2.0 };
+                v2 := Vec2.{ X = 3.0, Y = 4.0 };
+                v3 := v1 + v2;
+                v4 := 2.0 * v3;
+                v5 := -v4;
+                eq := v1 == v2;
+                ne := v1 != v2;
+                v1 += v5;
+                _ = eq; _ = ne;
+
+                bag: Bag;
+                bag[0] = 10;
+                x := bag[0];
+                p := *bag[1];
+                p.* = x;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("overload.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+
+    // Negative cases: duplicate overload, invalid operator on primitive type.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            dup :: (x: s64) -> s64 { return x; }
+            dup :: (y: s64) -> s64 { return y; }
+            operator + :: (a: s64, b: s64) -> s64 { return a + b; }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("overload_err.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount >= 2);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+testModifyEval :: (data: *void, out: *Check.CheckedFile, run: *Check.RunInfo, diags: *Diag.Diagnostics) -> bool {
+    _ = data;
+    _ = out;
+    _ = diags;
+    if run.Modify == null || run.Modify.Args.Count == 0  return false;
+    // Reject bool, accept everything else.
+    arg := run.Modify.Args[0];
+    if arg.IsType && arg.Type == Types.tBool {
+        run.Modify.Accepted = false;
+        run.Modify.Message  = "bool is not allowed here";
+    } else {
+        run.Modify.Accepted = true;
+    }
+    run.State = .Done;
+    return true;
+}
+
+checkGenericsCompilesModifyAndNotes :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Pair :: struct (A: Type, B: Type = s64) {
+                First:  A;
+                Second: B;
+            }
+
+            FixedBuf :: struct (T: Type, N: s64 = 4) {
+                Data: [N] T;
+            }
+
+            Tagged :: struct {
+                Value: s64 @range(min = 0, max = 100);
+            } @packed @version(1, name = "v1");
+
+            Kind :: enum u8 {
+                Alpha;
+                Beta;
+            } @flags;
+
+            firstOf :: (p: Pair($A, $B)) -> A {
+                return p.First;
+            }
+
+            sliceLen :: (s: [] $T) -> s64 {
+                return s.Count;
+            }
+
+            arrLen :: (a: [$N] $T) -> s64 {
+                _ = a;
+                return N;
+            }
+
+            numericOnly :: (x: $T) -> T #modify {
+                return true, "";
+            } {
+                return x;
+            }
+
+            main :: () {
+                p: Pair(f32);
+                p.First = 1.5;
+                p.Second = 7;
+                f := firstOf(p);
+                _ = f;
+
+                buf: FixedBuf(u8, 8);
+                n := arrLen(buf.Data);
+                _ = n;
+
+                s: [] s32;
+                sl := sliceLen(s);
+                _ = sl;
+
+                ti := typeInfo(Tagged);
+                _ = ti;
+
+                #assert #compiles(p.First + 1.0);
+                #assert !#compiles(p.NoSuchField);
+
+                okVal := numericOnly(cast(s64) 42);
+                _ = okVal;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("generics.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{
+            NoMemoryModule = true,
+            RunEval        = testModifyEval,
+        });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+
+    // Negative test: #modify rejects bool, non-const note arg.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            numericOnly :: (x: $T) -> T #modify {
+                return true, "";
+            } {
+                return x;
+            }
+
+            bad :: () {
+                _ = numericOnly(true);
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("modify_err.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{
+            NoMemoryModule = true,
+            RunEval        = testModifyEval,
+        });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 1);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

@@ -1,0 +1,1785 @@
+// Polymorphic structs, polymorphic procedures, call-site type inference,
+// instance caching and stable instance names (Apache 2.0 license, see LICENSE).
+
+MAX_POLY_INST_DEPTH :: 64;
+
+// A concrete compile-time argument to a polymorphic struct or procedure:
+// a type (IsType == true), an interface instance (Mod != null) or a typed constant value.
+PolyArg :: struct {
+    IsType: bool;
+    Type:   *Types.Type;
+    Value:  Types.ConstValue;
+    Mod:    *Module;
+}
+
+PolyStructParam :: struct {
+    Name:        string;
+    Span:        Source.Span;
+    IsType:      bool;
+    Type:        *Types.Type;
+    DefaultNode: *Ast.Node;
+}
+
+PolyStructInstance :: struct {
+    Args:    [] PolyArg;
+    Type:    *Types.Type;
+    Members: [] *Ast.Node;
+}
+
+PolyStructTemplate :: struct {
+    Name:          string;
+    Node:          *Ast.StructType;
+    File:          *Source.SourceFile;
+    Span:          Source.Span;
+    FileScope:     *Scope;
+    Scope:         *Scope;
+    Module:        *Module;
+    NoCopy:        bool;
+    CLayout:       bool;
+    Opaque:        bool;
+    IsFilePrivate: bool;
+    Params:        [] PolyStructParam;
+    Instances:     [..] PolyStructInstance;
+}
+
+PolyStructOrigin :: struct {
+    Tmpl: *PolyStructTemplate;
+    Args: [] PolyArg;
+}
+
+PolyProcInstance :: struct {
+    Args: [] PolyArg;
+    Info: *ProcInfo;
+}
+
+PolyProcTemplate :: struct {
+    Name:           string;
+    Lit:            *Ast.ProcLit;
+    File:           *Source.SourceFile;
+    FileScope:      *Scope;
+    Scope:          *Scope;
+    Module:         *Module;
+    PolyNames:      [] string;
+    Instances:      [..] PolyProcInstance;
+    SymbolBase:     string;
+    CanonType:      *Types.Type;
+    CanonDone:      bool;
+    Modify:         *Ast.Directive;
+    ModifyRuns:     [..] *RunInfo;
+    ModifyFrom:     *PolyProcTemplate;
+    InstanceParams: [] string;
+    IsExported:     bool;
+}
+
+constValueEqual :: (a: Types.ConstValue, b: Types.ConstValue) -> bool {
+    if a.Kind != b.Kind  return false;
+    if a.Kind == {
+        case .None;   return true;
+        case .Int;    return Types.s128Eq(a.IntVal, b.IntVal);
+        case .Float;  return a.FloatVal == b.FloatVal;
+        case .Bool;   return a.BoolVal == b.BoolVal;
+        case .String; return a.StringVal == b.StringVal;
+    }
+    return false;
+}
+
+polyArgEqual :: (a: PolyArg, b: PolyArg) -> bool {
+    if a.IsType != b.IsType || a.Type != b.Type || a.Mod != b.Mod  return false;
+    if a.IsType || a.Mod != null  return true;
+    return constValueEqual(a.Value, b.Value);
+}
+
+polyArgsEqual :: (a: [] PolyArg, b: [] PolyArg) -> bool {
+    if a.Count != b.Count  return false;
+    for i: 0..<a.Count {
+        if !polyArgEqual(a[i], b[i])  return false;
+    }
+    return true;
+}
+
+sanitizeIdentChars :: (b: *StringBuilder, s: string) {
+    for i: 0..<s.Count {
+        ch := s[i];
+        if (97 <= ch && ch <= 122) || (65 <= ch && ch <= 90) || (48 <= ch && ch <= 57) || ch == 95 || ch == 46 || ch == 36 {
+            builderAppendByte(b, ch);
+        } else {
+            builderAppendByte(b, 95);
+        }
+    }
+}
+
+mangleType :: (b: *StringBuilder, t: *Types.Type) {
+    if t == null {
+        builderAppend(b, "invalid");
+        return;
+    }
+    if t.SymbolName.Count > 0 {
+        builderAppend(b, t.SymbolName);
+        return;
+    }
+    if t.Name.Count > 0 {
+        sanitizeIdentChars(b, t.Name);
+        return;
+    }
+    if t.Kind == {
+        case .Pointer;
+            builderAppend(b, "ptr$");
+            mangleType(b, t.Elem);
+        case .RelativePtr;
+            builderAppend(b, "rptr$");
+            mangleType(b, t.OffsetType);
+            builderAppendByte(b, 36);
+            mangleType(b, t.Elem);
+        case .Array;
+            builderAppend(b, tprint("arr%$", t.Len));
+            mangleType(b, t.Elem);
+        case .Slice;
+            builderAppend(b, "slice$");
+            mangleType(b, t.Elem);
+        case .DynamicArray;
+            builderAppend(b, "dyn$");
+            mangleType(b, t.Elem);
+        case .Tuple;
+            builderAppend(b, tprint("tuple%", t.Results.Count));
+            for rt: t.Results {
+                builderAppendByte(b, 36);
+                mangleType(b, rt);
+            }
+        case .Proc;
+            vStr := ifx t.IsVariadic then "v" else "";
+            builderAppend(b, tprint("proc%%_%", t.Params.Count, vStr, t.Results.Count));
+            for pt: t.Params {
+                builderAppendByte(b, 36);
+                mangleType(b, pt);
+            }
+            for rt: t.Results {
+                builderAppendByte(b, 36);
+                mangleType(b, rt);
+            }
+        case .Struct;
+            builderAppend(b, "struct");
+        case .Union;
+            builderAppend(b, "union");
+        case .Enum;
+            builderAppend(b, "enum");
+        case .Distinct;
+            builderAppend(b, "distinct$");
+            mangleType(b, t.Elem);
+        case;
+            builderAppend(b, "type");
+    }
+}
+
+manglePolyArg :: (b: *StringBuilder, arg: PolyArg) {
+    if arg.IsType {
+        mangleType(b, arg.Type);
+        return;
+    }
+    if arg.Mod != null {
+        builderAppend(b, "inst$");
+        sanitizeIdentChars(b, instanceDisplayName(arg.Mod));
+        return;
+    }
+    if arg.Value.Kind == {
+        case .Int;
+            if Types.s128IsNeg(arg.Value.IntVal) {
+                builderAppendByte(b, 110);
+                neg := Types.s128Neg(arg.Value.IntVal);
+                builderAppend(b, tprint("%", Types.s128ToS64(neg)));
+            } else {
+                builderAppend(b, tprint("%", Types.s128ToS64(arg.Value.IntVal)));
+            }
+        case .Float;
+            bits := (cast(*u64) *arg.Value.FloatVal).*;
+            builderAppend(b, tprint("f%", bits));
+        case .Bool;
+            builderAppend(b, ifx arg.Value.BoolVal then "true" else "false");
+        case .String;
+            s := arg.Value.StringVal;
+            builderAppend(b, tprint("str%_", s.Count));
+            for i: 0..<s.Count {
+                ch := s[i];
+                if (97 <= ch && ch <= 122) || (65 <= ch && ch <= 90) || (48 <= ch && ch <= 57) {
+                    builderAppendByte(b, ch);
+                } else {
+                    builderAppend(b, tprint("_%", cast(s64) ch));
+                }
+            }
+        case;
+            builderAppend(b, "null");
+    }
+}
+
+displayPolyArg :: (b: *StringBuilder, arg: PolyArg) {
+    if arg.IsType {
+        builderAppend(b, Types.toString(arg.Type, TEMP));
+        return;
+    }
+    if arg.Mod != null {
+        builderAppend(b, instanceDisplayName(arg.Mod));
+        return;
+    }
+    if arg.Value.Kind == {
+        case .Int;
+            builderAppend(b, tprint("%", Types.s128ToS64(arg.Value.IntVal)));
+        case .Float;
+            builderAppend(b, tprint("%", arg.Value.FloatVal));
+        case .Bool;
+            builderAppend(b, ifx arg.Value.BoolVal then "true" else "false");
+        case .String;
+            builderAppendByte(b, 34);
+            builderAppend(b, arg.Value.StringVal);
+            builderAppendByte(b, 34);
+        case;
+            builderAppend(b, "null");
+    }
+}
+
+formatInstanceNames :: (mod: *Module, base: string, args: [] PolyArg, allocator := context.Allocator) -> string, string {
+    sb: StringBuilder;
+    db: StringBuilder;
+    builderInit(*sb, 64, allocator);
+    builderInit(*db, 64, allocator);
+    if mod != null && !mod.IsRoot && mod.Name.Count > 0 {
+        sanitizeIdentChars(*sb, mod.Name);
+        builderAppendByte(*sb, 46);
+        builderAppend(*db, mod.Name);
+        builderAppendByte(*db, 46);
+    }
+    sanitizeIdentChars(*sb, base);
+    builderAppend(*db, base);
+    builderAppendByte(*db, 40);
+    for arg, i: args {
+        builderAppendByte(*sb, 36);
+        manglePolyArg(*sb, arg);
+        if i > 0  builderAppend(*db, ", ");
+        displayPolyArg(*db, arg);
+    }
+    builderAppendByte(*db, 41);
+    return builderStringView(*sb), builderStringView(*db);
+}
+
+// True when a type expression AST contains any $T node.
+astContainsPoly :: (n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == {
+        case .Poly;
+            return true;
+        case .Paren;
+            return astContainsPoly((cast(*Ast.Paren) n).Expr);
+        case .Unary;
+            return astContainsPoly((cast(*Ast.Unary) n).Expr);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            return astContainsPoly(b.Left) || astContainsPoly(b.Right);
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) n;
+            return astContainsPoly(a.Len) || astContainsPoly(a.Elem);
+        case .RelativePtrType;
+            r := cast(*Ast.RelativePtrType) n;
+            return astContainsPoly(r.OffsetType) || astContainsPoly(r.Elem);
+        case .VariadicType;
+            return astContainsPoly((cast(*Ast.VariadicType) n).Elem);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            if astContainsPoly(v.Expr)  return true;
+            for arg: v.Args {
+                if arg.Kind == .FieldValue {
+                    if astContainsPoly((cast(*Ast.FieldValue) arg).Value)  return true;
+                } else if astContainsPoly(arg) {
+                    return true;
+                }
+            }
+        case .ProcType;
+            pt := cast(*Ast.ProcType) n;
+            for f: pt.Params {
+                if f.IsPoly || astContainsPoly(f.Type)  return true;
+            }
+            for f: pt.Results {
+                if f.IsPoly || astContainsPoly(f.Type)  return true;
+            }
+        case;
+    }
+    return false;
+}
+
+// True when a procedure signature introduces any polymorphic parameter.
+isPolyProcType :: (pt: *Ast.ProcType) -> bool {
+    for f: pt.Params {
+        if f.IsPoly || astContainsPoly(f.Type)  return true;
+    }
+    return false;
+}
+
+// Collects all $Name nodes in n in left-to-right order.
+collectPolyNodes :: (n: *Ast.Node, out: *[..] *Ast.Poly) {
+    if n == null  return;
+    if n.Kind == {
+        case .Poly;
+            arrayAdd(out, cast(*Ast.Poly) n);
+        case .Paren;
+            collectPolyNodes((cast(*Ast.Paren) n).Expr, out);
+        case .Unary;
+            collectPolyNodes((cast(*Ast.Unary) n).Expr, out);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            collectPolyNodes(b.Left, out);
+            collectPolyNodes(b.Right, out);
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) n;
+            collectPolyNodes(a.Len, out);
+            collectPolyNodes(a.Elem, out);
+        case .RelativePtrType;
+            r := cast(*Ast.RelativePtrType) n;
+            collectPolyNodes(r.OffsetType, out);
+            collectPolyNodes(r.Elem, out);
+        case .VariadicType;
+            collectPolyNodes((cast(*Ast.VariadicType) n).Elem, out);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            collectPolyNodes(v.Expr, out);
+            for arg: v.Args {
+                if arg.Kind == .FieldValue {
+                    collectPolyNodes((cast(*Ast.FieldValue) arg).Value, out);
+                } else {
+                    collectPolyNodes(arg, out);
+                }
+            }
+        case .ProcType;
+            pt := cast(*Ast.ProcType) n;
+            for f: pt.Params   collectPolyNodes(f.Type, out);
+            for f: pt.Results  collectPolyNodes(f.Type, out);
+        case;
+    }
+}
+
+// Creates a polymorphic struct or union template from an Ast.StructType with PolyParams.
+makePolyStructTemplate :: (c: *Checker, v: *Ast.StructType, name: string, isFilePrivate := false) -> *PolyStructTemplate {
+    noCopy  := false;
+    cLayout := false;
+    for d: v.Directives {
+        if d.Name == "no_copy" {
+            noCopy = true;
+        } else if d.Name == "c_layout" && v.IsUnion {
+            emitWarning(c, .CLayoutUnion, d.Span, "'#c_layout' has no effect on a union: a union already has the C layout");
+        } else if d.Name == "c_layout" {
+            cLayout = true;
+        } else {
+            checkError(c, d.Span, "'#%' is not supported on a struct", d.Name);
+            return null;
+        }
+    }
+    if !v.HasBody {
+        checkError(c, v.Span, "a struct without a body is not supported here");
+        return null;
+    }
+
+    params := newArray(v.PolyParams.Count, PolyStructParam, c.OutAlloc);
+    seen   := HM.create(string, bool, 8, TEMP);
+    for f, i: v.PolyParams {
+        if f.IsUsing {
+            checkError(c, f.Span, "'using' is not allowed on a polymorphic struct parameter");
+        }
+        if f.Name == null {
+            checkError(c, f.Span, "a polymorphic struct parameter must have a name");
+            continue;
+        }
+        if HM.contains(seen, f.Name.Name) {
+            checkError(c, f.Name.Span, "polymorphic parameter '%' is declared more than once", f.Name.Name);
+        } else {
+            HM.set(seen, f.Name.Name, true);
+        }
+        spec := PolyStructParam.{
+            Name        = f.Name.Name,
+            Span        = f.Name.Span,
+            DefaultNode = f.DefaultValue,
+        };
+        if f.Type != null {
+            pt := checkType(c, f.Type);
+            if c.Yielded  return null;
+            if pt == Types.tType {
+                spec.IsType = true;
+            } else if pt.Kind != .Invalid {
+                spec.Type = pt;
+            }
+        }
+        params[i] = spec;
+    }
+
+    tmpl := new(PolyStructTemplate, c.OutAlloc);
+    tmpl.Name          = ifx name.Count > 0 then name else (ifx v.IsUnion then "union" else "struct");
+    tmpl.Node          = v;
+    tmpl.File          = c.File;
+    tmpl.Span          = v.Span;
+    tmpl.FileScope     = c.FileScope;
+    tmpl.Scope         = c.Scope;
+    tmpl.Module        = c.Module;
+    tmpl.NoCopy        = noCopy;
+    tmpl.CLayout       = cLayout;
+    tmpl.IsFilePrivate = isFilePrivate;
+    tmpl.Params        = params;
+    tmpl.Instances.Allocator = c.OutAlloc;
+    return tmpl;
+}
+
+// Evaluates a polymorphic struct instantiation such as Pair(s32, f32) or FixedVec(u8, 16).
+checkPolyStructInst :: (c: *Checker, call: *Ast.Call, tmpl: *PolyStructTemplate) -> Operand {
+    numParams := tmpl.Params.Count;
+    argNodes  := newArray(numParams, *Ast.Node, TEMP);
+    filled    := newArray(numParams, bool, TEMP);
+    seenNamed := false;
+    posIdx: s64 = 0;
+    ok := true;
+
+    kindWord := ifx tmpl.Node.IsUnion then "union" else "struct";
+
+    for arg: call.Args {
+        if arg.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) arg;
+            seenNamed = true;
+            if fv.Name == null || fv.Name.Kind != .Ident {
+                ok = false;
+                continue;
+            }
+            name := cast(*Ast.Ident) fv.Name;
+            pi: s64 = -1;
+            for p, idx: tmpl.Params {
+                if p.Name == name.Name {
+                    pi = idx;
+                    break;
+                }
+            }
+            if pi < 0 {
+                checkError(c, name.Span, "polymorphic % '%' has no parameter '%'", kindWord, tmpl.Name, name.Name);
+                checkExpr(c, fv.Value, null);
+                ok = false;
+                continue;
+            }
+            if filled[pi] {
+                checkError(c, name.Span, "parameter '%' is specified more than once", name.Name);
+                checkExpr(c, fv.Value, null);
+                ok = false;
+                continue;
+            }
+            filled[pi]   = true;
+            argNodes[pi] = fv.Value;
+            continue;
+        }
+        if seenNamed {
+            checkError(c, arg.Span, "a positional argument cannot follow a named argument");
+            checkExpr(c, arg, null);
+            ok = false;
+            continue;
+        }
+        if arg.Kind == .Spread {
+            checkError(c, arg.Span, "cannot spread arguments into a polymorphic %", kindWord);
+            ok = false;
+            continue;
+        }
+        if posIdx >= numParams {
+            checkError(c, call.Span, "too many arguments for '%': expected %, found %", tmpl.Name, numParams, call.Args.Count);
+            checkExpr(c, arg, null);
+            ok = false;
+            break;
+        }
+        filled[posIdx]   = true;
+        argNodes[posIdx] = arg;
+        posIdx += 1;
+    }
+
+    if !ok  return invalidOp();
+
+    resolved  := newArray(numParams, PolyArg, c.OutAlloc);
+    instScope := newScope(c, tmpl.Scope);
+
+    for p, i: tmpl.Params {
+        if filled[i] {
+            arg, argOk := evalPolyParamArg(c, argNodes[i], p);
+            if c.Yielded || !argOk  return invalidOp();
+            resolved[i] = arg;
+        } else if p.DefaultNode != null {
+            saved := c.Ctx;
+            c.File       = tmpl.File;
+            c.FileScope  = tmpl.FileScope;
+            c.Scope      = instScope;
+            c.Module     = tmpl.Module;
+            c.ProcInfo   = null;
+            c.LoopDepth  = 0;
+            c.DeferDepth = 0;
+            defClone := Ast.cloneNode(p.DefaultNode, c.OutAlloc);
+            arg, argOk := evalPolyParamArg(c, defClone, p);
+            c.Ctx = saved;
+            if c.Yielded || !argOk  return invalidOp();
+            resolved[i] = arg;
+        } else {
+            if seenNamed {
+                checkError(c, call.Span, "missing argument for parameter '%' of '%'", p.Name, tmpl.Name);
+            } else {
+                checkError(c, call.Span, "too few arguments for '%': expected %, found %", tmpl.Name, numParams, posIdx);
+            }
+            return invalidOp();
+        }
+        bindPolyEntity(c, instScope, p.Name, p.Span, tmpl.File, tmpl.Module, resolved[i]);
+    }
+
+    instT := instantiatePolyStruct(c, tmpl, resolved, instScope, c.File, call.Span);
+    if c.Yielded || instT == null || instT.Kind == .Invalid  return invalidOp();
+    return .{ Mode = .Type, Type = instT };
+}
+
+evalPolyParamArg :: (c: *Checker, node: *Ast.Node, p: PolyStructParam) -> PolyArg, bool {
+    if p.IsType {
+        t := checkType(c, node);
+        if c.Yielded || t.Kind == .Invalid  return .{}, false;
+        return .{ IsType = true, Type = t }, true;
+    }
+    if p.Type != null {
+        op := checkExpr(c, node, p.Type);
+        if c.Yielded || op.Mode == .Invalid  return .{}, false;
+        if op.Mode != .Const {
+            checkError(c, node.Span, "polymorphic argument for '%' must be a compile-time constant", p.Name);
+            return .{}, false;
+        }
+        if !convert(c, *op, p.Type, node)  return .{}, false;
+        return .{ IsType = false, Type = op.Type, Value = op.Value }, true;
+    }
+    op := checkExpr(c, node, null);
+    if c.Yielded || op.Mode == .Invalid  return .{}, false;
+    if op.Mode == .Type  return .{ IsType = true, Type = op.Type }, true;
+    if op.Mode == .Const {
+        if op.Type.Kind == .UntypedNull {
+            checkError(c, node.Span, "'null' needs a type");
+            return .{}, false;
+        }
+        finalize(c, *op, node);
+        return .{ IsType = false, Type = op.Type, Value = op.Value }, true;
+    }
+    checkError(c, node.Span, "polymorphic argument for '%' must be a type or compile-time constant", p.Name);
+    return .{}, false;
+}
+
+bindPolyEntity :: (c: *Checker, scope: *Scope, name: string, span: Source.Span, file: *Source.SourceFile, mod: *Module, arg: PolyArg) {
+    e := new(Entity, c.OutAlloc);
+    e.State  = .Resolved;
+    e.Name   = name;
+    e.Span   = span;
+    e.File   = file;
+    e.Module = mod;
+    e.Type   = arg.Type;
+    if arg.IsType {
+        e.Kind = .Type;
+    } else if arg.Mod != null {
+        e.Kind = .Module;
+        e.Mod  = arg.Mod;
+        e.Type = Types.tVoid;
+    } else {
+        e.Kind  = .Const;
+        e.Value = arg.Value;
+    }
+    HM.set(scope.Entities, name, e);
+}
+
+isActiveType :: (c: *Checker, t: *Types.Type) -> bool {
+    for a: c.ActiveTypes  if a == t  return true;
+    return false;
+}
+
+instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyArg, instScope: *Scope, callFile: *Source.SourceFile, callSpan: Source.Span) -> *Types.Type {
+    if !checkOpaqueArgs(c, args, callSpan)  return Types.tInvalid;
+
+    existing: *Types.Type;
+    instIdx: s64 = -1;
+    for inst, i: tmpl.Instances {
+        if polyArgsEqual(inst.Args, args) {
+            existing = inst.Type;
+            instIdx  = i;
+            break;
+        }
+    }
+    if existing != null {
+        if existing.Complete || isActiveType(c, existing)  return existing;
+    }
+
+    if c.PolyStructDepth >= MAX_POLY_INST_DEPTH {
+        checkError(c, callSpan, "polymorphic struct instantiation depth limit exceeded for '%'", tmpl.Name);
+        return Types.tInvalid;
+    }
+    c.PolyStructDepth += 1;
+    defer c.PolyStructDepth -= 1;
+
+    symName, dispName := formatInstanceNames(tmpl.Module, tmpl.Name, args, c.OutAlloc);
+    t := existing;
+    if t == null {
+        t = ifx tmpl.Node.IsUnion then Types.newUnion(*c.Out.Table, dispName) else Types.newStruct(*c.Out.Table, dispName);
+        t.SymbolName    = symName;
+        t.NoCopy        = tmpl.NoCopy;
+        t.IsFilePrivate = tmpl.IsFilePrivate;
+        if tmpl.Opaque  t.OpaqueOwner = cast(*void) tmpl.Module;
+        t.File          = tmpl.File;
+        t.Span          = tmpl.Span;
+        instIdx = tmpl.Instances.Count;
+        arrayAdd(*tmpl.Instances, PolyStructInstance.{ Args = args, Type = t });
+        HM.set(c.PolyStructOrigins, t, PolyStructOrigin.{ Tmpl = tmpl, Args = args });
+    }
+
+    arrayAdd(*c.ActiveTypes, t);
+    defer c.ActiveTypes.Count -= 1;
+
+    saved        := c.Ctx;
+    savedPolySig := c.InPolySig;
+    c.File       = tmpl.File;
+    c.FileScope  = tmpl.FileScope;
+    c.Scope      = instScope;
+    c.Module     = tmpl.Module;
+    c.ProcInfo   = null;
+    c.LoopDepth  = 0;
+    c.DeferDepth = 0;
+    c.InPolySig  = false;
+    defer {
+        c.Ctx       = saved;
+        c.InPolySig = savedPolySig;
+    }
+
+    errBefore     := c.Diags.ErrorCount;
+    clonedMembers := tmpl.Instances[instIdx].Members;
+    if clonedMembers.Count == 0 && tmpl.Node.Members.Count > 0 {
+        clonedMembers = Ast.cloneNodes(tmpl.Node.Members, c.OutAlloc);
+        tmpl.Instances[instIdx].Members = clonedMembers;
+    }
+
+    fields: [..] Types.Field;
+    fields.Allocator = c.OutAlloc;
+    defaults: [..] PendingFieldDefault;
+    defaults.Allocator = TEMP;
+    usedNames := HM.create(string, bool, 16, TEMP);
+    checkStructMembers(c, clonedMembers, *fields, *defaults, usedNames, tmpl.Node.IsUnion);
+    if c.Yielded  return Types.tInvalid;
+
+    if c.Diags.ErrorCount > errBefore && callFile != null {
+        Diag.note(c.Diags, callFile, callSpan, "in instantiation of '%'", dispName);
+    }
+    if tmpl.Node.IsUnion {
+        Types.setUnionFields(t, fields[0..<fields.Count]);
+    } else {
+        Types.setFields(t, fields[0..<fields.Count]);
+    }
+    for def: defaults {
+        setFieldDefault(c, t, def.Index, def.Expr);
+    }
+    wakeTypeWaiters(c, t);
+    return t;
+}
+
+// Creates a polymorphic procedure template from an Ast.ProcLit whose signature contains $.
+makePolyProcTemplate :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *PolyProcTemplate {
+    pt := lit.Type;
+    forceInlineDir: *Ast.Directive;
+    coldDir: *Ast.Directive;
+    modifyDir: *Ast.Directive;
+    for d: pt.Directives {
+        if d.Name == "no_bounds_check" || d.Name == "no_warnings" || d.Name == "symmetric" || d.Name == "c_call" || d.Name == "compile_time" || d.Name == "expand" {
+            // ok
+        } else if d.Name == "force_inline" {
+            forceInlineDir = d;
+        } else if d.Name == "cold" {
+            coldDir = d;
+        } else if d.Name == "modify" {
+            if modifyDir != null {
+                checkError(c, d.Span, "a procedure can have only one '#modify'");
+            }
+            modifyDir = d;
+        } else if d.Name == "default" || d.Name == "optional" || d.Name == "required_if" || d.Name == "creates" || d.Name == "borrows" || d.Name == "destroys" {
+            // Validated by interface checker when inside an interface.
+        } else if d.Name == "foreign" {
+            checkError(c, d.Span, "a #foreign procedure cannot have a body");
+        } else if d.Name == "export" {
+            checkError(c, d.Span, "a polymorphic procedure cannot be #export");
+        } else {
+            checkError(c, d.Span, "'#%' is not supported on a procedure", d.Name);
+        }
+    }
+    if forceInlineDir != null && coldDir != null {
+        errDir := ifx coldDir.Span.Lo > forceInlineDir.Span.Lo then coldDir else forceInlineDir;
+        checkError(c, errDir.Span, "'#force_inline' and '#cold' cannot be used together");
+    }
+
+    polyNames: [..] string;
+    polyNames.Allocator = c.OutAlloc;
+    seen      := HM.create(string, bool, 8, TEMP);
+    paramSeen := HM.create(string, bool, 8, TEMP);
+
+    for f, i: pt.Params {
+        if f.Name == null {
+            checkError(c, f.Span, "a procedure parameter must have a name");
+        } else if HM.contains(paramSeen, f.Name.Name) {
+            checkError(c, f.Name.Span, "'%' is declared more than once in this scope", f.Name.Name);
+        } else {
+            HM.set(paramSeen, f.Name.Name, true);
+        }
+        if f.Type != null && f.Type.Kind == .VariadicType {
+            vt := cast(*Ast.VariadicType) f.Type;
+            if vt.Elem == null {
+                checkError(c, vt.Span, "C variadic '..' is not allowed on a polymorphic procedure");
+            } else if i != pt.Params.Count - 1 {
+                checkError(c, f.Span, "a variadic parameter must be the last parameter");
+            }
+            if f.DefaultValue != null {
+                checkError(c, f.DefaultValue.Span, "a variadic parameter cannot have a default value");
+            }
+            if f.IsUsing {
+                checkError(c, f.Span, "'using' cannot be used on a variadic parameter");
+            }
+            if f.IsPoly {
+                pname := ifx f.Name != null then f.Name.Name else "";
+                checkError(c, f.Span, "a variadic parameter cannot be a compile-time '$%' parameter", pname);
+            }
+        }
+        if f.IsPoly {
+            if f.IsUsing {
+                checkError(c, f.Span, "'using' cannot be used on a compile-time polymorphic parameter");
+            }
+            if f.Name != null {
+                if HM.contains(seen, f.Name.Name) {
+                    checkError(c, f.Name.Span, "polymorphic parameter '$%' is already introduced", f.Name.Name);
+                } else {
+                    HM.set(seen, f.Name.Name, true);
+                    arrayAdd(*polyNames, f.Name.Name);
+                }
+            }
+        }
+        nodes: [..] *Ast.Poly;
+        nodes.Allocator = TEMP;
+        collectPolyNodes(f.Type, *nodes);
+        for pn: nodes {
+            if HM.contains(seen, pn.Name.Name) {
+                checkError(c, pn.Span, "polymorphic parameter '$%' is already introduced; write '%' to reuse it", pn.Name.Name, pn.Name.Name);
+            } else {
+                HM.set(seen, pn.Name.Name, true);
+                arrayAdd(*polyNames, pn.Name.Name);
+            }
+        }
+    }
+
+    for f: pt.Results {
+        if f.IsPoly {
+            pname := ifx f.Name != null then f.Name.Name else "";
+            checkError(c, f.Span, "polymorphic parameter '$%' can only be introduced in procedure parameters", pname);
+        }
+        nodes: [..] *Ast.Poly;
+        nodes.Allocator = TEMP;
+        collectPolyNodes(f.Type, *nodes);
+        for pn: nodes {
+            checkError(c, pn.Span, "polymorphic parameter '$%' can only be introduced in procedure parameters; write '%' to reuse it", pn.Name.Name, pn.Name.Name);
+        }
+    }
+
+    tmpl := new(PolyProcTemplate, c.OutAlloc);
+    tmpl.Name       = ifx name.Count > 0 then name else "lit";
+    tmpl.Lit        = lit;
+    tmpl.Modify     = modifyDir;
+    tmpl.File       = c.File;
+    tmpl.FileScope  = c.FileScope;
+    tmpl.Scope      = c.Scope;
+    tmpl.Module     = c.Module;
+    tmpl.PolyNames  = polyNames[0..<polyNames.Count];
+    tmpl.Instances.Allocator  = c.OutAlloc;
+    tmpl.ModifyRuns.Allocator = c.OutAlloc;
+    return tmpl;
+}
+
+isPolyName :: (tmpl: *PolyProcTemplate, name: string) -> bool {
+    for pn: tmpl.PolyNames {
+        if pn == name  return true;
+    }
+    return false;
+}
+
+TemplateArg :: struct {
+    Present:      bool;
+    IsSpreadElem: bool;
+    SpreadNode:   *Ast.Node;
+    Expr:         *Ast.Node;
+    Checked:      bool;
+    Op:           Operand;
+    ArgOrder:     s64;
+}
+
+DeferredUntyped :: struct {
+    PolyName: string;
+    Op:       Operand;
+    Node:     *Ast.Node;
+}
+
+OrderItem :: struct {
+    Kind:      CallArgKind;
+    Expr:      *Ast.Node;
+    TmplParam: s64;
+    SpreadLen: s64;
+}
+
+findParamIndex :: (params: [] *Ast.Field, name: string) -> s64 {
+    for f, i: params {
+        if f.Name != null && f.Name.Name == name  return i;
+    }
+    return -1;
+}
+
+// Typechecks a call to a polymorphic procedure: infers $T arguments, instantiates (or reuses cached),
+// and checks runtime arguments against the concrete signature.
+checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Operand {
+    pt        := tmpl.Lit.Type;
+    numParams := pt.Params.Count;
+    varIdx: s64 = -1;
+    if numParams > 0 && pt.Params[numParams - 1].Type != null && pt.Params[numParams - 1].Type.Kind == .VariadicType {
+        varIdx = numParams - 1;
+    }
+    fixedCount := ifx varIdx >= 0 then numParams - 1 else numParams;
+
+    // Step 1: Map call arguments to template parameter indices.
+    mapped      := newArray(numParams, TemplateArg, TEMP);
+    varElems:   [..] *Ast.Node;
+    varElemOps: [..] Operand;
+    varElemChk: [..] bool;
+    varElems.Allocator   = TEMP;
+    varElemOps.Allocator = TEMP;
+    varElemChk.Allocator = TEMP;
+    varSpread: *Ast.Node;
+    varSpreadOp: Operand;
+    varSpreadChk := false;
+    seenNamed    := false;
+    posIdx: s64 = 0;
+    ok := true;
+
+    orderItems: [..] OrderItem;
+    orderItems.Allocator = TEMP;
+
+    for arg, argI: v.Args {
+        if arg.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) arg;
+            seenNamed = true;
+            if fv.Name == null || fv.Name.Kind != .Ident {
+                ok = false;
+                continue;
+            }
+            name := cast(*Ast.Ident) fv.Name;
+            pi := findParamIndex(pt.Params, name.Name);
+            if pi < 0 {
+                checkError(c, name.Span, "procedure '%' has no parameter '%'", tmpl.Name, name.Name);
+                checkExpr(c, fv.Value, null);
+                ok = false;
+                continue;
+            }
+            if mapped[pi].Present {
+                checkError(c, name.Span, "parameter '%' is specified more than once", name.Name);
+                checkExpr(c, fv.Value, null);
+                ok = false;
+                continue;
+            }
+            mapped[pi].Present  = true;
+            mapped[pi].ArgOrder = argI;
+            if pi == varIdx {
+                if fv.Value != null && fv.Value.Kind == .Spread {
+                    varSpread = (cast(*Ast.Spread) fv.Value).Expr;
+                } else {
+                    arrayAdd(*varElems, fv.Value);
+                    arrayAdd(*varElemOps, Operand.{});
+                    arrayAdd(*varElemChk, false);
+                }
+                continue;
+            }
+            mapped[pi].Expr = fv.Value;
+            if !pt.Params[pi].IsPoly {
+                arrayAdd(*orderItems, OrderItem.{ Kind = .Expr, Expr = fv.Value, TmplParam = pi });
+            }
+            continue;
+        }
+
+        if seenNamed {
+            checkError(c, arg.Span, "a positional argument cannot follow a named argument");
+            checkExpr(c, arg, null);
+            ok = false;
+            continue;
+        }
+
+        if arg.Kind == .Spread {
+            sp := cast(*Ast.Spread) arg;
+            if varIdx >= 0 && posIdx == fixedCount {
+                if varElems.Count > 0 || varSpread != null {
+                    checkError(c, sp.Span, "cannot mix spread and individual arguments for a variadic parameter");
+                    checkExpr(c, sp.Expr, null);
+                    ok = false;
+                    continue;
+                }
+                varSpread = sp.Expr;
+                mapped[varIdx].Present = true;
+                continue;
+            }
+            x := checkExpr(c, sp.Expr, null);
+            if c.Yielded  return invalidOp();
+            if !useAsValue(c, *x, sp.Expr) || !checkNoCopy(c, *x, sp.Expr) || isBad(x) {
+                ok = false;
+                continue;
+            }
+            xu := Types.underlying(x.Type);
+            if xu.Kind != .Array {
+                checkError(c, sp.Span, "cannot spread % into fixed parameters; expected a fixed array", typeName(x.Type));
+                ok = false;
+                continue;
+            }
+            if posIdx + xu.Len > fixedCount {
+                checkError(c, sp.Span, "too many arguments: expected %, found %", fixedCount, posIdx + xu.Len);
+                ok = false;
+                continue;
+            }
+            for k: 0..<xu.Len {
+                pi := posIdx + k;
+                if pt.Params[pi].IsPoly {
+                    checkError(c, sp.Span, "cannot spread into compile-time parameter '$%'", pt.Params[pi].Name.Name);
+                    ok = false;
+                    break;
+                }
+                mapped[pi] = TemplateArg.{
+                    Present      = true,
+                    IsSpreadElem = true,
+                    SpreadNode   = sp.Expr,
+                    Expr         = sp.Expr,
+                    Checked      = true,
+                    Op           = .{ Mode = .Value, Type = xu.Elem },
+                    ArgOrder     = argI,
+                };
+            }
+            arrayAdd(*orderItems, OrderItem.{ Kind = .SpreadFixed, Expr = sp.Expr, TmplParam = posIdx, SpreadLen = xu.Len });
+            posIdx += xu.Len;
+            continue;
+        }
+
+        if varIdx >= 0 && posIdx >= fixedCount {
+            if varSpread != null {
+                checkError(c, arg.Span, "cannot mix spread and individual arguments for a variadic parameter");
+                checkExpr(c, arg, null);
+                ok = false;
+                continue;
+            }
+            arrayAdd(*varElems, arg);
+            arrayAdd(*varElemOps, Operand.{});
+            arrayAdd(*varElemChk, false);
+            mapped[varIdx].Present = true;
+            continue;
+        }
+
+        if posIdx >= fixedCount {
+            checkError(c, v.Span, "too many arguments: expected %, found %", numParams, v.Args.Count);
+            checkExpr(c, arg, null);
+            ok = false;
+            break;
+        }
+        mapped[posIdx].Present  = true;
+        mapped[posIdx].Expr     = arg;
+        mapped[posIdx].ArgOrder = argI;
+        if !pt.Params[posIdx].IsPoly {
+            arrayAdd(*orderItems, OrderItem.{ Kind = .Expr, Expr = arg, TmplParam = posIdx });
+        }
+        posIdx += 1;
+    }
+
+    if ok {
+        for pi: 0..<fixedCount {
+            if mapped[pi].Present || pt.Params[pi].DefaultValue != null  continue;
+            if seenNamed && pt.Params[pi].Name != null {
+                checkError(c, v.Span, "missing argument for parameter '%'", pt.Params[pi].Name.Name);
+            } else if varIdx >= 0 {
+                checkError(c, v.Span, "too few arguments: expected at least %, found %", fixedCount, posIdx);
+                break;
+            } else {
+                checkError(c, v.Span, "too few arguments: expected %, found %", numParams, posIdx);
+                break;
+            }
+            ok = false;
+        }
+    }
+    if !ok  return invalidOp();
+
+    // Step 2: Infer polymorphic bindings.
+    bindings := HM.create(string, PolyArg, 8, TEMP);
+    deferred: [..] DeferredUntyped;
+    deferred.Allocator = TEMP;
+
+    // Pass 2a: Explicit compile-time parameters ($T: Type, $N: int, $G: Iface).
+    for f, pi: pt.Params {
+        if !f.IsPoly || !mapped[pi].Present  continue;
+        argNode := mapped[pi].Expr;
+        isTypeParam := false;
+        paramConstT: *Types.Type;
+        if f.Type != null && !astContainsPoly(f.Type) {
+            saved := c.Ctx;
+            c.File      = tmpl.File;
+            c.FileScope = tmpl.FileScope;
+            c.Scope     = tmpl.Scope;
+            c.Module    = tmpl.Module;
+            c.ProcInfo  = null;
+            iface, isIface := polyParamInterface(c, f.Type);
+            ptT: *Types.Type;
+            if !isIface && !c.Yielded {
+                ptT = checkType(c, f.Type);
+            }
+            c.Ctx = saved;
+            if c.Yielded  return invalidOp();
+            if isIface {
+                mod, modOk := checkPolyInstanceArg(c, argNode, f.Name.Name, iface);
+                if c.Yielded || !modOk  return invalidOp();
+                HM.set(bindings, f.Name.Name, PolyArg.{ Mod = mod });
+                continue;
+            }
+            if ptT == Types.tType {
+                isTypeParam = true;
+            } else if ptT != null && ptT.Kind != .Invalid {
+                paramConstT = ptT;
+            }
+        }
+        if isTypeParam {
+            t := checkType(c, argNode);
+            if c.Yielded || t.Kind == .Invalid  return invalidOp();
+            HM.set(bindings, f.Name.Name, PolyArg.{ IsType = true, Type = t });
+        } else {
+            op := checkExpr(c, argNode, paramConstT);
+            if c.Yielded || op.Mode == .Invalid  return invalidOp();
+            if f.Type == null && op.Mode == .Type {
+                HM.set(bindings, f.Name.Name, PolyArg.{ IsType = true, Type = op.Type });
+            } else {
+                if op.Mode != .Const {
+                    checkError(c, argNode.Span, "argument for compile-time parameter '$%' must be a constant", f.Name.Name);
+                    return invalidOp();
+                }
+                if paramConstT != null {
+                    if !convert(c, *op, paramConstT, argNode)  return invalidOp();
+                } else {
+                    if op.Type.Kind == .UntypedNull {
+                        checkError(c, argNode.Span, "'null' needs a type");
+                        return invalidOp();
+                    }
+                    finalize(c, *op, argNode);
+                }
+                HM.set(bindings, f.Name.Name, PolyArg.{ IsType = false, Type = op.Type, Value = op.Value });
+                if f.Type != null && astContainsPoly(f.Type) {
+                    if !matchTypePattern(c, tmpl, f.Type, op.Type, bindings, argNode.Span, reportErr = true) {
+                        return invalidOp();
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2b: Runtime parameters whose types contain $ or reference unbound poly names.
+    for pi: 0..<fixedCount {
+        f := pt.Params[pi];
+        if f.IsPoly || !mapped[pi].Present || f.Type == null  continue;
+        hasPoly  := astContainsPoly(f.Type);
+        usesPoly := hasPoly || typeMentionsPoly(f.Type, tmpl);
+        if !usesPoly  continue;
+        argNode := mapped[pi].Expr;
+        if !mapped[pi].Checked && !hasPoly && needsHint(argNode)  continue;
+        if !mapped[pi].Checked {
+            mapped[pi].Op      = checkExpr(c, argNode, null);
+            mapped[pi].Checked = true;
+            if c.Yielded  return invalidOp();
+        }
+        op := mapped[pi].Op;
+        if !useAsValue(c, *op, argNode) || isBad(op) {
+            mapped[pi].Op = invalidOp();
+            return invalidOp();
+        }
+        mapped[pi].Op = op;
+        if Types.isUntyped(op.Type) {
+            if op.Type.Kind == .UntypedNull {
+                if hasPoly {
+                    checkError(c, argNode.Span, "'null' cannot infer polymorphic type for parameter '%'", f.Name.Name);
+                    return invalidOp();
+                }
+                continue;
+            }
+            pn, okPn := directPolyVarName(f.Type, tmpl);
+            if okPn {
+                arrayAdd(*deferred, DeferredUntyped.{ PolyName = pn, Op = op, Node = argNode });
+                continue;
+            }
+            if hasPoly {
+                checkError(c, argNode.Span, "cannot infer polymorphic type for parameter '%' from %", f.Name.Name, typeName(op.Type));
+                return invalidOp();
+            }
+            continue;
+        }
+        if !matchTypePattern(c, tmpl, f.Type, op.Type, bindings, argNode.Span, reportErr = hasPoly) {
+            return invalidOp();
+        }
+    }
+
+    // Pass 2b (variadic).
+    if varIdx >= 0 {
+        vt       := cast(*Ast.VariadicType) pt.Params[varIdx].Type;
+        hasPoly  := astContainsPoly(vt.Elem);
+        usesPoly := hasPoly || typeMentionsPoly(vt.Elem, tmpl);
+        if usesPoly {
+            if varSpread != null {
+                varSpreadOp  = checkExpr(c, varSpread, null);
+                varSpreadChk = true;
+                if c.Yielded  return invalidOp();
+                if !useAsValue(c, *varSpreadOp, varSpread) || isBad(varSpreadOp)  return invalidOp();
+                su := Types.underlying(varSpreadOp.Type);
+                if su.Kind == .Slice || su.Kind == .DynamicArray || su.Kind == .Array {
+                    if !matchTypePattern(c, tmpl, vt.Elem, su.Elem, bindings, varSpread.Span, reportErr = hasPoly) {
+                        return invalidOp();
+                    }
+                } else {
+                    checkError(c, varSpread.Span, "cannot spread % into variadic parameter; expected a slice or array", typeName(varSpreadOp.Type));
+                    return invalidOp();
+                }
+            } else {
+                for elemNode, j: varElems {
+                    if !hasPoly && needsHint(elemNode)  continue;
+                    op := checkExpr(c, elemNode, null);
+                    varElemOps[j] = op;
+                    varElemChk[j] = true;
+                    if c.Yielded  return invalidOp();
+                    if !useAsValue(c, *op, elemNode) || isBad(op) {
+                        varElemOps[j] = invalidOp();
+                        return invalidOp();
+                    }
+                    varElemOps[j] = op;
+                    if Types.isUntyped(op.Type) {
+                        if op.Type.Kind != .UntypedNull {
+                            pn, okPn := directPolyVarName(vt.Elem, tmpl);
+                            if okPn {
+                                arrayAdd(*deferred, DeferredUntyped.{ PolyName = pn, Op = op, Node = elemNode });
+                            }
+                        }
+                        continue;
+                    }
+                    if !matchTypePattern(c, tmpl, vt.Elem, op.Type, bindings, elemNode.Span, reportErr = hasPoly) {
+                        return invalidOp();
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2c: Resolve deferred untyped arguments (float beats int).
+    for d: deferred {
+        if HM.contains(bindings, d.PolyName)  continue;
+        chosen := Types.defaultType(d.Op.Type);
+        for other: deferred {
+            if other.PolyName != d.PolyName  continue;
+            if other.Op.Type.Kind == .UntypedFloat && chosen == Types.tS64 {
+                chosen = Types.tF32;
+            }
+        }
+        HM.set(bindings, d.PolyName, PolyArg.{ IsType = true, Type = chosen });
+    }
+
+    // Pass 2d: Fill unbound poly params from default values of omitted parameters.
+    for f, pi: pt.Params {
+        if mapped[pi].Present || f.DefaultValue == null  continue;
+        if f.IsPoly {
+            if HM.contains(bindings, f.Name.Name)  continue;
+            instScope := makePolyBindingScope(c, tmpl, bindings);
+            saved := c.Ctx;
+            c.File      = tmpl.File;
+            c.FileScope = tmpl.FileScope;
+            c.Scope     = instScope;
+            c.Module    = tmpl.Module;
+            c.ProcInfo  = null;
+            defClone := Ast.cloneNode(f.DefaultValue, c.OutAlloc);
+            spec := PolyStructParam.{ Name = f.Name.Name, Span = f.Name.Span };
+            if f.Type != null {
+                ptT := checkType(c, f.Type);
+                if !c.Yielded {
+                    if ptT == Types.tType  spec.IsType = true;
+                    else if ptT.Kind != .Invalid  spec.Type = ptT;
+                }
+            }
+            arg, argOk := evalPolyParamArg(c, defClone, spec);
+            c.Ctx = saved;
+            if c.Yielded || !argOk  return invalidOp();
+            HM.set(bindings, f.Name.Name, arg);
+        } else if f.Type != null && astContainsPoly(f.Type) {
+            instScope := makePolyBindingScope(c, tmpl, bindings);
+            saved := c.Ctx;
+            c.File      = tmpl.File;
+            c.FileScope = tmpl.FileScope;
+            c.Scope     = instScope;
+            c.Module    = tmpl.Module;
+            c.ProcInfo  = null;
+            defClone := Ast.cloneNode(f.DefaultValue, c.OutAlloc);
+            op := checkExpr(c, defClone, null);
+            c.Ctx = saved;
+            if c.Yielded  return invalidOp();
+            if useAsValue(c, *op, defClone) && !isBad(op) {
+                if Types.isUntyped(op.Type) && op.Type.Kind != .UntypedNull {
+                    op.Type = Types.defaultType(op.Type);
+                }
+                if !Types.isUntyped(op.Type) {
+                    matchTypePattern(c, tmpl, f.Type, op.Type, bindings, v.Span, reportErr = false);
+                }
+            }
+        }
+    }
+
+    // Pass 2e: Build ordered concrete PolyArg slice in template declaration order.
+    orderedArgs := newArray(tmpl.PolyNames.Count, PolyArg, c.OutAlloc);
+    for pname, i: tmpl.PolyNames {
+        arg, found := HM.get(bindings, pname);
+        if !found {
+            checkError(c, v.Span, "cannot infer polymorphic parameter '$%' for '%'", pname, tmpl.Name);
+            return invalidOp();
+        }
+        orderedArgs[i] = arg;
+    }
+
+    if tmpl.Modify != null {
+        modified, accepted := applyModify(c, tmpl, orderedArgs, v.Span);
+        if !accepted  return invalidOp();
+        orderedArgs = modified;
+    }
+
+    // Step 3: Instantiate (or hit cache for) the concrete procedure.
+    concPt: *Types.Type;
+    if c.Speculative > 0 {
+        concPt = polyInstanceSignature(c, tmpl, orderedArgs);
+        if c.Yielded || concPt == null || concPt.Kind != .Proc  return invalidOp();
+    } else {
+        instInfo := instantiatePolyProc(c, tmpl, orderedArgs, c.File, v.Span);
+        if c.Yielded || instInfo == null  return invalidOp();
+        HM.set(c.Out.PolyCalls, v, instInfo.Lit);
+        concPt = instInfo.Type;
+    }
+
+    // Step 4: Check runtime arguments against the concrete signature and build CallPlan.
+    runtimeIdx := newArray(numParams, s64, TEMP);
+    ri: s64 = 0;
+    for f, pi: pt.Params {
+        if f.IsPoly {
+            runtimeIdx[pi] = -1;
+        } else {
+            runtimeIdx[pi] = ri;
+            ri += 1;
+        }
+    }
+
+    concVarIdx   := ifx varIdx >= 0 then runtimeIdx[varIdx] else -1;
+    concVarElemT := ifx concVarIdx >= 0 then concPt.Params[concVarIdx].Elem else null;
+    evals: [..] CallEval;
+    evals.Allocator = c.OutAlloc;
+    defaults: [..] s64;
+    defaults.Allocator = c.OutAlloc;
+    finalVarElems: [..] *Ast.Node;
+    finalVarElems.Allocator = c.OutAlloc;
+    finalVarSpread: *Ast.Node;
+    callOk := true;
+
+    for item: orderItems {
+        rPi := runtimeIdx[item.TmplParam];
+        if item.Kind == .Expr {
+            targetT := concPt.Params[rPi];
+            op: Operand;
+            if mapped[item.TmplParam].Checked {
+                op = mapped[item.TmplParam].Op;
+            } else {
+                op = checkExpr(c, item.Expr, targetT);
+                if c.Yielded  return invalidOp();
+                if !useAsValue(c, *op, item.Expr) || !checkNoCopy(c, *op, item.Expr) {
+                    callOk = false;
+                }
+            }
+            if !convertArg(c, v, *op, targetT, item.Expr) {
+                callOk = false;
+            }
+            arrayAdd(*evals, CallEval.{ Kind = .Expr, Expr = item.Expr, ParamIndex = rPi });
+        } else {
+            elemT := mapped[item.TmplParam].Op.Type;
+            for k: 0..<item.SpreadLen {
+                targetT := concPt.Params[rPi + k];
+                if !Types.canConvertImplicit(elemT, targetT) {
+                    mismatch(c, item.Expr.Span, elemT, targetT);
+                    callOk = false;
+                    break;
+                }
+            }
+            arrayAdd(*evals, CallEval.{ Kind = .SpreadFixed, Expr = item.Expr, ParamIndex = rPi, SpreadLen = item.SpreadLen });
+        }
+    }
+
+    for pi: 0..<fixedCount {
+        if pt.Params[pi].IsPoly || mapped[pi].Present || pt.Params[pi].DefaultValue == null  continue;
+        arrayAdd(*defaults, runtimeIdx[pi]);
+    }
+
+    if concVarIdx >= 0 {
+        if varSpread != null {
+            op := ifx varSpreadChk then varSpreadOp else checkExpr(c, varSpread, null);
+            if c.Yielded  return invalidOp();
+            if useAsValue(c, *op, varSpread) && !isBad(op) {
+                su := Types.underlying(op.Type);
+                if (su.Kind == .Slice || su.Kind == .DynamicArray || su.Kind == .Array) && su.Elem == concVarElemT {
+                    finalVarSpread = varSpread;
+                } else if su.Kind == .Slice || su.Kind == .DynamicArray || su.Kind == .Array {
+                    mismatch(c, varSpread.Span, op.Type, Types.sliceOf(*c.Out.Table, concVarElemT));
+                    callOk = false;
+                } else {
+                    checkError(c, varSpread.Span, "cannot spread % into variadic parameter '..%'; expected a slice or array", typeName(op.Type), typeName(concVarElemT));
+                    callOk = false;
+                }
+            } else {
+                callOk = false;
+            }
+        } else {
+            for elemNode, j: varElems {
+                op: Operand;
+                if varElemChk[j] {
+                    op = varElemOps[j];
+                } else {
+                    op = checkExpr(c, elemNode, concVarElemT);
+                    if c.Yielded  return invalidOp();
+                    if !useAsValue(c, *op, elemNode) || !checkNoCopy(c, *op, elemNode) {
+                        callOk = false;
+                    }
+                }
+                if !convertArg(c, v, *op, concVarElemT, elemNode) {
+                    callOk = false;
+                }
+                arrayAdd(*finalVarElems, elemNode);
+            }
+        }
+    }
+
+    if callOk && c.Speculative == 0 {
+        HM.set(c.Out.CallPlans, v, CallPlan.{
+            Evals          = evals[0..<evals.Count],
+            Defaults       = defaults[0..<defaults.Count],
+            VariadicParam  = concVarIdx,
+            VariadicSpread = finalVarSpread,
+            VariadicElems  = finalVarElems[0..<finalVarElems.Count],
+        });
+    }
+
+    if concPt.Results.Count == 0  return .{ Mode = .NoValue, Type = Types.tVoid };
+    if concPt.Results.Count == 1  return .{ Mode = .Value, Type = concPt.Results[0] };
+    return .{ Mode = .Value, Type = Types.tuple(*c.Out.Table, concPt.Results) };
+}
+
+makePolyBindingScope :: (c: *Checker, tmpl: *PolyProcTemplate, bindings: *HM.Map(string, PolyArg)) -> *Scope {
+    s := newScope(c, tmpl.Scope);
+    slot: s64 = 0;
+    for true {
+        name, arg, ok := HM.nextEntry(bindings, *slot);
+        if !ok  break;
+        bindPolyEntity(c, s, name, tmpl.Lit.Span, tmpl.File, tmpl.Module, arg.*);
+    }
+    return s;
+}
+
+typeMentionsPoly :: (n: *Ast.Node, tmpl: *PolyProcTemplate) -> bool {
+    if n == null  return false;
+    if n.Kind == {
+        case .Poly;
+            return true;
+        case .Ident;
+            return isPolyName(tmpl, (cast(*Ast.Ident) n).Name);
+        case .Paren;
+            return typeMentionsPoly((cast(*Ast.Paren) n).Expr, tmpl);
+        case .Unary;
+            return typeMentionsPoly((cast(*Ast.Unary) n).Expr, tmpl);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            return typeMentionsPoly(b.Left, tmpl) || typeMentionsPoly(b.Right, tmpl);
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) n;
+            return typeMentionsPoly(a.Len, tmpl) || typeMentionsPoly(a.Elem, tmpl);
+        case .RelativePtrType;
+            r := cast(*Ast.RelativePtrType) n;
+            return typeMentionsPoly(r.OffsetType, tmpl) || typeMentionsPoly(r.Elem, tmpl);
+        case .VariadicType;
+            return typeMentionsPoly((cast(*Ast.VariadicType) n).Elem, tmpl);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            if typeMentionsPoly(v.Expr, tmpl)  return true;
+            for arg: v.Args {
+                if arg.Kind == .FieldValue {
+                    if typeMentionsPoly((cast(*Ast.FieldValue) arg).Value, tmpl)  return true;
+                } else if typeMentionsPoly(arg, tmpl) {
+                    return true;
+                }
+            }
+        case .ProcType;
+            pt := cast(*Ast.ProcType) n;
+            for f: pt.Params   if typeMentionsPoly(f.Type, tmpl)  return true;
+            for f: pt.Results  if typeMentionsPoly(f.Type, tmpl)  return true;
+        case;
+    }
+    return false;
+}
+
+directPolyVarName :: (n: *Ast.Node, tmpl: *PolyProcTemplate) -> string, bool {
+    cur := n;
+    for cur != null {
+        if cur.Kind == .Paren {
+            cur = (cast(*Ast.Paren) cur).Expr;
+            continue;
+        }
+        if cur.Kind == .Poly  return (cast(*Ast.Poly) cur).Name.Name, true;
+        if cur.Kind == .Ident {
+            name := (cast(*Ast.Ident) cur).Name;
+            if isPolyName(tmpl, name)  return name, true;
+            return "", false;
+        }
+        return "", false;
+    }
+    return "", false;
+}
+
+resolvePatternPolyStruct :: (c: *Checker, tmpl: *PolyProcTemplate, n: *Ast.Node, bindings: *HM.Map(string, PolyArg)) -> *PolyStructTemplate {
+    if n.Kind == .Ident {
+        res := lookup(c, tmpl.Scope, (cast(*Ast.Ident) n).Name);
+        if res.Entity != null {
+            if res.Entity.Owner == null && res.Entity.State != .Resolved && !c.FinalPass {
+                yieldEntity(c, res.Entity);
+                return null;
+            }
+            if res.Entity.Kind == .PolyStruct  return res.Entity.PolyStruct;
+        }
+    } else if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        if sel.Expr != null && sel.Expr.Kind == .Ident && sel.Field != null && sel.Field.Kind == .Ident {
+            modName   := (cast(*Ast.Ident) sel.Expr).Name;
+            fieldName := (cast(*Ast.Ident) sel.Field).Name;
+            arg, bound := HM.get(bindings, modName);
+            if bound && arg.Mod != null {
+                me, ok := HM.get(arg.Mod.ExportScope.Entities, fieldName);
+                if !ok  return null;
+                if me.Owner == null && me.State != .Resolved && !c.FinalPass {
+                    yieldEntity(c, me);
+                    return null;
+                }
+                return ifx me.Kind == .PolyStruct then me.PolyStruct else null;
+            }
+            res := lookup(c, tmpl.Scope, modName);
+            if res.Entity != null {
+                if res.Entity.Owner == null && res.Entity.State != .Resolved && !c.FinalPass {
+                    yieldEntity(c, res.Entity);
+                    return null;
+                }
+                if res.Entity.Kind == .Module && res.Entity.Mod != null {
+                    me, ok := HM.get(res.Entity.Mod.ExportScope.Entities, fieldName);
+                    if ok {
+                        if me.Owner == null && me.State != .Resolved && !c.FinalPass {
+                            yieldEntity(c, me);
+                            return null;
+                        }
+                        if me.Kind == .PolyStruct  return me.PolyStruct;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+// Structural unification of a parameter type pattern against a concrete argument type.
+matchTypePattern :: (c: *Checker, tmpl: *PolyProcTemplate, pattern: *Ast.Node, actual: *Types.Type, bindings: *HM.Map(string, PolyArg), span: Source.Span, reportErr: bool) -> bool {
+    if pattern == null || actual == null || actual.Kind == .Invalid  return true;
+    if pattern.Kind == {
+        case .Paren;
+            return matchTypePattern(c, tmpl, (cast(*Ast.Paren) pattern).Expr, actual, bindings, span, reportErr);
+        case .Poly;
+            return bindInferredArg(c, bindings, (cast(*Ast.Poly) pattern).Name.Name, .{ IsType = true, Type = actual }, span, reportErr);
+        case .Ident;
+            name := (cast(*Ast.Ident) pattern).Name;
+            if isPolyName(tmpl, name) && !HM.contains(bindings, name) {
+                HM.set(bindings, name, PolyArg.{ IsType = true, Type = actual });
+            }
+            return true;
+        case .Unary;
+            u := cast(*Ast.Unary) pattern;
+            if u.Op == .Star {
+                if actual.Kind == .Pointer || actual.Kind == .RelativePtr {
+                    return matchTypePattern(c, tmpl, u.Expr, actual.Elem, bindings, span, reportErr);
+                }
+                if reportErr  checkError(c, span, "cannot match % against pointer parameter pattern", typeName(actual));
+                return false;
+            }
+            if u.Op == .Tilde {
+                if actual.Kind == .RelativePtr && actual.OffsetType == Types.tS32 {
+                    return matchTypePattern(c, tmpl, u.Expr, actual.Elem, bindings, span, reportErr);
+                }
+                if reportErr  checkError(c, span, "cannot match % against relative pointer parameter pattern", typeName(actual));
+                return false;
+            }
+        case .RelativePtrType;
+            r := cast(*Ast.RelativePtrType) pattern;
+            if actual.Kind == .RelativePtr {
+                if !matchTypePattern(c, tmpl, r.OffsetType, actual.OffsetType, bindings, span, reportErr)  return false;
+                return matchTypePattern(c, tmpl, r.Elem, actual.Elem, bindings, span, reportErr);
+            }
+            if reportErr  checkError(c, span, "cannot match % against relative pointer parameter pattern", typeName(actual));
+            return false;
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) pattern;
+            if a.IsDynamic {
+                if actual.Kind == .DynamicArray {
+                    return matchTypePattern(c, tmpl, a.Elem, actual.Elem, bindings, span, reportErr);
+                }
+                if reportErr  checkError(c, span, "cannot match % against dynamic array parameter pattern", typeName(actual));
+                return false;
+            }
+            if a.Len == null {
+                if actual.Kind == .Slice || actual.Kind == .DynamicArray {
+                    return matchTypePattern(c, tmpl, a.Elem, actual.Elem, bindings, span, reportErr);
+                }
+                if reportErr  checkError(c, span, "cannot match % against slice parameter pattern", typeName(actual));
+                return false;
+            }
+            if actual.Kind == .Array {
+                if a.Len.Kind == .Poly {
+                    pn := cast(*Ast.Poly) a.Len;
+                    if !bindInferredArg(c, bindings, pn.Name.Name, .{ IsType = false, Type = Types.tS64, Value = Types.constS64(actual.Len) }, span, reportErr) {
+                        return false;
+                    }
+                } else if a.Len.Kind == .Ident {
+                    id := cast(*Ast.Ident) a.Len;
+                    if isPolyName(tmpl, id.Name) && !HM.contains(bindings, id.Name) {
+                        HM.set(bindings, id.Name, PolyArg.{ IsType = false, Type = Types.tS64, Value = Types.constS64(actual.Len) });
+                    }
+                }
+                return matchTypePattern(c, tmpl, a.Elem, actual.Elem, bindings, span, reportErr);
+            }
+            if reportErr  checkError(c, span, "cannot match % against fixed array parameter pattern", typeName(actual));
+            return false;
+        case .Call;
+            v := cast(*Ast.Call) pattern;
+            pst := resolvePatternPolyStruct(c, tmpl, v.Expr, bindings);
+            if pst == null  return true;
+            origin, hasOrigin := HM.get(c.PolyStructOrigins, actual);
+            if !hasOrigin || origin.Tmpl != pst {
+                if reportErr {
+                    kw := ifx pst.Node.IsUnion then "union" else "struct";
+                    checkError(c, span, "cannot match % against polymorphic % '%'", typeName(actual), kw, pst.Name);
+                }
+                return false;
+            }
+            for patArg, i: v.Args {
+                valNode := patArg;
+                paramI  := i;
+                if patArg.Kind == .FieldValue {
+                    fv := cast(*Ast.FieldValue) patArg;
+                    paramI = -1;
+                    if fv.Name != null && fv.Name.Kind == .Ident {
+                        nm := (cast(*Ast.Ident) fv.Name).Name;
+                        for p, idx: pst.Params {
+                            if p.Name == nm {
+                                paramI = idx;
+                                break;
+                            }
+                        }
+                    }
+                    valNode = fv.Value;
+                }
+                if paramI < 0 || paramI >= origin.Args.Count  continue;
+                actualArg := origin.Args[paramI];
+                if valNode.Kind == .Poly {
+                    pn := cast(*Ast.Poly) valNode;
+                    if !bindInferredArg(c, bindings, pn.Name.Name, actualArg, span, reportErr)  return false;
+                } else if valNode.Kind == .Ident {
+                    id := cast(*Ast.Ident) valNode;
+                    if isPolyName(tmpl, id.Name) && !HM.contains(bindings, id.Name) {
+                        HM.set(bindings, id.Name, actualArg);
+                    }
+                } else if actualArg.IsType {
+                    if !matchTypePattern(c, tmpl, valNode, actualArg.Type, bindings, span, reportErr)  return false;
+                }
+            }
+            return true;
+        case .ProcType;
+            pt := cast(*Ast.ProcType) pattern;
+            if actual.Kind != .Proc || pt.Params.Count != actual.Params.Count || pt.Results.Count != actual.Results.Count {
+                if reportErr  checkError(c, span, "cannot match % against procedure parameter pattern", typeName(actual));
+                return false;
+            }
+            for pf, i: pt.Params {
+                if !matchTypePattern(c, tmpl, pf.Type, actual.Params[i], bindings, span, reportErr)  return false;
+            }
+            for rf, i: pt.Results {
+                if !matchTypePattern(c, tmpl, rf.Type, actual.Results[i], bindings, span, reportErr)  return false;
+            }
+            return true;
+        case;
+    }
+    return true;
+}
+
+bindInferredArg :: (c: *Checker, bindings: *HM.Map(string, PolyArg), name: string, arg: PolyArg, span: Source.Span, reportErr: bool) -> bool {
+    prev, exists := HM.get(bindings, name);
+    if exists {
+        if !polyArgEqual(prev, arg) {
+            if reportErr  checkError(c, span, "conflicting bindings for polymorphic parameter '$%'", name);
+            return false;
+        }
+        return true;
+    }
+    HM.set(bindings, name, arg);
+    return true;
+}
+
+// Checks the signature of an instance: binds the polymorphic names and removes the compile-time parameters from pt.
+checkInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, pt: *Ast.ProcType) -> *Types.Type, *Scope {
+    instScope := newScope(c, tmpl.Scope);
+    for name, i: tmpl.PolyNames {
+        bindPolyEntity(c, instScope, name, tmpl.Lit.Span, tmpl.File, tmpl.Module, args[i]);
+    }
+    runtimeFields: [..] *Ast.Field;
+    runtimeFields.Allocator = c.OutAlloc;
+    for f: pt.Params {
+        if !f.IsPoly  arrayAdd(*runtimeFields, f);
+    }
+    pt.Params = runtimeFields[0..<runtimeFields.Count];
+
+    saved        := c.Ctx;
+    savedPolySig := c.InPolySig;
+    c.File       = tmpl.File;
+    c.FileScope  = tmpl.FileScope;
+    c.Scope      = instScope;
+    c.Module     = tmpl.Module;
+    c.ProcInfo   = null;
+    c.LoopDepth  = 0;
+    c.DeferDepth = 0;
+    c.InPolySig  = true;
+    defer {
+        c.Ctx       = saved;
+        c.InPolySig = savedPolySig;
+    }
+    return checkProcType(c, pt, isDef = true), instScope;
+}
+
+polyInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> *Types.Type {
+    for inst: tmpl.Instances {
+        if polyArgsEqual(inst.Args, args)  return inst.Info.Type;
+    }
+    pt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc);
+    t, _ := checkInstanceSignature(c, tmpl, args, pt);
+    return t;
+}
+
+// Instantiates (or returns cached) concrete ProcInfo for a polymorphic procedure template.
+instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, callFile: *Source.SourceFile, callSpan: Source.Span) -> *ProcInfo {
+    if !checkOpaqueArgs(c, args, callSpan)  return null;
+    for inst: tmpl.Instances {
+        if polyArgsEqual(inst.Args, args)  return inst.Info;
+    }
+
+    nextDepth := ifx c.ProcInfo != null then c.ProcInfo.PolyDepth + 1 else 1;
+    if nextDepth > MAX_POLY_INST_DEPTH {
+        checkError(c, callSpan, "polymorphic instantiation depth limit exceeded for '%'", tmpl.Name);
+        return null;
+    }
+
+    instLit := cast(*Ast.ProcLit) Ast.cloneNode(*tmpl.Lit.Base, c.OutAlloc);
+    symName, dispName := formatInstanceNames(tmpl.Module, tmpl.Name, args, c.OutAlloc);
+    if tmpl.SymbolBase.Count > 0 {
+        symName, _ = formatInstanceNames(tmpl.Module, tmpl.SymbolBase, args, c.OutAlloc);
+    }
+    errBefore := c.Diags.ErrorCount;
+    ptype, instScope := checkInstanceSignature(c, tmpl, args, instLit.Type);
+    if c.Yielded  return null;
+
+    if c.Diags.ErrorCount > errBefore && callFile != null {
+        Diag.note(c.Diags, callFile, callSpan, "in instantiation of '%'", dispName);
+    }
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit          = instLit;
+    info.File         = tmpl.File;
+    info.FileScope    = tmpl.FileScope;
+    info.Scope        = instScope;
+    info.Module       = tmpl.Module;
+    info.Type         = ptype;
+    info.InstanceName = symName;
+    info.DisplayName  = dispName;
+    info.PolyDepth    = nextDepth;
+    info.InstFile     = callFile;
+    info.InstSpan     = callSpan;
+    info.TailParams.Allocator   = c.OutAlloc;
+    info.UsingAliases.Allocator = c.OutAlloc;
+    info.Locals.Allocator       = c.OutAlloc;
+
+    for d: instLit.Type.Directives {
+        if d.Name == "no_bounds_check"      info.NoBoundsCheck = true;
+        else if d.Name == "no_warnings"     info.SuppressedWarnings = info.SuppressedWarnings | parseNoWarnings(c, d);
+        else if d.Name == "force_inline"    info.ForceInline = true;
+        else if d.Name == "cold"            info.Cold = true;
+        else if d.Name == "compile_time"    info.CompileTime = true;
+        else if d.Name == "expand"          info.IsMacro = true;
+    }
+
+    params := newArray(instLit.Type.Params.Count, *Entity, c.OutAlloc);
+    for f, i: instLit.Type.Params {
+        if f.Name == null  continue;
+        e := new(Entity, c.OutAlloc);
+        e.Kind   = .Var;
+        e.State  = .Resolved;
+        e.Name   = f.Name.Name;
+        e.Span   = f.Name.Span;
+        e.File   = tmpl.File;
+        e.Module = tmpl.Module;
+        e.Type   = ifx i < info.Type.Params.Count then info.Type.Params[i] else Types.tInvalid;
+        e.Owner  = instLit;
+        HM.set(c.Out.Defs, f.Name, e);
+        params[i] = e;
+    }
+    info.Params = params;
+
+    arrayAdd(*tmpl.Instances, PolyProcInstance.{ Args = args, Info = info });
+    HM.set(c.Out.Lits, instLit, info);
+    if info.IsMacro {
+        info.BodyState = .Done;
+        return info;
+    }
+    enqueueProcBody(c, info);
+    return info;
+}
+
+// #compiles(expr): true when expr type checks without errors.
+checkCompiles :: (c: *Checker, d: *Ast.Directive) -> Operand {
+    if d.Args.Count != 1 {
+        checkError(c, d.Span, "'#compiles' takes one expression");
+        return invalidOp();
+    }
+    trial := beginTrial(c, null);
+    op := checkExpr(c, d.Args[0], null);
+    ok, _ := endTrial(c, trial);
+    if c.Yielded  return invalidOp();
+    return .{ Mode = .Const, Type = Types.tBool, Value = Types.constBool(ok && op.Mode != .Invalid) };
+}
+
+// Placeholder interface hooks (implemented in interface.sm).
+checkOpaqueArgs :: (c: *Checker, args: [] PolyArg, span: Source.Span) -> bool {
+    _ = c;
+    _ = args;
+    _ = span;
+    return true;
+}
+
+instanceDisplayName :: (m: *Module) -> string {
+    if m == null  return "";
+    return m.Name;
+}
+
+polyParamInterface :: (c: *Checker, t: *Ast.Node) -> *void, bool {
+    _ = c;
+    _ = t;
+    return null, false;
+}
+
+checkPolyInstanceArg :: (c: *Checker, node: *Ast.Node, name: string, iface: *void) -> *Module, bool {
+    _ = c;
+    _ = node;
+    _ = name;
+    _ = iface;
+    return null, false;
+}

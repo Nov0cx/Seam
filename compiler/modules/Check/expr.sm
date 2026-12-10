@@ -5,6 +5,9 @@
 checkExpr :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand {
     if n == null || c.Yielded  return invalidOp();
 
+    cached, hasCached := HM.get(c.ArgCache, n);
+    if hasCached  return cached;
+
     x := checkExprInner(c, n, expected);
     if c.Yielded  return invalidOp();
 
@@ -28,7 +31,7 @@ checkExprInner :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand 
         case .Selector;         return checkSelector(c, cast(*Ast.Selector) n, expected);
         case .ImplicitSelector; return checkImplicitSelector(c, cast(*Ast.ImplicitSelector) n, expected);
         case .Deref;            return checkDeref(c, cast(*Ast.Deref) n);
-        case .Index;            return checkIndex(c, cast(*Ast.Index) n);
+        case .Index;            return checkIndex(c, cast(*Ast.Index) n, wantAddr = false);
         case .Call;             return checkCall(c, cast(*Ast.Call) n, expected);
         case .Cast;             return checkCast(c, cast(*Ast.Cast) n);
         case .CompoundLit;      return checkCompoundLit(c, cast(*Ast.CompoundLit) n, expected);
@@ -40,6 +43,14 @@ checkExprInner :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand 
             t := checkType(c, n);
             if c.Yielded || t.Kind == .Invalid  return invalidOp();
             return .{ Mode = .Type, Type = t };
+        case .Poly;
+            p := cast(*Ast.Poly) n;
+            if c.InPolySig {
+                res := lookup(c, c.Scope, p.Name.Name);
+                if res.Entity != null  return resolveEntityOperand(c, res.Entity, p.Name, p.Span);
+            }
+            checkError(c, p.Span, "polymorphic '$%' is only allowed in a procedure or struct parameter", p.Name.Name);
+            return invalidOp();
         case .Directive;        return checkDirectiveExpr(c, cast(*Ast.Directive) n, expected);
         case;
             checkError(c, n.Span, "unsupported expression");
@@ -69,6 +80,22 @@ useAsValue :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
     }
     if x.Mode == .Builtin {
         checkError(c, n.Span, "built-in procedure must be called");
+        x.* = invalidOp();
+        return false;
+    }
+    if x.Mode == .Overloaded {
+        name := ifx x.Overloads.Count > 0 then x.Overloads[0].Name else "";
+        checkError(c, n.Span, "'%' is overloaded: an expected procedure type or '#procedure_of_call' selects one overload", name);
+        x.* = invalidOp();
+        return false;
+    }
+    if x.Mode == .PolyProc {
+        checkError(c, n.Span, "polymorphic procedure '%' must be called", x.PolyProc.Name);
+        x.* = invalidOp();
+        return false;
+    }
+    if x.Mode == .PolyStruct {
+        checkError(c, n.Span, "polymorphic struct '%' needs type arguments", x.PolyStruct.Name);
         x.* = invalidOp();
         return false;
     }
@@ -200,6 +227,10 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             return .{ Mode = .Var, Type = e.Type };
         case .OverloadSet;
             return .{ Mode = .Overloaded, Type = Types.tVoid, Overloads = e.Overloads[0..<e.Overloads.Count] };
+        case .PolyStruct;
+            return .{ Mode = .PolyStruct, Type = Types.tVoid, PolyStruct = e.PolyStruct };
+        case .PolyProc;
+            return .{ Mode = .PolyProc, Type = Types.tVoid, PolyProc = e.PolyProc };
         case;
             return invalidOp();
     }
@@ -208,7 +239,12 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
 checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
     // Address-of: *expr, or pointer type: *T.
     if u.Op == .Star {
-        x := checkExpr(c, u.Expr, null);
+        x: Operand;
+        if u.Expr != null && u.Expr.Kind == .Index {
+            x = checkIndex(c, cast(*Ast.Index) u.Expr, wantAddr = true);
+        } else {
+            x = checkExpr(c, u.Expr, null);
+        }
         if c.Yielded || isBad(x)  return invalidOp();
         if x.Mode == .Type {
             return .{ Mode = .Type, Type = Types.pointerTo(*c.Out.Table, x.Type) };
@@ -233,6 +269,8 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
             return .{ Mode = .Type, Type = Types.relativePointerTo(*c.Out.Table, x.Type, Types.tS32) };
         }
         if !useAsValue(c, *x, u.Expr)  return invalidOp();
+        opRes, handled := checkUnaryOperator(c, u, x);
+        if handled  return opRes;
         if !Types.isInteger(x.Type) && !Types.isEnumFlags(x.Type) {
             checkError(c, u.Span, "'~' requires an integer or enum_flags operand, found %", typeName(x.Type));
             return invalidOp();
@@ -265,6 +303,8 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
     if c.Yielded || !useAsValue(c, *x, u.Expr) || isBad(x)  return invalidOp();
 
     if u.Op == .Minus {
+        opRes, handled := checkUnaryOperator(c, u, x);
+        if handled  return opRes;
         if !Types.isNumeric(x.Type) {
             checkError(c, u.Span, "unary '-' requires a numeric operand, found %", typeName(x.Type));
             return invalidOp();
@@ -332,6 +372,8 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
         r := checkExpr(c, bin.Right, null);
         if c.Yielded  return invalidOp();
         if !useAsValue(c, *l, bin.Left) || !useAsValue(c, *r, bin.Right) || isBad(l) || isBad(r)  return invalidOp();
+        opRes, handled := checkBinaryOperator(c, bin, l, r);
+        if handled  return opRes;
         if !Types.isInteger(l.Type) {
             checkError(c, bin.Left.Span, "shift requires an integer left operand, found %", typeName(l.Type));
             return invalidOp();
@@ -371,6 +413,9 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
         if c.Yielded  return invalidOp();
         if !useAsValue(c, *l, bin.Left) || !useAsValue(c, *r, bin.Right) || isBad(l) || isBad(r)  return invalidOp();
 
+        opRes, handled := checkBinaryOperator(c, bin, l, r);
+        if handled  return opRes;
+
         // Re-check left with right's type if left is untyped (e.g. .Foo == x).
         common := unifyBinaryTypes(c, *l, bin.Left, *r, bin.Right, bin.Span);
         if common == null || common.Kind == .Invalid  return invalidOp();
@@ -408,6 +453,9 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
     r := checkExpr(c, bin.Right, rExp);
     if c.Yielded  return invalidOp();
     if !useAsValue(c, *l, bin.Left) || !useAsValue(c, *r, bin.Right) || isBad(l) || isBad(r)  return invalidOp();
+
+    opRes, handled := checkBinaryOperator(c, bin, l, r);
+    if handled  return opRes;
 
     common := unifyBinaryTypes(c, *l, bin.Left, *r, bin.Right, bin.Span);
     if common == null || common.Kind == .Invalid  return invalidOp();
@@ -639,7 +687,7 @@ checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
     return .{ Mode = .Var, Type = u.Elem };
 }
 
-checkIndex :: (c: *Checker, idx: *Ast.Index) -> Operand {
+checkIndex :: (c: *Checker, idx: *Ast.Index, wantAddr := false) -> Operand {
     base := checkExpr(c, idx.Expr, null);
     if c.Yielded || !useAsValue(c, *base, idx.Expr) || isBad(base)  return invalidOp();
 
@@ -651,8 +699,12 @@ checkIndex :: (c: *Checker, idx: *Ast.Index) -> Operand {
         }
     }
 
-    iOp := checkExpr(c, idx.Index, Types.tS64);
+    iOp := checkExpr(c, idx.Index, null);
     if c.Yielded || !useAsValue(c, *iOp, idx.Index) || isBad(iOp)  return invalidOp();
+
+    opRes, handled := checkIndexOperator(c, idx, base, iOp, wantAddr);
+    if handled  return opRes;
+
     if !Types.isInteger(iOp.Type) {
         checkError(c, idx.Index.Span, "index must be an integer, found %", typeName(iOp.Type));
         return invalidOp();
@@ -716,19 +768,20 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
     if callee.Mode == .Builtin {
         return checkBuiltinCall(c, call, callee.Builtin);
     }
-
-    if callee.Mode == .Overloaded {
-        // Basic single-candidate fallback until full overload ranking is ported.
-        if callee.Overloads.Count == 1 {
-            e := callee.Overloads[0];
-            callee = resolveEntityOperand(c, e, null, call.Expr.Span);
-            if c.Yielded || isBad(callee)  return invalidOp();
-        } else {
-            checkError(c, call.Span, "overload resolution for multiple candidates is not implemented yet");
-            return invalidOp();
-        }
+    if callee.Mode == .PolyStruct {
+        return checkPolyStructInst(c, call, callee.PolyStruct);
     }
+    if callee.Mode == .PolyProc {
+        return checkPolyProcCall(c, call, callee.PolyProc);
+    }
+    if callee.Mode == .Overloaded {
+        return checkOverloadedCall(c, call, callee.Overloads);
+    }
+    return checkCallWith(c, call, callee, null);
+}
 
+checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *Entity) -> Operand {
+    callee := calleeIn;
     if !useAsValue(c, *callee, call.Expr)  return invalidOp();
     pt := Types.underlying(callee.Type);
     if pt.Kind != .Proc {
@@ -753,8 +806,17 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
 
     // Locate ProcInfo if this is a direct call to a known proc for parameter names/defaults.
     procInfo: *ProcInfo;
-    if call.Expr.Kind == .Ident {
+    if directEnt != null && directEnt.Kind == .Proc && directEnt.ProcLit != null {
+        pi, hasPi := HM.get(c.Out.Lits, directEnt.ProcLit);
+        if hasPi  procInfo = pi;
+    } else if call.Expr.Kind == .Ident {
         ent, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) call.Expr);
+        if ok && ent.Kind == .Proc && ent.ProcLit != null {
+            pi, hasPi := HM.get(c.Out.Lits, ent.ProcLit);
+            if hasPi  procInfo = pi;
+        }
+    } else if call.Expr.Kind == .Selector {
+        ent, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) call.Expr);
         if ok && ent.Kind == .Proc && ent.ProcLit != null {
             pi, hasPi := HM.get(c.Out.Lits, ent.ProcLit);
             if hasPi  procInfo = pi;
@@ -787,7 +849,7 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
             aOp := checkExpr(c, fv.Value, pt.Params[pIdx]);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, fv.Value) && checkNoCopy(c, *aOp, fv.Value) {
-                convert(c, *aOp, pt.Params[pIdx], fv.Value);
+                convertArg(c, call, *aOp, pt.Params[pIdx], fv.Value);
             }
             assigned[pIdx] = true;
             arrayAdd(*evals, CallEval.{ Kind = .Expr, Expr = fv.Value, ParamIndex = pIdx });
@@ -804,7 +866,7 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
             aOp := checkExpr(c, sp.Expr, varSliceType);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, sp.Expr) {
-                convert(c, *aOp, varSliceType, sp.Expr);
+                convertArg(c, call, *aOp, varSliceType, sp.Expr);
             }
             varSpread = sp.Expr;
             assigned[fixedCount] = true;
@@ -815,7 +877,7 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
             aOp := checkExpr(c, arg, pt.Params[posIdx]);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, arg) && checkNoCopy(c, *aOp, arg) {
-                convert(c, *aOp, pt.Params[posIdx], arg);
+                convertArg(c, call, *aOp, pt.Params[posIdx], arg);
             }
             assigned[posIdx] = true;
             arrayAdd(*evals, CallEval.{ Kind = .Expr, Expr = arg, ParamIndex = posIdx });
@@ -825,7 +887,7 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
             aOp := checkExpr(c, arg, elemType);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *aOp, arg) && checkNoCopy(c, *aOp, arg) {
-                convert(c, *aOp, elemType, arg);
+                convertArg(c, call, *aOp, elemType, arg);
             }
             arrayAdd(*varElems, arg);
             assigned[fixedCount] = true;
@@ -854,15 +916,17 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
         }
     }
 
-    plan := CallPlan.{
-        Evals          = evals[0..<evals.Count],
-        Defaults       = defaults[0..<defaults.Count],
-        VariadicParam  = ifx pt.IsVariadic then fixedCount else -1,
-        VariadicSpread = varSpread,
-        VariadicElems  = varElems[0..<varElems.Count],
-        CVarArgs       = cVarArgs[0..<cVarArgs.Count],
-    };
-    HM.set(c.Out.CallPlans, call, plan);
+    if c.Speculative == 0 {
+        plan := CallPlan.{
+            Evals          = evals[0..<evals.Count],
+            Defaults       = defaults[0..<defaults.Count],
+            VariadicParam  = ifx pt.IsVariadic then fixedCount else -1,
+            VariadicSpread = varSpread,
+            VariadicElems  = varElems[0..<varElems.Count],
+            CVarArgs       = cVarArgs[0..<cVarArgs.Count],
+        };
+        HM.set(c.Out.CallPlans, call, plan);
+    }
 
     if pt.Results.Count == 0  return .{ Mode = .NoValue, Type = Types.tVoid };
     if pt.Results.Count == 1  return .{ Mode = .Value, Type = pt.Results[0] };
@@ -922,11 +986,19 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
     }
     if b == .TypeInfo {
         if call.Args.Count != 1 {
-            checkError(c, call.Span, "typeInfo expects 1 argument");
+            checkError(c, call.Span, "'typeInfo' expects 1 argument, found %", call.Args.Count);
             return invalidOp();
         }
         t := checkType(c, call.Args[0]);
         if c.Yielded || t.Kind == .Invalid  return invalidOp();
+        if !Types.underlying(t).Complete {
+            if !c.FinalPass {
+                yieldTypeComplete(c, Types.underlying(t));
+                return invalidOp();
+            }
+            checkError(c, call.Args[0].Span, "cannot take typeInfo of incomplete type %", typeName(t));
+            return invalidOp();
+        }
         HM.set(c.Out.TypeValues, call.Args[0], t);
         return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTypeInfo) };
     }
@@ -1266,6 +1338,12 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
             checkError(c, d.Span, "'#tail' is only allowed as the expression of a 'return' statement");
         }
         return checkExpr(c, d.Operand, expected);
+    }
+    if d.Name == "compiles" {
+        return checkCompiles(c, d);
+    }
+    if d.Name == "procedure_of_call" {
+        return checkProcedureOfCall(c, d);
     }
     if d.Name == "type_of" && d.Args.Count == 1 {
         t := checkType(c, *d.Base);

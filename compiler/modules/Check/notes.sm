@@ -1,0 +1,83 @@
+// Typed notes: @name and @name(args) on declarations, struct/union fields and enum members (Apache 2.0 license, see LICENSE).
+
+// The notes of a declaration: the notes after it, and the notes after a procedure type in its
+// type or value ('f :: () -> int @note { }', 'field: () -> int @note;').
+declNoteNodes :: (d: *Ast.Decl, value: *Ast.Node) -> [] *Ast.Note {
+    pt: *Ast.ProcType;
+    if value != null {
+        if value.Kind == .ProcLit {
+            pt = (cast(*Ast.ProcLit) value).Type;
+        } else if value.Kind == .ProcType {
+            pt = cast(*Ast.ProcType) value;
+        }
+    }
+    if pt == null && d.Type != null && d.Type.Kind == .ProcType {
+        pt = cast(*Ast.ProcType) d.Type;
+    }
+    if pt == null || pt.Notes.Count == 0  return d.Notes;
+    if d.Notes.Count == 0  return pt.Notes;
+    all := newArray(d.Notes.Count + pt.Notes.Count, *Ast.Note, TEMP);
+    for n, i: pt.Notes  all[i] = n;
+    for n, i: d.Notes   all[pt.Notes.Count + i] = n;
+    return all;
+}
+
+// Checks the arguments of notes. Each argument is a constant expression, positional or name = value.
+// An untyped constant gets its default type.
+checkNotes :: (c: *Checker, notes: [] *Ast.Note) -> [] Types.Note {
+    empty: [] Types.Note;
+    if notes.Count == 0  return empty;
+    out := newArray(notes.Count, Types.Note, c.OutAlloc);
+    for n, i: notes {
+        args: [..] Types.NoteArg;
+        args.Allocator = c.OutAlloc;
+        for a: n.Args {
+            argName := "";
+            valNode := a;
+            if a.Kind == .FieldValue {
+                fv := cast(*Ast.FieldValue) a;
+                if fv.Name != null && fv.Name.Kind == .Ident {
+                    argName = (cast(*Ast.Ident) fv.Name).Name;
+                    for prev: args {
+                        if prev.Name == argName {
+                            checkError(c, fv.Name.Span, "the note argument '%' is given more than once", argName);
+                        }
+                    }
+                }
+                valNode = fv.Value;
+            }
+            op := checkExpr(c, valNode, null);
+            if c.Yielded  return empty;
+            if isBad(op)  continue;
+            if op.Mode != .Const {
+                checkError(c, valNode.Span, "a note argument must be a constant expression");
+                continue;
+            }
+            t := Types.defaultType(op.Type);
+            if !convert(c, *op, t, valNode)  continue;
+            arrayAdd(*args, Types.NoteArg.{ Name = argName, Type = t, Value = op.Value });
+        }
+        out[i] = Types.Note.{ Name = n.Name, Args = args[0..<args.Count] };
+    }
+    return out;
+}
+
+// Checks the notes of a declared entity. A struct, union, enum or distinct type that the
+// declaration makes gets the notes too.
+checkEntityNotes :: (c: *Checker, e: *Entity, d: *Ast.Decl) {
+    if d == null  return;
+    valNode: *Ast.Node;
+    if e.Index < d.Values.Count  valNode = d.Values[e.Index];
+    nodes := declNoteNodes(d, valNode);
+    if nodes.Count == 0  return;
+    e.Notes = checkNotes(c, nodes);
+    if c.Yielded || e.Kind != .Type || valNode == null || e.Type == null  return;
+    if valNode.Kind == .StructType || valNode.Kind == .EnumType {
+        e.Type.Notes = e.Notes;
+    } else if valNode.Kind == .Directive {
+        dir := cast(*Ast.Directive) valNode;
+        if dir.Name == "type" && dir.Flag {
+            e.Type.Notes = e.Notes;
+        }
+    }
+}

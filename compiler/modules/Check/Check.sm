@@ -19,6 +19,10 @@ HM     :: #import "HashMap"(impl = "SwissSWAR");
 #load "decl.sm";
 #load "expr.sm";
 #load "stmt.sm";
+#load "notes.sm";
+#load "overload.sm";
+#load "generics.sm";
+#load "modify.sm";
 
 // ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
 // written back as '%' by format procedures.
@@ -35,6 +39,8 @@ Options :: struct {
     WarningsAsErrors: bool;
     BitfieldRule:     Target.BitfieldRule = Types.HOST_BITFIELD_RULE;
     TargetOS:         u8 = cast(u8) OS;
+    RunEval:          RunEvalProc;
+    RunEvalData:      *void;
 }
 
 EntityKind :: enum u8 {
@@ -112,6 +118,9 @@ Entity :: struct {
     UsingSteps:         [] FieldStep;
     Overloads:          [..] *Entity;
     OverloadSet:        *Entity;
+    PolyStruct:         *PolyStructTemplate;
+    PolyProc:           *PolyProcTemplate;
+    Notes:              [] Types.Note;
     Library:            *Library;
     Aggregate:          bool;
     Changed:            bool;
@@ -141,17 +150,21 @@ Mode :: enum u8 {
     Builtin;
     Module;
     Overloaded;
+    PolyStruct;
+    PolyProc;
     Library;
 }
 
 Operand :: struct {
-    Mode:      Mode;
-    Type:      *Types.Type;
-    Value:     Types.ConstValue;
-    Mod:       *Module;
-    Builtin:   Builtin;
-    Overloads: [] *Entity;
-    Library:   *Library;
+    Mode:       Mode;
+    Type:       *Types.Type;
+    Value:      Types.ConstValue;
+    Mod:        *Module;
+    Builtin:    Builtin;
+    Overloads:  [] *Entity;
+    PolyStruct: *PolyStructTemplate;
+    PolyProc:   *PolyProcTemplate;
+    Library:    *Library;
 }
 
 BodyState :: enum u8 {
@@ -187,6 +200,13 @@ ProcInfo :: struct {
     SuppressedWarnings: WarningSet;
     UsedAsValue:        bool;
     Locals:             [..] *Entity;
+    InstanceName:       string;
+    DisplayName:        string;
+    PolyDepth:          s64;
+    InstFile:           *Source.SourceFile;
+    InstSpan:           Source.Span;
+    IsRun:              bool;
+    IsModify:           bool;
 }
 
 ForKind :: enum u8 {
@@ -261,6 +281,11 @@ CheckedFile :: struct #no_copy {
     BranchHints:     *HM.Map(*Ast.Node, Ast.BranchHint);
     PushAliases:     *HM.Map(*Ast.PushContext, bool);
     NodeFiles:       *HM.Map(*Ast.Node, *Source.SourceFile);
+    PolyCalls:       *HM.Map(*Ast.Call, *Ast.ProcLit);
+    ProcOfCall:      *HM.Map(*Ast.Directive, *Ast.ProcLit);
+    OperatorCalls:   *HM.Map(*Ast.Node, OperatorCall);
+    IndexWrites:     *HM.Map(*Ast.Index, *Ast.Call);
+    AssignOps:       *HM.Map(*Ast.Assign, AssignOp);
 
     Procs:           [..] *ProcInfo;
     Globals:         [..] *Entity;
@@ -352,6 +377,14 @@ Checker :: struct #no_copy {
     ActiveEntity:     *Entity;
     ActiveTypes:      [..] *Types.Type;
     Speculative:      s64;
+    InPolySig:        bool;
+    PolyStructDepth:  s64;
+    PolyStructOrigins: *HM.Map(*Types.Type, PolyStructOrigin);
+    PolyPlaceholders: [..] *Types.Type;
+    ArgCache:         *HM.Map(*Ast.Node, Operand);
+    TrialCall:        *Ast.Call;
+    TrialCost:        s64;
+    SpecConverts:     [..] *Ast.Node;
 
     // Implicit context.
     AddContexts:      [..] PendingAddContext;
@@ -420,6 +453,11 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.BranchHints     = HM.create(*Ast.Node, Ast.BranchHint, 16, outAlloc);
     out.PushAliases     = HM.create(*Ast.PushContext, bool, 8, outAlloc);
     out.NodeFiles       = HM.create(*Ast.Node, *Source.SourceFile, 8, outAlloc);
+    out.PolyCalls       = HM.create(*Ast.Call, *Ast.ProcLit, 16, outAlloc);
+    out.ProcOfCall      = HM.create(*Ast.Directive, *Ast.ProcLit, 8, outAlloc);
+    out.OperatorCalls   = HM.create(*Ast.Node, OperatorCall, 16, outAlloc);
+    out.IndexWrites     = HM.create(*Ast.Index, *Ast.Call, 8, outAlloc);
+    out.AssignOps       = HM.create(*Ast.Assign, AssignOp, 8, outAlloc);
 
     out.Procs.Allocator        = outAlloc;
     out.Globals.Allocator      = outAlloc;
@@ -449,19 +487,23 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.EntityTasks     = HM.create(*Entity, *Task, 64, scratch);
     c.EntityWaiters   = HM.create(*Entity, *[..] *Task, 32, scratch);
     c.TypeWaiters     = HM.create(*Types.Type, *[..] *Task, 16, scratch);
-    c.ProcWaiters     = HM.create(*ProcInfo, *[..] *Task, 16, scratch);
-    c.CSymbols        = HM.create(string, *ProcInfo, 16, scratch);
+    c.ProcWaiters       = HM.create(*ProcInfo, *[..] *Task, 16, scratch);
+    c.CSymbols          = HM.create(string, *ProcInfo, 16, scratch);
+    c.PolyStructOrigins = HM.create(*Types.Type, PolyStructOrigin, 16, scratch);
+    c.ArgCache          = HM.create(*Ast.Node, Operand, 16, scratch);
 
-    c.AllTopDecls.Allocator    = outAlloc;
-    c.TrackedImports.Allocator = scratch;
-    c.PreludeMods.Allocator    = scratch;
-    c.Tasks.Allocator          = scratch;
-    c.ReadyDecls.Allocator     = scratch;
-    c.ReadyProcs.Allocator     = scratch;
-    c.NameWaiters.Allocator    = scratch;
-    c.Typechecked.Allocator    = scratch;
-    c.ActiveTypes.Allocator    = scratch;
-    c.AddContexts.Allocator    = scratch;
+    c.AllTopDecls.Allocator      = outAlloc;
+    c.TrackedImports.Allocator   = scratch;
+    c.PreludeMods.Allocator      = scratch;
+    c.Tasks.Allocator            = scratch;
+    c.ReadyDecls.Allocator       = scratch;
+    c.ReadyProcs.Allocator       = scratch;
+    c.NameWaiters.Allocator      = scratch;
+    c.Typechecked.Allocator      = scratch;
+    c.ActiveTypes.Allocator      = scratch;
+    c.AddContexts.Allocator      = scratch;
+    c.PolyPlaceholders.Allocator = scratch;
+    c.SpecConverts.Allocator     = scratch;
 
     c.Session = new(Session, scratch);
     c.Session.Checker = c;

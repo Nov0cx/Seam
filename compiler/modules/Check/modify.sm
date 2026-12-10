@@ -1,0 +1,229 @@
+// #modify: compile-time block that runs after polymorph names are inferred.
+// It can reject a call or rewrite polymorphic arguments (Apache 2.0 license, see LICENSE).
+
+RunState :: enum u8 {
+    Pending;
+    Done;
+    Failed;
+}
+
+RunReason :: enum u8 {
+    Constant;
+    Modify;
+}
+
+// One run of the #modify block of a template, for one set of inferred arguments.
+ModifyCall :: struct {
+    Args:     [] PolyArg;
+    Out:      [] PolyArg;
+    Fields:   [] s64; // by argument: its field in the result struct; -1 for an instance
+    Accepted: bool;
+    Message:  string;
+}
+
+RunInfo :: struct {
+    Node:      *Ast.Directive;
+    File:      *Source.SourceFile;
+    Info:      *ProcInfo;
+    Result:    *Types.Type;
+    TypeValue: *Types.Type;
+    Value:     Types.ConstValue;
+    State:     RunState;
+    Reason:    RunReason;
+    Modify:    *ModifyCall;
+}
+
+// Callback invoked by Check when a #modify or #run block must be executed.
+// Returns true on completion (setting run.State = .Done or .Failed).
+RunEvalProc :: #type (data: *void, out: *CheckedFile, run: *RunInfo, diags: *Diag.Diagnostics) -> bool;
+
+// Runs the #modify of tmpl on args and gives the arguments of the instance.
+applyModify :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, callSpan: Source.Span) -> [] PolyArg, bool {
+    empty: [] PolyArg;
+    run: *RunInfo;
+    for r: tmpl.ModifyRuns {
+        if r.Modify != null && polyArgsEqual(r.Modify.Args, args) {
+            run = r;
+            break;
+        }
+    }
+    if run == null || run.State == .Pending {
+        savedSpec := c.Speculative;
+        savedCall := c.TrialCall;
+        savedCost := c.TrialCost;
+        c.Speculative = 0;
+        c.TrialCall   = null;
+        defer {
+            c.Speculative = savedSpec;
+            c.TrialCall   = savedCall;
+            c.TrialCost   = savedCost;
+        }
+        if run == null {
+            run = newModifyRun(c, tmpl, args);
+            if !checkModifyCode(c, tmpl, run)  return empty, false;
+            arrayAdd(*tmpl.ModifyRuns, run);
+        }
+        if !executeModifyRun(c, run) {
+            if !c.Yielded {
+                Diag.note(c.OutDiags, c.File, callSpan, "while checking this call");
+            }
+            return empty, false;
+        }
+    }
+    if run.State != .Done  return empty, false;
+    if run.Modify.Accepted  return run.Modify.Out, true;
+
+    if run.Modify.Message.Count > 0 {
+        checkError(c, callSpan, "%", run.Modify.Message);
+    } else {
+        _, name := formatInstanceNames(tmpl.Module, tmpl.Name, args, TEMP);
+        checkError(c, callSpan, "'#modify' rejected '%'", name);
+    }
+    src := ifx tmpl.ModifyFrom != null then tmpl.ModifyFrom else tmpl;
+    Diag.note(c.Diags, src.File, tmpl.Modify.Span, "rejected by this #modify");
+    return empty, false;
+}
+
+executeModifyRun :: (c: *Checker, run: *RunInfo) -> bool {
+    if c.Opts.RunEval == null {
+        checkError(c, run.Node.Span, "'#modify' requires a compile-time evaluator");
+        run.State = .Failed;
+        return false;
+    }
+    ok := c.Opts.RunEval(c.Opts.RunEvalData, c.Out, run, c.OutDiags);
+    if !ok {
+        if run.State == .Pending  run.State = .Failed;
+        return false;
+    }
+    return run.State == .Done;
+}
+
+// The frame of the block: a procedure that takes a pointer to each polymorph name and returns
+// (bool, string). An instance parameter is the instance itself, as in the procedure body.
+newModifyRun :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> *RunInfo {
+    d   := tmpl.Modify;
+    src := ifx tmpl.ModifyFrom != null then tmpl.ModifyFrom else tmpl;
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, d.Span, c.OutAlloc);
+    lit.Type = Ast.newNode(Ast.ProcType, .ProcType, d.Span, c.OutAlloc);
+    lit.Body = Ast.cloneBlock(d.Block, c.OutAlloc);
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit       = lit;
+    info.File      = src.File;
+    info.FileScope = src.FileScope;
+    info.Module    = src.Module;
+    info.Scope     = newScope(c, src.Scope);
+    info.IsRun     = true;
+    info.IsModify  = true;
+    info.TailParams.Allocator   = c.OutAlloc;
+    info.UsingAliases.Allocator = c.OutAlloc;
+    info.Locals.Allocator       = c.OutAlloc;
+
+    params: [..] *Entity;
+    params.Allocator = c.OutAlloc;
+    paramTypes: [..] *Types.Type;
+    paramTypes.Allocator = TEMP;
+    fields: [..] Types.Field;
+    fields.Allocator = c.OutAlloc;
+    fieldOf := newArray(args.Count, s64, c.OutAlloc);
+
+    arrayAdd(*fields, Types.Field.{ Name = "Ok", Type = Types.tBool });
+    arrayAdd(*fields, Types.Field.{ Name = "Message", Type = Types.tString });
+
+    for arg, i: args {
+        if arg.Mod != null {
+            m := new(Entity, c.OutAlloc);
+            m.Kind   = .Module;
+            m.State  = .Resolved;
+            m.Name   = src.PolyNames[i];
+            m.Span   = d.Span;
+            m.File   = src.File;
+            m.Module = src.Module;
+            m.Mod    = arg.Mod;
+            m.Type   = Types.tInvalid;
+            HM.set(info.Scope.Entities, m.Name, m);
+            fieldOf[i] = -1;
+            continue;
+        }
+        t := ifx arg.IsType then Types.tType else arg.Type;
+        fieldOf[i] = fields.Count;
+        ptrT := Types.pointerTo(*c.Out.Table, t);
+        arrayAdd(*paramTypes, ptrT);
+        arrayAdd(*fields, Types.Field.{ Name = src.PolyNames[i], Type = t });
+
+        p := new(Entity, c.OutAlloc);
+        p.Kind   = .Var;
+        p.State  = .Resolved;
+        p.Name   = src.PolyNames[i];
+        p.Span   = d.Span;
+        p.File   = src.File;
+        p.Module = src.Module;
+        p.Type   = ptrT;
+        p.Owner  = lit;
+        arrayAdd(*params, p);
+
+        // The polymorph name is the variable that the parameter points to.
+        v := new(Entity, c.OutAlloc);
+        v.* = p.*;
+        v.Kind           = .FieldAlias;
+        v.Type           = t;
+        v.UsingBase      = p;
+        v.UsingBaseDeref = true;
+        HM.set(info.Scope.Entities, v.Name, v);
+    }
+    info.Params = params[0..<params.Count];
+    resArr := [2] *Types.Type.[ Types.tBool, Types.tString ];
+    info.Type = Types.procType(*c.Out.Table, paramTypes[0..<paramTypes.Count], resArr[0..<2]);
+
+    out := Types.newStruct(*c.Out.Table, "ModifyResult");
+    Types.setFields(out, fields[0..<fields.Count]);
+
+    outArgs := newArray(args.Count, PolyArg, c.OutAlloc);
+    for a, i: args  outArgs[i] = a;
+
+    mc := new(ModifyCall, c.OutAlloc);
+    mc.Args   = args;
+    mc.Fields = fieldOf;
+    mc.Out    = outArgs;
+
+    run := new(RunInfo, c.OutAlloc);
+    run.Node   = d;
+    run.File   = src.File;
+    run.Info   = info;
+    run.Result = out;
+    run.Reason = .Modify;
+    run.Modify = mc;
+    return run;
+}
+
+checkModifyCode :: (c: *Checker, tmpl: *PolyProcTemplate, run: *RunInfo) -> bool {
+    _ = tmpl;
+    saved        := c.Ctx;
+    savedPolySig := c.InPolySig;
+    defer {
+        c.Ctx       = saved;
+        c.InPolySig = savedPolySig;
+    }
+    info := run.Info;
+    c.File       = info.File;
+    c.FileScope  = info.FileScope;
+    c.Scope      = newScope(c, info.Scope);
+    c.Module     = info.Module;
+    c.ProcInfo   = info;
+    c.LoopDepth  = 0;
+    c.DeferDepth = 0;
+    c.HasContext = true;
+    c.InPolySig  = false;
+
+    errBefore := c.Diags.ErrorCount;
+    body := info.Lit.Body;
+    checkStmtList(c, body.Stmts);
+    if c.Yielded  return false;
+    if !terminatesList(c, body.Stmts) {
+        endSpan := Source.Span.{ Lo = ifx body.Span.Hi > 0 then body.Span.Hi - 1 else 0, Hi = body.Span.Hi };
+        checkError(c, endSpan, "the #modify block does not return a value on every path");
+    }
+    if c.Diags.ErrorCount > errBefore  return false;
+    info.BodyState = .Done;
+    return true;
+}
