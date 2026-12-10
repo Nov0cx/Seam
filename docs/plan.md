@@ -101,9 +101,9 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 - [x] Standard modules (zlib): `Core`, `Utf8`, `Math`, `HashMap` interface (`SwissSWAR`, `BackwardShift`, `LinearTombstone`), `Testing` expectations, `Clock.sleepPrecise`; built-in `print` and `assert` removed
 - [x] Compile-time tooling: `-trace-run`, `-profile-run`, `seam expand`, `seam explain-call`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`, macro and `#insert` error chains
 - [x] Specification (`docs/spec/seam-spec.{md,html,pdf}`), Stage B `seam-sketch/` programs compile and run, naming convention applied
-- [ ] Compile-speed benchmarks (baseline before self-hosting): run a release build of the Odin compiler over multiple runs and record average compile time (total wall time and per-phase times: lex, parse, check, lower, backend) for:
-  - [ ] Building the standard library into a library
-  - [ ] Compiling `seam-sketch` and larger multi-module projects
+- [x] Compile-speed benchmarks (baseline before self-hosting): run a release build of the Odin compiler over multiple runs and record average compile time (total wall time and per-phase times: lex, parse, check, lower, backend) in `docs/benchmarks.md` (`tools/bench/run_bench.ps1`, `tools/bench/stdlib_lib.sm`, `tools/gen_bench`):
+  - [x] Building the standard library into a library (`stdlib-lib`: 408.9 ms `-O0`, 589.2 ms `-O2`; 145k–150k frontend LOC/s)
+  - [x] Compiling `seam-sketch` and larger multi-module projects (`seam-sketch`: 545.0 ms `-O0`, 753.8 ms `-O2`, 527.4 ms `test`; `multi50` 50.6k LOC: 2,071.6 ms; `multi100` 101.1k LOC: 4,168.2 ms; `single-93k` 93.0k LOC: 3,844.0 ms; ~24k total LOC/s and 98k–123k frontend LOC/s at `-O0`)
   - [ ] `thor bench` (93k lines, debug and release)
 
 ## Stage C: Self-hosted compiler (Seam)

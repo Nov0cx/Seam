@@ -1,0 +1,63 @@
+# Compile-speed benchmarks
+
+Baseline measurements for the Odin bootstrap compiler before self-hosting (stage B). The stage 2 Seam compiler (stage C) runs the same workloads for comparison.
+
+## Environment (Odin baseline)
+
+- Date: 2026-12-10
+- Host: Windows x64, AMD Ryzen 5 2600X (6 cores)
+- Compiler: Odin bootstrap compiler built with `-o:speed` (`build/bench/seam.exe`)
+- Odin: `dev-2026-12-nightly:709b1cf`
+- LLVM / Clang: `23.1.4`
+- Method: 1 warmup run + 5 timed runs per workload (`tools/bench/run_bench.ps1`), reporting average wall time and per-phase `-timings` averages in milliseconds.
+
+## Workloads
+
+- `stdlib-lib`: `tools/bench/stdlib_lib.sm` built with `-build-mode lib` (47 files, 8,740 lines across `Core`, `Utf8`, `Math`, `Thread`, `SOA`, `Clock`, `Random`, `FileSystem`, `Net`, `OSMemory` and `HashMap` impls).
+- `seam-sketch`: `seam-sketch/Build.sm` build metaprogram compiling `src/main.sm` (`-O0` and `- release`) and `tests/gfx_tests.sm` (`- test`, all `Gfx` impls).
+- `multi50`: generated 50-module project (`tools/gen_bench -modules 50 50000 build/bench/multi50`, 66 files including prelude and `Core`, 50,554 lines).
+- `multi100`: generated 100-module project (`tools/gen_bench -modules 100 100000 build/bench/multi100`, 116 files including prelude and `Core`, 101,102 lines).
+- `single-93k`: generated single-file program (`tools/gen_bench 93000 build/bench/bench.sm`, 16 files including prelude and `Core`, 92,984 lines).
+
+## Stage B baseline (Odin compiler, `-o:speed`, single-threaded)
+
+| Workload | Files | Lines | Wall (ms) | Lex (ms) | Parse (ms) | Check (ms) | Lower (ms) | `#run` (ms) | Backend (ms) | Total LOC/s | Frontend LOC/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stdlib-lib (-O0)` | 47 | 8,740 | 408.9 | 3.4 | 4.0 | 39.2 | 13.8 | 7.1 | 313.4 | 21,376 | 144,657 |
+| `stdlib-lib (-O2)` | 47 | 8,740 | 589.2 | 3.4 | 3.9 | 38.1 | 13.0 | 6.7 | 495.0 | 14,835 | 149,936 |
+| `seam-sketch (-O0)` | 38 | 2,859 | 545.0 | 2.4 | 2.8 | 11.5 | 3.3 | 521.3 | 463.8 | 5,246 | 142,742 |
+| `seam-sketch (-O2)` | 38 | 2,859 | 753.8 | 2.6 | 3.1 | 12.9 | 3.8 | 723.0 | 660.3 | 3,793 | 127,794 |
+| `seam-sketch (test)` | 43 | 2,859 | 527.4 | 3.1 | 3.7 | 24.3 | 3.8 | 478.3 | 413.1 | 5,421 | 82,137 |
+| `multi50 (-O0)` | 66 | 50,554 | 2,071.6 | 21.8 | 23.4 | 265.0 | 100.4 | 0.0 | 1,597.6 | 24,403 | 123,124 |
+| `multi100 (-O0)` | 116 | 101,102 | 4,168.2 | 42.5 | 44.8 | 750.3 | 193.9 | 0.0 | 3,040.9 | 24,255 | 98,018 |
+| `single-93k (-O0)` | 16 | 92,984 | 3,844.0 | 1.0 | 80.3 | 653.3 | 179.0 | 0.0 | 2,845.7 | 24,189 | 101,777 |
+
+Notes:
+
+- Frontend LOC/s is `Lines / (lex + parse + check + lower)`.
+- For `seam-sketch`, `Build.sm` runs the target workspace inside `#run`, so `#run` overlaps with the child workspace phases. `Wall (ms)` is the external wall-clock time.
+- For `single-93k`, the entry file (`bench.sm`) is lexed inside `parser.parse_file`, so its lex time is included in `Parse (ms)` while `Lex (ms)` counts only imported modules.
+
+### Backend breakdown (ms)
+
+| Workload | Backend | LLVM emit | LLVM opt | LLVM obj | Link | Wall min | Wall max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stdlib-lib (-O0)` | 313.4 | 40.4 | 2.1 | 203.8 | 60.3 | 399.3 | 416.0 |
+| `stdlib-lib (-O2)` | 495.0 | 23.2 | 255.5 | 153.0 | 61.6 | 574.1 | 604.3 |
+| `seam-sketch (-O0)` | 463.8 | 26.4 | 0.6 | 76.4 | 358.2 | 397.1 | 1,068.9 |
+| `seam-sketch (-O2)` | 660.3 | 6.6 | 254.9 | 174.0 | 223.3 | 732.9 | 790.9 |
+| `seam-sketch (test)` | 413.1 | 16.2 | 0.9 | 64.2 | 329.4 | 485.1 | 566.0 |
+| `multi50 (-O0)` | 1,597.6 | 247.1 | 11.3 | 996.6 | 301.5 | 2,004.0 | 2,204.1 |
+| `multi100 (-O0)` | 3,040.9 | 492.3 | 22.1 | 1,967.8 | 459.5 | 3,958.2 | 4,377.7 |
+| `single-93k (-O0)` | 2,845.7 | 461.9 | 22.5 | 1,896.5 | 357.8 | 3,743.5 | 3,897.2 |
+
+## Reproducing
+
+```powershell
+odin build compiler -collection:seam=. -out:build/bench/seam.exe -o:speed
+odin build tools/gen_bench -out:build/bench/gen_bench.exe -o:speed
+.\build\bench\gen_bench.exe 93000 build/bench/bench.sm
+.\build\bench\gen_bench.exe -modules 50 50000 build/bench/multi50
+.\build\bench\gen_bench.exe -modules 100 100000 build/bench/multi100
+powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1
+```
