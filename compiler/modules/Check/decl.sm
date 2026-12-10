@@ -1,0 +1,1257 @@
+// Scope lookup, declarations, type checking (struct/union/enum/proc/distinct/relative ptr),
+// using fields & params, #no_copy and #bits validation (Apache 2.0 license, see LICENSE).
+
+PendingFieldDefault :: struct {
+    Index: s64;
+    Expr:  *Ast.Node;
+}
+
+LookupResult :: struct {
+    Entity:    *Entity;
+    Ambiguous: bool;
+}
+
+scopeKey :: (e: *Entity) -> string {
+    return ifx e.Key.Count > 0 then e.Key else e.Name;
+}
+
+isOverloadable :: (e: *Entity) -> bool {
+    if e == null  return false;
+    return e.Kind == .Proc || e.Kind == .PolyProc || e.Kind == .OverloadSet;
+}
+
+addToScopeMap :: (c: *Checker, table: *HM.Map(string, *Entity), e: *Entity) -> bool {
+    key := scopeKey(e);
+    existing, has := HM.get(table, key);
+    if !has {
+        HM.set(table, key, e);
+        return true;
+    }
+    if !(isOverloadable(existing) && isOverloadable(e))  return false;
+    if existing.Kind == .OverloadSet {
+        arrayAdd(*existing.Overloads, e);
+        e.OverloadSet = existing;
+        return true;
+    }
+    set := new(Entity, c.OutAlloc);
+    set.Kind   = .OverloadSet;
+    set.State  = .Resolved;
+    set.Name   = e.Name;
+    set.Key    = key;
+    set.File   = existing.File;
+    set.Span   = existing.Span;
+    set.Module = existing.Module;
+    set.Overloads.Allocator = c.OutAlloc;
+    arrayAdd(*set.Overloads, existing);
+    arrayAdd(*set.Overloads, e);
+    existing.OverloadSet = set;
+    e.OverloadSet = set;
+    HM.set(table, key, set);
+    return true;
+}
+
+LevelLookup :: struct {
+    First:     *Entity;
+    FirstOwn:  bool;
+    Set:       *Entity;
+    Ambiguous: bool;
+}
+
+levelAdd :: (c: *Checker, lv: *LevelLookup, e: *Entity, own: bool) {
+    if lv.Ambiguous  return;
+    if lv.First == null {
+        lv.First = e;
+        lv.FirstOwn = own;
+        return;
+    }
+    if !own && lv.FirstOwn && !isOverloadable(lv.First)  return;
+    if !(isOverloadable(lv.First) && isOverloadable(e)) {
+        if !own && !lv.FirstOwn && lv.First != e {
+            lv.Ambiguous = true;
+        }
+        return;
+    }
+    if lv.Set == null {
+        set := new(Entity, c.OutAlloc);
+        set.Kind  = .OverloadSet;
+        set.State = .Resolved;
+        set.Name  = lv.First.Name;
+        set.Overloads.Allocator = c.OutAlloc;
+        appendOverloadMembers(set, lv.First);
+        lv.Set = set;
+    }
+    appendOverloadMembers(lv.Set, e);
+}
+
+appendOverloadMembers :: (set: *Entity, e: *Entity) {
+    if e.Kind == .OverloadSet {
+        for m: e.Overloads  appendUniqueMember(set, m);
+    } else {
+        appendUniqueMember(set, e);
+    }
+}
+
+appendUniqueMember :: (set: *Entity, m: *Entity) {
+    for prev: set.Overloads {
+        if prev == m  return;
+    }
+    arrayAdd(*set.Overloads, m);
+}
+
+// Finds a name from scope s outward.
+lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
+    cur := s;
+    for cur != null {
+        lv: LevelLookup;
+        e, has := HM.get(cur.Entities, name);
+        if has {
+            if cur.Module == null || !isOverloadable(e) {
+                return .{ Entity = e };
+            }
+            levelAdd(c, *lv, e, own = true);
+        }
+
+        usedTrackers: [..] *TrackedImport;
+        usedTrackers.Allocator = TEMP;
+
+        if cur.Module != null {
+            me, hasMe := HM.get(cur.Module.ExportScope.Entities, name);
+            if hasMe {
+                if lv.First == null && !isOverloadable(me) {
+                    return .{ Entity = me };
+                }
+                levelAdd(c, *lv, me, own = true);
+            }
+            for m: cur.Imports {
+                ie, hasIe := HM.get(m.ExportScope.Entities, name);
+                if hasIe {
+                    levelAdd(c, *lv, ie, own = false);
+                    tr, hasTr := HM.get(cur.ImportTrackers, m);
+                    if hasTr  arrayAdd(*usedTrackers, tr);
+                }
+            }
+            for m: cur.Module.ExportScope.Imports {
+                ie, hasIe := HM.get(m.ExportScope.Entities, name);
+                if hasIe {
+                    levelAdd(c, *lv, ie, own = false);
+                    tr, hasTr := HM.get(cur.Module.ExportScope.ImportTrackers, m);
+                    if hasTr  arrayAdd(*usedTrackers, tr);
+                }
+            }
+        } else {
+            for m: cur.Imports {
+                ie, hasIe := HM.get(m.ExportScope.Entities, name);
+                if hasIe {
+                    levelAdd(c, *lv, ie, own = false);
+                    tr, hasTr := HM.get(cur.ImportTrackers, m);
+                    if hasTr  arrayAdd(*usedTrackers, tr);
+                }
+            }
+        }
+
+        if lv.Ambiguous {
+            for tr: usedTrackers  tr.Used = true;
+            return .{ Ambiguous = true };
+        }
+        if lv.Set != null {
+            for tr: usedTrackers  tr.Used = true;
+            return .{ Entity = lv.Set };
+        }
+        if lv.First != null {
+            if !lv.FirstOwn {
+                for tr: usedTrackers  tr.Used = true;
+            }
+            return .{ Entity = lv.First };
+        }
+        cur = cur.Parent;
+    }
+    return .{};
+}
+
+addEntity :: (c: *Checker, e: *Entity) -> bool {
+    if e.Name == "_"  return true;
+    key := scopeKey(e);
+    existed := HM.contains(c.Scope.Entities, key);
+    if !addToScopeMap(c, c.Scope.Entities, e) {
+        checkError(c, e.Span, "'%' is declared more than once in this scope", e.Name);
+        return false;
+    }
+    if !existed {
+        checkCaseCollision(c, c.Scope, e);
+    }
+    return true;
+}
+
+newEntity :: (c: *Checker, kind: EntityKind, name: *Ast.Ident) -> *Entity {
+    e := new(Entity, c.OutAlloc);
+    e.Kind               = kind;
+    e.Name               = name.Name;
+    e.Span               = name.Span;
+    e.File               = c.File;
+    e.Module             = c.Module;
+    e.SuppressedWarnings = c.SuppressedWarnings;
+    return e;
+}
+
+declareDecl :: (c: *Checker, d: *Ast.Decl, add := true, topLevel := false) -> [] *Entity {
+    entities := newArray(d.Names.Count, *Entity, c.ScratchAlloc);
+    for nameNode, i: d.Names {
+        if nameNode.Kind != .Ident  continue;
+        ident := cast(*Ast.Ident) nameNode;
+        kind := EntityKind.Var;
+        if d.IsConstant {
+            kind = .Const;
+            if i < d.Values.Count {
+                val := d.Values[i];
+                if val.Kind == .ProcLit {
+                    kind = .Proc;
+                } else if val.Kind == .StructType || val.Kind == .EnumType {
+                    kind = .Type;
+                } else if val.Kind == .Directive {
+                    dir := cast(*Ast.Directive) val;
+                    if dir.Name == "import" {
+                        kind = .Module;
+                    } else if dir.Name == "library" || dir.Name == "system_library" {
+                        kind = .Library;
+                    } else if dir.Name == "type" {
+                        kind = .Type;
+                    }
+                } else if val.Kind == .ProcType {
+                    pt := cast(*Ast.ProcType) val;
+                    if hasProcDirective(pt, "foreign") {
+                        kind = .Proc;
+                    } else {
+                        kind = .Type;
+                    }
+                }
+            }
+        }
+
+        e := newEntity(c, kind, ident);
+        e.Decl  = d;
+        e.Index = i;
+        if !topLevel && c.ProcInfo != null {
+            e.Owner = c.ProcInfo.Lit;
+        }
+        for dir: d.Directives {
+            if dir.Name == "thread_local" {
+                if !topLevel || d.IsConstant {
+                    checkError(c, dir.Span, "'#thread_local' is only allowed on a global variable");
+                } else {
+                    e.ThreadLocal = true;
+                }
+            }
+        }
+        HM.set(c.Out.Defs, ident, e);
+        if add {
+            addEntity(c, e);
+        }
+        entities[i] = e;
+    }
+    return entities;
+}
+
+resolveTopEntity :: (c: *Checker, e: *Entity) {
+    if e.State == .Resolved  return;
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = e.File;
+    c.FileScope          = e.Scope;
+    c.Scope              = e.Scope;
+    c.Module             = e.Module;
+    c.ProcInfo           = null;
+    c.LoopDepth          = 0;
+    c.DeferDepth         = 0;
+    c.HasContext         = false;
+    c.SuppressedWarnings = e.SuppressedWarnings;
+
+    prevActive := c.ActiveEntity;
+    c.ActiveEntity = e;
+    defer c.ActiveEntity = prevActive;
+
+    e.State = .Resolving;
+    resolveDeclEntity(c, e, topLevel = true);
+    if c.Yielded {
+        e.State = .Unresolved;
+        return;
+    }
+    e.State = .Resolved;
+    recordTypechecked(c, e);
+    wakeEntityWaiters(c, e);
+}
+
+resolveLocalEntity :: (c: *Checker, e: *Entity) {
+    if e.State == .Resolved  return;
+    e.State = .Resolving;
+    resolveDeclEntity(c, e, topLevel = false);
+    if c.Yielded {
+        e.State = .Unresolved;
+        return;
+    }
+    e.State = .Resolved;
+}
+
+resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
+    d := e.Decl;
+    if d == null {
+        e.Type = Types.tInvalid;
+        return;
+    }
+
+    // Check explicit type annotation if present.
+    explicitType: *Types.Type;
+    if d.Type != null {
+        explicitType = checkType(c, d.Type);
+        if c.Yielded  return;
+        if explicitType == Types.tVoid {
+            checkError(c, d.Type.Span, "a declaration cannot have type void");
+            explicitType = Types.tInvalid;
+        }
+    }
+
+    if !d.HasValues {
+        if d.IsConstant {
+            checkError(c, e.Span, "constant '%' needs a value", e.Name);
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if explicitType == null {
+            checkError(c, e.Span, "variable '%' needs a type or an initial value", e.Name);
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if !ensureTypeComplete(c, explicitType, d.Type.Span)  return;
+        e.Type = explicitType;
+        return;
+    }
+
+    // Multi-value unpacking: a, b := f();
+    if d.Values.Count == 1 && d.Names.Count > 1 {
+        valNode := d.Values[0];
+        if d.IsConstant {
+            checkError(c, d.Span, "cannot unpack multiple values into constants");
+            e.Type = Types.tInvalid;
+            return;
+        }
+        op := checkExpr(c, valNode, null);
+        if c.Yielded  return;
+        if isBad(op) {
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if op.Type.Kind != .Tuple || op.Type.Results.Count != d.Names.Count {
+            if e.Index == 0 {
+                gotCount: s64 = ifx op.Type.Kind == .Tuple then op.Type.Results.Count else 1;
+                checkError(c, valNode.Span, "% values on the left but % on the right", d.Names.Count, gotCount);
+            }
+            e.Type = Types.tInvalid;
+            return;
+        }
+        resType := op.Type.Results[e.Index];
+        if explicitType != null && explicitType.Kind != .Invalid {
+            if !Types.canConvertImplicit(resType, explicitType) {
+                mismatch(c, valNode.Span, resType, explicitType);
+                e.Type = Types.tInvalid;
+                return;
+            }
+            e.Type = explicitType;
+        } else {
+            e.Type = resType;
+        }
+        return;
+    }
+
+    if d.Values.Count != d.Names.Count {
+        if e.Index == 0 {
+            checkError(c, d.Span, "% values on the left but % on the right", d.Names.Count, d.Values.Count);
+        }
+        e.Type = Types.tInvalid;
+        return;
+    }
+
+    valNode := d.Values[e.Index];
+
+    // Constant declarations: types, imports, libraries, procedures, values.
+    if d.IsConstant {
+        if valNode.Kind == .StructType {
+            t := checkStructType(c, cast(*Ast.StructType) valNode, e.Name, e.IsFilePrivate);
+            if c.Yielded  return;
+            e.Kind = .Type;
+            e.Type = t;
+            return;
+        }
+        if valNode.Kind == .EnumType {
+            // Reuse pre-checked schema enum if present.
+            if topLevel && c.Module != null {
+                for se: c.Module.SchemaEnums {
+                    if se.Name == e.Name {
+                        e.Kind = .Type;
+                        e.Type = se.Type;
+                        return;
+                    }
+                }
+            }
+            t := checkEnumType(c, cast(*Ast.EnumType) valNode, e.Name, e.IsFilePrivate);
+            if c.Yielded  return;
+            e.Kind = .Type;
+            e.Type = t;
+            return;
+        }
+        if valNode.Kind == .ProcLit {
+            lit := cast(*Ast.ProcLit) valNode;
+            info := registerProcLit(c, lit, e.Name);
+            if c.Yielded  return;
+            e.Kind    = .Proc;
+            e.ProcLit = lit;
+            e.Type    = info.Type;
+            return;
+        }
+        if valNode.Kind == .Directive {
+            dir := cast(*Ast.Directive) valNode;
+            if dir.Name == "import" {
+                mod := resolveImport(c, dir);
+                if c.Yielded  return;
+                e.Kind = .Module;
+                e.Mod  = mod;
+                e.Type = Types.tVoid;
+                return;
+            }
+            if dir.Name == "library" || dir.Name == "system_library" {
+                libName, ok := extractStringLit(c, dir.Operand, tprint("#%", dir.Name));
+                if !ok {
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+                lib := new(Library, c.OutAlloc);
+                lib.Name   = libName;
+                lib.System = dir.Name == "system_library";
+                arrayAdd(*c.Out.Libraries, lib);
+                e.Kind    = .Library;
+                e.Library = lib;
+                e.Type    = Types.tVoid;
+                return;
+            }
+            if dir.Name == "type" && dir.Flag && dir.Operand != null {
+                base := checkType(c, dir.Operand);
+                if c.Yielded  return;
+                if base.Kind == .Invalid {
+                    e.Kind = .Type;
+                    e.Type = Types.tInvalid;
+                    return;
+                }
+                dt := Types.newDistinct(*c.Out.Table, e.Name, base);
+                dt.IsFilePrivate = e.IsFilePrivate;
+                dt.File          = e.File;
+                dt.Span          = e.Span;
+                e.Kind = .Type;
+                e.Type = dt;
+                return;
+            }
+        }
+        if valNode.Kind == .ProcType {
+            pt := cast(*Ast.ProcType) valNode;
+            if hasProcDirective(pt, "foreign") {
+                info := registerForeignProc(c, pt, e.Name);
+                if c.Yielded  return;
+                e.Kind    = .Proc;
+                e.ProcLit = info.Lit;
+                e.Type    = info.Type;
+                return;
+            }
+        }
+
+        // General constant expression or type alias.
+        op := checkExpr(c, valNode, explicitType);
+        if c.Yielded  return;
+        if isBad(op) {
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if op.Mode == .Type {
+            if explicitType != null {
+                checkError(c, d.Type.Span, "a type alias cannot have an explicit type");
+            }
+            e.Kind = .Type;
+            e.Type = op.Type;
+            return;
+        }
+        if op.Mode == .Module {
+            e.Kind = .Module;
+            e.Mod  = op.Mod;
+            e.Type = Types.tVoid;
+            return;
+        }
+        if op.Mode != .Const {
+            checkError(c, valNode.Span, "the value of a constant must be a constant expression");
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if explicitType != null {
+            if !convert(c, *op, explicitType, valNode) {
+                e.Type = Types.tInvalid;
+                return;
+            }
+        }
+        e.Kind  = .Const;
+        e.Type  = op.Type;
+        e.Value = op.Value;
+        return;
+    }
+
+    // Variable declaration: a := expr or a : T = expr.
+    op := checkExpr(c, valNode, explicitType);
+    if c.Yielded  return;
+    if !useAsValue(c, *op, valNode) || isBad(op) {
+        e.Type = ifx explicitType != null then explicitType else Types.tInvalid;
+        return;
+    }
+    if !checkNoCopy(c, *op, valNode) {
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if explicitType != null {
+        if !ensureTypeComplete(c, explicitType, d.Type.Span)  return;
+        if !convert(c, *op, explicitType, valNode) {
+            e.Type = Types.tInvalid;
+            return;
+        }
+        e.Type = explicitType;
+    } else {
+        finalize(c, *op, valNode);
+        if isBad(op) {
+            e.Type = Types.tInvalid;
+            return;
+        }
+        if !ensureTypeComplete(c, op.Type, valNode.Span)  return;
+        e.Type = op.Type;
+    }
+}
+
+ensureTypeComplete :: (c: *Checker, t: *Types.Type, span: Source.Span) -> bool {
+    if t == null || t.Kind == .Invalid || t.Complete  return true;
+    for active: c.ActiveTypes {
+        if active == t {
+            checkError(c, span, "recursive type '%' has infinite size", typeName(t));
+            return false;
+        }
+    }
+    if !c.FinalPass {
+        yieldTypeComplete(c, t);
+        return false;
+    }
+    checkError(c, span, "recursive type '%' has infinite size", typeName(t));
+    return false;
+}
+
+// Checks whether a value of a #no_copy type can be copied at node n.
+// Allowed for: compound literals, calls (rvalues including move(x)), and non-#no_copy types.
+checkNoCopy :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
+    if isBad(x.*) || !Types.isNoCopy(x.Type)  return true;
+    if x.Mode == .Var {
+        checkError(c, n.Span, "cannot copy value of #no_copy type %; use move(...) or pass a pointer", typeName(x.Type));
+        return false;
+    }
+    return true;
+}
+
+// Resolves a type expression AST node to *Types.Type.
+checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
+    if n == null  return Types.tInvalid;
+    if n.Kind == .Paren  return checkType(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .TypeRef {
+        tr := cast(*Ast.TypeRef) n;
+        if tr.TypePtr != null  return cast(*Types.Type) tr.TypePtr;
+        return Types.tInvalid;
+    }
+    if n.Kind == .Unary {
+        u := cast(*Ast.Unary) n;
+        if u.Op == .Star {
+            elem := checkType(c, u.Expr);
+            if c.Yielded || elem.Kind == .Invalid  return Types.tInvalid;
+            return Types.pointerTo(*c.Out.Table, elem);
+        }
+        if u.Op == .Tilde {
+            elem := checkType(c, u.Expr);
+            if c.Yielded || elem.Kind == .Invalid  return Types.tInvalid;
+            return Types.relativePointerTo(*c.Out.Table, elem, Types.tS32);
+        }
+    }
+    if n.Kind == .RelativePtrType {
+        rp := cast(*Ast.RelativePtrType) n;
+        off := checkType(c, rp.OffsetType);
+        if c.Yielded  return Types.tInvalid;
+        elem := checkType(c, rp.Elem);
+        if c.Yielded  return Types.tInvalid;
+        if off.Kind == .Invalid || elem.Kind == .Invalid  return Types.tInvalid;
+        uOff := Types.underlying(off);
+        if uOff.Kind != .Int || !uOff.Signed {
+            checkError(c, rp.OffsetType.Span, "relative pointer offset type must be a signed integer, found %", typeName(off));
+            return Types.tInvalid;
+        }
+        return Types.relativePointerTo(*c.Out.Table, elem, off);
+    }
+    if n.Kind == .ArrayType {
+        at := cast(*Ast.ArrayType) n;
+        elem := checkType(c, at.Elem);
+        if c.Yielded || elem.Kind == .Invalid  return Types.tInvalid;
+        if elem == Types.tVoid {
+            checkError(c, at.Elem.Span, "array element type cannot be void");
+            return Types.tInvalid;
+        }
+        if at.IsDynamic  return Types.dynArrayOf(*c.Out.Table, elem);
+        if at.Len == null  return Types.sliceOf(*c.Out.Table, elem);
+
+        lenOp := checkExpr(c, at.Len, Types.tS64);
+        if c.Yielded  return Types.tInvalid;
+        if isBad(lenOp)  return Types.tInvalid;
+        if lenOp.Mode != .Const || lenOp.Value.Kind != .Int {
+            checkError(c, at.Len.Span, "array length must be a constant integer");
+            return Types.tInvalid;
+        }
+        if Types.s128IsNeg(lenOp.Value.IntVal) {
+            checkError(c, at.Len.Span, "array length cannot be negative");
+            return Types.tInvalid;
+        }
+        if !ensureTypeComplete(c, elem, at.Elem.Span)  return Types.tInvalid;
+        return Types.arrayOf(*c.Out.Table, elem, Types.s128ToS64(lenOp.Value.IntVal));
+    }
+    if n.Kind == .StructType {
+        return checkStructType(c, cast(*Ast.StructType) n, "", false);
+    }
+    if n.Kind == .EnumType {
+        return checkEnumType(c, cast(*Ast.EnumType) n, "", false);
+    }
+    if n.Kind == .ProcType {
+        return checkProcType(c, cast(*Ast.ProcType) n, isDef = false);
+    }
+    if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        if d.Name == "type_of" && d.Args.Count == 1 {
+            op := checkExpr(c, d.Args[0], null);
+            if c.Yielded || isBad(op)  return Types.tInvalid;
+            if op.Mode == .Type  return op.Type;
+            finalize(c, *op, d.Args[0]);
+            return op.Type;
+        }
+        if d.Name == "type" && d.Operand != null {
+            base := checkType(c, d.Operand);
+            if c.Yielded || base.Kind == .Invalid  return Types.tInvalid;
+            if d.Flag  return Types.newDistinct(*c.Out.Table, "", base);
+            return base;
+        }
+    }
+
+    // Named type (Ident or module.Type selector).
+    op := checkExpr(c, n, null);
+    if c.Yielded || op.Mode == .Invalid  return Types.tInvalid;
+    if op.Mode != .Type {
+        checkError(c, n.Span, "expected a type");
+        return Types.tInvalid;
+    }
+    return op.Type;
+}
+
+checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivate := false) -> *Types.Type {
+    t := ifx st.IsUnion then Types.newUnion(*c.Out.Table, name) else Types.newStruct(*c.Out.Table, name);
+    t.IsFilePrivate = isFilePrivate;
+    t.File          = c.File;
+    t.Span          = st.Span;
+
+    for dir: st.Directives {
+        if dir.Name == "no_copy" {
+            t.NoCopy = true;
+        } else if dir.Name == "c_layout" {
+            if st.IsUnion {
+                emitWarning(c, .CLayoutUnion, dir.Span, "'#c_layout' on a union has no effect");
+            }
+        }
+    }
+
+    // Register incomplete type on ActiveEntity so self-pointers (*Node) resolve without yielding!
+    if c.ActiveEntity != null && c.ActiveEntity.Kind == .Type && c.ActiveEntity.Type == null {
+        c.ActiveEntity.Type = t;
+    }
+
+    arrayAdd(*c.ActiveTypes, t);
+    defer c.ActiveTypes.Count -= 1;
+
+    fields: [..] Types.Field;
+    fields.Allocator = c.OutAlloc;
+    defaults: [..] PendingFieldDefault;
+    defaults.Allocator = TEMP;
+    usedNames := HM.create(string, bool, 16, TEMP);
+
+    checkStructMembers(c, st.Members, *fields, *defaults, usedNames, st.IsUnion);
+    if c.Yielded  return Types.tInvalid;
+
+    if st.IsUnion {
+        Types.setUnionFields(t, fields[0..<fields.Count]);
+    } else {
+        Types.setFields(t, fields[0..<fields.Count], c.Opts.BitfieldRule);
+    }
+    for def: defaults {
+        setFieldDefault(c, t, def.Index, def.Expr);
+    }
+    wakeTypeWaiters(c, t);
+    return t;
+}
+
+checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.Field, defaults: *[..] PendingFieldDefault, usedNames: *HM.Map(string, bool), isUnion: bool) {
+    for m: members {
+        if m.Kind == .Using {
+            u := cast(*Ast.Using) m;
+            if u.Stmt != null && u.Stmt.Kind == .Decl {
+                checkStructFieldDecl(c, cast(*Ast.Decl) u.Stmt, fields, defaults, usedNames, isUnion, isUsing = true);
+                if c.Yielded  return;
+            } else {
+                checkError(c, m.Span, "'using' in a struct must be followed by a field declaration");
+            }
+            continue;
+        }
+        if m.Kind == .Decl {
+            checkStructFieldDecl(c, cast(*Ast.Decl) m, fields, defaults, usedNames, isUnion, isUsing = false);
+            if c.Yielded  return;
+            continue;
+        }
+        if m.Kind == .If {
+            sif := cast(*Ast.If) m;
+            if sif.IsStatic {
+                taken, ok := checkStaticCond(c, sif.Cond);
+                if c.Yielded  return;
+                if ok {
+                    HM.set(c.Out.StaticIfs, *sif.Base, taken);
+                    branch := ifx taken then sif.Body else sif.ElseStmt;
+                    if branch != null {
+                        if branch.Kind == .Block {
+                            b := cast(*Ast.Block) branch;
+                            checkStructMembers(c, b.Stmts, fields, defaults, usedNames, isUnion);
+                        } else {
+                            one := [1] *Ast.Node.[ branch ];
+                            checkStructMembers(c, one[0..<1], fields, defaults, usedNames, isUnion);
+                        }
+                        if c.Yielded  return;
+                    }
+                }
+                continue;
+            }
+        }
+        if m.Kind != .Bad {
+            checkError(c, m.Span, "only field declarations are allowed in a struct or union");
+        }
+    }
+}
+
+checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, defaults: *[..] PendingFieldDefault, usedNames: *HM.Map(string, bool), isUnion: bool, isUsing: bool) {
+    if d.IsConstant {
+        checkError(c, d.Span, "constant declarations inside a struct are not supported");
+        return;
+    }
+
+    // Check #bits directive if present.
+    bitSize: s64 = 0;
+    for dir: d.Directives {
+        if dir.Name == "bits" {
+            if isUnion {
+                checkError(c, dir.Span, "'#bits' is not allowed in a union");
+                continue;
+            }
+            if dir.Operand == null {
+                checkError(c, dir.Span, "'#bits' needs a constant bit width");
+                continue;
+            }
+            bop := checkExpr(c, dir.Operand, Types.tS64);
+            if c.Yielded  return;
+            if !isBad(bop) && bop.Mode == .Const && bop.Value.Kind == .Int {
+                bitSize = Types.s128ToS64(bop.Value.IntVal);
+            } else {
+                checkError(c, dir.Operand.Span, "'#bits' width must be a constant integer");
+            }
+        }
+    }
+
+    ft: *Types.Type;
+    if d.Type != null {
+        ft = checkType(c, d.Type);
+        if c.Yielded  return;
+        if ft == Types.tVoid {
+            checkError(c, d.Type.Span, "a struct field cannot have type void");
+            ft = Types.tInvalid;
+        } else if ft.Kind != .Invalid {
+            if !ensureTypeComplete(c, ft, d.Type.Span)  return;
+        }
+    } else if d.HasValues && d.Values.Count == 1 {
+        op := checkExpr(c, d.Values[0], null);
+        if c.Yielded  return;
+        if !isBad(op) {
+            finalize(c, *op, d.Values[0]);
+            ft = op.Type;
+        } else {
+            ft = Types.tInvalid;
+        }
+    } else {
+        checkError(c, d.Span, "struct field needs a type");
+        ft = Types.tInvalid;
+    }
+
+    if bitSize > 0 && ft.Kind != .Invalid {
+        u := Types.underlying(ft);
+        if u.Kind != .Int && u.Kind != .Bool && u.Kind != .Enum {
+            checkError(c, d.Span, "'#bits' requires an integer, bool or enum field type");
+            bitSize = 0;
+        } else {
+            maxBits := u.Size * 8;
+            if bitSize > maxBits {
+                checkError(c, d.Span, "'#bits' width % exceeds % bits of %", bitSize, maxBits, typeName(ft));
+                bitSize = 0;
+            }
+        }
+    }
+
+    if isUsing && ft.Kind != .Invalid {
+        if !isUsingTargetType(ft) {
+            checkError(c, d.Span, "'using' requires a struct, union or pointer to struct, found %", typeName(ft));
+        }
+    }
+
+    for nameNode, i: d.Names {
+        if nameNode.Kind != .Ident  continue;
+        ident := cast(*Ast.Ident) nameNode;
+        fname := ifx ident.Name == "_" then "" else ident.Name;
+        if fname.Count > 0 {
+            if HM.contains(usedNames, fname) {
+                checkError(c, ident.Span, "field '%' is declared more than once", fname);
+                continue;
+            }
+            HM.set(usedNames, fname, true);
+        }
+
+        hasDef := false;
+        if d.HasValues && i < d.Values.Count {
+            if isUnion {
+                checkError(c, d.Values[i].Span, "union fields cannot have default values");
+            } else {
+                defOp := checkExpr(c, d.Values[i], ft);
+                if c.Yielded  return;
+                if !isBad(defOp) && ft.Kind != .Invalid {
+                    if convert(c, *defOp, ft, d.Values[i]) {
+                        hasDef = true;
+                        arrayAdd(defaults, PendingFieldDefault.{ Index = fields.*.Count, Expr = d.Values[i] });
+                    }
+                }
+            }
+        }
+
+        arrayAdd(fields, Types.Field.{
+            Name       = fname,
+            Type       = ft,
+            BitSize    = bitSize,
+            IsUsing    = isUsing,
+            HasDefault = hasDef,
+            File       = c.File,
+            Span       = ident.Span,
+        });
+    }
+}
+
+checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate := false) -> *Types.Type {
+    backing := ifx et.IsFlags then Types.tU64 else Types.tS64;
+    if et.Backing != null {
+        bt := checkType(c, et.Backing);
+        if c.Yielded  return Types.tInvalid;
+        if bt.Kind != .Invalid {
+            u := Types.underlying(bt);
+            if u.Kind != .Int {
+                checkError(c, et.Backing.Span, "enum backing type must be an integer, found %", typeName(bt));
+            } else {
+                backing = u;
+            }
+        }
+    }
+
+    members: [..] Types.EnumMember;
+    members.Allocator = c.OutAlloc;
+    used := HM.create(string, bool, 16, TEMP);
+    nextVal := ifx et.IsFlags then Types.s128FromS64(1) else Types.s128FromS64(0);
+    maxBits := backing.Size * 8;
+
+    for m: et.Members {
+        mName := "";
+        mSpan := m.Span;
+        valExpr: *Ast.Node;
+        if m.Kind == .Ident {
+            mName = (cast(*Ast.Ident) m).Name;
+        } else if m.Kind == .ExprStmt {
+            es := cast(*Ast.ExprStmt) m;
+            if es.Expr != null && es.Expr.Kind == .Ident {
+                mName = (cast(*Ast.Ident) es.Expr).Name;
+                mSpan = es.Expr.Span;
+            } else {
+                continue;
+            }
+        } else if m.Kind == .Assign {
+            a := cast(*Ast.Assign) m;
+            if a.Lhs.Count == 1 && a.Lhs[0].Kind == .Ident && a.Rhs.Count == 1 {
+                mName = (cast(*Ast.Ident) a.Lhs[0]).Name;
+                mSpan = a.Lhs[0].Span;
+                valExpr = a.Rhs[0];
+            } else {
+                continue;
+            }
+        } else if m.Kind == .Decl {
+            d := cast(*Ast.Decl) m;
+            if d.Names.Count == 1 && d.Names[0].Kind == .Ident {
+                mName = (cast(*Ast.Ident) d.Names[0]).Name;
+                mSpan = d.Names[0].Span;
+            }
+            if d.HasValues && d.Values.Count == 1 {
+                valExpr = d.Values[0];
+            }
+        } else {
+            continue;
+        }
+
+        if HM.contains(used, mName) {
+            checkError(c, mSpan, "enum member '%' is declared more than once", mName);
+            continue;
+        }
+        HM.set(used, mName, true);
+
+        val := nextVal;
+        if valExpr != null {
+            op := checkExpr(c, valExpr, backing);
+            if c.Yielded  return Types.tInvalid;
+            if !isBad(op) {
+                if op.Mode != .Const || op.Value.Kind != .Int {
+                    checkError(c, valExpr.Span, "enum member value must be a constant integer");
+                } else {
+                    val = op.Value.IntVal;
+                    checkIntRange(c, val, backing, valExpr.Span);
+                }
+            }
+        } else {
+            checkIntRange(c, val, backing, mSpan);
+        }
+
+        arrayAdd(*members, Types.EnumMember.{ Name = mName, Value = val });
+        if et.IsFlags {
+            if Types.s128IsZero(val) {
+                nextVal = Types.s128FromS64(1);
+            } else if maxBits < 64 || !Types.s128IsNeg(val) {
+                nextVal = Types.s128Shl(val, 1);
+            }
+        } else {
+            nextVal = Types.s128Add(val, Types.s128FromS64(1));
+        }
+    }
+
+    t := Types.newEnum(*c.Out.Table, name, backing, members[0..<members.Count], et.IsFlags);
+    t.IsFilePrivate = isFilePrivate;
+    t.File          = c.File;
+    t.Span          = et.Span;
+    return t;
+}
+
+hasProcDirective :: (pt: *Ast.ProcType, name: string) -> bool {
+    for d: pt.Directives {
+        if d.Name == name  return true;
+    }
+    return false;
+}
+
+registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
+    existing, has := HM.get(c.Out.Lits, lit);
+    if has  return existing;
+
+    procTy := checkProcType(c, lit.Type, isDef = true);
+    if c.Yielded  return null;
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit                = lit;
+    info.Type               = procTy;
+    info.File               = c.File;
+    info.FileScope          = c.FileScope;
+    info.Scope              = c.Scope;
+    info.Module             = c.Module;
+    info.SuppressedWarnings = c.SuppressedWarnings;
+    info.TailParams.Allocator   = c.OutAlloc;
+    info.UsingAliases.Allocator = c.OutAlloc;
+    info.Locals.Allocator       = c.OutAlloc;
+
+    hasForceInline := false;
+    hasCold := false;
+    for d: lit.Type.Directives {
+        if d.Name == "no_bounds_check"  info.NoBoundsCheck = true;
+        else if d.Name == "force_inline"  hasForceInline = true;
+        else if d.Name == "cold"          hasCold = true;
+        else if d.Name == "compile_time"  info.CompileTime = true;
+        else if d.Name == "expand"        info.IsMacro = true;
+        else if d.Name == "no_warnings"   info.SuppressedWarnings = info.SuppressedWarnings | parseNoWarnings(c, d);
+        else if d.Name == "export" {
+            if d.Operand != null {
+                expName, ok := extractStringLit(c, d.Operand, "#export");
+                if ok  info.ExportName = expName;
+            } else {
+                info.ExportName = name;
+            }
+        }
+    }
+    info.ForceInline = hasForceInline;
+    info.Cold        = hasCold;
+    if hasForceInline && hasCold {
+        checkError(c, lit.Span, "'#force_inline' and '#cold' cannot be used together");
+    }
+
+    params := newArray(lit.Type.Params.Count, *Entity, c.OutAlloc);
+    for f, i: lit.Type.Params {
+        if f.Name == null {
+            checkError(c, f.Span, "a procedure parameter must have a name");
+            continue;
+        }
+        pe := new(Entity, c.OutAlloc);
+        pe.Kind   = .Var;
+        pe.State  = .Resolved;
+        pe.Name   = f.Name.Name;
+        pe.Span   = f.Name.Span;
+        pe.File   = c.File;
+        pe.Module = c.Module;
+        pe.Type   = ifx i < procTy.Params.Count then procTy.Params[i] else Types.tInvalid;
+        pe.Owner  = lit;
+        HM.set(c.Out.Defs, f.Name, pe);
+        params[i] = pe;
+    }
+    info.Params = params;
+    HM.set(c.Out.Lits, lit, info);
+    if !info.IsMacro {
+        enqueueProcBody(c, info);
+    } else {
+        info.BodyState = .Done;
+    }
+    return info;
+}
+
+registerForeignProc :: (c: *Checker, pt: *Ast.ProcType, name: string) -> *ProcInfo {
+    procTy := checkProcType(c, pt, isDef = false, isForeign = true);
+    if c.Yielded  return null;
+
+    foreignName := name;
+    for d: pt.Directives {
+        if d.Name == "foreign" && d.Operand != null {
+            fn, ok := extractStringLit(c, d.Operand, "#foreign");
+            if ok  foreignName = fn;
+        }
+    }
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, pt.Span, c.OutAlloc);
+    lit.Type = pt;
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit         = lit;
+    info.Type        = procTy;
+    info.File        = c.File;
+    info.FileScope   = c.FileScope;
+    info.Scope       = c.Scope;
+    info.Module      = c.Module;
+    info.ForeignName = foreignName;
+    info.BodyState   = .Done;
+    HM.set(c.Out.Lits, lit, info);
+    arrayAdd(*c.Out.ForeignProcs, info);
+    return info;
+}
+
+checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := false) -> *Types.Type {
+    _ = isDef;
+    isCCall := isForeign;
+    cVariadic := false;
+    isVariadic := false;
+    for d: pt.Directives {
+        if d.Name == "c_call"      isCCall = true;
+        else if d.Name == "c_variadic" {
+            if !isForeign  checkError(c, d.Span, "'#c_variadic' is only allowed on a #foreign procedure");
+        }
+    }
+
+    savedHasCtx := c.HasContext;
+    savedCCall  := c.CCallSig;
+    c.HasContext = !isCCall;
+    c.CCallSig   = isCCall;
+    defer {
+        c.HasContext = savedHasCtx;
+        c.CCallSig   = savedCCall;
+    }
+
+    params := newArray(pt.Params.Count, *Types.Type, TEMP);
+    paramCount := pt.Params.Count;
+    for f, i: pt.Params {
+        if f.Type != null && f.Type.Kind == .VariadicType {
+            vt := cast(*Ast.VariadicType) f.Type;
+            if vt.Elem == null {
+                if i != pt.Params.Count - 1 {
+                    checkError(c, f.Span, "a variadic parameter must be the last parameter");
+                } else if isForeign {
+                    cVariadic = true;
+                    paramCount -= 1;
+                }
+                params[i] = Types.tInvalid;
+                continue;
+            }
+            if i != pt.Params.Count - 1 {
+                checkError(c, f.Span, "a variadic parameter must be the last parameter");
+                params[i] = Types.tInvalid;
+                continue;
+            }
+            elem := checkType(c, vt.Elem);
+            if c.Yielded  return Types.tInvalid;
+            params[i] = ifx elem.Kind == .Invalid then Types.tInvalid else Types.sliceOf(*c.Out.Table, elem);
+            isVariadic = true;
+            continue;
+        }
+
+        ft: *Types.Type;
+        if f.Type != null {
+            ft = checkType(c, f.Type);
+            if c.Yielded  return Types.tInvalid;
+            if f.DefaultValue != null {
+                defOp := checkExpr(c, f.DefaultValue, ft);
+                if c.Yielded  return Types.tInvalid;
+                if !isBad(defOp) && ft.Kind != .Invalid {
+                    convert(c, *defOp, ft, f.DefaultValue);
+                }
+            }
+        } else if f.DefaultValue != null {
+            defOp := checkExpr(c, f.DefaultValue, null);
+            if c.Yielded  return Types.tInvalid;
+            if !isBad(defOp) {
+                finalize(c, *defOp, f.DefaultValue);
+                ft = defOp.Type;
+            } else {
+                ft = Types.tInvalid;
+            }
+        } else {
+            checkError(c, f.Span, "parameter needs a type or default value");
+            ft = Types.tInvalid;
+        }
+        params[i] = ft;
+
+        if f.IsUsing && ft.Kind != .Invalid {
+            target := incompleteUsingTarget(ft);
+            if target != null && !c.FinalPass {
+                yieldTypeComplete(c, target);
+                return Types.tInvalid;
+            }
+            if !isUsingTargetType(ft) {
+                checkError(c, f.Span, "'using' requires a struct or pointer to struct, found %", typeName(ft));
+            }
+        }
+    }
+
+    results := newArray(pt.Results.Count, *Types.Type, TEMP);
+    for f, i: pt.Results {
+        rt := checkType(c, f.Type);
+        if c.Yielded  return Types.tInvalid;
+        results[i] = rt;
+    }
+    resSlice := results[0..<pt.Results.Count];
+    if resSlice.Count == 1 && resSlice[0] == Types.tVoid {
+        empty: [] *Types.Type;
+        resSlice = empty;
+    }
+
+    return Types.procType(*c.Out.Table, params[0..<paramCount], resSlice, isVariadic = isVariadic, cCall = isCCall, cVariadic = cVariadic);
+}
+
+isUsingTargetType :: (t: *Types.Type) -> bool {
+    _, _, ok := unwrapUsingStruct(t);
+    return ok;
+}
+
+incompleteUsingTarget :: (t: *Types.Type) -> *Types.Type {
+    u := Types.underlying(t);
+    if u == null  return null;
+    if u.Kind == .Pointer || u.Kind == .RelativePtr  u = Types.underlying(u.Elem);
+    if u != null && (u.Kind == .Struct || u.Kind == .Union) && !u.Complete  return u;
+    return null;
+}
+
+unwrapUsingStruct :: (t: *Types.Type) -> *Types.Type, bool, bool {
+    u := Types.underlying(t);
+    if u == null  return null, false, false;
+    if u.Kind == .Struct || u.Kind == .Union  return u, false, true;
+    if u.Kind == .Pointer || u.Kind == .RelativePtr {
+        elem := Types.underlying(u.Elem);
+        if elem != null && (elem.Kind == .Struct || elem.Kind == .Union) {
+            return elem, true, true;
+        }
+    }
+    return null, false, false;
+}
+
+// Finds a field by name in struct/union s, recursively traversing 'using' fields.
+findStructField :: (s: *Types.Type, name: string, allocator: Allocator) -> [] FieldStep, bool {
+    empty: [] FieldStep;
+    if s == null || (s.Kind != .Struct && s.Kind != .Union)  return empty, false;
+
+    // Direct field match first.
+    for f, i: s.Fields {
+        if f.Name == name {
+            steps := newArray(1, FieldStep, allocator);
+            steps[0] = .{ Index = i, Type = f.Type, BitOffset = f.BitOffset, BitSize = f.BitSize };
+            return steps, true;
+        }
+    }
+
+    // Search 'using' fields recursively.
+    for f, i: s.Fields {
+        if !f.IsUsing  continue;
+        sub, subDeref, ok := unwrapUsingStruct(f.Type);
+        if !ok  continue;
+        subSteps, found := findStructField(sub, name, TEMP);
+        if found {
+            steps := newArray(subSteps.Count + 1, FieldStep, allocator);
+            steps[0] = .{ Index = i, Type = f.Type, Deref = subDeref };
+            for st, j: subSteps  steps[j + 1] = st;
+            return steps, true;
+        }
+    }
+    return empty, false;
+}
+
+// Brings fields of a 'using' procedure parameter into scope as FieldAlias entities.
+addUsingParamFields :: (c: *Checker, param: *Entity, baseDeref: bool, s: *Types.Type, prefix: [] FieldStep) {
+    for f, idx: s.Fields {
+        step := FieldStep.{ Index = idx, Type = f.Type, BitOffset = f.BitOffset, BitSize = f.BitSize };
+        if f.Name.Count > 0 {
+            path := newArray(prefix.Count + 1, FieldStep, c.OutAlloc);
+            for p, j: prefix  path[j] = p;
+            path[prefix.Count] = step;
+
+            alias := new(Entity, c.OutAlloc);
+            alias.Kind           = .FieldAlias;
+            alias.State          = .Resolved;
+            alias.Name           = f.Name;
+            alias.Span           = param.Span;
+            alias.File           = param.File;
+            alias.Module         = param.Module;
+            alias.Type           = f.Type;
+            alias.Owner          = param.Owner;
+            alias.UsingBase      = param;
+            alias.UsingBaseDeref = baseDeref;
+            alias.UsingSteps     = path;
+
+            if HM.contains(c.Scope.Entities, f.Name) {
+                checkError(c, param.Span, "'%' from 'using %' collides with another name in this scope", f.Name, param.Name);
+            } else {
+                HM.set(c.Scope.Entities, f.Name, alias);
+                if c.ProcInfo != null  arrayAdd(*c.ProcInfo.UsingAliases, alias);
+            }
+        }
+        if f.IsUsing {
+            sub, subDeref, ok := unwrapUsingStruct(f.Type);
+            if ok {
+                nextPrefix := newArray(prefix.Count + 1, FieldStep, TEMP);
+                for p, j: prefix  nextPrefix[j] = p;
+                nextPrefix[prefix.Count] = .{ Index = idx, Type = f.Type, Deref = subDeref };
+                addUsingParamFields(c, param, baseDeref, sub, nextPrefix);
+            }
+        }
+    }
+}

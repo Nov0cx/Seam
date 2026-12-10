@@ -56,3 +56,187 @@ s128Ge :: (a: S128, b: S128) -> bool {
 s128InRange :: (v: S128, lo: S128, hi: S128) -> bool {
     return s128Ge(v, lo) && s128Le(v, hi);
 }
+
+s128IsZero :: (v: S128) -> bool {
+    return v.Lo == 0 && v.Hi == 0;
+}
+
+s128IsNeg :: (v: S128) -> bool {
+    return v.Hi < 0;
+}
+
+s128Add :: (a: S128, b: S128) -> S128 {
+    lo := a.Lo + b.Lo;
+    carry: s64 = ifx lo < a.Lo then 1 else 0;
+    return .{ Lo = lo, Hi = a.Hi + b.Hi + carry };
+}
+
+s128Sub :: (a: S128, b: S128) -> S128 {
+    lo := a.Lo - b.Lo;
+    borrow: s64 = ifx a.Lo < b.Lo then 1 else 0;
+    return .{ Lo = lo, Hi = a.Hi - b.Hi - borrow };
+}
+
+s128Neg :: (a: S128) -> S128 {
+    return s128Sub(.{}, a);
+}
+
+s128BitNot :: (a: S128) -> S128 {
+    return .{ Lo = ~a.Lo, Hi = ~a.Hi };
+}
+
+s128BitAnd :: (a: S128, b: S128) -> S128 {
+    return .{ Lo = a.Lo & b.Lo, Hi = a.Hi & b.Hi };
+}
+
+s128BitOr :: (a: S128, b: S128) -> S128 {
+    return .{ Lo = a.Lo | b.Lo, Hi = a.Hi | b.Hi };
+}
+
+s128BitXor :: (a: S128, b: S128) -> S128 {
+    return .{ Lo = a.Lo ^ b.Lo, Hi = a.Hi ^ b.Hi };
+}
+
+s128Shl :: (a: S128, shift: u32) -> S128 {
+    if shift == 0  return a;
+    if shift >= 128  return .{};
+    if shift >= 64 {
+        return .{ Lo = 0, Hi = cast(s64) (a.Lo << (shift - 64)) };
+    }
+    hi := (cast(u64) a.Hi << shift) | (a.Lo >> (64 - shift));
+    return .{ Lo = a.Lo << shift, Hi = cast(s64) hi };
+}
+
+// Arithmetic right shift (sign-extending).
+s128Shr :: (a: S128, shift: u32) -> S128 {
+    if shift == 0  return a;
+    if shift >= 128 {
+        if a.Hi < 0  return .{ Lo = 0xFFFF_FFFF_FFFF_FFFF, Hi = -1 };
+        return .{};
+    }
+    if shift >= 64 {
+        lo := cast(u64) (a.Hi >> (shift - 64));
+        hi: s64 = ifx a.Hi < 0 then -1 else 0;
+        return .{ Lo = lo, Hi = hi };
+    }
+    lo := (a.Lo >> shift) | (cast(u64) a.Hi << (64 - shift));
+    hi := a.Hi >> shift;
+    return .{ Lo = lo, Hi = hi };
+}
+
+// Logical right shift (zero-filling).
+s128ShrU :: (a: S128, shift: u32) -> S128 {
+    if shift == 0  return a;
+    if shift >= 128  return .{};
+    hiU := cast(u64) a.Hi;
+    if shift >= 64 {
+        return .{ Lo = hiU >> (shift - 64), Hi = 0 };
+    }
+    lo := (a.Lo >> shift) | (hiU << (64 - shift));
+    return .{ Lo = lo, Hi = cast(s64) (hiU >> shift) };
+}
+
+s128Mul :: (a: S128, b: S128) -> S128 {
+    // 64x64 -> 128 bit multiply for a.Lo * b.Lo, plus cross terms mod 2^64.
+    a0 := a.Lo & 0xFFFF_FFFF;
+    a1 := a.Lo >> 32;
+    b0 := b.Lo & 0xFFFF_FFFF;
+    b1 := b.Lo >> 32;
+
+    p00 := a0 * b0;
+    p01 := a0 * b1;
+    p10 := a1 * b0;
+    p11 := a1 * b1;
+
+    mid := (p00 >> 32) + (p01 & 0xFFFF_FFFF) + (p10 & 0xFFFF_FFFF);
+    lo  := (p00 & 0xFFFF_FFFF) | (mid << 32);
+    hiU := p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    hiU += cast(u64) a.Hi * b.Lo + a.Lo * cast(u64) b.Hi;
+    return .{ Lo = lo, Hi = cast(s64) hiU };
+}
+
+// Unsigned 128-bit division and remainder. Assumes b != 0.
+s128DivModU :: (a: S128, b: S128) -> S128, S128 {
+    q: S128;
+    r: S128;
+    for bit: 0..<128 {
+        i := cast(u32) (127 - bit);
+        r = s128Shl(r, 1);
+        inBit: u64 = 0;
+        if i >= 64 {
+            inBit = (cast(u64) a.Hi >> (i - 64)) & 1;
+        } else {
+            inBit = (a.Lo >> i) & 1;
+        }
+        r.Lo |= inBit;
+        // Unsigned compare r >= b.
+        rHi := cast(u64) r.Hi;
+        bHi := cast(u64) b.Hi;
+        if rHi > bHi || (rHi == bHi && r.Lo >= b.Lo) {
+            r = s128Sub(r, b);
+            if i >= 64 {
+                q.Hi = cast(s64) (cast(u64) q.Hi | (cast(u64) 1 << (i - 64)));
+            } else {
+                q.Lo |= cast(u64) 1 << i;
+            }
+        }
+    }
+    return q, r;
+}
+
+// Signed 128-bit division and remainder (truncating toward zero). Assumes b != 0.
+s128DivMod :: (a: S128, b: S128) -> S128, S128 {
+    negA := a.Hi < 0;
+    negB := b.Hi < 0;
+    ua := ifx negA then s128Neg(a) else a;
+    ub := ifx negB then s128Neg(b) else b;
+    q, r := s128DivModU(ua, ub);
+    if negA != negB  q = s128Neg(q);
+    if negA          r = s128Neg(r);
+    return q, r;
+}
+
+s128Div :: (a: S128, b: S128) -> S128 {
+    q, _ := s128DivMod(a, b);
+    return q;
+}
+
+s128Mod :: (a: S128, b: S128) -> S128 {
+    _, r := s128DivMod(a, b);
+    return r;
+}
+
+s128ToF64 :: (v: S128) -> f64 {
+    if v.Hi == 0  return cast(f64) v.Lo;
+    if v.Hi == -1 && cast(s64) v.Lo < 0  return cast(f64) cast(s64) v.Lo;
+    neg := v.Hi < 0;
+    u := ifx neg then s128Neg(v) else v;
+    f := cast(f64) cast(u64) u.Hi * 18446744073709551616.0 + cast(f64) u.Lo;
+    return ifx neg then -f else f;
+}
+
+s128Write :: (b: *StringBuilder, v: S128) {
+    if v.Hi == 0 {
+        formatToBuilder(b, "%", v.Lo);
+        return;
+    }
+    if v.Hi == -1 && cast(s64) v.Lo < 0 {
+        formatToBuilder(b, "%", cast(s64) v.Lo);
+        return;
+    }
+    neg := v.Hi < 0;
+    u := ifx neg then s128Neg(v) else v;
+    buf: [44] u8;
+    n: s64 = 0;
+    ten := s128FromU64(10);
+    for !s128IsZero(u) {
+        q, r := s128DivModU(u, ten);
+        buf[n] = cast(u8) (48 + r.Lo);
+        n += 1;
+        u = q;
+    }
+    if neg  builderAppendByte(b, 45); // '-'
+    for i: 0..<n {
+        builderAppendByte(b, buf[n - 1 - i]);
+    }
+}

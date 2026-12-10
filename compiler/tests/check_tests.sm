@@ -1,0 +1,495 @@
+// Unit tests for Check module: module loading, Prelude, #import, #load, #scope_file,
+// out-of-order wait-and-resume solver, cycle detection, declarations, constant folding,
+// range checks, expressions, statements, or_return/or_else/or_break/errdefer, #no_copy,
+// relative pointers, and using (Apache 2.0 license, see LICENSE).
+
+Check :: #import "Check";
+
+checkOutOfOrderAndCycles :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        // Out-of-order constants, structs, pointers to self, and #if producer.
+        code := #string DONE
+            A :: B + 1;
+            B :: C * 2;
+            C :: 20;
+            #assert A == 41;
+
+            Node :: struct {
+                Next: *Node;
+                Val:  s64;
+            }
+
+            #if A == 41 {
+                COND_VAL :: 100;
+            } else {
+                COND_VAL :: 200;
+            }
+
+            USE_COND :: COND_VAL + 5;
+            #assert USE_COND == 105;
+
+            main :: () -> s64 {
+                n: Node;
+                n.Val = USE_COND;
+                return helper(n.Val);
+            }
+
+            helper :: (x: s64) -> s64 {
+                return x + A;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("ooo.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(out.Procs.Count, cast(s64) 2);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+
+    // Cycle detection: A :: B; B :: A;
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            A :: B + 1;
+            B :: A + 1;
+        DONE;
+        arena: Arena;
+        arenaInit(*arena, 16 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("cycle.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount > 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+checkModulesLoadImportPreludeAndScopeFile :: () @test {
+    expectEq(MemFS.makeDirectory("proj"), .None);
+    expectEq(MemFS.makeDirectory("proj/modules"), .None);
+    expectEq(MemFS.makeDirectory("proj/modules/Prelude"), .None);
+    expectEq(MemFS.makeDirectory("proj/modules/MathMini"), .None);
+
+    // Minimal Prelude/Memory and Prelude/Rand in MemFS.
+    memMod := #string DONE
+        Allocator :: struct {
+            Data: *void;
+        }
+        #add_context Allocator: Allocator;
+    DONE;
+    randMod := #string DONE
+        RAND_SEED :: 12345;
+    DONE;
+    helperSm := #string DONE
+        #scope_file
+        SECRET :: 99;
+        #scope_export
+        PUBLIC_VAL :: SECRET + 1;
+    DONE;
+    mathMini := #string DONE
+        #module_parameters(SCALE: s64 = 10);
+        scale :: (x: s64) -> s64 { return x * SCALE; }
+    DONE;
+
+    expectEq(MemFS.writeEntireFile("proj/modules/Prelude/Memory.sm", cast([] u8) memMod), .None);
+    expectEq(MemFS.writeEntireFile("proj/modules/Prelude/Rand.sm", cast([] u8) randMod), .None);
+    expectEq(MemFS.writeEntireFile("proj/helper.sm", cast([] u8) helperSm), .None);
+    expectEq(MemFS.writeEntireFile("proj/modules/MathMini/MathMini.sm", cast([] u8) mathMini), .None);
+
+    defer MemFS.remove("proj/modules/Prelude/Memory.sm");
+    defer MemFS.remove("proj/modules/Prelude/Rand.sm");
+    defer MemFS.remove("proj/helper.sm");
+    defer MemFS.remove("proj/modules/MathMini/MathMini.sm");
+    defer MemFS.remove("proj/modules/Prelude");
+    defer MemFS.remove("proj/modules/MathMini");
+    defer MemFS.remove("proj/modules");
+    defer MemFS.remove("proj");
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        mainCode := #string DONE
+            #load "helper.sm";
+            M :: #import "MathMini"(SCALE = 3);
+
+            #assert PUBLIC_VAL == 100;
+            #assert RAND_SEED == 12345;
+
+            main :: () -> s64 {
+                a := context.Allocator;
+                _ = a;
+                return M.scale(PUBLIC_VAL);
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("proj/main.sm", mainCode, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ StdModulesDir = "proj/modules" });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expect(out.ContextType.Complete);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+
+    // #scope_file symbol is not visible from another file.
+    withAllocator(trackingAllocator(*tracker)) {
+        badCode := #string DONE
+            #load "helper.sm";
+            X :: SECRET;
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 16 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("proj/bad.sm", badCode, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount > 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+checkConstFoldingAndRangeChecks :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            X :: (1 << 10) + (0xFF & 0x0F) - 5;
+            #assert X == 1034;
+            B: u8 = 255;
+            S: s8 = -128;
+            F :: 1.5 + 2.5;
+            #assert F == 4.0;
+            OK :: true && !false;
+            #assert OK;
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 16 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("const.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+
+    // Range overflow on u8.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := "BAD: u8 = 256;\n";
+        arena: Arena;
+        arenaInit(*arena, 16 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("overflow.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 1);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+checkErrorHandlingNoCopyRelPtrAndUsing :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Err :: enum u8 {
+                None;
+                Fail;
+            }
+
+            Base :: struct {
+                X: s64;
+                Y: s64;
+            }
+
+            Derived :: struct {
+                using B: Base;
+                Z: s64;
+            }
+
+            Owned :: struct #no_copy {
+                Handle: s64;
+            }
+
+            RelNode :: struct {
+                Next: ~s16 RelNode;
+                Data: ~s64;
+            }
+
+            mayFail :: (ok: bool) -> s64, Err {
+                if !ok  return 0, .Fail;
+                return 42, .None;
+            }
+
+            useErrors :: (flag: bool) -> s64, Err {
+                errdefer {
+                    _ = flag;
+                }
+                v := mayFail(flag) or_return;
+                w := mayFail(flag) or_else 7;
+                for i: 0..<5 {
+                    x := mayFail(i < 3) or_break;
+                    v += x;
+                }
+                return v + w, .None;
+            }
+
+            useUsing :: (using d: *Derived) -> s64 {
+                return X + Y + Z;
+            }
+
+            useNoCopyAndRelPtr :: () -> Owned {
+                o: Owned;
+                o.Handle = 1;
+                p := *o;
+                _ = p;
+                r: RelNode;
+                val: s64 = 10;
+                r.Data = *val;
+                return move(o);
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("features.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+
+    // Copying a #no_copy variable without move() must error.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Owned :: struct #no_copy {
+                Handle: s64;
+            }
+            bad :: () {
+                a: Owned;
+                b := a;
+                _ = b;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 16 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("nocopy_err.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount > 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+checkStatementsSwitchBitfieldsAndDiagnostics :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    // Valid switch (#complete), defer, push_context, #bits, ifx, enum_flags, bare #import.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Color :: enum u8 {
+                Red;
+                Green;
+                Blue;
+            }
+
+            Flags :: enum_flags u32 {
+                A;
+                B;
+                C;
+            }
+
+            Header :: struct {
+                Tag:   u32 #bits 4;
+                Count: u32 #bits 12;
+            }
+
+            describe :: (c: Color) -> s64 {
+                if #complete c == {
+                    case .Red;   return 1;
+                    case .Green; return 2;
+                    case .Blue;  return 3;
+                }
+            }
+
+            run :: () -> s64 {
+                f := Flags.A | Flags.B;
+                _ = ~f;
+                h: Header;
+                h.Tag = 3;
+                h.Count = 100;
+                defer { _ = h.Tag; }
+                ctx := context;
+                push_context ctx {
+                    _ = context.ThreadIndex;
+                }
+                v := ifx h.Tag == 3 then describe(.Red) else describe(.Blue);
+                return v;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("stmts.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.ErrorCount > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, TEMP);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+
+    // Error cases: missing #complete case, errdefer in void proc, address of #bits field, recursive value struct.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Color :: enum u8 { Red; Green; }
+            Header :: struct { Tag: u32 #bits 4; }
+            Rec :: struct { Self: Rec; }
+
+            bad :: (c: Color) {
+                errdefer { _ = c; }
+                if #complete c == {
+                    case .Red;
+                }
+                h: Header;
+                p := *h.Tag;
+                _ = p;
+                break;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+
+        file := Source.makeFile("errs.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expect(diags.ErrorCount >= 5);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

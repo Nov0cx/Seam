@@ -1,0 +1,218 @@
+// Compiler warnings and #no_warnings suppression (Apache 2.0 license, see LICENSE).
+
+WarningSet :: enum_flags u32 {
+    UnusedExpr;
+    ReversedAssign;
+    SelfAssign;
+    IdenticalOperands;
+    DuplicateBranch;
+    Precedence;
+    Unreachable;
+    UnsignedCompare;
+    ConstantCondition;
+    UnusedVar;
+    UnusedConst;
+    UnusedParam;
+    UnusedImport;
+    UnusedPrivate;
+    Shadow;
+    RedundantCast;
+    CLayoutUnion;
+    CaseCollision;
+}
+
+ALL_WARNINGS :: cast(WarningSet) 0x3FFFF;
+
+// Tracks a bare '#import' directive so unused_import can report it after checking.
+TrackedImport :: struct {
+    File:       *Source.SourceFile;
+    Span:       Source.Span;
+    Directive:  *Ast.Directive;
+    Scope:      *Scope;
+    Module:     *Module;
+    Target:     *Module;
+    Suppressed: WarningSet;
+    Used:       bool;
+}
+
+warningTag :: (kind: WarningSet) -> string {
+    if kind == {
+        case .UnusedExpr;        return "unused_expr";
+        case .ReversedAssign;    return "reversed_assign";
+        case .SelfAssign;        return "self_assign";
+        case .IdenticalOperands; return "identical_operands";
+        case .DuplicateBranch;   return "duplicate_branch";
+        case .Precedence;        return "precedence";
+        case .Unreachable;       return "unreachable";
+        case .UnsignedCompare;   return "unsigned_compare";
+        case .ConstantCondition; return "constant_condition";
+        case .UnusedVar;         return "unused_var";
+        case .UnusedConst;       return "unused_const";
+        case .UnusedParam;       return "unused_param";
+        case .UnusedImport;      return "unused_import";
+        case .UnusedPrivate;     return "unused_private";
+        case .Shadow;            return "shadow";
+        case .RedundantCast;     return "redundant_cast";
+        case .CLayoutUnion;      return "c_layout_union";
+        case .CaseCollision;     return "case_collision";
+        case;                    return "";
+    }
+}
+
+warningByName :: (name: string) -> WarningSet, bool {
+    if name == "unused_expr"        return .UnusedExpr, true;
+    if name == "reversed_assign"    return .ReversedAssign, true;
+    if name == "self_assign"        return .SelfAssign, true;
+    if name == "identical_operands" return .IdenticalOperands, true;
+    if name == "duplicate_branch"   return .DuplicateBranch, true;
+    if name == "precedence"         return .Precedence, true;
+    if name == "unreachable"        return .Unreachable, true;
+    if name == "unsigned_compare"   return .UnsignedCompare, true;
+    if name == "constant_condition" return .ConstantCondition, true;
+    if name == "unused_var"         return .UnusedVar, true;
+    if name == "unused_const"       return .UnusedConst, true;
+    if name == "unused_param"       return .UnusedParam, true;
+    if name == "unused_import"      return .UnusedImport, true;
+    if name == "unused_private"     return .UnusedPrivate, true;
+    if name == "shadow"             return .Shadow, true;
+    if name == "redundant_cast"     return .RedundantCast, true;
+    if name == "c_layout_union"     return .CLayoutUnion, true;
+    if name == "case_collision"     return .CaseCollision, true;
+    return cast(WarningSet) 0, false;
+}
+
+parseNoWarnings :: (c: *Checker, d: *Ast.Directive) -> WarningSet {
+    if d.Args.Count == 0  return ALL_WARNINGS;
+    set: WarningSet;
+    for arg: d.Args {
+        if arg.Kind != .BasicLit {
+            checkError(c, arg.Span, "'#no_warnings' expects a warning name string");
+            continue;
+        }
+        lit := cast(*Ast.BasicLit) arg;
+        if lit.TokKind != .String {
+            checkError(c, arg.Span, "'#no_warnings' expects a warning name string");
+            continue;
+        }
+        name, ok := unquoteString(lit.Text, TEMP);
+        if !ok {
+            checkError(c, arg.Span, "invalid string literal in '#no_warnings'");
+            continue;
+        }
+        kind, found := warningByName(name);
+        if found {
+            set = set | kind;
+        } else {
+            checkError(c, arg.Span, "unknown warning name '%' in '#no_warnings'", name);
+        }
+    }
+    return set;
+}
+
+warningSuppressed :: (c: *Checker, kind: WarningSet, suppressed: WarningSet) -> bool {
+    return c.Opts.NoWarnings || (cast(u32) (suppressed & kind) != 0);
+}
+
+emitWarning :: (c: *Checker, kind: WarningSet, span: Source.Span, format: string, args: ..Any) -> bool {
+    if c.Yielded || c.Speculative > 0  return false;
+    return emitWarningAt(c, kind, c.File, span, c.SuppressedWarnings, format, ..args);
+}
+
+emitWarningAt :: (c: *Checker, kind: WarningSet, file: *Source.SourceFile, span: Source.Span, suppressed: WarningSet, format: string, args: ..Any) -> bool {
+    if warningSuppressed(c, kind, suppressed)  return false;
+    sev := ifx c.Opts.WarningsAsErrors then Diag.Severity.Error else Diag.Severity.Warning;
+    Diag.addTagged(c.Diags, sev, file, span, warningTag(kind), format, ..args);
+    return true;
+}
+
+unwrapParens :: (n: *Ast.Node) -> *Ast.Node {
+    cur := n;
+    for cur != null && cur.Kind == .Paren {
+        cur = (cast(*Ast.Paren) cur).Expr;
+    }
+    return cur;
+}
+
+checkCaseCollision :: (c: *Checker, s: *Scope, e: *Entity, other: *Scope = null, sameFileOnly := false) {
+    if e == null || e.Name.Count == 0 || e.Name == "_"  return;
+    lower := toLowerAscii(e.Name, c.OutAlloc);
+    existing, hasExisting := HM.get(s.LowerEntities, lower);
+    if !hasExisting {
+        HM.set(s.LowerEntities, lower, e);
+    } else if existing.Name != e.Name {
+        if emitWarningAt(c, .CaseCollision, e.File, e.Span, e.SuppressedWarnings,
+                         "'%' differs only in casing from '%' in the same scope", e.Name, existing.Name) {
+            Diag.note(c.Diags, existing.File, existing.Span, "'%' is declared here", existing.Name);
+        }
+        return;
+    }
+    if other != null {
+        otherEnt, hasOther := HM.get(other.LowerEntities, lower);
+        if hasOther && otherEnt.Name != e.Name && (!sameFileOnly || otherEnt.File == e.File) {
+            if emitWarningAt(c, .CaseCollision, e.File, e.Span, e.SuppressedWarnings,
+                             "'%' differs only in casing from '%' in the same scope", e.Name, otherEnt.Name) {
+                Diag.note(c.Diags, otherEnt.File, otherEnt.Span, "'%' is declared here", otherEnt.Name);
+            }
+        }
+    }
+}
+
+checkShadowing :: (c: *Checker, e: *Entity) {
+    if e == null || e.Name == "_" || e.Implicit || c.Scope == null || c.Scope.Parent == null  return;
+    if c.ProcInfo == null  return;
+    // Check enclosing local scopes (stop before file/module scope).
+    cur := c.Scope.Parent;
+    for cur != null && cur.Module == null && cur.Parent != null {
+        prev, ok := HM.get(cur.Entities, e.Name);
+        if ok && prev != e && prev.Owner == c.ProcInfo.Lit {
+            if emitWarningAt(c, .Shadow, e.File, e.Span, e.SuppressedWarnings, "'%' shadows an outer declaration", e.Name) {
+                Diag.note(c.Diags, prev.File, prev.Span, "outer '%' is declared here", prev.Name);
+            }
+            return;
+        }
+        cur = cur.Parent;
+    }
+}
+
+checkUnusedExprStmt :: (c: *Checker, expr: *Ast.Node, x: *Operand) {
+    if x.Mode == .Invalid || x.Mode == .NoValue || x.Type == Types.tVoid  return;
+    if isCallLike(expr)  return;
+    emitWarning(c, .UnusedExpr, expr.Span, "expression result is unused");
+}
+
+isCallLike :: (n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .Call || n.Kind == .OrBranch  return true;
+    if n.Kind == .Paren  return isCallLike((cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        return d.Name == "run" || (d.Name == "force_inline" && d.Operand != null && isCallLike(d.Operand));
+    }
+    return false;
+}
+
+checkPostWarnings :: (c: *Checker) {
+    if c.Opts.NoWarnings || c.OutDiags.ErrorCount > 0  return;
+    savedDiags := c.Diags;
+    c.Diags = c.OutDiags;
+    defer c.Diags = savedDiags;
+
+    // Unused local variables and constants in checked procedures.
+    for p: c.Out.Procs {
+        if p.Module != null && p.Module.Implicit  continue;
+        for e: p.Locals {
+            if e.Used || e.Implicit || e.Name == "_"  continue;
+            if e.Kind == .Var {
+                emitWarningAt(c, .UnusedVar, e.File, e.Span, e.SuppressedWarnings, "unused variable '%'", e.Name);
+            } else if e.Kind == .Const {
+                emitWarningAt(c, .UnusedConst, e.File, e.Span, e.SuppressedWarnings, "unused constant '%'", e.Name);
+            }
+        }
+    }
+
+    // Unused bare imports.
+    for tr: c.TrackedImports {
+        if tr.Used || (tr.Module != null && tr.Module.Implicit)  continue;
+        emitWarningAt(c, .UnusedImport, tr.File, tr.Span, tr.Suppressed, "unused import '%'", tr.Target.Name);
+    }
+}

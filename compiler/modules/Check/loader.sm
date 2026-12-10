@@ -1,0 +1,899 @@
+// Module discovery, Prelude loading (Memory, Rand), #import, #load, #scope_file,
+// #module_parameters and #add_context via FileSystem (Apache 2.0 license, see LICENSE).
+
+MEMORY_MODULE :: "Memory";
+PRELUDE_DIR   :: "Prelude";
+
+Module :: struct {
+    Name:          string;
+    EntryPath:     string; // canonical path of the entry file
+    IsRoot:        bool;
+    Implicit:      bool;   // prelude module or a module imported by one
+    ExportScope:   *Scope;
+    LoadedFiles:   *HM.Map(string, bool);
+    OpenProducers: s64;
+    HasAddContext: bool;
+    SchemaEnums:   [] SchemaEnum;
+}
+
+ModuleParam :: struct {
+    Name:       string;
+    Span:       Source.Span;
+    File:       *Source.SourceFile;
+    Type:       *Types.Type;
+    HasDefault: bool;
+    DefaultVal: Types.ConstValue;
+}
+
+SchemaEnum :: struct {
+    Name: string;
+    Type: *Types.Type;
+}
+
+ModuleSchema :: struct {
+    Params:      [] ModuleParam;
+    EntryFile:   *Source.SourceFile;
+    SchemaEnums: [] SchemaEnum;
+}
+
+PendingImport :: struct {
+    Directive:     *Ast.Directive;
+    File:          *Source.SourceFile;
+    Scope:         *Scope;
+    Module:        *Module;
+    IsFilePrivate: bool;
+    Suppressed:    WarningSet;
+}
+
+PendingFile :: struct {
+    File:    *Source.SourceFile;
+    Root:    *Ast.File;
+    IsEntry: bool;
+}
+
+PendingIf :: struct {
+    Node:          *Ast.If;
+    File:          *Source.SourceFile;
+    Scope:         *Scope;
+    Module:        *Module;
+    IsFilePrivate: bool;
+    Suppressed:    WarningSet;
+}
+
+// Builds the module search path list:
+// 1. modules/ next to the entry program
+// 2. -module-path directories in order
+// 3. standard modules directory
+buildSearchPaths :: (c: *Checker, entryPath: string, opts: Options) -> [] string {
+    paths: [..] string;
+    paths.Allocator = c.ScratchAlloc;
+    seen := HM.create(string, bool, 8, c.ScratchAlloc);
+
+    addDir :: (c: *Checker, paths: *[..] string, seen: *HM.Map(string, bool), dir: string) {
+        if dir.Count == 0 || !fsIsDirectory(c.Fs, dir)  return;
+        key := canonicalPath(dir, c.ScratchAlloc);
+        if HM.contains(seen, key)  return;
+        HM.set(seen, key, true);
+        arrayAdd(paths, cloneString(dir, c.ScratchAlloc));
+    }
+
+    // 1. modules/ next to the program.
+    entryDir := dirOf(entryPath);
+    if entryDir.Count > 0 {
+        addDir(c, *paths, seen, joinPath(entryDir, "modules", TEMP));
+    } else {
+        addDir(c, *paths, seen, "modules");
+    }
+
+    // 2. Explicit module paths.
+    for dir: opts.ModulePaths {
+        addDir(c, *paths, seen, dir);
+    }
+
+    // 3. Standard modules directory.
+    if opts.StdModulesDir.Count > 0 {
+        addDir(c, *paths, seen, opts.StdModulesDir);
+    } else {
+        addDir(c, *paths, seen, "modules");
+    }
+
+    return paths[0..<paths.Count];
+}
+
+// Loads each module in the Prelude folder of the standard modules directory, Memory first.
+loadPreludeModules :: (c: *Checker, rootFile: *Source.SourceFile) {
+    preludeDir := "";
+    if c.Opts.StdModulesDir.Count > 0 {
+        cand := joinPath(c.Opts.StdModulesDir, PRELUDE_DIR, TEMP);
+        if fsIsDirectory(c.Fs, cand) {
+            c.PreludeRoot = cloneString(c.Opts.StdModulesDir, c.ScratchAlloc);
+            preludeDir = cloneString(cand, c.ScratchAlloc);
+        }
+    }
+    if preludeDir.Count == 0 {
+        cand := joinPath("modules", PRELUDE_DIR, TEMP);
+        if fsIsDirectory(c.Fs, cand) {
+            c.PreludeRoot = cloneString("modules", c.ScratchAlloc);
+            preludeDir = cloneString(cand, c.ScratchAlloc);
+        }
+    }
+    if preludeDir.Count == 0 {
+        Diag.error(c.OutDiags, rootFile, .{}, "cannot find the folder 'modules/Prelude' with the module 'Memory', which every program uses");
+        return;
+    }
+
+    names: [..] string;
+    names.Allocator = c.ScratchAlloc;
+    if c.Fs.ListDirectory != null {
+        entries, ok := c.Fs.ListDirectory(preludeDir, c.ScratchAlloc);
+        if ok {
+            for fi: entries {
+                if fi.IsDirectory {
+                    arrayAdd(*names, fi.Name);
+                } else if strEndsWith(fi.Name, ".sm") {
+                    arrayAdd(*names, fi.Name[0..<(fi.Name.Count - 3)]);
+                }
+            }
+        }
+    }
+
+    // Sort names with Memory first, then lexicographical.
+    for i: 1..<names.Count {
+        key := names[i];
+        j := i - 1;
+        for j >= 0 && preludeNameAfter(names[j], key) {
+            names[j + 1] = names[j];
+            j -= 1;
+        }
+        names[j + 1] = key;
+    }
+
+    if names.Count == 0 || names[0] != MEMORY_MODULE {
+        Diag.error(c.OutDiags, rootFile, .{}, "the folder '%' has no module 'Memory', which every program uses", preludeDir);
+        return;
+    }
+
+    savedPaths := c.SearchPaths;
+    oneDir := [1] string.[ preludeDir ];
+    c.SearchPaths = oneDir[0..<1];
+    defer c.SearchPaths = savedPaths;
+
+    emptyVals: [] Types.ConstValue;
+    for name: names {
+        path, isIface, found := findModuleEntry(c, name);
+        if !found || isIface  continue;
+        if canonicalPath(path, TEMP) == c.RootMod.EntryPath  continue;
+
+        file, canon, loadOk := loadSourceCached(c, path);
+        if !loadOk {
+            Diag.error(c.OutDiags, rootFile, .{}, "cannot read the prelude module '%' at '%'", name, path);
+            continue;
+        }
+        root := parseFileForCheck(c, file);
+        schema := extractModuleSchema(c, file, root);
+        HM.set(c.ModuleSchemas, canon, schema);
+        mod := newModule(c, name, canon, isRoot = false);
+        mod.Implicit = true;
+        mod.SchemaEnums = schema.SchemaEnums;
+        if name == MEMORY_MODULE  c.MemoryMod = mod;
+        arrayAdd(*c.PreludeMods, mod);
+        HM.set(c.ModuleCache, instanceKey(canon, schema.Params, emptyVals, c.ScratchAlloc), mod);
+        loadModule(c, mod, file, root, schema, emptyVals);
+        arrayAdd(*c.Universe.Imports, mod);
+    }
+}
+
+preludeNameAfter :: (a: string, b: string) -> bool {
+    if (a == MEMORY_MODULE) != (b == MEMORY_MODULE) {
+        return b == MEMORY_MODULE;
+    }
+    return strLess(b, a);
+}
+
+preludeModule :: (c: *Checker, name: string) -> *Module {
+    for m: c.PreludeMods {
+        if m.Name == name  return m;
+    }
+    return null;
+}
+
+importerImplicit :: (c: *Checker) -> bool {
+    return c.Module != null && c.Module.Implicit;
+}
+
+findImportEntry :: (c: *Checker, name: string) -> string, bool, bool {
+    if !importerImplicit(c) || c.PreludeRoot.Count == 0 {
+        return findModuleEntry(c, name);
+    }
+    savedPaths := c.SearchPaths;
+    oneDir := [1] string.[ c.PreludeRoot ];
+    c.SearchPaths = oneDir[0..<1];
+    defer c.SearchPaths = savedPaths;
+    return findModuleEntry(c, name);
+}
+
+importKey :: (c: *Checker, key: string) -> string {
+    if !importerImplicit(c)  return key;
+    return aprint(c.ScratchAlloc, "prelude|%", key);
+}
+
+// Finds the entry file for module name along the configured search paths.
+findModuleEntry :: (c: *Checker, name: string) -> string, bool, bool {
+    if name.Count == 0  return "", false, false;
+    base := baseOf(name);
+
+    for dir: c.SearchPaths {
+        // Single-file module: <dir>/<Name>.sm
+        single := joinPath(dir, tprint("%.sm", name), TEMP);
+        if fsIsRegularFile(c.Fs, single) {
+            return cloneString(single, c.ScratchAlloc), false, true;
+        }
+
+        // Folder module: <dir>/<Name>/<Name>.smi, <dir>/<Name>/Module.sm, or <dir>/<Name>/<Name>.sm
+        modDir := joinPath(dir, name, TEMP);
+        if !fsIsDirectory(c.Fs, modDir)  continue;
+
+        smi := joinPath(modDir, tprint("%.smi", base), TEMP);
+        if fsIsRegularFile(c.Fs, smi) {
+            return cloneString(smi, c.ScratchAlloc), true, true;
+        }
+        modSm := joinPath(modDir, "Module.sm", TEMP);
+        if fsIsRegularFile(c.Fs, modSm) {
+            return cloneString(modSm, c.ScratchAlloc), false, true;
+        }
+        namedSm := joinPath(modDir, tprint("%.sm", base), TEMP);
+        if fsIsRegularFile(c.Fs, namedSm) {
+            return cloneString(namedSm, c.ScratchAlloc), false, true;
+        }
+    }
+    return "", false, false;
+}
+
+loadSourceCached :: (c: *Checker, path: string) -> *Source.SourceFile, string, bool {
+    canon := canonicalPath(path, c.OutAlloc);
+    existing, hasExisting := HM.get(c.SourceFiles, canon);
+    if hasExisting  return existing, canon, true;
+
+    loaded, ok := fsLoadSource(c.Fs, path, c.OutAlloc);
+    if !ok  return null, canon, false;
+
+    HM.set(c.SourceFiles, canon, loaded);
+    return loaded, canon, true;
+}
+
+parseFileForCheck :: (c: *Checker, file: *Source.SourceFile) -> *Ast.File {
+    tokens := Lexer.tokenize(file, c.Diags, c.OutAlloc);
+    return Parser.parseTokens(file, tokens, c.Diags, c.OutAlloc);
+}
+
+newModule :: (c: *Checker, name: string, entryPath: string, isRoot: bool) -> *Module {
+    m := new(Module, c.OutAlloc);
+    m.Name        = cloneString(name, c.OutAlloc);
+    m.EntryPath   = entryPath;
+    m.IsRoot      = isRoot;
+    m.ExportScope = newScope(c, c.Universe);
+    m.LoadedFiles = HM.create(string, bool, 8, c.OutAlloc);
+    return m;
+}
+
+// Loads all files of mod (entry file + transitive #loads) and schedules top-level tasks.
+loadModule :: (c: *Checker, mod: *Module, entryFile: *Source.SourceFile, entryRoot: *Ast.File, schema: ModuleSchema, paramValues: [] Types.ConstValue) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    // Bind module parameters as resolved constants in the module's export scope.
+    for p, i: schema.Params {
+        e := new(Entity, c.OutAlloc);
+        e.Kind   = .Const;
+        e.State  = .Resolved;
+        e.Name   = p.Name;
+        e.Span   = p.Span;
+        e.File   = p.File;
+        e.Module = mod;
+        e.Type   = p.Type;
+        e.Value  = ifx i < paramValues.Count then paramValues[i] else p.DefaultVal;
+        HM.set(mod.ExportScope.Entities, e.Name, e);
+        checkCaseCollision(c, mod.ExportScope, e);
+    }
+
+    queue: [..] PendingFile;
+    queue.Allocator = c.ScratchAlloc;
+    entryCanon := canonicalPath(entryFile.Path, c.OutAlloc);
+    HM.set(mod.LoadedFiles, entryCanon, true);
+    arrayAdd(*queue, PendingFile.{ File = entryFile, Root = entryRoot, IsEntry = true });
+
+    drainLoadedFiles(c, mod, *queue);
+}
+
+drainLoadedFiles :: (c: *Checker, mod: *Module, queue: *[..] PendingFile) {
+    head: s64 = 0;
+    for head < queue.*.Count {
+        item := queue.*[head];
+        head += 1;
+
+        root := item.Root;
+        if root == null {
+            root = parseFileForCheck(c, item.File);
+        }
+
+        fscope := newScope(c, c.Universe);
+        fscope.Module = mod;
+        if mod.IsRoot && item.IsEntry && c.RootFileScope == null {
+            c.RootFileScope = fscope;
+        }
+
+        c.File       = item.File;
+        c.FileScope  = fscope;
+        c.Scope      = fscope;
+        c.Module     = mod;
+        c.ProcInfo   = null;
+        c.LoopDepth  = 0;
+        c.DeferDepth = 0;
+
+        inFileScope := false;
+        fileSuppressed: WarningSet;
+        processFileStmts(c, root.Stmts, mod, fscope, item.IsEntry, false, *inFileScope, *fileSuppressed, queue);
+    }
+}
+
+processFileStmts :: (c: *Checker, stmts: [] *Ast.Node, mod: *Module, fscope: *Scope, isEntry: bool, inStaticIf: bool, inFileScope: *bool, fileSuppressed: *WarningSet, queue: *[..] PendingFile) {
+    savedSuppressed := c.SuppressedWarnings;
+    savedFile       := c.File;
+    defer {
+        c.SuppressedWarnings = savedSuppressed;
+        c.File = savedFile;
+    }
+
+    for stmt: stmts {
+        c.SuppressedWarnings = fileSuppressed.*;
+        c.File = savedFile;
+        if stmt.Kind == {
+            case .Decl;
+                declareTopLevel(c, cast(*Ast.Decl) stmt, mod, fscope, inFileScope.*, inStaticIf);
+            case .If;
+                s := cast(*Ast.If) stmt;
+                if s.IsStatic {
+                    if s.Cond != null && s.Cond.Kind == .Switch {
+                        checkError(c, stmt.Span, "a static switch is not supported");
+                    } else {
+                        enqueueStaticIf(c, PendingIf.{
+                            Node          = s,
+                            File          = c.File,
+                            Scope         = fscope,
+                            Module        = mod,
+                            IsFilePrivate = inFileScope.*,
+                            Suppressed    = fileSuppressed.*,
+                        });
+                    }
+                } else {
+                    checkError(c, stmt.Span, "only declarations can be at file scope");
+                }
+            case .Directive;
+                d := cast(*Ast.Directive) stmt;
+                if d.Name == "scope_file" {
+                    inFileScope.* = true;
+                } else if d.Name == "scope_export" {
+                    inFileScope.* = false;
+                } else if d.Name == "no_warnings" {
+                    extra := parseNoWarnings(c, d);
+                    if d.Operand == null {
+                        fileSuppressed.* = fileSuppressed.* | extra;
+                    } else {
+                        prev := fileSuppressed.*;
+                        fileSuppressed.* = fileSuppressed.* | extra;
+                        one := [1] *Ast.Node.[ d.Operand ];
+                        processFileStmts(c, one[0..<1], mod, fscope, isEntry, inStaticIf, inFileScope, fileSuppressed, queue);
+                        fileSuppressed.* = prev;
+                    }
+                } else if d.Name == "module_parameters" {
+                    if inStaticIf {
+                        checkError(c, d.Span, "#module_parameters cannot be inside '#if'");
+                    } else if !isEntry {
+                        checkError(c, d.Span, "#module_parameters is only allowed in the module's entry file");
+                    }
+                } else if d.Name == "load" {
+                    handleLoad(c, d, mod, queue);
+                } else if d.Name == "add_context" {
+                    collectAddContext(c, d, mod, fscope);
+                } else if d.Name == "assert" {
+                    enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                } else {
+                    checkError(c, stmt.Span, "'#%' is not allowed at file scope", d.Name);
+                }
+            case .ExprStmt;
+                es := cast(*Ast.ExprStmt) stmt;
+                if es.Expr != null && es.Expr.Kind == .Directive {
+                    d := cast(*Ast.Directive) es.Expr;
+                    if d.Name == "import" {
+                        enqueueBareImport(c, PendingImport.{
+                            Directive     = d,
+                            File          = c.File,
+                            Scope         = fscope,
+                            Module        = mod,
+                            IsFilePrivate = inFileScope.*,
+                            Suppressed    = fileSuppressed.*,
+                        });
+                    } else if d.Name == "run" {
+                        enqueueRunStmt(c, PendingRun.{ Directive = d, File = c.File, Scope = fscope, Module = mod, Suppressed = fileSuppressed.* });
+                    } else {
+                        checkError(c, stmt.Span, "only declarations can be at file scope");
+                    }
+                } else {
+                    checkError(c, stmt.Span, "only declarations can be at file scope");
+                }
+            case .Bad;
+            case;
+                checkError(c, stmt.Span, "only declarations can be at file scope");
+        }
+    }
+}
+
+declareTopLevel :: (c: *Checker, d: *Ast.Decl, mod: *Module, fscope: *Scope, inFileScope: bool, inStaticIf: bool) {
+    entities := declareDecl(c, d, add = false, topLevel = true);
+    for e: entities {
+        if e == null  continue;
+        e.File          = c.File;
+        e.Scope         = fscope;
+        e.Module        = mod;
+        e.IsFilePrivate = inFileScope;
+        e.InStaticIf    = inStaticIf;
+
+        if e.Name != "_" {
+            key := scopeKey(e);
+            if inFileScope {
+                existed := HM.contains(fscope.Entities, key);
+                expEnt, expExists := HM.get(mod.ExportScope.Entities, key);
+                if expExists && expEnt.File == c.File && !(isOverloadable(expEnt) && isOverloadable(e)) {
+                    checkError(c, e.Span, "'%' is declared more than once in this file", e.Name);
+                } else if !addToScopeMap(c, fscope.Entities, e) {
+                    checkError(c, e.Span, "'%' is declared more than once in this file", e.Name);
+                } else if !existed {
+                    checkCaseCollision(c, fscope, e, mod.ExportScope, sameFileOnly = true);
+                }
+            } else {
+                existed := HM.contains(mod.ExportScope.Entities, key);
+                privEnt, privExists := HM.get(fscope.Entities, key);
+                if privExists && !(isOverloadable(privEnt) && isOverloadable(e)) {
+                    checkError(c, e.Span, "'%' is declared more than once in this file", e.Name);
+                } else if !addToScopeMap(c, mod.ExportScope.Entities, e) {
+                    checkError(c, e.Span, "'%' is declared more than once in this scope", e.Name);
+                } else if !existed {
+                    checkCaseCollision(c, mod.ExportScope, e, fscope);
+                }
+            }
+        }
+        arrayAdd(*c.AllTopDecls, e);
+        enqueueTopDecl(c, e);
+    }
+}
+
+extractStringLit :: (c: *Checker, n: *Ast.Node, what: string) -> string, bool {
+    if n == null  return "", false;
+    if n.Kind != .BasicLit {
+        if n.Kind != .Bad {
+            checkError(c, n.Span, "% expects a string literal", what);
+        }
+        return "", false;
+    }
+    lit := cast(*Ast.BasicLit) n;
+    if lit.TokKind != .String && lit.TokKind != .RawString {
+        checkError(c, n.Span, "% expects a string literal", what);
+        return "", false;
+    }
+    if lit.TokKind == .RawString  return lit.Text, true;
+    val, ok := unquoteString(lit.Text, c.OutAlloc);
+    if !ok {
+        checkError(c, n.Span, "invalid escape sequence in the string");
+        return "", false;
+    }
+    return val, true;
+}
+
+handleLoad :: (c: *Checker, d: *Ast.Directive, mod: *Module, queue: *[..] PendingFile) {
+    relPath, ok := extractStringLit(c, d.Operand, "#load");
+    if !ok  return;
+    if relPath.Count == 0 {
+        checkError(c, d.Operand.Span, "#load path cannot be empty");
+        return;
+    }
+
+    targetPath := relPath;
+    if !isAbsPath(relPath) {
+        curDir := dirOf(c.File.Path);
+        if curDir.Count > 0 {
+            targetPath = joinPath(curDir, relPath, TEMP);
+        }
+    }
+
+    canon := canonicalPath(targetPath, c.OutAlloc);
+    if HM.contains(mod.LoadedFiles, canon)  return;
+
+    loaded, _, loadOk := loadSourceCached(c, targetPath);
+    if !loadOk {
+        checkError(c, d.Span, "cannot load '%'", relPath);
+        return;
+    }
+    HM.set(mod.LoadedFiles, canon, true);
+    arrayAdd(queue, PendingFile.{ File = loaded, IsEntry = false });
+}
+
+extractModuleSchema :: (c: *Checker, entryFile: *Source.SourceFile, root: *Ast.File) -> ModuleSchema {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File       = entryFile;
+    c.FileScope  = c.Universe;
+    c.Scope      = c.Universe;
+    c.Module     = null;
+    c.ProcInfo   = null;
+    c.LoopDepth  = 0;
+    c.DeferDepth = 0;
+
+    // Pre-check top-level enum declarations so #module_parameters can use them.
+    schemaScope := newScope(c, c.Universe);
+    schemaEnums: [..] SchemaEnum;
+    schemaEnums.Allocator = c.ScratchAlloc;
+
+    for stmt: root.Stmts {
+        if stmt.Kind != .Decl  continue;
+        decl := cast(*Ast.Decl) stmt;
+        if !decl.IsConstant || decl.Names.Count != 1 || decl.Type != null || decl.Values.Count != 1  continue;
+        if decl.Values[0].Kind != .EnumType || decl.Names[0].Kind != .Ident  continue;
+        ident := cast(*Ast.Ident) decl.Names[0];
+        if HM.contains(schemaScope.Entities, ident.Name)  continue;
+
+        savedErrs := c.Diags.ErrorCount;
+        savedCount := c.Diags.List.Count;
+        t := checkEnumType(c, cast(*Ast.EnumType) decl.Values[0], ident.Name);
+        if c.Yielded || c.Diags.ErrorCount > savedErrs || t.Kind != .Enum {
+            Diag.truncate(c.Diags, savedCount, savedErrs);
+            c.Yielded = false;
+            continue;
+        }
+        e := new(Entity, c.OutAlloc);
+        e.Kind  = .Type;
+        e.Name  = ident.Name;
+        e.Type  = t;
+        e.State = .Resolved;
+        e.File  = entryFile;
+        e.Span  = ident.Span;
+        HM.set(schemaScope.Entities, ident.Name, e);
+        arrayAdd(*schemaEnums, SchemaEnum.{ Name = ident.Name, Type = t });
+    }
+
+    c.Scope = schemaScope;
+    params: [..] ModuleParam;
+    params.Allocator = c.ScratchAlloc;
+    foundDir := false;
+
+    for stmt: root.Stmts {
+        if stmt.Kind != .Directive  continue;
+        d := cast(*Ast.Directive) stmt;
+        if d.Name != "module_parameters"  continue;
+        if foundDir {
+            checkError(c, d.Span, "#module_parameters can only appear once per module");
+            continue;
+        }
+        foundDir = true;
+        checkParamFields(c, entryFile, d.Params, *params);
+    }
+
+    return .{
+        Params      = params[0..<params.Count],
+        EntryFile   = entryFile,
+        SchemaEnums = schemaEnums[0..<schemaEnums.Count],
+    };
+}
+
+checkParamFields :: (c: *Checker, file: *Source.SourceFile, fields: [] *Ast.Field, params: *[..] ModuleParam) {
+    for f: fields {
+        if f.IsPoly || f.IsUsing {
+            checkError(c, f.Span, "this kind of module parameter is not supported");
+            continue;
+        }
+        if f.Name == null  continue;
+
+        dup := false;
+        for prev: params.* {
+            if prev.Name == f.Name.Name {
+                checkError(c, f.Name.Span, "the module parameter '%' is declared more than once", f.Name.Name);
+                dup = true;
+                break;
+            }
+        }
+        if dup  continue;
+
+        mp := ModuleParam.{
+            Name = f.Name.Name,
+            Span = f.Name.Span,
+            File = file,
+            Type = Types.tInvalid,
+        };
+
+        if f.Type == null {
+            if f.DefaultValue == null {
+                checkError(c, f.Span, "module parameter '%' needs a type or a default value", f.Name.Name);
+                arrayAdd(params, mp);
+                continue;
+            }
+            op := checkExpr(c, f.DefaultValue, null);
+            if op.Mode == .Invalid {
+                arrayAdd(params, mp);
+                continue;
+            }
+            if op.Mode != .Const {
+                checkError(c, f.DefaultValue.Span, "the default value of a module parameter must be a constant");
+                arrayAdd(params, mp);
+                continue;
+            }
+            if op.Type.Kind == .UntypedNull {
+                checkError(c, f.DefaultValue.Span, "module parameter '%' cannot default to null", f.Name.Name);
+                arrayAdd(params, mp);
+                continue;
+            }
+            finalize(c, *op, f.DefaultValue);
+            if !isConstParamType(op.Type) {
+                checkError(c, f.DefaultValue.Span, "module parameter '%' of type % is not supported yet", f.Name.Name, typeName(op.Type));
+                arrayAdd(params, mp);
+                continue;
+            }
+            mp.Type       = op.Type;
+            mp.HasDefault = true;
+            mp.DefaultVal = op.Value;
+        } else {
+            pt := checkType(c, f.Type);
+            if pt.Kind != .Invalid && !isConstParamType(pt) {
+                checkError(c, f.Type.Span, "module parameter '%' of type % is not supported yet", f.Name.Name, typeName(pt));
+                pt = Types.tInvalid;
+            }
+            mp.Type = pt;
+            if f.DefaultValue != null {
+                op := checkExpr(c, f.DefaultValue, pt);
+                if op.Mode != .Invalid {
+                    if op.Mode != .Const {
+                        checkError(c, f.DefaultValue.Span, "the default value of a module parameter must be a constant");
+                    } else if pt.Kind != .Invalid && convert(c, *op, pt, f.DefaultValue) {
+                        mp.HasDefault = true;
+                        mp.DefaultVal = op.Value;
+                    }
+                }
+            }
+        }
+        arrayAdd(params, mp);
+    }
+}
+
+isConstParamType :: (t: *Types.Type) -> bool {
+    return t.Kind == .Int || t.Kind == .Float || t.Kind == .Bool || t.Kind == .String || t.Kind == .Enum;
+}
+
+// Resolves #import "X" or #import "X"(P = v) and returns the module instance.
+resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
+    modName, ok := extractStringLit(c, d.Operand, "#import");
+    if !ok  return null;
+    if modName.Count == 0 {
+        checkError(c, d.Operand.Span, "#import module name cannot be empty");
+        return null;
+    }
+
+    entryPath, isIface, found := findImportEntry(c, modName);
+    if !found {
+        m := preludeModule(c, modName);
+        if m != null  return m;
+        checkError(c, d.Span, "cannot find module '%'", modName);
+        return null;
+    }
+    if isIface {
+        checkError(c, d.Span, "interface import '%' is not implemented yet", modName);
+        return null;
+    }
+
+    entryFile, canon, loadOk := loadSourceCached(c, entryPath);
+    if !loadOk {
+        checkError(c, d.Span, "cannot read module '%'", modName);
+        return null;
+    }
+
+    schema, hasSchema := HM.get(c.ModuleSchemas, canon);
+    firstRoot: *Ast.File;
+    if !hasSchema {
+        savedDiags := c.Diags;
+        c.Diags = c.OutDiags;
+        firstRoot = parseFileForCheck(c, entryFile);
+        schema = extractModuleSchema(c, entryFile, firstRoot);
+        c.Diags = savedDiags;
+        HM.set(c.ModuleSchemas, canon, schema);
+    }
+
+    paramValues, argsOk := checkImportArgs(c, d, modName, schema);
+    if c.Yielded || !argsOk  return null;
+
+    key := importKey(c, instanceKey(canon, schema.Params, paramValues, c.ScratchAlloc));
+    if d.Flag {
+        cached, exists := HM.get(c.DistinctImports, d);
+        if exists  return cached;
+    } else {
+        cached, exists := HM.get(c.ModuleCache, key);
+        if exists  return cached;
+    }
+
+    if c.ImportDepth >= MAX_IMPORT_DEPTH {
+        checkError(c, d.Span, "module import depth limit exceeded while importing '%'", modName);
+        return null;
+    }
+
+    mod := newModule(c, modName, canon, isRoot = false);
+    mod.Implicit    = importerImplicit(c);
+    mod.SchemaEnums = schema.SchemaEnums;
+    if d.Flag {
+        HM.set(c.DistinctImports, d, mod);
+    } else {
+        HM.set(c.ModuleCache, key, mod);
+    }
+
+    c.ImportDepth += 1;
+    defer c.ImportDepth -= 1;
+
+    savedDiags := c.Diags;
+    c.Diags = c.OutDiags;
+    defer c.Diags = savedDiags;
+    loadModule(c, mod, entryFile, firstRoot, schema, paramValues);
+    return mod;
+}
+
+checkImportArgs :: (c: *Checker, d: *Ast.Directive, modName: string, schema: ModuleSchema) -> [] Types.ConstValue, bool {
+    nparams := schema.Params.Count;
+    values   := newArray(nparams, Types.ConstValue, c.ScratchAlloc);
+    assigned := newArray(nparams, bool, TEMP);
+    allOk    := true;
+
+    seenNamed := false;
+    posIdx: s64 = 0;
+
+    for arg: d.Args {
+        if arg.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) arg;
+            seenNamed = true;
+            if fv.Name.Kind != .Ident {
+                checkError(c, fv.Name.Span, "expected a module parameter name");
+                checkExpr(c, fv.Value, null);
+                allOk = false;
+                continue;
+            }
+            argIdent := cast(*Ast.Ident) fv.Name;
+            idx: s64 = -1;
+            for p, i: schema.Params {
+                if p.Name == argIdent.Name {
+                    idx = i;
+                    break;
+                }
+            }
+            if idx < 0 {
+                checkError(c, argIdent.Span, "module '%' has no parameter '%'", modName, argIdent.Name);
+                checkExpr(c, fv.Value, null);
+                allOk = false;
+                continue;
+            }
+            if assigned[idx] {
+                checkError(c, argIdent.Span, "module parameter '%' is given more than once", argIdent.Name);
+                checkExpr(c, fv.Value, null);
+                allOk = false;
+                continue;
+            }
+            val, vok := checkModuleArgValue(c, fv.Value, schema.Params[idx]);
+            if c.Yielded {
+                empty: [] Types.ConstValue;
+                return empty, false;
+            }
+            assigned[idx] = true;
+            if vok  values[idx] = val;
+            else    allOk = false;
+            continue;
+        }
+
+        if arg.Kind == .Spread {
+            checkError(c, arg.Span, "a spread argument is not supported");
+            allOk = false;
+            continue;
+        }
+
+        if seenNamed {
+            checkError(c, arg.Span, "a positional argument cannot follow a named argument");
+            checkExpr(c, arg, null);
+            allOk = false;
+            continue;
+        }
+        if posIdx >= nparams {
+            if nparams == 0 {
+                checkError(c, arg.Span, "module '%' takes no parameters", modName);
+            } else {
+                checkError(c, arg.Span, "too many arguments for module '%': expected at most %, found %", modName, nparams, d.Args.Count);
+            }
+            checkExpr(c, arg, null);
+            allOk = false;
+            continue;
+        }
+        val, vok := checkModuleArgValue(c, arg, schema.Params[posIdx]);
+        if c.Yielded {
+            empty: [] Types.ConstValue;
+            return empty, false;
+        }
+        assigned[posIdx] = true;
+        if vok  values[posIdx] = val;
+        else    allOk = false;
+        posIdx += 1;
+    }
+
+    for p, i: schema.Params {
+        if !assigned[i] {
+            if p.HasDefault {
+                values[i] = p.DefaultVal;
+            } else if p.Type.Kind == .Invalid {
+                allOk = false;
+            } else {
+                checkError(c, d.Span, "missing required module parameter '%'", p.Name);
+                allOk = false;
+            }
+        }
+    }
+    return values, allOk;
+}
+
+checkModuleArgValue :: (c: *Checker, node: *Ast.Node, param: ModuleParam) -> Types.ConstValue, bool {
+    if param.Type.Kind == .Invalid {
+        checkExpr(c, node, null);
+        return .{}, false;
+    }
+    op := checkExpr(c, node, param.Type);
+    if c.Yielded || op.Mode == .Invalid  return .{}, false;
+    if op.Mode == .Const {
+        if !convert(c, *op, param.Type, node)  return .{}, false;
+        return op.Value, true;
+    }
+    checkError(c, node.Span, "a module parameter argument must be a constant");
+    return .{}, false;
+}
+
+instanceKey :: (canon: string, params: [] ModuleParam, values: [] Types.ConstValue, allocator: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, canon.Count + 32, allocator);
+    builderAppend(*b, canon);
+    builderAppendByte(*b, 0);
+    for p, i: params {
+        v := values[i];
+        if v.Kind == {
+            case .Int;
+                builderAppend(*b, "i:");
+                Types.s128Write(*b, v.IntVal);
+                formatToBuilder(*b, ":%", p.Type.Name);
+            case .Float;
+                f := v.FloatVal;
+                bits := (cast(*u64) *f).*;
+                formatToBuilder(*b, "f:%:%", bits, p.Type.Name);
+            case .Bool;
+                formatToBuilder(*b, "b:%", ifx v.BoolVal then 1 else 0);
+            case .String;
+                formatToBuilder(*b, "s:%:%", v.StringVal.Count, v.StringVal);
+            case;
+        }
+        builderAppendByte(*b, 0);
+    }
+    return builderStringView(*b);
+}
+
+collectAddContext :: (c: *Checker, d: *Ast.Directive, mod: *Module, fscope: *Scope) {
+    decl: *Ast.Decl;
+    if d.Operand != null && d.Operand.Kind == .Decl {
+        decl = cast(*Ast.Decl) d.Operand;
+    }
+    if decl == null || decl.IsConstant {
+        checkError(c, d.Span, "#add_context needs a field declaration: '#add_context name: T = default;'");
+        return;
+    }
+    if c.ContextQueued {
+        checkError(c, d.Span, "#add_context comes after the Context type is complete");
+        return;
+    }
+    mod.HasAddContext = true;
+    arrayAdd(*c.AddContexts, PendingAddContext.{ Directive = d, Decl = decl, File = c.File, Scope = fscope, Module = mod });
+}

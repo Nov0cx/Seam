@@ -1,0 +1,214 @@
+// Path normalization and FileSystem interface adapter for Check (Apache 2.0 license, see LICENSE).
+
+FsDirEntry :: struct {
+    Name:        string;
+    IsDirectory: bool;
+}
+
+// Type-erased FileSystem operations created from any `$FS: #interface "FileSystem"`.
+FsHooks :: struct {
+    Exists:         (path: string) -> bool, bool;
+    ReadEntireFile: (path: string, allocator: Allocator) -> [] u8, bool;
+    ListDirectory:  (path: string, allocator: Allocator) -> [] FsDirEntry, bool;
+}
+
+// Builds FsHooks from a static FileSystem interface instance (OS, Memory, etc.).
+makeFsHooks :: ($FS: #interface "FileSystem") -> FsHooks {
+    existsFn :: (path: string) -> bool, bool {
+        ok, isDir := FS.exists(path);
+        return ok, isDir;
+    }
+
+    readFn :: (path: string, allocator: Allocator) -> [] u8, bool {
+        data, err := FS.readEntireFile(path, allocator);
+        return data, err == .None;
+    }
+
+    listFn :: (path: string, allocator: Allocator) -> [] FsDirEntry, bool {
+        entries, err := FS.listDirectory(path, allocator);
+        if err != .None {
+            empty: [] FsDirEntry;
+            return empty, false;
+        }
+        out := newArray(entries.Count, FsDirEntry, allocator);
+        for e, i: entries {
+            out[i] = .{ Name = e.Name, IsDirectory = e.IsDirectory };
+        }
+        if entries.Data != null {
+            free(entries.Data, entries.Count * sizeOf(FS.DirEntry), allocator);
+        }
+        return out, true;
+    }
+
+    return .{
+        Exists         = existsFn,
+        ReadEntireFile = readFn,
+        ListDirectory  = listFn,
+    };
+}
+
+fsIsDirectory :: (fs: FsHooks, path: string) -> bool {
+    if fs.Exists == null || path.Count == 0  return false;
+    ok, isDir := fs.Exists(path);
+    return ok && isDir;
+}
+
+fsIsRegularFile :: (fs: FsHooks, path: string) -> bool {
+    if fs.Exists == null || path.Count == 0  return false;
+    ok, isDir := fs.Exists(path);
+    return ok && !isDir;
+}
+
+fsLoadSource :: (fs: FsHooks, path: string, allocator: Allocator) -> *Source.SourceFile, bool {
+    if fs.ReadEntireFile == null  return null, false;
+    data, ok := fs.ReadEntireFile(path, allocator);
+    if !ok  return null, false;
+    file := Source.makeFile(cloneString(path, allocator), cast(string) data, allocator);
+    file.OwnsText = true;
+    return file, true;
+}
+
+isPathSep :: (ch: u8) -> bool {
+    return ch == 47 || ch == 92; // '/' or '\'
+}
+
+isAbsPath :: (path: string) -> bool {
+    if path.Count == 0  return false;
+    if isPathSep(path[0])  return true;
+    if path.Count >= 2 && path[1] == 58  return true; // drive letter ':'
+    return false;
+}
+
+// Normalizes separators to '/', collapses '.' and '..' segments, and strips trailing '/'.
+normalizePath :: (path: string, allocator := context.Allocator) -> string {
+    if path.Count == 0  return cloneString("", allocator);
+
+    // Preserve leading drive prefix (e.g. "d:") or leading '/'.
+    prefix := "";
+    start: s64 = 0;
+    isRooted := false;
+    if path.Count >= 2 && path[1] == 58 {
+        prefix = path[0..<2];
+        start = 2;
+        if start < path.Count && isPathSep(path[start]) {
+            isRooted = true;
+            start += 1;
+        }
+    } else if isPathSep(path[0]) {
+        isRooted = true;
+        start = 1;
+    }
+
+    segs: [..] string;
+    segs.Allocator = TEMP;
+
+    i := start;
+    for i < path.Count {
+        for i < path.Count && isPathSep(path[i])  i += 1;
+        if i >= path.Count  break;
+        segStart := i;
+        for i < path.Count && !isPathSep(path[i])  i += 1;
+        seg := path[segStart..<i];
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segs.Count > 0 && segs[segs.Count - 1] != ".." {
+                segs.Count -= 1;
+            } else if !isRooted {
+                arrayAdd(*segs, seg);
+            }
+            continue;
+        }
+        arrayAdd(*segs, seg);
+    }
+
+    b: StringBuilder;
+    builderInit(*b, path.Count + 4, allocator);
+    if prefix.Count > 0  builderAppend(*b, prefix);
+    if isRooted          builderAppendByte(*b, 47); // '/'
+    for seg, idx: segs {
+        if idx > 0  builderAppendByte(*b, 47);
+        builderAppend(*b, seg);
+    }
+    if b.Buffer.Count == 0  return cloneString(".", allocator);
+    return builderStringView(*b);
+}
+
+// Canonical key for deduplicating file paths (case-insensitive on Windows).
+canonicalPath :: (path: string, allocator := context.Allocator) -> string {
+    norm := normalizePath(path, TEMP);
+    #if OS == .Windows {
+        return toLowerAscii(norm, allocator);
+    } else {
+        return cloneString(norm, allocator);
+    }
+}
+
+// Directory part of path, or "" if path has no separator.
+dirOf :: (path: string) -> string {
+    i := path.Count - 1;
+    for i >= 0 {
+        if isPathSep(path[i]) {
+            if i == 0  return path[0..<1];
+            return path[0..<i];
+        }
+        i -= 1;
+    }
+    return "";
+}
+
+// Base filename part of path.
+baseOf :: (path: string) -> string {
+    i := path.Count - 1;
+    for i >= 0 {
+        if isPathSep(path[i]) {
+            return path[(i + 1)..<path.Count];
+        }
+        i -= 1;
+    }
+    return path;
+}
+
+// Joins two path segments with '/' and normalizes the result.
+joinPath :: (a: string, b: string, allocator := context.Allocator) -> string {
+    if a.Count == 0  return normalizePath(b, allocator);
+    if b.Count == 0  return normalizePath(a, allocator);
+    sb: StringBuilder;
+    builderInit(*sb, a.Count + b.Count + 2, TEMP);
+    builderAppend(*sb, a);
+    if !isPathSep(a[a.Count - 1])  builderAppendByte(*sb, 47);
+    builderAppend(*sb, b);
+    return normalizePath(builderStringView(*sb), allocator);
+}
+
+cloneString :: (s: string, allocator := context.Allocator) -> string {
+    if s.Count == 0  return "";
+    buf := newArray(s.Count, u8, allocator);
+    for i: 0..<s.Count  buf[i] = s[i];
+    return cast(string) buf;
+}
+
+toLowerAscii :: (s: string, allocator := context.Allocator) -> string {
+    if s.Count == 0  return "";
+    buf := newArray(s.Count, u8, allocator);
+    for i: 0..<s.Count {
+        ch := s[i];
+        if ch >= 65 && ch <= 90  ch += 32; // 'A'..'Z' -> 'a'..'z'
+        buf[i] = ch;
+    }
+    return cast(string) buf;
+}
+
+strEndsWith :: (s: string, suffix: string) -> bool {
+    if s.Count < suffix.Count  return false;
+    return s[(s.Count - suffix.Count)..<s.Count] == suffix;
+}
+
+strLess :: (a: string, b: string) -> bool {
+    n := ifx a.Count < b.Count then a.Count else b.Count;
+    for i: 0..<n {
+        if a[i] != b[i]  return a[i] < b[i];
+    }
+    return a.Count < b.Count;
+}

@@ -1,0 +1,487 @@
+// Literal parsing, constant folding, integer range checks and implicit conversions
+// (Apache 2.0 license, see LICENSE).
+
+// Parses an integer literal token (decimal, 0x hex, 0b binary, 0o octal, with '_' separators).
+parseIntLit :: (text: string) -> Types.S128, bool {
+    if text.Count == 0  return .{}, false;
+    base: u64 = 10;
+    i: s64 = 0;
+    if text.Count >= 2 && text[0] == 48 { // '0'
+        ch := text[1];
+        if ch == 120 || ch == 88 { // 'x' or 'X'
+            base = 16;
+            i = 2;
+        } else if ch == 98 || ch == 66 { // 'b' or 'B'
+            base = 2;
+            i = 2;
+        } else if ch == 111 || ch == 79 { // 'o' or 'O'
+            base = 8;
+            i = 2;
+        }
+    }
+    val: Types.S128;
+    base128 := Types.s128FromU64(base);
+    hasDigit := false;
+    for i < text.Count {
+        ch := text[i];
+        i += 1;
+        if ch == 95  continue; // '_'
+        digit: u64 = 0;
+        if ch >= 48 && ch <= 57 {
+            digit = cast(u64) (ch - 48);
+        } else if ch >= 97 && ch <= 102 {
+            digit = cast(u64) (ch - 97 + 10);
+        } else if ch >= 65 && ch <= 70 {
+            digit = cast(u64) (ch - 65 + 10);
+        } else {
+            return .{}, false;
+        }
+        if digit >= base  return .{}, false;
+        hasDigit = true;
+        next := Types.s128Add(Types.s128Mul(val, base128), Types.s128FromU64(digit));
+        // Overflow past positive 128-bit signed range.
+        if Types.s128IsNeg(next)  return .{}, false;
+        val = next;
+    }
+    return val, hasDigit;
+}
+
+// Parses a floating-point literal token (decimal with optional fraction/exponent and '_' separators).
+parseFloatLit :: (text: string) -> f64, bool {
+    if text.Count == 0  return 0.0, false;
+    i: s64 = 0;
+    intPart: f64 = 0.0;
+    hasDigits := false;
+    for i < text.Count {
+        ch := text[i];
+        if ch == 95 { i += 1; continue; }
+        if ch >= 48 && ch <= 57 {
+            intPart = intPart * 10.0 + cast(f64) (ch - 48);
+            hasDigits = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    fracPart: f64 = 0.0;
+    fracScale: f64 = 0.1;
+    if i < text.Count && text[i] == 46 { // '.'
+        i += 1;
+        for i < text.Count {
+            ch := text[i];
+            if ch == 95 { i += 1; continue; }
+            if ch >= 48 && ch <= 57 {
+                fracPart += cast(f64) (ch - 48) * fracScale;
+                fracScale *= 0.1;
+                hasDigits = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if !hasDigits  return 0.0, false;
+    val := intPart + fracPart;
+    if i < text.Count && (text[i] == 101 || text[i] == 69) { // 'e' or 'E'
+        i += 1;
+        expNeg := false;
+        if i < text.Count && (text[i] == 43 || text[i] == 45) {
+            expNeg = text[i] == 45;
+            i += 1;
+        }
+        exp: s64 = 0;
+        hasExp := false;
+        for i < text.Count {
+            ch := text[i];
+            if ch == 95 { i += 1; continue; }
+            if ch >= 48 && ch <= 57 {
+                if exp < 10000  exp = exp * 10 + cast(s64) (ch - 48);
+                hasExp = true;
+                i += 1;
+            } else {
+                return 0.0, false;
+            }
+        }
+        if !hasExp  return 0.0, false;
+        pow: f64 = 1.0;
+        base: f64 = 10.0;
+        e := exp;
+        for e > 0 {
+            if (e & 1) != 0  pow *= base;
+            base *= base;
+            e >>= 1;
+        }
+        if expNeg  val /= pow;
+        else       val *= pow;
+    }
+    if i != text.Count  return 0.0, false;
+    return val, true;
+}
+
+// Unquotes a Seam string literal ("..."), handling escapes and \% -> ESCAPED_PERCENT (0x10).
+unquoteString :: (lit: string, allocator := context.Allocator) -> string, bool {
+    if lit.Count < 2 || lit[0] != 34 || lit[lit.Count - 1] != 34  return "", false;
+    inner := lit[1..<(lit.Count - 1)];
+    b: StringBuilder;
+    builderInit(*b, inner.Count, allocator);
+    i: s64 = 0;
+    for i < inner.Count {
+        ch := inner[i];
+        i += 1;
+        if ch != 92 { // '\'
+            builderAppendByte(*b, ch);
+            continue;
+        }
+        if i >= inner.Count {
+            builderFree(*b);
+            return "", false;
+        }
+        esc := inner[i];
+        i += 1;
+        if esc == {
+            case 110; builderAppendByte(*b, 10);              // \n
+            case 114; builderAppendByte(*b, 13);              // \r
+            case 116; builderAppendByte(*b, 9);               // \t
+            case 48;  builderAppendByte(*b, 0);               // \0
+            case 92;  builderAppendByte(*b, 92);              // \\
+            case 34;  builderAppendByte(*b, 34);              // \"
+            case 39;  builderAppendByte(*b, 39);              // \'
+            case 37;  builderAppendByte(*b, ESCAPED_PERCENT); // \%
+            case 120; // \xHH
+                if i + 2 > inner.Count {
+                    builderFree(*b);
+                    return "", false;
+                }
+                hi, ok1 := hexVal(inner[i]);
+                lo, ok2 := hexVal(inner[i + 1]);
+                if !ok1 || !ok2 {
+                    builderFree(*b);
+                    return "", false;
+                }
+                builderAppendByte(*b, (hi << 4) | lo);
+                i += 2;
+            case;
+                builderFree(*b);
+                return "", false;
+        }
+    }
+    return builderStringView(*b), true;
+}
+
+hexVal :: (ch: u8) -> u8, bool {
+    if ch >= 48 && ch <= 57  return ch - 48, true;
+    if ch >= 97 && ch <= 102 return ch - 97 + 10, true;
+    if ch >= 65 && ch <= 70  return ch - 65 + 10, true;
+    return 0, false;
+}
+
+// Checks whether v fits in integer type t, reporting a range error if not.
+checkIntRange :: (c: *Checker, v: Types.S128, t: *Types.Type, span: Source.Span) -> bool {
+    lo, hi := Types.intRange(t);
+    if !Types.s128InRange(v, lo, hi) {
+        b: StringBuilder;
+        builderInit(*b, 32, TEMP);
+        Types.s128Write(*b, v);
+        checkError(c, span, "constant % does not fit in %", builderStringView(*b), typeName(t));
+        return false;
+    }
+    return true;
+}
+
+// Gives an untyped constant its default concrete type (s64, f32, bool, string).
+finalize :: (c: *Checker, x: *Operand, n: *Ast.Node) {
+    if isBad(x.*) || !Types.isUntyped(x.Type)  return;
+    if x.Type.Kind == .UntypedNull {
+        checkError(c, n.Span, "untyped null has no default type");
+        x.* = invalidOp();
+        return;
+    }
+    def := Types.defaultType(x.Type);
+    if def.Kind == .Int && x.Mode == .Const && x.Value.Kind == .Int {
+        if !checkIntRange(c, x.Value.IntVal, def, n.Span) {
+            x.* = invalidOp();
+            return;
+        }
+    }
+    x.Type = def;
+    HM.set(c.Out.ExprTypes, n, def);
+}
+
+// Implicitly converts x to target type, checking constant ranges and recording conversions.
+convert :: (c: *Checker, x: *Operand, target: *Types.Type, n: *Ast.Node) -> bool {
+    if isBad(x.*) || target == null || target.Kind == .Invalid  return true;
+    if x.Type == target  return true;
+
+    // Untyped constants convert to matching concrete (or distinct) types with range checks.
+    if Types.isUntyped(x.Type) {
+        u := Types.underlying(target);
+        if x.Type.Kind == {
+            case .UntypedInt;
+                if u.Kind == .Int {
+                    if x.Mode == .Const && x.Value.Kind == .Int {
+                        if !checkIntRange(c, x.Value.IntVal, u, n.Span)  return false;
+                    }
+                    x.Type = target;
+                    HM.set(c.Out.ExprTypes, n, target);
+                    return true;
+                }
+                if u.Kind == .Float {
+                    if x.Mode == .Const && x.Value.Kind == .Int {
+                        x.Value = Types.constFloat(Types.s128ToF64(x.Value.IntVal));
+                        HM.set(c.Out.Values, n, x.Value);
+                    }
+                    x.Type = target;
+                    HM.set(c.Out.ExprTypes, n, target);
+                    return true;
+                }
+                if target.IsAny {
+                    finalize(c, x, n);
+                    if isBad(x.*)  return false;
+                    HM.set(c.Out.Converts, n, target);
+                    x.Type = target;
+                    return true;
+                }
+            case .UntypedFloat;
+                if u.Kind == .Float {
+                    x.Type = target;
+                    HM.set(c.Out.ExprTypes, n, target);
+                    return true;
+                }
+                if target.IsAny {
+                    finalize(c, x, n);
+                    if isBad(x.*)  return false;
+                    HM.set(c.Out.Converts, n, target);
+                    x.Type = target;
+                    return true;
+                }
+            case .UntypedBool;
+                if u.Kind == .Bool {
+                    x.Type = target;
+                    HM.set(c.Out.ExprTypes, n, target);
+                    return true;
+                }
+                if target.IsAny {
+                    finalize(c, x, n);
+                    if isBad(x.*)  return false;
+                    HM.set(c.Out.Converts, n, target);
+                    x.Type = target;
+                    return true;
+                }
+            case .UntypedString;
+                if u.Kind == .String {
+                    x.Type = target;
+                    HM.set(c.Out.ExprTypes, n, target);
+                    return true;
+                }
+                if target.IsAny {
+                    finalize(c, x, n);
+                    if isBad(x.*)  return false;
+                    HM.set(c.Out.Converts, n, target);
+                    x.Type = target;
+                    return true;
+                }
+            case .UntypedNull;
+                if u.Kind == .Pointer || u.Kind == .RelativePtr || u.Kind == .Proc {
+                    x.Type = target;
+                    HM.set(c.Out.ExprTypes, n, target);
+                    return true;
+                }
+            case;
+        }
+        mismatch(c, n.Span, x.Type, target);
+        return false;
+    }
+
+    if Types.canConvertImplicit(x.Type, target) {
+        if x.Mode == .Const {
+            if x.Value.Kind == .Int && Types.underlying(target).Kind == .Int {
+                if !checkIntRange(c, x.Value.IntVal, target, n.Span)  return false;
+            }
+            if !target.IsAny && target.Kind != .RelativePtr && x.Type.Kind != .RelativePtr {
+                x.Type = target;
+                HM.set(c.Out.ExprTypes, n, target);
+                return true;
+            }
+        }
+        HM.set(c.Out.Converts, n, target);
+        x.Type = target;
+        return true;
+    }
+
+    mismatch(c, n.Span, x.Type, target);
+    return false;
+}
+
+// Constant folding for unary operations.
+foldUnary :: (c: *Checker, op: Lexer.TokenKind, x: Operand, span: Source.Span) -> Types.ConstValue, bool {
+    if op == .Minus {
+        if x.Value.Kind == .Int {
+            v := Types.s128Neg(x.Value.IntVal);
+            if !Types.isUntyped(x.Type) && Types.underlying(x.Type).Kind == .Int {
+                if !checkIntRange(c, v, x.Type, span)  return .{}, false;
+            }
+            return Types.constInt(v), true;
+        }
+        if x.Value.Kind == .Float {
+            return Types.constFloat(-x.Value.FloatVal), true;
+        }
+    } else if op == .Bang {
+        if x.Value.Kind == .Bool  return Types.constBool(!x.Value.BoolVal), true;
+    } else if op == .Tilde {
+        if x.Value.Kind == .Int {
+            v := Types.s128BitNot(x.Value.IntVal);
+            u := Types.underlying(x.Type);
+            if u.Kind == .Enum  u = u.Elem;
+            if u.Kind == .Int {
+                v = maskToIntType(v, u);
+            }
+            return Types.constInt(v), true;
+        }
+    }
+    return .{}, false;
+}
+
+maskToIntType :: (v: Types.S128, t: *Types.Type) -> Types.S128 {
+    u := Types.underlying(t);
+    if u.Kind == .Enum  u = u.Elem;
+    if u.Kind != .Int   return v;
+    bits := cast(u32) (u.Size * 8);
+    if bits >= 64 {
+        if u.Signed  return Types.s128FromS64(cast(s64) v.Lo);
+        return Types.s128FromU64(v.Lo);
+    }
+    mask := (cast(u64) 1 << bits) - 1;
+    lo := v.Lo & mask;
+    if u.Signed {
+        signBit := cast(u64) 1 << (bits - 1);
+        if (lo & signBit) != 0 {
+            return Types.s128FromS64(cast(s64) (lo | ~mask));
+        }
+        return Types.s128FromS64(cast(s64) lo);
+    }
+    return Types.s128FromU64(lo);
+}
+
+// Constant folding for binary arithmetic, bitwise, shift, logical, and comparison ops.
+foldBinary :: (c: *Checker, op: Lexer.TokenKind, l: Operand, r: Operand, resType: *Types.Type, span: Source.Span) -> Types.ConstValue, bool {
+    // Boolean logical ops.
+    if op == .AmpAmp {
+        if l.Value.Kind == .Bool && r.Value.Kind == .Bool {
+            return Types.constBool(l.Value.BoolVal && r.Value.BoolVal), true;
+        }
+        return .{}, false;
+    }
+    if op == .PipePipe {
+        if l.Value.Kind == .Bool && r.Value.Kind == .Bool {
+            return Types.constBool(l.Value.BoolVal || r.Value.BoolVal), true;
+        }
+        return .{}, false;
+    }
+
+    // Comparisons.
+    if op == .EqEq || op == .NotEq || op == .Lt || op == .LtEq || op == .Gt || op == .GtEq {
+        if l.Value.Kind == .Int && r.Value.Kind == .Int {
+            cmp := Types.s128Cmp(l.Value.IntVal, r.Value.IntVal);
+            return Types.constBool(evalCmp(op, cmp)), true;
+        }
+        if l.Value.Kind == .Float && r.Value.Kind == .Float {
+            a := l.Value.FloatVal;
+            b := r.Value.FloatVal;
+            if op == .EqEq  return Types.constBool(a == b), true;
+            if op == .NotEq return Types.constBool(a != b), true;
+            if op == .Lt    return Types.constBool(a < b), true;
+            if op == .LtEq  return Types.constBool(a <= b), true;
+            if op == .Gt    return Types.constBool(a > b), true;
+            if op == .GtEq  return Types.constBool(a >= b), true;
+        }
+        if l.Value.Kind == .Bool && r.Value.Kind == .Bool {
+            if op == .EqEq  return Types.constBool(l.Value.BoolVal == r.Value.BoolVal), true;
+            if op == .NotEq return Types.constBool(l.Value.BoolVal != r.Value.BoolVal), true;
+        }
+        if l.Value.Kind == .String && r.Value.Kind == .String {
+            if op == .EqEq  return Types.constBool(l.Value.StringVal == r.Value.StringVal), true;
+            if op == .NotEq return Types.constBool(l.Value.StringVal != r.Value.StringVal), true;
+        }
+        return .{}, false;
+    }
+
+    // Integer arithmetic, bitwise, and shifts.
+    if l.Value.Kind == .Int && r.Value.Kind == .Int {
+        a := l.Value.IntVal;
+        b := r.Value.IntVal;
+        res: Types.S128;
+        if op == {
+            case .Plus;    res = Types.s128Add(a, b);
+            case .Minus;   res = Types.s128Sub(a, b);
+            case .Star;    res = Types.s128Mul(a, b);
+            case .Slash;
+                if Types.s128IsZero(b) {
+                    checkError(c, span, "division by zero");
+                    return .{}, false;
+                }
+                res = Types.s128Div(a, b);
+            case .Percent;
+                if Types.s128IsZero(b) {
+                    checkError(c, span, "division by zero");
+                    return .{}, false;
+                }
+                res = Types.s128Mod(a, b);
+            case .Amp;     res = Types.s128BitAnd(a, b);
+            case .Pipe;    res = Types.s128BitOr(a, b);
+            case .Caret;   res = Types.s128BitXor(a, b);
+            case .Shl, .Shr;
+                if Types.s128IsNeg(b) {
+                    checkError(c, span, "shift count cannot be negative");
+                    return .{}, false;
+                }
+                maxBits: s64 = 128;
+                u := Types.underlying(resType);
+                if u.Kind == .Enum  u = u.Elem;
+                if u.Kind == .Int   maxBits = u.Size * 8;
+                if Types.s128Ge(b, Types.s128FromS64(maxBits)) {
+                    checkError(c, span, "shift count is greater than or equal to the bit width");
+                    return .{}, false;
+                }
+                sh := cast(u32) Types.s128ToU64(b);
+                if op == .Shl {
+                    res = Types.s128Shl(a, sh);
+                    if u.Kind == .Int  res = maskToIntType(res, u);
+                } else {
+                    if u.Kind == .Int && !u.Signed {
+                        res = Types.s128ShrU(a, sh);
+                    } else {
+                        res = Types.s128Shr(a, sh);
+                    }
+                }
+            case;
+                return .{}, false;
+        }
+        if !Types.isUntyped(resType) && Types.underlying(resType).Kind == .Int {
+            if op != .Shl && op != .Shr && op != .Amp && op != .Pipe && op != .Caret {
+                if !checkIntRange(c, res, resType, span)  return .{}, false;
+            }
+        }
+        return Types.constInt(res), true;
+    }
+
+    // Float arithmetic.
+    if l.Value.Kind == .Float && r.Value.Kind == .Float {
+        a := l.Value.FloatVal;
+        b := r.Value.FloatVal;
+        if op == .Plus  return Types.constFloat(a + b), true;
+        if op == .Minus return Types.constFloat(a - b), true;
+        if op == .Star  return Types.constFloat(a * b), true;
+        if op == .Slash return Types.constFloat(a / b), true;
+    }
+    return .{}, false;
+}
+
+evalCmp :: (op: Lexer.TokenKind, cmp: s32) -> bool {
+    if op == .EqEq  return cmp == 0;
+    if op == .NotEq return cmp != 0;
+    if op == .Lt     return cmp < 0;
+    if op == .LtEq   return cmp <= 0;
+    if op == .Gt     return cmp > 0;
+    if op == .GtEq   return cmp >= 0;
+    return false;
+}

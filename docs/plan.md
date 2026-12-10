@@ -219,9 +219,9 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
 
 4. **Semantic checker**
    - [ ] Port `Check` (`check/`, ~21,800 lines) in focused files inside `compiler/modules/Check/`:
-     - [ ] Module resolution, `Prelude` (`Memory`, `Rand`), `#import`, `#load`, `#scope_file` (via `FileSystem` interface)
-     - [ ] Out-of-order wait-and-resume solver and cycle detection
-     - [ ] Declarations, constants, folding, range checks, expressions, statements, `or_return`/`or_else`/`or_break`/`errdefer`, `#no_copy`, relative pointers, `using`
+     - [x] Module resolution, `Prelude` (`Memory`, `Rand`), `#import`, `#load`, `#scope_file` (via `FileSystem` interface)
+     - [x] Out-of-order wait-and-resume solver and cycle detection
+     - [x] Declarations, constants, folding, range checks, expressions, statements, `or_return`/`or_else`/`or_break`/`errdefer`, `#no_copy`, relative pointers, `using`
      - [ ] Procedure and operator overloading, generics (`$T`, polymorphic structs, `#modify`, `#compiles`), `TypeInfo` and typed notes
      - [ ] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#creates`/`#destroys`/`#borrows`, `#where`/`#exists`, `#signature`, `checkAllImplementations`
      - [ ] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`

@@ -1,0 +1,697 @@
+// Statement checking: blocks, local declarations, assignments, if/#if/switch,
+// for loops, return, defer/errdefer, break/continue, push_context, #assert, #tail
+// and procedure body checking (Apache 2.0 license, see LICENSE).
+
+checkProcBody :: (c: *Checker, info: *ProcInfo) {
+    if info.BodyState != .Pending  return;
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = info.File;
+    c.FileScope          = info.FileScope;
+    c.Scope              = info.Scope;
+    c.Module             = info.Module;
+    c.ProcInfo           = info;
+    c.LoopDepth          = 0;
+    c.CurrentLoop        = null;
+    c.DeferDepth         = 0;
+    c.PushDepth          = 0;
+    c.HasContext         = !info.Type.CCall;
+    c.SuppressedWarnings = info.SuppressedWarnings;
+
+    openScope(c);
+    defer closeScope(c);
+
+    // Bind parameters in the procedure's body scope.
+    for p: info.Params {
+        if p == null  continue;
+        addEntity(c, p);
+    }
+
+    // Expand 'using' parameters into field aliases.
+    for f, i: info.Lit.Type.Params {
+        if !f.IsUsing || i >= info.Params.Count  continue;
+        param := info.Params[i];
+        if param == null || param.Type == null || param.Type.Kind == .Invalid  continue;
+        target := incompleteUsingTarget(param.Type);
+        if target != null && !c.FinalPass {
+            yieldTypeComplete(c, target);
+            return;
+        }
+        sub, baseDeref, ok := unwrapUsingStruct(param.Type);
+        if ok {
+            empty: [] FieldStep;
+            addUsingParamFields(c, param, baseDeref, sub, empty);
+        }
+    }
+
+    errBefore := c.Diags.ErrorCount;
+    body := info.Lit.Body;
+    info.UsesFailed = false;
+    checkStmtList(c, body.Stmts);
+    if c.Yielded  return;
+
+    if info.Type.Results.Count > 0 && !terminatesList(c, body.Stmts) {
+        endSpan := Source.Span.{ Lo = ifx body.Span.Hi > 0 then body.Span.Hi - 1 else 0, Hi = body.Span.Hi };
+        checkError(c, endSpan, "the procedure does not return a value on every path");
+    }
+
+    failed := c.Diags.ErrorCount > errBefore || info.UsesFailed;
+    info.BodyState = ifx failed then BodyState.Failed else BodyState.Done;
+    arrayAdd(*c.Out.Procs, info);
+    wakeProcWaiters(c, info);
+}
+
+checkStmtList :: (c: *Checker, stmts: [] *Ast.Node) {
+    dead := false;
+    warnedDead := false;
+    for s: stmts {
+        if c.Yielded  return;
+        if dead && !warnedDead {
+            emitWarning(c, .Unreachable, s.Span, "unreachable statement");
+            warnedDead = true;
+        }
+        checkStmt(c, s);
+        if !c.Yielded && !dead && stmtTerminatesFlow(c, s) {
+            dead = true;
+        }
+    }
+}
+
+checkStmt :: (c: *Checker, n: *Ast.Node) {
+    if n == null || c.Yielded  return;
+    if n.Kind == {
+        case .Block;
+            openScope(c);
+            checkStmtList(c, (cast(*Ast.Block) n).Stmts);
+            closeScope(c);
+        case .ExprStmt;
+            es := cast(*Ast.ExprStmt) n;
+            if es.Expr != null && es.Expr.Kind == .Directive {
+                d := cast(*Ast.Directive) es.Expr;
+                if d.Name == "import" {
+                    mod := resolveImport(c, d);
+                    if mod != null {
+                        tr := new(TrackedImport, c.ScratchAlloc);
+                        tr.* = .{ File = c.File, Span = d.Span, Module = c.Module, Target = mod, Suppressed = c.SuppressedWarnings };
+                        arrayAdd(*c.TrackedImports, tr);
+                        arrayAdd(*c.Scope.Imports, mod);
+                        HM.set(c.Scope.ImportTrackers, mod, tr);
+                    }
+                    return;
+                }
+            }
+            x := checkExpr(c, es.Expr, null);
+            if !c.Yielded  checkUnusedExprStmt(c, es.Expr, *x);
+        case .Decl;
+            checkLocalDecl(c, cast(*Ast.Decl) n);
+        case .Assign;
+            checkAssign(c, cast(*Ast.Assign) n);
+        case .If;
+            checkIf(c, cast(*Ast.If) n);
+        case .For;
+            checkFor(c, cast(*Ast.For) n);
+        case .Return;
+            checkReturn(c, cast(*Ast.Return) n);
+        case .Defer;
+            d := cast(*Ast.Defer) n;
+            if d.IsErr {
+                if c.ProcInfo == null || c.ProcInfo.Type.Results.Count == 0 || !isErrorType(c.ProcInfo.Type.Results[c.ProcInfo.Type.Results.Count - 1]) {
+                    checkError(c, d.Span, "'errdefer' requires a procedure whose last return value is a bool or error type");
+                }
+            }
+            savedLoops := c.LoopDepth;
+            savedLoop  := c.CurrentLoop;
+            c.LoopDepth   = 0;
+            c.CurrentLoop = null;
+            c.Scope.Defers += 1;
+            c.DeferDepth   += 1;
+            checkBody(c, d.Stmt);
+            c.DeferDepth  -= 1;
+            c.LoopDepth   = savedLoops;
+            c.CurrentLoop = savedLoop;
+        case .Branch;
+            br := cast(*Ast.Branch) n;
+            if c.LoopDepth == 0 {
+                checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
+            }
+        case .PushContext;
+            checkPushContext(c, cast(*Ast.PushContext) n);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            if d.Name == "no_bounds_check" && d.Operand != null {
+                checkStmt(c, d.Operand);
+            } else if d.Name == "no_warnings" {
+                if d.Operand == null {
+                    checkError(c, n.Span, "'#no_warnings;' without a statement is only allowed at file scope");
+                } else {
+                    saved := c.SuppressedWarnings;
+                    c.SuppressedWarnings = saved | parseNoWarnings(c, d);
+                    checkStmt(c, d.Operand);
+                    c.SuppressedWarnings = saved;
+                }
+            } else if d.Name == "assert" {
+                checkStaticAssert(c, d);
+            } else if d.Name == "scope_file" || d.Name == "scope_export" || d.Name == "load" || d.Name == "module_parameters" || d.Name == "add_context" {
+                checkError(c, n.Span, "#% is only allowed at file scope", d.Name);
+            } else {
+                checkError(c, n.Span, "'#%' is not supported as a statement", d.Name);
+            }
+        case .Using;
+            checkUsingStmt(c, cast(*Ast.Using) n);
+        case .Bad;
+        case;
+            checkError(c, n.Span, "expected a statement");
+    }
+}
+
+checkBody :: (c: *Checker, n: *Ast.Node) {
+    openScope(c);
+    checkStmt(c, n);
+    closeScope(c);
+}
+
+checkCond :: (c: *Checker, n: *Ast.Node) -> Operand {
+    x := checkExpr(c, n, Types.tBool);
+    if c.Yielded || !useAsValue(c, *x, n) || isBad(x)  return invalidOp();
+    if !Types.isBoolean(x.Type) {
+        checkError(c, n.Span, "the condition must be a bool, found %", typeName(x.Type));
+        return invalidOp();
+    }
+    if Types.isUntyped(x.Type)  convert(c, *x, Types.tBool, n);
+    return x;
+}
+
+checkStaticCond :: (c: *Checker, n: *Ast.Node) -> bool, bool {
+    x := checkExpr(c, n, Types.tBool);
+    if c.Yielded || isBad(x)  return false, false;
+    if !useAsValue(c, *x, n)  return false, false;
+    if x.Mode != .Const {
+        checkError(c, n.Span, "'#if' condition must be a compile-time constant");
+        return false, false;
+    }
+    if !Types.isBoolean(x.Type) {
+        checkError(c, n.Span, "'#if' condition must be a bool, found %", typeName(x.Type));
+        return false, false;
+    }
+    return x.Value.BoolVal, true;
+}
+
+checkStaticAssert :: (c: *Checker, d: *Ast.Directive) {
+    if d.Operand == null  return;
+    x := checkExpr(c, d.Operand, Types.tBool);
+    if c.Yielded || isBad(x)  return;
+    if !useAsValue(c, *x, d.Operand)  return;
+    if x.Mode != .Const || !Types.isBoolean(x.Type) {
+        checkError(c, d.Operand.Span, "'#assert' requires a constant boolean expression");
+        return;
+    }
+    if !x.Value.BoolVal {
+        checkError(c, d.Span, "compile-time assertion failed");
+    }
+}
+
+// Constants are in scope before their value is checked; variables after.
+checkLocalDecl :: (c: *Checker, d: *Ast.Decl) {
+    if d.IsConstant {
+        for e: declareDecl(c, d) {
+            if e != null {
+                resolveLocalEntity(c, e);
+                if c.Yielded  return;
+                if c.ProcInfo != null && e.Name != "_"  arrayAdd(*c.ProcInfo.Locals, e);
+            }
+        }
+        return;
+    }
+
+    list := declareDecl(c, d, add = false);
+    for e: list {
+        if e != null {
+            resolveLocalEntity(c, e);
+            if c.Yielded  return;
+        }
+    }
+    for e: list {
+        if e != null {
+            if addEntity(c, e) {
+                checkShadowing(c, e);
+                if c.ProcInfo != null && e.Name != "_"  arrayAdd(*c.ProcInfo.Locals, e);
+            }
+        }
+    }
+}
+
+isBlankIdent :: (n: *Ast.Node) -> bool {
+    u := unwrapParens(n);
+    return u != null && u.Kind == .Ident && (cast(*Ast.Ident) u).Name == "_";
+}
+
+checkAssignable :: (c: *Checker, x: Operand, n: *Ast.Node) -> bool {
+    if isBad(x)  return false;
+    if x.Mode != .Var {
+        checkError(c, n.Span, "cannot assign to a non-addressable expression");
+        return false;
+    }
+    return true;
+}
+
+checkAssign :: (c: *Checker, a: *Ast.Assign) {
+    if a.Op != .Eq {
+        checkCompoundAssign(c, a);
+        return;
+    }
+
+    // Multi-value assignment: a, b = f();
+    if a.Rhs.Count == 1 && a.Lhs.Count > 1 {
+        r := checkExpr(c, a.Rhs[0], null);
+        if c.Yielded  return;
+        ok := !isBad(r) && r.Type.Kind == .Tuple && r.Type.Results.Count == a.Lhs.Count;
+        if !isBad(r) && !ok {
+            gotCount: s64 = ifx r.Type.Kind == .Tuple then r.Type.Results.Count else 1;
+            checkError(c, a.Rhs[0].Span, "% values on the left but % on the right", a.Lhs.Count, gotCount);
+        }
+        for l, i: a.Lhs {
+            if isBlankIdent(l)  continue;
+            savedLhs := c.LhsWriteIdent;
+            u := unwrapParens(l);
+            if u.Kind == .Ident  c.LhsWriteIdent = cast(*Ast.Ident) u;
+            x := checkExpr(c, l, null);
+            c.LhsWriteIdent = savedLhs;
+            if c.Yielded  return;
+            if !checkAssignable(c, x, l) || !ok  continue;
+            if !Types.canConvertImplicit(r.Type.Results[i], x.Type) {
+                mismatch(c, a.Rhs[0].Span, r.Type.Results[i], x.Type);
+            }
+        }
+        return;
+    }
+
+    if a.Lhs.Count != a.Rhs.Count {
+        checkError(c, a.Span, "% values on the left but % on the right", a.Lhs.Count, a.Rhs.Count);
+        return;
+    }
+
+    for l, i: a.Lhs {
+        r := a.Rhs[i];
+        if isBlankIdent(l) {
+            y := checkExpr(c, r, null);
+            if c.Yielded  return;
+            if useAsValue(c, *y, r) && checkNoCopy(c, *y, r)  finalize(c, *y, r);
+            continue;
+        }
+        savedLhs := c.LhsWriteIdent;
+        u := unwrapParens(l);
+        if u.Kind == .Ident  c.LhsWriteIdent = cast(*Ast.Ident) u;
+        x := checkExpr(c, l, null);
+        c.LhsWriteIdent = savedLhs;
+        if c.Yielded  return;
+        if !checkAssignable(c, x, l) {
+            checkExpr(c, r, null);
+            continue;
+        }
+        y := checkExpr(c, r, x.Type);
+        if c.Yielded  return;
+        if useAsValue(c, *y, r) && checkNoCopy(c, *y, r) {
+            convert(c, *y, x.Type, r);
+        }
+    }
+}
+
+checkCompoundAssign :: (c: *Checker, a: *Ast.Assign) {
+    if a.Lhs.Count != 1 || a.Rhs.Count != 1 {
+        checkError(c, a.Span, "compound assignment expects one value on each side");
+        return;
+    }
+    x := checkExpr(c, a.Lhs[0], null);
+    if c.Yielded || !checkAssignable(c, x, a.Lhs[0])  return;
+
+    isShift := a.Op == .ShlEq || a.Op == .ShrEq;
+    y := checkExpr(c, a.Rhs[0], ifx isShift then null else x.Type);
+    if c.Yielded || !useAsValue(c, *y, a.Rhs[0]) || isBad(y)  return;
+
+    if isShift {
+        if !Types.isInteger(x.Type) || !Types.isInteger(y.Type) {
+            checkError(c, a.Span, "shift assignment requires integer operands");
+            return;
+        }
+        if Types.isUntyped(y.Type)  finalize(c, *y, a.Rhs[0]);
+        return;
+    }
+
+    isBit := a.Op == .AmpEq || a.Op == .PipeEq || a.Op == .CaretEq;
+    if isBit {
+        if !Types.isInteger(x.Type) && !Types.isEnumFlags(x.Type) {
+            checkError(c, a.Span, "bitwise assignment requires integer or enum_flags, found %", typeName(x.Type));
+            return;
+        }
+    } else if a.Op == .PercentEq {
+        if !Types.isInteger(x.Type) {
+            checkError(c, a.Span, "'%=' requires integer operands, found %", typeName(x.Type));
+            return;
+        }
+    } else {
+        if !Types.isNumeric(x.Type) {
+            checkError(c, a.Span, "arithmetic assignment requires numeric operands, found %", typeName(x.Type));
+            return;
+        }
+    }
+    convert(c, *y, x.Type, a.Rhs[0]);
+}
+
+checkIf :: (c: *Checker, node: *Ast.If) {
+    if node.IsStatic {
+        taken, ok := checkStaticCond(c, node.Cond);
+        if c.Yielded || !ok  return;
+        HM.set(c.Out.StaticIfs, *node.Base, taken);
+        branch := ifx taken then node.Body else node.ElseStmt;
+        if branch != null {
+            if branch.Kind == .Block {
+                checkStmtList(c, (cast(*Ast.Block) branch).Stmts);
+            } else {
+                checkStmt(c, branch);
+            }
+        }
+        return;
+    }
+
+    // Switch: `if x == { case ...; }`
+    if node.Cond != null && node.Cond.Kind == .Switch {
+        checkSwitch(c, cast(*Ast.Switch) node.Cond);
+        return;
+    }
+
+    _ = checkCond(c, node.Cond);
+    if c.Yielded  return;
+    if node.Hint != .None  HM.set(c.Out.BranchHints, *node.Base, node.Hint);
+
+    if node.Body != null      checkBody(c, node.Body);
+    if node.ElseStmt != null  checkBody(c, node.ElseStmt);
+}
+
+checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
+    subj := checkExpr(c, sw.Subject, null);
+    if c.Yielded || !useAsValue(c, *subj, sw.Subject) || isBad(subj)  return;
+    finalize(c, *subj, sw.Subject);
+
+    u := Types.underlying(subj.Type);
+    if !Types.isInteger(subj.Type) && u.Kind != .Enum && u.Kind != .Bool && u.Kind != .String {
+        checkError(c, sw.Subject.Span, "cannot switch on type %", typeName(subj.Type));
+        return;
+    }
+
+    hasDefault := false;
+    covered := HM.create(s64, bool, 16, TEMP);
+
+    for cc: sw.Cases {
+        if cc.Hint != .None  HM.set(c.Out.BranchHints, *cc.Base, cc.Hint);
+        if cc.Values.Count == 0 {
+            if hasDefault {
+                checkError(c, cc.Span, "switch has more than one default case");
+            }
+            hasDefault = true;
+        } else {
+            for valNode: cc.Values {
+                v := checkExpr(c, valNode, subj.Type);
+                if c.Yielded  return;
+                if useAsValue(c, *v, valNode) && !isBad(v) {
+                    if v.Mode != .Const {
+                        checkError(c, valNode.Span, "case value must be a constant");
+                    } else if convert(c, *v, subj.Type, valNode) {
+                        if v.Value.Kind == .Int {
+                            HM.set(covered, Types.s128ToS64(v.Value.IntVal), true);
+                        }
+                    }
+                }
+            }
+        }
+        openScope(c);
+        checkStmtList(c, cc.Body);
+        closeScope(c);
+        if c.Yielded  return;
+    }
+
+    if sw.IsComplete && u.Kind == .Enum && !hasDefault {
+        for m: u.Members {
+            if !HM.contains(covered, Types.s128ToS64(m.Value)) {
+                checkError(c, sw.Span, "#complete switch is missing case '.%'", m.Name);
+            }
+        }
+    }
+}
+
+checkFor :: (c: *Checker, f: *Ast.For) {
+    openScope(c);
+    defer closeScope(c);
+
+    info := ForInfo.{ Reverse = f.Reverse };
+
+    if f.Iter == null {
+        // Infinite loop: `for { ... }`
+        info.Kind = .Cond;
+    } else if f.Iter.Kind == .Binary && ((cast(*Ast.Binary) f.Iter).Op == .DotDotLt || (cast(*Ast.Binary) f.Iter).Op == .DotDot) {
+        // Range loop: `for i: lo..<hi` or `for lo..hi`
+        rng := cast(*Ast.Binary) f.Iter;
+        lo := checkExpr(c, rng.Left, Types.tS64);
+        hi := checkExpr(c, rng.Right, Types.tS64);
+        if c.Yielded  return;
+        if useAsValue(c, *lo, rng.Left) && useAsValue(c, *hi, rng.Right) && !isBad(lo) && !isBad(hi) {
+            if !Types.isInteger(lo.Type) || !Types.isInteger(hi.Type) {
+                checkError(c, rng.Span, "for range bounds must be integers");
+            } else {
+                common := unifyBinaryTypes(c, *lo, rng.Left, *hi, rng.Right, rng.Span);
+                if Types.isUntyped(common)  common = Types.tS64;
+                info.Kind = .Range;
+                vName := ifx f.Names.Count > 0 then f.Names[0].Name else "it";
+                vSpan := ifx f.Names.Count > 0 then f.Names[0].Span else f.Span;
+                ve := makeLoopVar(c, vName, vSpan, common, f.Names.Count == 0);
+                if f.Names.Count > 0  HM.set(c.Out.Defs, f.Names[0], ve);
+                info.Value = ve;
+            }
+        }
+    } else {
+        iter := checkExpr(c, f.Iter, null);
+        if c.Yielded || !useAsValue(c, *iter, f.Iter) || isBad(iter)  return;
+
+        if Types.isBoolean(iter.Type) && f.Names.Count == 0 && !f.ByPointer && !f.Reverse {
+            if Types.isUntyped(iter.Type)  convert(c, *iter, Types.tBool, f.Iter);
+            info.Kind = .Cond;
+        } else {
+            u := Types.underlying(iter.Type);
+            elemType: *Types.Type;
+            if u.Kind == .Array {
+                info.Kind = .Array;
+                elemType = u.Elem;
+            } else if u.Kind == .Slice || u.Kind == .DynamicArray {
+                info.Kind = .Slice;
+                elemType = u.Elem;
+            } else if u.Kind == .String {
+                info.Kind = .Slice;
+                elemType = Types.tU8;
+            } else {
+                checkError(c, f.Iter.Span, "cannot iterate over type %", typeName(iter.Type));
+                return;
+            }
+            if f.ByPointer  elemType = Types.pointerTo(*c.Out.Table, elemType);
+
+            vName := ifx f.Names.Count >= 1 then f.Names[0].Name else "it";
+            vSpan := ifx f.Names.Count >= 1 then f.Names[0].Span else f.Span;
+            ve := makeLoopVar(c, vName, vSpan, elemType, f.Names.Count < 1);
+            if f.Names.Count >= 1  HM.set(c.Out.Defs, f.Names[0], ve);
+            info.Value = ve;
+
+            iName := ifx f.Names.Count >= 2 then f.Names[1].Name else "itIndex";
+            iSpan := ifx f.Names.Count >= 2 then f.Names[1].Span else f.Span;
+            ie := makeLoopVar(c, iName, iSpan, Types.tS64, f.Names.Count < 2);
+            if f.Names.Count >= 2  HM.set(c.Out.Defs, f.Names[1], ie);
+            info.Index = ie;
+        }
+    }
+
+    HM.set(c.Out.Fors, f, info);
+
+    savedDepth := c.LoopDepth;
+    savedLoop  := c.CurrentLoop;
+    c.LoopDepth  += 1;
+    c.CurrentLoop = f;
+    checkStmt(c, f.Body);
+    c.LoopDepth   = savedDepth;
+    c.CurrentLoop = savedLoop;
+}
+
+makeLoopVar :: (c: *Checker, name: string, span: Source.Span, t: *Types.Type, implicit: bool) -> *Entity {
+    e := new(Entity, c.OutAlloc);
+    e.Kind     = .Var;
+    e.State    = .Resolved;
+    e.Name     = name;
+    e.Span     = span;
+    e.File     = c.File;
+    e.Module   = c.Module;
+    e.Type     = t;
+    e.Implicit = implicit;
+    if c.ProcInfo != null  e.Owner = c.ProcInfo.Lit;
+    addEntity(c, e);
+    return e;
+}
+
+checkReturn :: (c: *Checker, ret: *Ast.Return) {
+    if c.ProcInfo == null {
+        checkError(c, ret.Span, "'return' outside of a procedure");
+        return;
+    }
+    if c.DeferDepth > 0 {
+        checkError(c, ret.Span, "'return' is not allowed inside 'defer'");
+        return;
+    }
+
+    expected := c.ProcInfo.Type.Results;
+
+    // Handle `#tail call(...)`.
+    if ret.Results.Count == 1 && ret.Results[0].Kind == .Directive {
+        d := cast(*Ast.Directive) ret.Results[0];
+        if d.Name == "tail" {
+            savedTail := c.TailReturn;
+            c.TailReturn = d;
+            defer c.TailReturn = savedTail;
+            if c.Scope.Defers > 0 {
+                checkError(c, d.Span, "'#tail' cannot be used when a 'defer' is active");
+            }
+            if d.Operand == null || d.Operand.Kind != .Call {
+                checkError(c, d.Span, "'#tail' requires a direct procedure call");
+                return;
+            }
+            op := checkExpr(c, *d.Base, ifx expected.Count == 1 then expected[0] else null);
+            if c.Yielded || isBad(op)  return;
+            if expected.Count == 0 {
+                if op.Mode != .NoValue {
+                    checkError(c, ret.Span, "void procedure cannot return a value");
+                }
+            } else if expected.Count == 1 {
+                if !Types.canConvertImplicit(op.Type, expected[0]) {
+                    mismatch(c, d.Span, op.Type, expected[0]);
+                }
+            } else if op.Type.Kind == .Tuple && op.Type.Results.Count == expected.Count {
+                for i: 0..<expected.Count {
+                    if !Types.canConvertImplicit(op.Type.Results[i], expected[i]) {
+                        mismatch(c, d.Span, op.Type.Results[i], expected[i]);
+                    }
+                }
+            } else {
+                checkError(c, ret.Span, "return count mismatch");
+            }
+            return;
+        }
+    }
+
+    if ret.Results.Count == 0 {
+        if expected.Count > 0 {
+            checkError(c, ret.Span, "expected % return value(s), found 0", expected.Count);
+        }
+        return;
+    }
+
+    // Forwarding a multi-return call: `return f();`
+    if ret.Results.Count == 1 && expected.Count > 1 {
+        op := checkExpr(c, ret.Results[0], null);
+        if c.Yielded || isBad(op)  return;
+        if op.Type.Kind != .Tuple || op.Type.Results.Count != expected.Count {
+            checkError(c, ret.Span, "expected % return values", expected.Count);
+            return;
+        }
+        for i: 0..<expected.Count {
+            if !Types.canConvertImplicit(op.Type.Results[i], expected[i]) {
+                mismatch(c, ret.Results[0].Span, op.Type.Results[i], expected[i]);
+            }
+        }
+        return;
+    }
+
+    if ret.Results.Count != expected.Count {
+        checkError(c, ret.Span, "expected % return value(s), found %", expected.Count, ret.Results.Count);
+        return;
+    }
+
+    for r, i: ret.Results {
+        op := checkExpr(c, r, expected[i]);
+        if c.Yielded  return;
+        if useAsValue(c, *op, r) && checkNoCopy(c, *op, r) {
+            convert(c, *op, expected[i], r);
+        }
+    }
+}
+
+checkPushContext :: (c: *Checker, pc: *Ast.PushContext) {
+    ctxType := c.Out.ContextType;
+    if !ensureTypeComplete(c, ctxType, pc.Span)  return;
+    x := checkExpr(c, pc.Expr, ctxType);
+    if c.Yielded || !useAsValue(c, *x, pc.Expr) || isBad(x)  return;
+    if !convert(c, *x, ctxType, pc.Expr)  return;
+    HM.set(c.Out.PushAliases, pc, x.Mode == .Var);
+
+    savedHasCtx := c.HasContext;
+    c.HasContext = true;
+    c.PushDepth += 1;
+    checkStmt(c, *pc.Body.Base);
+    c.PushDepth -= 1;
+    c.HasContext = savedHasCtx;
+}
+
+checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
+    if u.Stmt == null  return;
+    if u.Stmt.Kind == .Decl {
+        d := cast(*Ast.Decl) u.Stmt;
+        checkLocalDecl(c, d);
+        if c.Yielded  return;
+        for nameNode: d.Names {
+            if nameNode.Kind != .Ident  continue;
+            e, ok := HM.get(c.Out.Defs, cast(*Ast.Ident) nameNode);
+            if !ok || e == null || e.Type == null || e.Type.Kind == .Invalid  continue;
+            sub, baseDeref, isStruct := unwrapUsingStruct(e.Type);
+            if !isStruct {
+                checkError(c, u.Span, "'using' requires a struct or pointer to struct, found %", typeName(e.Type));
+            } else {
+                empty: [] FieldStep;
+                addUsingParamFields(c, e, baseDeref, sub, empty);
+            }
+        }
+        return;
+    }
+    checkError(c, u.Span, "'using' statement expects a declaration");
+}
+
+stmtTerminatesFlow :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .Return || n.Kind == .Branch  return true;
+    if n.Kind == .Block  return terminatesList(c, (cast(*Ast.Block) n).Stmts);
+    if n.Kind == .If {
+        ifn := cast(*Ast.If) n;
+        if ifn.IsStatic {
+            taken, ok := HM.get(c.Out.StaticIfs, n);
+            if !ok  return false;
+            branch := ifx taken then ifn.Body else ifn.ElseStmt;
+            return stmtTerminatesFlow(c, branch);
+        }
+        if ifn.Cond != null && ifn.Cond.Kind == .Switch {
+            sw := cast(*Ast.Switch) ifn.Cond;
+            hasDefault := false;
+            for cc: sw.Cases {
+                if cc.Values.Count == 0  hasDefault = true;
+                if !terminatesList(c, cc.Body)  return false;
+            }
+            return (hasDefault || sw.IsComplete) && sw.Cases.Count > 0;
+        }
+        return ifn.Body != null && ifn.ElseStmt != null &&
+               stmtTerminatesFlow(c, ifn.Body) && stmtTerminatesFlow(c, ifn.ElseStmt);
+    }
+    if n.Kind == .PushContext {
+        pc := cast(*Ast.PushContext) n;
+        return pc.Body != null && terminatesList(c, pc.Body.Stmts);
+    }
+    return false;
+}
+
+terminatesList :: (c: *Checker, stmts: [] *Ast.Node) -> bool {
+    for s: stmts {
+        if stmtTerminatesFlow(c, s)  return true;
+    }
+    return false;
+}

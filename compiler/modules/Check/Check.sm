@@ -1,0 +1,641 @@
+// Semantic checker: module loading, out-of-order wait-and-resume solver,
+// declarations, constants, expressions and statements (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+Diag   :: #import "Diag";
+Lexer  :: #import "Lexer";
+Ast    :: #import "Ast";
+Parser :: #import "Parser";
+Target :: #import "Target";
+Types  :: #import "Types";
+HM     :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "path.sm";
+#load "warnings.sm";
+#load "loader.sm";
+#load "scheduler.sm";
+#load "const.sm";
+#load "decl.sm";
+#load "expr.sm";
+#load "stmt.sm";
+
+// ASCII DLE (Data Link Escape): produced by \% in quoted string literals,
+// written back as '%' by format procedures.
+ESCAPED_PERCENT :: cast(u8) 0x10;
+
+MAX_IMPORT_DEPTH :: 64;
+
+Options :: struct {
+    ModulePaths:      [] string;
+    LibraryPaths:     [] string;
+    StdModulesDir:    string;
+    NoMemoryModule:   bool;
+    NoWarnings:       bool;
+    WarningsAsErrors: bool;
+    BitfieldRule:     Target.BitfieldRule = Types.HOST_BITFIELD_RULE;
+    TargetOS:         u8 = cast(u8) OS;
+}
+
+EntityKind :: enum u8 {
+    Const;
+    Var;
+    Type;
+    Proc;
+    PolyStruct;
+    PolyProc;
+    Builtin;
+    Module;
+    FieldAlias;
+    OverloadSet;
+    Context;
+    Library;
+    Interface;
+}
+
+EntityState :: enum u8 {
+    Unresolved;
+    Resolving;
+    Resolved;
+}
+
+Builtin :: enum u8 {
+    None;
+    Move;
+    ArrayAdd;
+    ArrayReserve;
+    ArrayFree;
+    ArrayReset;
+    ArrayPop;
+    CompilerReport;
+    SizeOf;
+    AlignOf;
+    OffsetOf;
+    TypeInfo;
+}
+
+FieldStep :: struct {
+    Index:     s64;
+    Type:      *Types.Type;
+    Deref:     bool;
+    BitOffset: s64;
+    BitSize:   s64;
+}
+
+Library :: struct {
+    Name:   string;
+    System: bool;
+}
+
+Entity :: struct {
+    Kind:               EntityKind;
+    State:              EntityState;
+    Name:               string;
+    Key:                string;
+    Span:               Source.Span;
+    File:               *Source.SourceFile;
+    Scope:              *Scope;
+    Module:             *Module;
+    IsFilePrivate:      bool;
+    InStaticIf:         bool;
+    ThreadLocal:        bool;
+    Decl:               *Ast.Decl;
+    Index:              s64;
+    Type:               *Types.Type;
+    Value:              Types.ConstValue;
+    ProcLit:            *Ast.ProcLit;
+    Mod:                *Module;
+    Builtin:            Builtin;
+    Owner:              *Ast.ProcLit;
+    UsingBase:          *Entity;
+    UsingBaseDeref:     bool;
+    UsingSteps:         [] FieldStep;
+    Overloads:          [..] *Entity;
+    OverloadSet:        *Entity;
+    Library:            *Library;
+    Aggregate:          bool;
+    Changed:            bool;
+    Used:               bool;
+    Written:            bool;
+    Implicit:           bool;
+    SuppressedWarnings: WarningSet;
+}
+
+Scope :: struct {
+    Parent:         *Scope;
+    Entities:       *HM.Map(string, *Entity);
+    LowerEntities:  *HM.Map(string, *Entity);
+    Imports:        [..] *Module;
+    ImportTrackers: *HM.Map(*Module, *TrackedImport);
+    Module:         *Module; // non-nil on a file scope: looks up module exports before imports
+    Defers:         s64;
+}
+
+Mode :: enum u8 {
+    Invalid;
+    NoValue;
+    Value;
+    Var;
+    Const;
+    Type;
+    Builtin;
+    Module;
+    Overloaded;
+    Library;
+}
+
+Operand :: struct {
+    Mode:      Mode;
+    Type:      *Types.Type;
+    Value:     Types.ConstValue;
+    Mod:       *Module;
+    Builtin:   Builtin;
+    Overloads: [] *Entity;
+    Library:   *Library;
+}
+
+BodyState :: enum u8 {
+    Pending;
+    Done;
+    Failed;
+}
+
+TailParam :: struct {
+    Param: *Entity;
+    Span:  Source.Span;
+}
+
+ProcInfo :: struct {
+    Lit:                *Ast.ProcLit;
+    Type:               *Types.Type;
+    Params:             [] *Entity;
+    File:               *Source.SourceFile;
+    FileScope:          *Scope;
+    Scope:              *Scope;
+    Module:             *Module;
+    NoBoundsCheck:      bool;
+    ForceInline:        bool;
+    Cold:               bool;
+    ForeignName:        string;
+    ExportName:         string;
+    BodyState:          BodyState;
+    UsesFailed:         bool;
+    CompileTime:        bool;
+    IsMacro:            bool;
+    TailParams:         [..] TailParam;
+    UsingAliases:       [..] *Entity;
+    SuppressedWarnings: WarningSet;
+    UsedAsValue:        bool;
+    Locals:             [..] *Entity;
+}
+
+ForKind :: enum u8 {
+    Cond;
+    Range;
+    Array;
+    Slice;
+    Expansion;
+}
+
+ForInfo :: struct {
+    Kind:    ForKind;
+    Reverse: bool;
+    Value:   *Entity;
+    Index:   *Entity;
+}
+
+FieldDefaultKey :: struct {
+    Type:  *Types.Type;
+    Index: s64;
+}
+
+operator == :: (a: FieldDefaultKey, b: FieldDefaultKey) -> bool {
+    return a.Type == b.Type && a.Index == b.Index;
+}
+
+CallArgKind :: enum u8 {
+    Expr;
+    SpreadFixed;
+}
+
+CallEval :: struct {
+    Kind:       CallArgKind;
+    Expr:       *Ast.Node;
+    ParamIndex: s64;
+    SpreadLen:  s64;
+}
+
+CallPlan :: struct {
+    Evals:          [] CallEval;
+    Defaults:       [] s64;
+    VariadicParam:  s64;
+    VariadicSpread: *Ast.Node;
+    VariadicElems:  [] *Ast.Node;
+    CVarArgs:       [] *Ast.Node;
+}
+
+// Output of the semantic checker. Call destroy(out) when done.
+CheckedFile :: struct #no_copy {
+    Arena:           Arena;
+    ParentAllocator: Allocator;
+    Table:           Types.Table;
+    Root:            *Ast.File;
+    ContextType:     *Types.Type;
+    GrowArray:       *Ast.ProcLit;
+    FreeArray:       *Ast.ProcLit;
+
+    ExprTypes:       *HM.Map(*Ast.Node, *Types.Type);
+    Converts:        *HM.Map(*Ast.Node, *Types.Type);
+    TypeValues:      *HM.Map(*Ast.Node, *Types.Type);
+    Values:          *HM.Map(*Ast.Node, Types.ConstValue);
+    Uses:            *HM.Map(*Ast.Ident, *Entity);
+    Defs:            *HM.Map(*Ast.Ident, *Entity);
+    ModuleSelectors: *HM.Map(*Ast.Selector, *Entity);
+    SelectorPaths:   *HM.Map(*Ast.Selector, [] FieldStep);
+    CompoundPaths:   *HM.Map(*Ast.FieldValue, [] FieldStep);
+    FieldDefaults:   *HM.Map(*Types.Type, *HM.Map(s64, *Ast.Node));
+    CallPlans:       *HM.Map(*Ast.Call, CallPlan);
+    Lits:            *HM.Map(*Ast.ProcLit, *ProcInfo);
+    Fors:            *HM.Map(*Ast.For, ForInfo);
+    StaticIfs:       *HM.Map(*Ast.Node, bool);
+    BranchHints:     *HM.Map(*Ast.Node, Ast.BranchHint);
+    PushAliases:     *HM.Map(*Ast.PushContext, bool);
+    NodeFiles:       *HM.Map(*Ast.Node, *Source.SourceFile);
+
+    Procs:           [..] *ProcInfo;
+    Globals:         [..] *Entity;
+    ForeignProcs:    [..] *ProcInfo;
+    Libraries:       [..] *Library;
+}
+
+// One check from begin to finish.
+Session :: struct {
+    Checker: *Checker;
+}
+
+StepEvent :: enum u8 {
+    Done;
+    Typechecked;
+    Idle;
+}
+
+// Per-location cursor saved and restored across lazy resolution and procedure bodies.
+CheckContext :: struct {
+    File:               *Source.SourceFile;
+    FileScope:          *Scope;
+    Scope:              *Scope;
+    Module:             *Module;
+    ProcInfo:           *ProcInfo;
+    LoopDepth:          s64;
+    CurrentLoop:        *Ast.For;
+    DeferDepth:         s64;
+    PushDepth:          s64;
+    HasContext:         bool;
+    CCallSig:           bool;
+    CompileTimeSig:     bool;
+    SuppressedWarnings: WarningSet;
+    LhsWriteIdent:      *Ast.Ident;
+    SelectorBase:       *Ast.Node;
+    TailReturn:         *Ast.Directive;
+}
+
+Checker :: struct #no_copy {
+    using Ctx:        CheckContext;
+    Diags:            *Diag.Diagnostics;
+    OutDiags:         *Diag.Diagnostics;
+    Out:              *CheckedFile;
+    Universe:         *Scope;
+    Opts:             Options;
+    Fs:               FsHooks;
+
+    OutAlloc:         Allocator; // arena allocator for CheckedFile persistent data
+    ScratchArena:     Arena;     // transient checker state freed in finish()
+    ScratchAlloc:     Allocator;
+
+    SearchPaths:      [] string;
+    SourceFiles:      *HM.Map(string, *Source.SourceFile);
+    ModuleSchemas:    *HM.Map(string, ModuleSchema);
+    ModuleCache:      *HM.Map(string, *Module);
+    DistinctImports:  *HM.Map(*Ast.Directive, *Module);
+    AllTopDecls:      [..] *Entity;
+    TrackedImports:   [..] *TrackedImport;
+    ImportDepth:      s64;
+    RootMod:          *Module;
+    MemoryMod:        *Module;
+    PreludeMods:      [..] *Module;
+    PreludeRoot:      string;
+    RootFile:         *Source.SourceFile;
+    RootFileScope:    *Scope;
+
+    // Out-of-order wait/resume scheduler state.
+    Tasks:            [..] *Task;
+    ReadyDecls:       [..] *Task;
+    ReadyProcs:       [..] *Task;
+    EntityTasks:      *HM.Map(*Entity, *Task);
+    EntityWaiters:    *HM.Map(*Entity, *[..] *Task);
+    TypeWaiters:      *HM.Map(*Types.Type, *[..] *Task);
+    ProcWaiters:      *HM.Map(*ProcInfo, *[..] *Task);
+    NameWaiters:      [..] *Task;
+    OpenProducers:    s64;
+    ProducersBlocked: bool;
+    Yielded:          bool;
+    Wait:             WaitInfo;
+    FinalPass:        bool;
+    StallExhausted:   bool;
+
+    // Session state.
+    Session:          *Session;
+    Intercept:        bool;
+    IdleTasks:        s64;
+    Typechecked:      [..] *Entity;
+    ActiveTask:       *Task;
+    ActiveEntity:     *Entity;
+    ActiveTypes:      [..] *Types.Type;
+    Speculative:      s64;
+
+    // Implicit context.
+    AddContexts:      [..] PendingAddContext;
+    ContextQueued:    bool;
+
+    // C interop.
+    CSymbols:         *HM.Map(string, *ProcInfo);
+}
+
+PendingAddContext :: struct {
+    Directive: *Ast.Directive;
+    Decl:      *Ast.Decl;
+    File:      *Source.SourceFile;
+    Scope:     *Scope;
+    Module:    *Module;
+}
+
+// Checks a program starting from its entry file using FS for #load and #import.
+checkFile :: ($FS: #interface "FileSystem", file: *Source.SourceFile, root: *Ast.File, diags: *Diag.Diagnostics, allocator := context.Allocator, opts := Options.{}) -> *CheckedFile {
+    s := begin(FS, file, root, diags, allocator, opts);
+    for step(s) != .Done {}
+    return finish(s);
+}
+
+// Starts a check session using FS. Call step until Done, then finish.
+begin :: ($FS: #interface "FileSystem", file: *Source.SourceFile, root: *Ast.File, diags: *Diag.Diagnostics, allocator := context.Allocator, opts := Options.{}) -> *Session {
+    return beginWithHooks(makeFsHooks(FS), file, root, diags, allocator, opts);
+}
+
+// Destroys a CheckedFile and all arena memory owned by it.
+destroy :: (out: *CheckedFile) {
+    if out == null  return;
+    parent := out.ParentAllocator;
+    Types.destroy(*out.Table);
+    arenaFree(*out.Arena);
+    free(out, sizeOf(CheckedFile), parent);
+}
+
+// Starts a check session with explicit FsHooks.
+beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags: *Diag.Diagnostics, allocator := context.Allocator, opts := Options.{}) -> *Session {
+    out := cast(*CheckedFile) alloc(sizeOf(CheckedFile), alignOf(CheckedFile), allocator);
+    zeroBytes(cast(*u8) out, sizeOf(CheckedFile));
+    out.ParentAllocator = allocator;
+    arenaInit(*out.Arena, 64 * KiB, allocator);
+    outAlloc := arenaAllocator(*out.Arena);
+
+    out.Root = root;
+    Types.init(*out.Table, allocator, opts.BitfieldRule);
+    out.ContextType = Types.newStruct(*out.Table, "Context");
+    out.ContextType.SymbolName = "Context";
+
+    out.ExprTypes       = HM.create(*Ast.Node, *Types.Type, 128, outAlloc);
+    out.Converts        = HM.create(*Ast.Node, *Types.Type, 32, outAlloc);
+    out.TypeValues      = HM.create(*Ast.Node, *Types.Type, 16, outAlloc);
+    out.Values          = HM.create(*Ast.Node, Types.ConstValue, 64, outAlloc);
+    out.Uses            = HM.create(*Ast.Ident, *Entity, 128, outAlloc);
+    out.Defs            = HM.create(*Ast.Ident, *Entity, 64, outAlloc);
+    out.ModuleSelectors = HM.create(*Ast.Selector, *Entity, 32, outAlloc);
+    out.SelectorPaths   = HM.create(*Ast.Selector, [] FieldStep, 32, outAlloc);
+    out.CompoundPaths   = HM.create(*Ast.FieldValue, [] FieldStep, 16, outAlloc);
+    out.FieldDefaults   = HM.create(*Types.Type, *HM.Map(s64, *Ast.Node), 16, outAlloc);
+    out.CallPlans       = HM.create(*Ast.Call, CallPlan, 32, outAlloc);
+    out.Lits            = HM.create(*Ast.ProcLit, *ProcInfo, 32, outAlloc);
+    out.Fors            = HM.create(*Ast.For, ForInfo, 16, outAlloc);
+    out.StaticIfs       = HM.create(*Ast.Node, bool, 16, outAlloc);
+    out.BranchHints     = HM.create(*Ast.Node, Ast.BranchHint, 16, outAlloc);
+    out.PushAliases     = HM.create(*Ast.PushContext, bool, 8, outAlloc);
+    out.NodeFiles       = HM.create(*Ast.Node, *Source.SourceFile, 8, outAlloc);
+
+    out.Procs.Allocator        = outAlloc;
+    out.Globals.Allocator      = outAlloc;
+    out.ForeignProcs.Allocator = outAlloc;
+    out.Libraries.Allocator    = outAlloc;
+
+    c := cast(*Checker) alloc(sizeOf(Checker), alignOf(Checker), allocator);
+    zeroBytes(cast(*u8) c, sizeOf(Checker));
+    arenaInit(*c.ScratchArena, 32 * KiB, allocator);
+    scratch := arenaAllocator(*c.ScratchArena);
+
+    c.File         = file;
+    c.Diags        = diags;
+    c.OutDiags     = diags;
+    c.Out          = out;
+    c.Opts         = opts;
+    c.Fs           = fs;
+    c.OutAlloc     = outAlloc;
+    c.ScratchAlloc = scratch;
+    c.RootFile     = file;
+    c.IdleTasks    = -1;
+
+    c.SourceFiles     = HM.create(string, *Source.SourceFile, 16, outAlloc);
+    c.ModuleSchemas   = HM.create(string, ModuleSchema, 16, scratch);
+    c.ModuleCache     = HM.create(string, *Module, 16, scratch);
+    c.DistinctImports = HM.create(*Ast.Directive, *Module, 8, scratch);
+    c.EntityTasks     = HM.create(*Entity, *Task, 64, scratch);
+    c.EntityWaiters   = HM.create(*Entity, *[..] *Task, 32, scratch);
+    c.TypeWaiters     = HM.create(*Types.Type, *[..] *Task, 16, scratch);
+    c.ProcWaiters     = HM.create(*ProcInfo, *[..] *Task, 16, scratch);
+    c.CSymbols        = HM.create(string, *ProcInfo, 16, scratch);
+
+    c.AllTopDecls.Allocator    = outAlloc;
+    c.TrackedImports.Allocator = scratch;
+    c.PreludeMods.Allocator    = scratch;
+    c.Tasks.Allocator          = scratch;
+    c.ReadyDecls.Allocator     = scratch;
+    c.ReadyProcs.Allocator     = scratch;
+    c.NameWaiters.Allocator    = scratch;
+    c.Typechecked.Allocator    = scratch;
+    c.ActiveTypes.Allocator    = scratch;
+    c.AddContexts.Allocator    = scratch;
+
+    c.Session = new(Session, scratch);
+    c.Session.Checker = c;
+
+    c.SearchPaths = buildSearchPaths(c, file.Path, opts);
+    c.Universe = makeUniverse(c, *out.Table, out.ContextType);
+
+    rootCanon := canonicalPath(file.Path, outAlloc);
+    HM.set(c.SourceFiles, rootCanon, file);
+
+    rootSchema := extractModuleSchema(c, file, root);
+    HM.set(c.ModuleSchemas, rootCanon, rootSchema);
+
+    rootVals := newArray(rootSchema.Params.Count, Types.ConstValue, scratch);
+    for p, i: rootSchema.Params {
+        if p.HasDefault {
+            rootVals[i] = p.DefaultVal;
+        } else {
+            Diag.error(diags, p.File, p.Span, "module parameter '%' has no default value", p.Name);
+        }
+    }
+
+    rootMod := newModule(c, "", rootCanon, isRoot = true);
+    c.RootMod = rootMod;
+    HM.set(c.ModuleCache, instanceKey(rootCanon, rootSchema.Params, rootVals, scratch), rootMod);
+
+    if !opts.NoMemoryModule {
+        loadPreludeModules(c, file);
+    }
+    loadModule(c, rootMod, file, root, rootSchema, rootVals);
+    return c.Session;
+}
+
+// Finishes a check after step returns Done, frees transient checker state, and returns CheckedFile.
+finish :: (s: *Session) -> *CheckedFile {
+    c := s.Checker;
+    out := c.Out;
+    parent := out.ParentAllocator;
+
+    checkPostWarnings(c);
+    for e: c.AllTopDecls {
+        if e.Kind == .Var {
+            arrayAdd(*out.Globals, e);
+        }
+    }
+
+    arenaFree(*c.ScratchArena);
+    free(c, sizeOf(Checker), parent);
+    return out;
+}
+
+makeUniverse :: (c: *Checker, table: *Types.Table, contextType: *Types.Type) -> *Scope {
+    s := newScope(c, null);
+    for p: Types.PRIMITIVES {
+        addBuiltinEntity(c, s, .{ Kind = .Type, Name = p.Name, Type = p.Type });
+    }
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoTag", Type = table.TTypeInfoTag });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfo", Type = table.TTypeInfo });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoInteger", Type = table.TTypeInfoInt });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoPointer", Type = table.TTypeInfoPtr });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoEnum", Type = table.TTypeInfoEnum });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoStruct", Type = table.TTypeInfoStruct });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoArray", Type = table.TTypeInfoArray });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoDistinct", Type = table.TTypeInfoDistinct });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoRelativePointer", Type = table.TTypeInfoRelPtr });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoProcedure", Type = table.TTypeInfoProc });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "TypeInfoStructMember", Type = table.TTypeInfoMember });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Note", Type = table.TNote });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "NoteArg", Type = table.TNoteArg });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Any", Type = table.TAny });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "SourceCodeLocation", Type = table.TSourceCodeLocation });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "OperatingSystem", Type = table.TOperatingSystem });
+    addBuiltinEntity(c, s, .{ Kind = .Const, Name = "OS", Type = table.TOperatingSystem, Value = Types.constS64(cast(s64) c.Opts.TargetOS) });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "ForFlags", Type = table.TForFlags });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Context", Type = contextType });
+    addBuiltinEntity(c, s, .{ Kind = .Context, Name = "context", Type = contextType });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "move", Builtin = .Move });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "compilerReport", Builtin = .CompilerReport });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "arrayAdd", Builtin = .ArrayAdd });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "arrayReserve", Builtin = .ArrayReserve });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "arrayFree", Builtin = .ArrayFree });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "arrayReset", Builtin = .ArrayReset });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "arrayPop", Builtin = .ArrayPop });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "sizeOf", Builtin = .SizeOf });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "typeInfo", Builtin = .TypeInfo });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "alignOf", Builtin = .AlignOf });
+    addBuiltinEntity(c, s, .{ Kind = .Builtin, Name = "offsetOf", Builtin = .OffsetOf });
+    return s;
+}
+
+addBuiltinEntity :: (c: *Checker, s: *Scope, val: Entity) {
+    n := new(Entity, c.OutAlloc);
+    n.* = val;
+    n.State = .Resolved;
+    HM.set(s.Entities, n.Name, n);
+}
+
+newScope :: (c: *Checker, parent: *Scope) -> *Scope {
+    s := new(Scope, c.OutAlloc);
+    s.Parent         = parent;
+    s.Entities       = HM.create(string, *Entity, 8, c.OutAlloc);
+    s.LowerEntities  = HM.create(string, *Entity, 8, c.OutAlloc);
+    s.ImportTrackers = HM.create(*Module, *TrackedImport, 4, c.OutAlloc);
+    s.Imports.Allocator = c.OutAlloc;
+    return s;
+}
+
+openScope :: (c: *Checker) {
+    c.Scope = newScope(c, c.Scope);
+}
+
+closeScope :: (c: *Checker) {
+    c.Scope = c.Scope.Parent;
+}
+
+checkError :: (c: *Checker, span: Source.Span, format: string, args: ..Any) #cold {
+    if c.Yielded  return;
+    Diag.error(c.Diags, c.File, span, format, ..args);
+}
+
+typeName :: (t: *Types.Type) -> string {
+    if t == null  return "invalid";
+    return Types.toString(t, TEMP);
+}
+
+mismatch :: (c: *Checker, span: Source.Span, got: *Types.Type, want: *Types.Type) #cold {
+    if got.Kind == .Invalid || want.Kind == .Invalid  return;
+    gotName := typeName(got);
+    wantName := typeName(want);
+    if gotName != wantName {
+        checkError(c, span, "cannot convert % to %", gotName, wantName);
+    } else {
+        checkError(c, span, "cannot convert % to %: two types with one name, from different declarations or interface instances", gotName, wantName);
+    }
+}
+
+invalidOp :: () -> Operand {
+    return .{ Mode = .Invalid, Type = Types.tInvalid };
+}
+
+isBad :: (x: Operand) -> bool {
+    return x.Mode == .Invalid || x.Type == null || x.Type.Kind == .Invalid;
+}
+
+// True when a type is valid as the last return value for or_return / or_else / or_break / errdefer.
+isErrorType :: (t: *Types.Type) -> bool {
+    if t == null  return false;
+    u := Types.underlying(t);
+    return u.Kind == .Bool || u.Kind == .Enum || u.Kind == .Pointer || u.Kind == .RelativePtr;
+}
+
+setFieldDefault :: (c: *Checker, t: *Types.Type, index: s64, expr: *Ast.Node) {
+    byIdx, has := HM.get(c.Out.FieldDefaults, t);
+    if !has {
+        byIdx = HM.create(s64, *Ast.Node, 4, c.OutAlloc);
+        HM.set(c.Out.FieldDefaults, t, byIdx);
+    }
+    HM.set(byIdx, index, expr);
+}
+
+// Last field step when n names a #bits field (selector or 'using' alias).
+bitfieldStep :: (out: *CheckedFile, n: *Ast.Node) -> FieldStep, bool {
+    if n == null  return .{}, false;
+    if n.Kind == .Paren  return bitfieldStep(out, (cast(*Ast.Paren) n).Expr);
+    steps: [] FieldStep;
+    if n.Kind == .Selector {
+        s, ok := HM.get(out.SelectorPaths, cast(*Ast.Selector) n);
+        if ok  steps = s;
+    } else if n.Kind == .Ident {
+        e, ok := HM.get(out.Uses, cast(*Ast.Ident) n);
+        if ok && e != null && e.Kind == .FieldAlias {
+            steps = e.UsingSteps;
+        }
+    }
+    if steps.Count == 0 || steps[steps.Count - 1].BitSize == 0  return .{}, false;
+    return steps[steps.Count - 1], true;
+}

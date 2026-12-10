@@ -1,0 +1,719 @@
+// Out-of-order wait-and-resume task scheduler and cycle detection (Apache 2.0 license, see LICENSE).
+
+TaskKind :: enum u8 {
+    TopDecl;
+    ProcBody;
+    StaticIf;
+    BareImport;
+    ContextType;
+    RunStmt;
+}
+
+WaitKind :: enum u8 {
+    None;
+    Entity;
+    TypeComplete;
+    NameInScope;
+    ModuleMember;
+    ProcBody;
+}
+
+WaitInfo :: struct {
+    Kind:     WaitKind;
+    Entity:   *Entity;
+    Type:     *Types.Type;
+    Scope:    *Scope;
+    Module:   *Module;
+    Name:     string;
+    ProcInfo: *ProcInfo;
+}
+
+PendingRun :: struct {
+    Directive:  *Ast.Directive;
+    File:       *Source.SourceFile;
+    Scope:      *Scope;
+    Module:     *Module;
+    Suppressed: WarningSet;
+}
+
+Task :: struct {
+    Id:         s64;
+    Kind:       TaskKind;
+    Done:       bool;
+    InQueue:    bool;
+    Waiting:    WaitInfo;
+    Entity:     *Entity;
+    ProcInfo:   *ProcInfo;
+    StaticIf:   PendingIf;
+    BareImport: PendingImport;
+    Run:        PendingRun;
+}
+
+sessionOutput :: (s: *Session) -> *CheckedFile {
+    return s.Checker.Out;
+}
+
+setIntercept :: (s: *Session, on: bool) {
+    s.Checker.Intercept = on;
+}
+
+sessionTypechecked :: (s: *Session) -> [] *Entity {
+    c := s.Checker;
+    return c.Typechecked[0..<c.Typechecked.Count];
+}
+
+// Adds Seam source text as a file of the root module, with its own file scope.
+addString :: (s: *Session, name: string, text: string) {
+    c := s.Checker;
+    file := Source.makeFile(cloneString(name, c.OutAlloc), cloneString(text, c.OutAlloc), c.OutAlloc);
+    HM.set(c.SourceFiles, canonicalPath(name, c.OutAlloc), file);
+    addSourceFile(c, file);
+}
+
+addSourceFile :: (c: *Checker, file: *Source.SourceFile) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+    HM.set(c.RootMod.LoadedFiles, canonicalPath(file.Path, c.OutAlloc), true);
+    queue: [..] PendingFile;
+    queue.Allocator = c.ScratchAlloc;
+    arrayAdd(*queue, PendingFile.{ File = file });
+    drainLoadedFiles(c, c.RootMod, *queue);
+    wakeNameWaiters(c);
+}
+
+newTask :: (c: *Checker, kind: TaskKind) -> *Task {
+    t := new(Task, c.ScratchAlloc);
+    t.Id   = c.Tasks.Count;
+    t.Kind = kind;
+    arrayAdd(*c.Tasks, t);
+    return t;
+}
+
+enqueueTask :: (c: *Checker, t: *Task) {
+    if t.Done || t.InQueue  return;
+    t.InQueue = true;
+    t.Waiting = .{};
+    if t.Kind == .ProcBody {
+        arrayAdd(*c.ReadyProcs, t);
+    } else {
+        arrayAdd(*c.ReadyDecls, t);
+    }
+}
+
+enqueueTopDecl :: (c: *Checker, e: *Entity) -> *Task {
+    t := newTask(c, .TopDecl);
+    t.Entity = e;
+    HM.set(c.EntityTasks, e, t);
+    enqueueTask(c, t);
+    return t;
+}
+
+enqueueProcBody :: (c: *Checker, info: *ProcInfo) -> *Task {
+    t := newTask(c, .ProcBody);
+    t.ProcInfo = info;
+    enqueueTask(c, t);
+    return t;
+}
+
+enqueueRunStmt :: (c: *Checker, pr: PendingRun) -> *Task {
+    t := newTask(c, .RunStmt);
+    t.Run = pr;
+    enqueueTask(c, t);
+    return t;
+}
+
+enqueueStaticIf :: (c: *Checker, pif: PendingIf) -> *Task {
+    t := newTask(c, .StaticIf);
+    t.StaticIf = pif;
+    c.OpenProducers += 1;
+    pif.Module.OpenProducers += 1;
+    enqueueTask(c, t);
+    return t;
+}
+
+enqueueBareImport :: (c: *Checker, imp: PendingImport) -> *Task {
+    t := newTask(c, .BareImport);
+    t.BareImport = imp;
+    c.OpenProducers += 1;
+    imp.Module.OpenProducers += 1;
+    enqueueTask(c, t);
+    return t;
+}
+
+canWaitForName :: (c: *Checker) -> bool {
+    if c.FinalPass  return false;
+    return c.OpenProducers > 0 || (c.Intercept && !c.StallExhausted);
+}
+
+canWaitForModuleMember :: (c: *Checker, mod: *Module) -> bool {
+    if c.FinalPass  return false;
+    return mod.OpenProducers > 0 || (c.Intercept && !c.StallExhausted);
+}
+
+yieldWait :: (c: *Checker, w: WaitInfo) {
+    if c.Yielded  return;
+    c.Yielded = true;
+    c.Wait = w;
+}
+
+yieldEntity :: (c: *Checker, e: *Entity) {
+    yieldWait(c, .{ Kind = .Entity, Entity = e });
+}
+
+yieldTypeComplete :: (c: *Checker, t: *Types.Type) {
+    yieldWait(c, .{ Kind = .TypeComplete, Type = t });
+}
+
+yieldProcBody :: (c: *Checker, info: *ProcInfo) {
+    yieldWait(c, .{ Kind = .ProcBody, ProcInfo = info });
+}
+
+yieldName :: (c: *Checker, scope: *Scope, name: string) {
+    yieldWait(c, .{ Kind = .NameInScope, Scope = scope, Name = name });
+}
+
+yieldModuleMember :: (c: *Checker, mod: *Module, name: string) {
+    yieldWait(c, .{ Kind = .ModuleMember, Module = mod, Name = name });
+}
+
+parkTask :: (c: *Checker, t: *Task, w: WaitInfo) {
+    t.Waiting = w;
+    if w.Kind == {
+        case .None;
+        case .Entity;
+            list, ok := HM.get(c.EntityWaiters, w.Entity);
+            if !ok {
+                list = new([..] *Task, c.ScratchAlloc);
+                list.*.Allocator = c.ScratchAlloc;
+                HM.set(c.EntityWaiters, w.Entity, list);
+            }
+            arrayAdd(list, t);
+        case .TypeComplete;
+            list, ok := HM.get(c.TypeWaiters, w.Type);
+            if !ok {
+                list = new([..] *Task, c.ScratchAlloc);
+                list.*.Allocator = c.ScratchAlloc;
+                HM.set(c.TypeWaiters, w.Type, list);
+            }
+            arrayAdd(list, t);
+        case .NameInScope, .ModuleMember;
+            arrayAdd(*c.NameWaiters, t);
+        case .ProcBody;
+            list, ok := HM.get(c.ProcWaiters, w.ProcInfo);
+            if !ok {
+                list = new([..] *Task, c.ScratchAlloc);
+                list.*.Allocator = c.ScratchAlloc;
+                HM.set(c.ProcWaiters, w.ProcInfo, list);
+            }
+            arrayAdd(list, t);
+    }
+}
+
+wakeProcWaiters :: (c: *Checker, info: *ProcInfo) {
+    list, ok := HM.get(c.ProcWaiters, info);
+    if !ok || list.*.Count == 0  return;
+    HM.remove(c.ProcWaiters, info);
+    for t: list.* {
+        if !t.Done && t.Waiting.Kind == .ProcBody && t.Waiting.ProcInfo == info {
+            enqueueTask(c, t);
+        }
+    }
+}
+
+wakeEntityWaiters :: (c: *Checker, e: *Entity) {
+    list, ok := HM.get(c.EntityWaiters, e);
+    if !ok || list.*.Count == 0  return;
+    HM.remove(c.EntityWaiters, e);
+    for t: list.* {
+        if !t.Done && t.Waiting.Kind == .Entity && t.Waiting.Entity == e {
+            enqueueTask(c, t);
+        }
+    }
+}
+
+wakeTypeWaiters :: (c: *Checker, ty: *Types.Type) {
+    list, ok := HM.get(c.TypeWaiters, ty);
+    if !ok || list.*.Count == 0  return;
+    HM.remove(c.TypeWaiters, ty);
+    for t: list.* {
+        if !t.Done && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == ty {
+            enqueueTask(c, t);
+        }
+    }
+}
+
+wakeNameWaiters :: (c: *Checker) {
+    if c.NameWaiters.Count == 0  return;
+    waiting := newArray(c.NameWaiters.Count, *Task, c.ScratchAlloc);
+    for t, i: c.NameWaiters  waiting[i] = t;
+    c.NameWaiters.Count = 0;
+    for t: waiting {
+        if !t.Done && (t.Waiting.Kind == .NameInScope || t.Waiting.Kind == .ModuleMember) {
+            enqueueTask(c, t);
+        }
+    }
+}
+
+finishProducer :: (c: *Checker, mod: *Module) {
+    c.OpenProducers -= 1;
+    mod.OpenProducers -= 1;
+    c.ProducersBlocked = false;
+    wakeNameWaiters(c);
+}
+
+// Runs tasks until the check is complete or, with intercept, until an event.
+step :: (s: *Session) -> StepEvent {
+    c := s.Checker;
+    c.Typechecked.Count = 0;
+
+    if c.IdleTasks >= 0 {
+        if c.Tasks.Count == c.IdleTasks {
+            c.StallExhausted = true;
+            wakeNameWaiters(c);
+        }
+        c.IdleTasks = -1;
+    }
+
+    for true {
+        if c.Intercept && c.Typechecked.Count > 0  return .Typechecked;
+
+        // 1 & 2: Ready declaration, #if and bare #import tasks, then Context layout.
+        if runReadyDecl(c)  continue;
+
+        if !c.ContextQueued && hasProducerWaitingForContext(c) {
+            queueContextTask(c);
+            continue;
+        }
+
+        // 3: Break declaration stalls before running procedure bodies.
+        canAdd := c.Intercept && !c.StallExhausted;
+        if !canAdd && !((c.ReadyProcs.Count > 0 || !c.ContextQueued) && hasProducerWaitingForBody(c)) && hasWaitingDeclTask(c) && breakDeclStall(c) {
+            continue;
+        }
+
+        // 4: Run ready procedure body tasks.
+        if runReadyProc(c)  continue;
+
+        // 5: All ready queues are empty.
+        if !c.ContextQueued {
+            queueContextTask(c);
+            continue;
+        }
+        if canAdd {
+            c.IdleTasks = c.Tasks.Count;
+            return .Idle;
+        }
+        if !hasAnyWaitingTask(c) || !breakAnyStall(c) {
+            return .Done;
+        }
+    }
+    return .Done;
+}
+
+popFrontTask :: (q: *[..] *Task) -> *Task {
+    t := q.*[0];
+    for i: 1..<q.*.Count {
+        q.*[i - 1] = q.*[i];
+    }
+    q.*.Count -= 1;
+    return t;
+}
+
+runReadyDecl :: (c: *Checker) -> bool {
+    if c.ReadyDecls.Count > 0 {
+        t := popFrontTask(*c.ReadyDecls);
+        t.InQueue = false;
+        if !t.Done  runTask(c, t, finalPass = false);
+        return true;
+    }
+    if !c.ContextQueued && c.OpenProducers == 0 && !hasWaitingImportDecl(c) {
+        queueContextTask(c);
+        return true;
+    }
+    return false;
+}
+
+runReadyProc :: (c: *Checker) -> bool {
+    if c.ReadyProcs.Count == 0  return false;
+    t := popFrontTask(*c.ReadyProcs);
+    t.InQueue = false;
+    if !t.Done  runTask(c, t, finalPass = false);
+    return true;
+}
+
+recordTypechecked :: (c: *Checker, e: *Entity) {
+    if !c.Intercept || (e.Module != null && e.Module.Implicit)  return;
+    if e.Kind == .Proc || e.Kind == .PolyProc || e.Kind == .Type || e.Kind == .Const || e.Kind == .Var {
+        arrayAdd(*c.Typechecked, e);
+    }
+}
+
+hasProducerWaitingForContext :: (c: *Checker) -> bool {
+    if c.OpenProducers == 0  return false;
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue && (t.Kind == .StaticIf || t.Kind == .BareImport) &&
+           t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType {
+            return true;
+        }
+    }
+    return false;
+}
+
+hasProducerWaitingForBody :: (c: *Checker) -> bool {
+    if c.OpenProducers == 0  return false;
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue && (t.Kind == .StaticIf || t.Kind == .BareImport) && waitsForBody(c, t) {
+            return true;
+        }
+    }
+    return false;
+}
+
+hasWaitingDeclTask :: (c: *Checker) -> bool {
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue && t.Kind != .ProcBody && !waitsForBody(c, t)  return true;
+    }
+    return false;
+}
+
+hasAnyWaitingTask :: (c: *Checker) -> bool {
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue  return true;
+    }
+    return false;
+}
+
+breakDeclStall :: (c: *Checker) -> bool {
+    earliest: *Task;
+    earliestProducer: *Task;
+    for t: c.Tasks {
+        if t.Done || t.InQueue || t.Kind == .ProcBody || waitsForBody(c, t)  continue;
+        if !c.Out.ContextType.Complete && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType  continue;
+        if earliest == null  earliest = t;
+        if earliestProducer == null && (t.Kind == .StaticIf || t.Kind == .BareImport) {
+            earliestProducer = t;
+        }
+    }
+    if earliest == null  return false;
+    if unblockProducers(c)  return true;
+
+    if earliest.Waiting.Kind == .Entity {
+        cycleTask := findEntityCycle(c, earliest);
+        if cycleTask != null {
+            reportEntityCycle(c, cycleTask);
+            return true;
+        }
+    }
+
+    if earliestProducer != null && (earliestProducer.Waiting.Kind == .NameInScope || earliestProducer.Waiting.Kind == .ModuleMember) {
+        runTask(c, earliestProducer, finalPass = true);
+        return true;
+    }
+
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue && t.Kind == .TopDecl && t.Waiting.Kind == .Entity {
+            cycleTask := findEntityCycle(c, t);
+            if cycleTask != null {
+                reportEntityCycle(c, cycleTask);
+                return true;
+            }
+        }
+    }
+
+    runTask(c, earliest, finalPass = true);
+    return true;
+}
+
+breakAnyStall :: (c: *Checker) -> bool {
+    if unblockProducers(c)  return true;
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue && t.Waiting.Kind == .ProcBody {
+            runTask(c, t, finalPass = true);
+            return true;
+        }
+    }
+    if breakDeclStall(c)  return true;
+    for t: c.Tasks {
+        if !t.Done && !t.InQueue {
+            runTask(c, t, finalPass = true);
+            return true;
+        }
+    }
+    return false;
+}
+
+unblockProducers :: (c: *Checker) -> bool {
+    if c.ProducersBlocked || c.OpenProducers == 0  return false;
+    for t: c.Tasks {
+        if t.Done || (t.Kind != .StaticIf && t.Kind != .BareImport)  continue;
+        isCtxWait := t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType;
+        if t.InQueue || (t.Waiting.Kind != .NameInScope && t.Waiting.Kind != .ModuleMember && !waitsForBody(c, t) && !isCtxWait) {
+            return false;
+        }
+    }
+    c.ProducersBlocked = true;
+    wakeNameWaiters(c);
+    return true;
+}
+
+waitsForBody :: (c: *Checker, t: *Task) -> bool {
+    cur := t;
+    for _: 0..<c.Tasks.Count {
+        if cur == null || cur.Done  return false;
+        if cur.Waiting.Kind == .ProcBody  return true;
+        if cur.Waiting.Kind != .Entity  return false;
+        next, ok := HM.get(c.EntityTasks, cur.Waiting.Entity);
+        if !ok  return false;
+        cur = next;
+    }
+    return false;
+}
+
+// Follows Entity wait edges starting at start to find the earliest task in a cycle, if any.
+findEntityCycle :: (c: *Checker, start: *Task) -> *Task {
+    chain: [..] *Task;
+    chain.Allocator = TEMP;
+    cur := start;
+    for cur != null && !cur.Done && cur.Waiting.Kind == .Entity {
+        for prev, idx: chain {
+            if prev == cur {
+                best := cur;
+                for i: idx..<chain.Count {
+                    if chain[i].Id < best.Id  best = chain[i];
+                }
+                return best;
+            }
+        }
+        arrayAdd(*chain, cur);
+        next, ok := HM.get(c.EntityTasks, cur.Waiting.Entity);
+        if !ok  break;
+        cur = next;
+    }
+    return null;
+}
+
+reportEntityCycle :: (c: *Checker, t: *Task) {
+    e := t.Entity;
+    file := ifx e.File != null then e.File else c.File;
+    Diag.error(c.OutDiags, file, e.Span, "the declaration of '%' depends on itself", e.Name);
+    e.Type  = Types.tInvalid;
+    e.State = .Resolved;
+    t.Done  = true;
+    t.Waiting = .{};
+    wakeEntityWaiters(c, e);
+}
+
+runTask :: (c: *Checker, t: *Task, finalPass: bool) {
+    outDiags := c.OutDiags;
+    taskDiags: Diag.Diagnostics;
+    Diag.init(*taskDiags, outDiags.Allocator);
+
+    c.Diags      = *taskDiags;
+    c.Yielded    = false;
+    c.Wait       = .{};
+    c.FinalPass  = finalPass;
+    c.ActiveTask = t;
+
+    if t.Kind == {
+        case .TopDecl;     resolveTopEntity(c, t.Entity);
+        case .ProcBody;    checkProcBody(c, t.ProcInfo);
+        case .StaticIf;    runStaticIfTask(c, t.StaticIf);
+        case .BareImport;  runBareImportTask(c, t.BareImport);
+        case .ContextType; runContextTask(c);
+        case .RunStmt;     runRunStmtTask(c, t.Run);
+    }
+
+    c.Diags      = outDiags;
+    c.FinalPass  = false;
+    c.ActiveTask = null;
+
+    if c.Yielded {
+        Diag.destroy(*taskDiags);
+        c.Yielded = false;
+        w := c.Wait;
+        c.Wait = .{};
+        parkTask(c, t, w);
+        return;
+    }
+
+    // Commit task diagnostics (deduplicating tagged warnings).
+    skipNotes := false;
+    for d: taskDiags.List {
+        if d.Severity == .Note {
+            if skipNotes {
+                if d.Message.Data != null  free(cast(*void) d.Message.Data, d.Message.Count, outDiags.Allocator);
+                continue;
+            }
+            arrayAdd(*outDiags.List, d);
+            continue;
+        }
+        skipNotes = false;
+        if d.Tag.Count > 0 {
+            dup := false;
+            for prev: outDiags.List {
+                if prev.Tag == d.Tag && prev.File == d.File && prev.Span.Lo == d.Span.Lo && prev.Message == d.Message {
+                    dup = true;
+                    break;
+                }
+            }
+            if dup {
+                if d.Message.Data != null  free(cast(*void) d.Message.Data, d.Message.Count, outDiags.Allocator);
+                skipNotes = true;
+                continue;
+            }
+        }
+        arrayAdd(*outDiags.List, d);
+        if d.Severity == .Error        outDiags.ErrorCount += 1;
+        else if d.Severity == .Warning outDiags.WarningCount += 1;
+    }
+    arrayFree(*taskDiags.List);
+    t.Done = true;
+    t.Waiting = .{};
+}
+
+runStaticIfTask :: (c: *Checker, pif: PendingIf) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = pif.File;
+    c.FileScope          = pif.Scope;
+    c.Scope              = pif.Scope;
+    c.Module             = pif.Module;
+    c.ProcInfo           = null;
+    c.LoopDepth          = 0;
+    c.DeferDepth         = 0;
+    c.SuppressedWarnings = pif.Suppressed;
+
+    taken, ok := checkStaticCond(c, pif.Node.Cond);
+    if c.Yielded  return;
+    if ok {
+        HM.set(c.Out.StaticIfs, *pif.Node.Base, taken);
+        branch := ifx taken then pif.Node.Body else pif.Node.ElseStmt;
+        if branch != null {
+            queue: [..] PendingFile;
+            queue.Allocator = c.ScratchAlloc;
+            inFileScope := pif.IsFilePrivate;
+            fileSuppressed := pif.Suppressed;
+            if branch.Kind == .Block {
+                b := cast(*Ast.Block) branch;
+                processFileStmts(c, b.Stmts, pif.Module, pif.Scope, false, true, *inFileScope, *fileSuppressed, *queue);
+            } else {
+                one := [1] *Ast.Node.[ branch ];
+                processFileStmts(c, one[0..<1], pif.Module, pif.Scope, false, true, *inFileScope, *fileSuppressed, *queue);
+            }
+            drainLoadedFiles(c, pif.Module, *queue);
+        }
+    }
+    finishProducer(c, pif.Module);
+}
+
+runRunStmtTask :: (c: *Checker, pr: PendingRun) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = pr.File;
+    c.FileScope          = pr.Scope;
+    c.Scope              = pr.Scope;
+    c.Module             = pr.Module;
+    c.ProcInfo           = null;
+    c.LoopDepth          = 0;
+    c.DeferDepth         = 0;
+    c.HasContext         = false;
+    c.SuppressedWarnings = pr.Suppressed;
+
+    if pr.Directive.Name == "assert" {
+        checkStaticAssert(c, pr.Directive);
+        return;
+    }
+    checkExpr(c, *pr.Directive.Base, null);
+}
+
+runBareImportTask :: (c: *Checker, imp: PendingImport) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = imp.File;
+    c.FileScope          = imp.Scope;
+    c.Scope              = imp.Scope;
+    c.Module             = imp.Module;
+    c.ProcInfo           = null;
+    c.LoopDepth          = 0;
+    c.DeferDepth         = 0;
+    c.SuppressedWarnings = imp.Suppressed;
+
+    target := resolveImport(c, imp.Directive);
+    if c.Yielded  return;
+    if target != null {
+        tr := new(TrackedImport, c.ScratchAlloc);
+        tr.* = .{
+            File       = imp.File,
+            Span       = imp.Directive.Span,
+            Directive  = imp.Directive,
+            Scope      = imp.Scope,
+            Module     = imp.Module,
+            Target     = target,
+            Suppressed = imp.Suppressed,
+        };
+        arrayAdd(*c.TrackedImports, tr);
+        if imp.IsFilePrivate {
+            arrayAdd(*imp.Scope.Imports, target);
+            HM.set(imp.Scope.ImportTrackers, target, tr);
+        } else {
+            arrayAdd(*imp.Module.ExportScope.Imports, target);
+            HM.set(imp.Module.ExportScope.ImportTrackers, target, tr);
+        }
+    }
+    finishProducer(c, imp.Module);
+}
+
+hasWaitingImportDecl :: (c: *Checker) -> bool {
+    for t: c.Tasks {
+        if t.Done || t.Kind != .TopDecl || t.Entity == null || t.Entity.Decl == null  continue;
+        d := t.Entity.Decl;
+        if t.Entity.Index < d.Values.Count && d.Values[t.Entity.Index].Kind == .Directive {
+            dir := cast(*Ast.Directive) d.Values[t.Entity.Index];
+            if dir.Name == "import"  return true;
+        }
+    }
+    return false;
+}
+
+queueContextTask :: (c: *Checker) {
+    c.ContextQueued = true;
+    enqueueTask(c, newTask(c, .ContextType));
+}
+
+runContextTask :: (c: *Checker) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    t := c.Out.ContextType;
+    arrayAdd(*c.ActiveTypes, t);
+    defer c.ActiveTypes.Count -= 1;
+
+    fields: [..] Types.Field;
+    fields.Allocator = c.OutAlloc;
+    defaults: [..] PendingFieldDefault;
+    defaults.Allocator = TEMP;
+    usedNames := HM.create(string, bool, 16, TEMP);
+
+    arrayAdd(*fields, Types.Field.{ Name = "ThreadIndex", Type = Types.tU32 });
+    HM.set(usedNames, "ThreadIndex", true);
+
+    for ac: c.AddContexts {
+        c.File       = ac.File;
+        c.FileScope  = ac.Scope;
+        c.Scope      = ac.Scope;
+        c.Module     = ac.Module;
+        c.ProcInfo   = null;
+        c.HasContext = false;
+        one := [1] *Ast.Node.[ *ac.Decl.Base ];
+        checkStructMembers(c, one[0..<1], *fields, *defaults, usedNames, isUnion = false);
+        if c.Yielded  return;
+    }
+    Types.setFields(t, fields[0..<fields.Count], c.Opts.BitfieldRule);
+    for def: defaults {
+        setFieldDefault(c, t, def.Index, def.Expr);
+    }
+    wakeTypeWaiters(c, t);
+}
