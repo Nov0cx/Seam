@@ -1,0 +1,92 @@
+// Unit tests for the built-in Seam runtime embedded in the self-hosted compiler (Apache 2.0 license, see LICENSE).
+
+Runtime :: #import "Runtime";
+
+runtimeSourceTypechecksAndExportsAllSymbols :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Runtime.runtimeSourceFile(alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        if diags.List.Count > 0 {
+            db: StringBuilder;
+            builderInit(*db, 256, alloc);
+            Diag.writeAll(*db, *diags);
+            print("%", builderStringView(*db));
+        }
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(diags.WarningCount, cast(s64) 0);
+
+        expectedExports := [7] string.[
+            "__seam_trap_div_zero",
+            "__seam_trap_bounds",
+            "__seam_trap_shift_s64",
+            "__seam_trap_shift_u64",
+            "__seam_trap_slice_bounds",
+            "__seam_str_eq",
+            "__seam_str_cmp",
+        ];
+
+        for sym: expectedExports {
+            found := false;
+            for p: out.Procs {
+                if p.ExportName == sym {
+                    found = true;
+                    expect(p.Type != null && p.Type.CCall);
+                    break;
+                }
+            }
+            expect(found);
+        }
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+runtimeStringAndTrapFormatting :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        expect(Runtime.strEq("", ""));
+        expect(Runtime.strEq("seam", "seam"));
+        expect(!Runtime.strEq("seam", "seams"));
+        expect(!Runtime.strEq("seam", "SEAM"));
+
+        expectEq(Runtime.strCmp("", ""), cast(s32) 0);
+        expectEq(Runtime.strCmp("abc", "abc"), cast(s32) 0);
+        expectEq(Runtime.strCmp("abc", "abd"), cast(s32) -1);
+        expectEq(Runtime.strCmp("abd", "abc"), cast(s32) 1);
+        expectEq(Runtime.strCmp("ab", "abc"), cast(s32) -1);
+        expectEq(Runtime.strCmp("abc", "ab"), cast(s32) 1);
+
+        arena: Arena;
+        arenaInit(*arena, 8 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        expectEq(Runtime.formatTrapDivZero("a.sm", 10, 5, alloc), "a.sm:10:5: runtime error: division by zero\n");
+        expectEq(Runtime.formatTrapDivZero("", 1, 2, alloc), "<unknown>:1:2: runtime error: division by zero\n");
+        expectEq(Runtime.formatTrapBounds("a.sm", 2, 3, 5, 4, alloc), "a.sm:2:3: runtime error: index 5 out of bounds 0..<4\n");
+        expectEq(Runtime.formatTrapShiftS64("a.sm", 2, 3, -1, 64, alloc), "a.sm:2:3: runtime error: shift count -1 out of range 0..<64\n");
+        expectEq(Runtime.formatTrapShiftU64("a.sm", 2, 3, 64, 64, alloc), "a.sm:2:3: runtime error: shift count 64 out of range 0..<64\n");
+        expectEq(Runtime.formatTrapSliceBounds("a.sm", 2, 3, 1, 9, 5, false, alloc), "a.sm:2:3: runtime error: slice bounds 1..<9 out of range 0..<5\n");
+        expectEq(Runtime.formatTrapSliceBounds("a.sm", 2, 3, 4, 2, -1, true, alloc), "a.sm:2:3: runtime error: slice bounds 4..=2 are invalid\n");
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

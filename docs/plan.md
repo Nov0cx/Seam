@@ -189,6 +189,7 @@ compiler/
     Workspace/            # Build metaprogram workspaces and #compiler procs
     LIR/                  # Lowered IR types, verifier, text printer
     Codegen/              # Seam IR to Lowered IR (Seam ABI, C ABI, checks, traps)
+    Runtime/              # Built-in Seam runtime (traps, string compare; replaces runtime/seam_runtime.c)
     Backend/
       Backend.smi         # Backend interface
       LLVM/               # LLVM 23 C API bindings and emitter impl
@@ -279,7 +280,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
   - [ ] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
   - [ ] Thread-safety tests under the thread sanitizer (`-sanitize thread` on Linux)
 - [ ] Remove C runtime and `libc` dependencies where possible (macOS keeps `libSystem` because it has no stable syscall ABI; the compiler binary still links `libLLVM` and `libffi` until stage E replaces them):
-  - [ ] Replace `runtime/seam_runtime.c` with Seam runtime code (traps, string compare, memory helpers, program entry points)
+  - [x] Replace `runtime/seam_runtime.c` with Seam runtime code in `compiler/modules/Runtime/` (traps, string compare; no C runtime source in the self-hosted compiler)
   - [ ] Windows: drop `libc` / CRT from Seam programs (use Win32 system DLLs, with `kernel32` `HeapAlloc` / `HeapReAlloc` / `HeapFree` until the native heap allocator replaces it)
   - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`)
 - [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with declared `#run` inputs; a `#run` with untracked `#foreign` calls is not cached)

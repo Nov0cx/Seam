@@ -1,0 +1,258 @@
+// Built-in Seam runtime embedded in the self-hosted compiler (Apache 2.0 license, see LICENSE).
+// Replaces runtime/seam_runtime.c: provides traps and string comparison in pure Seam
+// with zero stdlib, stdio, or libc memcmp dependencies.
+
+#import "Core";
+Source :: #import "Source";
+
+RUNTIME_FILE_NAME :: "<seam-runtime>";
+
+// Self-contained Seam source compiled into executables and shared libraries by the self-hosted compiler.
+RUNTIME_SOURCE :: #string END_RUNTIME
+// Built-in Seam runtime (zlib license, see LICENSE-ZLIB).
+
+__seam_trap_div_zero :: (file: *u8, line: s64, col: s64) #c_call #cold #export "__seam_trap_div_zero" {
+    buf: [512] u8;
+    n := rtFormatLoc(*buf[0], 512, file, line, col);
+    n = rtAppendStr(*buf[0], 512, n, ": runtime error: division by zero\n");
+    rtWriteStderrAndExit(*buf[0], n);
+}
+
+__seam_trap_bounds :: (file: *u8, line: s64, col: s64, index: s64, count: s64) #c_call #cold #export "__seam_trap_bounds" {
+    buf: [512] u8;
+    n := rtFormatLoc(*buf[0], 512, file, line, col);
+    n = rtAppendStr(*buf[0], 512, n, ": runtime error: index ");
+    n = rtAppendS64(*buf[0], 512, n, index);
+    n = rtAppendStr(*buf[0], 512, n, " out of bounds 0..<");
+    n = rtAppendS64(*buf[0], 512, n, count);
+    n = rtAppendByte(*buf[0], 512, n, 10);
+    rtWriteStderrAndExit(*buf[0], n);
+}
+
+__seam_trap_shift_s64 :: (file: *u8, line: s64, col: s64, count: s64, bits: s64) #c_call #cold #export "__seam_trap_shift_s64" {
+    buf: [512] u8;
+    n := rtFormatLoc(*buf[0], 512, file, line, col);
+    n = rtAppendStr(*buf[0], 512, n, ": runtime error: shift count ");
+    n = rtAppendS64(*buf[0], 512, n, count);
+    n = rtAppendStr(*buf[0], 512, n, " out of range 0..<");
+    n = rtAppendS64(*buf[0], 512, n, bits);
+    n = rtAppendByte(*buf[0], 512, n, 10);
+    rtWriteStderrAndExit(*buf[0], n);
+}
+
+__seam_trap_shift_u64 :: (file: *u8, line: s64, col: s64, count: u64, bits: s64) #c_call #cold #export "__seam_trap_shift_u64" {
+    buf: [512] u8;
+    n := rtFormatLoc(*buf[0], 512, file, line, col);
+    n = rtAppendStr(*buf[0], 512, n, ": runtime error: shift count ");
+    n = rtAppendU64(*buf[0], 512, n, count);
+    n = rtAppendStr(*buf[0], 512, n, " out of range 0..<");
+    n = rtAppendS64(*buf[0], 512, n, bits);
+    n = rtAppendByte(*buf[0], 512, n, 10);
+    rtWriteStderrAndExit(*buf[0], n);
+}
+
+__seam_trap_slice_bounds :: (file: *u8, line: s64, col: s64, lo: s64, hi: s64, count: s64, inclusive: s64) #c_call #cold #export "__seam_trap_slice_bounds" {
+    buf: [512] u8;
+    n := rtFormatLoc(*buf[0], 512, file, line, col);
+    n = rtAppendStr(*buf[0], 512, n, ": runtime error: slice bounds ");
+    n = rtAppendS64(*buf[0], 512, n, lo);
+    if inclusive != 0 {
+        n = rtAppendStr(*buf[0], 512, n, "..=");
+    } else {
+        n = rtAppendStr(*buf[0], 512, n, "..<");
+    }
+    n = rtAppendS64(*buf[0], 512, n, hi);
+    if count >= 0 {
+        n = rtAppendStr(*buf[0], 512, n, " out of range 0..<");
+        n = rtAppendS64(*buf[0], 512, n, count);
+    } else {
+        n = rtAppendStr(*buf[0], 512, n, " are invalid");
+    }
+    n = rtAppendByte(*buf[0], 512, n, 10);
+    rtWriteStderrAndExit(*buf[0], n);
+}
+
+__seam_str_eq :: (aData: *u8, aCount: s64, bData: *u8, bCount: s64) -> u8 #c_call #no_bounds_check #export "__seam_str_eq" {
+    if aCount != bCount  return 0;
+    if aCount == 0 || aData == bData  return 1;
+    i: s64 = 0;
+    for i < aCount {
+        if (aData + i).* != (bData + i).*  return 0;
+        i += 1;
+    }
+    return 1;
+}
+
+__seam_str_cmp :: (aData: *u8, aCount: s64, bData: *u8, bCount: s64) -> s32 #c_call #no_bounds_check #export "__seam_str_cmp" {
+    n := ifx aCount < bCount then aCount else bCount;
+    i: s64 = 0;
+    for i < n {
+        ca := (aData + i).*;
+        cb := (bData + i).*;
+        if ca != cb  return ifx ca < cb then cast(s32) -1 else cast(s32) 1;
+        i += 1;
+    }
+    if aCount < bCount  return -1;
+    if aCount > bCount  return 1;
+    return 0;
+}
+
+#scope_file
+
+rtAppendByte :: (dst: *u8, cap: s64, pos: s64, ch: u8) -> s64 #c_call #no_bounds_check {
+    if pos >= cap  return pos;
+    (dst + pos).* = ch;
+    return pos + 1;
+}
+
+rtAppendStr :: (dst: *u8, cap: s64, pos: s64, s: string) -> s64 #c_call #no_bounds_check {
+    p := pos;
+    i: s64 = 0;
+    for i < s.Count && p < cap {
+        (dst + p).* = (s.Data + i).*;
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+rtAppendCStr :: (dst: *u8, cap: s64, pos: s64, s: *u8) -> s64 #c_call #no_bounds_check {
+    if s == null  return rtAppendStr(dst, cap, pos, "<unknown>");
+    p := pos;
+    i: s64 = 0;
+    for p < cap {
+        ch := (s + i).*;
+        if ch == 0  break;
+        (dst + p).* = ch;
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+rtAppendU64 :: (dst: *u8, cap: s64, pos: s64, value: u64) -> s64 #c_call #no_bounds_check {
+    tmp: [24] u8;
+    count: s64 = 0;
+    v := value;
+    if v == 0 {
+        tmp[0] = 48;
+        count = 1;
+    } else {
+        for v > 0 {
+            tmp[count] = cast(u8) (48 + (v % 10));
+            v = v / 10;
+            count += 1;
+        }
+    }
+    p := pos;
+    i := count - 1;
+    for i >= 0 && p < cap {
+        (dst + p).* = tmp[i];
+        p += 1;
+        i -= 1;
+    }
+    return p;
+}
+
+rtAppendS64 :: (dst: *u8, cap: s64, pos: s64, value: s64) -> s64 #c_call #no_bounds_check {
+    p := pos;
+    if value < 0 {
+        p = rtAppendByte(dst, cap, p, 45); // '-'
+        mag := cast(u64) (-(value + 1)) + 1;
+        return rtAppendU64(dst, cap, p, mag);
+    }
+    return rtAppendU64(dst, cap, p, cast(u64) value);
+}
+
+rtFormatLoc :: (dst: *u8, cap: s64, file: *u8, line: s64, col: s64) -> s64 #c_call #no_bounds_check {
+    n := rtAppendCStr(dst, cap, 0, file);
+    n = rtAppendByte(dst, cap, n, 58); // ':'
+    n = rtAppendS64(dst, cap, n, line);
+    n = rtAppendByte(dst, cap, n, 58); // ':'
+    n = rtAppendS64(dst, cap, n, col);
+    return n;
+}
+
+#if OS == .Windows {
+    RT_KERNEL32 :: #system_library "kernel32";
+    RT_STD_ERROR_HANDLE :: cast(u32) 0xFFFF_FFF4; // (DWORD)-12
+
+    rtGetStdHandle :: (nStdHandle: u32) -> *void #foreign RT_KERNEL32 "GetStdHandle";
+    rtWriteFile    :: (hFile: *void, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: *void) -> s32 #foreign RT_KERNEL32 "WriteFile";
+    rtExitProcess  :: (uExitCode: u32) #foreign RT_KERNEL32 "ExitProcess";
+
+    rtWriteStderrAndExit :: (data: *u8, count: s64) #c_call #cold {
+        h := rtGetStdHandle(RT_STD_ERROR_HANDLE);
+        if h != null && count > 0 {
+            written: u32 = 0;
+            _ = rtWriteFile(h, data, cast(u32) count, *written, null);
+        }
+        rtExitProcess(1);
+    }
+} else {
+    RT_LIBC :: #system_library "libc";
+
+    rtWrite :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign RT_LIBC "write";
+    rtExit  :: (status: s32) #foreign RT_LIBC "_exit";
+
+    rtWriteStderrAndExit :: (data: *u8, count: s64) #c_call #cold {
+        if count > 0  _ = rtWrite(2, data, cast(u64) count);
+        rtExit(1);
+    }
+}
+END_RUNTIME;
+
+// Returns a synthetic SourceFile containing the built-in Seam runtime source.
+runtimeSourceFile :: (allocator := context.Allocator) -> *Source.SourceFile {
+    return Source.makeFile(RUNTIME_FILE_NAME, RUNTIME_SOURCE, allocator);
+}
+
+// Host-callable helpers mirroring the built-in runtime formatting and string ops (used by unit tests).
+
+strEq :: (a: string, b: string) -> bool {
+    if a.Count != b.Count  return false;
+    if a.Count == 0 || a.Data == b.Data  return true;
+    for i: 0..<a.Count {
+        if a[i] != b[i]  return false;
+    }
+    return true;
+}
+
+strCmp :: (a: string, b: string) -> s32 {
+    n := ifx a.Count < b.Count then a.Count else b.Count;
+    for i: 0..<n {
+        if a[i] != b[i]  return ifx a[i] < b[i] then cast(s32) -1 else cast(s32) 1;
+    }
+    if a.Count < b.Count  return -1;
+    if a.Count > b.Count  return 1;
+    return 0;
+}
+
+formatTrapDivZero :: (file: string, line: s64, col: s64, allocator := context.Allocator) -> string {
+    f := ifx file.Count > 0 then file else "<unknown>";
+    return aprint(allocator, "%:%:%: runtime error: division by zero\n", f, line, col);
+}
+
+formatTrapBounds :: (file: string, line: s64, col: s64, index: s64, count: s64, allocator := context.Allocator) -> string {
+    f := ifx file.Count > 0 then file else "<unknown>";
+    return aprint(allocator, "%:%:%: runtime error: index % out of bounds 0..<%\n", f, line, col, index, count);
+}
+
+formatTrapShiftS64 :: (file: string, line: s64, col: s64, count: s64, bits: s64, allocator := context.Allocator) -> string {
+    f := ifx file.Count > 0 then file else "<unknown>";
+    return aprint(allocator, "%:%:%: runtime error: shift count % out of range 0..<%\n", f, line, col, count, bits);
+}
+
+formatTrapShiftU64 :: (file: string, line: s64, col: s64, count: u64, bits: s64, allocator := context.Allocator) -> string {
+    f := ifx file.Count > 0 then file else "<unknown>";
+    return aprint(allocator, "%:%:%: runtime error: shift count % out of range 0..<%\n", f, line, col, count, bits);
+}
+
+formatTrapSliceBounds :: (file: string, line: s64, col: s64, lo: s64, hi: s64, count: s64, inclusive: bool, allocator := context.Allocator) -> string {
+    f := ifx file.Count > 0 then file else "<unknown>";
+    op := ifx inclusive then "..=" else "..<";
+    if count >= 0 {
+        return aprint(allocator, "%:%:%: runtime error: slice bounds %%% out of range 0..<%\n", f, line, col, lo, op, hi, count);
+    }
+    return aprint(allocator, "%:%:%: runtime error: slice bounds %%% are invalid\n", f, line, col, lo, op, hi);
+}
