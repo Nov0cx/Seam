@@ -1,0 +1,221 @@
+// Floating-point constants: correctly rounded parsing and the shortest text that parses back to the
+// same value (Apache 2.0 license, see LICENSE).
+
+// The f64 nearest to a decimal literal: digits, an optional '.' and digits, an optional exponent.
+// Underscores are ignored. false when text is not such a literal.
+parseF64 :: (text: string) -> f64, bool {
+    clean := newArray(text.Count + 1, u8, TEMP);
+    n: s64 = 0;
+    digits := 0;
+    i: s64 = 0;
+    for i < text.Count && (isDigit(text[i]) || text[i] == 95) {
+        if text[i] != 95 { clean[n] = text[i]; n += 1; digits += 1; }
+        i += 1;
+    }
+    if i < text.Count && text[i] == 46 { // '.'
+        clean[n] = 46;
+        n += 1;
+        i += 1;
+        for i < text.Count && (isDigit(text[i]) || text[i] == 95) {
+            if text[i] != 95 { clean[n] = text[i]; n += 1; digits += 1; }
+            i += 1;
+        }
+    }
+    if digits == 0  return 0.0, false;
+    if i < text.Count && (text[i] == 101 || text[i] == 69) { // 'e' or 'E'
+        clean[n] = 101;
+        n += 1;
+        i += 1;
+        if i < text.Count && (text[i] == 43 || text[i] == 45) {
+            clean[n] = text[i];
+            n += 1;
+            i += 1;
+        }
+        expDigits := 0;
+        for i < text.Count && (isDigit(text[i]) || text[i] == 95) {
+            if text[i] != 95 { clean[n] = text[i]; n += 1; expDigits += 1; }
+            i += 1;
+        }
+        if expDigits == 0  return 0.0, false;
+    }
+    if i != text.Count  return 0.0, false;
+    clean[n] = 0;
+    return cStrtod(clean.Data, null), true;
+}
+
+// Appends v in the shortest form that parses back to v, laid out as %g: an exponent when the
+// decimal exponent is below -4 or at least 6 (for example 0.0001, 100000, 1e+06, 1.5e-07).
+appendShortestF64 :: (b: *StringBuilder, v: f64) {
+    x := v;
+    bits := (cast(*u64) *x).*;
+    neg := (bits >> 63) != 0;
+    expBits := cast(s64) ((bits >> 52) & 0x7FF);
+    mant := bits & 0x000F_FFFF_FFFF_FFFF;
+    if expBits == 0x7FF {
+        if mant != 0 {
+            builderAppend(b, "NaN");
+        } else {
+            builderAppend(b, ifx neg then "-Inf" else "+Inf");
+        }
+        return;
+    }
+    if neg  builderAppendByte(b, 45); // '-'
+    if expBits == 0 && mant == 0 {
+        builderAppendByte(b, 48);
+        return;
+    }
+    // v = mant * 2^e exactly.
+    e: s64;
+    if expBits == 0 {
+        e = -1074;
+    } else {
+        mant |= cast(u64) 1 << 52;
+        e = expBits - 1075;
+    }
+    all, point := exactDigits(mant, e);
+    // The shortest prefix that, rounded, parses back to v.
+    digits: [17] u8;
+    count: s64 = 0;
+    dp: s64 = 0;
+    for p: 1..<18 {
+        count, dp = roundDigits(all, point, p, digits[0..<17]);
+        if digitsValue(digits[0..<count], dp) == (ifx neg then -v else v)  break;
+    }
+    exp := dp - 1;
+    if exp < -4 || exp >= 6 {
+        builderAppendByte(b, digits[0]);
+        if count > 1 {
+            builderAppendByte(b, 46);
+            for k: 1..<count  builderAppendByte(b, digits[k]);
+        }
+        builderAppendByte(b, 101); // 'e'
+        builderAppendByte(b, ifx exp < 0 then cast(u8) 45 else cast(u8) 43);
+        ae := ifx exp < 0 then -exp else exp;
+        if ae < 10  builderAppendByte(b, 48);
+        formatToBuilder(b, "%", ae);
+        return;
+    }
+    if dp <= 0 {
+        builderAppend(b, "0.");
+        for 0..<-dp  builderAppendByte(b, 48);
+        for k: 0..<count  builderAppendByte(b, digits[k]);
+        return;
+    }
+    for k: 0..<dp  builderAppendByte(b, ifx k < count then digits[k] else cast(u8) 48);
+    if count > dp {
+        builderAppendByte(b, 46);
+        for k: dp..<count  builderAppendByte(b, digits[k]);
+    }
+}
+
+#scope_file
+
+LIBC :: #system_library "libc";
+
+cStrtod :: (text: *u8, end: **u8) -> f64 #foreign LIBC "strtod";
+
+isDigit :: (ch: u8) -> bool {
+    return ch >= 48 && ch <= 57;
+}
+
+// The exact decimal digits of mant * 2^e (ASCII, no leading zeros) and the position of the decimal
+// point: the value is 0.d1d2... * 10^point.
+exactDigits :: (mant: u64, e: s64) -> [] u8, s64 {
+    // A big integer in base 10^9, least significant limb first.
+    limbs: [..] u32;
+    limbs.Allocator = TEMP;
+    arrayAdd(*limbs, cast(u32) (mant % 1_000_000_000));
+    arrayAdd(*limbs, cast(u32) ((mant / 1_000_000_000) % 1_000_000_000));
+    arrayAdd(*limbs, cast(u32) (mant / 1_000_000_000_000_000_000));
+    // mant * 2^e = mant * 5^-e / 10^-e for e < 0.
+    shift: s64 = 0;
+    factor: u64 = ifx e >= 0 then 2 else 5;
+    count := ifx e >= 0 then e else -e;
+    if e < 0  shift = -e;
+    for 0..<count {
+        carry: u64 = 0;
+        for k: 0..<limbs.Count {
+            x := cast(u64) limbs[k] * factor + carry;
+            limbs[k] = cast(u32) (x % 1_000_000_000);
+            carry = x / 1_000_000_000;
+        }
+        if carry != 0  arrayAdd(*limbs, cast(u32) carry);
+    }
+    text: [..] u8;
+    text.Allocator = TEMP;
+    for < k: 0..<limbs.Count {
+        limb := limbs[k];
+        chunk: [9] u8;
+        for < j: 0..<9 {
+            chunk[j] = cast(u8) (48 + limb % 10);
+            limb /= 10;
+        }
+        for j: 0..<9 {
+            if text.Count == 0 && chunk[j] == 48  continue;
+            arrayAdd(*text, chunk[j]);
+        }
+    }
+    return text[0..<text.Count], text.Count - shift;
+}
+
+// Rounds the exact digits to p significant digits, half to even. Writes them without trailing zeros
+// to out and returns their count and decimal point.
+roundDigits :: (all: [] u8, point: s64, p: s64, out: [] u8) -> s64, s64 {
+    n := ifx p < all.Count then p else all.Count;
+    for k: 0..<n  out[k] = all[k];
+    dp := point;
+    if p < all.Count {
+        up := false;
+        if all[p] > 53 {
+            up = true;
+        } else if all[p] == 53 { // '5'
+            rest := false;
+            for k: p + 1..<all.Count {
+                if all[k] != 48 { rest = true; break; }
+            }
+            up = rest || ((out[n - 1] - 48) & 1) == 1;
+        }
+        if up {
+            k := n - 1;
+            for k >= 0 && out[k] == 57 {
+                out[k] = 48;
+                k -= 1;
+            }
+            if k < 0 {
+                out[0] = 49;
+                for j: 1..<n  out[j] = 48;
+                dp += 1;
+            } else {
+                out[k] += 1;
+            }
+        }
+    }
+    for n > 1 && out[n - 1] == 48  n -= 1;
+    return n, dp;
+}
+
+// The f64 nearest to 0.digits * 10^dp.
+digitsValue :: (digits: [] u8, dp: s64) -> f64 {
+    text: [..] u8;
+    text.Allocator = TEMP;
+    arrayAdd(*text, 48);
+    arrayAdd(*text, 46);
+    for d: digits  arrayAdd(*text, d);
+    arrayAdd(*text, 101);
+    e := dp;
+    if e < 0 {
+        arrayAdd(*text, 45);
+        e = -e;
+    }
+    tmp: [24] u8;
+    tn: s64 = 0;
+    for true {
+        tmp[tn] = cast(u8) (48 + e % 10);
+        tn += 1;
+        e /= 10;
+        if e == 0  break;
+    }
+    for < k: 0..<tn  arrayAdd(*text, tmp[k]);
+    arrayAdd(*text, 0);
+    return cStrtod(text.Data, null);
+}
