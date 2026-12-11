@@ -79,7 +79,7 @@ PendingIf :: struct {
 // Builds the module search path list:
 // 1. modules/ next to the entry program
 // 2. -module-path directories in order
-// 3. standard modules directory
+// 3. standard modules directory: StdModulesDir, else each of DefaultStdDirs
 buildSearchPaths :: (c: *Checker, entryPath: string, opts: Options) -> [] string {
     paths: [..] string;
     paths.Allocator = c.ScratchAlloc;
@@ -110,27 +110,34 @@ buildSearchPaths :: (c: *Checker, entryPath: string, opts: Options) -> [] string
     if opts.StdModulesDir.Count > 0 {
         addDir(c, *paths, seen, opts.StdModulesDir);
     } else {
-        addDir(c, *paths, seen, "modules");
+        for dir: defaultStdDirs(opts)  addDir(c, *paths, seen, dir);
     }
 
     return paths[0..<paths.Count];
 }
 
+// The standard modules directories without StdModulesDir.
+defaultStdDirs :: (opts: Options) -> [] string {
+    if opts.DefaultStdDirs.Count > 0  return opts.DefaultStdDirs;
+    dirs := newArray(1, string, TEMP);
+    dirs[0] = "modules";
+    return dirs;
+}
+
 // Loads each module in the Prelude folder of the standard modules directory, Memory first.
 loadPreludeModules :: (c: *Checker, rootFile: *Source.SourceFile) {
+    // A replaced standard modules directory without a Prelude folder gets the one of the compiler.
+    dirs: [..] string;
+    dirs.Allocator = TEMP;
+    if c.Opts.StdModulesDir.Count > 0  arrayAdd(*dirs, c.Opts.StdModulesDir);
+    for dir: defaultStdDirs(c.Opts)  arrayAdd(*dirs, dir);
     preludeDir := "";
-    if c.Opts.StdModulesDir.Count > 0 {
-        cand := joinPath(c.Opts.StdModulesDir, PRELUDE_DIR, TEMP);
+    for dir: dirs {
+        cand := joinPath(dir, PRELUDE_DIR, TEMP);
         if fsIsDirectory(c.Fs, cand) {
-            c.PreludeRoot = cloneString(c.Opts.StdModulesDir, c.ScratchAlloc);
+            c.PreludeRoot = cloneString(dir, c.ScratchAlloc);
             preludeDir = cloneString(cand, c.ScratchAlloc);
-        }
-    }
-    if preludeDir.Count == 0 {
-        cand := joinPath("modules", PRELUDE_DIR, TEMP);
-        if fsIsDirectory(c.Fs, cand) {
-            c.PreludeRoot = cloneString("modules", c.ScratchAlloc);
-            preludeDir = cloneString(cand, c.ScratchAlloc);
+            break;
         }
     }
     if preludeDir.Count == 0 {

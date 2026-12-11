@@ -169,6 +169,7 @@ runDriver :: () -> s32 {
             copts := Check.Options.{
                 ModulePaths      = pargs.ModulePaths,
                 LibraryPaths     = pargs.LibraryPaths,
+                DefaultStdDirs   = stdModuleDirs(arenaAlloc),
                 NoWarnings       = pargs.NoWarnings,
                 WarningsAsErrors = pargs.WarningsAsErrors,
                 ExpandSmi        = command == "expand" && hasSuffix(pargs.Path, ".smi"),
@@ -423,6 +424,21 @@ writeTimings :: (t: *Timings) {
     eprint("  total: % ms\n", totalMs);
 }
 
+// The standard modules directories: modules/ next to the executable, one level above it, and
+// modules/ in the current directory.
+stdModuleDirs :: (allocator: Allocator) -> [] string {
+    dirs: [..] string;
+    dirs.Allocator = allocator;
+    exeDir := Check.dirOf(executablePath(allocator));
+    if exeDir.Count > 0 {
+        arrayAdd(*dirs, Check.joinPath(exeDir, "modules", allocator));
+        parent := Check.dirOf(exeDir);
+        if parent.Count > 0  arrayAdd(*dirs, Check.joinPath(parent, "modules", allocator));
+    }
+    arrayAdd(*dirs, "modules");
+    return dirs[0..<dirs.Count];
+}
+
 // OS command-line arguments (argv[0..argc]).
 #if OS == .Windows {
     KERNEL32 :: #system_library "kernel32";
@@ -432,6 +448,7 @@ writeTimings :: (t: *Timings) {
 
     GetCommandLineW     :: () -> *u16 #foreign KERNEL32;
     GetFullPathNameA    :: (fileName: *u8, bufferLength: u32, buffer: *u8, filePart: **u8) -> u32 #foreign KERNEL32;
+    GetModuleFileNameA  :: (module: *void, fileName: *u8, size: u32) -> u32 #foreign KERNEL32;
     CommandLineToArgvW  :: (cmdLine: *u16, numArgs: *s32) -> **u16 #foreign SHELL32;
     LocalFree           :: (mem: *void) -> *void #foreign KERNEL32;
     WideCharToMultiByte :: (codePage: u32, flags: u32, wideStr: *u16, wideLen: s32, multiByteStr: *u8, cbMultiByte: s32, defaultChar: *u8, usedDefaultChar: *s32) -> s32 #foreign KERNEL32;
@@ -441,6 +458,14 @@ writeTimings :: (t: *Timings) {
         buf := newArray(4096, u8, TEMP);
         n := GetFullPathNameA(tempCString(path), 4096, buf.Data, null);
         if n == 0 || n >= 4096  return Check.cloneString(path, allocator);
+        return Check.cloneString(cast(string) buf[0..<cast(s64) n], allocator);
+    }
+
+    // The path of the running executable, or "".
+    executablePath :: (allocator: Allocator) -> string {
+        buf := newArray(4096, u8, TEMP);
+        n := GetModuleFileNameA(null, buf.Data, 4096);
+        if n == 0 || n >= 4096  return "";
         return Check.cloneString(cast(string) buf[0..<cast(s64) n], allocator);
     }
 
@@ -481,6 +506,7 @@ writeTimings :: (t: *Timings) {
     cRead  :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
     cClose :: (fd: s32) -> s32 #foreign LIBC "close";
     cRealpath :: (path: *u8, resolved: *u8) -> *u8 #foreign LIBC "realpath";
+    cReadlink :: (path: *u8, buf: *u8, size: u64) -> s64 #foreign LIBC "readlink";
 
     // The absolute form of path. path when the OS cannot give it.
     absolutePath :: (path: string, allocator: Allocator) -> string {
@@ -488,6 +514,14 @@ writeTimings :: (t: *Timings) {
         if cRealpath(tempCString(path), buf.Data) == null  return Check.cloneString(path, allocator);
         n: s64 = 0;
         for buf[n] != 0  n += 1;
+        return Check.cloneString(cast(string) buf[0..<n], allocator);
+    }
+
+    // The path of the running executable, or "".
+    executablePath :: (allocator: Allocator) -> string {
+        buf := newArray(4096, u8, TEMP);
+        n := cReadlink(tempCString("/proc/self/exe"), buf.Data, 4096);
+        if n <= 0 || n >= 4096  return "";
         return Check.cloneString(cast(string) buf[0..<n], allocator);
     }
 
