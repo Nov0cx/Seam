@@ -600,6 +600,7 @@ Checker :: struct {
     active_types:          [dynamic]^types.Type,
     poly_struct_origins:   map[^types.Type]Poly_Struct_Origin,
     type_instances:        map[^types.Type]^Module, // the interface instance of a named type declared in it or in its impl
+    type_modules:          map[^types.Type]^Module, // the module that declares a named type
     in_poly_sig:           bool,
     poly_struct_depth:     int,
     // Overload resolution.
@@ -729,6 +730,7 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         active_types        = make([dynamic]^types.Type),
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
         type_instances      = make(map[^types.Type]^Module),
+        type_modules        = make(map[^types.Type]^Module),
         arg_cache           = make(map[^ast.Node]Operand),
         spec_converts       = make([dynamic]^ast.Node),
         add_contexts        = make([dynamic]Pending_Add_Context),
@@ -1276,6 +1278,7 @@ resolve_constant :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) {
             t := v.is_union ? types.new_union(&c.out.table, e.name) : types.new_struct(&c.out.table, e.name)
             t.opaque_owner = c.module
             t.file = c.file
+            c.type_modules[t] = c.module
             t.span = e.span
             e.kind = .Type
             e.type = t
@@ -2438,6 +2441,7 @@ record_type_instance :: proc(c: ^Checker, t: ^types.Type, mod: ^Module) {
     if mod == nil {
         return
     }
+    c.type_modules[t] = mod
     if mod.iface != nil {
         c.type_instances[t] = mod
     } else if mod.instance != nil {

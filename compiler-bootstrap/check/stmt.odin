@@ -1,5 +1,6 @@
 package check
 
+import "core:slice"
 import "core:strings"
 
 import "seam:compiler-bootstrap/ast"
@@ -802,14 +803,23 @@ check_for_expansion :: proc(c: ^Checker, f: ^ast.For, x: Operand, reverse: bool)
         yield_name(c, c.scope, "forExpansion")
         return nil, true
     }
-    if res.entity == nil || res.ambiguous {
+    found := make([dynamic]^Entity, context.temp_allocator)
+    if res.entity != nil && !res.ambiguous {
+        add_for_expansions(&found, res.entity)
+    }
+    iter_type := x.type
+    if iter_type != nil && iter_type.kind == .Pointer {
+        iter_type = iter_type.elem
+    }
+    if mod, has_mod := c.type_modules[iter_type]; has_mod {
+        if e, has := mod.export_scope.entities["forExpansion"]; has {
+            add_for_expansions(&found, e)
+        }
+    }
+    if len(found) == 0 {
         return nil, false
     }
-    found := []^Entity{res.entity}
-    if res.entity.kind == .Overload_Set {
-        found = res.entity.overloads[:]
-    }
-    members, rok := resolve_overloads(c, found)
+    members, rok := resolve_overloads(c, found[:])
     if c.yielded {
         return nil, true
     }
@@ -892,6 +902,20 @@ check_for_expansion :: proc(c: ^Checker, f: ^ast.For, x: Operand, reverse: bool)
         check_expansion(c, call, info, res_op)
     }
     return call, true
+}
+
+// Adds e, or the members of the overload set e, to list once each.
+@(private)
+add_for_expansions :: proc(list: ^[dynamic]^Entity, e: ^Entity) {
+    if e.kind == .Overload_Set {
+        for m in e.overloads {
+            add_for_expansions(list, m)
+        }
+        return
+    }
+    if !slice.contains(list[:], e) {
+        append(list, e)
+    }
 }
 
 // A loop variable: the name at index in the for, or the implicit name.
