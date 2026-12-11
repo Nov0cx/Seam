@@ -1486,6 +1486,89 @@ checkMetaprogrammingExpandCallerScopeForExpansionAndTypedCode :: () @test {
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
 
+checkForExpansionInTypeModule :: () @test {
+    expectEq(MemFS.makeDirectory("iterproj"), .None);
+    expectEq(MemFS.makeDirectory("iterproj/modules"), .None);
+    expectEq(MemFS.makeDirectory("iterproj/modules/Iter"), .None);
+    iterMod := #string DONE
+        Pair :: struct { A: s64; B: s64; }
+        Hidden :: struct { X: s64; }
+
+        pair :: (a: s64, b: s64) -> Pair { return .{ A = a, B = b }; }
+
+        forExpansion :: (p: Pair, body: Code, flags: ForFlags) #expand {
+            for i: 0..<2 {
+                `it := ifx i == 0 then p.A else p.B;
+                `itIndex := i;
+                #insert body;
+            }
+        }
+
+        #scope_file
+
+        forExpansion :: (h: Hidden, body: Code, flags: ForFlags) #expand {
+            `it := h.X;
+            `itIndex := 0;
+            #insert body;
+        }
+    DONE;
+    expectEq(MemFS.writeEntireFile("iterproj/modules/Iter/Iter.sm", cast([] u8) iterMod), .None);
+    defer MemFS.remove("iterproj/modules/Iter/Iter.sm");
+    defer MemFS.remove("iterproj/modules/Iter");
+    defer MemFS.remove("iterproj/modules");
+    defer MemFS.remove("iterproj");
+
+    checkErrors :: (code: string) -> s64 {
+        arena: Arena;
+        arenaInit(*arena, 16 * KiB);
+        defer arenaFree(*arena);
+        file := Source.makeFile("iterproj/main.sm", code, arenaAllocator(*arena));
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+        tokens := Lexer.tokenize(file, *diags, arenaAllocator(*arena));
+        root := Parser.parseTokens(file, tokens, *diags, arenaAllocator(*arena));
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true, StdModulesDir = "iterproj/modules" });
+        defer Check.destroy(out);
+        return diags.ErrorCount;
+    }
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        // Named import: forExpansion comes from the module of Pair.
+        expectEq(checkErrors(#string DONE
+            I :: #import "Iter";
+            main :: () -> s64 {
+                sum: s64 = 0;
+                for v, i: I.pair(3, 4)  sum += v * (i + 1);
+                return sum;
+            }
+        DONE), cast(s64) 0);
+
+        // Unnamed import: the scope and the module give the same procedure once.
+        expectEq(checkErrors(#string DONE
+            #import "Iter";
+            main :: () -> s64 {
+                sum: s64 = 0;
+                for v: pair(3, 4)  sum += v;
+                return sum;
+            }
+        DONE), cast(s64) 0);
+
+        // A #scope_file forExpansion is not found through the type.
+        expect(checkErrors(#string DONE
+            I :: #import "Iter";
+            main :: () -> s64 {
+                sum: s64 = 0;
+                for v: I.Hidden.{ X = 1 }  sum += v;
+                return sum;
+            }
+        DONE) > 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
 checkToolingExpandExplainAndOrigins :: () @test {
     tracker: TrackingAllocator;
     trackingInit(*tracker);

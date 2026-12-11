@@ -1532,6 +1532,8 @@ forExpansion :: (set: *SparseSet($T), body: Code, flags: ForFlags) #expand {
 }
 ```
 
+A `for` statement looks up `forExpansion` in the scope of the loop. It also looks in the exported declarations of the module that declares the type of the loop value (after one `*`), so `for part: Strings.split(s, ",")` works with a named import. The overloads from both places form one set; a procedure found in both places counts once. A `#scope_file` `forExpansion` is found only by the scope lookup.
+
 **Trailing blocks.** If a macro's last parameter is `body: Code` or `body: TypedCode`, it can be called with a block after the parentheses. Parentheses can be dropped when there are no other arguments. This is the syntax for allocator blocks and similar scoped constructs.
 
 ```
@@ -1842,6 +1844,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#caller_scope` | Parameter type on an `#expand` macro (`c: #caller_scope`) that exposes a caller's lexical scope via `c.name` alongside backticks; omitted arguments bind implicitly to the immediate caller's scope; `#caller_scope` parameters can be forwarded explicitly to nested macros (`nested(c1)`) and multiple `#caller_scope` parameters are allowed; direct scope lookup only with no implicit chaining; compile-time only (decided 2026-12-06, updated 2026-12-09) |
 | Compiler warnings and `#no_warnings` | Warnings carry a `lower_snake_case` tag (`[unused_var]`, `[self_assign]`, ...); `#no_warnings` / `#no_warnings("name", ...)` disables warnings on a procedure, statement, declaration, block or rest of file; `-Werror` treats warnings as errors and `-no-warnings` suppresses them; unused non-call expression statements are a warning (`unused_expr`) with assignment typo hints (decided 2026-12-06) |
 | `#scope_file` return types | An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside compound types or polymorphic struct arguments; a `#scope_file` procedure can return `#scope_file` types, and an exported procedure can return a `#scope_file` procedure value when its signature contains no `#scope_file` types (decided 2026-12-08) |
+| `forExpansion` lookup | A `for` statement finds `forExpansion` in the scope of the loop and in the exported declarations of the module that declares the type of the loop value (after one `*`); both form one overload set, so iteration works with a named import (decided 2026-12-11) |
 
 **Open**
 
