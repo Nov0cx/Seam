@@ -1,0 +1,132 @@
+// Bytecode text printer (Apache 2.0 license, see LICENSE).
+
+// The text of the bytecode of pc. Operands are r<n> for an IR register, t<n> for a temporary,
+// k<n> for a constant pool word and f<n> for frame memory after the constants.
+procCodeToString :: (prog: *Program, pc: *ProcCode, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256);
+    defer builderFree(*b);
+    writeProcCode(*b, prog, pc);
+    return builderToString(*b, allocator);
+}
+
+writeProcCode :: (b: *StringBuilder, prog: *Program, pc: *ProcCode) {
+    formatToBuilder(b, "proc % (frame %, align %, registers %)\n", pc.Proc.Name, pc.FrameSize, pc.FrameAlign, pc.RegCount);
+    for i: 0..<pc.Params.Count {
+        formatToBuilder(b, "    param r%: ", i);
+        writeOffset(b, pc, pc.Params[i]);
+        builderAppendByte(b, 10);
+    }
+    for c, i: pc.Consts {
+        formatToBuilder(b, "    k% = ", i);
+        n := pc.ConstNotes[i];
+        if n.Kind == {
+            case .Int;          formatToBuilder(b, "%", cast(s64) c);
+            case .Float;        formatToBuilder(b, "%", bitsToFloat(c, cast(s64) n.Ref));
+            case .Global;
+                formatToBuilder(b, "global g%", n.Ref);
+                if n.Addend != 0  formatToBuilder(b, "+%", n.Addend);
+            case .StringData;   formatToBuilder(b, "str% data", n.Ref);
+            case .StringCount;  formatToBuilder(b, "str% count %", n.Ref, c);
+            case .Proc;         formatToBuilder(b, "@%", prog.Module.Procs[cast(s64) n.Ref].Name);
+        }
+        builderAppendByte(b, 10);
+    }
+    at: s64 = 0;
+    for at < pc.Code.Count {
+        at = writeInstr(b, prog, pc, at);
+    }
+}
+
+// Writes the instruction at code[at] and returns the PC of the next one.
+writeInstr :: (b: *StringBuilder, prog: *Program, pc: *ProcCode, at: s64) -> s64 {
+    code := pc.Code;
+    op := cast(Op) code[at];
+    formatToBuilder(b, "%: %", at, op);
+    format := opFormat(op);
+    i := at + 1;
+    for k: 0..<format.Count {
+        builderAppend(b, ifx k == 0 then " " else ", ");
+        ch := format[k];
+        if ch == 114 || ch == 97 { // 'r', 'a'
+            writeOffset(b, pc, code[i]);
+            i += 1;
+        } else if ch == 111 { // 'o'
+            formatToBuilder(b, "%", cast(s32) code[i]);
+            i += 1;
+        } else if ch == 116 { // 't'
+            formatToBuilder(b, "->%", code[i]);
+            i += 1;
+        } else if ch == 112 { // 'p'
+            ref := cast(s64) code[i];
+            if op == .CallForeign  ref = cast(s64) pc.ForeignCalls[ref].Callee;
+            formatToBuilder(b, "@%", prog.Module.Procs[ref].Name);
+            i += 1;
+        } else if ch == 99 { // 'c'
+            nRes := cast(s64) code[i];
+            nArg := cast(s64) code[i + 1];
+            i += 2;
+            builderAppend(b, "(");
+            for j: 0..<nArg {
+                if j > 0  builderAppend(b, ", ");
+                writeOffset(b, pc, code[i + nRes + j]);
+            }
+            builderAppend(b, ") -> (");
+            for j: 0..<nRes {
+                if j > 0  builderAppend(b, ", ");
+                writeOffset(b, pc, code[i + j]);
+            }
+            builderAppend(b, ")");
+            i += nRes + nArg;
+        } else if ch == 108 { // 'l'
+            n := cast(s64) code[i];
+            i += 1;
+            builderAppend(b, "(");
+            for j: 0..<n {
+                if j > 0  builderAppend(b, ", ");
+                writeOffset(b, pc, code[i + j]);
+            }
+            builderAppend(b, ")");
+            i += n;
+        } else if op == .CallBuiltin {
+            formatToBuilder(b, "%", cast(Builtin) code[i]);
+            i += 1;
+        } else if op == .CompilerCall {
+            builderAppend(b, IR.compilerProcName(cast(IR.CompilerProc) code[i]));
+            i += 1;
+        } else {
+            formatToBuilder(b, "%", code[i]);
+            i += 1;
+        }
+    }
+    builderAppendByte(b, 10);
+    return i;
+}
+
+writeOffset :: (b: *StringBuilder, pc: *ProcCode, x: u32) {
+    if x == NO_OFFSET {
+        builderAppend(b, "_");
+        return;
+    }
+    irEnd := pc.IRRegCount * 8;
+    if x < irEnd && x % 8 == 0 {
+        formatToBuilder(b, "r%", x / 8);
+    } else if x < pc.ConstOffset && x % 8 == 0 {
+        formatToBuilder(b, "t%", (x - irEnd) / 8);
+    } else if x >= pc.ConstOffset && x < pc.ConstOffset + cast(u32) pc.Consts.Count * 8 && x % 8 == 0 {
+        formatToBuilder(b, "k%", (x - pc.ConstOffset) / 8);
+    } else {
+        formatToBuilder(b, "f%", x);
+    }
+}
+
+#scope_file
+
+bitsToFloat :: (bits: u64, size: s64) -> f64 {
+    if size == 4 {
+        b := cast(u32) bits;
+        return cast(f64) (cast(*f32) *b).*;
+    }
+    b := bits;
+    return (cast(*f64) *b).*;
+}

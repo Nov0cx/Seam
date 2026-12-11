@@ -1,0 +1,296 @@
+// Unit tests for the VM module: lowering of Seam IR to bytecode (Apache 2.0 license, see LICENSE).
+
+VM :: #import "VM";
+
+// The bytecode text of procedure name in code, in TEMP.
+vmText :: (code: string, name: string) -> string {
+    l: Lowered;
+    lowerSource(*l, code);
+    defer freeLowered(*l);
+    if !l.Ok  return "";
+    prog: VM.Program;
+    VM.init(*prog, *l.M);
+    defer VM.destroy(*prog);
+    for p, i: l.M.Procs {
+        if p.Name == name  return VM.procCodeToString(*prog, VM.procCode(*prog, cast(IR.ProcRef) i), TEMP);
+    }
+    return "";
+}
+
+expectBytecode :: (code: string, name: string, expected: string) {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        text := vmText(code, name);
+        if text.Count > 0  text = text[0..<text.Count - 1]; // the #string golden ends without the last newline
+        if text != expected  print("%", text);
+        expectEq(text, expected);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// The loop blocks in reverse postorder: the body follows the header, the exit is a BrIfNot target and
+// the latch jumps back. The Extracts of the slice name its bytes. Equal constants share a pool word.
+vmLowerLoopOverSlice :: () @test {
+    expectBytecode(#string END
+sum :: (xs: [] s64) -> s64 {
+    t: s64 = 0;
+    for xs  t += it;
+    return t;
+}
+main :: () { _ = sum(.[]); }
+END, "sum", #string END
+proc sum (frame 224, align 8, registers 16)
+    param r0: f192
+    param r1: r1
+    k0 = 0
+    k1 = 1
+0: Copy f144, f192, 16
+4: Mov f160, k0
+7: Copy f208, f144, 16
+11: Mov f168, f216
+14: Mov f176, k0
+17: Mov r5, f176
+20: Mov r6, f168
+23: LtS64 r7, r5, r6
+27: BrIfNot r7, ->67
+30: IndexAddr r8, f208, r5, 8
+35: Load64 r9, r8, 0
+39: Mov f184, r9
+42: Mov r10, f160
+45: Mov r11, f184
+48: AddI64 r12, r10, r11
+52: Mov f160, r12
+55: Mov r13, f176
+58: AddI64 r14, r13, k1
+62: Mov f176, r14
+65: Br ->17
+67: Mov r15, f160
+70: Ret (r15)
+END);
+}
+
+// Each width and float type selects its own opcode. Gt and Ge are Lt and Le with swapped operands.
+vmLowerWidthsAndConversions :: () @test {
+    expectBytecode(#string END
+conv :: (a: s8, b: u16, c: s32, x: f32, y: f64) -> s64 {
+    d := cast(s64) a / 3;
+    e := cast(s32) b;
+    f := cast(u8) c;
+    g := cast(f64) a + y;
+    h := cast(u16) x;
+    if a > 5 && b >= 7  return d;
+    return cast(s64) (c >> 2) + cast(s64) e + cast(s64) f + cast(s64) h + cast(s64) g;
+}
+main :: () { _ = conv(1, 2, 3, 4, 5); }
+END, "conv", #string END
+proc conv (frame 408, align 8, registers 40)
+    param r0: r0
+    param r1: r1
+    param r2: r2
+    param r3: r3
+    param r4: r4
+    param r5: r5
+    k0 = 3
+    k1 = 5
+    k2 = 7
+    k3 = 2
+0: StoreFrame8 f352, r0
+3: StoreFrame16 f354, r1
+6: StoreFrame32 f356, r2
+9: StoreFrame32 f360, r3
+12: Mov f368, r4
+15: LoadFrameU8 r6, f352
+18: Sext8To64 r7, r6
+21: DivS64 r8, r7, k0
+25: Mov f376, r8
+28: LoadFrameU16 r9, f354
+31: Mov r10, r9
+34: StoreFrame32 f384, r10
+37: LoadFrameU32 r11, f356
+40: MaskTo8 r12, r11
+43: StoreFrame8 f388, r12
+46: LoadFrameU8 r13, f352
+49: S8ToF64 r14, r13
+52: Mov r15, f368
+55: AddF64 r16, r14, r15
+59: Mov f392, r16
+62: LoadFrameU32 r17, f360
+65: F32ToU16 r18, r17
+68: StoreFrame16 f400, r18
+71: LoadFrameU8 r19, f352
+74: LtS8 r20, k1, r19
+78: StoreFrame8 f402, r20
+81: BrIfNot r20, ->94
+84: LoadFrameU16 r21, f354
+87: LeU r22, k2, r21
+91: StoreFrame8 f402, r22
+94: LoadFrameU8 r23, f402
+97: BrIfNot r23, ->106
+100: Mov r24, f376
+103: Ret (r24)
+106: LoadFrameU32 r25, f356
+109: ShrS32 r26, r25, k3
+113: Sext32To64 r27, r26
+116: LoadFrameU32 r28, f384
+119: Sext32To64 r29, r28
+122: AddI64 r30, r27, r29
+126: LoadFrameU8 r31, f388
+129: Mov r32, r31
+132: AddI64 r33, r30, r32
+136: LoadFrameU16 r34, f400
+139: Mov r35, r34
+142: AddI64 r36, r33, r35
+146: Mov r37, f392
+149: F64ToS64 r38, r37
+152: AddI64 r39, r36, r38
+156: Ret (r39)
+END);
+}
+
+APPLY_SOURCE :: #string END
+LIBC :: #system_library "libc";
+cPrintf :: (format: *u8, args: ..) -> s32 #foreign LIBC "printf" #c_variadic;
+pair :: (x: s64) -> s64, bool { return x * 2, x > 0; }
+PairProc :: #type (x: s64) -> s64, bool;
+apply :: (f: PairProc, x: s64) -> s64 {
+    v, ok := f(x);
+    if ok  return v;
+    return cast(s64) cPrintf(null, cast(s32) x, 1.5);
+}
+main :: () { _ = apply(pair, 5); }
+END;
+
+// A call with two results writes them to two temporaries. A #foreign call goes through its own
+// table entry.
+vmLowerCalls :: () @test {
+    expectBytecode(APPLY_SOURCE, "apply", #string END
+proc apply (frame 192, align 8, registers 17)
+    param r0: r0
+    param r1: r1
+    param r2: r2
+    k0 = 1.5
+    k1 = 0
+0: Mov f152, r0
+3: Mov f160, r1
+6: Mov r3, f152
+9: Mov r4, f160
+12: CallIndirect r3, (r4, r2) -> (t0, t1)
+20: Mov f168, t0
+23: StoreFrame8 f176, t1
+26: LoadFrameU8 r8, f176
+29: BrIfNot r8, ->38
+32: Mov r9, f168
+35: Ret (r9)
+38: Mov r10, f160
+41: MaskTo32 r11, r10
+44: Mov f184, k0
+47: Mov r12, f184
+50: CallForeign @printf, (k1, r11, r12) -> (r13)
+58: Sext32To64 r14, r13
+61: Ret (r14)
+END);
+}
+
+// procCode lowers a procedure on its first call only, and only that procedure. A #foreign call
+// records the type of each argument, also of the C variadic ones.
+vmLazyLoweringAndForeignArgTypes :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, APPLY_SOURCE);
+        defer freeLowered(*l);
+        if !l.Ok  return;
+        prog: VM.Program;
+        VM.init(*prog, *l.M);
+        defer VM.destroy(*prog);
+
+        apply, pair, printf: IR.ProcRef;
+        for p, i: l.M.Procs {
+            if p.Name == "apply"   apply = cast(IR.ProcRef) i;
+            if p.Name == "pair"    pair = cast(IR.ProcRef) i;
+            if p.Name == "printf"  printf = cast(IR.ProcRef) i;
+        }
+        pc := VM.procCode(*prog, apply);
+        expect(pc != null);
+        expect(VM.procCode(*prog, apply) == pc);
+        lowered := 0;
+        for c: prog.Code  if c != null  lowered += 1;
+        expectEq(lowered, 1);
+        expect(VM.procCode(*prog, printf) == null);
+        expect(VM.procCode(*prog, pair) != null);
+
+        expectEq(pc.ForeignCalls.Count, cast(s64) 1);
+        fc := pc.ForeignCalls[0];
+        expect(fc.Callee == printf);
+        expectEq(fc.ArgTypes.Count, cast(s64) 3);
+        expect(Types.underlying(fc.ArgTypes[0]).Kind == .Pointer);
+        expect(fc.ArgTypes[1] == Types.tS32);
+        expect(fc.ArgTypes[2] == Types.tF64);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// An Extract names the tuple element when the call is in its block. In a later block it copies the
+// element, because a loop can call again before a later use of the Extract.
+vmExtractAcrossBlocksCopies :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        tbl: Types.Table;
+        Types.init(*tbl);
+        defer Types.destroy(*tbl);
+        m: IR.Module;
+        IR.init(*m);
+        defer IR.destroy(*m);
+
+        params  := [1] *Types.Type.[ Types.tS64 ];
+        results := [2] *Types.Type.[ Types.tS64, Types.tBool ];
+        pairT := Types.procType(*tbl, params[0..<1], results[0..<2]);
+        pair, pairRef := IR.makeProc(*m, "pair", pairT);
+        ret := [2] IR.Value.[ IR.valReg(IR.param(0)), IR.valS64(1) ];
+        IR.emit(pair, 0, .{ Op = .Ret, Args = ret[0..<2] });
+
+        tupleT := Types.tuple(*tbl, results[0..<2]);
+        none: [] *Types.Type;
+        res := [1] *Types.Type.[ Types.tS64 ];
+        fT := Types.procType(*tbl, none, res[0..<1]);
+        for split: 0..=1 {
+            f, fRef := IR.makeProc(*m, ifx split == 1 then "split" else "same", fT);
+            args := [2] IR.Value.[ IR.valProc(pairRef), IR.valS64(5) ];
+            t := IR.emit(f, 0, .{ Op = .Call, Type = tupleT, Args = args[0..<2] });
+            b := cast(IR.BlockId) 0;
+            if split == 1 {
+                b = IR.addBlock(f);
+                IR.emit(f, 0, .{ Op = .Br, ThenBlock = b });
+            }
+            ex := [1] IR.Value.[ IR.valReg(t) ];
+            x := IR.emit(f, b, .{ Op = .Extract, Type = Types.tS64, Args = ex[0..<1], Index = 0 });
+            r := [1] IR.Value.[ IR.valReg(x) ];
+            IR.emit(f, b, .{ Op = .Ret, Args = r[0..<1] });
+        }
+
+        prog: VM.Program;
+        VM.init(*prog, *m);
+        defer VM.destroy(*prog);
+        same := VM.procCodeToString(*prog, VM.procCode(*prog, cast(IR.ProcRef) 1), TEMP);
+        split := VM.procCodeToString(*prog, VM.procCode(*prog, cast(IR.ProcRef) 2), TEMP);
+        same = same[0..<same.Count - 1];
+        split = split[0..<split.Count - 1];
+        expectEq(same, #string END
+proc same (frame 40, align 8, registers 4)
+    k0 = 5
+0: CallDirect @pair, (k0) -> (t0, t1)
+7: Ret (t0)
+END);
+        expectEq(split, #string END
+proc split (frame 40, align 8, registers 4)
+    k0 = 5
+0: CallDirect @pair, (k0) -> (t0, t1)
+7: Mov r1, t0
+10: Ret (r1)
+END);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

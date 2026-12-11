@@ -237,8 +237,8 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
 6. **Bytecode VM, FFI, comptime and workspaces**
    - [x] Port `FFI` (`ffi/`, ~110 lines): `#foreign` binding to `vendor/libffi/`
    - [ ] Build the compact register bytecode VM (`VM`, replacing `interp/`):
-     - [ ] Lazy per-procedure lowering from Seam IR to a flat bytecode array with direct PC branch targets
-     - [ ] Type-specialized opcodes (by kind and width) with precomputed field byte offsets and element strides
+     - [x] Lazy per-procedure lowering from Seam IR to a flat bytecode array with direct PC branch targets
+     - [x] Type-specialized opcodes (by kind and width) with precomputed field byte offsets and element strides
      - [ ] Uniform 64-bit register file and per-procedure constant pool
      - [ ] Contiguous call stack with a bump frame pointer for registers and slots (real host memory addresses for `#foreign` pointers)
      - [ ] Tail-call threaded dispatch using `#tail` (one handler procedure per opcode)

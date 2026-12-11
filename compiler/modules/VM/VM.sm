@@ -1,0 +1,315 @@
+// Register bytecode VM for #run and the test suite (Apache 2.0 license, see LICENSE).
+// Each procedure is lowered from Seam IR to a flat bytecode array on its first use.
+//
+// A frame is one block of host memory: the registers (8 bytes each), then the constant pool,
+// then the aggregate values and the stack slots. Every operand is a byte offset in the frame, so
+// a register, a constant, an aggregate value and a slot are all read the same way. A register
+// holds a scalar zero-extended from its width: integers, bools, pointers, procedure values and the
+// bits of a float.
+
+#import "Core";
+Source :: #import "Source";
+Types  :: #import "Types";
+IR     :: #import "IR";
+Math   :: #import "Math";
+HM     :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "lower.sm";
+#load "print.sm";
+
+// The opcodes. The families with a width have the members 8, 16, 32 and 64 in this order, the
+// families with a float type F32 and F64. Each width family starts at its 8-bit member, so
+// lowering adds widthIndex to it. Operand formats are in opFormat.
+Op :: enum u16 {
+    Mov;       // dst, src: 8 bytes
+    Copy;      // dst, src, size: bytes in the frame
+    ZeroFrame; // dst, size
+    FrameAddr; // dst, offset: the address of frame memory
+
+    AddI8; AddI16; AddI32; AddI64;
+    SubI8; SubI16; SubI32; SubI64;
+    MulI8; MulI16; MulI32; MulI64;
+    DivS8; DivS16; DivS32; DivS64;
+    DivU8; DivU16; DivU32; DivU64;
+    RemS8; RemS16; RemS32; RemS64;
+    RemU8; RemU16; RemU32; RemU64;
+    NegI8; NegI16; NegI32; NegI64;
+    NotI8; NotI16; NotI32; NotI64;
+    Shl8;  Shl16;  Shl32;  Shl64;
+    ShrS8; ShrS16; ShrS32; ShrS64;
+    ShrU8; ShrU16; ShrU32; ShrU64;
+    And;
+    Or;
+    Xor;
+    NotBool;
+
+    AddF32; AddF64;
+    SubF32; SubF64;
+    MulF32; MulF64;
+    DivF32; DivF64;
+    NegF32; NegF64;
+
+    // Compares give a bool. Gt and Ge are Lt and Le with the operands swapped.
+    EqI;
+    NeI;
+    LtS8; LtS16; LtS32; LtS64;
+    LeS8; LeS16; LeS32; LeS64;
+    LtU;
+    LeU;
+    EqF32; EqF64;
+    NeF32; NeF64;
+    LtF32; LtF64;
+    LeF32; LeF64;
+    EqStr; // dst, a, b: strings in the frame
+    NeStr;
+    LtStr;
+    LeStr;
+
+    MaskTo8; MaskTo16; MaskTo32;
+    Sext8To16; Sext8To32; Sext8To64; Sext16To32; Sext16To64; Sext32To64;
+    F64ToF32;
+    F32ToF64;
+    S8ToF32;  S16ToF32;  S32ToF32;  S64ToF32;
+    S8ToF64;  S16ToF64;  S32ToF64;  S64ToF64;
+    U64ToF32;
+    U64ToF64;
+    F32ToS8;  F32ToS16;  F32ToS32;  F32ToS64;
+    F64ToS8;  F64ToS16;  F64ToS32;  F64ToS64;
+    F32ToU8;  F32ToU16;  F32ToU32;  F32ToU64;
+    F64ToU8;  F64ToU16;  F64ToU32;  F64ToU64;
+
+    // Memory through an address in a register. A null address traps.
+    LoadU8;  LoadU16;  LoadU32;  Load64;  // dst, addr, offset
+    Store8;  Store16;  Store32;  Store64; // addr, value, offset
+    LoadFrameU8;  LoadFrameU16;  LoadFrameU32; // dst, frame offset
+    StoreFrame8;  StoreFrame16;  StoreFrame32; // frame offset, value
+    LoadAgg;   // dst, addr, size
+    StoreAgg;  // addr, src, size
+    ZeroMem;   // addr, size
+    FieldAddr; // dst, addr, byte offset
+    IndexAddr; // dst, addr, index, stride
+
+    // Calls. The operands are the callee, the result count, the argument count, the frame offset of
+    // each result and of each argument. A scalar is a register, an aggregate the offset of its bytes.
+    CallDirect;       // procedure index
+    CallIndirect;     // register with a procedure value
+    CallForeign;      // index in ProcCode.ForeignCalls
+    CallBuiltin;      // Builtin
+    TailCallDirect;   // procedure index, argument count, arguments
+    TailCallIndirect; // register, argument count, arguments
+    Ret;              // count, the frame offset of each value result
+
+    Br;      // target
+    BrIf;    // cond, target
+    BrIfNot; // cond, target
+    Unreachable;
+
+    BoundsCheck;      // index, count
+    SliceCheck;       // lo, hi, count, inclusive
+    SliceCheckNoCount; // lo, hi, inclusive
+    ShiftCheckS;      // count, size of the count, bit width of the target
+    ShiftCheckU;
+
+    CompilerReport; // message, file, line, column: strings in the frame and registers
+    CompilerCall;   // IR.CompilerProc, count, the register with the address of each argument and the result
+    CodeQuote;      // template, count, the register with the address of each #unquote value and the result
+
+    AtomicRMW;     // dst, addr, operand, info: IR.AtomicOp | class << 8 | size << 16
+    AtomicCmpxchg; // old, ok, addr, expected, desired, size
+
+    SqrtF32;  SqrtF64;
+    FloorF32; FloorF64;
+    CeilF32;  CeilF64;
+    TruncF32; TruncF64;
+    RoundF32; RoundF64;
+    AbsF32;   AbsF64;
+    FmaF32;   FmaF64;
+}
+
+// The class of the operand type of AtomicRMW.
+ATOMIC_UNSIGNED :: cast(u32) 0;
+ATOMIC_SIGNED   :: cast(u32) 1;
+ATOMIC_FLOAT    :: cast(u32) 2;
+
+// The procedures of the Memory module that the VM runs itself.
+Builtin :: enum u32 {
+    HeapAlloc;  // Memory.heapProc: memory of the machine
+    TempAlloc;  // Memory.tempProc
+    TempMark;   // Memory.tempMark
+    TempRewind; // Memory.tempRewind
+    TempReset;  // Memory.resetTemporaryStorage, Memory.releaseThreadTemporaryStorage
+}
+
+// No frame offset: the value has no bytes.
+NO_OFFSET :: cast(u32) 0xFFFF_FFFF;
+
+// A call of a #foreign procedure. ArgTypes holds the type of each argument, also of the C variadic ones.
+ForeignCall :: struct {
+    Callee:   IR.ProcRef;
+    ArgTypes: [] *Types.Type;
+}
+
+ConstKind :: enum u8 {
+    Int;
+    Float;
+    Global;     // Ref: the global, Addend: the byte offset
+    StringData; // Ref: the string constant
+    StringCount;
+    Proc;       // Ref: the procedure
+}
+
+// What a word of the constant pool is, for the printer.
+ConstNote :: struct {
+    Kind:   ConstKind;
+    Ref:    u32;
+    Addend: s64;
+}
+
+// The source location of the bytecode from PC to the PC of the next entry.
+PCSpan :: struct {
+    PC:    u32;
+    Span:  Source.Span;
+    Scope: IR.ScopeId;
+}
+
+// The bytecode of one procedure.
+ProcCode :: struct {
+    Proc:         *IR.Proc;
+    Code:         [] u32;
+    Consts:       [] u64;       // copied to the frame at ConstOffset on entry
+    ConstNotes:   [] ConstNote;
+    IRRegCount:   u32;          // the registers of the IR procedure; temporaries follow them
+    RegCount:     u32;          // registers before the constants
+    ConstOffset:  u32;
+    FrameSize:    u32;          // a multiple of FrameAlign
+    FrameAlign:   u32;
+    Params:       [] u32;       // the frame offset of each parameter register; NO_OFFSET for a zero-size value
+    ParamSizes:   [] u32;       // 8 for a scalar, the size of an aggregate
+    ResultSizes:  [] u32;       // of each value result (IR.valueResults)
+    SlotOffsets:  [] u32;
+    ForeignCalls: [] ForeignCall;
+    Spans:        [] PCSpan;    // sorted by PC
+}
+
+// The bytecode of the procedures of an IR module. The machine fills GlobalAddrs and StringAddrs
+// before the first procCode call, and appends to them when the module grows.
+Program :: struct #no_copy {
+    Arena:       Arena;
+    Alloc:       Allocator;
+    Module:      *IR.Module;
+    Code:        [..] *ProcCode; // by IR.ProcRef; null until procCode lowers the procedure
+    GlobalAddrs: [..] u64;       // the address of each global
+    StringAddrs: [..] u64;       // the address of the bytes of each string constant
+}
+
+init :: (prog: *Program, m: *IR.Module, allocator := context.Allocator) {
+    zeroBytes(cast(*u8) prog, sizeOf(Program));
+    arenaInit(*prog.Arena, 64 * KiB, allocator);
+    a := arenaAllocator(*prog.Arena);
+    prog.Alloc                 = a;
+    prog.Module                = m;
+    prog.Code.Allocator        = a;
+    prog.GlobalAddrs.Allocator = a;
+    prog.StringAddrs.Allocator = a;
+}
+
+destroy :: (prog: *Program) {
+    if prog == null  return;
+    arenaFree(*prog.Arena);
+}
+
+// The bytecode of procedure ref. Lowers it on the first call. Null for a #foreign procedure.
+procCode :: (prog: *Program, ref: IR.ProcRef) -> *ProcCode {
+    i := cast(s64) ref;
+    for prog.Code.Count <= i  arrayAdd(*prog.Code, null);
+    pc := prog.Code[i];
+    if #likely pc != null  return pc;
+    p := prog.Module.Procs[i];
+    if IR.isForeign(p)  return null;
+    pc = lowerProc(prog, p);
+    prog.Code[i] = pc;
+    return pc;
+}
+
+// The builtin that runs procedure p, or false.
+builtinOf :: (p: *IR.Proc) -> Builtin, bool {
+    if p.Name == {
+        case "Memory.heapProc";               return .HeapAlloc, true;
+        case "Memory.tempProc";               return .TempAlloc, true;
+        case "Memory.tempMark";               return .TempMark, true;
+        case "Memory.tempRewind";             return .TempRewind, true;
+        case "Memory.resetTemporaryStorage";  return .TempReset, true;
+        case "Memory.releaseThreadTemporaryStorage";  return .TempReset, true;
+    }
+    return .HeapAlloc, false;
+}
+
+// The operands of op, one letter each:
+//   r  an 8-byte value in the frame (register, constant or slot)
+//   a  aggregate bytes in the frame
+//   i  an unsigned immediate
+//   o  a signed immediate byte offset
+//   t  a branch target PC
+//   p  a procedure index
+//   c  result count, argument count, then the results and arguments
+//   l  count, then that many values
+opFormat :: (op: Op) -> string {
+    if op == {
+        case .Mov;  return "rr";
+        case .Copy;  return "aai";
+        case .ZeroFrame;  return "ai";
+        case .FrameAddr;  return "ra";
+        case .NegI8, .NegI16, .NegI32, .NegI64, .NotI8, .NotI16, .NotI32, .NotI64, .NotBool, .NegF32, .NegF64,
+             .MaskTo8, .MaskTo16, .MaskTo32, .Sext8To16, .Sext8To32, .Sext8To64, .Sext16To32, .Sext16To64, .Sext32To64,
+             .F64ToF32, .F32ToF64, .S8ToF32, .S16ToF32, .S32ToF32, .S64ToF32, .S8ToF64, .S16ToF64, .S32ToF64, .S64ToF64,
+             .U64ToF32, .U64ToF64, .F32ToS8, .F32ToS16, .F32ToS32, .F32ToS64, .F64ToS8, .F64ToS16, .F64ToS32, .F64ToS64,
+             .F32ToU8, .F32ToU16, .F32ToU32, .F32ToU64, .F64ToU8, .F64ToU16, .F64ToU32, .F64ToU64,
+             .SqrtF32, .SqrtF64, .FloorF32, .FloorF64, .CeilF32, .CeilF64, .TruncF32, .TruncF64,
+             .RoundF32, .RoundF64, .AbsF32, .AbsF64, .BoundsCheck;
+            return "rr";
+        case .EqStr, .NeStr, .LtStr, .LeStr;  return "raa";
+        case .LoadU8, .LoadU16, .LoadU32, .Load64, .Store8, .Store16, .Store32, .Store64;  return "rro";
+        case .LoadFrameU8, .LoadFrameU16, .LoadFrameU32;  return "ra";
+        case .StoreFrame8, .StoreFrame16, .StoreFrame32;  return "ar";
+        case .LoadAgg;  return "ari";
+        case .StoreAgg;  return "rai";
+        case .ZeroMem;  return "ri";
+        case .FieldAddr;  return "rri";
+        case .IndexAddr;  return "rrri";
+        case .CallDirect, .CallForeign;  return "pc";
+        case .CallIndirect;  return "rc";
+        case .CallBuiltin;  return "ic";
+        case .TailCallDirect;  return "pl";
+        case .TailCallIndirect;  return "rl";
+        case .Ret;  return "l";
+        case .Br;  return "t";
+        case .BrIf, .BrIfNot;  return "rt";
+        case .Unreachable;  return "";
+        case .SliceCheck;  return "rrri";
+        case .SliceCheckNoCount;  return "rri";
+        case .ShiftCheckS, .ShiftCheckU;  return "rii";
+        case .CompilerReport;  return "aarr";
+        case .CompilerCall, .CodeQuote;  return "il";
+        case .AtomicRMW;  return "rrri";
+        case .AtomicCmpxchg;  return "rrrrri";
+        case .FmaF32, .FmaF64;  return "rrrr";
+        case;  return "rrr";
+    }
+}
+
+// The number of words of the instruction at code[pc].
+instrLength :: (code: [] u32, pc: s64) -> s64 {
+    format := opFormat(cast(Op) code[pc]);
+    n: s64 = 1;
+    for k: 0..<format.Count {
+        ch := format[k];
+        if ch == 99 { // 'c'
+            n += 2 + cast(s64) code[pc + n] + cast(s64) code[pc + n + 1];
+        } else if ch == 108 { // 'l'
+            n += 1 + cast(s64) code[pc + n];
+        } else {
+            n += 1;
+        }
+    }
+    return n;
+}
