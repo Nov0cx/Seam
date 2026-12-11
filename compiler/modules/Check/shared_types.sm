@@ -390,53 +390,78 @@ unknownNamesDepend :: (c: *Checker, e: *Entity, names: [] string) -> bool, bool 
     return false, true;
 }
 
+// The name, looked up from scope in the interface instance inst, depends on the instance:
+// - a parameter, 'impl', a declaration in a top-level '#if' or a member of the interface;
+// - a declaration of a '#load' file of the interface that names such a name;
+// - a name of another module that a bare '#import' brings, when the arguments of the import name
+//   such a name.
+// Other names (other modules, universe) do not. ok is false when the task yields.
 nameDepends :: (c: *Checker, inst: *Module, scope: *Scope, name: string, visited: *HM.Map(*Entity, bool)) -> bool, bool {
     s := inst.Iface;
     if name == IMPL_PARAM  return true, true;
     for p: s.Params {
         if p.Name == name  return true, true;
     }
-    if HM.contains(c.Universe.Entities, name)  return false, true;
-
     res := lookup(c, scope, name);
-    if res.Ambiguous  return false, true;
-    if res.Entity == null {
-        if canWaitForName(c) {
-            yieldName(c, scope, name);
+    e := res.Entity;
+    if e == null {
+        if inst.OpenProducers > 0 && !c.FinalPass {
+            yieldModuleMember(c, inst, name);
             return false, false;
         }
         return false, true;
     }
-    e := res.Entity;
-    if HM.contains(visited, e)  return false, true;
+    if res.Ambiguous  return true, true;
+    if e.Module == null || HM.contains(visited, e)  return false, true;
     HM.set(visited, e, true);
-
-    if e.Module == inst {
-        if e.InStaticIf  return true, true;
-        if e.File == s.EntryFile {
-            if !HM.contains(s.Independent, e.Name)  return true, true;
-            sd, _ := HM.get(s.Independent, e.Name);
-            for u: sd.Unknown {
-                dep, ok := nameDepends(c, inst, e.Scope, u, visited);
-                if !ok  return false, false;
-                if dep  return true, true;
-            }
-            return false, true;
-        }
-        // Declaration in a #load file of the interface.
-        if e.Decl != null && e.Index < e.Decl.Values.Count {
-            names: [..] string;
-            names.Allocator = TEMP;
-            collectNames(e.Decl.Values[e.Index], *names);
-            for n: names {
-                dep, ok := nameDepends(c, inst, e.Scope, n, visited);
-                if !ok  return false, false;
-                if dep  return true, true;
-            }
+    if e.Module != inst {
+        tr := importTrackerOf(scope, inst, e.Module);
+        if tr == null || tr.Directive == null  return false, true;
+        names: [..] string;
+        names.Allocator = TEMP;
+        collectListNames(tr.Directive.Args, *names);
+        for n: names {
+            dep, ok := nameDepends(c, inst, tr.Scope, n, visited);
+            if !ok  return false, false;
+            if dep  return true, true;
         }
         return false, true;
     }
+    d := e.Decl;
+    if d == null || e.InStaticIf || e.Kind == .OverloadSet  return true, true;
+    if e.File == s.EntryFile {
+        sd, independent := HM.get(s.Independent, e.Name);
+        if !independent || d.Span.Lo != sd.Span.Lo || d.Span.Hi != sd.Span.Hi  return true, true;
+        for u: sd.Unknown {
+            dep, ok := nameDepends(c, inst, e.Scope, u, visited);
+            if !ok  return false, false;
+            if dep  return true, true;
+        }
+        return false, true;
+    }
+    // A declaration of a #load file of the interface.
+    if !d.IsConstant || e.Index >= d.Values.Count || !sharedValueKind(d.Values[e.Index])  return true, true;
+    names: [..] string;
+    names.Allocator = TEMP;
+    collectNames(d.Values[e.Index], *names);
+    for n: names {
+        dep, ok := nameDepends(c, inst, e.Scope, n, visited);
+        if !ok  return false, false;
+        if dep  return true, true;
+    }
     return false, true;
+}
+
+// The tracker of the bare import of m that scope or the instance inst sees.
+importTrackerOf :: (scope: *Scope, inst: *Module, m: *Module) -> *TrackedImport {
+    sc := scope;
+    for sc != null {
+        tr, found := HM.get(sc.ImportTrackers, m);
+        if found && tr != null  return tr;
+        sc = sc.Parent;
+    }
+    tr, _ := HM.get(inst.ExportScope.ImportTrackers, m);
+    return tr;
 }
 
 sortStrings :: (list: [] string) {

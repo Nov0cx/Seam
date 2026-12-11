@@ -472,7 +472,6 @@ checkIf :: (c: *Checker, node: *Ast.If) {
 
     condOp := checkCond(c, node.Cond);
     if c.Yielded  return;
-    if node.Hint != .None  HM.set(c.Out.BranchHints, *node.Base, node.Hint);
     if condOp.Mode == .Const && condOp.Value.Kind == .Bool && !inPolyInstance(c) {
         emitWarning(c, .ConstantCondition, node.Cond.Span, "condition is always %; use '#if' for a compile-time branch",
                     ifx condOp.Value.BoolVal then "true" else "false");
@@ -480,6 +479,12 @@ checkIf :: (c: *Checker, node: *Ast.If) {
 
     if node.Body != null      checkBody(c, node.Body);
     if node.ElseStmt != null  checkBody(c, node.ElseStmt);
+    if c.Yielded  return;
+    hint := node.Hint;
+    if hint == .None {
+        hint = coldHint(node.Body != null && stmtAlwaysCallsCold(c, node.Body), node.ElseStmt != null && stmtAlwaysCallsCold(c, node.ElseStmt));
+    }
+    if hint != .None  HM.set(c.Out.BranchHints, *node.Base, hint);
     checkIfChainWarnings(c, node);
 }
 
@@ -548,6 +553,7 @@ checkSwitch :: (c: *Checker, sw: *Ast.Switch) {
         checkStmtList(c, cc.Body);
         closeScope(c);
         if c.Yielded  return;
+        if cc.Hint == .None && stmtsAlwaysCallCold(c, cc.Body)  HM.set(c.Out.BranchHints, *cc.Base, Ast.BranchHint.Unlikely);
     }
 
     if sw.IsComplete && u.Kind == .Enum && !u.IsFlags && !hasDefault && !hadBadCase {
@@ -571,7 +577,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
             if !useAsValue(c, *revOp, f.ReverseIf) || revOp.Mode != .Const || !Types.isBoolean(revOp.Type) {
                 checkError(c, f.ReverseIf.Span, "'for <=COND' needs a constant bool");
             } else {
-                info.Reverse = revOp.Value.BoolVal;
+                info.Reverse = info.Reverse || revOp.Value.BoolVal;
             }
         }
     }
@@ -604,7 +610,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
         iter := checkExpr(c, f.Iter, null);
         if c.Yielded || !useAsValue(c, *iter, f.Iter) || isBad(iter)  return;
 
-        if Types.isBoolean(iter.Type) && f.Names.Count == 0 && !f.ByPointer && !f.Reverse {
+        if Types.isBoolean(iter.Type) && f.Names.Count == 0 && !f.ByPointer && !f.Reverse && f.ReverseIf == null {
             if Types.isUntyped(iter.Type)  convert(c, *iter, Types.tBool, f.Iter);
             info.Kind = .Cond;
         } else {
@@ -620,7 +626,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
                 info.Kind = .Slice;
                 elemType = Types.tU8;
             } else {
-                call, matched := checkForExpansion(c, f, iter, f.Reverse);
+                call, matched := checkForExpansion(c, f, iter, info.Reverse);
                 if matched {
                     if !c.Yielded {
                         info.Kind = .Expansion;

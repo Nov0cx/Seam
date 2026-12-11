@@ -13,11 +13,18 @@ checkExpr :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand {
 
     if x.Mode != .Invalid && x.Type != null {
         HM.set(c.Out.ExprTypes, n, x.Type);
-        if x.Mode == .Const && x.Value.Kind != .None {
+        if x.Mode == .Const && (x.Value.Kind != .None || isNullConst(x)) {
             HM.set(c.Out.Values, n, x.Value);
         }
     }
     return x;
+}
+
+// True for the constant null: a constant without a value that is not a procedure.
+isNullConst :: (x: Operand) -> bool {
+    if x.Proc != null || x.MacroName.Count > 0  return false;
+    k := Types.underlying(x.Type).Kind;
+    return k == .UntypedNull || k == .Pointer || k == .RelativePtr;
 }
 
 checkExprInner :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand {
@@ -875,6 +882,13 @@ checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
 }
 
 checkIndex :: (c: *Checker, idx: *Ast.Index, wantAddr := false) -> Operand {
+    x := checkIndexInner(c, idx, wantAddr);
+    // An address target does not go through checkExpr: its type is recorded here.
+    if wantAddr && x.Mode != .Invalid && x.Type != null  HM.set(c.Out.ExprTypes, *idx.Base, x.Type);
+    return x;
+}
+
+checkIndexInner :: (c: *Checker, idx: *Ast.Index, wantAddr: bool) -> Operand {
     base := checkExpr(c, idx.Expr, null);
     if c.Yielded || !useAsValue(c, *base, idx.Expr) || isBad(base)  return invalidOp();
 
@@ -1302,21 +1316,7 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
         } else if pt.CVariadic {
             aOp := checkExpr(c, arg, null);
             if c.Yielded  return invalidOp();
-            if useAsValue(c, *aOp, arg) {
-                finalize(c, *aOp, arg);
-                if !isBad(aOp) {
-                    u := Types.underlying(aOp.Type);
-                    if u.Kind == .Proc && !u.CCall {
-                        checkError(c, arg.Span, "cannot pass a Seam procedure to C; its type needs #c_call");
-                    } else if u.Kind == .Bool {
-                        checkError(c, arg.Span, "cannot pass bool to a C variadic parameter; use cast(s32)");
-                    } else if u.Kind == .String {
-                        checkError(c, arg.Span, "cannot pass a string to a C variadic parameter; pass a *u8 such as 's.Data'");
-                    } else if u.Kind != .Int && u.Kind != .Float && u.Kind != .Pointer && u.Kind != .Enum && u.Kind != .Proc && u.Kind != .Invalid {
-                        checkError(c, arg.Span, "cannot pass % to a C variadic parameter", typeName(aOp.Type));
-                    }
-                }
-            }
+            convertCVararg(c, *aOp, arg);
             arrayAdd(*cVarArgs, arg);
         } else {
             checkError(c, arg.Span, "too many arguments in call: expected %, found %", fixedCount, call.Args.Count);
@@ -1392,7 +1392,7 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             }
             if !ensureTypeComplete(c, t, call.Args[0].Span)  return invalidOp();
         }
-        val := ifx b == .SizeOf then t.Size else t.Align;
+        val := ifx b == .SizeOf then t.Size else (ifx t.Align > 1 then t.Align else 1);
         return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constS64(val) };
     }
     if b == .OffsetOf {
@@ -1505,6 +1505,11 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             return invalidOp();
         }
         elemType := Types.underlying(u.Elem).Elem;
+        if b == .ArrayAdd || b == .ArrayReserve {
+            if !useArrayProc(c, call, "growArray", *c.Out.GrowArray)  return invalidOp();
+        } else if b == .ArrayFree {
+            if !useArrayProc(c, call, "freeArray", *c.Out.FreeArray)  return invalidOp();
+        }
         if b == .ArrayAdd {
             if call.Args.Count == 1 {
                 return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, elemType) };
@@ -1540,6 +1545,85 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         return .{ Mode = .NoValue, Type = Types.tVoid };
     }
     return invalidOp();
+}
+
+// A dynamic array built-in that allocates calls the procedure name of the Memory module. Stores its
+// literal in lit. False when the checker waits or on an error.
+useArrayProc :: (c: *Checker, call: *Ast.Call, name: string, lit: **Ast.ProcLit) -> bool {
+    if c.MemoryMod == null {
+        checkError(c, call.Span, "this needs '%' of the Memory module, which is not loaded", name);
+        return false;
+    }
+    e, found := HM.get(c.MemoryMod.ExportScope.Entities, name);
+    if !found || e == null {
+        checkError(c, call.Span, "the Memory module has no '%'", name);
+        return false;
+    }
+    if e.State != .Resolved {
+        if !c.FinalPass  yieldEntity(c, e);
+        return false;
+    }
+    if e.Kind != .Proc || e.ProcLit == null {
+        checkError(c, call.Span, "'%' of the Memory module is not a procedure", name);
+        return false;
+    }
+    lit.* = e.ProcLit;
+    return true;
+}
+
+// Converts an argument of a C variadic parameter to its promoted C type: an integer or enum smaller
+// than 4 bytes to s32, a float to f64, an untyped constant to s32, s64, f64 or *void.
+convertCVararg :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
+    if !useAsValue(c, x, n) || !checkNoCopy(c, x, n) || isBad(x.*)  return false;
+    u := Types.underlying(x.Type);
+    target: *Types.Type;
+    if u.Kind == {
+        case .UntypedInt;
+            target = Types.tS64;
+            if x.Value.Kind == .Int {
+                v := x.Value.IntVal;
+                if !Types.s128Lt(v, Types.s128FromS64(-2147483648)) && !Types.s128Lt(Types.s128FromS64(2147483647), v)  target = Types.tS32;
+            }
+        case .UntypedFloat;
+            target = Types.tF64;
+        case .UntypedNull;
+            target = Types.pointerTo(*c.Out.Table, Types.tVoid);
+        case .Int, .Enum;
+            base := ifx u.Kind == .Enum then u.Elem else u;
+            target = ifx base.Size < 4 then Types.tS32 else base;
+        case .Float;
+            target = Types.tF64;
+        case .Pointer;
+            target = x.Type;
+        case .Proc;
+            if !u.CCall {
+                checkError(c, n.Span, "cannot pass a Seam procedure to C; its type needs #c_call");
+                return false;
+            }
+            target = x.Type;
+        case .Bool, .UntypedBool;
+            checkError(c, n.Span, "cannot pass bool to a C variadic parameter; use cast(s32)");
+            return false;
+        case .String, .UntypedString;
+            checkError(c, n.Span, "cannot pass a string to a C variadic parameter; pass a *u8 such as 's.Data'");
+            return false;
+        case;
+            checkError(c, n.Span, "cannot pass % to a C variadic parameter", typeName(x.Type));
+            return false;
+    }
+    if Types.isUntyped(x.Type)  return convert(c, x, target, n);
+    if target != x.Type {
+        if x.Mode == .Const {
+            x.Type = target;
+            HM.set(c.Out.ExprTypes, n, target);
+            HM.set(c.Out.Values, n, x.Value);
+        } else {
+            recordConvert(c, n, target);
+            x.Mode = .Value;
+            x.Type = target;
+        }
+    }
+    return true;
 }
 
 checkCast :: (c: *Checker, cs: *Ast.Cast) -> Operand {
@@ -1770,7 +1854,11 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
         a := checkExpr(c, ifxNode.Cond, expected);
         b := checkExpr(c, ifxNode.ElseExpr, ifx expected != null then expected else (ifx !isBad(a) && !Types.isUntyped(a.Type) then a.Type else null));
         if c.Yielded  return invalidOp();
-        if ifxNode.Hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
+        if ifxNode.Hint != .None {
+            HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
+        } else if exprAlwaysCallsCold(c, ifxNode.ElseExpr) {
+            HM.set(c.Out.BranchHints, *ifxNode.Base, Ast.BranchHint.Likely);
+        }
         if !useAsValue(c, *a, ifxNode.Cond) || !useAsValue(c, *b, ifxNode.ElseExpr) || isBad(a) || isBad(b)  return invalidOp();
         if !isTruthyType(a.Type) {
             checkError(c, ifxNode.Cond.Span, "'ifx' cannot test % for zero, null or empty", typeName(a.Type));
@@ -1778,22 +1866,26 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
         }
         common := unifyBinaryTypes(c, *a, ifxNode.Cond, *b, ifxNode.ElseExpr, ifxNode.Span);
         if common == null || common.Kind == .Invalid  return invalidOp();
-        if Types.isUntyped(common) && expected == null {
-            finalize(c, *a, ifxNode.Cond);
-            finalize(c, *b, ifxNode.ElseExpr);
-            common = a.Type;
+        if Types.isUntyped(common) {
+            target := ifx expected != null then expected else Types.defaultType(common);
+            okA := convert(c, *a, target, ifxNode.Cond);
+            okB := convert(c, *b, target, ifxNode.ElseExpr);
+            if !okA || !okB  return invalidOp();
+            common = target;
         }
         return .{ Mode = .Value, Type = common };
     }
 
     cond := checkCond(c, ifxNode.Cond);
     if c.Yielded  return invalidOp();
-    if ifxNode.Hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
 
     tNode := ifxNode.ThenExpr;
     a := checkExpr(c, tNode, expected);
     b := checkExpr(c, ifxNode.ElseExpr, ifx expected != null then expected else (ifx !isBad(a) && !Types.isUntyped(a.Type) then a.Type else null));
     if c.Yielded  return invalidOp();
+    hint := ifxNode.Hint;
+    if hint == .None  hint = coldHint(exprAlwaysCallsCold(c, tNode), exprAlwaysCallsCold(c, ifxNode.ElseExpr));
+    if hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, hint);
     if !useAsValue(c, *a, tNode) || !useAsValue(c, *b, ifxNode.ElseExpr) || isBad(a) || isBad(b)  return invalidOp();
     checkNoCopy(c, *a, tNode);
     checkNoCopy(c, *b, ifxNode.ElseExpr);
@@ -1801,10 +1893,12 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
 
     common := unifyBinaryTypes(c, *a, tNode, *b, ifxNode.ElseExpr, ifxNode.Span);
     if common == null || common.Kind == .Invalid  return invalidOp();
-    if Types.isUntyped(common) && expected == null {
-        finalize(c, *a, tNode);
-        finalize(c, *b, ifxNode.ElseExpr);
-        common = a.Type;
+    if Types.isUntyped(common) {
+        target := ifx expected != null then expected else Types.defaultType(common);
+        okA := convert(c, *a, target, tNode);
+        okB := convert(c, *b, target, ifxNode.ElseExpr);
+        if !okA || !okB  return invalidOp();
+        common = target;
     }
     if cond.Mode == .Const && cond.Value.Kind == .Bool && a.Mode == .Const && b.Mode == .Const {
         chosen := ifx cond.Value.BoolVal then a else b;
@@ -1932,6 +2026,9 @@ checkIfxSwitch :: (c: *Checker, ifxNode: *Ast.Ifx, sw: *Ast.Switch, expected: *T
     for i: 0..<caseOps.Count {
         op := caseOps[i];
         convert(c, *op, resultType, caseNodes[i]);
+    }
+    for cc: sw.Cases {
+        if cc.Hint == .None && stmtsAlwaysCallCold(c, cc.Body)  HM.set(c.Out.BranchHints, *cc.Base, Ast.BranchHint.Unlikely);
     }
     return .{ Mode = .Value, Type = resultType };
 }

@@ -71,6 +71,13 @@ addToScopeMap :: (c: *Checker, table: *HM.Map(string, *Entity), e: *Entity) -> b
     existing.OverloadSet = set;
     e.OverloadSet = set;
     HM.set(table, key, set);
+    // A local procedure is resolved at its declaration, before the set exists.
+    if existing.Kind == .Proc && existing.ProcLit != null {
+        info, found := HM.get(c.Out.Lits, existing.ProcLit);
+        if found && info != null  nameOverload(c, existing, info);
+    } else if existing.Kind == .PolyProc && existing.PolyProc != null {
+        existing.PolyProc.SymbolBase = polyOverloadBase(c, existing);
+    }
     return true;
 }
 
@@ -704,6 +711,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                         return;
                     }
                     dt := Types.newDistinct(*c.Out.Table, e.Name, base);
+                    dt.SymbolName = nominalSymbolName(c.Module, e.Name, c.OutAlloc);
                     dt.IsFilePrivate = e.IsFilePrivate;
                     dt.File          = e.File;
                     dt.Span          = e.Span;
@@ -824,6 +832,19 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             checkError(c, valNode.Span, "the value of a constant must be known at compile time");
             e.Type = Types.tInvalid;
             return;
+        }
+        // An alias of a procedure.
+        if op.Value.Kind == .None && Types.underlying(op.Type).Kind == .Proc {
+            lit := resolveConstProcLit(c, valNode);
+            if lit != null {
+                e.Kind    = .Proc;
+                e.ProcLit = lit;
+                e.Type    = op.Type;
+                if explicitType != null && explicitType != e.Type {
+                    checkError(c, d.Type.Span, "the type % does not match the procedure type %", typeName(explicitType), typeName(e.Type));
+                }
+                return;
+            }
         }
         if explicitType != null {
             if !convert(c, *op, explicitType, valNode) {
@@ -1032,6 +1053,7 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
         t = ae.Type;
     } else {
         t = ifx st.IsUnion then Types.newUnion(*c.Out.Table, name) else Types.newStruct(*c.Out.Table, name);
+        t.SymbolName = nominalSymbolName(c.Module, name, c.OutAlloc);
     }
     t.IsFilePrivate = isFilePrivate;
     t.File          = c.File;
@@ -1414,6 +1436,7 @@ checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate :=
     }
 
     t := Types.newEnum(*c.Out.Table, name, backing, members[0..<members.Count], et.IsFlags);
+    t.SymbolName = nominalSymbolName(c.Module, name, c.OutAlloc);
     t.IsFilePrivate = isFilePrivate;
     t.File          = c.File;
     t.Span          = et.Span;

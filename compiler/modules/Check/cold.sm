@@ -1,0 +1,267 @@
+// Branch hints from #cold calls: a branch that always calls a #cold procedure is unlikely
+// (Apache 2.0 license, see LICENSE).
+
+// The hint of an if or ifx without its own hint, from the #cold calls of its two branches.
+coldHint :: (thenCold: bool, elseCold: bool) -> Ast.BranchHint {
+    if thenCold && !elseCold  return .Unlikely;
+    if !thenCold && elseCold  return .Likely;
+    return .None;
+}
+
+// True when a direct call targets a procedure marked #cold.
+isColdCall :: (c: *Checker, call: *Ast.Call) -> bool {
+    lit, _ := HM.get(c.Out.PolyCalls, call);
+    if lit == null  lit = resolveConstProcLit(c, call.Expr);
+    if lit == null  return false;
+    info, _ := HM.get(c.Out.Lits, lit);
+    return info != null && info.Cold;
+}
+
+// True when evaluating n unconditionally calls a #cold procedure.
+exprAlwaysCallsCold :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    oc, isOp := HM.get(c.Out.OperatorCalls, n);
+    if isOp && isColdCall(c, oc.Call)  return true;
+    if n.Kind == {
+        case .Paren;
+            return exprAlwaysCallsCold(c, (cast(*Ast.Paren) n).Expr);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            return (v.Name == "force_inline" || v.Name == "tail") && exprAlwaysCallsCold(c, v.Operand);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            if isColdCall(c, v) || exprAlwaysCallsCold(c, v.Expr)  return true;
+            for arg: v.Args {
+                if exprAlwaysCallsCold(c, argValue(arg))  return true;
+            }
+            return false;
+        case .Unary;
+            return exprAlwaysCallsCold(c, (cast(*Ast.Unary) n).Expr);
+        case .Deref;
+            return exprAlwaysCallsCold(c, (cast(*Ast.Deref) n).Expr);
+        case .Cast;
+            return exprAlwaysCallsCold(c, (cast(*Ast.Cast) n).Expr);
+        case .OrBranch;
+            return exprAlwaysCallsCold(c, (cast(*Ast.OrBranch) n).Expr);
+        case .OrElse;
+            return exprAlwaysCallsCold(c, (cast(*Ast.OrElse) n).Expr);
+        case .Selector;
+            return exprAlwaysCallsCold(c, (cast(*Ast.Selector) n).Expr);
+        case .Index;
+            v := cast(*Ast.Index) n;
+            return exprAlwaysCallsCold(c, v.Expr) || exprAlwaysCallsCold(c, v.Index);
+        case .Binary;
+            v := cast(*Ast.Binary) n;
+            if v.Op == .AmpAmp || v.Op == .PipePipe  return exprAlwaysCallsCold(c, v.Left);
+            return exprAlwaysCallsCold(c, v.Left) || exprAlwaysCallsCold(c, v.Right);
+        case .CompoundLit;
+            for elem: (cast(*Ast.CompoundLit) n).Elems {
+                if exprAlwaysCallsCold(c, argValue(elem))  return true;
+            }
+            return false;
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            if v.IsStatic {
+                taken, ok := HM.get(c.Out.StaticIfs, n);
+                if ok  return exprAlwaysCallsCold(c, ifx taken then v.ThenExpr else v.ElseExpr);
+                return false;
+            }
+            if v.Cond != null && v.Cond.Kind == .Switch {
+                sw := cast(*Ast.Switch) v.Cond;
+                if exprAlwaysCallsCold(c, sw.Subject)  return true;
+                if sw.Cases.Count == 0  return false;
+                for cc: sw.Cases {
+                    if !stmtsAlwaysCallCold(c, cc.Body)  return false;
+                }
+                return true;
+            }
+            if v.ThenExpr == null  return exprAlwaysCallsCold(c, v.Cond);
+            return exprAlwaysCallsCold(c, v.Cond) || (exprAlwaysCallsCold(c, v.ThenExpr) && exprAlwaysCallsCold(c, v.ElseExpr));
+    }
+    return false;
+}
+
+// The value of a call argument or compound element: without its name or spread.
+argValue :: (n: *Ast.Node) -> *Ast.Node {
+    if n.Kind == .FieldValue  return (cast(*Ast.FieldValue) n).Value;
+    if n.Kind == .Spread      return (cast(*Ast.Spread) n).Expr;
+    return n;
+}
+
+// True when executing stmts unconditionally calls a #cold procedure.
+stmtsAlwaysCallCold :: (c: *Checker, stmts: [] *Ast.Node) -> bool {
+    for s: stmts {
+        if stmtAlwaysCallsCold(c, s)  return true;
+        if stmtMayExitEarly(c, s)     return false;
+    }
+    return false;
+}
+
+stmtAlwaysCallsCold :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == {
+        case .Block;
+            return stmtsAlwaysCallCold(c, (cast(*Ast.Block) n).Stmts);
+        case .ExprStmt;
+            return exprAlwaysCallsCold(c, (cast(*Ast.ExprStmt) n).Expr);
+        case .Decl;
+            v := cast(*Ast.Decl) n;
+            if v.IsConstant  return false;
+            for val: v.Values {
+                if exprAlwaysCallsCold(c, val)  return true;
+            }
+            return false;
+        case .Assign;
+            v := cast(*Ast.Assign) n;
+            op, isOp := HM.get(c.Out.AssignOps, v);
+            if isOp && (isColdCall(c, op.Call) || exprAlwaysCallsCold(c, op.Value))  return true;
+            for rhs: v.Rhs {
+                if exprAlwaysCallsCold(c, rhs)  return true;
+            }
+            for lhs: v.Lhs {
+                if lhs.Kind == .Index {
+                    call, isWrite := HM.get(c.Out.IndexWrites, cast(*Ast.Index) lhs);
+                    if isWrite && isColdCall(c, call)  return true;
+                }
+                if exprAlwaysCallsCold(c, lhs)  return true;
+            }
+            return false;
+        case .Return;
+            for res: (cast(*Ast.Return) n).Results {
+                if exprAlwaysCallsCold(c, res)  return true;
+            }
+            return false;
+        case .Defer;
+            v := cast(*Ast.Defer) n;
+            return !v.IsErr && stmtAlwaysCallsCold(c, v.Stmt);
+        case .PushContext;
+            v := cast(*Ast.PushContext) n;
+            return exprAlwaysCallsCold(c, v.Expr) || stmtAlwaysCallsCold(c, *v.Body.Base);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            return (v.Name == "no_bounds_check" || v.Name == "no_warnings") && stmtAlwaysCallsCold(c, v.Operand);
+        case .If;
+            v := cast(*Ast.If) n;
+            if v.IsStatic {
+                taken, ok := HM.get(c.Out.StaticIfs, n);
+                if ok  return stmtAlwaysCallsCold(c, ifx taken then v.Body else v.ElseStmt);
+                return false;
+            }
+            if v.Cond != null && v.Cond.Kind == .Switch {
+                sw := cast(*Ast.Switch) v.Cond;
+                if exprAlwaysCallsCold(c, sw.Subject)  return true;
+                if sw.Cases.Count == 0  return false;
+                hasDefault := false;
+                for cc: sw.Cases {
+                    if cc.Values.Count == 0  hasDefault = true;
+                    if !stmtsAlwaysCallCold(c, cc.Body)  return false;
+                }
+                return hasDefault || sw.IsComplete;
+            }
+            return exprAlwaysCallsCold(c, v.Cond) || (v.Body != null && v.ElseStmt != null && stmtAlwaysCallsCold(c, v.Body) && stmtAlwaysCallsCold(c, v.ElseStmt));
+    }
+    return false;
+}
+
+// Conservative: true when n might return, break, continue or not fall through to the next statement.
+stmtMayExitEarly :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == {
+        case .Return, .Branch, .For;
+            return true;
+        case .Block;
+            for s: (cast(*Ast.Block) n).Stmts {
+                if stmtMayExitEarly(c, s)  return true;
+            }
+            return false;
+        case .ExprStmt;
+            return exprMayExitEarly((cast(*Ast.ExprStmt) n).Expr);
+        case .Decl;
+            v := cast(*Ast.Decl) n;
+            if v.IsConstant  return false;
+            for val: v.Values {
+                if exprMayExitEarly(val)  return true;
+            }
+            return false;
+        case .Assign;
+            v := cast(*Ast.Assign) n;
+            for rhs: v.Rhs {
+                if exprMayExitEarly(rhs)  return true;
+            }
+            for lhs: v.Lhs {
+                if exprMayExitEarly(lhs)  return true;
+            }
+            return false;
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            return (v.Name == "no_bounds_check" || v.Name == "no_warnings") && stmtMayExitEarly(c, v.Operand);
+        case .PushContext;
+            v := cast(*Ast.PushContext) n;
+            return exprMayExitEarly(v.Expr) || stmtMayExitEarly(c, *v.Body.Base);
+        case .If;
+            v := cast(*Ast.If) n;
+            if v.IsStatic {
+                taken, ok := HM.get(c.Out.StaticIfs, n);
+                if ok  return stmtMayExitEarly(c, ifx taken then v.Body else v.ElseStmt);
+                return false;
+            }
+            if v.Cond != null && v.Cond.Kind == .Switch {
+                sw := cast(*Ast.Switch) v.Cond;
+                if exprMayExitEarly(sw.Subject)  return true;
+                for cc: sw.Cases {
+                    for s: cc.Body {
+                        if stmtMayExitEarly(c, s)  return true;
+                    }
+                }
+                return false;
+            }
+            return exprMayExitEarly(v.Cond) || stmtMayExitEarly(c, v.Body) || stmtMayExitEarly(c, v.ElseStmt);
+    }
+    return false;
+}
+
+exprMayExitEarly :: (n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == {
+        case .OrBranch;
+            return true;
+        case .Paren;
+            return exprMayExitEarly((cast(*Ast.Paren) n).Expr);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            return (v.Name == "force_inline" || v.Name == "tail") && exprMayExitEarly(v.Operand);
+        case .Unary;
+            return exprMayExitEarly((cast(*Ast.Unary) n).Expr);
+        case .Deref;
+            return exprMayExitEarly((cast(*Ast.Deref) n).Expr);
+        case .Cast;
+            return exprMayExitEarly((cast(*Ast.Cast) n).Expr);
+        case .Selector;
+            return exprMayExitEarly((cast(*Ast.Selector) n).Expr);
+        case .Index;
+            v := cast(*Ast.Index) n;
+            return exprMayExitEarly(v.Expr) || exprMayExitEarly(v.Index);
+        case .Binary;
+            v := cast(*Ast.Binary) n;
+            return exprMayExitEarly(v.Left) || exprMayExitEarly(v.Right);
+        case .OrElse;
+            v := cast(*Ast.OrElse) n;
+            return exprMayExitEarly(v.Expr) || exprMayExitEarly(v.Fallback);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            if exprMayExitEarly(v.Expr)  return true;
+            for arg: v.Args {
+                if exprMayExitEarly(argValue(arg))  return true;
+            }
+            return false;
+        case .CompoundLit;
+            for elem: (cast(*Ast.CompoundLit) n).Elems {
+                if exprMayExitEarly(argValue(elem))  return true;
+            }
+            return false;
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            return exprMayExitEarly(v.Cond) || exprMayExitEarly(v.ThenExpr) || exprMayExitEarly(v.ElseExpr);
+    }
+    return false;
+}
