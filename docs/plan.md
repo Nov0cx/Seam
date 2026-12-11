@@ -227,12 +227,12 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - [x] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#creates`/`#destroys`/`#borrows`, `#where`/`#exists`, `#signature`, `checkAllImplementations`
      - [x] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`
      - [x] Compile-time tooling: `seam expand`, `seam explain-call`, expansion-chain diagnostics
-   - [ ] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/` (the diagnostics of all 72 non-`#run` `tests/run/` and all 60 non-`#run` `tests/error/` match `compiler-bootstrap`; `seam typecheck compiler/main.sm` reports only `#run` errors; the 33 `tests/run/` and 12 `tests/error/` tests with `#run` or `#modify` await the VM)
+   - [x] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/` (the diagnostics of all 72 non-`#run` `tests/run/` and all 60 non-`#run` `tests/error/` match `compiler-bootstrap`; `seam typecheck compiler/main.sm` reports only `#run` errors; the 33 `tests/run/` and 12 `tests/error/` tests with `#run` or `#modify` await the VM)
 
 5. **Seam IR and lowering**
    - [x] Port `IR` (`ir/`, ~2,820 lines): module, procedures, slots, blocks, typed registers, data globals with relocations, verifier and text printer
-   - [ ] Port `Lower` (`lower/`, ~5,440 lines): full lowering, lazy `lowerRun`, in-place result construction, `defer`/`errdefer`, debug scopes and variables
-   - [ ] Milestone: `seam ir` passes the IR verifier on all `tests/run/` and `seam-sketch/`
+   - [x] Port `Lower` (`lower/`, ~5,440 lines): full lowering, lazy `lowerRun`, in-place result construction, `defer`/`errdefer`, debug scopes and variables (`lowerRun` is tested with the VM)
+   - [x] Milestone: `seam ir` passes the IR verifier on all `tests/run/` and `seam-sketch/` (the IR of all non-`#run` `tests/run/` and `seam-sketch/` programs passes the verifier and is identical to `compiler-bootstrap`, except the procedure order in `procedures.sm`; `c_abi.sm` and `c_bits_abi.sm` need their C library; the tests with `#run`, `#insert #run` or `#modify` await the VM)
 
 6. **Bytecode VM, FFI, comptime and workspaces**
    - [ ] Port `FFI` (`ffi/`, ~110 lines): `#foreign` binding to `vendor/libffi/`
