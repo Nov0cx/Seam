@@ -452,7 +452,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         if !ensureTypeComplete(c, explicitType, d.Type.Span)  return;
-        if !checkOpaqueUse(c, explicitType, d.Type.Span) {
+        if !checkOpaqueUse(c, explicitType, e.Span) {
             e.Type = Types.tInvalid;
             return;
         }
@@ -859,7 +859,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     }
     if explicitType != null {
         if !ensureTypeComplete(c, explicitType, d.Type.Span)  return;
-        if !checkOpaqueUse(c, explicitType, d.Type.Span) {
+        if !checkOpaqueUse(c, explicitType, e.Span) {
             e.Type = Types.tInvalid;
             return;
         }
@@ -875,7 +875,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         if !ensureTypeComplete(c, op.Type, valNode.Span)  return;
-        if !checkOpaqueUse(c, op.Type, valNode.Span) {
+        if !checkOpaqueUse(c, op.Type, e.Span) {
             e.Type = Types.tInvalid;
             return;
         }
@@ -1025,7 +1025,14 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
 }
 
 checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivate := false) -> *Types.Type {
-    t := ifx st.IsUnion then Types.newUnion(*c.Out.Table, name) else Types.newStruct(*c.Out.Table, name);
+    // A resumed declaration keeps the stub that other declarations can already use.
+    t: *Types.Type;
+    ae := c.ActiveEntity;
+    if name.Count > 0 && ae != null && ae.Kind == .Type && ae.Type != null && !ae.Type.Complete && ae.Type.Name == name && ae.Type.Kind == (ifx st.IsUnion then Types.Kind.Union else Types.Kind.Struct) {
+        t = ae.Type;
+    } else {
+        t = ifx st.IsUnion then Types.newUnion(*c.Out.Table, name) else Types.newStruct(*c.Out.Table, name);
+    }
     t.IsFilePrivate = isFilePrivate;
     t.File          = c.File;
     t.Span          = st.Span;
@@ -1947,6 +1954,18 @@ checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := f
     if resSlice.Count == 1 && resSlice[0] == Types.tVoid {
         empty: [] *Types.Type;
         resSlice = empty;
+    }
+    if isDef && compileTimeDir == null && !hasProcDirective(pt, "expand") {
+        for i: 0..<paramCount {
+            if Types.isCode(params[i]) {
+                checkError(c, pt.Params[i].Span, "a procedure with a Code parameter must be #compile_time: a Code value exists only at compile time");
+            }
+        }
+        for t, i: resSlice {
+            if Types.isCode(t) {
+                checkError(c, pt.Results[i].Span, "a procedure with a Code result must be #compile_time: a Code value exists only at compile time");
+            }
+        }
     }
 
     return Types.procType(*c.Out.Table, params[0..<paramCount], resSlice, isVariadic = isVariadic, cCall = isCCall, cVariadic = cVariadic);

@@ -75,6 +75,14 @@ useAsValue :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
         x.* = invalidOp();
         return false;
     }
+    if x.Proc != null {
+        if x.Proc.CompilerProc != .None {
+            checkError(c, n.Span, "'%' is a #compiler procedure. It can only be called, not used as a value", callCalleeName(n));
+            x.* = invalidOp();
+            return false;
+        }
+        x.Proc.UsedAsValue = true;
+    }
     if x.Mode == .Value || x.Mode == .Var || x.Mode == .Const  return true;
     if x.Mode == .NoValue {
         checkError(c, n.Span, "expression has no value");
@@ -228,6 +236,12 @@ checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
 }
 
 resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.Span) -> Operand {
+    if e.State != .Resolved && e.Kind == .Type && e.Type != null {
+        // A struct stub can be named before its fields complete (for pointers such as *Node).
+        if id != null  HM.set(c.Out.Uses, id, e);
+        e.Used = true;
+        return .{ Mode = .Type, Type = e.Type };
+    }
     if e.State == .Unresolved {
         // Yield if this is a top-level entity being managed by a task.
         _, hasTask := HM.get(c.EntityTasks, e);
@@ -241,11 +255,6 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             return invalidOp();
         }
     } else if e.State == .Resolving {
-        // Allow self-reference to incomplete struct/union type (e.g. pointer to self *Node).
-        if e.Kind == .Type && e.Type != null {
-            if id != null  HM.set(c.Out.Uses, id, e);
-            return .{ Mode = .Type, Type = e.Type };
-        }
         if !c.FinalPass {
             yieldEntity(c, e);
             return invalidOp();
@@ -314,7 +323,9 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             }
             mName := "";
             if e.ProcLit != null && hasProcDirective(e.ProcLit.Type, "expand")  mName = e.Name;
-            return .{ Mode = .Const, Type = e.Type, MacroName = mName };
+            pi: *ProcInfo;
+            if e.ProcLit != null  pi = HM.get(c.Out.Lits, e.ProcLit) or_else null;
+            return .{ Mode = .Const, Type = e.Type, MacroName = mName, Proc = pi };
         case .Builtin;
             return .{ Mode = .Builtin, Type = Types.tVoid, Builtin = e.Builtin };
         case .Module;
@@ -805,7 +816,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
             return invalidOp();
         }
         rec = Types.underlying(rec.Elem);
-        if !checkOpaqueUse(c, rec, sel.Expr.Span)  return invalidOp();
+        if !checkOpaqueUse(c, rec, sel.Span)  return invalidOp();
     }
     if rec.Kind != .Struct && rec.Kind != .Union {
         checkError(c, sel.Span, "cannot select '.%' on %", fieldName, typeName(x.Type));
@@ -1095,6 +1106,7 @@ calleeEntity :: (c: *Checker, n: *Ast.Node) -> *Entity {
 checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *Entity) -> Operand {
     callee := calleeIn;
     callee.MacroName = "";
+    callee.Proc = null;
     if !useAsValue(c, *callee, call.Expr)  return invalidOp();
     pt := Types.underlying(callee.Type);
     if pt.Kind != .Proc {
@@ -1463,6 +1475,9 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTypeInfo) };
     }
     if b == .CompilerReport {
+        if !inCompileTimeCode(c) {
+            checkError(c, call.Span, "'compilerReport' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it");
+        }
         if call.Args.Count < 1 {
             checkError(c, call.Span, "compilerReport expects a message");
             return invalidOp();
@@ -1537,6 +1552,10 @@ checkCast :: (c: *Checker, cs: *Ast.Cast) -> Operand {
         return x;
     }
     if !canExplicitCast(c, x.Type, target) {
+        if x.Mode == .Const && Types.isUntyped(x.Type) && !Types.isTypeValue(target) {
+            mismatch(c, cs.Expr.Span, x.Type, target);
+            return invalidOp();
+        }
         checkError(c, cs.Expr.Span, "cannot cast % to %", typeName(x.Type), typeName(target));
         return invalidOp();
     }
@@ -1658,20 +1677,13 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
 
     posIdx: s64 = 0;
     seenNamed := false;
-    unionInits: s64 = 0;
+    unionTop: s64 = -1;
     initedTop := HM.create(s64, bool, 8, TEMP);
     initedNamed := HM.create(string, bool, 8, TEMP);
     for elem: lit.Elems {
         if elem.Kind == .FieldValue {
             fv := cast(*Ast.FieldValue) elem;
             seenNamed = true;
-            if u.Kind == .Union {
-                unionInits += 1;
-                if unionInits > 1 {
-                    checkError(c, fv.Name.Span, "cannot initialize more than one field of union %", typeName(t));
-                    continue;
-                }
-            }
             if fv.Name.Kind != .Ident {
                 checkError(c, fv.Name.Span, "expected a field name");
                 continue;
@@ -1692,6 +1704,14 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
             if throughPtr {
                 checkError(c, fv.Name.Span, "cannot initialize field '%' through a 'using' pointer in a struct literal", fname);
                 continue;
+            }
+            if u.Kind == .Union {
+                if unionTop < 0 {
+                    unionTop = steps[0].Index;
+                } else if steps[0].Index != unionTop {
+                    checkError(c, fv.Name.Span, "cannot initialize more than one field of union %", typeName(t));
+                    continue;
+                }
             }
             if HM.contains(initedNamed, fname) || (steps.Count > 1 && HM.contains(initedTop, steps[0].Index)) {
                 checkError(c, fv.Name.Span, "the field '%' has a value already", fname);
@@ -2001,7 +2021,7 @@ checkOrElse :: (c: *Checker, oe: *Ast.OrElse, expected: *Types.Type) -> Operand 
 checkProcLitExpr :: (c: *Checker, lit: *Ast.ProcLit) -> Operand {
     info := registerProcLit(c, lit, "");
     if c.Yielded || info == null  return invalidOp();
-    return .{ Mode = .Const, Type = info.Type };
+    return .{ Mode = .Const, Type = info.Type, Proc = info };
 }
 
 checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) -> Operand {
