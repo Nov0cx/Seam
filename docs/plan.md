@@ -259,6 +259,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [ ] Finish `main.sm` with `Core.CLI` and `Clock` timings
    - [ ] Port `Suite` (`suite/`, ~870 lines) and `Fuzz` (`fuzz/`, ~1,650 lines)
    - [ ] Run `seam test-suite` and `seam fuzz` against both `compiler-bootstrap` and the Seam compiler to confirm identical behavior
+   - [ ] Compare the buildtime of the compiler written in odin and in seam
 
 ### C.3 Bootstrap verification (3-stage check)
 
@@ -373,6 +374,9 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] 3D object loader for `obj`, `gltf`, `glb`, `fbx`
 - [ ] Format parsers (`json`, `ini`, `xml`)
 - [ ] Data-only font format (with a tool to convert `ttf` into this format)
+- [ ] Vulkan, DirectX, Metal bindings
+- [ ] low level windowing lib
+- [ ] retained mode ui lib with some metaprogramming and macro tricks to make it more imgui
 
 ### Shaders in Seam (standard modules)
 
