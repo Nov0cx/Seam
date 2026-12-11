@@ -370,6 +370,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 
 ### More modules
 
+- [ ] Strings
 - [ ] Image loading library (like `stb_image`)
 - [ ] 3D object loader for `obj`, `gltf`, `glb`, `fbx`
 - [ ] Format parsers (`json`, `ini`, `xml`)
