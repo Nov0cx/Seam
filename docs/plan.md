@@ -235,7 +235,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Milestone: `seam ir` passes the IR verifier on all `tests/run/` and `seam-sketch/` (the IR of all non-`#run` `tests/run/` and `seam-sketch/` programs passes the verifier and is identical to `compiler-bootstrap`, except the procedure order in `procedures.sm`; `c_abi.sm` and `c_bits_abi.sm` need their C library; the tests with `#run`, `#insert #run` or `#modify` await the VM)
 
 6. **Bytecode VM, FFI, comptime and workspaces**
-   - [ ] Port `FFI` (`ffi/`, ~110 lines): `#foreign` binding to `vendor/libffi/`
+   - [x] Port `FFI` (`ffi/`, ~110 lines): `#foreign` binding to `vendor/libffi/`
    - [ ] Build the compact register bytecode VM (`VM`, replacing `interp/`):
      - [ ] Lazy per-procedure lowering from Seam IR to a flat bytecode array with direct PC branch targets
      - [ ] Type-specialized opcodes (by kind and width) with precomputed field byte offsets and element strides
