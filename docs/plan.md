@@ -236,14 +236,14 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
 
 6. **Bytecode VM, FFI, comptime and workspaces**
    - [x] Port `FFI` (`ffi/`, ~110 lines): `#foreign` binding to `vendor/libffi/`
-   - [ ] Build the compact register bytecode VM (`VM`, replacing `interp/`):
-     - [x] Lazy per-procedure lowering from Seam IR to a flat bytecode array with direct PC branch targets
+   - [x] Build the compact register bytecode VM (`VM`, replacing `interp/`):
+     - [x] Lazy per-procedure lowering from Seam IR to a flat bytecode array with direct PC-relative branch targets
      - [x] Type-specialized opcodes (by kind and width) with precomputed field byte offsets and element strides
-     - [ ] Uniform 64-bit register file and per-procedure constant pool
-     - [ ] Contiguous call stack with a bump frame pointer for registers and slots (real host memory addresses for `#foreign` pointers)
-     - [ ] Tail-call threaded dispatch using `#tail` (one handler procedure per opcode)
-     - [ ] Out-of-line PC-indexed debug and span table, read only on traps, `compilerReport` and `-profile-run`
-     - [ ] Safepoint step-limit checks on calls and backward branches instead of every instruction
+     - [x] Uniform 64-bit register file and per-procedure constant pool
+     - [x] Contiguous call stack with a bump frame pointer for registers and slots (real host memory addresses for `#foreign` pointers)
+     - [x] Tail-call threaded dispatch using `#tail` (one handler procedure per opcode)
+     - [x] Out-of-line PC-indexed debug and span table, read only on traps, `compilerReport` and `-profile-run` (`VM.spanAt`; `-profile-run` comes with `Comptime`)
+     - [x] Safepoint step-limit checks on calls and backward branches instead of every instruction
    - [ ] Port `Comptime` (`comptime/`, ~2,880 lines): `#run`, result serialization with relocations, `#foreign` via `libffi`, `-trace-run` and `-profile-run`
    - [ ] Port `Workspace` (`workspace/`, ~880 lines): `Build.sm` workspaces, message loop, `#compiler` procedures, `compilerReadFile`/`compilerListFiles`/`compilerGetEnv`
    - [ ] Milestone: all `#run` tests and `tests/build/` pass in the Seam compiler
