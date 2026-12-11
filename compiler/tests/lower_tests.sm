@@ -1,0 +1,1073 @@
+// Unit tests for the Lower module: lowering of statements, expressions and calls, #force_inline,
+// branch weights from #cold calls, and instance and overload names (Apache 2.0 license, see LICENSE).
+
+Lower :: #import "Lower";
+
+// A checked and lowered program. Free it with freeLowered.
+Lowered :: struct {
+    Arena:   Arena;
+    Diags:   Diag.Diagnostics;
+    Checked: *Check.CheckedFile;
+    M:       IR.Module;
+    Ok:      bool;
+}
+
+// Checks and lowers code without the Memory module, and verifies the IR. Ok is false on an error,
+// which the test reports.
+lowerSource :: (out: *Lowered, code: string) {
+    arenaInit(*out.Arena, 64 * KiB);
+    alloc := arenaAllocator(*out.Arena);
+    Diag.init(*out.Diags);
+    file := Source.makeFile("test.sm", code, alloc);
+    tokens := Lexer.tokenize(file, *out.Diags, alloc);
+    root := Parser.parseTokens(file, tokens, *out.Diags, alloc);
+    out.Checked = Check.checkFile(MemFS, file, root, *out.Diags, opts = .{ NoMemoryModule = true });
+    IR.init(*out.M, file);
+    if out.Diags.ErrorCount > 0 {
+        db: StringBuilder;
+        builderInit(*db, 256, TEMP);
+        Diag.writeAll(*db, *out.Diags);
+        print("%", builderStringView(*db));
+        expectEq(out.Diags.ErrorCount, cast(s64) 0);
+        return;
+    }
+    Lower.lowerFile(*out.M, out.Checked);
+    err, valid := IR.verify(*out.M, TEMP);
+    if !valid  print("%", err);
+    expect(valid);
+    out.Ok = valid;
+}
+
+freeLowered :: (l: *Lowered) {
+    IR.destroy(*l.M);
+    Check.destroy(l.Checked);
+    Diag.destroy(*l.Diags);
+    arenaFree(*l.Arena);
+}
+
+// The IR text of code is expected.
+expectIR :: (code: string, expected: string) {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, code);
+        defer freeLowered(*l);
+        if l.Ok {
+            text := IR.toString(*l.M, TEMP);
+            expectEq(text, expected);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+findProc :: (m: *IR.Module, name: string) -> *IR.Proc {
+    for p: m.Procs {
+        if p.Name == name  return p;
+    }
+    return null;
+}
+
+countCalls :: (p: *IR.Proc) -> s64 {
+    n: s64 = 0;
+    for b: p.Blocks {
+        for instr: b.Instrs {
+            if instr.Op == .Call  n += 1;
+        }
+    }
+    return n;
+}
+
+// The weights of the conditional branches of p, in block order.
+branchWeights :: (p: *IR.Proc) -> [] IR.BranchWeight {
+    out: [..] IR.BranchWeight;
+    out.Allocator = TEMP;
+    for b: p.Blocks {
+        for instr: b.Instrs {
+            if instr.Op == .BrIf  arrayAdd(*out, instr.Weight);
+        }
+    }
+    return out[0..<out.Count];
+}
+
+expectWeights :: (got: [] IR.BranchWeight, expected: [] IR.BranchWeight) {
+    expectEq(got.Count, expected.Count);
+    if got.Count != expected.Count  return;
+    for w, i: expected  expectEq(got[i], w);
+}
+
+lowerForceInlineAndRecursion :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, #string SRC
+add :: (a: s64, b: s64) -> s64 #force_inline { return a + b; }
+mul :: (a: s64, b: s64) -> s64 { return a * b; }
+fact :: (n: s64) -> s64 #force_inline {
+    if n <= 1  return 1;
+    return n * fact(n - 1);
+}
+useInline :: (x: s64) -> s64 {
+    return add(x, 1) + #force_inline mul(x, 2);
+}
+useNormal :: (x: s64) -> s64 {
+    fn := add;
+    return fn(x, 1) + mul(x, 2);
+}
+useRec :: (n: s64) -> s64 {
+    return fact(n);
+}
+SRC);
+        defer freeLowered(*l);
+        if l.Ok {
+            // add and #force_inline mul inline: no calls.
+            expectEq(countCalls(findProc(*l.M, "useInline")), cast(s64) 0);
+            // A call through a procedure value and a call of mul.
+            expectEq(countCalls(findProc(*l.M, "useNormal")), cast(s64) 2);
+            // fact inlines once; its recursive call stays a call.
+            expectEq(countCalls(findProc(*l.M, "useRec")), cast(s64) 1);
+            expectEq(countCalls(findProc(*l.M, "fact")), cast(s64) 1);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lowerBranchWeightsAndColdPropagation :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, #string SRC
+reportFatal :: (code: s64) #cold {
+    _ = code;
+}
+
+testHints :: (ok: bool, err: bool, x: s64) -> s64 {
+    if #likely ok {
+        x += 1;
+    }
+    if #unlikely err {
+        x += 2;
+    }
+    if err {
+        reportFatal(1);
+    }
+    if ok {
+        x += 3;
+    } else {
+        reportFatal(2);
+    }
+    // A return before the cold call: the branch does not always call it.
+    if err {
+        if ok  return x;
+        reportFatal(3);
+    }
+    if x == {
+        case #likely 1;   return 10;
+        case #unlikely 2; return 20;
+        case 3;           reportFatal(4); return 30;
+        case;             return 0;
+    }
+}
+
+SRC);
+        defer freeLowered(*l);
+        if l.Ok {
+            expect(findProc(*l.M, "reportFatal").Cold);
+            p := findProc(*l.M, "testHints");
+            expect(!p.Cold);
+            expected := [9] IR.BranchWeight.[ .Likely, .Unlikely, .Unlikely, .Likely, .None, .None, .Likely, .Unlikely, .Unlikely ];
+            expectWeights(branchWeights(p), expected[0..<9]);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lowerColdOperatorCalls :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, #string SRC
+V :: struct { X: s64; }
+G :: struct { X: s64; }
+operator + :: (a: V, b: V) -> V #cold { return a; }
+operator += :: (a: *G, b: s64) #cold { a.X += b; }
+operator []= :: (g: *G, i: s64, v: s64) #cold { g.X = v; }
+operator - :: (a: V, b: V) -> V { return a; }
+
+testOps :: (ok: bool, v: V, g: *G) -> V {
+    r := v;
+    if ok {
+        r = v + v;
+    }
+    if ok {
+        g.* += 1;
+    }
+    if ok {
+        g.*[0] = 1;
+    }
+    if ok {
+        r = v - v;
+    }
+    return r;
+}
+SRC);
+        defer freeLowered(*l);
+        if l.Ok {
+            expected := [4] IR.BranchWeight.[ .Unlikely, .Unlikely, .Unlikely, .None ];
+            expectWeights(branchWeights(findProc(*l.M, "testOps")), expected[0..<4]);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// One instance per type argument list, with names that do not depend on the call or argument order.
+lowerGenericsInstanceCacheAndStableNames :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, #string SRC
+Pair :: struct ($A: Type, $B: Type) {
+    A: A;
+    B: B;
+}
+
+id :: (x: $T) -> T {
+    return x;
+}
+
+makePair :: (a: $A, b: $B) -> Pair(A, B) {
+    return Pair(A, B).{ A = a, B = b };
+}
+
+first :: (xs: [] $T) -> T {
+    return xs[0];
+}
+
+zeroOf :: ($T: Type) -> T {
+    v: T;
+    return v;
+}
+
+main :: () {
+    _ = id(1);
+    _ = id(cast(int) 2);
+    _ = id(cast(s64) 3);
+    _ = id(cast(s32) 4);
+    p1 := makePair(10, 2.5);
+    p2 := makePair(b = 3.5, a = 20);
+    _ = p1;
+    _ = p2;
+    arr: [2] s32 = .[1, 2];
+    _ = first(arr[0..<2]);
+    _ = zeroOf(s32);
+    _ = zeroOf(s32);
+}
+SRC);
+        defer freeLowered(*l);
+        if l.Ok {
+            names   := [6] string.[ "main", "id$s64", "id$s32", "makePair$s64$f32", "first$s32", "zeroOf$s32" ];
+            debug   := [6] string.[ "", "id(s64)", "id(s32)", "makePair(s64, f32)", "first(s32)", "zeroOf(s32)" ];
+            nParams := [6] s64.[ 0, 1, 1, 2, 1, 0 ];
+            expectEq(l.M.Procs.Count, cast(s64) 6);
+            if l.M.Procs.Count == 6 {
+                for i: 0..<6 {
+                    p := l.M.Procs[i];
+                    expectEq(p.Name, names[i]);
+                    expectEq(p.DebugName, debug[i]);
+                    expectEq(p.Type.Params.Count, nParams[i]);
+                }
+            }
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// Overloads and operators get names from their parameter types, in any declaration order. A
+// conversion of an overload trial that fails does not stay in the checked results.
+lowerOverloadNamesAndTrials :: () @test {
+    decls := [2] string.[
+        "f :: (x: s64) -> s64 { return x; }\nf :: (x: string) -> s64 { return 1; }\nf :: (x: $T, y: T) -> s64 { return 2; }\n",
+        "f :: (x: $T, y: T) -> s64 { return 2; }\nf :: (x: string) -> s64 { return 1; }\nf :: (x: s64) -> s64 { return x; }\n",
+    ];
+    rest := #string SRC
+V :: struct { X: s64; }
+operator + :: (a: V, b: V) -> V { return .{a.X + b.X}; }
+operator - :: (a: V) -> V { return .{-a.X}; }
+A :: struct { X: s64; }
+B :: struct { X: s32; }
+g :: (p: A, q: string) -> s32 { return 0; }
+g :: (p: B, q: s64) -> s32 { return p.X; }
+main :: () {
+    _ = f(1) + f("a") + f(1, 2);
+    v := V.{1} + -V.{2};
+    y: s32 = 5;
+    _ = g(.{y}, 1);
+}
+SRC;
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        for d: decls {
+            l: Lowered;
+            lowerSource(*l, tprint("%\n%", d, rest));
+            defer freeLowered(*l);
+            if !l.Ok  continue;
+            want := [7] string.[ "f$s64", "f$string", "operatorAdd$V$V", "operatorSub$V", "g$A$string", "g$B$s64", "main" ];
+            for name: want {
+                if findProc(*l.M, name) == null  print("missing IR procedure %\n", name);
+                expect(findProc(*l.M, name) != null);
+            }
+            polyName := ifx d[9] == 36 then "f.0$s64" else "f.2$s64"; // '$'
+            expect(findProc(*l.M, polyName) != null);
+            add := findProc(*l.M, "operatorAdd$V$V");
+            if add != null  expectEq(add.DebugName, "operator +(V, V)");
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lowerRangeInclusiveEndsAtTypeMax :: () @test {
+    expectIR(#string SRC
+f :: (n: u8) { for i: 0..=n  g(i); }
+g :: (x: u8) {}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc f(r0: u8, r1: context *Context)
+    slot s0: u8 ; n
+    slot s1: u8 ; i
+    slot s2: u8
+b0:
+    store u8 s0, r0
+    r2 = load u8 s0
+    store u8 s2, r2
+    store u8 s1, 0
+    br b1
+b1:
+    r3 = load u8 s1
+    r4 = load u8 s2
+    r5 = cmp le_u u8 r3, r4
+    br_if r5, b2, b4
+b2:
+    r6 = load u8 s1
+    call @g, r6, r1
+    br b3
+b3:
+    r7 = load u8 s1
+    r8 = load u8 s2
+    r9 = cmp eq u8 r7, r8
+    br_if r9, b4, b5
+b4:
+    ret
+b5:
+    r10 = add u8 r7, 1
+    store u8 s1, r10
+    br b1
+
+proc g(r0: u8, r1: context *Context)
+    slot s0: u8 ; x
+b0:
+    store u8 s0, r0
+    ret
+
+IR);
+}
+
+lowerRangeReverse :: () @test {
+    expectIR(#string SRC
+f :: (a: s32, b: s32) {
+    for < i: a..<b  g(i);
+    for < a..=b  g(it);
+}
+g :: (x: s32) {}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc f(r0: s32, r1: s32, r2: context *Context)
+    slot s0: s32 ; a
+    slot s1: s32 ; b
+    slot s2: s32 ; i
+    slot s3: s32
+    slot s4: s32 ; it
+    slot s5: s32
+b0:
+    store s32 s0, r0
+    store s32 s1, r1
+    r3 = load s32 s0
+    r4 = load s32 s1
+    store s32 s3, r3
+    store s32 s2, r4
+    br b1
+b1:
+    r5 = load s32 s2
+    r6 = load s32 s3
+    r7 = cmp gt_s s32 r5, r6
+    br_if r7, b3, b4
+b2:
+    r9 = load s32 s2
+    call @g, r9, r2
+    br b1
+b3:
+    r8 = sub s32 r5, 1
+    store s32 s2, r8
+    br b2
+b4:
+    r10 = load s32 s0
+    r11 = load s32 s1
+    store s32 s5, r10
+    store s32 s4, r11
+    br b5
+b5:
+    r12 = load s32 s4
+    r13 = load s32 s5
+    r14 = cmp ge_s s32 r12, r13
+    br_if r14, b6, b8
+b6:
+    r15 = load s32 s4
+    call @g, r15, r2
+    br b7
+b7:
+    r16 = load s32 s4
+    r17 = load s32 s5
+    r18 = cmp eq s32 r16, r17
+    br_if r18, b8, b9
+b8:
+    ret
+b9:
+    r19 = sub s32 r16, 1
+    store s32 s4, r19
+    br b5
+
+proc g(r0: s32, r1: context *Context)
+    slot s0: s32 ; x
+b0:
+    store s32 s0, r0
+    ret
+
+IR);
+}
+
+lowerForEachArrayAndSlice :: () @test {
+    expectIR(#string SRC
+f :: (a: [2] s32, s: [] u8) {
+    for * a  it.* = 1;
+    for < x, i: s {
+        if x == 0 break;
+        g(i);
+    }
+}
+g :: (i: s64) {}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc f(r0: [2] s32, r1: [] u8, r2: context *Context)
+    slot s0: [2] s32 ; a
+    slot s1: [] u8 ; s
+    slot s2: s64
+    slot s3: s64 ; itIndex
+    slot s4: *s32 ; it
+    slot s5: s64
+    slot s6: s64 ; i
+    slot s7: u8 ; x
+b0:
+    store [2] s32 s0, r0
+    store [] u8 s1, r1
+    store s64 s2, 2
+    store s64 s3, 0
+    br b1
+b1:
+    r3 = load s64 s3
+    r4 = load s64 s2
+    r5 = cmp lt_s s64 r3, r4
+    br_if r5, b2, b3
+b2:
+    r6 = index_addr s32 s0, r3
+    store *s32 s4, r6
+    r7 = load *s32 s4
+    store s32 r7, 1
+    br b4
+b3:
+    r10 = load [] u8 s1
+    r11 = extract *u8 r10, 0
+    r12 = extract s64 r10, 1
+    store s64 s5, r12
+    store s64 s6, r12
+    br b5
+b4:
+    r8 = load s64 s3
+    r9 = add s64 r8, 1
+    store s64 s3, r9
+    br b1
+b5:
+    r13 = load s64 s6
+    r14 = cmp gt_s s64 r13, 0
+    br_if r14, b6, b7
+b6:
+    r15 = sub s64 r13, 1
+    store s64 s6, r15
+    r16 = index_addr u8 r11, r15
+    r17 = load u8 r16
+    store u8 s7, r17
+    r18 = load u8 s7
+    r19 = cmp eq u8 r18, 0
+    br_if r19, b8, b9
+b7:
+    ret
+b8:
+    br b7
+b9:
+    r20 = load s64 s6
+    call @g, r20, r2
+    br b5
+
+proc g(r0: s64, r1: context *Context)
+    slot s0: s64 ; i
+b0:
+    store s64 s0, r0
+    ret
+
+IR);
+}
+
+lowerDeferOrder :: () @test {
+    expectIR(#string SRC
+f :: () -> s64 {
+    x := 1;
+    defer x = 2;
+    {
+        defer g(1);
+        defer g(2);
+    }
+    for 0..<3 {
+        defer g(3);
+        if it == 1 break;
+    }
+    return x;
+}
+g :: (i: s64) {}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc f(r0: context *Context) -> s64
+    slot s0: s64 ; x
+    slot s1: s64 ; it
+    slot s2: s64
+b0:
+    store s64 s0, 1
+    call @g, 2, r0
+    call @g, 1, r0
+    store s64 s2, 3
+    store s64 s1, 0
+    br b1
+b1:
+    r1 = load s64 s1
+    r2 = load s64 s2
+    r3 = cmp lt_s s64 r1, r2
+    br_if r3, b2, b4
+b2:
+    r4 = load s64 s1
+    r5 = cmp eq s64 r4, 1
+    br_if r5, b5, b6
+b3:
+    r6 = load s64 s1
+    r7 = add s64 r6, 1
+    store s64 s1, r7
+    br b1
+b4:
+    r8 = load s64 s0
+    store s64 s0, 2
+    ret r8
+b5:
+    call @g, 3, r0
+    br b4
+b6:
+    call @g, 3, r0
+    br b3
+
+proc g(r0: s64, r1: context *Context)
+    slot s0: s64 ; i
+b0:
+    store s64 s0, r0
+    ret
+
+IR);
+}
+
+lowerShortCircuitAndIfx :: () @test {
+    expectIR(#string SRC
+f :: (a: bool, b: bool, n: s64) -> s64 {
+    if a && b || !a  return ifx n > 0 then n else -n;
+    return 0;
+}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc f(r0: bool, r1: bool, r2: s64, r3: context *Context) -> s64
+    slot s0: bool ; a
+    slot s1: bool ; b
+    slot s2: s64 ; n
+    slot s3: bool
+    slot s4: bool
+    slot s5: s64
+b0:
+    store bool s0, r0
+    store bool s1, r1
+    store s64 s2, r2
+    r4 = load bool s0
+    store bool s4, r4
+    br_if r4, b1, b2
+b1:
+    r5 = load bool s1
+    store bool s4, r5
+    br b2
+b2:
+    r6 = load bool s4
+    store bool s3, r6
+    br_if r6, b4, b3
+b3:
+    r7 = load bool s0
+    r8 = not bool r7
+    store bool s3, r8
+    br b4
+b4:
+    r9 = load bool s3
+    br_if r9, b5, b6
+b5:
+    r10 = load s64 s2
+    r11 = cmp gt_s s64 r10, 0
+    br_if r11, b7, b8
+b6:
+    ret 0
+b7:
+    r12 = load s64 s2
+    store s64 s5, r12
+    br b9
+b8:
+    r13 = load s64 s2
+    r14 = neg s64 r13
+    store s64 s5, r14
+    br b9
+b9:
+    r15 = load s64 s5
+    ret r15
+
+IR);
+}
+
+lowerCallsAndMultipleResults :: () @test {
+    expectIR(#string SRC
+two :: (x: s32, k: s64 = 5) -> s32, s64 { return x, k; }
+f :: () -> s64, s64 {
+    a, b := two(1);
+    c: s64;
+    a, c = two(2, 3);
+    b, c = c, b;
+    return two(a);
+}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc two(r0: s32, r1: s64, r2: context *Context) -> s32, s64
+    slot s0: s32 ; x
+    slot s1: s64 ; k
+b0:
+    store s32 s0, r0
+    store s64 s1, r1
+    r3 = load s32 s0
+    r4 = load s64 s1
+    ret r3, r4
+
+proc f(r0: context *Context) -> s64, s64
+    slot s0: s32 ; a
+    slot s1: s64 ; b
+    slot s2: s64 ; c
+b0:
+    r1 = call (s32, s64) @two, 1, 5, r0
+    r2 = extract s32 r1, 0
+    store s32 s0, r2
+    r3 = extract s64 r1, 1
+    store s64 s1, r3
+    store s64 s2, zero
+    r4 = call (s32, s64) @two, 2, 3, r0
+    r5 = extract s32 r4, 0
+    r6 = extract s64 r4, 1
+    store s32 s0, r5
+    store s64 s2, r6
+    r7 = load s64 s2
+    r8 = load s64 s1
+    store s64 s1, r7
+    store s64 s2, r8
+    r9 = load s32 s0
+    r10 = call (s32, s64) @two, r9, 5, r0
+    r11 = extract s32 r10, 0
+    r12 = sext s64 r11
+    r13 = extract s64 r10, 1
+    ret r12, r13
+
+IR);
+}
+
+lowerConversionsAndOperators :: () @test {
+    expectIR(#string SRC
+f :: (a: s8, b: u16, x: f32, p: *s32, u: u32, s: u32) {
+    w: s64 = a;
+    v: u32 = b;
+    d: f64 = x;
+    i := cast(s32) x;
+    q := p + a;
+    q -= 1;
+    r := u / s;
+    t := u >> a;
+    lt := u < s;
+    vp: *void = p;
+}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc f(r0: s8, r1: u16, r2: f32, r3: *s32, r4: u32, r5: u32, r6: context *Context)
+    slot s0: s8 ; a
+    slot s1: u16 ; b
+    slot s2: f32 ; x
+    slot s3: *s32 ; p
+    slot s4: u32 ; u
+    slot s5: u32 ; s
+    slot s6: s64 ; w
+    slot s7: u32 ; v
+    slot s8: f64 ; d
+    slot s9: s32 ; i
+    slot s10: *s32 ; q
+    slot s11: u32 ; r
+    slot s12: u32 ; t
+    slot s13: bool ; lt
+    slot s14: *void ; vp
+b0:
+    store s8 s0, r0
+    store u16 s1, r1
+    store f32 s2, r2
+    store *s32 s3, r3
+    store u32 s4, r4
+    store u32 s5, r5
+    r7 = load s8 s0
+    r8 = sext s64 r7
+    store s64 s6, r8
+    r9 = load u16 s1
+    r10 = zext u32 r9
+    store u32 s7, r10
+    r11 = load f32 s2
+    r12 = f_ext f64 r11
+    store f64 s8, r12
+    r13 = load f32 s2
+    r14 = f_to_s s32 r13
+    store s32 s9, r14
+    r15 = load *s32 s3
+    r16 = load s8 s0
+    r17 = sext s64 r16
+    r18 = index_addr s32 r15, r17
+    store *s32 s10, r18
+    r19 = load *s32 s10
+    r20 = index_addr s32 r19, -1
+    store *s32 s10, r20
+    r21 = load u32 s4
+    r22 = load u32 s5
+    r23 = div_u u32 r21, r22
+    store u32 s11, r23
+    r24 = load u32 s4
+    r25 = load s8 s0
+    shift_check s8 r25, 32
+    r26 = zext u32 r25
+    r27 = shr_u u32 r24, r26
+    store u32 s12, r27
+    r28 = load u32 s4
+    r29 = load u32 s5
+    r30 = cmp lt_u u32 r28, r29
+    store bool s13, r30
+    r31 = load *s32 s3
+    r32 = ptr_cast *void r31
+    store *void s14, r32
+    ret
+
+IR);
+}
+
+lowerStringsStructsAndNames :: () @test {
+    expectIR(#string SRC
+S :: struct { A: u8; B: [3] s16; }
+E :: enum u8 { A; B; }
+G: S;
+H := "hi";
+f :: (s: string, e: E) -> u8 {
+    g :: () -> s64 { return 1; }
+    n := s.Count + H.Count + mk().B.Count;
+    arr: [2] s16 = .[1, 2];
+    k := mk().B[1];
+    G.B[2] = arr[1];
+    if e < .B  return s[n];
+    return s[0];
+}
+mk :: () -> S { g :: () {} return .{A = 1}; }
+
+SRC, #string IR
+global g0 G: S
+global g1 H: string = str0
+global g2 __seam_default_context: Context
+string str0 = "hi"
+
+proc f(r0: string, r1: E, r2: context *Context) -> u8
+    slot s0: string ; s
+    slot s1: E ; e
+    slot s2: s64 ; n
+    slot s3: S
+    slot s4: [2] s16 ; arr
+    slot s5: s16 ; k
+    slot s6: S
+b0:
+    store string s0, r0
+    store E s1, r1
+    r3 = load string s0
+    r4 = extract s64 r3, 1
+    r5 = load string g1
+    r6 = extract s64 r5, 1
+    r7 = add s64 r4, r6
+    r8 = call S @mk, r2
+    store S s3, r8
+    r9 = field_addr [3] s16 s3, 1
+    r10 = load [3] s16 r9
+    r11 = add s64 r7, 3
+    store s64 s2, r11
+    store [2] s16 s4, zero
+    r12 = index_addr s16 s4, 0
+    store s16 r12, 1
+    r13 = index_addr s16 s4, 1
+    store s16 r13, 2
+    r14 = call S @mk, r2
+    store S s6, r14
+    r15 = field_addr [3] s16 s6, 1
+    r16 = index_addr s16 r15, 1
+    r17 = load s16 r16
+    store s16 s5, r17
+    r18 = index_addr s16 s4, 1
+    r19 = load s16 r18
+    r20 = field_addr [3] s16 g0, 1
+    r21 = index_addr s16 r20, 2
+    store s16 r21, r19
+    r22 = load E s1
+    r23 = cmp lt_u E r22, 1
+    br_if r23, b1, b2
+b1:
+    r24 = load s64 s2
+    r25 = load string s0
+    r26 = extract *u8 r25, 0
+    r27 = extract s64 r25, 1
+    bounds_check s64 r24, r27
+    r28 = index_addr u8 r26, r24
+    r29 = load u8 r28
+    ret r29
+b2:
+    r30 = load string s0
+    r31 = extract *u8 r30, 0
+    r32 = extract s64 r30, 1
+    bounds_check s64 0, r32
+    r33 = index_addr u8 r31, 0
+    r34 = load u8 r33
+    ret r34
+
+proc mk(r0: context *Context) -> S
+    slot s0: S
+b0:
+    store S s0, zero
+    r1 = field_addr u8 s0, 0
+    store u8 r1, 1
+    r2 = load S s0
+    ret r2
+
+proc g(r0: context *Context) -> s64
+b0:
+    ret 1
+
+proc g.1(r0: context *Context)
+b0:
+    ret
+
+IR);
+}
+
+lowerInPlaceDeclNeedsLocalAddress :: () @test {
+    expectIR(#string SRC
+Big :: struct { A: s64; B: s64; C: s64; }
+mk :: () -> Big { return .{}; }
+f :: () -> *Big {
+    a := mk();
+    b := Big.{a.A, 1, 2};
+    return *b;
+}
+
+SRC, #string IR
+global g0 __seam_default_context: Context
+
+proc mk(r0: context *Context, r1: result Big) -> Big
+b0:
+    store Big r1, zero
+    ret
+
+proc f(r0: context *Context) -> *Big
+    slot s0: Big ; a
+    slot s1: Big
+    slot s2: Big ; b
+b0:
+    call void @mk, r0, s0
+    store Big s1, zero
+    r1 = field_addr s64 s1, 0
+    r2 = field_addr s64 s0, 0
+    r3 = load s64 r2
+    store s64 r1, r3
+    r4 = field_addr s64 s1, 1
+    store s64 r4, 1
+    r5 = field_addr s64 s1, 2
+    store s64 r5, 2
+    r6 = load Big s1
+    store Big s2, r6
+    ret s2
+
+IR);
+}
+
+findDebugVar :: (p: *IR.Proc, name: string) -> *IR.DebugVar {
+    for *dv: p.DebugVars {
+        if dv.Info.Name == name  return dv;
+    }
+    return null;
+}
+
+// Debug variables of the context, of 'using' fields through a pointer, of a read-only by-reference
+// parameter, and of push_context in a #c_call procedure.
+lowerDebugVarsContextAndUsing :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, #string SRC
+Inner :: struct { X: s32; Y: s32; }
+PtrOuter :: struct { Tag: u8; using InPtr: *Inner; }
+Big :: struct { A: s64; B: s64; C: s64; }
+
+usePtr :: (using po: PtrOuter) -> s32 {
+    return X + Y;
+}
+
+useRef :: (using big: Big) -> s64 {
+    return A + C;
+}
+
+cPush :: (cp: *Context) #c_call {
+    push_context cp.* {
+        _ = context.ThreadIndex;
+    }
+}
+SRC);
+        defer freeLowered(*l);
+        if l.Ok {
+            // usePtr: Y is at offset 8, then through the pointer at offset 4.
+            pPtr := findProc(*l.M, "usePtr");
+            for name: ([5] string.[ "context", "Tag", "InPtr", "X", "Y" ]) {
+                expect(findDebugVar(pPtr, name) != null);
+            }
+            y := findDebugVar(pPtr, "Y");
+            if y != null {
+                expectEq(y.Steps.Count, cast(s64) 2);
+                if y.Steps.Count == 2 {
+                    expectEq(y.Steps[0].Offset, cast(s64) 8);
+                    expect(y.Steps[0].Deref);
+                    expectEq(y.Steps[1].Offset, cast(s64) 4);
+                    expect(!y.Steps[1].Deref);
+                }
+            }
+
+            // useRef: the read-only by-reference parameter has no slot; C is at offset 16 of r0.
+            pRef := findProc(*l.M, "useRef");
+            expectEq(pRef.RefParams.Count, cast(s64) 1);
+            c := findDebugVar(pRef, "C");
+            expect(c != null);
+            if c != null {
+                expectEq(c.Base.Kind, IR.ValueKind.Reg);
+                expectEq(cast(s64) c.Base.RegVal, cast(s64) 0);
+                expect(!c.Deref);
+                expectEq(c.Steps.Count, cast(s64) 1);
+                if c.Steps.Count == 1  expectEq(c.Steps[0].Offset, cast(s64) 16);
+            }
+
+            // cPush: no context at scope 0, only in the push_context scope 1.
+            pC := findProc(*l.M, "cPush");
+            expectEq(pC.DebugVars.Count, cast(s64) 1);
+            if pC.DebugVars.Count == 1 {
+                expectEq(pC.DebugVars[0].Info.Name, "context");
+                expectEq(cast(s64) pC.DebugVars[0].Info.Scope, cast(s64) 1);
+            }
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// A #force_inline body records inline scopes and variables in the caller. A deferred #force_inline
+// call that is lowered at two exits uses one inline scope and one set of variables.
+lowerDebugInfoForceInlineScopesAndVars :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        l: Lowered;
+        lowerSource(*l, #string SRC
+cleanup :: (a: s64) -> s64 #force_inline {
+    b := a + 1;
+    return b;
+}
+
+leave :: (ok: bool) -> s64 {
+    defer {
+        _ = cleanup(1);
+    }
+    if ok  return cleanup(2);
+    return cleanup(3);
+}
+SRC);
+        defer freeLowered(*l);
+        if l.Ok {
+            p := findProc(*l.M, "leave");
+            inlineScopes: s64 = 0;
+            for s: p.Scopes {
+                if s.Inlined != null {
+                    inlineScopes += 1;
+                    expectEq(s.Inlined.Name, "cleanup");
+                }
+            }
+            // One for the deferred call at both returns, and one each for cleanup(2) and cleanup(3).
+            expectEq(inlineScopes, cast(s64) 3);
+            aCount: s64 = 0;
+            bCount: s64 = 0;
+            for s: p.Slots {
+                if !s.IsVar  continue;
+                if s.Name == "a" {
+                    aCount += 1;
+                    expectEq(s.Arg, cast(s64) 1);
+                    expect(cast(s64) s.Scope > 0);
+                } else if s.Name == "b" {
+                    bCount += 1;
+                    expectEq(s.Arg, cast(s64) 0);
+                    expect(cast(s64) s.Scope > 0);
+                }
+            }
+            expectEq(aCount, cast(s64) 3);
+            expectEq(bCount, cast(s64) 3);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
