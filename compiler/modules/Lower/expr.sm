@@ -1,0 +1,1010 @@
+// Lowering of expressions: values, addresses, operators, conversions, compound literals, relative
+// pointers and #bits fields (Apache 2.0 license, see LICENSE).
+
+// The type of an expression before its implicit conversion. An untyped constant gets its default type.
+// Null for an expression without a value.
+typeOf :: (l: *Lowerer, n: *Ast.Node) -> *Types.Type {
+    t, _ := HM.get(l.Checked.ExprTypes, n);
+    if t == Types.tVoid  return null;
+    if t != null && Types.isUntyped(t)  return Types.defaultType(t);
+    return t;
+}
+
+// The type of an expression after its implicit conversion.
+finalType :: (l: *Lowerer, n: *Ast.Node) -> *Types.Type {
+    t, ok := HM.get(l.Checked.Converts, n);
+    if ok  return t;
+    return typeOf(l, n);
+}
+
+isConst :: (l: *Lowerer, n: *Ast.Node) -> bool {
+    return HM.contains(l.Checked.Values, n);
+}
+
+entityOf :: (l: *Lowerer, n: *Ast.Ident) -> *Check.Entity {
+    e, _ := HM.get(l.Checked.Uses, n);
+    return e;
+}
+
+moduleSelector :: (l: *Lowerer, n: *Ast.Selector) -> *Check.Entity, bool {
+    e, ok := HM.get(l.Checked.ModuleSelectors, n);
+    return e, ok;
+}
+
+// The node of a static ifx that the checker chose.
+chosenExpr :: (l: *Lowerer, v: *Ast.Ifx) -> *Ast.Node {
+    return ifx staticIf(l, *v.Base) then v.ThenExpr else v.ElseExpr;
+}
+
+constValue :: (l: *Lowerer, value: Types.ConstValue, t: *Types.Type) -> IR.Value {
+    if value.Kind == {
+        case .Int;
+            if Types.isFloat(t)  return IR.valFloat(Types.s128ToF64(value.IntVal));
+            return IR.valInt(value.IntVal);
+        case .Float;
+            return IR.valFloat(value.FloatVal);
+        case .Bool;
+            return intConst(ifx value.BoolVal then 1 else 0);
+        case .String;
+            ref, ok := HM.get(l.Strings, value.StringVal);
+            if ok  return IR.valString(ref);
+            text := Check.cloneString(value.StringVal, l.M.Alloc);
+            ref = IR.addString(l.M, text);
+            HM.set(l.Strings, text, ref);
+            return IR.valString(ref);
+        case;
+            return intConst(0); // null
+    }
+}
+
+// The value of an expression after its implicit conversion. None for a call without results.
+lowerExpr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
+    if HM.count(l.Precomputed) > 0 {
+        value, ok := HM.get(l.Precomputed, n);
+        if ok  return value;
+    }
+    saved := l.Span;
+    setSpan(l, n.Span);
+    defer l.Span = saved;
+
+    value, isValue := HM.get(l.Checked.Values, n);
+    if isValue {
+        from := typeOf(l, n);
+        to, hasConv := HM.get(l.Checked.Converts, n);
+        if hasConv {
+            if to.IsAny  return convertValue(l, constValue(l, value, from), from, to);
+            return constValue(l, value, to);
+        }
+        return constValue(l, value, from);
+    }
+    to, hasConv := HM.get(l.Checked.Converts, n);
+    if hasConv {
+        from := typeOf(l, n);
+        if Types.underlying(from).Kind == .RelativePtr && Types.underlying(to).Kind == .Pointer {
+            abs := resolveRelPtrNode(l, n, from);
+            return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), to);
+        }
+        v := lowerValue(l, n);
+        return convertValue(l, v, from, to);
+    }
+    return lowerValue(l, n);
+}
+
+// An expression as an absolute pointer to store into a relative pointer of type rpType.
+lowerPtrForRel :: (l: *Lowerer, n: *Ast.Node, rpType: *Types.Type) -> IR.Value {
+    saved := l.Span;
+    l.Span = n.Span;
+    defer l.Span = saved;
+
+    value, isValue := HM.get(l.Checked.Values, n);
+    if isValue  return constValue(l, value, rpType);
+    if n.Kind == .Paren  return lowerPtrForRel(l, (cast(*Ast.Paren) n).Expr, rpType);
+    if n.Kind == .Ifx && (cast(*Ast.Ifx) n).IsStatic  return lowerPtrForRel(l, chosenExpr(l, cast(*Ast.Ifx) n), rpType);
+    from := typeOf(l, n);
+    if Types.underlying(from).Kind == .RelativePtr  return resolveRelPtrNode(l, n, from);
+    // A raw pointer expression, without the implicit *T -> ~T conversion.
+    return lowerValue(l, n);
+}
+
+// The absolute *T pointer of a relative pointer node in memory.
+resolveRelPtrNode :: (l: *Lowerer, n: *Ast.Node, rpType: *Types.Type) -> IR.Value {
+    if isConst(l, n)  return intConst(0);
+    addr := lowerAddr(l, n);
+    return resolveRelPtrAddr(l, addr, rpType);
+}
+
+// The absolute *T pointer of the relative pointer at addr.
+resolveRelPtrAddr :: (l: *Lowerer, addr: IR.Value, rpType: *Types.Type) -> IR.Value {
+    rpu     := Types.underlying(rpType);
+    offT    := rpu.OffsetType;
+    ptrT    := ptrTo(l, rpu.Elem);
+    rawOff  := load(l, rpType, addr);
+    isZero  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = rpType }, rawOff, intConst(0));
+    resSlot := IR.valSlot(tempSlot(l, ptrT));
+    nullB   := addBlock(l);
+    validB  := addBlock(l);
+    doneB   := addBlock(l);
+    brIf(l, isZero, nullB, validB);
+    l.Block = nullB;
+    store(l, ptrT, resSlot, intConst(0));
+    br(l, doneB);
+    l.Block = validB;
+    baseI := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, addr);
+    off64 := rawOff;
+    if offT.Size < 8  off64 = emit(l, .{ Op = .Sext, Type = Types.tS64 }, rawOff);
+    absI   := emit(l, .{ Op = .Add, Type = Types.tS64 }, baseI, off64);
+    absPtr := emit(l, .{ Op = .IntToPtr, Type = ptrT }, absI);
+    store(l, ptrT, resSlot, absPtr);
+    br(l, doneB);
+    l.Block = doneB;
+    return load(l, ptrT, resSlot);
+}
+
+// Stores the absolute pointer ptrVal as a signed offset from dstAddr.
+storeRelPtr :: (l: *Lowerer, dstAddr: IR.Value, ptrVal: IR.Value, rpType: *Types.Type) {
+    rpu  := Types.underlying(rpType);
+    offT := rpu.OffsetType;
+    ptrT := ptrTo(l, rpu.Elem);
+    if (ptrVal.Kind == .ConstInt && Types.s128IsZero(ptrVal.IntVal)) || ptrVal.Kind == .Zero {
+        store(l, rpType, dstAddr, intConst(0));
+        return;
+    }
+    isNull := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = ptrT }, ptrVal, intConst(0));
+    nullB  := addBlock(l);
+    validB := addBlock(l);
+    doneB  := addBlock(l);
+    brIf(l, isNull, nullB, validB);
+    l.Block = nullB;
+    store(l, rpType, dstAddr, intConst(0));
+    br(l, doneB);
+    l.Block = validB;
+    targetI := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, ptrVal);
+    baseI   := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, dstAddr);
+    diff    := emit(l, .{ Op = .Sub, Type = Types.tS64 }, targetI, baseI);
+    stored  := diff;
+    if offT.Size < 8  stored = emit(l, .{ Op = .Trunc, Type = rpType }, diff);
+    store(l, rpType, dstAddr, stored);
+    br(l, doneB);
+    l.Block = doneB;
+}
+
+// Lowers rhs into dstAddr. Compound literals and relative pointers are built in place.
+lowerStoreTo :: (l: *Lowerer, dstAddr: IR.Value, rhs: *Ast.Node, dstType: *Types.Type) {
+    if Types.underlying(dstType).Kind == .RelativePtr {
+        ptr := lowerPtrForRel(l, rhs, dstType);
+        storeRelPtr(l, dstAddr, ptr, dstType);
+        return;
+    }
+    if rhs.Kind == .CompoundLit && !HM.contains(l.Checked.Converts, rhs) {
+        lowerCompoundInto(l, dstAddr, cast(*Ast.CompoundLit) rhs, dstType);
+        return;
+    }
+    call, forceInline, isCall := directCall(l, rhs);
+    if isCall {
+        lowerCallInto(l, call, forceInline, dstType, dstAddr);
+        return;
+    }
+    store(l, dstType, dstAddr, lowerExpr(l, rhs));
+}
+
+// True when lowerStoreTo writes parts of the value to the destination before the value is complete:
+// a compound literal, or a call with a by-reference result.
+buildsInPlace :: (l: *Lowerer, rhs: *Ast.Node, dstType: *Types.Type) -> bool {
+    // A relative pointer is an offset from its own address: the value cannot move after it is built.
+    if Types.hasRelativePtr(dstType)  return false;
+    if rhs.Kind == .CompoundLit  return !HM.contains(l.Checked.Converts, rhs);
+    _, _, isCall := directCall(l, rhs);
+    return isCall && dstType.Size > IR.MAX_BY_VALUE_SIZE;
+}
+
+lowerValue :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
+    of, isType := HM.get(l.Checked.TypeValues, n);
+    if isType  return typeValue(l, of);
+    t := typeOf(l, n);
+    if n.Kind == {
+        case .Paren;
+            return lowerExpr(l, (cast(*Ast.Paren) n).Expr);
+        case .Ident;
+            e := entityOf(l, cast(*Ast.Ident) n);
+            if e.Kind == .Proc        return IR.valProc(procRef(l, e.ProcLit));
+            if e.Kind == .FieldAlias  return load(l, t, lowerFieldAliasAddr(l, e));
+            return load(l, t, varAddr(l, e));
+        case .ProcLit;
+            return IR.valProc(procRef(l, cast(*Ast.ProcLit) n));
+        case .Unary;
+            return lowerUnary(l, cast(*Ast.Unary) n, t);
+        case .Binary;
+            return lowerBinary(l, cast(*Ast.Binary) n, t);
+        case .Call;
+            return lowerCall(l, cast(*Ast.Call) n, t);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            if v.Name == "force_inline"  return lowerCall(l, cast(*Ast.Call) v.Operand, t, forceInline = true);
+            if v.Name == "tail"          return lowerCall(l, cast(*Ast.Call) v.Operand, t);
+            if v.Name == "procedure_of_call" {
+                lit, _ := HM.get(l.Checked.ProcOfCall, v);
+                return IR.valProc(procRef(l, lit));
+            }
+            if v.Name == "insert" {
+                nodes, _ := HM.get(l.Checked.Inserts, v);
+                l.Inserted += 1;
+                defer l.Inserted -= 1;
+                return lowerExpr(l, nodes[0]);
+            }
+            if v.Name == "code"  return lowerQuote(l, v);
+            if v.Name == "caller_location" {
+                // The location of the directive. In an inlined body it is in the file of the callee.
+                file := l.P.File;
+                if l.InlineStack.Count > 0 {
+                    info, _ := HM.get(l.Checked.Lits, l.InlineStack[l.InlineStack.Count - 1]);
+                    file = info.File;
+                }
+                return sourceLocation(l, file, v.Span);
+            }
+            run := Check.runDataOf(l.Checked, n);
+            if run != null  return load(l, t, IR.valGlobal(runDataGlobal(l, run.Data)));
+        case .Cast;
+            v    := cast(*Ast.Cast) n;
+            from := finalType(l, v.Expr);
+            if Types.underlying(from).Kind == .RelativePtr && Types.underlying(t).Kind == .Pointer {
+                abs := resolveRelPtrNode(l, v.Expr, from);
+                return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), t);
+            }
+            return convertValue(l, lowerExpr(l, v.Expr), from, t);
+        case .Ifx;
+            return lowerIfx(l, cast(*Ast.Ifx) n, t);
+        case .CompoundLit;
+            return lowerCompound(l, cast(*Ast.CompoundLit) n, t);
+        case .Selector;
+            return lowerSelector(l, cast(*Ast.Selector) n, t);
+        case .Index;
+            v := cast(*Ast.Index) n;
+            if v.Index.Kind == .Binary {
+                b := cast(*Ast.Binary) v.Index;
+                if b.Op == .DotDotLt || b.Op == .DotDotEq  return lowerSlice(l, v, b, t);
+            }
+            oc, isOp := HM.get(l.Checked.OperatorCalls, n);
+            if isOp && !oc.Deref  return lowerCall(l, oc.Call, t);
+            return load(l, t, lowerAddr(l, n));
+        case .Deref;
+            return load(l, t, lowerAddr(l, n));
+        case .OrBranch;
+            return lowerOrBranch(l, cast(*Ast.OrBranch) n, t);
+        case .OrElse;
+            return lowerOrElse(l, cast(*Ast.OrElse) n, t);
+    }
+    assert(false, "lower: expression outside of the checked subset: % at %", n.Kind, n.Span.Lo);
+    return IR.valNone();
+}
+
+lowerIfx :: (l: *Lowerer, v: *Ast.Ifx, t: *Types.Type) -> IR.Value {
+    if v.IsStatic  return lowerExpr(l, chosenExpr(l, v));
+    if v.Cond.Kind == .Switch  return lowerSwitchIfx(l, cast(*Ast.Switch) v.Cond, t);
+    if v.ThenExpr == null {
+        result := IR.valSlot(tempSlot(l, t));
+        aVal   := lowerExpr(l, v.Cond);
+        store(l, t, result, aVal);
+        cond  := lowerTruthy(l, aVal, t);
+        elseB := addBlock(l);
+        done  := addBlock(l);
+        brIf(l, cond, done, elseB, branchWeight(l, *v.Base));
+        l.Block = elseB;
+        store(l, t, result, lowerExpr(l, v.ElseExpr));
+        br(l, done);
+        l.Block = done;
+        return load(l, t, result);
+    }
+    result := IR.valSlot(tempSlot(l, t));
+    cond   := lowerExpr(l, v.Cond);
+    thenB  := addBlock(l);
+    elseB  := addBlock(l);
+    done   := addBlock(l);
+    brIf(l, cond, thenB, elseB, branchWeight(l, *v.Base));
+    l.Block = thenB;
+    store(l, t, result, lowerExpr(l, v.ThenExpr));
+    br(l, done);
+    l.Block = elseB;
+    store(l, t, result, lowerExpr(l, v.ElseExpr));
+    br(l, done);
+    l.Block = done;
+    return load(l, t, result);
+}
+
+lowerSelector :: (l: *Lowerer, v: *Ast.Selector, t: *Types.Type) -> IR.Value {
+    e, isMod := moduleSelector(l, v);
+    if isMod {
+        if e.Kind == .Proc  return IR.valProc(procRef(l, e.ProcLit));
+        return load(l, t, varAddr(l, e));
+    }
+    base := Types.underlying(typeOf(l, v.Expr));
+    if base.Kind == .String || base.Kind == .Slice || base.Kind == .DynamicArray {
+        // s.Data, s.Count, a.Allocated
+        x := lowerExpr(l, v.Expr);
+        return extract(l, t, stringField(v), x);
+    }
+    if base.Kind == .Array {
+        if (cast(*Ast.Ident) v.Field).Name == "Count" {
+            lowerExpr(l, v.Expr);
+            return intConst(base.Len);
+        }
+        return addrOfOperand(l, v.Expr); // a.Data
+    }
+    step, isBits := Check.bitfieldStep(l.Checked, *v.Base);
+    if isBits  return loadBits(l, lowerAddr(l, *v.Base), step);
+    return load(l, t, lowerAddr(l, *v.Base));
+}
+
+lowerSlice :: (l: *Lowerer, v: *Ast.Index, b: *Ast.Binary, t: *Types.Type) -> IR.Value {
+    base      := Types.underlying(typeOf(l, v.Expr));
+    inclusive := b.Op == .DotDotEq;
+    data:  IR.Value;
+    count: IR.Value;
+    hasCount := true;
+    elem: *Types.Type;
+
+    if base.Kind == .Array {
+        elem  = base.Elem;
+        data  = addrOfOperand(l, v.Expr);
+        count = intConst(base.Len);
+    } else if base.Kind == .Slice || base.Kind == .DynamicArray || base.Kind == .String {
+        elem = ifx base.Kind == .String then Types.tU8 else base.Elem;
+        x := lowerExpr(l, v.Expr);
+        data  = extract(l, ptrTo(l, elem), 0, x);
+        count = extract(l, Types.tS64, 1, x);
+    } else if base.Kind == .Pointer {
+        elem = base.Elem;
+        data = lowerExpr(l, v.Expr);
+        hasCount = false;
+    }
+
+    lo := toS64(l, lowerExpr(l, b.Left), finalType(l, b.Left));
+    hi := toS64(l, lowerExpr(l, b.Right), finalType(l, b.Right));
+
+    if !l.NoBoundsCheck {
+        flag := ifx inclusive then 1 else 0;
+        if hasCount {
+            emit(l, .{ Op = .SliceBoundsCheck, Type = Types.tS64, Index = flag }, lo, hi, count);
+        } else {
+            emit(l, .{ Op = .SliceBoundsCheck, Type = Types.tS64, Index = flag }, lo, hi);
+        }
+    }
+
+    newData  := indexAddr(l, elem, data, lo);
+    newCount := emit(l, .{ Op = .Sub, Type = Types.tS64 }, hi, lo);
+    if inclusive  newCount = emit(l, .{ Op = .Add, Type = Types.tS64 }, newCount, intConst(1));
+
+    s     := IR.valSlot(tempSlot(l, t));
+    ptrT  := ptrTo(l, elem);
+    dAddr := fieldAddr(l, ptrT, 0, s);
+    cAddr := fieldAddr(l, Types.tS64, 1, s);
+    store(l, ptrT, dAddr, newData);
+    store(l, Types.tS64, cAddr, newCount);
+    return load(l, t, s);
+}
+
+lowerTruthy :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> IR.Value {
+    if Types.underlying(t).Kind == {
+        case .Bool;
+            return v;
+        case .Int, .Enum, .RelativePtr, .Pointer, .Proc;
+            return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = t }, v, intConst(0));
+        case .Float;
+            return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = t }, v, IR.valFloat(0));
+        case .String, .Slice, .DynamicArray;
+            cnt := extract(l, Types.tS64, 1, v);
+            return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = Types.tS64 }, cnt, intConst(0));
+    }
+    assert(false, "lower: unsupported type for a truthy check");
+    return v;
+}
+
+lowerSwitchIfx :: (l: *Lowerer, sw: *Ast.Switch, t: *Types.Type) -> IR.Value {
+    subj   := lowerExpr(l, sw.Subject);
+    subjT  := finalType(l, sw.Subject);
+    result := IR.valSlot(tempSlot(l, t));
+    done   := addBlock(l);
+
+    bodies := newArray(sw.Cases.Count, IR.BlockId, TEMP);
+    defaultIndex  := -1;
+    lastValueCase := -1;
+    for clause, ci: sw.Cases {
+        bodies[ci] = addBlock(l);
+        if clause.Values.Count == 0 {
+            defaultIndex = ci;
+        } else {
+            lastValueCase = ci;
+        }
+    }
+    defaultBlock: IR.BlockId;
+    if defaultIndex >= 0 {
+        defaultBlock = bodies[defaultIndex];
+    } else {
+        defaultBlock = addBlock(l);
+    }
+    switchTests(l, sw, subj, subjT, defaultBlock, bodies, defaultIndex, lastValueCase);
+
+    for clause, ci: sw.Cases {
+        l.Block = bodies[ci];
+        base  := l.Defers.Count;
+        saved := l.Scope;
+        enterDeclScope(l, clause.Body);
+        for i: 0..<clause.Body.Count - 1 {
+            if terminated(l)  break;
+            lowerStmt(l, clause.Body[i]);
+        }
+        if !terminated(l) {
+            es := cast(*Ast.ExprStmt) clause.Body[clause.Body.Count - 1];
+            store(l, t, result, lowerExpr(l, es.Expr));
+        }
+        runDefers(l, base);
+        l.Defers.Count = base;
+        branchTo(l, done);
+        l.Scope = saved;
+    }
+    if defaultIndex < 0 {
+        l.Block = defaultBlock;
+        emit(l, .{ Op = .Unreachable });
+    }
+    l.Block = done;
+    return load(l, t, result);
+}
+
+lowerFieldPath :: (l: *Lowerer, baseAddr: IR.Value, steps: [] Check.FieldStep) -> IR.Value {
+    addr := baseAddr;
+    for step: steps {
+        addr = fieldAddr(l, step.Type, step.Index, addr);
+        if step.Deref  addr = load(l, step.Type, addr);
+    }
+    return addr;
+}
+
+lowerFieldAliasAddr :: (l: *Lowerer, e: *Check.Entity) -> IR.Value {
+    addr := varAddr(l, e.UsingBase);
+    if e.UsingBaseDeref  addr = load(l, e.UsingBase.Type, addr);
+    return lowerFieldPath(l, addr, e.UsingSteps);
+}
+
+// The address of a variable.
+varAddr :: (l: *Lowerer, e: *Check.Entity) -> IR.Value {
+    if e.Kind == .Context  return l.Ctx;
+    if e.Kind == .Const && e.Run != null  return IR.valGlobal(runDataGlobal(l, e.Run.Data));
+    if e.Owner == null || e.Aggregate  return IR.valGlobal(globalRef(l, e));
+    return IR.valSlot(slotFor(l, e));
+}
+
+// The address of an expression that is a variable.
+lowerAddr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
+    if HM.count(l.PrecomputedAddr) > 0 {
+        addr, ok := HM.get(l.PrecomputedAddr, n);
+        if ok  return addr;
+    }
+    saved := l.Span;
+    setSpan(l, n.Span);
+    defer l.Span = saved;
+
+    if n.Kind == {
+        case .Paren;
+            return lowerAddr(l, (cast(*Ast.Paren) n).Expr);
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            if v.IsStatic  return lowerAddr(l, chosenExpr(l, v));
+        case .Ident;
+            e := entityOf(l, cast(*Ast.Ident) n);
+            if e.Kind == .FieldAlias  return lowerFieldAliasAddr(l, e);
+            return varAddr(l, e);
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            if v.Name == "insert" {
+                nodes, _ := HM.get(l.Checked.Inserts, v);
+                l.Inserted += 1;
+                defer l.Inserted -= 1;
+                return lowerAddr(l, nodes[0]);
+            }
+            run := Check.runDataOf(l.Checked, n);
+            if run != null  return IR.valGlobal(runDataGlobal(l, run.Data));
+        case .Deref;
+            v  := cast(*Ast.Deref) n;
+            et := typeOf(l, v.Expr);
+            if Types.underlying(et).Kind == .RelativePtr  return resolveRelPtrNode(l, v.Expr, et);
+            return lowerExpr(l, v.Expr);
+        case .Selector;
+            v := cast(*Ast.Selector) n;
+            e, isMod := moduleSelector(l, v);
+            if isMod  return varAddr(l, e);
+            base := Types.underlying(typeOf(l, v.Expr));
+            if base.Kind == .Slice || base.Kind == .DynamicArray {
+                return fieldAddr(l, typeOf(l, n), stringField(v), addrOfOperand(l, v.Expr));
+            }
+            addr: IR.Value;
+            if base.Kind == .Pointer {
+                addr = lowerExpr(l, v.Expr);
+            } else if base.Kind == .RelativePtr {
+                addr = resolveRelPtrNode(l, v.Expr, typeOf(l, v.Expr));
+            } else {
+                addr = addrOfOperand(l, v.Expr);
+            }
+            steps, _ := HM.get(l.Checked.SelectorPaths, v);
+            return lowerFieldPath(l, addr, steps);
+        case .Index;
+            v := cast(*Ast.Index) n;
+            oc, isOp := HM.get(l.Checked.OperatorCalls, n);
+            if isOp  return lowerCall(l, oc.Call, typeOf(l, *oc.Call.Base));
+            base  := Types.underlying(typeOf(l, v.Expr));
+            index := toS64(l, lowerExpr(l, v.Index), finalType(l, v.Index));
+            data:  IR.Value;
+            count: IR.Value;
+            needCheck := !l.NoBoundsCheck;
+            if base.Kind == .Array {
+                data  = addrOfOperand(l, v.Expr);
+                count = intConst(base.Len);
+                if index.Kind == .ConstInt  needCheck = false;
+            } else {
+                // A slice, dynamic array or string: index from its data pointer.
+                elem := ifx base.Kind == .Slice || base.Kind == .DynamicArray then base.Elem else Types.tU8;
+                x := lowerExpr(l, v.Expr);
+                data = extract(l, ptrTo(l, elem), 0, x);
+                if needCheck  count = extract(l, Types.tS64, 1, x);
+            }
+            if needCheck  emit(l, .{ Op = .BoundsCheck, Type = Types.tS64 }, index, count);
+            return indexAddr(l, typeOf(l, n), data, index);
+    }
+    assert(false, "lower: expression is not a variable");
+    return IR.valNone();
+}
+
+// The address of a struct, array, string or slice operand. A value that is not in memory is stored
+// to a new slot first, at the root of a field or index chain.
+addrOfOperand :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
+    if hasAddress(l, n)  return lowerAddr(l, n);
+    t := typeOf(l, n);
+    s := IR.valSlot(tempSlot(l, t));
+    store(l, t, s, lowerExpr(l, n));
+    return s;
+}
+
+// True when lowerAddr can give the address of the expression.
+hasAddress :: (l: *Lowerer, n: *Ast.Node) -> bool {
+    if isConst(l, n)  return false;
+    if n.Kind == {
+        case .Paren;
+            return hasAddress(l, (cast(*Ast.Paren) n).Expr);
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            if v.IsStatic  return hasAddress(l, chosenExpr(l, v));
+        case .Ident;
+            e := entityOf(l, cast(*Ast.Ident) n);
+            return e.Kind == .Var || e.Kind == .FieldAlias || e.Kind == .Context || e.Run != null || e.Aggregate;
+        case .Directive;
+            v := cast(*Ast.Directive) n;
+            if v.Name == "insert" {
+                nodes, _ := HM.get(l.Checked.Inserts, v);
+                return hasAddress(l, nodes[0]);
+            }
+            return Check.runDataOf(l.Checked, n) != null;
+        case .Deref;
+            return true;
+        case .Index;
+            oc, isOp := HM.get(l.Checked.OperatorCalls, n);
+            return !isOp || oc.Deref;
+        case .Selector;
+            v := cast(*Ast.Selector) n;
+            e, isMod := moduleSelector(l, v);
+            if isMod  return e.Kind == .Var;
+            baseKind := Types.underlying(typeOf(l, v.Expr)).Kind;
+            return baseKind != .Array && baseKind != .String; // a.Data, s.Data and s.Count are values
+    }
+    return false;
+}
+
+// The field index of .Data, .Count, .Allocated and .Allocator in a string, slice or dynamic array.
+stringField :: (v: *Ast.Selector) -> s64 {
+    name := (cast(*Ast.Ident) v.Field).Name;
+    if name == {
+        case "Data";       return 0;
+        case "Count";      return 1;
+        case "Allocated";  return 2;
+        case "Allocator";  return 3;
+        case;              return 1;
+    }
+}
+
+lowerUnary :: (l: *Lowerer, v: *Ast.Unary, t: *Types.Type) -> IR.Value {
+    oc, isOp := HM.get(l.Checked.OperatorCalls, *v.Base);
+    if isOp  return lowerCall(l, oc.Call, t);
+    if v.Op == {
+        case .Star;
+            return lowerAddr(l, v.Expr);
+        case .Xx;
+            from := finalType(l, v.Expr);
+            if Types.underlying(from).Kind == .RelativePtr && Types.underlying(t).Kind == .Pointer {
+                abs := resolveRelPtrNode(l, v.Expr, from);
+                return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), t);
+            }
+            return convertValue(l, lowerExpr(l, v.Expr), from, t);
+        case .Minus;
+            return emit(l, .{ Op = .Neg, Type = t }, lowerExpr(l, v.Expr));
+        case .Bang, .Tilde;
+            return emit(l, .{ Op = .Not, Type = t }, lowerExpr(l, v.Expr));
+    }
+    assert(false, "lower: unknown unary operator");
+    return IR.valNone();
+}
+
+// A binary user operator. The operands are evaluated from left to right, also for a swapped '#symmetric' call.
+lowerBinaryOperator :: (l: *Lowerer, v: *Ast.Binary, oc: Check.OperatorCall, t: *Types.Type) -> IR.Value {
+    if oc.Swapped {
+        HM.set(l.Precomputed, v.Left, lowerExpr(l, v.Left));
+        HM.set(l.Precomputed, v.Right, lowerExpr(l, v.Right));
+    }
+    result := lowerCall(l, oc.Call, ifx oc.Negate then Types.tBool else t);
+    if oc.Swapped {
+        HM.remove(l.Precomputed, v.Left);
+        HM.remove(l.Precomputed, v.Right);
+    }
+    if oc.Negate  return emit(l, .{ Op = .Not, Type = Types.tBool }, result);
+    return result;
+}
+
+lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
+    oc, isOp := HM.get(l.Checked.OperatorCalls, *v.Base);
+    if isOp  return lowerBinaryOperator(l, v, oc, t);
+    if v.Op == .AmpAmp || v.Op == .PipePipe {
+        // The right side runs only when the left side does not decide the result.
+        result := IR.valSlot(tempSlot(l, Types.tBool));
+        x      := lowerExpr(l, v.Left);
+        store(l, Types.tBool, result, x);
+        rightB := addBlock(l);
+        done   := addBlock(l);
+        if v.Op == .AmpAmp {
+            brIf(l, x, rightB, done);
+        } else {
+            brIf(l, x, done, rightB);
+        }
+        l.Block = rightB;
+        store(l, Types.tBool, result, lowerExpr(l, v.Right));
+        br(l, done);
+        l.Block = done;
+        return load(l, Types.tBool, result);
+    }
+    if v.Op == .EqEq || v.Op == .NotEq || v.Op == .Lt || v.Op == .LtEq || v.Op == .Gt || v.Op == .GtEq {
+        ot  := finalType(l, v.Left);
+        otu := Types.underlying(ot);
+        if otu.Kind == .RelativePtr && !isConst(l, v.Left) && !isConst(l, v.Right) {
+            ptrT := ptrTo(l, otu.Elem);
+            lx   := resolveRelPtrNode(l, v.Left, ot);
+            ry   := resolveRelPtrNode(l, v.Right, finalType(l, v.Right));
+            return emit(l, .{ Op = .Cmp, Cmp = cmpKind(ptrT, v.Op), Type = ptrT }, lx, ry);
+        }
+        x := lowerExpr(l, v.Left);
+        y := lowerExpr(l, v.Right);
+        return emit(l, .{ Op = .Cmp, Cmp = cmpKind(ot, v.Op), Type = ot }, x, y);
+    }
+    if (v.Op == .Plus || v.Op == .Minus) && Types.underlying(typeOf(l, v.Left)).Kind == .RelativePtr {
+        lx := resolveRelPtrNode(l, v.Left, typeOf(l, v.Left));
+        y  := lowerExpr(l, v.Right);
+        return pointerAdd(l, lx, t, y, finalType(l, v.Right), v.Op == .Minus);
+    }
+
+    x := lowerExpr(l, v.Left);
+    y := lowerExpr(l, v.Right);
+    if (v.Op == .Plus || v.Op == .Minus) && Types.underlying(t).Kind == .Pointer {
+        return pointerAdd(l, x, t, y, finalType(l, v.Right), v.Op == .Minus);
+    }
+    if v.Op == .Shl || v.Op == .Shr  return arith(l, v.Op, t, x, shiftCount(l, y, finalType(l, v.Right), t));
+    return arith(l, v.Op, t, x, y);
+}
+
+// An arithmetic or bitwise operation on two values of type t.
+arith :: (l: *Lowerer, op: Lexer.TokenKind, t: *Types.Type, x: IR.Value, y: IR.Value) -> IR.Value {
+    u      := Types.underlying(t);
+    base   := ifx u.Kind == .Enum then u.Elem else u;
+    float  := base.Kind == .Float;
+    signed := base.Signed;
+    o: IR.Op;
+    if op == {
+        case .Plus;     o = .Add;
+        case .Minus;    o = .Sub;
+        case .Star;     o = .Mul;
+        case .Slash;    o = ifx float then IR.Op.DivF else ifx signed then IR.Op.DivS else IR.Op.DivU;
+        case .Percent;  o = ifx signed then IR.Op.RemS else IR.Op.RemU;
+        case .Amp;      o = .And;
+        case .Pipe;     o = .Or;
+        case .Caret;    o = .Xor;
+        case .Shl;      o = .Shl;
+        case .Shr;      o = ifx signed then IR.Op.ShrS else IR.Op.ShrU;
+        case;           assert(false, "lower: unknown binary operator");
+    }
+    return emit(l, .{ Op = o, Type = t }, x, y);
+}
+
+cmpKind :: (t: *Types.Type, op: Lexer.TokenKind) -> IR.CmpKind {
+    if op == .EqEq   return .Eq;
+    if op == .NotEq  return .Ne;
+    k := Types.underlying(t).Kind;
+    if k == .String {
+        if op == .Lt    return .LtU;
+        if op == .LtEq  return .LeU;
+        if op == .Gt    return .GtU;
+        return .GeU;
+    }
+    if k == .Float {
+        if op == .Lt    return .LtF;
+        if op == .LtEq  return .LeF;
+        if op == .Gt    return .GtF;
+        return .GeF;
+    }
+    return intCmp(t, op);
+}
+
+intCmp :: (t: *Types.Type, op: Lexer.TokenKind) -> IR.CmpKind {
+    u    := Types.underlying(t);
+    base := ifx u.Kind == .Enum then u.Elem else u;
+    if op == .Lt    return ifx base.Signed then IR.CmpKind.LtS else IR.CmpKind.LtU;
+    if op == .LtEq  return ifx base.Signed then IR.CmpKind.LeS else IR.CmpKind.LeU;
+    if op == .Gt    return ifx base.Signed then IR.CmpKind.GtS else IR.CmpKind.GtU;
+    return ifx base.Signed then IR.CmpKind.GeS else IR.CmpKind.GeU;
+}
+
+// p + n and p - n: n elements of the pointed-to type.
+pointerAdd :: (l: *Lowerer, p: IR.Value, pt: *Types.Type, n: IR.Value, nt: *Types.Type, negate: bool) -> IR.Value {
+    index := toS64(l, n, nt);
+    if negate && index.Kind == .ConstInt {
+        index = IR.valInt(Types.s128Neg(index.IntVal));
+    } else if negate {
+        index = emit(l, .{ Op = .Neg, Type = Types.tS64 }, index);
+    }
+    return indexAddr(l, Types.underlying(pt).Elem, p, index);
+}
+
+// An index as s64. A smaller int extends by its sign.
+toS64 :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> IR.Value {
+    u := Types.underlying(t);
+    if u.Size == 8  return v;
+    return emit(l, .{ Op = ifx u.Signed then IR.Op.Sext else IR.Op.Zext, Type = Types.tS64 }, v);
+}
+
+// Checks the shift count and converts it to the type of the shifted value.
+shiftCount :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -> IR.Value {
+    if v.Kind == .ConstInt  return v;
+    emit(l, .{ Op = .ShiftCheck, Type = from, Index = to.Size * 8 }, v);
+    if from.Size == to.Size  return v;
+    return emit(l, .{ Op = ifx from.Size > to.Size then IR.Op.Trunc else IR.Op.Zext, Type = to }, v);
+}
+
+isSliceLike :: (k: Types.Kind) -> bool {
+    return k == .String || k == .Slice || k == .DynamicArray;
+}
+
+// Converts a value from one type to another. The checker allowed the conversion.
+convertValue :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -> IR.Value {
+    if from == to  return v;
+    if to.IsAny  return packAny(l, v, from, to);
+    fu := Types.underlying(from);
+    tu := Types.underlying(to);
+    if fu == tu  return v;
+    if isSliceLike(fu.Kind) && isSliceLike(tu.Kind) {
+        elem  := ifx tu.Kind == .String then Types.tU8 else tu.Elem;
+        ptrT  := ptrTo(l, elem);
+        data  := extract(l, ptrT, 0, v);
+        count := extract(l, Types.tS64, 1, v);
+        s     := IR.valSlot(tempSlot(l, to));
+        da    := fieldAddr(l, ptrT, 0, s);
+        ca    := fieldAddr(l, Types.tS64, 1, s);
+        store(l, ptrT, da, data);
+        store(l, Types.tS64, ca, count);
+        return load(l, to, s);
+    }
+    f := fu;
+    if fu.Kind == .Enum {
+        f = fu.Elem;
+    } else if fu.Kind == .RelativePtr {
+        f = fu.OffsetType;
+    }
+    t := tu;
+    if tu.Kind == .Enum {
+        t = tu.Elem;
+    } else if tu.Kind == .RelativePtr {
+        t = tu.OffsetType;
+    }
+    op: IR.Op;
+    if f.Kind == .Int && t.Kind == .Bool {
+        return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = to }, v, intConst(0));
+    } else if f.Kind == .Int && t.Kind == .Int {
+        if t.Size < f.Size {
+            op = .Trunc;
+        } else if t.Size > f.Size {
+            op = ifx f.Signed then IR.Op.Sext else IR.Op.Zext;
+        } else {
+            return v;
+        }
+    } else if f.Kind == .Int && t.Kind == .Float {
+        op = ifx f.Signed then IR.Op.SToF else IR.Op.UToF;
+    } else if f.Kind == .Float && t.Kind == .Int {
+        op = ifx t.Signed then IR.Op.FToS else IR.Op.FToU;
+    } else if f.Kind == .Float && t.Kind == .Float {
+        op = ifx t.Size > f.Size then IR.Op.FExt else IR.Op.FTrunc;
+    } else if f.Kind == .Pointer && t.Kind == .Pointer {
+        op = .PtrCast;
+    } else if f.Kind == .Pointer {
+        op = .PtrToInt;
+    } else if t.Kind == .Pointer {
+        op = .IntToPtr;
+    } else {
+        return v;
+    }
+    return emit(l, .{ Op = op, Type = to }, v);
+}
+
+// T.{...} and T.[...]: a zero slot with struct field defaults, then the given fields or elements.
+lowerCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.Value {
+    s := IR.valSlot(tempSlot(l, t));
+    lowerCompoundInto(l, s, v, t);
+    return load(l, t, s);
+}
+
+lowerCompoundInto :: (l: *Lowerer, dst: IR.Value, v: *Ast.CompoundLit, t: *Types.Type) {
+    tu := Types.underlying(t);
+    store(l, t, dst, IR.valZero());
+    if Types.hasDefaultInit(t)  emitDefaultFields(l, dst, t);
+    for elem, i: v.Elems {
+        if tu.Kind == .Array {
+            addr := indexAddr(l, tu.Elem, dst, intConst(i));
+            lowerStoreTo(l, addr, elem, tu.Elem);
+            continue;
+        }
+        if elem.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) elem;
+            path, _ := HM.get(l.Checked.CompoundPaths, fv);
+            last := path[path.Count - 1];
+            addr := lowerFieldPath(l, dst, path);
+            if last.BitSize > 0 {
+                storeBits(l, addr, last, lowerExpr(l, fv.Value));
+            } else {
+                lowerStoreTo(l, addr, fv.Value, last.Type);
+            }
+            continue;
+        }
+        f    := tu.Fields[i];
+        addr := fieldAddr(l, f.Type, i, dst);
+        if f.BitSize > 0 {
+            storeBits(l, addr, fieldBits(f, i), lowerExpr(l, elem));
+        } else {
+            lowerStoreTo(l, addr, elem, f.Type);
+        }
+    }
+}
+
+fieldBits :: (f: Types.Field, index: s64) -> Check.FieldStep {
+    return .{ Index = index, Type = f.Type, BitOffset = f.BitOffset, BitSize = f.BitSize };
+}
+
+// The low n bits set.
+lowBits :: (n: s64) -> u64 {
+    if n >= 64  return 0xFFFF_FFFF_FFFF_FFFF;
+    return ((cast(u64) 1) << cast(u64) n) - 1;
+}
+
+// The bits of a field set to ones, in an integer of the unit type.
+bitMask :: (step: Check.FieldStep) -> IR.Value {
+    return wrapConst(lowBits(step.BitSize) << cast(u64) step.BitOffset, step.Type.Size * 8, step.Type);
+}
+
+// v as a constant of type t: two's complement for a signed type.
+wrapConst :: (v: u64, width: s64, t: *Types.Type) -> IR.Value {
+    low := v & lowBits(width);
+    if Types.underlying(t).Signed && (low >> cast(u64) (width - 1)) != 0 {
+        return IR.valS64(cast(s64) (low | ~lowBits(width)));
+    }
+    return IR.valInt(Types.s128FromU64(low));
+}
+
+// Reads a #bits field from its storage unit at unit: shifts it down and extends the sign
+// for a signed type.
+loadBits :: (l: *Lowerer, unit: IR.Value, step: Check.FieldStep) -> IR.Value {
+    t     := step.Type;
+    width := t.Size * 8;
+    x     := load(l, t, unit);
+    if Types.underlying(t).Signed {
+        hi := width - step.BitOffset - step.BitSize;
+        if hi > 0  x = emit(l, .{ Op = .Shl, Type = t }, x, intConst(hi));
+        if width - step.BitSize > 0  x = emit(l, .{ Op = .ShrS, Type = t }, x, intConst(width - step.BitSize));
+        return x;
+    }
+    if step.BitOffset > 0  x = emit(l, .{ Op = .ShrU, Type = t }, x, intConst(step.BitOffset));
+    if step.BitSize < width  x = emit(l, .{ Op = .And, Type = t }, x, wrapConst(lowBits(step.BitSize), width, t));
+    return x;
+}
+
+// Writes the low bits of v into a #bits field of the storage unit at unit. The other bits
+// of the unit keep their value.
+storeBits :: (l: *Lowerer, unit: IR.Value, step: Check.FieldStep, v: IR.Value) {
+    t     := step.Type;
+    width := t.Size * 8;
+    if step.BitSize == width {
+        store(l, t, unit, v);
+        return;
+    }
+    maskBits := lowBits(step.BitSize) << cast(u64) step.BitOffset;
+    mask := wrapConst(maskBits, width, t);
+    keep := wrapConst(~maskBits, width, t);
+    old  := load(l, t, unit);
+    kept := emit(l, .{ Op = .And, Type = t }, old, keep);
+    bits := v;
+    if step.BitOffset > 0  bits = emit(l, .{ Op = .Shl, Type = t }, bits, intConst(step.BitOffset));
+    bits = emit(l, .{ Op = .And, Type = t }, bits, mask);
+    store(l, t, unit, emit(l, .{ Op = .Or, Type = t }, kept, bits));
+}
+
+// A place that an assignment writes: an address, or a #bits field in the storage unit at Addr.
+Place :: struct {
+    Addr: IR.Value;
+    Bits: Check.FieldStep; // Bits.BitSize > 0 for a #bits field
+}
+
+lowerPlace :: (l: *Lowerer, n: *Ast.Node) -> Place {
+    step, _ := Check.bitfieldStep(l.Checked, n);
+    return .{ Addr = lowerAddr(l, n), Bits = step };
+}
+
+loadPlace :: (l: *Lowerer, p: Place, t: *Types.Type) -> IR.Value {
+    if p.Bits.BitSize > 0  return loadBits(l, p.Addr, p.Bits);
+    return load(l, t, p.Addr);
+}
+
+storePlace :: (l: *Lowerer, p: Place, t: *Types.Type, v: IR.Value) {
+    if p.Bits.BitSize > 0 {
+        storeBits(l, p.Addr, p.Bits, v);
+        return;
+    }
+    store(l, t, p.Addr, v);
+}
+
+fieldDefault :: (l: *Lowerer, t: *Types.Type, index: s64) -> *Ast.Node {
+    byIndex, ok := HM.get(l.Checked.FieldDefaults, t);
+    if !ok  return null;
+    n, _ := HM.get(byIndex, index);
+    return n;
+}
+
+// Writes the field defaults that are not zero into zeroed memory of type t at addr.
+emitDefaultFields :: (l: *Lowerer, addr: IR.Value, t: *Types.Type) {
+    tu := Types.underlying(t);
+    if tu.Kind == .Struct {
+        for f, i: tu.Fields {
+            def := fieldDefault(l, tu, i);
+            if def != null {
+                faddr := fieldAddr(l, f.Type, i, addr);
+                storePlace(l, .{ Addr = faddr, Bits = fieldBits(f, i) }, f.Type, lowerExpr(l, def));
+            } else if Types.hasDefaultInit(f.Type) {
+                faddr := fieldAddr(l, f.Type, i, addr);
+                emitDefaultFields(l, faddr, f.Type);
+            }
+        }
+        return;
+    }
+    if tu.Kind != .Array || tu.Len <= 0 || !Types.hasDefaultInit(tu.Elem)  return;
+    if tu.Len <= 8 {
+        for idx: 0..<tu.Len {
+            eaddr := indexAddr(l, tu.Elem, addr, intConst(idx));
+            emitDefaultFields(l, eaddr, tu.Elem);
+        }
+        return;
+    }
+    idxSlot := IR.valSlot(tempSlot(l, Types.tS64));
+    store(l, Types.tS64, idxSlot, intConst(0));
+    condB := addBlock(l);
+    bodyB := addBlock(l);
+    exitB := addBlock(l);
+    branchTo(l, condB);
+    l.Block = condB;
+    cur := load(l, Types.tS64, idxSlot);
+    cmp := emit(l, .{ Op = .Cmp, Cmp = .LtS, Type = Types.tS64 }, cur, intConst(tu.Len));
+    brIf(l, cmp, bodyB, exitB);
+    l.Block = bodyB;
+    eaddr := indexAddr(l, tu.Elem, addr, cur);
+    emitDefaultFields(l, eaddr, tu.Elem);
+    nxt := emit(l, .{ Op = .Add, Type = Types.tS64 }, cur, intConst(1));
+    store(l, Types.tS64, idxSlot, nxt);
+    br(l, condB);
+    l.Block = exitB;
+}

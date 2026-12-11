@@ -1,0 +1,912 @@
+// Lowering: a checked program to Seam IR (Apache 2.0 license, see LICENSE).
+
+#import "Core";
+Source :: #import "Source";
+Lexer  :: #import "Lexer";
+Ast    :: #import "Ast";
+Types  :: #import "Types";
+Check  :: #import "Check";
+IR     :: #import "IR";
+HM     :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "stmt.sm";
+#load "expr.sm";
+#load "call.sm";
+#load "const.sm";
+
+Options :: struct {
+    // The absolute form of a file path, for #caller_location. Null: the path as it is.
+    FullPath: (path: string, allocator: Allocator) -> string;
+}
+
+// Lowers a checked program without errors into m. m must be initialized and empty.
+lowerFile :: (m: *IR.Module, checked: *Check.CheckedFile, opts := Options.{}) {
+    mark := tempMark();
+    defer tempRewind(mark);
+    l := makeLowerer(m, checked, opts);
+
+    initNames(*l);
+    // Every procedure, foreign procedure and global first, in the order of the checker, so that
+    // the names and the IR order do not depend on the order of use. The Memory module gives only
+    // what the program uses.
+    for info: checked.Procs {
+        if !info.CompileTime && !isImplicit(info.Module)  procRef(*l, info.Lit);
+    }
+    for info: checked.ForeignProcs {
+        if !isImplicit(info.Module)  procRef(*l, info.Lit);
+    }
+    for lib: checked.Libraries {
+        arrayAdd(*m.Libraries, IR.Library.{ Name = lib.Name, System = lib.System });
+    }
+    for e: checked.Globals {
+        if !isImplicit(e.Module)  globalRef(*l, e);
+    }
+    addDefaultContext(*l);
+    lowerWorklist(*l);
+}
+
+// The module of a #run. Ref is a procedure __run(out: *result), or __run() for a void result.
+// Missing is the first reachable procedure whose body is not checked or has errors; then the
+// module is incomplete. The arrays live in the allocator of the module.
+RunModule :: struct {
+    Ref:          IR.ProcRef;
+    Missing:      *Check.ProcInfo;
+    Entities:     [] *Check.Entity; // by IR.Global: the variable of the global; null for other globals
+    Lits:         [] *Ast.ProcLit;  // by IR.ProcRef: the procedure literal; null for __run
+    TypeInfos:    [] *Types.Type;   // by IR.Global: the type of a TypeInfo global; null for other globals
+    TypeInfoData: [] bool;          // by IR.Global: true for the arrays that TypeInfo globals point to
+}
+
+// Lowers the code of a #run into m, and only the procedures and globals it can reach.
+lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, opts := Options.{}) -> RunModule {
+    mark := tempMark();
+    defer tempRewind(mark);
+    l := makeLowerer(m, checked, opts);
+    l.Lazy = true;
+    initNames(*l);
+    for lib: checked.Libraries {
+        arrayAdd(*m.Libraries, IR.Library.{ Name = lib.Name, System = lib.System });
+    }
+    addDefaultContext(*l);
+
+    body, bodyRef := IR.makeProc(m, "__run_body", run.Info.Type);
+    arrayAdd(*l.Worklist, Work.{ P = body, Info = run.Info });
+    ref := bodyRef;
+    if run.Modify != null {
+        ref = addModifyWrapper(*l, run, bodyRef);
+    } else if run.Result != Types.tVoid {
+        // __run(out: *T) { out.* = __run_body(); }
+        params := [1] *Types.Type.[ Types.pointerTo(*checked.Table, run.Result) ];
+        empty: [] *Types.Type;
+        wt := Types.procType(*checked.Table, params[0..<1], empty);
+        w, wr := IR.makeProc(m, "__run", wt);
+        w.File = run.File;
+        w.Span = run.Node.Span;
+        span := run.Node.Span;
+        if IR.resultByRef(run.Info.Type, 0) {
+            args := [3] IR.Value.[ IR.valProc(bodyRef), IR.valReg(IR.contextParam(w)), IR.valReg(IR.param(0)) ];
+            IR.emit(w, 0, .{ Op = .Call, Type = Types.tVoid, Args = args[0..<3], Span = span });
+        } else {
+            args := [2] IR.Value.[ IR.valProc(bodyRef), IR.valReg(IR.contextParam(w)) ];
+            res := IR.emit(w, 0, .{ Op = .Call, Type = run.Result, Args = args[0..<2], Span = span });
+            st := [2] IR.Value.[ IR.valReg(IR.param(0)), IR.valReg(res) ];
+            IR.emit(w, 0, .{ Op = .Store, Type = run.Result, Args = st[0..<2], Span = span });
+        }
+        IR.emit(w, 0, .{ Op = .Ret, Span = span });
+        ref = wr;
+    }
+    lowerWorklist(*l);
+
+    r: RunModule;
+    r.Ref     = ref;
+    r.Missing = l.Missing;
+    r.Entities = newArray(m.Globals.Count, *Check.Entity, m.Alloc);
+    slot: s64 = 0;
+    for true {
+        e, g, ok := HM.nextEntry(l.Globals, *slot);
+        if !ok  break;
+        r.Entities[cast(s64) g.*] = e;
+    }
+    r.Lits = newArray(m.Procs.Count, *Ast.ProcLit, m.Alloc);
+    slot = 0;
+    for true {
+        lit, p, ok := HM.nextEntry(l.ProcRefs, *slot);
+        if !ok  break;
+        r.Lits[cast(s64) p.*] = lit;
+    }
+    r.TypeInfos = newArray(m.Globals.Count, *Types.Type, m.Alloc);
+    slot = 0;
+    for true {
+        t, g, ok := HM.nextEntry(l.TypeInfos, *slot);
+        if !ok  break;
+        r.TypeInfos[cast(s64) g.*] = t;
+    }
+    r.TypeInfoData = newArray(m.Globals.Count, bool, m.Alloc);
+    for g: l.TypeInfoData {
+        r.TypeInfoData[cast(s64) g] = true;
+    }
+    return r;
+}
+
+Loop :: struct {
+    Node:       *Ast.For;
+    BreakTo:    IR.BlockId;
+    ContinueTo: IR.BlockId;
+    DeferCount: s64; // the deferred statements outside of the loop
+}
+
+DeferEntry :: struct {
+    Stmt:  *Ast.Node;
+    IsErr: bool;
+    Ctx:   IR.Value; // the context of the scope of the defer
+    Scope: IR.ScopeId;
+}
+
+InlineFrame :: struct {
+    Lit:          *Ast.ProcLit;
+    Type:         *Types.Type;
+    ResultSlots:  [] IR.Slot;
+    ExitBlock:    IR.BlockId;
+    DeferBase:    s64;
+    // A macro expansion: its `defer statements, which join the scope of the call when it ends.
+    IsMacro:      bool;
+    Expansion:    *Check.Expansion;
+    CallerDefers: [..] DeferEntry;
+}
+
+InlineCacheEntry :: struct {
+    Scope:  IR.ScopeId;
+    Slots:  *HM.Map(*Check.Entity, IR.Slot);
+    Scopes: *HM.Map(*Ast.Node, IR.ScopeId);
+}
+
+Work :: struct {
+    P:    *IR.Proc;
+    Info: *Check.ProcInfo;
+}
+
+// A declaration x := f() or x := T.{...} that built its value in Tmp and copied it to the slot of x with
+// the load Copy and a store.
+InPlaceDecl :: struct {
+    Tmp:  IR.Slot;
+    Var:  IR.Slot;
+    Copy: IR.Reg;
+}
+
+ByRefParam :: struct {
+    Slot:  IR.Slot;
+    Index: s64;
+}
+
+// The lowerer state lives in TEMP.
+Lowerer :: struct {
+    M:               *IR.Module;
+    Checked:         *Check.CheckedFile;
+    Opts:            Options;
+    ProcRefs:        *HM.Map(*Ast.ProcLit, IR.ProcRef);
+    Globals:         *HM.Map(*Check.Entity, IR.Global);
+    Strings:         *HM.Map(string, IR.StringRef);
+    TypeInfos:       *HM.Map(*Types.Type, IR.Global);
+    TypeInfoData:    [..] IR.Global; // the arrays that TypeInfo globals point to
+    IfaceInfos:      *HM.Map(*Check.InterfaceInfo, IR.Global); // TypeInfoInterface globals
+    InstanceInfos:   *HM.Map(*Check.InstanceInfo, IR.Global);  // TypeInfoInterfaceInstance globals
+    // State of the current procedure.
+    P:               *IR.Proc;
+    Block:           IR.BlockId;
+    Span:            Source.Span;
+    Ctx:             IR.Value; // the address of the current context; None in a #c_call procedure outside of push_context
+    Slots:           *HM.Map(*Check.Entity, IR.Slot);
+    Scope:           IR.ScopeId;
+    // The scope of a statement that declares variables. A deferred statement is lowered at each exit
+    // and uses one scope.
+    Scopes:          *HM.Map(*Ast.Node, IR.ScopeId);
+    PushCtxSlots:    *HM.Map(*Ast.PushContext, *HM.Map(IR.ScopeId, IR.Slot));       // by push_context and scope
+    InlineCache:     *HM.Map(*Ast.Call, *HM.Map(IR.ScopeId, InlineCacheEntry)); // by call and parent scope
+    Defers:          [..] DeferEntry; // the deferred statements of all open scopes, in order
+    Loops:           [..] Loop;
+    NoBoundsCheck:   bool;
+    Inserted:        s64; // > 0 in the code of an #insert: instructions keep the span of the #insert
+    InlineStack:     [..] *Ast.ProcLit;
+    InlineFrames:    [..] InlineFrame;
+    InlineCallSpan:  Source.Span;
+    InPlace:         [..] InPlaceDecl;
+    // Values and addresses computed before an operator call that uses the nodes again.
+    Precomputed:     *HM.Map(*Ast.Node, IR.Value);
+    PrecomputedAddr: *HM.Map(*Ast.Node, IR.Value);
+    // Procedures made but not lowered yet, and their names.
+    Worklist:        [..] Work;
+    Names:           *HM.Map(*Ast.ProcLit, string);
+    UsedNames:       *HM.Map(string, s64);
+    // lowerRun: lower only what is reachable; Missing is the first procedure whose body is not checked.
+    Lazy:            bool;
+    Missing:         *Check.ProcInfo;
+    // The globals of #run data results: the constant, and blocks 1.. that all roots share.
+    RunRoots:        *HM.Map(*Check.RunData, IR.Global);
+    RunBlocks:       *HM.Map(*Check.RunData, [] IR.Global);
+}
+
+makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lowerer {
+    m.ContextPtr = Types.pointerTo(*checked.Table, checked.ContextType);
+    l: Lowerer;
+    l.M               = m;
+    l.Checked         = checked;
+    l.Opts            = opts;
+    l.ProcRefs        = HM.create(*Ast.ProcLit, IR.ProcRef, 64, TEMP);
+    l.Globals         = HM.create(*Check.Entity, IR.Global, 32, TEMP);
+    l.Strings         = HM.create(string, IR.StringRef, 32, TEMP);
+    l.TypeInfos       = HM.create(*Types.Type, IR.Global, 16, TEMP);
+    l.IfaceInfos      = HM.create(*Check.InterfaceInfo, IR.Global, 4, TEMP);
+    l.InstanceInfos   = HM.create(*Check.InstanceInfo, IR.Global, 4, TEMP);
+    l.Slots           = HM.create(*Check.Entity, IR.Slot, 32, TEMP);
+    l.Scopes          = HM.create(*Ast.Node, IR.ScopeId, 16, TEMP);
+    l.PushCtxSlots    = HM.create(*Ast.PushContext, *HM.Map(IR.ScopeId, IR.Slot), 4, TEMP);
+    l.InlineCache     = HM.create(*Ast.Call, *HM.Map(IR.ScopeId, InlineCacheEntry), 8, TEMP);
+    l.Precomputed     = HM.create(*Ast.Node, IR.Value, 8, TEMP);
+    l.PrecomputedAddr = HM.create(*Ast.Node, IR.Value, 8, TEMP);
+    l.Names           = HM.create(*Ast.ProcLit, string, 64, TEMP);
+    l.UsedNames       = HM.create(string, s64, 64, TEMP);
+    l.RunRoots        = HM.create(*Check.RunData, IR.Global, 4, TEMP);
+    l.RunBlocks       = HM.create(*Check.RunData, [] IR.Global, 4, TEMP);
+    l.TypeInfoData.Allocator = TEMP;
+    l.Defers.Allocator       = TEMP;
+    l.Loops.Allocator        = TEMP;
+    l.InlineStack.Allocator  = TEMP;
+    l.InlineFrames.Allocator = TEMP;
+    l.InPlace.Allocator      = TEMP;
+    l.Worklist.Allocator     = TEMP;
+    return l;
+}
+
+isImplicit :: (m: *Check.Module) -> bool {
+    return m != null && (m.Implicit || m.CheckOnly != null);
+}
+
+// __run(out: *ModifyResult) { out.Names = args; out.Ok, out.Message = __run_body(*out.Names); }
+addModifyWrapper :: (l: *Lowerer, run: *Check.RunInfo, bodyRef: IR.ProcRef) -> IR.ProcRef {
+    table  := *l.Checked.Table;
+    params := [1] *Types.Type.[ Types.pointerTo(table, run.Result) ];
+    empty: [] *Types.Type;
+    wt     := Types.procType(table, params[0..<1], empty);
+    w, ref := IR.makeProc(l.M, "__run", wt);
+    w.File = run.File;
+    w.Span = run.Node.Span;
+    span   := run.Node.Span;
+    fields := run.Result.Fields;
+    args: [..] IR.Value;
+    args.Allocator = TEMP;
+    arrayAdd(*args, IR.valProc(bodyRef));
+    for arg, i: run.Modify.Args {
+        fi := run.Modify.Fields[i];
+        if fi < 0  continue;
+        t    := fields[fi].Type;
+        addr := wrapperField(w, span, t, fi);
+        value: IR.Value;
+        if arg.IsType {
+            ti := IR.valGlobal(emitTypeInfo(l, arg.Type));
+            value = IR.valReg(IR.emit(w, 0, .{ Op = .PtrCast, Type = t, Args = oneArg(ti), Span = span }));
+        } else {
+            value = constValue(l, arg.Value, t);
+        }
+        IR.emit(w, 0, .{ Op = .Store, Type = t, Args = twoArgs(addr, value), Span = span });
+        arrayAdd(*args, addr);
+    }
+    arrayAdd(*args, IR.valReg(IR.contextParam(w)));
+    results := run.Info.Type.Results;
+    for t, i: results {
+        if IR.resultByRef(run.Info.Type, i)  arrayAdd(*args, wrapperField(w, span, t, i));
+    }
+    values := IR.valueResults(run.Info.Type);
+    callT  := Types.tVoid;
+    if values.Count == 1 {
+        callT = values[0];
+    } else if values.Count > 1 {
+        callT = Types.tuple(table, values);
+    }
+    res := IR.emit(w, 0, .{ Op = .Call, Type = callT, Args = args[0..<args.Count], Span = span });
+    vi  := 0;
+    for t, i: results {
+        if IR.resultByRef(run.Info.Type, i)  continue;
+        value := IR.valReg(res);
+        if values.Count > 1 {
+            value = IR.valReg(IR.emit(w, 0, .{ Op = .Extract, Type = t, Index = vi, Args = oneArg(IR.valReg(res)), Span = span }));
+        }
+        vi += 1;
+        IR.emit(w, 0, .{ Op = .Store, Type = t, Args = twoArgs(wrapperField(w, span, t, i), value), Span = span });
+    }
+    IR.emit(w, 0, .{ Op = .Ret, Span = span });
+    return ref;
+}
+
+wrapperField :: (w: *IR.Proc, span: Source.Span, t: *Types.Type, index: s64) -> IR.Value {
+    return IR.valReg(IR.emit(w, 0, .{ Op = .FieldAddr, Type = t, Index = index, Args = oneArg(IR.valReg(IR.param(0))), Span = span }));
+}
+
+oneArg :: (a: IR.Value) -> [] IR.Value {
+    args := newArray(1, IR.Value, TEMP);
+    args[0] = a;
+    return args;
+}
+
+twoArgs :: (a: IR.Value, b: IR.Value) -> [] IR.Value {
+    args := newArray(2, IR.Value, TEMP);
+    args[0] = a;
+    args[1] = b;
+    return args;
+}
+
+// The global of a constant whose value is #run data.
+runDataGlobal :: (l: *Lowerer, data: *Check.RunData) -> IR.Global {
+    g, ok := HM.get(l.RunRoots, data);
+    if ok  return g;
+    g = IR.addGlobal(l.M, .{ Name = "run_data", Type = data.Blocks[0].Type });
+    HM.set(l.RunRoots, data, g);
+    setRunRoot(l, data, g);
+    return g;
+}
+
+// Sets the data of g to block 0 of data. The other blocks are globals that all roots share.
+setRunRoot :: (l: *Lowerer, data: *Check.RunData, g: IR.Global) {
+    d := runConstData(l, data.Blocks[0], runBlockGlobals(l, data));
+    l.M.Globals[cast(s64) g].Data = d;
+}
+
+// The globals of blocks 1.. of data. Index 0 is not used.
+runBlockGlobals :: (l: *Lowerer, data: *Check.RunData) -> [] IR.Global {
+    existing, ok := HM.get(l.RunBlocks, data);
+    if ok  return existing;
+    globals := newArray(data.Blocks.Count, IR.Global, TEMP);
+    for i: 1..<data.Blocks.Count {
+        globals[i] = IR.addGlobal(l.M, .{ Name = "run_data", Type = data.Blocks[i].Type });
+    }
+    HM.set(l.RunBlocks, data, globals);
+    for i: 1..<data.Blocks.Count {
+        // runConstData can add globals, so the element is found after it.
+        d := runConstData(l, data.Blocks[i], globals);
+        l.M.Globals[cast(s64) globals[i]].Data = d;
+    }
+    return globals;
+}
+
+// The bytes and relocations of one block of a #run result. globals has the global of each block.
+runConstData :: (l: *Lowerer, b: Check.RunBlock, globals: [] IR.Global) -> *IR.ConstData {
+    d := new(IR.ConstData, l.M.Alloc);
+    d.Bytes  = b.Bytes;
+    d.Relocs = newArray(b.Relocs.Count, IR.DataReloc, l.M.Alloc);
+    for r, i: b.Relocs {
+        target: IR.Value;
+        addend := r.Addend;
+        if r.Kind == {
+            case .Block;
+                assert(r.Block > 0);
+                target = IR.valGlobal(globals[r.Block]);
+            case .Global;
+                target = IR.valGlobal(globalRef(l, r.Global));
+            case .Proc;
+                target = IR.valProc(procRef(l, r.Lit));
+                addend = 0;
+            case .TypeInfo;
+                target = IR.valGlobal(emitTypeInfo(l, r.Type));
+        }
+        d.Relocs[i] = .{ Offset = r.Offset, Target = target, Addend = addend };
+    }
+    return d;
+}
+
+// Base IR name of a procedure before deduplication.
+procBaseName :: (l: *Lowerer, info: *Check.ProcInfo) -> string {
+    if info.InstanceName.Count > 0  return info.InstanceName;
+    name, ok := HM.get(l.Names, info.Lit);
+    if !ok  name = "lit";
+    if info.Module != null && !info.Module.IsRoot {
+        return aprint(l.M.Alloc, "%.%", sanitizeSymbol(info.Module.Name), name);
+    }
+    return name;
+}
+
+// The IR procedure of lit. The first use makes it and queues its body.
+procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
+    existing, ok := HM.get(l.ProcRefs, lit);
+    if ok  return existing;
+    info, _ := HM.get(l.Checked.Lits, lit);
+    if info.ForeignName.Count > 0 {
+        fp, fref := IR.makeForeignProc(l.M, info.ForeignName, info.ForeignName, info.Type);
+        fp.File = info.File;
+        fp.Span = info.Lit.Span;
+        HM.set(l.ProcRefs, lit, fref);
+        return fref;
+    }
+    name := procBaseName(l, info);
+    n, used := HM.get(l.UsedNames, name);
+    if used {
+        HM.set(l.UsedNames, name, n + 1);
+        name = aprint(l.M.Alloc, "%.%", name, n + 1);
+    } else {
+        HM.set(l.UsedNames, name, 0);
+    }
+    p, ref := IR.makeProc(l.M, name, info.Type);
+    p.DebugName = info.DisplayName;
+    if info.ExportName.Count > 0 {
+        p.CName  = info.ExportName;
+        p.Export = true;
+    }
+    HM.set(l.ProcRefs, lit, ref);
+    if info.BodyState != .Done && l.Missing == null  l.Missing = info;
+    arrayAdd(*l.Worklist, Work.{ P = p, Info = info });
+    return ref;
+}
+
+// The IR global of e. The first use makes it with its initializer.
+globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
+    e := Check.aggregateSource(orig);
+    existing, ok := HM.get(l.Globals, e);
+    if ok  return existing;
+    gname := e.Name;
+    if e.Module != null && !e.Module.IsRoot {
+        gname = aprint(l.M.Alloc, "%.%", sanitizeSymbol(e.Module.Name), e.Name);
+    }
+    // Registered before the initializer, which can use the address of the global.
+    g := IR.addGlobal(l.M, .{ Name = gname, Type = e.Type, ThreadLocal = e.ThreadLocal, File = e.File, Span = e.Span });
+    HM.set(l.Globals, e, g);
+
+    if e.Run != null {
+        if e.Run.Data != null  setRunRoot(l, e.Run.Data, g);
+        return g;
+    }
+    value: IR.Value;
+    d := e.Decl;
+    if e.Index < d.Values.Count {
+        value = lowerConstExpr(l, d.Values[e.Index], e.Type);
+    } else if Types.hasDefaultInit(e.Type) {
+        value = lowerConstDefault(l, e.Type);
+    }
+    l.M.Globals[cast(s64) g].Value = value;
+    return g;
+}
+
+addDefaultContext :: (l: *Lowerer) {
+    ctxT := l.Checked.ContextType;
+    value: IR.Value;
+    if Types.hasDefaultInit(ctxT)  value = lowerConstDefault(l, ctxT);
+    l.M.DefaultContext = IR.addGlobal(l.M, .{ Name = "__seam_default_context", Type = ctxT, Value = value });
+}
+
+// Lowers the bodies of the queued procedures. A body can queue more procedures.
+lowerWorklist :: (l: *Lowerer) {
+    i := 0;
+    for i < l.Worklist.Count {
+        w := l.Worklist[i];
+        if w.Info.BodyState == .Done || !l.Lazy  lowerProc(l, w.P, w.Info);
+        i += 1;
+    }
+}
+
+// The name of each procedure literal: the name of its declaration.
+initNames :: (l: *Lowerer) {
+    slot: s64 = 0;
+    for true {
+        _, ep, ok := HM.nextEntry(l.Checked.Defs, *slot);
+        if !ok  break;
+        e := ep.*;
+        if e.Kind != .Proc || e.ProcLit == null  continue;
+        isDef := e.Decl != null && e.Index < e.Decl.Values.Count && e.Decl.Values[e.Index] == *e.ProcLit.Base;
+        if isDef || !HM.contains(l.Names, e.ProcLit)  HM.set(l.Names, e.ProcLit, e.Name);
+    }
+}
+
+sanitizeSymbol :: (name: string) -> string {
+    b: StringBuilder;
+    builderInit(*b, name.Count, TEMP);
+    for i: 0..<name.Count {
+        ch := name[i];
+        if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 46 {
+            builderAppendByte(*b, ch);
+        } else {
+            builderAppendByte(*b, 95); // '_'
+        }
+    }
+    return builderStringView(*b);
+}
+
+lowerProc :: (l: *Lowerer, p: *IR.Proc, info: *Check.ProcInfo) {
+    l.P             = p;
+    l.Block         = 0;
+    l.Span          = info.Lit.Span;
+    p.File          = info.File;
+    p.Span          = info.Lit.Span;
+    p.Cold          = info.Cold;
+    l.NoBoundsCheck = info.NoBoundsCheck;
+    l.Inserted      = 0;
+    l.Ctx           = ifx IR.hasContextParam(l.M, p.Type) then IR.valReg(IR.contextParam(p)) else IR.valNone();
+    HM.clear(l.Slots);
+    l.Scope = 0;
+    HM.clear(l.Scopes);
+    HM.clear(l.PushCtxSlots);
+    HM.clear(l.InlineCache);
+    l.Defers.Count       = 0;
+    l.Loops.Count        = 0;
+    l.InlineStack.Count  = 0;
+    l.InlineFrames.Count = 0;
+    l.InPlace.Count      = 0;
+    arrayAdd(*l.InlineStack, info.Lit);
+
+    byRef: [..] ByRefParam;
+    byRef.Allocator = TEMP;
+    for e, i: info.Params {
+        if e == null  continue;
+        s := slotFor(l, e);
+        p.Slots[cast(s64) s].Arg = i + 1;
+        if IR.paramByRef(p.Type, i) {
+            arrayAdd(*byRef, ByRefParam.{ Slot = s, Index = i });
+        } else {
+            store(l, e.Type, IR.valSlot(s), IR.valReg(IR.param(i)));
+        }
+    }
+    if IR.hasContextParam(l.M, p.Type) {
+        addContextDebugVar(l, IR.valReg(IR.contextParam(p)), p.Span);
+    }
+    addUsingDebugVars(l, info);
+    body := info.Lit.Body;
+    lowerStmts(l, body.Stmts);
+    if !terminated(l) {
+        l.Span = .{ Lo = body.Span.Hi - 1, Hi = body.Span.Hi };
+        emit(l, .{ Op = ifx info.Type.Results.Count == 0 then IR.Op.Ret else IR.Op.Unreachable });
+    }
+    removed := newArray(p.Slots.Count, bool, TEMP);
+    if byRef.Count > 0  bindByRefParams(l, byRef[0..<byRef.Count], removed);
+    if l.InPlace.Count > 0  mergeInPlaceDecls(l, removed);
+    removeSlots(p, removed);
+}
+
+isSlot :: (v: IR.Value, s: IR.Slot) -> bool {
+    return v.Kind == .Slot && v.SlotVal == s;
+}
+
+isReg :: (v: IR.Value, r: IR.Reg) -> bool {
+    return v.Kind == .Reg && v.RegVal == r;
+}
+
+removeInstr :: (block: *IR.Block, index: s64) {
+    for i: index..<block.Instrs.Count - 1 {
+        block.Instrs[i] = block.Instrs[i + 1];
+    }
+    block.Instrs.Count -= 1;
+}
+
+// The value of x := f() or x := T.{...} is built in the slot of x when the procedure does not take the
+// address of x. Else a pointer from an earlier loop iteration could read the value while it is built,
+// so the value stays in its temporary.
+mergeInPlaceDecls :: (l: *Lowerer, removed: [] bool) {
+    p       := l.P;
+    deadReg := newArray(p.RegTypes.Count, bool, TEMP);
+    anyDead := false;
+    for d: l.InPlace {
+        if !slotIsLocal(l.M, p, d.Var, allowWrites = true)  continue;
+        removed[cast(s64) d.Tmp] = true;
+        deadReg[cast(s64) d.Copy] = true;
+        anyDead = true;
+        for bi: 0..<p.Blocks.Count {
+            block := *p.Blocks[bi];
+            i := block.Instrs.Count - 1;
+            for i >= 0 {
+                instr := *block.Instrs[i];
+                if instr.Op == .Load && instr.Dst == d.Copy {
+                    removeInstr(block, i);
+                } else if instr.Op == .Store && instr.Args.Count == 2 && isReg(instr.Args[1], d.Copy) {
+                    removeInstr(block, i);
+                } else {
+                    for k: 0..<instr.Args.Count {
+                        if isSlot(instr.Args[k], d.Tmp)  instr.Args[k] = IR.valSlot(d.Var);
+                    }
+                }
+                i -= 1;
+            }
+        }
+        for k: 0..<p.DebugVars.Count {
+            dv := *p.DebugVars[k];
+            if isSlot(dv.Base, d.Tmp)  dv.Base = IR.valSlot(d.Var);
+        }
+    }
+    if anyDead  removeRegs(p, deadReg);
+}
+
+// Removes the registers marked in dead, which no instruction writes or reads, and renumbers the others.
+removeRegs :: (p: *IR.Proc, dead: [] bool) {
+    remap := newArray(p.RegTypes.Count, IR.Reg, TEMP);
+    n := 0;
+    for d, i: dead {
+        if d  continue;
+        remap[i] = cast(IR.Reg) n;
+        p.RegTypes[n] = p.RegTypes[i];
+        n += 1;
+    }
+    p.RegTypes.Count = n;
+    for bi: 0..<p.Blocks.Count {
+        block := *p.Blocks[bi];
+        for ii: 0..<block.Instrs.Count {
+            instr := *block.Instrs[ii];
+            if instr.Dst != IR.NO_REG  instr.Dst = remap[cast(s64) instr.Dst];
+            for k: 0..<instr.Args.Count {
+                if instr.Args[k].Kind == .Reg  instr.Args[k] = IR.valReg(remap[cast(s64) instr.Args[k].RegVal]);
+            }
+        }
+    }
+    for k: 0..<p.DebugVars.Count {
+        dv := *p.DebugVars[k];
+        if dv.Base.Kind == .Reg  dv.Base = IR.valReg(remap[cast(s64) dv.Base.RegVal]);
+    }
+}
+
+// Removes the slots marked in removed and renumbers the other slots.
+removeSlots :: (p: *IR.Proc, removed: [] bool) {
+    remap := newArray(p.Slots.Count, s64, TEMP);
+    n := 0;
+    for r, i: removed {
+        if r {
+            remap[i] = -1;
+            continue;
+        }
+        remap[i] = n;
+        p.Slots[n] = p.Slots[i];
+        n += 1;
+    }
+    if n == p.Slots.Count  return;
+    p.Slots.Count = n;
+    for bi: 0..<p.Blocks.Count {
+        block := *p.Blocks[bi];
+        for ii: 0..<block.Instrs.Count {
+            instr := *block.Instrs[ii];
+            for k: 0..<instr.Args.Count {
+                if instr.Args[k].Kind == .Slot  instr.Args[k] = IR.valSlot(cast(IR.Slot) remap[cast(s64) instr.Args[k].SlotVal]);
+            }
+        }
+    }
+    for k: 0..<p.DebugVars.Count {
+        dv := *p.DebugVars[k];
+        if dv.Base.Kind == .Slot  dv.Base = IR.valSlot(cast(IR.Slot) remap[cast(s64) dv.Base.SlotVal]);
+    }
+}
+
+// A by-reference parameter that the procedure only reads uses the address from the caller in place of
+// its slot. When the procedure writes to the parameter or takes its address, the entry block copies
+// the value into the slot.
+bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
+    p := l.P;
+    copies: [..] IR.Instr;
+    copies.Allocator = TEMP;
+    for bp: params {
+        if slotIsLocal(l.M, p, bp.Slot, allowWrites = false) {
+            removed[cast(s64) bp.Slot] = true;
+            arrayAdd(*p.RefParams, IR.RefParam.{ Index = bp.Index, Info = p.Slots[cast(s64) bp.Slot] });
+            for bi: 0..<p.Blocks.Count {
+                block := *p.Blocks[bi];
+                for ii: 0..<block.Instrs.Count {
+                    instr := *block.Instrs[ii];
+                    for k: 0..<instr.Args.Count {
+                        if isSlot(instr.Args[k], bp.Slot)  instr.Args[k] = IR.valReg(IR.param(bp.Index));
+                    }
+                }
+            }
+            for k: 0..<p.DebugVars.Count {
+                dv := *p.DebugVars[k];
+                if isSlot(dv.Base, bp.Slot)  dv.Base = IR.valReg(IR.param(bp.Index));
+            }
+            continue;
+        }
+        // The checker allows a #tail call to pass only a parameter that the procedure does not change.
+        for block: p.Blocks {
+            for instr: block.Instrs {
+                if !instr.Tail  continue;
+                for arg: instr.Args {
+                    assert(!isSlot(arg, bp.Slot), "a #tail call passes a by-reference parameter that is copied");
+                }
+            }
+        }
+        t := p.Slots[cast(s64) bp.Slot].Type;
+        arrayAdd(*p.RegTypes, t);
+        r := cast(IR.Reg) (p.RegTypes.Count - 1);
+        loadArgs := newArray(1, IR.Value, l.M.Alloc);
+        loadArgs[0] = IR.valReg(IR.param(bp.Index));
+        storeArgs := newArray(2, IR.Value, l.M.Alloc);
+        storeArgs[0] = IR.valSlot(bp.Slot);
+        storeArgs[1] = IR.valReg(r);
+        arrayAdd(*copies, IR.Instr.{ Op = .Load, Dst = r, Type = t, Args = loadArgs, Span = p.Span });
+        arrayAdd(*copies, IR.Instr.{ Op = .Store, Dst = IR.NO_REG, Type = t, Args = storeArgs, Span = p.Span });
+    }
+    if copies.Count == 0  return;
+    entry := *p.Blocks[0];
+    instrs: [..] IR.Instr;
+    instrs.Allocator = l.M.Alloc;
+    arrayReserve(*instrs, copies.Count + entry.Instrs.Count);
+    for c: copies  arrayAdd(*instrs, c);
+    for c: entry.Instrs  arrayAdd(*instrs, c);
+    entry.Instrs = instrs;
+}
+
+// True when the address of the slot s does not leave the instructions that use it: p loads from s and
+// from field and element addresses of s, and passes these addresses only as by-reference arguments.
+// With allowWrites, p can also store to them and pass them as by-reference result destinations.
+slotIsLocal :: (m: *IR.Module, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool {
+    derived := newArray(p.RegTypes.Count, bool, TEMP);
+    // Field and element addresses of s. Blocks are not in dominance order, so repeat until no change.
+    changed := true;
+    for changed {
+        changed = false;
+        for block: p.Blocks {
+            for instr: block.Instrs {
+                if (instr.Op == .FieldAddr || instr.Op == .IndexAddr) && !derived[cast(s64) instr.Dst] && isAddrOf(derived, s, instr.Args[0]) {
+                    derived[cast(s64) instr.Dst] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for block: p.Blocks {
+        for instr: block.Instrs {
+            for arg, k: instr.Args {
+                if !isAddrOf(derived, s, arg)  continue;
+                if instr.Op == .Load || instr.Op == .FieldAddr || instr.Op == .IndexAddr {
+                    if k == 0  continue;
+                } else if instr.Op == .Store {
+                    if allowWrites && k == 0  continue;
+                } else if instr.Op == .Call {
+                    callee: *Types.Type;
+                    if instr.Args[0].Kind == .ProcRef {
+                        callee = m.Procs[cast(s64) instr.Args[0].ProcVal].Type;
+                    } else if instr.Args[0].Kind == .Reg {
+                        callee = p.RegTypes[cast(s64) instr.Args[0].RegVal];
+                    }
+                    if k > 0 && callee != null && k - 1 < Types.underlying(callee).Params.Count && IR.paramByRef(callee, k - 1)  continue;
+                    // The by-reference result destinations are the last arguments.
+                    if allowWrites && k > 0 && callee != null && k >= instr.Args.Count - IR.byRefResultCount(callee)  continue;
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+isAddrOf :: (derived: [] bool, s: IR.Slot, v: IR.Value) -> bool {
+    if v.Kind == .Slot  return v.SlotVal == s;
+    if v.Kind == .Reg   return derived[cast(s64) v.RegVal];
+    return false;
+}
+
+// Appends an instruction to the current block. The result is None for an instruction without a register.
+emit :: (l: *Lowerer, instr: IR.Instr, args: ..IR.Value) -> IR.Value {
+    i := instr;
+    i.Args  = args;
+    i.Span  = l.Span;
+    i.Scope = l.Scope;
+    r := IR.emit(l.P, l.Block, i);
+    if r == IR.NO_REG  return IR.valNone();
+    return IR.valReg(r);
+}
+
+load :: (l: *Lowerer, t: *Types.Type, addr: IR.Value) -> IR.Value {
+    return emit(l, .{ Op = .Load, Type = t }, addr);
+}
+
+store :: (l: *Lowerer, t: *Types.Type, addr: IR.Value, v: IR.Value) {
+    emit(l, .{ Op = .Store, Type = t }, addr, v);
+}
+
+fieldAddr :: (l: *Lowerer, t: *Types.Type, index: s64, base: IR.Value) -> IR.Value {
+    return emit(l, .{ Op = .FieldAddr, Type = t, Index = index }, base);
+}
+
+indexAddr :: (l: *Lowerer, elem: *Types.Type, base: IR.Value, index: IR.Value) -> IR.Value {
+    return emit(l, .{ Op = .IndexAddr, Type = elem }, base, index);
+}
+
+extract :: (l: *Lowerer, t: *Types.Type, index: s64, v: IR.Value) -> IR.Value {
+    return emit(l, .{ Op = .Extract, Type = t, Index = index }, v);
+}
+
+br :: (l: *Lowerer, b: IR.BlockId) {
+    emit(l, .{ Op = .Br, ThenBlock = b });
+}
+
+brIf :: (l: *Lowerer, cond: IR.Value, thenB: IR.BlockId, elseB: IR.BlockId, weight := IR.BranchWeight.None) {
+    emit(l, .{ Op = .BrIf, Weight = weight, ThenBlock = thenB, ElseBlock = elseB }, cond);
+}
+
+addBlock :: (l: *Lowerer) -> IR.BlockId {
+    return IR.addBlock(l.P);
+}
+
+intConst :: (v: s64) -> IR.Value {
+    return IR.valS64(v);
+}
+
+ptrTo :: (l: *Lowerer, elem: *Types.Type) -> *Types.Type {
+    return Types.pointerTo(*l.Checked.Table, elem);
+}
+
+branchWeight :: (l: *Lowerer, n: *Ast.Node) -> IR.BranchWeight {
+    hint, _ := HM.get(l.Checked.BranchHints, n);
+    if hint == {
+        case .Likely;    return .Likely;
+        case .Unlikely;  return .Unlikely;
+        case;            return .None;
+    }
+}
+
+currentResults :: (l: *Lowerer) -> [] *Types.Type {
+    if l.InlineFrames.Count > 0  return l.InlineFrames[l.InlineFrames.Count - 1].Type.Results;
+    return l.P.Type.Results;
+}
+
+currentDeferBase :: (l: *Lowerer) -> s64 {
+    if l.InlineFrames.Count > 0  return l.InlineFrames[l.InlineFrames.Count - 1].DeferBase;
+    return 0;
+}
+
+emitReturn :: (l: *Lowerer, values: [] IR.Value) {
+    if l.InlineFrames.Count > 0 {
+        frame := l.InlineFrames[l.InlineFrames.Count - 1];
+        for v, i: values {
+            store(l, frame.Type.Results[i], IR.valSlot(frame.ResultSlots[i]), v);
+        }
+        br(l, frame.ExitBlock);
+        return;
+    }
+    if IR.byRefResultCount(l.P.Type) == 0 {
+        emit(l, .{ Op = .Ret }, ..values);
+        return;
+    }
+    // A by-reference result is stored through its address; None: it is already there.
+    rets: [..] IR.Value;
+    rets.Allocator = TEMP;
+    for v, i: values {
+        if !IR.resultByRef(l.P.Type, i) {
+            arrayAdd(*rets, v);
+        } else if v.Kind != .None {
+            store(l, l.P.Type.Results[i], IR.valReg(IR.resultParam(l.M, l.P, i)), v);
+        }
+    }
+    emit(l, .{ Op = .Ret }, ..rets[0..<rets.Count]);
+}
+
+terminated :: (l: *Lowerer) -> bool {
+    instrs := l.P.Blocks[cast(s64) l.Block].Instrs;
+    return instrs.Count > 0 && IR.isTerminator(instrs[instrs.Count - 1].Op);
+}
+
+// Ends the current block with a jump to b, when it has no terminator.
+branchTo :: (l: *Lowerer, b: IR.BlockId) {
+    if !terminated(l)  br(l, b);
+}
+
+slotFor :: (l: *Lowerer, e: *Check.Entity) -> IR.Slot {
+    existing, ok := HM.get(l.Slots, e);
+    if ok  return existing;
+    s := IR.addSlot(l.P, e.Type, e.Name);
+    if e.Name.Count > 0 && e.Name != "_" {
+        info := *l.P.Slots[cast(s64) s];
+        info.IsVar = true;
+        info.Span  = e.Span;
+        info.Scope = l.Scope;
+    }
+    HM.set(l.Slots, e, s);
+    return s;
+}
+
+tempSlot :: (l: *Lowerer, t: *Types.Type) -> IR.Slot {
+    return IR.addSlot(l.P, t, "");
+}
+
+// The span of the next instructions. Inserted code keeps the span of its #insert.
+setSpan :: (l: *Lowerer, span: Source.Span) {
+    if l.Inserted == 0  l.Span = span;
+}
+
+// The chosen branch of a #if or a static ifx.
+staticIf :: (l: *Lowerer, n: *Ast.Node) -> bool {
+    v, _ := HM.get(l.Checked.StaticIfs, n);
+    return v;
+}
+
+isDirective :: (n: *Ast.Node, name: string) -> bool {
+    return n != null && n.Kind == .Directive && (cast(*Ast.Directive) n).Name == name;
+}

@@ -1,0 +1,389 @@
+// Lowering of constant initializers and of TypeInfo, interface and instance metadata globals
+// (Apache 2.0 license, see LICENSE).
+
+// The constant default value of type t, for global initializers.
+lowerConstDefault :: (l: *Lowerer, t: *Types.Type) -> IR.Value {
+    if !Types.hasDefaultInit(t)  return IR.valZero();
+    tu := Types.underlying(t);
+    if tu.Kind == .Struct  return IR.valAgg(IR.addAggregate(l.M, t, defaultStructElems(l, tu)));
+    if tu.Kind == .Array {
+        elems := newArray(tu.Len, IR.Value, TEMP);
+        def   := lowerConstDefault(l, tu.Elem);
+        for i: 0..<tu.Len  elems[i] = def;
+        return IR.valAgg(IR.addAggregate(l.M, t, elems));
+    }
+    return IR.valZero();
+}
+
+defaultStructElems :: (l: *Lowerer, t: *Types.Type) -> [] IR.Value {
+    tu    := Types.underlying(t);
+    elems := newArray(tu.Fields.Count, IR.Value, TEMP);
+    for f, i: tu.Fields {
+        def := fieldDefault(l, tu, i);
+        if def != null {
+            elems[i] = lowerConstExpr(l, def, f.Type);
+        } else {
+            elems[i] = lowerConstDefault(l, f.Type);
+        }
+    }
+    return elems;
+}
+
+// A compile-time constant expression for a global: a scalar, a procedure or a compound literal.
+lowerConstExpr :: (l: *Lowerer, n: *Ast.Node, expectedT: *Types.Type) -> IR.Value {
+    of, isType := HM.get(l.Checked.TypeValues, n);
+    if isType  return IR.valGlobal(emitTypeInfo(l, of));
+    value, isValue := HM.get(l.Checked.Values, n);
+    if isValue  return constValue(l, value, expectedT);
+    if n.Kind == {
+        case .Paren;
+            return lowerConstExpr(l, (cast(*Ast.Paren) n).Expr, expectedT);
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            if v.IsStatic  return lowerConstExpr(l, chosenExpr(l, v), expectedT);
+        case .ProcLit;
+            return IR.valProc(procRef(l, cast(*Ast.ProcLit) n));
+        case .Ident;
+            e := entityOf(l, cast(*Ast.Ident) n);
+            if e != null && e.Kind == .Proc  return IR.valProc(procRef(l, e.ProcLit));
+            if e != null && e.Aggregate {
+                src := Check.aggregateSource(e);
+                return lowerConstExpr(l, src.Decl.Values[src.Index], e.Type);
+            }
+        case .Selector;
+            e, isMod := moduleSelector(l, cast(*Ast.Selector) n);
+            if isMod && e.Kind == .Proc  return IR.valProc(procRef(l, e.ProcLit));
+            if isMod && e.Aggregate {
+                src := Check.aggregateSource(e);
+                return lowerConstExpr(l, src.Decl.Values[src.Index], e.Type);
+            }
+        case .CompoundLit;
+            return lowerConstCompound(l, cast(*Ast.CompoundLit) n, ifx expectedT != null then expectedT else typeOf(l, n));
+    }
+    return IR.valZero();
+}
+
+lowerConstCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.Value {
+    tu := Types.underlying(t);
+    if tu.Kind == .Array {
+        elems := newArray(tu.Len, IR.Value, TEMP);
+        def   := lowerConstDefault(l, tu.Elem);
+        for i: 0..<tu.Len  elems[i] = def;
+        for elem, i: v.Elems  elems[i] = lowerConstExpr(l, elem, tu.Elem);
+        return IR.valAgg(IR.addAggregate(l.M, t, elems));
+    }
+    if tu.Kind == .Struct {
+        elems := defaultStructElems(l, tu);
+        for elem, i: v.Elems {
+            if elem.Kind == .FieldValue {
+                fv := cast(*Ast.FieldValue) elem;
+                path, _ := HM.get(l.Checked.CompoundPaths, fv);
+                val := lowerConstExpr(l, fv.Value, path[path.Count - 1].Type);
+                setConstPath(l, elems, tu, path, val);
+            } else {
+                elems[i] = lowerConstExpr(l, elem, tu.Fields[i].Type);
+            }
+        }
+        return IR.valAgg(IR.addAggregate(l.M, t, elems));
+    }
+    if tu.Kind == .Union {
+        if v.Elems.Count == 0  return IR.valZero();
+        firstFv := cast(*Ast.FieldValue) v.Elems[0];
+        firstP, _ := HM.get(l.Checked.CompoundPaths, firstFv);
+        topIdx  := firstP[0].Index;
+        topType := tu.Fields[topIdx].Type;
+        if firstP.Count == 1 {
+            val := lowerConstExpr(l, firstFv.Value, topType);
+            return IR.valAgg(IR.addAggregate(l.M, t, oneArg(val), topIdx));
+        }
+        // Fields of a 'using' struct inside a union.
+        subElems := defaultStructElems(l, topType);
+        for elem: v.Elems {
+            fv := cast(*Ast.FieldValue) elem;
+            path, _ := HM.get(l.Checked.CompoundPaths, fv);
+            val := lowerConstExpr(l, fv.Value, path[path.Count - 1].Type);
+            setConstPath(l, subElems, topType, path[1..<path.Count], val);
+        }
+        subAgg := IR.valAgg(IR.addAggregate(l.M, topType, subElems));
+        return IR.valAgg(IR.addAggregate(l.M, t, oneArg(subAgg), topIdx));
+    }
+    return IR.valZero();
+}
+
+// Writes val into nested struct elements along a field path, for named literals with 'using'.
+setConstPath :: (l: *Lowerer, elems: [] IR.Value, t: *Types.Type, path: [] Check.FieldStep, val: IR.Value) {
+    tu  := Types.underlying(t);
+    idx := path[0].Index;
+    if path.Count == 1 {
+        elems[idx] = val;
+        return;
+    }
+    subT  := tu.Fields[idx].Type;
+    subTu := Types.underlying(subT);
+    subElems: [] IR.Value;
+    if elems[idx].Kind == .AggRef {
+        old := l.M.Aggregates[cast(s64) elems[idx].AggVal];
+        subElems = newArray(old.Elems.Count, IR.Value, TEMP);
+        for e, i: old.Elems  subElems[i] = e;
+    } else if subTu.Kind == .Struct {
+        subElems = defaultStructElems(l, subTu);
+    } else if subTu.Kind == .Union {
+        subIdx := path[1].Index;
+        subFt  := subTu.Fields[subIdx].Type;
+        if path.Count == 2 {
+            elems[idx] = IR.valAgg(IR.addAggregate(l.M, subT, oneArg(val), subIdx));
+        } else {
+            nested := defaultStructElems(l, subFt);
+            setConstPath(l, nested, subFt, path[2..<path.Count], val);
+            inner := IR.valAgg(IR.addAggregate(l.M, subFt, nested));
+            elems[idx] = IR.valAgg(IR.addAggregate(l.M, subT, oneArg(inner), subIdx));
+        }
+        return;
+    }
+    setConstPath(l, subElems, subTu, path[1..<path.Count], val);
+    elems[idx] = IR.valAgg(IR.addAggregate(l.M, subT, subElems));
+}
+
+// The Type value of t.
+typeValue :: (l: *Lowerer, t: *Types.Type) -> IR.Value {
+    return emit(l, .{ Op = .PtrCast, Type = Types.tType }, IR.valGlobal(emitTypeInfo(l, t)));
+}
+
+aggValue :: (l: *Lowerer, t: *Types.Type, elems: ..IR.Value) -> IR.Value {
+    return IR.valAgg(IR.addAggregate(l.M, t, elems));
+}
+
+strValue :: (l: *Lowerer, s: string) -> IR.Value {
+    return constValue(l, Types.constString(s), Types.tString);
+}
+
+boolValue :: (b: bool) -> IR.Value {
+    return intConst(ifx b then 1 else 0);
+}
+
+// The constant TypeInfo global of t. The first use makes it.
+emitTypeInfo :: (l: *Lowerer, t: *Types.Type) -> IR.Global {
+    existing, ok := HM.get(l.TypeInfos, t);
+    if ok  return existing;
+    tbl := *l.Checked.Table;
+
+    // The TypeInfo struct of the kind and the TypeInfoTag value. Type has no data past the tag.
+    tiType := tbl.TTypeInfo;
+    tag: s64 = 0;
+    kind := ifx t == Types.tType then Types.Kind.Void else t.Kind;
+    if kind == {
+        case .Int;
+            tiType = tbl.TTypeInfoInt;
+            tag = 1;
+        case .Float;         tag = 2;
+        case .Bool;          tag = 3;
+        case .String;        tag = 4;
+        case .Pointer;
+            tiType = tbl.TTypeInfoPtr;
+            tag = 5;
+        case .RelativePtr;
+            tiType = tbl.TTypeInfoRelPtr;
+            tag = 6;
+        case .Proc;
+            tiType = tbl.TTypeInfoProc;
+            tag = 7;
+        case .Struct;
+            if t.IsAny {
+                tag = 13;
+            } else {
+                tiType = tbl.TTypeInfoStruct;
+                tag = 8;
+            }
+        case .Union;
+            tiType = tbl.TTypeInfoStruct;
+            tag = 9;
+        case .Array, .Slice, .DynamicArray;
+            tiType = tbl.TTypeInfoArray;
+            tag = 10;
+        case .Enum;
+            tiType = tbl.TTypeInfoEnum;
+            tag = 11;
+        case .Distinct;
+            tiType = tbl.TTypeInfoDistinct;
+            tag = 12;
+    }
+    if t == Types.tType  tag = 14;
+
+    // The global exists before its value, so that cyclic types (Node -> *Node) refer to it.
+    g := IR.addGlobal(l.M, .{ Name = "__ti", Type = tiType });
+    HM.set(l.TypeInfos, t, g);
+
+    baseAgg := aggValue(l, tbl.TTypeInfo, intConst(tag), intConst(t.Size));
+    val := baseAgg;
+    if kind == {
+        case .Int;
+            val = aggValue(l, tiType, baseAgg, boolValue(t.Signed));
+        case .Pointer;
+            val = aggValue(l, tiType, baseAgg, IR.valGlobal(emitTypeInfo(l, t.Elem)));
+        case .RelativePtr;
+            val = aggValue(l, tiType, baseAgg, IR.valGlobal(emitTypeInfo(l, t.Elem)), IR.valGlobal(emitTypeInfo(l, t.OffsetType)));
+        case .Proc;
+            tiPtr := ptrTo(l, tbl.TTypeInfo);
+            args  := newArray(t.Params.Count, IR.Value, TEMP);
+            for p, i: t.Params  args[i] = IR.valGlobal(emitTypeInfo(l, p));
+            results := newArray(t.Results.Count, IR.Value, TEMP);
+            for r, i: t.Results  results[i] = IR.valGlobal(emitTypeInfo(l, r));
+            argsSlice    := typeInfoSlice(l, "__ti_args", tiPtr, args);
+            resultsSlice := typeInfoSlice(l, "__ti_results", tiPtr, results);
+            val = aggValue(l, tiType, baseAgg, argsSlice, resultsSlice, boolValue(t.IsVariadic), boolValue(t.CCall), boolValue(t.CVariadic));
+        case .Struct, .Union;
+            if !t.IsAny {
+                members := newArray(t.Fields.Count, IR.Value, TEMP);
+                for f, i: t.Fields {
+                    name  := strValue(l, f.Name);
+                    ft    := IR.valGlobal(emitTypeInfo(l, f.Type));
+                    notes := typeInfoNotes(l, f.Notes);
+                    members[i] = aggValue(l, tbl.TTypeInfoMember, name, ft, intConst(f.Offset), intConst(f.BitOffset), intConst(f.BitSize), boolValue(f.IsUsing), notes);
+                }
+                membersSlice := typeInfoSlice(l, "__ti_members", tbl.TTypeInfoMember, members);
+                name  := strValue(l, t.Name);
+                notes := typeInfoNotes(l, t.Notes);
+                val = aggValue(l, tiType, baseAgg, name, membersSlice, notes);
+            }
+        case .Array, .Slice, .DynamicArray;
+            count: s64 = ifx kind == .Array then t.Len else -1;
+            elem := IR.valGlobal(emitTypeInfo(l, t.Elem));
+            val = aggValue(l, tiType, baseAgg, elem, intConst(count), boolValue(kind == .DynamicArray));
+        case .Enum;
+            names       := newArray(t.Members.Count, IR.Value, TEMP);
+            values      := newArray(t.Members.Count, IR.Value, TEMP);
+            memberNotes := newArray(t.Members.Count, IR.Value, TEMP);
+            anyNotes    := false;
+            for m, i: t.Members {
+                names[i]       = strValue(l, m.Name);
+                values[i]      = IR.valInt(m.Value);
+                memberNotes[i] = typeInfoNotes(l, m.Notes);
+                anyNotes = anyNotes || m.Notes.Count > 0;
+            }
+            name        := strValue(l, t.Name);
+            elem        := IR.valGlobal(emitTypeInfo(l, t.Elem));
+            namesSlice  := typeInfoSlice(l, "__ti_enum_names", Types.tString, names);
+            valuesSlice := typeInfoSlice(l, "__ti_enum_vals", Types.tS64, values);
+            notes       := typeInfoNotes(l, t.Notes);
+            memberNotesSlice := IR.valZero();
+            if anyNotes  memberNotesSlice = typeInfoSlice(l, "__ti_member_notes", Types.sliceOf(tbl, tbl.TNote), memberNotes);
+            val = aggValue(l, tiType, baseAgg, name, elem, namesSlice, valuesSlice, boolValue(t.IsFlags), notes, memberNotesSlice);
+        case .Distinct;
+            name  := strValue(l, t.Name);
+            elem  := IR.valGlobal(emitTypeInfo(l, t.Elem));
+            notes := typeInfoNotes(l, t.Notes);
+            val = aggValue(l, tiType, baseAgg, name, elem, notes);
+    }
+    l.M.Globals[cast(s64) g].Value = val;
+    return g;
+}
+
+// The [] Note constant of notes. The value of each argument is an Any that points to a global
+// with the constant.
+typeInfoNotes :: (l: *Lowerer, notes: [] Types.Note) -> IR.Value {
+    tbl   := *l.Checked.Table;
+    elems := newArray(notes.Count, IR.Value, TEMP);
+    for n, i: notes {
+        args := newArray(n.Args.Count, IR.Value, TEMP);
+        for a, j: n.Args {
+            value := constValue(l, a.Value, a.Type);
+            g     := IR.addGlobal(l.M, .{ Name = "__ti_note_value", Type = a.Type, Value = value });
+            any   := aggValue(l, tbl.TAny, IR.valGlobal(emitTypeInfo(l, a.Type)), IR.valGlobal(g));
+            args[j] = aggValue(l, tbl.TNoteArg, strValue(l, a.Name), any);
+        }
+        name := strValue(l, n.Name);
+        elems[i] = aggValue(l, tbl.TNote, name, typeInfoSlice(l, "__ti_note_args", tbl.TNoteArg, args));
+    }
+    return typeInfoSlice(l, "__ti_notes", tbl.TNote, elems);
+}
+
+// A slice constant over a new global array with the elements; a zero slice when there are none.
+typeInfoSlice :: (l: *Lowerer, name: string, elem: *Types.Type, elems: [] IR.Value) -> IR.Value {
+    if elems.Count == 0  return IR.valZero();
+    tbl  := *l.Checked.Table;
+    arrT := Types.arrayOf(tbl, elem, elems.Count);
+    g    := IR.addGlobal(l.M, .{ Name = name, Type = arrT, Value = IR.valAgg(IR.addAggregate(l.M, arrT, elems)) });
+    arrayAdd(*l.TypeInfoData, g);
+    return aggValue(l, Types.sliceOf(tbl, elem), IR.valGlobal(g), intConst(elems.Count));
+}
+
+// The TypeInfoInterface global of info.
+emitInterfaceInfo :: (l: *Lowerer, info: *Check.InterfaceInfo) -> IR.Global {
+    existing, ok := HM.get(l.IfaceInfos, info);
+    if ok  return existing;
+    tbl := *l.Checked.Table;
+
+    params := newArray(info.Params.Count, IR.Value, TEMP);
+    for p, i: info.Params {
+        t    := ifx p.Type != null then IR.valGlobal(emitTypeInfo(l, p.Type)) else intConst(0);
+        name := strValue(l, p.Name);
+        params[i] = aggValue(l, tbl.TTiIfaceParam, name, t, strValue(l, p.InterfaceName));
+    }
+    procs := newArray(info.Procs.Count, IR.Value, TEMP);
+    for p, i: info.Procs {
+        names := newArray(p.ParamNames.Count, IR.Value, TEMP);
+        for n, j: p.ParamNames  names[j] = strValue(l, n);
+        name      := strValue(l, p.Name);
+        signature := strValue(l, p.Signature);
+        nameSlice := typeInfoSlice(l, "__ti_iface_param_names", Types.tString, names);
+        arg       := strValue(l, p.LifecycleArg);
+        notes     := typeInfoNotes(l, p.Notes);
+        procs[i] = aggValue(l, tbl.TTiIfaceProc, name, intConst(cast(s64) p.Kind), signature, nameSlice, intConst(cast(s64) p.Lifecycle), arg, notes, boolValue(p.Conditional));
+    }
+    consts := newArray(info.Consts.Count, IR.Value, TEMP);
+    for k, i: info.Consts {
+        name := strValue(l, k.Name);
+        text := strValue(l, k.Text);
+        consts[i] = aggValue(l, tbl.TTiIfaceConst, name, boolValue(k.Required), text, boolValue(k.Conditional));
+    }
+    tys := newArray(info.Types.Count, IR.Value, TEMP);
+    for t, i: info.Types {
+        tys[i] = aggValue(l, tbl.TTiIfaceType, strValue(l, t.Name), boolValue(t.Opaque), boolValue(t.Conditional));
+    }
+    impls := newArray(info.Impls.Count, IR.Value, TEMP);
+    for name, i: info.Impls  impls[i] = strValue(l, name);
+    name        := strValue(l, info.Name);
+    paramsSlice := typeInfoSlice(l, "__ti_iface_params", tbl.TTiIfaceParam, params);
+    procsSlice  := typeInfoSlice(l, "__ti_iface_procs", tbl.TTiIfaceProc, procs);
+    constsSlice := typeInfoSlice(l, "__ti_iface_consts", tbl.TTiIfaceConst, consts);
+    typesSlice  := typeInfoSlice(l, "__ti_iface_types", tbl.TTiIfaceType, tys);
+    implsSlice  := typeInfoSlice(l, "__ti_iface_impls", Types.tString, impls);
+    value := aggValue(l, tbl.TTiInterface, name, paramsSlice, procsSlice, constsSlice, typesSlice, implsSlice);
+    g := IR.addGlobal(l.M, .{ Name = "__ti_interface", Type = tbl.TTiInterface, Value = value });
+    arrayAdd(*l.TypeInfoData, g);
+    HM.set(l.IfaceInfos, info, g);
+    return g;
+}
+
+// The TypeInfoInterfaceInstance global of info. The value of each constant is an Any that points
+// to a global with the constant.
+emitInstanceInfo :: (l: *Lowerer, info: *Check.InstanceInfo) -> IR.Global {
+    existing, ok := HM.get(l.InstanceInfos, info);
+    if ok  return existing;
+    tbl := *l.Checked.Table;
+
+    args := newArray(info.Args.Count, IR.Value, TEMP);
+    for a, i: info.Args {
+        args[i] = aggValue(l, tbl.TTiIfaceArg, strValue(l, a.Name), strValue(l, a.Value));
+    }
+    consts := newArray(info.Consts.Count, IR.Value, TEMP);
+    for e, i: info.Consts {
+        value: IR.Global;
+        if e.Aggregate {
+            value = globalRef(l, e);
+        } else {
+            value = IR.addGlobal(l.M, .{ Name = "__ti_iface_value", Type = e.Type, Value = constValue(l, e.Value, e.Type) });
+        }
+        any := aggValue(l, tbl.TAny, IR.valGlobal(emitTypeInfo(l, e.Type)), IR.valGlobal(value));
+        consts[i] = aggValue(l, tbl.TTiIfaceValue, strValue(l, e.Name), any);
+    }
+    iface       := IR.valGlobal(emitInterfaceInfo(l, info.Iface));
+    implName    := strValue(l, info.ImplName);
+    argsSlice   := typeInfoSlice(l, "__ti_iface_args", tbl.TTiIfaceArg, args);
+    constsSlice := typeInfoSlice(l, "__ti_iface_values", tbl.TTiIfaceValue, consts);
+    value := aggValue(l, tbl.TTiIfaceInstance, iface, implName, argsSlice, constsSlice);
+    g := IR.addGlobal(l.M, .{ Name = "__ti_instance", Type = tbl.TTiIfaceInstance, Value = value });
+    arrayAdd(*l.TypeInfoData, g);
+    HM.set(l.InstanceInfos, info, g);
+    return g;
+}

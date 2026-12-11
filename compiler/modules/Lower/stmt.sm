@@ -1,0 +1,827 @@
+// Lowering of statements: scopes, deferred statements, declarations, assignments, branches, loops
+// and returns (Apache 2.0 license, see LICENSE).
+
+// Statements of a scope. The deferred statements of the scope run at its end.
+// Statements after a terminator cannot run and are not lowered.
+lowerBlock :: (l: *Lowerer, stmts: [] *Ast.Node) {
+    saved := l.Scope;
+    defer l.Scope = saved;
+    enterDeclScope(l, stmts);
+    lowerStmts(l, stmts);
+}
+
+// Enters a new scope when a statement of stmts declares a variable. The caller restores l.Scope.
+enterDeclScope :: (l: *Lowerer, stmts: [] *Ast.Node) {
+    for s: stmts {
+        if s.Kind == .Decl && !(cast(*Ast.Decl) s).IsConstant {
+            enterScope(l, stmts[0]);
+            return;
+        }
+    }
+}
+
+// Makes the scope of the statement n the current scope. The caller restores l.Scope.
+enterScope :: (l: *Lowerer, n: *Ast.Node) {
+    existing, ok := HM.get(l.Scopes, n);
+    if ok {
+        l.Scope = existing;
+        return;
+    }
+    l.Scope = IR.addScope(l.P, l.Scope, n.Span);
+    HM.set(l.Scopes, n, l.Scope);
+}
+
+// lowerBlock without a new scope.
+lowerStmts :: (l: *Lowerer, stmts: [] *Ast.Node) {
+    base := l.Defers.Count;
+    for s: stmts {
+        if terminated(l)  break;
+        lowerStmt(l, s);
+    }
+    runDefers(l, base);
+    l.Defers.Count = base;
+}
+
+// A body of if, for and defer: a scope with one statement.
+lowerBody :: (l: *Lowerer, n: *Ast.Node) {
+    if n.Kind == .Block {
+        lowerBlock(l, (cast(*Ast.Block) n).Stmts);
+    } else {
+        one := [1] *Ast.Node.[ n ];
+        lowerBlock(l, one[0..<1]);
+    }
+}
+
+// Lowers the deferred statements above base, the last one first.
+// isErr None: a normal scope exit (errdefer is skipped).
+// isErr a constant 1: errdefer runs; a runtime bool guards each errdefer.
+runDefers :: (l: *Lowerer, base: s64, isErr := IR.Value.{}) {
+    staticErr := false;
+    hasDyn    := false;
+    if isErr.Kind == .ConstInt {
+        staticErr = !Types.s128IsZero(isErr.IntVal);
+    } else if isErr.Kind != .None {
+        hasDyn = true;
+    }
+    savedCtx   := l.Ctx;
+    savedScope := l.Scope;
+    defer {
+        l.Ctx   = savedCtx;
+        l.Scope = savedScope;
+    }
+    i := l.Defers.Count - 1;
+    for i >= base && !terminated(l) {
+        entry := l.Defers[i];
+        i -= 1;
+        l.Ctx   = entry.Ctx;
+        l.Scope = entry.Scope;
+        if !entry.IsErr || staticErr {
+            lowerBody(l, entry.Stmt);
+        } else if hasDyn {
+            runB  := addBlock(l);
+            skipB := addBlock(l);
+            brIf(l, isErr, runB, skipB);
+            l.Block = runB;
+            lowerBody(l, entry.Stmt);
+            branchTo(l, skipB);
+            l.Block = skipB;
+        }
+    }
+}
+
+hasErrdefer :: (l: *Lowerer, base: s64) -> bool {
+    for i: base..<l.Defers.Count {
+        if l.Defers[i].IsErr  return true;
+    }
+    return false;
+}
+
+// A bool that is true when val is an error of type t.
+lowerIsError :: (l: *Lowerer, val: IR.Value, t: *Types.Type) -> IR.Value {
+    u := Types.underlying(t);
+    if u.Kind == .Bool {
+        if val.Kind == .ConstInt  return intConst(ifx Types.s128IsZero(val.IntVal) then 1 else 0);
+        if val.Kind == .Zero      return intConst(1);
+        return emit(l, .{ Op = .Not, Type = Types.tBool }, val);
+    }
+    if val.Kind == .ConstInt   return intConst(ifx Types.s128IsZero(val.IntVal) then 0 else 1);
+    if val.Kind == .Zero       return intConst(0);
+    if val.Kind == .StringRef  return intConst(ifx l.M.Strings[cast(s64) val.StringVal].Count != 0 then 1 else 0);
+    if u.Kind == .String {
+        cnt := extract(l, Types.tS64, 1, val);
+        return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = Types.tS64 }, cnt, intConst(0));
+    }
+    return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = t }, val, IR.valZero());
+}
+
+lowerStmt :: (l: *Lowerer, n: *Ast.Node) {
+    saved := l.Span;
+    setSpan(l, n.Span);
+    defer l.Span = saved;
+
+    if n.Kind == {
+        case .Block;
+            lowerBlock(l, (cast(*Ast.Block) n).Stmts);
+        case .ExprStmt;
+            expr := (cast(*Ast.ExprStmt) n).Expr;
+            // #run ran during checking; an unused result needs no code.
+            if isDirective(expr, "import") || isDirective(expr, "run")  return;
+            if isDirective(expr, "insert") {
+                nodes, _ := HM.get(l.Checked.Inserts, cast(*Ast.Directive) expr);
+                l.Inserted += 1;
+                lowerStmts(l, nodes);
+                l.Inserted -= 1;
+                return;
+            }
+            lowerExpr(l, expr);
+        case .Decl;
+            lowerLocalDecl(l, cast(*Ast.Decl) n);
+        case .Assign;
+            lowerAssign(l, cast(*Ast.Assign) n);
+        case .If;
+            lowerIf(l, cast(*Ast.If) n);
+        case .For;
+            lowerFor(l, cast(*Ast.For) n);
+        case .Return;
+            lowerReturn(l, cast(*Ast.Return) n);
+        case .BacktickStmt;
+            lowerBacktick(l, cast(*Ast.BacktickStmt) n);
+        case .Defer;
+            d := cast(*Ast.Defer) n;
+            arrayAdd(*l.Defers, DeferEntry.{ Stmt = d.Stmt, IsErr = d.IsErr, Ctx = l.Ctx, Scope = l.Scope });
+        case .PushContext;
+            lowerPushContext(l, cast(*Ast.PushContext) n);
+        case .Branch;
+            b := cast(*Ast.Branch) n;
+            loop := l.Loops[l.Loops.Count - 1];
+            target, hasTarget := HM.get(l.Checked.BranchTargets, b);
+            if hasTarget {
+                i := l.Loops.Count - 1;
+                for i >= 0 {
+                    if l.Loops[i].Node == target {
+                        loop = l.Loops[i];
+                        break;
+                    }
+                    i -= 1;
+                }
+            }
+            runDefers(l, loop.DeferCount);
+            branchTo(l, ifx b.BranchKind == .Break then loop.BreakTo else loop.ContinueTo);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            if d.Name == "no_bounds_check" && d.Operand != null {
+                savedNbc := l.NoBoundsCheck;
+                l.NoBoundsCheck = true;
+                lowerStmt(l, d.Operand);
+                l.NoBoundsCheck = savedNbc;
+                return;
+            }
+            if d.Name == "no_warnings" {
+                if d.Operand != null  lowerStmt(l, d.Operand);
+                return;
+            }
+            // The checker evaluated #assert.
+            assert(d.Name == "assert", "lower: directive outside of the checked subset");
+        case;
+            assert(false, "lower: statement outside of the checked subset");
+    }
+}
+
+lowerLocalDecl :: (l: *Lowerer, d: *Ast.Decl) {
+    if d.IsConstant  return; // procedures are lowered on their own; constants are values
+    list := newArray(d.Names.Count, *Check.Entity, TEMP);
+    for name, i: d.Names {
+        e, _ := HM.get(l.Checked.Defs, cast(*Ast.Ident) name);
+        list[i] = e;
+    }
+
+    if d.Values.Count == 0 {
+        for e: list {
+            s := IR.valSlot(slotFor(l, e));
+            store(l, e.Type, s, IR.valZero());
+            if Types.hasDefaultInit(e.Type)  emitDefaultFields(l, s, e.Type);
+        }
+        return;
+    }
+    // a, b := f();
+    if d.Values.Count == 1 && list.Count > 1 {
+        tuple := lowerExpr(l, d.Values[0]);
+        tt    := typeOf(l, d.Values[0]);
+        for e, i: list {
+            x := extract(l, tt.Results[i], i, tuple);
+            v := convertValue(l, x, tt.Results[i], e.Type);
+            store(l, e.Type, IR.valSlot(slotFor(l, e)), v);
+        }
+        return;
+    }
+    // A single variable: construct compound literals, relative pointers and call results in place.
+    if list.Count == 1 {
+        e := list[0];
+        if !buildsInPlace(l, d.Values[0], e.Type) {
+            lowerStoreTo(l, IR.valSlot(slotFor(l, e)), d.Values[0], e.Type);
+            return;
+        }
+        // Built in a temporary; mergeInPlaceDecls uses the slot of e when its address is not taken.
+        tmp := tempSlot(l, e.Type);
+        lowerStoreTo(l, IR.valSlot(tmp), d.Values[0], e.Type);
+        r := load(l, e.Type, IR.valSlot(tmp));
+        store(l, e.Type, IR.valSlot(slotFor(l, e)), r);
+        arrayAdd(*l.InPlace, InPlaceDecl.{ Tmp = tmp, Var = slotFor(l, e), Copy = r.RegVal });
+        return;
+    }
+    // All values are computed before the new names exist.
+    values := newArray(list.Count, IR.Value, TEMP);
+    for e, i: list {
+        if Types.underlying(e.Type).Kind == .RelativePtr {
+            values[i] = lowerPtrForRel(l, d.Values[i], e.Type);
+        } else {
+            values[i] = lowerExpr(l, d.Values[i]);
+        }
+    }
+    for e, i: list {
+        if Types.underlying(e.Type).Kind == .RelativePtr {
+            storeRelPtr(l, IR.valSlot(slotFor(l, e)), values[i], e.Type);
+        } else {
+            store(l, e.Type, IR.valSlot(slotFor(l, e)), values[i]);
+        }
+    }
+}
+
+isIndexWrite :: (l: *Lowerer, n: *Ast.Node) -> bool {
+    return n.Kind == .Index && HM.contains(l.Checked.IndexWrites, cast(*Ast.Index) n);
+}
+
+lowerAssign :: (l: *Lowerer, a: *Ast.Assign) {
+    if a.Op != .Eq {
+        lowerOpAssign(l, a);
+        return;
+    }
+    // A single target with relative pointers and a compound literal: built in the destination.
+    if a.Lhs.Count == 1 && a.Rhs.Count == 1 && !isBlank(a.Lhs[0]) && !isIndexWrite(l, a.Lhs[0]) && Types.hasRelativePtr(typeOf(l, a.Lhs[0])) {
+        if a.Rhs[0].Kind == .CompoundLit && !HM.contains(l.Checked.Converts, a.Rhs[0]) {
+            addr := lowerAddr(l, a.Lhs[0]);
+            lowerCompoundInto(l, addr, cast(*Ast.CompoundLit) a.Rhs[0], typeOf(l, a.Lhs[0]));
+            return;
+        }
+    }
+    values := newArray(a.Lhs.Count, IR.Value, TEMP);
+    if a.Rhs.Count == 1 && a.Lhs.Count > 1 {
+        tuple := lowerExpr(l, a.Rhs[0]);
+        tt    := typeOf(l, a.Rhs[0]);
+        for target, i: a.Lhs {
+            if isBlank(target)  continue;
+            x := extract(l, tt.Results[i], i, tuple);
+            values[i] = convertValue(l, x, tt.Results[i], typeOf(l, target));
+        }
+    } else {
+        for r, i: a.Rhs {
+            if !isBlank(a.Lhs[i]) && !isIndexWrite(l, a.Lhs[i]) && Types.underlying(typeOf(l, a.Lhs[i])).Kind == .RelativePtr {
+                values[i] = lowerPtrForRel(l, r, typeOf(l, a.Lhs[i]));
+            } else {
+                values[i] = lowerExpr(l, r);
+            }
+        }
+    }
+    // a, b = b, a: all values and addresses are computed before the first store.
+    places := newArray(a.Lhs.Count, Place, TEMP);
+    for target, i: a.Lhs {
+        if !isBlank(target) && !isIndexWrite(l, target)  places[i] = lowerPlace(l, target);
+    }
+    for target, i: a.Lhs {
+        if isIndexWrite(l, target) {
+            call, _ := HM.get(l.Checked.IndexWrites, cast(*Ast.Index) target);
+            HM.set(l.Precomputed, a.Rhs[i], values[i]);
+            lowerCall(l, call, null);
+            HM.remove(l.Precomputed, a.Rhs[i]);
+            continue;
+        }
+        if isBlank(target)  continue;
+        t := typeOf(l, target);
+        if Types.underlying(t).Kind == .RelativePtr {
+            storeRelPtr(l, places[i].Addr, values[i], t);
+        } else {
+            storePlace(l, places[i], t, values[i]);
+        }
+    }
+}
+
+// x += y: the address of x is computed once.
+lowerOpAssign :: (l: *Lowerer, a: *Ast.Assign) {
+    op, isOp := HM.get(l.Checked.AssignOps, a);
+    if isOp {
+        lowerAssignOperator(l, a, op);
+        return;
+    }
+    target := a.Lhs[0];
+    rhs    := a.Rhs[0];
+    t      := typeOf(l, target);
+    place  := lowerPlace(l, target);
+    x      := loadPlace(l, place, t);
+    y      := lowerExpr(l, rhs);
+    isPtr  := Types.underlying(t).Kind == .Pointer;
+
+    result: IR.Value;
+    if a.Op == {
+        case .PlusEq;
+            result = ifx isPtr then pointerAdd(l, x, t, y, typeOf(l, rhs), false) else arith(l, .Plus, t, x, y);
+        case .MinusEq;
+            result = ifx isPtr then pointerAdd(l, x, t, y, typeOf(l, rhs), true) else arith(l, .Minus, t, x, y);
+        case .StarEq;     result = arith(l, .Star, t, x, y);
+        case .SlashEq;    result = arith(l, .Slash, t, x, y);
+        case .PercentEq;  result = arith(l, .Percent, t, x, y);
+        case .AmpEq;      result = arith(l, .Amp, t, x, y);
+        case .PipeEq;     result = arith(l, .Pipe, t, x, y);
+        case .CaretEq;    result = arith(l, .Caret, t, x, y);
+        case .ShlEq;      result = arith(l, .Shl, t, x, shiftCount(l, y, finalType(l, rhs), t));
+        case .ShrEq;      result = arith(l, .Shr, t, x, shiftCount(l, y, finalType(l, rhs), t));
+        case;             assert(false, "lower: unknown assignment operator");
+    }
+    storePlace(l, place, t, result);
+}
+
+// a op= b with a user operator. The left side and an index base are evaluated once.
+lowerAssignOperator :: (l: *Lowerer, a: *Ast.Assign, op: Check.AssignOp) {
+    target := a.Lhs[0];
+    if op.Kind == {
+        case .Compound;
+            lowerCall(l, op.Call, null);
+        case .BinaryFallback;
+            t     := typeOf(l, target);
+            place := lowerPlace(l, target);
+            x     := loadPlace(l, place, t);
+            to, hasConv := HM.get(l.Checked.Converts, target);
+            if hasConv  x = convertValue(l, x, t, to);
+            HM.set(l.Precomputed, target, x);
+            result := lowerCall(l, op.Call, typeOf(l, *op.Call.Base));
+            HM.remove(l.Precomputed, target);
+            storePlace(l, place, t, result);
+        case .IndexUpdate;
+            idx      := cast(*Ast.Index) target;
+            baseT    := typeOf(l, idx.Expr);
+            baseAddr := lowerAddr(l, idx.Expr);
+            HM.set(l.PrecomputedAddr, idx.Expr, baseAddr);
+            HM.set(l.Precomputed, idx.Expr, load(l, baseT, baseAddr));
+            HM.set(l.Precomputed, idx.Index, lowerExpr(l, idx.Index));
+            HM.set(l.Precomputed, op.Value, lowerExpr(l, op.Value));
+            lowerCall(l, op.Call, null);
+            HM.remove(l.PrecomputedAddr, idx.Expr);
+            HM.remove(l.Precomputed, idx.Expr);
+            HM.remove(l.Precomputed, idx.Index);
+            HM.remove(l.Precomputed, op.Value);
+    }
+}
+
+isBlank :: (n: *Ast.Node) -> bool {
+    return n.Kind == .Ident && (cast(*Ast.Ident) n).Name == "_";
+}
+
+lowerStaticBranch :: (l: *Lowerer, n: *Ast.Node) {
+    if n.Kind == .Block {
+        for s: (cast(*Ast.Block) n).Stmts {
+            if terminated(l)  break;
+            lowerStmt(l, s);
+        }
+    } else if !terminated(l) {
+        lowerStmt(l, n);
+    }
+}
+
+lowerIf :: (l: *Lowerer, v: *Ast.If) {
+    if v.IsStatic {
+        if staticIf(l, *v.Base) {
+            lowerStaticBranch(l, v.Body);
+        } else if v.ElseStmt != null {
+            lowerStaticBranch(l, v.ElseStmt);
+        }
+        return;
+    }
+    if v.Cond.Kind == .Switch {
+        lowerSwitchStmt(l, cast(*Ast.Switch) v.Cond);
+        return;
+    }
+    cond  := lowerExpr(l, v.Cond);
+    thenB := addBlock(l);
+    done  := addBlock(l);
+    elseB := done;
+    if v.ElseStmt != null  elseB = addBlock(l);
+    brIf(l, cond, thenB, elseB, branchWeight(l, *v.Base));
+
+    l.Block = thenB;
+    lowerBody(l, v.Body);
+    branchTo(l, done);
+    if v.ElseStmt != null {
+        l.Block = elseB;
+        lowerBody(l, v.ElseStmt);
+        branchTo(l, done);
+    }
+    l.Block = done;
+}
+
+// The tests of a switch: one compare and branch for each case value to its body in bodies, then a jump
+// to defaultBlock.
+switchTests :: (l: *Lowerer, sw: *Ast.Switch, subj: IR.Value, subjT: *Types.Type, defaultBlock: IR.BlockId, bodies: [] IR.BlockId, defaultIndex: s64, lastValueCase: s64) {
+    defaultW := ifx defaultIndex >= 0 then branchWeight(l, *sw.Cases[defaultIndex].Base) else IR.BranchWeight.None;
+    for clause, ci: sw.Cases {
+        if clause.Values.Count == 0  continue;
+        cw := branchWeight(l, *clause.Base);
+        for valNode, vi: clause.Values {
+            w := cw;
+            if w == .None {
+                if defaultW == .Likely {
+                    w = .Unlikely;
+                } else if defaultW == .Unlikely && ci == lastValueCase && vi == clause.Values.Count - 1 {
+                    w = .Likely;
+                }
+            }
+            val := lowerExpr(l, valNode);
+            eq  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = subjT }, subj, val);
+            nxt := addBlock(l);
+            brIf(l, eq, bodies[ci], nxt, w);
+            l.Block = nxt;
+        }
+    }
+    br(l, defaultBlock);
+}
+
+lowerSwitchStmt :: (l: *Lowerer, sw: *Ast.Switch) {
+    subj  := lowerExpr(l, sw.Subject);
+    subjT := finalType(l, sw.Subject);
+    done  := addBlock(l);
+
+    bodies := newArray(sw.Cases.Count, IR.BlockId, TEMP);
+    defaultIndex  := -1;
+    lastValueCase := -1;
+    for clause, ci: sw.Cases {
+        bodies[ci] = addBlock(l);
+        if clause.Values.Count == 0 {
+            defaultIndex = ci;
+        } else {
+            lastValueCase = ci;
+        }
+    }
+    defaultBlock := done;
+    if defaultIndex >= 0 {
+        defaultBlock = bodies[defaultIndex];
+    } else if sw.IsComplete {
+        defaultBlock = addBlock(l);
+    }
+    switchTests(l, sw, subj, subjT, defaultBlock, bodies, defaultIndex, lastValueCase);
+
+    for clause, ci: sw.Cases {
+        l.Block = bodies[ci];
+        lowerBlock(l, clause.Body);
+        branchTo(l, done);
+    }
+    if defaultIndex < 0 && sw.IsComplete {
+        l.Block = defaultBlock;
+        emit(l, .{ Op = .Unreachable });
+    }
+    l.Block = done;
+}
+
+// Lowers the loop body with break and continue targets.
+loopBody :: (l: *Lowerer, f: *Ast.For, breakTo: IR.BlockId, continueTo: IR.BlockId) {
+    arrayAdd(*l.Loops, Loop.{ Node = f, BreakTo = breakTo, ContinueTo = continueTo, DeferCount = l.Defers.Count });
+    lowerBody(l, f.Body);
+    l.Loops.Count -= 1;
+    branchTo(l, continueTo);
+}
+
+lowerFor :: (l: *Lowerer, f: *Ast.For) {
+    info, _ := HM.get(l.Checked.Fors, f);
+    saved := l.Scope;
+    defer l.Scope = saved;
+    if info.Kind != .Cond && info.Kind != .Expansion  enterScope(l, *f.Base); // of the loop variables
+    if info.Kind == {
+        case .Cond;
+            condB := addBlock(l);
+            bodyB := addBlock(l);
+            exitB := addBlock(l);
+            branchTo(l, condB);
+            l.Block = condB;
+            c := lowerExpr(l, f.Iter);
+            brIf(l, c, bodyB, exitB);
+            l.Block = bodyB;
+            loopBody(l, f, exitB, condB);
+            l.Block = exitB;
+        case .Range;
+            lowerRange(l, f, info);
+        case .Array, .Slice;
+            lowerForEach(l, f, info);
+        case .Expansion;
+            lowerCall(l, info.Call, null);
+    }
+}
+
+// for i: a..<b, for i: a..=b and the reverse forms. a and b are computed once.
+// The step tests the end before it changes i, so the loop ends also at the end of the type.
+lowerRange :: (l: *Lowerer, f: *Ast.For, info: Check.ForInfo) {
+    r         := cast(*Ast.Binary) f.Iter;
+    t         := info.Value.Type;
+    inclusive := r.Op == .DotDotEq;
+    lo        := lowerExpr(l, r.Left);
+    hi        := lowerExpr(l, r.Right);
+    it        := IR.valSlot(slotFor(l, info.Value));
+    // The loop compares with the end, which is hi forward and lo in reverse.
+    endSlot   := IR.valSlot(tempSlot(l, t));
+    store(l, t, endSlot, ifx info.Reverse then lo else hi);
+
+    one   := intConst(1);
+    condB := addBlock(l);
+    bodyB := addBlock(l);
+    stepB := addBlock(l);
+    exitB := addBlock(l);
+    if !info.Reverse {
+        // it = lo; for it < hi (it <= hi) { body; if it == hi break; it += 1 }
+        store(l, t, it, lo);
+        branchTo(l, condB);
+        l.Block = condB;
+        i := load(l, t, it);
+        h := load(l, t, endSlot);
+        c := emit(l, .{ Op = .Cmp, Cmp = intCmp(t, ifx inclusive then Lexer.TokenKind.LtEq else Lexer.TokenKind.Lt), Type = t }, i, h);
+        brIf(l, c, bodyB, exitB);
+        l.Block = bodyB;
+        loopBody(l, f, exitB, stepB);
+        l.Block = stepB;
+        i2 := load(l, t, it);
+        if inclusive {
+            h2    := load(l, t, endSlot);
+            last  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = t }, i2, h2);
+            nextB := addBlock(l);
+            brIf(l, last, exitB, nextB);
+            l.Block = nextB;
+        }
+        n := emit(l, .{ Op = .Add, Type = t }, i2, one);
+        store(l, t, it, n);
+        br(l, condB);
+        l.Block = exitB;
+        return;
+    }
+
+    if !inclusive {
+        // it = hi; for it > lo { it -= 1; body }
+        store(l, t, it, hi);
+        branchTo(l, condB);
+        l.Block = condB;
+        i := load(l, t, it);
+        b := load(l, t, endSlot);
+        c := emit(l, .{ Op = .Cmp, Cmp = intCmp(t, .Gt), Type = t }, i, b);
+        brIf(l, c, stepB, exitB);
+        l.Block = stepB;
+        n := emit(l, .{ Op = .Sub, Type = t }, i, one);
+        store(l, t, it, n);
+        br(l, bodyB);
+        l.Block = bodyB;
+        loopBody(l, f, exitB, condB);
+        l.Block = exitB;
+        return;
+    }
+
+    // it = hi; for it >= lo { body; if it == lo break; it -= 1 }
+    store(l, t, it, hi);
+    branchTo(l, condB);
+    l.Block = condB;
+    i := load(l, t, it);
+    b := load(l, t, endSlot);
+    c := emit(l, .{ Op = .Cmp, Cmp = intCmp(t, .GtEq), Type = t }, i, b);
+    brIf(l, c, bodyB, exitB);
+    l.Block = bodyB;
+    loopBody(l, f, exitB, stepB);
+    l.Block = stepB;
+    i2    := load(l, t, it);
+    b2    := load(l, t, endSlot);
+    last  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = t }, i2, b2);
+    nextB := addBlock(l);
+    brIf(l, last, exitB, nextB);
+    l.Block = nextB;
+    n := emit(l, .{ Op = .Sub, Type = t }, i2, one);
+    store(l, t, it, n);
+    br(l, condB);
+    l.Block = exitB;
+}
+
+// for items, for * items, for < items. itIndex counts the steps.
+lowerForEach :: (l: *Lowerer, f: *Ast.For, info: Check.ForInfo) {
+    t    := Types.underlying(typeOf(l, f.Iter));
+    elem := t.Elem;
+    s64t := Types.tS64;
+    data:  IR.Value;
+    count: IR.Value;
+    if info.Kind == .Array {
+        data  = addrOfOperand(l, f.Iter);
+        count = intConst(t.Len);
+    } else {
+        v := lowerExpr(l, f.Iter);
+        data  = extract(l, ptrTo(l, elem), 0, v);
+        count = extract(l, s64t, 1, v);
+    }
+    countSlot := IR.valSlot(tempSlot(l, s64t));
+    store(l, s64t, countSlot, count);
+    idx   := IR.valSlot(slotFor(l, info.Index));
+    value := IR.valSlot(slotFor(l, info.Value));
+
+    condB := addBlock(l);
+    bodyB := addBlock(l);
+    exitB := addBlock(l);
+    if !info.Reverse {
+        // itIndex = 0; for itIndex < count { it = data[itIndex]; body; itIndex += 1 }
+        store(l, s64t, idx, intConst(0));
+        branchTo(l, condB);
+        l.Block = condB;
+        i := load(l, s64t, idx);
+        n := load(l, s64t, countSlot);
+        c := emit(l, .{ Op = .Cmp, Cmp = .LtS, Type = s64t }, i, n);
+        brIf(l, c, bodyB, exitB);
+        l.Block = bodyB;
+        setIt(l, f, data, i, elem, value, info.Value.Type);
+        stepB := addBlock(l);
+        loopBody(l, f, exitB, stepB);
+        l.Block = stepB;
+        i2   := load(l, s64t, idx);
+        next := emit(l, .{ Op = .Add, Type = s64t }, i2, intConst(1));
+        store(l, s64t, idx, next);
+        br(l, condB);
+        l.Block = exitB;
+        return;
+    }
+
+    // itIndex = count; for itIndex > 0 { itIndex -= 1; it = data[itIndex]; body }
+    store(l, s64t, idx, count);
+    branchTo(l, condB);
+    l.Block = condB;
+    i := load(l, s64t, idx);
+    c := emit(l, .{ Op = .Cmp, Cmp = .GtS, Type = s64t }, i, intConst(0));
+    brIf(l, c, bodyB, exitB);
+    l.Block = bodyB;
+    prev := emit(l, .{ Op = .Sub, Type = s64t }, i, intConst(1));
+    store(l, s64t, idx, prev);
+    setIt(l, f, data, prev, elem, value, info.Value.Type);
+    loopBody(l, f, exitB, condB);
+    l.Block = exitB;
+}
+
+// Writes the element at index i to it.
+setIt :: (l: *Lowerer, f: *Ast.For, data: IR.Value, i: IR.Value, elem: *Types.Type, value: IR.Value, valueType: *Types.Type) {
+    addr := indexAddr(l, elem, data, i);
+    if f.ByPointer {
+        store(l, valueType, value, addr);
+    } else {
+        x := load(l, elem, addr);
+        store(l, elem, value, x);
+    }
+}
+
+// The results are computed before the deferred statements run.
+lowerReturn :: (l: *Lowerer, r: *Ast.Return) {
+    target, hasTarget := HM.get(l.Checked.ReturnTargets, r);
+    if hasTarget {
+        lowerReturnTo(l, r, target);
+        return;
+    }
+    lowerReturnDirect(l, r);
+}
+
+// Unwinds inline frames down to target (null for the enclosing procedure), splicing each popped
+// macro's `defer statements at its defer base, and lowers r into that target.
+lowerReturnTo :: (l: *Lowerer, r: *Ast.Return, target: *Check.Expansion) {
+    popped: [..] InlineFrame;
+    popped.Allocator = TEMP;
+    saved := l.Defers;
+    all: [..] DeferEntry;
+    all.Allocator = TEMP;
+    for d: saved  arrayAdd(*all, d);
+    for l.InlineFrames.Count > 0 {
+        top := l.InlineFrames[l.InlineFrames.Count - 1];
+        if top.Expansion == target  break;
+        frame := arrayPop(*l.InlineFrames);
+        arrayAdd(*popped, frame);
+        if frame.IsMacro && frame.CallerDefers.Count > 0 {
+            next: [..] DeferEntry;
+            next.Allocator = TEMP;
+            for i: 0..<frame.DeferBase  arrayAdd(*next, all[i]);
+            for d: frame.CallerDefers  arrayAdd(*next, d);
+            for i: frame.DeferBase..<all.Count  arrayAdd(*next, all[i]);
+            all = next;
+        }
+    }
+    l.Defers = all;
+    lowerReturnDirect(l, r);
+    l.Defers = saved;
+    i := popped.Count - 1;
+    for i >= 0 {
+        arrayAdd(*l.InlineFrames, popped[i]);
+        i -= 1;
+    }
+}
+
+lowerReturnDirect :: (l: *Lowerer, r: *Ast.Return) {
+    // An inlined body makes a #tail call as a normal call.
+    if r.Results.Count == 1 && l.InlineFrames.Count == 0 && isDirective(r.Results[0], "tail") {
+        d := cast(*Ast.Directive) r.Results[0];
+        lowerCall(l, cast(*Ast.Call) d.Operand, typeOf(l, d.Operand), tail = true);
+        return;
+    }
+    results   := currentResults(l);
+    deferBase := currentDeferBase(l);
+    values    := newArray(results.Count, IR.Value, TEMP);
+    if r.Results.Count == 1 && results.Count > 1 {
+        tuple := lowerExpr(l, r.Results[0]);
+        tt    := typeOf(l, r.Results[0]);
+        for t, i: results {
+            x := extract(l, tt.Results[i], i, tuple);
+            values[i] = convertValue(l, x, tt.Results[i], t);
+        }
+    } else {
+        byRef := l.InlineFrames.Count == 0;
+        for x, i: r.Results {
+            if byRef && IR.resultByRef(l.P.Type, i) {
+                // Written to the destination of the caller; values[i] stays None.
+                lowerStoreTo(l, IR.valReg(IR.resultParam(l.M, l.P, i)), x, results[i]);
+                continue;
+            }
+            values[i] = lowerExpr(l, x);
+        }
+    }
+    isErr: IR.Value;
+    if results.Count > 0 && hasErrdefer(l, deferBase) {
+        last := results.Count - 1;
+        err  := values[last];
+        if err.Kind == .None  err = load(l, results[last], IR.valReg(IR.resultParam(l.M, l.P, last)));
+        isErr = lowerIsError(l, err, results[last]);
+    }
+    runDefers(l, deferBase, isErr);
+    if !terminated(l)  emitReturn(l, values);
+}
+
+// Records 'context' as a debug variable in the current scope when ctx is a Slot, Reg or Global.
+addContextDebugVar :: (l: *Lowerer, ctx: IR.Value, span: Source.Span) {
+    if ctx.Kind != .Slot && ctx.Kind != .Reg && ctx.Kind != .Global  return;
+    arrayAdd(*l.P.DebugVars, IR.DebugVar.{
+        Info = .{ Type = l.Checked.ContextType, Name = "context", IsVar = true, Span = span, Scope = l.Scope },
+        Base = ctx,
+    });
+}
+
+// Records the members that 'using' parameters bring into scope as debug variables in the current scope.
+addUsingDebugVars :: (l: *Lowerer, info: *Check.ProcInfo) {
+    for alias: info.UsingAliases {
+        if alias.Name.Count == 0 || alias.Name == "_" || alias.UsingSteps.Count == 0  continue;
+        // A #bits field shares a storage unit with other fields and has no byte address of its own.
+        if alias.UsingSteps[alias.UsingSteps.Count - 1].BitSize > 0  continue;
+        baseSlot, ok := HM.get(l.Slots, alias.UsingBase);
+        if !ok  continue;
+        steps: [..] IR.AddrStep;
+        steps.Allocator = l.M.Alloc;
+        curT := Types.underlying(alias.UsingBase.Type);
+        if alias.UsingBaseDeref  curT = Types.underlying(curT.Elem);
+        for step: alias.UsingSteps {
+            f := curT.Fields[step.Index];
+            if steps.Count > 0 && !steps[steps.Count - 1].Deref {
+                steps[steps.Count - 1].Offset += f.Offset;
+                steps[steps.Count - 1].Deref = step.Deref;
+            } else {
+                arrayAdd(*steps, IR.AddrStep.{ Offset = f.Offset, Deref = step.Deref });
+            }
+            ft := Types.underlying(f.Type);
+            curT = ifx step.Deref then Types.underlying(ft.Elem) else ft;
+        }
+        arrayAdd(*l.P.DebugVars, IR.DebugVar.{
+            Info  = .{ Type = alias.Type, Name = alias.Name, IsVar = true, Span = alias.Span, Scope = l.Scope },
+            Base  = IR.valSlot(baseSlot),
+            Deref = alias.UsingBaseDeref,
+            Steps = steps[0..<steps.Count],
+        });
+    }
+}
+
+// push_context x { ... }: an addressable x becomes the context; any other value is copied first.
+lowerPushContext :: (l: *Lowerer, v: *Ast.PushContext) {
+    ctx: IR.Value;
+    alias, _ := HM.get(l.Checked.PushAliases, v);
+    if alias {
+        ctx = lowerAddr(l, v.Expr);
+    } else {
+        t := l.Checked.ContextType;
+        byScope, hasNode := HM.get(l.PushCtxSlots, v);
+        if !hasNode {
+            byScope = HM.create(IR.ScopeId, IR.Slot, 4, TEMP);
+            HM.set(l.PushCtxSlots, v, byScope);
+        }
+        s, exists := HM.get(byScope, l.Scope);
+        if !exists {
+            s = tempSlot(l, t);
+            HM.set(byScope, l.Scope, s);
+        }
+        store(l, t, IR.valSlot(s), lowerExpr(l, v.Expr));
+        ctx = IR.valSlot(s);
+    }
+    savedCtx   := l.Ctx;
+    savedScope := l.Scope;
+    isNew      := !HM.contains(l.Scopes, *v.Base);
+    enterScope(l, *v.Base);
+    if isNew  addContextDebugVar(l, ctx, v.Span);
+    l.Ctx = ctx;
+    lowerStmts(l, v.Body.Stmts);
+    l.Ctx   = savedCtx;
+    l.Scope = savedScope;
+}

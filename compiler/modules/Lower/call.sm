@@ -1,0 +1,889 @@
+// Lowering of calls: arguments, by-reference parameters and results, #force_inline, macro expansions,
+// #tail calls, built-in procedures, #compiler procedures, atomics and or_return / or_else
+// (Apache 2.0 license, see LICENSE).
+
+MAX_INLINE_DEPTH :: 32;
+
+// The procedure literal that n names directly, or null.
+directProcLit :: (l: *Lowerer, n: *Ast.Node) -> *Ast.ProcLit {
+    cur := n;
+    for cur != null {
+        if cur.Kind == {
+            case .Paren;
+                cur = (cast(*Ast.Paren) cur).Expr;
+                continue;
+            case .Ifx;
+                v := cast(*Ast.Ifx) cur;
+                if !v.IsStatic  return null;
+                cur = chosenExpr(l, v);
+                continue;
+            case .ProcLit;
+                return cast(*Ast.ProcLit) cur;
+            case .Ident;
+                e := entityOf(l, cast(*Ast.Ident) cur);
+                return ifx e != null && e.Kind == .Proc then e.ProcLit else null;
+            case .Selector;
+                e, _ := moduleSelector(l, cast(*Ast.Selector) cur);
+                return ifx e != null && e.Kind == .Proc then e.ProcLit else null;
+            case .Directive;
+                v := cast(*Ast.Directive) cur;
+                if v.Name == "procedure_of_call" {
+                    lit, _ := HM.get(l.Checked.ProcOfCall, v);
+                    return lit;
+                }
+        }
+        return null;
+    }
+    return null;
+}
+
+lowerDefaultArg :: (l: *Lowerer, call: *Ast.Node, n: *Ast.Node, paramT: *Types.Type) -> IR.Value {
+    if isDirective(n, "caller_location")  return callLocation(l, call.Span);
+    value, isValue := HM.get(l.Checked.Values, n);
+    if isValue  return constValue(l, value, paramT);
+    lit := directProcLit(l, n);
+    if lit != null  return IR.valProc(procRef(l, lit));
+    // A default that reads the context, with the context of the caller.
+    return lowerExpr(l, n);
+}
+
+canInline :: (l: *Lowerer, lit: *Ast.ProcLit) -> bool {
+    if l.Lazy {
+        info, _ := HM.get(l.Checked.Lits, lit);
+        if info != null && info.BodyState != .Done  return false;
+    }
+    if l.InlineFrames.Count >= MAX_INLINE_DEPTH  return false;
+    for active: l.InlineStack {
+        if active == lit  return false;
+    }
+    return true;
+}
+
+// The results of an inlined body or a macro from its result slots: None, one value, or a tuple.
+loadResults :: (l: *Lowerer, results: [] *Types.Type, resultSlots: [] IR.Slot, resT: *Types.Type) -> IR.Value {
+    if results.Count == 0  return IR.valNone();
+    if results.Count == 1  return load(l, results[0], IR.valSlot(resultSlots[0]));
+    vals := newArray(results.Count, IR.Value, TEMP);
+    for rt, i: results  vals[i] = load(l, rt, IR.valSlot(resultSlots[i]));
+    return emit(l, .{ Op = .MakeTuple, Type = resT }, ..vals);
+}
+
+inlineProcCall :: (l: *Lowerer, callNode: *Ast.Call, info: *Check.ProcInfo, argVals: [] IR.Value, resT: *Types.Type, callSpan: Source.Span) -> IR.Value {
+    results     := info.Type.Results;
+    resultSlots := newArray(results.Count, IR.Slot, TEMP);
+    for rt, i: results  resultSlots[i] = tempSlot(l, rt);
+    exitB := addBlock(l);
+
+    if l.InlineFrames.Count == 0  l.InlineCallSpan = callSpan;
+
+    byScope, hasCall := HM.get(l.InlineCache, callNode);
+    if !hasCall {
+        byScope = HM.create(IR.ScopeId, InlineCacheEntry, 4, TEMP);
+        HM.set(l.InlineCache, callNode, byScope);
+    }
+    parentScope := l.Scope;
+    entry, cached := HM.get(byScope, parentScope);
+    if !cached {
+        inl := IR.InlineInfo.{
+            Name      = procBaseName(l, info),
+            DebugName = info.DisplayName,
+            Type      = info.Type,
+            File      = info.File,
+            Span      = info.Lit.Span,
+        };
+        ref, hasRef := HM.get(l.ProcRefs, info.Lit);
+        if hasRef {
+            inl.Callee    = ref;
+            inl.HasCallee = true;
+        }
+        entry = .{
+            Scope  = IR.addInlineScope(l.P, l.Scope, callSpan, inl),
+            Slots  = HM.create(*Check.Entity, IR.Slot, 8, TEMP),
+            Scopes = HM.create(*Ast.Node, IR.ScopeId, 8, TEMP),
+        };
+    }
+
+    savedSlots  := l.Slots;
+    savedScopes := l.Scopes;
+    savedScope  := l.Scope;
+    savedSpan   := l.Span;
+    savedNbc    := l.NoBoundsCheck;
+    savedInsert := l.Inserted;
+    deferBase   := l.Defers.Count;
+    l.Slots         = entry.Slots;
+    l.Scopes        = entry.Scopes;
+    l.Scope         = entry.Scope;
+    l.Span          = info.Lit.Span;
+    l.NoBoundsCheck = info.NoBoundsCheck;
+    l.Inserted      = 0;
+
+    arrayAdd(*l.InlineStack, info.Lit);
+    arrayAdd(*l.InlineFrames, InlineFrame.{
+        Lit         = info.Lit,
+        Type        = info.Type,
+        ResultSlots = resultSlots,
+        ExitBlock   = exitB,
+        DeferBase   = deferBase,
+    });
+
+    for e, i: info.Params {
+        if e == null  continue;
+        s := slotFor(l, e);
+        l.P.Slots[cast(s64) s].Arg = i + 1;
+        store(l, e.Type, IR.valSlot(s), argVals[i]);
+    }
+    if !cached {
+        if !info.Type.CCall && l.Ctx.Kind != .None  addContextDebugVar(l, l.Ctx, info.Lit.Span);
+        addUsingDebugVars(l, info);
+    }
+    body := info.Lit.Body;
+    lowerStmts(l, body.Stmts);
+    if !terminated(l) {
+        l.Span = .{ Lo = body.Span.Hi - 1, Hi = body.Span.Hi };
+        if results.Count == 0 {
+            br(l, exitB);
+        } else {
+            emit(l, .{ Op = .Unreachable });
+        }
+    }
+
+    HM.set(byScope, parentScope, InlineCacheEntry.{ Scope = entry.Scope, Slots = l.Slots, Scopes = l.Scopes });
+    l.InlineFrames.Count -= 1;
+    l.InlineStack.Count -= 1;
+    l.Slots         = savedSlots;
+    l.Scopes        = savedScopes;
+    l.Scope         = savedScope;
+    l.Span          = savedSpan;
+    l.NoBoundsCheck = savedNbc;
+    l.Inserted      = savedInsert;
+
+    l.Block = exitB;
+    return loadResults(l, results, resultSlots, resT);
+}
+
+// The code of a macro call: its body with the argument values in its parameters.
+lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, resT: *Types.Type) -> IR.Value {
+    results     := exp.Results;
+    resultSlots := newArray(results.Count, IR.Slot, TEMP);
+    for rt, i: results  resultSlots[i] = tempSlot(l, rt);
+    exitB := addBlock(l);
+    if l.InlineFrames.Count == 0  l.InlineCallSpan = exp.Call.Span;
+    savedSpan   := l.Span;
+    savedInsert := l.Inserted;
+    savedScope  := l.Scope;
+    // A macro of another file keeps the span of the call.
+    if exp.Info.File != l.P.File {
+        l.Span = exp.Call.Span;
+        l.Inserted += 1;
+    }
+    callerDefers: [..] DeferEntry;
+    callerDefers.Allocator = TEMP;
+    arrayAdd(*l.InlineFrames, InlineFrame.{
+        Lit          = exp.Info.Lit,
+        Type         = exp.Info.Type,
+        ResultSlots  = resultSlots,
+        ExitBlock    = exitB,
+        DeferBase    = l.Defers.Count,
+        IsMacro      = true,
+        Expansion    = exp,
+        CallerDefers = callerDefers,
+    });
+    for e, i: exp.Params {
+        if e != null && e.Kind == .Var && argVals[i].Kind != .None {
+            store(l, e.Type, IR.valSlot(slotFor(l, e)), argVals[i]);
+        }
+    }
+    enterDeclScope(l, exp.Body);
+    lowerStmts(l, exp.Body);
+    if !terminated(l) {
+        if results.Count == 0 {
+            br(l, exitB);
+        } else {
+            emit(l, .{ Op = .Unreachable });
+        }
+    }
+    frame := arrayPop(*l.InlineFrames);
+    l.Scope    = savedScope;
+    l.Span     = savedSpan;
+    l.Inserted = savedInsert;
+    l.Block    = exitB;
+    for d: frame.CallerDefers  arrayAdd(*l.Defers, d);
+    return loadResults(l, results, resultSlots, resT);
+}
+
+// `defer and `return in a macro body.
+lowerBacktick :: (l: *Lowerer, v: *Ast.BacktickStmt) {
+    frame := *l.InlineFrames[l.InlineFrames.Count - 1];
+    if v.Stmt.Kind == .Defer {
+        d := cast(*Ast.Defer) v.Stmt;
+        arrayAdd(*frame.CallerDefers, DeferEntry.{ Stmt = d.Stmt, IsErr = d.IsErr, Ctx = l.Ctx, Scope = l.Scope });
+    } else if v.Stmt.Kind == .Return {
+        // A return of the caller. The deferred statements run in order: those of the macro, its
+        // `defer statements, then those of the caller.
+        lowerReturnTo(l, cast(*Ast.Return) v.Stmt, frame.Expansion.Parent);
+    }
+}
+
+// The callee entity of a call: an identifier, or a selector of a named import (an #intrinsic procedure).
+calleeEntity :: (l: *Lowerer, callee: *Ast.Node) -> *Check.Entity {
+    if callee.Kind == .Ident  return entityOf(l, cast(*Ast.Ident) callee);
+    if callee.Kind == .Selector {
+        e, _ := moduleSelector(l, cast(*Ast.Selector) callee);
+        return e;
+    }
+    return null;
+}
+
+// A call of a built-in procedure.
+lowerBuiltinCall :: (l: *Lowerer, v: *Ast.Call, b: Check.Builtin, t: *Types.Type) -> IR.Value {
+    if b == {
+        case .CompilerReport;
+            lowerCompilerReport(l, v);
+        case .Move;
+            p   := lowerPlace(l, v.Args[0]);
+            val := loadPlace(l, p, t);
+            storePlace(l, p, t, ifx p.Bits.BitSize > 0 then intConst(0) else IR.valZero());
+            return val;
+        case .ArrayAdd;
+            return lowerArrayAdd(l, v);
+        case .ArrayReserve;
+            arrPtr := lowerExpr(l, v.Args[0]);
+            arrT   := Types.underlying(finalType(l, v.Args[0])).Elem;
+            capVal := toS64(l, lowerExpr(l, v.Args[1]), finalType(l, v.Args[1]));
+            growArray(l, arrPtr, arrT, capVal, v.Span);
+        case .ArrayFree;
+            arrPtr := lowerExpr(l, v.Args[0]);
+            elem   := Types.underlying(Types.underlying(finalType(l, v.Args[0])).Elem).Elem;
+            sizeArg := [1] IR.Value.[ intConst(elem.Size) ];
+            callArrayProc(l, l.Checked.FreeArray, arrPtr, v.Span, sizeArg[0..<1]);
+        case .ArrayReset;
+            arrPtr  := lowerExpr(l, v.Args[0]);
+            cntAddr := fieldAddr(l, Types.tS64, 1, arrPtr);
+            store(l, Types.tS64, cntAddr, intConst(0));
+        case .ArrayPop;
+            return lowerArrayPop(l, v, t);
+        case .TypeInfo;
+            use, isIface := HM.get(l.Checked.InterfaceInfos, v.Args[0]);
+            if isIface {
+                g := ifx use.Iface != null then emitInterfaceInfo(l, use.Iface) else emitInstanceInfo(l, use.Instance);
+                return emit(l, .{ Op = .PtrCast, Type = t }, IR.valGlobal(g));
+            }
+            of, _ := HM.get(l.Checked.ExprTypes, v.Args[0]);
+            return emit(l, .{ Op = .PtrCast, Type = t }, IR.valGlobal(emitTypeInfo(l, of)));
+        case;
+            if Check.isAtomicBuiltin(b)  return lowerAtomic(l, v, b, t);
+            if Check.isMathBuiltin(b)    return lowerMathIntrinsic(l, v, b, t);
+    }
+    return IR.valNone();
+}
+
+// A call. When dest is not None and the call writes its by-reference result to dest, the result is None.
+// With tail, the call is a #tail call that ends the procedure: it passes the by-reference results of the
+// procedure and returns the value results.
+lowerCall :: (l: *Lowerer, v: *Ast.Call, t: *Types.Type, forceInline := false, dest := IR.Value.{}, tail := false) -> IR.Value {
+    calleeNode := v.Expr;
+    for calleeNode.Kind == .Paren  calleeNode = (cast(*Ast.Paren) calleeNode).Expr;
+    ce := calleeEntity(l, calleeNode);
+    if ce != null && ce.Kind == .Builtin  return lowerBuiltinCall(l, v, ce.Builtin, t);
+
+    polyLit, _ := HM.get(l.Checked.PolyCalls, v);
+    targetLit  := ifx polyLit != null then polyLit else directProcLit(l, calleeNode);
+    targetInfo: *Check.ProcInfo;
+    fields: [] *Ast.Field;
+    if targetLit != null {
+        info, _ := HM.get(l.Checked.Lits, targetLit);
+        targetInfo = info;
+        fields = targetLit.Type.Params;
+    }
+    if targetInfo != null && targetInfo.CompilerProc != .None  return lowerCompilerCall(l, v, targetInfo, fields, t);
+    expansion, _ := HM.get(l.Checked.Expansions, v);
+    doInline := expansion != null || (targetInfo != null && (forceInline || targetInfo.ForceInline) && canInline(l, targetLit));
+
+    callee: IR.Value;
+    pt: *Types.Type;
+    if polyLit != null {
+        if !doInline  callee = IR.valProc(procRef(l, polyLit));
+        pt = targetInfo.Type;
+    } else {
+        if !doInline {
+            callee = lowerExpr(l, v.Expr);
+            // A constant null callee goes through a typed slot, so that Call always has a typed callee.
+            if callee.Kind == .ConstInt || callee.Kind == .Zero {
+                ct := finalType(l, v.Expr);
+                s  := IR.valSlot(tempSlot(l, ct));
+                store(l, ct, s, callee);
+                callee = load(l, ct, s);
+            }
+        }
+        pt = Types.underlying(finalType(l, v.Expr));
+    }
+    args := newArray(pt.Params.Count + 1, IR.Value, TEMP);
+    args[0] = callee;
+    // byAddr: the argument is already the address of a by-reference parameter.
+    byAddr := newArray(pt.Params.Count, bool, TEMP);
+    plan, _ := HM.get(l.Checked.CallPlans, v);
+    for ev: plan.Evals {
+        if ev.Kind == .Expr {
+            pi := ev.ParamIndex;
+            if expansion != null && (Types.isCode(pt.Params[pi]) || pt.Params[pi] == Types.tCallerScope || (pi < expansion.Params.Count && expansion.Params[pi] != null && expansion.Params[pi].Kind == .Const)) {
+                continue;
+            }
+            if !doInline && IR.paramByRef(pt, pi) && hasAddress(l, ev.Expr) && Types.underlying(finalType(l, ev.Expr)) == Types.underlying(pt.Params[pi]) {
+                args[pi + 1] = lowerAddr(l, ev.Expr);
+                byAddr[pi] = true;
+                continue;
+            }
+            call, fi, isCall := directCall(l, ev.Expr);
+            if isCall && !doInline && IR.paramByRef(pt, pi) {
+                s := IR.valSlot(tempSlot(l, pt.Params[pi]));
+                lowerCallInto(l, call, fi, pt.Params[pi], s);
+                args[pi + 1] = s;
+                byAddr[pi] = true;
+                continue;
+            }
+            args[pi + 1] = lowerExpr(l, ev.Expr);
+        } else {
+            arrT    := Types.underlying(finalType(l, ev.Expr));
+            arrAddr := addrOfOperand(l, ev.Expr);
+            for k: 0..<ev.SpreadLen {
+                eaddr := indexAddr(l, arrT.Elem, arrAddr, intConst(k));
+                elem  := load(l, arrT.Elem, eaddr);
+                pi    := ev.ParamIndex + k;
+                args[pi + 1] = convertValue(l, elem, arrT.Elem, pt.Params[pi]);
+            }
+        }
+    }
+    for pi: plan.Defaults {
+        args[pi + 1] = lowerDefaultArg(l, *v.Base, fields[pi].DefaultValue, pt.Params[pi]);
+    }
+    if plan.VariadicParam >= 0  args[plan.VariadicParam + 1] = lowerVariadicArg(l, plan, pt);
+    if plan.CVarArgs.Count > 0 {
+        withVar := newArray(args.Count + plan.CVarArgs.Count, IR.Value, TEMP);
+        for a, i: args  withVar[i] = a;
+        for n, j: plan.CVarArgs {
+            withVar[args.Count + j] = typedValue(l, lowerExpr(l, n), finalType(l, n));
+        }
+        args = withVar;
+    }
+    if expansion != null  return lowerExpansion(l, expansion, args[1..<args.Count], t);
+    if doInline  return inlineProcCall(l, v, targetInfo, args[1..<args.Count], t, v.Span);
+    for pi: 0..<pt.Params.Count {
+        if !byAddr[pi] && IR.paramByRef(pt, pi) {
+            s := IR.valSlot(tempSlot(l, pt.Params[pi]));
+            store(l, pt.Params[pi], s, args[pi + 1]);
+            args[pi + 1] = s;
+        }
+    }
+    if IR.hasContextParam(l.M, pt) {
+        withCtx := newArray(args.Count + 1, IR.Value, TEMP);
+        for a, i: args  withCtx[i] = a;
+        withCtx[args.Count] = l.Ctx;
+        args = withCtx;
+    }
+    if tail {
+        emitTailCall(l, pt, args);
+        return IR.valNone();
+    }
+    if IR.byRefResultCount(pt) == 0  return emit(l, .{ Op = .Call, Type = t }, ..args);
+    return emitByRefCall(l, pt, t, args, dest);
+}
+
+// The slice of a variadic parameter: a spread slice, dynamic array or array, or an array of the elements.
+lowerVariadicArg :: (l: *Lowerer, plan: Check.CallPlan, pt: *Types.Type) -> IR.Value {
+    varSlice := pt.Params[plan.VariadicParam];
+    varElem  := varSlice.Elem;
+    ptrT     := ptrTo(l, varElem);
+    if plan.VariadicSpread != null {
+        sp := plan.VariadicSpread;
+        st := Types.underlying(typeOf(l, sp));
+        if st.Kind == .Slice  return lowerExpr(l, sp);
+        if st.Kind == .DynamicArray {
+            // The checker can have recorded the conversion to the slice.
+            if HM.contains(l.Checked.Converts, sp)  return lowerExpr(l, sp);
+            return convertValue(l, lowerExpr(l, sp), typeOf(l, sp), varSlice);
+        }
+        if st.Kind == .Array {
+            data  := addrOfOperand(l, sp);
+            sSlot := IR.valSlot(tempSlot(l, varSlice));
+            da    := fieldAddr(l, ptrT, 0, sSlot);
+            ca    := fieldAddr(l, Types.tS64, 1, sSlot);
+            store(l, ptrT, da, data);
+            store(l, Types.tS64, ca, intConst(st.Len));
+            return load(l, varSlice, sSlot);
+        }
+        return IR.valNone();
+    }
+    if plan.VariadicElems.Count == 0  return IR.valZero();
+    k       := plan.VariadicElems.Count;
+    arrT    := Types.arrayOf(*l.Checked.Table, varElem, k);
+    arrSlot := IR.valSlot(tempSlot(l, arrT));
+    for elemNode, j: plan.VariadicElems {
+        ev    := lowerExpr(l, elemNode);
+        eaddr := indexAddr(l, varElem, arrSlot, intConst(j));
+        store(l, varElem, eaddr, ev);
+    }
+    sSlot := IR.valSlot(tempSlot(l, varSlice));
+    da    := fieldAddr(l, ptrT, 0, sSlot);
+    ca    := fieldAddr(l, Types.tS64, 1, sSlot);
+    store(l, ptrT, da, arrSlot);
+    store(l, Types.tS64, ca, intConst(k));
+    return load(l, varSlice, sSlot);
+}
+
+// The type of a Call of procedures of type pt: void, the value result, or a tuple of the value results.
+callResultType :: (l: *Lowerer, valueResults: [] *Types.Type) -> *Types.Type {
+    if valueResults.Count == 1  return valueResults[0];
+    if valueResults.Count > 1   return Types.tuple(*l.Checked.Table, valueResults);
+    return Types.tVoid;
+}
+
+// A #tail call: the callee writes the by-reference results of the procedure, and the procedure
+// returns the value results of the call.
+emitTailCall :: (l: *Lowerer, pt: *Types.Type, args: [] IR.Value) {
+    withDest: [..] IR.Value;
+    withDest.Allocator = TEMP;
+    for a: args  arrayAdd(*withDest, a);
+    for k: 0..<pt.Results.Count {
+        if IR.resultByRef(pt, k)  arrayAdd(*withDest, IR.valReg(IR.resultParam(l.M, l.P, k)));
+    }
+    vr  := IR.valueResults(pt);
+    res := emit(l, .{ Op = .Call, Type = callResultType(l, vr), Tail = true }, ..withDest[0..<withDest.Count]);
+    rets := newArray(vr.Count, IR.Value, TEMP);
+    if vr.Count == 1 {
+        rets[0] = res;
+    } else {
+        for rt, i: vr  rets[i] = extract(l, rt, i, res);
+    }
+    emit(l, .{ Op = .Ret }, ..rets);
+}
+
+// A call of a procedure with by-reference results. A single result goes to dest when it is not None,
+// and the result is None. Other by-reference results go to temporaries, and the result is the
+// value of type t.
+emitByRefCall :: (l: *Lowerer, pt: *Types.Type, t: *Types.Type, args: [] IR.Value, dest: IR.Value) -> IR.Value {
+    results := Types.underlying(pt).Results;
+    toDest  := dest.Kind != .None && results.Count == 1;
+    dests   := newArray(results.Count, IR.Value, TEMP);
+    withDest: [..] IR.Value;
+    withDest.Allocator = TEMP;
+    for a: args  arrayAdd(*withDest, a);
+    for rt, k: results {
+        if !IR.resultByRef(pt, k)  continue;
+        dests[k] = ifx toDest then dest else IR.valSlot(tempSlot(l, rt));
+        arrayAdd(*withDest, dests[k]);
+    }
+    vr  := IR.valueResults(pt);
+    res := emit(l, .{ Op = .Call, Type = callResultType(l, vr) }, ..withDest[0..<withDest.Count]);
+    if toDest  return IR.valNone();
+    if results.Count == 1  return load(l, results[0], dests[0]);
+    vals := newArray(results.Count, IR.Value, TEMP);
+    vi := 0;
+    for rt, k: results {
+        if dests[k].Kind != .None {
+            vals[k] = load(l, rt, dests[k]);
+        } else if vr.Count == 1 {
+            vals[k] = res;
+        } else {
+            vals[k] = extract(l, rt, vi, res);
+            vi += 1;
+        }
+    }
+    return emit(l, .{ Op = .MakeTuple, Type = t }, ..vals);
+}
+
+// The call of n, when lowerExpr of n is that call with no conversion.
+directCall :: (l: *Lowerer, n: *Ast.Node) -> *Ast.Call, bool, bool {
+    x := n;
+    for true {
+        if HM.contains(l.Precomputed, x) || isConst(l, x) || HM.contains(l.Checked.Converts, x) || HM.contains(l.Checked.TypeValues, x) {
+            return null, false, false;
+        }
+        if x.Kind == .Paren {
+            x = (cast(*Ast.Paren) x).Expr;
+            continue;
+        }
+        if x.Kind == .Call  return cast(*Ast.Call) x, false, true;
+        if isDirective(x, "force_inline")  return cast(*Ast.Call) (cast(*Ast.Directive) x).Operand, true, true;
+        return null, false, false;
+    }
+    return null, false, false;
+}
+
+// Lowers the call of n into dest. A by-reference result is written to dest with no copy.
+lowerCallInto :: (l: *Lowerer, call: *Ast.Call, forceInline: bool, t: *Types.Type, dest: IR.Value) {
+    saved := l.Span;
+    setSpan(l, call.Span);
+    defer l.Span = saved;
+    v := lowerCall(l, call, t, forceInline, dest);
+    if v.Kind != .None  store(l, t, dest, v);
+}
+
+// v in a register of type t, for a use without a parameter type (C varargs). A constant goes through a slot.
+typedValue :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> IR.Value {
+    if v.Kind == .Reg || v.Kind == .ProcRef  return v;
+    s := IR.valSlot(tempSlot(l, t));
+    store(l, t, s, v);
+    return load(l, t, s);
+}
+
+lowerOrBranch :: (l: *Lowerer, v: *Ast.OrBranch, resT: *Types.Type) -> IR.Value {
+    x       := lowerExpr(l, v.Expr);
+    xt      := finalType(l, v.Expr);
+    isTuple := xt.Kind == .Tuple;
+    errT    := ifx isTuple then xt.Results[xt.Results.Count - 1] else xt;
+    errVal  := x;
+    if isTuple  errVal = extract(l, errT, xt.Results.Count - 1, x);
+    isErr := lowerIsError(l, errVal, errT);
+
+    errB := addBlock(l);
+    okB  := addBlock(l);
+    brIf(l, isErr, errB, okB);
+
+    l.Block = errB;
+    if v.BranchKind == .OrReturn {
+        results   := currentResults(l);
+        deferBase := currentDeferBase(l);
+        procErrT  := results[results.Count - 1];
+        convErr   := convertValue(l, errVal, errT, procErrT);
+        runDefers(l, deferBase, intConst(1));
+        if !terminated(l) {
+            retVals := newArray(results.Count, IR.Value, TEMP);
+            for i: 0..<results.Count - 1  retVals[i] = IR.valZero();
+            retVals[results.Count - 1] = convErr;
+            emitReturn(l, retVals);
+        }
+    } else {
+        loop := l.Loops[l.Loops.Count - 1];
+        runDefers(l, loop.DeferCount);
+        branchTo(l, loop.BreakTo);
+    }
+
+    l.Block = okB;
+    if !isTuple  return IR.valNone();
+    rem := xt.Results.Count - 1;
+    if rem == 1  return extract(l, xt.Results[0], 0, x);
+    elems := newArray(rem, IR.Value, TEMP);
+    for i: 0..<rem  elems[i] = extract(l, xt.Results[i], i, x);
+    return emit(l, .{ Op = .MakeTuple, Type = resT }, ..elems);
+}
+
+lowerOrElse :: (l: *Lowerer, v: *Ast.OrElse, resT: *Types.Type) -> IR.Value {
+    x       := lowerExpr(l, v.Expr);
+    xt      := finalType(l, v.Expr);
+    valT    := xt.Results[0];
+    errT    := xt.Results[1];
+    val     := extract(l, valT, 0, x);
+    errVal  := extract(l, errT, 1, x);
+    isErr   := lowerIsError(l, errVal, errT);
+    resSlot := IR.valSlot(tempSlot(l, resT));
+
+    errB  := addBlock(l);
+    okB   := addBlock(l);
+    doneB := addBlock(l);
+    brIf(l, isErr, errB, okB);
+
+    l.Block = okB;
+    store(l, valT, resSlot, val);
+    br(l, doneB);
+
+    l.Block = errB;
+    fb := lowerExpr(l, v.Fallback);
+    if !terminated(l) {
+        store(l, valT, resSlot, fb);
+        br(l, doneB);
+    }
+
+    l.Block = doneB;
+    return load(l, resT, resSlot);
+}
+
+// Packs a value of the concrete type from into an Any { Type: *TypeInfo, ValuePointer: *void }.
+packAny :: (l: *Lowerer, v: IR.Value, from: *Types.Type, anyT: *Types.Type) -> IR.Value {
+    tiGlobal := IR.valGlobal(emitTypeInfo(l, from));
+    tiPtrT   := ptrTo(l, l.Checked.Table.TTypeInfo);
+    voidPtr  := ptrTo(l, Types.tVoid);
+
+    valSlot := IR.valSlot(tempSlot(l, from));
+    store(l, from, valSlot, v);
+
+    tiCast  := emit(l, .{ Op = .PtrCast, Type = tiPtrT }, tiGlobal);
+    valCast := emit(l, .{ Op = .PtrCast, Type = voidPtr }, valSlot);
+
+    anySlot := IR.valSlot(tempSlot(l, anyT));
+    tAddr   := fieldAddr(l, tiPtrT, 0, anySlot);
+    vAddr   := fieldAddr(l, voidPtr, 1, anySlot);
+    store(l, tiPtrT, tAddr, tiCast);
+    store(l, voidPtr, vAddr, valCast);
+    return load(l, anyT, anySlot);
+}
+
+// The location of the call at span. In an inlined body it is the outermost call that is not inlined.
+callLocation :: (l: *Lowerer, span: Source.Span) -> IR.Value {
+    return sourceLocation(l, l.P.File, ifx l.InlineFrames.Count > 0 then l.InlineCallSpan else span);
+}
+
+// The absolute path of a file with '/' separators.
+fullPath :: (l: *Lowerer, path: string) -> string {
+    abs := path;
+    if l.Opts.FullPath != null  abs = l.Opts.FullPath(path, TEMP);
+    b: StringBuilder;
+    builderInit(*b, abs.Count, TEMP);
+    for i: 0..<abs.Count {
+        ch := abs[i];
+        builderAppendByte(*b, ifx ch == 92 then cast(u8) 47 else ch); // '\' -> '/'
+    }
+    return builderStringView(*b);
+}
+
+// A SourceCodeLocation value.
+sourceLocation :: (l: *Lowerer, file: *Source.SourceFile, span: Source.Span) -> IR.Value {
+    t  := l.Checked.Table.TSourceCodeLocation;
+    lc := Source.lineCol(file, span.Lo);
+    s  := IR.valSlot(tempSlot(l, t));
+    pa := fieldAddr(l, Types.tString, 0, s);
+    la := fieldAddr(l, Types.tS64, 1, s);
+    ca := fieldAddr(l, Types.tS64, 2, s);
+    store(l, Types.tString, pa, strValue(l, fullPath(l, file.Path)));
+    store(l, Types.tS64, la, intConst(lc.Line));
+    store(l, Types.tS64, ca, intConst(lc.Col));
+    return load(l, t, s);
+}
+
+lowerCompilerReport :: (l: *Lowerer, v: *Ast.Call) {
+    t       := l.Checked.Table.TSourceCodeLocation;
+    message := lowerExpr(l, v.Args[0]);
+    loc     := ifx v.Args.Count == 2 then lowerExpr(l, v.Args[1]) else callLocation(l, v.Span);
+    s       := IR.valSlot(tempSlot(l, t));
+    store(l, t, s, loc);
+    path    := load(l, Types.tString, fieldAddr(l, Types.tString, 0, s));
+    line    := load(l, Types.tS64, fieldAddr(l, Types.tS64, 1, s));
+    col     := load(l, Types.tS64, fieldAddr(l, Types.tS64, 2, s));
+    emit(l, .{ Op = .CompilerReport, Type = Types.tVoid }, message, path, line, col);
+}
+
+// A #code with #unquote: each value and the result go through a slot.
+lowerQuote :: (l: *Lowerer, d: *Ast.Directive) -> IR.Value {
+    h, _ := HM.get(l.Checked.Quotes, d);
+    code := l.Checked.Codes[cast(s64) h - 1];
+    args := newArray(code.Unquotes.Count + 1, IR.Value, TEMP);
+    for u, i: code.Unquotes {
+        arg := u.Args[0];
+        if arg.Kind == .Spread  arg = (cast(*Ast.Spread) arg).Expr;
+        ut := code.UnquoteTypes[i];
+        s  := IR.valSlot(tempSlot(l, ut));
+        store(l, ut, s, lowerExpr(l, arg));
+        args[i] = s;
+    }
+    result := IR.valSlot(tempSlot(l, Types.tCode));
+    args[args.Count - 1] = result;
+    emit(l, .{ Op = .CodeQuote, Type = Types.tVoid, Index = cast(s64) h }, ..args);
+    return load(l, Types.tCode, result);
+}
+
+// A call of a #compiler procedure: each argument and the result go through a slot.
+lowerCompilerCall :: (l: *Lowerer, v: *Ast.Call, info: *Check.ProcInfo, fields: [] *Ast.Field, t: *Types.Type) -> IR.Value {
+    pt   := info.Type;
+    vals := newArray(pt.Params.Count, IR.Value, TEMP);
+    plan, _ := HM.get(l.Checked.CallPlans, v);
+    for ev: plan.Evals  vals[ev.ParamIndex] = lowerExpr(l, ev.Expr);
+    for pi: plan.Defaults {
+        vals[pi] = lowerDefaultArg(l, *v.Base, fields[pi].DefaultValue, pt.Params[pi]);
+    }
+    hasResult := t != null && t != Types.tVoid;
+    resTypes: [] *Types.Type;
+    if hasResult {
+        if t.Kind == .Tuple {
+            resTypes = t.Results;
+        } else {
+            resTypes = newArray(1, *Types.Type, TEMP);
+            resTypes[0] = t;
+        }
+    }
+    args := newArray(pt.Params.Count + resTypes.Count, IR.Value, TEMP);
+    for val, i: vals {
+        s := IR.valSlot(tempSlot(l, pt.Params[i]));
+        store(l, pt.Params[i], s, val);
+        args[i] = s;
+    }
+    resSlots := newArray(resTypes.Count, IR.Value, TEMP);
+    for rt, i: resTypes {
+        s := IR.valSlot(tempSlot(l, rt));
+        resSlots[i] = s;
+        args[pt.Params.Count + i] = s;
+    }
+    emit(l, .{ Op = .CompilerCall, Type = Types.tVoid, Index = cast(s64) info.CompilerProc }, ..args);
+    if !hasResult  return IR.valNone();
+    if t.Kind != .Tuple  return load(l, t, resSlots[0]);
+    resVals := newArray(resTypes.Count, IR.Value, TEMP);
+    for rt, i: resTypes  resVals[i] = load(l, rt, resSlots[i]);
+    return emit(l, .{ Op = .MakeTuple, Type = t }, ..resVals);
+}
+
+lowerArrayAdd :: (l: *Lowerer, v: *Ast.Call) -> IR.Value {
+    arrPtr := lowerExpr(l, v.Args[0]);
+    arrT   := Types.underlying(finalType(l, v.Args[0])).Elem;
+    elemT  := Types.underlying(arrT).Elem;
+    ptrT   := ptrTo(l, elemT);
+    isRel  := Types.underlying(elemT).Kind == .RelativePtr;
+
+    // The element value is computed before the array grows.
+    hasVal := v.Args.Count == 2;
+    val: IR.Value;
+    if hasVal && !isRel {
+        val = lowerExpr(l, v.Args[1]);
+    } else if hasVal {
+        val = lowerPtrForRel(l, v.Args[1], elemT);
+    }
+
+    cntAddr   := fieldAddr(l, Types.tS64, 1, arrPtr);
+    allocAddr := fieldAddr(l, Types.tS64, 2, arrPtr);
+    cnt       := load(l, Types.tS64, cntAddr);
+    allocated := load(l, Types.tS64, allocAddr);
+    needGrow  := emit(l, .{ Op = .Cmp, Cmp = .GeS, Type = Types.tS64 }, cnt, allocated);
+
+    growB  := addBlock(l);
+    readyB := addBlock(l);
+    brIf(l, needGrow, growB, readyB);
+    l.Block = growB;
+    isZero  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = Types.tS64 }, allocated, intConst(0));
+    capSlot := IR.valSlot(tempSlot(l, Types.tS64));
+    initB   := addBlock(l);
+    dblB    := addBlock(l);
+    resB    := addBlock(l);
+    brIf(l, isZero, initB, dblB);
+    l.Block = initB;
+    store(l, Types.tS64, capSlot, intConst(8));
+    br(l, resB);
+    l.Block = dblB;
+    doubled := emit(l, .{ Op = .Mul, Type = Types.tS64 }, allocated, intConst(2));
+    store(l, Types.tS64, capSlot, doubled);
+    br(l, resB);
+    l.Block = resB;
+    newCap := load(l, Types.tS64, capSlot);
+    growArray(l, arrPtr, arrT, newCap, v.Span);
+    br(l, readyB);
+
+    l.Block = readyB;
+    dataAddr := fieldAddr(l, ptrT, 0, arrPtr);
+    data     := load(l, ptrT, dataAddr);
+    elemAddr := indexAddr(l, elemT, data, cnt);
+    if hasVal {
+        if isRel {
+            storeRelPtr(l, elemAddr, val, elemT);
+        } else {
+            store(l, elemT, elemAddr, val);
+        }
+    } else {
+        store(l, elemT, elemAddr, IR.valZero());
+        if Types.hasDefaultInit(elemT)  emitDefaultFields(l, elemAddr, elemT);
+    }
+    nextCnt := emit(l, .{ Op = .Add, Type = Types.tS64 }, cnt, intConst(1));
+    store(l, Types.tS64, cntAddr, nextCnt);
+    return ifx hasVal then IR.valNone() else elemAddr;
+}
+
+// Grows the dynamic array of type arrT at arrPtr to capacity elements.
+growArray :: (l: *Lowerer, arrPtr: IR.Value, arrT: *Types.Type, capacity: IR.Value, span: Source.Span) {
+    elem := Types.underlying(arrT).Elem;
+    args := [3] IR.Value.[ capacity, intConst(elem.Size), intConst(ifx elem.Align > 1 then elem.Align else 1) ];
+    callArrayProc(l, l.Checked.GrowArray, arrPtr, span, args[0..<3]);
+}
+
+// A call of growArray or freeArray of the Memory module: the array, args, the location of span
+// and the context.
+callArrayProc :: (l: *Lowerer, lit: *Ast.ProcLit, arrPtr: IR.Value, span: Source.Span, args: [] IR.Value) {
+    info, _ := HM.get(l.Checked.Lits, lit);
+    pt := info.Type;
+    call: [..] IR.Value;
+    call.Allocator = TEMP;
+    arrayAdd(*call, IR.valProc(procRef(l, lit)));
+    arrayAdd(*call, emit(l, .{ Op = .PtrCast, Type = pt.Params[0] }, arrPtr));
+    for a: args  arrayAdd(*call, a);
+    arrayAdd(*call, callLocation(l, span));
+    for pi: 0..<pt.Params.Count {
+        if IR.paramByRef(pt, pi) {
+            s := IR.valSlot(tempSlot(l, pt.Params[pi]));
+            store(l, pt.Params[pi], s, call[pi + 1]);
+            call[pi + 1] = s;
+        }
+    }
+    arrayAdd(*call, l.Ctx);
+    emit(l, .{ Op = .Call, Type = Types.tVoid }, ..call[0..<call.Count]);
+}
+
+// A call of an atomic built-in. t is the type of the call.
+lowerAtomic :: (l: *Lowerer, v: *Ast.Call, b: Check.Builtin, t: *Types.Type) -> IR.Value {
+    info, _ := HM.get(l.Checked.AtomicCalls, v);
+    if b == .AtomicFence || b == .AtomicSignalFence {
+        emit(l, .{ Op = .Fence, Order = info.Order, Index = ifx b == .AtomicSignalFence then 1 else 0 });
+        return IR.valNone();
+    }
+    if b == .CpuRelax {
+        emit(l, .{ Op = .CpuRelax });
+        return IR.valNone();
+    }
+    addr := lowerExpr(l, v.Args[0]);
+    if b == .AtomicLoad  return emit(l, .{ Op = .AtomicLoad, Type = info.Type, Order = info.Order }, addr);
+    if b == .AtomicStore {
+        val := lowerExpr(l, v.Args[1]);
+        emit(l, .{ Op = .AtomicStore, Type = info.Type, Order = info.Order }, addr, val);
+        return IR.valNone();
+    }
+    if b == .AtomicCompareExchange || b == .AtomicCompareExchangeWeak {
+        expected := lowerExpr(l, v.Args[1]);
+        desired  := lowerExpr(l, v.Args[2]);
+        index    := cast(s64) info.FailOrder;
+        if b == .AtomicCompareExchangeWeak  index |= IR.CMPXCHG_WEAK;
+        return emit(l, .{ Op = .AtomicCmpxchg, Type = t, Order = info.Order, Index = index }, addr, expected, desired);
+    }
+    aop: IR.AtomicOp;
+    if b == {
+        case .AtomicExchange;       aop = .Xchg;
+        case .AtomicAdd;            aop = .Add;
+        case .AtomicSub;            aop = .Sub;
+        case .AtomicAnd;            aop = .And;
+        case .AtomicOr;             aop = .Or;
+        case .AtomicXor;            aop = .Xor;
+        case .AtomicNand;           aop = .Nand;
+        case .AtomicMin;            aop = .Min;
+        case .AtomicMax;            aop = .Max;
+        case .AtomicIncrementWrap;  aop = .IncWrap;
+        case .AtomicDecrementWrap;  aop = .DecWrap;
+    }
+    val := lowerExpr(l, v.Args[1]);
+    return emit(l, .{ Op = .AtomicRMW, Type = info.Type, Order = info.Order, Index = cast(s64) aop }, addr, val);
+}
+
+lowerMathIntrinsic :: (l: *Lowerer, v: *Ast.Call, b: Check.Builtin, t: *Types.Type) -> IR.Value {
+    op: IR.Op;
+    if b == {
+        case .MathSqrt;   op = .MathSqrt;
+        case .MathFloor;  op = .MathFloor;
+        case .MathCeil;   op = .MathCeil;
+        case .MathTrunc;  op = .MathTrunc;
+        case .MathRound;  op = .MathRound;
+        case .MathAbs;    op = .MathAbs;
+        case .MathFma;    op = .MathFma;
+    }
+    if op == .MathFma {
+        a := lowerExpr(l, v.Args[0]);
+        x := lowerExpr(l, v.Args[1]);
+        c := lowerExpr(l, v.Args[2]);
+        return emit(l, .{ Op = .MathFma, Type = t }, a, x, c);
+    }
+    return emit(l, .{ Op = op, Type = t }, lowerExpr(l, v.Args[0]));
+}
+
+lowerArrayPop :: (l: *Lowerer, v: *Ast.Call, elemT: *Types.Type) -> IR.Value {
+    arrPtr  := lowerExpr(l, v.Args[0]);
+    ptrT    := ptrTo(l, elemT);
+    cntAddr := fieldAddr(l, Types.tS64, 1, arrPtr);
+    cnt     := load(l, Types.tS64, cntAddr);
+    newCnt  := emit(l, .{ Op = .Sub, Type = Types.tS64 }, cnt, intConst(1));
+    if !l.NoBoundsCheck  emit(l, .{ Op = .BoundsCheck, Type = Types.tS64 }, newCnt, cnt);
+    store(l, Types.tS64, cntAddr, newCnt);
+    dataAddr := fieldAddr(l, ptrT, 0, arrPtr);
+    data     := load(l, ptrT, dataAddr);
+    elemAddr := indexAddr(l, elemT, data, newCnt);
+    return load(l, elemT, elemAddr);
+}

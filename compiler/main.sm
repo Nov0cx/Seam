@@ -7,6 +7,8 @@ Lexer   :: #import "Lexer";
 Ast     :: #import "Ast";
 Parser  :: #import "Parser";
 Check   :: #import "Check";
+IR      :: #import "IR";
+Lower   :: #import "Lower";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
 
@@ -20,6 +22,8 @@ commands:
     typecheck <file>    parse and type check a program
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     expand <file>       print a program or interface (.smi) after #insert and macros
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    ir <file>           print the Seam IR of a program and verify it
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     explain-call <file> <name>
                         explain overload resolution, polymorph inference and #modify for each call of <name>
@@ -150,7 +154,7 @@ runDriver :: () -> s32 {
         checked := checkFiles(opts.Path, *diags, *timings, arenaAlloc);
         if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
         if !checked  return 1;
-    } else if command == "typecheck" || command == "expand" || command == "explain-call" {
+    } else if command == "typecheck" || command == "expand" || command == "explain-call" || command == "ir" {
         pargs, ok := parseProgramArgs(command, args[2..<args.Count], command == "explain-call", arenaAlloc);
         if !ok  return 2;
         timings.Enabled = pargs.Timings;
@@ -179,6 +183,17 @@ runDriver :: () -> s32 {
                 builderInit(*eb, file.Text.Count * 2 + 64, arenaAlloc);
                 Check.writeExpanded(*eb, checked.Root, checked);
                 writeStdout(builderStringView(*eb));
+            } else if command == "ir" && diags.ErrorCount == 0 {
+                m: IR.Module;
+                IR.init(*m, file, arenaAlloc);
+                defer IR.destroy(*m);
+                Lower.lowerFile(*m, checked, .{ FullPath = absolutePath });
+                writeStdout(IR.toString(*m, arenaAlloc));
+                verifyErr, valid := IR.verify(*m, arenaAlloc);
+                if !valid {
+                    eprint("error: the IR is not valid:\n%", verifyErr);
+                    return 1;
+                }
             } else if command == "explain-call" {
                 eb: StringBuilder;
                 builderInit(*eb, 256, arenaAlloc);
@@ -416,9 +431,18 @@ writeTimings :: (t: *Timings) {
     CP_UTF8 :: cast(u32) 65001;
 
     GetCommandLineW     :: () -> *u16 #foreign KERNEL32;
+    GetFullPathNameA    :: (fileName: *u8, bufferLength: u32, buffer: *u8, filePart: **u8) -> u32 #foreign KERNEL32;
     CommandLineToArgvW  :: (cmdLine: *u16, numArgs: *s32) -> **u16 #foreign SHELL32;
     LocalFree           :: (mem: *void) -> *void #foreign KERNEL32;
     WideCharToMultiByte :: (codePage: u32, flags: u32, wideStr: *u16, wideLen: s32, multiByteStr: *u8, cbMultiByte: s32, defaultChar: *u8, usedDefaultChar: *s32) -> s32 #foreign KERNEL32;
+
+    // The absolute form of path. path when the OS cannot give it.
+    absolutePath :: (path: string, allocator: Allocator) -> string {
+        buf := newArray(4096, u8, TEMP);
+        n := GetFullPathNameA(tempCString(path), 4096, buf.Data, null);
+        if n == 0 || n >= 4096  return Check.cloneString(path, allocator);
+        return Check.cloneString(cast(string) buf[0..<cast(s64) n], allocator);
+    }
 
     getCommandLineArgs :: (allocator: Allocator) -> [] string {
         argc: s32 = 0;
@@ -456,6 +480,16 @@ writeTimings :: (t: *Timings) {
     cOpen  :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
     cRead  :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
     cClose :: (fd: s32) -> s32 #foreign LIBC "close";
+    cRealpath :: (path: *u8, resolved: *u8) -> *u8 #foreign LIBC "realpath";
+
+    // The absolute form of path. path when the OS cannot give it.
+    absolutePath :: (path: string, allocator: Allocator) -> string {
+        buf := newArray(4096, u8, TEMP);
+        if cRealpath(tempCString(path), buf.Data) == null  return Check.cloneString(path, allocator);
+        n: s64 = 0;
+        for buf[n] != 0  n += 1;
+        return Check.cloneString(cast(string) buf[0..<n], allocator);
+    }
 
     getCommandLineArgs :: (allocator: Allocator) -> [] string {
         fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY);
