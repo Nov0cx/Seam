@@ -152,7 +152,7 @@ The rewrite is not a line-by-line syntax copy of Odin. Translate the proven algo
 | --- | --- | --- |
 | Build and tests | `Compiler`, `Testing` | `compiler/Build.sm` builds the compiler, collects `@test` unit tests and runs interface conformance tests |
 | Memory | `Prelude/Memory` | `VirtualArena` and `Arena` per phase or work unit; `withAllocator` and `withTempMark` macros; `TrackingAllocator` in debug builds |
-| Strings and CLI | `Core`, `Utf8` | `StringBuilder`, `print`, `tprint`, `assert`, `log`, `CLI` for driver flags, `Utf8` for lexing and string validation |
+| Strings and CLI | `Core`, `Strings` | `StringBuilder`, `print`, `tprint`, `assert`, `log`, `CLI` for driver flags, `Strings` for lexing, UTF-8 and string helpers |
 | Files and time | `FileSystem`, `Clock` | Pass `FileSystem` and `Clock` as interface parameters (`OS` in the CLI, `Memory` and `Fixed` in unit tests for deterministic tests without disk IO) |
 | Tables and maps | `HashMap`, `SOA` | `HashMap` (`SwissSWAR`) for type interning, scopes, symbol tables and caches; `SOA` for hot dense tables (tokens, IR instructions) where it improves layout |
 | Backends | `Backend.smi` | Interface with an `LLVM` impl in stage C; stage E adds the `Seam` impl |
@@ -370,7 +370,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 
 ### More modules
 
-- [ ] Strings
+- [x] `Strings` (zlib): search, compare, trim, `cut`, `split` and `splitLines` iteration, `join`, `repeat`, `replaceAll`, ASCII case, integer parsing; `Utf8` moved into `Strings`; the compiler uses it instead of its own string helpers
 - [ ] Image loading library (like `stb_image`)
 - [ ] 3D object loader for `obj`, `gltf`, `glb`, `fbx`
 - [ ] Format parsers (`json`, `ini`, `xml`)

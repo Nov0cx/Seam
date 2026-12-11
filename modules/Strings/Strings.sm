@@ -1,0 +1,366 @@
+// Strings module: ASCII byte classes, search, compare, trim, split, case, replace, integer parsing
+// and UTF-8 (zlib license, see LICENSE-ZLIB).
+// The procedures outside utf8.sm work on bytes.
+// Procedures that return a string without an allocator return a slice of their input.
+
+#load "utf8.sm";
+
+isSpace :: (c: u8) -> bool {
+    return c == 32 || (c >= 9 && c <= 13); // ' ', '\t', '\n', '\v', '\f', '\r'
+}
+
+isDigit :: (c: u8) -> bool { return c >= 48 && c <= 57; }
+isUpper :: (c: u8) -> bool { return c >= 65 && c <= 90; }
+isLower :: (c: u8) -> bool { return c >= 97 && c <= 122; }
+isAlpha :: (c: u8) -> bool { return isUpper(c) || isLower(c); }
+isAlnum :: (c: u8) -> bool { return isAlpha(c) || isDigit(c); }
+
+isHexDigit :: (c: u8) -> bool {
+    return isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+toUpper :: (c: u8) -> u8 { return ifx isLower(c) then c - 32 else c; }
+toLower :: (c: u8) -> u8 { return ifx isUpper(c) then c + 32 else c; }
+
+startsWith :: (s: string, prefix: string) -> bool {
+    return s.Count >= prefix.Count && s[0..<prefix.Count] == prefix;
+}
+
+endsWith :: (s: string, suffix: string) -> bool {
+    return s.Count >= suffix.Count && s[s.Count - suffix.Count..<s.Count] == suffix;
+}
+
+// Returns the byte offset of the first c in s, or -1.
+indexOf :: (s: string, c: u8) -> s64 {
+    for i: 0..<s.Count {
+        if s[i] == c  return i;
+    }
+    return -1;
+}
+
+// Returns the byte offset of the first sub in s, or -1. An empty sub is found at 0.
+indexOf :: (s: string, sub: string) -> s64 {
+    if sub.Count == 0  return 0;
+    first := sub[0];
+    last := s.Count - sub.Count;
+    for i: 0..=last {
+        if s[i] == first && s[i..<i + sub.Count] == sub  return i;
+    }
+    return -1;
+}
+
+// Returns the byte offset of the last c in s, or -1.
+lastIndexOf :: (s: string, c: u8) -> s64 {
+    for < i: 0..<s.Count {
+        if s[i] == c  return i;
+    }
+    return -1;
+}
+
+// Returns the byte offset of the last sub in s, or -1. An empty sub is found at s.Count.
+lastIndexOf :: (s: string, sub: string) -> s64 {
+    if sub.Count == 0  return s.Count;
+    first := sub[0];
+    for < i: 0..=s.Count - sub.Count {
+        if s[i] == first && s[i..<i + sub.Count] == sub  return i;
+    }
+    return -1;
+}
+
+// Returns the byte offset of the first byte of s that is in chars, or -1.
+indexOfAny :: (s: string, chars: string) -> s64 {
+    for i: 0..<s.Count {
+        if indexOf(chars, s[i]) >= 0  return i;
+    }
+    return -1;
+}
+
+contains :: (s: string, c: u8) -> bool { return indexOf(s, c) >= 0; }
+contains :: (s: string, sub: string) -> bool { return indexOf(s, sub) >= 0; }
+
+// Returns the number of non-overlapping sub in s. An empty sub gives 0.
+countOf :: (s: string, sub: string) -> s64 {
+    if sub.Count == 0  return 0;
+    n: s64 = 0;
+    pos: s64 = 0;
+    i := indexOf(s, sub);
+    for i >= 0 {
+        n += 1;
+        pos += i + sub.Count;
+        i = indexOf(s[pos..<s.Count], sub);
+    }
+    return n;
+}
+
+// Returns -1, 0 or 1 when a is less than, equal to or greater than b in byte order.
+compare :: (a: string, b: string) -> s64 {
+    if a == b  return 0;
+    return ifx a < b then -1 else 1;
+}
+
+// Compares with ASCII letters folded to lower case.
+equalsIgnoreCase :: (a: string, b: string) -> bool {
+    if a.Count != b.Count  return false;
+    for i: 0..<a.Count {
+        if toLower(a[i]) != toLower(b[i])  return false;
+    }
+    return true;
+}
+
+trimLeftSpace :: (s: string) -> string {
+    lo: s64 = 0;
+    for lo < s.Count && isSpace(s[lo])  lo += 1;
+    return s[lo..<s.Count];
+}
+
+trimRightSpace :: (s: string) -> string {
+    hi := s.Count;
+    for hi > 0 && isSpace(s[hi - 1])  hi -= 1;
+    return s[0..<hi];
+}
+
+trimSpace :: (s: string) -> string {
+    return trimRightSpace(trimLeftSpace(s));
+}
+
+// Removes the leading bytes of s that are in cutset.
+trimLeft :: (s: string, cutset: string) -> string {
+    lo: s64 = 0;
+    for lo < s.Count && contains(cutset, s[lo])  lo += 1;
+    return s[lo..<s.Count];
+}
+
+// Removes the trailing bytes of s that are in cutset.
+trimRight :: (s: string, cutset: string) -> string {
+    hi := s.Count;
+    for hi > 0 && contains(cutset, s[hi - 1])  hi -= 1;
+    return s[0..<hi];
+}
+
+trim :: (s: string, cutset: string) -> string {
+    return trimRight(trimLeft(s, cutset), cutset);
+}
+
+// Removes prefix once when s starts with it.
+trimPrefix :: (s: string, prefix: string) -> string {
+    if startsWith(s, prefix)  return s[prefix.Count..<s.Count];
+    return s;
+}
+
+// Removes suffix once when s ends with it.
+trimSuffix :: (s: string, suffix: string) -> string {
+    if endsWith(s, suffix)  return s[0..<s.Count - suffix.Count];
+    return s;
+}
+
+// Splits s at the first sep. When sep is not found, returns (s, "", false).
+cut :: (s: string, sep: string) -> before: string, after: string, found: bool {
+    i := indexOf(s, sep);
+    if i < 0  return s, "", false;
+    return s[0..<i], s[i + sep.Count..<s.Count], true;
+}
+
+// Splits s at the last sep. When sep is not found, returns (s, "", false).
+cutLast :: (s: string, sep: string) -> before: string, after: string, found: bool {
+    i := lastIndexOf(s, sep);
+    if i < 0  return s, "", false;
+    return s[0..<i], s[i + sep.Count..<s.Count], true;
+}
+
+// Iterates the parts of Text between Sep. n separators give n + 1 parts.
+// An empty Sep gives Text as one part.
+SplitIter :: struct {
+    Text:   string;
+    Sep:    string;
+    Offset: s64;
+    Done:   bool;
+}
+
+// Iterate with splitNext, or with a for loop:
+//   for part, partIndex: split(s, ",") { ... }
+split :: (s: string, sep: string) -> SplitIter {
+    return .{ Text = s, Sep = sep };
+}
+
+splitNext :: (it: *SplitIter) -> part: string, ok: bool {
+    if it.Done  return "", false;
+    rest := it.Text[it.Offset..<it.Text.Count];
+    i := ifx it.Sep.Count > 0 then indexOf(rest, it.Sep) else -1;
+    if i < 0 {
+        it.Done = true;
+        return rest, true;
+    }
+    it.Offset += i + it.Sep.Count;
+    return rest[0..<i], true;
+}
+
+forExpansion :: (sp: SplitIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "Strings.split supports only forward iteration by value";
+    iter := sp;
+    index: s64 = 0;
+    for true {
+        part, ok := splitNext(*iter);
+        if !ok  break;
+        `it := part;
+        `itIndex := index;
+        index += 1;
+        #insert body;
+    }
+}
+
+// Iterates the lines of Text. A line ends at '\n'; a '\r' before it is removed.
+// A '\n' at the end of Text does not start an empty last line.
+LineIter :: struct {
+    Text:   string;
+    Offset: s64;
+}
+
+// Iterate with lineNext, or with a for loop:
+//   for line, lineIndex: splitLines(s) { ... }
+splitLines :: (s: string) -> LineIter {
+    return .{ Text = s };
+}
+
+lineNext :: (it: *LineIter) -> line: string, ok: bool {
+    if it.Offset >= it.Text.Count  return "", false;
+    rest := it.Text[it.Offset..<it.Text.Count];
+    i := indexOf(rest, cast(u8) 10); // '\n'
+    line := rest;
+    if i < 0 {
+        it.Offset = it.Text.Count;
+    } else {
+        line = rest[0..<i];
+        it.Offset += i + 1;
+    }
+    return trimSuffix(line, "\r"), true;
+}
+
+forExpansion :: (ls: LineIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "Strings.splitLines supports only forward iteration by value";
+    iter := ls;
+    index: s64 = 0;
+    for true {
+        line, ok := lineNext(*iter);
+        if !ok  break;
+        `it := line;
+        `itIndex := index;
+        index += 1;
+        #insert body;
+    }
+}
+
+// Returns the parts of s between sep as slices of s. Only the slice array is allocated.
+splitAll :: (s: string, sep: string, allocator := context.Allocator) -> [] string {
+    n := ifx sep.Count > 0 then countOf(s, sep) + 1 else 1;
+    parts := newArray(n, string, allocator);
+    for part, i: split(s, sep)  parts[i] = part;
+    return parts;
+}
+
+clone :: (s: string, allocator := context.Allocator) -> string {
+    if s.Count == 0  return "";
+    bytes := newArray(s.Count, u8, allocator);
+    copyMemory(bytes.Data, s.Data, s.Count);
+    return cast(string) bytes;
+}
+
+// Returns the parts with sep between each two parts.
+join :: (parts: [] string, sep: string, allocator := context.Allocator) -> string {
+    if parts.Count == 0  return "";
+    total := sep.Count * (parts.Count - 1);
+    for p: parts  total += p.Count;
+    if total == 0  return "";
+    bytes := newArray(total, u8, allocator);
+    pos: s64 = 0;
+    for p, i: parts {
+        if i > 0 {
+            copyMemory(bytes.Data + pos, sep.Data, sep.Count);
+            pos += sep.Count;
+        }
+        copyMemory(bytes.Data + pos, p.Data, p.Count);
+        pos += p.Count;
+    }
+    return cast(string) bytes;
+}
+
+// Returns s n times. n <= 0 gives "".
+repeat :: (s: string, n: s64, allocator := context.Allocator) -> string {
+    if n <= 0 || s.Count == 0  return "";
+    bytes := newArray(s.Count * n, u8, allocator);
+    for i: 0..<n  copyMemory(bytes.Data + i * s.Count, s.Data, s.Count);
+    return cast(string) bytes;
+}
+
+// Returns a copy of s with each non-overlapping old replaced by replacement.
+// An empty old gives a copy of s.
+replaceAll :: (s: string, old: string, replacement: string, allocator := context.Allocator) -> string {
+    n := countOf(s, old);
+    if n == 0  return clone(s, allocator);
+    total := s.Count + n * (replacement.Count - old.Count);
+    if total == 0  return "";
+    bytes := newArray(total, u8, allocator);
+    pos: s64 = 0;
+    src: s64 = 0;
+    for true {
+        i := indexOf(s[src..<s.Count], old);
+        if i < 0  break;
+        copyMemory(bytes.Data + pos, s.Data + src, i);
+        pos += i;
+        copyMemory(bytes.Data + pos, replacement.Data, replacement.Count);
+        pos += replacement.Count;
+        src += i + old.Count;
+    }
+    copyMemory(bytes.Data + pos, s.Data + src, s.Count - src);
+    return cast(string) bytes;
+}
+
+// Returns a copy of s with ASCII letters in upper case.
+toUpper :: (s: string, allocator := context.Allocator) -> string {
+    if s.Count == 0  return "";
+    bytes := newArray(s.Count, u8, allocator);
+    for i: 0..<s.Count  bytes[i] = toUpper(s[i]);
+    return cast(string) bytes;
+}
+
+// Returns a copy of s with ASCII letters in lower case.
+toLower :: (s: string, allocator := context.Allocator) -> string {
+    if s.Count == 0  return "";
+    bytes := newArray(s.Count, u8, allocator);
+    for i: 0..<s.Count  bytes[i] = toLower(s[i]);
+    return cast(string) bytes;
+}
+
+// Parses digits in base 2 to 36 ('a' to 'z' or 'A' to 'Z' for 10 to 35).
+// Returns (0, false) for an empty string, a byte that is not a digit in base, or overflow.
+parseU64 :: (s: string, base: u64 = 10) -> value: u64, ok: bool {
+    if s.Count == 0 || base < 2 || base > 36  return 0, false;
+    value: u64 = 0;
+    for c: cast([] u8) s {
+        d: u64 = 36;
+        if isDigit(c)       d = cast(u64) (c - 48);
+        else if isLower(c)  d = cast(u64) (c - 87);
+        else if isUpper(c)  d = cast(u64) (c - 55);
+        if d >= base  return 0, false;
+        if value > (0xFFFF_FFFF_FFFF_FFFF - d) / base  return 0, false;
+        value = value * base + d;
+    }
+    return value, true;
+}
+
+// Parses an optional '+' or '-' and digits as parseU64 does.
+parseS64 :: (s: string, base: u64 = 10) -> value: s64, ok: bool {
+    neg := false;
+    digits := s;
+    if s.Count > 0 && (s[0] == 45 || s[0] == 43) { // '-', '+'
+        neg = s[0] == 45;
+        digits = s[1..<s.Count];
+    }
+    u, ok := parseU64(digits, base);
+    if !ok  return 0, false;
+    if neg {
+        if u > 0x8000_0000_0000_0000  return 0, false;
+        return cast(s64) (0 - u), true;
+    }
+    if u > 0x7FFF_FFFF_FFFF_FFFF  return 0, false;
+    return cast(s64) u, true;
+}

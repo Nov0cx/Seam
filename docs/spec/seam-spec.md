@@ -522,7 +522,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 | `Prelude/Memory` | Prelude | `Allocator`, `HEAP`, `Arena`, `VirtualArena`, `TEMP`, `TrackingAllocator`, `withAllocator`, `withTempMark`, `pushAllocator` |
 | `Prelude/Rand` | Prelude | Per-thread `context.RandomState` and deterministic PRNG |
 | `Core` | Module | `print`, `tprint`, `sprint`, `aprint`, `StringBuilder`, `typeToString`, `assert`, `log`, `logError`, `CLI` |
-| `Utf8` | Module | UTF-8 decode, encode, validation, codepoint iteration |
+| `Strings` | Module | ASCII byte classes, search, compare, trim, `cut`, `split` and `splitLines` iteration, `join`, `replaceAll`, case, integer parsing; UTF-8 decode, encode, validation, codepoint iteration |
 | `Math` | Module | Scalar math (`#intrinsic` ops), `Vec2`/`Vec3`/`Vec4`, `Mat2`/`Mat3`/`Mat4`, `Complex`, `Quat` |
 | `Thread` | Module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once`, atomic `#intrinsic` operations |
 | `OSMemory` | Interface | Page-level virtual memory (`win32`, `posix`) |
