@@ -227,7 +227,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - [x] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#creates`/`#destroys`/`#borrows`, `#where`/`#exists`, `#signature`, `checkAllImplementations`
      - [x] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`
      - [x] Compile-time tooling: `seam expand`, `seam explain-call`, expansion-chain diagnostics
-   - [ ] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/` (72/72 non-`#run` `tests/run/` pass; 59/59 non-`#run` `tests/error/` match exit code; remaining `#run` tests await VM and remaining `tests/error/` golden wording diffs)
+   - [ ] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/` (the diagnostics of all 72 non-`#run` `tests/run/` and all 60 non-`#run` `tests/error/` match `compiler-bootstrap`; `seam typecheck compiler/main.sm` reports only `#run` errors; the 33 `tests/run/` and 12 `tests/error/` tests with `#run` or `#modify` await the VM)
 
 5. **Seam IR and lowering**
    - [x] Port `IR` (`ir/`, ~2,820 lines): module, procedures, slots, blocks, typed registers, data globals with relocations, verifier and text printer
