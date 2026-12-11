@@ -1,0 +1,200 @@
+// Calls of #foreign procedures through libffi (Apache 2.0 license, see LICENSE).
+
+// The handles that GetStdHandle gives for the output and the error output of the program.
+STDOUT_HANDLE :: cast(u64) 0xFFFF_FFFF_FFFF_FFF5;
+STDERR_HANDLE :: cast(u64) 0xFFFF_FFFF_FFFF_FFF4;
+
+// Calls the #foreign procedure ref from the instruction ip of frame f. argTypes is the type of each
+// argument, ops the result count word of the call. The machine runs the C functions that write to
+// the output, stop the process or start a thread itself.
+callForeign :: (vm: *Machine, f: *u8, ip: *u32, ref: IR.ProcRef, argTypes: [] *Types.Type, ops: *u32) -> bool {
+    callee := vm.M.Procs[cast(s64) ref];
+    name := callee.CName;
+    nRes := cast(s64) ops.*;
+    nArg := cast(s64) (ops + 1).*;
+    args := ops + 2 + nRes;
+    dst  := ifx nRes > 0 then (ops + 2).* else NO_OFFSET;
+    if name == {
+        case "CreateThread", "_beginthreadex", "pthread_create";
+            return trap(vm, f, ip, "threads cannot be started in #run ('%')", name);
+        case "GetStdHandle";
+            if nArg == 1 {
+                which := rd(f, args.*) & 0xFFFF_FFFF;
+                if which == 0xFFFF_FFF5 || which == 0xFFFF_FFF4 {
+                    if dst != NO_OFFSET  wr(f, dst, ifx which == 0xFFFF_FFF5 then STDOUT_HANDLE else STDERR_HANDLE);
+                    return true;
+                }
+            }
+        case "WriteFile";
+            if nArg == 5 {
+                handle := rd(f, args.*);
+                if handle == STDOUT_HANDLE || handle == STDERR_HANDLE {
+                    count := rd(f, (args + 2).*) & 0xFFFF_FFFF;
+                    writeOutput(vm, handle == STDOUT_HANDLE, rd(f, (args + 1).*), cast(s64) count);
+                    written := rd(f, (args + 3).*);
+                    if written != 0 {
+                        (cast(*u32) written).* = cast(u32) count;
+                    }
+                    if dst != NO_OFFSET  wr(f, dst, 1);
+                    return true;
+                }
+            }
+        case "write";
+            if nArg == 3 {
+                fd := rd(f, args.*) & 0xFFFF_FFFF;
+                if fd == 1 || fd == 2 {
+                    count := rd(f, (args + 2).*);
+                    writeOutput(vm, fd == 1, rd(f, (args + 1).*), cast(s64) count);
+                    if dst != NO_OFFSET  wr(f, dst, count);
+                    return true;
+                }
+            }
+        case "ExitProcess", "exit";
+            code: u64 = 0;
+            if nArg >= 1  code = rd(f, args.*) & 0xFFFF_FFFF;
+            return trap(vm, f, ip, "process exited with code %", code);
+    }
+
+    i := cast(s64) ref;
+    for vm.ForeignFns.Count <= i  arrayAdd(*vm.ForeignFns, null);
+    fn := vm.ForeignFns[i];
+    if fn == null {
+        r := vm.Opts.Resolver;
+        if r.Resolve == null {
+            return trap(vm, f, ip, "cannot call the #foreign procedure '%': this interpreter has no C functions", name);
+        }
+        err: string;
+        fn, err = r.Resolve(r.Data, vm.M, callee);
+        if fn == null  return trap(vm, f, ip, "cannot call the #foreign procedure '%': %", name, err);
+        vm.ForeignFns[i] = fn;
+        known := false;
+        for vm.ForeignNames  if it == name  known = true;
+        if !known  arrayAdd(*vm.ForeignNames, name);
+    }
+
+    mark := tempMark();
+    defer tempRewind(mark);
+    pt := Types.underlying(callee.Type);
+    atypes  := newArray(nArg, *FFI.Type, TEMP);
+    avalues := newArray(nArg, *void, TEMP);
+    for k: 0..<nArg {
+        t := argTypes[k];
+        src := (args + k).*;
+        if Types.underlying(t).Kind == .Proc && src != NO_OFFSET && rd(f, src) != 0 {
+            return trap(vm, f, ip, "a Seam procedure cannot be passed to the C function '%' in #run", name);
+        }
+        ft, msg := ffiTypeOf(t);
+        if ft == null {
+            return trap(vm, f, ip, "cannot pass % to the C function '%' in #run: %", Types.toString(t, TEMP), name, msg);
+        }
+        atypes[k] = ft;
+        size := Math.max(t.Size, cast(s64) FFI.ARG_SIZE);
+        buf := cast(*u8) alloc(size, 16, TEMP);
+        zeroBytes(buf, size);
+        if src != NO_OFFSET  copyBytes(buf, f + src, ifx isAggregate(t) then t.Size else 8);
+        avalues[k] = buf;
+    }
+
+    rt := Types.tVoid;
+    if pt.Results.Count == 1  rt = pt.Results[0];
+    rtype, msg := ffiTypeOf(rt);
+    if rtype == null {
+        return trap(vm, f, ip, "cannot return % from the C function '%' in #run: %", Types.toString(rt, TEMP), name, msg);
+    }
+    cif: FFI.CIF;
+    status: FFI.Status;
+    if pt.CVariadic  status = FFI.prepCIFVar(*cif, FFI.DEFAULT_ABI, cast(u32) pt.Params.Count, cast(u32) nArg, rtype, atypes.Data);
+    else             status = FFI.prepCIF(*cif, FFI.DEFAULT_ABI, cast(u32) nArg, rtype, atypes.Data);
+    if status != .Ok  return trap(vm, f, ip, "libffi cannot call '%': %", name, status);
+    ret := cast(*u8) alloc(Math.max(rt.Size, cast(s64) FFI.ARG_SIZE), 16, TEMP);
+    FFI.call(*cif, fn, ret, avalues.Data);
+
+    if dst == NO_OFFSET || Types.underlying(rt).Kind == .Void  return true;
+    if isAggregate(rt)  copyBytes(f + dst, ret, rt.Size);
+    else                wr(f, dst, (cast(*u64) ret).* & maskFor(intBase(rt).Size));
+    return true;
+}
+
+#scope_file
+
+writeOutput :: (vm: *Machine, stdout: bool, data: u64, count: s64) {
+    if count <= 0 || data == 0  return;
+    s := cast(string) (cast(*u8) data)[0..<count];
+    if !stdout                   memoryWriteStderr(s);
+    else if vm.Out != null       builderAppend(vm.Out, s);
+}
+
+// The libffi type of t. A struct becomes a list of its scalar fields in order; the #bits fields at
+// one offset are their storage unit. Null and a message for a type that C cannot take.
+ffiTypeOf :: (t: *Types.Type) -> *FFI.Type, string {
+    u := Types.underlying(t);
+    if u.Kind == {
+        case .Void;  return *FFI.typeVoid, "";
+        case .Bool;  return *FFI.typeUint8, "";
+        case .Int, .Enum;
+            b := intBase(u);
+            if b.Size == {
+                case 1;  return ifx b.Signed then *FFI.typeSint8 else *FFI.typeUint8, "";
+                case 2;  return ifx b.Signed then *FFI.typeSint16 else *FFI.typeUint16, "";
+                case 4;  return ifx b.Signed then *FFI.typeSint32 else *FFI.typeUint32, "";
+                case 8;  return ifx b.Signed then *FFI.typeSint64 else *FFI.typeUint64, "";
+            }
+        case .Float;  return ifx u.Size == 4 then *FFI.typeFloat else *FFI.typeDouble, "";
+        case .Pointer, .Proc;  return *FFI.typePointer, "";
+        case .String, .Slice;
+            elems: [..] *FFI.Type;
+            elems.Allocator = TEMP;
+            arrayAdd(*elems, *FFI.typePointer);
+            arrayAdd(*elems, *FFI.typeSint64);
+            return structType(u, elems), "";
+        case .Struct, .Array;
+            elems: [..] *FFI.Type;
+            elems.Allocator = TEMP;
+            msg := flatten(u, *elems);
+            if msg != ""  return null, msg;
+            return structType(u, elems), "";
+        case .Union;
+            return null, "a union has no C calling convention that libffi knows";
+    }
+    return null, "the type has no C form";
+}
+
+structType :: (u: *Types.Type, elems: [..] *FFI.Type) -> *FFI.Type {
+    list := newArray(elems.Count + 1, *FFI.Type, TEMP);
+    for e, i: elems  list[i] = e;
+    ft := new(FFI.Type, TEMP);
+    ft.Size      = cast(u64) u.Size;
+    ft.Alignment = cast(u16) u.Align;
+    ft.Type      = FFI.TYPE_STRUCT;
+    ft.Elements  = list.Data;
+    return ft;
+}
+
+// Appends the scalar members of t, in memory order.
+flatten :: (t: *Types.Type, elems: *[..] *FFI.Type) -> string {
+    u := Types.underlying(t);
+    if u.Kind == .Array {
+        for 0..<u.Len {
+            msg := flatten(u.Elem, elems);
+            if msg != ""  return msg;
+        }
+        return "";
+    }
+    if u.Kind == .Struct {
+        if u.IsAny  return "an Any has no C form";
+        lastBits: s64 = -1;
+        for fl: u.Fields {
+            if fl.BitSize > 0 {
+                if fl.Offset == lastBits  continue;
+                lastBits = fl.Offset;
+            }
+            msg := flatten(fl.Type, elems);
+            if msg != ""  return msg;
+        }
+        return "";
+    }
+    ft, msg := ffiTypeOf(u);
+    if ft == null  return msg;
+    arrayAdd(elems, ft);
+    return "";
+}

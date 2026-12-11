@@ -1,0 +1,771 @@
+// The machine that runs bytecode (Apache 2.0 license, see LICENSE).
+//
+// Globals, string constants, allocations and frames are real host memory, so a pointer is a host
+// address, also for #foreign code. The frames are on one contiguous stack: a call puts a FrameHeader
+// and the frame of the callee after the frame of the caller, and a return moves the top back.
+//
+// Each opcode has one handler procedure. A handler ends with a #tail call of the handler of the next
+// instruction, so a run is one chain of tail calls and the host stack does not grow. A handler
+// returns true when the entry procedure returns, false after a trap.
+
+DEFAULT_MAX_CALL_DEPTH :: 1024;
+
+// The procedure value of the machine allocator, which call puts into context.Allocator. It is no
+// procedure of the module: CallIndirect runs allocatorCall for it.
+MACHINE_ALLOCATOR :: cast(u64) 0xFFFF_FFFF_FFFF_FFFF;
+
+STACK_RESERVE :: 4 * GiB;
+DATA_RESERVE  :: 64 * GiB;
+
+Handler :: #type (vm: *Machine, f: *u8, ip: *u32) -> bool;
+
+OP_COUNT :: cast(s64) Op.FmaF64 + 1;
+
+// Gives the source file with a path, or null.
+FileResolver :: struct {
+    Find: #type (data: *void, path: string) -> *Source.SourceFile;
+    Data: *void;
+}
+
+// Finds the address of the C function of a #foreign procedure. The string is the message when
+// there is none.
+ForeignResolver :: struct {
+    Resolve: #type (data: *void, m: *IR.Module, p: *IR.Proc) -> *void, string;
+    Data:    *void;
+}
+
+// Runs a #compiler procedure. args are the addresses of the arguments, then of the result. Errors
+// go to the machine through callError; the call returns false after one.
+CompilerHandler :: struct {
+    Call: #type (data: *void, vm: *Machine, id: IR.CompilerProc, args: [] u64, span: Source.Span) -> bool;
+    Data: *void;
+}
+
+// Makes the Code value of a #code with #unquote. args are the addresses of the #unquote values,
+// then of the result. The call returns false after an error.
+CodeHandler :: struct {
+    Quote: #type (data: *void, vm: *Machine, template: s64, args: [] u64, span: Source.Span) -> bool;
+    Data:  *void;
+}
+
+Options :: struct {
+    MaxCallDepth: s64;             // 0 uses DEFAULT_MAX_CALL_DEPTH
+    MaxSteps:     s64;             // safepoints: calls, tail calls and backward branches; 0: no limit
+    MaxMemory:    s64;             // bytes of globals, strings and allocations; 0: no limit
+    Resolver:     ForeignResolver; // #foreign calls; without Resolve they are an error
+    Files:        FileResolver;    // the files of compilerReport locations
+    Compiler:     CompilerHandler; // #compiler calls; without Call they are an error
+    Code:         CodeHandler;     // #code with #unquote; without Quote it is an error
+}
+
+// In front of each frame. The frame starts at the next multiple of its alignment.
+FrameHeader :: struct {
+    Code:   *ProcCode;
+    RetIP:  *u32; // the call instruction in the caller; null for the entry frame
+    Caller: *u8;  // the frame of the caller
+    Mark:   s64;  // the stack top before the header
+}
+
+HEADER_SIZE :: 32;
+
+ProcKind :: enum u8 {
+    Unknown;
+    Normal;
+    Foreign;
+    Builtin; // Builtin + 1 + the Builtin value
+}
+
+// The state of one machine. Fields are internal: use init, call, regionOf, allocData and destroy.
+Machine :: struct #no_copy {
+    Handlers:     [OP_COUNT] Handler;
+    Prog:         Program;
+    M:            *IR.Module;
+    Diags:        *Diag.Diagnostics;
+    Out:          *StringBuilder; // the output of the program; null discards it
+    Opts:         Options;
+    MaxDepth:     s64;
+    Depth:        s64;
+    Budget:       s64; // the safepoints left before the step limit
+    Stack:        VirtualArena;
+    Top:          s64; // the stack top: an offset in Stack
+    Data:         VirtualArena;
+    StringsStart: u64;
+    StringsEnd:   u64;
+    TempUsed:     s64; // the simulated mark of Memory.tempProc, tempMark and tempRewind
+    Kinds:        [..] u8;     // by IR.ProcRef: ProcKind
+    ForeignFns:   [..] *void;  // by IR.ProcRef: the resolved C function
+    ForeignNames: [..] string; // the C names called through libffi, each once
+    TailArgs:     [..] u64;    // the arguments of a tail call while the frame is replaced
+    HookFrame:    *u8;         // the frame and instruction of the running CompilerHandler or CodeHandler call
+    HookIP:       *u32;
+}
+
+// Makes the memory of m (globals and strings). Call destroy after it, also when it fails. Errors
+// go to diags. The output of the program goes to out; null discards it.
+init :: (vm: *Machine, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuilder, opts := Options.{}, allocator := context.Allocator) -> bool {
+    zeroBytes(cast(*u8) vm, sizeOf(Machine));
+    init(*vm.Prog, m, allocator);
+    vm.M        = m;
+    vm.Diags    = diags;
+    vm.Out      = out;
+    vm.Opts     = opts;
+    vm.MaxDepth = ifx opts.MaxCallDepth > 0 then opts.MaxCallDepth else DEFAULT_MAX_CALL_DEPTH;
+    vm.Budget   = ifx opts.MaxSteps > 0 then opts.MaxSteps else 0x7FFF_FFFF_FFFF_FFFF;
+    a := vm.Prog.Alloc;
+    vm.Kinds.Allocator        = a;
+    vm.ForeignFns.Allocator   = a;
+    vm.ForeignNames.Allocator = a;
+    vm.TailArgs.Allocator     = a;
+    initHandlers(vm);
+    if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Data, DATA_RESERVE) {
+        Diag.error(diags, m.File, .{}, "out of memory");
+        return false;
+    }
+    return initModule(vm) && checkMemory(vm, null, null);
+}
+
+destroy :: (vm: *Machine) {
+    if vm == null  return;
+    virtualArenaRelease(*vm.Stack);
+    virtualArenaRelease(*vm.Data);
+    destroy(*vm.Prog);
+}
+
+// The most bytes of data and stack that the machine used.
+peakMemory :: (vm: *Machine) -> s64 {
+    return vm.Data.Used + vm.Stack.Used;
+}
+
+// The safepoints that the runs of the machine passed.
+steps :: (vm: *Machine) -> s64 {
+    if vm.Opts.MaxSteps <= 0  return 0x7FFF_FFFF_FFFF_FFFF - vm.Budget;
+    return vm.Opts.MaxSteps - vm.Budget;
+}
+
+// Runs procedure ref. args are the bits of its parameters: integers, floats as bits, pointers. A
+// procedure with a context gets a copy of the default context whose allocator is the machine
+// allocator.
+call :: (vm: *Machine, ref: IR.ProcRef, args: [] u64) -> bool {
+    m := vm.M;
+    p := m.Procs[cast(s64) ref];
+    code := procCode(*vm.Prog, ref);
+    assert(code != null, "VM: call of a #foreign procedure");
+    f := pushFrame(vm, code, vm.Top, null, null);
+    if f == null {
+        Diag.error(vm.Diags, procFile(m, p), p.Span, "call depth limit exceeded");
+        return false;
+    }
+    for a, i: args {
+        if i < code.Params.Count && code.Params[i] != NO_OFFSET  wr(f, code.Params[i], a);
+    }
+    if IR.hasContextParam(m, p.Type) {
+        g   := m.Globals[cast(s64) m.DefaultContext];
+        ctx := allocData(vm, g.Type.Size, g.Type.Align, null, null);
+        if ctx == null {
+            vm.Top = 0;
+            vm.Depth = 0;
+            return false;
+        }
+        copyBytes(ctx, cast(*u8) vm.Prog.GlobalAddrs[cast(s64) m.DefaultContext], g.Type.Size);
+        for fl: Types.underlying(g.Type).Fields {
+            if fl.Name == "Allocator" && fl.Type.Size == 16 {
+                (cast(*u64) (ctx + fl.Offset)).* = MACHINE_ALLOCATOR;
+                (cast(*u64) (ctx + fl.Offset + 8)).* = 0;
+            }
+        }
+        wr(f, code.Params[cast(s64) IR.contextParam(p)], cast(u64) ctx);
+    }
+    ip := code.Code.Data;
+    ok := vm.Handlers[ip.*](vm, f, ip);
+    vm.Top = 0;
+    vm.Depth = 0;
+    return ok;
+}
+
+// Zeroed memory that lives until destroy. Returns null after an error at the instruction ip of
+// frame f, or at no location when f is null.
+allocData :: (vm: *Machine, size: s64, align: s64, f: *u8, ip: *u32) -> *u8 {
+    p := cast(*u8) virtualArenaPush(*vm.Data, Math.max(size, cast(s64) 1), Math.max(align, cast(s64) 1));
+    if #unlikely p == null {
+        Diag.error(vm.Diags, vm.M.File, .{}, "out of memory");
+        return null;
+    }
+    if #unlikely !checkMemory(vm, f, ip)  return null;
+    return p;
+}
+
+RegionKind :: enum u8 {
+    None;   // not memory of the machine
+    Global; // Index: the global
+    String; // Index: the string constant
+    Data;   // memory from alloc
+    Stack;  // a frame, also of a frame that returned
+}
+
+Region :: struct {
+    Kind:  RegionKind;
+    Index: s64;
+    Base:  u64; // Global and String: the start of the item
+}
+
+// The memory that [addr, addr+size) is in. A range that is only partly in one item is None.
+regionOf :: (vm: *Machine, addr: u64, size: s64) -> Region {
+    end := addr + cast(u64) Math.max(size, cast(s64) 0);
+    for g, i: vm.Prog.GlobalAddrs {
+        gEnd := g + cast(u64) Math.max(vm.M.Globals[i].Type.Size, cast(s64) 1);
+        if addr >= g && addr < gEnd {
+            if end <= gEnd  return .{ Kind = .Global, Index = i, Base = g };
+            return .{};
+        }
+    }
+    for s, i: vm.Prog.StringAddrs {
+        sEnd := s + cast(u64) vm.M.Strings[i].Count;
+        if s != 0 && addr >= s && addr < sEnd {
+            if end <= sEnd  return .{ Kind = .String, Index = i, Base = s };
+            return .{};
+        }
+    }
+    if inArena(*vm.Data, addr, end)   return .{ Kind = .Data };
+    if inArena(*vm.Stack, addr, end)  return .{ Kind = .Stack };
+    return .{};
+}
+
+// A compile error at span in the running procedure, for a CompilerHandler or CodeHandler. Returns false.
+callError :: (vm: *Machine, span: Source.Span, format: string, args: ..Any) -> bool #cold {
+    file := vm.M.File;
+    if vm.HookFrame != null {
+        code := header(vm.HookFrame).Code;
+        file = IR.scopeFile(vm.M, code.Proc, spanAt(code, pcOf(code, vm.HookIP)).Scope);
+    }
+    Diag.error(vm.Diags, file, span, format, ..args);
+    return false;
+}
+
+// The span table entry of the instruction at pc: the last entry at or before it.
+spanAt :: (code: *ProcCode, pc: s64) -> PCSpan {
+    lo: s64 = 0;
+    hi := code.Spans.Count;
+    for lo < hi {
+        mid := (lo + hi) / 2;
+        if cast(s64) code.Spans[mid].PC <= pc  lo = mid + 1;
+        else                                    hi = mid;
+    }
+    if lo == 0  return .{ Span = code.Proc.Span };
+    return code.Spans[lo - 1];
+}
+
+// The procedures below are for the files of the VM module.
+
+// The PC of the instruction ip of code.
+pcOf :: (code: *ProcCode, ip: *u32) -> s64 #force_inline {
+    return (cast(s64) cast(u64) ip - cast(s64) cast(u64) code.Code.Data) / 4;
+}
+
+header :: (f: *u8) -> *FrameHeader #force_inline {
+    return cast(*FrameHeader) (f - HEADER_SIZE);
+}
+
+rd :: (f: *u8, off: u32) -> u64 #force_inline {
+    return (cast(*u64) (f + off)).*;
+}
+
+wr :: (f: *u8, off: u32, v: u64) #force_inline {
+    (cast(*u64) (f + off)).* = v;
+}
+
+// A new frame of code after the stack position mark, with the constants and a zeroed body. Null
+// when the call depth limit or the stack is full.
+pushFrame :: (vm: *Machine, code: *ProcCode, mark: s64, retIP: *u32, caller: *u8) -> *u8 {
+    if #unlikely vm.Depth >= vm.MaxDepth  return null;
+    start := cast(s64) alignForward(cast(u64) (mark + HEADER_SIZE), cast(u64) code.FrameAlign);
+    end   := start + cast(s64) code.FrameSize;
+    if end > vm.Stack.Used {
+        if #unlikely virtualArenaPush(*vm.Stack, end - vm.Stack.Used, 1) == null  return null;
+    }
+    f := vm.Stack.Base + start;
+    h := header(f);
+    h.Code   = code;
+    h.RetIP  = retIP;
+    h.Caller = caller;
+    h.Mark   = mark;
+    nConsts := code.Consts.Count * 8;
+    if nConsts > 0  copyBytes(f + code.ConstOffset, code.Consts.Data, nConsts);
+    body := cast(s64) code.ConstOffset + nConsts;
+    if body < cast(s64) code.FrameSize  zeroBytes(f + body, cast(s64) code.FrameSize - body);
+    vm.Top = end;
+    vm.Depth += 1;
+    return f;
+}
+
+// Copies the arguments args of the caller frame f to the parameters of the new frame g.
+copyArgs :: (code: *ProcCode, g: *u8, f: *u8, args: *u32, n: s64) {
+    count := Math.min(n, code.Params.Count);
+    for i: 0..<count {
+        dst := code.Params[i];
+        src := (args + i).*;
+        if dst == NO_OFFSET || src == NO_OFFSET  continue;
+        size := code.ParamSizes[i];
+        if size == 8  wr(g, dst, rd(f, src));
+        else          copyBytes(g + dst, f + src, cast(s64) size);
+    }
+}
+
+// The bytecode of procedure ref of a CallDirect or TailCallDirect.
+directCode :: (vm: *Machine, ref: u32) -> *ProcCode #force_inline {
+    i := cast(s64) ref;
+    if #likely i < vm.Prog.Code.Count {
+        c := vm.Prog.Code[i];
+        if #likely c != null  return c;
+    }
+    return procCode(*vm.Prog, cast(IR.ProcRef) ref);
+}
+
+kindOf :: (vm: *Machine, ref: s64) -> u8 {
+    for vm.Kinds.Count <= ref  arrayAdd(*vm.Kinds, cast(u8) ProcKind.Unknown);
+    k := vm.Kinds[ref];
+    if #likely k != cast(u8) ProcKind.Unknown  return k;
+    p := vm.M.Procs[ref];
+    b, isBuiltin := builtinOf(p);
+    if isBuiltin            k = cast(u8) ProcKind.Builtin + 1 + cast(u8) b;
+    else if IR.isForeign(p) k = cast(u8) ProcKind.Foreign;
+    else                    k = cast(u8) ProcKind.Normal;
+    vm.Kinds[ref] = k;
+    return k;
+}
+
+procFile :: (m: *IR.Module, p: *IR.Proc) -> *Source.SourceFile {
+    return ifx p.File != null then p.File else m.File;
+}
+
+// An error at the instruction ip of frame f. Returns false.
+trap :: (vm: *Machine, f: *u8, ip: *u32, format: string, args: ..Any) -> bool #cold {
+    code := header(f).Code;
+    s := spanAt(code, pcOf(code, ip));
+    Diag.error(vm.Diags, IR.scopeFile(vm.M, code.Proc, s.Scope), s.Span, format, ..args);
+    return false;
+}
+
+// The span of the instruction ip of frame f.
+spanOf :: (f: *u8, ip: *u32) -> Source.Span {
+    code := header(f).Code;
+    return spanAt(code, pcOf(code, ip)).Span;
+}
+
+// Checks the memory limit. The error points at the code that asked for the memory, not into the
+// Memory module.
+checkMemory :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
+    limit := vm.Opts.MaxMemory;
+    if #likely limit <= 0 || vm.Data.Used <= limit  return true;
+    for f != null {
+        h := header(f);
+        if !Strings.startsWith(h.Code.Proc.Name, "Memory.")  return trap(vm, f, ip, "memory limit of % bytes exceeded", limit);
+        ip = h.RetIP;
+        f  = h.Caller;
+    }
+    Diag.error(vm.Diags, vm.M.File, .{}, "memory limit of % bytes exceeded", limit);
+    return false;
+}
+
+inArena :: (va: *VirtualArena, addr: u64, end: u64) -> bool {
+    base := cast(u64) va.Base;
+    return va.Base != null && addr >= base && end <= base + cast(u64) va.Used;
+}
+
+// Write a value to read-only string memory: an error.
+stringWrite :: (vm: *Machine, addr: u64, size: s64) -> bool #force_inline {
+    return addr < vm.StringsEnd && addr + cast(u64) size > vm.StringsStart;
+}
+
+initModule :: (vm: *Machine) -> bool {
+    m    := vm.M;
+    prog := *vm.Prog;
+
+    // The string constants in one block.
+    total: s64 = 0;
+    for s: m.Strings  total += s.Count;
+    if total > 0 {
+        buf := allocData(vm, total, 1, null, null);
+        if buf == null  return false;
+        vm.StringsStart = cast(u64) buf;
+        vm.StringsEnd   = cast(u64) (buf + total);
+        pos: s64 = 0;
+        for s: m.Strings {
+            if s.Count == 0 {
+                arrayAdd(*prog.StringAddrs, 0);
+                continue;
+            }
+            copyBytes(buf + pos, s.Data, s.Count);
+            arrayAdd(*prog.StringAddrs, cast(u64) (buf + pos));
+            pos += s.Count;
+        }
+    } else {
+        for m.Strings  arrayAdd(*prog.StringAddrs, 0);
+    }
+
+    // All globals first, so an initializer can point to a later global.
+    for g: m.Globals {
+        p := allocData(vm, g.Type.Size, g.Type.Align, null, null);
+        if p == null  return false;
+        arrayAdd(*prog.GlobalAddrs, cast(u64) p);
+    }
+    for g, i: m.Globals {
+        addr := cast(*u8) prog.GlobalAddrs[i];
+        if g.Data != null  writeConstData(vm, addr, g.Data);
+        else               writeConstMem(vm, addr, g.Value, g.Type);
+    }
+    return true;
+}
+
+writeConstData :: (vm: *Machine, addr: *u8, data: *IR.ConstData) {
+    copyBytes(addr, data.Bytes.Data, data.Bytes.Count);
+    for r: data.Relocs {
+        ptr: u64;
+        if r.Target.Kind == .Global       ptr = vm.Prog.GlobalAddrs[cast(s64) r.Target.GlobalVal] + cast(u64) r.Addend;
+        else if r.Target.Kind == .ProcRef ptr = cast(u64) r.Target.ProcVal + 1;
+        (cast(*u64) (addr + r.Offset)).* = ptr;
+    }
+}
+
+// The bits of a scalar constant of type t.
+constScalar :: (vm: *Machine, v: IR.Value, t: *Types.Type) -> u64 {
+    if v.Kind == {
+        case .ConstInt;
+            u := Types.underlying(t);
+            if u.Kind == .Bool     return ifx Types.s128IsZero(v.IntVal) then cast(u64) 0 else cast(u64) 1;
+            if u.Kind == .Pointer  return v.IntVal.Lo;
+            if u.Kind == .Proc     return 0;
+            return v.IntVal.Lo & maskFor(intBase(t).Size);
+        case .ConstFloat;
+            if t.Size == 4  return cast(u64) f32Bits(cast(f32) v.FloatVal);
+            return f64Bits(v.FloatVal);
+        case .Global;   return vm.Prog.GlobalAddrs[cast(s64) v.GlobalVal];
+        case .ProcRef;  return cast(u64) v.ProcVal + 1;
+    }
+    return 0;
+}
+
+// Writes a constant into the bits of a #bits field; the other bits of the unit keep their value.
+writeConstBits :: (vm: *Machine, unit: *u8, v: IR.Value, fl: Types.Field) {
+    if v.Kind == .Zero || v.Kind == .None  return;
+    size := fl.Type.Size;
+    mask := ((cast(u64) 1 << cast(u64) fl.BitSize) - 1) << cast(u64) fl.BitOffset;
+    if fl.BitSize == 64  mask = 0xFFFF_FFFF_FFFF_FFFF;
+    old: u64 = 0;
+    copyBytes(*old, unit, size);
+    x := constScalar(vm, v, fl.Type) << cast(u64) fl.BitOffset;
+    old = (old & ~mask) | (x & mask);
+    copyBytes(unit, *old, size);
+}
+
+writeConstMem :: (vm: *Machine, addr: *u8, v: IR.Value, t: *Types.Type) {
+    if v.Kind == .None || v.Kind == .Zero || t.Size == 0  return;
+    if v.Kind == .StringRef {
+        i := cast(s64) v.StringVal;
+        (cast(*u64) addr).* = vm.Prog.StringAddrs[i];
+        (cast(*s64) (addr + 8)).* = vm.M.Strings[i].Count;
+        return;
+    }
+    if v.Kind != .AggRef {
+        x := constScalar(vm, v, t);
+        copyBytes(addr, *x, t.Size);
+        return;
+    }
+    agg := vm.M.Aggregates[cast(s64) v.AggVal];
+    au  := Types.underlying(agg.Type);
+    if au.Kind == {
+        case .Struct;
+            for e, i: agg.Elems {
+                fl := au.Fields[i];
+                if fl.BitSize > 0  writeConstBits(vm, addr + fl.Offset, e, fl);
+                else               writeConstMem(vm, addr + fl.Offset, e, fl.Type);
+            }
+        case .Array;
+            for e, i: agg.Elems  writeConstMem(vm, addr + i * au.Elem.Size, e, au.Elem);
+        case .Union;
+            if agg.Elems.Count == 1  writeConstMem(vm, addr, agg.Elems[0], au.Fields[agg.UnionField].Type);
+        case .Slice;
+            if agg.Elems.Count == 2 {
+                (cast(*u64) addr).* = constScalar(vm, agg.Elems[0], Types.tU64);
+                (cast(*u64) (addr + 8)).* = constScalar(vm, agg.Elems[1], Types.tS64);
+            }
+    }
+}
+
+f32Bits :: (x: f32) -> u32 #force_inline {
+    y := x;
+    return (cast(*u32) *y).*;
+}
+
+f64Bits :: (x: f64) -> u64 #force_inline {
+    y := x;
+    return (cast(*u64) *y).*;
+}
+
+// An AllocatorProc call of the machine allocator, Memory.heapProc or Memory.tempProc. Blocks come
+// from alloc and live until destroy, so a #run result can point into them. Free does nothing.
+allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bool {
+    ALLOCATE  :: 0; // the values of Memory.AllocatorMode
+    RESIZE    :: 1;
+    CAPS      :: 6;
+    CAPS_FREE :: 1;
+    nRes := cast(s64) ops.*;
+    args := ops + 2 + nRes;
+    mode    := rd(f, (args + 0).*) & 0xFF;
+    size    := cast(s64) rd(f, (args + 1).*);
+    oldSize := cast(s64) rd(f, (args + 2).*);
+    old     := rd(f, (args + 3).*);
+    align   := cast(s64) rd(f, (args + 4).*);
+    result: u64 = 0;
+    if mode == ALLOCATE || mode == RESIZE {
+        if #unlikely size < 0  return trap(vm, f, ip, "allocation of a negative size %", size);
+        if align <= 0 || (align & (align - 1)) != 0  align = 16;
+        p := allocData(vm, size, align, f, ip);
+        if p == null  return false;
+        if mode == RESIZE && old != 0  copyBytes(p, cast(*u8) old, Math.min(oldSize, size));
+        if isTemp {
+            vm.TempUsed = cast(s64) alignForward(cast(u64) vm.TempUsed, cast(u64) align) + Math.max(size, cast(s64) 1);
+        }
+        result = cast(u64) p;
+    } else if mode == CAPS {
+        result = CAPS_FREE;
+    }
+    if nRes > 0 && (ops + 2).* != NO_OFFSET  wr(f, (ops + 2).*, result);
+    return true;
+}
+
+// A call of a Memory procedure that the machine runs itself. ops is the result count word.
+builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
+    nRes := cast(s64) ops.*;
+    args := ops + 2 + nRes;
+    if b == {
+        case .HeapAlloc;   return allocatorCall(vm, f, ip, ops, false);
+        case .TempAlloc;   return allocatorCall(vm, f, ip, ops, true);
+        case .TempMark;
+            if nRes > 0 && (ops + 2).* != NO_OFFSET  wr(f, (ops + 2).*, cast(u64) vm.TempUsed);
+        case .TempRewind;
+            if (ops + 1).* > 0  vm.TempUsed = cast(s64) rd(f, args.*);
+        case .TempReset;
+            vm.TempUsed = 0;
+    }
+    return true;
+}
+
+// The frame of a call of code: the instruction ip of frame f is a call with results and arguments.
+// A call is a safepoint. Null after an error.
+enter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
+    vm.Budget -= 1;
+    if #unlikely vm.Budget < 0 {
+        stepLimit(vm, f, ip);
+        return null;
+    }
+    g := pushFrame(vm, code, vm.Top, ip, f);
+    if #unlikely g == null {
+        trap(vm, f, ip, "call depth limit exceeded");
+        return null;
+    }
+    nRes := cast(s64) (ip + 2).*;
+    copyArgs(code, g, f, ip + 4 + nRes, cast(s64) (ip + 3).*);
+    return g;
+}
+
+// The frame of a tail call of code: it replaces frame f and gives its results to the caller of f.
+// The arguments go through TailArgs because the frames can overlap. Null after an error.
+tailEnter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
+    vm.Budget -= 1;
+    if #unlikely vm.Budget < 0 {
+        stepLimit(vm, f, ip);
+        return null;
+    }
+    n    := Math.min(cast(s64) (ip + 2).*, code.Params.Count);
+    args := ip + 3;
+    words: s64 = 0;
+    for i: 0..<n  words += (cast(s64) code.ParamSizes[i] + 7) / 8;
+    arrayReserve(*vm.TailArgs, words);
+    buf := cast(*u8) vm.TailArgs.Data;
+    pos: s64 = 0;
+    for i: 0..<n {
+        size := cast(s64) code.ParamSizes[i];
+        src  := (args + i).*;
+        if src != NO_OFFSET && size > 0  copyBytes(buf + pos, f + src, size);
+        pos += (size + 7) / 8 * 8;
+    }
+    h := header(f);
+    mark  := h.Mark;
+    retIP := h.RetIP;
+    caller := h.Caller;
+    vm.Depth -= 1;
+    g := pushFrame(vm, code, mark, retIP, caller);
+    if #unlikely g == null {
+        trap(vm, f, ip, "call depth limit exceeded");
+        return null;
+    }
+    pos = 0;
+    for i: 0..<n {
+        size := cast(s64) code.ParamSizes[i];
+        dst  := code.Params[i];
+        if dst != NO_OFFSET && size > 0  copyBytes(g + dst, buf + pos, size);
+        pos += (size + 7) / 8 * 8;
+    }
+    return g;
+}
+
+// Goes on after the call instruction ip.
+next :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
+    nx := ip + 4 + cast(s64) (ip + 2).* + cast(s64) (ip + 3).*;
+    return #tail vm.Handlers[nx.*](vm, f, nx);
+}
+
+stepLimit :: (vm: *Machine, f: *u8, ip: *u32) -> bool #cold {
+    return trap(vm, f, ip, "step limit of % steps exceeded (calls and backward branches)", vm.Opts.MaxSteps);
+}
+
+// compilerReport: a compile error at the given location. It always stops the run.
+compilerReport :: (vm: *Machine, f: *u8, ip: *u32) -> bool #cold {
+    message := (cast(*string) (f + (ip + 1).*)).*;
+    path    := (cast(*string) (f + (ip + 2).*)).*;
+    line    := cast(s64) rd(f, (ip + 3).*);
+    column  := cast(s64) rd(f, (ip + 4).*);
+    files   := vm.Opts.Files;
+    if files.Find != null {
+        file := files.Find(files.Data, path);
+        if file != null && line >= 1 && line <= file.LineStarts.Count && column >= 1 {
+            lo := Math.min(file.LineStarts[line - 1] + cast(u32) (column - 1), cast(u32) file.Text.Count);
+            Diag.error(vm.Diags, file, .{ lo, lo + 1 }, "%", message);
+            return false;
+        }
+    }
+    return trap(vm, f, ip, "%:%:%: %", path, line, column, message);
+}
+
+compilerCall :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
+    id := cast(IR.CompilerProc) (ip + 1).*;
+    n  := cast(s64) (ip + 2).*;
+    h  := vm.Opts.Compiler;
+    if h.Call == null {
+        return trap(vm, f, ip, "'%' needs a build of a program; this compiler command has no workspaces", IR.compilerProcName(id));
+    }
+    // On the host stack: the handler can run a whole compilation, which can free temporary memory.
+    addrs: [8] u64;
+    assert(n <= 8, "VM: too many arguments of a #compiler call");
+    for i: 0..<n  addrs[i] = rd(f, (ip + 3 + i).*);
+    vm.HookFrame = f;
+    vm.HookIP    = ip;
+    return h.Call(h.Data, vm, id, addrs[0..<n], spanOf(f, ip));
+}
+
+codeQuote :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
+    n := cast(s64) (ip + 2).*;
+    h := vm.Opts.Code;
+    if h.Quote == null  return trap(vm, f, ip, "'#code' with '#unquote' needs the compiler");
+    addrs := newArray(n, u64, TEMP);
+    for i: 0..<n  addrs[i] = rd(f, (ip + 3 + i).*);
+    vm.HookFrame = f;
+    vm.HookIP    = ip;
+    return h.Quote(h.Data, vm, cast(s64) (ip + 1).*, addrs, spanOf(f, ip));
+}
+
+atomicRMW :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
+    a := rd(f, (ip + 2).*);
+    if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
+    info  := (ip + 4).*;
+    aop   := cast(IR.AtomicOp) (info & 0xFF);
+    class := (info >> 8) & 0xFF;
+    size  := cast(s64) (info >> 16);
+    if #unlikely stringWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only string memory");
+    mask := maskFor(size);
+    old: u64 = 0;
+    copyBytes(*old, cast(*u8) a, size);
+    res := rmwResult(aop, class, size, old, rd(f, (ip + 3).*)) & mask;
+    copyBytes(cast(*u8) a, *res, size);
+    wr(f, (ip + 1).*, old);
+    return true;
+}
+
+atomicCmpxchg :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
+    a := rd(f, (ip + 3).*);
+    if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
+    size := cast(s64) (ip + 6).*;
+    if #unlikely stringWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only string memory");
+    old: u64 = 0;
+    copyBytes(*old, cast(*u8) a, size);
+    swapped := old == rd(f, (ip + 4).*) & maskFor(size);
+    if swapped  copyBytes(cast(*u8) a, f + (ip + 5).*, size);
+    wr(f, (ip + 1).*, old);
+    wr(f, (ip + 2).*, ifx swapped then cast(u64) 1 else cast(u64) 0);
+    return true;
+}
+
+// The new value of an AtomicRMW from the old value and the operand x.
+rmwResult :: (aop: IR.AtomicOp, class: u32, size: s64, old: u64, x: u64) -> u64 {
+    if class == ATOMIC_FLOAT {
+        if size == 4 {
+            a := f32From(cast(u32) old);
+            b := f32From(cast(u32) x);
+            r := b;
+            if aop == {
+                case .Add;  r = a + b;
+                case .Sub;  r = a - b;
+                case .Min;  r = floatMin(a, b);
+                case .Max;  r = floatMax(a, b);
+            }
+            return cast(u64) f32Bits(r);
+        }
+        a := f64From(old);
+        b := f64From(x);
+        r := b;
+        if aop == {
+            case .Add;  r = a + b;
+            case .Sub;  r = a - b;
+            case .Min;  r = floatMin(a, b);
+            case .Max;  r = floatMax(a, b);
+        }
+        return f64Bits(r);
+    }
+    mask := maskFor(size);
+    a := old & mask;
+    b := x & mask;
+    if aop == {
+        case .Xchg;  return b;
+        case .Add;   return a + x;
+        case .Sub;   return a - x;
+        case .And;   return a & b;
+        case .Or;    return a | b;
+        case .Xor;   return a ^ b;
+        case .Nand;  return ~(a & b);
+        case .Min, .Max;
+            less := a < b;
+            if class == ATOMIC_SIGNED  less = signExtend(a, size) < signExtend(b, size);
+            return ifx (aop == .Min) == less then a else b;
+        case .IncWrap;  return ifx a >= b then cast(u64) 0 else a + 1;
+        case .DecWrap;  return ifx a == 0 || a > b then b else a - 1;
+    }
+    return 0;
+}
+
+signExtend :: (v: u64, size: s64) -> s64 {
+    k := cast(u64) (64 - size * 8);
+    return (cast(s64) (v << k)) >> cast(s64) k;
+}
+
+// LLVM minnum and maxnum: a NaN operand gives the other operand.
+floatMin :: (a: $T, b: T) -> T {
+    if a != a  return b;
+    if b != b  return a;
+    return ifx a < b then a else b;
+}
+
+floatMax :: (a: $T, b: T) -> T {
+    if a != a  return b;
+    if b != b  return a;
+    return ifx a > b then a else b;
+}
+
+f32From :: (bits: u32) -> f32 #force_inline {
+    y := bits;
+    return (cast(*f32) *y).*;
+}
+
+f64From :: (bits: u64) -> f64 #force_inline {
+    y := bits;
+    return (cast(*f64) *y).*;
+}

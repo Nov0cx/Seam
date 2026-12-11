@@ -1,4 +1,4 @@
-// Unit tests for the VM module: lowering of Seam IR to bytecode (Apache 2.0 license, see LICENSE).
+// Unit tests for the VM module: lowering of Seam IR to bytecode and runs of the machine (Apache 2.0 license, see LICENSE).
 
 VM :: #import "VM";
 
@@ -291,6 +291,245 @@ proc split (frame 40, align 8, registers 4)
 7: Mov r1, t0
 10: Ret (r1)
 END);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// The result of a run of entry(out) in the VM: the diagnostics, or "" when it ran without one.
+runVM :: (code: string, entry: string, out: *void, opts := VM.Options.{}, output: *StringBuilder = null) -> string {
+    l: Lowered;
+    lowerSource(*l, code);
+    defer freeLowered(*l);
+    if !l.Ok  return "lowering failed";
+    diags: Diag.Diagnostics;
+    Diag.init(*diags);
+    defer Diag.destroy(*diags);
+    vm: VM.Machine;
+    defer VM.destroy(*vm);
+    if VM.init(*vm, *l.M, *diags, output, opts) {
+        for p, i: l.M.Procs {
+            if p.Name != entry  continue;
+            args := [1] u64.[ cast(u64) out ];
+            ok := VM.call(*vm, cast(IR.ProcRef) i, args[0..<1]);
+            expect(ok == (diags.ErrorCount == 0));
+        }
+    }
+    return Diag.toString(*diags, TEMP);
+}
+
+// The first line of the diagnostics of a run of entry is expected.
+expectRun :: (code: string, expected: string, opts := VM.Options.{}) {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        result: s64;
+        text := runVM(code, "entry", *result, opts);
+        end := Strings.indexOf(text, "\n");
+        if end >= 0  text = text[0..<end];
+        expectEq(text, expected);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+OPS_SOURCE :: #string END
+Pair :: struct { A: s64; B: s32; }
+Big  :: struct { X: s64; Y: s64; Z: s64; }
+Color :: enum u8 { Red; Green; Blue; }
+
+counter: s64 = 7;
+greeting := "hello";
+table := [3] s32.[10, -20, 30];
+scale := sq;
+
+sq :: (x: s64) -> s64 { return x * x; }
+fib :: (n: s64) -> s64 {
+    if n < 2  return n;
+    return fib(n - 1) + fib(n - 2);
+}
+mkBig :: (n: s64) -> Big { return .{n, n * 2, n * 3}; }
+sumBig :: (b: Big) -> s64 { return b.X + b.Y + b.Z; }
+swap :: (p: Pair) -> s32, s64 { return p.B, p.A; }
+apply :: (f: (x: s64) -> s64, x: s64) -> s64 { return f(x); }
+countDown :: (n: s64, acc: s64) -> s64 {
+    if n == 0  return acc;
+    return #tail countDown(n - 1, acc + 3);
+}
+sumSlice :: (xs: [] s32) -> s64 {
+    t: s64 = 0;
+    for xs  t += it;
+    return t;
+}
+less :: (a: string, b: string) -> bool { return a < b; }
+
+compute :: (out: *[24] s64) {
+    a: s8 = -7;
+    b: u8 = 250;
+    c: s32 = -100000;
+    d: u16 = 65535;
+    out.*[0] = cast(s64) (a / 2) * 1000 + cast(s64) (a % 2);
+    out.*[1] = cast(s64) (b + 10);
+    out.*[2] = cast(s64) (c >> 3);
+    out.*[3] = cast(s64) (cast(u32) c >> 3);
+    out.*[4] = cast(s64) (d * d);
+    out.*[5] = cast(s64) cast(s16) d;
+    x: f32 = 2.5;
+    y: f64 = -1.75;
+    out.*[6] = cast(s64) ((cast(f64) x * y) * 1000);
+    out.*[7] = cast(s64) (x / 0.5);
+    out.*[8] = fib(20);
+    out.*[9] = sumBig(mkBig(5));
+    s, l := swap(.{ 11, -4 });
+    out.*[10] = cast(s64) s * 100 + l;
+    out.*[11] = apply(sq, 12) + apply(scale, 3);
+    out.*[12] = countDown(100000, 0);
+    out.*[13] = sumSlice(table[0..<3]);
+    counterPtr := *counter;
+    out.*[14] = counter + counterPtr.* + greeting.Count;
+    counterPtr.* = 40;
+    out.*[15] = counter;
+    out.*[16] = ifx less("abc", "abd") && !less("b", "a") && greeting == "hello" then cast(s64) 1 else 0;
+    col := Color.Blue;
+    out.*[17] = cast(s64) col;
+    m: s64 = 0;
+    for i: 0..<10 {
+        if i % 3 == 0  continue;
+        m += i;
+    }
+    out.*[18] = m;
+    big: [40] u8;
+    for i: 0..<40  big[i] = cast(u8) (i * 7);
+    out.*[19] = cast(s64) big[39] + cast(s64) big[13];
+    neg: s64 = -9;
+    out.*[20] = cast(s64) (cast(u64) neg >> 60) + (neg << 2);
+    z: f32 = -0.0;
+    out.*[21] = ifx z == 0.0 then 1 else 0;
+    out.*[22] = cast(s64) cast(f32) 16777217;
+    w: s64 = 3;
+    w = w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w * w;
+    out.*[23] = w;
+}
+END;
+
+// Integer widths, signed division, shifts, floats, calls with aggregates and two results, procedure
+// values, a #tail recursion deeper than the call depth limit, slices, strings, globals with
+// initializers, loops and stores through pointers. The expected values come from the LLVM build.
+vmRunOperations :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        r: [24] s64;
+        text := runVM(OPS_SOURCE, "compute", *r);
+        expectEq(text, "");
+        expected := [24] s64.[ -3001, 4, -12500, 536858412, 1, -1, -4375, 5, 6765, 30, -389, 153, 300000, 20, 19, 40,
+                                1, 2, 27, 108, -21, 1, 16777217, -420491770248316829 ];
+        for i: 0..<24 {
+            if r[i] != expected[i]  print("out[%] = %, expected %\n", i, r[i], expected[i]);
+            expectEq(r[i], expected[i]);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// A trap stops the run with an error at the source location of the instruction.
+vmRunTraps :: () @test {
+    expectRun(#string END
+div :: (a: s64, b: s64) -> s64 { return a / b; }
+entry :: (out: *s64) { out.* = div(1, out.*); }
+END, "test.sm:1:41: error: division by zero");
+    expectRun(#string END
+entry :: (out: *s64) {
+    xs := [3] s64.[1, 2, 3];
+    i := out.* + 5;
+    out.* = xs[i];
+}
+END, "test.sm:4:13: error: index 5 out of bounds 0..<3");
+    expectRun(#string END
+entry :: (out: *s64) {
+    p: *s64 = null;
+    out.* = p.*;
+}
+END, "test.sm:3:13: error: null pointer dereference");
+    expectRun(#string END
+entry :: (out: *s64) {
+    s := "abc";
+    p := cast(*u8) s.Data;
+    p.* = 65;
+}
+END, "test.sm:4:5: error: write to read-only string memory");
+}
+
+// The step limit counts calls and backward branches. Deep recursion stops at the call depth limit.
+// The frames are on the stack of the machine, so a deeper limit does not use the host stack.
+vmRunLimits :: () @test {
+    expectRun(#string END
+entry :: (out: *s64) {
+    for out.* >= 0  out.* += 1;
+}
+END, "test.sm:2:21: error: step limit of 1000 steps exceeded (calls and backward branches)", .{ MaxSteps = 1000 });
+    expectRun(#string END
+down :: (n: s64) -> s64 {
+    if n == 0  return 0;
+    return down(n - 1) + 1;
+}
+entry :: (out: *s64) { out.* = down(100000); }
+END, "test.sm:3:12: error: call depth limit exceeded");
+    expectRun(#string END
+down :: (n: s64) -> s64 {
+    if n == 0  return 0;
+    return down(n - 1) + 1;
+}
+entry :: (out: *s64) {
+    if down(100000) != 100000  out.* = 1 / out.*;
+}
+END, "", .{ MaxCallDepth = 200000 });
+}
+
+LIBC_TEST :: #system_library "libc";
+cStrlen :: (s: *u8) -> u64 #foreign LIBC_TEST "strlen";
+
+resolveStrlen :: (data: *void, m: *IR.Module, p: *IR.Proc) -> *void, string {
+    if p.CName != "strlen"  return null, "not found";
+    fn := cStrlen;
+    return (cast(**void) *fn).*, "";
+}
+
+// A #foreign call goes through libffi to the function of the resolver. The output of the program
+// goes to the builder of the machine.
+vmRunForeign :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string END
+LIBC :: #system_library "libc";
+strlen :: (s: *u8) -> u64 #foreign LIBC;
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    GetStdHandle :: (which: u32) -> *void #foreign KERNEL32;
+    WriteFile :: (h: *void, buf: *u8, n: u32, written: *u32, o: *void) -> s32 #foreign KERNEL32;
+    say :: (s: string) {
+        n: u32;
+        WriteFile(GetStdHandle(0xFFFF_FFF5), s.Data, cast(u32) s.Count, *n, null);
+    }
+} else {
+    write :: (fd: s32, buf: *u8, n: u64) -> s64 #foreign LIBC;
+    say :: (s: string) { write(1, s.Data, cast(u64) s.Count); }
+}
+entry :: (out: *s64) {
+    say("from the vm\n");
+    out.* = cast(s64) strlen("seven!!".Data);
+}
+END;
+        output: StringBuilder;
+        builderInit(*output, 64);
+        defer builderFree(*output);
+        result: s64;
+        text := runVM(code, "entry", *result, .{ Resolver = .{ Resolve = resolveStrlen } }, *output);
+        expectEq(text, "");
+        expectEq(result, cast(s64) 7);
+        expectEq(builderStringView(*output), "from the vm\n");
+
+        text = runVM(code, "entry", *result);
+        expect(Strings.startsWith(text, "test.sm:17:23: error: cannot call the #foreign procedure 'strlen': this interpreter has no C functions\n"));
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
