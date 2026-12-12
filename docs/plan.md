@@ -246,7 +246,9 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - [x] Safepoint step-limit checks on calls and backward branches instead of every instruction
    - [x] Port `Comptime` (`comptime/`, ~2,880 lines): `#run`, result serialization with relocations, `#foreign` via `libffi`, `-trace-run` and `-profile-run`
      - `seam ir` of the Seam compiler gives the same IR as the bootstrap for `tests/run` and `tests/error`, except: `allocator_protocol` and `strings` (the Seam `Lower` folds `.Count` and removes a dead load), `overloading` (warning order), and `c_abi`, `c_bits_abi`, `run_ffi` (they need their C library; `run_ffi` is the same with it)
-   - [ ] Port `Workspace` (`workspace/`, ~880 lines): `Build.sm` workspaces, message loop, `#compiler` procedures, `compilerReadFile`/`compilerListFiles`/`compilerGetEnv`
+   - [x] Port `Workspace` (`workspace/`, ~880 lines): `Build.sm` workspaces, message loop, `#compiler` procedures, `compilerReadFile`/`compilerListFiles`/`compilerGetEnv`
+     - `typecheck`, `expand`, `explain-call` and `ir` run through workspaces; arguments after a lone `-` are `CompileTimeCommandLine`
+     - `seam typecheck` of the Seam compiler gives the same output as the bootstrap for `tests/build`, `tests/run` and `tests/error` (paths normalized), except the exceptions of `Comptime`; the write phases (`PreWriteExecutable`, `PostWriteExecutable`) wait for a backend at `Workspace.OutputHook`
    - [ ] Milestone: all `#run` tests and `tests/build/` pass in the Seam compiler
 
 7. **Lowered IR, codegen and LLVM backend**
