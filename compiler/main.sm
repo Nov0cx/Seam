@@ -9,6 +9,7 @@ Parser  :: #import "Parser";
 Check   :: #import "Check";
 IR      :: #import "IR";
 Lower   :: #import "Lower";
+Comptime :: #import "Comptime";
 Strings :: #import "Strings";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
@@ -29,6 +30,10 @@ commands:
     explain-call <file> <name>
                         explain overload resolution, polymorph inference and #modify for each call of <name>
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+
+flags of typecheck, expand, explain-call and ir:
+    -trace-run          print the declared inputs and #foreign calls of each #run to stderr
+    -profile-run        print the time and peak memory of each #run to stderr
 
 common flags:
     -timings            print time per compiler phase to stderr
@@ -79,6 +84,8 @@ ProgramArgs :: struct {
     NoWarnings:       bool;
     WarningsAsErrors: bool;
     Timings:          bool;
+    TraceRun:         bool;
+    ProfileRun:       bool;
 }
 
 eprint :: (format: string, args: ..Any) {
@@ -176,8 +183,20 @@ runDriver :: () -> s32 {
                 ExpandSmi        = command == "expand" && Strings.endsWith(pargs.Path, ".smi"),
                 ExplainCall      = ifx command == "explain-call" then pargs.Name else "",
             };
+            // #run code prints to the output of the compiler.
+            runs: Comptime.State;
+            Comptime.install(OSFS, *copts, *runs);
+            defer Comptime.destroy(*runs);
             checked := Check.checkFile(OSFS, file, root, *diags, arenaAlloc, copts);
             defer Check.destroy(checked);
+            if pargs.TraceRun || pargs.ProfileRun {
+                rb: StringBuilder;
+                builderInit(*rb, 256, arenaAlloc);
+                records := runs.Records[0..<runs.Records.Count];
+                if pargs.TraceRun    Comptime.writeTraceRun(*rb, records);
+                if pargs.ProfileRun  Comptime.writeProfileRun(*rb, records);
+                writeStderr(builderStringView(*rb));
+            }
             if timings.Enabled  timings.CheckNs += OSClock.now() - checkStart;
 
             if command == "expand" && diags.ErrorCount == 0 {
@@ -272,6 +291,12 @@ parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator
             i += 1;
         } else if a == "-timings" {
             out.Timings = true;
+            i += 1;
+        } else if a == "-trace-run" {
+            out.TraceRun = true;
+            i += 1;
+        } else if a == "-profile-run" {
+            out.ProfileRun = true;
             i += 1;
         } else if a.Count > 0 && a[0] == 45 { // '-'
             eprint("error: unknown flag '%' for '%'\n", a, command);
