@@ -7,11 +7,6 @@ File :: struct {
 }
 
 open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError {
-    mark := tempMark();
-    defer tempRewind(mark);
-    cPath := tempCString(path);
-    if #unlikely isDirectory(cPath)  return null, .IsDirectory;
-
     flags: s32 = O_RDONLY;
     writes := mode & (.Write | .Append) != 0;
     if writes && mode & .Read != 0  flags = O_RDWR;
@@ -19,7 +14,15 @@ open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File,
     if mode & .Create != 0    flags |= O_CREAT;
     if mode & .Truncate != 0  flags |= O_TRUNC;
     if mode & .Append != 0    flags |= O_APPEND;
-    fd := cOpen(cPath, flags, cast(s32) 420);  // 0644
+
+    // The rewind comes before the File is allocated: allocator can be TEMP.
+    mark := tempMark();
+    cPath := tempCString(path);
+    isDir := isDirectory(cPath);
+    fd: s32 = -1;
+    if !isDir  fd = cOpen(cPath, flags, cast(s32) 420);  // 0644
+    tempRewind(mark);
+    if #unlikely isDir  return null, .IsDirectory;
     if fd < 0  return null, lastError();
 
     f := new(File, allocator);
@@ -79,9 +82,10 @@ makeDirectory :: (path: string) -> FsError {
 listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError {
     entries: [..] DirEntry;
     entries.Allocator = allocator;
+    // Each rewind frees only the temporary memory after its mark: allocator can be TEMP.
     mark := tempMark();
-    defer tempRewind(mark);
     dir := opendir(tempCString(path));
+    tempRewind(mark);
     if dir == null  return entries, lastError();
     for true {
         entry := readdir(dir);
@@ -97,6 +101,8 @@ listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, 
         e.Name = cast(string) bytes;
         e.IsDirectory = (cast(*u8) entry + DIRENT_TYPE).* == DT_DIR;
         if !e.IsDirectory {
+            fullMark := tempMark();
+            defer tempRewind(fullMark);
             full := newArray(path.Count + count + 2, u8, TEMP);
             for i: 0..<path.Count  full[i] = path[i];
             full[path.Count] = 47;  // '/'
