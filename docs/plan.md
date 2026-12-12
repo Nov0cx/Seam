@@ -244,7 +244,8 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - [x] Tail-call threaded dispatch using `#tail` (one handler procedure per opcode)
      - [x] Out-of-line PC-indexed debug and span table, read only on traps, `compilerReport` and `-profile-run` (`VM.spanAt`; `-profile-run` comes with `Comptime`)
      - [x] Safepoint step-limit checks on calls and backward branches instead of every instruction
-   - [ ] Port `Comptime` (`comptime/`, ~2,880 lines): `#run`, result serialization with relocations, `#foreign` via `libffi`, `-trace-run` and `-profile-run`
+   - [x] Port `Comptime` (`comptime/`, ~2,880 lines): `#run`, result serialization with relocations, `#foreign` via `libffi`, `-trace-run` and `-profile-run`
+     - `seam ir` of the Seam compiler gives the same IR as the bootstrap for `tests/run` and `tests/error`, except: `allocator_protocol` and `strings` (the Seam `Lower` folds `.Count` and removes a dead load), `overloading` (warning order), and `c_abi`, `c_bits_abi`, `run_ffi` (they need their C library; `run_ffi` is the same with it)
    - [ ] Port `Workspace` (`workspace/`, ~880 lines): `Build.sm` workspaces, message loop, `#compiler` procedures, `compilerReadFile`/`compilerListFiles`/`compilerGetEnv`
    - [ ] Milestone: all `#run` tests and `tests/build/` pass in the Seam compiler
 
