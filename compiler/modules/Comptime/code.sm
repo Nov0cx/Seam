@@ -1,0 +1,54 @@
+// #code with #unquote in #run code (Apache 2.0 license, see LICENSE).
+
+// Makes the Code value of a #code with #unquote from the values at args.
+quoteCode :: (data: *void, vm: *VM.Machine, template: s64, args: [] u64, span: Source.Span) -> bool {
+    state  := cast(*State) data;
+    active := activeRun(state, vm);
+    _, utypes := Check.codeUnquotes(active.Session, cast(Check.CodeHandle) template);
+    splices := newArray(utypes.Count, Check.Splice, TEMP);
+    for t, i: utypes {
+        at := args[i];
+        u  := Types.underlying(t);
+        sp := *splices[i];
+        if Types.isCode(t) {
+            sp.Kind    = .Code;
+            sp.CodeVal = cast(Check.CodeHandle) (cast(*s64) at).*;
+        } else if Types.isTypeValue(t) {
+            tt := typeAt(vm, active.RM, at);
+            if tt == null  return VM.callError(vm, span, "the value of '#unquote' is not a type");
+            sp.Kind    = .Type;
+            sp.TypeVal = tt;
+        } else if u.Kind == .Pointer {
+            h := codeOfNode(active, (cast(*u64) at).*, span);
+            if h == 0  return false;
+            sp.Kind    = .Code;
+            sp.CodeVal = h;
+        } else if u.Kind == .Slice || u.Kind == .DynamicArray {
+            raw := (cast(*[] Check.CodeHandle) at).*;
+            if raw.Count > 0 && VM.regionOf(vm, cast(u64) raw.Data, raw.Count * 8).Kind == .None {
+                return VM.callError(vm, span, "the list of '#unquote(..x)' is not memory of the program");
+            }
+            sp.Kind    = .CodeList;
+            sp.ListVal = raw;
+        } else if u.Kind == .Bool {
+            sp.Kind    = .Bool;
+            sp.BoolVal = (cast(*u8) at).* != 0;
+        } else if u.Kind == .Int {
+            sp.Kind   = .Int;
+            sp.IntVal = readInt(at, u.Size, u.Signed);
+        } else if u.Kind == .Float {
+            sp.Kind     = .Float;
+            sp.FloatVal = readFloat(at, u.Size);
+        } else if u.Kind == .String {
+            raw := (cast(*string) at).*;
+            if raw.Count > 0 && VM.regionOf(vm, cast(u64) raw.Data, raw.Count).Kind == .None {
+                return VM.callError(vm, span, "the string of '#unquote' is not memory of the program");
+            }
+            sp.Kind      = .String;
+            sp.StringVal = raw;
+        }
+    }
+    h := Check.addQuote(active.Session, cast(Check.CodeHandle) template, splices);
+    (cast(*s64) args[args.Count - 1]).* = cast(s64) h;
+    return true;
+}

@@ -1,0 +1,279 @@
+// Copies a #run result that is not a constant out of the machine (Apache 2.0 license, see LICENSE):
+// the result and all memory it reaches through pointers, slices and strings, by type. Memory
+// reached twice is copied once.
+//
+// 1. A walk over typed views (address, type) finds the pointer slots and the memory ranges to copy.
+// 2. Overlapping ranges become one block. The result stays block 0.
+// 3. Each pointer slot becomes a relocation to a block, a program global, a TypeInfo or a procedure.
+
+Serializer :: struct {
+    Machine: *VM.Machine;
+    RM:      *Lower.RunModule;
+    Run:     *Check.RunInfo;
+    Diags:   *Diag.Diagnostics;
+    Table:   *Types.Table;
+    Ok:      bool;
+    Views:   [..] View;
+    Seen:    *HM.Map(string, bool); // the bytes of each View that was queued
+    Ranges:  [..] Range;
+    Slots:   [..] Slot;
+    Blocks:  [..] Block;
+}
+
+View :: struct {
+    Addr: u64;
+    Type: *Types.Type;
+}
+
+// Memory to copy.
+Range :: struct {
+    Lo:    u64;
+    Hi:    u64;
+    Align: s64;
+}
+
+// A pointer at Addr in copied memory. A procedure value has Lit set.
+Slot :: struct {
+    Addr:   u64;
+    Target: u64;
+    Lit:    *Ast.ProcLit;
+}
+
+Block :: struct {
+    Lo:    u64;
+    Hi:    u64;
+    Align: s64;
+}
+
+// The result at root as blocks in alloc.
+serialize :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, root: u64, diags: *Diag.Diagnostics, table: *Types.Table, alloc: Allocator) -> *Check.RunData, bool {
+    mark := tempMark();
+    defer tempRewind(mark);
+    s := Serializer.{ Machine = vm, RM = rm, Run = run, Diags = diags, Table = table, Ok = true };
+    s.Views.Allocator  = TEMP;
+    s.Ranges.Allocator = TEMP;
+    s.Slots.Allocator  = TEMP;
+    s.Blocks.Allocator = TEMP;
+    s.Seen = HM.create(string, bool, 16, TEMP);
+    t := run.Result;
+    arrayAdd(*s.Ranges, Range.{ root, root + cast(u64) t.Size, Math.max(t.Align, cast(s64) 1) });
+    arrayAdd(*s.Views, View.{ root, t });
+    for s.Views.Count > 0 && s.Ok {
+        v := s.Views[s.Views.Count - 1];
+        s.Views.Count -= 1;
+        walk(*s, v.Addr, v.Type);
+    }
+    if !s.Ok  return null, false;
+    makeBlocks(*s);
+    return makeData(*s, alloc), s.Ok;
+}
+
+fail :: (s: *Serializer, format: string, args: ..Any) {
+    if s.Ok  Diag.error(s.Diags, s.Run.File, s.Run.Node.Span, format, ..args);
+    s.Ok = false;
+}
+
+typeStr :: (t: *Types.Type) -> string {
+    return Types.toString(t, TEMP);
+}
+
+// True when values of t contain a pointer, slice, string, procedure or a type that is an error.
+needsWalk :: (t: *Types.Type) -> bool {
+    u := Types.underlying(t);
+    if u.Kind == .Bool || u.Kind == .Int || u.Kind == .Float || u.Kind == .Enum || u.Kind == .Void  return false;
+    if u.Kind == .Array  return needsWalk(u.Elem);
+    if u.Kind == .Struct || u.Kind == .Union {
+        if u.IsAny  return true;
+        for f: u.Fields  if needsWalk(f.Type)  return true;
+        return false;
+    }
+    return true;
+}
+
+// Finds the pointer slots in the value of type t at addr and queues the memory they reach.
+walk :: (s: *Serializer, addr: u64, t: *Types.Type) {
+    if !needsWalk(t)  return;
+    u := Types.underlying(t);
+    if u.Kind == {
+        case .Pointer;
+            target := (cast(*u64) addr).*;
+            if target == 0  return;
+            if Types.isTypeValue(t) {
+                reach(s, addr, target, s.Table.TTypeInfo, 1);
+                return;
+            }
+            if Types.underlying(u.Elem).Kind == .Void {
+                fail(s, "the #run result has a '*void' pointer; its memory has no type, so it cannot be copied");
+                return;
+            }
+            reach(s, addr, target, u.Elem, 1);
+        case .String, .Slice;
+            raw := (cast(*[] u8) addr).*;
+            if raw.Count == 0 || raw.Data == null {
+                // An empty slice keeps no pointer.
+                (cast(*u64) addr).* = 0;
+                return;
+            }
+            elem := ifx u.Kind == .String then Types.tU8 else u.Elem;
+            reach(s, addr, cast(u64) raw.Data, Types.arrayOf(s.Table, elem, raw.Count), 1);
+        case .Proc;
+            bits := (cast(*u64) addr).*;
+            if bits == 0  return;
+            idx := cast(s64) (bits - 1);
+            if idx < 0 || idx >= s.RM.Lits.Count || s.RM.Lits[idx] == null {
+                fail(s, "the #run result has a procedure value that is not a procedure of the program");
+                return;
+            }
+            lit := s.RM.Lits[idx];
+            for d: lit.Type.Directives {
+                if d.Name == "compile_time" {
+                    fail(s, "the #run result refers to a #compile_time procedure, which the program does not have");
+                    return;
+                }
+            }
+            arrayAdd(*s.Slots, Slot.{ Addr = addr, Lit = lit });
+        case .Array;
+            for i: 0..<u.Len  walk(s, addr + cast(u64) (i * u.Elem.Size), u.Elem);
+        case .Struct;
+            if u.IsAny {
+                fail(s, "a #run result cannot contain an 'Any'");
+                return;
+            }
+            for f: u.Fields {
+                if f.BitSize == 0  walk(s, addr + cast(u64) f.Offset, f.Type);
+            }
+        case .Union;
+            fail(s, "a #run result cannot contain the union % with pointers: the active field is not known", typeStr(t));
+        case .DynamicArray;
+            // @Incomplete: a [..] T result needs an allocator that can grow static memory (Allocators step).
+            fail(s, "a #run result cannot contain the dynamic array %; use a slice", typeStr(t));
+        case .RelativePtr;
+            // @Incomplete: copy relative pointers with their targets at the same distance.
+            off: s64 = 0;
+            copyBytes(*off, cast(*void) addr, u.OffsetType.Size);
+            if off != 0  fail(s, "a #run result cannot contain the relative pointer % yet", typeStr(t));
+        case;
+            fail(s, "a #run result cannot contain a value of type %", typeStr(t));
+    }
+}
+
+// The pointer at slot points to count values of type t at target.
+reach :: (s: *Serializer, slot: u64, target: u64, t: *Types.Type, count: s64) {
+    size := t.Size * count;
+    r := VM.regionOf(s.Machine, target, Math.max(size, cast(s64) 1));
+    if r.Kind == .Global {
+        if s.RM.Entities[r.Index] != null || (s.RM.TypeInfos[r.Index] != null && target == r.Base) {
+            // A pointer to a program global or to a TypeInfo points to the one of the program, not to a copy.
+            arrayAdd(*s.Slots, Slot.{ Addr = slot, Target = target });
+            return;
+        }
+        if !s.RM.TypeInfoData[r.Index] {
+            fail(s, "the #run result points to memory of the compiler");
+            return;
+        }
+    } else if r.Kind == .Stack {
+        fail(s, "the #run result points to a local variable, which does not live after the #run");
+        return;
+    } else if r.Kind != .String && r.Kind != .Data {
+        fail(s, "the #run result points to memory that the interpreter does not own (for example memory from C)");
+        return;
+    }
+    arrayAdd(*s.Slots, Slot.{ Addr = slot, Target = target });
+    v := View.{ target, t };
+    key := Strings.clone(cast(string) (cast(*u8) *v)[0..<sizeOf(View)], TEMP);
+    if !HM.set(s.Seen, key, true)  return;
+    arrayAdd(*s.Ranges, Range.{ target, target + cast(u64) size, Math.max(t.Align, cast(s64) 1) });
+    arrayAdd(*s.Views, v);
+}
+
+// Merges overlapping ranges into blocks. The root range is block 0 and stays alone.
+makeBlocks :: (s: *Serializer) {
+    root := s.Ranges[0];
+    arrayAdd(*s.Blocks, Block.{ root.Lo, root.Hi, root.Align });
+    rest := s.Ranges[1..<s.Ranges.Count];
+    sortBy(rest, (a: Range, b: Range) -> bool { return a.Lo < b.Lo; });
+    for r: rest {
+        if s.Blocks.Count > 1 {
+            last := *s.Blocks[s.Blocks.Count - 1];
+            if r.Lo < last.Hi || (r.Lo == last.Hi && r.Lo == r.Hi) {
+                last.Hi    = Math.max(last.Hi, r.Hi);
+                last.Align = Math.max(last.Align, r.Align);
+                continue;
+            }
+        }
+        arrayAdd(*s.Blocks, Block.{ r.Lo, r.Hi, r.Align });
+    }
+    // A block starts at the alignment of its largest member, so the members keep their alignment.
+    for i: 1..<s.Blocks.Count {
+        b := *s.Blocks[i];
+        b.Lo = b.Lo & ~cast(u64) (b.Align - 1);
+    }
+}
+
+// The block that holds [addr, addr+1), as an index and an offset.
+findBlock :: (s: *Serializer, addr: u64) -> s64, s64 {
+    for b, i: s.Blocks {
+        if addr >= b.Lo && (addr < b.Hi || (addr == b.Lo && b.Lo == b.Hi))  return i, cast(s64) (addr - b.Lo);
+    }
+    return -1, 0;
+}
+
+makeData :: (s: *Serializer, alloc: Allocator) -> *Check.RunData {
+    data := new(Check.RunData, alloc);
+    data.Blocks = newArray(s.Blocks.Count, Check.RunBlock, alloc);
+    relocs := newArray(s.Blocks.Count, [..] Check.RunReloc, TEMP);
+    for i: 0..<relocs.Count  relocs[i].Allocator = TEMP;
+
+    for b, i: s.Blocks {
+        blk := *data.Blocks[i];
+        blk.Type  = ifx i == 0 then s.Run.Result else blockType(s, b);
+        blk.Bytes = newArray(blk.Type.Size, u8, alloc);
+        copyBytes(blk.Bytes.Data, cast(*u8) b.Lo, cast(s64) (b.Hi - b.Lo));
+    }
+
+    for sl: s.Slots {
+        bi, off := findBlock(s, sl.Addr);
+        assert(bi >= 0, "Comptime: a pointer slot outside of the copied memory");
+        rel := Check.RunReloc.{ Offset = off };
+        if sl.Lit != null {
+            rel.Kind = .Proc;
+            rel.Lit  = sl.Lit;
+        } else {
+            r := VM.regionOf(s.Machine, sl.Target, 1);
+            if r.Kind == .Global && s.RM.Entities[r.Index] != null {
+                rel.Kind   = .Global;
+                rel.Global = s.RM.Entities[r.Index];
+                rel.Addend = cast(s64) (sl.Target - r.Base);
+            } else if r.Kind == .Global && s.RM.TypeInfos[r.Index] != null {
+                rel.Kind = .TypeInfo;
+                rel.Type = s.RM.TypeInfos[r.Index];
+            } else {
+                tb, toff := findBlock(s, sl.Target);
+                assert(tb > 0, "Comptime: a pointer to memory that was not copied");
+                rel.Kind   = .Block;
+                rel.Block  = tb;
+                rel.Addend = toff;
+            }
+        }
+        zeroBytes(data.Blocks[bi].Bytes.Data + off, 8);
+        arrayAdd(*relocs[bi], rel);
+    }
+    for i: 0..<data.Blocks.Count {
+        list := relocs[i][0..<relocs[i].Count];
+        sortBy(list, (a: Check.RunReloc, b: Check.RunReloc) -> bool { return a.Offset < b.Offset; });
+        copied := newArray(list.Count, Check.RunReloc, alloc);
+        for r, j: list  copied[j] = r;
+        data.Blocks[i].Relocs = copied;
+    }
+    return data;
+}
+
+// An array type with the size of the block (rounded up) and its alignment.
+blockType :: (s: *Serializer, b: Block) -> *Types.Type {
+    elem := Types.tU64;
+    if b.Align == 1       elem = Types.tU8;
+    else if b.Align == 2  elem = Types.tU16;
+    else if b.Align == 4  elem = Types.tU32;
+    n := (cast(s64) (b.Hi - b.Lo) + elem.Size - 1) / elem.Size;
+    return Types.arrayOf(s.Table, elem, Math.max(n, cast(s64) 1));
+}

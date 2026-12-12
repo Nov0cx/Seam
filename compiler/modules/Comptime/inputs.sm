@@ -1,0 +1,255 @@
+// Declared compile-time inputs (compilerReadFile, compilerListFiles, compilerGetEnv,
+// CompileTimeCommandLine) and the -trace-run and -profile-run reports (Apache 2.0 license, see LICENSE).
+
+InputKind :: enum u8 {
+    CommandLine;
+    ReadFile;
+    ListFiles;
+    GetEnv;
+}
+
+DeclaredInput :: struct {
+    Kind:  InputKind;
+    Key:   string; // path, directory or environment variable name
+    Value: string; // environment value or formatted command-line arguments
+    Found: bool;
+    Count: s64;    // bytes read, directory entries or argument count
+}
+
+RunRecord :: struct {
+    File:         *Source.SourceFile;
+    Span:         Source.Span;
+    Reason:       Check.RunReason;
+    DurationNs:   s64;
+    PeakMemory:   s64;
+    Inputs:       [] DeclaredInput;
+    ForeignCalls: [] string;
+    Cacheable:    bool; // false when the #run made an untracked #foreign call
+    Ok:           bool;
+}
+
+// Runs compilerReadFile, compilerListFiles or compilerGetEnv. args are the addresses of the
+// argument, then of each result.
+callInput :: (state: *State, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64, span: Source.Span) -> bool {
+    run := activeRun(state, vm);
+    if run == null  return VM.callError(vm, span, "'%' can only run in #run code", IR.compilerProcName(id));
+    w := machineWriter(run);
+    key, ok := readMachineString(vm, args[0], span);
+    if !ok  return false;
+
+    if id == .ReadFile {
+        data, found := state.FS.ReadEntireFile(resolveInputPath(state, run, key), TEMP);
+        if !found {
+            (cast(*string) args[1]).* = "";
+            (cast(*u8) args[2]).* = 0;
+            recordInput(run, .{ Kind = .ReadFile, Key = key });
+            return true;
+        }
+        (cast(*string) args[1]).* = machineString(*w, cast(string) data);
+        if !w.Ok  return false;
+        (cast(*u8) args[2]).* = 1;
+        recordInput(run, .{ Kind = .ReadFile, Key = key, Found = true, Count = data.Count });
+        return true;
+    }
+    if id == .ListFiles {
+        entries, found := state.FS.ListDirectory(resolveInputPath(state, run, key), TEMP);
+        if !found {
+            writeSlice(args[1], 0, 0);
+            (cast(*u8) args[2]).* = 0;
+            recordInput(run, .{ Kind = .ListFiles, Key = key });
+            return true;
+        }
+        names := newArray(entries.Count, string, TEMP);
+        for e, i: entries  names[i] = e.Name;
+        sortBy(names, (a: string, b: string) -> bool { return Strings.compare(a, b) < 0; });
+        buf: u64 = 0;
+        if names.Count > 0 {
+            buf = machineAlloc(*w, names.Count * 16, 8);
+            for name, i: names {
+                if !w.Ok  break;
+                (cast(*string) (buf + cast(u64) (i * 16))).* = machineString(*w, name);
+            }
+            if !w.Ok  return false;
+        }
+        writeSlice(args[1], buf, names.Count);
+        (cast(*u8) args[2]).* = 1;
+        recordInput(run, .{ Kind = .ListFiles, Key = key, Found = true, Count = names.Count });
+        return true;
+    }
+    if id == .GetEnv {
+        value, found := lookupEnv(key);
+        if !found {
+            (cast(*string) args[1]).* = "";
+            (cast(*u8) args[2]).* = 0;
+            recordInput(run, .{ Kind = .GetEnv, Key = key });
+            return true;
+        }
+        (cast(*string) args[1]).* = machineString(*w, value);
+        if !w.Ok  return false;
+        (cast(*u8) args[2]).* = 1;
+        recordInput(run, .{ Kind = .GetEnv, Key = key, Value = value, Found = true });
+        return true;
+    }
+    return false;
+}
+
+// Records CompileTimeCommandLine as a declared input of run.
+recordCommandLine :: (run: *ActiveRun, cliArgs: [] string) {
+    if run == null  return;
+    b: StringBuilder;
+    builderInit(*b, 64, TEMP);
+    builderAppendByte(*b, 91); // '['
+    for arg, i: cliArgs {
+        if i > 0  builderAppend(*b, ", ");
+        Lexer.writeQuoted(*b, arg);
+    }
+    builderAppendByte(*b, 93); // ']'
+    recordInput(run, .{ Kind = .CommandLine, Value = builderStringView(*b), Found = true, Count = cliArgs.Count });
+}
+
+recordInput :: (run: *ActiveRun, inp: DeclaredInput) {
+    copy := inp;
+    copy.Key   = Strings.clone(inp.Key, run.Allocator);
+    copy.Value = Strings.clone(inp.Value, run.Allocator);
+    arrayAdd(*run.Inputs, copy);
+}
+
+readMachineString :: (vm: *VM.Machine, addr: u64, span: Source.Span) -> string, bool {
+    raw := (cast(*string) addr).*;
+    if raw.Count <= 0  return "", true;
+    if VM.regionOf(vm, cast(u64) raw.Data, raw.Count).Kind == .None {
+        return "", VM.callError(vm, span, "the string is not memory of the program");
+    }
+    return Strings.clone(raw, TEMP), true;
+}
+
+resolveInputPath :: (state: *State, run: *ActiveRun, path: string) -> string {
+    if Check.isAbsPath(path)  return path;
+    base := state.BaseDir;
+    if base.Count == 0 && run.File != null  base = Check.dirOf(run.File.Path);
+    if base.Count == 0 || base == "."  return path;
+    return Check.joinPath(base, path, TEMP);
+}
+
+runReasonName :: (r: Check.RunReason) -> string {
+    if r == {
+        case .Constant;    return "constant";
+        case .TopLevel;    return "build metaprogram";
+        case .Assert;      return "#assert";
+        case .GlobalInit;  return "global initializer";
+        case .Insert;      return "#insert";
+        case .Modify;      return "#modify";
+    }
+    return "";
+}
+
+// Writes the -trace-run report for all recorded #run blocks.
+writeTraceRun :: (b: *StringBuilder, records: [] RunRecord) {
+    for rec: records {
+        print(b, "%  %\n", formatLocation(rec.File, rec.Span), runReasonName(rec.Reason));
+        for inp: rec.Inputs {
+            if inp.Kind == .CommandLine {
+                print(b, "  input: CompileTimeCommandLine = %\n", inp.Value);
+                continue;
+            }
+            builderAppend(b, "  input: ");
+            if inp.Kind == {
+                case .ReadFile;   builderAppend(b, "compilerReadFile(");
+                case .ListFiles;  builderAppend(b, "compilerListFiles(");
+                case .GetEnv;     builderAppend(b, "compilerGetEnv(");
+            }
+            Lexer.writeQuoted(b, inp.Key);
+            builderAppend(b, ")");
+            if inp.Kind == {
+                case .ReadFile;
+                    if inp.Found  print(b, " (% bytes)", inp.Count);
+                    else          builderAppend(b, " (not found)");
+                case .ListFiles;
+                    if inp.Found  print(b, " (% entries)", inp.Count);
+                    else          builderAppend(b, " (not found)");
+                case .GetEnv;
+                    if inp.Found {
+                        builderAppend(b, " = ");
+                        Lexer.writeQuoted(b, inp.Value);
+                    } else {
+                        builderAppend(b, " (not set)");
+                    }
+            }
+            builderAppendByte(b, 10);
+        }
+        if rec.ForeignCalls.Count > 0 {
+            builderAppend(b, "  untracked #foreign: ");
+            for name, i: rec.ForeignCalls {
+                if i > 0  builderAppend(b, ", ");
+                builderAppend(b, name);
+            }
+            builderAppend(b, " (not cacheable)\n");
+        }
+    }
+}
+
+// Writes the -profile-run report for all recorded #run blocks.
+writeProfileRun :: (b: *StringBuilder, records: [] RunRecord) {
+    if records.Count == 0 {
+        builderAppend(b, "compile-time profile: no #run blocks\n");
+        return;
+    }
+    builderAppend(b, "compile-time profile:\n");
+    totalNs: s64 = 0;
+    maxPeak: s64 = 0;
+    for rec: records {
+        builderAppend(b, "  ");
+        padRight(b, formatLocation(rec.File, rec.Span), 36);
+        builderAppendByte(b, 32);
+        padRight(b, runReasonName(rec.Reason), 18);
+        builderAppendByte(b, 32);
+        padLeft(b, formatMs(rec.DurationNs), 8);
+        builderAppend(b, " ms  ");
+        padLeft(b, formatBytes(rec.PeakMemory), 10);
+        builderAppendByte(b, 10);
+        totalNs += rec.DurationNs;
+        maxPeak = Math.max(maxPeak, rec.PeakMemory);
+    }
+    builderAppend(b, "  ");
+    padRight(b, "total", 55);
+    builderAppendByte(b, 32);
+    padLeft(b, formatMs(totalNs), 8);
+    builderAppend(b, " ms  ");
+    padLeft(b, formatBytes(maxPeak), 10);
+    builderAppend(b, " (peak)\n");
+}
+
+formatLocation :: (file: *Source.SourceFile, span: Source.Span) -> string {
+    if file == null  return "<unknown>:0:0";
+    lc := Source.lineCol(file, span.Lo);
+    return tprint("%:%:%", file.Path, lc.Line, lc.Col);
+}
+
+// n / scale with one or two decimals, rounded.
+formatFixed :: (n: s64, scale: s64, decimals: s64) -> string {
+    unit: s64 = ifx decimals == 1 then 10 else 100;
+    v := (n * unit + scale / 2) / scale;
+    frac := tprint("%", v % unit);
+    if frac.Count < decimals  frac = tprint("0%", frac);
+    return tprint("%.%", v / unit, frac);
+}
+
+formatMs :: (ns: s64) -> string {
+    return formatFixed(ns, 1000000, 2);
+}
+
+formatBytes :: (n: s64) -> string {
+    if n >= MiB  return tprint("% MiB", formatFixed(n, MiB, 1));
+    if n >= KiB  return tprint("% KiB", formatFixed(n, KiB, 1));
+    return tprint("% B", n);
+}
+
+padRight :: (b: *StringBuilder, s: string, width: s64) {
+    builderAppend(b, s);
+    for s.Count..<width  builderAppendByte(b, 32);
+}
+
+padLeft :: (b: *StringBuilder, s: string, width: s64) {
+    for s.Count..<width  builderAppendByte(b, 32);
+    builderAppend(b, s);
+}

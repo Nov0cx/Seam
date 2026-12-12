@@ -1,0 +1,174 @@
+// Unit tests for the Comptime module: #run through the VM, results, inputs and reports (Apache 2.0 license, see LICENSE).
+
+Comptime :: #import "Comptime";
+OSFS     :: #import "FileSystem"(impl = "OS");
+HM       :: #import "HashMap"(impl = "SwissSWAR");
+
+// Checks code with #run through Comptime. Inputs of the #run code come from MemFS. Returns the
+// diagnostics. Records and the output of the #run code go to state.
+checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile)) -> string {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    alloc := arenaAllocator(*arena);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags);
+    defer Diag.destroy(*diags);
+    file := Source.makeFile("test.sm", code, alloc);
+    tokens := Lexer.tokenize(file, *diags, alloc);
+    root := Parser.parseTokens(file, tokens, *diags, alloc);
+    opts: Check.Options;
+    Comptime.install(MemFS, *opts, state);
+    out := Check.checkFile(OSFS, file, root, *diags, alloc, opts);
+    defer Check.destroy(out);
+    if diags.ErrorCount == 0  check(out);
+    return Strings.clone(Diag.toString(*diags, TEMP), context.Allocator);
+}
+
+// The diagnostics of code are expected. check sees the result when there is no error.
+expectRuns :: (code: string, expected: string, check := (out: *Check.CheckedFile) {}) {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        output: StringBuilder;
+        builderInit(*output, 64);
+        defer builderFree(*output);
+        state := Comptime.State.{ Out = *output };
+        defer Comptime.destroy(*state);
+        text := checkWithRuns(code, *state, check);
+        defer free(text.Data, text.Count);
+        if text != expected  print("%", text);
+        expectEq(text, expected);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// Scalar results become constants. A result with pointers becomes blocks: the struct, then the
+// memory it reaches, with relocations to blocks, to program globals and to procedures.
+comptimeScalarsAndData :: () @test {
+    expectRuns(#string END
+Color :: enum u8 { Red; Green; Blue; }
+fact :: (n: s64) -> s64 { if n < 2  return 1; return n * fact(n - 1); }
+pick :: () -> Type { return ifx fact(3) == 6 then u16 else u8; }
+F :: #run fact(5);
+C :: #run cast(Color) (fact(3) - 4);
+H :: #run cast(f32) fact(3) / 4;
+S :: #run -> string { return "abc"; };
+B :: #run fact(2) == 2;
+T :: #run pick();
+#assert F == 120 && C == .Blue && H == 1.5 && S == "abc" && B && T == u16;
+
+counter: s64 = 5;
+Pair :: struct { Name: string; Count: *s64; Next: *Pair; Fn: (x: s64) -> s64; }
+makePair :: () -> Pair {
+    p := Pair.{ Name = "seam", Count = *counter, Fn = fact };
+    p.Next = new(Pair);
+    p.Next.Name = "next";
+    return p;
+}
+LINKED :: #run makePair();
+main :: () { _ = LINKED; _ = T; }
+END, "", (out: *Check.CheckedFile) {
+        found := false;
+        slot: s64 = 0;
+        for true {
+            _, run, ok := HM.nextEntry(out.Runs, *slot);
+            if !ok  break;
+            data := run.*.Data;
+            if data == null  continue;
+            found = true;
+            // The struct, its name, the next struct and its name.
+            expectEq(data.Blocks.Count, cast(s64) 4);
+            kinds: [4] s64;
+            for r: data.Blocks[0].Relocs  kinds[cast(s64) r.Kind] += 1;
+            expectEq(kinds[cast(s64) Check.RunRelocKind.Block], cast(s64) 2);
+            expectEq(kinds[cast(s64) Check.RunRelocKind.Global], cast(s64) 1);
+            expectEq(kinds[cast(s64) Check.RunRelocKind.Proc], cast(s64) 1);
+            expectEq(cast(string) data.Blocks[1].Bytes[0..<4], "seam");
+        }
+        expect(found);
+    });
+}
+
+// A result that cannot be copied is an error at the #run, with a note when the run failed.
+comptimeResultErrors :: () @test {
+    expectRuns(#string END
+local :: () -> *s64 { x: s64 = 3; return *x; }
+P :: #run local();
+END, #string END
+test.sm:2:6: error: the #run result points to a local variable, which does not live after the #run
+    P :: #run local();
+         ^~~~~~~~~~~~
+test.sm:2:6: note: while running this #run
+    P :: #run local();
+         ^~~~~~~~~~~~
+
+END);
+    expectRuns(#string END
+div :: (a: s64) -> s64 { return 10 / a; }
+X :: #run div(0);
+END, #string END
+test.sm:1:33: error: division by zero
+    div :: (a: s64) -> s64 { return 10 / a; }
+                                    ^~~~~~
+test.sm:2:6: note: while running this #run
+    X :: #run div(0);
+         ^~~~~~~~~~~
+
+END);
+}
+
+// compilerReadFile and compilerGetEnv give their values and become declared inputs of the run.
+comptimeInputsAndTrace :: () @test {
+    expectEq(MemFS.writeEntireFile("cfg.txt", cast([] u8) "seven!!"), .None);
+    defer MemFS.remove("cfg.txt");
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        output: StringBuilder;
+        builderInit(*output, 64);
+        defer builderFree(*output);
+        state := Comptime.State.{ Out = *output };
+        defer Comptime.destroy(*state);
+        text := checkWithRuns(#string END
+#import "Compiler";
+size :: () -> s64 #compile_time {
+    data, ok := compilerReadFile("cfg.txt");
+    _, set := compilerGetEnv("SEAM_COMPTIME_TEST_UNSET");
+    if !ok || set  return -1;
+    return data.Count;
+}
+#assert #run size() == 7;
+END, *state, (out: *Check.CheckedFile) {});
+        defer free(text.Data, text.Count);
+        expectEq(text, "");
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
+        Comptime.writeTraceRun(*b, state.Records[0..<state.Records.Count]);
+        expectEq(builderStringView(*b), #string END
+test.sm:8:9  constant
+  input: compilerReadFile("cfg.txt") (7 bytes)
+  input: compilerGetEnv("SEAM_COMPTIME_TEST_UNSET") (not set)
+
+END);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+comptimeProfileFormatting :: () @test {
+    file := Source.makeFile("main.sm", "X :: #run f();\n", TEMP);
+    records := [2] Comptime.RunRecord.[
+        .{ File = file, Span = .{ 5, 13 }, Reason = .Constant, DurationNs = 1500000, PeakMemory = 2048, Ok = true },
+        .{ File = file, Span = .{ 0, 14 }, Reason = .TopLevel, DurationNs = 5000000, PeakMemory = 2 * MiB, Ok = true },
+    ];
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    Comptime.writeProfileRun(*b, records[0..<2]);
+    expectEq(builderStringView(*b), #string END
+compile-time profile:
+  main.sm:1:6                          constant               1.50 ms     2.0 KiB
+  main.sm:1:1                          build metaprogram      5.00 ms     2.0 MiB
+  total                                                       6.50 ms     2.0 MiB (peak)
+
+END);
+}

@@ -1,0 +1,264 @@
+// Values that the compiler writes into the machine of a running #run (Apache 2.0 license, see
+// LICENSE): strings, TypeInfo and notes of types that the #run module does not have (the types of
+// another workspace).
+
+// A #run that runs now.
+ActiveRun :: struct {
+    Machine:   *VM.Machine;
+    RM:        *Lower.RunModule;
+    Session:   *Check.Session;
+    TypeInfos: *HM.Map(*Types.Type, u64); // TypeInfo in the machine; made at the first use
+    File:      *Source.SourceFile;        // the file of the #run
+    Allocator: Allocator;                 // memory that lives as long as the run
+    CodeNodes: *HM.Map(u64, CodeOrigin);  // the nodes that compilerGetNodes wrote
+    Inputs:    [..] DeclaredInput;        // declared inputs recorded during this #run
+}
+
+// The running #run of vm, or null.
+activeRun :: (state: *State, vm: *VM.Machine) -> *ActiveRun {
+    for < r: state.Runs {
+        if r.Machine == vm  return r;
+    }
+    return null;
+}
+
+// Writes values into the machine of a run. After an allocation fails, Ok is false and nothing
+// more is written.
+MachineWriter :: struct {
+    Run:   *ActiveRun;
+    Table: *Types.Table; // the layouts of TypeInfo, Note and Any
+    Ok:    bool;
+}
+
+machineWriter :: (run: *ActiveRun) -> MachineWriter {
+    return .{ Run = run, Table = *Check.sessionOutput(run.Session).Table, Ok = true };
+}
+
+// Zeroed memory in the machine; 0 after a failure.
+machineAlloc :: (w: *MachineWriter, size: s64, align: s64) -> u64 {
+    if !w.Ok  return 0;
+    addr := cast(u64) VM.allocData(w.Run.Machine, size, align, null, null);
+    w.Ok = addr != 0;
+    return addr;
+}
+
+// A copy of s in the machine, as a string value.
+machineString :: (w: *MachineWriter, s: string) -> string {
+    if s.Count == 0  return "";
+    data := machineAlloc(w, s.Count, 1);
+    if data == 0  return "";
+    copyBytes(cast(*u8) data, s.Data, s.Count);
+    return cast(string) (cast(*u8) data)[0..<s.Count];
+}
+
+// The TypeInfo of t in the machine. A type whose TypeInfo the #run module has gives that global,
+// so primitive types compare equal to the Type values of the #run code.
+machineTypeInfo :: (w: *MachineWriter, t: *Types.Type) -> u64 {
+    run := w.Run;
+    if run.TypeInfos == null {
+        run.TypeInfos = HM.create(*Types.Type, u64, 16, run.Allocator);
+        for ty, g: run.RM.TypeInfos {
+            if ty != null  HM.set(run.TypeInfos, ty, run.Machine.Prog.GlobalAddrs[g]);
+        }
+    }
+    known, found := HM.get(run.TypeInfos, t);
+    if found  return known;
+    tbl := w.Table;
+
+    ti := tbl.TTypeInfo;
+    tag: u64 = 0;
+    kind := ifx t == Types.tType then Types.Kind.Void else t.Kind;
+    if kind == {
+        case .Int;          ti = tbl.TTypeInfoInt;      tag = 1;
+        case .Float;        tag = 2;
+        case .Bool;         tag = 3;
+        case .String;       tag = 4;
+        case .Pointer;      ti = tbl.TTypeInfoPtr;      tag = 5;
+        case .RelativePtr;  ti = tbl.TTypeInfoRelPtr;   tag = 6;
+        case .Proc;         ti = tbl.TTypeInfoProc;     tag = 7;
+        case .Struct;
+            if t.IsAny {
+                tag = 13;
+            } else {
+                ti  = tbl.TTypeInfoStruct;
+                tag = 8;
+            }
+        case .Union;        ti = tbl.TTypeInfoStruct;   tag = 9;
+        case .Array, .Slice, .DynamicArray;  ti = tbl.TTypeInfoArray;  tag = 10;
+        case .Enum;         ti = tbl.TTypeInfoEnum;     tag = 11;
+        case .Distinct;     ti = tbl.TTypeInfoDistinct; tag = 12;
+    }
+    if t == Types.tType  tag = 14;
+
+    // In the cache before the parts, so that cyclic types refer to it.
+    addr := machineAlloc(w, ti.Size, ti.Align);
+    if addr == 0  return 0;
+    HM.set(run.TypeInfos, t, addr);
+    put(addr, tbl.TTypeInfo, 0, tag);
+    put(addr, tbl.TTypeInfo, 1, cast(u64) t.Size);
+
+    if kind == {
+        case .Int;
+            put(addr, ti, 1, boolBits(t.Signed));
+        case .Pointer;
+            put(addr, ti, 1, machineTypeInfo(w, t.Elem));
+        case .RelativePtr;
+            put(addr, ti, 1, machineTypeInfo(w, t.Elem));
+            put(addr, ti, 2, machineTypeInfo(w, t.OffsetType));
+        case .Proc;
+            putSlice(addr, ti, 1, typeInfoArray(w, t.Params), t.Params.Count);
+            putSlice(addr, ti, 2, typeInfoArray(w, t.Results), t.Results.Count);
+            put(addr, ti, 3, boolBits(t.IsVariadic));
+            put(addr, ti, 4, boolBits(t.CCall));
+            put(addr, ti, 5, boolBits(t.CVariadic));
+        case .Struct, .Union;
+            if !t.IsAny {
+                mt := tbl.TTypeInfoMember;
+                members: u64 = 0;
+                if t.Fields.Count > 0  members = machineAlloc(w, mt.Size * t.Fields.Count, mt.Align);
+                for f, i: t.Fields {
+                    if !w.Ok  break;
+                    m := members + cast(u64) (i * mt.Size);
+                    putString(w, m, mt, 0, f.Name);
+                    put(m, mt, 1, machineTypeInfo(w, f.Type));
+                    put(m, mt, 2, cast(u64) f.Offset);
+                    put(m, mt, 3, cast(u64) f.BitOffset);
+                    put(m, mt, 4, cast(u64) f.BitSize);
+                    put(m, mt, 5, boolBits(f.IsUsing));
+                    data, count := machineNotes(w, f.Notes);
+                    putSlice(m, mt, 6, data, count);
+                }
+                putString(w, addr, ti, 1, t.Name);
+                putSlice(addr, ti, 2, members, t.Fields.Count);
+                data, count := machineNotes(w, t.Notes);
+                putSlice(addr, ti, 3, data, count);
+            }
+        case .Array, .Slice, .DynamicArray;
+            put(addr, ti, 1, machineTypeInfo(w, t.Elem));
+            put(addr, ti, 2, ifx t.Kind == .Array then cast(u64) t.Len else 0xFFFF_FFFF_FFFF_FFFF);
+            put(addr, ti, 3, boolBits(t.Kind == .DynamicArray));
+        case .Enum;
+            n := t.Members.Count;
+            notesT := Types.sliceOf(tbl, tbl.TNote);
+            names: u64 = 0;
+            values: u64 = 0;
+            memberNotes: u64 = 0;
+            if n > 0 {
+                names       = machineAlloc(w, n * 16, 8);
+                values      = machineAlloc(w, n * 8, 8);
+                memberNotes = machineAlloc(w, n * notesT.Size, 8);
+            }
+            anyNotes := false;
+            for m, i: t.Members {
+                if !w.Ok  break;
+                (cast(*string) (names + cast(u64) (i * 16))).* = machineString(w, m.Name);
+                (cast(*s64) (values + cast(u64) (i * 8))).* = Types.s128ToS64(m.Value);
+                data, count := machineNotes(w, m.Notes);
+                writeSlice(memberNotes + cast(u64) (i * notesT.Size), data, count);
+                anyNotes = anyNotes || count > 0;
+            }
+            putString(w, addr, ti, 1, t.Name);
+            put(addr, ti, 2, machineTypeInfo(w, t.Elem));
+            putSlice(addr, ti, 3, names, n);
+            putSlice(addr, ti, 4, values, n);
+            put(addr, ti, 5, boolBits(t.IsFlags));
+            data, count := machineNotes(w, t.Notes);
+            putSlice(addr, ti, 6, data, count);
+            if anyNotes  putSlice(addr, ti, 7, memberNotes, n);
+        case .Distinct;
+            putString(w, addr, ti, 1, t.Name);
+            put(addr, ti, 2, machineTypeInfo(w, t.Elem));
+            data, count := machineNotes(w, t.Notes);
+            putSlice(addr, ti, 3, data, count);
+    }
+    return ifx w.Ok then addr else 0;
+}
+
+// A [] Note of notes in the machine. The value of each argument is an Any that points to a copy
+// of the constant.
+machineNotes :: (w: *MachineWriter, notes: [] Types.Note) -> u64, s64 {
+    if notes.Count == 0  return 0, 0;
+    tbl := w.Table;
+    nt  := tbl.TNote;
+    at  := tbl.TNoteArg;
+    data := machineAlloc(w, nt.Size * notes.Count, nt.Align);
+    for n, i: notes {
+        if !w.Ok  break;
+        note := data + cast(u64) (i * nt.Size);
+        putString(w, note, nt, 0, n.Name);
+        args: u64 = 0;
+        if n.Args.Count > 0  args = machineAlloc(w, at.Size * n.Args.Count, at.Align);
+        for a, j: n.Args {
+            if !w.Ok  break;
+            arg   := args + cast(u64) (j * at.Size);
+            value := machineAlloc(w, a.Type.Size, a.Type.Align);
+            if value != 0  writeConst(w, value, a.Type, a.Value);
+            putString(w, arg, at, 0, a.Name);
+            any := arg + cast(u64) at.Fields[1].Offset;
+            put(any, tbl.TAny, 0, machineTypeInfo(w, a.Type));
+            put(any, tbl.TAny, 1, value);
+        }
+        putSlice(note, nt, 1, args, n.Args.Count);
+    }
+    return data, notes.Count;
+}
+
+typeInfoArray :: (w: *MachineWriter, list: [] *Types.Type) -> u64 {
+    if list.Count == 0  return 0;
+    arr := machineAlloc(w, 8 * list.Count, 8);
+    for t, i: list {
+        if !w.Ok  break;
+        (cast(*u64) (arr + cast(u64) (i * 8))).* = machineTypeInfo(w, t);
+    }
+    return arr;
+}
+
+writeConst :: (w: *MachineWriter, addr: u64, t: *Types.Type, value: Types.ConstValue) {
+    if value.Kind == {
+        case .Int;     writeBits(addr, Types.underlying(t).Size, Types.s128ToU64(value.IntVal));
+        case .Float;
+            if Types.underlying(t).Size == 4 {
+                (cast(*f32) addr).* = cast(f32) value.FloatVal;
+            } else {
+                (cast(*f64) addr).* = value.FloatVal;
+            }
+        case .Bool;    (cast(*u8) addr).* = cast(u8) boolBits(value.BoolVal);
+        case .String;  (cast(*string) addr).* = machineString(w, value.StringVal);
+    }
+}
+
+// Writes bits into field index of a struct of type st at addr.
+put :: (addr: u64, st: *Types.Type, index: s64, bits: u64) {
+    if addr == 0  return;
+    f := st.Fields[index];
+    writeBits(addr + cast(u64) f.Offset, f.Type.Size, bits);
+}
+
+putSlice :: (addr: u64, st: *Types.Type, index: s64, data: u64, count: s64) {
+    if addr == 0  return;
+    writeSlice(addr + cast(u64) st.Fields[index].Offset, data, count);
+}
+
+putString :: (w: *MachineWriter, addr: u64, st: *Types.Type, index: s64, s: string) {
+    if addr == 0  return;
+    (cast(*string) (addr + cast(u64) st.Fields[index].Offset)).* = machineString(w, s);
+}
+
+// A slice value: the data pointer, then the count.
+writeSlice :: (at: u64, data: u64, count: s64) {
+    (cast(*u64) at).* = data;
+    (cast(*s64) (at + 8)).* = count;
+}
+
+writeBits :: (addr: u64, size: s64, bits: u64) {
+    if size == {
+        case 1;  (cast(*u8) addr).* = cast(u8) bits;
+        case 2;  (cast(*u16) addr).* = cast(u16) bits;
+        case 4;  (cast(*u32) addr).* = cast(u32) bits;
+        case 8;  (cast(*u64) addr).* = bits;
+    }
+}
+
+boolBits :: (b: bool) -> u64 {
+    return ifx b then cast(u64) 1 else cast(u64) 0;
+}

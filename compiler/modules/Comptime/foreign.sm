@@ -1,0 +1,151 @@
+// The C functions of #foreign procedures in #run code, and the environment (Apache 2.0 license,
+// see LICENSE).
+
+#if OS == .Windows {
+    C_RUNTIME   := [2] string.[ "ucrtbase.dll", "msvcrt.dll" ];
+    DYNAMIC_EXT :: ".dll";
+} else {
+    C_RUNTIME   := [2] string.[ "libc.so.6", "libm.so.6" ];
+    DYNAMIC_EXT :: ".so";
+}
+
+// The loaded libraries and found symbols, for the whole compilation. A failed load is kept as null.
+ForeignCache :: struct {
+    Libs:    *HM.Map(string, *void);
+    Symbols: *HM.Map(string, *void);
+}
+
+// Finds the C function of p: in the dynamic form of each library of the program, then in the C runtime.
+resolveForeign :: (data: *void, m: *IR.Module, p: *IR.Proc) -> *void, string {
+    state := cast(*State) data;
+    known, found := HM.get(state.Cache.Symbols, p.CName);
+    if found && known != null  return known, "";
+    staticOnly := "";
+    for lib: m.Libraries {
+        path, ok := dynamicPath(state, lib);
+        if !ok {
+            staticOnly = lib.Name;
+            continue;
+        }
+        fn := findSymbol(state, path, p.CName);
+        if fn != null  return fn, "";
+    }
+    for name: C_RUNTIME {
+        fn := findSymbol(state, name, p.CName);
+        if fn != null  return fn, "";
+    }
+    if staticOnly.Count > 0 {
+        return null, tprint("the symbol is not in a dynamic library, and '%' has no % form that #run can load", staticOnly, DYNAMIC_EXT);
+    }
+    return null, "the symbol is not in the C runtime or in a library of the program";
+}
+
+CFlush :: #type (stream: *void) -> s32 #c_call;
+
+// Flushes the output buffers of the C runtimes, so the output of C code in #run comes before later output.
+flushCOutput :: (state: *State) {
+    for name: C_RUNTIME {
+        lib, found := HM.get(state.Cache.Libs, name);
+        if !found || lib == null  continue;
+        fn := symbolAddress(lib, "fflush");
+        if fn == null  continue;
+        flush := (cast(*CFlush) *fn).*;
+        flush(null);
+    }
+}
+
+// The file to load for lib. ok is false for a library file without a dynamic form.
+dynamicPath :: (state: *State, lib: IR.Library) -> string, bool {
+    if lib.System {
+        #if OS == .Windows {
+            if lib.Name == "libc" || lib.Name == "libm"  return "", true;
+            return tprint("%.dll", lib.Name), true;
+        } else {
+            return tprint("lib%.so", Strings.trimPrefix(lib.Name, "lib")), true;
+        }
+    }
+    if Strings.endsWith(lib.Name, DYNAMIC_EXT)  return lib.Name, true;
+    path := tprint("%%", stripExtension(lib.Name), DYNAMIC_EXT);
+    exists, isDir := state.FS.Exists(path);
+    return path, exists && !isDir;
+}
+
+// path without the extension of its last element.
+stripExtension :: (path: string) -> string {
+    for < i: 0..<path.Count {
+        ch := path[i];
+        if ch == 46  return path[0..<i]; // '.'
+        if Check.isPathSep(ch)  break;
+    }
+    return path;
+}
+
+findSymbol :: (state: *State, path: string, symbol: string) -> *void {
+    if path.Count == 0  return null;
+    cache := *state.Cache;
+    lib, seen := HM.get(cache.Libs, path);
+    if !seen {
+        lib = loadLibrary(path);
+        HM.set(cache.Libs, Strings.clone(path, state.Allocator), lib);
+    }
+    if lib == null  return null;
+    fn := symbolAddress(lib, symbol);
+    if fn == null  return null;
+    if !HM.contains(cache.Symbols, symbol)  HM.set(cache.Symbols, Strings.clone(symbol, state.Allocator), fn);
+    return fn;
+}
+
+// The value of the environment variable name.
+lookupEnv :: (name: string) -> string, bool {
+    value := getenv(tempCString(name));
+    if value == null  return "", false;
+    n: s64 = 0;
+    for (value + n).* != 0  n += 1;
+    return cast(string) value[0..<n], true;
+}
+
+#if OS == .Windows {
+    loadLibrary :: (path: string) -> *void {
+        return LoadLibraryA(tempCString(path));
+    }
+
+    symbolAddress :: (lib: *void, symbol: string) -> *void {
+        return GetProcAddress(lib, tempCString(symbol));
+    }
+
+    unloadLibrary :: (lib: *void) {
+        FreeLibrary(lib);
+    }
+} else {
+    RTLD_NOW :: 2;
+
+    loadLibrary :: (path: string) -> *void {
+        return dlopen(tempCString(path), RTLD_NOW);
+    }
+
+    symbolAddress :: (lib: *void, symbol: string) -> *void {
+        return dlsym(lib, tempCString(symbol));
+    }
+
+    unloadLibrary :: (lib: *void) {
+        dlclose(lib);
+    }
+}
+
+#scope_file
+
+LIBC :: #system_library "libc";
+
+getenv :: (name: *u8) -> *u8 #foreign LIBC;
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+
+    LoadLibraryA   :: (name: *u8) -> *void #foreign KERNEL32;
+    GetProcAddress :: (lib: *void, name: *u8) -> *void #foreign KERNEL32;
+    FreeLibrary    :: (lib: *void) -> s32 #foreign KERNEL32;
+} else {
+    dlopen  :: (path: *u8, flags: s32) -> *void #foreign LIBC;
+    dlsym   :: (lib: *void, name: *u8) -> *void #foreign LIBC;
+    dlclose :: (lib: *void) -> s32 #foreign LIBC;
+}
