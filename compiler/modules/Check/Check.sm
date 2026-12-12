@@ -60,6 +60,7 @@ Options :: struct {
     CheckAllImplementations: bool;
     ExpandSmi:               bool;
     ExplainCall:             string;
+    SourceAllocator:         Allocator; // where loaded and added source files live; empty: the CheckedFile
 }
 
 EntityKind :: enum u8 {
@@ -394,9 +395,10 @@ Session :: struct {
 }
 
 StepEvent :: enum u8 {
-    Done;
-    Typechecked;
-    Idle;
+    Done;              // the check is complete; call finish
+    Typechecked;       // intercept only: sessionTypechecked gives the top-level declarations checked by this step
+    Idle;              // intercept only: no task can continue; code added before the next step can declare missing names
+    InterfaceInstance; // intercept only: sessionInstance gives an instance that an import made
 }
 
 // Per-location cursor saved and restored across lazy resolution and procedure bodies.
@@ -434,6 +436,7 @@ Checker :: struct #no_copy {
     Fs:               FsHooks;
 
     OutAlloc:         Allocator; // arena allocator for CheckedFile persistent data
+    SourceAlloc:      Allocator; // source files: path and text
     ScratchArena:     Arena;     // transient checker state freed in finish()
     ScratchAlloc:     Allocator;
 
@@ -473,6 +476,8 @@ Checker :: struct #no_copy {
     Intercept:        bool;
     IdleTasks:        s64;
     Typechecked:      [..] *Entity;
+    NewInstances:     [..] InstanceEvent; // intercept only: instances for .InterfaceInstance messages
+    SentInstance:     bool;               // the last step gave NewInstances[0]
     ActiveTask:       *Task;
     ActiveEntity:     *Entity;
     ActiveTypes:      [..] *Types.Type;
@@ -617,6 +622,7 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.Opts         = opts;
     c.Fs           = fs;
     c.OutAlloc     = outAlloc;
+    c.SourceAlloc  = ifx opts.SourceAllocator.Proc != null then opts.SourceAllocator else outAlloc;
     c.ScratchAlloc = scratch;
     c.RootFile     = file;
     c.IdleTasks    = -1;
@@ -660,6 +666,7 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.ReadyProcs.Allocator       = scratch;
     c.NameWaiters.Allocator      = scratch;
     c.Typechecked.Allocator      = scratch;
+    c.NewInstances.Allocator     = scratch;
     c.ActiveTypes.Allocator      = scratch;
     c.AddContexts.Allocator      = scratch;
     c.PolyPlaceholders.Allocator = scratch;

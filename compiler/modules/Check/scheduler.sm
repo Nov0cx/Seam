@@ -72,17 +72,39 @@ setIntercept :: (s: *Session, on: bool) {
     s.Checker.Intercept = on;
 }
 
+// The top-level declarations that the last step checked. Valid until the next step.
 sessionTypechecked :: (s: *Session) -> [] *Entity {
     c := s.Checker;
     return c.Typechecked[0..<c.Typechecked.Count];
 }
 
+// The interface instance of an InterfaceInstance event. Valid until the next step.
+sessionInstance :: (s: *Session) -> InstanceEvent {
+    return s.Checker.NewInstances[0];
+}
+
+// checkAllImplementations: when the check is done, the other impls of each instance are checked.
+setCheckAll :: (s: *Session) {
+    s.Checker.Opts.CheckAllImplementations = true;
+}
+
 // Adds Seam source text as a file of the root module, with its own file scope.
 addString :: (s: *Session, name: string, text: string) {
     c := s.Checker;
-    file := Source.makeFile(Strings.clone(name, c.OutAlloc), Strings.clone(text, c.OutAlloc), c.OutAlloc);
+    file := Source.makeFile(Strings.clone(name, c.SourceAlloc), Strings.clone(text, c.SourceAlloc), c.SourceAlloc);
     HM.set(c.SourceFiles, canonicalPath(name, c.OutAlloc), file);
     addSourceFile(c, file);
+}
+
+// Loads a file and adds it to the root module, with its own file scope. A file that the root
+// module has already is not added again. False when the file cannot be read.
+addFile :: (s: *Session, path: string) -> bool {
+    c := s.Checker;
+    file, canon, ok := loadSourceCached(c, path);
+    if !ok  return false;
+    _, loaded := HM.get(c.RootMod.LoadedFiles, canon);
+    if !loaded  addSourceFile(c, file);
+    return true;
 }
 
 addSourceFile :: (c: *Checker, file: *Source.SourceFile) {
@@ -292,7 +314,13 @@ finishProducer :: (c: *Checker, mod: *Module) {
 // Runs tasks until the check is complete or, with intercept, until an event.
 step :: (s: *Session) -> StepEvent {
     c := s.Checker;
-    c.Typechecked.Count = 0;
+    if c.SentInstance {
+        for i: 1..<c.NewInstances.Count  c.NewInstances[i - 1] = c.NewInstances[i];
+        c.NewInstances.Count -= 1;
+        c.SentInstance = false;
+    } else {
+        c.Typechecked.Count = 0;
+    }
 
     if c.IdleTasks >= 0 {
         if c.Tasks.Count == c.IdleTasks {
@@ -303,6 +331,10 @@ step :: (s: *Session) -> StepEvent {
     }
 
     for true {
+        if c.Intercept && c.NewInstances.Count > 0 {
+            c.SentInstance = true;
+            return .InterfaceInstance;
+        }
         if c.Intercept && c.Typechecked.Count > 0  return .Typechecked;
 
         // 1 & 2: Ready declaration, #if and bare #import tasks, then Context layout.
