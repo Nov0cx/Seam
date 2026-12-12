@@ -1,0 +1,333 @@
+// Lowered IR text printer, for tests and for reading (Apache 2.0 license, see LICENSE).
+
+toString :: (m: *Module, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    defer builderFree(*b);
+    writeModule(*b, m);
+    return builderToString(*b, allocator);
+}
+
+writeModule :: (b: *StringBuilder, m: *Module) {
+    for g, i: m.Globals  writeGlobal(b, m, i, g);
+    for p, i: m.Procs {
+        if i > 0 || m.Globals.Count > 0  builderAppendByte(b, 10);
+        writeProc(b, m, p);
+    }
+}
+
+// global g0 name: size 16 align 8 = x"0102..." [0: g1+8, 8: @f]
+writeGlobal :: (b: *StringBuilder, m: *Module, i: s64, g: GlobalInfo) {
+    if g.Private      builderAppend(b, "private ");
+    if g.ThreadLocal  builderAppend(b, "thread_local ");
+    formatToBuilder(b, "global g% %: size % align %", i, g.Name, g.Size, g.Align);
+    if g.Bytes.Count > 0 {
+        builderAppend(b, " = x\"");
+        for byte: g.Bytes  writeHexByte(b, byte);
+        builderAppendByte(b, 34); // '"'
+    }
+    if g.Relocs.Count > 0 {
+        builderAppend(b, " [");
+        for r, j: g.Relocs {
+            if j > 0  builderAppend(b, ", ");
+            formatToBuilder(b, "%: ", r.Offset);
+            writeValue(b, m, r.Target);
+            if r.Addend != 0  formatToBuilder(b, "+%", r.Addend);
+        }
+        builderAppendByte(b, 93); // ']'
+    }
+    builderAppendByte(b, 10);
+}
+
+// proc seam.f(r0: i64 noalias, ...) -> i64, f64 cold
+writeProc :: (b: *StringBuilder, m: *Module, p: *Proc) {
+    sig := m.Sigs[cast(s64) p.Sig];
+    if p.Linkage == {
+        case .Internal;
+        case .Export;    builderAppend(b, "export ");
+        case .DllExport; builderAppend(b, "dll_export ");
+        case .Foreign;   builderAppend(b, "foreign ");
+    }
+    formatToBuilder(b, "proc %", p.Name);
+    writeSig(b, sig, named = true);
+    if p.ColdConv  builderAppend(b, " cold_conv");
+    if p.Cold      builderAppend(b, " cold");
+    if p.Noreturn  builderAppend(b, " noreturn");
+    builderAppendByte(b, 10);
+    if p.Linkage == .Foreign  return;
+    for s, i: p.Slots {
+        formatToBuilder(b, "    slot s%: size % align %", i, s.Size, s.Align);
+        if s.Var.Type != null {
+            formatToBuilder(b, " var %", s.Var.Name);
+            if s.Var.Arg > 0  formatToBuilder(b, " arg %", s.Var.Arg);
+            if s.Var.Deref    builderAppend(b, " deref");
+        } else if s.Name.Count > 0 {
+            formatToBuilder(b, " ; %", s.Name);
+        }
+        builderAppendByte(b, 10);
+    }
+    for dv: p.DebugVars {
+        formatToBuilder(b, "    var % = s%", dv.Var.Name, cast(u32) dv.Slot);
+        if dv.Var.Deref  builderAppend(b, " deref");
+        for step: dv.Steps {
+            if step.Offset != 0  formatToBuilder(b, " +%", step.Offset);
+            if step.Deref        builderAppend(b, " deref");
+        }
+        builderAppendByte(b, 10);
+    }
+    for block, i: p.Blocks {
+        formatToBuilder(b, "b%:\n", i);
+        for instr: block.Instrs {
+            builderAppend(b, "    ");
+            writeInstr(b, m, instr);
+            builderAppendByte(b, 10);
+        }
+    }
+}
+
+// (i64, ptr sret(24, 8), ...) -> i64 c. named: the parameter registers are written before the types.
+writeSig :: (b: *StringBuilder, sig: Sig, named := false) {
+    builderAppendByte(b, 40); // '('
+    for param, i: sig.Params {
+        if i > 0  builderAppend(b, ", ");
+        if named  formatToBuilder(b, "r%: ", i);
+        writeType(b, param.Type);
+        writeAttrs(b, param.Attrs, param.MemSize, param.MemAlign);
+    }
+    if sig.Variadic  builderAppend(b, ifx sig.Params.Count > 0 then ", ..." else "...");
+    builderAppendByte(b, 41); // ')'
+    if sig.Results.Count > 0 {
+        builderAppend(b, " -> ");
+        for t, i: sig.Results {
+            if i > 0  builderAppend(b, ", ");
+            writeType(b, t);
+        }
+        writeAttrs(b, sig.ResultAttrs, 0, 0);
+    }
+    if sig.Conv == .C  builderAppend(b, " c");
+}
+
+writeType :: (b: *StringBuilder, t: Type) {
+    if t.Kind == {
+        case .Int;   formatToBuilder(b, "i%", cast(s64) t.Bits);
+        case .Float; formatToBuilder(b, "f%", cast(s64) t.Bits);
+        case .Ptr;   builderAppend(b, "ptr");
+        case .F32x2; builderAppend(b, "f32x2");
+    }
+}
+
+writeInstr :: (b: *StringBuilder, m: *Module, i: Instr) {
+    for k: 0..<cast(s64) i.NDst {
+        formatToBuilder(b, ifx k == 0 then "r%" else ", r%", cast(s64) i.Dst + k);
+    }
+    if i.NDst > 0  builderAppend(b, " = ");
+    builderAppend(b, opName(i.Op));
+    if i.Op == .Cmp        formatToBuilder(b, " %", cmpName(i.Cmp));
+    if i.Op == .AtomicRMW  formatToBuilder(b, " %", rmwName(i.Rmw));
+    if (i.Flags & .Weak) != 0  builderAppend(b, " weak");
+    if (i.Flags & .MustTail) != 0 {
+        builderAppend(b, " must_tail");
+    } else if (i.Flags & .Tail) != 0 {
+        builderAppend(b, " tail");
+    }
+    if (i.Flags & .ColdCall) != 0  builderAppend(b, " cold_conv");
+
+    if i.Op == {
+        case .AtomicLoad, .AtomicStore, .AtomicRMW;
+            formatToBuilder(b, " %", orderName(i.Order));
+        case .AtomicCmpxchg;
+            formatToBuilder(b, " % %", orderName(i.Order), orderName(i.FailOrder));
+        case .Fence;
+            st := ifx (i.Flags & .SingleThread) != 0 then " single_thread" else "";
+            formatToBuilder(b, "% %", st, orderName(i.Order));
+            return;
+        case .CpuRelax, .Unreachable;
+            return;
+        case .Br;
+            formatToBuilder(b, " b%", cast(u32) i.ThenBlock);
+            return;
+        case .BrIf;
+            builderAppendByte(b, 32);
+            writeValue(b, m, i.Args[0]);
+            formatToBuilder(b, ", b%, b%", cast(u32) i.ThenBlock, cast(u32) i.ElseBlock);
+            if i.Weight == .Likely         builderAppend(b, " likely");
+            else if i.Weight == .Unlikely  builderAppend(b, " unlikely");
+            return;
+        case .Call;
+            builderAppendByte(b, 32);
+            writeValue(b, m, i.Args[0]);
+            builderAppendByte(b, 40); // '('
+            for n: 1..<i.Args.Count {
+                if n > 1  builderAppend(b, ", ");
+                writeValue(b, m, i.Args[n]);
+            }
+            builderAppend(b, ") ");
+            writeSig(b, m.Sigs[cast(s64) i.Sig]);
+            return;
+        case .Ret, .Copy, .Fill, .PtrAdd;
+        case;
+            builderAppendByte(b, 32);
+            if isConversion(i.Op) {
+                writeType(b, i.From);
+                builderAppend(b, " to ");
+            }
+            writeType(b, i.Type);
+    }
+    for a, n: i.Args {
+        builderAppend(b, ifx n == 0 then " " else ", ");
+        writeValue(b, m, a);
+    }
+    if i.Op == .PtrAdd {
+        if i.Args.Count == 2                     formatToBuilder(b, " * %", i.Scale);
+        if i.Offset != 0 || i.Args.Count == 1   formatToBuilder(b, " + %", i.Offset);
+    } else if i.Op == .Copy || i.Op == .Fill {
+        formatToBuilder(b, ", %", i.Size);
+    }
+    if i.Op == .Load || i.Op == .Store || i.Op == .Copy || i.Op == .Fill {
+        formatToBuilder(b, " align %", i.Align);
+    }
+}
+
+writeValue :: (b: *StringBuilder, m: *Module, v: Value) {
+    if v.Kind == {
+        case .Reg;        formatToBuilder(b, "r%", cast(u32) v.RegVal);
+        case .ConstInt;   formatToBuilder(b, "%", v.IntVal);
+        case .ConstFloat; Types.appendShortestF64(b, v.FloatVal);
+        case .Slot;       formatToBuilder(b, "s%", cast(u32) v.SlotVal);
+        case .Global;     formatToBuilder(b, "g%", cast(u32) v.GlobalVal);
+        case .ProcRef;    formatToBuilder(b, "@%", m.Procs[cast(s64) v.ProcVal].Name);
+        case;             builderAppend(b, "<none>");
+    }
+}
+
+opName :: (op: Op) -> string {
+    if op == {
+        case .Add;           return "add";
+        case .Sub;           return "sub";
+        case .Mul;           return "mul";
+        case .DivS;          return "div_s";
+        case .DivU;          return "div_u";
+        case .DivF;          return "div_f";
+        case .RemS;          return "rem_s";
+        case .RemU;          return "rem_u";
+        case .Neg;           return "neg";
+        case .And;           return "and";
+        case .Or;            return "or";
+        case .Xor;           return "xor";
+        case .Shl;           return "shl";
+        case .ShrS;          return "shr_s";
+        case .ShrU;          return "shr_u";
+        case .Cmp;           return "cmp";
+        case .Select;        return "select";
+        case .Trunc;         return "trunc";
+        case .Zext;          return "zext";
+        case .Sext;          return "sext";
+        case .FTrunc;        return "f_trunc";
+        case .FExt;          return "f_ext";
+        case .SToF;          return "s_to_f";
+        case .UToF;          return "u_to_f";
+        case .FToS;          return "f_to_s";
+        case .FToU;          return "f_to_u";
+        case .PtrToInt;      return "ptr_to_int";
+        case .IntToPtr;      return "int_to_ptr";
+        case .Bitcast;       return "bitcast";
+        case .Load;          return "load";
+        case .Store;         return "store";
+        case .PtrAdd;        return "ptr_add";
+        case .Copy;          return "copy";
+        case .Fill;          return "fill";
+        case .AtomicLoad;    return "atomic_load";
+        case .AtomicStore;   return "atomic_store";
+        case .AtomicRMW;     return "atomic_rmw";
+        case .AtomicCmpxchg; return "atomic_cmpxchg";
+        case .Fence;         return "fence";
+        case .CpuRelax;      return "cpu_relax";
+        case .MathSqrt;      return "math_sqrt";
+        case .MathFloor;     return "math_floor";
+        case .MathCeil;      return "math_ceil";
+        case .MathTrunc;     return "math_trunc";
+        case .MathRound;     return "math_round";
+        case .MathAbs;       return "math_abs";
+        case .MathFma;       return "math_fma";
+        case .Call;          return "call";
+        case .Br;            return "br";
+        case .BrIf;          return "br_if";
+        case .Ret;           return "ret";
+        case .Unreachable;   return "unreachable";
+        case;                return "?";
+    }
+}
+
+cmpName :: (k: CmpKind) -> string {
+    if k == {
+        case .Eq;  return "eq";
+        case .Ne;  return "ne";
+        case .LtS; return "lt_s";
+        case .LeS; return "le_s";
+        case .GtS; return "gt_s";
+        case .GeS; return "ge_s";
+        case .LtU; return "lt_u";
+        case .LeU; return "le_u";
+        case .GtU; return "gt_u";
+        case .GeU; return "ge_u";
+        case .LtF; return "lt_f";
+        case .LeF; return "le_f";
+        case .GtF; return "gt_f";
+        case .GeF; return "ge_f";
+        case;      return "?";
+    }
+}
+
+rmwName :: (op: RmwOp) -> string {
+    if op == {
+        case .Xchg;    return "xchg";
+        case .Add;     return "add";
+        case .Sub;     return "sub";
+        case .And;     return "and";
+        case .Or;      return "or";
+        case .Xor;     return "xor";
+        case .Nand;    return "nand";
+        case .MinS;    return "min_s";
+        case .MaxS;    return "max_s";
+        case .MinU;    return "min_u";
+        case .MaxU;    return "max_u";
+        case .FAdd;    return "f_add";
+        case .FSub;    return "f_sub";
+        case .FMin;    return "f_min";
+        case .FMax;    return "f_max";
+        case .IncWrap; return "inc_wrap";
+        case .DecWrap; return "dec_wrap";
+        case;          return "?";
+    }
+}
+
+orderName :: (o: MemoryOrder) -> string {
+    if o == {
+        case .Relaxed; return "relaxed";
+        case .Acquire; return "acquire";
+        case .Release; return "release";
+        case .AcqRel;  return "acq_rel";
+        case .SeqCst;  return "seq_cst";
+        case;          return "?";
+    }
+}
+
+#scope_file
+
+HEX_DIGITS :: "0123456789abcdef";
+
+writeHexByte :: (b: *StringBuilder, v: u8) {
+    builderAppendByte(b, HEX_DIGITS[cast(s64) (v >> 4)]);
+    builderAppendByte(b, HEX_DIGITS[cast(s64) (v & 0xF)]);
+}
+
+// The attributes in the order of ParamAttrs.
+writeAttrs :: (b: *StringBuilder, attrs: ParamAttrs, memSize: s64, memAlign: s64) {
+    if (attrs & .Noalias) != 0   builderAppend(b, " noalias");
+    if (attrs & .Readonly) != 0  builderAppend(b, " readonly");
+    if (attrs & .Sret) != 0      formatToBuilder(b, " sret(%, %)", memSize, memAlign);
+    if (attrs & .Byval) != 0     formatToBuilder(b, " byval(%, %)", memSize, memAlign);
+    if (attrs & .Signext) != 0   builderAppend(b, " signext");
+    if (attrs & .Zeroext) != 0   builderAppend(b, " zeroext");
+    if (attrs & .Context) != 0   builderAppend(b, " context");
+}

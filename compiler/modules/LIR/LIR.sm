@@ -1,0 +1,540 @@
+// Lowered IR: the form that the backends read (Apache 2.0 license, see LICENSE). It holds the code
+// generation decisions for one target: machine types, the parts of the calling conventions, stack
+// slots with a size and an alignment, and expanded checks. The Codegen module makes it from Seam IR.
+
+#import "Core";
+Source :: #import "Source";
+Types  :: #import "Types";
+
+#load "print.sm";
+#load "verify.sm";
+
+// A machine type: an integer of 8 to 64 bits (a multiple of 8), f32 or f64, a pointer, or the
+// <2 x float> part of the System V C ABI.
+Kind :: enum u8 {
+    Int;
+    Float;
+    Ptr;
+    F32x2;
+}
+
+Type :: struct {
+    Kind: Kind;
+    Bits: u8;
+}
+
+I8    :: Type.{ .Int, 8 };
+I16   :: Type.{ .Int, 16 };
+I32   :: Type.{ .Int, 32 };
+I64   :: Type.{ .Int, 64 };
+F32   :: Type.{ .Float, 32 };
+F64   :: Type.{ .Float, 64 };
+PTR   :: Type.{ .Ptr, 64 };
+F32X2 :: Type.{ .F32x2, 64 };
+
+intType :: (bits: s64) -> Type {
+    return .{ .Int, cast(u8) bits };
+}
+
+sameType :: (a: Type, b: Type) -> bool {
+    return a.Kind == b.Kind && a.Bits == b.Bits;
+}
+
+// The size of a value of type t in memory.
+byteSize :: (t: Type) -> s64 {
+    return cast(s64) t.Bits / 8;
+}
+
+// A virtual register. Each register is written by one instruction or is a parameter.
+// The first registers of a procedure are its parameters.
+Reg     :: #type,distinct u32;
+Slot    :: #type,distinct u32; // the address of a stack slot
+Global  :: #type,distinct u32; // the address of a global
+ProcRef :: #type,distinct u32; // the address of a procedure
+SigRef  :: #type,distinct u32; // a signature of the module
+BlockId :: #type,distinct u32;
+ScopeId :: #type,distinct s64; // 0 is the body; n > 0 is Proc.Scopes[n - 1]
+
+NO_REG   :: cast(Reg) 0xFFFF_FFFF;
+NO_SCOPE :: cast(ScopeId) -1; // the instruction has no source location
+
+ValueKind :: enum u8 {
+    None;
+    Reg;
+    ConstInt;
+    ConstFloat;
+    Slot;
+    Global;
+    ProcRef;
+}
+
+// A ConstInt is the bits of an integer or the null pointer (0) in the type of the operand.
+Value :: struct {
+    Kind: ValueKind;
+    using Payload: union {
+        RegVal:    Reg;
+        IntVal:    s64;
+        FloatVal:  f64;
+        SlotVal:   Slot;
+        GlobalVal: Global;
+        ProcVal:   ProcRef;
+    };
+}
+
+valReg    :: (r: Reg) -> Value     { return .{ Kind = .Reg, RegVal = r }; }
+valInt    :: (v: s64) -> Value     { return .{ Kind = .ConstInt, IntVal = v }; }
+valFloat  :: (v: f64) -> Value     { return .{ Kind = .ConstFloat, FloatVal = v }; }
+valSlot   :: (s: Slot) -> Value    { return .{ Kind = .Slot, SlotVal = s }; }
+valGlobal :: (g: Global) -> Value  { return .{ Kind = .Global, GlobalVal = g }; }
+valProc   :: (p: ProcRef) -> Value { return .{ Kind = .ProcRef, ProcVal = p }; }
+
+Op :: enum u8 {
+    // Arithmetic on Type. Add, Sub, Mul and Neg work on integers and floats. Division and remainder
+    // have no defined result for a zero divisor and for signed min / -1. A shift count is less than
+    // the bits of the type.
+    Add;
+    Sub;
+    Mul;
+    DivS;
+    DivU;
+    DivF;
+    RemS;
+    RemU;
+    Neg;
+    And;
+    Or;
+    Xor;
+    Shl;
+    ShrS;
+    ShrU;
+    Cmp;    // Args[0], Args[1] of Type; the result is i8 0 or 1
+    Select; // Args[0] i8 condition (not 0: Args[1]), Args[1], Args[2] of Type
+
+    // Conversions from the type in From to Type.
+    Trunc;
+    Zext;
+    Sext;
+    FTrunc;
+    FExt;
+    SToF;
+    UToF;
+    FToS;
+    FToU;
+    PtrToInt;
+    IntToPtr;
+    Bitcast; // an integer and a float of the same bits
+
+    // Memory. Align is the alignment of the address.
+    Load;   // Args[0] address; reads Type
+    Store;  // Args[0] address, Args[1] value of Type
+    PtrAdd; // Args[0] address + Offset, + Args[1] (i64) * Scale when there are two args
+    Copy;   // Args[0] destination, Args[1] source; Size bytes; the ranges do not overlap
+    Fill;   // Args[0] destination; Size bytes of zero
+
+    // Atomics on Type at the address Args[0]; Align is the size of Type.
+    AtomicLoad;
+    AtomicStore;   // Args[1] value
+    AtomicRMW;     // Args[1] operand; the result is the old value; the operation is in Rmw
+    AtomicCmpxchg; // Args[1] expected, Args[2] desired; two results: the old value and i8 1 when stored
+    Fence;
+    CpuRelax; // a hint in a spin-wait loop
+
+    // Floating-point math intrinsics on f32 or f64.
+    MathSqrt;  // Args[0]
+    MathFloor; // Args[0]
+    MathCeil;  // Args[0]
+    MathTrunc; // Args[0]
+    MathRound; // Args[0]
+    MathAbs;   // Args[0]
+    MathFma;   // Args[0] * Args[1] + Args[2]
+
+    // A call of Args[0] (a ProcRef or a pointer) with the signature Sig. Args[1..] are the parts of
+    // the parameters, then the C variadic arguments. The results are NDst registers from Dst, one
+    // for each result part of the signature.
+    Call;
+
+    // Terminators.
+    Br;   // to ThenBlock
+    BrIf; // Args[0] i8 condition: not 0 to ThenBlock, else to ElseBlock
+    Ret;  // Args are the result parts of the signature of the procedure
+    Unreachable;
+}
+
+// The same members in the same order as IR.CmpKind.
+CmpKind :: enum u8 {
+    Eq;
+    Ne;
+    LtS;
+    LeS;
+    GtS;
+    GeS;
+    LtU;
+    LeU;
+    GtU;
+    GeU;
+    LtF;
+    LeF;
+    GtF;
+    GeF;
+}
+
+// The same members in the same order as IR.BranchWeight.
+BranchWeight :: enum u8 {
+    None;
+    Likely;
+    Unlikely;
+}
+
+MemoryOrder :: Types.MemoryOrder;
+
+RmwOp :: enum u8 {
+    Xchg;
+    Add;
+    Sub;
+    And;
+    Or;
+    Xor;
+    Nand;
+    MinS;
+    MaxS;
+    MinU;
+    MaxU;
+    FAdd;
+    FSub;
+    FMin;
+    FMax;
+    IncWrap; // old >= operand ? 0 : old + 1 (unsigned)
+    DecWrap; // old == 0 || old > operand ? operand : old - 1 (unsigned)
+}
+
+InstrFlags :: enum_flags u8 {
+    Weak;         // AtomicCmpxchg can fail when the values are equal
+    SingleThread; // Fence: only against a signal handler on the same thread
+    ColdCall;     // Call: the callee uses the cold convention
+    Tail;         // Call: a tail call is allowed
+    MustTail;     // Call: a guaranteed tail call; a Ret of its results follows
+}
+
+Instr :: struct {
+    Op:        Op;
+    Cmp:       CmpKind;
+    Weight:    BranchWeight; // BrIf
+    Order:     MemoryOrder;  // atomics and Fence
+    FailOrder: MemoryOrder;  // AtomicCmpxchg
+    Rmw:       RmwOp;
+    Flags:     InstrFlags;
+    NDst:      u8;   // the number of result registers, from Dst
+    Type:      Type; // the result type; Store, Cmp and AtomicStore: the operand type
+    From:      Type; // conversions: the operand type
+    Dst:       Reg;  // NO_REG when the instruction writes no register
+    Args:      [] Value;
+    Sig:       SigRef; // Call
+    Offset:    s64;    // PtrAdd
+    Scale:     s64;    // PtrAdd with an index
+    Size:      s64;    // Copy, Fill
+    Align:     u32;    // Load, Store, Copy, Fill and atomics
+    ThenBlock: BlockId;
+    ElseBlock: BlockId;
+    Span:      Source.Span;
+    Scope:     ScopeId;
+}
+
+Block :: struct {
+    Instrs: [..] Instr; // the last one is a terminator
+}
+
+Convention :: enum u8 {
+    Seam; // see "Seam ABI" in the design document
+    C;
+}
+
+ParamAttrs :: enum_flags u8 {
+    Noalias;
+    Readonly;
+    Sret;    // the address of the result; MemSize and MemAlign give the memory
+    Byval;   // a copy of MemSize bytes that the callee owns
+    Signext; // a small integer extended to 32 bits by the caller
+    Zeroext;
+    Context; // the context pointer in its dedicated register
+}
+
+Param :: struct {
+    Type:     Type;
+    Attrs:    ParamAttrs;
+    MemSize:  s64; // Sret, Byval
+    MemAlign: s64; // Sret, Byval
+}
+
+// The parameters and the results of a procedure as the machine passes them.
+Sig :: struct {
+    Conv:        Convention;
+    Params:      [] Param;
+    Results:     [] Type;     // 0: no result; 1: one register; more: one LLVM struct of the parts
+    ResultAttrs: ParamAttrs;  // Signext or Zeroext
+    Variadic:    bool;        // C varargs follow the parameters
+}
+
+Linkage :: enum u8 {
+    Internal;
+    Export;    // a definition with external linkage
+    DllExport; // Export from a Windows DLL
+    Foreign;   // a declaration of a C function without blocks
+}
+
+// One step from a base slot address to a derived variable: add byte Offset, then dereference when Deref is true.
+AddrStep :: struct {
+    Offset: s64;
+    Deref:  bool;
+}
+
+// The debug information of a variable that lives in a slot.
+VarInfo :: struct {
+    Type:  *Types.Type; // null: the slot holds no variable of the source
+    Name:  string;
+    Span:  Source.Span;
+    Scope: ScopeId;
+    Arg:   s64;  // 1 + the parameter index; 0 for a local variable
+    Deref: bool; // the slot holds the address of the variable
+}
+
+// A derived debug variable whose address comes from a slot plus optional dereference and offset steps.
+// Used for 'context' aliases and members brought in by 'using' parameters.
+DebugVar :: struct {
+    Var:   VarInfo;
+    Slot:  Slot;
+    Steps: [] AddrStep;
+}
+
+SlotInfo :: struct {
+    Size:  s64; // at least 1, so slots have distinct addresses
+    Align: s64;
+    Name:  string; // for reading
+    Var:   VarInfo;
+}
+
+// Callee information for an inline scope (one #force_inline call site).
+InlineInfo :: struct {
+    Callee:    ProcRef; // valid when HasCallee is true
+    HasCallee: bool;
+    Name:      string;  // symbol name when !HasCallee
+    DebugName: string;
+    Type:      *Types.Type;
+    File:      *Source.SourceFile;
+    Span:      Source.Span;
+}
+
+ScopeInfo :: struct {
+    Parent:  ScopeId;     // less than the id of the scope
+    Span:    Source.Span; // lexical block start, or call site span when Inlined != null
+    Inlined: *InlineInfo; // non-null: root scope of an inlined procedure call
+}
+
+Proc :: struct {
+    Name:       string; // the symbol
+    Sig:        SigRef;
+    Linkage:    Linkage;
+    Cold:       bool; // rarely called
+    ColdConv:   bool; // the cold convention: the callee saves more registers
+    Noreturn:   bool;
+    ParamNames: [] string; // optional names of the parameter registers, for reading
+    Slots:      [..] SlotInfo;
+    Scopes:     [..] ScopeInfo;
+    DebugVars:  [..] DebugVar;
+    Blocks:     [..] Block;  // block 0 is the entry: no branch goes to it
+    RegTypes:   [..] Type;   // indexed by Reg
+    // Debug information. A procedure without a type has none.
+    DebugType:  *Types.Type;
+    DebugName:  string;
+    File:       *Source.SourceFile;
+    Span:       Source.Span;
+}
+
+// A pointer at Bytes[Offset..<Offset + 8]: the address of a Global or a ProcRef, plus Addend.
+Reloc :: struct {
+    Offset: s64;
+    Target: Value; // Global or ProcRef
+    Addend: s64;
+}
+
+GlobalInfo :: struct {
+    Name:        string; // the symbol
+    Size:        s64;
+    Align:       s64;
+    Bytes:       [] u8; // empty: Size bytes of zero; pointer fields are zero
+    Relocs:      [] Reloc;
+    Private:     bool; // a constant that only this module reads; its address is not significant
+    ThreadLocal: bool;
+    // Debug information of a variable of the source. A global without a type has none.
+    DebugType:   *Types.Type;
+    DebugName:   string;
+    File:        *Source.SourceFile;
+    Span:        Source.Span;
+}
+
+// All data of the module lives in Arena.
+Module :: struct #no_copy {
+    Arena:   Arena;
+    Alloc:   Allocator;
+    File:    *Source.SourceFile; // the main file
+    Procs:   [..] *Proc;
+    Globals: [..] GlobalInfo;
+    Sigs:    [..] Sig;
+}
+
+init :: (m: *Module, file: *Source.SourceFile = null, allocator := context.Allocator) {
+    zeroBytes(cast(*u8) m, sizeOf(Module));
+    arenaInit(*m.Arena, 64 * KiB, allocator);
+    a := arenaAllocator(*m.Arena);
+    m.Alloc             = a;
+    m.File              = file;
+    m.Procs.Allocator   = a;
+    m.Globals.Allocator = a;
+    m.Sigs.Allocator    = a;
+}
+
+destroy :: (m: *Module) {
+    if m == null  return;
+    arenaFree(*m.Arena);
+}
+
+// Adds a signature. Its parameters and results are copied.
+addSig :: (m: *Module, sig: Sig) -> SigRef {
+    s := sig;
+    s.Params = newArray(sig.Params.Count, Param, m.Alloc);
+    for x, i: sig.Params  s.Params[i] = x;
+    s.Results = newArray(sig.Results.Count, Type, m.Alloc);
+    for x, i: sig.Results  s.Results[i] = x;
+    arrayAdd(*m.Sigs, s);
+    return cast(SigRef) (m.Sigs.Count - 1);
+}
+
+addGlobal :: (m: *Module, g: GlobalInfo) -> Global {
+    arrayAdd(*m.Globals, g);
+    return cast(Global) (m.Globals.Count - 1);
+}
+
+// A procedure without blocks: a foreign declaration. makeBody adds the parameter registers and
+// the entry block.
+addProc :: (m: *Module, name: string, sig: SigRef, linkage: Linkage) -> *Proc, ProcRef {
+    p := new(Proc, m.Alloc);
+    p.Name    = name;
+    p.Sig     = sig;
+    p.Linkage = linkage;
+    p.Slots.Allocator     = m.Alloc;
+    p.Scopes.Allocator    = m.Alloc;
+    p.DebugVars.Allocator = m.Alloc;
+    p.Blocks.Allocator    = m.Alloc;
+    p.RegTypes.Allocator  = m.Alloc;
+    arrayAdd(*m.Procs, p);
+    return p, cast(ProcRef) (m.Procs.Count - 1);
+}
+
+// One register for each parameter and the entry block.
+makeBody :: (m: *Module, p: *Proc) {
+    for param: m.Sigs[cast(s64) p.Sig].Params {
+        arrayAdd(*p.RegTypes, param.Type);
+    }
+    addBlock(p);
+}
+
+addBlock :: (p: *Proc) -> BlockId {
+    b: Block;
+    b.Instrs.Allocator = p.Blocks.Allocator;
+    arrayAdd(*p.Blocks, b);
+    return cast(BlockId) (p.Blocks.Count - 1);
+}
+
+addSlot :: (p: *Proc, size: s64, align: s64, name: string) -> Slot {
+    arrayAdd(*p.Slots, SlotInfo.{ Size = ifx size < 1 then 1 else size, Align = ifx align < 1 then 1 else align, Name = name });
+    return cast(Slot) (p.Slots.Count - 1);
+}
+
+// A new lexical scope inside parent.
+addScope :: (p: *Proc, parent: ScopeId, span: Source.Span) -> ScopeId {
+    arrayAdd(*p.Scopes, ScopeInfo.{ Parent = parent, Span = span });
+    return cast(ScopeId) p.Scopes.Count;
+}
+
+// A new inline scope inside parent for a #force_inline call at callSpan.
+addInlineScope :: (p: *Proc, parent: ScopeId, callSpan: Source.Span, info: InlineInfo) -> ScopeId {
+    inl := new(InlineInfo, p.Scopes.Allocator);
+    inl.* = info;
+    arrayAdd(*p.Scopes, ScopeInfo.{ Parent = parent, Span = callSpan, Inlined = inl });
+    return cast(ScopeId) p.Scopes.Count;
+}
+
+// The source file of instructions and variables in scope s of p.
+scopeFile :: (m: *Module, p: *Proc, s: ScopeId) -> *Source.SourceFile {
+    cur := cast(s64) s;
+    for cur > 0 {
+        info := p.Scopes[cur - 1];
+        if info.Inlined != null {
+            return ifx info.Inlined.File != null then info.Inlined.File else m.File;
+        }
+        cur = cast(s64) info.Parent;
+    }
+    return ifx p.File != null then p.File else m.File;
+}
+
+// The Seam procedure type of the procedure (or inlined callee) that owns scope s.
+scopeProcType :: (p: *Proc, s: ScopeId) -> *Types.Type {
+    cur := cast(s64) s;
+    for cur > 0 {
+        info := p.Scopes[cur - 1];
+        if info.Inlined != null  return info.Inlined.Type;
+        cur = cast(s64) info.Parent;
+    }
+    return p.DebugType;
+}
+
+param :: (i: s64) -> Reg {
+    return cast(Reg) i;
+}
+
+// Appends an instruction to a block. An instruction with results gets new registers: one of Type
+// for most, the result parts of the signature for Call, the old value and i8 for AtomicCmpxchg.
+emit :: (m: *Module, p: *Proc, b: BlockId, instr: Instr) -> Reg {
+    i := instr;
+    i.Dst  = NO_REG;
+    i.NDst = 0;
+    first := cast(Reg) p.RegTypes.Count;
+    if i.Op == .Call {
+        results := m.Sigs[cast(s64) i.Sig].Results;
+        for t: results  arrayAdd(*p.RegTypes, t);
+        i.NDst = cast(u8) results.Count;
+    } else if i.Op == .AtomicCmpxchg {
+        arrayAdd(*p.RegTypes, i.Type);
+        arrayAdd(*p.RegTypes, I8);
+        i.NDst = 2;
+    } else if i.Op == .Cmp {
+        arrayAdd(*p.RegTypes, I8);
+        i.NDst = 1;
+    } else if hasResult(i.Op) {
+        arrayAdd(*p.RegTypes, i.Type);
+        i.NDst = 1;
+    }
+    if i.NDst > 0  i.Dst = first;
+    args := newArray(i.Args.Count, Value, p.Blocks.Allocator);
+    for a, k: i.Args  args[k] = a;
+    i.Args = args;
+    arrayAdd(*p.Blocks[cast(s64) b].Instrs, i);
+    return i.Dst;
+}
+
+// True for the operations that write one register of their type.
+hasResult :: (op: Op) -> bool {
+    if op == {
+        case .Store, .Copy, .Fill, .AtomicStore, .Fence, .CpuRelax, .Call, .AtomicCmpxchg, .Br, .BrIf, .Ret, .Unreachable;
+            return false;
+        case;
+            return true;
+    }
+}
+
+isTerminator :: (op: Op) -> bool {
+    return op == .Br || op == .BrIf || op == .Ret || op == .Unreachable;
+}
+
+isConversion :: (op: Op) -> bool {
+    return op >= .Trunc && op <= .Bitcast;
+}

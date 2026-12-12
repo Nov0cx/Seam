@@ -1,0 +1,587 @@
+// Lowered IR verifier: checks blocks and terminators, register definitions and dominance, operand
+// types, calls and returns against their signatures, and the memory of slots and globals
+// (Apache 2.0 license, see LICENSE).
+
+// Verifies a module. Returns ok == true when valid, else the errors, allocated in allocator.
+verify :: (m: *Module, allocator := context.Allocator) -> string, bool {
+    v := Verifier.{ M = m, Allocator = allocator };
+    mark := tempMark();
+    defer if allocator.Proc != TEMP.Proc  tempRewind(mark);
+
+    for g, i: m.Globals  verifyGlobal(*v, i, g);
+    for sig, i: m.Sigs {
+        for param, k: sig.Params {
+            if !validType(param.Type)  verror(*v, "sig % param %: invalid type %", i, k, typeStr(param.Type));
+        }
+        for t, k: sig.Results {
+            if !validType(t)  verror(*v, "sig % result %: invalid type %", i, k, typeStr(t));
+        }
+    }
+    for p: m.Procs {
+        if cast(s64) p.Sig >= m.Sigs.Count {
+            verror(*v, "proc %: no signature %", p.Name, cast(u32) p.Sig);
+            continue;
+        }
+        if (p.Linkage == .Foreign) != (p.Blocks.Count == 0) {
+            verror(*v, "proc %: a foreign procedure has no blocks, a definition has blocks", p.Name);
+            continue;
+        }
+        if p.Linkage != .Foreign {
+            procMark := tempMark();
+            verifyProc(*v, p);
+            if allocator.Proc != TEMP.Proc  tempRewind(procMark);
+        }
+    }
+    if v.ErrCount == 0  return "", true;
+    res := builderToString(*v.Errors, allocator);
+    builderFree(*v.Errors);
+    return res, false;
+}
+
+// The blocks that block b branches to: n of them in s.
+successors :: (p: *Proc, b: s64) -> [2] s64, s64 {
+    instrs := p.Blocks[b].Instrs;
+    last   := instrs[instrs.Count - 1];
+    s: [2] s64;
+    if last.Op == .Br {
+        s[0] = cast(s64) last.ThenBlock;
+        return s, 1;
+    }
+    if last.Op == .BrIf {
+        s[0] = cast(s64) last.ThenBlock;
+        s[1] = cast(s64) last.ElseBlock;
+        return s, ifx last.ThenBlock == last.ElseBlock then cast(s64) 1 else cast(s64) 2;
+    }
+    return s, 0;
+}
+
+// True when two signatures pass the same values in the same way.
+sameSig :: (a: Sig, b: Sig) -> bool {
+    if a.Conv != b.Conv || a.Variadic != b.Variadic || a.ResultAttrs != b.ResultAttrs  return false;
+    if a.Params.Count != b.Params.Count || a.Results.Count != b.Results.Count  return false;
+    for x, i: a.Params {
+        y := b.Params[i];
+        if !sameType(x.Type, y.Type) || x.Attrs != y.Attrs || x.MemSize != y.MemSize || x.MemAlign != y.MemAlign  return false;
+    }
+    for x, i: a.Results {
+        if !sameType(x, b.Results[i])  return false;
+    }
+    return true;
+}
+
+typeStr :: (t: Type) -> string {
+    b: StringBuilder;
+    builderInit(*b, 8, TEMP);
+    if t.Kind == {
+        case .Int, .Float;
+            formatToBuilder(*b, "%%", ifx t.Kind == .Int then "i" else "f", cast(s64) t.Bits);
+        case;
+            writeType(*b, t);
+            if t.Bits != 64  formatToBuilder(*b, "(%)", cast(s64) t.Bits);
+    }
+    return builderStringView(*b);
+}
+
+#scope_file
+
+MAX_VERIFY_ERRORS :: 20;
+
+Verifier :: struct {
+    M:         *Module;
+    Allocator: Allocator;
+    Errors:    StringBuilder;
+    ErrCount:  s64;
+    // The current procedure.
+    P:         *Proc;
+    DefBlock:  [] s64; // -1: not defined; -2: a parameter
+    DefIndex:  [] s64;
+    RpoIndex:  [] s64; // -1: not reachable
+    Idom:      [] s64;
+}
+
+verror :: (v: *Verifier, format: string, args: ..Any) #cold {
+    if v.ErrCount >= MAX_VERIFY_ERRORS  return;
+    if v.ErrCount == 0  builderInit(*v.Errors, 256, v.Allocator);
+    v.ErrCount += 1;
+    formatToBuilder(*v.Errors, format, ..args);
+    builderAppendByte(*v.Errors, 10);
+}
+
+validType :: (t: Type) -> bool {
+    if t.Kind == {
+        case .Int;   return t.Bits >= 8 && t.Bits <= 64 && t.Bits % 8 == 0;
+        case .Float; return t.Bits == 32 || t.Bits == 64;
+        case;        return t.Bits == 64;
+    }
+}
+
+isPow2 :: (x: s64) -> bool {
+    return x > 0 && (x & (x - 1)) == 0;
+}
+
+verifyGlobal :: (v: *Verifier, i: s64, g: GlobalInfo) {
+    if g.Size < 0 || !isPow2(g.Align) {
+        verror(v, "global g%: size % align %", i, g.Size, g.Align);
+    }
+    if g.Bytes.Count > 0 && g.Bytes.Count != g.Size {
+        verror(v, "global g%: % bytes for size %", i, g.Bytes.Count, g.Size);
+    }
+    end: s64 = 0;
+    for r: g.Relocs {
+        if r.Offset < end || r.Offset + 8 > g.Size {
+            verror(v, "global g%: relocation at % is outside the global or overlaps another", i, r.Offset);
+        }
+        end = r.Offset + 8;
+        if r.Target.Kind == .Global {
+            if cast(s64) r.Target.GlobalVal >= v.M.Globals.Count {
+                verror(v, "global g%: relocation to g% that does not exist", i, cast(u32) r.Target.GlobalVal);
+            }
+        } else if r.Target.Kind == .ProcRef {
+            if cast(s64) r.Target.ProcVal >= v.M.Procs.Count {
+                verror(v, "global g%: relocation to a procedure that does not exist", i);
+            }
+        } else {
+            verror(v, "global g%: relocation to a value that is not a global or a procedure", i);
+        }
+    }
+}
+
+verifyProc :: (v: *Verifier, p: *Proc) {
+    v.P = p;
+    sig := v.M.Sigs[cast(s64) p.Sig];
+    if p.RegTypes.Count < sig.Params.Count {
+        verror(v, "proc %: fewer registers than parameters", p.Name);
+        return;
+    }
+    for param, i: sig.Params {
+        if !sameType(p.RegTypes[i], param.Type) {
+            verror(v, "proc %: parameter register r% has type %, the signature %", p.Name, i, typeStr(p.RegTypes[i]), typeStr(param.Type));
+        }
+    }
+    scopesOk := true;
+    for s, i: p.Scopes {
+        if cast(s64) s.Parent < 0 || cast(s64) s.Parent > i {
+            verror(v, "proc %: the parent of scope % is not an earlier scope", p.Name, i + 1);
+            scopesOk = false;
+        }
+        if s.Inlined != null {
+            if s.Inlined.Type == null || s.Inlined.Type.Kind != .Proc {
+                verror(v, "proc %: inline scope % has invalid callee type", p.Name, i + 1);
+                scopesOk = false;
+            }
+            callee := cast(s64) s.Inlined.Callee;
+            if s.Inlined.HasCallee && (callee >= v.M.Procs.Count || v.M.Procs[callee].Linkage == .Foreign) {
+                verror(v, "proc %: inline scope % has invalid callee %", p.Name, i + 1, callee);
+            }
+        }
+    }
+    for s, i: p.Slots {
+        if s.Size < 1 || !isPow2(s.Align) {
+            verror(v, "proc %: slot s% has size % align %", p.Name, i, s.Size, s.Align);
+        }
+        if s.Var.Type != null {
+            sc := cast(s64) s.Var.Scope;
+            if sc < 0 || sc > p.Scopes.Count {
+                verror(v, "proc %: slot s% has invalid scope %", p.Name, i, sc);
+            } else if scopesOk && s.Var.Arg > 0 {
+                pt := scopeProcType(p, s.Var.Scope);
+                if pt != null && s.Var.Arg > pt.Params.Count {
+                    verror(v, "proc %: slot s% has invalid parameter number %", p.Name, i, s.Var.Arg);
+                }
+            }
+        }
+    }
+    for dv, i: p.DebugVars {
+        if dv.Var.Type == null || dv.Var.Type.Kind == .Void || dv.Var.Type.Kind == .Invalid {
+            verror(v, "proc %: debug variable % (%) has invalid type", p.Name, i, dv.Var.Name);
+        }
+        sc := cast(s64) dv.Var.Scope;
+        if sc < 0 || sc > p.Scopes.Count {
+            verror(v, "proc %: debug variable % (%) has invalid scope %", p.Name, i, dv.Var.Name, sc);
+        }
+        if cast(s64) dv.Slot >= p.Slots.Count {
+            verror(v, "proc %: debug variable % (%) base slot s% out of range", p.Name, i, dv.Var.Name, cast(u32) dv.Slot);
+        }
+    }
+
+    // Blocks end with one terminator; branch targets exist and are not the entry block.
+    termOk := true;
+    for block, bi: p.Blocks {
+        if block.Instrs.Count == 0 {
+            verror(v, "proc % b%: empty block", p.Name, bi);
+            termOk = false;
+            continue;
+        }
+        for instr, ii: block.Instrs {
+            last := ii == block.Instrs.Count - 1;
+            if isTerminator(instr.Op) != last {
+                verror(v, "proc % b%: % at %", p.Name, bi, ifx last then "the block ends without a terminator" else "a terminator before the end", ii);
+                termOk = false;
+            }
+            if instr.Op == .Br || instr.Op == .BrIf {
+                targets: [2] BlockId;
+                targets[0] = instr.ThenBlock;
+                targets[1] = ifx instr.Op == .BrIf then instr.ElseBlock else instr.ThenBlock;
+                for target: targets {
+                    if cast(s64) target == 0 || cast(s64) target >= p.Blocks.Count {
+                        verror(v, "proc % b%: branch to b%", p.Name, bi, cast(u32) target);
+                        termOk = false;
+                    }
+                }
+            }
+        }
+    }
+    if !termOk  return;
+
+    // Each register has one definition.
+    n := p.RegTypes.Count;
+    v.DefBlock = newArray(n, s64, TEMP);
+    v.DefIndex = newArray(n, s64, TEMP);
+    for i: 0..<n  v.DefBlock[i] = ifx i < sig.Params.Count then cast(s64) -2 else cast(s64) -1;
+    for block, bi: p.Blocks {
+        for instr, ii: block.Instrs {
+            for k: 0..<cast(s64) instr.NDst {
+                r := cast(s64) instr.Dst + k;
+                if r >= n || v.DefBlock[r] != -1 {
+                    verror(v, "proc % b%: r% is defined more than once or has no type", p.Name, bi, r);
+                    continue;
+                }
+                v.DefBlock[r] = bi;
+                v.DefIndex[r] = ii;
+            }
+        }
+    }
+    computeDominators(v);
+    for block, bi: p.Blocks {
+        for instr, ii: block.Instrs  verifyInstr(v, bi, ii, instr);
+    }
+}
+
+DomFrame :: struct {
+    Block: s64;
+    Next:  s64;
+}
+
+// Cooper-Harvey-Kennedy iterative dominators over the blocks that the entry block reaches.
+computeDominators :: (v: *Verifier) {
+    p := v.P;
+    n := p.Blocks.Count;
+    v.RpoIndex = newArray(n, s64, TEMP);
+    for i: 0..<n  v.RpoIndex[i] = -1;
+
+    visited := newArray(n, bool, TEMP);
+    post: [..] s64;
+    post.Allocator = TEMP;
+    stack: [..] DomFrame;
+    stack.Allocator = TEMP;
+    visited[0] = true;
+    arrayAdd(*stack, DomFrame.{ 0, 0 });
+    for stack.Count > 0 {
+        top := *stack[stack.Count - 1];
+        succs, k := successors(p, top.Block);
+        if top.Next < k {
+            s := succs[top.Next];
+            top.Next += 1;
+            if !visited[s] {
+                visited[s] = true;
+                arrayAdd(*stack, DomFrame.{ s, 0 });
+            }
+            continue;
+        }
+        arrayAdd(*post, top.Block);
+        stack.Count -= 1;
+    }
+    rpo := newArray(post.Count, s64, TEMP);
+    for b, i: post {
+        rpo[post.Count - 1 - i] = b;
+        v.RpoIndex[b] = post.Count - 1 - i;
+    }
+    preds := newArray(n, [..] s64, TEMP);
+    for i: 0..<n  preds[i].Allocator = TEMP;
+    for b: rpo {
+        succs, k := successors(p, b);
+        for j: 0..<k  arrayAdd(*preds[succs[j]], b);
+    }
+    v.Idom = newArray(n, s64, TEMP);
+    for i: 0..<n  v.Idom[i] = -1;
+    v.Idom[0] = 0;
+    changed := true;
+    for changed {
+        changed = false;
+        for ri: 1..<rpo.Count {
+            b := rpo[ri];
+            newIdom: s64 = -1;
+            for pred: preds[b] {
+                if v.Idom[pred] == -1  continue;
+                if newIdom == -1 {
+                    newIdom = pred;
+                    continue;
+                }
+                f1 := pred;
+                f2 := newIdom;
+                for f1 != f2 {
+                    for v.RpoIndex[f1] > v.RpoIndex[f2]  f1 = v.Idom[f1];
+                    for v.RpoIndex[f2] > v.RpoIndex[f1]  f2 = v.Idom[f2];
+                }
+                newIdom = f1;
+            }
+            if v.Idom[b] != newIdom {
+                v.Idom[b] = newIdom;
+                changed = true;
+            }
+        }
+    }
+}
+
+// True when block a dominates block b. Every block dominates an unreachable block.
+dominates :: (v: *Verifier, a: s64, b: s64) -> bool {
+    if v.RpoIndex[b] == -1  return true;
+    if v.RpoIndex[a] == -1  return false;
+    cur := b;
+    for cur != a {
+        if cur == 0  return false;
+        cur = v.Idom[cur];
+    }
+    return true;
+}
+
+// Checks that operand i can have type t.
+expect :: (v: *Verifier, loc: string, instr: Instr, i: s64, t: Type) {
+    if i >= instr.Args.Count {
+        verror(v, "%: missing operand %", loc, i);
+        return;
+    }
+    a := instr.Args[i];
+    ok := false;
+    if a.Kind == {
+        case .Reg;
+            r := cast(s64) a.RegVal;
+            ok = r >= v.P.RegTypes.Count || sameType(v.P.RegTypes[r], t);
+        case .ConstInt;
+            ok = t.Kind == .Int || t.Kind == .Ptr;
+        case .ConstFloat;
+            ok = t.Kind == .Float;
+        case .Slot, .Global, .ProcRef;
+            ok = t.Kind == .Ptr;
+    }
+    if !ok  verror(v, "%: operand % is not of type %", loc, i, typeStr(t));
+}
+
+nargs :: (v: *Verifier, loc: string, instr: Instr, n: s64) {
+    if instr.Args.Count != n  verror(v, "%: % operands, expected %", loc, instr.Args.Count, n);
+}
+
+checkAlign :: (v: *Verifier, loc: string, instr: Instr) {
+    if !isPow2(cast(s64) instr.Align)  verror(v, "%: alignment %", loc, instr.Align);
+}
+
+checkType :: (v: *Verifier, loc: string, t: Type) {
+    if !validType(t)  verror(v, "%: invalid type %", loc, typeStr(t));
+}
+
+verifyInstr :: (v: *Verifier, bi: s64, ii: s64, instr: Instr) {
+    p   := v.P;
+    m   := v.M;
+    loc := tprint("proc % b% #% %", p.Name, bi, ii, opName(instr.Op));
+
+    // Register operands are defined, and their definitions dominate the use.
+    for a: instr.Args {
+        if a.Kind != .Reg  continue;
+        r := cast(s64) a.RegVal;
+        if r >= p.RegTypes.Count || v.DefBlock[r] == -1 {
+            verror(v, "%: r% is not defined", loc, r);
+            continue;
+        }
+        db := v.DefBlock[r];
+        if db == -2  continue;
+        bad := ifx db == bi then v.DefIndex[r] >= ii else !dominates(v, db, bi);
+        if bad  verror(v, "%: the definition of r% does not dominate the use", loc, r);
+    }
+    for a: instr.Args {
+        if a.Kind == .Slot && cast(s64) a.SlotVal >= p.Slots.Count {
+            verror(v, "%: s% does not exist", loc, cast(u32) a.SlotVal);
+        } else if a.Kind == .Global && cast(s64) a.GlobalVal >= m.Globals.Count {
+            verror(v, "%: g% does not exist", loc, cast(u32) a.GlobalVal);
+        } else if a.Kind == .ProcRef && cast(s64) a.ProcVal >= m.Procs.Count {
+            verror(v, "%: a procedure that does not exist", loc);
+        } else if a.Kind == .None {
+            verror(v, "%: an operand without a value", loc);
+        }
+    }
+    if instr.NDst > 0 && instr.Op != .Call  checkType(v, loc, instr.Type);
+
+    t := instr.Type;
+    if instr.Op == {
+        case .Add, .Sub, .Mul, .Neg;
+            if t.Kind != .Int && t.Kind != .Float  verror(v, "%: type %", loc, typeStr(t));
+            n: s64 = ifx instr.Op == .Neg then 1 else 2;
+            nargs(v, loc, instr, n);
+            for i: 0..<n  expect(v, loc, instr, i, t);
+        case .DivS, .DivU, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
+            if t.Kind != .Int  verror(v, "%: type %", loc, typeStr(t));
+            nargs(v, loc, instr, 2);
+            expect(v, loc, instr, 0, t);
+            expect(v, loc, instr, 1, t);
+        case .DivF;
+            if t.Kind != .Float  verror(v, "%: type %", loc, typeStr(t));
+            nargs(v, loc, instr, 2);
+            expect(v, loc, instr, 0, t);
+            expect(v, loc, instr, 1, t);
+        case .Cmp;
+            isFloat := instr.Cmp >= .LtF && instr.Cmp <= .GeF;
+            if (isFloat && t.Kind != .Float) || (!isFloat && instr.Cmp > .Ne && t.Kind == .Float) {
+                verror(v, "%: % on %", loc, cmpName(instr.Cmp), typeStr(t));
+            }
+            nargs(v, loc, instr, 2);
+            expect(v, loc, instr, 0, t);
+            expect(v, loc, instr, 1, t);
+        case .Select;
+            nargs(v, loc, instr, 3);
+            expect(v, loc, instr, 0, I8);
+            expect(v, loc, instr, 1, t);
+            expect(v, loc, instr, 2, t);
+        case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .Bitcast;
+            nargs(v, loc, instr, 1);
+            expect(v, loc, instr, 0, instr.From);
+            f := instr.From;
+            ok := false;
+            if instr.Op == {
+                case .Trunc;            ok = f.Kind == .Int && t.Kind == .Int && t.Bits < f.Bits;
+                case .Zext, .Sext;      ok = f.Kind == .Int && t.Kind == .Int && t.Bits > f.Bits;
+                case .FTrunc;           ok = sameType(f, F64) && sameType(t, F32);
+                case .FExt;             ok = sameType(f, F32) && sameType(t, F64);
+                case .SToF, .UToF;      ok = f.Kind == .Int && t.Kind == .Float;
+                case .FToS, .FToU;      ok = f.Kind == .Float && t.Kind == .Int;
+                case .PtrToInt;         ok = f.Kind == .Ptr && t.Kind == .Int;
+                case .IntToPtr;         ok = f.Kind == .Int && t.Kind == .Ptr;
+                case .Bitcast;          ok = f.Kind != .Ptr && t.Kind != .Ptr && f.Kind != t.Kind && f.Bits == t.Bits;
+            }
+            if !ok  verror(v, "%: from % to %", loc, typeStr(f), typeStr(t));
+        case .Load;
+            nargs(v, loc, instr, 1);
+            expect(v, loc, instr, 0, PTR);
+            checkAlign(v, loc, instr);
+        case .Store;
+            checkType(v, loc, t);
+            nargs(v, loc, instr, 2);
+            expect(v, loc, instr, 0, PTR);
+            expect(v, loc, instr, 1, t);
+            checkAlign(v, loc, instr);
+        case .PtrAdd;
+            if !sameType(t, PTR) || instr.Args.Count < 1 || instr.Args.Count > 2 {
+                verror(v, "%: a pointer of one or two operands", loc);
+            }
+            expect(v, loc, instr, 0, PTR);
+            if instr.Args.Count == 2  expect(v, loc, instr, 1, I64);
+        case .Copy, .Fill;
+            nargs(v, loc, instr, ifx instr.Op == .Copy then cast(s64) 2 else cast(s64) 1);
+            for i: 0..<instr.Args.Count  expect(v, loc, instr, i, PTR);
+            if instr.Size < 0  verror(v, "%: size %", loc, instr.Size);
+            checkAlign(v, loc, instr);
+        case .AtomicLoad, .AtomicStore, .AtomicRMW, .AtomicCmpxchg;
+            checkType(v, loc, t);
+            if t.Kind == .F32x2 || cast(s64) instr.Align != byteSize(t) {
+                verror(v, "%: type % align %", loc, typeStr(t), instr.Align);
+            }
+            expect(v, loc, instr, 0, PTR);
+            if instr.Op == .AtomicLoad {
+                nargs(v, loc, instr, 1);
+            } else if instr.Op == .AtomicStore {
+                nargs(v, loc, instr, 2);
+                expect(v, loc, instr, 1, t);
+            } else if instr.Op == .AtomicRMW {
+                nargs(v, loc, instr, 2);
+                expect(v, loc, instr, 1, t);
+                floatOp := instr.Rmw >= .FAdd && instr.Rmw <= .FMax;
+                if floatOp != (t.Kind == .Float) && instr.Rmw != .Xchg {
+                    verror(v, "%: % on %", loc, rmwName(instr.Rmw), typeStr(t));
+                }
+            } else {
+                nargs(v, loc, instr, 3);
+                expect(v, loc, instr, 1, t);
+                expect(v, loc, instr, 2, t);
+                if t.Kind == .Float  verror(v, "%: on %", loc, typeStr(t));
+            }
+        case .Fence, .CpuRelax, .Unreachable, .Br;
+            nargs(v, loc, instr, 0);
+        case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs;
+            nargs(v, loc, instr, 1);
+            if t.Kind != .Float  verror(v, "%: % on %", loc, opName(instr.Op), typeStr(t));
+            expect(v, loc, instr, 0, t);
+        case .MathFma;
+            nargs(v, loc, instr, 3);
+            if t.Kind != .Float  verror(v, "%: math_fma on %", loc, typeStr(t));
+            expect(v, loc, instr, 0, t);
+            expect(v, loc, instr, 1, t);
+            expect(v, loc, instr, 2, t);
+        case .BrIf;
+            nargs(v, loc, instr, 1);
+            expect(v, loc, instr, 0, I8);
+        case .Call;
+            verifyCall(v, loc, bi, ii, instr);
+        case .Ret;
+            results := m.Sigs[cast(s64) p.Sig].Results;
+            if instr.Args.Count != results.Count {
+                verror(v, "%: % values for % results", loc, instr.Args.Count, results.Count);
+                return;
+            }
+            for rt, i: results  expect(v, loc, instr, i, rt);
+    }
+}
+
+verifyCall :: (v: *Verifier, loc: string, bi: s64, ii: s64, instr: Instr) {
+    m := v.M;
+    if cast(s64) instr.Sig >= m.Sigs.Count {
+        verror(v, "%: no signature %", loc, cast(u32) instr.Sig);
+        return;
+    }
+    sig := m.Sigs[cast(s64) instr.Sig];
+    if instr.Args.Count == 0 {
+        verror(v, "%: no callee", loc);
+        return;
+    }
+    expect(v, loc, instr, 0, PTR);
+    callee := instr.Args[0];
+    if callee.Kind == .ProcRef && cast(s64) callee.ProcVal < m.Procs.Count {
+        cp := m.Procs[cast(s64) callee.ProcVal];
+        if !sameSig(m.Sigs[cast(s64) cp.Sig], sig) {
+            verror(v, "%: the signature is not the signature of %", loc, cp.Name);
+        }
+        if ((instr.Flags & .ColdCall) != 0) != cp.ColdConv {
+            verror(v, "%: the convention is not the convention of %", loc, cp.Name);
+        }
+    }
+    n := instr.Args.Count - 1;
+    if n < sig.Params.Count || (n > sig.Params.Count && !sig.Variadic) {
+        verror(v, "%: % arguments for % parameters", loc, n, sig.Params.Count);
+        return;
+    }
+    for param, i: sig.Params  expect(v, loc, instr, i + 1, param.Type);
+    if (instr.Flags & .MustTail) != 0  verifyTailCall(v, loc, bi, ii, instr, sig);
+}
+
+// A guaranteed tail call has the results of the caller, and a Ret of its results follows it.
+verifyTailCall :: (v: *Verifier, loc: string, bi: s64, ii: s64, instr: Instr, sig: Sig) {
+    caller := v.M.Sigs[cast(s64) v.P.Sig];
+    if caller.Results.Count != sig.Results.Count || caller.Conv != sig.Conv {
+        verror(v, "%: a tail call to a procedure with other results or another convention", loc);
+        return;
+    }
+    for t, i: sig.Results {
+        if !sameType(t, caller.Results[i]) {
+            verror(v, "%: a tail call to a procedure with other results", loc);
+            return;
+        }
+    }
+    instrs := v.P.Blocks[bi].Instrs;
+    if ii + 2 != instrs.Count || instrs[ii + 1].Op != .Ret {
+        verror(v, "%: a Ret does not follow the tail call", loc);
+        return;
+    }
+    for a, k: instrs[ii + 1].Args {
+        if a.Kind != .Reg || cast(s64) a.RegVal != cast(s64) instr.Dst + k {
+            verror(v, "%: the Ret after the tail call does not return its results", loc);
+            return;
+        }
+    }
+}

@@ -1,0 +1,198 @@
+// Unit tests for the LIR module: builder, text printer and verifier (Apache 2.0 license, see LICENSE).
+
+LIR :: #import "LIR";
+
+// A module with a C function and a Seam procedure that loops, calls it and returns two parts.
+lirBuildModule :: (m: *LIR.Module) -> *LIR.Proc, LIR.ProcRef {
+    LIR.init(m);
+    cParams := [2] LIR.Param.[
+        .{ Type = LIR.I8, Attrs = .Zeroext },
+        .{ Type = LIR.PTR, Attrs = .Byval, MemSize = 24, MemAlign = 8 },
+    ];
+    cResults := [1] LIR.Type.[ LIR.I32 ];
+    cSig := LIR.addSig(m, .{ Conv = .C, Params = cParams[0..<2], Results = cResults[0..<1], Variadic = true });
+    _, callee := LIR.addProc(m, "puts", cSig, .Foreign);
+    sParams := [3] LIR.Param.[
+        .{ Type = LIR.PTR, Attrs = .Noalias },
+        .{ Type = LIR.I64 },
+        .{ Type = LIR.PTR, Attrs = .Context },
+    ];
+    sResults := [2] LIR.Type.[ LIR.I64, LIR.F64 ];
+    seamSig := LIR.addSig(m, .{ Conv = .Seam, Params = sParams[0..<3], Results = sResults[0..<2] });
+    p, _ := LIR.addProc(m, "seam.f", seamSig, .Internal);
+    LIR.makeBody(m, p);
+    s    := LIR.valSlot(LIR.addSlot(p, 24, 8, "tmp"));
+    b0   := cast(LIR.BlockId) 0;
+    loop := LIR.addBlock(p);
+    done := LIR.addBlock(p);
+    fill := [1] LIR.Value.[ s ];
+    LIR.emit(m, p, b0, .{ Op = .Fill, Args = fill[0..<1], Size = 24, Align = 8 });
+    LIR.emit(m, p, b0, .{ Op = .Br, ThenBlock = loop });
+    addArgs := [2] LIR.Value.[ s, LIR.valReg(LIR.param(1)) ];
+    addr := LIR.emit(m, p, loop, .{ Op = .PtrAdd, Type = LIR.PTR, Args = addArgs[0..<2], Scale = 8, Offset = 4 });
+    ldArgs := [1] LIR.Value.[ LIR.valReg(addr) ];
+    x := LIR.emit(m, p, loop, .{ Op = .Load, Type = LIR.I32, Args = ldArgs[0..<1], Align = 4 });
+    callArgs := [4] LIR.Value.[ LIR.valProc(callee), LIR.valInt(1), s, LIR.valFloat(0.5) ];
+    r := LIR.emit(m, p, loop, .{ Op = .Call, Sig = cSig, Args = callArgs[0..<4] });
+    cmpArgs := [2] LIR.Value.[ LIR.valReg(r), LIR.valReg(x) ];
+    c := LIR.emit(m, p, loop, .{ Op = .Cmp, Cmp = .LtS, Type = LIR.I32, Args = cmpArgs[0..<2] });
+    brArgs := [1] LIR.Value.[ LIR.valReg(c) ];
+    LIR.emit(m, p, loop, .{ Op = .BrIf, Args = brArgs[0..<1], ThenBlock = loop, ElseBlock = done, Weight = .Unlikely });
+    extArgs := [1] LIR.Value.[ LIR.valReg(x) ];
+    w := LIR.emit(m, p, done, .{ Op = .Sext, From = LIR.I32, Type = LIR.I64, Args = extArgs[0..<1] });
+    retArgs := [2] LIR.Value.[ LIR.valReg(w), LIR.valFloat(1) ];
+    LIR.emit(m, p, done, .{ Op = .Ret, Args = retArgs[0..<2] });
+    return p, callee;
+}
+
+lirLast :: (p: *LIR.Proc, b: s64) -> *LIR.Instr {
+    return *p.Blocks[b].Instrs[p.Blocks[b].Instrs.Count - 1];
+}
+
+lirExpectError :: (m: *LIR.Module, substr: string, loc := #caller_location) {
+    err, ok := LIR.verify(m, TEMP);
+    expect(!ok, loc = loc);
+    if !Strings.contains(err, substr)  print("expected '%' in:\n%", substr, err);
+    expect(Strings.contains(err, substr), loc = loc);
+}
+
+lirPrintModule :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        m: LIR.Module;
+        lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        err, ok := LIR.verify(*m, TEMP);
+        if !ok  print("%", err);
+        expect(ok);
+        expectEq(LIR.toString(*m, TEMP), #string END
+foreign proc puts(r0: i8 zeroext, r1: ptr byval(24, 8), ...) -> i32 c
+
+proc seam.f(r0: ptr noalias, r1: i64, r2: ptr context) -> i64, f64
+    slot s0: size 24 align 8 ; tmp
+b0:
+    fill s0, 24 align 8
+    br b1
+b1:
+    r3 = ptr_add s0, r1 * 8 + 4
+    r4 = load i32 r3 align 4
+    r5 = call @puts(1, s0, 0.5) (i8 zeroext, ptr byval(24, 8), ...) -> i32 c
+    r6 = cmp lt_s i32 r5, r4
+    br_if r6, b1, b2 unlikely
+b2:
+    r7 = sext i32 to i64 r4
+    ret r7, 1
+
+END);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lirVerifyErrors :: () @test {
+    {
+        // A use in a block that the definition does not dominate.
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        brArgs := [1] LIR.Value.[ LIR.valInt(1) ];
+        lirLast(p, 0).* = .{ Op = .BrIf, Args = brArgs[0..<1], ThenBlock = cast(LIR.BlockId) 1, ElseBlock = cast(LIR.BlockId) 2 };
+        lirExpectError(*m, "the definition of r4 does not dominate the use");
+    }
+    {
+        // Too few arguments; a variadic call can have more.
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        call := *p.Blocks[1].Instrs[2];
+        call.Args = call.Args[0..<2];
+        lirExpectError(*m, "1 arguments for 2 parameters");
+    }
+    {
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        p.Blocks[1].Instrs[2].Args[1] = LIR.valFloat(1);
+        lirExpectError(*m, "operand 1 is not of type i8");
+    }
+    {
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        lirLast(p, 1).ThenBlock = cast(LIR.BlockId) 0;
+        lirExpectError(*m, "branch to b0");
+    }
+    {
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        ret := lirLast(p, 2);
+        ret.Args = ret.Args[0..<1];
+        lirExpectError(*m, "1 values for 2 results");
+    }
+    {
+        // A guaranteed tail call must be followed by a Ret of its results.
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        p.Blocks[2].Instrs.Count -= 1;
+        callArgs := [4] LIR.Value.[ LIR.valProc(cast(LIR.ProcRef) 1), LIR.valReg(LIR.param(0)), LIR.valInt(2), LIR.valReg(LIR.param(2)) ];
+        r := LIR.emit(*m, p, cast(LIR.BlockId) 2, .{ Op = .Call, Sig = p.Sig, Flags = .MustTail, Args = callArgs[0..<4] });
+        retArgs := [2] LIR.Value.[ LIR.valReg(r), LIR.valFloat(1) ];
+        LIR.emit(*m, p, cast(LIR.BlockId) 2, .{ Op = .Ret, Args = retArgs[0..<2] });
+        lirExpectError(*m, "does not return its results");
+        lirLast(p, 2).Args[1] = LIR.valReg(cast(LIR.Reg) (cast(u32) r + 1));
+        err, ok := LIR.verify(*m, TEMP);
+        if !ok  print("%", err);
+        expect(ok);
+    }
+    {
+        // A call of a procedure with another signature.
+        m: LIR.Module;
+        p, callee := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        call := *p.Blocks[1].Instrs[2];
+        call.Sig = m.Procs[1].Sig;
+        callArgs := [4] LIR.Value.[ LIR.valProc(callee), LIR.valReg(LIR.param(0)), LIR.valInt(1), LIR.valReg(LIR.param(2)) ];
+        call.Args = callArgs[0..<4];
+        lirExpectError(*m, "the signature is not the signature of puts");
+    }
+}
+
+lirDebugVarsAndInlineScopes :: () @test {
+    tbl: Types.Table;
+    Types.init(*tbl);
+    defer Types.destroy(*tbl);
+    none: [] *Types.Type;
+    voidFn := Types.procType(*tbl, none, none);
+    oneParam := [1] *Types.Type.[ Types.tS64 ];
+    oneArg := Types.procType(*tbl, oneParam[0..<1], none);
+
+    m: LIR.Module;
+    p, _ := lirBuildModule(*m);
+    defer LIR.destroy(*m);
+    p.DebugType = voidFn;
+    inl := LIR.addInlineScope(p, 0, .{}, .{ Name = "helper", Type = oneArg });
+    s := LIR.addSlot(p, 8, 8, "x");
+    p.Slots[cast(s64) s].Var = .{ Type = Types.tS64, Name = "x", Scope = inl, Arg = 1 };
+    steps := [2] LIR.AddrStep.[ .{ Offset = 8, Deref = true }, .{ Offset = 4, Deref = false } ];
+    arrayAdd(*p.DebugVars, LIR.DebugVar.{ Var = .{ Type = Types.tS32, Name = "Y", Scope = inl, Deref = true }, Slot = s, Steps = steps[0..<2] });
+    err, ok := LIR.verify(*m, TEMP);
+    if !ok  print("%", err);
+    expect(ok);
+    expect(Strings.contains(LIR.toString(*m, TEMP), "var Y = s1 deref +8 deref +4"));
+
+    // An invalid parameter number in an inline scope.
+    p.Slots[cast(s64) s].Var.Arg = 2;
+    lirExpectError(*m, "invalid parameter number 2");
+    p.Slots[cast(s64) s].Var.Arg = 1;
+
+    // A debug variable with a slot out of range.
+    p.DebugVars[0].Slot = cast(LIR.Slot) 99;
+    lirExpectError(*m, "base slot s99 out of range");
+    p.DebugVars[0].Slot = s;
+
+    // A foreign procedure as an inline callee.
+    LIR.addInlineScope(p, 0, .{}, .{ Callee = cast(LIR.ProcRef) 0, HasCallee = true, Type = voidFn });
+    lirExpectError(*m, "invalid callee 0");
+}
