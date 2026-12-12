@@ -1,0 +1,425 @@
+// Workspaces of the build metaprogram (Apache 2.0 license, see LICENSE). A workspace is one
+// compilation with its own build options, modules and output. The file given to the compiler is
+// the default workspace; #run code makes more with the Compiler module. The #compiler procedures
+// run in compiler.sm.
+
+#import "Core";
+Source   :: #import "Source";
+Diag     :: #import "Diag";
+Lexer    :: #import "Lexer";
+Parser   :: #import "Parser";
+Check    :: #import "Check";
+IR       :: #import "IR";
+Lower    :: #import "Lower";
+VM       :: #import "VM";
+Comptime :: #import "Comptime";
+Math     :: #import "Math";
+Strings  :: #import "Strings";
+
+#load "compiler.sm";
+
+OutputType :: enum u32 {
+    Executable;
+    DynamicLibrary;
+    StaticLibrary;
+    NoOutput;
+}
+
+// Writes the output file of a lowered program. Errors go to diags.
+OutputHook :: struct {
+    Write: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: string, type: OutputType, release: bool) -> bool;
+    Data:  *void;
+}
+
+HostOptions :: struct {
+    OutputPath:       string;     // the output file of the default workspace
+    OutputType:       OutputType; // of the default workspace
+    Release:          bool;       // of the default workspace
+    ModulePaths:      [] string;
+    LibraryPaths:     [] string;
+    DefaultStdDirs:   [] string;
+    CliArgs:          [] string;  // CompileTimeCommandLine
+    OutDir:           string;     // OutputPath of the workspaces that #run code makes
+    Output:           OutputHook; // without Write, workspaces are only checked
+    Out:              *StringBuilder; // print in #run code; null writes to the standard output
+    FullPath:         (path: string, allocator: Allocator) -> string; // null: the path as it is
+    NoWarnings:       bool;
+    WarningsAsErrors: bool;
+    ExpandSmi:        bool;       // expand a standalone .smi file
+    ExplainCall:      string;     // record call resolution details for calls to this name
+}
+
+// All workspaces of one compiler run. Data lives in Allocator until destroy.
+Host :: struct {
+    Opts:       HostOptions;
+    Allocator:  Allocator;
+    Fs:         Check.FsHooks;
+    State:      Comptime.State;
+    Workspaces: [..] *Workspace; // Workspaces[Id - 1]
+    BaseDir:    string;          // relative paths of addBuildFile start here
+    // The .InterfaceInstance message that the last compilerWaitForMessage gave, for implementationsOf.
+    LastMsg:      u64;
+    LastWs:       *Workspace;
+    LastInstance: *Check.Module;
+}
+
+WorkspaceState :: enum u8 {
+    Created;
+    Checking;
+    Checked;
+    Writing;
+    Written;
+    Complete;
+}
+
+SourceInput :: struct {
+    IsFile: bool;
+    Path:   string; // a file, or the name of a string
+    Text:   string;
+}
+
+Workspace :: struct {
+    Id:           s64;
+    Name:         string;
+    State:        WorkspaceState;
+    // Build options.
+    OutputType:   OutputType;
+    ExeName:      string; // without the extension; empty: the name or the first file
+    OutDir:       string;
+    Release:      bool;
+    ModulePaths:  [] string;
+    DoOutput:     bool;   // setBuildOptionsDc
+    CheckAll:     bool;   // checkAllImplementations
+    ExePath:      string; // the output file; the default workspace has it from the command line
+    Written:      bool;   // the output file was written
+    // Compilation.
+    Sources:      [..] SourceInput; // before the check starts
+    StringsAdded: s64;
+    Intercepted:  bool;
+    Busy:         bool; // a step of the check runs; its #run code cannot wait for its messages
+    Diags:        Diag.Diagnostics;
+    Entry:        *Source.SourceFile;
+    Session:      *Check.Session; // null after the check
+    Checked:      *Check.CheckedFile;
+    ParseArena:   Arena;
+    HasArena:     bool;
+}
+
+EventKind :: enum u8 {
+    None;
+    Typechecked;
+    Phase;
+    Complete;
+    InterfaceInstance;
+}
+
+Phase :: enum u32 {
+    TypecheckedAllWeCan;
+    PreWriteExecutable;
+    PostWriteExecutable;
+}
+
+// One message for the metaprogram.
+Event :: struct {
+    Kind:     EventKind;
+    Entities: [] *Check.Entity;
+    Instance: Check.InstanceEvent;
+    Phase:    Phase;
+    Failed:   bool;
+}
+
+// Files come from FS. h must not move until destroy.
+init :: ($FS: #interface "FileSystem", h: *Host, opts: HostOptions, allocator := context.Allocator) {
+    h.* = .{ Opts = opts, Allocator = allocator, Fs = Check.makeFsHooks(FS) };
+    h.Workspaces.Allocator = allocator;
+    h.State.Allocator = allocator;
+    h.State.Out = opts.Out;
+    h.State.Opts.Compiler = .{ Call = callCompiler, Data = cast(*void) h };
+}
+
+destroy :: (h: *Host) {
+    for ws: h.Workspaces {
+        freeCheck(ws, all = true);
+        Diag.destroy(*ws.Diags);
+    }
+    Comptime.destroy(*h.State);
+}
+
+// Makes the default workspace for the program file.
+addDefault :: (h: *Host, file: *Source.SourceFile) -> *Workspace {
+    h.BaseDir = Check.dirOf(fullPath(h, file.Path));
+    h.State.BaseDir = h.BaseDir;
+    ws := newWorkspace(h, "");
+    ws.DoOutput   = true;
+    ws.ExePath    = h.Opts.OutputPath;
+    ws.OutputType = h.Opts.OutputType;
+    ws.Release    = h.Opts.Release;
+    arrayAdd(*ws.Sources, SourceInput.{ IsFile = true, Path = file.Path });
+    ws.Entry = file;
+    return ws;
+}
+
+newWorkspace :: (h: *Host, name: string) -> *Workspace {
+    ws := cast(*Workspace) alloc(sizeOf(Workspace), alignOf(Workspace), h.Allocator);
+    zeroBytes(cast(*u8) ws, sizeOf(Workspace));
+    ws.Id          = h.Workspaces.Count + 1;
+    ws.Name        = Strings.clone(name, h.Allocator);
+    ws.ModulePaths = h.Opts.ModulePaths;
+    ws.OutDir      = h.Opts.OutDir;
+    ws.Sources.Allocator = h.Allocator;
+    Diag.init(*ws.Diags, h.Allocator);
+    def := defaultWorkspace(h);
+    if def != null {
+        ws.OutputType  = def.OutputType;
+        ws.Release     = def.Release;
+        ws.ModulePaths = def.ModulePaths;
+    }
+    arrayAdd(*h.Workspaces, ws);
+    return ws;
+}
+
+defaultWorkspace :: (h: *Host) -> *Workspace {
+    return ifx h.Workspaces.Count > 0 then h.Workspaces[0] else null;
+}
+
+// Compiles ws until it reaches state or is complete. Messages are dropped.
+runUntil :: (h: *Host, ws: *Workspace, state: WorkspaceState) {
+    for ws.State < state  _ := nextEvent(h, ws);
+}
+
+// Completes the workspaces that #run code made, in the order they were made. Messages are dropped.
+completeCreated :: (h: *Host) {
+    i: s64 = 1;
+    for i < h.Workspaces.Count {
+        ws := h.Workspaces[i];
+        ws.Intercepted = false;
+        runUntil(h, ws, .Complete);
+        i += 1;
+    }
+}
+
+// Completes the made workspaces, then the default workspace.
+completeAll :: (h: *Host) {
+    completeCreated(h);
+    def := defaultWorkspace(h);
+    if def != null  runUntil(h, def, .Complete);
+}
+
+errorCount :: (h: *Host) -> s64 {
+    n: s64 = 0;
+    for ws: h.Workspaces  n += ws.Diags.ErrorCount;
+    return n;
+}
+
+// Appends the diagnostics of all workspaces to out, in the order of the workspaces.
+writeDiagnostics :: (h: *Host, out: *Diag.Diagnostics) {
+    for ws: h.Workspaces {
+        for d: ws.Diags.List  arrayAdd(*out.List, d);
+        out.ErrorCount   += ws.Diags.ErrorCount;
+        out.WarningCount += ws.Diags.WarningCount;
+    }
+}
+
+// Runs the compilation of ws to its next event. Workspaces that are not intercepted run until
+// they are complete.
+nextEvent :: (h: *Host, ws: *Workspace) -> Event {
+    for true {
+        if ws.State == {
+            case .Created;
+                start(h, ws);
+            case .Checking;
+                Check.setIntercept(ws.Session, ws.Intercepted);
+                ws.Busy = true;
+                ev := Check.step(ws.Session);
+                ws.Busy = false;
+                if ev == {
+                    case .Typechecked;
+                        return .{ Kind = .Typechecked, Entities = Check.sessionTypechecked(ws.Session) };
+                    case .InterfaceInstance;
+                        return .{ Kind = .InterfaceInstance, Instance = Check.sessionInstance(ws.Session) };
+                    case .Idle;
+                        return .{ Kind = .Phase, Phase = .TypecheckedAllWeCan };
+                    case .Done;
+                        ws.Checked = Check.finish(ws.Session);
+                        ws.Session = null;
+                        ws.State = .Checked;
+                }
+            case .Checked;
+                if ws.Diags.ErrorCount > 0 || !hasOutput(h, ws) {
+                    ws.State = .Written;
+                } else {
+                    ws.ExePath = outputPath(h, ws);
+                    ws.State = .Writing;
+                    return .{ Kind = .Phase, Phase = .PreWriteExecutable };
+                }
+            case .Writing;
+                writeOutput(h, ws);
+                ws.State = .Written;
+                if ws.Diags.ErrorCount == 0  return .{ Kind = .Phase, Phase = .PostWriteExecutable };
+            case .Written;
+                freeCheck(ws);
+                ws.State = .Complete;
+                return .{ Kind = .Complete, Failed = ws.Diags.ErrorCount > 0 };
+            case .Complete;
+                return .{};
+        }
+    }
+    return .{};
+}
+
+hasOutput :: (h: *Host, ws: *Workspace) -> bool {
+    if h.Opts.Output.Write == null || ws.Checked == null  return false;
+    if ws.Id == 1  return ws.DoOutput;
+    return ws.OutputType != .NoOutput;
+}
+
+outputPath :: (h: *Host, ws: *Workspace) -> string {
+    if ws.Id == 1 && ws.ExeName.Count == 0  return ws.ExePath;
+    stem := ws.ExeName;
+    if stem.Count == 0  stem = ws.Name;
+    if stem.Count == 0 && ws.Entry != null  stem = trimExt(Check.baseOf(ws.Entry.Path));
+    if stem.Count == 0  stem = aprint(h.Allocator, "workspace%", ws.Id);
+    name := outputFileName(stem, ws.OutputType, h.Allocator);
+    if ws.OutDir.Count == 0  return name;
+    return joinNative(ws.OutDir, name, h.Allocator);
+}
+
+// a/b, normalized, with the separators of the host.
+joinNative :: (a: string, b: string, allocator := context.Allocator) -> string {
+    path := Check.joinPath(a, b, allocator);
+    #if OS == .Windows {
+        bytes := cast([] u8) path;
+        for i: 0..<bytes.Count {
+            if bytes[i] == 47  bytes[i] = 92; // '/' to ''
+        }
+    }
+    return path;
+}
+
+// The output file name for stem in the convention of the host: foo.exe, foo.dll and foo.lib on
+// Windows; foo, libfoo.so (libfoo.dylib on macOS) and libfoo.a elsewhere.
+outputFileName :: (stem: string, type: OutputType, allocator := context.Allocator) -> string {
+    #if OS == .Windows {
+        if type == .DynamicLibrary  return aprint(allocator, "%.dll", stem);
+        if type == .StaticLibrary   return aprint(allocator, "%.lib", stem);
+        return aprint(allocator, "%.exe", stem);
+    } else {
+        if type == .DynamicLibrary  return aprint(allocator, "lib%.%", stem, ifx OS == .MacOS then "dylib" else "so");
+        if type == .StaticLibrary   return aprint(allocator, "lib%.a", stem);
+        return Strings.clone(stem, allocator);
+    }
+}
+
+// The file name without its extension.
+trimExt :: (name: string) -> string {
+    i := name.Count - 1;
+    for i > 0 {
+        if name[i] == 46  return name[0..<i]; // '.'
+        i -= 1;
+    }
+    return name;
+}
+
+// The absolute form of path with '/' separators.
+fullPath :: (h: *Host, path: string, allocator := TEMP) -> string {
+    if h.Opts.FullPath == null  return Check.normalizePath(path, allocator);
+    return Check.normalizePath(h.Opts.FullPath(path, TEMP), allocator);
+}
+
+// Parses the first source and begins the check; the other sources follow it.
+start :: (h: *Host, ws: *Workspace) {
+    ws.State = .Checking;
+    if ws.Sources.Count == 0 {
+        ws.State = .Written;
+        return;
+    }
+    arenaInit(*ws.ParseArena, 64 * KiB, h.Allocator);
+    ws.HasArena = true;
+    parseAlloc := arenaAllocator(*ws.ParseArena);
+
+    if ws.Entry == null {
+        ws.Entry = sourceFile(h, ws, ws.Sources[0]);
+        if ws.Entry == null {
+            ws.State = .Written;
+            return;
+        }
+    }
+    tokens := Lexer.tokenize(ws.Entry, *ws.Diags, parseAlloc);
+    root := Parser.parseTokens(ws.Entry, tokens, *ws.Diags, parseAlloc);
+    if ws.Diags.ErrorCount > 0 {
+        ws.State = .Written;
+        return;
+    }
+
+    isDefault := ws.Id == 1;
+    opts := Check.Options.{
+        ModulePaths             = ws.ModulePaths,
+        LibraryPaths            = h.Opts.LibraryPaths,
+        DefaultStdDirs          = h.Opts.DefaultStdDirs,
+        NoWarnings              = h.Opts.NoWarnings,
+        WarningsAsErrors        = h.Opts.WarningsAsErrors,
+        CheckAllImplementations = ws.CheckAll,
+        ExpandSmi               = h.Opts.ExpandSmi && isDefault,
+        ExplainCall             = ifx isDefault then h.Opts.ExplainCall else "",
+        SourceAllocator         = h.Allocator,
+    };
+    Comptime.installHooks(h.Fs, *opts, *h.State);
+    ws.Session = Check.beginWithHooks(h.Fs, ws.Entry, root, *ws.Diags, h.Allocator, opts);
+    for i: 1..<ws.Sources.Count  addSource(ws, ws.Sources[i]);
+    ws.Sources.Count = 0;
+}
+
+sourceFile :: (h: *Host, ws: *Workspace, src: SourceInput) -> *Source.SourceFile {
+    if !src.IsFile  return Source.makeFile(src.Path, src.Text, h.Allocator);
+    file, ok := Check.fsLoadSource(h.Fs, src.Path, h.Allocator);
+    if !ok  Diag.error(*ws.Diags, null, .{}, "cannot read '%'", src.Path);
+    return file;
+}
+
+// Adds a file or a string to a workspace whose check started.
+addSource :: (ws: *Workspace, src: SourceInput) {
+    if !src.IsFile {
+        Check.addString(ws.Session, src.Path, src.Text);
+        return;
+    }
+    if !Check.addFile(ws.Session, src.Path)  Diag.error(*ws.Diags, null, .{}, "cannot read '%'", src.Path);
+}
+
+// Lowers the checked program and writes its output with the output hook.
+writeOutput :: (h: *Host, ws: *Workspace) {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB, h.Allocator);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    m: IR.Module;
+    IR.init(*m, ws.Entry, a);
+    defer IR.destroy(*m);
+    Lower.lowerFile(*m, ws.Checked, .{ FullPath = h.Opts.FullPath });
+
+    // The syntax trees of the entry file are not needed after lowering.
+    if ws.HasArena  arenaFree(*ws.ParseArena);
+    ws.HasArena = false;
+
+    ws.Written = h.Opts.Output.Write(h.Opts.Output.Data, *m, *ws.Diags, ws.ExePath, ws.OutputType, ws.Release);
+}
+
+// Frees the check of ws. The default workspace keeps its syntax trees and check results until
+// destroy, for the commands that print them.
+freeCheck :: (ws: *Workspace, all := false) {
+    if ws.Id == 1 && !all  return;
+    if ws.HasArena  arenaFree(*ws.ParseArena);
+    ws.HasArena = false;
+    Check.destroy(ws.Checked);
+    ws.Checked = null;
+}
+
+// The workspace of the #run that runs in vm.
+currentWorkspace :: (h: *Host, vm: *VM.Machine) -> *Workspace, *Comptime.ActiveRun {
+    run := Comptime.activeRun(*h.State, vm);
+    if run == null  return null, null;
+    for ws: h.Workspaces {
+        if ws.Session == run.Session  return ws, run;
+    }
+    return null, run;
+}

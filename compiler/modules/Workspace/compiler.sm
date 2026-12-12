@@ -1,0 +1,324 @@
+// The #compiler procedures of the Compiler module (Apache 2.0 license, see LICENSE).
+
+// The Seam layouts of the Compiler module structs. Compiler.sm asserts the same sizes and offsets.
+RawSlice :: struct {
+    Data:  u64;
+    Count: s64;
+}
+
+CBuildOptions :: struct {
+    OutputType:             u32;
+    OutputExecutableName:   string;
+    OutputPath:             string;
+    Optimization:           u32;
+    ImportPath:             RawSlice; // [] string
+    CompileTimeCommandLine: RawSlice; // [] string
+}
+
+CMessage :: struct {
+    Kind:      u32;
+    Workspace: s64;
+}
+
+CLocation :: struct {
+    Path:   string;
+    Line:   s64;
+    Column: s64;
+}
+
+CDeclaration :: struct {
+    Name:               string;
+    Kind:               u32;
+    Polymorphic:        bool;
+    Type:               u64;
+    Location:           CLocation;
+    Notes:              RawSlice;
+    InstanceParameters: RawSlice; // [] string
+}
+
+CMessageTypechecked :: struct {
+    Base:         CMessage;
+    Declarations: RawSlice;
+}
+
+CMessagePhase :: struct {
+    Base:           CMessage;
+    Phase:          u32;
+    ExecutableName: string;
+}
+
+CMessageComplete :: struct {
+    Base:   CMessage;
+    Failed: bool;
+}
+
+CInterfaceArgument :: struct {
+    Name:  string;
+    Value: string;
+}
+
+CMessageInterfaceInstance :: struct {
+    Base:          CMessage;
+    InterfaceName: string;
+    ImplNames:     RawSlice; // [] string
+    Arguments:     RawSlice; // [] InterfaceArgument
+    Location:      CLocation;
+}
+
+#assert sizeOf(CBuildOptions) == 80 && offsetOf(CBuildOptions, ImportPath) == 48;
+#assert sizeOf(CMessage) == 16 && offsetOf(CMessagePhase, ExecutableName) == 24;
+#assert sizeOf(CDeclaration) == 96 && offsetOf(CDeclaration, Location) == 32;
+#assert offsetOf(CDeclaration, InstanceParameters) == 80;
+#assert sizeOf(CMessageInterfaceInstance) == 96 && offsetOf(CMessageInterfaceInstance, Location) == 64;
+
+// MessageKind values of the Compiler module.
+MESSAGE_TYPECHECKED        :: cast(u32) 0;
+MESSAGE_PHASE              :: cast(u32) 1;
+MESSAGE_COMPLETE           :: cast(u32) 2;
+MESSAGE_INTERFACE_INSTANCE :: cast(u32) 3;
+
+// Runs a #compiler call: args are the addresses of the arguments, then of the result.
+callCompiler :: (data: *void, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64, span: Source.Span) -> bool {
+    h := cast(*Host) data;
+    if id == .ReadFile || id == .ListFiles || id == .GetEnv  return Comptime.callInput(*h.State, vm, id, args, span);
+    if id >= .GetNodes  return Comptime.callCode(*h.State, vm, id, args, span);
+    cur, run := currentWorkspace(h, vm);
+    if cur == null  return VM.callError(vm, span, "'%' can only run in #run code of a workspace", IR.compilerProcName(id));
+    w := Comptime.machineWriter(run);
+
+    if id == {
+        case .CreateWorkspace;
+            name, ok := readString(h, vm, args[0], span);
+            if !ok  return false;
+            (cast(*s64) args[1]).* = newWorkspace(h, name).Id;
+        case .CurrentWorkspace;
+            (cast(*s64) args[0]).* = cur.Id;
+        case .GetBuildOptions;
+            ws := findWorkspace(h, cur, vm, span, args[0]);
+            if ws == null  return false;
+            Comptime.recordCommandLine(run, h.Opts.CliArgs);
+            writeBuildOptions(h, *w, ws, cast(*CBuildOptions) args[1]);
+        case .SetBuildOptions;
+            ws := findWorkspace(h, cur, vm, span, args[1]);
+            if ws == null  return false;
+            if ws.Id == 1  return VM.callError(vm, span, "the options of the default workspace are set by the command line; use setBuildOptionsDc");
+            if ws.State != .Created  return VM.callError(vm, span, "workspace % already compiles; set its options before its first message", ws.Id);
+            if !readBuildOptions(h, vm, span, ws, cast(*CBuildOptions) args[0])  return false;
+        case .SetBuildOptionsDc;
+            cur.DoOutput = (cast(*u8) args[0]).* != 0;
+        case .AddBuildFile, .AddBuildString;
+            ws := findWorkspace(h, cur, vm, span, args[1]);
+            if ws == null  return false;
+            if ws.State > .Checking  return VM.callError(vm, span, "workspace % is checked; no source can be added to it", ws.Id);
+            text, ok := readString(h, vm, args[0], span);
+            if !ok  return false;
+            src := SourceInput.{ IsFile = id == .AddBuildFile };
+            if src.IsFile {
+                path := text;
+                if !Check.isAbsPath(path)  path = joinNative(h.BaseDir, path, h.Allocator);
+                if !Check.fsIsRegularFile(h.Fs, path)  return VM.callError(vm, span, "cannot find the file '%'", path);
+                src.Path = path;
+            } else {
+                ws.StringsAdded += 1;
+                src.Text = text;
+                src.Path = joinNative(h.BaseDir, tprint("%_string_%.sm", ifx ws.Name.Count > 0 then ws.Name else "workspace", ws.StringsAdded), h.Allocator);
+            }
+            if ws.State == .Created  arrayAdd(*ws.Sources, src);
+            else                     addSource(ws, src);
+        case .BeginIntercept, .EndIntercept;
+            ws := findWorkspace(h, cur, vm, span, args[0]);
+            if ws == null  return false;
+            if ws == cur  return VM.callError(vm, span, "a workspace cannot get its own messages");
+            ws.Intercepted = id == .BeginIntercept;
+        case .CheckAllImpls;
+            ws := findWorkspace(h, cur, vm, span, args[0]);
+            if ws == null  return false;
+            if ws.State > .Checking  return VM.callError(vm, span, "workspace % is checked; call checkAllImplementations before its check ends", ws.Id);
+            ws.CheckAll = true;
+            if ws.Session != null  Check.setCheckAll(ws.Session);
+        case .WaitForMessage;
+            for true {
+                ws := waitingWorkspace(h);
+                if ws == null  return VM.callError(vm, span, "no intercepted workspace waits for compilerWaitForMessage");
+                ev := nextEvent(h, ws);
+                if ev.Kind == .None  continue;
+                msg := writeMessage(h, *w, ws, ev);
+                if !w.Ok  return false;
+                (cast(*u64) args[0]).* = msg;
+                h.LastMsg = 0;
+                if ev.Kind == .InterfaceInstance {
+                    h.LastMsg      = msg;
+                    h.LastWs       = ws;
+                    h.LastInstance = ev.Instance.Instance;
+                }
+                break;
+            }
+        case .ImplementationsOf;
+            last := h.LastWs;
+            if h.LastMsg == 0 || (cast(*u64) args[0]).* != h.LastMsg || last.State != .Checking {
+                return VM.callError(vm, span, "implementationsOf takes the .InterfaceInstance message that the last compilerWaitForMessage returned");
+            }
+            Check.setIntercept(last.Session, last.Intercepted);
+            last.Busy = true;
+            names := Check.sessionImplementations(last.Session, h.LastInstance, TEMP);
+            last.Busy = false;
+            s := writeStrings(*w, names);
+            (cast(*RawSlice) args[1]).* = s;
+    }
+    return w.Ok;
+}
+
+// The first intercepted workspace that is not complete and whose check does not run now.
+waitingWorkspace :: (h: *Host) -> *Workspace {
+    for ws: h.Workspaces {
+        if ws.Intercepted && ws.State != .Complete && !ws.Busy  return ws;
+    }
+    return null;
+}
+
+findWorkspace :: (h: *Host, cur: *Workspace, vm: *VM.Machine, span: Source.Span, addr: u64) -> *Workspace {
+    id := (cast(*s64) addr).*;
+    if id == 0  return cur;
+    if id < 1 || id > h.Workspaces.Count {
+        _ := VM.callError(vm, span, "there is no workspace %", id);
+        return null;
+    }
+    return h.Workspaces[id - 1];
+}
+
+// A copy of the string at addr in the host allocator.
+readString :: (h: *Host, vm: *VM.Machine, addr: u64, span: Source.Span) -> string, bool {
+    s, ok := Comptime.readMachineString(vm, addr, span);
+    return Strings.clone(s, h.Allocator), ok;
+}
+
+readStrings :: (h: *Host, vm: *VM.Machine, span: Source.Span, s: RawSlice) -> [] string, bool {
+    list := newArray(s.Count, string, h.Allocator);
+    if s.Count > 0 && VM.regionOf(vm, s.Data, s.Count * 16).Kind == .None {
+        return list, VM.callError(vm, span, "the list of strings is not memory of the program");
+    }
+    for i: 0..<s.Count {
+        item, ok := readString(h, vm, s.Data + cast(u64) (i * 16), span);
+        if !ok  return list, false;
+        list[i] = item;
+    }
+    return list, true;
+}
+
+writeStrings :: (w: *Comptime.MachineWriter, list: [] string) -> RawSlice {
+    if list.Count == 0  return .{};
+    data := Comptime.machineAlloc(w, list.Count * 16, 8);
+    if data == 0  return .{};
+    for s, i: list {
+        (cast(*string) (data + cast(u64) (i * 16))).* = Comptime.machineString(w, s);
+    }
+    return .{ Data = data, Count = list.Count };
+}
+
+writeBuildOptions :: (h: *Host, w: *Comptime.MachineWriter, ws: *Workspace, out: *CBuildOptions) {
+    name := ws.ExeName;
+    dir  := ws.OutDir;
+    if ws.Id == 1 && name.Count == 0 && ws.ExePath.Count > 0 {
+        dir  = Check.dirOf(ws.ExePath);
+        name = trimExt(Check.baseOf(ws.ExePath));
+    }
+    out.* = .{
+        OutputType             = cast(u32) ws.OutputType,
+        OutputExecutableName   = Comptime.machineString(w, name),
+        OutputPath             = Comptime.machineString(w, dir),
+        Optimization           = ifx ws.Release then cast(u32) 1 else cast(u32) 0,
+        ImportPath             = writeStrings(w, ws.ModulePaths),
+        CompileTimeCommandLine = writeStrings(w, h.Opts.CliArgs),
+    };
+}
+
+readBuildOptions :: (h: *Host, vm: *VM.Machine, span: Source.Span, ws: *Workspace, opts: *CBuildOptions) -> bool {
+    name, nameOk := readString(h, vm, cast(u64) *opts.OutputExecutableName, span);
+    if !nameOk  return false;
+    dir, dirOk := readString(h, vm, cast(u64) *opts.OutputPath, span);
+    if !dirOk  return false;
+    paths, pathsOk := readStrings(h, vm, span, opts.ImportPath);
+    if !pathsOk  return false;
+    ws.OutputType  = cast(OutputType) Math.min(opts.OutputType, cast(u32) OutputType.NoOutput);
+    ws.ExeName     = name;
+    ws.OutDir      = dir;
+    ws.Release     = opts.Optimization != 0;
+    ws.ModulePaths = paths;
+    return true;
+}
+
+location :: (h: *Host, w: *Comptime.MachineWriter, file: *Source.SourceFile, span: Source.Span) -> CLocation {
+    lc := Source.lineCol(file, span.Lo);
+    return .{ Path = Comptime.machineString(w, fullPath(h, file.Path)), Line = lc.Line, Column = lc.Col };
+}
+
+// Writes the message of ev into the machine and gives its address.
+writeMessage :: (h: *Host, w: *Comptime.MachineWriter, ws: *Workspace, ev: Event) -> u64 {
+    if ev.Kind == {
+        case .Typechecked;
+            msg := cast(*CMessageTypechecked) Comptime.machineAlloc(w, sizeOf(CMessageTypechecked), 8);
+            if msg == null  return 0;
+            msg.Base = .{ Kind = MESSAGE_TYPECHECKED, Workspace = ws.Id };
+            n := ev.Entities.Count;
+            decls := Comptime.machineAlloc(w, n * sizeOf(CDeclaration), 8);
+            for e, i: ev.Entities {
+                if !w.Ok  break;
+                d := cast(*CDeclaration) (decls + cast(u64) (i * sizeOf(CDeclaration)));
+                d.Name = Comptime.machineString(w, e.Name);
+                d.Kind = declarationKind(e.Kind);
+                if e.Kind == .PolyProc {
+                    d.Polymorphic = true;
+                    d.InstanceParameters = writeStrings(w, e.PolyProc.InstanceParams);
+                } else {
+                    d.Type = Comptime.machineTypeInfo(w, e.Type);
+                }
+                d.Location = location(h, w, e.File, e.Span);
+                notes, count := Comptime.machineNotes(w, e.Notes);
+                d.Notes = .{ Data = notes, Count = count };
+            }
+            msg.Declarations = .{ Data = decls, Count = n };
+            return cast(u64) msg;
+        case .Phase;
+            msg := cast(*CMessagePhase) Comptime.machineAlloc(w, sizeOf(CMessagePhase), 8);
+            if msg == null  return 0;
+            msg.Base = .{ Kind = MESSAGE_PHASE, Workspace = ws.Id };
+            msg.Phase = cast(u32) ev.Phase;
+            if ev.Phase != .TypecheckedAllWeCan  msg.ExecutableName = Comptime.machineString(w, ws.ExePath);
+            return cast(u64) msg;
+        case .InterfaceInstance;
+            msg := cast(*CMessageInterfaceInstance) Comptime.machineAlloc(w, sizeOf(CMessageInterfaceInstance), 8);
+            if msg == null  return 0;
+            inst := ev.Instance;
+            msg.Base = .{ Kind = MESSAGE_INTERFACE_INSTANCE, Workspace = ws.Id };
+            msg.InterfaceName = Comptime.machineString(w, inst.IfaceName);
+            implNames := [1] string.[ inst.ImplName ];
+            msg.ImplNames = writeStrings(w, implNames[0..<1]);
+            n := inst.Args.Count;
+            args := Comptime.machineAlloc(w, n * sizeOf(CInterfaceArgument), 8);
+            for a, i: inst.Args {
+                if !w.Ok  break;
+                (cast(*CInterfaceArgument) (args + cast(u64) (i * sizeOf(CInterfaceArgument)))).* = .{
+                    Name  = Comptime.machineString(w, a.Name),
+                    Value = Comptime.machineString(w, a.Value),
+                };
+            }
+            msg.Arguments = .{ Data = args, Count = n };
+            msg.Location = location(h, w, inst.File, inst.Span);
+            return cast(u64) msg;
+        case .Complete;
+            msg := cast(*CMessageComplete) Comptime.machineAlloc(w, sizeOf(CMessageComplete), 8);
+            if msg == null  return 0;
+            msg.Base = .{ Kind = MESSAGE_COMPLETE, Workspace = ws.Id };
+            msg.Failed = ev.Failed;
+            return cast(u64) msg;
+    }
+    return 0;
+}
+
+// The DeclarationKind of the Compiler module.
+declarationKind :: (k: Check.EntityKind) -> u32 {
+    if k == .Proc || k == .PolyProc  return 0;
+    if k == .Type                    return 1;
+    if k == .Const                   return 2;
+    return 3;
+}

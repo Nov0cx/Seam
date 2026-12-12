@@ -10,6 +10,7 @@ Check   :: #import "Check";
 IR      :: #import "IR";
 Lower   :: #import "Lower";
 Comptime :: #import "Comptime";
+Workspace :: #import "Workspace";
 Strings :: #import "Strings";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
@@ -32,6 +33,7 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
 
 flags of typecheck, expand, explain-call and ir:
+    - <args>            the arguments after a lone '-' are CompileTimeCommandLine of the build metaprogram
     -trace-run          print the declared inputs and #foreign calls of each #run to stderr
     -profile-run        print the time and peak memory of each #run to stderr
 
@@ -86,6 +88,7 @@ ProgramArgs :: struct {
     Timings:          bool;
     TraceRun:         bool;
     ProfileRun:       bool;
+    CliArgs:          [] string; // after a lone '-': CompileTimeCommandLine
 }
 
 eprint :: (format: string, args: ..Any) {
@@ -171,55 +174,54 @@ runDriver :: () -> s32 {
         file, loaded := loadTimed(pargs.Path, *timings, arenaAlloc);
         if !loaded  return 1;
 
-        root := parseTimed(file, *diags, *timings, arenaAlloc);
-        if diags.ErrorCount == 0 {
-            checkStart: s64 = ifx timings.Enabled then OSClock.now() else 0;
-            copts := Check.Options.{
-                ModulePaths      = pargs.ModulePaths,
-                LibraryPaths     = pargs.LibraryPaths,
-                DefaultStdDirs   = stdModuleDirs(arenaAlloc),
-                NoWarnings       = pargs.NoWarnings,
-                WarningsAsErrors = pargs.WarningsAsErrors,
-                ExpandSmi        = command == "expand" && Strings.endsWith(pargs.Path, ".smi"),
-                ExplainCall      = ifx command == "explain-call" then pargs.Name else "",
-            };
-            // #run code prints to the output of the compiler.
-            runs: Comptime.State;
-            Comptime.install(OSFS, *copts, *runs);
-            defer Comptime.destroy(*runs);
-            checked := Check.checkFile(OSFS, file, root, *diags, arenaAlloc, copts);
-            defer Check.destroy(checked);
-            if pargs.TraceRun || pargs.ProfileRun {
-                rb: StringBuilder;
-                builderInit(*rb, 256, arenaAlloc);
-                records := runs.Records[0..<runs.Records.Count];
-                if pargs.TraceRun    Comptime.writeTraceRun(*rb, records);
-                if pargs.ProfileRun  Comptime.writeProfileRun(*rb, records);
-                writeStderr(builderStringView(*rb));
-            }
-            if timings.Enabled  timings.CheckNs += OSClock.now() - checkStart;
-
-            if command == "expand" && diags.ErrorCount == 0 {
-                eb: StringBuilder;
-                builderInit(*eb, file.Text.Count * 2 + 64, arenaAlloc);
-                Check.writeExpanded(*eb, checked.Root, checked);
-                writeStdout(builderStringView(*eb));
-            } else if command == "ir" && diags.ErrorCount == 0 {
-                m: IR.Module;
-                IR.init(*m, file, arenaAlloc);
-                defer IR.destroy(*m);
-                Lower.lowerFile(*m, checked, .{ FullPath = absolutePath });
-                writeStdout(IR.toString(*m, arenaAlloc));
-                verifyErr, valid := IR.verify(*m, arenaAlloc);
-                if !valid {
-                    eprint("error: the IR is not valid:\n%", verifyErr);
-                    return 1;
-                }
-            } else if command == "explain-call" {
-                eb: StringBuilder;
-                builderInit(*eb, 256, arenaAlloc);
-                Check.writeExplanations(*eb, checked.Explanations[0..<checked.Explanations.Count], pargs.Name);
-                writeStdout(builderStringView(*eb));
+        checkStart: s64 = ifx timings.Enabled then OSClock.now() else 0;
+        h: Workspace.Host;
+        Workspace.init(OSFS, *h, .{
+            ModulePaths      = pargs.ModulePaths,
+            LibraryPaths     = pargs.LibraryPaths,
+            DefaultStdDirs   = stdModuleDirs(arenaAlloc),
+            CliArgs          = pargs.CliArgs,
+            FullPath         = absolutePath,
+            NoWarnings       = pargs.NoWarnings,
+            WarningsAsErrors = pargs.WarningsAsErrors,
+            ExpandSmi        = command == "expand" && Strings.endsWith(pargs.Path, ".smi"),
+            ExplainCall      = ifx command == "explain-call" then pargs.Name else "",
+        }, arenaAlloc);
+        defer Workspace.destroy(*h);
+        def := Workspace.addDefault(*h, file);
+        Workspace.runUntil(*h, def, .Checked);
+        Workspace.completeCreated(*h);
+        checked := def.Checked;
+        out: StringBuilder;
+        builderInit(*out, 256, arenaAlloc);
+        if command == "expand" && Workspace.errorCount(*h) == 0 && checked != null {
+            Check.writeExpanded(*out, checked.Root, checked);
+        } else if command == "explain-call" && checked != null {
+            Check.writeExplanations(*out, checked.Explanations[0..<checked.Explanations.Count], pargs.Name);
+        }
+        m: IR.Module;
+        IR.init(*m, file, arenaAlloc);
+        defer IR.destroy(*m);
+        lowered := command == "ir" && Workspace.errorCount(*h) == 0 && checked != null;
+        if lowered  Lower.lowerFile(*m, checked, .{ FullPath = absolutePath });
+        Workspace.completeAll(*h);
+        Workspace.writeDiagnostics(*h, *diags);
+        if timings.Enabled  timings.CheckNs += OSClock.now() - checkStart;
+        if pargs.TraceRun || pargs.ProfileRun {
+            rb: StringBuilder;
+            builderInit(*rb, 256, arenaAlloc);
+            records := h.State.Records[0..<h.State.Records.Count];
+            if pargs.TraceRun    Comptime.writeTraceRun(*rb, records);
+            if pargs.ProfileRun  Comptime.writeProfileRun(*rb, records);
+            writeStderr(builderStringView(*rb));
+        }
+        if builderLength(*out) > 0  writeStdout(builderStringView(*out));
+        if lowered {
+            writeStdout(IR.toString(*m, arenaAlloc));
+            verifyErr, valid := IR.verify(*m, arenaAlloc);
+            if !valid {
+                eprint("error: the IR is not valid:\n%", verifyErr);
+                return 1;
             }
         }
         if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
@@ -269,6 +271,10 @@ parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator
     i: s64 = 0;
     for i < args.Count {
         a := args[i];
+        if a == "-" {
+            out.CliArgs = args[(i + 1)..<args.Count];
+            break;
+        }
         if a == "-module-path" {
             if i + 1 >= args.Count {
                 eprint("error: -module-path requires a directory\n");
