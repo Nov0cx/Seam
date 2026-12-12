@@ -1,0 +1,208 @@
+// Calling conventions: how the parameters and results of a procedure type cross a call
+// (Apache 2.0 license, see LICENSE). The C convention for #c_call procedure types on Windows x64 and
+// System V x86-64, and the Seam convention for the other procedure types (see "Seam ABI" in the
+// design document).
+
+AbiKind :: enum u8 {
+    Direct;   // the machine type of the Seam type
+    Coerce;   // in its parts: one register each
+    Indirect; // a pointer to a copy: byval on System V, a plain pointer on Windows; sret for a result
+    Ignore;   // size 0: not passed
+}
+
+// The extension of a small integer on System V: the signext or zeroext attribute.
+Ext :: enum u8 {
+    None;
+    Sign;
+    Zero;
+}
+
+AbiArg :: struct {
+    Kind:  AbiKind;
+    Parts: [2] LIR.Type; // Coerce: the 8-byte parts, at offsets 0 and 8
+    Count: s64;          // Coerce: the number of parts
+    Ext:   Ext;          // Direct: small integers on System V
+    Byval: bool;         // Indirect parameter on System V
+    Align: s64;          // Indirect: alignment of the copy
+}
+
+CAbi :: struct {
+    Ret:    AbiArg;
+    Params: [] AbiArg;
+}
+
+// Classifies the parameters and the result of a #c_call procedure type for Windows x64 (win64) or
+// System V. A result with more than one value has no C equivalent and stays Direct.
+classifyCAbi :: (win64: bool, pt: *Types.Type, allocator := context.Allocator) -> CAbi {
+    abi: CAbi;
+    abi.Params = newArray(pt.Params.Count, AbiArg, allocator);
+    if win64 {
+        if pt.Results.Count == 1  abi.Ret = win64Arg(pt.Results[0]);
+        for t, i: pt.Params  abi.Params[i] = win64Arg(t);
+        return abi;
+    }
+    freeInt: s64 = 6;
+    freeSse: s64 = 8;
+    if pt.Results.Count == 1 {
+        abi.Ret = sysVResult(pt.Results[0]);
+        if abi.Ret.Kind == .Indirect  freeInt -= 1; // the sret pointer
+    }
+    for t, i: pt.Params  abi.Params[i] = sysVParam(t, *freeInt, *freeSse);
+    return abi;
+}
+
+// True for types that C passes as a struct.
+isAggregate :: (t: *Types.Type) -> bool {
+    k := Types.underlying(t).Kind;
+    return k == .String || k == .Slice || k == .DynamicArray || k == .Array || k == .Struct || k == .Union;
+}
+
+// The Seam convention of a procedure type that is not #c_call: each value of 1 to 16 bytes that is
+// not a scalar crosses the call as its 8-byte parts.
+SeamAbi :: struct {
+    // Direct: the machine type of the Seam type, or a read-only pointer for a by-reference parameter.
+    // Coerce: one parameter per part. Ignore: a value of size 0, not passed.
+    Params:  [] AbiArg;
+    // One entry for each value result (IR.valueResults), with its first part in Ret.
+    Results: [] SeamResult;
+    // The result parts of the procedure.
+    Ret:     [] LIR.Type;
+}
+
+SeamResult :: struct {
+    using Arg: AbiArg;
+    First:     s64;
+}
+
+classifySeamAbi :: (pt: *Types.Type, allocator := context.Allocator) -> SeamAbi {
+    abi: SeamAbi;
+    abi.Params = newArray(pt.Params.Count, AbiArg, allocator);
+    for t, i: pt.Params {
+        if IR.paramByRef(pt, i) {
+            abi.Params[i] = .{ Kind = .Direct };
+            continue;
+        }
+        abi.Params[i] = seamArg(t);
+    }
+    values := IR.valueResults(pt, allocator);
+    abi.Results = newArray(values.Count, SeamResult, allocator);
+    elems: [..] LIR.Type;
+    elems.Allocator = allocator;
+    for t, i: values {
+        a := seamArg(t);
+        abi.Results[i] = .{ Arg = a, First = elems.Count };
+        if a.Kind == .Direct {
+            arrayAdd(*elems, machineType(t));
+        } else if a.Kind == .Coerce {
+            for k: 0..<a.Count  arrayAdd(*elems, a.Parts[k]);
+        }
+    }
+    abi.Ret = elems[0..<elems.Count];
+    return abi;
+}
+
+// The machine type of a value that is not an aggregate.
+machineType :: (t: *Types.Type) -> LIR.Type {
+    u := Types.underlying(t);
+    if u.Kind == {
+        case .Bool;         return LIR.I8;
+        case .Int;          return LIR.intType(u.Size * 8);
+        case .Enum;         return LIR.intType(u.Elem.Size * 8);
+        case .RelativePtr;  return LIR.intType(u.OffsetType.Size * 8);
+        case .Float;        return ifx u.Size == 4 then LIR.F32 else LIR.F64;
+        case .Pointer, .Proc; return LIR.PTR;
+    }
+    assert(false, "machineType of an aggregate");
+    return LIR.I64;
+}
+
+#scope_file
+
+// Windows x64: aggregates of 1, 2, 4 or 8 bytes in one register, all others by reference.
+win64Arg :: (t: *Types.Type) -> AbiArg {
+    if !isAggregate(t)  return .{ Kind = .Direct };
+    if t.Size == 0  return .{ Kind = .Ignore };
+    if t.Size == 1 || t.Size == 2 || t.Size == 4 || t.Size == 8 {
+        a := AbiArg.{ Kind = .Coerce, Count = 1 };
+        a.Parts[0] = LIR.intType(t.Size * 8);
+        return a;
+    }
+    return .{ Kind = .Indirect, Align = maxS64(t.Align, 1) };
+}
+
+// The parts in registers, as clang writes them. An integer part covers its data up to the last data byte.
+sysVCoerce :: (eb: Types.Parts) -> AbiArg {
+    a := AbiArg.{ Kind = .Coerce, Count = eb.Count };
+    for i: 0..<eb.Count {
+        bytes := eb.DataEnd[i];
+        if eb.Class[i] == .Integer {
+            a.Parts[i] = LIR.intType(bytes * 8);
+        } else if bytes <= 4 {
+            a.Parts[i] = LIR.F32;
+        } else if eb.HasDouble[i] {
+            a.Parts[i] = LIR.F64;
+        } else {
+            a.Parts[i] = LIR.F32X2;
+        }
+    }
+    return a;
+}
+
+sysVExt :: (t: *Types.Type) -> Ext {
+    u := Types.underlying(t);
+    if u.Kind == .Enum  u = u.Elem;
+    if u.Kind == .Bool  return .Zero;
+    if u.Kind == .Int && u.Size < 4  return ifx u.Signed then Ext.Sign else Ext.Zero;
+    return .None;
+}
+
+sysVResult :: (t: *Types.Type) -> AbiArg {
+    if !isAggregate(t)  return .{ Kind = .Direct, Ext = sysVExt(t) };
+    if t.Size == 0  return .{ Kind = .Ignore };
+    eb := Types.partsOf(t);
+    if eb.Count == 0  return .{ Kind = .Indirect, Align = maxS64(t.Align, 8) };
+    return sysVCoerce(eb);
+}
+
+// A parameter takes registers while they are free. An aggregate that does not fit in the free
+// registers goes to memory as a whole.
+sysVParam :: (t: *Types.Type, freeInt: *s64, freeSse: *s64) -> AbiArg {
+    if !isAggregate(t) {
+        if Types.underlying(t).Kind == .Float {
+            freeSse.* = maxS64(freeSse.* - 1, 0);
+        } else {
+            freeInt.* = maxS64(freeInt.* - 1, 0);
+        }
+        return .{ Kind = .Direct, Ext = sysVExt(t) };
+    }
+    if t.Size == 0  return .{ Kind = .Ignore };
+    eb := Types.partsOf(t);
+    if eb.Count > 0 {
+        needInt, needSse := Types.partCounts(eb);
+        if needInt <= freeInt.* && needSse <= freeSse.* {
+            freeInt.* -= needInt;
+            freeSse.* -= needSse;
+            return sysVCoerce(eb);
+        }
+    }
+    return .{ Kind = .Indirect, Byval = true, Align = maxS64(t.Align, 8) };
+}
+
+// A value of size 0 is Ignore and a scalar is Direct. Another value of at most 16 bytes passes as its parts.
+seamArg :: (t: *Types.Type) -> AbiArg {
+    if t.Size == 0  return .{ Kind = .Ignore };
+    if !isAggregate(t)  return .{ Kind = .Direct };
+    p := Types.partsOf(t);
+    a := AbiArg.{ Kind = .Coerce, Count = p.Count };
+    for i: 0..<p.Count {
+        if p.Class[i] == .Integer {
+            a.Parts[i] = LIR.intType(p.DataEnd[i] * 8);
+        } else if p.DataEnd[i] <= 4 {
+            a.Parts[i] = LIR.F32;
+        } else {
+            // Also two f32: Windows x64 passes a <2 x float> vector by reference.
+            a.Parts[i] = LIR.F64;
+        }
+    }
+    return a;
+}

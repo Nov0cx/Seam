@@ -1,0 +1,488 @@
+// Signatures, parameters, calls and returns in the Seam and C conventions (Apache 2.0 license, see
+// LICENSE).
+
+// The offset of result i in the C layout of the results of a call with more than one result.
+tupleOffset :: (results: [] *Types.Type, i: s64) -> s64 {
+    size: s64 = 0;
+    for r, k: results {
+        a := maxS64(r.Align, 1);
+        size = (size + a - 1) / a * a;
+        if k == i  return size;
+        size += r.Size;
+    }
+    return size;
+}
+
+// The size and the alignment of the C layout of the results of a call with more than one result.
+tupleSizeAlign :: (results: [] *Types.Type) -> s64, s64 {
+    size:  s64 = 0;
+    align: s64 = 1;
+    for r: results {
+        a := maxS64(r.Align, 1);
+        size = (size + a - 1) / a * a + r.Size;
+        align = maxS64(align, a);
+    }
+    return (size + align - 1) / align * align, align;
+}
+
+// The offset of element or field i in a value of the aggregate type t.
+elemOffset :: (t: *Types.Type, i: s64) -> s64 {
+    u := Types.underlying(t);
+    if u.Kind == {
+        case .Tuple;  return tupleOffset(u.Results, i);
+        case .Struct; return u.Fields[i].Offset; // a bitfield: the offset of its storage unit
+        case .Union;  return 0;
+        case .Array;  return i * u.Elem.Size;
+    }
+    // String, slice and dynamic array: 8-byte fields.
+    return i * 8;
+}
+
+// The size and the alignment of a value in memory. A tuple has no size in the type table.
+memSizeAlign :: (t: *Types.Type) -> s64, s64 {
+    u := Types.underlying(t);
+    if u.Kind == .Tuple  return tupleSizeAlign(u.Results);
+    return t.Size, maxS64(t.Align, 1);
+}
+
+// The C struct of the results of a #c_call procedure type with more than one result, which C passes
+// as one value; else the result, or null.
+cResultType :: (g: *Gen, pt: *Types.Type) -> *Types.Type {
+    if pt.Results.Count == 0  return null;
+    if pt.Results.Count == 1  return pt.Results[0];
+    existing, found := HM.get(g.CResults, pt);
+    if found  return existing;
+    size, align := tupleSizeAlign(pt.Results);
+    fields := newArray(pt.Results.Count, Types.Field, g.ScratchAlloc);
+    for r, i: pt.Results {
+        fields[i] = .{ Name = aprint(g.ScratchAlloc, "_%", i), Type = r, Offset = tupleOffset(pt.Results, i) };
+    }
+    s := new(Types.Type, g.ScratchAlloc);
+    s.Kind     = .Struct;
+    s.Size     = size;
+    s.Align    = align;
+    s.Fields   = fields;
+    s.Complete = true;
+    HM.set(g.CResults, pt, s);
+    return s;
+}
+
+// The C convention of a #c_call procedure type. More than one result is one C struct.
+procCAbi :: (g: *Gen, t: *Types.Type) -> *CAbi {
+    pt := Types.underlying(t);
+    existing, found := HM.get(g.CAbis, pt);
+    if found  return existing;
+    one := pt;
+    if pt.Results.Count > 1 {
+        c := new(Types.Type, g.ScratchAlloc);
+        c.* = pt.*;
+        results := newArray(1, *Types.Type, g.ScratchAlloc);
+        results[0] = cResultType(g, pt);
+        c.Results = results;
+        one = c;
+    }
+    abi := new(CAbi, g.ScratchAlloc);
+    abi.* = classifyCAbi(g.Win64, one, g.ScratchAlloc);
+    HM.set(g.CAbis, pt, abi);
+    return abi;
+}
+
+procSeamAbi :: (g: *Gen, t: *Types.Type) -> *SeamAbi {
+    pt := Types.underlying(t);
+    existing, found := HM.get(g.SeamAbis, pt);
+    if found  return existing;
+    abi := new(SeamAbi, g.ScratchAlloc);
+    abi.* = classifySeamAbi(pt, g.ScratchAlloc);
+    HM.set(g.SeamAbis, pt, abi);
+    return abi;
+}
+
+procSig :: (g: *Gen, t: *Types.Type) -> LIR.SigRef {
+    return ifx Types.underlying(t).CCall then cSig(g, t) else seamSig(g, t);
+}
+
+// The names of the parameters of a Seam procedure: rN for a register of Seam IR, abi.pN.K for a part.
+seamParamNames :: (g: *Gen, pt: *Types.Type) -> [] string {
+    abi    := procSeamAbi(g, pt);
+    hasCtx := IR.hasContextParam(g.M, pt);
+    names: [..] string;
+    names.Allocator = g.Alloc;
+    r := pt.Params.Count + (ifx hasCtx then cast(s64) 1 else cast(s64) 0);
+    for i: 0..<pt.Results.Count {
+        if IR.resultByRef(pt, i) {
+            arrayAdd(*names, name(g, "r%", r));
+            r += 1;
+        }
+    }
+    for i: 0..<pt.Params.Count {
+        a := abi.Params[i];
+        if a.Kind == .Coerce {
+            for part: 0..<a.Count  arrayAdd(*names, name(g, "abi.p%.%", i, part));
+        } else if a.Kind != .Ignore {
+            arrayAdd(*names, name(g, "r%", i));
+        }
+    }
+    if hasCtx  arrayAdd(*names, name(g, "r%", pt.Params.Count));
+    return names[0..<names.Count];
+}
+
+// Entry block code of a Seam procedure: the values of the parameter registers of Seam IR.
+bindSeamParams :: (g: *Gen) {
+    pt     := g.P.Type;
+    abi    := procSeamAbi(g, pt);
+    hasCtx := IR.hasContextParam(g.M, pt);
+    g.LP.ParamNames = seamParamNames(g, pt);
+    k: s64 = 0;
+    r := pt.Params.Count + (ifx hasCtx then cast(s64) 1 else cast(s64) 0);
+    for i: 0..<pt.Results.Count {
+        if IR.resultByRef(pt, i) {
+            g.Vals[r] = reg(LIR.paramReg(k));
+            r += 1;
+            k += 1;
+        }
+    }
+    for t, i: pt.Params {
+        a := abi.Params[i];
+        if a.Kind == .Direct {
+            g.Vals[i] = reg(LIR.paramReg(k));
+            k += 1;
+            continue;
+        }
+        // An aggregate parameter register is the address of the value.
+        mem := memSlot(g, t, name(g, "r%", i));
+        g.Vals[i] = mem;
+        for part: 0..<a.Count {
+            dst := ptrAdd(g, mem, part * 8);
+            emit2(g, .{ Op = .Store, Type = a.Parts[part], Align = 8 }, dst, reg(LIR.paramReg(k)));
+            k += 1;
+        }
+    }
+    if hasCtx  g.Vals[pt.Params.Count] = reg(LIR.paramReg(k));
+}
+
+// Entry block code of a #c_call procedure: the values of the parameter registers of Seam IR.
+bindCParams :: (g: *Gen) {
+    pt  := g.P.Type;
+    abi := procCAbi(g, pt);
+    names: [..] string;
+    names.Allocator = g.Alloc;
+    k: s64 = 0;
+    if cResultType(g, pt) != null && abi.Ret.Kind == .Indirect {
+        g.Sret = reg(LIR.paramReg(0));
+        arrayAdd(*names, "abi.sret");
+        k = 1;
+    }
+    for t, i: pt.Params {
+        a := abi.Params[i];
+        if a.Kind == {
+            case .Direct;
+                g.Vals[i] = reg(LIR.paramReg(k));
+                arrayAdd(*names, name(g, "r%", i));
+                k += 1;
+            case .Coerce;
+                tmp := memSlot(g, t, "abi");
+                for part: 0..<a.Count {
+                    emit2(g, .{ Op = .Store, Type = a.Parts[part], Align = 8 }, ptrAdd(g, tmp, part * 8), reg(LIR.paramReg(k)));
+                    arrayAdd(*names, name(g, "abi.p%.%", i, part));
+                    k += 1;
+                }
+                g.Vals[i] = tmp;
+            case .Indirect;
+                g.Vals[i] = reg(LIR.paramReg(k));
+                arrayAdd(*names, name(g, "abi.p%", i));
+                k += 1;
+            case .Ignore;
+                g.Vals[i] = memSlot(g, t, "abi");
+        }
+    }
+    g.LP.ParamNames = names[0..<names.Count];
+}
+
+genCall :: (g: *Gen, instr: IR.Instr) {
+    calleeType := Types.underlying(valueType(g, instr.Args[0]));
+    if calleeType.CCall {
+        genCCall(g, instr, calleeType);
+    } else {
+        genSeamCall(g, instr, calleeType);
+    }
+}
+
+genRet :: (g: *Gen, instr: IR.Instr) {
+    pt := Types.underlying(g.P.Type);
+    if !pt.CCall {
+        genSeamRet(g, instr);
+        return;
+    }
+    rt := cResultType(g, pt);
+    if rt == null {
+        emit(g, .{ Op = .Ret });
+        return;
+    }
+    abi := procCAbi(g, pt);
+    // The value of the C result: the one result, or the results in a C struct.
+    src: IR.Value;
+    mem: LIR.Value;
+    if pt.Results.Count == 1 {
+        src = instr.Args[0];
+    } else {
+        mem = ifx abi.Ret.Kind == .Indirect then g.Sret else memSlot(g, rt, "abi");
+        for r, i: pt.Results  storeValue(g, ptrAdd(g, mem, tupleOffset(pt.Results, i)), instr.Args[i], r);
+    }
+    if abi.Ret.Kind == {
+        case .Direct;
+            emit1(g, .{ Op = .Ret }, val(g, src, rt));
+        case .Coerce;
+            base  := ifx mem.Kind != .None then mem else valueAddr(g, src, rt);
+            align := cast(u32) minS64(maxS64(rt.Align, 1), 8);
+            parts: [2] LIR.Value;
+            for k: 0..<abi.Ret.Count {
+                parts[k] = reg(emit1(g, .{ Op = .Load, Type = abi.Ret.Parts[k], Align = align }, ptrAdd(g, base, k * 8)));
+            }
+            emit(g, .{ Op = .Ret, Args = parts[0..<abi.Ret.Count] });
+        case .Indirect;
+            if mem.Kind == .None  copyValue(g, g.Sret, src, rt);
+            emit(g, .{ Op = .Ret });
+        case .Ignore;
+            emit(g, .{ Op = .Ret });
+    }
+}
+
+#scope_file
+
+extAttrs :: (ext: Ext) -> LIR.ParamAttrs {
+    if ext == .Sign  return .Signext;
+    if ext == .Zero  return .Zeroext;
+    none: LIR.ParamAttrs;
+    return none;
+}
+
+// The parameters and the result of a #c_call procedure type, as clang passes them.
+cSig :: (g: *Gen, t: *Types.Type) -> LIR.SigRef {
+    pt := Types.underlying(t);
+    existing, found := HM.get(g.CSigs, pt);
+    if found  return existing;
+    abi := procCAbi(g, pt);
+    params: [..] LIR.Param;
+    params.Allocator = g.ProcAlloc;
+    sig := LIR.Sig.{ Conv = .C, Variadic = pt.CVariadic };
+    rt := cResultType(g, pt);
+    one: [1] LIR.Type;
+    if rt != null {
+        if abi.Ret.Kind == {
+            case .Direct;
+                one[0] = machineType(rt);
+                sig.Results     = one[0..<1];
+                sig.ResultAttrs = extAttrs(abi.Ret.Ext);
+            case .Coerce;
+                sig.Results = abi.Ret.Parts[0..<abi.Ret.Count];
+            case .Indirect;
+                arrayAdd(*params, LIR.Param.{ Type = LIR.PTR, Attrs = .Sret, MemSize = rt.Size, MemAlign = abi.Ret.Align });
+            case .Ignore;
+        }
+    }
+    for p, i: pt.Params {
+        a := abi.Params[i];
+        if a.Kind == {
+            case .Ignore;
+            case .Direct;
+                arrayAdd(*params, LIR.Param.{ Type = machineType(p), Attrs = extAttrs(a.Ext) });
+            case .Coerce;
+                for k: 0..<a.Count  arrayAdd(*params, LIR.Param.{ Type = a.Parts[k] });
+            case .Indirect;
+                if a.Byval {
+                    arrayAdd(*params, LIR.Param.{ Type = LIR.PTR, Attrs = .Byval, MemSize = p.Size, MemAlign = a.Align });
+                } else {
+                    arrayAdd(*params, LIR.Param.{ Type = LIR.PTR });
+                }
+        }
+    }
+    sig.Params = params[0..<params.Count];
+    ref := LIR.addSig(g.Out, sig);
+    HM.set(g.CSigs, pt, ref);
+    return ref;
+}
+
+// The parameters and the results of a Seam procedure type: the by-reference result addresses, the
+// parameters (a Coerce parameter as its parts) and the context.
+seamSig :: (g: *Gen, t: *Types.Type) -> LIR.SigRef {
+    pt := Types.underlying(t);
+    existing, found := HM.get(g.SeamSigs, pt);
+    if found  return existing;
+    abi := procSeamAbi(g, pt);
+    params: [..] LIR.Param;
+    params.Allocator = g.ProcAlloc;
+    for i: 0..<pt.Results.Count {
+        if IR.resultByRef(pt, i)  arrayAdd(*params, LIR.Param.{ Type = LIR.PTR, Attrs = .Noalias });
+    }
+    for p, i: pt.Params {
+        a := abi.Params[i];
+        if a.Kind == .Coerce {
+            for k: 0..<a.Count  arrayAdd(*params, LIR.Param.{ Type = a.Parts[k] });
+        } else if a.Kind == .Ignore {
+        } else if IR.paramByRef(pt, i) {
+            arrayAdd(*params, LIR.Param.{ Type = LIR.PTR, Attrs = .Readonly });
+        } else {
+            arrayAdd(*params, LIR.Param.{ Type = machineType(p) });
+        }
+    }
+    if IR.hasContextParam(g.M, pt)  arrayAdd(*params, LIR.Param.{ Type = LIR.PTR, Attrs = .Context });
+    ref := LIR.addSig(g.Out, .{ Conv = .Seam, Params = params[0..<params.Count], Results = abi.Ret });
+    HM.set(g.SeamSigs, pt, ref);
+    return ref;
+}
+
+// Loads the parts of the aggregate value v of type t.
+loadParts :: (g: *Gen, v: IR.Value, t: *Types.Type, a: AbiArg) -> [2] LIR.Value {
+    parts: [2] LIR.Value;
+    base  := valueAddr(g, v, t);
+    align := cast(u32) minS64(maxS64(t.Align, 1), 8);
+    for k: 0..<a.Count {
+        parts[k] = reg(emit1(g, .{ Op = .Load, Type = a.Parts[k], Align = align }, ptrAdd(g, base, k * 8)));
+    }
+    return parts;
+}
+
+// Stores the parts of a call result at the address dst.
+storeParts :: (g: *Gen, dst: LIR.Value, first: LIR.Reg, a: AbiArg, t: *Types.Type) {
+    align := cast(u32) minS64(maxS64(t.Align, 1), 8);
+    for k: 0..<a.Count {
+        emit2(g, .{ Op = .Store, Type = a.Parts[k], Align = align }, ptrAdd(g, dst, k * 8), regAt(first, k));
+    }
+}
+
+// The callee of a call: a procedure of the module, called directly, or a procedure value.
+calleeValue :: (g: *Gen, v: IR.Value) -> LIR.Value, bool {
+    if v.Kind == .ProcRef {
+        lref := g.Procs[cast(s64) v.ProcVal];
+        return LIR.valProc(lref), g.Out.Procs[cast(s64) lref].ColdConv;
+    }
+    return val(g, v, null), false;
+}
+
+genSeamCall :: (g: *Gen, instr: IR.Instr, pt: *Types.Type) {
+    abi  := procSeamAbi(g, pt);
+    sig  := seamSig(g, pt);
+    args := instr.Args[1..<instr.Args.Count];
+    nRef := IR.byRefResultCount(pt);
+
+    callee, cold := calleeValue(g, instr.Args[0]);
+    out: [..] LIR.Value;
+    out.Allocator = g.ProcAlloc;
+    arrayAdd(*out, callee);
+    // The destinations of the by-reference results are the last arguments of Seam IR and the first parts.
+    for i: (args.Count - nRef)..<args.Count  arrayAdd(*out, addr(g, args[i]));
+    for t, i: pt.Params {
+        a := abi.Params[i];
+        if a.Kind == .Coerce {
+            parts := loadParts(g, args[i], t, a);
+            for k: 0..<a.Count  arrayAdd(*out, parts[k]);
+        } else if a.Kind == .Ignore {
+        } else if IR.paramByRef(pt, i) {
+            arrayAdd(*out, addr(g, args[i]));
+        } else {
+            arrayAdd(*out, val(g, args[i], t));
+        }
+    }
+    if IR.hasContextParam(g.M, pt)  arrayAdd(*out, val(g, args[pt.Params.Count], g.M.ContextPtr));
+    flags: LIR.InstrFlags;
+    if cold        flags = flags | .ColdCall;
+    if instr.Tail  flags = flags | .MustTail;
+    r := emit(g, .{ Op = .Call, Sig = sig, Flags = flags, Args = out[0..<out.Count] });
+
+    if instr.Tail {
+        // The call returns the results of the caller.
+        results := newArray(abi.Ret.Count, LIR.Value, g.ProcAlloc);
+        for k: 0..<results.Count  results[k] = regAt(r, k);
+        emit(g, .{ Op = .Ret, Args = results });
+        return;
+    }
+    values := IR.valueResults(pt, g.ProcAlloc);
+    if instr.Dst == IR.NO_REG || values.Count == 0  return;
+    if values.Count == 1 && abi.Results[0].Kind == .Direct {
+        g.Vals[cast(s64) instr.Dst] = reg(r);
+        return;
+    }
+    // The results go to the memory of the destination: one aggregate or the tuple.
+    dst := g.Vals[cast(s64) instr.Dst];
+    for t, i: values {
+        res := abi.Results[i];
+        ptr := ifx values.Count == 1 then dst else ptrAdd(g, dst, elemOffset(instr.Type, i));
+        if res.Kind == .Direct {
+            emit2(g, .{ Op = .Store, Type = machineType(t), Align = cast(u32) maxS64(t.Align, 1) }, ptr, regAt(r, res.First));
+        } else if res.Kind == .Coerce {
+            storeParts(g, ptr, cast(LIR.Reg) (cast(s64) r + res.First), res.Arg, t);
+        }
+    }
+}
+
+genCCall :: (g: *Gen, instr: IR.Instr, pt: *Types.Type) {
+    abi  := procCAbi(g, pt);
+    sig  := cSig(g, pt);
+    args := instr.Args[1..<instr.Args.Count];
+    rt   := cResultType(g, pt);
+
+    callee, _ := calleeValue(g, instr.Args[0]);
+    out: [..] LIR.Value;
+    out.Allocator = g.ProcAlloc;
+    arrayAdd(*out, callee);
+    sret: LIR.Value;
+    if rt != null && abi.Ret.Kind == .Indirect {
+        sret = LIR.valSlot(LIR.addSlot(g.LP, rt.Size, maxS64(rt.Align, 8), "abi"));
+        arrayAdd(*out, sret);
+    }
+    for arg, i: args {
+        if i >= pt.Params.Count {
+            // A C variadic argument: a scalar.
+            arrayAdd(*out, varargValue(g, arg));
+            continue;
+        }
+        t := pt.Params[i];
+        a := abi.Params[i];
+        if a.Kind == {
+            case .Ignore;
+            case .Direct;
+                arrayAdd(*out, val(g, arg, t));
+            case .Coerce;
+                parts := loadParts(g, arg, t, a);
+                for k: 0..<a.Count  arrayAdd(*out, parts[k]);
+            case .Indirect;
+                tmp := LIR.valSlot(LIR.addSlot(g.LP, t.Size, maxS64(t.Align, 8), "abi"));
+                copyValue(g, tmp, arg, t);
+                arrayAdd(*out, tmp);
+        }
+    }
+    r := emit(g, .{ Op = .Call, Sig = sig, Args = out[0..<out.Count] });
+    if instr.Dst == IR.NO_REG || rt == null  return;
+    if abi.Ret.Kind == {
+        case .Direct;
+            g.Vals[cast(s64) instr.Dst] = reg(r);
+        case .Coerce;
+            storeParts(g, g.Vals[cast(s64) instr.Dst], r, abi.Ret, rt);
+        case .Indirect;
+            copyMem(g, g.Vals[cast(s64) instr.Dst], sret, rt);
+    }
+}
+
+// A C variadic argument. The checker promotes it to a scalar of at least 32 bits.
+varargValue :: (g: *Gen, arg: IR.Value) -> LIR.Value {
+    if arg.Kind == .ConstInt    return LIR.valInt(Types.s128ToS64(arg.IntVal));
+    if arg.Kind == .ConstFloat  return LIR.valFloat(arg.FloatVal);
+    return val(g, arg, valueType(g, arg));
+}
+
+genSeamRet :: (g: *Gen, instr: IR.Instr) {
+    abi    := procSeamAbi(g, g.P.Type);
+    values := IR.valueResults(g.P.Type, g.ProcAlloc);
+    out: [..] LIR.Value;
+    out.Allocator = g.ProcAlloc;
+    for t, i: values {
+        r := abi.Results[i];
+        if r.Kind == .Direct {
+            arrayAdd(*out, val(g, instr.Args[i], t));
+        } else if r.Kind == .Coerce {
+            parts := loadParts(g, instr.Args[i], t, r.Arg);
+            for k: 0..<r.Count  arrayAdd(*out, parts[k]);
+        }
+    }
+    emit(g, .{ Op = .Ret, Args = out[0..<out.Count] });
+}

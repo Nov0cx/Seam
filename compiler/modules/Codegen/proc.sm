@@ -1,0 +1,417 @@
+// Procedure bodies: parameters, slots, debug variables, blocks in layout order and the instructions
+// of Seam IR (Apache 2.0 license, see LICENSE).
+
+genProc :: (g: *Gen, index: s64) {
+    p  := g.M.Procs[index];
+    lp := g.Out.Procs[cast(s64) g.Procs[index]];
+    g.P  = p;
+    g.LP = lp;
+    g.Sret = .{};
+    LIR.makeBody(g.Out, lp);
+    a := g.ProcAlloc;
+    g.Vals       = newArray(p.RegTypes.Count, LIR.Value, a);
+    g.IsMem      = newArray(p.RegTypes.Count, bool, a);
+    g.Slots      = newArray(p.Slots.Count, LIR.Slot, a);
+    g.Blocks     = newArray(p.Blocks.Count, LIR.BlockId, a);
+    g.BlockExtra = newArray(p.Blocks.Count, [..] LIR.BlockId, a);
+    zeroBytes(cast(*u8) g.Vals.Data, g.Vals.Count * sizeOf(LIR.Value));
+    for i: 0..<g.IsMem.Count  g.IsMem[i] = false;
+    for i: 0..<g.BlockExtra.Count {
+        zeroBytes(cast(*u8) *g.BlockExtra[i], sizeOf([..] LIR.BlockId));
+        g.BlockExtra[i].Allocator = a;
+    }
+
+    for s: p.Scopes {
+        ls := LIR.ScopeInfo.{ Parent = cast(LIR.ScopeId) cast(s64) s.Parent, Span = s.Span };
+        if s.Inlined != null {
+            inl := new(LIR.InlineInfo, g.Alloc);
+            inl.Name      = name(g, "seam.%", s.Inlined.Name);
+            inl.DebugName = ifx s.Inlined.DebugName.Count > 0 then s.Inlined.DebugName else s.Inlined.Name;
+            inl.Type      = s.Inlined.Type;
+            inl.File      = ifx s.Inlined.File != null then s.Inlined.File else g.M.File;
+            inl.Span      = s.Inlined.Span;
+            if s.Inlined.HasCallee {
+                inl.Callee    = g.Procs[cast(s64) s.Inlined.Callee];
+                inl.HasCallee = true;
+            }
+            ls.Inlined = inl;
+        }
+        arrayAdd(*lp.Scopes, ls);
+    }
+    for s, i: p.Slots {
+        align := ifx s.Type.Size == 0 then cast(s64) 1 else s.Type.Align;
+        g.Slots[i] = LIR.addSlot(lp, s.Type.Size, align, name(g, "s%", i));
+        if s.IsVar {
+            lp.Slots[cast(s64) g.Slots[i]].Var = .{
+                Type  = s.Type,
+                Name  = s.Name,
+                Span  = s.Span,
+                Scope = cast(LIR.ScopeId) cast(s64) s.Scope,
+                Arg   = s.Arg,
+            };
+        }
+    }
+
+    // The entry block: the parameters, the debug copies of the by-reference parameters, then a
+    // branch to the first block.
+    g.Cur = 0;
+    g.CurSeamBlock = -1;
+    g.Scope = LIR.NO_SCOPE;
+    if Types.underlying(p.Type).CCall {
+        bindCParams(g);
+    } else {
+        bindSeamParams(g);
+    }
+    // An aggregate register is a slot, written by its instruction.
+    for block: p.Blocks {
+        for instr: block.Instrs {
+            if instr.Dst != IR.NO_REG && instr.Op != .Cmp && instr.Op != .FieldAddr && instr.Op != .IndexAddr && isMemType(instr.Type) {
+                d := cast(s64) instr.Dst;
+                g.IsMem[d] = true;
+                g.Vals[d]  = memSlot(g, instr.Type, name(g, "r%", d));
+            }
+        }
+    }
+    for t, i: p.Type.Params  g.IsMem[i] = isMemType(t) && !IR.paramByRef(p.Type, i);
+    noSlots: [] LIR.Slot;
+    g.DbgRegSlots = noSlots;
+    if g.Opts.Debug {
+        g.DbgRegSlots = newArray(p.RegTypes.Count, LIR.Slot, a);
+        for i: 0..<g.DbgRegSlots.Count  g.DbgRegSlots[i] = NO_SLOT;
+        // A by-reference parameter without a slot: the debugger reads the address from a slot.
+        for r: p.RefParams {
+            if !r.Info.IsVar  continue;
+            s := LIR.addSlot(lp, Types.POINTER_SIZE, Types.POINTER_SIZE, name(g, "ref%.addr", r.Index));
+            lp.Slots[cast(s64) s].Var = .{
+                Type  = r.Info.Type,
+                Name  = r.Info.Name,
+                Span  = r.Info.Span,
+                Scope = cast(LIR.ScopeId) cast(s64) r.Info.Scope,
+                Arg   = r.Index + 1,
+                Deref = true,
+            };
+            emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = Types.POINTER_SIZE }, LIR.valSlot(s), g.Vals[r.Index]);
+            g.DbgRegSlots[r.Index] = s;
+        }
+        lowerDebugVars(g);
+    }
+
+    // One block for each block that the first block reaches. The other blocks are not needed.
+    order   := reachableBlocks(g, p);
+    reached := newArray(p.Blocks.Count, bool, a);
+    for i: 0..<reached.Count  reached[i] = false;
+    for b: order  reached[b] = true;
+    for i: 0..<g.Blocks.Count  g.Blocks[i] = ifx reached[i] then LIR.addBlock(lp) else NO_BLOCK;
+    emit(g, .{ Op = .Br, ThenBlock = g.Blocks[0] });
+
+    // A register is defined before its uses when the blocks are made in reverse post-order.
+    for b: order {
+        g.CurSeamBlock = b;
+        g.Cur = g.Blocks[b];
+        for instr: p.Blocks[b].Instrs {
+            g.Span  = instr.Span;
+            g.Scope = cast(LIR.ScopeId) cast(s64) instr.Scope;
+            genInstr(g, instr);
+            // A tail call also returns: the Extracts and the Ret after it are not needed.
+            if instr.Tail  break;
+            if g.Opts.Debug && instr.Dst != IR.NO_REG {
+                s := g.DbgRegSlots[cast(s64) instr.Dst];
+                if s != NO_SLOT {
+                    emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = Types.POINTER_SIZE }, LIR.valSlot(s), g.Vals[cast(s64) instr.Dst]);
+                }
+            }
+        }
+    }
+    layoutBlocks(g);
+}
+
+#scope_file
+
+// Lowers the derived debug variables of Seam IR ('context' and 'using' parameter members) into
+// LIR.DebugVars. Reg and Global bases get pointer slots; parameter Regs and Globals are stored here
+// in the entry block, and other Regs are stored right after their defining instruction.
+lowerDebugVars :: (g: *Gen) {
+    p  := g.P;
+    lp := g.LP;
+    nParams := IR.paramCount(g.M, p);
+    gSlots  := HM.create(IR.Global, LIR.Slot, 4, g.ProcAlloc);
+    for dv: p.DebugVars {
+        slot: LIR.Slot;
+        extraDeref := false;
+        if dv.Base.Kind == .Slot {
+            slot = g.Slots[cast(s64) dv.Base.SlotVal];
+        } else if dv.Base.Kind == .Global {
+            b := dv.Base.GlobalVal;
+            s, found := HM.get(gSlots, b);
+            if !found {
+                s = LIR.addSlot(lp, Types.POINTER_SIZE, Types.POINTER_SIZE, name(g, "dbg.g%.addr", cast(u32) b));
+                emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = Types.POINTER_SIZE }, LIR.valSlot(s), LIR.valGlobal(g.Globals[cast(s64) b]));
+                HM.set(gSlots, b, s);
+            }
+            slot = s;
+            extraDeref = true;
+        } else if dv.Base.Kind == .Reg {
+            b := cast(s64) dv.Base.RegVal;
+            s := g.DbgRegSlots[b];
+            if s == NO_SLOT {
+                isCtx := IR.hasContextParam(g.M, p.Type) && dv.Base.RegVal == IR.contextParam(p);
+                sname := ifx isCtx then "ctx.addr" else name(g, "dbg.r%.addr", b);
+                s = LIR.addSlot(lp, Types.POINTER_SIZE, Types.POINTER_SIZE, sname);
+                if b < nParams {
+                    emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = Types.POINTER_SIZE }, LIR.valSlot(s), g.Vals[b]);
+                }
+                g.DbgRegSlots[b] = s;
+            }
+            slot = s;
+            extraDeref = true;
+        }
+        prefix: s64 = ifx extraDeref && dv.Deref then 1 else 0;
+        steps: [] LIR.AddrStep;
+        if dv.Steps.Count + prefix > 0 {
+            steps = newArray(dv.Steps.Count + prefix, LIR.AddrStep, g.Alloc);
+            if prefix == 1  steps[0] = .{ Offset = 0, Deref = true };
+            for step, i: dv.Steps  steps[i + prefix] = .{ Offset = step.Offset, Deref = step.Deref };
+        }
+        arrayAdd(*lp.DebugVars, LIR.DebugVar.{
+            Var = .{
+                Type  = dv.Info.Type,
+                Name  = dv.Info.Name,
+                Span  = dv.Info.Span,
+                Scope = cast(LIR.ScopeId) cast(s64) dv.Info.Scope,
+                Arg   = dv.Info.Arg,
+                Deref = extraDeref || dv.Deref,
+            },
+            Slot  = slot,
+            Steps = steps,
+        });
+    }
+}
+
+BlockFrame :: struct {
+    Block: s64;
+    Next:  s64;
+}
+
+// The blocks that the first block reaches, in reverse post-order.
+reachableBlocks :: (g: *Gen, p: *IR.Proc) -> [] s64 {
+    n := p.Blocks.Count;
+    visited := newArray(n, bool, g.ProcAlloc);
+    for i: 0..<n  visited[i] = false;
+    post: [..] s64;
+    post.Allocator = g.ProcAlloc;
+    stack: [..] BlockFrame;
+    stack.Allocator = g.ProcAlloc;
+    visited[0] = true;
+    arrayAdd(*stack, BlockFrame.{ 0, 0 });
+    for stack.Count > 0 {
+        top   := *stack[stack.Count - 1];
+        instrs := p.Blocks[top.Block].Instrs;
+        last  := instrs[instrs.Count - 1];
+        nSucc: s64 = 0;
+        if last.Op == .Br    nSucc = 1;
+        if last.Op == .BrIf  nSucc = 2;
+        if top.Next < nSucc {
+            s := cast(s64) (ifx top.Next == 0 then last.ThenBlock else last.ElseBlock);
+            top.Next += 1;
+            if !visited[s] {
+                visited[s] = true;
+                arrayAdd(*stack, BlockFrame.{ s, 0 });
+            }
+            continue;
+        }
+        arrayAdd(*post, top.Block);
+        stack.Count -= 1;
+    }
+    order := newArray(post.Count, s64, g.ProcAlloc);
+    for b, i: post  order[post.Count - 1 - i] = b;
+    return order;
+}
+
+// Puts the blocks in the order of Seam IR, each followed by the blocks of its expansions.
+layoutBlocks :: (g: *Gen) {
+    lp := g.LP;
+    n  := lp.Blocks.Count;
+    order: [..] LIR.BlockId;
+    order.Allocator = g.ProcAlloc;
+    arrayReserve(*order, n);
+    arrayAdd(*order, cast(LIR.BlockId) 0);
+    for b, i: g.Blocks {
+        if b == NO_BLOCK  continue;
+        arrayAdd(*order, b);
+        for x: g.BlockExtra[i]  arrayAdd(*order, x);
+    }
+    assert(order.Count == n);
+    newId := newArray(n, LIR.BlockId, g.ProcAlloc);
+    for b, i: order  newId[cast(s64) b] = cast(LIR.BlockId) i;
+    blocks := newArray(n, LIR.Block, g.ProcAlloc);
+    for b, i: order  blocks[i] = lp.Blocks[cast(s64) b];
+    for i: 0..<n {
+        block := blocks[i];
+        last  := *block.Instrs[block.Instrs.Count - 1];
+        if last.Op == .Br || last.Op == .BrIf {
+            last.ThenBlock = newId[cast(s64) last.ThenBlock];
+            if last.Op == .BrIf  last.ElseBlock = newId[cast(s64) last.ElseBlock];
+        }
+        lp.Blocks[i] = block;
+    }
+}
+
+genInstr :: (g: *Gen, instr: IR.Instr) {
+    if instr.Op == {
+        case .Add, .Sub, .Mul, .DivF, .And, .Or, .Xor;
+            op: LIR.Op;
+            if instr.Op == {
+                case .Add;  op = .Add;
+                case .Sub;  op = .Sub;
+                case .Mul;  op = .Mul;
+                case .DivF; op = .DivF;
+                case .And;  op = .And;
+                case .Or;   op = .Or;
+                case .Xor;  op = .Xor;
+            }
+            t := intBase(instr.Type);
+            setDst(g, instr, emit2(g, .{ Op = op, Type = machineType(t) }, val(g, instr.Args[0], t), val(g, instr.Args[1], t)));
+        case .DivS, .DivU, .RemS, .RemU;
+            genDivRem(g, instr);
+        case .Shl, .ShrS, .ShrU;
+            genShift(g, instr);
+        case .Neg;
+            t := intBase(instr.Type);
+            setDst(g, instr, emit1(g, .{ Op = .Neg, Type = machineType(t) }, val(g, instr.Args[0], t)));
+        case .Not;
+            t    := intBase(instr.Type);
+            ones := LIR.valInt(ifx Types.underlying(instr.Type).Kind == .Bool then cast(s64) 1 else cast(s64) -1);
+            setDst(g, instr, emit2(g, .{ Op = .Xor, Type = machineType(t) }, val(g, instr.Args[0], t), ones));
+        case .Cmp;
+            genCmp(g, instr);
+        case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .PtrCast;
+            genConv(g, instr);
+        case .Load;
+            loadToReg(g, instr.Dst, addr(g, instr.Args[0]), instr.Type);
+        case .Store;
+            storeValue(g, addr(g, instr.Args[0]), instr.Args[1], instr.Type);
+        case .AtomicLoad, .AtomicStore, .AtomicRMW, .AtomicCmpxchg;
+            genAtomic(g, instr);
+        case .Fence;
+            flags: LIR.InstrFlags;
+            if instr.Index == 1  flags = .SingleThread;
+            emit(g, .{ Op = .Fence, Order = instr.Order, Flags = flags });
+        case .CpuRelax;
+            emit(g, .{ Op = .CpuRelax });
+        case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs, .MathFma;
+            mt := machineType(instr.Type);
+            op: LIR.Op;
+            if instr.Op == {
+                case .MathSqrt;  op = .MathSqrt;
+                case .MathFloor; op = .MathFloor;
+                case .MathCeil;  op = .MathCeil;
+                case .MathTrunc; op = .MathTrunc;
+                case .MathRound; op = .MathRound;
+                case .MathAbs;   op = .MathAbs;
+                case .MathFma;   op = .MathFma;
+            }
+            if op == .MathFma {
+                x := val(g, instr.Args[0], instr.Type);
+                y := val(g, instr.Args[1], instr.Type);
+                z := val(g, instr.Args[2], instr.Type);
+                setDst(g, instr, emit3(g, .{ Op = .MathFma, Type = mt }, x, y, z));
+            } else {
+                setDst(g, instr, emit1(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], instr.Type)));
+            }
+        case .FieldAddr;
+            g.Vals[cast(s64) instr.Dst] = ptrAdd(g, addr(g, instr.Args[0]), elemOffset(addressPointee(g, instr.Args[0]), instr.Index));
+        case .IndexAddr;
+            base := addr(g, instr.Args[0]);
+            size := instr.Type.Size;
+            if instr.Args[1].Kind == .ConstInt {
+                g.Vals[cast(s64) instr.Dst] = ptrAdd(g, base, Types.s128ToS64(instr.Args[1].IntVal) * size);
+            } else {
+                setDst(g, instr, emit2(g, .{ Op = .PtrAdd, Type = LIR.PTR, Scale = size }, base, val(g, instr.Args[1], Types.tS64)));
+            }
+        case .Extract;
+            genExtract(g, instr);
+        case .MakeTuple;
+            dst := g.Vals[cast(s64) instr.Dst];
+            for rt, i: instr.Type.Results {
+                storeValue(g, ptrAdd(g, dst, elemOffset(instr.Type, i)), instr.Args[i], rt);
+            }
+        case .Call;
+            genCall(g, instr);
+        case .BoundsCheck;
+            genBoundsCheck(g, instr);
+        case .SliceBoundsCheck;
+            genSliceBoundsCheck(g, instr);
+        case .ShiftCheck;
+            genShiftCheck(g, instr);
+        case .CompilerReport, .CompilerCall, .CodeQuote;
+            // Only #compile_time code has them, and code generation never gets that.
+            assert(false, "a compile-time instruction in a program");
+        case .Br;
+            emit(g, .{ Op = .Br, ThenBlock = g.Blocks[cast(s64) instr.ThenBlock] });
+        case .BrIf;
+            emit1(g, .{
+                Op        = .BrIf,
+                ThenBlock = g.Blocks[cast(s64) instr.ThenBlock],
+                ElseBlock = g.Blocks[cast(s64) instr.ElseBlock],
+                Weight    = cast(LIR.BranchWeight) cast(u8) instr.Weight,
+            }, val(g, instr.Args[0], Types.tBool));
+        case .Ret;
+            genRet(g, instr);
+        case .Unreachable;
+            emit(g, .{ Op = .Unreachable });
+    }
+}
+
+genExtract :: (g: *Gen, instr: IR.Instr) {
+    if instr.Args[0].Kind == .StringRef {
+        data, count := stringParts(g, instr.Args[0]);
+        g.Vals[cast(s64) instr.Dst] = ifx instr.Index == 0 then data else count;
+        return;
+    }
+    base := valueType(g, instr.Args[0]);
+    ptr  := ptrAdd(g, valueAddr(g, instr.Args[0], base), elemOffset(base, instr.Index));
+    loadToReg(g, instr.Dst, ptr, instr.Type);
+}
+
+genConv :: (g: *Gen, instr: IR.Instr) {
+    arg := instr.Args[0];
+    d   := cast(s64) instr.Dst;
+    if instr.Op == .PtrCast {
+        g.Vals[d] = addr(g, arg);
+        return;
+    }
+    if instr.Op == .PtrToInt {
+        setDst(g, instr, emit1(g, .{ Op = .PtrToInt, From = LIR.PTR, Type = machineType(instr.Type) }, addr(g, arg)));
+        return;
+    }
+    // A constant integer operand has no source width: it is a constant of the result type.
+    if arg.Kind == .ConstInt && (instr.Op == .Trunc || instr.Op == .Zext || instr.Op == .Sext || instr.Op == .IntToPtr) {
+        g.Vals[d] = constInt(arg.IntVal, instr.Type);
+        return;
+    }
+    from := convSourceType(g, instr);
+    op: LIR.Op;
+    if instr.Op == {
+        case .Trunc;    op = .Trunc;
+        case .Zext;     op = .Zext;
+        case .Sext;     op = .Sext;
+        case .FTrunc;   op = .FTrunc;
+        case .FExt;     op = .FExt;
+        case .SToF;     op = .SToF;
+        case .UToF;     op = .UToF;
+        case .FToS;     op = .FToS;
+        case .FToU;     op = .FToU;
+        case .IntToPtr; op = .IntToPtr;
+    }
+    setDst(g, instr, emit1(g, .{ Op = op, From = machineType(from), Type = machineType(instr.Type) }, val(g, arg, from)));
+}
+
+convSourceType :: (g: *Gen, instr: IR.Instr) -> *Types.Type {
+    if instr.Args[0].Kind == .Reg  return g.P.RegTypes[cast(s64) instr.Args[0].RegVal];
+    if instr.Op == {
+        case .FTrunc, .FToS, .FToU; return Types.tF64;
+        case .FExt;                 return Types.tF32;
+        case .UToF;                 return Types.tU64;
+    }
+    return Types.tS64;
+}

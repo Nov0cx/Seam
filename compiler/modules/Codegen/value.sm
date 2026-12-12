@@ -1,0 +1,221 @@
+// Operands of the Lowered IR from Seam IR values: scalars, addresses, aggregates in memory and their
+// copies (Apache 2.0 license, see LICENSE).
+
+// Appends an instruction to the current block, at the current source location.
+emit :: (g: *Gen, instr: LIR.Instr) -> LIR.Reg {
+    i := instr;
+    i.Span  = g.Span;
+    i.Scope = g.Scope;
+    return LIR.emit(g.Out, g.LP, g.Cur, i);
+}
+
+// emit with one, two or three operands.
+emit1 :: (g: *Gen, instr: LIR.Instr, a: LIR.Value) -> LIR.Reg {
+    args := [1] LIR.Value.[ a ];
+    i := instr;
+    i.Args = args[0..<1];
+    return emit(g, i);
+}
+
+emit2 :: (g: *Gen, instr: LIR.Instr, a: LIR.Value, b: LIR.Value) -> LIR.Reg {
+    args := [2] LIR.Value.[ a, b ];
+    i := instr;
+    i.Args = args[0..<2];
+    return emit(g, i);
+}
+
+emit3 :: (g: *Gen, instr: LIR.Instr, a: LIR.Value, b: LIR.Value, c: LIR.Value) -> LIR.Reg {
+    args := [3] LIR.Value.[ a, b, c ];
+    i := instr;
+    i.Args = args[0..<3];
+    return emit(g, i);
+}
+
+// The result register r of instr is the value of its register of Seam IR.
+setDst :: (g: *Gen, instr: IR.Instr, r: LIR.Reg) {
+    g.Vals[cast(s64) instr.Dst] = LIR.valReg(r);
+}
+
+reg :: (r: LIR.Reg) -> LIR.Value {
+    return LIR.valReg(r);
+}
+
+// Register r + k.
+regAt :: (r: LIR.Reg, k: s64) -> LIR.Value {
+    return LIR.valReg(cast(LIR.Reg) (cast(s64) r + k));
+}
+
+// A new block. It follows the blocks of the current block of Seam IR in the layout.
+newBlock :: (g: *Gen) -> LIR.BlockId {
+    b := LIR.addBlock(g.LP);
+    if g.CurSeamBlock >= 0  arrayAdd(*g.BlockExtra[g.CurSeamBlock], b);
+    return b;
+}
+
+// The address base + offset.
+ptrAdd :: (g: *Gen, base: LIR.Value, offset: s64) -> LIR.Value {
+    if offset == 0  return base;
+    return reg(emit1(g, .{ Op = .PtrAdd, Type = LIR.PTR, Offset = offset }, base));
+}
+
+// True for the types whose values are in memory: a register of Seam IR of such a type is the
+// address of the value, and the value is copied, never loaded or stored as a whole.
+isMemType :: (t: *Types.Type) -> bool {
+    k := Types.underlying(t).Kind;
+    return k == .String || k == .Slice || k == .DynamicArray || k == .Array || k == .Struct || k == .Union || k == .Tuple;
+}
+
+// A slot for an aggregate value. The alignment is at least 8, so the 8-byte parts of the calling
+// conventions load and store at their natural alignment.
+memSlot :: (g: *Gen, t: *Types.Type, slotName: string) -> LIR.Value {
+    size, align := memSizeAlign(t);
+    return LIR.valSlot(LIR.addSlot(g.LP, size, maxS64(align, 8), slotName));
+}
+
+// The integer or float type of the operations on values of type t: an enum is its backing type, a
+// relative pointer its offset type.
+intBase :: (t: *Types.Type) -> *Types.Type {
+    u := Types.underlying(t);
+    if u.Kind == .Enum         return u.Elem;
+    if u.Kind == .RelativePtr  return u.OffsetType;
+    return u;
+}
+
+// A constant of the machine type of t from the value of Seam IR.
+constInt :: (value: Types.S128, t: *Types.Type) -> LIR.Value {
+    if Types.underlying(t).Kind == .Bool {
+        return LIR.valInt(ifx Types.s128IsZero(value) then cast(s64) 0 else cast(s64) 1);
+    }
+    return LIR.valInt(Types.s128ToS64(value));
+}
+
+// The scalar value v of type t. An aggregate value is not a scalar; see valueAddr.
+val :: (g: *Gen, v: IR.Value, t: *Types.Type) -> LIR.Value {
+    if v.Kind == {
+        case .Reg;
+            return g.Vals[cast(s64) v.RegVal];
+        case .Slot;
+            return LIR.valSlot(g.Slots[cast(s64) v.SlotVal]);
+        case .Global;
+            return LIR.valGlobal(g.Globals[cast(s64) v.GlobalVal]);
+        case .ProcRef;
+            return LIR.valProc(procValue(g, v.ProcVal));
+        case .ConstInt;
+            return constInt(v.IntVal, t);
+        case .ConstFloat;
+            return LIR.valFloat(ifx t.Size == 4 then cast(f64) cast(f32) v.FloatVal else v.FloatVal);
+        case .Zero;
+            if machineType(t).Kind == .Float  return LIR.valFloat(0);
+            return LIR.valInt(0);
+    }
+    assert(false, "val of a string or an aggregate");
+    return LIR.valInt(0);
+}
+
+// The value of an address operand.
+addr :: (g: *Gen, v: IR.Value) -> LIR.Value {
+    if v.Kind == {
+        case .Slot;     return LIR.valSlot(g.Slots[cast(s64) v.SlotVal]);
+        case .Global;   return LIR.valGlobal(g.Globals[cast(s64) v.GlobalVal]);
+        case .Reg;      return g.Vals[cast(s64) v.RegVal];
+        case .ProcRef;  return LIR.valProc(procValue(g, v.ProcVal));
+        case .Zero;     return LIR.valInt(0);
+        case .ConstInt; return LIR.valInt(Types.s128ToS64(v.IntVal));
+    }
+    assert(false, "addr of a value that is not an address");
+    return LIR.valInt(0);
+}
+
+// The Seam type of an operand that is a register, a procedure or a string.
+valueType :: (g: *Gen, v: IR.Value) -> *Types.Type {
+    if v.Kind == {
+        case .Reg;       return g.P.RegTypes[cast(s64) v.RegVal];
+        case .ProcRef;   return g.M.Procs[cast(s64) v.ProcVal].Type;
+        case .StringRef; return Types.tString;
+    }
+    assert(false, "valueType of a constant");
+    return null;
+}
+
+// The type of the value at an address operand: the type of a slot or a global, or the element type
+// of a pointer register.
+addressPointee :: (g: *Gen, v: IR.Value) -> *Types.Type {
+    if v.Kind == {
+        case .Slot;   return Types.underlying(g.P.Slots[cast(s64) v.SlotVal].Type);
+        case .Global; return Types.underlying(g.M.Globals[cast(s64) v.GlobalVal].Type);
+        case .Reg;
+            t := Types.underlying(g.P.RegTypes[cast(s64) v.RegVal]);
+            return ifx t.Kind == .Pointer then Types.underlying(t.Elem) else t;
+    }
+    assert(false, "addressPointee of a value that is not an address");
+    return null;
+}
+
+// The data pointer and the count of a string value.
+stringParts :: (g: *Gen, v: IR.Value) -> LIR.Value, LIR.Value {
+    if v.Kind == .StringRef {
+        s := cast(s64) v.StringVal;
+        if g.Strings[s] == NO_GLOBAL  return LIR.valInt(0), LIR.valInt(0);
+        return LIR.valGlobal(g.Strings[s]), LIR.valInt(g.M.Strings[s].Count);
+    }
+    if v.Kind == .Zero  return LIR.valInt(0), LIR.valInt(0);
+    base  := g.Vals[cast(s64) v.RegVal];
+    data  := emit1(g, .{ Op = .Load, Type = LIR.PTR, Align = 8 }, base);
+    count := emit1(g, .{ Op = .Load, Type = LIR.I64, Align = 8 }, ptrAdd(g, base, 8));
+    return reg(data), reg(count);
+}
+
+// The address of the memory of the aggregate value v of type t. A constant is in a private global
+// or in a new slot. The memory is only read.
+valueAddr :: (g: *Gen, v: IR.Value, t: *Types.Type) -> LIR.Value {
+    if v.Kind == .Reg     return g.Vals[cast(s64) v.RegVal];
+    if v.Kind == .AggRef  return LIR.valGlobal(aggGlobal(g, v.AggVal));
+    tmp := memSlot(g, t, "tmp");
+    copyValue(g, tmp, v, t);
+    return tmp;
+}
+
+// Copies size bytes of a value of type t from src to dst.
+copyMem :: (g: *Gen, dst: LIR.Value, src: LIR.Value, t: *Types.Type) {
+    size, align := memSizeAlign(t);
+    if size == 0  return;
+    emit2(g, .{ Op = .Copy, Size = size, Align = cast(u32) align }, dst, src);
+}
+
+// Writes the aggregate value v of type t to the address dst.
+copyValue :: (g: *Gen, dst: LIR.Value, v: IR.Value, t: *Types.Type) {
+    size, align := memSizeAlign(t);
+    if size == 0  return;
+    if v.Kind == {
+        case .Reg;
+            copyMem(g, dst, g.Vals[cast(s64) v.RegVal], t);
+        case .Zero;
+            emit1(g, .{ Op = .Fill, Size = size, Align = cast(u32) align }, dst);
+        case .StringRef;
+            data, count := stringParts(g, v);
+            emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = 8 }, dst, data);
+            emit2(g, .{ Op = .Store, Type = LIR.I64, Align = 8 }, ptrAdd(g, dst, 8), count);
+        case .AggRef;
+            copyMem(g, dst, LIR.valGlobal(aggGlobal(g, v.AggVal)), t);
+        case;
+            assert(false, "copyValue of a scalar");
+    }
+}
+
+// Writes the value v of type t to the address dst: a scalar with a store, an aggregate as copyValue.
+storeValue :: (g: *Gen, dst: LIR.Value, v: IR.Value, t: *Types.Type) {
+    if isMemType(t) {
+        copyValue(g, dst, v, t);
+        return;
+    }
+    emit2(g, .{ Op = .Store, Type = machineType(t), Align = cast(u32) maxS64(t.Align, 1) }, dst, val(g, v, t));
+}
+
+// Reads a value of type t at ptr into the register dst of Seam IR.
+loadToReg :: (g: *Gen, dst: IR.Reg, ptr: LIR.Value, t: *Types.Type) {
+    if isMemType(t) {
+        copyMem(g, g.Vals[cast(s64) dst], ptr, t);
+        return;
+    }
+    g.Vals[cast(s64) dst] = reg(emit1(g, .{ Op = .Load, Type = machineType(t), Align = cast(u32) maxS64(t.Align, 1) }, ptr));
+}

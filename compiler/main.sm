@@ -8,6 +8,8 @@ Ast     :: #import "Ast";
 Parser  :: #import "Parser";
 Check   :: #import "Check";
 IR      :: #import "IR";
+LIR     :: #import "LIR";
+Codegen :: #import "Codegen";
 Lower   :: #import "Lower";
 Comptime :: #import "Comptime";
 Workspace :: #import "Workspace";
@@ -28,11 +30,13 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     ir <file>           print the Seam IR of a program and verify it
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    lir <file>          print the Lowered IR of a program for the host (debug build) and verify it
+                        flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     explain-call <file> <name>
                         explain overload resolution, polymorph inference and #modify for each call of <name>
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
 
-flags of typecheck, expand, explain-call and ir:
+flags of typecheck, expand, explain-call, ir and lir:
     - <args>            the arguments after a lone '-' are CompileTimeCommandLine of the build metaprogram
     -trace-run          print the declared inputs and #foreign calls of each #run to stderr
     -profile-run        print the time and peak memory of each #run to stderr
@@ -165,7 +169,7 @@ runDriver :: () -> s32 {
         checked := checkFiles(opts.Path, *diags, *timings, arenaAlloc);
         if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;
         if !checked  return 1;
-    } else if command == "typecheck" || command == "expand" || command == "explain-call" || command == "ir" {
+    } else if command == "typecheck" || command == "expand" || command == "explain-call" || command == "ir" || command == "lir" {
         pargs, ok := parseProgramArgs(command, args[2..<args.Count], command == "explain-call", arenaAlloc);
         if !ok  return 2;
         timings.Enabled = pargs.Timings;
@@ -202,7 +206,7 @@ runDriver :: () -> s32 {
         m: IR.Module;
         IR.init(*m, file, arenaAlloc);
         defer IR.destroy(*m);
-        lowered := command == "ir" && Workspace.errorCount(*h) == 0 && checked != null;
+        lowered := (command == "ir" || command == "lir") && Workspace.errorCount(*h) == 0 && checked != null;
         if lowered  Lower.lowerFile(*m, checked, .{ FullPath = absolutePath });
         Workspace.completeAll(*h);
         Workspace.writeDiagnostics(*h, *diags);
@@ -216,12 +220,25 @@ runDriver :: () -> s32 {
             writeStderr(builderStringView(*rb));
         }
         if builderLength(*out) > 0  writeStdout(builderStringView(*out));
-        if lowered {
+        if lowered && command == "ir" {
             writeStdout(IR.toString(*m, arenaAlloc));
             verifyErr, valid := IR.verify(*m, arenaAlloc);
             if !valid {
                 eprint("error: the IR is not valid:\n%", verifyErr);
                 return 1;
+            }
+        }
+        if lowered && command == "lir" {
+            lm: LIR.Module;
+            LIR.init(*lm, file, arenaAlloc);
+            defer LIR.destroy(*lm);
+            if Codegen.lowerModule(*lm, *m, *diags, .{ Checks = true, Debug = true, EntryPoint = true }) {
+                writeStdout(LIR.toString(*lm, arenaAlloc));
+                verifyErr, valid := LIR.verify(*lm, arenaAlloc);
+                if !valid {
+                    eprint("error: the Lowered IR is not valid:\n%", verifyErr);
+                    return 1;
+                }
             }
         }
         if timings.Enabled  timings.TotalNs = OSClock.now() - totalStart;

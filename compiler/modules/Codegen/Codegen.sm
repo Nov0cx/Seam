@@ -1,0 +1,472 @@
+// Code generation decisions for one target: makes the Lowered IR from Seam IR (Apache 2.0 license,
+// see LICENSE). The calling conventions split values into parts, aggregate registers become stack
+// slots, fields and elements become byte offsets, checks and runtime operations are expanded, and
+// constants become bytes.
+
+#import "Core";
+Source :: #import "Source";
+Diag   :: #import "Diag";
+Types  :: #import "Types";
+Target :: #import "Target";
+IR     :: #import "IR";
+LIR    :: #import "LIR";
+HM     :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "abi.sm";
+#load "value.sm";
+#load "proc.sm";
+#load "call.sm";
+#load "expand.sm";
+
+Options :: struct {
+    Target:        Target.Target; // without an SDK: the host
+    Checks:        bool; // bounds, slice bounds and shift count checks (debug builds)
+    Debug:         bool; // debug address slots and derived variables for debug info
+    EntryPoint:    bool; // a C main that calls the Seam main
+    SharedLibrary: bool; // the #export procedures leave a shared library
+}
+
+// The procedures of the runtime (compiler/modules/Runtime) that the Lowered IR calls.
+RuntimeFn :: enum u8 {
+    TrapDivZero;
+    TrapBounds;
+    TrapShiftS64;
+    TrapShiftU64;
+    TrapSliceBounds;
+    StrEq;
+    StrCmp;
+}
+
+RUNTIME_FN_COUNT :: 7;
+
+NO_GLOBAL :: cast(LIR.Global) 0xFFFF_FFFF;
+NO_BLOCK  :: cast(LIR.BlockId) 0xFFFF_FFFF;
+NO_SLOT   :: cast(LIR.Slot) 0xFFFF_FFFF;
+
+Gen :: struct {
+    M:            *IR.Module;
+    Out:          *LIR.Module;
+    Opts:         Options;
+    Win64:        bool;      // the Windows x64 C convention; else System V
+    Alloc:        Allocator; // the Lowered IR
+    Scratch:      Arena;     // the data of the module that the Lowered IR does not keep
+    ScratchAlloc: Allocator;
+    ProcArena:    Arena;     // the data of the current procedure
+    ProcAlloc:    Allocator;
+    Procs:        [] LIR.ProcRef; // by IR.ProcRef
+    Globals:      [] LIR.Global;  // by IR.Global
+    Strings:      [] LIR.Global;  // by IR.StringRef; NO_GLOBAL for an empty string
+    FileStrings:  *HM.Map(*Source.SourceFile, LIR.Global);
+    AggGlobals:   *HM.Map(IR.AggRef, LIR.Global);
+    SeamSigs:     *HM.Map(*Types.Type, LIR.SigRef);
+    CSigs:        *HM.Map(*Types.Type, LIR.SigRef);
+    SeamAbis:     *HM.Map(*Types.Type, *SeamAbi);
+    CAbis:        *HM.Map(*Types.Type, *CAbi);
+    ColdWrappers: *HM.Map(IR.ProcRef, LIR.ProcRef);
+    CResults:     *HM.Map(*Types.Type, *Types.Type); // the C struct of more than one result
+    Runtime:      [RUNTIME_FN_COUNT] LIR.ProcRef;
+    HasRuntime:   [RUNTIME_FN_COUNT] bool;
+    // The current procedure.
+    P:            *IR.Proc;
+    LP:           *LIR.Proc;
+    Vals:         [] LIR.Value;           // by IR.Reg: the value, or the address of an aggregate value
+    IsMem:        [] bool;                // by IR.Reg: an aggregate value in a slot
+    Slots:        [] LIR.Slot;            // by IR.Slot
+    DbgRegSlots:  [] LIR.Slot;            // by IR.Reg: debug address slot (NO_SLOT when none)
+    Blocks:       [] LIR.BlockId;         // by IR.BlockId; NO_BLOCK when not reachable
+    BlockExtra:   [] [..] LIR.BlockId;    // the blocks that the expansions of each block add
+    CurSeamBlock: s64;                    // -1 in the entry block
+    Cur:          LIR.BlockId;
+    Span:         Source.Span;
+    Scope:        LIR.ScopeId;
+    Sret:         LIR.Value; // the sret parameter of a #c_call procedure
+}
+
+// Makes the Lowered IR of m in out, which LIR.init made. Returns false and adds an error to diags
+// when the entry point is not valid.
+lowerModule :: (out: *LIR.Module, m: *IR.Module, diags: *Diag.Diagnostics, opts: Options) -> bool {
+    mainRef := cast(IR.ProcRef) 0;
+    if opts.EntryPoint {
+        ref, found := findMain(m, diags);
+        if !found  return false;
+        mainRef = ref;
+    }
+    g: Gen;
+    g.M     = m;
+    g.Out   = out;
+    g.Opts  = opts;
+    g.Alloc = out.Alloc;
+    target := ifx opts.Target.SDK != null then opts.Target else Target.hostTarget();
+    g.Win64 = target.ABI == .MSVC;
+    arenaInit(*g.Scratch, 64 * KiB);
+    defer arenaFree(*g.Scratch);
+    arenaInit(*g.ProcArena, 64 * KiB);
+    defer arenaFree(*g.ProcArena);
+    g.ScratchAlloc = arenaAllocator(*g.Scratch);
+    g.ProcAlloc    = arenaAllocator(*g.ProcArena);
+    s := g.ScratchAlloc;
+    g.FileStrings  = HM.create(*Source.SourceFile, LIR.Global, 8, s);
+    g.AggGlobals   = HM.create(IR.AggRef, LIR.Global, 16, s);
+    g.SeamSigs     = HM.create(*Types.Type, LIR.SigRef, 64, s);
+    g.CSigs        = HM.create(*Types.Type, LIR.SigRef, 16, s);
+    g.SeamAbis     = HM.create(*Types.Type, *SeamAbi, 64, s);
+    g.CAbis        = HM.create(*Types.Type, *CAbi, 16, s);
+    g.ColdWrappers = HM.create(IR.ProcRef, LIR.ProcRef, 4, s);
+    g.CResults     = HM.create(*Types.Type, *Types.Type, 4, s);
+
+    declareFileStrings(*g);
+    declareStrings(*g);
+    declareGlobals(*g);
+    declareProcs(*g);
+    initGlobals(*g);
+    for p, i: m.Procs {
+        if !IR.isForeign(p) {
+            arenaReset(*g.ProcArena);
+            genProc(*g, i);
+        }
+    }
+    if opts.EntryPoint {
+        arenaReset(*g.ProcArena);
+        genEntryPoint(*g, mainRef);
+    }
+    return true;
+}
+
+findMain :: (m: *IR.Module, diags: *Diag.Diagnostics) -> IR.ProcRef, bool {
+    for p, i: m.Procs {
+        if p.Name != "main"  continue;
+        file := ifx p.File != null then p.File else m.File;
+        if p.Type.Params.Count != 0 || p.Type.Results.Count != 0 {
+            Diag.error(diags, file, p.Span, "'main' must have no parameters and no return values");
+            return 0, false;
+        }
+        if p.Type.CCall {
+            Diag.error(diags, file, p.Span, "'main' cannot be #c_call");
+            return 0, false;
+        }
+        return cast(IR.ProcRef) i, true;
+    }
+    Diag.error(diags, m.File, .{}, "no 'main' procedure found");
+    return 0, false;
+}
+
+// A name in the Lowered IR.
+name :: (g: *Gen, format: string, args: ..Any) -> string {
+    return aprint(g.Alloc, format, ..args);
+}
+
+maxS64 :: (a: s64, b: s64) -> s64 {
+    return ifx a > b then a else b;
+}
+
+minS64 :: (a: s64, b: s64) -> s64 {
+    return ifx a < b then a else b;
+}
+
+privateConstant :: (g: *Gen, name: string, bytes: [] u8, align: s64) -> LIR.Global {
+    return LIR.addGlobal(g.Out, .{ Name = name, Size = bytes.Count, Align = align, Bytes = bytes, Private = true });
+}
+
+// The bytes and pointers of a constant value of type t.
+encodeValue :: (g: *Gen, v: IR.Value, t: *Types.Type) -> [] u8, [] LIR.Reloc {
+    bytes := newArray(t.Size, u8, g.Alloc);
+    zeroBytes(bytes.Data, bytes.Count);
+    relocs: [..] LIR.Reloc;
+    relocs.Allocator = g.Alloc;
+    encode(g, bytes, *relocs, 0, v, t);
+    return bytes, relocs[0..<relocs.Count];
+}
+
+// A private constant with the bytes of a constant aggregate.
+aggGlobal :: (g: *Gen, ref: IR.AggRef) -> LIR.Global {
+    existing, found := HM.get(g.AggGlobals, ref);
+    if found  return existing;
+    t := g.M.Aggregates[cast(s64) ref].Type;
+    bytes, relocs := encodeValue(g, IR.valAgg(ref), t);
+    if bytes.Count == 0 {
+        bytes = newArray(1, u8, g.Alloc);
+        bytes[0] = 0;
+    }
+    gl := LIR.addGlobal(g.Out, .{
+        Name    = name(g, ".agg.%", cast(u32) ref),
+        Size    = bytes.Count,
+        Align   = maxS64(t.Align, 1),
+        Bytes   = bytes,
+        Relocs  = relocs,
+        Private = true,
+    });
+    HM.set(g.AggGlobals, ref, gl);
+    return gl;
+}
+
+// The value of an enum member as the s64 or u64 bits of its backing type.
+enumMemberBits :: (value: Types.S128, backing: *Types.Type) -> s64 {
+    raw := Types.s128ToU64(value);
+    if backing.Signed {
+        if backing.Size == {
+            case 1; return cast(s64) cast(s8) cast(u8) raw;
+            case 2; return cast(s64) cast(s16) cast(u16) raw;
+            case 4; return cast(s64) cast(s32) cast(u32) raw;
+        }
+        return cast(s64) raw;
+    }
+    if backing.Size == {
+        case 1; return cast(s64) cast(u8) raw;
+        case 2; return cast(s64) cast(u16) raw;
+        case 4; return cast(s64) cast(u32) raw;
+    }
+    return cast(s64) raw;
+}
+
+// True for a #cold Seam procedure that can safely use LLVM coldcc, so its callers keep their
+// values in registers across the call. #c_call and #export procedures keep the C convention.
+// On x86-64, LLVM coldcc saves and restores RDX and XMM0/XMM1 in the callee epilogue, clobbering
+// float results and a second register result; those procedures keep the cold attribute and the
+// default Seam convention.
+isColdConv :: (g: *Gen, p: *IR.Proc, sigRef: LIR.SigRef) -> bool {
+    if !p.Cold || p.CName.Count > 0 || Types.underlying(p.Type).CCall  return false;
+    results := g.Out.Sigs[cast(s64) sigRef].Results;
+    if results.Count > 1  return false;
+    if results.Count == 1 && (LIR.sameType(results[0], LIR.F32) || LIR.sameType(results[0], LIR.F64))  return false;
+    return true;
+}
+
+// A procedure used as a value. A procedure with the cold convention is used through a wrapper with
+// the default convention, because a call through a procedure value does not know the convention.
+procValue :: (g: *Gen, ref: IR.ProcRef) -> LIR.ProcRef {
+    lref := g.Procs[cast(s64) ref];
+    if !g.Out.Procs[cast(s64) lref].ColdConv  return lref;
+    existing, found := HM.get(g.ColdWrappers, ref);
+    if found  return existing;
+
+    p      := g.M.Procs[cast(s64) ref];
+    callee := g.Out.Procs[cast(s64) lref];
+    lp, w  := LIR.addProc(g.Out, name(g, "seam.%.value", p.Name), callee.Sig, .Internal);
+    HM.set(g.ColdWrappers, ref, w);
+    lp.ParamNames = seamParamNames(g, p.Type);
+    LIR.makeBody(g.Out, lp);
+    sig  := g.Out.Sigs[cast(s64) callee.Sig];
+    args := newArray(sig.Params.Count + 1, LIR.Value, g.ScratchAlloc);
+    args[0] = LIR.valProc(lref);
+    for i: 0..<sig.Params.Count  args[i + 1] = LIR.valReg(LIR.paramReg(i));
+    r := LIR.emit(g.Out, lp, 0, .{ Op = .Call, Sig = callee.Sig, Flags = .ColdCall | .Tail, Args = args, Scope = LIR.NO_SCOPE });
+    results := newArray(sig.Results.Count, LIR.Value, g.ScratchAlloc);
+    for k: 0..<results.Count  results[k] = LIR.valReg(cast(LIR.Reg) (cast(s64) r + k));
+    LIR.emit(g.Out, lp, 0, .{ Op = .Ret, Args = results, Scope = LIR.NO_SCOPE });
+    return w;
+}
+
+#scope_file
+
+// The path of each source file as a C string, for the traps: in the order of the module file, the
+// globals and the procedures.
+addFileString :: (g: *Gen, f: *Source.SourceFile) {
+    if f == null || HM.contains(g.FileStrings, f)  return;
+    n := HM.count(g.FileStrings);
+    bytes := newArray(f.Path.Count + 1, u8, g.Alloc);
+    for i: 0..<f.Path.Count  bytes[i] = f.Path[i];
+    bytes[f.Path.Count] = 0;
+    sym := ifx n == 0 then ".seam.file" else name(g, ".seam.file.%", n);
+    HM.set(g.FileStrings, f, privateConstant(g, sym, bytes, 1));
+}
+
+declareFileStrings :: (g: *Gen) {
+    addFileString(g, g.M.File);
+    for gl: g.M.Globals  addFileString(g, gl.File);
+    for p: g.M.Procs {
+        addFileString(g, p.File);
+        for s: p.Scopes {
+            if s.Inlined != null  addFileString(g, s.Inlined.File);
+        }
+    }
+}
+
+declareStrings :: (g: *Gen) {
+    g.Strings = newArray(g.M.Strings.Count, LIR.Global, g.ScratchAlloc);
+    for s, i: g.M.Strings {
+        if s.Count == 0 {
+            g.Strings[i] = NO_GLOBAL;
+            continue;
+        }
+        bytes := newArray(s.Count, u8, g.Alloc);
+        for k: 0..<s.Count  bytes[k] = s[k];
+        g.Strings[i] = privateConstant(g, name(g, ".str.%", i), bytes, 1);
+    }
+}
+
+// The globals first, without bytes: an initializer can name any global.
+declareGlobals :: (g: *Gen) {
+    g.Globals = newArray(g.M.Globals.Count, LIR.Global, g.ScratchAlloc);
+    for gl, i: g.M.Globals {
+        info := LIR.GlobalInfo.{
+            Name        = name(g, "seam.g.%.%", i, gl.Name),
+            Size        = maxS64(gl.Type.Size, 1),
+            Align       = ifx gl.Type.Size == 0 then cast(s64) 1 else maxS64(gl.Type.Align, 1),
+            ThreadLocal = gl.ThreadLocal,
+        };
+        if gl.File != null {
+            info.DebugType = gl.Type;
+            info.DebugName = gl.Name;
+            info.File      = gl.File;
+            info.Span      = gl.Span;
+        }
+        g.Globals[i] = LIR.addGlobal(g.Out, info);
+    }
+}
+
+initGlobals :: (g: *Gen) {
+    for gl, i: g.M.Globals {
+        out := *g.Out.Globals[cast(s64) g.Globals[i]];
+        if gl.Type.Size == 0  continue;
+        if gl.Data != null {
+            out.Bytes = newArray(gl.Type.Size, u8, g.Alloc);
+            for b, k: gl.Data.Bytes  out.Bytes[k] = b;
+            relocs := newArray(gl.Data.Relocs.Count, LIR.Reloc, g.Alloc);
+            for r, k: gl.Data.Relocs {
+                relocs[k] = .{ Offset = r.Offset, Target = addr(g, r.Target), Addend = r.Addend };
+            }
+            out.Relocs = relocs;
+        } else if gl.Value.Kind != .None {
+            bytes, relocs := encodeValue(g, gl.Value, gl.Type);
+            out.Bytes  = bytes;
+            out.Relocs = relocs;
+        }
+    }
+}
+
+put :: (buf: [] u8, offset: s64, raw: u64, size: s64) {
+    n := minS64(size, 8);
+    for i: 0..<n  buf[offset + i] = cast(u8) (raw >> cast(u64) (i * 8));
+}
+
+encode :: (g: *Gen, buf: [] u8, relocs: *[..] LIR.Reloc, offset: s64, v: IR.Value, t: *Types.Type) {
+    if v.Kind == .None || t.Size == 0  return;
+    u := Types.underlying(t);
+    if v.Kind == {
+        case .Zero;
+        case .ConstInt;
+            raw := Types.s128ToU64(v.IntVal);
+            if u.Kind == .Bool  raw = ifx Types.s128IsZero(v.IntVal) then cast(u64) 0 else cast(u64) 1;
+            put(buf, offset, raw, t.Size);
+        case .ConstFloat;
+            raw: u64;
+            if t.Size == 4 {
+                f := cast(f32) v.FloatVal;
+                raw = cast(u64) (cast(*u32) *f).*;
+            } else {
+                f := v.FloatVal;
+                raw = (cast(*u64) *f).*;
+            }
+            put(buf, offset, raw, t.Size);
+        case .Global, .ProcRef, .Slot;
+            arrayAdd(relocs, LIR.Reloc.{ Offset = offset, Target = addr(g, v) });
+        case .StringRef;
+            s := cast(s64) v.StringVal;
+            if g.Strings[s] != NO_GLOBAL {
+                arrayAdd(relocs, LIR.Reloc.{ Offset = offset, Target = LIR.valGlobal(g.Strings[s]) });
+            }
+            if u.Kind == .String || u.Kind == .Slice {
+                put(buf, offset + 8, cast(u64) g.M.Strings[s].Count, 8);
+            }
+        case .AggRef;
+            agg := g.M.Aggregates[cast(s64) v.AggVal];
+            au  := Types.underlying(agg.Type);
+            if au.Kind == {
+                case .Struct;
+                    for elem, i: agg.Elems {
+                        f := au.Fields[i];
+                        if f.BitSize == 0 {
+                            encode(g, buf, relocs, offset + f.Offset, elem, f.Type);
+                            continue;
+                        }
+                        // A #bits field: its bits go into the storage unit; the other bits keep their value.
+                        if elem.Kind != .ConstInt  continue;
+                        bits := Types.s128ToU64(elem.IntVal);
+                        for k: 0..<f.BitSize {
+                            bit := f.BitOffset + k;
+                            if k < 64 && ((bits >> cast(u64) k) & 1) != 0 {
+                                at := offset + f.Offset + bit / 8;
+                                buf[at] = buf[at] | cast(u8) (1 << cast(u64) (bit % 8));
+                            }
+                        }
+                    }
+                case .Array;
+                    for elem, i: agg.Elems  encode(g, buf, relocs, offset + i * au.Elem.Size, elem, au.Elem);
+                case .Union;
+                    if agg.Elems.Count == 1  encode(g, buf, relocs, offset, agg.Elems[0], au.Fields[agg.UnionField].Type);
+                case .Slice;
+                    if agg.Elems.Count == 2 {
+                        // The data pointer: an address, or 8 bytes of an integer constant.
+                        encode(g, buf, relocs, offset, agg.Elems[0], Types.tU64);
+                        encode(g, buf, relocs, offset + 8, agg.Elems[1], Types.tS64);
+                    }
+            }
+        case;
+            assert(false, "a register in a constant");
+    }
+}
+
+// The symbol of a procedure.
+procSymbol :: (g: *Gen, p: *IR.Proc) -> string {
+    if p.CName.Count > 0  return p.CName;
+    return name(g, "seam.%", p.Name);
+}
+
+// All procedures first, without bodies: a body or an initializer can name any procedure. One
+// declaration for each C symbol; the checker makes sure that they have one type.
+declareProcs :: (g: *Gen) {
+    g.Procs = newArray(g.M.Procs.Count, LIR.ProcRef, g.ScratchAlloc);
+    foreignProcs := HM.create(string, LIR.ProcRef, 16, g.ScratchAlloc);
+    for p, i: g.M.Procs {
+        sig := procSig(g, p.Type);
+        if IR.isForeign(p) {
+            existing, seen := HM.get(foreignProcs, p.CName);
+            if seen {
+                g.Procs[i] = existing;
+                continue;
+            }
+            _, ref := LIR.addProc(g.Out, p.CName, sig, .Foreign);
+            HM.set(foreignProcs, p.CName, ref);
+            g.Procs[i] = ref;
+            continue;
+        }
+        linkage := LIR.Linkage.Internal;
+        if p.Export  linkage = ifx g.Opts.SharedLibrary && g.Win64 then LIR.Linkage.DllExport else LIR.Linkage.Export;
+        lp, ref := LIR.addProc(g.Out, procSymbol(g, p), sig, linkage);
+        lp.Cold      = p.Cold;
+        lp.ColdConv  = isColdConv(g, p, sig);
+        lp.DebugType = p.Type;
+        lp.DebugName = ifx p.DebugName.Count > 0 then p.DebugName else p.Name;
+        lp.File      = ifx p.File != null then p.File else g.M.File;
+        lp.Span      = p.Span;
+        g.Procs[i] = ref;
+    }
+}
+
+// The C main: it calls the Seam main with a copy of the default context.
+genEntryPoint :: (g: *Gen, mainRef: IR.ProcRef) {
+    p := g.M.Procs[cast(s64) mainRef];
+    results := [1] LIR.Type.[ LIR.I32 ];
+    sig := LIR.addSig(g.Out, .{ Conv = .C, Results = results[0..<1] });
+    lp, _ := LIR.addProc(g.Out, "main", sig, .Export);
+    LIR.makeBody(g.Out, lp);
+    g.LP = lp;
+    g.Cur = 0;
+    g.CurSeamBlock = -1;
+    g.Scope = LIR.NO_SCOPE;
+    lmain := g.Procs[cast(s64) mainRef];
+    args: [..] LIR.Value;
+    args.Allocator = g.ProcAlloc;
+    arrayAdd(*args, LIR.valProc(lmain));
+    if IR.hasContextParam(g.M, p.Type) {
+        ctxT := g.M.Globals[cast(s64) g.M.DefaultContext].Type;
+        ctx  := LIR.valSlot(LIR.addSlot(lp, ctxT.Size, ctxT.Align, "ctx"));
+        copyMem(g, ctx, LIR.valGlobal(g.Globals[cast(s64) g.M.DefaultContext]), ctxT);
+        arrayAdd(*args, ctx);
+    }
+    flags: LIR.InstrFlags;
+    if g.Out.Procs[cast(s64) lmain].ColdConv  flags = .ColdCall;
+    emit(g, .{ Op = .Call, Sig = g.Out.Procs[cast(s64) lmain].Sig, Flags = flags, Args = args[0..<args.Count] });
+    ret := [1] LIR.Value.[ LIR.valInt(0) ];
+    emit(g, .{ Op = .Ret, Args = ret[0..<1] });
+}

@@ -1,0 +1,350 @@
+// Expanded operations: division and shift rules, runtime checks with traps, string compares and
+// atomics (Apache 2.0 license, see LICENSE).
+
+// Integer division and remainder. Division by zero traps in all builds. Signed min / -1 is min and
+// min % -1 is 0, so the machine instruction never gets the operands that it does not define.
+genDivRem :: (g: *Gen, instr: IR.Instr) {
+    base   := intBase(instr.Type);
+    mt     := machineType(base);
+    signed := instr.Op == .DivS || instr.Op == .RemS;
+    op: LIR.Op;
+    if instr.Op == {
+        case .DivS; op = .DivS;
+        case .DivU; op = .DivU;
+        case .RemS; op = .RemS;
+        case .RemU; op = .RemU;
+    }
+    // A constant divisor needs fewer checks.
+    needZeroCheck := true;
+    needOvfCheck  := signed;
+    constM1       := false;
+    if instr.Args[1].Kind == .ConstInt {
+        bits := cast(u64) (base.Size * 8);
+        mask := ifx bits == 64 then 0xFFFF_FFFF_FFFF_FFFF else (cast(u64) 1 << bits) - 1;
+        raw  := Types.s128ToU64(instr.Args[1].IntVal) & mask;
+        needZeroCheck = raw == 0;
+        needOvfCheck  = signed && raw == mask;
+        constM1       = needOvfCheck;
+    }
+    lhs := val(g, instr.Args[0], base);
+    rhs := val(g, instr.Args[1], base);
+    if needZeroCheck {
+        ok := beginTrap(g, reg(cmp(g, .Eq, mt, rhs, LIR.valInt(0))));
+        file, line, col := trapLocation(g);
+        args := [3] LIR.Value.[ file, line, col ];
+        callRuntime(g, .TrapDivZero, args[0..<3]);
+        endTrap(g, ok);
+    }
+    if needOvfCheck {
+        minVal: s64 = -9223372036854775807 - 1;
+        if base.Size == {
+            case 1; minVal = -128;
+            case 2; minVal = -32768;
+            case 4; minVal = -2147483648;
+        }
+        overflow := cmp(g, .Eq, mt, lhs, LIR.valInt(minVal));
+        if !constM1 {
+            isM1 := cmp(g, .Eq, mt, rhs, LIR.valInt(-1));
+            overflow = emit2(g, .{ Op = .And, Type = LIR.I8 }, reg(overflow), reg(isM1));
+        }
+        // min / 1 is min and min % 1 is 0.
+        rhs = reg(emit3(g, .{ Op = .Select, Type = mt }, reg(overflow), LIR.valInt(1), rhs));
+    }
+    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, lhs, rhs));
+}
+
+// Shifts with the count masked to 0 ..< bits. The checks of debug builds come before (ShiftCheck).
+genShift :: (g: *Gen, instr: IR.Instr) {
+    base := intBase(instr.Type);
+    mt   := machineType(base);
+    mask := base.Size * 8 - 1;
+    op: LIR.Op;
+    if instr.Op == {
+        case .Shl;  op = .Shl;
+        case .ShrS; op = .ShrS;
+        case .ShrU; op = .ShrU;
+    }
+    count: LIR.Value;
+    if instr.Args[1].Kind == .ConstInt {
+        count = LIR.valInt(Types.s128ToS64(instr.Args[1].IntVal) & mask);
+    } else {
+        count = reg(emit2(g, .{ Op = .And, Type = mt }, val(g, instr.Args[1], base), LIR.valInt(mask)));
+    }
+    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], base), count));
+}
+
+genBoundsCheck :: (g: *Gen, instr: IR.Instr) {
+    if !g.Opts.Checks  return;
+    idx   := val(g, instr.Args[0], Types.tS64);
+    count := val(g, instr.Args[1], Types.tS64);
+    bad   := or8(g, reg(cmp(g, .LtS, LIR.I64, idx, LIR.valInt(0))), reg(cmp(g, .GeS, LIR.I64, idx, count)));
+    ok    := beginTrap(g, reg(bad));
+    file, line, col := trapLocation(g);
+    args := [5] LIR.Value.[ file, line, col, idx, count ];
+    callRuntime(g, .TrapBounds, args[0..<5]);
+    endTrap(g, ok);
+}
+
+genSliceBoundsCheck :: (g: *Gen, instr: IR.Instr) {
+    if !g.Opts.Checks  return;
+    inclusive := instr.Index != 0;
+    lo    := val(g, instr.Args[0], Types.tS64);
+    hi    := val(g, instr.Args[1], Types.tS64);
+    bad   := reg(or8(g, reg(cmp(g, .LtS, LIR.I64, lo, LIR.valInt(0))), reg(cmp(g, .GtS, LIR.I64, lo, hi))));
+    count := LIR.valInt(-1);
+    if instr.Args.Count == 3 {
+        count = val(g, instr.Args[2], Types.tS64);
+        bad = reg(or8(g, bad, reg(cmp(g, ifx inclusive then LIR.CmpKind.GeS else LIR.CmpKind.GtS, LIR.I64, hi, count))));
+    }
+    ok := beginTrap(g, bad);
+    file, line, col := trapLocation(g);
+    args := [7] LIR.Value.[ file, line, col, lo, hi, count, LIR.valInt(ifx inclusive then cast(s64) 1 else cast(s64) 0) ];
+    callRuntime(g, .TrapSliceBounds, args[0..<7]);
+    endTrap(g, ok);
+}
+
+genShiftCheck :: (g: *Gen, instr: IR.Instr) {
+    if !g.Opts.Checks  return;
+    base := intBase(instr.Type);
+    // An unsigned compare finds negative counts and counts >= bits: bits fits in every integer type.
+    bad := cmp(g, .GeU, machineType(base), val(g, instr.Args[0], base), LIR.valInt(instr.Index));
+    ok  := beginTrap(g, reg(bad));
+    file, line, col := trapLocation(g);
+    count := widenToI64(g, instr.Args[0], base, base.Signed);
+    args := [5] LIR.Value.[ file, line, col, count, LIR.valInt(instr.Index) ];
+    callRuntime(g, ifx base.Signed then RuntimeFn.TrapShiftS64 else RuntimeFn.TrapShiftU64, args[0..<5]);
+    endTrap(g, ok);
+}
+
+genCmp :: (g: *Gen, instr: IR.Instr) {
+    base := intBase(instr.Type);
+    if base.Kind == .String {
+        ap, al := stringParts(g, instr.Args[0]);
+        bp, bl := stringParts(g, instr.Args[1]);
+        args := [4] LIR.Value.[ ap, al, bp, bl ];
+        if instr.Cmp == .Eq {
+            setDst(g, instr, callRuntime(g, .StrEq, args[0..<4]));
+            return;
+        }
+        if instr.Cmp == .Ne {
+            eq := callRuntime(g, .StrEq, args[0..<4]);
+            setDst(g, instr, emit2(g, .{ Op = .Xor, Type = LIR.I8 }, reg(eq), LIR.valInt(1)));
+            return;
+        }
+        order := callRuntime(g, .StrCmp, args[0..<4]);
+        kind: LIR.CmpKind;
+        if instr.Cmp == {
+            case .LtU; kind = .LtS;
+            case .LeU; kind = .LeS;
+            case .GtU; kind = .GtS;
+            case .GeU; kind = .GeS;
+        }
+        setDst(g, instr, cmp(g, kind, LIR.I32, reg(order), LIR.valInt(0)));
+        return;
+    }
+    kind := cast(LIR.CmpKind) cast(u8) instr.Cmp;
+    if base.Kind == .Pointer || base.Kind == .Proc {
+        setDst(g, instr, cmp(g, kind, LIR.PTR, addr(g, instr.Args[0]), addr(g, instr.Args[1])));
+        return;
+    }
+    setDst(g, instr, cmp(g, kind, machineType(base), val(g, instr.Args[0], base), val(g, instr.Args[1], base)));
+}
+
+genAtomic :: (g: *Gen, instr: IR.Instr) {
+    t     := ifx instr.Op == .AtomicCmpxchg then instr.Type.Results[0] else instr.Type;
+    base  := intBase(t);
+    mt    := machineType(base);
+    align := cast(u32) maxS64(t.Size, 1);
+    ptr   := addr(g, instr.Args[0]);
+    if instr.Op == {
+        case .AtomicLoad;
+            setDst(g, instr, emit1(g, .{ Op = .AtomicLoad, Type = mt, Order = instr.Order, Align = align }, ptr));
+        case .AtomicStore;
+            emit2(g, .{ Op = .AtomicStore, Type = mt, Order = instr.Order, Align = align }, ptr, val(g, instr.Args[1], t));
+        case .AtomicRMW;
+            genAtomicRmw(g, instr, t, base, ptr, align);
+        case .AtomicCmpxchg;
+            // cmpxchg compares integers and pointers: a float compares and stores its bits.
+            isFloat  := base.Kind == .Float;
+            intT     := ifx base.Size == 4 then LIR.I32 else LIR.I64;
+            expected := val(g, instr.Args[1], t);
+            desired  := val(g, instr.Args[2], t);
+            ct       := mt;
+            if isFloat {
+                ct = intT;
+                expected = reg(emit1(g, .{ Op = .Bitcast, From = mt, Type = intT }, expected));
+                desired  = reg(emit1(g, .{ Op = .Bitcast, From = mt, Type = intT }, desired));
+            }
+            flags: LIR.InstrFlags;
+            if (instr.Index & IR.CMPXCHG_WEAK) != 0  flags = .Weak;
+            r := emit3(g, .{
+                Op        = .AtomicCmpxchg,
+                Type      = ct,
+                Order     = instr.Order,
+                FailOrder = cast(LIR.MemoryOrder) cast(u8) (instr.Index & 0xFF),
+                Flags     = flags,
+                Align     = align,
+            }, ptr, expected, desired);
+            old := reg(r);
+            if isFloat  old = reg(emit1(g, .{ Op = .Bitcast, From = intT, Type = mt }, old));
+            dst := g.Vals[cast(s64) instr.Dst];
+            emit2(g, .{ Op = .Store, Type = mt, Align = align }, ptrAdd(g, dst, elemOffset(instr.Type, 0)), old);
+            emit2(g, .{ Op = .Store, Type = LIR.I8, Align = 1 }, ptrAdd(g, dst, elemOffset(instr.Type, 1)), regAt(r, 1));
+    }
+}
+
+#scope_file
+
+// The declaration of a procedure of the runtime. The traps do not return.
+runtimeFn :: (g: *Gen, f: RuntimeFn) -> LIR.ProcRef {
+    fi := cast(s64) f;
+    if g.HasRuntime[fi]  return g.Runtime[fi];
+    P   :: LIR.PTR;
+    I8  :: LIR.I8;
+    I32 :: LIR.I32;
+    I64 :: LIR.I64;
+    params: [7] LIR.Type;
+    nParams: s64 = 0;
+    result: [1] LIR.Type;
+    nResults: s64 = 0;
+    symbol: string;
+    trap := true;
+    if f == {
+        case .TrapDivZero;
+            symbol = "__seam_trap_div_zero";
+            params[0] = P; params[1] = I64; params[2] = I64;
+            nParams = 3;
+        case .TrapBounds;
+            symbol = "__seam_trap_bounds";
+            params[0] = P; params[1] = I64; params[2] = I64; params[3] = I64; params[4] = I64;
+            nParams = 5;
+        case .TrapShiftS64;
+            symbol = "__seam_trap_shift_s64";
+            params[0] = P; params[1] = I64; params[2] = I64; params[3] = I64; params[4] = I64;
+            nParams = 5;
+        case .TrapShiftU64;
+            symbol = "__seam_trap_shift_u64";
+            params[0] = P; params[1] = I64; params[2] = I64; params[3] = I64; params[4] = I64;
+            nParams = 5;
+        case .TrapSliceBounds;
+            symbol = "__seam_trap_slice_bounds";
+            params[0] = P; params[1] = I64; params[2] = I64; params[3] = I64; params[4] = I64; params[5] = I64; params[6] = I64;
+            nParams = 7;
+        case .StrEq;
+            symbol = "__seam_str_eq";
+            params[0] = P; params[1] = I64; params[2] = P; params[3] = I64;
+            nParams = 4;
+            result[0] = I8;
+            nResults = 1;
+            trap = false;
+        case .StrCmp;
+            symbol = "__seam_str_cmp";
+            params[0] = P; params[1] = I64; params[2] = P; params[3] = I64;
+            nParams = 4;
+            result[0] = I32;
+            nResults = 1;
+            trap = false;
+    }
+    sigParams: [7] LIR.Param;
+    for i: 0..<nParams  sigParams[i] = .{ Type = params[i] };
+    sig := LIR.addSig(g.Out, .{ Conv = .C, Params = sigParams[0..<nParams], Results = result[0..<nResults] });
+    lp, ref := LIR.addProc(g.Out, symbol, sig, .Foreign);
+    lp.Cold     = trap;
+    lp.Noreturn = trap;
+    g.Runtime[fi]    = ref;
+    g.HasRuntime[fi] = true;
+    return ref;
+}
+
+callRuntime :: (g: *Gen, f: RuntimeFn, args: [] LIR.Value) -> LIR.Reg {
+    ref := runtimeFn(g, f);
+    all := newArray(args.Count + 1, LIR.Value, g.ProcAlloc);
+    all[0] = LIR.valProc(ref);
+    for a, i: args  all[i + 1] = a;
+    return emit(g, .{ Op = .Call, Sig = g.Out.Procs[cast(s64) ref].Sig, Args = all });
+}
+
+// The source file, line and column of the current instruction, for a trap.
+trapLocation :: (g: *Gen) -> LIR.Value, LIR.Value, LIR.Value {
+    f: *Source.SourceFile;
+    if g.Scope != LIR.NO_SCOPE {
+        f = IR.scopeFile(g.M, g.P, cast(IR.ScopeId) cast(s64) g.Scope);
+    } else {
+        f = ifx g.P.File != null then g.P.File else g.M.File;
+    }
+    if f == null  return LIR.valInt(0), LIR.valInt(0), LIR.valInt(0);
+    lc := Source.lineCol(f, g.Span.Lo);
+    file, _ := HM.get(g.FileStrings, f);
+    return LIR.valGlobal(file), LIR.valInt(lc.Line), LIR.valInt(lc.Col);
+}
+
+// Branches to a new trap block when cond is not 0, else to a new block after it. The caller calls
+// the trap procedure in the trap block and continues with endTrap.
+beginTrap :: (g: *Gen, cond: LIR.Value) -> LIR.BlockId {
+    trap := newBlock(g);
+    ok   := newBlock(g);
+    emit1(g, .{ Op = .BrIf, ThenBlock = trap, ElseBlock = ok, Weight = .Unlikely }, cond);
+    g.Cur = trap;
+    return ok;
+}
+
+endTrap :: (g: *Gen, ok: LIR.BlockId) {
+    emit(g, .{ Op = .Unreachable });
+    g.Cur = ok;
+}
+
+cmp :: (g: *Gen, kind: LIR.CmpKind, t: LIR.Type, a: LIR.Value, b: LIR.Value) -> LIR.Reg {
+    return emit2(g, .{ Op = .Cmp, Cmp = kind, Type = t }, a, b);
+}
+
+or8 :: (g: *Gen, a: LIR.Value, b: LIR.Value) -> LIR.Reg {
+    return emit2(g, .{ Op = .Or, Type = LIR.I8 }, a, b);
+}
+
+// A value of the integer type t as i64: extended with its sign or with zeros.
+widenToI64 :: (g: *Gen, v: IR.Value, t: *Types.Type, signed: bool) -> LIR.Value {
+    if v.Kind == .Zero      return LIR.valInt(0);
+    if v.Kind == .ConstInt  return LIR.valInt(enumMemberBits(v.IntVal, t));
+    x := g.Vals[cast(s64) v.RegVal];
+    if t.Size == 8  return x;
+    return reg(emit1(g, .{ Op = ifx signed then LIR.Op.Sext else LIR.Op.Zext, From = machineType(t), Type = LIR.I64 }, x));
+}
+
+genAtomicRmw :: (g: *Gen, instr: IR.Instr, t: *Types.Type, base: *Types.Type, ptr: LIR.Value, align: u32) {
+    aop := cast(IR.AtomicOp) instr.Index;
+    if base.Kind == .Pointer && aop != .Xchg {
+        // Pointer arithmetic and compares run on the address as i64.
+        operand: LIR.Value;
+        if aop == .Add || aop == .Sub {
+            operand = val(g, instr.Args[1], Types.tS64);
+        } else {
+            operand = reg(emit1(g, .{ Op = .PtrToInt, From = LIR.PTR, Type = LIR.I64 }, addr(g, instr.Args[1])));
+        }
+        rmw: LIR.RmwOp;
+        if aop == {
+            case .Add; rmw = .Add;
+            case .Sub; rmw = .Sub;
+            case .Min; rmw = .MinU;
+            case .Max; rmw = .MaxU;
+        }
+        old := emit2(g, .{ Op = .AtomicRMW, Rmw = rmw, Type = LIR.I64, Order = instr.Order, Align = align }, ptr, operand);
+        setDst(g, instr, emit1(g, .{ Op = .IntToPtr, From = LIR.I64, Type = LIR.PTR }, reg(old)));
+        return;
+    }
+    isFloat := base.Kind == .Float;
+    rmw: LIR.RmwOp;
+    if aop == {
+        case .Xchg;    rmw = .Xchg;
+        case .Add;     rmw = ifx isFloat then LIR.RmwOp.FAdd else LIR.RmwOp.Add;
+        case .Sub;     rmw = ifx isFloat then LIR.RmwOp.FSub else LIR.RmwOp.Sub;
+        case .And;     rmw = .And;
+        case .Or;      rmw = .Or;
+        case .Xor;     rmw = .Xor;
+        case .Nand;    rmw = .Nand;
+        case .Min;     rmw = ifx isFloat then LIR.RmwOp.FMin else ifx base.Signed then LIR.RmwOp.MinS else LIR.RmwOp.MinU;
+        case .Max;     rmw = ifx isFloat then LIR.RmwOp.FMax else ifx base.Signed then LIR.RmwOp.MaxS else LIR.RmwOp.MaxU;
+        case .IncWrap; rmw = .IncWrap;
+        case .DecWrap; rmw = .DecWrap;
+    }
+    setDst(g, instr, emit2(g, .{ Op = .AtomicRMW, Rmw = rmw, Type = machineType(base), Order = instr.Order, Align = align }, ptr, val(g, instr.Args[1], t)));
+}
