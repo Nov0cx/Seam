@@ -67,7 +67,7 @@ Notes:
 
 - Backend contains the Lowered IR step (codegen), the LLVM steps and the link. LLVM object output is 55 to 65 percent of the wall time of the `-O0` workloads, and it runs on one thread.
 - Wall times of a run vary by up to 15 percent with the load of the machine (`WallMinMs` and `WallMaxMs` are in the script output).
-- `-jobs` is not implemented yet (`docs/plan.md`, C.4).
+- `-jobs N` runs the file loading, lexing, parsing, Lowered IR and LLVM steps on N threads (`docs/plan.md`, C.4); check and lower stay on one thread. Compiling the compiler itself (debug, Windows x64, 12 hardware threads, mean of 3): 7.5 s with `-jobs 1`, 6.0 s with 2, 5.1 s with 4, 5.3 s with 8. With `-timings`, the rows of these steps add the time of all threads.
 
 ## Reproducing
 

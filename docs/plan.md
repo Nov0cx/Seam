@@ -285,12 +285,19 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
 Run these after the 3-stage bootstrap is green so semantic bugs and concurrency bugs stay separate.
 
 - [ ] Multi-threaded compilation (using `Thread` and per-work-unit arenas):
-  - [ ] Worker thread pool with `-jobs N` (defaults to host core count; `-jobs 1` runs single-threaded)
-  - [ ] Parallel file reading, lexing and parsing per file
+  - [x] Worker thread pool with `-jobs N` (defaults to host core count; `-jobs 1` runs single-threaded)
+    - `compiler/modules/Jobs`: `Pool`, `Group`, `submit`, `wait`, `forEach`. A job runs with the `HEAP` allocator and takes memory from the arena of its work unit. `-jobs N` above the core count prints a warning. `test-suite` takes `-jobs` too
+  - [x] Parallel file reading, lexing and parsing per file
+    - The checker queues the files that a file `#load`s or `#import`s (and the Prelude) before it needs them. A job reads, lexes and parses into its own arena and diagnostics; the checker takes the result where it parsed before and appends the diagnostics there
   - [ ] Parallel checking of independent procedure bodies and parallel lowering to Seam IR
-  - [ ] Parallel backend code generation per module or procedure batch
-  - [ ] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
-  - [ ] Thread-safety tests under the thread sanitizer (`-sanitize thread` on Linux)
+    - Not done. The checker tasks share the type table, the entity tables, `Out` and the diagnostics, and the lowerer numbers strings, aggregates and type info globals by first use. Both need locks and a canonical numbering as `Codegen` has now (`compiler/modules/Codegen/canon.sm`)
+  - [x] Parallel backend code generation per module or procedure batch
+    - Seam IR to Lowered IR: one worker copy of `Gen` per slot, the registries (signatures, ABIs, runtime procedures, cold wrappers, aggregate globals) behind one lock, then `canonicalize` sorts what the workers added
+    - Lowered IR to objects: `compiler/modules/Backend/LLVM/split.sm` makes one LLVM module and one object file per batch of procedures (`-part-procs N` sets the least batch size, default 256). LLVM does not inline between batches; `-jobs 1` keeps one module
+  - [x] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
+    - `-keep-ll` writes the whole module as one text, the same for each `-jobs`. Unit tests `jobsPrefetchKeepsDiagnostics` and `jobsBuildKeepsText`; the `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2 and 8
+  - [x] Thread-safety tests under the thread sanitizer (`-sanitize thread` on Linux)
+    - `tests/run/jobs_pool.sm` (`// suite: tsan`) and `tools/tsan_compiler.sh` (Thor task `tsan compiler`): the compiler built with the thread sanitizer compiles itself with `-jobs 8 -part-procs 4`, no report
 - [ ] Remove C runtime and `libc` dependencies where possible (macOS keeps `libSystem` because it has no stable syscall ABI; the compiler binary still links `libLLVM` and `libffi` until stage E replaces them):
   - [x] Replace `runtime/seam_runtime.c` with Seam runtime code in `compiler/modules/Runtime/` (traps, string compare; no C runtime source in the self-hosted compiler)
   - [ ] Windows: drop `libc` / CRT from Seam programs (use Win32 system DLLs, with `kernel32` `HeapAlloc` / `HeapReAlloc` / `HeapFree` until the native heap allocator replaces it)
