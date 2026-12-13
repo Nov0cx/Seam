@@ -1927,6 +1927,26 @@ isTruthyType :: (t: *Types.Type) -> bool {
            u.Kind == .Slice || u.Kind == .DynamicArray;
 }
 
+// The type that the values of two cases of an 'ifx' switch share, or null after an error.
+mergeCaseTypes :: (c: *Checker, a: *Types.Type, b: *Types.Type, span: Source.Span) -> *Types.Type {
+    if a == b  return a;
+    au := Types.isUntyped(a);
+    bu := Types.isUntyped(b);
+    if au && bu {
+        if Types.isNumeric(a) && Types.isNumeric(b)  return Types.tUntypedFloat;
+    } else if au {
+        return b;
+    } else if bu {
+        return a;
+    } else if Types.canConvertImplicit(a, b) {
+        return b;
+    } else if Types.canConvertImplicit(b, a) {
+        return a;
+    }
+    checkError(c, span, "mismatched types % and %", typeName(a), typeName(b));
+    return null;
+}
+
 checkIfxSwitch :: (c: *Checker, ifxNode: *Ast.Ifx, sw: *Ast.Switch, expected: *Types.Type) -> Operand {
     if ifxNode.Hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
     subj := checkExpr(c, sw.Subject, null);
@@ -1992,11 +2012,7 @@ checkIfxSwitch :: (c: *Checker, ifxNode: *Ast.Ifx, sw: *Ast.Switch, expected: *T
         if !useAsValue(c, *op, valExpr) || isBad(op)  continue;
         arrayAdd(*caseNodes, valExpr);
         arrayAdd(*caseOps, op);
-        if resultType == null && !Types.isUntyped(op.Type) {
-            resultType = op.Type;
-        } else if resultType != null && !Types.isUntyped(op.Type) && Types.canConvertImplicit(resultType, op.Type) {
-            resultType = op.Type;
-        }
+        if resultType == null && !Types.isUntyped(op.Type)  resultType = op.Type;
     }
 
     if sw.IsComplete {
@@ -2030,13 +2046,19 @@ checkIfxSwitch :: (c: *Checker, ifxNode: *Ast.Ifx, sw: *Ast.Switch, expected: *T
     }
 
     if caseOps.Count == 0  return invalidOp();
-    if resultType == null {
-        resultType = Types.defaultType(caseOps[0].Type);
+    common := caseOps[0].Type;
+    for i: 1..<caseOps.Count {
+        common = mergeCaseTypes(c, common, caseOps[i].Type, caseNodes[i].Span);
+        if common == null  return invalidOp();
     }
+    if Types.isUntyped(common)  common = ifx expected != null then expected else Types.defaultType(common);
+    resultType = common;
+    allOk := true;
     for i: 0..<caseOps.Count {
         op := caseOps[i];
-        convert(c, *op, resultType, caseNodes[i]);
+        if !convert(c, *op, resultType, caseNodes[i])  allOk = false;
     }
+    if !allOk  return invalidOp();
     for cc: sw.Cases {
         if cc.Hint == .None && stmtsAlwaysCallCold(c, cc.Body)  HM.set(c.Out.BranchHints, *cc.Base, Ast.BranchHint.Unlikely);
     }
