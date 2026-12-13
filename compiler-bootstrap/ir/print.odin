@@ -282,6 +282,7 @@ op_names := [Op]string{
     .Math_Round         = "math_round",
     .Math_Abs           = "math_abs",
     .Math_Fma           = "math_fma",
+    .Syscall            = "syscall",
     .Br                 = "br",
     .Br_If              = "br_if",
     .Ret                = "ret",

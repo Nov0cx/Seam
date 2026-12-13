@@ -1548,6 +1548,8 @@ check_call :: proc(c: ^Checker, v: ^ast.Call) -> Operand {
             return check_atomic(c, v, callee.builtin)
         case .Math_Sqrt ..= .Math_Fma:
             return check_math_intrinsic(c, v, callee.builtin)
+        case .Syscall:
+            return check_syscall(c, v)
         }
         return invalid()
     case .Type:

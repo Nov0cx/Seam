@@ -553,6 +553,16 @@ verify_instr :: proc(v: ^Verifier, bi, ii: int, instr: Instr) {
             verror(v, "%s: %s on %v", loc, op_names[instr.op], instr.type)
         }
         expect(v, loc, instr, 0, instr.type)
+    case .Syscall:
+        if len(instr.args) < 1 || len(instr.args) > 7 {
+            verror(v, "%s: syscall with %d operands", loc, len(instr.args))
+        }
+        if instr.type != I64 {
+            verror(v, "%s: syscall of %v", loc, instr.type)
+        }
+        for i in 0 ..< len(instr.args) {
+            expect(v, loc, instr, i, I64)
+        }
     case .Math_Fma:
         nargs(v, loc, instr, 3)
         if instr.type.kind != .Float {

@@ -1,4 +1,4 @@
-// Atomic and Math #intrinsic procedures (Apache 2.0 license, see LICENSE).
+// Atomic, Math and Syscall #intrinsic procedures (Apache 2.0 license, see LICENSE).
 
 AtomicCall :: struct {
     Type:      *Types.Type;
@@ -86,11 +86,14 @@ lookupMathBuiltin :: (name: string) -> Builtin {
 
 resolveIntrinsicProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
     dir := findProcDirective(pt, "intrinsic");
-    if e.Module == null || (e.Module.Name != "Thread" && e.Module.Name != "Math") {
-        checkError(c, dir.Span, "'#intrinsic' is only allowed in the Thread and Math modules");
+    if e.Module == null || (e.Module.Name != "Thread" && e.Module.Name != "Math" && e.Module.Name != "Syscall") {
+        checkError(c, dir.Span, "'#intrinsic' is only allowed in the Thread, Math and Syscall modules");
         return;
     }
-    b := ifx e.Module.Name == "Thread" then lookupAtomicBuiltin(e.Name) else lookupMathBuiltin(e.Name);
+    b := Builtin.None;
+    if e.Module.Name == "Thread"     b = lookupAtomicBuiltin(e.Name);
+    else if e.Module.Name == "Math"  b = lookupMathBuiltin(e.Name);
+    else if e.Name == "syscall"      b = .Syscall;
     if b == .None {
         checkError(c, e.Span, "the compiler has no intrinsic '%'", e.Name);
         return;
@@ -257,6 +260,44 @@ checkMathIntrinsic :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         if !convert(c, *args[i], resType, call.Args[i])  return invalidOp();
     }
     return .{ Mode = .Value, Type = resType };
+}
+
+SYSCALL_MAX_ARGS :: 6;
+
+// syscall(number, args..): integers, enums and pointers, which the lowering makes s64.
+checkSyscall :: (c: *Checker, call: *Ast.Call) -> Operand {
+    ok := true;
+    if call.Args.Count < 1 || call.Args.Count > SYSCALL_MAX_ARGS + 1 {
+        checkError(c, call.Span, "'syscall' expects a number and 0 to % arguments, found % argument(s)", SYSCALL_MAX_ARGS, call.Args.Count);
+        ok = false;
+    }
+    for arg: call.Args {
+        x := checkExpr(c, arg, null);
+        if c.Yielded  return invalidOp();
+        if !useAsValue(c, *x, arg) || isBad(x) {
+            ok = false;
+            continue;
+        }
+        if x.Type.Kind == .UntypedNull {
+            if !convert(c, *x, Types.pointerTo(*c.Out.Table, Types.tVoid), arg)  ok = false;
+            continue;
+        }
+        if x.Type.Kind == .UntypedInt {
+            if !convert(c, *x, Types.tS64, arg)  ok = false;
+            continue;
+        }
+        u := Types.underlying(x.Type);
+        if u.Kind != .Int && u.Kind != .Enum && u.Kind != .Pointer {
+            checkError(c, arg.Span, "'syscall' expects an integer, an enum or a pointer, found %", typeName(x.Type));
+            ok = false;
+        }
+    }
+    if !ok  return invalidOp();
+    if c.Opts.TargetOS != cast(u8) OperatingSystem.Linux {
+        checkError(c, call.Span, "'syscall' is only available on Linux targets; Windows code calls system DLLs");
+        return invalidOp();
+    }
+    return .{ Mode = .Value, Type = Types.tS64 };
 }
 
 #scope_file

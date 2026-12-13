@@ -142,6 +142,8 @@ Builtin :: enum u8 {
     Math_Round,
     Math_Abs,
     Math_Fma,
+    // The #intrinsic procedure of the Syscall module.
+    Syscall,
 }
 
 // The Seam names of the #intrinsic procedures.

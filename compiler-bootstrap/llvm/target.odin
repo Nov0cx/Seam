@@ -17,6 +17,7 @@ init_targets :: proc() {
         llvmc.InitializeX86Target()
         llvmc.InitializeX86TargetMC()
         llvmc.InitializeX86AsmPrinter()
+        llvmc.InitializeX86AsmParser() // the inline assembly of syscall
     })
 }
 

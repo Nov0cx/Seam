@@ -309,6 +309,12 @@ gen_instr :: proc(g: ^Gen, instr: ir.Instr) {
         emit(g, {op = .Fence, order = instr.order, flags = flags})
     case .Cpu_Relax:
         emit(g, {op = .Cpu_Relax})
+    case .Syscall:
+        args := make([]lir.Value, len(instr.args), context.temp_allocator)
+        for a, i in instr.args {
+            args[i] = val(g, a, types.t_s64)
+        }
+        g.vals[instr.dst] = emit(g, {op = .Syscall, type = lir.I64, args = args})
     case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs, .Math_Fma:
         mt := machine_type(instr.type)
         lop: lir.Op

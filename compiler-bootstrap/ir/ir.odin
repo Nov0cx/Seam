@@ -122,6 +122,9 @@ Op :: enum u8 {
     Math_Abs,   // args[0]
     Math_Fma,   // args[0] * args[1] + args[2]
 
+    // A system call: args are the number and 0 to 6 arguments, all s64; type is s64.
+    Syscall,
+
     // Terminators.
     Br,    // to then_block
     Br_If, // args[0] cond, then_block, else_block

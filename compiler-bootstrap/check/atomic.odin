@@ -235,17 +235,21 @@ ORDER_NAMES := [types.Memory_Order]string{
     .Seq_Cst = "SeqCst",
 }
 
-// name :: (...) #intrinsic; a procedure of the Thread or Math module that the compiler implements.
+// name :: (...) #intrinsic; a procedure of the Thread, Math or Syscall module that the compiler implements.
 // The entity becomes the built-in with the name. The type of a parameter named 'order' is MemoryOrder.
 @(private)
 resolve_intrinsic_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type) {
     dir := find_proc_directive(pt, "intrinsic")
-    if e.module == nil || (e.module.name != "Thread" && e.module.name != "Math") {
-        error(c, dir.span, "'#intrinsic' is only allowed in the Thread and Math modules")
+    if e.module == nil || (e.module.name != "Thread" && e.module.name != "Math" && e.module.name != "Syscall") {
+        error(c, dir.span, "'#intrinsic' is only allowed in the Thread, Math and Syscall modules")
         return
     }
     b := Builtin.None
-    if e.module.name == "Thread" {
+    if e.module.name == "Syscall" {
+        if e.name == "syscall" {
+            b = .Syscall
+        }
+    } else if e.module.name == "Thread" {
         for name, id in ATOMIC_BUILTIN_NAMES {
             if name != "" && name == e.name {
                 b = id
@@ -283,6 +287,53 @@ resolve_intrinsic_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type) {
     e.kind = .Builtin
     e.builtin = b
     e.type = types.t_void
+}
+
+SYSCALL_MAX_ARGS :: 6
+
+// Checks syscall(number, args..): integers, enums and pointers, which the lowering makes s64.
+@(private)
+check_syscall :: proc(c: ^Checker, call: ^ast.Call) -> Operand {
+    ok := true
+    if len(call.args) < 1 || len(call.args) > SYSCALL_MAX_ARGS + 1 {
+        error(c, call.span, "'syscall' expects a number and 0 to %d arguments, found %d argument(s)", SYSCALL_MAX_ARGS, len(call.args))
+        ok = false
+    }
+    for arg in call.args {
+        x := check_expr(c, arg, nil)
+        if c.yielded {
+            return invalid()
+        }
+        if !use_as_value(c, &x, arg) || is_bad(x) {
+            ok = false
+            continue
+        }
+        if x.type.kind == .Untyped_Null {
+            if !convert(c, &x, types.pointer_to(&c.out.table, types.t_void), arg) {
+                ok = false
+            }
+            continue
+        }
+        if x.type.kind == .Untyped_Int {
+            if !convert(c, &x, types.t_s64, arg) {
+                ok = false
+            }
+            continue
+        }
+        u := types.underlying(x.type)
+        if u.kind != .Int && u.kind != .Enum && u.kind != .Pointer {
+            error(c, arg.span, "'syscall' expects an integer, an enum or a pointer, found %s", type_name(x.type))
+            ok = false
+        }
+    }
+    if !ok {
+        return invalid()
+    }
+    if types.TARGET_OS != .Linux {
+        error(c, call.span, "'syscall' is only available on Linux targets; Windows code calls system DLLs")
+        return invalid()
+    }
+    return {mode = .Value, type = types.t_s64}
 }
 
 // Checks a call to a Math #intrinsic procedure (unary float op or ternary fma).

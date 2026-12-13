@@ -619,6 +619,8 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
             _ := buildCall2(e.B, e.PauseType, e.Pause, null, 0, noName());
         case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs, .MathFma;
             emitMathIntrinsic(e, instr);
+        case .Syscall;
+            emitSyscall(e, instr);
         case .Call;
             return emitCall(e, instr);
         case .Br;
@@ -821,6 +823,38 @@ rname :: (e: *Emitter, r: LIR.Reg) -> *u8 {
 vname :: (e: *Emitter, format: string, n: s64) -> *u8 {
     if !e.Names  return noName();
     return tempCString(tprint(format, n));
+}
+
+// The registers of the number and the arguments of a Linux x86-64 system call.
+SYSCALL_CONSTRAINTS :: "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9}";
+
+// The syscall instruction as inline assembly with side effects. The kernel clobbers rcx and r11 and
+// can read and write all memory. The checker allows syscall only on Linux, and Linux has only x86-64.
+emitSyscall :: (e: *Emitter, instr: LIR.Instr) {
+    n := instr.Args.Count;
+    params := newArray(n, TypeRef, TEMP);
+    args   := newArray(n, ValueRef, TEMP);
+    for a, i: instr.Args {
+        params[i] = e.TI64;
+        args[i]   = value(e, a, LIR.I64);
+    }
+    // "={rax}" and one "{reg}" for each operand: the register list cut after n operands.
+    regs := SYSCALL_CONSTRAINTS;
+    commas := 0;
+    cut := regs.Count;
+    for i: 0..<regs.Count {
+        if regs[i] != 44  continue; // ','
+        if commas == n {
+            cut = i;
+            break;
+        }
+        commas += 1;
+    }
+    constraints := tprint("%,~{rcx},~{r11},~{memory}", regs[0..<cut]);
+    code :: "syscall";
+    ft := functionType(e.TI64, params.Data, cast(u32) n, 0);
+    asm := getInlineAsm(ft, code.Data, cast(u64) code.Count, constraints.Data, cast(u64) constraints.Count, 1, 0, 0, 0);
+    setReg(e, instr, buildCall2(e.B, ft, asm, args.Data, cast(u32) n, rname(e, instr.Dst)));
 }
 
 emitMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {

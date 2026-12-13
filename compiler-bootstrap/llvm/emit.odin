@@ -649,6 +649,32 @@ llvm_order :: proc(order: lir.Memory_Order) -> llvmc.AtomicOrdering {
 }
 
 @(private = "file")
+// The registers of the number and the arguments of a Linux x86-64 system call.
+SYSCALL_REGISTERS := [7]string{"{rax}", "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}"}
+
+// The syscall instruction as inline assembly with side effects. The kernel clobbers rcx and r11 and
+// can read and write all memory. The checker allows syscall only on Linux, and Linux has only x86-64.
+@(private)
+emit_syscall :: proc(e: ^Emitter, instr: lir.Instr) {
+    n      := len(instr.args)
+    params := make([]llvmc.TypeRef, n, context.temp_allocator)
+    args   := make([]llvmc.ValueRef, n, context.temp_allocator)
+    b      := strings.builder_make(context.temp_allocator)
+    strings.write_string(&b, "={rax}")
+    for a, i in instr.args {
+        params[i] = e.t_i64
+        args[i] = value(e, a, lir.I64)
+        strings.write_byte(&b, ',')
+        strings.write_string(&b, SYSCALL_REGISTERS[i])
+    }
+    strings.write_string(&b, ",~{rcx},~{r11},~{memory}")
+    constraints := strings.to_string(b)
+    code        := "syscall"
+    ft          := llvmc.FunctionType(e.t_i64, raw_data(params), u32(n), false)
+    asm_value   := llvmc.GetInlineAsm(ft, raw_data(code), len(code), raw_data(constraints), len(constraints), true, false, 0, false)
+    set_reg(e, instr, llvmc.BuildCall2(e.b, ft, asm_value, raw_data(args), u32(n), rname(e, instr.dst)))
+}
+
 set_reg :: proc(e: ^Emitter, instr: lir.Instr, v: llvmc.ValueRef) {
     e.regs[instr.dst] = v
 }
@@ -787,6 +813,8 @@ emit_instr :: proc(e: ^Emitter, instr: lir.Instr) -> (term: llvmc.ValueRef) {
         llvmc.BuildCall2(e.b, e.pause_type, e.pause, nil, 0, "")
     case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs, .Math_Fma:
         emit_math_intrinsic(e, instr)
+    case .Syscall:
+        emit_syscall(e, instr)
     case .Call:
         return emit_call(e, instr)
     case .Br:

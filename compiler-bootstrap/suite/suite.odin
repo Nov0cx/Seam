@@ -281,6 +281,10 @@ run_one_program :: proc(s: ^Summary, path: string, idx: int, have_clang: bool, c
     if llvm_only && !have_clang {
         return true
     }
+    // '// suite: linux': a program for Linux hosts, for example with system calls.
+    if ODIN_OS != .Linux && has_suite_marker(file.text, "linux") {
+        return true
+    }
 
     // A C file next to the program becomes a static library that '#library' finds, and with
     // '// suite: dynamic-library' also a dynamic library for #foreign calls in #run.

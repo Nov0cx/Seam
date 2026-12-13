@@ -783,6 +783,9 @@ exec_loop :: proc(interp: ^Machine) -> bool {
 
         case .Fence, .Cpu_Relax:
 
+        case .Syscall:
+            return runtime_error(interp, instr.span, "#run code cannot call 'syscall'")
+
         case .Math_Sqrt, .Math_Floor, .Math_Ceil, .Math_Trunc, .Math_Round, .Math_Abs, .Math_Fma:
             exec_math(interp, frame, instr)
 

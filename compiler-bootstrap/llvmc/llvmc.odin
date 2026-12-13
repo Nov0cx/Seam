@@ -321,6 +321,7 @@ foreign lib {
     BuildExtractValue        :: proc(B: BuilderRef, AggVal: ValueRef, Index: u32, Name: cstring) -> ValueRef ---
     BuildInsertValue         :: proc(B: BuilderRef, AggVal: ValueRef, EltVal: ValueRef, Index: u32, Name: cstring) -> ValueRef ---
     BuildCall2               :: proc(B: BuilderRef, Ty: TypeRef, Fn: ValueRef, Args: [^]ValueRef, NumArgs: u32, Name: cstring) -> ValueRef ---
+    GetInlineAsm             :: proc(Ty: TypeRef, AsmString: [^]u8, AsmStringSize: uint, Constraints: [^]u8, ConstraintsSize: uint, HasSideEffects: Bool, IsAlignStack: Bool, Dialect: u32, CanThrow: Bool) -> ValueRef ---
     BuildMemCpy              :: proc(B: BuilderRef, Dst: ValueRef, DstAlign: u32, Src: ValueRef, SrcAlign: u32, Size: ValueRef) -> ValueRef ---
     BuildMemSet              :: proc(B: BuilderRef, Ptr: ValueRef, Val: ValueRef, Len: ValueRef, Align: u32) -> ValueRef ---
     BuildAtomicRMW           :: proc(B: BuilderRef, op: AtomicRMWBinOp, PTR: ValueRef, Val: ValueRef, ordering: AtomicOrdering, singleThread: Bool) -> ValueRef ---
@@ -374,6 +375,7 @@ foreign lib {
     InitializeX86Target     :: proc() ---
     InitializeX86TargetMC   :: proc() ---
     InitializeX86AsmPrinter :: proc() ---
+    InitializeX86AsmParser  :: proc() ---
     GetDefaultTargetTriple  :: proc() -> cstring ---
     GetTargetFromTriple     :: proc(Triple: cstring, T: ^TargetRef, ErrorMessage: ^cstring) -> Bool ---
     CreateTargetMachine     :: proc(T: TargetRef, Triple: cstring, CPU: cstring, Features: cstring, Level: CodeGenOptLevel, Reloc: RelocMode, CodeModel: CodeModel) -> TargetMachineRef ---

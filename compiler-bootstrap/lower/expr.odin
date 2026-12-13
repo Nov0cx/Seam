@@ -925,6 +925,26 @@ to_s64 :: proc(l: ^Lowerer, v: ir.Value, t: ^types.Type) -> ir.Value {
     return emit(l, {op = u.signed ? .Sext : .Zext, type = types.t_s64}, v)
 }
 
+// The number and the arguments of a syscall become s64: integers and enums by the sign of their type,
+// pointers by their address.
+@(private)
+lower_syscall :: proc(l: ^Lowerer, v: ^ast.Call) -> ir.Value {
+    args := make([]ir.Value, len(v.args), context.temp_allocator)
+    for arg, i in v.args {
+        t := types.underlying(final_type(l, arg))
+        x := lower_expr(l, arg)
+        if t.kind == .Pointer {
+            args[i] = emit(l, {op = .Ptr_To_Int, type = types.t_s64}, x)
+        } else {
+            if t.kind == .Enum {
+                t = types.underlying(t.elem)
+            }
+            args[i] = to_s64(l, x, t)
+        }
+    }
+    return emit(l, {op = .Syscall, type = types.t_s64}, ..args)
+}
+
 // Checks and converts the shift count to the type of the shifted value.
 @(private)
 shift_count :: proc(l: ^Lowerer, v: ir.Value, from, to: ^types.Type) -> ir.Value {
@@ -1659,6 +1679,8 @@ lower_call :: proc(l: ^Lowerer, v: ^ast.Call, t: ^types.Type, force_inline := fa
                 return lower_atomic(l, v, e.builtin, t)
             case .Math_Sqrt ..= .Math_Fma:
                 return lower_math_intrinsic(l, v, e.builtin, t)
+            case .Syscall:
+                return lower_syscall(l, v)
             }
             return nil
         }

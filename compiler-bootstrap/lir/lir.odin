@@ -127,6 +127,10 @@ Op :: enum u8 {
     Math_Abs,   // args[0]
     Math_Fma,   // args[0] * args[1] + args[2]
 
+    // A system call: args[0] is the number, args[1:] are 0 to 6 arguments, all i64. type is i64. It
+    // can read and write all memory.
+    Syscall,
+
     // A call of args[0] (a Proc_Ref or a pointer) with the signature sig. args[1:] are the parts of
     // the parameters, then the C variadic arguments. The results are n_dst registers from dst, one
     // for each result part of the signature.

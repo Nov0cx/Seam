@@ -741,6 +741,22 @@ verify_instr :: proc(pv: ^Proc_Verifier, bi, ii: int, instr: Instr, check_dom: b
             verror(v, "proc %s, b%d[%d]: %s argument type does not match %s", p.name, bi, ii, op_names[instr.op], type_str(instr.type))
         }
 
+    case .Syscall:
+        if len(instr.args) < 1 || len(instr.args) > 7 {
+            verror(v, "proc %s, b%d[%d]: syscall expects 1 to 7 operands, got %d", p.name, bi, ii, len(instr.args))
+            return
+        }
+        if !types_compatible(instr.type, types.t_s64) {
+            verror(v, "proc %s, b%d[%d]: syscall type must be s64, got %s", p.name, bi, ii, type_str(instr.type))
+            return
+        }
+        for arg in instr.args {
+            if !check_value(pv, arg, types.t_s64) {
+                verror(v, "proc %s, b%d[%d]: syscall operand is not s64", p.name, bi, ii)
+                return
+            }
+        }
+
     case .Math_Fma:
         if !expect_args(pv, bi, ii, instr, 3) || !expect_type(pv, bi, ii, instr) {
             return

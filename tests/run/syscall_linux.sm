@@ -1,0 +1,65 @@
+// suite: linux
+// suite: llvm-only
+// The syscall intrinsic on Linux x86-64: integer, enum and pointer arguments, -errno results, memory
+// that the kernel writes, and a call whose result is not used.
+
+#import "Core";
+#import "Syscall";
+
+Sys :: enum s64 {
+    Read   :: 0;
+    Write  :: 1;
+    Close  :: 3;
+    Mmap   :: 9;
+    Munmap :: 11;
+    Getpid :: 39;
+    Pipe2  :: 293;
+}
+
+EBADF :: 9;
+
+PROT_READ_WRITE :: cast(u8) 3;
+MAP_PRIVATE_ANONYMOUS :: cast(s32) 0x22;
+
+main :: () {
+    text := "written by syscall\n";
+    _ = syscall(Sys.Write, 1, text.Data, text.Count);
+
+    print("getpid > 0: %\n", syscall(Sys.Getpid) > 0);
+
+    // A negative s32 extends with its sign, a u32 with zeros: both are not open files.
+    badFd: s32 = -1;
+    print("close(-1): %\n", syscall(Sys.Close, badFd) == -EBADF);
+    print("close(0xFFFFFFFF): %\n", syscall(Sys.Close, cast(u32) 0xFFFF_FFFF) == -EBADF);
+
+    // The kernel writes fds and buf: the code reads them after the calls.
+    fds: [2] s32;
+    print("pipe2: %\n", syscall(Sys.Pipe2, *fds[0], 0));
+    message := "through a pipe";
+    print("write: %\n", syscall(Sys.Write, fds[1], message.Data, message.Count));
+    buf: [32] u8;
+    n := syscall(Sys.Read, fds[0], *buf[0], 32);
+    print("read: % '%'\n", n, cast(string) buf[0..<n]);
+    print("close: % %\n", syscall(Sys.Close, fds[0]), syscall(Sys.Close, fds[1]));
+
+    // Small unsigned arguments and a null pointer.
+    size: u16 = 4096;
+    p := syscall(Sys.Mmap, null, size, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, badFd, 0);
+    page := cast(*s64) cast(u64) p;
+    page.* = 42;
+    print("mmap: % %\n", p > 0, page.*);
+    print("munmap: %\n", syscall(Sys.Munmap, page, size));
+}
+
+/* expected
+written by syscall
+getpid > 0: true
+close(-1): true
+close(0xFFFFFFFF): true
+pipe2: 0
+write: 14
+read: 14 'through a pipe'
+close: 0 0
+mmap: true 42
+munmap: 0
+*/
