@@ -51,6 +51,24 @@ Notes:
 | `multi100 (-O0)` | 3,040.9 | 492.3 | 22.1 | 1,967.8 | 459.5 | 3,958.2 | 4,377.7 |
 | `single-93k (-O0)` | 2,845.7 | 461.9 | 22.5 | 1,896.5 | 357.8 | 3,743.5 | 3,897.2 |
 
+## Stage C (Seam compiler, release, single-threaded)
+
+`seam build -timings` of the Seam compiler prints the format of the bootstrap compiler, so `run_bench.ps1` reads the phases. Build the compiler with `seam build compiler/Build.sm - release out=build/stage1r`, then run `tools/bench/run_bench.ps1 -Compiler build\stage1r\seam.exe`. Average of 5 runs after 1 warmup. `stdlib-lib` is 9,640 lines (49 files) here against 8,740 in the baseline.
+
+| Workload | Wall (ms) | Check (ms) | Lower (ms) | Backend (ms) | LLVM emit | LLVM opt | LLVM obj | Link |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stdlib-lib (-O0)` | 407.4 | 29.8 | 11.2 | 320.4 | 28.5 | 2.7 | 237.3 | 59.8 |
+| `stdlib-lib (-O2)` | 602.1 | 31.7 | 12.0 | 512.3 | 11.7 | 266.4 | 160.5 | 56.6 |
+| `multi50 (-O0)` | 2,150.4 | 213.3 | 87.8 | 1,746.6 | 147.2 | 10.8 | 973.6 | 372.6 |
+| `multi100 (-O0)` | 4,099.3 | 685.9 | 170.5 | 3,077.7 | 305.5 | 21.5 | 1,907.5 | 637.2 |
+| `single-93k (-O0)` | 3,685.2 | 591.2 | 159.5 | 2,626.5 | 287.9 | 20.2 | 1,776.6 | 470.7 |
+
+Notes:
+
+- Backend contains the Lowered IR step (codegen), the LLVM steps and the link. LLVM object output is 55 to 65 percent of the wall time of the `-O0` workloads, and it runs on one thread.
+- Wall times of a run vary by up to 15 percent with the load of the machine (`WallMinMs` and `WallMaxMs` are in the script output).
+- `-jobs` is not implemented yet (`docs/plan.md`, C.4).
+
 ## Reproducing
 
 With Thor:

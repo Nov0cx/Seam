@@ -536,8 +536,9 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
     if !ok  return 2;
     totalStart: s64 = ifx b.Timings then OSClock.now() else 0;
 
-    noTimings: Timings;
-    file, loaded := loadTimed(b.Path, *noTimings, allocator);
+    loadTimings: Timings;
+    loadTimings.Enabled = b.Timings;
+    file, loaded := loadTimed(b.Path, *loadTimings, allocator);
     if !loaded  return 1;
     if b.TempDir.Count > 0 && !Link.makeDirectories(b.TempDir) {
         eprint("error: cannot make '%'\n", b.TempDir);
@@ -571,6 +572,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
         FullPath         = absolutePath,
         NoWarnings       = b.NoWarnings,
         WarningsAsErrors = b.WarningsAsErrors,
+        Timed            = b.Timings,
     }, allocator);
     defer Workspace.destroy(*h);
     def := Workspace.addDefault(*h, file);
@@ -593,11 +595,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
         writeStderr(builderStringView(*rb));
     }
     if b.Timings {
-        eprint("timings:\n");
-        eprint("  codegen: % ms\n", cast(f64) buildTimings.CodegenNs / 1_000_000.0);
-        eprint("  backend: % ms\n", cast(f64) buildTimings.BackendNs / 1_000_000.0);
-        eprint("  link:    % ms\n", cast(f64) buildTimings.LinkNs / 1_000_000.0);
-        eprint("  total:   % ms\n", cast(f64) (OSClock.now() - totalStart) / 1_000_000.0);
+        writeBuildTimings(*h.Times, *loadTimings, *buildTimings, OSClock.now() - totalStart, allocator);
     }
     if diags.ErrorCount > 0  return 1;
     if command == "run" {
@@ -773,6 +771,63 @@ writeTimings :: (t: *Timings) {
     eprint("  parse: % ms\n", parseMs);
     if t.CheckNs > 0  eprint("  check: % ms\n", checkMs);
     eprint("  total: % ms\n", totalMs);
+}
+
+// The times of a build in the format of the bootstrap compiler. A #run that builds a workspace
+// overlaps the phases of that workspace, so the phases can add up to more than the total.
+writeBuildTimings :: (h: *Workspace.HostTimes, load: *Timings, bt: *Build.Timings, wallNs: s64, allocator: Allocator) {
+    c := h.Check;
+    loadNs := load.LoadNs + c.LoadNs;
+    backendNs := bt.CodegenNs + bt.BackendNs + bt.LinkNs;
+    sum := loadNs + c.LexNs + c.ParseNs + c.CheckNs + h.LowerNs + c.RunNs + backendNs;
+    total := ifx wallNs > sum then wallNs else sum;
+
+    b: StringBuilder;
+    builderInit(*b, 512, allocator);
+    files := load.Files + c.Files;
+    if files == 1       builderAppend(*b, "timings (1 file):\n");
+    else if files > 1   builderAppend(*b, tprint("timings (% files):\n", files));
+    else                builderAppend(*b, "timings:\n");
+    timingRow(*b, "load", loadNs, total, false);
+    timingRow(*b, "lex", c.LexNs, total, false);
+    timingRow(*b, "parse", c.ParseNs, total, false);
+    timingRow(*b, "check", c.CheckNs, total, false);
+    timingRow(*b, "lower", h.LowerNs, total, false);
+    timingRow(*b, "#run", c.RunNs, total, false);
+    timingRow(*b, "backend", backendNs, total, false);
+    timingRow(*b, "codegen", bt.CodegenNs, total, true);
+    timingRow(*b, "llvm emit", bt.Backend.EmitNs, total, true);
+    timingRow(*b, "llvm opt", bt.Backend.OptNs, total, true);
+    timingRow(*b, "llvm obj", bt.Backend.ObjNs, total, true);
+    timingRow(*b, "link", bt.LinkNs, total, true);
+    builderAppend(*b, "  ----------------------------------\n");
+    builderAppend(*b, "  total       ");
+    appendMs(*b, total);
+    builderAppend(*b, " ms\n");
+    writeStderr(builderStringView(*b));
+}
+
+timingRow :: (b: *StringBuilder, name: string, ns: s64, total: s64, sub: bool) {
+    builderAppend(b, ifx sub then "    " else "  ");
+    builderAppend(b, name);
+    for i: name.Count..<(ifx sub then 9 else 11)  builderAppendByte(b, 32);
+    builderAppendByte(b, 32);
+    appendMs(b, ns);
+    builderAppend(b, " ms  (");
+    tenths := ifx total > 0 then ns * 1000 / total else 0;
+    text := tprint("%.%", tenths / 10, tenths % 10);
+    for i: text.Count..<5  builderAppendByte(b, 32);
+    builderAppend(b, text);
+    builderAppend(b, "%)\n");
+}
+
+// Milliseconds with 3 decimals, padded on the left to 9 characters.
+appendMs :: (b: *StringBuilder, ns: s64) {
+    micros := ns / 1000;
+    frac := micros % 1000;
+    text := tprint("%.%%%", micros / 1000, ifx frac < 100 then "0" else "", ifx frac < 10 then "0" else "", frac);
+    for i: text.Count..<9  builderAppendByte(b, 32);
+    builderAppend(b, text);
 }
 
 // The standard modules directories: modules/ next to the executable, one level above it, and
