@@ -459,7 +459,7 @@ emit_procs :: proc(g: ^Gen) {
         if p.modifier != .Cold && rng_bool(&g.rng, 1, 3) {
             for prev_idx := idx - 1; prev_idx >= 0; prev_idx -= 1 {
                 prev := g.procs[prev_idx]
-                if prev.modifier == .None && same_results(prev.results, p.results) {
+                if prev.modifier == .None && same_results(prev.results, p.results) && same_params(prev.params, p.params) {
                     write_indent(g)
                     if len(p.results) > 0 {
                         strings.write_string(&g.b, "return #tail ")
@@ -489,6 +489,19 @@ same_results :: proc(a, b: []Type_Kind) -> bool {
     }
     for i in 0 ..< len(a) {
         if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+@(private = "file")
+same_params :: proc(a, b: []Var_Info) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in 0 ..< len(a) {
+        if a[i].kind != b[i].kind || a[i].is_ptr != b[i].is_ptr {
             return false
         }
     }
