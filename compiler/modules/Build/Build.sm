@@ -69,6 +69,10 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         return false;
     }
 
+    libs := newArray(m.Libraries.Count, Link.Library, a);
+    for lib, i: m.Libraries  libs[i] = .{ lib.Name, lib.System };
+    noCRT := Target.noCRuntime(target, kind, libs);
+
     start := ifx opts.Timings != null then OSClock.now() else 0;
     lm: LIR.Module;
     LIR.init(*lm, m.File, a);
@@ -81,6 +85,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         SharedLibrary = kind == .SharedLibrary,
         Pool          = opts.Pool,
     };
+    if noCRT && kind == .Executable  cg.StartSymbol = sdk.NoCRuntime.StartSymbol;
     if !Codegen.lowerModule(*lm, m, diags, cg)  return false;
     if opts.Verify {
         verifyErr, valid := LIR.verifyOnPool(*lm, opts.Pool, a);
@@ -104,6 +109,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         Debug          = !release,
         Executable     = kind == .Executable,
         SanitizeThread = opts.Sanitize,
+        NoBuiltins     = noCRT,
         DiscardNames   = !opts.KeepLL,
         Verify         = opts.Verify,
         FullPath       = opts.FullPath,
@@ -123,14 +129,23 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         start = now;
     }
 
-    runtimeObject, rtErr := ensureRuntimeObject(opts, target, kind, release, a);
+    runtimeObject, rtErr := ensureRuntimeObject(opts, target, kind, release, noCRT, a);
     if rtErr.Count > 0 {
         Diag.error(diags, null, .{}, "%", rtErr);
         return false;
     }
+    importLibraries: [] string;
+    if noCRT {
+        importLibraries = newArray(sdk.NoCRuntime.Imports.Count, string, a);
+        for imports, i: sdk.NoCRuntime.Imports {
+            importLibraries[i], rtErr = ensureImportLibrary(opts, target, imports, a);
+            if rtErr.Count > 0 {
+                Diag.error(diags, null, .{}, "%", rtErr);
+                return false;
+            }
+        }
+    }
 
-    libs := newArray(m.Libraries.Count, Link.Library, a);
-    for lib, i: m.Libraries  libs[i] = .{ lib.Name, lib.System };
     lo := Link.Options.{
         Target   = target,
         Kind     = kind,
@@ -138,7 +153,9 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         RuntimeObject = runtimeObject,
         Release  = release,
         Sanitize = opts.Sanitize,
-        ExtraObjects = objects[1..<objects.Count],
+        ExtraObjects  = objects[1..<objects.Count],
+        NoCRuntime    = noCRT,
+        ImportLibraries = importLibraries,
     };
     err = Link.link(objectPath, path, libs, lo, a);
     if opts.Timings != null  opts.Timings.LinkNs += OSClock.now() - start;
@@ -169,23 +186,56 @@ hex :: (v: u64, allocator: Allocator) -> string {
     return cast(string) buf;
 }
 
-// The object of the runtime (Runtime.runtimeSourceFile) for the target and the build, compiled by this
-// compiler and cached. Its name has the hash of the source and the options.
-ensureRuntimeObject :: (opts: *Options, target: Target.Target, kind: Target.OutputKind, release: bool, allocator: Allocator) -> string, string {
-    sdk := target.SDK;
+// The directory of the cached runtime objects and import libraries, or an empty string and the error.
+cacheDirectory :: (opts: *Options, allocator: Allocator) -> string, string {
     cacheDir := opts.CacheDir;
     if cacheDir.Count == 0  cacheDir = aprint(allocator, "%/seam-cache", Link.tempDirectory());
     if !Link.makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create runtime cache directory '%'", cacheDir);
+    return cacheDir, "";
+}
+
+// The import library of the symbols of a DLL, made by the archiver and cached. Its name has the hash of
+// the DLL and the symbols.
+ensureImportLibrary :: (opts: *Options, target: Target.Target, imports: Target.DLLImports, allocator: Allocator) -> string, string {
+    sdk := target.SDK;
+    cacheDir, err := cacheDirectory(opts, allocator);
+    if err.Count > 0  return "", err;
+    h := hashBytes(0xcbf29ce484222325, cast([] u8) sdk.Triple);
+    h = hashBytes(h, cast([] u8) imports.DLL);
+    for imports.Symbols  h = hashBytes(h, cast([] u8) it);
+    lib := aprint(allocator, "%/seam_imports_%%", cacheDir, hex(h, allocator), sdk.Packaging.StaticLibraryExtension);
+    exists, _ := OSFS.exists(lib);
+    if exists  return lib, "";
+    clang, clangErr := Link.findToolchain(opts.Clang, allocator);
+    if clangErr.Count > 0  return "", clangErr;
+    tmp := Link.uniqueName("seam_imports", sdk.Packaging.StaticLibraryExtension, allocator);
+    err = Link.makeImportLibrary(clang, tmp, imports.DLL, imports.Symbols, target, allocator);
+    if err.Count > 0  return "", aprint(allocator, "cannot make the import library of '%': %", imports.DLL, err);
+    if !Link.moveFile(tmp, lib) {
+        // Another build made the library first.
+        OSFS.remove(tmp);
+        ok, _ := OSFS.exists(lib);
+        if !ok  return "", aprint(allocator, "cannot write cached import library '%'", lib);
+    }
+    return lib, "";
+}
+
+// The object of the runtime (Runtime.runtimeSourceFile) for the target and the build, compiled by this
+// compiler and cached. Its name has the hash of the source and the options.
+ensureRuntimeObject :: (opts: *Options, target: Target.Target, kind: Target.OutputKind, release: bool, noCRT: bool, allocator: Allocator) -> string, string {
+    sdk := target.SDK;
+    cacheDir, cacheErr := cacheDirectory(opts, allocator);
+    if cacheErr.Count > 0  return "", cacheErr;
 
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
     a := arenaAllocator(*arena);
 
-    file := Runtime.runtimeSourceFile(a);
+    file := Runtime.runtimeSourceFile(noCRT, a);
     pic := sdk.ABI.PICByDefault;
     executable := kind == .Executable;
-    key := aprint(a, "%|%|%|%|%|%", sdk.Triple, release, pic, executable, opts.Sanitize, file.Text.Count);
+    key := aprint(a, "%|%|%|%|%|%|%", sdk.Triple, release, pic, executable, opts.Sanitize, noCRT, file.Text.Count);
     h := hashBytes(0xcbf29ce484222325, cast([] u8) key);
     h = hashBytes(h, cast([] u8) file.Text);
     name := aprint(a, "seam_runtime_%%", hex(h, a), sdk.Linker.ObjectExtension);
@@ -213,7 +263,7 @@ ensureRuntimeObject :: (opts: *Options, target: Target.Target, kind: Target.Outp
     lm: LIR.Module;
     LIR.init(*lm, file, a);
     defer LIR.destroy(*lm);
-    cg := Codegen.Options.{ Target = target, SharedLibrary = kind == .SharedLibrary };
+    cg := Codegen.Options.{ Target = target, SharedLibrary = kind == .SharedLibrary, NoCRuntime = noCRT };
     if !Codegen.lowerModule(*lm, *m, *diags, cg) {
         db: StringBuilder;
         builderInit(*db, 256, a);
@@ -225,6 +275,7 @@ ensureRuntimeObject :: (opts: *Options, target: Target.Target, kind: Target.Outp
         Release        = release,
         Executable     = executable,
         SanitizeThread = opts.Sanitize,
+        NoBuiltins     = noCRT,
         DiscardNames   = true,
         Verify         = opts.Verify,
     };

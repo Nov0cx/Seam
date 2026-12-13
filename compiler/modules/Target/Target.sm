@@ -78,6 +78,25 @@ EntryPointConfig :: struct {
     RuntimeEntrySymbol: string;
 }
 
+// A program without the C runtime: it names no #library and none of CRuntimeLibraries. Codegen adds
+// the entry StartSymbol, the runtime gives the data of the C runtime and the linker gets Flags.
+NoCRuntimeConfig :: struct {
+    StartSymbol:       string;   // empty: the target always links the C runtime
+    CRuntimeLibraries: [] string; // a program that names one of these system libraries keeps the C runtime
+    Flags:             [] string;
+    ExecutableFlags:   [] string;
+    SharedFlags:       [] string;
+    SystemLibraries:   [] string; // the system libraries of each program
+    Imports:           [] DLLImports; // the linker gets an import library of each
+}
+
+// Procedures of a system DLL that the code calls without a declaration in the source: the backend
+// makes the calls (memory procedures, stack probe, math procedures).
+DLLImports :: struct {
+    DLL:     string;
+    Symbols: [] string;
+}
+
 PackagingConfig :: struct {
     ExecutableExtension:    string;
     SharedLibraryPrefix:    string;
@@ -96,7 +115,14 @@ TargetSDK :: struct {
     Runtime:    RuntimeConfig;
     Linker:     LinkerConfig;
     EntryPoint: EntryPointConfig;
+    NoCRuntime: NoCRuntimeConfig;
     Packaging:  PackagingConfig;
+}
+
+// A #library or #system_library of a program.
+Library :: struct {
+    Name:   string;
+    System: bool;
 }
 
 Target :: struct {
@@ -154,6 +180,20 @@ libraryLinkArg :: (t: Target, name: string, isSystem: bool, allocator := context
         trimmed = trimmed[3..<trimmed.Count];
     }
     return aprint(allocator, "%%", sdk.Linker.LibraryPrefixFlag, trimmed), true;
+}
+
+// True when a program of kind with these libraries links without the C runtime on target t. A static
+// library keeps it: the program that links it can have the C runtime, which gives the same symbols.
+noCRuntime :: (t: Target, kind: OutputKind, libraries: [] Library) -> bool {
+    sdk := t.SDK;
+    if sdk == null || sdk.NoCRuntime.StartSymbol.Count == 0 || kind == .StaticLibrary  return false;
+    for lib: libraries {
+        if !lib.System  return false;
+        for sdk.NoCRuntime.CRuntimeLibraries {
+            if it == lib.Name  return false;
+        }
+    }
+    return true;
 }
 
 // Formats an output file name from stem in the target's packaging convention.

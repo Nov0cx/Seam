@@ -1,6 +1,6 @@
 // Built-in Seam runtime embedded in the self-hosted compiler (Apache 2.0 license, see LICENSE).
-// Replaces runtime/seam_runtime.c: provides traps and string comparison in pure Seam
-// with zero stdlib, stdio, or libc memcmp dependencies.
+// Replaces runtime/seam_runtime.c: provides traps, string comparison and, on Windows, the exit of a
+// program without the C runtime in pure Seam, with no stdlib, stdio or libc memcmp dependencies.
 
 #import "Core";
 Source :: #import "Source";
@@ -181,6 +181,11 @@ rtFormatLoc :: (dst: *u8, cap: s64, file: *u8, line: s64, col: s64) -> s64 #c_ca
     rtWriteFile    :: (hFile: *void, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: *void) -> s32 #foreign RT_KERNEL32 "WriteFile";
     rtExitProcess  :: (uExitCode: u32) #foreign RT_KERNEL32 "ExitProcess";
 
+    // The end of the entry of a program without the C runtime (Codegen.genStart).
+    __seam_exit :: (code: s32) #c_call #export "__seam_exit" {
+        rtExitProcess(cast(u32) code);
+    }
+
     rtWriteStderrAndExit :: (data: *u8, count: s64) #c_call #cold {
         h := rtGetStdHandle(RT_STD_ERROR_HANDLE);
         if h != null && count > 0 {
@@ -202,8 +207,83 @@ rtFormatLoc :: (dst: *u8, cap: s64, file: *u8, line: s64, col: s64) -> s64 #c_ca
 }
 END_RUNTIME;
 
-// Returns a synthetic SourceFile containing the built-in Seam runtime source.
-runtimeSourceFile :: (allocator := context.Allocator) -> *Source.SourceFile {
+// The part of the runtime of a program without the C runtime.
+RUNTIME_NO_C_RUNTIME_SOURCE :: #string END_RUNTIME
+
+// The rounding procedures of the C library: the backend calls them for the floor, ceil, trunc and round
+// intrinsics. They use only integer operations on the bits, so the backend does not make calls of the
+// same procedures from them.
+
+trunc :: (x: f64) -> f64 #c_call #export "trunc" {
+    bits := (cast(*u64) *x).*;
+    e := cast(s64) ((bits >> 52) & 0x7FF) - 1023;
+    if e >= 52  return x; // integral, infinite or NaN
+    if e < 0 {
+        bits &= 0x8000_0000_0000_0000; // zero with the sign of x
+    } else {
+        bits &= ~(cast(u64) 0xF_FFFF_FFFF_FFFF >> cast(u64) e);
+    }
+    return (cast(*f64) *bits).*;
+}
+
+floor :: (x: f64) -> f64 #c_call #export "floor" {
+    t := trunc(x);
+    if t > x  return t - 1.0;
+    return t;
+}
+
+ceil :: (x: f64) -> f64 #c_call #export "ceil" {
+    t := trunc(x);
+    if t < x  return t + 1.0;
+    return t;
+}
+
+// Halfway cases go away from zero. x - t is exact.
+round :: (x: f64) -> f64 #c_call #export "round" {
+    t := trunc(x);
+    d := x - t;
+    if d >= 0.5   return t + 1.0;
+    if d <= -0.5  return t - 1.0;
+    return t;
+}
+
+truncf :: (x: f32) -> f32 #c_call #export "truncf" {
+    bits := (cast(*u32) *x).*;
+    e := cast(s32) ((bits >> 23) & 0xFF) - 127;
+    if e >= 23  return x;
+    if e < 0 {
+        bits &= 0x8000_0000;
+    } else {
+        bits &= ~(cast(u32) 0x7F_FFFF >> cast(u32) e);
+    }
+    return (cast(*f32) *bits).*;
+}
+
+floorf :: (x: f32) -> f32 #c_call #export "floorf" {
+    t := truncf(x);
+    if t > x  return t - 1.0;
+    return t;
+}
+
+ceilf :: (x: f32) -> f32 #c_call #export "ceilf" {
+    t := truncf(x);
+    if t < x  return t + 1.0;
+    return t;
+}
+
+roundf :: (x: f32) -> f32 #c_call #export "roundf" {
+    t := truncf(x);
+    d := x - t;
+    if d >= 0.5   return t + 1.0;
+    if d <= -0.5  return t - 1.0;
+    return t;
+}
+END_RUNTIME;
+
+// Returns a synthetic SourceFile containing the built-in Seam runtime source. A program without the C
+// runtime also gets RUNTIME_NO_C_RUNTIME_SOURCE.
+runtimeSourceFile :: (noCRuntime := false, allocator := context.Allocator) -> *Source.SourceFile {
+    if noCRuntime  return Source.makeFile(RUNTIME_FILE_NAME, aprint(allocator, "%%", RUNTIME_SOURCE, RUNTIME_NO_C_RUNTIME_SOURCE), allocator);
     return Source.makeFile(RUNTIME_FILE_NAME, RUNTIME_SOURCE, allocator);
 }
 

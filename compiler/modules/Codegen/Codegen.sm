@@ -26,6 +26,8 @@ Options :: struct {
     Checks:        bool; // bounds, slice bounds and shift count checks (debug builds)
     Debug:         bool; // debug address slots and derived variables for debug info
     EntryPoint:    bool; // a C main that calls the Seam main
+    StartSymbol:   string; // not empty: also an entry of this name for a program without the C runtime; it calls the C main and exits
+    NoCRuntime:    bool; // the runtime of a program without the C runtime: it defines the data that the C runtime gives (Windows: the TLS directory and _fltused)
     SharedLibrary: bool; // the #export procedures leave a shared library
     Pool:          *Jobs.Pool; // worker threads for the procedure bodies; null: one thread
 }
@@ -39,9 +41,10 @@ RuntimeFn :: enum u8 {
     TrapSliceBounds;
     StrEq;
     StrCmp;
+    Exit;
 }
 
-RUNTIME_FN_COUNT :: 7;
+RUNTIME_FN_COUNT :: 8;
 
 NO_GLOBAL :: cast(LIR.Global) 0xFFFF_FFFF;
 NO_BLOCK  :: cast(LIR.BlockId) 0xFFFF_FFFF;
@@ -144,6 +147,7 @@ lowerModule :: (out: *LIR.Module, m: *IR.Module, diags: *Diag.Diagnostics, opts:
     declareFileStrings(*g);
     declareStrings(*g);
     declareGlobals(*g);
+    if opts.NoCRuntime && g.Win64  declareWindowsImageData(*g);
     declareProcs(*g);
     initGlobals(*g);
     genProcs(*g);
@@ -558,7 +562,7 @@ genEntryPoint :: (g: *Gen, mainRef: IR.ProcRef) {
     p := g.M.Procs[cast(s64) mainRef];
     results := [1] LIR.Type.[ LIR.I32 ];
     sig := LIR.addSig(g.Out, .{ Conv = .C, Results = results[0..<1] });
-    lp, _ := LIR.addProc(g.Out, "main", sig, .Export);
+    lp, cMain := LIR.addProc(g.Out, "main", sig, .Export);
     LIR.makeBody(g.Out, lp);
     g.LP = lp;
     g.Cur = 0;
@@ -579,4 +583,28 @@ genEntryPoint :: (g: *Gen, mainRef: IR.ProcRef) {
     emit(g, .{ Op = .Call, Sig = g.Out.Procs[cast(s64) lmain].Sig, Flags = flags, Args = args[0..<args.Count] });
     ret := [1] LIR.Value.[ LIR.valInt(0) ];
     emit(g, .{ Op = .Ret, Args = ret[0..<1] });
+    if g.Opts.StartSymbol.Count > 0  genStart(g, cMain);
+}
+
+// The data of the C runtime that a Windows image needs: the TLS directory, which the loader reads
+// for #thread_local globals, and _fltused, which objects with floating point name.
+declareWindowsImageData :: (g: *Gen) {
+    tlsIndex := LIR.addGlobal(g.Out, .{ Name = "_tls_index", Size = 4, Align = 4, Export = true });
+    // The linker sorts the .tls sections by name: _tls_start and _tls_end enclose the TLS data.
+    tlsStart := LIR.addGlobal(g.Out, .{ Name = "_tls_start", Size = 1, Align = 1, Export = true, Section = ".tls" });
+    tlsEnd   := LIR.addGlobal(g.Out, .{ Name = "_tls_end", Size = 1, Align = 1, Export = true, Section = ".tls$ZZZ" });
+    // The TLS callbacks: an empty list.
+    callbacks := LIR.addGlobal(g.Out, .{ Name = "__seam_tls_callbacks", Size = 8, Align = 8 });
+    // IMAGE_TLS_DIRECTORY64: start and end of the data, the address of the index, the callbacks,
+    // the size of zero fill and the characteristics.
+    relocs := newArray(4, LIR.Reloc, g.Alloc);
+    relocs[0] = .{ Offset = 0, Target = LIR.valGlobal(tlsStart) };
+    relocs[1] = .{ Offset = 8, Target = LIR.valGlobal(tlsEnd) };
+    relocs[2] = .{ Offset = 16, Target = LIR.valGlobal(tlsIndex) };
+    relocs[3] = .{ Offset = 24, Target = LIR.valGlobal(callbacks) };
+    _ = LIR.addGlobal(g.Out, .{ Name = "_tls_used", Size = 40, Align = 8, Relocs = relocs, Export = true });
+    fltused := newArray(4, u8, g.Alloc);
+    fltused[0] = 0x75;
+    fltused[1] = 0x98;
+    _ = LIR.addGlobal(g.Out, .{ Name = "_fltused", Size = 4, Align = 4, Bytes = fltused, Export = true });
 }

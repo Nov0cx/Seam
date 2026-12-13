@@ -21,13 +21,11 @@ Options :: struct {
     ExtraObjects:  [] string; // more object files of the program, after objectPath
     Release:       bool;
     Sanitize:      bool;   // the thread sanitizer
+    NoCRuntime:    bool;   // Target.noCRuntime: link without the C runtime
+    ImportLibraries: [] string; // with NoCRuntime: the import libraries of SDK.NoCRuntime.Imports (makeImportLibrary)
 }
 
-// A #library or #system_library of the program.
-Library :: struct {
-    Name:   string;
-    System: bool;
-}
+Library :: Target.Library;
 
 // Links the objects of the program with the runtime into outputPath. Returns an empty string or the
 // error message.
@@ -103,6 +101,26 @@ runProgram :: (args: [] string, allocator: Allocator) -> s32, string {
 // Writes a static library of the objects with the archiver of the host SDK.
 makeArchive :: (clang: string, libPath: string, objects: [] string, allocator: Allocator) -> string {
     return makeStaticLibrary(clang, libPath, objects, .{}, allocator);
+}
+
+// Writes an import library of the symbols of dll with the archiver of the SDK, from the directory of
+// clang. Returns an empty string or the error message.
+makeImportLibrary :: (clang: string, libPath: string, dll: string, symbols: [] string, target: Target.Target, allocator: Allocator) -> string {
+    sdk := target.SDK;
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    print(*b, "LIBRARY %\nEXPORTS\n", dll);
+    for symbols  print(*b, "    %\n", it);
+    defPath := uniqueName("seam_imports", ".def", TEMP);
+    if OSFS.writeEntireFile(defPath, cast([] u8) builderStringView(*b)) != .None  return aprint(allocator, "cannot write '%'", defPath);
+    defer OSFS.remove(defPath);
+    tool := sdk.Linker.Archiver;
+    dir := dirOfPath(clang);
+    if dir.Count > 0  tool = aprint(TEMP, "%/%", dir, sdk.Linker.Archiver);
+    args := [5] string.[ tool, "/nologo", aprint(TEMP, "/def:%", defPath), "/machine:x64", aprint(TEMP, "/out:%", libPath) ];
+    code, output := runTool(args[0..<5], TEMP);
+    if code != 0  return failure(args[0..<5], code, output, allocator);
+    return "";
 }
 
 // The id of this process.
@@ -272,6 +290,11 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
     if !opts.Release  arrayAdd(*args, sdk.Linker.DebugFlag);
     if opts.Sanitize  arrayAdd(*args, "-fsanitize=thread");
     if opts.Kind == .SharedLibrary  arrayAdd(*args, sdk.Linker.SharedFlag);
+    if opts.NoCRuntime {
+        for sdk.NoCRuntime.Flags  arrayAdd(*args, it);
+        flags := ifx opts.Kind == .SharedLibrary then sdk.NoCRuntime.SharedFlags else sdk.NoCRuntime.ExecutableFlags;
+        for flags  arrayAdd(*args, it);
+    }
     arrayAdd(*args, objectPath);
     for o: opts.ExtraObjects  arrayAdd(*args, o);
     arrayAdd(*args, runtimeObj);
@@ -286,10 +309,18 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
         arrayAdd(*seen, arg);
         arrayAdd(*args, arg);
     }
-    // LLVM math intrinsics lower to libm calls.
-    for lib: sdk.Runtime.DefaultSystemLibraries {
-        arg, _ := Target.libraryLinkArg(target, lib, true, TEMP);
-        arrayAdd(*args, arg);
+    if opts.NoCRuntime {
+        for lib: sdk.NoCRuntime.SystemLibraries {
+            arg, _ := Target.libraryLinkArg(target, lib, true, TEMP);
+            arrayAdd(*args, arg);
+        }
+        for opts.ImportLibraries  arrayAdd(*args, it);
+    } else {
+        // LLVM math intrinsics lower to libm calls.
+        for lib: sdk.Runtime.DefaultSystemLibraries {
+            arg, _ := Target.libraryLinkArg(target, lib, true, TEMP);
+            arrayAdd(*args, arg);
+        }
     }
     arrayAdd(*args, "-o");
     arrayAdd(*args, outputPath);
