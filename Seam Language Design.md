@@ -1070,6 +1070,33 @@ main :: () {
 | `#run` | Starting a thread in `#run` code is an error |
 | Phase 1 | The module selects the OS code with `#if OS == ...` and calls the OS with `#foreign` |
 
+## System calls
+
+The `Syscall` module declares `syscall`, an `#intrinsic` procedure that calls the kernel directly, without `libc`. A program without `libc` (the Linux `libc`-free mode) uses it for memory, files, threads, time, random numbers and sockets.
+
+```
+#import "Syscall";
+
+SYS_WRITE :: 1; // Linux x86-64
+
+main :: () {
+    text := "hello\n";
+    result := syscall(SYS_WRITE, 1, text.Data, text.Count);
+    if result < 0  return; // -result is the errno value
+}
+```
+
+| Rule | Detail |
+| --- | --- |
+| Declaration | `syscall :: (number: s64, args: ..s64) -> s64 #intrinsic;` |
+| Arguments | The number and 0 to 6 arguments. Each is an integer, an enum or a pointer: integers and enums extend to 64 bits by the sign of their type, pointers become their address. A constant must fit in `s64` |
+| Result | The value of the kernel in the result register, as `s64`. On Linux, a value from -4095 to -1 is `-errno` |
+| Targets | Linux x86-64: the `syscall` instruction with the number in `rax` and the arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`; `rcx` and `r11` are clobbered. A call on another target is a compile error. Windows has no stable system call numbers: Windows code calls system DLLs |
+| Memory | The kernel can read and write all memory: the compiler does not move loads or stores of memory over the call |
+| `#run` | A `syscall` in `#run` code is an error when it runs |
+| Value | `syscall` is not a procedure value |
+| Numbers | The module gives no numbers. The OS code of each module declares the numbers it uses as constants |
+
 ## Metaprogramming
 
 Any Seam code can run at compile time, and its results can become data, declarations or whole procedures. The base is Jai's model; the additions are typed notes, code built as syntax trees, and interface awareness.
@@ -1086,7 +1113,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#modify` | Run code on polymorph parameters |
 | `#compile_time` | Procs that may only run inside the compiler |
 | `#compiler` | `#compile_time` procs that the compiler implements; only in the `Compiler` module |
-| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in the `Thread` module (the atomics) |
+| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in the `Thread` module (the atomics), the `Math` module (`intrinsicSqrt`, `intrinsicFloor`, `intrinsicCeil`, `intrinsicTrunc`, `intrinsicRound`, `intrinsicFabs`, `intrinsicFma`) and the `Syscall` module (`syscall`) |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
 | `#caller_scope` | Parameter type on an `#expand` macro that exposes a caller's lexical scope as `c.name` |
@@ -1831,7 +1858,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `tempCString` | In the `Memory` module, because it needs temp storage |
 | Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes, and for a polymorphic procedure its instance parameters |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
-| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread` module; the declared names select the intrinsic; not a procedure value |
+| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math` and `Syscall` modules; the declared names select the intrinsic; not a procedure value |
+| `syscall` | `#intrinsic` of the `Syscall` module: number and 0 to 6 integer, enum or pointer arguments as `s64`, result `s64`; Linux x86-64 only (compile error on other targets); an error in `#run` (decided 2026-12-13) |
 | `OS` constant | Built-in constant `OS` of type `OperatingSystem` (`Windows`, `Linux`, `MacOS`): the target OS |
 | Atomics | `#intrinsic` procedures of the `Thread` module (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
 | Memory order | `MemoryOrder` of the `Thread` module (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
