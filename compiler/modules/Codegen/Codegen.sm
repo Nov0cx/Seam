@@ -11,12 +11,15 @@ Target :: #import "Target";
 IR     :: #import "IR";
 LIR    :: #import "LIR";
 HM     :: #import "HashMap"(impl = "SwissSWAR");
+Jobs   :: #import "Jobs";
+Thread :: #import "Thread";
 
 #load "abi.sm";
 #load "value.sm";
 #load "proc.sm";
 #load "call.sm";
 #load "expand.sm";
+#load "canon.sm";
 
 Options :: struct {
     Target:        Target.Target; // without an SDK: the host
@@ -24,6 +27,7 @@ Options :: struct {
     Debug:         bool; // debug address slots and derived variables for debug info
     EntryPoint:    bool; // a C main that calls the Seam main
     SharedLibrary: bool; // the #export procedures leave a shared library
+    Pool:          *Jobs.Pool; // worker threads for the procedure bodies; null: one thread
 }
 
 // The procedures of the runtime (compiler/modules/Runtime) that the Lowered IR calls.
@@ -43,7 +47,26 @@ NO_GLOBAL :: cast(LIR.Global) 0xFFFF_FFFF;
 NO_BLOCK  :: cast(LIR.BlockId) 0xFFFF_FFFF;
 NO_SLOT   :: cast(LIR.Slot) 0xFFFF_FFFF;
 
+// The state that all workers of one module share. Sh.Lock guards the registries: the signatures, the
+// ABIs, the runtime procedures, the cold wrappers and the aggregate globals, and the arrays of the
+// Lowered IR module that they add to.
+Shared :: struct {
+    Lock:       Thread.Mutex;
+    Runtime:    [RUNTIME_FN_COUNT] LIR.ProcRef;
+    HasRuntime: [RUNTIME_FN_COUNT] bool;
+    Next:       s64;   // the next procedure for a worker
+    Scratch:    [..] *Arena; // the scratch arenas of the workers: the registries point into them
+}
+
 Gen :: struct {
+    Sh:           *Shared;
+    Base:         Counts;    // the module before the workers added to it
+    Depth:        s64;       // locks of Sh.Lock that this worker holds
+    LSeamSigs:    *HM.Map(*Types.Type, LIR.SigRef);  // what this worker saw in the shared registries
+    LCSigs:       *HM.Map(*Types.Type, LIR.SigRef);
+    LSeamAbis:    *HM.Map(*Types.Type, *SeamAbi);
+    LCAbis:       *HM.Map(*Types.Type, *CAbi);
+    LCResults:    *HM.Map(*Types.Type, *Types.Type);
     M:            *IR.Module;
     Out:          *LIR.Module;
     Opts:         Options;
@@ -64,8 +87,6 @@ Gen :: struct {
     CAbis:        *HM.Map(*Types.Type, *CAbi);
     ColdWrappers: *HM.Map(IR.ProcRef, LIR.ProcRef);
     CResults:     *HM.Map(*Types.Type, *Types.Type); // the C struct of more than one result
-    Runtime:      [RUNTIME_FN_COUNT] LIR.ProcRef;
-    HasRuntime:   [RUNTIME_FN_COUNT] bool;
     // The current procedure.
     P:            *IR.Proc;
     LP:           *LIR.Proc;
@@ -114,22 +135,107 @@ lowerModule :: (out: *LIR.Module, m: *IR.Module, diags: *Diag.Diagnostics, opts:
     g.ColdWrappers = HM.create(IR.ProcRef, LIR.ProcRef, 4, s);
     g.CResults     = HM.create(*Types.Type, *Types.Type, 4, s);
 
+    g.Sh = cast(*Shared) alloc(sizeOf(Shared), alignOf(Shared), s);
+    zeroBytes(cast(*u8) g.Sh, sizeOf(Shared));
+    g.Sh.Scratch.Allocator = s;
+    defer for a: g.Sh.Scratch  arenaFree(a);
+    initLocalCaches(*g);
+
     declareFileStrings(*g);
     declareStrings(*g);
     declareGlobals(*g);
     declareProcs(*g);
     initGlobals(*g);
-    for p, i: m.Procs {
-        if !IR.isForeign(p) {
-            arenaReset(*g.ProcArena);
-            genProc(*g, i);
-        }
-    }
+    genProcs(*g);
     if opts.EntryPoint {
         arenaReset(*g.ProcArena);
         genEntryPoint(*g, mainRef);
     }
+    canonicalize(*g, g.Base);
     return true;
+}
+
+initLocalCaches :: (g: *Gen) {
+    s := g.ScratchAlloc;
+    g.LSeamSigs = HM.create(*Types.Type, LIR.SigRef, 64, s);
+    g.LCSigs    = HM.create(*Types.Type, LIR.SigRef, 16, s);
+    g.LSeamAbis = HM.create(*Types.Type, *SeamAbi, 64, s);
+    g.LCAbis    = HM.create(*Types.Type, *CAbi, 16, s);
+    g.LCResults = HM.create(*Types.Type, *Types.Type, 4, s);
+}
+
+lockShared :: (g: *Gen) {
+    if g.Depth == 0  Thread.mutexLock(*g.Sh.Lock);
+    g.Depth += 1;
+}
+
+unlockShared :: (g: *Gen) {
+    g.Depth -= 1;
+    if g.Depth == 0  Thread.mutexUnlock(*g.Sh.Lock);
+}
+
+Counts :: struct {
+    Procs:   s64;
+    Globals: s64;
+    Sigs:    s64;
+}
+
+WorkerSet :: struct {
+    Workers: [] Gen;
+}
+
+// The bodies of all procedures. Each worker has its own copy of g with its own arenas, takes the
+// next procedure, and sees the shared registries only through the lock. The registries add
+// procedures, globals and signatures in an order that depends on the threads; canonicalize puts
+// them in an order that does not.
+genProcs :: (g: *Gen) {
+    count: s64 = 1;
+    if g.Opts.Pool != null  count = Jobs.slots(g.Opts.Pool);
+    out := g.Out;
+    // The arrays never grow while workers read them: a worker adds at most one signature and one
+    // procedure for each procedure type, and one global for each aggregate.
+    nProcs := g.M.Procs.Count;
+    base := Counts.{ out.Procs.Count, out.Globals.Count, out.Sigs.Count };
+    arrayReserve(*out.Procs, base.Procs + nProcs + RUNTIME_FN_COUNT + 16);
+    arrayReserve(*out.Sigs, base.Sigs + 2 * nProcs + RUNTIME_FN_COUNT + 16);
+    arrayReserve(*out.Globals, base.Globals + g.M.Aggregates.Count + 16);
+
+    ws := WorkerSet.{ Workers = newArray(count, Gen, g.ScratchAlloc) };
+    for i: 0..<count {
+        w := *ws.Workers[i];
+        w.* = g.*;
+        arena := new(Arena, out.Alloc);
+        arenaInit(arena, 64 * KiB, HEAP);
+        arrayAdd(*out.Arenas, arena);
+        w.Alloc = arenaAllocator(arena);
+        scratch := new(Arena, g.ScratchAlloc);
+        arenaInit(scratch, 64 * KiB, HEAP);
+        arrayAdd(*g.Sh.Scratch, scratch);
+        arenaInit(*w.ProcArena, 64 * KiB, HEAP);
+        w.ScratchAlloc = arenaAllocator(scratch);
+        w.ProcAlloc    = arenaAllocator(*w.ProcArena);
+        w.Depth = 0;
+        initLocalCaches(w);
+    }
+    g.Sh.Next = 0;
+    procData := (cast(*RawArray) *out.Procs).Data;
+    sigData  := (cast(*RawArray) *out.Sigs).Data;
+    Jobs.forEach(g.Opts.Pool, count, workerRun, *ws);
+    assert((cast(*RawArray) *out.Procs).Data == procData && (cast(*RawArray) *out.Sigs).Data == sigData, "Codegen: a list of the Lowered IR grew while workers read it");
+    for i: 0..<count  arenaFree(*ws.Workers[i].ProcArena);
+    g.Base = base;
+}
+
+workerRun :: (index: s64, data: *void) {
+    ws := cast(*WorkerSet) data;
+    w := *ws.Workers[index];
+    for true {
+        i := Thread.atomicAdd(*w.Sh.Next, 1);
+        if i >= w.M.Procs.Count  break;
+        if IR.isForeign(w.M.Procs[i])  continue;
+        arenaReset(*w.ProcArena);
+        genProc(w, i);
+    }
 }
 
 findMain :: (m: *IR.Module, diags: *Diag.Diagnostics) -> IR.ProcRef, bool {
@@ -179,6 +285,8 @@ encodeValue :: (g: *Gen, v: IR.Value, t: *Types.Type) -> [] u8, [] LIR.Reloc {
 
 // A private constant with the bytes of a constant aggregate.
 aggGlobal :: (g: *Gen, ref: IR.AggRef) -> LIR.Global {
+    lockShared(g);
+    defer unlockShared(g);
     existing, found := HM.get(g.AggGlobals, ref);
     if found  return existing;
     t := g.M.Aggregates[cast(s64) ref].Type;
@@ -225,7 +333,7 @@ enumMemberBits :: (value: Types.S128, backing: *Types.Type) -> s64 {
 // default Seam convention.
 isColdConv :: (g: *Gen, p: *IR.Proc, sigRef: LIR.SigRef) -> bool {
     if !p.Cold || p.CName.Count > 0 || Types.underlying(p.Type).CCall  return false;
-    results := g.Out.Sigs[cast(s64) sigRef].Results;
+    results := LIR.sigAt(g.Out, sigRef).Results;
     if results.Count > 1  return false;
     if results.Count == 1 && (LIR.sameType(results[0], LIR.F32) || LIR.sameType(results[0], LIR.F64))  return false;
     return true;
@@ -235,17 +343,19 @@ isColdConv :: (g: *Gen, p: *IR.Proc, sigRef: LIR.SigRef) -> bool {
 // the default convention, because a call through a procedure value does not know the convention.
 procValue :: (g: *Gen, ref: IR.ProcRef) -> LIR.ProcRef {
     lref := g.Procs[cast(s64) ref];
-    if !g.Out.Procs[cast(s64) lref].ColdConv  return lref;
+    if !LIR.procAt(g.Out, lref).ColdConv  return lref;
+    lockShared(g);
+    defer unlockShared(g);
     existing, found := HM.get(g.ColdWrappers, ref);
     if found  return existing;
 
     p      := g.M.Procs[cast(s64) ref];
-    callee := g.Out.Procs[cast(s64) lref];
+    callee := LIR.procAt(g.Out, lref);
     lp, w  := LIR.addProc(g.Out, name(g, "seam.%.value", p.Name), callee.Sig, .Internal);
     HM.set(g.ColdWrappers, ref, w);
     lp.ParamNames = seamParamNames(g, p.Type);
     LIR.makeBody(g.Out, lp);
-    sig  := g.Out.Sigs[cast(s64) callee.Sig];
+    sig  := LIR.sigAt(g.Out, callee.Sig).*;
     args := newArray(sig.Params.Count + 1, LIR.Value, g.ScratchAlloc);
     args[0] = LIR.valProc(lref);
     for i: 0..<sig.Params.Count  args[i + 1] = LIR.valReg(LIR.paramReg(i));

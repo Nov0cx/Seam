@@ -379,6 +379,7 @@ Module :: struct #no_copy {
     Procs:   [..] *Proc;
     Globals: [..] GlobalInfo;
     Sigs:    [..] Sig;
+    Arenas:  [..] *Arena; // arenas of other threads that hold data of the module
 }
 
 init :: (m: *Module, file: *Source.SourceFile = null, allocator := context.Allocator) {
@@ -390,10 +391,12 @@ init :: (m: *Module, file: *Source.SourceFile = null, allocator := context.Alloc
     m.Procs.Allocator   = a;
     m.Globals.Allocator = a;
     m.Sigs.Allocator    = a;
+    m.Arenas.Allocator  = a;
 }
 
 destroy :: (m: *Module) {
     if m == null  return;
+    for a: m.Arenas  arenaFree(a);
     arenaFree(*m.Arena);
 }
 
@@ -430,8 +433,33 @@ addProc :: (m: *Module, name: string, sig: SigRef, linkage: Linkage) -> *Proc, P
 }
 
 // One register for each parameter and the entry block.
+// Element r of the signatures, without a read of the Count of the list: workers that add to a list
+// that Codegen reserved write its Count and never move its storage. Do not use it for an index that
+// the caller did not get from the list.
+sigAt :: (m: *Module, r: SigRef) -> *Sig {
+    data := cast(*u8) (cast(*RawArray) *m.Sigs).Data;
+    return cast(*Sig) (data + cast(s64) r * sizeOf(Sig));
+}
+
+// Like sigAt, for the procedures.
+procAt :: (m: *Module, r: ProcRef) -> *Proc {
+    data := cast(*u8) (cast(*RawArray) *m.Procs).Data;
+    return (cast(**Proc) (data + cast(s64) r * sizeOf(*Proc))).*;
+}
+
+// Like makeBody; the data that the body adds to p comes from allocator, so threads that make
+// different procedures do not share an allocator.
+makeBodyIn :: (m: *Module, p: *Proc, allocator: Allocator) {
+    p.Slots.Allocator     = allocator;
+    p.Scopes.Allocator    = allocator;
+    p.DebugVars.Allocator = allocator;
+    p.Blocks.Allocator    = allocator;
+    p.RegTypes.Allocator  = allocator;
+    makeBody(m, p);
+}
+
 makeBody :: (m: *Module, p: *Proc) {
-    for param: m.Sigs[cast(s64) p.Sig].Params {
+    for param: sigAt(m, p.Sig).Params {
         arrayAdd(*p.RegTypes, param.Type);
     }
     addBlock(p);
@@ -499,7 +527,7 @@ emit :: (m: *Module, p: *Proc, b: BlockId, instr: Instr) -> Reg {
     i.NDst = 0;
     first := cast(Reg) p.RegTypes.Count;
     if i.Op == .Call {
-        results := m.Sigs[cast(s64) i.Sig].Results;
+        results := sigAt(m, i.Sig).Results;
         for t: results  arrayAdd(*p.RegTypes, t);
         i.NDst = cast(u8) results.Count;
     } else if i.Op == .AtomicCmpxchg {

@@ -1,0 +1,171 @@
+// Canonical order of the Lowered IR (Apache 2.0 license, see LICENSE).
+//
+// Workers add signatures, procedures and globals to the module in an order that depends on the
+// threads. canonicalize sorts what they added by a key of the content and renumbers every reference,
+// so the module is the same for each number of threads.
+
+// Sorts idx, a list of indices, by less(a, b, data). The sort is stable.
+sortIndices :: (idx: [] s64, less: (a: s64, b: s64, data: *void) -> bool, data: *void, allocator: Allocator) {
+    n := idx.Count;
+    tmp := newArray(n, s64, allocator);
+    width: s64 = 1;
+    src := idx;
+    dst := tmp;
+    for width < n {
+        lo: s64 = 0;
+        for lo < n {
+            mid := lo + width;
+            if mid > n  mid = n;
+            hi := lo + 2 * width;
+            if hi > n  hi = n;
+            i := lo;
+            j := mid;
+            k := lo;
+            for i < mid && j < hi {
+                if less(src[j], src[i], data) {
+                    dst[k] = src[j];
+                    j += 1;
+                } else {
+                    dst[k] = src[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            for i < mid {
+                dst[k] = src[i];
+                i += 1;
+                k += 1;
+            }
+            for j < hi {
+                dst[k] = src[j];
+                j += 1;
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        swap := src;
+        src = dst;
+        dst = swap;
+        width *= 2;
+    }
+    if src.Data != idx.Data {
+        for i: 0..<n  idx[i] = src[i];
+    }
+}
+
+CanonData :: struct {
+    Out: *LIR.Module;
+}
+
+sigLess :: (a: s64, b: s64, data: *void) -> bool {
+    out := cast(*CanonData) data;
+    x := out.Out.Sigs[a];
+    y := out.Out.Sigs[b];
+    if x.Conv != y.Conv  return cast(s64) x.Conv < cast(s64) y.Conv;
+    if x.Variadic != y.Variadic  return !x.Variadic;
+    if x.ResultAttrs != y.ResultAttrs  return cast(s64) x.ResultAttrs < cast(s64) y.ResultAttrs;
+    if x.Params.Count != y.Params.Count  return x.Params.Count < y.Params.Count;
+    for p, i: x.Params {
+        q := y.Params[i];
+        if p.Type.Kind != q.Type.Kind  return cast(s64) p.Type.Kind < cast(s64) q.Type.Kind;
+        if p.Type.Bits != q.Type.Bits  return p.Type.Bits < q.Type.Bits;
+        if p.Attrs != q.Attrs  return cast(s64) p.Attrs < cast(s64) q.Attrs;
+        if p.MemSize != q.MemSize  return p.MemSize < q.MemSize;
+        if p.MemAlign != q.MemAlign  return p.MemAlign < q.MemAlign;
+    }
+    if x.Results.Count != y.Results.Count  return x.Results.Count < y.Results.Count;
+    for r, i: x.Results {
+        s := y.Results[i];
+        if r.Kind != s.Kind  return cast(s64) r.Kind < cast(s64) s.Kind;
+        if r.Bits != s.Bits  return r.Bits < s.Bits;
+    }
+    return false;
+}
+
+nameLess :: (a: string, b: string) -> bool {
+    if a.Count != b.Count  return a.Count < b.Count;
+    return a < b;
+}
+
+procLess :: (a: s64, b: s64, data: *void) -> bool {
+    out := cast(*CanonData) data;
+    return nameLess(out.Out.Procs[a].Name, out.Out.Procs[b].Name);
+}
+
+globalLess :: (a: s64, b: s64, data: *void) -> bool {
+    out := cast(*CanonData) data;
+    return nameLess(out.Out.Globals[a].Name, out.Out.Globals[b].Name);
+}
+
+// Puts the signatures, procedures and globals after the first base.Sigs, base.Procs and
+// base.Globals ones in the order of their names or content, and renumbers the references.
+canonicalize :: (g: *Gen, base: Counts) {
+    out := g.Out;
+    a   := g.ScratchAlloc;
+    cd  := CanonData.{ out };
+
+    nS := out.Sigs.Count;
+    nP := out.Procs.Count;
+    nG := out.Globals.Count;
+
+    sigOrder  := sortedTail(base.Sigs, nS, sigLess, *cd, a);
+    procOrder := sortedTail(base.Procs, nP, procLess, *cd, a);
+    globOrder := sortedTail(base.Globals, nG, globalLess, *cd, a);
+
+    sigMap  := newArray(nS, LIR.SigRef, a);
+    procMap := newArray(nP, LIR.ProcRef, a);
+    globMap := newArray(nG, LIR.Global, a);
+    for i: 0..<base.Sigs     sigMap[i]  = cast(LIR.SigRef) i;
+    for i: 0..<base.Procs    procMap[i] = cast(LIR.ProcRef) i;
+    for i: 0..<base.Globals  globMap[i] = cast(LIR.Global) i;
+    for old, k: sigOrder   sigMap[old]  = cast(LIR.SigRef) (base.Sigs + k);
+    for old, k: procOrder  procMap[old] = cast(LIR.ProcRef) (base.Procs + k);
+    for old, k: globOrder  globMap[old] = cast(LIR.Global) (base.Globals + k);
+
+    sigs    := newArray(nS - base.Sigs, LIR.Sig, a);
+    procs   := newArray(nP - base.Procs, *LIR.Proc, a);
+    globals := newArray(nG - base.Globals, LIR.GlobalInfo, a);
+    for old, k: sigOrder   sigs[k]    = out.Sigs[old];
+    for old, k: procOrder  procs[k]   = out.Procs[old];
+    for old, k: globOrder  globals[k] = out.Globals[old];
+    for k: 0..<sigs.Count     out.Sigs[base.Sigs + k]       = sigs[k];
+    for k: 0..<procs.Count    out.Procs[base.Procs + k]     = procs[k];
+    for k: 0..<globals.Count  out.Globals[base.Globals + k] = globals[k];
+
+    for p: out.Procs {
+        p.Sig = sigMap[cast(s64) p.Sig];
+        for s, si: p.Scopes {
+            if s.Inlined != null && s.Inlined.HasCallee  p.Scopes[si].Inlined.Callee = procMap[cast(s64) s.Inlined.Callee];
+        }
+        for b, bi: p.Blocks {
+            for k: 0..<b.Instrs.Count {
+                ins := *p.Blocks[bi].Instrs[k];
+                if ins.Op == .Call  ins.Sig = sigMap[cast(s64) ins.Sig];
+                for v, ai: ins.Args {
+                    if v.Kind == .Global {
+                        ins.Args[ai] = LIR.valGlobal(globMap[cast(s64) v.GlobalVal]);
+                    } else if v.Kind == .ProcRef {
+                        ins.Args[ai] = LIR.valProc(procMap[cast(s64) v.ProcVal]);
+                    }
+                }
+            }
+        }
+    }
+    for gl, gi: out.Globals {
+        for r, ri: gl.Relocs {
+            if r.Target.Kind == .Global {
+                out.Globals[gi].Relocs[ri].Target = LIR.valGlobal(globMap[cast(s64) r.Target.GlobalVal]);
+            } else if r.Target.Kind == .ProcRef {
+                out.Globals[gi].Relocs[ri].Target = LIR.valProc(procMap[cast(s64) r.Target.ProcVal]);
+            }
+        }
+    }
+}
+
+// The indices lo..<hi in the order of less.
+sortedTail :: (lo: s64, hi: s64, less: (a: s64, b: s64, data: *void) -> bool, data: *void, allocator: Allocator) -> [] s64 {
+    idx := newArray(hi - lo, s64, allocator);
+    for i: 0..<idx.Count  idx[i] = lo + i;
+    sortIndices(idx, less, data, allocator);
+    return idx;
+}
