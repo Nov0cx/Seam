@@ -1,0 +1,1285 @@
+// Deterministic generator of valid Seam programs for differential fuzzing (Apache 2.0 license, see LICENSE).
+// The same seed and options give the same program as the Odin generator of the bootstrap compiler.
+
+GenOptions :: struct {
+    AllowTraps: bool; // allow occasional runtime traps (division by zero, bounds, shift, slice)
+    MaxProcs:   s64;  // 0 uses 4
+    MaxStmts:   s64;  // 0 uses 8
+}
+
+// SplitMix64, so that a seed gives the same program on every host.
+Rng :: struct {
+    State: u64;
+}
+
+rngInit :: (seed: u64) -> Rng {
+    return .{ State = ifx seed == 0 then 0x9E3779B97F4A7C15 else seed };
+}
+
+rngU64 :: (r: *Rng) -> u64 {
+    r.State += 0x9E3779B97F4A7C15;
+    z := r.State;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+// A number in 0..<n. It draws no number when n is 1 or less.
+rngInt :: (r: *Rng, n: s64) -> s64 {
+    if n <= 1  return 0;
+    return cast(s64) (rngU64(r) % cast(u64) n);
+}
+
+rngBool :: (r: *Rng, num: s64, den: s64) -> bool {
+    return rngInt(r, den) < num;
+}
+
+// Generates a self-contained program from seed. The text is allocated with allocator.
+generateProgram :: (seed: u64, opts: GenOptions, allocator: Allocator) -> string {
+    g: Gen;
+    g.Rng = rngInit(seed);
+    g.Opts = opts;
+    g.CurProcIdx = -1;
+    if g.Opts.MaxProcs <= 0  g.Opts.MaxProcs = 4;
+    if g.Opts.MaxStmts <= 0  g.Opts.MaxStmts = 8;
+    builderInit(*g.B, 4096, allocator);
+    result := "";
+    withTempMark {
+        g.Globals.Allocator = TEMP;
+        g.Procs.Allocator = TEMP;
+        g.Locals.Allocator = TEMP;
+        print(*g.B, "// Generated differential fuzz program (seed=%)\n", seed);
+        w(*g, "#import \"Core\";\n\n");
+        emitTypes(*g);
+        emitGlobals(*g);
+        emitProcs(*g);
+        emitMain(*g);
+        result = builderStringView(*g.B);
+    }
+    return result;
+}
+
+#scope_file
+
+TypeKind :: enum u8 {
+    S8;
+    S16;
+    S32;
+    S64;
+    U8;
+    U16;
+    U32;
+    U64;
+    F32;
+    F64;
+    Bool;
+    String;
+    Enum0;
+    StructSmall; // 8 bytes or less
+    StructMed;   // 9 to 16 bytes
+    StructLarge; // more than 16 bytes
+    ArrS64;      // [4] s64
+    ArrS32;      // [4] s32
+    ArrU8;       // [4] u8
+    SliceS64;    // [] s64
+    PtrS64;      // *s64
+    PtrS32;      // *s32
+}
+
+FieldInfo :: struct {
+    Name: string;
+    Kind: TypeKind;
+}
+
+StructInfo :: struct {
+    Name:   string;
+    Kind:   TypeKind;
+    Fields: [] FieldInfo;
+}
+
+VarInfo :: struct {
+    Name:    string;
+    Kind:    TypeKind;
+    Mutable: bool;
+    IsPtr:   bool; // pointer to a scalar local or parameter
+}
+
+ProcModifier :: enum u8 {
+    None;
+    ForceInline;
+    Cold;
+}
+
+ProcInfo :: struct {
+    Name:     string;
+    Params:   [] VarInfo;
+    Results:  [] TypeKind;
+    Modifier: ProcModifier;
+}
+
+Gen :: struct {
+    Rng:        Rng;
+    Opts:       GenOptions;
+    B:          StringBuilder;
+    Indent:     s64;
+    NextVar:    s64;
+    Structs:    [3] StructInfo;
+    Globals:    [..] VarInfo;
+    Procs:      [..] ProcInfo;
+    Locals:     [..] VarInfo;
+    CurProcIdx: s64;
+}
+
+w :: (g: *Gen, text: string) {
+    builderAppend(*g.B, text);
+}
+
+// One of the words of the text, which has single spaces between them.
+pickStr :: (r: *Rng, words: string) -> string {
+    items := Strings.splitAll(words, " ", TEMP);
+    return items[rngInt(r, items.Count)];
+}
+
+pickKind :: (r: *Rng, items: [] TypeKind) -> TypeKind {
+    return items[rngInt(r, items.Count)];
+}
+
+typeName :: (k: TypeKind) -> string {
+    if k == {
+        case .S8;          return "s8";
+        case .S16;         return "s16";
+        case .S32;         return "s32";
+        case .S64;         return "s64";
+        case .U8;          return "u8";
+        case .U16;         return "u16";
+        case .U32;         return "u32";
+        case .U64;         return "u64";
+        case .F32;         return "f32";
+        case .F64;         return "f64";
+        case .Bool;        return "bool";
+        case .String;      return "string";
+        case .Enum0;       return "Kind";
+        case .StructSmall; return "Small";
+        case .StructMed;   return "Med";
+        case .StructLarge; return "Large";
+        case .ArrS64;      return "[4] s64";
+        case .ArrS32;      return "[4] s32";
+        case .ArrU8;       return "[4] u8";
+        case .SliceS64;    return "[] s64";
+        case .PtrS64;      return "*s64";
+        case .PtrS32;      return "*s32";
+    }
+    return "s64";
+}
+
+isSignedInt :: (k: TypeKind) -> bool {
+    return k == .S8 || k == .S16 || k == .S32 || k == .S64;
+}
+
+isUnsignedInt :: (k: TypeKind) -> bool {
+    return k == .U8 || k == .U16 || k == .U32 || k == .U64;
+}
+
+isInt :: (k: TypeKind) -> bool {
+    return isSignedInt(k) || isUnsignedInt(k);
+}
+
+isFloat :: (k: TypeKind) -> bool {
+    return k == .F32 || k == .F64;
+}
+
+intBits :: (k: TypeKind) -> s64 {
+    if k == .S8 || k == .U8   return 8;
+    if k == .S16 || k == .U16 return 16;
+    if k == .S32 || k == .U32 return 32;
+    return 64;
+}
+
+isStruct :: (k: TypeKind) -> bool {
+    return k == .StructSmall || k == .StructMed || k == .StructLarge;
+}
+
+structInfoFor :: (g: *Gen, k: TypeKind) -> StructInfo {
+    if k == .StructMed    return g.Structs[1];
+    if k == .StructLarge  return g.Structs[2];
+    return g.Structs[0];
+}
+
+randIntType :: (r: *Rng) -> TypeKind {
+    items := [8] TypeKind.[ .S8, .S16, .S32, .S64, .U8, .U16, .U32, .U64 ];
+    return pickKind(r, items[0..<8]);
+}
+
+randScalarType :: (r: *Rng) -> TypeKind {
+    items := [13] TypeKind.[ .S8, .S16, .S32, .S64, .U8, .U16, .U32, .U64, .F32, .F64, .Bool, .String, .Enum0 ];
+    return pickKind(r, items[0..<13]);
+}
+
+randValueType :: (r: *Rng) -> TypeKind {
+    items := [16] TypeKind.[ .S8, .S16, .S32, .S64, .U8, .U16, .U32, .U64, .F32, .F64, .Bool, .String, .Enum0, .StructSmall, .StructMed, .StructLarge ];
+    return pickKind(r, items[0..<16]);
+}
+
+writeIndent :: (g: *Gen) {
+    for i: 0..<g.Indent  w(g, "    ");
+}
+
+fieldsOf :: (a: FieldInfo, b: FieldInfo, c: FieldInfo, d: FieldInfo, e: FieldInfo, count: s64) -> [] FieldInfo {
+    res := newArray(count, FieldInfo, TEMP);
+    all := [5] FieldInfo.[ a, b, c, d, e ];
+    for i: 0..<count  res[i] = all[i];
+    return res;
+}
+
+fi :: (name: string, kind: TypeKind) -> FieldInfo {
+    return .{ Name = name, Kind = kind };
+}
+
+smallVariant :: (i: s64) -> [] FieldInfo {
+    none := fi("", .S8);
+    if i == 0  return fieldsOf(fi("A", .S8), fi("B", .U16), fi("C", .Bool), none, none, 3);
+    if i == 1  return fieldsOf(fi("A", .S32), fi("B", .U8), none, none, none, 2);
+    return fieldsOf(fi("A", .F32), fi("B", .S16), fi("C", .Enum0), none, none, 3);
+}
+
+medVariant :: (i: s64) -> [] FieldInfo {
+    none := fi("", .S8);
+    if i == 0  return fieldsOf(fi("X", .S64), fi("Y", .F32), fi("Z", .S16), none, none, 3);
+    if i == 1  return fieldsOf(fi("X", .F64), fi("Y", .U32), fi("Z", .Bool), none, none, 3);
+    return fieldsOf(fi("X", .S32), fi("Y", .S64), none, none, none, 2);
+}
+
+largeVariant :: (i: s64) -> [] FieldInfo {
+    none := fi("", .S8);
+    if i == 0  return fieldsOf(fi("A", .S64), fi("B", .F64), fi("C", .S32), fi("D", .U64), none, 4);
+    if i == 1  return fieldsOf(fi("A", .U64), fi("B", .S32), fi("C", .F32), fi("D", .S64), fi("E", .U8), 5);
+    return fieldsOf(fi("A", .S64), fi("B", .S64), fi("C", .S64), fi("D", .Enum0), none, 4);
+}
+
+emitTypes :: (g: *Gen) {
+    w(g, "Kind :: enum u8 {\n    A;\n    B;\n    C;\n    D;\n}\n\n");
+
+    g.Structs[0] = .{ Name = "Small", Kind = .StructSmall, Fields = smallVariant(rngInt(*g.Rng, 3)) };
+    g.Structs[1] = .{ Name = "Med", Kind = .StructMed, Fields = medVariant(rngInt(*g.Rng, 3)) };
+    g.Structs[2] = .{ Name = "Large", Kind = .StructLarge, Fields = largeVariant(rngInt(*g.Rng, 3)) };
+
+    for i: 0..<3 {
+        s := g.Structs[i];
+        print(*g.B, "% :: struct {\n", s.Name);
+        for f: s.Fields  print(*g.B, "    %: %;\n", f.Name, typeName(f.Kind));
+        w(g, "}\n\n");
+    }
+}
+
+emitGlobals :: (g: *Gen) {
+    arrayAdd(*g.Globals, VarInfo.{ Name = "gAcc", Kind = .S64, Mutable = true });
+    arrayAdd(*g.Globals, VarInfo.{ Name = "gS32", Kind = .S32, Mutable = true });
+    arrayAdd(*g.Globals, VarInfo.{ Name = "gU32", Kind = .U32, Mutable = true });
+    arrayAdd(*g.Globals, VarInfo.{ Name = "gArr", Kind = .ArrS64, Mutable = true });
+
+    w(g, "gZ: s64 = 0;\n");
+    a := rngInt(*g.Rng, 19) - 9;
+    print(*g.B, "gAcc: s64 = %;\n", a);
+    a = rngInt(*g.Rng, 19) - 9;
+    print(*g.B, "gS32: s32 = %;\n", a);
+    a = rngInt(*g.Rng, 100);
+    print(*g.B, "gU32: u32 = %;\n", a);
+    e0 := rngInt(*g.Rng, 21) - 10;
+    e1 := rngInt(*g.Rng, 21) - 10;
+    e2 := rngInt(*g.Rng, 21) - 10;
+    e3 := rngInt(*g.Rng, 21) - 10;
+    print(*g.B, "gArr: [4] s64 = .[%, %, %, %];\n\n", e0, e1, e2, e3);
+}
+
+sameResults :: (a: [] TypeKind, b: [] TypeKind) -> bool {
+    if a.Count != b.Count  return false;
+    for i: 0..<a.Count  if a[i] != b[i]  return false;
+    return true;
+}
+
+sameParams :: (a: [] VarInfo, b: [] VarInfo) -> bool {
+    if a.Count != b.Count  return false;
+    for i: 0..<a.Count  if a[i].Kind != b[i].Kind || a[i].IsPtr != b[i].IsPtr  return false;
+    return true;
+}
+
+writeResults :: (g: *Gen, results: [] TypeKind) {
+    if results.Count == 0  return;
+    w(g, " -> ");
+    for rk, j: results {
+        if j > 0  w(g, ", ");
+        w(g, typeName(rk));
+    }
+}
+
+writeParams :: (g: *Gen, params: [] VarInfo) {
+    for param, j: params {
+        if j > 0  w(g, ", ");
+        print(*g.B, "%: %", param.Name, typeName(param.Kind));
+    }
+}
+
+emitProcs :: (g: *Gen) {
+    maxProcs := g.Opts.MaxProcs - 1;
+    if maxProcs < 1  maxProcs = 1;
+    numProcs := 2 + rngInt(*g.Rng, maxProcs);
+    // The signatures come first, so that later procedures can call earlier ones.
+    for i: 0..<numProcs {
+        pname := tprint("fn%", i);
+        nparams := 1 + rngInt(*g.Rng, 4);
+        params := newArray(nparams, VarInfo, TEMP);
+        for j: 0..<nparams {
+            pk: TypeKind;
+            r := rngInt(*g.Rng, 12);
+            if r < 6 {
+                pk = randScalarType(*g.Rng);
+            } else if r == 6 {
+                pk = .StructSmall;
+            } else if r == 7 {
+                pk = .StructMed;
+            } else if r == 8 {
+                pk = .StructLarge;
+            } else if r == 9 {
+                pk = .SliceS64;
+            } else if r == 10 {
+                pk = .PtrS64;
+            } else {
+                pk = .PtrS32;
+            }
+            params[j] = .{
+                Name    = tprint("p%", j),
+                Kind    = pk,
+                Mutable = true,
+                IsPtr   = pk == .PtrS64 || pk == .PtrS32,
+            };
+        }
+
+        // 0, 1, 2 or 3 results.
+        nresRoll := rngInt(*g.Rng, 10);
+        nres: s64 = 1;
+        if nresRoll == 0 {
+            nres = 0;
+        } else if nresRoll >= 6 && nresRoll <= 8 {
+            nres = 2;
+        } else if nresRoll == 9 {
+            nres = 3;
+        }
+        results := newArray(nres, TypeKind, TEMP);
+        for j: 0..<nres  results[j] = randValueType(*g.Rng);
+
+        mod := ProcModifier.None;
+        modRoll := rngInt(*g.Rng, 10);
+        if modRoll == 0 {
+            mod = .ForceInline;
+        } else if modRoll == 1 {
+            mod = .Cold;
+        }
+
+        arrayAdd(*g.Procs, ProcInfo.{ Name = pname, Params = params, Results = results, Modifier = mod });
+    }
+
+    for idx: 0..<g.Procs.Count {
+        p := g.Procs[idx];
+        g.CurProcIdx = idx;
+        g.Locals.Count = 0;
+        g.NextVar = 0;
+
+        print(*g.B, "% :: (", p.Name);
+        for param: p.Params  arrayAdd(*g.Locals, param);
+        writeParams(g, p.Params);
+        w(g, ")");
+        writeResults(g, p.Results);
+        if p.Modifier == {
+            case .ForceInline; w(g, " #force_inline");
+            case .Cold;        w(g, " #cold");
+        }
+        w(g, " {\n");
+        g.Indent = 1;
+
+        // Local arrays, so that array and slice operations always have targets.
+        emitLocalDecl(g, .ArrS64);
+        if rngBool(*g.Rng, 1, 2)  emitLocalDecl(g, .ArrU8);
+
+        maxStmts := g.Opts.MaxStmts - 2;
+        if maxStmts < 1  maxStmts = 1;
+        nstmts := 2 + rngInt(*g.Rng, maxStmts);
+        for i: 0..<nstmts  emitStmt(g, 0, false, p.Results);
+
+        // A #tail call to an earlier procedure with the same results. Not in a #cold procedure, because LLVM
+        // does not allow coldcc musttail.
+        emittedTail := false;
+        if p.Modifier != .Cold && rngBool(*g.Rng, 1, 3) {
+            prevIdx := idx - 1;
+            for prevIdx >= 0 {
+                prev := g.Procs[prevIdx];
+                if prev.Modifier == .None && sameResults(prev.Results, p.Results) && sameParams(prev.Params, p.Params) {
+                    writeIndent(g);
+                    if p.Results.Count > 0 {
+                        w(g, "return #tail ");
+                    } else {
+                        w(g, "#tail ");
+                    }
+                    emitCall(g, prevIdx, 1);
+                    w(g, ";\n");
+                    emittedTail = true;
+                    break;
+                }
+                prevIdx -= 1;
+            }
+        }
+
+        if !emittedTail && p.Results.Count > 0  emitReturn(g, p.Results);
+        g.Indent = 0;
+        w(g, "}\n\n");
+    }
+}
+
+emitMain :: (g: *Gen) {
+    g.CurProcIdx = g.Procs.Count;
+    g.Locals.Count = 0;
+    g.NextVar = 0;
+
+    w(g, "main :: () {\n");
+    g.Indent = 1;
+
+    emitLocalDecl(g, .S64);
+    emitLocalDecl(g, .S32);
+    emitLocalDecl(g, .ArrS64);
+    emitLocalDecl(g, .ArrS32);
+    emitLocalDecl(g, .ArrU8);
+    emitLocalDecl(g, .StructSmall);
+    emitLocalDecl(g, .StructMed);
+    emitLocalDecl(g, .StructLarge);
+
+    // Calls each procedure once and prints the results.
+    for idx: 0..<g.Procs.Count {
+        p := g.Procs[idx];
+        writeIndent(g);
+        if p.Results.Count == 0 {
+            emitCall(g, idx, 1);
+            w(g, ";\n");
+        } else {
+            resNames := newArray(p.Results.Count, string, TEMP);
+            for j: 0..<p.Results.Count {
+                vname := tprint("r%_%", idx, j);
+                resNames[j] = vname;
+                if j > 0  w(g, ", ");
+                w(g, vname);
+            }
+            w(g, " := ");
+            emitCall(g, idx, 1);
+            w(g, ";\n");
+            for rk, j: p.Results {
+                arrayAdd(*g.Locals, VarInfo.{ Name = resNames[j], Kind = rk, Mutable = true });
+                emitPrintValue(g, resNames[j], rk);
+            }
+        }
+    }
+
+    // An indirect call through a procedure variable.
+    for idx: 0..<g.Procs.Count {
+        p := g.Procs[idx];
+        if p.Modifier != .None  continue;
+        writeIndent(g);
+        w(g, "fp: (");
+        writeParams(g, p.Params);
+        w(g, ")");
+        writeResults(g, p.Results);
+        print(*g.B, " = %;\n", p.Name);
+        writeIndent(g);
+        if p.Results.Count == 0 {
+            emitCallByName(g, "fp", p.Params, 1);
+            w(g, ";\n");
+        } else {
+            for j: 0..<p.Results.Count {
+                if j > 0  w(g, ", ");
+                print(*g.B, "ir%", j);
+            }
+            w(g, " := ");
+            emitCallByName(g, "fp", p.Params, 1);
+            w(g, ";\n");
+            for rk, j: p.Results  emitPrintValue(g, tprint("ir%", j), rk);
+        }
+        break;
+    }
+
+    nstmts := 3 + rngInt(*g.Rng, g.Opts.MaxStmts);
+    noResults: [] TypeKind;
+    for i: 0..<nstmts  emitStmt(g, 0, false, noResults);
+
+    writeIndent(g);
+    w(g, "print(\"END % % % [% % % %]\\n\", gAcc, gS32, gU32, gArr[0], gArr[1], gArr[2], gArr[3]);\n");
+
+    g.Indent = 0;
+    w(g, "}\n");
+}
+
+emitLocalDecl :: (g: *Gen, k: TypeKind) {
+    vname := tprint("v%", g.NextVar);
+    g.NextVar += 1;
+    writeIndent(g);
+    if rngBool(*g.Rng, 1, 5) {
+        print(*g.B, "%: %;\n", vname, typeName(k));
+    } else {
+        print(*g.B, "%: % = ", vname, typeName(k));
+        emitExpr(g, k, 2);
+        w(g, ";\n");
+    }
+    arrayAdd(*g.Locals, VarInfo.{ Name = vname, Kind = k, Mutable = true });
+}
+
+emitPrintValue :: (g: *Gen, expr: string, k: TypeKind) {
+    if isStruct(k) {
+        si := structInfoFor(g, k);
+        writeIndent(g);
+        print(*g.B, "print(\"%(", si.Name);
+        for i: 0..<si.Fields.Count {
+            if i > 0  w(g, ",");
+            w(g, "%");
+        }
+        w(g, ")\\n\"");
+        for f: si.Fields  print(*g.B, ", %.%", expr, f.Name);
+        w(g, ");\n");
+        return;
+    }
+    writeIndent(g);
+    w(g, "print(\"%\\n\", ");
+    w(g, expr);
+    w(g, ");\n");
+}
+
+emitReturn :: (g: *Gen, results: [] TypeKind) {
+    writeIndent(g);
+    w(g, "return");
+    if results.Count > 0 {
+        w(g, " ");
+        for rk, j: results {
+            if j > 0  w(g, ", ");
+            emitExpr(g, rk, 2);
+        }
+    }
+    w(g, ";\n");
+}
+
+emitStmt :: (g: *Gen, depth: s64, inLoop: bool, retTypes: [] TypeKind) {
+    maxDepth: s64 = 2;
+    choice := rngInt(*g.Rng, ifx depth >= maxDepth then 7 else 13);
+
+    if choice == {
+        case 0;
+            k := randValueType(*g.Rng);
+            emitLocalDecl(g, k);
+        case 1, 2;
+            emitAssignment(g);
+        case 3;
+            writeIndent(g);
+            w(g, "gAcc += ");
+            emitExpr(g, .S64, 2);
+            w(g, ";\n");
+        case 4;
+            kk := ifx rngBool(*g.Rng, 1, 2) then TypeKind.S64 else TypeKind.S32;
+            target, found := findMutableVar(g, kk);
+            if found {
+                pname := tprint("ptr%", g.NextVar);
+                g.NextVar += 1;
+                writeIndent(g);
+                print(*g.B, "% := *%;\n", pname, target.Name);
+                writeIndent(g);
+                print(*g.B, "%.* = ", pname);
+                emitExpr(g, target.Kind, 1);
+                w(g, ";\n");
+            } else {
+                emitAssignment(g);
+            }
+        case 5;
+            writeIndent(g);
+            tag := rngInt(*g.Rng, 100);
+            if rngBool(*g.Rng, 1, 2) {
+                n := rngInt(*g.Rng, 11) - 5;
+                print(*g.B, "defer gAcc += %;\n", n);
+            } else {
+                print(*g.B, "defer print(\"d%;\\n\");\n", tag);
+            }
+        case 6;
+            k := randScalarType(*g.Rng);
+            writeIndent(g);
+            w(g, "print(\"%\\n\", ");
+            emitExpr(g, k, 2);
+            w(g, ");\n");
+        case 7;
+            savedLen := g.Locals.Count;
+            writeIndent(g);
+            w(g, "if ");
+            hint := rngInt(*g.Rng, 5);
+            if hint == 0 {
+                w(g, "#likely ");
+            } else if hint == 1 {
+                w(g, "#unlikely ");
+            }
+            emitExpr(g, .Bool, 2);
+            w(g, " {\n");
+            g.Indent += 1;
+            n1 := 1 + rngInt(*g.Rng, 2);
+            for i: 0..<n1  emitStmt(g, depth + 1, inLoop, retTypes);
+            if inLoop && rngBool(*g.Rng, 1, 4) {
+                writeIndent(g);
+                w(g, ifx rngBool(*g.Rng, 1, 2) then "break;\n" else "continue;\n");
+            } else if retTypes.Count > 0 && rngBool(*g.Rng, 1, 5) {
+                emitReturn(g, retTypes);
+            }
+            g.Indent -= 1;
+            g.Locals.Count = savedLen;
+            if rngBool(*g.Rng, 2, 3) {
+                writeIndent(g);
+                w(g, "} else {\n");
+                g.Indent += 1;
+                n2 := 1 + rngInt(*g.Rng, 2);
+                for i: 0..<n2  emitStmt(g, depth + 1, inLoop, retTypes);
+                g.Indent -= 1;
+                g.Locals.Count = savedLen;
+            }
+            writeIndent(g);
+            w(g, "}\n");
+        case 8;
+            emitSwitchStmt(g, depth, inLoop, retTypes);
+        case 9, 10;
+            emitForStmt(g, depth, retTypes);
+        case 11;
+            emitSliceStmt(g);
+        case 12;
+            if g.CurProcIdx > 0 {
+                calleeIdx := rngInt(*g.Rng, g.CurProcIdx);
+                callee := g.Procs[calleeIdx];
+                writeIndent(g);
+                if callee.Results.Count == 0 {
+                    emitCall(g, calleeIdx, 1);
+                    w(g, ";\n");
+                } else {
+                    newNames := newArray(callee.Results.Count, string, TEMP);
+                    for j: 0..<callee.Results.Count {
+                        vname := tprint("v%", g.NextVar);
+                        g.NextVar += 1;
+                        newNames[j] = vname;
+                        if j > 0  w(g, ", ");
+                        w(g, vname);
+                    }
+                    w(g, " := ");
+                    emitCall(g, calleeIdx, 1);
+                    w(g, ";\n");
+                    for j: 0..<callee.Results.Count {
+                        arrayAdd(*g.Locals, VarInfo.{ Name = newNames[j], Kind = callee.Results[j], Mutable = true });
+                    }
+                }
+            } else {
+                emitAssignment(g);
+            }
+    }
+}
+
+emitSwitchStmt :: (g: *Gen, depth: s64, inLoop: bool, retTypes: [] TypeKind) {
+    savedLen := g.Locals.Count;
+    if rngBool(*g.Rng, 1, 2) {
+        writeIndent(g);
+        w(g, "if #complete ");
+        emitExpr(g, .Enum0, 1);
+        w(g, " == {\n");
+        g.Indent += 1;
+        variants := [4] string.[ ".A", ".B", ".C", ".D" ];
+        for variant: variants {
+            writeIndent(g);
+            print(*g.B, "case %;\n", variant);
+            g.Indent += 1;
+            emitStmt(g, depth + 1, inLoop, retTypes);
+            g.Indent -= 1;
+            g.Locals.Count = savedLen;
+        }
+        g.Indent -= 1;
+        writeIndent(g);
+        w(g, "}\n");
+    } else {
+        writeIndent(g);
+        w(g, "if (");
+        emitExpr(g, .S32, 1);
+        w(g, " & 3) == {\n");
+        g.Indent += 1;
+        writeIndent(g);
+        w(g, "case 0;\n");
+        g.Indent += 1;
+        emitStmt(g, depth + 1, inLoop, retTypes);
+        g.Indent -= 1;
+        g.Locals.Count = savedLen;
+
+        writeIndent(g);
+        w(g, "case 1, 2;\n");
+        g.Indent += 1;
+        emitStmt(g, depth + 1, inLoop, retTypes);
+        g.Indent -= 1;
+        g.Locals.Count = savedLen;
+
+        writeIndent(g);
+        w(g, "case;\n");
+        g.Indent += 1;
+        emitStmt(g, depth + 1, inLoop, retTypes);
+        g.Indent -= 1;
+        g.Locals.Count = savedLen;
+
+        g.Indent -= 1;
+        writeIndent(g);
+        w(g, "}\n");
+    }
+}
+
+emitForStmt :: (g: *Gen, depth: s64, retTypes: [] TypeKind) {
+    savedLen := g.Locals.Count;
+    form := rngInt(*g.Rng, 5);
+    iterName := tprint("i%", g.NextVar);
+    g.NextVar += 1;
+
+    if form == 0 {
+        n := 1 + rngInt(*g.Rng, 5);
+        writeIndent(g);
+        print(*g.B, "for %: 0..<% {\n", iterName, n);
+        arrayAdd(*g.Locals, VarInfo.{ Name = iterName, Kind = .S64, Mutable = false });
+    } else if form == 1 {
+        // An inclusive u8 range up to the maximum tests loops that do not wrap.
+        lo := 252 + rngInt(*g.Rng, 4);
+        writeIndent(g);
+        print(*g.B, "for %: cast(u8) %..=cast(u8) 255 {\n", iterName, lo);
+        arrayAdd(*g.Locals, VarInfo.{ Name = iterName, Kind = .U8, Mutable = false });
+    } else if form == 2 {
+        hi := 1 + rngInt(*g.Rng, 4);
+        writeIndent(g);
+        print(*g.B, "for < %: cast(u8) 0..=cast(u8) % {\n", iterName, hi);
+        arrayAdd(*g.Locals, VarInfo.{ Name = iterName, Kind = .U8, Mutable = false });
+    } else if form == 3 {
+        arr, found := findMutableVar(g, .ArrS64);
+        arrName := ifx found then arr.Name else "gArr";
+        writeIndent(g);
+        print(*g.B, "for * %: % {\n", iterName, arrName);
+        arrayAdd(*g.Locals, VarInfo.{ Name = iterName, Kind = .PtrS64, Mutable = false, IsPtr = true });
+    } else {
+        // A loop with a small fuel counter.
+        fuelName := tprint("f%", g.NextVar);
+        g.NextVar += 1;
+        writeIndent(g);
+        fuel := 1 + rngInt(*g.Rng, 5);
+        print(*g.B, "%: s32 = %;\n", fuelName, fuel);
+        writeIndent(g);
+        print(*g.B, "for % > 0 {\n", fuelName);
+        g.Indent += 1;
+        writeIndent(g);
+        print(*g.B, "% -= 1;\n", fuelName);
+        g.Indent -= 1;
+    }
+
+    g.Indent += 1;
+    bodyStmts := 1 + rngInt(*g.Rng, 2);
+    for i: 0..<bodyStmts  emitStmt(g, depth + 1, true, retTypes);
+    g.Indent -= 1;
+    g.Locals.Count = savedLen;
+    writeIndent(g);
+    w(g, "}\n");
+}
+
+emitSliceStmt :: (g: *Gen) {
+    arr, found := findMutableVar(g, .ArrS64);
+    arrName := ifx found then arr.Name else "gArr";
+    sname := tprint("sl%", g.NextVar);
+    g.NextVar += 1;
+
+    writeIndent(g);
+    if g.Opts.AllowTraps && rngBool(*g.Rng, 1, 25) {
+        // Runtime slice bounds that can trap.
+        loVar := tprint("lo%", g.NextVar);
+        hiVar := tprint("hi%", g.NextVar + 1);
+        g.NextVar += 2;
+        lov := rngInt(*g.Rng, 6) - 1;
+        hiv := rngInt(*g.Rng, 7) - 1;
+        print(*g.B, "%: s64 = %; %: s64 = %;\n", loVar, lov, hiVar, hiv);
+        writeIndent(g);
+        op := ifx rngBool(*g.Rng, 1, 2) then "..<" else "..=";
+        print(*g.B, "% := %[%%%];\n", sname, arrName, loVar, op, hiVar);
+    } else {
+        lo := rngInt(*g.Rng, 3);
+        hi := lo + 1 + rngInt(*g.Rng, 4 - lo);
+        print(*g.B, "% := %[%..<%];\n", sname, arrName, lo, hi);
+    }
+    writeIndent(g);
+    print(*g.B, "gAcc += %.Count;\n", sname);
+    writeIndent(g);
+    print(*g.B, "if %.Count > 0  gAcc += %[0];\n", sname, sname);
+}
+
+emitAssignment :: (g: *Gen) {
+    // The mutable locals and the globals.
+    total: s64 = 0;
+    for v: g.Locals  if v.Mutable || v.IsPtr  total += 1;
+    total += g.Globals.Count;
+    if total == 0  return;
+    pick := rngInt(*g.Rng, total);
+    v: VarInfo;
+    n: s64 = 0;
+    for lv: g.Locals {
+        if lv.Mutable || lv.IsPtr {
+            if n == pick  v = lv;
+            n += 1;
+        }
+    }
+    for gv: g.Globals {
+        if n == pick  v = gv;
+        n += 1;
+    }
+
+    if v.Kind == .PtrS64 || v.Kind == .PtrS32 {
+        elemK := ifx v.Kind == .PtrS64 then TypeKind.S64 else TypeKind.S32;
+        writeIndent(g);
+        print(*g.B, "%.* = ", v.Name);
+        emitExpr(g, elemK, 1);
+        w(g, ";\n");
+        return;
+    }
+
+    if v.Kind == .SliceS64 {
+        writeIndent(g);
+        print(*g.B, "if %.Count > 0  %[0] = ", v.Name, v.Name);
+        emitExpr(g, .S64, 1);
+        w(g, ";\n");
+        return;
+    }
+
+    if v.Kind == .ArrS64 || v.Kind == .ArrS32 || v.Kind == .ArrU8 {
+        elemK := TypeKind.S64;
+        if v.Kind == .ArrS32 {
+            elemK = .S32;
+        } else if v.Kind == .ArrU8 {
+            elemK = .U8;
+        }
+        writeIndent(g);
+        print(*g.B, "%[", v.Name);
+        emitIndexExpr(g, 4);
+        w(g, "] = ");
+        emitExpr(g, elemK, 1);
+        w(g, ";\n");
+        return;
+    }
+
+    if isStruct(v.Kind) && rngBool(*g.Rng, 2, 3) {
+        si := structInfoFor(g, v.Kind);
+        f := si.Fields[rngInt(*g.Rng, si.Fields.Count)];
+        writeIndent(g);
+        print(*g.B, "%.% = ", v.Name, f.Name);
+        emitExpr(g, f.Kind, 1);
+        w(g, ";\n");
+        return;
+    }
+
+    writeIndent(g);
+    if isInt(v.Kind) && rngBool(*g.Rng, 1, 2) {
+        op := pickStr(*g.Rng, "+= -= *= &= |= ^=");
+        print(*g.B, "% % ", v.Name, op);
+    } else {
+        print(*g.B, "% = ", v.Name);
+    }
+    emitExpr(g, v.Kind, 2);
+    w(g, ";\n");
+}
+
+emitIndexExpr :: (g: *Gen, bound: s64) {
+    if g.Opts.AllowTraps && rngBool(*g.Rng, 1, 35) {
+        // A runtime index that can be out of bounds.
+        w(g, "((gAcc & 7) - 2)");
+        return;
+    }
+    print(*g.B, "((gAcc & %))", bound - 1);
+}
+
+emitCall :: (g: *Gen, procIdx: s64, depth: s64) {
+    p := g.Procs[procIdx];
+    emitCallByName(g, p.Name, p.Params, depth);
+}
+
+emitCallByName :: (g: *Gen, name: string, params: [] VarInfo, depth: s64) {
+    print(*g.B, "%(", name);
+    for param, j: params {
+        if j > 0  w(g, ", ");
+        emitArg(g, param.Kind, depth);
+    }
+    w(g, ")");
+}
+
+emitArg :: (g: *Gen, k: TypeKind, depth: s64) {
+    if k == .PtrS64 {
+        v, ok := findVarOfKind(g, .PtrS64);
+        if ok && rngBool(*g.Rng, 1, 2) {
+            w(g, v.Name);
+            return;
+        }
+        m, mok := findMutableVar(g, .S64);
+        if mok {
+            print(*g.B, "*%", m.Name);
+            return;
+        }
+        w(g, "*gAcc");
+        return;
+    }
+    if k == .PtrS32 {
+        v, ok := findVarOfKind(g, .PtrS32);
+        if ok && rngBool(*g.Rng, 1, 2) {
+            w(g, v.Name);
+            return;
+        }
+        m, mok := findMutableVar(g, .S32);
+        if mok {
+            print(*g.B, "*%", m.Name);
+            return;
+        }
+        arr, aok := findMutableVar(g, .ArrS32);
+        if aok {
+            print(*g.B, "*%[0]", arr.Name);
+            return;
+        }
+        w(g, "*gS32");
+        return;
+    }
+    if k == .SliceS64 {
+        arr, ok := findMutableVar(g, .ArrS64);
+        if ok && rngBool(*g.Rng, 1, 2) {
+            print(*g.B, "%[0..<4]", arr.Name);
+            return;
+        }
+        w(g, "gArr[0..<4]");
+        return;
+    }
+    emitExpr(g, k, depth);
+}
+
+// A random variable of kind k, locals first then globals. It draws a number when there is a match.
+findVarOfKind :: (g: *Gen, k: TypeKind) -> VarInfo, bool {
+    total: s64 = 0;
+    for v: g.Locals  if v.Kind == k  total += 1;
+    for v: g.Globals  if v.Kind == k  total += 1;
+    if total == 0  return .{}, false;
+    pick := rngInt(*g.Rng, total);
+    n: s64 = 0;
+    for v: g.Locals {
+        if v.Kind == k {
+            if n == pick  return v, true;
+            n += 1;
+        }
+    }
+    for v: g.Globals {
+        if v.Kind == k {
+            if n == pick  return v, true;
+            n += 1;
+        }
+    }
+    return .{}, false;
+}
+
+findMutableVar :: (g: *Gen, k: TypeKind) -> VarInfo, bool {
+    total: s64 = 0;
+    for v: g.Locals  if v.Kind == k && v.Mutable  total += 1;
+    for v: g.Globals  if v.Kind == k && v.Mutable  total += 1;
+    if total == 0  return .{}, false;
+    pick := rngInt(*g.Rng, total);
+    n: s64 = 0;
+    for v: g.Locals {
+        if v.Kind == k && v.Mutable {
+            if n == pick  return v, true;
+            n += 1;
+        }
+    }
+    for v: g.Globals {
+        if v.Kind == k && v.Mutable {
+            if n == pick  return v, true;
+            n += 1;
+        }
+    }
+    return .{}, false;
+}
+
+emitExpr :: (g: *Gen, k: TypeKind, depth: s64) {
+    if k == .ArrS64 || k == .ArrS32 || k == .ArrU8 {
+        elemK := TypeKind.S64;
+        if k == .ArrS32 {
+            elemK = .S32;
+        } else if k == .ArrU8 {
+            elemK = .U8;
+        }
+        w(g, ".[");
+        for i: 0..<4 {
+            if i > 0  w(g, ", ");
+            emitExpr(g, elemK, ifx depth - 1 > 0 then depth - 1 else 0);
+        }
+        w(g, "]");
+        return;
+    }
+
+    if isStruct(k) {
+        if depth <= 0 || rngBool(*g.Rng, 1, 2) {
+            v, ok := findVarOfKind(g, k);
+            if ok {
+                w(g, v.Name);
+                return;
+            }
+        }
+        si := structInfoFor(g, k);
+        print(*g.B, "%.{", si.Name);
+        for f, i: si.Fields {
+            if i > 0  w(g, ", ");
+            print(*g.B, "% = ", f.Name);
+            emitExpr(g, f.Kind, ifx depth - 1 > 0 then depth - 1 else 0);
+        }
+        w(g, "}");
+        return;
+    }
+
+    if depth <= 0 || rngBool(*g.Rng, 1, 3) {
+        emitLeaf(g, k);
+        return;
+    }
+
+    if rngBool(*g.Rng, 1, 7) {
+        w(g, "(ifx ");
+        emitExpr(g, .Bool, depth - 1);
+        w(g, " then ");
+        emitExpr(g, k, depth - 1);
+        w(g, " else ");
+        emitExpr(g, k, depth - 1);
+        w(g, ")");
+        return;
+    }
+
+    if rngBool(*g.Rng, 1, 12) {
+        w(g, "(ifx #complete ");
+        emitExpr(g, .Enum0, 0);
+        w(g, " == { case .A; ");
+        emitExpr(g, k, depth - 1);
+        w(g, "; case .B; ");
+        emitExpr(g, k, depth - 1);
+        w(g, "; case .C; ");
+        emitExpr(g, k, depth - 1);
+        w(g, "; case .D; ");
+        emitExpr(g, k, depth - 1);
+        w(g, "; })");
+        return;
+    }
+
+    if isInt(k) {
+        emitIntExpr(g, k, depth);
+        return;
+    }
+    if isFloat(k) {
+        emitFloatExpr(g, k, depth);
+        return;
+    }
+    if k == .Bool {
+        emitBoolExpr(g, depth);
+        return;
+    }
+    emitLeaf(g, k);
+}
+
+emitBinary :: (g: *Gen, k: TypeKind, op: string, depth: s64) {
+    w(g, "(");
+    emitExpr(g, k, depth - 1);
+    print(*g.B, " % ", op);
+    emitExpr(g, k, depth - 1);
+    w(g, ")");
+}
+
+emitIntExpr :: (g: *Gen, k: TypeKind, depth: s64) {
+    opRoll := rngInt(*g.Rng, 11);
+    if opRoll <= 2 {
+        op := pickStr(*g.Rng, "+ - *");
+        emitBinary(g, k, op, depth);
+    } else if opRoll <= 4 {
+        op := pickStr(*g.Rng, "& | ^");
+        emitBinary(g, k, op, depth);
+    } else if opRoll == 5 {
+        if isSignedInt(k) && rngBool(*g.Rng, 1, 2) {
+            w(g, "(-");
+            emitExpr(g, k, depth - 1);
+            w(g, ")");
+        } else {
+            w(g, "(~");
+            emitExpr(g, k, depth - 1);
+            w(g, ")");
+        }
+    } else if opRoll <= 7 {
+        op := ifx rngBool(*g.Rng, 1, 2) then "/" else "%";
+        if g.Opts.AllowTraps && rngBool(*g.Rng, 1, 30) {
+            // A runtime divisor that can be 0.
+            emitBinary(g, k, op, depth);
+        } else if isSignedInt(k) && rngBool(*g.Rng, 1, 6) {
+            // MIN / -1 and MIN % -1 wrap to MIN and 0.
+            w(g, "(");
+            w(g, minIntLiteral(k));
+            print(*g.B, " % (cast(%) -1))", op, typeName(k));
+        } else {
+            // A divisor that is not 0 because of (d | 1).
+            w(g, "(");
+            emitExpr(g, k, depth - 1);
+            print(*g.B, " % (", op);
+            emitExpr(g, k, depth - 1);
+            print(*g.B, " | cast(%) 1))", typeName(k));
+        }
+    } else if opRoll == 8 {
+        op := ifx rngBool(*g.Rng, 1, 2) then "<<" else ">>";
+        bits := intBits(k);
+        w(g, "(");
+        emitExpr(g, k, depth - 1);
+        print(*g.B, " % ", op);
+        if g.Opts.AllowTraps && rngBool(*g.Rng, 1, 35) {
+            // A runtime shift count that can be out of range.
+            print(*g.B, "cast(%) (gAcc & %)", typeName(k), bits * 2 - 1);
+        } else {
+            // A masked shift count in 0..<bits.
+            print(*g.B, "(cast(%) (", typeName(k));
+            emitExpr(g, .U32, 0);
+            print(*g.B, " & %))", bits - 1);
+        }
+        w(g, ")");
+    } else {
+        src := randIntType(*g.Rng);
+        print(*g.B, "(cast(%) ", typeName(k));
+        emitExpr(g, src, depth - 1);
+        w(g, ")");
+    }
+}
+
+emitFloatExpr :: (g: *Gen, k: TypeKind, depth: s64) {
+    roll := rngInt(*g.Rng, 5);
+    if roll <= 1 {
+        op := pickStr(*g.Rng, "+ - *");
+        emitBinary(g, k, op, depth);
+    } else if roll == 2 {
+        // A divisor that is a finite constant and not 0.
+        denom := pickStr(*g.Rng, "2.0 4.0 -2.0 0.5");
+        w(g, "(");
+        emitExpr(g, k, depth - 1);
+        print(*g.B, " / cast(%) %)", typeName(k), denom);
+    } else if roll == 3 {
+        w(g, "(-");
+        emitExpr(g, k, depth - 1);
+        w(g, ")");
+    } else {
+        src := TypeKind.S16;
+        if rngBool(*g.Rng, 1, 2)  src = ifx k == .F32 then TypeKind.F64 else TypeKind.F32;
+        print(*g.B, "(cast(%) ", typeName(k));
+        emitExpr(g, src, depth - 1);
+        w(g, ")");
+    }
+}
+
+emitBoolExpr :: (g: *Gen, depth: s64) {
+    roll := rngInt(*g.Rng, 6);
+    if roll == 0 {
+        w(g, "(!");
+        emitExpr(g, .Bool, depth - 1);
+        w(g, ")");
+    } else if roll == 1 {
+        op := ifx rngBool(*g.Rng, 1, 2) then "&&" else "||";
+        emitBinary(g, .Bool, op, depth);
+    } else if roll <= 3 {
+        cmp := pickStr(*g.Rng, "== != < <= > >=");
+        ik := randIntType(*g.Rng);
+        emitBinary(g, ik, cmp, depth);
+    } else if roll == 4 {
+        cmp := pickStr(*g.Rng, "== != < <= > >=");
+        fk := ifx rngBool(*g.Rng, 1, 2) then TypeKind.F32 else TypeKind.F64;
+        emitBinary(g, fk, cmp, depth);
+    } else {
+        cmp := pickStr(*g.Rng, "== != < <= > >=");
+        w(g, "(");
+        emitLeaf(g, .String);
+        print(*g.B, " % ", cmp);
+        emitLeaf(g, .String);
+        w(g, ")");
+    }
+}
+
+emitLeaf :: (g: *Gen, k: TypeKind) {
+    // An existing variable of the type about half the time.
+    if rngBool(*g.Rng, 1, 2) {
+        v, ok := findVarOfKind(g, k);
+        if ok {
+            w(g, v.Name);
+            return;
+        }
+    }
+    if (k == .S64 || k == .S32 || k == .U8) && rngBool(*g.Rng, 1, 3) {
+        arrK := TypeKind.ArrS64;
+        if k == .S32 {
+            arrK = .ArrS32;
+        } else if k == .U8 {
+            arrK = .ArrU8;
+        }
+        arr, ok := findVarOfKind(g, arrK);
+        if ok {
+            print(*g.B, "%[", arr.Name);
+            emitIndexExpr(g, 4);
+            w(g, "]");
+            return;
+        }
+    }
+    // A field of a local struct with the type.
+    if rngBool(*g.Rng, 1, 3) {
+        for v: g.Locals {
+            if isStruct(v.Kind) {
+                si := structInfoFor(g, v.Kind);
+                for f: si.Fields {
+                    if f.Kind == k {
+                        print(*g.B, "%.%", v.Name, f.Name);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    emitLiteral(g, k);
+}
+
+minIntLiteral :: (k: TypeKind) -> string {
+    if k == .S8   return "(cast(s8) -128 ^ cast(s8) gZ)";
+    if k == .S16  return "(cast(s16) -32768 ^ cast(s16) gZ)";
+    if k == .S32  return "((cast(s32) -2147483647 - cast(s32) 1) ^ cast(s32) gZ)";
+    if k == .S64  return "((cast(s64) -9223372036854775807 - cast(s64) 1) ^ gZ)";
+    return "0";
+}
+
+emitLiteral :: (g: *Gen, k: TypeKind) {
+    // The XOR with the global gZ (0) keeps integer literals out of constant folding, so that wrapping
+    // arithmetic, MIN / -1 and the traps happen at run time.
+    if k == .S8 {
+        print(*g.B, "(cast(s8) % ^ cast(s8) gZ)", pickStr(*g.Rng, "0 1 -1 7 -16 127 -128 42 -5"));
+    } else if k == .S16 {
+        print(*g.B, "(cast(s16) % ^ cast(s16) gZ)", pickStr(*g.Rng, "0 1 -1 255 -256 32767 -32768 1234"));
+    } else if k == .S32 {
+        print(*g.B, "(cast(s32) % ^ cast(s32) gZ)", pickStr(*g.Rng, "0 1 -1 100 -100 2147483647 -2147483647 42"));
+    } else if k == .S64 {
+        if rngBool(*g.Rng, 1, 10) {
+            w(g, minIntLiteral(.S64));
+            return;
+        }
+        print(*g.B, "(cast(s64) % ^ gZ)", pickStr(*g.Rng, "0 1 -1 13 -17 100000 -100000 9223372036854775807"));
+    } else if k == .U8 {
+        print(*g.B, "(cast(u8) % ^ cast(u8) gZ)", pickStr(*g.Rng, "0 1 2 15 127 128 255"));
+    } else if k == .U16 {
+        print(*g.B, "(cast(u16) % ^ cast(u16) gZ)", pickStr(*g.Rng, "0 1 7 256 32768 65535 1024"));
+    } else if k == .U32 {
+        print(*g.B, "(cast(u32) % ^ cast(u32) gZ)", pickStr(*g.Rng, "0 1 5 65536 2147483648 4294967295 99"));
+    } else if k == .U64 {
+        print(*g.B, "(cast(u64) % ^ cast(u64) gZ)", pickStr(*g.Rng, "0 1 3 4294967296 9223372036854775808 18446744073709551615 77"));
+    } else if k == .F32 {
+        print(*g.B, "cast(f32) %", pickStr(*g.Rng, "0.0 1.0 -1.0 0.5 1.5 -2.25 4.0"));
+    } else if k == .F64 {
+        print(*g.B, "cast(f64) %", pickStr(*g.Rng, "0.0 1.0 -1.0 0.25 2.5 -3.5 8.0"));
+    } else if k == .Bool {
+        w(g, ifx rngBool(*g.Rng, 1, 2) then "true" else "false");
+    } else if k == .String {
+        w(g, pickStr(*g.Rng, "\"\" \"a\" \"ab\" \"ba\" \"seam\""));
+    } else if k == .Enum0 {
+        w(g, pickStr(*g.Rng, "Kind.A Kind.B Kind.C Kind.D"));
+    }
+}

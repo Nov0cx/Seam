@@ -15,6 +15,8 @@ Comptime :: #import "Comptime";
 Workspace :: #import "Workspace";
 Build   :: #import "Build";
 Link    :: #import "Link";
+Suite   :: #import "Suite";
+Fuzz    :: #import "Fuzz";
 Target  :: #import "Target";
 Strings :: #import "Strings";
 OSFS    :: #import "FileSystem"(impl = "OS");
@@ -41,6 +43,11 @@ commands:
     run <file> [-- args]
                         build a program through LLVM, run it with args and return its exit code
                         flags: as build
+    test-suite [dir]    run tests/run, tests/build and tests/error
+                        flags: -clang <path>, -module-path <dir>, -update-golden
+    fuzz                generate programs and compare the VM with debug and release builds
+                        flags: -count <N>, -seed <S>, -save <dir>, -clang <path>, -module-path <dir>,
+                        -stop-on-fail, -no-traps, -v
     explain-call <file> <name>
                         explain overload resolution, polymorph inference and #modify for each call of <name>
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
@@ -136,6 +143,14 @@ runDriver :: () -> s32 {
 
     timings: Timings;
     totalStart: s64 = 0;
+
+    if command == "test-suite" {
+        return runTestSuite(args[2..<args.Count], arenaAlloc);
+    }
+
+    if command == "fuzz" {
+        return runFuzzCommand(args[2..<args.Count], arenaAlloc);
+    }
 
     if command == "build" || command == "run" {
         return runBuild(command, args[2..<args.Count], *diags, arenaAlloc);
@@ -272,6 +287,84 @@ runDriver :: () -> s32 {
     return ifx diags.ErrorCount > 0 then cast(s32) 1 else cast(s32) 0;
 }
 
+SuiteArgs :: struct {
+    Dir:          string   @positional @help("Directory with run/, build/ and error/ (default tests)");
+    Clang:        string   @short("clang")        @help("Path of clang");
+    ModulePaths:  [..] string @short("module-path") @help("Extra module directory");
+    UpdateGolden: bool     @short("update-golden") @help("Rewrite the .golden files of tests/error");
+}
+
+runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
+    sa: SuiteArgs;
+    res := cliParse(*sa, args, allocator);
+    if res.HelpRequested {
+        eprint("%", cliUsage(SuiteArgs, "seam test-suite", allocator));
+        return 0;
+    }
+    if !res.Ok {
+        eprint("error: %\n", res.Error);
+        return 2;
+    }
+    if res.Rest.Count > 0 {
+        eprint("error: expected at most one test directory\n");
+        return 2;
+    }
+    start := OSClock.now();
+    summary := Suite.runSuite(.{
+        Dir            = sa.Dir,
+        Clang          = sa.Clang,
+        ModulePaths    = sa.ModulePaths[0..<sa.ModulePaths.Count],
+        DefaultStdDirs = stdModuleDirs(allocator),
+        UpdateGolden   = sa.UpdateGolden,
+        FullPath       = absolutePath,
+    }, allocator);
+    eprint("test-suite: % ms\n", cast(f64) (OSClock.now() - start) / 1_000_000.0);
+    return ifx summary.Failures.Count > 0 then cast(s32) 1 else cast(s32) 0;
+}
+
+FuzzArgs :: struct {
+    Count:       s64         @short("count")        @help("Number of programs (default 20)");
+    Seed:        u64         @short("seed")         @help("First seed (default 1)");
+    Save:        string      @short("save")         @help("Directory for the programs that fail");
+    Clang:       string      @short("clang")        @help("Path of clang");
+    ModulePaths: [..] string @short("module-path")  @help("Extra module directory");
+    StopOnFail:  bool        @short("stop-on-fail") @help("Stop at the first failure");
+    NoTraps:     bool        @short("no-traps")     @help("Generate no programs that trap");
+    Verbose:     bool        @short("v")            @help("Print each seed");
+}
+
+runFuzzCommand :: (args: [] string, allocator: Allocator) -> s32 {
+    fa: FuzzArgs;
+    res := cliParse(*fa, args, allocator);
+    if res.HelpRequested {
+        eprint("%", cliUsage(FuzzArgs, "seam fuzz", allocator));
+        return 0;
+    }
+    if !res.Ok {
+        eprint("error: %\n", res.Error);
+        return 2;
+    }
+    if res.Rest.Count > 0 || fa.Count < 0 {
+        eprint("error: invalid fuzz arguments\n");
+        return 2;
+    }
+    start := OSClock.now();
+    summary := Fuzz.runFuzz(.{
+        Count          = fa.Count,
+        Seed           = fa.Seed,
+        SaveDir        = fa.Save,
+        Clang          = fa.Clang,
+        ModulePaths    = fa.ModulePaths[0..<fa.ModulePaths.Count],
+        DefaultStdDirs = stdModuleDirs(allocator),
+        AllowTraps     = !fa.NoTraps,
+        StopOnFail     = fa.StopOnFail,
+        Verbose        = fa.Verbose,
+        FullPath       = absolutePath,
+    }, allocator);
+    eprint("fuzz: % ms\n", cast(f64) (OSClock.now() - start) / 1_000_000.0);
+    return ifx summary.Failures.Count > 0 then cast(s32) 1 else cast(s32) 0;
+}
+
 BuildArgs :: struct {
     Path:             string;
     OutputPath:       string;
@@ -292,123 +385,123 @@ BuildArgs :: struct {
     TempDir:          string;    // run without -o: the directory of the executable, deleted after the run
 }
 
+BuildFlags :: struct {
+    Path:         string      @positional @required @help("Input file");
+    Output:       string      @short("o")             @help("Output path");
+    BuildMode:    string      @short("build-mode")    @help("exe, dll or lib");
+    Clang:        string      @short("clang")         @help("Path of clang");
+    ModulePaths:  [..] string @short("module-path")   @help("Extra module directory");
+    LibraryPaths: [..] string @short("library-path")  @help("Extra library directory");
+    Release:      bool        @short("release")       @help("Optimize (-O2)");
+    O2:           bool        @short("O2")            @help("Optimize");
+    O0:           bool        @short("O0")            @help("Do not optimize (default)");
+    KeepLL:       bool        @short("keep-ll")       @help("Write the LLVM module as text next to the output");
+    Sanitize:     string      @short("sanitize")      @help("thread (Linux)");
+    Werror:       bool        @short("Werror")        @help("Warnings are errors");
+    NoWarnings:   bool        @short("no-warnings")   @help("Report no warnings");
+    Timings:      bool        @short("timings")       @help("Print time per compiler phase to stderr");
+    TraceRun:     bool        @short("trace-run")     @help("Print the declared inputs and #foreign calls of each #run");
+    ProfileRun:   bool        @short("profile-run")   @help("Print the time and peak memory of each #run");
+}
+
+ProgramFlags :: struct {
+    Path:         string      @positional @required @help("Input file");
+    Name:         string      @positional           @help("Procedure name (explain-call)");
+    ModulePaths:  [..] string @short("module-path")   @help("Extra module directory");
+    LibraryPaths: [..] string @short("library-path")  @help("Extra library directory");
+    Werror:       bool        @short("Werror")        @help("Warnings are errors");
+    NoWarnings:   bool        @short("no-warnings")   @help("Report no warnings");
+    Timings:      bool        @short("timings")       @help("Print time per compiler phase to stderr");
+    TraceRun:     bool        @short("trace-run")     @help("Print the declared inputs and #foreign calls of each #run");
+    ProfileRun:   bool        @short("profile-run")   @help("Print the time and peak memory of each #run");
+}
+
+// Splits the arguments at a lone '-' (CompileTimeCommandLine, up to a lone '--') and at a lone '--'
+// (the arguments of the program that 'run' starts).
+splitArgs :: (args: [] string) -> head: [] string, compileTime: [] string, program: [] string {
+    end := args.Count;
+    dash: s64 = -1;
+    dashDash: s64 = -1;
+    for i: 0..<args.Count {
+        if args[i] == "--" && dashDash < 0  dashDash = i;
+        if args[i] == "-" && dash < 0 && dashDash < 0  dash = i;
+    }
+    program: [] string;
+    if dashDash >= 0 {
+        program = args[(dashDash + 1)..<args.Count];
+        end = dashDash;
+    }
+    compileTime: [] string;
+    if dash >= 0 {
+        compileTime = args[(dash + 1)..<end];
+        end = dash;
+    }
+    return args[0..<end], compileTime, program;
+}
+
 // The arguments of 'build' and 'run'.
 parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> BuildArgs, bool {
     out: BuildArgs;
-    modPaths: [..] string;
-    modPaths.Allocator = allocator;
-    libPaths: [..] string;
-    libPaths.Allocator = allocator;
-
-    i: s64 = 0;
-    for i < args.Count {
-        a := args[i];
-        if a == "-" {
-            end := i + 1;
-            for end < args.Count && args[end] != "--"  end += 1;
-            out.CliArgs = args[(i + 1)..<end];
-            i = end;
-        } else if a == "--" {
-            if command != "run" {
-                eprint("error: unknown % flag '--'\n", command);
-                return out, false;
-            }
-            out.ProgramArgs = args[(i + 1)..<args.Count];
-            break;
-        } else if a == "-o" {
-            if i + 1 >= args.Count {
-                eprint("error: -o requires an output path\n");
-                return out, false;
-            }
-            out.OutputPath = args[i + 1];
-            i += 2;
-        } else if a == "-build-mode" {
-            if i + 1 >= args.Count {
-                eprint("error: -build-mode requires exe, dll or lib\n");
-                return out, false;
-            }
-            mode := args[i + 1];
-            if mode == "exe" {
-                out.OutputType = .Executable;
-            } else if mode == "dll" || mode == "shared" {
-                out.OutputType = .DynamicLibrary;
-            } else if mode == "lib" || mode == "static" {
-                out.OutputType = .StaticLibrary;
-            } else {
-                eprint("error: unknown build mode '%'; expected exe, dll or lib\n", mode);
-                return out, false;
-            }
-            i += 2;
-        } else if a == "-clang" {
-            if i + 1 >= args.Count {
-                eprint("error: -clang requires a path\n");
-                return out, false;
-            }
-            out.Clang = args[i + 1];
-            i += 2;
-        } else if a == "-module-path" {
-            if i + 1 >= args.Count {
-                eprint("error: -module-path requires a directory\n");
-                return out, false;
-            }
-            arrayAdd(*modPaths, args[i + 1]);
-            i += 2;
-        } else if a == "-library-path" {
-            if i + 1 >= args.Count {
-                eprint("error: -library-path requires a directory\n");
-                return out, false;
-            }
-            arrayAdd(*libPaths, args[i + 1]);
-            i += 2;
-        } else if a == "-release" || a == "-O2" {
-            out.Release = true;
-            i += 1;
-        } else if a == "-O0" {
-            out.Release = false;
-            i += 1;
-        } else if a == "-keep-ll" {
-            out.KeepLL = true;
-            i += 1;
-        } else if a == "-sanitize" {
-            if i + 1 >= args.Count || args[i + 1] != "thread" {
-                eprint("error: -sanitize requires 'thread'\n");
-                return out, false;
-            }
-            if !Target.hostTarget().SDK.Runtime.SupportsThreadSanitizer {
-                eprint("error: the thread sanitizer needs Linux; clang does not support it on Windows\n");
-                return out, false;
-            }
-            out.Sanitize = true;
-            i += 2;
-        } else if a == "-Werror" {
-            out.WarningsAsErrors = true;
-            i += 1;
-        } else if a == "-no-warnings" {
-            out.NoWarnings = true;
-            i += 1;
-        } else if a == "-timings" {
-            out.Timings = true;
-            i += 1;
-        } else if a == "-trace-run" {
-            out.TraceRun = true;
-            i += 1;
-        } else if a == "-profile-run" {
-            out.ProfileRun = true;
-            i += 1;
-        } else if a.Count > 0 && a[0] == 45 { // '-'
-            eprint("error: unknown % flag '%'\n", command, a);
-            return out, false;
-        } else if out.Path.Count == 0 {
-            out.Path = a;
-            i += 1;
-        } else {
-            eprint("error: expected only one input file\n");
+    head, compileTime, program := splitArgs(args);
+    if program.Count > 0 || (args.Count > 0 && containsArg(args, "--")) {
+        if command != "run" {
+            eprint("error: unknown % flag '--'\n", command);
             return out, false;
         }
     }
-    if out.Path.Count == 0 {
-        eprint("error: '%' requires an input file\n", command);
+    f: BuildFlags;
+    res := cliParse(*f, head, allocator);
+    if res.HelpRequested {
+        eprint("%", cliUsage(BuildFlags, aprint(allocator, "seam %", command), allocator));
         return out, false;
+    }
+    if !res.Ok {
+        eprint("error: %\n", res.Error);
+        return out, false;
+    }
+    if res.Rest.Count > 0 {
+        eprint("error: expected only one input file\n");
+        return out, false;
+    }
+
+    out.Path             = f.Path;
+    out.OutputPath       = f.Output;
+    out.Clang            = f.Clang;
+    out.ModulePaths      = f.ModulePaths[0..<f.ModulePaths.Count];
+    out.LibraryPaths     = f.LibraryPaths[0..<f.LibraryPaths.Count];
+    out.Release          = (f.Release || f.O2) && !f.O0;
+    out.KeepLL           = f.KeepLL;
+    out.WarningsAsErrors = f.Werror;
+    out.NoWarnings       = f.NoWarnings;
+    out.Timings          = f.Timings;
+    out.TraceRun         = f.TraceRun;
+    out.ProfileRun       = f.ProfileRun;
+    out.CliArgs          = compileTime;
+    out.ProgramArgs      = program;
+
+    if f.BuildMode.Count > 0 {
+        mode := f.BuildMode;
+        if mode == "exe" {
+            out.OutputType = .Executable;
+        } else if mode == "dll" || mode == "shared" {
+            out.OutputType = .DynamicLibrary;
+        } else if mode == "lib" || mode == "static" {
+            out.OutputType = .StaticLibrary;
+        } else {
+            eprint("error: unknown build mode '%'; expected exe, dll or lib\n", mode);
+            return out, false;
+        }
+    }
+    if f.Sanitize.Count > 0 {
+        if f.Sanitize != "thread" {
+            eprint("error: -sanitize requires 'thread'\n");
+            return out, false;
+        }
+        if !Target.hostTarget().SDK.Runtime.SupportsThreadSanitizer {
+            eprint("error: the thread sanitizer needs Linux; clang does not support it on Windows\n");
+            return out, false;
+        }
+        out.Sanitize = true;
     }
     if command == "run" && out.OutputType != .Executable {
         eprint("error: run builds only executables; use build for a library\n");
@@ -429,9 +522,12 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
             out.OutputPath = aprint(allocator, "%/%", out.TempDir, name);
         }
     }
-    out.ModulePaths  = modPaths[0..<modPaths.Count];
-    out.LibraryPaths = libPaths[0..<libPaths.Count];
     return out, true;
+}
+
+containsArg :: (args: [] string, value: string) -> bool {
+    for a: args  if a == value  return true;
+    return false;
 }
 
 // 'build' and 'run': compile the program and write the output file. 'run' runs the executable.
@@ -535,71 +631,35 @@ parsePathArgs :: (command: string, args: [] string, allocator: Allocator) -> Pat
 
 parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator: Allocator) -> ProgramArgs, bool {
     out: ProgramArgs;
-    modPaths: [..] string;
-    modPaths.Allocator = allocator;
-    libPaths: [..] string;
-    libPaths.Allocator = allocator;
-
-    i: s64 = 0;
-    for i < args.Count {
-        a := args[i];
-        if a == "-" {
-            out.CliArgs = args[(i + 1)..<args.Count];
-            break;
-        }
-        if a == "-module-path" {
-            if i + 1 >= args.Count {
-                eprint("error: -module-path requires a directory\n");
-                return out, false;
-            }
-            arrayAdd(*modPaths, args[i + 1]);
-            i += 2;
-        } else if a == "-library-path" {
-            if i + 1 >= args.Count {
-                eprint("error: -library-path requires a directory\n");
-                return out, false;
-            }
-            arrayAdd(*libPaths, args[i + 1]);
-            i += 2;
-        } else if a == "-Werror" {
-            out.WarningsAsErrors = true;
-            i += 1;
-        } else if a == "-no-warnings" {
-            out.NoWarnings = true;
-            i += 1;
-        } else if a == "-timings" {
-            out.Timings = true;
-            i += 1;
-        } else if a == "-trace-run" {
-            out.TraceRun = true;
-            i += 1;
-        } else if a == "-profile-run" {
-            out.ProfileRun = true;
-            i += 1;
-        } else if a.Count > 0 && a[0] == 45 { // '-'
-            eprint("error: unknown flag '%' for '%'\n", a, command);
-            return out, false;
-        } else if out.Path.Count == 0 {
-            out.Path = a;
-            i += 1;
-        } else if needName && out.Name.Count == 0 {
-            out.Name = a;
-            i += 1;
-        } else {
-            eprint("error: unexpected argument '%' for '%'\n", a, command);
-            return out, false;
-        }
-    }
-    if out.Path.Count == 0 {
-        eprint("error: '%' requires an input file\n", command);
+    head, compileTime, _ := splitArgs(args);
+    f: ProgramFlags;
+    res := cliParse(*f, head, allocator);
+    if res.HelpRequested {
+        eprint("%", cliUsage(ProgramFlags, aprint(allocator, "seam %", command), allocator));
         return out, false;
     }
-    if needName && out.Name.Count == 0 {
+    if !res.Ok {
+        eprint("error: %\n", res.Error);
+        return out, false;
+    }
+    if res.Rest.Count > 0 || (!needName && f.Name.Count > 0) {
+        eprint("error: unexpected argument '%' for '%'\n", ifx res.Rest.Count > 0 then res.Rest[0] else f.Name, command);
+        return out, false;
+    }
+    if needName && f.Name.Count == 0 {
         eprint("error: 'explain-call' requires a procedure name\n");
         return out, false;
     }
-    out.ModulePaths  = modPaths[0..<modPaths.Count];
-    out.LibraryPaths = libPaths[0..<libPaths.Count];
+    out.Path             = f.Path;
+    out.Name             = f.Name;
+    out.ModulePaths      = f.ModulePaths[0..<f.ModulePaths.Count];
+    out.LibraryPaths     = f.LibraryPaths[0..<f.LibraryPaths.Count];
+    out.WarningsAsErrors = f.Werror;
+    out.NoWarnings       = f.NoWarnings;
+    out.Timings          = f.Timings;
+    out.TraceRun         = f.TraceRun;
+    out.ProfileRun       = f.ProfileRun;
+    out.CliArgs          = compileTime;
     return out, true;
 }
 

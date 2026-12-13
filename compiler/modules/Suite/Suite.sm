@@ -1,0 +1,730 @@
+// Test suite runner for tests/run, tests/build and tests/error (Apache 2.0 license, see LICENSE).
+//
+// A run test is a program with a trailing /* expected ... */ comment. The VM runs it, then a debug
+// and a release build run as executables. A build test is a build metaprogram whose transcript is
+// compared. An error test has '// error: line N' annotations and an optional .golden file.
+
+#import "Core";
+Source    :: #import "Source";
+Diag      :: #import "Diag";
+IR        :: #import "IR";
+Lower     :: #import "Lower";
+VM        :: #import "VM";
+Workspace :: #import "Workspace";
+Build     :: #import "Build";
+Link      :: #import "Link";
+Check     :: #import "Check";
+Strings   :: #import "Strings";
+OSFS      :: #import "FileSystem"(impl = "OS");
+OSClock   :: #import "Clock"(impl = "OS");
+Process   :: #import "Process"(impl = "OS");
+
+Options :: struct {
+    Dir:            string;    // the directory with run/, build/ and error/; empty: tests
+    Clang:          string;    // empty searches PATH
+    ModulePaths:    [] string;
+    DefaultStdDirs: [] string;
+    UpdateGolden:   bool;      // rewrite the .golden files of tests/error
+    RequireGolden:  bool;      // a test of tests/error without a .golden file fails
+    FullPath:       (path: string, allocator: Allocator) -> string;
+}
+
+Failure :: struct {
+    Path:    string;
+    Kind:    string;
+    Message: string;
+}
+
+// The strings of the failures live in Allocator.
+Summary :: struct {
+    Allocator:    Allocator;
+    RunTotal:     s64;
+    RunPassed:    s64;
+    BuildTotal:   s64;
+    BuildPassed:  s64;
+    ErrorTotal:   s64;
+    ErrorPassed:  s64;
+    ClangMissing: string; // the reason when the executables were not built
+    Failures:     [..] Failure;
+}
+
+ExpectedDiag :: struct {
+    Line:   s64;
+    Substr: string;
+}
+
+// Runs all tests of the directories run, build and error in opts.Dir and prints the failures and a
+// summary. Without clang the tests skip the builds of executables.
+runSuite :: (opts: Options, allocator: Allocator) -> Summary {
+    s: Summary;
+    s.Allocator = allocator;
+    s.Failures.Allocator = allocator;
+    root := ifx opts.Dir.Count > 0 then opts.Dir else "tests";
+
+    clang, clangErr := Link.findToolchain(opts.Clang, allocator);
+    haveClang := clangErr.Count == 0;
+    if !haveClang {
+        s.ClangMissing = clangErr;
+        print("note: skipping the builds of executables (%)\n", clangErr);
+    }
+
+    tmpDir := aprint(allocator, "%/seam-suite-%-%", Link.tempDirectory(), Link.processId(), OSClock.wallClock());
+    if haveClang && !Link.makeDirectories(tmpDir) {
+        addFailure(*s, tmpDir, "io", aprint(allocator, "cannot make '%'", tmpDir));
+        return s;
+    }
+    defer Link.removeTree(tmpDir);
+
+    runDir := Check.joinPath(root, "run", allocator);
+    if isDirectory(runDir) {
+        for path, idx: collectSmFiles(runDir, allocator) {
+            s.RunTotal += 1;
+            if runOneProgram(*s, opts, path, idx, haveClang, clang, tmpDir)  s.RunPassed += 1;
+        }
+    }
+
+    buildDir := Check.joinPath(root, "build", allocator);
+    if isDirectory(buildDir) {
+        for path, idx: collectSmFiles(buildDir, allocator) {
+            s.BuildTotal += 1;
+            if runOneBuild(*s, opts, path, idx, haveClang, clang, tmpDir)  s.BuildPassed += 1;
+        }
+    }
+
+    errDir := Check.joinPath(root, "error", allocator);
+    if isDirectory(errDir) {
+        for path: collectSmFiles(errDir, allocator) {
+            s.ErrorTotal += 1;
+            if runOneError(*s, opts, errDir, path)  s.ErrorPassed += 1;
+        }
+    }
+
+    for f: s.Failures  print("FAIL [%] %: %\n", f.Kind, f.Path, f.Message);
+    print("suite: %/% run, %/% build, %/% error passed\n", s.RunPassed, s.RunTotal, s.BuildPassed, s.BuildTotal, s.ErrorPassed, s.ErrorTotal);
+    return s;
+}
+
+// The text of the trailing /* expected ... */ comment of text, with LF line ends, or an error message.
+extractExpectedOutput :: (text: string, allocator: Allocator) -> string, string {
+    trimmed := Strings.trimRightSpace(text);
+    if !Strings.endsWith(trimmed, "*/")  return "", "missing /* expected ... */ comment block at the end of the file";
+    open := Strings.lastIndexOf(trimmed, "/*");
+    if open < 0  return "", "missing /* expected ... */ comment block at the end of the file";
+    inner := trimmed[(open + 2)..<(trimmed.Count - 2)];
+    rest := Strings.trimLeft(inner, " \t");
+    if !Strings.startsWith(rest, "expected")  return "", "trailing comment block must start with '/* expected'";
+    rest = Strings.trimLeft(rest[8..<rest.Count], " \t");
+    if Strings.startsWith(rest, "\r\n") {
+        rest = rest[2..<rest.Count];
+    } else if Strings.startsWith(rest, "\n") {
+        rest = rest[1..<rest.Count];
+    } else if rest.Count > 0 {
+        return "", "expected newline after '/* expected'";
+    }
+    return Strings.replaceAll(rest, "\r\n", "\n", allocator), "";
+}
+
+// The '// error: line N' and '// error: line N: substring' annotations of text, or an error message.
+parseExpectedErrors :: (text: string, allocator: Allocator) -> [] ExpectedDiag, string {
+    return parseExpectedDiags(text, "// error:", allocator);
+}
+
+// The '// warning: line N' and '// warning: line N: substring' annotations of text, or an error message.
+parseExpectedWarnings :: (text: string, allocator: Allocator) -> [] ExpectedDiag, string {
+    return parseExpectedDiags(text, "// warning:", allocator);
+}
+
+// True when a line of text is '// suite: <marker>'.
+hasSuiteMarker :: (text: string, marker: string) -> bool {
+    it := Strings.splitLines(text);
+    for true {
+        line, ok := Strings.lineNext(*it);
+        if !ok  break;
+        l := Strings.trimSpace(line);
+        if Strings.startsWith(l, "// suite: ") && l[10..<l.Count] == marker  return true;
+    }
+    return false;
+}
+
+// The .golden path of a test file.
+goldenPathFor :: (smPath: string, allocator: Allocator) -> string {
+    if Strings.endsWith(smPath, ".sm")  return aprint(allocator, "%.golden", smPath[0..<(smPath.Count - 3)]);
+    return aprint(allocator, "%.golden", smPath);
+}
+
+// All diagnostics with the paths relative to baseDir (or to the working directory) and '/' separators, so
+// that golden files are the same on all systems.
+formatGoldenDiagnostics :: (diags: *Diag.Diagnostics, baseDir: string, fullPath: (path: string, allocator: Allocator) -> string, allocator: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    withTempMark {
+        for d: Diag.sorted(diags, TEMP) {
+            if d.File == null {
+                Diag.write(*b, d);
+            } else {
+                Diag.writeWithPath(*b, d, normalizeDiagPath(d.File.Path, baseDir, fullPath, TEMP));
+            }
+        }
+    }
+    return Strings.replaceAll(builderStringView(*b), "\r\n", "\n", allocator);
+}
+
+#scope_file
+
+addFailure :: (s: *Summary, path: string, kind: string, message: string) {
+    arrayAdd(*s.Failures, Failure.{
+        Path    = Strings.clone(path, s.Allocator),
+        Kind    = kind,
+        Message = Strings.clone(message, s.Allocator),
+    });
+}
+
+isDirectory :: (path: string) -> bool {
+    exists, isDir := OSFS.exists(path);
+    return exists && isDir;
+}
+
+// The top-level .sm files of dir, sorted. Subdirectories hold modules and loaded files.
+collectSmFiles :: (dir: string, allocator: Allocator) -> [] string {
+    paths: [..] string;
+    paths.Allocator = allocator;
+    entries, err := OSFS.listDirectory(dir, allocator);
+    if err != .None  return paths[0..<0];
+    for e: entries {
+        if !e.IsDirectory && Strings.endsWith(e.Name, ".sm")  arrayAdd(*paths, Check.joinPath(dir, e.Name, allocator));
+    }
+    items := paths[0..<paths.Count];
+    for i: 1..<items.Count {
+        v := items[i];
+        j := i;
+        for j > 0 && v < items[j - 1] {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = v;
+    }
+    return items;
+}
+
+parseExpectedDiags :: (text: string, marker: string, allocator: Allocator) -> [] ExpectedDiag, string {
+    res: [..] ExpectedDiag;
+    res.Allocator = allocator;
+    lines := Strings.splitLines(text);
+    lineNo: s64 = 0;
+    for true {
+        line, ok := Strings.lineNext(*lines);
+        if !ok  break;
+        lineNo += 1;
+        idx := Strings.indexOf(line, marker);
+        if idx < 0  continue;
+        rest := Strings.trimSpace(line[(idx + marker.Count)..<line.Count]);
+        if !Strings.startsWith(rest, "line")  return res[0..<0], aprint(allocator, "line %: expected '% line N'", lineNo, marker);
+        rest = Strings.trimSpace(rest[4..<rest.Count]);
+        end: s64 = 0;
+        for end < rest.Count && rest[end] >= 48 && rest[end] <= 57  end += 1;
+        if end == 0  return res[0..<0], aprint(allocator, "line %: expected line number after '% line'", lineNo, marker);
+        number, parsed := Strings.parseS64(rest[0..<end]);
+        if !parsed || number <= 0  return res[0..<0], aprint(allocator, "line %: invalid line number in '% line'", lineNo, marker);
+        substr := "";
+        after := Strings.trimSpace(rest[end..<rest.Count]);
+        if Strings.startsWith(after, ":") {
+            substr = Strings.clone(Strings.trimSpace(after[1..<after.Count]), allocator);
+        } else if after.Count > 0 {
+            return res[0..<0], aprint(allocator, "line %: unexpected text '%' after line number", lineNo, after);
+        }
+        arrayAdd(*res, ExpectedDiag.{ Line = number, Substr = substr });
+    }
+    if res.Count == 0  return res[0..<0], aprint(allocator, "no '% line N' annotation found", marker);
+    return res[0..<res.Count], "";
+}
+
+// The absolute form of path with '/' separators.
+toSlashAbs :: (path: string, fullPath: (path: string, allocator: Allocator) -> string, allocator: Allocator) -> string {
+    abs := path;
+    if fullPath != null  abs = fullPath(path, TEMP);
+    return Check.normalizePath(abs, allocator);
+}
+
+// The part of normFile below dir, or false when it is not below dir.
+stripDirPrefix :: (normFile: string, dir: string, fullPath: (path: string, allocator: Allocator) -> string) -> string, bool {
+    base := Strings.trimRight(toSlashAbs(dir, fullPath, TEMP), "/");
+    prefix := aprint(TEMP, "%/", base);
+    #if OS == .Windows {
+        matched := Strings.startsWith(Strings.toLower(normFile, TEMP), Strings.toLower(prefix, TEMP));
+    } else {
+        matched := Strings.startsWith(normFile, prefix);
+    }
+    if matched  return normFile[prefix.Count..<normFile.Count], true;
+    return "", false;
+}
+
+normalizeDiagPath :: (filePath: string, baseDir: string, fullPath: (path: string, allocator: Allocator) -> string, allocator: Allocator) -> string {
+    normFile := toSlashAbs(filePath, fullPath, TEMP);
+    rel, ok := stripDirPrefix(normFile, baseDir, fullPath);
+    if ok  return Strings.clone(rel, allocator);
+    rel, ok = stripDirPrefix(normFile, ".", fullPath);
+    if ok  return Strings.clone(rel, allocator);
+    return Strings.clone(normFile, allocator);
+}
+
+diagsText :: (diags: *Diag.Diagnostics, allocator: Allocator) -> string {
+    return Strings.trimSpace(Diag.toString(diags, allocator));
+}
+
+// Compiles cPath with clang into a static library in outDir: <name>.lib on Windows, <name>.a elsewhere.
+// With shared, it also builds a dynamic library for #foreign calls in #run code. Returns an error message.
+buildCLibrary :: (clang: string, cPath: string, outDir: string, shared: bool, allocator: Allocator) -> string {
+    stem := Strings.trimSuffix(Check.baseOf(cPath), ".c");
+    objExt := ifx OS == .Windows then ".obj" else ".o";
+    libExt := ifx OS == .Windows then ".lib" else ".a";
+    obj := aprint(allocator, "%/%%", outDir, stem, objExt);
+    lib := aprint(allocator, "%/%%", outDir, stem, libExt);
+    base := aprint(allocator, "%/%", outDir, stem);
+
+    compile := [7] string.[ clang, "-c", "-O1", "-Wall", "-Werror", cPath, "-o" ];
+    args: [..] string;
+    args.Allocator = allocator;
+    for a: compile  arrayAdd(*args, a);
+    arrayAdd(*args, obj);
+    msg := runChecked(args[0..<args.Count], allocator);
+    if msg.Count > 0  return msg;
+
+    objects := [1] string.[ obj ];
+    msg = Link.makeArchive(clang, lib, objects[0..<1], allocator);
+    if msg.Count > 0 || !shared  return msg;
+
+    sargs: [..] string;
+    sargs.Allocator = allocator;
+    for a: [5] string.[ clang, "-shared", "-O1", "-Wall", "-Werror" ]  arrayAdd(*sargs, a);
+    #if OS != .Windows  arrayAdd(*sargs, "-fPIC");
+    arrayAdd(*sargs, cPath);
+    arrayAdd(*sargs, "-o");
+    #if OS == .Windows {
+        arrayAdd(*sargs, aprint(allocator, "%.dll", base));
+        // The import library gets another name, so it does not replace the static library.
+        arrayAdd(*sargs, aprint(allocator, "-Wl,/implib:%_dll.lib", base));
+    } else {
+        arrayAdd(*sargs, aprint(allocator, "%.so", base));
+    }
+    return runChecked(sargs[0..<sargs.Count], allocator);
+}
+
+runChecked :: (args: [] string, allocator: Allocator) -> string {
+    code, output := Link.runProgram(args, allocator);
+    if code < 0  return aprint(allocator, "cannot run '%'", args[0]);
+    if code != 0  return aprint(allocator, "'%' failed (exit %):\n%", args[0], code, Strings.trimSpace(output));
+    return "";
+}
+
+exePathIn :: (dir: string, stem: string, allocator: Allocator) -> string {
+    return Workspace.joinNative(dir, Workspace.outputFileName(stem, .Executable, allocator), allocator);
+}
+
+// The IR of the program of a host. Runs main in the VM; the output goes to out.
+// Returns false after a runtime error, which is in diags.
+runMain :: (h: *Workspace.Host, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuilder, allocator: Allocator) -> bool {
+    ref: IR.ProcRef = 0;
+    found := false;
+    for p, i: m.Procs {
+        if p.Name == "main" {
+            ref = cast(IR.ProcRef) i;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        Diag.error(diags, m.File, .{}, "no 'main' procedure found");
+        return false;
+    }
+    vm: VM.Machine;
+    defer VM.destroy(*vm);
+    if !VM.init(*vm, m, diags, out, .{ Resolver = h.State.Opts.Resolver }, allocator)  return false;
+    none: [0] u64;
+    return VM.call(*vm, ref, none[0..<0]);
+}
+
+// Builds the lowered program m and runs the executable. Returns an error message, or the output.
+buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, release: bool, sanitize: bool, allocator: Allocator) -> string, s32, string {
+    bd: Diag.Diagnostics;
+    Diag.init(*bd, allocator);
+    bo := Build.Options.{ Clang = clang, Sanitize = sanitize, FullPath = opts.FullPath };
+    if !Build.writeOutput(cast(*void) *bo, m, *bd, exePath, .Executable, release) {
+        msg := ifx bd.ErrorCount > 0 then diagsText(*bd, allocator) else "the build failed";
+        return msg, 0, "";
+    }
+    args := [1] string.[ exePath ];
+    r := Process.run(args[0..<1], allocator);
+    if !r.Started  return aprint(allocator, "failed to run executable: %", r.Output), 0, "";
+    return "", r.ExitCode, Strings.replaceAll(r.Output, "\r\n", "\n", allocator);
+}
+
+runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    file, loadErr := Source.loadFile(OSFS, path, a);
+    if loadErr != .None {
+        addFailure(s, path, "io", aprint(a, "cannot read file: %", loadErr));
+        return false;
+    }
+    expected, fmtErr := extractExpectedOutput(file.Text, a);
+    if fmtErr.Count > 0 {
+        addFailure(s, path, "format", fmtErr);
+        return false;
+    }
+
+    llvmOnly := hasSuiteMarker(file.Text, "llvm-only");
+    if llvmOnly && !haveClang  return true;
+
+    // A C file next to the program becomes a static library that '#library' finds, and with
+    // '// suite: dynamic-library' also a dynamic library for #foreign calls in #run.
+    libraryPaths: [] string;
+    cPath := aprint(a, "%.c", Strings.trimSuffix(path, ".sm"));
+    cExists, _ := OSFS.exists(cPath);
+    if haveClang && cExists {
+        msg := buildCLibrary(clang, cPath, tmpDir, hasSuiteMarker(file.Text, "dynamic-library"), a);
+        if msg.Count > 0 {
+            addFailure(s, path, "c-library", msg);
+            return false;
+        }
+        libraryPaths = newArray(1, string, a);
+        libraryPaths[0] = tmpDir;
+    }
+
+    // The output of print in #run code is not compared.
+    runOut: StringBuilder;
+    builderInit(*runOut, 64, a);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        ModulePaths    = opts.ModulePaths,
+        LibraryPaths   = libraryPaths,
+        DefaultStdDirs = opts.DefaultStdDirs,
+        Out            = *runOut,
+        FullPath       = opts.FullPath,
+    }, a);
+    defer Workspace.destroy(*h);
+    m: IR.Module;
+    IR.init(*m, file, a);
+    defer IR.destroy(*m);
+
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeCreated(*h);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, a);
+    if Workspace.errorCount(*h) == 0 && def.Checked != null {
+        Lower.lowerFile(*m, def.Checked, .{ FullPath = opts.FullPath });
+    }
+    Workspace.completeAll(*h);
+    Workspace.writeDiagnostics(*h, *diags);
+    if diags.ErrorCount > 0 || def.Checked == null {
+        addFailure(s, path, "check", diagsText(*diags, a));
+        return false;
+    }
+    verifyErr, valid := IR.verify(*m, a);
+    if !valid {
+        addFailure(s, path, "ir", Strings.trimSpace(verifyErr));
+        return false;
+    }
+
+    if !llvmOnly {
+        vd: Diag.Diagnostics;
+        Diag.init(*vd, a);
+        vout: StringBuilder;
+        builderInit(*vout, 256, a);
+        if !runMain(*h, *m, *vd, *vout, a) {
+            addFailure(s, path, "interp", diagsText(*vd, a));
+            return false;
+        }
+        actual := Strings.replaceAll(builderStringView(*vout), "\r\n", "\n", a);
+        if actual != expected {
+            addFailure(s, path, "interp", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, actual));
+            return false;
+        }
+    }
+    if !haveClang  return true;
+
+    for release: [2] bool.[ false, true ] {
+        kind := ifx release then "llvm-release" else "llvm-debug";
+        exePath := exePathIn(tmpDir, aprint(a, "run_%_%", idx, ifx release then "rel" else "dbg"), a);
+        err, code, output := buildAndRun(opts, *m, clang, exePath, release, false, a);
+        if err.Count > 0 {
+            addFailure(s, path, kind, err);
+            return false;
+        }
+        if code != 0 {
+            addFailure(s, path, kind, aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
+            return false;
+        }
+        if output != expected {
+            addFailure(s, path, kind, aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
+            return false;
+        }
+    }
+
+    // The thread sanitizer needs Linux. '// suite: tsan': no report and the expected output.
+    // '// suite: tsan-race': a data race report.
+    #if OS == .Linux {
+        tsan     := hasSuiteMarker(file.Text, "tsan");
+        tsanRace := hasSuiteMarker(file.Text, "tsan-race");
+        if tsan || tsanRace {
+            exePath := exePathIn(tmpDir, aprint(a, "run_%_tsan", idx), a);
+            err, code, output := buildAndRun(opts, *m, clang, exePath, false, true, a);
+            if err.Count > 0 {
+                addFailure(s, path, "tsan", err);
+                return false;
+            }
+            if tsanRace {
+                if !Strings.contains(output, "WARNING: ThreadSanitizer: data race") {
+                    addFailure(s, path, "tsan", aprint(a, "expected a data race report, got exit %: %", code, Strings.trimSpace(output)));
+                    return false;
+                }
+            } else if Strings.contains(output, "WARNING: ThreadSanitizer") || code != 0 {
+                addFailure(s, path, "tsan", aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
+                return false;
+            } else if output != expected {
+                addFailure(s, path, "tsan", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The words after '// build-args:' in text.
+buildArgsOf :: (text: string, allocator: Allocator) -> [] string {
+    args: [..] string;
+    args.Allocator = allocator;
+    lines := Strings.splitLines(text);
+    for true {
+        line, ok := Strings.lineNext(*lines);
+        if !ok  break;
+        l := Strings.trimSpace(line);
+        if !Strings.startsWith(l, "// build-args:")  continue;
+        args.Count = 0;
+        for w: Strings.splitAll(l[14..<l.Count], " ", allocator) {
+            word := Strings.trimSpace(w);
+            if word.Count > 0  arrayAdd(*args, word);
+        }
+    }
+    return args[0..<args.Count];
+}
+
+// A metaprogram of tests/build. The compared output is the print output of its #run code, then '== <name>'
+// and the output of each executable that a workspace wrote, then '== errors' and the diagnostics.
+// '// build-args: a b' gives CompileTimeCommandLine.
+runOneBuild :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
+    if !haveClang  return true;
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    file, loadErr := Source.loadFile(OSFS, path, a);
+    if loadErr != .None {
+        addFailure(s, path, "io", aprint(a, "cannot read file: %", loadErr));
+        return false;
+    }
+    expected, fmtErr := extractExpectedOutput(file.Text, a);
+    if fmtErr.Count > 0 {
+        addFailure(s, path, "format", fmtErr);
+        return false;
+    }
+
+    outDir := Workspace.joinNative(tmpDir, aprint(a, "build_%", idx), a);
+    if !Link.makeDirectories(outDir) {
+        addFailure(s, path, "io", aprint(a, "cannot make '%'", outDir));
+        return false;
+    }
+    defer Link.removeTree(outDir);
+
+    out: StringBuilder;
+    builderInit(*out, 256, a);
+    bo := Build.Options.{ Clang = clang, FullPath = opts.FullPath };
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        OutputPath     = exePathIn(outDir, "default", a),
+        ModulePaths    = opts.ModulePaths,
+        DefaultStdDirs = opts.DefaultStdDirs,
+        CliArgs        = buildArgsOf(file.Text, a),
+        OutDir         = outDir,
+        Output         = Build.outputHook(*bo),
+        Out            = *out,
+        FullPath       = opts.FullPath,
+    }, a);
+    defer Workspace.destroy(*h);
+
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, a);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    Workspace.writeDiagnostics(*h, *diags);
+
+    for ws: h.Workspaces {
+        if !ws.Written || ws.OutputType != .Executable  continue;
+        builderAppend(*out, aprint(a, "== %\n", Strings.trimSuffix(Check.baseOf(Check.normalizePath(ws.ExePath, a)), ".exe")));
+        args := [1] string.[ ws.ExePath ];
+        r := Process.run(args[0..<1], a);
+        if !r.Started {
+            addFailure(s, path, "build", aprint(a, "cannot run '%': %", ws.ExePath, r.Output));
+            return false;
+        }
+        builderAppend(*out, Strings.replaceAll(r.Output, "\r\n", "\n", a));
+        if r.ExitCode != 0  builderAppend(*out, aprint(a, "exit %\n", r.ExitCode));
+    }
+    if diags.List.Count > 0 {
+        builderAppend(*out, "== errors\n");
+        builderAppend(*out, formatGoldenDiagnostics(*diags, Check.dirOf(path), opts.FullPath, a));
+    }
+
+    actual := builderStringView(*out);
+    if actual != expected {
+        addFailure(s, path, "build", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, actual));
+        return false;
+    }
+    return true;
+}
+
+Actual :: struct {
+    Line:    s64;
+    Message: string;
+    Matched: bool;
+}
+
+// Compares the diagnostics of severity sev with the annotations and appends the differences to msg.
+checkDiags :: (diags: *Diag.Diagnostics, sev: Diag.Severity, label: string, expected: [] ExpectedDiag, msg: *StringBuilder, a: Allocator) -> bool {
+    ok := true;
+    actuals: [..] Actual;
+    actuals.Allocator = a;
+    for d: diags.List {
+        if d.Severity != sev  continue;
+        line: s64 = 0;
+        if d.File != null  line = Source.lineCol(d.File, d.Span.Lo).Line;
+        text := ifx d.Tag.Count > 0 then aprint(a, "% [%]", d.Message, d.Tag) else d.Message;
+        arrayAdd(*actuals, Actual.{ Line = line, Message = text });
+    }
+    for exp: expected {
+        found := false;
+        for i: 0..<actuals.Count {
+            act := *actuals[i];
+            if act.Matched || act.Line != exp.Line  continue;
+            if exp.Substr.Count > 0 && !Strings.contains(act.Message, exp.Substr)  continue;
+            act.Matched = true;
+            found = true;
+            break;
+        }
+        if !found {
+            ok = false;
+            if exp.Substr.Count > 0 {
+                builderAppend(msg, aprint(a, "\n  missing expected % on line % containing '%'", label, exp.Line, exp.Substr));
+            } else {
+                builderAppend(msg, aprint(a, "\n  missing expected % on line %", label, exp.Line));
+            }
+        }
+    }
+    for act: actuals {
+        if !act.Matched {
+            ok = false;
+            builderAppend(msg, aprint(a, "\n  unexpected % on line %: %", label, act.Line, act.Message));
+        }
+    }
+    return ok;
+}
+
+runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> bool {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    file, loadErr := Source.loadFile(OSFS, path, a);
+    if loadErr != .None {
+        addFailure(s, path, "io", aprint(a, "cannot read file: %", loadErr));
+        return false;
+    }
+
+    gpath := goldenPathFor(path, a);
+    hasGolden, _ := OSFS.exists(gpath);
+    hasErrTag  := Strings.contains(file.Text, "// error:");
+    hasWarnTag := Strings.contains(file.Text, "// warning:");
+
+    expected: [] ExpectedDiag;
+    parseErr: string;
+    if hasErrTag {
+        expected, parseErr = parseExpectedErrors(file.Text, a);
+        if parseErr.Count > 0 {
+            addFailure(s, path, "format", parseErr);
+            return false;
+        }
+    }
+    expectedWarns: [] ExpectedDiag;
+    if hasWarnTag {
+        expectedWarns, parseErr = parseExpectedWarnings(file.Text, a);
+        if parseErr.Count > 0 {
+            addFailure(s, path, "format", parseErr);
+            return false;
+        }
+    }
+    if !hasErrTag && !hasWarnTag && !hasGolden && !opts.UpdateGolden {
+        addFailure(s, path, "format", "no '// error: line N', '// warning: line N' annotation or .golden file found");
+        return false;
+    }
+
+    out: StringBuilder;
+    builderInit(*out, 64, a);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        ModulePaths    = opts.ModulePaths,
+        DefaultStdDirs = opts.DefaultStdDirs,
+        Out            = *out,
+        FullPath       = opts.FullPath,
+    }, a);
+    defer Workspace.destroy(*h);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, a);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    Workspace.writeDiagnostics(*h, *diags);
+
+    ok := true;
+    msg: StringBuilder;
+    builderInit(*msg, 256, a);
+    if hasErrTag {
+        if !checkDiags(*diags, .Error, "error", expected, *msg, a)  ok = false;
+    } else if hasWarnTag && diags.ErrorCount > 0 {
+        none: [] ExpectedDiag;
+        if !checkDiags(*diags, .Error, "error", none, *msg, a)  ok = false;
+    }
+    if hasWarnTag {
+        if !checkDiags(*diags, .Warning, "warning", expectedWarns, *msg, a)  ok = false;
+    }
+
+    actualGolden := formatGoldenDiagnostics(*diags, errDir, opts.FullPath, a);
+    if opts.UpdateGolden {
+        if OSFS.writeEntireFile(gpath, cast([] u8) actualGolden) != .None {
+            addFailure(s, path, "golden", aprint(a, "cannot write golden file '%'", gpath));
+            return false;
+        }
+    } else if hasGolden {
+        data, readErr := OSFS.readEntireFile(gpath, a);
+        if readErr != .None {
+            addFailure(s, path, "golden", aprint(a, "cannot read golden file '%'", gpath));
+            return false;
+        }
+        expectedGolden := Strings.replaceAll(cast(string) data, "\r\n", "\n", a);
+        if actualGolden != expectedGolden {
+            ok = false;
+            builderAppend(*msg, aprint(a, "\n  diagnostic output does not match golden file '%' (run 'seam test-suite -update-golden' to update)\nexpected:\n%\ngot:\n%", gpath, expectedGolden, actualGolden));
+        }
+    } else if opts.RequireGolden {
+        ok = false;
+        builderAppend(*msg, aprint(a, "\n  missing golden file '%' (run 'seam test-suite -update-golden' to create it)", gpath));
+    }
+
+    if !ok  addFailure(s, path, "error", builderStringView(*msg));
+    return ok;
+}
