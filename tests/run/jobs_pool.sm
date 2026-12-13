@@ -1,0 +1,74 @@
+// suite: llvm-only
+// suite: tsan
+// The worker pool of the compiler: each index of forEach runs once, groups wait for their own jobs, and
+// jobs write to memory that the waiting thread reads without a lock after wait.
+
+#import "Core";
+
+#load "../../compiler/modules/Jobs/Jobs.sm";
+
+Item :: struct {
+    Job:    Job;
+    Input:  s64;
+    Output: s64;
+}
+
+square :: (data: *void) {
+    item := cast(*Item) data;
+    item.Output = item.Input * item.Input;
+}
+
+Marks :: struct {
+    Hits: [100] s64;
+}
+
+mark :: (index: s64, data: *void) {
+    marks := cast(*Marks) data;
+    marks.Hits[index] += 1;
+}
+
+main :: () {
+    pool: Pool;
+    ok := init(*pool, 4);
+    print("started % slots %\n", ok, slots(*pool));
+
+    items: [32] Item;
+    group: Group;
+    for i: 0..<32 {
+        items[i].Input = i;
+        submit(*pool, *group, *items[i].Job, square, *items[i]);
+    }
+    wait(*pool, *group);
+    total: s64 = 0;
+    for items  total += it.Output;
+    print("squares %\n", total);
+
+    marks: Marks;
+    forEach(*pool, 100, mark, *marks);
+    once := true;
+    for marks.Hits  if it != 1  once = false;
+    print("each index once %\n", once);
+
+    // The same group again after it was done.
+    items[0].Input = 7;
+    submit(*pool, *group, *items[0].Job, square, *items[0]);
+    wait(*pool, *group);
+    print("again %\n", items[0].Output);
+    destroy(*pool);
+
+    single: Pool;
+    init(*single, 1);
+    forEach(*single, 100, mark, *marks);
+    twice := true;
+    for marks.Hits  if it != 2  twice = false;
+    print("one slot %\n", twice);
+    destroy(*single);
+}
+
+/* expected
+started true slots 4
+squares 10416
+each index once true
+again 49
+one slot true
+*/

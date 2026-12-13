@@ -1,0 +1,193 @@
+// Worker pool of the compiler (Apache 2.0 license, see LICENSE).
+//
+// A Pool runs jobs on worker threads. With one job slot (-jobs 1) the pool has no thread and submit
+// runs the job at once on the calling thread. A Group counts the jobs of one batch; wait returns
+// when all of them are done. The thread that waits runs queued jobs too, so a wait never needs an idle
+// worker.
+//
+// A job runs with the HEAP allocator in its context, never with the allocator of the caller: the
+// tracking allocator and the arenas of the caller are not thread safe. A job gets its memory from the
+// arena of its own work unit. The job storage belongs to the caller until its group is done.
+
+#import "Core";
+#import "Thread";
+
+JobProc :: #type (data: *void);
+
+Job :: struct {
+    Run:   JobProc;
+    Data:  *void;
+    Group: *Group;
+    Next:  *Job;
+}
+
+// The jobs of one batch. A zero Group is ready to use.
+Group :: struct {
+    Lock:    Mutex;
+    Done:    Condition;
+    Pending: s64;
+}
+
+Pool :: struct #no_copy {
+    Count:   s64;       // the job slots; 1 has no worker thread
+    Threads: [..] *Thread;
+    Lock:    Mutex;
+    Wake:    Condition;
+    Head:    *Job;
+    Tail:    *Job;
+    Stop:    bool;
+
+}
+
+// A pool of count job slots: count - 1 worker threads. The calling thread is the last slot while it waits.
+// Returns false when the OS cannot start a thread; the pool then has fewer workers and still works.
+init :: (p: *Pool, count: s64) -> bool {
+    p.* = .{};
+    p.Count = ifx count < 1 then cast(s64) 1 else count;
+    ok := true;
+    for 1..<p.Count {
+        t := new(Thread, HEAP);
+        if !threadStart(t, workerMain, p) {
+            free(t, sizeOf(Thread), HEAP);
+            ok = false;
+            break;
+        }
+        p.Threads.Allocator = HEAP;
+        arrayAdd(*p.Threads, t);
+    }
+    return ok;
+}
+
+// Waits for the workers. Jobs that are queued still run first.
+destroy :: (p: *Pool) {
+    mutexLock(*p.Lock);
+    p.Stop = true;
+    conditionBroadcast(*p.Wake);
+    mutexUnlock(*p.Lock);
+    for t: p.Threads {
+        threadJoin(t);
+        free(t, sizeOf(Thread), HEAP);
+    }
+    arrayFree(*p.Threads);
+}
+
+// The number of threads that run jobs at the same time, the caller of wait included.
+slots :: (p: *Pool) -> s64 {
+    if p == null  return 1;
+    return p.Threads.Count + 1;
+}
+
+// Queues the job. Without worker threads it runs the job here and returns when it is done.
+submit :: (p: *Pool, g: *Group, job: *Job, run: JobProc, data: *void) {
+    job.Run   = run;
+    job.Data  = data;
+    job.Group = g;
+    job.Next  = null;
+    mutexLock(*g.Lock);
+    g.Pending += 1;
+    mutexUnlock(*g.Lock);
+    if p.Threads.Count == 0 {
+        runJob(job);
+        return;
+    }
+    mutexLock(*p.Lock);
+    if p.Tail != null  p.Tail.Next = job;
+    else               p.Head = job;
+    p.Tail = job;
+    conditionSignal(*p.Wake);
+    mutexUnlock(*p.Lock);
+}
+
+// Returns when every job of the group is done. The caller runs queued jobs meanwhile.
+wait :: (p: *Pool, g: *Group) {
+    for true {
+        mutexLock(*g.Lock);
+        pending := g.Pending;
+        mutexUnlock(*g.Lock);
+        if pending == 0  return;
+
+        mutexLock(*p.Lock);
+        job := takeJob(p);
+        mutexUnlock(*p.Lock);
+        if job != null {
+            runJob(job);
+            continue;
+        }
+        // Every job of the group runs on a worker: sleep until one finishes.
+        mutexLock(*g.Lock);
+        for g.Pending > 0  conditionWait(*g.Done, *g.Lock);
+        mutexUnlock(*g.Lock);
+        return;
+    }
+}
+
+// Runs fn(i, data) for i in 0..<count and returns when all are done. Index i is the order of the
+// result, so the caller can merge in a fixed order.
+forEach :: (p: *Pool, count: s64, fn: (index: s64, data: *void), data: *void) {
+    if count <= 0  return;
+    if p == null || p.Threads.Count == 0 || count == 1 {
+        for i: 0..<count  fn(i, data);
+        return;
+    }
+    items := newArray(count, ForItem, HEAP);
+    defer free(items.Data, items.Count * sizeOf(ForItem), HEAP);
+    jobs := newArray(count, Job, HEAP);
+    defer free(jobs.Data, jobs.Count * sizeOf(Job), HEAP);
+    g: Group;
+    for i: 0..<count {
+        items[i] = .{ Fn = fn, Index = i, Data = data };
+        submit(p, *g, *jobs[i], forEachJob, *items[i]);
+    }
+    wait(p, *g);
+}
+
+#scope_file
+
+ForItem :: struct {
+    Fn:    (index: s64, data: *void);
+    Index: s64;
+    Data:  *void;
+}
+
+forEachJob :: (data: *void) {
+    item := cast(*ForItem) data;
+    item.Fn(item.Index, item.Data);
+}
+
+// The caller holds p.Lock.
+takeJob :: (p: *Pool) -> *Job {
+    job := p.Head;
+    if job == null  return null;
+    p.Head = job.Next;
+    if p.Head == null  p.Tail = null;
+    job.Next = null;
+    return job;
+}
+
+runJob :: (job: *Job) {
+    saved := context.Allocator;
+    context.Allocator = HEAP;
+    job.Run(job.Data);
+    context.Allocator = saved;
+    g := job.Group;
+    mutexLock(*g.Lock);
+    g.Pending -= 1;
+    if g.Pending == 0  conditionBroadcast(*g.Done);
+    mutexUnlock(*g.Lock);
+}
+
+workerMain :: (data: *void) {
+    p := cast(*Pool) data;
+    context.Allocator = HEAP;
+    for true {
+        mutexLock(*p.Lock);
+        job := takeJob(p);
+        for job == null && !p.Stop {
+            conditionWait(*p.Wake, *p.Lock);
+            job = takeJob(p);
+        }
+        mutexUnlock(*p.Lock);
+        if job == null  return;
+        runJob(job);
+    }
+}
