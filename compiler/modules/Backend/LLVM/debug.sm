@@ -20,15 +20,25 @@ initDebug :: (e: *Emitter) {
 
     e.ProcSps = newArray(e.M.Procs.Count, MetadataRef, e.Alloc);
     for p, i: e.M.Procs {
-        if p.Linkage == .Foreign || p.DebugType == null  continue;
-        pf    := procFile(e, p);
-        file  := fileMd(e, pf);
-        line  := cast(u32) Source.lineCol(pf, p.Span.Lo).Line;
-        name  := ifx p.DebugName.Count > 0 then p.DebugName else p.Name;
-        local := p.Linkage == .Internal;
-        e.ProcSps[i] = diBuilderCreateFunction(e.Dib, file, name.Data, cast(u64) name.Count, p.Name.Data, cast(u64) p.Name.Count, file, line, diSubroutine(e, p.DebugType), ifx local then cast(s32) 1 else cast(s32) 0, 1, line, 0, ifx e.Opts.Release then cast(s32) 1 else cast(s32) 0);
-        HM.set(e.InlineSps, inlineKey(e, pf, p.Span, p.Name), e.ProcSps[i]);
+        if e.Plan != null && !e.Plan.ProcDefined[i]  continue;
+        procSp(e, i);
     }
+}
+
+// The subprogram of procedure i, made at the first call. Null for a procedure without debug info.
+procSp :: (e: *Emitter, i: s64) -> MetadataRef {
+    if e.ProcSps[i] != null  return e.ProcSps[i];
+    p := e.M.Procs[i];
+    if p.Linkage == .Foreign || p.DebugType == null  return null;
+    pf    := procFile(e, p);
+    file  := fileMd(e, pf);
+    line  := cast(u32) Source.lineCol(pf, p.Span.Lo).Line;
+    name  := ifx p.DebugName.Count > 0 then p.DebugName else p.Name;
+    local := p.Linkage == .Internal;
+    sp := diBuilderCreateFunction(e.Dib, file, name.Data, cast(u64) name.Count, p.Name.Data, cast(u64) p.Name.Count, file, line, diSubroutine(e, p.DebugType), ifx local then cast(s32) 1 else cast(s32) 0, 1, line, 0, ifx e.Opts.Release then cast(s32) 1 else cast(s32) 0);
+    e.ProcSps[i] = sp;
+    HM.set(e.InlineSps, inlineKey(e, pf, p.Span, p.Name), sp);
+    return sp;
 }
 
 // The key of an inlined subprogram: the file, the span and the symbol. It lives as long as the emitter.
@@ -38,7 +48,7 @@ inlineKey :: (e: *Emitter, f: *Source.SourceFile, span: Source.Span, name: strin
 
 // The subprogram of an inlined callee: reuses the module procedure's subprogram when present.
 inlineSp :: (e: *Emitter, inl: *LIR.InlineInfo) -> MetadataRef {
-    if inl.HasCallee  return e.ProcSps[cast(s64) inl.Callee];
+    if inl.HasCallee  return procSp(e, cast(s64) inl.Callee);
     pf := ifx inl.File != null then inl.File else e.M.File;
     key := inlineKey(e, pf, inl.Span, inl.Name);
     sp, found := HM.get(e.InlineSps, key);
@@ -187,6 +197,7 @@ declareGlobalVariables :: (e: *Emitter) {
     expr := diBuilderCreateExpression(e.Dib, null, 0);
     for g, i: e.M.Globals {
         if g.File == null || g.DebugType == null  continue;
+        if e.Plan != null && !e.Plan.GlobalDefined[i]  continue;
         line := cast(u32) Source.lineCol(g.File, g.Span.Lo).Line;
         name := ifx g.DebugName.Count > 0 then g.DebugName else g.Name;
         gv   := diBuilderCreateGlobalVariableExpression(e.Dib, e.DiCu, name.Data, cast(u64) name.Count, null, 0, fileMd(e, g.File), line, diType(e, g.DebugType), 1, expr, null, 0);

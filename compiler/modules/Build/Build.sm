@@ -17,6 +17,7 @@ Codegen   :: #import "Codegen";
 Link      :: #import "Link";
 Workspace :: #import "Workspace";
 Strings   :: #import "Strings";
+Jobs      :: #import "Jobs";
 Backend   :: #import "Backend"(impl = "LLVM");
 OSFS      :: #import "FileSystem"(impl = "OS");
 OSClock   :: #import "Clock"(impl = "OS");
@@ -38,6 +39,8 @@ Options :: struct {
     Verify:   bool;          // verify the Lowered IR and the LLVM module
     FullPath: (path: string, allocator: Allocator) -> string;
     Timings:  *Timings;      // null: no times
+    Pool:     *Jobs.Pool;    // worker threads of the backend; null: one thread
+    PartProcs: s64;          // the least number of procedures of a backend batch; 0: the default
 }
 
 // The hook of the workspaces for the options. opts must stay alive while the hook is in use.
@@ -76,6 +79,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         Debug         = !release && m.File != null,
         EntryPoint    = kind == .Executable,
         SharedLibrary = kind == .SharedLibrary,
+        Pool          = opts.Pool,
     };
     if !Codegen.lowerModule(*lm, m, diags, cg)  return false;
     if opts.Verify {
@@ -103,9 +107,12 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         DiscardNames   = !opts.KeepLL,
         Verify         = opts.Verify,
         FullPath       = opts.FullPath,
+        Pool           = opts.Pool,
+        PartProcs      = opts.PartProcs,
     };
     if opts.Timings != null  bo.Times = *opts.Timings.Backend;
-    err := Backend.writeObject(*lm, bo, objectPath, textPath, a);
+    objects, err := Backend.writeObjects(*lm, bo, objectPath, textPath, a);
+    defer for o: objects  OSFS.remove(o);
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;
@@ -131,9 +138,9 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         RuntimeObject = runtimeObject,
         Release  = release,
         Sanitize = opts.Sanitize,
+        ExtraObjects = objects[1..<objects.Count],
     };
     err = Link.link(objectPath, path, libs, lo, a);
-    OSFS.remove(objectPath);
     if opts.Timings != null  opts.Timings.LinkNs += OSClock.now() - start;
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);

@@ -14,6 +14,7 @@ OSClock :: #import "Clock"(impl = "OS");
 #load "llvmc.sm";
 #load "emit.sm";
 #load "debug.sm";
+#load "split.sm";
 
 writeObject :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator := context.Allocator) -> string {
     // The result is made after the temporary memory is rewound, so allocator can be TEMP.
@@ -22,9 +23,53 @@ writeObject :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: str
     defer arenaFree(*scratch);
     result: string;
     withTempMark {
-        result = writeObjectTemp(m, resolveTarget(opts), objectPath, textPath, arenaAllocator(*scratch));
+        result = writeObjectTemp(m, resolveTarget(opts), objectPath, textPath, null, arenaAllocator(*scratch));
     }
     return Strings.clone(result, allocator);
+}
+
+writeObjects :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator := context.Allocator) -> [] string, string {
+    o := resolveTarget(opts);
+    plans: [] PartPlan;
+    scratch: Arena;
+    arenaInit(*scratch, 64 * KiB);
+    defer arenaFree(*scratch);
+    if o.Pool != null && o.Pool.Threads.Count > 0 {
+        least := ifx o.PartProcs > 0 then o.PartProcs else cast(s64) 256;
+        count := Jobs.slots(o.Pool);
+        if count > m.Procs.Count / least  count = m.Procs.Count / least;
+        plans = planParts(m, count, arenaAllocator(*scratch));
+    }
+    if plans.Count == 0 {
+        single := newArray(1, string, allocator);
+        single[0] = objectPath;
+        return single, writeObject(m, opts, objectPath, textPath, allocator);
+    }
+
+    work := PartWork.{ M = m, Opts = o, Plans = plans, Text = textPath };
+    jobs := newArray(plans.Count + 1, PartResult, HEAP);
+    defer free(jobs.Data, jobs.Count * sizeOf(PartResult), HEAP);
+    work.Results = jobs;
+    objects := newArray(plans.Count, string, allocator);
+    for k: 0..<plans.Count {
+        objects[k] = ifx k == 0 then objectPath else partPath(objectPath, k, allocator);
+        jobs[k].Path = objects[k];
+    }
+    initTargets();
+    // The batches, and the text of the whole module as one more job.
+    Jobs.forEach(o.Pool, plans.Count + (ifx textPath.Count > 0 then 1 else 0), partRun, *work);
+
+    first := "";
+    for r, k: jobs {
+        if r.Err.Count > 0 && first.Count == 0  first = r.Err;
+        if o.Times != null {
+            o.Times.EmitNs += r.Times.EmitNs;
+            o.Times.OptNs  += r.Times.OptNs;
+            o.Times.ObjNs  += r.Times.ObjNs;
+        }
+        arenaFree(*jobs[k].Arena);
+    }
+    return objects, Strings.clone(first, allocator);
 }
 
 moduleText :: (m: *LIR.Module, opts: Options, allocator := context.Allocator) -> string, bool {
@@ -40,6 +85,43 @@ moduleText :: (m: *LIR.Module, opts: Options, allocator := context.Allocator) ->
 }
 
 #scope_file
+
+PartResult :: struct {
+    Path:  string;
+    Err:   string;   // in Arena
+    Times: Times;
+    Arena: Arena;
+}
+
+PartWork :: struct {
+    M:       *LIR.Module;
+    Opts:    Options;
+    Plans:   [] PartPlan;
+    Text:    string;
+    Results: [] PartResult;
+}
+
+// Job k < Plans.Count builds the object file of batch k. The job after them writes the text.
+partRun :: (k: s64, data: *void) {
+    w := cast(*PartWork) data;
+    r := *w.Results[k];
+    arenaInit(*r.Arena, 4 * KiB, HEAP);
+    a := arenaAllocator(*r.Arena);
+    opts := w.Opts;
+    opts.Times = *r.Times;
+    withTempMark {
+        if k < w.Plans.Count  r.Err = writeObjectTemp(w.M, opts, r.Path, "", *w.Plans[k], a);
+        else                  r.Err = writeTextTemp(w.M, opts, w.Text, a);
+    }
+}
+
+// The path of the object file of batch k: a ".pK" before the extension.
+partPath :: (path: string, k: s64, allocator: Allocator) -> string {
+    dot := Strings.lastIndexOf(path, cast(u8) 46);
+    sep := lastSeparator(path);
+    if dot <= sep  return aprint(allocator, "%.p%", path, k);
+    return aprint(allocator, "%.p%%", path[0..<dot], k, path[dot..<path.Count]);
+}
 
 targetsReady := false;
 
@@ -131,7 +213,7 @@ runPipeline :: (em: Emitted, tm: TargetMachineRef, opts: Options, allocator: All
     return "";
 }
 
-writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator: Allocator) -> string {
+writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, plan: *PartPlan, allocator: Allocator) -> string {
     pic := opts.Target.SDK.ABI.PICByDefault;
     tm, tmErr := createMachine(opts, pic, allocator);
     if tm == null  return tmErr;
@@ -142,7 +224,7 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
     defer arenaFree(*arena);
     times := opts.Times;
     mark: s64 = ifx times != null then OSClock.now() else 0;
-    em := emitModule(m, opts, tm, *arena);
+    em := emitModule(m, opts, tm, *arena, plan);
     defer disposeEmitted(em);
     if times != null {
         now := OSClock.now();
@@ -175,6 +257,30 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
         return aprint(allocator, "cannot write '%': %", objectPath, takeMessage(msg, TEMP));
     }
     if times != null  times.ObjNs += OSClock.now() - mark;
+    return "";
+}
+
+// The text of the whole module as writeObjectTemp writes it before the passes.
+writeTextTemp :: (m: *LIR.Module, opts: Options, textPath: string, allocator: Allocator) -> string {
+    pic := opts.Target.SDK.ABI.PICByDefault;
+    tm, tmErr := createMachine(opts, pic, allocator);
+    if tm == null  return tmErr;
+    defer disposeTargetMachine(tm);
+
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    em := emitModule(m, opts, tm, *arena);
+    defer disposeEmitted(em);
+    if opts.Verify {
+        verr := verifyEmitted(em, allocator);
+        if verr.Count > 0  return verr;
+    }
+    if pic  addPicFlags(em, opts.Executable);
+    msg: *u8 = null;
+    if printModuleToFile(em.Mod, tempCString(textPath), *msg) != 0 {
+        return aprint(allocator, "cannot write '%': %", textPath, takeMessage(msg, TEMP));
+    }
     return "";
 }
 

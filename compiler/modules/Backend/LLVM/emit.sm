@@ -54,6 +54,7 @@ SigAttr :: struct {
 
 Emitter :: struct {
     M:              *LIR.Module;
+    Plan:           *PartPlan; // null: the whole module; else one batch of its procedures
     Opts:           Options;
     Names:          bool;
     Alloc:          Allocator; // the data of the emitter
@@ -112,9 +113,10 @@ noName :: () -> *u8 {
 }
 
 // Builds the LLVM module of the Lowered IR module m. The triple and the data layout come from tm.
-emitModule :: (m: *LIR.Module, opts: Options, tm: TargetMachineRef, arena: *Arena) -> Emitted {
+emitModule :: (m: *LIR.Module, opts: Options, tm: TargetMachineRef, arena: *Arena, plan: *PartPlan = null) -> Emitted {
     e: Emitter;
     e.M     = m;
+    e.Plan  = plan;
     e.Opts  = opts;
     e.Names = !opts.DiscardNames;
     e.Alloc = arenaAllocator(arena);
@@ -143,7 +145,7 @@ emitModule :: (m: *LIR.Module, opts: Options, tm: TargetMachineRef, arena: *Aren
     if e.DebugEnabled  initDebug(*e);
     initGlobals(*e);
     for p, i: m.Procs {
-        if p.Linkage != .Foreign  emitProc(*e, p, i);
+        if p.Linkage != .Foreign && (plan == null || plan.ProcDefined[i])  emitProc(*e, p, i);
     }
     if e.DebugEnabled {
         diBuilderFinalize(e.Dib);
@@ -266,12 +268,16 @@ declareSigs :: (e: *Emitter) {
 declareGlobals :: (e: *Emitter) {
     e.Globals = newArray(e.M.Globals.Count, ValueRef, e.Alloc);
     for g, i: e.M.Globals {
+        if e.Plan != null && !e.Plan.GlobalNeeded[i]  continue;
         withTempMark {
             v := addGlobal(e.Mod, globalType(e, g), tempCString(g.Name));
             if g.Private {
                 setLinkage(v, LINKAGE_PRIVATE);
                 setGlobalConstant(v, 1);
                 setUnnamedAddress(v, UNNAMED_ADDR_GLOBAL);
+            } else if e.Plan != null {
+                // Another batch can use it: external, not exported from the program.
+                setVisibility(v, VISIBILITY_HIDDEN);
             } else {
                 setLinkage(v, LINKAGE_INTERNAL);
             }
@@ -285,6 +291,7 @@ declareGlobals :: (e: *Emitter) {
 // The initializers after all globals and procedures: an initializer can name any of them.
 initGlobals :: (e: *Emitter) {
     for g, i: e.M.Globals {
+        if e.Plan != null && !e.Plan.GlobalDefined[i]  continue;
         withTempMark {
             setInitializer(e.Globals[i], globalInit(e, g));
         }
@@ -361,7 +368,11 @@ declareProcs :: (e: *Emitter) {
             if p.Noreturn  addFnAttr(e, fn, ATTR_NORETURN, 0);
             if p.ColdConv  setFunctionCallConv(fn, CALL_CONV_COLD);
             if p.Linkage == .Foreign  continue;
-            if p.Linkage == .Internal  setLinkage(fn, LINKAGE_INTERNAL);
+            if p.Linkage == .Internal {
+                if e.Plan != null  setVisibility(fn, VISIBILITY_HIDDEN);
+                else               setLinkage(fn, LINKAGE_INTERNAL);
+            }
+            if e.Plan != null && !e.Plan.ProcDefined[i]  continue;
             // An exported definition of an ELF shared library can be preempted, so it is not dso_local.
             if p.Linkage == .DllExport  setDLLStorageClass(fn, DLL_EXPORT);
             addFnAttr(e, fn, ATTR_UWTABLE, 2);
