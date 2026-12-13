@@ -1,0 +1,195 @@
+// Process of the OS, Windows: CreateProcessW with a pipe for the output (zlib license, see
+// LICENSE-ZLIB). The arguments are quoted as the C runtime reads them.
+
+run :: (args: [] string, allocator := context.Allocator) -> Result {
+    result: Result;
+    if args.Count == 0  return result;
+
+    readEnd, writeEnd, nul: *void;
+    info: ProcessInformation;
+    started := false;
+    {
+        // The rewind comes before the output is allocated: allocator can be TEMP.
+        mark := tempMark();
+        defer tempRewind(mark);
+        security := SecurityAttributes.{ Length = cast(u32) sizeOf(SecurityAttributes), InheritHandle = 1 };
+        if CreatePipe(*readEnd, *writeEnd, *security, 0) == 0 {
+            result.Output = failureText(args[0], allocator);
+            return result;
+        }
+        SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+        nul = CreateFileW(toWide("NUL"), GENERIC_READ, FILE_SHARE_ALL, cast(*void) *security, OPEN_EXISTING, 0, null);
+        started = start(args, nul, writeEnd, writeEnd, true, *info);
+    }
+    CloseHandle(writeEnd);
+    if cast(s64) cast(u64) nul != -1  CloseHandle(nul);
+    if !started {
+        CloseHandle(readEnd);
+        result.Output = failureText(args[0], allocator);
+        return result;
+    }
+
+    bytes: [..] u8;
+    bytes.Allocator = allocator;
+    chunk: [4096] u8;
+    for true {
+        got: u32;
+        if ReadFile(readEnd, *chunk[0], 4096, *got, null) == 0 || got == 0  break;
+        for i: 0..<cast(s64) got  arrayAdd(*bytes, chunk[i]);
+    }
+    CloseHandle(readEnd);
+    WaitForSingleObject(info.Process, 0xFFFF_FFFF);
+    code: u32;
+    GetExitCodeProcess(info.Process, *code);
+    CloseHandle(info.Process);
+    CloseHandle(info.Thread);
+    result.Started  = true;
+    result.ExitCode = cast(s32) code;
+    result.Output   = cast(string) bytes[0..<bytes.Count];
+    return result;
+}
+
+runInherited :: (args: [] string) -> s32, bool {
+    if args.Count == 0  return 0, false;
+    info: ProcessInformation;
+    mark := tempMark();
+    started := start(args, null, null, null, false, *info);
+    tempRewind(mark);
+    if !started  return 0, false;
+    WaitForSingleObject(info.Process, 0xFFFF_FFFF);
+    code: u32;
+    GetExitCodeProcess(info.Process, *code);
+    CloseHandle(info.Process);
+    CloseHandle(info.Thread);
+    return cast(s32) code, true;
+}
+
+currentId :: () -> s64 {
+    return cast(s64) GetCurrentProcessId();
+}
+
+#scope_file
+
+KERNEL32 :: #system_library "kernel32";
+
+CP_UTF8                :: cast(u32) 65001;
+GENERIC_READ           :: cast(u32) 0x8000_0000;
+FILE_SHARE_ALL         :: cast(u32) 7;
+OPEN_EXISTING          :: cast(u32) 3;
+HANDLE_FLAG_INHERIT    :: cast(u32) 1;
+STARTF_USESTDHANDLES   :: cast(u32) 0x100;
+
+SecurityAttributes :: struct {
+    Length:             u32;
+    SecurityDescriptor: *void;
+    InheritHandle:      s32;
+}
+
+StartupInfo :: struct {
+    Size:          u32;
+    Reserved:      *u16;
+    Desktop:       *u16;
+    Title:         *u16;
+    X:             u32;
+    Y:             u32;
+    XSize:         u32;
+    YSize:         u32;
+    XCountChars:   u32;
+    YCountChars:   u32;
+    FillAttribute: u32;
+    Flags:         u32;
+    ShowWindow:    u16;
+    Reserved2Size: u16;
+    Reserved2:     *u8;
+    StdInput:      *void;
+    StdOutput:     *void;
+    StdError:      *void;
+}
+
+ProcessInformation :: struct {
+    Process:   *void;
+    Thread:    *void;
+    ProcessId: u32;
+    ThreadId:  u32;
+}
+
+CreateProcessW :: (application: *u16, commandLine: *u16, processSecurity: *void, threadSecurity: *void, inheritHandles: s32, flags: u32, environment: *void, directory: *u16, startup: *StartupInfo, info: *ProcessInformation) -> s32 #foreign KERNEL32;
+CreatePipe :: (readPipe: **void, writePipe: **void, security: *SecurityAttributes, size: u32) -> s32 #foreign KERNEL32;
+SetHandleInformation :: (handle: *void, mask: u32, flags: u32) -> s32 #foreign KERNEL32;
+CreateFileW :: (path: *u16, access: u32, share: u32, security: *void, disposition: u32, flags: u32, template: *void) -> *void #foreign KERNEL32;
+CloseHandle :: (handle: *void) -> s32 #foreign KERNEL32;
+ReadFile :: (handle: *void, buffer: *u8, count: u32, done: *u32, overlapped: *void) -> s32 #foreign KERNEL32;
+WaitForSingleObject :: (handle: *void, milliseconds: u32) -> u32 #foreign KERNEL32;
+GetExitCodeProcess :: (process: *void, code: *u32) -> s32 #foreign KERNEL32;
+GetCurrentProcessId :: () -> u32 #foreign KERNEL32;
+MultiByteToWideChar :: (codePage: u32, flags: u32, text: *u8, count: s32, wide: *u16, wideCount: s32) -> s32 #foreign KERNEL32;
+
+toWide :: (text: string) -> *u16 {
+    count := MultiByteToWideChar(CP_UTF8, 0, text.Data, cast(s32) text.Count, null, 0);
+    wide := cast(*u16) alloc((cast(s64) count + 1) * 2, 2, TEMP);
+    MultiByteToWideChar(CP_UTF8, 0, text.Data, cast(s32) text.Count, wide, count);
+    return wide;
+}
+
+failureText :: (program: string, allocator: Allocator) -> string {
+    return aprint(allocator, "cannot run '%'", program);
+}
+
+// One argument as the C runtime of Windows reads it: in quotes when it has a space, a tab or a
+// quote, with a backslash before each quote and before the closing quote.
+appendQuoted :: (b: *StringBuilder, arg: string) {
+    plain := arg.Count > 0;
+    for i: 0..<arg.Count {
+        c := arg[i];
+        if c == 32 || c == 9 || c == 34  plain = false;
+    }
+    if plain {
+        builderAppend(b, arg);
+        return;
+    }
+    builderAppendByte(b, 34);
+    slashes: s64 = 0;
+    for i: 0..<arg.Count {
+        c := arg[i];
+        if c == 92 {
+            slashes += 1;
+            continue;
+        }
+        // Backslashes before a quote are doubled, and the quote gets one more.
+        count := slashes;
+        if c == 34  count = slashes * 2 + 1;
+        for count > 0 {
+            builderAppendByte(b, 92);
+            count -= 1;
+        }
+        slashes = 0;
+        builderAppendByte(b, c);
+    }
+    // Backslashes before the closing quote are doubled.
+    count := slashes * 2;
+    for count > 0 {
+        builderAppendByte(b, 92);
+        count -= 1;
+    }
+    builderAppendByte(b, 34);
+}
+
+// Starts the program. With redirect, the three handles are its standard streams. The caller owns
+// the temp memory.
+start :: (args: [] string, input: *void, output: *void, error: *void, redirect: bool, info: *ProcessInformation) -> bool {
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    for a, i: args {
+        if i > 0  builderAppendByte(*b, 32);
+        appendQuoted(*b, a);
+    }
+    startup: StartupInfo;
+    startup.Size = cast(u32) sizeOf(StartupInfo);
+    if redirect {
+        startup.Flags     = STARTF_USESTDHANDLES;
+        startup.StdInput  = input;
+        startup.StdOutput = output;
+        startup.StdError  = error;
+    }
+    return CreateProcessW(null, toWide(builderStringView(*b)), null, null, 1, 0, null, null, *startup, info) != 0;
+}

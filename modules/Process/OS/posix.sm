@@ -1,0 +1,139 @@
+// Process of the OS, Linux and macOS: fork and execvp of libc, with a pipe for the output (zlib
+// license, see LICENSE-ZLIB).
+
+run :: (args: [] string, allocator := context.Allocator) -> Result {
+    result: Result;
+    if args.Count == 0  return result;
+
+    out: [2] s32;
+    failed: [2] s32; // the child writes a byte when exec fails; the pipe closes when exec works
+    argv: [] *u8;
+    child: s32 = 0;
+    {
+        mark := tempMark();
+        defer tempRewind(mark);
+        argv = makeArgv(args);
+        if cPipe(*out[0]) != 0 || cPipe(*failed[0]) != 0 {
+            result.Output = failureText(args[0], allocator);
+            return result;
+        }
+        cFcntl(failed[1], F_SETFD, FD_CLOEXEC);
+        pid := cFork();
+        if pid < 0 {
+            result.Output = failureText(args[0], allocator);
+            return result;
+        }
+        if pid == 0 {
+            devNull := cOpen(argv[argv.Count - 1], O_RDONLY);
+            if devNull >= 0  cDup2(devNull, 0);
+            cDup2(out[1], 1);
+            cDup2(out[1], 2);
+            cClose(out[0]);
+            cClose(out[1]);
+            cClose(failed[0]);
+            cExecvp(argv[0], argv.Data);
+            byte: u8 = 1;
+            cWrite(failed[1], *byte, 1);
+            cExit(127);
+        }
+        child = pid;
+    }
+    cClose(out[1]);
+    cClose(failed[1]);
+
+    bytes: [..] u8;
+    bytes.Allocator = allocator;
+    chunk: [4096] u8;
+    for true {
+        n := cRead(out[0], *chunk[0], 4096);
+        if n <= 0  break;
+        for i: 0..<n  arrayAdd(*bytes, chunk[i]);
+    }
+    cClose(out[0]);
+    probe: u8;
+    execFailed := cRead(failed[0], *probe, 1) > 0;
+    cClose(failed[0]);
+    status: s32;
+    cWaitpid(child, *status, 0);
+    if execFailed {
+        arrayFree(*bytes);
+        result.Output = failureText(args[0], allocator);
+        return result;
+    }
+    result.Started  = true;
+    result.ExitCode = decodeStatus(status);
+    result.Output   = cast(string) bytes[0..<bytes.Count];
+    return result;
+}
+
+runInherited :: (args: [] string) -> s32, bool {
+    if args.Count == 0  return 0, false;
+    failed: [2] s32;
+    argv: [] *u8;
+    mark := tempMark();
+    defer tempRewind(mark);
+    argv = makeArgv(args);
+    if cPipe(*failed[0]) != 0  return 0, false;
+    cFcntl(failed[1], F_SETFD, FD_CLOEXEC);
+    pid := cFork();
+    if pid < 0  return 0, false;
+    if pid == 0 {
+        cClose(failed[0]);
+        cExecvp(argv[0], argv.Data);
+        byte: u8 = 1;
+        cWrite(failed[1], *byte, 1);
+        cExit(127);
+    }
+    cClose(failed[1]);
+    probe: u8;
+    execFailed := cRead(failed[0], *probe, 1) > 0;
+    cClose(failed[0]);
+    status: s32;
+    cWaitpid(pid, *status, 0);
+    if execFailed  return 0, false;
+    return decodeStatus(status), true;
+}
+
+currentId :: () -> s64 {
+    return cast(s64) cGetpid();
+}
+
+#scope_file
+
+LIBC :: #system_library "libc";
+
+O_RDONLY   :: cast(s32) 0;
+F_SETFD    :: cast(s32) 2;
+FD_CLOEXEC :: cast(s32) 1;
+
+cPipe    :: (fds: *s32) -> s32 #foreign LIBC "pipe";
+cFork    :: () -> s32 #foreign LIBC "fork";
+cDup2    :: (from: s32, to: s32) -> s32 #foreign LIBC "dup2";
+cClose   :: (fd: s32) -> s32 #foreign LIBC "close";
+cRead    :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
+cWrite   :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "write";
+cOpen    :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
+cFcntl   :: (fd: s32, command: s32, args: ..) -> s32 #foreign LIBC "fcntl" #c_variadic;
+cExecvp  :: (file: *u8, argv: **u8) -> s32 #foreign LIBC "execvp";
+cWaitpid :: (pid: s32, status: *s32, options: s32) -> s32 #foreign LIBC "waitpid";
+cExit    :: (code: s32) #foreign LIBC "_exit";
+cGetpid  :: () -> s32 #foreign LIBC "getpid";
+
+failureText :: (program: string, allocator: Allocator) -> string {
+    return aprint(allocator, "cannot run '%'", program);
+}
+
+// The C strings of the arguments, a null, and the path of the null device (the last item, after the
+// null, is for the child that reads no input).
+makeArgv :: (args: [] string) -> [] *u8 {
+    argv := newArray(args.Count + 2, *u8, TEMP);
+    for a, i: args  argv[i] = tempCString(a);
+    argv[args.Count]     = null;
+    argv[args.Count + 1] = tempCString("/dev/null");
+    return argv;
+}
+
+decodeStatus :: (status: s32) -> s32 {
+    if (status & 0x7F) == 0  return (status >> 8) & 0xFF;
+    return 128 + (status & 0x7F);
+}
