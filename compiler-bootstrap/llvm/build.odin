@@ -320,7 +320,8 @@ run_tool :: proc(cmd: []string, allocator := context.allocator) -> (err_msg: str
 
 // Link arguments for the C libraries. A file path is passed as it is.
 // A system library is -l<name>: Linux drops a "lib" prefix; on Windows clang links <name>.lib,
-// and "libc" and "libm" are the C runtime that clang always links.
+// and "libc" and "libm" are the C runtime that clang always links. The UCRT headers define sprintf
+// and other stdio procedures inline, so "libc" links legacy_stdio_definitions, which exports them.
 @(private = "file")
 append_library_args :: proc(cmd: ^[dynamic]string, libs: []ir.Library) {
     seen := make(map[string]bool, context.temp_allocator)
@@ -329,8 +330,11 @@ append_library_args :: proc(cmd: ^[dynamic]string, libs: []ir.Library) {
         if lib.system {
             name := lib.name
             when ODIN_OS == .Windows {
-                if name == "libc" || name == "libm" {
+                if name == "libm" {
                     continue
+                }
+                if name == "libc" {
+                    name = "legacy_stdio_definitions"
                 }
             } else {
                 name = strings.trim_prefix(name, "lib")
