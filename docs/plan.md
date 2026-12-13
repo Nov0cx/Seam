@@ -293,7 +293,8 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
     - Not done. The checker tasks share the type table, the entity tables, `Out` and the diagnostics, and the lowerer numbers strings, aggregates and type info globals by first use. Both need locks and a canonical numbering as `Codegen` has now (`compiler/modules/Codegen/canon.sm`)
   - [x] Parallel backend code generation per module or procedure batch
     - Seam IR to Lowered IR: one worker copy of `Gen` per slot, the registries (signatures, ABIs, runtime procedures, cold wrappers, aggregate globals) behind one lock, then `canonicalize` sorts what the workers added
-    - Lowered IR to objects: `compiler/modules/Backend/LLVM/split.sm` makes one LLVM module and one object file per batch of procedures (`-part-procs N` sets the least batch size, default 256). LLVM does not inline between batches; `-jobs 1` keeps one module
+    - Lowered IR to objects: `compiler/modules/Backend/LLVM/split.sm` makes one LLVM module and one object file per batch of procedures (`-part-procs N` sets the least batch size, default 256). LLVM does not inline between batches, so a release build and `-jobs 1` keep one module
+    - The debug compiler verifies the Lowered IR of the procedures in batches on the pool (`LIR.verifyOnPool`), with the errors of `LIR.verify` in the same order
   - [x] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
     - `-keep-ll` writes the whole module as one text, the same for each `-jobs`. Unit tests `jobsPrefetchKeepsDiagnostics` and `jobsBuildKeepsText`; the `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2 and 8
   - [x] Thread-safety tests under the thread sanitizer (`-sanitize thread` on Linux)
