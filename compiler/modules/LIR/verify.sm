@@ -8,34 +8,40 @@ verify :: (m: *Module, allocator := context.Allocator) -> string, bool {
     mark := tempMark();
     defer if allocator.Proc != TEMP.Proc  tempRewind(mark);
 
-    for g, i: m.Globals  verifyGlobal(*v, i, g);
-    for sig, i: m.Sigs {
-        for param, k: sig.Params {
-            if !validType(param.Type)  verror(*v, "sig % param %: invalid type %", i, k, typeStr(param.Type));
+    verifyHeader(*v);
+    verifyProcs(*v, 0, m.Procs.Count);
+    return verifyResult(*v, allocator);
+}
+
+// Like verify, but the procedures are verified in batches on the threads of pool. The errors are the
+// same as the errors of verify, in the same order.
+verifyOnPool :: (m: *Module, pool: *Jobs.Pool, allocator := context.Allocator) -> string, bool {
+    count := Jobs.slots(pool) * 4;
+    if count <= 4 || m.Procs.Count < count  return verify(m, allocator);
+
+    v := Verifier.{ M = m, Allocator = allocator };
+    mark := tempMark();
+    defer if allocator.Proc != TEMP.Proc  tempRewind(mark);
+    verifyHeader(*v);
+
+    parts := newArray(count, Verifier, HEAP);
+    defer free(parts.Data, parts.Count * sizeOf(Verifier), HEAP);
+    for k: 0..<count  parts[k] = .{ M = m, Allocator = HEAP };
+    Jobs.forEach(pool, count, verifyPart, *parts);
+
+    for k: 0..<count {
+        part := *parts[k];
+        if part.ErrCount == 0  continue;
+        text := builderStringView(*part.Errors);
+        start: s64 = 0;
+        for i: 0..<text.Count {
+            if text[i] != 10  continue;
+            verror(*v, "%", text[start..<i]);
+            start = i + 1;
         }
-        for t, k: sig.Results {
-            if !validType(t)  verror(*v, "sig % result %: invalid type %", i, k, typeStr(t));
-        }
+        builderFree(*part.Errors);
     }
-    for p: m.Procs {
-        if cast(s64) p.Sig >= m.Sigs.Count {
-            verror(*v, "proc %: no signature %", p.Name, cast(u32) p.Sig);
-            continue;
-        }
-        if (p.Linkage == .Foreign) != (p.Blocks.Count == 0) {
-            verror(*v, "proc %: a foreign procedure has no blocks, a definition has blocks", p.Name);
-            continue;
-        }
-        if p.Linkage != .Foreign {
-            procMark := tempMark();
-            verifyProc(*v, p);
-            if allocator.Proc != TEMP.Proc  tempRewind(procMark);
-        }
-    }
-    if v.ErrCount == 0  return "", true;
-    res := builderToString(*v.Errors, allocator);
-    builderFree(*v.Errors);
-    return res, false;
+    return verifyResult(*v, allocator);
 }
 
 // The blocks that block b branches to: n of them in s.
@@ -97,6 +103,56 @@ Verifier :: struct {
     DefIndex:  [] s64;
     RpoIndex:  [] s64; // -1: not reachable
     Idom:      [] s64;
+}
+
+verifyHeader :: (v: *Verifier) {
+    for g, i: v.M.Globals  verifyGlobal(v, i, g);
+    for sig, i: v.M.Sigs {
+        for param, k: sig.Params {
+            if !validType(param.Type)  verror(v, "sig % param %: invalid type %", i, k, typeStr(param.Type));
+        }
+        for t, k: sig.Results {
+            if !validType(t)  verror(v, "sig % result %: invalid type %", i, k, typeStr(t));
+        }
+    }
+}
+
+// The procedures lo..<hi.
+verifyProcs :: (v: *Verifier, lo: s64, hi: s64) {
+    m := v.M;
+    for i: lo..<hi {
+        p := m.Procs[i];
+        if cast(s64) p.Sig >= m.Sigs.Count {
+            verror(v, "proc %: no signature %", p.Name, cast(u32) p.Sig);
+            continue;
+        }
+        if (p.Linkage == .Foreign) != (p.Blocks.Count == 0) {
+            verror(v, "proc %: a foreign procedure has no blocks, a definition has blocks", p.Name);
+            continue;
+        }
+        if p.Linkage != .Foreign {
+            procMark := tempMark();
+            verifyProc(v, p);
+            if v.Allocator.Proc != TEMP.Proc  tempRewind(procMark);
+        }
+    }
+}
+
+// Batch k of the procedures; data is the list of the verifiers of the batches.
+verifyPart :: (k: s64, data: *void) {
+    parts := (cast(*[] Verifier) data).*;
+    v := *parts[k];
+    n := v.M.Procs.Count;
+    mark := tempMark();
+    verifyProcs(v, k * n / parts.Count, (k + 1) * n / parts.Count);
+    tempRewind(mark);
+}
+
+verifyResult :: (v: *Verifier, allocator: Allocator) -> string, bool {
+    if v.ErrCount == 0  return "", true;
+    res := builderToString(*v.Errors, allocator);
+    builderFree(*v.Errors);
+    return res, false;
 }
 
 verror :: (v: *Verifier, format: string, args: ..Any) #cold {
