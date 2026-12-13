@@ -13,7 +13,59 @@ exitProcess :: (code: s32) #cold {
     win32ExitProcess(cast(u32) code);
 }
 
+// Reads the processor topology of all processor groups.
+queryCpus :: () -> CpuInfo {
+    info := CpuInfo.{ 1, 1, 1 };
+    logical := countRelation(RELATION_PROCESSOR_CORE, true);
+    cores   := countRelation(RELATION_PROCESSOR_CORE, false);
+    packages := countRelation(RELATION_PROCESSOR_PACKAGE, false);
+    if logical > 0   info.LogicalProcessors = logical;
+    if cores > 0     info.PhysicalCores = cores;
+    else             info.PhysicalCores = info.LogicalProcessors;
+    if packages > 0  info.Packages = packages;
+    return info;
+}
+
 #scope_file
+
+RELATION_PROCESSOR_CORE    :: cast(u32) 0;
+RELATION_PROCESSOR_PACKAGE :: cast(u32) 3;
+
+GetLogicalProcessorInformationEx :: (relationship: u32, buffer: *u8, returnedLength: *u32) -> s32 #foreign KERNEL32;
+
+// The entries of one relation: the processors that they hold when countMasks is true, else the entries.
+countRelation :: (relationship: u32, countMasks: bool) -> s64 {
+    mark := tempMark();
+    defer tempRewind(mark);
+    {
+        length: u32 = 0;
+        GetLogicalProcessorInformationEx(relationship, null, *length); // fails and sets the length
+        if length == 0  return 0;
+        buffer := newArray(cast(s64) length, u8, TEMP);
+        if GetLogicalProcessorInformationEx(relationship, buffer.Data, *length) == 0  return 0;
+        total: s64 = 0;
+        offset: s64 = 0;
+        for offset + 8 <= cast(s64) length {
+            size := cast(s64) (cast(*u32) (buffer.Data + offset + 4)).*;
+            if size < 8  break;
+            if !countMasks {
+                total += 1;
+            } else {
+                // PROCESSOR_RELATIONSHIP: Flags, EfficiencyClass, Reserved[20], GroupCount, then GROUP_AFFINITY (16 bytes).
+                groups := cast(s64) (cast(*u16) (buffer.Data + offset + 30)).*;
+                for g: 0..<groups {
+                    mask := (cast(*u64) (buffer.Data + offset + 32 + g * 16)).*;
+                    for mask != 0 {
+                        mask &= mask - 1;
+                        total += 1;
+                    }
+                }
+            }
+            offset += size;
+        }
+        return total;
+    }
+}
 
 KERNEL32 :: #system_library "kernel32";
 

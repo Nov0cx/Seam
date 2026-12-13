@@ -13,9 +13,93 @@ exitProcess :: (code: s32) #cold {
     cExit(code);
 }
 
+// Reads the processors from sysconf and, where the OS has it, the topology of each processor.
+queryCpus :: () -> CpuInfo {
+    logical := cSysconf(SC_NPROCESSORS_ONLN);
+    if logical < 1  logical = 1;
+    info := CpuInfo.{ logical, logical, 1 };
+    #if OS == .MacOS {
+        physical: s32 = 0;
+        size: u64 = 4;
+        if cSysctlByName(tempCString("hw.physicalcpu"), *physical, *size, null, 0) == 0 && physical > 0  info.PhysicalCores = cast(s64) physical;
+        packages: s32 = 0;
+        if cSysctlByName(tempCString("hw.packages"), *packages, *size, null, 0) == 0 && packages > 0  info.Packages = cast(s64) packages;
+    } else {
+        readLinuxTopology(*info);
+    }
+    return info;
+}
+
 #scope_file
 
 LIBC :: #system_library "libc";
+
+#if OS == .MacOS {
+    SC_NPROCESSORS_CONF :: cast(s32) 57;
+    SC_NPROCESSORS_ONLN :: cast(s32) 58;
+} else {
+    SC_NPROCESSORS_CONF :: cast(s32) 83;
+    SC_NPROCESSORS_ONLN :: cast(s32) 84;
+}
+
+cSysconf :: (name: s32) -> s64 #foreign LIBC "sysconf";
+#if OS == .MacOS {
+    cSysctlByName :: (name: *u8, oldp: *void, oldlenp: *u64, newp: *void, newlen: u64) -> s32 #foreign LIBC "sysctlbyname";
+}
+cOpen  :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
+cRead  :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
+cClose :: (fd: s32) -> s32 #foreign LIBC "close";
+
+// The number in a small sysfs file, or -1.
+readSysfsNumber :: (path: string) -> s64 {
+    fd := cOpen(tempCString(path), 0);
+    if fd < 0  return -1;
+    buf: [32] u8;
+    n := cRead(fd, *buf[0], 31);
+    cClose(fd);
+    if n <= 0  return -1;
+    value: s64 = 0;
+    digits := 0;
+    for i: 0..<n {
+        c := buf[i];
+        if c < 48 || c > 57  break;
+        value = value * 10 + cast(s64) (c - 48);
+        digits += 1;
+    }
+    if digits == 0  return -1;
+    return value;
+}
+
+// The distinct (package, core) pairs of /sys/devices/system/cpu/cpuN/topology. A processor without
+// the files (offline, or a container without sysfs) is skipped. Without any, info stays as it is.
+readLinuxTopology :: (info: *CpuInfo) {
+    withTempMark {
+        configured := cSysconf(SC_NPROCESSORS_CONF);
+        if configured < 1  return;
+        cores: [..] s64;
+        cores.Allocator = TEMP;
+        packages: [..] s64;
+        packages.Allocator = TEMP;
+        for cpu: 0..<configured {
+            base := tprint("/sys/devices/system/cpu/cpu%/topology", cpu);
+            coreId := readSysfsNumber(tprint("%/core_id", base));
+            if coreId < 0  continue;
+            packageId := readSysfsNumber(tprint("%/physical_package_id", base));
+            if packageId < 0  packageId = 0;
+            key := packageId * 1_000_000 + coreId;
+            seen := false;
+            for c: cores  if c == key  seen = true;
+            if !seen  arrayAdd(*cores, key);
+            seenPackage := false;
+            for p: packages  if p == packageId  seenPackage = true;
+            if !seenPackage  arrayAdd(*packages, packageId);
+        }
+        if cores.Count > 0 {
+            info.PhysicalCores = cores.Count;
+            info.Packages = packages.Count;
+        }
+    }
+}
 
 cWrite :: (fd: s32, buffer: *u8, count: u64) -> s64 #foreign LIBC "write";
 cExit  :: (code: s32) #foreign LIBC "exit";
