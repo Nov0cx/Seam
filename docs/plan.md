@@ -273,11 +273,12 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
 
 ### C.3 Bootstrap verification (3-stage check)
 
-- [ ] Stage 1: `compiler-bootstrap` (Odin) builds `compiler/` -> `build/stage1/seam`
-- [ ] Stage 2: `stage1` builds `compiler/` -> `build/stage2/seam`
-- [ ] Stage 3: `stage2` builds `compiler/` -> `build/stage3/seam`
-- [ ] Stage 2 and stage 3 produce byte-identical `.ll` output (`-keep-ll`) on Windows x64 and Linux x64
-- [ ] Stage 2 passes `test-suite`, `check seam-sketch`, `fuzz` and debug tracking-allocator leak checks on Windows x64 and Linux x64
+- [x] Stage 1: `compiler-bootstrap` (Odin) builds `compiler/` -> `build/stage1/seam`
+- [x] Stage 2: `stage1` builds `compiler/` -> `build/stage2/seam`
+- [x] Stage 3: `stage2` builds `compiler/` -> `build/stage3/seam`
+- [x] Stage 2 and stage 3 produce byte-identical `.ll` output (`-keep-ll`) on Windows x64 and Linux x64
+- [x] Stage 2 passes `test-suite`, `check seam-sketch`, `fuzz` and debug tracking-allocator leak checks on Windows x64 and Linux x64
+  - Windows x64 and Linux x64: `seam.ll` of stage 2 and stage 3 is byte-identical (61 MB on Windows). The executables differ only in the PE timestamp. Stage 2 passes 108 of 108 `tests/run`, 13 of 13 `tests/build` and 73 of 73 `tests/error`, `seam check seam-sketch` and 100 of 100 fuzz seeds, with no leak report of the tracking allocator
 
 ### C.4 Self-hosted compiler performance and runtime work
 
