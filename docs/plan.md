@@ -299,11 +299,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
     - `-keep-ll` writes the whole module as one text, the same for each `-jobs`. Unit tests `jobsPrefetchKeepsDiagnostics` and `jobsBuildKeepsText`; the `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2 and 8
   - [x] Thread-safety tests under the thread sanitizer (`-sanitize thread` on Linux)
     - `tests/run/jobs_pool.sm` (`// suite: tsan`) and `tools/tsan_compiler.sh` (Thor task `tsan compiler`): the compiler built with the thread sanitizer compiles itself with `-jobs 8 -part-procs 4`, no report
-- [ ] Remove C runtime and `libc` dependencies where possible (macOS keeps `libSystem` because it has no stable syscall ABI; the compiler binary still links `libLLVM` and `libffi` until stage E replaces them):
+- [x] Remove C runtime and `libc` dependencies where possible (macOS keeps `libSystem` because it has no stable syscall ABI; the compiler binary still links `libLLVM` and `libffi` until stage E replaces them):
   - [x] Replace `runtime/seam_runtime.c` with Seam runtime code in `compiler/modules/Runtime/` (traps, string compare; no C runtime source in the self-hosted compiler)
   - [x] Windows: drop `libc` / CRT from Seam programs (use Win32 system DLLs, with `kernel32` `HeapAlloc` / `HeapReAlloc` / `HeapFree` until the native heap allocator replaces it)
     - Programs without `#library` and without `libc` / `libm` link with `-nostdlib`: `Codegen` adds the entry `mainCRTStartup` (C `main`, then `__seam_exit`), the runtime gives the TLS directory, `_fltused` and the rounding procedures, the functions get `"no-builtins"`, and `Build` caches import libraries of `ntdll.dll` (memory procedures, `__chkstk`) and `ucrtbase.dll` (`fma`, `fmaf`). The Prelude heap uses `HeapAlloc` with an offset header. A hello world is 79 KB and imports `KERNEL32` and `ntdll`
-  - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`)
+  - Linux keeps `libc` until the native heap allocator exists: see "Native heap allocator"
 - [ ] Incremental builds via content hashes: cache per-module Seam IR and `#run` results keyed by input hashes (with declared `#run` inputs; a `#run` with untracked `#foreign` calls is not cached)
 - [ ] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs (both `-jobs 1` and multi-threaded) and compare average compile times (total and per-phase) against the Odin baseline:
   - [ ] Building the standard library into a library
@@ -362,6 +362,8 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Tests: free from other threads, double free in debug builds, fragmentation, release of memory to the OS, a stress test under the thread sanitizer
 - [ ] Benchmarks against the platform `malloc` and `mimalloc` on Windows and Linux: single thread, many threads, producer and consumer threads
 - [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms
+- [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`) (needs the native heap allocator: without `libc` there is no `malloc`)
+  - [x] `syscall` intrinsic of the `Syscall` module (design document, "System calls"): Linux x86-64 inline `syscall` with `memory`, `rcx` and `r11` clobbers in both compilers; a compile error on other targets and an error in `#run`. Tests `tests/run/syscall_linux.sm` (`// suite: linux`) and `tests/error/syscall.sm`
 
 ### Phase 5: Dynamic interfaces
 
