@@ -1,0 +1,116 @@
+// Unit tests for the Suite module: annotations, failure detection and golden files (Apache 2.0 license, see LICENSE).
+
+Suite :: #import "Suite";
+
+NO_CLANG :: "nonexistent_clang_binary_seam_suite_test";
+
+suiteDirectory :: (name: string, allocator: Allocator) -> string {
+    dir := aprint(allocator, "%/seam-suite-test-%-%", Link.tempDirectory(), name, Link.processId());
+    Link.removeTree(dir);
+    Link.makeDirectories(dir);
+    return dir;
+}
+
+writeText :: (path: string, text: string) {
+    expectEq(OSFS.writeEntireFile(path, cast([] u8) text), .None);
+}
+
+suiteStdDirs: [1] string;
+
+suiteOptions :: (dir: string) -> Suite.Options {
+    suiteStdDirs[0] = "modules";
+    return .{ Dir = dir, Clang = NO_CLANG, DefaultStdDirs = suiteStdDirs[0..<1] };
+}
+
+// The /* expected ... */ block and the '// error: line N' annotations.
+suiteAnnotations :: () @test {
+    withTempMark {
+        exp, err1 := Suite.extractExpectedOutput("main :: () {}\n/* expected\nhello\r\n42\r\n*/\n", TEMP);
+        expectEq(err1, "");
+        expectEq(exp, "hello\n42\n");
+
+        empty, errEmpty := Suite.extractExpectedOutput("main :: () {}\n/* expected\n*/\n", TEMP);
+        expectEq(errEmpty, "");
+        expectEq(empty, "");
+
+        _, errMissing := Suite.extractExpectedOutput("main :: () {}\n", TEMP);
+        expect(errMissing.Count > 0);
+
+        errs, err2 := Suite.parseExpectedErrors("// error: line 3\n// error: line 7: cannot convert\n", TEMP);
+        expectEq(err2, "");
+        expectEq(errs.Count, cast(s64) 2);
+        expectEq(errs[0].Line, cast(s64) 3);
+        expectEq(errs[0].Substr, "");
+        expectEq(errs[1].Line, cast(s64) 7);
+        expectEq(errs[1].Substr, "cannot convert");
+
+        _, errBad := Suite.parseExpectedErrors("// error: bad\n", TEMP);
+        expect(errBad.Count > 0);
+
+        expect(Suite.hasSuiteMarker("a\n  // suite: llvm-only\n", "llvm-only"));
+        expect(!Suite.hasSuiteMarker("// suite: llvm-only-not\n", "llvm-only"));
+    }
+}
+
+// A wrong output and a wrong error line are failures. Without clang the suite checks and runs in the VM only.
+suiteReportsMismatches :: () @test {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    dir := suiteDirectory("neg", a);
+    defer Link.removeTree(dir);
+    expectEq(OSFS.makeDirectory(aprint(a, "%/run", dir)), .None);
+    expectEq(OSFS.makeDirectory(aprint(a, "%/error", dir)), .None);
+    writeText(aprint(a, "%/run/wrong_output.sm", dir), "#import \"Core\";\nmain :: () { print(\"actual\n\"); }\n/* expected\ndifferent\n*/\n");
+    writeText(aprint(a, "%/error/wrong_line.sm", dir), "// error: line 99\nx: u8 : 300;\n");
+
+    s := Suite.runSuite(suiteOptions(dir), a);
+    expectEq(s.RunTotal, cast(s64) 1);
+    expectEq(s.RunPassed, cast(s64) 0);
+    expectEq(s.ErrorTotal, cast(s64) 1);
+    expectEq(s.ErrorPassed, cast(s64) 0);
+    expectEq(s.Failures.Count, cast(s64) 2);
+    expect(s.ClangMissing.Count > 0);
+}
+
+// -update-golden writes a golden file with relative paths, a matching file passes and a stale one fails.
+suiteGoldenFiles :: () @test {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    dir := suiteDirectory("golden", a);
+    defer Link.removeTree(dir);
+    errDir := aprint(a, "%/error", dir);
+    expectEq(OSFS.makeDirectory(errDir), .None);
+    smPath := aprint(a, "%/bad.sm", errDir);
+    gPath := Suite.goldenPathFor(smPath, a);
+    writeText(smPath, "x: u8 : 300;\n");
+
+    opts := suiteOptions(dir);
+    opts.RequireGolden = true;
+    s1 := Suite.runSuite(opts, a);
+    expectEq(s1.ErrorTotal, cast(s64) 1);
+    expectEq(s1.ErrorPassed, cast(s64) 0);
+
+    opts.UpdateGolden = true;
+    s2 := Suite.runSuite(opts, a);
+    expectEq(s2.ErrorPassed, cast(s64) 1);
+    data, err := OSFS.readEntireFile(gPath, a);
+    expectEq(err, .None);
+    expect(Strings.startsWith(cast(string) data, "bad.sm:1:9: error: "));
+
+    opts.UpdateGolden = false;
+    s3 := Suite.runSuite(opts, a);
+    expectEq(s3.ErrorPassed, cast(s64) 1);
+    expectEq(s3.Failures.Count, cast(s64) 0);
+
+    writeText(gPath, "stale golden output\n");
+    s4 := Suite.runSuite(opts, a);
+    expectEq(s4.ErrorPassed, cast(s64) 0);
+    expectEq(s4.Failures.Count, cast(s64) 1);
+    if s4.Failures.Count == 1  expect(Strings.contains(s4.Failures[0].Message, "does not match golden file"));
+}
