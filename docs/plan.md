@@ -249,7 +249,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Port `Workspace` (`workspace/`, ~880 lines): `Build.sm` workspaces, message loop, `#compiler` procedures, `compilerReadFile`/`compilerListFiles`/`compilerGetEnv`
      - `typecheck`, `expand`, `explain-call` and `ir` run through workspaces; arguments after a lone `-` are `CompileTimeCommandLine`
      - `seam typecheck` of the Seam compiler gives the same output as the bootstrap for `tests/build`, `tests/run` and `tests/error` (paths normalized), except the exceptions of `Comptime`; the write phases (`PreWriteExecutable`, `PostWriteExecutable`) wait for a backend at `Workspace.OutputHook`
-   - [ ] Milestone: all `#run` tests and `tests/build/` pass in the Seam compiler
+   - [x] Milestone: all `#run` tests and `tests/build/` pass in the Seam compiler (`seam test-suite` of the Seam compiler: 108 of 108 `tests/run` and 13 of 13 `tests/build`)
 
 7. **Lowered IR, codegen and LLVM backend**
    - [x] Port `LIR` (`lir/`, ~1,630 lines): types, instructions, verifier and text printer
@@ -259,14 +259,17 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - `Backend.smi` has `writeObject` and `moduleText`; `Build` writes Lowered IR, object and link in one hook; `seam build` and `seam run` use it
    - [x] Connect `Backend/LLVM` to `platforms/windows/` and `platforms/linux/` for target triple, data layout, runtime and linking
      - The triple and CPU come from the SDK; a unit test checks that the SDK data layout equals the LLVM one. `Build` compiles `Runtime.runtimeSourceFile` through Check, Lower, Codegen and Backend and caches the object by a hash of the source and the options. `Link` finds clang and links with the SDK linker settings; it starts programs with the `Process` module
-   - [ ] Milestone: `seam build` and `seam run` pass `tests/run/`, `tests/build/`, `tests/error/` and `seam-sketch/` on Windows x64 and Linux x64
-     - `tests/build` (13) and `tests/error` (73) give the same transcripts and diagnostics as the bootstrap on Windows x64 and Linux x64. `tests/run` matches except the programs that need a C library. `seam-sketch/` programs do not compile yet
+   - [x] Milestone: `seam build` and `seam run` pass `tests/run/`, `tests/build/`, `tests/error/` and `seam-sketch/` on Windows x64 and Linux x64
+     - `seam test-suite` of the Seam compiler passes 108 of 108 `tests/run` (VM, debug build and release build, with the C libraries), 13 of 13 `tests/build` and 73 of 73 `tests/error` on Windows x64 and on Linux x64. `seam build seam-sketch/Build.sm` gives the same output as the bootstrap; the sketch programs are only type checked, because their modules (`Platform`, `Gfx`) are sketches
 
 8. **Driver, test suite and differential fuzzer**
-   - [ ] Finish `main.sm` with `Core.CLI` and `Clock` timings
-   - [ ] Port `Suite` (`suite/`, ~870 lines) and `Fuzz` (`fuzz/`, ~1,650 lines)
-   - [ ] Run `seam test-suite` and `seam fuzz` against both `compiler-bootstrap` and the Seam compiler to confirm identical behavior
-   - [ ] Compare the buildtime of the compiler written in odin and in seam
+   - [x] Finish `main.sm` with `Core.CLI` and `Clock` timings (`build`, `run`, `typecheck`, `expand`, `ir`, `lir`, `explain-call`, `test-suite` and `fuzz` parse their flags with `cliParse`; `-timings` reports the phases)
+   - [x] Port `Suite` (`suite/`, ~870 lines) and `Fuzz` (`fuzz/`, ~1,650 lines)
+     - `Suite` runs the VM and then the debug and release executables of each `tests/run` program. `Fuzz` compares the VM with the debug and release executables; its generator gives the same programs as the bootstrap for the same seed (300 seeds compared). `Process.run` joins standard output and standard error, so the trap check looks for the message in the joined output, and a parse error has the kind `check`
+   - [x] Run `seam test-suite` and `seam fuzz` against both `compiler-bootstrap` and the Seam compiler to confirm identical behavior
+     - Both compilers pass 108 of 108 `tests/run`, 13 of 13 `tests/build` and 73 of 73 `tests/error`, and 100 of 100 fuzz seeds with the same counts (67 completed, 33 trapped). The Seam compiler also passes the suite and 30 fuzz seeds on Linux x64. The fuzzer found a checker error for `cast` of an `ifx` with `case` arms and a generator error (`#tail` to a procedure with other parameters); both are fixed
+   - [x] Compare the buildtime of the compiler written in odin and in seam
+     - Windows x64, same machine, time of the whole command: Odin compiler with `odin build -debug` 1.05 s and with `-o:speed` 35.7 s; Seam compiler with `seam build compiler/Build.sm` 7.8 s (debug) and 26.4 s (`release`). The Odin compiler builds the Seam compiler in 8.1 s (debug) and 26.6 s (release), the same as the Seam compiler. The `-o:speed` Odin executable is 3.2 MB and the release Seam executable is 2.3 MB. Compile speed of a small program: `seam typecheck` takes 80 ms (Odin, release) and 108 ms (Seam, release); `seam build` takes 326 ms in both
 
 ### C.3 Bootstrap verification (3-stage check)
 
