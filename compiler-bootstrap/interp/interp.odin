@@ -256,7 +256,7 @@ machine_allocator_call :: proc(interp: ^Machine, frame: ^Frame, instr: ^ir.Instr
         if size < 0 {
             return runtime_error(interp, instr.span, "allocation of a negative size %d", size)
         }
-        if align <= 0 || align & (align - 1) != 0 {
+        if align < 16 || align & (align - 1) != 0 {
             align = 16
         }
         result = machine_alloc(interp, int(size), int(align))
