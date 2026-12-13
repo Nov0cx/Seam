@@ -1,0 +1,214 @@
+// Unit tests for the worker pool and the parallel compile phases (Apache 2.0 license, see LICENSE).
+
+Jobs  :: #import "Jobs";
+Thread :: #import "Thread";
+Build :: #import "Build";
+
+JobsCounter :: struct {
+    Hits: [64] s64;
+    Sum:  s64;
+}
+
+jobsCount :: (index: s64, data: *void) {
+    c := cast(*JobsCounter) data;
+    Thread.atomicAdd(*c.Hits[index], 1);
+    Thread.atomicAdd(*c.Sum, index);
+}
+
+// Each index of a forEach runs once, for one slot and for several.
+jobsForEachRunsEachIndexOnce :: () @test {
+    for slots: [4] s64.[ 1, 2, 4, 8 ] {
+        pool: Jobs.Pool;
+        expect(Jobs.init(*pool, slots));
+        expectEq(Jobs.slots(*pool), slots);
+        c: JobsCounter;
+        Jobs.forEach(*pool, 64, jobsCount, *c);
+        Jobs.destroy(*pool);
+        for h: c.Hits  expectEq(h, cast(s64) 1);
+        expectEq(c.Sum, cast(s64) (63 * 64 / 2));
+    }
+}
+
+jobsForEachWithoutPool :: () @test {
+    c: JobsCounter;
+    Jobs.forEach(null, 10, jobsCount, *c);
+    for i: 0..<10  expectEq(c.Hits[i], cast(s64) 1);
+    expectEq(Jobs.slots(null), cast(s64) 1);
+}
+
+JobsBox :: struct {
+    Job:   Jobs.Job;
+    Value: s64;
+}
+
+jobsDouble :: (data: *void) {
+    b := cast(*JobsBox) data;
+    b.Value *= 2;
+}
+
+// A group waits for its own jobs; a pool runs the jobs of several groups.
+jobsGroupsWait :: () @test {
+    pool: Jobs.Pool;
+    expect(Jobs.init(*pool, 4));
+    defer Jobs.destroy(*pool);
+    a: [16] JobsBox;
+    b: [16] JobsBox;
+    ga: Jobs.Group;
+    gb: Jobs.Group;
+    for i: 0..<16 {
+        a[i].Value = i;
+        b[i].Value = i + 100;
+        Jobs.submit(*pool, *ga, *a[i].Job, jobsDouble, *a[i]);
+        Jobs.submit(*pool, *gb, *b[i].Job, jobsDouble, *b[i]);
+    }
+    Jobs.wait(*pool, *ga);
+    for i: 0..<16  expectEq(a[i].Value, cast(s64) (i * 2));
+    Jobs.wait(*pool, *gb);
+    for i: 0..<16  expectEq(b[i].Value, cast(s64) ((i + 100) * 2));
+    // A wait on a group that is done returns at once.
+    Jobs.wait(*pool, *ga);
+}
+
+jobsTestDirectory :: (name: string) -> string {
+    dir := aprint(TEMP, "%/seam-jobs-test-%-%", Link.tempDirectory(), name, Link.processId());
+    Link.removeTree(dir);
+    expect(Link.makeDirectories(dir));
+    return dir;
+}
+
+jobsWrite :: (dir: string, name: string, text: string) {
+    expectEq(OSFS.writeEntireFile(aprint(TEMP, "%/%", dir, name), cast([] u8) text), .None);
+}
+
+// The diagnostics of one compile of the program in dir/main.sm, with a pool of the given size
+// (1: no pool).
+jobsDiagnostics :: (dir: string, jobs: s64) -> string {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    alloc := arenaAllocator(*arena);
+    pool: Jobs.Pool;
+    if jobs > 1  expect(Jobs.init(*pool, jobs));
+    defer Jobs.destroy(*pool);
+    output: StringBuilder;
+    builderInit(*output, 64, alloc);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{ Out = *output, Pool = ifx jobs > 1 then *pool else null, DefaultStdDirs = suiteStdDirs[0..<1] }, alloc);
+    defer Workspace.destroy(*h);
+    path := aprint(alloc, "%/main.sm", dir);
+    file, err := Source.loadFile(OSFS, path, alloc);
+    expectEq(err, .None);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, alloc);
+    Workspace.writeDiagnostics(*h, *diags);
+    return Strings.clone(Diag.toString(*diags, TEMP), context.Allocator);
+}
+
+// Files that #load other files with lexer, parser and type errors give the same diagnostics, in
+// the same order, with a pool and without.
+jobsPrefetchKeepsDiagnostics :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("prefetch");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", "#import \"Core\";\n#load \"a.sm\";\n#load \"b.sm\";\n#load \"c.sm\";\n#load \"missing.sm\";\nmain :: () { x: s64 = \"text\"; }\n");
+    jobsWrite(dir, "a.sm", "a1 :: (x: s64 -> s64 { return x; }\n");
+    jobsWrite(dir, "b.sm", "b1 :: () -> string { return \"open; }\n");
+    jobsWrite(dir, "c.sm", "c1 :: () { y: bool = 1; }\n#load \"d.sm\";\n");
+    jobsWrite(dir, "d.sm", "d1 :: () { z: u8 = \"s\"; }\n");
+    one := jobsDiagnostics(dir, 1);
+    expect(one.Count > 0);
+    for jobs: [3] s64.[ 2, 4, 8 ] {
+        many := jobsDiagnostics(dir, jobs);
+        if many != one  print("jobs %:\n%\nexpected:\n%\n", jobs, many, one);
+        expectEq(many, one);
+    }
+}
+
+// The text of the LLVM module that a build of source writes with the given pool size and batch size.
+jobsBuildText :: (dir: string, jobs: s64, partProcs: s64, ok: *bool) -> string {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    alloc := arenaAllocator(*arena);
+    pool: Jobs.Pool;
+    if jobs > 1  expect(Jobs.init(*pool, jobs));
+    defer Jobs.destroy(*pool);
+    outDir := aprint(alloc, "%/out-%", dir, jobs);
+    expect(Link.makeDirectories(outDir));
+    bo := Build.Options.{ KeepLL = true, Verify = true, Pool = ifx jobs > 1 then *pool else null, PartProcs = partProcs };
+    output: StringBuilder;
+    builderInit(*output, 64, alloc);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        OutputPath     = aprint(alloc, "%/prog%", outDir, ifx OS == .Windows then ".exe" else ""),
+        OutDir         = outDir,
+        Output         = Build.outputHook(*bo),
+        Out            = *output,
+        Pool           = ifx jobs > 1 then *pool else null,
+        DefaultStdDirs = suiteStdDirs[0..<1],
+    }, alloc);
+    defer Workspace.destroy(*h);
+    file, err := Source.loadFile(OSFS, aprint(alloc, "%/main.sm", dir), alloc);
+    expectEq(err, .None);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, alloc);
+    Workspace.writeDiagnostics(*h, *diags);
+    ok.* = diags.ErrorCount == 0;
+    if diags.ErrorCount > 0  print("%\n", Diag.toString(*diags, TEMP));
+    text, rerr := OSFS.readEntireFile(aprint(alloc, "%/prog.ll", outDir), alloc);
+    expectEq(rerr, .None);
+    return Strings.clone(cast(string) text, context.Allocator);
+}
+
+jobsBuildSource :: #string END
+#import "Core";
+
+Point :: struct { X: s64; Y: s64; }
+
+table := [4] s64.[ 1, 2, 3, 4 ];
+names := [3] string.[ "one", "two", "three" ];
+counter: s64;
+
+add :: (a: Point, b: Point) -> Point { return .{ a.X + b.X, a.Y + b.Y }; }
+scale :: (a: Point, k: s64) -> Point { return .{ a.X * k, a.Y * k }; }
+dot :: (a: Point, b: Point) -> s64 { return a.X * b.X + a.Y * b.Y; }
+bump :: () -> s64 { counter += 1; return counter; }
+pick :: (i: s64) -> string { return names[i % 3]; }
+sumTable :: () -> s64 { total: s64 = 0; for table  total += it; return total; }
+cold :: (v: s64) -> s64 #cold { return v * 3; }
+
+main :: () {
+    p := add(.{ 1, 2 }, .{ 3, 4 });
+    q := scale(p, 2);
+    print("% % % % % %\n", dot(p, q), bump(), pick(bump()), sumTable(), cold(2), table[2]);
+    f := cold;
+    print("%\n", f(5));
+}
+END;
+
+// The LLVM module text is the same for each number of threads, and the program builds with the
+// batches of the backend.
+jobsBuildKeepsText :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("build");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", jobsBuildSource);
+    ok1: bool;
+    one := jobsBuildText(dir, 1, 0, *ok1);
+    expect(ok1);
+    expect(one.Count > 0);
+    for jobs: [2] s64.[ 3, 8 ] {
+        ok: bool;
+        many := jobsBuildText(dir, jobs, 4, *ok);
+        expect(ok);
+        same := many == one;
+        if !same  print("the text of the module differs for % jobs\n", jobs);
+        expect(same);
+    }
+}
