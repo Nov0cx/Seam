@@ -19,6 +19,7 @@ Suite   :: #import "Suite";
 Fuzz    :: #import "Fuzz";
 Target  :: #import "Target";
 Strings :: #import "Strings";
+Jobs    :: #import "Jobs";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
 
@@ -53,6 +54,9 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
 
 flags of typecheck, expand, explain-call, ir, lir, build and run:
+    -jobs <N>           worker threads (default: number of hardware threads; 1: single-threaded). The backend
+                        makes one object file for each batch of procedures, and LLVM does not inline between
+                        batches: -jobs 1 gives the whole program to one LLVM module.
     - <args>            the arguments after a lone '-' are CompileTimeCommandLine of the build metaprogram
     -trace-run          print the declared inputs and #foreign calls of each #run to stderr
     -profile-run        print the time and peak memory of each #run to stderr
@@ -292,6 +296,8 @@ SuiteArgs :: struct {
     Clang:        string   @short("clang")        @help("Path of clang");
     ModulePaths:  [..] string @short("module-path") @help("Extra module directory");
     UpdateGolden: bool     @short("update-golden") @help("Rewrite the .golden files of tests/error");
+    Jobs:         s64      @short("jobs")          @help("Worker threads of each test build (default: 1)");
+    PartProcs:    s64      @short("part-procs")    @help("Least number of procedures of a backend batch (test aid)");
 }
 
 runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
@@ -309,8 +315,19 @@ runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
         eprint("error: expected at most one test directory\n");
         return 2;
     }
+    jobs: s64 = 1;
+    if sa.Jobs != 0 {
+        ok: bool;
+        jobs, ok = resolveJobs(sa.Jobs);
+        if !ok  return 2;
+    }
+    pool: Jobs.Pool;
+    if jobs > 1 && !Jobs.init(*pool, jobs)  eprint("warning: cannot start all worker threads\n");
+    defer Jobs.destroy(*pool);
     start := OSClock.now();
     summary := Suite.runSuite(.{
+        Pool           = ifx jobs > 1 then *pool else null,
+        PartProcs      = sa.PartProcs,
         Dir            = sa.Dir,
         Clang          = sa.Clang,
         ModulePaths    = sa.ModulePaths[0..<sa.ModulePaths.Count],
@@ -380,6 +397,8 @@ BuildArgs :: struct {
     Timings:          bool;
     TraceRun:         bool;
     ProfileRun:       bool;
+    Jobs:             s64;       // worker threads; 1 runs single-threaded
+    PartProcs:        s64;       // the least number of procedures of a backend batch; 0: 256
     CliArgs:          [] string; // after a lone '-' and before '--': CompileTimeCommandLine
     ProgramArgs:      [] string; // run: after '--'
     TempDir:          string;    // run without -o: the directory of the executable, deleted after the run
@@ -402,6 +421,8 @@ BuildFlags :: struct {
     Timings:      bool        @short("timings")       @help("Print time per compiler phase to stderr");
     TraceRun:     bool        @short("trace-run")     @help("Print the declared inputs and #foreign calls of each #run");
     ProfileRun:   bool        @short("profile-run")   @help("Print the time and peak memory of each #run");
+    PartProcs:    s64         @short("part-procs")    @help("Least number of procedures of a backend batch (test aid; default 256)");
+    Jobs:         s64         @short("jobs")          @help("Worker threads (default: number of cores; 1: single-threaded)");
 }
 
 ProgramFlags :: struct {
@@ -476,6 +497,10 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
     out.Timings          = f.Timings;
     out.TraceRun         = f.TraceRun;
     out.ProfileRun       = f.ProfileRun;
+    jobs, jobsOk := resolveJobs(f.Jobs);
+    if !jobsOk  return out, false;
+    out.Jobs = jobs;
+    out.PartProcs = f.PartProcs;
     out.CliArgs          = compileTime;
     out.ProgramArgs      = program;
 
@@ -525,6 +550,21 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
     return out, true;
 }
 
+// -jobs N: 0 (not given) is the number of hardware threads. More jobs than hardware threads
+// give no speedup, so the compiler warns and keeps the value.
+resolveJobs :: (requested: s64) -> s64, bool {
+    cores := logicalProcessorCount();
+    if requested == 0  return cores, true;
+    if requested < 0 {
+        eprint("error: -jobs requires a number of 1 or more\n");
+        return 0, false;
+    }
+    if requested > cores {
+        eprint("warning: -jobs % is more than the % hardware threads of this machine\n", requested, cores);
+    }
+    return requested, true;
+}
+
 containsArg :: (args: [] string, value: string) -> bool {
     for a: args  if a == value  return true;
     return false;
@@ -546,8 +586,15 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
     }
     defer if b.TempDir.Count > 0  Link.removeTree(b.TempDir);
 
+    pool: Jobs.Pool;
+    poolOn := b.Jobs > 1 && Jobs.init(*pool, b.Jobs);
+    if b.Jobs > 1 && !poolOn  eprint("warning: cannot start all worker threads; continuing with % job(s)\n", Jobs.slots(*pool));
+    defer Jobs.destroy(*pool);
+
     buildTimings: Build.Timings;
     bo := Build.Options.{
+        Pool     = ifx b.Jobs > 1 then *pool else null,
+        PartProcs = b.PartProcs,
         Clang    = b.Clang,
         KeepLL   = b.KeepLL,
         Sanitize = b.Sanitize,
@@ -560,6 +607,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
 
     h: Workspace.Host;
     Workspace.init(OSFS, *h, .{
+        Pool             = ifx b.Jobs > 1 then *pool else null,
         OutputPath       = b.OutputPath,
         OutputType       = b.OutputType,
         Release          = b.Release,
@@ -595,7 +643,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
         writeStderr(builderStringView(*rb));
     }
     if b.Timings {
-        writeBuildTimings(*h.Times, *loadTimings, *buildTimings, OSClock.now() - totalStart, allocator);
+        writeBuildTimings(*h.Times, *loadTimings, *buildTimings, OSClock.now() - totalStart, b.Jobs, allocator);
     }
     if diags.ErrorCount > 0  return 1;
     if command == "run" {
@@ -775,12 +823,14 @@ writeTimings :: (t: *Timings) {
 
 // The times of a build in the format of the bootstrap compiler. A #run that builds a workspace
 // overlaps the phases of that workspace, so the phases can add up to more than the total.
-writeBuildTimings :: (h: *Workspace.HostTimes, load: *Timings, bt: *Build.Timings, wallNs: s64, allocator: Allocator) {
+writeBuildTimings :: (h: *Workspace.HostTimes, load: *Timings, bt: *Build.Timings, wallNs: s64, jobs: s64, allocator: Allocator) {
     c := h.Check;
     loadNs := load.LoadNs + c.LoadNs;
     backendNs := bt.CodegenNs + bt.BackendNs + bt.LinkNs;
     sum := loadNs + c.LexNs + c.ParseNs + c.CheckNs + h.LowerNs + c.RunNs + backendNs;
     total := ifx wallNs > sum then wallNs else sum;
+    // With threads, the rows of the parallel phases add the time of all threads: the wall time is the total.
+    if jobs > 1  total = wallNs;
 
     b: StringBuilder;
     builderInit(*b, 512, allocator);
@@ -788,6 +838,7 @@ writeBuildTimings :: (h: *Workspace.HostTimes, load: *Timings, bt: *Build.Timing
     if files == 1       builderAppend(*b, "timings (1 file):\n");
     else if files > 1   builderAppend(*b, tprint("timings (% files):\n", files));
     else                builderAppend(*b, "timings:\n");
+    if jobs > 1  builderAppend(*b, tprint("  jobs: %; load, lex, parse, llvm emit, llvm opt and llvm obj add the time of all threads\n", jobs));
     timingRow(*b, "load", loadNs, total, false);
     timingRow(*b, "lex", c.LexNs, total, false);
     timingRow(*b, "parse", c.ParseNs, total, false);

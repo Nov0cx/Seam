@@ -17,6 +17,7 @@ Check     :: #import "Check";
 Strings   :: #import "Strings";
 OSFS      :: #import "FileSystem"(impl = "OS");
 OSClock   :: #import "Clock"(impl = "OS");
+Jobs      :: #import "Jobs";
 Process   :: #import "Process"(impl = "OS");
 
 Options :: struct {
@@ -27,6 +28,8 @@ Options :: struct {
     UpdateGolden:   bool;      // rewrite the .golden files of tests/error
     RequireGolden:  bool;      // a test of tests/error without a .golden file fails
     FullPath:       (path: string, allocator: Allocator) -> string;
+    Pool:           *Jobs.Pool; // worker threads of each test build; null: one thread
+    PartProcs:      s64;        // the least number of procedures of a backend batch; 0: the default
 }
 
 Failure :: struct {
@@ -349,7 +352,7 @@ runMain :: (h: *Workspace.Host, m: *IR.Module, diags: *Diag.Diagnostics, out: *S
 buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, release: bool, sanitize: bool, allocator: Allocator) -> string, s32, string {
     bd: Diag.Diagnostics;
     Diag.init(*bd, allocator);
-    bo := Build.Options.{ Clang = clang, Sanitize = sanitize, FullPath = opts.FullPath };
+    bo := Build.Options.{ Clang = clang, Sanitize = sanitize, FullPath = opts.FullPath, Pool = opts.Pool, PartProcs = opts.PartProcs };
     if !Build.writeOutput(cast(*void) *bo, m, *bd, exePath, .Executable, release) {
         msg := ifx bd.ErrorCount > 0 then diagsText(*bd, allocator) else "the build failed";
         return msg, 0, "";
@@ -405,6 +408,7 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
         DefaultStdDirs = opts.DefaultStdDirs,
         Out            = *runOut,
         FullPath       = opts.FullPath,
+        Pool           = opts.Pool,
     }, a);
     defer Workspace.destroy(*h);
     m: IR.Module;
@@ -544,9 +548,10 @@ runOneBuild :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: b
 
     out: StringBuilder;
     builderInit(*out, 256, a);
-    bo := Build.Options.{ Clang = clang, FullPath = opts.FullPath };
+    bo := Build.Options.{ Clang = clang, FullPath = opts.FullPath, Pool = opts.Pool, PartProcs = opts.PartProcs };
     h: Workspace.Host;
     Workspace.init(OSFS, *h, .{
+        Pool           = opts.Pool,
         OutputPath     = exePathIn(outDir, "default", a),
         ModulePaths    = opts.ModulePaths,
         DefaultStdDirs = opts.DefaultStdDirs,
@@ -683,6 +688,7 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
         DefaultStdDirs = opts.DefaultStdDirs,
         Out            = *out,
         FullPath       = opts.FullPath,
+        Pool           = opts.Pool,
     }, a);
     defer Workspace.destroy(*h);
     diags: Diag.Diagnostics;
