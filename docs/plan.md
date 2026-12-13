@@ -325,6 +325,10 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 - [ ] ARM64 target encoder (AArch64) and Mach-O object writer; other architectures as needed
 - [ ] Optimization passes and release-grade register allocation so the Seam backend covers release builds and removes the LLVM dependency
 - [ ] Optional baseline JIT for hot `#run` procedures reusing the Seam backend encoders (x86-64, later ARM64), keeping all `#run` safety checks and safepoint limits, with the bytecode VM as the portable default and fallback
+- [ ] Own linker in the Seam compiler, so `seam build` needs no `link.exe`, `lld-link` or `ld`:
+  - [ ] Link one Seam object and the runtime object into a PE/COFF executable (Windows) and an ELF executable (Linux), with imports from system DLLs and shared libraries (`kernel32`, `libc`); check with `llvm-readobj` and run the output
+  - [ ] Multiple objects, static libraries (`.lib`, `.a`), DLL and `.so` output, PDB and DWARF pass-through
+  - [ ] Mach-O executables when the Mach-O object writer exists
 - [ ] Replace `libffi` for `#run` `#foreign` calls with a native Seam ABI call thunk built on the Seam backend encoders, removing the last C library dependency from the compiler binary on Windows and Linux once LLVM is removed
 
 ## Stage F: Language phases 5 to 7 (Seam compiler)
@@ -410,7 +414,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] C header parser: `cBindings` with layout asserts
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
-- [ ] Debugger support
+- [ ] Debugger support (RAD plugin as well)
 - [ ] Documentation generator tool written in Seam: builds `html` and `pdf` from Markdown sources, with Seam syntax highlighting and checked code examples
 - [ ] User documentation (`md`, `html`, `pdf`): language guide, interfaces, metaprogramming, standard modules, CLI and build reference
 - [ ] Tutorial (`html`): step-by-step guide to Seam
