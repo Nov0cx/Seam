@@ -184,6 +184,10 @@ loadPreludeModules :: (c: *Checker, rootFile: *Source.SourceFile) {
     emptyVals: [] Types.ConstValue;
     for name: names {
         path, isIface, found := findModuleEntry(c, name);
+        if found && !isIface  prefetchSource(c, path);
+    }
+    for name: names {
+        path, isIface, found := findModuleEntry(c, name);
         if !found || isIface  continue;
         if canonicalPath(path, TEMP) == c.RootMod.EntryPath  continue;
 
@@ -278,6 +282,15 @@ loadSourceCached :: (c: *Checker, path: string) -> *Source.SourceFile, string, b
     if hasExisting  return existing, canon, true;
 
     t := c.Opts.Timings;
+    job, queued := takePrefetched(c, canon);
+    if queued {
+        if !job.ReadOk  return null, canon, false;
+        if t != null  t.Files += 1;
+        HM.set(c.SourceFiles, canon, job.File);
+        HM.set(c.ParsedByFile, job.File, job);
+        return job.File, canon, true;
+    }
+
     start: s64 = ifx t != null then OSClock.now() else 0;
     loaded, ok := fsLoadSource(c.Fs, path, c.SourceAlloc);
     if t != null {
@@ -291,6 +304,10 @@ loadSourceCached :: (c: *Checker, path: string) -> *Source.SourceFile, string, b
 }
 
 parseFileForCheck :: (c: *Checker, file: *Source.SourceFile) -> *Ast.File {
+    if c.Opts.Pool != null {
+        parsed, taken := takeParsed(c, file);
+        if taken  return parsed;
+    }
     t := c.Opts.Timings;
     if t == null {
         tokens := Lexer.tokenize(file, c.Diags, c.OutAlloc);
@@ -383,6 +400,7 @@ drainLoadedFiles :: (c: *Checker, mod: *Module, queue: *[..] PendingFile) {
         c.LoopDepth  = 0;
         c.DeferDepth = 0;
 
+        prefetchDirectives(c, root.Stmts);
         inFileScope := false;
         fileSuppressed: WarningSet;
         processFileStmts(c, root.Stmts, mod, fscope, item.IsEntry, false, *inFileScope, *fileSuppressed, queue);

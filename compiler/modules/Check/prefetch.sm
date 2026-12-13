@@ -1,0 +1,148 @@
+// Parse prefetch (Apache 2.0 license, see LICENSE).
+//
+// With a job pool (Options.Pool) the checker reads, lexes and parses the files that a file loads or
+// imports on worker threads, before the checker needs them. A job gets its own arena and its own
+// diagnostics. The checker takes the result at the point where it would have parsed the file, and
+// appends the diagnostics of the job there, so the diagnostics are the same as without the pool.
+// The arena of a job lives as long as the CheckedFile.
+
+ParseJob :: struct {
+    Job:      Jobs.Job;
+    Group:    Jobs.Group;
+    Fs:       FsHooks;
+    Path:     string;       // in Arena
+    Arena:    Arena;        // the file, tokens, tree and diagnostics of the job
+    File:     *Source.SourceFile;
+    Root:     *Ast.File;
+    Diags:    Diag.Diagnostics;
+    ReadOk:   bool;
+    Timed:    bool;
+    LoadNs:   s64;
+    LexNs:    s64;
+    ParseNs:  s64;
+    Merged:   bool;         // the checker took the timings and the diagnostics
+    Taken:    bool;         // the checker took the tree; a module instance needs a tree of its own, so the next parse of the file is made by the checker
+}
+
+// Queues the read, lex and parse of path when the pool is on and the file is not queued yet.
+prefetchSource :: (c: *Checker, path: string) {
+    pool := c.Opts.Pool;
+    if pool == null || pool.Threads.Count == 0 || path.Count == 0  return;
+    canon := canonicalPath(path, c.ScratchAlloc);
+    if HM.contains(c.Prefetched, canon) || HM.contains(c.SourceFiles, canon)  return;
+    if !fsIsRegularFile(c.Fs, path)  return;
+
+    job := cast(*ParseJob) alloc(sizeOf(ParseJob), alignOf(ParseJob), c.OutAlloc);
+    zeroBytes(cast(*u8) job, sizeOf(ParseJob));
+    arenaInit(*job.Arena, 64 * KiB, HEAP);
+    a := arenaAllocator(*job.Arena);
+    job.Fs    = c.Fs;
+    job.Path  = Strings.clone(path, a);
+    job.Timed = c.Opts.Timings != null;
+    Diag.init(*job.Diags, a);
+    arrayAdd(*c.Out.ParseJobs, job);
+    HM.set(c.Prefetched, canon, job);
+    Jobs.submit(pool, *job.Group, *job.Job, parseJobRun, job);
+}
+
+// The jobs for the files that the statements of a file load and import.
+prefetchDirectives :: (c: *Checker, stmts: [] *Ast.Node) {
+    if c.Opts.Pool == null  return;
+    for stmt: stmts {
+        if stmt == null  continue;
+        d: *Ast.Directive = null;
+        if stmt.Kind == .Directive {
+            d = cast(*Ast.Directive) stmt;
+        } else if stmt.Kind == .Decl {
+            decl := cast(*Ast.Decl) stmt;
+            if decl.Values.Count == 1 && decl.Values[0] != null && decl.Values[0].Kind == .Directive {
+                d = cast(*Ast.Directive) decl.Values[0];
+            }
+        }
+        if d == null || d.Operand == null || d.Operand.Kind != .BasicLit  continue;
+        if d.Name != "load" && d.Name != "import"  continue;
+        lit := cast(*Ast.BasicLit) d.Operand;
+        if lit.TokKind != .String && lit.TokKind != .RawString  continue;
+        text := lit.Text;
+        if lit.TokKind == .String {
+            unquoted, ok := unquoteString(lit.Text, TEMP);
+            if !ok  continue;
+            text = unquoted;
+        }
+        if text.Count == 0  continue;
+
+        if d.Name == "load" {
+            target := text;
+            if !isAbsPath(text) {
+                dir := dirOf(c.File.Path);
+                if dir.Count > 0  target = joinPath(dir, text, TEMP);
+            }
+            prefetchSource(c, target);
+        } else {
+            entry, isIface, found := findImportEntry(c, text);
+            if found && !isIface  prefetchSource(c, entry);
+        }
+    }
+}
+
+// The prefetched file for canon, when there is one: waits for its job. Returns false for a file that
+// was not queued. The file is null when the job could not read it.
+takePrefetched :: (c: *Checker, canon: string) -> *ParseJob, bool {
+    job, found := HM.get(c.Prefetched, canon);
+    if !found  return null, false;
+    Jobs.wait(c.Opts.Pool, *job.Group);
+    return job, true;
+}
+
+// The tree of a prefetched file. Adds the diagnostics and the times of the job to the checker once.
+takeParsed :: (c: *Checker, file: *Source.SourceFile) -> *Ast.File, bool {
+    job, found := HM.get(c.ParsedByFile, file);
+    if !found || job.Taken  return null, false;
+    job.Taken = true;
+    mergeJob(c, job);
+    return job.Root, true;
+}
+
+mergeJob :: (c: *Checker, job: *ParseJob) {
+    if job.Merged  return;
+    job.Merged = true;
+    t := c.Opts.Timings;
+    if t != null {
+        t.LoadNs  += job.LoadNs;
+        t.LexNs   += job.LexNs;
+        t.ParseNs += job.ParseNs;
+    }
+    Diag.append(c.Diags, *job.Diags);
+}
+
+// Waits until no job runs, so the memory of the jobs can go.
+finishPrefetch :: (c: *Checker) {
+    if c.Opts.Pool == null  return;
+    for job: c.Out.ParseJobs  Jobs.wait(c.Opts.Pool, *job.Group);
+}
+
+parseJobRun :: (data: *void) {
+    job := cast(*ParseJob) data;
+    a := arenaAllocator(*job.Arena);
+    t0: s64 = ifx job.Timed then OSClock.now() else 0;
+    file, ok := fsLoadSource(job.Fs, job.Path, a);
+    job.ReadOk = ok;
+    if !ok  return;
+    job.File = file;
+    t1: s64 = ifx job.Timed then OSClock.now() else 0;
+    tokens := Lexer.tokenize(file, *job.Diags, a);
+    t2: s64 = ifx job.Timed then OSClock.now() else 0;
+    job.Root = Parser.parseTokens(file, tokens, *job.Diags, a);
+    if job.Timed {
+        job.LoadNs  = t1 - t0;
+        job.LexNs   = t2 - t1;
+        job.ParseNs = OSClock.now() - t2;
+    }
+}
+
+destroyParseJobs :: (out: *CheckedFile) {
+    for job: out.ParseJobs {
+        if out.Pool != null  Jobs.wait(out.Pool, *job.Group);
+        arenaFree(*job.Arena);
+    }
+}

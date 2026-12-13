@@ -12,10 +12,12 @@ Types  :: #import "Types";
 IR     :: #import "IR";
 HM     :: #import "HashMap"(impl = "SwissSWAR");
 Strings :: #import "Strings";
+Jobs   :: #import "Jobs";
 OSClock :: #import "Clock"(impl = "OS");
 
 #load "path.sm";
 #load "warnings.sm";
+#load "prefetch.sm";
 #load "loader.sm";
 #load "scheduler.sm";
 #load "const.sm";
@@ -74,6 +76,7 @@ Options :: struct {
     ExplainCall:             string;
     Timings:                 *Timings;  // null: no times
     SourceAllocator:         Allocator; // where loaded and added source files live; empty: the CheckedFile
+    Pool:                    *Jobs.Pool; // null: read, lex and parse on the checker thread
 }
 
 EntityKind :: enum u8 {
@@ -355,6 +358,8 @@ CallPlan :: struct {
 // Output of the semantic checker. Call destroy(out) when done.
 CheckedFile :: struct #no_copy {
     Arena:           Arena;
+    ParseJobs:       [..] *ParseJob; // the files that worker threads parsed; their arenas live as long as this
+    Pool:            *Jobs.Pool;     // the pool of ParseJobs
     ParentAllocator: Allocator;
     Table:           Types.Table;
     Root:            *Ast.File;
@@ -450,6 +455,8 @@ Checker :: struct #no_copy {
 
     OutAlloc:         Allocator; // arena allocator for CheckedFile persistent data
     SourceAlloc:      Allocator; // source files: path and text
+    Prefetched:       *HM.Map(string, *ParseJob);               // by canonical path: files that the pool parses
+    ParsedByFile:     *HM.Map(*Source.SourceFile, *ParseJob);   // the prefetched files that the checker took
     ScratchArena:     Arena;     // transient checker state freed in finish()
     ScratchAlloc:     Allocator;
 
@@ -567,6 +574,7 @@ destroy :: (out: *CheckedFile) {
     if out == null  return;
     parent := out.ParentAllocator;
     Types.destroy(*out.Table);
+    destroyParseJobs(out);
     arenaFree(*out.Arena);
     free(out, sizeOf(CheckedFile), parent);
 }
@@ -617,6 +625,8 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.PolyStructs     = HM.create(*Ast.StructType, *PolyStructTemplate, 8, outAlloc);
     out.AtomicCalls     = HM.create(*Ast.Call, AtomicCall, 8, outAlloc);
 
+    out.ParseJobs.Allocator    = outAlloc;
+    out.Pool                   = opts.Pool;
     out.Codes.Allocator        = outAlloc;
     out.Procs.Allocator        = outAlloc;
     out.Globals.Allocator      = outAlloc;
@@ -642,6 +652,8 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     c.IdleTasks    = -1;
 
     c.SourceFiles     = HM.create(string, *Source.SourceFile, 16, outAlloc);
+    c.Prefetched      = HM.create(string, *ParseJob, 16, scratch);
+    c.ParsedByFile    = HM.create(*Source.SourceFile, *ParseJob, 16, scratch);
     c.ModuleSchemas   = HM.create(string, ModuleSchema, 16, scratch);
     c.ModuleCache     = HM.create(string, *Module, 16, scratch);
     c.DistinctImports = HM.create(*Ast.Directive, *Module, 8, scratch);
@@ -730,6 +742,7 @@ finish :: (s: *Session) -> *CheckedFile {
     out := c.Out;
     parent := out.ParentAllocator;
 
+    finishPrefetch(c);
     flushCheckAll(c);
     checkLifecycleDirectives(c);
     checkPostWarnings(c);
