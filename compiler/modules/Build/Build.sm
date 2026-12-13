@@ -3,7 +3,13 @@
 // library (Link). The workspaces call it through Workspace.OutputHook.
 
 #import "Core";
+Source    :: #import "Source";
 Diag      :: #import "Diag";
+Lexer     :: #import "Lexer";
+Parser    :: #import "Parser";
+Check     :: #import "Check";
+Lower     :: #import "Lower";
+Runtime   :: #import "Runtime";
 Target    :: #import "Target";
 IR        :: #import "IR";
 LIR       :: #import "LIR";
@@ -25,7 +31,6 @@ Timings :: struct {
 Options :: struct {
     Target:   Target.Target; // without an SDK: the host
     Clang:    string;        // empty searches PATH
-    RuntimeC: string;        // runtime/seam_runtime.c
     CacheDir: string;        // empty: a directory inside the temporary directory
     KeepLL:   bool;          // write the LLVM module as text next to the output
     Sanitize: bool;          // the thread sanitizer
@@ -109,14 +114,19 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         start = now;
     }
 
+    runtimeObject, rtErr := ensureRuntimeObject(opts, target, kind, release, a);
+    if rtErr.Count > 0 {
+        Diag.error(diags, null, .{}, "%", rtErr);
+        return false;
+    }
+
     libs := newArray(m.Libraries.Count, Link.Library, a);
     for lib, i: m.Libraries  libs[i] = .{ lib.Name, lib.System };
     lo := Link.Options.{
         Target   = target,
         Kind     = kind,
         Clang    = opts.Clang,
-        RuntimeC = opts.RuntimeC,
-        CacheDir = opts.CacheDir,
+        RuntimeObject = runtimeObject,
         Release  = release,
         Sanitize = opts.Sanitize,
     };
@@ -131,6 +141,95 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
 }
 
 #scope_file
+
+// FNV-1a of the bytes: names the cached runtime object.
+hashBytes :: (h: u64, data: [] u8) -> u64 {
+    for c: data {
+        h ^= cast(u64) c;
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+hex :: (v: u64, allocator: Allocator) -> string {
+    digits := "0123456789abcdef";
+    buf := newArray(16, u8, allocator);
+    for i: 0..<16 {
+        buf[15 - i] = digits[cast(s64) ((v >> cast(u64) (i * 4)) & 0xF)];
+    }
+    return cast(string) buf;
+}
+
+// The object of the runtime (Runtime.runtimeSourceFile) for the target and the build, compiled by this
+// compiler and cached. Its name has the hash of the source and the options.
+ensureRuntimeObject :: (opts: *Options, target: Target.Target, kind: Target.OutputKind, release: bool, allocator: Allocator) -> string, string {
+    sdk := target.SDK;
+    cacheDir := opts.CacheDir;
+    if cacheDir.Count == 0  cacheDir = aprint(allocator, "%/seam-cache", Link.tempDirectory());
+    if !Link.makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create runtime cache directory '%'", cacheDir);
+
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    file := Runtime.runtimeSourceFile(a);
+    pic := sdk.ABI.PICByDefault;
+    executable := kind == .Executable;
+    key := aprint(a, "%|%|%|%|%|%", sdk.Triple, release, pic, executable, opts.Sanitize, file.Text.Count);
+    h := hashBytes(0xcbf29ce484222325, cast([] u8) key);
+    h = hashBytes(h, cast([] u8) file.Text);
+    name := aprint(a, "seam_runtime_%%", hex(h, a), sdk.Linker.ObjectExtension);
+    obj := aprint(allocator, "%/%", cacheDir, name);
+    exists, _ := OSFS.exists(obj);
+    if exists  return obj, "";
+
+    diags: Diag.Diagnostics;
+    Diag.init(*diags);
+    defer Diag.destroy(*diags);
+    tokens := Lexer.tokenize(file, *diags, a);
+    root := Parser.parseTokens(file, tokens, *diags, a);
+    checked := Check.checkFile(OSFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+    defer Check.destroy(checked);
+    if diags.ErrorCount > 0 {
+        db: StringBuilder;
+        builderInit(*db, 256, a);
+        Diag.writeAll(*db, *diags);
+        return "", aprint(allocator, "cannot compile the runtime:\n%", builderStringView(*db));
+    }
+    m: IR.Module;
+    IR.init(*m, file);
+    defer IR.destroy(*m);
+    Lower.lowerFile(*m, checked);
+    lm: LIR.Module;
+    LIR.init(*lm, file, a);
+    defer LIR.destroy(*lm);
+    cg := Codegen.Options.{ Target = target, SharedLibrary = kind == .SharedLibrary };
+    if !Codegen.lowerModule(*lm, *m, *diags, cg) {
+        db: StringBuilder;
+        builderInit(*db, 256, a);
+        Diag.writeAll(*db, *diags);
+        return "", aprint(allocator, "cannot compile the runtime:\n%", builderStringView(*db));
+    }
+    bo := Backend.Options.{
+        Target         = target,
+        Release        = release,
+        Executable     = executable,
+        SanitizeThread = opts.Sanitize,
+        DiscardNames   = true,
+        Verify         = opts.Verify,
+    };
+    tmp := Link.uniqueName("seam_runtime", sdk.Linker.ObjectExtension, a);
+    err := Backend.writeObject(*lm, bo, tmp, "", a);
+    if err.Count > 0  return "", aprint(allocator, "cannot compile the runtime: %", err);
+    if !Link.moveFile(tmp, obj) {
+        // Another build made the object first.
+        OSFS.remove(tmp);
+        ok, _ := OSFS.exists(obj);
+        if !ok  return "", aprint(allocator, "cannot write cached runtime '%'", obj);
+    }
+    return obj, "";
+}
 
 // path with the extension of an executable or a library replaced by ext, or ext added.
 withExtension :: (path: string, ext: string, allocator: Allocator) -> string {

@@ -258,8 +258,9 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Define `Backend.smi` interface and implement `Backend/LLVM` (`llvmc/` ~355 lines as `#foreign` LLVM 23 C API bindings + `llvm/` ~3,490 lines)
      - `Backend.smi` has `writeObject` and `moduleText`; `Build` writes Lowered IR, object and link in one hook; `seam build` and `seam run` use it
    - [x] Connect `Backend/LLVM` to `platforms/windows/` and `platforms/linux/` for target triple, data layout, runtime and linking
-     - The triple and CPU come from the SDK; a unit test checks that the SDK data layout equals the LLVM one. `Link` finds clang, caches `runtime/seam_runtime.c` and links with the SDK linker settings. Only Windows x64 was run
+     - The triple and CPU come from the SDK; a unit test checks that the SDK data layout equals the LLVM one. `Build` compiles `Runtime.runtimeSourceFile` through Check, Lower, Codegen and Backend and caches the object by a hash of the source and the options. `Link` finds clang and links with the SDK linker settings; it starts programs with the `Process` module
    - [ ] Milestone: `seam build` and `seam run` pass `tests/run/`, `tests/build/`, `tests/error/` and `seam-sketch/` on Windows x64 and Linux x64
+     - `tests/build` (13) and `tests/error` (73) give the same transcripts and diagnostics as the bootstrap on Windows x64 and Linux x64. `tests/run` matches except the programs that need a C library. `seam-sketch/` programs do not compile yet
 
 8. **Driver, test suite and differential fuzzer**
    - [ ] Finish `main.sm` with `Core.CLI` and `Clock` timings
