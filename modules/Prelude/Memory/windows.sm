@@ -1,24 +1,36 @@
-// Memory module, Windows: the C heap and memory functions (zlib license, see LICENSE-ZLIB).
+// Memory module, Windows: the process heap of kernel32 and memory functions (zlib license, see
+// LICENSE-ZLIB).
 
-// The _aligned functions keep their own header, so every block of the heap uses them.
+// A block of the process heap has 16-byte alignment. The 8 bytes in front of the aligned memory keep
+// the offset from the start of the block, so heapFree needs no alignment. alignment is 16 or more.
 heapAllocate :: (size: s64, alignment: s64) -> *void {
-    return _aligned_malloc(cast(u64) size, cast(u64) alignment);
+    block := HeapAlloc(GetProcessHeap(), 0, cast(u64) (size + alignment));
+    if block == null  return null;
+    return alignInBlock(block, alignment);
 }
 
+// HeapReAlloc keeps the bytes from the start of the block; when the offset of the aligned memory
+// changes, the bytes move to the new offset.
 heapResize :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
-    return _aligned_realloc(memory, cast(u64) size, cast(u64) alignment);
+    oldOffset := blockOffset(memory);
+    block := HeapReAlloc(GetProcessHeap(), 0, cast(*u8) memory - oldOffset, cast(u64) (size + alignment));
+    if block == null  return null;
+    p := alignInBlock(block, alignment);
+    offset := cast(s64) (cast(u64) p - cast(u64) block);
+    if offset != oldOffset  RtlMoveMemory(p, cast(*u8) block + oldOffset, cast(u64) (ifx oldSize < size then oldSize else size));
+    return p;
 }
 
 heapFree :: (memory: *void) {
-    _aligned_free(memory);
+    _ = HeapFree(GetProcessHeap(), 0, cast(*u8) memory - blockOffset(memory));
 }
 
 zeroBytes :: (memory: *void, size: s64) {
-    memset(memory, 0, cast(u64) size);
+    RtlZeroMemory(memory, cast(u64) size);
 }
 
 copyBytes :: (to: *void, from: *void, size: s64) {
-    memmove(to, from, cast(u64) size);
+    RtlMoveMemory(to, from, cast(u64) size);
 }
 
 writeStdout :: (text: string) {
@@ -35,20 +47,33 @@ memoryExit :: (code: s32) #cold {
 
 #scope_file
 
-LIBC     :: #system_library "libc";
 KERNEL32 :: #system_library "kernel32";
 
 STD_OUTPUT_HANDLE :: cast(u32) 0xFFFF_FFF5;
 STD_ERROR_HANDLE  :: cast(u32) 0xFFFF_FFF4;
 
-_aligned_malloc :: (size: u64, alignment: u64) -> *void #foreign LIBC;
-_aligned_realloc :: (memory: *void, size: u64, alignment: u64) -> *void #foreign LIBC;
-_aligned_free :: (memory: *void) #foreign LIBC;
-memset :: (dest: *void, value: s32, count: u64) -> *void #foreign LIBC;
-memmove :: (dest: *void, src: *void, count: u64) -> *void #foreign LIBC;
+GetProcessHeap :: () -> *void #foreign KERNEL32;
+HeapAlloc :: (heap: *void, flags: u32, bytes: u64) -> *void #foreign KERNEL32;
+HeapReAlloc :: (heap: *void, flags: u32, memory: *void, bytes: u64) -> *void #foreign KERNEL32;
+HeapFree :: (heap: *void, flags: u32, memory: *void) -> s32 #foreign KERNEL32;
+RtlZeroMemory :: (dest: *void, count: u64) #foreign KERNEL32;
+RtlMoveMemory :: (dest: *void, src: *void, count: u64) #foreign KERNEL32;
 GetStdHandle :: (stdHandle: u32) -> *void #foreign KERNEL32;
 WriteFile :: (file: *void, buffer: *u8, bytesToWrite: u32, bytesWritten: *u32, overlapped: *void) -> s32 #foreign KERNEL32;
 ExitProcess :: (exitCode: u32) #foreign KERNEL32;
+
+// The first address after block + 8 with the alignment; the offset from block is in the 8 bytes in
+// front of it.
+alignInBlock :: (block: *void, alignment: s64) -> *void {
+    a := cast(u64) alignment;
+    p := (cast(u64) block + 8 + a - 1) & ~(a - 1);
+    (cast(*s64) (p - 8)).* = cast(s64) (p - cast(u64) block);
+    return cast(*void) p;
+}
+
+blockOffset :: (memory: *void) -> s64 {
+    return (cast(*s64) (cast(u64) memory - 8)).*;
+}
 
 memoryWriteHandle :: (handle: *void, text: string) {
     if handle == null || cast(s64) cast(u64) handle == -1 || text.Count <= 0  return;
