@@ -13,6 +13,9 @@ Codegen :: #import "Codegen";
 Lower   :: #import "Lower";
 Comptime :: #import "Comptime";
 Workspace :: #import "Workspace";
+Build   :: #import "Build";
+Link    :: #import "Link";
+Target  :: #import "Target";
 Strings :: #import "Strings";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
@@ -32,11 +35,17 @@ commands:
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
     lir <file>          print the Lowered IR of a program for the host (debug build) and verify it
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    build <file>        compile a program through LLVM to an executable or a library
+                        flags: -o <path>, -build-mode exe|dll|lib, -release (-O2), -O0, -clang <path>, -keep-ll,
+                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux), -Werror, -no-warnings
+    run <file> [-- args]
+                        build a program through LLVM, run it with args and return its exit code
+                        flags: as build
     explain-call <file> <name>
                         explain overload resolution, polymorph inference and #modify for each call of <name>
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
 
-flags of typecheck, expand, explain-call, ir and lir:
+flags of typecheck, expand, explain-call, ir, lir, build and run:
     - <args>            the arguments after a lone '-' are CompileTimeCommandLine of the build metaprogram
     -trace-run          print the declared inputs and #foreign calls of each #run to stderr
     -profile-run        print the time and peak memory of each #run to stderr
@@ -127,6 +136,10 @@ runDriver :: () -> s32 {
 
     timings: Timings;
     totalStart: s64 = 0;
+
+    if command == "build" || command == "run" {
+        return runBuild(command, args[2..<args.Count], *diags, arenaAlloc);
+    }
 
     if command == "tokens" {
         opts, exitStatus := parsePathArgs(command, args[2..<args.Count], arenaAlloc);
@@ -257,6 +270,266 @@ runDriver :: () -> s32 {
         writeTimings(*timings);
     }
     return ifx diags.ErrorCount > 0 then cast(s32) 1 else cast(s32) 0;
+}
+
+BuildArgs :: struct {
+    Path:             string;
+    OutputPath:       string;
+    OutputType:       Workspace.OutputType;
+    Clang:            string;
+    ModulePaths:      [] string;
+    LibraryPaths:     [] string;
+    Release:          bool;
+    KeepLL:           bool;
+    Sanitize:         bool;
+    NoWarnings:       bool;
+    WarningsAsErrors: bool;
+    Timings:          bool;
+    TraceRun:         bool;
+    ProfileRun:       bool;
+    CliArgs:          [] string; // after a lone '-' and before '--': CompileTimeCommandLine
+    ProgramArgs:      [] string; // run: after '--'
+    TempDir:          string;    // run without -o: the directory of the executable, deleted after the run
+}
+
+// The arguments of 'build' and 'run'.
+parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> BuildArgs, bool {
+    out: BuildArgs;
+    modPaths: [..] string;
+    modPaths.Allocator = allocator;
+    libPaths: [..] string;
+    libPaths.Allocator = allocator;
+
+    i: s64 = 0;
+    for i < args.Count {
+        a := args[i];
+        if a == "-" {
+            end := i + 1;
+            for end < args.Count && args[end] != "--"  end += 1;
+            out.CliArgs = args[(i + 1)..<end];
+            i = end;
+        } else if a == "--" {
+            if command != "run" {
+                eprint("error: unknown % flag '--'\n", command);
+                return out, false;
+            }
+            out.ProgramArgs = args[(i + 1)..<args.Count];
+            break;
+        } else if a == "-o" {
+            if i + 1 >= args.Count {
+                eprint("error: -o requires an output path\n");
+                return out, false;
+            }
+            out.OutputPath = args[i + 1];
+            i += 2;
+        } else if a == "-build-mode" {
+            if i + 1 >= args.Count {
+                eprint("error: -build-mode requires exe, dll or lib\n");
+                return out, false;
+            }
+            mode := args[i + 1];
+            if mode == "exe" {
+                out.OutputType = .Executable;
+            } else if mode == "dll" || mode == "shared" {
+                out.OutputType = .DynamicLibrary;
+            } else if mode == "lib" || mode == "static" {
+                out.OutputType = .StaticLibrary;
+            } else {
+                eprint("error: unknown build mode '%'; expected exe, dll or lib\n", mode);
+                return out, false;
+            }
+            i += 2;
+        } else if a == "-clang" {
+            if i + 1 >= args.Count {
+                eprint("error: -clang requires a path\n");
+                return out, false;
+            }
+            out.Clang = args[i + 1];
+            i += 2;
+        } else if a == "-module-path" {
+            if i + 1 >= args.Count {
+                eprint("error: -module-path requires a directory\n");
+                return out, false;
+            }
+            arrayAdd(*modPaths, args[i + 1]);
+            i += 2;
+        } else if a == "-library-path" {
+            if i + 1 >= args.Count {
+                eprint("error: -library-path requires a directory\n");
+                return out, false;
+            }
+            arrayAdd(*libPaths, args[i + 1]);
+            i += 2;
+        } else if a == "-release" || a == "-O2" {
+            out.Release = true;
+            i += 1;
+        } else if a == "-O0" {
+            out.Release = false;
+            i += 1;
+        } else if a == "-keep-ll" {
+            out.KeepLL = true;
+            i += 1;
+        } else if a == "-sanitize" {
+            if i + 1 >= args.Count || args[i + 1] != "thread" {
+                eprint("error: -sanitize requires 'thread'\n");
+                return out, false;
+            }
+            if !Target.hostTarget().SDK.Runtime.SupportsThreadSanitizer {
+                eprint("error: the thread sanitizer needs Linux; clang does not support it on Windows\n");
+                return out, false;
+            }
+            out.Sanitize = true;
+            i += 2;
+        } else if a == "-Werror" {
+            out.WarningsAsErrors = true;
+            i += 1;
+        } else if a == "-no-warnings" {
+            out.NoWarnings = true;
+            i += 1;
+        } else if a == "-timings" {
+            out.Timings = true;
+            i += 1;
+        } else if a == "-trace-run" {
+            out.TraceRun = true;
+            i += 1;
+        } else if a == "-profile-run" {
+            out.ProfileRun = true;
+            i += 1;
+        } else if a.Count > 0 && a[0] == 45 { // '-'
+            eprint("error: unknown % flag '%'\n", command, a);
+            return out, false;
+        } else if out.Path.Count == 0 {
+            out.Path = a;
+            i += 1;
+        } else {
+            eprint("error: expected only one input file\n");
+            return out, false;
+        }
+    }
+    if out.Path.Count == 0 {
+        eprint("error: '%' requires an input file\n", command);
+        return out, false;
+    }
+    if command == "run" && out.OutputType != .Executable {
+        eprint("error: run builds only executables; use build for a library\n");
+        return out, false;
+    }
+    if out.OutputPath.Count == 0 {
+        base := Check.baseOf(out.Path);
+        dot := Strings.lastIndexOf(base, cast(u8) 46);
+        stem := ifx dot > 0 then base[0..<dot] else base;
+        kind := Target.OutputKind.Executable;
+        if out.OutputType == .DynamicLibrary  kind = .SharedLibrary;
+        if out.OutputType == .StaticLibrary   kind = .StaticLibrary;
+        name := Target.outputFileName(Target.hostTarget(), stem, kind, allocator);
+        out.OutputPath = name;
+        if command == "run" {
+            // One directory per compiler process, so that two runs do not write the same files.
+            out.TempDir    = aprint(allocator, "%/seam-run-%", Link.tempDirectory(), Link.processId());
+            out.OutputPath = aprint(allocator, "%/%", out.TempDir, name);
+        }
+    }
+    out.ModulePaths  = modPaths[0..<modPaths.Count];
+    out.LibraryPaths = libPaths[0..<libPaths.Count];
+    return out, true;
+}
+
+// The runtime/seam_runtime.c of the repository: in a parent directory of the compiler, else of the
+// working directory. Empty when there is none.
+findRuntimeC :: (allocator: Allocator) -> string {
+    dir := Check.dirOf(executablePath(allocator));
+    for dir.Count > 0 {
+        cand := Check.joinPath(dir, "runtime/seam_runtime.c", allocator);
+        exists, _ := OSFS.exists(cand);
+        if exists  return cand;
+        parent := Check.dirOf(dir);
+        if parent.Count == 0 || parent == dir  break;
+        dir = parent;
+    }
+    exists, _ := OSFS.exists("runtime/seam_runtime.c");
+    if exists  return "runtime/seam_runtime.c";
+    return "";
+}
+
+// 'build' and 'run': compile the program and write the output file. 'run' runs the executable.
+runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocator: Allocator) -> s32 {
+    b, ok := parseBuildArgs(command, args, allocator);
+    if !ok  return 2;
+    totalStart: s64 = ifx b.Timings then OSClock.now() else 0;
+
+    noTimings: Timings;
+    file, loaded := loadTimed(b.Path, *noTimings, allocator);
+    if !loaded  return 1;
+    if b.TempDir.Count > 0 && !Link.makeDirectories(b.TempDir) {
+        eprint("error: cannot make '%'\n", b.TempDir);
+        return 1;
+    }
+    defer if b.TempDir.Count > 0  Link.removeTree(b.TempDir);
+
+    buildTimings: Build.Timings;
+    bo := Build.Options.{
+        Clang    = b.Clang,
+        RuntimeC = findRuntimeC(allocator),
+        KeepLL   = b.KeepLL,
+        Sanitize = b.Sanitize,
+        FullPath = absolutePath,
+    };
+    #if DEBUG {
+        bo.Verify = true;
+    }
+    if b.Timings  bo.Timings = *buildTimings;
+
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        OutputPath       = b.OutputPath,
+        OutputType       = b.OutputType,
+        Release          = b.Release,
+        ModulePaths      = b.ModulePaths,
+        LibraryPaths     = b.LibraryPaths,
+        DefaultStdDirs   = stdModuleDirs(allocator),
+        CliArgs          = b.CliArgs,
+        OutDir           = ifx b.TempDir.Count == 0 then Link.dirOfPath(b.OutputPath) else "",
+        Output           = Build.outputHook(*bo),
+        FullPath         = absolutePath,
+        NoWarnings       = b.NoWarnings,
+        WarningsAsErrors = b.WarningsAsErrors,
+    }, allocator);
+    defer Workspace.destroy(*h);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    Workspace.writeDiagnostics(*h, diags);
+
+    if diags.List.Count > 0 {
+        db: StringBuilder;
+        builderInit(*db, 256, allocator);
+        Diag.writeAll(*db, diags);
+        writeStderr(builderStringView(*db));
+    }
+    if b.TraceRun || b.ProfileRun {
+        rb: StringBuilder;
+        builderInit(*rb, 256, allocator);
+        records := h.State.Records[0..<h.State.Records.Count];
+        if b.TraceRun    Comptime.writeTraceRun(*rb, records);
+        if b.ProfileRun  Comptime.writeProfileRun(*rb, records);
+        writeStderr(builderStringView(*rb));
+    }
+    if b.Timings {
+        eprint("timings:\n");
+        eprint("  codegen: % ms\n", cast(f64) buildTimings.CodegenNs / 1_000_000.0);
+        eprint("  backend: % ms\n", cast(f64) buildTimings.BackendNs / 1_000_000.0);
+        eprint("  link:    % ms\n", cast(f64) buildTimings.LinkNs / 1_000_000.0);
+        eprint("  total:   % ms\n", cast(f64) (OSClock.now() - totalStart) / 1_000_000.0);
+    }
+    if diags.ErrorCount > 0  return 1;
+    if command == "run" {
+        if !def.DoOutput {
+            eprint("error: the program writes no executable to run (setBuildOptionsDc)\n");
+            return 1;
+        }
+        return Link.runExecutable(b.OutputPath, b.ProgramArgs);
+    }
+    return 0;
 }
 
 // Returns exitStatus < 0 to continue, or >= 0 to exit immediately (0 for --help, 2 for CLI error).

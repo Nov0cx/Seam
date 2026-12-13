@@ -1,0 +1,403 @@
+// Linking (Apache 2.0 license, see LICENSE): finds clang, compiles and caches the C runtime, and links
+// an executable or a library with the tools that the SDK of the target names (compiler/platforms).
+
+#import "Core";
+Target  :: #import "Target";
+Strings :: #import "Strings";
+OSFS    :: #import "FileSystem"(impl = "OS");
+OSClock :: #import "Clock"(impl = "OS");
+
+PINNED_LLVM_MAJOR :: 23;
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    getCurrentProcessId :: () -> u32 #foreign KERNEL32 "GetCurrentProcessId";
+    processId :: () -> s64 { return cast(s64) getCurrentProcessId(); }
+} else {
+    getpid :: () -> s32 #foreign LIBC "getpid";
+    processId :: () -> s64 { return cast(s64) getpid(); }
+}
+
+LIBC :: #system_library "libc";
+cSystem :: (cmd: *u8) -> s32 #foreign LIBC "system";
+cGetenv :: (name: *u8) -> *u8 #foreign LIBC "getenv";
+cRename :: (from: *u8, to: *u8) -> s32 #foreign LIBC "rename";
+
+Options :: struct {
+    Target:   Target.Target; // without an SDK: the host
+    Kind:     Target.OutputKind;
+    Clang:    string; // empty searches PATH
+    RuntimeC: string; // runtime/seam_runtime.c
+    CacheDir: string; // empty: a directory inside the temporary directory
+    Release:  bool;
+    Sanitize: bool;   // the thread sanitizer
+}
+
+// A #library or #system_library of the program.
+Library :: struct {
+    Name:   string;
+    System: bool;
+}
+
+// Links the objects of the program with the runtime into outputPath. Returns an empty string or the
+// error message.
+link :: (objectPath: string, outputPath: string, libraries: [] Library, opts: Options, allocator: Allocator) -> string {
+    result: string;
+    withTempMark {
+        result = linkTemp(objectPath, outputPath, libraries, opts, allocator);
+    }
+    return result;
+}
+
+// The directory for temporary files.
+tempDirectory :: () -> string {
+    #if OS == .Windows {
+        for name: [2] string.[ "TEMP", "TMP" ] {
+            v := cstr(cGetenv(tempCString(name)));
+            if v.Count > 0  return v;
+        }
+        return ".";
+    } else {
+        v := cstr(cGetenv(tempCString("TMPDIR")));
+        if v.Count > 0  return v;
+        return "/tmp";
+    }
+}
+
+// Removes a file, or a directory and everything in it.
+removeTree :: (path: string) {
+    exists, isDir := OSFS.exists(path);
+    if !exists  return;
+    if isDir {
+        entries, err := OSFS.listDirectory(path, TEMP);
+        if err == .None {
+            for e: entries  removeTree(aprint(TEMP, "%/%", path, e.Name));
+        }
+    }
+    OSFS.remove(path);
+}
+
+// Runs an executable with its arguments; its output goes to the output of this process. Returns the
+// exit code.
+runExecutable :: (path: string, args: [] string) -> s32 {
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    #if OS == .Windows {
+        builderAppendByte(*b, 34); // cmd /c removes the first and the last quote
+        full := Strings.clone(path, TEMP);
+        bytes := cast([] u8) full;
+        for i: 0..<bytes.Count {
+            if bytes[i] == 47  bytes[i] = 92; // '/' to ''
+        }
+        quote(*b, full);
+    } else {
+        exe := path;
+        if lastSeparator(path) < 0  exe = aprint(TEMP, "./%", path);
+        quote(*b, exe);
+    }
+    for a: args {
+        builderAppendByte(*b, 32);
+        quote(*b, a);
+    }
+    #if OS == .Windows {
+        builderAppendByte(*b, 34);
+    }
+    status := cSystem(tempCString(builderStringView(*b)));
+    #if OS != .Windows {
+        if (status & 0x7F) == 0  return (status >> 8) & 0xFF;
+        return 128 + (status & 0x7F);
+    }
+    return status;
+}
+
+// Makes the directory and its parents.
+makeDirectories :: (path: string) -> bool {
+    if path.Count == 0  return true;
+    exists, isDir := OSFS.exists(path);
+    if exists  return isDir;
+    sep := lastSeparator(path);
+    if sep > 0 {
+        if !makeDirectories(path[0..<sep])  return false;
+    }
+    return OSFS.makeDirectory(path) == .None;
+}
+
+// The last '/' or, on Windows, '\' of path; -1 when there is none.
+lastSeparator :: (path: string) -> s64 {
+    i := path.Count - 1;
+    for i >= 0 {
+        c := path[i];
+        if c == 47 || (OS == .Windows && c == 92)  return i;
+        i -= 1;
+    }
+    return -1;
+}
+
+dirOfPath :: (path: string) -> string {
+    sep := lastSeparator(path);
+    if sep < 0  return "";
+    return path[0..<sep];
+}
+
+#scope_file
+
+OPT_O0 :: "-O0";
+OPT_O2 :: "-O2";
+
+targetOf :: (opts: Options) -> Target.Target {
+    if opts.Target.SDK != null  return opts.Target;
+    return Target.hostTarget();
+}
+
+// The text of a C string.
+cstr :: (p: *u8) -> string {
+    if p == null  return "";
+    n: s64 = 0;
+    for (p + n).* != 0  n += 1;
+    return cast(string) p[0..<n];
+}
+
+// The argument as the shell of the OS reads one word.
+quote :: (b: *StringBuilder, arg: string) {
+    #if OS == .Windows {
+        builderAppendByte(b, 34);
+        for i: 0..<arg.Count {
+            if arg[i] == 34  builderAppendByte(b, 92);
+            builderAppendByte(b, arg[i]);
+        }
+        builderAppendByte(b, 34);
+    } else {
+        builderAppendByte(b, 39);
+        for i: 0..<arg.Count {
+            if arg[i] == 39  builderAppend(b, "'\\''");
+            else             builderAppendByte(b, arg[i]);
+        }
+        builderAppendByte(b, 39);
+    }
+}
+
+counter: s64;
+
+// A file name that no other call of this process and no other process uses.
+uniqueName :: (stem: string, ext: string, allocator: Allocator) -> string {
+    counter += 1;
+    return aprint(allocator, "%/%_%_%%", tempDirectory(), stem, OSClock.wallClock(), counter, ext);
+}
+
+// Runs a program with its arguments. Returns the exit code and the output (standard output and
+// standard error together). An exit code below 0 means that the program did not start.
+runTool :: (args: [] string, allocator: Allocator) -> s32, string {
+    outPath := uniqueName("seam_tool", ".txt", TEMP);
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    #if OS == .Windows {
+        builderAppendByte(*b, 34); // cmd /c removes the first and the last quote
+    }
+    for a, i: args {
+        if i > 0  builderAppendByte(*b, 32);
+        quote(*b, a);
+    }
+    builderAppend(*b, " > ");
+    quote(*b, outPath);
+    builderAppend(*b, " 2>&1");
+    #if OS == .Windows {
+        builderAppendByte(*b, 34);
+    }
+    status := cSystem(tempCString(builderStringView(*b)));
+    code := status;
+    #if OS != .Windows {
+        if (status & 0x7F) == 0  code = (status >> 8) & 0xFF;
+        else                     code = -1;
+    }
+    data, err := OSFS.readEntireFile(outPath, allocator);
+    OSFS.remove(outPath);
+    text := "";
+    if err == .None  text = cast(string) data;
+    return code, text;
+}
+
+failure :: (args: [] string, code: s32, output: string, allocator: Allocator) -> string {
+    text := Strings.trimSpace(output);
+    if code < 0  return aprint(allocator, "cannot run '%'", args[0]);
+    if text.Count > 0  return aprint(allocator, "'%' failed (exit %):\n%", args[0], code, text);
+    return aprint(allocator, "'%' failed (exit %)", args[0], code);
+}
+
+// The major version of "clang version X.Y.Z" in output, or -1.
+clangMajor :: (output: string) -> s64 {
+    marker :: "clang version ";
+    at := Strings.indexOf(output, marker);
+    if at < 0  return -1;
+    i := at + marker.Count;
+    major: s64 = 0;
+    digits := 0;
+    for i < output.Count && Strings.isDigit(output[i]) {
+        major = major * 10 + cast(s64) (output[i] - 48);
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0  return -1;
+    return major;
+}
+
+// The clang to run: the given path or the driver of the SDK from PATH. It has the pinned major version.
+findClang :: (opts: Options, allocator: Allocator) -> string, string {
+    sdk := targetOf(opts).SDK;
+    candidate := ifx opts.Clang.Count > 0 then opts.Clang else sdk.Linker.Driver;
+    args := [2] string.[ candidate, "--version" ];
+    code, output := runTool(args[0..<2], TEMP);
+    if code != 0 {
+        if opts.Clang.Count > 0  return "", aprint(allocator, "cannot run clang at '%'", opts.Clang);
+        return "", aprint(allocator, "clang not found on PATH; install LLVM % or pass -clang <path>", PINNED_LLVM_MAJOR);
+    }
+    major := clangMajor(output);
+    if major < 0  return "", aprint(allocator, "cannot parse clang version from '% --version'", candidate);
+    if major != PINNED_LLVM_MAJOR {
+        at := Strings.indexOf(output, "clang version ");
+        found := Strings.trimSpace(output[(at + 14)..<output.Count]);
+        nl := Strings.indexOf(found, "\n");
+        if nl >= 0  found = Strings.trimSpace(found[0..<nl]);
+        return "", aprint(allocator, "expected clang version %.x (pinned LLVM %), found %", PINNED_LLVM_MAJOR, PINNED_LLVM_MAJOR, found);
+    }
+    return Strings.clone(candidate, allocator), "";
+}
+
+// FNV-1a of the bytes: names the cached runtime object after the source.
+hashBytes :: (data: [] u8) -> u64 {
+    h: u64 = 0xcbf29ce484222325;
+    for c: data {
+        h ^= cast(u64) c;
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+hex :: (v: u64, allocator: Allocator) -> string {
+    digits := "0123456789abcdef";
+    buf := newArray(16, u8, allocator);
+    for i: 0..<16 {
+        buf[15 - i] = digits[cast(s64) ((v >> cast(u64) (i * 4)) & 0xF)];
+    }
+    return cast(string) buf;
+}
+
+// The object of the C runtime for the build, compiled by clang and cached.
+ensureRuntimeObject :: (clang: string, opts: Options, allocator: Allocator) -> string, string {
+    sdk := targetOf(opts).SDK;
+    cacheDir := opts.CacheDir;
+    if cacheDir.Count == 0  cacheDir = aprint(TEMP, "%/seam-cache", tempDirectory());
+    if !makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create runtime cache directory '%'", cacheDir);
+
+    source, readErr := OSFS.readEntireFile(opts.RuntimeC, TEMP);
+    if readErr != .None  return "", aprint(allocator, "runtime source not found at '%'", opts.RuntimeC);
+
+    pic := sdk.ABI.PICByDefault && opts.Kind == .SharedLibrary;
+    optTag := ifx opts.Release then "O2" else "O0";
+    picTag := ifx pic then "_pic" else "";
+    sanTag := ifx opts.Sanitize then "_tsan" else "";
+    name := aprint(TEMP, "seam_runtime_llvm%_%%%_%%", PINNED_LLVM_MAJOR, optTag, picTag, sanTag, hex(hashBytes(source), TEMP), sdk.Linker.ObjectExtension);
+    obj := aprint(allocator, "%/%", cacheDir, name);
+    exists, _ := OSFS.exists(obj);
+    if exists {
+        // The name has the hash of the source, so an object that exists is the right one.
+        return obj, "";
+    }
+
+    tmp := uniqueName("seam_runtime", sdk.Linker.ObjectExtension, TEMP);
+    args: [..] string;
+    args.Allocator = TEMP;
+    arrayAdd(*args, clang);
+    arrayAdd(*args, "-c");
+    arrayAdd(*args, ifx opts.Release then OPT_O2 else OPT_O0);
+    if pic {
+        // Only the #export procedures leave a shared library.
+        arrayAdd(*args, "-fPIC");
+        arrayAdd(*args, "-fvisibility=hidden");
+    }
+    if opts.Sanitize  arrayAdd(*args, "-fsanitize=thread");
+    arrayAdd(*args, opts.RuntimeC);
+    arrayAdd(*args, "-o");
+    arrayAdd(*args, tmp);
+    code, output := runTool(args[0..<args.Count], TEMP);
+    if code != 0 {
+        OSFS.remove(tmp);
+        return "", aprint(allocator, "failed to compile runtime '%':\n%", opts.RuntimeC, Strings.trimSpace(output));
+    }
+    if cRename(tempCString(tmp), tempCString(obj)) != 0 {
+        // Another build made the object first.
+        OSFS.remove(tmp);
+        ok, _ := OSFS.exists(obj);
+        if !ok  return "", aprint(allocator, "cannot write cached runtime '%'", obj);
+    }
+    return obj, "";
+}
+
+// Writes a static library of the objects with the archiver of the SDK, from the directory of clang.
+makeStaticLibrary :: (clang: string, libPath: string, objects: [] string, opts: Options, allocator: Allocator) -> string {
+    sdk := targetOf(opts).SDK;
+    tool := sdk.Linker.Archiver;
+    dir := dirOfPath(clang);
+    if dir.Count > 0  tool = aprint(TEMP, "%/%", dir, sdk.Linker.Archiver);
+    // llvm-ar adds to an archive that exists.
+    OSFS.remove(libPath);
+    args: [..] string;
+    args.Allocator = TEMP;
+    arrayAdd(*args, tool);
+    if targetOf(opts).OperatingSystem == .Windows {
+        arrayAdd(*args, "/nologo");
+        arrayAdd(*args, aprint(TEMP, "/out:%", libPath));
+    } else {
+        arrayAdd(*args, "rcs");
+        arrayAdd(*args, libPath);
+    }
+    for o: objects  arrayAdd(*args, o);
+    code, output := runTool(args[0..<args.Count], TEMP);
+    if code != 0  return failure(args[0..<args.Count], code, output, allocator);
+    return "";
+}
+
+linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts: Options, allocator: Allocator) -> string {
+    target := targetOf(opts);
+    sdk    := target.SDK;
+    clang, clangErr := findClang(opts, TEMP);
+    if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
+
+    runtimeObj, rtErr := ensureRuntimeObject(clang, opts, TEMP);
+    if rtErr.Count > 0  return Strings.clone(rtErr, allocator);
+
+    if opts.Kind == .StaticLibrary {
+        objects := [2] string.[ objectPath, runtimeObj ];
+        return makeStaticLibrary(clang, outputPath, objects[0..<2], opts, allocator);
+    }
+
+    args: [..] string;
+    args.Allocator = TEMP;
+    arrayAdd(*args, clang);
+    // The linker writes the debug information (a PDB on Windows).
+    if !opts.Release  arrayAdd(*args, sdk.Linker.DebugFlag);
+    if opts.Sanitize  arrayAdd(*args, "-fsanitize=thread");
+    if opts.Kind == .SharedLibrary  arrayAdd(*args, sdk.Linker.SharedFlag);
+    arrayAdd(*args, objectPath);
+    arrayAdd(*args, runtimeObj);
+    seen: [..] string;
+    seen.Allocator = TEMP;
+    for lib: libraries {
+        arg, keep := Target.libraryLinkArg(target, lib.Name, lib.System, TEMP);
+        if !keep  continue;
+        dup := false;
+        for s: seen  if s == arg  dup = true;
+        if dup  continue;
+        arrayAdd(*seen, arg);
+        arrayAdd(*args, arg);
+    }
+    // LLVM math intrinsics lower to libm calls.
+    for lib: sdk.Runtime.DefaultSystemLibraries {
+        arg, _ := Target.libraryLinkArg(target, lib, true, TEMP);
+        arrayAdd(*args, arg);
+    }
+    arrayAdd(*args, "-o");
+    arrayAdd(*args, outputPath);
+    code, output := runTool(args[0..<args.Count], TEMP);
+    if code != 0  return failure(args[0..<args.Count], code, output, allocator);
+    return "";
+}

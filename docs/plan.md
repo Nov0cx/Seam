@@ -255,8 +255,10 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
    - [x] Port `LIR` (`lir/`, ~1,630 lines): types, instructions, verifier and text printer
    - [x] Port `Codegen` (`codegen/`, ~2,510 lines): Seam ABI, C ABI, slots, checks, division and shift traps, atomics, constants with relocations, debug info metadata
      - `seam lir` of the Seam compiler gives the same Lowered IR as the bootstrap for `tests/run` on Windows x64 and Linux x64 (the paths of the `.seam.file` globals normalized), with the C libraries of `c_abi`, `c_bits_abi` and `run_ffi`, except the programs with the IR exceptions of `Comptime` and `procedures` (the procedure order of milestone 5)
-   - [ ] Define `Backend.smi` interface and implement `Backend/LLVM` (`llvmc/` ~355 lines as `#foreign` LLVM 23 C API bindings + `llvm/` ~3,490 lines)
-   - [ ] Connect `Backend/LLVM` to `platforms/windows/` and `platforms/linux/` for target triple, data layout, runtime and linking
+   - [x] Define `Backend.smi` interface and implement `Backend/LLVM` (`llvmc/` ~355 lines as `#foreign` LLVM 23 C API bindings + `llvm/` ~3,490 lines)
+     - `Backend.smi` has `writeObject` and `moduleText`; `Build` writes Lowered IR, object and link in one hook; `seam build` and `seam run` use it
+   - [x] Connect `Backend/LLVM` to `platforms/windows/` and `platforms/linux/` for target triple, data layout, runtime and linking
+     - The triple and CPU come from the SDK; a unit test checks that the SDK data layout equals the LLVM one. `Link` finds clang, caches `runtime/seam_runtime.c` and links with the SDK linker settings. Only Windows x64 was run
    - [ ] Milestone: `seam build` and `seam run` pass `tests/run/`, `tests/build/`, `tests/error/` and `seam-sketch/` on Windows x64 and Linux x64
 
 8. **Driver, test suite and differential fuzzer**

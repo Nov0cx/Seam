@@ -1,0 +1,376 @@
+// Debug metadata: the compile unit, files, types, procedures, lexical scopes, variables and locations.
+
+// The compile unit, one file per source file, the globals of the source, one subprogram per defined
+// procedure and the module flags.
+initDebug :: (e: *Emitter) {
+    e.Dib    = createDIBuilder(e.Mod);
+    e.DiFile = fileMd(e, e.M.File);
+    producer := "seam";
+    e.DiCu = diBuilderCreateCompileUnit(e.Dib, DWARF_LANGUAGE_C11, e.DiFile, producer.Data, cast(u64) producer.Count, ifx e.Opts.Release then cast(s32) 1 else cast(s32) 0, null, 0, 0, null, 0, DWARF_EMISSION_FULL, 0, 0, 0, null, 0, null, 0);
+
+    if e.Opts.Target.ObjectFormat == .COFF {
+        moduleFlag(e, "CodeView", 1);
+    } else {
+        moduleFlag(e, "Dwarf Version", 5);
+    }
+    moduleFlag(e, "Debug Info Version", 3);
+    moduleFlag(e, "uwtable", 2);
+
+    declareGlobalVariables(e);
+
+    e.ProcSps = newArray(e.M.Procs.Count, MetadataRef, e.Alloc);
+    for p, i: e.M.Procs {
+        if p.Linkage == .Foreign || p.DebugType == null  continue;
+        pf    := procFile(e, p);
+        file  := fileMd(e, pf);
+        line  := cast(u32) Source.lineCol(pf, p.Span.Lo).Line;
+        name  := ifx p.DebugName.Count > 0 then p.DebugName else p.Name;
+        local := p.Linkage == .Internal;
+        e.ProcSps[i] = diBuilderCreateFunction(e.Dib, file, name.Data, cast(u64) name.Count, p.Name.Data, cast(u64) p.Name.Count, file, line, diSubroutine(e, p.DebugType), ifx local then cast(s32) 1 else cast(s32) 0, 1, line, 0, ifx e.Opts.Release then cast(s32) 1 else cast(s32) 0);
+        HM.set(e.InlineSps, inlineKey(e, pf, p.Span, p.Name), e.ProcSps[i]);
+    }
+}
+
+// The key of an inlined subprogram: the file, the span and the symbol. It lives as long as the emitter.
+inlineKey :: (e: *Emitter, f: *Source.SourceFile, span: Source.Span, name: string) -> string {
+    return aprint(e.Alloc, "%:%:%:%", cast(u64) f, span.Lo, span.Hi, name);
+}
+
+// The subprogram of an inlined callee: reuses the module procedure's subprogram when present.
+inlineSp :: (e: *Emitter, inl: *LIR.InlineInfo) -> MetadataRef {
+    if inl.HasCallee  return e.ProcSps[cast(s64) inl.Callee];
+    pf := ifx inl.File != null then inl.File else e.M.File;
+    key := inlineKey(e, pf, inl.Span, inl.Name);
+    sp, found := HM.get(e.InlineSps, key);
+    if found  return sp;
+    file := fileMd(e, pf);
+    line := cast(u32) Source.lineCol(pf, inl.Span.Lo).Line;
+    name := ifx inl.DebugName.Count > 0 then inl.DebugName else inl.Name;
+    made := diBuilderCreateFunction(e.Dib, file, name.Data, cast(u64) name.Count, inl.Name.Data, cast(u64) inl.Name.Count, file, line, diSubroutine(e, inl.Type), 1, 1, line, 0, ifx e.Opts.Release then cast(s32) 1 else cast(s32) 0);
+    HM.set(e.InlineSps, key, made);
+    return made;
+}
+
+moduleFlag :: (e: *Emitter, key: string, v: u64) {
+    addModuleFlag(e.Mod, FLAG_WARNING, key.Data, cast(u64) key.Count, valueAsMetadata(constInt(e.TI32, v, 0)));
+}
+
+// The last separator of path, or -1.
+lastSeparator :: (path: string) -> s64 {
+    i := path.Count - 1;
+    for i >= 0 {
+        c := path[i];
+        if c == 47 || (OS == .Windows && c == 92)  return i;
+        i -= 1;
+    }
+    return -1;
+}
+
+diFileOf :: (e: *Emitter, path: string) -> MetadataRef {
+    full := path;
+    if e.Opts.FullPath != null  full = e.Opts.FullPath(path, TEMP);
+    sep  := lastSeparator(full);
+    dir  := ".";
+    name := full;
+    if sep >= 0 {
+        name = full[(sep + 1)..<full.Count];
+        // A root directory keeps its separator: "/" and "C:\".
+        keep := sep == 0 || (sep == 2 && full[1] == 58); // ':'
+        dir = full[0..<(ifx keep then sep + 1 else sep)];
+    }
+    return diBuilderCreateFile(e.Dib, name.Data, cast(u64) name.Count, dir.Data, cast(u64) dir.Count);
+}
+
+procFile :: (e: *Emitter, p: *LIR.Proc) -> *Source.SourceFile {
+    return ifx p.File != null then p.File else e.M.File;
+}
+
+fileMd :: (e: *Emitter, f: *Source.SourceFile) -> MetadataRef {
+    if f == null  return e.DiFile;
+    md, found := HM.get(e.DiFiles, f);
+    if found  return md;
+    made := diFileOf(e, f.Path);
+    HM.set(e.DiFiles, f, made);
+    return made;
+}
+
+declFileLine :: (e: *Emitter, f: *Source.SourceFile, span: Source.Span) -> MetadataRef, u32 {
+    if f == null  return e.DiFile, 0;
+    return fileMd(e, f), cast(u32) Source.lineCol(f, span.Lo).Line;
+}
+
+// The location of span in the current procedure, in the scope s.
+getLoc :: (e: *Emitter, span: Source.Span, s: LIR.ScopeId) -> MetadataRef {
+    si         := cast(s64) s;
+    lc         := Source.lineCol(e.ScopeFiles[si], span.Lo);
+    scope      := e.ScopeMds[si];
+    inlinedAt  := e.ScopeInlinedAt[si];
+    // LLVM makes equal locations one node.
+    return diBuilderCreateDebugLocation(e.Ctx, cast(u32) lc.Line, cast(u32) lc.Col, scope, inlinedAt);
+}
+
+// The subprogram of the current procedure, its lexical blocks and its inline scopes.
+initProcScopes :: (e: *Emitter) {
+    pf := procFile(e, e.P);
+    n  := e.P.Scopes.Count + 1;
+    e.ScopeMds       = newArray(n, MetadataRef, TEMP);
+    e.ScopeInlinedAt = newArray(n, MetadataRef, TEMP);
+    e.ScopeFiles     = newArray(n, *Source.SourceFile, TEMP);
+    e.ScopeMds[0]    = e.ProcSps[e.ProcIdx];
+    e.ScopeFiles[0]  = pf;
+    for s, i: e.P.Scopes {
+        id     := i + 1;
+        parent := cast(s64) s.Parent;
+        if s.Inlined != null {
+            callLc := Source.lineCol(e.ScopeFiles[parent], s.Span.Lo);
+            e.ScopeInlinedAt[id] = diBuilderCreateDebugLocation(e.Ctx, cast(u32) callLc.Line, cast(u32) callLc.Col, e.ScopeMds[parent], e.ScopeInlinedAt[parent]);
+            e.ScopeMds[id]       = inlineSp(e, s.Inlined);
+            e.ScopeFiles[id]     = ifx s.Inlined.File != null then s.Inlined.File else e.M.File;
+            continue;
+        }
+        sf := e.ScopeFiles[parent];
+        lc := Source.lineCol(sf, s.Span.Lo);
+        e.ScopeInlinedAt[id] = e.ScopeInlinedAt[parent];
+        e.ScopeFiles[id]     = sf;
+        e.ScopeMds[id]       = diBuilderCreateLexicalBlock(e.Dib, e.ScopeMds[parent], fileMd(e, sf), cast(u32) lc.Line, cast(u32) lc.Col);
+    }
+}
+
+// Declares the variables of the current procedure before term, the terminator of the entry block.
+declareVariables :: (e: *Emitter, term: ValueRef) {
+    for s, i: e.P.Slots {
+        if s.Var.Type == null  continue;
+        // A slot with the address of a by-reference parameter: the debugger reads through it.
+        ops: [..] u64;
+        ops.Allocator = TEMP;
+        if s.Var.Deref  arrayAdd(*ops, DW_OP_DEREF);
+        declareVariable(e, term, e.Slots[i], s.Var, ops[0..<ops.Count]);
+    }
+    // Derived variables: 'context' and members brought in by 'using' parameters.
+    for dv: e.P.DebugVars {
+        ops: [..] u64;
+        ops.Allocator = TEMP;
+        if dv.Var.Deref  arrayAdd(*ops, DW_OP_DEREF);
+        for step: dv.Steps {
+            if step.Offset != 0 {
+                arrayAdd(*ops, DW_OP_PLUS_UCONST);
+                arrayAdd(*ops, cast(u64) step.Offset);
+            }
+            if step.Deref  arrayAdd(*ops, DW_OP_DEREF);
+        }
+        declareVariable(e, term, e.Slots[cast(s64) dv.Slot], dv.Var, ops[0..<ops.Count]);
+    }
+}
+
+declareVariable :: (e: *Emitter, term: ValueRef, storage: ValueRef, v: LIR.VarInfo, ops: [] u64) {
+    si        := cast(s64) v.Scope;
+    pf        := e.ScopeFiles[si];
+    file      := fileMd(e, pf);
+    lc        := Source.lineCol(pf, v.Span.Lo);
+    line      := cast(u32) lc.Line;
+    scope     := e.ScopeMds[si];
+    inlinedAt := e.ScopeInlinedAt[si];
+    t         := diType(e, v.Type);
+    md: MetadataRef = null;
+    if v.Arg > 0 {
+        md = diBuilderCreateParameterVariable(e.Dib, scope, v.Name.Data, cast(u64) v.Name.Count, cast(u32) v.Arg, file, line, t, 1, 0);
+    } else {
+        md = diBuilderCreateAutoVariable(e.Dib, scope, v.Name.Data, cast(u64) v.Name.Count, file, line, t, 1, 0, 0);
+    }
+    expr := diBuilderCreateExpression(e.Dib, ops.Data, cast(u64) ops.Count);
+    loc  := diBuilderCreateDebugLocation(e.Ctx, line, cast(u32) lc.Col, scope, inlinedAt);
+    _ := diBuilderInsertDeclareRecordBefore(e.Dib, storage, md, expr, loc, term);
+}
+
+declareGlobalVariables :: (e: *Emitter) {
+    kind := getMDKindIDInContext(e.Ctx, "dbg".Data, 3);
+    expr := diBuilderCreateExpression(e.Dib, null, 0);
+    for g, i: e.M.Globals {
+        if g.File == null || g.DebugType == null  continue;
+        line := cast(u32) Source.lineCol(g.File, g.Span.Lo).Line;
+        name := ifx g.DebugName.Count > 0 then g.DebugName else g.Name;
+        gv   := diBuilderCreateGlobalVariableExpression(e.Dib, e.DiCu, name.Data, cast(u64) name.Count, null, 0, fileMd(e, g.File), line, diType(e, g.DebugType), 1, expr, null, 0);
+        globalSetMetadata(e.Globals[i], kind, gv);
+    }
+}
+
+// The type of procedures of type tIn: the result, or a tuple of the results, then the parameters.
+diSubroutine :: (e: *Emitter, tIn: *Types.Type) -> MetadataRef {
+    t := Types.underlying(tIn);
+    list: [..] MetadataRef;
+    list.Allocator = TEMP;
+    if t.Results.Count == 0 {
+        arrayAdd(*list, cast(MetadataRef) null);
+    } else if t.Results.Count == 1 {
+        arrayAdd(*list, diType(e, t.Results[0]));
+    } else {
+        arrayAdd(*list, diTuple(e, t.Results));
+    }
+    for p: t.Params  arrayAdd(*list, diType(e, p));
+    return diBuilderCreateSubroutineType(e.Dib, e.DiFile, list.Data, cast(u32) list.Count, 0);
+}
+
+// The debug type of t; null for void. A distinct type is a typedef of its base.
+diType :: (e: *Emitter, t: *Types.Type) -> MetadataRef {
+    if t == null || t.Kind == .Void || t.Kind == .Invalid  return null;
+    cached, found := HM.get(e.DiTypes, t);
+    if found  return cached;
+    md: MetadataRef = null;
+    bits  := cast(u64) t.Size * 8;
+    align := cast(u32) t.Align * 8;
+    if t.Kind == {
+        case .Bool;
+            md = diBasic(e, t.Name, bits, ENCODING_BOOLEAN);
+        case .Int;
+            md = diBasic(e, t.Name, bits, ifx t.Signed then ENCODING_SIGNED else ENCODING_UNSIGNED);
+        case .Float;
+            md = diBasic(e, t.Name, bits, ENCODING_FLOAT);
+        case .Distinct;
+            file, line := declFileLine(e, t.File, t.Span);
+            md = diTypedef(e, diType(e, t.Elem), t.Name, file, line);
+        case .Pointer;
+            md = diPointer(e, diType(e, t.Elem));
+        case .RelativePtr;
+            // The value is the offset from the address of the pointer.
+            md = diTypedef(e, diType(e, t.OffsetType), Types.toString(t, TEMP), e.DiFile, 0);
+        case .Array;
+            range := diBuilderGetOrCreateSubrange(e.Dib, 0, t.Len);
+            md = diBuilderCreateArrayType(e.Dib, bits, align, diType(e, t.Elem), *range, 1);
+        case .Proc;
+            md = diPointer(e, diSubroutine(e, t));
+        case .String;
+            members := [2] DiMember.[
+                .{ "Data", diPointer(e, diType(e, Types.tU8)), 64, 0 },
+                diCount(e, "Count", 64),
+            ];
+            md = diRecord(e, "string", bits, members[0..<2]);
+        case .Slice;
+            members := [2] DiMember.[
+                .{ "Data", diPointer(e, diType(e, t.Elem)), 64, 0 },
+                diCount(e, "Count", 64),
+            ];
+            md = diRecord(e, Types.toString(t, TEMP), bits, members[0..<2]);
+        case .DynamicArray;
+            allocMembers := [2] DiMember.[
+                .{ "Proc", diPointer(e, null), 64, 0 },
+                .{ "Data", diPointer(e, null), 64, 64 },
+            ];
+            allocator := diRecord(e, "Allocator", 128, allocMembers[0..<2]);
+            members := [4] DiMember.[
+                .{ "Data", diPointer(e, diType(e, t.Elem)), 64, 0 },
+                diCount(e, "Count", 64),
+                diCount(e, "Allocated", 128),
+                .{ "Allocator", allocator, 128, 192 },
+            ];
+            md = diRecord(e, Types.toString(t, TEMP), bits, members[0..<4]);
+        case .Struct, .Union;
+            return diComposite(e, t); // caches before the members
+        case .Enum;
+            md = diEnum(e, t);
+        case .Tuple;
+            md = diTuple(e, t.Results);
+    }
+    HM.set(e.DiTypes, t, md);
+    return md;
+}
+
+diBasic :: (e: *Emitter, name: string, bits: u64, encoding: u32) -> MetadataRef {
+    return diBuilderCreateBasicType(e.Dib, name.Data, cast(u64) name.Count, bits, encoding, 0);
+}
+
+diPointer :: (e: *Emitter, elem: MetadataRef) -> MetadataRef {
+    return diBuilderCreatePointerType(e.Dib, elem, cast(u64) Types.POINTER_SIZE * 8, 0, 0, null, 0);
+}
+
+diTypedef :: (e: *Emitter, base: MetadataRef, name: string, file: MetadataRef, line: u32) -> MetadataRef {
+    return diBuilderCreateTypedef(e.Dib, base, name.Data, cast(u64) name.Count, file, line, file, 0);
+}
+
+DiMember :: struct {
+    Name:   string;
+    Type:   MetadataRef;
+    Bits:   u64;
+    Offset: u64; // in bits
+}
+
+diCount :: (e: *Emitter, name: string, offset: u64) -> DiMember {
+    return .{ name, diType(e, Types.tS64), 64, offset };
+}
+
+diMemberOf :: (e: *Emitter, scope: MetadataRef, m: DiMember, file: MetadataRef, line: u32) -> MetadataRef {
+    return diBuilderCreateMemberType(e.Dib, scope, m.Name.Data, cast(u64) m.Name.Count, file, line, m.Bits, 0, m.Offset, 0, m.Type);
+}
+
+// A struct that the language builds in: string, slice, dynamic array and the results of a call.
+diRecord :: (e: *Emitter, name: string, bits: u64, members: [] DiMember) -> MetadataRef {
+    elems := newArray(members.Count, MetadataRef, TEMP);
+    for m, i: members  elems[i] = diMemberOf(e, e.DiFile, m, e.DiFile, 0);
+    return diBuilderCreateStructType(e.Dib, e.DiFile, name.Data, cast(u64) name.Count, e.DiFile, 0, bits, 64, 0, null, elems.Data, cast(u32) elems.Count, 0, null, null, 0);
+}
+
+diTuple :: (e: *Emitter, results: [] *Types.Type) -> MetadataRef {
+    members := newArray(results.Count, DiMember, TEMP);
+    offset: s64 = 0;
+    for r, i: results {
+        align := ifx r.Align > 1 then r.Align else cast(s64) 1;
+        offset = (offset + align - 1) / align * align;
+        members[i] = .{ tprint("_%", i), diType(e, r), cast(u64) r.Size * 8, cast(u64) offset * 8 };
+        offset += r.Size;
+    }
+    return diRecord(e, "", cast(u64) offset * 8, members);
+}
+
+// A struct or union of the source. A forward declaration is in the cache while the members are made,
+// because a member can point to the type itself.
+diComposite :: (e: *Emitter, t: *Types.Type) -> MetadataRef {
+    // The identifier is unique, also for types with the same name.
+    prefix := ifx t.Kind == .Union then "union" else "struct";
+    base   := ifx t.SymbolName.Count > 0 then t.SymbolName else (ifx t.Name.Count > 0 then t.Name else "anon");
+    key    := aprint(e.Alloc, "%.%", prefix, base);
+    unique := key;
+    n, used := HM.get(e.DiNames, key);
+    if used {
+        HM.set(e.DiNames, key, n + 1);
+        unique = aprint(e.Alloc, "%.%", key, n + 1);
+    } else {
+        HM.set(e.DiNames, key, 0);
+    }
+    name       := t.Name;
+    file, line := declFileLine(e, t.File, t.Span);
+    bits       := cast(u64) t.Size * 8;
+    align      := cast(u32) t.Align * 8;
+    tag        := ifx t.Kind == .Union then DW_TAG_UNION_TYPE else DW_TAG_STRUCTURE_TYPE;
+    fwd        := diBuilderCreateReplaceableCompositeType(e.Dib, tag, name.Data, cast(u64) name.Count, file, file, line, 0, bits, align, DI_FLAG_FWD_DECL, unique.Data, cast(u64) unique.Count);
+    HM.set(e.DiTypes, t, fwd);
+
+    elems := newArray(t.Fields.Count, MetadataRef, TEMP);
+    for f, i: t.Fields {
+        ft              := diType(e, f.Type);
+        ffile, fline    := declFileLine(e, f.File, f.Span);
+        if f.BitSize > 0 {
+            storage := cast(u64) f.Offset * 8;
+            elems[i] = diBuilderCreateBitFieldMemberType(e.Dib, fwd, f.Name.Data, cast(u64) f.Name.Count, ffile, fline, cast(u64) f.BitSize, storage + cast(u64) f.BitOffset, storage, 0, ft);
+        } else {
+            elems[i] = diMemberOf(e, fwd, DiMember.{ f.Name, ft, cast(u64) f.Type.Size * 8, cast(u64) f.Offset * 8 }, ffile, fline);
+        }
+    }
+    md: MetadataRef = null;
+    if t.Kind == .Union {
+        md = diBuilderCreateUnionType(e.Dib, file, name.Data, cast(u64) name.Count, file, line, bits, align, 0, elems.Data, cast(u32) elems.Count, 0, unique.Data, cast(u64) unique.Count);
+    } else {
+        md = diBuilderCreateStructType(e.Dib, file, name.Data, cast(u64) name.Count, file, line, bits, align, 0, null, elems.Data, cast(u32) elems.Count, 0, null, unique.Data, cast(u64) unique.Count);
+    }
+    metadataReplaceAllUsesWith(fwd, md);
+    HM.set(e.DiTypes, t, md);
+    return md;
+}
+
+diEnum :: (e: *Emitter, t: *Types.Type) -> MetadataRef {
+    elems := newArray(t.Members.Count, MetadataRef, TEMP);
+    for m, i: t.Members {
+        elems[i] = diBuilderCreateEnumerator(e.Dib, m.Name.Data, cast(u64) m.Name.Count, Types.s128ToS64(m.Value), ifx t.Elem.Signed then cast(s32) 0 else cast(s32) 1);
+    }
+    name       := t.Name;
+    file, line := declFileLine(e, t.File, t.Span);
+    return diBuilderCreateEnumerationType(e.Dib, file, name.Data, cast(u64) name.Count, file, line, cast(u64) t.Size * 8, cast(u32) t.Align * 8, elems.Data, cast(u32) elems.Count, diType(e, t.Elem));
+}

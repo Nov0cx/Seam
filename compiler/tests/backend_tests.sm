@@ -1,0 +1,189 @@
+// Unit tests for the Backend interface and its LLVM impl (Apache 2.0 license, see LICENSE).
+
+Backend :: #import "Backend"(impl = "LLVM");
+Link    :: #import "Link";
+
+backendTargets :: () -> [2] Target.Target {
+    win, _ := Target.targetFor(.Windows, .X86_64);
+    lin, _ := Target.targetFor(.Linux, .X86_64);
+    return [2] Target.Target.[ win, lin ];
+}
+
+// The triple and the data layout of the SDK are the ones that LLVM gives its target machine.
+backendTargetsMatchSdk :: () @test {
+    targets := backendTargets();
+    for t: targets {
+        m: LIR.Module;
+        lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        text, ok := Backend.moduleText(*m, .{ Target = t, DiscardNames = true }, TEMP);
+        if !ok  print("%\n", text);
+        expect(ok);
+        expect(Strings.contains(text, tprint("target triple = \"%\"", t.SDK.Triple)));
+        expect(Strings.contains(text, tprint("target datalayout = \"%\"", t.SDK.DataLayout)));
+    }
+}
+
+backendModuleText :: () @test {
+    win, _ := Target.targetFor(.Windows, .X86_64);
+    m: LIR.Module;
+    lirBuildModule(*m);
+    defer LIR.destroy(*m);
+    text, ok := Backend.moduleText(*m, .{ Target = win, Verify = true }, TEMP);
+    if !ok  print("%\n", text);
+    expect(ok);
+    // The C function: its parameter attributes, the memory of byval and the variadic marker.
+    expect(Strings.contains(text, "declare i32 @puts(i8 zeroext, ptr byval([24 x i8]) align 8, ...)"));
+    // The Seam procedure: noalias, the context in its register, and the two result parts as one struct.
+    expect(Strings.contains(text, "define internal { i64, double } @seam.f(ptr noalias %v0, i64 %v1, ptr swiftself %v2)"));
+    // One alloca for the slot, in the entry block.
+    expect(Strings.contains(text, "%tmp = alloca [24 x i8], align 8"));
+    // Memory fill and the index with the scale.
+    expect(Strings.contains(text, "call void @llvm.memset.p0.i64(ptr align 8 %tmp, i8 0, i64 24, i1 false)"));
+    expect(Strings.contains(text, "getelementptr [8 x i8], ptr %tmp, i64 %v1"));
+    // The unlikely branch weight.
+    expect(Strings.contains(text, "!{!\"branch_weights\", i32 1, i32 2000}"));
+    // A variadic call passes the constant 1 of the fixed parameter as i8 and 0.5 as double.
+    expect(Strings.contains(text, "call i32 (i8, ptr, ...) @puts(i8 zeroext 1, ptr byval([24 x i8]) align 8 %tmp, double 5.000000e-01)"));
+    expect(Strings.contains(text, "ret { i64, double }"));
+}
+
+backendDiscardNames :: () @test {
+    win, _ := Target.targetFor(.Windows, .X86_64);
+    m: LIR.Module;
+    lirBuildModule(*m);
+    defer LIR.destroy(*m);
+    text, ok := Backend.moduleText(*m, .{ Target = win, DiscardNames = true }, TEMP);
+    expect(ok);
+    expect(!Strings.contains(text, "%tmp"));
+    expect(!Strings.contains(text, "%v1"));
+    expect(Strings.contains(text, "define internal { i64, double } @seam.f(ptr noalias %0, i64 %1, ptr swiftself %2)"));
+}
+
+// Operations that the text of one module shows: atomics with two results, math intrinsics, a global
+// with pointers, a guaranteed tail call.
+backendOperations :: () @test {
+    lin, _ := Target.targetFor(.Linux, .X86_64);
+    m: LIR.Module;
+    LIR.init(*m);
+    defer LIR.destroy(*m);
+
+    bytes := [16] u8.[ 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    target := LIR.addGlobal(*m, .{ Name = "target", Size = 8, Align = 8, Private = true });
+    relocs := [1] LIR.Reloc.[ .{ Offset = 8, Target = LIR.valGlobal(target), Addend = 4 } ];
+    table  := LIR.addGlobal(*m, .{ Name = "table", Size = 16, Align = 8, Bytes = bytes[0..<16], Relocs = relocs[0..<1] });
+
+    params  := [2] LIR.Param.[ .{ Type = LIR.PTR }, .{ Type = LIR.F64 } ];
+    results := [1] LIR.Type.[ LIR.I64 ];
+    sig := LIR.addSig(*m, .{ Conv = .Seam, Params = params[0..<2], Results = results[0..<1] });
+    p, self := LIR.addProc(*m, "ops", sig, .Export);
+    LIR.makeBody(*m, p);
+    b0 := cast(LIR.BlockId) 0;
+
+    cmpxArgs := [3] LIR.Value.[ LIR.valReg(LIR.paramReg(0)), LIR.valInt(1), LIR.valInt(2) ];
+    LIR.emit(*m, p, b0, .{ Op = .AtomicCmpxchg, Type = LIR.I64, Args = cmpxArgs[0..<3], Order = .AcqRel, FailOrder = .Acquire, Flags = .Weak, Align = 8 });
+    rmwArgs := [2] LIR.Value.[ LIR.valReg(LIR.paramReg(0)), LIR.valInt(5) ];
+    LIR.emit(*m, p, b0, .{ Op = .AtomicRMW, Type = LIR.I64, Args = rmwArgs[0..<2], Rmw = .MaxU, Order = .SeqCst, Align = 8 });
+    sqrtArgs := [1] LIR.Value.[ LIR.valReg(LIR.paramReg(1)) ];
+    LIR.emit(*m, p, b0, .{ Op = .MathSqrt, Type = LIR.F64, Args = sqrtArgs[0..<1] });
+    LIR.emit(*m, p, b0, .{ Op = .Fence, Order = .Release, Flags = .SingleThread });
+    tailArgs := [3] LIR.Value.[ LIR.valProc(self), LIR.valGlobal(table), LIR.valFloat(2) ];
+    called := LIR.emit(*m, p, b0, .{ Op = .Call, Sig = sig, Flags = .MustTail, Args = tailArgs[0..<3] });
+    retArgs := [1] LIR.Value.[ LIR.valReg(called) ];
+    LIR.emit(*m, p, b0, .{ Op = .Ret, Args = retArgs[0..<1] });
+
+    err, valid := LIR.verify(*m, TEMP);
+    if !valid  print("%\n", err);
+    expect(valid);
+
+    text, ok := Backend.moduleText(*m, .{ Target = lin, DiscardNames = true, Verify = true }, TEMP);
+    if !ok  print("%\n", text);
+    expect(ok);
+    expect(Strings.contains(text, "cmpxchg weak ptr %0, i64 1, i64 2 acq_rel acquire, align 8"));
+    expect(Strings.contains(text, "atomicrmw umax ptr %0, i64 5 seq_cst, align 8"));
+    expect(Strings.contains(text, "call double @llvm.sqrt.f64(double %1)"));
+    expect(Strings.contains(text, "fence syncscope(\"singlethread\") release"));
+    expect(Strings.contains(text, "musttail call i64 @ops(ptr @table, double 2.000000e+00)"));
+    // The pointer of the global data is a relocation with an addend inside a packed struct.
+    expect(Strings.contains(text, "@table = internal global <{ [8 x i8], ptr }> <{ [8 x i8] c\"\\01\\02\\03\\04\\05\\06\\07\\08\", ptr getelementptr (i8, ptr @target, i64 4) }>, align 8"));
+    expect(Strings.contains(text, "@target = private unnamed_addr constant [8 x i8] zeroinitializer, align 8"));
+}
+
+backendDebugInfo :: () @test {
+    tbl: Types.Table;
+    Types.init(*tbl);
+    defer Types.destroy(*tbl);
+    none: [] *Types.Type;
+    voidFn := Types.procType(*tbl, none, none);
+
+    targets := backendTargets();
+    for t: targets {
+        m: LIR.Module;
+        p, _ := lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        file := Source.makeFile("src/main.sm", "main :: () {\n    x := 1;\n}\n", TEMP);
+        m.File = file;
+        p.DebugType = voidFn;
+        p.Span = .{ 0, 4 };
+        s := LIR.addSlot(p, 8, 8, "x");
+        p.Slots[cast(s64) s].Var = .{ Type = Types.tS64, Name = "x", Span = .{ 18, 19 }, Scope = 0 };
+        for b: p.Blocks  for *instr: b.Instrs  instr.Scope = 0;
+
+        text, ok := Backend.moduleText(*m, .{ Target = t, Debug = true, Verify = true }, TEMP);
+        if !ok  print("%\n", text);
+        expect(ok);
+        expect(Strings.contains(text, "!DICompileUnit(language: DW_LANG_C11"));
+        expect(Strings.contains(text, "!DISubprogram(name: \"seam.f\""));
+        expect(Strings.contains(text, "!DILocalVariable(name: \"x\""));
+        expect(Strings.contains(text, "!DIBasicType(name: \"s64\", size: 64, encoding: DW_ATE_signed)"));
+        // CodeView on Windows, DWARF on Linux.
+        if t.ObjectFormat == .COFF {
+            expect(Strings.contains(text, "!{i32 2, !\"CodeView\", i32 1}"));
+        } else {
+            expect(Strings.contains(text, "!{i32 2, !\"Dwarf Version\", i32 5}"));
+        }
+    }
+}
+
+backendWriteObject :: () @test {
+    targets := backendTargets();
+    for t: targets {
+        m: LIR.Module;
+        lirBuildModule(*m);
+        defer LIR.destroy(*m);
+        path := tprint("%/seam_backend_test_%_%.obj", Link.tempDirectory(), Link.processId(), cast(s64) t.ObjectFormat);
+        textPath := tprint("%.ll", path);
+        err := Backend.writeObject(*m, .{ Target = t, Verify = true }, path, textPath, TEMP);
+        if err.Count > 0  print("%\n", err);
+        expect(err.Count == 0);
+
+        data, readErr := OSFS.readEntireFile(path, TEMP);
+        expectEq(readErr, .None);
+        expect(data.Count > 64);
+        if t.ObjectFormat == .COFF {
+            // The machine of a COFF object: x86-64.
+            expectEq(data[0], cast(u8) 0x64);
+            expectEq(data[1], cast(u8) 0x86);
+        } else {
+            expectEq(data[0], cast(u8) 0x7F);
+            expectEq(data[1], cast(u8) 69);
+            expectEq(data[2], cast(u8) 76);
+            expectEq(data[3], cast(u8) 70);
+        }
+        // The text of the module is written before the passes.
+        textData, textErr := OSFS.readEntireFile(textPath, TEMP);
+        expectEq(textErr, .None);
+        expect(Strings.contains(cast(string) textData, "define internal { i64, double } @seam.f"));
+        OSFS.remove(path);
+        OSFS.remove(textPath);
+    }
+}
+
+backendWriteObjectError :: () @test {
+    win, _ := Target.targetFor(.Windows, .X86_64);
+    m: LIR.Module;
+    lirBuildModule(*m);
+    defer LIR.destroy(*m);
+    err := Backend.writeObject(*m, .{ Target = win }, "no_such_directory_seam/out.obj", "", TEMP);
+    expect(Strings.contains(err, "cannot write 'no_such_directory_seam/out.obj'"));
+}

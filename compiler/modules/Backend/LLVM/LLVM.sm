@@ -1,0 +1,182 @@
+// Backend of the LLVM C API (Apache 2.0 license, see LICENSE): builds the LLVM module of the Lowered
+// IR in the compiler process, runs the LLVM passes and writes the object file. The triple and the
+// CPU come from the SDK of the target (compiler/platforms).
+
+#implements Backend, "LLVM";
+
+#import "Core";
+Source :: #import "Source";
+Strings :: #import "Strings";
+Types  :: #import "Types";
+HM     :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "llvmc.sm";
+#load "emit.sm";
+#load "debug.sm";
+
+writeObject :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator := context.Allocator) -> string {
+    // The result is made after the temporary memory is rewound, so allocator can be TEMP.
+    scratch: Arena;
+    arenaInit(*scratch, 4 * KiB);
+    defer arenaFree(*scratch);
+    result: string;
+    withTempMark {
+        result = writeObjectTemp(m, resolveTarget(opts), objectPath, textPath, arenaAllocator(*scratch));
+    }
+    return Strings.clone(result, allocator);
+}
+
+moduleText :: (m: *LIR.Module, opts: Options, allocator := context.Allocator) -> string, bool {
+    scratch: Arena;
+    arenaInit(*scratch, 64 * KiB);
+    defer arenaFree(*scratch);
+    text: string;
+    ok := false;
+    withTempMark {
+        text, ok = moduleTextTemp(m, resolveTarget(opts), arenaAllocator(*scratch));
+    }
+    return Strings.clone(text, allocator), ok;
+}
+
+#scope_file
+
+targetsReady := false;
+
+initTargets :: () {
+    if targetsReady  return;
+    targetsReady = true;
+    initializeX86TargetInfo();
+    initializeX86Target();
+    initializeX86TargetMC();
+    initializeX86AsmPrinter();
+}
+
+resolveTarget :: (opts: Options) -> Options {
+    o := opts;
+    if o.Target.SDK == null  o.Target = Target.hostTarget();
+    return o;
+}
+
+// The string of a C string.
+cstr :: (p: *u8) -> string {
+    if p == null  return "";
+    n: s64 = 0;
+    for (p + n).* != 0  n += 1;
+    return cast(string) p[0..<n];
+}
+
+// A copy of a message of LLVM; the message is disposed.
+takeMessage :: (msg: *u8, allocator: Allocator) -> string {
+    text := Strings.clone(cstr(msg), allocator);
+    if msg != null  disposeMessage(msg);
+    return text;
+}
+
+// A target machine for the target of opts. The caller disposes the machine. Returns a null machine
+// and a message when LLVM has no such target.
+createMachine :: (opts: Options, pic: bool, allocator: Allocator) -> TargetMachineRef, string {
+    initTargets();
+    sdk    := opts.Target.SDK;
+    triple := tempCString(sdk.Triple);
+    target: TargetRef = null;
+    msg: *u8 = null;
+    if getTargetFromTriple(triple, *target, *msg) != 0 {
+        return null, aprint(allocator, "no LLVM target for '%': %", sdk.Triple, takeMessage(msg, TEMP));
+    }
+    level := ifx opts.Release then OPT_DEFAULT else OPT_NONE;
+    reloc := ifx pic then RELOC_PIC else RELOC_DEFAULT;
+    tm := createTargetMachine(target, triple, tempCString(sdk.CPU), tempCString(""), level, reloc, CODE_MODEL_DEFAULT);
+    if tm == null  return null, Strings.clone("cannot create the LLVM target machine", allocator);
+    return tm, "";
+}
+
+// Position independent code: "PIC Level" 2, and "PIE Level" 2 for an executable, as clang writes them.
+// With them a definition of the module is local, also without dso_local.
+addPicFlags :: (em: Emitted, pie: bool) {
+    two := valueAsMetadata(constInt(intTypeInContext(em.Ctx, 32), 2, 0));
+    picLevel := "PIC Level";
+    addModuleFlag(em.Mod, FLAG_WARNING, picLevel.Data, cast(u64) picLevel.Count, two);
+    if pie {
+        pieLevel := "PIE Level";
+        addModuleFlag(em.Mod, FLAG_WARNING, pieLevel.Data, cast(u64) pieLevel.Count, two);
+    }
+}
+
+// Verifies the module that the emitter makes.
+verifyEmitted :: (em: Emitted, allocator: Allocator) -> string {
+    msg: *u8 = null;
+    if verifyModule(em.Mod, VERIFY_RETURN_STATUS, *msg) != 0 {
+        return aprint(allocator, "LLVM module does not verify: %", takeMessage(msg, TEMP));
+    }
+    disposeMessage(msg);
+    return "";
+}
+
+// The LLVM pass pipeline of the build: the default O0 or O2 pipeline, then the thread sanitizer.
+runPipeline :: (em: Emitted, tm: TargetMachineRef, opts: Options, allocator: Allocator) -> string {
+    passes := ifx opts.Release then "default<O2>" else "default<O0>";
+    if opts.SanitizeThread {
+        passes = ifx opts.Release then "default<O2>,tsan-module,function(tsan)" else "default<O0>,tsan-module,function(tsan)";
+    }
+    pbo := createPassBuilderOptions();
+    defer disposePassBuilderOptions(pbo);
+    err := runPasses(em.Mod, tempCString(passes), tm, pbo);
+    if err != null {
+        msg := getErrorMessage(err);
+        text := aprint(allocator, "LLVM passes failed: %", cstr(msg));
+        disposeErrorMessage(msg);
+        return text;
+    }
+    return "";
+}
+
+writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator: Allocator) -> string {
+    pic := opts.Target.SDK.ABI.PICByDefault;
+    tm, tmErr := createMachine(opts, pic, allocator);
+    if tm == null  return tmErr;
+    defer disposeTargetMachine(tm);
+
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    em := emitModule(m, opts, tm, *arena);
+    defer disposeEmitted(em);
+    if opts.Verify {
+        verr := verifyEmitted(em, allocator);
+        if verr.Count > 0  return verr;
+    }
+    if pic  addPicFlags(em, opts.Executable);
+
+    if textPath.Count > 0 {
+        msg: *u8 = null;
+        if printModuleToFile(em.Mod, tempCString(textPath), *msg) != 0 {
+            return aprint(allocator, "cannot write '%': %", textPath, takeMessage(msg, TEMP));
+        }
+    }
+    perr := runPipeline(em, tm, opts, allocator);
+    if perr.Count > 0  return perr;
+
+    msg: *u8 = null;
+    if targetMachineEmitToFile(tm, em.Mod, tempCString(objectPath), FILE_OBJECT, *msg) != 0 {
+        return aprint(allocator, "cannot write '%': %", objectPath, takeMessage(msg, TEMP));
+    }
+    return "";
+}
+
+moduleTextTemp :: (m: *LIR.Module, opts: Options, allocator: Allocator) -> string, bool {
+    tm, tmErr := createMachine(opts, false, allocator);
+    if tm == null  return tmErr, false;
+    defer disposeTargetMachine(tm);
+
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    em := emitModule(m, opts, tm, *arena);
+    defer disposeEmitted(em);
+    if opts.Verify {
+        verr := verifyEmitted(em, allocator);
+        if verr.Count > 0  return verr, false;
+    }
+    text := printModuleToString(em.Mod);
+    return takeMessage(text, allocator), true;
+}

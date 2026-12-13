@@ -1,0 +1,141 @@
+// Writes the output file of a program (Apache 2.0 license, see LICENSE): Seam IR to Lowered IR
+// (Codegen), Lowered IR to an object file (Backend, LLVM) and the object file to an executable or a
+// library (Link). The workspaces call it through Workspace.OutputHook.
+
+#import "Core";
+Diag      :: #import "Diag";
+Target    :: #import "Target";
+IR        :: #import "IR";
+LIR       :: #import "LIR";
+Codegen   :: #import "Codegen";
+Link      :: #import "Link";
+Workspace :: #import "Workspace";
+Strings   :: #import "Strings";
+Backend   :: #import "Backend"(impl = "LLVM");
+OSFS      :: #import "FileSystem"(impl = "OS");
+OSClock   :: #import "Clock"(impl = "OS");
+
+// Time per phase of the output, in nanoseconds. Each write adds to it.
+Timings :: struct {
+    CodegenNs: s64;
+    BackendNs: s64; // the LLVM module, the passes and the object file
+    LinkNs:    s64; // the runtime object and the linker
+}
+
+Options :: struct {
+    Target:   Target.Target; // without an SDK: the host
+    Clang:    string;        // empty searches PATH
+    RuntimeC: string;        // runtime/seam_runtime.c
+    CacheDir: string;        // empty: a directory inside the temporary directory
+    KeepLL:   bool;          // write the LLVM module as text next to the output
+    Sanitize: bool;          // the thread sanitizer
+    Verify:   bool;          // verify the Lowered IR and the LLVM module
+    FullPath: (path: string, allocator: Allocator) -> string;
+    Timings:  *Timings;      // null: no times
+}
+
+// The hook of the workspaces for the options. opts must stay alive while the hook is in use.
+outputHook :: (opts: *Options) -> Workspace.OutputHook {
+    return .{ Write = writeOutput, Data = cast(*void) opts };
+}
+
+// Builds the program of m into path.
+writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: string, type: Workspace.OutputType, release: bool) -> bool {
+    opts := cast(*Options) data;
+    target := ifx opts.Target.SDK != null then opts.Target else Target.hostTarget();
+    sdk := target.SDK;
+
+    kind := Target.OutputKind.Executable;
+    if type == .DynamicLibrary  kind = .SharedLibrary;
+    if type == .StaticLibrary   kind = .StaticLibrary;
+
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    dir := Link.dirOfPath(path);
+    if dir.Count > 0 && !Link.makeDirectories(dir) {
+        Diag.error(diags, null, .{}, "cannot create output directory '%'", dir);
+        return false;
+    }
+
+    start := ifx opts.Timings != null then OSClock.now() else 0;
+    lm: LIR.Module;
+    LIR.init(*lm, m.File, a);
+    defer LIR.destroy(*lm);
+    cg := Codegen.Options.{
+        Target        = target,
+        Checks        = !release,
+        Debug         = !release && m.File != null,
+        EntryPoint    = kind == .Executable,
+        SharedLibrary = kind == .SharedLibrary,
+    };
+    if !Codegen.lowerModule(*lm, m, diags, cg)  return false;
+    if opts.Verify {
+        verifyErr, valid := LIR.verify(*lm, a);
+        if !valid {
+            Diag.error(diags, null, .{}, "the Lowered IR is not valid:\n%", verifyErr);
+            return false;
+        }
+    }
+    if opts.Timings != null {
+        now := OSClock.now();
+        opts.Timings.CodegenNs += now - start;
+        start = now;
+    }
+
+    objectPath := withExtension(path, sdk.Linker.ObjectExtension, a);
+    textPath := "";
+    if opts.KeepLL  textPath = withExtension(path, ".ll", a);
+    bo := Backend.Options.{
+        Target         = target,
+        Release        = release,
+        Debug          = !release,
+        Executable     = kind == .Executable,
+        SanitizeThread = opts.Sanitize,
+        DiscardNames   = !opts.KeepLL,
+        Verify         = opts.Verify,
+        FullPath       = opts.FullPath,
+    };
+    err := Backend.writeObject(*lm, bo, objectPath, textPath, a);
+    if err.Count > 0 {
+        Diag.error(diags, null, .{}, "%", err);
+        return false;
+    }
+    if opts.Timings != null {
+        now := OSClock.now();
+        opts.Timings.BackendNs += now - start;
+        start = now;
+    }
+
+    libs := newArray(m.Libraries.Count, Link.Library, a);
+    for lib, i: m.Libraries  libs[i] = .{ lib.Name, lib.System };
+    lo := Link.Options.{
+        Target   = target,
+        Kind     = kind,
+        Clang    = opts.Clang,
+        RuntimeC = opts.RuntimeC,
+        CacheDir = opts.CacheDir,
+        Release  = release,
+        Sanitize = opts.Sanitize,
+    };
+    err = Link.link(objectPath, path, libs, lo, a);
+    OSFS.remove(objectPath);
+    if opts.Timings != null  opts.Timings.LinkNs += OSClock.now() - start;
+    if err.Count > 0 {
+        Diag.error(diags, null, .{}, "%", err);
+        return false;
+    }
+    return true;
+}
+
+#scope_file
+
+// path with the extension of an executable or a library replaced by ext, or ext added.
+withExtension :: (path: string, ext: string, allocator: Allocator) -> string {
+    for known: [7] string.[ ".exe", ".out", ".dll", ".so", ".dylib", ".lib", ".a" ] {
+        if Strings.endsWith(path, known)  return aprint(allocator, "%%", path[0..<(path.Count - known.Count)], ext);
+    }
+    return aprint(allocator, "%%", path, ext);
+}

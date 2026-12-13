@@ -1,0 +1,832 @@
+// LLVM IR emitter: builds an LLVM module from the Lowered IR through the LLVM C API (pinned to
+// LLVM 23). Each instruction of the Lowered IR becomes LLVM instructions directly; the code
+// generation decisions are in the Lowered IR.
+
+PINNED_LLVM_MAJOR :: 23;
+
+// An LLVM module and its context. disposeModule frees both.
+Emitted :: struct {
+    Ctx: ContextRef;
+    Mod: ModuleRef;
+}
+
+disposeEmitted :: (em: Emitted) {
+    if em.Mod != null  disposeModule(em.Mod);
+    if em.Ctx != null  contextDispose(em.Ctx);
+}
+
+// The attributes that the emitter makes by name.
+ATTR_SWIFTSELF       :: 0;
+ATTR_NOALIAS         :: 1;
+ATTR_READONLY        :: 2;
+ATTR_SRET            :: 3;
+ATTR_BYVAL           :: 4;
+ATTR_ALIGN           :: 5;
+ATTR_SIGNEXT         :: 6;
+ATTR_ZEROEXT         :: 7;
+ATTR_UWTABLE         :: 8;
+ATTR_COLD            :: 9;
+ATTR_NORETURN        :: 10;
+ATTR_SANITIZE_THREAD :: 11;
+ATTR_COUNT           :: 12;
+
+ATTR_NAMES := [ATTR_COUNT] string.[
+    "swiftself", "noalias", "readonly", "sret", "byval", "align", "signext", "zeroext", "uwtable", "cold", "noreturn", "sanitize_thread",
+];
+
+// The math intrinsics, in the order of LIR.Op.MathSqrt..MathFma, for f32 and f64.
+MATH_INTRINSIC_COUNT :: 7;
+
+MATH_INTRINSIC_NAMES := [14] string.[
+    "llvm.sqrt.f32", "llvm.sqrt.f64",
+    "llvm.floor.f32", "llvm.floor.f64",
+    "llvm.ceil.f32", "llvm.ceil.f64",
+    "llvm.trunc.f32", "llvm.trunc.f64",
+    "llvm.round.f32", "llvm.round.f64",
+    "llvm.fabs.f32", "llvm.fabs.f64",
+    "llvm.fma.f32", "llvm.fma.f64",
+];
+
+SigAttr :: struct {
+    Index: u32;
+    Attr:  AttributeRef;
+}
+
+Emitter :: struct {
+    M:              *LIR.Module;
+    Opts:           Options;
+    Names:          bool;
+    Alloc:          Allocator; // the data of the emitter
+    Ctx:            ContextRef;
+    Mod:            ModuleRef;
+    B:              BuilderRef;
+    TVoid:          TypeRef;
+    TI1:            TypeRef;
+    TI8:            TypeRef;
+    TI32:           TypeRef;
+    TI64:           TypeRef;
+    TF32:           TypeRef;
+    TF64:           TypeRef;
+    TPtr:           TypeRef;
+    AttrKinds:      [ATTR_COUNT] u32;
+    FnTypes:        [] TypeRef;           // by LIR.SigRef
+    SigAttrs:       [] [] SigAttr;        // by LIR.SigRef
+    Globals:        [] ValueRef;
+    Procs:          [] ValueRef;
+    Pause:          ValueRef;
+    PauseType:      TypeRef;
+    MathFns:        [14] ValueRef;
+    MathFnTypes:    [14] TypeRef;
+    ProfKind:       u32;
+    ProfLikely:     ValueRef;
+    ProfUnlikely:   ValueRef;
+    // Debug metadata.
+    DebugEnabled:   bool;
+    Dib:            DIBuilderRef;
+    DiFile:         MetadataRef;
+    DiFiles:        *HM.Map(*Source.SourceFile, MetadataRef);
+    ProcSps:        [] MetadataRef;
+    InlineSps:      *HM.Map(string, MetadataRef);
+    DiCu:           MetadataRef;
+    DiTypes:        *HM.Map(*Types.Type, MetadataRef);
+    DiNames:        *HM.Map(string, s64); // the unique names of the composite types
+    // The current procedure.
+    P:              *LIR.Proc;
+    ProcIdx:        s64;
+    Fn:             ValueRef;
+    Regs:           [] ValueRef;
+    Slots:          [] ValueRef;
+    Blocks:         [] BasicBlockRef;
+    ScopeMds:       [] MetadataRef;            // debug info: by LIR.ScopeId
+    ScopeInlinedAt: [] MetadataRef;            // debug info: inlinedAt location by LIR.ScopeId
+    ScopeFiles:     [] *Source.SourceFile;     // debug info: source file by LIR.ScopeId
+    EntryTerm:      ValueRef;                  // the terminator of the entry block
+    SkipRet:        bool;                      // a guaranteed tail call returned; the Ret after it is not needed
+}
+
+emptyByte: u8;
+
+// The empty C string, for a value without a name.
+noName :: () -> *u8 {
+    return *emptyByte;
+}
+
+// Builds the LLVM module of the Lowered IR module m. The triple and the data layout come from tm.
+emitModule :: (m: *LIR.Module, opts: Options, tm: TargetMachineRef, arena: *Arena) -> Emitted {
+    e: Emitter;
+    e.M     = m;
+    e.Opts  = opts;
+    e.Names = !opts.DiscardNames;
+    e.Alloc = arenaAllocator(arena);
+    a := e.Alloc;
+    e.DebugEnabled = opts.Debug && m.File != null;
+    e.DiFiles    = HM.create(*Source.SourceFile, MetadataRef, 8, a);
+    e.InlineSps  = HM.create(string, MetadataRef, 8, a);
+    e.DiTypes    = HM.create(*Types.Type, MetadataRef, 64, a);
+    e.DiNames    = HM.create(string, s64, 16, a);
+
+    e.Ctx = contextCreate();
+    if !e.Names  contextSetDiscardValueNames(e.Ctx, 1);
+    withTempMark {
+        moduleName := ifx m.File != null then m.File.Path else "seam";
+        e.Mod = moduleCreateWithNameInContext(tempCString(moduleName), e.Ctx);
+        if m.File != null  setSourceFileName(e.Mod, m.File.Path.Data, cast(u64) m.File.Path.Count);
+    }
+    setTargetOf(*e, tm);
+    e.B = createBuilderInContext(e.Ctx);
+    defer disposeBuilder(e.B);
+
+    initTypes(*e);
+    declareSigs(*e);
+    declareGlobals(*e);
+    declareProcs(*e);
+    if e.DebugEnabled  initDebug(*e);
+    initGlobals(*e);
+    for p, i: m.Procs {
+        if p.Linkage != .Foreign  emitProc(*e, p, i);
+    }
+    if e.DebugEnabled {
+        diBuilderFinalize(e.Dib);
+        disposeDIBuilder(e.Dib);
+    }
+    return .{ e.Ctx, e.Mod };
+}
+
+// The triple and data layout of the target machine, so the builder knows the ABI alignments.
+setTargetOf :: (e: *Emitter, tm: TargetMachineRef) {
+    triple := getTargetMachineTriple(tm);
+    setTarget(e.Mod, triple);
+    disposeMessage(triple);
+    dl := createTargetDataLayout(tm);
+    setModuleDataLayout(e.Mod, dl);
+    disposeTargetData(dl);
+}
+
+initTypes :: (e: *Emitter) {
+    c := e.Ctx;
+    e.TVoid = voidTypeInContext(c);
+    e.TI1   = intTypeInContext(c, 1);
+    e.TI8   = intTypeInContext(c, 8);
+    e.TI32  = intTypeInContext(c, 32);
+    e.TI64  = intTypeInContext(c, 64);
+    e.TF32  = floatTypeInContext(c);
+    e.TF64  = doubleTypeInContext(c);
+    e.TPtr  = pointerTypeInContext(c, 0);
+    for name, k: ATTR_NAMES {
+        e.AttrKinds[k] = getEnumAttributeKindForName(name.Data, cast(u64) name.Count);
+    }
+    e.ProfKind = getMDKindIDInContext(c, "prof".Data, 4);
+}
+
+// The LLVM type of a machine type.
+ty :: (e: *Emitter, t: LIR.Type) -> TypeRef {
+    if t.Kind == {
+        case .Int;
+            if t.Bits == 8   return e.TI8;
+            if t.Bits == 32  return e.TI32;
+            if t.Bits == 64  return e.TI64;
+            return intTypeInContext(e.Ctx, cast(u32) t.Bits);
+        case .Float;
+            return ifx t.Bits == 32 then e.TF32 else e.TF64;
+        case .Ptr;
+            return e.TPtr;
+        case .F32x2;
+            return vectorType(e.TF32, 2);
+    }
+    return e.TVoid;
+}
+
+bytesType :: (e: *Emitter, size: s64) -> TypeRef {
+    return arrayType2(e.TI8, cast(u64) size);
+}
+
+// The LLVM type of the results of a signature: void, the one part, or a literal struct of the parts.
+retType :: (e: *Emitter, results: [] LIR.Type) -> TypeRef {
+    if results.Count == 0  return e.TVoid;
+    if results.Count == 1  return ty(e, results[0]);
+    elems := newArray(results.Count, TypeRef, TEMP);
+    for t, i: results  elems[i] = ty(e, t);
+    return structTypeInContext(e.Ctx, elems.Data, cast(u32) elems.Count, 0);
+}
+
+enumAttr :: (e: *Emitter, k: s64, value: u64) -> AttributeRef {
+    return createEnumAttribute(e.Ctx, e.AttrKinds[k], value);
+}
+
+typeAttr :: (e: *Emitter, k: s64, t: TypeRef) -> AttributeRef {
+    return createTypeAttribute(e.Ctx, e.AttrKinds[k], t);
+}
+
+addFnAttr :: (e: *Emitter, fn: ValueRef, k: s64, value: u64) {
+    addAttributeAtIndex(fn, ATTRIBUTE_FUNCTION_INDEX, enumAttr(e, k, value));
+}
+
+addExtAttrs :: (e: *Emitter, attrs: *[..] SigAttr, index: u32, a: LIR.ParamAttrs) {
+    if (a & .Signext) != 0  arrayAdd(attrs, SigAttr.{ index, enumAttr(e, ATTR_SIGNEXT, 0) });
+    if (a & .Zeroext) != 0  arrayAdd(attrs, SigAttr.{ index, enumAttr(e, ATTR_ZEROEXT, 0) });
+}
+
+// The function type and the attributes of each signature.
+declareSigs :: (e: *Emitter) {
+    n := e.M.Sigs.Count;
+    e.FnTypes  = newArray(n, TypeRef, e.Alloc);
+    e.SigAttrs = newArray(n, [] SigAttr, e.Alloc);
+    for sig, s: e.M.Sigs {
+        withTempMark {
+            params := newArray(sig.Params.Count, TypeRef, TEMP);
+            attrs: [..] SigAttr;
+            attrs.Allocator = TEMP;
+            addExtAttrs(e, *attrs, 0, sig.ResultAttrs);
+            for param, i: sig.Params {
+                params[i] = ty(e, param.Type);
+                idx := cast(u32) (i + 1);
+                a := param.Attrs;
+                if (a & .Noalias) != 0   arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_NOALIAS, 0) });
+                if (a & .Readonly) != 0  arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_READONLY, 0) });
+                if (a & .Sret) != 0 {
+                    arrayAdd(*attrs, SigAttr.{ idx, typeAttr(e, ATTR_SRET, bytesType(e, param.MemSize)) });
+                    arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_ALIGN, cast(u64) param.MemAlign) });
+                }
+                if (a & .Byval) != 0 {
+                    arrayAdd(*attrs, SigAttr.{ idx, typeAttr(e, ATTR_BYVAL, bytesType(e, param.MemSize)) });
+                    arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_ALIGN, cast(u64) param.MemAlign) });
+                }
+                // The context is in the dedicated swiftself register (r13 on x86-64).
+                if (a & .Context) != 0  arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_SWIFTSELF, 0) });
+                addExtAttrs(e, *attrs, idx, a);
+            }
+            e.FnTypes[s] = functionType(retType(e, sig.Results), params.Data, cast(u32) params.Count, ifx sig.Variadic then cast(s32) 1 else cast(s32) 0);
+            kept := newArray(attrs.Count, SigAttr, e.Alloc);
+            for x, k: attrs  kept[k] = x;
+            e.SigAttrs[s] = kept;
+        }
+    }
+}
+
+declareGlobals :: (e: *Emitter) {
+    e.Globals = newArray(e.M.Globals.Count, ValueRef, e.Alloc);
+    for g, i: e.M.Globals {
+        withTempMark {
+            v := addGlobal(e.Mod, globalType(e, g), tempCString(g.Name));
+            if g.Private {
+                setLinkage(v, LINKAGE_PRIVATE);
+                setGlobalConstant(v, 1);
+                setUnnamedAddress(v, UNNAMED_ADDR_GLOBAL);
+            } else {
+                setLinkage(v, LINKAGE_INTERNAL);
+            }
+            setAlignment(v, cast(u32) g.Align);
+            if g.ThreadLocal  setThreadLocal(v, 1);
+            e.Globals[i] = v;
+        }
+    }
+}
+
+// The initializers after all globals and procedures: an initializer can name any of them.
+initGlobals :: (e: *Emitter) {
+    for g, i: e.M.Globals {
+        withTempMark {
+            setInitializer(e.Globals[i], globalInit(e, g));
+        }
+    }
+}
+
+// A byte run of global data, or the pointer of Relocs[Lo] when Hi < 0.
+DataPart :: struct {
+    Lo: s64;
+    Hi: s64;
+}
+
+// Data with pointers is a packed literal struct of byte arrays and pointers:
+// <{ [n x i8] c"...", ptr @g, ... }>. Data without pointers is a byte array.
+dataParts :: (g: LIR.GlobalInfo) -> [] DataPart {
+    parts: [..] DataPart;
+    parts.Allocator = TEMP;
+    pos: s64 = 0;
+    for r, i: g.Relocs {
+        if r.Offset > pos  arrayAdd(*parts, DataPart.{ pos, r.Offset });
+        arrayAdd(*parts, DataPart.{ i, -1 });
+        pos = r.Offset + Types.POINTER_SIZE;
+    }
+    if pos < g.Size  arrayAdd(*parts, DataPart.{ pos, g.Size });
+    return parts[0..<parts.Count];
+}
+
+globalType :: (e: *Emitter, g: LIR.GlobalInfo) -> TypeRef {
+    if g.Relocs.Count == 0  return bytesType(e, g.Size);
+    parts := dataParts(g);
+    elems := newArray(parts.Count, TypeRef, TEMP);
+    for part, i: parts  elems[i] = ifx part.Hi >= 0 then bytesType(e, part.Hi - part.Lo) else e.TPtr;
+    return structTypeInContext(e.Ctx, elems.Data, cast(u32) elems.Count, 1);
+}
+
+byteRun :: (e: *Emitter, g: LIR.GlobalInfo, lo: s64, hi: s64) -> ValueRef {
+    if g.Bytes.Count == 0  return constNull(bytesType(e, hi - lo));
+    return constStringInContext2(e.Ctx, g.Bytes.Data + lo, cast(u64) (hi - lo), 1);
+}
+
+globalInit :: (e: *Emitter, g: LIR.GlobalInfo) -> ValueRef {
+    if g.Relocs.Count == 0  return byteRun(e, g, 0, g.Size);
+    parts := dataParts(g);
+    vals  := newArray(parts.Count, ValueRef, TEMP);
+    for part, i: parts {
+        if part.Hi >= 0 {
+            vals[i] = byteRun(e, g, part.Lo, part.Hi);
+            continue;
+        }
+        r      := g.Relocs[part.Lo];
+        target := value(e, r.Target, LIR.PTR);
+        if r.Addend != 0 {
+            idx := constInt(e.TI64, cast(u64) r.Addend, 1);
+            target = constGEP2(e.TI8, target, *idx, 1);
+        }
+        vals[i] = target;
+    }
+    return constStructInContext(e.Ctx, vals.Data, cast(u32) vals.Count, 1);
+}
+
+applySig :: (e: *Emitter, fn: ValueRef, sig: LIR.SigRef) {
+    for a: e.SigAttrs[cast(s64) sig]  addAttributeAtIndex(fn, a.Index, a.Attr);
+}
+
+// All procedures first, without bodies: a body or an initializer can name any procedure.
+declareProcs :: (e: *Emitter) {
+    e.Procs = newArray(e.M.Procs.Count, ValueRef, e.Alloc);
+    for p, i: e.M.Procs {
+        withTempMark {
+            fn := addFunction(e.Mod, tempCString(p.Name), e.FnTypes[cast(s64) p.Sig]);
+            e.Procs[i] = fn;
+            applySig(e, fn, p.Sig);
+            if p.Cold      addFnAttr(e, fn, ATTR_COLD, 0);
+            if p.Noreturn  addFnAttr(e, fn, ATTR_NORETURN, 0);
+            if p.ColdConv  setFunctionCallConv(fn, CALL_CONV_COLD);
+            if p.Linkage == .Foreign  continue;
+            if p.Linkage == .Internal  setLinkage(fn, LINKAGE_INTERNAL);
+            // An exported definition of an ELF shared library can be preempted, so it is not dso_local.
+            if p.Linkage == .DllExport  setDLLStorageClass(fn, DLL_EXPORT);
+            addFnAttr(e, fn, ATTR_UWTABLE, 2);
+            if e.Opts.SanitizeThread  addFnAttr(e, fn, ATTR_SANITIZE_THREAD, 0);
+        }
+    }
+}
+
+setName :: (v: ValueRef, name: string) {
+    setValueName2(v, name.Data, cast(u64) name.Count);
+}
+
+emitProc :: (e: *Emitter, p: *LIR.Proc, procIdx: s64) {
+    withTempMark {
+        e.P         = p;
+        e.ProcIdx   = procIdx;
+        e.Fn        = e.Procs[procIdx];
+        e.EntryTerm = null;
+        e.SkipRet   = false;
+        e.Regs      = newArray(p.RegTypes.Count, ValueRef, TEMP);
+        e.Slots     = newArray(p.Slots.Count, ValueRef, TEMP);
+        e.Blocks    = newArray(p.Blocks.Count, BasicBlockRef, TEMP);
+        hasDebug := e.DebugEnabled && p.DebugType != null;
+
+        nparams := e.M.Sigs[cast(s64) p.Sig].Params.Count;
+        for i: 0..<nparams {
+            e.Regs[i] = getParam(e.Fn, cast(u32) i);
+            if e.Names {
+                if i < p.ParamNames.Count  setName(e.Regs[i], p.ParamNames[i]);
+                else                       setName(e.Regs[i], tprint("v%", i));
+            }
+        }
+        if hasDebug {
+            setSubprogram(e.Fn, e.ProcSps[procIdx]);
+            initProcScopes(e);
+        }
+        for i: 0..<p.Blocks.Count {
+            e.Blocks[i] = appendBasicBlockInContext(e.Ctx, e.Fn, ifx i == 0 then tempCString("entry") else vname(e, "b%", i));
+        }
+        // The entry block starts with one alloca for each slot.
+        positionBuilderAtEnd(e.B, e.Blocks[0]);
+        setCurrentDebugLocation2(e.B, null);
+        for s, i: p.Slots {
+            name := noName();
+            if e.Names && s.Name.Count > 0  name = tempCString(s.Name);
+            a := buildAlloca(e.B, ifx s.Size == 1 then e.TI8 else bytesType(e, s.Size), name);
+            setAlignment(a, cast(u32) s.Align);
+            e.Slots[i] = a;
+        }
+
+        // A register is defined before its uses when the blocks are built in reverse post-order.
+        for bi: blockOrder(p) {
+            positionBuilderAtEnd(e.B, e.Blocks[bi]);
+            for instr: p.Blocks[bi].Instrs {
+                if hasDebug && instr.Scope != LIR.NO_SCOPE {
+                    setCurrentDebugLocation2(e.B, getLoc(e, instr.Span, instr.Scope));
+                } else {
+                    setCurrentDebugLocation2(e.B, null);
+                }
+                term := emitInstr(e, instr);
+                if bi == 0 && term != null  e.EntryTerm = term;
+            }
+        }
+        setCurrentDebugLocation2(e.B, null);
+        if hasDebug  declareVariables(e, e.EntryTerm);
+    }
+}
+
+BlockFrame :: struct {
+    Block: s64;
+    Next:  s64;
+}
+
+// The blocks in reverse post-order from the entry block, then the blocks that it does not reach.
+blockOrder :: (p: *LIR.Proc) -> [] s64 {
+    n       := p.Blocks.Count;
+    visited := newArray(n, bool, TEMP);
+    post: [..] s64;
+    post.Allocator = TEMP;
+    stack: [..] BlockFrame;
+    stack.Allocator = TEMP;
+    visited[0] = true;
+    arrayAdd(*stack, BlockFrame.{ 0, 0 });
+    for stack.Count > 0 {
+        top := *stack[stack.Count - 1];
+        succs, k := LIR.successors(p, top.Block);
+        if top.Next < k {
+            s := succs[top.Next];
+            top.Next += 1;
+            if !visited[s] {
+                visited[s] = true;
+                arrayAdd(*stack, BlockFrame.{ s, 0 });
+            }
+            continue;
+        }
+        arrayAdd(*post, top.Block);
+        stack.Count -= 1;
+    }
+    order := newArray(n, s64, TEMP);
+    k: s64 = 0;
+    for i: 0..<post.Count {
+        order[k] = post[post.Count - 1 - i];
+        k += 1;
+    }
+    for v, b: visited {
+        if !v {
+            order[k] = b;
+            k += 1;
+        }
+    }
+    return order;
+}
+
+llvmOrder :: (order: LIR.MemoryOrder) -> u32 {
+    if order == {
+        case .Relaxed;  return ORDERING_MONOTONIC;
+        case .Acquire;  return ORDERING_ACQUIRE;
+        case .Release;  return ORDERING_RELEASE;
+        case .AcqRel;   return ORDERING_ACQ_REL;
+        case .SeqCst;   return ORDERING_SEQ_CST;
+    }
+    return ORDERING_SEQ_CST;
+}
+
+setReg :: (e: *Emitter, instr: LIR.Instr, v: ValueRef) {
+    e.Regs[cast(s64) instr.Dst] = v;
+}
+
+// Builds the LLVM instructions of instr. Returns the LLVM terminator for a terminator.
+emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
+    t    := instr.Type;
+    name := noName();
+    if instr.NDst == 1  name = rname(e, instr.Dst);
+    if instr.Op == {
+        case .Add, .Sub, .Mul, .DivS, .DivU, .DivF, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
+            float := t.Kind == .Float;
+            op: u32 = 0;
+            if instr.Op == {
+                case .Add;   op = ifx float then OP_FADD else OP_ADD;
+                case .Sub;   op = ifx float then OP_FSUB else OP_SUB;
+                case .Mul;   op = ifx float then OP_FMUL else OP_MUL;
+                case .DivS;  op = OP_SDIV;
+                case .DivU;  op = OP_UDIV;
+                case .DivF;  op = OP_FDIV;
+                case .RemS;  op = OP_SREM;
+                case .RemU;  op = OP_UREM;
+                case .And;   op = OP_AND;
+                case .Or;    op = OP_OR;
+                case .Xor;   op = OP_XOR;
+                case .Shl;   op = OP_SHL;
+                case .ShrS;  op = OP_ASHR;
+                case .ShrU;  op = OP_LSHR;
+            }
+            setReg(e, instr, buildBinOp(e.B, op, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case .Neg;
+            x := value(e, instr.Args[0], t);
+            if t.Kind == .Float {
+                setReg(e, instr, buildFNeg(e.B, x, name));
+            } else {
+                setReg(e, instr, buildBinOp(e.B, OP_SUB, constNull(ty(e, t)), x, name));
+            }
+        case .Cmp;
+            setReg(e, instr, emitCmp(e, instr));
+        case .Select;
+            cond := buildCast(e.B, OP_TRUNC, value(e, instr.Args[0], LIR.I8), e.TI1, noName());
+            setReg(e, instr, buildSelect(e.B, cond, value(e, instr.Args[1], t), value(e, instr.Args[2], t), name));
+        case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .Bitcast;
+            op: u32 = 0;
+            if instr.Op == {
+                case .Trunc;     op = OP_TRUNC;
+                case .Zext;      op = OP_ZEXT;
+                case .Sext;      op = OP_SEXT;
+                case .FTrunc;    op = OP_FPTRUNC;
+                case .FExt;      op = OP_FPEXT;
+                case .SToF;      op = OP_SITOFP;
+                case .UToF;      op = OP_UITOFP;
+                case .FToS;      op = OP_FPTOSI;
+                case .FToU;      op = OP_FPTOUI;
+                case .PtrToInt;  op = OP_PTRTOINT;
+                case .IntToPtr;  op = OP_INTTOPTR;
+                case .Bitcast;   op = OP_BITCAST;
+            }
+            setReg(e, instr, buildCast(e.B, op, value(e, instr.Args[0], instr.From), ty(e, t), name));
+        case .Load;
+            ld := buildLoad2(e.B, ty(e, t), value(e, instr.Args[0], LIR.PTR), name);
+            setAlignment(ld, instr.Align);
+            setReg(e, instr, ld);
+        case .Store;
+            st := buildStore(e.B, value(e, instr.Args[1], t), value(e, instr.Args[0], LIR.PTR));
+            setAlignment(st, instr.Align);
+        case .PtrAdd;
+            ptr := value(e, instr.Args[0], LIR.PTR);
+            if instr.Args.Count == 2 {
+                idx  := value(e, instr.Args[1], LIR.I64);
+                elem := ifx instr.Scale == 1 then e.TI8 else bytesType(e, instr.Scale);
+                ptr = buildGEP2(e.B, elem, ptr, *idx, 1, ifx instr.Offset == 0 then name else noName());
+            }
+            if instr.Offset != 0 || instr.Args.Count == 1 {
+                idx := constInt(e.TI64, cast(u64) instr.Offset, 1);
+                ptr = buildGEP2(e.B, e.TI8, ptr, *idx, 1, name);
+            }
+            setReg(e, instr, ptr);
+        case .Copy;
+            _ := buildMemCpy(e.B, value(e, instr.Args[0], LIR.PTR), instr.Align, value(e, instr.Args[1], LIR.PTR), instr.Align, constInt(e.TI64, cast(u64) instr.Size, 0));
+        case .Fill;
+            _ := buildMemSet(e.B, value(e, instr.Args[0], LIR.PTR), constNull(e.TI8), constInt(e.TI64, cast(u64) instr.Size, 0), instr.Align);
+        case .AtomicLoad;
+            ld := buildLoad2(e.B, ty(e, t), value(e, instr.Args[0], LIR.PTR), name);
+            setOrdering(ld, llvmOrder(instr.Order));
+            setAlignment(ld, instr.Align);
+            setReg(e, instr, ld);
+        case .AtomicStore;
+            st := buildStore(e.B, value(e, instr.Args[1], t), value(e, instr.Args[0], LIR.PTR));
+            setOrdering(st, llvmOrder(instr.Order));
+            setAlignment(st, instr.Align);
+        case .AtomicRMW;
+            rmw := buildAtomicRMW(e.B, rmwOp(instr.Rmw), value(e, instr.Args[0], LIR.PTR), value(e, instr.Args[1], t), llvmOrder(instr.Order), 0);
+            setAlignment(rmw, instr.Align);
+            setReg(e, instr, rmw);
+        case .AtomicCmpxchg;
+            pair := buildAtomicCmpXchg(e.B, value(e, instr.Args[0], LIR.PTR), value(e, instr.Args[1], t), value(e, instr.Args[2], t), llvmOrder(instr.Order), llvmOrder(instr.FailOrder), 0);
+            setWeak(pair, ifx (instr.Flags & .Weak) != 0 then cast(s32) 1 else cast(s32) 0);
+            setAlignment(pair, instr.Align);
+            first := cast(s64) instr.Dst;
+            e.Regs[first] = buildExtractValue(e.B, pair, 0, rname(e, instr.Dst));
+            ok := buildExtractValue(e.B, pair, 1, noName());
+            e.Regs[first + 1] = buildCast(e.B, OP_ZEXT, ok, e.TI8, rname(e, cast(LIR.Reg) (first + 1)));
+        case .Fence;
+            single: s32 = 0;
+            if (instr.Flags & .SingleThread) != 0  single = 1;
+            _ := buildFence(e.B, llvmOrder(instr.Order), single, noName());
+        case .CpuRelax;
+            if e.Pause == null {
+                e.PauseType = functionType(e.TVoid, null, 0, 0);
+                e.Pause = addFunction(e.Mod, tempCString("llvm.x86.sse2.pause"), e.PauseType);
+            }
+            _ := buildCall2(e.B, e.PauseType, e.Pause, null, 0, noName());
+        case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs, .MathFma;
+            emitMathIntrinsic(e, instr);
+        case .Call;
+            return emitCall(e, instr);
+        case .Br;
+            return buildBr(e.B, e.Blocks[cast(s64) instr.ThenBlock]);
+        case .BrIf;
+            cond: ValueRef = null;
+            a0 := instr.Args[0];
+            if a0.Kind == .ConstInt {
+                cond = constInt(e.TI1, ifx a0.IntVal != 0 then cast(u64) 1 else cast(u64) 0, 0);
+            } else {
+                cond = buildCast(e.B, OP_TRUNC, value(e, a0, LIR.I8), e.TI1, noName());
+            }
+            br := buildCondBr(e.B, cond, e.Blocks[cast(s64) instr.ThenBlock], e.Blocks[cast(s64) instr.ElseBlock]);
+            setProf(e, br, instr.Weight);
+            return br;
+        case .Ret;
+            if e.SkipRet {
+                e.SkipRet = false;
+                return null;
+            }
+            results := e.M.Sigs[cast(s64) e.P.Sig].Results;
+            if results.Count == 0  return buildRetVoid(e.B);
+            if results.Count == 1  return buildRet(e.B, value(e, instr.Args[0], results[0]));
+            agg := getPoison(retType(e, results));
+            for rt, i: results {
+                agg = buildInsertValue(e.B, agg, value(e, instr.Args[i], rt), cast(u32) i, noName());
+            }
+            return buildRet(e.B, agg);
+        case .Unreachable;
+            return buildUnreachable(e.B);
+    }
+    return null;
+}
+
+rmwOp :: (op: LIR.RmwOp) -> u32 {
+    if op == {
+        case .Xchg;     return RMW_XCHG;
+        case .Add;      return RMW_ADD;
+        case .Sub;      return RMW_SUB;
+        case .And;      return RMW_AND;
+        case .Or;       return RMW_OR;
+        case .Xor;      return RMW_XOR;
+        case .Nand;     return RMW_NAND;
+        case .MinS;     return RMW_MIN;
+        case .MaxS;     return RMW_MAX;
+        case .MinU;     return RMW_UMIN;
+        case .MaxU;     return RMW_UMAX;
+        case .FAdd;     return RMW_FADD;
+        case .FSub;     return RMW_FSUB;
+        case .FMin;     return RMW_FMIN;
+        case .FMax;     return RMW_FMAX;
+        case .IncWrap;  return RMW_UINC_WRAP;
+        case .DecWrap;  return RMW_UDEC_WRAP;
+    }
+    return RMW_XCHG;
+}
+
+emitCmp :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
+    t   := instr.Type;
+    lhs := value(e, instr.Args[0], t);
+    rhs := value(e, instr.Args[1], t);
+    res: ValueRef = null;
+    if t.Kind == .Float {
+        pred: u32 = 0;
+        if instr.Cmp == {
+            case .Eq;   pred = REAL_OEQ;
+            case .Ne;   pred = REAL_UNE;
+            case .LtF;  pred = REAL_OLT;
+            case .LeF;  pred = REAL_OLE;
+            case .GtF;  pred = REAL_OGT;
+            case .GeF;  pred = REAL_OGE;
+        }
+        res = buildFCmp(e.B, pred, lhs, rhs, noName());
+    } else {
+        pred: u32 = 0;
+        if instr.Cmp == {
+            case .Eq;   pred = INT_EQ;
+            case .Ne;   pred = INT_NE;
+            case .LtS;  pred = INT_SLT;
+            case .LeS;  pred = INT_SLE;
+            case .GtS;  pred = INT_SGT;
+            case .GeS;  pred = INT_SGE;
+            case .LtU;  pred = INT_ULT;
+            case .LeU;  pred = INT_ULE;
+            case .GtU;  pred = INT_UGT;
+            case .GeU;  pred = INT_UGE;
+        }
+        res = buildICmp(e.B, pred, lhs, rhs, noName());
+    }
+    return buildCast(e.B, OP_ZEXT, res, e.TI8, rname(e, instr.Dst));
+}
+
+// A call. A guaranteed tail call also returns, so the Ret after it is skipped.
+emitCall :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
+    sig  := e.M.Sigs[cast(s64) instr.Sig];
+    args := newArray(instr.Args.Count - 1, ValueRef, TEMP);
+    for i: 0..<args.Count {
+        a := instr.Args[i + 1];
+        if i < sig.Params.Count {
+            args[i] = value(e, a, sig.Params[i].Type);
+            continue;
+        }
+        // A C variadic argument: a constant is an int or a double, as the C default promotions make it.
+        t: LIR.Type;
+        if a.Kind == {
+            case .Reg;
+                t = e.P.RegTypes[cast(s64) a.RegVal];
+            case .ConstInt;
+                t = ifx a.IntVal == cast(s64) cast(s32) a.IntVal then LIR.I32 else LIR.I64;
+            case .ConstFloat;
+                t = LIR.F64;
+            case;
+                t = LIR.PTR;
+        }
+        args[i] = value(e, a, t);
+    }
+    name := noName();
+    if instr.NDst == 1 && (instr.Flags & .MustTail) == 0  name = rname(e, instr.Dst);
+    call := buildCall2(e.B, e.FnTypes[cast(s64) instr.Sig], value(e, instr.Args[0], LIR.PTR), args.Data, cast(u32) args.Count, name);
+    for a: e.SigAttrs[cast(s64) instr.Sig]  addCallSiteAttribute(call, a.Index, a.Attr);
+    if (instr.Flags & .ColdCall) != 0  setInstructionCallConv(call, CALL_CONV_COLD);
+    if (instr.Flags & .MustTail) != 0 {
+        // The call returns the return value of the callee, which has the return type of the caller.
+        setTailCallKind(call, TAIL_CALL_MUST_TAIL);
+        e.SkipRet = true;
+        if sig.Results.Count == 0  return buildRetVoid(e.B);
+        return buildRet(e.B, call);
+    }
+    if (instr.Flags & .Tail) != 0  setTailCallKind(call, TAIL_CALL_TAIL);
+    if instr.NDst == 1 {
+        e.Regs[cast(s64) instr.Dst] = call;
+    } else if instr.NDst > 1 {
+        first := cast(s64) instr.Dst;
+        for k: 0..<cast(s64) instr.NDst {
+            e.Regs[first + k] = buildExtractValue(e.B, call, cast(u32) k, rname(e, cast(LIR.Reg) (first + k)));
+        }
+    }
+    return null;
+}
+
+// The LLVM value of an operand of type t.
+value :: (e: *Emitter, v: LIR.Value, t: LIR.Type) -> ValueRef {
+    if v.Kind == {
+        case .Reg;
+            r := e.Regs[cast(s64) v.RegVal];
+            if r != null  return r;
+            // A use in a block that the entry block does not reach, before its definition.
+            return getPoison(ty(e, e.P.RegTypes[cast(s64) v.RegVal]));
+        case .ConstInt;
+            if t.Kind == .Ptr {
+                if v.IntVal == 0  return constNull(e.TPtr);
+                return constIntToPtr(constInt(e.TI64, cast(u64) v.IntVal, 0), e.TPtr);
+            }
+            // LLVMConstInt does not truncate the value to the width of the type.
+            bits := cast(u64) v.IntVal;
+            if t.Bits < 64  bits &= (cast(u64) 1 << cast(u64) t.Bits) - 1;
+            return constInt(ty(e, t), bits, 0);
+        case .ConstFloat;
+            return constReal(ty(e, t), v.FloatVal);
+        case .Slot;
+            return e.Slots[cast(s64) v.SlotVal];
+        case .Global;
+            return e.Globals[cast(s64) v.GlobalVal];
+        case .ProcRef;
+            return e.Procs[cast(s64) v.ProcVal];
+    }
+    return null;
+}
+
+setProf :: (e: *Emitter, br: ValueRef, w: LIR.BranchWeight) {
+    node: ValueRef = null;
+    if w == {
+        case .None;
+            return;
+        case .Likely;
+            if e.ProfLikely == null  e.ProfLikely = branchWeights(e, 2000, 1);
+            node = e.ProfLikely;
+        case .Unlikely;
+            if e.ProfUnlikely == null  e.ProfUnlikely = branchWeights(e, 1, 2000);
+            node = e.ProfUnlikely;
+    }
+    setMetadata(br, e.ProfKind, node);
+}
+
+branchWeights :: (e: *Emitter, thenWeight: u64, elseWeight: u64) -> ValueRef {
+    mds: [3] MetadataRef;
+    mds[0] = mdStringInContext2(e.Ctx, "branch_weights".Data, 14);
+    mds[1] = valueAsMetadata(constInt(e.TI32, thenWeight, 0));
+    mds[2] = valueAsMetadata(constInt(e.TI32, elseWeight, 0));
+    return metadataAsValue(e.Ctx, mdNodeInContext2(e.Ctx, *mds[0], 3));
+}
+
+// The name of a register of the Lowered IR: %vN, or no name. Other values have no name; LLVM
+// numbers them.
+rname :: (e: *Emitter, r: LIR.Reg) -> *u8 {
+    if !e.Names  return noName();
+    return tempCString(tprint("v%", cast(s64) r));
+}
+
+vname :: (e: *Emitter, format: string, n: s64) -> *u8 {
+    if !e.Names  return noName();
+    return tempCString(tprint(format, n));
+}
+
+emitMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
+    slot  := cast(s64) instr.Op - cast(s64) LIR.Op.MathSqrt;
+    isF64 := instr.Type.Bits == 64;
+    key   := slot * 2 + ifx isF64 then cast(s64) 1 else cast(s64) 0;
+    ft    := ifx isF64 then e.TF64 else e.TF32;
+    isFma := instr.Op == .MathFma;
+    if e.MathFns[key] == null {
+        if isFma {
+            params := [3] TypeRef.[ ft, ft, ft ];
+            e.MathFnTypes[key] = functionType(ft, *params[0], 3, 0);
+        } else {
+            params := [1] TypeRef.[ ft ];
+            e.MathFnTypes[key] = functionType(ft, *params[0], 1, 0);
+        }
+        e.MathFns[key] = addFunction(e.Mod, tempCString(MATH_INTRINSIC_NAMES[key]), e.MathFnTypes[key]);
+    }
+    name := rname(e, instr.Dst);
+    if isFma {
+        args := [3] ValueRef.[ value(e, instr.Args[0], instr.Type), value(e, instr.Args[1], instr.Type), value(e, instr.Args[2], instr.Type) ];
+        setReg(e, instr, buildCall2(e.B, e.MathFnTypes[key], e.MathFns[key], *args[0], 3, name));
+        return;
+    }
+    args := [1] ValueRef.[ value(e, instr.Args[0], instr.Type) ];
+    setReg(e, instr, buildCall2(e.B, e.MathFnTypes[key], e.MathFns[key], *args[0], 1, name));
+}
