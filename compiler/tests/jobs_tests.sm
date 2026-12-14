@@ -324,3 +324,68 @@ jobsVerifyKeepsErrors :: () @test {
         expect(same);
     }
 }
+
+// Procedure bodies that make the same instances of polymorphic procedures and of a polymorphic
+// struct, with errors in some bodies when withErrors.
+jobsCheckSource :: (withErrors: bool) -> string {
+    b: StringBuilder;
+    builderInit(*b, 4096, TEMP);
+    builderAppend(*b, "#import \"Core\";\n");
+    builderAppend(*b, "maxOf :: (a: $T, b: T) -> T { return ifx a > b then a else b; }\n");
+    builderAppend(*b, "sumOf :: (xs: [] $T) -> T { total: T; for xs  total += it; return total; }\n");
+    builderAppend(*b, "Box :: struct($T: Type) { Value: T; }\n");
+    builderAppend(*b, "unbox :: (b: Box($T)) -> T { return b.Value; }\n");
+    types := [3] string.[ "s64", "f64", "u32" ];
+    for i: 0..<24 {
+        t := types[i % 3];
+        formatToBuilder(*b, "f% :: () -> % {\n", i, t);
+        formatToBuilder(*b, "    xs := [3] %.[ 1, 2, % ];\n", t, i);
+        formatToBuilder(*b, "    box := Box(%).{ % };\n", t, i);
+        if withErrors && i % 5 == 0  formatToBuilder(*b, "    bad: % = \"text %\";\n", t, i);
+        if withErrors && i % 7 == 0  formatToBuilder(*b, "    missing%();\n", i);
+        formatToBuilder(*b, "    return maxOf(sumOf(xs[0..<3]), unbox(box));\n}\n");
+    }
+    builderAppend(*b, "main :: () {\n    total: f64;\n");
+    for i: 0..<24  formatToBuilder(*b, "    total += cast(f64) f%();\n", i);
+    builderAppend(*b, "    print(\"%\", total);\n}\n");
+    return builderStringView(*b);
+}
+
+// The checker checks procedure bodies on the pool. The LLVM module text is the same for each number
+// of threads when many bodies make the same instances.
+jobsCheckKeepsInstances :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("check");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", jobsCheckSource(false));
+    ok1: bool;
+    one := jobsBuildText(dir, 1, 0, *ok1);
+    expect(ok1);
+    for jobs: [2] s64.[ 2, 8 ] {
+        ok: bool;
+        many := jobsBuildText(dir, jobs, 0, *ok);
+        expect(ok);
+        same := many == one;
+        if !same  print("the text of the module differs for % jobs\n", jobs);
+        expect(same);
+    }
+}
+
+// The errors of procedure bodies that the checker checks on the pool come in the same order for each
+// number of threads.
+jobsCheckKeepsDiagnostics :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("check-diags");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", jobsCheckSource(true));
+    one := jobsDiagnostics(dir, 1);
+    expect(Strings.contains(one, "missing21"));
+    expect(Strings.contains(one, "text 20"));
+    for jobs: [3] s64.[ 2, 4, 8 ] {
+        for 0..<3 {
+            many := jobsDiagnostics(dir, jobs);
+            if many != one  print("jobs %:\n%\nexpected:\n%\n", jobs, many, one);
+            expectEq(many, one);
+        }
+    }
+}
