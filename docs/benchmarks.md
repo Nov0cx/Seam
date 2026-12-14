@@ -53,7 +53,7 @@ Notes:
 
 ## Stage C (Seam compiler, release, single-threaded)
 
-`seam build -timings` of the Seam compiler prints the format of the bootstrap compiler, so `run_bench.ps1` reads the phases. Build the compiler with `seam build compiler/Build.sm - release out=build/stage1r`, then run `tools/bench/run_bench.ps1 -Compiler build\stage1r\seam.exe`. Average of 5 runs after 1 warmup. `stdlib-lib` is 9,640 lines (49 files) here against 8,740 in the baseline.
+`seam build -timings` of the Seam compiler prints one row per phase in the format of the bootstrap compiler, so `run_bench.ps1` reads the phases. The rows without indent add up to the total: a phase inside another phase (the check of a workspace that a `#run` makes) counts only once, and `#run` is the time of the interpreter. Build the compiler with `seam build compiler/Build.sm - release out=build/stage1r`, then run `tools/bench/run_bench.ps1 -Compiler build\stage1r\seam.exe`. Average of 5 runs after 1 warmup. `stdlib-lib` is 9,640 lines (49 files) here against 8,740 in the baseline.
 
 | Workload | Wall (ms) | Check (ms) | Lower (ms) | Backend (ms) | LLVM emit | LLVM opt | LLVM obj | Link |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -67,7 +67,7 @@ Notes:
 
 - Backend contains the Lowered IR step (codegen), the LLVM steps and the link. LLVM object output is 55 to 65 percent of the wall time of the `-O0` workloads, and it runs on one thread.
 - Wall times of a run vary by up to 15 percent with the load of the machine (`WallMinMs` and `WallMaxMs` are in the script output).
-- `-jobs N` runs the file loading, lexing, parsing, Lowered IR, Lowered IR verification and LLVM steps on N threads (`docs/plan.md`, C.4); check and lower stay on one thread. A release build keeps one LLVM module. Compiling the compiler itself (debug, Windows x64, 12 hardware threads, mean of 3): 7.4 s with `-jobs 1`, 5.5 s with 2, 4.5 s with 4, 4.1 s with 8, 4.0 s with 12. With `-timings`, the rows of these steps add the time of all threads.
+- `-jobs N` runs the file loading, lexing, parsing, Lowered IR, Lowered IR verification and LLVM steps on N threads (`docs/plan.md`, C.4); check stays on one thread. A release build keeps one LLVM module. Compiling the compiler itself (debug, Windows x64, 12 hardware threads, mean of 3): 7.4 s with `-jobs 1`, 5.5 s with 2, 4.5 s with 4, 4.1 s with 8, 4.0 s with 12. With `-timings`, the `threads` column gives the time of the worker threads for lex and parse, and the llvm steps add the time of all threads.
 
 ## Reproducing
 

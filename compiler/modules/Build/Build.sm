@@ -20,14 +20,12 @@ Strings   :: #import "Strings";
 Jobs      :: #import "Jobs";
 Backend   :: #import "Backend"(impl = "LLVM");
 OSFS      :: #import "FileSystem"(impl = "OS");
-OSClock   :: #import "Clock"(impl = "OS");
+Timing    :: #import "Timing";
 
-// Time per phase of the output, in nanoseconds. Each write adds to it.
+// The times of the output. Each write adds to them.
 Timings :: struct {
-    CodegenNs: s64;
-    BackendNs: s64; // the LLVM module, the passes and the object file
-    LinkNs:    s64; // the runtime object and the linker
-    Backend:   Backend.Times; // steps of BackendNs
+    Timer:   *Timing.Timer;
+    Backend: Backend.Times; // the steps of the backend phase; with a pool, the time of all threads
 }
 
 Options :: struct {
@@ -73,7 +71,9 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
     for lib, i: m.Libraries  libs[i] = .{ lib.Name, lib.System };
     noCRT := Target.noCRuntime(target, kind, libs);
 
-    start := ifx opts.Timings != null then OSClock.now() else 0;
+    timer: *Timing.Timer = ifx opts.Timings != null then opts.Timings.Timer else null;
+    prevPhase := Timing.enter(timer, .Codegen);
+    defer Timing.leave(timer, prevPhase);
     lm: LIR.Module;
     LIR.init(*lm, m.File, a);
     defer LIR.destroy(*lm);
@@ -94,11 +94,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
             return false;
         }
     }
-    if opts.Timings != null {
-        now := OSClock.now();
-        opts.Timings.CodegenNs += now - start;
-        start = now;
-    }
+    _ := Timing.enter(timer, .Backend);
 
     objectPath := withExtension(path, sdk.Linker.ObjectExtension, a);
     textPath := "";
@@ -123,11 +119,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         Diag.error(diags, null, .{}, "%", err);
         return false;
     }
-    if opts.Timings != null {
-        now := OSClock.now();
-        opts.Timings.BackendNs += now - start;
-        start = now;
-    }
+    _ := Timing.enter(timer, .Link);
 
     runtimeObject, rtErr := ensureRuntimeObject(opts, target, kind, release, noCRT, a);
     if rtErr.Count > 0 {
@@ -158,7 +150,6 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         ImportLibraries = importLibraries,
     };
     err = Link.link(objectPath, path, libs, lo, a);
-    if opts.Timings != null  opts.Timings.LinkNs += OSClock.now() - start;
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;

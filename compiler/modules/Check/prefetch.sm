@@ -15,7 +15,6 @@ ParseJob :: struct {
     Root:     *Ast.File;
     Diags:    Diag.Diagnostics;
     Timed:    bool;
-    LoadNs:   s64;
     LexNs:    s64;
     ParseNs:  s64;
     Merged:   bool;         // the checker took the timings and the diagnostics
@@ -31,17 +30,16 @@ prefetchSource :: (c: *Checker, path: string) {
     if HM.contains(c.Prefetched, canon) || HM.contains(c.SourceFiles, canon)  return;
     if !fsIsRegularFile(c.Fs, path)  return;
 
-    timed := c.Opts.Timings != null;
-    t0: s64 = ifx timed then OSClock.now() else 0;
+    prev := Timing.enter(c.Opts.Timer, .Load);
     file, ok := fsLoadSource(c.Fs, path, c.SourceAlloc);
+    Timing.leave(c.Opts.Timer, prev);
     if !ok  return;
 
     job := cast(*ParseJob) alloc(sizeOf(ParseJob), alignOf(ParseJob), c.OutAlloc);
     zeroBytes(cast(*u8) job, sizeOf(ParseJob));
     arenaInit(*job.Arena, 64 * KiB, HEAP);
     job.File  = file;
-    job.Timed = timed;
-    if timed  job.LoadNs = OSClock.now() - t0;
+    job.Timed = c.Opts.Timer != null;
     Diag.init(*job.Diags, arenaAllocator(*job.Arena));
     arrayAdd(*c.Out.ParseJobs, job);
     HM.set(c.Prefetched, canon, job);
@@ -93,7 +91,9 @@ prefetchDirectives :: (c: *Checker, stmts: [] *Ast.Node) {
 takePrefetched :: (c: *Checker, canon: string) -> *ParseJob, bool {
     job, found := HM.get(c.Prefetched, canon);
     if !found  return null, false;
+    prev := Timing.enter(c.Opts.Timer, .Parse);
     Jobs.wait(c.Opts.Pool, *job.Group);
+    Timing.leave(c.Opts.Timer, prev);
     return job, true;
 }
 
@@ -109,12 +109,8 @@ takeParsed :: (c: *Checker, file: *Source.SourceFile) -> *Ast.File, bool {
 mergeJob :: (c: *Checker, job: *ParseJob) {
     if job.Merged  return;
     job.Merged = true;
-    t := c.Opts.Timings;
-    if t != null {
-        t.LoadNs  += job.LoadNs;
-        t.LexNs   += job.LexNs;
-        t.ParseNs += job.ParseNs;
-    }
+    Timing.addThread(c.Opts.Timer, .Lex, job.LexNs);
+    Timing.addThread(c.Opts.Timer, .Parse, job.ParseNs);
     Diag.append(c.Diags, *job.Diags);
 }
 

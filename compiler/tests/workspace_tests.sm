@@ -1,6 +1,7 @@
 // Unit tests for the Workspace module: the message loop of the build metaprogram (Apache 2.0 license, see LICENSE).
 
 Workspace :: #import "Workspace";
+Timing    :: #import "Timing";
 
 // Checks code as the default workspace with the command-line arguments cliArgs and completes all
 // workspaces. Returns the output of the #run code, then the diagnostics.
@@ -98,4 +99,49 @@ END, "", args[0..<1], (h: *Workspace.Host) {
         expectEq(h.State.Records[0].Inputs.Count, cast(s64) 1);
         expectEq(h.State.Records[0].Inputs[0].Kind == .CommandLine, true);
     });
+}
+
+// A #run that checks a made workspace: the check, lex and parse of that workspace are not part of
+// the #run row, no phase is negative, and the phases add up to the total.
+workspaceTimesNest :: () @test {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    alloc := arenaAllocator(*arena);
+    timer: Timing.Timer;
+    Timing.start(*timer);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{ Timer = *timer }, alloc);
+    defer Workspace.destroy(*h);
+    file := Source.makeFile("test.sm", #string END
+#import "Compiler";
+
+#run {
+    w := compilerCreateWorkspace("made");
+    compilerBeginIntercept(w);
+    addBuildString("main :: () { x := 1; }\nhelper :: (a: s64) -> s64 { return a * 2; }\n", w);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg.Kind == .Complete  break;
+    }
+}
+
+main :: () {}
+END, alloc);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    expectEq(Workspace.errorCount(*h), cast(s64) 0);
+
+    total := Timing.total(*timer);
+    sum: s64 = 0;
+    for ns: timer.Ns {
+        expect(ns >= 0);
+        sum += ns;
+    }
+    expectEq(sum, total);
+    expect(Timing.ns(*timer, .Check) > 0);
+    expect(Timing.ns(*timer, .Run) > 0);
+    expect(Timing.ns(*timer, .Lex) > 0);
+    expect(Timing.ns(*timer, .Lower) > 0);
 }

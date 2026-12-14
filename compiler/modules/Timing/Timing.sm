@@ -1,0 +1,85 @@
+// Time per compiler phase (Apache 2.0 license, see LICENSE).
+//
+// A Timer measures the thread that drives the compilation. That thread is in one phase at a time.
+// enter charges the time since the last change to the current phase and starts the next one; leave
+// charges the time and goes back. A phase that runs inside another phase (a check in a #run, a load
+// in a check) is not counted twice, so the phases add up to the time since start. Worker threads give
+// their times to ThreadNs.
+
+#import "Core";
+OSClock :: #import "Clock"(impl = "OS");
+
+Phase :: enum u8 {
+    Other;   // the driver, and the work of no other phase
+    Load;
+    Lex;
+    Parse;
+    Check;
+    Lower;
+    Run;     // the interpreter of #run, without the compiler work that it starts
+    Codegen; // Seam IR to Lowered IR
+    Backend; // Lowered IR to object files
+    Link;    // the runtime object and the linker
+}
+
+PHASE_COUNT :: 10;
+
+Timer :: struct {
+    Ns:       [PHASE_COUNT] s64; // time of the driving thread in each phase
+    ThreadNs: [PHASE_COUNT] s64; // time of worker threads in each phase
+    Files:    s64;
+    Current:  Phase;
+    Mark:     s64;
+    Start:    s64;
+}
+
+// Starts t in .Other.
+start :: (t: *Timer) {
+    t.* = .{};
+    t.Start = OSClock.now();
+    t.Mark  = t.Start;
+}
+
+// Starts phase p and returns the phase before it, for leave. A null t does nothing.
+enter :: (t: *Timer, p: Phase) -> Phase {
+    if t == null  return .Other;
+    prev := t.Current;
+    charge(t);
+    t.Current = p;
+    return prev;
+}
+
+// Ends the phase of the last enter and goes back to prev.
+leave :: (t: *Timer, prev: Phase) {
+    if t == null  return;
+    charge(t);
+    t.Current = prev;
+}
+
+// The time since start. The current phase gets its time so far.
+total :: (t: *Timer) -> s64 {
+    charge(t);
+    return t.Mark - t.Start;
+}
+
+ns :: (t: *Timer, p: Phase) -> s64 {
+    return t.Ns[cast(s64) p];
+}
+
+threadNs :: (t: *Timer, p: Phase) -> s64 {
+    return t.ThreadNs[cast(s64) p];
+}
+
+// Adds the time of a worker thread to phase p.
+addThread :: (t: *Timer, p: Phase, nanoseconds: s64) {
+    if t == null  return;
+    t.ThreadNs[cast(s64) p] += nanoseconds;
+}
+
+#scope_file
+
+charge :: (t: *Timer) {
+    now := OSClock.now();
+    t.Ns[cast(s64) t.Current] += now - t.Mark;
+    t.Mark = now;
+}

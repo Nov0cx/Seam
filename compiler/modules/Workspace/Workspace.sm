@@ -16,7 +16,7 @@ Comptime :: #import "Comptime";
 Math     :: #import "Math";
 Strings  :: #import "Strings";
 Jobs     :: #import "Jobs";
-OSClock  :: #import "Clock"(impl = "OS");
+Timing   :: #import "Timing";
 
 #load "compiler.sm";
 
@@ -49,14 +49,8 @@ HostOptions :: struct {
     WarningsAsErrors: bool;
     ExpandSmi:        bool;       // expand a standalone .smi file
     ExplainCall:      string;     // record call resolution details for calls to this name
-    Timed:            bool;       // collect Host.Times
+    Timer:            *Timing.Timer; // null: no times
     Pool:             *Jobs.Pool; // worker threads of the checks; null: one thread
-}
-
-// Time per phase of all workspaces, in nanoseconds.
-HostTimes :: struct {
-    Check:   Check.Timings;
-    LowerNs: s64;
 }
 
 // All workspaces of one compiler run. Data lives in Allocator until destroy.
@@ -65,7 +59,6 @@ Host :: struct {
     Allocator:  Allocator;
     Fs:         Check.FsHooks;
     State:      Comptime.State;
-    Times:      HostTimes;       // when Opts.Timed
     Workspaces: [..] *Workspace; // Workspaces[Id - 1]
     BaseDir:    string;          // relative paths of addBuildFile start here
     // The .InterfaceInstance message that the last compilerWaitForMessage gave, for implementationsOf.
@@ -355,14 +348,11 @@ start :: (h: *Host, ws: *Workspace) {
             return;
         }
     }
-    t0: s64 = ifx h.Opts.Timed then OSClock.now() else 0;
+    prev := Timing.enter(h.Opts.Timer, .Lex);
     tokens := Lexer.tokenize(ws.Entry, *ws.Diags, parseAlloc);
-    t1: s64 = ifx h.Opts.Timed then OSClock.now() else 0;
+    _ := Timing.enter(h.Opts.Timer, .Parse);
     root := Parser.parseTokens(ws.Entry, tokens, *ws.Diags, parseAlloc);
-    if h.Opts.Timed {
-        h.Times.Check.LexNs += t1 - t0;
-        h.Times.Check.ParseNs += OSClock.now() - t1;
-    }
+    Timing.leave(h.Opts.Timer, prev);
     if ws.Diags.ErrorCount > 0 {
         ws.State = .Written;
         return;
@@ -380,8 +370,8 @@ start :: (h: *Host, ws: *Workspace) {
         ExplainCall             = ifx isDefault then h.Opts.ExplainCall else "",
         SourceAllocator         = h.Allocator,
         Pool                    = h.Opts.Pool,
+        Timer                   = h.Opts.Timer,
     };
-    if h.Opts.Timed  opts.Timings = *h.Times.Check;
     Comptime.installHooks(h.Fs, *opts, *h.State);
     ws.Session = Check.beginWithHooks(h.Fs, ws.Entry, root, *ws.Diags, h.Allocator, opts);
     for i: 1..<ws.Sources.Count  addSource(ws, ws.Sources[i]);
@@ -414,9 +404,9 @@ writeOutput :: (h: *Host, ws: *Workspace) {
     m: IR.Module;
     IR.init(*m, ws.Entry, a);
     defer IR.destroy(*m);
-    lowerStart: s64 = ifx h.Opts.Timed then OSClock.now() else 0;
+    prev := Timing.enter(h.Opts.Timer, .Lower);
     Lower.lowerFile(*m, ws.Checked, .{ FullPath = h.Opts.FullPath, Pool = h.Opts.Pool });
-    if h.Opts.Timed  h.Times.LowerNs += OSClock.now() - lowerStart;
+    Timing.leave(h.Opts.Timer, prev);
 
     // The syntax trees of the entry file are not needed after lowering.
     if ws.HasArena  arenaFree(*ws.ParseArena);

@@ -51,7 +51,7 @@ function Invoke-Bench {
             $s = "$line"
             if ($s -match '^timings \((\d+) files?\):') {
                 $fileCount = [int]$Matches[1]
-            } elseif ($s -match '^\s*(load|lex|parse|check|lower|#run|backend|llvm emit|llvm opt|llvm obj|runtime|link|total)\s+([0-9.]+)\s+ms') {
+            } elseif ($s -match '^\s*(load|lex|parse|check|lower|#run|backend|codegen|llvm emit|llvm opt|llvm obj|llvm|runtime|link|other|total)\s+([0-9.]+)\s+ms') {
                 $phase = $Matches[1]
                 $ms = [double]$Matches[2]
                 $sums[$phase] += $ms

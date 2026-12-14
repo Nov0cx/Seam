@@ -14,6 +14,7 @@ HM     :: #import "HashMap"(impl = "SwissSWAR");
 Strings :: #import "Strings";
 Jobs   :: #import "Jobs";
 OSClock :: #import "Clock"(impl = "OS");
+Timing :: #import "Timing";
 
 #load "path.sm";
 #load "warnings.sm";
@@ -48,17 +49,6 @@ ESCAPED_PERCENT :: cast(u8) 0x10;
 
 MAX_IMPORT_DEPTH :: 64;
 
-// Time per phase of the check, in nanoseconds. Each phase adds to it. CheckNs leaves out the
-// nested load, lex, parse and #run times.
-Timings :: struct {
-    Files:   s64; // files that #load, #import and the workspace add
-    LoadNs:  s64;
-    LexNs:   s64;
-    ParseNs: s64;
-    CheckNs: s64;
-    RunNs:   s64;
-}
-
 Options :: struct {
     ModulePaths:      [] string;
     LibraryPaths:     [] string;
@@ -74,7 +64,7 @@ Options :: struct {
     CheckAllImplementations: bool;
     ExpandSmi:               bool;
     ExplainCall:             string;
-    Timings:                 *Timings;  // null: no times
+    Timer:                   *Timing.Timer; // null: no times
     SourceAllocator:         Allocator; // where loaded and added source files live; empty: the CheckedFile
     Pool:                    *Jobs.Pool; // null: read, lex and parse on the checker thread
 }
@@ -582,7 +572,8 @@ destroy :: (out: *CheckedFile) {
 
 // Starts a check session with explicit FsHooks.
 beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags: *Diag.Diagnostics, allocator := context.Allocator, opts := Options.{}) -> *Session {
-    beginStart: s64 = ifx opts.Timings != null then OSClock.now() else 0;
+    prevPhase := Timing.enter(opts.Timer, .Check);
+    defer Timing.leave(opts.Timer, prevPhase);
     out := cast(*CheckedFile) alloc(sizeOf(CheckedFile), alignOf(CheckedFile), allocator);
     zeroBytes(cast(*u8) out, sizeOf(CheckedFile));
     out.ParentAllocator = allocator;
@@ -730,16 +721,15 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
         loadPreludeModules(c, file);
     }
     loadModule(c, rootMod, file, root, rootSchema, rootVals);
-    if opts.Timings != null  opts.Timings.CheckNs += OSClock.now() - beginStart;
     return c.Session;
 }
 
 // Finishes a check after step returns Done, frees transient checker state, and returns CheckedFile.
 finish :: (s: *Session) -> *CheckedFile {
     c := s.Checker;
-    t := c.Opts.Timings;
-    start: s64 = ifx t != null then OSClock.now() else 0;
-    nested: s64 = ifx t != null then nestedNs(t) else 0;
+    timer := c.Opts.Timer;
+    prevPhase := Timing.enter(timer, .Check);
+    defer Timing.leave(timer, prevPhase);
     out := c.Out;
     parent := out.ParentAllocator;
 
@@ -755,7 +745,6 @@ finish :: (s: *Session) -> *CheckedFile {
 
     arenaFree(*c.ScratchArena);
     free(c, sizeOf(Checker), parent);
-    if t != null  t.CheckNs += OSClock.now() - start - (nestedNs(t) - nested);
     return out;
 }
 
