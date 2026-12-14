@@ -5,6 +5,7 @@
 Source :: #import "Source";
 Target :: #import "Target";
 HM     :: #import "HashMap"(impl = "SwissSWAR");
+Thread :: #import "Thread";
 Strings :: #import "Strings";
 
 #load "s128.sm";
@@ -186,6 +187,10 @@ Table :: struct #no_copy {
     Arena:               Arena;
     Allocator:           Allocator;
     BitfieldRule:        Target.BitfieldRule;
+    // With Parallel, Lock guards the maps, the lists and the arena: the procedures that make types
+    // can run on more than one thread.
+    Lock:                Thread.Mutex;
+    Parallel:            bool;
 
     // Built-in runtime reflection / Any types (created per compilation).
     TTypeInfoTag:        *Type;
@@ -337,6 +342,8 @@ destroy :: (t: *Table) {
 }
 
 pointerTo :: (t: *Table, elem: *Type) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     existing, ok := HM.get(t.Pointers, elem);
     if ok  return existing;
     p := newType(t, .{
@@ -351,6 +358,8 @@ pointerTo :: (t: *Table, elem: *Type) -> *Type {
 }
 
 relativePointerTo :: (t: *Table, elem: *Type, offsetType: *Type) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     byOffset, hasElem := HM.get(t.RelPtrs, elem);
     if hasElem {
         existing, ok := HM.get(byOffset, offsetType);
@@ -373,6 +382,8 @@ relativePointerTo :: (t: *Table, elem: *Type, offsetType: *Type) -> *Type {
 }
 
 sliceOf :: (t: *Table, elem: *Type) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     existing, ok := HM.get(t.Slices, elem);
     if ok  return existing;
     s := newType(t, .{
@@ -387,6 +398,8 @@ sliceOf :: (t: *Table, elem: *Type) -> *Type {
 }
 
 dynArrayOf :: (t: *Table, elem: *Type) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     existing, ok := HM.get(t.DynArrays, elem);
     if ok  return existing;
     d := newType(t, .{
@@ -402,6 +415,8 @@ dynArrayOf :: (t: *Table, elem: *Type) -> *Type {
 
 // The size of elem must be known.
 arrayOf :: (t: *Table, elem: *Type, length: s64) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     byLen, hasElem := HM.get(t.Arrays, elem);
     if hasElem {
         existing, ok := HM.get(byLen, length);
@@ -423,6 +438,8 @@ arrayOf :: (t: *Table, elem: *Type, length: s64) -> *Type {
 }
 
 procType :: (t: *Table, params: [] *Type, results: [] *Type, isVariadic := false, cCall := false, cVariadic := false) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     flags: u64 = (ifx isVariadic then cast(u64) 1 else 0) | (ifx cCall then cast(u64) 2 else 0) | (ifx cVariadic then cast(u64) 4 else 0);
     hash := hashTypeList(hashTypeList(mixHash(0, flags), params), results);
     first, found := HM.get(t.ProcIndex, hash);
@@ -453,6 +470,8 @@ procType :: (t: *Table, params: [] *Type, results: [] *Type, isVariadic := false
 }
 
 tuple :: (t: *Table, elems: [] *Type) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     hash := hashTypeList(0, elems);
     first, found := HM.get(t.TupleIndex, hash);
     i := ifx found then first else -1;
@@ -474,6 +493,8 @@ tuple :: (t: *Table, elems: [] *Type) -> *Type {
 
 // A new struct type. Call setFields when the field types are known.
 newStruct :: (t: *Table, name: string) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     return newType(t, .{ Kind = .Struct, Name = name });
 }
 
@@ -532,6 +553,8 @@ hasBitfields :: (s: *Type) -> bool {
 
 // A new union type. Call setUnionFields when the field types are known.
 newUnion :: (t: *Table, name: string) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     return newType(t, .{ Kind = .Union, Name = name });
 }
 
@@ -553,6 +576,8 @@ setUnionFields :: (u: *Type, fields: [] Field) {
 }
 
 newEnum :: (t: *Table, name: string, backing: *Type, members: [] EnumMember, isFlags := false) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     return newType(t, .{
         Kind     = .Enum,
         Name     = name,
@@ -566,6 +591,8 @@ newEnum :: (t: *Table, name: string, backing: *Type, members: [] EnumMember, isF
 }
 
 newDistinct :: (t: *Table, name: string, base: *Type) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
     u := underlying(base);
     return newType(t, .{
         Kind     = .Distinct,
@@ -1069,6 +1096,14 @@ runtimeStruct :: (t: *Table, name: string, fields: [] Field) -> *Type {
     s := newStruct(t, name);
     setFields(s, cloneFields(t, fields), t.BitfieldRule);
     return s;
+}
+
+lockTable :: (t: *Table) {
+    if t.Parallel  Thread.mutexLock(*t.Lock);
+}
+
+unlockTable :: (t: *Table) {
+    if t.Parallel  Thread.mutexUnlock(*t.Lock);
 }
 
 newType :: (t: *Table, value: Type) -> *Type {
