@@ -1,21 +1,19 @@
 // Parse prefetch (Apache 2.0 license, see LICENSE).
 //
-// With a job pool (Options.Pool) the checker reads, lexes and parses the files that a file loads or
-// imports on worker threads, before the checker needs them. A job gets its own arena and its own
-// diagnostics. The checker takes the result at the point where it would have parsed the file, and
-// appends the diagnostics of the job there, so the diagnostics are the same as without the pool.
-// The arena of a job lives as long as the CheckedFile.
+// With a job pool (Options.Pool) the checker reads the files that a file loads or imports into the
+// source allocator, as without the pool, and worker threads lex and parse them before the checker
+// needs them. Diagnostics point to the files after the CheckedFile is freed. A job gets its own arena
+// for the tokens, the tree and its diagnostics; the arena lives as long as the CheckedFile. The
+// checker takes the result at the point where it would have parsed the file, and appends the
+// diagnostics of the job there, so the diagnostics are the same as without the pool.
 
 ParseJob :: struct {
     Job:      Jobs.Job;
     Group:    Jobs.Group;
-    Fs:       FsHooks;
-    Path:     string;       // in Arena
-    Arena:    Arena;        // the file, tokens, tree and diagnostics of the job
-    File:     *Source.SourceFile;
+    Arena:    Arena;        // the tokens, tree and diagnostics of the job
+    File:     *Source.SourceFile; // in the source allocator of the checker
     Root:     *Ast.File;
     Diags:    Diag.Diagnostics;
-    ReadOk:   bool;
     Timed:    bool;
     LoadNs:   s64;
     LexNs:    s64;
@@ -24,7 +22,8 @@ ParseJob :: struct {
     Taken:    bool;         // the checker took the tree; a module instance needs a tree of its own, so the next parse of the file is made by the checker
 }
 
-// Queues the read, lex and parse of path when the pool is on and the file is not queued yet.
+// Reads path and queues its lex and parse when the pool is on and the file is not queued yet. A file
+// that cannot be read is not queued: the checker reads it again and reports the error.
 prefetchSource :: (c: *Checker, path: string) {
     pool := c.Opts.Pool;
     if pool == null || pool.Threads.Count == 0 || path.Count == 0  return;
@@ -32,14 +31,18 @@ prefetchSource :: (c: *Checker, path: string) {
     if HM.contains(c.Prefetched, canon) || HM.contains(c.SourceFiles, canon)  return;
     if !fsIsRegularFile(c.Fs, path)  return;
 
+    timed := c.Opts.Timings != null;
+    t0: s64 = ifx timed then OSClock.now() else 0;
+    file, ok := fsLoadSource(c.Fs, path, c.SourceAlloc);
+    if !ok  return;
+
     job := cast(*ParseJob) alloc(sizeOf(ParseJob), alignOf(ParseJob), c.OutAlloc);
     zeroBytes(cast(*u8) job, sizeOf(ParseJob));
     arenaInit(*job.Arena, 64 * KiB, HEAP);
-    a := arenaAllocator(*job.Arena);
-    job.Fs    = c.Fs;
-    job.Path  = Strings.clone(path, a);
-    job.Timed = c.Opts.Timings != null;
-    Diag.init(*job.Diags, a);
+    job.File  = file;
+    job.Timed = timed;
+    if timed  job.LoadNs = OSClock.now() - t0;
+    Diag.init(*job.Diags, arenaAllocator(*job.Arena));
     arrayAdd(*c.Out.ParseJobs, job);
     HM.set(c.Prefetched, canon, job);
     Jobs.submit(pool, *job.Group, *job.Job, parseJobRun, job);
@@ -86,7 +89,7 @@ prefetchDirectives :: (c: *Checker, stmts: [] *Ast.Node) {
 }
 
 // The prefetched file for canon, when there is one: waits for its job. Returns false for a file that
-// was not queued. The file is null when the job could not read it.
+// was not queued.
 takePrefetched :: (c: *Checker, canon: string) -> *ParseJob, bool {
     job, found := HM.get(c.Prefetched, canon);
     if !found  return null, false;
@@ -125,18 +128,12 @@ parseJobRun :: (data: *void) {
     job := cast(*ParseJob) data;
     a := arenaAllocator(*job.Arena);
     t0: s64 = ifx job.Timed then OSClock.now() else 0;
-    file, ok := fsLoadSource(job.Fs, job.Path, a);
-    job.ReadOk = ok;
-    if !ok  return;
-    job.File = file;
+    tokens := Lexer.tokenize(job.File, *job.Diags, a);
     t1: s64 = ifx job.Timed then OSClock.now() else 0;
-    tokens := Lexer.tokenize(file, *job.Diags, a);
-    t2: s64 = ifx job.Timed then OSClock.now() else 0;
-    job.Root = Parser.parseTokens(file, tokens, *job.Diags, a);
+    job.Root = Parser.parseTokens(job.File, tokens, *job.Diags, a);
     if job.Timed {
-        job.LoadNs  = t1 - t0;
-        job.LexNs   = t2 - t1;
-        job.ParseNs = OSClock.now() - t2;
+        job.LexNs   = t1 - t0;
+        job.ParseNs = OSClock.now() - t1;
     }
 }
 

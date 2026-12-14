@@ -80,9 +80,21 @@ jobsWrite :: (dir: string, name: string, text: string) {
     expectEq(OSFS.writeEntireFile(aprint(TEMP, "%/%", dir, name), cast([] u8) text), .None);
 }
 
+jobsFillFreedChunks :: () {
+    SIZE :: 64 * KiB + 32;
+    blocks: [64] *void;
+    for * blocks {
+        it.* = alloc(SIZE, 16, HEAP);
+        bytes := (cast(*u8) it.*)[0..<SIZE];
+        for * bytes  it.* = 0xA5;
+    }
+    for blocks  free(it, SIZE, HEAP);
+}
+
 // The diagnostics of one compile of the program in dir/main.sm, with a pool of the given size
-// (1: no pool).
-jobsDiagnostics :: (dir: string, jobs: s64) -> string {
+// (1: no pool). With reuseFreed, heap blocks of the size of a parse job chunk are filled before the
+// diagnostics are written, so a diagnostic that points into freed job memory reads other bytes.
+jobsDiagnostics :: (dir: string, jobs: s64, reuseFreed := false) -> string {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -101,6 +113,7 @@ jobsDiagnostics :: (dir: string, jobs: s64) -> string {
     def := Workspace.addDefault(*h, file);
     Workspace.runUntil(*h, def, .Checked);
     Workspace.completeAll(*h);
+    if reuseFreed  jobsFillFreedChunks();
     diags: Diag.Diagnostics;
     Diag.init(*diags, alloc);
     Workspace.writeDiagnostics(*h, *diags);
@@ -122,6 +135,26 @@ jobsPrefetchKeepsDiagnostics :: () @test {
     expect(one.Count > 0);
     for jobs: [3] s64.[ 2, 4, 8 ] {
         many := jobsDiagnostics(dir, jobs);
+        if many != one  print("jobs %:\n%\nexpected:\n%\n", jobs, many, one);
+        expectEq(many, one);
+    }
+}
+
+// A workspace of #run code frees its check before the host writes the diagnostics. A warning in a
+// prefetched file of that workspace still names its file.
+jobsPrefetchDiagnosticsOutliveWorkspace :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("prefetch-ws");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", "#import \"Compiler\";\n#run { w := compilerCreateWorkspace(\"app\"); addBuildFile(\"app.sm\", w); }\n");
+    jobsWrite(dir, "app.sm", "#load \"a.sm\";\n#load \"b.sm\";\nmain :: () {}\n");
+    jobsWrite(dir, "a.sm", "point :: () {}\nPoint :: struct { X: s64; }\n");
+    jobsWrite(dir, "b.sm", "size :: () {}\nSize :: struct { W: s64; }\n");
+    one := jobsDiagnostics(dir, 1);
+    expect(Strings.contains(one, "a.sm"));
+    expect(Strings.contains(one, "b.sm"));
+    for jobs: [2] s64.[ 2, 4 ] {
+        many := jobsDiagnostics(dir, jobs, reuseFreed = true);
         if many != one  print("jobs %:\n%\nexpected:\n%\n", jobs, many, one);
         expectEq(many, one);
     }

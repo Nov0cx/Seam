@@ -287,8 +287,8 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [ ] Multi-threaded compilation (using `Thread` and per-work-unit arenas):
   - [x] Worker thread pool with `-jobs N` (defaults to host core count; `-jobs 1` runs single-threaded)
     - `compiler/modules/Jobs`: `Pool`, `Group`, `submit`, `wait`, `forEach`. A job runs with the `HEAP` allocator and takes memory from the arena of its work unit. `-jobs N` above the core count prints a warning. `test-suite` takes `-jobs` too
-  - [x] Parallel file reading, lexing and parsing per file
-    - The checker queues the files that a file `#load`s or `#import`s (and the Prelude) before it needs them. A job reads, lexes and parses into its own arena and diagnostics; the checker takes the result where it parsed before and appends the diagnostics there
+  - [x] Parallel lexing and parsing per file
+    - The checker reads the files that a file `#load`s or `#import`s (and the Prelude) into its source allocator and queues them before it needs them. A job lexes and parses into its own arena and diagnostics; the checker takes the result where it parsed before and appends the diagnostics there. The files stay in the source allocator because the diagnostics of a workspace point to them after its check is freed (unit test `jobsPrefetchDiagnosticsOutliveWorkspace`)
   - [ ] Parallel checking of independent procedure bodies and parallel lowering to Seam IR
     - Not done. The checker tasks share the type table, the entity tables, `Out` and the diagnostics, and the lowerer numbers strings, aggregates and type info globals by first use. Both need locks and a canonical numbering as `Codegen` has now (`compiler/modules/Codegen/canon.sm`)
   - [x] Parallel backend code generation per module or procedure batch
@@ -299,6 +299,14 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
     - `-keep-ll` writes the whole module as one text, the same for each `-jobs`. Unit tests `jobsPrefetchKeepsDiagnostics` and `jobsBuildKeepsText`; the `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2 and 8
   - [x] Thread-safety tests under the thread sanitizer (`-sanitize thread` on Linux)
     - `tests/run/jobs_pool.sm` (`// suite: tsan`) and `tools/tsan_compiler.sh` (Thor task `tsan compiler`): the compiler built with the thread sanitizer compiles itself with `-jobs 8 -part-procs 4`, no report
+- [ ] Compiler self-build in less than 1 s (debug output, `seam build compiler/Build.sm`, release compiler, 148 files):
+  - Start: `-jobs 1` 4.0 s, `-jobs 12` 2.1 to 2.7 s. A debug compiler takes 8.8 s with `-jobs 1`. With `-jobs 1`: lex and parse 0.05 s, lower 0.18 s, codegen 0.13 s, llvm emit 0.31 s, llvm obj 1.9 s, link 0.3 s, check and the build metaprogram about 1 s
+  - [x] Multi-threaded self-build: a build of the compiler with `-jobs` above 1 stopped with an access violation after the link. The diagnostics of the workspace pointed to source files in the freed arenas of the parse jobs
+  - [ ] Correct `-timings` for build metaprograms: the `check` row is negative and the number format does not handle negative values; `#run` includes the phases of the workspaces that it builds, so the phases add up to more than the wall time. Show check and the interpreter time of the metaprogram as separate rows
+  - [ ] LLVM object time: find the cost per procedure with LLVM `-time-passes` (FastISel fallbacks to SelectionDAG, CodeView debug info, size of the emitted IR). With `-jobs 12`, llvm obj adds up to 3.6 s of thread time, against 1.9 s on one thread
+  - [ ] Profile the checker (about 1 s) and remove the hot spots before the parallel checking of procedure bodies
+  - [ ] Link time (0.3 s, up to 0.8 s with `-jobs 12`): linker and PDB options
+  - Then the incremental build cache (below) for rebuilds, and the Seam backend (stage E) for debug builds without LLVM
 - [x] Remove C runtime and `libc` dependencies where possible (macOS keeps `libSystem` because it has no stable syscall ABI; the compiler binary still links `libLLVM` and `libffi` until stage E replaces them):
   - [x] Replace `runtime/seam_runtime.c` with Seam runtime code in `compiler/modules/Runtime/` (traps, string compare; no C runtime source in the self-hosted compiler)
   - [x] Windows: drop `libc` / CRT from Seam programs (use Win32 system DLLs, with `kernel32` `HeapAlloc` / `HeapReAlloc` / `HeapFree` until the native heap allocator replaces it)
