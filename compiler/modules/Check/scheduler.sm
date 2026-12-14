@@ -43,6 +43,7 @@ Task :: struct {
     Kind:       TaskKind;
     Done:       bool;
     InQueue:    bool;
+    Listed:     bool; // in WaitingDecls or WaitingProcs of the checker
     Waiting:    WaitInfo;
     Entity:     *Entity;
     ProcInfo:   *ProcInfo;
@@ -123,6 +124,7 @@ newTask :: (c: *Checker, kind: TaskKind) -> *Task {
     t.Id   = c.Tasks.Count;
     t.Kind = kind;
     arrayAdd(*c.Tasks, t);
+    if isProducerTask(kind)  arrayAdd(*c.Producers, t);
     return t;
 }
 
@@ -228,6 +230,10 @@ yieldModuleMember :: (c: *Checker, mod: *Module, name: string) {
 
 parkTask :: (c: *Checker, t: *Task, w: WaitInfo) {
     t.Waiting = w;
+    if !t.Listed {
+        t.Listed = true;
+        insertById(ifx t.Kind == .ProcBody then *c.WaitingProcs else *c.WaitingDecls, t);
+    }
     if w.Kind == {
         case .None;
         case .Entity;
@@ -420,11 +426,43 @@ recordTypechecked :: (c: *Checker, e: *Entity) {
     }
 }
 
+// Adds t to list, which is in the order of Id.
+insertById :: (list: *[..] *Task, t: *Task) {
+    arrayAdd(list, t);
+    i := list.*.Count - 1;
+    for i > 0 && list.*[i - 1].Id > t.Id {
+        list.*[i] = list.*[i - 1];
+        i -= 1;
+    }
+    list.*[i] = t;
+}
+
+// The tasks of list that wait: parked, not queued and not done, in the order of Id. Removes the others.
+waitingIn :: (list: *[..] *Task) -> [] *Task {
+    n := 0;
+    for t: list.* {
+        if t.Done || t.InQueue {
+            t.Listed = false;
+            continue;
+        }
+        list.*[n] = t;
+        n += 1;
+    }
+    list.*.Count = n;
+    return list.*[0..<n];
+}
+
+// The waiting task with the least Id of the two lists, or null.
+earlier :: (a: [] *Task, b: [] *Task) -> *Task {
+    if a.Count == 0  return ifx b.Count > 0 then b[0] else null;
+    if b.Count == 0 || a[0].Id < b[0].Id  return a[0];
+    return b[0];
+}
+
 hasProducerWaitingForContext :: (c: *Checker) -> bool {
     if c.OpenProducers == 0  return false;
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue && isProducerTask(t.Kind) &&
-           t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType {
+    for t: waitingIn(*c.WaitingDecls) {
+        if isProducerTask(t.Kind) && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType {
             return true;
         }
     }
@@ -433,33 +471,28 @@ hasProducerWaitingForContext :: (c: *Checker) -> bool {
 
 hasProducerWaitingForBody :: (c: *Checker) -> bool {
     if c.OpenProducers == 0  return false;
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue && isProducerTask(t.Kind) && waitsForBody(c, t) {
-            return true;
-        }
+    for t: waitingIn(*c.WaitingDecls) {
+        if isProducerTask(t.Kind) && waitsForBody(c, t)  return true;
     }
     return false;
 }
 
 hasWaitingDeclTask :: (c: *Checker) -> bool {
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue && t.Kind != .ProcBody && !waitsForBody(c, t)  return true;
+    for t: waitingIn(*c.WaitingDecls) {
+        if !waitsForBody(c, t)  return true;
     }
     return false;
 }
 
 hasAnyWaitingTask :: (c: *Checker) -> bool {
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue  return true;
-    }
-    return false;
+    return waitingIn(*c.WaitingDecls).Count > 0 || waitingIn(*c.WaitingProcs).Count > 0;
 }
 
 breakDeclStall :: (c: *Checker) -> bool {
     earliest: *Task;
     earliestProducer: *Task;
-    for t: c.Tasks {
-        if t.Done || t.InQueue || t.Kind == .ProcBody || waitsForBody(c, t)  continue;
+    for t: waitingIn(*c.WaitingDecls) {
+        if waitsForBody(c, t)  continue;
         if !c.Out.ContextType.Complete && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType  continue;
         if earliest == null  earliest = t;
         if earliestProducer == null && isProducerTask(t.Kind) {
@@ -482,8 +515,8 @@ breakDeclStall :: (c: *Checker) -> bool {
         return true;
     }
 
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue && t.Kind == .TopDecl && t.Waiting.Kind == .Entity {
+    for t: waitingIn(*c.WaitingDecls) {
+        if t.Kind == .TopDecl && t.Waiting.Kind == .Entity {
             cycleTask := findEntityCycle(c, t);
             if cycleTask != null {
                 reportEntityCycle(c, cycleTask);
@@ -498,26 +531,39 @@ breakDeclStall :: (c: *Checker) -> bool {
 
 breakAnyStall :: (c: *Checker) -> bool {
     if unblockProducers(c)  return true;
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue && t.Waiting.Kind == .ProcBody {
-            runTask(c, t, finalPass = true);
-            return true;
-        }
+    first := earlier(firstWaitingForBody(waitingIn(*c.WaitingDecls)), firstWaitingForBody(waitingIn(*c.WaitingProcs)));
+    if first != null {
+        runTask(c, first, finalPass = true);
+        return true;
     }
     if breakDeclStall(c)  return true;
-    for t: c.Tasks {
-        if !t.Done && !t.InQueue {
-            runTask(c, t, finalPass = true);
-            return true;
-        }
+    first = earlier(waitingIn(*c.WaitingDecls), waitingIn(*c.WaitingProcs));
+    if first != null {
+        runTask(c, first, finalPass = true);
+        return true;
     }
     return false;
 }
 
+// The tasks of list from the first one that waits for a procedure body, or none.
+firstWaitingForBody :: (list: [] *Task) -> [] *Task {
+    for t, i: list {
+        if t.Waiting.Kind == .ProcBody  return list[i..<list.Count];
+    }
+    empty: [] *Task;
+    return empty;
+}
+
 unblockProducers :: (c: *Checker) -> bool {
     if c.ProducersBlocked || c.OpenProducers == 0  return false;
-    for t: c.Tasks {
-        if t.Done || !isProducerTask(t.Kind)  continue;
+    n := 0;
+    for t: c.Producers {
+        if t.Done  continue;
+        c.Producers[n] = t;
+        n += 1;
+    }
+    c.Producers.Count = n;
+    for t: c.Producers {
         isCtxWait := t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType;
         if t.InQueue || (t.Waiting.Kind != .NameInScope && t.Waiting.Kind != .ModuleMember && !waitsForBody(c, t) && !isCtxWait) {
             return false;
