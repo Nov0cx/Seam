@@ -497,6 +497,7 @@ Checker :: struct #no_copy {
     ActiveEntity:     *Entity;
     ActiveTypes:      [..] *Types.Type;
     Speculative:      s64;
+    Trials:           s64; // depth of trials whose diagnostics are dropped (beginTrial)
     InPolySig:        bool;
     PolyStructDepth:  s64;
     PolyStructOrigins: *HM.Map(*Types.Type, PolyStructOrigin);
@@ -887,8 +888,17 @@ attachOriginNotes :: (c: *Checker, fromIndex: s64, origin: *Origin) {
 
 checkError :: (c: *Checker, span: Source.Span, format: string, args: ..Any) #cold {
     if c.Yielded  return;
+    if dropsErrors(c) {
+        Diag.add(c.Diags, .Error, c.File, span, "");
+        return;
+    }
     Diag.error(c.Diags, c.File, span, format, ..args);
     emitOriginNotes(c, c.Origin);
+}
+
+// True in a trial whose diagnostics are dropped: an error counts, but its message is not used.
+dropsErrors :: (c: *Checker) -> bool {
+    return c.Trials > 0 && c.Opts.ExplainCall.Count == 0;
 }
 
 typeName :: (t: *Types.Type) -> string {
@@ -898,6 +908,10 @@ typeName :: (t: *Types.Type) -> string {
 
 mismatch :: (c: *Checker, span: Source.Span, got: *Types.Type, want: *Types.Type) #cold {
     if got.Kind == .Invalid || want.Kind == .Invalid  return;
+    if dropsErrors(c) {
+        checkError(c, span, "");
+        return;
+    }
     gotName := typeName(got);
     wantName := typeName(want);
     if gotName != wantName {
