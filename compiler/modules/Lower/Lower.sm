@@ -31,7 +31,6 @@ lowerFile :: (m: *IR.Module, checked: *Check.CheckedFile, opts := Options.{}) {
     l := makeLowerer(m, checked, opts);
     defer destroyLowerer(*l);
 
-    initNames(*l);
     // Every procedure, foreign procedure and global first, in the order of the checker, so that
     // the names and the IR order do not depend on the order of use. The Memory module gives only
     // what the program uses.
@@ -73,7 +72,6 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
     l := makeLowerer(m, checked, opts);
     defer destroyLowerer(*l);
     l.Lazy = true;
-    initNames(*l);
     for lib: checked.Libraries {
         arrayAdd(*m.Libraries, IR.Library.{ Name = lib.Name, System = lib.System });
     }
@@ -248,8 +246,7 @@ Lowerer :: struct {
     // Values and addresses computed before an operator call that uses the nodes again.
     Precomputed:     *HM.Map(*Ast.Node, IR.Value);
     PrecomputedAddr: *HM.Map(*Ast.Node, IR.Value);
-    // The name of each procedure literal, and the names in use.
-    Names:           *HM.Map(*Ast.ProcLit, string);
+    // The names of procedures in use.
     UsedNames:       *HM.Map(string, s64);
     // lowerRun: lower only what is reachable; Missing is the first procedure whose body is not checked.
     Lazy:            bool;
@@ -280,7 +277,6 @@ makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lo
     l.TypeInfos     = HM.create(*Types.Type, IR.Global, 16, a);
     l.IfaceInfos    = HM.create(*Check.InterfaceInfo, IR.Global, 4, a);
     l.InstanceInfos = HM.create(*Check.InstanceInfo, IR.Global, 4, a);
-    l.Names         = HM.create(*Ast.ProcLit, string, 64, a);
     l.UsedNames     = HM.create(string, s64, 64, a);
     l.RunRoots      = HM.create(*Check.RunData, IR.Global, 4, a);
     l.RunBlocks     = HM.create(*Check.RunData, [] IR.Global, 4, a);
@@ -471,7 +467,7 @@ runConstData :: (l: *Lowerer, b: Check.RunBlock, globals: [] IR.Global) -> *IR.C
 // Base IR name of a procedure before deduplication.
 procBaseName :: (l: *Lowerer, info: *Check.ProcInfo) -> string {
     if info.InstanceName.Count > 0  return info.InstanceName;
-    name, ok := HM.get(l.Names, info.Lit);
+    name, ok := HM.get(l.Checked.ProcNames, info.Lit);
     if !ok  name = "lit";
     if info.Module != null && !info.Module.IsRoot {
         lockShared(l);
@@ -614,19 +610,6 @@ lowerWorker :: (index: s64, data: *void) {
         item := w.Sh.Worklist[i];
         unlockShared(w);
         lowerProc(w, item.P, item.Info);
-    }
-}
-
-// The name of each procedure literal: the name of its declaration.
-initNames :: (l: *Lowerer) {
-    slot: s64 = 0;
-    for true {
-        _, ep, ok := HM.nextEntry(l.Checked.Defs, *slot);
-        if !ok  break;
-        e := ep.*;
-        if e.Kind != .Proc || e.ProcLit == null  continue;
-        isDef := e.Decl != null && e.Index < e.Decl.Values.Count && e.Decl.Values[e.Index] == *e.ProcLit.Base;
-        if isDef || !HM.contains(l.Names, e.ProcLit)  HM.set(l.Names, e.ProcLit, e.Name);
     }
 }
 
