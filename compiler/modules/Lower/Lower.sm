@@ -9,15 +9,19 @@ Check  :: #import "Check";
 IR     :: #import "IR";
 HM     :: #import "HashMap"(impl = "SwissSWAR");
 Strings :: #import "Strings";
+Jobs    :: #import "Jobs";
+Thread  :: #import "Thread";
 
 #load "stmt.sm";
 #load "expr.sm";
 #load "call.sm";
 #load "const.sm";
+#load "canon.sm";
 
 Options :: struct {
     // The absolute form of a file path, for #caller_location. Null: the path as it is.
     FullPath: (path: string, allocator: Allocator) -> string;
+    Pool:     *Jobs.Pool; // worker threads for the procedure bodies of lowerFile; null: one thread
 }
 
 // Lowers a checked program without errors into m. m must be initialized and empty.
@@ -25,6 +29,7 @@ lowerFile :: (m: *IR.Module, checked: *Check.CheckedFile, opts := Options.{}) {
     mark := tempMark();
     defer tempRewind(mark);
     l := makeLowerer(m, checked, opts);
+    defer destroyLowerer(*l);
 
     initNames(*l);
     // Every procedure, foreign procedure and global first, in the order of the checker, so that
@@ -43,7 +48,10 @@ lowerFile :: (m: *IR.Module, checked: *Check.CheckedFile, opts := Options.{}) {
         if !isImplicit(e.Module)  globalRef(*l, e);
     }
     addDefaultContext(*l);
+    l.Sh.Base       = countsOf(m);
+    l.Sh.DeferNames = true;
     lowerWorklist(*l);
+    canonicalize(*l);
 }
 
 // The module of a #run. Ref is a procedure __run(out: *result), or __run() for a void result.
@@ -63,6 +71,7 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
     mark := tempMark();
     defer tempRewind(mark);
     l := makeLowerer(m, checked, opts);
+    defer destroyLowerer(*l);
     l.Lazy = true;
     initNames(*l);
     for lib: checked.Libraries {
@@ -71,7 +80,7 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
     addDefaultContext(*l);
 
     body, bodyRef := IR.makeProc(m, "__run_body", run.Info.Type);
-    arrayAdd(*l.Worklist, Work.{ P = body, Info = run.Info });
+    arrayAdd(*l.Sh.Worklist, Work.{ P = body, Info = run.Info });
     ref := bodyRef;
     if run.Modify != null {
         ref = addModifyWrapper(*l, run, bodyRef);
@@ -97,6 +106,7 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
         ref = wr;
     }
     lowerWorklist(*l);
+    resolveInlines(*l);
 
     r: RunModule;
     r.Ref     = ref;
@@ -123,7 +133,7 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
         r.TypeInfos[cast(s64) g.*] = t;
     }
     r.TypeInfoData = newArray(m.Globals.Count, bool, m.Alloc);
-    for g: l.TypeInfoData {
+    for g: l.Sh.TypeInfoData {
         r.TypeInfoData[cast(s64) g] = true;
     }
     return r;
@@ -179,16 +189,40 @@ ByRefParam :: struct {
     Index: s64;
 }
 
-// The lowerer state lives in TEMP.
+// An inline scope whose callee had no procedure yet when the scope was made.
+PendingInline :: struct {
+    Info: *IR.InlineInfo;
+    Lit:  *Ast.ProcLit;
+}
+
+// The state that all workers of one module share. With Parallel, Lock guards the registries of
+// Lowerer, the worklist, the arrays of the module and the type table.
+Shared :: struct {
+    Lock:         Thread.Mutex;
+    Parallel:     bool;
+    Arena:        Arena;     // the registries
+    Alloc:        Allocator;
+    Worklist:     [..] Work; // procedures made, in the order of their first use
+    Next:         s64;       // the next entry of Worklist for a worker
+    TypeInfoData: [..] IR.Global; // the arrays that TypeInfo globals point to
+    Inlines:      [..] PendingInline;
+    // procRef gives a procedure its base name; canonicalize makes the names unique.
+    DeferNames:   bool;
+    Base:         Counts;    // the module before lowerWorklist
+}
+
+// The registries live in Sh.Arena; the state of the current procedure lives in TEMP of the thread.
 Lowerer :: struct {
     M:               *IR.Module;
     Checked:         *Check.CheckedFile;
     Opts:            Options;
+    Sh:              *Shared;
+    Depth:           s64;       // locks of Sh.Lock that this worker holds
+    Alloc:           Allocator; // the procedure bodies of this worker
     ProcRefs:        *HM.Map(*Ast.ProcLit, IR.ProcRef);
     Globals:         *HM.Map(*Check.Entity, IR.Global);
     Strings:         *HM.Map(string, IR.StringRef);
     TypeInfos:       *HM.Map(*Types.Type, IR.Global);
-    TypeInfoData:    [..] IR.Global; // the arrays that TypeInfo globals point to
     IfaceInfos:      *HM.Map(*Check.InterfaceInfo, IR.Global); // TypeInfoInterface globals
     InstanceInfos:   *HM.Map(*Check.InstanceInfo, IR.Global);  // TypeInfoInterfaceInstance globals
     // State of the current procedure.
@@ -214,8 +248,7 @@ Lowerer :: struct {
     // Values and addresses computed before an operator call that uses the nodes again.
     Precomputed:     *HM.Map(*Ast.Node, IR.Value);
     PrecomputedAddr: *HM.Map(*Ast.Node, IR.Value);
-    // Procedures made but not lowered yet, and their names.
-    Worklist:        [..] Work;
+    // The name of each procedure literal, and the names in use.
     Names:           *HM.Map(*Ast.ProcLit, string);
     UsedNames:       *HM.Map(string, s64);
     // lowerRun: lower only what is reachable; Missing is the first procedure whose body is not checked.
@@ -229,33 +262,73 @@ Lowerer :: struct {
 makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lowerer {
     m.ContextPtr = Types.pointerTo(*checked.Table, checked.ContextType);
     l: Lowerer;
-    l.M               = m;
-    l.Checked         = checked;
-    l.Opts            = opts;
-    l.ProcRefs        = HM.create(*Ast.ProcLit, IR.ProcRef, 64, TEMP);
-    l.Globals         = HM.create(*Check.Entity, IR.Global, 32, TEMP);
-    l.Strings         = HM.create(string, IR.StringRef, 32, TEMP);
-    l.TypeInfos       = HM.create(*Types.Type, IR.Global, 16, TEMP);
-    l.IfaceInfos      = HM.create(*Check.InterfaceInfo, IR.Global, 4, TEMP);
-    l.InstanceInfos   = HM.create(*Check.InstanceInfo, IR.Global, 4, TEMP);
+    l.M       = m;
+    l.Checked = checked;
+    l.Opts    = opts;
+    l.Alloc   = m.Alloc;
+    sh := new(Shared, HEAP);
+    arenaInit(*sh.Arena, 64 * KiB, HEAP);
+    a := arenaAllocator(*sh.Arena);
+    sh.Alloc                  = a;
+    sh.Worklist.Allocator     = a;
+    sh.TypeInfoData.Allocator = a;
+    sh.Inlines.Allocator      = a;
+    l.Sh = sh;
+    l.ProcRefs      = HM.create(*Ast.ProcLit, IR.ProcRef, 64, a);
+    l.Globals       = HM.create(*Check.Entity, IR.Global, 32, a);
+    l.Strings       = HM.create(string, IR.StringRef, 32, a);
+    l.TypeInfos     = HM.create(*Types.Type, IR.Global, 16, a);
+    l.IfaceInfos    = HM.create(*Check.InterfaceInfo, IR.Global, 4, a);
+    l.InstanceInfos = HM.create(*Check.InstanceInfo, IR.Global, 4, a);
+    l.Names         = HM.create(*Ast.ProcLit, string, 64, a);
+    l.UsedNames     = HM.create(string, s64, 64, a);
+    l.RunRoots      = HM.create(*Check.RunData, IR.Global, 4, a);
+    l.RunBlocks     = HM.create(*Check.RunData, [] IR.Global, 4, a);
+    initProcState(*l);
+    return l;
+}
+
+destroyLowerer :: (l: *Lowerer) {
+    arenaFree(*l.Sh.Arena);
+    free(l.Sh, sizeOf(Shared), HEAP);
+    l.Sh = null;
+}
+
+// The state of the current procedure, in TEMP of the calling thread.
+initProcState :: (l: *Lowerer) {
     l.Slots           = HM.create(*Check.Entity, IR.Slot, 32, TEMP);
     l.Scopes          = HM.create(*Ast.Node, IR.ScopeId, 16, TEMP);
     l.PushCtxSlots    = HM.create(*Ast.PushContext, *HM.Map(IR.ScopeId, IR.Slot), 4, TEMP);
     l.InlineCache     = HM.create(*Ast.Call, *HM.Map(IR.ScopeId, InlineCacheEntry), 8, TEMP);
     l.Precomputed     = HM.create(*Ast.Node, IR.Value, 8, TEMP);
     l.PrecomputedAddr = HM.create(*Ast.Node, IR.Value, 8, TEMP);
-    l.Names           = HM.create(*Ast.ProcLit, string, 64, TEMP);
-    l.UsedNames       = HM.create(string, s64, 64, TEMP);
-    l.RunRoots        = HM.create(*Check.RunData, IR.Global, 4, TEMP);
-    l.RunBlocks       = HM.create(*Check.RunData, [] IR.Global, 4, TEMP);
-    l.TypeInfoData.Allocator = TEMP;
-    l.Defers.Allocator       = TEMP;
-    l.Loops.Allocator        = TEMP;
-    l.InlineStack.Allocator  = TEMP;
-    l.InlineFrames.Allocator = TEMP;
-    l.InPlace.Allocator      = TEMP;
-    l.Worklist.Allocator     = TEMP;
-    return l;
+    defers: [..] DeferEntry;
+    loops: [..] Loop;
+    stack: [..] *Ast.ProcLit;
+    frames: [..] InlineFrame;
+    inPlace: [..] InPlaceDecl;
+    defers.Allocator  = TEMP;
+    loops.Allocator   = TEMP;
+    stack.Allocator   = TEMP;
+    frames.Allocator  = TEMP;
+    inPlace.Allocator = TEMP;
+    l.Defers       = defers;
+    l.Loops        = loops;
+    l.InlineStack  = stack;
+    l.InlineFrames = frames;
+    l.InPlace      = inPlace;
+}
+
+lockShared :: (l: *Lowerer) {
+    if !l.Sh.Parallel  return;
+    if l.Depth == 0  Thread.mutexLock(*l.Sh.Lock);
+    l.Depth += 1;
+}
+
+unlockShared :: (l: *Lowerer) {
+    if !l.Sh.Parallel  return;
+    l.Depth -= 1;
+    if l.Depth == 0  Thread.mutexUnlock(*l.Sh.Lock);
 }
 
 isImplicit :: (m: *Check.Module) -> bool {
@@ -337,6 +410,8 @@ twoArgs :: (a: IR.Value, b: IR.Value) -> [] IR.Value {
 
 // The global of a constant whose value is #run data.
 runDataGlobal :: (l: *Lowerer, data: *Check.RunData) -> IR.Global {
+    lockShared(l);
+    defer unlockShared(l);
     g, ok := HM.get(l.RunRoots, data);
     if ok  return g;
     g = IR.addGlobal(l.M, .{ Name = "run_data", Type = data.Blocks[0].Type });
@@ -355,7 +430,7 @@ setRunRoot :: (l: *Lowerer, data: *Check.RunData, g: IR.Global) {
 runBlockGlobals :: (l: *Lowerer, data: *Check.RunData) -> [] IR.Global {
     existing, ok := HM.get(l.RunBlocks, data);
     if ok  return existing;
-    globals := newArray(data.Blocks.Count, IR.Global, TEMP);
+    globals := newArray(data.Blocks.Count, IR.Global, l.Sh.Alloc);
     for i: 1..<data.Blocks.Count {
         globals[i] = IR.addGlobal(l.M, .{ Name = "run_data", Type = data.Blocks[i].Type });
     }
@@ -399,6 +474,8 @@ procBaseName :: (l: *Lowerer, info: *Check.ProcInfo) -> string {
     name, ok := HM.get(l.Names, info.Lit);
     if !ok  name = "lit";
     if info.Module != null && !info.Module.IsRoot {
+        lockShared(l);
+        defer unlockShared(l);
         return aprint(l.M.Alloc, "%.%", sanitizeSymbol(info.Module.Name), name);
     }
     return name;
@@ -406,6 +483,8 @@ procBaseName :: (l: *Lowerer, info: *Check.ProcInfo) -> string {
 
 // The IR procedure of lit. The first use makes it and queues its body.
 procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
+    lockShared(l);
+    defer unlockShared(l);
     existing, ok := HM.get(l.ProcRefs, lit);
     if ok  return existing;
     info, _ := HM.get(l.Checked.Lits, lit);
@@ -417,13 +496,7 @@ procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
         return fref;
     }
     name := procBaseName(l, info);
-    n, used := HM.get(l.UsedNames, name);
-    if used {
-        HM.set(l.UsedNames, name, n + 1);
-        name = aprint(l.M.Alloc, "%.%", name, n + 1);
-    } else {
-        HM.set(l.UsedNames, name, 0);
-    }
+    if !l.Sh.DeferNames  name = uniqueName(l, name);
     p, ref := IR.makeProc(l.M, name, info.Type);
     p.DebugName = info.DisplayName;
     if info.ExportName.Count > 0 {
@@ -432,12 +505,25 @@ procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
     }
     HM.set(l.ProcRefs, lit, ref);
     if info.BodyState != .Done && l.Missing == null  l.Missing = info;
-    arrayAdd(*l.Worklist, Work.{ P = p, Info = info });
+    arrayAdd(*l.Sh.Worklist, Work.{ P = p, Info = info });
     return ref;
+}
+
+// name, or name.N when a procedure has the name already.
+uniqueName :: (l: *Lowerer, name: string) -> string {
+    n, used := HM.get(l.UsedNames, name);
+    if !used {
+        HM.set(l.UsedNames, name, 0);
+        return name;
+    }
+    HM.set(l.UsedNames, name, n + 1);
+    return aprint(l.M.Alloc, "%.%", name, n + 1);
 }
 
 // The IR global of e. The first use makes it with its initializer.
 globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
+    lockShared(l);
+    defer unlockShared(l);
     e := Check.aggregateSource(orig);
     existing, ok := HM.get(l.Globals, e);
     if ok  return existing;
@@ -473,11 +559,61 @@ addDefaultContext :: (l: *Lowerer) {
 
 // Lowers the bodies of the queued procedures. A body can queue more procedures.
 lowerWorklist :: (l: *Lowerer) {
+    count := Jobs.slots(l.Opts.Pool);
+    if count > 1 && !l.Lazy && l.Sh.Worklist.Count > 1 {
+        lowerParallel(l, count);
+        return;
+    }
     i := 0;
-    for i < l.Worklist.Count {
-        w := l.Worklist[i];
+    for i < l.Sh.Worklist.Count {
+        w := l.Sh.Worklist[i];
         if w.Info.BodyState == .Done || !l.Lazy  lowerProc(l, w.P, w.Info);
         i += 1;
+    }
+}
+
+LowerWorkers :: struct {
+    Workers: [] Lowerer;
+}
+
+// Each worker has its own copy of l with its own arena for the bodies, takes the next procedure of
+// the worklist, and sees the registries only through the lock. The registries number procedures,
+// globals, strings and aggregates in an order that depends on the threads; canonicalize puts them
+// in an order that does not.
+lowerParallel :: (l: *Lowerer, count: s64) {
+    ws := LowerWorkers.{ Workers = newArray(count, Lowerer, TEMP) };
+    for i: 0..<count {
+        w := *ws.Workers[i];
+        w.* = l.*;
+        w.Depth = 0;
+        arena := new(Arena, l.M.Alloc);
+        arenaInit(arena, 64 * KiB, HEAP);
+        arrayAdd(*l.M.Arenas, arena);
+        w.Alloc = arenaAllocator(arena);
+    }
+    l.Sh.Next     = 0;
+    l.Sh.Parallel = true;
+    Jobs.forEach(l.Opts.Pool, count, lowerWorker, *ws);
+    l.Sh.Parallel = false;
+}
+
+lowerWorker :: (index: s64, data: *void) {
+    ws := cast(*LowerWorkers) data;
+    w := *ws.Workers[index];
+    mark := tempMark();
+    defer tempRewind(mark);
+    initProcState(w);
+    for true {
+        lockShared(w);
+        i := w.Sh.Next;
+        if i >= w.Sh.Worklist.Count {
+            unlockShared(w);
+            break;
+        }
+        w.Sh.Next += 1;
+        item := w.Sh.Worklist[i];
+        unlockShared(w);
+        lowerProc(w, item.P, item.Info);
     }
 }
 
@@ -509,6 +645,7 @@ sanitizeSymbol :: (name: string) -> string {
 }
 
 lowerProc :: (l: *Lowerer, p: *IR.Proc, info: *Check.ProcInfo) {
+    IR.moveProc(p, l.Alloc);
     l.P             = p;
     l.Block         = 0;
     l.Span          = info.Lit.Span;
@@ -581,7 +718,7 @@ mergeInPlaceDecls :: (l: *Lowerer, removed: [] bool) {
     deadReg := newArray(p.RegTypes.Count, bool, TEMP);
     anyDead := false;
     for d: l.InPlace {
-        if !slotIsLocal(l.M, p, d.Var, allowWrites = true)  continue;
+        if !slotIsLocal(l, p, d.Var, allowWrites = true)  continue;
         removed[cast(s64) d.Tmp] = true;
         deadReg[cast(s64) d.Copy] = true;
         anyDead = true;
@@ -675,7 +812,7 @@ bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
     copies: [..] IR.Instr;
     copies.Allocator = TEMP;
     for bp: params {
-        if slotIsLocal(l.M, p, bp.Slot, allowWrites = false) {
+        if slotIsLocal(l, p, bp.Slot, allowWrites = false) {
             removed[cast(s64) bp.Slot] = true;
             arrayAdd(*p.RefParams, IR.RefParam.{ Index = bp.Index, Info = p.Slots[cast(s64) bp.Slot] });
             for bi: 0..<p.Blocks.Count {
@@ -705,9 +842,9 @@ bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
         t := p.Slots[cast(s64) bp.Slot].Type;
         arrayAdd(*p.RegTypes, t);
         r := cast(IR.Reg) (p.RegTypes.Count - 1);
-        loadArgs := newArray(1, IR.Value, l.M.Alloc);
+        loadArgs := newArray(1, IR.Value, l.Alloc);
         loadArgs[0] = IR.valReg(IR.param(bp.Index));
-        storeArgs := newArray(2, IR.Value, l.M.Alloc);
+        storeArgs := newArray(2, IR.Value, l.Alloc);
         storeArgs[0] = IR.valSlot(bp.Slot);
         storeArgs[1] = IR.valReg(r);
         arrayAdd(*copies, IR.Instr.{ Op = .Load, Dst = r, Type = t, Args = loadArgs, Span = p.Span });
@@ -716,7 +853,7 @@ bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
     if copies.Count == 0  return;
     entry := *p.Blocks[0];
     instrs: [..] IR.Instr;
-    instrs.Allocator = l.M.Alloc;
+    instrs.Allocator = l.Alloc;
     arrayReserve(*instrs, copies.Count + entry.Instrs.Count);
     for c: copies  arrayAdd(*instrs, c);
     for c: entry.Instrs  arrayAdd(*instrs, c);
@@ -726,7 +863,7 @@ bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
 // True when the address of the slot s does not leave the instructions that use it: p loads from s and
 // from field and element addresses of s, and passes these addresses only as by-reference arguments.
 // With allowWrites, p can also store to them and pass them as by-reference result destinations.
-slotIsLocal :: (m: *IR.Module, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool {
+slotIsLocal :: (l: *Lowerer, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool {
     derived := newArray(p.RegTypes.Count, bool, TEMP);
     // Field and element addresses of s. Blocks are not in dominance order, so repeat until no change.
     changed := true;
@@ -752,7 +889,9 @@ slotIsLocal :: (m: *IR.Module, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bo
                 } else if instr.Op == .Call {
                     callee: *Types.Type;
                     if instr.Args[0].Kind == .ProcRef {
-                        callee = m.Procs[cast(s64) instr.Args[0].ProcVal].Type;
+                        lockShared(l);
+                        callee = l.M.Procs[cast(s64) instr.Args[0].ProcVal].Type;
+                        unlockShared(l);
                     } else if instr.Args[0].Kind == .Reg {
                         callee = p.RegTypes[cast(s64) instr.Args[0].RegVal];
                     }
@@ -821,6 +960,8 @@ intConst :: (v: s64) -> IR.Value {
 }
 
 ptrTo :: (l: *Lowerer, elem: *Types.Type) -> *Types.Type {
+    lockShared(l);
+    defer unlockShared(l);
     return Types.pointerTo(*l.Checked.Table, elem);
 }
 

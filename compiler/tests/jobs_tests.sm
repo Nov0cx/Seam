@@ -246,6 +246,55 @@ jobsBuildKeepsText :: () @test {
     }
 }
 
+// A program whose procedure bodies make strings, TypeInfo globals and aggregates, call procedures that
+// only a body names, and inline procedures. Each procedure has a local procedure with the same name.
+jobsLowerSource :: () -> string {
+    b: StringBuilder;
+    builderInit(*b, 4096, TEMP);
+    builderAppend(*b, "Node :: struct { Next: *Node; Value: s64; Name: string; }\n");
+    builderAppend(*b, "Color :: enum { Red; Green; Blue; }\n");
+    builderAppend(*b, "Pair :: struct { A: Node; B: [2] Color; }\n");
+    builderAppend(*b, "twice :: (x: s64) -> s64 #force_inline { return x * 2; }\n");
+    types := [5] string.[ "Node", "Pair", "Color", "*Pair", "[3] Node" ];
+    for i: 0..<40 {
+        formatToBuilder(*b, "p% :: (x: s64) -> string {\n", i);
+        formatToBuilder(*b, "    inner :: (y: s64) -> s64 { return twice(y) + %; }\n", i);
+        formatToBuilder(*b, "    t := typeInfo(%);\n", types[i % 5]);
+        formatToBuilder(*b, "    if inner(x) > %  return \"big %\";\n", i, i);
+        formatToBuilder(*b, "    return \"small %\";\n}\n", i % 7);
+    }
+    builderAppend(*b, "main :: () {\n");
+    for i: 0..<40  formatToBuilder(*b, "    s% := p%(%);\n", i, i, i);
+    builderAppend(*b, "}\n");
+    return builderStringView(*b);
+}
+
+// The Seam IR is the same for each number of threads: the numbers of procedures, globals, strings
+// and aggregates and the names of the procedures.
+jobsLowerKeepsIR :: () @test {
+    code := jobsLowerSource();
+    one: Lowered;
+    lowerSource(*one, code);
+    defer freeLowered(*one);
+    if !one.Ok  return;
+    expected := IR.toString(*one.M, TEMP);
+    expect(Strings.contains(expected, "inner.39"));
+    for jobs: [3] s64.[ 2, 4, 8 ] {
+        pool: Jobs.Pool;
+        expect(Jobs.init(*pool, jobs));
+        defer Jobs.destroy(*pool);
+        for 0..<3 {
+            many: Lowered;
+            lowerSource(*many, code, *pool);
+            defer freeLowered(*many);
+            if !many.Ok  continue;
+            text := IR.toString(*many.M, TEMP);
+            if text != expected  print("the Seam IR differs for % jobs\n", jobs);
+            expectEq(text, expected);
+        }
+    }
+}
+
 // The verifier on a pool gives the errors of the verifier on one thread: the signature errors first,
 // then the errors of the procedures in their order, at most 20.
 jobsVerifyKeepsErrors :: () @test {

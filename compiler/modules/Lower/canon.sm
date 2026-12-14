@@ -1,0 +1,175 @@
+// Canonical order of the Seam IR (Apache 2.0 license, see LICENSE).
+//
+// Workers make procedures, globals, strings and aggregates in an order that depends on the threads.
+// canonicalize numbers what lowerWorklist added in the order of a walk over the module, which
+// does not depend on the threads, renumbers every reference and makes the procedure names unique.
+
+Counts :: struct {
+    Procs:   s64;
+    Globals: s64;
+    Strings: s64;
+    Aggs:    s64;
+}
+
+countsOf :: (m: *IR.Module) -> Counts {
+    return .{ m.Procs.Count, m.Globals.Count, m.Strings.Count, m.Aggregates.Count };
+}
+
+// Sets the callee of each inline scope whose procedure the module has at the end.
+resolveInlines :: (l: *Lowerer) {
+    for pi: l.Sh.Inlines {
+        if pi.Info.HasCallee  continue;
+        ref, ok := HM.get(l.ProcRefs, pi.Lit);
+        if !ok  continue;
+        pi.Info.Callee    = ref;
+        pi.Info.HasCallee = true;
+    }
+}
+
+// The new index of each old index, -1 when not visited yet, and the old indices in the new order.
+CanonMap :: struct {
+    New:   [] s64;
+    Order: [..] s64;
+}
+
+initCanonMap :: (c: *CanonMap, count: s64, base: s64) {
+    c.New = newArray(count, s64, TEMP);
+    c.Order.Allocator = TEMP;
+    arrayReserve(*c.Order, count);
+    for i: 0..<count {
+        c.New[i] = -1;
+        if i < base {
+            c.New[i] = i;
+            arrayAdd(*c.Order, i);
+        }
+    }
+}
+
+// True when old gets its new index now.
+visitIndex :: (c: *CanonMap, old: s64) -> bool {
+    if c.New[old] >= 0  return false;
+    c.New[old] = c.Order.Count;
+    arrayAdd(*c.Order, old);
+    return true;
+}
+
+Canon :: struct {
+    M:       *IR.Module;
+    Procs:   CanonMap;
+    Globals: CanonMap;
+    Strings: CanonMap;
+    Aggs:    CanonMap;
+}
+
+// A global gets its index before its value, an aggregate after its elements, as lowering makes them.
+canonVisit :: (c: *Canon, v: IR.Value) {
+    if v.Kind == {
+        case .Global;
+            g := cast(s64) v.GlobalVal;
+            if !visitIndex(*c.Globals, g)  return;
+            info := c.M.Globals[g];
+            canonVisit(c, info.Value);
+            if info.Data != null {
+                for r: info.Data.Relocs  canonVisit(c, r.Target);
+            }
+        case .ProcRef;
+            visitIndex(*c.Procs, cast(s64) v.ProcVal);
+        case .StringRef;
+            visitIndex(*c.Strings, cast(s64) v.StringVal);
+        case .AggRef;
+            a := cast(s64) v.AggVal;
+            if c.Aggs.New[a] >= 0  return;
+            for e: c.M.Aggregates[a].Elems  canonVisit(c, e);
+            visitIndex(*c.Aggs, a);
+    }
+}
+
+canonVisitProc :: (c: *Canon, p: *IR.Proc) {
+    for s: p.Scopes {
+        if s.Inlined != null && s.Inlined.HasCallee  visitIndex(*c.Procs, cast(s64) s.Inlined.Callee);
+    }
+    for b: p.Blocks {
+        for ins: b.Instrs {
+            for v: ins.Args  canonVisit(c, v);
+        }
+    }
+    for dv: p.DebugVars  canonVisit(c, dv.Base);
+}
+
+canonValue :: (c: *Canon, v: IR.Value) -> IR.Value {
+    if v.Kind == {
+        case .Global;     return IR.valGlobal(cast(IR.Global) c.Globals.New[cast(s64) v.GlobalVal]);
+        case .ProcRef;    return IR.valProc(cast(IR.ProcRef) c.Procs.New[cast(s64) v.ProcVal]);
+        case .StringRef;  return IR.valString(cast(IR.StringRef) c.Strings.New[cast(s64) v.StringVal]);
+        case .AggRef;     return IR.valAgg(cast(IR.AggRef) c.Aggs.New[cast(s64) v.AggVal]);
+    }
+    return v;
+}
+
+// Puts the procedures, globals, strings and aggregates after l.Sh.Base in the order of a walk that
+// starts at the procedures before the base, and renumbers the references.
+canonicalize :: (l: *Lowerer) {
+    resolveInlines(l);
+    m    := l.M;
+    base := l.Sh.Base;
+    c: Canon;
+    c.M = m;
+    initCanonMap(*c.Procs, m.Procs.Count, base.Procs);
+    initCanonMap(*c.Globals, m.Globals.Count, base.Globals);
+    initCanonMap(*c.Strings, m.Strings.Count, base.Strings);
+    initCanonMap(*c.Aggs, m.Aggregates.Count, base.Aggs);
+
+    // The procedure bodies first, then what no body refers to, in the order of the old indices.
+    k := 0;
+    for true {
+        for k < c.Procs.Order.Count {
+            canonVisitProc(*c, m.Procs[c.Procs.Order[k]]);
+            k += 1;
+        }
+        for i: base.Procs..<m.Procs.Count  visitIndex(*c.Procs, i);
+        for i: base.Globals..<m.Globals.Count  canonVisit(*c, IR.valGlobal(cast(IR.Global) i));
+        for i: base.Aggs..<m.Aggregates.Count  canonVisit(*c, IR.valAgg(cast(IR.AggRef) i));
+        for i: base.Strings..<m.Strings.Count  visitIndex(*c.Strings, i);
+        if k == c.Procs.Order.Count  break;
+    }
+
+    procs := newArray(m.Procs.Count, *IR.Proc, TEMP);
+    for old, i: c.Procs.Order  procs[i] = m.Procs[old];
+    for p, i: procs  m.Procs[i] = p;
+    globals := newArray(m.Globals.Count, IR.GlobalInfo, TEMP);
+    for old, i: c.Globals.Order  globals[i] = m.Globals[old];
+    for g, i: globals  m.Globals[i] = g;
+    strings := newArray(m.Strings.Count, string, TEMP);
+    for old, i: c.Strings.Order  strings[i] = m.Strings[old];
+    for s, i: strings  m.Strings[i] = s;
+    aggs := newArray(m.Aggregates.Count, IR.ConstAgg, TEMP);
+    for old, i: c.Aggs.Order  aggs[i] = m.Aggregates[old];
+    for a, i: aggs  m.Aggregates[i] = a;
+
+    for p: m.Procs {
+        for s: p.Scopes {
+            if s.Inlined != null && s.Inlined.HasCallee  s.Inlined.Callee = cast(IR.ProcRef) c.Procs.New[cast(s64) s.Inlined.Callee];
+        }
+        for b: p.Blocks {
+            for ins: b.Instrs {
+                for v, ai: ins.Args  ins.Args[ai] = canonValue(*c, v);
+            }
+        }
+        for dv, di: p.DebugVars  p.DebugVars[di].Base = canonValue(*c, dv.Base);
+    }
+    for g, gi: m.Globals {
+        m.Globals[gi].Value = canonValue(*c, g.Value);
+        if g.Data != null {
+            for r, ri: g.Data.Relocs  g.Data.Relocs[ri].Target = canonValue(*c, r.Target);
+        }
+    }
+    for a: m.Aggregates {
+        for e, ei: a.Elems  a.Elems[ei] = canonValue(*c, e);
+    }
+    m.DefaultContext = cast(IR.Global) c.Globals.New[cast(s64) m.DefaultContext];
+
+    for i: base.Procs..<m.Procs.Count {
+        p := m.Procs[i];
+        if !IR.isForeign(p)  p.Name = uniqueName(l, p.Name);
+    }
+}

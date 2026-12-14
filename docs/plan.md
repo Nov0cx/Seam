@@ -289,8 +289,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
     - `compiler/modules/Jobs`: `Pool`, `Group`, `submit`, `wait`, `forEach`. A job runs with the `HEAP` allocator and takes memory from the arena of its work unit. `-jobs N` above the core count prints a warning. `test-suite` takes `-jobs` too
   - [x] Parallel lexing and parsing per file
     - The checker reads the files that a file `#load`s or `#import`s (and the Prelude) into its source allocator and queues them before it needs them. A job lexes and parses into its own arena and diagnostics; the checker takes the result where it parsed before and appends the diagnostics there. The files stay in the source allocator because the diagnostics of a workspace point to them after its check is freed (unit test `jobsPrefetchDiagnosticsOutliveWorkspace`)
-  - [ ] Parallel checking of independent procedure bodies and parallel lowering to Seam IR
-    - Not done. The checker tasks share the type table, the entity tables, `Out` and the diagnostics, and the lowerer numbers strings, aggregates and type info globals by first use. Both need locks and a canonical numbering as `Codegen` has now (`compiler/modules/Codegen/canon.sm`)
+  - [ ] Parallel checking of independent procedure bodies
+    - Not done. The checker tasks share the type table, the entity tables, `Out` and the diagnostics. They need locks and a canonical order as the lowerer has now
+  - [x] Parallel lowering to Seam IR
+    - `lowerFile` with `Options.Pool`: one copy of `Lowerer` per slot, with its own arena for the procedure bodies (`IR.Module.Arenas`). The registries (procedures, globals, strings, TypeInfo globals, names), the worklist, the arrays of the module and the type table are behind one lock. `canonicalize` (`compiler/modules/Lower/canon.sm`) numbers what the workers added in the order of a walk from the procedure bodies, sets the callees of inline scopes and makes the procedure names unique, also with `-jobs 1`
+    - Unit test `jobsLowerKeepsIR`. The `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2, 8 and 12. Self-build with a release compiler: lower 0.21 s with `-jobs 1` and 0.08 s with `-jobs 12`
   - [x] Parallel backend code generation per module or procedure batch
     - Seam IR to Lowered IR: one worker copy of `Gen` per slot, the registries (signatures, ABIs, runtime procedures, cold wrappers, aggregate globals) behind one lock, then `canonicalize` sorts what the workers added
     - Lowered IR to objects: `compiler/modules/Backend/LLVM/split.sm` makes one LLVM module and one object file per batch of procedures (`-part-procs N` sets the least batch size, default 256). LLVM does not inline between batches, so a release build and `-jobs 1` keep one module

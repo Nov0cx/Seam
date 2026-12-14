@@ -393,6 +393,7 @@ Module :: struct #no_copy {
     Strings:        [..] string;
     Aggregates:     [..] ConstAgg;
     Libraries:      [..] Library;
+    Arenas:         [..] *Arena; // arenas of other threads that hold data of the module
 }
 
 init :: (m: *Module, file: *Source.SourceFile = null, allocator := context.Allocator) {
@@ -406,10 +407,12 @@ init :: (m: *Module, file: *Source.SourceFile = null, allocator := context.Alloc
     m.Strings.Allocator   = a;
     m.Aggregates.Allocator = a;
     m.Libraries.Allocator = a;
+    m.Arenas.Allocator    = a;
 }
 
 destroy :: (m: *Module) {
     if m == null  return;
+    for a: m.Arenas  arenaFree(a);
     arenaFree(*m.Arena);
 }
 
@@ -455,6 +458,26 @@ makeProc :: (m: *Module, name: string, type: *Types.Type) -> *Proc, ProcRef {
     addBlock(p);
     arrayAdd(*m.Procs, p);
     return p, cast(ProcRef) (m.Procs.Count - 1);
+}
+
+// Copies the arrays of p, which has no instructions yet, to allocator a. The procedure grows in a from
+// then on.
+moveProc :: (p: *Proc, a: Allocator) {
+    if p.Blocks.Allocator.Proc == a.Proc && p.Blocks.Allocator.Data == a.Data  return;
+    assert(p.Blocks.Count == 1 && p.Blocks[0].Instrs.Count == 0 && p.Slots.Count == 0 && p.Scopes.Count == 0, "IR.moveProc: the procedure has a body");
+    regs: [..] *Types.Type;
+    regs.Allocator = a;
+    arrayReserve(*regs, p.RegTypes.Count);
+    for t: p.RegTypes  arrayAdd(*regs, t);
+    p.RegTypes = regs;
+    blocks: [..] Block;
+    blocks.Allocator = a;
+    p.Blocks = blocks;
+    p.Slots.Allocator     = a;
+    p.Scopes.Allocator    = a;
+    p.RefParams.Allocator = a;
+    p.DebugVars.Allocator = a;
+    addBlock(p);
 }
 
 addBlock :: (p: *Proc) -> BlockId {
