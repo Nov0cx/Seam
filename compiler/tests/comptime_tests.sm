@@ -5,8 +5,9 @@ OSFS     :: #import "FileSystem"(impl = "OS");
 HM       :: #import "HashMap"(impl = "SwissSWAR");
 
 // Checks code with #run through Comptime. Inputs of the #run code come from MemFS. Returns the
-// diagnostics. Records and the output of the #run code go to state.
-checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile)) -> string {
+// diagnostics. Records and the output of the #run code go to state. The records point to the source,
+// which lives only in this procedure: trace gets the -trace-run report when it is not null.
+checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile), trace: *StringBuilder = null) -> string {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -22,6 +23,7 @@ checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.Chec
     out := Check.checkFile(OSFS, file, root, *diags, alloc, opts);
     defer Check.destroy(out);
     if diags.ErrorCount == 0  check(out);
+    if trace != null  Comptime.writeTraceRun(trace, state.Records[0..<state.Records.Count]);
     return Strings.clone(Diag.toString(*diags, TEMP), context.Allocator);
 }
 
@@ -130,6 +132,8 @@ comptimeInputsAndTrace :: () @test {
         defer builderFree(*output);
         state := Comptime.State.{ Out = *output };
         defer Comptime.destroy(*state);
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
         text := checkWithRuns(#string END
 #import "Compiler";
 size :: () -> s64 #compile_time {
@@ -139,12 +143,9 @@ size :: () -> s64 #compile_time {
     return data.Count;
 }
 #assert #run size() == 7;
-END, *state, (out: *Check.CheckedFile) {});
+END, *state, (out: *Check.CheckedFile) {}, *b);
         defer free(text.Data, text.Count);
         expectEq(text, "");
-        b: StringBuilder;
-        builderInit(*b, 256, TEMP);
-        Comptime.writeTraceRun(*b, state.Records[0..<state.Records.Count]);
         expectEq(builderStringView(*b), #string END
 test.sm:8:9  constant
   input: compilerReadFile("cfg.txt") (7 bytes)
