@@ -66,11 +66,11 @@ resolveOverloads :: (c: *Checker, members: [] *Entity) -> [] *Entity, bool {
 
 // Records the selected member for the callee expression: the name use, the module selector and the type.
 recordOverloadChoice :: (c: *Checker, n: *Ast.Node, m: *Entity) {
-    m.Used = true;
+    markUsed(c, m);
     cur := n;
     for cur != null {
         if m.Kind == .Proc {
-            HM.set(c.Out.ExprTypes, cur, m.Type);
+            setNodeType(c, cur, m.Type);
         }
         if cur.Kind == .Paren {
             cur = (cast(*Ast.Paren) cur).Expr;
@@ -102,8 +102,8 @@ selectOverload :: (c: *Checker, op: Operand, target: *Types.Type, n: *Ast.Node) 
         if m.Kind == .Proc && (m.Type == target || m.Type == tu) {
             recordOverloadChoice(c, n, m);
             if m.ProcLit != null {
-                info, ok := HM.get(c.Out.Lits, m.ProcLit);
-                if ok && info != null  info.UsedAsValue = true;
+                info, ok := outGet(c.Out.Lits, c.Base.Lits, m.ProcLit);
+                if ok && info != null  markUsedAsValue(c, info);
             }
             return .{ Mode = .Value, Type = m.Type };
         }
@@ -256,7 +256,7 @@ endTrial :: (c: *Checker, t: Trial) -> bool, s64 {
     c.TrialCost = t.Cost;
     Diag.truncate(c.Diags, t.ListLen, t.ErrCount);
     for i: t.ConvMark..<c.SpecConverts.Count {
-        HM.remove(c.Out.Converts, c.SpecConverts[i]);
+        outRemove(c, c.Out.Converts, c.Base.Converts, c.SpecConverts[i]);
     }
     c.SpecConverts.Count = t.ConvMark;
     return ok, cost;
@@ -455,7 +455,7 @@ checkOverloadedCall :: (c: *Checker, v: *Ast.Call, rawMembers: [] *Entity) -> Op
 
 // The procedure that a checked call calls: the instance of a polymorphic call or the procedure constant.
 calledProcLit :: (c: *Checker, v: *Ast.Call) -> *Ast.ProcLit {
-    lit, ok := HM.get(c.Out.PolyCalls, v);
+    lit, ok := outGet(c.Out.PolyCalls, c.Base.PolyCalls, v);
     if ok  return lit;
     return resolveConstProcLit(c, v.Expr);
 }
@@ -469,12 +469,12 @@ resolveConstProcLit :: (c: *Checker, n: *Ast.Node) -> *Ast.ProcLit {
         }
         if cur.Kind == .ProcLit  return cast(*Ast.ProcLit) cur;
         if cur.Kind == .Ident {
-            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) cur);
+            e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) cur);
             if ok && e != null && e.Kind == .Proc  return e.ProcLit;
             return null;
         }
         if cur.Kind == .Selector {
-            e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) cur);
+            e, ok := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) cur);
             if ok && e != null && e.Kind == .Proc  return e.ProcLit;
             return null;
         }
@@ -500,22 +500,23 @@ checkProcedureOfCall :: (c: *Checker, d: *Ast.Directive) -> Operand {
         checkError(c, call.Expr.Span, "'#procedure_of_call' needs a call of a procedure constant");
         return invalidOp();
     }
-    info, ok := HM.get(c.Out.Lits, lit);
+    info, ok := outGet(c.Out.Lits, c.Base.Lits, lit);
     if !ok || info == null  return invalidOp();
-    info.UsedAsValue = true;
+    markUsedAsValue(c, info);
     HM.set(c.Out.ProcOfCall, d, lit);
     return .{ Mode = .Value, Type = info.Type };
 }
 
 // A distinct opaque type for the i-th polymorphic name of a signature.
 polyPlaceholder :: (c: *Checker, i: s64) -> *Types.Type {
+    if c.PolyPlaceholders.Count <= i && leaveDraft(c)  return Types.tInvalid;
     for c.PolyPlaceholders.Count <= i {
         idx := c.PolyPlaceholders.Count;
         name: string;
         withAllocator(c.OutAlloc) {
             name = sprint("$%", idx);
         }
-        t := Types.newStruct(*c.Out.Table, name);
+        t := Types.newStruct(*c.Base.Table, name);
         empty: [] Types.Field;
         Types.setFields(t, empty);
         arrayAdd(*c.PolyPlaceholders, t);
@@ -530,6 +531,7 @@ overloadParams :: (c: *Checker, e: *Entity) -> *Types.Type, bool {
     tmpl := e.PolyProc;
     if tmpl == null  return null, false;
     if tmpl.CanonDone  return tmpl.CanonType, tmpl.CanonType != null;
+    if leaveDraft(c)  return null, false;
 
     args := newArray(tmpl.PolyNames.Count, PolyArg, TEMP);
     for name, i: tmpl.PolyNames {
@@ -827,7 +829,7 @@ tryOperator :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node
     result := callMember(c, call, best);
     if c.Yielded  return null, .{}, false, false;
     if result.Mode == .Value {
-        HM.set(c.Out.ExprTypes, *call.Base, result.Type);
+        setNodeType(c, *call.Base, result.Type);
     }
     return call, result, swapped, true;
 }
@@ -937,7 +939,7 @@ checkIndexWrite :: (c: *Checker, idx: *Ast.Index, r: *Ast.Node) -> bool {
 // a op= r on a user-defined type: 'operator op=' with '*a', else 'a = a op r'.
 checkOpAssignOperator :: (c: *Checker, a: *Ast.Assign, l: *Ast.Node, r: *Ast.Node, x: Operand) -> bool {
     if !isOperatorOperand(x)  return false;
-    oc, isOp := HM.get(c.Out.OperatorCalls, l);
+    oc, isOp := outGet(c.Out.OperatorCalls, c.Base.OperatorCalls, l);
     if isOp && !oc.Deref && x.Mode == .Value && l.Kind == .Index {
         return checkIndexUpdate(c, a, cast(*Ast.Index) l, r, x);
     }

@@ -68,10 +68,11 @@ RunEvalProc :: #type (data: *void, s: *Session, run: *RunInfo, diags: *Diag.Diag
 // Checks and runs '#run expr', '#run -> T { }' and '#run { }'.
 // The result of a run is kept so a task that resumes does not run the code again.
 checkRun :: (c: *Checker, d: *Ast.Directive) -> Operand {
-    run, found := HM.get(c.Out.Runs, d);
+    run, found := outGet(c.Out.Runs, c.Base.Runs, d);
     if found && run != null && run.State != .Pending {
         return runOperand(run);
     }
+    if leaveDraft(c)  return invalidOp();
     if !found || run == null {
         run = newRun(c, d);
     }
@@ -180,10 +181,10 @@ checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
         emptyParams: [] *Types.Type;
         if run.Result == Types.tVoid {
             emptyResults: [] *Types.Type;
-            info.Type = Types.procType(*c.Out.Table, emptyParams, emptyResults);
+            info.Type = Types.procType(*c.Base.Table, emptyParams, emptyResults);
         } else {
             resArr := [1] *Types.Type.[ run.Result ];
-            info.Type = Types.procType(*c.Out.Table, emptyParams, resArr[0..<1]);
+            info.Type = Types.procType(*c.Base.Table, emptyParams, resArr[0..<1]);
         }
     } else if d.Result != null {
         t := checkType(c, d.Result);
@@ -191,7 +192,7 @@ checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
         run.Result = t;
         emptyParams: [] *Types.Type;
         resArr := [1] *Types.Type.[ t ];
-        info.Type = Types.procType(*c.Out.Table, emptyParams, resArr[0..<1]);
+        info.Type = Types.procType(*c.Base.Table, emptyParams, resArr[0..<1]);
         checkStmtList(c, d.Block.Stmts);
         if c.Yielded  return false;
         if !terminatesList(c, d.Block.Stmts) {
@@ -202,7 +203,7 @@ checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
         run.Result = Types.tVoid;
         emptyParams: [] *Types.Type;
         emptyResults: [] *Types.Type;
-        info.Type = Types.procType(*c.Out.Table, emptyParams, emptyResults);
+        info.Type = Types.procType(*c.Base.Table, emptyParams, emptyResults);
         checkStmtList(c, d.Block.Stmts);
         if c.Yielded  return false;
     }
@@ -271,6 +272,7 @@ checkStaticAssert :: (c: *Checker, d: *Ast.Directive) {
         rd = Ast.newNode(Ast.Directive, .Directive, d.Span, c.OutAlloc);
         rd.Name    = "run";
         rd.Operand = d.Operand;
+        if leaveDraft(c)  return;
         HM.set(c.ImplicitRuns, cast(*Ast.Node) d, rd);
     }
     savedReason := c.RunReason;
@@ -308,20 +310,22 @@ procDisplayName :: (c: *Checker, info: *ProcInfo) -> string {
     return "a procedure literal";
 }
 
-// The #run with a data result that n names: the directive, or a constant declared with it.
-runDataOf :: (out: *CheckedFile, n: *Ast.Node) -> *RunInfo {
+// The #run with a data result that n names: the directive, or a constant declared with it. base as
+// in bitfieldStep.
+runDataOf :: (out: *CheckedFile, n: *Ast.Node, base: *CheckedFile = null) -> *RunInfo {
     if n == null  return null;
+    b := ifx base != null then base else out;
     run: *RunInfo;
     if n.Kind == .Paren {
-        return runDataOf(out, (cast(*Ast.Paren) n).Expr);
+        return runDataOf(out, (cast(*Ast.Paren) n).Expr, base);
     } else if n.Kind == .Directive {
-        r, ok := HM.get(out.Runs, cast(*Ast.Directive) n);
+        r, ok := outGet(out.Runs, b.Runs, cast(*Ast.Directive) n);
         if ok  run = r;
     } else if n.Kind == .Ident {
-        e, ok := HM.get(out.Uses, cast(*Ast.Ident) n);
+        e, ok := outGet(out.Uses, b.Uses, cast(*Ast.Ident) n);
         if ok && e != null && e.Kind == .Const  run = e.Run;
     } else if n.Kind == .Selector {
-        e, ok := HM.get(out.ModuleSelectors, cast(*Ast.Selector) n);
+        e, ok := outGet(out.ModuleSelectors, b.ModuleSelectors, cast(*Ast.Selector) n);
         if ok && e != null && e.Kind == .Const  run = e.Run;
     }
     if run != null && run.Data != null  return run;
@@ -332,7 +336,7 @@ runDataOf :: (out: *CheckedFile, n: *Ast.Node) -> *RunInfo {
 // A scalar result becomes the constant value of the initializer; other results become the data of
 // the global. Returns false on an error or a yield.
 runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bool {
-    existingRun := runDataOf(c.Out, value);
+    existingRun := runDataOf(c.Out, value, c.Base);
     if existingRun != null {
         e.Run = existingRun;
         return true;
@@ -345,6 +349,7 @@ runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bo
         d = Ast.newNode(Ast.Directive, .Directive, value.Span, c.OutAlloc);
         d.Name    = "run";
         d.Operand = value;
+        if leaveDraft(c)  return false;
         HM.set(c.ImplicitRuns, value, d);
     }
     savedReason := c.RunReason;
@@ -352,7 +357,7 @@ runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bo
     res := checkRun(c, d);
     c.RunReason = savedReason;
     if c.Yielded || res.Mode == .Invalid  return false;
-    run, _ := HM.get(c.Out.Runs, d);
+    run, _ := outGet(c.Out.Runs, c.Base.Runs, d);
     if res.Mode == .Type {
         HM.set(c.Out.TypeValues, value, res.Type);
         op.Mode = .Value;

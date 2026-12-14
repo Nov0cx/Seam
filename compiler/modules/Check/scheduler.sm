@@ -120,6 +120,7 @@ addSourceFile :: (c: *Checker, file: *Source.SourceFile) {
 }
 
 newTask :: (c: *Checker, kind: TaskKind) -> *Task {
+    assert(c.Draft == null, "a draft makes a task");
     t := new(Task, c.ScratchAlloc);
     t.Id   = c.Tasks.Count;
     t.Kind = kind;
@@ -129,6 +130,7 @@ newTask :: (c: *Checker, kind: TaskKind) -> *Task {
 }
 
 enqueueTask :: (c: *Checker, t: *Task) {
+    assert(c.Draft == null, "a draft queues a task");
     if t.Done || t.InQueue  return;
     t.InQueue = true;
     t.Waiting = .{};
@@ -365,6 +367,10 @@ stepTasks :: (s: *Session) -> StepEvent {
         }
 
         // 4: Run ready procedure body tasks.
+        if c.ReadyProcs.Count > 1 && c.Opts.ExplainCall.Count == 0 {
+            runProcBatch(c);
+            continue;
+        }
         if runReadyProc(c)  continue;
 
         // 5: All ready queues are empty.
@@ -680,7 +686,14 @@ runTask :: (c: *Checker, t: *Task, finalPass: bool) {
         return;
     }
 
-    // Commit task diagnostics (deduplicating tagged warnings).
+    commitTaskDiags(outDiags, *taskDiags);
+    t.Done = true;
+    t.Waiting = .{};
+}
+
+// Adds the diagnostics of a task to outDiags, without the tagged warnings that outDiags has. Frees the
+// list of taskDiags.
+commitTaskDiags :: (outDiags: *Diag.Diagnostics, taskDiags: *Diag.Diagnostics) {
     skipNotes := false;
     for d: taskDiags.List {
         if d.Severity == .Note {
@@ -711,8 +724,6 @@ runTask :: (c: *Checker, t: *Task, finalPass: bool) {
         else if d.Severity == .Warning outDiags.WarningCount += 1;
     }
     arrayFree(*taskDiags.List);
-    t.Done = true;
-    t.Waiting = .{};
 }
 
 runStaticIfTask :: (c: *Checker, pif: PendingIf) {

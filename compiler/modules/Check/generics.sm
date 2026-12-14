@@ -610,6 +610,7 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     if existing != null {
         if existing.Complete || isActiveType(c, existing)  return existing;
     }
+    if leaveDraft(c)  return Types.tInvalid;
 
     if c.PolyStructDepth >= MAX_POLY_INST_DEPTH {
         checkError(c, callSpan, "polymorphic struct instantiation depth limit exceeded for '%'", tmpl.Name);
@@ -621,7 +622,7 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     symName, dispName := formatInstanceNames(tmpl.Module, tmpl.Name, args, c.OutAlloc);
     t := existing;
     if t == null {
-        t = ifx tmpl.Node.IsUnion then Types.newUnion(*c.Out.Table, dispName) else Types.newStruct(*c.Out.Table, dispName);
+        t = ifx tmpl.Node.IsUnion then Types.newUnion(*c.Base.Table, dispName) else Types.newStruct(*c.Base.Table, dispName);
         t.SymbolName    = symName;
         t.NoCopy        = tmpl.NoCopy;
         t.IsFilePrivate = tmpl.IsFilePrivate;
@@ -1361,7 +1362,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
                 if (su.Kind == .Slice || su.Kind == .DynamicArray || su.Kind == .Array) && su.Elem == concVarElemT {
                     finalVarSpread = varSpread;
                 } else if su.Kind == .Slice || su.Kind == .DynamicArray || su.Kind == .Array {
-                    mismatch(c, varSpread.Span, op.Type, Types.sliceOf(*c.Out.Table, concVarElemT));
+                    mismatch(c, varSpread.Span, op.Type, Types.sliceOf(*c.Base.Table, concVarElemT));
                     callOk = false;
                 } else {
                     checkError(c, varSpread.Span, "cannot spread % into variadic parameter '..%'; expected a slice or array", typeName(op.Type), typeName(concVarElemT));
@@ -1402,7 +1403,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
 
     if concPt.Results.Count == 0  return .{ Mode = .NoValue, Type = Types.tVoid };
     if concPt.Results.Count == 1  return .{ Mode = .Value, Type = concPt.Results[0] };
-    return .{ Mode = .Value, Type = Types.tuple(*c.Out.Table, concPt.Results) };
+    return .{ Mode = .Value, Type = Types.tuple(*c.Base.Table, concPt.Results) };
 }
 
 makePolyBindingScope :: (c: *Checker, tmpl: *PolyProcTemplate, bindings: *HM.Map(string, PolyArg)) -> *Scope {
@@ -1698,20 +1699,31 @@ checkInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyAr
 }
 
 polyInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> *Types.Type {
-    for inst: tmpl.Instances {
-        if polyArgsEqual(inst.Args, args)  return inst.Info.Type;
-    }
+    known := findPolyInstance(c, tmpl, args);
+    if known != null  return known.Type;
     pt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc, hygieneHook(c));
     t, _ := checkInstanceSignature(c, tmpl, args, pt);
     return t;
 }
 
-// Instantiates (or returns cached) concrete ProcInfo for a polymorphic procedure template.
-instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, callFile: *Source.SourceFile, callSpan: Source.Span) -> *ProcInfo {
-    if !checkOpaqueArgs(c, args, callSpan)  return null;
+// The instance of tmpl for args, or null. A draft finds its own instances too.
+findPolyInstance :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> *ProcInfo {
     for inst: tmpl.Instances {
         if polyArgsEqual(inst.Args, args)  return inst.Info;
     }
+    if c.Draft != null {
+        for inst: c.Draft.Instances {
+            if inst.Tmpl == tmpl && polyArgsEqual(inst.Args, args)  return inst.Info;
+        }
+    }
+    return null;
+}
+
+// Instantiates (or returns cached) concrete ProcInfo for a polymorphic procedure template.
+instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, callFile: *Source.SourceFile, callSpan: Source.Span) -> *ProcInfo {
+    if !checkOpaqueArgs(c, args, callSpan)  return null;
+    known := findPolyInstance(c, tmpl, args);
+    if known != null  return known;
 
     nextDepth := ifx c.ProcInfo != null then c.ProcInfo.PolyDepth + 1 else 1;
     if nextDepth > MAX_POLY_INST_DEPTH {
@@ -1729,6 +1741,8 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
     if c.Yielded  return null;
 
     if c.Diags.ErrorCount > errBefore && callFile != null {
+        // Another draft can report the same errors for this instance.
+        if leaveDraft(c)  return null;
         Diag.note(c.Diags, callFile, callSpan, "in instantiation of '%'", dispName);
     }
 
@@ -1757,7 +1771,10 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         else if d.Name == "expand"          info.IsMacro = true;
     }
 
-    if info.IsMacro  checkMacroDirectives(c, instLit.Type);
+    if info.IsMacro {
+        if leaveDraft(c)  return null;
+        checkMacroDirectives(c, instLit.Type);
+    }
 
     params := newArray(instLit.Type.Params.Count, *Entity, c.OutAlloc);
     for f, i: instLit.Type.Params {
@@ -1777,8 +1794,13 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
     }
     info.Params = params;
 
-    arrayAdd(*tmpl.Instances, PolyProcInstance.{ Args = args, Info = info });
     HM.set(c.Out.Lits, instLit, info);
+    if c.Draft != null {
+        // The commit adds the instance, or uses one that an earlier draft added.
+        arrayAdd(*c.Draft.Instances, DraftInstance.{ Tmpl = tmpl, Args = args, Info = info });
+        return info;
+    }
+    arrayAdd(*tmpl.Instances, PolyProcInstance.{ Args = args, Info = info });
     if info.IsMacro {
         info.BodyState = .Done;
         return info;

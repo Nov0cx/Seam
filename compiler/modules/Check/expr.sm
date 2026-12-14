@@ -12,7 +12,7 @@ checkExpr :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand {
     if c.Yielded  return invalidOp();
 
     if x.Mode != .Invalid && x.Type != null {
-        HM.set(c.Out.ExprTypes, n, x.Type);
+        setNodeType(c, n, x.Type);
         if x.Mode == .Const && (x.Value.Kind != .None || isNullConst(x)) {
             HM.set(c.Out.Values, n, x.Value);
         }
@@ -73,7 +73,7 @@ useAsValue :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
     if x.Mode == .Type {
         // A type used as a value has type Type (runtime *TypeInfo).
         HM.set(c.Out.TypeValues, n, x.Type);
-        HM.set(c.Out.ExprTypes, n, Types.tType);
+        setNodeType(c, n, Types.tType);
         x.Mode = .Const;
         x.Type = Types.tType;
         return true;
@@ -89,7 +89,7 @@ useAsValue :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
             x.* = invalidOp();
             return false;
         }
-        x.Proc.UsedAsValue = true;
+        markUsedAsValue(c, x.Proc);
     }
     if x.Mode == .Value || x.Mode == .Var || x.Mode == .Const  return true;
     if x.Mode == .NoValue {
@@ -247,7 +247,7 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
     if e.State != .Resolved && e.Kind == .Type && e.Type != null {
         // A struct stub can be named before its fields complete (for pointers such as *Node).
         if id != null  HM.set(c.Out.Uses, id, e);
-        e.Used = true;
+        markUsed(c, e);
         return .{ Mode = .Type, Type = e.Type };
     }
     if e.State == .Unresolved {
@@ -275,12 +275,12 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
     if id != null {
         HM.set(c.Out.Uses, id, e);
         if id != c.LhsWriteIdent {
-            e.Used = true;
+            markUsed(c, e);
         } else {
-            e.Written = true;
+            markWritten(c, e);
         }
     } else {
-        e.Used = true;
+        markUsed(c, e);
     }
 
     if e.Kind == {
@@ -310,7 +310,7 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
                 checkError(c, span, "'%' is a local variable. #run code runs at compile time and cannot use the variables around it", e.Name);
                 return invalidOp();
             }
-            if e.UsingBase != null  e.UsingBase.Used = true;
+            if e.UsingBase != null  markUsed(c, e.UsingBase);
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
             return .{ Mode = .Var, Type = e.Type };
         case .Type;
@@ -333,7 +333,7 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             mName := "";
             if e.ProcLit != null && hasProcDirective(e.ProcLit.Type, "expand")  mName = e.Name;
             pi: *ProcInfo;
-            if e.ProcLit != null  pi = HM.get(c.Out.Lits, e.ProcLit) or_else null;
+            if e.ProcLit != null  pi = outGet(c.Out.Lits, c.Base.Lits, e.ProcLit) or_else null;
             return .{ Mode = .Const, Type = e.Type, MacroName = mName, Proc = pi };
         case .Builtin;
             return .{ Mode = .Builtin, Type = Types.tVoid, Builtin = e.Builtin };
@@ -379,7 +379,7 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
         }
         if c.Yielded || isBad(x)  return invalidOp();
         if x.Mode == .Type {
-            return .{ Mode = .Type, Type = Types.pointerTo(*c.Out.Table, x.Type) };
+            return .{ Mode = .Type, Type = Types.pointerTo(*c.Base.Table, x.Type) };
         }
         if x.Mode != .Var {
             reason, isImm := immutableStringReason(c, u.Expr);
@@ -390,13 +390,13 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
             }
             return invalidOp();
         }
-        _, isBitfield := bitfieldStep(c.Out, u.Expr);
+        _, isBitfield := bitfieldStep(c.Out, u.Expr, c.Base);
         if isBitfield {
             checkError(c, u.Expr.Span, "cannot take the address of a '#bits' field");
             return invalidOp();
         }
         noteChange(c, u.Expr);
-        return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, x.Type) };
+        return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, x.Type) };
     }
 
     // Relative pointer type: ~T, or bitwise NOT: ~expr.
@@ -404,7 +404,7 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
         x := checkExpr(c, u.Expr, expected);
         if c.Yielded || isBad(x)  return invalidOp();
         if x.Mode == .Type {
-            return .{ Mode = .Type, Type = Types.relativePointerTo(*c.Out.Table, x.Type, Types.tS32) };
+            return .{ Mode = .Type, Type = Types.relativePointerTo(*c.Base.Table, x.Type, Types.tS32) };
         }
         if !useAsValue(c, *x, u.Expr)  return invalidOp();
         opRes, handled := checkUnaryOperator(c, u, x);
@@ -627,7 +627,7 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
             if r.Mode == .Const && Types.isUntyped(r.Type) {
                 convert(c, *r, Types.tS64, bin.Right);
             }
-            return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, lu.Elem) };
+            return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, lu.Elem) };
         }
     }
 
@@ -772,7 +772,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
     if t.Kind == .String || t.Kind == .UntypedString {
         if fieldName == "Data" {
             if t.Kind == .UntypedString  finalize(c, *x, sel.Expr);
-            return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, Types.tU8) };
+            return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, Types.tU8) };
         }
         if fieldName == "Count" {
             if x.Mode == .Const && x.Value.Kind == .String {
@@ -784,13 +784,13 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
         return invalidOp();
     }
     if t.Kind == .Slice {
-        if fieldName == "Data"  return .{ Mode = x.Mode, Type = Types.pointerTo(*c.Out.Table, t.Elem) };
+        if fieldName == "Data"  return .{ Mode = x.Mode, Type = Types.pointerTo(*c.Base.Table, t.Elem) };
         if fieldName == "Count" return .{ Mode = x.Mode, Type = Types.tS64 };
         checkError(c, fieldIdent.Span, "slice has no field '%'", fieldName);
         return invalidOp();
     }
     if t.Kind == .DynamicArray {
-        if fieldName == "Data"      return .{ Mode = x.Mode, Type = Types.pointerTo(*c.Out.Table, t.Elem) };
+        if fieldName == "Data"      return .{ Mode = x.Mode, Type = Types.pointerTo(*c.Base.Table, t.Elem) };
         if fieldName == "Count"     return .{ Mode = x.Mode, Type = Types.tS64 };
         if fieldName == "Allocated" return .{ Mode = x.Mode, Type = Types.tS64 };
         if fieldName == "Allocator" {
@@ -815,7 +815,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
                 checkError(c, sel.Span, "cannot take '.Data' of a non-addressable array");
                 return invalidOp();
             }
-            return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, t.Elem) };
+            return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, t.Elem) };
         }
         checkError(c, fieldIdent.Span, "array has no field '%'", fieldName);
         return invalidOp();
@@ -892,7 +892,7 @@ checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
 checkIndex :: (c: *Checker, idx: *Ast.Index, wantAddr := false) -> Operand {
     x := checkIndexInner(c, idx, wantAddr);
     // An address target does not go through checkExpr: its type is recorded here.
-    if wantAddr && x.Mode != .Invalid && x.Type != null  HM.set(c.Out.ExprTypes, *idx.Base, x.Type);
+    if wantAddr && x.Mode != .Invalid && x.Type != null  setNodeType(c, *idx.Base, x.Type);
     return x;
 }
 
@@ -988,7 +988,7 @@ checkSliceExpr :: (c: *Checker, idx: *Ast.Index, base: Operand, rng: *Ast.Binary
     }
 
     if u.Kind == .String || u.Kind == .UntypedString  return .{ Mode = .Value, Type = Types.tString };
-    return .{ Mode = .Value, Type = Types.sliceOf(*c.Out.Table, u.Elem) };
+    return .{ Mode = .Value, Type = Types.sliceOf(*c.Base.Table, u.Elem) };
 }
 
 checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
@@ -1016,6 +1016,7 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
         info := macroOfCall(c, call);
         if info != null && !c.Yielded {
             if c.Diags.ErrorCount != errors  return invalidOp();
+            if leaveDraft(c)  return invalidOp();
             return checkExpansion(c, call, info, x);
         }
         return x;
@@ -1113,11 +1114,11 @@ calleeEntity :: (c: *Checker, n: *Ast.Node) -> *Entity {
             continue;
         }
         if cur.Kind == .Ident {
-            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) cur);
+            e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) cur);
             return ifx ok then e else null;
         }
         if cur.Kind == .Selector {
-            e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) cur);
+            e, ok := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) cur);
             return ifx ok then e else null;
         }
         break;
@@ -1158,12 +1159,12 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
     // Locate ProcInfo if this is a direct call to a known proc for parameter names/defaults.
     procInfo: *ProcInfo;
     if directEnt != null && directEnt.Kind == .Proc && directEnt.ProcLit != null {
-        pi, hasPi := HM.get(c.Out.Lits, directEnt.ProcLit);
+        pi, hasPi := outGet(c.Out.Lits, c.Base.Lits, directEnt.ProcLit);
         if hasPi  procInfo = pi;
     } else {
         lit := calleeLit(c, call.Expr);
         if lit != null {
-            pi, hasPi := HM.get(c.Out.Lits, lit);
+            pi, hasPi := outGet(c.Out.Lits, c.Base.Lits, lit);
             if hasPi  procInfo = pi;
         }
     }
@@ -1365,7 +1366,7 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
 
     if pt.Results.Count == 0  return .{ Mode = .NoValue, Type = Types.tVoid };
     if pt.Results.Count == 1  return .{ Mode = .Value, Type = pt.Results[0] };
-    return .{ Mode = .Value, Type = Types.tuple(*c.Out.Table, pt.Results) };
+    return .{ Mode = .Value, Type = Types.tuple(*c.Base.Table, pt.Results) };
 }
 
 checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
@@ -1454,19 +1455,21 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             op := checkExpr(c, arg0, null);
             if c.Yielded || op.Mode == .Invalid  return invalidOp();
             if op.Mode == .Interface {
+                if !op.Iface.Info.Complete && leaveDraft(c)  return invalidOp();
                 if !completeInterfaceInfo(c, op.Iface, arg0.Span)  return invalidOp();
                 HM.set(c.Out.InterfaceInfos, arg0, InterfaceTypeInfoUse.{ Iface = op.Iface.Info });
-                return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTiInterface) };
+                return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, c.Base.Table.TTiInterface) };
             }
             if op.Mode == .Module {
                 if op.Mod.Iface == null {
                     checkError(c, arg0.Span, "'typeInfo' takes a type, an interface or an interface instance; '%' is a module", op.Mod.Name);
                     return invalidOp();
                 }
+                if op.Mod.TypeInfo == null && leaveDraft(c)  return invalidOp();
                 info, ok := instanceInfoOf(c, op.Mod);
                 if !ok  return invalidOp();
                 HM.set(c.Out.InterfaceInfos, arg0, InterfaceTypeInfoUse.{ Instance = info });
-                return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTiIfaceInstance) };
+                return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, c.Base.Table.TTiIfaceInstance) };
             }
         }
         t := checkType(c, arg0);
@@ -1480,8 +1483,8 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             return invalidOp();
         }
         HM.set(c.Out.TypeValues, arg0, t);
-        HM.set(c.Out.ExprTypes, arg0, t);
-        return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, c.Out.Table.TTypeInfo) };
+        setNodeType(c, arg0, t);
+        return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, c.Base.Table.TTypeInfo) };
     }
     if b == .CompilerReport {
         if !inCompileTimeCode(c) {
@@ -1522,7 +1525,7 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         }
         if b == .ArrayAdd {
             if call.Args.Count == 1 {
-                return .{ Mode = .Value, Type = Types.pointerTo(*c.Out.Table, elemType) };
+                return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, elemType) };
             }
             if call.Args.Count != 2 {
                 checkError(c, call.Span, "arrayAdd expects 1 or 2 arguments");
@@ -1597,7 +1600,7 @@ convertCVararg :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
         case .UntypedFloat;
             target = Types.tF64;
         case .UntypedNull;
-            target = Types.pointerTo(*c.Out.Table, Types.tVoid);
+            target = Types.pointerTo(*c.Base.Table, Types.tVoid);
         case .Int, .Enum;
             base := ifx u.Kind == .Enum then u.Elem else u;
             target = ifx base.Size < 4 then Types.tS32 else base;
@@ -1625,7 +1628,7 @@ convertCVararg :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
     if target != x.Type {
         if x.Mode == .Const {
             x.Type = target;
-            HM.set(c.Out.ExprTypes, n, target);
+            setNodeType(c, n, target);
             HM.set(c.Out.Values, n, x.Value);
         } else {
             recordConvert(c, n, target);
@@ -1661,7 +1664,7 @@ canExplicitCast :: (c: *Checker, from: *Types.Type, to: *Types.Type) -> bool {
     if Types.isTypeValue(from) || Types.isTypeValue(to) {
         if Types.isTypeValue(from) && Types.isTypeValue(to)  return true;
         other := Types.underlying(ifx Types.isTypeValue(from) then to else from);
-        if other.Kind == .Pointer && other.Elem == c.Out.Table.TTypeInfo  return true;
+        if other.Kind == .Pointer && other.Elem == c.Base.Table.TTypeInfo  return true;
         return false;
     }
     if Types.canConvertImplicit(from, to)  return true;
@@ -1738,7 +1741,7 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
                     convert(c, *eOp, elemT, lit.Elems[i]);
                 }
             }
-            arrT := Types.arrayOf(*c.Out.Table, elemT, lit.Elems.Count);
+            arrT := Types.arrayOf(*c.Base.Table, elemT, lit.Elems.Count);
             return .{ Mode = .Value, Type = arrT };
         }
         checkError(c, lit.Span, "cannot infer type of compound literal");
@@ -2102,7 +2105,7 @@ checkOrBranch :: (c: *Checker, ob: *Ast.OrBranch) -> Operand {
             }
         }
         if n == 2  return .{ Mode = .Value, Type = x.Type.Results[0] };
-        return .{ Mode = .Value, Type = Types.tuple(*c.Out.Table, x.Type.Results[0..<(n - 1)]) };
+        return .{ Mode = .Value, Type = Types.tuple(*c.Base.Table, x.Type.Results[0..<(n - 1)]) };
     }
 
     if !isErrorType(x.Type) {
@@ -2149,6 +2152,7 @@ checkOrElse :: (c: *Checker, oe: *Ast.OrElse, expected: *Types.Type) -> Operand 
 }
 
 checkProcLitExpr :: (c: *Checker, lit: *Ast.ProcLit) -> Operand {
+    if leaveDraft(c)  return invalidOp();
     info := registerProcLit(c, lit, "");
     if c.Yielded || info == null  return invalidOp();
     return .{ Mode = .Const, Type = info.Type, Proc = info };
@@ -2156,7 +2160,7 @@ checkProcLitExpr :: (c: *Checker, lit: *Ast.ProcLit) -> Operand {
 
 checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) -> Operand {
     if d.Name == "caller_location" {
-        return .{ Mode = .Value, Type = c.Out.Table.TSourceCodeLocation };
+        return .{ Mode = .Value, Type = c.Base.Table.TSourceCodeLocation };
     }
     if d.Name == "caller_scope" {
         checkError(c, d.Span, "'#caller_scope' is only allowed as the type of a parameter of an #expand procedure");
@@ -2166,6 +2170,7 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
         return checkRun(c, d);
     }
     if d.Name == "code" {
+        if leaveDraft(c)  return invalidOp();
         return checkCode(c, d);
     }
     if d.Name == "type" && d.Operand != null {
@@ -2176,11 +2181,12 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
                 checkError(c, d.Operand.Span, "cannot make a distinct type from void");
                 return invalidOp();
             }
-            return .{ Mode = .Type, Type = Types.newDistinct(*c.Out.Table, "", base) };
+            return .{ Mode = .Type, Type = Types.newDistinct(*c.Base.Table, "", base) };
         }
         return .{ Mode = .Type, Type = base };
     }
     if d.Name == "insert" {
+        if leaveDraft(c)  return invalidOp();
         nodes, ok := insertCode(c, d, expr = true);
         if !ok || nodes.Count != 1  return invalidOp();
         savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
@@ -2208,6 +2214,7 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
         return checkProcedureOfCall(c, d);
     }
     if d.Name == "interface" {
+        if leaveDraft(c)  return invalidOp();
         return checkInterfaceValue(c, d);
     }
     if d.Name == "exists" {
@@ -2235,7 +2242,7 @@ immutableStringReason :: (c: *Checker, n: *Ast.Node) -> string, bool {
     if u == null  return "", false;
     if u.Kind == .Index {
         idx := cast(*Ast.Index) u;
-        bt, ok := HM.get(c.Out.ExprTypes, idx.Expr);
+        bt, ok := nodeType(c, idx.Expr);
         if ok && bt != null {
             bu := Types.underlying(bt);
             if bu.Kind == .String || bu.Kind == .UntypedString {
@@ -2247,7 +2254,7 @@ immutableStringReason :: (c: *Checker, n: *Ast.Node) -> string, bool {
         if sel.Field != null && sel.Field.Kind == .Ident {
             fname := (cast(*Ast.Ident) sel.Field).Name;
             if fname == "Data" || fname == "Count" {
-                bt, ok := HM.get(c.Out.ExprTypes, sel.Expr);
+                bt, ok := nodeType(c, sel.Expr);
                 if ok && bt != null {
                     bu := Types.underlying(bt);
                     if bu.Kind == .String || bu.Kind == .UntypedString {

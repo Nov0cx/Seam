@@ -64,6 +64,10 @@ checkProcBody :: (c: *Checker, info: *ProcInfo) {
     }
 
     failed := c.Diags.ErrorCount > errBefore || info.UsesFailed;
+    if c.Draft != null {
+        c.Draft.Failed = failed;
+        return;
+    }
     info.BodyState = ifx failed then BodyState.Failed else BodyState.Done;
     arrayAdd(*c.Out.Procs, info);
     wakeProcWaiters(c, info);
@@ -89,8 +93,8 @@ checkStmtList :: (c: *Checker, stmts: [] *Ast.Node) {
 checkStmt :: (c: *Checker, n: *Ast.Node) {
     if n == null || c.Yielded  return;
     savedFile := c.File;
-    if HM.count(c.Out.NodeFiles) > 0 {
-        nf, hasNf := HM.get(c.Out.NodeFiles, n);
+    if outAny(c.Out.NodeFiles, c.Base.NodeFiles) {
+        nf, hasNf := outGet(c.Out.NodeFiles, c.Base.NodeFiles, n);
         if hasNf && nf != null  c.File = nf;
     }
     defer c.File = savedFile;
@@ -105,6 +109,7 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
             if es.Expr != null && es.Expr.Kind == .Directive {
                 d := cast(*Ast.Directive) es.Expr;
                 if d.Name == "import" {
+                    if leaveDraft(c)  return;
                     mod := resolveImport(c, d);
                     if mod != null {
                         tr := new(TrackedImport, c.ScratchAlloc);
@@ -116,6 +121,7 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
                     return;
                 }
                 if d.Name == "insert" {
+                    if leaveDraft(c)  return;
                     nodes, ok := insertCode(c, d, expr = false);
                     if ok {
                         savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
@@ -172,7 +178,7 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
             } else if c.LoopDepth == 0 {
                 checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
             } else {
-                HM.remove(c.Out.BranchTargets, br);
+                outRemove(c, c.Out.BranchTargets, c.Base.BranchTargets, br);
             }
         case .PushContext;
             checkPushContext(c, cast(*Ast.PushContext) n);
@@ -639,7 +645,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
                 return;
             }
             if f.ByPointer {
-                elemType = Types.pointerTo(*c.Out.Table, elemType);
+                elemType = Types.pointerTo(*c.Base.Table, elemType);
             } else if Types.isNoCopy(elemType) {
                 checkError(c, f.Iter.Span, "cannot iterate by value over '#no_copy' type %; use 'for *'", typeName(elemType));
             }
@@ -673,6 +679,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
 
 // Resolves a forExpansion macro for a 'for' statement over a custom type.
 checkForExpansion :: (c: *Checker, f: *Ast.For, x: Operand, reverse: bool) -> *Ast.Call, bool {
+    if leaveDraft(c)  return null, true;
     res := lookup(c, c.Scope, "forExpansion");
     if c.OpenProducers > 0 && !c.FinalPass && !c.ProducersBlocked && (res.Entity == null || res.Entity.Owner == null) {
         yieldName(c, c.Scope, "forExpansion");
@@ -803,7 +810,7 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
     if c.ReturnExpansion != c.Expansion {
         HM.set(c.Out.ReturnTargets, ret, c.ReturnExpansion);
     } else {
-        HM.remove(c.Out.ReturnTargets, ret);
+        outRemove(c, c.Out.ReturnTargets, c.Base.ReturnTargets, ret);
     }
     expected := currentResults(c);
 
@@ -914,7 +921,7 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
         if c.Yielded  return;
         for nameNode: d.Names {
             if nameNode.Kind != .Ident  continue;
-            e, ok := HM.get(c.Out.Defs, cast(*Ast.Ident) nameNode);
+            e, ok := outGet(c.Out.Defs, c.Base.Defs, cast(*Ast.Ident) nameNode);
             if !ok || e == null || e.Type == null || e.Type.Kind == .Invalid  continue;
             sub, baseDeref, isStruct := unwrapUsingStruct(e.Type);
             if !isStruct {
@@ -952,7 +959,7 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
             return;
         }
         if es.Expr != null && es.Expr.Kind == .Ident {
-            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) es.Expr);
+            e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) es.Expr);
             if ok && e != null && e.Type != null {
                 sub, baseDeref, isStruct := unwrapUsingStruct(e.Type);
                 if isStruct {
@@ -987,7 +994,7 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
     if n == null  return false;
     if n.Kind == .Return {
         ret := cast(*Ast.Return) n;
-        retTarget, has := HM.get(c.Out.ReturnTargets, ret);
+        retTarget, has := outGet(c.Out.ReturnTargets, c.Base.ReturnTargets, ret);
         if has  return isAncestorExpansion(target, retTarget);
         return isAncestorExpansion(target, current);
     }
@@ -1003,12 +1010,12 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
         if es.Expr != null && es.Expr.Kind == .Directive {
             d := cast(*Ast.Directive) es.Expr;
             if d.Name == "insert" {
-                nodes, ok := HM.get(c.Out.Inserts, d);
+                nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, d);
                 if ok  return terminatesListFor(c, nodes, current, target);
             }
         }
         if es.Expr != null && es.Expr.Kind == .Call {
-            exp, ok := HM.get(c.Out.Expansions, cast(*Ast.Call) es.Expr);
+            exp, ok := outGet(c.Out.Expansions, c.Base.Expansions, cast(*Ast.Call) es.Expr);
             if ok && exp != null  return terminatesListFor(c, exp.Body, exp, target);
         }
         return false;
@@ -1018,7 +1025,7 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
     if n.Kind == .If {
         ifn := cast(*Ast.If) n;
         if ifn.IsStatic {
-            taken, ok := HM.get(c.Out.StaticIfs, n);
+            taken, ok := outGet(c.Out.StaticIfs, c.Base.StaticIfs, n);
             if !ok  return false;
             branch := ifx taken then ifn.Body else ifn.ElseStmt;
             return terminatesFor(c, branch, current, target);

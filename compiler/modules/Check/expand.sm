@@ -26,15 +26,15 @@ Expansion :: struct {
 
 // The macro that the call v calls after its check, or null.
 macroOfCall :: (c: *Checker, v: *Ast.Call) -> *ProcInfo {
-    polyLit, hasPoly := HM.get(c.Out.PolyCalls, v);
+    polyLit, hasPoly := outGet(c.Out.PolyCalls, c.Base.PolyCalls, v);
     if hasPoly && polyLit != null {
-        info, ok := HM.get(c.Out.Lits, polyLit);
+        info, ok := outGet(c.Out.Lits, c.Base.Lits, polyLit);
         if ok && info != null && info.IsMacro  return info;
         return null;
     }
     lit := calleeLit(c, v.Expr);
     if lit == null  return null;
-    info, ok := HM.get(c.Out.Lits, lit);
+    info, ok := outGet(c.Out.Lits, c.Base.Lits, lit);
     if ok && info != null && info.IsMacro  return info;
     return null;
 }
@@ -45,10 +45,10 @@ calleeLit :: (c: *Checker, n: *Ast.Node) -> *Ast.ProcLit {
     if n.Kind == .Paren    return calleeLit(c, (cast(*Ast.Paren) n).Expr);
     if n.Kind == .ProcLit  return cast(*Ast.ProcLit) n;
     if n.Kind == .Ident {
-        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
+        e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) n);
         if ok && e != null && e.Kind == .Proc  return e.ProcLit;
     } else if n.Kind == .Selector {
-        e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) n);
+        e, ok := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) n);
         if ok && e != null && e.Kind == .Proc  return e.ProcLit;
     }
     return null;
@@ -110,6 +110,7 @@ prepareMacroArgs :: (c: *Checker, v: *Ast.Call, pt: *Ast.ProcType) -> [] *Ast.No
         }
         last    := pt.Params[pt.Params.Count - 1];
         isTyped := (cast(*Ast.Ident) last.Type).Name == "TypedCode";
+        if leaveDraft(c)  return v.Args, false;
         quote   := makeCodeQuote(c, cast(*Ast.Node) v.Trailing, isTyped, autoQuote = false);
         name    := Ast.newNode(Ast.Ident, .Ident, v.Trailing.Span, c.OutAlloc);
         name.Name = "body";
@@ -150,6 +151,7 @@ prepareMacroArgs :: (c: *Checker, v: *Ast.Call, pt: *Ast.ProcType) -> [] *Ast.No
             continue;
         }
         isTyped := (cast(*Ast.Ident) pt.Params[pi].Type).Name == "TypedCode";
+        if leaveDraft(c)  return v.Args, false;
         quote := makeCodeQuote(c, value, isTyped, autoQuote = true);
         if isNamed {
             named := Ast.newNode(Ast.FieldValue, .FieldValue, fv.Span, c.OutAlloc);
@@ -219,7 +221,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         checkError(c, v.Span, "an #expand procedure can only be called in a procedure body");
         return invalidOp();
     }
-    plan, planned := HM.get(c.Out.CallPlans, v);
+    plan, planned := outGet(c.Out.CallPlans, c.Base.CallPlans, v);
     if !planned  return invalidOp();
 
     depth := ifx c.Expansion != null then c.Expansion.Depth + 1 else 1;
@@ -245,7 +247,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         return invalidOp();
     }
 
-    exp, hasExp := HM.get(c.Out.Expansions, v);
+    exp, hasExp := outGet(c.Out.Expansions, c.Base.Expansions, v);
     if !hasExp || exp == null || exp.Info != info {
         exp = new(Expansion, c.OutAlloc);
         exp.Call = v;
@@ -299,7 +301,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             arg := planArg(plan, i);
             bound := false;
             if arg != null && arg.Kind == .Ident {
-                argE, hasArgE := HM.get(c.Out.Uses, cast(*Ast.Ident) arg);
+                argE, hasArgE := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) arg);
                 if hasArgE && argE != null {
                     cs, foundCs := findCallerScope(c.Expansion, argE);
                     if foundCs {
@@ -322,14 +324,14 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             if arg != null && arg.Kind == .Directive {
                 d := cast(*Ast.Directive) arg;
                 if d.Name == "code" {
-                    q, hasQ := HM.get(c.Out.Quotes, d);
+                    q, hasQ := outGet(c.Out.Quotes, c.Base.Quotes, d);
                     if hasQ  e.Value = Types.constS64(cast(s64) q);
                 }
             }
-        } else if e.Type == c.Out.Table.TForFlags {
+        } else if e.Type == c.Base.Table.TForFlags {
             arg := planArg(plan, i);
             if arg != null {
-                val, isConst := HM.get(c.Out.Values, arg);
+                val, isConst := outGet(c.Out.Values, c.Base.Values, arg);
                 if isConst {
                     e.Kind  = .Const;
                     e.Value = val;
@@ -531,7 +533,7 @@ findCallerScope :: (exp: *Expansion, e: *Entity) -> CallerScope, bool {
 checkCallerScopeMember :: (c: *Checker, v: *Ast.Selector, field: *Ast.Ident) -> Operand {
     base: *Entity;
     if v.Expr != null && v.Expr.Kind == .Ident {
-        b, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) v.Expr);
+        b, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) v.Expr);
         if ok  base = b;
     }
     cs, found := findCallerScope(c.Expansion, base);

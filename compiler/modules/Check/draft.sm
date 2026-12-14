@@ -1,0 +1,399 @@
+// Parallel checking of procedure bodies (Apache 2.0 license, see LICENSE).
+//
+// step checks the ready procedure bodies as one batch. Each body is checked as a draft: the draft reads
+// the state of the check before the batch and writes its output into its own maps and lists. Then the
+// checker thread commits the drafts in the order of the queue. A draft that waits, or that must change
+// state that the other drafts read (a task, an instance, #run), stops; the checker thread checks that
+// body again at its place in the order. Without a pool the drafts run one after the other and give the
+// same result.
+
+Draft :: struct {
+    Task:       *Task;
+    Out:        *CheckedFile; // the maps that the draft writes; the other fields are those of Base
+    Diags:      Diag.Diagnostics;
+    Again:      bool; // the checker thread checks the body again
+    Failed:     bool;
+    Used:       [..] *Entity;
+    Written:    [..] *Entity;
+    Trackers:   [..] *TrackedImport;
+    ValueProcs: [..] *ProcInfo;
+    Instances:  [..] DraftInstance; // the instances that the draft made, in order
+    Types:      *HM.Map(*Ast.Node, *Types.Type); // the types of nodes outside of the body
+    File:       *Source.SourceFile; // the body: File and the span Lo..Hi
+    Lo:         u32;
+    Hi:         u32;
+    // The lists of the ProcInfo before the draft. The checker thread puts them back when it checks the
+    // body again.
+    Locals:       [..] *Entity;
+    TailParams:   [..] TailParam;
+    UsingAliases: [..] *Entity;
+}
+
+DraftInstance :: struct {
+    Tmpl: *PolyProcTemplate;
+    Args: [] PolyArg;
+    Info: *ProcInfo;
+}
+
+DraftBatch :: struct {
+    Checker: *Checker;
+    Drafts:  [] Draft;
+    Workers: [] *Checker;
+    Lock:    Thread.Mutex;
+    Next:    s64; // the next draft for a worker
+}
+
+// In a draft: the node is in the body of the draft. Only this draft checks it.
+ownsNode :: (c: *Checker, n: *Ast.Node) -> bool {
+    d := c.Draft;
+    return n.Span.Lo >= d.Lo && n.Span.Hi <= d.Hi && c.File == d.File;
+}
+
+// In a draft: stops the check of the body. The checker thread checks it again. False outside of drafts.
+leaveDraft :: (c: *Checker) -> bool {
+    if c.Draft == null  return false;
+    c.Draft.Again = true;
+    c.Yielded = true;
+    return true;
+}
+
+markUsed :: (c: *Checker, e: *Entity) {
+    if e.Used  return;
+    if c.Draft != null  arrayAdd(*c.Draft.Used, e);
+    else                e.Used = true;
+}
+
+markWritten :: (c: *Checker, e: *Entity) {
+    if e.Written  return;
+    if c.Draft != null  arrayAdd(*c.Draft.Written, e);
+    else                e.Written = true;
+}
+
+markTrackerUsed :: (c: *Checker, tr: *TrackedImport) {
+    if tr.Used  return;
+    if c.Draft != null  arrayAdd(*c.Draft.Trackers, tr);
+    else                tr.Used = true;
+}
+
+markUsedAsValue :: (c: *Checker, info: *ProcInfo) {
+    if info.UsedAsValue  return;
+    if c.Draft != null  arrayAdd(*c.Draft.ValueProcs, info);
+    else                info.UsedAsValue = true;
+}
+
+// Checks the ready procedure bodies as one batch of drafts and commits them in the order of the queue.
+runProcBatch :: (c: *Checker) {
+    count := c.ReadyProcs.Count;
+    b: DraftBatch;
+    b.Checker = c;
+    b.Drafts  = newArray(count, Draft, c.ScratchAlloc);
+    for t, i: c.ReadyProcs {
+        t.InQueue = false;
+        b.Drafts[i].Task = t;
+    }
+    c.ReadyProcs.Count = 0;
+
+    workers := Jobs.slots(c.Opts.Pool);
+    if workers > count  workers = count;
+    b.Workers = newArray(workers, *Checker, c.ScratchAlloc);
+    for i: 0..<workers  b.Workers[i] = makeDraftWorker(c, i);
+
+    c.Base.Table.Parallel = workers > 1;
+    Jobs.forEach(c.Opts.Pool, workers, draftWorker, *b);
+    c.Base.Table.Parallel = false;
+
+    for *d: b.Drafts  commitDraft(c, d);
+    for a: c.DraftTemps  arenaReset(a);
+}
+
+#scope_file
+
+// A copy of c for worker i. Allocations go to arenas of the worker; the lists of the check do not grow.
+makeDraftWorker :: (c: *Checker, i: s64) -> *Checker {
+    for c.DraftTemps.Count <= i {
+        a := new(Arena, c.ScratchAlloc);
+        arenaInit(a, 64 * KiB, HEAP);
+        arrayAdd(*c.DraftTemps, a);
+        k := new(Arena, c.OutAlloc);
+        arenaInit(k, 64 * KiB, HEAP);
+        arrayAdd(*c.Base.DraftArenas, k);
+    }
+    temp := arenaAllocator(c.DraftTemps[i]);
+    keep := arenaAllocator(c.Base.DraftArenas[i]);
+    w := cast(*Checker) alloc(sizeOf(Checker), alignOf(Checker), temp);
+    copyMemory(w, c, sizeOf(Checker));
+    w.OutAlloc     = keep;
+    w.ScratchAlloc = keep;
+    w.SourceAlloc  = keep;
+    w.DraftAlloc   = temp;
+    w.ArgCache     = HM.create(*Ast.Node, Operand, 16, temp);
+    w.Speculative  = 0;
+    w.Trials       = 0;
+    fresh: [..] *Ast.Node;
+    fresh.Allocator = temp;
+    w.SpecConverts = fresh;
+    types: [..] *Types.Type;
+    types.Allocator = temp;
+    w.ActiveTypes = types;
+    trap(*w.AllTopDecls);
+    trap(*w.TrackedImports);
+    trap(*w.PreludeMods);
+    trap(*w.Tasks);
+    trap(*w.ReadyDecls);
+    trap(*w.ReadyProcs);
+    trap(*w.WaitingDecls);
+    trap(*w.WaitingProcs);
+    trap(*w.Producers);
+    trap(*w.NameWaiters);
+    trap(*w.Typechecked);
+    trap(*w.NewInstances);
+    trap(*w.PolyPlaceholders);
+    trap(*w.Instances);
+    trap(*w.CheckAll);
+    trap(*w.AddContexts);
+    return w;
+}
+
+// A draft must not add to the lists of the check: the list grows into an allocator that fails.
+trap :: (a: *[..] $T) {
+    r := cast(*RawArray) a;
+    r.Allocated = r.Count;
+    r.Allocator = .{ Proc = trapProc };
+}
+
+trapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void #no_warnings("unused_param") {
+    if mode == .Allocate || mode == .Resize  writeStderr("internal error: a draft adds to a list of the check\n");
+    return null;
+}
+
+draftWorker :: (index: s64, data: *void) {
+    b := cast(*DraftBatch) data;
+    w := b.Workers[index];
+    mark := tempMark();
+    defer tempRewind(mark);
+    for true {
+        Thread.mutexLock(*b.Lock);
+        i := b.Next;
+        b.Next += 1;
+        Thread.mutexUnlock(*b.Lock);
+        if i >= b.Drafts.Count  break;
+        checkDraft(w, *b.Drafts[i]);
+    }
+}
+
+checkDraft :: (c: *Checker, d: *Draft) {
+    t := d.Task;
+    co := taskCheckOnly(t);
+    if t.Done || (co != null && co.WhereFalse) {
+        d.Again = true;
+        return;
+    }
+    info := t.ProcInfo;
+    temp := c.DraftAlloc;
+    d.Out = draftOutput(c.Base, temp);
+    Diag.init(*d.Diags, temp);
+    d.Used.Allocator       = temp;
+    d.Written.Allocator    = temp;
+    d.Trackers.Allocator   = temp;
+    d.ValueProcs.Allocator = temp;
+    d.Instances.Allocator  = temp;
+    d.Types = HM.create(*Ast.Node, *Types.Type, 0, temp);
+    d.File  = info.File;
+    if info.Lit.Body != null {
+        d.Lo = info.Lit.Body.Span.Lo;
+        d.Hi = info.Lit.Body.Span.Hi;
+    }
+    d.Locals       = info.Locals;
+    d.TailParams   = info.TailParams;
+    d.UsingAliases = info.UsingAliases;
+    info.Locals.Allocator       = c.OutAlloc;
+    info.TailParams.Allocator   = c.OutAlloc;
+    info.UsingAliases.Allocator = c.OutAlloc;
+
+    HM.clear(c.ArgCache);
+    c.SpecConverts.Count = 0;
+    c.ActiveTypes.Count  = 0;
+    c.Out        = d.Out;
+    c.Diags      = *d.Diags;
+    c.OutDiags   = *d.Diags;
+    c.Draft      = d;
+    c.Yielded    = false;
+    c.Wait       = .{};
+    c.FinalPass  = false;
+    c.ActiveTask = t;
+    checkProcBody(c, info);
+    if c.Yielded  d.Again = true;
+    c.Draft      = null;
+    c.ActiveTask = null;
+}
+
+// The output of a draft: empty maps, and the other fields of base. Its lists do not grow.
+draftOutput :: (base: *CheckedFile, a: Allocator) -> *CheckedFile {
+    o := cast(*CheckedFile) alloc(sizeOf(CheckedFile), alignOf(CheckedFile), a);
+    o.Root        = base.Root;
+    o.ContextType = base.ContextType;
+    o.GrowArray   = base.GrowArray;
+    o.FreeArray   = base.FreeArray;
+    o.Codes        = base.Codes;
+    o.Procs        = base.Procs;
+    o.Globals      = base.Globals;
+    o.ForeignProcs = base.ForeignProcs;
+    o.Libraries    = base.Libraries;
+    o.Explanations = base.Explanations;
+    trap(*o.Codes);
+    trap(*o.Procs);
+    trap(*o.Globals);
+    trap(*o.ForeignProcs);
+    trap(*o.Libraries);
+    trap(*o.Explanations);
+    o.Converts        = HM.create(*Ast.Node, *Types.Type, 0, a);
+    o.TypeValues      = HM.create(*Ast.Node, *Types.Type, 0, a);
+    o.Values          = HM.create(*Ast.Node, Types.ConstValue, 0, a);
+    o.Uses            = HM.create(*Ast.Ident, *Entity, 0, a);
+    o.Defs            = HM.create(*Ast.Ident, *Entity, 0, a);
+    o.ModuleSelectors = HM.create(*Ast.Selector, *Entity, 0, a);
+    o.SelectorPaths   = HM.create(*Ast.Selector, [] FieldStep, 0, a);
+    o.CompoundPaths   = HM.create(*Ast.FieldValue, [] FieldStep, 0, a);
+    o.FieldDefaults   = HM.create(*Types.Type, *HM.Map(s64, *Ast.Node), 0, a);
+    o.CallPlans       = HM.create(*Ast.Call, CallPlan, 0, a);
+    o.Lits            = HM.create(*Ast.ProcLit, *ProcInfo, 0, a);
+    o.ProcNames       = HM.create(*Ast.ProcLit, string, 0, a);
+    o.Fors            = HM.create(*Ast.For, ForInfo, 0, a);
+    o.StaticIfs       = HM.create(*Ast.Node, bool, 0, a);
+    o.BranchHints     = HM.create(*Ast.Node, Ast.BranchHint, 0, a);
+    o.PushAliases     = HM.create(*Ast.PushContext, bool, 0, a);
+    o.NodeFiles       = HM.create(*Ast.Node, *Source.SourceFile, 0, a);
+    o.PolyCalls       = HM.create(*Ast.Call, *Ast.ProcLit, 0, a);
+    o.ProcOfCall      = HM.create(*Ast.Directive, *Ast.ProcLit, 0, a);
+    o.OperatorCalls   = HM.create(*Ast.Node, OperatorCall, 0, a);
+    o.IndexWrites     = HM.create(*Ast.Index, *Ast.Call, 0, a);
+    o.AssignOps       = HM.create(*Ast.Assign, AssignOp, 0, a);
+    o.InterfaceInfos  = HM.create(*Ast.Node, InterfaceTypeInfoUse, 0, a);
+    o.Runs            = HM.create(*Ast.Directive, *RunInfo, 0, a);
+    o.Inserts         = HM.create(*Ast.Directive, [] *Ast.Node, 0, a);
+    o.Quotes          = HM.create(*Ast.Directive, CodeHandle, 0, a);
+    o.Expansions      = HM.create(*Ast.Call, *Expansion, 0, a);
+    o.ReturnTargets   = HM.create(*Ast.Return, *Expansion, 0, a);
+    o.BranchTargets   = HM.create(*Ast.Branch, *Ast.For, 0, a);
+    o.PolyStructs     = HM.create(*Ast.StructType, *PolyStructTemplate, 0, a);
+    o.AtomicCalls     = HM.create(*Ast.Call, AtomicCall, 0, a);
+    return o;
+}
+
+commitDraft :: (c: *Checker, d: *Draft) {
+    t := d.Task;
+    if t.Done  return;
+    info := t.ProcInfo;
+    if d.Again {
+        if d.Out != null {
+            info.Locals       = d.Locals;
+            info.TailParams   = d.TailParams;
+            info.UsingAliases = d.UsingAliases;
+        }
+        runTask(c, t, finalPass = false);
+        return;
+    }
+    co := taskCheckOnly(t);
+    if co != null && co.WhereFalse {
+        t.Done = true;
+        t.Waiting = .{};
+        return;
+    }
+
+    // An instance that an earlier draft or the checker thread made replaces the instance of this draft.
+    replaced := HM.create(*Ast.ProcLit, *Ast.ProcLit, 0, TEMP);
+    for inst: d.Instances {
+        known: *ProcInfo;
+        for prev: inst.Tmpl.Instances {
+            if polyArgsEqual(prev.Args, inst.Args) {
+                known = prev.Info;
+                break;
+            }
+        }
+        if known != null {
+            HM.set(replaced, inst.Info.Lit, known.Lit);
+            continue;
+        }
+        arrayAdd(*inst.Tmpl.Instances, PolyProcInstance.{ Args = inst.Args, Info = inst.Info });
+        enqueueProcBody(c, inst.Info);
+    }
+
+    slot := 0;
+    for true {
+        n, ty, ok := HM.nextEntry(d.Types, *slot);
+        if !ok  break;
+        n.ExprType = ty.*;
+    }
+
+    o := d.Out;
+    base := c.Base;
+    merge(base.Converts, o.Converts);
+    merge(base.TypeValues, o.TypeValues);
+    merge(base.Values, o.Values);
+    merge(base.Uses, o.Uses);
+    merge(base.Defs, o.Defs);
+    merge(base.ModuleSelectors, o.ModuleSelectors);
+    merge(base.SelectorPaths, o.SelectorPaths);
+    merge(base.CompoundPaths, o.CompoundPaths);
+    merge(base.FieldDefaults, o.FieldDefaults);
+    merge(base.CallPlans, o.CallPlans);
+    merge(base.Lits, o.Lits);
+    merge(base.ProcNames, o.ProcNames);
+    merge(base.Fors, o.Fors);
+    merge(base.StaticIfs, o.StaticIfs);
+    merge(base.BranchHints, o.BranchHints);
+    merge(base.PushAliases, o.PushAliases);
+    merge(base.NodeFiles, o.NodeFiles);
+    if HM.count(replaced) > 0 {
+        slot = 0;
+        for true {
+            _, lit, ok := HM.nextEntry(o.PolyCalls, *slot);
+            if !ok  break;
+            to, found := HM.get(replaced, lit.*);
+            if found  lit.* = to;
+        }
+    }
+    merge(base.PolyCalls, o.PolyCalls);
+    merge(base.ProcOfCall, o.ProcOfCall);
+    merge(base.OperatorCalls, o.OperatorCalls);
+    merge(base.IndexWrites, o.IndexWrites);
+    merge(base.AssignOps, o.AssignOps);
+    merge(base.InterfaceInfos, o.InterfaceInfos);
+    merge(base.Runs, o.Runs);
+    merge(base.Inserts, o.Inserts);
+    merge(base.Quotes, o.Quotes);
+    merge(base.Expansions, o.Expansions);
+    merge(base.ReturnTargets, o.ReturnTargets);
+    merge(base.BranchTargets, o.BranchTargets);
+    merge(base.PolyStructs, o.PolyStructs);
+    merge(base.AtomicCalls, o.AtomicCalls);
+    if base.GrowArray == null  base.GrowArray = o.GrowArray;
+    if base.FreeArray == null  base.FreeArray = o.FreeArray;
+
+    for e: d.Used        e.Used = true;
+    for e: d.Written     e.Written = true;
+    for tr: d.Trackers   tr.Used = true;
+    for p: d.ValueProcs  p.UsedAsValue = true;
+
+    outDiags := ifx co != null then *co.Diags else c.OutDiags;
+    for i: 0..<d.Diags.List.Count {
+        d.Diags.List[i].Message = Strings.clone(d.Diags.List[i].Message, outDiags.Allocator);
+    }
+    commitTaskDiags(outDiags, *d.Diags);
+
+    info.BodyState = ifx d.Failed then BodyState.Failed else BodyState.Done;
+    arrayAdd(*c.Out.Procs, info);
+    wakeProcWaiters(c, info);
+    t.Done = true;
+    t.Waiting = .{};
+}
+
+merge :: (dst: *HM.Map($K, $V), src: *HM.Map(K, V)) {
+    if HM.count(src) == 0  return;
+    slot := 0;
+    for true {
+        k, v, ok := HM.nextEntry(src, *slot);
+        if !ok  break;
+        HM.set(dst, k, v.*);
+    }
+}

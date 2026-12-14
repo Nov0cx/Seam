@@ -73,7 +73,7 @@ addToScopeMap :: (c: *Checker, table: *HM.Map(string, *Entity), e: *Entity) -> b
     HM.set(table, key, set);
     // A local procedure is resolved at its declaration, before the set exists.
     if existing.Kind == .Proc && existing.ProcLit != null {
-        info, found := HM.get(c.Out.Lits, existing.ProcLit);
+        info, found := outGet(c.Out.Lits, c.Base.Lits, existing.ProcLit);
         if found && info != null  nameOverload(c, existing, info);
     } else if existing.Kind == .PolyProc && existing.PolyProc != null {
         existing.PolyProc.SymbolBase = polyOverloadBase(c, existing);
@@ -190,16 +190,16 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
         }
 
         if lv.Ambiguous {
-            for tr: usedTrackers  tr.Used = true;
+            for tr: usedTrackers  markTrackerUsed(c, tr);
             return .{ Ambiguous = true };
         }
         if lv.Set != null {
-            for tr: usedTrackers  tr.Used = true;
+            for tr: usedTrackers  markTrackerUsed(c, tr);
             return .{ Entity = lv.Set };
         }
         if lv.First != null {
             if !lv.FirstOwn {
-                for tr: usedTrackers  tr.Used = true;
+                for tr: usedTrackers  markTrackerUsed(c, tr);
             }
             return .{ Entity = lv.First };
         }
@@ -386,24 +386,24 @@ resolveLocalEntity :: (c: *Checker, e: *Entity) {
 
 isConstDefaultNode :: (c: *Checker, n: *Ast.Node) -> bool {
     if n == null  return false;
-    if HM.contains(c.Out.Values, n) || HM.contains(c.Out.TypeValues, n)  return true;
+    if outContains(c.Out.Values, c.Base.Values, n) || outContains(c.Out.TypeValues, c.Base.TypeValues, n)  return true;
     if n.Kind == .BasicLit && (cast(*Ast.BasicLit) n).TokKind == .Null  return true;
     if n.Kind == .Paren  return isConstDefaultNode(c, (cast(*Ast.Paren) n).Expr);
     if n.Kind == .Ifx {
         v := cast(*Ast.Ifx) n;
         if v.IsStatic {
-            taken, ok := HM.get(c.Out.StaticIfs, n);
+            taken, ok := outGet(c.Out.StaticIfs, c.Base.StaticIfs, n);
             if ok  return isConstDefaultNode(c, ifx taken then v.ThenExpr else v.ElseExpr);
         }
         return false;
     }
     if n.Kind == .ProcLit  return true;
     if n.Kind == .Ident {
-        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) n);
+        e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) n);
         return ok && e != null && ((e.Kind == .Const && e.Run == null) || e.Kind == .Proc);
     }
     if n.Kind == .Selector {
-        e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) n);
+        e, ok := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) n);
         return ok && e != null && ((e.Kind == .Const && e.Run == null) || e.Kind == .Proc);
     }
     if n.Kind == .CompoundLit {
@@ -539,7 +539,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 return;
             }
             if !st.HasBody && c.Opts.ExpandSmi && c.Module != null && c.Module.IsRoot {
-                t := ifx st.IsUnion then Types.newUnion(*c.Out.Table, e.Name) else Types.newStruct(*c.Out.Table, e.Name);
+                t := ifx st.IsUnion then Types.newUnion(*c.Base.Table, e.Name) else Types.newStruct(*c.Base.Table, e.Name);
                 t.OpaqueOwner = cast(*void) c.Module;
                 t.File = c.File;
                 recordTypeModule(c, t, c.Module);
@@ -599,6 +599,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 }
                 return;
             }
+            if leaveDraft(c)  return;
             info := registerProcLit(c, lit, e.Name);
             if c.Yielded  return;
             checkExportedReturnTypes(c, e, lit.Type, info.Type);
@@ -619,6 +620,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
         if valNode.Kind == .Directive {
             dir := cast(*Ast.Directive) valNode;
             if dir.Name == "import" {
+                if leaveDraft(c)  return;
                 mod := resolveImport(c, dir);
                 if c.Yielded  return;
                 e.Kind = .Module;
@@ -627,6 +629,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 return;
             }
             if dir.Name == "interface" {
+                if leaveDraft(c)  return;
                 op := checkInterfaceValue(c, dir);
                 if c.Yielded || op.Mode == .Invalid {
                     e.Type = Types.tInvalid;
@@ -638,6 +641,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 return;
             }
             if dir.Name == "signature" {
+                if leaveDraft(c)  return;
                 lit := signatureLit(c, e, dir);
                 if c.Yielded  return;
                 if lit == null {
@@ -658,6 +662,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                     }
                     return;
                 }
+                if leaveDraft(c)  return;
                 info := registerProcLit(c, lit, e.Name);
                 if c.Yielded  return;
                 checkExportedReturnTypes(c, e, lit.Type, info.Type);
@@ -684,6 +689,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                     e.Type = Types.tInvalid;
                     return;
                 }
+                if leaveDraft(c)  return;
                 lib := new(Library, c.OutAlloc);
                 lib.Name   = libName;
                 lib.System = dir.Name == "system_library";
@@ -719,7 +725,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                         e.Type = Types.tInvalid;
                         return;
                     }
-                    dt := Types.newDistinct(*c.Out.Table, e.Name, base);
+                    dt := Types.newDistinct(*c.Base.Table, e.Name, base);
                     dt.SymbolName = nominalSymbolName(c.Module, e.Name, c.OutAlloc);
                     dt.IsFilePrivate = e.IsFilePrivate;
                     dt.File          = e.File;
@@ -748,14 +754,17 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 return;
             }
             if hasProcDirective(pt, "compiler") {
+                if leaveDraft(c)  return;
                 resolveCompilerProc(c, e, pt, explicitType);
                 return;
             }
             if hasProcDirective(pt, "intrinsic") {
+                if leaveDraft(c)  return;
                 resolveIntrinsicProc(c, e, pt);
                 return;
             }
             if hasProcDirective(pt, "foreign") {
+                if leaveDraft(c)  return;
                 info := registerForeignProc(c, pt, e.Name);
                 if c.Yielded  return;
                 if info == null {
@@ -815,7 +824,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             return;
         }
         if op.Mode != .Const {
-            run := runDataOf(c.Out, valNode);
+            run := runDataOf(c.Out, valNode, c.Base);
             if run != null {
                 if explicitType != null && !convert(c, *op, explicitType, valNode) {
                     e.Type = Types.tInvalid;
@@ -827,7 +836,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 return;
             }
             if valNode.Kind == .Directive && (cast(*Ast.Directive) valNode).Name == "procedure_of_call" {
-                lit, hasLit := HM.get(c.Out.ProcOfCall, cast(*Ast.Directive) valNode);
+                lit, hasLit := outGet(c.Out.ProcOfCall, c.Base.ProcOfCall, cast(*Ast.Directive) valNode);
                 if hasLit && lit != null {
                     e.Kind    = .Proc;
                     e.ProcLit = lit;
@@ -960,12 +969,12 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
         if u.Op == .Star {
             elem := checkType(c, u.Expr);
             if c.Yielded || elem.Kind == .Invalid  return Types.tInvalid;
-            return Types.pointerTo(*c.Out.Table, elem);
+            return Types.pointerTo(*c.Base.Table, elem);
         }
         if u.Op == .Tilde {
             elem := checkType(c, u.Expr);
             if c.Yielded || elem.Kind == .Invalid  return Types.tInvalid;
-            return Types.relativePointerTo(*c.Out.Table, elem, Types.tS32);
+            return Types.relativePointerTo(*c.Base.Table, elem, Types.tS32);
         }
     }
     if n.Kind == .RelativePtrType {
@@ -980,7 +989,7 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
             checkError(c, rp.OffsetType.Span, "relative pointer offset type must be a signed integer, found %", typeName(off));
             return Types.tInvalid;
         }
-        return Types.relativePointerTo(*c.Out.Table, elem, off);
+        return Types.relativePointerTo(*c.Base.Table, elem, off);
     }
     if n.Kind == .ArrayType {
         at := cast(*Ast.ArrayType) n;
@@ -990,8 +999,8 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
             checkError(c, at.Elem.Span, "array element type cannot be void");
             return Types.tInvalid;
         }
-        if at.IsDynamic  return Types.dynArrayOf(*c.Out.Table, elem);
-        if at.Len == null  return Types.sliceOf(*c.Out.Table, elem);
+        if at.IsDynamic  return Types.dynArrayOf(*c.Base.Table, elem);
+        if at.Len == null  return Types.sliceOf(*c.Base.Table, elem);
 
         lenOp := checkExpr(c, at.Len, Types.tS64);
         if c.Yielded  return Types.tInvalid;
@@ -1005,7 +1014,7 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
             return Types.tInvalid;
         }
         if !ensureTypeComplete(c, elem, at.Elem.Span)  return Types.tInvalid;
-        return Types.arrayOf(*c.Out.Table, elem, Types.s128ToS64(lenOp.Value.IntVal));
+        return Types.arrayOf(*c.Base.Table, elem, Types.s128ToS64(lenOp.Value.IntVal));
     }
     if n.Kind == .StructType {
         return checkStructType(c, cast(*Ast.StructType) n, "", false);
@@ -1028,7 +1037,7 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
         if d.Name == "type" && d.Operand != null {
             base := checkType(c, d.Operand);
             if c.Yielded || base.Kind == .Invalid  return Types.tInvalid;
-            if d.Flag  return Types.newDistinct(*c.Out.Table, "", base);
+            if d.Flag  return Types.newDistinct(*c.Base.Table, "", base);
             return base;
         }
     }
@@ -1066,7 +1075,7 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
     if name.Count > 0 && ae != null && ae.Kind == .Type && ae.Type != null && !ae.Type.Complete && ae.Type.Name == name && ae.Type.Kind == (ifx st.IsUnion then Types.Kind.Union else Types.Kind.Struct) {
         t = ae.Type;
     } else {
-        t = ifx st.IsUnion then Types.newUnion(*c.Out.Table, name) else Types.newStruct(*c.Out.Table, name);
+        t = ifx st.IsUnion then Types.newUnion(*c.Base.Table, name) else Types.newStruct(*c.Base.Table, name);
         t.SymbolName = nominalSymbolName(c.Module, name, c.OutAlloc);
     }
     t.IsFilePrivate = isFilePrivate;
@@ -1129,8 +1138,8 @@ checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.F
     for m: members {
         if m == null  continue;
         c.File = savedFile;
-        if HM.count(c.Out.NodeFiles) > 0 {
-            nf, hasNf := HM.get(c.Out.NodeFiles, m);
+        if outAny(c.Out.NodeFiles, c.Base.NodeFiles) {
+            nf, hasNf := outGet(c.Out.NodeFiles, c.Base.NodeFiles, m);
             if hasNf && nf != null  c.File = nf;
         }
         if m.Kind == .ExprStmt {
@@ -1138,6 +1147,7 @@ checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.F
             if es.Expr != null && es.Expr.Kind == .Directive {
                 dir := cast(*Ast.Directive) es.Expr;
                 if dir.Name == "insert" {
+                    if leaveDraft(c)  return;
                     nodes, ok := insertCode(c, dir, expr = false);
                     if ok {
                         savedOrigin := pushOrigin(c, .Insert, c.File, dir.Span);
@@ -1452,7 +1462,7 @@ checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate :=
         }
     }
 
-    t := Types.newEnum(*c.Out.Table, name, backing, members[0..<members.Count], et.IsFlags);
+    t := Types.newEnum(*c.Base.Table, name, backing, members[0..<members.Count], et.IsFlags);
     t.SymbolName = nominalSymbolName(c.Module, name, c.OutAlloc);
     t.IsFilePrivate = isFilePrivate;
     t.File          = c.File;
@@ -1472,11 +1482,11 @@ hasProcDirective :: (pt: *Ast.ProcType, name: string) -> bool {
 // other declaration that names it.
 recordProcName :: (c: *Checker, e: *Entity) {
     isDef := e.Decl != null && e.Index < e.Decl.Values.Count && e.Decl.Values[e.Index] == *e.ProcLit.Base;
-    if isDef || !HM.contains(c.Out.ProcNames, e.ProcLit)  HM.set(c.Out.ProcNames, e.ProcLit, e.Name);
+    if isDef || !outContains(c.Out.ProcNames, c.Base.ProcNames, e.ProcLit)  HM.set(c.Out.ProcNames, e.ProcLit, e.Name);
 }
 
 registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
-    existing, has := HM.get(c.Out.Lits, lit);
+    existing, has := outGet(c.Out.Lits, c.Base.Lits, lit);
     if has  return existing;
 
     procTy := checkProcType(c, lit.Type, isDef = true);
@@ -1945,7 +1955,7 @@ checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := f
                 params[i] = Types.tInvalid;
                 continue;
             }
-            params[i] = ifx elem.Kind == .Invalid then Types.tInvalid else Types.sliceOf(*c.Out.Table, elem);
+            params[i] = ifx elem.Kind == .Invalid then Types.tInvalid else Types.sliceOf(*c.Base.Table, elem);
             isVariadic = true;
             continue;
         }
@@ -2018,7 +2028,7 @@ checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := f
         }
     }
 
-    return Types.procType(*c.Out.Table, params[0..<paramCount], resSlice, isVariadic = isVariadic, cCall = isCCall, cVariadic = cVariadic);
+    return Types.procType(*c.Base.Table, params[0..<paramCount], resSlice, isVariadic = isVariadic, cCall = isCCall, cVariadic = cVariadic);
 }
 
 isUsingTargetType :: (t: *Types.Type) -> bool {

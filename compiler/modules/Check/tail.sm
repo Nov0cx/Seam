@@ -35,10 +35,10 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
     calleeNode := unwrapParens(call.Expr);
     calleeEntity: *Entity;
     if calleeNode != null && calleeNode.Kind == .Ident {
-        e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) calleeNode);
+        e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) calleeNode);
         if ok  calleeEntity = e;
     } else if calleeNode != null && calleeNode.Kind == .Selector {
-        e, ok := HM.get(c.Out.ModuleSelectors, cast(*Ast.Selector) calleeNode);
+        e, ok := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) calleeNode);
         if ok  calleeEntity = e;
     }
     if calleeEntity != null && calleeEntity.Kind == .Builtin {
@@ -46,20 +46,20 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
         return;
     }
 
-    lit, hasPoly := HM.get(c.Out.PolyCalls, call);
+    lit, hasPoly := outGet(c.Out.PolyCalls, c.Base.PolyCalls, call);
     if !hasPoly || lit == null {
         lit = resolveConstProcLit(c, call.Expr);
     }
     callee: *ProcInfo;
     if lit != null {
-        ci, ok := HM.get(c.Out.Lits, lit);
+        ci, ok := outGet(c.Out.Lits, c.Base.Lits, lit);
         if ok  callee = ci;
     }
     pt: *Types.Type;
     if callee != null {
         pt = callee.Type;
     } else {
-        et, ok := HM.get(c.Out.ExprTypes, call.Expr);
+        et, ok := nodeType(c, call.Expr);
         if ok && et != null  pt = Types.underlying(et);
     }
     if pt == null || pt.Kind != .Proc {
@@ -102,16 +102,16 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
         return;
     }
 
-    plan, hasPlan := HM.get(c.Out.CallPlans, call);
+    plan, hasPlan := outGet(c.Out.CallPlans, c.Base.CallPlans, call);
     if !hasPlan  return;
     fields: [] *Ast.Field;
     if lit != null  fields = lit.Type.Params;
 
     for ev: plan.Evals {
         if ev.Kind != .Expr  continue;
-        target, hasConv := HM.get(c.Out.Converts, ev.Expr);
+        target, hasConv := outGet(c.Out.Converts, c.Base.Converts, ev.Expr);
         if hasConv && target != null {
-            et, hasEt := HM.get(c.Out.ExprTypes, ev.Expr);
+            et, hasEt := nodeType(c, ev.Expr);
             from := ifx hasEt && et != null then Types.underlying(et) else null;
             to := Types.underlying(target);
             if to.IsAny || (to.Kind == .Slice && from != null && from.Kind == .Array) {
@@ -134,7 +134,7 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
         if spread == null && plan.VariadicElems.Count > 0 {
             checkError(c, plan.VariadicElems[0].Span, "the variadic arguments of a '#tail' call are in the frame of the caller; spread a slice");
         } else if spread != null {
-            st, ok := HM.get(c.Out.ExprTypes, spread);
+            st, ok := nodeType(c, spread);
             if ok && st != null && Types.underlying(st).Kind == .Array {
                 checkError(c, spread.Span, "a spread array is in the frame of the caller; spread a slice");
             }
@@ -143,12 +143,12 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
 }
 
 checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
-    argT, hasT := HM.get(c.Out.ExprTypes, arg);
+    argT, hasT := nodeType(c, arg);
     if !hasT || argT == null || Types.underlying(argT) != Types.underlying(paramType) {
         checkError(c, arg.Span, "a by-reference argument of a '#tail' call must have the type of the parameter");
         return;
     }
-    if HM.contains(c.Out.Values, arg) {
+    if outContains(c.Out.Values, c.Base.Values, arg) {
         tailArgError(c, arg);
         return;
     }
@@ -162,12 +162,12 @@ checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
         if x.Kind == .Deref  return;
         if x.Kind == .Selector {
             sel := cast(*Ast.Selector) x;
-            me, isMod := HM.get(c.Out.ModuleSelectors, sel);
+            me, isMod := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, sel);
             if isMod && me != null {
                 if me.Kind != .Var  tailArgError(c, arg);
                 return;
             }
-            bt, ok := HM.get(c.Out.ExprTypes, sel.Expr);
+            bt, ok := nodeType(c, sel.Expr);
             if ok && bt != null {
                 bu := Types.underlying(bt);
                 if bu.Kind == .Pointer  return;
@@ -179,12 +179,12 @@ checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
         }
         if x.Kind == .Index {
             idx := cast(*Ast.Index) x;
-            oc, isOp := HM.get(c.Out.OperatorCalls, *idx.Base);
+            oc, isOp := outGet(c.Out.OperatorCalls, c.Base.OperatorCalls, *idx.Base);
             if isOp {
                 if !oc.Deref  tailArgError(c, arg);
                 return;
             }
-            bt, ok := HM.get(c.Out.ExprTypes, idx.Expr);
+            bt, ok := nodeType(c, idx.Expr);
             if ok && bt != null {
                 bu := Types.underlying(bt);
                 if bu.Kind == .Slice || bu.Kind == .DynamicArray || bu.Kind == .Pointer  return;
@@ -195,7 +195,7 @@ checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
             }
         }
         if x.Kind == .Ident {
-            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) x);
+            e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) x);
             if !ok || e == null  return;
             if e.Kind == .FieldAlias {
                 if e.UsingBaseDeref  return;
@@ -241,21 +241,21 @@ noteChange :: (c: *Checker, n: *Ast.Node) {
         }
         if x.Kind == .Selector {
             sel := cast(*Ast.Selector) x;
-            if HM.contains(c.Out.ModuleSelectors, sel)  return;
-            bt, ok := HM.get(c.Out.ExprTypes, sel.Expr);
+            if outContains(c.Out.ModuleSelectors, c.Base.ModuleSelectors, sel)  return;
+            bt, ok := nodeType(c, sel.Expr);
             if !ok || bt == null || Types.underlying(bt).Kind == .Pointer  return;
             x = sel.Expr;
             continue;
         }
         if x.Kind == .Index {
             idx := cast(*Ast.Index) x;
-            bt, ok := HM.get(c.Out.ExprTypes, idx.Expr);
+            bt, ok := nodeType(c, idx.Expr);
             if !ok || bt == null || Types.underlying(bt).Kind != .Array  return;
             x = idx.Expr;
             continue;
         }
         if x.Kind == .Ident {
-            e, ok := HM.get(c.Out.Uses, cast(*Ast.Ident) x);
+            e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) x);
             if ok && e != null {
                 if e.Kind == .FieldAlias && !e.UsingBaseDeref  e = e.UsingBase;
                 if e != null && e.Kind == .Var && e.Owner != null {
