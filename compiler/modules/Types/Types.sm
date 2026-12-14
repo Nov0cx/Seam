@@ -177,6 +177,12 @@ Table :: struct #no_copy {
     Arrays:              *HM.Map(*Type, *HM.Map(s64, *Type));
     Procs:               [..] *Type;
     Tuples:              [..] *Type;
+    // By the hash of a signature or element list: the index of the last entry of Procs or Tuples
+    // with that hash. ProcPrev and TuplePrev give the entry before it with the same hash, or -1.
+    ProcIndex:           *HM.Map(u64, s64);
+    TupleIndex:          *HM.Map(u64, s64);
+    ProcPrev:            [..] s64;
+    TuplePrev:           [..] s64;
     Arena:               Arena;
     Allocator:           Allocator;
     BitfieldRule:        Target.BitfieldRule;
@@ -280,6 +286,13 @@ init :: (t: *Table, allocator := context.Allocator, bitfieldRule: Target.Bitfiel
     emptyTuples: [..] *Type;
     t.Tuples = emptyTuples;
     t.Tuples.Allocator = allocator;
+    t.ProcIndex  = HM.create(u64, s64, 64, allocator);
+    t.TupleIndex = HM.create(u64, s64, 16, allocator);
+    emptyPrev: [..] s64;
+    t.ProcPrev  = emptyPrev;
+    t.TuplePrev = emptyPrev;
+    t.ProcPrev.Allocator  = allocator;
+    t.TuplePrev.Allocator = allocator;
     initRuntimeTypes(t);
 }
 
@@ -306,6 +319,10 @@ destroy :: (t: *Table) {
     HM.destroy(t.Slices);
     HM.destroy(t.DynArrays);
     HM.destroy(t.Arrays);
+    HM.destroy(t.ProcIndex);
+    HM.destroy(t.TupleIndex);
+    t.ProcIndex  = null;
+    t.TupleIndex = null;
     t.Pointers  = null;
     t.RelPtrs   = null;
     t.Slices    = null;
@@ -313,6 +330,8 @@ destroy :: (t: *Table) {
     t.Arrays    = null;
     arrayFree(*t.Procs);
     arrayFree(*t.Tuples);
+    arrayFree(*t.ProcPrev);
+    arrayFree(*t.TuplePrev);
     arenaFree(*t.Arena);
     t.Allocator = .{};
 }
@@ -404,11 +423,17 @@ arrayOf :: (t: *Table, elem: *Type, length: s64) -> *Type {
 }
 
 procType :: (t: *Table, params: [] *Type, results: [] *Type, isVariadic := false, cCall := false, cVariadic := false) -> *Type {
-    for p: t.Procs {
+    flags: u64 = (ifx isVariadic then cast(u64) 1 else 0) | (ifx cCall then cast(u64) 2 else 0) | (ifx cVariadic then cast(u64) 4 else 0);
+    hash := hashTypeList(hashTypeList(mixHash(0, flags), params), results);
+    first, found := HM.get(t.ProcIndex, hash);
+    i := ifx found then first else -1;
+    for i >= 0 {
+        p := t.Procs[i];
         if p.IsVariadic == isVariadic && p.CCall == cCall && p.CVariadic == cVariadic &&
            sameTypeList(p.Params, params) && sameTypeList(p.Results, results) {
             return p;
         }
+        i = t.ProcPrev[i];
     }
     p := newType(t, .{
         Kind       = .Proc,
@@ -421,19 +446,28 @@ procType :: (t: *Table, params: [] *Type, results: [] *Type, isVariadic := false
         Align      = POINTER_SIZE,
         Complete   = true,
     });
+    arrayAdd(*t.ProcPrev, ifx found then first else -1);
+    HM.set(t.ProcIndex, hash, t.Procs.Count);
     arrayAdd(*t.Procs, p);
     return p;
 }
 
 tuple :: (t: *Table, elems: [] *Type) -> *Type {
-    for tu: t.Tuples {
+    hash := hashTypeList(0, elems);
+    first, found := HM.get(t.TupleIndex, hash);
+    i := ifx found then first else -1;
+    for i >= 0 {
+        tu := t.Tuples[i];
         if sameTypeList(tu.Results, elems)  return tu;
+        i = t.TuplePrev[i];
     }
     tu := newType(t, .{
         Kind     = .Tuple,
         Results  = cloneTypes(t, elems),
         Complete = true,
     });
+    arrayAdd(*t.TuplePrev, ifx found then first else -1);
+    HM.set(t.TupleIndex, hash, t.Tuples.Count);
     arrayAdd(*t.Tuples, tu);
     return tu;
 }
@@ -1071,6 +1105,18 @@ cloneEnumMembers :: (t: *Table, list: [] EnumMember) -> [] EnumMember {
     c := newArray(list.Count, EnumMember, arenaAllocator(*t.Arena));
     for x, i: list  c[i] = x;
     return c;
+}
+
+mixHash :: (h: u64, v: u64) -> u64 {
+    x := (h ^ v) * 0x9E3779B97F4A7C15;
+    return x ^ (x >> 32);
+}
+
+// The hash of the types of a list, from their addresses.
+hashTypeList :: (h: u64, list: [] *Type) -> u64 {
+    x := mixHash(h, cast(u64) list.Count);
+    for t: list  x = mixHash(x, cast(u64) t);
+    return x;
 }
 
 sameTypeList :: (a: [] *Type, b: [] *Type) -> bool {
