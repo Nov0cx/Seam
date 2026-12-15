@@ -24,7 +24,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |
 | Shifts | Constant count checked at compile time; runtime count `< 0` or `>= bits` traps in debug and interpreter, masked with `count & (bits - 1)` in release |
 | Integer division | Division or remainder by zero traps in all builds and the interpreter; signed `min / -1` wraps to `min` and `min % -1` gives `0` |
-| Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; optimization hints only, ignored by the interpreter |
+| Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; `#cold` uses LLVM `coldcc` only in optimized builds; optimization hints only, ignored by the interpreter |
 | Procedure overloading | As in Jai: automatic overload sets by name; exact match beats implicit conversion, concrete beats polymorphic; `#procedure_of_call` selects an overload as a value |
 | Operator overloading | As in Jai: `operator <op> :: (...)` for user-defined types, `#symmetric`, `==` provides `!=`, compound assignment with `*T` or fallback, `[]` / `[]=` / `*[]`; no `=`, `&&`, `||` |
 | Error handling | No exceptions; `or_return`, `or_else`, `or_break` (Odin-style) and `errdefer` (Zig-style) |

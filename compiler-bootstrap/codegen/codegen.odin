@@ -17,6 +17,7 @@ Options :: struct {
     target:         Target,
     checks:         bool, // bounds, slice bounds and shift count checks (debug builds)
     debug:          bool, // emit debug address slots and derived variables for debug info
+    cold_conv:      bool, // #cold procedures use the cold convention (optimized builds)
     entry_point:    bool, // a C main that calls the Seam main
     shared_library: bool, // the #export procedures leave a shared library
 }
@@ -358,10 +359,11 @@ proc_symbol :: proc(g: ^Gen, p: ^ir.Proc) -> string {
 // values in registers across the call. #c_call and #export procedures keep the C convention.
 // On x86-64, LLVM coldcc saves and restores RDX and XMM0/XMM1 in the callee epilogue, clobbering
 // float results and a second register result; those procedures keep the cold attribute and the
-// default Seam convention.
+// default Seam convention. Without optimization the callers keep no values in registers across a
+// call, and LLVM FastISel does not select calls and returns of coldcc, so the option is off.
 @(private)
 is_cold_conv :: proc(g: ^Gen, p: ^ir.Proc, sig_ref: lir.Sig_Ref) -> bool {
-    if !p.cold || p.c_name != "" || types.underlying(p.type).c_call {
+    if !g.opts.cold_conv || !p.cold || p.c_name != "" || types.underlying(p.type).c_call {
         return false
     }
     results := g.out.sigs[sig_ref].results

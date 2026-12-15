@@ -205,7 +205,7 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 | Callee-saved | RBX, RBP, RDI, RSI, R12 to R15, XMM6 to XMM15 | RBX, RBP, R12 to R15 |
 | Stack | 16-byte aligned at the call. The caller reserves 32 bytes of shadow space above the return address; stack parts start after it | 16-byte aligned at the call. Stack parts start at the return address + 8. 128-byte red zone |
 
-**Cold procedures.** A `#cold` procedure uses LLVM `coldcc` (`preserve_most`): it saves more registers than the table shows, so its callers keep their values in registers across the call. The argument and result rules do not change. A procedure type does not record `#cold`, so a call through a procedure value uses the default convention: when a `#cold` procedure is used as a value, the value is a wrapper with the default convention that calls it. `#c_call` and `#export` procedures keep the C convention, also with `#cold`.
+**Cold procedures.** In an optimized build, a `#cold` procedure uses LLVM `coldcc` (`preserve_most`): it saves more registers than the table shows, so its callers keep their values in registers across the call. A debug build keeps the default convention: its callers keep no values in registers across a call, and LLVM FastISel does not select `coldcc` calls. The argument and result rules do not change. A procedure type does not record `#cold`, so a call through a procedure value uses the default convention: when a `#cold` procedure is used as a value, the value is a wrapper with the default convention that calls it. `#c_call` and `#export` procedures keep the C convention, also with `#cold`.
 
 ## Naming
 
@@ -1744,7 +1744,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Closures | None. Callbacks take an explicit data parameter; `#expand` macros with `Code` parameters cover inline lambda uses |
 | Forced inlining | `#force_inline` on a procedure (every call) or before a call (that call) |
 | Tail calls | `return #tail f(args);` is a guaranteed tail call (LLVM `musttail`, frame reuse in the interpreter); caller and callee must pass parameters and results the same way in the Seam ABI; not with `#cold` (LLVM `coldcc` and `musttail` do not work together); error at the call when the frame of the caller is still needed |
-| Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; optimization hints only, ignored by the interpreter |
+| Branch and cold hints | `#likely` / `#unlikely` before an `if` condition or `case` label; `#cold` on procedures (error with `#force_inline`); cold calls and compiler error paths mark branches unlikely; `#cold` uses LLVM `coldcc` only in optimized builds (decided 2026-12-15); optimization hints only, ignored by the interpreter |
 | Procedure overloading | As in Jai: automatic overload sets by name; exact match beats implicit conversion, concrete beats polymorphic; `#procedure_of_call` selects an overload as a value |
 | Overload ranking | Lowest conversion cost first; concrete over polymorphic only breaks a tie |
 | Overload sets across modules | All visible procedures with a name (file, module, imports) form one set; equal signatures from two modules are ambiguous at the call |

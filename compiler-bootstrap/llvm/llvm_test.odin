@@ -227,7 +227,8 @@ main :: () {
     expect(t, ll, "define internal { i8, double, i8, double } @seam.mixed(i64 %abi.p0.0, i64 %abi.p0.1, ptr swiftself %r1)")
 }
 
-// A #cold procedure uses coldcc for direct calls; as a value it is a wrapper with the default convention.
+// In a release build a #cold procedure uses coldcc for direct calls; as a value it is a wrapper with
+// the default convention. A debug build keeps the default convention.
 @(test)
 cold_procedures_use_coldcc :: proc(t: ^testing.T) {
     context.allocator = context.temp_allocator
@@ -242,11 +243,14 @@ main :: () {
 `)
     diags: diag.Diagnostics
     diag.init(&diags)
-    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true})
+    ll, ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true, release = true})
     testing.expect(t, ok)
     expect :: proc(t: ^testing.T, ll, s: string, loc := #caller_location) {
         testing.expectf(t, strings.contains(ll, s), "missing %q", s, loc = loc)
     }
+    debug_ll, debug_ok := emit_module_text(m, &diags, Emit_Options{emit_entry_point = true})
+    testing.expect(t, debug_ok)
+    testing.expect(t, !strings.contains(debug_ll, "coldcc"), "a debug build uses coldcc")
     expect(t, ll, "define internal coldcc i64 @seam.fail(i64 %r0, ptr swiftself %r1)")
     expect(t, ll, "call coldcc i64 @seam.fail(i64 1, ptr swiftself %r0)")
     expect(t, ll, "store ptr @seam.fail.value, ptr")
@@ -1004,7 +1008,8 @@ main :: () {
         testing.expect(t, ok)
 
         // Cold attribute on #cold proc and trap declarations.
-        testing.expect(t, strings.contains(ll, "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) #0"))
+        fail_define := "define internal void @seam.fail(i64 %r0, ptr swiftself %r1) #0" if debug_mode else "define internal coldcc void @seam.fail(i64 %r0, ptr swiftself %r1) #0"
+        testing.expect(t, strings.contains(ll, fail_define))
         testing.expect(t, strings.contains(ll, "attributes #0 = { cold uwtable }"))
         testing.expect(t, strings.contains(ll, "declare void @__seam_trap_div_zero(ptr, i64, i64) #2"))
         // Release builds have no bounds and shift checks, so they do not declare these traps.

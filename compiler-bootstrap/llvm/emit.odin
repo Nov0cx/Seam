@@ -170,6 +170,7 @@ emit_module :: proc(m: ^ir.Module, diags: ^diag.Diagnostics, opts := DEFAULT_EMI
         target         = opts.c_target,
         checks         = !opts.release,
         debug          = opts.emit_debug && m.file != nil,
+        cold_conv      = opts.release,
         entry_point    = opts.emit_entry_point,
         shared_library = opts.shared_library,
     }
