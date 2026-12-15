@@ -173,7 +173,14 @@ bindSeamParams :: (g: *Gen) {
             continue;
         }
         // An aggregate parameter register is the address of the value.
-        mem := memSlot(g, t, name(g, "r%", i));
+        mem: LIR.Value;
+        if g.ParamSlots[i] != NO_SLOT {
+            mem = LIR.valSlot(g.ParamSlots[i]);
+            info := *g.LP.Slots[cast(s64) g.ParamSlots[i]];
+            info.Align = maxS64(info.Align, 8);
+        } else {
+            mem = memSlot(g, t, name(g, "r%", i));
+        }
         g.Vals[i] = mem;
         for part: 0..<a.Count {
             dst := ptrAdd(g, mem, part * 8);
@@ -371,9 +378,23 @@ seamSig :: (g: *Gen, t: *Types.Type) -> LIR.SigRef {
     return ref;
 }
 
-// Loads the parts of the aggregate value v of type t.
+// Loads the parts of the aggregate value v of type t. The parts of a string constant and of a zero
+// value are constants.
 loadParts :: (g: *Gen, v: IR.Value, t: *Types.Type, a: AbiArg) -> [2] LIR.Value {
     parts: [2] LIR.Value;
+    if v.Kind == .StringRef && a.Count == 2 && a.Parts[0].Kind != .Float {
+        data, count := stringParts(g, v);
+        if data.Kind == .Global && a.Parts[0].Kind == .Int {
+            data = reg(emit1(g, .{ Op = .PtrToInt, From = LIR.PTR, Type = a.Parts[0] }, data));
+        }
+        parts[0] = data;
+        parts[1] = count;
+        return parts;
+    }
+    if v.Kind == .Zero && a.Parts[0].Kind != .F32x2 && (a.Count == 1 || a.Parts[1].Kind != .F32x2) {
+        for k: 0..<a.Count  parts[k] = ifx a.Parts[k].Kind == .Float then LIR.valFloat(0) else LIR.valInt(0);
+        return parts;
+    }
     base  := valueAddr(g, v, t);
     align := cast(u32) minS64(maxS64(t.Align, 1), 8);
     for k: 0..<a.Count {

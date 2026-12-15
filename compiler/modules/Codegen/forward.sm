@@ -1,0 +1,216 @@
+// Aggregate copies that a procedure does not need (Apache 2.0 license, see LICENSE). A Load or an
+// Extract of an aggregate copies the value into the slot of its register. When no instruction can
+// write the source memory before the last use of the register, the register is the address of the
+// source and the copy is not made. A Call result that the next instruction stores into a slot, and a
+// Seam parameter that is only stored into a slot at the start of the body, go into that slot.
+
+#scope_file
+
+Use :: struct {
+    Block: s64;  // the block of the uses: -1 when there is none, -2 for more than one block
+    Last:  s64;  // the index of the last use in Block
+    Count: s64;
+    Copy:  bool; // a use needs a copy: it keeps the address, or it reads the value after it writes memory
+}
+
+DefPos :: struct {
+    Block: s64; // -1: a parameter
+    Index: s64;
+}
+
+// The object that an address points into: a slot or a global. Kind None: not known.
+Base :: struct {
+    Kind: IR.ValueKind;
+    Id:   u32;
+}
+
+Analysis :: struct {
+    Uses:  [] Use;
+    Defs:  [] DefPos;
+    Bases: [] Base; // the source of a forwarded register
+}
+
+#scope_export
+
+// Sets g.Fwd and g.ParamSlots for the current procedure.
+findForwards :: (g: *Gen) {
+    p := g.P;
+    a := g.ProcAlloc;
+    n := p.RegTypes.Count;
+    an := Analysis.{ Uses = newArray(n, Use, a), Defs = newArray(n, DefPos, a), Bases = newArray(n, Base, a) };
+    g.Fwd = newArray(n, bool, a);
+    for i: 0..<n {
+        an.Uses[i].Block = -1;
+        an.Defs[i].Block = -1;
+    }
+    for block, b: p.Blocks {
+        for instr, i: block.Instrs {
+            if instr.Dst != IR.NO_REG  an.Defs[cast(s64) instr.Dst] = .{ b, i };
+            for v, k: instr.Args {
+                if v.Kind != .Reg  continue;
+                u := *an.Uses[cast(s64) v.RegVal];
+                if u.Block == -1       u.Block = b;
+                else if u.Block != b   u.Block = -2;
+                u.Last   = i;
+                u.Count += 1;
+                if !readsFirst(g, instr, k)  u.Copy = true;
+            }
+        }
+    }
+    // The debugger reads a base register of a derived variable through its address.
+    if g.Opts.Debug {
+        for dv: p.DebugVars {
+            if dv.Base.Kind == .Reg  an.Uses[cast(s64) dv.Base.RegVal].Copy = true;
+        }
+    }
+    for block, b: p.Blocks {
+        for instr, i: block.Instrs {
+            if instr.Dst == IR.NO_REG || !isMemType(instr.Type)  continue;
+            d := cast(s64) instr.Dst;
+            u := an.Uses[d];
+            if instr.Op == .Call {
+                resultSlot(g, block.Instrs, i, u);
+                continue;
+            }
+            if instr.Op != .Load && instr.Op != .Extract  continue;
+            if u.Copy || u.Block == -2 || (u.Block >= 0 && u.Block != b)  continue;
+            src: Base;
+            if instr.Op == .Load {
+                src = baseOf(g, *an, instr.Args[0]);
+            } else {
+                if instr.Args[0].Kind != .Reg  continue;
+                s := cast(s64) instr.Args[0].RegVal;
+                if g.Fwd[s] {
+                    src = an.Bases[s];
+                } else if an.Defs[s].Block >= 0 {
+                    // The slot of a register that is not forwarded is written only by its instruction.
+                    g.Fwd[d] = true;
+                    continue;
+                }
+                // A parameter by reference is memory of the caller: src is not known.
+            }
+            if u.Block >= 0 && !sourceKept(g, *an, block.Instrs, i, u.Last, src, instr.Type)  continue;
+            g.Fwd[d] = true;
+            an.Bases[d] = src;
+        }
+    }
+    findParamSlots(g, *an);
+}
+
+// True when an aggregate of type t is copied in at most 4 loads and then the stores: correct when the
+// source and the destination overlap.
+partsCopy :: (t: *Types.Type) -> bool {
+    size, align := memSizeAlign(t);
+    unit := minS64(align, 8);
+    return size % unit == 0 && size / unit <= 4;
+}
+
+// Copies a forwarded aggregate of type t from src to dst in parts: all loads, then all stores.
+copyParts :: (g: *Gen, dst: LIR.Value, src: LIR.Value, t: *Types.Type) {
+    size, align := memSizeAlign(t);
+    unit := minS64(align, 8);
+    mt   := LIR.intType(unit * 8);
+    n    := size / unit;
+    parts: [4] LIR.Value;
+    for k: 0..<n  parts[k] = reg(emit1(g, .{ Op = .Load, Type = mt, Align = cast(u32) unit }, ptrAdd(g, src, k * unit)));
+    for k: 0..<n  emit2(g, .{ Op = .Store, Type = mt, Align = cast(u32) unit }, ptrAdd(g, dst, k * unit), parts[k]);
+}
+
+#scope_file
+
+// True when use k of instr reads the value before the instruction writes memory, and the address
+// does not outlive the instruction.
+readsFirst :: (g: *Gen, instr: IR.Instr, k: s64) -> bool {
+    if instr.Op == {
+        case .Store;
+            return k == 1;
+        case .Extract, .MakeTuple, .Cmp;
+            return true;
+        case .Ret;
+            // A C result can go to memory of the caller that the value aliases.
+            return !Types.underlying(g.P.Type).CCall;
+        case .Call;
+            if k == 0  return false;
+            pt := Types.underlying(valueType(g, instr.Args[0]));
+            if pt.CCall  return true;
+            // A Seam parameter by reference is the address of the value.
+            return k - 1 < pt.Params.Count && !IR.paramByRef(pt, k - 1);
+    }
+    return false;
+}
+
+baseOf :: (g: *Gen, an: *Analysis, v: IR.Value) -> Base {
+    cur := v;
+    for true {
+        if cur.Kind == .Slot    return .{ .Slot, cast(u32) cur.SlotVal };
+        if cur.Kind == .Global  return .{ .Global, cast(u32) cur.GlobalVal };
+        if cur.Kind != .Reg     break;
+        d := an.Defs[cast(s64) cur.RegVal];
+        if d.Block < 0  break;
+        x := g.P.Blocks[d.Block].Instrs[d.Index];
+        if x.Op != .FieldAddr && x.Op != .IndexAddr && x.Op != .PtrCast  break;
+        cur = x.Args[0];
+    }
+    return .{};
+}
+
+disjoint :: (a: Base, b: Base) -> bool {
+    return a.Kind != .None && b.Kind != .None && (a.Kind != b.Kind || a.Id != b.Id);
+}
+
+// True when no instruction after def can write the memory at src before the last use, and each
+// Store of the value can copy from src.
+sourceKept :: (g: *Gen, an: *Analysis, instrs: [] IR.Instr, def: s64, last: s64, src: Base, t: *Types.Type) -> bool {
+    d := instrs[def].Dst;
+    for j: def + 1..=last {
+        x := instrs[j];
+        if x.Op == {
+            case .Store;
+                if disjoint(baseOf(g, an, x.Args[0]), src)  continue;
+                if j < last  return false;
+                // The last use: the store reads the value first, but a Copy needs ranges that do not overlap.
+                if x.Args[1].Kind != .Reg || x.Args[1].RegVal != d || !partsCopy(t)  return false;
+            case .Call, .AtomicStore, .AtomicRMW, .AtomicCmpxchg, .Fence, .Syscall, .CompilerReport, .CompilerCall, .CodeQuote;
+                if j < last  return false;
+        }
+    }
+    return true;
+}
+
+// A Call whose aggregate result the next instruction stores into a whole slot writes the result
+// into the slot. The call reads its arguments before it returns.
+resultSlot :: (g: *Gen, instrs: [] IR.Instr, i: s64, u: Use) {
+    call := instrs[i];
+    if u.Copy || u.Count != 1 || i + 1 >= instrs.Count || Types.underlying(call.Type).Kind == .Tuple  return;
+    x := instrs[i + 1];
+    if x.Op != .Store || x.Args[0].Kind != .Slot || x.Args[1].Kind != .Reg || x.Args[1].RegVal != call.Dst  return;
+    s  := cast(s64) x.Args[0].SlotVal;
+    st := g.P.Slots[s].Type;
+    if st.Size != call.Type.Size || st.Align < call.Type.Align  return;
+    d := cast(s64) call.Dst;
+    g.Fwd[d]  = true;
+    g.Vals[d] = LIR.valSlot(g.Slots[s]);
+}
+
+// A Coerce parameter whose only use is a Store into a whole slot, in the Stores of parameters at the
+// start of the body: the parts go into the slot, and the Store copies nothing.
+findParamSlots :: (g: *Gen, an: *Analysis) {
+    p  := g.P;
+    pt := Types.underlying(p.Type);
+    g.ParamSlots = newArray(pt.Params.Count, LIR.Slot, g.ProcAlloc);
+    for i: 0..<g.ParamSlots.Count  g.ParamSlots[i] = NO_SLOT;
+    if pt.CCall || p.Blocks.Count == 0  return;
+    abi  := procSeamAbi(g, pt);
+    seen := newArray(p.Slots.Count, bool, g.ProcAlloc);
+    for x: p.Blocks[0].Instrs {
+        if x.Op != .Store || x.Args[0].Kind != .Slot || x.Args[1].Kind != .Reg  break;
+        r := cast(s64) x.Args[1].RegVal;
+        s := cast(s64) x.Args[0].SlotVal;
+        if r >= pt.Params.Count  break;
+        // A later Store into the same slot must still write after this one.
+        first := !seen[s];
+        seen[s] = true;
+        if !first || an.Uses[r].Count != 1 || abi.Params[r].Kind != .Coerce || p.Slots[s].Type.Size != x.Type.Size  continue;
+        g.ParamSlots[r] = g.Slots[s];
+    }
+}

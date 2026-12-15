@@ -57,15 +57,16 @@ genProc :: (g: *Gen, index: s64) {
     g.Cur = 0;
     g.CurSeamBlock = -1;
     g.Scope = LIR.NO_SCOPE;
+    findForwards(g);
     if Types.underlying(p.Type).CCall {
         bindCParams(g);
     } else {
         bindSeamParams(g);
     }
-    // An aggregate register is a slot, written by its instruction.
+    // An aggregate register is a slot, written by its instruction, or the address of its source.
     for block: p.Blocks {
         for instr: block.Instrs {
-            if instr.Dst != IR.NO_REG && instr.Op != .Cmp && instr.Op != .FieldAddr && instr.Op != .IndexAddr && isMemType(instr.Type) {
+            if instr.Dst != IR.NO_REG && instr.Op != .Cmp && instr.Op != .FieldAddr && instr.Op != .IndexAddr && isMemType(instr.Type) && !g.Fwd[cast(s64) instr.Dst] {
                 d := cast(s64) instr.Dst;
                 g.IsMem[d] = true;
                 g.Vals[d]  = memSlot(g, instr.Type, name(g, "r%", d));
@@ -287,7 +288,11 @@ genInstr :: (g: *Gen, instr: IR.Instr) {
         case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .PtrCast;
             genConv(g, instr);
         case .Load;
-            loadToReg(g, instr.Dst, addr(g, instr.Args[0]), instr.Type);
+            if g.Fwd[cast(s64) instr.Dst] {
+                g.Vals[cast(s64) instr.Dst] = addr(g, instr.Args[0]);
+            } else {
+                loadToReg(g, instr.Dst, addr(g, instr.Args[0]), instr.Type);
+            }
         case .Store;
             storeValue(g, addr(g, instr.Args[0]), instr.Args[1], instr.Type);
         case .AtomicLoad, .AtomicStore, .AtomicRMW, .AtomicCmpxchg;
@@ -374,6 +379,10 @@ genExtract :: (g: *Gen, instr: IR.Instr) {
     }
     base := valueType(g, instr.Args[0]);
     ptr  := ptrAdd(g, valueAddr(g, instr.Args[0], base), elemOffset(base, instr.Index));
+    if g.Fwd[cast(s64) instr.Dst] {
+        g.Vals[cast(s64) instr.Dst] = ptr;
+        return;
+    }
     loadToReg(g, instr.Dst, ptr, instr.Type);
 }
 
