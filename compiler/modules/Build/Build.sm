@@ -150,6 +150,11 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         NoCRuntime    = noCRT,
         ImportLibraries = importLibraries,
     };
+    lo.CacheDir, rtErr = cacheDirectory(opts, a);
+    if rtErr.Count > 0 {
+        Diag.error(diags, null, .{}, "%", rtErr);
+        return false;
+    }
     err = Link.link(objectPath, path, libs, lo, a);
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
@@ -159,24 +164,6 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
 }
 
 #scope_file
-
-// FNV-1a of the bytes: names the cached runtime object.
-hashBytes :: (h: u64, data: [] u8) -> u64 {
-    for c: data {
-        h ^= cast(u64) c;
-        h *= 0x100000001b3;
-    }
-    return h;
-}
-
-hex :: (v: u64, allocator: Allocator) -> string {
-    digits := "0123456789abcdef";
-    buf := newArray(16, u8, allocator);
-    for i: 0..<16 {
-        buf[15 - i] = digits[cast(s64) ((v >> cast(u64) (i * 4)) & 0xF)];
-    }
-    return cast(string) buf;
-}
 
 // The directory of the cached runtime objects and import libraries, or an empty string and the error.
 cacheDirectory :: (opts: *Options, allocator: Allocator) -> string, string {
@@ -192,10 +179,10 @@ ensureImportLibrary :: (opts: *Options, target: Target.Target, imports: Target.D
     sdk := target.SDK;
     cacheDir, err := cacheDirectory(opts, allocator);
     if err.Count > 0  return "", err;
-    h := hashBytes(0xcbf29ce484222325, cast([] u8) sdk.Triple);
-    h = hashBytes(h, cast([] u8) imports.DLL);
-    for imports.Symbols  h = hashBytes(h, cast([] u8) it);
-    lib := aprint(allocator, "%/seam_imports_%%", cacheDir, hex(h, allocator), sdk.Packaging.StaticLibraryExtension);
+    h := Link.hashBytes(Link.FNV_OFFSET, cast([] u8) sdk.Triple);
+    h = Link.hashBytes(h, cast([] u8) imports.DLL);
+    for imports.Symbols  h = Link.hashBytes(h, cast([] u8) it);
+    lib := aprint(allocator, "%/seam_imports_%%", cacheDir, Link.hex(h, allocator), sdk.Packaging.StaticLibraryExtension);
     exists, _ := OSFS.exists(lib);
     if exists  return lib, "";
     clang, clangErr := Link.findToolchain(opts.Clang, allocator);
@@ -228,9 +215,9 @@ ensureRuntimeObject :: (opts: *Options, target: Target.Target, kind: Target.Outp
     pic := sdk.ABI.PICByDefault;
     executable := kind == .Executable;
     key := aprint(a, "%|%|%|%|%|%|%", sdk.Triple, release, pic, executable, opts.Sanitize, noCRT, file.Text.Count);
-    h := hashBytes(0xcbf29ce484222325, cast([] u8) key);
-    h = hashBytes(h, cast([] u8) file.Text);
-    name := aprint(a, "seam_runtime_%%", hex(h, a), sdk.Linker.ObjectExtension);
+    h := Link.hashBytes(Link.FNV_OFFSET, cast([] u8) key);
+    h = Link.hashBytes(h, cast([] u8) file.Text);
+    name := aprint(a, "seam_runtime_%%", Link.hex(h, a), sdk.Linker.ObjectExtension);
     obj := aprint(allocator, "%/%", cacheDir, name);
     exists, _ := OSFS.exists(obj);
     if exists  return obj, "";

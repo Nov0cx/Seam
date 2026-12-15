@@ -23,6 +23,7 @@ Options :: struct {
     Sanitize:      bool;   // the thread sanitizer
     NoCRuntime:    bool;   // Target.noCRuntime: link without the C runtime
     ImportLibraries: [] string; // with NoCRuntime: the import libraries of SDK.NoCRuntime.Imports (makeImportLibrary)
+    CacheDir:      string; // not empty: keeps the linker command of the clang driver here, so later links run the linker without clang
 }
 
 Library :: Target.Library;
@@ -159,6 +160,26 @@ dirOfPath :: (path: string) -> string {
 
 counter: s64;
 
+FNV_OFFSET :: cast(u64) 0xcbf29ce484222325;
+
+// FNV-1a of the bytes: names the files of the build cache.
+hashBytes :: (h: u64, data: [] u8) -> u64 {
+    for c: data {
+        h ^= cast(u64) c;
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+hex :: (v: u64, allocator: Allocator) -> string {
+    digits := "0123456789abcdef";
+    buf := newArray(16, u8, allocator);
+    for i: 0..<16 {
+        buf[15 - i] = digits[cast(s64) ((v >> cast(u64) (i * 4)) & 0xF)];
+    }
+    return cast(string) buf;
+}
+
 // A file name that no other call of this process and no other process uses.
 uniqueName :: (stem: string, ext: string, allocator: Allocator) -> string {
     counter += 1;
@@ -269,12 +290,11 @@ makeStaticLibrary :: (clang: string, libPath: string, objects: [] string, opts: 
 linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts: Options, allocator: Allocator) -> string {
     target := targetOf(opts);
     sdk    := target.SDK;
-    clang, clangErr := findClang(opts, TEMP);
-    if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
-
     runtimeObj := opts.RuntimeObject;
 
     if opts.Kind == .StaticLibrary {
+        clang, clangErr := findClang(opts, TEMP);
+        if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
         objects: [..] string;
         objects.Allocator = TEMP;
         arrayAdd(*objects, objectPath);
@@ -283,9 +303,15 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
         return makeStaticLibrary(clang, outputPath, objects[0..<objects.Count], opts, allocator);
     }
 
+    inputs: [..] string;
+    inputs.Allocator = TEMP;
+    arrayAdd(*inputs, objectPath);
+    for o: opts.ExtraObjects  arrayAdd(*inputs, o);
+    arrayAdd(*inputs, runtimeObj);
+
     args: [..] string;
     args.Allocator = TEMP;
-    arrayAdd(*args, clang);
+    arrayAdd(*args, ifx opts.Clang.Count > 0 then opts.Clang else sdk.Linker.Driver);
     // The linker writes the debug information (a PDB on Windows).
     if !opts.Release  arrayAdd(*args, sdk.Linker.DebugFlag);
     if opts.Sanitize  arrayAdd(*args, "-fsanitize=thread");
@@ -295,9 +321,7 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
         flags := ifx opts.Kind == .SharedLibrary then sdk.NoCRuntime.SharedFlags else sdk.NoCRuntime.ExecutableFlags;
         for flags  arrayAdd(*args, it);
     }
-    arrayAdd(*args, objectPath);
-    for o: opts.ExtraObjects  arrayAdd(*args, o);
-    arrayAdd(*args, runtimeObj);
+    for o: inputs  arrayAdd(*args, o);
     seen: [..] string;
     seen.Allocator = TEMP;
     for lib: libraries {
@@ -324,7 +348,190 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
     }
     arrayAdd(*args, "-o");
     arrayAdd(*args, outputPath);
-    code, output := runTool(args[0..<args.Count], TEMP);
-    if code != 0  return failure(args[0..<args.Count], code, output, allocator);
+
+    cachePath := "";
+    if opts.CacheDir.Count > 0 {
+        cachePath = linkCachePath(args[0..<args.Count], inputs[0..<inputs.Count], outputPath, opts.CacheDir);
+        command, found := readLinkCache(cachePath, inputs[0..<inputs.Count], outputPath);
+        if found  return runLinker(command, allocator);
+    }
+    clang, clangErr := findClang(opts, TEMP);
+    if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
+    args[0] = clang;
+    if cachePath.Count > 0 {
+        command, made := makeLinkCache(cachePath, args[0..<args.Count], inputs[0..<inputs.Count], outputPath);
+        if made  return runLinker(command, allocator);
+    }
+    return runLinker(args[0..<args.Count], allocator);
+}
+
+runLinker :: (args: [] string, allocator: Allocator) -> string {
+    code, output := runTool(args, TEMP);
+    if code != 0  return failure(args, code, output, allocator);
     return "";
+}
+
+// The link cache keeps the linker command that the clang driver runs for a set of driver arguments.
+// A line is "a" and an argument, "i" for the input objects, or "o" and the text before and after the
+// output path without its extension, with a tab between them.
+LINK_CACHE_HEADER :: "seam link 1";
+
+// The cache file of the driver arguments without the inputs and the output path. PATH is part of the
+// key because it selects the clang.
+linkCachePath :: (args: [] string, inputs: [] string, outputPath: string, cacheDir: string) -> string {
+    h := hashBytes(FNV_OFFSET, cast([] u8) cstr(cGetenv(tempCString("PATH"))));
+    for a: args {
+        if a == outputPath || isInput(a, inputs)  continue;
+        h = hashBytes(h, cast([] u8) a);
+        h = hashBytes(h, cast([] u8) "\n");
+    }
+    h = hashBytes(h, cast([] u8) outputPath[outputStem(outputPath).Count..<outputPath.Count]);
+    return aprint(TEMP, "%/seam_link_%.txt", cacheDir, hex(h, TEMP));
+}
+
+isInput :: (a: string, inputs: [] string) -> bool {
+    for inputs  if it == a  return true;
+    return false;
+}
+
+// The path without its extension.
+outputStem :: (path: string) -> string {
+    dot := Strings.lastIndexOf(path, cast(u8) 46);
+    if dot <= lastSeparator(path)  return path;
+    return path[0..<dot];
+}
+
+// The linker command of the cache file for the inputs and the output path. False when the file does
+// not exist or the linker changed.
+readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [] string, bool {
+    none: [] string;
+    data, err := OSFS.readEntireFile(cachePath, TEMP);
+    if err != .None  return none, false;
+    stem := outputStem(outputPath);
+    command: [..] string;
+    command.Allocator = TEMP;
+    size: s64 = -1;
+    for line, i: Strings.splitLines(cast(string) data) {
+        if i == 0 {
+            if line != LINK_CACHE_HEADER  return none, false;
+        } else if i == 1 {
+            size = parseSize(line);
+        } else if line.Count > 0 && line[0] == 97 {
+            arrayAdd(*command, line[1..<line.Count]);
+        } else if line == "i" {
+            for inputs  arrayAdd(*command, it);
+        } else if line.Count > 0 && line[0] == 111 {
+            before, after, found := Strings.cut(line[1..<line.Count], "\t");
+            if !found  return none, false;
+            arrayAdd(*command, aprint(TEMP, "%%%", before, stem, after));
+        } else {
+            return none, false;
+        }
+    }
+    if command.Count == 0 || size < 0 || fileSize(command[0]) != size  return none, false;
+    return command[0..<command.Count], true;
+}
+
+// Runs the driver with -### and returns the linker command that it prints for args. Writes the cache
+// file when the command has the inputs in one run and has no line breaks or tabs.
+makeLinkCache :: (cachePath: string, args: [] string, inputs: [] string, outputPath: string) -> [] string, bool {
+    none: [] string;
+    probe: [..] string;
+    probe.Allocator = TEMP;
+    arrayAdd(*probe, args[0]);
+    arrayAdd(*probe, "-###");
+    for a: args[1..<args.Count]  arrayAdd(*probe, a);
+    code, output := runTool(probe[0..<probe.Count], TEMP);
+    if code != 0  return none, false;
+    command := lastCommand(output);
+    if command.Count == 0  return none, false;
+
+    first := -1;
+    for k: 0..<command.Count - inputs.Count + 1 {
+        same := true;
+        for j: 0..<inputs.Count {
+            if command[k + j] != inputs[j] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            first = k;
+            break;
+        }
+    }
+    size := fileSize(command[0]);
+    if first < 0 || size < 0  return command, true;
+
+    stem := outputStem(outputPath);
+    b: StringBuilder;
+    builderInit(*b, 4096, TEMP);
+    print(*b, "%\n%\n", LINK_CACHE_HEADER, size);
+    k := 0;
+    for k < command.Count {
+        if k == first {
+            builderAppend(*b, "i\n");
+            k += inputs.Count;
+            continue;
+        }
+        a := command[k];
+        k += 1;
+        if Strings.contains(a, cast(u8) 10) || Strings.contains(a, cast(u8) 13) || Strings.contains(a, cast(u8) 9)  return command, true;
+        at := Strings.indexOf(a, stem);
+        if at >= 0  print(*b, "o%\t%\n", a[0..<at], a[(at + stem.Count)..<a.Count]);
+        else        print(*b, "a%\n", a);
+    }
+    tmp := uniqueName("seam_link", ".txt", TEMP);
+    if OSFS.writeEntireFile(tmp, cast([] u8) builderStringView(*b)) != .None  return command, true;
+    // Another build can write the same file first.
+    if !moveFile(tmp, cachePath)  OSFS.remove(tmp);
+    return command, true;
+}
+
+// The arguments of the last command in the output of clang -###: each argument is in double quotes,
+// with a '\' before each '"' and '\' in it.
+lastCommand :: (output: string) -> [] string {
+    line := "";
+    for l: Strings.splitLines(output)  if Strings.startsWith(l, " \"")  line = l;
+    args: [..] string;
+    args.Allocator = TEMP;
+    i := 0;
+    for i < line.Count {
+        if line[i] != 34 {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        b: StringBuilder;
+        builderInit(*b, 64, TEMP);
+        for i < line.Count && line[i] != 34 {
+            if line[i] == 92 && i + 1 < line.Count  i += 1;
+            builderAppendByte(*b, line[i]);
+            i += 1;
+        }
+        i += 1;
+        arrayAdd(*args, builderStringView(*b));
+    }
+    return args[0..<args.Count];
+}
+
+parseSize :: (s: string) -> s64 {
+    if s.Count == 0  return -1;
+    v: s64 = 0;
+    for c: cast([] u8) s {
+        if !Strings.isDigit(c)  return -1;
+        v = v * 10 + cast(s64) (c - 48);
+    }
+    return v;
+}
+
+// The size of the file, or -1. A Windows program can be named without ".exe".
+fileSize :: (path: string) -> s64 {
+    f, err := OSFS.open(path, .Read, TEMP);
+    #if OS == .Windows {
+        if err != .None  f, err = OSFS.open(aprint(TEMP, "%.exe", path), .Read, TEMP);
+    }
+    if err != .None  return -1;
+    defer OSFS.close(f);
+    return OSFS.size(f);
 }
