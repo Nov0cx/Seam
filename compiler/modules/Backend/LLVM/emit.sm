@@ -96,6 +96,9 @@ Emitter :: struct {
     ProcIdx:        s64;
     Fn:             ValueRef;
     Regs:           [] ValueRef;
+    Conds:          [] ValueRef; // by LIR.Reg: the i1 of a condition, else null
+    NeedI8:         [] bool;     // by LIR.Reg: a use other than a condition reads the i8
+    CondOps:        [] bool;     // by LIR.Reg: an And, Or or Xor of conditions
     Slots:          [] ValueRef;
     Blocks:         [] BasicBlockRef;
     ScopeMds:       [] MetadataRef;            // debug info: by LIR.ScopeId
@@ -431,7 +434,9 @@ emitProc :: (e: *Emitter, p: *LIR.Proc, procIdx: s64) {
         }
 
         // A register is defined before its uses when the blocks are built in reverse post-order.
-        for bi: blockOrder(p) {
+        order := blockOrder(p);
+        findConds(e, order);
+        for bi: order {
             positionBuilderAtEnd(e.B, e.Blocks[bi]);
             for instr: p.Blocks[bi].Instrs {
                 if hasDebug && instr.Scope != LIR.NO_SCOPE {
@@ -446,6 +451,66 @@ emitProc :: (e: *Emitter, p: *LIR.Proc, procIdx: s64) {
         setCurrentDebugLocation2(e.B, null);
         if hasDebug  declareVariables(e, e.EntryTerm);
     }
+}
+
+// The conditions: a compare, or And, Or or Xor of conditions and the constants 0 and 1. A condition
+// stays an i1 for a branch, a select or another condition; the i8 is built only when another use
+// reads it.
+findConds :: (e: *Emitter, order: [] s64) {
+    p := e.P;
+    n := p.RegTypes.Count;
+    e.Conds   = newArray(n, ValueRef, TEMP);
+    e.NeedI8  = newArray(n, bool, TEMP);
+    e.CondOps = newArray(n, bool, TEMP);
+    isCond   := newArray(n, bool, TEMP);
+    for bi: order {
+        for instr: p.Blocks[bi].Instrs {
+            if instr.Op == .Cmp {
+                isCond[cast(s64) instr.Dst] = true;
+            } else if isCondOp(instr, isCond) {
+                isCond[cast(s64) instr.Dst] = true;
+                e.CondOps[cast(s64) instr.Dst] = true;
+            }
+        }
+    }
+    for bi: order {
+        for instr: p.Blocks[bi].Instrs {
+            condOp := (instr.Op == .And || instr.Op == .Or || instr.Op == .Xor) && e.CondOps[cast(s64) instr.Dst];
+            for a, k: instr.Args {
+                if a.Kind != .Reg || condOp  continue;
+                if k == 0 && (instr.Op == .BrIf || instr.Op == .Select)  continue;
+                e.NeedI8[cast(s64) a.RegVal] = true;
+            }
+        }
+    }
+}
+
+// And, Or or Xor of i8 operands that are conditions or the constants 0 and 1.
+isCondOp :: (instr: LIR.Instr, isCond: [] bool) -> bool {
+    if (instr.Op != .And && instr.Op != .Or && instr.Op != .Xor) || instr.Type.Bits != 8  return false;
+    for a: instr.Args {
+        if a.Kind == .Reg && isCond[cast(s64) a.RegVal]  continue;
+        if a.Kind == .ConstInt && (a.IntVal == 0 || a.IntVal == 1)  continue;
+        return false;
+    }
+    return true;
+}
+
+// The i1 of a condition operand.
+condValue :: (e: *Emitter, v: LIR.Value) -> ValueRef {
+    if v.Kind == .ConstInt  return constInt(e.TI1, ifx v.IntVal != 0 then cast(u64) 1 else cast(u64) 0, 0);
+    if v.Kind == .Reg {
+        c := e.Conds[cast(s64) v.RegVal];
+        if c != null  return c;
+    }
+    return buildCast(e.B, OP_TRUNC, value(e, v, LIR.I8), e.TI1, noName());
+}
+
+// Keeps the i1 c of a condition, and its i8 when a use reads it.
+setCond :: (e: *Emitter, instr: LIR.Instr, c: ValueRef) {
+    d := cast(s64) instr.Dst;
+    e.Conds[d] = c;
+    if e.NeedI8[d]  e.Regs[d] = buildCast(e.B, OP_ZEXT, c, e.TI8, rname(e, instr.Dst));
 }
 
 BlockFrame :: struct {
@@ -533,7 +598,11 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
                 case .ShrS;  op = OP_ASHR;
                 case .ShrU;  op = OP_LSHR;
             }
-            setReg(e, instr, buildBinOp(e.B, op, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+            if e.CondOps[cast(s64) instr.Dst] {
+                setCond(e, instr, buildBinOp(e.B, op, condValue(e, instr.Args[0]), condValue(e, instr.Args[1]), noName()));
+            } else {
+                setReg(e, instr, buildBinOp(e.B, op, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+            }
         case .Neg;
             x := value(e, instr.Args[0], t);
             if t.Kind == .Float {
@@ -542,9 +611,9 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
                 setReg(e, instr, buildBinOp(e.B, OP_SUB, constNull(ty(e, t)), x, name));
             }
         case .Cmp;
-            setReg(e, instr, emitCmp(e, instr));
+            setCond(e, instr, emitCmp(e, instr));
         case .Select;
-            cond := buildCast(e.B, OP_TRUNC, value(e, instr.Args[0], LIR.I8), e.TI1, noName());
+            cond := condValue(e, instr.Args[0]);
             setReg(e, instr, buildSelect(e.B, cond, value(e, instr.Args[1], t), value(e, instr.Args[2], t), name));
         case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .Bitcast;
             op: u32 = 0;
@@ -626,14 +695,7 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
         case .Br;
             return buildBr(e.B, e.Blocks[cast(s64) instr.ThenBlock]);
         case .BrIf;
-            cond: ValueRef = null;
-            a0 := instr.Args[0];
-            if a0.Kind == .ConstInt {
-                cond = constInt(e.TI1, ifx a0.IntVal != 0 then cast(u64) 1 else cast(u64) 0, 0);
-            } else {
-                cond = buildCast(e.B, OP_TRUNC, value(e, a0, LIR.I8), e.TI1, noName());
-            }
-            br := buildCondBr(e.B, cond, e.Blocks[cast(s64) instr.ThenBlock], e.Blocks[cast(s64) instr.ElseBlock]);
+            br := buildCondBr(e.B, condValue(e, instr.Args[0]), e.Blocks[cast(s64) instr.ThenBlock], e.Blocks[cast(s64) instr.ElseBlock]);
             setProf(e, br, instr.Weight);
             return br;
         case .Ret;
@@ -644,11 +706,19 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
             results := e.M.Sigs[cast(s64) e.P.Sig].Results;
             if results.Count == 0  return buildRetVoid(e.B);
             if results.Count == 1  return buildRet(e.B, value(e, instr.Args[0], results[0]));
+            // FastISel does not select a return of more than one part. The return is in a block of
+            // its own, so the instructions before it stay with FastISel.
+            vals := newArray(results.Count, ValueRef, TEMP);
+            for rt, i: results  vals[i] = value(e, instr.Args[i], rt);
+            cur := getInsertBlock(e.B);
+            blk := appendBasicBlockInContext(e.Ctx, e.Fn, ifx e.Names then tempCString("ret") else noName());
+            moveBasicBlockAfter(blk, cur);
+            br := buildBr(e.B, blk);
+            positionBuilderAtEnd(e.B, blk);
             agg := getPoison(retType(e, results));
-            for rt, i: results {
-                agg = buildInsertValue(e.B, agg, value(e, instr.Args[i], rt), cast(u32) i, noName());
-            }
-            return buildRet(e.B, agg);
+            for v, i: vals  agg = buildInsertValue(e.B, agg, v, cast(u32) i, noName());
+            _ := buildRet(e.B, agg);
+            return br;
         case .Unreachable;
             return buildUnreachable(e.B);
     }
@@ -710,7 +780,7 @@ emitCmp :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
         }
         res = buildICmp(e.B, pred, lhs, rhs, noName());
     }
-    return buildCast(e.B, OP_ZEXT, res, e.TI8, rname(e, instr.Dst));
+    return res;
 }
 
 // A call. A guaranteed tail call also returns, so the Ret after it is skipped.
