@@ -361,7 +361,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 Run after the swap, before stage F. Measure with `#run` benchmarks (many small `#run` / `#modify` blocks and heavy compute loops) before and after each change.
 
-- [ ] Add `#run` benchmarks covering both workloads: many small `#run` / `#modify` / `#insert` blocks (startup and lowering bound) and heavy compute `#run` loops (VM execution bound); record baseline numbers in `docs/benchmarks.md`
+- [x] Add `#run` benchmarks covering both workloads: many small `#run` / `#modify` / `#insert` blocks (startup and lowering bound) and heavy compute `#run` loops (VM execution bound); record baseline numbers in `docs/benchmarks.md` (`run-many`: `tools/gen_bench -run 1000`, 4,000 calls, 3,579 ms, of which lower 2,406 ms and `#run` 632 ms; `run-heavy`: 1,220 ms, of which `#run` 1,090 ms; `tools/bench/run_bench.ps1 -Only run-`)
 - [ ] Reuse comptime state across `#run` and `#modify` calls in a workspace (`compiler/modules/Comptime/`, `compiler/modules/Lower/`, `compiler/modules/VM/`):
   - [ ] Keep one persistent `IR.Module` and `VM.Program` per workspace so shared helper procedures (`Core`, `Strings`, `Memory`, `Math`) are lowered to Seam IR and bytecode once instead of on every `#run`
   - [ ] Reuse the VM `Stack` and `Data` virtual arenas instead of reserving and releasing `4 GiB` + `64 GiB` of virtual memory per `#run`

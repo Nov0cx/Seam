@@ -19,6 +19,7 @@ Baseline measurements for the Odin bootstrap compiler before self-hosting (stage
 - `multi100`: generated 100-module project (`tools/gen_bench -modules 100 100000 build/bench/multi100`, 116 files including prelude and `Core`, 101,102 lines).
 - `single-93k`: generated single-file program (`tools/gen_bench 93000 build/bench/bench.sm`, 16 files including prelude and `Core`, 92,984 lines).
 - `run-heavy`: `tools/bench/run_heavy.sm`, five compute-bound `#run` constants (prime sieve to 2,000,000, recursive `fib(27)`, quicksort of 200,000 structs, 200 x 200 Mandelbrot, FNV hash of a 1.2 MB string). The time is in the interpreter: the Odin IR interpreter in the bootstrap compiler, the bytecode VM in the Seam compiler.
+- `run-many`: generated program with many small compile-time blocks (`tools/gen_bench -run 1000 build/bench/run_many.sm`, 10,028 lines). Each of the 1,000 units has a `#run` constant, an `#insert #run` of a string, an `#insert #run` of `Code` and a call that runs a `#modify` block: 4,000 compile-time calls. The helpers call `Core` procedures (`tprint`). The time is in the lowering of the `#run` code and in the VM start.
 - `self`: `compiler/Build.sm` builds a debug Seam compiler (154 files; `Lines` counts `compiler/` and `modules/`). `cold` is a build without the cache. `cache, no change` is a build with all objects and `#run` results in the cache. `cache, 1 file` puts one more empty line at the start of `compiler/modules/Check/stmt.sm` before each run, so the object batch of that file is built again. Only the Seam compiler has the cache.
 
 ## Stage B baseline (Odin compiler, `-o:speed`, single-threaded)
@@ -127,6 +128,28 @@ Notes:
 - `self`: a cold self-build takes 3.1 s with `-jobs 1` and 1.0 s with `-jobs 12`, against 4.3 s with the Odin compiler. With the cache, check and lower (0.44 s) and the link (0.22 s) still run: 0.66 s of the 1.06 s with `-jobs 1`. The `#run` results from the cache take 48 to 59 ms, more than the 18 to 29 ms to run them without the cache.
 - Distance to the target of 1 million lines per second: the best total is 130,000 lines per second (`multi100`, `-jobs 12`), and the best frontend (lex, parse, check, lower) is 621,000 lines per second (`multi50`, `-jobs 12`).
 
+## `#run` baseline (stage 2 Seam compiler)
+
+Baseline for the work in "Improve `#run` speed" (`docs/plan.md`).
+
+- Date: 2026-12-16, commit `9960708`, same host and LLVM as the baseline
+- Compiler: the stage 2 release compiler (`build/bench/stage2r/seam.exe`), built by stage 1 with `- release`
+- Method: 1 warmup run and 5 timed runs (`tools/bench/run_bench.ps1 -Only run-`), with `-no-cache`
+
+| Workload | Compiler | Lines | Calls | Wall (ms) | Check (ms) | Lower (ms) | `#run` (ms) | Backend (ms) | Wall min | Wall max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `run-heavy` | Seam `-jobs 1` | 113 | 5 | 1,220.2 | 4.6 | 8.0 | 1,090.1 | 92.3 | 1,191.6 | 1,261.1 |
+| `run-heavy` | Seam `-jobs 12` | 113 | 5 | 1,238.7 | 4.2 | 6.8 | 1,107.2 | 93.1 | 1,177.0 | 1,312.6 |
+| `run-many` | Seam `-jobs 1` | 10,028 | 4,000 | 3,578.6 | 120.8 | 2,406.1 | 632.1 | 363.7 | 3,388.1 | 3,650.7 |
+| `run-many` | Seam `-jobs 12` | 10,028 | 4,000 | 3,930.6 | 139.6 | 2,879.6 | 692.0 | 168.2 | 3,092.7 | 5,454.9 |
+
+Notes:
+
+- `Calls` is the number of compile-time calls in `-trace-run`. In `run-many`: 1,000 `#run` constants, 2,000 `#insert` and 1,000 `#modify`.
+- `Lower` contains the lowering of each `#run` to Seam IR (`Comptime.evaluate`). `#run` contains the VM start and the execution. The compile-time work runs on one thread, so `-jobs 12` does not help.
+- `run-many`: the lowering of the `#run` code is 67 percent of the wall time, about 0.6 ms for each call. The lowering of the program code is about 15 ms (`single-93k`: 134 ms for 93,000 lines). Each `#run` lowers again the `Core` procedures that it calls. The VM start and execution take 0.16 ms for each call.
+- `run-heavy`: the VM execution is 89 percent of the wall time.
+
 ## Reproducing
 
 With Thor:
@@ -145,6 +168,12 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler b
 powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler build\bench\stage2r\seam.exe -Jobs 12
 ```
 
+Only the `#run` workloads (`-Only` takes name prefixes):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler build\bench\stage2r\seam.exe -Jobs 1 -Only run-
+```
+
 The Odin compiler (in the git history before the swap) without Thor:
 
 ```powershell
@@ -153,5 +182,6 @@ odin build tools/gen_bench -out:build/bench/gen_bench.exe -o:speed
 .\build\bench\gen_bench.exe 93000 build/bench/bench.sm
 .\build\bench\gen_bench.exe -modules 50 50000 build/bench/multi50
 .\build\bench\gen_bench.exe -modules 100 100000 build/bench/multi100
+.\build\bench\gen_bench.exe -run 1000 build/bench/run_many.sm
 powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1
 ```
