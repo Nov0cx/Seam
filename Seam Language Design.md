@@ -218,6 +218,8 @@ The compiler keeps object files and `#run` results in a cache directory (`seam-c
 - A debug build of a module with 1024 or more procedures makes one object file for each source file. A change in a file builds again the object file of that file, and the object files that use a changed declaration.
 - Symbols do not depend on the order of the procedures and globals: a global has the name of its declaration (a TypeInfo global the name of its type), with a suffix only when the name is used again. The constants of an object file have no names.
 - A compiler with verification (each debug build of the compiler) also builds the LLVM module on a hit and compares the hash of its bitcode with the hash in the entry. A difference is an error: the key misses an input.
+- A hit sets the modification time of the entry to the current time. At most once per day (the time is in `seam-cache/trim.txt`), a build that uses the cache removes the entries that no build used for 7 days. A removed entry is a miss for the next build.
+- `seam clean-cache` removes the cache directory.
 
 ## Naming
 
@@ -583,7 +585,7 @@ sleepPrecise :: (nanoseconds: s64);       // high-resolution timer and spin-wait
 File     :: struct #opaque;
 FsError  :: enum u8 { None; NotFound; Exists; AccessDenied; IsDirectory; NotDirectory; NotEmpty; Other; }
 OpenMode :: enum_flags u8 { Read; Write; Create; Truncate; Append; }
-DirEntry :: struct { Name: string; IsDirectory: bool; Size: s64; }
+DirEntry :: struct { Name: string; IsDirectory: bool; Size: s64; ModificationTime: s64; }   // nanoseconds since 1970-01-01 UTC
 
 open            :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError;
 close           :: (f: *File);
@@ -595,6 +597,7 @@ exists          :: (path: string) -> bool, isDirectory: bool;
 remove          :: (path: string) -> FsError;   // a file or an empty directory
 makeDirectory   :: (path: string) -> FsError;
 listDirectory   :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError;
+setModificationTime :: (path: string, time: s64) -> FsError;   // nanoseconds since 1970-01-01 UTC
 readEntireFile  :: (path: string, allocator := context.Allocator) -> [] u8, FsError #default;
 writeEntireFile :: (path: string, data: [] u8) -> FsError #default;
 
@@ -1669,6 +1672,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Naming | CamelCase types, members and enum members; camelCase procedures, variables and notes; UPPER\_SNAKE\_CASE constants; lower\_snake\_case directives; CamelCase module and implementation files. Table in "Naming" |
 | Compile speed | Long-term target of 1 million lines of code per second; not a requirement for any stage |
 | Build cache | Content hashes of the inputs: one object file for each source file of a large debug build, keyed by its Lowered IR; `#run` results without effects, keyed by their Seam IR and checked against their declared inputs. Check and lowering run on each build. Table in "Build cache" (decided 2026-12-16) |
+| Build cache removal | A hit sets the modification time of the entry; once per day a build removes the entries not used for 7 days; `seam clean-cache` removes the cache. `FileSystem` gives `DirEntry.ModificationTime` and `setModificationTime` (decided 2026-12-16) |
 | Operator precedence | Odin levels; table in "Syntax and module system" |
 | Loops | `for` only, no `while`; `for cond` needs a `bool` |
 | Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |

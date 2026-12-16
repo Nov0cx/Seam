@@ -1,0 +1,45 @@
+// Removal of old entries of the build cache (Apache 2.0 license, see LICENSE). A hit sets the
+// modification time of its entry. At most once per CACHE_TRIM_INTERVAL, trimCache removes the entries
+// that no build used for CACHE_MAX_AGE.
+
+CACHE_TRIM_INTERVAL :: cast(s64) 24 * 3600 * 1_000_000_000;
+CACHE_MAX_AGE       :: cast(s64) 7 * 24 * 3600 * 1_000_000_000;
+
+// The time of the last trim, in nanoseconds since 1970, as decimal text.
+CACHE_TRIM_FILE :: "trim.txt";
+
+// Marks the cache entry at path as used. False when the entry does not exist: the caller has a miss.
+useCacheEntry :: (path: string) -> bool {
+    return OSFS.setModificationTime(path, OSClock.wallClock()) == .None;
+}
+
+// Removes the files below cacheDir that are older than now - CACHE_MAX_AGE, when the last trim is
+// CACHE_TRIM_INTERVAL or more before now. Returns the number of removed files.
+trimCache :: (cacheDir: string, now: s64) -> s64 {
+    marker := tprint("%/%", cacheDir, CACHE_TRIM_FILE);
+    text, err := OSFS.readEntireFile(marker, TEMP);
+    if err == .None {
+        last, ok := Strings.parseS64(cast(string) text);
+        if ok && last <= now && now - last < CACHE_TRIM_INTERVAL  return 0;
+    }
+    // The time goes into the marker first, so that concurrent builds do not trim too.
+    if OSFS.writeEntireFile(marker, cast([] u8) tprint("%", now)) != .None  return 0;
+    return trimDirectory(cacheDir, now - CACHE_MAX_AGE, marker);
+}
+
+#scope_file
+
+trimDirectory :: (dir: string, cutoff: s64, marker: string) -> s64 {
+    entries, err := OSFS.listDirectory(dir, TEMP);
+    if err != .None  return 0;
+    removed: s64 = 0;
+    for entries {
+        path := tprint("%/%", dir, it.Name);
+        if it.IsDirectory {
+            removed += trimDirectory(path, cutoff, marker);
+        } else if it.ModificationTime < cutoff && path != marker && OSFS.remove(path) == .None {
+            removed += 1;
+        }
+    }
+    return removed;
+}

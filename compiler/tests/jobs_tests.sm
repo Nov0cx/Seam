@@ -3,6 +3,7 @@
 Jobs  :: #import "Jobs";
 Thread :: #import "Thread";
 Build :: #import "Build";
+OSClock :: #import "Clock"(impl = "OS");
 
 JobsCounter :: struct {
     Hits: [64] s64;
@@ -304,6 +305,43 @@ jobsObjectCacheKeepsBatches :: () @test {
     jobsWrite(dir, "a.sm", "// moved\n\narea :: (w: s64, h: s64) -> s64 { return w * h; }\n");
     parts, cached = jobsCacheBuild(dir);
     expectEq(cached, parts - 1);
+}
+
+// trimCache removes the files below the cache directory that no build used for CACHE_MAX_AGE, at most
+// once per CACHE_TRIM_INTERVAL. A marker time after now (the clock moved back) does not stop a trim.
+cacheTrimRemovesOldEntries :: () @test {
+    dir := jobsTestDirectory("trim");
+    defer Link.removeTree(dir);
+    expect(Link.makeDirectories(aprint(TEMP, "%/objects", dir)));
+    now := OSClock.wallClock();
+    DAY :: cast(s64) 24 * 3600 * 1_000_000_000;
+    entries := [4] string.[ "objects/old.obj", "objects/used.obj", "seam_link_old.txt", "objects/new.obj" ];
+    times := [4] s64.[ now - 8 * DAY, now - 8 * DAY, now - 30 * DAY, now - DAY ];
+    for entry, i: entries {
+        jobsWrite(dir, entry, "x");
+        expectEq(OSFS.setModificationTime(aprint(TEMP, "%/%", dir, entry), times[i]), .None);
+    }
+    expect(Link.useCacheEntry(aprint(TEMP, "%/objects/used.obj", dir)));
+    expect(!Link.useCacheEntry(aprint(TEMP, "%/objects/none.obj", dir)));
+
+    expectEq(Link.trimCache(dir, now), 2);
+    for entries {
+        exists, _ := OSFS.exists(aprint(TEMP, "%/%", dir, it));
+        expectEq(exists, it == "objects/used.obj" || it == "objects/new.obj");
+    }
+
+    // The next trim waits for the interval, then removes the entry that became old.
+    expectEq(Link.trimCache(dir, now + DAY / 2), 0);
+    later := now + 6 * DAY + DAY / 2;
+    expectEq(Link.trimCache(dir, later), 1);
+    exists, _ := OSFS.exists(aprint(TEMP, "%/objects/new.obj", dir));
+    expect(!exists);
+
+    jobsWrite(dir, "objects/back.obj", "x");
+    expectEq(OSFS.setModificationTime(aprint(TEMP, "%/objects/back.obj", dir), now - 8 * DAY), .None);
+    expectEq(Link.trimCache(dir, now), 1);
+    exists, _ = OSFS.exists(aprint(TEMP, "%/%", dir, Link.CACHE_TRIM_FILE));
+    expect(exists);
 }
 
 // A program whose procedure bodies make strings, TypeInfo globals and aggregates, call procedures that
