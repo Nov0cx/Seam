@@ -203,8 +203,6 @@ Shared :: struct {
     Alloc:        Allocator;
     Worklist:     [..] Work; // procedures made, in the order of their first use
     Next:         s64;       // the next entry of Worklist for a worker
-    ProcsBuf:     [] *IR.Proc; // reserved backing slice of M.Procs during parallel lowering (no .Count race)
-    EmptyString:  s64;       // StringRef of "", or -1 until interned (atomic Release/Acquire)
     TypeInfoData: [..] IR.Global; // the arrays that TypeInfo globals point to
     Inlines:      [..] PendingInline;
     // procRef gives a procedure its base name; canonicalize makes the names unique.
@@ -220,15 +218,12 @@ Lowerer :: struct {
     Sh:              *Shared;
     Depth:           s64;       // locks of Sh.Lock that this worker holds
     Alloc:           Allocator; // the procedure bodies of this worker
-    BaseProcRefs:    *HM.Map(*Ast.ProcLit, IR.ProcRef); // read-only snapshot of ProcRefs during parallel lowering
-    BaseGlobals:     *HM.Map(*Check.Entity, IR.Global); // read-only snapshot of Globals during parallel lowering
     ProcRefs:        *HM.Map(*Ast.ProcLit, IR.ProcRef);
     Globals:         *HM.Map(*Check.Entity, IR.Global);
-    LProcRefs:       *HM.Map(*Ast.ProcLit, IR.ProcRef); // per-worker cache of overflow ProcRefs
-    LGlobals:        *HM.Map(*Check.Entity, IR.Global); // per-worker cache of overflow Globals
+    LProcRefs:       *HM.Map(*Ast.ProcLit, IR.ProcRef); // per-worker cache of ProcRefs
+    LGlobals:        *HM.Map(*Check.Entity, IR.Global); // per-worker cache of Globals
     LStrings:        *HM.Map(string, IR.StringRef);     // per-worker cache of Strings
     LTypeInfos:      *HM.Map(*Types.Type, IR.Global);   // per-worker cache of TypeInfos
-    LInlines:        [..] PendingInline;                // per-worker inlines merged after lowerParallel
     Strings:         *HM.Map(string, IR.StringRef);
     TypeInfos:       *HM.Map(*Types.Type, IR.Global);
     IfaceInfos:      *HM.Map(*Check.InterfaceInfo, IR.Global); // TypeInfoInterface globals
@@ -277,7 +272,6 @@ makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lo
     arenaInit(*sh.Arena, 64 * KiB, HEAP);
     a := arenaAllocator(*sh.Arena);
     sh.Alloc                  = a;
-    sh.EmptyString            = -1;
     sh.Worklist.Allocator     = a;
     sh.TypeInfoData.Allocator = a;
     sh.Inlines.Allocator      = a;
@@ -490,10 +484,6 @@ procBaseName :: (l: *Lowerer, info: *Check.ProcInfo) -> string {
 
 // The IR procedure of lit. The first use makes it and queues its body.
 procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
-    if l.BaseProcRefs != null {
-        base, hit := HM.get(l.BaseProcRefs, lit);
-        if hit  return base;
-    }
     if l.LProcRefs != null {
         cached, found := HM.get(l.LProcRefs, lit);
         if found  return cached;
@@ -545,10 +535,6 @@ uniqueName :: (l: *Lowerer, name: string) -> string {
 // The IR global of e. The first use makes it with its initializer.
 globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
     e := Check.aggregateSource(orig);
-    if l.BaseGlobals != null {
-        base, hit := HM.get(l.BaseGlobals, e);
-        if hit  return base;
-    }
     if l.LGlobals != null {
         cached, found := HM.get(l.LGlobals, e);
         if found  return cached;
@@ -620,20 +606,6 @@ LowerWorkers :: struct {
 // globals, strings and aggregates in an order that depends on the threads; canonicalize puts them
 // in an order that does not.
 lowerParallel :: (l: *Lowerer, count: s64) {
-    // Freeze the pre-populated ProcRefs and Globals as read-only snapshots; new entries go to overflow maps.
-    l.BaseProcRefs = l.ProcRefs;
-    l.BaseGlobals  = l.Globals;
-    l.ProcRefs     = HM.create(*Ast.ProcLit, IR.ProcRef, 32, l.Sh.Alloc);
-    l.Globals      = HM.create(*Check.Entity, IR.Global, 16, l.Sh.Alloc);
-
-    // Reserve M.Procs so its backing array never reallocates while workers read ProcsBuf lock-free.
-    maxProcs := HM.count(l.Checked.Lits) + 16;
-    if maxProcs < l.M.Procs.Count + 16  maxProcs = l.M.Procs.Count + 16;
-    arrayReserve(*l.M.Procs, maxProcs);
-    rawProcs := cast(*RawArray) *l.M.Procs;
-    procData := rawProcs.Data;
-    l.Sh.ProcsBuf = (cast(**IR.Proc) procData)[0..<rawProcs.Allocated];
-
     ws := LowerWorkers.{ Workers = newArray(count, Lowerer, TEMP) };
     for i: 0..<count {
         w := *ws.Workers[i];
@@ -643,41 +615,11 @@ lowerParallel :: (l: *Lowerer, count: s64) {
         arenaInit(arena, 64 * KiB, HEAP);
         arrayAdd(*l.M.Arenas, arena);
         w.Alloc = arenaAllocator(arena);
-        inlines: [..] PendingInline;
-        inlines.Allocator = HEAP;
-        w.LInlines = inlines;
     }
     l.Sh.Next     = 0;
     l.Sh.Parallel = true;
-    l.Checked.Table.Parallel = true;
     Jobs.forEach(l.Opts.Pool, count, lowerWorker, *ws);
-    l.Checked.Table.Parallel = false;
     l.Sh.Parallel = false;
-    assert((cast(*RawArray) *l.M.Procs).Data == procData, "Lower: M.Procs grew while workers read it");
-    emptyProcsBuf: [] *IR.Proc;
-    l.Sh.ProcsBuf = emptyProcsBuf;
-
-    // Merge per-worker inline scopes and overflow registries back before canonicalize.
-    for i: 0..<count {
-        for pi: ws.Workers[i].LInlines  arrayAdd(*l.Sh.Inlines, pi);
-        arrayFree(*ws.Workers[i].LInlines);
-    }
-    slot: s64 = 0;
-    for true {
-        lit, ref, ok := HM.nextEntry(l.ProcRefs, *slot);
-        if !ok  break;
-        HM.set(l.BaseProcRefs, lit, ref.*);
-    }
-    slot = 0;
-    for true {
-        e, g, ok := HM.nextEntry(l.Globals, *slot);
-        if !ok  break;
-        HM.set(l.BaseGlobals, e, g.*);
-    }
-    l.ProcRefs     = l.BaseProcRefs;
-    l.Globals      = l.BaseGlobals;
-    l.BaseProcRefs = null;
-    l.BaseGlobals  = null;
 }
 
 lowerWorker :: (index: s64, data: *void) {
@@ -965,9 +907,9 @@ slotIsLocal :: (l: *Lowerer, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool
                 } else if instr.Op == .Call {
                     callee: *Types.Type;
                     if instr.Args[0].Kind == .ProcRef {
-                        idx := cast(s64) instr.Args[0].ProcVal;
-                        if l.Sh.Parallel  callee = l.Sh.ProcsBuf[idx].Type;
-                        else              callee = l.M.Procs[idx].Type;
+                        lockShared(l);
+                        callee = l.M.Procs[cast(s64) instr.Args[0].ProcVal].Type;
+                        unlockShared(l);
                     } else if instr.Args[0].Kind == .Reg {
                         callee = p.RegTypes[cast(s64) instr.Args[0].RegVal];
                     }
@@ -1036,6 +978,8 @@ intConst :: (v: s64) -> IR.Value {
 }
 
 ptrTo :: (l: *Lowerer, elem: *Types.Type) -> *Types.Type {
+    lockShared(l);
+    defer unlockShared(l);
     return Types.pointerTo(*l.Checked.Table, elem);
 }
 

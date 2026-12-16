@@ -148,15 +148,9 @@ Type :: struct {
     Params:        [] *Type;           // Proc
     Results:       [] *Type;           // Proc, Tuple
     Complete:      bool;               // false while a struct or union lays out its fields
-    StaticId:      u8;                 // non-zero for static built-in globals; 0 for types in a Table.Arena
-    PtrTo:         *Type;              // cached *this for table-owned types (atomic Acquire/Release when Parallel)
-    SliceOf:       *Type;              // cached [] this for table-owned types
-    DynArrayOf:    *Type;              // cached [..] this for table-owned types
     File:          *Source.SourceFile; // declaration file for Struct, Union, Enum, Distinct; null for built-ins
     Span:          Source.Span;
 }
-
-STATIC_TYPE_COUNT :: 27;
 
 POINTER_SIZE :: 8;
 
@@ -177,10 +171,10 @@ MemoryOrder :: enum u8 {
 
 // Interned types and built-in reflection types. One table per compilation.
 Table :: struct #no_copy {
-    StaticPtrs:          [STATIC_TYPE_COUNT] *Type;
-    StaticSlices:        [STATIC_TYPE_COUNT] *Type;
-    StaticDynArrays:     [STATIC_TYPE_COUNT] *Type;
+    Pointers:            *HM.Map(*Type, *Type);
     RelPtrs:             *HM.Map(*Type, *HM.Map(*Type, *Type));
+    Slices:              *HM.Map(*Type, *Type);
+    DynArrays:           *HM.Map(*Type, *Type);
     Arrays:              *HM.Map(*Type, *HM.Map(s64, *Type));
     Procs:               [..] *Type;
     Tuples:              [..] *Type;
@@ -285,7 +279,10 @@ init :: (t: *Table, allocator := context.Allocator, bitfieldRule: Target.Bitfiel
     t.Allocator = allocator;
     t.BitfieldRule = bitfieldRule;
     arenaInit(*t.Arena, 16 * KiB, allocator);
+    t.Pointers  = HM.create(*Type, *Type, 64, allocator);
     t.RelPtrs   = HM.create(*Type, *HM.Map(*Type, *Type), 16, allocator);
+    t.Slices    = HM.create(*Type, *Type, 64, allocator);
+    t.DynArrays = HM.create(*Type, *Type, 32, allocator);
     t.Arrays    = HM.create(*Type, *HM.Map(s64, *Type), 32, allocator);
     emptyProcs: [..] *Type;
     t.Procs = emptyProcs;
@@ -321,17 +318,20 @@ destroy :: (t: *Table) {
             HM.destroy(inner.*);
         }
     }
+    HM.destroy(t.Pointers);
     HM.destroy(t.RelPtrs);
+    HM.destroy(t.Slices);
+    HM.destroy(t.DynArrays);
     HM.destroy(t.Arrays);
     HM.destroy(t.ProcIndex);
     HM.destroy(t.TupleIndex);
     t.ProcIndex  = null;
     t.TupleIndex = null;
-    t.RelPtrs    = null;
-    t.Arrays     = null;
-    for * t.StaticPtrs       it.* = null;
-    for * t.StaticSlices     it.* = null;
-    for * t.StaticDynArrays  it.* = null;
+    t.Pointers  = null;
+    t.RelPtrs   = null;
+    t.Slices    = null;
+    t.DynArrays = null;
+    t.Arrays    = null;
     arrayFree(*t.Procs);
     arrayFree(*t.Tuples);
     arrayFree(*t.ProcPrev);
@@ -341,17 +341,10 @@ destroy :: (t: *Table) {
 }
 
 pointerTo :: (t: *Table, elem: *Type) -> *Type {
-    slot := ifx elem.StaticId != 0 then *t.StaticPtrs[cast(s64) elem.StaticId] else *elem.PtrTo;
-    if !t.Parallel {
-        if slot.* != null  return slot.*;
-    } else {
-        existing := Thread.atomicLoad(slot, .Acquire);
-        if existing != null  return existing;
-    }
     lockTable(t);
     defer unlockTable(t);
-    existing := ifx t.Parallel then Thread.atomicLoad(slot, .Relaxed) else slot.*;
-    if existing != null  return existing;
+    existing, ok := HM.get(t.Pointers, elem);
+    if ok  return existing;
     p := newType(t, .{
         Kind     = .Pointer,
         Elem     = elem,
@@ -359,8 +352,7 @@ pointerTo :: (t: *Table, elem: *Type) -> *Type {
         Align    = POINTER_SIZE,
         Complete = true,
     });
-    if t.Parallel  Thread.atomicStore(slot, p, .Release);
-    else           slot.* = p;
+    HM.set(t.Pointers, elem, p);
     return p;
 }
 
@@ -389,17 +381,10 @@ relativePointerTo :: (t: *Table, elem: *Type, offsetType: *Type) -> *Type {
 }
 
 sliceOf :: (t: *Table, elem: *Type) -> *Type {
-    slot := ifx elem.StaticId != 0 then *t.StaticSlices[cast(s64) elem.StaticId] else *elem.SliceOf;
-    if !t.Parallel {
-        if slot.* != null  return slot.*;
-    } else {
-        existing := Thread.atomicLoad(slot, .Acquire);
-        if existing != null  return existing;
-    }
     lockTable(t);
     defer unlockTable(t);
-    existing := ifx t.Parallel then Thread.atomicLoad(slot, .Relaxed) else slot.*;
-    if existing != null  return existing;
+    existing, ok := HM.get(t.Slices, elem);
+    if ok  return existing;
     s := newType(t, .{
         Kind     = .Slice,
         Elem     = elem,
@@ -407,23 +392,15 @@ sliceOf :: (t: *Table, elem: *Type) -> *Type {
         Align    = 8,
         Complete = true,
     });
-    if t.Parallel  Thread.atomicStore(slot, s, .Release);
-    else           slot.* = s;
+    HM.set(t.Slices, elem, s);
     return s;
 }
 
 dynArrayOf :: (t: *Table, elem: *Type) -> *Type {
-    slot := ifx elem.StaticId != 0 then *t.StaticDynArrays[cast(s64) elem.StaticId] else *elem.DynArrayOf;
-    if !t.Parallel {
-        if slot.* != null  return slot.*;
-    } else {
-        existing := Thread.atomicLoad(slot, .Acquire);
-        if existing != null  return existing;
-    }
     lockTable(t);
     defer unlockTable(t);
-    existing := ifx t.Parallel then Thread.atomicLoad(slot, .Relaxed) else slot.*;
-    if existing != null  return existing;
+    existing, ok := HM.get(t.DynArrays, elem);
+    if ok  return existing;
     d := newType(t, .{
         Kind     = .DynamicArray,
         Elem     = elem,
@@ -431,8 +408,7 @@ dynArrayOf :: (t: *Table, elem: *Type) -> *Type {
         Align    = 8,
         Complete = true,
     });
-    if t.Parallel  Thread.atomicStore(slot, d, .Release);
-    else           slot.* = d;
+    HM.set(t.DynArrays, elem, d);
     return d;
 }
 
@@ -869,35 +845,35 @@ write :: (b: *StringBuilder, t: *Type) {
 
 #scope_file
 
-_tInvalid       := Type.{ Kind = .Invalid, Name = "invalid", Complete = true, StaticId = 1 };
-_tVoid          := Type.{ Kind = .Void, Name = "void", Complete = true, StaticId = 2 };
-_tBool          := Type.{ Kind = .Bool, Name = "bool", Size = 1, Align = 1, Complete = true, StaticId = 3 };
-_tS8            := Type.{ Kind = .Int, Name = "s8", Size = 1, Align = 1, Signed = true, Complete = true, StaticId = 4 };
-_tS16           := Type.{ Kind = .Int, Name = "s16", Size = 2, Align = 2, Signed = true, Complete = true, StaticId = 5 };
-_tS32           := Type.{ Kind = .Int, Name = "s32", Size = 4, Align = 4, Signed = true, Complete = true, StaticId = 6 };
-_tS64           := Type.{ Kind = .Int, Name = "s64", Size = 8, Align = 8, Signed = true, Complete = true, StaticId = 7 };
-_tU8            := Type.{ Kind = .Int, Name = "u8", Size = 1, Align = 1, Complete = true, StaticId = 8 };
-_tU16           := Type.{ Kind = .Int, Name = "u16", Size = 2, Align = 2, Complete = true, StaticId = 9 };
-_tU32           := Type.{ Kind = .Int, Name = "u32", Size = 4, Align = 4, Complete = true, StaticId = 10 };
-_tU64           := Type.{ Kind = .Int, Name = "u64", Size = 8, Align = 8, Complete = true, StaticId = 11 };
-_tF32           := Type.{ Kind = .Float, Name = "f32", Size = 4, Align = 4, Complete = true, StaticId = 12 };
-_tF64           := Type.{ Kind = .Float, Name = "f64", Size = 8, Align = 8, Complete = true, StaticId = 13 };
-_tString        := Type.{ Kind = .String, Name = "string", Size = 16, Align = 8, Complete = true, StaticId = 14 };
-_tTypePtr       := Type.{ Kind = .Pointer, Elem = *_tVoid, Size = POINTER_SIZE, Align = POINTER_SIZE, Complete = true, StaticId = 15 };
+_tInvalid       := Type.{ Kind = .Invalid, Name = "invalid", Complete = true };
+_tVoid          := Type.{ Kind = .Void, Name = "void", Complete = true };
+_tBool          := Type.{ Kind = .Bool, Name = "bool", Size = 1, Align = 1, Complete = true };
+_tS8            := Type.{ Kind = .Int, Name = "s8", Size = 1, Align = 1, Signed = true, Complete = true };
+_tS16           := Type.{ Kind = .Int, Name = "s16", Size = 2, Align = 2, Signed = true, Complete = true };
+_tS32           := Type.{ Kind = .Int, Name = "s32", Size = 4, Align = 4, Signed = true, Complete = true };
+_tS64           := Type.{ Kind = .Int, Name = "s64", Size = 8, Align = 8, Signed = true, Complete = true };
+_tU8            := Type.{ Kind = .Int, Name = "u8", Size = 1, Align = 1, Complete = true };
+_tU16           := Type.{ Kind = .Int, Name = "u16", Size = 2, Align = 2, Complete = true };
+_tU32           := Type.{ Kind = .Int, Name = "u32", Size = 4, Align = 4, Complete = true };
+_tU64           := Type.{ Kind = .Int, Name = "u64", Size = 8, Align = 8, Complete = true };
+_tF32           := Type.{ Kind = .Float, Name = "f32", Size = 4, Align = 4, Complete = true };
+_tF64           := Type.{ Kind = .Float, Name = "f64", Size = 8, Align = 8, Complete = true };
+_tString        := Type.{ Kind = .String, Name = "string", Size = 16, Align = 8, Complete = true };
+_tTypePtr       := Type.{ Kind = .Pointer, Elem = *_tVoid, Size = POINTER_SIZE, Align = POINTER_SIZE, Complete = true };
 // Type: a value is the *TypeInfo of the type. The representation is a pointer.
-_tType          := Type.{ Kind = .Distinct, Name = "Type", Elem = *_tTypePtr, Size = POINTER_SIZE, Align = POINTER_SIZE, Complete = true, StaticId = 16 };
-_tCodeHandle    := Type.{ Kind = .Int, Name = "s64", Size = 8, Align = 8, Signed = true, Complete = true, StaticId = 17 };
+_tType          := Type.{ Kind = .Distinct, Name = "Type", Elem = *_tTypePtr, Size = POINTER_SIZE, Align = POINTER_SIZE, Complete = true };
+_tCodeHandle    := Type.{ Kind = .Int, Name = "s64", Size = 8, Align = 8, Signed = true, Complete = true };
 // Code: a value is a handle of a syntax tree of the compiler. It has no operators.
-_tCode          := Type.{ Kind = .Distinct, Name = "Code", Elem = *_tCodeHandle, Size = 8, Align = 8, Complete = true, StaticId = 18 };
+_tCode          := Type.{ Kind = .Distinct, Name = "Code", Elem = *_tCodeHandle, Size = 8, Align = 8, Complete = true };
 // TypedCode: Code that is type checked at the call of a macro. It converts implicitly to Code.
-_tTypedCode     := Type.{ Kind = .Distinct, Name = "TypedCode", Elem = *_tCodeHandle, Size = 8, Align = 8, Complete = true, StaticId = 19 };
+_tTypedCode     := Type.{ Kind = .Distinct, Name = "TypedCode", Elem = *_tCodeHandle, Size = 8, Align = 8, Complete = true };
 // #caller_scope: the type of a macro parameter that names a caller's scope. It has no values.
-_tCallerScope   := Type.{ Kind = .Distinct, Name = "#caller_scope", Elem = *_tVoid, Complete = true, StaticId = 20 };
-_tUntypedInt    := Type.{ Kind = .UntypedInt, Name = "untyped int", Complete = true, StaticId = 21 };
-_tUntypedFloat  := Type.{ Kind = .UntypedFloat, Name = "untyped float", Complete = true, StaticId = 22 };
-_tUntypedBool   := Type.{ Kind = .UntypedBool, Name = "untyped bool", Complete = true, StaticId = 23 };
-_tUntypedString := Type.{ Kind = .UntypedString, Name = "untyped string", Complete = true, StaticId = 24 };
-_tUntypedNull   := Type.{ Kind = .UntypedNull, Name = "untyped null", Complete = true, StaticId = 25 };
+_tCallerScope   := Type.{ Kind = .Distinct, Name = "#caller_scope", Elem = *_tVoid, Complete = true };
+_tUntypedInt    := Type.{ Kind = .UntypedInt, Name = "untyped int", Complete = true };
+_tUntypedFloat  := Type.{ Kind = .UntypedFloat, Name = "untyped float", Complete = true };
+_tUntypedBool   := Type.{ Kind = .UntypedBool, Name = "untyped bool", Complete = true };
+_tUntypedString := Type.{ Kind = .UntypedString, Name = "untyped string", Complete = true };
+_tUntypedNull   := Type.{ Kind = .UntypedNull, Name = "untyped null", Complete = true };
 
 initRuntimeTypes :: (t: *Table) {
     a := arenaAllocator(*t.Arena);
