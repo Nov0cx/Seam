@@ -18,6 +18,8 @@ Baseline measurements for the Odin bootstrap compiler before self-hosting (stage
 - `multi50`: generated 50-module project (`tools/gen_bench -modules 50 50000 build/bench/multi50`, 66 files including prelude and `Core`, 50,554 lines).
 - `multi100`: generated 100-module project (`tools/gen_bench -modules 100 100000 build/bench/multi100`, 116 files including prelude and `Core`, 101,102 lines).
 - `single-93k`: generated single-file program (`tools/gen_bench 93000 build/bench/bench.sm`, 16 files including prelude and `Core`, 92,984 lines).
+- `run-heavy`: `tools/bench/run_heavy.sm`, five compute-bound `#run` constants (prime sieve to 2,000,000, recursive `fib(27)`, quicksort of 200,000 structs, 200 x 200 Mandelbrot, FNV hash of a 1.2 MB string). The time is in the interpreter: the Odin IR interpreter in the bootstrap compiler, the bytecode VM in the Seam compiler.
+- `self`: `compiler/Build.sm` builds a debug Seam compiler (154 files; `Lines` counts `compiler/` and `modules/`). `cold` is a build without the cache. `cache, no change` is a build with all objects and `#run` results in the cache. `cache, 1 file` puts one more empty line at the start of `compiler/modules/Check/stmt.sm` before each run, so the object batch of that file is built again. Only the Seam compiler has the cache.
 
 ## Stage B baseline (Odin compiler, `-o:speed`, single-threaded)
 
@@ -51,23 +53,79 @@ Notes:
 | `multi100 (-O0)` | 3,040.9 | 492.3 | 22.1 | 1,967.8 | 459.5 | 3,958.2 | 4,377.7 |
 | `single-93k (-O0)` | 2,845.7 | 461.9 | 22.5 | 1,896.5 | 357.8 | 3,743.5 | 3,897.2 |
 
-## Stage C (Seam compiler, release, single-threaded)
+## Stage C: stage 2 Seam compiler against the Odin compiler
 
-`seam build -timings` of the Seam compiler prints one row per phase in the format of the bootstrap compiler, so `run_bench.ps1` reads the phases. The rows without indent add up to the total: a phase inside another phase (the check of a workspace that a `#run` makes) counts only once, and `#run` is the time of the interpreter. Build the compiler with `seam build compiler/Build.sm - release out=build/stage1r`, then run `tools/bench/run_bench.ps1 -Compiler build\stage1r\seam.exe`. Average of 5 runs after 1 warmup. `stdlib-lib` is 9,640 lines (49 files) here against 8,740 in the baseline.
+- Date: 2026-12-16, commit `2528183`, same host and LLVM as the baseline
+- Odin column: the bootstrap compiler built with `-o:speed` (`build/bench/seam.exe`), measured again on the same day because the standard library and `seam-sketch` changed since the baseline (`stdlib-lib` is 9,752 lines in 49 files)
+- Seam columns: the stage 2 release compiler (`build/bench/stage2r/seam.exe`). The bootstrap builds stage 1 with `- release`, stage 1 builds stage 2 with `- release`
+- Method: 1 warmup run and 5 timed runs (`tools/bench/run_bench.ps1`). The Seam compiler runs with `-jobs 1` or `-jobs 12` (6 cores, 12 hardware threads) and `-no-cache`, except in the `cache` rows
 
-| Workload | Wall (ms) | Check (ms) | Lower (ms) | Backend (ms) | LLVM emit | LLVM opt | LLVM obj | Link |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `stdlib-lib (-O0)` | 407.4 | 29.8 | 11.2 | 320.4 | 28.5 | 2.7 | 237.3 | 59.8 |
-| `stdlib-lib (-O2)` | 602.1 | 31.7 | 12.0 | 512.3 | 11.7 | 266.4 | 160.5 | 56.6 |
-| `multi50 (-O0)` | 2,150.4 | 213.3 | 87.8 | 1,746.6 | 147.2 | 10.8 | 973.6 | 372.6 |
-| `multi100 (-O0)` | 4,099.3 | 685.9 | 170.5 | 3,077.7 | 305.5 | 21.5 | 1,907.5 | 637.2 |
-| `single-93k (-O0)` | 3,685.2 | 591.2 | 159.5 | 2,626.5 | 287.9 | 20.2 | 1,776.6 | 470.7 |
+### Wall time
+
+| Workload | Lines | Odin (ms) | Seam `-jobs 1` (ms) | Seam `-jobs 12` (ms) | Odin / `-jobs 1` | Odin / `-jobs 12` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stdlib-lib (-O0)` | 9,752 | 452.2 | 335.0 | 190.9 | 1.35x | 2.37x |
+| `stdlib-lib (-O2)` | 9,752 | 544.7 | 477.8 | 464.1 | 1.14x | 1.17x |
+| `seam-sketch (-O0)` | 2,701 | 356.6 | 143.5 | 143.4 | 2.49x | 2.49x |
+| `seam-sketch (-O2)` | 2,701 | 573.6 | 426.5 | 443.6 | 1.34x | 1.29x |
+| `seam-sketch (test)` | 2,701 | 373.0 | 158.0 | 153.8 | 2.36x | 2.43x |
+| `multi50 (50 mods, -O0)` | 50,554 | 1,891.4 | 1,451.9 | 425.6 | 1.30x | 4.44x |
+| `multi100 (100 mods,-O0)` | 101,102 | 3,761.9 | 2,831.5 | 777.6 | 1.33x | 4.84x |
+| `single-93k (-O0)` | 92,984 | 3,412.3 | 2,592.2 | 797.0 | 1.32x | 4.28x |
+| `run-heavy (#run)` | 113 | 11,439.3 | 1,135.7 | 1,137.9 | 10.07x | 10.05x |
+| `self (cold)` | 69,510 | 4,343.6 | 3,099.0 | 1,004.5 | 1.40x | 4.32x |
+| `self (cache, no change)` | 69,510 | | 1,057.0 | 680.6 | | |
+| `self (cache, 1 file)` | 69,510 | | 1,115.7 | 713.9 | | |
+
+### Phases (ms)
+
+| Workload | Compiler | Wall | Lex | Parse | Check | Lower | `#run` | Backend | LLVM emit | LLVM opt | LLVM obj | Link | Total LOC/s | Frontend LOC/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stdlib-lib (-O0)` | Odin | 452.2 | 3.7 | 4.0 | 40.1 | 15.2 | 8.8 | 351.5 | 45.8 | 2.5 | 235.9 | 60.2 | 21,563 | 155,083 |
+| `stdlib-lib (-O0)` | Seam `-jobs 1` | 335.0 | 3.4 | 3.1 | 19.8 | 13.2 | 0.6 | 265.2 | 20.5 | 0.0 | 174.1 | 55.0 | 29,111 | 247,499 |
+| `stdlib-lib (-O0)` | Seam `-jobs 12` | 190.9 | 0.8 | 2.2 | 14.6 | 6.7 | 0.7 | 132.7 | 22.2 | 0.0 | 183.8 | 56.3 | 51,072 | 402,509 |
+| `stdlib-lib (-O2)` | Odin | 544.7 | 3.4 | 3.6 | 33.8 | 12.4 | 6.4 | 459.2 | 21.5 | 241.7 | 141.5 | 52.9 | 17,903 | 183,157 |
+| `stdlib-lib (-O2)` | Seam `-jobs 1` | 477.8 | 3.4 | 3.1 | 19.8 | 12.7 | 0.6 | 410.0 | 8.7 | 214.5 | 121.5 | 54.7 | 20,411 | 250,201 |
+| `stdlib-lib (-O2)` | Seam `-jobs 12` | 464.1 | 0.8 | 2.1 | 14.4 | 6.8 | 0.7 | 406.9 | 8.6 | 214.2 | 122.1 | 56.6 | 21,013 | 405,644 |
+| `seam-sketch (-O0)` | Odin | 356.6 | 2.1 | 2.2 | 7.8 | 2.5 | 335.4 | 298.8 | 10.0 | 0.6 | 45.7 | 240.5 | 7,575 | 184,565 |
+| `seam-sketch (-O0)` | Seam `-jobs 1` | 143.5 | 2.1 | 1.8 | 9.9 | 5.5 | 2.3 | 97.4 | 5.1 | 0.0 | 41.0 | 47.4 | 18,818 | 139,639 |
+| `seam-sketch (-O0)` | Seam `-jobs 12` | 143.4 | 0.6 | 1.8 | 9.7 | 4.6 | 2.3 | 97.8 | 5.2 | 0.0 | 41.2 | 48.0 | 18,830 | 161,789 |
+| `seam-sketch (-O2)` | Odin | 573.6 | 2.1 | 2.2 | 7.8 | 2.4 | 551.7 | 514.9 | 4.9 | 197.1 | 146.3 | 165.2 | 4,709 | 185,294 |
+| `seam-sketch (-O2)` | Seam `-jobs 1` | 426.5 | 2.1 | 1.9 | 9.8 | 5.2 | 2.2 | 380.5 | 2.0 | 192.2 | 138.8 | 44.5 | 6,333 | 142,987 |
+| `seam-sketch (-O2)` | Seam `-jobs 12` | 443.6 | 0.6 | 1.8 | 9.8 | 4.5 | 2.3 | 390.4 | 2.2 | 194.8 | 145.3 | 45.3 | 6,088 | 161,632 |
+| `seam-sketch (test)` | Odin | 373.0 | 2.7 | 2.8 | 17.3 | 3.0 | 347.4 | 304.0 | 10.7 | 0.6 | 50.8 | 239.9 | 7,242 | 104,890 |
+| `seam-sketch (test)` | Seam `-jobs 1` | 158.0 | 2.5 | 2.3 | 11.7 | 6.2 | 5.0 | 105.7 | 6.0 | 0.0 | 47.5 | 47.9 | 17,091 | 118,804 |
+| `seam-sketch (test)` | Seam `-jobs 12` | 153.8 | 1.1 | 2.3 | 11.1 | 4.3 | 4.6 | 102.9 | 5.6 | 0.0 | 46.5 | 47.1 | 17,564 | 144,287 |
+| `multi50 (50 mods, -O0)` | Odin | 1,891.4 | 18.8 | 18.6 | 232.8 | 85.8 | 0.0 | 1,482.7 | 220.7 | 11.2 | 953.6 | 262.9 | 26,729 | 142,020 |
+| `multi50 (50 mods, -O0)` | Seam `-jobs 1` | 1,451.9 | 19.9 | 17.1 | 98.9 | 71.4 | 0.0 | 1,189.3 | 125.2 | 0.0 | 882.2 | 83.6 | 34,819 | 243,858 |
+| `multi50 (50 mods, -O0)` | Seam `-jobs 12` | 425.6 | 0.2 | 0.9 | 55.8 | 24.6 | 0.0 | 272.3 | 270.0 | 0.0 | 1,456.0 | 85.5 | 118,785 | 620,901 |
+| `multi100 (100 mods,-O0)` | Odin | 3,761.9 | 36.8 | 36.1 | 697.0 | 182.7 | 0.0 | 2,728.8 | 452.6 | 21.1 | 1,885.8 | 288.6 | 26,875 | 106,148 |
+| `multi100 (100 mods,-O0)` | Seam `-jobs 1` | 2,831.5 | 33.6 | 31.1 | 186.5 | 151.3 | 0.0 | 2,348.3 | 260.3 | 0.0 | 1,748.6 | 130.6 | 35,706 | 251,190 |
+| `multi100 (100 mods,-O0)` | Seam `-jobs 12` | 777.6 | 0.2 | 0.9 | 135.7 | 50.1 | 0.0 | 478.2 | 563.2 | 0.0 | 2,915.3 | 108.1 | 130,020 | 540,876 |
+| `single-93k (-O0)` | Odin | 3,412.3 | 0.9 | 65.4 | 580.4 | 157.7 | 0.0 | 2,535.6 | 421.9 | 19.6 | 1,738.9 | 283.6 | 27,250 | 115,601 |
+| `single-93k (-O0)` | Seam `-jobs 1` | 2,592.2 | 29.7 | 27.7 | 170.7 | 134.1 | 0.0 | 2,158.2 | 247.5 | 0.0 | 1,603.3 | 119.1 | 35,870 | 256,788 |
+| `single-93k (-O0)` | Seam `-jobs 12` | 797.0 | 28.8 | 28.7 | 107.2 | 47.4 | 0.0 | 494.7 | 511.1 | 0.0 | 2,659.1 | 95.5 | 116,670 | 438,687 |
+| `run-heavy (#run)` | Odin | 11,439.3 | 0.9 | 1.0 | 6.1 | 2.1 | 11,121.6 | 289.1 | 7.7 | 0.5 | 34.5 | 245.0 | 10 | 11,160 |
+| `run-heavy (#run)` | Seam `-jobs 1` | 1,135.7 | 0.8 | 0.8 | 4.1 | 6.9 | 1,011.5 | 89.1 | 3.7 | 0.0 | 31.0 | 51.4 | 100 | 8,931 |
+| `run-heavy (#run)` | Seam `-jobs 12` | 1,137.9 | 0.2 | 0.9 | 4.0 | 6.3 | 1,014.4 | 88.3 | 4.1 | 0.0 | 32.3 | 49.0 | 99 | 9,992 |
+| `self (cold)` | Odin | 4,343.6 | 26.7 | 25.8 | 546.5 | 218.6 | 4,660.5 | 3,047.4 | 552.6 | 28.1 | 2,082.8 | 285.9 | 16,003 | 85,023 |
+| `self (cold)` | Seam `-jobs 1` | 3,099.0 | 25.7 | 21.2 | 233.9 | 216.5 | 28.5 | 2,497.0 | 292.3 | 0.0 | 1,770.5 | 197.6 | 22,430 | 139,778 |
+| `self (cold)` | Seam `-jobs 12` | 1,004.5 | 1.2 | 13.3 | 136.5 | 83.1 | 18.4 | 635.7 | 752.5 | 0.0 | 3,365.6 | 209.6 | 69,199 | 296,878 |
+| `self (cache, no change)` | Seam `-jobs 1` | 1,057.0 | 25.6 | 21.1 | 225.7 | 214.6 | 59.1 | 462.7 | 0.0 | 0.0 | 79.8 | 220.9 | 65,762 | 142,744 |
+| `self (cache, no change)` | Seam `-jobs 12` | 680.6 | 1.2 | 13.0 | 137.9 | 89.1 | 48.3 | 328.6 | 0.0 | 0.0 | 153.7 | 222.4 | 102,128 | 288,202 |
+| `self (cache, 1 file)` | Seam `-jobs 1` | 1,115.7 | 25.9 | 21.4 | 233.3 | 220.8 | 59.5 | 500.8 | 6.4 | 0.0 | 105.5 | 218.3 | 62,302 | 138,635 |
+| `self (cache, 1 file)` | Seam `-jobs 12` | 713.9 | 1.2 | 13.5 | 138.4 | 89.0 | 48.2 | 358.6 | 13.0 | 0.0 | 180.9 | 223.5 | 97,370 | 287,049 |
 
 Notes:
 
-- Backend contains the Lowered IR step (codegen), the LLVM steps and the link. LLVM object output is 55 to 65 percent of the wall time of the `-O0` workloads, and it runs on one thread.
-- Wall times of a run vary by up to 15 percent with the load of the machine (`WallMinMs` and `WallMaxMs` are in the script output).
-- `-jobs N` runs the file loading, lexing, parsing, the procedure bodies of the check, lowering, Lowered IR, Lowered IR verification and LLVM steps on N threads (`docs/plan.md`, C.4). A release build keeps one LLVM module. A release compiler compiles the compiler itself (debug, Windows x64, 12 hardware threads, mean of 3): 3.6 s with `-jobs 1`, 2.3 s with 2, 1.7 s with 4, 1.4 s with 8, 1.35 s with 12 (1.47 s with 12 when the check used one thread). With `-timings`, the `threads` column gives the time of the worker threads for lex and parse, and the llvm steps add the time of all threads.
+- `seam build -timings` of the Seam compiler gives exclusive phases: the rows add up to the total, and `#run` is only the time of the interpreter. In the Odin rows of `seam-sketch` and `self`, `#run` contains the phases of the workspace that the build metaprogram makes, so these phases count two times.
+- With `-jobs 12`, `Lex` and `Parse` are the time of the driving thread (worker threads lex and parse the other files), and `LLVM emit` and `LLVM obj` add the time of all threads, so they can be more than `Backend`.
+- `-O0` programs with more than 50,000 lines: 1.3x faster than the Odin compiler with `-jobs 1`, 4.3x to 4.8x with `-jobs 12`. The check is 2.4x to 3.7x faster with `-jobs 1`. LLVM object output is the largest phase in all of them (60 to 65 percent of the wall time with `-jobs 1`).
+- `seam-sketch`: the link cache (`compiler/modules/Link`) removes the `clang` driver from the link (240 ms to 47 ms). The programs are too small for `-jobs`.
+- `-O2` builds: one LLVM module for the whole program, so `-jobs` does not help. The LLVM optimizer is the same in both compilers (about 200 ms).
+- `run-heavy`: the bytecode VM runs the `#run` code 11.0x faster than the Odin IR interpreter (1,012 ms against 11,122 ms). The VM runs on one thread.
+- `self`: a cold self-build takes 3.1 s with `-jobs 1` and 1.0 s with `-jobs 12`, against 4.3 s with the Odin compiler. With the cache, check and lower (0.44 s) and the link (0.22 s) still run: 0.66 s of the 1.06 s with `-jobs 1`. The `#run` results from the cache take 48 to 59 ms, more than the 18 to 29 ms to run them without the cache.
+- Distance to the target of 1 million lines per second: the best total is 130,000 lines per second (`multi100`, `-jobs 12`), and the best frontend (lex, parse, check, lower) is 621,000 lines per second (`multi50`, `-jobs 12`).
 
 ## Reproducing
 
@@ -78,10 +136,19 @@ thor bench gen
 thor bench
 ```
 
-Or directly:
+For the Seam compiler, build stage 2 and run the script with `-Jobs`:
 
 ```powershell
-odin build compiler -collection:seam=. -out:build/bench/seam.exe -o:speed
+.\build\bench\seam.exe build compiler/Build.sm - release out=build/bench/stage1r
+.\build\bench\stage1r\seam.exe build compiler/Build.sm -no-cache - release out=build/bench/stage2r
+powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler build\bench\stage2r\seam.exe -Jobs 1
+powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler build\bench\stage2r\seam.exe -Jobs 12
+```
+
+The Odin compiler without Thor:
+
+```powershell
+odin build compiler-bootstrap -collection:seam=. -out:build/bench/seam.exe -o:speed
 odin build tools/gen_bench -out:build/bench/gen_bench.exe -o:speed
 .\build\bench\gen_bench.exe 93000 build/bench/bench.sm
 .\build\bench\gen_bench.exe -modules 50 50000 build/bench/multi50

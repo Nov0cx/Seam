@@ -335,11 +335,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
   - `#run` (`compiler/modules/Comptime/cache.sm`): the key hashes the Seam IR, the result type and the compiler executable; the entry keeps the declared inputs with the hash of their values, the result and the output. Not kept: `#foreign` calls, other `Compiler` procedures, `#modify`, results with pointers. `-trace-run` shows "(from the cache)". Unit test `comptimeRunCache`
   - `-no-cache` turns both off. Self-build with a release compiler on Windows: `-jobs 1` 3.3 s without the cache, 1.1 s with all objects from the cache, 1.3 s after a change in one checker file; `-jobs 12` 1.25 s and 0.8 to 0.9 s. `test-suite`: 66 s without the cache, 68 s with an empty cache, 32 s with a full cache
 - [x] Remove old entries of `seam-cache`: a hit sets the modification time of the entry (`Link.useCacheEntry`); once per day (`seam-cache/trim.txt`) a build removes the entries not used for 7 days (`Link.trimCache`); `seam clean-cache` removes the cache. `FileSystem` gives `DirEntry.ModificationTime` and `setModificationTime`. Unit test `cacheTrimRemovesOldEntries`, run tests `fs` and `fs_os`
-- [ ] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs (both `-jobs 1` and multi-threaded) and compare average compile times (total and per-phase) against the Odin baseline:
-  - [ ] Building the standard library into a library
-  - [ ] Compiling `seam-sketch` and larger multi-module projects
-  - [ ] Compiling the Seam compiler itself (cold build and incremental build with the content-hash cache)
-  - [ ] Heavy `#run` workload comparing the bytecode VM against the Odin IR interpreter
+- [x] Compile-speed benchmarks (after self-hosting): run the same benchmarks with a release build of the stage 2 Seam compiler over multiple runs (both `-jobs 1` and multi-threaded) and compare average compile times (total and per-phase) against the Odin baseline (`docs/benchmarks.md`, "Stage C"; `tools/bench/run_bench.ps1 -Jobs N`):
+  - [x] Building the standard library into a library (`stdlib-lib -O0`: Odin 452 ms, Seam 335 ms with `-jobs 1` and 191 ms with `-jobs 12`; `-O2`: 545, 478 and 464 ms)
+  - [x] Compiling `seam-sketch` and larger multi-module projects (`seam-sketch -O0`: 357 ms against 144 ms; `multi100`: 3,762 ms against 2,832 ms with `-jobs 1` and 778 ms with `-jobs 12`)
+  - [x] Compiling the Seam compiler itself (cold build and incremental build with the content-hash cache) (cold: Odin 4.34 s, Seam 3.10 s with `-jobs 1` and 1.00 s with `-jobs 12`; with the cache: 1.06 s and 0.68 s without a change, 1.12 s and 0.71 s after a change in one file)
+  - [x] Heavy `#run` workload comparing the bytecode VM against the Odin IR interpreter (`tools/bench/run_heavy.sm`: `#run` 11,122 ms in the interpreter, 1,012 ms in the VM)
 
 ## Stage D: Swap
 
