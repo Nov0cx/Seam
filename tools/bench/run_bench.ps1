@@ -1,11 +1,13 @@
 # Runs compile-speed benchmarks over multiple iterations and prints average wall and per-phase times.
 # -Jobs N (Seam compiler only) passes -jobs N and -no-cache, and adds the self-build workloads with the cache.
+# -Only runs only the workloads whose name starts with one of the given prefixes (for example "run-").
 param(
     [string]$Compiler = ".\build\bench\seam.exe",
     [int]$Runs = 5,
     [int]$Warmup = 1,
     [int]$Jobs = 0,
-    [string]$EditFile = "compiler/modules/Check/stmt.sm"
+    [string]$EditFile = "compiler/modules/Check/stmt.sm",
+    [string[]]$Only = @()
 )
 
 $ErrorActionPreference = "Continue"
@@ -22,6 +24,7 @@ function Invoke-Bench {
         [scriptblock]$BeforeRun = $null
     )
 
+    if ($Only.Count -gt 0 -and -not ($Only | Where-Object { $Name.StartsWith($_) })) { return }
     $Arguments = $Arguments + $Flags
     if ($MetaArgs.Count -gt 0) { $Arguments = $Arguments + @("-") + $MetaArgs }
 
@@ -116,6 +119,7 @@ $multi50Lines = (Get-ChildItem -Path .\build\bench\multi50 -Recurse -Include *.s
 $multi100Lines = (Get-ChildItem -Path .\build\bench\multi100 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $benchLines = (Get-Content .\build\bench\bench.sm).Count
 $runLines = (Get-Content .\tools\bench\run_heavy.sm).Count
+$runManyLines = (Get-Content .\build\bench\run_many.sm).Count
 $selfLines = (Get-ChildItem -Path .\compiler, .\modules -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $selfArgs = @("build", "compiler/Build.sm", "-no-warnings", "-timings")
 $selfMeta = @("out=build/bench/self")
@@ -131,9 +135,10 @@ $results += Invoke-Bench -Name "multi50 (50 mods, -O0)"  -Lines $multi50Lines  -
 $results += Invoke-Bench -Name "multi100 (100 mods,-O0)" -Lines $multi100Lines -Arguments @("build", "build/bench/multi100/main.sm", "-o", "build/bench/multi100/main.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "single-93k (-O0)"        -Lines $benchLines    -Arguments @("build", "build/bench/bench.sm", "-o", "build/bench/bench.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "run-heavy (#run)"        -Lines $runLines      -Arguments @("build", "tools/bench/run_heavy.sm", "-o", "build/bench/run_heavy.exe", "-no-warnings", "-timings")
+$results += Invoke-Bench -Name "run-many (#run)"         -Lines $runManyLines  -Arguments @("build", "build/bench/run_many.sm", "-o", "build/bench/run_many.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "self (cold)"             -Lines $selfLines     -Arguments $selfArgs -MetaArgs $selfMeta
 
-if ($Jobs -gt 0) {
+if ($Jobs -gt 0 -and ($Only.Count -eq 0 -or ($Only | Where-Object { "self (cache".StartsWith($_) }))) {
     $cacheFlags = @("-jobs", "$Jobs")
     $null = & $Compiler clean-cache 2>&1
     $results += Invoke-Bench -Name "self (cache, no change)" -Lines $selfLines -Arguments $selfArgs -MetaArgs $selfMeta -Flags $cacheFlags
