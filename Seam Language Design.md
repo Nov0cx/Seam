@@ -69,7 +69,7 @@ After the swap, a chain of tagged releases builds the compiler. There is no Odin
 - Each release (tag `v*`) contains the Seam compiler of its commit: stage 0 builds stage 1, stage 1 builds stage 2, and stage 2 builds the optimized compiler of the release.
 - The repository pins one release as stage 0 (`tools/bootstrap.sh`). CI and new checkouts download it and build `compiler/` with it.
 - `compiler/` builds with the pinned release. A compiler change that uses a new language feature or a new `Compiler` module procedure in the compiler source has three steps: add the feature, tag a release, move the pin to the release. Then the compiler source can use the feature.
-- The chain starts at `v0.2.0`. Its stage 0 was the Odin compiler of the same commit. The git history keeps the Odin compiler (`compiler-bootstrap/`), and the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state of it.
+- The chain starts at `v0.1.1-bootstrap`: the Seam compiler of the last commit with the Odin compiler, which was its stage 0. The git history keeps the Odin compiler (`compiler-bootstrap/`), and the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state of it.
 
 ## Compiler architecture
 

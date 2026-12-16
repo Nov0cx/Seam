@@ -355,7 +355,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] Update CI (`.github/workflows/ci.yml`) so the Seam compiler is the primary build, test and release pipeline
   - Jobs `windows-x64` and `linux-x64`: stage 0 builds stage 1, stage 1 builds stage 2 and stage 2 builds stage 3; the `.ll` of stage 2 and stage 3 must be byte-identical (`-keep-ll`). Stage 2 runs the unit tests (`compiler/Build.sm - test`), `test-suite` and `check seam-sketch`, and builds the optimized compiler of the release archive (`seam`, `modules/`, `examples/`, license files). A tag build passes `version=<tag>` to `compiler/Build.sm`, other builds `dev-<commit>`; `seam version` prints it with the host target and the LLVM version
   - The jobs of the ARM64 and macOS ports are removed: the Seam compiler has no target for them (see "Ports: ARM64 and macOS")
-- [x] Bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.2.0`, whose stage 0 was the Odin compiler of the same commit
+- [x] Bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.1.1-bootstrap`, the Seam compiler of the last commit with the Odin compiler (its stage 0); `v0.2.0` is the first release that the chain builds
 
 ### Improve `#run` speed
 

@@ -3,7 +3,7 @@
 # document, "Bootstrap"). Needs the GitHub CLI (gh). Run from the repository root: bash tools/bootstrap.sh [dir]
 set -euo pipefail
 
-tag=v0.2.0
+tag=v0.1.1-bootstrap
 out="${1:-build/stage0}"
 tmp="$out-download"
 
