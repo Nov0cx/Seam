@@ -361,9 +361,20 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 Run after the swap, before stage F. Measure with `#run` benchmarks (many small `#run` / `#modify` blocks and heavy compute loops) before and after each change.
 
+Bottlenecks (2026-12-16, `perf` on Linux with a release compiler with debug info, `-jobs 1`, `run-many` and `run-heavy` of `docs/benchmarks.md`):
+
+- `run-many`: `Comptime.evaluate` is 89 percent of the time, `Lower.lowerWorklist` 68 percent. A `#run` that calls only a small procedure lowers about 60 procedures: the default `Context` value refers to `Memory.heapProc`, `Core.defaultLogProc` and `Core.defaultAssertionFailed`, and through them to the heap allocator, the virtual arena, temporary storage and the `Core` formatter (`formatValue`, `formatToBuilder`, `append*`). A `#modify` block without calls lowers 64 procedures. Calls to `tprint` in the blocks do not change the lowering time
+- `run-many`: 60 of 100 `lowerRun` calls (10 units) stop at a procedure whose body is not checked. The checker yields, and the next attempt lowers the module again from the start
+- `run-many`: memory is 30 to 35 percent. `arenaPush` gets new blocks from the heap (`malloc`, `brk`) 30 percent, `growArray` in `IR.emit` and `IR.cloneArgs` 20 percent (an arena keeps the old array), kernel page faults on new pages 26 percent, `munmap` of the VM reservations and the arena blocks 8 percent. The evaluate arena starts at 64 KiB for each `#run`
+- `run-many`: VM start (`VM.init`, bytecode of the called procedures) 3.4 percent, VM execution 5 percent
+- `run-heavy`: the VM handlers are 95 percent. `hMov` 20 percent, `hBrIfNot` 8 percent (after a separate compare: `hLeS64`, `hLtS64`, `hEqI`), address and bounds operations (`hFieldAddr`, `hIndexAddr`, `hBoundsCheck`, `hFrameAddr`) 12 percent, aggregate copies (`hLoadAgg`, `hCopy`, `hStoreAgg`) 8 percent. `fnvText` (100,000 `tprint` calls in the VM) is 405 ms of the 1,065 ms
+
 - [x] Add `#run` benchmarks covering both workloads: many small `#run` / `#modify` / `#insert` blocks (startup and lowering bound) and heavy compute `#run` loops (VM execution bound); record baseline numbers in `docs/benchmarks.md` (`run-many`: `tools/gen_bench -run 1000`, 4,000 calls, 3,579 ms, of which lower 2,406 ms and `#run` 632 ms; `run-heavy`: 1,220 ms, of which `#run` 1,090 ms; `tools/bench/run_bench.ps1 -Only run-`)
 - [ ] Reuse comptime state across `#run` and `#modify` calls in a workspace (`compiler/modules/Comptime/`, `compiler/modules/Lower/`, `compiler/modules/VM/`):
-  - [ ] Keep one persistent `IR.Module` and `VM.Program` per workspace so shared helper procedures (`Core`, `Strings`, `Memory`, `Math`) are lowered to Seam IR and bytecode once instead of on every `#run`
+  - [ ] Keep one persistent `IR.Module` and `VM.Program` per workspace so shared helper procedures (`Core`, `Strings`, `Memory`, `Math`) are lowered to Seam IR and bytecode once instead of on every `#run`. This includes the about 60 procedures of the default `Context` value
+  - [ ] Do not lower again from the start when a body is not checked: before lowering, find the procedures that the `#run` reaches and yield on the first one that is not checked, or keep the procedures already lowered in the persistent module
+  - [ ] Use one arena per workspace for the `#run` lowering and rewind it after each `#run`, so its pages stay committed (no `malloc`, `brk` and page faults for each `#run`)
+  - [ ] Reduce `growArray` copies in `IR.emit` and `IR.cloneArgs`: reserve the instruction arrays from the size of the body, or use chunked lists
   - [ ] Reuse the VM `Stack` and `Data` virtual arenas instead of reserving and releasing `4 GiB` + `64 GiB` of virtual memory per `#run`
   - [ ] Keep `#run` isolation by resetting mutable globals from an initial snapshot and keeping read-only string constants in place
   - [ ] Replace the linear scan in `VM.regionOf` with binary search over sorted global and string address ranges so result serialization scales with module size
@@ -377,6 +388,7 @@ Run after the swap, before stage F. Measure with `#run` benchmarks (many small `
   - [ ] Benchmark direct-threaded bytecode (pre-resolved handler pointers in the instruction stream) against the current table-indexed `#tail` dispatch and adopt the faster form
   - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments
   - [ ] Add VM builtin fast paths for hot byte loops (`copyBytes`, `zeroBytes`, `compareBytes`)
+- [ ] Profile the `Core` formatter in the VM (`fnvText` in `run-heavy`: 4 µs for each `tprint`) and remove the most expensive steps
 
 ## Stage F: Language phase 6 and standard modules
 
