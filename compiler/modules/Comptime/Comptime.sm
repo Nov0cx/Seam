@@ -17,6 +17,8 @@ Strings :: #import "Strings";
 HM      :: #import "HashMap"(impl = "SwissSWAR");
 Clock   :: #import "Clock"(impl = "OS");
 Timing  :: #import "Timing";
+Link    :: #import "Link";
+OSFS    :: #import "FileSystem"(impl = "OS");
 
 #load "data.sm";
 #load "typeinfo.sm";
@@ -24,6 +26,7 @@ Timing  :: #import "Timing";
 #load "code_nodes.sm";
 #load "inputs.sm";
 #load "foreign.sm";
+#load "cache.sm";
 
 // About 15 seconds in a debug build of the compiler.
 DEFAULT_MAX_STEPS  :: 250_000_000;
@@ -42,6 +45,10 @@ State :: struct {
     Runs:      [..] *ActiveRun; // the #runs that run now; a #compiler call can start a nested one
     Records:   [..] RunRecord;  // completed #run blocks, in start order
     Ready:     bool;
+    RunCache:     string; // not empty: the directory of the #run cache (cache.sm)
+    CompilerPath: string; // the executable of the compiler; without it nothing is cached
+    CompilerHash: u64;
+    CompilerHashed: bool;
 }
 
 // Sets the #run callback of opts. Files come from FS. state must live until the check returns;
@@ -88,6 +95,9 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     Timing.leave(timer, prevPhase);
     if rm.Missing != null  return .{ Missing = rm.Missing };
 
+    cachePath := runCachePath(state, *m, run);
+    if cachePath.Count > 0 && loadRun(state, s, run, cachePath)  return .{ Ok = true };
+
     t0 := Clock.now();
     recIndex := state.Records.Count;
     arrayAdd(*state.Records, RunRecord.{ File = run.File, Span = run.Node.Span, Reason = run.Reason, Cacheable = true });
@@ -98,6 +108,7 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
         builderInit(*local, 256, a);
         out = *local;
     }
+    outStart := builderLength(out);
 
     vm: VM.Machine;
     defer VM.destroy(*vm);
@@ -105,9 +116,10 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     if opts.Compiler.Call == null  opts.Compiler = .{ Call = callWithoutWorkspaces, Data = cast(*void) state };
     opts.Files = .{ Find = findFile, Data = cast(*void) s };
     opts.Code  = .{ Quote = quoteCode, Data = cast(*void) state };
+    active := ActiveRun.{ Machine = *vm, RM = *rm, Session = s, File = run.File, Allocator = a, Inner = opts.Compiler };
+    opts.Compiler = .{ Call = trackCompilerCall, Data = cast(*void) *active };
     ok := VM.init(*vm, *m, diags, out, opts, a);
 
-    active := ActiveRun.{ Machine = *vm, RM = *rm, Session = s, File = run.File, Allocator = a };
     active.CodeNodes = HM.create(u64, CodeOrigin, 16, a);
     active.Inputs.Allocator = a;
     arrayAdd(*state.Runs, *active);
@@ -126,6 +138,7 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
         if run.Modify != null  ok = readModify(*vm, *rm, run, result, diags, Check.sessionAllocator(s));
         else                   ok = readResult(*vm, *rm, run, result, diags, *checked.Table, Check.sessionAllocator(s));
     }
+    if ok && cachePath.Count > 0 && vm.ForeignNames.Count == 0  storeRun(state, *active, run, builderStringView(out)[outStart..<builderLength(out)], cachePath);
     if state.Out == null && builderLength(out) > 0  writeStdout(builderStringView(out));
     flushCOutput(state);
 
@@ -182,6 +195,14 @@ destroy :: (state: *State) {
     HM.destroy(state.Cache.Libs);
     HM.destroy(state.Cache.Symbols);
     state.Ready = false;
+}
+
+// Passes a #compiler call to the handler of the run, and marks the run when the call is not a
+// declared input.
+trackCompilerCall :: (data: *void, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64, span: Source.Span) -> bool {
+    active := cast(*ActiveRun) data;
+    if id != .ReadFile && id != .ListFiles && id != .GetEnv  active.Untracked = true;
+    return active.Inner.Call(active.Inner.Data, vm, id, args, span);
 }
 
 runWord :: (run: *Check.RunInfo) -> string {

@@ -1,0 +1,194 @@
+// Cache of #run results (Apache 2.0 license, see LICENSE). The key is a hash of the Seam IR of the
+// #run, its result type and the compiler executable. An entry keeps the declared inputs with the hash
+// of their values, the result and the output. A hit needs the same values of all declared inputs.
+//
+// Only a #run without effects outside its result and output is kept: no #foreign call, no compiler
+// procedure other than compilerReadFile, compilerListFiles and compilerGetEnv, no #modify, and a result
+// that is a scalar, a string or memory without pointers.
+
+// Raise when the format of an entry or the result of the same IR changes.
+RUN_CACHE_FORMAT :: 1;
+
+RUN_CACHE_MAGIC :: "SEAMRUN";
+
+// The path of the entry of run, or an empty string when its result is not kept.
+runCachePath :: (state: *State, m: *IR.Module, run: *Check.RunInfo) -> string {
+    if state.RunCache.Count == 0 || state.CompilerPath.Count == 0 || run.Modify != null  return "";
+    if Types.isTypeValue(run.Result)  return "";
+    if !state.CompilerHashed {
+        state.CompilerHashed = true;
+        exe, err := OSFS.readEntireFile(state.CompilerPath, TEMP);
+        if err == .None  state.CompilerHash = inputHash(cast(string) exe);
+    }
+    if state.CompilerHash == 0  return "";
+    h := Link.hashBytes(Link.FNV_OFFSET, cast([] u8) tprint("%|%|%|", RUN_CACHE_FORMAT, state.CompilerHash, Types.toString(run.Result, TEMP)));
+    h = Link.hashBytes(h, cast([] u8) IR.toString(m, TEMP));
+    return tprint("%/%.run", state.RunCache, Link.hex(h, TEMP));
+}
+
+// Uses the entry at path for run when its inputs have the same values: sets the result, writes the
+// output and records the run. Returns false on a miss.
+loadRun :: (state: *State, s: *Check.Session, run: *Check.RunInfo, path: string) -> bool {
+    bytes, err := OSFS.readEntireFile(path, TEMP);
+    if err != .None  return false;
+    r := Reader.{ Data = bytes, Ok = true };
+    if readText(*r) != RUN_CACHE_MAGIC || readU64(*r) != RUN_CACHE_FORMAT  return false;
+    inputs := newArray(cast(s64) readU64(*r), DeclaredInput, TEMP);
+    if !r.Ok  return false;
+    for * inputs {
+        it.Kind  = cast(InputKind) readU64(*r);
+        it.Key   = readText(*r);
+        it.Value = readText(*r);
+        it.Found = readU64(*r) != 0;
+        it.Count = cast(s64) readU64(*r);
+        it.Hash  = readU64(*r);
+        if !r.Ok || !sameInput(state, run.File, it.*)  return false;
+    }
+    alloc := Check.sessionAllocator(s);
+    tag := readU64(*r);
+    value: Types.ConstValue;
+    data: *Check.RunData;
+    if tag == 1 {
+        value.Kind = cast(Types.ConstKind) readU64(*r);
+        if value.Kind == {
+            case .Int;    value.IntVal = .{ Lo = readU64(*r), Hi = cast(s64) readU64(*r) };
+            case .Float;
+                bits := readU64(*r);
+                value.FloatVal = (cast(*f64) *bits).*;
+            case .Bool;   value.BoolVal = readU64(*r) != 0;
+            case .String; value.StringVal = Strings.clone(readText(*r), alloc);
+        }
+    } else if tag == 2 {
+        block := readText(*r);
+        if !r.Ok || block.Count != run.Result.Size  return false;
+        data = new(Check.RunData, alloc);
+        data.Blocks = newArray(1, Check.RunBlock, alloc);
+        data.Blocks[0] = .{ Type = run.Result, Bytes = cast([] u8) Strings.clone(block, alloc) };
+    }
+    output := readText(*r);
+    if !r.Ok || r.Pos != r.Data.Count  return false;
+
+    run.Value = value;
+    run.Data  = data;
+    if state.Out != null  builderAppend(state.Out, output);
+    else if output.Count > 0  writeStdout(output);
+    rec := RunRecord.{ File = run.File, Span = run.Node.Span, Reason = run.Reason, Cacheable = true, Cached = true, Ok = true };
+    if inputs.Count > 0 {
+        rec.Inputs = newArray(inputs.Count, DeclaredInput, state.Allocator);
+        for inp, i: inputs {
+            rec.Inputs[i] = inp;
+            rec.Inputs[i].Key   = Strings.clone(inp.Key, state.Allocator);
+            rec.Inputs[i].Value = Strings.clone(inp.Value, state.Allocator);
+        }
+    }
+    arrayAdd(*state.Records, rec);
+    return true;
+}
+
+// Keeps the result of run, its inputs and its output in the entry at path, when the run has no effect
+// that the entry cannot hold.
+storeRun :: (state: *State, active: *ActiveRun, run: *Check.RunInfo, output: string, path: string) {
+    if active.Untracked  return;
+    b: StringBuilder;
+    builderInit(*b, 256 + output.Count, TEMP);
+    writeText(*b, RUN_CACHE_MAGIC);
+    writeU64(*b, RUN_CACHE_FORMAT);
+    writeU64(*b, cast(u64) active.Inputs.Count);
+    for inp: active.Inputs {
+        if inp.Kind == .CommandLine  return;
+        writeU64(*b, cast(u64) inp.Kind);
+        writeText(*b, inp.Key);
+        writeText(*b, inp.Value);
+        writeU64(*b, ifx inp.Found then cast(u64) 1 else cast(u64) 0);
+        writeU64(*b, cast(u64) inp.Count);
+        writeU64(*b, inp.Hash);
+    }
+    if run.Data != null {
+        if run.Data.Blocks.Count != 1 || run.Data.Blocks[0].Relocs.Count > 0  return;
+        writeU64(*b, 2);
+        writeText(*b, cast(string) run.Data.Blocks[0].Bytes);
+    } else if run.Value.Kind != .None {
+        writeU64(*b, 1);
+        writeU64(*b, cast(u64) run.Value.Kind);
+        if run.Value.Kind == {
+            case .Int;
+                writeU64(*b, run.Value.IntVal.Lo);
+                writeU64(*b, cast(u64) run.Value.IntVal.Hi);
+            case .Float;  writeU64(*b, (cast(*u64) *run.Value.FloatVal).*);
+            case .Bool;   writeU64(*b, ifx run.Value.BoolVal then cast(u64) 1 else cast(u64) 0);
+            case .String; writeText(*b, run.Value.StringVal);
+        }
+    } else {
+        if Types.underlying(run.Result).Kind != .Void  return;
+        writeU64(*b, 0);
+    }
+    writeText(*b, output);
+
+    if !Link.makeDirectories(state.RunCache)  return;
+    tmp := tprint("%.%", path, Link.hex(cast(u64) Clock.now() ^ cast(u64) active, TEMP));
+    if OSFS.writeEntireFile(tmp, cast([] u8) builderStringView(*b)) != .None  return;
+    // Another build can write the same entry first.
+    if !Link.moveFile(tmp, path)  OSFS.remove(tmp);
+}
+
+#scope_file
+
+// True when the input has the value that inp recorded.
+sameInput :: (state: *State, file: *Source.SourceFile, inp: DeclaredInput) -> bool {
+    if inp.Kind == {
+        case .ReadFile;
+            data, found := state.FS.ReadEntireFile(resolveInputPath(state, file, inp.Key), TEMP);
+            if found != inp.Found  return false;
+            return !found || inputHash(cast(string) data) == inp.Hash;
+        case .ListFiles;
+            entries, found := state.FS.ListDirectory(resolveInputPath(state, file, inp.Key), TEMP);
+            if found != inp.Found  return false;
+            if !found  return true;
+            names := newArray(entries.Count, string, TEMP);
+            for e, i: entries  names[i] = e.Name;
+            sortBy(names, (a: string, b: string) -> bool { return Strings.compare(a, b) < 0; });
+            return namesHash(names) == inp.Hash;
+        case .GetEnv;
+            value, found := lookupEnv(inp.Key);
+            if found != inp.Found  return false;
+            return !found || inputHash(value) == inp.Hash;
+    }
+    return false;
+}
+
+Reader :: struct {
+    Data: [] u8;
+    Pos:  s64;
+    Ok:   bool;
+}
+
+readU64 :: (r: *Reader) -> u64 {
+    if !r.Ok || r.Pos + 8 > r.Data.Count {
+        r.Ok = false;
+        return 0;
+    }
+    v: u64 = 0;
+    for i: 0..<8  v |= cast(u64) r.Data[r.Pos + i] << cast(u64) (i * 8);
+    r.Pos += 8;
+    return v;
+}
+
+readText :: (r: *Reader) -> string {
+    n := cast(s64) readU64(r);
+    if !r.Ok || n < 0 || r.Pos + n > r.Data.Count {
+        r.Ok = false;
+        return "";
+    }
+    s := cast(string) r.Data[r.Pos..<(r.Pos + n)];
+    r.Pos += n;
+    return s;
+}
+
+writeU64 :: (b: *StringBuilder, v: u64) {
+    for i: 0..<8  builderAppendByte(b, cast(u8) ((v >> cast(u64) (i * 8)) & 0xFF));
+}
+
+writeText :: (b: *StringBuilder, s: string) {
+    writeU64(b, cast(u64) s.Count);
+    builderAppend(b, s);
+}
