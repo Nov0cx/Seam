@@ -1,4 +1,4 @@
-# PostToolUse(write_file|edit_file): validate seam-sketch/ when a .sm or .smi file inside it is edited.
+# PostToolUse(write_file|edit_file, Claude Code: Write|Edit|MultiEdit): validate seam-sketch/ when a .sm or .smi file inside it is edited.
 $ErrorActionPreference = 'Stop'
 
 $raw = [Console]::In.ReadToEnd()
@@ -19,7 +19,9 @@ if ($payload.error) {
     exit 0
 }
 
-$path = $payload.toolCall.args.Path
+# Claude Code sends hook_event_name and tool_input; the other agent sends toolCall.
+$isClaude = $null -ne $payload.hook_event_name
+$path = if ($isClaude) { $payload.tool_input.file_path } else { $payload.toolCall.args.Path }
 if ([string]::IsNullOrWhiteSpace($path) -or $path -notmatch '\.smi?$') {
     Write-Output '{}'
     exit 0
@@ -60,7 +62,11 @@ try {
 
 if ($code -ne 0) {
     $msg = "File saved, but ``seam check seam-sketch`` failed:`n$($out.Trim())"
-    $resp = @{ overwriteResult = $msg } | ConvertTo-Json -Compress
+    if ($isClaude) {
+        $resp = @{ decision = 'block'; reason = $msg } | ConvertTo-Json -Compress
+    } else {
+        $resp = @{ overwriteResult = $msg } | ConvertTo-Json -Compress
+    }
     Write-Output $resp
     exit 0
 }

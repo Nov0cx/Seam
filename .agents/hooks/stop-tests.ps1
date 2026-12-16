@@ -15,13 +15,21 @@ try {
     exit 0
 }
 
-if ($payload.continuationActive -eq $true -or $payload.terminationReason -ne 'NO_TOOL_CALL') {
-    Write-Output '{"decision":"stop"}'
+# Claude Code sends hook_event_name and stop_hook_active, and continues on decision 'block'.
+$isClaude = $null -ne $payload.hook_event_name
+$done = if ($isClaude) { '{}' } else { '{"decision":"stop"}' }
+if ($isClaude) {
+    if ($payload.stop_hook_active -eq $true) {
+        Write-Output '{}'
+        exit 0
+    }
+} elseif ($payload.continuationActive -eq $true -or $payload.terminationReason -ne 'NO_TOOL_CALL') {
+    Write-Output $done
     exit 0
 }
 
 if (-not (Get-Command odin -ErrorAction SilentlyContinue) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
-    Write-Output '{"decision":"stop"}'
+    Write-Output $done
     exit 0
 }
 
@@ -34,7 +42,7 @@ try {
     $files = @($diffFiles + $untracked | Where-Object { $_ -and $_ -match '\.odin$' } | Sort-Object -Unique)
 
     if ($files.Count -eq 0) {
-        Write-Output '{"decision":"stop"}'
+        Write-Output $done
         exit 0
     }
 
@@ -52,7 +60,7 @@ try {
     }
 
     if ($pkgs.Count -eq 0) {
-        Write-Output '{"decision":"stop"}'
+        Write-Output $done
         exit 0
     }
 
@@ -77,7 +85,7 @@ try {
     }
     $stamp = Join-Path $buildDir '.stop-tests'
     if ((Test-Path $stamp) -and ((Get-Content -Raw -Path $stamp).Trim() -eq $hash)) {
-        Write-Output '{"decision":"stop"}'
+        Write-Output $done
         exit 0
     }
     Set-Content -Path $stamp -Value $hash -NoNewline
@@ -99,7 +107,7 @@ try {
     if ($failed.Count -gt 0) {
         $reason = "Unit tests failed for changed compiler packages ($($failed -join ', ')):$log`nFix the failing tests before finishing."
         $resp = @{
-            decision = 'continue'
+            decision = if ($isClaude) { 'block' } else { 'continue' }
             reason   = $reason
         } | ConvertTo-Json -Compress
         Write-Output $resp
@@ -109,5 +117,5 @@ try {
     Pop-Location
 }
 
-Write-Output '{"decision":"stop"}'
+Write-Output $done
 exit 0
