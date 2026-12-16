@@ -206,6 +206,19 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 
 **Cold procedures.** In an optimized build, a `#cold` procedure uses LLVM `coldcc` (`preserve_most`): it saves more registers than the table shows, so its callers keep their values in registers across the call. A debug build keeps the default convention: its callers keep no values in registers across a call, and LLVM FastISel does not select `coldcc` calls. The argument and result rules do not change. A procedure type does not record `#cold`, so a call through a procedure value uses the default convention: when a `#cold` procedure is used as a value, the value is a wrapper with the default convention that calls it. `#c_call` and `#export` procedures keep the C convention, also with `#cold`.
 
+### Build cache
+
+The compiler keeps object files and `#run` results in a cache directory (`seam-cache` in the temporary directory). The key of an entry is a hash of all inputs of the step, so a hit gives the same output as a build without the cache. `-no-cache` turns the cache off. Check and lowering run on each build: the checker reads the whole program, and `#run` and `#insert` can use any module.
+
+| Entry | Key | Kept when |
+| --- | --- | --- |
+| Object file | The Lowered IR that the backend reads for the object file: the procedures that it defines, the declarations of the procedures and globals that it uses, the debug types and line numbers, the target, the build options and the LLVM version | Always |
+| `#run` result | The Seam IR of the `#run`, its result type and the contents of the compiler executable. The entry keeps the declared inputs (see "Compile-time tooling") with a hash of their values. A hit needs the same values | No `#foreign` call, no `Compiler` procedure other than the declared inputs, not `#modify`, and the result is a scalar, a string or memory without pointers |
+
+- A debug build of a module with 1024 or more procedures makes one object file for each source file. A change in a file builds again the object file of that file, and the object files that use a changed declaration.
+- Symbols do not depend on the order of the procedures and globals: a global has the name of its declaration (a TypeInfo global the name of its type), with a suffix only when the name is used again. The constants of an object file have no names.
+- A compiler with verification (each debug build of the compiler) also builds the LLVM module on a hit and compares the hash of its bitcode with the hash in the entry. A difference is an error: the key misses an input.
+
 ## Naming
 
 The compiler does not enforce these names. All code in this repository and all built-in names use them.
@@ -1655,6 +1668,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Name | Seam (working name); `.sm` / `.smi` |
 | Naming | CamelCase types, members and enum members; camelCase procedures, variables and notes; UPPER\_SNAKE\_CASE constants; lower\_snake\_case directives; CamelCase module and implementation files. Table in "Naming" |
 | Compile speed | Long-term target of 1 million lines of code per second; not a requirement for any stage |
+| Build cache | Content hashes of the inputs: one object file for each source file of a large debug build, keyed by its Lowered IR; `#run` results without effects, keyed by their Seam IR and checked against their declared inputs. Check and lowering run on each build. Table in "Build cache" (decided 2026-12-16) |
 | Operator precedence | Odin levels; table in "Syntax and module system" |
 | Loops | `for` only, no `while`; `for cond` needs a `bool` |
 | Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |
