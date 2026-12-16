@@ -13,7 +13,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 
 | Topic | Decision |
 | --- | --- |
-| Bootstrap compiler | Odin. Implements language phases 1 to 4 |
+| Bootstrap compiler | Odin. Implements language phases 1 to 4; removed at the swap |
 | Self-hosting | The compiler moves to Seam after phase 4; at the swap the Odin compiler is removed from the repository |
 | Bootstrap after the swap | A chain of tagged releases: the repository pins one release as stage 0 (`tools/bootstrap.sh`); the compiler source uses a new feature only after a release that has it |
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
@@ -52,35 +52,41 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 **Pipeline**
 
 ```
- .sm / .smi ──► lexer ──► parser ──► checker ──► lowering ──► Seam IR ──┬──► IR interpreter / VM (#run, tests)
+ .sm / .smi ──► lexer ──► parser ──► checker ──► lowering ──► Seam IR ──┬──► VM (#run, tests)
                                         ▲                               ├──► codegen ──► Lowered IR ──► LLVM backend (C API) ──► .obj ──► clang (link) ──► exe
-                                        └──── #run results, #insert ◄───┘                 (Seam backend: Seam compiler only)
+                                        └──── #run results, #insert ◄───┘                 (Seam backend: stage E)
 ```
 
-**Bootstrap packages** (`compiler-bootstrap/`, Odin, Apache 2.0; removed at the swap, the git history keeps them)
+**Compiler modules** (`compiler/modules/`, Seam, Apache 2.0)
 
-| Package | Role | State |
-| --- | --- | --- |
-| `source` | Source files, spans, line and column | Done |
-| `diag` | Diagnostics with source location and expansion chains | Done |
-| `lexer` | Tokens for the full draft syntax | Done |
-| `ast` | Syntax tree and printer | Done |
-| `parser` | Parser for the full draft syntax | Done |
-| `types` | Types, interning, C and Seam layout, bitfields, implicit conversions | Done |
-| `check` | Out-of-order checker: modules, types, generics, overloading, interfaces, metaprogramming | Done |
-| `ir` | Seam IR definition, verifier and text printer | Done |
-| `lower` | Checked tree to Seam IR, lazy `#run` lowering, debug scopes | Done |
-| `interp` | IR interpreter with real host memory layout | Done |
-| `comptime` | `#run` execution, result serialization, `#foreign` via `libffi`, tracing and profiling | Done |
-| `ffi` | `libffi` binding for interpreter `#foreign` calls | Done |
-| `workspace` | Build metaprogram workspaces, message loop, `#compiler` procedures | Done |
-| `lir` | Lowered IR definition, verifier and text printer | Done |
-| `codegen` | Seam IR to Lowered IR: Seam ABI, C ABI, slots, checks, traps, atomics, relocations | Done |
-| `llvmc` | Binding of the LLVM 23 C API | Done |
-| `llvm` | LLVM backend through the C API: module build, passes, object emission, debug info, linking | Done |
-| `suite` | Test runner for `tests/run`, `tests/build` and `tests/error` | Done |
-| `fuzz` | Differential fuzzer comparing the interpreter and LLVM builds | Done |
-| `main` | Driver (`tokens`, `parse`, `check`, `typecheck`, `ir`, `lir`, `run`, `build`, `expand`, `explain-call`, `test-suite`, `fuzz`) and timings | Done |
+| Module | Role |
+| --- | --- |
+| `Source` | Source files, spans, line and column |
+| `Diag` | Diagnostics with source location and expansion chains |
+| `Lexer` | Tokens for the full draft syntax |
+| `Ast` | Syntax tree, clone and printer |
+| `Parser` | Recursive descent parser |
+| `Types` | Types, interning, C and Seam layout, bitfields, implicit conversions |
+| `Check` | Module loading, out-of-order wait-and-resume solver, generics, overloading, interfaces, metaprogramming |
+| `IR` | Seam IR definition, verifier and text printer |
+| `Lower` | Checked program to Seam IR, lazy `#run` lowering, debug scopes |
+| `VM` | Register bytecode VM for `#run` and the test suite |
+| `Comptime` | `#run` execution, result serialization, `#foreign` through `FFI`, `#run` cache |
+| `FFI` | `libffi` binding for `#foreign` calls of the VM |
+| `Workspace` | Build metaprogram workspaces, message loop, `#compiler` procedures |
+| `LIR` | Lowered IR definition, verifier and text printer |
+| `Codegen` | Seam IR to Lowered IR: Seam ABI, C ABI, slots, checks, traps, atomics |
+| `Backend` | Interface for the Lowered IR to an object file; impl `LLVM` (LLVM 23 C API, object cache) |
+| `Build` | Output of a program: codegen, backend, runtime object and link |
+| `Link` | Linker command, link cache, cache trim |
+| `Runtime` | Runtime of Seam programs, compiled by the compiler |
+| `Target` | Target description and platform selection (`compiler/platforms/`) |
+| `Jobs` | Worker pool for `-jobs` |
+| `Timing` | Time per compiler phase (`-timings`) |
+| `Suite` | Test runner for `tests/run`, `tests/build` and `tests/error` |
+| `Fuzz` | Differential fuzzer comparing the VM and LLVM builds |
+
+The driver is `compiler/main.sm`, the build metaprogram `compiler/Build.sm` and the unit tests `compiler/tests/`. The Odin bootstrap compiler (`compiler-bootstrap/`, stages A and B) is removed; the git history keeps it.
 
 ## Stage A: Base (Odin) - Done
 
@@ -103,7 +109,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
   - [x] Building the standard library into a library (`stdlib-lib`: 408.9 ms `-O0`, 589.2 ms `-O2`; 145k–150k frontend LOC/s)
   - [x] Compiling `seam-sketch` and larger multi-module projects (`seam-sketch`: 545.0 ms `-O0`, 753.8 ms `-O2`, 527.4 ms `test`; `multi50` 50.6k LOC: 2,071.6 ms; `multi100` 101.1k LOC: 4,168.2 ms; `single-93k` 93.0k LOC: 3,844.0 ms; ~24k total LOC/s and 98k–123k frontend LOC/s at `-O0`)
 
-## Stage C: Self-hosted compiler (Seam)
+## Stage C: Self-hosted compiler (Seam) - Done
 
 Goal: rewrite the compiler in Seam using phases 1 to 4 and the standard modules. Stage 2 and stage 3 builds of the Seam compiler write byte-identical `.ll` files, and all tests pass on Windows x64 and Linux x64.
 
@@ -345,11 +351,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 ## Stage D: Swap
 
 - [x] The Seam compiler (`compiler/`) is the only compiler in development
-- [x] `compiler-bootstrap/` is retired: removed from `master`. The git history keeps it; the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state. `runtime/seam_runtime.c` (used only by `compiler-bootstrap/`) is removed too
+- [x] `compiler-bootstrap/` and `runtime/seam_runtime.c` (used only by it) are removed. The git history keeps them; the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state
 - [x] Update CI (`.github/workflows/ci.yml`) so the Seam compiler is the primary build, test and release pipeline
   - Jobs `windows-x64` and `linux-x64`: stage 0 builds stage 1, stage 1 builds stage 2 and stage 2 builds stage 3; the `.ll` of stage 2 and stage 3 must be byte-identical (`-keep-ll`). Stage 2 runs the unit tests (`compiler/Build.sm - test`), `test-suite` and `check seam-sketch`, and builds the optimized compiler of the release archive (`seam`, `modules/`, `examples/`, license files). A tag build passes `version=<tag>` to `compiler/Build.sm`, other builds `dev-<commit>`; `seam version` prints it with the host target and the LLVM version
   - The jobs of the ARM64 and macOS ports are removed: the Seam compiler has no target for them (see "Ports: ARM64 and macOS")
-- [x] Decide the long-term bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.2.0`, whose stage 0 was the Odin compiler of the same commit
+- [x] Bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.2.0`, whose stage 0 was the Odin compiler of the same commit
 
 ### Improve `#run` speed
 
@@ -372,7 +378,7 @@ Run after the swap, before stage F. Measure with `#run` benchmarks (many small `
   - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments
   - [ ] Add VM builtin fast paths for hot byte loops (`copyBytes`, `zeroBytes`, `compareBytes`)
 
-## Stage F: Language phases 6 and 7 (Seam compiler)
+## Stage F: Language phase 6 and standard modules
 
 Phase 6 and the standard modules run on the LLVM backend first. Stage E adds the Seam backend after the Solver module, and phase 7 follows stage E.
 
@@ -440,7 +446,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Memory rules: procedures that allocate take `allocator := context.Allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
 - [ ] Tests: residual checks, singular and ill-conditioned matrices, non-square systems, and comparison against reference results
 
-## Stage E: Seam backend (Seam compiler only)
+## Stage E: Seam backend
 
 Goal: the compiler builds itself with the Seam backend (x86-64 first). All tests (phases 1 to 4, 6 and SIMD) pass on both backends.
 
@@ -466,7 +472,7 @@ Long term (after stage E, toward replacing LLVM as the only backend):
   - [ ] Mach-O executables when the Mach-O object writer exists
 - [ ] Replace `libffi` for `#run` `#foreign` calls with a native Seam ABI call thunk built on the Seam backend encoders, removing the last C library dependency from the compiler binary on Windows and Linux once LLVM is removed
 
-## Stage F (Phase 7): Ecosystem
+## Stage F (phase 7): Ecosystem
 
 - [ ] C header parser: `cBindings` with layout asserts
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
@@ -489,7 +495,7 @@ The Odin compiler had CI jobs for these targets that could fail. The Seam compil
 ### ARM64 (Linux and macOS)
 
 - [ ] LLVM target of the host: initialize AArch64 in addition to X86 and create the target machine for the host CPU
-- [x] Link the LLVM C API on Linux ARM64 (`apt.llvm.org`) and macOS ARM64 (Homebrew) in CI
+- [ ] Link the LLVM C API on Linux ARM64 (`apt.llvm.org`) and macOS ARM64 (Homebrew) in CI (the Odin compiler did this; `.github/scripts/setup-llvm.sh` still has the steps)
 - [ ] Design document, "Seam ABI": register rules for AArch64, with the context register; then Seam ABI codegen
 - [ ] Calling conventions that the AArch64 backend of LLVM rejects (`unsupported calling convention`: `cold_calls.sm`, `generics.sm`, `procedures.sm`, `tail_calls.sm`); check `#cold` and `#tail`
 - [ ] `cpuRelax` emits `llvm.x86.sse2.pause` (`atomics.sm`)
@@ -510,15 +516,14 @@ The Odin compiler had CI jobs for these targets that could fail. The Seam compil
 
 ### Windows ARM64
 
-- [x] The x64 compiler passes under emulation (CI)
-- [ ] Native build (after self-hosting: Odin has no `windows_arm64` target)
+- [ ] Native build of the compiler (the Odin compiler ran under x64 emulation)
 - [ ] `LLVM-C.lib` for ARM64 and the Windows ARM64 C calling convention (`libffi` is in `vendor/libffi/windows-arm64/`)
 
 ### Platform folders and release packages
 
 - [ ] `platforms/macos/`
 - [ ] Build option for platform folders outside the repository (consoles)
-- [ ] Release packages: bundle the LLVM shared library or document the LLVM install requirement for each target
+- [ ] Release packages: bundle the LLVM shared library or document the LLVM install requirement for each target (done for Windows x64 and Linux x64: `README.md`)
 
 ## Open questions
 
@@ -526,5 +531,4 @@ Language questions are in the design document ("Open"). They must be decided wit
 
 | Question | Needed before |
 | --- | --- |
-| Bootstrap after the swap | Stage D |
 | SIMD syntax | Stage F |
