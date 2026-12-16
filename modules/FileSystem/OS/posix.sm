@@ -61,8 +61,7 @@ exists :: (path: string) -> bool, isDirectory: bool {
     mark := tempMark();
     defer tempRewind(mark);
     cPath := tempCString(path);
-    if access(cPath, F_OK) != 0  return false, false;
-    return true, isDirectory(cPath);
+    return pathKind(cPath);
 }
 
 remove :: (path: string) -> FsError {
@@ -147,7 +146,6 @@ O_APPEND :: #if OS == .MacOS then 0x8 else 0x400;
 SEEK_SET :: 0;
 SEEK_CUR :: 1;
 SEEK_END :: 2;
-F_OK :: 0;
 DT_DIR :: 4;
 
 AT_FDCWD : s32 : #if OS == .MacOS then -2 else -100;
@@ -159,15 +157,33 @@ StatBuffer :: struct { Words: [32] s64; }
 ST_SIZE  :: #if OS == .MacOS then 96 else 48;
 ST_MTIME :: #if OS == .MacOS then 48 else 88;
 
+// struct statx (Linux): the mask bit and the offset of stx_mode. S_IFMT and S_IFDIR of st_mode.
+STATX_TYPE : u32 : 1;
+STATX_MODE :: 28;
+S_IFMT     : u16 : 0xF000;
+S_IFDIR    : u16 : 0x4000;
+
 // The offsets of d_type and d_name in struct dirent.
 DIRENT_TYPE :: #if OS == .MacOS then 20 else 18;
 DIRENT_NAME :: #if OS == .MacOS then 21 else 19;
 
 isDirectory :: (cPath: *u8) -> bool {
-    dir := opendir(cPath);
-    if dir == null  return false;
-    closedir(dir);
-    return true;
+    _, isDir := pathKind(cPath);
+    return isDir;
+}
+
+// Whether cPath exists and is a directory, from one call: statx on Linux (the same layout on each CPU),
+// stat on macOS.
+pathKind :: (cPath: *u8) -> exists: bool, isDirectory: bool {
+    info: StatBuffer;
+    #if OS == .MacOS {
+        if cStat(cPath, *info) != 0  return false, false;
+        mode := (cast(*u16) (cast(*u8) *info + 4)).*;
+    } else {
+        if statx(AT_FDCWD, cPath, 0, STATX_TYPE, *info) != 0  return false, false;
+        mode := (cast(*u16) (cast(*u8) *info + STATX_MODE)).*;
+    }
+    return true, mode & S_IFMT == S_IFDIR;
 }
 
 descriptorSize :: (fd: s32) -> s64 {
@@ -205,10 +221,10 @@ cRead :: (fd: s32, buffer: *u8, count: u64) -> s64 #foreign LIBC "read";
 cWrite :: (fd: s32, buffer: *u8, count: u64) -> s64 #foreign LIBC "write";
 cRemove :: (path: *u8) -> s32 #foreign LIBC "remove";
 lseek :: (fd: s32, offset: s64, whence: s32) -> s64 #foreign LIBC;
-access :: (path: *u8, mode: s32) -> s32 #foreign LIBC;
 mkdir :: (path: *u8, mode: u32) -> s32 #foreign LIBC;
 opendir :: (path: *u8) -> *void #foreign LIBC;
 readdir :: (dir: *void) -> *void #foreign LIBC;
 closedir :: (dir: *void) -> s32 #foreign LIBC;
 cStat :: (path: *u8, buffer: *StatBuffer) -> s32 #foreign LIBC "stat";
+statx :: (dirfd: s32, path: *u8, flags: s32, mask: u32, buffer: *StatBuffer) -> s32 #foreign LIBC;
 utimensat :: (dirfd: s32, path: *u8, times: *[4] s64, flags: s32) -> s32 #foreign LIBC;
