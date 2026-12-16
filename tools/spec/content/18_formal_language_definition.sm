@@ -1,0 +1,384 @@
+// Specification text: 18. Formal Language Definition (zlib license, see LICENSE-ZLIB).
+
+formalLanguageDefinition :: (d: *Doc) {
+    section(d, "18. Formal Language Definition");
+    para(d,
+        "This section gives the formal lexical grammar, context-free syntax (EBNF), static semantics (type system and interface conformance), and dynamic semantics (evaluation and trap rules) for Seam Phases 1 to 4.");
+    subsection(d, "18.1 Meta-Notation");
+    para(d, "The grammar uses Extended Backus-Naur Form (EBNF):");
+    items(d,
+        "`A ::= rhs` defines non-terminal `A`.",
+        "`a b` denotes sequence; `a | b` denotes alternation.",
+        "`[ a ]` denotes optional occurrence (0 or 1 times).",
+        "`{ a }` denotes repetition (0 or more times).",
+        "`( ... )` groups alternatives.",
+        "`\"...\"` denotes a literal terminal token or character sequence.",
+        "`c1 .. c2` denotes an inclusive Unicode scalar range; `~set` denotes any character not in `set`.");
+    subsection(d, "18.2 Formal Lexical Grammar");
+    codeBlock(d, .EBNF, #string END_CODE
+TokenStream   ::= { Trivia | Token } EOF ;
+Trivia        ::= Whitespace | LineComment | BlockComment ;
+
+Whitespace    ::= " " | "\t" | "\r" | "\n" ;
+LineComment   ::= "//" { ~("\n" | EOF) } ;
+BlockComment  ::= "/*" { BlockComment | ~("*/" | EOF) } "*/" ;
+
+Token         ::= Keyword | Ident | IntLit | FloatLit | StringLit
+                | RawStringLit | Directive | Note | Operator | Punct ;
+
+Letter        ::= "a".."z" | "A".."Z" | "_" ;
+Digit         ::= "0".."9" ;
+HexDigit      ::= Digit | "a".."f" | "A".."F" ;
+BinDigit      ::= "0" | "1" ;
+OctDigit      ::= "0".."7" ;
+
+Ident         ::= Letter { Letter | Digit } ;
+
+IntLit        ::= "0" ( "x" | "X" ) HexDigit { HexDigit | "_" }
+                | "0" ( "b" | "B" ) BinDigit { BinDigit | "_" }
+                | "0" ( "o" | "O" ) OctDigit { OctDigit | "_" }
+                | Digit { Digit | "_" } ;
+
+FloatLit      ::= Digit { Digit | "_" } "." Digit { Digit | "_" } [ Exponent ]
+                | Digit { Digit | "_" } Exponent ;
+Exponent      ::= ( "e" | "E" ) [ "+" | "-" ] Digit { Digit | "_" } ;
+
+StringLit     ::= "\"" { Escape | ~("\"" | "\\" | "\n") } "\"" ;
+Escape        ::= "\\" ( "n" | "r" | "t" | "\\" | "\"" | "0" | "%"
+                       | "x" HexDigit HexDigit ) ;
+
+RawStringLit  ::= "#string" { " " | "\t" } Ident "\n"
+                  { RawChar } "\n" Ident ;
+
+Directive     ::= "#" Ident ;
+Note          ::= "@" Ident ;
+
+Keyword       ::= "if" | "else" | "then" | "ifx" | "for" | "return"
+                | "defer" | "errdefer" | "or_return" | "or_else" | "or_break"
+                | "case" | "break" | "continue" | "struct" | "union"
+                | "enum" | "enum_flags" | "using" | "cast" | "xx"
+                | "null" | "true" | "false" | "push_context" | "operator" ;
+
+Punct         ::= "(" | ")" | "{" | "}" | "[" | "]" | "," | ";" | ":"
+                | "::" | ":=" | "." | ".." | "..<" | "..=" | "->" | "$" | "`" ;
+
+Operator      ::= "=" | "==" | "!=" | "<" | "<=" | ">" | ">="
+                | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~" | "!"
+                | "&&" | "||" | "<<" | ">>"
+                | "+=" | "-=" | "*=" | "/=" | "%="
+                | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+END_CODE);
+    para(d,
+        "Reserved keywords take precedence over `Ident`. Maximal munch resolves overlapping punctuation and operators (for example `..=` before `..`, `::` before `:`). In `StringLit`, `\\%` produces the byte `0x10` (ASCII DLE).");
+    subsection(d, "18.3 Formal Context-Free Grammar");
+    topic(d, "Files, Statements, and Declarations");
+    codeBlock(d, .EBNF, #string END_CODE
+File          ::= { Stmt } EOF ;
+
+Stmt          ::= Block
+                | IfStmt
+                | ForStmt
+                | ReturnStmt
+                | DeferStmt
+                | BranchStmt
+                | UsingStmt
+                | PushContextStmt
+                | OperatorDecl
+                | DirectiveStmt
+                | BacktickStmt
+                | SimpleStmt [ ";" ] ;
+
+Block         ::= "{" { Stmt } "}" ;
+
+SimpleStmt    ::= ExprList [ DeclTail | AssignTail ] ;
+
+DeclTail      ::= "::" ExprList { Note }
+                | ":=" ExprList { Note }
+                | ":" Type [ "=" ExprList | ":" ExprList ]
+                  { BitsDirective | FlagDirective | Note } ;
+
+AssignTail    ::= AssignOp ExprList ;
+AssignOp      ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
+                | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+
+OperatorDecl  ::= "operator" OverloadOp "::" ProcLit ;
+OverloadOp    ::= "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+                | "~" | "==" | "<" | "<=" | ">" | ">="
+                | "+=" | "-=" | "*=" | "/=" | "%="
+                | "&=" | "|=" | "^=" | "<<=" | ">>="
+                | "[" "]" | "[" "]" "=" | "*" "[" "]" ;
+
+IfStmt        ::= [ "#complete" ] "if" [ BranchHint ] Expr "==" "{" { CaseClause } "}"
+                | "if" [ BranchHint ] Expr Stmt [ "else" Stmt ] ;
+
+CaseClause    ::= "case" [ BranchHint ] [ ExprList ] ";" { Stmt } ;
+BranchHint    ::= "#likely" | "#unlikely" ;
+
+ForStmt       ::= "for" [ "*" ] [ "<" [ "=" Expr ] ]
+                  [ Ident [ "," Ident ] ":" ] Expr Stmt ;
+
+ReturnStmt    ::= "return" [ ExprList ] ";" ;
+DeferStmt     ::= ( "defer" | "errdefer" ) Stmt ;
+BranchStmt    ::= ( "break" | "continue" ) [ Ident ] ";" ;
+UsingStmt     ::= "using" Stmt ;
+PushContextStmt ::= "push_context" Expr Block ;
+BacktickStmt  ::= "`" ( DeferStmt | ReturnStmt | SimpleStmt [ ";" ] ) ;
+END_CODE);
+    topic(d, "Directives");
+    codeBlock(d, .EBNF, #string END_CODE
+DirectiveStmt ::= "#if" Expr Stmt [ "else" Stmt ]
+                | "#import" StringLit [ "(" ArgList ")" ] [ "#distinct" ] ";"
+                | "#load" StringLit ";"
+                | "#module_parameters" "(" FieldList ")" ";"
+                | "#scope_file" [ ";" ]
+                | "#scope_export" [ ";" ]
+                | "#interface" Ident [ "(" FieldList ")" ] ";"
+                | "#implements" Ident "," StringLit [ "(" FieldList ")" ] ";"
+                | "#where" Expr ";"
+                | "#assert" Expr [ "," Expr ] ";"
+                | "#add_context" SimpleStmt ";"
+                | "#run" ( "->" Type Block | Block | Expr ";" )
+                | "#insert" [ "(" InsertBindList ")" ] Expr [ ";" ]
+                | "#no_bounds_check" Stmt
+                | "#no_warnings" [ "(" ArgList ")" ] ( ";" | Stmt ) ;
+
+InsertBindList ::= InsertBind { "," InsertBind } ;
+InsertBind    ::= ( Ident | "break" ) "=" ( "break" | Block | Expr ) ;
+
+FlagDirective ::= "#thread_local" | "#distinct" ;
+BitsDirective ::= "#bits" Expr ;
+Note          ::= "@" Ident [ "(" ArgList ")" ] ;
+END_CODE);
+    topic(d, "Expressions");
+    para(d, "Expression precedence is encoded from lowest (`Expr`) to highest (`PrimaryExpr`):");
+    codeBlock(d, .EBNF, #string END_CODE
+ExprList      ::= Expr { "," Expr } ;
+
+Expr          ::= IfxExpr
+                | StaticIfExpr
+                | RangeExpr ;
+
+IfxExpr       ::= "ifx" Expr "==" "{" { CaseClause } "}"
+                | "ifx" Expr "then" Expr "else" Expr
+                | "ifx" Expr "else" Expr ;
+
+StaticIfExpr  ::= "#if" Expr "then" Expr "else" Expr ;
+
+RangeExpr     ::= OrElseExpr [ ( "..<" | "..=" ) OrElseExpr ] ;
+OrElseExpr    ::= LogicalOrExpr { "or_else" LogicalOrExpr } ;
+LogicalOrExpr ::= LogicalAndExpr { "||" LogicalAndExpr } ;
+LogicalAndExpr ::= CompareExpr { "&&" CompareExpr } ;
+CompareExpr   ::= AddExpr { ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) AddExpr } ;
+AddExpr       ::= MulExpr { ( "+" | "-" | "|" | "^" ) MulExpr } ;
+MulExpr       ::= UnaryExpr { ( "*" | "/" | "%" | "&" | "<<" | ">>" ) UnaryExpr } ;
+
+UnaryExpr     ::= ( "-" | "!" | "~" | "*" | "xx" | "`" ) UnaryExpr
+                | "cast" "(" Type ")" UnaryExpr
+                | "#force_inline" UnaryExpr
+                | "#tail" UnaryExpr
+                | "#procedure_of_call" UnaryExpr
+                | PostfixExpr ;
+
+PostfixExpr   ::= PrimaryExpr { PostfixOp } ;
+PostfixOp     ::= "(" [ ArgList ] ")" [ Block ]
+                | "[" Expr [ ( "..<" | "..=" ) Expr ] "]"
+                | "." Ident
+                | "." "*"
+                | "." "{" [ ArgList ] "}"
+                | "." "[" [ ArgList ] "]"
+                | "or_return"
+                | "or_break" ;
+
+PrimaryExpr   ::= Ident
+                | "$" Ident
+                | IntLit | FloatLit | StringLit | RawStringLit
+                | "true" | "false" | "null"
+                | "." Ident
+                | "." "{" [ ArgList ] "}"
+                | "." "[" [ ArgList ] "]"
+                | "(" Expr ")"
+                | ProcLit
+                | StructType | UnionType | EnumType | ArrayType
+                | RelativePtrType
+                | DirectiveExpr ;
+
+ArgList       ::= Arg { "," Arg } [ "," ] ;
+Arg           ::= [ Ident "=" ] [ ".." ] Expr ;
+
+DirectiveExpr ::= "#import" StringLit [ "(" ArgList ")" ] [ "#distinct" ]
+                | "#interface" StringLit
+                | "#library" StringLit
+                | "#system_library" StringLit
+                | "#type" [ "," "distinct" ] Type
+                | "#run" ( "->" Type Block | Block | Expr )
+                | "#code" ( Block | Expr )
+                | "#unquote" "(" [ ".." ] Expr ")"
+                | "#compiles" "(" Expr ")"
+                | "#exists" "(" Expr ")"
+                | "#caller_location"
+                | "#caller_scope"
+                | "#signature" Block ;
+END_CODE);
+    topic(d, "Types and Procedure Definitions");
+    codeBlock(d, .EBNF, #string END_CODE
+Type          ::= "*" Type
+                | RelativePtrType
+                | ArrayType
+                | StructType
+                | UnionType
+                | EnumType
+                | ProcType
+                | ".." Type
+                | "#type" [ "," "distinct" ] Type
+                | "#interface" StringLit
+                | "#caller_scope"
+                | "$" Ident
+                | QualifiedIdent [ "(" ArgList ")" ] ;
+
+QualifiedIdent ::= Ident { "." Ident } ;
+
+RelativePtrType ::= "~" [ Type ] Type ;
+ArrayType     ::= "[" ( ".." | [ Expr ] ) "]" Type ;
+
+StructType    ::= "struct" [ "(" FieldList ")" ] { StructDirective }
+                  ( ";" | "{" { Stmt } "}" ) ;
+StructDirective ::= "#opaque" | "#c_layout" | "#no_copy" ;
+
+UnionType     ::= "union" [ "(" FieldList ")" ] { StructDirective }
+                  "{" { Stmt } "}" ;
+
+EnumType      ::= ( "enum" | "enum_flags" ) [ Type ] "{" { Stmt } "}" ;
+
+ProcType      ::= "(" [ FieldList ] ")" [ "->" ResultList ] { ProcDirective } ;
+ProcLit       ::= ProcType [ ModifyClause ] ( Block | ";" ) ;
+
+ModifyClause  ::= "#modify" Block ;
+
+ProcDirective ::= "#expand" | "#compile_time" | "#compiler" | "#intrinsic"
+                | "#force_inline" | "#cold" | "#no_bounds_check"
+                | "#no_warnings" [ "(" ArgList ")" ]
+                | "#c_call" | "#c_variadic" | "#symmetric"
+                | "#default" | "#optional" | "#required_if" Expr
+                | "#foreign" Ident [ StringLit ]
+                | "#export" [ StringLit ] ;
+
+FieldList     ::= Field { "," Field } [ "," ] ;
+Field         ::= [ "using" ] [ "$" ] Ident { "," [ "$" ] Ident }
+                  ( ":" Type [ "=" Expr ] | ":=" Expr )
+                | Type ;
+
+ResultList    ::= Result { "," Result } ;
+Result        ::= [ Ident ":" ] Type ;
+END_CODE);
+    subsection(d, "18.4 Formal Static Semantics");
+    topic(d, "Type Universe");
+    para(d, "Let `T` be the universe of Seam types:");
+    codeBlock(d, .Text, #string END_CODE
+τ ::= void | bool | string | Any | Type | Code | TypedCode
+    | s8 | s16 | s32 | s64 | u8 | u16 | u32 | u64 | f32 | f64
+    | *τ | ~(δ) τ                       (δ ∈ {s8, s16, s32, s64}, default s32)
+    | [n] τ | [] τ | [..] τ             (n ∈ ℕ)
+    | struct_id(F) | union_id(F)        (nominal, unique definition id)
+    | enum_id(β, E) | flags_id(β, E)    (nominal, backing integer β)
+    | distinct_id(τ)                    (nominal wrapper over τ)
+    | proc(P → R, cc)                   (cc ∈ {Seam, C}, variadic flag)
+    | iface(I)                          (interface constraint #interface "I")
+    | inst(I, impl, A, k)               (interface instance; fresh k if #distinct)
+    | opaque(inst, id)                  (opaque struct belonging to inst)
+END_CODE);
+    para(d,
+        "Untyped constants have pseudo-types `untyped_int(v)`, `untyped_float(v)`, `untyped_bool(b)`, `untyped_string(s)`.");
+    topic(d, "Type Equivalence (`τ₁ ≡ τ₂`)");
+    steps(d,
+        "Primitives are equal iff identical (`int ≡ s64`, `float ≡ f32`).",
+        "Nominal types (`struct_id`, `union_id`, `enum_id`, `flags_id`, `distinct_id`) are equal iff their definition identities `id` (and monomorphized type arguments, if polymorphic) are identical.",
+        "Composite types (`*τ`, `~(δ) τ`, `[n] τ`, `[] τ`, `[..] τ`, `proc`) are equal structurally iff their constructors, sizes/conventions, and component types are equivalent.",
+        "**Shared interface types:** a non-opaque type `T` declared in `I.smi` has a single identity `id` owned by `I` (parameterized only by arguments `T` depends on), so for any two instances `G₁, G₂` of `I`, `G₁.T ≡ G₂.T`.",
+        "**Opaque interface types:** `opaque(inst₁, id) ≡ opaque(inst₂, id)` iff `inst₁ = inst₂` and `id₁ = id₂`. Two imports of `I` produce equal instances iff `(I, impl, A)` are identical and neither import carries `#distinct`.");
+    topic(d, "Implicit Conversion (`τ₁ ⪯ τ₂`) and Overload Cost");
+    para(d, "`τ₁ ⪯ τ₂` holds iff one of the following rules applies:");
+    table(d, "Rule", "Condition", "Overload Cost");
+    row(d, "Identity", "`τ₁ ≡ τ₂`", "`0`");
+    row(d, "Untyped default", "`τ₁` is untyped and `τ₂` is its default type", "`0`");
+    row(d,
+        "Untyped representable",
+        "`τ₁` is untyped and `v` is representable in `τ₂` (integers: `min(τ₂) ≤ v ≤ max(τ₂)`; floats to int: `frac(v) = 0`)",
+        "`1`");
+    row(d,
+        "Same-sign int widening",
+        "`τ₁, τ₂` both signed or both unsigned and `width(τ₁) < width(τ₂)`",
+        "`2`");
+    row(d, "Float widening", "`τ₁ ≡ f32` and `τ₂ ≡ f64`", "`2`");
+    row(d, "Null pointer", "`τ₁ = null` and `τ₂ ∈ {*τ, ~(δ) τ, proc(...)}`", "`2`");
+    row(d, "Pointer to `*void`", "`τ₁ ≡ *τ` and `τ₂ ≡ *void`", "`2`");
+    row(d, "Slice decay", "`τ₁ ∈ {[n] τ, [..] τ}` and `τ₂ ≡ [] τ`", "`2`");
+    row(d, "Any boxing", "`τ₂ ≡ Any` and `τ₁` is a concrete value type", "`2`");
+    row(d, "Code decay", "`τ₁ ≡ TypedCode` and `τ₂ ≡ Code`", "`2`");
+    para(d,
+        "Given overload set `S` and argument types `(α₁, …, αₙ)`, candidate `f ∈ S` is viable if arguments match positional, named, default, variadic, and polymorphic parameters (and `#modify` succeeds). Candidate `f` beats `g` iff:");
+    steps(d,
+        "`max_i cost(αᵢ, paramᵢ(f)) < max_i cost(αᵢ, paramᵢ(g))`, or on tie `∑_i cost(αᵢ, paramᵢ(f)) < ∑_i cost(αᵢ, paramᵢ(g))`;",
+        "On equal cost, concrete `f` beats polymorphic `g`.");
+    para(d,
+        "If no single viable candidate strictly beats all others, the call is a compile error.");
+    topic(d, "`#no_copy` Ownership Rule");
+    para(d,
+        "Let `nocopy(τ)` hold if `τ` is a `#no_copy` struct or a struct/array/union transitively containing a `#no_copy` field. For any expression `e` of type `τ` with `nocopy(τ)`:");
+    items(d,
+        "`e` may be used as a value only if `e` is a fresh rvalue (compound literal, call result, or `move(x)` where `x` is an addressable lvalue).",
+        "Copying an lvalue `x` (assignment, parameter passing by value, `return x`) without `move(x)` is a compile error.",
+        "Taking `*x` or reading/writing fields through `*τ` does not copy `τ` and is always permitted.");
+    topic(d, "`#scope_file` Export Rule");
+    para(d,
+        "Let `private(τ)` hold if `τ` is a `#scope_file` nominal type or transitively contains one (through pointers, relative pointers, arrays, slices, dynamic arrays, procedure parameters/results, or polymorphic struct arguments). For any exported procedure `f :: (P) -> R`, `∀ r ∈ R: ¬private(r)`.");
+    topic(d, "Interface Conformance (`Γ ⊢ Impl ⊨ I(A)`)");
+    para(d,
+        "An implementation `Impl` conforms to interface `I` instantiated with arguments `A` iff:");
+    steps(d,
+        "Every `#where e` gate in `Impl` evaluates to `true` under `A` and target `OS`.",
+        "Every required constant `C :: τ` in `I` is defined in `Impl` as a compile-time constant `v` with `type(v) ⪯ τ`.",
+        "Every opaque type `T :: struct #opaque` in `I` is defined in `Impl` as a complete `struct` type.",
+        "Every required procedure `p :: sig` in `I` is defined in `Impl` (explicitly or via `#signature`) with identical parameter types, parameter names, result types, result names, and calling convention.",
+        "Every `#optional` procedure `p` with `#required_if K` is defined in `Impl` whenever `K` evaluates to `true` in `Impl`.",
+        "Every `#default` procedure overridden in `Impl` matches the interface signature exactly.",
+        "**Sealing:** for code outside `Impl`, member lookup `G.m` succeeds iff `m` is declared in `I.smi` (under active `#if` branches and `#insert` expansions).");
+    subsection(d, "18.5 Formal Dynamic Semantics");
+    topic(d, "Machine State and Memory Model");
+    para(d, "Execution operates on a state `⟨σ, κ, ρ⟩`:");
+    items(d,
+        "`σ : Addr → Byte` is a flat byte-addressed memory store with allocation extents and read-only segments (string literals and constant data).",
+        "`κ` is the current thread's `Context` pointer (passed implicitly in `R13` in compiled code).",
+        "`ρ` is the current stack frame's lexical binding environment (local slots and register values).");
+    para(d,
+        "**Zero initialization:** allocating any local slot `x : τ` writes `sizeOf(τ)` zero bytes to `σ`, then evaluates default field initializers of `τ` in declaration order.");
+    topic(d, "Defined Arithmetic, Division, Shifts, and Bounds");
+    para(d, "Let `w = width(τ)` in bits:");
+    items(d,
+        "**Integer `+`, `-`, `*`, unary `-`:** computed modulo `2^w` in two's complement.",
+        "**Integer `/` and `%`:**");
+    subItems(d,
+        "If `b = 0`: `Trap(\"division by zero\")` in debug, release, and interpreter.",
+        "If signed and `a = -2^(w-1)` and `b = -1`: `a / b ↦ -2^(w-1)` and `a % b ↦ 0` in all modes.");
+    items(d, "**Shifts `a << k`, `a >> k`:**");
+    subItems(d,
+        "In debug builds and interpreter: if `k < 0` or `k ≥ w`, `Trap(\"shift out of range\")`.",
+        "In release builds: effective shift count is `k & (w - 1)`.",
+        "`>>` is arithmetic (sign-extending) for signed types and logical (zero-filling) for unsigned types.");
+    items(d, "**Indexing `a[i]` (array, slice, string of length `n`):**");
+    subItems(d,
+        "In debug builds and interpreter (unless `#no_bounds_check`): if `i < 0` or `i ≥ n`, `Trap(\"index out of bounds\")`.",
+        "In release builds (or under `#no_bounds_check`): no runtime check is emitted.");
+    topic(d, "Scope Exit, `defer`, `errdefer`, and `#tail`");
+    para(d, "Each lexical block maintains a LIFO stack of deferred actions `(stmt, is_err)`.");
+    items(d,
+        "On normal scope exit, `break`, or `continue`: every action with `is_err = false` runs in LIFO order.",
+        "On `return e₁, …, eₘ`: first `e₁, …, eₘ` are evaluated into result values `v₁, …, vₘ`. Let `failed` be `true` iff `m ≥ 1` and `vₘ` is `false` (for `bool`) or non-zero (for an error enum). Then for every enclosing block up to the procedure body, each action runs in LIFO order if `¬is_err ∨ failed`. Finally `v₁, …, vₘ` are returned.",
+        "On `return #tail f(a₁, …, aₖ)`: arguments are evaluated, the current stack frame is replaced in-place by `f`'s frame, and control jumps to `f` (valid only when no `defer`/`errdefer` or `push_context` is active and ABI parts match).");
+    topic(d, "Compile-Time Staging (`#run`)");
+    para(d,
+        "A `#run` expression lowers the reachable subgraph of procedures and globals to Seam IR and executes it in the compile-time interpreter with a fresh machine `⟨σ_ct, κ_ct, ρ_ct⟩` subject to step and memory limits:");
+    items(d,
+        "Allocations through `context.Allocator` and `TEMP` live in `σ_ct`.",
+        "If `#run` returns a value `v : τ`, pointers reachable from `v` into `σ_ct` are serialized into relocated constant data globals in the target module.",
+        "`#foreign` calls in `#run` resolve dynamic symbols through `libffi` and are recorded as untracked inputs; thread creation (`CreateThread`, `_beginthreadex`, `pthread_create`) traps immediately.");
+}

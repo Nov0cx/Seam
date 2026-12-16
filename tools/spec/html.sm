@@ -1,0 +1,437 @@
+// Writes the document as one HTML page with a table of contents and syntax highlighting (Apache 2.0
+// license, see LICENSE). tools/build_spec.mjs prints the page to PDF.
+
+renderHtml :: (d: *Doc, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 512 * 1024);
+    defer builderFree(*b);
+
+    title := "Seam";
+    for d.Blocks  if it.Kind == .Title { title = it.Text; break; }
+
+    builderAppend(*b, "<!DOCTYPE html>\n");
+    builderAppend(*b, GENERATED_NOTICE);
+    builderAppend(*b, "\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    builderAppend(*b, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
+    appendText(*b, title);
+    builderAppend(*b, "</title>\n<style>\n");
+    builderAppend(*b, STYLE);
+    builderAppend(*b, "</style>\n</head>\n<body>\n<nav class=\"toc\">\n<h2>Contents</h2>\n<ul>\n");
+    for d.Blocks {
+        if it.Kind != .Section && it.Kind != .Subsection  continue;
+        builderAppend(*b, ifx it.Kind == .Section then "<li class=\"toc-l2\"><a href=\"#" else "<li class=\"toc-l3\"><a href=\"#");
+        appendSlug(*b, it.Text);
+        builderAppend(*b, "\">");
+        appendInline(*b, it.Text);
+        builderAppend(*b, "</a></li>\n");
+    }
+    builderAppend(*b, "</ul>\n</nav>\n<main>\n");
+
+    blocks := d.Blocks;
+    i := 0;
+    for i < blocks.Count {
+        block := blocks[i];
+        if block.Kind == {
+            case .Title;      appendHeading(*b, 1, block.Text);
+            case .Section;    appendHeading(*b, 2, block.Text);
+            case .Subsection; appendHeading(*b, 3, block.Text);
+            case .Topic;      appendHeading(*b, 4, block.Text);
+            case .Paragraph;
+                builderAppend(*b, "<p>");
+                appendInline(*b, block.Text);
+                builderAppend(*b, "</p>\n");
+            case .Item, .SubItem, .Step;
+                i = appendList(*b, blocks, i);
+                continue;
+            case .TableHead, .TableRow;
+                i = appendTable(*b, blocks, i);
+                continue;
+            case .CodeBlock;
+                builderAppend(*b, "<pre class=\"code-block\"><code>");
+                if block.Lang == {
+                    case .Seam; appendSeam(*b, block.Text);
+                    case .EBNF; appendEBNF(*b, block.Text);
+                    case;       appendText(*b, block.Text);
+                }
+                builderAppend(*b, "</code></pre>\n");
+        }
+        i += 1;
+    }
+    builderAppend(*b, "</main>\n</body>\n</html>\n");
+    return builderToString(*b, allocator);
+}
+
+#scope_file
+
+CH_TICK  :: cast(u8) 96;  // `
+CH_STAR  :: cast(u8) 42;  // *
+CH_QUOTE :: cast(u8) 34;  // "
+CH_APOS  :: cast(u8) 39;  // '
+CH_SLASH :: cast(u8) 47;  // /
+CH_BACK  :: cast(u8) 92;  // \
+CH_LF    :: cast(u8) 10;
+
+appendHeading :: (b: *StringBuilder, level: s64, text: string) {
+    builderAppend(b, tprint("<h% id=\"", level));
+    appendSlug(b, text);
+    builderAppend(b, "\">");
+    appendInline(b, text);
+    builderAppend(b, tprint("</h%>\n", level));
+}
+
+// The id of a heading: lower case letters and digits, other runs of characters become one '-'. The
+// backticks of code spans do not count.
+appendSlug :: (b: *StringBuilder, text: string) {
+    pending := false;
+    written := false;
+    for i: 0..<text.Count {
+        c := text[i];
+        if c == CH_TICK  continue;
+        c = Strings.toLower(c);
+        if Strings.isAlnum(c) {
+            if pending && written  builderAppendByte(b, 45);
+            builderAppendByte(b, c);
+            pending = false;
+            written = true;
+        } else {
+            pending = true;
+        }
+    }
+}
+
+// The items of one list, from blocks[start]: items or steps with their sub-items. Returns the index of
+// the block after the list.
+appendList :: (b: *StringBuilder, blocks: [] Block, start: s64) -> s64 {
+    ordered := blocks[start].Kind == .Step;
+    builderAppend(b, ifx ordered then "<ol>\n" else "<ul>\n");
+    i := start;
+    open := false;
+    for i < blocks.Count {
+        kind := blocks[i].Kind;
+        if kind == .SubItem {
+            if !open  builderAppend(b, "<li>");
+            builderAppend(b, "<ul>\n");
+            for i < blocks.Count && blocks[i].Kind == .SubItem {
+                builderAppend(b, "<li>");
+                appendInline(b, blocks[i].Text);
+                builderAppend(b, "</li>\n");
+                i += 1;
+            }
+            builderAppend(b, "</ul></li>\n");
+            open = false;
+            continue;
+        }
+        if kind != (ifx ordered then BlockKind.Step else BlockKind.Item)  break;
+        if open  builderAppend(b, "</li>\n");
+        builderAppend(b, "<li>");
+        appendInline(b, blocks[i].Text);
+        open = true;
+        i += 1;
+    }
+    if open  builderAppend(b, "</li>\n");
+    builderAppend(b, ifx ordered then "</ol>\n" else "</ul>\n");
+    return i;
+}
+
+appendTable :: (b: *StringBuilder, blocks: [] Block, start: s64) -> s64 {
+    builderAppend(b, "<table>\n");
+    i := start;
+    if blocks[i].Kind == .TableHead {
+        builderAppend(b, "<thead><tr>");
+        for blocks[i].Cells {
+            builderAppend(b, "<th>");
+            appendInline(b, it);
+            builderAppend(b, "</th>");
+        }
+        builderAppend(b, "</tr></thead>\n");
+        i += 1;
+    }
+    builderAppend(b, "<tbody>\n");
+    for i < blocks.Count && blocks[i].Kind == .TableRow {
+        builderAppend(b, "<tr>");
+        for blocks[i].Cells {
+            builderAppend(b, "<td>");
+            appendInline(b, it);
+            builderAppend(b, "</td>");
+        }
+        builderAppend(b, "</tr>\n");
+        i += 1;
+    }
+    builderAppend(b, "</tbody>\n</table>\n");
+    return i;
+}
+
+appendText :: (b: *StringBuilder, text: string) {
+    for i: 0..<text.Count {
+        c := text[i];
+        if c == {
+            case 38;  builderAppend(b, "&amp;");
+            case 60;  builderAppend(b, "&lt;");
+            case 62;  builderAppend(b, "&gt;");
+            case 34;  builderAppend(b, "&quot;");
+            case;     builderAppendByte(b, c);
+        }
+    }
+}
+
+// Code spans (`x` and ``x``), **strong** and *emphasis*. Text in a code span stays as it is.
+appendInline :: (b: *StringBuilder, text: string) {
+    i := 0;
+    strong := false;
+    emphasis := false;
+    for i < text.Count {
+        c := text[i];
+        if c == CH_TICK {
+            ticks := 1;
+            if i + 1 < text.Count && text[i + 1] == CH_TICK  ticks = 2;
+            close := findTicks(text, i + ticks, ticks);
+            if close >= 0 {
+                inner := text[i + ticks..<close];
+                if ticks == 2  inner = Strings.trimSpace(inner);
+                builderAppend(b, "<code>");
+                appendText(b, inner);
+                builderAppend(b, "</code>");
+                i = close + ticks;
+                continue;
+            }
+        }
+        if c == CH_STAR && i + 1 < text.Count && text[i + 1] == CH_STAR {
+            if strong || Strings.indexOf(text[i + 2..<text.Count], "**") >= 0 {
+                builderAppend(b, ifx strong then "</strong>" else "<strong>");
+                strong = !strong;
+                i += 2;
+                continue;
+            }
+        }
+        if c == CH_STAR && (emphasis || opensEmphasis(text, i)) {
+            builderAppend(b, ifx emphasis then "</em>" else "<em>");
+            emphasis = !emphasis;
+            i += 1;
+            continue;
+        }
+        appendText(b, text[i..<i + 1]);
+        i += 1;
+    }
+}
+
+// The index of the next run of exactly count backticks from start, or -1.
+findTicks :: (text: string, start: s64, count: s64) -> s64 {
+    i := start;
+    for i < text.Count {
+        if text[i] != CH_TICK {
+            i += 1;
+            continue;
+        }
+        run := 0;
+        for i + run < text.Count && text[i + run] == CH_TICK  run += 1;
+        if run == count  return i;
+        i += run;
+    }
+    return -1;
+}
+
+// A single * opens emphasis when a letter follows it and another single * closes it later on.
+opensEmphasis :: (text: string, i: s64) -> bool {
+    if i + 1 >= text.Count || !Strings.isAlpha(text[i + 1])  return false;
+    for j: i + 1..<text.Count {
+        if text[j] == CH_TICK  return false;
+        if text[j] == CH_STAR  return j + 1 >= text.Count || text[j + 1] != CH_STAR;
+    }
+    return false;
+}
+
+isIdentStart :: (c: u8) -> bool { return Strings.isAlpha(c) || c == 95; }
+isIdentPart  :: (c: u8) -> bool { return Strings.isAlnum(c) || c == 95; }
+
+KEYWORDS :: "struct union enum enum_flags if else ifx then for case switch return defer errdefer break continue cast xx using push_context operator or_return or_else or_break true false null";
+
+TYPES :: "s8 s16 s32 s64 u8 u16 u32 u64 int f32 f64 float bool string void Any Type Code TypedCode Context Allocator TypeInfo";
+
+// True when word is one of the words of list, which are separated by single spaces.
+isOneOf :: (word: string, list: string) -> bool {
+    for Strings.split(list, " ")  if it == word  return true;
+    return false;
+}
+
+appendSpan :: (b: *StringBuilder, class: string, text: string) {
+    builderAppend(b, "<span class=\"");
+    builderAppend(b, class);
+    builderAppend(b, "\">");
+    appendText(b, text);
+    builderAppend(b, "</span>");
+}
+
+// Comments, strings, directives, notes, numbers, keywords and built-in types of Seam.
+appendSeam :: (b: *StringBuilder, code: string) {
+    i := 0;
+    for i < code.Count {
+        c := code[i];
+        start := i;
+        if c == CH_SLASH && i + 1 < code.Count && code[i + 1] == CH_SLASH {
+            for i < code.Count && code[i] != CH_LF  i += 1;
+            appendSpan(b, "tok-comment", code[start..<i]);
+        } else if c == CH_SLASH && i + 1 < code.Count && code[i + 1] == CH_STAR {
+            end := Strings.indexOf(code[i + 2..<code.Count], "*/");
+            i = ifx end < 0 then code.Count else i + 2 + end + 2;
+            appendSpan(b, "tok-comment", code[start..<i]);
+        } else if c == CH_QUOTE {
+            i += 1;
+            for i < code.Count && code[i] != CH_QUOTE && code[i] != CH_LF {
+                if code[i] == CH_BACK  i += 1;
+                i += 1;
+            }
+            if i < code.Count && code[i] == CH_QUOTE  i += 1;
+            if i > code.Count  i = code.Count;
+            appendSpan(b, "tok-string", code[start..<i]);
+        } else if (c == 35 || c == 64) && i + 1 < code.Count && isIdentStart(code[i + 1]) {
+            i += 1;
+            for i < code.Count && isIdentPart(code[i])  i += 1;
+            appendSpan(b, ifx c == 35 then "tok-dir" else "tok-note", code[start..<i]);
+        } else if Strings.isDigit(c) {
+            for i < code.Count && (isIdentPart(code[i]) || code[i] == 46 && i + 1 < code.Count && Strings.isDigit(code[i + 1]))  i += 1;
+            appendSpan(b, "tok-num", code[start..<i]);
+        } else if isIdentStart(c) {
+            for i < code.Count && isIdentPart(code[i])  i += 1;
+            word := code[start..<i];
+            if isOneOf(word, KEYWORDS)      appendSpan(b, "tok-kw", word);
+            else if isOneOf(word, TYPES)    appendSpan(b, "tok-type", word);
+            else                            appendText(b, word);
+        } else {
+            appendText(b, code[i..<i + 1]);
+            i += 1;
+        }
+    }
+}
+
+// Terminals in quotes, the operators ::= and |, and comments after (* or #.
+appendEBNF :: (b: *StringBuilder, code: string) {
+    i := 0;
+    for i < code.Count {
+        c := code[i];
+        start := i;
+        if c == CH_QUOTE || c == CH_APOS {
+            i += 1;
+            for i < code.Count && code[i] != c && code[i] != CH_LF  i += 1;
+            if i < code.Count && code[i] == c  i += 1;
+            appendSpan(b, "tok-string", code[start..<i]);
+        } else if c == 58 && i + 2 < code.Count && code[i + 1] == 58 && code[i + 2] == 61 {
+            i += 3;
+            appendSpan(b, "tok-op", code[start..<i]);
+        } else if c == 124 {
+            i += 1;
+            appendSpan(b, "tok-op", code[start..<i]);
+        } else if c == 40 && i + 1 < code.Count && code[i + 1] == CH_STAR {
+            end := Strings.indexOf(code[i + 2..<code.Count], "*)");
+            i = ifx end < 0 then code.Count else i + 2 + end + 2;
+            appendSpan(b, "tok-comment", code[start..<i]);
+        } else {
+            appendText(b, code[i..<i + 1]);
+            i += 1;
+        }
+    }
+}
+
+STYLE :: #string END_STYLE
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --border: #d1d9e0;
+  --soft: #f6f8fa;
+  --nav: #fafbfc;
+  --accent: #0969da;
+  --mono: "Cascadia Code", "JetBrains Mono", Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 16px; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--fg);
+  background: var(--bg);
+  display: flex;
+}
+nav.toc {
+  width: 280px;
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  padding: 28px 20px;
+  border-right: 1px solid var(--border);
+  background: var(--nav);
+  font-size: 13px;
+}
+nav.toc h2 {
+  margin: 0 0 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  border: none;
+  padding: 0;
+}
+nav.toc ul { list-style: none; padding: 0; margin: 0; }
+nav.toc li { margin: 0; }
+nav.toc li.toc-l2 { margin-top: 8px; font-weight: 600; }
+nav.toc li.toc-l3 { padding-left: 14px; font-size: 12.5px; }
+nav.toc a { display: block; padding: 2px 6px; border-radius: 4px; color: var(--fg); text-decoration: none; }
+nav.toc a:hover { background: #eef1f4; color: var(--accent); }
+main { max-width: 880px; padding: 40px 56px 80px; flex: 1; min-width: 0; }
+h1 { font-size: 30px; line-height: 1.25; margin: 0 0 4px; }
+h1 + p { margin-top: 0; color: var(--muted); font-size: 14px; padding-bottom: 14px; border-bottom: 2px solid var(--fg); }
+h2 { font-size: 21px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+h3 { font-size: 16.5px; margin: 28px 0 8px; }
+h4 { font-size: 14.5px; margin: 20px 0 6px; color: var(--muted); }
+h2, h3, h4 { page-break-after: avoid; break-after: avoid; }
+p { margin: 10px 0; }
+ul, ol { margin: 10px 0; padding-left: 26px; }
+li { margin: 4px 0; }
+li > ul { margin: 4px 0; }
+strong { font-weight: 600; }
+code {
+  font-family: var(--mono);
+  font-size: 0.86em;
+  background: #eff1f3;
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+pre.code-block {
+  background: var(--soft);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px 16px;
+  overflow-x: auto;
+  line-height: 1.5;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+pre.code-block code { background: none; border: none; padding: 0; font-size: 13px; }
+table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13.5px; }
+tr { page-break-inside: avoid; break-inside: avoid; }
+th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+th { background: var(--soft); font-weight: 600; }
+tbody tr:nth-child(even) td { background: #fbfcfd; }
+td code, th code { white-space: nowrap; }
+.tok-kw { color: #cf222e; font-weight: 600; }
+.tok-type { color: #0550ae; }
+.tok-dir { color: #8250df; }
+.tok-note { color: #953800; }
+.tok-string { color: #0a3069; }
+.tok-num { color: #116329; }
+.tok-op { color: #cf222e; }
+.tok-comment { color: #6e7781; font-style: italic; }
+@page { size: A4; margin: 18mm 16mm; }
+@media print {
+  body { display: block; font-size: 10.5pt; }
+  nav.toc { display: none; }
+  main { max-width: none; padding: 0; }
+  pre.code-block { white-space: pre-wrap; word-break: break-word; }
+  td code, th code { white-space: normal; }
+  tbody tr:nth-child(even) td { background: none; }
+}
+END_STYLE;

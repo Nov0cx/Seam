@@ -22,6 +22,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - `seam-sketch/src/`: user programs (`main.sm`).
 - `seam-sketch/examples/`: one file per language feature (allocators, C interop, code trees, macros, meta).
 - `seam-sketch/tests/`, `seam-sketch/tools/`: test and tool programs written in Seam.
+- `tools/spec/`: the specification. The text is in `tools/spec/content/`; `seam run tools/spec/main.sm` writes `docs/spec/seam-spec.md` and `.html`, and `tools/build_spec.mjs` the PDF. Do not edit the files in `docs/spec/`.
 
 ## Design rules
 

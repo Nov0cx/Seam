@@ -14,6 +14,7 @@ return {
         { name = "check sketches", command = "build/stage1/seam.exe check seam-sketch" },
         { name = "bench gen", command = "odin build tools/gen_bench -out:build/bench/gen_bench.exe -o:speed && build/bench/gen_bench.exe 93000 build/bench/bench.sm && build/bench/gen_bench.exe -modules 50 50000 build/bench/multi50 && build/bench/gen_bench.exe -modules 100 100000 build/bench/multi100" },
         { name = "bench", command = "build/stage1/seam.exe build compiler/Build.sm - release out=build/bench && powershell -ExecutionPolicy Bypass -File tools/bench/run_bench.ps1" },
+        { name = "spec", command = "build/stage1/seam.exe run tools/spec/main.sm -no-warnings" },
         { name = "fmt", command = "thor fmt -w tools" },
     },
 }

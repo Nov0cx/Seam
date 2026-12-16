@@ -2,7 +2,7 @@
 name: ste-docs
 description: >-
   Guides edits to Seam documentation, specs, and sketches under AGENTS.md rules.
-  Use when updating Seam Language Design.md, docs/plan.md, README.md, or seam-sketch/ files.
+  Use when updating Seam Language Design.md, docs/plan.md, README.md, the specification (tools/spec), or seam-sketch/ files.
 ---
 
 # Seam documentation and spec rules
@@ -28,3 +28,4 @@ Follow these rules from `AGENTS.md` when editing docs or sketches.
    - `lower_snake_case`: `#` directives.
    - Acronyms stay uppercase (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`), and C names keep their spelling.
 5. After editing `seam-sketch/`, run `build/stage1/seam.exe check seam-sketch` and confirm zero errors.
+6. The specification (`docs/spec/seam-spec.{md,html,pdf}`) is generated. Edit its text only in `tools/spec/content/` (one file per section; `tools/spec/spec.sm` sets the order). Then run `build/stage1/seam.exe run tools/spec/main.sm` from the repository root. It writes the Markdown and the HTML, and `tools/build_spec.mjs` prints the HTML to PDF (needs `node` and Chrome or Edge).

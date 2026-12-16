@@ -478,7 +478,7 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support (RAD plugin as well)
-- [ ] Documentation generator tool written in Seam: builds `html` and `pdf` from Markdown sources, with Seam syntax highlighting and checked code examples
+- [ ] Documentation generator tool written in Seam: builds `html` and `pdf` from Markdown sources, with Seam syntax highlighting and checked code examples. `tools/spec` is a first form: the specification as Seam code, written as Markdown and HTML with Seam syntax highlighting; the PDF comes from `tools/build_spec.mjs`
 - [ ] User documentation (`md`, `html`, `pdf`): language guide, interfaces, metaprogramming, standard modules, CLI and build reference
 - [ ] Tutorial (`html`): step-by-step guide to Seam
 - [ ] Agent reference (`md` / `llms.txt`): compact single-file guide with syntax tables, type and interface rules, standard library signatures, and differences from Jai, Odin and C, with checked snippets
