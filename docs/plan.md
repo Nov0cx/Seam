@@ -281,7 +281,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
 
 Run these after the 3-stage bootstrap is green so semantic bugs and concurrency bugs stay separate.
 
-- [ ] Multi-threaded compilation (using `Thread` and per-work-unit arenas):
+- [x] Multi-threaded compilation (using `Thread` and per-work-unit arenas):
   - [x] Worker thread pool with `-jobs N` (defaults to host core count; `-jobs 1` runs single-threaded)
     - `compiler/modules/Jobs`: `Pool`, `Group`, `submit`, `wait`, `forEach`. A job runs with the `HEAP` allocator and takes memory from the arena of its work unit. `-jobs N` above the core count prints a warning. `test-suite` takes `-jobs` too
   - [x] Parallel lexing and parsing per file
