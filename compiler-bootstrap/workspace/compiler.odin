@@ -85,7 +85,7 @@ Seam_Interface_Argument :: struct {
 Seam_Message_Interface_Instance :: struct {
     using base:     Seam_Message,
     interface_name: Seam_String,
-    impl_names:     Seam_Slice, // [] string
+    impl_name:      Seam_String,
     arguments:      Seam_Slice, // [] InterfaceArgument
     location:       Seam_Location,
 }
@@ -355,7 +355,7 @@ write_message :: proc(h: ^Host, w: ^comptime.Machine_Writer, ws: ^Workspace, ev:
         inst := ev.instance
         msg.base = {MESSAGE_INTERFACE_INSTANCE, ws.id}
         msg.interface_name = comptime.machine_string(w, inst.iface_name)
-        msg.impl_names = write_strings(w, {inst.impl_name})
+        msg.impl_name = comptime.machine_string(w, inst.impl_name)
         n    := len(inst.args)
         args := comptime.machine_alloc(w, n * size_of(Seam_Interface_Argument), 8)
         for a, i in inst.args {

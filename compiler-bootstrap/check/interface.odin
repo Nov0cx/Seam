@@ -16,18 +16,23 @@ IMPL_PARAM :: "impl"
 
 // An interface file: the name and the parameters of #interface.
 Interface_Schema :: struct {
-    name:            string, // the name of the module folder
-    dir:             string, // the module folder, which holds the impls
-    entry_file:      ^source.Source_File,
-    root:            ^ast.File, // the syntax tree for the first instance; the next instances parse the file again
-    directive_span:  source.Span,
-    params:          []Module_Param,
-    independent:     Shared_Independent, // shared declarations that are one per interface
-    unknown_dep:     map[string]bool,    // by shared declaration with unknown names: whether they depend on the instance
-    required_consts: map[string]bool,    // by constant whose value is checked: whether it is a required constant (a type)
-    shared_types:    map[string]^Entity, // their entities in the first instance that declares them
-    first_instance:  ^Module,
-    info:            ^Interface_Info, // typeInfo(#interface "X")
+    name:               string, // the name of the module folder
+    dir:                string, // the module folder, which holds the impls
+    entry_file:         ^source.Source_File,
+    root:               ^ast.File, // the syntax tree for the first instance; kept read-only for lazy info and shared-type analysis
+    root_used:          bool,
+    directive_span:     source.Span,
+    params:             []Module_Param,
+    independent:        Shared_Independent, // shared declarations that are one per interface (lazy, built on 2nd instance)
+    independent_built:  bool,
+    unknown_dep:        map[string]bool,    // by shared declaration with unknown names: whether they depend on the instance
+    required_consts:    map[string]bool,    // by constant whose value is checked: whether it is a required constant (a type)
+    shared_types:       map[string]^Entity, // their entities in the first instance that declares them
+    instance_count:     int,
+    first_any_instance: ^Module,
+    first_instance:     ^Module,
+    info:               ^Interface_Info, // typeInfo(#interface "X") (lazy)
+    pending_inserts:    [dynamic]Pending_Interface_Insert,
 }
 
 // The entry file of an impl: the name and the parameters of #implements.
@@ -133,6 +138,10 @@ make_instance :: proc(c: ^Checker, schema: ^Interface_Schema, impl_schema: ^Impl
     inst := new_module(c, mod_name, smi_canon, is_root = false)
     inst.iface = schema
     inst.check_only = check_only
+    schema.instance_count += 1
+    if schema.first_any_instance == nil {
+        schema.first_any_instance = inst
+    }
     if schema.first_instance == nil && check_only == nil && !implicit {
         schema.first_instance = inst
     }
@@ -159,9 +168,12 @@ load_instance :: proc(c: ^Checker, inst: ^Module, values: []Value, mods: []^Modu
     saved_diags := c.diags
     c.diags = c.out_diags
     defer c.diags = saved_diags
-    n          := len(schema.params)
-    iface_root := schema.root
-    schema.root = nil
+    n := len(schema.params)
+    iface_root: ^ast.File
+    if !schema.root_used {
+        iface_root = schema.root
+        schema.root_used = true
+    }
     load_module(c, inst, schema.entry_file, iface_root, Module_Schema{params = schema.params, entry_file = schema.entry_file}, values[:n], mods[:n])
     impl_root := impl_schema.root
     impl_schema.root = nil
@@ -487,8 +499,6 @@ extract_interface_schema :: proc(c: ^Checker, file: ^source.Source_File) -> ^Int
         root           = root,
         directive_span = d.span,
         params         = params[:],
-        independent    = find_independent_decls(root, params[:], c.universe),
-        info           = make_interface_info(c, file, root, name, dir, params[:]),
     }
     return s
 }
@@ -954,6 +964,9 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
         resolve_member_poly_proc(c, e, pt, ie)
         return
     }
+    if ie == nil && e.overload_set == nil && !wait_impl_member_ready(c, e) {
+        return
+    }
     t := check_proc_type(c, pt, is_def = true)
     if c.yielded {
         return
@@ -1033,7 +1046,10 @@ resolve_member_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^En
 // interface and inherits its #modify. ie is the impl procedure when the caller found it.
 @(private = "file")
 resolve_member_poly_proc :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, ie: ^Entity) {
-    ie  := ie
+    ie := ie
+    if ie == nil && e.overload_set == nil && !wait_impl_member_ready(c, e) {
+        return
+    }
     lit := ast.new_node(ast.Proc_Lit, pt.span, c.parse_allocator)
     lit.type = pt
     itmpl := make_poly_proc_template(c, lit, e.name)
@@ -1329,6 +1345,37 @@ check_required_if :: proc(c: ^Checker, d: ^ast.Directive) -> (bool, bool) {
     return x.value.(bool), true
 }
 
+// Yields early when a non-overloaded impl member is not ready yet, before checking the interface signature.
+@(private = "file")
+wait_impl_member_ready :: proc(c: ^Checker, e: ^Entity) -> bool {
+    impl      := e.module.impl_mod
+    ie, found := impl.export_scope.entities[e.name]
+    if !found {
+        if impl.open_producers > 0 && !c.final_pass {
+            yield_module_member(c, impl, e.name)
+            return false
+        }
+        return true
+    }
+    if ie.kind == .Overload_Set {
+        return true
+    }
+    if ie.state != .Resolved && !c.final_pass {
+        yield_entity(c, ie)
+        return false
+    }
+    return true
+}
+
+@(private = "file")
+is_signature_impl :: proc(ie: ^Entity) -> bool {
+    if ie.decl == nil || ie.index >= len(ie.decl.values) {
+        return false
+    }
+    d, ok := ie.decl.values[ie.index].derived.(^ast.Directive)
+    return ok && d.name == "signature"
+}
+
 // The impl procedure ie has exactly the signature of the interface procedure: types, names,
 // default values and #compile_time. Errors point at the impl.
 @(private = "file")
@@ -1343,6 +1390,8 @@ check_member_signature :: proc(c: ^Checker, e: ^Entity, pt: ^ast.Proc_Type, t: ^
     if ie.type != t {
         error_in(c, ie.file, ie.span, "'%s' in the impl '%s' has the type %s; the interface '%s' declares %s", e.name, impl_name, type_name(ie.type), iface, type_name(t))
         ok = false
+    } else if is_signature_impl(ie) {
+        return true
     } else {
         for f, i in pt.params {
             if i >= len(ipt.params) {

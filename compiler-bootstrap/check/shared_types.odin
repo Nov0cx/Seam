@@ -349,6 +349,9 @@ collect_list :: proc(list: []^ast.Node, out: ^[dynamic]string) {
 @(private)
 resolve_shared_type :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool {
     s := e.module.iface
+    if s.instance_count <= 1 {
+        return false
+    }
     if e.in_static_if {
         return false
     }
@@ -379,6 +382,10 @@ resolve_shared_type :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool {
             return false
         }
     } else {
+        if !s.independent_built {
+            s.independent = find_independent_decls(s.root, s.params, c.universe)
+            s.independent_built = true
+        }
         sd, independent := s.independent[e.name]
         if !independent || e.file != s.entry_file || d.span != sd.span {
             return false
@@ -400,8 +407,16 @@ resolve_shared_type :: proc(c: ^Checker, e: ^Entity, d: ^ast.Decl) -> bool {
     }
     first, has_first := s.shared_types[e.name]
     if !has_first {
-        s.shared_types[e.name] = e
-        return false
+        if s.first_any_instance != nil && e.module != s.first_any_instance && (s.first_any_instance.check_only == nil || !s.first_any_instance.check_only.where_false) {
+            if first0, found0 := s.first_any_instance.export_scope.entities[e.name]; found0 && first0 != e {
+                s.shared_types[e.name] = first0
+                first, has_first = first0, true
+            }
+        }
+        if !has_first {
+            s.shared_types[e.name] = e
+            return false
+        }
     }
     if first == e {
         return false

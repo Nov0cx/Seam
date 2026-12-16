@@ -108,6 +108,27 @@ Interface_Type_Info_Use :: struct {
     instance: ^Instance_Info,
 }
 
+Pending_Interface_Insert :: struct {
+    nodes:       []^ast.Node,
+    conditional: bool,
+}
+
+// Builds s.info on first use and replays any top-level '#insert' declarations recorded before then.
+@(private)
+ensure_interface_info :: proc(c: ^Checker, s: ^Interface_Schema) -> ^Interface_Info {
+    if s.info != nil {
+        return s.info
+    }
+    s.info = make_interface_info(c, s.entry_file, s.root, s.name, s.dir, s.params)
+    if len(s.pending_inserts) > 0 {
+        for pi in s.pending_inserts {
+            add_inserted_interface_info(c, s.first_instance, pi.nodes, pi.conditional)
+        }
+        clear(&s.pending_inserts)
+    }
+    return s.info
+}
+
 // The interface info from the top-level declarations of the interface file root.
 @(private)
 make_interface_info :: proc(c: ^Checker, file: ^source.Source_File, root: ^ast.File, name, dir: string, params: []Module_Param) -> ^Interface_Info {
@@ -211,7 +232,11 @@ add_member_infos :: proc(file: ^source.Source_File, stmts: []^ast.Node, conditio
 // Adds declarations produced by '#insert' in the first instance of an interface to its Interface_Info.
 @(private)
 add_inserted_interface_info :: proc(c: ^Checker, inst: ^Module, nodes: []^ast.Node, conditional: bool) {
-    info  := inst.iface.info
+    info := inst.iface.info
+    if info == nil {
+        append(&inst.iface.pending_inserts, Pending_Interface_Insert{nodes = nodes, conditional = conditional})
+        return
+    }
     lists := Member_Lists{
         procs  = make([dynamic]Interface_Proc_Info, len(info.procs)),
         consts = make([dynamic]Interface_Const_Info, len(info.consts)),
@@ -237,7 +262,7 @@ add_inserted_interface_info :: proc(c: ^Checker, inst: ^Module, nodes: []^ast.No
 // reported at span.
 @(private)
 complete_interface_info :: proc(c: ^Checker, s: ^Interface_Schema, span: source.Span) -> bool {
-    info := s.info
+    info := ensure_interface_info(c, s)
     if info.complete {
         return true
     }

@@ -4,18 +4,22 @@
 IMPL_PARAM :: "impl";
 
 InterfaceSchema :: struct {
-    Name:           string;
-    Dir:            string;
-    EntryFile:      *Source.SourceFile;
-    Root:           *Ast.File;
-    DirectiveSpan:  Source.Span;
-    Params:         [] ModuleParam;
-    Independent:    *HM.Map(string, SharedDecl);
-    UnknownDep:     *HM.Map(string, bool);
-    RequiredConsts: *HM.Map(string, bool);
-    SharedTypes:    *HM.Map(string, *Entity);
-    FirstInstance:  *Module;
-    Info:           *InterfaceInfo;
+    Name:             string;
+    Dir:              string;
+    EntryFile:        *Source.SourceFile;
+    Root:             *Ast.File;
+    RootUsed:         bool;
+    DirectiveSpan:    Source.Span;
+    Params:           [] ModuleParam;
+    Independent:      *HM.Map(string, SharedDecl);
+    UnknownDep:       *HM.Map(string, bool);
+    RequiredConsts:   *HM.Map(string, bool);
+    SharedTypes:      *HM.Map(string, *Entity);
+    InstanceCount:    s64;
+    FirstAnyInstance: *Module;
+    FirstInstance:    *Module;
+    Info:             *InterfaceInfo;
+    PendingInserts:   [..] PendingInterfaceInsert;
 }
 
 ImplSchema :: struct {
@@ -162,6 +166,10 @@ makeInstance :: (c: *Checker, schema: *InterfaceSchema, implSchema: *ImplSchema,
     inst := newModule(c, modName, smiCanon, isRoot = false);
     inst.Iface     = schema;
     inst.CheckOnly = checkOnly;
+    schema.InstanceCount += 1;
+    if schema.FirstAnyInstance == null {
+        schema.FirstAnyInstance = inst;
+    }
     if schema.FirstInstance == null && checkOnly == null && !implicit {
         schema.FirstInstance = inst;
     }
@@ -194,8 +202,11 @@ loadInstance :: (c: *Checker, inst: *Module, values: [] Types.ConstValue, mods: 
     defer c.Diags = savedDiags;
 
     n := schema.Params.Count;
-    ifaceRoot := schema.Root;
-    schema.Root = null;
+    ifaceRoot: *Ast.File;
+    if !schema.RootUsed {
+        ifaceRoot = schema.Root;
+        schema.RootUsed = true;
+    }
     loadModuleWithMods(c, inst, schema.EntryFile, ifaceRoot, ModuleSchema.{ Params = schema.Params, EntryFile = schema.EntryFile }, values[0..<n], mods[0..<n]);
 
     implRoot := implSchema.Root;
@@ -469,11 +480,7 @@ extractInterfaceSchema :: (c: *Checker, file: *Source.SourceFile) -> *InterfaceS
     s.Root           = root;
     s.DirectiveSpan  = d.Span;
     s.Params         = params[0..<params.Count];
-    s.Independent    = findIndependentDecls(c, root, s.Params, c.Universe);
-    s.UnknownDep     = HM.create(string, bool, 8, c.ScratchAlloc);
-    s.RequiredConsts = HM.create(string, bool, 8, c.ScratchAlloc);
-    s.SharedTypes    = HM.create(string, *Entity, 16, c.ScratchAlloc);
-    s.Info           = makeInterfaceInfo(c, file, root, name, dir, s.Params);
+    s.PendingInserts.Allocator = c.ScratchAlloc;
     return s;
 }
 
@@ -642,6 +649,9 @@ resolveInterfaceMember :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
         // A type expression that is not a struct/enum/union literal: required constant.
         op := checkExpr(c, val, null);
         if c.Yielded  return true;
+        if e.Module.Iface.RequiredConsts == null {
+            e.Module.Iface.RequiredConsts = HM.create(string, bool, 8, c.ScratchAlloc);
+        }
         HM.set(e.Module.Iface.RequiredConsts, e.Name, op.Mode == .Type);
         if op.Mode == .Type {
             resolveMemberConst(c, e, op.Type);
@@ -851,6 +861,7 @@ resolveMemberProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Entity)
         resolveMemberPolyProc(c, e, pt, ie);
         return;
     }
+    if ie == null && e.OverloadSet == null && !waitImplMemberReady(c, e)  return;
     t := checkProcType(c, pt, isDef = true);
     if c.Yielded  return;
     e.Type = t;
@@ -916,7 +927,8 @@ resolveMemberProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Entity)
 }
 
 resolveMemberPolyProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, ieIn: *Entity) {
-    ie  := ieIn;
+    ie := ieIn;
+    if ie == null && e.OverloadSet == null && !waitImplMemberReady(c, e)  return;
     lit := Ast.newNode(Ast.ProcLit, .ProcLit, pt.Span, c.OutAlloc);
     lit.Type = pt;
     itmpl := makePolyProcTemplate(c, lit, e.Name);
@@ -1156,6 +1168,31 @@ checkRequiredIf :: (c: *Checker, d: *Ast.Directive) -> bool, bool {
     return x.Value.BoolVal, true;
 }
 
+// Yields early when a non-overloaded impl member is not ready yet, before checking the interface signature.
+waitImplMemberReady :: (c: *Checker, e: *Entity) -> bool {
+    impl := e.Module.ImplMod;
+    ie, found := HM.get(impl.ExportScope.Entities, e.Name);
+    if !found {
+        if impl.OpenProducers > 0 && !c.FinalPass {
+            yieldModuleMember(c, impl, e.Name);
+            return false;
+        }
+        return true;
+    }
+    if ie.Kind == .OverloadSet  return true;
+    if ie.State != .Resolved && !c.FinalPass {
+        yieldEntity(c, ie);
+        return false;
+    }
+    return true;
+}
+
+isSignatureImpl :: (ie: *Entity) -> bool {
+    if ie.Decl == null || ie.Index >= ie.Decl.Values.Count  return false;
+    val := ie.Decl.Values[ie.Index];
+    return val.Kind == .Directive && (cast(*Ast.Directive) val).Name == "signature";
+}
+
 checkMemberSignature :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Types.Type, ie: *Entity) -> bool {
     ipt      := ie.ProcLit.Type;
     implName := e.Module.ImplMod.ImplSchema.Name;
@@ -1166,6 +1203,8 @@ checkMemberSignature :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Types.T
     if ie.Type != t {
         errorIn(c, ie.File, ie.Span, "'%' in the impl '%' has the type %; the interface '%' declares %", e.Name, implName, typeName(ie.Type), iface, typeName(t));
         ok = false;
+    } else if isSignatureImpl(ie) {
+        return true;
     } else {
         for f, i: pt.Params {
             if i >= ipt.Params.Count  break;

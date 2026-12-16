@@ -601,7 +601,6 @@ Checker :: struct {
     active_entity:         ^Entity,
     active_types:          [dynamic]^types.Type,
     poly_struct_origins:   map[^types.Type]Poly_Struct_Origin,
-    type_instances:        map[^types.Type]^Module, // the interface instance of a named type declared in it or in its impl
     type_modules:          map[^types.Type]^Module, // the module that declares a named type
     in_poly_sig:           bool,
     poly_struct_depth:     int,
@@ -731,7 +730,6 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
         name_waiters        = make([dynamic]^Task),
         active_types        = make([dynamic]^types.Type),
         poly_struct_origins = make(map[^types.Type]Poly_Struct_Origin),
-        type_instances      = make(map[^types.Type]^Module),
         type_modules        = make(map[^types.Type]^Module),
         arg_cache           = make(map[^ast.Node]Operand),
         spec_converts       = make([dynamic]^ast.Node),
@@ -2421,7 +2419,7 @@ mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
         return
     }
     from_base, to_base := named_base(from), named_base(to)
-    from_inst, to_inst := c.type_instances[from_base], c.type_instances[to_base]
+    from_inst, to_inst := type_instance_of(c, from_base), type_instance_of(c, to_base)
     if from_inst == nil || to_inst == nil || from_inst == to_inst || c.yielded {
         error(c, span, "cannot convert %s to %s: two types with one name, from different declarations or interface instances", from_name, to_name)
         return
@@ -2435,18 +2433,25 @@ mismatch :: proc(c: ^Checker, span: source.Span, from, to: ^types.Type) {
     }
 }
 
-// Records the interface instance of the named type t that the current module declares.
+@(private = "file")
+type_instance_of :: proc(c: ^Checker, t: ^types.Type) -> ^Module {
+    mod := c.type_modules[t]
+    if mod == nil {
+        return nil
+    }
+    if mod.iface != nil {
+        return mod
+    }
+    return mod.instance
+}
+
+// Records the module of the named type t that the current module declares.
 @(private)
 record_type_instance :: proc(c: ^Checker, t: ^types.Type, mod: ^Module) {
     if mod == nil {
         return
     }
     c.type_modules[t] = mod
-    if mod.iface != nil {
-        c.type_instances[t] = mod
-    } else if mod.instance != nil {
-        c.type_instances[t] = mod.instance
-    }
 }
 
 // The named type under pointers, arrays and slices of t.
