@@ -1,6 +1,6 @@
 # LLVM 23.1.4 C API
 
-The LLVM backend (`compiler/llvm`) builds the module through the LLVM C API (`compiler/llvmc`). License: Apache-2.0 WITH LLVM-exception (`LICENSE`).
+The LLVM backend (`compiler/modules/Backend/LLVM`) builds the module through the LLVM C API (`llvmc.sm`). License: Apache-2.0 WITH LLVM-exception (`LICENSE`).
 
 The folder names are `<ODIN_OS>-<ODIN_ARCH>`.
 

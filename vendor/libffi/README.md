@@ -1,6 +1,6 @@
 # libffi 3.4.6
 
-The interpreter calls `#foreign` procedures in `#run` code through libffi. License: MIT (`LICENSE`).
+The VM calls `#foreign` procedures in `#run` code through libffi (`compiler/modules/FFI`). License: MIT (`LICENSE`).
 
 The folder names are `<ODIN_OS>-<ODIN_ARCH>`. Source of the builds: the release archive `libffi-3.4.6.tar.gz`
 (SHA-256 `b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e`).
