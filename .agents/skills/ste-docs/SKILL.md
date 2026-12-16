@@ -27,4 +27,4 @@ Follow these rules from `AGENTS.md` when editing docs or sketches.
    - `UPPER_SNAKE_CASE`: constants.
    - `lower_snake_case`: `#` directives.
    - Acronyms stay uppercase (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`), and C names keep their spelling.
-5. After editing `seam-sketch/`, run `build/seam.exe check seam-sketch` and confirm zero errors.
+5. After editing `seam-sketch/`, run `build/stage1/seam.exe check seam-sketch` and confirm zero errors.

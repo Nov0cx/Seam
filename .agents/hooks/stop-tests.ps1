@@ -1,4 +1,4 @@
-# Stop: run `odin test` on compiler packages with uncommitted .odin changes.
+# Stop: build and run the compiler unit tests when compiler/ has uncommitted .sm or .smi changes.
 # Skips if already continuing from a Stop hook, if stopped abnormally, or if the change set hash matches.
 $ErrorActionPreference = 'Stop'
 
@@ -28,46 +28,26 @@ if ($isClaude) {
     exit 0
 }
 
-if (-not (Get-Command odin -ErrorAction SilentlyContinue) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
+$root = Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent
+$seamExe = Join-Path $root 'build\stage0\seam.exe'
+if (-not (Test-Path $seamExe) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Output $done
     exit 0
 }
 
-$root = Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent
-
 Push-Location $root
 try {
-    $diffFiles = @(& git diff --name-only HEAD -- 'compiler-bootstrap/*.odin' 'compiler-bootstrap/**/*.odin' 2>$null)
-    $untracked = @(& git ls-files --others --exclude-standard -- 'compiler-bootstrap/*.odin' 'compiler-bootstrap/**/*.odin' 2>$null)
-    $files = @($diffFiles + $untracked | Where-Object { $_ -and $_ -match '\.odin$' } | Sort-Object -Unique)
+    $diffFiles = @(& git diff --name-only HEAD -- 'compiler/*.sm' 'compiler/**/*.sm' 'compiler/*.smi' 'compiler/**/*.smi' 2>$null)
+    $untracked = @(& git ls-files --others --exclude-standard -- 'compiler/*.sm' 'compiler/**/*.sm' 'compiler/*.smi' 'compiler/**/*.smi' 2>$null)
+    $files = @($diffFiles + $untracked | Where-Object { $_ } | Sort-Object -Unique)
 
     if ($files.Count -eq 0) {
         Write-Output $done
         exit 0
     }
 
-    $pkgs = New-Object System.Collections.Generic.HashSet[string]
-    foreach ($f in $files) {
-        if ($f -match '^compiler-bootstrap/([^/]+)/') {
-            $pkg = "compiler-bootstrap/$($Matches[1])"
-            $pkgPath = Join-Path $root $pkg
-            if ((Test-Path $pkgPath) -and (Get-ChildItem -Path $pkgPath -Filter '*.odin' | Select-String -Quiet '@\(test\)')) {
-                [void]$pkgs.Add($pkg)
-            }
-        } elseif ($f -match '^compiler-bootstrap/[^/]+\.odin$') {
-            [void]$pkgs.Add('compiler-bootstrap')
-        }
-    }
-
-    if ($pkgs.Count -eq 0) {
-        Write-Output $done
-        exit 0
-    }
-
-    $sortedPkgs = @($pkgs | Sort-Object)
-
-    # Hash package list + diff + untracked contents to avoid re-running identical state.
-    $hashInput = ($sortedPkgs -join "`n") + "`n" + (& git diff HEAD -- $files 2>$null | Out-String)
+    # Hash the diff and the untracked contents to avoid re-running identical state.
+    $hashInput = (& git diff HEAD -- $files 2>$null | Out-String)
     foreach ($u in $untracked) {
         $uPath = Join-Path $root $u
         if (Test-Path $uPath) {
@@ -90,22 +70,13 @@ try {
     }
     Set-Content -Path $stamp -Value $hash -NoNewline
 
-    $failed = @()
-    $log = ''
-    foreach ($pkg in $sortedPkgs) {
-        $out = & odin test $pkg "-collection:seam=$root" -debug 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
-            $failed += $pkg
-            $lines = ($out -split "`r?`n") | Where-Object { $_ -match 'FAIL|Error|error:|leak:|bad free:|panic|\[ERROR\]' } | Select-Object -First 30
-            if (-not $lines) {
-                $lines = ($out -split "`r?`n") | Select-Object -Last 20
-            }
-            $log += "`n== $pkg ==`n" + ($lines -join "`n")
+    $out = & $seamExe build compiler/Build.sm -no-warnings - test out=build/stop-tests 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        $lines = ($out -split "`r?`n") | Where-Object { $_ -match 'FAIL|error:|leaked|panic' } | Select-Object -First 30
+        if (-not $lines) {
+            $lines = ($out -split "`r?`n") | Select-Object -Last 20
         }
-    }
-
-    if ($failed.Count -gt 0) {
-        $reason = "Unit tests failed for changed compiler packages ($($failed -join ', ')):$log`nFix the failing tests before finishing."
+        $reason = "Compiler unit tests failed:`n" + ($lines -join "`n") + "`nFix the failing tests before finishing."
         $resp = @{
             decision = if ($isClaude) { 'block' } else { 'continue' }
             reason   = $reason

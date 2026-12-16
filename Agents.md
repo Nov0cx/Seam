@@ -6,12 +6,12 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 ## Current state
 
-- The Odin bootstrap compiler is in `compiler-bootstrap/`. It implements language phases 1 to 4: lexer, parser, out-of-order type checker (`compiler-bootstrap/check`), Seam IR (`compiler-bootstrap/ir`), lowering (`compiler-bootstrap/lower`), Lowered IR (`compiler-bootstrap/lir`), codegen (`compiler-bootstrap/codegen`), IR interpreter (`compiler-bootstrap/interp`), `#run` execution (`compiler-bootstrap/comptime`), libffi binding (`compiler-bootstrap/ffi`), LLVM 23 C API binding (`compiler-bootstrap/llvmc`) and LLVM backend (`compiler-bootstrap/llvm`).
-- Build: `odin build compiler-bootstrap -collection:seam=. -out:build/seam.exe -debug`. Test: `odin test compiler-bootstrap/lexer -collection:seam=.` and the same for `compiler-bootstrap/parser`, `compiler-bootstrap/types`, `compiler-bootstrap/check`, `compiler-bootstrap/ir`, `compiler-bootstrap/lower`, `compiler-bootstrap/lir`, `compiler-bootstrap/codegen`, `compiler-bootstrap/interp`, `compiler-bootstrap/llvm`, `compiler-bootstrap/ffi`, `compiler-bootstrap/suite` and `compiler-bootstrap/fuzz`. The Thor tasks in `.thor/tasks.lua` run these.
-- `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>`, `seam lir <file>`, `seam run <file>` (builds through LLVM and runs the executable) and `seam build <file> -o <path>` (`-build-mode dll|lib` for a shared or static library). Arguments after a lone `-` are `CompileTimeCommandLine` of the build metaprogram. `compiler-bootstrap/workspace` runs the workspaces and the `#compiler` procedures of the `Compiler` module (`modules/Compiler/Compiler.sm`). Every program loads the modules in `modules/Prelude/` (`Memory`, `Rand`). The capability interfaces `FileSystem`, `Clock`, `Random` and `Net`, and `OSMemory`, are in `modules/`. The interpreter runs only `#run` code and the test suite. `seam test-suite` runs `tests/run`, `tests/build` (build metaprograms) and `tests/error`. `seam check seam-sketch` must report no errors.
+- The compiler is written in Seam and is in `compiler/`: `main.sm` (driver), `Build.sm` (build metaprogram), `modules/` (one module per phase: `Lexer`, `Parser`, `Check`, `Lower`, `IR`, `VM`, `Comptime`, `Codegen`, `LIR`, `Backend` with the `LLVM` impl, `Link`, `Workspace`, `Runtime`, `Suite`, `Fuzz` and others), `platforms/` (Windows x64, Linux x64) and `tests/` (unit tests). It implements language phases 1 to 4. The Odin bootstrap compiler is removed; the git history keeps it.
+- Bootstrap (design document, "Bootstrap"): `bash tools/bootstrap.sh` downloads the pinned release into `build/stage0`. `build/stage0/seam build compiler/Build.sm` builds the compiler into `build/stage1`. `- test` builds and runs the unit tests, `- release` builds an optimized compiler, `- out=<dir>` sets the output directory. The compiler source must build with the pinned release: use a new feature in `compiler/` only after a release has it and the pin moved. The Thor tasks in `.thor/tasks.lua` run these.
+- `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>`, `seam lir <file>`, `seam run <file>` (builds through LLVM and runs the executable) and `seam build <file> -o <path>` (`-build-mode dll|lib` for a shared or static library). Arguments after a lone `-` are `CompileTimeCommandLine` of the build metaprogram. `compiler/modules/Workspace` runs the workspaces and the `#compiler` procedures of the `Compiler` module (`modules/Compiler/Compiler.sm`). Every program loads the modules in `modules/Prelude/` (`Memory`, `Rand`). The capability interfaces `FileSystem`, `Clock`, `Random` and `Net`, and `OSMemory`, are in `modules/`. The VM runs only `#run` code and the test suite. `seam test-suite` runs `tests/run`, `tests/build` (build metaprograms) and `tests/error`. `seam check seam-sketch` must report no errors.
 - `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
-- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the swap and `#run` speed work, then phase 6 and the standard modules through Solver, then the Seam backend (stage E), then phase 7.
+- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the swap (done) and `#run` speed work, then phase 6 and the standard modules through Solver, then the Seam backend (stage E), then phase 7.
 
 ## Layout
 
@@ -30,35 +30,35 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - Record each decision in the "Decided" table. Close the item in "Open" when it is decided. Do not decide an open question without the user.
 - Protect the type rules for interfaces: instance identity for opaque types, shared types identical across instances, no implicit conversions between instances.
 - No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
-- Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, sketches, tests and Seam code in Odin test strings:
+- Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, sketches, tests and Seam code in test strings:
   - CamelCase: types, modules, struct and union members, enum members, generic parameters, module and implementation files.
   - camelCase: procedures, variables, parameters, `@` notes.
   - UPPER_SNAKE_CASE: constants. lower_snake_case: `#` directives.
   - Acronyms stay in upper case (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`) and C names keep their spelling.
 - Sketch code must be correct under the current design: only declared members, correct `#where` gates.
 
-## Compiler (when it starts)
+## Compiler
 
-- Bootstrap compiler in Odin: frontend, Seam IR, IR interpreter for `#run`, LLVM backend through the LLVM C API. Read "Compiler architecture" first.
-- The Seam backend (multi-target machine-code backend: x86-64 first, then ARM64 and others; COFF/ELF/Mach-O, CodeView/DWARF, unwind info; long-term goal to become the only backend) is written only in the self-hosted Seam compiler, after the swap. Do not add it to the Odin compiler.
+- Seam compiler: frontend, Seam IR, VM for `#run`, LLVM backend through the LLVM C API. Read "Compiler architecture" first.
+- The Seam backend (multi-target machine-code backend: x86-64 first, then ARM64 and others; COFF/ELF/Mach-O, CodeView/DWARF, unwind info; long-term goal to become the only backend) comes in stage E.
 - Seam IR has no LLVM or target machine types.
-- `#run` executes only in the interpreter. It never depends on a backend.
+- `#run` executes only in the VM. It never depends on a backend.
 - Use LLVM tools as test oracles: `llvm-mc --show-encoding` for encoder bytes, `llvm-objdump` and `llvm-readobj` for objects.
 - One pinned LLVM version. The LLVM backend links the LLVM C API as a shared library: `LLVM-C.dll` / `LLVM-C.lib` on Windows, `libLLVM-23.so` on Linux.
 
 ### Memory
 
-- Procs that return allocated memory take `allocator := context.allocator` as the last parameter.
-- Pick the allocator from the lifetime of the data. One arena per compiler phase or per work unit. `context.temp_allocator` memory never outlives its scope.
+- Procedures that return allocated memory take `allocator := context.Allocator` as the last parameter.
+- Pick the allocator from the lifetime of the data. One arena per compiler phase or per work unit. Temporary memory never outlives its scope.
 - Debug builds use a tracking allocator. A leak is a bug.
 
 ### Code style
 
-- Use Odin core and vendor library code when it gives the necessary function. Do not write your own version.
+- Use the standard modules (`modules/`) when they give the necessary function. Do not write your own version.
 - In chained conditions, put the fast and likely condition first.
 - Do not be overprotective.
 - 4 spaces indent.
-- Format Odin with Thor: `thor fmt -w <file or dir>`. The settings are in `.thor/odin-formatter.lua`.
+- Format the Odin tools (`tools/`) with Thor: `thor fmt -w <file or dir>`. The settings are in `.thor/odin-formatter.lua`.
 - Comments are short and precise. Describe only the current state of the code. No storytelling.
 - Use `@Tag` comments for todo items: `@Incomplete`, `@Investigate`, `@Bug`, `@Speed`. Add more tags when necessary. Do not use `@Tag` in documentation comments.
 - Every compiler error has a source location and a clear message. Errors that come from user code point at the user code (`#caller_location`).
@@ -66,8 +66,8 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 ## License
 
-- Compiler source (Odin) and compiler tools: Apache License 2.0 (`LICENSE`).
-- Everything else (runtime, standard modules, examples, `seam-sketch/`, docs): zlib (`LICENSE-ZLIB`).
+- Compiler source (`compiler/`, with its runtime module) and compiler tools: Apache License 2.0 (`LICENSE`).
+- Everything else (standard modules, examples, `seam-sketch/`, docs): zlib (`LICENSE-ZLIB`).
 - Third-party code in `vendor/` keeps its own license, in a `LICENSE` file next to it (`vendor/libffi/`: MIT).
 - Put new files in the correct category. Do not copy code from one category into the other without the user.
 
@@ -77,13 +77,13 @@ Before a test is written, list realistic inputs and usages. Test only cases that
 
 ### CI
 
-`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs must pass. The other targets may fail (`docs/plan.md`, "ARM64 and macOS"). The Odin and LLVM versions are in `.github/scripts/`. The Linux jobs install LLVM 23 from apt.llvm.org and the macOS jobs from Homebrew, so their patch version follows the packages. A tag `v*` makes a release.
+`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs build stage 1 with the pinned release, then stage 2 and stage 3; the `.ll` of stage 2 and stage 3 must be identical. Stage 2 runs the unit tests, `test-suite` and `check seam-sketch`. Both jobs must pass. The ARM64 and macOS ports have no job yet (`docs/plan.md`, "Ports: ARM64 and macOS"). The LLVM version is in `.github/scripts/setup-llvm.sh`; the Linux jobs install LLVM 23 from apt.llvm.org, so their patch version follows the packages. A tag `v*` makes a release with the optimized compiler.
 
 ### Linux (WSL)
 
-- The host is Windows. Linux behavior (System V calling convention, System V bitfield layout, `.a` / `.so` libraries, `-l` names) is tested in the WSL distribution `Ubuntu-24.04`. It has the same Odin nightly and clang 23 as the Windows side.
+- The host is Windows. Linux behavior (System V calling convention, System V bitfield layout, `.a` / `.so` libraries, `-l` names) is tested in the WSL distribution `Ubuntu-24.04`. It has clang 23 as the Windows side.
 - Run a command in the repository: `wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- <command>`.
-- Build to `build/linux/` so the Windows build stays: `odin build compiler-bootstrap -collection:seam=. -out:build/linux/seam -debug`. Then run the unit tests and `./build/linux/seam test-suite`.
+- Build to `build/linux/` so the Windows build stays: `bash tools/bootstrap.sh build/linux/stage0` once, then `./build/linux/stage0/seam build compiler/Build.sm - out=build/linux`. Then run the unit tests (`- test out=build/linux/tests`) and `./build/linux/seam test-suite`.
 - Run the Linux tests after a change to the C ABI, the struct or bitfield layout, library lookup, linking, the runtime, the `Thread` module or atomics.
 - Only Linux runs the thread sanitizer: `seam build -sanitize thread`, and the suite markers `// suite: tsan` (no report) and `// suite: tsan-race` (a race report).
 

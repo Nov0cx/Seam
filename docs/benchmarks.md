@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler b
 powershell -ExecutionPolicy Bypass -File .\tools\bench\run_bench.ps1 -Compiler build\bench\stage2r\seam.exe -Jobs 12
 ```
 
-The Odin compiler without Thor:
+The Odin compiler (in the git history before the swap) without Thor:
 
 ```powershell
 odin build compiler-bootstrap -collection:seam=. -out:build/bench/seam.exe -o:speed

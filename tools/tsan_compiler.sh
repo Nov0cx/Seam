@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the compiler with the thread sanitizer and compiles programs with -jobs 8 and small backend
 # batches. Run from the repository root on Linux (WSL: wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- sh tools/tsan_compiler.sh).
-# Needs build/linux/seam (odin build compiler-bootstrap -collection:seam=. -out:build/linux/seam -debug).
+# Needs build/linux/seam (build/linux/stage0/seam build compiler/Build.sm - out=build/linux, after
+# bash tools/bootstrap.sh build/linux/stage0).
 set -e
 mkdir -p build/linux
 ./build/linux/seam build compiler/main_tsan.sm -sanitize thread -module-path compiler/modules -module-path modules -no-warnings -o build/linux/seam_tsan

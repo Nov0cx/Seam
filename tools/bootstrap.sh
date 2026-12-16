@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Downloads the pinned Seam release into <dir> (default build/stage0). It builds compiler/ (design
+# document, "Bootstrap"). Needs the GitHub CLI (gh). Run from the repository root: bash tools/bootstrap.sh [dir]
+set -euo pipefail
+
+tag=v0.2.0
+out="${1:-build/stage0}"
+tmp="$out-download"
+
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)                          asset=seam-linux-x64.tar.gz ;;
+    MINGW*-x86_64 | MSYS*-x86_64)          asset=seam-windows-x64.zip ;;
+    *) echo "no Seam release for $(uname -s)-$(uname -m)"; exit 1 ;;
+esac
+
+rm -rf "$out" "$tmp"
+mkdir -p "$tmp"
+gh release download "$tag" -p "$asset" -D "$tmp"
+case "$asset" in
+    *.zip) unzip -q "$tmp/$asset" -d "$tmp" ;;
+    *)     tar -xzf "$tmp/$asset" -C "$tmp" ;;
+esac
+mv "$tmp/${asset%%.*}" "$out"
+rm -rf "$tmp"
+echo "$out: Seam $tag"

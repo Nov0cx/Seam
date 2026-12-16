@@ -1,61 +1,62 @@
 ---
 name: verify
 description: >-
-  Runs Seam's full verification sweep: compiler build, Odin unit tests,
+  Runs Seam's full verification sweep: compiler build, compiler unit tests,
   test-suite, seam-sketch check, formatting, and Linux WSL checks when needed.
   Use after changing compiler, runtime, or module code and before reporting work as done.
 ---
 
 # Verify
 
-Run these steps in order. Stop at the first failure.
+Run these steps in order. Stop at the first failure. Stage 0 (`build/stage0`, the pinned release) comes from `bash tools/bootstrap.sh`.
 
 ## 1. Build the compiler
 
 ```powershell
-odin build compiler-bootstrap -collection:seam=. -out:build/seam.exe -debug
+build/stage0/seam.exe build compiler/Build.sm
 ```
 
-## 2. Run all Odin unit tests
+The compiler is `build/stage1/seam.exe`. Its debug build prints `warning: N leaked allocation(s)` on a leak.
 
-Run every compiler package that CI runs (`.github/workflows/ci.yml`):
-
-```powershell
-$pkgs = @('compiler-bootstrap','compiler-bootstrap/lexer','compiler-bootstrap/parser','compiler-bootstrap/types','compiler-bootstrap/check','compiler-bootstrap/ir','compiler-bootstrap/lower','compiler-bootstrap/lir','compiler-bootstrap/codegen','compiler-bootstrap/interp','compiler-bootstrap/comptime','compiler-bootstrap/workspace','compiler-bootstrap/llvm','compiler-bootstrap/ffi','compiler-bootstrap/suite','compiler-bootstrap/fuzz')
-foreach ($p in $pkgs) { odin test $p -collection:seam=. -debug; if ($LASTEXITCODE -ne 0) { break } }
-```
-
-To run a single test:
+## 2. Run the compiler unit tests
 
 ```powershell
-odin test compiler-bootstrap/<pkg> -collection:seam=. -debug -define:ODIN_TEST_NAMES=<pkg>.<test_name>
+build/stage1/seam.exe build compiler/Build.sm - test
 ```
 
 ## 3. Run the Seam test suite
 
 ```powershell
-build/seam.exe test-suite
+build/stage1/seam.exe test-suite
 ```
 
-Check the output for `skipping LLVM`. If the LLVM half was skipped, `clang` or LLVM is not available on PATH and the run is incomplete.
+Check the output for `skipping the builds of executables`. If it is there, `clang` or LLVM is not available on PATH and the run is incomplete.
 
 ## 4. Check the sketches
 
 ```powershell
-build/seam.exe check seam-sketch
+build/stage1/seam.exe check seam-sketch
 ```
 
 Must report zero errors.
 
-## 5. Check formatting
+## 5. Self-build
+
+After a change in `compiler/`, the compiler must build itself:
 
 ```powershell
-thor fmt -w compiler-bootstrap tools
+build/stage1/seam.exe build compiler/Build.sm - out=build/stage2
 ```
 
-## 6. Linux (WSL) check when needed
+## 6. Check formatting of Odin tools
 
-If the change touches the C ABI, struct or bitfield layout, library lookup, linking, `runtime/`, `modules/Thread/`, or atomics, also run the `wsl-linux-test` skill.
+```powershell
+thor fmt -w tools
+```
+
+## 7. Linux (WSL) check when needed
+
+If the change touches the C ABI, struct or bitfield layout, library lookup, linking, the runtime (`compiler/modules/Runtime`), `modules/Thread/`, or atomics, also run the `wsl-linux-test` skill.
 
 ## Reporting
 

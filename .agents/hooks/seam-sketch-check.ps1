@@ -46,7 +46,7 @@ if ($rel -notmatch '^seam-sketch/') {
     exit 0
 }
 
-$seamExe = Join-Path $root 'build\seam.exe'
+$seamExe = Join-Path $root 'build\stage1\seam.exe'
 if (-not (Test-Path $seamExe)) {
     Write-Output '{}'
     exit 0

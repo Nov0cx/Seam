@@ -14,7 +14,8 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Topic | Decision |
 | --- | --- |
 | Bootstrap compiler | Odin. Implements language phases 1 to 4 |
-| Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
+| Self-hosting | The compiler moves to Seam after phase 4; at the swap the Odin compiler is removed from the repository |
+| Bootstrap after the swap | A chain of tagged releases: the repository pins one release as stage 0 (`tools/bootstrap.sh`); the compiler source uses a new feature only after a release that has it |
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | `#run` | Runs only in the IR interpreter, never in a backend |
 | Backends | LLVM through the LLVM C API (bootstrap, release, targets not yet in the Seam backend); Seam backend written only in the Seam compiler (x86-64 first, then ARM64 and other targets; long-term goal: become the only backend) |
@@ -56,7 +57,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
                                         └──── #run results, #insert ◄───┘                 (Seam backend: Seam compiler only)
 ```
 
-**Bootstrap packages** (`compiler-bootstrap/`, Odin, Apache 2.0)
+**Bootstrap packages** (`compiler-bootstrap/`, Odin, Apache 2.0; removed at the swap, the git history keeps them)
 
 | Package | Role | State |
 | --- | --- | --- |
@@ -343,10 +344,12 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 ## Stage D: Swap
 
-- [ ] The Seam compiler (`compiler/`) is the only compiler in development
-- [ ] `compiler-bootstrap/` is frozen; it gets only fixes that the bootstrap needs (or is retired once the archived `bootstrap-end` branch and GitHub release provide the bootstrap binary)
-- [ ] Update CI (`.github/workflows/ci.yml`) so the Seam compiler is the primary build, test and release pipeline
-- [ ] Decide the long-term bootstrap path for new checkouts (design document, Open: chain of tagged releases starting from `bootstrap-end` or a checked-in `.ll` build)
+- [x] The Seam compiler (`compiler/`) is the only compiler in development
+- [x] `compiler-bootstrap/` is retired: removed from `master`. The git history keeps it; the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state. `runtime/seam_runtime.c` (used only by `compiler-bootstrap/`) is removed too
+- [x] Update CI (`.github/workflows/ci.yml`) so the Seam compiler is the primary build, test and release pipeline
+  - Jobs `windows-x64` and `linux-x64`: stage 0 builds stage 1, stage 1 builds stage 2 and stage 2 builds stage 3; the `.ll` of stage 2 and stage 3 must be byte-identical (`-keep-ll`). Stage 2 runs the unit tests (`compiler/Build.sm - test`), `test-suite` and `check seam-sketch`, and builds the optimized compiler of the release archive (`seam`, `modules/`, `examples/`, license files). A tag build passes `version=<tag>` to `compiler/Build.sm`, other builds `dev-<commit>`; `seam version` prints it with the host target and the LLVM version
+  - The jobs of the ARM64 and macOS ports are removed: the Seam compiler has no target for them (see "Ports: ARM64 and macOS")
+- [x] Decide the long-term bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.2.0`, whose stage 0 was the Odin compiler of the same commit
 
 ### Improve `#run` speed
 
@@ -479,7 +482,9 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 
 Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. The LLVM backend covers all of them first. The Seam backend starts with x86-64 in stage E and adds ARM64 and other targets later.
 
-Their CI jobs may fail. When all items of a target are done, set `required: true` for its job in `.github/workflows/ci.yml`.
+The Odin compiler had CI jobs for these targets that could fail. The Seam compiler has only the targets Windows x64 and Linux x64 (`compiler/modules/Target`, `compiler/platforms/`), so CI has no job for them now. When all items of a target are done, add a required job for it to `.github/workflows/ci.yml`.
+
+- [ ] Seam compiler: `Target` and platform folder for each target, and a stage 0 for the host of the target (a cross build from x64 or a release archive)
 
 ### ARM64 (Linux and macOS)
 

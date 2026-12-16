@@ -3,23 +3,25 @@ name: wsl-linux-test
 description: >-
   Builds and tests Seam on Linux via WSL (Ubuntu-24.04), including System V ABI,
   linking, test-suite, and ThreadSanitizer (tsan) checks.
-  Use after changing the C ABI, struct or bitfield layout, library lookup, linking, runtime/, Thread, or atomics.
+  Use after changing the C ABI, struct or bitfield layout, library lookup, linking, the runtime (compiler/modules/Runtime), Thread, or atomics.
 ---
 
 # Linux (WSL) test runbook
 
-Linux behavior (System V calling convention, System V bitfield layout, `.a` and `.so` libraries, `-l` names, and ThreadSanitizer) is tested in WSL `Ubuntu-24.04`. Build into `build/linux/` so `build/seam.exe` stays intact.
+Linux behavior (System V calling convention, System V bitfield layout, `.a` and `.so` libraries, `-l` names, and ThreadSanitizer) is tested in WSL `Ubuntu-24.04`. Build into `build/linux/` so the Windows build in `build/stage1/` stays intact.
 
 ## 1. Build the Linux compiler
 
+Stage 0 is the pinned release in `build/linux/stage0`. Download it once with `bash tools/bootstrap.sh build/linux/stage0` in WSL (needs `gh`):
+
 ```powershell
-wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c "mkdir -p build/linux && odin build compiler-bootstrap -collection:seam=. -out:build/linux/seam -debug"
+wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c "./build/linux/stage0/seam build compiler/Build.sm - out=build/linux"
 ```
 
 ## 2. Run Linux unit tests
 
 ```powershell
-wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c 'for p in compiler-bootstrap compiler-bootstrap/{lexer,parser,types,check,ir,lower,lir,codegen,interp,comptime,workspace,llvm,ffi,suite,fuzz}; do echo "=== $p ==="; odin test "$p" -collection:seam=. -debug || exit 1; done'
+wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c "./build/linux/seam build compiler/Build.sm - test out=build/linux/tests"
 ```
 
 ## 3. Run the Linux test suite
@@ -28,7 +30,7 @@ wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c 'for p in compiler-bootstrap com
 wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- ./build/linux/seam test-suite
 ```
 
-Check that the LLVM half is not skipped.
+Check that the suite does not print `skipping the builds of executables`.
 
 ## 4. ThreadSanitizer checks (Linux only)
 
