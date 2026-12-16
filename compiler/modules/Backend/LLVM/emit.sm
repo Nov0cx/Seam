@@ -69,10 +69,20 @@ Emitter :: struct {
     TF32:           TypeRef;
     TF64:           TypeRef;
     TPtr:           TypeRef;
+    ConstI8Zero:    ValueRef;
+    ConstI8One:     ValueRef;
+    ConstI32Zero:   ValueRef;
+    ConstI64Zero:   ValueRef;
+    ConstI64One:    ValueRef;
+    ConstPtrNull:   ValueRef;
+    EmptyDiExpr:    MetadataRef;
+    DerefDiExpr:    MetadataRef;
     AttrKinds:      [ATTR_COUNT] u32;
     FnTypes:        [] TypeRef;           // by LIR.SigRef
     SigAttrs:       [] [] SigAttr;        // by LIR.SigRef
     Globals:        [] ValueRef;
+    PendingGlobals: [..] s64; // globals whose initializers this batch must emit
+    PendingDone:    s64;
     Procs:          [] ValueRef;
     Pause:          ValueRef;
     PauseType:      TypeRef;
@@ -129,6 +139,7 @@ emitModule :: (m: *LIR.Module, opts: Options, tm: TargetMachineRef, arena: *Aren
     e.InlineSps  = HM.create(string, MetadataRef, 8, a);
     e.DiTypes    = HM.create(*Types.Type, MetadataRef, 64, a);
     e.DiNames    = HM.create(string, s64, 16, a);
+    e.PendingGlobals.Allocator = a;
 
     e.Ctx = contextCreate();
     if !e.Names  contextSetDiscardValueNames(e.Ctx, 1);
@@ -150,6 +161,7 @@ emitModule :: (m: *LIR.Module, opts: Options, tm: TargetMachineRef, arena: *Aren
     for p, i: m.Procs {
         if p.Linkage != .Foreign && (plan == null || plan.ProcDefined[i])  emitProc(*e, p, i);
     }
+    if plan != null  drainPendingGlobals(*e);
     if e.DebugEnabled {
         diBuilderFinalize(e.Dib);
         disposeDIBuilder(e.Dib);
@@ -177,6 +189,12 @@ initTypes :: (e: *Emitter) {
     e.TF32  = floatTypeInContext(c);
     e.TF64  = doubleTypeInContext(c);
     e.TPtr  = pointerTypeInContext(c, 0);
+    e.ConstI8Zero  = constInt(e.TI8, 0, 0);
+    e.ConstI8One   = constInt(e.TI8, 1, 0);
+    e.ConstI32Zero = constInt(e.TI32, 0, 0);
+    e.ConstI64Zero = constInt(e.TI64, 0, 0);
+    e.ConstI64One  = constInt(e.TI64, 1, 0);
+    e.ConstPtrNull = constNull(e.TPtr);
     for name, k: ATTR_NAMES {
         e.AttrKinds[k] = getEnumAttributeKindForName(name.Data, cast(u64) name.Count);
     }
@@ -231,73 +249,107 @@ addExtAttrs :: (e: *Emitter, attrs: *[..] SigAttr, index: u32, a: LIR.ParamAttrs
     if (a & .Zeroext) != 0  arrayAdd(attrs, SigAttr.{ index, enumAttr(e, ATTR_ZEROEXT, 0) });
 }
 
-// The function type and the attributes of each signature.
+// The function type and the attributes of signature s, built on first use.
+ensureSig :: (e: *Emitter, s: s64) {
+    if e.FnTypes[s] != null  return;
+    sig := e.M.Sigs[s];
+    withTempMark {
+        params := newArray(sig.Params.Count, TypeRef, TEMP);
+        attrs: [..] SigAttr;
+        attrs.Allocator = TEMP;
+        addExtAttrs(e, *attrs, 0, sig.ResultAttrs);
+        for param, i: sig.Params {
+            params[i] = ty(e, param.Type);
+            idx := cast(u32) (i + 1);
+            a := param.Attrs;
+            if (a & .Noalias) != 0   arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_NOALIAS, 0) });
+            if (a & .Readonly) != 0  arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_READONLY, 0) });
+            if (a & .Sret) != 0 {
+                arrayAdd(*attrs, SigAttr.{ idx, typeAttr(e, ATTR_SRET, bytesType(e, param.MemSize)) });
+                arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_ALIGN, cast(u64) param.MemAlign) });
+            }
+            if (a & .Byval) != 0 {
+                arrayAdd(*attrs, SigAttr.{ idx, typeAttr(e, ATTR_BYVAL, bytesType(e, param.MemSize)) });
+                arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_ALIGN, cast(u64) param.MemAlign) });
+            }
+            // The context is in the dedicated swiftself register (r13 on x86-64).
+            if (a & .Context) != 0  arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_SWIFTSELF, 0) });
+            addExtAttrs(e, *attrs, idx, a);
+        }
+        e.FnTypes[s] = functionType(retType(e, sig.Results), params.Data, cast(u32) params.Count, ifx sig.Variadic then cast(s32) 1 else cast(s32) 0);
+        kept := newArray(attrs.Count, SigAttr, e.Alloc);
+        for x, k: attrs  kept[k] = x;
+        e.SigAttrs[s] = kept;
+    }
+}
+
+// The function type and the attributes of each signature. Batches build signatures on first use.
 declareSigs :: (e: *Emitter) {
     n := e.M.Sigs.Count;
     e.FnTypes  = newArray(n, TypeRef, e.Alloc);
     e.SigAttrs = newArray(n, [] SigAttr, e.Alloc);
-    for sig, s: e.M.Sigs {
-        withTempMark {
-            params := newArray(sig.Params.Count, TypeRef, TEMP);
-            attrs: [..] SigAttr;
-            attrs.Allocator = TEMP;
-            addExtAttrs(e, *attrs, 0, sig.ResultAttrs);
-            for param, i: sig.Params {
-                params[i] = ty(e, param.Type);
-                idx := cast(u32) (i + 1);
-                a := param.Attrs;
-                if (a & .Noalias) != 0   arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_NOALIAS, 0) });
-                if (a & .Readonly) != 0  arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_READONLY, 0) });
-                if (a & .Sret) != 0 {
-                    arrayAdd(*attrs, SigAttr.{ idx, typeAttr(e, ATTR_SRET, bytesType(e, param.MemSize)) });
-                    arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_ALIGN, cast(u64) param.MemAlign) });
-                }
-                if (a & .Byval) != 0 {
-                    arrayAdd(*attrs, SigAttr.{ idx, typeAttr(e, ATTR_BYVAL, bytesType(e, param.MemSize)) });
-                    arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_ALIGN, cast(u64) param.MemAlign) });
-                }
-                // The context is in the dedicated swiftself register (r13 on x86-64).
-                if (a & .Context) != 0  arrayAdd(*attrs, SigAttr.{ idx, enumAttr(e, ATTR_SWIFTSELF, 0) });
-                addExtAttrs(e, *attrs, idx, a);
-            }
-            e.FnTypes[s] = functionType(retType(e, sig.Results), params.Data, cast(u32) params.Count, ifx sig.Variadic then cast(s32) 1 else cast(s32) 0);
-            kept := newArray(attrs.Count, SigAttr, e.Alloc);
-            for x, k: attrs  kept[k] = x;
-            e.SigAttrs[s] = kept;
+    if e.Plan != null  return;
+    for s: 0..<n  ensureSig(e, s);
+}
+
+// Declares global i in the LLVM module on first use and queues its initializer if this batch defines it.
+ensureGlobal :: (e: *Emitter, i: s64) -> ValueRef {
+    if e.Globals[i] != null  return e.Globals[i];
+    g := e.M.Globals[i];
+    v: ValueRef = null;
+    withTempMark {
+        v = addGlobal(e.Mod, globalType(e, g), tempCString(g.Name));
+        if g.Private {
+            setLinkage(v, LINKAGE_PRIVATE);
+            setGlobalConstant(v, 1);
+            setUnnamedAddress(v, UNNAMED_ADDR_GLOBAL);
+        } else if g.Export {
+            setLinkage(v, LINKAGE_EXTERNAL);
+        } else if e.Plan != null {
+            // Another batch can use it: external, not exported from the program.
+            setVisibility(v, VISIBILITY_HIDDEN);
+        } else {
+            setLinkage(v, LINKAGE_INTERNAL);
         }
+        setAlignment(v, cast(u32) g.Align);
+        if g.ThreadLocal  setThreadLocal(v, 1);
+        if g.Section.Count > 0  setSection(v, tempCString(g.Section));
+        e.Globals[i] = v;
     }
+    if e.Plan != null && (g.Private || e.Plan.Index == 0)  arrayAdd(*e.PendingGlobals, i);
+    return v;
 }
 
 declareGlobals :: (e: *Emitter) {
     e.Globals = newArray(e.M.Globals.Count, ValueRef, e.Alloc);
-    for g, i: e.M.Globals {
-        if e.Plan != null && !e.Plan.GlobalNeeded[i]  continue;
+    if e.Plan == null {
+        for i: 0..<e.M.Globals.Count  ensureGlobal(e, i);
+        return;
+    }
+    if e.Plan.Index == 0 {
+        for g, i: e.M.Globals {
+            if !g.Private  ensureGlobal(e, i);
+        }
+    }
+}
+
+drainPendingGlobals :: (e: *Emitter) {
+    for e.PendingDone < e.PendingGlobals.Count {
+        i := e.PendingGlobals[e.PendingDone];
+        e.PendingDone += 1;
         withTempMark {
-            v := addGlobal(e.Mod, globalType(e, g), tempCString(g.Name));
-            if g.Private {
-                setLinkage(v, LINKAGE_PRIVATE);
-                setGlobalConstant(v, 1);
-                setUnnamedAddress(v, UNNAMED_ADDR_GLOBAL);
-            } else if g.Export {
-                setLinkage(v, LINKAGE_EXTERNAL);
-            } else if e.Plan != null {
-                // Another batch can use it: external, not exported from the program.
-                setVisibility(v, VISIBILITY_HIDDEN);
-            } else {
-                setLinkage(v, LINKAGE_INTERNAL);
-            }
-            setAlignment(v, cast(u32) g.Align);
-            if g.ThreadLocal  setThreadLocal(v, 1);
-            if g.Section.Count > 0  setSection(v, tempCString(g.Section));
-            e.Globals[i] = v;
+            setInitializer(e.Globals[i], globalInit(e, e.M.Globals[i]));
         }
     }
 }
 
 // The initializers after all globals and procedures: an initializer can name any of them.
 initGlobals :: (e: *Emitter) {
+    if e.Plan != null {
+        drainPendingGlobals(e);
+        return;
+    }
     for g, i: e.M.Globals {
-        if e.Plan != null && !e.Plan.GlobalDefined[i]  continue;
         withTempMark {
             setInitializer(e.Globals[i], globalInit(e, g));
         }
@@ -362,32 +414,44 @@ applySig :: (e: *Emitter, fn: ValueRef, sig: LIR.SigRef) {
     for a: e.SigAttrs[cast(s64) sig]  addAttributeAtIndex(fn, a.Index, a.Attr);
 }
 
+// Declares procedure i in the LLVM module on first use.
+ensureProc :: (e: *Emitter, i: s64) -> ValueRef {
+    if e.Procs[i] != null  return e.Procs[i];
+    p := e.M.Procs[i];
+    ensureSig(e, cast(s64) p.Sig);
+    fn: ValueRef = null;
+    withTempMark {
+        fn = addFunction(e.Mod, tempCString(p.Name), e.FnTypes[cast(s64) p.Sig]);
+        e.Procs[i] = fn;
+        applySig(e, fn, p.Sig);
+        if p.Cold      addFnAttr(e, fn, ATTR_COLD, 0);
+        if p.Noreturn  addFnAttr(e, fn, ATTR_NORETURN, 0);
+        if p.ColdConv  setFunctionCallConv(fn, CALL_CONV_COLD);
+        if p.Linkage == .Foreign  return fn;
+        if p.Linkage == .Internal {
+            if e.Plan != null  setVisibility(fn, VISIBILITY_HIDDEN);
+            else               setLinkage(fn, LINKAGE_INTERNAL);
+        }
+        if e.Plan != null && !e.Plan.ProcDefined[i]  return fn;
+        // An exported definition of an ELF shared library can be preempted, so it is not dso_local.
+        if p.Linkage == .DllExport  setDLLStorageClass(fn, DLL_EXPORT);
+        addFnAttr(e, fn, ATTR_UWTABLE, 2);
+        if e.Opts.SanitizeThread  addFnAttr(e, fn, ATTR_SANITIZE_THREAD, 0);
+        if e.Opts.NoBuiltins {
+            key :: "no-builtins";
+            addAttributeAtIndex(fn, ATTRIBUTE_FUNCTION_INDEX, createStringAttribute(e.Ctx, key.Data, cast(u32) key.Count, null, 0));
+        }
+    }
+    return fn;
+}
+
 // All procedures first, without bodies: a body or an initializer can name any procedure.
+// Batches declare only the procedures they define here; callees and targets are declared on first use.
 declareProcs :: (e: *Emitter) {
     e.Procs = newArray(e.M.Procs.Count, ValueRef, e.Alloc);
-    for p, i: e.M.Procs {
-        withTempMark {
-            fn := addFunction(e.Mod, tempCString(p.Name), e.FnTypes[cast(s64) p.Sig]);
-            e.Procs[i] = fn;
-            applySig(e, fn, p.Sig);
-            if p.Cold      addFnAttr(e, fn, ATTR_COLD, 0);
-            if p.Noreturn  addFnAttr(e, fn, ATTR_NORETURN, 0);
-            if p.ColdConv  setFunctionCallConv(fn, CALL_CONV_COLD);
-            if p.Linkage == .Foreign  continue;
-            if p.Linkage == .Internal {
-                if e.Plan != null  setVisibility(fn, VISIBILITY_HIDDEN);
-                else               setLinkage(fn, LINKAGE_INTERNAL);
-            }
-            if e.Plan != null && !e.Plan.ProcDefined[i]  continue;
-            // An exported definition of an ELF shared library can be preempted, so it is not dso_local.
-            if p.Linkage == .DllExport  setDLLStorageClass(fn, DLL_EXPORT);
-            addFnAttr(e, fn, ATTR_UWTABLE, 2);
-            if e.Opts.SanitizeThread  addFnAttr(e, fn, ATTR_SANITIZE_THREAD, 0);
-            if e.Opts.NoBuiltins {
-                key :: "no-builtins";
-                addAttributeAtIndex(fn, ATTRIBUTE_FUNCTION_INDEX, createStringAttribute(e.Ctx, key.Data, cast(u32) key.Count, null, 0));
-            }
-        }
+    for i: 0..<e.M.Procs.Count {
+        if e.Plan != null && !e.Plan.ProcDefined[i]  continue;
+        ensureProc(e, i);
     }
 }
 
@@ -420,7 +484,8 @@ emitProc :: (e: *Emitter, p: *LIR.Proc, procIdx: s64) {
             initProcScopes(e);
         }
         for i: 0..<p.Blocks.Count {
-            e.Blocks[i] = appendBasicBlockInContext(e.Ctx, e.Fn, ifx i == 0 then tempCString("entry") else vname(e, "b%", i));
+            bname := ifx i == 0 then (ifx e.Names then tempCString("entry") else noName()) else vname(e, "b%", i);
+            e.Blocks[i] = appendBasicBlockInContext(e.Ctx, e.Fn, bname);
         }
         // The entry block starts with one alloca for each slot.
         positionBuilderAtEnd(e.B, e.Blocks[0]);
@@ -436,19 +501,28 @@ emitProc :: (e: *Emitter, p: *LIR.Proc, procIdx: s64) {
         // A register is defined before its uses when the blocks are built in reverse post-order.
         order := blockOrder(p);
         findConds(e, order);
+        lastHasLoc := false;
+        lastScope  := LIR.NO_SCOPE;
+        lastLo: u32 = 0;
         for bi: order {
             positionBuilderAtEnd(e.B, e.Blocks[bi]);
             for instr: p.Blocks[bi].Instrs {
                 if hasDebug && instr.Scope != LIR.NO_SCOPE {
-                    setCurrentDebugLocation2(e.B, getLoc(e, instr.Span, instr.Scope));
-                } else {
+                    if !lastHasLoc || instr.Scope != lastScope || instr.Span.Lo != lastLo {
+                        setCurrentDebugLocation2(e.B, getLoc(e, instr.Span, instr.Scope));
+                        lastHasLoc = true;
+                        lastScope  = instr.Scope;
+                        lastLo     = instr.Span.Lo;
+                    }
+                } else if lastHasLoc {
                     setCurrentDebugLocation2(e.B, null);
+                    lastHasLoc = false;
                 }
                 term := emitInstr(e, instr);
                 if bi == 0 && term != null  e.EntryTerm = term;
             }
         }
-        setCurrentDebugLocation2(e.B, null);
+        if lastHasLoc  setCurrentDebugLocation2(e.B, null);
         if hasDebug  declareVariables(e, e.EntryTerm);
     }
 }
@@ -809,6 +883,7 @@ emitCall :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
     }
     name := noName();
     if instr.NDst == 1 && (instr.Flags & .MustTail) == 0  name = rname(e, instr.Dst);
+    ensureSig(e, cast(s64) instr.Sig);
     call := buildCall2(e.B, e.FnTypes[cast(s64) instr.Sig], value(e, instr.Args[0], LIR.PTR), args.Data, cast(u32) args.Count, name);
     for a: e.SigAttrs[cast(s64) instr.Sig]  addCallSiteAttribute(call, a.Index, a.Attr);
     if (instr.Flags & .ColdCall) != 0  setInstructionCallConv(call, CALL_CONV_COLD);
@@ -841,8 +916,16 @@ value :: (e: *Emitter, v: LIR.Value, t: LIR.Type) -> ValueRef {
             return getPoison(ty(e, e.P.RegTypes[cast(s64) v.RegVal]));
         case .ConstInt;
             if t.Kind == .Ptr {
-                if v.IntVal == 0  return constNull(e.TPtr);
+                if v.IntVal == 0  return e.ConstPtrNull;
                 return constIntToPtr(constInt(e.TI64, cast(u64) v.IntVal, 0), e.TPtr);
+            }
+            if v.IntVal == 0 {
+                if t.Bits == 64  return e.ConstI64Zero;
+                if t.Bits == 32  return e.ConstI32Zero;
+                if t.Bits == 8   return e.ConstI8Zero;
+            } else if v.IntVal == 1 {
+                if t.Bits == 64  return e.ConstI64One;
+                if t.Bits == 8   return e.ConstI8One;
             }
             // LLVMConstInt does not truncate the value to the width of the type.
             bits := cast(u64) v.IntVal;
@@ -853,9 +936,9 @@ value :: (e: *Emitter, v: LIR.Value, t: LIR.Type) -> ValueRef {
         case .Slot;
             return e.Slots[cast(s64) v.SlotVal];
         case .Global;
-            return e.Globals[cast(s64) v.GlobalVal];
+            return ensureGlobal(e, cast(s64) v.GlobalVal);
         case .ProcRef;
-            return e.Procs[cast(s64) v.ProcVal];
+            return ensureProc(e, cast(s64) v.ProcVal);
     }
     return null;
 }

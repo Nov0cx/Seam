@@ -8,11 +8,9 @@
 // batches in each run.
 
 PartPlan :: struct {
-    Index:         s64;
-    Count:         s64;
-    ProcDefined:   [] bool; // by procedure: this batch defines it
-    GlobalNeeded:  [] bool; // by global: this batch defines or declares it
-    GlobalDefined: [] bool; // by global: this batch defines it, with its initializer
+    Index:       s64;
+    Count:       s64;
+    ProcDefined: [] bool; // by procedure: this batch defines it
 }
 
 // The batches of m, or an empty list when m cannot be split: a symbol name that two procedures or
@@ -23,82 +21,46 @@ planParts :: (m: *LIR.Module, count: s64, allocator: Allocator) -> [] PartPlan {
 
     seen := HM.create(string, bool, m.Procs.Count + 16, allocator);
     for p: m.Procs {
-        if HM.contains(seen, p.Name)  return none;
-        HM.set(seen, p.Name, true);
+        if !HM.set(seen, p.Name, true)  return none;
     }
     for g: m.Globals {
         if g.Private  continue;
-        if HM.contains(seen, g.Name)  return none;
-        HM.set(seen, g.Name, true);
+        if !HM.set(seen, g.Name, true)  return none;
     }
 
     costs := newArray(m.Procs.Count, s64, allocator);
     total: s64 = 0;
     for p, i: m.Procs {
         if p.Linkage == .Foreign  continue;
-        cost: s64 = 1;
+        // Model fixed per-procedure, slot (alloca/CodeView), block and instruction LLVM cost.
+        cost: s64 = 56 + p.Slots.Count * 4 + p.Blocks.Count * 2;
         for b: p.Blocks  cost += b.Instrs.Count;
         costs[i] = cost;
         total += cost;
     }
     if total == 0  return none;
 
-    partOf := newArray(m.Procs.Count, s64, allocator);
-    acc: s64 = 0;
-    for p, i: m.Procs {
-        partOf[i] = -1;
-        if p.Linkage == .Foreign  continue;
-        part := acc * count / total;
-        partOf[i] = ifx part >= count then count - 1 else part;
-        acc += costs[i];
-    }
+    // Keep procedures in module order so each batch shares debug types and local callees.
+    // Batch 0 also defines all non-private globals, so give it an initial cost offset.
+    nonPrivateGlobals: s64 = 0;
+    for g: m.Globals  if !g.Private  nonPrivateGlobals += 1;
+    globalCost := nonPrivateGlobals * 4;
+    total += globalCost;
 
     plans := newArray(count, PartPlan, allocator);
-    stack: [..] s64;
-    stack.Allocator = allocator;
     for k: 0..<count {
         plan := *plans[k];
-        plan.Index         = k;
-        plan.Count         = count;
-        plan.ProcDefined   = newArray(m.Procs.Count, bool, allocator);
-        plan.GlobalNeeded  = newArray(m.Globals.Count, bool, allocator);
-        plan.GlobalDefined = newArray(m.Globals.Count, bool, allocator);
-        stack.Count = 0;
-        for p, i: m.Procs {
-            if partOf[i] != k  continue;
-            plan.ProcDefined[i] = true;
-            for b: p.Blocks {
-                for instr: b.Instrs {
-                    for v: instr.Args  needGlobal(plan, v, *stack);
-                }
-            }
-        }
-        if k == 0 {
-            for g, i: m.Globals {
-                if g.Private  continue;
-                plan.GlobalDefined[i] = true;
-                needGlobal(plan, LIR.valGlobal(cast(LIR.Global) i), *stack);
-            }
-        }
-        // The initializer of each global that this batch defines can name more globals.
-        done: s64 = 0;
-        for done < stack.Count {
-            g := m.Globals[stack[done]];
-            idx := stack[done];
-            done += 1;
-            if g.Private  plan.GlobalDefined[idx] = true;
-            if !plan.GlobalDefined[idx]  continue;
-            for r: g.Relocs  needGlobal(plan, r.Target, *stack);
-        }
+        plan.Index       = k;
+        plan.Count       = count;
+        plan.ProcDefined = newArray(m.Procs.Count, bool, allocator);
+    }
+    acc: s64 = globalCost;
+    for p, i: m.Procs {
+        if p.Linkage == .Foreign  continue;
+        part := acc * count / total;
+        if part >= count  part = count - 1;
+        plans[part].ProcDefined[i] = true;
+        acc += costs[i];
     }
     return plans;
-}
-
-// Marks the global of v as used by the batch and queues it the first time.
-needGlobal :: (plan: *PartPlan, v: LIR.Value, stack: *[..] s64) {
-    if v.Kind != .Global  return;
-    idx := cast(s64) v.GlobalVal;
-    if plan.GlobalNeeded[idx]  return;
-    plan.GlobalNeeded[idx] = true;
-    arrayAdd(stack, idx);
 }

@@ -47,9 +47,9 @@ writeObjects :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: st
         return single, writeObject(m, opts, objectPath, textPath, allocator);
     }
 
-    work := PartWork.{ M = m, Opts = o, Plans = plans, Text = textPath };
+    deferCleanup := o.Cleanup != null && o.Pool != null && o.Pool.Threads.Count > 0;
+    work := PartWork.{ M = m, Opts = o, Plans = plans, Text = textPath, DeferDispose = deferCleanup };
     jobs := newArray(plans.Count + 1, PartResult, HEAP);
-    defer free(jobs.Data, jobs.Count * sizeOf(PartResult), HEAP);
     work.Results = jobs;
     objects := newArray(plans.Count, string, allocator);
     for k: 0..<plans.Count {
@@ -68,9 +68,30 @@ writeObjects :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: st
             o.Times.OptNs  += r.Times.OptNs;
             o.Times.ObjNs  += r.Times.ObjNs;
         }
-        arenaFree(*jobs[k].Arena);
+        if !deferCleanup  arenaFree(*jobs[k].Arena);
     }
-    return objects, Strings.clone(first, allocator);
+    errStr := Strings.clone(first, allocator);
+    if deferCleanup {
+        // Dispose on at most 2 background threads so freeing LLVM memory does not contend with the linker.
+        workers := ifx plans.Count >= 4 then cast(s64) 2 else cast(s64) 1;
+        state := new(CleanupState, HEAP);
+        state.Results = jobs;
+        state.Ranges  = newArray(workers, DisposeRange, HEAP);
+        cjobs := newArray(workers, Jobs.Job, HEAP);
+        o.Cleanup.Pool = o.Pool;
+        o.Cleanup.Jobs = cjobs;
+        o.Cleanup.Data = state;
+        o.Cleanup.Free = freeCleanupState;
+        for w: 0..<workers {
+            lo := w * plans.Count / workers;
+            hi := (w + 1) * plans.Count / workers;
+            state.Ranges[w] = .{ Results = jobs, Lo = lo, Hi = hi };
+            Jobs.submit(o.Pool, *o.Cleanup.Group, *cjobs[w], disposeRangeJob, *state.Ranges[w]);
+        }
+    } else {
+        free(jobs.Data, jobs.Count * sizeOf(PartResult), HEAP);
+    }
+    return objects, errStr;
 }
 
 moduleText :: (m: *LIR.Module, opts: Options, allocator := context.Allocator) -> string, bool {
@@ -88,18 +109,54 @@ moduleText :: (m: *LIR.Module, opts: Options, allocator := context.Allocator) ->
 #scope_file
 
 PartResult :: struct {
-    Path:  string;
-    Err:   string;   // in Arena
-    Times: Times;
-    Arena: Arena;
+    Path:      string;
+    Err:       string;   // in Arena
+    Times:     Times;
+    Arena:     Arena;
+    EmitArena: Arena;
+    HasEmit:   bool;
+    Em:        Emitted;
+    Tm:        TargetMachineRef;
+}
+
+DisposeRange :: struct {
+    Results: [] PartResult;
+    Lo:      s64;
+    Hi:      s64;
+}
+
+CleanupState :: struct {
+    Results: [] PartResult;
+    Ranges:  [] DisposeRange;
+}
+
+disposeRangeJob :: (data: *void) {
+    rg := cast(*DisposeRange) data;
+    for k: rg.Lo..<rg.Hi {
+        r := *rg.Results[k];
+        disposeEmitted(r.Em);
+        if r.HasEmit  arenaFree(*r.EmitArena);
+        if r.Tm != null  disposeTargetMachine(r.Tm);
+        arenaFree(*r.Arena);
+    }
+}
+
+freeCleanupState :: (data: *void) {
+    st := cast(*CleanupState) data;
+    // The extra slot (for -keep-ll text job) is freed here if used.
+    if st.Results.Count > 0  arenaFree(*st.Results[st.Results.Count - 1].Arena);
+    free(st.Ranges.Data, st.Ranges.Count * sizeOf(DisposeRange), HEAP);
+    free(st.Results.Data, st.Results.Count * sizeOf(PartResult), HEAP);
+    free(st, sizeOf(CleanupState), HEAP);
 }
 
 PartWork :: struct {
-    M:       *LIR.Module;
-    Opts:    Options;
-    Plans:   [] PartPlan;
-    Text:    string;
-    Results: [] PartResult;
+    M:            *LIR.Module;
+    Opts:         Options;
+    Plans:        [] PartPlan;
+    Text:         string;
+    DeferDispose: bool;
+    Results:      [] PartResult;
 }
 
 // Job k < Plans.Count builds the object file of batch k. The job after them writes the text.
@@ -111,7 +168,7 @@ partRun :: (k: s64, data: *void) {
     opts := w.Opts;
     opts.Times = *r.Times;
     withTempMark {
-        if k < w.Plans.Count  r.Err = writeObjectTemp(w.M, opts, r.Path, "", *w.Plans[k], a);
+        if k < w.Plans.Count  r.Err = writeObjectTemp(w.M, opts, r.Path, "", *w.Plans[k], a, ifx w.DeferDispose then r else null);
         else                  r.Err = writeTextTemp(w.M, opts, w.Text, a);
     }
 }
@@ -197,8 +254,10 @@ verifyEmitted :: (em: Emitted, allocator: Allocator) -> string {
     return "";
 }
 
-// The LLVM pass pipeline of the build: the default O0 or O2 pipeline, then the thread sanitizer.
+// The LLVM pass pipeline of the build: the default O2 pipeline, then the thread sanitizer.
+// At O0 without the thread sanitizer, LLVM has no passes that Seam IR needs.
 runPipeline :: (em: Emitted, tm: TargetMachineRef, opts: Options, allocator: Allocator) -> string {
+    if !opts.Release && !opts.SanitizeThread  return "";
     passes := ifx opts.Release then "default<O2>" else "default<O0>";
     if opts.SanitizeThread {
         passes = ifx opts.Release then "default<O2>,tsan-module,function(tsan)" else "default<O0>,tsan-module,function(tsan)";
@@ -215,19 +274,26 @@ runPipeline :: (em: Emitted, tm: TargetMachineRef, opts: Options, allocator: All
     return "";
 }
 
-writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, plan: *PartPlan, allocator: Allocator) -> string {
+writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, plan: *PartPlan, allocator: Allocator, deferOut: *PartResult = null) -> string {
     pic := opts.Target.SDK.ABI.PICByDefault;
     tm, tmErr := createMachine(opts, pic, allocator);
     if tm == null  return tmErr;
-    defer disposeTargetMachine(tm);
+    handedOff := false;
+    defer if !handedOff  disposeTargetMachine(tm);
 
-    arena: Arena;
-    arenaInit(*arena, 64 * KiB);
-    defer arenaFree(*arena);
+    localArena: Arena;
+    arenaPtr: *Arena = *localArena;
+    if deferOut != null {
+        arenaPtr = *deferOut.EmitArena;
+        deferOut.HasEmit = true;
+    }
+    arenaInit(arenaPtr, 64 * KiB, ifx deferOut != null then HEAP else context.Allocator);
+    defer if !handedOff && deferOut == null  arenaFree(*localArena);
+
     times := opts.Times;
     mark: s64 = ifx times != null then OSClock.now() else 0;
-    em := emitModule(m, opts, tm, *arena, plan);
-    defer disposeEmitted(em);
+    em := emitModule(m, opts, tm, arenaPtr, plan);
+    defer if !handedOff  disposeEmitted(em);
     if times != null {
         now := OSClock.now();
         times.EmitNs += now - mark;
@@ -259,6 +325,11 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
         return aprint(allocator, "cannot write '%': %", objectPath, takeMessage(msg, TEMP));
     }
     if times != null  times.ObjNs += OSClock.now() - mark;
+    if deferOut != null {
+        deferOut.Em = em;
+        deferOut.Tm = tm;
+        handedOff = true;
+    }
     return "";
 }
 
