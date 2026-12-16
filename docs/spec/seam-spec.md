@@ -1,6 +1,6 @@
 # Seam Language Specification
 
-Version 0.4 (Bootstrap Phases 1 to 4)
+Version 0.5 (Phases 1 to 4)
 
 ## 1. Overview and Scope
 
@@ -13,7 +13,7 @@ This specification defines the Seam language implemented in Phases 1 to 4 of the
 - No hidden allocations and no hidden control flow.
 - No classes, no per-object vtables, and no closures.
 - Zero initialization of all variables and omitted fields.
-- Compile-time `#run` code runs in the IR interpreter, independent of any machine-code backend.
+- Compile-time `#run` code runs in the compile-time VM, independent of any machine-code backend.
 
 ## 2. Lexical Structure
 
@@ -226,14 +226,14 @@ Binary operators are left-associative.
 ### Arithmetic, Division, and Shifts
 
 - Integer `+`, `-`, `*`, and unary `-` wrap at the type width (two's complement).
-- Integer division and remainder by zero trap in all builds (debug, release, and interpreter).
-- Signed `MIN / -1` wraps to `MIN`, and `MIN % -1` evaluates to `0` in all builds and the interpreter.
+- Integer division and remainder by zero trap in all builds (debug, release, and the VM).
+- Signed `MIN / -1` wraps to `MIN`, and `MIN % -1` evaluates to `0` in all builds and the VM.
 - A constant shift count outside `0..<bits` is a compile error.
-- A runtime shift count `< 0` or `>= bits` traps in debug builds and the interpreter; release builds mask the count with `count & (bits - 1)`.
+- A runtime shift count `< 0` or `>= bits` traps in debug builds and the VM; release builds mask the count with `count & (bits - 1)`.
 
 ### Bounds Checks and `.Count`
 
-Indexing an array, slice, or string checks `0 <= i && i < count` at runtime in debug builds and the interpreter, trapping on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks on a procedure, block, or statement in all modes.
+Indexing an array, slice, or string checks `0 <= i && i < count` at runtime in debug builds and the VM, trapping on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks on a procedure, block, or statement in all modes.
 
 On a fixed array `[N] T`, `a.Count` is a compile-time constant `N` if `a` has no side effects; otherwise `a` is evaluated and `a.Count` yields `N` as `s64`.
 
@@ -326,7 +326,7 @@ add :: (a: s32, b: s32 = 1) -> sum: s32 {
 - `#force_inline` on a procedure or call site inlines direct non-recursive calls even in debug builds.
 - `#cold` marks a procedure as unlikely to execute (uses `coldcc` / `preserve_most`). Cannot be combined with `#force_inline`.
 - `#likely` and `#unlikely` annotate `if` conditions and `case` labels.
-- `return #tail f(args);` enforces a guaranteed tail call (LLVM `musttail`, interpreter frame reuse) when ABI and lifetime rules are satisfied.
+- `return #tail f(args);` enforces a guaranteed tail call (LLVM `musttail`, VM frame reuse) when ABI and lifetime rules are satisfied.
 
 ### Procedure Overloading
 
@@ -393,14 +393,14 @@ Standard allocators in `modules/Prelude/Memory`:
 - Built-in constant `OS` of type `OperatingSystem :: enum { Windows; Linux; MacOS; }`.
 - `#thread_local` declares thread-local global variables.
 - `Thread` module provides OS threads (`threadCreate`, `threadJoin`, `threadSleep`, `currentThreadId`), `Mutex`, `Condition`, `Semaphore`, and `Once`. A new thread inherits a copy of its parent's `Context` with a fresh `ThreadIndex`, its own `TemporaryStorage`, and a jumped `RandomState`.
-- Starting threads inside `#run` is a compile-time/interpreter error.
+- Starting threads inside `#run` is a compile-time error.
 - Atomic `#intrinsic` procedures in `Thread` (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchangeStrong`, `atomicCompareExchangeWeak`, `atomicAdd`, `atomicSub`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicNand`, `atomicMin`, `atomicMax`, `atomicFence`, `cpuRelax`) accept a compile-time constant `MemoryOrder` (`.Relaxed`, `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`).
 
 ## 12. Compile-Time Execution and Metaprogramming
 
 ### `#run` and `#compile_time`
 
-- `#run expr`, `#run -> T { ... }`, and `#run { ... }` execute in the IR interpreter during typechecking.
+- `#run expr`, `#run -> T { ... }`, and `#run { ... }` execute in the compile-time VM during typechecking. The VM runs bytecode made from Seam IR.
 - Constant results are baked into the binary as constants or relocated global data.
 - `#compile_time` marks procedures that exist only during compilation and cannot be called at runtime.
 - `#assert cond;` evaluates `cond` at compile time and fails compilation if false.
@@ -533,6 +533,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 
 ### Compiler CLI (`seam`)
 
+- `seam version`: print the version of the compiler, its host target and the LLVM version.
 - `seam tokens <file>`: dump lexer tokens.
 - `seam parse <file>`: dump parsed AST.
 - `seam check <file|dir>`: parse all `.sm` and `.smi` files.
@@ -542,9 +543,10 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 - `seam expand <file>`: print source after `#insert`, macros, and generated interfaces.
 - `seam explain-call <file> <name>`: explain overload resolution for calls to `<name>`.
 - `seam run <file>`: compile with LLVM and execute.
-- `seam build <file> [-o <path>] [-release] [-build-mode exe|dll|lib] [-module-path <dir>] [-trace-run] [-profile-run] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram.
+- `seam build <file> [-o <path>] [-release] [-O0] [-build-mode exe|dll|lib] [-module-path <dir>] [-library-path <dir>] [-clang <path>] [-keep-ll] [-sanitize thread] [-jobs <N>] [-no-cache] [-trace-run] [-profile-run] [-timings] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram. `-sanitize thread` is available only on Linux.
 - `seam test-suite`: run `tests/run`, `tests/build`, and `tests/error`.
-- `seam fuzz`: differential fuzzer comparing the IR interpreter and LLVM backend.
+- `seam clean-cache`: remove the cache of object files and `#run` results.
+- `seam fuzz`: differential fuzzer comparing the VM with debug and release builds of the LLVM backend.
 
 ## 18. Formal Language Definition
 
@@ -926,14 +928,14 @@ Let `w = width(τ)` in bits:
 
 - **Integer `+`, `-`, `*`, unary `-`:** computed modulo `2^w` in two's complement.
 - **Integer `/` and `%`:**
-  - If `b = 0`: `Trap("division by zero")` in debug, release, and interpreter.
+  - If `b = 0`: `Trap("division by zero")` in debug, release, and the VM.
   - If signed and `a = -2^(w-1)` and `b = -1`: `a / b ↦ -2^(w-1)` and `a % b ↦ 0` in all modes.
 - **Shifts `a << k`, `a >> k`:**
-  - In debug builds and interpreter: if `k < 0` or `k ≥ w`, `Trap("shift out of range")`.
+  - In debug builds and the VM: if `k < 0` or `k ≥ w`, `Trap("shift out of range")`.
   - In release builds: effective shift count is `k & (w - 1)`.
   - `>>` is arithmetic (sign-extending) for signed types and logical (zero-filling) for unsigned types.
 - **Indexing `a[i]` (array, slice, string of length `n`):**
-  - In debug builds and interpreter (unless `#no_bounds_check`): if `i < 0` or `i ≥ n`, `Trap("index out of bounds")`.
+  - In debug builds and the VM (unless `#no_bounds_check`): if `i < 0` or `i ≥ n`, `Trap("index out of bounds")`.
   - In release builds (or under `#no_bounds_check`): no runtime check is emitted.
 
 #### Scope Exit, `defer`, `errdefer`, and `#tail`
@@ -946,7 +948,7 @@ Each lexical block maintains a LIFO stack of deferred actions `(stmt, is_err)`.
 
 #### Compile-Time Staging (`#run`)
 
-A `#run` expression lowers the reachable subgraph of procedures and globals to Seam IR and executes it in the IR interpreter with a fresh machine `⟨σ_ct, κ_ct, ρ_ct⟩` subject to step and memory limits:
+A `#run` expression lowers the reachable subgraph of procedures and globals to Seam IR and executes it in the compile-time VM with a fresh machine `⟨σ_ct, κ_ct, ρ_ct⟩` subject to step and memory limits:
 
 - Allocations through `context.Allocator` and `TEMP` live in `σ_ct`.
 - If `#run` returns a value `v : τ`, pointers reachable from `v` into `σ_ct` are serialized into relocated constant data globals in the target module.
