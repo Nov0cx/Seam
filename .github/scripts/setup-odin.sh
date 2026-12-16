@@ -22,7 +22,8 @@ mkdir -p "$temp/odin"
 cd "$temp"
 gh release download "$version" -R odin-lang/Odin -p "$asset"
 case "$asset" in
-    *.zip)    unzip -q "$asset" -d odin ;;
+    # The Windows runners have 7z and no unzip.
+    *.zip)    7z x -bso0 "$asset" -oodin ;;
     *.tar.gz) tar -xzf "$asset" -C odin ;;
 esac
 rm "$asset"
