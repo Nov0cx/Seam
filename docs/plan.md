@@ -345,35 +345,30 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [ ] Update CI (`.github/workflows/ci.yml`) so the Seam compiler is the primary build, test and release pipeline
 - [ ] Decide the long-term bootstrap path for new checkouts (design document, Open: chain of tagged releases starting from `bootstrap-end` or a checked-in `.ll` build)
 
-## Stage E: Seam backend (Seam compiler only)
+### Improve `#run` speed
 
-Goal: the compiler builds itself with the Seam backend (x86-64 first). All tests pass on both backends.
+Run after the swap, before stage F. Measure with `#run` benchmarks (many small `#run` / `#modify` blocks and heavy compute loops) before and after each change.
 
-- [ ] The Seam backend reads the Lowered IR (design document, "IR layers"), ported to Seam in stage C
-- [ ] `Seam` impl of `Backend.smi`, structured with shared codegen, object and debug writers and per-architecture target encoders (x86-64 in stage E; ARM64 and others later)
-- [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Lowered IR
-- [ ] x86-64 encoder; bytes checked against `llvm-mc --show-encoding`
-- [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
-- [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
-- [ ] Unwind info: `.pdata` / `.xdata` and `.eh_frame`
-- [ ] Assembly text output for reading and diffs against the LLVM path
-- [ ] Link with `link.exe`, `lld-link` or `ld`
-- [ ] Differential fuzzing compares the VM, the LLVM build and the Seam backend
-
-Long term (after stage E, toward replacing LLVM as the only backend):
-
-- [ ] ARM64 target encoder (AArch64) and Mach-O object writer; other architectures as needed
-- [ ] Optimization passes and release-grade register allocation so the Seam backend covers release builds and removes the LLVM dependency
-- [ ] Optional baseline JIT for hot `#run` procedures reusing the Seam backend encoders (x86-64, later ARM64), keeping all `#run` safety checks and safepoint limits, with the bytecode VM as the portable default and fallback
-- [ ] Own linker in the Seam compiler, so `seam build` needs no `link.exe`, `lld-link` or `ld`:
-  - [ ] Link one Seam object and the runtime object into a PE/COFF executable (Windows) and an ELF executable (Linux), with imports from system DLLs and shared libraries (`kernel32`, `libc`); check with `llvm-readobj` and run the output
-  - [ ] Multiple objects, static libraries (`.lib`, `.a`), DLL and `.so` output, PDB and DWARF pass-through
-  - [ ] Mach-O executables when the Mach-O object writer exists
-- [ ] Replace `libffi` for `#run` `#foreign` calls with a native Seam ABI call thunk built on the Seam backend encoders, removing the last C library dependency from the compiler binary on Windows and Linux once LLVM is removed
+- [ ] Add `#run` benchmarks covering both workloads: many small `#run` / `#modify` / `#insert` blocks (startup and lowering bound) and heavy compute `#run` loops (VM execution bound); record baseline numbers in `docs/benchmarks.md`
+- [ ] Reuse comptime state across `#run` and `#modify` calls in a workspace (`compiler/modules/Comptime/`, `compiler/modules/Lower/`, `compiler/modules/VM/`):
+  - [ ] Keep one persistent `IR.Module` and `VM.Program` per workspace so shared helper procedures (`Core`, `Strings`, `Memory`, `Math`) are lowered to Seam IR and bytecode once instead of on every `#run`
+  - [ ] Reuse the VM `Stack` and `Data` virtual arenas instead of reserving and releasing `4 GiB` + `64 GiB` of virtual memory per `#run`
+  - [ ] Keep `#run` isolation by resetting mutable globals from an initial snapshot and keeping read-only string constants in place
+  - [ ] Replace the linear scan in `VM.regionOf` with binary search over sorted global and string address ranges so result serialization scales with module size
+- [ ] Reduce per-call frame overhead and bytecode count in `compiler/modules/VM/`:
+  - [ ] Stop copying `ProcCode.Consts` into every call frame in `pushFrame`: read constants from `ProcCode.Consts` directly or encode small constants as inline immediates
+  - [ ] Zero only declared frame slots that can be read before write instead of zeroing the entire frame body on every call
+  - [ ] Compact frames by reusing dead scalar register and temporary aggregate offsets during bytecode lowering so hot frames stay in L1 cache
+  - [ ] Fold constant `FieldAddr` and `IndexAddr` offsets into `LoadU8..Load64` and `Store8..Store64` (the offset operand already exists and is currently always `0`)
+  - [ ] Coalesce redundant slot `Mov` instructions (`Load`/`Store` to frame slots) and fuse hot compare-and-branch pairs (`BrLtS64`, `BrLeS64`, `BrEqI`, `BrNeI`) and small-immediate arithmetic (`AddImm64`, `SubImm64`)
+- [ ] Speed up VM dispatch and hot operations (`compiler/modules/VM/exec.sm`, `machine.sm`):
+  - [ ] Benchmark direct-threaded bytecode (pre-resolved handler pointers in the instruction stream) against the current table-indexed `#tail` dispatch and adopt the faster form
+  - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments
+  - [ ] Add VM builtin fast paths for hot byte loops (`copyBytes`, `zeroBytes`, `compareBytes`)
 
 ## Stage F: Language phases 5 to 7 (Seam compiler)
 
-Each feature is tested on both backends.
+Phases 5 and 6 and the standard modules run on the LLVM backend first. Stage E adds the Seam backend after the Solver module, and phase 7 follows stage E.
 
 ### Native heap allocator (standard modules)
 
@@ -418,8 +413,8 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Portable `Simd` standard module: shuffles, blends, horizontal reductions, masked load and store, FMA, conversions
 - [ ] Target intrinsics module (`x86_64` SSE2, SSE4.1, AVX, AVX2 and FMA, gated with `#if`)
 - [ ] LLVM backend: vector types, vector instructions and target intrinsics
-- [ ] Seam backend: XMM/YMM register allocation, SSE/AVX instruction selection and encoding for x86-64 (checked against `llvm-mc --show-encoding`), later ARM64 NEON
-- [ ] Tests across the VM, LLVM and Seam backends
+- [ ] Seam backend (in stage E): XMM/YMM register allocation, SSE/AVX instruction selection and encoding for x86-64 (checked against `llvm-mc --show-encoding`), later ARM64 NEON
+- [ ] Tests across the VM, LLVM and (in stage E) Seam backends
 
 ### More modules
 
@@ -451,7 +446,33 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Memory rules: procedures that allocate take `allocator := context.Allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
 - [ ] Tests: residual checks, singular and ill-conditioned matrices, non-square systems, and comparison against reference results
 
-### Phase 7: Ecosystem
+## Stage E: Seam backend (Seam compiler only)
+
+Goal: the compiler builds itself with the Seam backend (x86-64 first). All tests (phases 1 to 6 and SIMD) pass on both backends.
+
+- [ ] The Seam backend reads the Lowered IR (design document, "IR layers"), ported to Seam in stage C
+- [ ] `Seam` impl of `Backend.smi`, structured with shared codegen, object and debug writers and per-architecture target encoders (x86-64 in stage E; ARM64 and others later)
+- [ ] Instruction selection, block layout from branch weights and `#cold` (likely path falls through, unlikely blocks at the end), and a simple register allocator from Lowered IR
+- [ ] x86-64 encoder; bytes checked against `llvm-mc --show-encoding`
+- [ ] COFF objects (Windows) and ELF objects (Linux); checked with `llvm-objdump` and `llvm-readobj`
+- [ ] Line info, then locals and types: CodeView (`.debug$S`, `.debug$T`) and DWARF
+- [ ] Unwind info: `.pdata` / `.xdata` and `.eh_frame`
+- [ ] Assembly text output for reading and diffs against the LLVM path
+- [ ] Link with `link.exe`, `lld-link` or `ld`
+- [ ] Differential fuzzing compares the VM, the LLVM build and the Seam backend
+
+Long term (after stage E, toward replacing LLVM as the only backend):
+
+- [ ] ARM64 target encoder (AArch64) and Mach-O object writer; other architectures as needed
+- [ ] Optimization passes and release-grade register allocation so the Seam backend covers release builds and removes the LLVM dependency
+- [ ] Optional baseline JIT for hot `#run` procedures reusing the Seam backend encoders (x86-64, later ARM64), keeping all `#run` safety checks and safepoint limits, with the bytecode VM as the portable default and fallback
+- [ ] Own linker in the Seam compiler, so `seam build` needs no `link.exe`, `lld-link` or `ld`:
+  - [ ] Link one Seam object and the runtime object into a PE/COFF executable (Windows) and an ELF executable (Linux), with imports from system DLLs and shared libraries (`kernel32`, `libc`); check with `llvm-readobj` and run the output
+  - [ ] Multiple objects, static libraries (`.lib`, `.a`), DLL and `.so` output, PDB and DWARF pass-through
+  - [ ] Mach-O executables when the Mach-O object writer exists
+- [ ] Replace `libffi` for `#run` `#foreign` calls with a native Seam ABI call thunk built on the Seam backend encoders, removing the last C library dependency from the compiler binary on Windows and Linux once LLVM is removed
+
+## Stage F (Phase 7): Ecosystem
 
 - [ ] C header parser: `cBindings` with layout asserts
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)

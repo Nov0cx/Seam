@@ -51,15 +51,16 @@ The language phases say what Seam has. The compiler stages say which compiler im
 | A. Base | Odin | Lexer, parser, diagnostics, Seam IR, IR interpreter, LLVM backend (LLVM C API, with debug metadata), test runner | A small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info. |
 | B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
 | C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
-| D. Swap | Seam | The Seam compiler becomes the only compiler in development. The Odin compiler is frozen and gets only fixes that the bootstrap needs. | New compiler work goes into the Seam compiler only |
-| E. Seam backend | Seam | Multi-target backend framework, x86-64 encoder first, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the Seam backend (x86-64). All tests pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
-| F. Phases 5 to 7 | Seam | Language phases 5 to 7 | Each phase as in the table above, tested on both backends |
+| D. Swap | Seam | The Seam compiler becomes the only compiler in development. The Odin compiler is frozen and gets only fixes that the bootstrap needs. Improve `#run` speed in the VM and comptime host. | New compiler work goes into the Seam compiler only |
+| F. Phases 5 and 6, standard modules | Seam | Native heap allocator, language phases 5 and 6, SIMD, Shaders and Solver modules | Each feature passes on the LLVM backend |
+| E. Seam backend | Seam | Multi-target backend framework, x86-64 encoder first, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the Seam backend (x86-64). All tests (phases 1 to 6 and SIMD) pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
+| F (Phase 7). Ecosystem | Seam | Language phase 7 (C header parser, formatter, LSP, debugger, docs, build ecosystem) | Phase 7 features pass on both backends |
 
 **Notes**
 
 - The IR interpreter comes in stage A, before stage B needs it for `#run`. It is also the first test oracle for the LLVM backend.
 - Until the Seam backend exists, debug builds use the LLVM backend at `-O0`. The LLVM backend writes debug metadata from stage A, so the bootstrap compiler output can be debugged.
-- The Seam backend comes before phases 5 to 7, so that work gets fast debug builds and every new feature is tested on both backends from the start.
+- Stage E (the Seam backend) comes after the Solver module and before phase 7. Until stage E, phases 5 and 6 and the standard modules run on the LLVM backend, and stage E tests all of them on both backends.
 - The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `LLVM` impl. Stage E adds the `Seam` impl. The compiler is then a user of its own main feature.
 - Long term, the Seam backend adds ARM64, other targets and optimization passes, with the goal to replace LLVM and become the only backend.
 
@@ -1811,7 +1812,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
 | Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
-| Seam backend | Multi-target machine-code backend (`Seam` impl of `Backend.smi`), written after the swap in the self-hosted compiler; stage E implements x86-64 first, phases 5 to 7 follow it; later adds ARM64, other targets and optimization passes with the long-term goal to replace LLVM and become the only backend (updated 2026-12-06) |
+| Seam backend | Multi-target machine-code backend (`Seam` impl of `Backend.smi`), written in the self-hosted compiler after the Solver module and before phase 7; stage E implements x86-64 first and tests phases 1 to 6 and SIMD on both backends; later adds ARM64, other targets and optimization passes with the long-term goal to replace LLVM and become the only backend (updated 2026-12-16) |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
