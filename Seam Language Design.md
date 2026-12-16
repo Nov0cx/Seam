@@ -49,7 +49,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 | A. Base | Odin | Lexer, parser, diagnostics, Seam IR, IR interpreter, LLVM backend (LLVM C API, with debug metadata), test runner | A small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info. |
 | B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
 | C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
-| D. Swap | Seam | The Seam compiler becomes the only compiler in development. The Odin compiler is frozen and gets only fixes that the bootstrap needs. Improve `#run` speed in the VM and comptime host. | New compiler work goes into the Seam compiler only |
+| D. Swap | Seam | The Seam compiler becomes the only compiler. The Odin compiler is removed from the repository (see "Bootstrap"). CI builds, tests and releases the Seam compiler. Improve `#run` speed in the VM and comptime host. | New compiler work goes into the Seam compiler only |
 | F. Phase 6, standard modules | Seam | Native heap allocator, language phase 6, SIMD, Shaders and Solver modules | Each feature passes on the LLVM backend |
 | E. Seam backend | Seam | Multi-target backend framework, x86-64 encoder first, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the Seam backend (x86-64). All tests (phases 1 to 4, 6 and SIMD) pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
 | F (Phase 7). Ecosystem | Seam | Language phase 7 (C header parser, formatter, LSP, debugger, docs, build ecosystem) | Phase 7 features pass on both backends |
@@ -62,9 +62,18 @@ The language phases say what Seam has. The compiler stages say which compiler im
 - The self-hosted compiler declares its backend as an interface (`Backend.smi`) with an `LLVM` impl. Stage E adds the `Seam` impl. The compiler is then a user of its own main feature.
 - Long term, the Seam backend adds ARM64, other targets and optimization passes, with the goal to replace LLVM and become the only backend.
 
+### Bootstrap
+
+After the swap, a chain of tagged releases builds the compiler. There is no Odin compiler and no generated compiler source in the repository.
+
+- Each release (tag `v*`) contains the Seam compiler of its commit: stage 0 builds stage 1, stage 1 builds stage 2, and stage 2 builds the optimized compiler of the release.
+- The repository pins one release as stage 0 (`tools/bootstrap.sh`). CI and new checkouts download it and build `compiler/` with it.
+- `compiler/` builds with the pinned release. A compiler change that uses a new language feature or a new `Compiler` module procedure in the compiler source has three steps: add the feature, tag a release, move the pin to the release. Then the compiler source can use the feature.
+- The chain starts at `v0.2.0`. Its stage 0 was the Odin compiler of the same commit. The git history keeps the Odin compiler (`compiler-bootstrap/`), and the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state of it.
+
 ## Compiler architecture
 
-The bootstrap compiler is written in Odin. The self-hosted compiler that replaces it is written in Seam (see "Compiler stages"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, the Seam backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The backends read it through the Lowered IR (see "IR layers"). The bootstrap compiler has only the interpreter and the LLVM backend. The Seam backend is written after the swap, in the self-hosted compiler.
+The bootstrap compiler was written in Odin. The self-hosted compiler that replaced it is written in Seam (see "Compiler stages" and "Bootstrap"). In both, the frontend lowers to a Seam-specific intermediate representation (Seam IR). That IR has three consumers: an interpreter for `#run`, the Seam backend, and an LLVM backend that builds LLVM IR through the LLVM C API. The backends read it through the Lowered IR (see "IR layers"). The bootstrap compiler had only the interpreter and the LLVM backend. The Seam backend is written after the swap, in the self-hosted compiler.
 
 &#91;embedded content: compiler pipeline · one IR, three consumers\]
 
@@ -1740,7 +1749,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
-| Self-hosting | The compiler moves to Seam after phase 4; the Odin compiler is then frozen |
+| Self-hosting | The compiler moves to Seam after phase 4; at the swap the Odin compiler is removed from the repository (updated 2026-12-16) |
+| Bootstrap after the swap | A chain of tagged releases: the repository pins one release as stage 0, each release contains the Seam compiler of its commit, and the compiler source uses a new feature only after a release that has it; no checked-in `.ll` build (decided 2026-12-16) |
 | Seam backend | Multi-target machine-code backend (`Seam` impl of `Backend.smi`), written in the self-hosted compiler after the Solver module and before phase 7; stage E implements x86-64 first and tests phases 1 to 4, 6 and SIMD on both backends; later adds ARM64, other targets and optimization passes with the long-term goal to replace LLVM and become the only backend (updated 2026-12-16) |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
@@ -1809,5 +1819,4 @@ The forms differ when the interface changes: a changed signature is a compile er
 **Open**
 
 - [ ] Language name and file extensions: final choice.
-- [ ] Bootstrap after the swap: when the Seam compiler uses features the frozen Odin compiler does not have, how does a new checkout build it? Options: a chain of tagged compiler versions, or a checked-in `.ll` build of the compiler.
 - [ ] SIMD syntax: exact syntax for portable SIMD vector types and target intrinsics (before stage F).
