@@ -100,23 +100,38 @@ listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, 
         for i: 0..<count  bytes[i] = name[i];
         e.Name = cast(string) bytes;
         e.IsDirectory = (cast(*u8) entry + DIRENT_TYPE).* == DT_DIR;
-        if !e.IsDirectory {
-            fullMark := tempMark();
-            defer tempRewind(fullMark);
-            full := newArray(path.Count + count + 2, u8, TEMP);
-            for i: 0..<path.Count  full[i] = path[i];
-            full[path.Count] = 47;  // '/'
-            for i: 0..<count  full[path.Count + 1 + i] = name[i];
-            fd := cOpen(full.Data, O_RDONLY, cast(s32) 0);
-            if fd >= 0 {
-                e.Size = descriptorSize(fd);
-                cClose(fd);
-            }
+        fullMark := tempMark();
+        full := newArray(path.Count + count + 2, u8, TEMP);
+        for i: 0..<path.Count  full[i] = path[i];
+        full[path.Count] = 47;  // '/'
+        for i: 0..<count  full[path.Count + 1 + i] = name[i];
+        info: StatBuffer;
+        found := cStat(full.Data, *info) == 0;
+        tempRewind(fullMark);
+        if found {
+            stat := cast(*u8) *info;
+            if !e.IsDirectory  e.Size = (cast(*s64) (stat + ST_SIZE)).*;
+            e.ModificationTime = (cast(*s64) (stat + ST_MTIME)).* * 1_000_000_000 + (cast(*s64) (stat + ST_MTIME + 8)).*;
         }
         arrayAdd(*entries, e);
     }
     closedir(dir);
     return entries, .None;
+}
+
+setModificationTime :: (path: string, time: s64) -> FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    seconds := time / 1_000_000_000;
+    nanoseconds := time - seconds * 1_000_000_000;
+    if nanoseconds < 0 {
+        seconds -= 1;
+        nanoseconds += 1_000_000_000;
+    }
+    // The access time, then the modification time, each as seconds and nanoseconds.
+    times := [4] s64.[ 0, UTIME_OMIT, seconds, nanoseconds ];
+    if utimensat(AT_FDCWD, tempCString(path), *times, 0) != 0  return lastError();
+    return .None;
 }
 
 #scope_file
@@ -134,6 +149,15 @@ SEEK_CUR :: 1;
 SEEK_END :: 2;
 F_OK :: 0;
 DT_DIR :: 4;
+
+AT_FDCWD : s32 : #if OS == .MacOS then -2 else -100;
+UTIME_OMIT :: #if OS == .MacOS then -2 else (1 << 30) - 2;
+
+// struct stat: the offsets of st_size and st_mtim (seconds, then nanoseconds). Linux has the same
+// offsets on x86-64 and on ARM64.
+StatBuffer :: struct { Words: [32] s64; }
+ST_SIZE  :: #if OS == .MacOS then 96 else 48;
+ST_MTIME :: #if OS == .MacOS then 48 else 88;
 
 // The offsets of d_type and d_name in struct dirent.
 DIRENT_TYPE :: #if OS == .MacOS then 20 else 18;
@@ -186,3 +210,5 @@ mkdir :: (path: *u8, mode: u32) -> s32 #foreign LIBC;
 opendir :: (path: *u8) -> *void #foreign LIBC;
 readdir :: (dir: *void) -> *void #foreign LIBC;
 closedir :: (dir: *void) -> s32 #foreign LIBC;
+cStat :: (path: *u8, buffer: *StatBuffer) -> s32 #foreign LIBC "stat";
+utimensat :: (dirfd: s32, path: *u8, times: *[4] s64, flags: s32) -> s32 #foreign LIBC;
