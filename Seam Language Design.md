@@ -48,7 +48,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 | --- | --- | --- | --- |
 | A. Base | Odin | Lexer, parser, diagnostics, Seam IR, IR interpreter, LLVM backend (LLVM C API, with debug metadata), test runner | A small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info. |
 | B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
-| C. Self-hosted compiler | Seam | Frontend, Seam IR, IR interpreter, Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
+| C. Self-hosted compiler | Seam | Frontend, Seam IR, interpreter (bytecode VM), Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
 | D. Swap | Seam | The Seam compiler becomes the only compiler. The Odin compiler is removed from the repository (see "Bootstrap"). CI builds, tests and releases the Seam compiler. Improve `#run` speed in the VM and comptime host. | New compiler work goes into the Seam compiler only |
 | F. Phase 6, standard modules | Seam | Native heap allocator, language phase 6, SIMD, Shaders and Solver modules | Each feature passes on the LLVM backend |
 | E. Seam backend | Seam | Multi-target backend framework, x86-64 encoder first, COFF and ELF objects, CodeView and DWARF, unwind info | The compiler builds itself with the Seam backend (x86-64). All tests (phases 1 to 4, 6 and SIMD) pass on both backends. Encoder bytes agree with `llvm-mc --show-encoding`. |
@@ -84,7 +84,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | Frontend | Parse, resolve, typecheck, bind interfaces | Also drives the build metaprogram and its message loop |
 | Seam IR | The one format that the interpreter reads and that the Lowered IR is made from | No LLVM or target machine types in it; designed to be easy to interpret |
 | Lowered IR | The format that both backends read | Machine types, ABI parts, expanded checks; target-specific |
-| IR interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | Calls into C for `#foreign` procs via `libffi` |
+| Interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | A register bytecode VM: lowers each procedure from Seam IR to bytecode on its first use; calls into C for `#foreign` procs via `libffi` |
 | Seam backend | Fast debug builds first; all targets and release builds long term | Self-hosted compiler only. Multi-target machine-code backend (x86-64 first, then ARM64 and other architectures). Encodes machine code itself and writes object files (COFF, ELF, Mach-O) with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB. Long-term goal: become the only backend |
 | LLVM backend | Bootstrap, optimized release builds, and targets not yet in the Seam backend | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, linked as a shared library (`LLVM-C.dll` on Windows, `libLLVM-23.so` on Linux); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
 
@@ -109,7 +109,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - A declaration `x := f()` or `x := T.{...}` builds the value in the slot of `x` only when the procedure does not take the address of `x`: it only loads and stores `x` and its fields and elements, and passes their addresses only as by-reference arguments or result destinations. Else the value is built in a temporary and copied to `x`, because a pointer from an earlier loop iteration can read the slot while the value is built. A value that contains relative pointers is always built in the slot of `x`.
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 
-The interpreter executes this form directly. The backends read the Lowered IR that is made from it.
+The interpreter lowers this form to bytecode. The backends read the Lowered IR that is made from it.
 
 ### IR layers
 
