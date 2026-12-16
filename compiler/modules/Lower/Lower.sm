@@ -220,6 +220,10 @@ Lowerer :: struct {
     Alloc:           Allocator; // the procedure bodies of this worker
     ProcRefs:        *HM.Map(*Ast.ProcLit, IR.ProcRef);
     Globals:         *HM.Map(*Check.Entity, IR.Global);
+    LProcRefs:       *HM.Map(*Ast.ProcLit, IR.ProcRef); // per-worker cache of ProcRefs
+    LGlobals:        *HM.Map(*Check.Entity, IR.Global); // per-worker cache of Globals
+    LStrings:        *HM.Map(string, IR.StringRef);     // per-worker cache of Strings
+    LTypeInfos:      *HM.Map(*Types.Type, IR.Global);   // per-worker cache of TypeInfos
     Strings:         *HM.Map(string, IR.StringRef);
     TypeInfos:       *HM.Map(*Types.Type, IR.Global);
     IfaceInfos:      *HM.Map(*Check.InterfaceInfo, IR.Global); // TypeInfoInterface globals
@@ -480,16 +484,25 @@ procBaseName :: (l: *Lowerer, info: *Check.ProcInfo) -> string {
 
 // The IR procedure of lit. The first use makes it and queues its body.
 procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
+    if l.LProcRefs != null {
+        cached, found := HM.get(l.LProcRefs, lit);
+        if found  return cached;
+    }
     lockShared(l);
-    defer unlockShared(l);
     existing, ok := HM.get(l.ProcRefs, lit);
-    if ok  return existing;
+    if ok {
+        unlockShared(l);
+        if l.LProcRefs != null  HM.set(l.LProcRefs, lit, existing);
+        return existing;
+    }
     info, _ := HM.get(l.Checked.Lits, lit);
     if info.ForeignName.Count > 0 {
         fp, fref := IR.makeForeignProc(l.M, info.ForeignName, info.ForeignName, info.Type);
         fp.File = info.File;
         fp.Span = info.Lit.Span;
         HM.set(l.ProcRefs, lit, fref);
+        unlockShared(l);
+        if l.LProcRefs != null  HM.set(l.LProcRefs, lit, fref);
         return fref;
     }
     name := procBaseName(l, info);
@@ -503,6 +516,8 @@ procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
     HM.set(l.ProcRefs, lit, ref);
     if info.BodyState != .Done && l.Missing == null  l.Missing = info;
     arrayAdd(*l.Sh.Worklist, Work.{ P = p, Info = info });
+    unlockShared(l);
+    if l.LProcRefs != null  HM.set(l.LProcRefs, lit, ref);
     return ref;
 }
 
@@ -519,11 +534,18 @@ uniqueName :: (l: *Lowerer, name: string) -> string {
 
 // The IR global of e. The first use makes it with its initializer.
 globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
-    lockShared(l);
-    defer unlockShared(l);
     e := Check.aggregateSource(orig);
+    if l.LGlobals != null {
+        cached, found := HM.get(l.LGlobals, e);
+        if found  return cached;
+    }
+    lockShared(l);
     existing, ok := HM.get(l.Globals, e);
-    if ok  return existing;
+    if ok {
+        unlockShared(l);
+        if l.LGlobals != null  HM.set(l.LGlobals, e, existing);
+        return existing;
+    }
     gname := e.Name;
     if e.Module != null && !e.Module.IsRoot {
         gname = aprint(l.M.Alloc, "%.%", sanitizeSymbol(e.Module.Name), e.Name);
@@ -534,6 +556,8 @@ globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
 
     if e.Run != null {
         if e.Run.Data != null  setRunRoot(l, e.Run.Data, g);
+        unlockShared(l);
+        if l.LGlobals != null  HM.set(l.LGlobals, e, g);
         return g;
     }
     value: IR.Value;
@@ -544,6 +568,8 @@ globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
         value = lowerConstDefault(l, e.Type);
     }
     l.M.Globals[cast(s64) g].Value = value;
+    unlockShared(l);
+    if l.LGlobals != null  HM.set(l.LGlobals, e, g);
     return g;
 }
 
@@ -602,17 +628,23 @@ lowerWorker :: (index: s64, data: *void) {
     mark := tempMark();
     defer tempRewind(mark);
     initProcState(w);
+    w.LProcRefs  = HM.create(*Ast.ProcLit, IR.ProcRef, 256, TEMP);
+    w.LGlobals   = HM.create(*Check.Entity, IR.Global, 64, TEMP);
+    w.LStrings   = HM.create(string, IR.StringRef, 64, TEMP);
+    w.LTypeInfos = HM.create(*Types.Type, IR.Global, 32, TEMP);
+    batch: [8] Work;
     for true {
         lockShared(w);
-        i := w.Sh.Next;
-        if i >= w.Sh.Worklist.Count {
+        avail := w.Sh.Worklist.Count - w.Sh.Next;
+        if avail <= 0 {
             unlockShared(w);
             break;
         }
-        w.Sh.Next += 1;
-        item := w.Sh.Worklist[i];
+        take := ifx avail > 8 then cast(s64) 8 else avail;
+        for k: 0..<take  batch[k] = w.Sh.Worklist[w.Sh.Next + k];
+        w.Sh.Next += take;
         unlockShared(w);
-        lowerProc(w, item.P, item.Info);
+        for k: 0..<take  lowerProc(w, batch[k].P, batch[k].Info);
     }
 }
 

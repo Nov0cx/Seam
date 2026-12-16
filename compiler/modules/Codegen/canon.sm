@@ -112,6 +112,12 @@ canonicalize :: (g: *Gen, base: Counts) {
     procOrder := sortedTail(base.Procs, nP, procLess, *cd, a);
     globOrder := sortedTail(base.Globals, nG, globalLess, *cd, a);
 
+    changed := false;
+    for old, k: sigOrder   if old != base.Sigs + k     { changed = true; break; }
+    if !changed  for old, k: procOrder  if old != base.Procs + k   { changed = true; break; }
+    if !changed  for old, k: globOrder  if old != base.Globals + k { changed = true; break; }
+    if !changed  return;
+
     sigMap  := newArray(nS, LIR.SigRef, a);
     procMap := newArray(nP, LIR.ProcRef, a);
     globMap := newArray(nG, LIR.Global, a);
@@ -132,24 +138,14 @@ canonicalize :: (g: *Gen, base: Counts) {
     for k: 0..<procs.Count    out.Procs[base.Procs + k]     = procs[k];
     for k: 0..<globals.Count  out.Globals[base.Globals + k] = globals[k];
 
-    for p: out.Procs {
-        p.Sig = sigMap[cast(s64) p.Sig];
-        for s, si: p.Scopes {
-            if s.Inlined != null && s.Inlined.HasCallee  p.Scopes[si].Inlined.Callee = procMap[cast(s64) s.Inlined.Callee];
-        }
-        for b, bi: p.Blocks {
-            for k: 0..<b.Instrs.Count {
-                ins := *p.Blocks[bi].Instrs[k];
-                if ins.Op == .Call  ins.Sig = sigMap[cast(s64) ins.Sig];
-                for v, ai: ins.Args {
-                    if v.Kind == .Global {
-                        ins.Args[ai] = LIR.valGlobal(globMap[cast(s64) v.GlobalVal]);
-                    } else if v.Kind == .ProcRef {
-                        ins.Args[ai] = LIR.valProc(procMap[cast(s64) v.ProcVal]);
-                    }
-                }
-            }
-        }
+    rw := RenumberWork.{ Out = out, SigMap = sigMap, ProcMap = procMap, GlobMap = globMap };
+    slots := Jobs.slots(g.Opts.Pool);
+    if slots <= 1 || nP < 64 {
+        renumberRange(*rw, 0, nP);
+    } else {
+        if slots > nP  slots = nP;
+        rw.Chunks = slots;
+        Jobs.forEach(g.Opts.Pool, slots, renumberWorker, *rw);
     }
     for gl, gi: out.Globals {
         for r, ri: gl.Relocs {
@@ -157,6 +153,45 @@ canonicalize :: (g: *Gen, base: Counts) {
                 out.Globals[gi].Relocs[ri].Target = LIR.valGlobal(globMap[cast(s64) r.Target.GlobalVal]);
             } else if r.Target.Kind == .ProcRef {
                 out.Globals[gi].Relocs[ri].Target = LIR.valProc(procMap[cast(s64) r.Target.ProcVal]);
+            }
+        }
+    }
+}
+
+RenumberWork :: struct {
+    Out:     *LIR.Module;
+    SigMap:  [] LIR.SigRef;
+    ProcMap: [] LIR.ProcRef;
+    GlobMap: [] LIR.Global;
+    Chunks:  s64;
+}
+
+renumberWorker :: (index: s64, data: *void) {
+    w := cast(*RenumberWork) data;
+    n := w.Out.Procs.Count;
+    lo := index * n / w.Chunks;
+    hi := (index + 1) * n / w.Chunks;
+    renumberRange(w, lo, hi);
+}
+
+renumberRange :: (w: *RenumberWork, lo: s64, hi: s64) {
+    for i: lo..<hi {
+        p := w.Out.Procs[i];
+        p.Sig = w.SigMap[cast(s64) p.Sig];
+        for s, si: p.Scopes {
+            if s.Inlined != null && s.Inlined.HasCallee  p.Scopes[si].Inlined.Callee = w.ProcMap[cast(s64) s.Inlined.Callee];
+        }
+        for b, bi: p.Blocks {
+            for k: 0..<b.Instrs.Count {
+                ins := *p.Blocks[bi].Instrs[k];
+                if ins.Op == .Call  ins.Sig = w.SigMap[cast(s64) ins.Sig];
+                for v, ai: ins.Args {
+                    if v.Kind == .Global {
+                        ins.Args[ai] = LIR.valGlobal(w.GlobMap[cast(s64) v.GlobalVal]);
+                    } else if v.Kind == .ProcRef {
+                        ins.Args[ai] = LIR.valProc(w.ProcMap[cast(s64) v.ProcVal]);
+                    }
+                }
             }
         }
     }

@@ -13,6 +13,7 @@ Draft :: struct {
     Diags:      Diag.Diagnostics;
     Again:      bool; // the checker thread checks the body again
     Failed:     bool;
+    MergeMaps:  bool; // committed draft whose per-body maps are merged in parallel
     Used:       [..] *Entity;
     Written:    [..] *Entity;
     Trackers:   [..] *TrackedImport;
@@ -102,7 +103,16 @@ runProcBatch :: (c: *Checker) {
     Jobs.forEach(c.Opts.Pool, workers, draftWorker, *b);
     c.Base.Table.Parallel = false;
 
-    for *d: b.Drafts  commitDraft(c, d);
+    flushed: s64 = 0;
+    for i: 0..<b.Drafts.Count {
+        d := *b.Drafts[i];
+        if d.Again && !d.Task.Done {
+            mergeCommittedMaps(c, b.Drafts[flushed..<i]);
+            flushed = i + 1;
+        }
+        commitDraft(c, d);
+    }
+    mergeCommittedMaps(c, b.Drafts[flushed..<b.Drafts.Count]);
     for a: c.DraftTemps  arenaReset(a);
 }
 
@@ -172,10 +182,7 @@ draftWorker :: (index: s64, data: *void) {
     mark := tempMark();
     defer tempRewind(mark);
     for true {
-        Thread.mutexLock(*b.Lock);
-        i := b.Next;
-        b.Next += 1;
-        Thread.mutexUnlock(*b.Lock);
+        i := Thread.atomicAdd(*b.Next, 1);
         if i >= b.Drafts.Count  break;
         checkDraft(w, *b.Drafts[i]);
     }
@@ -301,21 +308,32 @@ commitDraft :: (c: *Checker, d: *Draft) {
     }
 
     // An instance that an earlier draft or the checker thread made replaces the instance of this draft.
-    replaced := HM.create(*Ast.ProcLit, *Ast.ProcLit, 0, TEMP);
-    for inst: d.Instances {
-        known: *ProcInfo;
-        for prev: inst.Tmpl.Instances {
-            if polyArgsEqual(prev.Args, inst.Args) {
-                known = prev.Info;
-                break;
+    if d.Instances.Count > 0 {
+        replaced := HM.create(*Ast.ProcLit, *Ast.ProcLit, 0, TEMP);
+        for inst: d.Instances {
+            known: *ProcInfo;
+            for prev: inst.Tmpl.Instances {
+                if polyArgsEqual(prev.Args, inst.Args) {
+                    known = prev.Info;
+                    break;
+                }
+            }
+            if known != null {
+                HM.set(replaced, inst.Info.Lit, known.Lit);
+                continue;
+            }
+            arrayAdd(*inst.Tmpl.Instances, PolyProcInstance.{ Args = inst.Args, Info = inst.Info });
+            enqueueProcBody(c, inst.Info);
+        }
+        if HM.count(replaced) > 0 {
+            slot := 0;
+            for true {
+                _, lit, ok := HM.nextEntry(d.Out.PolyCalls, *slot);
+                if !ok  break;
+                to, found := HM.get(replaced, lit.*);
+                if found  lit.* = to;
             }
         }
-        if known != null {
-            HM.set(replaced, inst.Info.Lit, known.Lit);
-            continue;
-        }
-        arrayAdd(*inst.Tmpl.Instances, PolyProcInstance.{ Args = inst.Args, Info = inst.Info });
-        enqueueProcBody(c, inst.Info);
     }
 
     slot := 0;
@@ -327,33 +345,15 @@ commitDraft :: (c: *Checker, d: *Draft) {
 
     o := d.Out;
     base := c.Base;
-    merge(base.Converts, o.Converts);
-    merge(base.TypeValues, o.TypeValues);
-    merge(base.Values, o.Values);
-    merge(base.Uses, o.Uses);
-    merge(base.Defs, o.Defs);
-    merge(base.ModuleSelectors, o.ModuleSelectors);
-    merge(base.SelectorPaths, o.SelectorPaths);
-    merge(base.CompoundPaths, o.CompoundPaths);
+    // Shared/cross-body maps stay serial so an Again draft sees them immediately.
     merge(base.FieldDefaults, o.FieldDefaults);
-    merge(base.CallPlans, o.CallPlans);
     merge(base.Lits, o.Lits);
     merge(base.ProcNames, o.ProcNames);
-    merge(base.Fors, o.Fors);
+    merge(base.PolyStructs, o.PolyStructs);
+    // Rare maps stay serial; the hot per-body maps are merged in parallel in mergeCommittedMaps.
+    merge(base.CompoundPaths, o.CompoundPaths);
     merge(base.StaticIfs, o.StaticIfs);
-    merge(base.BranchHints, o.BranchHints);
     merge(base.PushAliases, o.PushAliases);
-    merge(base.NodeFiles, o.NodeFiles);
-    if HM.count(replaced) > 0 {
-        slot = 0;
-        for true {
-            _, lit, ok := HM.nextEntry(o.PolyCalls, *slot);
-            if !ok  break;
-            to, found := HM.get(replaced, lit.*);
-            if found  lit.* = to;
-        }
-    }
-    merge(base.PolyCalls, o.PolyCalls);
     merge(base.ProcOfCall, o.ProcOfCall);
     merge(base.OperatorCalls, o.OperatorCalls);
     merge(base.IndexWrites, o.IndexWrites);
@@ -365,8 +365,8 @@ commitDraft :: (c: *Checker, d: *Draft) {
     merge(base.Expansions, o.Expansions);
     merge(base.ReturnTargets, o.ReturnTargets);
     merge(base.BranchTargets, o.BranchTargets);
-    merge(base.PolyStructs, o.PolyStructs);
     merge(base.AtomicCalls, o.AtomicCalls);
+    d.MergeMaps = true;
     if base.GrowArray == null  base.GrowArray = o.GrowArray;
     if base.FreeArray == null  base.FreeArray = o.FreeArray;
 
@@ -395,5 +395,74 @@ merge :: (dst: *HM.Map($K, $V), src: *HM.Map(K, V)) {
         k, v, ok := HM.nextEntry(src, *slot);
         if !ok  break;
         HM.set(dst, k, v.*);
+    }
+}
+
+MapMergeWork :: struct {
+    Base:   *CheckedFile;
+    Drafts: [] Draft;
+    Maps:   [12] s64;
+    Count:  s64;
+}
+
+// Merges the 12 hot per-body maps across all committed drafts in parallel. Each target map is
+// pre-reserved on the checker thread so workers never allocate from c.OutAlloc.
+mergeCommittedMaps :: (c: *Checker, drafts: [] Draft) {
+    base := c.Base;
+    counts: [12] s64;
+    for *d: drafts {
+        if !d.MergeMaps  continue;
+        o := d.Out;
+        counts[0]  += HM.count(o.Uses);
+        counts[1]  += HM.count(o.Defs);
+        counts[2]  += HM.count(o.Values);
+        counts[3]  += HM.count(o.Converts);
+        counts[4]  += HM.count(o.CallPlans);
+        counts[5]  += HM.count(o.SelectorPaths);
+        counts[6]  += HM.count(o.TypeValues);
+        counts[7]  += HM.count(o.ModuleSelectors);
+        counts[8]  += HM.count(o.Fors);
+        counts[9]  += HM.count(o.PolyCalls);
+        counts[10] += HM.count(o.BranchHints);
+        counts[11] += HM.count(o.NodeFiles);
+    }
+    mw := MapMergeWork.{ Base = base, Drafts = drafts };
+    if counts[0]  > 0 { HM.reserve(base.Uses,            HM.count(base.Uses)            + counts[0]  + 8); mw.Maps[mw.Count] = 0;  mw.Count += 1; }
+    if counts[1]  > 0 { HM.reserve(base.Defs,            HM.count(base.Defs)            + counts[1]  + 8); mw.Maps[mw.Count] = 1;  mw.Count += 1; }
+    if counts[2]  > 0 { HM.reserve(base.Values,          HM.count(base.Values)          + counts[2]  + 8); mw.Maps[mw.Count] = 2;  mw.Count += 1; }
+    if counts[3]  > 0 { HM.reserve(base.Converts,        HM.count(base.Converts)        + counts[3]  + 8); mw.Maps[mw.Count] = 3;  mw.Count += 1; }
+    if counts[4]  > 0 { HM.reserve(base.CallPlans,       HM.count(base.CallPlans)       + counts[4]  + 8); mw.Maps[mw.Count] = 4;  mw.Count += 1; }
+    if counts[5]  > 0 { HM.reserve(base.SelectorPaths,   HM.count(base.SelectorPaths)   + counts[5]  + 8); mw.Maps[mw.Count] = 5;  mw.Count += 1; }
+    if counts[6]  > 0 { HM.reserve(base.TypeValues,      HM.count(base.TypeValues)      + counts[6]  + 8); mw.Maps[mw.Count] = 6;  mw.Count += 1; }
+    if counts[7]  > 0 { HM.reserve(base.ModuleSelectors, HM.count(base.ModuleSelectors) + counts[7]  + 8); mw.Maps[mw.Count] = 7;  mw.Count += 1; }
+    if counts[8]  > 0 { HM.reserve(base.Fors,            HM.count(base.Fors)            + counts[8]  + 8); mw.Maps[mw.Count] = 8;  mw.Count += 1; }
+    if counts[9]  > 0 { HM.reserve(base.PolyCalls,       HM.count(base.PolyCalls)       + counts[9]  + 8); mw.Maps[mw.Count] = 9;  mw.Count += 1; }
+    if counts[10] > 0 { HM.reserve(base.BranchHints,     HM.count(base.BranchHints)     + counts[10] + 8); mw.Maps[mw.Count] = 10; mw.Count += 1; }
+    if counts[11] > 0 { HM.reserve(base.NodeFiles,       HM.count(base.NodeFiles)       + counts[11] + 8); mw.Maps[mw.Count] = 11; mw.Count += 1; }
+    if mw.Count == 0  return;
+    Jobs.forEach(c.Opts.Pool, mw.Count, mergeMapWorker, *mw);
+}
+
+mergeMapWorker :: (index: s64, data: *void) {
+    mw := cast(*MapMergeWork) data;
+    base := mw.Base;
+    id := mw.Maps[index];
+    for *d: mw.Drafts {
+        if !d.MergeMaps  continue;
+        o := d.Out;
+        if id == {
+            case 0;  merge(base.Uses,            o.Uses);
+            case 1;  merge(base.Defs,            o.Defs);
+            case 2;  merge(base.Values,          o.Values);
+            case 3;  merge(base.Converts,        o.Converts);
+            case 4;  merge(base.CallPlans,       o.CallPlans);
+            case 5;  merge(base.SelectorPaths,   o.SelectorPaths);
+            case 6;  merge(base.TypeValues,      o.TypeValues);
+            case 7;  merge(base.ModuleSelectors, o.ModuleSelectors);
+            case 8;  merge(base.Fors,            o.Fors);
+            case 9;  merge(base.PolyCalls,       o.PolyCalls);
+            case 10; merge(base.BranchHints,     o.BranchHints);
+            case 11; merge(base.NodeFiles,       o.NodeFiles);
+        }
     }
 }

@@ -90,7 +90,7 @@ canonVisitProc :: (c: *Canon, p: *IR.Proc) {
     }
     for b: p.Blocks {
         for ins: b.Instrs {
-            for v: ins.Args  canonVisit(c, v);
+            for v: ins.Args  if v.Kind >= .Global  canonVisit(c, v);
         }
     }
     for dv: p.DebugVars  canonVisit(c, dv.Base);
@@ -146,17 +146,7 @@ canonicalize :: (l: *Lowerer) {
     for old, i: c.Aggs.Order  aggs[i] = m.Aggregates[old];
     for a, i: aggs  m.Aggregates[i] = a;
 
-    for p: m.Procs {
-        for s: p.Scopes {
-            if s.Inlined != null && s.Inlined.HasCallee  s.Inlined.Callee = cast(IR.ProcRef) c.Procs.New[cast(s64) s.Inlined.Callee];
-        }
-        for b: p.Blocks {
-            for ins: b.Instrs {
-                for v, ai: ins.Args  ins.Args[ai] = canonValue(*c, v);
-            }
-        }
-        for dv, di: p.DebugVars  p.DebugVars[di].Base = canonValue(*c, dv.Base);
-    }
+    renumberProcs(l, *c);
     for g, gi: m.Globals {
         m.Globals[gi].Value = canonValue(*c, g.Value);
         if g.Data != null {
@@ -171,5 +161,45 @@ canonicalize :: (l: *Lowerer) {
     for i: base.Procs..<m.Procs.Count {
         p := m.Procs[i];
         if !IR.isForeign(p)  p.Name = uniqueName(l, p.Name);
+    }
+}
+
+CanonRenumber :: struct {
+    C:      *Canon;
+    Chunks: s64;
+}
+
+renumberProcs :: (l: *Lowerer, c: *Canon) {
+    n := c.M.Procs.Count;
+    slots := Jobs.slots(l.Opts.Pool);
+    if slots <= 1 || n < 64 {
+        renumberRange(c, 0, n);
+        return;
+    }
+    if slots > n  slots = n;
+    work := CanonRenumber.{ C = c, Chunks = slots };
+    Jobs.forEach(l.Opts.Pool, slots, renumberWorker, *work);
+}
+
+renumberWorker :: (index: s64, data: *void) {
+    w := cast(*CanonRenumber) data;
+    n := w.C.M.Procs.Count;
+    lo := index * n / w.Chunks;
+    hi := (index + 1) * n / w.Chunks;
+    renumberRange(w.C, lo, hi);
+}
+
+renumberRange :: (c: *Canon, lo: s64, hi: s64) {
+    for i: lo..<hi {
+        p := c.M.Procs[i];
+        for s: p.Scopes {
+            if s.Inlined != null && s.Inlined.HasCallee  s.Inlined.Callee = cast(IR.ProcRef) c.Procs.New[cast(s64) s.Inlined.Callee];
+        }
+        for b: p.Blocks {
+            for ins: b.Instrs {
+                for v, ai: ins.Args  if v.Kind >= .Global  ins.Args[ai] = canonValue(c, v);
+            }
+        }
+        for dv, di: p.DebugVars  p.DebugVars[di].Base = canonValue(c, dv.Base);
     }
 }
