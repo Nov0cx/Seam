@@ -331,6 +331,7 @@ collectListNames :: (list: [] *Ast.Node, out: *[..] string) {
 resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     if e.Module == null || e.Module.Iface == null  return false;
     s := e.Module.Iface;
+    if s.InstanceCount <= 1  return false;
     if e.InStaticIf  return false;
     if e.Index >= d.Values.Count  return false;
     val := d.Values[e.Index];
@@ -345,11 +346,17 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
         return false;
     }
 
+    if s.Independent == null {
+        s.Independent = findIndependentDecls(c, s.Root, s.Params, c.Universe);
+    }
     sd, independent := HM.get(s.Independent, e.Name);
     if !independent || e.File != s.EntryFile || d.Span.Lo != sd.Span.Lo || d.Span.Hi != sd.Span.Hi {
         return false;
     }
     if sd.Unknown.Count > 0 {
+        if s.UnknownDep == null {
+            s.UnknownDep = HM.create(string, bool, 8, c.ScratchAlloc);
+        }
         dep, decided := HM.get(s.UnknownDep, e.Name);
         if !decided {
             ok: bool;
@@ -360,10 +367,23 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
         if dep  return false;
     }
 
+    if s.SharedTypes == null {
+        s.SharedTypes = HM.create(string, *Entity, 16, c.ScratchAlloc);
+    }
     first, hasFirst := HM.get(s.SharedTypes, e.Name);
     if !hasFirst {
-        HM.set(s.SharedTypes, e.Name, e);
-        return false;
+        if s.FirstAnyInstance != null && e.Module != s.FirstAnyInstance && (s.FirstAnyInstance.CheckOnly == null || !s.FirstAnyInstance.CheckOnly.WhereFalse) {
+            first0, found0 := HM.get(s.FirstAnyInstance.ExportScope.Entities, e.Name);
+            if found0 && first0 != e {
+                HM.set(s.SharedTypes, e.Name, first0);
+                first = first0;
+                hasFirst = true;
+            }
+        }
+        if !hasFirst {
+            HM.set(s.SharedTypes, e.Name, e);
+            return false;
+        }
     }
     if first == e  return false;
     if first.State != .Resolved {

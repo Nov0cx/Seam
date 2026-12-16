@@ -95,6 +95,23 @@ MemberLists :: struct {
     Types:  [..] InterfaceTypeInfo;
 }
 
+PendingInterfaceInsert :: struct {
+    Nodes:       [] *Ast.Node;
+    Conditional: bool;
+}
+
+ensureInterfaceInfo :: (c: *Checker, s: *InterfaceSchema) -> *InterfaceInfo {
+    if s.Info != null  return s.Info;
+    s.Info = makeInterfaceInfo(c, s.EntryFile, s.Root, s.Name, s.Dir, s.Params);
+    if s.PendingInserts.Count > 0 {
+        for pi: s.PendingInserts {
+            addInsertedInterfaceInfo(c, s.FirstInstance, pi.Nodes, pi.Conditional);
+        }
+        s.PendingInserts.Count = 0;
+    }
+    return s.Info;
+}
+
 makeInterfaceInfo :: (c: *Checker, file: *Source.SourceFile, root: *Ast.File, name: string, dir: string, params: [] ModuleParam) -> *InterfaceInfo {
     info := new(InterfaceInfo, c.OutAlloc);
     info.Name = Strings.clone(name, c.OutAlloc);
@@ -177,6 +194,10 @@ addMemberInfos :: (c: *Checker, file: *Source.SourceFile, stmts: [] *Ast.Node, c
 
 addInsertedInterfaceInfo :: (c: *Checker, inst: *Module, nodes: [] *Ast.Node, conditional: bool) {
     info := inst.Iface.Info;
+    if info == null {
+        arrayAdd(*inst.Iface.PendingInserts, PendingInterfaceInsert.{ Nodes = nodes, Conditional = conditional });
+        return;
+    }
     lists: MemberLists;
     lists.Procs.Allocator  = c.OutAlloc;
     lists.Consts.Allocator = c.OutAlloc;
@@ -198,7 +219,7 @@ addInsertedInterfaceInfo :: (c: *Checker, inst: *Module, nodes: [] *Ast.Node, co
 }
 
 completeInterfaceInfo :: (c: *Checker, s: *InterfaceSchema, span: Source.Span) -> bool {
-    info := s.Info;
+    info := ensureInterfaceInfo(c, s);
     if info.Complete  return true;
     inst := s.FirstInstance;
     if inst == null {
@@ -227,8 +248,10 @@ completeInterfaceInfo :: (c: *Checker, s: *InterfaceSchema, span: Source.Span) -
             yieldEntity(c, m);
             return false;
         }
-        req, decided := HM.get(s.RequiredConsts, k.Name);
-        if decided  k.Required = req;
+        if s.RequiredConsts != null {
+            req, decided := HM.get(s.RequiredConsts, k.Name);
+            if decided  k.Required = req;
+        }
     }
     info.Complete = true;
     return true;
