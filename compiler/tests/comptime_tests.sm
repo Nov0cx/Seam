@@ -173,3 +173,69 @@ compile-time profile:
 
 END);
 }
+
+// The cache keeps a result with its output and its declared inputs. A changed input or compiler runs
+// the code again. A run with a #foreign call is not kept.
+comptimeRunCache :: () @test {
+    dir := aprint(TEMP, "%/seam-run-cache-test-%", Link.tempDirectory(), Link.processId());
+    Link.removeTree(dir);
+    defer Link.removeTree(dir);
+    expect(Link.makeDirectories(dir));
+    exe := aprint(TEMP, "%/compiler", dir);
+    expectEq(OSFS.writeEntireFile(exe, cast([] u8) "one"), .None);
+    expectEq(MemFS.writeEntireFile("cache.txt", cast([] u8) "seven!!"), .None);
+    defer MemFS.remove("cache.txt");
+
+    code :: #string END
+#import "Core";
+#import "Compiler";
+LIBC   :: #system_library "libc";
+strlen :: (s: *u8) -> u64 #foreign LIBC;
+fileLength :: () -> s64 #compile_time {
+    data, _ := compilerReadFile("cache.txt");
+    print("size\n");
+    return data.Count;
+}
+SIZE  :: #run fileLength();
+TABLE :: #run -> [3] s32 { print("table\n"); return .[ 1, 2, 3 ]; };
+LEN   :: #run cast(s64) strlen("abc\x00".Data);
+#assert TABLE[2] == 3 && LEN == 3;
+END;
+    run :: (dir: string, exe: string, code: string) -> string, string {
+        output: StringBuilder;
+        builderInit(*output, 64);
+        defer builderFree(*output);
+        state := Comptime.State.{ Out = *output, RunCache = aprint(TEMP, "%/runs", dir), CompilerPath = exe };
+        defer Comptime.destroy(*state);
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
+        text := checkWithRuns(code, *state, (out: *Check.CheckedFile) {}, *b);
+        expectEq(text, "");
+        return Strings.clone(builderStringView(*output), TEMP), builderStringView(*b);
+    }
+
+    output, trace := run(dir, exe, code);
+    expectEq(output, "size\ntable\n");
+    expect(!Strings.contains(trace, "from the cache"));
+
+    output, trace = run(dir, exe, code);
+    expectEq(output, "size\ntable\n");
+    expectEq(trace, #string END
+test.sm:10:10  constant (from the cache)
+  input: compilerReadFile("cache.txt") (7 bytes)
+test.sm:12:10  constant
+  untracked #foreign: strlen (not cacheable)
+test.sm:11:10  constant (from the cache)
+test.sm:13:1  #assert (from the cache)
+
+END);
+
+    expectEq(MemFS.writeEntireFile("cache.txt", cast([] u8) "eight!!!"), .None);
+    _, trace = run(dir, exe, code);
+    expect(Strings.contains(trace, "test.sm:10:10  constant\n"));
+    expect(Strings.contains(trace, "test.sm:11:10  constant (from the cache)"));
+
+    expectEq(OSFS.writeEntireFile(exe, cast([] u8) "two"), .None);
+    _, trace = run(dir, exe, code);
+    expect(!Strings.contains(trace, "from the cache"));
+}

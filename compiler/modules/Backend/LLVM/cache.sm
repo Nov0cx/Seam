@@ -1,0 +1,430 @@
+// Object cache (Apache 2.0 license, see LICENSE): the object file of a module or of a batch is kept
+// under a hash of everything that the emitter reads to build its LLVM module, so a hit needs no LLVM
+// work. A compiler with Options.Verify also builds the LLVM module on a hit and compares the hash of
+// its bitcode with the hash that the cache keeps, so a key that misses an input gives an error.
+
+// Raise when the emitter or the object of the same Lowered IR changes.
+CACHE_FORMAT :: 2;
+
+// The hashes of the parts of the keys that all batches of a module share: the path of each source
+// file in debug info, and the own data of each type of debug info. Read only while the batches run.
+KeyTables :: struct {
+    Files: *HM.Map(*Source.SourceFile, u64);
+    Types: *HM.Map(*Types.Type, u64);
+}
+
+// The key tables of m, in allocator.
+makeKeyTables :: (m: *LIR.Module, opts: Options, allocator: Allocator) -> KeyTables {
+    t := KeyTables.{
+        Files = HM.create(*Source.SourceFile, u64, 64, allocator),
+        Types = HM.create(*Types.Type, u64, 1024, allocator),
+    };
+    if !opts.Debug || m.File == null  return t;
+    addFile(*t, m.File, opts);
+    for p: m.Procs {
+        addFile(*t, p.File, opts);
+        addType(*t, p.DebugType, opts);
+        for s: p.Scopes {
+            if s.Inlined == null  continue;
+            addFile(*t, s.Inlined.File, opts);
+            addType(*t, s.Inlined.Type, opts);
+        }
+        for s: p.Slots  addType(*t, s.Var.Type, opts);
+        for dv: p.DebugVars  addType(*t, dv.Var.Type, opts);
+    }
+    for g: m.Globals {
+        addFile(*t, g.File, opts);
+        addType(*t, g.DebugType, opts);
+    }
+    return t;
+}
+
+// The path of the cached object of the module m or of its batch plan, without the extension.
+cacheStem :: (m: *LIR.Module, plan: *PartPlan, opts: Options, pic: bool, tables: *KeyTables, allocator: Allocator) -> string {
+    h := KeyHasher.{ M = m, Plan = plan, Opts = opts, State = KEY_SEED, Tables = tables };
+    h.Debug = opts.Debug && m.File != null;
+    h.Types = HM.create(*Types.Type, s64, 256, TEMP);
+    major, minor, patch: u32;
+    getVersion(*major, *minor, *patch);
+    sdk := opts.Target.SDK;
+    hashString(*h, tprint("%|%|%|%|%|%|%|%|%|%|%|%|%.%.%", CACHE_FORMAT, sdk.Triple, sdk.CPU, opts.Target.ObjectFormat, opts.Release, opts.Debug, opts.SanitizeThread, opts.NoBuiltins, opts.DiscardNames, opts.Executable, pic, plan != null, major, minor, patch));
+    hashModule(*h);
+    return aprint(allocator, "%/%", opts.CacheDir, Link.hex(h.State, TEMP));
+}
+
+// The hash of the bitcode of the module of em.
+bitcodeHash :: (em: Emitted) -> u64 {
+    buf := writeBitcodeToMemoryBuffer(em.Mod);
+    defer disposeMemoryBuffer(buf);
+    return Link.hashBytes(Link.FNV_OFFSET, getBufferStart(buf)[0..<cast(s64) getBufferSize(buf)]);
+}
+
+// Copies the file at from to to. False when from does not exist or cannot be read.
+copyFile :: (from: string, to: string) -> bool {
+    data, err := OSFS.readEntireFile(from, TEMP);
+    if err != .None  return false;
+    return OSFS.writeEntireFile(to, data) == .None;
+}
+
+fileExists :: (path: string) -> bool {
+    exists, _ := OSFS.exists(path);
+    return exists;
+}
+
+// Puts data into the cache at cached.
+storeCachedText :: (data: string, cached: string) {
+    tmp := tprint("%.%", cached, Link.hex(cast(u64) OSClock.wallClock(), TEMP));
+    if OSFS.writeEntireFile(tmp, cast([] u8) data) != .None  return;
+    if !Link.moveFile(tmp, cached)  OSFS.remove(tmp);
+}
+
+#scope_file
+
+KEY_SEED :: cast(u64) 0x27D4_EB2F_1656_67C5;
+
+KeyHasher :: struct {
+    State: u64;
+    M:     *LIR.Module;
+    Plan:  *PartPlan;
+    Opts:  Options;
+    Debug: bool;
+    Tables: *KeyTables;
+    Types:  *HM.Map(*Types.Type, s64);           // the number of each type, in the order of the first use
+    Scopes: [] *Source.SourceFile;               // the file of each scope of the current procedure
+    Local:  [] s64;                              // by global: the number of a private global among those of the batch
+}
+
+// One round of xxHash64.
+word :: (h: *KeyHasher, v: u64) {
+    x := h.State + v * 0xC2B2_AE3D_27D4_EB4F;
+    x = (x << 31) | (x >> 33);
+    h.State = x * 0x9E37_79B1_85EB_CA87;
+}
+
+hashBool :: (h: *KeyHasher, b: bool) {
+    word(h, ifx b then cast(u64) 1 else cast(u64) 0);
+}
+
+hashString :: (h: *KeyHasher, s: string) {
+    word(h, cast(u64) s.Count);
+    i: s64 = 0;
+    for i + 8 <= s.Count {
+        word(h, (cast(*u64) (s.Data + i)).*);
+        i += 8;
+    }
+    rest: u64 = 0;
+    shift: u64 = 0;
+    for i < s.Count {
+        rest |= cast(u64) s[i] << shift;
+        shift += 8;
+        i += 1;
+    }
+    word(h, rest);
+}
+
+defines :: (h: *KeyHasher, proc: s64) -> bool {
+    return h.Plan == null || h.Plan.ProcDefined[proc];
+}
+
+// The path of f as the debug info has it.
+hashFile :: (h: *KeyHasher, f: *Source.SourceFile) {
+    word(h, fileHash(h.Tables, f, h.Opts));
+}
+
+fileHash :: (t: *KeyTables, f: *Source.SourceFile, opts: Options) -> u64 {
+    if f == null  return 0;
+    v, found := HM.get(t.Files, f);
+    if found  return v;
+    path := f.Path;
+    if opts.FullPath != null  path = opts.FullPath(path, TEMP);
+    return Link.hashBytes(Link.FNV_OFFSET, cast([] u8) path);
+}
+
+addFile :: (t: *KeyTables, f: *Source.SourceFile, opts: Options) {
+    if f == null || HM.contains(t.Files, f)  return;
+    HM.set(t.Files, f, fileHash(t, f, opts));
+}
+
+hashLine :: (h: *KeyHasher, f: *Source.SourceFile, span: Source.Span) {
+    hashFile(h, f);
+    if f != null  word(h, cast(u64) Source.lineCol(f, span.Lo).Line);
+}
+
+hashLineCol :: (h: *KeyHasher, f: *Source.SourceFile, span: Source.Span) {
+    lc := Source.lineCol(f, span.Lo);
+    word(h, cast(u64) lc.Line);
+    word(h, cast(u64) lc.Col);
+}
+
+hashModule :: (h: *KeyHasher) {
+    m := h.M;
+    hashString(h, ifx m.File != null then m.File.Path else "");
+    if h.Debug  hashFile(h, m.File);
+
+    // The declarations and definitions in the order of the module. The index of a global or a
+    // procedure is not in the key: a new procedure in another batch changes it.
+    h.Local = newArray(m.Globals.Count, s64, TEMP);
+    private: s64 = 0;
+    for g, i: m.Globals {
+        if !g.Private || h.Plan == null || !h.Plan.GlobalNeeded[i]  continue;
+        h.Local[i] = private;
+        private += 1;
+    }
+    for g, i: m.Globals {
+        if h.Plan != null && !h.Plan.GlobalNeeded[i]  continue;
+        // A private global of a batch has no name, so only its order counts.
+        if g.Private && h.Plan != null {
+            word(h, cast(u64) h.Local[i]);
+        } else {
+            hashString(h, g.Name);
+        }
+        hashGlobal(h, g, h.Plan == null || h.Plan.GlobalDefined[i]);
+    }
+    word(h, 0);
+    for p, i: m.Procs {
+        if h.Plan != null && !h.Plan.ProcNeeded[i]  continue;
+        hashString(h, p.Name);
+        hashSig(h, p.Sig);
+        word(h, cast(u64) p.Linkage);
+        hashBool(h, p.Cold);
+        hashBool(h, p.ColdConv);
+        hashBool(h, p.Noreturn);
+        hashBool(h, defines(h, i));
+    }
+    for p, i: m.Procs {
+        if p.Linkage != .Foreign && defines(h, i)  hashProc(h, p);
+    }
+}
+
+hashGlobal :: (h: *KeyHasher, g: LIR.GlobalInfo, defined: bool) {
+    word(h, cast(u64) g.Size);
+    word(h, cast(u64) g.Align);
+    hashBool(h, g.Private);
+    hashBool(h, g.ThreadLocal);
+    hashBool(h, g.Export);
+    hashString(h, g.Section);
+    word(h, cast(u64) g.Relocs.Count);
+    for r: g.Relocs  word(h, cast(u64) r.Offset);
+    hashBool(h, defined);
+    if !defined  return;
+    hashString(h, cast(string) g.Bytes);
+    for r: g.Relocs {
+        hashValue(h, r.Target);
+        word(h, cast(u64) r.Addend);
+    }
+    if h.Debug && g.File != null && g.DebugType != null {
+        hashString(h, ifx g.DebugName.Count > 0 then g.DebugName else g.Name);
+        hashLine(h, g.File, g.Span);
+        hashType(h, g.DebugType);
+    }
+}
+
+hashSig :: (h: *KeyHasher, ref: LIR.SigRef) {
+    sig := h.M.Sigs[cast(s64) ref];
+    word(h, cast(u64) sig.Conv);
+    word(h, cast(u64) sig.Params.Count);
+    for p: sig.Params {
+        hashMachineType(h, p.Type);
+        word(h, cast(u64) p.Attrs);
+        word(h, cast(u64) p.MemSize);
+        word(h, cast(u64) p.MemAlign);
+    }
+    word(h, cast(u64) sig.Results.Count);
+    for t: sig.Results  hashMachineType(h, t);
+    word(h, cast(u64) sig.ResultAttrs);
+    hashBool(h, sig.Variadic);
+}
+
+hashMachineType :: (h: *KeyHasher, t: LIR.Type) {
+    word(h, (cast(u64) t.Kind << 8) | cast(u64) t.Bits);
+}
+
+// A global by its name, or a private global of a batch by its index; a procedure by its name.
+hashValue :: (h: *KeyHasher, v: LIR.Value) {
+    word(h, cast(u64) v.Kind);
+    if v.Kind == {
+        case .Reg;        word(h, cast(u64) v.RegVal);
+        case .ConstInt;   word(h, cast(u64) v.IntVal);
+        case .ConstFloat; word(h, (cast(*u64) *v.FloatVal).*);
+        case .Slot;       word(h, cast(u64) v.SlotVal);
+        case .Global;
+            g := h.M.Globals[cast(s64) v.GlobalVal];
+            if g.Private && h.Plan != null  word(h, cast(u64) h.Local[cast(s64) v.GlobalVal]);
+            else                            hashString(h, g.Name);
+        case .ProcRef;
+            hashString(h, h.M.Procs[cast(s64) v.ProcVal].Name);
+    }
+}
+
+hashProc :: (h: *KeyHasher, p: *LIR.Proc) {
+    hashString(h, p.Name);
+    word(h, cast(u64) p.ParamNames.Count);
+    for n: p.ParamNames  hashString(h, n);
+    word(h, cast(u64) p.RegTypes.Count);
+    for t: p.RegTypes  hashMachineType(h, t);
+
+    debug := h.Debug && p.DebugType != null;
+    hashBool(h, debug);
+    pf := ifx p.File != null then p.File else h.M.File;
+    if debug {
+        hashProcDebug(h, p);
+        // The files of the scopes, as the emitter finds them.
+        h.Scopes = newArray(p.Scopes.Count + 1, *Source.SourceFile, TEMP);
+        h.Scopes[0] = pf;
+        for s, i: p.Scopes {
+            parent := cast(s64) s.Parent;
+            word(h, cast(u64) parent);
+            hashLineCol(h, h.Scopes[parent], s.Span);
+            if s.Inlined != null {
+                inl := s.Inlined;
+                if inl.HasCallee {
+                    hashProcDebug(h, h.M.Procs[cast(s64) inl.Callee]);
+                } else {
+                    hashString(h, inl.Name);
+                    hashString(h, inl.DebugName);
+                    hashLine(h, ifx inl.File != null then inl.File else h.M.File, inl.Span);
+                    hashType(h, inl.Type);
+                }
+                h.Scopes[i + 1] = ifx inl.File != null then inl.File else h.M.File;
+            } else {
+                hashFile(h, h.Scopes[parent]);
+                h.Scopes[i + 1] = h.Scopes[parent];
+            }
+        }
+    }
+
+    word(h, cast(u64) p.Slots.Count);
+    for s: p.Slots {
+        word(h, cast(u64) s.Size);
+        word(h, cast(u64) s.Align);
+        hashString(h, s.Name);
+        if debug  hashVar(h, s.Var);
+    }
+    if debug {
+        word(h, cast(u64) p.DebugVars.Count);
+        for dv: p.DebugVars {
+            hashVar(h, dv.Var);
+            word(h, cast(u64) dv.Slot);
+            word(h, cast(u64) dv.Steps.Count);
+            for step: dv.Steps {
+                word(h, cast(u64) step.Offset);
+                hashBool(h, step.Deref);
+            }
+        }
+    }
+
+    word(h, cast(u64) p.Blocks.Count);
+    for b: p.Blocks {
+        word(h, cast(u64) b.Instrs.Count);
+        for instr: b.Instrs  hashInstr(h, instr, debug);
+    }
+}
+
+// The data of the subprogram of p.
+hashProcDebug :: (h: *KeyHasher, p: *LIR.Proc) {
+    hashBool(h, p.Linkage == .Foreign || p.DebugType == null);
+    if p.Linkage == .Foreign || p.DebugType == null  return;
+    hashString(h, p.Name);
+    hashString(h, p.DebugName);
+    word(h, cast(u64) p.Linkage);
+    hashLine(h, ifx p.File != null then p.File else h.M.File, p.Span);
+    hashType(h, p.DebugType);
+}
+
+hashVar :: (h: *KeyHasher, v: LIR.VarInfo) {
+    hashBool(h, v.Type != null);
+    if v.Type == null  return;
+    hashType(h, v.Type);
+    hashString(h, v.Name);
+    word(h, cast(u64) v.Scope);
+    hashLineCol(h, h.Scopes[cast(s64) v.Scope], v.Span);
+    word(h, cast(u64) v.Arg);
+    hashBool(h, v.Deref);
+}
+
+hashInstr :: (h: *KeyHasher, instr: LIR.Instr, debug: bool) {
+    word(h, cast(u64) instr.Op | (cast(u64) instr.Cmp << 8) | (cast(u64) instr.Weight << 16) | (cast(u64) instr.Order << 24) | (cast(u64) instr.FailOrder << 32) | (cast(u64) instr.Rmw << 40) | (cast(u64) instr.Flags << 48) | (cast(u64) instr.NDst << 56));
+    word(h, (cast(u64) instr.Type.Kind << 24) | (cast(u64) instr.Type.Bits << 16) | (cast(u64) instr.From.Kind << 8) | cast(u64) instr.From.Bits);
+    word(h, cast(u64) instr.Dst);
+    word(h, cast(u64) instr.Args.Count);
+    for a: instr.Args  hashValue(h, a);
+    if instr.Op == .Call  hashSig(h, instr.Sig);
+    word(h, cast(u64) instr.Offset);
+    word(h, cast(u64) instr.Scale);
+    word(h, cast(u64) instr.Size);
+    word(h, cast(u64) instr.Align);
+    word(h, (cast(u64) instr.ThenBlock << 32) | cast(u64) instr.ElseBlock);
+    if debug {
+        word(h, cast(u64) instr.Scope);
+        if instr.Scope != LIR.NO_SCOPE  hashLineCol(h, h.Scopes[cast(s64) instr.Scope], instr.Span);
+    }
+}
+
+// A type of the debug info: the first use hashes its own data and the types it names, a later use its
+// number.
+hashType :: (h: *KeyHasher, t: *Types.Type) {
+    if t == null {
+        word(h, 0);
+        return;
+    }
+    n, found := HM.get(h.Types, t);
+    if found {
+        word(h, 1);
+        word(h, cast(u64) n);
+        return;
+    }
+    HM.set(h.Types, t, HM.count(h.Types));
+    word(h, 2);
+    own, known := HM.get(h.Tables.Types, t);
+    if !known  own = ownHash(h.Tables, t, h.Opts);
+    word(h, own);
+    hashType(h, t.Elem);
+    hashType(h, t.OffsetType);
+    for p: t.Params  hashType(h, p);
+    for r: t.Results  hashType(h, r);
+    for f: t.Fields  hashType(h, f.Type);
+}
+
+// The data of t without the types that it names.
+ownHash :: (tables: *KeyTables, t: *Types.Type, opts: Options) -> u64 {
+    h := KeyHasher.{ State = KEY_SEED, Tables = tables, Opts = opts };
+    word(*h, cast(u64) t.Kind);
+    word(*h, cast(u64) t.Size);
+    word(*h, cast(u64) t.Align);
+    hashBool(*h, t.Signed);
+    word(*h, cast(u64) t.Len);
+    hashString(*h, t.Name);
+    hashString(*h, t.SymbolName);
+    if t.Kind == .Slice || t.Kind == .DynamicArray || t.Kind == .RelativePtr  hashString(*h, Types.toString(t, TEMP));
+    hashLine(*h, t.File, t.Span);
+    word(*h, cast(u64) t.Params.Count);
+    word(*h, cast(u64) t.Results.Count);
+    word(*h, cast(u64) t.Fields.Count);
+    for f: t.Fields {
+        hashString(*h, f.Name);
+        word(*h, cast(u64) f.Offset);
+        word(*h, cast(u64) f.BitOffset);
+        word(*h, cast(u64) f.BitSize);
+        hashLine(*h, f.File, f.Span);
+    }
+    word(*h, cast(u64) t.Members.Count);
+    for m: t.Members {
+        hashString(*h, m.Name);
+        word(*h, cast(u64) Types.s128ToS64(m.Value));
+    }
+    return h.State;
+}
+
+// Adds t and the types that it names.
+addType :: (tables: *KeyTables, t: *Types.Type, opts: Options) {
+    if t == null || HM.contains(tables.Types, t)  return;
+    HM.set(tables.Types, t, 0);
+    for f: t.Fields  addFile(tables, f.File, opts);
+    addFile(tables, t.File, opts);
+    HM.set(tables.Types, t, ownHash(tables, t, opts));
+    addType(tables, t.Elem, opts);
+    addType(tables, t.OffsetType, opts);
+    for p: t.Params  addType(tables, p, opts);
+    for r: t.Results  addType(tables, r, opts);
+    for f: t.Fields  addType(tables, f.Type, opts);
+}

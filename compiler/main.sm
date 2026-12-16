@@ -387,6 +387,7 @@ BuildArgs :: struct {
     LibraryPaths:     [] string;
     Release:          bool;
     KeepLL:           bool;
+    NoCache:          bool;
     Sanitize:         bool;
     NoWarnings:       bool;
     WarningsAsErrors: bool;
@@ -411,6 +412,7 @@ BuildFlags :: struct {
     O2:           bool        @short("O2")            @help("Optimize");
     O0:           bool        @short("O0")            @help("Do not optimize (default)");
     KeepLL:       bool        @short("keep-ll")       @help("Write the LLVM module as text next to the output");
+    NoCache:      bool        @short("no-cache")      @help("Do not use the cache of object files and #run results");
     Sanitize:     string      @short("sanitize")      @help("thread (Linux)");
     Werror:       bool        @short("Werror")        @help("Warnings are errors");
     NoWarnings:   bool        @short("no-warnings")   @help("Report no warnings");
@@ -489,6 +491,7 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
     out.LibraryPaths     = f.LibraryPaths[0..<f.LibraryPaths.Count];
     out.Release          = (f.Release || f.O2) && !f.O0;
     out.KeepLL           = f.KeepLL;
+    out.NoCache          = f.NoCache;
     out.WarningsAsErrors = f.Werror;
     out.NoWarnings       = f.NoWarnings;
     out.Timings          = f.Timings;
@@ -592,6 +595,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
         PartProcs = b.PartProcs,
         Clang    = b.Clang,
         KeepLL   = b.KeepLL,
+        NoCache  = b.NoCache,
         Sanitize = b.Sanitize,
         FullPath = absolutePath,
     };
@@ -601,9 +605,16 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
     buildTimings.Timer = timer;
     if b.Timings  bo.Timings = *buildTimings;
 
+    runCache := "";
+    if !b.NoCache {
+        cacheDir, cacheErr := Build.cacheDirectory(*bo, allocator);
+        if cacheErr.Count == 0  runCache = aprint(allocator, "%/runs", cacheDir);
+    }
     h: Workspace.Host;
     Workspace.init(OSFS, *h, .{
         Pool             = ifx b.Jobs > 1 then *pool else null,
+        RunCache         = runCache,
+        CompilerPath     = executablePath(allocator),
         OutputPath       = b.OutputPath,
         OutputType       = b.OutputType,
         Release          = b.Release,
@@ -837,6 +848,7 @@ writeTimings :: (t: *Timing.Timer, bt: *Build.Timings, jobs: s64, allocator: All
             timingRow(*b, "llvm emit", 2, bt.Backend.EmitNs, total, 0);
             timingRow(*b, "llvm opt", 2, bt.Backend.OptNs, total, 0);
             timingRow(*b, "llvm obj", 2, bt.Backend.ObjNs, total, 0);
+            if bt.Backend.Parts > 0  builderAppend(*b, tprint("  objects: % of % from the cache\n", bt.Backend.CachedParts, bt.Backend.Parts));
         }
         timingRow(*b, "link", 1, Timing.ns(t, .Link), total, 0);
     }

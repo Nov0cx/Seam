@@ -62,7 +62,6 @@ procedures :: proc(t: ^testing.T) {
     expect_tree(t, "x := (a + b) * c;", "(:= (x) _ (* (paren (+ a b)) c))")
     expect_tree(t, "x := (cast(*T) p).Y;", "(:= (x) _ (. (paren (cast (* T) p)) Y))")
     // Signature without a body, as in an .smi file.
-    expect_tree(t, "f :: (a: *Device) @destroys(a);", "(:: (f) _ (proc-type ((a (* Device))) -> () @destroys (a)))")
     // Several results at the top; one result inside a parameter list.
     expect_tree(t, "f :: () -> *T, ok: bool;", "(:: (f) _ (proc-type () -> ((_ (* T)) (ok bool))))")
     expect_tree(t, "G :: (cb: (x: int) -> int, y: int);", "(:: (G) _ (proc-type ((cb (proc-type ((x int)) -> ((_ int)))) (y int)) -> ()))")
@@ -123,7 +122,6 @@ types_and_directives :: proc(t: ^testing.T) {
     expect_tree(t, "K :: enum u16 { A; B :: 2; }", "(:: (K) _ (enum u16\n    A\n    (:: (B) _ 2)))")
     expect_tree(t, "#interface Gfx(P: Platform);", "(#interface Gfx ((P Platform)))")
     expect_tree(t, "#implements Gfx, \"trace\"(inner: Gfx);", "(#implements Gfx \"trace\" ((inner Gfx)))")
-    expect_tree(t, "G :: #import \"Gfx\"(impl = #dynamic .[\"a\"]);", "(:: (G) _ (#import \"Gfx\" ((= impl (#dynamic (.[] _ \"a\"))))))")
     expect_tree(t, "#module_parameters(N: s64 = 4, FLAG := true);", "(#module_parameters ((N s64 = 4) (FLAG _ = true)))")
     expect_tree(t, "#insert(break = break) body;", "(#insert body ((= break break)))")
     expect_tree(t, "x := #code f(#unquote(..a));", "(:= (x) _ (#code (call f (#unquote ((.. a))))))")

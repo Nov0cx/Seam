@@ -1,32 +1,25 @@
 // Procedure batches: the LLVM backend can build one object file from each batch of the procedures of
 // a module, on several threads (Apache 2.0 license, see LICENSE).
 //
-// A batch defines its procedures and sees all other procedures as declarations. A global that is not
+// A batch defines its procedures and declares the procedures that they use. A global that is not
 // private is defined in batch 0 and declared in the batches that use it. A private global is defined in
 // each batch that uses it. A symbol that another batch can use has external linkage and hidden
 // visibility. The plan depends only on the module and the batch count, so a count gives the same
 // batches in each run.
 
 PartPlan :: struct {
-    Index:       s64;
-    Count:       s64;
-    ProcDefined: [] bool; // by procedure: this batch defines it
+    Index:         s64;
+    Count:         s64;
+    ProcDefined:   [] bool; // by procedure: this batch defines it
+    ProcNeeded:    [] bool; // by procedure: this batch defines or declares it (populated for planFiles)
+    GlobalNeeded:  [] bool; // by global: this batch defines or declares it (populated for planFiles)
+    GlobalDefined: [] bool; // by global: this batch defines it, with its initializer (populated for planFiles)
 }
 
-// The batches of m, or an empty list when m cannot be split: a symbol name that two procedures or
-// globals share gets a suffix from LLVM, and the suffix would depend on the batch.
+// count batches of m with about the same cost, or an empty list when m cannot be split.
 planParts :: (m: *LIR.Module, count: s64, allocator: Allocator) -> [] PartPlan {
     none: [] PartPlan;
-    if count < 2 || m.Procs.Count < count  return none;
-
-    seen := HM.create(string, bool, m.Procs.Count + 16, allocator);
-    for p: m.Procs {
-        if !HM.set(seen, p.Name, true)  return none;
-    }
-    for g: m.Globals {
-        if g.Private  continue;
-        if !HM.set(seen, g.Name, true)  return none;
-    }
+    if count < 2 || m.Procs.Count < count || !uniqueSymbols(m, allocator)  return none;
 
     costs := newArray(m.Procs.Count, s64, allocator);
     total: s64 = 0;
@@ -63,4 +56,106 @@ planParts :: (m: *LIR.Module, count: s64, allocator: Allocator) -> [] PartPlan {
         acc += costs[i];
     }
     return plans;
+}
+
+// One batch for each source file of the procedures of m, in the order of their first procedure, after
+// batch 0 with the procedures without a file. A change in one file changes only its batch and the
+// batches that use a changed symbol. An empty list when m cannot be split.
+planFiles :: (m: *LIR.Module, allocator: Allocator) -> [] PartPlan {
+    none: [] PartPlan;
+    if !uniqueSymbols(m, allocator)  return none;
+    files := HM.create(*Source.SourceFile, s64, 64, allocator);
+    partOf := newArray(m.Procs.Count, s64, allocator);
+    count: s64 = 1;
+    for p, i: m.Procs {
+        partOf[i] = -1;
+        if p.Linkage == .Foreign  continue;
+        if p.File == null {
+            partOf[i] = 0;
+            continue;
+        }
+        part, found := HM.get(files, p.File);
+        if !found {
+            part = count;
+            count += 1;
+            HM.set(files, p.File, part);
+        }
+        partOf[i] = part;
+    }
+    if count < 2  return none;
+    return makePlans(m, partOf, count, allocator);
+}
+
+#scope_file
+
+// False when a symbol name is used two times: LLVM gives it a suffix, and the suffix would depend on
+// the batch.
+uniqueSymbols :: (m: *LIR.Module, allocator: Allocator) -> bool {
+    seen := HM.create(string, bool, m.Procs.Count + 16, allocator);
+    for p: m.Procs {
+        if !HM.set(seen, p.Name, true)  return false;
+    }
+    for g: m.Globals {
+        if g.Private  continue;
+        if !HM.set(seen, g.Name, true)  return false;
+    }
+    return true;
+}
+
+// The plans of count batches; procedure i is in batch partOf[i], or in no batch when it is -1.
+makePlans :: (m: *LIR.Module, partOf: [] s64, count: s64, allocator: Allocator) -> [] PartPlan {
+    plans := newArray(count, PartPlan, allocator);
+    stack: [..] s64;
+    stack.Allocator = allocator;
+    for k: 0..<count {
+        plan := *plans[k];
+        plan.Index         = k;
+        plan.Count         = count;
+        plan.ProcDefined   = newArray(m.Procs.Count, bool, allocator);
+        plan.ProcNeeded    = newArray(m.Procs.Count, bool, allocator);
+        plan.GlobalNeeded  = newArray(m.Globals.Count, bool, allocator);
+        plan.GlobalDefined = newArray(m.Globals.Count, bool, allocator);
+        stack.Count = 0;
+        for p, i: m.Procs {
+            if partOf[i] != k  continue;
+            plan.ProcDefined[i] = true;
+            plan.ProcNeeded[i]  = true;
+            for b: p.Blocks {
+                for instr: b.Instrs {
+                    for v: instr.Args  need(plan, v, *stack);
+                }
+            }
+        }
+        if k == 0 {
+            for g, i: m.Globals {
+                if g.Private  continue;
+                plan.GlobalDefined[i] = true;
+                need(plan, LIR.valGlobal(cast(LIR.Global) i), *stack);
+            }
+        }
+        // The initializer of each global that this batch defines can name more globals and procedures.
+        done: s64 = 0;
+        for done < stack.Count {
+            g := m.Globals[stack[done]];
+            idx := stack[done];
+            done += 1;
+            if g.Private  plan.GlobalDefined[idx] = true;
+            if !plan.GlobalDefined[idx]  continue;
+            for r: g.Relocs  need(plan, r.Target, *stack);
+        }
+    }
+    return plans;
+}
+
+// Marks the global or procedure of v as used by the batch, and queues a global the first time.
+need :: (plan: *PartPlan, v: LIR.Value, stack: *[..] s64) {
+    if v.Kind == .ProcRef {
+        plan.ProcNeeded[cast(s64) v.ProcVal] = true;
+        return;
+    }
+    if v.Kind != .Global  return;
+    idx := cast(s64) v.GlobalVal;
+    if plan.GlobalNeeded[idx]  return;
+    plan.GlobalNeeded[idx] = true;
+    arrayAdd(stack, idx);
 }

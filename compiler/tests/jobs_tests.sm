@@ -246,6 +246,66 @@ jobsBuildKeepsText :: () @test {
     }
 }
 
+// Builds main.sm of dir with the object cache in dir/cache, one batch for each file, and the check of
+// the cache keys. Returns the number of object files and the number that came from the cache.
+jobsCacheBuild :: (dir: string) -> s64, s64 {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    alloc := arenaAllocator(*arena);
+    outDir := aprint(alloc, "%/out", dir);
+    expect(Link.makeDirectories(outDir));
+    times: Build.Timings;
+    bo := Build.Options.{ CacheDir = aprint(alloc, "%/cache", dir), Verify = true, PartProcs = 1, Timings = *times };
+    output: StringBuilder;
+    builderInit(*output, 64, alloc);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        OutputPath     = aprint(alloc, "%/prog%", outDir, ifx OS == .Windows then ".exe" else ""),
+        OutDir         = outDir,
+        Output         = Build.outputHook(*bo),
+        Out            = *output,
+        DefaultStdDirs = suiteStdDirs[0..<1],
+    }, alloc);
+    defer Workspace.destroy(*h);
+    file, err := Source.loadFile(OSFS, aprint(alloc, "%/main.sm", dir), alloc);
+    expectEq(err, .None);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, alloc);
+    Workspace.writeDiagnostics(*h, *diags);
+    if diags.ErrorCount > 0  print("%\n", Diag.toString(*diags, TEMP));
+    expectEq(diags.ErrorCount, 0);
+    return times.Backend.Parts, times.Backend.CachedParts;
+}
+
+// A change in one file builds again only the batch of that file: a new procedure with a new string,
+// and lines that move the code of the file. The other batches come from the cache, and their
+// bitcode is the bitcode of the cached objects.
+jobsObjectCacheKeepsBatches :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("cache");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", "#import \"Core\";\n#load \"a.sm\";\n#load \"b.sm\";\nmain :: () { print(\"% %\\n\", area(2, 3), label(4)); }\n");
+    jobsWrite(dir, "a.sm", "area :: (w: s64, h: s64) -> s64 { return w * h; }\n");
+    jobsWrite(dir, "b.sm", "label :: (n: s64) -> string { return tprint(\"n=%\", n); }\n");
+    parts, cached := jobsCacheBuild(dir);
+    expect(parts > 3);
+    expectEq(cached, 0);
+    parts, cached = jobsCacheBuild(dir);
+    expectEq(cached, parts);
+
+    jobsWrite(dir, "b.sm", "label :: (n: s64) -> string { return tprint(\"%=%\", prefix(), n); }\nprefix :: () -> string { return \"count\"; }\n");
+    parts, cached = jobsCacheBuild(dir);
+    expectEq(cached, parts - 1);
+
+    jobsWrite(dir, "a.sm", "// moved\n\narea :: (w: s64, h: s64) -> s64 { return w * h; }\n");
+    parts, cached = jobsCacheBuild(dir);
+    expectEq(cached, parts - 1);
+}
+
 // A program whose procedure bodies make strings, TypeInfo globals and aggregates, call procedures that
 // only a body names, and inline procedures. Each procedure has a local procedure with the same name.
 jobsLowerSource :: () -> string {

@@ -2365,8 +2365,6 @@ emit_interface_info :: proc(l: ^Lowerer, info: ^check.Interface_Info) -> ir.Glob
             ir.Const_Int{i128(p.kind)},
             str(l, p.signature),
             type_info_slice(l, "__ti_iface_param_names", types.t_string, names),
-            ir.Const_Int{i128(p.lifecycle)},
-            str(l, p.lifecycle_arg),
             type_info_notes(l, p.notes),
             ir.Const_Int{p.conditional ? 1 : 0},
         })

@@ -154,7 +154,6 @@ Table :: struct {
     t_memory_order:         ^Type, // MemoryOrder of the Thread module; nil until its #intrinsic procedures are resolved
     // typeInfo of an interface and of an interface instance.
     t_interface_proc_kind:  ^Type,
-    t_interface_lifecycle:  ^Type,
     t_ti_iface_param:       ^Type,
     t_ti_iface_proc:        ^Type,
     t_ti_iface_const:       ^Type,
@@ -366,8 +365,6 @@ init_runtime_types :: proc(t: ^Table) {
 
     kinds := []Enum_Member{{name = "Required", value = 0}, {name = "Default", value = 1}, {name = "Optional", value = 2}, {name = "CompileTime", value = 3}}
     t.t_interface_proc_kind = new_enum(t, "InterfaceProcedureKind", t_u32, slice.clone(kinds, t.allocator))
-    lifecycle := []Enum_Member{{name = "None", value = 0}, {name = "Creates", value = 1}, {name = "Borrows", value = 2}, {name = "Destroys", value = 3}}
-    t.t_interface_lifecycle = new_enum(t, "InterfaceLifecycle", t_u32, slice.clone(lifecycle, t.allocator))
     strings_slice := slice_of(t, t_string)
     t.t_ti_iface_param = runtime_struct(t, "TypeInfoInterfaceParameter", {{name = "Name", type = t_string}, {name = "Type", type = ti_ptr}, {name = "InterfaceName", type = t_string}})
     t.t_ti_iface_proc = runtime_struct(t, "TypeInfoInterfaceProcedure", {
@@ -375,8 +372,6 @@ init_runtime_types :: proc(t: ^Table) {
         {name = "Kind", type = t.t_interface_proc_kind},
         {name = "SignatureText", type = t_string},
         {name = "ParameterNames", type = strings_slice},
-        {name = "Lifecycle", type = t.t_interface_lifecycle},
-        {name = "LifecycleArgument", type = t_string},
         {name = "Notes", type = notes},
         {name = "IsConditional", type = t_bool},
     })

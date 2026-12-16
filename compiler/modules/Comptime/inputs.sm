@@ -14,6 +14,7 @@ DeclaredInput :: struct {
     Value: string; // environment value or formatted command-line arguments
     Found: bool;
     Count: s64;    // bytes read, directory entries or argument count
+    Hash:  u64;    // the file contents, the sorted names or the value (inputHash)
 }
 
 RunRecord :: struct {
@@ -25,6 +26,7 @@ RunRecord :: struct {
     Inputs:       [] DeclaredInput;
     ForeignCalls: [] string;
     Cacheable:    bool; // false when the #run made an untracked #foreign call
+    Cached:       bool; // the result came from the cache
     Ok:           bool;
 }
 
@@ -38,7 +40,7 @@ callInput :: (state: *State, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64,
     if !ok  return false;
 
     if id == .ReadFile {
-        data, found := state.FS.ReadEntireFile(resolveInputPath(state, run, key), TEMP);
+        data, found := state.FS.ReadEntireFile(resolveInputPath(state, run.File, key), TEMP);
         if !found {
             (cast(*string) args[1]).* = "";
             (cast(*u8) args[2]).* = 0;
@@ -48,11 +50,11 @@ callInput :: (state: *State, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64,
         (cast(*string) args[1]).* = machineString(*w, cast(string) data);
         if !w.Ok  return false;
         (cast(*u8) args[2]).* = 1;
-        recordInput(run, .{ Kind = .ReadFile, Key = key, Found = true, Count = data.Count });
+        recordInput(run, .{ Kind = .ReadFile, Key = key, Found = true, Count = data.Count, Hash = inputHash(cast(string) data) });
         return true;
     }
     if id == .ListFiles {
-        entries, found := state.FS.ListDirectory(resolveInputPath(state, run, key), TEMP);
+        entries, found := state.FS.ListDirectory(resolveInputPath(state, run.File, key), TEMP);
         if !found {
             writeSlice(args[1], 0, 0);
             (cast(*u8) args[2]).* = 0;
@@ -73,7 +75,7 @@ callInput :: (state: *State, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64,
         }
         writeSlice(args[1], buf, names.Count);
         (cast(*u8) args[2]).* = 1;
-        recordInput(run, .{ Kind = .ListFiles, Key = key, Found = true, Count = names.Count });
+        recordInput(run, .{ Kind = .ListFiles, Key = key, Found = true, Count = names.Count, Hash = namesHash(names) });
         return true;
     }
     if id == .GetEnv {
@@ -87,7 +89,7 @@ callInput :: (state: *State, vm: *VM.Machine, id: IR.CompilerProc, args: [] u64,
         (cast(*string) args[1]).* = machineString(*w, value);
         if !w.Ok  return false;
         (cast(*u8) args[2]).* = 1;
-        recordInput(run, .{ Kind = .GetEnv, Key = key, Value = value, Found = true });
+        recordInput(run, .{ Kind = .GetEnv, Key = key, Value = value, Found = true, Hash = inputHash(value) });
         return true;
     }
     return false;
@@ -107,6 +109,21 @@ recordCommandLine :: (run: *ActiveRun, cliArgs: [] string) {
     recordInput(run, .{ Kind = .CommandLine, Value = builderStringView(*b), Found = true, Count = cliArgs.Count });
 }
 
+inputHash :: (data: string) -> u64 {
+    return Link.hashBytes(Link.FNV_OFFSET, cast([] u8) data);
+}
+
+// The hash of sorted directory entry names, each followed by a 0 byte.
+namesHash :: (names: [] string) -> u64 {
+    zero: [1] u8;
+    h := Link.FNV_OFFSET;
+    for name: names {
+        h = Link.hashBytes(h, cast([] u8) name);
+        h = Link.hashBytes(h, zero[0..<1]);
+    }
+    return h;
+}
+
 recordInput :: (run: *ActiveRun, inp: DeclaredInput) {
     copy := inp;
     copy.Key   = Strings.clone(inp.Key, run.Allocator);
@@ -123,10 +140,10 @@ readMachineString :: (vm: *VM.Machine, addr: u64, span: Source.Span) -> string, 
     return Strings.clone(raw, TEMP), true;
 }
 
-resolveInputPath :: (state: *State, run: *ActiveRun, path: string) -> string {
+resolveInputPath :: (state: *State, file: *Source.SourceFile, path: string) -> string {
     if Check.isAbsPath(path)  return path;
     base := state.BaseDir;
-    if base.Count == 0 && run.File != null  base = Check.dirOf(run.File.Path);
+    if base.Count == 0 && file != null  base = Check.dirOf(file.Path);
     if base.Count == 0 || base == "."  return path;
     return Check.joinPath(base, path, TEMP);
 }
@@ -146,7 +163,7 @@ runReasonName :: (r: Check.RunReason) -> string {
 // Writes the -trace-run report for all recorded #run blocks.
 writeTraceRun :: (b: *StringBuilder, records: [] RunRecord) {
     for rec: records {
-        print(b, "%  %\n", formatLocation(rec.File, rec.Span), runReasonName(rec.Reason));
+        print(b, "%  %%\n", formatLocation(rec.File, rec.Span), runReasonName(rec.Reason), ifx rec.Cached then " (from the cache)" else "");
         for inp: rec.Inputs {
             if inp.Kind == .CommandLine {
                 print(b, "  input: CompileTimeCommandLine = %\n", inp.Value);

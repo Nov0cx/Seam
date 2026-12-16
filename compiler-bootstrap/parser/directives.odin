@@ -109,7 +109,7 @@ parse_directive_stmt :: proc(p: ^Parser) -> (^ast.Node, bool) {
         d.span.hi = p.prev.hi
         return d, true
 
-    case "probe", "on_unselect", "init", "deinit":
+    case "init", "deinit":
         next(p)
         operand := parse_expr(p)
         if _, ok := operand.derived.(^ast.Proc_Lit); !ok {
@@ -213,9 +213,6 @@ parse_directive_expr :: proc(p: ^Parser) -> ^ast.Node {
         }
         d.operand = parse_type(p)
 
-    case "dynamic":
-        d.operand = parse_unary(p)
-
     case "force_inline", "tail":
         // At a call site: #force_inline f(x), return #tail f(x)
         d.operand = parse_unary(p)
@@ -278,7 +275,7 @@ new_directive :: proc(p: ^Parser, name: string, lo: u32) -> ^ast.Directive {
 @(private)
 is_proc_directive :: proc(name: string) -> bool {
     switch name {
-    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "compiler", "intrinsic", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "no_warnings", "cold", "symmetric", "creates", "borrows", "destroys":
+    case "expand", "c_call", "default", "optional", "required_if", "compile_time", "compiler", "intrinsic", "c_variadic", "foreign", "modify", "export", "no_context", "static", "force_inline", "no_bounds_check", "no_warnings", "cold", "symmetric":
         return true
     }
     return false
@@ -306,8 +303,8 @@ parse_proc_directive :: proc(p: ^Parser) -> ^ast.Directive {
         }
     case "modify":
         d.block = parse_block(p)
-    case "creates", "borrows", "destroys", "no_warnings":
-        // #creates(when = ok), #destroys(buffer), #no_warnings("unused_param")
+    case "no_warnings":
+        // #no_warnings("unused_param")
         if at(p, .Open_Paren) {
             d.args = parse_args(p, .Open_Paren, .Close_Paren)
         }

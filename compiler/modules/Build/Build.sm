@@ -32,6 +32,7 @@ Options :: struct {
     Target:   Target.Target; // without an SDK: the host
     Clang:    string;        // empty searches PATH
     CacheDir: string;        // empty: a directory inside the temporary directory
+    NoCache:  bool;          // build all object files; do not use or fill the object cache
     KeepLL:   bool;          // write the LLVM module as text next to the output
     Sanitize: bool;          // the thread sanitizer
     Verify:   bool;          // verify the Lowered IR and the LLVM module
@@ -119,8 +120,20 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         Cleanup        = *cleanup,
     };
     if opts.Timings != null  bo.Times = *opts.Timings.Backend;
+    if !opts.NoCache {
+        cacheDir, cacheErr := cacheDirectory(opts, a);
+        if cacheErr.Count > 0 {
+            Diag.error(diags, null, .{}, "%", cacheErr);
+            return false;
+        }
+        bo.CacheDir = aprint(a, "%/objects", cacheDir);
+        if !Link.makeDirectories(bo.CacheDir) {
+            Diag.error(diags, null, .{}, "cannot create object cache directory '%'", bo.CacheDir);
+            return false;
+        }
+    }
     objects, err := Backend.writeObjects(*lm, bo, objectPath, textPath, a);
-    defer removeObjects(objects, opts.Pool);
+    defer removeObjects(objects, bo.CacheDir, opts.Pool);
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;
@@ -169,12 +182,21 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         Diag.error(diags, null, .{}, "%", rtErr);
         return false;
     }
-    err = Link.link(objectPath, path, libs, lo, a);
+    err = Link.link(objects[0], path, libs, lo, a);
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;
     }
     return true;
+}
+
+// The directory of the cached runtime objects, import libraries, objects and #run results, or an
+// empty string and the error.
+cacheDirectory :: (opts: *Options, allocator: Allocator) -> string, string {
+    cacheDir := opts.CacheDir;
+    if cacheDir.Count == 0  cacheDir = aprint(allocator, "%/seam-cache", Link.tempDirectory());
+    if !Link.makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create cache directory '%'", cacheDir);
+    return cacheDir, "";
 }
 
 #scope_file
@@ -184,30 +206,26 @@ destroyLIRJob :: (data: *void) {
 }
 
 RemoveWork :: struct {
-    Objects: [] string;
+    Objects:  [] string;
+    CacheDir: string;
 }
 
 removeObjWorker :: (index: s64, data: *void) {
     w := cast(*RemoveWork) data;
-    OSFS.remove(w.Objects[index]);
+    o := w.Objects[index];
+    if w.CacheDir.Count == 0 || !Strings.startsWith(o, w.CacheDir)  OSFS.remove(o);
 }
 
-removeObjects :: (objects: [] string, pool: *Jobs.Pool) {
+removeObjects :: (objects: [] string, cacheDir: string, pool: *Jobs.Pool) {
     if objects.Count == 0  return;
     if pool != null && pool.Threads.Count > 0 && objects.Count > 1 {
-        w := RemoveWork.{ Objects = objects };
+        w := RemoveWork.{ Objects = objects, CacheDir = cacheDir };
         Jobs.forEach(pool, objects.Count, removeObjWorker, *w);
         return;
     }
-    for o: objects  OSFS.remove(o);
-}
-
-// The directory of the cached runtime objects and import libraries, or an empty string and the error.
-cacheDirectory :: (opts: *Options, allocator: Allocator) -> string, string {
-    cacheDir := opts.CacheDir;
-    if cacheDir.Count == 0  cacheDir = aprint(allocator, "%/seam-cache", Link.tempDirectory());
-    if !Link.makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create runtime cache directory '%'", cacheDir);
-    return cacheDir, "";
+    for o: objects {
+        if cacheDir.Count == 0 || !Strings.startsWith(o, cacheDir)  OSFS.remove(o);
+    }
 }
 
 // The import library of the symbols of a DLL, made by the archiver and cached. Its name has the hash of

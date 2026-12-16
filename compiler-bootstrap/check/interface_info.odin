@@ -17,13 +17,6 @@ Interface_Proc_Kind :: enum u32 {
     Compile_Time,
 }
 
-Interface_Lifecycle :: enum u32 {
-    None,
-    Creates,
-    Borrows,
-    Destroys,
-}
-
 // An interface as its file declares it. The notes of the procedures and which constants are required
 // come from the first instance (complete_interface_info).
 Interface_Info :: struct {
@@ -43,15 +36,13 @@ Interface_Param_Info :: struct {
 }
 
 Interface_Proc_Info :: struct {
-    name:          string,
-    kind:          Interface_Proc_Kind,
-    signature:     string, // the source text of the signature without its directives
-    param_names:   []string,
-    lifecycle:     Interface_Lifecycle,
-    lifecycle_arg: string,
-    notes:         []types.Note,
-    conditional:   bool,        // declared inside a top-level '#if'
-    span:          source.Span, // the declaration
+    name:        string,
+    kind:        Interface_Proc_Kind,
+    signature:   string, // the source text of the signature without its directives
+    param_names: []string,
+    notes:       []types.Note,
+    conditional: bool,        // declared inside a top-level '#if'
+    span:        source.Span, // the declaration
 }
 
 Interface_Const_Info :: struct {
@@ -335,26 +326,6 @@ proc_info_of :: proc(file: ^source.Source_File, name: string, pt: ^ast.Proc_Type
         }
     }
     p.param_names = names
-
-    if d := find_proc_directive(pt, "creates"); d != nil {
-        p.lifecycle = .Creates
-        for a in d.args {
-            if fv, named := a.derived.(^ast.Field_Value); named {
-                if flag, is_ident := fv.value.derived.(^ast.Ident); is_ident {
-                    p.lifecycle_arg = flag.name
-                }
-            }
-        }
-    } else if find_proc_directive(pt, "borrows") != nil {
-        p.lifecycle = .Borrows
-    } else if dd := find_proc_directive(pt, "destroys"); dd != nil {
-        p.lifecycle = .Destroys
-        if len(dd.args) == 1 {
-            if param, is_ident := dd.args[0].derived.(^ast.Ident); is_ident {
-                p.lifecycle_arg = param.name
-            }
-        }
-    }
     return p
 }
 

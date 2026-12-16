@@ -1,6 +1,6 @@
 # Seam
 
-A systems programming language with Jai/Odin syntax, Jai metaprogramming and one new feature: interface files (`.smi`) with implementations (`.sm`) that are bound at the import, statically or at runtime.
+A systems programming language with Jai/Odin syntax, Jai metaprogramming and one new feature: interface files (`.smi`) with implementations (`.sm`) that are bound statically at the import.
 
 Read `Seam Language Design.md` before any work. It is the specification. All syntax in it is a draft.
 
@@ -11,7 +11,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>`, `seam lir <file>`, `seam run <file>` (builds through LLVM and runs the executable) and `seam build <file> -o <path>` (`-build-mode dll|lib` for a shared or static library). Arguments after a lone `-` are `CompileTimeCommandLine` of the build metaprogram. `compiler-bootstrap/workspace` runs the workspaces and the `#compiler` procedures of the `Compiler` module (`modules/Compiler/Compiler.sm`). Every program loads the modules in `modules/Prelude/` (`Memory`, `Rand`). The capability interfaces `FileSystem`, `Clock`, `Random` and `Net`, and `OSMemory`, are in `modules/`. The interpreter runs only `#run` code and the test suite. `seam test-suite` runs `tests/run`, `tests/build` (build metaprograms) and `tests/error`. `seam check seam-sketch` must report no errors.
 - `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
-- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the swap and `#run` speed work, then phases 5 and 6 and the standard modules through Solver, then the Seam backend (stage E), then phase 7.
+- The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the swap and `#run` speed work, then phase 6 and the standard modules through Solver, then the Seam backend (stage E), then phase 7.
 
 ## Layout
 
@@ -19,7 +19,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - `docs/plan.md`: the implementation plan with done and open work. Update the checklist when a step is done.
 - `seam-sketch/Build.sm`: build metaprogram (Jai style message loop, `.InterfaceInstance` messages, `@test` collection).
 - `seam-sketch/modules/<Name>/`: one module per folder. `<Name>.smi` is the interface. `<Impl>.sm` or `<Impl>/<Impl>.sm` is an implementation. The impl name is the file or folder name.
-- `seam-sketch/src/`: user programs (`main.sm` static binding, `main_dynamic.sm` `#dynamic` binding).
+- `seam-sketch/src/`: user programs (`main.sm`).
 - `seam-sketch/examples/`: one file per language feature (allocators, C interop, code trees, macros, meta).
 - `seam-sketch/tests/`, `seam-sketch/tools/`: test and tool programs written in Seam.
 
@@ -30,13 +30,12 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - Record each decision in the "Decided" table. Close the item in "Open" when it is decided. Do not decide an open question without the user.
 - Protect the type rules for interfaces: instance identity for opaque types, shared types identical across instances, no implicit conversions between instances.
 - No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
-- Static and `#dynamic` binding use the same user code. A feature that breaks this needs a reason in the document.
 - Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, sketches, tests and Seam code in Odin test strings:
   - CamelCase: types, modules, struct and union members, enum members, generic parameters, module and implementation files.
   - camelCase: procedures, variables, parameters, `@` notes.
   - UPPER_SNAKE_CASE: constants. lower_snake_case: `#` directives.
   - Acronyms stay in upper case (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`) and C names keep their spelling.
-- Sketch code must be correct under the current design: only declared members, correct `#where` gates, `#creates` / `#destroys` on interface procs that create or destroy objects.
+- Sketch code must be correct under the current design: only declared members, correct `#where` gates.
 
 ## Compiler (when it starts)
 
