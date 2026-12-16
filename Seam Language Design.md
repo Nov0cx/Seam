@@ -1374,7 +1374,7 @@ CompilePhase              :: enum u32 { TypecheckedAllWeCan; PreWriteExecutable;
 MessagePhase              :: struct { using Base: Message; Phase: CompilePhase; ExecutableName: string; }
 MessageComplete           :: struct { using Base: Message; Failed: bool; }
 InterfaceArgument         :: struct { Name: string; Value: string; }   // the value as text; an instance gives 'Interface.Impl'
-MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string; ImplNames: [] string;
+MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string; ImplName: string;
                                       Arguments: [] InterfaceArgument;  // interface parameters, then impl parameters
                                       Location: SourceCodeLocation; }   // the import
 ```
@@ -1394,7 +1394,7 @@ MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string
 | `checkAllImplementations(w)` | Typechecks every impl of the interfaces that `w` imports |
 | `implementationsOf(inst: *MessageInterfaceInstance) -> [] string` | The impls of the interface of `inst` that can be bound with its arguments on this host |
 
-- **`.InterfaceInstance`.** Sent once per interface instance, when the import makes it, before the `.Typechecked` messages of its declarations. Two imports with the same arguments are one instance and give one message; a `#distinct` import gives its own. `ImplNames` holds the impl name.
+- **`.InterfaceInstance`.** Sent once per interface instance, when the import makes it, before the `.Typechecked` messages of its declarations. Two imports with the same arguments are one instance and give one message; a `#distinct` import gives its own. `ImplName` holds the impl name.
 - **`checkAllImplementations(w)`.** Typechecks every impl of the interfaces that `w` imports, also the impls that it does not import, so that CI finds impls that no longer compile. After `w` is checked, each impl of the interface folder is checked once for each instance with other arguments: with the interface arguments of the instance and the default values of its own parameters. An impl with a parameter without a default value (a wrapper such as `Trace(inner: Gfx)`) is not checked. An impl whose `#where` is false is not checked and gives no error: it does not build on this host. The errors are errors of `w`; an error in the interface file that only an impl causes has a note at that impl. These impls give no messages and no code. Call it before `w` compiles (as `setBuildOptions`) or from code that `w` runs.
 - **`implementationsOf(inst)`.** The sorted names of the impls of the interface folder of `inst` whose `#where` is true with the interface arguments of `inst` and the default values of the impl parameters, as for `checkAllImplementations`. An impl with a parameter without a default value is not in the list. The bound impl of `inst` is in the list when its `#where` is true. The workspace of `inst` compiles during the call to find the `#where` results; the messages that it makes come at the next waits. The impls that the call checks give no messages and no code, and their errors are not errors of the workspace, except errors in a `#where` and in the `#implements` line. `inst` must be the `.InterfaceInstance` message that the last `compilerWaitForMessage` returned. Another argument is an error at the call.
 
