@@ -1,8 +1,11 @@
 # Runs compile-speed benchmarks over multiple iterations and prints average wall and per-phase times.
+# -Jobs N (Seam compiler only) passes -jobs N and -no-cache, and adds the self-build workloads with the cache.
 param(
     [string]$Compiler = ".\build\bench\seam.exe",
     [int]$Runs = 5,
-    [int]$Warmup = 1
+    [int]$Warmup = 1,
+    [int]$Jobs = 0,
+    [string]$EditFile = "compiler/modules/Check/stmt.sm"
 )
 
 $ErrorActionPreference = "Continue"
@@ -13,8 +16,14 @@ function Invoke-Bench {
         [string]$Name,
         [int]$Lines,
         [string[]]$Arguments,
-        [int]$Iter = $Runs
+        [string[]]$MetaArgs = @(),
+        [string[]]$Flags = $script:SeamFlags,
+        [int]$Iter = $Runs,
+        [scriptblock]$BeforeRun = $null
     )
+
+    $Arguments = $Arguments + $Flags
+    if ($MetaArgs.Count -gt 0) { $Arguments = $Arguments + @("-") + $MetaArgs }
 
     Write-Host "Running $Name ($Warmup warmup + $Iter runs)..."
     # Warmup
@@ -34,6 +43,7 @@ function Invoke-Bench {
     $fileCount = 0
 
     for ($r = 0; $r -lt $Iter; $r++) {
+        if ($BeforeRun) { & $BeforeRun }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $out = & $Compiler @Arguments 2>&1
         $sw.Stop()
@@ -105,16 +115,45 @@ $sketchLines = (Get-ChildItem -Path .\seam-sketch -Recurse -Include *.sm,*.smi |
 $multi50Lines = (Get-ChildItem -Path .\build\bench\multi50 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $multi100Lines = (Get-ChildItem -Path .\build\bench\multi100 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $benchLines = (Get-Content .\build\bench\bench.sm).Count
+$runLines = (Get-Content .\tools\bench\run_heavy.sm).Count
+$selfLines = (Get-ChildItem -Path .\compiler, .\modules -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
+$selfArgs = @("build", "compiler/Build.sm", "-no-warnings", "-timings")
+$selfMeta = @("out=build/bench/self")
+$script:SeamFlags = if ($Jobs -gt 0) { @("-jobs", "$Jobs", "-no-cache") } else { @() }
 
 $results = @()
 $results += Invoke-Bench -Name "stdlib-lib (-O0)"        -Lines $stdlibLines   -Arguments @("build", "tools/bench/stdlib_lib.sm", "-build-mode", "lib", "-o", "build/bench/seam_stdlib.lib", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "stdlib-lib (-O2)"        -Lines $stdlibLines   -Arguments @("build", "tools/bench/stdlib_lib.sm", "-build-mode", "lib", "-release", "-o", "build/bench/seam_stdlib_rel.lib", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "seam-sketch (-O0)"       -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings")
-$results += Invoke-Bench -Name "seam-sketch (-O2)"       -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings", "-", "release")
-$results += Invoke-Bench -Name "seam-sketch (test)"      -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings", "-", "test")
+$results += Invoke-Bench -Name "seam-sketch (-O2)"       -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings") -MetaArgs @("release")
+$results += Invoke-Bench -Name "seam-sketch (test)"      -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings") -MetaArgs @("test")
 $results += Invoke-Bench -Name "multi50 (50 mods, -O0)"  -Lines $multi50Lines  -Arguments @("build", "build/bench/multi50/main.sm", "-o", "build/bench/multi50/main.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "multi100 (100 mods,-O0)" -Lines $multi100Lines -Arguments @("build", "build/bench/multi100/main.sm", "-o", "build/bench/multi100/main.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "single-93k (-O0)"        -Lines $benchLines    -Arguments @("build", "build/bench/bench.sm", "-o", "build/bench/bench.exe", "-no-warnings", "-timings")
+$results += Invoke-Bench -Name "run-heavy (#run)"        -Lines $runLines      -Arguments @("build", "tools/bench/run_heavy.sm", "-o", "build/bench/run_heavy.exe", "-no-warnings", "-timings")
+$results += Invoke-Bench -Name "self (cold)"             -Lines $selfLines     -Arguments $selfArgs -MetaArgs $selfMeta
+
+if ($Jobs -gt 0) {
+    $cacheFlags = @("-jobs", "$Jobs")
+    $null = & $Compiler clean-cache 2>&1
+    $results += Invoke-Bench -Name "self (cache, no change)" -Lines $selfLines -Arguments $selfArgs -MetaArgs $selfMeta -Flags $cacheFlags
+
+    # Each run puts one more empty line at the start of $EditFile. The line numbers of its
+    # procedures change, so the object batch of the file is not in the cache.
+    $editPath = (Resolve-Path $EditFile).Path
+    $original = [System.IO.File]::ReadAllBytes($editPath)
+    $script:editLines = 0
+    $edit = {
+        $script:editLines += 1
+        $prefix = [System.Text.Encoding]::ASCII.GetBytes("`n" * $script:editLines)
+        [System.IO.File]::WriteAllBytes($editPath, [byte[]]($prefix + $original))
+    }
+    try {
+        $results += Invoke-Bench -Name "self (cache, 1 file)" -Lines $selfLines -Arguments $selfArgs -MetaArgs $selfMeta -Flags $cacheFlags -BeforeRun $edit
+    } finally {
+        [System.IO.File]::WriteAllBytes($editPath, $original)
+    }
+}
 
 $results | Format-Table -AutoSize Name, Files, Lines, WallMs, TotalMs, LexMs, ParseMs, CheckMs, LowerMs, RunMs, BackendMs, LocPerSec, FeLocPerSec
 Write-Host ""
