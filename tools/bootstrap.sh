@@ -17,7 +17,8 @@ rm -rf "$out" "$tmp"
 mkdir -p "$tmp"
 gh release download "$tag" -p "$asset" -D "$tmp"
 case "$asset" in
-    *.zip) unzip -q "$tmp/$asset" -d "$tmp" ;;
+    # The Windows runners of GitHub have 7z and no unzip.
+    *.zip) if command -v unzip > /dev/null; then unzip -q "$tmp/$asset" -d "$tmp"; else 7z x -bso0 "$tmp/$asset" -o"$tmp"; fi ;;
     *)     tar -xzf "$tmp/$asset" -C "$tmp" ;;
 esac
 mv "$tmp/${asset%%.*}" "$out"
