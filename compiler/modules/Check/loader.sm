@@ -244,36 +244,52 @@ importKey :: (c: *Checker, key: string) -> string {
     return aprint(c.ScratchAlloc, "prelude|%", key);
 }
 
-// Finds the entry file for module name along the configured search paths.
+ModuleEntry :: struct {
+    Path:    string;
+    IsIface: bool;
+}
+
+// Finds the entry file for module name along the configured search paths. A found entry is kept for
+// the next import of the name; a missing one is searched again, because a #run can make the file.
 findModuleEntry :: (c: *Checker, name: string) -> string, bool, bool {
     if name.Count == 0  return "", false, false;
-    base := baseOf(name);
+    kb: StringBuilder;
+    builderInit(*kb, 128, TEMP);
+    for c.SearchPaths {
+        builderAppend(*kb, it);
+        builderAppendByte(*kb, 0);
+    }
+    builderAppend(*kb, name);
+    key := builderStringView(*kb);
+    known, isKnown := HM.get(c.ModuleEntries, key);
+    if isKnown  return known.Path, known.IsIface, true;
 
+    path, isIface := searchModuleEntry(c, name);
+    if path.Count == 0  return "", false, false;
+    HM.set(c.ModuleEntries, Strings.clone(key, c.ScratchAlloc), ModuleEntry.{ path, isIface });
+    return path, isIface, true;
+}
+
+// The entry file of module name in the first search path that has it, or an empty string.
+searchModuleEntry :: (c: *Checker, name: string) -> string, bool {
+    base := baseOf(name);
     for dir: c.SearchPaths {
         // Single-file module: <dir>/<Name>.sm
         single := joinPath(dir, tprint("%.sm", name), TEMP);
-        if fsIsRegularFile(c.Fs, single) {
-            return Strings.clone(single, c.ScratchAlloc), false, true;
-        }
+        if fsIsRegularFile(c.Fs, single)  return Strings.clone(single, c.ScratchAlloc), false;
 
         // Folder module: <dir>/<Name>/<Name>.smi, <dir>/<Name>/Module.sm, or <dir>/<Name>/<Name>.sm
         modDir := joinPath(dir, name, TEMP);
         if !fsIsDirectory(c.Fs, modDir)  continue;
 
         smi := joinPath(modDir, tprint("%.smi", base), TEMP);
-        if fsIsRegularFile(c.Fs, smi) {
-            return Strings.clone(smi, c.ScratchAlloc), true, true;
-        }
+        if fsIsRegularFile(c.Fs, smi)  return Strings.clone(smi, c.ScratchAlloc), true;
         modSm := joinPath(modDir, "Module.sm", TEMP);
-        if fsIsRegularFile(c.Fs, modSm) {
-            return Strings.clone(modSm, c.ScratchAlloc), false, true;
-        }
+        if fsIsRegularFile(c.Fs, modSm)  return Strings.clone(modSm, c.ScratchAlloc), false;
         namedSm := joinPath(modDir, tprint("%.sm", base), TEMP);
-        if fsIsRegularFile(c.Fs, namedSm) {
-            return Strings.clone(namedSm, c.ScratchAlloc), false, true;
-        }
+        if fsIsRegularFile(c.Fs, namedSm)  return Strings.clone(namedSm, c.ScratchAlloc), false;
     }
-    return "", false, false;
+    return "", false;
 }
 
 loadSourceCached :: (c: *Checker, path: string) -> *Source.SourceFile, string, bool {
