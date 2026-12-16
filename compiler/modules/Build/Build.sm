@@ -76,7 +76,8 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
     defer Timing.leave(timer, prevPhase);
     lm: LIR.Module;
     LIR.init(*lm, m.File, a);
-    defer LIR.destroy(*lm);
+    lmDestroyed := false;
+    defer if !lmDestroyed  LIR.destroy(*lm);
     cg := Codegen.Options.{
         Target        = target,
         Checks        = !release,
@@ -84,6 +85,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         ColdConv      = release,
         EntryPoint    = kind == .Executable,
         SharedLibrary = kind == .SharedLibrary,
+        DiscardNames  = !opts.KeepLL,
         Pool          = opts.Pool,
     };
     if noCRT && kind == .Executable  cg.StartSymbol = sdk.NoCRuntime.StartSymbol;
@@ -100,6 +102,8 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
     objectPath := withExtension(path, sdk.Linker.ObjectExtension, a);
     textPath := "";
     if opts.KeepLL  textPath = withExtension(path, ".ll", a);
+    cleanup: Backend.Cleanup;
+    defer Backend.finishCleanup(*cleanup);
     bo := Backend.Options.{
         Target         = target,
         Release        = release,
@@ -112,15 +116,25 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         FullPath       = opts.FullPath,
         Pool           = opts.Pool,
         PartProcs      = opts.PartProcs,
+        Cleanup        = *cleanup,
     };
     if opts.Timings != null  bo.Times = *opts.Timings.Backend;
     objects, err := Backend.writeObjects(*lm, bo, objectPath, textPath, a);
-    defer for o: objects  OSFS.remove(o);
+    defer removeObjects(objects, opts.Pool);
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;
     }
     _ := Timing.enter(timer, .Link);
+
+    // Free the Lowered IR on a worker thread while the linker runs.
+    destroyGroup: Jobs.Group;
+    destroyJob: Jobs.Job;
+    if opts.Pool != null && opts.Pool.Threads.Count > 0 {
+        lmDestroyed = true;
+        Jobs.submit(opts.Pool, *destroyGroup, *destroyJob, destroyLIRJob, *lm);
+    }
+    defer if lmDestroyed  Jobs.wait(opts.Pool, *destroyGroup);
 
     runtimeObject, rtErr := ensureRuntimeObject(opts, target, kind, release, noCRT, a);
     if rtErr.Count > 0 {
@@ -164,6 +178,29 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
 }
 
 #scope_file
+
+destroyLIRJob :: (data: *void) {
+    LIR.destroy(cast(*LIR.Module) data);
+}
+
+RemoveWork :: struct {
+    Objects: [] string;
+}
+
+removeObjWorker :: (index: s64, data: *void) {
+    w := cast(*RemoveWork) data;
+    OSFS.remove(w.Objects[index]);
+}
+
+removeObjects :: (objects: [] string, pool: *Jobs.Pool) {
+    if objects.Count == 0  return;
+    if pool != null && pool.Threads.Count > 0 && objects.Count > 1 {
+        w := RemoveWork.{ Objects = objects };
+        Jobs.forEach(pool, objects.Count, removeObjWorker, *w);
+        return;
+    }
+    for o: objects  OSFS.remove(o);
+}
 
 // The directory of the cached runtime objects and import libraries, or an empty string and the error.
 cacheDirectory :: (opts: *Options, allocator: Allocator) -> string, string {

@@ -65,6 +65,8 @@ Host :: struct {
     LastMsg:      u64;
     LastWs:       *Workspace;
     LastInstance: *Check.Module;
+    CleanupGroup: Jobs.Group;
+    CleanupJobs:  [..] *Jobs.Job;
 }
 
 WorkspaceState :: enum u8 {
@@ -136,14 +138,18 @@ Event :: struct {
 init :: ($FS: #interface "FileSystem", h: *Host, opts: HostOptions, allocator := context.Allocator) {
     h.* = .{ Opts = opts, Allocator = allocator, Fs = Check.makeFsHooks(FS) };
     h.Workspaces.Allocator = allocator;
+    h.CleanupJobs.Allocator = HEAP;
     h.State.Allocator = allocator;
     h.State.Out = opts.Out;
     h.State.Opts.Compiler = .{ Call = callCompiler, Data = cast(*void) h };
 }
 
 destroy :: (h: *Host) {
+    if h.Opts.Pool != null  Jobs.wait(h.Opts.Pool, *h.CleanupGroup);
+    for j: h.CleanupJobs  free(j, sizeOf(Jobs.Job), HEAP);
+    arrayFree(*h.CleanupJobs);
     for ws: h.Workspaces {
-        freeCheck(ws, all = true);
+        freeCheck(h, ws, all = true);
         Diag.destroy(*ws.Diags);
     }
     Comptime.destroy(*h.State);
@@ -261,7 +267,7 @@ nextEvent :: (h: *Host, ws: *Workspace) -> Event {
                 ws.State = .Written;
                 if ws.Diags.ErrorCount == 0  return .{ Kind = .Phase, Phase = .PostWriteExecutable };
             case .Written;
-                freeCheck(ws);
+                freeCheck(h, ws);
                 ws.State = .Complete;
                 return .{ Kind = .Complete, Failed = ws.Diags.ErrorCount > 0 };
             case .Complete;
@@ -373,7 +379,8 @@ start :: (h: *Host, ws: *Workspace) {
         Timer                   = h.Opts.Timer,
     };
     Comptime.installHooks(h.Fs, *opts, *h.State);
-    ws.Session = Check.beginWithHooks(h.Fs, ws.Entry, root, *ws.Diags, h.Allocator, opts);
+    checkAlloc := ifx isDefault then h.Allocator else HEAP;
+    ws.Session = Check.beginWithHooks(h.Fs, ws.Entry, root, *ws.Diags, checkAlloc, opts);
     for i: 1..<ws.Sources.Count  addSource(ws, ws.Sources[i]);
     ws.Sources.Count = 0;
 }
@@ -396,6 +403,28 @@ addSource :: (ws: *Workspace, src: SourceInput) {
 
 // Lowers the checked program and writes its output with the output hook.
 writeOutput :: (h: *Host, ws: *Workspace) {
+    asyncFree := h.Opts.Pool != null && h.Opts.Pool.Threads.Count > 0;
+    if asyncFree {
+        irClean := cast(*IRCleanup) alloc(sizeOf(IRCleanup), alignOf(IRCleanup), HEAP);
+        zeroBytes(cast(*u8) irClean, sizeOf(IRCleanup));
+        arenaInit(*irClean.Arena, 64 * KiB, HEAP);
+        a := arenaAllocator(*irClean.Arena);
+        IR.init(*irClean.Mod, ws.Entry, a);
+        prev := Timing.enter(h.Opts.Timer, .Lower);
+        Lower.lowerFile(*irClean.Mod, ws.Checked, .{ FullPath = h.Opts.FullPath, Pool = h.Opts.Pool });
+        Timing.leave(h.Opts.Timer, prev);
+
+        // The syntax trees of the entry file are not needed after lowering.
+        if ws.HasArena  arenaFree(*ws.ParseArena);
+        ws.HasArena = false;
+
+        ws.Written = h.Opts.Output.Write(h.Opts.Output.Data, *irClean.Mod, *ws.Diags, ws.ExePath, ws.OutputType, ws.Release);
+        job := new(Jobs.Job, HEAP);
+        arrayAdd(*h.CleanupJobs, job);
+        Jobs.submit(h.Opts.Pool, *h.CleanupGroup, job, destroyIRJob, irClean);
+        return;
+    }
+
     arena: Arena;
     arenaInit(*arena, 64 * KiB, h.Allocator);
     defer arenaFree(*arena);
@@ -415,14 +444,38 @@ writeOutput :: (h: *Host, ws: *Workspace) {
     ws.Written = h.Opts.Output.Write(h.Opts.Output.Data, *m, *ws.Diags, ws.ExePath, ws.OutputType, ws.Release);
 }
 
+IRCleanup :: struct {
+    Arena: Arena;
+    Mod:   IR.Module;
+}
+
+destroyIRJob :: (data: *void) {
+    c := cast(*IRCleanup) data;
+    IR.destroy(*c.Mod);
+    arenaFree(*c.Arena);
+    free(c, sizeOf(IRCleanup), HEAP);
+}
+
+destroyCheckJob :: (data: *void) {
+    Check.destroy(cast(*Check.CheckedFile) data);
+}
+
 // Frees the check of ws. The default workspace keeps its syntax trees and check results until
 // destroy, for the commands that print them.
-freeCheck :: (ws: *Workspace, all := false) {
+freeCheck :: (h: *Host, ws: *Workspace, all := false) {
     if ws.Id == 1 && !all  return;
     if ws.HasArena  arenaFree(*ws.ParseArena);
     ws.HasArena = false;
-    Check.destroy(ws.Checked);
+    if ws.Checked == null  return;
+    checked := ws.Checked;
     ws.Checked = null;
+    if !all && ws.Id != 1 && h.Opts.Pool != null && h.Opts.Pool.Threads.Count > 0 {
+        job := new(Jobs.Job, HEAP);
+        arrayAdd(*h.CleanupJobs, job);
+        Jobs.submit(h.Opts.Pool, *h.CleanupGroup, job, destroyCheckJob, checked);
+        return;
+    }
+    Check.destroy(checked);
 }
 
 // The workspace of the #run that runs in vm.
