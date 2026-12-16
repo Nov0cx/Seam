@@ -32,6 +32,7 @@ Options :: struct {
     Target:   Target.Target; // without an SDK: the host
     Clang:    string;        // empty searches PATH
     CacheDir: string;        // empty: a directory inside the temporary directory
+    NoCache:  bool;          // build all object files; do not use or fill the object cache
     KeepLL:   bool;          // write the LLVM module as text next to the output
     Sanitize: bool;          // the thread sanitizer
     Verify:   bool;          // verify the Lowered IR and the LLVM module
@@ -114,8 +115,22 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         PartProcs      = opts.PartProcs,
     };
     if opts.Timings != null  bo.Times = *opts.Timings.Backend;
+    if !opts.NoCache {
+        cacheDir, cacheErr := cacheDirectory(opts, a);
+        if cacheErr.Count > 0 {
+            Diag.error(diags, null, .{}, "%", cacheErr);
+            return false;
+        }
+        bo.CacheDir = aprint(a, "%/objects", cacheDir);
+        if !Link.makeDirectories(bo.CacheDir) {
+            Diag.error(diags, null, .{}, "cannot create object cache directory '%'", bo.CacheDir);
+            return false;
+        }
+    }
     objects, err := Backend.writeObjects(*lm, bo, objectPath, textPath, a);
-    defer for o: objects  OSFS.remove(o);
+    defer for o: objects {
+        if bo.CacheDir.Count == 0 || !Strings.startsWith(o, bo.CacheDir)  OSFS.remove(o);
+    }
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;
@@ -155,7 +170,7 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
         Diag.error(diags, null, .{}, "%", rtErr);
         return false;
     }
-    err = Link.link(objectPath, path, libs, lo, a);
+    err = Link.link(objects[0], path, libs, lo, a);
     if err.Count > 0 {
         Diag.error(diags, null, .{}, "%", err);
         return false;
@@ -163,15 +178,16 @@ writeOutput :: (data: *void, m: *IR.Module, diags: *Diag.Diagnostics, path: stri
     return true;
 }
 
-#scope_file
-
-// The directory of the cached runtime objects and import libraries, or an empty string and the error.
+// The directory of the cached runtime objects, import libraries, objects and #run results, or an
+// empty string and the error.
 cacheDirectory :: (opts: *Options, allocator: Allocator) -> string, string {
     cacheDir := opts.CacheDir;
     if cacheDir.Count == 0  cacheDir = aprint(allocator, "%/seam-cache", Link.tempDirectory());
-    if !Link.makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create runtime cache directory '%'", cacheDir);
+    if !Link.makeDirectories(cacheDir)  return "", aprint(allocator, "cannot create cache directory '%'", cacheDir);
     return cacheDir, "";
 }
+
+#scope_file
 
 // The import library of the symbols of a DLL, made by the archiver and cached. Its name has the hash of
 // the DLL and the symbols.
