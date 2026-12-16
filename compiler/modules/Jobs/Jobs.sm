@@ -23,9 +23,10 @@ Job :: struct {
 
 // The jobs of one batch. A zero Group is ready to use.
 Group :: struct {
-    Lock:    Mutex;
-    Done:    Condition;
-    Pending: s64;
+    Lock:     Mutex;
+    Done:     Condition;
+    Pending:  s64;   // (remaining << 1) | waiting_bit
+    Signaled: bool;  // guarded by Lock
 }
 
 Pool :: struct #no_copy {
@@ -83,9 +84,7 @@ submit :: (p: *Pool, g: *Group, job: *Job, run: JobProc, data: *void) {
     job.Data  = data;
     job.Group = g;
     job.Next  = null;
-    mutexLock(*g.Lock);
-    g.Pending += 1;
-    mutexUnlock(*g.Lock);
+    atomicAdd(*g.Pending, 2, .Relaxed);
     if p.Threads.Count == 0 {
         runJob(job);
         return;
@@ -101,10 +100,7 @@ submit :: (p: *Pool, g: *Group, job: *Job, run: JobProc, data: *void) {
 // Returns when every job of the group is done. The caller runs queued jobs meanwhile.
 wait :: (p: *Pool, g: *Group) {
     for true {
-        mutexLock(*g.Lock);
-        pending := g.Pending;
-        mutexUnlock(*g.Lock);
-        if pending == 0  return;
+        if atomicLoad(*g.Pending, .Acquire) == 0  return;
 
         mutexLock(*p.Lock);
         job := takeJob(p);
@@ -113,9 +109,14 @@ wait :: (p: *Pool, g: *Group) {
             runJob(job);
             continue;
         }
-        // Every job of the group runs on a worker: sleep until one finishes.
+        // Every job of the group runs on a worker: register as waiter and sleep.
         mutexLock(*g.Lock);
-        for g.Pending > 0  conditionWait(*g.Done, *g.Lock);
+        prev := atomicOr(*g.Pending, 1, .Acquire);
+        if (prev >> 1) > 0 {
+            for !g.Signaled  conditionWait(*g.Done, *g.Lock);
+            g.Signaled = false;
+        }
+        atomicStore(*g.Pending, 0, .Relaxed);
         mutexUnlock(*g.Lock);
         return;
     }
@@ -129,29 +130,57 @@ forEach :: (p: *Pool, count: s64, fn: (index: s64, data: *void), data: *void) {
         for i: 0..<count  fn(i, data);
         return;
     }
-    items := newArray(count, ForItem, HEAP);
-    defer free(items.Data, items.Count * sizeOf(ForItem), HEAP);
-    jobs := newArray(count, Job, HEAP);
-    defer free(jobs.Data, jobs.Count * sizeOf(Job), HEAP);
+    workers := p.Threads.Count;
+    if workers > count - 1  workers = count - 1;
+    st := ForState.{ Fn = fn, Data = data, Count = count, Next = 0 };
+    stackJobs: [64] Job;
+    jobs: [] Job;
+    heapJobs := workers > 64;
+    if heapJobs  jobs = newArray(workers, Job, HEAP);
+    else         jobs = stackJobs[0..<workers];
+    defer if heapJobs  free(jobs.Data, jobs.Count * sizeOf(Job), HEAP);
+
     g: Group;
-    for i: 0..<count {
-        items[i] = .{ Fn = fn, Index = i, Data = data };
-        submit(p, *g, *jobs[i], forEachJob, *items[i]);
+    g.Pending = workers << 1;
+    for i: 0..<workers {
+        jobs[i] = .{
+            Run   = forEachRun,
+            Data  = *st,
+            Group = *g,
+            Next  = ifx i + 1 < workers then *jobs[i + 1] else null,
+        };
     }
+    mutexLock(*p.Lock);
+    if p.Tail != null  p.Tail.Next = *jobs[0];
+    else               p.Head = *jobs[0];
+    p.Tail = *jobs[workers - 1];
+    if workers == 1  conditionSignal(*p.Wake);
+    else             conditionBroadcast(*p.Wake);
+    mutexUnlock(*p.Lock);
+
+    saved := context.Allocator;
+    context.Allocator = HEAP;
+    forEachRun(*st);
+    context.Allocator = saved;
     wait(p, *g);
 }
 
 #scope_file
 
-ForItem :: struct {
+ForState :: struct {
     Fn:    (index: s64, data: *void);
-    Index: s64;
     Data:  *void;
+    Count: s64;
+    Next:  s64;
 }
 
-forEachJob :: (data: *void) {
-    item := cast(*ForItem) data;
-    item.Fn(item.Index, item.Data);
+forEachRun :: (data: *void) {
+    st := cast(*ForState) data;
+    for true {
+        i := atomicAdd(*st.Next, 1, .Relaxed);
+        if i >= st.Count  return;
+        st.Fn(i, st.Data);
+    }
 }
 
 // The caller holds p.Lock.
@@ -170,10 +199,12 @@ runJob :: (job: *Job) {
     job.Run(job.Data);
     context.Allocator = saved;
     g := job.Group;
-    mutexLock(*g.Lock);
-    g.Pending -= 1;
-    if g.Pending == 0  conditionBroadcast(*g.Done);
-    mutexUnlock(*g.Lock);
+    if atomicSub(*g.Pending, 2, .AcqRel) == 3 {
+        mutexLock(*g.Lock);
+        g.Signaled = true;
+        conditionBroadcast(*g.Done);
+        mutexUnlock(*g.Lock);
+    }
 }
 
 workerMain :: (data: *void) {
