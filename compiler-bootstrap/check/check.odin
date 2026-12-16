@@ -783,7 +783,6 @@ begin :: proc(file: ^source.Source_File, root: ^ast.File, diags: ^diag.Diagnosti
 finish :: proc(s: ^Session) -> ^Checked_File {
     c := s.checker
     context.allocator = c.allocator
-    check_lifecycle_directives(c)
     check_post_warnings(c)
     for e in c.all_top_decls {
         if e.kind == .Var {
@@ -819,7 +818,6 @@ make_universe :: proc(table: ^types.Table, context_type: ^types.Type) -> ^Scope 
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoProcedure", type = table.t_type_info_proc})
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoStructMember", type = table.t_type_info_member})
     add_builtin_entity(s, {kind = .Type, name = "InterfaceProcedureKind", type = table.t_interface_proc_kind})
-    add_builtin_entity(s, {kind = .Type, name = "InterfaceLifecycle", type = table.t_interface_lifecycle})
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceParameter", type = table.t_ti_iface_param})
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceProcedure", type = table.t_ti_iface_proc})
     add_builtin_entity(s, {kind = .Type, name = "TypeInfoInterfaceConstant", type = table.t_ti_iface_const})
@@ -1705,7 +1703,7 @@ check_proc_type :: proc(c: ^Checker, pt: ^ast.Proc_Type, is_def := false, is_for
             }
             continue
         }
-        if d.name == "default" || d.name == "optional" || d.name == "required_if" || is_lifecycle_directive(d.name) {
+        if d.name == "default" || d.name == "optional" || d.name == "required_if" {
             if c.module == nil || (c.module.iface == nil && !(c.opts.expand_smi && c.module.is_root)) {
                 error(c, d.span, "'#%s' is only allowed on a procedure of an interface file (.smi)", d.name)
             }

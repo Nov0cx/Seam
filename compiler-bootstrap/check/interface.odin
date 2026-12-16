@@ -63,10 +63,6 @@ resolve_interface_import :: proc(c: ^Checker, d: ^ast.Directive, mod_name, smi_p
         error(c, d.span, "the interface '%s' needs an impl: '#import \"%s\"(impl = \"Name\")'", mod_name, mod_name)
         return nil
     }
-    if dyn, is_dir := impl_node.derived.(^ast.Directive); is_dir && dyn.name == "dynamic" {
-        not_supported(c, impl_node, "'#dynamic' binding")
-        return nil
-    }
     op := check_expr(c, impl_node, types.t_string)
     if c.yielded || op.mode == .Invalid {
         return nil
@@ -1479,7 +1475,7 @@ signature_lit :: proc(c: ^Checker, e: ^Entity, sd: ^ast.Directive) -> ^ast.Proc_
     dirs := make([dynamic]^ast.Directive, c.parse_allocator)
     for d in sig.directives {
         switch d.name {
-        case "default", "optional", "required_if", "modify", "creates", "borrows", "destroys":
+        case "default", "optional", "required_if", "modify":
         case:
             append(&dirs, d)
         }

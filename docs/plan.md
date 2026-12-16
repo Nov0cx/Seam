@@ -38,13 +38,10 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and Seam backend (x86-64 SSE/AVX, later ARM64 NEON) |
 | Interfaces as capabilities | Standard library convention: pass `FileSystem`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
 | Conformance tests | `@test` procedures with one instance parameter `$G: X`; the `Testing` module collects them in the build metaprogram and runs each once per instance that the build file gives (usually from `implementationsOf`) |
-| Hot reload | `#dynamic` plugin impls support `reload(.Entry, path)` between `unselect()` and `select()`, with host-owned state and `#creates` leak checks |
-| Optional procs under `#dynamic` (review C) | Calling an optional proc outside `if Gfx.has(.proc)` or a linked `#required_if` flag is a compile error; runtime crash remains a safety net |
 | `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
-| Generation handles | None built in; `#creates` / `#destroys` object counts handle lifecycle checks |
 | Partial types | None. Interfaces have shared and opaque types; create procs return `*T` and take `allocator := context.Allocator` |
 | IR layers | Seam IR holds language semantics; the Lowered IR holds the code generation decisions and is what both backends read, in both compilers |
 | Targets and platforms | One `Target` value; one folder per platform; LLVM knows nothing of the SDK |
@@ -96,7 +93,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 - [x] Infrastructure: out-of-order wait-and-resume checker, golden error tests (`tests/error`), differential fuzzer (`seam fuzz`), Lowered IR (`lir`, `codegen`), LLVM 23 C API backend, CI for Windows x64 and Linux x64
 - [x] Phase 1 (Core): modules, `#import`, `#load`, `#scope_file`, types (`switch`, `#if`, `ifx`, `using`, unions, `enum_flags`, `#no_copy`, relative pointers, dynamic arrays, slices, variadics, `Any`, `or_return`, `or_else`, `or_break`, `errdefer`), overloading (procedures and operators), generics, `#force_inline`, `#likely`/`#unlikely`/`#cold`, `#tail`, implicit context (`r13`), `Thread` and atomics, allocators, C interop (`#foreign`, `#c_variadic`, `#export`, `-build-mode dll|lib`, `#c_layout`, `#bits`), Seam ABI and C ABI (Windows x64 and System V), full LLVM debug info
 - [x] Phase 2 (Compile-time): `#run`, `#compile_time`, `#assert`, `libffi` `#foreign` calls, `TypeInfo`, typed notes, `#modify`, `#compiles`, `#caller_location`, build metaprograms (`Compiler` module, workspaces, `tests/build`)
-- [x] Phase 3 (Interfaces): `.smi` / `.sm`, static binding, instance and type identity, `#creates` / `#destroys` / `#borrows`, `#where` / `#exists`, `#signature`, `checkAllImplementations`, `Testing` conformance tests, `Prelude` (`Memory`, `Rand`), `OSMemory`, capability interfaces (`Random`, `Clock`, `FileSystem`, `Net`)
+- [x] Phase 3 (Interfaces): `.smi` / `.sm`, static binding, instance and type identity, `#where` / `#exists`, `#signature`, `checkAllImplementations`, `Testing` conformance tests, `Prelude` (`Memory`, `Rand`), `OSMemory`, capability interfaces (`Random`, `Clock`, `FileSystem`, `Net`)
 - [x] Phase 4 (Metaprogramming): `#insert`, `Code`, `#code`, `#unquote`, `TypedCode`, AST construction and rewrite, `#expand` macros, `#caller_scope`, trailing blocks, `forExpansion`, `SOA` module
 - [x] Standard modules (zlib): `Core`, `Utf8`, `Math`, `HashMap` interface (`SwissSWAR`, `BackwardShift`, `LinearTombstone`), `Testing` expectations, `Clock.sleepPrecise`; built-in `print` and `assert` removed
 - [x] Compile-time tooling: `-trace-run`, `-profile-run`, `seam expand`, `seam explain-call`, `compilerReadFile`, `compilerListFiles`, `compilerGetEnv`, macro and `#insert` error chains
@@ -224,7 +221,7 @@ Port in dependency order. Each phase adds `@test` unit tests run by `compiler/Bu
      - [x] Out-of-order wait-and-resume solver and cycle detection
      - [x] Declarations, constants, folding, range checks, expressions, statements, `or_return`/`or_else`/`or_break`/`errdefer`, `#no_copy`, relative pointers, `using`
      - [x] Procedure and operator overloading, generics (`$T`, polymorphic structs, `#modify`, `#compiles`), `TypeInfo` and typed notes
-     - [x] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#creates`/`#destroys`/`#borrows`, `#where`/`#exists`, `#signature`, `checkAllImplementations`
+     - [x] Interfaces (`.smi`/`.sm`), static binding, instance and type identity, `shared_types` dependency check, `#where`/`#exists`, `#signature`, `checkAllImplementations`
      - [x] Metaprogramming hooks: `#run`, `#insert`, `#code`/`#unquote`, `#expand` macros, `#caller_scope`, `forExpansion`, `TypedCode`
      - [x] Compile-time tooling: `seam expand`, `seam explain-call`, expansion-chain diagnostics
    - [x] Milestone: `seam typecheck` matches `compiler-bootstrap` on all `tests/error/` golden diagnostics and `tests/run/` (the diagnostics of all 72 non-`#run` `tests/run/` and all 60 non-`#run` `tests/error/` match `compiler-bootstrap`; `seam typecheck compiler/main.sm` reports only `#run` errors; the 33 `tests/run/` and 12 `tests/error/` tests with `#run` or `#modify` await the VM)
@@ -366,9 +363,9 @@ Run after the swap, before stage F. Measure with `#run` benchmarks (many small `
   - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments
   - [ ] Add VM builtin fast paths for hot byte loops (`copyBytes`, `zeroBytes`, `compareBytes`)
 
-## Stage F: Language phases 5 to 7 (Seam compiler)
+## Stage F: Language phases 6 and 7 (Seam compiler)
 
-Phases 5 and 6 and the standard modules run on the LLVM backend first. Stage E adds the Seam backend after the Solver module, and phase 7 follows stage E.
+Phase 6 and the standard modules run on the LLVM backend first. Stage E adds the Seam backend after the Solver module, and phase 7 follows stage E.
 
 ### Native heap allocator (standard modules)
 
@@ -387,24 +384,12 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`) (needs the native heap allocator: without `libc` there is no `malloc`)
   - [x] `syscall` intrinsic of the `Syscall` module (design document, "System calls"): Linux x86-64 inline `syscall` with `memory`, `rcx` and `r11` clobbers in both compilers; a compile error on other targets and an error in `#run`. Tests `tests/run/syscall_linux.sm` (`// suite: linux`) and `tests/error/syscall.sm`
 
-### Phase 5: Dynamic interfaces
-
-- [ ] `#dynamic .[...]` binding; dispatch tables
-- [ ] Generated API: `Impl`, `available()`, `select()`, `selected()`, `unselect()`, `has(.proc)`, `impl(.X)`
-- [ ] Select rules: crash with a message for calls before `select()`, double `select()`, leaks at `unselect()` (crash paths marked cold automatically)
-- [ ] Impl constants as runtime values; `#if` on them is an error
-- [ ] `#compile_time` procs once per listed impl
-- [ ] Live-object counts from `#creates` / `#destroys`; `#probe`, `#on_unselect`
-- [ ] Optional procs under `#dynamic` (review C): require `if Gfx.has(.proc)` or linked `#required_if` guard at compile time; runtime crash as safety net
-- [ ] Disallow `#add_context` in `#dynamic` interface impls
-
 ### Phase 6: Advanced interfaces
 
 - [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; shown by `seam expand`
 - [ ] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`; disallow `#add_context` in `#plugin` impls
-- [ ] Hot reload for `#dynamic` plugin impls: `reload(.Entry, "path.dll")` between `unselect()` (with `#creates` leak check) and `select()`, preserving host-owned state
 
 ### SIMD
 
@@ -433,7 +418,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Shader subset validation at compile time: reject recursion, dynamic allocation, raw pointers, `context` use and unsupported host calls with errors at `#caller_location`
 - [ ] Emitters from `TypedCode` and `TypeInfo` for SPIR-V (Vulkan), HLSL/DXIL (D3D12), MSL (Metal) and GLSL (OpenGL)
 - [ ] Host and shader struct layout checks (`std140`, `std430` and push constants)
-- [ ] Integration with `#compile_time` `Gfx.compileShader` for static and `#dynamic` bindings
+- [ ] Integration with `#compile_time` `Gfx.compileShader`
 - [ ] Tests: validate generated SPIR-V, DXIL, MSL and GLSL outputs with target shader tools and `Gfx` conformance tests
 
 ### Solver (standard modules)
@@ -448,7 +433,7 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 
 ## Stage E: Seam backend (Seam compiler only)
 
-Goal: the compiler builds itself with the Seam backend (x86-64 first). All tests (phases 1 to 6 and SIMD) pass on both backends.
+Goal: the compiler builds itself with the Seam backend (x86-64 first). All tests (phases 1 to 4, 6 and SIMD) pass on both backends.
 
 - [ ] The Seam backend reads the Lowered IR (design document, "IR layers"), ported to Seam in stage C
 - [ ] `Seam` impl of `Backend.smi`, structured with shared codegen, object and debug writers and per-architecture target encoders (x86-64 in stage E; ARM64 and others later)

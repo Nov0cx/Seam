@@ -6,14 +6,13 @@ Version 0.4 (Bootstrap Phases 1 to 4)
 
 Seam is a statically typed systems programming language with explicit memory management, compile-time execution, and module-level interfaces. Interface files (`.smi`) declare contracts; implementations (`.sm`) satisfy them and are bound at the `#import` site.
 
-This specification defines the Seam language implemented in Phases 1 to 4 of the compiler. Planned features of Phases 5 and 6 (`#dynamic` binding, `#forward`, `#export_instance`, `#plugin`) are marked explicitly.
+This specification defines the Seam language implemented in Phases 1 to 4 of the compiler. Planned features of Phase 6 (`#forward`, `#export_instance`, `#plugin`) are marked explicitly.
 
 ### Design Principles
 
 - No hidden allocations and no hidden control flow.
 - No classes, no per-object vtables, and no closures.
 - Zero initialization of all variables and omitted fields.
-- Identical user code for static and `#dynamic` interface bindings.
 - Compile-time `#run` code runs in the IR interpreter, independent of any machine-code backend.
 
 ## 2. Lexical Structure
@@ -48,15 +47,14 @@ Directives start with `#` and use `lower_snake_case`:
 #unquote          #expand           #if                 #assert
 #compiles         #exists           #where              #interface
 #implements       #signature        #distinct           #opaque
-#default          #optional         #required_if        #creates
-#destroys         #borrows          #compile_time       #modify
-#caller_location  #caller_scope     #procedure_of_call  #type
-#no_copy          #c_layout         #bits               #c_call
-#c_variadic       #foreign          #library            #system_library
-#export           #force_inline     #cold               #tail
-#likely           #unlikely         #no_bounds_check    #no_warnings
-#thread_local     #add_context      #complete           #symmetric
-#string           #compiler         #intrinsic
+#default          #optional         #required_if        #compile_time
+#modify           #caller_location  #caller_scope       #procedure_of_call
+#type             #no_copy          #c_layout           #bits
+#c_call           #c_variadic       #foreign            #library
+#system_library   #export           #force_inline       #cold
+#tail             #likely           #unlikely           #no_bounds_check
+#no_warnings      #thread_local     #add_context        #complete
+#symmetric        #string           #compiler           #intrinsic
 ```
 
 ### Literals
@@ -477,13 +475,11 @@ An implementation file starts with `#implements Interface, "ImplName";` (or `#im
 - **Instance identity:** two imports with the same interface, impl, and arguments produce the same instance unless `#distinct` is appended (`M2 :: #import "FileSystem"(impl = "Memory") #distinct;`).
 - **Type identity:** shared types are identical across all instances of an interface (`Ref.Color == Real.Color`). Opaque types are distinct per instance (`Ref.Buffer != Real.Buffer`) with no implicit conversion.
 - **Generic over instances:** `run :: ($G: #interface "Gfx", d: *G.Device)` instantiates once per interface instance.
-- **Lifecycle annotations:** `#creates`, `#creates(when = ok)`, `#destroys(param)`, and `#borrows` are checked at compile time on interface procedures.
 - **Conformance tests:** `@test` procedures with one `$G: Interface` parameter are collected by the `Testing` module and run against every implementation returned by `implementationsOf`.
 
-### Planned Interface Features (Phases 5 and 6)
+### Planned Interface Features (Phase 6)
 
-- **Phase 5 (`#dynamic` binding):** `#import "Gfx"(impl = #dynamic .["Vulkan", "D3D12"])` generates a runtime dispatch table (`Impl`, `available`, `select`, `selected`, `unselect`, `has`, `#probe`, `#on_unselect`, live-object leak checks from `#creates`/`#destroys`, compile-time guard checks for `#optional` procs).
-- **Phase 6:** `#forward inner;` declaration-level wrapper forwarding, `#export_instance` C API generation, and `#plugin` runtime dynamic library loading with hot reload.
+- **Phase 6:** `#forward inner;` declaration-level wrapper forwarding, `#export_instance` C API generation, and `#plugin` runtime dynamic library loading.
 
 ## 15. C Interop
 
@@ -822,8 +818,6 @@ ProcDirective ::= "#expand" | "#compile_time" | "#compiler" | "#intrinsic"
                 | "#no_warnings" [ "(" ArgList ")" ]
                 | "#c_call" | "#c_variadic" | "#symmetric"
                 | "#default" | "#optional" | "#required_if" Expr
-                | "#creates" [ "(" "when" "=" Ident ")" ]
-                | "#destroys" "(" Ident ")" | "#borrows"
                 | "#foreign" Ident [ StringLit ]
                 | "#export" [ StringLit ] ;
 
