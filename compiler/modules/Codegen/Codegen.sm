@@ -58,17 +58,24 @@ NO_SLOT   :: cast(LIR.Slot) 0xFFFF_FFFF;
 // Lowered IR module that they add to.
 Shared :: struct {
     Lock:       Thread.Mutex;
+    Parallel:   bool;
     Runtime:    [RUNTIME_FN_COUNT] LIR.ProcRef;
     HasRuntime: [RUNTIME_FN_COUNT] bool;
-    Next:       s64;   // the next procedure for a worker
     Scratch:    [..] *Arena; // the scratch arenas of the workers: the registries point into them
+    PadNext:    [64] u8;     // keep Next off the cache line of Lock and HasRuntime
+    Next:       s64;         // the next procedure for a worker
 }
 
 Gen :: struct {
     Sh:           *Shared;
     Base:         Counts;    // the module before the workers added to it
     Depth:        s64;       // locks of Sh.Lock that this worker holds
-    LSeamSigs:    *HM.Map(*Types.Type, LIR.SigRef);  // what this worker saw in the shared registries
+    BaseSeamSigs: *HM.Map(*Types.Type, LIR.SigRef);  // read-only snapshots from declareProcs during parallel genProcs
+    BaseCSigs:    *HM.Map(*Types.Type, LIR.SigRef);
+    BaseSeamAbis: *HM.Map(*Types.Type, *SeamAbi);
+    BaseCAbis:    *HM.Map(*Types.Type, *CAbi);
+    BaseCResults: *HM.Map(*Types.Type, *Types.Type);
+    LSeamSigs:    *HM.Map(*Types.Type, LIR.SigRef);  // per-worker cache of overflow entries
     LCSigs:       *HM.Map(*Types.Type, LIR.SigRef);
     LSeamAbis:    *HM.Map(*Types.Type, *SeamAbi);
     LCAbis:       *HM.Map(*Types.Type, *CAbi);
@@ -147,7 +154,6 @@ lowerModule :: (out: *LIR.Module, m: *IR.Module, diags: *Diag.Diagnostics, opts:
     zeroBytes(cast(*u8) g.Sh, sizeOf(Shared));
     g.Sh.Scratch.Allocator = s;
     defer for a: g.Sh.Scratch  arenaFree(a);
-    initLocalCaches(*g);
 
     declareFileStrings(*g);
     declareStrings(*g);
@@ -166,19 +172,21 @@ lowerModule :: (out: *LIR.Module, m: *IR.Module, diags: *Diag.Diagnostics, opts:
 
 initLocalCaches :: (g: *Gen) {
     s := g.ScratchAlloc;
-    g.LSeamSigs = HM.create(*Types.Type, LIR.SigRef, 64, s);
-    g.LCSigs    = HM.create(*Types.Type, LIR.SigRef, 16, s);
-    g.LSeamAbis = HM.create(*Types.Type, *SeamAbi, 64, s);
-    g.LCAbis    = HM.create(*Types.Type, *CAbi, 16, s);
+    g.LSeamSigs = HM.create(*Types.Type, LIR.SigRef, 8, s);
+    g.LCSigs    = HM.create(*Types.Type, LIR.SigRef, 4, s);
+    g.LSeamAbis = HM.create(*Types.Type, *SeamAbi, 8, s);
+    g.LCAbis    = HM.create(*Types.Type, *CAbi, 4, s);
     g.LCResults = HM.create(*Types.Type, *Types.Type, 4, s);
 }
 
 lockShared :: (g: *Gen) {
+    if !g.Sh.Parallel  return;
     if g.Depth == 0  Thread.mutexLock(*g.Sh.Lock);
     g.Depth += 1;
 }
 
 unlockShared :: (g: *Gen) {
+    if !g.Sh.Parallel  return;
     g.Depth -= 1;
     if g.Depth == 0  Thread.mutexUnlock(*g.Sh.Lock);
 }
@@ -209,6 +217,30 @@ genProcs :: (g: *Gen) {
     arrayReserve(*out.Sigs, base.Sigs + 2 * nProcs + RUNTIME_FN_COUNT + 16);
     arrayReserve(*out.Globals, base.Globals + g.M.Aggregates.Count + 16);
 
+    if count == 1 {
+        for i: 0..<nProcs {
+            if IR.isForeign(g.M.Procs[i])  continue;
+            arenaReset(*g.ProcArena);
+            genProc(g, i);
+        }
+        g.Base = base;
+        return;
+    }
+
+    // Freeze the signatures and ABIs from declareProcs as read-only snapshots; new indirect proc types
+    // go into small locked overflow maps.
+    s := g.ScratchAlloc;
+    g.BaseSeamSigs = g.SeamSigs;
+    g.BaseCSigs    = g.CSigs;
+    g.BaseSeamAbis = g.SeamAbis;
+    g.BaseCAbis    = g.CAbis;
+    g.BaseCResults = g.CResults;
+    g.SeamSigs     = HM.create(*Types.Type, LIR.SigRef, 16, s);
+    g.CSigs        = HM.create(*Types.Type, LIR.SigRef, 8, s);
+    g.SeamAbis     = HM.create(*Types.Type, *SeamAbi, 16, s);
+    g.CAbis        = HM.create(*Types.Type, *CAbi, 8, s);
+    g.CResults     = HM.create(*Types.Type, *Types.Type, 4, s);
+
     ws := WorkerSet.{ Workers = newArray(count, Gen, g.ScratchAlloc) };
     for i: 0..<count {
         w := *ws.Workers[i];
@@ -226,10 +258,12 @@ genProcs :: (g: *Gen) {
         w.Depth = 0;
         initLocalCaches(w);
     }
-    g.Sh.Next = 0;
+    g.Sh.Next     = 0;
+    g.Sh.Parallel = true;
     procData := (cast(*RawArray) *out.Procs).Data;
     sigData  := (cast(*RawArray) *out.Sigs).Data;
     Jobs.forEach(g.Opts.Pool, count, workerRun, *ws);
+    g.Sh.Parallel = false;
     assert((cast(*RawArray) *out.Procs).Data == procData && (cast(*RawArray) *out.Sigs).Data == sigData, "Codegen: a list of the Lowered IR grew while workers read it");
     for i: 0..<count  arenaFree(*ws.Workers[i].ProcArena);
     g.Base = base;
@@ -238,12 +272,17 @@ genProcs :: (g: *Gen) {
 workerRun :: (index: s64, data: *void) {
     ws := cast(*WorkerSet) data;
     w := *ws.Workers[index];
+    n := w.M.Procs.Count;
     for true {
-        i := Thread.atomicAdd(*w.Sh.Next, 1);
-        if i >= w.M.Procs.Count  break;
-        if IR.isForeign(w.M.Procs[i])  continue;
-        arenaReset(*w.ProcArena);
-        genProc(w, i);
+        start := Thread.atomicAdd(*w.Sh.Next, 4, .Relaxed);
+        if start >= n  break;
+        end := start + 4;
+        if end > n  end = n;
+        for i: start..<end {
+            if IR.isForeign(w.M.Procs[i])  continue;
+            arenaReset(*w.ProcArena);
+            genProc(w, i);
+        }
     }
 }
 
