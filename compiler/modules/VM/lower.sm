@@ -102,9 +102,15 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.BodyAlign  = 8;
     countUses(*l);
 
+    // The slots that a call zeroes come first.
+    zero := slotsToZero(*l);
     l.Slots = newArray(p.Slots.Count, u32, TEMP);
     for s, i: p.Slots {
-        l.Slots[i] = bodyAlloc(*l, s.Type.Size, s.Type.Align);
+        if zero[i]  l.Slots[i] = bodyAlloc(*l, s.Type.Size, s.Type.Align);
+    }
+    zeroSize := l.BodySize;
+    for s, i: p.Slots {
+        if !zero[i]  l.Slots[i] = bodyAlloc(*l, s.Type.Size, s.Type.Align);
     }
 
     nParams := IR.paramCount(l.M, p);
@@ -148,7 +154,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     pc.FrameAlign  = cast(u32) l.BodyAlign;
     pc.FrameSize   = cast(u32) Types.alignForward(bodyOffset + l.BodySize, l.BodyAlign);
     pc.ZeroOffset  = cast(u32) bodyOffset;
-    pc.ZeroSize    = pc.FrameSize - pc.ZeroOffset;
+    pc.ZeroSize    = cast(u32) zeroSize;
     reloc := Relocation.{ RegCount = nIR, BodyOffset = cast(u32) bodyOffset };
     relocate(l.Code, reloc);
 
@@ -282,6 +288,50 @@ successors :: (p: *IR.Proc, b: s64) -> [2] s64, s64 {
         return out, 2;
     }
     return out, 0;
+}
+
+// The slots that can be read before a write, by slot. A slot is written first when its first use on
+// the path from the entry is a store of all its bytes. The path follows a Br to a block that has no
+// other predecessor. The registers and aggregate values are written before their uses.
+slotsToZero :: (l: *Lowerer) -> [] bool {
+    p := l.P;
+    zero := newArray(p.Slots.Count, bool, TEMP);
+    done := newArray(p.Slots.Count, bool, TEMP);
+    preds := newArray(p.Blocks.Count, s32, TEMP);
+    for blk: p.Blocks {
+        if blk.Instrs.Count == 0  continue;
+        last := blk.Instrs[blk.Instrs.Count - 1];
+        if last.Op == .Br  preds[cast(s64) last.ThenBlock] += 1;
+        if last.Op == .BrIf {
+            preds[cast(s64) last.ThenBlock] += 1;
+            preds[cast(s64) last.ElseBlock] += 1;
+        }
+    }
+    b: s64 = 0;
+    for steps: 0..<p.Blocks.Count {
+        instrs := p.Blocks[b].Instrs;
+        for instr: instrs {
+            for v, k: instr.Args {
+                if v.Kind != .Slot  continue;
+                s := cast(s64) v.SlotVal;
+                if done[s]  continue;
+                done[s] = true;
+                written := k == 0 && instr.Op == .Store && instr.Type.Size == p.Slots[s].Type.Size;
+                for w, j: instr.Args {
+                    if j > 0 && w.Kind == .Slot && cast(s64) w.SlotVal == s  written = false;
+                }
+                zero[s] = !written;
+            }
+        }
+        if instrs.Count == 0  break;
+        last := instrs[instrs.Count - 1];
+        if last.Op != .Br || cast(s64) last.ThenBlock == 0 || preds[cast(s64) last.ThenBlock] != 1  break;
+        b = cast(s64) last.ThenBlock;
+    }
+    for s: 0..<p.Slots.Count {
+        if !done[s]  zero[s] = true;
+    }
+    return zero;
 }
 
 countUses :: (l: *Lowerer) {
