@@ -388,12 +388,12 @@ Bottlenecks (2026-12-16, `perf` on Linux with a release compiler with debug info
   - [x] Reuse the VM `Stack` and `Data` virtual arenas instead of reserving and releasing `4 GiB` + `64 GiB` of virtual memory per `#run`. Strings, globals, the initial bytes of the globals and the allocations are parts of one reservation, in a fixed address order, so the order of the blocks of a `#run` result does not depend on the OS
   - [x] Keep `#run` isolation by resetting mutable globals from an initial snapshot and keeping read-only string constants in place (`VM.begin`: all globals from `Machine.Initial`; the allocations are rewound; each run resolves its C functions again, so the `#run` record has the C functions that it calls)
   - [x] Replace the linear scan in `VM.regionOf` with binary search over sorted global and string address ranges so result serialization scales with module size
-- [ ] Reduce per-call frame overhead and bytecode count in `compiler/modules/VM/`:
-  - [ ] Stop copying `ProcCode.Consts` into every call frame in `pushFrame`: read constants from `ProcCode.Consts` directly or encode small constants as inline immediates
-  - [ ] Zero only declared frame slots that can be read before write instead of zeroing the entire frame body on every call
-  - [ ] Compact frames by reusing dead scalar register and temporary aggregate offsets during bytecode lowering so hot frames stay in L1 cache
-  - [ ] Fold constant `FieldAddr` and `IndexAddr` offsets into `LoadU8..Load64` and `Store8..Store64` (the offset operand already exists and is currently always `0`)
-  - [ ] Coalesce redundant slot `Mov` instructions (`Load`/`Store` to frame slots) and fuse hot compare-and-branch pairs (`BrLtS64`, `BrLeS64`, `BrEqI`, `BrNeI`) and small-immediate arithmetic (`AddImm64`, `SubImm64`)
+- [x] Reduce per-call frame overhead and bytecode count in `compiler/modules/VM/` (`run-heavy`: `#run` time 35 percent less, `docs/benchmarks.md`):
+  - [x] No constant pool in the frame: constants are immediates of the instructions (`MovImm`, `StrConst`, the `Imm` compare-branches), and a block makes each constant once in a temporary
+  - [x] Zero only the slots that a call can read before a write (`ProcCode.ZeroOffset`, `ZeroSize`)
+  - [x] Compact frames: registers, temporaries and aggregate values share frame memory when they are not live at the same time (`compactFrame`, liveness of the blocks for values that cross blocks). A frame of at most 128 bytes stays as it is, because the analysis costs more than it gives there
+  - [x] Fold constant `FieldAddr` and `IndexAddr` offsets into `LoadU8..Load64` and `Store8..Store64`
+  - [x] A load or store of a whole slot names the slot instead of a copy, and a value that goes into a slot is made in it. Fused compare-and-branch (`BrLtS64`, `BrLeS64`, `BrEqI`, `BrNeI` and others) and `AddImm64`, `SubImm64`
 - [ ] Speed up VM dispatch and hot operations (`compiler/modules/VM/exec.sm`, `machine.sm`):
   - [ ] Benchmark direct-threaded bytecode (pre-resolved handler pointers in the instruction stream) against the current table-indexed `#tail` dispatch and adopt the faster form
   - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments

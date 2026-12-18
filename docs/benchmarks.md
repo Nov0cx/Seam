@@ -192,6 +192,26 @@ Notes:
 - The wall times of this host change much from run to run (`before`, `run-many`: 1,150 to 2,066 ms). The `#run` times are stable.
 - `run-heavy` does not change. The VM runs the same bytecode.
 
+## `#run` with smaller frames and fewer instructions
+
+The VM changes of "Reduce per-call frame overhead and bytecode count" (`docs/plan.md`): offsets folded into loads and stores, fused compare-and-branch, immediates instead of a constant pool, slots named instead of copied, zeroing of only the slots that a call can read before a write, and compact frames.
+
+- Host: Windows 10 x64, AMD Ryzen 5 2600X, LLVM 23.1.4. The host of the table above
+- Compilers: release builds of `c1bf369` (`before`) and of this change (`after`), `-jobs 1 -no-cache`, 5 interleaved runs. `#run`: the `#run` time of `-timings`, range of the runs
+- The programs of both compilers give the same output
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 583 to 730 | 25 to 29 |
+| `run-many` | after | 587 to 698 | 24 to 29 |
+| `run-heavy` | before | 1,088 to 1,124 | 988 to 1,024 |
+| `run-heavy` | after | 752 to 766 | 651 to 664 |
+
+Notes:
+
+- `run-heavy`: the `#run` time is 35 percent less. The bytecode has fewer instructions, and the frames of the hot procedures are smaller (in the unit tests, the loop of `sum` has 6 instructions instead of 13 and its frame 72 bytes instead of 208).
+- `run-many`: the `#run` time does not change. Its procedures are small, so the lowering does not compact their frames.
+
 ## Reproducing
 
 With Thor:
