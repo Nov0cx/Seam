@@ -61,6 +61,7 @@ Lowerer :: struct {
     UseCount:   [] s32;   // by IR register: the uses in instruction arguments
     UseBlock:   [] s64;   // by IR register: the block of all its uses; -1 for none, -2 for more than one block
     AddrUses:   [] s32;   // by IR register: the uses as the address of a load, store, FieldAddr or IndexAddr
+    Escaped:    [] bool;  // by slot: used other than as the address of a load or store of all its bytes
     Temps:      u32;
     BodySize:   s64;
     BodyAlign:  s64;
@@ -70,6 +71,7 @@ Lowerer :: struct {
     Spans:      [..] PCSpan;
     Foreign:    [..] ForeignCall;
     Block:      s64;
+    Index:      s64;      // of the instruction in the block
 }
 
 #scope_export
@@ -126,7 +128,8 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
         l.BlockPCs[b] = l.Code.Count;
         next: s64 = -1;
         if k + 1 < order.Count  next = order[k + 1];
-        for instr: p.Blocks[b].Instrs {
+        for instr, i: p.Blocks[b].Instrs {
+            l.Index = i;
             lowerInstr(*l, instr, next);
         }
     }
@@ -284,10 +287,17 @@ countUses :: (l: *Lowerer) {
     l.UseCount = newArray(n, s32, TEMP);
     l.UseBlock = newArray(n, s64, TEMP);
     l.AddrUses = newArray(n, s32, TEMP);
+    l.Escaped  = newArray(l.P.Slots.Count, bool, TEMP);
     for i: 0..<n  l.UseBlock[i] = -1;
     for blk, b: l.P.Blocks {
         for instr: blk.Instrs {
             for v, k: instr.Args {
+                if v.Kind == .Slot {
+                    s := cast(s64) v.SlotVal;
+                    whole := k == 0 && (instr.Op == .Load || instr.Op == .Store) && instr.Type.Size == l.P.Slots[s].Type.Size;
+                    if !whole  l.Escaped[s] = true;
+                    continue;
+                }
                 if v.Kind != .Reg  continue;
                 r := cast(s64) v.RegVal;
                 l.UseCount[r] += 1;
@@ -307,6 +317,89 @@ isAddrUse :: (op: IR.Op) -> bool {
 usedOnceHere :: (l: *Lowerer, r: IR.Reg) -> bool {
     i := cast(s64) r;
     return l.UseCount[i] == 1 && l.UseBlock[i] == l.Block;
+}
+
+// True when the value of loc is read from the bytes of slot s when it is used.
+readsSlot :: (l: *Lowerer, loc: Loc, s: s64) -> bool {
+    lo := l.Slots[s];
+    hi := lo + cast(u32) Math.max(l.P.Slots[s].Type.Size, cast(s64) 1);
+    in :: (x: u32, lo: u32, hi: u32) -> bool { return x >= lo && x < hi; }
+    if loc.Kind == {
+        case .Scalar, .Agg, .Addr;  return in(loc.Offset, lo, hi);
+        case .Cmp;  return in(loc.Offset, lo, hi) || in(loc.Second, lo, hi);
+    }
+    return false;
+}
+
+// True when the load of slot s that defines r at the instruction that is lowered can name the bytes
+// of the slot: r and the values made from it without a copy (Extract, and a compare or address that
+// its use makes) are used only in this block, and no store to s comes before their last use. The
+// search stops after MAX_SCAN instructions.
+canNameSlot :: (l: *Lowerer, r: IR.Reg, s: s64) -> bool {
+    MAX_SCAN :: 64;
+    if l.UseBlock[cast(s64) r] == -2  return false;
+    derived: [8] IR.Reg;
+    nDerived := 1;
+    derived[0] = r;
+    left := cast(s64) l.UseCount[cast(s64) r];
+    instrs := l.P.Blocks[l.Block].Instrs;
+    k := l.Index + 1;
+    for left > 0 {
+        if k >= instrs.Count || k > l.Index + MAX_SCAN  return false;
+        in := instrs[k];
+        if (in.Op == .Store || in.Op == .AtomicStore) && in.Args[0].Kind == .Slot && cast(s64) in.Args[0].SlotVal == s  return false;
+        uses := false;
+        for v: in.Args {
+            if v.Kind != .Reg  continue;
+            for j: 0..<nDerived {
+                if derived[j] == v.RegVal {
+                    uses = true;
+                    left -= 1;
+                }
+            }
+        }
+        lazy := in.Op == .Extract || in.Op == .Cmp || in.Op == .FieldAddr || in.Op == .IndexAddr;
+        if uses && lazy && in.Dst != IR.NO_REG {
+            d := cast(s64) in.Dst;
+            if nDerived == derived.Count || l.UseBlock[d] == -2  return false;
+            derived[nDerived] = in.Dst;
+            nDerived += 1;
+            left += cast(s64) l.UseCount[d];
+        }
+        k += 1;
+    }
+    return true;
+}
+
+// The slot that the value of r is made in: the only use of r is a store of all 8 bytes of a slot
+// whose address does not escape, in the same block, and no instruction between them reads the slot.
+// -1 when there is none.
+storeTarget :: (l: *Lowerer, r: IR.Reg) -> s64 {
+    MAX_SCAN :: 64;
+    if !usedOnceHere(l, r)  return -1;
+    instrs := l.P.Blocks[l.Block].Instrs;
+    k := l.Index + 1;
+    for k < instrs.Count && k <= l.Index + MAX_SCAN {
+        in := instrs[k];
+        uses := false;
+        for v: in.Args {
+            if v.Kind == .Reg && v.RegVal == r  uses = true;
+        }
+        if uses {
+            if in.Op != .Store || in.Args[0].Kind != .Slot  return -1;
+            s := cast(s64) in.Args[0].SlotVal;
+            if l.Escaped[s] || in.Type.Size != 8 || isAggregate(in.Type)  return -1;
+            for j: l.Index + 1..<k {
+                for v: instrs[j].Args {
+                    if v.Kind == .Slot && cast(s64) v.SlotVal == s  return -1;
+                    if v.Kind == .Reg && readsSlot(l, l.Locs[cast(s64) v.RegVal], s)  return -1;
+                }
+            }
+            return s;
+        }
+        k += 1;
+    }
+    return -1;
 }
 
 fitsS32 :: (x: s64) -> bool {
@@ -634,6 +727,8 @@ newLoc :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type) -> Loc {
         if t.Size == 0  return .{};
         return .{ Kind = .Agg, Offset = bodyAlloc(l, t.Size, t.Align) };
     }
+    s := storeTarget(l, dst);
+    if s >= 0  return .{ Kind = .Scalar, Offset = l.Slots[s] };
     return .{ Kind = .Scalar, Offset = regOffset(cast(s64) dst) };
 }
 
@@ -1061,6 +1156,13 @@ lowerConv :: (l: *Lowerer, instr: IR.Instr) {
 }
 
 lowerLoad :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type, addrVal: IR.Value) {
+    if addrVal.Kind == .Slot && t.Size > 0 && (t.Size == 8 || isAggregate(t)) {
+        s := cast(s64) addrVal.SlotVal;
+        if !l.Escaped[s] && canNameSlot(l, dst, s) {
+            define(l, dst, .{ Kind = ifx isAggregate(t) then LocKind.Agg else LocKind.Scalar, Offset = l.Slots[s] });
+            return;
+        }
+    }
     addr := address(l, addrVal, !isAggregate(t));
     d := define(l, dst, newLoc(l, dst, t));
     if d.Kind == .None  return;
@@ -1093,6 +1195,7 @@ lowerStore :: (l: *Lowerer, t: *Types.Type, addrVal: IR.Value, val: IR.Value) {
     }
     x := scalar(l, val, t);
     if addr.InFrame {
+        if t.Size >= 8 && x == addr.Offset  return;
         if t.Size >= 8  emit2(l, .Mov, addr.Offset, x);
         else            emit2(l, widthOp(.StoreFrame8, t.Size), addr.Offset, x);
     } else {
