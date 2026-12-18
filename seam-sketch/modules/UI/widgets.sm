@@ -1,0 +1,290 @@
+// modules/UI/widgets.sm
+//
+// Widgets are procedures that return their result at once: `if button("Save")  save();`.
+// Containers are `#expand` macros with a trailing block, so the end call cannot be forgotten.
+// Each widget takes `loc := #caller_location` for its ID. No widget allocates outside the
+// UI arenas.
+
+// Interaction
+
+hit :: (r: Rect, x: f32, y: f32) -> bool {
+    return x >= r.Pos[0] && y >= r.Pos[1] && x < r.Pos[0] + r.Size[0] && y < r.Pos[1] + r.Size[1];
+}
+
+// Uses the rectangle of the last frame. @Incomplete: the clip rectangle of the parent and the
+// order of floating nodes do not limit the hit test yet.
+interact :: (n: *Node) -> Signal {
+    ui := context.UI;
+    in := *ui.Input;
+    sig: Signal;
+
+    if hit(n.Rect, in.MouseX, in.MouseY) && (ui.Active == 0 || ui.Active == n.ID)  ui.NextHot = n.ID;
+    sig.Hovered = ui.Hot == n.ID;
+
+    pressed  := in.MouseDown && !ui.MouseWasDown;
+    released := !in.MouseDown && ui.MouseWasDown;
+    if sig.Hovered && pressed {
+        ui.Active = n.ID;
+        sig.Pressed = true;
+    }
+    if ui.Active == n.ID {
+        if in.MouseDown {
+            sig.Dragging = true;
+            sig.DragX = in.MouseX - ui.LastMouse[0];
+            sig.DragY = in.MouseY - ui.LastMouse[1];
+        }
+        if released {
+            sig.Released = true;
+            sig.Clicked  = sig.Hovered;
+            ui.Active = 0;
+        }
+    }
+
+    rate := min(1.0, in.DeltaTime * 12);
+    n.HotT    += ((ifx sig.Hovered then 1.0 else 0.0) - n.HotT) * rate;
+    n.ActiveT += ((ifx ui.Active == n.ID then 1.0 else 0.0) - n.ActiveT) * rate;
+    return sig;
+}
+
+// Scopes
+
+// within(n) { ... }: adds widgets to `n` instead of the current container.
+within :: (n: *Node, body: Code) #expand {
+    __old := context.UI.Current;
+    context.UI.Current = n;
+    defer context.UI.Current = __old;
+    #insert body;
+}
+
+// uiKey(entity.ID) { ... }: IDs in the block depend on `key`, not on the order of calls.
+uiKey :: (key: $K, body: Code) #expand {
+    pushSeed(keySeed(key));
+    defer popSeed();
+    #insert body;
+}
+
+pushStyle :: (style: Style) {
+    ui := context.UI;
+    assert(ui.StyleDepth < MAX_DEPTH, "UI: styles nested deeper than MAX_DEPTH");
+    ui.Styles[ui.StyleDepth] = style;
+    ui.StyleDepth += 1;
+}
+
+popStyle :: () {
+    ui := context.UI;
+    assert(ui.StyleDepth > 1, "UI: popStyle without pushStyle");
+    ui.StyleDepth -= 1;
+}
+
+currentStyle :: () -> Style { ui := context.UI; return ui.Styles[ui.StyleDepth - 1]; }
+
+// withStyle(s) { ... }: nodes made in the block copy `s`.
+withStyle :: (style: Style, body: Code) #expand {
+    pushStyle(style);
+    defer popStyle();
+    #insert body;
+}
+
+// Keyed lists
+//
+// for uiList(entities) { label(it.Name); }
+//
+// Each element gets a key scope. The key is the field with `@uiKey`, else the index.
+// With a `@uiKey` field the widgets keep their state when the list is sorted or changed.
+
+UIList :: struct ($T: Type) { Items: [] T; }
+
+uiList :: (items: [] $T) -> UIList(T) { return .{ items }; }
+
+forExpansion :: (list: UIList($T), body: Code, flags: ForFlags) #expand {
+    BY_POINTER :: cast(bool) (flags & .Pointer);
+    for __index: 0..<list.Items.Count {
+        __item := *list.Items[__index];
+        #insert #run listKeyCode(T);
+        defer popSeed();
+        #if BY_POINTER  `it := __item;
+        else            `it := __item.*;
+        `itIndex := __index;
+        #insert body;
+    }
+}
+
+listKeyCode :: (T: Type) -> string #compile_time {
+    info := cast(*TypeInfo) T;
+    if info.Type == .Struct {
+        for (cast(*TypeInfoStruct) info).Members {
+            if hasNote(it.Notes, "uiKey")  return tprint("pushSeed(keySeed(__item.%));", it.Name);
+        }
+    }
+    return "pushSeed(cast(u64) __index);";
+}
+
+// Containers
+
+row :: (gap: f32 = -1, loc := #caller_location, body: Code) #expand {
+    __n := pushNode("", .{ Layout = .X }, loc);
+    if gap >= 0  __n.Style.Gap = gap;
+    defer popNode();
+    #insert body;
+}
+
+column :: (gap: f32 = -1, loc := #caller_location, body: Code) #expand {
+    __n := pushNode("", .{ Layout = .Y }, loc);
+    if gap >= 0  __n.Style.Gap = gap;
+    defer popNode();
+    #insert body;
+}
+
+// A clipped region with a fixed height that scrolls with the mouse wheel.
+scroll :: (height: f32, loc := #caller_location, body: Code) #expand {
+    __n := pushNode("", .{ Flags = .Clip | .Scroll, Width = FILL, Height = px(height) }, loc);
+    defer popNode();
+    scrollInput(__n);
+    #insert body;
+}
+
+scrollInput :: (n: *Node) {
+    ui := context.UI;
+    if hit(n.Rect, ui.Input.MouseX, ui.Input.MouseY)  n.Scroll[1] -= ui.Input.Wheel * LINE_H * 3;
+}
+
+WindowState :: struct {
+    Open: bool = true;
+    X:    f32  = 20;
+    Y:    f32  = 20;
+}
+
+// window("Settings") { ... }: a floating panel. Drag the title bar to move it.
+// The position and the open flag are retained in the window node.
+window :: (title: string, width: f32 = 280, loc := #caller_location, body: Code) #expand {
+    __w := pushNode(title, .{ Flags = .Floating | .Background | .Border | .Clip, Width = px(width) }, loc);
+    defer popNode();
+    if windowChrome(__w) {
+        #insert body;
+    }
+}
+
+windowChrome :: (w: *Node) -> bool {
+    ui := context.UI;
+    st := uiState(WindowState, .{ X = 20 + 300 * cast(f32) ui.WindowCount });
+    ui.WindowCount += 1;
+    bar := touchNode(makeID("", #caller_location), w.Label, .{ Flags = .Clickable | .Background | .Text, Layout = .X, Width = FILL });
+    bar.Style.Background = bar.Style.Border;
+
+    sig := interact(bar);
+    if sig.Dragging {
+        st.X += sig.DragX;
+        st.Y += sig.DragY;
+    }
+    within(bar) {
+        spacer();
+        if button(ifx st.Open then "-" else "+")  st.Open = !st.Open;
+    }
+
+    w.Rect.Pos[0] = st.X;
+    w.Rect.Pos[1] = st.Y;
+    return st.Open;
+}
+
+// treeNode("Physics") { ... }: a section that opens and closes. The flag is retained.
+treeNode :: (title: string, loc := #caller_location, body: Code) #expand {
+    __t := pushNode(title, .{ Width = FILL }, loc);
+    defer popNode();
+    if sectionHeader(__t) {
+        #insert body;
+    }
+}
+
+sectionHeader :: (n: *Node) -> bool {
+    open := uiState(bool, false);
+    text := tprint("% %", ifx open.* then "v" else ">", n.Label);
+    head := touchNode(makeID("", #caller_location), text, .{ Flags = .Clickable | .Background | .Text, Width = FILL });
+    if interact(head).Clicked  open.* = !open.*;
+    return open.*;
+}
+
+// Widgets
+
+label :: (text: string, loc := #caller_location) {
+    touchNode(makeID(text, loc), text, .{ Flags = .Text });
+}
+
+spacer :: (loc := #caller_location) {
+    touchNode(makeID("", loc), "", .{ Width = FILL, Height = FILL });
+}
+
+button :: (text: string, loc := #caller_location) -> bool {
+    n := touchNode(makeID(text, loc), text, .{ Flags = .Clickable | .Background | .Text });
+    return interact(n).Clicked;
+}
+
+checkbox :: (text: string, value: *bool, loc := #caller_location) -> bool {
+    n := pushNode(text, .{ Flags = .Clickable | .Text, Layout = .X }, loc);
+    defer popNode();
+
+    changed := interact(n).Clicked;
+    if changed  value.* = !value.*;
+
+    box := touchNode(makeID("", loc), "", .{ Flags = .Background | .Border, Width = px(LINE_H), Height = px(LINE_H) });
+    if value.*  box.Style.Background = box.Style.Active;
+    return changed;
+}
+
+slider :: (text: string, value: *f32, lo: f32, hi: f32, loc := #caller_location) -> bool {
+    ui := context.UI;
+    pushNode(text, .{ Flags = .Text, Layout = .X, Width = FILL }, loc);
+    defer popNode();
+
+    track := touchNode(makeID("", loc), "", .{ Flags = .Clickable | .Background, Width = FILL, Height = px(LINE_H) });
+    track.Style.Padding = 0;
+
+    changed := false;
+    sig := interact(track);
+    if sig.Pressed || sig.Dragging {
+        t := clamp((ui.Input.MouseX - track.Rect.Pos[0]) / max(1.0, track.Rect.Size[0]), 0.0, 1.0);
+        v := lo + (hi - lo) * t;
+        changed = v != value.*;
+        value.* = v;
+    }
+
+    t := clamp((value.* - lo) / (hi - lo), 0.0, 1.0);
+    within(track) {
+        thumb := touchNode(makeID("", loc), "", .{ Flags = .Background, Width = px(t * track.Rect.Size[0]), Height = FILL });
+        thumb.Style.Background = thumb.Style.Active;
+    }
+    label(tprint("%", value.*), loc);
+    return changed;
+}
+
+stepper :: (text: string, value: *$T, step: T = 1, loc := #caller_location) -> bool
+#modify { return (cast(*TypeInfo) T).Type == .Integer, "stepper: T must be an integer type"; }
+{
+    pushNode(text, .{ Flags = .Text, Layout = .X }, loc);
+    defer popNode();
+    changed := false;
+    if button("-") { value.* -= step; changed = true; }
+    label(tprint("%", value.*));
+    if button("+") { value.* += step; changed = true; }
+    return changed;
+}
+
+// One button per member. The names and values come from typeInfo.
+enumPicker :: (text: string, value: *$T, loc := #caller_location) -> bool
+#modify { return (cast(*TypeInfo) T).Type == .Enum, "enumPicker: T must be an enum"; }
+{
+    info := cast(*TypeInfoEnum) cast(*TypeInfo) T;
+    pushNode(text, .{ Flags = .Text, Layout = .X }, loc);
+    defer popNode();
+
+    changed := false;
+    for name, i: info.Names {
+        selected := cast(s64) value.* == info.Values[i];
+        n := touchNode(makeID(name, loc), name, .{ Flags = .Clickable | .Background | .Text });
+        if selected  n.Style.Background = n.Style.Active;
+        if interact(n).Clicked && !selected {
+            value.* = cast(T) info.Values[i];
+            changed = true;
+        }
+    }
+    return changed;
+}

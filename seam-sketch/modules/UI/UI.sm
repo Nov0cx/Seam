@@ -1,0 +1,430 @@
+// modules/UI/UI.sm
+//
+// Retained mode UI with an immediate mode API.
+//
+// The user code calls widget procedures and container macros each frame, as in Dear ImGui.
+// The module keeps a tree of nodes between frames, keyed by IDs. A node keeps its layout
+// rectangle, scroll offset, animation values and the state blocks of `uiState`.
+// Interaction uses the rectangle of the last frame, so a widget returns its result
+// in the same call. Nodes that a frame does not touch are removed at `uiEnd`.
+//
+// Memory: the module allocates only in its arenas, with `pushAllocator`. No procedure of
+// the module takes an allocator parameter.
+//   - Persistent arena: nodes, the ID table and state blocks. The user gives one to `uiInit`,
+//     or the module makes one from BACKING.
+//   - Frame arena: labels, the draw list and layout scratch. Reset at each `uiBegin`.
+//
+//   #import "UI"(ARENA_CHUNK = 64 * KiB);
+//
+//   ui: UIContext;
+//   uiInit(*ui, *myArena);
+//   uiFrame(*ui, input) {
+//       window("Settings") {
+//           if button("Save")  save();
+//           edit(settings.Volume);        // label and range come from the field
+//       }
+//   }
+//   for uiDrawList(*ui)  render(it);
+
+#module_parameters(
+    BACKING     := HEAP,            // backing allocator of the arenas that the module makes
+    ARENA_CHUNK := 256 * KiB,       // chunk size of those arenas
+    MAX_DEPTH   := 64,              // nesting limit of containers and key scopes
+    GLYPH_W     := 8.0,             // fixed glyph metrics until there is a font module
+    LINE_H      := 18.0
+);
+
+#import "Core";
+#import "Math";
+#import "Compiler";
+
+Table :: #import "HashMap"(impl = "SwissSWAR");
+
+#load "layout.sm";
+#load "widgets.sm";
+#load "inspect.sm";
+
+#add_context UI: *UIContext;
+
+Axis :: enum u8 { X; Y; }
+
+SizeKind :: enum u8 {
+    Fit;      // size of the content
+    Fixed;    // Value pixels
+    Fill;     // share of the free space of the parent, weighted by Value
+}
+
+Size :: struct { Kind: SizeKind; Value: f32; }
+
+FIT  :: Size.{ .Fit, 0 };
+FILL :: Size.{ .Fill, 1 };
+px   :: (v: f32) -> Size #force_inline { return .{ .Fixed, v }; }
+
+Rect :: struct { Pos: [2] f32; Size: [2] f32; }
+
+Color :: struct { R, G, B, A: f32; }
+
+NodeFlags :: enum_flags u16 {
+    Clickable;
+    Draggable;
+    Background;
+    Border;
+    Text;
+    Clip;
+    Scroll;
+    Floating;     // not in the layout of the parent; placed at Rect.Pos
+}
+
+Style :: struct {
+    Background:  Color;
+    Hot:         Color;
+    Active:      Color;
+    Border:      Color;
+    Text:        Color;
+    Padding:     f32;
+    Gap:         f32;
+    Rounding:    f32;
+}
+
+DEFAULT_STYLE :: Style.{
+    Background = .{ 0.16, 0.17, 0.20, 1 },
+    Hot        = .{ 0.24, 0.26, 0.31, 1 },
+    Active     = .{ 0.30, 0.45, 0.70, 1 },
+    Border     = .{ 0.30, 0.31, 0.36, 1 },
+    Text       = .{ 0.92, 0.92, 0.94, 1 },
+    Padding    = 6,
+    Gap        = 4,
+    Rounding   = 3,
+};
+
+NodeSpec :: struct {
+    Flags:  NodeFlags;
+    Layout: Axis = .Y;
+    Width:  Size = FIT;
+    Height: Size = FIT;
+}
+
+StateBlock :: struct {
+    Next: *StateBlock;
+    Key:  u64;
+    Type: Type;
+    Data: *void;
+}
+
+Node :: struct {
+    ID:      u64;
+
+    // Tree of the current frame. Set again each time the node is touched.
+    Parent, First, Last, Next: *Node;
+    Spec:    NodeSpec;
+    Style:   Style;
+    Label:   string;          // in the frame arena
+
+    // Kept between frames.
+    Rect:      Rect;          // result of the last layout
+    Content:   [2] f32;       // measured content size
+    Scroll:    [2] f32;
+    HotT:      f32;           // 0..1, eased toward hot and active
+    ActiveT:   f32;
+    States:    *StateBlock;
+    LastFrame: u64;
+    DupCount:  s64;           // touches with the same base ID in this frame
+    NextFree:  *Node;
+}
+
+Input :: struct {
+    MouseX, MouseY: f32;
+    MouseDown:      bool;
+    Wheel:          f32;
+    DeltaTime:      f32;
+    ViewW, ViewH:   f32;
+}
+
+Signal :: struct {
+    Hovered:  bool;
+    Pressed:  bool;           // went down on this node in this frame
+    Released: bool;
+    Clicked:  bool;           // released on this node after a press on it
+    Dragging: bool;
+    DragX, DragY: f32;        // movement in this frame
+}
+
+DrawKind :: enum u8 { Rect; Border; Text; ClipPush; ClipPop; }
+
+DrawCmd :: struct {
+    Kind:     DrawKind;
+    Rect:     Rect;
+    Color:    Color;
+    Rounding: f32;
+    Text:     string;         // in the frame arena: valid until the next uiBegin
+}
+
+UIContext :: struct {
+    Arena:      *Arena;
+    Frame:      *Arena;
+    OwnArena:   Arena;        // used when uiInit gets no arena
+    OwnFrame:   Arena;
+
+    Nodes:      *Table.Map(u64, *Node);
+    FreeNodes:  *Node;
+    Root:       *Node;
+    Current:    *Node;
+    FrameIndex: u64;
+
+    Seeds:      [MAX_DEPTH] u64;
+    SeedDepth:  s64;
+    Styles:     [MAX_DEPTH] Style;
+    StyleDepth: s64;
+
+    Input:         Input;
+    MouseWasDown:  bool;
+    LastMouse:     [2] f32;
+    Hot, Active:   u64;
+    NextHot:       u64;
+    WindowCount:   s64;           // windows in this frame, for the first position
+
+    Draw:       [..] DrawCmd;
+}
+
+// `arena` keeps the nodes and states, `frameArena` the data of one frame.
+// A null arena makes the module create one from BACKING.
+uiInit :: (ui: *UIContext, arena: *Arena = null, frameArena: *Arena = null) {
+    ui.Arena = arena;
+    if ui.Arena == null {
+        arenaInit(*ui.OwnArena, ARENA_CHUNK, BACKING);
+        ui.Arena = *ui.OwnArena;
+    }
+    ui.Frame = frameArena;
+    if ui.Frame == null {
+        arenaInit(*ui.OwnFrame, ARENA_CHUNK, BACKING);
+        ui.Frame = *ui.OwnFrame;
+    }
+
+    pushAllocator(arenaAllocator(ui.Arena));
+    ui.Nodes = Table.create(u64, *Node, 256);    // @Speed: growth leaves the old table in the arena
+
+    ui.Styles[0] = DEFAULT_STYLE;
+    ui.StyleDepth = 1;
+    if context.UI == null  context.UI = ui;
+}
+
+// Frees only the arenas that the module made. The user frees an arena that the user gave.
+uiShutdown :: (ui: *UIContext) {
+    if ui.Arena == *ui.OwnArena  arenaFree(*ui.OwnArena);
+    if ui.Frame == *ui.OwnFrame  arenaFree(*ui.OwnFrame);
+    ui.* = .{};
+}
+
+// uiFrame(*ui, input) { ... }: one frame of UI code. Sets context.UI for the block.
+uiFrame :: (ui: *UIContext, input: Input, body: Code) #expand {
+    __old := context.UI;
+    context.UI = ui;
+    defer context.UI = __old;
+    uiBegin(input);
+    defer uiEnd();
+    #insert body;
+}
+
+uiBegin :: (input: Input) {
+    ui := context.UI;
+    ui.FrameIndex += 1;
+    arenaReset(ui.Frame);
+    ui.Draw = .{};
+
+    ui.LastMouse[0] = ui.Input.MouseX;
+    ui.LastMouse[1] = ui.Input.MouseY;
+    ui.MouseWasDown = ui.Input.MouseDown;
+    ui.Input = input;
+    ui.Hot = ui.NextHot;
+    ui.NextHot = 0;
+    if !input.MouseDown && !ui.MouseWasDown  ui.Active = 0;
+
+    ui.SeedDepth = 0;
+    ui.WindowCount = 0;
+    ui.Current = null;
+    ui.Root = touchNode(0x5EA4, "", .{ Width = px(input.ViewW), Height = px(input.ViewH) });
+    ui.Current = ui.Root;
+}
+
+uiEnd :: () {
+    ui := context.UI;
+    assert(ui.Current == ui.Root, "UI: a container was not closed");
+    pruneNodes(ui);
+    layoutRoot(ui.Root);
+    buildDrawList(ui);
+}
+
+// The commands of the last frame, valid until the next uiBegin.
+uiDrawList :: (ui: *UIContext) -> [] DrawCmd { return ui.Draw; }
+
+uiNodeCount :: (ui: *UIContext) -> s64 { return Table.count(ui.Nodes); }
+
+// IDs
+//
+// The base ID mixes the parent, the key seed, the label and the call site. The same base
+// twice in one frame (a widget in a loop without a key) gets a counter mixed in, so the
+// IDs stay stable while the order stays the same. `uiKey` and `uiList` make them stable
+// when the order changes.
+
+#scope_file
+
+FNV_OFFSET :: 0xcbf29ce484222325;
+FNV_PRIME  :: 0x100000001b3;
+
+hashBytes :: (seed: u64, data: *u8, count: s64) -> u64 {
+    h := seed;
+    for i: 0..<count  h = (h ^ cast(u64) data[i]) * FNV_PRIME;
+    return h;
+}
+
+hashU64 :: (h: u64, v: u64) -> u64 {
+    x := v;
+    return hashBytes(h, cast(*u8) *x, sizeOf(u64));
+}
+
+#scope_export
+
+makeID :: (label: string, loc: SourceCodeLocation) -> u64 {
+    ui := context.UI;
+    h: u64 = FNV_OFFSET;
+    h = hashU64(h, ifx ui.Current != null then ui.Current.ID else 0);
+    if ui.SeedDepth > 0  h = hashU64(h, ui.Seeds[ui.SeedDepth - 1]);
+    h = hashBytes(h, label.Data, label.Count);
+    h = hashU64(h, cast(u64) loc.LineNumber);
+    h = hashU64(h, cast(u64) loc.CharacterNumber);
+    return h;
+}
+
+keySeed :: (key: $K) -> u64 {
+    k := key;
+    #if K == string  return hashBytes(FNV_OFFSET, k.Data, k.Count);
+    else             return hashBytes(FNV_OFFSET, cast(*u8) *k, sizeOf(K));
+}
+
+pushSeed :: (seed: u64) {
+    ui := context.UI;
+    assert(ui.SeedDepth < MAX_DEPTH, "UI: key scopes nested deeper than MAX_DEPTH");
+    parent := ifx ui.SeedDepth > 0 then ui.Seeds[ui.SeedDepth - 1] else FNV_OFFSET;
+    ui.Seeds[ui.SeedDepth] = hashU64(parent, seed);
+    ui.SeedDepth += 1;
+}
+
+popSeed :: () { context.UI.SeedDepth -= 1; }
+
+// Nodes
+
+// Finds or makes the node for `id` and appends it to the current node.
+touchNode :: (baseID: u64, label: string, spec: NodeSpec) -> *Node {
+    ui := context.UI;
+
+    id := baseID;
+    n := lookup(ui, id);
+    if n != null && n.LastFrame == ui.FrameIndex {
+        n.DupCount += 1;
+        id = hashU64(baseID, cast(u64) n.DupCount);
+        n = lookup(ui, id);
+    }
+
+    if n == null {
+        pushAllocator(arenaAllocator(ui.Arena));
+        n = ui.FreeNodes;
+        if n != null {
+            ui.FreeNodes = n.NextFree;
+            n.* = .{};
+        } else {
+            n = new(Node);
+        }
+        n.ID = id;
+        Table.set(ui.Nodes, id, n);
+    }
+
+    if n.LastFrame != ui.FrameIndex  n.DupCount = 0;
+    n.LastFrame = ui.FrameIndex;
+    n.First = null;
+    n.Last  = null;
+    n.Next  = null;
+    n.Spec  = spec;
+    n.Style = ui.Styles[ui.StyleDepth - 1];
+    n.Label = frameString(label);
+
+    n.Parent = ui.Current;
+    if n.Parent != null {
+        if n.Parent.Last != null  n.Parent.Last.Next = n;
+        else                      n.Parent.First = n;
+        n.Parent.Last = n;
+    }
+    return n;
+}
+
+pushNode :: (label: string, spec: NodeSpec, loc: SourceCodeLocation) -> *Node {
+    n := touchNode(makeID(label, loc), label, spec);
+    context.UI.Current = n;
+    return n;
+}
+
+popNode :: () {
+    ui := context.UI;
+    ui.Current = ui.Current.Parent;
+}
+
+// Copies `s` into the frame arena: the caller can pass a temp or a stack string.
+frameString :: (s: string) -> string {
+    if s.Count == 0  return "";
+    pushAllocator(arenaAllocator(context.UI.Frame));
+    buf := newArray(s.Count, u8);
+    copyMemory(buf.Data, s.Data, s.Count);
+    return cast(string) buf;
+}
+
+// Retained state of the current node, made with `init` on the first call from `loc`.
+//
+//     open := uiState(bool, true);
+//     if button("Toggle")  open.* = !open.*;
+uiState :: ($T: Type, init: T, loc := #caller_location) -> *T {
+    ui := context.UI;
+    n := ui.Current;
+    key := hashU64(cast(u64) loc.LineNumber, cast(u64) loc.CharacterNumber);
+
+    s := n.States;
+    for s != null {
+        if s.Key == key {
+            assert(s.Type == T, "UI: uiState at the same site with a different type");
+            return cast(*T) s.Data;
+        }
+        s = s.Next;
+    }
+
+    // @Incomplete: the blocks of a removed node stay in the arena until uiShutdown.
+    pushAllocator(arenaAllocator(ui.Arena));
+    s = new(StateBlock);
+    data := new(T);
+    data.* = init;
+    s.* = .{ Next = n.States, Key = key, Type = T, Data = data };
+    n.States = s;
+    return data;
+}
+
+#scope_file
+
+lookup :: (ui: *UIContext, id: u64) -> *Node {
+    p := Table.getPtr(ui.Nodes, id);
+    return ifx p != null then p.* else null;
+}
+
+pruneNodes :: (ui: *UIContext) {
+    pushAllocator(arenaAllocator(ui.Frame));
+    dead: [..] u64;
+    slot: s64 = 0;
+    for true {
+        id, n, found := Table.nextEntry(ui.Nodes, *slot);
+        if !found  break;
+        if n.*.LastFrame != ui.FrameIndex  arrayAdd(*dead, id);
+    }
+    for dead {
+        n := lookup(ui, it);
+        Table.remove(ui.Nodes, it);
+        if ui.Active == it  ui.Active = 0;
+        n.NextFree = ui.FreeNodes;
+        ui.FreeNodes = n;
+    }
+}

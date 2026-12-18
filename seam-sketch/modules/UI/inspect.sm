@@ -1,0 +1,117 @@
+// modules/UI/inspect.sm
+//
+// Widgets from types and notes, made at compile time.
+//
+//     Settings :: struct {
+//         Volume:   f32  @range(0, 1);
+//         Fov:      f32  @range(60, 120) @label("Field of view");
+//         VSync:    bool;
+//         Quality:  Quality;              // enum: one button per member
+//         Seed:     s64;                  // integer: stepper
+//         Physics:  PhysicsSettings;      // struct: tree node with its own fields
+//         Cache:    *void @hide;
+//     }
+//
+//     inspect(*settings);            // all fields
+//     edit(settings.Volume);         // one field: label "Volume", range 0..1 from the note
+//     edit(gain);                    // a variable: label "gain", range 0..1
+//
+// Notes: @range(lo, hi), @label("text"), @hide. An unsupported type is a compile error
+// at the user code.
+
+// The fields of *value as widgets. One instance per T.
+inspect :: (value: *$T)
+#modify { return (cast(*TypeInfo) T).Type == .Struct, "inspect: T must be a struct"; }
+{
+    #insert #run inspectCode(T);
+}
+
+// The widget for one variable or field. The argument is type checked in the caller first,
+// so the macro knows its type and, for a field, the notes of the field.
+edit :: (value: TypedCode) #expand {
+    #insert #run editCode(value);
+}
+
+inspectCode :: (T: Type) -> Code #compile_time {
+    calls: [..] Code;
+    for (cast(*TypeInfoStruct) cast(*TypeInfo) T).Members {
+        target := #code `value.#unquote(makeIdent(it.Name));
+        arrayAdd(*calls, widgetFor(it.Name, cast(Type) it.Type, it.Notes, target));
+    }
+    return #code { #unquote(..calls); };
+}
+
+editCode :: (value: TypedCode) -> Code #compile_time {
+    root := compilerGetNodes(value);
+    if root.Kind == .Ident {
+        none: [] Note;
+        return widgetFor((cast(*CodeIdent) root).Name, root.Type, none, value, root.Location);
+    }
+    if root.Kind == .Selector {
+        sel   := cast(*CodeSelector) root;
+        name  := (cast(*CodeIdent) sel.Field).Name;
+        notes := fieldNotes(sel.Expression.Type, name);
+        return widgetFor(name, root.Type, notes, value, root.Location);
+    }
+    compilerReport("edit: give a variable or a field, for example edit(settings.Volume)", root.Location);
+    return #code {};
+}
+
+#scope_file
+
+// The notes of member `name` of a struct or of a pointer to a struct.
+fieldNotes :: (owner: Type, name: string) -> [] Note #compile_time {
+    none: [] Note;
+    info := cast(*TypeInfo) owner;
+    if info.Type == .Pointer  info = (cast(*TypeInfoPointer) info).PointerTo;
+    if info.Type != .Struct  return none;
+    for (cast(*TypeInfoStruct) info).Members  if it.Name == name  return it.Notes;
+    return none;
+}
+
+findNote :: (notes: [] Note, name: string) -> *Note #compile_time {
+    for * notes  if it.Name == name  return it;
+    return null;
+}
+
+// Untyped note arguments have their default types: s64 for `0`, a float type for `0.5`.
+noteNumber :: (arg: NoteArg) -> f64 #compile_time {
+    t := arg.Value.Type;
+    if t.Type == .Integer  return cast(f64) (cast(*s64) arg.Value.ValuePointer).*;
+    if t.Type == .Float && t.RuntimeSize == 4  return cast(f64) (cast(*f32) arg.Value.ValuePointer).*;
+    if t.Type == .Float  return (cast(*f64) arg.Value.ValuePointer).*;
+    compilerReport("UI: @range takes numbers");
+    return 0;
+}
+
+widgetFor :: (name: string, type: Type, notes: [] Note, target: Code, loc := #caller_location) -> Code #compile_time {
+    if hasNote(notes, "hide")  return #code {};
+
+    text := getNoteString(notes, "label");
+    if text.Count == 0  text = name;
+    info := cast(*TypeInfo) type;
+
+    if type == bool  return #code checkbox(#unquote(text), *(#unquote(target)));
+
+    if type == f32 {
+        lo: f64 = 0;
+        hi: f64 = 1;
+        range := findNote(notes, "range");
+        if range != null {
+            if range.Args.Count != 2  compilerReport(tprint("UI: @range on % takes two numbers", name), loc);
+            lo = noteNumber(range.Args[0]);
+            hi = noteNumber(range.Args[1]);
+        }
+        return #code slider(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi));
+    }
+
+    if info.Type == .Integer  return #code stepper(#unquote(text), *(#unquote(target)));
+    if info.Type == .Enum     return #code enumPicker(#unquote(text), *(#unquote(target)));
+    if info.Type == .String   return #code label(tprint("%: %", #unquote(text), #unquote(target)));
+    if info.Type == .Struct {
+        return #code treeNode(#unquote(text)) { inspect(*(#unquote(target))); };
+    }
+
+    compilerReport(tprint("UI: no widget for % of type % (add @hide to skip it)", name, typeToString(type)), loc);
+    return #code {};
+}
