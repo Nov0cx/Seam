@@ -49,6 +49,11 @@ State :: struct {
     CompilerPath: string; // the executable of the compiler; without it nothing is cached
     CompilerHash: u64;
     CompilerHashed: bool;
+    // The module that the #runs of the check share (Lower.Session), and the memory of one #run. The
+    // arena keeps its chunks from one #run to the next. A #run inside another one (a #compiler call
+    // that starts a workspace) lowers into a module and an arena of its own.
+    Lowering: *Lower.Session;
+    Scratch:  Arena;
 }
 
 // Sets the #run callback of opts. Files come from FS. state must live until the check returns;
@@ -81,21 +86,42 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     state   := cast(*State) data;
     checked := Check.sessionOutput(s);
 
-    arena: Arena;
-    arenaInit(*arena, 64 * KiB);
-    defer arenaFree(*arena);
-    a := arenaAllocator(*arena);
+    // The outermost #run uses the module and the arena of the state; a nested one has its own.
+    shared := state.Runs.Count == 0;
+    own: Arena;
+    scratchMark: ArenaMark;
+    if shared {
+        if state.Scratch.ChunkSize == 0  arenaInit(*state.Scratch, 64 * KiB, state.Allocator);
+        scratchMark = arenaMark(*state.Scratch);
+    } else {
+        arenaInit(*own, 64 * KiB);
+    }
+    defer endScratch(state, shared, scratchMark, *own);
+    a := arenaAllocator(ifx shared then *state.Scratch else *own);
 
-    m: IR.Module;
-    IR.init(*m, run.File, a);
-    defer IR.destroy(*m);
+    scratchModule: IR.Module;
+    defer IR.destroy(*scratchModule);
+    m: *IR.Module;
     timer := s.Checker.Opts.Timer;
     prevPhase := Timing.enter(timer, .Lower);
-    rm := Lower.lowerRun(*m, checked, run, state.Lower);
+    rm: Lower.RunModule;
+    if shared {
+        if state.Lowering == null {
+            state.Lowering = cast(*Lower.Session) alloc(sizeOf(Lower.Session), alignOf(Lower.Session), state.Allocator);
+            zeroBytes(cast(*u8) state.Lowering, sizeOf(Lower.Session));
+            state.Lowering.Allocator = state.Allocator;
+        }
+        rm = Lower.lowerRunIn(state.Lowering, checked, run, a, state.Lower);
+        m = *state.Lowering.M;
+    } else {
+        IR.init(*scratchModule, run.File, a);
+        rm = Lower.lowerRun(*scratchModule, checked, run, state.Lower);
+        m = *scratchModule;
+    }
     Timing.leave(timer, prevPhase);
     if rm.Missing != null  return .{ Missing = rm.Missing };
 
-    cachePath := runCachePath(state, *m, run);
+    cachePath := runCachePath(state, m, rm.Ref, run);
     if cachePath.Count > 0 && loadRun(state, s, run, cachePath)  return .{ Ok = true };
 
     t0 := Clock.now();
@@ -118,7 +144,7 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     opts.Code  = .{ Quote = quoteCode, Data = cast(*void) state };
     active := ActiveRun.{ Machine = *vm, RM = *rm, Session = s, File = run.File, Allocator = a, Inner = opts.Compiler };
     opts.Compiler = .{ Call = trackCompilerCall, Data = cast(*void) *active };
-    ok := VM.init(*vm, *m, diags, out, opts, a);
+    ok := VM.init(*vm, m, diags, out, opts, a);
 
     active.CodeNodes = HM.create(u64, CodeOrigin, 16, a);
     active.Inputs.Allocator = a;
@@ -164,9 +190,21 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     return .{ Ok = ok };
 }
 
+// Gives the memory of a #run back: the arena of the state is rewound and keeps its chunks.
+endScratch :: (state: *State, shared: bool, mark: ArenaMark, own: *Arena) {
+    if shared  arenaRewind(*state.Scratch, mark);
+    else       arenaFree(own);
+}
+
 // Frees the records and unloads the libraries that #run code loaded.
 destroy :: (state: *State) {
     if !state.Ready  return;
+    if state.Lowering != null {
+        Lower.destroySession(state.Lowering);
+        free(state.Lowering, sizeOf(Lower.Session), state.Allocator);
+        state.Lowering = null;
+    }
+    arenaFree(*state.Scratch);
     a := state.Allocator;
     slot: s64 = 0;
     for true {

@@ -72,16 +72,177 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
     l := makeLowerer(m, checked, opts);
     defer destroyLowerer(*l);
     l.Lazy = true;
-    for lib: checked.Libraries {
+    addLibraries(m, checked, 0);
+    addDefaultContext(*l);
+    return lowerRunCode(*l, run, m.Alloc);
+}
+
+addLibraries :: (m: *IR.Module, checked: *Check.CheckedFile, from: s64) {
+    for i: from..<checked.Libraries.Count {
+        lib := checked.Libraries[i];
         arrayAdd(*m.Libraries, IR.Library.{ Name = lib.Name, System = lib.System });
     }
-    addDefaultContext(*l);
+}
 
+// The module and the registries that the #runs of one check share. A procedure, global or string
+// that one #run lowered stays in the module for the next ones. A #run that cannot run yet (the body
+// of a procedure it reaches is not checked) leaves nothing: rollback puts the module back as it was.
+Session :: struct #no_copy {
+    Serial:     u64; // CheckedFile.Serial of the check that the module belongs to; 0: no module
+    Allocator:  Allocator;
+    M:          IR.Module;
+    L:          Lowerer;
+    Libraries:  s64;  // the libraries of the check that M has
+    HasContext: bool; // the default context is in M
+}
+
+// What rollback needs to put a session back.
+Checkpoint :: struct {
+    Counts:     Counts;
+    Libraries:  s64;
+    TypeInfos:  s64;
+    NameLog:    s64;
+}
+
+NameUse :: struct {
+    Name: string;
+    Old:  s64; // -1: the name had no entry
+}
+
+destroySession :: (ses: *Session) {
+    if ses.Serial == 0  return;
+    destroyLowerer(*ses.L);
+    IR.destroy(*ses.M);
+    ses.Serial = 0;
+}
+
+// Like lowerRun, into the module of the session. The module is the one of ses.M. The arrays of the
+// result live in scratch. Missing is set: the module is as it was before the call.
+lowerRunIn :: (ses: *Session, checked: *Check.CheckedFile, run: *Check.RunInfo, scratch: Allocator, opts := Options.{}) -> RunModule {
+    if ses.Serial != checked.Serial {
+        destroySession(ses);
+        IR.init(*ses.M, run.File, ses.Allocator);
+        ses.L          = makeLowerer(*ses.M, checked, opts);
+        ses.L.Sh.LogNames = true;
+        ses.Libraries  = 0;
+        ses.HasContext = false;
+        ses.Serial     = checked.Serial;
+    }
+    m := *ses.M;
+    m.File = run.File;
+    mark := tempMark();
+    defer tempRewind(mark);
+    l := ses.L;
+    l.Opts = opts;
+    initProcState(*l);
+    l.Lazy    = true;
+    l.Missing = null;
+    l.Sh.Worklist.Count = 0;
+    l.Sh.Inlines.Count  = 0;
+    cp := Checkpoint.{
+        Counts    = countsOf(m),
+        Libraries = m.Libraries.Count,
+        TypeInfos = l.Sh.TypeInfoData.Count,
+        NameLog   = l.Sh.NameLog.Count,
+    };
+    addLibraries(m, checked, ses.Libraries);
+    if !ses.HasContext  addDefaultContext(*l);
+    r := lowerRunCode(*l, run, scratch);
+    if r.Missing != null {
+        rollback(*l, cp);
+        return r;
+    }
+    ses.Libraries  = checked.Libraries.Count;
+    ses.HasContext = true;
+    l.Sh.NameLog.Count = 0;
+    return r;
+}
+
+// Removes what the lowering after cp added to the module and to the registries.
+rollback :: (l: *Lowerer, cp: Checkpoint) {
+    m := l.M;
+    forgetAbove(l.ProcRefs, cp.Counts.Procs);
+    forgetAbove(l.Globals, cp.Counts.Globals);
+    forgetAbove(l.Strings, cp.Counts.Strings);
+    forgetAbove(l.TypeInfos, cp.Counts.Globals);
+    forgetAbove(l.IfaceInfos, cp.Counts.Globals);
+    forgetAbove(l.InstanceInfos, cp.Counts.Globals);
+    forgetAbove(l.RunRoots, cp.Counts.Globals);
+    // The blocks of a result: index 0 is not used. One that has globals made them after cp.
+    slot: s64 = 0;
+    stale: [..] *Check.RunData;
+    stale.Allocator = TEMP;
+    for true {
+        key, blocks, ok := HM.nextEntry(l.RunBlocks, *slot);
+        if !ok  break;
+        if blocks.*.Count > 1 && cast(s64) blocks.*[1] >= cp.Counts.Globals  arrayAdd(*stale, key);
+    }
+    for key: stale  HM.remove(l.RunBlocks, key);
+    i := l.Sh.NameLog.Count;
+    for i > cp.NameLog {
+        i -= 1;
+        use := l.Sh.NameLog[i];
+        if use.Old < 0  HM.remove(l.UsedNames, use.Name);
+        else            HM.set(l.UsedNames, use.Name, use.Old);
+    }
+    l.Sh.NameLog.Count        = cp.NameLog;
+    l.Sh.TypeInfoData.Count   = cp.TypeInfos;
+    l.Sh.Inlines.Count        = 0;
+    m.Procs.Count             = cp.Counts.Procs;
+    m.Globals.Count           = cp.Counts.Globals;
+    m.Strings.Count           = cp.Counts.Strings;
+    m.Aggregates.Count        = cp.Counts.Aggs;
+    m.Libraries.Count         = cp.Libraries;
+}
+
+// Removes the entries of map whose index is at least first.
+forgetAbove :: (map: *HM.Map($K, $V), first: s64) {
+    stale: [..] K;
+    stale.Allocator = TEMP;
+    slot: s64 = 0;
+    for true {
+        key, value, ok := HM.nextEntry(map, *slot);
+        if !ok  break;
+        if cast(s64) value.* >= first  arrayAdd(*stale, key);
+    }
+    for key: stale  HM.remove(map, key);
+}
+
+// The text of the IR that procedure root reaches, with the numbers of a walk from root, for the key of
+// the #run cache. It does not depend on what else the module holds.
+closureText :: (m: *IR.Module, root: IR.ProcRef, allocator: Allocator) -> string {
+    c: Canon;
+    c.M = m;
+    initCanonMap(*c.Procs, m.Procs.Count, 0);
+    initCanonMap(*c.Globals, m.Globals.Count, 0);
+    initCanonMap(*c.Strings, m.Strings.Count, 0);
+    initCanonMap(*c.Aggs, m.Aggregates.Count, 0);
+    visitIndex(*c.Procs, cast(s64) root);
+    if m.ContextPtr != null  canonVisit(*c, IR.valGlobal(m.DefaultContext));
+    k := 0;
+    for true {
+        for k < c.Procs.Order.Count {
+            canonVisitProc(*c, m.Procs[c.Procs.Order[k]]);
+            k += 1;
+        }
+        if k == c.Procs.Order.Count  break;
+    }
+    pm := IR.PrintMap.{ Procs = c.Procs.New, Globals = c.Globals.New, Strings = c.Strings.New, Aggs = c.Aggs.New };
+    b: StringBuilder;
+    builderInit(*b, 4096, TEMP);
+    IR.writeClosure(*b, m, *pm, c.Procs.Order[0..<c.Procs.Order.Count], c.Globals.Order[0..<c.Globals.Order.Count], c.Strings.Order[0..<c.Strings.Order.Count], c.Aggs.Order[0..<c.Aggs.Order.Count]);
+    return builderToString(*b, allocator);
+}
+
+// Lowers the code of run with its procedures and globals. The arrays of the result live in alloc.
+lowerRunCode :: (l: *Lowerer, run: *Check.RunInfo, alloc: Allocator) -> RunModule {
+    m       := l.M;
+    checked := l.Checked;
     body, bodyRef := IR.makeProc(m, "__run_body", run.Info.Type);
     arrayAdd(*l.Sh.Worklist, Work.{ P = body, Info = run.Info });
     ref := bodyRef;
     if run.Modify != null {
-        ref = addModifyWrapper(*l, run, bodyRef);
+        ref = addModifyWrapper(l, run, bodyRef);
     } else if run.Result != Types.tVoid {
         // __run(out: *T) { out.* = __run_body(); }
         params := [1] *Types.Type.[ Types.pointerTo(*checked.Table, run.Result) ];
@@ -103,35 +264,35 @@ lowerRun :: (m: *IR.Module, checked: *Check.CheckedFile, run: *Check.RunInfo, op
         IR.emit(w, 0, .{ Op = .Ret, Span = span });
         ref = wr;
     }
-    lowerWorklist(*l);
+    lowerWorklist(l);
 
     r: RunModule;
     r.Ref     = ref;
     r.Missing = l.Missing;
     if l.Missing != null  return r;
-    resolveInlines(*l);
-    r.Entities = newArray(m.Globals.Count, *Check.Entity, m.Alloc);
+    resolveInlines(l);
+    r.Entities = newArray(m.Globals.Count, *Check.Entity, alloc);
     slot: s64 = 0;
     for true {
         e, g, ok := HM.nextEntry(l.Globals, *slot);
         if !ok  break;
         r.Entities[cast(s64) g.*] = e;
     }
-    r.Lits = newArray(m.Procs.Count, *Ast.ProcLit, m.Alloc);
+    r.Lits = newArray(m.Procs.Count, *Ast.ProcLit, alloc);
     slot = 0;
     for true {
         lit, p, ok := HM.nextEntry(l.ProcRefs, *slot);
         if !ok  break;
         r.Lits[cast(s64) p.*] = lit;
     }
-    r.TypeInfos = newArray(m.Globals.Count, *Types.Type, m.Alloc);
+    r.TypeInfos = newArray(m.Globals.Count, *Types.Type, alloc);
     slot = 0;
     for true {
         t, g, ok := HM.nextEntry(l.TypeInfos, *slot);
         if !ok  break;
         r.TypeInfos[cast(s64) g.*] = t;
     }
-    r.TypeInfoData = newArray(m.Globals.Count, bool, m.Alloc);
+    r.TypeInfoData = newArray(m.Globals.Count, bool, alloc);
     for g: l.Sh.TypeInfoData {
         r.TypeInfoData[cast(s64) g] = true;
     }
@@ -208,6 +369,9 @@ Shared :: struct {
     // procRef gives a procedure its base name; canonicalize makes the names unique.
     DeferNames:   bool;
     Base:         Counts;    // the module before lowerWorklist
+    // A session puts back the names that a failed #run used.
+    LogNames:     bool;
+    NameLog:      [..] NameUse;
 }
 
 // The registries live in Sh.Arena; the state of the current procedure lives in TEMP of the thread.
@@ -275,6 +439,7 @@ makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lo
     sh.Worklist.Allocator     = a;
     sh.TypeInfoData.Allocator = a;
     sh.Inlines.Allocator      = a;
+    sh.NameLog.Allocator      = a;
     l.Sh = sh;
     l.ProcRefs      = HM.create(*Ast.ProcLit, IR.ProcRef, 64, a);
     l.Globals       = HM.create(*Check.Entity, IR.Global, 32, a);
@@ -524,6 +689,7 @@ procRef :: (l: *Lowerer, lit: *Ast.ProcLit) -> IR.ProcRef {
 // name, or name.N when a procedure has the name already.
 uniqueName :: (l: *Lowerer, name: string) -> string {
     n, used := HM.get(l.UsedNames, name);
+    if l.Sh.LogNames  arrayAdd(*l.Sh.NameLog, NameUse.{ Name = name, Old = ifx used then n else cast(s64) -1 });
     if !used {
         HM.set(l.UsedNames, name, 0);
         return name;
