@@ -10,14 +10,15 @@
 //
 // Memory: the module allocates only in its arenas, with `pushAllocator`. No procedure of
 // the module takes an allocator parameter.
-//   - Persistent arena: nodes, the ID table and state blocks. The user gives one to `uiInit`,
-//     or the module makes one from BACKING.
-//   - Frame arena: labels, the draw list and layout scratch. Reset at each `uiBegin`.
+//   - Persistent arena: nodes, the ID table and state blocks.
+//   - Frame arena: labels, the draw list and layout scratch. Cleared at each `uiBegin`.
+// `uiInit` takes an `Arena` or a `VirtualArena` for each. For an arena that the user does
+// not give, the module makes one: a `VirtualArena` when VIRTUAL is true, else an `Arena`.
 //
-//   #import "UI"(ARENA_CHUNK = 64 * KiB);
+//   #import "UI"(VIRTUAL = true);
 //
 //   ui: UIContext;
-//   uiInit(*ui, *myArena);
+//   uiInit(*ui, *myVirtualArena);
 //   uiFrame(*ui, input) {
 //       window("Settings") {
 //           if button("Save")  save();
@@ -27,8 +28,10 @@
 //   for uiDrawList(*ui)  render(it);
 
 #module_parameters(
-    BACKING     := HEAP,            // backing allocator of the arenas that the module makes
-    ARENA_CHUNK := 256 * KiB,       // chunk size of those arenas
+    VIRTUAL         := false,       // the module makes VirtualArenas, else Arenas
+    VIRTUAL_RESERVE := 4 * GiB,     // address range of a VirtualArena that the module makes
+    BACKING         := HEAP,        // backing allocator of an Arena that the module makes
+    ARENA_CHUNK     := 256 * KiB,   // chunk size of that Arena
     MAX_DEPTH   := 64,              // nesting limit of containers and key scopes
     GLYPH_W     := 8.0,             // fixed glyph metrics until there is a font module
     LINE_H      := 18.0
@@ -159,11 +162,15 @@ DrawCmd :: struct {
     Text:     string;         // in the frame arena: valid until the next uiBegin
 }
 
+OwnedArena :: #if VIRTUAL then VirtualArena else Arena;
+
 UIContext :: struct {
-    Arena:      *Arena;
-    Frame:      *Arena;
-    OwnArena:   Arena;        // used when uiInit gets no arena
-    OwnFrame:   Arena;
+    Arena:      Allocator;    // persistent
+    Frame:      Allocator;    // cleared each frame: needs FreeAll
+    OwnArena:   OwnedArena;   // used when uiInit gets no persistent arena
+    OwnFrame:   OwnedArena;   // used when uiInit gets no frame arena
+    OwnsArena:  bool;
+    OwnsFrame:  bool;
 
     Nodes:      *Table.Map(u64, *Node);
     FreeNodes:  *Node;
@@ -186,34 +193,80 @@ UIContext :: struct {
     Draw:       [..] DrawCmd;
 }
 
-// `arena` keeps the nodes and states, `frameArena` the data of one frame.
-// A null arena makes the module create one from BACKING.
-uiInit :: (ui: *UIContext, arena: *Arena = null, frameArena: *Arena = null) {
-    ui.Arena = arena;
-    if ui.Arena == null {
-        arenaInit(*ui.OwnArena, ARENA_CHUNK, BACKING);
-        ui.Arena = *ui.OwnArena;
-    }
-    ui.Frame = frameArena;
-    if ui.Frame == null {
-        arenaInit(*ui.OwnFrame, ARENA_CHUNK, BACKING);
-        ui.Frame = *ui.OwnFrame;
-    }
+// `arena` keeps the nodes and states, `frameArena` the data of one frame. Each one is an
+// `Arena` or a `VirtualArena`. The module makes the arenas that the call does not give.
+uiInit :: (ui: *UIContext) {
+    ui.Arena = makeOwnArena(*ui.OwnArena);
+    ui.OwnsArena = true;
+    ui.Frame = makeOwnArena(*ui.OwnFrame);
+    ui.OwnsFrame = true;
+    initTables(ui);
+}
 
-    pushAllocator(arenaAllocator(ui.Arena));
-    ui.Nodes = Table.create(u64, *Node, 256);    // @Speed: growth leaves the old table in the arena
+uiInit :: (ui: *UIContext, arena: *$A)
+#modify { return isArenaType(A), "uiInit: give an Arena or a VirtualArena"; }
+{
+    ui.Arena = arenaOf(arena);
+    ui.Frame = makeOwnArena(*ui.OwnFrame);
+    ui.OwnsFrame = true;
+    initTables(ui);
+}
+
+uiInit :: (ui: *UIContext, arena: *$A, frameArena: *$B)
+#modify { return isArenaType(A) && isArenaType(B), "uiInit: give an Arena or a VirtualArena"; }
+{
+    assert(cast(*void) arena != cast(*void) frameArena, "UI: the frame arena is cleared each frame, give two arenas");
+    ui.Arena = arenaOf(arena);
+    ui.Frame = arenaOf(frameArena);
+    initTables(ui);
+}
+
+// Releases only the arenas that the module made. The user releases an arena that the user gave.
+uiShutdown :: (ui: *UIContext) {
+    if ui.OwnsArena  releaseOwnArena(*ui.OwnArena);
+    if ui.OwnsFrame  releaseOwnArena(*ui.OwnFrame);
+    ui.* = .{};
+}
+
+isArenaType :: (T: Type) -> bool #compile_time { return T == Arena || T == VirtualArena; }
+
+arenaOf :: (a: *Arena) -> Allocator        #force_inline { return arenaAllocator(a); }
+arenaOf :: (a: *VirtualArena) -> Allocator #force_inline { return virtualArenaAllocator(a); }
+
+#scope_file
+
+makeOwnArena :: (a: *OwnedArena) -> Allocator {
+    #if VIRTUAL {
+        ok := virtualArenaInit(a, reserve = VIRTUAL_RESERVE);
+        assert(ok, "UI: could not reserve % bytes for a VirtualArena", VIRTUAL_RESERVE);
+    } else {
+        arenaInit(a, ARENA_CHUNK, BACKING);
+    }
+    return arenaOf(a);
+}
+
+releaseOwnArena :: (a: *OwnedArena) {
+    #if VIRTUAL  virtualArenaRelease(a);
+    else         arenaFree(a);
+}
+
+initTables :: (ui: *UIContext) {
+    assert(caps(ui.Frame) & .FreeAll != 0, "UI: the frame arena must support FreeAll");
+
+    pushAllocator(ui.Arena);
+    ui.Nodes = Table.create(u64, *Node, 256);    // @Speed: in an Arena, growth leaves the old table behind
 
     ui.Styles[0] = DEFAULT_STYLE;
     ui.StyleDepth = 1;
     if context.UI == null  context.UI = ui;
 }
 
-// Frees only the arenas that the module made. The user frees an arena that the user gave.
-uiShutdown :: (ui: *UIContext) {
-    if ui.Arena == *ui.OwnArena  arenaFree(*ui.OwnArena);
-    if ui.Frame == *ui.OwnFrame  arenaFree(*ui.OwnFrame);
-    ui.* = .{};
+// Arena and VirtualArena both clear with FreeAll and keep their memory for the next frame.
+clearArena :: (a: Allocator) {
+    a.Proc(.FreeAll, 0, 0, null, 0, a.Data);
 }
+
+#scope_export
 
 // uiFrame(*ui, input) { ... }: one frame of UI code. Sets context.UI for the block.
 uiFrame :: (ui: *UIContext, input: Input, body: Code) #expand {
@@ -228,7 +281,7 @@ uiFrame :: (ui: *UIContext, input: Input, body: Code) #expand {
 uiBegin :: (input: Input) {
     ui := context.UI;
     ui.FrameIndex += 1;
-    arenaReset(ui.Frame);
+    clearArena(ui.Frame);
     ui.Draw = .{};
 
     ui.LastMouse[0] = ui.Input.MouseX;
@@ -326,7 +379,7 @@ touchNode :: (baseID: u64, label: string, spec: NodeSpec) -> *Node {
     }
 
     if n == null {
-        pushAllocator(arenaAllocator(ui.Arena));
+        pushAllocator(ui.Arena);
         n = ui.FreeNodes;
         if n != null {
             ui.FreeNodes = n.NextFree;
@@ -370,7 +423,7 @@ popNode :: () {
 // Copies `s` into the frame arena: the caller can pass a temp or a stack string.
 frameString :: (s: string) -> string {
     if s.Count == 0  return "";
-    pushAllocator(arenaAllocator(context.UI.Frame));
+    pushAllocator(context.UI.Frame);
     buf := newArray(s.Count, u8);
     copyMemory(buf.Data, s.Data, s.Count);
     return cast(string) buf;
@@ -395,7 +448,7 @@ uiState :: ($T: Type, init: T, loc := #caller_location) -> *T {
     }
 
     // @Incomplete: the blocks of a removed node stay in the arena until uiShutdown.
-    pushAllocator(arenaAllocator(ui.Arena));
+    pushAllocator(ui.Arena);
     s = new(StateBlock);
     data := new(T);
     data.* = init;
@@ -412,7 +465,7 @@ lookup :: (ui: *UIContext, id: u64) -> *Node {
 }
 
 pruneNodes :: (ui: *UIContext) {
-    pushAllocator(arenaAllocator(ui.Frame));
+    pushAllocator(ui.Frame);
     dead: [..] u64;
     slot: s64 = 0;
     for true {
