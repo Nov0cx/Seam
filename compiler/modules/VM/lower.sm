@@ -3,12 +3,11 @@
 #scope_file
 
 // While a procedure is lowered, an operand that is not an IR register is tagged with its section:
-// a temporary, a constant pool word or frame memory after the constants. relocate rewrites the
-// tags to frame offsets when the sizes of the sections are known.
+// a temporary or frame memory after the registers. relocate rewrites the tags to frame offsets when
+// the sizes of the sections are known.
 TAG_MASK    :: cast(u32) 0xC000_0000;
 TAG_REG     :: cast(u32) 0x0000_0000;
 TAG_TEMP    :: cast(u32) 0x4000_0000;
-TAG_CONST   :: cast(u32) 0x8000_0000;
 TAG_BODY    :: cast(u32) 0xC000_0000;
 PAYLOAD     :: cast(u32) 0x3FFF_FFFF;
 
@@ -19,16 +18,17 @@ LocKind :: enum u8 {
     Tuple;
     Addr;     // an address that its only use adds to a load or store: Offset + Disp
     FrameRef; // the address of frame memory at Offset; no instruction makes it before a use needs it
-    Cmp;      // a compare that the BrIf of its block makes: Op Offset, Second
+    Cmp;      // a compare that the BrIf of its block makes: the compare and branch Op with Offset and Second
+    Const;    // the bits in Disp; no instruction makes them before a use needs them
 }
 
 // Where the value of an IR register is.
 Loc :: struct {
     Kind:   LocKind;
-    Op:     Op;     // Addr: FieldAddr or IndexAddr, for a use that needs the address in a register; Cmp: the compare
+    Op:     Op;     // Addr: FieldAddr or IndexAddr, for a use that needs the address in a register; Cmp: the branch
     Offset: u32;    // Scalar, Agg, FrameRef; Addr: the register with the base address; Cmp: the first operand
-    Second: u32;    // Cmp: the second operand
-    Disp:   s64;    // Addr
+    Second: u32;    // Cmp: the second operand or the immediate
+    Disp:   s64;    // Addr; Const: the bits
     InReg:  u32;    // FrameRef: the register with the address, or NO_OFFSET
     Elems:  [] Loc; // Tuple
 }
@@ -39,6 +39,12 @@ Addr :: struct {
     InFrame: bool;
     Offset:  u32;
     Disp:    s64;
+}
+
+// A constant in a temporary, made in Block.
+CachedConst :: struct {
+    Temp:  u32;
+    Block: s64;
 }
 
 Fixup :: struct {
@@ -52,10 +58,9 @@ Lowerer :: struct {
     M:          *IR.Module;
     P:          *IR.Proc;
     Code:       [..] u32;
-    Consts:     [..] u64;
-    Notes:      [..] ConstNote;
-    ConstIndex: *HM.Map(u64, u32);
-    StringData: [] u32;   // by IR.StringRef: the tagged pool word of its data, then its count; 0 when not in the pool
+    Consts:     *HM.Map(u64, CachedConst); // the constants in temporaries; a temporary is used only in its block
+    StrOps:     [] u32;   // by IR.StringRef: the frame bytes of the string, made in StrBlocks
+    StrBlocks:  [] s64;
     Locs:       [] Loc;   // by IR register
     DefBlock:   [] s64;   // by IR register: the block of its instruction; -1 for a parameter
     UseCount:   [] s32;   // by IR register: the uses in instruction arguments
@@ -85,13 +90,13 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.M    = prog.Module;
     l.P    = p;
     l.Code.Allocator    = TEMP;
-    l.Consts.Allocator  = TEMP;
-    l.Notes.Allocator   = TEMP;
     l.Fixups.Allocator  = TEMP;
     l.Spans.Allocator   = TEMP;
     l.Foreign.Allocator = TEMP;
-    l.ConstIndex = HM.create(u64, u32, 32, TEMP);
-    l.StringData = newArray(l.M.Strings.Count, u32, TEMP);
+    l.Consts     = HM.create(u64, CachedConst, 32, TEMP);
+    l.StrOps     = newArray(l.M.Strings.Count, u32, TEMP);
+    l.StrBlocks  = newArray(l.M.Strings.Count, s64, TEMP);
+    for i: 0..<l.StrBlocks.Count  l.StrBlocks[i] = -1;
     l.Locs       = newArray(p.RegTypes.Count, Loc, TEMP);
     l.DefBlock   = newArray(p.RegTypes.Count, s64, TEMP);
     l.BodyAlign  = 8;
@@ -139,18 +144,15 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
 
     nIR := cast(u32) p.RegTypes.Count;
     pc.RegCount    = nIR + l.Temps;
-    pc.ConstOffset = pc.RegCount * 8;
-    bodyOffset    := Types.alignForward(cast(s64) pc.ConstOffset + l.Consts.Count * 8, l.BodyAlign);
+    bodyOffset    := Types.alignForward(cast(s64) pc.RegCount * 8, l.BodyAlign);
     pc.FrameAlign  = cast(u32) l.BodyAlign;
     pc.FrameSize   = cast(u32) Types.alignForward(bodyOffset + l.BodySize, l.BodyAlign);
-    reloc := Relocation.{ RegCount = nIR, ConstOffset = pc.ConstOffset, BodyOffset = cast(u32) bodyOffset };
+    pc.ZeroOffset  = cast(u32) bodyOffset;
+    pc.ZeroSize    = pc.FrameSize - pc.ZeroOffset;
+    reloc := Relocation.{ RegCount = nIR, BodyOffset = cast(u32) bodyOffset };
     relocate(l.Code, reloc);
 
-    pc.Code   = cloneWords(l.Code, prog.Alloc);
-    pc.Consts = newArray(l.Consts.Count, u64, prog.Alloc);
-    for c, i: l.Consts  pc.Consts[i] = c;
-    pc.ConstNotes = newArray(l.Notes.Count, ConstNote, prog.Alloc);
-    for n, i: l.Notes  pc.ConstNotes[i] = n;
+    pc.Code = cloneWords(l.Code, prog.Alloc);
     for i: 0..<nParams {
         if pc.ParamSizes[i] == 0  pc.Params[i] = NO_OFFSET;
         else                      pc.Params[i] = relocateOffset(l.Locs[i].Offset, reloc);
@@ -175,9 +177,8 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
 #scope_file
 
 Relocation :: struct {
-    RegCount:    u32;
-    ConstOffset: u32;
-    BodyOffset:  u32;
+    RegCount:   u32;
+    BodyOffset: u32;
 }
 
 relocateOffset :: (x: u32, r: Relocation) -> u32 {
@@ -187,7 +188,6 @@ relocateOffset :: (x: u32, r: Relocation) -> u32 {
     if tag == {
         case TAG_REG;    return payload;
         case TAG_TEMP;   return (r.RegCount + payload) * 8;
-        case TAG_CONST;  return r.ConstOffset + payload * 8;
         case;            return r.BodyOffset + payload;
     }
 }
@@ -211,6 +211,8 @@ relocate :: (code: [..] u32, r: Relocation) {
                 n := cast(s64) code[at];
                 for j: 0..<n  code[at + 1 + j] = relocateOffset(code[at + 1 + j], r);
                 at += 1 + n;
+            } else if ch == 113 { // 'q'
+                at += 2;
             } else {
                 at += 1;
             }
@@ -326,7 +328,7 @@ readsSlot :: (l: *Lowerer, loc: Loc, s: s64) -> bool {
     in :: (x: u32, lo: u32, hi: u32) -> bool { return x >= lo && x < hi; }
     if loc.Kind == {
         case .Scalar, .Agg, .Addr;  return in(loc.Offset, lo, hi);
-        case .Cmp;  return in(loc.Offset, lo, hi) || in(loc.Second, lo, hi);
+        case .Cmp;  return in(loc.Offset, lo, hi) || !isImmBranch(loc.Op) && in(loc.Second, lo, hi);
     }
     return false;
 }
@@ -421,42 +423,69 @@ newTemp :: (l: *Lowerer) -> u32 {
     return t;
 }
 
-constWord :: (l: *Lowerer, bits: u64, note: ConstNote) -> u32 {
-    if note.Kind == .Int || note.Kind == .Float {
-        k, found := HM.get(l.ConstIndex, bits);
-        if found  return TAG_CONST | k;
-        HM.set(l.ConstIndex, bits, cast(u32) l.Consts.Count);
-    }
-    arrayAdd(*l.Consts, bits);
-    arrayAdd(*l.Notes, note);
-    return TAG_CONST | cast(u32) (l.Consts.Count - 1);
-}
-
+// A register with the constant bits. The block makes it once, at its first use.
 constInt :: (l: *Lowerer, bits: u64) -> u32 {
-    return constWord(l, bits, .{ Kind = .Int });
+    c := HM.getPtr(l.Consts, bits);
+    if c != null && c.Block == l.Block  return c.Temp;
+    tmp := newTemp(l);
+    emitImm(l, tmp, bits);
+    HM.set(l.Consts, bits, .{ Temp = tmp, Block = l.Block });
+    return tmp;
 }
 
-// The pool words of string constant s: its data address, then its count. The pair is a string in
-// the frame.
+emitImm :: (l: *Lowerer, dst: u32, bits: u64) {
+    emit3(l, .MovImm, dst, cast(u32) bits, cast(u32) (bits >> 32));
+}
+
+// The frame bytes of string constant s: its data address, then its count. The block makes them
+// once, at the first use.
 stringConst :: (l: *Lowerer, s: IR.StringRef) -> u32 {
     i := cast(s64) s;
-    if l.StringData[i] != 0  return l.StringData[i];
-    addr: u64 = 0;
-    if i < l.Prog.StringAddrs.Count  addr = l.Prog.StringAddrs[i];
-    arrayAdd(*l.Consts, addr);
-    arrayAdd(*l.Notes, ConstNote.{ Kind = .StringData, Ref = cast(u32) s });
-    arrayAdd(*l.Consts, cast(u64) l.M.Strings[i].Count);
-    arrayAdd(*l.Notes, ConstNote.{ Kind = .StringCount, Ref = cast(u32) s });
-    k := TAG_CONST | cast(u32) (l.Consts.Count - 2);
-    l.StringData[i] = k;
-    return k;
+    if l.StrBlocks[i] == l.Block  return l.StrOps[i];
+    addr, count := stringBits(l, s);
+    buf := bodyAlloc(l, 16, 8);
+    emit0(l, .StrConst);
+    word(l, buf);
+    word(l, cast(u32) addr);
+    word(l, cast(u32) (addr >> 32));
+    word(l, cast(u32) count);
+    word(l, cast(u32) (count >> 32));
+    l.StrOps[i]    = buf;
+    l.StrBlocks[i] = l.Block;
+    return buf;
 }
 
-globalAddr :: (l: *Lowerer, g: IR.Global, addend: s64) -> u32 {
+stringBits :: (l: *Lowerer, s: IR.StringRef) -> u64, u64 {
+    i := cast(s64) s;
+    addr: u64 = 0;
+    if i < l.Prog.StringAddrs.Count  addr = l.Prog.StringAddrs[i];
+    return addr, cast(u64) l.M.Strings[i].Count;
+}
+
+globalAddr :: (l: *Lowerer, g: IR.Global, addend: s64) -> u64 {
     i := cast(s64) g;
     addr: u64 = 0;
     if i < l.Prog.GlobalAddrs.Count  addr = l.Prog.GlobalAddrs[i];
-    return constWord(l, addr + cast(u64) addend, .{ Kind = .Global, Ref = cast(u32) g, Addend = addend });
+    return addr + cast(u64) addend;
+}
+
+// The bits of a scalar constant v of type t, as a register holds them.
+constBits :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u64, bool {
+    if v.Kind == {
+        case .ConstInt;  return intBits(v.IntVal, t), true;
+        case .ConstFloat;
+            size: s64 = 8;
+            if t != null  size = t.Size;
+            return floatBits(v.FloatVal, size), true;
+        case .Zero, .None;  return 0, true;
+        case .Global;   return globalAddr(l, v.GlobalVal, 0), true;
+        case .ProcRef;  return cast(u64) v.ProcVal + 1, true;
+        case .Reg;
+            loc := l.Locs[cast(s64) v.RegVal];
+            if loc.Kind == .Const  return cast(u64) loc.Disp, true;
+            if loc.Kind == .None   return 0, true;
+    }
+    return 0, false;
 }
 
 word :: (l: *Lowerer, w: u32) {
@@ -498,6 +527,10 @@ branch2 :: (l: *Lowerer, op: Op, a: u32, b: u32, block: IR.BlockId) {
     arrayAdd(*l.Code, 0);
 }
 
+isImmBranch :: (op: Op) -> bool {
+    return op >= .BrEqImm && op <= .BrGeSImm;
+}
+
 // The compare and branch of a compare. Only these compares have one.
 cmpBranch :: (op: Op) -> Op, bool {
     if op == {
@@ -511,16 +544,23 @@ cmpBranch :: (op: Op) -> Op, bool {
     return .Br, false;
 }
 
-// The compare that is true when op(a, b) is false, with the operands swapped when swap is true.
-negateCmp :: (op: Op) -> Op, bool {
+// The compare and branch that branches when op(a, b) does not, with the operands swapped when swap
+// is true.
+negateBranch :: (op: Op) -> Op, bool {
     if op == {
-        case .EqI;    return .NeI, false;
-        case .NeI;    return .EqI, false;
-        case .LtS64;  return .LeS64, true;
-        case .LeS64;  return .LtS64, true;
-        case .LtU;    return .LeU, true;
+        case .BrEqI;     return .BrNeI, false;
+        case .BrNeI;     return .BrEqI, false;
+        case .BrLtS64;   return .BrLeS64, true;
+        case .BrLeS64;   return .BrLtS64, true;
+        case .BrLtU;     return .BrLeU, true;
+        case .BrLeU;     return .BrLtU, true;
+        case .BrEqImm;   return .BrNeImm, false;
+        case .BrNeImm;   return .BrEqImm, false;
+        case .BrLtSImm;  return .BrGeSImm, false;
+        case .BrLeSImm;  return .BrGtSImm, false;
+        case .BrGtSImm;  return .BrLeSImm, false;
     }
-    return .LtU, true;
+    return .BrLtSImm, false;
 }
 
 branch :: (l: *Lowerer, op: Op, cond: u32, block: IR.BlockId) {
@@ -570,13 +610,13 @@ floatBits :: (v: f64, size: s64) -> u64 {
 
 // The operand of a scalar value of type t.
 scalar :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
+    bits, isConst := constBits(l, v, t);
+    if isConst  return constInt(l, bits);
     if v.Kind == {
         case .Reg;
             r := cast(s64) v.RegVal;
             loc := l.Locs[r];
             if loc.Kind == {
-                case .None;
-                    return constInt(l, 0);
                 case .FrameRef;
                     if loc.InReg != NO_OFFSET  return loc.InReg;
                     tmp := newTemp(l);
@@ -589,28 +629,13 @@ scalar :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
                     l.Locs[r] = .{ Kind = .Scalar, Offset = d };
                     return d;
                 case .Cmp;
-                    d := regOffset(r);
-                    emit3(l, loc.Op, d, loc.Offset, loc.Second);
-                    l.Locs[r] = .{ Kind = .Scalar, Offset = d };
-                    return d;
+                    assert(false, "VM: a compare that only a branch uses has another use");
             }
             return loc.Offset;
-        case .ConstInt;
-            return constInt(l, intBits(v.IntVal, t));
-        case .ConstFloat;
-            size: s64 = 8;
-            if t != null  size = t.Size;
-            return constWord(l, floatBits(v.FloatVal, size), .{ Kind = .Float, Ref = cast(u32) size });
-        case .Zero, .None;
-            return constInt(l, 0);
         case .Slot;
             tmp := newTemp(l);
             emit2(l, .FrameAddr, tmp, l.Slots[cast(s64) v.SlotVal]);
             return tmp;
-        case .Global;
-            return globalAddr(l, v.GlobalVal, 0);
-        case .ProcRef;
-            return constWord(l, cast(u64) v.ProcVal + 1, .{ Kind = .Proc, Ref = cast(u32) v.ProcVal });
         case;
             assert(false, "VM: a string or aggregate constant is not a scalar");
             return 0;
@@ -686,7 +711,7 @@ lowerOffsetAddr :: (l: *Lowerer, dst: IR.Reg, base: IR.Value, off: s64, op: Op) 
         at := ifx base.Kind == .Slot then l.Slots[cast(s64) base.SlotVal] else bl.Offset;
         lowerFrameRef(l, dst, at + cast(u32) off);
     } else if base.Kind == .Global {
-        define(l, dst, .{ Kind = .Scalar, Offset = globalAddr(l, base.GlobalVal, off) });
+        defineConst(l, dst, globalAddr(l, base.GlobalVal, off));
     } else if bl.Kind == .Addr && usedOnceHere(l, dst) && fitsS32(bl.Disp + off) {
         define(l, dst, .{ Kind = .Addr, Op = bl.Op, Offset = bl.Offset, Disp = bl.Disp + off });
     } else if usedOnceHere(l, dst) && fitsS32(off) {
@@ -747,14 +772,16 @@ define :: (l: *Lowerer, dst: IR.Reg, loc: Loc) -> Loc {
 }
 
 // The register dst becomes the constant bits; no instruction.
-defineConst :: (l: *Lowerer, dst: IR.Reg, bits: u64, note: ConstNote) {
-    define(l, dst, .{ Kind = .Scalar, Offset = constWord(l, bits, note) });
+defineConst :: (l: *Lowerer, dst: IR.Reg, bits: u64) {
+    define(l, dst, .{ Kind = .Const, Disp = cast(s64) bits });
 }
 
 // Copies a value of type t from src to dst in the frame.
 move :: (l: *Lowerer, dst: Loc, src: IR.Value, t: *Types.Type) {
     if dst.Kind == .Scalar {
-        emit2(l, .Mov, dst.Offset, scalar(l, src, t));
+        bits, isConst := constBits(l, src, t);
+        if isConst  emitImm(l, dst.Offset, bits);
+        else        emit2(l, .Mov, dst.Offset, scalar(l, src, t));
     } else if dst.Kind == .Agg {
         if src.Kind == .Zero || src.Kind == .None {
             emit2(l, .ZeroFrame, dst.Offset, cast(u32) t.Size);
@@ -918,22 +945,20 @@ lowerInstr :: (l: *Lowerer, instr: IR.Instr, next: s64) {
             if cast(s64) instr.ThenBlock != next  branch(l, .Br, 0, instr.ThenBlock);
 
         case .BrIf;
-            if a[0].Kind == .ConstInt || a[0].Kind == .Zero {
-                taken := a[0].Kind == .ConstInt && !Types.s128IsZero(a[0].IntVal);
-                target := ifx taken then instr.ThenBlock else instr.ElseBlock;
+            bits, isConst := constBits(l, a[0], Types.tBool);
+            if isConst {
+                target := ifx bits != 0 then instr.ThenBlock else instr.ElseBlock;
                 if cast(s64) target != next  branch(l, .Br, 0, target);
                 return;
             }
             if a[0].Kind == .Reg && l.Locs[cast(s64) a[0].RegVal].Kind == .Cmp {
                 c := l.Locs[cast(s64) a[0].RegVal];
                 if cast(s64) instr.ThenBlock == next {
-                    op, swap := negateCmp(c.Op);
-                    br, _ := cmpBranch(op);
+                    br, swap := negateBranch(c.Op);
                     if swap  branch2(l, br, c.Second, c.Offset, instr.ElseBlock);
                     else     branch2(l, br, c.Offset, c.Second, instr.ElseBlock);
                 } else {
-                    br, _ := cmpBranch(c.Op);
-                    branch2(l, br, c.Offset, c.Second, instr.ThenBlock);
+                    branch2(l, c.Op, c.Offset, c.Second, instr.ThenBlock);
                     if cast(s64) instr.ElseBlock != next  branch(l, .Br, 0, instr.ElseBlock);
                 }
                 return;
@@ -989,14 +1014,14 @@ lowerBinary :: (l: *Lowerer, instr: IR.Instr) {
         if op != .And && op != .Or && op != .Xor  op = widthOp(op, base.Size);
     }
     if op == .AddI64 || op == .SubI64 {
-        k, isConst := smallConst(l, instr.Args[1]);
+        k, isConst := smallConst(l, instr.Args[1], instr.Type);
         if isConst {
             x := scalar(l, instr.Args[0], instr.Type);
             d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
             emit3(l, ifx op == .AddI64 then Op.AddImm64 else Op.SubImm64, d.Offset, x, cast(u32) cast(s32) k);
             return;
         }
-        k, isConst = smallConst(l, instr.Args[0]);
+        k, isConst = smallConst(l, instr.Args[0], instr.Type);
         if isConst && op == .AddI64 {
             y := scalar(l, instr.Args[1], instr.Type);
             d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
@@ -1010,12 +1035,11 @@ lowerBinary :: (l: *Lowerer, instr: IR.Instr) {
     emit3(l, op, d.Offset, x, y);
 }
 
-// The value of an 8-byte integer constant v that fits in 32 bits.
-smallConst :: (l: *Lowerer, v: IR.Value) -> s64, bool {
-    if v.Kind == .Zero  return 0, true;
-    if v.Kind != .ConstInt  return 0, false;
-    x := cast(s64) v.IntVal.Lo;
-    return x, fitsS32(x);
+// The value of a constant v of type t whose bits are a sign-extended 32-bit immediate.
+smallConst :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> s64, bool {
+    bits, isConst := constBits(l, v, t);
+    x := cast(s64) bits;
+    return x, isConst && fitsS32(x);
 }
 
 lowerCmp :: (l: *Lowerer, instr: IR.Instr) {
@@ -1064,18 +1088,47 @@ lowerCmp :: (l: *Lowerer, instr: IR.Instr) {
             case;       op = .LeU; swap = true;
         }
     }
-    x := scalar(l, instr.Args[0], t);
-    y := scalar(l, instr.Args[1], t);
+    av := instr.Args[0];
+    bv := instr.Args[1];
     if swap {
-        tmp := x;
-        x = y;
-        y = tmp;
+        tmp := av;
+        av = bv;
+        bv = tmp;
     }
-    _, fused := cmpBranch(op);
+    br, fused := cmpBranch(op);
     if fused && branchesOn(l, instr.Dst) {
-        define(l, instr.Dst, .{ Kind = .Cmp, Op = op, Offset = x, Second = y });
+        // A constant operand is an immediate: op(a, k) or, with the operands swapped, op(k, b).
+        k, bConst := smallConst(l, bv, t);
+        aConst := false;
+        if !bConst  k, aConst = smallConst(l, av, t);
+        imm := br;
+        if bConst {
+            if br == {
+                case .BrEqI;    imm = .BrEqImm;
+                case .BrNeI;    imm = .BrNeImm;
+                case .BrLtS64;  imm = .BrLtSImm;
+                case .BrLeS64;  imm = .BrLeSImm;
+            }
+        } else if aConst {
+            if br == {
+                case .BrEqI;    imm = .BrEqImm;
+                case .BrNeI;    imm = .BrNeImm;
+                case .BrLtS64;  imm = .BrGtSImm;
+                case .BrLeS64;  imm = .BrGeSImm;
+            }
+        }
+        if imm != br {
+            x := scalar(l, ifx bConst then av else bv, t);
+            define(l, instr.Dst, .{ Kind = .Cmp, Op = imm, Offset = x, Second = cast(u32) cast(s32) k });
+            return;
+        }
+        x := scalar(l, av, t);
+        y := scalar(l, bv, t);
+        define(l, instr.Dst, .{ Kind = .Cmp, Op = br, Offset = x, Second = y });
         return;
     }
+    x := scalar(l, av, t);
+    y := scalar(l, bv, t);
     d := define(l, instr.Dst, newLoc(l, instr.Dst, Types.tBool));
     emit3(l, op, d.Offset, x, y);
 }
@@ -1101,28 +1154,23 @@ lowerConv :: (l: *Lowerer, instr: IR.Instr) {
         if arg.Kind == .ConstInt    iv = arg.IntVal;
         if arg.Kind == .ConstFloat  fv = arg.FloatVal;
         if instr.Op == {
-            case .Trunc, .Zext, .PtrToInt;
-                defineConst(l, dst, iv.Lo & maskFor(to.Size), .{ Kind = .Int });
-            case .IntToPtr, .PtrCast;
-                defineConst(l, dst, iv.Lo, .{ Kind = .Int });
-            case .Sext;
-                defineConst(l, dst, cast(u64) cast(s64) iv.Lo & maskFor(to.Size), .{ Kind = .Int });
-            case .FTrunc, .FExt;
-                defineConst(l, dst, floatBits(cast(f64) cast(f32) fv, to.Size), .{ Kind = .Float, Ref = cast(u32) to.Size });
-            case .SToF;
-                defineConst(l, dst, floatBits(cast(f64) cast(s64) iv.Lo, to.Size), .{ Kind = .Float, Ref = cast(u32) to.Size });
-            case .UToF;
-                defineConst(l, dst, floatBits(cast(f64) iv.Lo, to.Size), .{ Kind = .Float, Ref = cast(u32) to.Size });
-            case .FToS;
-                defineConst(l, dst, cast(u64) cast(s64) fv & maskFor(to.Size), .{ Kind = .Int });
-            case .FToU;
-                defineConst(l, dst, cast(u64) fv & maskFor(to.Size), .{ Kind = .Int });
+            case .Trunc, .Zext, .PtrToInt;  defineConst(l, dst, iv.Lo & maskFor(to.Size));
+            case .IntToPtr, .PtrCast;       defineConst(l, dst, iv.Lo);
+            case .Sext;   defineConst(l, dst, cast(u64) cast(s64) iv.Lo & maskFor(to.Size));
+            case .FTrunc, .FExt;  defineConst(l, dst, floatBits(cast(f64) cast(f32) fv, to.Size));
+            case .SToF;   defineConst(l, dst, floatBits(cast(f64) cast(s64) iv.Lo, to.Size));
+            case .UToF;   defineConst(l, dst, floatBits(cast(f64) iv.Lo, to.Size));
+            case .FToS;   defineConst(l, dst, cast(u64) cast(s64) fv & maskFor(to.Size));
+            case .FToU;   defineConst(l, dst, cast(u64) fv & maskFor(to.Size));
         }
         return;
     }
-    if arg.Kind == .Global && (instr.Op == .PtrCast || instr.Op == .PtrToInt && to.Size == 8) {
-        define(l, dst, .{ Kind = .Scalar, Offset = globalAddr(l, arg.GlobalVal, 0) });
-        return;
+    if instr.Op == .PtrCast || instr.Op == .IntToPtr || instr.Op == .PtrToInt && to.Size == 8 {
+        bits, known := constBits(l, arg, null);
+        if known {
+            defineConst(l, dst, bits);
+            return;
+        }
     }
 
     fromT: *Types.Type = to;
@@ -1193,6 +1241,13 @@ lowerStore :: (l: *Lowerer, t: *Types.Type, addrVal: IR.Value, val: IR.Value) {
         else             emit3(l, .StoreAgg, addr.Offset, src, cast(u32) t.Size);
         return;
     }
+    if addr.InFrame && t.Size >= 8 {
+        bits, isConst := constBits(l, val, t);
+        if isConst {
+            emitImm(l, addr.Offset, bits);
+            return;
+        }
+    }
     x := scalar(l, val, t);
     if addr.InFrame {
         if t.Size >= 8 && x == addr.Offset  return;
@@ -1212,14 +1267,17 @@ lowerExtract :: (l: *Lowerer, instr: IR.Instr) {
     dst  := instr.Dst;
     idx  := instr.Index;
     if base.Kind == .StringRef {
-        k := stringConst(l, base.StringVal);
-        define(l, dst, .{ Kind = .Scalar, Offset = k + cast(u32) idx });
+        addr, count := stringBits(l, base.StringVal);
+        defineConst(l, dst, ifx idx == 0 then addr else count);
         return;
     }
     if base.Kind != .Reg {
-        d := define(l, dst, newLoc(l, dst, t));
-        if d.Kind == .Agg     emit2(l, .ZeroFrame, d.Offset, cast(u32) t.Size);
-        if d.Kind == .Scalar  define(l, dst, .{ Kind = .Scalar, Offset = constInt(l, 0) });
+        if isAggregate(t) {
+            d := define(l, dst, newLoc(l, dst, t));
+            if d.Kind == .Agg  emit2(l, .ZeroFrame, d.Offset, cast(u32) t.Size);
+        } else {
+            defineConst(l, dst, 0);
+        }
         return;
     }
     r := cast(s64) base.RegVal;
@@ -1275,8 +1333,9 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
     // A call of a null procedure value traps before it reads an argument.
     if calleeT == null {
         if instr.Dst != IR.NO_REG  define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
+        zero := constInt(l, 0);
         emit0(l, .CallIndirect);
-        word(l, constInt(l, 0));
+        word(l, zero);
         word(l, 0);
         word(l, 0);
         return;

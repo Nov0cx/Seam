@@ -1,9 +1,10 @@
 // Register bytecode VM for #run and the test suite (Apache 2.0 license, see LICENSE).
 // Each procedure is lowered from Seam IR to a flat bytecode array on its first use.
 //
-// A frame is one block of host memory: the registers (8 bytes each), then the constant pool,
-// then the aggregate values and the stack slots. Every operand is a byte offset in the frame, so
-// a register, a constant, an aggregate value and a slot are all read the same way. A register
+// A frame is one block of host memory: the registers (8 bytes each), then the aggregate values and
+// the stack slots. Every operand is a byte offset in the frame, so a register, an aggregate value and
+// a slot are all read the same way. A constant is an immediate in the instruction, or MovImm puts it
+// into a register. A register
 // holds a scalar zero-extended from its width: integers, bools, pointers, procedure values and the
 // bits of a float.
 
@@ -28,6 +29,8 @@ HM      :: #import "HashMap"(impl = "SwissSWAR");
 // lowering adds widthIndex to it. Operand formats are in opFormat.
 Op :: enum u16 {
     Mov;       // dst, src: 8 bytes
+    MovImm;    // dst, 64-bit immediate
+    StrConst;  // dst, data address, count: a string in the frame
     Copy;      // dst, src, size: bytes in the frame
     ZeroFrame; // dst, size
     FrameAddr; // dst, offset: the address of frame memory
@@ -116,6 +119,12 @@ Op :: enum u16 {
     BrLeS64;
     BrLtU;
     BrLeU;
+    BrEqImm;  // a, signed immediate, target: a compare as s64
+    BrNeImm;
+    BrLtSImm;
+    BrLeSImm;
+    BrGtSImm;
+    BrGeSImm;
     Unreachable;
     Syscall; // an error: #run code has no system calls
 
@@ -164,22 +173,6 @@ ForeignCall :: struct {
     ArgTypes: [] *Types.Type;
 }
 
-ConstKind :: enum u8 {
-    Int;
-    Float;
-    Global;     // Ref: the global, Addend: the byte offset
-    StringData; // Ref: the string constant
-    StringCount;
-    Proc;       // Ref: the procedure
-}
-
-// What a word of the constant pool is, for the printer.
-ConstNote :: struct {
-    Kind:   ConstKind;
-    Ref:    u32;
-    Addend: s64;
-}
-
 // The source location of the bytecode from PC to the PC of the next entry.
 PCSpan :: struct {
     PC:    u32;
@@ -191,12 +184,11 @@ PCSpan :: struct {
 ProcCode :: struct {
     Proc:         *IR.Proc;
     Code:         [] u32;
-    Consts:       [] u64;       // copied to the frame at ConstOffset on entry
-    ConstNotes:   [] ConstNote;
     IRRegCount:   u32;          // the registers of the IR procedure; temporaries follow them
-    RegCount:     u32;          // registers before the constants
-    ConstOffset:  u32;
+    RegCount:     u32;
     FrameSize:    u32;          // a multiple of FrameAlign
+    ZeroOffset:   u32;          // the frame bytes that a call zeroes
+    ZeroSize:     u32;
     FrameAlign:   u32;
     Params:       [] u32;       // the frame offset of each parameter register; NO_OFFSET for a zero-size value
     ParamSizes:   [] u32;       // 8 for a scalar, the size of an aggregate
@@ -265,6 +257,7 @@ builtinOf :: (p: *IR.Proc) -> Builtin, bool {
 //   i  an unsigned immediate
 //   o  a signed immediate byte offset
 //   s  a signed immediate
+//   q  a 64-bit immediate: two words, the low one first
 //   t  a branch target: the signed distance from the PC of the branch
 //   p  a procedure index
 //   c  result count, argument count, then the results and arguments
@@ -272,6 +265,8 @@ builtinOf :: (p: *IR.Proc) -> Builtin, bool {
 opFormat :: (op: Op) -> string {
     if op == {
         case .Mov;  return "rr";
+        case .MovImm;  return "rq";
+        case .StrConst;  return "aqq";
         case .Copy;  return "aai";
         case .ZeroFrame;  return "ai";
         case .FrameAddr;  return "ra";
@@ -302,6 +297,7 @@ opFormat :: (op: Op) -> string {
         case .BrIf, .BrIfNot;  return "rt";
         case .BrEqI, .BrNeI, .BrLtS64, .BrLeS64, .BrLtU, .BrLeU;  return "rrt";
         case .AddImm64, .SubImm64;  return "rrs";
+        case .BrEqImm, .BrNeImm, .BrLtSImm, .BrLeSImm, .BrGtSImm, .BrGeSImm;  return "rst";
         case .Unreachable, .Syscall;  return "";
         case .SliceCheck;  return "rrri";
         case .SliceCheckNoCount;  return "rri";
@@ -325,6 +321,8 @@ instrLength :: (code: [] u32, pc: s64) -> s64 {
             n += 2 + cast(s64) code[pc + n] + cast(s64) code[pc + n + 1];
         } else if ch == 108 { // 'l'
             n += 1 + cast(s64) code[pc + n];
+        } else if ch == 113 { // 'q'
+            n += 2;
         } else {
             n += 1;
         }
