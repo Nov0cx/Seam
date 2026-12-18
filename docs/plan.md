@@ -357,6 +357,13 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
   - The jobs of the ARM64 and macOS ports are removed: the Seam compiler has no target for them (see "Ports: ARM64 and macOS")
 - [x] Bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.1.1-bootstrap`, the Seam compiler of the last commit with the Odin compiler (its stage 0); `v0.2.0` is the first release that the chain builds
 
+### Compiler bugs found by the UI sketch
+
+- [x] Object cache: cost batches (`planParts`) had no `ProcNeeded`, `GlobalNeeded` and `GlobalDefined`, so `hashModule` failed a bounds check in a cached debug build on threads of a module with 512 to 1023 procedures (`seam run seam-sketch/examples/macros.sm`). With a cache, `planParts` now makes its plans with `makePlans`
+- [ ] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gives "undeclared name 'it'". The same loop outside the block works
+- [ ] `p[i]` on a pointer (`p: *u8`) type checks, but the code reads `p.*` and indexes it, and crashes. `(p + i).*` works. Decide if `p[i]` on a pointer is allowed; if not, make it an error
+- [ ] A module parameter of a type that is not supported (a struct constant such as `BACKING := HEAP`) gives no error: the importer sees none of the declarations of the module ("undeclared name")
+
 ### Improve `#run` speed
 
 Run after the swap, before stage F. Measure with `#run` benchmarks (many small `#run` / `#modify` blocks and heavy compute loops) before and after each change.
