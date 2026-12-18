@@ -16,8 +16,9 @@ PartPlan :: struct {
     GlobalDefined: [] bool; // by global: this batch defines it, with its initializer (populated for planFiles)
 }
 
-// count batches of m with about the same cost, or an empty list when m cannot be split.
-planParts :: (m: *LIR.Module, count: s64, allocator: Allocator) -> [] PartPlan {
+// count batches of m with about the same cost, or an empty list when m cannot be split. With needed,
+// the plans also have ProcNeeded, GlobalNeeded and GlobalDefined, which the object cache key reads.
+planParts :: (m: *LIR.Module, count: s64, needed: bool, allocator: Allocator) -> [] PartPlan {
     none: [] PartPlan;
     if count < 2 || m.Procs.Count < count || !uniqueSymbols(m, allocator)  return none;
 
@@ -39,6 +40,19 @@ planParts :: (m: *LIR.Module, count: s64, allocator: Allocator) -> [] PartPlan {
     for g: m.Globals  if !g.Private  nonPrivateGlobals += 1;
     globalCost := nonPrivateGlobals * 4;
     total += globalCost;
+
+    if needed {
+        partOf := newArray(m.Procs.Count, s64, allocator);
+        acc: s64 = globalCost;
+        for p, i: m.Procs {
+            partOf[i] = -1;
+            if p.Linkage == .Foreign  continue;
+            part := acc * count / total;
+            partOf[i] = ifx part >= count then count - 1 else part;
+            acc += costs[i];
+        }
+        return makePlans(m, partOf, count, allocator);
+    }
 
     plans := newArray(count, PartPlan, allocator);
     for k: 0..<count {
