@@ -171,6 +171,27 @@ Notes:
 - With the `#run` cache, the key is the text of the IR that the `#run` reaches, so it does not depend on the other `#run` blocks. The time of `run-many` with a warm cache is about 2.3 s with both compilers. It is the read of 3,000 entries and the hash of the IR text of each `#run`.
 - `run-heavy` does not change. The VM runs the same bytecode.
 
+## `#run` with one machine for each check
+
+One `VM.Machine` for the module of the `#run` blocks of a check (`docs/plan.md`, "Improve `#run` speed"). The bytecode, the strings and the globals stay from one `#run` to the next. Each `#run` starts with the initial values of the globals.
+
+- Host: Windows 10 x64, AMD Ryzen 5 2600X, LLVM 23.1.4. Not the host of the tables above
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), `-jobs 1 -no-cache`. Wall: median of 7 runs. `#run`: the `#run` time of `-timings`, range of 6 runs
+- The programs of both compilers give the same output
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 1,712 | 564 to 702 |
+| `run-many` | after | 931 | 33 to 37 |
+| `run-heavy` | before | 1,504 | 1,270 to 1,316 (3 runs) |
+| `run-heavy` | after | 1,482 | 1,223 to 1,241 (3 runs) |
+
+Notes:
+
+- `run-many`: the `#run` time is 94 percent less. Before, each `#run` reserved and released 68 GiB of virtual memory, copied all strings and globals of the module into a new machine and made the bytecode of the called procedures again. Now a `#run` copies the initial bytes of the globals and rewinds the allocations.
+- The wall times of this host change much from run to run (`before`, `run-many`: 1,150 to 2,066 ms). The `#run` times are stable.
+- `run-heavy` does not change. The VM runs the same bytecode.
+
 ## Reproducing
 
 With Thor:
