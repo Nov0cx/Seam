@@ -1,0 +1,117 @@
+// UI standard module: retained nodes behind an immediate mode API.
+#import "Core";
+#import "UI"(VIRTUAL = true, VIRTUAL_RESERVE = 64 * MiB);
+
+Item :: struct {
+    ID:   u32 @uiKey;
+    Name: string;
+}
+
+Quality :: enum u8 { Low; High; }
+
+Settings :: struct {
+    Volume:  f32 @range(0, 2);
+    Fov:     f32 @label("Field of view");
+    Fast:    bool;
+    Quality: Quality;
+    Secret:  s64 @hide;
+}
+
+clicks := 0;
+showExtra := true;
+counter: *s64;
+
+screen :: (items: [] Item, settings: *Settings) {
+    if button("Click")  clicks += 1;
+    counter = uiState(s64, 40);
+    counter.* += 1;
+    if showExtra  label("Extra");
+    rows(items);
+    slider("Vol", *settings.Volume, 0, 2);
+    inspect(settings);
+}
+
+rows :: (items: [] Item) {
+    for uiList(items)  label(it.Name);
+}
+
+textRect :: (ui: *UIContext, text: string) -> Rect {
+    for uiDrawList(ui)  if it.Kind == .Text && it.Text == text  return it.Rect;
+    none: Rect;
+    return none;
+}
+
+hasText :: (ui: *UIContext, text: string) -> bool {
+    for uiDrawList(ui)  if it.Kind == .Text && it.Text == text  return true;
+    return false;
+}
+
+main :: () {
+    persistent: Arena;
+    arenaInit(*persistent);
+    defer arenaFree(*persistent);
+
+    ui: UIContext;
+    uiInit(*ui, *persistent);                 // frame arena: a VirtualArena made by the module
+    defer uiShutdown(*ui);
+
+    storage := [3] Item.[ .{ 7, "Rope" }, .{ 3, "Torch" }, .{ 9, "Key" } ];
+    items := storage[0..<storage.Count];
+    settings := Settings.{ Volume = 1, Fov = 90 };
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+
+    uiFrame(*ui, input) { screen(items, *settings); }
+    nodes := uiNodeCount(*ui);
+    print("frame 1: nodes=% counter=%\n", nodes, counter.*);
+
+    // Layout: padding 6, glyph 8 x 18, gap 4. The slider row fills the root: inner 12..388. The label
+    // "Vol" (24) and the value label (8 + 12) keep their width, the track gets 376 - 24 - 20 - 8 = 324,
+    // so the value label ends at 388.
+    click := textRect(*ui, "Click");
+    print("click text at %,% size %x%\n", click.Pos[0], click.Pos[1], click.Size[0], click.Size[1]);
+    vol := textRect(*ui, "Vol");
+    value := textRect(*ui, "1");
+    print("vol label x=% value label x=% ends at %\n", vol.Pos[0], value.Pos[0], value.Pos[0] + value.Size[0] + 6);
+
+    // A click uses the rectangle of the last frame: move, press, release.
+    input.MouseX = click.Pos[0] + 1;
+    input.MouseY = click.Pos[1] + 1;
+    for down: [3] bool.[ false, true, false ] {
+        input.MouseDown = down;
+        uiFrame(*ui, input) { screen(items, *settings); }
+        print("down=% clicks=%\n", down, clicks);
+    }
+    print("counter kept: %\n", counter.*);
+
+    // A new order keeps every node: the keys come from Item.ID.
+    first := items[0];
+    items[0] = items[2];
+    items[2] = first;
+    uiFrame(*ui, input) { screen(items, *settings); }
+    print("reordered: nodes same=% free list empty=%\n", uiNodeCount(*ui) == nodes, ui.FreeNodes == null);
+
+    // A widget that is not called is removed and its node is reused.
+    showExtra = false;
+    uiFrame(*ui, input) { screen(items, *settings); }
+    print("without extra: nodes=% free=%\n", uiNodeCount(*ui), ui.FreeNodes != null);
+    showExtra = true;
+    uiFrame(*ui, input) { screen(items, *settings); }
+    print("with extra: nodes=% free=%\n", uiNodeCount(*ui), ui.FreeNodes != null);
+
+    // inspect: @label replaces the name, @hide skips the field, the enum gets one button per name.
+    print("labels: % % % % %\n", hasText(*ui, "Field of view"), hasText(*ui, "Fov"), hasText(*ui, "Secret"), hasText(*ui, "Low"), hasText(*ui, "High"));
+}
+
+/* expected
+frame 1: nodes=23 counter=41
+click text at 12,12 size 40x18
+vol label x=12 value label x=374 ends at 388
+down=false clicks=0
+down=true clicks=0
+down=false clicks=1
+counter kept: 44
+reordered: nodes same=true free list empty=true
+without extra: nodes=22 free=true
+with extra: nodes=23 free=false
+labels: true false false true true
+*/
