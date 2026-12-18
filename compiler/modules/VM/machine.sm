@@ -4,6 +4,10 @@
 // address, also for #foreign code. The frames are on one contiguous stack: a call puts a FrameHeader
 // and the frame of the callee after the frame of the caller, and a return moves the top back.
 //
+// A machine can run many procedures of a module that grows between the runs (begin). The globals and
+// string constants keep their addresses, so the bytecode stays valid. Each run starts with the initial
+// values of the globals and without the allocations of the run before.
+//
 // Each opcode has one handler procedure. A handler ends with a #tail call of the handler of the next
 // instruction, so a run is one chain of tail calls and the host stack does not grow. A handler
 // returns true when the entry procedure returns, false after a trap.
@@ -14,8 +18,10 @@ DEFAULT_MAX_CALL_DEPTH :: 1024;
 // procedure of the module: CallIndirect runs allocatorCall for it.
 MACHINE_ALLOCATOR :: cast(u64) 0xFFFF_FFFF_FFFF_FFFF;
 
-STACK_RESERVE :: 4 * GiB;
-DATA_RESERVE  :: 64 * GiB;
+STACK_RESERVE   :: 4 * GiB;
+DATA_RESERVE    :: 64 * GiB;
+GLOBALS_RESERVE :: 4 * GiB;
+STRINGS_RESERVE :: 4 * GiB;
 
 Handler :: #type (vm: *Machine, f: *u8, ip: *u32) -> bool;
 
@@ -75,7 +81,7 @@ ProcKind :: enum u8 {
     Builtin; // Builtin + 1 + the Builtin value
 }
 
-// The state of one machine. Fields are internal: use init, call, regionOf, allocData and destroy.
+// The state of one machine. Fields are internal: use init, begin, call, regionOf, allocData and destroy.
 Machine :: struct #no_copy {
     Handlers:     [OP_COUNT] Handler;
     Prog:         Program;
@@ -88,8 +94,15 @@ Machine :: struct #no_copy {
     Budget:       s64; // the safepoints left before the step limit
     Stack:        VirtualArena;
     Top:          s64; // the stack top: an offset in Stack
-    Data:         VirtualArena;
-    StringsStart: u64;
+    // Parts of Memory in this address order: the order of the blocks of a #run result does not
+    // depend on the OS.
+    Memory:       VirtualArena;
+    Strings:      VirtualArena; // the string constants in the order of Prog.StringAddrs
+    Globals:      VirtualArena; // the globals in the order of Prog.GlobalAddrs
+    Data:         VirtualArena; // the allocations of the run
+    Initial:      VirtualArena; // the initial bytes of Globals
+    StringOrder:  [..] s64;     // the string constants that have bytes, in address order
+    StringsStart: u64;          // the bytes of Strings, which the program cannot write
     StringsEnd:   u64;
     TempUsed:     s64; // the simulated mark of Memory.tempProc, tempMark and tempRewind
     Kinds:        [..] u8;     // by IR.ProcRef: ProcKind
@@ -100,40 +113,78 @@ Machine :: struct #no_copy {
     HookIP:       *u32;
 }
 
-// Makes the memory of m (globals and strings). Call destroy after it, also when it fails. Errors
-// go to diags. The output of the program goes to out; null discards it.
+// Makes the memory of m (globals and strings) and prepares the first run (begin). Call destroy
+// after it, also when it fails.
 init :: (vm: *Machine, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuilder, opts := Options.{}, allocator := context.Allocator) -> bool {
     zeroBytes(cast(*u8) vm, sizeOf(Machine));
     init(*vm.Prog, m, allocator);
-    vm.M        = m;
-    vm.Diags    = diags;
-    vm.Out      = out;
-    vm.Opts     = opts;
-    vm.MaxDepth = ifx opts.MaxCallDepth > 0 then opts.MaxCallDepth else DEFAULT_MAX_CALL_DEPTH;
-    vm.Budget   = ifx opts.MaxSteps > 0 then opts.MaxSteps else 0x7FFF_FFFF_FFFF_FFFF;
+    vm.M = m;
     a := vm.Prog.Alloc;
     vm.Kinds.Allocator        = a;
     vm.ForeignFns.Allocator   = a;
     vm.ForeignNames.Allocator = a;
     vm.TailArgs.Allocator     = a;
+    vm.StringOrder.Allocator  = a;
     initHandlers(vm);
-    if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Data, DATA_RESERVE) {
+    if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Memory, STRINGS_RESERVE + 2 * GLOBALS_RESERVE + DATA_RESERVE) {
         Diag.error(diags, m.File, .{}, "out of memory");
         return false;
     }
-    return initModule(vm) && checkMemory(vm, null, null);
+    at: s64 = 0;
+    vm.Strings = part(*vm.Memory, *at, STRINGS_RESERVE);
+    vm.Globals = part(*vm.Memory, *at, GLOBALS_RESERVE);
+    vm.Data    = part(*vm.Memory, *at, DATA_RESERVE);
+    vm.Initial = part(*vm.Memory, *at, GLOBALS_RESERVE);
+    return begin(vm, diags, out, opts);
+}
+
+// The size bytes of va at at, as an arena of its own.
+part :: (va: *VirtualArena, at: *s64, size: s64) -> VirtualArena {
+    p := VirtualArena.{ Base = va.Base + at.*, Reserved = size, CommitStep = va.CommitStep };
+    at.* += size;
+    return p;
+}
+
+// Prepares the next run: adds the strings and globals that the module got after the last begin,
+// gives all globals their initial values and frees the allocations and the stack of the last run.
+// Errors go to diags. The output of the program goes to out; null discards it.
+begin :: (vm: *Machine, diags: *Diag.Diagnostics, out: *StringBuilder, opts := Options.{}) -> bool {
+    vm.Diags     = diags;
+    vm.Out       = out;
+    vm.Opts      = opts;
+    vm.MaxDepth  = ifx opts.MaxCallDepth > 0 then opts.MaxCallDepth else DEFAULT_MAX_CALL_DEPTH;
+    vm.Budget    = ifx opts.MaxSteps > 0 then opts.MaxSteps else 0x7FFF_FFFF_FFFF_FFFF;
+    vm.Top       = 0;
+    vm.Depth     = 0;
+    vm.TempUsed  = 0;
+    vm.HookFrame = null;
+    vm.HookIP    = null;
+    // A frame zeroes its bytes, so the stack keeps its pages without a rewind.
+    vm.Stack.Used = 0;
+    virtualArenaRewind(*vm.Data, 0);
+    // Each run resolves its C functions again, so ForeignNames has the ones that it calls.
+    vm.ForeignFns.Count   = 0;
+    vm.ForeignNames.Count = 0;
+    copyBytes(vm.Globals.Base, vm.Initial.Base, vm.Globals.Used);
+    return addModuleItems(vm) && checkMemory(vm, null, null);
 }
 
 destroy :: (vm: *Machine) {
     if vm == null  return;
     virtualArenaRelease(*vm.Stack);
-    virtualArenaRelease(*vm.Data);
+    virtualArenaRelease(*vm.Memory);
+    zeroBytes(cast(*u8) *vm.Strings, 4 * sizeOf(VirtualArena));
     destroy(*vm.Prog);
 }
 
-// The most bytes of data and stack that the machine used.
+// The bytes of globals, strings and allocations.
+memoryUsed :: (vm: *Machine) -> s64 {
+    return vm.Data.Used + vm.Globals.Used + vm.Strings.Used;
+}
+
+// The most bytes of memory and stack that the run used.
 peakMemory :: (vm: *Machine) -> s64 {
-    return vm.Data.Used + vm.Stack.Used;
+    return memoryUsed(vm) + vm.Stack.Used;
 }
 
 // The safepoints that the runs of the machine passed.
@@ -182,16 +233,21 @@ call :: (vm: *Machine, ref: IR.ProcRef, args: [] u64) -> bool {
     return ok;
 }
 
-// Zeroed memory that lives until destroy. Returns null after an error at the instruction ip of
-// frame f, or at no location when f is null.
+// Zeroed memory that lives until the next begin. Returns null after an error at the instruction ip
+// of frame f, or at no location when f is null.
 allocData :: (vm: *Machine, size: s64, align: s64, f: *u8, ip: *u32) -> *u8 {
     p := cast(*u8) virtualArenaPush(*vm.Data, Math.max(size, cast(s64) 1), Math.max(align, cast(s64) 1));
     if #unlikely p == null {
-        Diag.error(vm.Diags, vm.M.File, .{}, "out of memory");
+        outOfMemory(vm);
         return null;
     }
     if #unlikely !checkMemory(vm, f, ip)  return null;
     return p;
+}
+
+outOfMemory :: (vm: *Machine) -> bool #cold {
+    Diag.error(vm.Diags, vm.M.File, .{}, "out of memory");
+    return false;
 }
 
 RegionKind :: enum u8 {
@@ -211,21 +267,41 @@ Region :: struct {
 // The memory that [addr, addr+size) is in. A range that is only partly in one item is None.
 regionOf :: (vm: *Machine, addr: u64, size: s64) -> Region {
     end := addr + cast(u64) Math.max(size, cast(s64) 0);
-    for g, i: vm.Prog.GlobalAddrs {
+    if inArena(*vm.Data, addr, addr + 1) {
+        if end <= cast(u64) vm.Data.Base + cast(u64) vm.Data.Used  return .{ Kind = .Data };
+        return .{};
+    }
+    if inArena(*vm.Globals, addr, addr + 1) {
+        // The globals are in index order: the last one at or before addr.
+        addrs := vm.Prog.GlobalAddrs;
+        lo: s64 = 0;
+        hi := addrs.Count;
+        for lo < hi {
+            mid := (lo + hi) / 2;
+            if addrs[mid] <= addr  lo = mid + 1;
+            else                   hi = mid;
+        }
+        i := lo - 1;
+        g := addrs[i];
         gEnd := g + cast(u64) Math.max(vm.M.Globals[i].Type.Size, cast(s64) 1);
-        if addr >= g && addr < gEnd {
-            if end <= gEnd  return .{ Kind = .Global, Index = i, Base = g };
-            return .{};
-        }
+        if addr < gEnd && end <= gEnd  return .{ Kind = .Global, Index = i, Base = g };
+        return .{};
     }
-    for s, i: vm.Prog.StringAddrs {
+    if inArena(*vm.Strings, addr, addr + 1) {
+        order := vm.StringOrder;
+        lo: s64 = 0;
+        hi := order.Count;
+        for lo < hi {
+            mid := (lo + hi) / 2;
+            if vm.Prog.StringAddrs[order[mid]] <= addr  lo = mid + 1;
+            else                                        hi = mid;
+        }
+        i := order[lo - 1];
+        s := vm.Prog.StringAddrs[i];
         sEnd := s + cast(u64) vm.M.Strings[i].Count;
-        if s != 0 && addr >= s && addr < sEnd {
-            if end <= sEnd  return .{ Kind = .String, Index = i, Base = s };
-            return .{};
-        }
+        if addr < sEnd && end <= sEnd  return .{ Kind = .String, Index = i, Base = s };
+        return .{};
     }
-    if inArena(*vm.Data, addr, end)   return .{ Kind = .Data };
     if inArena(*vm.Stack, addr, end)  return .{ Kind = .Stack };
     return .{};
 }
@@ -355,7 +431,7 @@ spanOf :: (f: *u8, ip: *u32) -> Source.Span {
 // Memory module.
 checkMemory :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     limit := vm.Opts.MaxMemory;
-    if #likely limit <= 0 || vm.Data.Used <= limit  return true;
+    if #likely limit <= 0 || memoryUsed(vm) <= limit  return true;
     for f != null {
         h := header(f);
         if !Strings.startsWith(h.Code.Proc.Name, "Memory.")  return trap(vm, f, ip, "memory limit of % bytes exceeded", limit);
@@ -376,42 +452,49 @@ stringWrite :: (vm: *Machine, addr: u64, size: s64) -> bool #force_inline {
     return addr < vm.StringsEnd && addr + cast(u64) size > vm.StringsStart;
 }
 
-initModule :: (vm: *Machine) -> bool {
+// Gives memory to the strings and globals of the module that have none, and records the initial
+// bytes of the new globals.
+addModuleItems :: (vm: *Machine) -> bool {
     m    := vm.M;
     prog := *vm.Prog;
+    assert(m.Strings.Count >= prog.StringAddrs.Count && m.Globals.Count >= prog.GlobalAddrs.Count, "VM: the module lost items");
 
-    // The string constants in one block.
-    total: s64 = 0;
-    for s: m.Strings  total += s.Count;
-    if total > 0 {
-        buf := allocData(vm, total, 1, null, null);
-        if buf == null  return false;
-        vm.StringsStart = cast(u64) buf;
-        vm.StringsEnd   = cast(u64) (buf + total);
-        pos: s64 = 0;
-        for s: m.Strings {
-            if s.Count == 0 {
-                arrayAdd(*prog.StringAddrs, 0);
-                continue;
-            }
-            copyBytes(buf + pos, s.Data, s.Count);
-            arrayAdd(*prog.StringAddrs, cast(u64) (buf + pos));
-            pos += s.Count;
+    for i: prog.StringAddrs.Count..<m.Strings.Count {
+        s := m.Strings[i];
+        if s.Count == 0 {
+            arrayAdd(*prog.StringAddrs, 0);
+            continue;
         }
-    } else {
-        for m.Strings  arrayAdd(*prog.StringAddrs, 0);
+        p := cast(*u8) virtualArenaPush(*vm.Strings, s.Count, 1);
+        if p == null  return outOfMemory(vm);
+        copyBytes(p, s.Data, s.Count);
+        arrayAdd(*prog.StringAddrs, cast(u64) p);
+        arrayAdd(*vm.StringOrder, i);
+    }
+    if vm.Strings.Used > 0 {
+        vm.StringsStart = cast(u64) vm.Strings.Base;
+        vm.StringsEnd   = cast(u64) vm.Strings.Base + cast(u64) vm.Strings.Used;
     }
 
-    // All globals first, so an initializer can point to a later global.
-    for g: m.Globals {
-        p := allocData(vm, g.Type.Size, g.Type.Align, null, null);
-        if p == null  return false;
+    // All new globals first, so an initializer can point to a later global.
+    first := prog.GlobalAddrs.Count;
+    start := vm.Globals.Used;
+    for i: first..<m.Globals.Count {
+        g := m.Globals[i];
+        p := virtualArenaPush(*vm.Globals, Math.max(g.Type.Size, cast(s64) 1), Math.max(g.Type.Align, cast(s64) 1));
+        if p == null  return outOfMemory(vm);
         arrayAdd(*prog.GlobalAddrs, cast(u64) p);
     }
-    for g, i: m.Globals {
+    for i: first..<m.Globals.Count {
+        g := m.Globals[i];
         addr := cast(*u8) prog.GlobalAddrs[i];
         if g.Data != null  writeConstData(vm, addr, g.Data);
         else               writeConstMem(vm, addr, g.Value, g.Type);
+    }
+    added := vm.Globals.Used - start;
+    if added > 0 {
+        if virtualArenaPush(*vm.Initial, added, 1) == null  return outOfMemory(vm);
+        copyBytes(vm.Initial.Base + start, vm.Globals.Base + start, added);
     }
     return true;
 }
@@ -502,7 +585,7 @@ f64Bits :: (x: f64) -> u64 #force_inline {
 }
 
 // An AllocatorProc call of the machine allocator, Memory.heapProc or Memory.tempProc. Blocks come
-// from alloc and live until destroy, so a #run result can point into them. Free does nothing.
+// from allocData and live until the next begin, so a #run result can point into them. Free does nothing.
 allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bool {
     ALLOCATE  :: 0; // the values of Memory.AllocatorMode
     RESIZE    :: 1;
