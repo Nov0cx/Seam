@@ -8,6 +8,67 @@ toString :: (m: *Module, allocator := context.Allocator) -> string {
     return builderToString(*b, allocator);
 }
 
+// The new number of each procedure, global, string and aggregate for writeClosure; the old numbers
+// that are not in the closure are -1.
+PrintMap :: struct {
+    Procs:   [] s64;
+    Globals: [] s64;
+    Strings: [] s64;
+    Aggs:    [] s64;
+}
+
+// Writes what the walk of a procedure reached, in the order of the walk and with its numbers, so
+// that the text does not depend on what else the module holds. The orders hold the old numbers.
+writeClosure :: (b: *StringBuilder, m: *Module, rm: *PrintMap, procs: [] s64, globals: [] s64, strings: [] s64, aggs: [] s64) {
+    for old, i: globals {
+        g := m.Globals[old];
+        if g.ThreadLocal  builderAppend(b, "thread_local ");
+        formatToBuilder(b, "global g% %: ", i, g.Name);
+        Types.write(b, g.Type);
+        if g.Value.Kind != .None {
+            builderAppend(b, " = ");
+            writeValue(b, m, g.Value, rm);
+        }
+        if g.Data != null {
+            builderAppend(b, " = data x\"");
+            for byte: g.Data.Bytes  writeHexByte(b, byte);
+            builderAppendByte(b, 34); // '"'
+            if g.Data.Relocs.Count > 0 {
+                builderAppend(b, " [");
+                for r, j: g.Data.Relocs {
+                    if j > 0  builderAppend(b, ", ");
+                    formatToBuilder(b, "%: ", r.Offset);
+                    writeValue(b, m, r.Target, rm);
+                    if r.Addend != 0  formatToBuilder(b, "+%", r.Addend);
+                }
+                builderAppendByte(b, 93); // ']'
+            }
+        }
+        builderAppendByte(b, 10);
+    }
+    for old, i: strings {
+        formatToBuilder(b, "string str% = ", i);
+        Lexer.writeQuoted(b, m.Strings[old]);
+        builderAppendByte(b, 10);
+    }
+    for old, i: aggs {
+        a := m.Aggregates[old];
+        formatToBuilder(b, "agg agg%: ", i);
+        Types.write(b, a.Type);
+        builderAppend(b, " = {");
+        for elem, j: a.Elems {
+            if j > 0  builderAppend(b, ", ");
+            writeValue(b, m, elem, rm);
+        }
+        builderAppend(b, "}\n");
+    }
+    for old, i: procs {
+        builderAppendByte(b, 10);
+        formatToBuilder(b, "; @%\n", i);
+        writeProc(b, m, m.Procs[old], rm);
+    }
+}
+
 writeModule :: (b: *StringBuilder, m: *Module) {
     for g, i: m.Globals {
         if g.ThreadLocal  builderAppend(b, "thread_local ");
@@ -57,9 +118,17 @@ writeModule :: (b: *StringBuilder, m: *Module) {
     }
 }
 
-writeProc :: (b: *StringBuilder, m: *Module, p: *Proc) {
+// name without the .N that makes the name of a procedure unique in its module.
+withoutUniqueSuffix :: (name: string) -> string {
+    i := name.Count - 1;
+    for i >= 0 && name[i] >= 48 && name[i] <= 57  i -= 1;
+    if i > 0 && i < name.Count - 1 && name[i] == 46  return name[0..<i];
+    return name;
+}
+
+writeProc :: (b: *StringBuilder, m: *Module, p: *Proc, rm: *PrintMap = null) {
     if isForeign(p)  builderAppend(b, "foreign ");
-    formatToBuilder(b, "proc %(", p.Name);
+    formatToBuilder(b, "proc %(", ifx rm != null then withoutUniqueSuffix(p.Name) else p.Name);
     for t, i: p.Type.Params {
         if i > 0  builderAppend(b, ", ");
         formatToBuilder(b, "r%: ", i);
@@ -105,13 +174,13 @@ writeProc :: (b: *StringBuilder, m: *Module, p: *Proc) {
         formatToBuilder(b, "b%:\n", i);
         for instr: block.Instrs {
             builderAppend(b, "    ");
-            writeInstr(b, m, instr);
+            writeInstr(b, m, instr, rm);
             builderAppendByte(b, 10);
         }
     }
 }
 
-writeInstr :: (b: *StringBuilder, m: *Module, i: Instr) {
+writeInstr :: (b: *StringBuilder, m: *Module, i: Instr, rm: *PrintMap = null) {
     if i.Dst != NO_REG  formatToBuilder(b, "r% = ", cast(u32) i.Dst);
     builderAppend(b, opName(i.Op));
     if i.Tail  builderAppend(b, " tail");
@@ -141,7 +210,7 @@ writeInstr :: (b: *StringBuilder, m: *Module, i: Instr) {
     }
     if i.Op == .BrIf {
         builderAppendByte(b, 32);
-        writeValue(b, m, i.Args[0]);
+        writeValue(b, m, i.Args[0], rm);
         formatToBuilder(b, ", b%, b%", cast(u32) i.ThenBlock, cast(u32) i.ElseBlock);
         if i.Weight == .Likely    builderAppend(b, " #likely");
         else if i.Weight == .Unlikely  builderAppend(b, " #unlikely");
@@ -160,24 +229,26 @@ writeInstr :: (b: *StringBuilder, m: *Module, i: Instr) {
 
     for a, n: i.Args {
         builderAppend(b, ifx n == 0 then " " else ", ");
-        writeValue(b, m, a);
+        writeValue(b, m, a, rm);
     }
     if i.Op == .FieldAddr || i.Op == .Extract || i.Op == .ShiftCheck || i.Op == .SliceBoundsCheck {
         formatToBuilder(b, ", %", i.Index);
     }
 }
 
-writeValue :: (b: *StringBuilder, m: *Module, v: Value) {
+writeValue :: (b: *StringBuilder, m: *Module, v: Value, rm: *PrintMap = null) {
     if v.Kind == {
         case .Reg;        formatToBuilder(b, "r%", cast(u32) v.RegVal);
         case .ConstInt;   Types.s128Write(b, v.IntVal);
         case .ConstFloat; Types.appendShortestF64(b, v.FloatVal);
         case .Zero;       builderAppend(b, "zero");
         case .Slot;       formatToBuilder(b, "s%", cast(u32) v.SlotVal);
-        case .Global;     formatToBuilder(b, "g%", cast(u32) v.GlobalVal);
-        case .ProcRef;    formatToBuilder(b, "@%", m.Procs[cast(s64) v.ProcVal].Name);
-        case .StringRef;  formatToBuilder(b, "str%", cast(u32) v.StringVal);
-        case .AggRef;     formatToBuilder(b, "agg%", cast(u32) v.AggVal);
+        case .Global;     formatToBuilder(b, "g%", ifx rm != null then rm.Globals[cast(s64) v.GlobalVal] else cast(s64) v.GlobalVal);
+        case .ProcRef;
+            if rm != null  formatToBuilder(b, "@%", rm.Procs[cast(s64) v.ProcVal]);
+            else           formatToBuilder(b, "@%", m.Procs[cast(s64) v.ProcVal].Name);
+        case .StringRef;  formatToBuilder(b, "str%", ifx rm != null then rm.Strings[cast(s64) v.StringVal] else cast(s64) v.StringVal);
+        case .AggRef;     formatToBuilder(b, "agg%", ifx rm != null then rm.Aggs[cast(s64) v.AggVal] else cast(s64) v.AggVal);
         case;             builderAppend(b, "<none>");
     }
 }
