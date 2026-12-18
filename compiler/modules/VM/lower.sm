@@ -13,23 +13,30 @@ TAG_BODY    :: cast(u32) 0xC000_0000;
 PAYLOAD     :: cast(u32) 0x3FFF_FFFF;
 
 LocKind :: enum u8 {
-    None; // no bytes
+    None;     // no bytes
     Scalar;
     Agg;
     Tuple;
+    Addr;     // an address that its only use adds to a load or store: Offset + Disp
+    FrameRef; // the address of frame memory at Offset; no instruction makes it before a use needs it
 }
 
 // Where the value of an IR register is.
 Loc :: struct {
     Kind:   LocKind;
-    Offset: u32;   // Scalar, Agg
+    Op:     Op;     // Addr: FieldAddr or IndexAddr, for a use that needs the address in a register
+    Offset: u32;    // Scalar, Agg, FrameRef; Addr: the register with the base address
+    Disp:   s64;    // Addr
+    InReg:  u32;    // FrameRef: the register with the address, or NO_OFFSET
     Elems:  [] Loc; // Tuple
 }
 
 // An address operand: frame memory at Offset, or a register at Offset that holds the address.
+// Disp is added to the address in the register.
 Addr :: struct {
     InFrame: bool;
     Offset:  u32;
+    Disp:    s64;
 }
 
 Fixup :: struct {
@@ -49,6 +56,9 @@ Lowerer :: struct {
     StringData: [] u32;   // by IR.StringRef: the tagged pool word of its data, then its count; 0 when not in the pool
     Locs:       [] Loc;   // by IR register
     DefBlock:   [] s64;   // by IR register: the block of its instruction; -1 for a parameter
+    UseCount:   [] s32;   // by IR register: the uses in instruction arguments
+    UseBlock:   [] s64;   // by IR register: the block of all its uses; -1 for none, -2 for more than one block
+    AddrUses:   [] s32;   // by IR register: the uses as the address of a load, store, FieldAddr or IndexAddr
     Temps:      u32;
     BodySize:   s64;
     BodyAlign:  s64;
@@ -81,6 +91,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.Locs       = newArray(p.RegTypes.Count, Loc, TEMP);
     l.DefBlock   = newArray(p.RegTypes.Count, s64, TEMP);
     l.BodyAlign  = 8;
+    countUses(*l);
 
     l.Slots = newArray(p.Slots.Count, u32, TEMP);
     for s, i: p.Slots {
@@ -266,6 +277,40 @@ successors :: (p: *IR.Proc, b: s64) -> [2] s64, s64 {
     return out, 0;
 }
 
+countUses :: (l: *Lowerer) {
+    n := l.P.RegTypes.Count;
+    l.UseCount = newArray(n, s32, TEMP);
+    l.UseBlock = newArray(n, s64, TEMP);
+    l.AddrUses = newArray(n, s32, TEMP);
+    for i: 0..<n  l.UseBlock[i] = -1;
+    for blk, b: l.P.Blocks {
+        for instr: blk.Instrs {
+            for v, k: instr.Args {
+                if v.Kind != .Reg  continue;
+                r := cast(s64) v.RegVal;
+                l.UseCount[r] += 1;
+                if k == 0 && isAddrUse(instr.Op)  l.AddrUses[r] += 1;
+                if l.UseBlock[r] == -1      l.UseBlock[r] = b;
+                else if l.UseBlock[r] != b  l.UseBlock[r] = -2;
+            }
+        }
+    }
+}
+
+isAddrUse :: (op: IR.Op) -> bool {
+    return op == .Load || op == .Store || op == .FieldAddr || op == .IndexAddr || op == .AtomicLoad || op == .AtomicStore;
+}
+
+// True when register r has one use and it is in the block that is lowered.
+usedOnceHere :: (l: *Lowerer, r: IR.Reg) -> bool {
+    i := cast(s64) r;
+    return l.UseCount[i] == 1 && l.UseBlock[i] == l.Block;
+}
+
+fitsS32 :: (x: s64) -> bool {
+    return x >= -0x8000_0000 && x <= 0x7FFF_FFFF;
+}
+
 bodyAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
     a := Math.max(align, cast(s64) 1);
     l.BodySize = Types.alignForward(l.BodySize, a);
@@ -397,8 +442,23 @@ floatBits :: (v: f64, size: s64) -> u64 {
 scalar :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
     if v.Kind == {
         case .Reg;
-            loc := l.Locs[cast(s64) v.RegVal];
-            if loc.Kind == .None  return constInt(l, 0);
+            r := cast(s64) v.RegVal;
+            loc := l.Locs[r];
+            if loc.Kind == {
+                case .None;
+                    return constInt(l, 0);
+                case .FrameRef;
+                    if loc.InReg != NO_OFFSET  return loc.InReg;
+                    tmp := newTemp(l);
+                    emit2(l, .FrameAddr, tmp, loc.Offset);
+                    return tmp;
+                case .Addr;
+                    d := regOffset(r);
+                    if loc.Op == .FieldAddr && loc.Disp >= 0  emit3(l, .FieldAddr, d, loc.Offset, cast(u32) loc.Disp);
+                    else  emit4(l, .IndexAddr, d, loc.Offset, constInt(l, cast(u64) loc.Disp), 1);
+                    l.Locs[r] = .{ Kind = .Scalar, Offset = d };
+                    return d;
+            }
             return loc.Offset;
         case .ConstInt;
             return constInt(l, intBits(v.IntVal, t));
@@ -446,8 +506,14 @@ operand :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
     return scalar(l, v, t);
 }
 
-address :: (l: *Lowerer, v: IR.Value) -> Addr {
+// The address v. With disp false, Disp is 0.
+address :: (l: *Lowerer, v: IR.Value, disp: bool) -> Addr {
     if v.Kind == .Slot  return .{ InFrame = true, Offset = l.Slots[cast(s64) v.SlotVal] };
+    if v.Kind == .Reg {
+        loc := l.Locs[cast(s64) v.RegVal];
+        if loc.Kind == .FrameRef     return .{ InFrame = true, Offset = loc.Offset };
+        if loc.Kind == .Addr && disp return .{ Offset = loc.Offset, Disp = loc.Disp };
+    }
     return .{ Offset = scalar(l, v, null) };
 }
 
@@ -476,14 +542,21 @@ addrLoc :: (dst: IR.Reg) -> Loc {
     return .{ Kind = .Scalar, Offset = regOffset(cast(s64) dst) };
 }
 
-// The address base + off. A slot or global base gives a frame address or a constant. Only FieldAddr
-// traps on a null base.
+// The address base + off. A slot or global base gives a frame address or a constant. An address
+// with one use in the same block is added to that use. Only FieldAddr traps on a null base.
 lowerOffsetAddr :: (l: *Lowerer, dst: IR.Reg, base: IR.Value, off: s64, op: Op) {
-    if base.Kind == .Slot {
-        d := define(l, dst, addrLoc(dst));
-        emit2(l, .FrameAddr, d.Offset, l.Slots[cast(s64) base.SlotVal] + cast(u32) off);
+    bl: Loc;
+    if base.Kind == .Reg  bl = l.Locs[cast(s64) base.RegVal];
+    if base.Kind == .Slot || bl.Kind == .FrameRef {
+        at := ifx base.Kind == .Slot then l.Slots[cast(s64) base.SlotVal] else bl.Offset;
+        lowerFrameRef(l, dst, at + cast(u32) off);
     } else if base.Kind == .Global {
         define(l, dst, .{ Kind = .Scalar, Offset = globalAddr(l, base.GlobalVal, off) });
+    } else if bl.Kind == .Addr && usedOnceHere(l, dst) && fitsS32(bl.Disp + off) {
+        define(l, dst, .{ Kind = .Addr, Op = bl.Op, Offset = bl.Offset, Disp = bl.Disp + off });
+    } else if usedOnceHere(l, dst) && fitsS32(off) {
+        x := scalar(l, base, null);
+        define(l, dst, .{ Kind = .Addr, Op = op, Offset = x, Disp = off });
     } else if op == .FieldAddr {
         x := scalar(l, base, null);
         d := define(l, dst, addrLoc(dst));
@@ -493,6 +566,19 @@ lowerOffsetAddr :: (l: *Lowerer, dst: IR.Reg, base: IR.Value, off: s64, op: Op) 
         d := define(l, dst, addrLoc(dst));
         emit4(l, .IndexAddr, d.Offset, x, constInt(l, cast(u64) off), 1);
     }
+}
+
+// The address of frame memory at off. A register that is not only an address of loads and stores
+// gets the address at its definition.
+lowerFrameRef :: (l: *Lowerer, dst: IR.Reg, off: u32) {
+    i := cast(s64) dst;
+    if l.AddrUses[i] == l.UseCount[i] {
+        define(l, dst, .{ Kind = .FrameRef, Offset = off, InReg = NO_OFFSET });
+        return;
+    }
+    d := regOffset(i);
+    emit2(l, .FrameAddr, d, off);
+    define(l, dst, .{ Kind = .FrameRef, Offset = off, InReg = d });
 }
 
 // The Loc of a new value of type t that the instruction defines.
@@ -878,7 +964,7 @@ lowerConv :: (l: *Lowerer, instr: IR.Instr) {
 }
 
 lowerLoad :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type, addrVal: IR.Value) {
-    addr := address(l, addrVal);
+    addr := address(l, addrVal, !isAggregate(t));
     d := define(l, dst, newLoc(l, dst, t));
     if d.Kind == .None  return;
     if d.Kind == .Agg {
@@ -890,13 +976,13 @@ lowerLoad :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type, addrVal: IR.Value) {
         if t.Size >= 8  emit2(l, .Mov, d.Offset, addr.Offset);
         else            emit2(l, widthOp(.LoadFrameU8, t.Size), d.Offset, addr.Offset);
     } else {
-        emit3(l, widthOp(.LoadU8, t.Size), d.Offset, addr.Offset, 0);
+        emit3(l, widthOp(.LoadU8, t.Size), d.Offset, addr.Offset, cast(u32) cast(s32) addr.Disp);
     }
 }
 
 lowerStore :: (l: *Lowerer, t: *Types.Type, addrVal: IR.Value, val: IR.Value) {
     if t.Size == 0  return;
-    addr := address(l, addrVal);
+    addr := address(l, addrVal, !isAggregate(t));
     if isAggregate(t) {
         if val.Kind == .Zero {
             if addr.InFrame  emit2(l, .ZeroFrame, addr.Offset, cast(u32) t.Size);
@@ -913,7 +999,7 @@ lowerStore :: (l: *Lowerer, t: *Types.Type, addrVal: IR.Value, val: IR.Value) {
         if t.Size >= 8  emit2(l, .Mov, addr.Offset, x);
         else            emit2(l, widthOp(.StoreFrame8, t.Size), addr.Offset, x);
     } else {
-        emit3(l, widthOp(.Store8, t.Size), addr.Offset, x, 0);
+        emit3(l, widthOp(.Store8, t.Size), addr.Offset, x, cast(u32) cast(s32) addr.Disp);
     }
 }
 
