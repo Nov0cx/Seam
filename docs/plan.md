@@ -445,7 +445,8 @@ A heap allocator written in Seam, faster than the platform `malloc` and thread s
 - [ ] Vulkan, DirectX, Metal bindings
 - [ ] low level windowing lib
 - [ ] retained mode ui lib with some metaprogramming and macro tricks to make it more imgui
-  - [x] Sketch: `seam-sketch/modules/UI` (retained nodes, container macros, `uiState`, `uiList` keys, `edit` and `inspect` from notes; `Arena` or `VirtualArena`, through `pushAllocator`) and `seam-sketch/examples/ui.sm`
+  - [x] Standard module `modules/UI` (retained nodes, container macros, `uiState`, `uiList` keys, `edit` and `inspect` from notes; `Arena` or `VirtualArena`, through `pushAllocator`), test `tests/run/ui.sm`, example `examples/ui.sm`
+  - [ ] Font metrics in place of `GLYPH_W` and `LINE_H`; hit tests limited by the clip rectangle and the order of floating nodes; state blocks of removed nodes reused
 
 ### Shaders in Seam (standard modules)
 
