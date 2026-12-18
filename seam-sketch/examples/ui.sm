@@ -1,0 +1,121 @@
+// examples/ui.sm
+//
+// The UI module: retained nodes behind an immediate mode API.
+// The module allocates only in its arenas. This program gives it the persistent arena.
+
+#import "Core";
+#import "UI"(ARENA_CHUNK = 64 * KiB, GLYPH_W = 7.0);
+
+Quality :: enum u8 { Low; Medium; High; }
+
+PhysicsSettings :: struct {
+    Gravity:  f32 @range(-20, 0);
+    Substeps: s64;
+}
+
+Settings :: struct {
+    Volume:  f32  @range(0, 1);
+    Fov:     f32  @range(60, 120) @label("Field of view");
+    VSync:   bool;
+    Quality: Quality;
+    Player:  string;
+    Physics: PhysicsSettings;
+    Dirty:   bool @hide;
+}
+
+Item :: struct {
+    ID:    u32 @uiKey;        // the key scope of the item in uiList
+    Name:  string;
+    Count: s64;
+}
+
+saveCount: s64 = 0;
+
+drawUI :: (settings: *Settings, items: [] Item) {
+    window("Settings") {
+        inspect(settings);                    // made from the notes of Settings at compile time
+        row {
+            if button("Save")  saveCount += 1;
+
+            danger := currentStyle();
+            danger.Background = .{ 0.55, 0.15, 0.15, 1 };
+            withStyle(danger) {
+                if button("Reset")  settings.* = .{};
+            }
+        }
+    }
+
+    window("Inventory", width = 220) {
+        scroll(200) {
+            for * uiList(items) {             // keyed by Item.ID, not by the position
+                row {
+                    label(it.Name);
+                    spacer();
+                    stepper("", *it.Count);
+                }
+            }
+        }
+    }
+
+    window("Mixer") {
+        edit(settings.Volume);                // label "Volume", range from @range(0, 1)
+
+        g := uiState(f32, 0.5);               // retained in the window node
+        gain := g.*;
+        edit(gain);                           // label "gain", range 0..1
+        g.* = gain;
+
+        if button("Mute")  settings.Volume = 0;
+    }
+}
+
+findText :: (cmds: [] DrawCmd, text: string) -> Rect {
+    for cmds  if it.Kind == .Text && it.Text == text  return it.Rect;
+    assert(false, "no text \"%\" in the draw list", text);
+    none: Rect;
+    return none;
+}
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, chunkSize = 64 * KiB);
+    defer arenaFree(*arena);
+
+    ui: UIContext;
+    uiInit(*ui, *arena);                      // the frame arena comes from BACKING
+    defer uiShutdown(*ui);
+
+    settings := Settings.{ Volume = 0.8, Fov = 90 };
+    items := Item.[ .{ 7, "Rope", 1 }, .{ 3, "Torch", 4 }, .{ 9, "Key", 1 } ];
+    input := Input.{ ViewW = 1280, ViewH = 720, DeltaTime = 1.0 / 60.0 };
+
+    // Frame 1 builds the tree and the layout.
+    uiFrame(*ui, input) { drawUI(*settings, items); }
+    nodes := uiNodeCount(*ui);
+
+    // Click "Save" at its rectangle from frame 1: move, press, release.
+    save := findText(uiDrawList(*ui), "Save");
+    input.MouseX = save.Pos[0] + 1;
+    input.MouseY = save.Pos[1] + 1;
+    for down: bool.[ false, true, false ] {
+        input.MouseDown = down;
+        uiFrame(*ui, input) { drawUI(*settings, items); }
+    }
+    assert(saveCount == 1);
+
+    // A new order of the items keeps the same nodes: no node is removed or made.
+    first := items[0];
+    items[0] = items[2];
+    items[2] = first;
+    uiFrame(*ui, input) { drawUI(*settings, items); }
+    assert(uiNodeCount(*ui) == nodes);
+
+    // A renderer reads the draw list. @Incomplete: a Gfx backend for the commands.
+    rects: s64 = 0;
+    texts: s64 = 0;
+    for uiDrawList(*ui) {
+        if it.Kind == .Rect  rects += 1;
+        if it.Kind == .Text  texts += 1;
+    }
+    print("ui ok: % nodes, % rects, % texts\n", uiNodeCount(*ui), rects, texts);
+}
