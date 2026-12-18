@@ -19,13 +19,15 @@ LocKind :: enum u8 {
     Tuple;
     Addr;     // an address that its only use adds to a load or store: Offset + Disp
     FrameRef; // the address of frame memory at Offset; no instruction makes it before a use needs it
+    Cmp;      // a compare that the BrIf of its block makes: Op Offset, Second
 }
 
 // Where the value of an IR register is.
 Loc :: struct {
     Kind:   LocKind;
-    Op:     Op;     // Addr: FieldAddr or IndexAddr, for a use that needs the address in a register
-    Offset: u32;    // Scalar, Agg, FrameRef; Addr: the register with the base address
+    Op:     Op;     // Addr: FieldAddr or IndexAddr, for a use that needs the address in a register; Cmp: the compare
+    Offset: u32;    // Scalar, Agg, FrameRef; Addr: the register with the base address; Cmp: the first operand
+    Second: u32;    // Cmp: the second operand
     Disp:   s64;    // Addr
     InReg:  u32;    // FrameRef: the register with the address, or NO_OFFSET
     Elems:  [] Loc; // Tuple
@@ -393,6 +395,41 @@ emit4 :: (l: *Lowerer, op: Op, a: u32, b: u32, c: u32, d: u32) {
     arrayAdd(*l.Code, d);
 }
 
+// A compare and branch to block: a and b are the operands of the compare.
+branch2 :: (l: *Lowerer, op: Op, a: u32, b: u32, block: IR.BlockId) {
+    start := l.Code.Count;
+    arrayAdd(*l.Code, cast(u32) op);
+    arrayAdd(*l.Code, a);
+    arrayAdd(*l.Code, b);
+    arrayAdd(*l.Fixups, Fixup.{ Instr = start, At = l.Code.Count, Block = cast(s64) block });
+    arrayAdd(*l.Code, 0);
+}
+
+// The compare and branch of a compare. Only these compares have one.
+cmpBranch :: (op: Op) -> Op, bool {
+    if op == {
+        case .EqI;    return .BrEqI, true;
+        case .NeI;    return .BrNeI, true;
+        case .LtS64;  return .BrLtS64, true;
+        case .LeS64;  return .BrLeS64, true;
+        case .LtU;    return .BrLtU, true;
+        case .LeU;    return .BrLeU, true;
+    }
+    return .Br, false;
+}
+
+// The compare that is true when op(a, b) is false, with the operands swapped when swap is true.
+negateCmp :: (op: Op) -> Op, bool {
+    if op == {
+        case .EqI;    return .NeI, false;
+        case .NeI;    return .EqI, false;
+        case .LtS64;  return .LeS64, true;
+        case .LeS64;  return .LtS64, true;
+        case .LtU;    return .LeU, true;
+    }
+    return .LtU, true;
+}
+
 branch :: (l: *Lowerer, op: Op, cond: u32, block: IR.BlockId) {
     start := l.Code.Count;
     arrayAdd(*l.Code, cast(u32) op);
@@ -456,6 +493,11 @@ scalar :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
                     d := regOffset(r);
                     if loc.Op == .FieldAddr && loc.Disp >= 0  emit3(l, .FieldAddr, d, loc.Offset, cast(u32) loc.Disp);
                     else  emit4(l, .IndexAddr, d, loc.Offset, constInt(l, cast(u64) loc.Disp), 1);
+                    l.Locs[r] = .{ Kind = .Scalar, Offset = d };
+                    return d;
+                case .Cmp;
+                    d := regOffset(r);
+                    emit3(l, loc.Op, d, loc.Offset, loc.Second);
                     l.Locs[r] = .{ Kind = .Scalar, Offset = d };
                     return d;
             }
@@ -787,6 +829,20 @@ lowerInstr :: (l: *Lowerer, instr: IR.Instr, next: s64) {
                 if cast(s64) target != next  branch(l, .Br, 0, target);
                 return;
             }
+            if a[0].Kind == .Reg && l.Locs[cast(s64) a[0].RegVal].Kind == .Cmp {
+                c := l.Locs[cast(s64) a[0].RegVal];
+                if cast(s64) instr.ThenBlock == next {
+                    op, swap := negateCmp(c.Op);
+                    br, _ := cmpBranch(op);
+                    if swap  branch2(l, br, c.Second, c.Offset, instr.ElseBlock);
+                    else     branch2(l, br, c.Offset, c.Second, instr.ElseBlock);
+                } else {
+                    br, _ := cmpBranch(c.Op);
+                    branch2(l, br, c.Offset, c.Second, instr.ThenBlock);
+                    if cast(s64) instr.ElseBlock != next  branch(l, .Br, 0, instr.ElseBlock);
+                }
+                return;
+            }
             cond := scalar(l, a[0], Types.tBool);
             if cast(s64) instr.ThenBlock == next {
                 branch(l, .BrIfNot, cond, instr.ElseBlock);
@@ -837,10 +893,34 @@ lowerBinary :: (l: *Lowerer, instr: IR.Instr) {
         }
         if op != .And && op != .Or && op != .Xor  op = widthOp(op, base.Size);
     }
+    if op == .AddI64 || op == .SubI64 {
+        k, isConst := smallConst(l, instr.Args[1]);
+        if isConst {
+            x := scalar(l, instr.Args[0], instr.Type);
+            d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
+            emit3(l, ifx op == .AddI64 then Op.AddImm64 else Op.SubImm64, d.Offset, x, cast(u32) cast(s32) k);
+            return;
+        }
+        k, isConst = smallConst(l, instr.Args[0]);
+        if isConst && op == .AddI64 {
+            y := scalar(l, instr.Args[1], instr.Type);
+            d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
+            emit3(l, .AddImm64, d.Offset, y, cast(u32) cast(s32) k);
+            return;
+        }
+    }
     x := scalar(l, instr.Args[0], instr.Type);
     y := scalar(l, instr.Args[1], instr.Type);
     d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
     emit3(l, op, d.Offset, x, y);
+}
+
+// The value of an 8-byte integer constant v that fits in 32 bits.
+smallConst :: (l: *Lowerer, v: IR.Value) -> s64, bool {
+    if v.Kind == .Zero  return 0, true;
+    if v.Kind != .ConstInt  return 0, false;
+    x := cast(s64) v.IntVal.Lo;
+    return x, fitsS32(x);
 }
 
 lowerCmp :: (l: *Lowerer, instr: IR.Instr) {
@@ -891,9 +971,26 @@ lowerCmp :: (l: *Lowerer, instr: IR.Instr) {
     }
     x := scalar(l, instr.Args[0], t);
     y := scalar(l, instr.Args[1], t);
+    if swap {
+        tmp := x;
+        x = y;
+        y = tmp;
+    }
+    _, fused := cmpBranch(op);
+    if fused && branchesOn(l, instr.Dst) {
+        define(l, instr.Dst, .{ Kind = .Cmp, Op = op, Offset = x, Second = y });
+        return;
+    }
     d := define(l, instr.Dst, newLoc(l, instr.Dst, Types.tBool));
-    if swap  emit3(l, op, d.Offset, y, x);
-    else     emit3(l, op, d.Offset, x, y);
+    emit3(l, op, d.Offset, x, y);
+}
+
+// True when the only use of r is the condition of the BrIf at the end of the block that is lowered.
+branchesOn :: (l: *Lowerer, r: IR.Reg) -> bool {
+    if !usedOnceHere(l, r)  return false;
+    instrs := l.P.Blocks[l.Block].Instrs;
+    last := instrs[instrs.Count - 1];
+    return last.Op == .BrIf && last.Args[0].Kind == .Reg && last.Args[0].RegVal == r;
 }
 
 lowerConv :: (l: *Lowerer, instr: IR.Instr) {
