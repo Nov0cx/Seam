@@ -13,7 +13,8 @@
 //   - Persistent arena: nodes, the ID table and state blocks.
 //   - Frame arena: labels, the draw list and layout scratch. Cleared at each `uiBegin`.
 // `uiInit` takes an `Arena` or a `VirtualArena` for each. For an arena that the user does
-// not give, the module makes one: a `VirtualArena` when VIRTUAL is true, else an `Arena`.
+// not give, the module makes one: a `VirtualArena` when VIRTUAL is true, else an `Arena`
+// whose chunks come from context.Allocator at `uiInit` (set it with pushAllocator).
 //
 //   #import "UI"(VIRTUAL = true);
 //
@@ -30,11 +31,10 @@
 #module_parameters(
     VIRTUAL         := false,       // the module makes VirtualArenas, else Arenas
     VIRTUAL_RESERVE := 4 * GiB,     // address range of a VirtualArena that the module makes
-    BACKING         := HEAP,        // backing allocator of an Arena that the module makes
-    ARENA_CHUNK     := 256 * KiB,   // chunk size of that Arena
-    MAX_DEPTH   := 64,              // nesting limit of containers and key scopes
-    GLYPH_W     := 8.0,             // fixed glyph metrics until there is a font module
-    LINE_H      := 18.0
+    ARENA_CHUNK     := 256 * KiB,   // chunk size of an Arena that the module makes
+    MAX_DEPTH       := 64,          // nesting limit of containers and key scopes
+    GLYPH_W         := 8.0,         // fixed glyph metrics until there is a font module
+    LINE_H          := 18.0
 );
 
 #import "Core";
@@ -240,7 +240,7 @@ makeOwnArena :: (a: *OwnedArena) -> Allocator {
         ok := virtualArenaInit(a, reserve = VIRTUAL_RESERVE);
         assert(ok, "UI: could not reserve % bytes for a VirtualArena", VIRTUAL_RESERVE);
     } else {
-        arenaInit(a, ARENA_CHUNK, BACKING);
+        arenaInit(a, ARENA_CHUNK);
     }
     return arenaOf(a);
 }
@@ -282,7 +282,8 @@ uiBegin :: (input: Input) {
     ui := context.UI;
     ui.FrameIndex += 1;
     clearArena(ui.Frame);
-    ui.Draw = .{};
+    empty: [..] DrawCmd;         // the old data was in the cleared frame arena
+    ui.Draw = empty;
 
     ui.LastMouse[0] = ui.Input.MouseX;
     ui.LastMouse[1] = ui.Input.MouseY;
@@ -326,7 +327,7 @@ FNV_PRIME  :: 0x100000001b3;
 
 hashBytes :: (seed: u64, data: *u8, count: s64) -> u64 {
     h := seed;
-    for i: 0..<count  h = (h ^ cast(u64) data[i]) * FNV_PRIME;
+    for i: 0..<count  h = (h ^ cast(u64) (data + i).*) * FNV_PRIME;   // @Bug: data[i] on a pointer derefs data first (stage 1)
     return h;
 }
 
