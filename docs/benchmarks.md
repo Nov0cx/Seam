@@ -150,6 +150,27 @@ Notes:
 - `run-many`: the lowering of the `#run` code is 67 percent of the wall time, about 0.6 ms for each call. The lowering of the program code is about 15 ms (`single-93k`: 134 ms for 93,000 lines). Each `#run` lowers again the `Core` procedures that it calls. The VM start and execution take 0.16 ms for each call.
 - `run-heavy`: the VM execution is 89 percent of the wall time.
 
+## `#run` with one module for each check
+
+The first changes of "Improve `#run` speed" (`docs/plan.md`): one persistent `IR.Module` for each check, a rollback for a `#run` that must wait for a body, one arena for each host that is rewound after each `#run`, and reserved instruction arrays.
+
+- Host: Linux x64, 2 cores, LLVM 23.1.4. Not the host of the baseline above, so only compare the two rows of this table
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), `-jobs 1 -no-cache`, median of 5 runs
+- `run-many` is generated with the same text as `tools/gen_bench -run 1000`, and its program prints the same number with both compilers
+
+| Workload | Compiler | Wall (ms) | Lower (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: | ---: |
+| `run-many` | before | 3,047.5 | 2,249.7 | 429.7 |
+| `run-many` | after | 817.9 | 136.8 | 333.8 |
+| `run-heavy` | before | 807.3 | 7.3 | 733.5 |
+| `run-heavy` | after | 832.4 | 3.8 | 760.1 |
+
+Notes:
+
+- `run-many`: the lowering is 94 percent less. The procedures that all `#run` blocks share (the default `Context`, `Core`, `Strings`) are lowered once. The reserved arrays alone take 7 percent from the lowering.
+- With the `#run` cache, the key is the text of the IR that the `#run` reaches, so it does not depend on the other `#run` blocks. The time of `run-many` with a warm cache is about 2.3 s with both compilers. It is the read of 3,000 entries and the hash of the IR text of each `#run`.
+- `run-heavy` does not change. The VM runs the same bytecode.
+
 ## Reproducing
 
 With Thor:

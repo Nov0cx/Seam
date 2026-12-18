@@ -362,6 +362,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] Object cache: cost batches (`planParts`) had no `ProcNeeded`, `GlobalNeeded` and `GlobalDefined`, so `hashModule` failed a bounds check in a cached debug build on threads of a module with 512 to 1023 procedures (`seam run seam-sketch/examples/macros.sm`). With a cache, `planParts` now makes its plans with `makePlans`
 - [ ] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gives "undeclared name 'it'". The same loop outside the block works
 - [ ] `p[i]` on a pointer (`p: *u8`) type checks, but the code reads `p.*` and indexes it, and crashes. `(p + i).*` works. Decide if `p[i]` on a pointer is allowed; if not, make it an error
+- [ ] The `#run` cache gives a wrong result for a `#run` of type `Code`: with a warm cache, `run-many` (`#insert #run addCode(n)`) prints 1,001,728,382 and not 1,002,227,882. The cause is not known; the compiler before the speed work does the same
 - [ ] A module parameter of a type that is not supported (a struct constant such as `BACKING := HEAP`) gives no error: the importer sees none of the declarations of the module ("undeclared name")
 
 ### Improve `#run` speed
@@ -378,10 +379,12 @@ Bottlenecks (2026-12-16, `perf` on Linux with a release compiler with debug info
 
 - [x] Add `#run` benchmarks covering both workloads: many small `#run` / `#modify` / `#insert` blocks (startup and lowering bound) and heavy compute `#run` loops (VM execution bound); record baseline numbers in `docs/benchmarks.md` (`run-many`: `tools/gen_bench -run 1000`, 4,000 calls, 3,579 ms, of which lower 2,406 ms and `#run` 632 ms; `run-heavy`: 1,220 ms, of which `#run` 1,090 ms; `tools/bench/run_bench.ps1 -Only run-`)
 - [ ] Reuse comptime state across `#run` and `#modify` calls in a workspace (`compiler/modules/Comptime/`, `compiler/modules/Lower/`, `compiler/modules/VM/`):
-  - [ ] Keep one persistent `IR.Module` and `VM.Program` per workspace so shared helper procedures (`Core`, `Strings`, `Memory`, `Math`) are lowered to Seam IR and bytecode once instead of on every `#run`. This includes the about 60 procedures of the default `Context` value
-  - [ ] Do not lower again from the start when a body is not checked: before lowering, find the procedures that the `#run` reaches and yield on the first one that is not checked, or keep the procedures already lowered in the persistent module
-  - [ ] Use one arena per workspace for the `#run` lowering and rewind it after each `#run`, so its pages stay committed (no `malloc`, `brk` and page faults for each `#run`)
-  - [ ] Reduce `growArray` copies in `IR.emit` and `IR.cloneArgs`: reserve the instruction arrays from the size of the body, or use chunked lists
+  - [x] Keep one persistent `IR.Module` for each check (`Lower.Session`, in `Comptime.State`) so shared helper procedures (`Core`, `Strings`, `Memory`, `Math`) are lowered to Seam IR once instead of on every `#run`. This includes the about 60 procedures of the default `Context` value. A `#run` inside another one uses a module of its own
+  - [ ] Keep the `VM.Program` between the `#run` blocks too. The bytecode has the addresses of the globals and strings of the machine in its constants, so this needs the machine memory items below (stable addresses of globals and strings)
+  - [x] Do not lower again from the start when a body is not checked: the procedures that an earlier `#run` lowered stay in the module (`Lower.lowerRunIn`). A `#run` that reaches a body that is not checked gets `Missing`, and `Lower.rollback` removes what it added
+  - [x] Use one arena for the `#run` memory of the host (`Comptime.State.Scratch`) and rewind it after each `#run`, so its chunks stay committed. The module has its own arena that lives as long as the check
+  - [x] Reduce `growArray` copies in `IR.emit` and `IR.cloneArgs`: `IR.reserveBody` reserves the instruction arrays from the size of the body, and a new block has room for 4 instructions
+  - [x] The key of the `#run` cache is the IR that the `#run` reaches (`Lower.closureText`), not the whole module
   - [ ] Reuse the VM `Stack` and `Data` virtual arenas instead of reserving and releasing `4 GiB` + `64 GiB` of virtual memory per `#run`
   - [ ] Keep `#run` isolation by resetting mutable globals from an initial snapshot and keeping read-only string constants in place
   - [ ] Replace the linear scan in `VM.regionOf` with binary search over sorted global and string address ranges so result serialization scales with module size
