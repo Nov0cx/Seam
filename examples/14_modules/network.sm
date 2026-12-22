@@ -1,0 +1,60 @@
+// The Net module: TCP and UDP sockets, on the OS or in memory.
+//
+// Run: seam run examples/14_modules/network.sm
+
+#import "Core";
+
+// Net is an interface with two impls: OS (the sockets of the OS) and Memory
+// (sockets in this process, without OS calls). The procedure below takes
+// the Net instance as a parameter, so the same code runs on both: tests
+// use Memory, and the program uses OS.
+NetOS     :: #import "Net"(impl = "OS");
+NetMemory :: #import "Net"(impl = "Memory");
+
+Net :: #interface "Net";
+
+// A server and a client in one thread. The server listens on port 0 (the
+// OS selects a free port), the client connects, and they exchange one
+// message in each direction.
+pingPong :: ($N: Net, label: string) {
+    address, err := N.resolve("127.0.0.1", 0);
+    listener: *N.Socket;
+    listener, err = N.tcpListen(address);
+    if err != .None {
+        print("%: listen failed: %\n", label, err);
+        return;
+    }
+    defer N.close(listener);
+    port := N.localAddress(listener).Port;
+
+    // The connection goes into the backlog of the listener, so connect
+    // returns before accept runs.
+    target, _ := N.resolve("127.0.0.1", port);
+    client, connectError := N.tcpConnect(target);
+    server, acceptError := N.tcpAccept(listener);
+    if connectError != .None || acceptError != .None {
+        print("%: connect %, accept %\n", label, connectError, acceptError);
+        return;
+    }
+    defer N.close(server);
+
+    N.send(client, cast([] u8) "ping");
+    buffer: [64] u8;
+    n, _ := N.receive(server, buffer[0..<buffer.Count]);
+    print("%: the server got '%'", label, cast(string) buffer[0..<n]);
+
+    N.send(server, cast([] u8) "pong");
+    n, _ = N.receive(client, buffer[0..<buffer.Count]);
+    print(", the client got '%'", cast(string) buffer[0..<n]);
+
+    // After close, receive on the other end gives 0 bytes and .Closed.
+    // close also frees the socket, so call it one time only.
+    N.close(client);
+    n, err = N.receive(server, buffer[0..<buffer.Count]);
+    print(", after close: % bytes, %\n", n, err);
+}
+
+main :: () {
+    pingPong(NetMemory, "memory");
+    pingPong(NetOS, "OS");
+}

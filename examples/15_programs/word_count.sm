@@ -1,0 +1,133 @@
+// Word count: the most frequent words of the files in a directory.
+//
+// Run: seam run examples/15_programs/word_count.sm
+//
+// Uses FileSystem (read files, list a directory), Strings (split, UTF-8
+// letters), HashMap (count words), an Arena (one free at the end) and
+// sorting with a comparison procedure. The program counts the words of the
+// example sources in examples/01_basics; the same code runs on the Memory
+// file system in the test at the end of main.
+
+#import "Core";
+Strings     :: #import "Strings";
+Map         :: #import "HashMap"(impl = "SwissSWAR");
+OSFiles     :: #import "FileSystem"(impl = "OS");
+MemoryFiles :: #import "FileSystem"(impl = "Memory");
+
+FileSystem :: #interface "FileSystem";
+
+Counts :: Map.Map(string, s64);
+
+// A word is a run of ASCII letters or bytes of multi-byte UTF-8 characters
+// (so "Größe" is one word). All other bytes separate words.
+isWordByte :: (c: u8) -> bool {
+    return Strings.isAlpha(c) || c >= 0x80;
+}
+
+// Adds the words of text to counts. The keys are lower case copies in the
+// allocator of the caller.
+countText :: (counts: *Counts, text: string, allocator: Allocator) {
+    i := 0;
+    for i < text.Count {
+        for i < text.Count && !isWordByte(text[i])  i += 1;
+        start := i;
+        for i < text.Count && isWordByte(text[i])  i += 1;
+        if i - start < 3  continue;             // skip short words: "a", "of", ...
+
+        // The lower case form goes to temp storage first. Only a new word
+        // gets a copy in the allocator of the caller.
+        word := Strings.toLower(text[start..<i], TEMP);
+        p := Map.getPtr(counts, word);
+        if p != null  p.* += 1;
+        else          Map.set(counts, Strings.clone(word, allocator), 1);
+    }
+}
+
+// Counts the words of each file in directory with the given suffix.
+countDirectory :: ($F: FileSystem, counts: *Counts, directory: string, suffix: string, allocator: Allocator) -> files: s64, bytes: s64 {
+    entries, err := F.listDirectory(directory, allocator);
+    if err != .None  return 0, 0;
+    files, bytes := 0, 0;
+    for entries {
+        if it.IsDirectory || !Strings.endsWith(it.Name, suffix)  continue;
+        data, readError := F.readEntireFile(tprint("%/%", directory, it.Name), allocator);
+        if readError != .None  continue;
+        countText(counts, cast(string) data, allocator);
+        files += 1;
+        bytes += data.Count;
+    }
+    return files, bytes;
+}
+
+Entry :: struct {
+    Word:  string;
+    Count: s64;
+}
+
+// The entries sorted by count, the largest first, then by word.
+sortedEntries :: (counts: *Counts, allocator: Allocator) -> [] Entry {
+    result := newArray(Map.count(counts), Entry, allocator);
+    slot, n := 0, 0;
+    for true {
+        word, count, ok := Map.nextEntry(counts, *slot);
+        if !ok  break;
+        result[n] = .{word, count.*};
+        n += 1;
+    }
+    // Insertion sort: short and enough for some hundred words.
+    for i: 1..<result.Count {
+        e := result[i];
+        j := i - 1;
+        for j >= 0 && before(e, result[j]) {
+            result[j + 1] = result[j];
+            j -= 1;
+        }
+        result[j + 1] = e;
+    }
+    return result;
+}
+
+before :: (a: Entry, b: Entry) -> bool {
+    if a.Count != b.Count  return a.Count > b.Count;
+    return Strings.compare(a.Word, b.Word) < 0;
+}
+
+report :: ($F: FileSystem, directory: string, top: s64) {
+    // One arena for everything of this report: the file data, the keys and
+    // the sorted list. arenaFree frees it all at one time.
+    arena: Arena;
+    arenaInit(*arena, chunkSize = 256 * KiB);
+    defer arenaFree(*arena);
+    allocator := arenaAllocator(*arena);
+
+    counts := Map.create(string, s64);
+    defer Map.destroy(counts);
+
+    files, bytes := countDirectory(F, counts, directory, ".sm", allocator);
+    print("% files, % bytes, % different words in %\n", files, bytes, Map.count(counts), directory);
+
+    entries := sortedEntries(counts, allocator);
+    for entries {
+        if itIndex == top  break;
+        bar := Strings.repeat("#", it.Count * 40 / entries[0].Count, allocator);
+        print("  %  % %\n", formatWord(it.Word), bar, it.Count);
+    }
+}
+
+// The word in a column of 12 bytes.
+formatWord :: (word: string) -> string {
+    if word.Count >= 12  return word;
+    return tprint("%%", word, Strings.repeat(" ", 12 - word.Count, TEMP));
+}
+
+main :: () {
+    report(OSFiles, "examples/01_basics", 12);
+
+    // The same procedure on a file system in memory, with known text.
+    MemoryFiles.makeDirectory("test");
+    MemoryFiles.writeEntireFile("test/a.sm", cast([] u8) "seam seam seam code code tests");
+    MemoryFiles.writeEntireFile("test/b.sm", cast([] u8) "Code größe größe; not counted: a b");
+    MemoryFiles.writeEntireFile("test/c.txt", cast([] u8) "seam seam seam (not a .sm file)");
+    print("\n");
+    report(MemoryFiles, "test", 10);
+}

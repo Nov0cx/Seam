@@ -1,0 +1,86 @@
+// UTF-8: code points, decoding, encoding and validation.
+//
+// Run: seam run examples/14_modules/utf8.sm
+
+#import "Core";
+Strings :: #import "Strings";
+
+// Seam strings hold bytes. Source files are UTF-8, so a string literal with
+// "é" or "日本" has the UTF-8 bytes of those characters. s.Count is the
+// byte count, and s[i] is one byte. The Strings module reads and writes
+// code points (Unicode scalar values, u32).
+//
+// A code point takes 1 to 4 bytes in UTF-8:
+//     U+0000  .. U+007F     1 byte    ASCII
+//     U+0080  .. U+07FF     2 bytes   Latin letters with marks, Greek, Cyrillic
+//     U+0800  .. U+FFFF     3 bytes   most other scripts, CJK
+//     U+10000 .. U+10FFFF   4 bytes   emoji, rare characters
+
+hexBytes :: (s: string) -> string {
+    DIGITS :: "0123456789ABCDEF";
+    b: StringBuilder;
+    builderInit(*b, allocator = TEMP);
+    for i: 0..<s.Count {
+        if i > 0  builderAppend(*b, " ");
+        builderAppendByte(*b, DIGITS[s[i] >> 4]);
+        builderAppendByte(*b, DIGITS[s[i] & 0xF]);
+    }
+    return builderStringView(*b);
+}
+
+// Reverses the code points of a string (not the bytes, which would break
+// the multi-byte characters).
+reverseCodepoints :: (s: string, allocator := context.Allocator) -> string {
+    result := newArray(s.Count, u8, allocator);
+    end := s.Count;
+    for cp: Strings.codepoints(s) {
+        bytes, count, _ := Strings.encode(cp);
+        end -= count;
+        for i: 0..<count  result[end + i] = bytes[i];
+    }
+    return cast(string) result;
+}
+
+main :: () {
+    for word: [4] string.["Seam", "Größe", "日本語", "Hi 👋"] {
+        print("'%': % bytes, % code points: %\n",
+              word, word.Count, Strings.codepointCount(word), hexBytes(word));
+    }
+
+    // Iterate the code points. The loop gives the code point and the byte
+    // offset where it starts.
+    word := "naïve";
+    for cp, offset: Strings.codepoints(word)  print("  byte % : U+%\n", offset, formatHex(cp));
+
+    // decode reads the first code point and gives its size in bytes.
+    // decodeAt reads at a byte offset.
+    cp, size, ok := Strings.decode("€uro");
+    print("decode(\"€uro\"): U+% in % bytes, ok %\n", formatHex(cp), size, ok);
+
+    // encode writes a code point as UTF-8 bytes.
+    bytes, count, _ := Strings.encode(0x1F600);
+    print("U+1F600 is % bytes: %\n", count, hexBytes(cast(string) bytes[0..<count]));
+
+    // Bytes from a file or the network may be invalid UTF-8. Validate them
+    // before they are used as text. decode reports an invalid sequence with
+    // ok = false and a size of 1, so a loop can skip the bad byte.
+    broken := "ok\xFF\xFEtext";
+    print("'ok\\xFF\\xFEtext' is valid UTF-8: %\n", Strings.isValidUtf8(broken));
+    print("'Größe' is valid UTF-8: %\n", Strings.isValidUtf8("Größe"));
+
+    reversed := reverseCodepoints("añb日", TEMP);
+    print("reversed by code point: %\n", reversed);
+}
+
+// A code point as at least 4 hex digits, in temp storage.
+formatHex :: (value: u32) -> string {
+    DIGITS :: "0123456789ABCDEF";
+    buffer: [8] u8;
+    n := 0;
+    for n < 4 || value != 0 {
+        buffer[7 - n] = DIGITS[value & 0xF];
+        value >>= 4;
+        n += 1;
+    }
+    return Strings.clone(cast(string) buffer[8 - n..<8], TEMP);
+}

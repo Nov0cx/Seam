@@ -1,0 +1,126 @@
+// A ray tracer that draws three spheres on a floor as ASCII art.
+//
+// Run: seam run examples/15_programs/ascii_raytracer.sm
+//
+// Uses Math (Vec3, dot, normalize, reflect), structs with methods as plain
+// procedures, a fixed scene in a constant array, and a compile-time table
+// (the shading characters). One ray goes through each character cell; the
+// brightness at the hit point selects a character.
+
+#import "Core";
+#import "Math";
+
+WIDTH  :: 78;
+HEIGHT :: 32;
+
+// Characters from dark to bright.
+SHADES :: " .:-=+*#%@";
+
+Sphere :: struct {
+    Center: Vec3;
+    Radius: f32;
+    Shine:  f32;        // 0: matte, 1: a mirror
+}
+
+SCENE :: [3] Sphere.[
+    .{Center = .{-1.6, 0.0, 5.0}, Radius = 1.0, Shine = 0.0},
+    .{Center = .{ 0.6, 0.4, 6.5}, Radius = 1.4, Shine = 0.6},
+    .{Center = .{ 2.2, -0.4, 4.5}, Radius = 0.6, Shine = 0.0},
+];
+
+FLOOR_Y :: -1.0;
+LIGHT   :: Vec3.{-4, 6, 0};
+
+Hit :: struct {
+    Distance: f32;
+    Point:    Vec3;
+    Normal:   Vec3;
+    Shine:    f32;
+    IsFloor:  bool;
+}
+
+// The distance along the ray to the sphere, or -1 when the ray misses it.
+// Solves |origin + t * direction - center|^2 = radius^2 for t.
+intersect :: (s: Sphere, origin: Vec3, direction: Vec3) -> f32 {
+    oc := origin - s.Center;
+    b := dot(oc, direction);
+    c := dot(oc, oc) - s.Radius * s.Radius;
+    discriminant := b * b - c;
+    if discriminant < 0  return -1;
+    t := -b - sqrt(discriminant);
+    return ifx t > 0.001 then t else -1;
+}
+
+// The nearest hit of the ray, from the spheres and the floor.
+trace :: (origin: Vec3, direction: Vec3) -> Hit, bool {
+    best: Hit;
+    best.Distance = 1_000_000;
+    found := false;
+    for SCENE {
+        t := intersect(it, origin, direction);
+        if t > 0 && t < best.Distance {
+            best.Distance = t;
+            best.Point = origin + direction * t;
+            best.Normal = normalize(best.Point - it.Center);
+            best.Shine = it.Shine;
+            best.IsFloor = false;
+            found = true;
+        }
+    }
+    // The floor is the plane y = FLOOR_Y.
+    if direction.Y < 0 {
+        t := (FLOOR_Y - origin.Y) / direction.Y;
+        if t > 0.001 && t < best.Distance && t < 25 {
+            best.Distance = t;
+            best.Point = origin + direction * t;
+            best.Normal = .{0, 1, 0};
+            best.Shine = 0;
+            best.IsFloor = true;
+            found = true;
+        }
+    }
+    return best, found;
+}
+
+// The brightness (0 to 1) that the ray sees. depth limits the reflections.
+shade :: (origin: Vec3, direction: Vec3, depth: s64) -> f32 {
+    hit, found := trace(origin, direction);
+    if !found  return 0.05;                        // the sky
+
+    toLight := normalize(LIGHT - hit.Point);
+    diffuse := max(dot(hit.Normal, toLight), 0.0);
+
+    // A shadow: something is between the point and the light.
+    blocker, blocked := trace(hit.Point, toLight);
+    if blocked && blocker.Distance < length(LIGHT - hit.Point)  diffuse *= 0.2;
+
+    // A checker pattern on the floor.
+    if hit.IsFloor {
+        checker := (cast(s64) floor(hit.Point.X * 0.5) + cast(s64) floor(hit.Point.Z * 0.5)) & 1;
+        if checker == 1  diffuse *= 0.5;
+    }
+
+    brightness := 0.1 + 0.9 * diffuse;
+    if hit.Shine > 0 && depth > 0 {
+        mirrored := shade(hit.Point, normalize(reflect(direction, hit.Normal)), depth - 1);
+        brightness = lerp(brightness, mirrored, hit.Shine);
+    }
+    return brightness;
+}
+
+main :: () {
+    camera := Vec3.{0, 0.6, -1};
+    line: [WIDTH] u8;
+    for y: 0..<HEIGHT {
+        for x: 0..<WIDTH {
+            // u goes from -1 to 1 over the width. A character cell is about
+            // twice as high as it is wide, so v takes twice the step of u.
+            u := (cast(f32) x - WIDTH / 2.0) / (WIDTH / 2.0);
+            v := (HEIGHT / 2.0 - cast(f32) y) * 4.0 / WIDTH;
+            direction := normalize(Vec3.{u, v - 0.15, 1});   // look down a little
+            b := clamp(shade(camera, direction, 2), 0.0, 1.0);
+            line[x] = SHADES[cast(s64) (b * cast(f32) (SHADES.Count - 1))];
+        }
+        print("%\n", cast(string) line[0..<WIDTH]);
+    }
+}
