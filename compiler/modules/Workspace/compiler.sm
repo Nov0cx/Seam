@@ -218,6 +218,19 @@ writeStrings :: (w: *Comptime.MachineWriter, list: [] string) -> RawSlice {
     return .{ Data = data, Count = list.Count };
 }
 
+// The paths, absolute, so that setBuildOptions reads them back unchanged.
+writeFullPaths :: (h: *Host, w: *Comptime.MachineWriter, list: [] string) -> RawSlice {
+    full := newArray(list.Count, string, TEMP);
+    for s, i: list  full[i] = fullPath(h, s);
+    return writeStrings(w, full);
+}
+
+// A relative path of a metaprogram starts at the build directory.
+buildPath :: (h: *Host, path: string) -> string {
+    if path.Count == 0 || Check.isAbsPath(path)  return path;
+    return joinNative(h.BaseDir, path, h.Allocator);
+}
+
 writeBuildOptions :: (h: *Host, w: *Comptime.MachineWriter, ws: *Workspace, out: *CBuildOptions) {
     name := ws.ExeName;
     dir  := ws.OutDir;
@@ -228,9 +241,9 @@ writeBuildOptions :: (h: *Host, w: *Comptime.MachineWriter, ws: *Workspace, out:
     out.* = .{
         OutputType             = cast(u32) ws.OutputType,
         OutputExecutableName   = Comptime.machineString(w, name),
-        OutputPath             = Comptime.machineString(w, dir),
+        OutputPath             = Comptime.machineString(w, ifx dir.Count > 0 then fullPath(h, dir) else dir),
         Optimization           = ifx ws.Release then cast(u32) 1 else cast(u32) 0,
-        ImportPath             = writeStrings(w, ws.ModulePaths),
+        ImportPath             = writeFullPaths(h, w, ws.ModulePaths),
         CompileTimeCommandLine = writeStrings(w, h.Opts.CliArgs),
     };
 }
@@ -244,8 +257,9 @@ readBuildOptions :: (h: *Host, vm: *VM.Machine, span: Source.Span, ws: *Workspac
     if !pathsOk  return false;
     ws.OutputType  = cast(OutputType) Math.min(opts.OutputType, cast(u32) OutputType.NoOutput);
     ws.ExeName     = name;
-    ws.OutDir      = dir;
+    ws.OutDir      = buildPath(h, dir);
     ws.Release     = opts.Optimization != 0;
+    for *p: paths  p.* = buildPath(h, p.*);
     ws.ModulePaths = paths;
     return true;
 }

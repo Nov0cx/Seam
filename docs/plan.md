@@ -375,13 +375,13 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] `#char "x"`, `T.[...]` with the count from the elements, implicit `[N] T` to `[] T` (also for a `[] $T` parameter)
 - [x] `Process.arguments()`; the compiler driver uses it
 - [x] `#export_instance` `header` starts at the build directory; a created workspace finds `modules/` next to its first file; `compilerWorkingDirectory()`
-- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory: see "New features in the compiler"
+- [x] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory; `getBuildOptions` gives absolute paths
 
 ### New features in the compiler
 
 Stage 0 is the latest release. Tag a release that has these features (the latest, `v0.2.0`, has none of them), then use them in `compiler/` and `modules/`:
 
-- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. `compiler/Build.sm` makes `out=` absolute with `compilerWorkingDirectory()`. Update `examples/10_build/Build.sm` (`ImportPath` `"modules"`), the `OutputPath` of `examples/08_advanced_interfaces/` and the "Paths" item of "Build metaprogram"
+- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory (done in the compiler, the examples and the design document). `compiler/Build.sm` makes its paths absolute with libc `getcwd`: use `compilerWorkingDirectory()` for `out=` and `"modules"`, `"../modules"` for `ImportPath`
 - [ ] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
 - [ ] `#char "x"` instead of a number with a `// 'x'` comment (about 30 places)
 - [ ] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
