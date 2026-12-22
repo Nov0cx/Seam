@@ -1,0 +1,141 @@
+// suite: llvm-only
+// Heap module without memory: the process limits its memory (a job object on Windows, RLIMIT_AS on
+// Linux). Allocation returns null when the OS gives no memory, and the heap stays usable.
+
+#import "Core";
+#import "Heap";
+
+LIMIT :: 512 * MiB;
+
+// The blocks are a list through their first bytes.
+Node :: struct {
+    Next: *Node;
+}
+
+// Allocates blocks of size until the heap returns null. Returns the list and the count.
+exhaust :: (size: s64) -> *Node, s64 {
+    head: *Node;
+    count := 0;
+    for true {
+        n := cast(*Node) alloc(size, allocator = HEAP_NATIVE);
+        if n == null  break;
+        n.Next = head;
+        head = n;
+        count += 1;
+    }
+    return head, count;
+}
+
+freeList :: (head: *Node, keepEach: s64) -> *Node {
+    kept: *Node;
+    n := head;
+    i := 0;
+    for n != null {
+        next := n.Next;
+        if keepEach > 0 && i % keepEach == 0 {
+            n.Next = kept;
+            kept = n;
+        } else {
+            free(n, allocator = HEAP_NATIVE);
+        }
+        n = next;
+        i += 1;
+    }
+    return kept;
+}
+
+main :: () {
+    if !limitMemory(LIMIT) {
+        print("no limit\n");
+        return;
+    }
+    small, smallCount := exhaust(1000);
+    // Free 3 of 4 small blocks: the heap gives out their space again.
+    small = freeList(small, 4);
+    again, againCount := exhaust(1000);
+    // Large and page blocks also give null when no memory is left.
+    large, _ := exhaust(3 * MiB);
+    medium, _ := exhaust(100000);
+    freeList(small, 0);
+    freeList(again, 0);
+    freeList(large, 0);
+    freeList(medium, 0);
+    heapCollect();
+    p := cast(*u8) alloc(10 * MiB, allocator = HEAP_NATIVE);
+    q := cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+    usable := p != null && q != null && p[10 * MiB - 1] == 0 && q[63] == 0;
+    free(p, allocator = HEAP_NATIVE);
+    free(q, allocator = HEAP_NATIVE);
+    // The temporary storage of print reserves more address space than the limit.
+    limitMemory(0);
+    print("small % again %\n", smallCount > 1000, againCount >= smallCount / 2);
+    print("usable %\n", usable);
+}
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    CreateJobObjectA         :: (attributes: *void, name: *u8) -> *void #foreign KERNEL32;
+    SetInformationJobObject  :: (job: *void, class: s32, info: *void, size: u32) -> s32 #foreign KERNEL32;
+    AssignProcessToJobObject :: (job: *void, process: *void) -> s32 #foreign KERNEL32;
+    GetCurrentProcess        :: () -> *void #foreign KERNEL32;
+
+    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION :: 9;
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY       :: 0x100;
+
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    ExtendedLimits :: struct {
+        PerProcessUserTimeLimit: s64;
+        PerJobUserTimeLimit:     s64;
+        LimitFlags:              u32;
+        MinimumWorkingSetSize:   u64;
+        MaximumWorkingSetSize:   u64;
+        ActiveProcessLimit:      u32;
+        Affinity:                u64;
+        PriorityClass:           u32;
+        SchedulingClass:         u32;
+        IoCounters:              [6] u64;
+        ProcessMemoryLimit:      u64;
+        JobMemoryLimit:          u64;
+        PeakProcessMemoryUsed:   u64;
+        PeakJobMemoryUsed:       u64;
+    }
+
+    job: *void;
+
+    // The committed memory of the process; 0 removes the limit.
+    limitMemory :: (bytes: s64) -> bool {
+        if job == null  job = CreateJobObjectA(null, null);
+        if job == null  return false;
+        limits: ExtendedLimits;
+        if bytes > 0 {
+            limits.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limits.ProcessMemoryLimit = cast(u64) bytes;
+        }
+        if SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, *limits, cast(u32) sizeOf(ExtendedLimits)) == 0  return false;
+        return AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+    }
+} else {
+    LIBC :: #system_library "libc";
+    setrlimit :: (resource: s32, limit: *ResourceLimit) -> s32 #foreign LIBC;
+
+    RLIMIT_AS :: 9;
+
+    ResourceLimit :: struct {
+        Current: u64;
+        Maximum: u64;
+    }
+
+    RLIM_INFINITY :: ~cast(u64) 0;
+
+    // The address space of the process; 0 removes the limit. The hard limit stays, so the soft
+    // limit can go back.
+    limitMemory :: (bytes: s64) -> bool {
+        limit := ResourceLimit.{ ifx bytes > 0 then cast(u64) bytes else RLIM_INFINITY, RLIM_INFINITY };
+        return setrlimit(RLIMIT_AS, *limit) == 0;
+    }
+}
+
+/* expected
+small true again true
+usable true
+*/
