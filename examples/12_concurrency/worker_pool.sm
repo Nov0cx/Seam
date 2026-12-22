@@ -1,0 +1,141 @@
+// A worker pool: a fixed set of threads that run jobs from a shared queue.
+//
+// Run: seam run examples/12_concurrency/worker_pool.sm
+
+#import "Core";
+#import "Thread";
+
+// The pool starts its threads one time. Each job is a procedure and a data
+// pointer, as in C. A job counter tells the caller when all jobs are done.
+// The pool allocates nothing: the job array is fixed.
+
+JobProc :: #type (data: *void);
+
+Job :: struct {
+    Proc: JobProc;
+    Data: *void;
+}
+
+MAX_JOBS    :: 256;
+MAX_WORKERS :: 16;
+
+Pool :: struct {
+    Lock:        Mutex;
+    WorkReady:   Condition;     // a job is in the queue, or the pool stops
+    AllDone:     Condition;     // Pending is zero
+    Jobs:        [MAX_JOBS] Job;
+    Head:        s64;
+    Count:       s64;
+    Pending:     s64;           // jobs in the queue or running
+    Stopping:    bool;
+    Threads:     [MAX_WORKERS] Thread;
+    ThreadCount: s64;
+}
+
+poolStart :: (pool: *Pool, threadCount: s64) {
+    assert(threadCount <= MAX_WORKERS, "too many workers");
+    pool.ThreadCount = threadCount;
+    for i: 0..<threadCount  threadStart(*pool.Threads[i], workerLoop, pool);
+}
+
+poolSubmit :: (pool: *Pool, proc: JobProc, data: *void) {
+    mutexLock(*pool.Lock);
+    defer mutexUnlock(*pool.Lock);
+    assert(pool.Count < MAX_JOBS, "the job queue is full");
+    pool.Jobs[(pool.Head + pool.Count) % MAX_JOBS] = .{proc, data};
+    pool.Count += 1;
+    pool.Pending += 1;
+    conditionSignal(*pool.WorkReady);      // wake one worker
+}
+
+// Waits until each submitted job is done.
+poolWait :: (pool: *Pool) {
+    mutexLock(*pool.Lock);
+    for pool.Pending > 0  conditionWait(*pool.AllDone, *pool.Lock);
+    mutexUnlock(*pool.Lock);
+}
+
+poolStop :: (pool: *Pool) {
+    mutexLock(*pool.Lock);
+    pool.Stopping = true;
+    conditionBroadcast(*pool.WorkReady);   // wake all workers
+    mutexUnlock(*pool.Lock);
+    for i: 0..<pool.ThreadCount  threadJoin(*pool.Threads[i]);
+}
+
+workerLoop :: (data: *void) {
+    pool := cast(*Pool) data;
+    for true {
+        mutexLock(*pool.Lock);
+        for pool.Count == 0 && !pool.Stopping  conditionWait(*pool.WorkReady, *pool.Lock);
+        if pool.Count == 0 {               // stopping, and no work is left
+            mutexUnlock(*pool.Lock);
+            return;
+        }
+        job := pool.Jobs[pool.Head];
+        pool.Head = (pool.Head + 1) % MAX_JOBS;
+        pool.Count -= 1;
+        mutexUnlock(*pool.Lock);
+
+        // Run the job without the lock, so the other workers can continue.
+        job.Proc(job.Data);
+
+        mutexLock(*pool.Lock);
+        pool.Pending -= 1;
+        if pool.Pending == 0  conditionBroadcast(*pool.AllDone);
+        mutexUnlock(*pool.Lock);
+    }
+}
+
+// The work: count the primes in ranges of numbers. Each job writes only to
+// its own Chunk, so the jobs need no lock.
+Chunk :: struct {
+    From:   s64;
+    To:     s64;
+    Primes: s64;
+    Worker: u32;
+}
+
+countPrimes :: (data: *void) {
+    c := cast(*Chunk) data;
+    c.Worker = context.ThreadIndex;
+    for n: c.From..<c.To {
+        if n < 2  continue;
+        prime := true;
+        d := 2;
+        for d * d <= n {
+            if n % d == 0 { prime = false; break; }
+            d += 1;
+        }
+        if prime  c.Primes += 1;
+    }
+}
+
+CHUNKS :: 32;
+LIMIT  :: 200_000;
+
+main :: () {
+    pool: Pool;
+    poolStart(*pool, 4);
+    defer poolStop(*pool);
+
+    chunks: [CHUNKS] Chunk;
+    size := LIMIT / CHUNKS;
+    for i: 0..<CHUNKS {
+        chunks[i].From = i * size;
+        chunks[i].To = (i + 1) * size;
+        poolSubmit(*pool, countPrimes, *chunks[i]);
+    }
+    poolWait(*pool);
+
+    total := 0;
+    jobsPerWorker: [MAX_WORKERS + 1] s64;
+    for chunks {
+        total += it.Primes;
+        jobsPerWorker[it.Worker] += 1;
+    }
+    print("primes below %: % (expected 17984)\n", LIMIT, total);
+    print("jobs per worker thread:");
+    for i: 1..=pool.ThreadCount  print(" %", jobsPerWorker[i]);
+    print("\n");
+}

@@ -1,0 +1,69 @@
+// C callbacks: #c_call procedures, qsort, and the context in a callback.
+//
+// Run: seam run examples/11_c_interop/callbacks.sm
+
+#import "Core";
+
+LIBC :: #system_library "libc";
+
+// A normal Seam procedure gets the context (allocator, logger, temp
+// storage) as a hidden parameter, so C cannot call it. "#c_call" makes a
+// procedure with the plain C calling convention and no context. A C
+// function pointer type has "#c_call" too.
+Compare :: #type (a: *void, b: *void) -> s32 #c_call;
+
+qsort :: (base: *void, count: u64, size: u64, compare: Compare) #foreign LIBC;
+
+Monster :: struct {
+    Name:   string;
+    Health: s32;
+}
+
+byHealth :: (a: *void, b: *void) -> s32 #c_call {
+    x := cast(*Monster) a;
+    y := cast(*Monster) b;
+    return x.Health - y.Health;
+}
+
+// A #c_call procedure has no context, so it cannot call print, allocate,
+// or call any procedure that needs the context. "push_context" gives it
+// one. The usual way: save the context in the user data pointer that the
+// C library passes back to the callback.
+Job :: struct {
+    SavedContext: Context;
+    Results:      [..] s32;
+}
+
+// A C library with a callback and a user data pointer, as many C libraries
+// (audio, threads, GUI) have. Here it is written in Seam to keep the
+// example short; for C it looks the same.
+Callback :: #type (userData: *void, value: s32) #c_call;
+
+runCLibrary :: (callback: Callback, userData: *void) {
+    for 1..=3  callback(userData, cast(s32) it * 10);
+}
+
+onValue :: (userData: *void, value: s32) #c_call {
+    job := cast(*Job) userData;
+    push_context job.SavedContext {
+        // In this block the context is valid again: arrayAdd can allocate
+        // with the allocator of main, and print works.
+        arrayAdd(*job.Results, value);
+        print("callback got %\n", value);
+    }
+}
+
+main :: () {
+    monsters := [4] Monster.[
+        .{"troll", 90}, .{"bat", 5}, .{"orc", 40}, .{"slime", 12},
+    ];
+    qsort(*monsters, cast(u64) monsters.Count, sizeOf(Monster), byHealth);
+    for monsters  print("% (%) ", it.Name, it.Health);
+    print("\n");
+
+    job: Job;
+    job.SavedContext = context;
+    defer arrayFree(*job.Results);
+    runCLibrary(onValue, *job);
+    print("results: %\n", job.Results);
+}

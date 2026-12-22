@@ -1,0 +1,71 @@
+// Call C functions: libraries, #foreign, C strings and C varargs.
+//
+// Run: seam run examples/11_c_interop/calling_c.sm
+
+#import "Core";
+
+// A Seam program calls C directly. There is no binding generator and no
+// wrapper layer: declare the C function with its Seam types and the library
+// that has it. The call is a normal C call.
+
+// "#system_library" names a library of the system. "libc" is the C runtime
+// on each OS (the UCRT on Windows, libc.so on Linux). For your own library
+// use '#library "path/name"' without the extension.
+LIBC :: #system_library "libc";
+
+// "#foreign LIBC" uses the Seam name as the C symbol name.
+strlen :: (s: *u8) -> u64 #foreign LIBC;
+abs    :: (x: s32) -> s32 #foreign LIBC;
+
+// A string after the library gives another C symbol name.
+cGetenv :: (name: *u8) -> *u8 #foreign LIBC "getenv";
+cAtoi   :: (s: *u8) -> s32    #foreign LIBC "atoi";
+
+// Seam can overload a name over two C functions.
+magnitude :: (x: s32) -> s32 #foreign LIBC "abs";
+magnitude :: (x: s64) -> s64 #foreign LIBC "llabs";
+
+// "#c_variadic" declares a C variadic function such as printf. "args: .."
+// without a type takes any arguments with the C promotions (u8 and s16
+// become int, f32 becomes double). Seam's own "..Any" is a different thing:
+// it also passes the types (see 02_procedures/variadics_and_any.sm).
+printf   :: (format: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
+snprintf :: (buffer: *u8, size: u64, format: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
+fflush   :: (stream: *void) -> s32 #foreign LIBC;
+
+// A C string ends with a zero byte. A Seam string is a pointer and a byte
+// count, with no zero byte. This makes a Seam string view of a C string:
+// no copy, so it is valid while the C memory is.
+fromCString :: (p: *u8) -> string {
+    if p == null  return "";
+    // p[0..<n] makes a slice from a pointer and a count.
+    return cast(string) p[0..<cast(s64) strlen(p)];
+}
+
+main :: () {
+    // A string literal has no zero byte. Add one with "\x00", or let
+    // tempCString make a copy with the zero byte in temp storage.
+    print("strlen: %\n", strlen("hello\x00".Data));
+    name := "Seam programmer";
+    print("strlen of a part: %\n", strlen(tempCString(name[0..<4])));
+
+    print("abs(-7) = %, magnitude(-5000000000) = %\n", abs(-7), magnitude(-5_000_000_000));
+    print("atoi(\"1234\") + 1 = %\n", cAtoi(tempCString("1234")) + 1);
+
+    // A C string from C memory, used as a Seam string.
+    path := fromCString(cGetenv(tempCString("PATH")));
+    print("PATH has % bytes\n", path.Count);
+
+    // C printf with C format codes. The C runtime keeps its output in its
+    // own buffer, and Seam print does not use that buffer. fflush(null)
+    // writes it, so the lines come out in order.
+    small: u8 = 200;
+    ratio: f32 = 0.25;
+    printf("C printf: %d %.2f %s\n\x00".Data, small, ratio, "text\x00".Data);
+    fflush(null);
+
+    // snprintf into a Seam array.
+    buffer: [64] u8;
+    count := snprintf(*buffer[0], buffer.Count, "%05d|%x\x00".Data, 42, 255);
+    print("snprintf wrote %: %\n", count, cast(string) buffer[0..<count]);
+}

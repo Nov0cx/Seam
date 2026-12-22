@@ -1,0 +1,62 @@
+// CPU-specific code: SimdX86 intrinsics, #target_features and run-time dispatch.
+//
+// Run: seam run examples/13_simd/cpu_features.sm
+
+#import "Core";
+Simd :: #import "Simd";
+
+// The portable #simd types compile for the baseline CPU of the target: on
+// x86-64 that is SSE2. A procedure with "#target_features" may use more
+// (AVX2, FMA, ...); the program then checks at run time that the CPU has
+// them before it calls that procedure. This is how one executable uses
+// AVX2 on new CPUs and still runs on old ones.
+//
+// SimdX86 has the x86 intrinsics with Seam names: _mm_add_ps is addPs,
+// _mm256_fmadd_ps is fmaddPs256. Import it only when the target is x86-64.
+#if ARCH == .X86_64  X86 :: #import "SimdX86";
+
+// Dot product of 8 floats with AVX2 and FMA (8 lanes in one register).
+dotAvx2 :: (a: *f32, b: *f32) -> f32 #target_features("avx2", "fma") {
+    va := X86.loaduPs256(a);
+    vb := X86.loaduPs256(b);
+    product := X86.fmaddPs256(va, vb, cast(X86.M256) 0.0);
+    return Simd.reduceAdd(product);
+}
+
+// The same with portable code: 2 vectors of 4 lanes, for each CPU.
+dotPortable :: (a: *f32, b: *f32) -> f32 {
+    Vec4 :: #simd [4] f32;
+    lo := Simd.loadUnaligned(Vec4, a) * Simd.loadUnaligned(Vec4, b);
+    hi := Simd.loadUnaligned(Vec4, a + 4) * Simd.loadUnaligned(Vec4, b + 4);
+    return Simd.reduceAdd(lo + hi);
+}
+
+// A procedure pointer selected one time at start: later calls cost no test.
+DotProc :: #type (a: *f32, b: *f32) -> f32;
+
+selectDot :: () -> DotProc, string {
+    #if ARCH == .X86_64 {
+        if Simd.cpuHasFeature(.AVX2) && Simd.cpuHasFeature(.FMA)  return dotAvx2, "AVX2 + FMA";
+    }
+    return dotPortable, "portable";
+}
+
+main :: () {
+    // The compile-time constant CPU_FEATURES has the features that the
+    // whole program may use (the baseline). cpuHasFeature asks the CPU
+    // that runs the program.
+    print("baseline has SSE2: %, AVX2: %\n", (CPU_FEATURES & .SSE2) != 0, (CPU_FEATURES & .AVX2) != 0);
+    print("this CPU has AVX2: %, FMA: %, SSE4.1: %\n",
+          Simd.cpuHasFeature(.AVX2), Simd.cpuHasFeature(.FMA), Simd.cpuHasFeature(.SSE4_1));
+
+    xs: [8] f32 = .[1, 2, 3, 4, 5, 6, 7, 8];
+    ys: [8] f32 = .[2, 2, 2, 2, 2, 2, 2, 2];
+    dot, name := selectDot();
+    print("dot product with the % version: % (expected 72)\n", name, dot(*xs[0], *ys[0]));
+
+    // Baseline SSE2 intrinsics need no check on x86-64.
+    #if ARCH == .X86_64 {
+        signs := X86.movemaskPs(#simd [4] f32.{-1, 2, -3, 4});
+        print("movemask of the signs: % (lanes 0 and 2 are negative)\n", signs);
+    }
+}

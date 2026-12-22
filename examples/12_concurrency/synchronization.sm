@@ -1,0 +1,133 @@
+// Mutex, condition variable, semaphore and once.
+//
+// Run: seam run examples/12_concurrency/synchronization.sm
+
+#import "Core";
+#import "Thread";
+
+// These are the usual OS primitives (SRW locks and condition variables on
+// Windows, pthreads on Linux). A zero Mutex or Condition is ready to use,
+// so a struct that contains one needs no init call.
+
+// A bounded queue between producer and consumer threads: a mutex protects
+// it, and a condition variable wakes the threads that wait.
+CAPACITY :: 4;
+
+Channel :: struct {
+    Lock:     Mutex;
+    Changed:  Condition;
+    Items:    [CAPACITY] s64;
+    Head:     s64;
+    Count:    s64;
+    Closed:   bool;
+}
+
+send :: (ch: *Channel, value: s64) {
+    mutexLock(*ch.Lock);
+    // Always wait in a loop: a thread can wake up without a signal.
+    for ch.Count == CAPACITY  conditionWait(*ch.Changed, *ch.Lock);
+    ch.Items[(ch.Head + ch.Count) % CAPACITY] = value;
+    ch.Count += 1;
+    conditionBroadcast(*ch.Changed);
+    mutexUnlock(*ch.Lock);
+}
+
+// Returns false when the channel is closed and empty.
+receive :: (ch: *Channel) -> s64, bool {
+    mutexLock(*ch.Lock);
+    defer mutexUnlock(*ch.Lock);       // defer unlocks on each return
+    for ch.Count == 0 {
+        if ch.Closed  return 0, false;
+        conditionWait(*ch.Changed, *ch.Lock);
+    }
+    value := ch.Items[ch.Head];
+    ch.Head = (ch.Head + 1) % CAPACITY;
+    ch.Count -= 1;
+    conditionBroadcast(*ch.Changed);
+    return value, true;
+}
+
+close :: (ch: *Channel) {
+    mutexLock(*ch.Lock);
+    ch.Closed = true;
+    conditionBroadcast(*ch.Changed);
+    mutexUnlock(*ch.Lock);
+}
+
+Consumer :: struct {
+    Channel: *Channel;
+    Sum:     s64;
+    Count:   s64;
+}
+
+consume :: (data: *void) {
+    c := cast(*Consumer) data;
+    for true {
+        value, ok := receive(c.Channel);
+        if !ok  break;
+        c.Sum += value;
+        c.Count += 1;
+    }
+}
+
+// A semaphore limits how many threads do something at the same time. Here
+// at most 2 of 6 threads are in the "download" at one time.
+Downloads :: struct {
+    Slots:     Semaphore;
+    Active:    s64;
+    MaxActive: s64;
+}
+
+download :: (data: *void) {
+    d := cast(*Downloads) data;
+    semaphoreWait(*d.Slots);
+    now := atomicAdd(*d.Active, 1) + 1;
+    atomicMax(*d.MaxActive, now);
+    sleepMilliseconds(10);
+    atomicSub(*d.Active, 1);
+    semaphorePost(*d.Slots);
+}
+
+// "once" runs a procedure one time, also when many threads call it.
+setupOnce: Once;
+setupCount: s64;
+
+setup :: (_: *void) {
+    setupCount += 1;
+}
+
+useSetup :: (_: *void) {
+    once(*setupOnce, setup, null);
+}
+
+main :: () {
+    ch: Channel;
+    consumers: [3] Consumer;
+    threads: [3] Thread;
+    for i: 0..<3 {
+        consumers[i].Channel = *ch;
+        threadStart(*threads[i], consume, *consumers[i]);
+    }
+    for value: 1..=100  send(*ch, value);
+    close(*ch);
+    for * threads  threadJoin(it);
+
+    sum, count := 0, 0;
+    for consumers {
+        sum += it.Sum;
+        count += it.Count;
+    }
+    print("3 consumers got % values with the sum % (expected 5050)\n", count, sum);
+
+    d: Downloads;
+    semaphoreInit(*d.Slots, 2);
+    defer semaphoreDestroy(*d.Slots);
+    workers: [6] Thread;
+    for * workers  threadStart(it, download, *d);
+    for * workers  threadJoin(it);
+    print("at most % downloads at one time\n", d.MaxActive);
+
+    for * workers  threadStart(it, useSetup, null);
+    for * workers  threadJoin(it);
+    print("setup ran % time(s) for 6 threads\n", setupCount);
+}

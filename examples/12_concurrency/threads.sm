@@ -1,0 +1,66 @@
+// Threads: start and join, the context of a thread, and #thread_local.
+//
+// Run: seam run examples/12_concurrency/threads.sm
+
+#import "Core";
+#import "Thread";
+
+// The Thread module wraps the OS threads (Win32 threads, pthreads). It
+// allocates no memory: the caller owns each Thread struct, as with a
+// pthread_t in C. A thread procedure takes one *void, as in C.
+
+// A new thread starts with a copy of the context of the thread that
+// started it: the same allocator and logger. Changes to the context in the
+// new thread stay in that thread. Each thread also gets its own temp
+// storage and its own context.ThreadIndex (the main thread has 0).
+
+// A global with "#thread_local" has one copy for each thread. Each copy
+// starts with the initial value. C has _Thread_local for this.
+callsOnThisThread: s64 #thread_local;
+
+Work :: struct {
+    From:   s64;
+    To:     s64;
+    Sum:    s64;      // the result; each thread writes only its own Work
+    Thread: u32;
+}
+
+sumRange :: (data: *void) {
+    work := cast(*Work) data;
+    work.Thread = context.ThreadIndex;
+    for work.From..<work.To {
+        work.Sum += it;
+        callsOnThisThread += 1;
+    }
+    // Temp memory is per thread, so tprint needs no lock.
+    message := tprint("thread % summed % numbers\n", context.ThreadIndex, callsOnThisThread);
+    print(message);
+}
+
+THREADS :: 4;
+COUNT   :: 1_000_000;
+
+main :: () {
+    // A Thread must not move between threadStart and threadJoin, so keep
+    // the structs in an array that lives longer than the threads.
+    threads: [THREADS] Thread;
+    work: [THREADS] Work;
+
+    chunk := COUNT / THREADS;
+    for i: 0..<THREADS {
+        work[i].From = i * chunk;
+        work[i].To = (i + 1) * chunk;
+        threadStart(*threads[i], sumRange, *work[i]);
+    }
+
+    // threadJoin waits until the thread ends.
+    for * threads  threadJoin(it);
+
+    total := 0;
+    for work  total += it.Sum;
+    print("sum of 0..<%: % (expected %)\n", COUNT, total, COUNT * (COUNT - 1) / 2);
+
+    // The main thread has its own copy of the #thread_local global.
+    print("callsOnThisThread on the main thread: %\n", callsOnThisThread);
+    print("physical cores: %\n", physicalCoreCount());
+}

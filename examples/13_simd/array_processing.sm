@@ -1,0 +1,83 @@
+// SIMD loops over arrays: loads, stores, a remainder loop and a byte search.
+//
+// Run: seam run examples/13_simd/array_processing.sm
+
+#import "Core";
+Simd :: #import "Simd";
+
+// The usual pattern: process LANES elements at a time with vector loads and
+// stores, then the last elements (fewer than LANES) one by one.
+
+LANES :: 8;
+Vec   :: #simd [LANES] f32;
+
+// out[i] = a[i] * scale + b[i]
+scaleAdd :: (out: [] f32, a: [] f32, b: [] f32, scale: f32) {
+    assert(out.Count == a.Count && a.Count == b.Count, "the arrays must have the same length");
+    count := a.Count;
+    i := 0;
+    for i + LANES <= count {
+        // loadUnaligned reads LANES values from any address. A load from
+        // an address that is a multiple of 32 can use Simd.fromArray.
+        va := Simd.loadUnaligned(Vec, *a[i]);
+        vb := Simd.loadUnaligned(Vec, *b[i]);
+        Simd.storeUnaligned(*out[i], Simd.fma(va, Simd.splat(Vec, scale), vb));
+        i += LANES;
+    }
+    for i..<count  out[it] = a[it] * scale + b[it];     // the remainder
+}
+
+sum :: (values: [] f32) -> f32 {
+    // Keep LANES partial sums in one vector, and add the lanes at the end.
+    total: Vec;
+    i := 0;
+    for i + LANES <= values.Count {
+        total += Simd.loadUnaligned(Vec, *values[i]);
+        i += LANES;
+    }
+    result := Simd.reduceAdd(total);
+    for i..<values.Count  result += values[it];
+    return result;
+}
+
+// The index of the first byte equal to the given byte, or -1. Compares 16
+// bytes at a time; extractMask gives one bit per lane, and the lowest set
+// bit is the first match.
+findByte :: (text: string, byte: u8) -> s64 {
+    Bytes :: #simd [16] u8;
+    needle := Simd.splat(Bytes, byte);
+    i := 0;
+    for i + 16 <= text.Count {
+        chunk := Simd.loadUnaligned(Bytes, text.Data + i);
+        mask := Simd.extractMask(chunk == needle);
+        if mask != 0  return i + countTrailingZeros(mask);
+        i += 16;
+    }
+    for i..<text.Count  if text[it] == byte  return it;
+    return -1;
+}
+
+countTrailingZeros :: (x: u64) -> s64 {
+    n := 0;
+    for (x >> cast(u64) n) & 1 == 0  n += 1;
+    return n;
+}
+
+main :: () {
+    COUNT :: 1003;              // not a multiple of LANES: the remainder loop runs
+    a := newArray(COUNT, f32);
+    b := newArray(COUNT, f32);
+    out := newArray(COUNT, f32);
+    defer { free(a.Data); free(b.Data); free(out.Data); }
+
+    for i: 0..<COUNT {
+        a[i] = cast(f32) i;
+        b[i] = 1;
+    }
+    scaleAdd(out, a, b, 2);
+    print("out[0] = %, out[1002] = %\n", out[0], out[1002]);
+    print("sum(a) = % (expected %)\n", sum(a), COUNT * (COUNT - 1) / 2);
+
+    text := "SIMD searches many bytes in one step: find the colon.";
+    print("first ':' at %, first 'z' at %\n", findByte(text, ":"[0]), findByte(text, "z"[0]));
+}

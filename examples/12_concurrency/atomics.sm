@@ -1,0 +1,74 @@
+// Atomics: atomic add, compare-exchange, memory orders and a spin lock.
+//
+// Run: seam run examples/12_concurrency/atomics.sm
+
+#import "Core";
+#import "Thread";
+
+// The atomic procedures of the Thread module are compiler intrinsics: each
+// becomes one CPU instruction (lock xadd, cmpxchg, ...), as the C11
+// atomic_* functions. They work on plain integers and pointers; there is no
+// special atomic type. The memory order is a parameter with the C11 names:
+// Relaxed, Acquire, Release, AcqRel and SeqCst (the default).
+
+hits: s64;           // incremented by all threads at the same time
+largest: s64;
+
+THREADS :: 4;
+ROUNDS  :: 100_000;
+
+countHits :: (data: *void) {
+    seed := cast(s64) data;
+    for i: 0..<ROUNDS {
+        // Relaxed: only the count matters, not the order with other memory.
+        atomicAdd(*hits, 1, .Relaxed);
+        // atomicMax keeps the largest value that any thread wrote.
+        atomicMax(*largest, (seed * 7919 + i * 31) % 1_000_003);
+    }
+}
+
+// A spin lock from compare-exchange: the lock is 0 when free, 1 when held.
+SpinLock :: struct { State: u32; }
+
+lock :: (l: *SpinLock) {
+    for true {
+        // Sets State to 1 if it is 0. "ok" is true when this thread did it.
+        // Acquire: reads in the locked part cannot move before the lock.
+        _, ok := atomicCompareExchangeWeak(*l.State, 0, 1, .Acquire, .Relaxed);
+        if ok  return;
+        // cpuRelax is the "pause" instruction: it tells the CPU that this
+        // is a spin loop.
+        for atomicLoad(*l.State, .Relaxed) != 0  cpuRelax();
+    }
+}
+
+unlock :: (l: *SpinLock) {
+    // Release: writes in the locked part cannot move after the unlock.
+    atomicStore(*l.State, 0, .Release);
+}
+
+shared: SpinLock;
+plainCounter: s64;      // not atomic: the spin lock protects it
+
+lockedIncrements :: (_: *void) {
+    for 0..<ROUNDS {
+        lock(*shared);
+        plainCounter += 1;
+        unlock(*shared);
+    }
+}
+
+main :: () {
+    threads: [THREADS] Thread;
+    for i: 0..<THREADS  threadStart(*threads[i], countHits, cast(*void) i);
+    for * threads  threadJoin(it);
+    print("atomic hits: % (expected %), largest %\n", hits, THREADS * ROUNDS, largest);
+
+    for * threads  threadStart(it, lockedIncrements, null);
+    for * threads  threadJoin(it);
+    print("spin lock counter: % (expected %)\n", plainCounter, THREADS * ROUNDS);
+
+    // atomicExchange writes a value and gives the old one.
+    old := atomicExchange(*hits, 0);
+    print("exchange gave %, hits is now %\n", old, atomicLoad(*hits));
+}

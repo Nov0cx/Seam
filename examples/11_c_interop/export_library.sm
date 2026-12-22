@@ -1,0 +1,57 @@
+// Export Seam procedures to C: a shared library with #export.
+//
+// Build (Windows):
+//     seam build examples/11_c_interop/export_library.sm -build-mode dll -o build/examples/stats.dll
+//     clang examples/11_c_interop/stats_caller.c build/examples/stats.lib -o build/examples/stats_caller.exe
+// Build (Linux):
+//     seam build examples/11_c_interop/export_library.sm -build-mode dll -o build/examples/libstats.so
+//     clang examples/11_c_interop/stats_caller.c -Lbuild/examples -lstats -Wl,-rpath,build/examples -o build/examples/stats_caller
+// Then run build/examples/stats_caller.
+//
+// "-build-mode lib" makes a static library (.lib or .a) in place of a
+// shared one. For a whole interface instance, #export_instance writes the
+// entry points and a C header (see 08_advanced_interfaces).
+
+#import "Core";
+
+// A C program sees this struct as:
+//     typedef struct { double Min, Max, Mean; int64_t Count; } Stats;
+Stats :: struct {
+    Min:   f64;
+    Max:   f64;
+    Mean:  f64;
+    Count: s64;
+}
+
+// "#export" makes the procedure visible to C with its Seam name.
+// "#c_call" gives it the C calling convention, without the context. This
+// procedure needs no context; describe below makes one with push_context.
+statsCompute :: (values: *f64, count: s64) -> Stats #export #c_call {
+    result: Stats;
+    if count == 0  return result;
+    result.Min = values[0];
+    result.Max = values[0];
+    sum: f64 = 0;
+    for i: 0..<count {
+        v := values[i];
+        if v < result.Min  result.Min = v;
+        if v > result.Max  result.Max = v;
+        sum += v;
+    }
+    result.Mean = sum / cast(f64) count;
+    result.Count = count;
+    return result;
+}
+
+// A string after #export gives another C symbol name. This procedure
+// writes text into a buffer of the caller: no memory crosses the boundary.
+describe :: (s: *Stats, buffer: *u8, size: s64) -> s64 #export "stats_describe" #c_call {
+    ctx: Context;
+    push_context ctx {
+        text := tprint("% values from % to %, mean %", s.Count, s.Min, s.Max, s.Mean);
+        n := ifx text.Count < size then text.Count else size - 1;
+        copyMemory(buffer, text.Data, n);
+        buffer[n] = 0;
+        return n;
+    }
+}

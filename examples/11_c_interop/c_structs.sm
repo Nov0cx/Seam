@@ -1,0 +1,69 @@
+// C struct layout: #c_layout, bit fields, enums and unions for C APIs.
+//
+// Run: seam run examples/11_c_interop/c_structs.sm
+
+#import "Core";
+
+// A Seam struct has the C layout of the same fields in the same order:
+// the same sizes, alignment and padding. A struct from a C header can be
+// written field by field. Seam integer types map to the C fixed-width types
+// (s32 = int32_t, u64 = uint64_t, *void = void*), and an enum with an
+// explicit base type maps to a C enum of that size.
+
+DeviceType :: enum s32 { Playback :: 1; Capture :: 2; Duplex :: 3; }
+
+Device :: struct {
+    Type:       DeviceType;   // C: int32_t (an enum)
+    SampleRate: u32;
+    UserData:   *void;        // 4 bytes of padding come before it, as in C
+}
+#assert sizeOf(Device) == 16 && offsetOf(Device, UserData) == 8;
+
+// "#c_layout" says that the struct must match C, and allows bit fields.
+// "#bits N" is a C bit field: "uint32_t customIndex : 24;". The compiler
+// uses the bit field rules of the target C ABI (MSVC on Windows, System V
+// on Linux). This struct is VkAccelerationStructureInstanceKHR of Vulkan.
+GeometryInstance :: struct #c_layout {
+    Transform:   [12] f32;
+    CustomIndex: u32 #bits 24;
+    Mask:        u32 #bits 8 = 0xFF;   // a default value, as for any field
+    SBTOffset:   u32 #bits 24;
+    Flags:       u32 #bits 8;
+    BLASAddress: u64;
+}
+#assert sizeOf(GeometryInstance) == 64;
+
+// A union as in C: all members start at offset 0.
+Value :: union {
+    AsFloat: f32;
+    AsBits:  u32;
+}
+
+// A fixed array in a struct is inline, as in C. A C "char name[16]" is a
+// [16] u8.
+Header :: struct {
+    Magic:   [4] u8;
+    Version: u16;
+    Count:   u16;
+}
+
+main :: () {
+    instance: GeometryInstance;
+    instance.CustomIndex = 0xABCDEF;
+    instance.SBTOffset = 0x1000001;     // too large for 24 bits: the top bit is cut, as in C
+    instance.Flags = 3;
+    print("custom index %, mask %, SBT offset %, flags %\n",
+          instance.CustomIndex, instance.Mask, instance.SBTOffset, instance.Flags);
+
+    // The raw words, as C sees them: CustomIndex in the low 24 bits and
+    // Mask in the high 8 bits: 0xFFABCDEF, 4289449455 in decimal.
+    words := cast(*u32) *instance;
+    print("word 12 = %\n", words[12]);
+
+    v: Value;
+    v.AsFloat = 1.0;
+    print("1.0 as bits: %\n", v.AsBits);
+
+    h := Header.{Magic = .["S"[0], "E"[0], "A"[0], "M"[0]], Version = 2, Count = 7};
+    print("header: % v% count %, % bytes\n", cast(string) h.Magic[0..<4], h.Version, h.Count, sizeOf(Header));
+}
