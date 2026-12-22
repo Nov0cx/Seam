@@ -18,6 +18,8 @@ int main(void) {
     synth_Settings settings = { .Period = 4, .Volume = 10 };
     synth_Voice *voice = synth_create(settings);   /* the Seam impl allocates it */
 
+    /* Required constants are read-only globals. A Seam string is { Data, Count }. */
+    printf("%.*s synth, version %u\n", (int)synth_NAME.Count, (const char *)synth_NAME.Data, synth_VERSION);
     printf("samples:");
     for (int i = 0; i < 8; i++) printf(" %d", synth_sample(voice, i));
     printf("\nenergy: %d, duty cycle: %d%%\n", synth_energy(voice, 8), synth_dutyCycle(voice));
