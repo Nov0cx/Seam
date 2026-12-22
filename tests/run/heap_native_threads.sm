@@ -1,0 +1,96 @@
+// suite: llvm-only
+// suite: tsan
+// Heap module with threads: blocks freed by other threads go back to the heap of their thread,
+// which gives them out again.
+
+#import "Core";
+#import "Heap";
+#import "Thread";
+
+THREADS :: 4;
+BLOCKS :: 20000;
+
+Work :: struct {
+    Blocks: [BLOCKS] *u8;
+    Bad:    s64;
+}
+
+// Each thread allocates blocks of many sizes and frees the blocks of the next thread.
+produce :: (data: *void) {
+    w := cast(*Work) data;
+    for i: 0..<BLOCKS {
+        size := 16 + (i * 37) % 3000;
+        p := cast(*u8) alloc(size, allocator = HEAP_NATIVE);
+        if p[size - 1] != 0  w.Bad += 1;
+        p.* = cast(u8) i;
+        w.Blocks[i] = p;
+    }
+}
+
+consume :: (data: *void) {
+    w := cast(*Work) data;
+    for i: 0..<BLOCKS {
+        if w.Blocks[i].* != cast(u8) i  w.Bad += 1;
+        free(w.Blocks[i], allocator = HEAP_NATIVE);
+    }
+}
+
+runAll :: (proc: ThreadProc, work: [THREADS] *Work) {
+    threads: [THREADS] Thread;
+    for i: 0..<THREADS  threadStart(*threads[i], proc, work[i]);
+    for i: 0..<THREADS  threadJoin(*threads[i]);
+}
+
+freeAll :: (data: *void) {
+    blocks := cast(*[4096] *u8) data;
+    for blocks.*  free(it, allocator = HEAP_NATIVE);
+}
+
+main :: () {
+    // 4096 blocks of 64 bytes fill 4 pages. Another thread frees them; the main thread collects them
+    // at its next allocation and gives out the same blocks.
+    blocks: [4096] *u8;
+    for i: 0..<4096  blocks[i] = cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+    t: Thread;
+    threadStart(*t, freeAll, *blocks);
+    threadJoin(*t);
+    lowest := blocks[0];
+    highest := blocks[0];
+    for blocks {
+        if it < lowest  lowest = it;
+        if it > highest  highest = it;
+    }
+    reused := 0;
+    for i: 0..<4096 {
+        blocks[i] = cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+        if blocks[i] >= lowest && blocks[i] <= highest  reused += 1;
+    }
+    print("reused %\n", reused);
+    freeAll(*blocks);
+
+    work: [THREADS] *Work;
+    for i: 0..<THREADS  work[i] = new(Work);
+    runAll(produce, work);
+    // Each thread frees the blocks of another thread.
+    shifted: [THREADS] *Work;
+    for i: 0..<THREADS  shifted[i] = work[(i + 1) % THREADS];
+    runAll(consume, shifted);
+    runAll(produce, work);
+
+    // The main thread frees blocks of the other heaps; its own blocks stay valid.
+    mine := cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+    mine.* = 9;
+    for w: work  consume(w);
+    again := cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+    bad := 0;
+    for w: work  bad += w.Bad;
+    print("bad % mine %\n", bad, mine.*);
+    free(mine, allocator = HEAP_NATIVE);
+    free(again, allocator = HEAP_NATIVE);
+    for w: work  free(w);
+}
+
+/* expected
+reused 4096
+bad 0 mine 9
+*/

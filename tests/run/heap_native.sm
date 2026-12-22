@@ -1,0 +1,116 @@
+// suite: llvm-only
+// Heap module on one thread: size classes, zeroed blocks, alignment, resize in place and by a move,
+// reuse of freed blocks, large blocks.
+
+#import "Core";
+#import "Heap";
+
+fill :: (p: *void, size: s64, value: u8) {
+    bytes := (cast(*u8) p)[0..<size];
+    for * bytes  it.* = value;
+}
+
+allZero :: (p: *void, size: s64) -> bool {
+    bytes := (cast(*u8) p)[0..<size];
+    for bytes  if it != 0  return false;
+    return true;
+}
+
+main :: () {
+    // The classes cover each size up to the largest page block, and a block holds its size.
+    ok := true;
+    last := -1;
+    for size: 1..=HEAP_MEDIUM_MAX {
+        class := sizeClass(size);
+        if heapClassSize(class) < size || class < last  ok = false;
+        if class > 0 && heapClassSize(class - 1) >= size  ok = false;
+        last = class;
+    }
+    print("classes % %\n", ok, sizeClass(HEAP_MEDIUM_MAX) == HEAP_CLASS_COUNT - 1);
+
+    // A freed block is dirty; the next block of its class is zero again.
+    pushAllocator(HEAP_NATIVE);
+    sizes :: [13] s64.[1, 16, 17, 100, 129, 1000, 4096, 8192, 8193, 70000, 131072, 131073, 5 * MiB];
+    for sizes {
+        p := alloc(it);
+        fill(p, it, 0xAB);
+        free(p);
+        q := alloc(it);
+        if !allZero(q, it)  print("not zero: %\n", it);
+        free(q);
+    }
+
+    // Blocks of one class do not overlap, and a freed block is given out again.
+    blocks: [1000] *u8;
+    for i: 0..<1000 {
+        blocks[i] = cast(*u8) alloc(48);
+        fill(blocks[i], 48, cast(u8) i);
+    }
+    distinct := true;
+    for i: 0..<1000  if blocks[i].* != cast(u8) i || blocks[i][47] != cast(u8) i  distinct = false;
+    freed := blocks[500];
+    free(blocks[500]);
+    again := alloc(48);
+    print("distinct % reuse %\n", distinct, again == freed);
+    for i: 0..<1000  if i != 500  free(blocks[i]);
+    free(again);
+
+    // Alignments above 16 in pages and in large segments; free and resize take the given address.
+    aligned := true;
+    alignments :: [6] s64.[32, 64, 256, 4096, 65536, 2 * MiB];
+    for a: alignments {
+        for size: [4] s64.[1, 200, 9000, 200000] {
+            p := alloc(size, a);
+            if (cast(u64) p) & cast(u64) (a - 1) != 0  aligned = false;
+            fill(p, size, 7);
+            p = resize(p, size, size * 2, a);
+            if (cast(u64) p) & cast(u64) (a - 1) != 0 || (cast(*u8) p)[size - 1] != 7 || !allZero(cast(*u8) p + size, size)  aligned = false;
+            free(p);
+        }
+    }
+    print("aligned %\n", aligned);
+
+    // A block grows in place inside its class, and a large block inside its committed pages.
+    small := alloc(20);
+    grown := resize(small, 20, 30);
+    large := alloc(300000);
+    fill(large, 300000, 3);
+    larger := resize(resize(large, 300000, 100000), 100000, 300000);
+    print("in place % % % %\n", grown == small, larger == large, (cast(*u8) larger)[99999], allZero(cast(*u8) larger + 100000, 200000));
+    moved := resize(grown, 30, 5000);
+    print("moved % %\n", moved != grown, allZero(moved, 5000));
+    free(moved);
+    free(larger);
+
+    // Many pages of one class, then all freed and taken again.
+    many: [..] *void;
+    many.Allocator = HEAP;
+    for 0..<20000  arrayAdd(*many, alloc(256));
+    for many  free(it);
+    for i: 0..<20000  many[i] = alloc(256);
+    for many  free(it);
+    arrayFree(*many);
+    print("caps %\n", caps(HEAP_NATIVE) == .Free);
+
+    // The tracking allocator wraps the heap.
+    tracking: TrackingAllocator;
+    trackingInit(*tracking, HEAP_NATIVE);
+    t := trackingAllocator(*tracking);
+    a := alloc(100, 64, t);
+    b := resize(alloc(10, allocator = t), 10, 200000, allocator = t);
+    free(a, allocator = t);
+    print("tracked % %\n", tracking.Count, (cast(u64) a) & 63);
+    free(b, allocator = t);
+    print("leaks %\n", trackingReport(*tracking));
+}
+
+/* expected
+classes true true
+distinct true reuse true
+aligned true
+in place true true 3 true
+moved true true
+caps true
+tracked 1 0
+leaks 0
+*/

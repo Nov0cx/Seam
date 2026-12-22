@@ -1,0 +1,408 @@
+// Heap module: a thread-safe heap allocator on OSMemory (zlib license, see LICENSE-ZLIB).
+//
+// Each thread has its own heap. A heap gets 4 MiB segments from the OS; a segment has 64 slices of
+// 64 KiB. Slice 0 holds the segment header. A page is a run of slices with blocks of one size class:
+// 1 slice for blocks up to 8 KiB, 16 slices for blocks up to 128 KiB. A larger block has a segment of
+// its own (a large segment), directly from OSMemory.
+//
+// Allocation and free on the own thread take no lock. A free from another thread pushes the block on
+// an atomic list of the owning heap; the owner takes the list at its next allocation.
+//
+// @Incomplete: the heap of a finished thread stays allocated and is not given to another thread.
+// @Incomplete: empty pages and segments are not given back to the OS.
+
+HEAP_NATIVE :: Allocator.{ nativeHeapProc, null };
+
+nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void #no_warnings("unused_param") {
+    if mode == {
+        case .Allocate;
+            return heapAllocateBlock(size, alignment);
+        case .Resize;
+            if oldMemory == null  return heapAllocateBlock(size, alignment);
+            return heapResizeBlock(oldMemory, oldSize, size, alignment);
+        case .Free;
+            heapFreeBlock(oldMemory);
+        case .Caps;
+            return cast(*void) cast(u64) AllocatorCaps.Free;
+        case;
+    }
+    return null;
+}
+
+// A new zeroed block. alignment is a power of two below HEAP_SEGMENT_SIZE. Null when the OS gives no
+// memory or the alignment is too large.
+heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
+    padding := ifx alignment > HEAP_MIN_ALIGN then alignment - HEAP_MIN_ALIGN else 0;
+    need := size + padding;
+    if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
+    heap := currentHeap;
+    if #unlikely heap == null  heap = threadHeapInit();
+    if atomicLoad(*heap.RemoteFree, .Relaxed) != null  collectRemoteFrees(heap);
+    class := sizeClass(need);
+    page := heap.Pages[class];
+    block: *u8;
+    zero := true;
+    if page != null && page.Free != null {
+        block = cast(*u8) page.Free;
+        page.Free = page.Free.Next;
+    } else if page != null && page.Bump + page.BlockSize <= page.BumpEnd {
+        block = page.Bump;
+        page.Bump += page.BlockSize;
+        zero = !page.BumpZero;
+    } else {
+        page = pageWithSpace(heap, class);
+        if #unlikely page == null  return null;
+        return heapAllocateBlock(size, alignment);
+    }
+    page.Used += 1;
+    p := block;
+    if padding > 0 {
+        p = cast(*u8) alignForward(cast(u64) block, cast(u64) alignment);
+        page.HasAligned = true;
+    }
+    if zero  zeroBytes(p, size);
+    return p;
+}
+
+// Gives a block back. On the thread of its heap it goes to its page; else to the list of its heap.
+heapFreeBlock :: (memory: *void) {
+    segment := segmentOf(memory);
+    if #unlikely segment.Kind == .Large {
+        OSMem.release(segment.ReserveBase, segment.ReserveSize);
+        return;
+    }
+    heap := segment.Heap;
+    if #likely heap == currentHeap {
+        page := pageOf(segment, memory);
+        freeLocal(heap, page, blockStart(page, memory));
+        return;
+    }
+    block := cast(*FreeNode) blockStart(pageOf(segment, memory), memory);
+    head := atomicLoad(*heap.RemoteFree, .Relaxed);
+    for true {
+        block.Next = head;
+        old, stored := atomicCompareExchangeWeak(*heap.RemoteFree, head, block, .Release, .Relaxed);
+        if stored  break;
+        head = old;
+    }
+}
+
+// The block stays in place when its page block or the reserved range of its large segment has the
+// space. The new bytes are zero.
+heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
+    segment := segmentOf(memory);
+    if segment.Kind == .Large {
+        if largeResizeInPlace(segment, memory, size)  {
+            if size > oldSize  zeroBytes(cast(*u8) memory + oldSize, size - oldSize);
+            return memory;
+        }
+    } else {
+        page := pageOf(segment, memory);
+        offset := cast(s64) (cast(u64) memory - cast(u64) blockStart(page, memory));
+        if offset + size <= page.BlockSize && (cast(u64) memory & cast(u64) (alignment - 1)) == 0 {
+            if size > oldSize  zeroBytes(cast(*u8) memory + oldSize, size - oldSize);
+            return memory;
+        }
+    }
+    p := heapAllocateBlock(size, alignment);
+    if #unlikely p == null  return null;
+    copyBytes(p, memory, ifx oldSize < size then oldSize else size);
+    heapFreeBlock(memory);
+    return p;
+}
+
+HEAP_SEGMENT_SIZE :: 4 * MiB;
+HEAP_SLICE_SIZE   :: 64 * KiB;
+HEAP_SLICE_COUNT  :: 64;
+HEAP_MIN_ALIGN    :: 16;
+HEAP_SMALL_MAX    :: 8 * KiB;    // the largest block in a page of one slice
+HEAP_MEDIUM_MAX   :: 128 * KiB;  // the largest block in a page; larger blocks get a large segment
+HEAP_MEDIUM_SLICES :: 16;
+HEAP_CLASS_COUNT  :: 48;
+
+// The block size of a size class.
+heapClassSize :: (class: s64) -> s64 {
+    if class < 8  return (class + 1) * 16;
+    group := (class - 8) / 4;
+    step  := (class - 8) % 4;
+    return (5 + step) << (group + 5);
+}
+
+// The smallest size class with blocks of at least size bytes. size is at most HEAP_MEDIUM_MAX.
+sizeClass :: (size: s64) -> s64 {
+    if size <= 128  return ifx size <= 16 then 0 else (size + 15) / 16 - 1;
+    w := cast(u64) (size - 1);
+    b := highestBit(w);
+    return 8 + (b - 7) * 4 + cast(s64) ((w >> cast(u64) (b - 2)) & 3);
+}
+
+#scope_file
+
+OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
+#import "Thread";
+
+SegmentKind :: enum u8 { Pages; Large; }
+
+FreeNode :: struct {
+    Next: *FreeNode;
+}
+
+// The blocks of one size class in a run of slices.
+HeapPage :: struct {
+    Next:       *HeapPage;      // in the page list of the size class
+    Previous:   *HeapPage;
+    Free:       *FreeNode;
+    Start:      *u8;            // the first block
+    Bump:       *u8;            // the first block that was never given out
+    BumpEnd:    *u8;
+    BlockSize:  s64;
+    Used:       s64;            // blocks given out and not freed
+    Class:      s32;
+    Slices:     s32;            // 0 when the page is not in use
+    InList:     bool;           // in the page list of its size class
+    BumpZero:   bool;           // the bytes from Bump to BumpEnd are zero
+    HasAligned: bool;           // a block can start before the address that was given out
+}
+
+// The header in slice 0 of a segment. A large segment uses only the fields up to Size.
+HeapSegment :: struct {
+    Kind:        SegmentKind;
+    Heap:        *ThreadHeap;
+    ReserveBase: *void;         // the range from OSMemory.reserve
+    ReserveSize: u64;
+    Committed:   u64;           // large segment: committed bytes from the segment start
+    Next:        *HeapSegment;  // in the segment list of the heap
+    FreeSlices:  u64;           // bit i: slice i is not in a page
+    DirtySlices: u64;           // bit i: slice i was in a page, so its bytes are not zero
+    SliceStart:  [HEAP_SLICE_COUNT] u8;  // the first slice of the page of each slice
+    Pages:       [HEAP_SLICE_COUNT] HeapPage;  // at the first slice of each page
+}
+
+// The heap of one thread. Only its thread reads and writes it, except RemoteFree.
+ThreadHeap :: struct {
+    RemoteFree: *FreeNode;  // blocks freed by other threads
+    Pages:      [HEAP_CLASS_COUNT] *HeapPage;  // the pages of each size class with space first
+    Segments:   *HeapSegment;
+}
+
+// The offset of the block of a large segment when the alignment is not larger.
+LARGE_HEADER :: 4096;
+
+currentHeap: *ThreadHeap #thread_local;
+
+threadHeapInit :: () -> *ThreadHeap {
+    size := alignForward(sizeOf(ThreadHeap), OSMem.PAGE_SIZE);
+    reserved := alignForward(size, OSMem.RESERVE_GRANULE);
+    heap := cast(*ThreadHeap) OSMem.reserve(reserved);
+    if #unlikely heap == null || !OSMem.commit(heap, size)  heapPanic("the OS gave no memory for a thread heap");
+    currentHeap = heap;
+    return heap;
+}
+
+// Moves the blocks that other threads freed to their pages.
+collectRemoteFrees :: (heap: *ThreadHeap) {
+    block := atomicExchange(*heap.RemoteFree, null, .Acquire);
+    for block != null {
+        next := block.Next;
+        segment := segmentOf(block);
+        freeLocal(heap, pageOf(segment, block), cast(*u8) block);
+        block = next;
+    }
+}
+
+freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *u8) {
+    b := cast(*FreeNode) block;
+    b.Next = page.Free;
+    page.Free = b;
+    page.Used -= 1;
+    if !page.InList {
+        listPush(heap, page);
+    } else if page.Used == 0 && (page.Previous != null || page.Next != null) {
+        retirePage(heap, page);
+    }
+}
+
+// A page of the class with a free block. The pages without space leave the list.
+pageWithSpace :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
+    page := heap.Pages[class];
+    for page != null {
+        next := page.Next;
+        if page.Free != null || page.Bump + page.BlockSize <= page.BumpEnd {
+            if page != heap.Pages[class] {
+                listRemove(heap, page);
+                listPush(heap, page);
+            }
+            return page;
+        }
+        listRemove(heap, page);
+        page = next;
+    }
+    return newPage(heap, class);
+}
+
+newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
+    blockSize := heapClassSize(class);
+    slices := ifx blockSize <= HEAP_SMALL_MAX then 1 else HEAP_MEDIUM_SLICES;
+    segment := heap.Segments;
+    first := -1;
+    for segment != null {
+        first = findSlices(segment.FreeSlices, slices);
+        if first >= 0  break;
+        segment = segment.Next;
+    }
+    if segment == null {
+        segment = newSegment(heap);
+        if #unlikely segment == null  return null;
+        first = findSlices(segment.FreeSlices, slices);
+    }
+    mask := (((cast(u64) 1) << cast(u64) slices) - 1) << cast(u64) first;
+    start := cast(*u8) segment + first * HEAP_SLICE_SIZE;
+    dirty := segment.DirtySlices & mask;
+    if dirty != mask {
+        // @Speed: commits all slices of the page, also those that are committed.
+        if #unlikely !OSMem.commit(start, cast(u64) (slices * HEAP_SLICE_SIZE))  return null;
+    }
+    segment.FreeSlices &= ~mask;
+    segment.DirtySlices |= mask;
+    for i: first..<first + slices  segment.SliceStart[i] = cast(u8) first;
+    page := *segment.Pages[first];
+    page.* = .{};
+    page.Start = start;
+    page.Bump = start;
+    page.BlockSize = blockSize;
+    page.BumpEnd = start + (slices * HEAP_SLICE_SIZE / blockSize) * blockSize;
+    page.Class = cast(s32) class;
+    page.Slices = cast(s32) slices;
+    page.BumpZero = dirty == 0;
+    listPush(heap, page);
+    return page;
+}
+
+// Gives the slices of an empty page back to its segment. They stay committed.
+retirePage :: (heap: *ThreadHeap, page: *HeapPage) {
+    listRemove(heap, page);
+    segment := segmentOf(page);
+    first := (cast(u64) page.Start - cast(u64) segment) / HEAP_SLICE_SIZE;
+    mask := (((cast(u64) 1) << cast(u64) page.Slices) - 1) << first;
+    segment.FreeSlices |= mask;
+    page.Slices = 0;
+}
+
+newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
+    reserveSize := cast(u64) (2 * HEAP_SEGMENT_SIZE);
+    base := OSMem.reserve(reserveSize);
+    if #unlikely base == null  return null;
+    segment := cast(*HeapSegment) alignForward(cast(u64) base, HEAP_SEGMENT_SIZE);
+    if #unlikely !OSMem.commit(segment, alignForward(sizeOf(HeapSegment), OSMem.PAGE_SIZE)) {
+        OSMem.release(base, reserveSize);
+        return null;
+    }
+    segment.Kind = .Pages;
+    segment.Heap = heap;
+    segment.ReserveBase = base;
+    segment.ReserveSize = reserveSize;
+    segment.FreeSlices = ~cast(u64) 1;
+    segment.Next = heap.Segments;
+    heap.Segments = segment;
+    return segment;
+}
+
+// A large segment: the block starts at LARGE_HEADER or at alignment.
+largeAllocate :: (size: s64, alignment: s64) -> *void {
+    if #unlikely alignment >= HEAP_SEGMENT_SIZE  return null;
+    offset := ifx alignment > LARGE_HEADER then alignment else LARGE_HEADER;
+    used := alignForward(cast(u64) (offset + size), OSMem.PAGE_SIZE);
+    reserveSize := alignForward(used, OSMem.RESERVE_GRANULE) + HEAP_SEGMENT_SIZE;
+    base := OSMem.reserve(reserveSize);
+    if #unlikely base == null  return null;
+    segment := cast(*HeapSegment) alignForward(cast(u64) base, HEAP_SEGMENT_SIZE);
+    if #unlikely !OSMem.commit(segment, used) {
+        OSMem.release(base, reserveSize);
+        return null;
+    }
+    segment.Kind = .Large;
+    segment.ReserveBase = base;
+    segment.ReserveSize = reserveSize;
+    segment.Committed = used;
+    return cast(*u8) segment + offset;
+}
+
+// Commits more pages of the reserved range when the block grows. A smaller block keeps its pages.
+largeResizeInPlace :: (segment: *HeapSegment, memory: *void, size: s64) -> bool {
+    end := cast(u64) memory - cast(u64) segment + cast(u64) size;
+    if end <= segment.Committed  return true;
+    reserveEnd := cast(u64) segment.ReserveBase + segment.ReserveSize - cast(u64) segment;
+    if end > reserveEnd  return false;
+    committed := alignForward(end, OSMem.PAGE_SIZE);
+    if !OSMem.commit(cast(*u8) segment + segment.Committed, committed - segment.Committed)  return false;
+    segment.Committed = committed;
+    return true;
+}
+
+segmentOf :: (memory: *void) -> *HeapSegment {
+    return cast(*HeapSegment) (cast(u64) memory & ~cast(u64) (HEAP_SEGMENT_SIZE - 1));
+}
+
+pageOf :: (segment: *HeapSegment, memory: *void) -> *HeapPage {
+    slice := (cast(u64) memory - cast(u64) segment) / HEAP_SLICE_SIZE;
+    return *segment.Pages[segment.SliceStart[slice]];
+}
+
+// The start of the block that holds memory.
+blockStart :: (page: *HeapPage, memory: *void) -> *u8 {
+    if #likely !page.HasAligned  return cast(*u8) memory;
+    offset := cast(s64) (cast(u64) memory - cast(u64) page.Start);
+    return page.Start + (offset / page.BlockSize) * page.BlockSize;
+}
+
+listPush :: (heap: *ThreadHeap, page: *HeapPage) {
+    head := heap.Pages[page.Class];
+    page.Previous = null;
+    page.Next = head;
+    if head != null  head.Previous = page;
+    heap.Pages[page.Class] = page;
+    page.InList = true;
+}
+
+listRemove :: (heap: *ThreadHeap, page: *HeapPage) {
+    if page.Previous != null  page.Previous.Next = page.Next;
+    else                      heap.Pages[page.Class] = page.Next;
+    if page.Next != null  page.Next.Previous = page.Previous;
+    page.Next = null;
+    page.Previous = null;
+    page.InList = false;
+}
+
+// The first of count free slices in a row, or -1.
+findSlices :: (free: u64, count: s64) -> s64 {
+    run := 0;
+    for i: 0..<HEAP_SLICE_COUNT {
+        if (free >> cast(u64) i) & 1 != 0 {
+            run += 1;
+            if run == count  return i - count + 1;
+        } else {
+            run = 0;
+        }
+    }
+    return -1;
+}
+
+// @Speed: needs a count-leading-zeros intrinsic.
+highestBit :: (x: u64) -> s64 {
+    n := 0;
+    v := x;
+    if v >= (cast(u64) 1) << 32 { v >>= 32; n += 32; }
+    if v >= (cast(u64) 1) << 16 { v >>= 16; n += 16; }
+    if v >= (cast(u64) 1) << 8  { v >>= 8;  n += 8; }
+    if v >= (cast(u64) 1) << 4  { v >>= 4;  n += 4; }
+    if v >= (cast(u64) 1) << 2  { v >>= 2;  n += 2; }
+    if v >= (cast(u64) 1) << 1  { n += 1; }
+    return n;
+}
+
+heapPanic :: (message: string) #cold {
+    memoryWriteStderr("heap error: ");
+    memoryWriteStderr(message);
+    memoryWriteStderr("\n");
+    memoryExit(1);
+}

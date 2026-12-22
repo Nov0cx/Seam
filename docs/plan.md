@@ -413,14 +413,19 @@ Phase 6 and the standard modules run on the LLVM backend first. Stage E adds the
 
 A heap allocator written in Seam, faster than the platform `malloc` and thread safe. It is a standard module, not a language feature. It needs threads and atomics (phase 1) and the `OSMemory` interface (phase 3).
 
-- [ ] Size classes for small allocations; one page group per size class with a free list
-- [ ] One heap per thread: allocation and free from the own thread take no lock
-- [ ] Remote free: a free from another thread goes to an atomic list of the owning heap, which collects it at its next allocation
-- [ ] Large allocations go directly to `OSMemory` reserve and commit
+The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`). Tests `tests/run/heap_native.sm` and `tests/run/heap_native_threads.sm` (`// suite: tsan`).
+
+- [x] Size classes for small allocations; one page group per size class with a free list
+  - A heap gets 4 MiB segments (aligned, so a block finds its segment from its address) of 64 slices of 64 KiB; slice 0 holds the segment header. 48 classes: 16-byte steps to 128 bytes, then 4 classes for each power of two. A page is 1 slice for blocks to 8 KiB and 16 slices for blocks to 128 KiB. A page gives out its free list first, then blocks that were never given out (zero when its slices were not used before). An alignment above 16 takes a block of size plus the padding; `free` finds the block start from the page
+- [x] One heap per thread: allocation and free from the own thread take no lock (`#thread_local` pointer; the heap is OS memory, so it stays valid after its thread ends)
+- [x] Remote free: a free from another thread goes to an atomic list of the owning heap, which collects it at its next allocation
+- [x] Large allocations go directly to `OSMemory` reserve and commit (blocks above 128 KiB; a segment of their own, released on `free` from any thread)
 - [ ] Empty pages return to the OS after a delay; a heap of a finished thread is given to another thread
-- [ ] `RESIZE` in place when the size class or the committed pages allow it; `CAPS` reports what the heap supports
-- [ ] Works with the tracking allocator (wrapped like every other allocator)
+  - An empty page gives its slices back to its segment when its class has other pages; the slices stay committed. Segments are not released
+- [x] `RESIZE` in place when the size class or the committed pages allow it; `CAPS` reports what the heap supports (`.Free`)
+- [x] Works with the tracking allocator (wrapped like every other allocator)
 - [ ] Tests: free from other threads, double free in debug builds, fragmentation, release of memory to the OS, a stress test under the thread sanitizer
+  - Done: free from other threads (owner alive and ended), a stress test under the thread sanitizer
 - [ ] Benchmarks against the platform `malloc` and `mimalloc` on Windows and Linux: single thread, many threads, producer and consumer threads
 - [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms
 - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`) (needs the native heap allocator: without `libc` there is no `malloc`)
