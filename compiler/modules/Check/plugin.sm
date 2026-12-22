@@ -1,0 +1,376 @@
+// Runtime plugins: #import "Iface"(impl = #plugin "pattern", prefix = "...") (Apache 2.0 license, see LICENSE).
+
+PluginProcOp :: enum u8 {
+    None;
+    Member;
+    Load;
+    Unload;
+}
+
+PluginProcEntry :: struct {
+    Name:     string;
+    Symbol:   string;
+    Optional: bool;
+    Info:     *ProcInfo;
+}
+
+PluginConstEntry :: struct {
+    Name:   string;
+    Symbol: string;
+    Entity: *Entity;
+}
+
+PluginInstance :: struct {
+    Id:         s64;
+    Module:     *Module;
+    Pattern:    string;
+    Prefix:     string;
+    Procs:      [..] PluginProcEntry;
+    Consts:     [..] PluginConstEntry;
+    LoadInfo:   *ProcInfo;
+    UnloadInfo: *ProcInfo;
+}
+
+resolvePluginImport :: (c: *Checker, d: *Ast.Directive, schema: *InterfaceSchema, modName: string, smiCanon: string, pluginDir: *Ast.Directive) -> *Module {
+    if pluginDir.Operand == null {
+        checkError(c, pluginDir.Span, "'#plugin' needs a library path or glob pattern, such as '#plugin \"gfx_*.dll\"'");
+        return null;
+    }
+    patOp := checkExpr(c, pluginDir.Operand, Types.tString);
+    if c.Yielded || patOp.Mode == .Invalid  return null;
+    if patOp.Mode != .Const || patOp.Value.Kind != .String {
+        checkError(c, pluginDir.Operand.Span, "the pattern of '#plugin' must be a constant string");
+        return null;
+    }
+    pattern := patOp.Value.StringVal;
+
+    // Build arguments list without 'impl', adding optional 'prefix: string = ""'.
+    params: [..] ModuleParam;
+    params.Allocator = TEMP;
+    for p: schema.Params  arrayAdd(*params, p);
+    arrayAdd(*params, ModuleParam.{
+        Name       = "prefix",
+        Type       = Types.tString,
+        HasDefault = true,
+        DefaultVal = Types.constString(""),
+    });
+
+    filteredArgs: [..] *Ast.Node;
+    filteredArgs.Allocator = TEMP;
+    for arg: d.Args {
+        if arg.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) arg;
+            if fv.Name != null && fv.Name.Kind == .Ident && (cast(*Ast.Ident) fv.Name).Name == IMPL_PARAM {
+                continue;
+            }
+        }
+        arrayAdd(*filteredArgs, arg);
+    }
+
+    fakeDir := d.*;
+    fakeDir.Args = filteredArgs[0..<filteredArgs.Count];
+    values, mods, argsOk := checkImportArgsWithMods(c, *fakeDir, modName, ModuleSchema.{ Params = params[0..<params.Count] });
+    if c.Yielded || !argsOk  return null;
+
+    prefix := values[schema.Params.Count].StringVal;
+    keyBase := tprint("plugin|%|%|%", smiCanon, pattern, prefix);
+    key := importKey(c, instanceKeyWithMods(keyBase, params[0..<schema.Params.Count], values[0..<schema.Params.Count], mods[0..<schema.Params.Count], c.ScratchAlloc));
+    if d.Flag {
+        cached, exists := HM.get(c.DistinctImports, d);
+        if exists  return cached;
+    } else {
+        cached, exists := HM.get(c.ModuleCache, key);
+        if exists  return cached;
+    }
+
+    if c.ImportDepth >= MAX_IMPORT_DEPTH {
+        checkError(c, d.Span, "module import depth limit exceeded while importing '%'", modName);
+        return null;
+    }
+
+    inst := newModule(c, modName, smiCanon, isRoot = false);
+    inst.Iface         = schema;
+    inst.IsPlugin      = true;
+    inst.PluginPattern = Strings.clone(pattern, c.OutAlloc);
+    inst.PluginPrefix  = Strings.clone(prefix, c.OutAlloc);
+    schema.InstanceCount += 1;
+    if schema.FirstAnyInstance == null  schema.FirstAnyInstance = inst;
+    if schema.FirstInstance == null     schema.FirstInstance = inst;
+
+    implSchema := new(ImplSchema, c.OutAlloc);
+    implSchema.Name          = "#plugin";
+    implSchema.EntryFile     = c.File;
+    implSchema.DirectiveSpan = pluginDir.Span;
+    implSchema.IsPlugin      = true;
+
+    implDisplay: string;
+    withAllocator(c.OutAlloc) {
+        implDisplay = sprint("%.plugin", modName);
+    }
+    impl := newModule(c, implDisplay, smiCanon, isRoot = false);
+    impl.Instance   = inst;
+    impl.ImplSchema = implSchema;
+    impl.ImportDir  = d;
+    impl.ImportFile = c.File;
+    impl.IsPlugin   = true;
+    inst.ImplMod    = impl;
+
+    pi := new(PluginInstance, c.OutAlloc);
+    pi.Id      = c.Out.PluginInstances.Count;
+    pi.Module  = inst;
+    pi.Pattern = inst.PluginPattern;
+    pi.Prefix  = inst.PluginPrefix;
+    pi.Procs.Allocator  = c.OutAlloc;
+    pi.Consts.Allocator = c.OutAlloc;
+    inst.PluginInfo = pi;
+    arrayAdd(*c.Out.PluginInstances, pi);
+
+    if d.Flag {
+        HM.set(c.DistinctImports, d, inst);
+    } else {
+        HM.set(c.ModuleCache, key, inst);
+    }
+
+    // Add loadPlugin(path: string) -> bool and unloadPlugin() to the plugin instance.
+    addPluginBuiltinProc(c, inst, pi, "loadPlugin", .Load, d.Span);
+    addPluginBuiltinProc(c, inst, pi, "unloadPlugin", .Unload, d.Span);
+
+    c.ImportDepth += 1;
+    defer c.ImportDepth -= 1;
+
+    savedDiags := c.Diags;
+    c.Diags = c.OutDiags;
+    defer c.Diags = savedDiags;
+
+    n := schema.Params.Count;
+    ifaceRoot: *Ast.File;
+    if !schema.RootUsed {
+        ifaceRoot = schema.Root;
+        schema.RootUsed = true;
+    }
+    loadModuleWithMods(c, inst, schema.EntryFile, ifaceRoot, ModuleSchema.{ Params = schema.Params, EntryFile = schema.EntryFile }, values[0..<n], mods[0..<n]);
+    return inst;
+}
+
+addPluginBuiltinProc :: (c: *Checker, inst: *Module, pi: *PluginInstance, name: string, op: PluginProcOp, span: Source.Span) {
+    procTy: *Types.Type;
+    if op == .Load {
+        ps := [1] *Types.Type.[ Types.tString ];
+        rs := [1] *Types.Type.[ Types.tBool ];
+        procTy = Types.procType(*c.Base.Table, ps[0..<1], rs[0..<1]);
+    } else {
+        empty: [] *Types.Type;
+        procTy = Types.procType(*c.Base.Table, empty, empty);
+    }
+
+    pt := Ast.newNode(Ast.ProcType, .ProcType, span, c.OutAlloc);
+    if op == .Load {
+        pName := Ast.newNode(Ast.Ident, .Ident, span, c.OutAlloc);
+        pName.Name = "path";
+        pField := Ast.newNode(Ast.Field, .Field, span, c.OutAlloc);
+        pField.Name = pName;
+        pArr := newArray(1, *Ast.Field, c.OutAlloc);
+        pArr[0] = pField;
+        pt.Params = pArr;
+    }
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, span, c.OutAlloc);
+    lit.Type = pt;
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit          = lit;
+    info.Type         = procTy;
+    info.File         = c.File;
+    info.Module       = inst;
+    info.BodyState    = .Done;
+    info.PluginModule = inst;
+    info.PluginOp     = op;
+    withAllocator(c.OutAlloc) {
+        info.DisplayName = sprint("%.%", inst.Name, name);
+    }
+    HM.set(c.Base.Lits, lit, info);
+    HM.set(c.Base.ProcNames, lit, info.DisplayName);
+    arrayAdd(*c.Base.Procs, info);
+
+    if op == .Load   pi.LoadInfo   = info;
+    if op == .Unload pi.UnloadInfo = info;
+
+    e := new(Entity, c.OutAlloc);
+    e.Kind    = .Proc;
+    e.State   = .Resolved;
+    e.Name    = name;
+    e.Span    = span;
+    e.File    = c.File;
+    e.Module  = inst;
+    e.Type    = procTy;
+    e.ProcLit = lit;
+    HM.set(inst.ExportScope.Entities, name, e);
+}
+
+// Resolves a top-level constant of a .smi file when bound to a #plugin. False when it is a shared member or #default proc.
+resolvePluginMember :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
+    if e.Name == "_" || e.Index >= d.Values.Count  return false;
+    val := d.Values[e.Index];
+
+    if val.Kind == .ProcType {
+        resolvePluginProc(c, e, cast(*Ast.ProcType) val);
+        return true;
+    }
+    if val.Kind == .ProcLit {
+        lit := cast(*Ast.ProcLit) val;
+        if findProcDirective(lit.Type, "default") == null {
+            checkError(c, e.Span, "a procedure of an interface has no body, or it is '#default'");
+            return false;
+        }
+        return false; // plugin instances always use the #default body
+    }
+    if val.Kind == .StructType {
+        st := cast(*Ast.StructType) val;
+        if !st.HasBody {
+            resolvePluginOpaque(c, e, st);
+            return true;
+        }
+    } else if val.Kind == .Directive {
+        dir := cast(*Ast.Directive) val;
+        if dir.Name == "signature" {
+            checkError(c, dir.Span, "'#signature' is only allowed in an impl");
+            e.Type = Types.tInvalid;
+            return true;
+        }
+    } else if val.Kind == .EnumType || val.Kind == .BasicLit || val.Kind == .CompoundLit {
+        // shared
+    } else {
+        op := checkExpr(c, val, null);
+        if c.Yielded  return true;
+        if op.Mode == .Type && op.Type != null && op.Type.Kind == .Proc {
+            pt := Ast.newNode(Ast.ProcType, .ProcType, val.Span, c.OutAlloc);
+            resolvePluginProcWithType(c, e, pt, op.Type, isOptional = false);
+            return true;
+        }
+        if e.Module.Iface.RequiredConsts == null {
+            e.Module.Iface.RequiredConsts = HM.create(string, bool, 8, c.ScratchAlloc);
+        }
+        HM.set(e.Module.Iface.RequiredConsts, e.Name, op.Mode == .Type);
+        if op.Mode == .Type {
+            resolvePluginConst(c, e, op.Type);
+            return true;
+        }
+    }
+    return false;
+}
+
+resolvePluginOpaque :: (c: *Checker, e: *Entity, st: *Ast.StructType) {
+    e.Kind = .Type;
+    if !hasStructDirective(st, "opaque") {
+        checkError(c, st.Span, "a struct without a body in an interface must be '#opaque': 'struct #opaque;'");
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if st.PolyParams.Count > 0 {
+        checkError(c, st.Span, "a polymorphic opaque type '%' is not supported in a '#plugin' impl", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    t := ifx st.IsUnion then Types.newUnion(*c.Base.Table, e.Name) else Types.newStruct(*c.Base.Table, e.Name);
+    t.Complete    = true;
+    t.OpaqueOwner = cast(*void) e.Module.ImplMod;
+    t.File        = e.File;
+    t.Span        = e.Span;
+    recordTypeModule(c, t, e.Module);
+    e.Type = t;
+}
+
+resolvePluginConst :: (c: *Checker, e: *Entity, t: *Types.Type) {
+    e.Kind = .Var; // runtime value loaded from the plugin DLL
+    e.Type = t;
+    if t == null || t.Kind == .Invalid  return;
+    visited := HM.create(*Types.Type, bool, 8, TEMP);
+    if !isCExportableType(t, visited) {
+        checkError(c, e.Span, "required constant '%' of type % is not supported in a '#plugin' impl", e.Name, typeName(t));
+        e.Type = Types.tInvalid;
+        return;
+    }
+    inst := e.Module;
+    sym := makeExportSymbol(inst.PluginPrefix, e.Name, c.OutAlloc);
+    e.PluginModule = inst;
+    e.PluginSymbol = sym;
+    arrayAdd(*inst.PluginInfo.Consts, PluginConstEntry.{
+        Name   = e.Name,
+        Symbol = sym,
+        Entity = e,
+    });
+}
+
+resolvePluginProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
+    e.Kind = .Proc;
+    if isPolyProcType(pt) {
+        checkError(c, e.Span, "'%' is a polymorphic procedure and cannot be satisfied by a '#plugin' impl", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if findProcDirective(pt, "compile_time") != null {
+        checkError(c, e.Span, "'%' is a '#compile_time' procedure and cannot be satisfied by a '#plugin' impl", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    t := checkProcType(c, pt, isDef = true);
+    if c.Yielded  return;
+    optional := findProcDirective(pt, "optional") != null;
+    resolvePluginProcWithType(c, e, pt, t, optional);
+}
+
+resolvePluginProcWithType :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Types.Type, isOptional: bool) {
+    e.Kind = .Proc;
+    e.Type = t;
+    if t == null || t.Kind == .Invalid  return;
+    if t.IsVariadic || t.Results.Count > 1 {
+        checkError(c, e.Span, "'%' cannot be satisfied by a '#plugin' impl: C plugin ABI supports at most one return value and no Seam variadics", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    for paramT, i: t.Params {
+        visited := HM.create(*Types.Type, bool, 8, TEMP);
+        if !isCExportableType(paramT, visited) {
+            checkError(c, e.Span, "'%' cannot be satisfied by a '#plugin' impl: parameter % has type %, which is not supported by the C plugin ABI", e.Name, i + 1, typeName(paramT));
+            e.Type = Types.tInvalid;
+            return;
+        }
+    }
+    if t.Results.Count == 1 {
+        visited := HM.create(*Types.Type, bool, 8, TEMP);
+        if !isCExportableType(t.Results[0], visited) {
+            checkError(c, e.Span, "'%' cannot be satisfied by a '#plugin' impl: return type % is not supported by the C plugin ABI", e.Name, typeName(t.Results[0]));
+            e.Type = Types.tInvalid;
+            return;
+        }
+    }
+
+    inst := e.Module;
+    sym := makeExportSymbol(inst.PluginPrefix, e.Name, c.OutAlloc);
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, pt.Span, c.OutAlloc);
+    lit.Type = pt;
+
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit            = lit;
+    info.Type           = t;
+    info.File           = e.File;
+    info.Module         = inst;
+    info.BodyState      = .Done;
+    info.PluginModule   = inst;
+    info.PluginSymbol   = sym;
+    info.PluginOptional = isOptional;
+    info.PluginOp       = .Member;
+    withAllocator(c.OutAlloc) {
+        info.DisplayName = sprint("%.%", inst.Name, e.Name);
+    }
+    HM.set(c.Base.Lits, lit, info);
+    HM.set(c.Base.ProcNames, lit, info.DisplayName);
+    arrayAdd(*c.Base.Procs, info);
+
+    e.ProcLit = lit;
+    arrayAdd(*inst.PluginInfo.Procs, PluginProcEntry.{
+        Name     = e.Name,
+        Symbol   = sym,
+        Optional = isOptional,
+        Info     = info,
+    });
+}

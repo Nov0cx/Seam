@@ -1,0 +1,305 @@
+// Lowering of runtime #plugin interface instances (Apache 2.0 license, see LICENSE).
+
+PluginRuntime :: struct {
+    Info:         *Check.PluginInstance;
+    HandleGlobal: IR.Global;
+    ProcGlobals:  *HM.Map(string, IR.Global);
+    ConstGlobals: *HM.Map(string, IR.Global);
+    LoadRef:      IR.ProcRef;
+    UnloadRef:    IR.ProcRef;
+    EnsureRef:    IR.ProcRef;
+}
+
+PluginHelpers :: struct {
+    Ready: bool;
+    Open:  IR.ProcRef;
+    Sym:   IR.ProcRef;
+    Close: IR.ProcRef;
+    Trap:  IR.ProcRef;
+}
+
+voidPtrType :: (l: *Lowerer) -> *Types.Type {
+    return Types.pointerTo(*l.Checked.Table, Types.tVoid);
+}
+
+ensurePluginHelpers :: (l: *Lowerer) -> PluginHelpers {
+    if l.Sh.PluginHelpers.Ready  return l.Sh.PluginHelpers;
+    tbl := *l.Checked.Table;
+    u8Ptr := Types.pointerTo(tbl, Types.tU8);
+    voidPtr := voidPtrType(l);
+
+    openParams := [2] *Types.Type.[ u8Ptr, Types.tS64 ];
+    openRets   := [1] *Types.Type.[ voidPtr ];
+    openTy := Types.procType(tbl, openParams[0..<2], openRets[0..<1], isVariadic = false, cCall = true);
+    _, openRef := IR.makeForeignProc(l.M, "__seam_plugin_open", "__seam_plugin_open", openTy);
+
+    symParams := [2] *Types.Type.[ voidPtr, u8Ptr ];
+    symRets   := [1] *Types.Type.[ voidPtr ];
+    symTy := Types.procType(tbl, symParams[0..<2], symRets[0..<1], isVariadic = false, cCall = true);
+    _, symRef := IR.makeForeignProc(l.M, "__seam_plugin_sym", "__seam_plugin_sym", symTy);
+
+    closeParams := [1] *Types.Type.[ voidPtr ];
+    empty: [] *Types.Type;
+    closeTy := Types.procType(tbl, closeParams[0..<1], empty, isVariadic = false, cCall = true);
+    _, closeRef := IR.makeForeignProc(l.M, "__seam_plugin_close", "__seam_plugin_close", closeTy);
+
+    trapParams := [2] *Types.Type.[ u8Ptr, Types.tS64 ];
+    trapTy := Types.procType(tbl, trapParams[0..<2], empty, isVariadic = false, cCall = true);
+    _, trapRef := IR.makeForeignProc(l.M, "__seam_trap_plugin", "__seam_trap_plugin", trapTy);
+
+    l.Sh.PluginHelpers = .{
+        Ready = true,
+        Open  = openRef,
+        Sym   = symRef,
+        Close = closeRef,
+        Trap  = trapRef,
+    };
+    return l.Sh.PluginHelpers;
+}
+
+initPluginInstances :: (l: *Lowerer) {
+    if l.Checked.PluginInstances.Count == 0  return;
+    helpers := ensurePluginHelpers(l);
+    a := arenaAllocator(*l.Sh.Arena);
+    l.Sh.Plugins = HM.create(*Check.Module, *PluginRuntime, l.Checked.PluginInstances.Count + 4, a);
+
+    for pi: l.Checked.PluginInstances {
+        rt := new(PluginRuntime, a);
+        rt.Info         = pi;
+        rt.ProcGlobals  = HM.create(string, IR.Global, pi.Procs.Count + 4, a);
+        rt.ConstGlobals = HM.create(string, IR.Global, pi.Consts.Count + 4, a);
+
+        rt.HandleGlobal = IR.addGlobal(l.M, .{
+            Name = aprint(l.M.Alloc, "__seam_plugin_%_handle", pi.Id),
+            Type = voidPtrType(l),
+        });
+        for pe: pi.Procs {
+            g := IR.addGlobal(l.M, .{
+                Name = aprint(l.M.Alloc, "__seam_plugin_%_fn_%", pi.Id, pe.Name),
+                Type = voidPtrType(l),
+            });
+            HM.set(rt.ProcGlobals, pe.Name, g);
+        }
+        for ce: pi.Consts {
+            g := IR.addGlobal(l.M, .{
+                Name = aprint(l.M.Alloc, "__seam_plugin_%_const_%", pi.Id, ce.Name),
+                Type = voidPtrType(l),
+            });
+            HM.set(rt.ConstGlobals, ce.Name, g);
+        }
+
+        rt.LoadRef   = procRef(l, pi.LoadInfo.Lit);
+        rt.UnloadRef = procRef(l, pi.UnloadInfo.Lit);
+
+        empty: [] *Types.Type;
+        ensureTy := Types.procType(*l.Checked.Table, empty, empty, isVariadic = false, cCall = true);
+        ensureProc, ensureRef := IR.makeProc(l.M, aprint(l.M.Alloc, "__seam_plugin_%_ensure", pi.Id), ensureTy);
+        rt.EnsureRef = ensureRef;
+
+        HM.set(l.Sh.Plugins, pi.Module, rt);
+
+        buildPluginUnload(l, l.M.Procs[cast(s64) rt.UnloadRef], rt, helpers);
+        buildPluginLoad(l, l.M.Procs[cast(s64) rt.LoadRef], rt, helpers);
+        buildPluginEnsure(l, ensureProc, rt, helpers);
+        for pe: pi.Procs {
+            ref := procRef(l, pe.Info.Lit);
+            buildPluginMemberProc(l, l.M.Procs[cast(s64) ref], rt, pe, helpers);
+        }
+    }
+}
+
+cStrData :: (l: *Lowerer, p: *IR.Proc, b: IR.BlockId, s: string) -> IR.Value {
+    u8Ptr := Types.pointerTo(*l.Checked.Table, Types.tU8);
+    nul := aprint(l.M.Alloc, "%\x00", s);
+    sr := IR.addString(l.M, nul);
+    r := IR.emit(p, b, .{ Op = .Extract, Type = u8Ptr, Index = 0, Args = oneArg(IR.valString(sr)) });
+    return IR.valReg(r);
+}
+
+buildPluginUnload :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: PluginHelpers) {
+    b := cast(IR.BlockId) 0;
+    h := IR.emit(p, b, .{ Op = .Load, Type = voidPtrType(l), Args = oneArg(IR.valGlobal(rt.HandleGlobal)) });
+    _ = IR.emit(p, b, .{ Op = .Call, Type = Types.tVoid, Args = twoArgs(IR.valProc(helpers.Close), IR.valReg(h)) });
+    _ = IR.emit(p, b, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(rt.HandleGlobal), IR.valZero()) });
+    for pe: rt.Info.Procs {
+        g, _ := HM.get(rt.ProcGlobals, pe.Name);
+        _ = IR.emit(p, b, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(g), IR.valZero()) });
+    }
+    for ce: rt.Info.Consts {
+        g, _ := HM.get(rt.ConstGlobals, ce.Name);
+        _ = IR.emit(p, b, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(g), IR.valZero()) });
+    }
+    _ = IR.emit(p, b, .{ Op = .Ret });
+}
+
+buildPluginLoad :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: PluginHelpers) {
+    u8Ptr := Types.pointerTo(*l.Checked.Table, Types.tU8);
+    b := cast(IR.BlockId) 0;
+
+    // Unload any previously loaded library first.
+    unloadArgs: [..] IR.Value;
+    unloadArgs.Allocator = TEMP;
+    arrayAdd(*unloadArgs, IR.valProc(rt.UnloadRef));
+    if IR.hasContextParam(l.M, l.M.Procs[cast(s64) rt.UnloadRef].Type) {
+        arrayAdd(*unloadArgs, IR.valReg(IR.contextParam(p)));
+    }
+    _ = IR.emit(p, b, .{ Op = .Call, Type = Types.tVoid, Args = unloadArgs[0..<unloadArgs.Count] });
+
+    // Open library from path parameter (param 0: string).
+    pathVal := IR.valReg(IR.param(0));
+    dataReg := IR.emit(p, b, .{ Op = .Extract, Type = u8Ptr, Index = 0, Args = oneArg(pathVal) });
+    cntReg  := IR.emit(p, b, .{ Op = .Extract, Type = Types.tS64, Index = 1, Args = oneArg(pathVal) });
+    openArgs := [3] IR.Value.[ IR.valProc(helpers.Open), IR.valReg(dataReg), IR.valReg(cntReg) ];
+    h := IR.emit(p, b, .{ Op = .Call, Type = voidPtrType(l), Args = openArgs[0..<3] });
+
+    failB := IR.addBlock(p);
+    okB   := IR.addBlock(p);
+    isNull := IR.emit(p, b, .{ Op = .Cmp, Cmp = .Eq, Type = voidPtrType(l), Args = twoArgs(IR.valReg(h), IR.valS64(0)) });
+    _ = IR.emit(p, b, .{ Op = .BrIf, Args = oneArg(IR.valReg(isNull)), ThenBlock = failB, ElseBlock = okB });
+
+    // Fail block: close if handle stored, return false.
+    failCleanupArgs: [..] IR.Value;
+    failCleanupArgs.Allocator = TEMP;
+    arrayAdd(*failCleanupArgs, IR.valProc(rt.UnloadRef));
+    if IR.hasContextParam(l.M, l.M.Procs[cast(s64) rt.UnloadRef].Type) {
+        arrayAdd(*failCleanupArgs, IR.valReg(IR.contextParam(p)));
+    }
+    _ = IR.emit(p, failB, .{ Op = .Call, Type = Types.tVoid, Args = failCleanupArgs[0..<failCleanupArgs.Count] });
+    _ = IR.emit(p, failB, .{ Op = .Ret, Args = oneArg(IR.valS64(0)) });
+
+    cur := okB;
+    _ = IR.emit(p, cur, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(rt.HandleGlobal), IR.valReg(h)) });
+
+    // Resolve each procedure symbol.
+    for pe: rt.Info.Procs {
+        g, _ := HM.get(rt.ProcGlobals, pe.Name);
+        symName := cStrData(l, p, cur, pe.Symbol);
+        symArgs := [3] IR.Value.[ IR.valProc(helpers.Sym), IR.valReg(h), symName ];
+        ptr := IR.emit(p, cur, .{ Op = .Call, Type = voidPtrType(l), Args = symArgs[0..<3] });
+        _ = IR.emit(p, cur, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(g), IR.valReg(ptr)) });
+        if !pe.Optional {
+            nextB := IR.addBlock(p);
+            miss := IR.emit(p, cur, .{ Op = .Cmp, Cmp = .Eq, Type = voidPtrType(l), Args = twoArgs(IR.valReg(ptr), IR.valS64(0)) });
+            _ = IR.emit(p, cur, .{ Op = .BrIf, Args = oneArg(IR.valReg(miss)), ThenBlock = failB, ElseBlock = nextB });
+            cur = nextB;
+        }
+    }
+
+    // Resolve each required constant symbol.
+    for ce: rt.Info.Consts {
+        g, _ := HM.get(rt.ConstGlobals, ce.Name);
+        symName := cStrData(l, p, cur, ce.Symbol);
+        symArgs := [3] IR.Value.[ IR.valProc(helpers.Sym), IR.valReg(h), symName ];
+        ptr := IR.emit(p, cur, .{ Op = .Call, Type = voidPtrType(l), Args = symArgs[0..<3] });
+        _ = IR.emit(p, cur, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(g), IR.valReg(ptr)) });
+        nextB := IR.addBlock(p);
+        miss := IR.emit(p, cur, .{ Op = .Cmp, Cmp = .Eq, Type = voidPtrType(l), Args = twoArgs(IR.valReg(ptr), IR.valS64(0)) });
+        _ = IR.emit(p, cur, .{ Op = .BrIf, Args = oneArg(IR.valReg(miss)), ThenBlock = failB, ElseBlock = nextB });
+        cur = nextB;
+    }
+
+    _ = IR.emit(p, cur, .{ Op = .Ret, Args = oneArg(IR.valS64(1)) });
+}
+
+buildPluginEnsure :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: PluginHelpers) {
+    u8Ptr := Types.pointerTo(*l.Checked.Table, Types.tU8);
+    b := cast(IR.BlockId) 0;
+    h := IR.emit(p, b, .{ Op = .Load, Type = voidPtrType(l), Args = oneArg(IR.valGlobal(rt.HandleGlobal)) });
+    doneB := IR.addBlock(p);
+    loadB := IR.addBlock(p);
+    loaded := IR.emit(p, b, .{ Op = .Cmp, Cmp = .Ne, Type = voidPtrType(l), Args = twoArgs(IR.valReg(h), IR.valS64(0)) });
+    _ = IR.emit(p, b, .{ Op = .BrIf, Args = oneArg(IR.valReg(loaded)), ThenBlock = doneB, ElseBlock = loadB });
+
+    _ = IR.emit(p, doneB, .{ Op = .Ret });
+
+    // Call loadPlugin(defaultPattern) with a local default context if needed.
+    patRef := IR.addString(l.M, rt.Info.Pattern);
+    loadArgs: [..] IR.Value;
+    loadArgs.Allocator = TEMP;
+    arrayAdd(*loadArgs, IR.valProc(rt.LoadRef));
+    arrayAdd(*loadArgs, IR.valString(patRef));
+    if IR.hasContextParam(l.M, l.M.Procs[cast(s64) rt.LoadRef].Type) {
+        ctxT := l.Checked.ContextType;
+        ctxSlot := IR.addSlot(p, ctxT, "ctx");
+        ctxVal := IR.emit(p, loadB, .{ Op = .Load, Type = ctxT, Args = oneArg(IR.valGlobal(l.M.DefaultContext)) });
+        _ = IR.emit(p, loadB, .{ Op = .Store, Type = ctxT, Args = twoArgs(IR.valSlot(ctxSlot), IR.valReg(ctxVal)) });
+        arrayAdd(*loadArgs, IR.valSlot(ctxSlot));
+    }
+    ok := IR.emit(p, loadB, .{ Op = .Call, Type = Types.tBool, Args = loadArgs[0..<loadArgs.Count] });
+    trapB := IR.addBlock(p);
+    _ = IR.emit(p, loadB, .{ Op = .BrIf, Args = oneArg(IR.valReg(ok)), ThenBlock = doneB, ElseBlock = trapB });
+
+    msg := aprint(l.M.Alloc, "failed to load plugin '%'", rt.Info.Pattern);
+    msgRef := IR.addString(l.M, msg);
+    msgData := IR.emit(p, trapB, .{ Op = .Extract, Type = u8Ptr, Index = 0, Args = oneArg(IR.valString(msgRef)) });
+    msgCnt  := IR.emit(p, trapB, .{ Op = .Extract, Type = Types.tS64, Index = 1, Args = oneArg(IR.valString(msgRef)) });
+    trapArgs := [3] IR.Value.[ IR.valProc(helpers.Trap), IR.valReg(msgData), IR.valReg(msgCnt) ];
+    _ = IR.emit(p, trapB, .{ Op = .Call, Type = Types.tVoid, Args = trapArgs[0..<3] });
+    _ = IR.emit(p, trapB, .{ Op = .Unreachable });
+}
+
+buildPluginMemberProc :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, pe: Check.PluginProcEntry, helpers: PluginHelpers) {
+    u8Ptr := Types.pointerTo(*l.Checked.Table, Types.tU8);
+    b := cast(IR.BlockId) 0;
+    _ = IR.emit(p, b, .{ Op = .Call, Type = Types.tVoid, Args = oneArg(IR.valProc(rt.EnsureRef)) });
+
+    g, _ := HM.get(rt.ProcGlobals, pe.Name);
+    rawFn := IR.emit(p, b, .{ Op = .Load, Type = voidPtrType(l), Args = oneArg(IR.valGlobal(g)) });
+    cur := b;
+
+    if pe.Optional {
+        trapB := IR.addBlock(p);
+        callB := IR.addBlock(p);
+        isNull := IR.emit(p, cur, .{ Op = .Cmp, Cmp = .Eq, Type = voidPtrType(l), Args = twoArgs(IR.valReg(rawFn), IR.valS64(0)) });
+        _ = IR.emit(p, cur, .{ Op = .BrIf, Args = oneArg(IR.valReg(isNull)), ThenBlock = trapB, ElseBlock = callB });
+
+        msg := aprint(l.M.Alloc, "missing optional plugin procedure '%'", pe.Symbol);
+        msgRef := IR.addString(l.M, msg);
+        msgData := IR.emit(p, trapB, .{ Op = .Extract, Type = u8Ptr, Index = 0, Args = oneArg(IR.valString(msgRef)) });
+        msgCnt  := IR.emit(p, trapB, .{ Op = .Extract, Type = Types.tS64, Index = 1, Args = oneArg(IR.valString(msgRef)) });
+        trapArgs := [3] IR.Value.[ IR.valProc(helpers.Trap), IR.valReg(msgData), IR.valReg(msgCnt) ];
+        _ = IR.emit(p, trapB, .{ Op = .Call, Type = Types.tVoid, Args = trapArgs[0..<3] });
+        _ = IR.emit(p, trapB, .{ Op = .Unreachable });
+        cur = callB;
+    }
+
+    cType := Types.procType(*l.Checked.Table, pe.Info.Type.Params, pe.Info.Type.Results, isVariadic = false, cCall = true);
+    cPtrType := Types.pointerTo(*l.Checked.Table, cType);
+    slotPtr := IR.emit(p, cur, .{ Op = .PtrCast, Type = cPtrType, Args = oneArg(IR.valGlobal(g)) });
+    fnVal := IR.emit(p, cur, .{ Op = .Load, Type = cType, Args = oneArg(IR.valReg(slotPtr)) });
+
+    args: [..] IR.Value;
+    args.Allocator = TEMP;
+    arrayAdd(*args, IR.valReg(fnVal));
+    for _, i: pe.Info.Type.Params {
+        arrayAdd(*args, IR.valReg(IR.param(i)));
+    }
+    if pe.Info.Type.Results.Count == 1 {
+        retT := pe.Info.Type.Results[0];
+        res := IR.emit(p, cur, .{ Op = .Call, Type = retT, Args = args[0..<args.Count] });
+        _ = IR.emit(p, cur, .{ Op = .Ret, Args = oneArg(IR.valReg(res)) });
+    } else {
+        _ = IR.emit(p, cur, .{ Op = .Call, Type = Types.tVoid, Args = args[0..<args.Count] });
+        _ = IR.emit(p, cur, .{ Op = .Ret });
+    }
+}
+
+lowerPluginConstAddr :: (l: *Lowerer, e: *Check.Entity) -> IR.Value {
+    rt, ok := HM.get(l.Sh.Plugins, e.PluginModule);
+    if !ok || rt == null  return IR.valZero();
+    _ = emit(l, .{ Op = .Call, Type = Types.tVoid }, IR.valProc(rt.EnsureRef));
+    g, _ := HM.get(rt.ConstGlobals, e.Name);
+    raw := emit(l, .{ Op = .Load, Type = voidPtrType(l) }, IR.valGlobal(g));
+    ptrT := Types.pointerTo(*l.Checked.Table, e.Type);
+    return emit(l, .{ Op = .PtrCast, Type = ptrT }, raw);
+}
+
+lowerPluginExists :: (l: *Lowerer, e: *Check.Entity) -> IR.Value {
+    rt, ok := HM.get(l.Sh.Plugins, e.Module);
+    if !ok || rt == null  return IR.valS64(0);
+    _ = emit(l, .{ Op = .Call, Type = Types.tVoid }, IR.valProc(rt.EnsureRef));
+    g, hasG := HM.get(rt.ProcGlobals, e.Name);
+    if !hasG  return IR.valS64(0);
+    raw := emit(l, .{ Op = .Load, Type = voidPtrType(l) }, IR.valGlobal(g));
+    return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = voidPtrType(l) }, raw, IR.valS64(0));
+}

@@ -28,6 +28,7 @@ ImplSchema :: struct {
     Root:          *Ast.File;
     DirectiveSpan: Source.Span;
     Params:        [] ModuleParam;
+    IsPlugin:      bool;
 }
 
 ParamInterfaces :: struct {
@@ -66,6 +67,9 @@ resolveInterfaceImport :: (c: *Checker, d: *Ast.Directive, modName: string, smiP
     if implNode == null {
         checkError(c, d.Span, "the interface '%' needs an impl: '#import \"%\"(impl = \"Name\")'", modName, modName);
         return null;
+    }
+    if implNode.Kind == .Directive && (cast(*Ast.Directive) implNode).Name == "plugin" {
+        return resolvePluginImport(c, d, schema, modName, smiCanon, cast(*Ast.Directive) implNode);
     }
     op := checkExpr(c, implNode, Types.tString);
     if c.Yielded || op.Mode == .Invalid  return null;
@@ -584,6 +588,7 @@ extractImplSchema :: (c: *Checker, file: *Source.SourceFile, iface: *InterfaceSc
     s.Root          = root;
     s.DirectiveSpan = d.Span;
     s.Params        = params[0..<params.Count];
+    s.IsPlugin      = d.Flag;
     return s;
 }
 
@@ -598,6 +603,7 @@ noteIn :: (c: *Checker, file: *Source.SourceFile, span: Source.Span, format: str
 // Resolves a top-level constant of an interface file. False when it is a shared member.
 resolveInterfaceMember :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     if e.Name == "_" || e.Index >= d.Values.Count  return false;
+    if e.Module.IsPlugin  return resolvePluginMember(c, e, d);
     val := d.Values[e.Index];
 
     if val.Kind == .ProcType {
@@ -699,6 +705,7 @@ reportMissingMember :: (c: *Checker, e: *Entity, what: string) {
 }
 
 checkSharedMember :: (c: *Checker, e: *Entity) {
+    if e.Module.IsPlugin  return;
     impl := e.Module.ImplMod;
     ie, found := HM.get(impl.ExportScope.Entities, e.Name);
     if found {
@@ -1755,6 +1762,11 @@ checkExists :: (c: *Checker, d: *Ast.Directive) -> Operand {
             yieldEntity(c, e);
             return invalidOp();
         }
+    }
+    if e != null && e.Module != null && e.Module.IsPlugin && isOptionalMember(e) {
+        if leaveDraft(c)  return invalidOp();
+        HM.set(c.Base.PluginExists, d, e);
+        return .{ Mode = .Value, Type = Types.tBool };
     }
     return .{ Mode = .Const, Type = Types.tBool, Value = Types.constBool(e != null && !e.MissingOptional) };
 }

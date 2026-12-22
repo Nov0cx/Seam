@@ -1,0 +1,85 @@
+// Runtime plugins (#plugin "plug_*.dll" / "plug_*.so"): auto-load via glob, required constants at runtime,
+// #default procs, runtime #exists for #optional procs, explicit loadPlugin/unloadPlugin hot-swap.
+#import "Core";
+#import "Compiler";
+
+#run {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    curOpts := getBuildOptions();
+    outDir := curOpts.OutputPath;
+    #if OS == .Windows {
+        ext := ".dll";
+    } else {
+        ext := ".so";
+    }
+
+    // 1. Build Alpha plugin shared library.
+    wA := compilerCreateWorkspace("plug_alpha");
+    oA := getBuildOptions(wA);
+    oA.OutputType = .DynamicLibrary;
+    oA.OutputExecutableName = "plug_alpha";
+    oA.OutputPath = outDir;
+    setBuildOptions(oA, wA);
+    compilerBeginIntercept(wA);
+    addBuildString("P :: #import \"Plug\"(impl = \"Alpha\");\n#export_instance P, prefix = \"plug_\";\n", wA);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null || msg.Kind == .Complete  break;
+    }
+    compilerEndIntercept(wA);
+
+    // 2. Build Beta plugin shared library (into a subdirectory so glob finds Alpha first).
+    betaDir := ifx outDir.Count > 0 then tprint("%/beta", outDir) else "beta";
+    wB := compilerCreateWorkspace("plug_beta");
+    oB := getBuildOptions(wB);
+    oB.OutputType = .DynamicLibrary;
+    oB.OutputExecutableName = "plug_beta";
+    oB.OutputPath = betaDir;
+    setBuildOptions(oB, wB);
+    compilerBeginIntercept(wB);
+    addBuildString("P :: #import \"Plug\"(impl = \"Beta\");\n#export_instance P, prefix = \"plug_\";\n", wB);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null || msg.Kind == .Complete  break;
+    }
+    compilerEndIntercept(wB);
+
+    // 3. Build and run the host executable using #plugin.
+    globPat  := ifx outDir.Count > 0 then tprint("%/plug_*%", outDir, ext) else tprint("plug_*%", ext);
+    betaPath := tprint("%/plug_beta%", betaDir, ext);
+
+    host := compilerCreateWorkspace("host");
+    oH := getBuildOptions(host);
+    oH.OutputType = .Executable;
+    oH.OutputExecutableName = "host";
+    oH.OutputPath = outDir;
+    setBuildOptions(oH, host);
+    addBuildString(tprint("P :: #import \"Plug\"(impl = #plugin \"%\", prefix = \"plug_\");\nBETA_PATH :: \"%\";\n", globPat, betaPath), host);
+    addBuildString(#string DONE
+#import "Core";
+
+main :: () {
+    // Auto-loads Alpha via glob on first use.
+    s1 := P.create(10);
+    hasB1 := #exists(P.bonus);
+    b1 := ifx hasB1 then P.bonus(s1) else -1;
+    print("auto=% v=% apply=% twice=% bonus=% %\n", P.IMPL_NAME, P.VERSION, P.apply(s1, .{ 3, 4 }), P.applyTwice(s1, .{ 3, 4 }), hasB1, b1);
+    P.destroy(s1);
+
+    // Explicit hot-swap to Beta (which omits optional 'bonus').
+    ok := P.loadPlugin(BETA_PATH);
+    s2 := P.create(10);
+    hasB2 := #exists(P.bonus);
+    print("swap=% % v=% apply=% twice=% bonus=%\n", ok, P.IMPL_NAME, P.VERSION, P.apply(s2, .{ 3, 4 }), P.applyTwice(s2, .{ 3, 4 }), hasB2);
+    P.destroy(s2);
+    P.unloadPlugin();
+}
+DONE, host);
+}
+
+/* expected
+== host
+auto=Alpha v=1 apply=17 twice=34 bonus=true 60
+swap=true Beta v=2 apply=22 twice=44 bonus=false
+*/
