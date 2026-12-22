@@ -1,14 +1,14 @@
 // Lowering of one Seam IR procedure to bytecode (Apache 2.0 license, see LICENSE).
 
-#scope_file
-
+// The types and tags below are for the files of the VM module.
+//
 // While a procedure is lowered, an operand that is not an IR register is tagged with its section:
-// a temporary or frame memory after the registers. relocate rewrites the tags to frame offsets when
-// the sizes of the sections are known.
+// a temporary, an aggregate value or a slot. layoutFrame rewrites the tags to frame offsets.
 TAG_MASK    :: cast(u32) 0xC000_0000;
 TAG_REG     :: cast(u32) 0x0000_0000;
 TAG_TEMP    :: cast(u32) 0x4000_0000;
-TAG_BODY    :: cast(u32) 0xC000_0000;
+TAG_AGG     :: cast(u32) 0x8000_0000;
+TAG_BODY    :: cast(u32) 0xC000_0000; // slots
 PAYLOAD     :: cast(u32) 0x3FFF_FFFF;
 
 LocKind :: enum u8 {
@@ -53,6 +53,13 @@ Fixup :: struct {
     Block: s64;
 }
 
+// The bytes of an aggregate value. Offset is only its name until layoutFrame places it.
+AggValue :: struct {
+    Offset: s64;
+    Size:   s64;
+    Align:  s64;
+}
+
 Lowerer :: struct {
     Prog:       *Program;
     M:          *IR.Module;
@@ -68,8 +75,10 @@ Lowerer :: struct {
     AddrUses:   [] s32;   // by IR register: the uses as the address of a load, store, FieldAddr or IndexAddr
     Escaped:    [] bool;  // by slot: used other than as the address of a load or store of all its bytes
     Temps:      u32;
-    BodySize:   s64;
-    BodyAlign:  s64;
+    Aggs:       [..] AggValue; // by Offset
+    AggEnd:     s64;
+    BodySize:   s64;      // of the slots
+    BodyAlign:  s64;      // of the slots and aggregate values
     Slots:      [] u32;   // tagged
     BlockPCs:   [] s64;   // -1 for a block that is not reachable
     Fixups:     [..] Fixup;
@@ -78,8 +87,6 @@ Lowerer :: struct {
     Block:      s64;
     Index:      s64;      // of the instruction in the block
 }
-
-#scope_export
 
 lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     mark := tempMark();
@@ -93,6 +100,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.Fixups.Allocator  = TEMP;
     l.Spans.Allocator   = TEMP;
     l.Foreign.Allocator = TEMP;
+    l.Aggs.Allocator    = TEMP;
     l.Consts     = HM.create(u64, CachedConst, 32, TEMP);
     l.StrOps     = newArray(l.M.Strings.Count, u32, TEMP);
     l.StrBlocks  = newArray(l.M.Strings.Count, s64, TEMP);
@@ -126,7 +134,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
             l.Locs[i] = .{ Kind = .Scalar, Offset = regOffset(i) };
             pc.ParamSizes[i] = 8;
         } else if t.Size > 0 {
-            l.Locs[i] = .{ Kind = .Agg, Offset = bodyAlloc(*l, t.Size, t.Align) };
+            l.Locs[i] = .{ Kind = .Agg, Offset = newAgg(*l, t.Size, t.Align) };
             pc.ParamSizes[i] = cast(u32) t.Size;
         }
     }
@@ -144,27 +152,13 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
             lowerInstr(*l, instr, next);
         }
     }
+    pc.ZeroSize    = cast(u32) zeroSize;
+    pc.SlotOffsets = newArray(l.Slots.Count, u32, prog.Alloc);
+    layoutFrame(*l, pc, order);
     for f: l.Fixups {
         l.Code[f.At] = cast(u32) cast(s32) (l.BlockPCs[f.Block] - f.Instr);
     }
-
-    nIR := cast(u32) p.RegTypes.Count;
-    pc.RegCount    = nIR + l.Temps;
-    bodyOffset    := Types.alignForward(cast(s64) pc.RegCount * 8, l.BodyAlign);
-    pc.FrameAlign  = cast(u32) l.BodyAlign;
-    pc.FrameSize   = cast(u32) Types.alignForward(bodyOffset + l.BodySize, l.BodyAlign);
-    pc.ZeroOffset  = cast(u32) bodyOffset;
-    pc.ZeroSize    = cast(u32) zeroSize;
-    reloc := Relocation.{ RegCount = nIR, BodyOffset = cast(u32) bodyOffset };
-    relocate(l.Code, reloc);
-
     pc.Code = cloneWords(l.Code, prog.Alloc);
-    for i: 0..<nParams {
-        if pc.ParamSizes[i] == 0  pc.Params[i] = NO_OFFSET;
-        else                      pc.Params[i] = relocateOffset(l.Locs[i].Offset, reloc);
-    }
-    pc.SlotOffsets = newArray(l.Slots.Count, u32, prog.Alloc);
-    for s, i: l.Slots  pc.SlotOffsets[i] = relocateOffset(s, reloc);
     results := IR.valueResults(p.Type, TEMP);
     pc.ResultSizes = newArray(results.Count, u32, prog.Alloc);
     for t, i: results  pc.ResultSizes[i] = ifx isAggregate(t) then cast(u32) t.Size else cast(u32) 8;
@@ -176,56 +170,10 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     }
     pc.Spans = newArray(l.Spans.Count, PCSpan, prog.Alloc);
     for s, i: l.Spans  pc.Spans[i] = s;
-    pc.IRRegCount = nIR;
     return pc;
 }
 
 #scope_file
-
-Relocation :: struct {
-    RegCount:   u32;
-    BodyOffset: u32;
-}
-
-relocateOffset :: (x: u32, r: Relocation) -> u32 {
-    if x == NO_OFFSET  return x;
-    payload := x & PAYLOAD;
-    tag     := x & TAG_MASK;
-    if tag == {
-        case TAG_REG;    return payload;
-        case TAG_TEMP;   return (r.RegCount + payload) * 8;
-        case;            return r.BodyOffset + payload;
-    }
-}
-
-// Rewrites the frame operands of every instruction from tagged to frame offsets.
-relocate :: (code: [..] u32, r: Relocation) {
-    pc: s64 = 0;
-    for pc < code.Count {
-        format := opFormat(cast(Op) code[pc]);
-        at := pc + 1;
-        for k: 0..<format.Count {
-            ch := format[k];
-            if ch == 114 || ch == 97 { // 'r', 'a'
-                code[at] = relocateOffset(code[at], r);
-                at += 1;
-            } else if ch == 99 { // 'c'
-                n := cast(s64) code[at] + cast(s64) code[at + 1];
-                for j: 0..<n  code[at + 2 + j] = relocateOffset(code[at + 2 + j], r);
-                at += 2 + n;
-            } else if ch == 108 { // 'l'
-                n := cast(s64) code[at];
-                for j: 0..<n  code[at + 1 + j] = relocateOffset(code[at + 1 + j], r);
-                at += 1 + n;
-            } else if ch == 113 { // 'q'
-                at += 2;
-            } else {
-                at += 1;
-            }
-        }
-        pc = at;
-    }
-}
 
 cloneWords :: (words: [..] u32, allocator: Allocator) -> [] u32 {
     out := newArray(words.Count, u32, allocator);
@@ -458,6 +406,7 @@ fitsS32 :: (x: s64) -> bool {
     return x >= -0x8000_0000 && x <= 0x7FFF_FFFF;
 }
 
+// The bytes of a new slot.
 bodyAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
     a := Math.max(align, cast(s64) 1);
     l.BodySize = Types.alignForward(l.BodySize, a);
@@ -465,6 +414,15 @@ bodyAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
     l.BodySize += Math.max(size, cast(s64) 1);
     l.BodyAlign = Math.max(l.BodyAlign, a);
     return TAG_BODY | cast(u32) off;
+}
+
+// The bytes of a new aggregate value.
+newAgg :: (l: *Lowerer, size: s64, align: s64) -> u32 {
+    agg := AggValue.{ Offset = l.AggEnd, Size = Math.max(size, cast(s64) 1), Align = Math.max(align, cast(s64) 1) };
+    arrayAdd(*l.Aggs, agg);
+    l.AggEnd   += agg.Size;
+    l.BodyAlign = Math.max(l.BodyAlign, agg.Align);
+    return TAG_AGG | cast(u32) agg.Offset;
 }
 
 newTemp :: (l: *Lowerer) -> u32 {
@@ -493,7 +451,7 @@ stringConst :: (l: *Lowerer, s: IR.StringRef) -> u32 {
     i := cast(s64) s;
     if l.StrBlocks[i] == l.Block  return l.StrOps[i];
     addr, count := stringBits(l, s);
-    buf := bodyAlloc(l, 16, 8);
+    buf := newAgg(l, 16, 8);
     emit0(l, .StrConst);
     word(l, buf);
     word(l, cast(u32) addr);
@@ -703,7 +661,7 @@ aggregate :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
         case .StringRef;
             return stringConst(l, v.StringVal);
         case;
-            buf := bodyAlloc(l, t.Size, t.Align);
+            buf := newAgg(l, t.Size, t.Align);
             emit2(l, .ZeroFrame, buf, cast(u32) t.Size);
             return buf;
     }
@@ -800,7 +758,7 @@ newLoc :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type) -> Loc {
     }
     if isAggregate(t) {
         if t.Size == 0  return .{};
-        return .{ Kind = .Agg, Offset = bodyAlloc(l, t.Size, t.Align) };
+        return .{ Kind = .Agg, Offset = newAgg(l, t.Size, t.Align) };
     }
     s := storeTarget(l, dst);
     if s >= 0  return .{ Kind = .Scalar, Offset = l.Slots[s] };
@@ -810,7 +768,7 @@ newLoc :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type) -> Loc {
 newElemLoc :: (l: *Lowerer, t: *Types.Type) -> Loc {
     if isAggregate(t) {
         if t.Size == 0  return .{};
-        return .{ Kind = .Agg, Offset = bodyAlloc(l, t.Size, t.Align) };
+        return .{ Kind = .Agg, Offset = newAgg(l, t.Size, t.Align) };
     }
     return .{ Kind = .Scalar, Offset = newTemp(l) };
 }
