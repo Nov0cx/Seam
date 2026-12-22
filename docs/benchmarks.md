@@ -245,6 +245,35 @@ Notes:
 - The medians of the runs differ by up to 5 percent from one measurement to the next. The difference between `Pointer` and `Distance` is not larger than that, except for `mandelbrot`.
 - Before, `copyBytes` and `zeroBytes` were C calls through libffi, and `copyMemory` and `zeroMemory` byte loops in the VM. A `#run` that calls them has no C call now, so its result can be in the `#run` cache.
 
+## `Core` formatter in the VM
+
+The formatter copies with `copyBytes` and appends the digits of a number in one call, and a read of one field of a dynamic array does not load the whole array (`docs/plan.md`, "Improve `#run` speed").
+
+- Host: Linux x64, Intel Core i5-6500, LLVM 23.1.8
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), each with its own `modules/`, `-jobs 1 -no-cache`, the runs of both alternate. Median of 7 runs (`run-heavy`: 15, `fnvText`: 11)
+- The programs of both compilers give the same output. Stage 3 and stage 4 of the release compiler have the same bytes
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 704.6 | 25.0 |
+| `run-many` | after | 710.8 | 23.8 |
+| `run-heavy` | before | 523.9 | 422.6 |
+| `run-heavy` | after | 495.8 | 390.4 |
+| `fnvText(100000)` | before | 235.6 | 136.7 |
+| `fnvText(100000)` | after | 194.2 | 96.7 |
+
+VM instructions of `fnvText(100000)` in millions, from a compiler that counts each dispatch:
+
+| Part | Before | After |
+| --- | ---: | ---: |
+| `tprint` and `builderAppend` | 64.9 | 36.1 |
+| `fnvText` (the calls and the hash loop) | 11.5 | 11.5 |
+
+Notes:
+
+- `run-many` does not change: the difference of the wall time is in the noise.
+- Before, `builderAppendBytes` was 30 percent of the formatter, `appendU64` with its `builderAppendByte` calls 31 percent and the scan of the format string 17 percent.
+
 ## Reproducing
 
 With Thor:

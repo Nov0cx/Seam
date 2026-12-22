@@ -399,7 +399,11 @@ Bottlenecks (2026-12-16, `perf` on Linux with a release compiler with debug info
   - [x] Direct-threaded bytecode: `threadCode` replaces each opcode by the 32-bit distance of its handler from `handlerBase`. It is faster than the table-indexed `#tail` dispatch, and not slower than 64-bit handler pointers in the instruction stream, which need one more word for each instruction (`docs/benchmarks.md`, "Direct-threaded VM dispatch")
   - [x] One read of the address in `hStore8..hStore64`. The slow paths of the hot handlers are `#tail` calls, so the fast paths have no stack frame, and the hot fields of `Machine` are together. `Budget` stays in `Machine`: a VM without the step count is not faster, so a handler argument for it cannot help
   - [x] VM builtins for `copyBytes`, `copyMemory`, `zeroBytes` and `zeroMemory`. There is no `compareBytes` procedure in `Memory`: the string compares (`EqStr`, `NeStr`, `LtStr`, `LeStr`) read 8 bytes at a time
-- [ ] Profile the `Core` formatter in the VM (`fnvText` in `run-heavy`: 4 µs for each `tprint`) and remove the most expensive steps
+- [x] Profile the `Core` formatter in the VM (`fnvText` in `run-heavy`) and remove the most expensive steps. The formatter runs 361 VM instructions for each `tprint`, before 649 (`docs/benchmarks.md`, "`Core` formatter in the VM"):
+  - [x] `builderAppendBytes` and `builderToString` copy with `copyBytes`, which is a VM builtin, not with a byte loop
+  - [x] `appendU64` and `appendPointer` write the digits from the end of the buffer and append them in one call, not in one call for each digit
+  - [x] A read of one field of a dynamic array in memory (`b.Buffer.Count`) loads the field, not the 40 bytes of the array (`Lower.lowerSelector`)
+  - [x] `formatToBuilder` compares a character with an immediate. `readSignedInt` and `readUnsignedInt` test the size 8 first
 
 ## Stage F: Language phase 6 and standard modules
 
