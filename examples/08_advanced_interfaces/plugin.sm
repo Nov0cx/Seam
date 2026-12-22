@@ -1,0 +1,98 @@
+// #plugin: bind an interface to a shared library that loads at run time.
+//
+// Build: seam build examples/08_advanced_interfaces/plugin.sm
+// Run:   build/examples/plugin_host        (from the repository root)
+//
+// This build program makes three outputs in build/examples/:
+//     plugins/voice_square.dll   the Square impl, exported with #export_instance
+//     voice_saw.dll              the Saw impl, the same way
+//     plugin_host.exe            a program that binds Synth to a plugin
+// (On Linux the libraries end in .so and the program has no .exe.)
+//
+// A static binding is a direct call. A plugin binding calls through
+// function pointers that the program loads from the library, so the impl
+// can change without a new build of the host: for mods, hot reload of game
+// code, or optional drivers.
+
+#import "Core";
+#import "Compiler";
+
+#if OS == .Windows  LIBRARY_EXTENSION :: ".dll";
+else                LIBRARY_EXTENSION :: ".so";
+
+// The host. "impl = #plugin "pattern"" loads the first library that matches
+// the pattern at the first call. "prefix" is the prefix of the exported
+// names. The plugin instance also has loadPlugin(path) and unloadPlugin().
+//
+// With a plugin:
+//   - required constants (VERSION, NAME) are read from the library at run
+//     time, so they are not compile-time constants;
+//   - "#exists(Voices.dutyCycle)" is a run-time bool: true when the loaded
+//     library has the optional procedure;
+//   - opaque types stay pointers, so the host does not need their size.
+HOST_SOURCE :: #string END
+#import "Core";
+
+main :: () {
+    // The first call loads plugins/voice_square from the pattern.
+    v := Voices.create(.{Period = 4, Volume = 10});
+    print("loaded % version %\n", Voices.NAME, Voices.VERSION);
+    print("  samples: % % % %\n", Voices.sample(v, 0), Voices.sample(v, 1), Voices.sample(v, 2), Voices.sample(v, 3));
+    if #exists(Voices.dutyCycle)  print("  duty cycle: %\n", Voices.dutyCycle(v));
+    Voices.destroy(v);
+
+    // Swap the impl while the program runs.
+    if !Voices.loadPlugin(SAW_PATH) {
+        print("cannot load %\n", SAW_PATH);
+        return;
+    }
+    v = Voices.create(.{Period = 4, Volume = 10});
+    print("loaded % version %\n", Voices.NAME, Voices.VERSION);
+    print("  samples: % % % %\n", Voices.sample(v, 0), Voices.sample(v, 1), Voices.sample(v, 2), Voices.sample(v, 3));
+    print("  has dutyCycle: %\n", #exists(Voices.dutyCycle));
+    Voices.destroy(v);
+    Voices.unloadPlugin();
+}
+END;
+
+#run {
+    setBuildOptionsDc(.{DoOutput = false});
+
+    buildPlugin("Square", "build/examples/plugins", "voice_square");
+    buildPlugin("Saw", "build/examples", "voice_saw");
+
+    host := compilerCreateWorkspace("plugin_host");
+    options := getBuildOptions(host);
+    options.OutputExecutableName = "plugin_host";
+    options.OutputPath = "build/examples";
+    setBuildOptions(options, host);
+    addBuildString(tprint("Voices :: #import \"Synth\"(impl = #plugin \"build/examples/plugins/voice_*%\", prefix = \"voice_\");\n", LIBRARY_EXTENSION), host);
+    addBuildString(tprint("SAW_PATH :: \"build/examples/voice_saw%\";\n", LIBRARY_EXTENSION), host);
+    addBuildString(HOST_SOURCE, host);
+    waitUntilComplete(host);
+}
+
+// A shared library with the C entry points of one Synth impl.
+buildPlugin :: (impl: string, directory: string, name: string) #compile_time {
+    w := compilerCreateWorkspace(name);
+    options := getBuildOptions(w);
+    options.OutputType = .DynamicLibrary;
+    options.OutputExecutableName = name;
+    options.OutputPath = directory;
+    setBuildOptions(options, w);
+    addBuildString(tprint("S :: #import \"Synth\"(impl = \"%\");\n#export_instance S, prefix = \"voice_\";\n", impl), w);
+    waitUntilComplete(w);
+}
+
+waitUntilComplete :: (w: Workspace) #compile_time {
+    compilerBeginIntercept(w);
+    for true {
+        message := compilerWaitForMessage();
+        if message.Kind == .Complete {
+            failed := (cast(*MessageComplete) message).Failed;
+            print("%: %\n", getBuildOptions(w).OutputExecutableName, ifx failed then "failed" else "ok");
+            break;
+        }
+    }
+    compilerEndIntercept(w);
+}
