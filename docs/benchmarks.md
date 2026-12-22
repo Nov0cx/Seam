@@ -280,7 +280,9 @@ Notes:
 
 - `platform`: `HEAP` of the `Memory` module. Windows: `HeapAlloc` of the process heap and a zero fill. Linux: glibc `malloc` and `memset`.
 - `native`: `HEAP_NATIVE` of the `Heap` module.
-- `mimalloc`: mimalloc 2.2.4 (`mi_zalloc_aligned`, `mi_realloc_aligned`, `mi_free`), built from `src/static.c` with clang 23 `-O3 -DNDEBUG` as a shared library and loaded at run time.
+- `mimalloc`: mimalloc 2.2.4 (`mi_zalloc_aligned`, `mi_realloc_aligned`, `mi_free`), built from upstream `src/static.c` with clang 23 (`-O3 -DNDEBUG -DMI_SHARED_LIB -DMI_SHARED_LIB_EXPORT`, and `-DMI_WIN_NOREDIRECT` on Windows) as a shared library and loaded at run time.
+
+Each run of a workload is a child process of the benchmark. The time is the wall time of the workload in the child. The peak memory is that of the child process: `PeakPagefileUsage` of `GetProcessMemoryInfo` (committed bytes) on Windows, `VmHWM` of `/proc/self/status` (resident bytes) on Linux. It includes the start of the process (about 1 MiB) and, for `mimalloc`, the memory that mimalloc takes at its start (Windows: about 32 MiB committed).
 
 Workloads:
 
@@ -289,21 +291,58 @@ Workloads:
 - `threads`: each logical processor runs the workload of `single` with 2,000,000 replacements on its own blocks.
 - `producer-consumer`: 6 producer threads give 2,000,000 blocks each (sizes of `single`) through a ring to 6 consumer threads, which free them.
 - `large`: 20,000 blocks of 128 KiB to 4.1 MiB, each with a write at the start and at the end, and its free.
+- `resize`: 8 dynamic arrays of `s64` grow in turn with `arrayAdd`, each to a random count from 1 to 100,000 (the bit length of the count is uniform), then `arrayFree`; 100,000,000 elements in all.
+- `burst`: each logical processor allocates 1,000,000 blocks of 16 to 256 bytes, then frees all; 2 rounds.
+- `cross`: each logical processor has 1,024 slots. 1,000,000 times, a thread frees the block of a random slot of another thread and puts a new block (sizes of `single`) in a random own slot.
+- `larson`: 40 generations of one thread for each logical processor. Each thread gets the 1,000 blocks of a thread of the last generation and replaces random blocks 50,000 times (16 to 512 bytes).
+- `aligned`: the workload of `single` with 3,000,000 replacements and random alignments from 32 to 4,096.
 
-Host: AMD Ryzen 5 2600X (6 cores, 12 threads); Windows 10 and Ubuntu 24.04 in WSL 2 on the same machine. Release builds (`-release`) of the stage 1 compiler. Milliseconds, the fastest of 3 runs (2026-12-22).
+Host: AMD Ryzen 5 2600X (6 cores, 12 threads); Windows 10 and Ubuntu 24.04 in WSL 2 on the same machine. No Linux host without WSL was available. Release builds (`-release`) of the stage 1 compiler. Milliseconds: the median of 5 runs, with the fastest and the slowest run (2026-12-22).
 
 | Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `single` | 830 | 377 | 445 | 626 | 411 | 529 |
-| `pairs` | 1,329 | 455 | 343 | 372 | 303 | 374 |
-| `threads` | 2,626 | 2,095 | 2,455 | 2,553 | 2,201 | 2,562 |
-| `producer-consumer` | 1,604 | 555 | 412 | 2,170 | 590 | 523 |
-| `large` | 11,547 | 700 | 827 | 917 | 455 | 932 |
+| `single` | 942 (924-1,027) | 390 (374-396) | 477 (462-499) | 620 (588-668) | 406 (384-446) | 506 (490-525) |
+| `pairs` | 1,292 (1,277-1,324) | 382 (371-389) | 345 (342-371) | 361 (348-371) | 286 (274-292) | 347 (343-349) |
+| `threads` | 2,771 (2,749-2,895) | 2,181 (2,133-2,225) | 2,561 (2,545-2,625) | 2,447 (2,407-2,526) | 2,220 (2,195-2,346) | 2,667 (2,627-2,811) |
+| `producer-consumer` | 1,706 (1,675-1,876) | 581 (455-726) | 466 (418-563) | 2,831 (2,596-3,376) | 663 (556-780) | 614 (601-628) |
+| `large` | 9,267 (7,406-9,990) | 716 (708-719) | 840 (811-900) | 922 (905-997) | 398 (386-415) | 1,070 (939-1,197) |
+| `resize` | 687 (622-740) | 432 (418-444) | 214 (211-218) | 411 (396-458) | 576 (574-636) | 235 (220-319) |
+| `burst` | 2,450 (2,348-2,743) | 763 (720-808) | 689 (664-821) | 3,179 (2,845-4,322) | 698 (682-754) | 678 (641-775) |
+| `cross` | 1,319 (1,260-1,463) | 580 (562-605) | 948 (915-969) | 1,413 (1,373-1,445) | 666 (624-695) | 1,011 (1,004-1,038) |
+| `larson` | 545 (523-754) | 171 (168-193) | 151 (148-157) | 356 (352-383) | 255 (250-260) | 214 (209-214) |
+| `aligned` | 877 (860-987) | 392 (386-397) | 776 (755-820) | 977 (974-1,007) | 503 (477-621) | 906 (877-1,337) |
+
+Peak memory in MiB, the median of the 5 runs:
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 12 | 22 | 33 | 10 | 15 | 18 |
+| `pairs` | 1 | 1 | 33 | 2 | 2 | 4 |
+| `threads` | 94 | 235 | 161 | 96 | 130 | 132 |
+| `producer-consumer` | 12 | 101 | 226 | 13 | 26 | 52 |
+| `large` | 7 | 5 | 33 | 10 | 2 | 8 |
+| `resize` | 5 | 8 | 33 | 6 | 6 | 8 |
+| `burst` | 2,065 | 1,801 | 1,925 | 1,880 | 1,798 | 1,919 |
+| `cross` | 25 | 200 | 107 | 20 | 57 | 93 |
+| `larson` | 8 | 16 | 49 | 9 | 10 | 11 |
+| `aligned` | 16 | 34 | 33 | 13 | 24 | 22 |
+
+A real workload: `tools/bench/heap_compiler.sh` builds two optimized compilers from the committed source. In one of them, a script changes each `HEAP` of `compiler/` to `HEAP_NATIVE` and sets `HEAP_NATIVE` as `context.Allocator` around the driver. Each compiler builds `compiler/Build.sm` without the cache (a debug build of the compiler). Milliseconds and peak memory in MiB, the median of 5 runs, with the fastest and the slowest run:
+
+| Build | Windows `platform` | Windows `native` | Linux `platform` | Linux `native` |
+| --- | ---: | ---: | ---: | ---: |
+| `-jobs 1`, time | 3,252 (3,198-3,449) | 3,237 (3,152-3,553) | 5,274 (5,051-6,300) | 5,222 (4,979-6,035) |
+| `-jobs 1`, peak memory | 946 | 1,086 | 808 | 794 |
+| `-jobs 12`, time | 1,062 (1,017-1,144) | 1,065 (982-1,120) | 2,025 (1,985-3,026) | 2,133 (2,021-2,176) |
+| `-jobs 12`, peak memory | 1,093 | 1,275 | 873 | 857 |
 
 Notes:
 
-- `native` is faster than `platform` in each workload on both systems.
-- mimalloc is faster in `producer-consumer` on both systems and in `pairs` on Windows. A free from another thread pushes the block on one atomic list of the owning heap; the owner then finds the page of each block again.
+- `native` is faster than `platform` in each workload on both systems, except `resize` on Linux. glibc `realloc` moves a large block with `mremap` and does not copy it; `native` copies each block that cannot grow in place.
+- mimalloc is more than 5 percent faster than `native` in `pairs` (Windows), `producer-consumer` (both systems), `resize` (both systems), `burst` (Windows) and `larson` (both systems).
+- The spread of `producer-consumer` is large for `native` (455 to 726 ms on Windows, 556 to 780 ms on Linux). The consumer frees each block remotely; the time depends on how often the owner collects its list.
+- Peak memory of `native` is more than 10 percent above `platform` in `single`, `threads`, `producer-consumer`, `resize`, `cross`, `larson` and `aligned` (Windows), and in `single`, `threads`, `producer-consumer`, `cross`, `larson` and `aligned` (Linux). The largest differences are in `producer-consumer` and `cross` on Windows (101 and 200 MiB against 12 and 25 MiB): the blocks that other threads free wait in the list of the owner until its next allocation, and on Windows the peak counts committed slices that wait for the purge delay.
+- The compiler build with `native` has the same time on Windows. On Linux, `-jobs 12` is 5 percent slower (median). The peak memory is 15 to 17 percent higher on Windows and 2 percent lower on Linux.
 - Windows `platform` fills each large block with zeros; the other two get zero pages from the OS.
 
 Run:
@@ -312,9 +351,10 @@ Run:
 .\build\stage1\seam.exe build tools/bench/heap_bench.sm -release -o build/bench/heap_bench.exe
 copy <mimalloc>\mimalloc.dll build\bench\
 .\build\bench\heap_bench.exe
+bash tools/bench/heap_compiler.sh build/stage1/seam.exe build/bench/heap_bench.exe
 ```
 
-On Linux, put `libmimalloc.so` in a directory of `LD_LIBRARY_PATH`.
+`heap_bench <workload> ...` runs only the given workloads. On Linux, put `libmimalloc.so` in a directory of `LD_LIBRARY_PATH`, and give `heap_compiler.sh` a directory outside `/mnt` as the fourth argument in WSL.
 
 ## Reproducing
 

@@ -3,60 +3,178 @@
 // from the directory of the program or the current directory on Windows, libmimalloc.so from the
 // library path on Linux. Without it, the benchmark runs the other two.
 //
-//   seam build tools/bench/heap_bench.sm -o build/bench/heap_bench.exe
+// Each run of a workload is a child process of the program, so the peak memory is that of one
+// workload: PeakPagefileUsage (committed bytes) on Windows, VmHWM (resident bytes) on Linux.
+//
+//   seam build tools/bench/heap_bench.sm -release -o build/bench/heap_bench.exe
+//   heap_bench [workload ...]
+//   heap_bench --measure <runs> <program> [argument ...]
+//
+// --measure runs a program <runs> times and reports its wall time and peak memory. The arguments
+// are separated by spaces and have no quotes.
 
 #import "Core";
 #import "Heap";
 #import "Thread";
 Clock :: #import "Clock"(impl = "OS");
+Process :: #import "Process"(impl = "OS");
+Strings :: #import "Strings";
 
-RUNS :: 3;  // each result is the fastest of RUNS runs
+RUNS :: 5;
+
+WORKLOADS :: [10] string.["single", "pairs", "threads", "producer-consumer", "large", "resize", "burst", "cross", "larson", "aligned"];
+ALLOCATORS :: [3] string.["platform", "native", "mimalloc"];
 
 main :: () {
-    contenders: [3] Allocator;
-    names: [3] string;
-    contenders[0] = HEAP;         names[0] = "platform";
-    contenders[1] = HEAP_NATIVE;  names[1] = "native";
-    count := 2;
-    if loadMimalloc() {
-        contenders[2] = Allocator.{ mimallocProc, null };
-        names[2] = "mimalloc";
-        count = 3;
+    line := commandLine();
+    _, childArgs, isChild := Strings.cut(line, " --child ");
+    if isChild {
+        workloadText, allocatorText, _ := Strings.cut(Strings.trimSpace(childArgs), " ");
+        workload, ok1 := Strings.parseS64(workloadText);
+        allocator, ok2 := Strings.parseS64(Strings.trimSpace(allocatorText));
+        if !ok1 || !ok2  exitProcess(2);
+        runChild(workload, allocator);
+        return;
     }
-    threads := logicalProcessorCount();
-    if threads > MAX_THREADS  threads = MAX_THREADS;
-    print("% threads; milliseconds, the fastest of % runs\n", threads, RUNS);
-    print("%", formatRow("workload", names[0..<count]));
-    benchmarks :: [5] string.["single", "pairs", "threads", "producer-consumer", "large"];
-    for name, b: benchmarks {
-        row: [3] string;
+    _, measureArgs, isMeasure := Strings.cut(line, " --measure ");
+    if isMeasure {
+        measure(Strings.trimSpace(measureArgs));
+        return;
+    }
+
+    count := ifx loadMimalloc() then 3 else 2;
+    threads := benchThreads();
+    exe := executablePath();
+    print("% threads; milliseconds: median [fastest-slowest] of % runs; peak memory in MiB: median\n", threads, RUNS);
+    print("%", formatRow("workload", ALLOCATORS[0..<count], 22));
+    peakRows: [WORKLOADS.Count] string;
+    for name, w: WORKLOADS {
+        if !selected(line, name)  continue;
+        times: [3] string;
+        peaks: [3] string;
         for c: 0..<count {
-            best: s64 = -1;
-            for 0..<RUNS {
-                start := Clock.now();
-                if b == {
-                    case 0; single(contenders[c]);
-                    case 1; pairs(contenders[c]);
-                    case 2; manyThreads(contenders[c], threads);
-                    case 3; producerConsumer(contenders[c], threads / 2);
-                    case 4; large(contenders[c]);
+            ms: [RUNS] s64;
+            mib: [RUNS] s64;
+            for r: 0..<RUNS {
+                args := [4] string.[exe, "--child", tprint("%", w), tprint("%", c)];
+                result := Process.run(args[0..<4], TEMP);
+                elapsed, peak, ok := parseChild(result.Output);
+                if !result.Started || result.ExitCode != 0 || !ok {
+                    print("% % failed (exit %): %\n", name, ALLOCATORS[c], result.ExitCode, result.Output);
+                    exitProcess(1);
                 }
-                elapsed := Clock.now() - start;
-                if best < 0 || elapsed < best  best = elapsed;
+                ms[r] = elapsed / 1_000_000;
+                mib[r] = (peak + MiB / 2) / MiB;
             }
-            row[c] = tprint("%", best / 1_000_000);
+            sortS64(ms[0..<RUNS]);
+            sortS64(mib[0..<RUNS]);
+            times[c] = tprint("% [%-%]", ms[RUNS / 2], ms[0], ms[RUNS - 1]);
+            peaks[c] = tprint("%", mib[RUNS / 2]);
         }
-        print("%", formatRow(name, row[0..<count]));
+        print("%", formatRow(name, times[0..<count], 22));
+        peakRows[w] = formatRow(name, peaks[0..<count], 12);
+    }
+    print("\npeak memory (MiB)\n");
+    print("%", formatRow("workload", ALLOCATORS[0..<count], 12));
+    for peakRows  print("%", it);
+}
+
+// The workload names on the command line select workloads; none selects all.
+selected :: (line: string, name: string) -> bool {
+    any := false;
+    rest := line;
+    // The first word is the program.
+    _, rest, _ = Strings.cut(Strings.trimSpace(rest), " ");
+    for rest.Count > 0 {
+        word: string;
+        word, rest, _ = Strings.cut(Strings.trimSpace(rest), " ");
+        if word.Count == 0  continue;
+        any = true;
+        if word == name  return true;
+    }
+    return !any;
+}
+
+runChild :: (workload: s64, allocator: s64) {
+    a := HEAP;
+    if allocator == 1  a = HEAP_NATIVE;
+    if allocator == 2 {
+        if !loadMimalloc()  exitProcess(3);
+        a = Allocator.{ mimallocProc, null };
+    }
+    threads := benchThreads();
+    start := Clock.now();
+    if workload == {
+        case 0; single(a);
+        case 1; pairs(a);
+        case 2; manyThreads(a, threads);
+        case 3; producerConsumer(a, threads / 2);
+        case 4; large(a);
+        case 5; resize(a);
+        case 6; burst(a, threads);
+        case 7; cross(a, threads);
+        case 8; larson(a, threads);
+        case 9; aligned(a);
+    }
+    elapsed := Clock.now() - start;
+    print("% %\n", elapsed, peakMemory());
+}
+
+measure :: (args: string) {
+    runsText, command, _ := Strings.cut(args, " ");
+    runs, ok := Strings.parseS64(runsText);
+    if !ok || runs < 1 || runs > 64 || command.Count == 0 {
+        print("usage: heap_bench --measure <runs> <program> [argument ...]\n");
+        exitProcess(2);
+    }
+    ms: [64] s64;
+    mib: [64] s64;
+    for r: 0..<runs {
+        start := Clock.now();
+        peak, exitCode := runMeasured(command);
+        if exitCode != 0 {
+            print("the program failed (exit %)\n", exitCode);
+            exitProcess(1);
+        }
+        ms[r] = (Clock.now() - start) / 1_000_000;
+        mib[r] = (peak + MiB / 2) / MiB;
+    }
+    sortS64(ms[0..<runs]);
+    sortS64(mib[0..<runs]);
+    print("milliseconds: % [%-%]; peak memory: % MiB [%-%]; % runs\n", ms[runs / 2], ms[0], ms[runs - 1], mib[runs / 2], mib[0], mib[runs - 1], runs);
+}
+
+parseChild :: (output: string) -> elapsed: s64, peak: s64, ok: bool {
+    first, second, _ := Strings.cut(Strings.trimSpace(output), " ");
+    elapsed, ok1 := Strings.parseS64(first);
+    peak, ok2 := Strings.parseS64(Strings.trimSpace(second));
+    return elapsed, peak, ok1 && ok2;
+}
+
+sortS64 :: (values: [] s64) {
+    for i: 1..<values.Count {
+        v := values[i];
+        j := i;
+        for j > 0 && values[j - 1] > v {
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        values[j] = v;
     }
 }
 
-formatRow :: (first: string, cells: [] string) -> string {
+benchThreads :: () -> s64 {
+    threads := logicalProcessorCount();
+    return ifx threads > MAX_THREADS then MAX_THREADS else threads;
+}
+
+formatRow :: (first: string, cells: [] string, width: s64) -> string {
     b: StringBuilder;
     builderInit(*b, 128, TEMP);
     builderAppend(*b, first);
     for 0..<20 - first.Count  builderAppend(*b, " ");
     for cells {
-        for 0..<12 - it.Count  builderAppend(*b, " ");
+        for 0..<width - it.Count  builderAppend(*b, " ");
         builderAppend(*b, it);
     }
     builderAppend(*b, "\n");
@@ -85,14 +203,17 @@ randomSize :: (state: *u64) -> s64 {
     return 4096 + cast(s64) ((r >> 8) % 61441);
 }
 
-// Replaces random blocks of a set of SLOTS live blocks; each block gets a write.
-churn :: (a: Allocator, operations: s64, seed: u64) {
+// Replaces random blocks of a set of SLOTS live blocks; each block gets a write. alignment 0 gives
+// random alignments from 32 to 4,096.
+churn :: (a: Allocator, operations: s64, seed: u64, alignment: s64 = 16) {
     slots: [SLOTS] *u8;
     state := seed;
     for i: 0..<operations {
         slot := cast(s64) (next(*state) % SLOTS);
         free(slots[slot], allocator = a);
-        p := cast(*u8) alloc(randomSize(*state), allocator = a);
+        align := alignment;
+        if align == 0  align = 32 << cast(s64) (next(*state) % 8);
+        p := cast(*u8) alloc(randomSize(*state), align, allocator = a);
         p.* = cast(u8) i;
         slots[slot] = p;
     }
@@ -101,6 +222,10 @@ churn :: (a: Allocator, operations: s64, seed: u64) {
 
 single :: (a: Allocator) {
     churn(a, 5_000_000, 0x9E37_79B9_7F4A_7C15);
+}
+
+aligned :: (a: Allocator) {
+    churn(a, 3_000_000, 0x9E37_79B9_7F4A_7C15, 0);
 }
 
 // An allocation and its free right after, of one size.
@@ -124,6 +249,35 @@ large :: (a: Allocator) {
     }
 }
 
+RESIZE_ARRAYS   :: 8;
+RESIZE_ELEMENTS :: 100_000_000;
+
+// RESIZE_ARRAYS dynamic arrays grow in turn with arrayAdd, each to a random count from 1 to 100,000
+// (the bit length of the count is uniform), then start again.
+resize :: (a: Allocator) {
+    arrays: [RESIZE_ARRAYS] [..] s64;
+    targets: [RESIZE_ARRAYS] s64;
+    state: u64 = 0x2545_F491_4F6C_DD1D;
+    for i: 0..<RESIZE_ARRAYS  arrays[i].Allocator = a;
+    for * targets  it.* = resizeTarget(*state);
+    for i: 0..<RESIZE_ELEMENTS {
+        k := i % RESIZE_ARRAYS;
+        arrayAdd(*arrays[k], i);
+        if arrays[k].Count >= targets[k] {
+            arrayFree(*arrays[k]);
+            targets[k] = resizeTarget(*state);
+        }
+    }
+    for * arrays  arrayFree(it);
+}
+
+resizeTarget :: (state: *u64) -> s64 {
+    r := next(state);
+    bits := r % 17;
+    target := 1 + cast(s64) ((r >> 8) % ((cast(u64) 1) << bits));
+    return ifx target > 100_000 then 100_000 else target;
+}
+
 ThreadWork :: struct {
     A:    Allocator;
     Seed: u64;
@@ -143,6 +297,123 @@ manyThreads :: (a: Allocator, count: s64) {
         threadStart(*threads[i], churnThread, *work[i]);
     }
     for i: 0..<count  threadJoin(*threads[i]);
+}
+
+BURST_BLOCKS :: 1_000_000;
+BURST_ROUNDS :: 2;
+
+// Each thread allocates BURST_BLOCKS blocks of 16 to 256 bytes, then frees all, BURST_ROUNDS times.
+burstThread :: (data: *void) {
+    w := cast(*ThreadWork) data;
+    state := w.Seed;
+    blocks := newArray(BURST_BLOCKS, *u8, w.A);
+    for 0..<BURST_ROUNDS {
+        for i: 0..<BURST_BLOCKS {
+            p := cast(*u8) alloc(16 + cast(s64) (next(*state) % 241), allocator = w.A);
+            p.* = cast(u8) i;
+            blocks[i] = p;
+        }
+        for blocks  free(it, allocator = w.A);
+    }
+    free(blocks.Data, allocator = w.A);
+}
+
+burst :: (a: Allocator, count: s64) {
+    threads: [MAX_THREADS] Thread;
+    work: [MAX_THREADS] ThreadWork;
+    for i: 0..<count {
+        work[i] = .{ a, 0x9E37_79B9_7F4A_7C15 + cast(u64) i * 7919 };
+        threadStart(*threads[i], burstThread, *work[i]);
+    }
+    for i: 0..<count  threadJoin(*threads[i]);
+}
+
+CROSS_SLOTS      :: 1024;  // the slots of each thread
+CROSS_OPERATIONS :: 1_000_000;
+
+CrossShared :: struct {
+    A:       Allocator;
+    Threads: s64;
+    Slots:   [] *u8;  // CROSS_SLOTS for each thread; only the thread of a slot puts a block in it
+}
+
+CrossWork :: struct {
+    Shared: *CrossShared;
+    Index:  s64;
+    Seed:   u64;
+}
+
+// Each operation frees a random block of another thread and puts a new block in a random own slot.
+crossThread :: (data: *void) {
+    w := cast(*CrossWork) data;
+    s := w.Shared;
+    state := w.Seed;
+    for i: 0..<CROSS_OPERATIONS {
+        r := next(*state);
+        other := (w.Index + 1 + cast(s64) (r % cast(u64) (s.Threads - 1))) % s.Threads;
+        slot := other * CROSS_SLOTS + cast(s64) ((r >> 16) % CROSS_SLOTS);
+        old := atomicExchange(*s.Slots[slot], null, .AcqRel);
+        if old != null  free(old, allocator = s.A);
+        p := cast(*u8) alloc(randomSize(*state), allocator = s.A);
+        p.* = cast(u8) i;
+        own := w.Index * CROSS_SLOTS + cast(s64) ((r >> 32) % CROSS_SLOTS);
+        old = atomicExchange(*s.Slots[own], p, .AcqRel);
+        if old != null  free(old, allocator = s.A);
+    }
+}
+
+cross :: (a: Allocator, count: s64) {
+    n := ifx count > 1 then count else 2;
+    shared := CrossShared.{ a, n, newArray(n * CROSS_SLOTS, *u8) };
+    defer free(shared.Slots.Data);
+    threads: [MAX_THREADS] Thread;
+    work: [MAX_THREADS] CrossWork;
+    for i: 0..<n {
+        work[i] = .{ *shared, i, 0x9E37_79B9_7F4A_7C15 + cast(u64) i * 7919 };
+        threadStart(*threads[i], crossThread, *work[i]);
+    }
+    for i: 0..<n  threadJoin(*threads[i]);
+    for shared.Slots  free(it, allocator = a);
+}
+
+LARSON_GENERATIONS :: 40;
+LARSON_BLOCKS      :: 1000;
+LARSON_ROUNDS      :: 50_000;
+
+LarsonWork :: struct {
+    A:      Allocator;
+    Seed:   u64;
+    Blocks: [LARSON_BLOCKS] *u8;
+}
+
+// Replaces random blocks of the set that the thread of the last generation left.
+larsonThread :: (data: *void) {
+    w := cast(*LarsonWork) data;
+    state := w.Seed;
+    for i: 0..<LARSON_ROUNDS {
+        slot := cast(s64) (next(*state) % LARSON_BLOCKS);
+        free(w.Blocks[slot], allocator = w.A);
+        p := cast(*u8) alloc(16 + cast(s64) (next(*state) % 497), allocator = w.A);
+        p.* = cast(u8) i;
+        w.Blocks[slot] = p;
+    }
+    w.Seed = state;
+}
+
+// Generations of threads: each thread gives its blocks to a thread of the next generation.
+larson :: (a: Allocator, count: s64) {
+    work := newArray(count, LarsonWork);
+    defer free(work.Data);
+    for i: 0..<count {
+        work[i].A = a;
+        work[i].Seed = 0x9E37_79B9_7F4A_7C15 + cast(u64) i * 7919;
+    }
+    threads: [MAX_THREADS] Thread;
+    for 0..<LARSON_GENERATIONS {
+        for i: 0..<count  threadStart(*threads[i], larsonThread, *work[i]);
+        for i: 0..<count  threadJoin(*threads[i]);
+    }
+    for * work  for it.Blocks  free(it, allocator = a);
 }
 
 RING :: 1024;
@@ -200,7 +471,7 @@ producerConsumer :: (a: Allocator, pairCount: s64) {
 
 ZallocProc  :: #type (size: u64, alignment: u64) -> *void #c_call;
 ReallocProc :: #type (p: *void, size: u64, alignment: u64) -> *void #c_call;
-FreeProc           :: #type (p: *void) #c_call;
+FreeProc    :: #type (p: *void) #c_call;
 
 miZallocAligned:  ZallocProc;
 miReallocAligned: ReallocProc;
@@ -230,10 +501,66 @@ symbol :: ($T: Type, address: *void) -> T {
     return (cast(*T) *address).*;
 }
 
+// The length of a C string.
+cLength :: (s: *u8) -> s64 {
+    n := 0;
+    for s[n] != 0  n += 1;
+    return n;
+}
+
 #if OS == .Windows {
     KERNEL32 :: #system_library "kernel32";
-    LoadLibraryA   :: (name: *u8) -> *void #foreign KERNEL32;
-    GetProcAddress :: (library: *void, name: *u8) -> *void #foreign KERNEL32;
+    LoadLibraryA       :: (name: *u8) -> *void #foreign KERNEL32;
+    GetProcAddress     :: (library: *void, name: *u8) -> *void #foreign KERNEL32;
+    GetCommandLineA    :: () -> *u8 #foreign KERNEL32;
+    GetModuleFileNameA :: (module: *void, name: *u8, size: u32) -> u32 #foreign KERNEL32;
+    GetCurrentProcess  :: () -> *void #foreign KERNEL32;
+    K32GetProcessMemoryInfo :: (process: *void, counters: *ProcessMemoryCounters, size: u32) -> s32 #foreign KERNEL32;
+    CreateProcessA      :: (application: *u8, commandLine: *u8, processSecurity: *void, threadSecurity: *void, inheritHandles: s32, flags: u32, environment: *void, directory: *u8, startup: *StartupInfo, info: *ProcessInformation) -> s32 #foreign KERNEL32;
+    WaitForSingleObject :: (handle: *void, milliseconds: u32) -> u32 #foreign KERNEL32;
+    GetExitCodeProcess  :: (process: *void, code: *u32) -> s32 #foreign KERNEL32;
+    CloseHandle         :: (handle: *void) -> s32 #foreign KERNEL32;
+
+    StartupInfo :: struct {
+        Size:          u32;
+        Reserved:      *u8;
+        Desktop:       *u8;
+        Title:         *u8;
+        X:             u32;
+        Y:             u32;
+        XSize:         u32;
+        YSize:         u32;
+        XCountChars:   u32;
+        YCountChars:   u32;
+        FillAttribute: u32;
+        Flags:         u32;
+        ShowWindow:    u16;
+        Reserved2Size: u16;
+        Reserved2:     *u8;
+        StdInput:      *void;
+        StdOutput:     *void;
+        StdError:      *void;
+    }
+
+    ProcessInformation :: struct {
+        Process:   *void;
+        Thread:    *void;
+        ProcessId: u32;
+        ThreadId:  u32;
+    }
+
+    ProcessMemoryCounters :: struct {
+        Cb:                         u32;
+        PageFaultCount:             u32;
+        PeakWorkingSetSize:         u64;
+        WorkingSetSize:             u64;
+        QuotaPeakPagedPoolUsage:    u64;
+        QuotaPagedPoolUsage:        u64;
+        QuotaPeakNonPagedPoolUsage: u64;
+        QuotaNonPagedPoolUsage:     u64;
+        PagefileUsage:              u64;
+        PeakPagefileUsage:          u64;
+    }
 
     loadMimalloc :: () -> bool {
         library := LoadLibraryA("mimalloc.dll\x00".Data);
@@ -243,11 +570,60 @@ symbol :: ($T: Type, address: *void) -> T {
         miFree           = symbol(FreeProc, GetProcAddress(library, "mi_free\x00".Data));
         return miZallocAligned != null && miReallocAligned != null && miFree != null;
     }
+
+    commandLine :: () -> string {
+        line := GetCommandLineA();
+        return cast(string) line[0..<cLength(line)];
+    }
+
+    executablePath :: () -> string {
+        buffer := newArray(4096, u8, TEMP);
+        n := GetModuleFileNameA(null, buffer.Data, 4096);
+        return cast(string) buffer[0..<cast(s64) n];
+    }
+
+    // The peak of the committed bytes of a process.
+    peakMemory :: (process := GetCurrentProcess()) -> s64 {
+        counters: ProcessMemoryCounters;
+        counters.Cb = cast(u32) sizeOf(ProcessMemoryCounters);
+        K32GetProcessMemoryInfo(process, *counters, counters.Cb);
+        return cast(s64) counters.PeakPagefileUsage;
+    }
+
+    // Runs a command line and waits for it. Returns the peak memory and the exit code.
+    runMeasured :: (command: string) -> peak: s64, exitCode: s32 {
+        startup: StartupInfo;
+        startup.Size = cast(u32) sizeOf(StartupInfo);
+        info: ProcessInformation;
+        if CreateProcessA(null, tempCString(command), null, null, 0, 0, null, null, *startup, *info) == 0  return 0, -1;
+        WaitForSingleObject(info.Process, 0xFFFF_FFFF);
+        code: u32;
+        GetExitCodeProcess(info.Process, *code);
+        peak := peakMemory(info.Process);
+        CloseHandle(info.Thread);
+        CloseHandle(info.Process);
+        return peak, cast(s32) code;
+    }
 } else {
     LIBC :: #system_library "libc";
     RTLD_NOW :: 2;
     dlopen :: (name: *u8, flags: s32) -> *void #foreign LIBC;
     dlsym  :: (library: *void, name: *u8) -> *void #foreign LIBC;
+    open   :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC #c_variadic;
+    read   :: (fd: s32, buffer: *u8, count: u64) -> s64 #foreign LIBC;
+    close  :: (fd: s32) -> s32 #foreign LIBC;
+    fork   :: () -> s32 #foreign LIBC;
+    execvp :: (file: *u8, argv: **u8) -> s32 #foreign LIBC;
+    wait4  :: (pid: s32, status: *s32, options: s32, usage: *ResourceUsage) -> s32 #foreign LIBC;
+    _exit  :: (code: s32) #foreign LIBC;
+
+    // struct rusage; MaxResident is in KiB.
+    ResourceUsage :: struct {
+        UserTime:    [2] s64;
+        SystemTime:  [2] s64;
+        MaxResident: s64;
+        Other:       [13] s64;
+    }
 
     loadMimalloc :: () -> bool {
         library := dlopen("libmimalloc.so\x00".Data, RTLD_NOW);
@@ -256,5 +632,65 @@ symbol :: ($T: Type, address: *void) -> T {
         miReallocAligned = symbol(ReallocProc, dlsym(library, "mi_realloc_aligned\x00".Data));
         miFree           = symbol(FreeProc, dlsym(library, "mi_free\x00".Data));
         return miZallocAligned != null && miReallocAligned != null && miFree != null;
+    }
+
+    // The contents of a file of /proc.
+    readProcFile :: (path: string) -> string {
+        fd := open(tempCString(path), 0);
+        if fd < 0  return "";
+        defer close(fd);
+        buffer := newArray(65536, u8, TEMP);
+        n: s64 = 0;
+        for n < buffer.Count {
+            got := read(fd, buffer.Data + n, cast(u64) (buffer.Count - n));
+            if got <= 0  break;
+            n += got;
+        }
+        return cast(string) buffer[0..<n];
+    }
+
+    // The arguments with spaces between them.
+    commandLine :: () -> string {
+        raw := readProcFile("/proc/self/cmdline");
+        bytes := cast([] u8) raw;
+        for * bytes  if it.* == 0  it.* = 32;
+        return raw;
+    }
+
+    executablePath :: () -> string {
+        return "/proc/self/exe";
+    }
+
+    // Runs a command and waits for it. Returns the peak memory and the exit code.
+    runMeasured :: (command: string) -> peak: s64, exitCode: s32 {
+        argv: [..] *u8;
+        argv.Allocator = TEMP;
+        rest := command;
+        for rest.Count > 0 {
+            word: string;
+            word, rest, _ = Strings.cut(Strings.trimSpace(rest), " ");
+            if word.Count > 0  arrayAdd(*argv, tempCString(word));
+        }
+        arrayAdd(*argv, null);
+        pid := fork();
+        if pid < 0  return 0, -1;
+        if pid == 0 {
+            execvp(argv[0], argv.Data);
+            _exit(127);
+        }
+        status: s32;
+        usage: ResourceUsage;
+        wait4(pid, *status, 0, *usage);
+        code := ifx status & 0x7F == 0 then (status >> 8) & 0xFF else 128 + (status & 0x7F);
+        return usage.MaxResident * 1024, code;
+    }
+
+    // The peak of the resident bytes of the process.
+    peakMemory :: () -> s64 {
+        _, rest, found := Strings.cut(readProcFile("/proc/self/status"), "VmHWM:");
+        if !found  return 0;
+        number, _, _ := Strings.cut(Strings.trimSpace(rest), " ");
+        kib, _ := Strings.parseS64(number);
+        return kib * 1024;
     }
 }

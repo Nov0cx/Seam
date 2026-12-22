@@ -430,12 +430,13 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 - [x] Benchmarks against the platform `malloc` and `mimalloc` on Windows and Linux: single thread, many threads, producer and consumer threads (`tools/bench/heap_bench.sm`, `docs/benchmarks.md`, "Heap allocators")
   - `HEAP_NATIVE` is faster than the platform heap in each workload on both systems. mimalloc is faster in `producer-consumer` on both systems and in `pairs` on Windows
 - [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms. The steps below lead to the switch; do them in this order. The exit criteria are in the last step
-  - [ ] Measure: extend `tools/bench/heap_bench.sm` before a change to the allocator
+  - [x] Measure: extend `tools/bench/heap_bench.sm` before a change to the allocator
     - Report the median and the spread of 5 runs, not only the fastest run
     - Report the peak committed memory of each workload (`GetProcessMemoryInfo` `PeakPagefileUsage` on Windows, `VmHWM` of `/proc/self/status` on Linux), next to the time
     - Add workloads: `resize` (dynamic arrays that grow with `arrayAdd` to 1 to 100,000 elements), `burst` (all threads allocate 1,000,000 blocks, then free all; shows the release of memory), `cross` (each thread frees random blocks of all other threads), `larson` (threads hand their blocks to the next thread that starts), `aligned` (alignments 32 to 4,096)
     - Add a real workload: a build of the compiler (`compiler/Build.sm`, `-jobs 1` and `-jobs 12`) with `HEAP_NATIVE` as `context.Allocator` against `HEAP`: wall time and peak memory
     - Run Linux on a host without WSL too when one is available; write the host in `docs/benchmarks.md`
+    - Done: each run is a child process (median and spread of 5 runs, peak memory of the workload); the new workloads; `heap_bench --measure` and `tools/bench/heap_compiler.sh` for the compiler build. No Linux host without WSL was available: run it when one is. Results in `docs/benchmarks.md`, "Heap allocators": `native` is slower than `platform` in `resize` on Linux; mimalloc is more than 5 percent faster in `pairs`, `producer-consumer`, `resize`, `burst` and `larson`; the peak memory of `native` is far above `platform` in `producer-consumer` and `cross`; the compiler build has the same time (Linux `-jobs 12`: 5 percent slower) and 15 percent more peak memory on Windows
   - [ ] Speed: remote free
     - Each page gets its own atomic list of blocks that other threads freed (`ThreadFree`), so the owner does not find the page of each block again. A page with remote frees goes on a list of the heap one time (a flag in the low bits of `ThreadFree`, as in mimalloc's delayed free), so the allocation path still reads one word to know that there is work
     - The owner takes the list of a page when the page has no local free blocks, not at each allocation
