@@ -395,10 +395,10 @@ Bottlenecks (2026-12-16, `perf` on Linux with a release compiler with debug info
   - [x] Compact frames (`compiler/modules/VM/frame.sm`): registers, temporaries and aggregate values that are not live at the same time share frame offsets. Stack slots keep their bytes, because code can hold their address
   - [x] Fold constant `FieldAddr` and `IndexAddr` offsets into `LoadU8..Load64` and `Store8..Store64`
   - [x] Coalesce redundant slot `Mov` instructions (a value is named in its slot or made in it; a `Mov` of a register to itself is removed), fused compare and branch (`BrLtS64`, `BrLeS64`, `BrEqI`, `BrNeI` and others, also with an immediate) and `AddImm64`, `SubImm64`
-- [ ] Speed up VM dispatch and hot operations (`compiler/modules/VM/exec.sm`, `machine.sm`):
-  - [ ] Benchmark direct-threaded bytecode (pre-resolved handler pointers in the instruction stream) against the current table-indexed `#tail` dispatch and adopt the faster form
-  - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments
-  - [ ] Add VM builtin fast paths for hot byte loops (`copyBytes`, `zeroBytes`, `compareBytes`)
+- [x] Speed up VM dispatch and hot operations (`compiler/modules/VM/exec.sm`, `machine.sm`):
+  - [x] Direct-threaded bytecode: `threadCode` replaces each opcode by the 32-bit distance of its handler from `handlerBase`. It is faster than the table-indexed `#tail` dispatch, and not slower than 64-bit handler pointers in the instruction stream, which need one more word for each instruction (`docs/benchmarks.md`, "Direct-threaded VM dispatch")
+  - [x] One read of the address in `hStore8..hStore64`. The slow paths of the hot handlers are `#tail` calls, so the fast paths have no stack frame, and the hot fields of `Machine` are together. `Budget` stays in `Machine`: a VM without the step count is not faster, so a handler argument for it cannot help
+  - [x] VM builtins for `copyBytes`, `copyMemory`, `zeroBytes` and `zeroMemory`. There is no `compareBytes` procedure in `Memory`: the string compares (`EqStr`, `NeStr`, `LtStr`, `LeStr`) read 8 bytes at a time
 - [ ] Profile the `Core` formatter in the VM (`fnvText` in `run-heavy`: 4 µs for each `tprint`) and remove the most expensive steps
 
 ## Stage F: Language phase 6 and standard modules

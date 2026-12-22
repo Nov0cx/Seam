@@ -214,6 +214,37 @@ Notes:
 - `run-many`: the layout adds about 3 ms to the lowering to bytecode.
 - A recursion with a depth of 900 and a struct parameter is about 4 percent faster (220 to 212 ms). The runs differ by more than that.
 
+## Direct-threaded VM dispatch
+
+The opcode word of an instruction is the distance to its handler, the fast paths of the handlers have no stack frame, and the VM runs the byte procedures of `Memory` itself (`docs/plan.md`, "Speed up VM dispatch and hot operations").
+
+- Host: Linux x64, Intel Core i5-6500, LLVM 23.1.8
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), `-jobs 1 -no-cache`, median of 7 runs (`run-heavy`: 15)
+- The programs of both compilers give the same output, and both compilers build the same bytes of the release compiler
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 745.3 | 24.6 |
+| `run-many` | after | 742.7 | 25.7 |
+| `run-heavy` | before | 617.6 | 486.4 |
+| `run-heavy` | after | 565.3 | 436.0 |
+
+The dispatch forms, with the `#run` time of each part of `run-heavy` in a program of its own (other sizes for `sieveCount`, `fib` and `mandelbrot`), minimum of 9 runs in ms. `Table`, `Pointer` and `Distance` have the same handlers without stack frames; `Distance` is this change and also has the byte builtins and the new field order:
+
+| Part | Before | Table | Pointer (64-bit) | Distance (32-bit) |
+| --- | ---: | ---: | ---: | ---: |
+| `sieveCount(4000000)` | 220.8 | 218.1 | 189.6 | 197.5 |
+| `fib(29)` | 39.8 | 36.2 | 35.7 | 37.6 |
+| `sortChecksum(200000)` | 136.6 | 129.3 | 125.9 | 124.9 |
+| `mandelbrot(250, 200)` | 91.5 | 91.4 | 83.0 | 76.9 |
+| `fnvText(100000)` | 158.7 | 146.0 | 140.3 | 135.5 |
+| 2,000 copies, zeroes and compares of up to 4 KiB | 11.2 | 11.1 | 9.1 | 0.8 |
+
+Notes:
+
+- The medians of the runs differ by up to 5 percent from one measurement to the next. The difference between `Pointer` and `Distance` is not larger than that, except for `mandelbrot`.
+- Before, `copyBytes` and `zeroBytes` were C calls through libffi, and `copyMemory` and `zeroMemory` byte loops in the VM. A `#run` that calls them has no C call now, so its result can be in the `#run` cache.
+
 ## Reproducing
 
 With Thor:
