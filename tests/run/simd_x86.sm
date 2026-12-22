@@ -1,0 +1,56 @@
+// suite: llvm-only
+// Target x86-64 SIMD intrinsics, #target_features and runtime cpuHasFeature dispatch.
+
+#import "Core";
+Simd :: #import "Simd";
+#if ARCH == .X86_64  X86 :: #import "SimdX86";
+
+dotAvx2Fma :: (a: *f32, b: *f32) -> f32 #target_features("avx2", "fma") {
+    va := X86.loaduPs256(a);
+    vb := X86.loaduPs256(b);
+    zero := cast(#simd [8] f32) 0.0;
+    prod := X86.fmaddPs256(va, vb, zero);
+    return Simd.reduceAdd(prod);
+}
+
+dotSse41 :: (a: *f32, b: *f32) -> f32 #target_features("sse4.1") {
+    va := X86.loaduPs(a);
+    vb := X86.loaduPs(b);
+    dp := X86.dpPs(va, vb, 0xFF);
+    return dp[0];
+}
+
+main :: () {
+    // Baseline SSE2 intrinsics always work on x86-64.
+    a := X86.M128.{ 1.0, 2.0, 3.0, 4.0 };
+    b := X86.M128.{ 5.0, 6.0, 7.0, 8.0 };
+    sum := X86.addPs(a, b);
+    mm  := X86.movemaskPs(#simd [4] f32.{ -1.0, 1.0, -2.0, 3.0 });
+    iv  := X86.addEpi32(X86.M128i.{ 10, 20, 30, 40 }, X86.M128i.{ 1, 2, 3, 4 });
+    sh  := X86.shuffleEpi32(iv, 0b00_01_10_11);
+    sse2Ok := sum[0] == 6.0 && sum[3] == 12.0 && mm == 0b0101
+        && iv[0] == 11 && iv[3] == 44 && sh[0] == 44 && sh[3] == 11;
+    print("sse2: %\n", sse2Ok);
+
+    // Runtime feature dispatch with #target_features.
+    xs: [8] f32 = .[ 1, 2, 3, 4, 5, 6, 7, 8 ];
+    ys: [8] f32 = .[ 2, 2, 2, 2, 2, 2, 2, 2 ];
+    dot8: f32 = 0.0;
+    if Simd.cpuHasFeature(.AVX2) && Simd.cpuHasFeature(.FMA) {
+        dot8 = dotAvx2Fma(*xs[0], *ys[0]);
+    } else {
+        for i: 0..<8  dot8 += xs[i] * ys[i];
+    }
+    dot4: f32 = 0.0;
+    if Simd.cpuHasFeature(.SSE4_1) {
+        dot4 = dotSse41(*xs[0], *ys[0]);
+    } else {
+        for i: 0..<4  dot4 += xs[i] * ys[i];
+    }
+    print("dispatch: %\n", dot8 == 72.0 && dot4 == 20.0);
+}
+
+/* expected
+sse2: true
+dispatch: true
+*/

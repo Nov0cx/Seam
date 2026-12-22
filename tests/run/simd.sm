@@ -1,0 +1,173 @@
+// Portable SIMD vector types, swizzles, operators, Simd intrinsics and #run evaluation.
+
+#import "Core";
+Simd :: #import "Simd";
+
+#assert sizeOf(#simd [2] f32) == 8  && alignOf(#simd [2] f32) == 8;
+#assert sizeOf(#simd [4] f32) == 16 && alignOf(#simd [4] f32) == 16;
+#assert sizeOf(#simd [8] f32) == 32 && alignOf(#simd [8] f32) == 32;
+#assert sizeOf(#simd [16] f32) == 64 && alignOf(#simd [16] f32) == 64;
+#assert sizeOf(#simd [16] u8) == 16 && alignOf(#simd [16] u8) == 16;
+#assert ARCH == .X86_64;
+#assert (CPU_FEATURES & .SSE2) != 0;
+
+COMPTIME_SUM :: #run -> f32 {
+    a := #simd [4] f32.{ 1.0, 2.0, 3.0, 4.0 };
+    b := a * 2.0 + #simd [4] f32.{ 0.5, 0.5, 0.5, 0.5 };
+    m := b > 4.0;
+    c := Simd.select(m, b, a);
+    return Simd.reduceAdd(c);
+};
+
+addVec4 :: (a: #simd [4] f32, b: #simd [4] f32) -> #simd [4] f32 {
+    return a + b;
+}
+
+scaleVec8 :: (a: #simd [8] f32, s: f32) -> #simd [8] f32 {
+    return a * cast(#simd [8] f32) s;
+}
+
+main :: () {
+    // 1. Construction, partial literal, broadcast, arithmetic, untyped constant broadcast.
+    a := #simd [4] f32.{ 1.0, 2.0, 3.0, 4.0 };
+    p := #simd [4] f32.{ 10.0, 20.0 };
+    b := a * 2.0 + 0.5;
+    sVal: f32 = 3.0;
+    sp1: #simd [4] f32 = Simd.splat(sVal);
+    sp2 := Simd.splat(#simd [4] f32, sVal);
+    sp3 := cast(#simd [4] f32) sVal;
+    arithOk := p[0] == 10.0 && p[1] == 20.0 && p[2] == 0.0 && p[3] == 0.0
+        && b[0] == 2.5 && b[1] == 4.5 && b[2] == 6.5 && b[3] == 8.5
+        && sp1[3] == 3.0 && sp2[2] == 3.0 && sp3[1] == 3.0
+        && (-a)[2] == -3.0;
+    print("arith: %\n", arithOk);
+
+    // 2. Lane indexing (read, write, dynamic index, compound assign).
+    v := #simd [4] s32.{ 10, 20, 30, 40 };
+    idx: s64 = 2;
+    v[idx] = 35;
+    v[1] += 5;
+    v *= 2;
+    laneOk := v[0] == 20 && v[1] == 50 && v[2] == 70 && v[3] == 80;
+    print("lanes: %\n", laneOk);
+
+    // 3. Swizzles (XYZW, RGBA, multi-lane read, single & multi-lane write).
+    w := #simd [4] f32.{ 1.0, 2.0, 3.0, 4.0 };
+    xy := w.XY;
+    rev := w.ZYXW;
+    xxxx := w.XXXX;
+    rgbaOk := w.R == 1.0 && w.G == 2.0 && w.B == 3.0 && w.A == 4.0;
+    w.X = 9.0;
+    w.ZW = #simd [2] f32.{ 30.0, 40.0 };
+    w.XY += 1.0;
+    swizOk := rgbaOk
+        && xy[0] == 1.0 && xy[1] == 2.0
+        && rev[0] == 3.0 && rev[1] == 2.0 && rev[2] == 1.0 && rev[3] == 4.0
+        && xxxx[0] == 1.0 && xxxx[3] == 1.0
+        && w.X == 10.0 && w.Y == 3.0 && w.Z == 30.0 && w.W == 40.0;
+    print("swizzle: %\n", swizOk);
+
+    // 4. Integer bitwise, shifts (scalar and vector counts), division and remainder.
+    iv := #simd [4] s32.{ 12, -16, 25, 30 };
+    dv := iv / #simd [4] s32.{ 3, 4, 5, 6 };
+    rv := iv % #simd [4] s32.{ 5, 3, 4, 7 };
+    uv := #simd [4] u32.{ 1, 2, 4, 8 };
+    shScalar := uv << 2;
+    shVec := uv << #simd [4] u32.{ 0, 1, 2, 3 };
+    shrSigned := (#simd [4] s32.{ -16, 16, -8, 8 }) >> 1;
+    bitv := (~(#simd [4] u32.{ 0, 0xFFFF_FFFF, 0x0F0F_0F0F, 1 })) & 0xFF;
+    intOk := dv[0] == 4 && dv[1] == -4 && dv[2] == 5 && dv[3] == 5
+        && rv[0] == 2 && rv[1] == -1 && rv[2] == 1 && rv[3] == 2
+        && shScalar[0] == 4 && shScalar[3] == 32
+        && shVec[0] == 1 && shVec[1] == 4 && shVec[2] == 16 && shVec[3] == 64
+        && shrSigned[0] == -8 && shrSigned[1] == 8
+        && bitv[0] == 0xFF && bitv[1] == 0 && bitv[2] == 0xF0 && bitv[3] == 0xFE;
+    print("int: %\n", intOk);
+
+    // 5. Comparisons, masks, select, any, all, extractMask.
+    m := b > 4.0; // b = {2.5, 4.5, 6.5, 8.5} -> {0, ~0, ~0, ~0}
+    sel := Simd.select(m, b, a);
+    allTrue := a == a;
+    allFalse := a != a;
+    maskOk := m[0] == 0 && m[1] == 0xFFFF_FFFF && m[2] == 0xFFFF_FFFF && m[3] == 0xFFFF_FFFF
+        && Simd.any(m) && !Simd.all(m)
+        && Simd.all(allTrue) && !Simd.any(allFalse)
+        && Simd.extractMask(m) == 0b1110
+        && sel[0] == 1.0 && sel[1] == 4.5 && sel[2] == 6.5 && sel[3] == 8.5;
+    print("mask: %\n", maskOk);
+
+    // 6. Memory: fromArray, toArray, loadUnaligned, storeUnaligned, maskedLoad, maskedStore.
+    arr: [4] f32 = .[ 5.0, 6.0, 7.0, 8.0 ];
+    va := Simd.fromArray(arr);
+    arrOut := Simd.toArray(va * 2.0);
+    buf: [6] f32 = .[ 0.0, 1.0, 2.0, 3.0, 4.0, 5.0 ];
+    lu := Simd.loadUnaligned(#simd [4] f32, *buf[1]);
+    Simd.storeUnaligned(*buf[2], lu + 10.0);
+    m2 := #simd [4] u32.{ 0xFFFF_FFFF, 0, 0xFFFF_FFFF, 0 };
+    ml := Simd.maskedLoad(m2, *arr[0], #simd [4] f32.{ -1.0, -2.0, -3.0, -4.0 });
+    dst: [4] f32 = .[ 100.0, 200.0, 300.0, 400.0 ];
+    Simd.maskedStore(m2, *dst[0], #simd [4] f32.{ 11.0, 22.0, 33.0, 44.0 });
+    memOk := arrOut[0] == 10.0 && arrOut[3] == 16.0
+        && lu[0] == 1.0 && lu[3] == 4.0
+        && buf[2] == 11.0 && buf[5] == 14.0
+        && ml[0] == 5.0 && ml[1] == -2.0 && ml[2] == 7.0 && ml[3] == -4.0
+        && dst[0] == 11.0 && dst[1] == 200.0 && dst[2] == 33.0 && dst[3] == 400.0;
+    print("mem: %\n", memOk);
+
+    // 7. Shuffle, swizzle, reductions, math, saturating ops, castLanes, bitcast.
+    sh := Simd.shuffle(a, va, 0, 4, 1, 5);
+    sw := Simd.swizzle(a, 3, 2, 1, 0);
+    redOk := Simd.reduceAdd(a) == 10.0
+        && Simd.reduceMul(a) == 24.0
+        && Simd.reduceMin(a) == 1.0
+        && Simd.reduceMax(a) == 4.0
+        && Simd.reduceAnd(#simd [4] u32.{ 0b1111, 0b1101, 0b1011, 0b1111 }) == 0b1001
+        && Simd.reduceOr(#simd [4] u32.{ 1, 2, 4, 8 }) == 15
+        && Simd.reduceXor(#simd [4] u32.{ 3, 5, 6, 0 }) == 0;
+
+    mathV := #simd [4] f32.{ -2.5, 4.0, 9.0, 16.0 };
+    sq := Simd.sqrt(#simd [4] f32.{ 1.0, 4.0, 9.0, 16.0 });
+    ab := Simd.abs(mathV);
+    fl := Simd.floor(#simd [4] f32.{ 1.7, -1.2, 2.0, 3.9 });
+    ce := Simd.ceil(#simd [4] f32.{ 1.2, -1.7, 2.0, 3.1 });
+    tr := Simd.trunc(#simd [4] f32.{ 1.7, -1.7, 2.0, -2.1 });
+    fm := Simd.fma(a, #simd [4] f32.{ 2.0, 2.0, 2.0, 2.0 }, #simd [4] f32.{ 1.0, 1.0, 1.0, 1.0 });
+    cl := Simd.clamp(a, #simd [4] f32.{ 2.0, 2.0, 2.0, 2.0 }, #simd [4] f32.{ 3.0, 3.0, 3.0, 3.0 });
+    satAdd := Simd.addSat(#simd [4] u8.{ 200, 10, 250, 0 }, #simd [4] u8.{ 100, 20, 10, 5 });
+    satSub := Simd.subSat(#simd [4] u8.{ 10, 50, 0, 200 }, #simd [4] u8.{ 20, 30, 1, 100 });
+    casted := Simd.castLanes(s32, a);
+    bc := Simd.bitcast(#simd [4] u32, #simd [4] f32.{ 1.0, 2.0, 0.0, -1.0 });
+    opsOk := sh[0] == 1.0 && sh[1] == 5.0 && sh[2] == 2.0 && sh[3] == 6.0
+        && sw[0] == 4.0 && sw[3] == 1.0
+        && redOk
+        && sq[0] == 1.0 && sq[1] == 2.0 && sq[2] == 3.0 && sq[3] == 4.0
+        && ab[0] == 2.5 && ab[1] == 4.0
+        && fl[0] == 1.0 && fl[1] == -2.0 && ce[0] == 2.0 && ce[1] == -1.0
+        && tr[0] == 1.0 && tr[1] == -1.0
+        && fm[0] == 3.0 && fm[3] == 9.0
+        && cl[0] == 2.0 && cl[1] == 2.0 && cl[2] == 3.0 && cl[3] == 3.0
+        && satAdd[0] == 255 && satAdd[1] == 30 && satAdd[2] == 255 && satAdd[3] == 5
+        && satSub[0] == 0 && satSub[1] == 20 && satSub[2] == 0 && satSub[3] == 100
+        && casted[0] == 1 && casted[3] == 4
+        && bc[0] == 0x3F80_0000 && bc[2] == 0;
+    print("ops: %\n", opsOk);
+
+    // 8. Procedure calls (16-byte direct and 32-byte large-value ABI) and #run result.
+    c1 := addVec4(a, va);
+    c2 := scaleVec8(#simd [8] f32.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 2.0);
+    abiOk := c1[0] == 6.0 && c1[3] == 12.0 && c2[0] == 2.0 && c2[7] == 16.0
+        && COMPTIME_SUM == 20.5
+        && Simd.cpuHasFeature(.SSE2);
+    print("abi: %\n", abiOk);
+}
+
+/* expected
+arith: true
+lanes: true
+swizzle: true
+int: true
+mask: true
+mem: true
+ops: true
+abi: true
+*/
