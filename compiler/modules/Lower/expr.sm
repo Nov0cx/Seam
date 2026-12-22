@@ -83,7 +83,7 @@ lowerExpr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
         from := typeOf(l, n);
         to, hasConv := HM.get(l.Checked.Converts, n);
         if hasConv {
-            if to.IsAny  return convertValue(l, constValue(l, value, from), from, to);
+            if to.IsAny || isArrayToSlice(from, to)  return convertValue(l, constValue(l, value, from), from, to);
             return constValue(l, value, to);
         }
         return constValue(l, value, from);
@@ -94,6 +94,9 @@ lowerExpr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
         if Types.underlying(from).Kind == .RelativePtr && Types.underlying(to).Kind == .Pointer {
             abs := resolveRelPtrNode(l, n, from);
             return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), to);
+        }
+        if isArrayToSlice(from, to) && hasAddress(l, n) {
+            return arraySlice(l, lowerAddr(l, n), Types.underlying(from).Len, to);
         }
         v := lowerValue(l, n);
         return convertValue(l, v, from, to);
@@ -807,6 +810,19 @@ isSliceLike :: (k: Types.Kind) -> bool {
     return k == .String || k == .Slice || k == .DynamicArray;
 }
 
+isArrayToSlice :: (from: *Types.Type, to: *Types.Type) -> bool {
+    return Types.underlying(from).Kind == .Array && Types.underlying(to).Kind == .Slice;
+}
+
+// The slice of the array at addr.
+arraySlice :: (l: *Lowerer, addr: IR.Value, count: s64, to: *Types.Type) -> IR.Value {
+    ptrT := ptrTo(l, Types.underlying(to).Elem);
+    s    := IR.valSlot(tempSlot(l, to));
+    store(l, ptrT, fieldAddr(l, ptrT, 0, s), addr);
+    store(l, Types.tS64, fieldAddr(l, Types.tS64, 1, s), intConst(count));
+    return load(l, to, s);
+}
+
 // Converts a value from one type to another. The checker allowed the conversion.
 convertValue :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -> IR.Value {
     if from == to  return v;
@@ -816,6 +832,11 @@ convertValue :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -
     if fu == tu  return v;
     if tu.Kind == .Simd && fu.Kind != .Simd {
         return simdSplatScalar(l, v, from, tu);
+    }
+    if fu.Kind == .Array && tu.Kind == .Slice {
+        s := IR.valSlot(tempSlot(l, from));
+        store(l, from, s, v);
+        return arraySlice(l, s, fu.Len, to);
     }
     if isSliceLike(fu.Kind) && isSliceLike(tu.Kind) {
         elem  := ifx tu.Kind == .String then Types.tU8 else tu.Elem;

@@ -477,12 +477,15 @@ modules/Gfx/
 
 **Struct and array constants.** A compound literal whose elements are all constants (constant values, procedure names, `null` and other such literals) is a constant: `HEAP :: Allocator.{ heapProc, null };`. Such a constant can be a parameter default, a field default and an `#add_context` default. Each use is a new value of the type; its address cannot be taken.
 
+**Array literals.** In `T.[a, b, c]`, `T` is the type of the literal when it is an array, `#simd` or slice type: `[4] s32.[1, 2]` (the other elements are zero), `[] string.["a", "b"]`. Any other `T` is the element type, and the count comes from the elements: `string.["a", "b"]` is `[2] string.["a", "b"]`.
+
 **Implicit conversions.** Only these conversions are implicit:
 
 - A smaller integer to a larger integer of the same sign: `u8` to `u32`, `s16` to `s64`.
 - `f32` to `f64`.
 - `null` to every pointer type.
 - `*T` to `*void`. The other direction needs a cast.
+- `[N] T` to `[] T`. The slice points at the array. An array that is not stored in a variable, field or element (a literal or a call result) is first stored in a hidden local of the enclosing block.
 
 All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that the context expects. Between signed and unsigned types, or to a smaller type, there is no implicit conversion.
 
@@ -1884,6 +1887,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
 | Threads in `#run` | An error |
 | `#char` | `#char "x"` is the codepoint of a one-character string literal as an untyped int constant; Seam has no character literal (decided 2026-12-22) |
+| Array literal count | `T.[...]` with an element type `T` is `[N] T.[...]`, `N` from the elements; with an array, `#simd` or slice type `T` the literal has type `T` (decided 2026-12-22) |
+| Array to slice | `[N] T` converts implicitly to `[] T`; a literal or call result is first stored in a hidden local of the enclosing block (decided 2026-12-22) |
 | Immutable strings | `s[i]`, `s.Data` and `s.Count` are read-only values; string literals live in read-only memory and writes trap in the interpreter; ordinary code builds strings with `StringBuilder`; `cast(string)` converts `[] u8` or `[..] u8` to `string`, and `cast([] u8)` views a `string` as bytes |
 | IR layers | Seam IR holds language semantics and is what the interpreter reads; the Lowered IR holds the code generation decisions (machine types, ABI parts, stack slots, expansions) and is what both backends read; it is in the Odin compiler and the Seam compiler (decided 2026-12-05) |
 | Targets and platforms | One `Target` value; one folder per platform for triple, data layout, ABI, runtime, libraries, linker, entry point and packaging; LLVM knows nothing of the SDK; closed platform folders live outside the repository |
