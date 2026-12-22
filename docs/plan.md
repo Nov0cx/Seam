@@ -429,7 +429,52 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
   - `CHECKS = true` marks a free block with a value made from its address and stops the program on a second free, or on a free into a page that is not in use (not for large blocks)
 - [x] Benchmarks against the platform `malloc` and `mimalloc` on Windows and Linux: single thread, many threads, producer and consumer threads (`tools/bench/heap_bench.sm`, `docs/benchmarks.md`, "Heap allocators")
   - `HEAP_NATIVE` is faster than the platform heap in each workload on both systems. mimalloc is faster in `producer-consumer` on both systems and in `pairs` on Windows
-- [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms
+- [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms. The steps below lead to the switch; do them in this order. The exit criteria are in the last step
+  - [ ] Measure: extend `tools/bench/heap_bench.sm` before a change to the allocator
+    - Report the median and the spread of 5 runs, not only the fastest run
+    - Report the peak committed memory of each workload (`GetProcessMemoryInfo` `PeakPagefileUsage` on Windows, `VmHWM` of `/proc/self/status` on Linux), next to the time
+    - Add workloads: `resize` (dynamic arrays that grow with `arrayAdd` to 1 to 100,000 elements), `burst` (all threads allocate 1,000,000 blocks, then free all; shows the release of memory), `cross` (each thread frees random blocks of all other threads), `larson` (threads hand their blocks to the next thread that starts), `aligned` (alignments 32 to 4,096)
+    - Add a real workload: a build of the compiler (`compiler/Build.sm`, `-jobs 1` and `-jobs 12`) with `HEAP_NATIVE` as `context.Allocator` against `HEAP`: wall time and peak memory
+    - Run Linux on a host without WSL too when one is available; write the host in `docs/benchmarks.md`
+  - [ ] Speed: remote free
+    - Each page gets its own atomic list of blocks that other threads freed (`ThreadFree`), so the owner does not find the page of each block again. A page with remote frees goes on a list of the heap one time (a flag in the low bits of `ThreadFree`, as in mimalloc's delayed free), so the allocation path still reads one word to know that there is work
+    - The owner takes the list of a page when the page has no local free blocks, not at each allocation
+    - Target: `producer-consumer` and `cross` at or below mimalloc on both systems
+  - [ ] Speed: fast path of allocation and free
+    - Look at the optimized LLVM IR and assembly of `nativeHeapProc` (`-keep-ll`, `llvm-objdump -d`) before a change. Count the loads, branches and calls of `pairs`
+    - A table from `(size + 15) / 16` to the size class for sizes to 1,024 bytes; `highestBit` only above. `countLeadingZeros` and `popCount` intrinsics need a language change: propose them in the design document first (they replace `highestBit` and `sliceCount`)
+    - `#force_inline` of the fast path into `nativeHeapProc`; the slow path (`pageWithSpace`, `newPage`, `collectRemoteFrees`) stays `#cold` and out of line
+    - Free: one test of a segment flag for "own thread, not large, no aligned blocks"; the other cases go to a slow path
+    - Zero fill: zero a block from the free list with stores of 16 bytes for blocks to 256 bytes instead of a `memset` call; blocks that were never given out and pages from the OS need no zero fill
+    - Windows: measure the cost of the `#thread_local` access (`_tls_index` and the TLS array) in `pairs`. If it is the difference to mimalloc, look at a TLS slot at a fixed offset of the TEB
+    - `newPage` commits only the slices that are not committed (`@Speed` in the code); `findSlices` with bit operations instead of a loop over 64 bits
+    - Target: `pairs` and `single` at or below mimalloc on both systems
+  - [ ] Speed: large blocks and resize
+    - A cache of freed large segments for each thread (a few, at most 64 MiB, released after `PURGE_DELAY_MS`), so `large` does not call the OS for each block
+    - Resize of a block of a page to a larger class takes the next page block when it is free; resize of a large block that cannot grow in place uses `mremap` on Linux
+  - [ ] Reliability: hard cases
+    - DLL and shared library: a program built with `-build-mode dll` that uses the heap and is unloaded must not leave a thread exit callback that points into the unloaded code (`FlsFree` on `DLL_PROCESS_DETACH`; on Linux a `pthread` key with a destructor in a `dlclose`d library). Test with a `tests/build` program that loads and unloads the library while threads run
+    - `fork` on Linux: the mutex of the abandoned heaps and the heap of the child (`pthread_atfork`). Test with the `Process` module
+    - Blocks freed in other thread exit callbacks after the heap of the thread was abandoned; allocation after the abandon on the same thread
+    - Process exit while other threads allocate
+    - No memory: each path returns null and leaves the heap usable (test with a job object memory limit on Windows and `ulimit -v` on Linux)
+    - Alignment up to `HEAP_SEGMENT_SIZE / 2`, size 0, sizes at each class border, `resize` to 0 and from null
+  - [ ] Reliability: checks and stress tests
+    - `CHECKS` also finds a free of a pointer that the heap did not give out (a map of the segments of the heap) and a double free of a large block (the segment header stays reserved for a time under `CHECKS`)
+    - A stress program in `tests/run` with random allocation, resize and free on many threads against a model of the live blocks (each block holds a pattern from its address; a wrong byte is a failure). Run it under `// suite: tsan` and with `CHECKS = true`
+    - A long version of the stress program for manual runs (minutes), on Windows and Linux; record the result in `docs/benchmarks.md`
+    - Debug builds of the compiler run with `CHECKS = true` when the heap is the default
+  - [ ] Platforms
+    - macOS: `posix` `OSMemory`, the `pthread` key of 8 bytes and the clock work without change; test when a macOS host or CI job exists (`docs/plan.md`, "Ports: ARM64 and macOS")
+    - ARM64: review each memory order of the remote free and the abandoned heaps for a weak memory model; the cache line of Apple CPUs is 128 bytes (`ThreadHeap.Padding`)
+    - Linux without `libc` (item below): `OSMemory` with the `Syscall` module and a thread exit hook in the `Thread` module instead of the `pthread` key
+  - [ ] The switch (needs a decision of the user in the "Decided" table of the design document before the work starts)
+    - Exit criteria: on Windows and Linux, `native` is faster than `platform` in each workload and not more than 5 percent slower than mimalloc in any workload; peak memory is not more than 10 percent above `platform`; the compiler build with `HEAP_NATIVE` is not slower; the test suite, the stress tests and the thread sanitizer pass
+    - `Memory.HEAP` uses the native heap. The `Memory` module of the prelude then loads `Heap`, `Thread`, `Clock` and `OSMemory` in every program: measure the compile time of a hello world before and after (`docs/benchmarks.md`), and keep the prelude small (the heap can move into `Memory` without the `Thread` procedures that it does not use)
+    - The VM: `VM.sm` maps `Memory.heapProc` to `HeapAlloc` (machine memory). The native heap procedure must map to it too, so `#run` never runs the native heap in the VM
+    - The compiler source must build with the pinned release: the switch changes `modules/`, which the stage 0 compiler builds. Check that stage 1, 2 and 3 build and that the `.ll` of stage 2 and stage 3 are identical (CI)
+    - Keep the platform heap as `HEAP_PLATFORM` for C interop (a block that C frees with `free`) and for comparison
+    - Update the design document ("Built-in allocators": Heap backing) and the specification text in `tools/spec/content/`
 - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`) (needs the native heap allocator: without `libc` there is no `malloc`)
   - [x] `syscall` intrinsic of the `Syscall` module (design document, "System calls"): Linux x86-64 inline `syscall` with `memory`, `rcx` and `r11` clobbers in both compilers; a compile error on other targets and an error in `#run`. Tests `tests/run/syscall_linux.sm` (`// suite: linux`) and `tests/error/syscall.sm`
 
