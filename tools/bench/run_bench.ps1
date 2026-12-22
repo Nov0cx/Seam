@@ -114,7 +114,7 @@ Write-Host "Clang: $clangVer"
 Write-Host ""
 
 $stdlibLines = (Get-ChildItem -Path .\modules -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
-$sketchLines = (Get-ChildItem -Path .\seam-sketch -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
+$buildExampleLines = (Get-ChildItem -Path .\examples\10_build -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $multi50Lines = (Get-ChildItem -Path .\build\bench\multi50 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $multi100Lines = (Get-ChildItem -Path .\build\bench\multi100 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
 $benchLines = (Get-Content .\build\bench\bench.sm).Count
@@ -128,9 +128,9 @@ $script:SeamFlags = if ($Jobs -gt 0) { @("-jobs", "$Jobs", "-no-cache") } else {
 $results = @()
 $results += Invoke-Bench -Name "stdlib-lib (-O0)"        -Lines $stdlibLines   -Arguments @("build", "tools/bench/stdlib_lib.sm", "-build-mode", "lib", "-o", "build/bench/seam_stdlib.lib", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "stdlib-lib (-O2)"        -Lines $stdlibLines   -Arguments @("build", "tools/bench/stdlib_lib.sm", "-build-mode", "lib", "-release", "-o", "build/bench/seam_stdlib_rel.lib", "-no-warnings", "-timings")
-$results += Invoke-Bench -Name "seam-sketch (-O0)"       -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings")
-$results += Invoke-Bench -Name "seam-sketch (-O2)"       -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings") -MetaArgs @("release")
-$results += Invoke-Bench -Name "seam-sketch (test)"      -Lines $sketchLines   -Arguments @("build", "seam-sketch/Build.sm", "-no-warnings", "-timings") -MetaArgs @("test")
+$results += Invoke-Bench -Name "build-example (-O0)"     -Lines $buildExampleLines -Arguments @("build", "examples/10_build/Build.sm", "-no-warnings", "-timings")
+$results += Invoke-Bench -Name "build-example (-O2)"     -Lines $buildExampleLines -Arguments @("build", "examples/10_build/Build.sm", "-no-warnings", "-timings") -MetaArgs @("release")
+$results += Invoke-Bench -Name "build-example (test)"    -Lines $buildExampleLines -Arguments @("build", "examples/10_build/Build.sm", "-no-warnings", "-timings") -MetaArgs @("test")
 $results += Invoke-Bench -Name "multi50 (50 mods, -O0)"  -Lines $multi50Lines  -Arguments @("build", "build/bench/multi50/main.sm", "-o", "build/bench/multi50/main.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "multi100 (100 mods,-O0)" -Lines $multi100Lines -Arguments @("build", "build/bench/multi100/main.sm", "-o", "build/bench/multi100/main.exe", "-no-warnings", "-timings")
 $results += Invoke-Bench -Name "single-93k (-O0)"        -Lines $benchLines    -Arguments @("build", "build/bench/bench.sm", "-o", "build/bench/bench.exe", "-no-warnings", "-timings")

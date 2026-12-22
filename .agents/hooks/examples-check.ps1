@@ -1,4 +1,4 @@
-# PostToolUse(write_file|edit_file, Claude Code: Write|Edit|MultiEdit): validate seam-sketch/ when a .sm or .smi file inside it is edited.
+# PostToolUse(write_file|edit_file, Claude Code: Write|Edit|MultiEdit): validate examples/ when a .sm or .smi file inside it is edited.
 $ErrorActionPreference = 'Stop'
 
 $raw = [Console]::In.ReadToEnd()
@@ -41,7 +41,7 @@ if (-not $full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) 
 }
 
 $rel = $full.Substring($root.Length).TrimStart('\', '/').Replace('\', '/')
-if ($rel -notmatch '^seam-sketch/') {
+if ($rel -notmatch '^examples/') {
     Write-Output '{}'
     exit 0
 }
@@ -54,14 +54,14 @@ if (-not (Test-Path $seamExe)) {
 
 Push-Location $root
 try {
-    $out = & $seamExe check seam-sketch 2>&1 | Out-String
+    $out = & $seamExe check examples 2>&1 | Out-String
     $code = $LASTEXITCODE
 } finally {
     Pop-Location
 }
 
 if ($code -ne 0) {
-    $msg = "File saved, but ``seam check seam-sketch`` failed:`n$($out.Trim())"
+    $msg = "File saved, but ``seam check examples`` failed:`n$($out.Trim())"
     if ($isClaude) {
         $resp = @{ decision = 'block'; reason = $msg } | ConvertTo-Json -Compress
     } else {

@@ -8,8 +8,8 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 - The compiler is written in Seam and is in `compiler/`: `main.sm` (driver), `Build.sm` (build metaprogram), `modules/` (one module per phase: `Lexer`, `Parser`, `Check`, `Lower`, `IR`, `VM`, `Comptime`, `Codegen`, `LIR`, `Backend` with the `LLVM` impl, `Link`, `Workspace`, `Runtime`, `Suite`, `Fuzz` and others), `platforms/` (Windows x64, Linux x64) and `tests/` (unit tests). It implements language phases 1 to 4. The Odin bootstrap compiler is removed; the git history keeps it.
 - Bootstrap (design document, "Bootstrap"): `bash tools/bootstrap.sh` downloads the pinned release into `build/stage0`. `build/stage0/seam build compiler/Build.sm` builds the compiler into `build/stage1`. `- test` builds and runs the unit tests, `- release` builds an optimized compiler, `- out=<dir>` sets the output directory. The compiler source must build with the pinned release: use a new feature in `compiler/` only after a release has it and the pin moved. The Thor tasks in `.thor/tasks.lua` run these.
-- `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>`, `seam lir <file>`, `seam run <file>` (builds through LLVM and runs the executable) and `seam build <file> -o <path>` (`-build-mode dll|lib` for a shared or static library). Arguments after a lone `-` are `CompileTimeCommandLine` of the build metaprogram. `compiler/modules/Workspace` runs the workspaces and the `#compiler` procedures of the `Compiler` module (`modules/Compiler/Compiler.sm`). Every program loads the modules in `modules/Prelude/` (`Memory`, `Rand`). The capability interfaces `FileSystem`, `Clock`, `Random` and `Net`, and `OSMemory`, are in `modules/`. The VM runs only `#run` code and the test suite. `seam test-suite` runs `tests/run`, `tests/build` (build metaprograms) and `tests/error`. `seam check seam-sketch` must report no errors.
-- `seam-sketch/` is example Seam code that shows the design in use. Nothing compiles or runs it.
+- `seam tokens <file>`, `seam parse <file>`, `seam check <file|dir>` (parse only), `seam typecheck <file>`, `seam ir <file>`, `seam lir <file>`, `seam run <file>` (builds through LLVM and runs the executable) and `seam build <file> -o <path>` (`-build-mode dll|lib` for a shared or static library). Arguments after a lone `-` are `CompileTimeCommandLine` of the build metaprogram. `compiler/modules/Workspace` runs the workspaces and the `#compiler` procedures of the `Compiler` module (`modules/Compiler/Compiler.sm`). Every program loads the modules in `modules/Prelude/` (`Memory`, `Rand`). The capability interfaces `FileSystem`, `Clock`, `Random` and `Net`, and `OSMemory`, are in `modules/`. The VM runs only `#run` code and the test suite. `seam test-suite` runs `tests/run`, `tests/build` (build metaprograms) and `tests/error`. `seam check examples` must report no errors.
+- `examples/` has example programs for each language feature and standard module, one folder per category (`examples/README.md`). Each runs with `seam run examples/<category>/<file>.sm` from the repository root.
 - The roadmap has seven phases (design document, "Roadmap"). Each phase uses only earlier phases. Do not start work on a feature of a later phase before the earlier phases are complete.
 - The compiler stages (design document, "Compiler stages") set the order of compiler work: Odin compiler for phases 1 to 4, then the self-hosted Seam compiler, then the swap (done) and `#run` speed work, then phase 6 and the standard modules through Solver, then the Seam backend (stage E), then phase 7.
 
@@ -17,26 +17,22 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 
 - `Seam Language Design.md`: the specification, roadmap, compiler architecture, review proposals, decisions and open questions.
 - `docs/plan.md`: the implementation plan with done and open work. Update the checklist when a step is done.
-- `seam-sketch/Build.sm`: build metaprogram (Jai style message loop, `.InterfaceInstance` messages, `@test` collection).
-- `seam-sketch/modules/<Name>/`: one module per folder. `<Name>.smi` is the interface. `<Impl>.sm` or `<Impl>/<Impl>.sm` is an implementation. The impl name is the file or folder name.
-- `seam-sketch/src/`: user programs (`main.sm`).
-- `seam-sketch/examples/`: one file per language feature (allocators, C interop, code trees, macros, meta).
-- `seam-sketch/tests/`, `seam-sketch/tools/`: test and tool programs written in Seam.
+- `examples/<NN_category>/`: example programs. A category with its own modules has them in `examples/<NN_category>/modules/<Name>/`: `<Name>.smi` is the interface, `<Impl>.sm` or `<Impl>/<Impl>.sm` is an implementation, and the impl name is the file or folder name. `examples/10_build/` has a build metaprogram.
 - `tools/spec/`: the specification. The text is in `tools/spec/content/`; `seam run tools/spec/main.sm` writes `docs/spec/seam-spec.md` and `.html`, and `tools/build_spec.mjs` the PDF. Do not edit the files in `docs/spec/`.
 
 ## Design rules
 
-- The design document is the source of truth. When a sketch and the document do not agree, the document is correct. Update the sketch, or propose a change to the document.
-- A syntax or semantics change goes into the document first, then into the sketches. Update every sketch file that uses the changed construct.
+- The design document is the source of truth. When an example and the document do not agree, the document is correct. Update the example, or propose a change to the document.
+- A syntax or semantics change goes into the document first, then into the examples. Update every example that uses the changed construct.
 - Record each decision in the "Decided" table. Close the item in "Open" when it is decided. Do not decide an open question without the user.
 - Protect the type rules for interfaces: instance identity for opaque types, shared types identical across instances, no implicit conversions between instances.
 - No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
-- Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, sketches, tests and Seam code in test strings:
+- Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, examples, tests and Seam code in test strings:
   - CamelCase: types, modules, struct and union members, enum members, generic parameters, module and implementation files.
   - camelCase: procedures, variables, parameters, `@` notes.
   - UPPER_SNAKE_CASE: constants. lower_snake_case: `#` directives.
   - Acronyms stay in upper case (`GPUBuffer`). OS impl names (`win32`, `posix`), units (`KiB`) and C names keep their spelling.
-- Sketch code must be correct under the current design: only declared members, correct `#where` gates.
+- Example code must be correct under the current design and must run: only declared members, correct `#where` gates.
 
 ## Compiler
 
@@ -68,7 +64,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 ## License
 
 - Compiler source (`compiler/`, with its runtime module) and compiler tools: Apache License 2.0 (`LICENSE`).
-- Everything else (standard modules, examples, `seam-sketch/`, docs): zlib (`LICENSE-ZLIB`).
+- Everything else (standard modules, examples, docs): zlib (`LICENSE-ZLIB`).
 - Third-party code in `vendor/` keeps its own license, in a `LICENSE` file next to it (`vendor/libffi/`: MIT).
 - Put new files in the correct category. Do not copy code from one category into the other without the user.
 
@@ -78,7 +74,7 @@ Before a test is written, list realistic inputs and usages. Test only cases that
 
 ### CI
 
-`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs build stage 1 with the pinned release, then stage 2 and stage 3; the `.ll` of stage 2 and stage 3 must be identical. Stage 2 runs the unit tests, `test-suite` and `check seam-sketch`. Both jobs must pass. The ARM64 and macOS ports have no job yet (`docs/plan.md`, "Ports: ARM64 and macOS"). The LLVM version is in `.github/scripts/setup-llvm.sh`; the Linux jobs install LLVM 23 from apt.llvm.org, so their patch version follows the packages. A tag `v*` makes a release with the optimized compiler.
+`.github/workflows/ci.yml` runs on each push to `master` and on pull requests. The `windows-x64` and `linux-x64` jobs build stage 1 with the pinned release, then stage 2 and stage 3; the `.ll` of stage 2 and stage 3 must be identical. Stage 2 runs the unit tests, `test-suite` and `check examples`. Both jobs must pass. The ARM64 and macOS ports have no job yet (`docs/plan.md`, "Ports: ARM64 and macOS"). The LLVM version is in `.github/scripts/setup-llvm.sh`; the Linux jobs install LLVM 23 from apt.llvm.org, so their patch version follows the packages. A tag `v*` makes a release with the optimized compiler.
 
 ### Linux (WSL)
 

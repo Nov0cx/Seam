@@ -21,8 +21,8 @@ Build in debug mode, then run both success and error paths (error paths often sk
 
 ```powershell
 build/stage0/seam.exe build compiler/Build.sm
-build/stage1/seam.exe run examples/hello.sm
-build/stage1/seam.exe check seam-sketch
+build/stage1/seam.exe run examples/01_basics/hello.sm
+build/stage1/seam.exe check examples
 build/stage1/seam.exe test-suite
 ```
 

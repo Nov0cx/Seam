@@ -2,7 +2,7 @@
 name: verify
 description: >-
   Runs Seam's full verification sweep: compiler build, compiler unit tests,
-  test-suite, seam-sketch check, formatting, and Linux WSL checks when needed.
+  test-suite, examples check, formatting, and Linux WSL checks when needed.
   Use after changing compiler, runtime, or module code and before reporting work as done.
 ---
 
@@ -32,10 +32,10 @@ build/stage1/seam.exe test-suite
 
 Check the output for `skipping the builds of executables`. If it is there, `clang` or LLVM is not available on PATH and the run is incomplete.
 
-## 4. Check the sketches
+## 4. Check the examples
 
 ```powershell
-build/stage1/seam.exe check seam-sketch
+build/stage1/seam.exe check examples
 ```
 
 Must report zero errors.

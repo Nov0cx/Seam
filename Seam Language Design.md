@@ -47,7 +47,7 @@ The language phases say what Seam has. The compiler stages say which compiler im
 | Stage | Compiler | Work | Done when |
 | --- | --- | --- | --- |
 | A. Base | Odin | Lexer, parser, diagnostics, Seam IR, IR interpreter, LLVM backend (LLVM C API, with debug metadata), test runner | A small program runs in the interpreter and as an LLVM build, with the same output. The LLVM build can be debugged with line info. |
-| B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The `seam-sketch/` files that use only phases 1 to 4 compile and their tests pass |
+| B. Phases 1 to 4 | Odin | Language phases 1 to 4 | The example programs that use only phases 1 to 4 compile and their tests pass |
 | C. Self-hosted compiler | Seam | Frontend, Seam IR, interpreter (bytecode VM), Lowered IR, LLVM backend, written in Seam with phases 1 to 4 only | Stage 2 and stage 3 builds of the compiler write identical `.ll` files. All tests pass. |
 | D. Swap | Seam | The Seam compiler becomes the only compiler. The Odin compiler is removed from the repository (see "Bootstrap"). CI builds, tests and releases the Seam compiler. Improve `#run` speed in the VM and comptime host. | New compiler work goes into the Seam compiler only |
 | F. Phase 6, standard modules | Seam | Native heap allocator, language phase 6, SIMD, Shaders and Solver modules | Each feature passes on the LLVM backend |

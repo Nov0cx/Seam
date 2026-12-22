@@ -42,7 +42,7 @@ seam fuzz                   compare the VM and the executables on generated prog
 ```
 build/stage1/seam build compiler/Build.sm - test   build and run the unit tests of the compiler
 build/stage1/seam test-suite
-build/stage1/seam check seam-sketch
+build/stage1/seam check examples
 ```
 
 The Thor tasks in `.thor/tasks.lua` run the same commands.
@@ -50,4 +50,4 @@ The Thor tasks in `.thor/tasks.lua` run the same commands.
 ## License
 
 - Compiler (the source of the `seam` compiler in `compiler/` and its tools): Apache License 2.0, see `LICENSE`.
-- Everything else (standard modules, examples, `seam-sketch/`, the design document): zlib, see `LICENSE-ZLIB`.
+- Everything else (standard modules, examples, the design document): zlib, see `LICENSE-ZLIB`.
