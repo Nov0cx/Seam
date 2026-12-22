@@ -1,0 +1,173 @@
+// Stress program of the native heap (zlib license, see LICENSE-ZLIB). #load it after #import "Heap",
+// "Thread" and "Core". Threads allocate, resize and free blocks at random and give blocks to other
+// threads through an exchange array, so other threads free them. Each live block holds a pattern from
+// its address; a new block and the new bytes of a resized block must be zero. Each round starts new
+// threads, so they take the heaps of the threads of the last round.
+
+STRESS_SLOTS    :: 512;
+STRESS_EXCHANGE :: 64;
+STRESS_EDGE     :: 1024;  // all bytes of the first and the last KiB of a block are checked
+STRESS_STEP     :: 251;   // between them, every 251st byte
+
+StressSlot :: struct {
+    Memory:    *u8;
+    Size:      s64;
+    Alignment: s64;
+}
+
+StressThread :: struct {
+    Slots:  [STRESS_SLOTS] StressSlot;
+    Random: u64;
+    Ops:    s64;
+    Bad:    s64;
+    Thread: Thread;
+}
+
+// A block to 65,535 bytes: the address, with the size in bits 48 to 63. 0 when empty.
+stressExchange: [STRESS_EXCHANGE] u64;
+
+// Runs rounds of threadCount threads with opsPerThread operations each, at least rounds times and
+// until seconds have passed. Returns the count of wrong bytes and wrong blocks.
+stressRun :: (threadCount: s64, opsPerThread: s64, rounds: s64, seconds: s64 = 0) -> bad: s64, roundsDone: s64 {
+    start := StressClock.now();
+    threads := newArray(threadCount, StressThread);
+    defer free(threads.Data);
+    bad := 0;
+    round := 0;
+    for round < rounds || StressClock.now() - start < seconds * 1_000_000_000 {
+        for i: 0..<threadCount {
+            t := *threads[i];
+            t.* = .{};
+            t.Random = cast(u64) (round * 1000 + i + 1) * 0x9E37_79B9_7F4A_7C15;
+            t.Ops = opsPerThread;
+            threadStart(*t.Thread, stressWork, t);
+        }
+        for * threads {
+            threadJoin(*it.Thread);
+            bad += it.Bad;
+        }
+        // The blocks in the exchange array belong to heaps without a thread now.
+        for * stressExchange {
+            slot := stressUnpack(it.*);
+            it.* = 0;
+            if slot.Memory == null  continue;
+            bad += stressCheck(slot.Memory, 0, slot.Size, slot.Memory);
+            free(slot.Memory, allocator = HEAP_NATIVE);
+        }
+        round += 1;
+    }
+    return bad, round;
+}
+
+#scope_file
+
+StressClock :: #import "Clock"(impl = "OS");
+
+stressWork :: (data: *void) {
+    t := cast(*StressThread) data;
+    for 0..<t.Ops  stressOp(t);
+    for * t.Slots  stressRelease(t, it);
+    heapCollect();
+}
+
+stressOp :: (t: *StressThread) {
+    r := stressRandom(t) % 100;
+    slot := *t.Slots[stressRandom(t) % STRESS_SLOTS];
+    if r < 45 {
+        stressRelease(t, slot);
+        stressAllocate(t, slot);
+    } else if r < 65 {
+        if slot.Memory == null  stressAllocate(t, slot);
+        else                    stressResize(t, slot);
+    } else if r < 80 {
+        if slot.Memory != null && slot.Size > 65535  return;
+        packed := ifx slot.Memory == null then 0 else (cast(u64) slot.Size << 48) | cast(u64) slot.Memory;
+        old := atomicExchange(*stressExchange[stressRandom(t) % STRESS_EXCHANGE], packed, .AcqRel);
+        slot.* = stressUnpack(old);
+        if slot.Memory != null  t.Bad += stressCheck(slot.Memory, 0, slot.Size, slot.Memory);
+    } else {
+        stressRelease(t, slot);
+    }
+}
+
+stressUnpack :: (packed: u64) -> StressSlot {
+    if packed == 0  return .{};
+    return .{ cast(*u8) (packed & 0xFFFF_FFFF_FFFF), cast(s64) (packed >> 48), 16 };
+}
+
+// Sizes: 70 percent to 256 bytes, 20 percent to 4 KiB, 9.5 percent to 64 KiB, 0.5 percent large
+// blocks to 1 MiB. 10 percent of the blocks have an alignment of 32 to 4,096.
+stressSize :: (t: *StressThread) -> s64 {
+    r := stressRandom(t) % 1000;
+    if r < 700  return stressRandom(t) % 257;
+    if r < 900  return stressRandom(t) % 4097;
+    if r < 995  return stressRandom(t) % 65537;
+    return 128 * KiB + stressRandom(t) % (896 * KiB);
+}
+
+stressAllocate :: (t: *StressThread, slot: *StressSlot) {
+    size := stressSize(t);
+    alignment := ifx stressRandom(t) % 10 == 0 then (1 << (5 + stressRandom(t) % 8)) else 16;
+    p := cast(*u8) alloc(size, alignment, allocator = HEAP_NATIVE);
+    if p == null || cast(u64) p % cast(u64) alignment != 0 {
+        t.Bad += 1;
+        return;
+    }
+    t.Bad += stressCheck(p, 0, size, null);
+    stressFill(p, size);
+    slot.* = .{ p, size, alignment };
+}
+
+stressResize :: (t: *StressThread, slot: *StressSlot) {
+    size := stressSize(t);
+    p := cast(*u8) resize(slot.Memory, slot.Size, size, slot.Alignment, allocator = HEAP_NATIVE);
+    if p == null || cast(u64) p % cast(u64) slot.Alignment != 0 {
+        t.Bad += 1;
+        return;
+    }
+    kept := ifx size < slot.Size then size else slot.Size;
+    t.Bad += stressCheck(p, 0, kept, slot.Memory);
+    t.Bad += stressCheck(p, kept, size, null);
+    stressFill(p, size);
+    slot.Memory = p;
+    slot.Size = size;
+}
+
+stressRelease :: (t: *StressThread, slot: *StressSlot) {
+    if slot.Memory == null  return;
+    t.Bad += stressCheck(slot.Memory, 0, slot.Size, slot.Memory);
+    free(slot.Memory, allocator = HEAP_NATIVE);
+    slot.* = .{};
+}
+
+stressPattern :: (base: *u8, i: s64) -> u8 #force_inline {
+    a := cast(u64) base;
+    return cast(u8) ((a >> 4) + (a >> 20) + cast(u64) i * 0x9D);
+}
+
+stressFill :: (p: *u8, size: s64) {
+    for i: 0..<size  p[i] = stressPattern(p, i);
+}
+
+// The count of wrong bytes of p in from ..< to: the pattern of base, or zero when base is null.
+stressCheck :: (p: *u8, from: s64, to: s64, base: *u8) -> s64 {
+    bad := 0;
+    i := from;
+    for i < to {
+        expected := ifx base == null then 0 else stressPattern(base, i);
+        if p[i] != expected  bad += 1;
+        if i - from < STRESS_EDGE || to - i <= STRESS_EDGE + STRESS_STEP  i += 1;
+        else                                                          i += STRESS_STEP;
+    }
+    return bad;
+}
+
+// xorshift64*
+stressRandom :: (t: *StressThread) -> s64 {
+    x := t.Random;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    t.Random = x;
+    return cast(s64) ((x * 0x2545_F491_4F6C_DD1D) >> 1);
+}
