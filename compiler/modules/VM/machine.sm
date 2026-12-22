@@ -28,7 +28,7 @@ STRINGS_RESERVE :: 4 * GiB;
 
 Handler :: #type (vm: *Machine, f: *u8, ip: *u32) -> bool;
 
-OP_COUNT :: cast(s64) Op.FmaF64 + 1;
+OP_COUNT :: cast(s64) Op.Simd + 1;
 
 // Gives the source file with a path, or null.
 FileResolver :: struct {
@@ -64,7 +64,8 @@ Options :: struct {
     Resolver:     ForeignResolver; // #foreign calls; without Resolve they are an error
     Files:        FileResolver;    // the files of compilerReport locations
     Compiler:     CompilerHandler; // #compiler calls; without Call they are an error
-    Code:         CodeHandler;     // #code with #unquote; without Quote it is an error
+    Code:           CodeHandler;     // #code with #unquote; without Quote it is an error
+    TargetFeatures: u64;             // baseline Target.CpuFeature flags; 0 defaults to SSE2 (1)
 }
 
 // In front of each frame. The frame starts at the next multiple of its alignment.
@@ -126,8 +127,9 @@ Machine :: struct #no_copy {
     ForeignFns:   [..] *void;  // by IR.ProcRef: the resolved C function
     ForeignNames: [..] string; // the C names called through libffi, each once
     TailArgs:     [..] u64;    // the arguments of a tail call while the frame is replaced
-    HookFrame:    *u8;         // the frame and instruction of the running CompilerHandler or CodeHandler call
-    HookIP:       *u32;
+    HookFrame:      *u8;         // the frame and instruction of the running CompilerHandler or CodeHandler call
+    HookIP:         *u32;
+    TargetFeatures: u64;         // baseline Target.CpuFeature flags for CpuHasFeature
 }
 
 // Makes the memory of m (globals and strings) and prepares the first run (begin). Call destroy
@@ -136,6 +138,7 @@ init :: (vm: *Machine, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuil
     zeroBytes(cast(*u8) vm, sizeOf(Machine));
     init(*vm.Prog, m, allocator);
     vm.M = m;
+    vm.TargetFeatures = ifx opts.TargetFeatures != 0 then opts.TargetFeatures else 1; // SSE2 default
     a := vm.Prog.Alloc;
     vm.Kinds.Allocator        = a;
     vm.ForeignFns.Allocator   = a;
@@ -593,7 +596,7 @@ writeConstMem :: (vm: *Machine, addr: *u8, v: IR.Value, t: *Types.Type) {
                 if fl.BitSize > 0  writeConstBits(vm, addr + fl.Offset, e, fl);
                 else               writeConstMem(vm, addr + fl.Offset, e, fl.Type);
             }
-        case .Array;
+        case .Array, .Simd;
             for e, i: agg.Elems  writeConstMem(vm, addr + i * au.Elem.Size, e, au.Elem);
         case .Union;
             if agg.Elems.Count == 1  writeConstMem(vm, addr, agg.Elems[0], au.Fields[agg.UnionField].Type);

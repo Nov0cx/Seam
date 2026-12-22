@@ -276,6 +276,7 @@ lowerValue :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
             }
             oc, isOp := HM.get(l.Checked.OperatorCalls, n);
             if isOp && !oc.Deref  return lowerCall(l, oc.Call, t);
+            if Types.isSimd(typeOf(l, v.Expr))  return lowerSimdIndexRead(l, v, t);
             return load(l, t, lowerAddr(l, n));
         case .Deref;
             return load(l, t, lowerAddr(l, n));
@@ -328,6 +329,10 @@ lowerSelector :: (l: *Lowerer, v: *Ast.Selector, t: *Types.Type) -> IR.Value {
         return load(l, t, varAddr(l, e));
     }
     base := Types.underlying(typeOf(l, v.Expr));
+    if base.Kind == .Simd {
+        swiz, isSwiz := HM.get(l.Checked.SimdSwizzles, v);
+        if isSwiz  return lowerSimdSwizzleRead(l, v, t, swiz);
+    }
     if base.Kind == .String || base.Kind == .Slice || base.Kind == .DynamicArray {
         // s.Data, s.Count, a.Allocated. A field in memory is read alone, not with the whole value.
         if base.Kind == .DynamicArray && v.Expr.Kind != .Ident && hasAddress(l, *v.Base) && hasAddress(l, v.Expr) {
@@ -684,6 +689,7 @@ lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
         return load(l, Types.tBool, result);
     }
     if v.Op == .EqEq || v.Op == .NotEq || v.Op == .Lt || v.Op == .LtEq || v.Op == .Gt || v.Op == .GtEq {
+        if Types.isSimd(t)  return lowerSimdBinary(l, v, t);
         ot  := finalType(l, v.Left);
         otu := Types.underlying(ot);
         if otu.Kind == .RelativePtr && !isConst(l, v.Left) && !isConst(l, v.Right) {
@@ -692,7 +698,9 @@ lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
             ry   := resolveRelPtrNode(l, v.Right, finalType(l, v.Right));
             return emit(l, .{ Op = .Cmp, Cmp = cmpKind(ptrT, v.Op), Type = ptrT }, lx, ry);
         }
-        x := lowerExpr(l, v.Left);
+        if Types.isSimd(t)  return lowerSimdBinary(l, v, t);
+
+    x := lowerExpr(l, v.Left);
         y := lowerExpr(l, v.Right);
         return emit(l, .{ Op = .Cmp, Cmp = cmpKind(ot, v.Op), Type = ot }, x, y);
     }
@@ -701,6 +709,8 @@ lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
         y  := lowerExpr(l, v.Right);
         return pointerAdd(l, lx, t, y, finalType(l, v.Right), v.Op == .Minus);
     }
+
+    if Types.isSimd(t)  return lowerSimdBinary(l, v, t);
 
     x := lowerExpr(l, v.Left);
     y := lowerExpr(l, v.Right);
@@ -714,7 +724,7 @@ lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
 // An arithmetic or bitwise operation on two values of type t.
 arith :: (l: *Lowerer, op: Lexer.TokenKind, t: *Types.Type, x: IR.Value, y: IR.Value) -> IR.Value {
     u      := Types.underlying(t);
-    base   := ifx u.Kind == .Enum then u.Elem else u;
+    base   := ifx u.Kind == .Simd then u.Elem else ifx u.Kind == .Enum then u.Elem else u;
     float  := base.Kind == .Float;
     signed := base.Signed;
     o: IR.Op;
@@ -799,6 +809,9 @@ convertValue :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -
     fu := Types.underlying(from);
     tu := Types.underlying(to);
     if fu == tu  return v;
+    if tu.Kind == .Simd && fu.Kind != .Simd {
+        return simdSplatScalar(l, v, from, tu);
+    }
     if isSliceLike(fu.Kind) && isSliceLike(tu.Kind) {
         elem  := ifx tu.Kind == .String then Types.tU8 else tu.Elem;
         ptrT  := ptrTo(l, elem);
@@ -854,6 +867,7 @@ convertValue :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -
 
 // T.{...} and T.[...]: a zero slot with struct field defaults, then the given fields or elements.
 lowerCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.Value {
+    if Types.underlying(t).Kind == .Simd  return lowerSimdCompound(l, v, t);
     s := IR.valSlot(tempSlot(l, t));
     lowerCompoundInto(l, s, v, t);
     return load(l, t, s);
@@ -861,6 +875,10 @@ lowerCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.Value 
 
 lowerCompoundInto :: (l: *Lowerer, dst: IR.Value, v: *Ast.CompoundLit, t: *Types.Type) {
     tu := Types.underlying(t);
+    if tu.Kind == .Simd {
+        store(l, t, dst, lowerSimdCompound(l, v, t));
+        return;
+    }
     store(l, t, dst, IR.valZero());
     if Types.hasDefaultInit(t)  emitDefaultFields(l, dst, t);
     for elem, i: v.Elems {
@@ -954,21 +972,80 @@ storeBits :: (l: *Lowerer, unit: IR.Value, step: Check.FieldStep, v: IR.Value) {
 
 // A place that an assignment writes: an address, or a #bits field in the storage unit at Addr.
 Place :: struct {
-    Addr: IR.Value;
-    Bits: Check.FieldStep; // Bits.BitSize > 0 for a #bits field
+    Addr:       IR.Value;
+    Bits:       Check.FieldStep; // Bits.BitSize > 0 for a #bits field
+    IsSimdLane: bool;
+    IsSimdSwiz: bool;
+    SimdType:   *Types.Type;
+    SimdIndex:  IR.Value;
+    SimdSwiz:   Check.SimdSwizzle;
 }
 
 lowerPlace :: (l: *Lowerer, n: *Ast.Node) -> Place {
+    if n.Kind == .Index {
+        idx := cast(*Ast.Index) n;
+        baseT := Types.underlying(typeOf(l, idx.Expr));
+        if baseT.Kind == .Simd {
+            baseAddr := lowerAddr(l, idx.Expr);
+            iVal := toS64(l, lowerExpr(l, idx.Index), finalType(l, idx.Index));
+            if !l.NoBoundsCheck {
+                emit(l, .{ Op = .BoundsCheck, Type = Types.tS64 }, iVal, intConst(baseT.Len));
+            }
+            return .{ Addr = baseAddr, IsSimdLane = true, SimdType = baseT, SimdIndex = iVal };
+        }
+    }
+    if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        swiz, isSwiz := HM.get(l.Checked.SimdSwizzles, sel);
+        if isSwiz {
+            baseT := Types.underlying(typeOf(l, sel.Expr));
+            baseAddr := lowerAddr(l, sel.Expr);
+            return .{ Addr = baseAddr, IsSimdSwiz = true, SimdType = baseT, SimdSwiz = swiz };
+        }
+    }
     step, _ := Check.bitfieldStep(l.Checked, n);
     return .{ Addr = lowerAddr(l, n), Bits = step };
 }
 
 loadPlace :: (l: *Lowerer, p: Place, t: *Types.Type) -> IR.Value {
+    if p.IsSimdLane {
+        cur := load(l, p.SimdType, p.Addr);
+        return emit(l, .{ Op = .VecExtract, Type = t }, cur, p.SimdIndex);
+    }
+    if p.IsSimdSwiz {
+        cur := load(l, p.SimdType, p.Addr);
+        if p.SimdSwiz.Count == 1 {
+            return emit(l, .{ Op = .VecExtract, Type = t }, cur, intConst(cast(s64) p.SimdSwiz.Lanes[0]));
+        }
+        mask: [4] s32;
+        for i: 0..<cast(s64) p.SimdSwiz.Count  mask[i] = cast(s32) p.SimdSwiz.Lanes[i];
+        idx := addShuffleMask(l, mask[0..<cast(s64) p.SimdSwiz.Count]);
+        return emit(l, .{ Op = .VecShuffle, Type = t, Index = idx }, cur, cur);
+    }
     if p.Bits.BitSize > 0  return loadBits(l, p.Addr, p.Bits);
     return load(l, t, p.Addr);
 }
 
 storePlace :: (l: *Lowerer, p: Place, t: *Types.Type, v: IR.Value) {
+    if p.IsSimdLane {
+        cur := load(l, p.SimdType, p.Addr);
+        updated := emit(l, .{ Op = .VecInsert, Type = p.SimdType }, cur, p.SimdIndex, v);
+        store(l, p.SimdType, p.Addr, updated);
+        return;
+    }
+    if p.IsSimdSwiz {
+        cur := load(l, p.SimdType, p.Addr);
+        if p.SimdSwiz.Count == 1 {
+            cur = emit(l, .{ Op = .VecInsert, Type = p.SimdType }, cur, intConst(cast(s64) p.SimdSwiz.Lanes[0]), v);
+        } else {
+            for i: 0..<cast(s64) p.SimdSwiz.Count {
+                laneVal := emit(l, .{ Op = .VecExtract, Type = p.SimdType.Elem }, v, intConst(i));
+                cur = emit(l, .{ Op = .VecInsert, Type = p.SimdType }, cur, intConst(cast(s64) p.SimdSwiz.Lanes[i]), laneVal);
+            }
+        }
+        store(l, p.SimdType, p.Addr, cur);
+        return;
+    }
     if p.Bits.BitSize > 0 {
         storeBits(l, p.Addr, p.Bits, v);
         return;

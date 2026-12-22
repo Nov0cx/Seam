@@ -1,0 +1,503 @@
+// Lane-by-lane SIMD execution in the bytecode VM (Apache 2.0 license, see LICENSE).
+
+SimdOpInfo :: struct {
+    Op:      IR.Op;
+    Cmp:     IR.CmpKind;
+    Index:   s64;
+    DstType: *Types.Type;
+    SrcType: *Types.Type;
+    Mask:    [] s32;
+}
+
+simdReadLaneU64 :: (ptr: *u8, lane: s64, elem: *Types.Type) -> u64 {
+    p := ptr + lane * elem.Size;
+    if elem.Size == 1  return cast(u64) p.*;
+    if elem.Size == 2  return cast(u64) (cast(*u16) p).*;
+    if elem.Size == 4  return cast(u64) (cast(*u32) p).*;
+    return (cast(*u64) p).*;
+}
+
+simdReadLaneS64 :: (ptr: *u8, lane: s64, elem: *Types.Type) -> s64 {
+    p := ptr + lane * elem.Size;
+    if elem.Size == 1  return cast(s64) (cast(*s8) p).*;
+    if elem.Size == 2  return cast(s64) (cast(*s16) p).*;
+    if elem.Size == 4  return cast(s64) (cast(*s32) p).*;
+    return (cast(*s64) p).*;
+}
+
+simdReadLaneF64 :: (ptr: *u8, lane: s64, elem: *Types.Type) -> f64 {
+    p := ptr + lane * elem.Size;
+    if elem.Size == 4  return cast(f64) (cast(*f32) p).*;
+    return (cast(*f64) p).*;
+}
+
+simdWriteLaneU64 :: (ptr: *u8, lane: s64, elem: *Types.Type, v: u64) {
+    p := ptr + lane * elem.Size;
+    if elem.Size == 1       { p.* = cast(u8) v; }
+    else if elem.Size == 2  { (cast(*u16) p).* = cast(u16) v; }
+    else if elem.Size == 4  { (cast(*u32) p).* = cast(u32) v; }
+    else                    { (cast(*u64) p).* = v; }
+}
+
+simdWriteLaneF64 :: (ptr: *u8, lane: s64, elem: *Types.Type, v: f64) {
+    p := ptr + lane * elem.Size;
+    if elem.Size == 4  { (cast(*f32) p).* = cast(f32) v; }
+    else               { (cast(*f64) p).* = v; }
+}
+
+simdSignedMin :: (size: s64) -> s64 {
+    if size == 1  return -128;
+    if size == 2  return -32768;
+    if size == 4  return -2147483648;
+    return cast(s64) 0x8000_0000_0000_0000;
+}
+
+simdSignedMax :: (size: s64) -> s64 {
+    if size == 1  return 127;
+    if size == 2  return 32767;
+    if size == 4  return 2147483647;
+    return 0x7FFF_FFFF_FFFF_FFFF;
+}
+
+simdUnsignedMax :: (size: s64) -> u64 {
+    if size == 1  return 0xFF;
+    if size == 2  return 0xFFFF;
+    if size == 4  return 0xFFFF_FFFF;
+    return 0xFFFF_FFFF_FFFF_FFFF;
+}
+
+hSimd :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
+    dstOff := (ip + 1).*;
+    aOff   := (ip + 2).*;
+    bOff   := (ip + 3).*;
+    cOff   := (ip + 4).*;
+    idx    := (ip + 5).*;
+    hdr    := cast(*FrameHeader) (f - HEADER_SIZE);
+    info   := hdr.Code.SimdOps[idx];
+
+    if info.Op == .TargetIntrinsic {
+        return trap(vm, f, ip, "#run code cannot call target-specific SIMD intrinsics");
+    }
+
+    if info.Op == .CpuHasFeature {
+        feat := rd(f, aOff);
+        has := (vm.TargetFeatures & feat) == feat && feat != 0;
+        wr(f, dstOff, ifx has then cast(u64) 1 else 0);
+        nx := ip + 6;
+        return #tail handlerAt(nx)(vm, f, nx);
+    }
+
+    dstPtr := ifx dstOff != NO_OFFSET then f + dstOff else null;
+    aPtr   := ifx aOff   != NO_OFFSET then f + aOff   else null;
+    bPtr   := ifx bOff   != NO_OFFSET then f + bOff   else null;
+    cPtr   := ifx cOff   != NO_OFFSET then f + cOff   else null;
+
+    dt := ifx info.DstType != null then Types.underlying(info.DstType) else null;
+    st := ifx info.SrcType != null then Types.underlying(info.SrcType) else null;
+
+    if info.Op == {
+        case .VecSplat;
+            elem := dt.Elem;
+            val := rd(f, aOff);
+            for i: 0..<dt.Len  simdWriteLaneU64(dstPtr, i, elem, val);
+
+        case .VecExtract;
+            lane := cast(s64) rd(f, bOff);
+            if lane < 0 || lane >= st.Len {
+                return trap(vm, f, ip, "SIMD lane index % out of range 0..<%" , lane, st.Len);
+            }
+            wr(f, dstOff, simdReadLaneU64(aPtr, lane, st.Elem));
+
+        case .VecInsert;
+            lane := cast(s64) rd(f, bOff);
+            if lane < 0 || lane >= dt.Len {
+                return trap(vm, f, ip, "SIMD lane index % out of range 0..<%" , lane, dt.Len);
+            }
+            copyBytes(dstPtr, aPtr, dt.Size);
+            simdWriteLaneU64(dstPtr, lane, dt.Elem, rd(f, cOff));
+
+        case .VecShuffle;
+            elem := dt.Elem;
+            nSrc := st.Len;
+            for laneIdx, i: info.Mask {
+                src := ifx cast(s64) laneIdx < nSrc then aPtr else bPtr;
+                srcLane := ifx cast(s64) laneIdx < nSrc then cast(s64) laneIdx else cast(s64) laneIdx - nSrc;
+                simdWriteLaneU64(dstPtr, i, elem, simdReadLaneU64(src, srcLane, elem));
+            }
+
+        case .VecSelect;
+            elem := dt.Elem;
+            mElem := st.Elem;
+            for i: 0..<dt.Len {
+                mv := simdReadLaneU64(aPtr, i, mElem);
+                v  := ifx mv != 0 then simdReadLaneU64(bPtr, i, elem) else simdReadLaneU64(cPtr, i, elem);
+                simdWriteLaneU64(dstPtr, i, elem, v);
+            }
+
+        case .VecAny;
+            res: u64 = 0;
+            for i: 0..<st.Len {
+                if simdReadLaneU64(aPtr, i, st.Elem) != 0 { res = 1; break; }
+            }
+            wr(f, dstOff, res);
+
+        case .VecAll;
+            res: u64 = 1;
+            for i: 0..<st.Len {
+                if simdReadLaneU64(aPtr, i, st.Elem) == 0 { res = 0; break; }
+            }
+            wr(f, dstOff, res);
+
+        case .VecExtractMask;
+            bits: u64 = 0;
+            for i: 0..<st.Len {
+                if simdReadLaneU64(aPtr, i, st.Elem) != 0 {
+                    bits |= (cast(u64) 1) << cast(u64) i;
+                }
+            }
+            wr(f, dstOff, bits);
+
+        case .VecLoadUnaligned;
+            addr := rd(f, aOff);
+            if addr == 0  return trap(vm, f, ip, "null pointer dereference");
+            copyBytes(dstPtr, cast(*u8) addr, dt.Size);
+
+        case .VecStoreUnaligned;
+            addr := rd(f, aOff);
+            if addr == 0  return trap(vm, f, ip, "null pointer dereference");
+            copyBytes(cast(*u8) addr, bPtr, dt.Size);
+
+        case .VecMaskedLoad;
+            addr := rd(f, bOff);
+            elem := dt.Elem;
+            mElem := st.Elem;
+            for i: 0..<dt.Len {
+                if simdReadLaneU64(aPtr, i, mElem) != 0 {
+                    if addr == 0  return trap(vm, f, ip, "null pointer dereference");
+                    copyBytes(dstPtr + i * elem.Size, cast(*u8) (addr + cast(u64) (i * elem.Size)), elem.Size);
+                } else {
+                    copyBytes(dstPtr + i * elem.Size, cPtr + i * elem.Size, elem.Size);
+                }
+            }
+
+        case .VecMaskedStore;
+            addr := rd(f, bOff);
+            elem := dt.Elem;
+            mElem := st.Elem;
+            for i: 0..<dt.Len {
+                if simdReadLaneU64(aPtr, i, mElem) != 0 {
+                    if addr == 0  return trap(vm, f, ip, "null pointer dereference");
+                    copyBytes(cast(*u8) (addr + cast(u64) (i * elem.Size)), cPtr + i * elem.Size, elem.Size);
+                }
+            }
+
+        case .VecBitcast;
+            if isAggregate(dt) && isAggregate(st) {
+                copyBytes(dstPtr, aPtr, dt.Size);
+            } else if !isAggregate(dt) && isAggregate(st) {
+                v: u64 = 0;
+                copyBytes(cast(*u8) *v, aPtr, dt.Size);
+                wr(f, dstOff, v);
+            } else if isAggregate(dt) && !isAggregate(st) {
+                v := rd(f, aOff);
+                copyBytes(dstPtr, cast(*u8) *v, dt.Size);
+            } else {
+                wr(f, dstOff, rd(f, aOff));
+            }
+
+        case .VecCast;
+            sElem := st.Elem;
+            dElem := dt.Elem;
+            for i: 0..<dt.Len {
+                if sElem.Kind == .Float && dElem.Kind == .Float {
+                    simdWriteLaneF64(dstPtr, i, dElem, simdReadLaneF64(aPtr, i, sElem));
+                } else if sElem.Kind == .Float && dElem.Kind == .Int {
+                    fv := simdReadLaneF64(aPtr, i, sElem);
+                    if dElem.Signed  simdWriteLaneU64(dstPtr, i, dElem, cast(u64) cast(s64) fv);
+                    else             simdWriteLaneU64(dstPtr, i, dElem, cast(u64) fv);
+                } else if sElem.Kind == .Int && dElem.Kind == .Float {
+                    fv := ifx sElem.Signed then cast(f64) simdReadLaneS64(aPtr, i, sElem) else cast(f64) simdReadLaneU64(aPtr, i, sElem);
+                    simdWriteLaneF64(dstPtr, i, dElem, fv);
+                } else {
+                    iv := ifx sElem.Signed then cast(u64) simdReadLaneS64(aPtr, i, sElem) else simdReadLaneU64(aPtr, i, sElem);
+                    simdWriteLaneU64(dstPtr, i, dElem, iv);
+                }
+            }
+
+        case .VecCmp;
+            sElem := st.Elem;
+            mElem := dt.Elem;
+            allOnes := simdUnsignedMax(mElem.Size);
+            for i: 0..<st.Len {
+                res := false;
+                if sElem.Kind == .Float {
+                    av := simdReadLaneF64(aPtr, i, sElem);
+                    bv := simdReadLaneF64(bPtr, i, sElem);
+                    if info.Cmp == {
+                        case .Eq;  res = av == bv;
+                        case .Ne;  res = av != bv;
+                        case .LtF; res = av < bv;
+                        case .LeF; res = av <= bv;
+                        case .GtF; res = av > bv;
+                        case .GeF; res = av >= bv;
+                    }
+                } else if sElem.Signed {
+                    av := simdReadLaneS64(aPtr, i, sElem);
+                    bv := simdReadLaneS64(bPtr, i, sElem);
+                    if info.Cmp == {
+                        case .Eq;  res = av == bv;
+                        case .Ne;  res = av != bv;
+                        case .LtS; res = av < bv;
+                        case .LeS; res = av <= bv;
+                        case .GtS; res = av > bv;
+                        case .GeS; res = av >= bv;
+                    }
+                } else {
+                    av := simdReadLaneU64(aPtr, i, sElem);
+                    bv := simdReadLaneU64(bPtr, i, sElem);
+                    if info.Cmp == {
+                        case .Eq;  res = av == bv;
+                        case .Ne;  res = av != bv;
+                        case .LtU; res = av < bv;
+                        case .LeU; res = av <= bv;
+                        case .GtU; res = av > bv;
+                        case .GeU; res = av >= bv;
+                    }
+                }
+                simdWriteLaneU64(dstPtr, i, mElem, ifx res then allOnes else 0);
+            }
+
+        case .VecReduce;
+            elem := st.Elem;
+            rop := cast(IR.VecReduceOp) info.Index;
+            if elem.Kind == .Float {
+                acc := simdReadLaneF64(aPtr, 0, elem);
+                for i: 1..<st.Len {
+                    v := simdReadLaneF64(aPtr, i, elem);
+                    if rop == {
+                        case .Add; acc += v;
+                        case .Mul; acc *= v;
+                        case .Min; if v < acc  acc = v;
+                        case .Max; if v > acc  acc = v;
+                    }
+                }
+                if elem.Size == 4 {
+                    f32v := cast(f32) acc;
+                    wr(f, dstOff, cast(u64) (cast(*u32) *f32v).*);
+                } else {
+                    wr(f, dstOff, (cast(*u64) *acc).*);
+                }
+            } else if elem.Signed {
+                acc := simdReadLaneS64(aPtr, 0, elem);
+                for i: 1..<st.Len {
+                    v := simdReadLaneS64(aPtr, i, elem);
+                    if rop == {
+                        case .Add; acc += v;
+                        case .Mul; acc *= v;
+                        case .Min; if v < acc  acc = v;
+                        case .Max; if v > acc  acc = v;
+                        case .And; acc &= v;
+                        case .Or;  acc |= v;
+                        case .Xor; acc ^= v;
+                    }
+                }
+                wr(f, dstOff, (cast(u64) acc) & simdUnsignedMax(elem.Size));
+            } else {
+                acc := simdReadLaneU64(aPtr, 0, elem);
+                for i: 1..<st.Len {
+                    v := simdReadLaneU64(aPtr, i, elem);
+                    if rop == {
+                        case .Add; acc += v;
+                        case .Mul; acc *= v;
+                        case .Min; if v < acc  acc = v;
+                        case .Max; if v > acc  acc = v;
+                        case .And; acc &= v;
+                        case .Or;  acc |= v;
+                        case .Xor; acc ^= v;
+                    }
+                }
+                wr(f, dstOff, acc & simdUnsignedMax(elem.Size));
+            }
+
+        case .VecMath;
+            elem := dt.Elem;
+            mop := cast(IR.VecMathOp) info.Index;
+            for i: 0..<dt.Len {
+                if elem.Kind == .Float {
+                    av := simdReadLaneF64(aPtr, i, elem);
+                    res := av;
+                    if mop == {
+                        case .Min;   bv := simdReadLaneF64(bPtr, i, elem); res = ifx av < bv then av else bv;
+                        case .Max;   bv := simdReadLaneF64(bPtr, i, elem); res = ifx av > bv then av else bv;
+                        case .Abs;   res = ifx av < 0.0 then -av else av;
+                        case .Sqrt;  res = Math.sqrt(av);
+                        case .Floor; res = Math.floor(av);
+                        case .Ceil;  res = Math.ceil(av);
+                        case .Trunc; res = Math.trunc(av);
+                        case .Round; res = Math.round(av);
+                        case .Fma;
+                            bv := simdReadLaneF64(bPtr, i, elem);
+                            cv := simdReadLaneF64(cPtr, i, elem);
+                            res = ifx elem.Size == 4 then cast(f64) Math.fma(cast(f32) av, cast(f32) bv, cast(f32) cv) else Math.fma(av, bv, cv);
+                        case .Clamp;
+                            lo := simdReadLaneF64(bPtr, i, elem);
+                            hi := simdReadLaneF64(cPtr, i, elem);
+                            if res < lo  res = lo;
+                            if res > hi  res = hi;
+                    }
+                    simdWriteLaneF64(dstPtr, i, elem, res);
+                } else if elem.Signed {
+                    av := simdReadLaneS64(aPtr, i, elem);
+                    res := av;
+                    loB := simdSignedMin(elem.Size);
+                    hiB := simdSignedMax(elem.Size);
+                    if mop == {
+                        case .Min;   bv := simdReadLaneS64(bPtr, i, elem); res = ifx av < bv then av else bv;
+                        case .Max;   bv := simdReadLaneS64(bPtr, i, elem); res = ifx av > bv then av else bv;
+                        case .Abs;   res = ifx av < 0 && av != loB then -av else av;
+                        case .Clamp;
+                            lo := simdReadLaneS64(bPtr, i, elem);
+                            hi := simdReadLaneS64(cPtr, i, elem);
+                            if res < lo  res = lo;
+                            if res > hi  res = hi;
+                        case .AddSat;
+                            bv := simdReadLaneS64(bPtr, i, elem);
+                            if elem.Size < 8 {
+                                s := av + bv;
+                                if s > hiB  s = hiB;
+                                if s < loB  s = loB;
+                                res = s;
+                            } else {
+                                if bv > 0 && av > hiB - bv       res = hiB;
+                                else if bv < 0 && av < loB - bv  res = loB;
+                                else                             res = av + bv;
+                            }
+                        case .SubSat;
+                            bv := simdReadLaneS64(bPtr, i, elem);
+                            if elem.Size < 8 {
+                                s := av - bv;
+                                if s > hiB  s = hiB;
+                                if s < loB  s = loB;
+                                res = s;
+                            } else {
+                                if bv < 0 && av > hiB + bv       res = hiB;
+                                else if bv > 0 && av < loB + bv  res = loB;
+                                else                             res = av - bv;
+                            }
+                    }
+                    simdWriteLaneU64(dstPtr, i, elem, cast(u64) res);
+                } else {
+                    av := simdReadLaneU64(aPtr, i, elem);
+                    res := av;
+                    hiB := simdUnsignedMax(elem.Size);
+                    if mop == {
+                        case .Min;   bv := simdReadLaneU64(bPtr, i, elem); res = ifx av < bv then av else bv;
+                        case .Max;   bv := simdReadLaneU64(bPtr, i, elem); res = ifx av > bv then av else bv;
+                        case .Clamp;
+                            lo := simdReadLaneU64(bPtr, i, elem);
+                            hi := simdReadLaneU64(cPtr, i, elem);
+                            if res < lo  res = lo;
+                            if res > hi  res = hi;
+                        case .AddSat;
+                            bv := simdReadLaneU64(bPtr, i, elem);
+                            if av > hiB - bv  res = hiB;
+                            else              res = av + bv;
+                        case .SubSat;
+                            bv := simdReadLaneU64(bPtr, i, elem);
+                            if av < bv  res = 0;
+                            else        res = av - bv;
+                    }
+                    simdWriteLaneU64(dstPtr, i, elem, res);
+                }
+            }
+
+        case .Neg;
+            elem := dt.Elem;
+            for i: 0..<dt.Len {
+                if elem.Kind == .Float {
+                    simdWriteLaneF64(dstPtr, i, elem, -simdReadLaneF64(aPtr, i, elem));
+                } else {
+                    simdWriteLaneU64(dstPtr, i, elem, cast(u64) -simdReadLaneS64(aPtr, i, elem));
+                }
+            }
+
+        case .Not;
+            elem := dt.Elem;
+            for i: 0..<dt.Len {
+                simdWriteLaneU64(dstPtr, i, elem, ~simdReadLaneU64(aPtr, i, elem));
+            }
+
+        case .Add, .Sub, .Mul, .DivS, .DivU, .DivF, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
+            elem := dt.Elem;
+            bits := cast(u64) (elem.Size * 8);
+            for i: 0..<dt.Len {
+                if elem.Kind == .Float {
+                    av := simdReadLaneF64(aPtr, i, elem);
+                    bv := simdReadLaneF64(bPtr, i, elem);
+                    res: f64 = 0.0;
+                    if info.Op == {
+                        case .Add;  res = av + bv;
+                        case .Sub;  res = av - bv;
+                        case .Mul;  res = av * bv;
+                        case .DivF; res = av / bv;
+                    }
+                    simdWriteLaneF64(dstPtr, i, elem, res);
+                } else if info.Op == .DivS || info.Op == .RemS {
+                    av := simdReadLaneS64(aPtr, i, elem);
+                    bv := simdReadLaneS64(bPtr, i, elem);
+                    if bv == 0  return trap(vm, f, ip, "integer division by zero");
+                    minV := simdSignedMin(elem.Size);
+                    res: s64 = 0;
+                    if av == minV && bv == -1 {
+                        res = ifx info.Op == .DivS then minV else 0;
+                    } else {
+                        res = ifx info.Op == .DivS then av / bv else av % bv;
+                    }
+                    simdWriteLaneU64(dstPtr, i, elem, cast(u64) res);
+                } else if info.Op == .DivU || info.Op == .RemU {
+                    av := simdReadLaneU64(aPtr, i, elem);
+                    bv := simdReadLaneU64(bPtr, i, elem);
+                    if bv == 0  return trap(vm, f, ip, "integer division by zero");
+                    res := ifx info.Op == .DivU then av / bv else av % bv;
+                    simdWriteLaneU64(dstPtr, i, elem, res);
+                } else if info.Op == .Shl || info.Op == .ShrS || info.Op == .ShrU {
+                    sh: u64 = 0;
+                    if elem.Signed {
+                        sv := simdReadLaneS64(bPtr, i, elem);
+                        if sv < 0 || cast(u64) sv >= bits  return trap(vm, f, ip, "shift count % out of range", sv);
+                        sh = cast(u64) sv;
+                    } else {
+                        uv := simdReadLaneU64(bPtr, i, elem);
+                        if uv >= bits  return trap(vm, f, ip, "shift count % out of range", uv);
+                        sh = uv;
+                    }
+                    if info.Op == .Shl {
+                        simdWriteLaneU64(dstPtr, i, elem, simdReadLaneU64(aPtr, i, elem) << sh);
+                    } else if info.Op == .ShrS {
+                        simdWriteLaneU64(dstPtr, i, elem, cast(u64) (simdReadLaneS64(aPtr, i, elem) >> cast(s64) sh));
+                    } else {
+                        simdWriteLaneU64(dstPtr, i, elem, simdReadLaneU64(aPtr, i, elem) >> sh);
+                    }
+                } else {
+                    av := simdReadLaneU64(aPtr, i, elem);
+                    bv := simdReadLaneU64(bPtr, i, elem);
+                    res: u64 = 0;
+                    if info.Op == {
+                        case .Add; res = av + bv;
+                        case .Sub; res = av - bv;
+                        case .Mul; res = av * bv;
+                        case .And; res = av & bv;
+                        case .Or;  res = av | bv;
+                        case .Xor; res = av ^ bv;
+                    }
+                    simdWriteLaneU64(dstPtr, i, elem, res);
+                }
+            }
+
+        case;
+            return trap(vm, f, ip, "unsupported SIMD op in VM");
+    }
+
+    nx := ip + 6;
+    return #tail handlerAt(nx)(vm, f, nx);
+}

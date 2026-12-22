@@ -84,6 +84,7 @@ Lowerer :: struct {
     Fixups:     [..] Fixup;
     Spans:      [..] PCSpan;
     Foreign:    [..] ForeignCall;
+    SimdOps:    [..] SimdOpInfo;
     Block:      s64;
     Index:      s64;      // of the instruction in the block
 }
@@ -100,6 +101,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.Fixups.Allocator  = TEMP;
     l.Spans.Allocator   = TEMP;
     l.Foreign.Allocator = TEMP;
+    l.SimdOps.Allocator = TEMP;
     l.Aggs.Allocator    = TEMP;
     l.Consts     = HM.create(u64, CachedConst, 32, TEMP);
     l.StrOps     = newArray(l.M.Strings.Count, u32, TEMP);
@@ -168,6 +170,8 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
         pc.ForeignCalls[i].ArgTypes = newArray(f.ArgTypes.Count, *Types.Type, prog.Alloc);
         for t, j: f.ArgTypes  pc.ForeignCalls[i].ArgTypes[j] = t;
     }
+    pc.SimdOps = newArray(l.SimdOps.Count, SimdOpInfo, prog.Alloc);
+    for s, i: l.SimdOps  pc.SimdOps[i] = s;
     pc.Spans = newArray(l.Spans.Count, PCSpan, prog.Alloc);
     for s, i: l.Spans  pc.Spans[i] = s;
     return pc;
@@ -811,15 +815,27 @@ lowerInstr :: (l: *Lowerer, instr: IR.Instr, next: s64) {
     a := instr.Args;
     if instr.Op == {
         case .Add, .Sub, .Mul, .DivS, .DivU, .DivF, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
-            lowerBinary(l, instr);
+            if Types.isSimd(instr.Type) {
+                lowerSimdInstr(l, instr);
+            } else {
+                lowerBinary(l, instr);
+            }
 
         case .Neg;
+            if Types.isSimd(instr.Type) {
+                lowerSimdInstr(l, instr);
+                return;
+            }
             base := intBase(instr.Type);
             op := ifx base.Kind == .Float then floatOp(.NegF32, base.Size) else widthOp(.NegI8, base.Size);
             d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
             emit2(l, op, d.Offset, scalar(l, a[0], instr.Type));
 
         case .Not;
+            if Types.isSimd(instr.Type) {
+                lowerSimdInstr(l, instr);
+                return;
+            }
             base := intBase(instr.Type);
             op := ifx base.Kind == .Bool then Op.NotBool else widthOp(.NotI8, base.Size);
             d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
@@ -927,6 +943,12 @@ lowerInstr :: (l: *Lowerer, instr: IR.Instr, next: s64) {
         case .Syscall;
             _ = define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
             emit0(l, .Syscall);
+
+        case .VecCmp, .VecSplat, .VecExtract, .VecInsert, .VecShuffle, .VecSelect, .VecReduce,
+             .VecAny, .VecAll, .VecExtractMask, .VecMath, .VecCast, .VecBitcast,
+             .VecLoadUnaligned, .VecStoreUnaligned, .VecMaskedLoad, .VecMaskedStore,
+             .CpuHasFeature, .TargetIntrinsic;
+            lowerSimdInstr(l, instr);
 
         case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs;
             first: Op;
@@ -1426,4 +1448,118 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
     word(l, cast(u32) argOps.Count);
     for x: resOps  word(l, x);
     for x: argOps  word(l, x);
+}
+
+simdValType :: (l: *Lowerer, v: IR.Value, fallback: *Types.Type) -> *Types.Type {
+    if v.Kind == .Reg  return l.P.RegTypes[cast(s64) v.RegVal];
+    return fallback;
+}
+
+lowerSimdInstr :: (l: *Lowerer, instr: IR.Instr) {
+    a := instr.Args;
+    info := SimdOpInfo.{
+        Op      = instr.Op,
+        Cmp     = instr.Cmp,
+        Index   = instr.Index,
+        DstType = instr.Type,
+    };
+
+    arg0: u32 = NO_OFFSET;
+    arg1: u32 = NO_OFFSET;
+    arg2: u32 = NO_OFFSET;
+
+    if instr.Op == {
+        case .TargetIntrinsic;
+            // Traps at runtime in hSimd; still define Dst so frame layout is valid.
+        case .CpuHasFeature;
+            arg0 = scalar(l, a[0], Types.tU64);
+        case .VecSplat;
+            dt := Types.underlying(instr.Type);
+            arg0 = scalar(l, a[0], dt.Elem);
+        case .VecExtract;
+            st := simdValType(l, a[0], null);
+            info.SrcType = st;
+            arg0 = aggregate(l, a[0], st);
+            arg1 = scalar(l, a[1], Types.tS64);
+        case .VecInsert;
+            dt := Types.underlying(instr.Type);
+            arg0 = aggregate(l, a[0], dt);
+            arg1 = scalar(l, a[1], Types.tS64);
+            arg2 = scalar(l, a[2], dt.Elem);
+        case .VecShuffle;
+            st := simdValType(l, a[0], instr.Type);
+            info.SrcType = st;
+            mask := l.P.ShuffleMasks[instr.Index];
+            copied := newArray(mask.Count, s32, l.Prog.Alloc);
+            for mv, i: mask  copied[i] = mv;
+            info.Mask = copied;
+            arg0 = aggregate(l, a[0], st);
+            arg1 = aggregate(l, a[1], st);
+        case .VecSelect;
+            mt := simdValType(l, a[0], null);
+            info.SrcType = mt;
+            arg0 = aggregate(l, a[0], mt);
+            arg1 = aggregate(l, a[1], instr.Type);
+            arg2 = aggregate(l, a[2], instr.Type);
+        case .VecReduce, .VecAny, .VecAll, .VecExtractMask;
+            st := simdValType(l, a[0], null);
+            info.SrcType = st;
+            arg0 = aggregate(l, a[0], st);
+        case .VecLoadUnaligned;
+            arg0 = addrReg(l, a[0]);
+        case .VecStoreUnaligned;
+            arg0 = addrReg(l, a[0]);
+            arg1 = aggregate(l, a[1], instr.Type);
+        case .VecMaskedLoad;
+            mt := simdValType(l, a[0], null);
+            info.SrcType = mt;
+            arg0 = aggregate(l, a[0], mt);
+            arg1 = addrReg(l, a[1]);
+            arg2 = aggregate(l, a[2], instr.Type);
+        case .VecMaskedStore;
+            mt := simdValType(l, a[0], null);
+            info.SrcType = mt;
+            arg0 = aggregate(l, a[0], mt);
+            arg1 = addrReg(l, a[1]);
+            arg2 = aggregate(l, a[2], instr.Type);
+        case .VecCast;
+            st := simdValType(l, a[0], null);
+            info.SrcType = st;
+            arg0 = aggregate(l, a[0], st);
+        case .VecBitcast;
+            st := simdValType(l, a[0], instr.Type);
+            info.SrcType = st;
+            arg0 = operand(l, a[0], st);
+        case .VecCmp;
+            st := simdValType(l, a[0], null);
+            if st == null  st = simdValType(l, a[1], null);
+            info.SrcType = st;
+            arg0 = aggregate(l, a[0], st);
+            arg1 = aggregate(l, a[1], st);
+        case .VecMath;
+            arg0 = aggregate(l, a[0], instr.Type);
+            if a.Count >= 2  arg1 = aggregate(l, a[1], instr.Type);
+            if a.Count >= 3  arg2 = aggregate(l, a[2], instr.Type);
+        case .Neg, .Not;
+            arg0 = aggregate(l, a[0], instr.Type);
+        case;
+            // Binary SIMD arithmetic/bitwise/shift.
+            arg0 = aggregate(l, a[0], instr.Type);
+            arg1 = aggregate(l, a[1], instr.Type);
+    }
+
+    dstOff: u32 = NO_OFFSET;
+    if instr.Dst != IR.NO_REG {
+        d := define(l, instr.Dst, newLoc(l, instr.Dst, instr.Type));
+        if d.Kind != .None  dstOff = d.Offset;
+    }
+
+    idx := cast(u32) l.SimdOps.Count;
+    arrayAdd(*l.SimdOps, info);
+    emit0(l, .Simd);
+    word(l, dstOff);
+    word(l, arg0);
+    word(l, arg1);
+    word(l, arg2);
+    word(l, idx);
 }

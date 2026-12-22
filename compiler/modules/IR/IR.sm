@@ -143,6 +143,27 @@ Op :: enum u8 {
     // A system call: Args are the number and 0 to 6 arguments, all s64; Type is s64.
     Syscall;
 
+    // SIMD vector operations. Arithmetic/bitwise/shift ops above also accept #simd [N] T.
+    VecCmp;            // Args[0], Args[1] vector; Cmp kind; Type is mask vector #simd [N] U
+    VecSplat;          // Args[0] scalar; Type is #simd [N] T
+    VecExtract;        // Args[0] vector, Args[1] lane index (s64); Type is T
+    VecInsert;         // Args[0] vector, Args[1] lane index (s64), Args[2] scalar T; Type is #simd [N] T
+    VecShuffle;        // Args[0], Args[1] vectors; Index into Proc.ShuffleMasks; Type is #simd [M] T
+    VecSelect;         // Args[0] mask, Args[1] a, Args[2] b; Type is #simd [N] T
+    VecReduce;         // Args[0] vector; Index is VecReduceOp; Type is T
+    VecAny;            // Args[0] mask vector; Type is bool
+    VecAll;            // Args[0] mask vector; Type is bool
+    VecExtractMask;    // Args[0] mask vector; Type is u64
+    VecMath;           // Args[0..] vectors; Index is VecMathOp; Type is #simd [N] T
+    VecCast;           // Args[0] vector; Type is target #simd [N] DstT
+    VecBitcast;        // Args[0] vector or scalar; Type is target type of same byte size
+    VecLoadUnaligned;  // Args[0] ptr; Type is #simd [N] T
+    VecStoreUnaligned; // Args[0] ptr, Args[1] vector; Type is #simd [N] T
+    VecMaskedLoad;     // Args[0] mask, Args[1] ptr, Args[2] fallback; Type is #simd [N] T
+    VecMaskedStore;    // Args[0] mask, Args[1] ptr, Args[2] vector; Type is #simd [N] T
+    CpuHasFeature;     // Args[0] feature (CpuFeature / u64); Type is bool
+    TargetIntrinsic;   // Args[0..]; Index encodes (kind | (imm << 16)); Type is result type (void for stores)
+
     // Terminators.
     Br;    // to ThenBlock
     BrIf;  // Args[0] cond, ThenBlock, ElseBlock
@@ -264,6 +285,31 @@ MAX_MEMORY_ORDER :: cast(s64) Types.MemoryOrder.SeqCst;
 
 MemoryOrder :: Types.MemoryOrder;
 
+VecReduceOp :: enum u8 {
+    Add;
+    Mul;
+    Min;
+    Max;
+    And;
+    Or;
+    Xor;
+}
+
+VecMathOp :: enum u8 {
+    Min;
+    Max;
+    Abs;
+    Sqrt;
+    Floor;
+    Ceil;
+    Trunc;
+    Round;
+    Fma;
+    Clamp;
+    AddSat;
+    SubSat;
+}
+
 CMPXCHG_WEAK :: cast(s64) 0x100;
 
 Instr :: struct {
@@ -341,13 +387,15 @@ Proc :: struct {
     Scopes:    [..] ScopeInfo;
     RefParams: [..] RefParam;
     DebugVars: [..] DebugVar;
-    Blocks:    [..] Block;
-    RegTypes:  [..] *Types.Type; // indexed by Reg
-    File:      *Source.SourceFile; // null falls back to Module.File
-    Span:      Source.Span;
-    Cold:      bool;
-    CName:     string; // C symbol of a #foreign procedure (no blocks) or an #export procedure
-    Export:    bool;   // CName is a definition with external linkage
+    Blocks:         [..] Block;
+    RegTypes:       [..] *Types.Type; // indexed by Reg
+    ShuffleMasks:   [..] [] s32;      // indexed by Instr.Index for VecShuffle
+    File:           *Source.SourceFile; // null falls back to Module.File
+    Span:           Source.Span;
+    Cold:           bool;
+    TargetFeatures: u64; // Target.CpuFeature flags from #target_features(...)
+    CName:          string; // C symbol of a #foreign procedure (no blocks) or an #export procedure
+    Export:         bool;   // CName is a definition with external linkage
 }
 
 // A pointer at Bytes[Offset..<Offset + POINTER_SIZE]: the address of a Global plus Addend, or a ProcRef.
@@ -442,7 +490,8 @@ makeProc :: (m: *Module, name: string, type: *Types.Type) -> *Proc, ProcRef {
     p.RefParams.Allocator = m.Alloc;
     p.DebugVars.Allocator = m.Alloc;
     p.Blocks.Allocator    = m.Alloc;
-    p.RegTypes.Allocator  = m.Alloc;
+    p.RegTypes.Allocator     = m.Alloc;
+    p.ShuffleMasks.Allocator = m.Alloc;
 
     for t: type.Params {
         arrayAdd(*p.RegTypes, t);
@@ -719,10 +768,10 @@ emit :: (p: *Proc, b: BlockId, instr: Instr) -> Reg {
 
 hasResult :: (i: Instr) -> bool {
     if i.Op == {
-        case .Store, .AtomicStore, .Fence, .CpuRelax, .BoundsCheck, .SliceBoundsCheck, .ShiftCheck,
+        case .Store, .AtomicStore, .VecStoreUnaligned, .VecMaskedStore, .Fence, .CpuRelax, .BoundsCheck, .SliceBoundsCheck, .ShiftCheck,
              .CompilerReport, .CompilerCall, .CodeQuote, .Br, .BrIf, .Ret, .Unreachable;
             return false;
-        case .Call;
+        case .Call, .TargetIntrinsic;
             return i.Type != null && i.Type != Types.tVoid;
         case;
             return true;

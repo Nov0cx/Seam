@@ -1,0 +1,214 @@
+// Lowering of SIMD expressions, swizzles, operators and intrinsics (Apache 2.0 license, see LICENSE).
+
+addShuffleMask :: (l: *Lowerer, mask: [] s32) -> s64 {
+    idx := l.P.ShuffleMasks.Count;
+    copied := newArray(mask.Count, s32, l.M.Alloc);
+    for v, i: mask  copied[i] = v;
+    arrayAdd(*l.P.ShuffleMasks, copied);
+    return idx;
+}
+
+lowerSimdCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.Value {
+    cur := IR.valZero();
+    for elem, i: v.Elems {
+        ev := lowerExpr(l, elem);
+        cur = emit(l, .{ Op = .VecInsert, Type = t }, cur, intConst(i), ev);
+    }
+    return cur;
+}
+
+lowerSimdSwizzleRead :: (l: *Lowerer, v: *Ast.Selector, t: *Types.Type, swiz: Check.SimdSwizzle) -> IR.Value {
+    vec := lowerExpr(l, v.Expr);
+    if swiz.Count == 1 {
+        return emit(l, .{ Op = .VecExtract, Type = t }, vec, intConst(cast(s64) swiz.Lanes[0]));
+    }
+    mask: [4] s32;
+    for i: 0..<cast(s64) swiz.Count  mask[i] = cast(s32) swiz.Lanes[i];
+    idx := addShuffleMask(l, mask[0..<cast(s64) swiz.Count]);
+    return emit(l, .{ Op = .VecShuffle, Type = t, Index = idx }, vec, vec);
+}
+
+lowerSimdIndexRead :: (l: *Lowerer, v: *Ast.Index, t: *Types.Type) -> IR.Value {
+    vecT := Types.underlying(typeOf(l, v.Expr));
+    vec  := lowerExpr(l, v.Expr);
+    idx  := toS64(l, lowerExpr(l, v.Index), finalType(l, v.Index));
+    if !l.NoBoundsCheck {
+        emit(l, .{ Op = .BoundsCheck, Type = Types.tS64 }, idx, intConst(vecT.Len));
+    }
+    return emit(l, .{ Op = .VecExtract, Type = t }, vec, idx);
+}
+
+// Converts a scalar value to the element type of vecT and splats it.
+simdSplatScalar :: (l: *Lowerer, v: IR.Value, from: *Types.Type, vecT: *Types.Type) -> IR.Value {
+    elem := convertValue(l, v, from, vecT.Elem);
+    return emit(l, .{ Op = .VecSplat, Type = vecT }, elem);
+}
+
+lowerSimdBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
+    lt := finalType(l, v.Left);
+    rt := finalType(l, v.Right);
+    lu := Types.underlying(lt);
+    ru := Types.underlying(rt);
+
+    if v.Op == .EqEq || v.Op == .NotEq || v.Op == .Lt || v.Op == .LtEq || v.Op == .Gt || v.Op == .GtEq {
+        vecT := ifx lu.Kind == .Simd then lu else ru;
+        x := lowerExpr(l, v.Left);
+        y := lowerExpr(l, v.Right);
+        if lu.Kind != .Simd  x = simdSplatScalar(l, x, lt, vecT);
+        if ru.Kind != .Simd  y = simdSplatScalar(l, y, rt, vecT);
+        return emit(l, .{ Op = .VecCmp, Cmp = cmpKind(vecT.Elem, v.Op), Type = t }, x, y);
+    }
+
+    vecT := Types.underlying(t);
+    x := lowerExpr(l, v.Left);
+    y := lowerExpr(l, v.Right);
+
+    if v.Op == .Shl || v.Op == .Shr {
+        if ru.Kind != .Simd {
+            sc := shiftCount(l, y, rt, vecT.Elem);
+            y = emit(l, .{ Op = .VecSplat, Type = vecT }, sc);
+        }
+        return arith(l, v.Op, vecT, x, y);
+    }
+
+    if lu.Kind != .Simd  x = simdSplatScalar(l, x, lt, vecT);
+    if ru.Kind != .Simd  y = simdSplatScalar(l, y, rt, vecT);
+    return arith(l, v.Op, vecT, x, y);
+}
+
+lowerSimdCall :: (l: *Lowerer, v: *Ast.Call, t: *Types.Type) -> IR.Value {
+    sc, found := HM.get(l.Checked.SimdCalls, v);
+    assert(found, "lower: missing SimdCall for SIMD intrinsic");
+
+    if Check.isSimdTargetIntrinsic(sc.Kind) {
+        args := newArray(v.Args.Count, IR.Value, TEMP);
+        nArgs := v.Args.Count;
+        // Immediate argument for shift/shuffle/dp_ps is encoded in Index; pass only runtime args.
+        hasImm := sc.Kind == .X86SlliEpi32 || sc.Kind == .X86SrliEpi32 || sc.Kind == .X86SraiEpi32 ||
+                  sc.Kind == .X86ShuffleEpi32 || sc.Kind == .X86DpPs;
+        runtimeArgs := ifx hasImm then nArgs - 1 else nArgs;
+        for i: 0..<runtimeArgs  args[i] = lowerExpr(l, v.Args[i]);
+        encoded := cast(s64) sc.Kind | (cast(s64) sc.Imm << 16);
+        resT := ifx t != null then t else Types.tVoid;
+        return emit(l, .{ Op = .TargetIntrinsic, Type = resT, Index = encoded }, ..args[0..<runtimeArgs]);
+    }
+
+    if sc.Kind == {
+        case .Splat;
+            valNode := ifx v.Args.Count == 2 then v.Args[1] else v.Args[0];
+            val := lowerExpr(l, valNode);
+            return emit(l, .{ Op = .VecSplat, Type = sc.VecType }, val);
+
+        case .FromArray;
+            arr := lowerExpr(l, v.Args[0]);
+            s := IR.valSlot(tempSlot(l, sc.SrcType));
+            store(l, sc.SrcType, s, arr);
+            return emit(l, .{ Op = .VecLoadUnaligned, Type = sc.VecType }, s);
+
+        case .ToArray;
+            vec := lowerExpr(l, v.Args[0]);
+            s := IR.valSlot(tempSlot(l, sc.SrcType));
+            emit(l, .{ Op = .VecStoreUnaligned, Type = sc.VecType }, s, vec);
+            return load(l, sc.SrcType, s);
+
+        case .LoadUnaligned;
+            ptrNode := ifx v.Args.Count == 2 then v.Args[1] else v.Args[0];
+            ptr := lowerExpr(l, ptrNode);
+            return emit(l, .{ Op = .VecLoadUnaligned, Type = sc.VecType }, ptr);
+
+        case .StoreUnaligned;
+            ptr := lowerExpr(l, v.Args[0]);
+            vec := lowerExpr(l, v.Args[1]);
+            emit(l, .{ Op = .VecStoreUnaligned, Type = sc.VecType }, ptr, vec);
+            return IR.valNone();
+
+        case .MaskedLoad;
+            mask := lowerExpr(l, v.Args[0]);
+            ptr  := lowerExpr(l, v.Args[1]);
+            fb   := ifx sc.HasFallback then lowerExpr(l, v.Args[2]) else IR.valZero();
+            return emit(l, .{ Op = .VecMaskedLoad, Type = sc.VecType }, mask, ptr, fb);
+
+        case .MaskedStore;
+            mask := lowerExpr(l, v.Args[0]);
+            ptr  := lowerExpr(l, v.Args[1]);
+            vec  := lowerExpr(l, v.Args[2]);
+            emit(l, .{ Op = .VecMaskedStore, Type = sc.VecType }, mask, ptr, vec);
+            return IR.valNone();
+
+        case .Shuffle;
+            a := lowerExpr(l, v.Args[0]);
+            b := lowerExpr(l, v.Args[1]);
+            idx := addShuffleMask(l, sc.Indices);
+            return emit(l, .{ Op = .VecShuffle, Type = sc.VecType, Index = idx }, a, b);
+
+        case .Swizzle;
+            a := lowerExpr(l, v.Args[0]);
+            idx := addShuffleMask(l, sc.Indices);
+            return emit(l, .{ Op = .VecShuffle, Type = sc.VecType, Index = idx }, a, a);
+
+        case .Select;
+            mask := lowerExpr(l, v.Args[0]);
+            a    := lowerExpr(l, v.Args[1]);
+            b    := lowerExpr(l, v.Args[2]);
+            return emit(l, .{ Op = .VecSelect, Type = sc.VecType }, mask, a, b);
+
+        case .ReduceAdd, .ReduceMul, .ReduceMin, .ReduceMax, .ReduceAnd, .ReduceOr, .ReduceXor;
+            a := lowerExpr(l, v.Args[0]);
+            rop: IR.VecReduceOp = .Add;
+            if sc.Kind == {
+                case .ReduceAdd; rop = .Add;
+                case .ReduceMul; rop = .Mul;
+                case .ReduceMin; rop = .Min;
+                case .ReduceMax; rop = .Max;
+                case .ReduceAnd; rop = .And;
+                case .ReduceOr;  rop = .Or;
+                case .ReduceXor; rop = .Xor;
+            }
+            return emit(l, .{ Op = .VecReduce, Type = sc.VecType.Elem, Index = cast(s64) rop }, a);
+
+        case .Any;
+            return emit(l, .{ Op = .VecAny, Type = Types.tBool }, lowerExpr(l, v.Args[0]));
+
+        case .All;
+            return emit(l, .{ Op = .VecAll, Type = Types.tBool }, lowerExpr(l, v.Args[0]));
+
+        case .ExtractMask;
+            return emit(l, .{ Op = .VecExtractMask, Type = Types.tU64 }, lowerExpr(l, v.Args[0]));
+
+        case .Min, .Max, .Abs, .Sqrt, .Floor, .Ceil, .Trunc, .Round, .Fma, .Clamp, .AddSat, .SubSat;
+            mop: IR.VecMathOp = .Min;
+            if sc.Kind == {
+                case .Min;    mop = .Min;
+                case .Max;    mop = .Max;
+                case .Abs;    mop = .Abs;
+                case .Sqrt;   mop = .Sqrt;
+                case .Floor;  mop = .Floor;
+                case .Ceil;   mop = .Ceil;
+                case .Trunc;  mop = .Trunc;
+                case .Round;  mop = .Round;
+                case .Fma;    mop = .Fma;
+                case .Clamp;  mop = .Clamp;
+                case .AddSat; mop = .AddSat;
+                case .SubSat; mop = .SubSat;
+            }
+            args := newArray(v.Args.Count, IR.Value, TEMP);
+            for arg, i: v.Args  args[i] = lowerExpr(l, arg);
+            return emit(l, .{ Op = .VecMath, Type = sc.VecType, Index = cast(s64) mop }, ..args);
+
+        case .CastLanes;
+            a := lowerExpr(l, v.Args[1]);
+            return emit(l, .{ Op = .VecCast, Type = sc.VecType }, a);
+
+        case .Bitcast;
+            a := lowerExpr(l, v.Args[1]);
+            return emit(l, .{ Op = .VecBitcast, Type = sc.VecType }, a);
+
+        case .CpuHasFeature;
+            feat := lowerExpr(l, v.Args[0]);
+            return emit(l, .{ Op = .CpuHasFeature, Type = Types.tBool }, feat);
+
+        case;
+            assert(false, "lower: unsupported SimdIntrinsic");
+            return IR.valNone();
+    }
+}
