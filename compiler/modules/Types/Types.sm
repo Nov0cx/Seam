@@ -22,6 +22,7 @@ Kind :: enum u8 {
     Pointer;
     RelativePtr;
     Array;
+    Simd;
     Slice;
     DynamicArray;
     Struct;
@@ -176,6 +177,7 @@ Table :: struct #no_copy {
     Slices:              *HM.Map(*Type, *Type);
     DynArrays:           *HM.Map(*Type, *Type);
     Arrays:              *HM.Map(*Type, *HM.Map(s64, *Type));
+    Simds:               *HM.Map(*Type, *HM.Map(s64, *Type));
     Procs:               [..] *Type;
     Tuples:              [..] *Type;
     // By the hash of a signature or element list: the index of the last entry of Procs or Tuples
@@ -209,6 +211,8 @@ Table :: struct #no_copy {
     TSourceCodeLocation: *Type;
     TAny:                *Type;
     TOperatingSystem:    *Type;
+    TArchitecture:       *Type;
+    TCpuFeature:         *Type;
     TForFlags:           *Type;
     TMemoryOrder:        *Type; // MemoryOrder of the Thread module; null until its #intrinsic procedures are resolved
 
@@ -284,6 +288,7 @@ init :: (t: *Table, allocator := context.Allocator, bitfieldRule: Target.Bitfiel
     t.Slices    = HM.create(*Type, *Type, 64, allocator);
     t.DynArrays = HM.create(*Type, *Type, 32, allocator);
     t.Arrays    = HM.create(*Type, *HM.Map(s64, *Type), 32, allocator);
+    t.Simds     = HM.create(*Type, *HM.Map(s64, *Type), 16, allocator);
     emptyProcs: [..] *Type;
     t.Procs = emptyProcs;
     t.Procs.Allocator = allocator;
@@ -318,11 +323,20 @@ destroy :: (t: *Table) {
             HM.destroy(inner.*);
         }
     }
+    if t.Simds != null {
+        slot: s64 = 0;
+        for true {
+            _, inner, ok := HM.nextEntry(t.Simds, *slot);
+            if !ok  break;
+            HM.destroy(inner.*);
+        }
+    }
     HM.destroy(t.Pointers);
     HM.destroy(t.RelPtrs);
     HM.destroy(t.Slices);
     HM.destroy(t.DynArrays);
     HM.destroy(t.Arrays);
+    HM.destroy(t.Simds);
     HM.destroy(t.ProcIndex);
     HM.destroy(t.TupleIndex);
     t.ProcIndex  = null;
@@ -332,6 +346,7 @@ destroy :: (t: *Table) {
     t.Slices    = null;
     t.DynArrays = null;
     t.Arrays    = null;
+    t.Simds     = null;
     arrayFree(*t.Procs);
     arrayFree(*t.Tuples);
     arrayFree(*t.ProcPrev);
@@ -434,6 +449,31 @@ arrayOf :: (t: *Table, elem: *Type, length: s64) -> *Type {
     });
     HM.set(byLen, length, a);
     return a;
+}
+
+// #simd [length] elem. Size == length * elem.Size, Align == Size.
+simdOf :: (t: *Table, elem: *Type, length: s64) -> *Type {
+    lockTable(t);
+    defer unlockTable(t);
+    byLen, hasElem := HM.get(t.Simds, elem);
+    if hasElem {
+        existing, ok := HM.get(byLen, length);
+        if ok  return existing;
+    } else {
+        byLen = HM.create(s64, *Type, 4, t.Allocator);
+        HM.set(t.Simds, elem, byLen);
+    }
+    size := elem.Size * length;
+    v := newType(t, .{
+        Kind     = .Simd,
+        Elem     = elem,
+        Len      = length,
+        Size     = size,
+        Align    = size,
+        Complete = true,
+    });
+    HM.set(byLen, length, v);
+    return v;
 }
 
 procType :: (t: *Table, params: [] *Type, results: [] *Type, isVariadic := false, cCall := false, cVariadic := false) -> *Type {
@@ -724,6 +764,25 @@ isBoolean :: (t: *Type) -> bool {
     return u.Kind == .Bool || u.Kind == .UntypedBool;
 }
 
+isSimd :: (t: *Type) -> bool {
+    u := underlying(t);
+    return u != null && u.Kind == .Simd;
+}
+
+// True for the numeric scalar lane types allowed in #simd [N] T.
+isSimdElem :: (t: *Type) -> bool {
+    if t == null || t.Kind == .Distinct  return false;
+    return (t.Kind == .Int && t != *_tCodeHandle) || t.Kind == .Float;
+}
+
+// Unsigned integer lane type of the same bit width as elem.
+simdMaskElem :: (elem: *Type) -> *Type {
+    if elem.Size == 1  return tU8;
+    if elem.Size == 2  return tU16;
+    if elem.Size == 4  return tU32;
+    return tU64;
+}
+
 // The type of an untyped constant that nothing gives a type to.
 defaultType :: (t: *Type) -> *Type {
     if t.Kind == {
@@ -810,6 +869,9 @@ write :: (b: *StringBuilder, t: *Type) {
         case .Array;
             formatToBuilder(b, "[%] ", t.Len);
             write(b, t.Elem);
+        case .Simd;
+            formatToBuilder(b, "#simd [%] ", t.Len);
+            write(b, t.Elem);
         case .Slice;
             builderAppend(b, "[] ");
             write(b, t.Elem);
@@ -891,9 +953,9 @@ _tUntypedNull   := Type.{ Kind = .UntypedNull, Name = "untyped null", Complete =
 initRuntimeTypes :: (t: *Table) {
     a := arenaAllocator(*t.Arena);
 
-    tagNames := [15] string.[
+    tagNames := [16] string.[
         "Void", "Integer", "Float", "Bool", "String", "Pointer", "RelativePointer",
-        "Procedure", "Struct", "Union", "Array", "Enum", "Distinct", "Any", "Type",
+        "Procedure", "Struct", "Union", "Array", "Enum", "Distinct", "Any", "Type", "Simd",
     ];
     tagMembers := newArray(tagNames.Count, EnumMember, a);
     for name, i: tagNames {
@@ -907,6 +969,22 @@ initRuntimeTypes :: (t: *Table) {
         .{ Name = "MacOS",   Value = s128FromS64(2) },
     ];
     t.TOperatingSystem = newEnum(t, "OperatingSystem", tU8, cloneEnumMembers(t, osMembers[0..<3]));
+
+    archMembers := [2] EnumMember.[
+        .{ Name = "X86_64", Value = s128FromS64(0) },
+        .{ Name = "ARM64",  Value = s128FromS64(1) },
+    ];
+    t.TArchitecture = newEnum(t, "Architecture", tU8, cloneEnumMembers(t, archMembers[0..<2]));
+
+    cpuFeatMembers := [6] EnumMember.[
+        .{ Name = "SSE2",   Value = s128FromU64(1) },
+        .{ Name = "SSE4_1", Value = s128FromU64(2) },
+        .{ Name = "AVX",    Value = s128FromU64(4) },
+        .{ Name = "AVX2",   Value = s128FromU64(8) },
+        .{ Name = "FMA",    Value = s128FromU64(16) },
+        .{ Name = "NEON",   Value = s128FromU64(32) },
+    ];
+    t.TCpuFeature = newEnum(t, "CpuFeature", tU64, cloneEnumMembers(t, cpuFeatMembers[0..<6]), isFlags = true);
 
     forFlagsMembers := [2] EnumMember.[
         .{ Name = "Pointer", Value = s128FromS64(1) },

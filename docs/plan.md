@@ -487,13 +487,13 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 
 ### SIMD
 
-- [ ] Portable SIMD vector types: syntax (see open questions), layout and alignment, lane access and swizzles, arithmetic, bitwise and comparison operations
-- [ ] Seam IR vector types and instructions; VM support
-- [ ] Portable `Simd` standard module: shuffles, blends, horizontal reductions, masked load and store, FMA, conversions
-- [ ] Target intrinsics module (`x86_64` SSE2, SSE4.1, AVX, AVX2 and FMA, gated with `#if`)
-- [ ] LLVM backend: vector types, vector instructions and target intrinsics
+- [x] Portable SIMD vector types: `#simd [N] T` syntax, layout and alignment, lane access and swizzles, arithmetic, bitwise and comparison operations
+- [x] Seam IR vector types and instructions; VM support
+- [x] Portable `Simd` standard module: shuffles, blends, horizontal reductions, masked load and store, FMA, conversions
+- [x] Target intrinsics module (`SimdX86` SSE2, SSE4.1, AVX, AVX2 and FMA, gated with `#if ARCH` / `CPU_FEATURES`, per-procedure `#target_features` and runtime `cpuHasFeature`)
+- [x] LLVM backend: vector types, vector instructions and target intrinsics
 - [ ] Seam backend (in stage E): XMM/YMM register allocation, SSE/AVX instruction selection and encoding for x86-64 (checked against `llvm-mc --show-encoding`), later ARM64 NEON
-- [ ] Tests across the VM, LLVM and (in stage E) Seam backends
+- [x] Tests across the VM and LLVM backends (`tests/run/simd.sm`, `tests/run/simd_x86.sm`, `tests/error/simd.sm`; Seam backend tests in stage E)
 
 ### More modules
 
@@ -608,8 +608,4 @@ The Odin compiler had CI jobs for these targets that could fail. The Seam compil
 
 ## Open questions
 
-Language questions are in the design document ("Open"). They must be decided with the user before the phase that needs them:
-
-| Question | Needed before |
-| --- | --- |
-| SIMD syntax | Stage F |
+Language questions are in the design document ("Open"). They must be decided with the user before the phase that needs them. All stage F questions are decided; only the final language name and file extensions remain open.

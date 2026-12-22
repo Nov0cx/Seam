@@ -329,7 +329,7 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             if e.ProcLit != null  pi = outGet(c.Out.Lits, c.Base.Lits, e.ProcLit) or_else null;
             return .{ Mode = .Const, Type = e.Type, MacroName = mName, Proc = pi };
         case .Builtin;
-            return .{ Mode = .Builtin, Type = Types.tVoid, Builtin = e.Builtin };
+            return .{ Mode = .Builtin, Type = Types.tVoid, Builtin = e.Builtin, SimdKind = ifx e.Builtin == .Simd then cast(SimdIntrinsic) e.Index else .None };
         case .Module;
             if e.Mod == null  return invalidOp();
             return .{ Mode = .Module, Type = Types.tVoid, Mod = e.Mod };
@@ -388,6 +388,20 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
             checkError(c, u.Expr.Span, "cannot take the address of a '#bits' field");
             return invalidOp();
         }
+        if u.Expr != null && u.Expr.Kind == .Index {
+            idxBase := (cast(*Ast.Index) u.Expr).Expr;
+            if idxBase != null && idxBase.ExprType != null && Types.isSimd(idxBase.ExprType) {
+                checkError(c, u.Expr.Span, "cannot take the address of a SIMD vector lane");
+                return invalidOp();
+            }
+        }
+        if u.Expr != null && u.Expr.Kind == .Selector {
+            _, isSwiz := HM.get(c.Out.SimdSwizzles, cast(*Ast.Selector) u.Expr);
+            if isSwiz {
+                checkError(c, u.Expr.Span, "cannot take the address of a SIMD swizzle");
+                return invalidOp();
+            }
+        }
         noteChange(c, u.Expr);
         return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, x.Type) };
     }
@@ -402,6 +416,13 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
         if !useAsValue(c, *x, u.Expr)  return invalidOp();
         opRes, handled := checkUnaryOperator(c, u, x);
         if handled  return opRes;
+        if Types.isSimd(x.Type) {
+            if Types.underlying(x.Type).Elem.Kind != .Int {
+                checkError(c, u.Span, "'~' requires an integer SIMD vector, found %", typeName(x.Type));
+                return invalidOp();
+            }
+            return .{ Mode = .Value, Type = x.Type };
+        }
         if !Types.isInteger(x.Type) && !Types.isEnumFlags(x.Type) {
             checkError(c, u.Span, "'~' requires an integer or enum_flags operand, found %", typeName(x.Type));
             return invalidOp();
@@ -436,6 +457,9 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
     if u.Op == .Minus {
         opRes, handled := checkUnaryOperator(c, u, x);
         if handled  return opRes;
+        if Types.isSimd(x.Type) {
+            return .{ Mode = .Value, Type = x.Type };
+        }
         if !Types.isNumeric(x.Type) {
             checkError(c, u.Span, "the operator '-' is not defined for %", typeName(x.Type));
             return invalidOp();
@@ -448,6 +472,9 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
         return .{ Mode = .Value, Type = x.Type };
     }
     if u.Op == .Plus {
+        if Types.isSimd(x.Type) {
+            return .{ Mode = .Value, Type = x.Type };
+        }
         if !Types.isNumeric(x.Type) {
             checkError(c, u.Span, "unary '+' requires a numeric operand, found %", typeName(x.Type));
             return invalidOp();
@@ -506,6 +533,7 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
         if !useAsValue(c, *l, bin.Left) || !useAsValue(c, *r, bin.Right) || isBad(l) || isBad(r)  return invalidOp();
         opRes, handled := checkBinaryOperator(c, bin, l, r);
         if handled  return opRes;
+        if Types.isSimd(l.Type)  return checkSimdShift(c, bin, *l, *r);
         if !Types.isInteger(l.Type) {
             checkError(c, bin.Left.Span, "shift requires an integer left operand, found %", typeName(l.Type));
             return invalidOp();
@@ -559,6 +587,9 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
 
         opRes, handled := checkBinaryOperator(c, bin, l, r);
         if handled  return opRes;
+        if Types.isSimd(l.Type) || Types.isSimd(r.Type) {
+            return checkSimdCompare(c, bin, *l, *r);
+        }
 
         // Re-check left with right's type if left is untyped (e.g. .Foo == x).
         common := unifyBinaryTypes(c, *l, bin.Left, *r, bin.Right, bin.Span);
@@ -602,6 +633,9 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
 
     opRes, handled := checkBinaryOperator(c, bin, l, r);
     if handled  return opRes;
+    if Types.isSimd(l.Type) || Types.isSimd(r.Type) {
+        return checkSimdBinary(c, bin, *l, *r);
+    }
 
     // Pointer arithmetic: p + n, p - n (also on relative pointers, yielding *T).
     if (bin.Op == .Plus || bin.Op == .Minus) && Types.isInteger(r.Type) {
@@ -815,6 +849,9 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
     }
 
     // Struct / Union (and auto-deref through *Struct or ~Struct).
+    if t.Kind == .Simd {
+        return checkSimdSwizzle(c, sel, x, t, fieldName);
+    }
     deref := false;
     rec := t;
     if rec.Kind == .Pointer || rec.Kind == .RelativePtr {
@@ -914,7 +951,7 @@ checkIndexInner :: (c: *Checker, idx: *Ast.Index, wantAddr: bool) -> Operand {
     if Types.isUntyped(iOp.Type)  finalize(c, *iOp, idx.Index);
 
     u := Types.underlying(base.Type);
-    if u.Kind == .Array {
+    if u.Kind == .Array || u.Kind == .Simd {
         if iOp.Mode == .Const && iOp.Value.Kind == .Int {
             v := Types.s128ToS64(iOp.Value.IntVal);
             if v < 0 || v >= u.Len {
@@ -1021,6 +1058,9 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
         return invalidOp();
     }
     if callee.Mode == .Builtin {
+        if callee.Builtin == .Simd {
+            return checkSimdIntrinsicCall(c, call, callee.SimdKind, expected);
+        }
         return checkBuiltinCall(c, call, callee.Builtin);
     }
     if callee.Mode == .PolyStruct {
@@ -1636,11 +1676,19 @@ convertCVararg :: (c: *Checker, x: *Operand, n: *Ast.Node) -> bool {
 checkCast :: (c: *Checker, cs: *Ast.Cast) -> Operand {
     target := checkType(c, cs.Type);
     if c.Yielded || target.Kind == .Invalid  return invalidOp();
-    x := checkExpr(c, cs.Expr, target);
+    ut := Types.underlying(target);
+    exprExp := ifx ut.Kind == .Simd then ut.Elem else target;
+    x := checkExpr(c, cs.Expr, exprExp);
     if c.Yielded || !useAsValue(c, *x, cs.Expr) || isBad(x)  return invalidOp();
     if x.Type == target {
         checkCastWarnings(c, cs, x, target);
         return x;
+    }
+    if ut.Kind == .Simd && Types.isNumeric(x.Type) {
+        if Types.isUntyped(x.Type) {
+            if !convert(c, *x, ut.Elem, cs.Expr)  return invalidOp();
+        }
+        return .{ Mode = .Value, Type = target };
     }
     if !canExplicitCast(c, x.Type, target) {
         if x.Mode == .Const && Types.isUntyped(x.Type) && !Types.isTypeValue(target) {
@@ -1666,6 +1714,7 @@ canExplicitCast :: (c: *Checker, from: *Types.Type, to: *Types.Type) -> bool {
     ut := Types.underlying(to);
     if uf == ut  return true;
     if Types.isNumeric(uf) && Types.isNumeric(ut)  return true;
+    if Types.isNumeric(uf) && ut.Kind == .Simd     return true;
     if (uf.Kind == .Enum || Types.isInteger(uf)) && (ut.Kind == .Enum || Types.isInteger(ut))  return true;
     if uf.Kind == .Bool && Types.isInteger(ut)  return true;
     if (uf.Kind == .Enum || Types.isInteger(uf)) && ut.Kind == .Bool  return true;
@@ -1744,15 +1793,20 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
     if !ensureTypeComplete(c, t, lit.Span)  return invalidOp();
 
     u := Types.underlying(t);
-    if lit.IsArray || u.Kind == .Array || u.Kind == .Slice {
-        if u.Kind != .Array && u.Kind != .Slice {
+    if lit.IsArray || u.Kind == .Array || u.Kind == .Simd || u.Kind == .Slice {
+        if u.Kind != .Array && u.Kind != .Simd && u.Kind != .Slice {
             checkError(c, lit.Span, "array literal requires an array or slice type, found %", typeName(t));
             return invalidOp();
         }
-        if u.Kind == .Array && lit.Elems.Count > u.Len {
-            checkError(c, lit.Span, "too many elements in array literal: expected at most %, found %", u.Len, lit.Elems.Count);
+        if (u.Kind == .Array || u.Kind == .Simd) && lit.Elems.Count > u.Len {
+            checkError(c, lit.Span, "too many elements in % literal: expected at most %, found %",
+                       ifx u.Kind == .Simd then "SIMD vector" else "array", u.Len, lit.Elems.Count);
         }
         for elem: lit.Elems {
+            if u.Kind == .Simd && elem.Kind == .FieldValue {
+                checkError(c, elem.Span, "SIMD vector literal does not allow named fields");
+                continue;
+            }
             eOp := checkExpr(c, elem, u.Elem);
             if c.Yielded  return invalidOp();
             if useAsValue(c, *eOp, elem) && checkNoCopy(c, *eOp, elem) {

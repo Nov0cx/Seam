@@ -222,7 +222,11 @@ checkCond :: (c: *Checker, n: *Ast.Node) -> Operand {
     x := checkExpr(c, n, Types.tBool);
     if c.Yielded || !useAsValue(c, *x, n) || isBad(x)  return invalidOp();
     if !Types.isBoolean(x.Type) {
-        checkError(c, n.Span, "the condition must be a bool, found %", typeName(x.Type));
+        if Types.isSimd(x.Type) {
+            checkError(c, n.Span, "cannot use SIMD mask vector % as a condition; use Simd.all(m) or Simd.any(m)", typeName(x.Type));
+        } else {
+            checkError(c, n.Span, "the condition must be a bool, found %", typeName(x.Type));
+        }
         return invalidOp();
     }
     if Types.isUntyped(x.Type)  convert(c, *x, Types.tBool, n);
@@ -292,6 +296,13 @@ checkAssignable :: (c: *Checker, x: Operand, n: *Ast.Node) -> bool {
         reason, isImm := immutableStringReason(c, n);
         if isImm {
             checkError(c, n.Span, "cannot assign to %", reason);
+        } else if n != null && n.Kind == .Selector {
+            swiz, isSwiz := HM.get(c.Out.SimdSwizzles, cast(*Ast.Selector) n);
+            if isSwiz && swiz.HasRepeats {
+                checkError(c, n.Span, "cannot assign to a SIMD swizzle with repeated lanes");
+            } else {
+                checkError(c, n.Span, "cannot assign to this expression");
+            }
         } else {
             checkError(c, n.Span, "cannot assign to this expression");
         }
@@ -412,6 +423,46 @@ checkCompoundAssign :: (c: *Checker, a: *Ast.Assign) {
     isShift := a.Op == .ShlEq || a.Op == .ShrEq;
     y := checkExpr(c, a.Rhs[0], ifx isShift then null else x.Type);
     if c.Yielded || !useAsValue(c, *y, a.Rhs[0]) || isBad(y)  return;
+
+    if Types.isSimd(x.Type) {
+        xu := Types.underlying(x.Type);
+        if isShift {
+            if xu.Elem.Kind != .Int {
+                checkError(c, a.Span, "SIMD shift assignment requires an integer vector, found %", typeName(x.Type));
+                return;
+            }
+            yu := Types.underlying(y.Type);
+            if yu.Kind == .Simd {
+                if yu != xu  checkError(c, a.Rhs[0].Span, "SIMD shift count must match %, found %", typeName(x.Type), typeName(y.Type));
+                return;
+            }
+            if !Types.isInteger(y.Type) {
+                checkError(c, a.Rhs[0].Span, "SIMD shift count must be % or an integer scalar, found %", typeName(x.Type), typeName(y.Type));
+                return;
+            }
+            if y.Mode == .Const && y.Value.Kind == .Int {
+                if Types.s128IsNeg(y.Value.IntVal) || Types.s128Ge(y.Value.IntVal, Types.s128FromS64(xu.Elem.Size * 8)) {
+                    checkError(c, a.Rhs[0].Span, "the shift count % is out of range", Types.s128ToS64(y.Value.IntVal));
+                    return;
+                }
+            }
+            if Types.isUntyped(y.Type)  finalize(c, *y, a.Rhs[0]);
+            return;
+        }
+        isIntOnly := a.Op == .PercentEq || a.Op == .AmpEq || a.Op == .PipeEq || a.Op == .CaretEq;
+        if isIntOnly && xu.Elem.Kind != .Int {
+            checkError(c, a.Span, "integer-only compound assignment cannot be used on %", typeName(x.Type));
+            return;
+        }
+        if y.Mode == .Const && Types.isUntyped(y.Type) {
+            convert(c, *y, xu.Elem, a.Rhs[0]);
+            return;
+        }
+        if Types.underlying(y.Type) != xu {
+            checkError(c, a.Rhs[0].Span, "cannot combine % with %; use Simd.splat(x) or cast(%) x", typeName(x.Type), typeName(y.Type), typeName(x.Type));
+        }
+        return;
+    }
 
     if isShift {
         if !Types.isInteger(x.Type) || !Types.isInteger(y.Type) {

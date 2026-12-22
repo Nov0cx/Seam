@@ -130,7 +130,7 @@ AST -> typed AST -> Seam IR -> Lowered IR -> backend
 
 ### Lowered IR
 
-- Types are machine types: `iN` (N is a multiple of 8 from 8 to 64, for parts such as `i24`), `f32`, `f64` and `ptr`. There are no aggregate types.
+- Types are machine types: `iN` (N is a multiple of 8 from 8 to 64, for parts such as `i24`), `f32`, `f64`, `ptr` and typed vector types (`v4f32`, `v4i32`, `v16i8`, `v8f32`, and other power-of-2 SIMD vectors). There are no aggregate types.
 - A procedure holds stack slots, basic blocks and scalar registers. A slot has a size and an alignment, and for debug info a link to its Seam type. A register of an aggregate type in Seam IR is a slot in Lowered IR. The size and alignment of a slot are final. The backend assigns the offsets.
 - `load` and `store` move one machine type. `ptr_add` adds a constant offset and an index times a scale to an address. Struct fields, array elements and bitfield storage units are byte offsets. `copy` and `fill` copy and set memory (`memcpy` and `memset`).
 - A procedure has a convention (`seam`, `seam_cold` or `c`) and a linkage (internal, export, foreign or DLL export). Its parameters and results are lists of parts (see "Seam ABI" and "C interop"). Each part has a machine type and attributes: `sret`, `byval(size, align)`, `signext`, `zeroext`, `noalias`, `readonly` and `context`.
@@ -184,6 +184,7 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 | --- | --- |
 | Class | A part that holds only `f32` and `f64` bytes (of any struct field, array element or union member) is SSE. Every other part is INTEGER. Padding bytes do not change the class |
 | Scalars | Integers, `bool`, enums and pointers are one INTEGER part. `f32` and `f64` are one SSE part. `string`, slices and `Any` are two INTEGER parts |
+| SIMD vectors | A `#simd [N] T` vector up to the widest vector register enabled by the baseline target (`XMM` for 128-bit, `YMM` for 256-bit with AVX, `ZMM` for 512-bit with AVX-512) is passed and returned in vector registers when the target calling convention supports it; wider vectors use the large-value rule (read-only pointer parameter, hidden destination pointer result). Procedures with `#target_features` keep the baseline ABI of the build so baseline callers can call them without an ABI mismatch |
 | Size 0 | A zero-size value has no parts and uses no register and no stack |
 | Upper bits | In a register or a stack slot, the bits above the size of the part are undefined. The callee does not read them |
 | Large values | A value larger than 16 bytes is not split. It is passed as a pointer (one INTEGER part) |
@@ -503,7 +504,13 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 print("% of % files, 100\%\n", done, total);
 ```
 
-**Target constant.** The built-in constant `OS` is the operating system of the target, of the built-in type `OperatingSystem :: enum { Windows; Linux; MacOS; }`. Code selects OS code with `#if OS == .Windows`. `#run` code sees the `OS` of the target, not of the compiler host.
+**Target constants.** The built-in constants describe the compilation target (not the compiler host, also in `#run` code):
+
+- `OS`: target operating system, of built-in type `OperatingSystem :: enum { Windows; Linux; MacOS; }`.
+- `ARCH`: target CPU architecture, of built-in type `Architecture :: enum { X86_64; ARM64; }`.
+- `CPU_FEATURES`: baseline target CPU features set by the build flags (`-cpu`, `-features`), of built-in type `CpuFeature :: enum_flags u64 { SSE2; SSE4_1; AVX; AVX2; FMA; NEON; }`.
+
+Code selects platform or target code with `#if OS == .Windows`, `#if ARCH == .X86_64` and `#if (CPU_FEATURES & .AVX2) != 0`.
 
 ## Interface files
 
@@ -1073,6 +1080,72 @@ main :: () {
 | `#run` | A `syscall` in `#run` code is an error when it runs |
 | Value | `syscall` is not a procedure value |
 | Numbers | The module gives no numbers. The OS code of each module declares the numbers it uses as constants |
+
+## SIMD
+
+Seam provides portable SIMD vector types in the language, a portable `Simd` standard module, and architecture-specific intrinsic modules gated by `#if ARCH` and CPU feature checks.
+
+### Vector types
+
+```
+a := #simd [4] f32.{ 1.0, 2.0, 3.0, 4.0 };
+b := a * 2.0 + #simd [4] f32.{ 0.5, 0.5, 0.5, 0.5 };
+mask := b > 4.0;                       // #simd [4] u32 (0xFFFF_FFFF or 0 per lane)
+c := Simd.select(mask, b, a);
+```
+
+| Rule | Detail |
+| --- | --- |
+| Syntax | `#simd [N] T`, where `N` is a compile-time constant power of 2 (`N >= 2`) and `T` is a numeric scalar (`s8`, `s16`, `s32`, `s64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`). Total size is at most 64 bytes (512 bits) |
+| Layout and alignment | `sizeOf(#simd [N] T) == N * sizeOf(T)` and `alignOf(#simd [N] T) == sizeOf(#simd [N] T)` (16-byte vectors align to 16, 32-byte to 32, 64-byte to 64). Zero-initialized by default, like all other types |
+| Construction | Compound literal `#simd [N] T.{ e0, e1, ... }` (omitted lanes are zero). Explicit broadcast via `cast(#simd [N] T) x` or `Simd.splat(x)` |
+| Lane access | `v[i]` reads or writes lane `i` (bounds-checked in debug builds and `#run`; respects `#no_bounds_check`). Taking the address of a lane (`*v[i]`) is a compile error |
+| Swizzles | For `N <= 4`, uppercase `X`, `Y`, `Z`, `W` (or `R`, `G`, `B`, `A`; do not mix sets in one swizzle). Single lane (`v.X`) has type `T` and is assignable (no `*v.X`). Multi-lane swizzles (`v.XY`, `v.ZW`, `v.ZYXW`, `v.XXXX`) must have a power-of-2 length (`2` or `4`) and return `#simd [M] T`; they are assignable only when no lane repeats |
+| Arithmetic | Elementwise `+`, `-`, `*`, `/`, unary `-`, and `%` (integers). Same wrap and trap rules as scalar arithmetic |
+| Bitwise and shifts | Integers only: elementwise `&`, `|`, `^`, `~`, `<<`, `>>`. Shifts accept a vector count (`#simd [N] T`) or a scalar integer count, with the same debug trap and release mask rules as scalar shifts |
+| Comparisons | Elementwise `==`, `!=`, `<`, `<=`, `>`, `>=` return a mask vector `#simd [N] U`, where `U` is the unsigned integer of the same bit width as `T` (`u8`, `u16`, `u32` or `u64`). Each lane is all-1s (`~0`) for true and `0` for false. Using a mask vector directly as an `if` or `for` condition is a compile error; use `Simd.all(m)` or `Simd.any(m)` |
+| Scalar broadcast | An untyped constant broadcasts implicitly in binary operations (`v * 2.0`, `v == 0`). A typed scalar variable requires an explicit broadcast (`Simd.splat(s)` or `cast(#simd [N] T) s`) |
+| Interpreter (`#run`) | All portable vector operations and `Simd` intrinsics execute lane-by-lane in the VM with identical semantics |
+
+### Portable `Simd` module
+
+The `Simd` standard module (`modules/Simd/`) declares portable `#intrinsic` operations on `#simd [N] T` types:
+
+- Construction and memory: `splat`, `fromArray`, `toArray`, `loadUnaligned`, `storeUnaligned`, `maskedLoad`, `maskedStore`.
+- Rearrangement: `shuffle(a, b, $indices)` (constant lane indices), `swizzle(a, $indices)`, `select(mask, a, b)`.
+- Reductions and masks: `reduceAdd`, `reduceMul`, `reduceMin`, `reduceMax`, `reduceAnd`, `reduceOr`, `reduceXor`, `any(mask) -> bool`, `all(mask) -> bool`, `extractMask(mask) -> u64`.
+- Elementwise math and conversions: `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `trunc`, `round`, `fma`, `clamp`, `addSat`, `subSat`, `castLanes($T, v)`, `bitcast($T, v)`.
+- Runtime feature query: `cpuHasFeature(feature: CpuFeature) -> bool` (checks hardware support via `cpuid`/`xgetbv` on x86-64, cached once; returns `(CPU_FEATURES & feature) != 0` in `#run`).
+
+### Target intrinsics and CPU feature gating
+
+Architecture-specific intrinsics live in target modules (`SimdX86` for x86-64 SSE2, SSE4.1, AVX, AVX2 and FMA; later `SimdARM64` for NEON). They operate directly on `#simd [N] T` types (with aliases `M128`, `M128i`, `M128d`, `M256`, `M256i`, `M256d`) so portable SIMD code and target intrinsics mix without casts.
+
+```
+#import "Simd";
+#if ARCH == .X86_64  #import "SimdX86";
+
+dotAvx2 :: (a: *f32, b: *f32, count: s64) -> f32 #target_features("avx2", "fma") {
+    // AVX2 and FMA intrinsics are valid in this procedure body.
+    ...
+}
+
+dot :: (a: *f32, b: *f32, count: s64) -> f32 {
+    #if ARCH == .X86_64 {
+        if Simd.cpuHasFeature(.AVX2) && Simd.cpuHasFeature(.FMA) {
+            return dotAvx2(a, b, count);
+        }
+    }
+    return dotPortable(a, b, count);
+}
+```
+
+| Rule | Detail |
+| --- | --- |
+| Compile-time gating | `#if ARCH == .X86_64` and `#if (CPU_FEATURES & .AVX2) != 0` select target code from the build flags (`-cpu`, `-features`) |
+| Per-procedure features | `#target_features("avx2", "fma")` enables those target features for code generation and intrinsics inside that procedure while keeping the baseline Seam ABI of the build for runtime dispatch |
+| Feature check | Calling an intrinsic whose required feature is neither in `CPU_FEATURES` nor in the enclosing `#target_features` is a compile error |
+| `#run` | Calling a target-specific intrinsic in `#run` code is an error when it runs |
 
 ## Metaprogramming
 
@@ -1703,7 +1776,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Thread-local storage | `#thread_local` on global variables |
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
-| SIMD | Portable SIMD vector types plus target intrinsics in stage F: Seam IR, interpreter, LLVM and Seam backend (x86-64 SSE/AVX, later ARM64 NEON) |
+| SIMD | Portable `#simd [N] T` vector types (`N` power of 2, `<= 64` bytes, `alignOf == sizeOf`), unsigned lane masks (`~0`/`0`), uppercase `.XYZW`/`.RGBA` power-of-2 swizzles (writable when no lane repeats), untyped constant broadcast only, portable `Simd` module, `SimdX86` intrinsics with `ARCH`/`CPU_FEATURES`, `#target_features(...)` and runtime `cpuHasFeature` in stage F; Seam IR, VM, LLVM and Seam backend (decided 2026-12-22) |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static binding at the import (`#dynamic` binding and `#creates` / `#destroys` / `#borrows` removed 2026-12-16) |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
@@ -1801,9 +1874,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `tempCString` | In the `Memory` module, because it needs temp storage |
 | Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes, and for a polymorphic procedure its instance parameters |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
-| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math` and `Syscall` modules; the declared names select the intrinsic; not a procedure value |
+| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math`, `Syscall`, `Simd` and target SIMD modules; the declared names select the intrinsic; not a procedure value |
 | `syscall` | `#intrinsic` of the `Syscall` module: number and 0 to 6 integer, enum or pointer arguments as `s64`, result `s64`; Linux x86-64 only (compile error on other targets); an error in `#run` (decided 2026-12-13) |
-| `OS` constant | Built-in constant `OS` of type `OperatingSystem` (`Windows`, `Linux`, `MacOS`): the target OS |
+| Target constants | Built-in `OS` (`OperatingSystem`), `ARCH` (`Architecture`: `X86_64`, `ARM64`) and `CPU_FEATURES` (`CpuFeature` flags from `-cpu`/`-features`) (updated 2026-12-22) |
 | Atomics | `#intrinsic` procedures of the `Thread` module (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
 | Memory order | `MemoryOrder` of the `Thread` module (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |
@@ -1822,4 +1895,3 @@ The forms differ when the interface changes: a changed signature is a compile er
 **Open**
 
 - [ ] Language name and file extensions: final choice.
-- [ ] SIMD syntax: exact syntax for portable SIMD vector types and target intrinsics (before stage F).

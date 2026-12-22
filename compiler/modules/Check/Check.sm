@@ -39,6 +39,7 @@ Thread :: #import "Thread";
 #load "expand_print.sm";
 #load "explain.sm";
 #load "atomic.sm";
+#load "simd.sm";
 #load "shared_types.sm";
 #load "interface_info.sm";
 #load "interface.sm";
@@ -60,6 +61,8 @@ Options :: struct {
     WarningsAsErrors: bool;
     BitfieldRule:     Target.BitfieldRule = Types.HOST_BITFIELD_RULE;
     TargetOS:         u8 = cast(u8) OS;
+    TargetArch:       u8 = cast(u8) Target.Architecture.X86_64;
+    TargetFeatures:   Target.CpuFeature = .SSE2;
     RunEval:                 RunEvalProc;
     RunEvalData:             *void;
     CheckAllImplementations: bool;
@@ -131,6 +134,7 @@ Builtin :: enum u8 {
     MathAbs;
     MathFma;
     Syscall;
+    Simd;
 }
 
 CompilerProcId :: enum u8 {
@@ -248,6 +252,7 @@ Operand :: struct {
     Value:      Types.ConstValue;
     Mod:        *Module;
     Builtin:    Builtin;
+    SimdKind:   SimdIntrinsic;
     Overloads:  [] *Entity;
     PolyStruct: *PolyStructTemplate;
     PolyProc:   *PolyProcTemplate;
@@ -279,6 +284,7 @@ ProcInfo :: struct {
     NoBoundsCheck:      bool;
     ForceInline:        bool;
     Cold:               bool;
+    TargetFeatures:     Target.CpuFeature;
     ForeignName:        string;
     ExportName:         string;
     BodyState:          BodyState;
@@ -393,6 +399,8 @@ CheckedFile :: struct #no_copy {
     BranchTargets:   *HM.Map(*Ast.Branch, *Ast.For);
     PolyStructs:     *HM.Map(*Ast.StructType, *PolyStructTemplate);
     AtomicCalls:     *HM.Map(*Ast.Call, AtomicCall);
+    SimdCalls:       *HM.Map(*Ast.Call, SimdCall);
+    SimdSwizzles:    *HM.Map(*Ast.Selector, SimdSwizzle);
 
     Codes:           [..] CodeValue;
     Procs:           [..] *ProcInfo;
@@ -684,6 +692,8 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.BranchTargets   = HM.create(*Ast.Branch, *Ast.For, 8, outAlloc);
     out.PolyStructs     = HM.create(*Ast.StructType, *PolyStructTemplate, 8, outAlloc);
     out.AtomicCalls     = HM.create(*Ast.Call, AtomicCall, 8, outAlloc);
+    out.SimdCalls       = HM.create(*Ast.Call, SimdCall, 8, outAlloc);
+    out.SimdSwizzles    = HM.create(*Ast.Selector, SimdSwizzle, 8, outAlloc);
 
     out.ParseJobs.Allocator    = outAlloc;
     out.DraftArenas.Allocator  = outAlloc;
@@ -854,6 +864,10 @@ makeUniverse :: (c: *Checker, table: *Types.Table, contextType: *Types.Type) -> 
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "SourceCodeLocation", Type = table.TSourceCodeLocation });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "OperatingSystem", Type = table.TOperatingSystem });
     addBuiltinEntity(c, s, .{ Kind = .Const, Name = "OS", Type = table.TOperatingSystem, Value = Types.constS64(cast(s64) c.Opts.TargetOS) });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Architecture", Type = table.TArchitecture });
+    addBuiltinEntity(c, s, .{ Kind = .Const, Name = "ARCH", Type = table.TArchitecture, Value = Types.constS64(cast(s64) c.Opts.TargetArch) });
+    addBuiltinEntity(c, s, .{ Kind = .Type, Name = "CpuFeature", Type = table.TCpuFeature });
+    addBuiltinEntity(c, s, .{ Kind = .Const, Name = "CPU_FEATURES", Type = table.TCpuFeature, Value = Types.constU64(cast(u64) Target.expandCpuFeatures(c.Opts.TargetFeatures)) });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "ForFlags", Type = table.TForFlags });
     addBuiltinEntity(c, s, .{ Kind = .Type, Name = "Context", Type = contextType });
     addBuiltinEntity(c, s, .{ Kind = .Context, Name = "context", Type = contextType });

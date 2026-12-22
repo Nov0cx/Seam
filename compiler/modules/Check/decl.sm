@@ -993,6 +993,7 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
         at := cast(*Ast.ArrayType) n;
         elem := checkType(c, at.Elem);
         if c.Yielded || elem.Kind == .Invalid  return Types.tInvalid;
+        if at.IsSimd  return checkSimdType(c, at, elem);
         if elem == Types.tVoid {
             checkError(c, at.Elem.Span, "array element type cannot be void");
             return Types.tInvalid;
@@ -1516,6 +1517,23 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
             if hasForceInline  conflictSpan = d.Span;
         } else if d.Name == "compile_time"  info.CompileTime = true;
         else if d.Name == "expand"        info.IsMacro = true;
+        else if d.Name == "target_features" {
+            for arg: d.Args {
+                op := checkExpr(c, arg, Types.tString);
+                if c.Yielded || isBad(op)  continue;
+                if op.Mode != .Const || op.Value.Kind != .String {
+                    checkError(c, arg.Span, "'#target_features' arguments must be constant strings");
+                    continue;
+                }
+                feat, ok := Target.parseCpuFeature(op.Value.StringVal);
+                if !ok {
+                    checkError(c, arg.Span, "unknown CPU feature '%' in '#target_features'", op.Value.StringVal);
+                    continue;
+                }
+                info.TargetFeatures |= feat;
+            }
+            info.TargetFeatures = Target.expandCpuFeatures(info.TargetFeatures);
+        }
         else if d.Name == "no_warnings"   info.SuppressedWarnings = info.SuppressedWarnings | parseNoWarnings(c, d);
         else if d.Name == "export" {
             checkExport(c, info, d, name);
@@ -1887,10 +1905,10 @@ checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := f
             }
             continue;
         }
-        if isDef && (d.Name == "no_bounds_check" || d.Name == "no_warnings" || d.Name == "force_inline" || d.Name == "cold" || d.Name == "symmetric" || d.Name == "export") {
+        if isDef && (d.Name == "no_bounds_check" || d.Name == "no_warnings" || d.Name == "force_inline" || d.Name == "cold" || d.Name == "symmetric" || d.Name == "export" || d.Name == "target_features") {
             continue;
         }
-        if !isDef && (d.Name == "force_inline" || d.Name == "cold" || d.Name == "export" || d.Name == "no_warnings") {
+        if !isDef && (d.Name == "force_inline" || d.Name == "cold" || d.Name == "export" || d.Name == "no_warnings" || d.Name == "target_features") {
             checkError(c, d.Span, "'#%' is only allowed on a procedure definition", d.Name);
             continue;
         }

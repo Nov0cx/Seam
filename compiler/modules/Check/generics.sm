@@ -133,6 +133,9 @@ mangleType :: (b: *StringBuilder, t: *Types.Type) {
         case .Array;
             builderAppend(b, tprint("arr%$", t.Len));
             mangleType(b, t.Elem);
+        case .Simd;
+            builderAppend(b, tprint("simd%$", t.Len));
+            mangleType(b, t.Elem);
         case .Slice;
             builderAppend(b, "slice$");
             mangleType(b, t.Elem);
@@ -1575,6 +1578,25 @@ matchTypePattern :: (c: *Checker, tmpl: *PolyProcTemplate, pattern: *Ast.Node, a
                     return matchTypePattern(c, tmpl, a.Elem, actual.Elem, bindings, span, reportErr);
                 }
                 if reportErr  checkError(c, span, "cannot match % against slice parameter pattern", typeName(actual));
+                return false;
+            }
+            if a.IsSimd {
+                if actual.Kind == .Simd {
+                    if a.Len.Kind == .Poly {
+                        pn := cast(*Ast.Poly) a.Len;
+                        if !bindInferredArg(c, bindings, pn.Name.Name, .{ IsType = false, Type = Types.tS64, Value = Types.constS64(actual.Len) }, span, reportErr) {
+                            return false;
+                        }
+                    } else {
+                        lenOp := checkExpr(c, a.Len, Types.tS64);
+                        if c.Yielded || isBad(lenOp) || lenOp.Mode != .Const || lenOp.Value.Kind != .Int || Types.s128ToS64(lenOp.Value.IntVal) != actual.Len {
+                            if reportErr  checkError(c, span, "SIMD vector lane count mismatch");
+                            return false;
+                        }
+                    }
+                    return matchTypePattern(c, tmpl, a.Elem, actual.Elem, bindings, span, reportErr);
+                }
+                if reportErr  checkError(c, span, "cannot match % against SIMD vector parameter pattern", typeName(actual));
                 return false;
             }
             if actual.Kind == .Array {
