@@ -1135,6 +1135,7 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
     defaults.Allocator = TEMP;
     usedNames := HM.create(string, bool, 16, TEMP);
 
+    errBefore := c.Diags.ErrorCount;
     checkStructMembers(c, st.Members, *fields, *defaults, usedNames, st.IsUnion, cLayout);
     if c.Yielded  return Types.tInvalid;
 
@@ -1143,6 +1144,9 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
     } else {
         checkStructUsingCollisions(c, fields[0..<fields.Count]);
         Types.setFields(t, fields[0..<fields.Count], c.Opts.BitfieldRule);
+        if cLayout && t.Size == 0 && c.Diags.ErrorCount == errBefore {
+            checkError(c, st.Span, "a '#c_layout' struct cannot have size 0; C does not allow zero-size structs");
+        }
     }
     for def: defaults {
         setFieldDefault(c, t, def.Index, def.Expr);
@@ -1192,6 +1196,8 @@ checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.F
                     checkOpaqueUse(c, ft, es.Expr.Span);
                     if !isUsingTargetType(ft) {
                         checkError(c, u.Span, "'using' requires a struct, union or pointer to struct, found %", typeName(ft));
+                    } else if cLayout && containsZeroSizeStruct(ft) {
+                        checkError(c, es.Expr.Span, "a '#c_layout' struct cannot contain a zero-size struct");
                     } else {
                         fieldName := ifx ft.Name.Count > 0 then ft.Name else "_";
                         arrayAdd(fields, Types.Field.{
@@ -1286,6 +1292,12 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
         }
     } else {
         checkError(c, d.Span, "struct field needs a type");
+        ft = Types.tInvalid;
+    }
+
+    if cLayout && ft.Kind != .Invalid && containsZeroSizeStruct(ft) {
+        fSpan := ifx d.Type != null then d.Type.Span else d.Span;
+        checkError(c, fSpan, "a '#c_layout' struct cannot contain a zero-size struct");
         ft = Types.tInvalid;
     }
 
@@ -2072,7 +2084,57 @@ checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := f
         }
     }
 
+    if isCCall {
+        kindName := ifx isForeign then "#foreign" else "#c_call";
+        for i: 0..<paramCount {
+            pt_i := params[i];
+            if pt_i == null || pt_i.Kind == .Invalid  continue;
+            target := incompleteByValueType(pt_i);
+            if target != null && !isActiveType(c, target) && !c.FinalPass {
+                yieldTypeComplete(c, target);
+                return Types.tInvalid;
+            }
+            if containsZeroSizeStruct(pt_i) {
+                pSpan := ifx pt.Params[i].Type != null then pt.Params[i].Type.Span else pt.Params[i].Span;
+                checkError(c, pSpan, "a % procedure cannot pass a zero-size struct by value", kindName);
+            }
+        }
+        for rt, i: resSlice {
+            if rt == null || rt.Kind == .Invalid  continue;
+            target := incompleteByValueType(rt);
+            if target != null && !isActiveType(c, target) && !c.FinalPass {
+                yieldTypeComplete(c, target);
+                return Types.tInvalid;
+            }
+            if containsZeroSizeStruct(rt) {
+                checkError(c, pt.Results[i].Span, "a % procedure cannot return a zero-size struct by value", kindName);
+            }
+        }
+    }
+
     return Types.procType(*c.Base.Table, params[0..<paramCount], resSlice, isVariadic = isVariadic, cCall = isCCall, cVariadic = cVariadic);
+}
+
+incompleteByValueType :: (t: *Types.Type) -> *Types.Type {
+    u := Types.underlying(t);
+    for u != null && u.Kind == .Array  u = Types.underlying(u.Elem);
+    if u != null && (u.Kind == .Struct || u.Kind == .Union) && !u.Complete  return u;
+    return null;
+}
+
+// True when t is a zero-size struct/union or contains one by value.
+containsZeroSizeStruct :: (t: *Types.Type) -> bool {
+    u := Types.underlying(t);
+    if u == null || u.Kind == .Invalid || !u.Complete  return false;
+    if u.Kind == .Struct || u.Kind == .Union {
+        if u.Size == 0  return true;
+        for f: u.Fields {
+            if containsZeroSizeStruct(f.Type)  return true;
+        }
+        return false;
+    }
+    if u.Kind == .Array  return containsZeroSizeStruct(u.Elem);
+    return false;
 }
 
 isUsingTargetType :: (t: *Types.Type) -> bool {
