@@ -1,0 +1,260 @@
+// Heap benchmark (zlib license, see LICENSE-ZLIB): HEAP (the platform heap), HEAP_NATIVE (the Heap
+// module) and mimalloc. All three give zeroed blocks. mimalloc is loaded at run time: mimalloc.dll
+// from the directory of the program or the current directory on Windows, libmimalloc.so from the
+// library path on Linux. Without it, the benchmark runs the other two.
+//
+//   seam build tools/bench/heap_bench.sm -o build/bench/heap_bench.exe
+
+#import "Core";
+#import "Heap";
+#import "Thread";
+Clock :: #import "Clock"(impl = "OS");
+
+RUNS :: 3;  // each result is the fastest of RUNS runs
+
+main :: () {
+    contenders: [3] Allocator;
+    names: [3] string;
+    contenders[0] = HEAP;         names[0] = "platform";
+    contenders[1] = HEAP_NATIVE;  names[1] = "native";
+    count := 2;
+    if loadMimalloc() {
+        contenders[2] = Allocator.{ mimallocProc, null };
+        names[2] = "mimalloc";
+        count = 3;
+    }
+    threads := logicalProcessorCount();
+    if threads > MAX_THREADS  threads = MAX_THREADS;
+    print("% threads; milliseconds, the fastest of % runs\n", threads, RUNS);
+    print("%", formatRow("workload", names[0..<count]));
+    benchmarks :: [5] string.["single", "pairs", "threads", "producer-consumer", "large"];
+    for name, b: benchmarks {
+        row: [3] string;
+        for c: 0..<count {
+            best: s64 = -1;
+            for 0..<RUNS {
+                start := Clock.now();
+                if b == {
+                    case 0; single(contenders[c]);
+                    case 1; pairs(contenders[c]);
+                    case 2; manyThreads(contenders[c], threads);
+                    case 3; producerConsumer(contenders[c], threads / 2);
+                    case 4; large(contenders[c]);
+                }
+                elapsed := Clock.now() - start;
+                if best < 0 || elapsed < best  best = elapsed;
+            }
+            row[c] = tprint("%", best / 1_000_000);
+        }
+        print("%", formatRow(name, row[0..<count]));
+    }
+}
+
+formatRow :: (first: string, cells: [] string) -> string {
+    b: StringBuilder;
+    builderInit(*b, 128, TEMP);
+    builderAppend(*b, first);
+    for 0..<20 - first.Count  builderAppend(*b, " ");
+    for cells {
+        for 0..<12 - it.Count  builderAppend(*b, " ");
+        builderAppend(*b, it);
+    }
+    builderAppend(*b, "\n");
+    return builderStringView(*b);
+}
+
+MAX_THREADS :: 64;
+SLOTS :: 4096;
+
+// xorshift64
+next :: (state: *u64) -> u64 {
+    x := state.*;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    state.* = x;
+    return x;
+}
+
+// 80 percent 16 to 256 bytes, 18 percent to 4 KiB, 2 percent to 64 KiB.
+randomSize :: (state: *u64) -> s64 {
+    r := next(state);
+    pick := r % 100;
+    if pick < 80  return 16 + cast(s64) ((r >> 8) % 241);
+    if pick < 98  return 256 + cast(s64) ((r >> 8) % 3841);
+    return 4096 + cast(s64) ((r >> 8) % 61441);
+}
+
+// Replaces random blocks of a set of SLOTS live blocks; each block gets a write.
+churn :: (a: Allocator, operations: s64, seed: u64) {
+    slots: [SLOTS] *u8;
+    state := seed;
+    for i: 0..<operations {
+        slot := cast(s64) (next(*state) % SLOTS);
+        free(slots[slot], allocator = a);
+        p := cast(*u8) alloc(randomSize(*state), allocator = a);
+        p.* = cast(u8) i;
+        slots[slot] = p;
+    }
+    for slots  free(it, allocator = a);
+}
+
+single :: (a: Allocator) {
+    churn(a, 5_000_000, 0x9E37_79B9_7F4A_7C15);
+}
+
+// An allocation and its free right after, of one size.
+pairs :: (a: Allocator) {
+    for i: 0..<20_000_000 {
+        p := cast(*u8) alloc(64, allocator = a);
+        p.* = cast(u8) i;
+        free(p, allocator = a);
+    }
+}
+
+// Blocks above 128 KiB.
+large :: (a: Allocator) {
+    state: u64 = 0x2545_F491_4F6C_DD1D;
+    for i: 0..<20_000 {
+        size := 128 * KiB + cast(s64) (next(*state) % (4 * MiB));
+        p := cast(*u8) alloc(size, allocator = a);
+        p.* = cast(u8) i;
+        p[size - 1] = 1;
+        free(p, allocator = a);
+    }
+}
+
+ThreadWork :: struct {
+    A:    Allocator;
+    Seed: u64;
+}
+
+churnThread :: (data: *void) {
+    w := cast(*ThreadWork) data;
+    churn(w.A, 2_000_000, w.Seed);
+}
+
+// Each thread runs the churn of single on its own blocks.
+manyThreads :: (a: Allocator, count: s64) {
+    threads: [MAX_THREADS] Thread;
+    work: [MAX_THREADS] ThreadWork;
+    for i: 0..<count {
+        work[i] = .{ a, 0x9E37_79B9_7F4A_7C15 + cast(u64) i * 7919 };
+        threadStart(*threads[i], churnThread, *work[i]);
+    }
+    for i: 0..<count  threadJoin(*threads[i]);
+}
+
+RING :: 1024;
+TRANSFERS :: 2_000_000;
+
+// A ring of blocks from one producer to one consumer.
+Channel :: struct {
+    A:        Allocator;
+    Seed:     u64;
+    Head:     u64;  // the next slot that the consumer reads
+    Padding1: [56] u8;
+    Tail:     u64;  // the next slot that the producer writes
+    Padding2: [56] u8;
+    Slots:    [RING] *u8;
+}
+
+produce :: (data: *void) {
+    c := cast(*Channel) data;
+    state := c.Seed;
+    for i: 0..<TRANSFERS {
+        p := cast(*u8) alloc(randomSize(*state), allocator = c.A);
+        p.* = cast(u8) i;
+        tail := cast(u64) i;
+        for tail - atomicLoad(*c.Head, .Acquire) >= RING  cpuRelax();
+        c.Slots[tail % RING] = p;
+        atomicStore(*c.Tail, tail + 1, .Release);
+    }
+}
+
+consume :: (data: *void) {
+    c := cast(*Channel) data;
+    for i: 0..<TRANSFERS {
+        head := cast(u64) i;
+        for atomicLoad(*c.Tail, .Acquire) == head  cpuRelax();
+        p := c.Slots[head % RING];
+        atomicStore(*c.Head, head + 1, .Release);
+        free(p, allocator = c.A);
+    }
+}
+
+// Each producer thread gives its blocks to a consumer thread, which frees them.
+producerConsumer :: (a: Allocator, pairCount: s64) {
+    n := ifx pairCount > 1 then pairCount else 1;
+    channels := newArray(n, Channel);
+    defer free(channels.Data);
+    threads: [MAX_THREADS] Thread;
+    for i: 0..<n {
+        channels[i].A = a;
+        channels[i].Seed = 0x9E37_79B9_7F4A_7C15 + cast(u64) i * 104729;
+        threadStart(*threads[2 * i], produce, *channels[i]);
+        threadStart(*threads[2 * i + 1], consume, *channels[i]);
+    }
+    for i: 0..<2 * n  threadJoin(*threads[i]);
+}
+
+ZallocProc  :: #type (size: u64, alignment: u64) -> *void #c_call;
+ReallocProc :: #type (p: *void, size: u64, alignment: u64) -> *void #c_call;
+FreeProc           :: #type (p: *void) #c_call;
+
+miZallocAligned:  ZallocProc;
+miReallocAligned: ReallocProc;
+miFree:           FreeProc;
+
+mimallocProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void #no_warnings("unused_param") {
+    align := cast(u64) (ifx alignment > 16 then alignment else 16);
+    if mode == {
+        case .Allocate;
+            return miZallocAligned(cast(u64) size, align);
+        case .Resize;
+            if oldMemory == null  return miZallocAligned(cast(u64) size, align);
+            p := miReallocAligned(oldMemory, cast(u64) size, align);
+            if p != null && size > oldSize  zeroBytes(cast(*u8) p + oldSize, size - oldSize);
+            return p;
+        case .Free;
+            miFree(oldMemory);
+        case .Caps;
+            return cast(*void) cast(u64) AllocatorCaps.Free;
+        case;
+    }
+    return null;
+}
+
+// A procedure value from a symbol address.
+symbol :: ($T: Type, address: *void) -> T {
+    return (cast(*T) *address).*;
+}
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    LoadLibraryA   :: (name: *u8) -> *void #foreign KERNEL32;
+    GetProcAddress :: (library: *void, name: *u8) -> *void #foreign KERNEL32;
+
+    loadMimalloc :: () -> bool {
+        library := LoadLibraryA("mimalloc.dll\x00".Data);
+        if library == null  return false;
+        miZallocAligned  = symbol(ZallocProc, GetProcAddress(library, "mi_zalloc_aligned\x00".Data));
+        miReallocAligned = symbol(ReallocProc, GetProcAddress(library, "mi_realloc_aligned\x00".Data));
+        miFree           = symbol(FreeProc, GetProcAddress(library, "mi_free\x00".Data));
+        return miZallocAligned != null && miReallocAligned != null && miFree != null;
+    }
+} else {
+    LIBC :: #system_library "libc";
+    RTLD_NOW :: 2;
+    dlopen :: (name: *u8, flags: s32) -> *void #foreign LIBC;
+    dlsym  :: (library: *void, name: *u8) -> *void #foreign LIBC;
+
+    loadMimalloc :: () -> bool {
+        library := dlopen("libmimalloc.so\x00".Data, RTLD_NOW);
+        if library == null  return false;
+        miZallocAligned  = symbol(ZallocProc, dlsym(library, "mi_zalloc_aligned\x00".Data));
+        miReallocAligned = symbol(ReallocProc, dlsym(library, "mi_realloc_aligned\x00".Data));
+        miFree           = symbol(FreeProc, dlsym(library, "mi_free\x00".Data));
+        return miZallocAligned != null && miReallocAligned != null && miFree != null;
+    }
+}

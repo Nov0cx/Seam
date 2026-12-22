@@ -274,6 +274,48 @@ Notes:
 - `run-many` does not change: the difference of the wall time is in the noise.
 - Before, `builderAppendBytes` was 30 percent of the formatter, `appendU64` with its `builderAppendByte` calls 31 percent and the scan of the format string 17 percent.
 
+## Heap allocators
+
+`tools/bench/heap_bench.sm` compares three allocators through the `Allocator` interface. Each one gives zeroed blocks:
+
+- `platform`: `HEAP` of the `Memory` module. Windows: `HeapAlloc` of the process heap and a zero fill. Linux: glibc `malloc` and `memset`.
+- `native`: `HEAP_NATIVE` of the `Heap` module.
+- `mimalloc`: mimalloc 2.2.4 (`mi_zalloc_aligned`, `mi_realloc_aligned`, `mi_free`), built from `src/static.c` with clang 23 `-O3 -DNDEBUG` as a shared library and loaded at run time.
+
+Workloads:
+
+- `single`: one thread replaces random blocks of a set of 4,096 live blocks, 5,000,000 times. Sizes: 80 percent 16 to 256 bytes, 18 percent to 4 KiB, 2 percent to 64 KiB.
+- `pairs`: 20,000,000 times one block of 64 bytes and its free.
+- `threads`: each logical processor runs the workload of `single` with 2,000,000 replacements on its own blocks.
+- `producer-consumer`: 6 producer threads give 2,000,000 blocks each (sizes of `single`) through a ring to 6 consumer threads, which free them.
+- `large`: 20,000 blocks of 128 KiB to 4.1 MiB, each with a write at the start and at the end, and its free.
+
+Host: AMD Ryzen 5 2600X (6 cores, 12 threads); Windows 10 and Ubuntu 24.04 in WSL 2 on the same machine. Release builds (`-release`) of the stage 1 compiler. Milliseconds, the fastest of 3 runs (2026-12-22).
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 830 | 377 | 445 | 626 | 411 | 529 |
+| `pairs` | 1,329 | 455 | 343 | 372 | 303 | 374 |
+| `threads` | 2,626 | 2,095 | 2,455 | 2,553 | 2,201 | 2,562 |
+| `producer-consumer` | 1,604 | 555 | 412 | 2,170 | 590 | 523 |
+| `large` | 11,547 | 700 | 827 | 917 | 455 | 932 |
+
+Notes:
+
+- `native` is faster than `platform` in each workload on both systems.
+- mimalloc is faster in `producer-consumer` on both systems and in `pairs` on Windows. A free from another thread pushes the block on one atomic list of the owning heap; the owner then finds the page of each block again.
+- Windows `platform` fills each large block with zeros; the other two get zero pages from the OS.
+
+Run:
+
+```powershell
+.\build\stage1\seam.exe build tools/bench/heap_bench.sm -release -o build/bench/heap_bench.exe
+copy <mimalloc>\mimalloc.dll build\bench\
+.\build\bench\heap_bench.exe
+```
+
+On Linux, put `libmimalloc.so` in a directory of `LD_LIBRARY_PATH`.
+
 ## Reproducing
 
 With Thor:
