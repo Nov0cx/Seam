@@ -1,0 +1,56 @@
+// suite: llvm-only
+// Heap module at process exit: the main thread ends the process while other threads allocate, free
+// blocks of each other and start and end threads (which take and abandon heaps).
+
+#import "Core";
+#import "Heap";
+#import "Thread";
+
+WORKERS :: 4;
+SLOTS :: 256;
+
+shared: [WORKERS * SLOTS] *u8;
+
+// The context of a thread is in its Thread, so the Thread values outlive main.
+threads: [WORKERS + 1] Thread;
+
+churn :: (data: *void) {
+    index := cast(s64) cast(u64) data;
+    state := cast(u64) index * 7919 + 1;
+    for true {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        slot := cast(s64) (state % (WORKERS * SLOTS));
+        p := cast(*u8) alloc(16 + cast(s64) (state >> 40) % 2000, allocator = HEAP_NATIVE);
+        old := atomicExchange(*shared[slot], p);
+        free(old, allocator = HEAP_NATIVE);
+    }
+}
+
+shortLived :: (data: *void) #no_warnings("unused_param") {
+    p := alloc(100, allocator = HEAP_NATIVE);
+    free(p, allocator = HEAP_NATIVE);
+}
+
+starterThread: Thread;
+
+starter :: (data: *void) #no_warnings("unused_param") {
+    for true {
+        threadStart(*starterThread, shortLived, null);
+        threadJoin(*starterThread);
+    }
+}
+
+main :: () {
+    for i: 0..<WORKERS  threadStart(*threads[i], churn, cast(*void) cast(u64) i);
+    threadStart(*threads[WORKERS], starter, null);
+    sleepMilliseconds(200);
+    p := alloc(64, allocator = HEAP_NATIVE);
+    free(p, allocator = HEAP_NATIVE);
+    print("exit\n");
+}
+
+/* expected
+exit
+*/
