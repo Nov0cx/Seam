@@ -17,18 +17,6 @@
 
 LIBC :: #system_library "libc";
 cSystem :: (cmd: *u8) -> s32 #foreign LIBC "system";
-#if OS == .Windows  cGetcwd :: (buf: *u8, size: s32) -> *u8 #foreign LIBC "_getcwd";
-else                cGetcwd :: (buf: *u8, size: u64) -> *u8 #foreign LIBC "getcwd";
-
-// @Cleanup: compilerWorkingDirectory() after the next release.
-workingDirectory :: () -> string #compile_time {
-    buf := cast(*u8) alloc(4096, 1, TEMP);
-    if cGetcwd(buf, 4096) == null  return ".";
-    path: [] u8;
-    path.Data = buf;
-    for (buf + path.Count).* != 0  path.Count += 1;
-    return cast(string) path;
-}
 
 hasFlag :: (args: [] string, flag: string) -> bool #compile_time {
     for args  if it == flag  return true;
@@ -45,22 +33,16 @@ getArg :: (args: [] string, key: string, default: string) -> string #compile_tim
     return default;
 }
 
-isAbsolute :: (path: string) -> bool #compile_time {
-    return path.Count > 0 && (path[0] == 47 || path[0] == 92 || (path.Count > 1 && path[1] == 58)); // '/', '\', ':'
+// out= starts at the current directory, OutputPath at the build directory.
+absoluteOutDir :: (path: string) -> string #compile_time {
+    if path.Count > 0 && (path[0] == #char "/" || path[0] == #char "\\" || (path.Count > 1 && path[1] == #char ":"))  return path;
+    return tprint("%/%", compilerWorkingDirectory(), path);
 }
 
-// @Cleanup: an absolute path works with the latest release (paths start at the current directory) and with
-// this compiler (paths start at the build directory). After the next release: "modules", "../modules" and
-// compilerWorkingDirectory() for out=.
-absolute :: (root: string, path: string) -> string #compile_time {
-    if isAbsolute(path)  return path;
-    return tprint("%/%", root, path);
-}
-
-buildImportPaths :: (root: string, existing: [] string) -> [] string #compile_time {
+buildImportPaths :: (existing: [] string) -> [] string #compile_time {
     paths: [..] string;
-    arrayAdd(*paths, absolute(root, "compiler/modules"));
-    arrayAdd(*paths, absolute(root, "modules"));
+    arrayAdd(*paths, "modules");
+    arrayAdd(*paths, "../modules");
     for existing  arrayAdd(*paths, it);
     return paths;
 }
@@ -100,14 +82,13 @@ build :: () #compile_time {
     release := hasFlag(args, "release");
     outDir  := getArg(args, "out", default = "build/stage1");
     version := getArg(args, "version", default = "dev");
-    root    := workingDirectory();
 
     wsName := ifx testing then "compiler_tests" else "seam";
     w      := compilerCreateWorkspace(wsName);
     opts   := getBuildOptions(w);
     opts.OutputExecutableName = wsName;
-    opts.OutputPath           = absolute(root, outDir);
-    opts.ImportPath           = buildImportPaths(root, opts.ImportPath);
+    opts.OutputPath           = absoluteOutDir(outDir);
+    opts.ImportPath           = buildImportPaths(opts.ImportPath);
     if release  setOptimization(*opts, .Optimized);
     setBuildOptions(opts, w);
 

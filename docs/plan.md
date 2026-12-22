@@ -379,9 +379,9 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 ### New features in the compiler
 
-Stage 0 is the latest release. Tag a release that has these features (the latest, `v0.2.0`, has none of them), then use them in `compiler/` and `modules/`:
+Stage 0 is the latest release. Tag a release that has these features (`v0.3.0` has all of them), then use them in `compiler/` and `modules/`:
 
-- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory (done in the compiler, the examples and the design document). `compiler/Build.sm` makes its paths absolute with libc `getcwd`: use `compilerWorkingDirectory()` for `out=` and `"modules"`, `"../modules"` for `ImportPath`
+- [x] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. `compiler/Build.sm` makes `out=` absolute with `compilerWorkingDirectory()`
 - [ ] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
 - [ ] `#char "x"` instead of a number with a `// 'x'` comment (about 30 places)
 - [ ] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
