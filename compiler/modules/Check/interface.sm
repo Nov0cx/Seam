@@ -776,14 +776,24 @@ resolveMemberOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
         reportMissingMember(c, e, "opaque type");
         return;
     }
-    if ie.Kind != .Type || (ie.Type.Kind != .Struct && ie.Type.Kind != .Union) || !isStructDecl(ie) {
+    if ie.Kind != .Type || (ie.Type.Kind != .Struct && ie.Type.Kind != .Union) {
         errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a struct or union: the interface '%' declares an opaque type", e.Name, e.Module.ImplMod.ImplSchema.Name, e.Module.Iface.Name);
         noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
         e.Type = Types.tInvalid;
         return;
     }
-    ie.Type.OpaqueOwner = cast(*void) e.Module.ImplMod;
-    e.Type = ie.Type;
+    if isStructDecl(ie) {
+        ie.Type.OpaqueOwner = cast(*void) e.Module.ImplMod;
+        e.Type = ie.Type;
+        return;
+    }
+    if ie.Type.OpaqueOwner != null && e.Module.ImplMod.ForwardTarget != null {
+        e.Type = ie.Type;
+        return;
+    }
+    errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a struct or union: the interface '%' declares an opaque type", e.Name, e.Module.ImplMod.ImplSchema.Name, e.Module.Iface.Name);
+    noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+    e.Type = Types.tInvalid;
 }
 
 resolveMemberPolyOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
@@ -1093,7 +1103,7 @@ checkPolyMemberSignature :: (c: *Checker, e: *Entity, itmpl: *PolyProcTemplate, 
         if fieldName(f) != fieldName(g) || f.IsPoly != g.IsPoly {
             errorIn(c, ie.File, g.Span, "parameter % of '%' is '%' in the impl '%' and '%' in the interface '%'", i + 1, e.Name, fieldName(g), implName, fieldName(f), iface);
             ok = false;
-        } else if !sameDefault(c, e.File, f.DefaultValue, ie.File, g.DefaultValue) {
+        } else if !sameDefault(c, e.File, f.DefaultValue, ptmpl.File, g.DefaultValue) {
             errorIn(c, ie.File, g.Span, "the default value of the parameter '%' of '%' in the impl '%' is not the one of the interface '%'", fieldName(g), e.Name, implName, iface);
             ok = false;
         }
@@ -1205,13 +1215,16 @@ checkMemberSignature :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Types.T
     } else if isSignatureImpl(ie) {
         return true;
     } else {
+        procFile := ie.File;
+        pinfo, hasPinfo := outGet(c.Out.Lits, c.Base.Lits, ie.ProcLit);
+        if hasPinfo && pinfo != null && pinfo.File != null  procFile = pinfo.File;
         for f, i: pt.Params {
             if i >= ipt.Params.Count  break;
             g := ipt.Params[i];
             if fieldName(f) != fieldName(g) {
                 errorIn(c, ie.File, g.Span, "parameter % of '%' is '%' in the impl '%' and '%' in the interface '%'", i + 1, e.Name, fieldName(g), implName, fieldName(f), iface);
                 ok = false;
-            } else if !sameDefault(c, e.File, f.DefaultValue, ie.File, g.DefaultValue) {
+            } else if !sameDefault(c, e.File, f.DefaultValue, procFile, g.DefaultValue) {
                 errorIn(c, ie.File, g.Span, "the default value of the parameter '%' of '%' in the impl '%' is not the one of the interface '%'", fieldName(g), e.Name, implName, iface);
                 ok = false;
             }
@@ -1341,6 +1354,260 @@ signatureLit :: (c: *Checker, e: *Entity, sd: *Ast.Directive) -> *Ast.ProcLit {
     lit.Body = sd.Block;
     HM.set(c.SignatureLits, sd, lit);
     return lit;
+}
+
+PendingForward :: struct {
+    Directive:  *Ast.Directive;
+    File:       *Source.SourceFile;
+    Scope:      *Scope;
+    Module:     *Module;
+    Suppressed: WarningSet;
+    Origin:     *Origin;
+}
+
+finishForward :: (c: *Checker, mod: *Module) {
+    mod.OpenForwards -= 1;
+    finishProducer(c, mod);
+}
+
+// #forward inner; in an impl: generates declarations for interface members not declared by the wrapper.
+runForwardTask :: (c: *Checker, pf: PendingForward) {
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+
+    c.File               = pf.File;
+    c.FileScope          = pf.Scope;
+    c.Scope              = pf.Scope;
+    c.Module             = pf.Module;
+    c.ProcInfo           = null;
+    c.LoopDepth          = 0;
+    c.DeferDepth         = 0;
+    c.SuppressedWarnings = pf.Suppressed;
+    c.Origin             = pf.Origin;
+
+    mod  := pf.Module;
+    inst := mod.Instance;
+    if inst == null || inst.Iface == null {
+        finishForward(c, mod);
+        return;
+    }
+
+    // Wait for other producers in this wrapper (such as #insert and #if) so wrapper declarations always win.
+    if mod.OpenProducers > mod.OpenForwards && !c.FinalPass {
+        yieldModuleMember(c, mod, "");
+        return;
+    }
+    // Wait for generated declarations in the interface (.smi).
+    if inst.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inst, "");
+        return;
+    }
+
+    d := pf.Directive;
+    if d.Operand == null {
+        checkError(c, d.Span, "'#forward' needs an interface instance, such as '#forward inner;'");
+        finishForward(c, mod);
+        return;
+    }
+    op := checkExpr(c, d.Operand, null);
+    if c.Yielded  return;
+    if op.Mode == .Invalid {
+        finishForward(c, mod);
+        return;
+    }
+    if op.Mode != .Module || op.Mod == null || op.Mod.Iface == null {
+        checkError(c, d.Operand.Span, "'#forward' needs an instance of the interface '%'", inst.Iface.Name);
+        finishForward(c, mod);
+        return;
+    }
+    inner := op.Mod;
+    if inner.Iface != inst.Iface {
+        checkError(c, d.Operand.Span, "'#forward' needs an instance of the interface '%', not of '%'", inst.Iface.Name, inner.Iface.Name);
+        finishForward(c, mod);
+        return;
+    }
+    if inner == inst {
+        checkError(c, d.Operand.Span, "'#forward' cannot forward an interface instance to itself");
+        finishForward(c, mod);
+        return;
+    }
+    // Cycle check across chained wrappers.
+    cur := inner.ImplMod;
+    for cur != null {
+        if cur == mod {
+            checkError(c, d.Operand.Span, "'#forward' forms a cycle between impls of '%'", inst.Iface.Name);
+            finishForward(c, mod);
+            return;
+        }
+        cur = ifx cur.ForwardTarget != null then cur.ForwardTarget.ImplMod else null;
+    }
+    // Wait for inner's interface and impl producers to complete.
+    if inner.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inner, "");
+        return;
+    }
+    if inner.ImplMod != null && inner.ImplMod.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inner.ImplMod, "");
+        return;
+    }
+
+    // Collect interface members in deterministic order (span, then name).
+    members: [..] *Entity;
+    members.Allocator = TEMP;
+    slot: s64 = 0;
+    for true {
+        _, ptr, ok := HM.nextEntry(inst.ExportScope.Entities, *slot);
+        if !ok  break;
+        me := ptr.*;
+        if me == null || me.Name == "_"  continue;
+        if me.Kind != .OverloadSet && me.Decl == null  continue; // interface parameter
+        arrayAdd(*members, me);
+    }
+    // Insertion sort by (Span.Lo, Name).
+    for i: 1..<members.Count {
+        key := members[i];
+        j := i - 1;
+        for j >= 0 && (members[j].Span.Lo > key.Span.Lo || (members[j].Span.Lo == key.Span.Lo && members[j].Name > key.Name)) {
+            members[j + 1] = members[j];
+            j -= 1;
+        }
+        members[j + 1] = key;
+    }
+
+    toForward: [..] string;
+    toForward.Allocator = TEMP;
+    for me: members {
+        // Wrapper declarations always win.
+        if HM.contains(mod.ExportScope.Entities, me.Name)  continue;
+        fwd, ready := shouldForwardMember(c, inner, me);
+        if !ready  return; // yielded
+        if fwd  arrayAdd(*toForward, me.Name);
+    }
+
+    mod.ForwardTarget = inner;
+
+    nodes: [..] *Ast.Node;
+    nodes.Allocator = c.OutAlloc;
+    for name: toForward {
+        decl := makeForwardDecl(c, d, name);
+        arrayAdd(*nodes, *decl.Base);
+    }
+    slice := nodes[0..<nodes.Count];
+    HM.set(c.Out.Forwards, d, slice);
+    arrayAdd(*c.Out.ForwardExpansions, ForwardExpansion.{
+        ImplName  = mod.Name,
+        Directive = d,
+        Nodes     = slice,
+    });
+
+    if slice.Count > 0 {
+        savedOrigin := pushOrigin(c, .Insert, pf.File, d.Span);
+        defer c.Origin = savedOrigin;
+        queue: [..] PendingFile;
+        queue.Allocator = TEMP;
+        inFileScope := false;
+        fileSuppressed := pf.Suppressed;
+        processFileStmts(c, slice, mod, pf.Scope, isEntry = false, inStaticIf = false, inFileScope = *inFileScope, fileSuppressed = *fileSuppressed, queue = *queue);
+        drainLoadedFiles(c, mod, *queue);
+    }
+    finishForward(c, mod);
+}
+
+shouldForwardMember :: (c: *Checker, inner: *Module, me: *Entity) -> bool, bool {
+    if me.Kind == .OverloadSet {
+        hasRequired := false;
+        for ov: me.Overloads {
+            if !isOptionalMember(ov)  hasRequired = true;
+        }
+        if hasRequired  return true, true;
+        // All overloads are optional: forward only if inner has at least one present overload.
+        ime, found := HM.get(inner.ExportScope.Entities, me.Name);
+        if !found  return false, true;
+        if ime.Kind == .OverloadSet {
+            for ov: ime.Overloads {
+                if ov.State != .Resolved && !c.FinalPass {
+                    yieldEntity(c, ov);
+                    return false, false;
+                }
+            }
+            for ov: ime.Overloads {
+                if !ov.MissingOptional  return true, true;
+            }
+            return false, true;
+        }
+        if ime.State != .Resolved && !c.FinalPass {
+            yieldEntity(c, ime);
+            return false, false;
+        }
+        return !ime.MissingOptional, true;
+    }
+
+    if me.Decl == null || me.Index >= me.Decl.Values.Count  return false, true;
+    val := me.Decl.Values[me.Index];
+    if val.Kind == .ProcType {
+        if findProcDirective(cast(*Ast.ProcType) val, "optional") != null {
+            ime, found := HM.get(inner.ExportScope.Entities, me.Name);
+            if !found  return false, true;
+            if ime.State != .Resolved && !c.FinalPass {
+                yieldEntity(c, ime);
+                return false, false;
+            }
+            return !ime.MissingOptional, true;
+        }
+        return true, true;
+    }
+    if val.Kind == .ProcLit {
+        lit := cast(*Ast.ProcLit) val;
+        return findProcDirective(lit.Type, "default") != null, true;
+    }
+    if val.Kind == .StructType {
+        st := cast(*Ast.StructType) val;
+        return !st.HasBody, true;
+    }
+    if val.Kind == .EnumType || val.Kind == .BasicLit || val.Kind == .CompoundLit {
+        return false, true;
+    }
+    if val.Kind == .Directive && (cast(*Ast.Directive) val).Name == "type" {
+        return false, true;
+    }
+    // Required constant or spliced procedure type: resolve inner's corresponding member to check.
+    ime, found := HM.get(inner.ExportScope.Entities, me.Name);
+    if !found  return false, true;
+    if ime.State != .Resolved && !c.FinalPass {
+        yieldEntity(c, ime);
+        return false, false;
+    }
+    if ime.Kind == .Proc || ime.Kind == .PolyProc  return true, true;
+    if inner.Iface.RequiredConsts != null {
+        isReq, hasReq := HM.get(inner.Iface.RequiredConsts, me.Name);
+        if hasReq && isReq  return true, true;
+    }
+    return false, true;
+}
+
+makeForwardDecl :: (c: *Checker, d: *Ast.Directive, name: string) -> *Ast.Decl {
+    span := d.Span;
+    lhs := Ast.newNode(Ast.Ident, .Ident, span, c.OutAlloc);
+    lhs.Name = name;
+
+    field := Ast.newNode(Ast.Ident, .Ident, span, c.OutAlloc);
+    field.Name = name;
+
+    sel := Ast.newNode(Ast.Selector, .Selector, span, c.OutAlloc);
+    sel.Expr  = Ast.cloneNode(d.Operand, c.OutAlloc);
+    sel.Field = *field.Base;
+
+    names := newArray(1, *Ast.Node, c.OutAlloc);
+    names[0] = *lhs.Base;
+    values := newArray(1, *Ast.Node, c.OutAlloc);
+    values[0] = *sel.Base;
+
+    decl := Ast.newNode(Ast.Decl, .Decl, span, c.OutAlloc);
+    decl.Names      = names;
+    decl.Values     = values;
+    decl.HasValues  = true;
+    decl.IsConstant = true;
+    return decl;
 }
 
 // #where cond; in an impl: the impl can be bound only when cond is true.

@@ -482,7 +482,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 
 ### Phase 6: Advanced interfaces
 
-- [ ] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; shown by `seam expand`
+- [x] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; shown by `seam expand`
 - [ ] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`; disallow `#add_context` in `#plugin` impls

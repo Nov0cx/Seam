@@ -1603,6 +1603,67 @@ checkToolingExpandExplainAndOrigins :: () @test {
         expect(Strings.contains(expanded, "Handle :: struct #opaque;"));
     }
 
+    // 2b. expandToString with #forward in a wrapper impl.
+    withAllocator(trackingAllocator(*tracker)) {
+        smi := #string DONE
+            #interface Dev;
+            ID :: s64;
+            Obj :: struct #opaque;
+            make :: () -> *Obj;
+            opt :: () -> s64 #optional;
+        DONE;
+        baseImpl := #string DONE
+            #implements Dev, "Base";
+            ID :: 1;
+            Obj :: struct { X: s64; }
+            make :: () -> *Obj { return null; }
+        DONE;
+        wrapImpl := #string DONE
+            #implements Dev, "Wrap"(inner: Dev);
+            #forward inner;
+            ID :: 2;
+        DONE;
+        prog := #string DONE
+            B :: #import "Dev"(impl = "Base");
+            W :: #import "Dev"(impl = "Wrap", inner = B);
+            main :: () { _ = W.ID; _ = W.make(); }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        expectEq(MemFS.makeDirectory("fwd_mods"), .None);
+        expectEq(MemFS.makeDirectory("fwd_mods/Dev"), .None);
+        expectEq(MemFS.writeEntireFile("fwd_mods/Dev/Dev.smi", cast([] u8) smi), .None);
+        expectEq(MemFS.writeEntireFile("fwd_mods/Dev/Base.sm", cast([] u8) baseImpl), .None);
+        expectEq(MemFS.writeEntireFile("fwd_mods/Dev/Wrap.sm", cast([] u8) wrapImpl), .None);
+        defer MemFS.remove("fwd_mods/Dev/Dev.smi");
+        defer MemFS.remove("fwd_mods/Dev/Base.sm");
+        defer MemFS.remove("fwd_mods/Dev/Wrap.sm");
+        defer MemFS.remove("fwd_mods/Dev");
+        defer MemFS.remove("fwd_mods");
+
+        file := Source.makeFile("main.sm", prog, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        modPaths := [1] string.{ "fwd_mods" };
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true, ModulePaths = modPaths[0..<1] });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expanded := Check.expandToString(out.Root, out, alloc);
+        expect(Strings.contains(expanded, "Obj :: inner.Obj;"));
+        expect(Strings.contains(expanded, "make :: inner.make;"));
+        expect(!Strings.contains(expanded, "ID :: inner.ID;"));
+        expect(!Strings.contains(expanded, "opt :: inner.opt;"));
+    }
+
     // 3. explain-call: overload ranking, conversion cost, polymorph inference, rejected call.
     withAllocator(trackingAllocator(*tracker)) {
         code := #string DONE
