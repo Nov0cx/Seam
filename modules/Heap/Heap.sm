@@ -4,6 +4,8 @@
 // 64 KiB. Slice 0 holds the segment header. A page is a run of slices with blocks of one size class:
 // 1 slice for blocks up to 8 KiB, 16 slices for blocks up to 128 KiB. A larger block has a segment of
 // its own (a large segment), directly from OSMemory.
+// On Windows, a page commits its bytes in steps of 16 KiB when it gives out blocks that were never
+// given out.
 //
 // Allocation and free on the own thread take no lock. A free from another thread pushes the block on
 // an atomic list of its page (ThreadFree). The owner takes the list of a page when the page has no
@@ -199,6 +201,7 @@ allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
         block = cast(*u8) page.Free;
         page.Free = page.Free.Next;
     } else if page != null && page.Bump + page.BlockSize <= page.BumpEnd {
+        if page.Bump + page.BlockSize > page.CommitEnd && !commitPage(heap, page, page.Bump + page.BlockSize)  return null;
         block = page.Bump;
         page.Bump += page.BlockSize;
         zero = !page.BumpZero;
@@ -258,6 +261,7 @@ HeapPage :: struct {
     Start:      *u8;            // the first block
     Bump:       *u8;            // the first block that was never given out
     BumpEnd:    *u8;
+    CommitEnd:  *u8;            // the end of the committed bytes from Start
     BlockSize:  s64;
     Used:       s64;            // blocks given out and not freed
     Class:      s32;
@@ -281,10 +285,11 @@ HeapSegment :: struct {
     Committed:   u64;           // large segment: committed bytes from the segment start
     Next:        *HeapSegment;  // in the segment list of the heap
     FreeSlices:  u64;           // bit i: slice i is not in a page
-    DirtySlices: u64;           // bit i: slice i is committed and was in a page, so it is not zero
+    DirtySlices: u64;           // bit i: slice i has committed bytes and was in a page, so it is not zero
     Retired:     u64;           // bit i: slice i is free and committed, and waits for the delay
     RetiredAt:   u64;           // the time of the last page that went to Retired, in milliseconds
     SliceStart:  [HEAP_SLICE_COUNT] u8;  // the first slice of the page of each slice
+    SliceCommitted: [HEAP_SLICE_COUNT] u8;  // the committed COMMIT_STEP units from the start of each slice
     Pages:       [HEAP_SLICE_COUNT] HeapPage;  // at the first slice of each page
 }
 
@@ -304,6 +309,12 @@ ThreadHeap :: struct {
 
 // 128 bytes on Apple ARM64 CPUs.
 CACHE_LINE :: #if ARCH == .ARM64 && OS == .MacOS then 128 else 64;
+
+// The least bytes that a page commits at a time. Windows counts committed bytes. On POSIX, untouched
+// pages use no memory and each commit (mprotect) takes the lock of the address space, so a page
+// commits all its bytes at once.
+COMMIT_STEP :: cast(u64) (#if OS == .Windows then 16 * KiB else HEAP_SLICE_SIZE);
+COMMIT_PAGE :: OS != .Windows;
 
 LARGE_CACHE_COUNT :: 8;
 LARGE_CACHE_MAX   :: 64 * MiB;  // the committed bytes in LargeCache
@@ -706,28 +717,70 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     }
     mask := (((cast(u64) 1) << cast(u64) slices) - 1) << cast(u64) first;
     start := cast(*u8) segment + first * HEAP_SLICE_SIZE;
-    dirty := segment.DirtySlices & mask;
-    if dirty != mask {
-        if #unlikely !commitSlices(segment, first, first + slices, dirty)  return null;
-        heap.Committed += sliceCount(mask & ~dirty) * HEAP_SLICE_SIZE;
-    }
-    segment.FreeSlices &= ~mask;
-    segment.DirtySlices |= mask;
-    segment.Retired &= ~mask;
-    for i: first..<first + slices  segment.SliceStart[i] = cast(u8) first;
     page := *segment.Pages[first];
     page.* = .{};
     page.Start = start;
     page.Bump = start;
+    page.CommitEnd = start;
     page.BlockSize = blockSize;
     page.BumpEnd = start + (slices * HEAP_SLICE_SIZE / blockSize) * blockSize;
     page.Class = cast(s32) class;
     page.Slices = cast(s32) slices;
-    page.BumpZero = dirty == 0;
+    page.BumpZero = segment.DirtySlices & mask == 0;
+    if #unlikely !commitPage(heap, page, start + blockSize) {
+        page.Slices = 0;
+        return null;
+    }
+    segment.FreeSlices &= ~mask;
+    segment.Retired &= ~mask;
+    for i: first..<first + slices  segment.SliceStart[i] = cast(u8) first;
     page.ThreadFree = QUEUED;
     page.FlagOwned = true;
     listPush(heap, page);
     return page;
+}
+
+// Commits the bytes of the page from CommitEnd to at least end, at least COMMIT_STEP (with COMMIT_PAGE,
+// all bytes of the page). The committed
+// bytes of a slice start at the slice; CommitEnd skips the bytes that an earlier page committed.
+commitPage :: (heap: *ThreadHeap, page: *HeapPage, end: *u8) -> bool {
+    segment := cast(u64) segmentOf(page);
+    pageEnd := cast(u64) page.Start + cast(u64) page.Slices * HEAP_SLICE_SIZE;
+    p := cast(u64) page.CommitEnd;
+    target := ifx cast(u64) end > p + COMMIT_STEP then cast(u64) end else p + COMMIT_STEP;
+    target = segment + alignForward(target - segment, COMMIT_STEP);
+    if COMMIT_PAGE || target > pageEnd  target = pageEnd;
+    s := cast(*HeapSegment) segment;
+    for p < pageEnd {
+        i := (p - segment) / HEAP_SLICE_SIZE;
+        sliceStart := segment + i * HEAP_SLICE_SIZE;
+        committedEnd := sliceStart + cast(u64) s.SliceCommitted[i] * COMMIT_STEP;
+        if p < committedEnd {
+            p = committedEnd;
+            continue;
+        }
+        if p >= target  break;
+        // One commit up to target or up to the next slice that has committed bytes.
+        upto := target;
+        j := i + 1;
+        for segment + j * HEAP_SLICE_SIZE < upto {
+            if s.SliceCommitted[j] != 0 {
+                upto = segment + j * HEAP_SLICE_SIZE;
+                break;
+            }
+            j += 1;
+        }
+        if #unlikely !OSMem.commit(cast(*void) p, upto - p)  return false;
+        heap.Committed += cast(s64) (upto - p);
+        for k: i..<j {
+            sliceEnd := segment + (k + 1) * HEAP_SLICE_SIZE;
+            s.SliceCommitted[k] = cast(u8) (((ifx upto < sliceEnd then upto else sliceEnd) - (sliceEnd - HEAP_SLICE_SIZE)) / COMMIT_STEP);
+            s.DirtySlices |= (cast(u64) 1) << k;
+        }
+        p = upto;
+    }
+    page.CommitEnd = cast(*u8) p;
+    return true;
 }
 
 // Gives the slices of an empty page back to its segment. They stay committed until a purge after the
@@ -739,7 +792,7 @@ retirePage :: (heap: *ThreadHeap, page: *HeapPage, now: u64) {
     first := (cast(u64) page.Start - cast(u64) segment) / HEAP_SLICE_SIZE;
     mask := (((cast(u64) 1) << cast(u64) page.Slices) - 1) << first;
     segment.FreeSlices |= mask;
-    segment.Retired |= mask;
+    segment.Retired |= mask & segment.DirtySlices;
     segment.RetiredAt = now;
     page.Slices = 0;
     if heap.PurgeAt == 0  heap.PurgeAt = now + PURGE_DELAY;
@@ -768,7 +821,7 @@ purge :: (heap: *ThreadHeap, now: u64, force: bool) {
         }
         if segment.FreeSlices == PAGE_SLICES && segment.Retired == 0 {
             link.* = segment.Next;
-            heap.Committed -= cast(s64) segmentHeaderSize() + sliceCount(segment.DirtySlices) * HEAP_SLICE_SIZE;
+            heap.Committed -= cast(s64) segmentHeaderSize() + committedBytes(segment, segment.DirtySlices);
             heap.SegmentCount -= 1;
             #if CHECKS { segmentMapSet(segment, false); }
             OSMem.release(segment.ReserveBase, segment.ReserveSize);
@@ -803,8 +856,16 @@ decommitSlices :: (heap: *ThreadHeap, segment: *HeapSegment, mask: u64) {
         for i < HEAP_SLICE_COUNT && (mask >> cast(u64) i) & 1 != 0  i += 1;
         OSMem.decommit(cast(*u8) segment + first * HEAP_SLICE_SIZE, cast(u64) ((i - first) * HEAP_SLICE_SIZE));
     }
+    heap.Committed -= committedBytes(segment, mask);
     segment.DirtySlices &= ~mask;
-    heap.Committed -= sliceCount(mask) * HEAP_SLICE_SIZE;
+    for k: 1..<HEAP_SLICE_COUNT  if (mask >> cast(u64) k) & 1 != 0  segment.SliceCommitted[k] = 0;
+}
+
+// The committed bytes of the slices in mask.
+committedBytes :: (segment: *HeapSegment, mask: u64) -> s64 {
+    n := 0;
+    for i: 1..<HEAP_SLICE_COUNT  if (mask >> cast(u64) i) & 1 != 0  n += cast(s64) segment.SliceCommitted[i];
+    return n * cast(s64) COMMIT_STEP;
 }
 
 segmentHeaderSize :: () -> u64 {
@@ -1008,22 +1069,6 @@ listRemove :: (heap: *ThreadHeap, page: *HeapPage) {
     page.InList = false;
 }
 
-// The first of count free slices in a row, or -1.
-// Commits each run of slices from first to end (excluded) that is not in committed.
-commitSlices :: (segment: *HeapSegment, first: s64, end: s64, committed: u64) -> bool {
-    i := first;
-    for i < end {
-        if (committed >> cast(u64) i) & 1 != 0 {
-            i += 1;
-            continue;
-        }
-        start := i;
-        for i < end && (committed >> cast(u64) i) & 1 == 0  i += 1;
-        if !OSMem.commit(cast(*u8) segment + start * HEAP_SLICE_SIZE, cast(u64) ((i - start) * HEAP_SLICE_SIZE))  return false;
-    }
-    return true;
-}
-
 // The first of count free slices in a row, or -1. count is a power of two.
 findSlices :: (free: u64, count: s64) -> s64 {
     // Bit i stays set when the bits i to i + count - 1 are set.
@@ -1035,17 +1080,6 @@ findSlices :: (free: u64, count: s64) -> s64 {
     }
     if runs == 0  return -1;
     return highestBit(runs & (~runs + 1));
-}
-
-// @Speed: needs a population count intrinsic.
-sliceCount :: (mask: u64) -> s64 {
-    n := 0;
-    m := mask;
-    for m != 0 {
-        m &= m - 1;
-        n += 1;
-    }
-    return n;
 }
 
 // @Speed: needs a count-leading-zeros intrinsic.

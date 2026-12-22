@@ -433,6 +433,49 @@ Run:
 
 The arguments are the seconds and the threads. Set `CHECKS` in the file to `true` for a run with the checks of the heap.
 
+### Commit of pages
+
+On Windows, a page commits its bytes in steps of 16 KiB when its bump pointer reaches them (`COMMIT_STEP`); before, a new page committed all its slices (64 KiB, or 1 MiB for blocks above 8 KiB). Each slice records its committed bytes (`HeapSegment.SliceCommitted`), so a new page on the slices of an earlier page uses their committed bytes. On Linux, a page commits all its slices at once (`COMMIT_PAGE`): untouched pages use no memory there, and commits of 16 KiB made `burst` 3 times slower (806 to 2,580 ms), because each `mprotect` takes the lock of the address space. Same host, Windows, one run before and one after the change (2026-12-22):
+
+| Workload | `platform` | `native` before | `native` after | `mimalloc` |
+| --- | ---: | ---: | ---: | ---: |
+| `single` | 12 | 22 | 13 | 33 |
+| `threads` | 94 | 233 | 133 | 161 |
+| `producer-consumer` | 12 | 87 | 19 | 226 |
+| `resize` | 5 | 12 | 7 | 33 |
+| `cross` | 27 | 200 | 56 | 108 |
+| `larson` | 8 | 16 | 9 | 49 |
+| `aligned` | 17 | 34 | 24 | 33 |
+
+Peak memory in MiB; `platform` and `mimalloc` of the run after the change. The other workloads do not change. Milliseconds of the run after the change:
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 1,044 (1,031-1,567) | 520 (420-632) | 760 (684-961) | 730 (697-808) | 468 (440-476) | 568 (528-593) |
+| `pairs` | 1,386 (1,334-1,436) | 259 (245-268) | 373 (356-381) | 342 (335-408) | 231 (211-246) | 380 (377-390) |
+| `threads` | 3,118 (3,020-3,455) | 2,347 (2,165-2,463) | 2,626 (2,586-2,729) | 2,715 (2,692-2,731) | 2,474 (2,425-2,483) | 2,953 (2,787-2,967) |
+| `producer-consumer` | 1,710 (1,678-2,004) | 487 (464-512) | 542 (485-551) | 2,643 (2,550-2,864) | 567 (529-673) | 651 (564-793) |
+| `large` | 11,398 (11,305-11,420) | 731 (726-747) | 836 (831-856) | 900 (872-948) | 378 (350-409) | 972 (953-990) |
+| `resize` | 609 (590-622) | 291 (251-296) | 223 (206-238) | 414 (384-458) | 265 (244-333) | 269 (246-300) |
+| `burst` | 2,344 (2,295-2,395) | 867 (844-880) | 666 (657-672) | 3,193 (3,115-3,362) | 814 (754-896) | 658 (617-682) |
+| `cross` | 1,137 (1,084-1,164) | 575 (571-584) | 838 (831-849) | 1,457 (1,358-1,515) | 746 (685-763) | 1,046 (1,016-1,053) |
+| `larson` | 526 (523-537) | 147 (144-155) | 157 (150-161) | 374 (355-389) | 233 (219-245) | 215 (212-236) |
+| `aligned` | 899 (891-903) | 453 (447-471) | 772 (766-784) | 1,050 (981-1,055) | 603 (555-621) | 916 (907-943) |
+
+- The times of `native` do not change on either system (the run before the change: Windows `burst` 843, `resize` 299; Linux `burst` 811, `resize` 328).
+- The peak memory on Linux does not change: `cross` 53 MiB, `producer-consumer` 21, `threads` 130 (`platform`: 19, 13 and 96).
+- `resize` on Windows is 30 percent slower than mimalloc in this run and in the run before the change (299 against 225 ms); the run in "Cache of large segments" had 219 against 235 ms.
+- `heap_stress` for 300 seconds with 16 threads: 0 wrong bytes without and with `CHECKS` on both systems (Windows 119 and 111 rounds, Linux 43 and 44 rounds; the two systems ran at the same time).
+
+Changes that did not help (Windows, before the step of 16 KiB was fixed):
+
+- A commit that doubles the committed bytes of the page (16, 16, 32 KiB): `cross` 69 MiB against 56 with fixed steps of 16 KiB, at the same speed.
+- `PURGE_DELAY_MS = 0`: `cross` 45 MiB and `threads` 120 MiB, but `resize` 536 ms (297 before) and `burst` 1,116 ms (765 before): each page event then decommits and sweeps all pages.
+- A limit of 1 MiB of retired bytes for each heap, decommitted at a page event above the limit: `cross` 77 to 71 MiB, `burst` 765 to 1,041 ms (the second round of `burst` uses the retired pages).
+- A sweep of all pages (collect the remote frees, retire the empty pages) at a new page, once for each `PageCount / 8` new pages: with the last page of each class, `cross` 124 MiB and `producer-consumer` twice as slow; without it, no change.
+
+The committed memory of `cross` on Windows, for each thread at the end of the workload (a temporary count in the heap; about 4.7 MiB in 47 pages): 1.1 MiB after the bump pointers of the pages (a page on reused slices gets all the committed bytes of the earlier page), 1.1 MiB in local free lists, 0.7 MiB in `ThreadFree` lists, 0.4 MiB retired, 1 MiB live blocks and the segment headers. About 0.9 MiB of the free lists is in pages without live blocks, which stay because each is the last page of its class.
+
 ## Reproducing
 
 With Thor:
