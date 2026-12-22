@@ -57,6 +57,7 @@ Directives start with `#` and use `lower_snake_case`:
 #tail             #likely           #unlikely           #no_bounds_check
 #no_warnings      #thread_local     #add_context        #complete
 #symmetric        #string           #compiler           #intrinsic
+#char
 ```
 
 ### Literals
@@ -67,6 +68,8 @@ Directives start with `#` and use `lower_snake_case`:
 - **Null pointer:** `null`.
 - **Quoted strings:** enclosed in `"..."`. Supported escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\xNN`, and `\%` (which produces ASCII `0x10` DLE for literal `%` in format strings).
 - **Raw strings:** `#string TAG` followed by a newline, raw text (no escape processing), and `TAG` on its own line.
+- **Characters:** there is no character literal. `#char "x"` is the Unicode codepoint of a string literal with exactly one character, as an untyped integer constant (`#char "a"` is 97).
+- **Array literals:** `T.[a, b]`. When `T` is an array, `#simd` or slice type, the literal has type `T` (`[4] s32.[1, 2]`, `[] string.["a"]`). Any other `T` is the element type, and the count comes from the elements: `string.["a", "b"]` has type `[2] string`.
 
 ### Typed Notes
 
@@ -200,7 +203,7 @@ Only the following conversions are implicit:
 2. `f32` to `f64`.
 3. `null` to any pointer type `*T` or relative pointer `~T`.
 4. `*T` to `*void`.
-5. `[..] T` to `[] T` and `[N] T` to `[] T` where a slice is expected.
+5. `[..] T` to `[] T` and `[N] T` to `[] T` where a slice is expected. The slice points at the array; an array that is not stored in a variable, field or element is first stored in a hidden local.
 6. Any value to `Any`.
 7. `TypedCode` to `Code`.
 
@@ -426,7 +429,9 @@ Standard allocators in `modules/Prelude/Memory`:
 
 A build metaprogram (`Build.sm`) runs via `#run` and uses the `Compiler` module to create workspaces (`compilerCreateWorkspace`), configure `BuildOptions`, add files and generated strings (`addBuildFile`, `addBuildString`), intercept compilation messages (`compilerBeginIntercept`, `compilerWaitForMessage`, `compilerEndIntercept`), inspect `.Typechecked`, `.InterfaceInstance`, `.Phase`, and `.Complete` messages, and query `implementationsOf` or `checkAllImplementations`.
 
-Declared compile-time inputs (`compilerReadFile`, `compilerListFiles`, `compilerGetEnv`) are recorded by the compiler and shown by `-trace-run`. Untracked `#foreign` calls in `#run` are also reported by `-trace-run`.
+The build directory is the directory of the file of the default workspace. A relative path of `addBuildFile`, `compilerReadFile`, `compilerListFiles` and `#export_instance ... header = "..."` starts there. `OutputPath` and `ImportPath` of `BuildOptions` start at the current directory, which `compilerWorkingDirectory()` gives. A created workspace looks for modules in `modules/` next to its first `addBuildFile` file, or next to the build file when it has no file.
+
+Declared compile-time inputs (`compilerReadFile`,`compilerListFiles`, `compilerGetEnv`) are recorded by the compiler and shown by `-trace-run`. Untracked `#foreign` calls in `#run` are also reported by `-trace-run`.
 
 ## 13. Macros
 
