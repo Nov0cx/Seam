@@ -381,6 +381,22 @@ Peak memory in MiB:
 - `producer-consumer` and `cross` of `native` are below mimalloc on both systems (the target of the step).
 - mimalloc is still faster in `burst` and `larson`. The peak memory of `native` in `cross` and `threads` on Windows does not change.
 
+### Fast path of allocation and free
+
+Allocation of a block to 1,024 bytes without extra alignment takes the size class from a table (`#run`) and the block from the free list of the page, and zeroes blocks to 256 bytes with stores of 16 bytes; the other cases go to a `#cold` procedure. A free compares one field of the segment (`OwnerHeap`) with the heap of the thread; large blocks, segments with aligned blocks and remote frees go to a `#cold` procedure. In `pairs`, the loop has no calls. Same host, one run of the workloads for each system (2026-12-22); other programs used the CPU, so compare the columns of one system:
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 1,052 (1,001-1,389) | 430 (352-479) | 686 (510-847) | 1,213 (859-1,513) | 514 (453-814) | 706 (571-1,146) |
+| `pairs` | 1,310 (1,290-1,830) | 296 (261-312) | 391 (365-417) | 429 (379-505) | 231 (229-243) | 391 (383-401) |
+| `threads` | 3,321 (3,128-3,782) | 2,237 (2,213-2,300) | 2,706 (2,643-2,724) | 3,135 (2,876-3,185) | 2,655 (2,614-2,886) | 2,960 (2,936-3,221) |
+| `resize` | 693 (659-740) | 457 (433-468) | 205 (183-256) | 421 (398-472) | 650 (621-661) | 271 (252-278) |
+| `larson` | 776 (732-821) | 227 (223-257) | 238 (212-253) | 482 (358-535) | 234 (212-257) | 238 (215-254) |
+| `aligned` | 969 (951-1,109) | 580 (509-639) | 1,049 (1,026-1,107) | 1,139 (1,087-1,168) | 644 (618-696) | 1,332 (1,113-1,371) |
+
+- `pairs` and `single` of `native` are below mimalloc on both systems (the target of the step). The peak memory does not change.
+- `resize` stays slower than mimalloc on both systems and slower than `platform` on Linux: the next step ("large blocks and resize").
+
 ## Reproducing
 
 With Thor:

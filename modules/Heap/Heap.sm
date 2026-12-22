@@ -45,58 +45,34 @@ nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *voi
 // A new zeroed block. alignment is a power of two below HEAP_SEGMENT_SIZE. Null when the OS gives no
 // memory or the alignment is too large.
 heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
-    padding := ifx alignment > HEAP_MIN_ALIGN then alignment - HEAP_MIN_ALIGN else 0;
-    // An aligned address is inside the block also for size 0.
-    need := (ifx size > 0 then size else 1) + padding;
-    if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
     heap := currentHeap;
-    if #unlikely heap == null  heap = threadHeapInit();
-    if atomicLoad(*heap.RemotePages, .Relaxed) != null  takeRemotePages(heap);
-    class := sizeClass(need);
-    page := heap.Pages[class];
-    block: *u8;
-    zero := true;
-    if page != null && page.Free == null  collectThreadFree(page);
-    if page != null && page.Free != null {
-        block = cast(*u8) page.Free;
-        page.Free = page.Free.Next;
-    } else if page != null && page.Bump + page.BlockSize <= page.BumpEnd {
-        block = page.Bump;
-        page.Bump += page.BlockSize;
-        zero = !page.BumpZero;
-    } else {
-        page = pageWithSpace(heap, class);
-        if #unlikely page == null  return null;
-        return heapAllocateBlock(size, alignment);
+    if #likely size <= FAST_MAX && alignment <= HEAP_MIN_ALIGN && heap != null && atomicLoad(*heap.RemotePages, .Relaxed) == null {
+        page := heap.Pages[FAST_CLASS[(size + 15) >> 4]];
+        if #likely page != null && page.Free != null {
+            block := page.Free;
+            page.Free = block.Next;
+            page.Used += 1;
+            #if CHECKS { block.Check = 0; }
+            zeroSmall(block, size);
+            return block;
+        }
     }
-    page.Used += 1;
-    #if CHECKS { (cast(*FreeNode) block).Check = 0; }
-    p := block;
-    if padding > 0 {
-        p = cast(*u8) alignForward(cast(u64) block, cast(u64) alignment);
-        if !page.HasAligned  atomicStore(*page.HasAligned, true, .Relaxed);
-    }
-    if zero  zeroBytes(p, size);
-    return p;
+    return allocateSlow(size, alignment);
 }
 
 // Gives a block back. On the thread of its heap it goes to its page; else to the ThreadFree list of
 // its page.
 heapFreeBlock :: (memory: *void) {
     segment := segmentOf(memory);
-    if #unlikely segment.Kind == .Large {
-        OSMem.release(segment.ReserveBase, segment.ReserveSize);
-        return;
-    }
-    heap := segment.Heap;
-    page := pageOf(segment, memory);
-    block := cast(*FreeNode) blockStart(page, memory);
-    #if CHECKS { checkFree(page, block); }
+    heap := atomicLoad(*segment.OwnerHeap, .Relaxed);
     if #likely heap == currentHeap {
+        page := pageOf(segment, memory);
+        block := cast(*FreeNode) memory;
+        #if CHECKS { checkFree(page, block); }
         freeLocal(heap, page, block);
         return;
     }
-    remoteFree(heap, page, block);
+    freeSlow(segment, memory);
 }
 
 // The block stays in place when its page block or the reserved range of its large segment has the
@@ -170,6 +146,89 @@ sizeClass :: (size: s64) -> s64 {
 
 #scope_file
 
+// Blocks to this size get their size class from FAST_CLASS.
+FAST_MAX :: 1024;
+
+FAST_CLASS :: #run -> [FAST_MAX / 16 + 1] u8 {
+    table: [FAST_MAX / 16 + 1] u8;
+    for i: 0..<table.Count  table[i] = cast(u8) sizeClass(ifx i > 0 then i * 16 else 1);
+    return table;
+}
+
+// Zeroes size bytes, rounded up to 16. The block has the space.
+zeroSmall :: (p: *void, size: s64) #force_inline {
+    if size > 256 {
+        zeroBytes(p, size);
+        return;
+    }
+    q := cast(*u64) p;
+    for i: 0..<(size + 15) >> 4 {
+        q[2 * i] = 0;
+        q[2 * i + 1] = 0;
+    }
+}
+
+// The value of HeapSegment.OwnerHeap that no heap has.
+notOwned :: () -> *ThreadHeap #force_inline {
+    return cast(*ThreadHeap) cast(u64) 1;
+}
+
+allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
+    padding := ifx alignment > HEAP_MIN_ALIGN then alignment - HEAP_MIN_ALIGN else 0;
+    // An aligned address is inside the block also for size 0.
+    need := (ifx size > 0 then size else 1) + padding;
+    if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
+    heap := currentHeap;
+    if #unlikely heap == null  heap = threadHeapInit();
+    if atomicLoad(*heap.RemotePages, .Relaxed) != null  takeRemotePages(heap);
+    class := sizeClass(need);
+    page := heap.Pages[class];
+    block: *u8;
+    zero := true;
+    if page != null && page.Free == null  collectThreadFree(page);
+    if page != null && page.Free != null {
+        block = cast(*u8) page.Free;
+        page.Free = page.Free.Next;
+    } else if page != null && page.Bump + page.BlockSize <= page.BumpEnd {
+        block = page.Bump;
+        page.Bump += page.BlockSize;
+        zero = !page.BumpZero;
+    } else {
+        page = pageWithSpace(heap, class);
+        if #unlikely page == null  return null;
+        return allocateSlow(size, alignment);
+    }
+    page.Used += 1;
+    #if CHECKS { (cast(*FreeNode) block).Check = 0; }
+    p := block;
+    if padding > 0 {
+        p = cast(*u8) alignForward(cast(u64) block, cast(u64) alignment);
+        if !page.HasAligned {
+            atomicStore(*page.HasAligned, true, .Relaxed);
+            atomicStore(*segmentOf(page).OwnerHeap, notOwned(), .Relaxed);
+        }
+    }
+    if zero  zeroBytes(p, size);
+    return p;
+}
+
+// A large block, a block in a segment with aligned blocks, or a block of another thread.
+freeSlow :: (segment: *HeapSegment, memory: *void) #cold {
+    if #unlikely segment.Kind == .Large {
+        OSMem.release(segment.ReserveBase, segment.ReserveSize);
+        return;
+    }
+    heap := segment.Heap;
+    page := pageOf(segment, memory);
+    block := cast(*FreeNode) blockStart(page, memory);
+    #if CHECKS { checkFree(page, block); }
+    if #likely heap == currentHeap {
+        freeLocal(heap, page, block);
+        return;
+    }
+    remoteFree(heap, page, block);
+}
+
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
 OSClock :: #import "Clock"(impl = "OS");
 #import "Thread";
@@ -205,6 +264,7 @@ HeapPage :: struct {
 HeapSegment :: struct {
     Kind:        SegmentKind;
     Heap:        *ThreadHeap;
+    OwnerHeap:   *ThreadHeap;   // Heap, or notOwned for a large segment or one with aligned blocks
     ReserveBase: *void;         // the range from OSMemory.reserve
     ReserveSize: u64;
     Committed:   u64;           // large segment: committed bytes from the segment start
@@ -379,17 +439,22 @@ leaveList :: (heap: *ThreadHeap, page: *HeapPage) -> bool {
     return true;
 }
 
-freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *FreeNode) {
+freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *FreeNode) #force_inline {
     block.Next = page.Free;
     page.Free = block;
     page.Used -= 1;
+    if #unlikely !page.InList || (page.Used == 0 && (page.Previous != null || page.Next != null))  pageEvent(heap, page);
+}
+
+// A free into a page that is not in its size class, or that made the page empty.
+pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
     if !page.InList {
         listPush(heap, page);
-    } else if page.Used == 0 && (page.Previous != null || page.Next != null) {
-        now := heapMilliseconds();
-        retirePage(heap, page, now);
-        if now >= heap.PurgeAt  purge(heap, now, false);
+        return;
     }
+    now := heapMilliseconds();
+    retirePage(heap, page, now);
+    if now >= heap.PurgeAt  purge(heap, now, false);
 }
 
 #if CHECKS {
@@ -466,8 +531,7 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     start := cast(*u8) segment + first * HEAP_SLICE_SIZE;
     dirty := segment.DirtySlices & mask;
     if dirty != mask {
-        // @Speed: commits all slices of the page, also those that are committed.
-        if #unlikely !OSMem.commit(start, cast(u64) (slices * HEAP_SLICE_SIZE))  return null;
+        if #unlikely !commitSlices(segment, first, first + slices, dirty)  return null;
         heap.Committed += sliceCount(mask & ~dirty) * HEAP_SLICE_SIZE;
     }
     segment.FreeSlices &= ~mask;
@@ -569,6 +633,7 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     }
     segment.Kind = .Pages;
     segment.Heap = heap;
+    segment.OwnerHeap = heap;
     segment.ReserveBase = base;
     segment.ReserveSize = reserveSize;
     segment.FreeSlices = PAGE_SLICES;
@@ -593,6 +658,7 @@ largeAllocate :: (size: s64, alignment: s64) -> *void {
         return null;
     }
     segment.Kind = .Large;
+    segment.OwnerHeap = notOwned();
     segment.ReserveBase = base;
     segment.ReserveSize = reserveSize;
     segment.Committed = used;
@@ -646,17 +712,32 @@ listRemove :: (heap: *ThreadHeap, page: *HeapPage) {
 }
 
 // The first of count free slices in a row, or -1.
-findSlices :: (free: u64, count: s64) -> s64 {
-    run := 0;
-    for i: 0..<HEAP_SLICE_COUNT {
-        if (free >> cast(u64) i) & 1 != 0 {
-            run += 1;
-            if run == count  return i - count + 1;
-        } else {
-            run = 0;
+// Commits each run of slices from first to end (excluded) that is not in committed.
+commitSlices :: (segment: *HeapSegment, first: s64, end: s64, committed: u64) -> bool {
+    i := first;
+    for i < end {
+        if (committed >> cast(u64) i) & 1 != 0 {
+            i += 1;
+            continue;
         }
+        start := i;
+        for i < end && (committed >> cast(u64) i) & 1 == 0  i += 1;
+        if !OSMem.commit(cast(*u8) segment + start * HEAP_SLICE_SIZE, cast(u64) ((i - start) * HEAP_SLICE_SIZE))  return false;
     }
-    return -1;
+    return true;
+}
+
+// The first of count free slices in a row, or -1. count is a power of two.
+findSlices :: (free: u64, count: s64) -> s64 {
+    // Bit i stays set when the bits i to i + count - 1 are set.
+    runs := free;
+    shift := 1;
+    for shift < count {
+        runs &= runs >> cast(u64) shift;
+        shift *= 2;
+    }
+    if runs == 0  return -1;
+    return highestBit(runs & (~runs + 1));
 }
 
 // @Speed: needs a population count intrinsic.
