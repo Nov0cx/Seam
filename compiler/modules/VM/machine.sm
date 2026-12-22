@@ -11,6 +11,9 @@
 // Each opcode has one handler procedure. A handler ends with a #tail call of the handler of the next
 // instruction, so a run is one chain of tail calls and the host stack does not grow. A handler
 // returns true when the entry procedure returns, false after a trap.
+//
+// The code is direct-threaded: threadCode replaces each opcode by the distance of its handler from
+// handlerBase, so a dispatch does not read a table.
 
 DEFAULT_MAX_CALL_DEPTH :: 1024;
 
@@ -74,6 +77,18 @@ FrameHeader :: struct {
 
 HEADER_SIZE :: 32;
 
+// The small slow paths of the handlers. A handler reaches them with a #tail call through
+// Machine.SlowPaths: an optimizer cannot inline that, and an inlined slow path gives the fast path
+// a stack frame.
+SlowPath :: enum u8 {
+    Null;
+    StringWrite;
+    DivZero;
+    Copy;     // Copy, LoadAgg and StoreAgg of a size other than 16
+    LoadAgg;
+    StoreAgg;
+}
+
 ProcKind :: enum u8 {
     Unknown;
     Normal;
@@ -83,17 +98,21 @@ ProcKind :: enum u8 {
 
 // The state of one machine. Fields are internal: use init, begin, call, regionOf, allocData and destroy.
 Machine :: struct #no_copy {
-    Handlers:     [OP_COUNT] Handler;
+    // The fields that the handlers use come first, so they are in few cache lines.
+    Budget:       s64; // the safepoints left before the step limit
+    StringsStart: u64; // the bytes of Strings, which the program cannot write
+    StringsEnd:   u64;
+    Top:          s64; // the stack top: an offset in Stack
+    Depth:        s64;
+    MaxDepth:     s64;
+    Stack:        VirtualArena;
     Prog:         Program;
+    SlowPaths:    [cast(s64) SlowPath.StoreAgg + 1] Handler;
+    Handlers:     [OP_COUNT] Handler; // by Op, for threadCode
     M:            *IR.Module;
     Diags:        *Diag.Diagnostics;
     Out:          *StringBuilder; // the output of the program; null discards it
     Opts:         Options;
-    MaxDepth:     s64;
-    Depth:        s64;
-    Budget:       s64; // the safepoints left before the step limit
-    Stack:        VirtualArena;
-    Top:          s64; // the stack top: an offset in Stack
     // Parts of Memory in this address order: the order of the blocks of a #run result does not
     // depend on the OS.
     Memory:       VirtualArena;
@@ -102,8 +121,6 @@ Machine :: struct #no_copy {
     Data:         VirtualArena; // the allocations of the run
     Initial:      VirtualArena; // the initial bytes of Globals
     StringOrder:  [..] s64;     // the string constants that have bytes, in address order
-    StringsStart: u64;          // the bytes of Strings, which the program cannot write
-    StringsEnd:   u64;
     TempUsed:     s64; // the simulated mark of Memory.tempProc, tempMark and tempRewind
     Kinds:        [..] u8;     // by IR.ProcRef: ProcKind
     ForeignFns:   [..] *void;  // by IR.ProcRef: the resolved C function
@@ -126,6 +143,7 @@ init :: (vm: *Machine, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuil
     vm.TailArgs.Allocator     = a;
     vm.StringOrder.Allocator  = a;
     initHandlers(vm);
+    vm.Prog.Handlers = *vm.Handlers[0];
     if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Memory, STRINGS_RESERVE + 2 * GLOBALS_RESERVE + DATA_RESERVE) {
         Diag.error(diags, m.File, .{}, "out of memory");
         return false;
@@ -227,7 +245,7 @@ call :: (vm: *Machine, ref: IR.ProcRef, args: [] u64) -> bool {
         wr(f, code.Params[cast(s64) IR.contextParam(p)], cast(u64) ctx);
     }
     ip := code.Code.Data;
-    ok := vm.Handlers[ip.*](vm, f, ip);
+    ok := handlerAt(ip)(vm, f, ip);
     vm.Top = 0;
     vm.Depth = 0;
     return ok;
@@ -347,6 +365,22 @@ rd :: (f: *u8, off: u32) -> u64 #force_inline {
 
 wr :: (f: *u8, off: u32, v: u64) #force_inline {
     (cast(*u64) (f + off)).* = v;
+}
+
+// The handler of the instruction ip of threaded code.
+handlerAt :: (ip: *u32) -> Handler #force_inline {
+    a := handlerBase() + cast(u64) cast(s64) cast(s32) ip.*;
+    return (cast(*Handler) *a).*;
+}
+
+// Replaces each opcode of code by the distance of its handler from handlerBase.
+threadCode :: (handlers: *Handler, code: [] u32) {
+    pc: s64 = 0;
+    for pc < code.Count {
+        n := instrLength(code, pc);
+        code[pc] = cast(u32) ((cast(*u64) (handlers + cast(s64) code[pc])).* - handlerBase());
+        pc += n;
+    }
 }
 
 // A new frame of code after the stack position mark, with zeroed ZeroSize bytes. Null when the
@@ -613,7 +647,7 @@ allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bo
     return true;
 }
 
-// A call of a Memory procedure that the machine runs itself. ops is the result count word.
+// A call of a Memory procedure that the machine runs itself (builtinOf). ops is the result count word.
 builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
     nRes := cast(s64) ops.*;
     args := ops + 2 + nRes;
@@ -626,8 +660,57 @@ builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
             if (ops + 1).* > 0  vm.TempUsed = cast(s64) rd(f, args.*);
         case .TempReset;
             vm.TempUsed = 0;
+        case .CopyBytes;
+            to   := rd(f, args.*);
+            from := rd(f, (args + 1).*);
+            size := cast(s64) rd(f, (args + 2).*);
+            if !checkBytes(vm, f, ip, to, size)  return false;
+            if #unlikely from == 0 && size > 0   return trap(vm, f, ip, "null pointer dereference");
+            copyBytes(cast(*u8) to, cast(*u8) from, size);
+        case .ZeroBytes;
+            to   := rd(f, args.*);
+            size := cast(s64) rd(f, (args + 1).*);
+            if !checkBytes(vm, f, ip, to, size)  return false;
+            zeroBytes(cast(*u8) to, size);
     }
     return true;
+}
+
+// Checks a write of size bytes at the address to. Returns false after an error.
+checkBytes :: (vm: *Machine, f: *u8, ip: *u32, to: u64, size: s64) -> bool {
+    if #unlikely size < 0   return trap(vm, f, ip, "copy or zero of a negative size %", size);
+    if #unlikely size == 0  return true;
+    if #unlikely to == 0    return trap(vm, f, ip, "null pointer dereference");
+    if #unlikely stringWrite(vm, to, size)  return trap(vm, f, ip, "write to read-only string memory");
+    return true;
+}
+
+// Compares of the strings at a and b, 8 bytes at a time.
+equalStrings :: (a: *u8, b: *u8) -> bool {
+    n := cast(s64) rd(a, 8);
+    if n != cast(s64) rd(b, 8)  return false;
+    x := cast(*u8) rd(a, 0);
+    y := cast(*u8) rd(b, 0);
+    return x == y || commonBytes(x, y, n) == n;
+}
+
+// Negative, 0 or positive when the string at a is less than, equal to or greater than the one at b.
+compareStrings :: (a: *u8, b: *u8) -> s64 {
+    x := cast(*u8) rd(a, 0);
+    y := cast(*u8) rd(b, 0);
+    m := cast(s64) rd(a, 8);
+    n := cast(s64) rd(b, 8);
+    i := commonBytes(x, y, Math.min(m, n));
+    if i < m && i < n  return cast(s64) (x + i).* - cast(s64) (y + i).*;
+    return m - n;
+}
+
+// The number of equal bytes at the start of the n bytes at x and y.
+commonBytes :: (x: *u8, y: *u8, n: s64) -> s64 {
+    i: s64 = 0;
+    for i + 8 <= n && (cast(*u64) (x + i)).* == (cast(*u64) (y + i)).*  i += 8;
+    for i < n && (x + i).* == (y + i).*  i += 1;
+    return i;
 }
 
 // The frame of a call of code: the instruction ip of frame f is a call with results and arguments.
@@ -692,10 +775,10 @@ tailEnter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
 // Goes on after the call instruction ip.
 next :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     nx := ip + 4 + cast(s64) (ip + 2).* + cast(s64) (ip + 3).*;
-    return #tail vm.Handlers[nx.*](vm, f, nx);
+    return #tail handlerAt(nx)(vm, f, nx);
 }
 
-stepLimit :: (vm: *Machine, f: *u8, ip: *u32) -> bool #cold {
+stepLimit :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     return trap(vm, f, ip, "step limit of % steps exceeded (calls and backward branches)", vm.Opts.MaxSteps);
 }
 
