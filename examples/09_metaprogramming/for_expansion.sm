@@ -1,0 +1,92 @@
+// forExpansion: make your own types work with "for".
+//
+// Run: seam run examples/09_metaprogramming/for_expansion.sm
+
+#import "Core";
+
+// A "for" loop over a value of a user type calls the macro forExpansion for
+// that type. The macro declares "it" and "itIndex" in the loop with a
+// backtick and inserts the loop body. The flags say if the loop has "*"
+// (by pointer) or "<" (reverse). There is no iterator object and no
+// function call per element: the loop becomes plain code.
+
+// A sparse set: dense values, with the entity ID of each value.
+SparseSet :: struct ($T: Type) {
+    Values:   [..] T;
+    Entities: [..] u32;
+}
+
+add :: (set: *SparseSet($T), entity: u32, value: T) {
+    arrayAdd(*set.Values, value);
+    arrayAdd(*set.Entities, entity);
+}
+
+removeAt :: (set: *SparseSet($T), index: s64) {
+    last := set.Values.Count - 1;
+    set.Values[index] = set.Values[last];
+    set.Entities[index] = set.Entities[last];
+    set.Values.Count -= 1;
+    set.Entities.Count -= 1;
+}
+
+forExpansion :: (set: *SparseSet($T), body: Code, flags: ForFlags) #expand {
+    BY_POINTER :: (flags & .Pointer) != 0;
+    REVERSE    :: (flags & .Reverse) != 0;
+
+    // "for <=REVERSE" goes in reverse order when the constant is true.
+    for <=REVERSE i: 0..<set.Values.Count {
+        #if BY_POINTER  `it := *set.Values[i];
+        else            `it := set.Values[i];
+        `itIndex := set.Entities[i];       // the index is the entity ID here
+
+        // "#insert(remove = ...)" replaces each statement "remove;" in the
+        // loop body with the given code. The loop gets a custom statement.
+        #insert(remove = { removeAt(set, i); }) body;
+    }
+}
+
+// A range of numbers with a step. A value type works too.
+Stepped :: struct { From: s64; To: s64; Step: s64; }
+
+forExpansion :: (r: Stepped, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0, "a Stepped range has no elements to point to";
+    value := r.From;
+    index := 0;
+    for value < r.To {
+        `it := value;
+        `itIndex := index;
+        #insert body;
+        value += r.Step;
+        index += 1;
+    }
+}
+
+main :: () {
+    health: SparseSet(s32);
+    defer arrayFree(*health.Values);
+    defer arrayFree(*health.Entities);
+    add(*health, 100, 50);
+    add(*health, 200, 0);
+    add(*health, 300, 75);
+
+    for health  print("entity % has % health\n", itIndex, it);
+
+    // By pointer: change the values in place.
+    for * health  it.* += 10;
+
+    // Reverse, with the custom "remove" statement.
+    for < health {
+        if it <= 10 {
+            print("remove entity %\n", itIndex);
+            remove;
+            continue;
+        }
+    }
+
+    // Named loop variables work too.
+    for hp, entity: health  print("entity % now has %\n", entity, hp);
+
+    print("0 to 20 in steps of 5:");
+    for Stepped.{0, 20, 5}  print(" %", it);
+    print("\n");
+}

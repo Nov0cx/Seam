@@ -1,0 +1,86 @@
+// Notes: typed annotations on declarations and fields, read with reflection.
+//
+// Run: seam run examples/09_metaprogramming/notes.sm
+
+#import "Core";
+
+// "@name" or "@name(args)" adds a note. Notes are not declared: any name
+// is valid. The arguments are constants with types. typeInfo gives the
+// notes of each field, so code (at run time or at compile time) can act on
+// them: serializers, editors, network replication, validation.
+
+Light :: struct {
+    Color:     u32   @save @editor("color");
+    Intensity: f32   @save @range(0, 100);
+    Radius:    f32   @save @range(0.5, 50);
+    Dirty:     bool;                           // no @save: not written to a file
+} @component("lighting");
+
+hasNote :: (notes: [] Note, name: string) -> bool {
+    for notes  if it.Name == name  return true;
+    return false;
+}
+
+findNote :: (notes: [] Note, name: string) -> *Note {
+    for * notes  if it.Name == name  return it;
+    return null;
+}
+
+// A generic save procedure: writes each field with @save, for any struct.
+save :: (value: Any) -> string {
+    info := cast(*TypeInfoStruct) value.Type;
+    b: StringBuilder;
+    builderInit(*b, allocator = TEMP);
+    for info.Members {
+        if !hasNote(it.Notes, "save")  continue;
+        field: Any;
+        field.Type = it.Type;
+        field.ValuePointer = cast(*u8) value.ValuePointer + it.Offset;
+        print(*b, "%=% ", it.Name, field);
+    }
+    return builderStringView(*b);
+}
+
+// Checks each @range at run time.
+validate :: (value: Any) -> bool {
+    info := cast(*TypeInfoStruct) value.Type;
+    ok := true;
+    for info.Members {
+        range := findNote(it.Notes, "range");
+        if range == null  continue;
+        x := (cast(*f32) (cast(*u8) value.ValuePointer + it.Offset)).*;
+        lo := argumentAsF32(range.Args[0].Value);
+        hi := argumentAsF32(range.Args[1].Value);
+        if x < lo || x > hi {
+            print("% = % is outside %..%\n", it.Name, x, lo, hi);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// A note argument is an Any. An untyped constant has its default type:
+// 0 is an s64 and 0.5 is an f32.
+argumentAsF32 :: (a: Any) -> f32 {
+    if a.Type == typeInfo(s64)  return cast(f32) (cast(*s64) a.ValuePointer).*;
+    return (cast(*f32) a.ValuePointer).*;
+}
+
+// The same information at compile time: the count of fields with @save.
+countSaved :: (T: Type) -> s64 #compile_time {
+    n := 0;
+    for (cast(*TypeInfoStruct) cast(*TypeInfo) T).Members  if hasNote(it.Notes, "save")  n += 1;
+    return n;
+}
+SAVED_FIELDS :: #run countSaved(Light);
+
+main :: () {
+    lamp := Light.{Color = 0xFFAA00, Intensity = 75, Radius = 120, Dirty = true};
+    print("saved: %\n", save(lamp));
+    print("valid: %\n", validate(lamp));
+    print("% fields have @save\n", SAVED_FIELDS);
+
+    info := cast(*TypeInfoStruct) typeInfo(Light);
+    component := findNote(info.Notes, "component");
+    print("Light is a component of the group %\n", (cast(*string) component.Args[0].Value.ValuePointer).*);
+}

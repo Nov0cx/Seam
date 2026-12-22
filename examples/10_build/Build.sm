@@ -1,0 +1,93 @@
+// A build metaprogram: a Seam program that runs in the compiler and controls
+// the build. It replaces a Makefile or CMake script, and it is plain Seam.
+//
+//     seam build examples/10_build/Build.sm                    debug build of src/app.sm, Ring queue
+//     seam build examples/10_build/Build.sm - queue=List       another impl
+//     seam build examples/10_build/Build.sm - release          optimized build
+//     seam build examples/10_build/Build.sm - queue=Checked release
+//                                                              error: a build policy
+//     seam build examples/10_build/Build.sm - test             builds src/queue_tests.sm
+//
+// The arguments after a lone "-" go to the metaprogram. The outputs go to
+// build/examples/: run build/examples/app or build/examples/app_tests.
+// The workspace looks for modules in modules/, next to this file.
+
+#import "Core";
+#import "Compiler";
+#import "Testing";
+
+// The build happens in this #run, at compile time of Build.sm.
+#run build();
+
+build :: () #compile_time {
+    // Build.sm itself writes no executable.
+    setBuildOptionsDc(.{DoOutput = false});
+
+    args    := getBuildOptions().CompileTimeCommandLine;
+    queue   := argumentValue(args, "queue", "Ring");
+    release := hasArgument(args, "release");
+    testing := hasArgument(args, "test");
+
+    // A workspace is one compilation with its own options and output.
+    w := compilerCreateWorkspace("app");
+    options := getBuildOptions(w);
+    options.OutputExecutableName = ifx testing then "app_tests" else "app";
+    options.OutputPath = "build/examples";
+    if release  setOptimization(*options, .Optimized);
+    setBuildOptions(options, w);
+
+    // Constants for the program, as text. The program reads QUEUE_IMPL and
+    // DEBUG like any other constant.
+    addBuildString(tprint("QUEUE_IMPL :: \"%\";\nDEBUG :: %;\n", queue, !release), w);
+
+    // The message loop: the compiler sends a message for each interface
+    // instance, each checked declaration, each phase and at the end.
+    compilerBeginIntercept(w);
+    if testing  addBuildFile("src/queue_tests.sm", w);    // relative to this file
+    else        addBuildFile("src/app.sm", w);
+
+    tests: Testing;
+    for true {
+        message := compilerWaitForMessage();
+        if message.Kind == {
+            case .InterfaceInstance;
+                instance := cast(*MessageInterfaceInstance) message;
+                print("bound % to %\n", instance.InterfaceName, instance.ImplName);
+
+                // A build policy: the slow Checked queue cannot ship.
+                if release && instance.InterfaceName == "Queue" && instance.ImplName == "Checked"
+                    compilerReport("the Checked queue is for debug builds only", instance.Location);
+
+                // The tests run with each Queue impl that builds on this host.
+                // implementationsOf finds them in the module folder.
+                if testing && instance.InterfaceName == "Queue" {
+                    for implementationsOf(instance) {
+                        testingAddInstance(*tests, w, "Queue", it, tprint("#import \"Queue\"(impl = \"%\", CAPACITY = 4)", it));
+                    }
+                }
+
+            case .Complete;
+                failed := (cast(*MessageComplete) message).Failed;
+                print("% %\n", options.OutputExecutableName, ifx failed then "failed" else "written to build/examples");
+        }
+
+        // Collects the @test procedures and adds runAllTests to the program.
+        if testing  testingHandleMessage(*tests, w, message);
+        if message.Kind == .Complete  break;
+    }
+    compilerEndIntercept(w);
+}
+
+hasArgument :: (args: [] string, name: string) -> bool #compile_time {
+    for args  if it == name  return true;
+    return false;
+}
+
+// The value of "name=value", or the default.
+argumentValue :: (args: [] string, name: string, default: string) -> string #compile_time {
+    prefix := tprint("%=", name);
+    for args {
+        if it.Count > prefix.Count && it[0..<prefix.Count] == prefix  return it[prefix.Count..<it.Count];
+    }
+    return default;
+}

@@ -1,0 +1,80 @@
+// Code as data: read and rewrite syntax trees, and TypedCode.
+//
+// Run: seam run examples/09_metaprogramming/code_trees.sm
+
+#import "Core";
+#import "Compiler";
+
+// compilerGetNodes(code) gives the syntax tree of a Code value as CodeNode
+// structs of the Compiler module, one struct for each kind of node.
+// codeRewrite calls a procedure for each node and builds new code from the
+// result. With TypedCode, each node also has its type. This makes compile-
+// time tools possible that C cannot do: checked arithmetic, automatic
+// differentiation, shader generation from Seam code.
+
+// Describes the top node of an expression.
+describe :: (code: Code) -> string #compile_time {
+    root := compilerGetNodes(code);
+    // "#code (x)" keeps the parentheses as a Paren node. Look inside it.
+    if root.Kind == .Paren  root = (cast(*CodeParen) root).Expression;
+    if root.Kind == {
+        case .Binary;
+            op := cast(*CodeBinaryOperator) root;
+            return tprint("a binary % expression", op.OperatorType);
+        case .Call;
+            call := cast(*CodeCall) root;
+            return tprint("a call with % arguments", call.Arguments.Count);
+        case .Literal;
+            return tprint("the literal %", (cast(*CodeLiteral) root).Text);
+    }
+    return tprint("a % node", root.Kind);
+}
+
+// A macro whose block is type checked first (TypedCode). It rewrites each
+// "+" of two s64 values into a call of addChecked. Other "+" stay.
+checkedMath :: (body: TypedCode) #expand {
+    #insert #run makeChecked(body);
+}
+
+makeChecked :: (body: TypedCode) -> Code #compile_time {
+    return codeRewrite(body, (n: *CodeNode) -> *CodeNode #compile_time {
+        if n.Kind != .Binary  return n;          // keep the node
+        op := cast(*CodeBinaryOperator) n;
+        if op.OperatorType != .Add || op.Type != s64  return n;
+        return compilerGetNodes(#code addChecked(#unquote(op.Left), #unquote(op.Right)));
+    });
+}
+
+overflows := 0;
+
+addChecked :: (a: s64, b: s64) -> s64 {
+    result := a + b;
+    // Signed overflow: both operands have one sign, the result the other.
+    if (a >= 0) == (b >= 0) && (result >= 0) != (a >= 0) {
+        overflows += 1;
+        print("overflow in % + %\n", a, b);
+    }
+    return result;
+}
+
+// The type of an expression, as text, at compile time.
+typeName :: (code: TypedCode) -> string #expand {
+    return #run typeToString(compilerGetNodes(code).Type);
+}
+
+main :: () {
+    print("% | % | %\n", #run describe(#code (a + b * 2)), #run describe(#code f(1, 2, 3)), #run describe(#code 42));
+
+    big := 9_223_372_036_854_775_000;
+    ratio: f32 = 0.5;
+    total: s64;
+    half: f32;
+    checkedMath {
+        total = big + 1000;       // becomes addChecked(big, 1000)
+        half = ratio + ratio;     // f32: stays a plain +
+    }
+    print("% overflow found, total = %, half = %\n", overflows, total, half);
+
+    count := 3;
+    print("count + 1 has type %, ratio * 2 has type %\n", typeName(count + 1), typeName(ratio * 2));
+}
