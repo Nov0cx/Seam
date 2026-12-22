@@ -222,7 +222,7 @@ The compiler keeps object files and `#run` results in a cache directory (`seam-c
 | Entry | Key | Kept when |
 | --- | --- | --- |
 | Object file | The Lowered IR that the backend reads for the object file: the procedures that it defines, the declarations of the procedures and globals that it uses, the debug types and line numbers, the target, the build options and the LLVM version | Always |
-| `#run` result | The Seam IR of the `#run`, its result type and the contents of the compiler executable. The entry keeps the declared inputs (see "Compile-time tooling") with a hash of their values. A hit needs the same values | No `#foreign` call, no `Compiler` procedure other than the declared inputs, not `#modify`, and the result is a scalar, a string or memory without pointers |
+| `#run` result | The Seam IR of the `#run`, its result type and the contents of the compiler executable. The entry keeps the declared inputs (see "Compile-time tooling") with a hash of their values. A hit needs the same values | No `#foreign` call, no `Compiler` procedure other than the declared inputs, not `#modify`, and the result is a scalar, a string or memory without pointers and without `Code` |
 
 - A debug build of a module with 1024 or more procedures makes one object file for each source file. A change in a file builds again the object file of that file, and the object files that use a changed declaration.
 - Symbols do not depend on the order of the procedures and globals: a global has the name of its declaration (a TypeInfo global the name of its type), with a suffix only when the name is used again. The constants of an object file have no names.
