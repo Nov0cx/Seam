@@ -259,10 +259,14 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             C       = c,
             Mark    = exp.Mark,
             Home    = info.Scope,
-            Outer   = c.Expansion,
             ForStmt = forStmt,
         };
-        hook := Ast.CloneHook.{ Ident = markMacroIdent, Data = cast(*void) *mc };
+        mc.Site, mc.HasSite = HM.get(c.CallSites, ifx forStmt != null then *forStmt.Base else *v.Base);
+        if !mc.HasSite && c.Expansion != null {
+            mc.Site    = .{ Mark = c.Expansion.Mark, Home = c.Expansion.Info.Scope, InMacro = true };
+            mc.HasSite = true;
+        }
+        hook := Ast.CloneHook.{ Ident = markMacroIdent, Cloned = markMacroNode, Data = cast(*void) *mc };
         exp.Body = Ast.cloneNodes(info.Lit.Body.Stmts, c.OutAlloc, *hook);
         for n: exp.Body {
             if n != null  HM.set(c.Out.NodeFiles, n, info.File);
@@ -386,13 +390,20 @@ MacroCopy :: struct {
     C:       *Checker;
     Mark:    s64;
     Home:    *Scope;
-    Outer:   *Expansion; // the expansion that has the call, or null
-    ForStmt: *Ast.For;   // non-null when expanding forExpansion
+    Site:    CallSite; // of the call, when HasSite
+    HasSite: bool;     // the call is in an expansion or in inserted code
+    ForStmt: *Ast.For; // non-null when expanding forExpansion
+}
+
+markMacroNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+    if !isCallSiteNode(original)  return;
+    m := cast(*MacroCopy) data;
+    HM.set(m.C.CallSites, clone, CallSite.{ Mark = m.Mark, Home = m.Home, InMacro = true });
 }
 
 // A name of a macro body without backtick resolves in the scope of the macro. A backticked name
-// resolves at the call: in the code of the caller, which has the hygiene of the outer expansion
-// when the call is in one.
+// resolves at the call and has the hygiene of the code of the call. The loop variables of a 'for' over
+// a custom type are the names of the 'for', with their hygiene, or implicit names.
 markMacroIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     m := cast(*MacroCopy) data;
     c := m.C;
@@ -402,24 +413,20 @@ markMacroIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
         return;
     }
     clone.Backtick = false;
-    if m.ForStmt != null {
-        if clone.Name == "it" {
-            if m.ForStmt.Names.Count >= 1 {
-                clone.Name = m.ForStmt.Names[0].Name;
-            } else {
-                HM.set(c.ImplicitIdents, clone, true);
-            }
-        } else if clone.Name == "itIndex" {
-            if m.ForStmt.Names.Count >= 2 {
-                clone.Name = m.ForStmt.Names[1].Name;
-            } else {
-                HM.set(c.ImplicitIdents, clone, true);
-            }
+    if m.ForStmt != null && (clone.Name == "it" || clone.Name == "itIndex") {
+        i := ifx clone.Name == "it" then 0 else 1;
+        if i < m.ForStmt.Names.Count {
+            clone.Name = m.ForStmt.Names[i].Name;
+            copyHygiene(cast(*void) c, m.ForStmt.Names[i], clone);
+            return;
         }
+        HM.set(c.ImplicitIdents, clone, true);
+        // Inserted code finds an implicit loop variable by its plain name (checkIdent).
+        if m.HasSite && !m.Site.InMacro  return;
     }
-    if m.Outer != null {
-        key := Strings.clone(tprint("%`%", clone.Name, m.Outer.Mark), c.OutAlloc);
-        HM.set(c.Hygiene, clone, Hygiene.{ Key = key, Home = m.Outer.Info.Scope });
+    if m.HasSite {
+        key := Strings.clone(tprint("%`%", clone.Name, m.Site.Mark), c.OutAlloc);
+        HM.set(c.Hygiene, clone, Hygiene.{ Key = key, Home = m.Site.Home, Code = m.Site.Code });
     }
 }
 

@@ -360,7 +360,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 ### Compiler bugs found by the UI sketch
 
 - [x] Object cache: cost batches (`planParts`) had no `ProcNeeded`, `GlobalNeeded` and `GlobalDefined`, so `hashModule` failed a bounds check in a cached debug build on threads of a module with 512 to 1023 procedures (`seam run seam-sketch/examples/macros.sm`). With a cache, `planParts` now makes its plans with `makePlans`
-- [ ] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gives "undeclared name 'it'". The same loop outside the block works
+- [x] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gave "undeclared name 'it'". The backticked names of an expansion now get the hygiene of the code that has the call (`CallSites`), also for other macros in a block
 - [ ] `p[i]` on a pointer (`p: *u8`) type checks, but the code reads `p.*` and indexes it, and crashes. `(p + i).*` works. Decide if `p[i]` on a pointer is allowed; if not, make it an error
 - [ ] The `#run` cache gives a wrong result for a `#run` of type `Code`: with a warm cache, `run-many` (`#insert #run addCode(n)`) prints 1,001,728,382 and not 1,002,227,882. The cause is not known; the compiler before the speed work does the same
 - [ ] A module parameter of a type that is not supported (a struct constant such as `BACKING := HEAP`) gives no error: the importer sees none of the declarations of the module ("undeclared name")
