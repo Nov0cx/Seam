@@ -1516,7 +1516,7 @@ main :: () {
 }
 ```
 
-- `c.name` resolves `name` directly in the scope bound to `c`, for reading, assigning or taking its address (`*c.value`). There is no implicit chaining across outer macros: each `#caller_scope` parameter looks up only in its own bound scope (for a macro caller, the scopes of its expansion and its declaration scope; for a normal procedure caller, its full lexical scope, file scope included).
+- `c.name` resolves `name` directly in the scope bound to `c`, for reading, assigning or taking its address (`*c.value`). There is no implicit chaining across outer macros: each `#caller_scope` parameter looks up only in its own bound scope (for a macro caller, the scopes of its expansion and its declaration scope; for a normal procedure caller, its full lexical scope, file scope included). For a call in a `Code` block, `c.name` resolves as `name` written in the block.
 - An `#expand` macro can declare any number of `#caller_scope` parameters. Passing a `#caller_scope` parameter to another `#expand` macro binds the callee's parameter to that same scope; omitting an argument binds the callee's parameter to the immediate caller's scope.
 - `#caller_scope` is allowed only as the type of a parameter on an `#expand` macro, and cannot have a default value. It is compile-time only: `c` can only be used as `c.name` or passed to a `#caller_scope` parameter, and cannot be stored in a variable or used with `sizeOf`.
 

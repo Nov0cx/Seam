@@ -364,6 +364,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [ ] `p[i]` on a pointer (`p: *u8`) type checks, but the code reads `p.*` and indexes it, and crashes. `(p + i).*` works. Decide if `p[i]` on a pointer is allowed; if not, make it an error
 - [ ] The `#run` cache gives a wrong result for a `#run` of type `Code`: with a warm cache, `run-many` (`#insert #run addCode(n)`) prints 1,001,728,382 and not 1,002,227,882. The cause is not known; the compiler before the speed work does the same
 - [ ] A module parameter of a type that is not supported (a struct constant such as `BACKING := HEAP`) gives no error: the importer sees none of the declarations of the module ("undeclared name")
+- [x] `c.name` of a `#caller_scope` parameter finds the local declarations of a `Code` block (`wrap { y := 5; show(); }`, where `show` uses `c.y`)
 
 ### Improve `#run` speed
 

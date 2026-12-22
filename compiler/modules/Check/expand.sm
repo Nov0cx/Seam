@@ -4,9 +4,11 @@ MAX_EXPANSION_DEPTH :: 64;
 
 // The lexical scope bound to one #caller_scope parameter of an expansion.
 CallerScope :: struct {
-    Scope: *Scope;     // lexical scope at the call site that bound this parameter
-    Owner: *Expansion; // expansion that made that call, or null for a non-macro caller
-    Name:  string;     // name of the macro whose call bound this scope
+    Scope:   *Scope;     // lexical scope at the call site that bound this parameter
+    Owner:   *Expansion; // expansion that made that call, or null for a non-macro caller
+    Site:    CallSite;   // of that call, when HasSite
+    HasSite: bool;       // that call is in an expansion or in inserted code
+    Name:    string;     // name of the macro whose call bound this scope
 }
 
 // The expansion of one call of an #expand procedure.
@@ -247,6 +249,8 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         return invalidOp();
     }
 
+    forStmt, _ := HM.get(c.ForExpansionCalls, v);
+    site, hasSite := callSiteOf(c, ifx forStmt != null then *forStmt.Base else *v.Base);
     exp, hasExp := outGet(c.Out.Expansions, c.Base.Expansions, v);
     if !hasExp || exp == null || exp.Info != info {
         exp = new(Expansion, c.OutAlloc);
@@ -254,18 +258,14 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         exp.Info = info;
         c.Marks += 1;
         exp.Mark = c.Marks;
-        forStmt, _ := HM.get(c.ForExpansionCalls, v);
         mc := MacroCopy.{
             C       = c,
             Mark    = exp.Mark,
             Home    = info.Scope,
+            Site    = site,
+            HasSite = hasSite,
             ForStmt = forStmt,
         };
-        mc.Site, mc.HasSite = HM.get(c.CallSites, ifx forStmt != null then *forStmt.Base else *v.Base);
-        if !mc.HasSite && c.Expansion != null {
-            mc.Site    = .{ Mark = c.Expansion.Mark, Home = c.Expansion.Info.Scope, InMacro = true };
-            mc.HasSite = true;
-        }
         hook := Ast.CloneHook.{ Ident = markMacroIdent, Cloned = markMacroNode, Data = cast(*void) *mc };
         exp.Body = Ast.cloneNodes(info.Lit.Body.Stmts, c.OutAlloc, *hook);
         for n: exp.Body {
@@ -316,9 +316,11 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             }
             if !bound {
                 HM.set(exp.CallerScopes, e, CallerScope.{
-                    Scope = exp.Caller,
-                    Owner = exp.Parent,
-                    Name  = exp.Name,
+                    Scope   = exp.Caller,
+                    Owner   = exp.Parent,
+                    Site    = site,
+                    HasSite = hasSite,
+                    Name    = exp.Name,
                 });
             }
         } else if Types.isCode(e.Type) {
@@ -562,15 +564,20 @@ checkCallerScopeMember :: (c: *Checker, v: *Ast.Selector, field: *Ast.Ident) -> 
     return resolveEntityOperand(c, e, field, field.Span);
 }
 
-// Direct lookup of name in one CallerScope binding (no implicit chaining).
-// For a macro caller, searches its expansion scopes and its declaration scope.
-// For a non-macro caller, searches its full lexical scope.
+// Direct lookup of name in one CallerScope binding (no implicit chaining): as a name written at the
+// call. A macro caller searches its expansion scopes and its declaration scope, a caller without hygiene
+// its full lexical scope. Also gives the scope that can still get the name.
 lookupCallerScope :: (c: *Checker, cs: CallerScope, name: string) -> *Entity, *Scope {
-    if cs.Owner == null {
-        return lookup(c, cs.Scope, name).Entity, cs.Scope;
+    if !cs.HasSite  return lookup(c, cs.Scope, name).Entity, cs.Scope;
+    home := hygieneHome(c, Hygiene.{ Home = cs.Site.Home, Code = cs.Site.Code });
+    key  := tprint("%`%", name, cs.Site.Mark);
+    if cs.Site.InMacro {
+        e := lookup(c, cs.Scope, key).Entity;
+        if e != null  return e, null;
+        return lookup(c, home, name).Entity, home;
     }
-    key := tprint("%`%", name, cs.Owner.Mark);
-    r := lookup(c, cs.Scope, key);
-    if r.Entity != null  return r.Entity, null;
-    return lookup(c, cs.Owner.Info.Scope, name).Entity, cs.Owner.Info.Scope;
+    r, scope, fromHome := lookupHygienic(c, cs.Scope, cs.Owner, name, key, home);
+    // A local variable of the procedure around the '#code' is not a variable of this procedure.
+    if fromHome && r.Entity != null && r.Entity.Owner != null && (c.ProcInfo == null || r.Entity.Owner != c.ProcInfo.Lit)  return null, null;
+    return r.Entity, scope;
 }
