@@ -8,7 +8,7 @@ description: >-
 
 # Verify
 
-Run these steps in order. Stop at the first failure. Stage 0 (`build/stage0`, the pinned release) comes from `bash tools/bootstrap.sh`.
+Run these steps in order. Stop at the first failure. Stage 0 (`build/stage0`, the latest release) comes from `bash tools/bootstrap.sh`.
 
 ## 1. Build the compiler
 

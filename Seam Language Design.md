@@ -67,8 +67,8 @@ The language phases say what Seam has. The compiler stages say which compiler im
 After the swap, a chain of tagged releases builds the compiler. There is no Odin compiler and no generated compiler source in the repository.
 
 - Each release (tag `v*`) contains the Seam compiler of its commit: stage 0 builds stage 1, stage 1 builds stage 2, and stage 2 builds the optimized compiler of the release.
-- The repository pins one release as stage 0 (`tools/bootstrap.sh`). CI and new checkouts download it and build `compiler/` with it.
-- `compiler/` builds with the pinned release. A compiler change that uses a new language feature or a new `Compiler` module procedure in the compiler source has three steps: add the feature, tag a release, move the pin to the release. Then the compiler source can use the feature.
+- Stage 0 is the latest release (`tools/bootstrap.sh`). CI and new checkouts download it and build `compiler/` with it.
+- `compiler/` and the modules that it imports build with the latest release. A compiler change that uses a new language feature or a new `Compiler` module procedure in the compiler source has two steps: add the feature, tag a release. Then the compiler source can use the feature.
 - The chain starts at `v0.1.1-bootstrap`: the Seam compiler of the last commit with the Odin compiler, which was its stage 0. The git history keeps the Odin compiler (`compiler-bootstrap/`), and the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state of it.
 
 ## Compiler architecture
@@ -1834,7 +1834,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
 | Self-hosting | The compiler moves to Seam after phase 4; at the swap the Odin compiler is removed from the repository (updated 2026-12-16) |
-| Bootstrap after the swap | A chain of tagged releases: the repository pins one release as stage 0, each release contains the Seam compiler of its commit, and the compiler source uses a new feature only after a release that has it; no checked-in `.ll` build (decided 2026-12-16) |
+| Bootstrap after the swap | A chain of tagged releases: stage 0 is the latest release, each release contains the Seam compiler of its commit, and the compiler source uses a new feature only after a release that has it; no checked-in `.ll` build (decided 2026-12-16; latest release instead of a pinned one decided 2026-12-22) |
 | Seam backend | Multi-target machine-code backend (`Seam` impl of `Backend.smi`), written in the self-hosted compiler after the Solver module and before phase 7; stage E implements x86-64 first and tests phases 1 to 4, 6 and SIMD on both backends; later adds ARM64, other targets and optimization passes with the long-term goal to replace LLVM and become the only backend (updated 2026-12-16) |
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |

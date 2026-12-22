@@ -6,7 +6,7 @@ A system programming language inspired by Jai and Odin.
 The compiler is written in Seam and is in `compiler/`. A release of the compiler builds it (stage 0). Run the commands from the repository root (on Windows in Git Bash). `tools/bootstrap.sh` needs the GitHub CLI (`gh`).
 
 ```
-bash tools/bootstrap.sh                               download the pinned release into build/stage0
+bash tools/bootstrap.sh                               download the latest release into build/stage0
 build/stage0/seam build compiler/Build.sm             build the compiler into build/stage1
 build/stage0/seam build compiler/Build.sm - release   build an optimized compiler into build/stage1
 ```

@@ -15,7 +15,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | --- | --- |
 | Bootstrap compiler | Odin. Implements language phases 1 to 4; removed at the swap |
 | Self-hosting | The compiler moves to Seam after phase 4; at the swap the Odin compiler is removed from the repository |
-| Bootstrap after the swap | A chain of tagged releases: the repository pins one release as stage 0 (`tools/bootstrap.sh`); the compiler source uses a new feature only after a release that has it |
+| Bootstrap after the swap | A chain of tagged releases: stage 0 is the latest release (`tools/bootstrap.sh`); the compiler source uses a new feature only after a release that has it |
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | `#run` | Runs only in the IR interpreter, never in a backend |
 | Backends | LLVM through the LLVM C API (bootstrap, release, targets not yet in the Seam backend); Seam backend written only in the Seam compiler (x86-64 first, then ARM64 and other targets; long-term goal: become the only backend) |
@@ -379,7 +379,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 ### New features in the compiler
 
-The compiler builds itself with stage 1; the pinned release does not limit `compiler/` and `modules/`. Use the features that came after `v0.1.1-bootstrap`:
+Stage 0 is the latest release. Tag a release that has these features (the latest, `v0.2.0`, has none of them), then use them in `compiler/` and `modules/`:
 
 - [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. `compiler/Build.sm` makes `out=` absolute with `compilerWorkingDirectory()`. Update `examples/10_build/Build.sm` (`ImportPath` `"modules"`), the `OutputPath` of `examples/08_advanced_interfaces/` and the "Paths" item of "Build metaprogram"
 - [ ] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
@@ -503,7 +503,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - Exit criteria: on Windows and Linux, `native` is faster than `platform` in each workload and not more than 5 percent slower than mimalloc in any workload; peak memory is not more than 10 percent above `platform`; the compiler build with `HEAP_NATIVE` is not slower; the test suite, the stress tests and the thread sanitizer pass
     - `Memory.HEAP` uses the native heap. The `Memory` module of the prelude then loads `Heap`, `Thread`, `Clock` and `OSMemory` in every program: measure the compile time of a hello world before and after (`docs/benchmarks.md`), and keep the prelude small (the heap can move into `Memory` without the `Thread` procedures that it does not use)
     - The VM: `VM.sm` maps `Memory.heapProc` to `HeapAlloc` (machine memory). The native heap procedure must map to it too, so `#run` never runs the native heap in the VM
-    - The compiler source must build with the pinned release: the switch changes `modules/`, which the stage 0 compiler builds. Check that stage 1, 2 and 3 build and that the `.ll` of stage 2 and stage 3 are identical (CI)
+    - The compiler source must build with the latest release: the switch changes `modules/`, which the stage 0 compiler builds. Check that stage 1, 2 and 3 build and that the `.ll` of stage 2 and stage 3 are identical (CI)
     - Keep the platform heap as `HEAP_PLATFORM` for C interop (a block that C frees with `free`) and for comparison
     - Update the design document ("Built-in allocators": Heap backing) and the specification text in `tools/spec/content/`
 - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`) (needs the native heap allocator: without `libc` there is no `malloc`)

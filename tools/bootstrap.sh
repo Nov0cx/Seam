@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Downloads the pinned Seam release into <dir> (default build/stage0). It builds compiler/ (design
+# Downloads the latest Seam release into <dir> (default build/stage0). It builds compiler/ (design
 # document, "Bootstrap"). Needs the GitHub CLI (gh). Run from the repository root: bash tools/bootstrap.sh [dir]
 set -euo pipefail
 
-tag=v0.1.1-bootstrap
+tag=$(gh release view --json tagName -q .tagName)
 out="${1:-build/stage0}"
 tmp="$out-download"
 

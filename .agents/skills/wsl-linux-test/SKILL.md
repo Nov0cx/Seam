@@ -12,7 +12,7 @@ Linux behavior (System V calling convention, System V bitfield layout, `.a` and 
 
 ## 1. Build the Linux compiler
 
-Stage 0 is the pinned release in `build/linux/stage0`. Download it once with `bash tools/bootstrap.sh build/linux/stage0` in WSL (needs `gh`):
+Stage 0 is the latest release in `build/linux/stage0`. Download it once with `bash tools/bootstrap.sh build/linux/stage0` in WSL (needs `gh`):
 
 ```powershell
 wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- bash -c "./build/linux/stage0/seam build compiler/Build.sm - out=build/linux"
