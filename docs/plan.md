@@ -375,11 +375,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] `#char "x"`, `T.[...]` with the count from the elements, implicit `[N] T` to `[] T` (also for a `[] $T` parameter)
 - [x] `Process.arguments()`; the compiler driver uses it
 - [x] `#export_instance` `header` starts at the build directory; a created workspace finds `modules/` next to its first file; `compilerWorkingDirectory()`
-- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory: see "After the next release"
+- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory: see "New features in the compiler"
 
-### After the next release
+### New features in the compiler
 
-The pin is `v0.1.1-bootstrap`. `compiler/` and the modules that it imports (`modules/`) build with the pinned release, so they cannot use a feature that came after it. Tag a release from `master`, move the pin in `tools/bootstrap.sh`, then:
+The compiler builds itself with stage 1; the pinned release does not limit `compiler/` and `modules/`. Use the features that came after `v0.1.1-bootstrap`:
 
 - [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. `compiler/Build.sm` makes `out=` absolute with `compilerWorkingDirectory()`. Update `examples/10_build/Build.sm` (`ImportPath` `"modules"`), the `OutputPath` of `examples/08_advanced_interfaces/` and the "Paths" item of "Build metaprogram"
 - [ ] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
@@ -387,8 +387,7 @@ The pin is `v0.1.1-bootstrap`. `compiler/` and the modules that it imports (`mod
 - [ ] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
 - [ ] `[N] T` as a `[] T` argument instead of `a[0..<a.Count]` (about 40 places)
 - [ ] `#simd` types and the `Simd` module in the hot loops of the compiler: lexer (identifier and whitespace scans), `Strings` (byte search, compare), hashing in `HashMap` and `Link`, `zeroBytes` and `copyBytes`. Measure each change with the compile-speed benchmarks; keep the scalar code where SIMD is not faster
-- [ ] Other features after the pin: `Process.arguments()` (in use), `#export_instance`, `#plugin`, wrapper impls and `#forward`, the fixes of `#caller_location` in macro `Code` and `#caller_scope`. Use them where they remove code
-- [ ] The pinned compiler crashes on the unknown `#compiler` procedure `compilerWorkingDirectory` in `modules/Compiler/Compiler.sm` when it builds `compiler/Build.sm - test`. Moving the pin removes the crash; build the unit tests with stage 1 until then
+- [ ] Other new features: `Process.arguments()` (in use), `#export_instance`, `#plugin`, wrapper impls and `#forward`, the fixes of `#caller_location` in macro `Code` and `#caller_scope`. Use them where they remove code
 
 ### Improve `#run` speed
 
