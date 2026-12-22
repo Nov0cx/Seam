@@ -366,6 +366,17 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] A module parameter of a type that is not supported (`BACKING := HEAP`) gives an error. A schema that waits for a declaration is read again, not kept
 - [x] `c.name` of a `#caller_scope` parameter finds the local declarations of a `Code` block (`wrap { y := 5; show(); }`, where `show` uses `c.y`)
 
+### Bugs and gaps found by the examples
+
+- [x] `#export_instance`: the header declares the exported constants with `SEAM_IMPORT` (`__declspec(dllimport)` on Windows, `SEAM_STATIC` for the static library), so a C program links them
+- [x] `assert(condition, format, values)` gives the location of its call
+- [x] `close(null)` of `Net` does nothing in every impl
+- [x] `Math`, `Strings` and `SOA` give no warnings in a program that imports them
+- [x] `#char "x"`, `T.[...]` with the count from the elements, implicit `[N] T` to `[] T` (also for a `[] $T` parameter)
+- [x] `Process.arguments()`; the compiler driver uses it
+- [x] `#export_instance` `header` starts at the build directory; a created workspace finds `modules/` next to its first file; `compilerWorkingDirectory()`
+- [ ] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. Needs a release with `compilerWorkingDirectory` and the pin moved: `compiler/Build.sm` then makes `out=` absolute with it. Update `examples/10_build/Build.sm` (`ImportPath = "modules"`), `examples/08_advanced_interfaces/` (`OutputPath`) and the "Paths" item of "Build metaprogram"
+
 ### Improve `#run` speed
 
 Run after the swap, before stage F. Measure with `#run` benchmarks (many small `#run` / `#modify` blocks and heavy compute loops) before and after each change.
