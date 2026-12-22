@@ -192,6 +192,28 @@ Notes:
 - The wall times of this host change much from run to run (`before`, `run-many`: 1,150 to 2,066 ms). The `#run` times are stable.
 - `run-heavy` does not change. The VM runs the same bytecode.
 
+## Compact VM frames
+
+Registers and aggregate values that are not live at the same time share frame offsets (`compiler/modules/VM/frame.sm`).
+
+- Host: Linux x64, Intel Core i5-6500, LLVM 23.1.8. Not the host of the tables above
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), `-jobs 1 -no-cache`, median of 7 runs (`run-heavy`: 15)
+- The programs of both compilers give the same output, and both compilers build the same bytes of the release compiler
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 712.5 | 20.9 |
+| `run-many` | after | 710.2 | 24.2 |
+| `run-heavy` | before | 605.3 | 477.2 |
+| `run-heavy` | after | 605.6 | 476.9 |
+
+Notes:
+
+- The frames of the procedures in `compiler/tests/vm_tests.sm` are 60 to 75 percent smaller (`sum`: 208 to 72 bytes, `conv`: 408 to 104 bytes).
+- `run-heavy` does not change: its hot frames were already in the L1 cache.
+- `run-many`: the layout adds about 3 ms to the lowering to bytecode.
+- A recursion with a depth of 900 and a struct parameter is about 4 percent faster (220 to 212 ms). The runs differ by more than that.
+
 ## Reproducing
 
 With Thor:
