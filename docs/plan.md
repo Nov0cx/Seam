@@ -363,7 +363,7 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gave "undeclared name 'it'". The backticked names of an expansion now get the hygiene of the code that has the call (`CallSites`), also for other macros in a block
 - [x] `p[i]` on a pointer is `(p + i).*`, without a bounds check
 - [x] The `#run` cache gave a wrong result for a `#run` of type `Code`: a `Code` value is a handle that is valid only in its check. A result that holds `Code` is not kept
-- [ ] A module parameter of a type that is not supported (a struct constant such as `BACKING := HEAP`) gives no error: the importer sees none of the declarations of the module ("undeclared name")
+- [x] A module parameter of a type that is not supported (`BACKING := HEAP`) gives an error. A schema that waits for a declaration is read again, not kept
 - [x] `c.name` of a `#caller_scope` parameter finds the local declarations of a `Code` block (`wrap { y := 5; show(); }`, where `show` uses `c.y`)
 
 ### Improve `#run` speed
