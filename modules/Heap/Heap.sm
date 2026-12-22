@@ -17,10 +17,12 @@
 // When a thread ends, its heap gives its empty memory back to the OS and goes to a list. The next new
 // thread takes a heap from the list before it makes a new one. Blocks of the heap stay valid.
 //
-// CHECKS = true finds a double free and a free of a block that is not in use (not for large blocks).
+// CHECKS = true finds a double free, a free of a block that is not in use and a free or resize of a
+// pointer that the heap did not give out. A map of all segments tells which addresses belong to the
+// heap. A freed large segment keeps its header page for a time, so a second free finds it.
 
 #module_parameters(
-    CHECKS         := false,  // stop the program on a double free
+    CHECKS         := false,  // stop the program on a wrong free or resize
     PURGE_DELAY_MS := 100     // the time that empty slices stay committed
 );
 
@@ -63,12 +65,13 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
 // Gives a block back. On the thread of its heap it goes to its page; else to the ThreadFree list of
 // its page.
 heapFreeBlock :: (memory: *void) {
+    #if CHECKS { checkPointer(memory); }
     segment := segmentOf(memory);
     heap := atomicLoad(*segment.OwnerHeap, .Relaxed);
     if #likely heap == currentHeap {
         page := pageOf(segment, memory);
         block := cast(*FreeNode) memory;
-        #if CHECKS { checkFree(page, block); }
+        #if CHECKS { checkFree(page, block, memory, true); }
         freeLocal(heap, page, block);
         return;
     }
@@ -78,6 +81,7 @@ heapFreeBlock :: (memory: *void) {
 // The block stays in place when its page block or the reserved range of its large segment has the
 // space. The new bytes are zero.
 heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
+    #if CHECKS { checkResize(memory); }
     segment := segmentOf(memory);
     if segment.Kind == .Large {
         if largeResizeInPlace(segment, memory, size)  {
@@ -221,13 +225,13 @@ allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
 freeSlow :: (segment: *HeapSegment, memory: *void) #cold {
     if #unlikely segment.Kind == .Large {
         heap := currentHeap;
-        if heap == null || !cacheLarge(heap, segment)  OSMem.release(segment.ReserveBase, segment.ReserveSize);
+        if heap == null || !cacheLarge(heap, segment)  releaseLarge(segment);
         return;
     }
     heap := segment.Heap;
     page := pageOf(segment, memory);
     block := cast(*FreeNode) blockStart(page, memory);
-    #if CHECKS { checkFree(page, block); }
+    #if CHECKS { checkFree(page, block, memory, heap == currentHeap); }
     if #likely heap == currentHeap {
         freeLocal(heap, page, block);
         return;
@@ -239,7 +243,7 @@ OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix")
 OSClock :: #import "Clock"(impl = "OS");
 #import "Thread";
 
-SegmentKind :: enum u8 { Pages; Large; }
+SegmentKind :: enum u8 { Pages; Large; FreedLarge; }  // FreedLarge: in LargeCache or the quarantine of CHECKS
 
 FreeNode :: struct {
     Next:  *FreeNode;
@@ -269,6 +273,7 @@ HeapPage :: struct {
 // The header in slice 0 of a segment. A large segment uses only the fields up to Committed.
 HeapSegment :: struct {
     Kind:        SegmentKind;
+    BlockOffset: u32;           // large segment: the offset of the block
     Heap:        *ThreadHeap;
     OwnerHeap:   *ThreadHeap;   // Heap, or notOwned for a large segment or one with aligned blocks
     ReserveBase: *void;         // the range from OSMemory.reserve
@@ -412,12 +417,18 @@ threadExitCallback :: (data: *void) #c_call {
     // the fork.
     lockForFork :: () #c_call {
         ctx: Context;
-        push_context ctx { mutexLock(*abandonedLock); }
+        push_context ctx {
+            mutexLock(*abandonedLock);
+            #if CHECKS { mutexLock(*quarantineLock); }
+        }
     }
 
     unlockAfterFork :: () #c_call {
         ctx: Context;
-        push_context ctx { mutexUnlock(*abandonedLock); }
+        push_context ctx {
+            #if CHECKS { mutexUnlock(*quarantineLock); }
+            mutexUnlock(*abandonedLock);
+        }
     }
 
     setExitValue :: (heap: *ThreadHeap) {
@@ -515,11 +526,114 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
         return cast(u64) block ^ 0x5EA3_F7EE_DB10_C4ED;
     }
 
-    checkFree :: (page: *HeapPage, block: *FreeNode) {
+    NOT_GIVEN_OUT :: "free or resize of a pointer that the heap did not give out";
+
+    // The segment of memory is in the segment map, and a large block starts at its offset.
+    checkPointer :: (memory: *void) {
+        if !segmentMapContains(memory)  heapCheckFailed(NOT_GIVEN_OUT);
+        segment := segmentOf(memory);
+        offset := cast(u64) memory - cast(u64) segment;
+        if segment.Kind == {
+            case .FreedLarge;
+                heapCheckFailed("double free");
+            case .Large;
+                if offset != segment.BlockOffset  heapCheckFailed(NOT_GIVEN_OUT);
+            case .Pages;
+                if offset < HEAP_SLICE_SIZE  heapCheckFailed(NOT_GIVEN_OUT);
+        }
+    }
+
+    // memory is in block, a block of page. Only the owner of the page reads Used; the other fields
+    // do not change while a block of the page is in use.
+    checkFree :: (page: *HeapPage, block: *FreeNode, memory: *void, local: bool) {
         if page.Slices == 0  heapCheckFailed("free of a block that is not in use");
+        offset := cast(s64) (cast(u64) memory - cast(u64) page.Start);
+        if cast(*u8) memory >= page.BumpEnd || (!atomicLoad(*page.HasAligned, .Relaxed) && offset % page.BlockSize != 0) {
+            heapCheckFailed(NOT_GIVEN_OUT);
+        }
         if block.Check == freeCheck(block)  heapCheckFailed("double free");
-        if page.Used <= 0  heapCheckFailed("free of a block that is not in use");
+        if local && page.Used <= 0  heapCheckFailed("free of a block that is not in use");
         block.Check = freeCheck(block);
+    }
+
+    checkResize :: (memory: *void) {
+        checkPointer(memory);
+        segment := segmentOf(memory);
+        if segment.Kind != .Pages  return;
+        page := pageOf(segment, memory);
+        block := cast(*FreeNode) blockStart(page, memory);
+        if page.Slices == 0 || block.Check == freeCheck(block)  heapCheckFailed("resize of a block that is not in use");
+    }
+
+    // Bit i of segmentMap: the range at i * HEAP_SEGMENT_SIZE is a segment of the heap. The map
+    // covers 48-bit addresses and is committed in pages when a segment needs them.
+    MAP_ADDRESS_BITS :: 48;
+    MAP_BYTES        :: 8 * MiB;  // 2^48 / HEAP_SEGMENT_SIZE bits
+    MAP_PAGES        :: MAP_BYTES / 4096;
+
+    segmentMap:      *u64;
+    segmentMapPages: [MAP_PAGES / 64] u64;  // bit i: page i of segmentMap is committed
+    segmentMapOnce:  Once;
+
+    reserveSegmentMap :: (data: *void) #no_warnings("unused_param") {
+        segmentMap = cast(*u64) OSMem.reserve(MAP_BYTES);
+    }
+
+    // The word of segmentMap for segment, with its bit, and the page of the word.
+    mapPosition :: (segment: *void) -> s64, u64, s64 {
+        index := cast(u64) segment / HEAP_SEGMENT_SIZE;
+        word := cast(s64) (index / 64);
+        return word, (cast(u64) 1) << (index % 64), word * 8 / cast(s64) OSMem.PAGE_SIZE;
+    }
+
+    // False when the OS gives no memory for the map.
+    segmentMapSet :: (segment: *HeapSegment, value: bool) -> bool {
+        once(*segmentMapOnce, reserveSegmentMap, null);
+        if #unlikely segmentMap == null  return false;
+        word, bit, page := mapPosition(segment);
+        pageBit := (cast(u64) 1) << cast(u64) (page % 64);
+        if atomicLoad(*segmentMapPages[page / 64], .Acquire) & pageBit == 0 {
+            // A second commit of the page by another thread keeps its bytes.
+            if !OSMem.commit(cast(*u8) segmentMap + page * cast(s64) OSMem.PAGE_SIZE, OSMem.PAGE_SIZE)  return false;
+            atomicOr(*segmentMapPages[page / 64], pageBit, .Release);
+        }
+        if value  atomicOr(*segmentMap[word], bit, .Release);
+        else      atomicAnd(*segmentMap[word], ~bit, .Release);
+        return true;
+    }
+
+    segmentMapContains :: (memory: *void) -> bool {
+        if cast(u64) memory >> MAP_ADDRESS_BITS != 0  return false;
+        once(*segmentMapOnce, reserveSegmentMap, null);
+        if segmentMap == null  return false;
+        word, bit, page := mapPosition(segmentOf(memory));
+        if atomicLoad(*segmentMapPages[page / 64], .Acquire) & ((cast(u64) 1) << cast(u64) (page % 64)) == 0  return false;
+        return atomicLoad(*segmentMap[word], .Acquire) & bit != 0;
+    }
+
+    // Freed large segments keep their header page and stay in the segment map until
+    // QUARANTINE_COUNT other large segments are freed after them.
+    QUARANTINE_COUNT :: 64;
+
+    quarantine:     [QUARANTINE_COUNT] *HeapSegment;
+    quarantineNext: s64;
+    quarantineLock: Mutex;
+
+    quarantineLarge :: (segment: *HeapSegment) {
+        segment.Kind = .FreedLarge;
+        if segment.Committed > OSMem.PAGE_SIZE {
+            OSMem.decommit(cast(*u8) segment + OSMem.PAGE_SIZE, segment.Committed - OSMem.PAGE_SIZE);
+            segment.Committed = OSMem.PAGE_SIZE;
+        }
+        mutexLock(*quarantineLock);
+        old := quarantine[quarantineNext];
+        quarantine[quarantineNext] = segment;
+        quarantineNext = (quarantineNext + 1) % QUARANTINE_COUNT;
+        mutexUnlock(*quarantineLock);
+        if old != null {
+            segmentMapSet(old, false);
+            OSMem.release(old.ReserveBase, old.ReserveSize);
+        }
     }
 
     // Stops the program with the location of the free call.
@@ -653,6 +767,7 @@ purge :: (heap: *ThreadHeap, now: u64, force: bool) {
             link.* = segment.Next;
             heap.Committed -= cast(s64) segmentHeaderSize() + sliceCount(segment.DirtySlices) * HEAP_SLICE_SIZE;
             heap.SegmentCount -= 1;
+            #if CHECKS { segmentMapSet(segment, false); }
             OSMem.release(segment.ReserveBase, segment.ReserveSize);
             continue;
         }
@@ -664,7 +779,7 @@ purge :: (heap: *ThreadHeap, now: u64, force: bool) {
         if segment == null  continue;
         if force || now - segment.RetiredAt >= PURGE_DELAY {
             heap.LargeCached -= cast(s64) segment.Committed;
-            OSMem.release(segment.ReserveBase, segment.ReserveSize);
+            releaseLarge(segment);
             it.* = null;
         } else {
             waiting = true;
@@ -698,7 +813,7 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     base := OSMem.reserve(reserveSize);
     if #unlikely base == null  return null;
     segment := cast(*HeapSegment) alignForward(cast(u64) base, HEAP_SEGMENT_SIZE);
-    if #unlikely !OSMem.commit(segment, segmentHeaderSize()) {
+    if #unlikely !OSMem.commit(segment, segmentHeaderSize()) || !mapSegment(segment) {
         OSMem.release(base, reserveSize);
         return null;
     }
@@ -729,11 +844,12 @@ largeAllocate :: (size: s64, alignment: s64) -> *void {
     base := OSMem.reserve(reserveSize);
     if #unlikely base == null  return null;
     segment := cast(*HeapSegment) alignForward(cast(u64) base, HEAP_SEGMENT_SIZE);
-    if #unlikely !OSMem.commit(segment, used) {
+    if #unlikely !OSMem.commit(segment, used) || !mapSegment(segment) {
         OSMem.release(base, reserveSize);
         return null;
     }
     segment.Kind = .Large;
+    segment.BlockOffset = cast(u32) offset;
     segment.OwnerHeap = notOwned();
     segment.ReserveBase = base;
     segment.ReserveSize = reserveSize;
@@ -758,6 +874,8 @@ reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64) -> *void {
     segment := heap.LargeCache[best];
     heap.LargeCache[best] = null;
     heap.LargeCached -= cast(s64) segment.Committed;
+    segment.Kind = .Large;
+    segment.BlockOffset = cast(u32) offset;
     block := cast(*u8) segment + offset;
     if size <= LARGE_ZERO_MAX {
         // The pages are in memory: a zero fill is faster than new pages.
@@ -767,7 +885,7 @@ reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64) -> *void {
         }
         if segment.Committed < used {
             if !OSMem.commit(cast(*u8) segment + segment.Committed, used - segment.Committed) {
-                OSMem.release(segment.ReserveBase, segment.ReserveSize);
+                releaseLarge(segment);
                 return null;
             }
             segment.Committed = used;
@@ -778,7 +896,8 @@ reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64) -> *void {
     // New pages from the OS are zero. The block starts at a page border.
     if segment.Committed > cast(u64) offset  OSMem.decommit(block, segment.Committed - cast(u64) offset);
     if !OSMem.commit(block, used - cast(u64) offset) {
-        OSMem.release(segment.ReserveBase, segment.ReserveSize);
+        segment.Committed = cast(u64) offset;
+        releaseLarge(segment);
         return null;
     }
     segment.Committed = used;
@@ -796,6 +915,7 @@ cacheLarge :: (heap: *ThreadHeap, segment: *HeapSegment) -> bool {
         slot = emptyLargeSlot(heap);
     }
     now := heapMilliseconds();
+    segment.Kind = .FreedLarge;
     segment.RetiredAt = now;
     heap.LargeCache[slot] = segment;
     heap.LargeCached += cast(s64) segment.Committed;
@@ -818,7 +938,25 @@ releaseOldestLarge :: (heap: *ThreadHeap) {
     segment := heap.LargeCache[oldest];
     heap.LargeCache[oldest] = null;
     heap.LargeCached -= cast(s64) segment.Committed;
-    OSMem.release(segment.ReserveBase, segment.ReserveSize);
+    releaseLarge(segment);
+}
+
+// Puts a new segment in the segment map of CHECKS. False when the OS gives no memory for the map.
+mapSegment :: (segment: *HeapSegment) -> bool #no_warnings("unused_param") {
+    #if CHECKS {
+        return segmentMapSet(segment, true);
+    } else {
+        return true;
+    }
+}
+
+// Gives a freed large segment back to the OS. With CHECKS it goes to the quarantine first.
+releaseLarge :: (segment: *HeapSegment) {
+    #if CHECKS {
+        quarantineLarge(segment);
+    } else {
+        OSMem.release(segment.ReserveBase, segment.ReserveSize);
+    }
 }
 
 // Commits more pages of the reserved range when the block grows. A smaller block keeps its pages.

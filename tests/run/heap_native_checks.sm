@@ -1,0 +1,148 @@
+// suite: llvm-only
+// Heap module with CHECKS: each wrong free or resize stops the program with a message. Each case runs
+// in a child process of the test.
+
+#import "Core";
+#import "Heap"(CHECKS = true);
+#import "Thread";
+Process :: #import "Process"(impl = "OS");
+Strings :: #import "Strings";
+
+CASES :: [11] string.[
+    "valid", "stack", "middle", "header", "foreign", "large-middle", "large-double-cached",
+    "large-double", "resize-freed", "remote-double", "page-double",
+];
+
+main :: () {
+    _, name, isChild := Strings.cut(commandLine(), " --case ");
+    if isChild {
+        runCase(Strings.trimSpace(name));
+        return;
+    }
+    for CASES {
+        args := [3] string.[executablePath(), "--case", it];
+        result := Process.run(args[0..<3], TEMP);
+        // The message after the location of the free call.
+        _, message, found := Strings.cut(result.Output, "heap error: ");
+        if !found  message = result.Output;
+        print("%: % (exit %)\n", it, Strings.trimSpace(message), result.ExitCode);
+    }
+}
+
+remoteBlock: *u8;
+
+freeRemote :: (data: *void) #no_warnings("unused_param") {
+    free(remoteBlock, allocator = HEAP_NATIVE);
+}
+
+runCase :: (name: string) {
+    a := HEAP_NATIVE;
+    if name == {
+        case "valid";
+            // Large frees past the quarantine, aligned and remote frees, resize: no error.
+            for 0..<100  free(alloc(20 * MiB, allocator = a), allocator = a);
+            p := alloc(100, 256, allocator = a);
+            free(p, allocator = a);
+            remoteBlock = cast(*u8) alloc(64, allocator = a);
+            t: Thread;
+            threadStart(*t, freeRemote, null);
+            threadJoin(*t);
+            q := resize(alloc(10, allocator = a), 10, 5000, allocator = a);
+            free(q, allocator = a);
+            print("ok");
+        case "stack";
+            x: s64;
+            free(*x, allocator = a);
+        case "middle";
+            p := cast(*u8) alloc(64, allocator = a);
+            free(p + 16, allocator = a);
+        case "header";
+            p := alloc(64, allocator = a);
+            free(cast(*void) ((cast(u64) p & ~cast(u64) (HEAP_SEGMENT_SIZE - 1)) + 64), allocator = a);
+        case "foreign";
+            free(alloc(64, allocator = HEAP), allocator = a);
+        case "large-middle";
+            p := cast(*u8) alloc(MiB, allocator = a);
+            free(p + 4096, allocator = a);
+        case "large-double-cached";
+            // The segment waits in the cache of large segments.
+            p := alloc(MiB, allocator = a);
+            free(p, allocator = a);
+            free(p, allocator = a);
+        case "large-double";
+            // Too large for the cache: the segment goes to the quarantine.
+            p := alloc(40 * MiB, allocator = a);
+            free(p, allocator = a);
+            free(p, allocator = a);
+        case "resize-freed";
+            p := alloc(64, allocator = a);
+            free(p, allocator = a);
+            resize(p, 64, 100, allocator = a);
+        case "remote-double";
+            remoteBlock = cast(*u8) alloc(64, allocator = a);
+            t: Thread;
+            threadStart(*t, freeRemote, null);
+            threadJoin(*t);
+            threadStart(*t, freeRemote, null);
+            threadJoin(*t);
+        case "page-double";
+            // The page of the block is empty and retired after its free.
+            p := alloc(2000, allocator = a);
+            free(p, allocator = a);
+            heapCollect();
+            free(p, allocator = a);
+    }
+}
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    GetCommandLineA    :: () -> *u8 #foreign KERNEL32;
+    GetModuleFileNameA :: (module: *void, buffer: *u8, size: u32) -> u32 #foreign KERNEL32;
+
+    commandLine :: () -> string {
+        line := GetCommandLineA();
+        n := 0;
+        for line[n] != 0  n += 1;
+        return cast(string) line[0..<n];
+    }
+
+    executablePath :: () -> string {
+        buffer := newArray(4096, u8, TEMP);
+        n := GetModuleFileNameA(null, buffer.Data, 4096);
+        return cast(string) buffer[0..<cast(s64) n];
+    }
+} else {
+    LIBC :: #system_library "libc";
+    open  :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC #c_variadic;
+    read  :: (fd: s32, buffer: *u8, size: u64) -> s64 #foreign LIBC;
+    close :: (fd: s32) -> s32 #foreign LIBC;
+
+    // The arguments with spaces between them.
+    commandLine :: () -> string {
+        fd := open("/proc/self/cmdline\x00".Data, 0);
+        buffer := newArray(4096, u8, TEMP);
+        n := read(fd, buffer.Data, 4096);
+        close(fd);
+        if n < 0  n = 0;
+        for i: 0..<n  if buffer[i] == 0  buffer[i] = 32;
+        return cast(string) buffer[0..<n];
+    }
+
+    executablePath :: () -> string {
+        return "/proc/self/exe";
+    }
+}
+
+/* expected
+valid: ok (exit 0)
+stack: free or resize of a pointer that the heap did not give out (exit 1)
+middle: free or resize of a pointer that the heap did not give out (exit 1)
+header: free or resize of a pointer that the heap did not give out (exit 1)
+foreign: free or resize of a pointer that the heap did not give out (exit 1)
+large-middle: free or resize of a pointer that the heap did not give out (exit 1)
+large-double-cached: double free (exit 1)
+large-double: double free (exit 1)
+resize-freed: resize of a block that is not in use (exit 1)
+remote-double: double free (exit 1)
+page-double: free or resize of a pointer that the heap did not give out (exit 1)
+*/
