@@ -356,6 +356,31 @@ bash tools/bench/heap_compiler.sh build/stage1/seam.exe build/bench/heap_bench.e
 
 `heap_bench <workload> ...` runs only the given workloads. On Linux, put `libmimalloc.so` in a directory of `LD_LIBRARY_PATH`, and give `heap_compiler.sh` a directory outside `/mnt` as the fourth argument in WSL.
 
+### Remote free for each page
+
+Each page has its own atomic list of blocks that other threads freed (`ThreadFree`). The owner takes the list of a page when the page has no local free blocks. A full page goes on a list of the heap at its first remote free (a flag in bit 0 of `ThreadFree`). Same host; the workloads with remote frees, all three allocators in one run (2026-12-22). Other programs used the CPU during these runs: compare the columns of one system, not the runs.
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `threads` | 3,006 (2,993-3,059) | 2,248 (2,222-2,265) | 2,659 (2,581-2,726) | 2,690 (2,629-2,753) | 2,387 (2,372-2,451) | 2,909 (2,855-2,989) |
+| `producer-consumer` | 1,925 (1,840-2,178) | 575 (515-693) | 622 (473-738) | 2,753 (2,541-2,939) | 804 (677-835) | 900 (671-970) |
+| `burst` | 2,777 (2,574-2,920) | 867 (816-881) | 770 (739-801) | 3,722 (3,571-4,151) | 991 (909-1,045) | 779 (712-881) |
+| `cross` | 1,515 (1,438-1,553) | 657 (618-724) | 868 (840-876) | 1,727 (1,608-2,083) | 834 (818-899) | 1,200 (1,164-1,274) |
+| `larson` | 632 (547-719) | 209 (171-263) | 175 (144-226) | 379 (333-563) | 255 (230-279) | 216 (209-231) |
+
+Peak memory in MiB:
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `threads` | 94 | 235 | 161 | 96 | 130 | 132 |
+| `producer-consumer` | 14 | 87 | 226 | 13 | 22 | 53 |
+| `burst` | 1,956 | 1,798 | 1,892 | 1,880 | 1,796 | 1,823 |
+| `cross` | 25 | 200 | 107 | 20 | 55 | 88 |
+| `larson` | 8 | 16 | 112 | 9 | 10 | 12 |
+
+- `producer-consumer` and `cross` of `native` are below mimalloc on both systems (the target of the step).
+- mimalloc is still faster in `burst` and `larson`. The peak memory of `native` in `cross` and `threads` on Windows does not change.
+
 ## Reproducing
 
 With Thor:

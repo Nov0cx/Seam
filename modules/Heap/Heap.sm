@@ -6,7 +6,9 @@
 // its own (a large segment), directly from OSMemory.
 //
 // Allocation and free on the own thread take no lock. A free from another thread pushes the block on
-// an atomic list of the owning heap; the owner takes the list at its next allocation.
+// an atomic list of its page (ThreadFree). The owner takes the list of a page when the page has no
+// local free blocks. A page that the owner does not look at (a full page) goes on an atomic list of
+// the heap at its first remote free; the owner puts it back in its size class at the next allocation.
 //
 // An empty page gives its slices back to its segment. The slices stay committed for PURGE_DELAY_MS,
 // then a page event of the heap (a new page or an empty page) decommits them. A segment with no pages
@@ -49,11 +51,12 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
     if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
     heap := currentHeap;
     if #unlikely heap == null  heap = threadHeapInit();
-    if atomicLoad(*heap.RemoteFree, .Relaxed) != null  collectRemoteFrees(heap);
+    if atomicLoad(*heap.RemotePages, .Relaxed) != null  takeRemotePages(heap);
     class := sizeClass(need);
     page := heap.Pages[class];
     block: *u8;
     zero := true;
+    if page != null && page.Free == null  collectThreadFree(page);
     if page != null && page.Free != null {
         block = cast(*u8) page.Free;
         page.Free = page.Free.Next;
@@ -77,7 +80,8 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
     return p;
 }
 
-// Gives a block back. On the thread of its heap it goes to its page; else to the list of its heap.
+// Gives a block back. On the thread of its heap it goes to its page; else to the ThreadFree list of
+// its page.
 heapFreeBlock :: (memory: *void) {
     segment := segmentOf(memory);
     if #unlikely segment.Kind == .Large {
@@ -92,13 +96,7 @@ heapFreeBlock :: (memory: *void) {
         freeLocal(heap, page, block);
         return;
     }
-    head := atomicLoad(*heap.RemoteFree, .Relaxed);
-    for true {
-        block.Next = head;
-        old, stored := atomicCompareExchangeWeak(*heap.RemoteFree, head, block, .Release, .Relaxed);
-        if stored  break;
-        head = old;
-    }
+    remoteFree(heap, page, block);
 }
 
 // The block stays in place when its page block or the reserved range of its large segment has the
@@ -130,7 +128,6 @@ heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *
 heapCollect :: () {
     heap := currentHeap;
     if heap == null  return;
-    collectRemoteFrees(heap);
     purge(heap, heapMilliseconds(), true);
 }
 
@@ -199,6 +196,9 @@ HeapPage :: struct {
     InList:     bool;           // in the page list of its size class
     BumpZero:   bool;           // the bytes from Bump to BumpEnd are zero
     HasAligned: bool;           // a block can start before the address that was given out
+    FlagOwned:  bool;           // QUEUED of ThreadFree is set and the page is not on RemotePages
+    ThreadFree: u64;            // blocks that other threads freed, with QUEUED in bit 0
+    NextRemote: *HeapPage;      // in RemotePages of the heap
 }
 
 // The header in slice 0 of a segment. A large segment uses only the fields up to Committed.
@@ -217,10 +217,10 @@ HeapSegment :: struct {
     Pages:       [HEAP_SLICE_COUNT] HeapPage;  // at the first slice of each page
 }
 
-// The heap of one thread. Only its thread reads and writes it, except RemoteFree.
+// The heap of one thread. Only its thread reads and writes it, except RemotePages.
 ThreadHeap :: struct {
-    RemoteFree:    *FreeNode;  // blocks freed by other threads
-    Padding:       [56] u8;    // RemoteFree has its own cache line
+    RemotePages:   *HeapPage;  // pages that got a remote free while QUEUED was clear
+    Padding:       [56] u8;    // RemotePages has its own cache line
     Pages:         [HEAP_CLASS_COUNT] *HeapPage;  // the pages of each size class with space first
     Segments:      *HeapSegment;
     NextAbandoned: *ThreadHeap;  // in the list of heaps without a thread
@@ -230,6 +230,10 @@ ThreadHeap :: struct {
 }
 
 PAGE_SLICES :: ~cast(u64) 1;  // the slices of a segment after the header
+
+// Bit 0 of HeapPage.ThreadFree. A remote free that sets it puts the page on RemotePages of the heap.
+// Only the owner clears it, and only when the page is not on RemotePages (FlagOwned).
+QUEUED :: cast(u64) 1;
 PURGE_DELAY :: cast(u64) PURGE_DELAY_MS;
 
 // The offset of the block of a large segment when the alignment is not larger.
@@ -262,7 +266,6 @@ threadHeapInit :: () -> *ThreadHeap {
 
 // The thread of the heap ends. The OS calls it through the exit key.
 heapThreadExit :: (heap: *ThreadHeap) {
-    collectRemoteFrees(heap);
     purge(heap, heapMilliseconds(), true);
     currentHeap = null;
     mutexLock(*abandonedLock);
@@ -313,15 +316,67 @@ heapMilliseconds :: () -> u64 {
     return cast(u64) (OSClock.now() / 1_000_000);
 }
 
-// Moves the blocks that other threads freed to their pages.
-collectRemoteFrees :: (heap: *ThreadHeap) {
-    block := atomicExchange(*heap.RemoteFree, null, .Acquire);
-    for block != null {
-        next := block.Next;
-        segment := segmentOf(block);
-        freeLocal(heap, pageOf(segment, block), block);
-        block = next;
+// Pushes the block on ThreadFree of its page. The first remote free after QUEUED was cleared puts the
+// page on RemotePages of the heap.
+remoteFree :: (heap: *ThreadHeap, page: *HeapPage, block: *FreeNode) {
+    old := atomicLoad(*page.ThreadFree, .Relaxed);
+    for true {
+        block.Next = cast(*FreeNode) (old & ~QUEUED);
+        // Acquire: a clear of QUEUED by the owner comes before the write of NextRemote.
+        value, stored := atomicCompareExchangeWeak(*page.ThreadFree, old, cast(u64) block | QUEUED, .AcqRel, .Relaxed);
+        if stored  break;
+        old = value;
     }
+    if old & QUEUED != 0  return;
+    head := atomicLoad(*heap.RemotePages, .Relaxed);
+    for true {
+        page.NextRemote = head;
+        value, stored := atomicCompareExchangeWeak(*heap.RemotePages, head, page, .Release, .Relaxed);
+        if stored  break;
+        head = value;
+    }
+}
+
+// Puts the pages of RemotePages back in their size classes. QUEUED stays set, so the next remote frees
+// of these pages do not use RemotePages.
+takeRemotePages :: (heap: *ThreadHeap) {
+    page := atomicExchange(*heap.RemotePages, null, .Acquire);
+    for page != null {
+        next := page.NextRemote;
+        page.FlagOwned = true;
+        if !page.InList  listPush(heap, page);
+        page = next;
+    }
+}
+
+// Moves the blocks of ThreadFree to the free list of the page. QUEUED does not change.
+collectThreadFree :: (page: *HeapPage) {
+    if atomicLoad(*page.ThreadFree, .Relaxed) <= QUEUED  return;
+    list := cast(*FreeNode) (atomicAnd(*page.ThreadFree, QUEUED, .Acquire) & ~QUEUED);
+    count := 1;
+    tail := list;
+    for tail.Next != null {
+        tail = tail.Next;
+        count += 1;
+    }
+    tail.Next = page.Free;
+    page.Free = list;
+    page.Used -= count;
+}
+
+// Takes a full page out of its size class. Clears QUEUED, so that the next remote free puts the page
+// on RemotePages. False when remote frees came first: the page then has free blocks and stays.
+leaveList :: (heap: *ThreadHeap, page: *HeapPage) -> bool {
+    if page.FlagOwned {
+        _, cleared := atomicCompareExchange(*page.ThreadFree, QUEUED, 0, .AcqRel, .Acquire);
+        if !cleared {
+            collectThreadFree(page);
+            return false;
+        }
+        page.FlagOwned = false;
+    }
+    listRemove(heap, page);
+    return true;
 }
 
 freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *FreeNode) {
@@ -375,14 +430,14 @@ pageWithSpace :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     page := heap.Pages[class];
     for page != null {
         next := page.Next;
-        if page.Free != null || page.Bump + page.BlockSize <= page.BumpEnd {
+        if page.Free == null  collectThreadFree(page);
+        if page.Free != null || page.Bump + page.BlockSize <= page.BumpEnd || !leaveList(heap, page) {
             if page != heap.Pages[class] {
                 listRemove(heap, page);
                 listPush(heap, page);
             }
             return page;
         }
-        listRemove(heap, page);
         page = next;
     }
     return newPage(heap, class);
@@ -428,13 +483,16 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     page.Class = cast(s32) class;
     page.Slices = cast(s32) slices;
     page.BumpZero = dirty == 0;
+    page.ThreadFree = QUEUED;
+    page.FlagOwned = true;
     listPush(heap, page);
     return page;
 }
 
 // Gives the slices of an empty page back to its segment. They stay committed until a purge after the
-// delay.
+// delay. A page on its way to RemotePages stays until takeRemotePages.
 retirePage :: (heap: *ThreadHeap, page: *HeapPage, now: u64) {
+    if !page.FlagOwned && atomicLoad(*page.ThreadFree, .Acquire) & QUEUED != 0  return;
     listRemove(heap, page);
     segment := segmentOf(page);
     first := (cast(u64) page.Start - cast(u64) segment) / HEAP_SLICE_SIZE;
@@ -446,13 +504,15 @@ retirePage :: (heap: *ThreadHeap, page: *HeapPage, now: u64) {
     if heap.PurgeAt == 0  heap.PurgeAt = now + PURGE_DELAY;
 }
 
-// Retires the empty pages, decommits the retired slices that waited for the delay (all with force)
-// and releases the segments without pages.
+// Takes the remote frees, retires the empty pages, decommits the retired slices that waited for the
+// delay (all with force) and releases the segments without pages.
 purge :: (heap: *ThreadHeap, now: u64, force: bool) {
+    takeRemotePages(heap);
     for class: 0..<HEAP_CLASS_COUNT {
         page := heap.Pages[class];
         for page != null {
             next := page.Next;
+            collectThreadFree(page);
             if page.Used == 0  retirePage(heap, page, now);
             page = next;
         }

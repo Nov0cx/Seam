@@ -437,10 +437,11 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - Add a real workload: a build of the compiler (`compiler/Build.sm`, `-jobs 1` and `-jobs 12`) with `HEAP_NATIVE` as `context.Allocator` against `HEAP`: wall time and peak memory
     - Run Linux on a host without WSL too when one is available; write the host in `docs/benchmarks.md`
     - Done: each run is a child process (median and spread of 5 runs, peak memory of the workload); the new workloads; `heap_bench --measure` and `tools/bench/heap_compiler.sh` for the compiler build. No Linux host without WSL was available: run it when one is. Results in `docs/benchmarks.md`, "Heap allocators": `native` is slower than `platform` in `resize` on Linux; mimalloc is more than 5 percent faster in `pairs`, `producer-consumer`, `resize`, `burst` and `larson`; the peak memory of `native` is far above `platform` in `producer-consumer` and `cross`; the compiler build has the same time (Linux `-jobs 12`: 5 percent slower) and 15 percent more peak memory on Windows
-  - [ ] Speed: remote free
+  - [x] Speed: remote free
     - Each page gets its own atomic list of blocks that other threads freed (`ThreadFree`), so the owner does not find the page of each block again. A page with remote frees goes on a list of the heap one time (a flag in the low bits of `ThreadFree`, as in mimalloc's delayed free), so the allocation path still reads one word to know that there is work
     - The owner takes the list of a page when the page has no local free blocks, not at each allocation
     - Target: `producer-consumer` and `cross` at or below mimalloc on both systems
+    - Done: `ThreadFree`, `RemotePages` of the heap and `QUEUED`; `FlagOwned` marks a page that is not on `RemotePages`, so only the owner clears the flag and a page is never on the list two times. Both targets are met (`docs/benchmarks.md`, "Remote free for each page"). The thread sanitizer is clean for `tests/run/heap_native_threads.sm` and for `producer-consumer`, `cross`, `larson` and `burst` of the benchmark
   - [ ] Speed: fast path of allocation and free
     - Look at the optimized LLVM IR and assembly of `nativeHeapProc` (`-keep-ll`, `llvm-objdump -d`) before a change. Count the loads, branches and calls of `pairs`
     - A table from `(size + 15) / 16` to the size class for sizes to 1,024 bytes; `highestBit` only above. `countLeadingZeros` and `popCount` intrinsics need a language change: propose them in the design document first (they replace `highestBit` and `sliceCount`)
