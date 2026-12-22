@@ -1,15 +1,14 @@
 // Lowering of one Seam IR procedure to bytecode (Apache 2.0 license, see LICENSE).
 
-#scope_file
-
+// The types and tags below are for the files of the VM module.
+//
 // While a procedure is lowered, an operand that is not an IR register is tagged with its section:
-// a temporary, an aggregate value or a slot. compactFrame gives the registers, temporaries and
-// aggregate values their frame memory, and relocate rewrites the tags to frame offsets.
+// a temporary, an aggregate value or a slot. layoutFrame rewrites the tags to frame offsets.
 TAG_MASK    :: cast(u32) 0xC000_0000;
 TAG_REG     :: cast(u32) 0x0000_0000;
 TAG_TEMP    :: cast(u32) 0x4000_0000;
 TAG_AGG     :: cast(u32) 0x8000_0000;
-TAG_BODY    :: cast(u32) 0xC000_0000;
+TAG_BODY    :: cast(u32) 0xC000_0000; // slots
 PAYLOAD     :: cast(u32) 0x3FFF_FFFF;
 
 LocKind :: enum u8 {
@@ -42,13 +41,6 @@ Addr :: struct {
     Disp:    s64;
 }
 
-// The bytes of an aggregate value in the aggregate area.
-AggRegion :: struct {
-    Offset: u32;
-    Size:   u32;
-    Align:  u32;
-}
-
 // A constant in a temporary, made in Block.
 CachedConst :: struct {
     Temp:  u32;
@@ -59,6 +51,13 @@ Fixup :: struct {
     Instr: s64; // the PC of the branch
     At:    s64;
     Block: s64;
+}
+
+// The bytes of an aggregate value. Offset is only its name until layoutFrame places it.
+AggValue :: struct {
+    Offset: s64;
+    Size:   s64;
+    Align:  s64;
 }
 
 Lowerer :: struct {
@@ -76,10 +75,10 @@ Lowerer :: struct {
     AddrUses:   [] s32;   // by IR register: the uses as the address of a load, store, FieldAddr or IndexAddr
     Escaped:    [] bool;  // by slot: used other than as the address of a load or store of all its bytes
     Temps:      u32;
-    Aggs:       [..] AggRegion; // by offset
-    AggSize:    s64;
-    BodySize:   s64;      // the slots
-    BodyAlign:  s64;
+    Aggs:       [..] AggValue; // by Offset
+    AggEnd:     s64;
+    BodySize:   s64;      // of the slots
+    BodyAlign:  s64;      // of the slots and aggregate values
     Slots:      [] u32;   // tagged
     BlockPCs:   [] s64;   // -1 for a block that is not reachable
     Fixups:     [..] Fixup;
@@ -88,8 +87,6 @@ Lowerer :: struct {
     Block:      s64;
     Index:      s64;      // of the instruction in the block
 }
-
-#scope_export
 
 lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     mark := tempMark();
@@ -100,10 +97,10 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.M    = prog.Module;
     l.P    = p;
     l.Code.Allocator    = TEMP;
-    l.Aggs.Allocator    = TEMP;
     l.Fixups.Allocator  = TEMP;
     l.Spans.Allocator   = TEMP;
     l.Foreign.Allocator = TEMP;
+    l.Aggs.Allocator    = TEMP;
     l.Consts     = HM.create(u64, CachedConst, 32, TEMP);
     l.StrOps     = newArray(l.M.Strings.Count, u32, TEMP);
     l.StrBlocks  = newArray(l.M.Strings.Count, s64, TEMP);
@@ -137,7 +134,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
             l.Locs[i] = .{ Kind = .Scalar, Offset = regOffset(i) };
             pc.ParamSizes[i] = 8;
         } else if t.Size > 0 {
-            l.Locs[i] = .{ Kind = .Agg, Offset = aggAlloc(*l, t.Size, t.Align) };
+            l.Locs[i] = .{ Kind = .Agg, Offset = newAgg(*l, t.Size, t.Align) };
             pc.ParamSizes[i] = cast(u32) t.Size;
         }
     }
@@ -155,29 +152,13 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
             lowerInstr(*l, instr, next);
         }
     }
+    pc.ZeroSize    = cast(u32) zeroSize;
+    pc.SlotOffsets = newArray(l.Slots.Count, u32, prog.Alloc);
+    layoutFrame(*l, pc, order);
     for f: l.Fixups {
         l.Code[f.At] = cast(u32) cast(s32) (l.BlockPCs[f.Block] - f.Instr);
     }
-
-    fm := compactFrame(*l, order, nParams);
-    align := Math.max(l.BodyAlign, fm.AggAlign);
-    pc.RegCount    = fm.RegCount;
-    bodyOffset    := Types.alignForward(cast(s64) pc.RegCount * 8, align);
-    aggBase       := Types.alignForward(l.BodySize, fm.AggAlign);
-    pc.FrameAlign  = cast(u32) align;
-    pc.FrameSize   = cast(u32) Types.alignForward(bodyOffset + aggBase + fm.AggSize, align);
-    pc.ZeroOffset  = cast(u32) bodyOffset;
-    pc.ZeroSize    = cast(u32) zeroSize;
-    reloc := Relocation.{ L = *l, Map = *fm, BodyOffset = cast(u32) bodyOffset, AggBase = cast(u32) aggBase };
-    relocate(l.Code, reloc);
-
     pc.Code = cloneWords(l.Code, prog.Alloc);
-    for i: 0..<nParams {
-        if pc.ParamSizes[i] == 0  pc.Params[i] = NO_OFFSET;
-        else                      pc.Params[i] = relocateOffset(l.Locs[i].Offset, reloc);
-    }
-    pc.SlotOffsets = newArray(l.Slots.Count, u32, prog.Alloc);
-    for s, i: l.Slots  pc.SlotOffsets[i] = relocateOffset(s, reloc);
     results := IR.valueResults(p.Type, TEMP);
     pc.ResultSizes = newArray(results.Count, u32, prog.Alloc);
     for t, i: results  pc.ResultSizes[i] = ifx isAggregate(t) then cast(u32) t.Size else cast(u32) 8;
@@ -193,445 +174,6 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
 }
 
 #scope_file
-
-Relocation :: struct {
-    L:          *Lowerer;
-    Map:        *FrameMap;
-    BodyOffset: u32;
-    AggBase:    u32; // of the aggregate area after BodyOffset
-}
-
-relocateOffset :: (x: u32, r: Relocation) -> u32 {
-    if x == NO_OFFSET  return x;
-    payload := x & PAYLOAD;
-    tag     := x & TAG_MASK;
-    if tag == {
-        case TAG_REG;   return r.Map.Regs[payload / 8] * 8;
-        case TAG_TEMP;  return r.Map.Regs[r.Map.IRRegs + cast(s64) payload] * 8;
-        case TAG_AGG;
-            k := regionOf(r.L, payload);
-            return r.BodyOffset + r.AggBase + r.Map.AggOffs[k] + (payload - r.L.Aggs[k].Offset);
-    }
-    return r.BodyOffset + payload;
-}
-
-// Rewrites the frame operands of every instruction from tagged to frame offsets.
-relocate :: (code: [..] u32, r: Relocation) {
-    pc: s64 = 0;
-    for pc < code.Count {
-        format := opFormat(cast(Op) code[pc]);
-        at := pc + 1;
-        for k: 0..<format.Count {
-            ch := format[k];
-            if ch == 114 || ch == 97 { // 'r', 'a'
-                code[at] = relocateOffset(code[at], r);
-                at += 1;
-            } else if ch == 99 { // 'c'
-                n := cast(s64) code[at] + cast(s64) code[at + 1];
-                for j: 0..<n  code[at + 2 + j] = relocateOffset(code[at + 2 + j], r);
-                at += 2 + n;
-            } else if ch == 108 { // 'l'
-                n := cast(s64) code[at];
-                for j: 0..<n  code[at + 1 + j] = relocateOffset(code[at + 1 + j], r);
-                at += 1 + n;
-            } else if ch == 113 { // 'q'
-                at += 2;
-            } else {
-                at += 1;
-            }
-        }
-        pc = at;
-    }
-}
-
-// An operand of an instruction that the frame compaction reads: Value indexes the scalar values (IR
-// registers, then temporaries), then the aggregate regions.
-FrameOperand :: struct {
-    Value: s32;
-    Def:   bool;
-    Kill:  bool; // a def that writes all bytes of the value
-}
-
-// Memory of the aggregate area that compactFrame gives to aggregate regions; Next links the free ones.
-PackedAgg :: struct {
-    Offset: u32;
-    Next:   s64;
-}
-
-// The free memory for aggregates of one size and alignment.
-FreeAggs :: struct {
-    Key:  u64; // size | align << 32
-    Head: s64; // in the PackedAgg list; -1 for none
-}
-
-freeList :: (lists: *[..] FreeAggs, key: u64) -> *s64 {
-    for i: 0..<lists.*.Count {
-        if lists.*[i].Key == key  return *lists.*[i].Head;
-    }
-    arrayAdd(lists, FreeAggs.{ Key = key, Head = -1 });
-    return *lists.*[lists.*.Count - 1].Head;
-}
-
-// Where compactFrame puts the values.
-FrameMap :: struct {
-    IRRegs:   s64;
-    Scalars:  s64;
-    Regs:     [] u32; // by scalar value: the new register
-    AggOffs:  [] u32; // by aggregate region: the new offset in the aggregate area
-    RegCount: u32;
-    AggSize:  s64;
-    AggAlign: s64;
-}
-
-// The index of the lowest set bit of x, which is not 0.
-lowBit :: (x: u64) -> s64 #force_inline {
-    DE_BRUIJN :: [64] u8.[
-        0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4, 62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
-        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11, 46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6 ];
-    return cast(s64) DE_BRUIJN[cast(s64) (((x & (0 - x)) * 0x03F7_9D71_B4CB_0A89) >> 58)];
-}
-
-// The aggregate region that contains offset off of the aggregate area.
-regionOf :: (l: *Lowerer, off: u32) -> s64 {
-    lo: s64 = 0;
-    hi := l.Aggs.Count;
-    for lo < hi {
-        mid := (lo + hi) / 2;
-        if l.Aggs[mid].Offset <= off  lo = mid + 1;
-        else                          hi = mid;
-    }
-    return lo - 1;
-}
-
-// The value of a tagged operand; -1 for a slot or no value.
-valueOf :: (l: *Lowerer, x: u32, nIR: s64, nScalar: s64) -> s64 {
-    if x == NO_OFFSET  return -1;
-    payload := x & PAYLOAD;
-    tag     := x & TAG_MASK;
-    if tag == {
-        case TAG_REG;   return cast(s64) payload / 8;
-        case TAG_TEMP;  return nIR + cast(s64) payload;
-        case TAG_AGG;   return nScalar + regionOf(l, payload);
-    }
-    return -1;
-}
-
-// The number of leading frame operands of op that it writes.
-defCount :: (op: Op) -> s64 {
-    if op == {
-        case .Store8, .Store16, .Store32, .Store64, .StoreAgg, .ZeroMem, .Br, .BrIf, .BrIfNot,
-             .BrEqI, .BrNeI, .BrLtS64, .BrLeS64, .BrLtU, .BrLeU,
-             .BrEqImm, .BrNeImm, .BrLtSImm, .BrLeSImm, .BrGtSImm, .BrGeSImm,
-             .BoundsCheck, .SliceCheck, .SliceCheckNoCount, .ShiftCheckS, .ShiftCheckU,
-             .CompilerReport, .CompilerCall, .CodeQuote, .CallDirect, .CallIndirect, .CallForeign,
-             .CallBuiltin, .TailCallDirect, .TailCallIndirect, .Ret, .Unreachable, .Syscall;
-            return 0;
-        case .AtomicCmpxchg;
-            return 2;
-    }
-    return 1;
-}
-
-// Adds the operands of the instruction at pc to ops and returns the PC of the next instruction. A
-// FrameAddr of an aggregate value pins it.
-decodeOperands :: (l: *Lowerer, pc: s64, ops: *[..] FrameOperand, lives: [] ValueLife, nIR: s64, nScalar: s64) -> s64 {
-    code := l.Code;
-    op := cast(Op) code[pc];
-    format := opFormat(op);
-    defs := defCount(op);
-    add :: (l: *Lowerer, ops: *[..] FrameOperand, x: u32, def: bool, nIR: s64, nScalar: s64) {
-        v := valueOf(l, x, nIR, nScalar);
-        if v < 0  return;
-        kill := def;
-        if def && v >= nScalar  kill = (x & PAYLOAD) == l.Aggs[v - nScalar].Offset;
-        arrayAdd(ops, FrameOperand.{ Value = cast(s32) v, Def = def, Kill = kill });
-    }
-    at := pc + 1;
-    k: s64 = 0;
-    for f: 0..<format.Count {
-        ch := format[f];
-        if ch == 114 || ch == 97 { // 'r', 'a'
-            if op == .FrameAddr && k == 1 {
-                v := valueOf(l, code[at], nIR, nScalar);
-                if v >= nScalar  lives[v].Pinned = true;
-            } else {
-                add(l, ops, code[at], k < defs, nIR, nScalar);
-            }
-            k += 1;
-            at += 1;
-        } else if ch == 99 { // 'c'
-            nRes := cast(s64) code[at];
-            nArg := cast(s64) code[at + 1];
-            for j: 0..<nArg  add(l, ops, code[at + 2 + nRes + j], false, nIR, nScalar);
-            for j: 0..<nRes  add(l, ops, code[at + 2 + j], true, nIR, nScalar);
-            at += 2 + nRes + nArg;
-        } else if ch == 108 { // 'l'
-            n := cast(s64) code[at];
-            for j: 0..<n  add(l, ops, code[at + 1 + j], false, nIR, nScalar);
-            at += 1 + n;
-        } else if ch == 113 { // 'q'
-            at += 2;
-        } else {
-            at += 1;
-        }
-    }
-    return at;
-}
-
-// What compactFrame knows of a value. Positions: 2i reads the operands of instruction i, 2i + 1
-// writes them; -1 is the entry.
-ValueLife :: struct {
-    Start:     s64;
-    Stop:      s64;  // -2 for a value without operands
-    DefBlock:  s64;
-    GIndex:    s64;  // the index in the global values
-    NextStart: s64;  // 1 + the next value with the same Start; 0 for none
-    NextStop:  s64;
-    Defs:      s32;
-    Global:    bool;
-    Pinned:    bool;
-}
-
-extendLife :: (life: *ValueLife, p: s64) #force_inline {
-    if p < life.Start  life.Start = p;
-    if p > life.Stop   life.Stop = p;
-}
-
-// The frame bytes up to which compactFrame keeps the values where the lowering put them.
-SMALL_FRAME :: 128;
-
-// Gives the registers, temporaries and aggregate regions their frame memory: two values share it
-// when they are not live at the same time. The values are live from their definition to their last
-// use; a value that is used in another block than its definition gets its live range from the
-// liveness of the blocks. A frame of at most SMALL_FRAME bytes stays as it is.
-compactFrame :: (l: *Lowerer, order: [] s64, nParams: s64) -> FrameMap {
-    nIR     := l.P.RegTypes.Count;
-    nScalar := nIR + cast(s64) l.Temps;
-    nValues := nScalar + l.Aggs.Count;
-    nBlocks := order.Count;
-    fm: FrameMap;
-    fm.IRRegs   = nIR;
-    fm.Scalars  = nScalar;
-    fm.Regs     = newArray(nScalar, u32, TEMP);
-    fm.AggOffs  = newArray(l.Aggs.Count, u32, TEMP);
-    fm.AggAlign = 1;
-    if nScalar * 8 + l.AggSize <= SMALL_FRAME {
-        for i: 0..<nScalar  fm.Regs[i] = cast(u32) i;
-        for r, i: l.Aggs {
-            fm.AggOffs[i] = r.Offset;
-            fm.AggAlign = Math.max(fm.AggAlign, cast(s64) r.Align);
-        }
-        fm.RegCount = cast(u32) nScalar;
-        fm.AggSize  = l.AggSize;
-        return fm;
-    }
-    lives := newArray(nValues, ValueLife, TEMP);
-    for *life: lives {
-        life.Start = 0x7FFF_FFFF_FFFF_FFFF;
-        life.Stop  = -2;
-    }
-
-    // The operands of each instruction and the instructions of each block.
-    ops: [..] FrameOperand;
-    ops.Allocator = TEMP;
-    arrayReserve(*ops, l.Code.Count);
-    first: [..] s64; // by instruction: its first operand in ops
-    first.Allocator = TEMP;
-    arrayReserve(*first, l.Code.Count + 1);
-    blockFirst := newArray(nBlocks + 1, s64, TEMP); // the first instruction of each block in order
-    pc: s64 = 0;
-    for b: 0..<nBlocks {
-        blockFirst[b] = first.Count;
-        end := ifx b + 1 < nBlocks then l.BlockPCs[order[b + 1]] else l.Code.Count;
-        for pc < end {
-            arrayAdd(*first, ops.Count);
-            pc = decodeOperands(l, pc, *ops, lives, nIR, nScalar);
-        }
-    }
-    nInstrs := first.Count;
-    blockFirst[nBlocks] = nInstrs;
-    arrayAdd(*first, ops.Count);
-
-    // The parameters are written before the first instruction of the entry block. A value is local
-    // when it has one kill and all its uses follow it in its block.
-    for i: 0..<nParams {
-        loc := l.Locs[i];
-        if loc.Kind != .Scalar && loc.Kind != .Agg  continue;
-        v := valueOf(l, loc.Offset, nIR, nScalar);
-        if v < 0  continue;
-        lives[v].Defs = 1;
-        extendLife(*lives[v], -1);
-    }
-    for b: 0..<nBlocks {
-        for i: blockFirst[b]..<blockFirst[b + 1] {
-            for j: first[i]..<first[i + 1] {
-                o := ops[j];
-                life := *lives[cast(s64) o.Value];
-                if !o.Def || !o.Kill {
-                    if life.Defs == 0 || life.DefBlock != b  life.Global = true;
-                }
-                if o.Def {
-                    if !o.Kill || life.Defs > 0  life.Global = true;
-                    life.Defs += 1;
-                    life.DefBlock = b;
-                }
-                extendLife(life, 2 * i + ifx o.Def then cast(s64) 1 else cast(s64) 0);
-            }
-        }
-    }
-
-    // The liveness of the global values at the blocks.
-    nGlobal: s64 = 0;
-    for *life: lives {
-        if life.Global && life.Stop >= -1 {
-            life.GIndex = nGlobal;
-            nGlobal += 1;
-        } else {
-            life.Global = false;
-        }
-    }
-    if nGlobal > 0 {
-        gValue := newArray(nGlobal, s64, TEMP);
-        for life, v: lives {
-            if life.Global  gValue[life.GIndex] = v;
-        }
-        w := (nGlobal + 63) / 64;
-        n := nBlocks * w;
-        sets    := newArray(4 * n, u64, TEMP);
-        gen     := sets[0..<n];
-        kill    := sets[n..<2 * n];
-        liveIn  := sets[2 * n..<3 * n];
-        liveOut := sets[3 * n..<4 * n];
-        has :: (set: [] u64, base: s64, g: s64) -> bool #force_inline {
-            return (set[base + g / 64] >> cast(u64) (g % 64)) & 1 != 0;
-        }
-        put :: (set: [] u64, base: s64, g: s64) #force_inline {
-            set[base + g / 64] |= cast(u64) 1 << cast(u64) (g % 64);
-        }
-        for b: 0..<nBlocks {
-            base := b * w;
-            for i: blockFirst[b]..<blockFirst[b + 1] {
-                for j: first[i]..<first[i + 1] {
-                    o := ops[j];
-                    life := *lives[cast(s64) o.Value];
-                    if !life.Global  continue;
-                    g := life.GIndex;
-                    if (!o.Def || !o.Kill) && !has(kill, base, g)  put(gen, base, g);
-                    if o.Def && o.Kill  put(kill, base, g);
-                }
-            }
-        }
-        index := newArray(l.P.Blocks.Count, s64, TEMP);
-        for b, i: order  index[b] = i;
-        changed := true;
-        for changed {
-            changed = false;
-            for bi: 0..<nBlocks {
-                b := nBlocks - 1 - bi;
-                base := b * w;
-                succ, ns := successors(l.P, order[b]);
-                for x: 0..<w {
-                    out: u64 = 0;
-                    for s: 0..<ns  out |= liveIn[index[succ[s]] * w + x];
-                    in := gen[base + x] | (out & ~kill[base + x]);
-                    if out != liveOut[base + x] || in != liveIn[base + x]  changed = true;
-                    liveOut[base + x] = out;
-                    liveIn[base + x]  = in;
-                }
-            }
-        }
-        for b: 0..<nBlocks {
-            if blockFirst[b] == blockFirst[b + 1]  continue;
-            base := b * w;
-            for x: 0..<w {
-                in := liveIn[base + x];
-                for in != 0 {
-                    extendLife(*lives[gValue[x * 64 + lowBit(in)]], 2 * blockFirst[b]);
-                    in &= in - 1;
-                }
-                out := liveOut[base + x];
-                for out != 0 {
-                    extendLife(*lives[gValue[x * 64 + lowBit(out)]], 2 * blockFirst[b + 1] - 1);
-                    out &= out - 1;
-                }
-            }
-        }
-    }
-
-    // Linear scan over the positions: the values that start at a position get memory, then the
-    // values that end there give it back. heads[2(p + 1)] lists the values that start at p and
-    // heads[2(p + 1) + 1] the values that stop at p.
-    maxPos := 2 * nInstrs + 1;
-    nPos   := maxPos + 2;
-    heads  := newArray(2 * nPos, s64, TEMP);
-    for *life, v: lives {
-        if life.Pinned {
-            extendLife(life, -1);
-            extendLife(life, maxPos);
-        }
-        if life.Stop < -1  continue;
-        s := 2 * (life.Start + 1);
-        e := 2 * (life.Stop + 1) + 1;
-        life.NextStart = heads[s];
-        heads[s] = v + 1;
-        life.NextStop = heads[e];
-        heads[e] = v + 1;
-    }
-    freeRegs: [..] u32;
-    freeRegs.Allocator = TEMP;
-    // The aggregate memory: a free list for each size and alignment.
-    slots: [..] PackedAgg;
-    slots.Allocator = TEMP;
-    slotOf := newArray(l.Aggs.Count, s64, TEMP);
-    freeAggs: [..] FreeAggs;
-    freeAggs.Allocator = TEMP;
-    for p: 0..<nPos {
-        v := heads[2 * p] - 1;
-        for v >= 0 {
-            if v < nScalar {
-                if freeRegs.Count > 0 {
-                    fm.Regs[v] = freeRegs[freeRegs.Count - 1];
-                    freeRegs.Count -= 1;
-                } else {
-                    fm.Regs[v] = fm.RegCount;
-                    fm.RegCount += 1;
-                }
-            } else {
-                r := l.Aggs[v - nScalar];
-                key := cast(u64) r.Size | cast(u64) r.Align << 32;
-                head := freeList(*freeAggs, key);
-                if head.* >= 0 {
-                    s := head.*;
-                    head.* = slots[s].Next;
-                    slotOf[v - nScalar] = s;
-                } else {
-                    fm.AggSize = Types.alignForward(fm.AggSize, cast(s64) r.Align);
-                    arrayAdd(*slots, PackedAgg.{ Offset = cast(u32) fm.AggSize, Next = -1 });
-                    slotOf[v - nScalar] = slots.Count - 1;
-                    fm.AggSize += cast(s64) r.Size;
-                    fm.AggAlign = Math.max(fm.AggAlign, cast(s64) r.Align);
-                }
-                fm.AggOffs[v - nScalar] = slots[slotOf[v - nScalar]].Offset;
-            }
-            v = lives[v].NextStart - 1;
-        }
-        v = heads[2 * p + 1] - 1;
-        for v >= 0 {
-            if v < nScalar {
-                arrayAdd(*freeRegs, fm.Regs[v]);
-            } else {
-                r := l.Aggs[v - nScalar];
-                key := cast(u64) r.Size | cast(u64) r.Align << 32;
-                s := slotOf[v - nScalar];
-                head := freeList(*freeAggs, key);
-                slots[s].Next = head.*;
-                head.* = s;
-            }
-            v = lives[v].NextStop - 1;
-        }
-    }
-    return fm;
-}
 
 cloneWords :: (words: [..] u32, allocator: Allocator) -> [] u32 {
     out := newArray(words.Count, u32, allocator);
@@ -864,6 +406,7 @@ fitsS32 :: (x: s64) -> bool {
     return x >= -0x8000_0000 && x <= 0x7FFF_FFFF;
 }
 
+// The bytes of a new slot.
 bodyAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
     a := Math.max(align, cast(s64) 1);
     l.BodySize = Types.alignForward(l.BodySize, a);
@@ -873,14 +416,13 @@ bodyAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
     return TAG_BODY | cast(u32) off;
 }
 
-aggAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
-    a := Math.max(align, cast(s64) 1);
-    n := Math.max(size, cast(s64) 1);
-    l.AggSize = Types.alignForward(l.AggSize, a);
-    off := cast(u32) l.AggSize;
-    l.AggSize += n;
-    arrayAdd(*l.Aggs, AggRegion.{ Offset = off, Size = cast(u32) n, Align = cast(u32) a });
-    return TAG_AGG | off;
+// The bytes of a new aggregate value.
+newAgg :: (l: *Lowerer, size: s64, align: s64) -> u32 {
+    agg := AggValue.{ Offset = l.AggEnd, Size = Math.max(size, cast(s64) 1), Align = Math.max(align, cast(s64) 1) };
+    arrayAdd(*l.Aggs, agg);
+    l.AggEnd   += agg.Size;
+    l.BodyAlign = Math.max(l.BodyAlign, agg.Align);
+    return TAG_AGG | cast(u32) agg.Offset;
 }
 
 newTemp :: (l: *Lowerer) -> u32 {
@@ -909,7 +451,7 @@ stringConst :: (l: *Lowerer, s: IR.StringRef) -> u32 {
     i := cast(s64) s;
     if l.StrBlocks[i] == l.Block  return l.StrOps[i];
     addr, count := stringBits(l, s);
-    buf := aggAlloc(l, 16, 8);
+    buf := newAgg(l, 16, 8);
     emit0(l, .StrConst);
     word(l, buf);
     word(l, cast(u32) addr);
@@ -1119,7 +661,7 @@ aggregate :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u32 {
         case .StringRef;
             return stringConst(l, v.StringVal);
         case;
-            buf := aggAlloc(l, t.Size, t.Align);
+            buf := newAgg(l, t.Size, t.Align);
             emit2(l, .ZeroFrame, buf, cast(u32) t.Size);
             return buf;
     }
@@ -1216,7 +758,7 @@ newLoc :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type) -> Loc {
     }
     if isAggregate(t) {
         if t.Size == 0  return .{};
-        return .{ Kind = .Agg, Offset = aggAlloc(l, t.Size, t.Align) };
+        return .{ Kind = .Agg, Offset = newAgg(l, t.Size, t.Align) };
     }
     s := storeTarget(l, dst);
     if s >= 0  return .{ Kind = .Scalar, Offset = l.Slots[s] };
@@ -1226,7 +768,7 @@ newLoc :: (l: *Lowerer, dst: IR.Reg, t: *Types.Type) -> Loc {
 newElemLoc :: (l: *Lowerer, t: *Types.Type) -> Loc {
     if isAggregate(t) {
         if t.Size == 0  return .{};
-        return .{ Kind = .Agg, Offset = aggAlloc(l, t.Size, t.Align) };
+        return .{ Kind = .Agg, Offset = newAgg(l, t.Size, t.Align) };
     }
     return .{ Kind = .Scalar, Offset = newTemp(l) };
 }

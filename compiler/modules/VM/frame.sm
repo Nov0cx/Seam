@@ -1,0 +1,298 @@
+// The frame layout of one procedure (Apache 2.0 license, see LICENSE).
+//
+// Lowering gives each IR register, temporary and aggregate value a unit of its own. layoutFrame puts
+// units that are not live at the same time at the same frame offset. Stack slots keep their bytes:
+// code can hold their address. Nothing holds the address of a unit.
+//
+// A unit is live from its first to its last operand in the code. The blocks are in reverse postorder
+// and a definition dominates its uses, so the first operand is the definition, and a path from the
+// definition to a use has no code before the definition. The path can take a backward branch to a
+// block after the definition. Then the unit is live up to that branch.
+//
+// A position is 2 * PC + 2, and one more for the result of the instruction. The parameters are
+// written at position 0. A handler reads its operands before it writes a result, so a scalar result
+// can have the offset of an operand that the instruction uses last. An aggregate result cannot,
+// because a copy between bytes that overlap in part is not correct.
+
+#scope_file
+
+// The target of backward branches at position At. The last of the branches ends at position End.
+LoopHeader :: struct {
+    At:  s64;
+    End: s64;
+}
+
+// The bytes [Start, End) of the aggregate area, in use up to position Last.
+AggRange :: struct {
+    Start: s64;
+    End:   s64;
+    Last:  s64;
+}
+
+FrameLayout :: struct {
+    L:        *Lowerer;
+    NRegs:    s64;        // the IR registers; the units of the temporaries follow them, then the aggregates
+    NScalars: s64;
+    First:    [] s64;     // by unit: the first and last position; First is -1 for a unit that is not used
+    Last:     [] s64;
+    Order:    [..] s64;   // the units in the order of First
+    Operands: [..] s64;   // the index in the code of each frame operand
+    Moves:    [..] s64;   // the PC of each Mov
+    At:       [] s64;     // by unit: the register number, or the offset in the aggregate area
+    SlotBase: s64;
+    AggBase:  s64;
+}
+
+#scope_export
+
+// Gives all units their offsets, rewrites the operands of the code from tagged to frame offsets and
+// sets the frame fields of pc. order is the order of the blocks in the code. The branch targets are
+// not in the code yet: a Mov between units that get the same register is removed.
+layoutFrame :: (l: *Lowerer, pc: *ProcCode, order: [] s64) {
+    fr: FrameLayout;
+    fr.L        = l;
+    fr.NRegs    = l.P.RegTypes.Count;
+    fr.NScalars = fr.NRegs + cast(s64) l.Temps;
+    n := fr.NScalars + l.Aggs.Count;
+    fr.First = newArray(n, s64, TEMP);
+    fr.Last  = newArray(n, s64, TEMP);
+    fr.At    = newArray(n, s64, TEMP);
+    for i: 0..<n  fr.First[i] = -1;
+    fr.Order.Allocator    = TEMP;
+    fr.Operands.Allocator = TEMP;
+    fr.Moves.Allocator    = TEMP;
+    arrayReserve(*fr.Order, n);
+    arrayReserve(*fr.Operands, l.Code.Count);
+
+    for i: 0..<pc.Params.Count {
+        if pc.ParamSizes[i] > 0  touch(*fr, l.Locs[i].Offset, 0);
+    }
+    collectOperands(*fr);
+    extendOverLoops(*fr, order);
+    nRegs   := placeScalars(*fr);
+    aggSize := placeAggregates(*fr);
+
+    fr.SlotBase = Types.alignForward(nRegs * 8, l.BodyAlign);
+    fr.AggBase  = Types.alignForward(fr.SlotBase + l.BodySize, l.BodyAlign);
+    pc.RegCount   = cast(u32) nRegs;
+    pc.FrameAlign = cast(u32) l.BodyAlign;
+    pc.FrameSize  = cast(u32) Types.alignForward(fr.AggBase + aggSize, l.BodyAlign);
+    pc.ZeroOffset = cast(u32) fr.SlotBase;
+
+    for at: fr.Operands  l.Code[at] = frameOffset(*fr, l.Code[at]);
+    for i: 0..<pc.Params.Count {
+        pc.Params[i] = ifx pc.ParamSizes[i] == 0 then NO_OFFSET else frameOffset(*fr, l.Locs[i].Offset);
+    }
+    for s, i: l.Slots  pc.SlotOffsets[i] = frameOffset(*fr, s);
+    removeMoves(*fr, order);
+}
+
+#scope_file
+
+// The unit of the tagged offset x, or -1 for a slot.
+unitOf :: (fr: *FrameLayout, x: u32) -> s64 {
+    payload := cast(s64) (x & PAYLOAD);
+    tag     := x & TAG_MASK;
+    if tag == TAG_REG   return payload / 8;
+    if tag == TAG_TEMP  return fr.NRegs + payload;
+    if tag == TAG_BODY  return -1;
+    // The last aggregate at or before the offset: an operand can be a field of it.
+    aggs := fr.L.Aggs;
+    lo: s64 = 0;
+    hi := aggs.Count;
+    for lo < hi {
+        mid := (lo + hi) / 2;
+        if aggs[mid].Offset <= payload  lo = mid + 1;
+        else                            hi = mid;
+    }
+    return fr.NScalars + lo - 1;
+}
+
+frameOffset :: (fr: *FrameLayout, x: u32) -> u32 {
+    if x == NO_OFFSET  return x;
+    u := unitOf(fr, x);
+    payload := cast(s64) (x & PAYLOAD);
+    if u < 0             return cast(u32) (fr.SlotBase + payload);
+    if u < fr.NScalars   return cast(u32) (fr.At[u] * 8);
+    return cast(u32) (fr.AggBase + fr.At[u] + payload - fr.L.Aggs[u - fr.NScalars].Offset);
+}
+
+// Records an operand x at position pos.
+touch :: (fr: *FrameLayout, x: u32, pos: s64) {
+    if x == NO_OFFSET  return;
+    u := unitOf(fr, x);
+    if u < 0  return;
+    if fr.First[u] < 0 {
+        first := ifx pos > 0 && u < fr.NScalars then pos + 1 else pos;
+        fr.First[u] = first;
+        fr.Last[u]  = first;
+        arrayAdd(*fr.Order, u);
+    } else {
+        fr.Last[u] = Math.max(fr.Last[u], pos);
+    }
+}
+
+collectOperands :: (fr: *FrameLayout) {
+    code := fr.L.Code;
+    pc: s64 = 0;
+    for pc < code.Count {
+        op := cast(Op) code[pc];
+        if op == .Mov  arrayAdd(*fr.Moves, pc);
+        format := opFormat(op);
+        pos := 2 * pc + 2;
+        at  := pc + 1;
+        for k: 0..<format.Count {
+            ch := format[k];
+            n: s64 = 0; // the frame operands from at
+            if ch == 114 || ch == 97 { // 'r', 'a'
+                n = 1;
+            } else if ch == 99 { // 'c'
+                n = cast(s64) code[at] + cast(s64) code[at + 1];
+                at += 2;
+            } else if ch == 108 { // 'l'
+                n = cast(s64) code[at];
+                at += 1;
+            } else if ch == 113 { // 'q'
+                at += 2;
+            } else {
+                at += 1;
+            }
+            for j: 0..<n {
+                touch(fr, code[at + j], pos);
+                arrayAdd(*fr.Operands, at + j);
+            }
+            at += n;
+        }
+        pc = at;
+    }
+}
+
+// Moves the end of each unit that is live at a loop header to the end of the loop.
+extendOverLoops :: (fr: *FrameLayout, order: [] s64) {
+    l := fr.L;
+    ends := newArray(l.BlockPCs.Count, s64, TEMP); // by block: the end of the last backward branch to it
+    for f: l.Fixups {
+        if l.BlockPCs[f.Block] <= f.Instr  ends[f.Block] = Math.max(ends[f.Block], 2 * f.Instr + 3);
+    }
+    headers: [..] LoopHeader;
+    headers.Allocator = TEMP;
+    for b: order {
+        if ends[b] > 0  arrayAdd(*headers, LoopHeader.{ At = 2 * l.BlockPCs[b] + 2, End = ends[b] });
+    }
+    next: s64 = 0; // the first header after the start of the unit
+    for u: fr.Order {
+        for next < headers.Count && headers[next].At <= fr.First[u]  next += 1;
+        k := next;
+        for k < headers.Count && headers[k].At <= fr.Last[u] {
+            fr.Last[u] = Math.max(fr.Last[u], headers[k].End);
+            k += 1;
+        }
+    }
+}
+
+// Gives each scalar unit a register: the one that got free last, so few registers stay in the cache.
+// Returns the number of registers.
+placeScalars :: (fr: *FrameLayout) -> s64 {
+    endsAt := newArray(2 * fr.L.Code.Count + 4, s64, TEMP); // by position: 1 + the last unit that ends there, or 0
+    link   := newArray(fr.NScalars, s64, TEMP);             // by unit: the next one that ends at the same position
+    free: [..] s64;
+    free.Allocator = TEMP;
+    count: s64 = 0;
+    pos: s64 = 0;
+    for u: fr.Order {
+        if u >= fr.NScalars  continue;
+        for pos < fr.First[u] {
+            e := endsAt[pos];
+            for e != 0 {
+                arrayAdd(*free, fr.At[e - 1]);
+                e = link[e - 1];
+            }
+            pos += 1;
+        }
+        if free.Count > 0 {
+            fr.At[u] = free[free.Count - 1];
+            free.Count -= 1;
+        } else {
+            fr.At[u] = count;
+            count += 1;
+        }
+        link[u] = endsAt[fr.Last[u]];
+        endsAt[fr.Last[u]] = u + 1;
+    }
+    return count;
+}
+
+// Gives each aggregate unit the first free bytes of the aggregate area. Returns the size of the area.
+placeAggregates :: (fr: *FrameLayout) -> s64 {
+    used: [..] AggRange; // by Start
+    used.Allocator = TEMP;
+    total: s64 = 0;
+    for u: fr.Order {
+        if u < fr.NScalars  continue;
+        n: s64 = 0;
+        for r: used {
+            if r.Last < fr.First[u]  continue;
+            used[n] = r;
+            n += 1;
+        }
+        used.Count = n;
+
+        agg   := fr.L.Aggs[u - fr.NScalars];
+        start: s64 = 0;
+        i: s64 = 0;
+        for i < n && start + agg.Size > used[i].Start {
+            start = Types.alignForward(used[i].End, agg.Align);
+            i += 1;
+        }
+        arrayAdd(*used, AggRange.{});
+        k := n;
+        for k > i {
+            used[k] = used[k - 1];
+            k -= 1;
+        }
+        used[i]  = .{ Start = start, End = start + agg.Size, Last = fr.Last[u] };
+        fr.At[u] = start;
+        total = Math.max(total, start + agg.Size);
+    }
+    return total;
+}
+
+// Removes each Mov of a register to itself and moves the PCs of the blocks, branches and spans.
+removeMoves :: (fr: *FrameLayout, order: [] s64) {
+    MOV_WORDS :: 3;
+    l := fr.L;
+    removed: [..] s64; // the PCs, ascending
+    removed.Allocator = TEMP;
+    for pc: fr.Moves {
+        if l.Code[pc + 1] == l.Code[pc + 2]  arrayAdd(*removed, pc);
+    }
+    if removed.Count == 0  return;
+
+    // The PCs of each table are ascending. n is the number of removed instructions before the PC.
+    n: s64 = 0;
+    for b: order {
+        for n < removed.Count && removed[n] < l.BlockPCs[b]  n += 1;
+        l.BlockPCs[b] -= n * MOV_WORDS;
+    }
+    n = 0;
+    for *f: l.Fixups {
+        for n < removed.Count && removed[n] < f.Instr  n += 1;
+        f.Instr -= n * MOV_WORDS;
+        f.At    -= n * MOV_WORDS;
+    }
+    n = 0;
+    for *s: l.Spans {
+        for n < removed.Count && removed[n] < cast(s64) s.PC  n += 1;
+        s.PC -= cast(u32) (n * MOV_WORDS);
+    }
+
+    to := removed[0];
+    for pc, i: removed {
+        end := ifx i + 1 < removed.Count then removed[i + 1] else l.Code.Count;
+        for from: pc + MOV_WORDS..<end {
+            l.Code[to] = l.Code[from];
+            to += 1;
+        }
+    }
+    l.Code.Count = to;
+}

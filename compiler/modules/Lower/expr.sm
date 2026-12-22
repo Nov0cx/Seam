@@ -238,8 +238,8 @@ lowerValue :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
             }
             if v.Name == "insert" {
                 nodes, _ := HM.get(l.Checked.Inserts, v);
-                l.Inserted += 1;
-                defer l.Inserted -= 1;
+                site := beginInsert(l, v, nodes);
+                defer endInsert(l, site);
                 return lowerExpr(l, nodes[0]);
             }
             if v.Name == "code"  return lowerQuote(l, v);
@@ -329,7 +329,10 @@ lowerSelector :: (l: *Lowerer, v: *Ast.Selector, t: *Types.Type) -> IR.Value {
     }
     base := Types.underlying(typeOf(l, v.Expr));
     if base.Kind == .String || base.Kind == .Slice || base.Kind == .DynamicArray {
-        // s.Data, s.Count, a.Allocated
+        // s.Data, s.Count, a.Allocated. A field in memory is read alone, not with the whole value.
+        if base.Kind == .DynamicArray && v.Expr.Kind != .Ident && hasAddress(l, *v.Base) && hasAddress(l, v.Expr) {
+            return load(l, t, lowerAddr(l, *v.Base));
+        }
         x := lowerExpr(l, v.Expr);
         return extract(l, t, stringField(v), x);
     }
@@ -507,8 +510,8 @@ lowerAddr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
             v := cast(*Ast.Directive) n;
             if v.Name == "insert" {
                 nodes, _ := HM.get(l.Checked.Inserts, v);
-                l.Inserted += 1;
-                defer l.Inserted -= 1;
+                site := beginInsert(l, v, nodes);
+                defer endInsert(l, site);
                 return lowerAddr(l, nodes[0]);
             }
             run := Check.runDataOf(l.Checked, n);
@@ -549,6 +552,9 @@ lowerAddr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
                 data  = addrOfOperand(l, v.Expr);
                 count = intConst(base.Len);
                 if index.Kind == .ConstInt  needCheck = false;
+            } else if base.Kind == .Pointer {
+                data = lowerExpr(l, v.Expr);
+                needCheck = false;
             } else {
                 // A slice, dynamic array or string: index from its data pointer.
                 elem := ifx base.Kind == .Slice || base.Kind == .DynamicArray then base.Elem else Types.tU8;

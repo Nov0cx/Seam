@@ -360,10 +360,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 ### Compiler bugs found by the UI sketch
 
 - [x] Object cache: cost batches (`planParts`) had no `ProcNeeded`, `GlobalNeeded` and `GlobalDefined`, so `hashModule` failed a bounds check in a cached debug build on threads of a module with 512 to 1023 procedures (`seam run seam-sketch/examples/macros.sm`). With a cache, `planParts` now makes its plans with `makePlans`
-- [ ] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gives "undeclared name 'it'". The same loop outside the block works
-- [ ] `p[i]` on a pointer (`p: *u8`) type checks, but the code reads `p.*` and indexes it, and crashes. `(p + i).*` works. Decide if `p[i]` on a pointer is allowed; if not, make it an error
-- [ ] The `#run` cache gives a wrong result for a `#run` of type `Code`: with a warm cache, `run-many` (`#insert #run addCode(n)`) prints 1,001,728,382 and not 1,002,227,882. The cause is not known; the compiler before the speed work does the same
-- [ ] A module parameter of a type that is not supported (a struct constant such as `BACKING := HEAP`) gives no error: the importer sees none of the declarations of the module ("undeclared name")
+- [x] A `for` over a type with a `forExpansion`, inside the `Code` block of an `#expand` macro (`wrap { for list { use(it); } }`), gave "undeclared name 'it'". The backticked names of an expansion now get the hygiene of the code that has the call (`CallSites`), also for other macros in a block
+- [x] `p[i]` on a pointer is `(p + i).*`, without a bounds check
+- [x] The `#run` cache gave a wrong result for a `#run` of type `Code`: a `Code` value is a handle that is valid only in its check. A result that holds `Code` is not kept
+- [x] A module parameter of a type that is not supported (`BACKING := HEAP`) gives an error. A schema that waits for a declaration is read again, not kept
+- [x] `c.name` of a `#caller_scope` parameter finds the local declarations of a `Code` block (`wrap { y := 5; show(); }`, where `show` uses `c.y`)
 
 ### Improve `#run` speed
 
@@ -388,17 +389,21 @@ Bottlenecks (2026-12-16, `perf` on Linux with a release compiler with debug info
   - [x] Reuse the VM `Stack` and `Data` virtual arenas instead of reserving and releasing `4 GiB` + `64 GiB` of virtual memory per `#run`. Strings, globals, the initial bytes of the globals and the allocations are parts of one reservation, in a fixed address order, so the order of the blocks of a `#run` result does not depend on the OS
   - [x] Keep `#run` isolation by resetting mutable globals from an initial snapshot and keeping read-only string constants in place (`VM.begin`: all globals from `Machine.Initial`; the allocations are rewound; each run resolves its C functions again, so the `#run` record has the C functions that it calls)
   - [x] Replace the linear scan in `VM.regionOf` with binary search over sorted global and string address ranges so result serialization scales with module size
-- [x] Reduce per-call frame overhead and bytecode count in `compiler/modules/VM/` (`run-heavy`: `#run` time 35 percent less, `docs/benchmarks.md`):
-  - [x] No constant pool in the frame: constants are immediates of the instructions (`MovImm`, `StrConst`, the `Imm` compare-branches), and a block makes each constant once in a temporary
-  - [x] Zero only the slots that a call can read before a write (`ProcCode.ZeroOffset`, `ZeroSize`)
-  - [x] Compact frames: registers, temporaries and aggregate values share frame memory when they are not live at the same time (`compactFrame`, liveness of the blocks for values that cross blocks). A frame of at most 128 bytes stays as it is, because the analysis costs more than it gives there
+- [x] Reduce per-call frame overhead and bytecode count in `compiler/modules/VM/`:
+  - [x] No constants in the frame: a constant is an immediate of the instruction, or `MovImm` puts it into a register once for each block that needs it
+  - [x] Zero only the slots that a call can read before a write (`slotsToZero`) instead of the entire frame body
+  - [x] Compact frames (`compiler/modules/VM/frame.sm`): registers, temporaries and aggregate values that are not live at the same time share frame offsets. Stack slots keep their bytes, because code can hold their address
   - [x] Fold constant `FieldAddr` and `IndexAddr` offsets into `LoadU8..Load64` and `Store8..Store64`
-  - [x] A load or store of a whole slot names the slot instead of a copy, and a value that goes into a slot is made in it. Fused compare-and-branch (`BrLtS64`, `BrLeS64`, `BrEqI`, `BrNeI` and others) and `AddImm64`, `SubImm64`
-- [ ] Speed up VM dispatch and hot operations (`compiler/modules/VM/exec.sm`, `machine.sm`):
-  - [ ] Benchmark direct-threaded bytecode (pre-resolved handler pointers in the instruction stream) against the current table-indexed `#tail` dispatch and adopt the faster form
-  - [ ] Remove duplicate frame reads in `hStore8..hStore64` and keep hot VM state compact in handler arguments
-  - [ ] Add VM builtin fast paths for hot byte loops (`copyBytes`, `zeroBytes`, `compareBytes`)
-- [ ] Profile the `Core` formatter in the VM (`fnvText` in `run-heavy`: 4 µs for each `tprint`) and remove the most expensive steps
+  - [x] Coalesce redundant slot `Mov` instructions (a value is named in its slot or made in it; a `Mov` of a register to itself is removed), fused compare and branch (`BrLtS64`, `BrLeS64`, `BrEqI`, `BrNeI` and others, also with an immediate) and `AddImm64`, `SubImm64`
+- [x] Speed up VM dispatch and hot operations (`compiler/modules/VM/exec.sm`, `machine.sm`):
+  - [x] Direct-threaded bytecode: `threadCode` replaces each opcode by the 32-bit distance of its handler from `handlerBase`. It is faster than the table-indexed `#tail` dispatch, and not slower than 64-bit handler pointers in the instruction stream, which need one more word for each instruction (`docs/benchmarks.md`, "Direct-threaded VM dispatch")
+  - [x] One read of the address in `hStore8..hStore64`. The slow paths of the hot handlers are `#tail` calls, so the fast paths have no stack frame, and the hot fields of `Machine` are together. `Budget` stays in `Machine`: a VM without the step count is not faster, so a handler argument for it cannot help
+  - [x] VM builtins for `copyBytes`, `copyMemory`, `zeroBytes` and `zeroMemory`. There is no `compareBytes` procedure in `Memory`: the string compares (`EqStr`, `NeStr`, `LtStr`, `LeStr`) read 8 bytes at a time
+- [x] Profile the `Core` formatter in the VM (`fnvText` in `run-heavy`) and remove the most expensive steps. The formatter runs 361 VM instructions for each `tprint`, before 649 (`docs/benchmarks.md`, "`Core` formatter in the VM"):
+  - [x] `builderAppendBytes` and `builderToString` copy with `copyBytes`, which is a VM builtin, not with a byte loop
+  - [x] `appendU64` and `appendPointer` write the digits from the end of the buffer and append them in one call, not in one call for each digit
+  - [x] A read of one field of a dynamic array in memory (`b.Buffer.Count`) loads the field, not the 40 bytes of the array (`Lower.lowerSelector`)
+  - [x] `formatToBuilder` compares a character with an immediate. `readSignedInt` and `readUnsignedInt` test the size 8 first
 
 ## Stage F: Language phase 6 and standard modules
 

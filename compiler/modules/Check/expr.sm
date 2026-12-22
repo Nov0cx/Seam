@@ -178,6 +178,26 @@ inCompileTimeCode :: (c: *Checker) -> bool {
     return c.CompileTimeSig || (c.ProcInfo != null && (c.ProcInfo.IsRun || c.ProcInfo.CompileTime));
 }
 
+// Looks up a name of inserted code or of a macro body from scope from: declarations with its key,
+// backtick declarations in enclosing macro scopes between from and home, an implicit loop variable, then
+// home. exp is the expansion of from. Also gives the scope that can still get the name, and true when
+// the result comes from home.
+lookupHygienic :: (c: *Checker, from: *Scope, exp: *Expansion, name: string, key: string, home: *Scope) -> LookupResult, *Scope, bool {
+    res := lookup(c, from, key);
+    if res.Entity != null || res.Ambiguous  return res, from, false;
+    if isExpansionCallerScope(exp, home) {
+        sc := from;
+        for sc != null && sc != home {
+            ent, ok := HM.get(sc.Entities, name);
+            if ok  return .{ Entity = ent }, from, false;
+            sc = sc.Parent;
+        }
+    }
+    res = lookup(c, from, name);
+    if res.Entity != null && res.Entity.Implicit  return res, from, false;
+    return lookup(c, home, name), home, true;
+}
+
 checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
     if id.Name == "_" {
         checkError(c, id.Span, "'_' cannot be used as a value");
@@ -189,34 +209,7 @@ checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
     if HM.count(c.Hygiene) > 0 {
         h, marked := HM.get(c.Hygiene, id);
         if marked {
-            // A name of inserted Code: declarations of its insertion, backtick declarations in
-            // enclosing macro scopes between c.Scope and h.Home, an implicit loop variable, then
-            // the scope of its #code.
-            home := hygieneHome(c, h);
-            res = lookup(c, c.Scope, h.Key);
-            if res.Entity == null && !res.Ambiguous {
-                if isExpansionCallerScope(c.Expansion, home) {
-                    sc := c.Scope;
-                    for sc != null && sc != home {
-                        ent, ok := HM.get(sc.Entities, id.Name);
-                        if ok {
-                            res = .{ Entity = ent };
-                            break;
-                        }
-                        sc = sc.Parent;
-                    }
-                }
-            }
-            if res.Entity == null && !res.Ambiguous {
-                r := lookup(c, c.Scope, id.Name);
-                if r.Entity != null && r.Entity.Implicit {
-                    res = r;
-                } else {
-                    scope = home;
-                    fromHome = true;
-                    res = lookup(c, scope, id.Name);
-                }
-            }
+            res, scope, fromHome = lookupHygienic(c, c.Scope, c.Expansion, id.Name, h.Key, hygieneHome(c, h));
         } else {
             res = lookup(c, scope, id.Name);
         }
@@ -938,7 +931,8 @@ checkIndexInner :: (c: *Checker, idx: *Ast.Index, wantAddr: bool) -> Operand {
     if u.Kind == .String || u.Kind == .UntypedString {
         return .{ Mode = .Value, Type = Types.tU8 };
     }
-    if u.Kind == .Pointer && u.Elem != Types.tVoid {
+    if u.Kind == .Pointer && u.Elem != Types.tVoid && !Types.isTypeValue(base.Type) {
+        if !checkOpaqueUse(c, u.Elem, idx.Span)  return invalidOp();
         return .{ Mode = .Var, Type = u.Elem };
     }
     checkError(c, idx.Span, "cannot index value of type %", typeName(base.Type));

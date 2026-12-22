@@ -1,8 +1,8 @@
 // Register bytecode VM for #run and the test suite (Apache 2.0 license, see LICENSE).
 // Each procedure is lowered from Seam IR to a flat bytecode array on its first use.
 //
-// A frame is one block of host memory: the registers (8 bytes each), then the aggregate values and
-// the stack slots. Every operand is a byte offset in the frame, so a register, an aggregate value and
+// A frame is one block of host memory: the registers (8 bytes each), then the stack slots and the
+// aggregate values. Registers and aggregate values that are not live at the same time share bytes. Every operand is a byte offset in the frame, so a register, an aggregate value and
 // a slot are all read the same way. A constant is an immediate in the instruction, or MovImm puts it
 // into a register. A register
 // holds a scalar zero-extended from its width: integers, bools, pointers, procedure values and the
@@ -19,6 +19,7 @@ Strings :: #import "Strings";
 HM      :: #import "HashMap"(impl = "SwissSWAR");
 
 #load "lower.sm";
+#load "frame.sm";
 #load "print.sm";
 #load "machine.sm";
 #load "exec.sm";
@@ -162,6 +163,8 @@ Builtin :: enum u32 {
     TempMark;   // Memory.tempMark
     TempRewind; // Memory.tempRewind
     TempReset;  // Memory.resetTemporaryStorage, Memory.releaseThreadTemporaryStorage
+    CopyBytes;  // Memory.copyBytes, Memory.copyMemory: the ranges can overlap
+    ZeroBytes;  // Memory.zeroBytes, Memory.zeroMemory
 }
 
 // No frame offset: the value has no bytes.
@@ -183,7 +186,7 @@ PCSpan :: struct {
 // The bytecode of one procedure.
 ProcCode :: struct {
     Proc:         *IR.Proc;
-    Code:         [] u32;
+    Code:         [] u32;       // threaded in a Machine (threadCode)
     RegCount:     u32;
     FrameSize:    u32;          // a multiple of FrameAlign
     ZeroOffset:   u32;          // the frame bytes that a call zeroes
@@ -203,6 +206,7 @@ Program :: struct #no_copy {
     Arena:       Arena;
     Alloc:       Allocator;
     Module:      *IR.Module;
+    Handlers:    *Handler;       // by Op, for threadCode; null keeps the opcodes, for procCodeToString
     Code:        [..] *ProcCode; // by IR.ProcRef; null until procCode lowers the procedure
     GlobalAddrs: [..] u64;       // the address of each global
     StringAddrs: [..] u64;       // the address of the bytes of each string constant
@@ -233,6 +237,7 @@ procCode :: (prog: *Program, ref: IR.ProcRef) -> *ProcCode {
     p := prog.Module.Procs[i];
     if IR.isForeign(p)  return null;
     pc = lowerProc(prog, p);
+    if prog.Handlers != null  threadCode(prog.Handlers, pc.Code);
     prog.Code[i] = pc;
     return pc;
 }
@@ -246,6 +251,8 @@ builtinOf :: (p: *IR.Proc) -> Builtin, bool {
         case "Memory.tempRewind";             return .TempRewind, true;
         case "Memory.resetTemporaryStorage";  return .TempReset, true;
         case "Memory.releaseThreadTemporaryStorage";  return .TempReset, true;
+        case "Memory.copyBytes", "Memory.copyMemory";  return .CopyBytes, true;
+        case "Memory.zeroBytes", "Memory.zeroMemory";  return .ZeroBytes, true;
     }
     return .HeapAlloc, false;
 }

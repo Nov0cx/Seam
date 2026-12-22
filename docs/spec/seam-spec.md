@@ -237,6 +237,8 @@ Binary operators are left-associative.
 
 Indexing an array, slice, or string checks `0 <= i && i < count` at runtime in debug builds and the interpreter, trapping on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks on a procedure, block, or statement in all modes.
 
+On a pointer `p: *T`, `p[i]` is `(p + i).*` and `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed.
+
 On a fixed array `[N] T`, `a.Count` is a compile-time constant `N` if `a` has no side effects; otherwise `a` is evaluated and `a.Count` yields `N` as `s64`.
 
 ### Built-in Expression Forms
@@ -406,7 +408,7 @@ Standard allocators in `modules/Prelude/Memory`:
 - Constant results are baked into the binary as constants or relocated global data.
 - `#compile_time` marks procedures that exist only during compilation and cannot be called at runtime.
 - `#assert cond;` evaluates `cond` at compile time and fails compilation if false.
-- `#caller_location` evaluates to the `SourceCodeLocation` of the call site.
+- `#caller_location` evaluates to the `SourceCodeLocation` of the call site. A call in `Code` that a macro gets from its caller has its own location.
 
 ### Reflection
 

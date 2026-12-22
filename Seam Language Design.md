@@ -222,7 +222,7 @@ The compiler keeps object files and `#run` results in a cache directory (`seam-c
 | Entry | Key | Kept when |
 | --- | --- | --- |
 | Object file | The Lowered IR that the backend reads for the object file: the procedures that it defines, the declarations of the procedures and globals that it uses, the debug types and line numbers, the target, the build options and the LLVM version | Always |
-| `#run` result | The Seam IR of the `#run`, its result type and the contents of the compiler executable. The entry keeps the declared inputs (see "Compile-time tooling") with a hash of their values. A hit needs the same values | No `#foreign` call, no `Compiler` procedure other than the declared inputs, not `#modify`, and the result is a scalar, a string or memory without pointers |
+| `#run` result | The Seam IR of the `#run`, its result type and the contents of the compiler executable. The entry keeps the declared inputs (see "Compile-time tooling") with a hash of their values. A hit needs the same values | No `#foreign` call, no `Compiler` procedure other than the declared inputs, not `#modify`, and the result is a scalar, a string or memory without pointers and without `Code` |
 
 - A debug build of a module with 1024 or more procedures makes one object file for each source file. A change in a file builds again the object file of that file, and the object files that use a changed declaration.
 - Symbols do not depend on the order of the procedures and globals: a global has the name of its declaration (a TypeInfo global the name of its type), with a suffix only when the name is used again. The constants of an object file have no names.
@@ -490,6 +490,8 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 **Zero initialization.** A variable without a value is zero: a local `x: T;`, a global `g: T;`, the fields and elements that a compound literal does not give, and `#add_context` fields without a default. Struct field defaults are written after the zero. Every byte is zero, also the padding. A declaration in a loop is zero again on each iteration. There is no syntax for a variable without initialization.
 
 **Array `.Count` and bounds checks.** On a fixed array `[N] T`, `a.Count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.Count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
+
+**Pointer index.** On a pointer `p: *T`, `p[i]` is `(p + i).*`: a variable that can be read, written and used with `*`. `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed.
 
 **Strings.** A `string` is immutable. Indexing `s[i]` returns a `u8` value; `s[i] = b` and `*s[i]` are compile errors. The fields `s.Data` and `s.Count` are read-only values; assigning to them or taking their address is a compile error. String literals live in read-only memory, and writing to string literal memory through a pointer traps in the interpreter and in compiled builds. Ordinary code builds strings with `StringBuilder`. At low-level boundaries, `cast(string) bytes` converts `[] u8` or `[..] u8` to `string` without copying (from a pointer and length, slice first: `cast(string) ptr[0..<count]`), and `cast([] u8) s` views the bytes of a `string` as `[] u8`. Slicing `s[lo..<hi]` returns a `string`.
 
@@ -1151,7 +1153,7 @@ TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseT
 
 **`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*TypeInfo` of the type, so `cast(*TypeInfo) T` has no cost and gives the same pointer as `typeInfo(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*TypeInfo`. `cast(Type)` of a `*TypeInfo` gives the `Type` back. A comparison of two type names is a constant. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pickHandleType();`. A `$T: Type` parameter stays a compile-time type.
 
-**`#caller_location`.** `#caller_location` has the built-in type `SourceCodeLocation`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. Anywhere else, it gives the location of the directive.
+**`#caller_location`.** `#caller_location` has the built-in type `SourceCodeLocation`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. A call that an `#expand` macro makes gives the location of the macro call. A call in `Code` that the caller gives to the macro (a trailing block) is code of the caller, so it gives its own location, also when the macro gives the `Code` to another macro. Anywhere else, it gives the location of the directive.
 
 ```
 SourceCodeLocation :: struct { FullyPathedFilename: string; LineNumber: s64; CharacterNumber: s64; }
@@ -1516,7 +1518,7 @@ main :: () {
 }
 ```
 
-- `c.name` resolves `name` directly in the scope bound to `c`, for reading, assigning or taking its address (`*c.value`). There is no implicit chaining across outer macros: each `#caller_scope` parameter looks up only in its own bound scope (for a macro caller, the scopes of its expansion and its declaration scope; for a normal procedure caller, its full lexical scope, file scope included).
+- `c.name` resolves `name` directly in the scope bound to `c`, for reading, assigning or taking its address (`*c.value`). There is no implicit chaining across outer macros: each `#caller_scope` parameter looks up only in its own bound scope (for a macro caller, the scopes of its expansion and its declaration scope; for a normal procedure caller, its full lexical scope, file scope included). For a call in a `Code` block, `c.name` resolves as `name` written in the block.
 - An `#expand` macro can declare any number of `#caller_scope` parameters. Passing a `#caller_scope` parameter to another `#expand` macro binds the callee's parameter to that same scope; omitting an argument binds the callee's parameter to the immediate caller's scope.
 - `#caller_scope` is allowed only as the type of a parameter on an `#expand` macro, and cannot have a default value. It is compile-time only: `c` can only be used as `c.name` or passed to a `#caller_scope` parameter, and cannot be stored in a variable or used with `sizeOf`.
 
@@ -1755,6 +1757,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
+| Pointer index | `p[i]` on `p: *T` is `(p + i).*`, as in Jai, without a bounds check (decided 2026-12-22) |
 | Zero-size types | A struct without fields has size 0; `sizeOf(void)` is 0 |
 | Zero initialization | Every variable without a value is zero, padding included, then gets its field defaults; no syntax for a variable without initialization |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
@@ -1792,7 +1795,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Note representation | Notes are not declared; `Note { Name; Args: [] NoteArg }`, `NoteArg { Name; Value: Any }`; arguments are constant expressions |
 | `#modify` | Runs at each call after inference; polymorph names are variables; returns `bool` or `bool, string`; assignments rewrite the instance arguments; a rejected overload candidate does not match |
 | `Type` values | `Type` is a value type represented as `*TypeInfo`; `==`, `!=` and casts to and from `*TypeInfo` only; a `#run` with a `Type` result gives a type |
-| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
+| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; a call in `Code` that a macro gets has its own location, not that of the macro call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `tempCString` | In the `Memory` module, because it needs temp storage |

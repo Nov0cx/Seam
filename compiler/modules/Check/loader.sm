@@ -633,6 +633,30 @@ handleLoad :: (c: *Checker, d: *Ast.Directive, mod: *Module, queue: *[..] Pendin
     arrayAdd(queue, PendingFile.{ File = loaded, IsEntry = false });
 }
 
+// The diagnostics before a schema is read.
+SchemaDiags :: struct {
+    Saved:  *Diag.Diagnostics;
+    Count:  s64;
+    Errors: s64;
+}
+
+// Sends the diagnostics of a schema to c.OutDiags: a schema is read once, also when the task of the
+// import yields later.
+beginSchema :: (c: *Checker) -> SchemaDiags {
+    sd := SchemaDiags.{ Saved = c.Diags, Count = c.OutDiags.List.Count, Errors = c.OutDiags.ErrorCount };
+    c.Diags = c.OutDiags;
+    return sd;
+}
+
+// Returns false when the schema waits for a declaration, such as the default value of a parameter.
+// The schema is not complete then: the next run of the task reads it again and reports its errors.
+endSchema :: (c: *Checker, sd: SchemaDiags) -> bool {
+    c.Diags = sd.Saved;
+    if !c.Yielded  return true;
+    Diag.truncate(c.OutDiags, sd.Count, sd.Errors);
+    return false;
+}
+
 extractModuleSchema :: (c: *Checker, entryFile: *Source.SourceFile, root: *Ast.File) -> ModuleSchema {
     saved := c.Ctx;
     defer c.Ctx = saved;
@@ -741,6 +765,12 @@ checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: []
                 arrayAdd(params, mp);
                 continue;
             }
+            // A constant of a struct or array type is a value, not a .Const operand.
+            if (op.Mode == .Value || op.Mode == .Var) && !Types.isUntyped(op.Type) && !isConstParamType(op.Type) {
+                checkError(c, f.DefaultValue.Span, "module parameter '%' of type % is not supported yet", f.Name.Name, typeName(op.Type));
+                arrayAdd(params, mp);
+                continue;
+            }
             if op.Mode != .Const {
                 checkError(c, f.DefaultValue.Span, "the default value of a module parameter must be a constant");
                 arrayAdd(params, mp);
@@ -781,10 +811,10 @@ checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: []
             mp.Type = pt;
             if f.DefaultValue != null {
                 op := checkExpr(c, f.DefaultValue, pt);
-                if op.Mode != .Invalid {
+                if op.Mode != .Invalid && pt.Kind != .Invalid {
                     if op.Mode != .Const {
                         checkError(c, f.DefaultValue.Span, "the default value of a module parameter must be a constant");
-                    } else if pt.Kind != .Invalid && convert(c, *op, pt, f.DefaultValue) {
+                    } else if convert(c, *op, pt, f.DefaultValue) {
                         mp.HasDefault = true;
                         mp.DefaultVal = op.Value;
                     }
@@ -828,11 +858,10 @@ resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
     schema, hasSchema := HM.get(c.ModuleSchemas, canon);
     firstRoot: *Ast.File;
     if !hasSchema {
-        savedDiags := c.Diags;
-        c.Diags = c.OutDiags;
+        sd := beginSchema(c);
         firstRoot = parseFileForCheck(c, entryFile);
         schema = extractModuleSchema(c, entryFile, firstRoot);
-        c.Diags = savedDiags;
+        if !endSchema(c, sd)  return null;
         HM.set(c.ModuleSchemas, canon, schema);
     }
 

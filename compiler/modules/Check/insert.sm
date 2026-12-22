@@ -53,6 +53,28 @@ Hygiene :: struct {
     Code: CodeHandle; // when non-zero, Home follows c.Out.Codes[Code - 1].Home across re-checks
 }
 
+// The hygiene of the code that a call or a 'for' statement is written in. The backticked names of its
+// expansion get it.
+CallSite :: struct {
+    Mark:    s64;
+    Home:    *Scope;
+    Code:    CodeHandle; // as in Hygiene
+    InMacro: bool;       // written in the body of a macro
+}
+
+isCallSiteNode :: (n: *Ast.Node) -> bool {
+    return n.Kind == .Call || n.Kind == .For;
+}
+
+// The call site of the call n, or false when its code has no hygiene. A call without a site in an
+// expansion is code of the macro.
+callSiteOf :: (c: *Checker, n: *Ast.Node) -> CallSite, bool {
+    site, ok := HM.get(c.CallSites, n);
+    if ok  return site, true;
+    if c.Expansion == null  return .{}, false;
+    return .{ Mark = c.Expansion.Mark, Home = c.Expansion.Info.Scope, InMacro = true }, true;
+}
+
 hygieneHome :: (c: *Checker, h: Hygiene) -> *Scope {
     idx := cast(s64) h.Code;
     if idx > 0 && idx <= c.Out.Codes.Count {
@@ -96,12 +118,13 @@ checkCodeVar :: (c: *Checker, e: *Entity) {
     }
 }
 
-// A clone hook that keeps the hygiene of inserted names, or null when there is none.
+// A clone hook that keeps the hygiene of inserted names and calls, or null when there is none.
 hygieneHook :: (c: *Checker) -> *Ast.CloneHook {
-    if HM.count(c.Hygiene) == 0  return null;
+    if HM.count(c.Hygiene) == 0 && HM.count(c.CallSites) == 0  return null;
     hook := new(Ast.CloneHook, TEMP);
-    hook.Ident = copyHygiene;
-    hook.Data  = cast(*void) c;
+    hook.Ident  = copyHygiene;
+    hook.Cloned = copyCallSite;
+    hook.Data   = cast(*void) c;
     return hook;
 }
 
@@ -109,6 +132,18 @@ copyHygiene :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     c := cast(*Checker) data;
     h, ok := HM.get(c.Hygiene, original);
     if ok && !leaveDraft(c)  HM.set(c.Hygiene, clone, h);
+}
+
+copyCallSite :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+    if !isCallSiteNode(original)  return;
+    c := cast(*Checker) data;
+    site, ok := HM.get(c.CallSites, original);
+    if ok && !leaveDraft(c)  HM.set(c.CallSites, clone, site);
+}
+
+// Gives clone, a changed copy of a node of Code, the call site of original.
+sessionCopyCallSite :: (s: *Session, original: *Ast.Node, clone: *Ast.Node) {
+    copyCallSite(cast(*void) s.Checker, original, clone);
 }
 
 // Checks the code of a TypedCode argument in a new scope of the call.
@@ -149,10 +184,21 @@ recordNodeType :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     if ok && t != null  HM.set(c.NodeTypes, original, t);
 }
 
-copyNodeType :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+// Gives a node of inserted code the type of its original and, for a call or a 'for', its call site.
+markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     m := cast(*Materializer) data;
-    t, ok := HM.get(m.C.NodeTypes, original);
-    if ok  HM.set(m.C.NodeTypes, clone, t);
+    c := m.C;
+    t, ok := HM.get(c.NodeTypes, original);
+    if ok  HM.set(c.NodeTypes, clone, t);
+    if !isCallSiteNode(original)  return;
+    site, hasSite := HM.get(c.CallSites, original);
+    if m.Template.IsTree {
+        if !hasSite  return;
+        site.Mark = m.Mark;
+    } else if !hasSite {
+        site = .{ Mark = m.Mark, Home = m.Template.Home, Code = m.TemplateHandle };
+    }
+    HM.set(c.CallSites, clone, site);
 }
 
 // The type of a node of TypedCode, or null.
@@ -333,7 +379,7 @@ materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0) -> [] *Ast.Node, bool
     hook := Ast.CloneHook.{
         Replace = spliceNode,
         Ident   = markIdent,
-        Cloned  = copyNodeType,
+        Cloned  = markNode,
         Data    = cast(*void) *m,
     };
     if t.IsTree {
@@ -687,6 +733,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
             t := ifx cast(s64) q.Template != 0 then c.Out.Codes[cast(s64) q.Template - 1] else q;
             if t.HasReturnExp {
                 HM.set(c.InsertReturnExps, d, t.ReturnExp);
+                HM.set(c.Out.InsertOrigins, d, t.ReturnExp);
             }
             if t.HasLoopTarget {
                 hasLoopTarget = true;

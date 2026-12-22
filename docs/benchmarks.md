@@ -192,25 +192,87 @@ Notes:
 - The wall times of this host change much from run to run (`before`, `run-many`: 1,150 to 2,066 ms). The `#run` times are stable.
 - `run-heavy` does not change. The VM runs the same bytecode.
 
-## `#run` with smaller frames and fewer instructions
+## Compact VM frames
 
-The VM changes of "Reduce per-call frame overhead and bytecode count" (`docs/plan.md`): offsets folded into loads and stores, fused compare-and-branch, immediates instead of a constant pool, slots named instead of copied, zeroing of only the slots that a call can read before a write, and compact frames.
+Registers and aggregate values that are not live at the same time share frame offsets (`compiler/modules/VM/frame.sm`).
 
-- Host: Windows 10 x64, AMD Ryzen 5 2600X, LLVM 23.1.4. The host of the table above
-- Compilers: release builds of `c1bf369` (`before`) and of this change (`after`), `-jobs 1 -no-cache`, 5 interleaved runs. `#run`: the `#run` time of `-timings`, range of the runs
-- The programs of both compilers give the same output
+- Host: Linux x64, Intel Core i5-6500, LLVM 23.1.8. Not the host of the tables above
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), `-jobs 1 -no-cache`, median of 7 runs (`run-heavy`: 15)
+- The programs of both compilers give the same output, and both compilers build the same bytes of the release compiler
 
 | Workload | Compiler | Wall (ms) | `#run` (ms) |
 | --- | --- | ---: | ---: |
-| `run-many` | before | 583 to 730 | 25 to 29 |
-| `run-many` | after | 587 to 698 | 24 to 29 |
-| `run-heavy` | before | 1,088 to 1,124 | 988 to 1,024 |
-| `run-heavy` | after | 752 to 766 | 651 to 664 |
+| `run-many` | before | 712.5 | 20.9 |
+| `run-many` | after | 710.2 | 24.2 |
+| `run-heavy` | before | 605.3 | 477.2 |
+| `run-heavy` | after | 605.6 | 476.9 |
 
 Notes:
 
-- `run-heavy`: the `#run` time is 35 percent less. The bytecode has fewer instructions, and the frames of the hot procedures are smaller (in the unit tests, the loop of `sum` has 6 instructions instead of 13 and its frame 72 bytes instead of 208).
-- `run-many`: the `#run` time does not change. Its procedures are small, so the lowering does not compact their frames.
+- The frames of the procedures in `compiler/tests/vm_tests.sm` are 60 to 75 percent smaller (`sum`: 208 to 72 bytes, `conv`: 408 to 104 bytes).
+- `run-heavy` does not change: its hot frames were already in the L1 cache.
+- `run-many`: the layout adds about 3 ms to the lowering to bytecode.
+- A recursion with a depth of 900 and a struct parameter is about 4 percent faster (220 to 212 ms). The runs differ by more than that.
+
+## Direct-threaded VM dispatch
+
+The opcode word of an instruction is the distance to its handler, the fast paths of the handlers have no stack frame, and the VM runs the byte procedures of `Memory` itself (`docs/plan.md`, "Speed up VM dispatch and hot operations").
+
+- Host: Linux x64, Intel Core i5-6500, LLVM 23.1.8
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), `-jobs 1 -no-cache`, median of 7 runs (`run-heavy`: 15)
+- The programs of both compilers give the same output, and both compilers build the same bytes of the release compiler
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 745.3 | 24.6 |
+| `run-many` | after | 742.7 | 25.7 |
+| `run-heavy` | before | 617.6 | 486.4 |
+| `run-heavy` | after | 565.3 | 436.0 |
+
+The dispatch forms, with the `#run` time of each part of `run-heavy` in a program of its own (other sizes for `sieveCount`, `fib` and `mandelbrot`), minimum of 9 runs in ms. `Table`, `Pointer` and `Distance` have the same handlers without stack frames; `Distance` is this change and also has the byte builtins and the new field order:
+
+| Part | Before | Table | Pointer (64-bit) | Distance (32-bit) |
+| --- | ---: | ---: | ---: | ---: |
+| `sieveCount(4000000)` | 220.8 | 218.1 | 189.6 | 197.5 |
+| `fib(29)` | 39.8 | 36.2 | 35.7 | 37.6 |
+| `sortChecksum(200000)` | 136.6 | 129.3 | 125.9 | 124.9 |
+| `mandelbrot(250, 200)` | 91.5 | 91.4 | 83.0 | 76.9 |
+| `fnvText(100000)` | 158.7 | 146.0 | 140.3 | 135.5 |
+| 2,000 copies, zeroes and compares of up to 4 KiB | 11.2 | 11.1 | 9.1 | 0.8 |
+
+Notes:
+
+- The medians of the runs differ by up to 5 percent from one measurement to the next. The difference between `Pointer` and `Distance` is not larger than that, except for `mandelbrot`.
+- Before, `copyBytes` and `zeroBytes` were C calls through libffi, and `copyMemory` and `zeroMemory` byte loops in the VM. A `#run` that calls them has no C call now, so its result can be in the `#run` cache.
+
+## `Core` formatter in the VM
+
+The formatter copies with `copyBytes` and appends the digits of a number in one call, and a read of one field of a dynamic array does not load the whole array (`docs/plan.md`, "Improve `#run` speed").
+
+- Host: Linux x64, Intel Core i5-6500, LLVM 23.1.8
+- Compilers: release builds of the commit before (`before`) and of this change (`after`), each with its own `modules/`, `-jobs 1 -no-cache`, the runs of both alternate. Median of 7 runs (`run-heavy`: 15, `fnvText`: 11)
+- The programs of both compilers give the same output. Stage 3 and stage 4 of the release compiler have the same bytes
+
+| Workload | Compiler | Wall (ms) | `#run` (ms) |
+| --- | --- | ---: | ---: |
+| `run-many` | before | 704.6 | 25.0 |
+| `run-many` | after | 710.8 | 23.8 |
+| `run-heavy` | before | 523.9 | 422.6 |
+| `run-heavy` | after | 495.8 | 390.4 |
+| `fnvText(100000)` | before | 235.6 | 136.7 |
+| `fnvText(100000)` | after | 194.2 | 96.7 |
+
+VM instructions of `fnvText(100000)` in millions, from a compiler that counts each dispatch:
+
+| Part | Before | After |
+| --- | ---: | ---: |
+| `tprint` and `builderAppend` | 64.9 | 36.1 |
+| `fnvText` (the calls and the hash loop) | 11.5 | 11.5 |
+
+Notes:
+
+- `run-many` does not change: the difference of the wall time is in the noise.
+- Before, `builderAppendBytes` was 30 percent of the formatter, `appendU64` with its `builderAppendByte` calls 31 percent and the scan of the format string 17 percent.
 
 ## Reproducing
 

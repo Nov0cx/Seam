@@ -4,9 +4,11 @@ MAX_EXPANSION_DEPTH :: 64;
 
 // The lexical scope bound to one #caller_scope parameter of an expansion.
 CallerScope :: struct {
-    Scope: *Scope;     // lexical scope at the call site that bound this parameter
-    Owner: *Expansion; // expansion that made that call, or null for a non-macro caller
-    Name:  string;     // name of the macro whose call bound this scope
+    Scope:   *Scope;     // lexical scope at the call site that bound this parameter
+    Owner:   *Expansion; // expansion that made that call, or null for a non-macro caller
+    Site:    CallSite;   // of that call, when HasSite
+    HasSite: bool;       // that call is in an expansion or in inserted code
+    Name:    string;     // name of the macro whose call bound this scope
 }
 
 // The expansion of one call of an #expand procedure.
@@ -247,6 +249,8 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         return invalidOp();
     }
 
+    forStmt, _ := HM.get(c.ForExpansionCalls, v);
+    site, hasSite := callSiteOf(c, ifx forStmt != null then *forStmt.Base else *v.Base);
     exp, hasExp := outGet(c.Out.Expansions, c.Base.Expansions, v);
     if !hasExp || exp == null || exp.Info != info {
         exp = new(Expansion, c.OutAlloc);
@@ -254,15 +258,15 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         exp.Info = info;
         c.Marks += 1;
         exp.Mark = c.Marks;
-        forStmt, _ := HM.get(c.ForExpansionCalls, v);
         mc := MacroCopy.{
             C       = c,
             Mark    = exp.Mark,
             Home    = info.Scope,
-            Outer   = c.Expansion,
+            Site    = site,
+            HasSite = hasSite,
             ForStmt = forStmt,
         };
-        hook := Ast.CloneHook.{ Ident = markMacroIdent, Data = cast(*void) *mc };
+        hook := Ast.CloneHook.{ Ident = markMacroIdent, Cloned = markMacroNode, Data = cast(*void) *mc };
         exp.Body = Ast.cloneNodes(info.Lit.Body.Stmts, c.OutAlloc, *hook);
         for n: exp.Body {
             if n != null  HM.set(c.Out.NodeFiles, n, info.File);
@@ -312,9 +316,11 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             }
             if !bound {
                 HM.set(exp.CallerScopes, e, CallerScope.{
-                    Scope = exp.Caller,
-                    Owner = exp.Parent,
-                    Name  = exp.Name,
+                    Scope   = exp.Caller,
+                    Owner   = exp.Parent,
+                    Site    = site,
+                    HasSite = hasSite,
+                    Name    = exp.Name,
                 });
             }
         } else if Types.isCode(e.Type) {
@@ -386,13 +392,20 @@ MacroCopy :: struct {
     C:       *Checker;
     Mark:    s64;
     Home:    *Scope;
-    Outer:   *Expansion; // the expansion that has the call, or null
-    ForStmt: *Ast.For;   // non-null when expanding forExpansion
+    Site:    CallSite; // of the call, when HasSite
+    HasSite: bool;     // the call is in an expansion or in inserted code
+    ForStmt: *Ast.For; // non-null when expanding forExpansion
+}
+
+markMacroNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+    if !isCallSiteNode(original)  return;
+    m := cast(*MacroCopy) data;
+    HM.set(m.C.CallSites, clone, CallSite.{ Mark = m.Mark, Home = m.Home, InMacro = true });
 }
 
 // A name of a macro body without backtick resolves in the scope of the macro. A backticked name
-// resolves at the call: in the code of the caller, which has the hygiene of the outer expansion
-// when the call is in one.
+// resolves at the call and has the hygiene of the code of the call. The loop variables of a 'for' over
+// a custom type are the names of the 'for', with their hygiene, or implicit names.
 markMacroIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     m := cast(*MacroCopy) data;
     c := m.C;
@@ -402,24 +415,20 @@ markMacroIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
         return;
     }
     clone.Backtick = false;
-    if m.ForStmt != null {
-        if clone.Name == "it" {
-            if m.ForStmt.Names.Count >= 1 {
-                clone.Name = m.ForStmt.Names[0].Name;
-            } else {
-                HM.set(c.ImplicitIdents, clone, true);
-            }
-        } else if clone.Name == "itIndex" {
-            if m.ForStmt.Names.Count >= 2 {
-                clone.Name = m.ForStmt.Names[1].Name;
-            } else {
-                HM.set(c.ImplicitIdents, clone, true);
-            }
+    if m.ForStmt != null && (clone.Name == "it" || clone.Name == "itIndex") {
+        i := ifx clone.Name == "it" then 0 else 1;
+        if i < m.ForStmt.Names.Count {
+            clone.Name = m.ForStmt.Names[i].Name;
+            copyHygiene(cast(*void) c, m.ForStmt.Names[i], clone);
+            return;
         }
+        HM.set(c.ImplicitIdents, clone, true);
+        // Inserted code finds an implicit loop variable by its plain name (checkIdent).
+        if m.HasSite && !m.Site.InMacro  return;
     }
-    if m.Outer != null {
-        key := Strings.clone(tprint("%`%", clone.Name, m.Outer.Mark), c.OutAlloc);
-        HM.set(c.Hygiene, clone, Hygiene.{ Key = key, Home = m.Outer.Info.Scope });
+    if m.HasSite {
+        key := Strings.clone(tprint("%`%", clone.Name, m.Site.Mark), c.OutAlloc);
+        HM.set(c.Hygiene, clone, Hygiene.{ Key = key, Home = m.Site.Home, Code = m.Site.Code });
     }
 }
 
@@ -555,15 +564,20 @@ checkCallerScopeMember :: (c: *Checker, v: *Ast.Selector, field: *Ast.Ident) -> 
     return resolveEntityOperand(c, e, field, field.Span);
 }
 
-// Direct lookup of name in one CallerScope binding (no implicit chaining).
-// For a macro caller, searches its expansion scopes and its declaration scope.
-// For a non-macro caller, searches its full lexical scope.
+// Direct lookup of name in one CallerScope binding (no implicit chaining): as a name written at the
+// call. A macro caller searches its expansion scopes and its declaration scope, a caller without hygiene
+// its full lexical scope. Also gives the scope that can still get the name.
 lookupCallerScope :: (c: *Checker, cs: CallerScope, name: string) -> *Entity, *Scope {
-    if cs.Owner == null {
-        return lookup(c, cs.Scope, name).Entity, cs.Scope;
+    if !cs.HasSite  return lookup(c, cs.Scope, name).Entity, cs.Scope;
+    home := hygieneHome(c, Hygiene.{ Home = cs.Site.Home, Code = cs.Site.Code });
+    key  := tprint("%`%", name, cs.Site.Mark);
+    if cs.Site.InMacro {
+        e := lookup(c, cs.Scope, key).Entity;
+        if e != null  return e, null;
+        return lookup(c, home, name).Entity, home;
     }
-    key := tprint("%`%", name, cs.Owner.Mark);
-    r := lookup(c, cs.Scope, key);
-    if r.Entity != null  return r.Entity, null;
-    return lookup(c, cs.Owner.Info.Scope, name).Entity, cs.Owner.Info.Scope;
+    r, scope, fromHome := lookupHygienic(c, cs.Scope, cs.Owner, name, key, home);
+    // A local variable of the procedure around the '#code' is not a variable of this procedure.
+    if fromHome && r.Entity != null && r.Entity.Owner != null && (c.ProcInfo == null || r.Entity.Owner != c.ProcInfo.Lit)  return null, null;
+    return r.Entity, scope;
 }
