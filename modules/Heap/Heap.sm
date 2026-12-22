@@ -8,8 +8,19 @@
 // Allocation and free on the own thread take no lock. A free from another thread pushes the block on
 // an atomic list of the owning heap; the owner takes the list at its next allocation.
 //
-// @Incomplete: the heap of a finished thread stays allocated and is not given to another thread.
-// @Incomplete: empty pages and segments are not given back to the OS.
+// An empty page gives its slices back to its segment. The slices stay committed for PURGE_DELAY_MS,
+// then a page event of the heap (a new page or an empty page) decommits them. A segment with no pages
+// goes back to the OS at the same time. heapCollect does this at once.
+//
+// When a thread ends, its heap gives its empty memory back to the OS and goes to a list. The next new
+// thread takes a heap from the list before it makes a new one. Blocks of the heap stay valid.
+//
+// CHECKS = true finds a double free and a free of a block that is not in use (not for large blocks).
+
+#module_parameters(
+    CHECKS         := false,  // stop the program on a double free
+    PURGE_DELAY_MS := 100     // the time that empty slices stay committed
+);
 
 HEAP_NATIVE :: Allocator.{ nativeHeapProc, null };
 
@@ -33,7 +44,8 @@ nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *voi
 // memory or the alignment is too large.
 heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
     padding := ifx alignment > HEAP_MIN_ALIGN then alignment - HEAP_MIN_ALIGN else 0;
-    need := size + padding;
+    // An aligned address is inside the block also for size 0.
+    need := (ifx size > 0 then size else 1) + padding;
     if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
     heap := currentHeap;
     if #unlikely heap == null  heap = threadHeapInit();
@@ -55,10 +67,11 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
         return heapAllocateBlock(size, alignment);
     }
     page.Used += 1;
+    #if CHECKS { (cast(*FreeNode) block).Check = 0; }
     p := block;
     if padding > 0 {
         p = cast(*u8) alignForward(cast(u64) block, cast(u64) alignment);
-        page.HasAligned = true;
+        if !page.HasAligned  atomicStore(*page.HasAligned, true, .Relaxed);
     }
     if zero  zeroBytes(p, size);
     return p;
@@ -72,12 +85,13 @@ heapFreeBlock :: (memory: *void) {
         return;
     }
     heap := segment.Heap;
+    page := pageOf(segment, memory);
+    block := cast(*FreeNode) blockStart(page, memory);
+    #if CHECKS { checkFree(page, block); }
     if #likely heap == currentHeap {
-        page := pageOf(segment, memory);
-        freeLocal(heap, page, blockStart(page, memory));
+        freeLocal(heap, page, block);
         return;
     }
-    block := cast(*FreeNode) blockStart(pageOf(segment, memory), memory);
     head := atomicLoad(*heap.RemoteFree, .Relaxed);
     for true {
         block.Next = head;
@@ -111,6 +125,27 @@ heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *
     return p;
 }
 
+// Takes the blocks that other threads freed, then gives the empty pages and segments of the heap of
+// this thread back to the OS without the delay.
+heapCollect :: () {
+    heap := currentHeap;
+    if heap == null  return;
+    collectRemoteFrees(heap);
+    purge(heap, heapMilliseconds(), true);
+}
+
+HeapStats :: struct {
+    Committed: s64;  // committed bytes of the segments, with empty slices that wait for the delay
+    Segments:  s64;
+}
+
+// The memory of the heap of this thread. Large blocks are not in a heap.
+heapStatistics :: () -> HeapStats {
+    heap := currentHeap;
+    if heap == null  return .{};
+    return .{ heap.Committed, heap.SegmentCount };
+}
+
 HEAP_SEGMENT_SIZE :: 4 * MiB;
 HEAP_SLICE_SIZE   :: 64 * KiB;
 HEAP_SLICE_COUNT  :: 64;
@@ -139,12 +174,14 @@ sizeClass :: (size: s64) -> s64 {
 #scope_file
 
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
+OSClock :: #import "Clock"(impl = "OS");
 #import "Thread";
 
 SegmentKind :: enum u8 { Pages; Large; }
 
 FreeNode :: struct {
-    Next: *FreeNode;
+    Next:  *FreeNode;
+    Check: u64;       // CHECKS: freeCheck of the block while it is free
 }
 
 // The blocks of one size class in a run of slices.
@@ -164,7 +201,7 @@ HeapPage :: struct {
     HasAligned: bool;           // a block can start before the address that was given out
 }
 
-// The header in slice 0 of a segment. A large segment uses only the fields up to Size.
+// The header in slice 0 of a segment. A large segment uses only the fields up to Committed.
 HeapSegment :: struct {
     Kind:        SegmentKind;
     Heap:        *ThreadHeap;
@@ -173,30 +210,107 @@ HeapSegment :: struct {
     Committed:   u64;           // large segment: committed bytes from the segment start
     Next:        *HeapSegment;  // in the segment list of the heap
     FreeSlices:  u64;           // bit i: slice i is not in a page
-    DirtySlices: u64;           // bit i: slice i was in a page, so its bytes are not zero
+    DirtySlices: u64;           // bit i: slice i is committed and was in a page, so it is not zero
+    Retired:     u64;           // bit i: slice i is free and committed, and waits for the delay
+    RetiredAt:   u64;           // the time of the last page that went to Retired, in milliseconds
     SliceStart:  [HEAP_SLICE_COUNT] u8;  // the first slice of the page of each slice
     Pages:       [HEAP_SLICE_COUNT] HeapPage;  // at the first slice of each page
 }
 
 // The heap of one thread. Only its thread reads and writes it, except RemoteFree.
 ThreadHeap :: struct {
-    RemoteFree: *FreeNode;  // blocks freed by other threads
-    Pages:      [HEAP_CLASS_COUNT] *HeapPage;  // the pages of each size class with space first
-    Segments:   *HeapSegment;
+    RemoteFree:    *FreeNode;  // blocks freed by other threads
+    Padding:       [56] u8;    // RemoteFree has its own cache line
+    Pages:         [HEAP_CLASS_COUNT] *HeapPage;  // the pages of each size class with space first
+    Segments:      *HeapSegment;
+    NextAbandoned: *ThreadHeap;  // in the list of heaps without a thread
+    PurgeAt:       u64;          // the time of the next purge, 0 when no slices wait
+    Committed:     s64;
+    SegmentCount:  s64;
 }
+
+PAGE_SLICES :: ~cast(u64) 1;  // the slices of a segment after the header
+PURGE_DELAY :: cast(u64) PURGE_DELAY_MS;
 
 // The offset of the block of a large segment when the alignment is not larger.
 LARGE_HEADER :: 4096;
 
 currentHeap: *ThreadHeap #thread_local;
 
+abandoned:     *ThreadHeap;  // heaps of threads that ended
+abandonedLock: Mutex;
+exitKeyOnce:   Once;
+exitKey:       u64;          // FLS index on Windows, pthread_key_t on POSIX
+
 threadHeapInit :: () -> *ThreadHeap {
-    size := alignForward(sizeOf(ThreadHeap), OSMem.PAGE_SIZE);
-    reserved := alignForward(size, OSMem.RESERVE_GRANULE);
-    heap := cast(*ThreadHeap) OSMem.reserve(reserved);
-    if #unlikely heap == null || !OSMem.commit(heap, size)  heapPanic("the OS gave no memory for a thread heap");
+    mutexLock(*abandonedLock);
+    heap := abandoned;
+    if heap != null  abandoned = heap.NextAbandoned;
+    mutexUnlock(*abandonedLock);
+    if heap == null {
+        size := alignForward(sizeOf(ThreadHeap), OSMem.PAGE_SIZE);
+        reserved := alignForward(size, OSMem.RESERVE_GRANULE);
+        heap = cast(*ThreadHeap) OSMem.reserve(reserved);
+        if #unlikely heap == null || !OSMem.commit(heap, size)  heapPanic("the OS gave no memory for a thread heap");
+    }
+    heap.NextAbandoned = null;
     currentHeap = heap;
+    once(*exitKeyOnce, createExitKey, null);
+    setExitValue(heap);
     return heap;
+}
+
+// The thread of the heap ends. The OS calls it through the exit key.
+heapThreadExit :: (heap: *ThreadHeap) {
+    collectRemoteFrees(heap);
+    purge(heap, heapMilliseconds(), true);
+    currentHeap = null;
+    mutexLock(*abandonedLock);
+    heap.NextAbandoned = abandoned;
+    abandoned = heap;
+    mutexUnlock(*abandonedLock);
+}
+
+ExitCallback :: #type (data: *void) #c_call;
+
+threadExitCallback :: (data: *void) #c_call {
+    ctx: Context;
+    push_context ctx {
+        heapThreadExit(cast(*ThreadHeap) data);
+    }
+}
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+
+    FlsAlloc       :: (callback: ExitCallback) -> u32 #foreign KERNEL32;
+    FlsSetValue    :: (index: u32, value: *void) -> s32 #foreign KERNEL32;
+
+    createExitKey :: (data: *void) #no_warnings("unused_param") {
+        exitKey = FlsAlloc(threadExitCallback);
+    }
+
+    setExitValue :: (heap: *ThreadHeap) {
+        FlsSetValue(cast(u32) exitKey, heap);
+    }
+} else {
+    LIBC :: #system_library "libc";
+
+    // pthread_key_t is 4 bytes on Linux and 8 bytes on macOS; exitKey has 8 and starts at zero.
+    pthread_key_create  :: (key: *u64, destructor: ExitCallback) -> s32 #foreign LIBC;
+    pthread_setspecific :: (key: u64, value: *void) -> s32 #foreign LIBC;
+
+    createExitKey :: (data: *void) #no_warnings("unused_param") {
+        pthread_key_create(*exitKey, threadExitCallback);
+    }
+
+    setExitValue :: (heap: *ThreadHeap) {
+        pthread_setspecific(exitKey, heap);
+    }
+}
+
+heapMilliseconds :: () -> u64 {
+    return cast(u64) (OSClock.now() / 1_000_000);
 }
 
 // Moves the blocks that other threads freed to their pages.
@@ -205,20 +319,54 @@ collectRemoteFrees :: (heap: *ThreadHeap) {
     for block != null {
         next := block.Next;
         segment := segmentOf(block);
-        freeLocal(heap, pageOf(segment, block), cast(*u8) block);
+        freeLocal(heap, pageOf(segment, block), block);
         block = next;
     }
 }
 
-freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *u8) {
-    b := cast(*FreeNode) block;
-    b.Next = page.Free;
-    page.Free = b;
+freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *FreeNode) {
+    block.Next = page.Free;
+    page.Free = block;
     page.Used -= 1;
     if !page.InList {
         listPush(heap, page);
     } else if page.Used == 0 && (page.Previous != null || page.Next != null) {
-        retirePage(heap, page);
+        now := heapMilliseconds();
+        retirePage(heap, page, now);
+        if now >= heap.PurgeAt  purge(heap, now, false);
+    }
+}
+
+#if CHECKS {
+    freeCheck :: (block: *FreeNode) -> u64 {
+        return cast(u64) block ^ 0x5EA3_F7EE_DB10_C4ED;
+    }
+
+    checkFree :: (page: *HeapPage, block: *FreeNode) {
+        if page.Slices == 0  heapCheckFailed("free of a block that is not in use");
+        if block.Check == freeCheck(block)  heapCheckFailed("double free");
+        if page.Used <= 0  heapCheckFailed("free of a block that is not in use");
+        block.Check = freeCheck(block);
+    }
+
+    // Stops the program with the location of the free call.
+    heapCheckFailed :: (message: string) #cold {
+        loc := context.AllocLocation;
+        if loc.FullyPathedFilename.Count > 0 {
+            memoryWriteStderr(loc.FullyPathedFilename);
+            memoryWriteStderr(":");
+            buf: [24] u8;
+            i := 24;
+            n := loc.LineNumber;
+            for n > 0 || i == 24 {
+                i -= 1;
+                buf[i] = cast(u8) (48 + n % 10);
+                n /= 10;
+            }
+            memoryWriteStderr(cast(string) buf[i..<24]);
+            memoryWriteStderr(": ");
+        }
+        heapPanic(message);
     }
 }
 
@@ -241,6 +389,10 @@ pageWithSpace :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
 }
 
 newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
+    if heap.PurgeAt != 0 {
+        now := heapMilliseconds();
+        if now >= heap.PurgeAt  purge(heap, now, false);
+    }
     blockSize := heapClassSize(class);
     slices := ifx blockSize <= HEAP_SMALL_MAX then 1 else HEAP_MEDIUM_SLICES;
     segment := heap.Segments;
@@ -261,9 +413,11 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     if dirty != mask {
         // @Speed: commits all slices of the page, also those that are committed.
         if #unlikely !OSMem.commit(start, cast(u64) (slices * HEAP_SLICE_SIZE))  return null;
+        heap.Committed += sliceCount(mask & ~dirty) * HEAP_SLICE_SIZE;
     }
     segment.FreeSlices &= ~mask;
     segment.DirtySlices |= mask;
+    segment.Retired &= ~mask;
     for i: first..<first + slices  segment.SliceStart[i] = cast(u8) first;
     page := *segment.Pages[first];
     page.* = .{};
@@ -278,14 +432,70 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     return page;
 }
 
-// Gives the slices of an empty page back to its segment. They stay committed.
-retirePage :: (heap: *ThreadHeap, page: *HeapPage) {
+// Gives the slices of an empty page back to its segment. They stay committed until a purge after the
+// delay.
+retirePage :: (heap: *ThreadHeap, page: *HeapPage, now: u64) {
     listRemove(heap, page);
     segment := segmentOf(page);
     first := (cast(u64) page.Start - cast(u64) segment) / HEAP_SLICE_SIZE;
     mask := (((cast(u64) 1) << cast(u64) page.Slices) - 1) << first;
     segment.FreeSlices |= mask;
+    segment.Retired |= mask;
+    segment.RetiredAt = now;
     page.Slices = 0;
+    if heap.PurgeAt == 0  heap.PurgeAt = now + PURGE_DELAY;
+}
+
+// Retires the empty pages, decommits the retired slices that waited for the delay (all with force)
+// and releases the segments without pages.
+purge :: (heap: *ThreadHeap, now: u64, force: bool) {
+    for class: 0..<HEAP_CLASS_COUNT {
+        page := heap.Pages[class];
+        for page != null {
+            next := page.Next;
+            if page.Used == 0  retirePage(heap, page, now);
+            page = next;
+        }
+    }
+    waiting := false;
+    link := *heap.Segments;
+    for link.* != null {
+        segment := link.*;
+        if segment.Retired != 0 && (force || now - segment.RetiredAt >= PURGE_DELAY) {
+            decommitSlices(heap, segment, segment.Retired);
+            segment.Retired = 0;
+        }
+        if segment.FreeSlices == PAGE_SLICES && segment.Retired == 0 {
+            link.* = segment.Next;
+            heap.Committed -= cast(s64) segmentHeaderSize() + sliceCount(segment.DirtySlices) * HEAP_SLICE_SIZE;
+            heap.SegmentCount -= 1;
+            OSMem.release(segment.ReserveBase, segment.ReserveSize);
+            continue;
+        }
+        if segment.Retired != 0  waiting = true;
+        link = *segment.Next;
+    }
+    heap.PurgeAt = ifx waiting then now + PURGE_DELAY else 0;
+}
+
+// Decommits each run of slices in mask.
+decommitSlices :: (heap: *ThreadHeap, segment: *HeapSegment, mask: u64) {
+    i := 1;
+    for i < HEAP_SLICE_COUNT {
+        if (mask >> cast(u64) i) & 1 == 0 {
+            i += 1;
+            continue;
+        }
+        first := i;
+        for i < HEAP_SLICE_COUNT && (mask >> cast(u64) i) & 1 != 0  i += 1;
+        OSMem.decommit(cast(*u8) segment + first * HEAP_SLICE_SIZE, cast(u64) ((i - first) * HEAP_SLICE_SIZE));
+    }
+    segment.DirtySlices &= ~mask;
+    heap.Committed -= sliceCount(mask) * HEAP_SLICE_SIZE;
+}
+
+segmentHeaderSize :: () -> u64 {
+    return alignForward(sizeOf(HeapSegment), OSMem.PAGE_SIZE);
 }
 
 newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
@@ -293,7 +503,7 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     base := OSMem.reserve(reserveSize);
     if #unlikely base == null  return null;
     segment := cast(*HeapSegment) alignForward(cast(u64) base, HEAP_SEGMENT_SIZE);
-    if #unlikely !OSMem.commit(segment, alignForward(sizeOf(HeapSegment), OSMem.PAGE_SIZE)) {
+    if #unlikely !OSMem.commit(segment, segmentHeaderSize()) {
         OSMem.release(base, reserveSize);
         return null;
     }
@@ -301,9 +511,11 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     segment.Heap = heap;
     segment.ReserveBase = base;
     segment.ReserveSize = reserveSize;
-    segment.FreeSlices = ~cast(u64) 1;
+    segment.FreeSlices = PAGE_SLICES;
     segment.Next = heap.Segments;
     heap.Segments = segment;
+    heap.Committed += cast(s64) segmentHeaderSize();
+    heap.SegmentCount += 1;
     return segment;
 }
 
@@ -348,9 +560,9 @@ pageOf :: (segment: *HeapSegment, memory: *void) -> *HeapPage {
     return *segment.Pages[segment.SliceStart[slice]];
 }
 
-// The start of the block that holds memory.
+// The start of the block that holds memory. Other threads call it for a free.
 blockStart :: (page: *HeapPage, memory: *void) -> *u8 {
-    if #likely !page.HasAligned  return cast(*u8) memory;
+    if #likely !atomicLoad(*page.HasAligned, .Relaxed)  return cast(*u8) memory;
     offset := cast(s64) (cast(u64) memory - cast(u64) page.Start);
     return page.Start + (offset / page.BlockSize) * page.BlockSize;
 }
@@ -385,6 +597,17 @@ findSlices :: (free: u64, count: s64) -> s64 {
         }
     }
     return -1;
+}
+
+// @Speed: needs a population count intrinsic.
+sliceCount :: (mask: u64) -> s64 {
+    n := 0;
+    m := mask;
+    for m != 0 {
+        m &= m - 1;
+        n += 1;
+    }
+    return n;
 }
 
 // @Speed: needs a count-leading-zeros intrinsic.

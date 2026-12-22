@@ -46,6 +46,29 @@ freeAll :: (data: *void) {
     for blocks.*  free(it, allocator = HEAP_NATIVE);
 }
 
+// A thread holds 1 MiB of blocks and ends. The next thread takes its heap with the blocks, frees them
+// on its own heap and gives the memory back.
+Handover :: struct {
+    Blocks:   [16384] *u8;
+    Adopted:  bool;
+    Released: bool;
+}
+
+holdBlocks :: (data: *void) {
+    h := cast(*Handover) data;
+    for * h.Blocks  it.* = cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+}
+
+takeHeap :: (data: *void) {
+    h := cast(*Handover) data;
+    p := alloc(64, allocator = HEAP_NATIVE);
+    h.Adopted = heapStatistics().Committed > MiB;
+    for h.Blocks  free(it, allocator = HEAP_NATIVE);
+    free(p, allocator = HEAP_NATIVE);
+    heapCollect();
+    h.Released = heapStatistics().Committed == 0;
+}
+
 main :: () {
     // 4096 blocks of 64 bytes fill 4 pages. Another thread frees them; the main thread collects them
     // at its next allocation and gives out the same blocks.
@@ -88,9 +111,18 @@ main :: () {
     free(mine, allocator = HEAP_NATIVE);
     free(again, allocator = HEAP_NATIVE);
     for w: work  free(w);
+
+    h := new(Handover);
+    threadStart(*t, holdBlocks, h);
+    threadJoin(*t);
+    threadStart(*t, takeHeap, h);
+    threadJoin(*t);
+    print("adopted % released %\n", h.Adopted, h.Released);
+    free(h);
 }
 
 /* expected
 reused 4096
 bad 0 mine 9
+adopted true released true
 */
