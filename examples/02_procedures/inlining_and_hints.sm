@@ -1,0 +1,60 @@
+// Forced inlining, guaranteed tail calls, and branch and cold hints.
+//
+// Run: seam run examples/02_procedures/inlining_and_hints.sm
+
+#import "Core";
+
+// "#force_inline" puts the body into each caller, also in debug builds.
+// Unlike a C macro, it is still a procedure: each argument is evaluated
+// one time, and its locals do not leak into the caller.
+lengthSquared :: (x: f32, y: f32) -> f32 #force_inline {
+    return x * x + y * y;
+}
+
+calls := 0;
+nextValue :: () -> f32 { calls += 1; return 3; }
+
+// "return #tail f(x)" is a guaranteed tail call: f uses the stack frame of
+// the caller, so this recursion does not grow the stack. In C the compiler
+// may do it; in Seam it is a compile error when it is not possible.
+countDown :: (n: s64, total: s64) -> s64 {
+    if n == 0  return total;
+    return #tail countDown(n - 1, total + n);
+}
+
+// "#cold" says that the procedure runs rarely, for example on an error.
+// The optimizer moves it out of the hot path. A branch that calls a cold
+// procedure is unlikely without a hint.
+reportBadValue :: (value: s64) #cold {
+    print("bad value: %\n", value);
+}
+
+process :: (values: [] s64) -> s64 {
+    sum := 0;
+    for values {
+        // #likely and #unlikely are hints for the optimizer. They never
+        // change what the program does.
+        if #unlikely it < 0 {
+            reportBadValue(it);
+            continue;
+        }
+        sum += it;
+    }
+    return sum;
+}
+
+main :: () {
+    // nextValue runs one time, not two times as in a C macro "x * x".
+    l := lengthSquared(nextValue(), 4);
+    print("length squared %, nextValue ran % time\n", l, calls);
+
+    // "#force_inline" before a call inlines only that call.
+    m := #force_inline lengthSquared(1, 1);
+    print("inlined call: %\n", m);
+
+    // One million recursive calls with no stack growth.
+    print("1 + 2 + ... + 1000000 = %\n", countDown(1_000_000, 0));
+
+    values := [5] s64.[1, 2, -3, 4, 5];
+    print("sum of the valid values: %\n", process(values[0..<5]));
+}

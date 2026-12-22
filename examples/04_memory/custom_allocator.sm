@@ -1,0 +1,84 @@
+// Writing your own allocator: a pool of fixed-size blocks.
+//
+// Run: seam run examples/04_memory/custom_allocator.sm
+
+#import "Core";
+
+// An allocator is one procedure that gets a mode:
+//     Allocate, Resize, Free, FreeAll, Mark, Rewind, Caps
+// and a data pointer to its state. Any code that takes an Allocator (new,
+// newArray, dynamic arrays, the standard modules) then uses the pool.
+
+Pool :: struct {
+    Memory:    [] u8;
+    BlockSize: s64;
+    FreeList:  *FreeBlock;
+    Used:      s64;
+}
+
+// A free block holds the link to the next free block in its own bytes.
+FreeBlock :: struct {
+    Next: *FreeBlock;
+}
+
+poolInit :: (p: *Pool, blockSize: s64, count: s64, backing := context.Allocator) {
+    p.BlockSize = ifx blockSize > sizeOf(FreeBlock) then blockSize else sizeOf(FreeBlock);
+    p.Memory = newArray(p.BlockSize * count, u8, allocator = backing);
+    for < i: 0..<count {
+        block := cast(*FreeBlock) (p.Memory.Data + i * p.BlockSize);
+        block.Next = p.FreeList;
+        p.FreeList = block;
+    }
+}
+
+poolAllocator :: (p: *Pool) -> Allocator {
+    return .{poolProc, p};
+}
+
+poolProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void
+#no_warnings("unused_param") {
+    p := cast(*Pool) data;
+    if mode == {
+        case .Allocate;
+            if size > p.BlockSize || p.FreeList == null  return null;
+            block := p.FreeList;
+            p.FreeList = block.Next;
+            p.Used += 1;
+            zeroMemory(block, p.BlockSize);     // allocators give zeroed memory
+            return block;
+        case .Free;
+            if oldMemory == null  return null;
+            block := cast(*FreeBlock) oldMemory;
+            block.Next = p.FreeList;
+            p.FreeList = block;
+            p.Used -= 1;
+            return null;
+        case .Caps;
+            // Caps returns the flags as a pointer value.
+            return cast(*void) cast(u64) (AllocatorCaps.Free | .StableAddresses);
+    }
+    return null;    // Resize, FreeAll, Mark and Rewind are not supported
+}
+
+Bullet :: struct {
+    X, Y:   f32;
+    Speed:  f32 = 12;
+}
+
+main :: () {
+    pool: Pool;
+    poolInit(*pool, sizeOf(Bullet), 64);
+    defer free(pool.Memory.Data);
+
+    withAllocator(poolAllocator(*pool)) {
+        a := new(Bullet);
+        b := new(Bullet);
+        print("two bullets, % blocks in use, speed %\n", pool.Used, a.Speed);
+        free(a);
+        c := new(Bullet);                     // reuses the block of a
+        print("reused the block: %, in use: %\n", c == a, pool.Used);
+        free(b);
+        free(c);
+    }
+    print("caps: %, in use at the end: %\n", caps(poolAllocator(*pool)), pool.Used);
+}

@@ -1,0 +1,59 @@
+// The tracking allocator: find leaks and the line that allocated them.
+//
+// Run: seam run examples/04_memory/leak_tracking.sm
+
+#import "Core";
+
+// A TrackingAllocator wraps another allocator. It records each live block
+// with the source location of the call (file and line) and reports the
+// blocks that were never freed. A debug build can install it for the whole
+// program; the Seam compiler does this in its own debug builds.
+
+Node :: struct {
+    Value: s64;
+    Next:  *Node;
+}
+
+buildList :: (count: s64) -> *Node {
+    head: *Node;
+    for 0..<count {
+        n := new(Node);       // the tracker records this line
+        n.Value = it;
+        n.Next = head;
+        head = n;
+    }
+    return head;
+}
+
+// Frees all nodes but the last one: a bug.
+freeListWithBug :: (head: *Node) {
+    for head != null && head.Next != null {
+        next := head.Next;
+        free(head);
+        head = next;
+    }
+}
+
+main :: () {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);                  // wraps context.Allocator (HEAP)
+
+    withAllocator(trackingAllocator(*tracker)) {
+        list := buildList(5);
+        freeListWithBug(list);
+    }
+
+    print("live blocks: %, live bytes: %\n", tracker.Count, tracker.Total);
+
+    // Each live block knows where it came from.
+    b := tracker.First;
+    for b != null {
+        print("leak of % bytes from line %\n", b.Size, b.Location.LineNumber);
+        b = b.Next;
+    }
+
+    // trackingReport writes the same list to stderr and returns the count.
+    // A program can fail its test run when the count is not 0.
+    leaks := trackingReport(*tracker);
+    print("trackingReport found % leak\n", leaks);
+}

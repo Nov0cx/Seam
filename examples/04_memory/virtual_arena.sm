@@ -1,0 +1,48 @@
+// Virtual arena: reserve a large address range, commit pages on demand.
+//
+// Run: seam run examples/04_memory/virtual_arena.sm
+
+#import "Core";
+
+// A virtual arena reserves address space (for example 1 GiB) at the start,
+// but it uses physical memory only for the pages that it gives out. It
+// grows in place and never moves, so a pointer into it stays valid for the
+// life of the arena. A dynamic array in it can grow without a copy.
+//
+// The page operations come from the OSMemory interface (VirtualAlloc on
+// Windows, mmap on Linux). The virtual arena is itself a user of Seam
+// interfaces (see 07_interfaces).
+
+Entity :: struct {
+    ID:     u32;
+    Parent: *Entity;
+}
+
+main :: () {
+    va: VirtualArena;
+    if !virtualArenaInit(*va, reserve = 1 * GiB, commitStep = 64 * KiB) {
+        print("cannot reserve address space\n");
+        return;
+    }
+    defer virtualArenaRelease(*va);          // one call gives all pages back
+    print("reserved 1 GiB, committed % bytes\n", va.Committed);
+
+    // A dynamic array that grows in the virtual arena. Set the allocator
+    // before the first growth.
+    entities: [..] Entity;
+    entities.Allocator = virtualArenaAllocator(*va);
+
+    root := arrayAdd(*entities);
+    root.ID = 1;
+    for i: 2..=100_000 {
+        e := arrayAdd(*entities);
+        e.ID = cast(u32) i;
+        e.Parent = root;                     // root stays valid while the array grows
+    }
+
+    // The array grew from 1 to 100000 elements, and the first element did
+    // not move.
+    print("% entities, root still at the start: %\n", entities.Count, root == *entities[0]);
+    print("the last parent is root: %\n", entities[entities.Count - 1].Parent.ID == 1);
+    print("committed now: % KiB\n", va.Committed / KiB);
+}

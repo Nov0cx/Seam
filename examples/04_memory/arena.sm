@@ -1,0 +1,59 @@
+// Arenas: allocate many objects with one lifetime, free them in one call.
+//
+// Run: seam run examples/04_memory/arena.sm
+
+#import "Core";
+
+// An arena takes memory in large chunks and gives it out from the front.
+// Allocation is a pointer increment. There is no free for one object: the
+// whole arena is freed at once. This fits data with one lifetime, such as a
+// level, a request or a compiler phase. The code needs no free calls and has
+// no leaks or use-after-free of single objects.
+
+Token :: struct {
+    Text: string;
+    Line: s32;
+}
+
+// Splits text into words. The result and all its memory come from
+// context.Allocator, so the caller decides where they go.
+tokenize :: (text: string) -> [..] Token {
+    tokens: [..] Token;
+    start := 0;
+    line: s32 = 1;
+    for i: 0..=text.Count {
+        atEnd := i == text.Count;
+        if atEnd || text[i] == " "[0] || text[i] == "\n"[0] {
+            if i > start  arrayAdd(*tokens, Token.{Text = text[start..<i], Line = line});
+            start = i + 1;
+            if !atEnd && text[i] == "\n"[0]  line += 1;
+        }
+    }
+    return tokens;
+}
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, chunkSize = 4 * KiB);   // takes chunks from context.Allocator
+    defer arenaFree(*arena);                  // gives back all chunks
+
+    withAllocator(arenaAllocator(*arena)) {
+        // Every allocation in this block, also inside tokenize and arrayAdd,
+        // comes from the arena.
+        tokens := tokenize("let x = 1\nlet y = x + 2\nprint y");
+        print("% tokens, the last is '%' on line %\n", tokens.Count, tokens[tokens.Count - 1].Text, tokens[tokens.Count - 1].Line);
+
+        // A mark saves the position. A rewind frees everything after it, for
+        // example a failed attempt.
+        mark := arenaMark(*arena);
+        scratch := newArray(1000, u8);
+        scratch[0] = 1;
+        arenaRewind(*arena, mark);
+        print("scratch dropped, tokens still valid: '%'\n", tokens[0].Text);
+    }
+
+    // arenaReset frees all objects but keeps the chunks for the next use,
+    // for example the next level or the next frame.
+    arenaReset(*arena);
+    print("arena reset\n");
+}

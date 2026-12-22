@@ -1,0 +1,68 @@
+// The implicit context: per-call state that every procedure gets for free.
+//
+// Run: seam run examples/04_memory/context.sm
+
+#import "Core";
+
+// Every Seam procedure gets a hidden pointer to a Context struct. It holds
+// the allocator, the temporary storage, the logger, the thread index and
+// any field that a module adds. A caller changes the context, and every
+// procedure that it calls, at any depth, sees the change. In C this needs
+// a global variable or an extra parameter on every function.
+
+// Any module can add a field. A field without a default is zero.
+#add_context Indent: s32 = 0;
+#add_context RequestID: u64;
+
+logLine :: (message: string) {
+    for 0..<context.Indent  print("  ");
+    print("[request %] %\n", context.RequestID, message);
+}
+
+// A procedure that changes a context field for its callees and restores it
+// with defer. Writes go through the pointer, so the callees see them.
+parseSection :: (name: string) {
+    logLine(tprint("section %", name));
+    context.Indent += 1;
+    defer context.Indent -= 1;
+    logLine("key = value");
+    logLine("other = 2");
+}
+
+handleRequest :: (id: u64) {
+    context.RequestID = id;
+    logLine("start");
+    parseSection("window");
+    parseSection("audio");
+    logLine("end");
+}
+
+// A C callback has no context: a "#c_call" procedure does not get the
+// hidden pointer. push_context gives it one again (see 10_c_interop).
+savedContext: Context;
+
+onEventFromC :: (code: s32) #c_call {
+    push_context savedContext {
+        logLine(tprint("C event %", code));
+    }
+}
+
+main :: () {
+    handleRequest(17);
+
+    // push_context runs a block with another context. Here a copy with a
+    // different request ID; the outer context does not change.
+    other := context;
+    other.RequestID = 99;
+    push_context other {
+        logLine("inside push_context");
+    }
+    logLine("after push_context");
+
+    savedContext = context;
+    onEventFromC(5);
+
+    // The main thread has index 0. Each new thread gets its own copy of the
+    // context and the next index (see 11_concurrency).
+    print("thread index: %\n", context.ThreadIndex);
+}
