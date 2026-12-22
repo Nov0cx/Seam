@@ -1,0 +1,66 @@
+// suite: llvm-only
+// suite: linux
+// Heap module and fork: another thread takes and abandons heaps (under the lock of the abandoned
+// heaps) while the main thread forks. In each child a new thread takes a heap and allocates.
+
+#import "Core";
+#import "Heap";
+#import "Thread";
+
+FORKS :: 200;
+
+starterThread: Thread;
+childThread: Thread;
+stop: bool;
+
+shortLived :: (data: *void) #no_warnings("unused_param") {
+    p := alloc(100, allocator = HEAP_NATIVE);
+    free(p, allocator = HEAP_NATIVE);
+}
+
+starter :: (data: *void) #no_warnings("unused_param") {
+    t: Thread;
+    for !atomicLoad(*stop) {
+        threadStart(*t, shortLived, null);
+        threadJoin(*t);
+    }
+}
+
+childOk: bool;
+
+childWork :: (data: *void) #no_warnings("unused_param") {
+    p := cast(*u8) alloc(1000, allocator = HEAP_NATIVE);
+    childOk = p != null && p[999] == 0;
+    free(p, allocator = HEAP_NATIVE);
+}
+
+main :: () {
+    threadStart(*starterThread, starter, null);
+    failed := 0;
+    for 0..<FORKS {
+        pid := fork();
+        if pid == 0 {
+            // A child that blocks ends by the alarm.
+            alarm(5);
+            threadStart(*childThread, childWork, null);
+            threadJoin(*childThread);
+            _exit(ifx childOk then 0 else 1);
+        }
+        status: s32;
+        waitpid(pid, *status, 0);
+        if status != 0  failed += 1;
+    }
+    atomicStore(*stop, true);
+    threadJoin(*starterThread);
+    print("failed %\n", failed);
+}
+
+LIBC :: #system_library "libc";
+fork    :: () -> s32 #foreign LIBC;
+waitpid :: (pid: s32, status: *s32, options: s32) -> s32 #foreign LIBC;
+alarm   :: (seconds: u32) -> u32 #foreign LIBC;
+_exit   :: (code: s32) #foreign LIBC;
+
+/* expected
+failed 0
+*/
