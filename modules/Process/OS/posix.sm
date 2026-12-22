@@ -98,6 +98,47 @@ currentId :: () -> s64 {
     return cast(s64) cGetpid();
 }
 
+#if OS == .MacOS {
+    arguments :: (allocator := context.Allocator) -> [] string {
+        count := cNSGetArgc().*;
+        argv  := cNSGetArgv().*;
+        out := newArray(cast(s64) count, string, allocator);
+        for i: 0..<cast(s64) count {
+            arg := (argv + i).*;
+            n: s64 = 0;
+            for (arg + n).* != 0  n += 1;
+            out[i] = cast(string) arg[0..<n];
+        }
+        return out;
+    }
+} else {
+    // Linux: the arguments are in /proc/self/cmdline, each with a 0 byte after it.
+    arguments :: (allocator := context.Allocator) -> [] string {
+        fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY);
+        if fd < 0  return .[];
+        defer cClose(fd);
+
+        raw: [..] u8;
+        raw.Allocator = allocator;
+        chunk: [1024] u8;
+        for true {
+            n := cRead(fd, *chunk[0], 1024);
+            if n <= 0  break;
+            for i: 0..<n  arrayAdd(*raw, chunk[i]);
+        }
+
+        out: [..] string;
+        out.Allocator = allocator;
+        start: s64 = 0;
+        for i: 0..<raw.Count {
+            if raw[i] != 0  continue;
+            arrayAdd(*out, cast(string) raw[start..<i]);
+            start = i + 1;
+        }
+        return out;
+    }
+}
+
 #scope_file
 
 LIBC :: #system_library "libc";
@@ -118,6 +159,10 @@ cExecvp  :: (file: *u8, argv: **u8) -> s32 #foreign LIBC "execvp";
 cWaitpid :: (pid: s32, status: *s32, options: s32) -> s32 #foreign LIBC "waitpid";
 cExit    :: (code: s32) #foreign LIBC "_exit";
 cGetpid  :: () -> s32 #foreign LIBC "getpid";
+#if OS == .MacOS {
+    cNSGetArgc :: () -> *s32 #foreign LIBC "_NSGetArgc";
+    cNSGetArgv :: () -> ***u8 #foreign LIBC "_NSGetArgv";
+}
 
 failureText :: (program: string, allocator: Allocator) -> string {
     return aprint(allocator, "cannot run '%'", program);

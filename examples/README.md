@@ -149,7 +149,7 @@ seam build examples/10_build/Build.sm - test
 | `utf8.sm` | UTF-8 code points |
 | `hash_map.sm` | The HashMap module |
 | `math.sm` | Vectors, matrices, quaternions |
-| `command_line.sm` | Command-line parsing from a struct |
+| `command_line.sm` | The arguments of the process, command-line parsing from a struct |
 | `files.sm` | The FileSystem module |
 | `time_random_process.sm` | Clock, Random, Process |
 | `network.sm` | TCP with the Net module, on the OS and in memory |

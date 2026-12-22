@@ -22,6 +22,7 @@ Strings :: #import "Strings";
 Jobs    :: #import "Jobs";
 OSFS    :: #import "FileSystem"(impl = "OS");
 OSClock :: #import "Clock"(impl = "OS");
+Process :: #import "Process"(impl = "OS");
 Timing  :: #import "Timing";
 Backend :: #import "Backend"(impl = "LLVM");
 
@@ -125,7 +126,7 @@ runDriver :: () -> s32 {
     defer arenaFree(*arena);
     arenaAlloc := arenaAllocator(*arena);
 
-    args := getCommandLineArgs(arenaAlloc);
+    args := Process.arguments(arenaAlloc);
     if args.Count < 2 {
         eprint("%\n", USAGE);
         return 2;
@@ -953,20 +954,13 @@ stdModuleDirs :: (allocator: Allocator) -> [] string {
     return dirs[0..<dirs.Count];
 }
 
-// OS command-line arguments (argv[0..argc]).
+// OS procedures of the driver.
 #if OS == .Windows {
     KERNEL32 :: #system_library "kernel32";
-    SHELL32  :: #system_library "shell32";
 
-    CP_UTF8 :: cast(u32) 65001;
-
-    GetCommandLineW     :: () -> *u16 #foreign KERNEL32;
     GetFullPathNameA    :: (fileName: *u8, bufferLength: u32, buffer: *u8, filePart: **u8) -> u32 #foreign KERNEL32;
     GetModuleFileNameA  :: (module: *void, fileName: *u8, size: u32) -> u32 #foreign KERNEL32;
-    CommandLineToArgvW  :: (cmdLine: *u16, numArgs: *s32) -> **u16 #foreign SHELL32;
-    LocalFree           :: (mem: *void) -> *void #foreign KERNEL32;
     ExitProcess         :: (code: u32) #foreign KERNEL32;
-    WideCharToMultiByte :: (codePage: u32, flags: u32, wideStr: *u16, wideLen: s32, multiByteStr: *u8, cbMultiByte: s32, defaultChar: *u8, usedDefaultChar: *s32) -> s32 #foreign KERNEL32;
 
     fastExit :: (code: s32) {
         ExitProcess(cast(u32) code);
@@ -987,43 +981,9 @@ stdModuleDirs :: (allocator: Allocator) -> [] string {
         if n == 0 || n >= 4096  return "";
         return Strings.clone(cast(string) buf[0..<cast(s64) n], allocator);
     }
-
-    getCommandLineArgs :: (allocator: Allocator) -> [] string {
-        argc: s32 = 0;
-        argv := CommandLineToArgvW(GetCommandLineW(), *argc);
-        if #unlikely argv == null || argc <= 0 {
-            empty: [] string;
-            return empty;
-        }
-        defer LocalFree(cast(*void) argv);
-
-        out := newArray(cast(s64) argc, string, allocator);
-        for i: 0..<cast(s64) argc {
-            wstr := (argv + i).*;
-            wlen: s32 = 0;
-            for (wstr + cast(s64) wlen).* != 0  wlen += 1;
-            if wlen == 0 {
-                out[i] = "";
-                continue;
-            }
-            needed := WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, null, 0, null, null);
-            if needed <= 0 {
-                out[i] = "";
-                continue;
-            }
-            buf := newArray(cast(s64) needed, u8, allocator);
-            _ := WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, buf.Data, needed, null, null);
-            out[i] = cast(string) buf;
-        }
-        return out;
-    }
 } else {
     LIBC :: #system_library "libc";
 
-    O_RDONLY :: cast(s32) 0;
-    cOpen  :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
-    cRead  :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
-    cClose :: (fd: s32) -> s32 #foreign LIBC "close";
     cGetcwd   :: (buf: *u8, size: u64) -> *u8 #foreign LIBC "getcwd";
     cReadlink :: (path: *u8, buf: *u8, size: u64) -> s64 #foreign LIBC "readlink";
     cFastExit :: (code: s32) #foreign LIBC "_exit";
@@ -1049,34 +1009,5 @@ stdModuleDirs :: (allocator: Allocator) -> [] string {
         n := cReadlink(tempCString("/proc/self/exe"), buf.Data, 4096);
         if n <= 0 || n >= 4096  return "";
         return Strings.clone(cast(string) buf[0..<n], allocator);
-    }
-
-    getCommandLineArgs :: (allocator: Allocator) -> [] string {
-        fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY);
-        if #unlikely fd < 0 {
-            empty: [] string;
-            return empty;
-        }
-        defer cClose(fd);
-
-        raw: [..] u8;
-        raw.Allocator = allocator;
-        chunk: [1024] u8;
-        for true {
-            n := cRead(fd, *chunk[0], 1024);
-            if n <= 0  break;
-            for i: 0..<n  arrayAdd(*raw, chunk[i]);
-        }
-
-        out: [..] string;
-        out.Allocator = allocator;
-        start: s64 = 0;
-        for i: 0..<raw.Count {
-            if raw[i] == 0 {
-                arrayAdd(*out, cast(string) raw[start..<i]);
-                start = i + 1;
-            }
-        }
-        return out;
     }
 }
