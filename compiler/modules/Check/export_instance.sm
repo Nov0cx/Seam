@@ -1,0 +1,603 @@
+// #export_instance: C ABI entry points (with default Context on entry), exported constants,
+// and C header generation (Apache 2.0 license, see LICENSE).
+
+ExportedProc :: struct {
+    Name:       string;
+    Symbol:     string;
+    Type:       *Types.Type;
+    Lit:        *Ast.ProcLit;
+    ParamNames: [] string;
+}
+
+ExportedConst :: struct {
+    Name:   string;
+    Symbol: string;
+    Entity: *Entity;
+}
+
+ExportedInstance :: struct {
+    Instance:   *Module;
+    Prefix:     string;
+    HeaderPath: string;
+    File:       *Source.SourceFile;
+    Span:       Source.Span;
+    Procs:      [] ExportedProc;
+    Consts:     [] ExportedConst;
+}
+
+checkExportInstance :: (c: *Checker, pr: PendingRun) {
+    d := pr.Directive;
+    if d.Args.Count == 0 {
+        checkError(c, d.Span, "'#export_instance' needs an interface instance, such as '#export_instance Gfx, prefix = \"gfx_\";'");
+        return;
+    }
+
+    instArg := d.Args[0];
+    if instArg.Kind == .FieldValue {
+        checkError(c, instArg.Span, "the first argument of '#export_instance' must be an interface instance");
+        return;
+    }
+    op := checkExpr(c, instArg, null);
+    if c.Yielded || op.Mode == .Invalid  return;
+    if op.Mode != .Module || op.Mod == null || op.Mod.Iface == null {
+        checkError(c, instArg.Span, "'#export_instance' needs an interface instance, such as '#import \"Gfx\"(impl = \"Name\")'");
+        return;
+    }
+    inst := op.Mod;
+    if inst.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inst, "");
+        return;
+    }
+    if inst.ImplMod != null && inst.ImplMod.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inst.ImplMod, "");
+        return;
+    }
+
+    prefix := "";
+    header := "";
+    seenPrefix := false;
+    seenHeader := false;
+    for i: 1..<d.Args.Count {
+        arg := d.Args[i];
+        if arg.Kind != .FieldValue {
+            checkError(c, arg.Span, "arguments after the instance in '#export_instance' must be named: prefix = \"...\", header = \"...\"");
+            return;
+        }
+        fv := cast(*Ast.FieldValue) arg;
+        if fv.Name == null || fv.Name.Kind != .Ident {
+            checkError(c, arg.Span, "expected a named argument in '#export_instance'");
+            return;
+        }
+        aname := (cast(*Ast.Ident) fv.Name).Name;
+        valOp := checkExpr(c, fv.Value, Types.tString);
+        if c.Yielded || valOp.Mode == .Invalid  return;
+        if valOp.Mode != .Const || valOp.Value.Kind != .String {
+            checkError(c, fv.Value.Span, "'%' in '#export_instance' must be a constant string", aname);
+            return;
+        }
+        if aname == "prefix" {
+            if seenPrefix {
+                checkError(c, fv.Name.Span, "'prefix' is given more than once in '#export_instance'");
+                return;
+            }
+            seenPrefix = true;
+            prefix = valOp.Value.StringVal;
+        } else if aname == "header" {
+            if seenHeader {
+                checkError(c, fv.Name.Span, "'header' is given more than once in '#export_instance'");
+                return;
+            }
+            seenHeader = true;
+            header = valOp.Value.StringVal;
+        } else {
+            checkError(c, fv.Name.Span, "unknown argument '%' in '#export_instance'; expected 'prefix' or 'header'", aname);
+            return;
+        }
+    }
+
+    if inst.ImplMod != null && inst.ImplMod.HasAddContext {
+        checkError(c, d.Span, "'#export_instance' cannot export impl '%' of '%': '#add_context' is disallowed in plugin and exported impls", inst.ImplMod.ImplSchema.Name, inst.Iface.Name);
+        return;
+    }
+
+    // Collect members in deterministic order (Span.Lo, then Name).
+    members: [..] *Entity;
+    members.Allocator = TEMP;
+    slot: s64 = 0;
+    for true {
+        _, ptr, ok := HM.nextEntry(inst.ExportScope.Entities, *slot);
+        if !ok  break;
+        me := ptr.*;
+        if me == null || me.Name == "_"  continue;
+        if me.Kind != .OverloadSet && me.Decl == null  continue; // interface parameter
+        arrayAdd(*members, me);
+    }
+    for i: 1..<members.Count {
+        key := members[i];
+        j := i - 1;
+        for j >= 0 && (members[j].Span.Lo > key.Span.Lo || (members[j].Span.Lo == key.Span.Lo && members[j].Name > key.Name)) {
+            members[j + 1] = members[j];
+            j -= 1;
+        }
+        members[j + 1] = key;
+    }
+
+    // Wait for every member to resolve before inspecting signatures.
+    for me: members {
+        if me.Kind == .OverloadSet {
+            for ov: me.Overloads {
+                if ov.State != .Resolved && !c.FinalPass {
+                    yieldEntity(c, ov);
+                    return;
+                }
+            }
+        } else if me.State != .Resolved && !c.FinalPass {
+            yieldEntity(c, me);
+            return;
+        }
+    }
+
+    procs: [..] ExportedProc;
+    procs.Allocator = c.OutAlloc;
+    consts: [..] ExportedConst;
+    consts.Allocator = c.OutAlloc;
+    usedSymbols := HM.create(string, bool, 16, TEMP);
+    ok := true;
+
+    for me: members {
+        if me.Kind == .OverloadSet {
+            eligible: [..] *Entity;
+            eligible.Allocator = TEMP;
+            for ov: me.Overloads {
+                if ov.Kind != .Proc || ov.MissingOptional || ov.ProcLit == null  continue;
+                if hasProcDirective(ov.ProcLit.Type, "compile_time")  continue;
+                arrayAdd(*eligible, ov);
+            }
+            if eligible.Count == 0  continue;
+            if eligible.Count > 1 {
+                checkError(c, d.Span, "'#export_instance' cannot export overloaded procedure '%' of '%'", me.Name, inst.Iface.Name);
+                noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
+                ok = false;
+                continue;
+            }
+            if !addExportedProc(c, d, inst, prefix, eligible[0], *procs, usedSymbols)  ok = false;
+            continue;
+        }
+        if me.Kind == .PolyProc || me.MissingOptional  continue;
+        if me.Kind == .Proc {
+            if me.ProcLit == null || hasProcDirective(me.ProcLit.Type, "compile_time")  continue;
+            if !addExportedProc(c, d, inst, prefix, me, *procs, usedSymbols)  ok = false;
+            continue;
+        }
+        if me.Kind == .Const && inst.Iface.RequiredConsts != null {
+            isReq, hasReq := HM.get(inst.Iface.RequiredConsts, me.Name);
+            if hasReq && isReq && me.Type != null && me.Type.Kind != .Invalid {
+                visited := HM.create(*Types.Type, bool, 8, TEMP);
+                if isCExportableType(me.Type, visited) {
+                    sym := makeExportSymbol(prefix, me.Name, c.OutAlloc);
+                    if HM.contains(usedSymbols, sym) {
+                        checkError(c, d.Span, "'#export_instance' exports duplicate symbol '%'", sym);
+                        ok = false;
+                        continue;
+                    }
+                    HM.set(usedSymbols, sym, true);
+                    arrayAdd(*consts, ExportedConst.{ Name = me.Name, Symbol = sym, Entity = me });
+                }
+            }
+        }
+    }
+
+    if !ok  return;
+
+    headerPath := "";
+    if header.Count > 0 {
+        if isAbsPath(header) {
+            headerPath = Strings.clone(header, c.OutAlloc);
+        } else {
+            baseDir := ifx pr.File != null then dirOf(pr.File.Path) else "";
+            headerPath = ifx baseDir.Count > 0 then joinPath(baseDir, header, c.OutAlloc) else Strings.clone(header, c.OutAlloc);
+        }
+    }
+
+    arrayAdd(*c.Out.ExportedInstances, ExportedInstance.{
+        Instance   = inst,
+        Prefix     = Strings.clone(prefix, c.OutAlloc),
+        HeaderPath = headerPath,
+        File       = pr.File,
+        Span       = d.Span,
+        Procs      = procs[0..<procs.Count],
+        Consts     = consts[0..<consts.Count],
+    });
+}
+
+makeExportSymbol :: (prefix: string, name: string, allocator: Allocator) -> string {
+    if prefix.Count == 0  return Strings.clone(name, allocator);
+    b: StringBuilder;
+    builderInit(*b, prefix.Count + name.Count, allocator);
+    builderAppend(*b, prefix);
+    builderAppend(*b, name);
+    return builderToString(*b, allocator);
+}
+
+addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: string, me: *Entity, procs: *[..] ExportedProc, usedSymbols: *HM.Map(string, bool)) -> bool {
+    t := me.Type;
+    if t == null || t.Kind != .Proc  return false;
+    if t.IsVariadic {
+        checkError(c, d.Span, "'#export_instance' cannot export variadic procedure '%' of '%'", me.Name, inst.Iface.Name);
+        noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
+        return false;
+    }
+    if t.Results.Count > 1 {
+        checkError(c, d.Span, "'#export_instance' cannot export '%' of '%': C export supports at most one return value", me.Name, inst.Iface.Name);
+        noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
+        return false;
+    }
+    for pt, i: t.Params {
+        visited := HM.create(*Types.Type, bool, 8, TEMP);
+        if !isCExportableType(pt, visited) {
+            checkError(c, d.Span, "'#export_instance' cannot export '%' of '%': parameter % has type %, which is not supported in C export", me.Name, inst.Iface.Name, i + 1, typeName(pt));
+            noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
+            return false;
+        }
+    }
+    if t.Results.Count == 1 {
+        visited := HM.create(*Types.Type, bool, 8, TEMP);
+        if !isCExportableType(t.Results[0], visited) {
+            checkError(c, d.Span, "'#export_instance' cannot export '%' of '%': return type % is not supported in C export", me.Name, inst.Iface.Name, typeName(t.Results[0]));
+            noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
+            return false;
+        }
+    }
+
+    sym := makeExportSymbol(prefix, me.Name, c.OutAlloc);
+    if HM.contains(usedSymbols, sym) {
+        checkError(c, d.Span, "'#export_instance' exports duplicate symbol '%'", sym);
+        return false;
+    }
+    HM.set(usedSymbols, sym, true);
+
+    pnames := newArray(t.Params.Count, string, c.OutAlloc);
+    ptNode := ifx me.ProcLit != null then me.ProcLit.Type else null;
+    for i: 0..<t.Params.Count {
+        nm := "";
+        if ptNode != null && i < ptNode.Params.Count && ptNode.Params[i].Name != null {
+            nm = ptNode.Params[i].Name.Name;
+        }
+        if nm.Count == 0 {
+            withAllocator(c.OutAlloc) {
+                nm = sprint("arg%", i);
+            }
+        }
+        pnames[i] = nm;
+    }
+
+    arrayAdd(procs, ExportedProc.{
+        Name       = me.Name,
+        Symbol     = sym,
+        Type       = t,
+        Lit        = me.ProcLit,
+        ParamNames = pnames,
+    });
+    return true;
+}
+
+isCExportableType :: (t: *Types.Type, visited: *HM.Map(*Types.Type, bool)) -> bool {
+    if t == null || t.Kind == .Invalid  return false;
+    if t.Kind == {
+        case .Void, .Bool, .Int, .Float, .Enum, .String;
+            return true;
+        case .Distinct;
+            return isCExportableType(t.Elem, visited);
+        case .Pointer;
+            if t.Elem == null || t.Elem.Kind == .Void  return true;
+            if t.Elem.OpaqueOwner != null  return true;
+            if HM.contains(visited, t.Elem)  return true;
+            return isCExportableType(t.Elem, visited);
+        case .Array, .Slice;
+            return isCExportableType(t.Elem, visited);
+        case .Proc;
+            if !t.CCall || t.IsVariadic || t.Results.Count > 1  return false;
+            for p: t.Params  if !isCExportableType(p, visited)  return false;
+            if t.Results.Count == 1 && !isCExportableType(t.Results[0], visited)  return false;
+            return true;
+        case .Struct, .Union;
+            if t.OpaqueOwner != null  return false; // opaque by value is not allowed
+            if HM.contains(visited, t)  return true;
+            HM.set(visited, t, true);
+            for f: t.Fields {
+                if !isCExportableType(f.Type, visited)  return false;
+            }
+            return true;
+        case;
+            return false;
+    }
+}
+
+// --- C header generator ---
+
+CHeaderGen :: struct {
+    B:          StringBuilder;
+    Prefix:     string;
+    Emitted:    *HM.Map(*Types.Type, bool);
+    InProgress: *HM.Map(*Types.Type, bool);
+    NeedString: bool;
+    SliceNames: *HM.Map(*Types.Type, string);
+    SliceOrder: [..] *Types.Type;
+    TypeOrder:  [..] *Types.Type;
+    OpaqueOrder:[..] *Types.Type;
+    Alloc:      Allocator;
+}
+
+// Generates a C99/C++ header for an exported interface instance.
+generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> string {
+    g: CHeaderGen;
+    g.Prefix     = ei.Prefix;
+    g.Emitted    = HM.create(*Types.Type, bool, 16, TEMP);
+    g.InProgress = HM.create(*Types.Type, bool, 16, TEMP);
+    g.SliceNames = HM.create(*Types.Type, string, 8, TEMP);
+    g.SliceOrder.Allocator  = TEMP;
+    g.TypeOrder.Allocator   = TEMP;
+    g.OpaqueOrder.Allocator = TEMP;
+    g.Alloc = allocator;
+
+    // Collect all referenced types in dependency order.
+    for ec: ei.Consts  collectCTypes(*g, ec.Entity.Type);
+    for ep: ei.Procs {
+        for pt: ep.Type.Params  collectCTypes(*g, pt);
+        if ep.Type.Results.Count == 1  collectCTypes(*g, ep.Type.Results[0]);
+    }
+
+    guard := makeHeaderGuard(ei.HeaderPath, ei.Prefix, ei.Instance.Iface.Name);
+    builderInit(*g.B, 1024, allocator);
+    defer builderFree(*g.B);
+
+    formatToBuilder(*g.B, "// Generated by Seam #export_instance for %\n", ei.Instance.Iface.Name);
+    formatToBuilder(*g.B, "#ifndef %\n#define %\n\n", guard, guard);
+    builderAppend(*g.B, "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n");
+    builderAppend(*g.B, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+
+    if g.NeedString {
+        builderAppend(*g.B, "typedef struct seam_string {\n    const uint8_t *Data;\n    int64_t Count;\n} seam_string;\n\n");
+    }
+
+    // Forward declarations for opaque types.
+    for ot: g.OpaqueOrder {
+        cname := cTypeName(*g, ot);
+        formatToBuilder(*g.B, "typedef struct % %;\n", cname, cname);
+    }
+    if g.OpaqueOrder.Count > 0  builderAppend(*g.B, "\n");
+
+    // Shared type definitions in topological order.
+    for st: g.TypeOrder {
+        emitCTypeDef(*g, st);
+    }
+
+    // Slice typedefs.
+    for sl: g.SliceOrder {
+        sname, _ := HM.get(g.SliceNames, sl);
+        formatToBuilder(*g.B, "typedef struct % {\n    ", sname);
+        writeCDecl(*g, sl.Elem, "*Data");
+        builderAppend(*g.B, ";\n    int64_t Count;\n} ");
+        builderAppend(*g.B, sname);
+        builderAppend(*g.B, ";\n\n");
+    }
+
+    // Exported required constants.
+    for ec: ei.Consts {
+        builderAppend(*g.B, "extern const ");
+        writeCDecl(*g, ec.Entity.Type, ec.Symbol);
+        builderAppend(*g.B, ";\n");
+    }
+    if ei.Consts.Count > 0  builderAppend(*g.B, "\n");
+
+    // Exported procedure prototypes.
+    for ep: ei.Procs {
+        builderAppend(*g.B, "extern ");
+        retT := ifx ep.Type.Results.Count == 1 then ep.Type.Results[0] else Types.tVoid;
+        writeCType(*g, retT);
+        builderAppend(*g.B, " ");
+        builderAppend(*g.B, ep.Symbol);
+        builderAppend(*g.B, "(");
+        if ep.Type.Params.Count == 0 {
+            builderAppend(*g.B, "void");
+        } else {
+            for pt, i: ep.Type.Params {
+                if i > 0  builderAppend(*g.B, ", ");
+                writeCDecl(*g, pt, ep.ParamNames[i]);
+            }
+        }
+        builderAppend(*g.B, ");\n");
+    }
+
+    builderAppend(*g.B, "\n#ifdef __cplusplus\n}\n#endif\n\n");
+    formatToBuilder(*g.B, "#endif // %\n", guard);
+    return builderToString(*g.B, allocator);
+}
+
+makeHeaderGuard :: (headerPath: string, prefix: string, ifaceName: string) -> string {
+    src := ifx headerPath.Count > 0 then baseOf(headerPath) else tprint("%%_H", prefix, ifaceName);
+    b: StringBuilder;
+    builderInit(*b, src.Count + 8, TEMP);
+    builderAppend(*b, "SEAM_");
+    for i: 0..<src.Count {
+        ch := src[i];
+        if ch >= 97 && ch <= 122       builderAppendByte(*b, ch - 32);
+        else if (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57)  builderAppendByte(*b, ch);
+        else                           builderAppendByte(*b, 95); // '_'
+    }
+    return builderStringView(*b);
+}
+
+collectCTypes :: (g: *CHeaderGen, t: *Types.Type) {
+    if t == null  return;
+    if t.Kind == {
+        case .String;
+            g.NeedString = true;
+        case .Pointer;
+            if t.Elem != null && t.Elem.OpaqueOwner != null {
+                if !HM.contains(g.Emitted, t.Elem) {
+                    HM.set(g.Emitted, t.Elem, true);
+                    arrayAdd(*g.OpaqueOrder, t.Elem);
+                }
+            } else {
+                collectCTypes(g, t.Elem);
+            }
+        case .Array;
+            collectCTypes(g, t.Elem);
+        case .Slice;
+            collectCTypes(g, t.Elem);
+            if !HM.contains(g.SliceNames, t) {
+                sname := tprint("%Slice_%", g.Prefix, cSanitizeName(Types.toString(t.Elem, TEMP)));
+                HM.set(g.SliceNames, t, sname);
+                arrayAdd(*g.SliceOrder, t);
+            }
+        case .Distinct;
+            collectCTypes(g, t.Elem);
+            if !HM.contains(g.Emitted, t) {
+                HM.set(g.Emitted, t, true);
+                arrayAdd(*g.TypeOrder, t);
+            }
+        case .Enum;
+            if !HM.contains(g.Emitted, t) {
+                HM.set(g.Emitted, t, true);
+                arrayAdd(*g.TypeOrder, t);
+            }
+        case .Struct, .Union;
+            if t.OpaqueOwner != null {
+                if !HM.contains(g.Emitted, t) {
+                    HM.set(g.Emitted, t, true);
+                    arrayAdd(*g.OpaqueOrder, t);
+                }
+                return;
+            }
+            if HM.contains(g.Emitted, t) || HM.contains(g.InProgress, t)  return;
+            HM.set(g.InProgress, t, true);
+            for f: t.Fields  collectCTypes(g, f.Type);
+            HM.set(g.Emitted, t, true);
+            arrayAdd(*g.TypeOrder, t);
+        case .Proc;
+            for p: t.Params  collectCTypes(g, p);
+            if t.Results.Count == 1  collectCTypes(g, t.Results[0]);
+        case;
+    }
+}
+
+cSanitizeName :: (name: string) -> string {
+    b: StringBuilder;
+    builderInit(*b, name.Count, TEMP);
+    for i: 0..<name.Count {
+        ch := name[i];
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 {
+            builderAppendByte(*b, ch);
+        } else {
+            builderAppendByte(*b, 95);
+        }
+    }
+    return builderStringView(*b);
+}
+
+cTypeName :: (g: *CHeaderGen, t: *Types.Type) -> string {
+    raw := ifx t.Name.Count > 0 then cSanitizeName(t.Name) else "Anon";
+    if g.Prefix.Count == 0  return raw;
+    return tprint("%%", g.Prefix, raw);
+}
+
+emitCTypeDef :: (g: *CHeaderGen, t: *Types.Type) {
+    cname := cTypeName(g, t);
+    if t.Kind == {
+        case .Distinct;
+            builderAppend(*g.B, "typedef ");
+            writeCDecl(g, t.Elem, cname);
+            builderAppend(*g.B, ";\n\n");
+        case .Enum;
+            builderAppend(*g.B, "typedef ");
+            writeCType(g, t.Elem);
+            formatToBuilder(*g.B, " %;\n", cname);
+            for ev: t.Members {
+                formatToBuilder(*g.B, "enum { %_% = ", cname, ev.Name);
+                Types.s128Write(*g.B, ev.Value);
+                builderAppend(*g.B, " };\n");
+            }
+            builderAppend(*g.B, "\n");
+        case .Struct, .Union;
+            kw := ifx t.Kind == .Union then "union" else "struct";
+            formatToBuilder(*g.B, "typedef % % {\n", kw, cname);
+            if t.Fields.Count == 0 {
+                builderAppend(*g.B, "    uint8_t _empty;\n");
+            } else {
+                for f: t.Fields {
+                    builderAppend(*g.B, "    ");
+                    writeCDecl(g, f.Type, f.Name);
+                    if f.BitSize > 0 {
+                        formatToBuilder(*g.B, " : %", f.BitSize);
+                    }
+                    builderAppend(*g.B, ";\n");
+                }
+            }
+            formatToBuilder(*g.B, "} %;\n\n", cname);
+        case;
+    }
+}
+
+writeCType :: (g: *CHeaderGen, t: *Types.Type) {
+    if t == null || t.Kind == .Void {
+        builderAppend(*g.B, "void");
+        return;
+    }
+    if t.Kind == {
+        case .Bool;
+            builderAppend(*g.B, "bool");
+        case .Int;
+            if t.Signed {
+                if t.Size == 1       builderAppend(*g.B, "int8_t");
+                else if t.Size == 2  builderAppend(*g.B, "int16_t");
+                else if t.Size == 4  builderAppend(*g.B, "int32_t");
+                else                 builderAppend(*g.B, "int64_t");
+            } else {
+                if t.Size == 1       builderAppend(*g.B, "uint8_t");
+                else if t.Size == 2  builderAppend(*g.B, "uint16_t");
+                else if t.Size == 4  builderAppend(*g.B, "uint32_t");
+                else                 builderAppend(*g.B, "uint64_t");
+            }
+        case .Float;
+            builderAppend(*g.B, ifx t.Size == 4 then "float" else "double");
+        case .String;
+            builderAppend(*g.B, "seam_string");
+        case .Pointer;
+            writeCType(g, t.Elem);
+            builderAppend(*g.B, " *");
+        case .Slice;
+            sname, ok := HM.get(g.SliceNames, t);
+            builderAppend(*g.B, ifx ok then sname else "void *");
+        case .Distinct, .Enum, .Struct, .Union;
+            builderAppend(*g.B, cTypeName(g, t));
+        case;
+            builderAppend(*g.B, "void");
+    }
+}
+
+writeCDecl :: (g: *CHeaderGen, t: *Types.Type, name: string) {
+    if t.Kind == .Array {
+        writeCType(g, t.Elem);
+        formatToBuilder(*g.B, " %[%]", name, t.Len);
+        return;
+    }
+    if t.Kind == .Proc {
+        retT := ifx t.Results.Count == 1 then t.Results[0] else Types.tVoid;
+        writeCType(g, retT);
+        formatToBuilder(*g.B, " (*%)(", name);
+        if t.Params.Count == 0 {
+            builderAppend(*g.B, "void");
+        } else {
+            for p, i: t.Params {
+                if i > 0  builderAppend(*g.B, ", ");
+                writeCType(g, p);
+            }
+        }
+        builderAppend(*g.B, ")");
+        return;
+    }
+    writeCType(g, t);
+    if t.Kind != .Pointer  builderAppend(*g.B, " ");
+    builderAppend(*g.B, name);
+}

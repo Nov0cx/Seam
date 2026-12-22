@@ -1,0 +1,83 @@
+// #export_instance: build a DLL with C entry points (creating a default context on entry) and a C header,
+// then call the exported symbols from another program.
+#import "Core";
+#import "Compiler";
+Strings :: #import "Strings";
+
+#run {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    curOpts := getBuildOptions();
+    outDir := curOpts.OutputPath;
+    headerPath := ifx outDir.Count > 0 then tprint("%/calc_gen.h", outDir) else "calc_gen.h";
+    libPath    := ifx outDir.Count > 0 then tprint("%/calc_dll", outDir) else "calc_dll";
+
+    // 1. Build the DLL with #export_instance.
+    dll := compilerCreateWorkspace("calc_dll");
+    dllOpts := getBuildOptions(dll);
+    dllOpts.OutputType = .DynamicLibrary;
+    dllOpts.OutputExecutableName = "calc_dll";
+    dllOpts.OutputPath = outDir;
+    setBuildOptions(dllOpts, dll);
+    compilerBeginIntercept(dll);
+    addBuildString(tprint("Calc :: #import \"Calc\"(impl = \"Basic\");\n#export_instance Calc, prefix = \"calc_\", header = \"%\";\n", headerPath), dll);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete  break;
+    }
+    compilerEndIntercept(dll);
+
+    // 2. Verify the generated C header.
+    hdr, ok := compilerReadFile(headerPath);
+    if !ok {
+        compilerReport("calc_gen.h was not written");
+    }
+    hasOpaque := Strings.contains(hdr, "typedef struct calc_State calc_State;");
+    hasStruct := Strings.contains(hdr, "typedef struct calc_Pair {");
+    hasEnum   := Strings.contains(hdr, "calc_Mode_Add = 0");
+    hasConst  := Strings.contains(hdr, "extern const uint32_t calc_VERSION;");
+    hasCreate := Strings.contains(hdr, "extern calc_State * calc_create(int32_t base);");
+    hasTwice  := Strings.contains(hdr, "extern int32_t calc_applyTwice(");
+    hasBonus  := Strings.contains(hdr, "extern int32_t calc_bonus(calc_State *s);");
+    noPoly    := !Strings.contains(hdr, "identity");
+    noCT      := !Strings.contains(hdr, "compileVal");
+    print("header=% % % % % % % % %\n", hasOpaque, hasStruct, hasEnum, hasConst, hasCreate, hasTwice, hasBonus, noPoly, noCT);
+
+    // 3. Build and run a caller that links the DLL.
+    app := compilerCreateWorkspace("caller");
+    appOpts := getBuildOptions(app);
+    appOpts.OutputType = .Executable;
+    appOpts.OutputExecutableName = "caller";
+    appOpts.OutputPath = outDir;
+    setBuildOptions(appOpts, app);
+    addBuildString(tprint("CALC_LIB :: #library \"%\";\n", libPath), app);
+    addBuildString(#string DONE
+#import "Core";
+Pair :: struct { A: s32; B: s32; }
+Mode :: enum u8 { Add; Mul; }
+calc_create     :: (base: s32) -> *void #foreign CALC_LIB;
+calc_destroy    :: (s: *void) #foreign CALC_LIB;
+calc_apply      :: (s: *void, p: Pair, mode: Mode) -> s32 #foreign CALC_LIB;
+calc_applyTwice :: (s: *void, p: Pair, mode: Mode) -> s32 #foreign CALC_LIB;
+calc_sumSlice   :: (s: *void, xs: [] s32) -> s32 #foreign CALC_LIB;
+calc_bonus      :: (s: *void) -> s32 #foreign CALC_LIB;
+main :: () {
+    s := calc_create(10);
+    defer calc_destroy(s);
+    r1 := calc_apply(s, .{ 3, 4 }, .Add);
+    r2 := calc_apply(s, .{ 3, 4 }, .Mul);
+    r3 := calc_applyTwice(s, .{ 2, 5 }, .Add);
+    arr := [3] s32.[ 1, 2, 3 ];
+    r4 := calc_sumSlice(s, arr[0..<3]);
+    r5 := calc_bonus(s);
+    print("calc=% % % % %\n", r1, r2, r3, r4, r5);
+}
+DONE, app);
+}
+
+/* expected
+header=true true true true true true true true true
+== caller
+calc=17 22 34 16 110
+*/

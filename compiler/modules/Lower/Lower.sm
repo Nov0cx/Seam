@@ -48,6 +48,7 @@ lowerFile :: (m: *IR.Module, checked: *Check.CheckedFile, opts := Options.{}) {
         if !isImplicit(e.Module)  globalRef(*l, e);
     }
     addDefaultContext(*l);
+    lowerExportedInstances(*l);
     l.Sh.Base       = countsOf(m);
     l.Sh.DeferNames = true;
     lowerWorklist(*l);
@@ -754,6 +755,69 @@ addDefaultContext :: (l: *Lowerer) {
     value: IR.Value;
     if Types.hasDefaultInit(ctxT)  value = lowerConstDefault(l, ctxT);
     l.M.DefaultContext = IR.addGlobal(l.M, .{ Name = "__seam_default_context", Type = ctxT, Value = value });
+}
+
+lowerExportedInstances :: (l: *Lowerer) {
+    for ei: l.Checked.ExportedInstances {
+        if ei.HeaderPath.Count > 0 {
+            content := Check.generateCHeader(ei, l.M.Alloc);
+            arrayAdd(*l.M.CHeaders, IR.CHeader.{
+                Path    = Strings.clone(ei.HeaderPath, l.M.Alloc),
+                Content = content,
+            });
+        }
+        for ec: ei.Consts {
+            e := ec.Entity;
+            val: IR.Value;
+            if e.Aggregate {
+                src := Check.aggregateSource(e);
+                val = lowerConstExpr(l, src.Decl.Values[src.Index], e.Type);
+            } else {
+                val = constValue(l, e.Value, e.Type);
+            }
+            _ = IR.addGlobal(l.M, .{
+                Name   = Strings.clone(ec.Symbol, l.M.Alloc),
+                Type   = e.Type,
+                Value  = val,
+                Export = true,
+            });
+        }
+        for ep: ei.Procs {
+            lowerExportedProcWrapper(l, ep);
+        }
+    }
+}
+
+lowerExportedProcWrapper :: (l: *Lowerer, ep: Check.ExportedProc) {
+    targetRef := procRef(l, ep.Lit);
+    cType := Types.procType(*l.Checked.Table, ep.Type.Params, ep.Type.Results, isVariadic = false, cCall = true);
+    p, _ := IR.makeProc(l.M, Strings.clone(ep.Symbol, l.M.Alloc), cType);
+    p.CName     = p.Name;
+    p.Export    = true;
+    p.DebugName = p.Name;
+
+    b := cast(IR.BlockId) 0;
+    args: [..] IR.Value;
+    args.Allocator = TEMP;
+    arrayAdd(*args, IR.valProc(targetRef));
+    for _, i: ep.Type.Params {
+        arrayAdd(*args, IR.valReg(IR.param(i)));
+    }
+    if IR.hasContextParam(l.M, ep.Type) {
+        ctxT := l.Checked.ContextType;
+        ctxSlot := IR.addSlot(p, ctxT, "ctx");
+        ctxVal := IR.emit(p, b, .{ Op = .Load, Type = ctxT, Args = oneArg(IR.valGlobal(l.M.DefaultContext)) });
+        _ = IR.emit(p, b, .{ Op = .Store, Type = ctxT, Args = twoArgs(IR.valSlot(ctxSlot), IR.valReg(ctxVal)) });
+        arrayAdd(*args, IR.valSlot(ctxSlot));
+    }
+    if ep.Type.Results.Count == 1 {
+        retT := ep.Type.Results[0];
+        resReg := IR.emit(p, b, .{ Op = .Call, Type = retT, Args = args[0..<args.Count] });
+        _ = IR.emit(p, b, .{ Op = .Ret, Args = oneArg(IR.valReg(resReg)) });
+    } else {
+        _ = IR.emit(p, b, .{ Op = .Call, Type = Types.tVoid, Args = args[0..<args.Count] });
+        _ = IR.emit(p, b, .{ Op = .Ret });
+    }
 }
 
 // Lowers the bodies of the queued procedures. A body can queue more procedures. Lazy lowering stops
