@@ -485,6 +485,7 @@ modules/Gfx/
 - `f32` to `f64`.
 - `null` to every pointer type.
 - `*T` to `*void`. The other direction needs a cast.
+- `[..] T` to `[] T`.
 - `[N] T` to `[] T`. The slice points at the array. An array that is not stored in a variable, field or element (a literal or a call result) is first stored in a hidden local of the enclosing block.
 
 All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that the context expects. Between signed and unsigned types, or to a smaller type, there is no implicit conversion.
@@ -1433,6 +1434,8 @@ APISpec :: struct {
 **Build metaprogram.** `Build.sm` configures workspaces and runs the compiler's message loop, as in Jai. It is a normal program: its `#run` code calls the procedures of the `Compiler` module. Uses: build policies (no `Null` renderer in release), a summary of bound impls, collecting `@test` procs and rewriting procs marked `@hot`.
 
 - **Workspaces.** A workspace is one compilation with its own build options, modules and output. The file given to `seam build` or `seam run` is the default workspace. `compilerCreateWorkspace(name)` makes a new workspace with a copy of the options of the default workspace. `addBuildFile(path, w)` and `addBuildString(text, w)` add source to the root module of `w`. Each file and each string gets its own file scope. A relative path starts at the directory of the file of the default workspace.
+- **Paths.** The build directory is the directory of the file of the default workspace. A relative path of `addBuildFile`, `compilerReadFile`, `compilerListFiles` and `#export_instance ... header = "..."` starts there. `OutputPath` and `ImportPath` of `BuildOptions` and `-o` and `-module-path` of the command line start at the current directory; `compilerWorkingDirectory()` gives it as an absolute path.
+- **Modules of a workspace.** The default workspace looks for modules in `modules/` next to its file. A created workspace looks in `modules/` next to its first `addBuildFile` file, or next to the build file when it has no file. Other module folders go into `ImportPath`.
 - **Command line.** `seam build Build.sm - renderer=Null trace`: the arguments after a lone `-` are `CompileTimeCommandLine` in the build options of every workspace.
 - **Output.** The default workspace writes its output, as any program, unless its `#run` calls `setBuildOptionsDc(.{DoOutput = false})`. A created workspace writes the output that its `OutputType` gives. `setBuildOptions` after the workspace started to compile is an error.
 - **Message loop.** `compilerBeginIntercept(w)` sends the messages of `w` to the metaprogram. `compilerWaitForMessage()` gives the next message. An intercepted workspace compiles only inside `compilerWaitForMessage`, so the metaprogram and the workspace never run at the same time. A message and the data it points to are valid until the next wait. `compilerEndIntercept(w)` stops the messages.
@@ -1483,6 +1486,7 @@ MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string
 | `compilerBeginIntercept(w)`, `compilerEndIntercept(w)` | Start and stop the messages of `w` |
 | `compilerWaitForMessage() -> *Message` | The next message |
 | `hasNote(notes: [] Note, name) -> bool` | True when a note has the name |
+| `compilerWorkingDirectory() -> string` | The absolute path of the current directory of the compiler |
 | `checkAllImplementations(w)` | Typechecks every impl of the interfaces that `w` imports |
 | `implementationsOf(inst: *MessageInterfaceInstance) -> [] string` | The impls of the interface of `inst` that can be bound with its arguments on this host |
 
@@ -1693,7 +1697,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
    #implements Audio, "fmod";
    play :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
    ```
-2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. Each generated entry point has `#c_call`, creates a default `Context` on entry, and calls the underlying Seam procedure. Opaque types become incomplete C types. Polymorphic and `#compile_time` procedures are skipped. Required constants are exported as read-only globals `<prefix><NAME>`. The header declares them with `SEAM_IMPORT`, which is `__declspec(dllimport)` on Windows; a program that links the static library defines `SEAM_STATIC`. C types, opaque pointers, `string` and `[] T` (as `{ Data, Count }` structs) are supported; multi-return procedures, `Any`, and non-`#c_call` procedure parameters are compile errors.
+2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. A relative `header` path starts at the build directory (see "Build metaprogram"). Each generated entry point has `#c_call`, creates a default `Context` on entry, and calls the underlying Seam procedure. Opaque types become incomplete C types. Polymorphic and `#compile_time` procedures are skipped. Required constants are exported as read-only globals `<prefix><NAME>`. The header declares them with `SEAM_IMPORT`, which is `__declspec(dllimport)` on Windows; a program that links the static library defines `SEAM_STATIC`. C types, opaque pointers, `string` and `[] T` (as `{ Data, Count }` structs) are supported; multi-return procedures, `Any`, and non-`#c_call` procedure parameters are compile errors.
 3. **Plugin impls.** `#import "Gfx"(impl = #plugin "gfx_*.dll", prefix = "gfx_")` binds an interface to a C shared library loaded at runtime that exports the symbols from (2). Opaque types are pointer-only, so the program does not need the sizes of a plugin. A plugin auto-loads the first library matching the pattern on first use, and also provides `loadPlugin(path: string) -> bool` and `unloadPlugin()` on the instance. Required constants are read at runtime from the exported globals (not compile-time constants). `#optional` procedures resolve to nullable function pointers; `#exists(Gfx.opt)` is a runtime `bool` on a plugin instance. `#add_context` is disallowed in `#plugin` impls (both in impls exported by `#export_instance` and impls marked `#implements Iface, "Name" #plugin;`).
 
 ## Design review: points to tighten
@@ -1888,6 +1892,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Threads in `#run` | An error |
 | `#char` | `#char "x"` is the codepoint of a one-character string literal as an untyped int constant; Seam has no character literal (decided 2026-12-22) |
 | Array literal count | `T.[...]` with an element type `T` is `[N] T.[...]`, `N` from the elements; with an array, `#simd` or slice type `T` the literal has type `T` (decided 2026-12-22) |
+| Build paths | Relative paths in a build metaprogram start at the directory of the build file: `addBuildFile`, `compilerReadFile`, `compilerListFiles`, `#export_instance` `header`. A created workspace finds `modules/` next to its first file. `OutputPath` and `ImportPath` move to the same rule when the pinned release has `compilerWorkingDirectory` (decided 2026-12-22) |
 | Array to slice | `[N] T` converts implicitly to `[] T`; a literal or call result is first stored in a hidden local of the enclosing block (decided 2026-12-22) |
 | Immutable strings | `s[i]`, `s.Data` and `s.Count` are read-only values; string literals live in read-only memory and writes trap in the interpreter; ordinary code builds strings with `StringBuilder`; `cast(string)` converts `[] u8` or `[..] u8` to `string`, and `cast([] u8)` views a `string` as bytes |
 | IR layers | Seam IR holds language semantics and is what the interpreter reads; the Lowered IR holds the code generation decisions (machine types, ABI parts, stack slots, expansions) and is what both backends read; it is in the Odin compiler and the Seam compiler (decided 2026-12-05) |
