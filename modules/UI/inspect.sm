@@ -4,11 +4,12 @@
 //
 //     Settings :: struct {
 //         Volume:   f32  @range(0, 1);
-//         Fov:      f32  @range(60, 120) @label("Field of view");
+//         Fov:      f32  @range(60, 120) @label("Field of view") @tooltip("Camera FOV");
 //         VSync:    bool;
-//         Quality:  Quality;              // enum: one button per member
-//         Seed:     s64;                  // integer: stepper
+//         Quality:  Quality;              // enum / enum_flags: one button per member
+//         Seed:     s64  @step(10);       // integer: stepper
 //         Physics:  PhysicsSettings;      // struct: tree node with its own fields
+//         Version:  s64  @readonly;
 //         Cache:    *void @hide;
 //     }
 //
@@ -16,8 +17,8 @@
 //     edit(settings.Volume);         // one field: label "Volume", range 0..1 from the note
 //     edit(gain);                    // a variable: label "gain", range 0..1
 //
-// Notes: @range(lo, hi), @label("text"), @hide. An unsupported type is a compile error
-// at the user code.
+// Notes: @range(lo, hi), @step(n), @label("text"), @tooltip("text"), @readonly, @hide.
+// An unsupported type is a compile error at the user code.
 
 // The fields of *value as widgets. One instance per T.
 inspect :: (value: *$T)
@@ -88,8 +89,16 @@ noteNumber :: (arg: NoteArg) -> f64 #compile_time {
     if t.Type == .Integer  return cast(f64) (cast(*s64) arg.Value.ValuePointer).*;
     if t.Type == .Float && t.RuntimeSize == 4  return cast(f64) (cast(*f32) arg.Value.ValuePointer).*;
     if t.Type == .Float  return (cast(*f64) arg.Value.ValuePointer).*;
-    compilerReport("UI: @range takes numbers");
+    compilerReport("UI: numeric note argument expected");
     return 0;
+}
+
+wrapTooltip :: (widget: Code, tip: string) -> Code #compile_time {
+    if tip.Count == 0  return widget;
+    return #code {
+        #unquote(widget);
+        tooltip(#unquote(tip));
+    };
 }
 
 widgetFor :: (name: string, type: Type, notes: [] Note, target: Code, loc := #caller_location) -> Code #compile_time {
@@ -97,11 +106,17 @@ widgetFor :: (name: string, type: Type, notes: [] Note, target: Code, loc := #ca
 
     text := noteString(notes, "label");
     if text.Count == 0  text = name;
+    tip := noteString(notes, "tooltip");
+
+    if hasNote(notes, "readonly") {
+        return wrapTooltip(#code label(tprint("%: %", #unquote(text), #unquote(target))), tip);
+    }
+
     info := cast(*TypeInfo) type;
 
-    if type == bool  return #code checkbox(#unquote(text), *(#unquote(target)));
+    if type == bool  return wrapTooltip(#code checkbox(#unquote(text), *(#unquote(target))), tip);
 
-    if type == f32 {
+    if type == f32 || type == f64 {
         lo: f64 = 0;
         hi: f64 = 1;
         range := findNote(notes, "range");
@@ -110,12 +125,22 @@ widgetFor :: (name: string, type: Type, notes: [] Note, target: Code, loc := #ca
             lo = noteNumber(range.Args[0]);
             hi = noteNumber(range.Args[1]);
         }
-        return #code slider(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi));
+        if type == f32  return wrapTooltip(#code slider(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi)), tip);
+        return wrapTooltip(#code slider64(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi)), tip);
     }
 
-    if info.Type == .Integer  return #code stepper(#unquote(text), *(#unquote(target)));
-    if info.Type == .Enum     return #code enumPicker(#unquote(text), *(#unquote(target)));
-    if info.Type == .String   return #code label(tprint("%: %", #unquote(text), #unquote(target)));
+    if info.Type == .Integer {
+        stepNote := findNote(notes, "step");
+        if stepNote != null {
+            if stepNote.Args.Count != 1  compilerReport(tprint("UI: @step on % takes one number", name), loc);
+            st := cast(s64) noteNumber(stepNote.Args[0]);
+            return wrapTooltip(#code stepper(#unquote(text), *(#unquote(target)), cast(#unquote(type)) #unquote(st)), tip);
+        }
+        return wrapTooltip(#code stepper(#unquote(text), *(#unquote(target))), tip);
+    }
+
+    if info.Type == .Enum    return wrapTooltip(#code enumPicker(#unquote(text), *(#unquote(target))), tip);
+    if info.Type == .String  return wrapTooltip(#code label(tprint("%: %", #unquote(text), #unquote(target))), tip);
     if info.Type == .Struct {
         return #code treeNode(#unquote(text)) { inspect(*(#unquote(target))); };
     }

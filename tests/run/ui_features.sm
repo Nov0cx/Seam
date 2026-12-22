@@ -1,0 +1,297 @@
+// UI module: paint-order hit testing, clipping, focus/keyboard, flexbox, textInput,
+// wheel bubbling, virtual list, popups, tooltips, and inspect notes.
+#import "Core";
+#import "UI";
+
+Flags :: enum_flags u8 {
+    Read  :: 1;
+    Write :: 2;
+}
+
+Config :: struct {
+    Scale:   f64   @range(0, 10);
+    Count:   s64   @step(5);
+    Perms:   Flags;
+    Version: s64   @readonly;
+}
+
+findTextRect :: (ui: *UIContext, text: string) -> Rect {
+    for uiDrawList(ui)  if it.Kind == .Text && it.Text == text  return it.Rect;
+    none: Rect;
+    return none;
+}
+
+hasText :: (ui: *UIContext, text: string) -> bool {
+    for uiDrawList(ui)  if it.Kind == .Text && it.Text == text  return true;
+    return false;
+}
+
+customMeasure :: (text: string, fontSize: f32, userData: *void) -> [2] f32 #no_warnings("unused_param") {
+    return .{ cast(f32) text.Count * 10.0, fontSize };
+}
+
+testHitOrderAndClip :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    backClicks  := 0;
+    frontClicks := 0;
+    clipClicks  := 0;
+    showOverlay := true;
+
+    draw :: (back: *s64, front: *s64, clipped: *s64, overlay: bool) {
+        if button("Back")  back.* += 1;
+        scroll(40) {
+            label("Line1");
+            label("Line2");
+            label("Line3");
+            if button("Hidden")  clipped.* += 1;
+        }
+        if overlay {
+            n := pushNode("Cover", .{ Flags = .Floating | .Background | .Border, Width = px(120), Height = px(60), Z = 100 }, #caller_location);
+            n.Rect.Pos = .{ 0, 0 };
+            if button("Front")  front.* += 1;
+            popNode();
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*backClicks, *frontClicks, *clipClicks, showOverlay); }
+
+    // Click at (14, 14): both "Back" and floating "Front" are there; only "Front" should receive it.
+    input.MouseX = 14;
+    input.MouseY = 14;
+    for down: [3] bool.[ false, true, false ] {
+        input.MouseDown = down;
+        uiFrame(*ui, input) { draw(*backClicks, *frontClicks, *clipClicks, showOverlay); }
+    }
+
+    // Try clicking "Hidden" which is outside the 40px scroll clip rect.
+    hidden := findTextRect(*ui, "Hidden");
+    input.MouseX = hidden.Pos[0] + 2;
+    input.MouseY = hidden.Pos[1] + 2;
+    for down: [3] bool.[ false, true, false ] {
+        input.MouseDown = down;
+        uiFrame(*ui, input) { draw(*backClicks, *frontClicks, *clipClicks, showOverlay); }
+    }
+
+    print("hit-order: back=% front=% clipped=%\n", backClicks, frontClicks, clipClicks);
+}
+
+testFocusAndKeyboard :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    aClicks := 0;
+    bClicks := 0;
+    disClicks := 0;
+
+    draw :: (a: *s64, b: *s64, d: *s64) {
+        if button("A")  a.* += 1;
+        disabled(true) {
+            if button("Dis")  d.* += 1;
+        }
+        if button("B")  b.* += 1;
+    }
+
+    input := Input.{ ViewW = 300, ViewH = 200, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+
+    // Tab focuses A (skipping nothing yet), Enter activates A.
+    tabKey := [1] KeyEvent.[ .{ Key = .Tab, Action = .Press } ];
+    input.KeyEvents = tabKey[0..<1];
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+
+    enterKey := [1] KeyEvent.[ .{ Key = .Enter, Action = .Press } ];
+    input.KeyEvents = enterKey[0..<1];
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+
+    // Tab skips disabled "Dis" and focuses "B", then Space activates "B".
+    input.KeyEvents = tabKey[0..<1];
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+
+    spaceKey := [1] KeyEvent.[ .{ Key = .Space, Action = .Press } ];
+    input.KeyEvents = spaceKey[0..<1];
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+
+    // Escape clears focus.
+    escKey := [1] KeyEvent.[ .{ Key = .Escape, Action = .Press } ];
+    input.KeyEvents = escKey[0..<1];
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+    noKeys: [] KeyEvent;
+    input.KeyEvents = noKeys;
+    uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
+
+    print("focus: a=% b=% dis=% focusID=%\n", aClicks, bClicks, disClicks, ui.FocusID);
+}
+
+testFlexboxAndMeasure :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+    ui.MeasureText = customMeasure;
+
+    draw :: () {
+        box(.{ Layout = .X, Width = px(200), Height = px(40), Justify = .Center, Align = .Center }) {
+            label("Hi");
+        }
+        box(.{ Layout = .X, Width = px(100), Wrap = true }) {
+            n1 := touchNode(makeID("w1", #caller_location), "", .{ Width = px(60), Height = px(20) });
+            n2 := touchNode(makeID("w2", #caller_location), "", .{ Width = px(60), Height = px(20) });
+            n1.Style.Padding = 0;
+            n2.Style.Padding = 0;
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(); }
+
+    hi := findTextRect(*ui, "Hi");
+    // Custom measure: "Hi" is 2 * 10 = 20px wide, 18px tall. With pad 6 on label -> 32x30 box.
+    // Centered inside 200x40 (inner 188x28 at pos 6+6=12): x = 12 + (188-32)/2 + 6 = 96.
+    print("flex: hiX=% hiW=%\n", hi.Pos[0], hi.Size[0]);
+
+    // Check wrap: second 60px item wrapped onto row 2 (y > first item's y).
+    wrapBox := ui.Root.First.Next;
+    c1 := wrapBox.First;
+    c2 := c1.Next;
+    print("wrap: c1y=% c2y=% wrapped=%\n", c1.Rect.Pos[1], c2.Rect.Pos[1], c2.Rect.Pos[1] > c1.Rect.Pos[1]);
+}
+
+testTextInput :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    buf: [..] u8;
+    defer arrayFree(*buf);
+
+    draw :: (b: *[..] u8) {
+        textInput("", b, maxLen = 10, placeholder = "Type...");
+    }
+
+    input := Input.{ ViewW = 300, ViewH = 100, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*buf); }
+
+    // Click to focus the field.
+    input.MouseX = 20;
+    input.MouseY = 20;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*buf); }
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(*buf); }
+
+    // Type "Hello"
+    input.Text = "Hello";
+    uiFrame(*ui, input) { draw(*buf); }
+    input.Text = "";
+
+    // Backspace once -> "Hell", then type "!" -> "Hell!"
+    bs := [1] KeyEvent.[ .{ Key = .Backspace, Action = .Press } ];
+    input.KeyEvents = bs[0..<1];
+    uiFrame(*ui, input) { draw(*buf); }
+    noKeys: [] KeyEvent;
+    input.KeyEvents = noKeys;
+    input.Text = "!";
+    uiFrame(*ui, input) { draw(*buf); }
+    input.Text = "";
+
+    // Ctrl+A then type "Seam" replaces all.
+    selAll := [1] KeyEvent.[ .{ Key = .A, Mods = .Ctrl, Action = .Press } ];
+    input.KeyEvents = selAll[0..<1];
+    uiFrame(*ui, input) { draw(*buf); }
+    input.KeyEvents = noKeys;
+    input.Text = "Seam";
+    uiFrame(*ui, input) { draw(*buf); }
+
+    res := cast(string) buf[0..<buf.Count];
+    print("textInput: \"%\" cursor=%\n", res, uiCursor(*ui));
+}
+
+testWheelPopupTooltip :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    popOpen := true;
+    draw :: (open: *bool) {
+        button("HoverMe");
+        tooltip("Helpful tip");
+        popup(open, 200, 10, 120) {
+            label("InsidePopup");
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*popOpen); }
+
+    // Hover "HoverMe" -> tooltip appears.
+    btn := findTextRect(*ui, "HoverMe");
+    input.MouseX = btn.Pos[0] + 2;
+    input.MouseY = btn.Pos[1] + 2;
+    uiFrame(*ui, input) { draw(*popOpen); }
+    tipShown := hasText(*ui, "Helpful tip");
+
+    // Click outside popup -> popup closes.
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*popOpen); }
+    print("tip=% popClosed=%\n", tipShown, !popOpen);
+}
+
+testVirtualAndWidgets :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    activeTab: s64 = 0;
+    flag := false;
+    mode: s64 = 1;
+    ratio: f32 = 0.5;
+    cfg := Config.{ Scale = 4.0, Count = 10, Perms = .Read, Version = 7 };
+    tabNames := [2] string.[ "General", "Audio" ];
+
+    draw :: (tab: *s64, fl: *bool, md: *s64, rt: *f32, c: *Config, names: [] string) {
+        tabs(names, tab);
+        divider();
+        toggle("Mute", fl);
+        radio("Opt1", md, 1);
+        radio("Opt2", md, 2);
+        progressBar(0.5, "50%");
+        splitter(.X, rt);
+        inspect(c);
+        scroll(100) {
+            first, last := virtualBegin(10000, 20);
+            for i: first..<last {
+                uiKey(i) { label("row"); }
+            }
+            virtualEnd();
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 600, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*activeTab, *flag, *mode, *ratio, *cfg, tabNames[0..<2]); }
+
+    // 10,000 virtual rows should create far fewer than 100 nodes!
+    print("virtual: nodes<80=% hasVer=% hasRead=%\n", uiNodeCount(*ui) < 80, hasText(*ui, "Version: 7"), hasText(*ui, "Read"));
+}
+
+main :: () {
+    testHitOrderAndClip();
+    testFocusAndKeyboard();
+    testFlexboxAndMeasure();
+    testTextInput();
+    testWheelPopupTooltip();
+    testVirtualAndWidgets();
+}
+
+/* expected
+hit-order: back=0 front=1 clipped=0
+focus: a=1 b=1 dis=0 focusID=0
+flex: hiX=96 hiW=20
+wrap: c1y=56 c2y=80 wrapped=true
+textInput: "Seam" cursor=Text
+tip=true popClosed=true
+virtual: nodes<80=true hasVer=true hasRead=true
+*/

@@ -3,13 +3,15 @@
 // The user code calls widget procedures and container macros each frame, as in Dear ImGui.
 // The module keeps a tree of nodes between frames, keyed by IDs. A node keeps its layout
 // rectangle, scroll offset, animation values and the state blocks of `uiState`.
-// Interaction uses the rectangle of the last frame, so a widget returns its result
-// in the same call. Nodes that a frame does not touch are removed at `uiEnd`.
+// Interaction uses paint-order hit testing against the rectangles and clip regions of the
+// last frame, so a widget returns its result in the same call. Nodes that a frame does not
+// touch are removed at `uiEnd`.
 //
 // Memory: the module allocates only in its arenas, with `pushAllocator`. No procedure of
 // the module takes an allocator parameter.
-//   - Persistent arena: nodes, the ID table and state blocks.
-//   - Frame arena: labels, the draw list and layout scratch. Cleared at each `uiBegin`.
+//   - Persistent arena: nodes, the ID table, paint order and state blocks.
+//   - Frame arena: labels, key events, local paint ops, the draw list and layout scratch.
+//     Cleared at each `uiBegin`.
 // `uiInit` takes an `Arena` or a `VirtualArena` for each. For an arena that the user does
 // not give, the module makes one: a `VirtualArena` when VIRTUAL is true, else an `Arena`
 // whose chunks come from context.Allocator at `uiInit` (set it with pushAllocator).
@@ -31,8 +33,8 @@
     VIRTUAL_RESERVE := 4 * GiB,     // address range of a VirtualArena that the module makes
     ARENA_CHUNK     := 256 * KiB,   // chunk size of an Arena that the module makes
     MAX_DEPTH       := 64,          // nesting limit of containers and key scopes
-    GLYPH_W         := 8.0,         // fixed glyph metrics until there is a font module
-    LINE_H          := 18.0
+    GLYPH_W         := 8.0,         // fallback glyph width when no MeasureText callback is set
+    LINE_H          := 18.0         // fallback line height when no MeasureText callback is set
 );
 
 #import "Core";
@@ -41,6 +43,7 @@
 
 Table :: #import "HashMap"(impl = "SwissSWAR");
 
+#load "interact.sm";
 #load "layout.sm";
 #load "widgets.sm";
 #load "inspect.sm";
@@ -53,6 +56,7 @@ SizeKind :: enum u8 {
     Fit;      // size of the content
     Fixed;    // Value pixels
     Fill;     // share of the free space of the parent, weighted by Value
+    Pct;      // percentage (0..100) of the parent's inner size
 }
 
 Size :: struct { Kind: SizeKind; Value: f32; }
@@ -60,49 +64,223 @@ Size :: struct { Kind: SizeKind; Value: f32; }
 FIT  :: Size.{ .Fit, 0 };
 FILL :: Size.{ .Fill, 1 };
 px   :: (v: f32) -> Size #force_inline { return .{ .Fixed, v }; }
+grow :: (weight: f32 = 1) -> Size #force_inline { return .{ .Fill, weight }; }
+pct  :: (percent: f32) -> Size #force_inline { return .{ .Pct, percent }; }
+
+Edges :: struct {
+    Left, Top, Right, Bottom: f32;
+}
+
+edgesAll  :: (v: f32) -> Edges #force_inline { return .{ v, v, v, v }; }
+edgesXY   :: (x: f32, y: f32) -> Edges #force_inline { return .{ x, y, x, y }; }
+edgesLTRB :: (l: f32, t: f32, r: f32, b: f32) -> Edges #force_inline { return .{ l, t, r, b }; }
 
 Rect :: struct { Pos: [2] f32; Size: [2] f32; }
 
 Color :: struct { R, G, B, A: f32; }
 
-NodeFlags :: enum_flags u16 {
+rgba :: (r: f32, g: f32, b: f32, a: f32 = 1.0) -> Color #force_inline { return .{ r, g, b, a }; }
+
+fade :: (c: Color, alpha: f32) -> Color #force_inline {
+    return .{ c.R, c.G, c.B, c.A * clamp(alpha, 0.0, 1.0) };
+}
+
+TextureID :: u64;
+
+Justify :: enum u8 {
+    Start;
+    Center;
+    End;
+    SpaceBetween;
+    SpaceAround;
+    SpaceEvenly;
+}
+
+Align :: enum u8 {
+    Auto;
+    Stretch;
+    Start;
+    Center;
+    End;
+}
+
+TextAlign :: enum u8 {
+    Start;
+    Center;
+    End;
+}
+
+TextAlignV :: enum u8 {
+    Start;
+    Center;
+    End;
+}
+
+Cursor :: enum u8 {
+    Default;
+    Pointer;
+    Text;
+    ResizeH;
+    ResizeV;
+    Grab;
+    Grabbing;
+    NotAllowed;
+}
+
+NodeFlags :: enum_flags u32 {
     Clickable;
     Draggable;
+    Focusable;
+    Hoverable;
     Background;
     Border;
     Text;
     Clip;
-    Scroll;
-    Floating;     // not in the layout of the parent; placed at Rect.Pos
+    Scroll;       // vertical scroll (backward compatible)
+    ScrollX;      // horizontal scroll
+    NoBars;       // hide automatic scrollbars on a scrolling node
+    Wheel;        // reports unscaled wheel delta without auto-scrolling
+    Floating;     // out of parent flow; placed at Rect.Pos and sorted by Z
+    PassThrough;  // never blocks hit tests
+    Disabled;     // blocks input and cascades to descendants
+    FocusScope;   // traps Tab focus cycling inside this subtree
+    Group;        // sets GroupHover on descendants when hovered
 }
+
+StateFlags :: enum_flags u16 {
+    Hover;
+    Active;
+    Focus;
+    FocusVisible;
+    FocusWithin;
+    Disabled;
+    Checked;
+    Open;
+    GroupHover;
+}
+
+Theme :: struct {
+    Bg:             Color;
+    Surface:        Color;
+    Raised:         Color;
+    Border:         Color;
+    Divider:        Color;
+    Text:           Color;
+    TextMuted:      Color;
+    Accent:         Color;
+    AccentHover:    Color;
+    AccentText:     Color;
+    Selection:      Color;
+    Success:        Color;
+    Warning:        Color;
+    Danger:         Color;
+    Scrollbar:      Color;
+    ScrollbarHover: Color;
+}
+
+DARK_THEME :: Theme.{
+    Bg             = .{ 0.09, 0.10, 0.13, 1 },
+    Surface        = .{ 0.16, 0.17, 0.20, 1 },
+    Raised         = .{ 0.24, 0.26, 0.31, 1 },
+    Border         = .{ 0.30, 0.31, 0.36, 1 },
+    Divider        = .{ 0.22, 0.24, 0.29, 1 },
+    Text           = .{ 0.92, 0.92, 0.94, 1 },
+    TextMuted      = .{ 0.58, 0.61, 0.68, 1 },
+    Accent         = .{ 0.30, 0.45, 0.70, 1 },
+    AccentHover    = .{ 0.38, 0.54, 0.80, 1 },
+    AccentText     = .{ 0.97, 0.98, 1.00, 1 },
+    Selection      = .{ 0.24, 0.36, 0.58, 0.85 },
+    Success        = .{ 0.30, 0.72, 0.52, 1 },
+    Warning        = .{ 0.86, 0.64, 0.28, 1 },
+    Danger         = .{ 0.78, 0.28, 0.32, 1 },
+    Scrollbar      = .{ 0.30, 0.33, 0.40, 0.70 },
+    ScrollbarHover = .{ 0.44, 0.48, 0.58, 0.90 },
+};
+
+LIGHT_THEME :: Theme.{
+    Bg             = .{ 0.96, 0.97, 0.98, 1 },
+    Surface        = .{ 1.00, 1.00, 1.00, 1 },
+    Raised         = .{ 0.92, 0.93, 0.96, 1 },
+    Border         = .{ 0.80, 0.82, 0.87, 1 },
+    Divider        = .{ 0.88, 0.90, 0.93, 1 },
+    Text           = .{ 0.12, 0.14, 0.18, 1 },
+    TextMuted      = .{ 0.42, 0.46, 0.54, 1 },
+    Accent         = .{ 0.26, 0.42, 0.82, 1 },
+    AccentHover    = .{ 0.20, 0.35, 0.74, 1 },
+    AccentText     = .{ 1.00, 1.00, 1.00, 1 },
+    Selection      = .{ 0.78, 0.84, 0.98, 0.85 },
+    Success        = .{ 0.18, 0.62, 0.42, 1 },
+    Warning        = .{ 0.76, 0.50, 0.12, 1 },
+    Danger         = .{ 0.80, 0.22, 0.26, 1 },
+    Scrollbar      = .{ 0.72, 0.75, 0.82, 0.75 },
+    ScrollbarHover = .{ 0.56, 0.60, 0.70, 0.95 },
+};
 
 Style :: struct {
     Background:  Color;
     Hot:         Color;
     Active:      Color;
     Border:      Color;
+    FocusBorder: Color = .{ 0.45, 0.65, 0.95, 1 };
     Text:        Color;
     Padding:     f32;
+    PadEdges:    Edges;         // when any edge != 0, overrides Padding
     Gap:         f32;
     Rounding:    f32;
+    BorderWidth: f32 = 1.0;
+    FontSize:    f32;           // 0 uses LINE_H
+    Opacity:     f32 = 1.0;
 }
 
 DEFAULT_STYLE :: Style.{
-    Background = .{ 0.16, 0.17, 0.20, 1 },
-    Hot        = .{ 0.24, 0.26, 0.31, 1 },
-    Active     = .{ 0.30, 0.45, 0.70, 1 },
-    Border     = .{ 0.30, 0.31, 0.36, 1 },
-    Text       = .{ 0.92, 0.92, 0.94, 1 },
-    Padding    = 6,
-    Gap        = 4,
-    Rounding   = 3,
+    Background  = .{ 0.16, 0.17, 0.20, 1 },
+    Hot         = .{ 0.24, 0.26, 0.31, 1 },
+    Active      = .{ 0.30, 0.45, 0.70, 1 },
+    Border      = .{ 0.30, 0.31, 0.36, 1 },
+    FocusBorder = .{ 0.45, 0.65, 0.95, 1 },
+    Text        = .{ 0.92, 0.92, 0.94, 1 },
+    Padding     = 6,
+    Gap         = 4,
+    Rounding    = 3,
+    BorderWidth = 1.0,
+    Opacity     = 1.0,
 };
 
+styleFromTheme :: (t: Theme) -> Style {
+    return .{
+        Background  = t.Surface,
+        Hot         = t.Raised,
+        Active      = t.Accent,
+        Border      = t.Border,
+        FocusBorder = t.AccentHover,
+        Text        = t.Text,
+        Padding     = 6,
+        Gap         = 4,
+        Rounding    = 3,
+        BorderWidth = 1.0,
+        Opacity     = 1.0,
+    };
+}
+
 NodeSpec :: struct {
-    Flags:  NodeFlags;
-    Layout: Axis = .Y;
-    Width:  Size = FIT;
-    Height: Size = FIT;
+    Flags:      NodeFlags;
+    Layout:     Axis = .Y;
+    Width:      Size = FIT;
+    Height:     Size = FIT;
+    MinSize:    [2] f32;
+    MaxSize:    [2] f32;        // 0 means unbounded
+    Margin:     Edges;
+    Justify:    Justify;
+    Align:      Align;
+    AlignSelf:  Align;
+    Wrap:       bool;
+    Z:          s16;
+    HitPad:     f32;
+    Cursor:     Cursor;
+    TextAlign:  TextAlign;
+    TextAlignV: TextAlignV;
+    Texture:    TextureID;
+    Tint:       Color = .{ 1, 1, 1, 1 };
 }
 
 StateBlock :: struct {
@@ -112,61 +290,166 @@ StateBlock :: struct {
     Data: *void;
 }
 
+PaintOpKind :: enum u8 { Rect; Line; Custom; }
+
+CustomDrawProc :: (node: *Node, userData: *void);
+
+PaintOp :: struct {
+    Next:     *PaintOp;
+    Kind:     PaintOpKind;
+    Over:     bool;
+    Rect:     Rect;
+    Color:    Color;
+    Rounding: f32;
+    Width:    f32;
+    Draw:     CustomDrawProc;
+    UserData: *void;
+}
+
 Node :: struct {
     ID:      u64;
 
     // Tree of the current frame. Set again each time the node is touched.
     Parent, First, Last, Next: *Node;
-    Spec:    NodeSpec;
-    Style:   Style;
-    Label:   string;          // in the frame arena
+    Spec:      NodeSpec;
+    Style:     Style;
+    Label:     string;          // in the frame arena
+    PaintHead: *PaintOp;        // in the frame arena
+    PaintTail: *PaintOp;
 
     // Kept between frames.
-    Rect:      Rect;          // result of the last layout
-    Content:   [2] f32;       // measured content size
+    Rect:      Rect;            // result of the last layout
+    Content:   [2] f32;         // measured content size
     Scroll:    [2] f32;
-    HotT:      f32;           // 0..1, eased toward hot and active
+    State:     StateFlags;
+    HotT:      f32;             // 0..1, eased toward hot and active
     ActiveT:   f32;
     States:    *StateBlock;
     LastFrame: u64;
-    DupCount:  s64;           // touches with the same base ID in this frame
+    DupCount:  s64;             // touches with the same base ID in this frame
     NextFree:  *Node;
+}
+
+Key :: enum u8 {
+    None;
+    A; B; C; D; E; F; G; H; I; J; K; L; M;
+    N; O; P; Q; R; S; T; U; V; W; X; Y; Z;
+    Num0; Num1; Num2; Num3; Num4;
+    Num5; Num6; Num7; Num8; Num9;
+    Tab;
+    Left;
+    Right;
+    Up;
+    Down;
+    Home;
+    End;
+    PageUp;
+    PageDown;
+    Backspace;
+    Delete;
+    Enter;
+    Escape;
+    Space;
+}
+
+ModFlags :: enum_flags u8 {
+    Ctrl;
+    Shift;
+    Alt;
+    Super;
+}
+
+KeyAction :: enum u8 { Press; Repeat; Release; }
+
+KeyEvent :: struct {
+    Key:      Key;
+    Mods:     ModFlags;
+    Action:   KeyAction;
+    Consumed: bool;
 }
 
 Input :: struct {
     MouseX, MouseY: f32;
     MouseDown:      bool;
-    Wheel:          f32;
+    MouseRight:     bool;
+    MouseMiddle:    bool;
+    Wheel:          f32;        // vertical wheel delta (+up / -down)
+    WheelX:         f32;        // horizontal wheel delta
     DeltaTime:      f32;
+    Time:           f64;        // optional; when 0, UIContext accumulates DeltaTime
     ViewW, ViewH:   f32;
+    Mods:           ModFlags;
+    KeyEvents:      [] KeyEvent;
+    Text:           string;     // UTF-8 typed text for this frame
 }
 
 Signal :: struct {
-    Hovered:  bool;
-    Pressed:  bool;           // went down on this node in this frame
-    Released: bool;
-    Clicked:  bool;           // released on this node after a press on it
-    Dragging: bool;
-    DragX, DragY: f32;        // movement in this frame
+    Node:          *Node;
+    State:         StateFlags;
+    Hovered:       bool;
+    HoverEntered:  bool;
+    HoverExited:   bool;
+    Pressed:       bool;        // left button went down on this node in this frame
+    Released:      bool;
+    Clicked:       bool;        // left button released on this node after a press on it
+    RightClicked:  bool;
+    MiddleClicked: bool;
+    DoubleClicked: bool;
+    Focused:       bool;
+    Changed:       bool;
+    Dragging:      bool;
+    DragX, DragY:  f32;         // movement in this frame
+    WheelX:        f32;         // wheel consumed by this node
+    WheelY:        f32;
 }
 
-DrawKind :: enum u8 { Rect; Border; Text; ClipPush; ClipPop; }
+DrawKind :: enum u8 {
+    Rect;
+    Border;
+    Text;
+    Line;
+    Image;
+    ClipPush;
+    ClipPop;
+    Custom;
+}
 
 DrawCmd :: struct {
-    Kind:     DrawKind;
-    Rect:     Rect;
-    Color:    Color;
-    Rounding: f32;
-    Text:     string;         // in the frame arena: valid until the next uiBegin
+    Kind:        DrawKind;
+    Rect:        Rect;
+    Color:       Color;
+    Rounding:    f32;
+    BorderWidth: f32;
+    FontSize:    f32;
+    Text:        string;        // in the frame arena: valid until the next uiBegin
+    Texture:     TextureID;
+    Node:        *Node;
+    CustomDraw:  CustomDrawProc;
+    UserData:    *void;
 }
+
+PaintEntry :: struct {
+    Node:  *Node;
+    Clip:  Rect;
+    Alpha: f32;
+    Z:     s16;
+}
+
+MeasureTextProc  :: (text: string, fontSize: f32, userData: *void) -> [2] f32;
+ClipboardGetProc :: (userData: *void) -> string;
+ClipboardSetProc :: (text: string, userData: *void);
 
 OwnedArena :: #if VIRTUAL then VirtualArena else Arena;
 
+DOUBLE_CLICK_TIME :: 0.4;
+CLICK_SLOP        :: 4.0;
+DRAG_SLOP         :: 4.0;
+
 UIContext :: struct {
-    Arena:      Allocator;    // persistent
-    Frame:      Allocator;    // cleared each frame: needs FreeAll
-    OwnArena:   OwnedArena;   // used when uiInit gets no persistent arena
-    OwnFrame:   OwnedArena;   // used when uiInit gets no frame arena
+    Arena:      Allocator;      // persistent
+    Frame:      Allocator;      // cleared each frame: needs FreeAll
+    OwnArena:   OwnedArena;     // used when uiInit gets no persistent arena
+    OwnFrame:   OwnedArena;     // used when uiInit gets no frame arena
     OwnsArena:  bool;
     OwnsFrame:  bool;
 
@@ -175,20 +458,59 @@ UIContext :: struct {
     Root:       *Node;
     Current:    *Node;
     FrameIndex: u64;
+    Time:       f64;
 
+    Theme:      Theme;
     Seeds:      [MAX_DEPTH] u64;
     SeedDepth:  s64;
     Styles:     [MAX_DEPTH] Style;
     StyleDepth: s64;
+    DisabledDepth: s64;
 
-    Input:         Input;
-    MouseWasDown:  bool;
-    LastMouse:     [2] f32;
-    Hot, Active:   u64;
-    NextHot:       u64;
-    WindowCount:   s64;           // windows in this frame, for the first position
+    // Optional host callbacks.
+    MeasureText:  MeasureTextProc;
+    ClipboardGet: ClipboardGetProc;
+    ClipboardSet: ClipboardSetProc;
+    UserData:     *void;
 
-    Draw:       [..] DrawCmd;
+    // Input and interaction state.
+    Input:          Input;
+    KeyEvents:      [] KeyEvent;    // frame copy of Input.KeyEvents
+    LastMouse:      [2] f32;
+    MouseWasDown:   bool;
+    RightWasDown:   bool;
+    MiddleWasDown:  bool;
+    Hot, Active:    u64;
+    PrevHot:        u64;
+    RightActive:    u64;
+    MiddleActive:   u64;
+    PressedID:      u64;
+    ReleasedID:     u64;
+    ClickedID:      u64;
+    RightClickedID: u64;
+    MiddleClickedID: u64;
+    DoubleClickedID: u64;
+    LastClickID:    u64;
+    LastClickTime:  f64;
+    LastClickPos:   [2] f32;
+    DragID:         u64;
+    DragStart:      [2] f32;
+    DragMoved:      bool;
+    FocusID:        u64;
+    FocusVisible:   bool;
+    NextFocusID:    u64;
+    NextFocusSet:   bool;
+    ScrollTarget:   u64;
+    WheelID:        [2] u64;
+    WheelAmount:    [2] f32;
+    Cursor:         Cursor;
+    WindowCount:    s64;
+    NextWindowZ:    s16;
+    PassWanted:     bool;
+    PassIndex:      s64;
+
+    PaintOrder: [..] PaintEntry;    // persistent capacity, rebuilt at uiEnd
+    Draw:       [..] DrawCmd;       // frame arena
 }
 
 // `arena` keeps the nodes and states, `frameArena` the data of one frame. Each one is an
@@ -231,6 +553,17 @@ isArenaType :: (T: Type) -> bool #compile_time { return T == Arena || T == Virtu
 arenaOf :: (a: *Arena) -> Allocator        #force_inline { return arenaAllocator(a); }
 arenaOf :: (a: *VirtualArena) -> Allocator #force_inline { return virtualArenaAllocator(a); }
 
+uiSetTheme :: (ui: *UIContext, theme: Theme) {
+    ui.Theme = theme;
+    ui.Styles[0] = styleFromTheme(theme);
+}
+
+uiTheme :: () -> *Theme #force_inline { return *context.UI.Theme; }
+
+uiCursor :: (ui: *UIContext) -> Cursor #force_inline { return ui.Cursor; }
+
+uiRequestPass :: () #force_inline { context.UI.PassWanted = true; }
+
 #scope_file
 
 makeOwnArena :: (a: *OwnedArena) -> Allocator {
@@ -252,14 +585,15 @@ initTables :: (ui: *UIContext) {
     assert(caps(ui.Frame) & .FreeAll != 0, "UI: the frame arena must support FreeAll");
 
     pushAllocator(ui.Arena);
-    ui.Nodes = Table.create(u64, *Node, 256);    // @Speed: in an Arena, growth leaves the old table behind
+    ui.Nodes = Table.create(u64, *Node, 256);
 
+    ui.Theme = DARK_THEME;
     ui.Styles[0] = DEFAULT_STYLE;
     ui.StyleDepth = 1;
+    ui.NextWindowZ = 10;
     if context.UI == null  context.UI = ui;
 }
 
-// Arena and VirtualArena both clear with FreeAll and keep their memory for the next frame.
 clearArena :: (a: Allocator) {
     a.Proc(.FreeAll, 0, 0, null, 0, a.Data);
 }
@@ -276,22 +610,70 @@ uiFrame :: (ui: *UIContext, input: Input, body: Code) #expand {
     #insert body;
 }
 
+// uiMultiFrame(*ui, input, 3) { ... }: repeats the frame when layout or state changes,
+// so widgets settle without one-frame lag. Input edges and DeltaTime arrive on pass 0 only.
+uiMultiFrame :: (ui: *UIContext, input: Input, maxPasses: s64 = 3, body: Code) #expand {
+    __old := context.UI;
+    context.UI = ui;
+    defer context.UI = __old;
+    __limit := max(cast(s64) 1, maxPasses);
+    for __pass: 0..<__limit {
+        __in := input;
+        if __pass > 0 {
+            __in.DeltaTime = 0;
+            __in.Wheel = 0;
+            __in.WheelX = 0;
+            __in.Text = "";
+            __emptyKeys: [] KeyEvent;
+            __in.KeyEvents = __emptyKeys;
+        }
+        ui.PassIndex = __pass;
+        ui.PassWanted = false;
+        uiBegin(__in);
+        #insert body;
+        uiEnd();
+        if !ui.PassWanted  break;
+    }
+    ui.PassIndex = 0;
+}
+
 uiBegin :: (input: Input) {
     ui := context.UI;
     ui.FrameIndex += 1;
     clearArena(ui.Frame);
-    empty: [..] DrawCmd;         // the old data was in the cleared frame arena
+    empty: [..] DrawCmd;
     ui.Draw = empty;
+
+    if input.Time > 0  ui.Time = input.Time;
+    else               ui.Time += cast(f64) max(0.0, input.DeltaTime);
 
     ui.LastMouse[0] = ui.Input.MouseX;
     ui.LastMouse[1] = ui.Input.MouseY;
-    ui.MouseWasDown = ui.Input.MouseDown;
+    ui.MouseWasDown  = ui.Input.MouseDown;
+    ui.RightWasDown  = ui.Input.MouseRight;
+    ui.MiddleWasDown = ui.Input.MouseMiddle;
     ui.Input = input;
-    ui.Hot = ui.NextHot;
-    ui.NextHot = 0;
-    if !input.MouseDown && !ui.MouseWasDown  ui.Active = 0;
+
+    // Copy key events into the frame arena so handlers can mark them consumed.
+    if input.KeyEvents.Count > 0 {
+        pushAllocator(ui.Frame);
+        copied := newArray(input.KeyEvents.Count, KeyEvent);
+        copyMemory(copied.Data, input.KeyEvents.Data, input.KeyEvents.Count * sizeOf(KeyEvent));
+        ui.KeyEvents = copied;
+    } else {
+        noKeys: [] KeyEvent;
+        ui.KeyEvents = noKeys;
+    }
+
+    if ui.NextFocusSet {
+        ui.FocusID = ui.NextFocusID;
+        ui.NextFocusSet = false;
+    }
+
+    beginInput(ui);
 
     ui.SeedDepth = 0;
+    ui.DisabledDepth = 0;
     ui.WindowCount = 0;
     ui.Current = null;
     ui.Root = touchNode(0x5EA4, "", .{ Width = px(input.ViewW), Height = px(input.ViewH) });
@@ -302,7 +684,9 @@ uiEnd :: () {
     ui := context.UI;
     assert(ui.Current == ui.Root, "UI: a container was not closed");
     pruneNodes(ui);
-    layoutRoot(ui.Root);
+    endInput(ui);
+    resolveTreeStates(ui.Root, false, false);
+    layoutRoot(ui, ui.Root);
     buildDrawList(ui);
 }
 
@@ -311,21 +695,43 @@ uiDrawList :: (ui: *UIContext) -> [] DrawCmd { return ui.Draw; }
 
 uiNodeCount :: (ui: *UIContext) -> s64 { return Table.count(ui.Nodes); }
 
-// IDs
-//
-// The base ID mixes the parent, the key seed, the label and the call site. The same base
-// twice in one frame (a widget in a loop without a key) gets a counter mixed in, so the
-// IDs stay stable while the order stays the same. `uiKey` and `uiList` make them stable
-// when the order changes.
+// Local painter: puts shapes into the current node's draw slot in node-local coordinates.
+paintRect :: (rect: Rect, color: Color, rounding: f32 = 0, over: bool = false) {
+    if rect.Size[0] <= 0 || rect.Size[1] <= 0 || color.A <= 0  return;
+    addPaintOp(.{ Kind = .Rect, Over = over, Rect = rect, Color = color, Rounding = rounding });
+}
+
+paintLine :: (x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color, over: bool = true) {
+    if width <= 0 || color.A <= 0  return;
+    addPaintOp(.{ Kind = .Line, Over = over, Rect = .{ .{ x0, y0 }, .{ x1, y1 } }, Width = width, Color = color });
+}
+
+paintCustom :: (draw: CustomDrawProc, userData: *void = null, over: bool = true) {
+    if draw == null  return;
+    addPaintOp(.{ Kind = .Custom, Over = over, Draw = draw, UserData = userData });
+}
 
 #scope_file
+
+addPaintOp :: (op: PaintOp) {
+    ui := context.UI;
+    n := ui.Current;
+    if n == null  return;
+    pushAllocator(ui.Frame);
+    p := new(PaintOp);
+    p.* = op;
+    p.Next = null;
+    if n.PaintTail != null  n.PaintTail.Next = p;
+    else                    n.PaintHead = p;
+    n.PaintTail = p;
+}
 
 FNV_OFFSET :: 0xcbf29ce484222325;
 FNV_PRIME  :: 0x100000001b3;
 
 hashBytes :: (seed: u64, data: *u8, count: s64) -> u64 {
     h := seed;
-    for i: 0..<count  h = (h ^ cast(u64) (data + i).*) * FNV_PRIME;   // @Bug: data[i] on a pointer derefs data first (stage 1)
+    for i: 0..<count  h = (h ^ cast(u64) (data + i).*) * FNV_PRIME;
     return h;
 }
 
@@ -363,8 +769,6 @@ pushSeed :: (seed: u64) {
 
 popSeed :: () { context.UI.SeedDepth -= 1; }
 
-// Nodes
-
 // Finds or makes the node for `id` and appends it to the current node.
 touchNode :: (baseID: u64, label: string, spec: NodeSpec) -> *Node {
     ui := context.UI;
@@ -388,6 +792,7 @@ touchNode :: (baseID: u64, label: string, spec: NodeSpec) -> *Node {
         }
         n.ID = id;
         Table.set(ui.Nodes, id, n);
+        if ui.PassIndex == 0  ui.PassWanted = true;
     }
 
     if n.LastFrame != ui.FrameIndex  n.DupCount = 0;
@@ -395,7 +800,10 @@ touchNode :: (baseID: u64, label: string, spec: NodeSpec) -> *Node {
     n.First = null;
     n.Last  = null;
     n.Next  = null;
+    n.PaintHead = null;
+    n.PaintTail = null;
     n.Spec  = spec;
+    if ui.DisabledDepth > 0  n.Spec.Flags |= .Disabled;
     n.Style = ui.Styles[ui.StyleDepth - 1];
     n.Label = frameString(label);
 
@@ -417,6 +825,11 @@ pushNode :: (label: string, spec: NodeSpec, loc: SourceCodeLocation) -> *Node {
 popNode :: () {
     ui := context.UI;
     ui.Current = ui.Current.Parent;
+}
+
+findNode :: (id: u64) -> *Node {
+    if id == 0  return null;
+    return lookup(context.UI, id);
 }
 
 // Copies `s` into the frame arena: the caller can pass a temp or a stack string.
@@ -475,7 +888,11 @@ pruneNodes :: (ui: *UIContext) {
     for dead {
         n := lookup(ui, it);
         Table.remove(ui.Nodes, it);
-        if ui.Active == it  ui.Active = 0;
+        if ui.Active == it       ui.Active = 0;
+        if ui.Hot == it          ui.Hot = 0;
+        if ui.FocusID == it      ui.FocusID = 0;
+        if ui.DragID == it       ui.DragID = 0;
+        if ui.LastClickID == it  ui.LastClickID = 0;
         n.NextFree = ui.FreeNodes;
         ui.FreeNodes = n;
     }

@@ -1,0 +1,421 @@
+// UI: interact.sm (zlib license, see LICENSE-ZLIB).
+//
+// Paint-order hit testing, mouse capture, double-click, wheel bubbling, keyboard
+// event consumption and Tab focus cycling.
+
+hit :: (r: Rect, x: f32, y: f32) -> bool #force_inline {
+    return x >= r.Pos[0] && y >= r.Pos[1] && x < r.Pos[0] + r.Size[0] && y < r.Pos[1] + r.Size[1];
+}
+
+rectIntersect :: (a: Rect, b: Rect) -> Rect {
+    x0 := max(a.Pos[0], b.Pos[0]);
+    y0 := max(a.Pos[1], b.Pos[1]);
+    x1 := min(a.Pos[0] + a.Size[0], b.Pos[0] + b.Size[0]);
+    y1 := min(a.Pos[1] + a.Size[1], b.Pos[1] + b.Size[1]);
+    return .{ .{ x0, y0 }, .{ max(0.0, x1 - x0), max(0.0, y1 - y0) } };
+}
+
+uiKeys :: () -> [] KeyEvent #force_inline { return context.UI.KeyEvents; }
+
+uiTakeKey :: (key: Key, mods: ModFlags = 0) -> bool {
+    ui := context.UI;
+    for * ui.KeyEvents {
+        if !it.Consumed && it.Key == key && it.Mods == mods && it.Action != .Release {
+            it.Consumed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uiSetFocus :: (id: u64) {
+    ui := context.UI;
+    ui.NextFocusID = id;
+    ui.NextFocusSet = true;
+    ui.FocusVisible = false;
+    ui.PassWanted = true;
+}
+
+uiClearFocus :: () {
+    ui := context.UI;
+    ui.NextFocusID = 0;
+    ui.NextFocusSet = true;
+    ui.FocusVisible = false;
+    ui.PassWanted = true;
+}
+
+uiHasFocus :: (n: *Node) -> bool #force_inline {
+    return n != null && context.UI.FocusID == n.ID;
+}
+
+uiFocusWithin :: (n: *Node) -> bool {
+    if n == null  return false;
+    ui := context.UI;
+    if ui.FocusID == 0  return false;
+    if ui.FocusID == n.ID  return true;
+    return isInSubtree(n.ID, findNode(ui.FocusID));
+}
+
+isInSubtree :: (ancestorID: u64, n: *Node) -> bool {
+    if ancestorID == 0  return false;
+    p := n;
+    for p != null {
+        if p.ID == ancestorID  return true;
+        p = p.Parent;
+    }
+    return false;
+}
+
+interact :: (n: *Node) -> Signal {
+    ui := context.UI;
+    in := *ui.Input;
+    sig: Signal;
+    sig.Node = n;
+
+    disabled := n.Spec.Flags & .Disabled != 0 || n.State & .Disabled != 0;
+    if disabled {
+        sig.State |= .Disabled;
+        n.HotT = 0;
+        n.ActiveT = 0;
+        return sig;
+    }
+
+    sig.Hovered      = ui.Hot == n.ID;
+    sig.HoverEntered = sig.Hovered && ui.PrevHot != n.ID;
+    sig.HoverExited  = !sig.Hovered && ui.PrevHot == n.ID;
+    sig.Focused      = ui.FocusID == n.ID;
+
+    sig.Pressed       = ui.PressedID == n.ID;
+    sig.Released      = ui.ReleasedID == n.ID;
+    sig.Clicked       = ui.ClickedID == n.ID;
+    sig.RightClicked  = ui.RightClickedID == n.ID;
+    sig.MiddleClicked = ui.MiddleClickedID == n.ID;
+    sig.DoubleClicked = ui.DoubleClickedID == n.ID;
+
+    // Focused clickable widgets activate on Space or Enter.
+    if sig.Focused && n.Spec.Flags & .Clickable != 0 {
+        if uiTakeKey(.Enter) || uiTakeKey(.Space) {
+            sig.Clicked = true;
+            ui.PassWanted = true;
+        }
+    }
+
+    if ui.Active == n.ID && in.MouseDown {
+        sig.Dragging = true;
+        sig.DragX = in.MouseX - ui.LastMouse[0];
+        sig.DragY = in.MouseY - ui.LastMouse[1];
+    }
+
+    if ui.WheelID[0] == n.ID  sig.WheelX = ui.WheelAmount[0];
+    if ui.WheelID[1] == n.ID  sig.WheelY = ui.WheelAmount[1];
+
+    if sig.Hovered  sig.State |= .Hover;
+    if ui.Active == n.ID  sig.State |= .Active;
+    if sig.Focused {
+        sig.State |= .Focus;
+        if ui.FocusVisible  sig.State |= .FocusVisible;
+    }
+    n.State = (n.State & ~(.Hover | .Active | .Focus | .FocusVisible)) | sig.State;
+
+    rate := min(1.0, max(0.0, in.DeltaTime) * 12.0);
+    n.HotT    += ((ifx sig.Hovered then 1.0 else 0.0) - n.HotT) * rate;
+    n.ActiveT += ((ifx ui.Active == n.ID then 1.0 else 0.0) - n.ActiveT) * rate;
+    return sig;
+}
+
+isScrollableAxis :: (n: *Node, axis: s64) -> bool #force_inline {
+    if axis == 0  return n.Spec.Flags & .ScrollX != 0;
+    return n.Spec.Flags & .Scroll != 0;
+}
+
+#scope_file
+
+isHitTarget :: (n: *Node) -> bool {
+    if n.Spec.Flags & (.Clickable | .Focusable | .Draggable | .Hoverable) != 0  return true;
+    // Opaque floating containers (windows, popups) block clicks from passing through.
+    if n.Spec.Flags & .Floating != 0 && n.Spec.Flags & (.Background | .Border) != 0  return true;
+    return false;
+}
+
+hitTest :: (ui: *UIContext) -> u64, u64 {
+    mx := ui.Input.MouseX;
+    my := ui.Input.MouseY;
+    hovered:  u64 = 0;
+    scroller: u64 = 0;
+
+    i := ui.PaintOrder.Count - 1;
+    for i >= 0 {
+        e := ui.PaintOrder[i];
+        i -= 1;
+        n := e.Node;
+        if n == null  continue;
+        if n.Spec.Flags & .PassThrough != 0  continue;
+
+        r := n.Rect;
+        if n.Spec.HitPad > 0 {
+            p := n.Spec.HitPad;
+            r.Pos[0]  -= p;
+            r.Pos[1]  -= p;
+            r.Size[0] += 2 * p;
+            r.Size[1] += 2 * p;
+        }
+        if !hit(r, mx, my) || !hit(e.Clip, mx, my)  continue;
+
+        if scroller == 0 && (n.Spec.Flags & (.Scroll | .ScrollX | .Wheel) != 0) {
+            if n.State & .Disabled == 0  scroller = n.ID;
+        }
+        if hovered == 0 && isHitTarget(n) {
+            if n.State & .Disabled == 0 {
+                hovered = n.ID;
+            } else if n.Spec.Flags & .Floating != 0 {
+                // Disabled floating container still blocks hits behind it.
+                hovered = 0;
+                break;
+            }
+        }
+        if hovered != 0 && scroller != 0  break;
+    }
+    return hovered, scroller;
+}
+
+routeWheel :: (ui: *UIContext) {
+    rawX := ui.Input.WheelX;
+    rawY := ui.Input.Wheel;
+    if ui.Input.Mods & .Shift != 0 && rawX == 0 && rawY != 0 {
+        rawX = rawY;
+        rawY = 0;
+    }
+    if rawX == 0 && rawY == 0  return;
+
+    start := findNode(ui.ScrollTarget);
+    if start == null  return;
+
+    raw := [2] f32.[ rawX, rawY ];
+    for axis: 0..<2 {
+        if raw[axis] == 0  continue;
+        n := start;
+        for n != null {
+            if n.Spec.Flags & .Wheel != 0 {
+                ui.WheelID[axis] = n.ID;
+                ui.WheelAmount[axis] = raw[axis];
+                break;
+            }
+            if isScrollableAxis(n, axis) {
+                pad := nodePadEdges(n);
+                padSum := ifx axis == 0 then pad.Left + pad.Right else pad.Top + pad.Bottom;
+                inner := max(0.0, n.Rect.Size[axis] - padSum);
+                lim := max(0.0, n.Content[axis] - inner);
+                delta := -raw[axis] * LINE_H * 3.0;
+                room := ifx delta > 0 then lim - n.Scroll[axis] else n.Scroll[axis];
+                if lim > 0.01 && room > 0.01 {
+                    prev := n.Scroll[axis];
+                    n.Scroll[axis] = clamp(n.Scroll[axis] + delta, 0.0, lim);
+                    ui.WheelID[axis] = n.ID;
+                    ui.WheelAmount[axis] = n.Scroll[axis] - prev;
+                    break;
+                }
+            }
+            n = n.Parent;
+        }
+    }
+}
+
+resolveCursor :: (ui: *UIContext) {
+    ui.Cursor = .Default;
+    target := ifx ui.Active != 0 then ui.Active else ui.Hot;
+    if target == 0  return;
+    n := findNode(target);
+    if n == null  return;
+    if n.State & .Disabled != 0 {
+        ui.Cursor = .NotAllowed;
+        return;
+    }
+    if n.Spec.Cursor != .Default {
+        ui.Cursor = n.Spec.Cursor;
+        return;
+    }
+    if n.Spec.Flags & .Draggable != 0 {
+        ui.Cursor = ifx ui.Active == n.ID then .Grabbing else .Grab;
+        return;
+    }
+    if n.Spec.Flags & .Clickable != 0  ui.Cursor = .Pointer;
+}
+
+#scope_export
+
+beginInput :: (ui: *UIContext) {
+    in := *ui.Input;
+
+    ui.PressedID       = 0;
+    ui.ReleasedID      = 0;
+    ui.ClickedID       = 0;
+    ui.RightClickedID  = 0;
+    ui.MiddleClickedID = 0;
+    ui.DoubleClickedID = 0;
+    ui.WheelID         = .{ 0, 0 };
+    ui.WheelAmount     = .{ 0, 0 };
+
+    ui.PrevHot = ui.Hot;
+    hitID, scrollerID := hitTest(ui);
+    ui.ScrollTarget = scrollerID;
+
+    // While captured by Active, only Active can be hovered.
+    if ui.Active != 0 {
+        ui.Hot = ifx hitID == ui.Active then ui.Active else 0;
+    } else {
+        ui.Hot = hitID;
+    }
+
+    pressed  := in.MouseDown && !ui.MouseWasDown;
+    released := !in.MouseDown && ui.MouseWasDown;
+
+    if pressed {
+        ui.Active = hitID;
+        ui.PressedID = hitID;
+        n := findNode(hitID);
+        if n != null && n.Spec.Flags & .Draggable != 0 {
+            ui.DragID = hitID;
+            ui.DragStart = .{ in.MouseX, in.MouseY };
+            ui.DragMoved = false;
+        }
+        if n != null && n.Spec.Flags & .Focusable != 0 {
+            ui.FocusID = hitID;
+            ui.FocusVisible = false;
+        } else if n == null || !isInSubtree(ui.FocusID, n) {
+            ui.FocusID = 0;
+            ui.FocusVisible = false;
+        }
+    }
+
+    if ui.DragID != 0 && in.MouseDown && !ui.DragMoved {
+        dx := abs(in.MouseX - ui.DragStart[0]);
+        dy := abs(in.MouseY - ui.DragStart[1]);
+        if dx >= DRAG_SLOP || dy >= DRAG_SLOP  ui.DragMoved = true;
+    }
+
+    if released {
+        ui.ReleasedID = hitID;
+        if ui.Active != 0 && ui.Active == hitID {
+            ui.ClickedID = hitID;
+            if ui.LastClickID == hitID &&
+               (ui.Time - ui.LastClickTime) <= DOUBLE_CLICK_TIME &&
+               abs(in.MouseX - ui.LastClickPos[0]) <= CLICK_SLOP &&
+               abs(in.MouseY - ui.LastClickPos[1]) <= CLICK_SLOP {
+                ui.DoubleClickedID = hitID;
+                ui.LastClickID = 0;
+            } else {
+                ui.LastClickID = hitID;
+                ui.LastClickTime = ui.Time;
+                ui.LastClickPos = .{ in.MouseX, in.MouseY };
+            }
+        }
+        ui.Active = 0;
+        ui.DragID = 0;
+        ui.DragMoved = false;
+    }
+
+    if !in.MouseDown && !ui.MouseWasDown {
+        ui.Active = 0;
+        ui.DragID = 0;
+    }
+
+    // Right button.
+    if in.MouseRight && !ui.RightWasDown  ui.RightActive = hitID;
+    if !in.MouseRight && ui.RightWasDown {
+        if ui.RightActive != 0 && ui.RightActive == hitID  ui.RightClickedID = hitID;
+        ui.RightActive = 0;
+    }
+
+    // Middle button.
+    if in.MouseMiddle && !ui.MiddleWasDown  ui.MiddleActive = hitID;
+    if !in.MouseMiddle && ui.MiddleWasDown {
+        if ui.MiddleActive != 0 && ui.MiddleActive == hitID  ui.MiddleClickedID = hitID;
+        ui.MiddleActive = 0;
+    }
+
+    routeWheel(ui);
+    resolveCursor(ui);
+}
+
+#scope_file
+
+findLastFocusScope :: (n: *Node, last: **Node) {
+    if n.Spec.Flags & .FocusScope != 0  last.* = n;
+    for children(n)  findLastFocusScope(it, last);
+}
+
+focusScopeRoot :: (ui: *UIContext) -> *Node {
+    f := findNode(ui.FocusID);
+    if f != null {
+        p := f;
+        for p != null {
+            if p.Spec.Flags & .FocusScope != 0  return p;
+            p = p.Parent;
+        }
+    }
+    if ui.Root == null  return null;
+    last: *Node = null;
+    findLastFocusScope(ui.Root, *last);
+    return ifx last != null then last else ui.Root;
+}
+
+collectFocusables :: (n: *Node, out: *[..] *Node) {
+    if n.Spec.Flags & .Disabled != 0  return;
+    if n.Spec.Flags & .Focusable != 0  arrayAdd(out, n);
+    for children(n)  collectFocusables(it, out);
+}
+
+#scope_export
+
+endInput :: (ui: *UIContext) {
+    // Unconsumed Tab / Shift+Tab cycles focus inside the active focus scope.
+    tabForward  := uiTakeKey(.Tab);
+    tabBackward := !tabForward && uiTakeKey(.Tab, .Shift);
+    if tabForward || tabBackward {
+        root := focusScopeRoot(ui);
+        if root != null {
+            pushAllocator(ui.Frame);
+            list: [..] *Node;
+            collectFocusables(root, *list);
+            if list.Count > 0 {
+                idx: s64 = -1;
+                for list  if it.ID == ui.FocusID { idx = itIndex; break; }
+                nextIdx: s64 = 0;
+                if tabForward {
+                    nextIdx = ifx idx < 0 || idx + 1 >= list.Count then 0 else idx + 1;
+                } else {
+                    nextIdx = ifx idx <= 0 then list.Count - 1 else idx - 1;
+                }
+                ui.NextFocusID = list[nextIdx].ID;
+                ui.NextFocusSet = true;
+                ui.FocusVisible = true;
+                ui.PassWanted = true;
+            }
+        }
+    }
+
+    // Unconsumed Escape drops focus.
+    if !ui.NextFocusSet && ui.FocusID != 0 && uiTakeKey(.Escape) {
+        ui.NextFocusID = 0;
+        ui.NextFocusSet = true;
+        ui.FocusVisible = false;
+        ui.PassWanted = true;
+    }
+}
+
+resolveTreeStates :: (n: *Node, disabled: bool, groupHover: bool) -> bool {
+    if n == null  return false;
+    n.State &= ~(.Disabled | .GroupHover | .FocusWithin);
+    if disabled || n.Spec.Flags & .Disabled != 0  n.State |= .Disabled;
+    if groupHover  n.State |= .GroupHover;
+
+    childGroup := groupHover;
+    if n.Spec.Flags & .Group != 0  childGroup = n.State & .Hover != 0;
+
+    hasFocus := n.State & .Focus != 0;
+    for children(n) {
+        if resolveTreeStates(it, n.State & .Disabled != 0, childGroup)  hasFocus = true;
+    }
+    if hasFocus && n.State & .Focus == 0  n.State |= .FocusWithin;
+    return hasFocus;
+}

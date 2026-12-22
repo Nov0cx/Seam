@@ -1,7 +1,8 @@
 // UI: layout.sm (zlib license, see LICENSE-ZLIB).
 //
-// Layout runs once per frame at uiEnd: measure bottom-up, then place top-down.
-// Axis index 0 is X, 1 is Y. The result stays in Node.Rect for the hit tests of the next frame.
+// Flexbox layout (measure bottom-up, place top-down) and paint-order draw emission.
+// Axis index 0 is X, 1 is Y. The result stays in Node.Rect and UIContext.PaintOrder
+// for the hit tests of the next frame.
 
 ChildIter :: struct { First: *Node; }
 
@@ -20,55 +21,111 @@ forExpansion :: (c: ChildIter, body: Code, flags: ForFlags) #expand {
     }
 }
 
-layoutRoot :: (root: *Node) {
-    measure(root);
+nodePadEdges :: (n: *Node) -> Edges #force_inline {
+    e := n.Style.PadEdges;
+    if e.Left != 0 || e.Top != 0 || e.Right != 0 || e.Bottom != 0  return e;
+    p := n.Style.Padding;
+    return .{ p, p, p, p };
+}
+
+measureText :: (ui: *UIContext, text: string, fontSize: f32) -> [2] f32 {
+    fs := ifx fontSize > 0 then fontSize else LINE_H;
+    if ui.MeasureText != null  return ui.MeasureText(text, fs, ui.UserData);
+    scale := fs / LINE_H;
+    return .{ cast(f32) text.Count * GLYPH_W * scale, fs };
+}
+
+layoutRoot :: (ui: *UIContext, root: *Node) {
+    measure(ui, root);
     r: Rect;
     r.Size[0] = root.Spec.Width.Value;
     r.Size[1] = root.Spec.Height.Value;
-    place(root, r);
+    place(ui, root, r);
 }
 
 buildDrawList :: (ui: *UIContext) {
-    pushAllocator(ui.Frame);    // ui.Draw takes it at its first growth
-    emit(ui, ui.Root);
+    ui.PaintOrder.Count = 0;
+    pushAllocator(ui.Frame);
+    floats: [..] FloatEntry;
+    emit(ui, ui.Root, ui.Root.Rect, 1.0, *floats);
+
+    // Stable insertion sort by Z so higher-Z floating windows/popups paint on top.
+    for i: 1..<floats.Count {
+        key := floats[i];
+        j := i - 1;
+        for j >= 0 && floats[j].Z > key.Z {
+            floats[j + 1] = floats[j];
+            j -= 1;
+        }
+        floats[j + 1] = key;
+    }
+    for floats {
+        nested: [..] FloatEntry;
+        emit(ui, it.Node, ui.Root.Rect, it.Alpha, *nested);
+        // Emit any floating popups/tooltips spawned inside this floating window.
+        for n: nested  emit(ui, n.Node, ui.Root.Rect, n.Alpha, *nested);
+    }
 }
 
 #scope_file
+
+FloatEntry :: struct {
+    Node:  *Node;
+    Alpha: f32;
+    Z:     s16;
+}
 
 specSize :: (n: *Node, axis: s64) -> Size #force_inline {
     return ifx axis == 0 then n.Spec.Width else n.Spec.Height;
 }
 
+edgeStart :: (e: Edges, axis: s64) -> f32 #force_inline {
+    return ifx axis == 0 then e.Left else e.Top;
+}
+
+edgeEnd :: (e: Edges, axis: s64) -> f32 #force_inline {
+    return ifx axis == 0 then e.Right else e.Bottom;
+}
+
+edgeTotal :: (e: Edges, axis: s64) -> f32 #force_inline {
+    return ifx axis == 0 then e.Left + e.Right else e.Top + e.Bottom;
+}
+
 isFloating :: (n: *Node) -> bool #force_inline { return n.Spec.Flags & .Floating != 0; }
 
-// @Incomplete: fixed glyph metrics and byte count. A font module gives real advances.
-textSize :: (s: string, axis: s64) -> f32 {
-    return ifx axis == 0 then cast(f32) s.Count * GLYPH_W else LINE_H;
+clampAxis :: (v: f32, n: *Node, axis: s64) -> f32 #force_inline {
+    res := v;
+    if n.Spec.MinSize[axis] > 0  res = max(res, n.Spec.MinSize[axis]);
+    if n.Spec.MaxSize[axis] > 0  res = min(res, n.Spec.MaxSize[axis]);
+    return max(0.0, res);
 }
 
-// Size before placement: Fixed gives its value, Fit and Fill give content plus padding.
+// Natural size before placement. Scrolled axes do not push content size to their parent.
 minSize :: (n: *Node, axis: s64) -> f32 {
     s := specSize(n, axis);
-    if s.Kind == .Fixed  return s.Value;
-    return n.Content[axis] + 2 * n.Style.Padding;
+    if s.Kind == .Fixed  return clampAxis(s.Value, n, axis);
+    pad := edgeTotal(nodePadEdges(n), axis);
+    content := ifx isScrollableAxis(n, axis) then 0.0 else n.Content[axis];
+    return clampAxis(content + pad, n, axis);
 }
 
-measure :: (n: *Node) {
+measure :: (ui: *UIContext, n: *Node) {
     main := cast(s64) n.Spec.Layout;
     content: [2] f32;
     count: s64 = 0;
 
     if n.Spec.Flags & .Text != 0 {
-        content[0] = textSize(n.Label, 0);
-        content[1] = textSize(n.Label, 1);
+        ts := measureText(ui, n.Label, n.Style.FontSize);
+        content[0] = ts[0];
+        content[1] = ts[1];
         count = 1;
     }
 
     for children(n) {
-        measure(it);
+        measure(ui, it);
         if isFloating(it)  continue;
         for axis: 0..<2 {
-            size := minSize(it, axis);
+            size := minSize(it, axis) + edgeTotal(it.Spec.Margin, axis);
             if axis == main  content[axis] += size;
             else             content[axis] = max(content[axis], size);
         }
@@ -79,91 +136,309 @@ measure :: (n: *Node) {
     n.Content = content;
 }
 
-place :: (n: *Node, rect: Rect) {
+resolveAlign :: (child: *Node, parent: *Node) -> Align #force_inline {
+    if child.Spec.AlignSelf != .Auto  return child.Spec.AlignSelf;
+    return parent.Spec.Align;
+}
+
+childBaseSize :: (child: *Node, axis: s64, innerSize: f32) -> f32 {
+    s := specSize(child, axis);
+    if s.Kind == .Pct  return clampAxis(innerSize * s.Value * 0.01, child, axis);
+    return minSize(child, axis);
+}
+
+placeLine :: (
+    ui: *UIContext,
+    n: *Node,
+    items: [] *Node,
+    inner: Rect,
+    main: s64,
+    cross: s64,
+    crossPos: f32,
+    lineCross: f32,
+    textOffset: f32
+) {
+    gap := n.Style.Gap;
+    availMain := max(0.0, inner.Size[main] - textOffset);
+
+    used:    f32 = 0;
+    weights: f32 = 0;
+    for items {
+        m := edgeTotal(it.Spec.Margin, main);
+        s := specSize(it, main);
+        if s.Kind == .Fill  weights += max(0.0, s.Value);
+        else                used += childBaseSize(it, main, availMain);
+        used += m;
+    }
+    if items.Count > 1  used += gap * cast(f32) (items.Count - 1);
+    free := max(0.0, availMain - used);
+
+    // Justify only shifts when no Fill item consumed the leftover space.
+    leadOffset: f32 = 0;
+    extraGap:   f32 = 0;
+    if weights <= 0 && free > 0 && items.Count > 0 {
+        if n.Spec.Justify == .Center {
+            leadOffset = free * 0.5;
+        } else if n.Spec.Justify == .End {
+            leadOffset = free;
+        } else if n.Spec.Justify == .SpaceBetween {
+            if items.Count > 1  extraGap = free / cast(f32) (items.Count - 1);
+        } else if n.Spec.Justify == .SpaceAround {
+            step := free / cast(f32) items.Count;
+            leadOffset = step * 0.5;
+            extraGap = step;
+        } else if n.Spec.Justify == .SpaceEvenly {
+            step := free / cast(f32) (items.Count + 1);
+            leadOffset = step;
+            extraGap = step;
+        }
+    }
+
+    cursor := inner.Pos[main] - n.Scroll[main] + textOffset + leadOffset;
+    for items {
+        r: Rect;
+        sMain  := specSize(it, main);
+        sCross := specSize(it, cross);
+        mMain0  := edgeStart(it.Spec.Margin, main);
+        mMain1  := edgeEnd(it.Spec.Margin, main);
+        mCross0 := edgeStart(it.Spec.Margin, cross);
+        mCross1 := edgeEnd(it.Spec.Margin, cross);
+
+        if sMain.Kind == .Fill && weights > 0 {
+            r.Size[main] = clampAxis(free * sMain.Value / weights, it, main);
+        } else {
+            r.Size[main] = childBaseSize(it, main, availMain);
+        }
+
+        align := resolveAlign(it, n);
+        availCross := max(0.0, lineCross - mCross0 - mCross1);
+        if sCross.Kind == .Fill || (align == .Stretch && sCross.Kind == .Fit) {
+            r.Size[cross] = clampAxis(availCross, it, cross);
+        } else {
+            r.Size[cross] = childBaseSize(it, cross, availCross);
+        }
+
+        crossOff: f32 = mCross0;
+        if align == .Center  crossOff = mCross0 + max(0.0, (availCross - r.Size[cross]) * 0.5);
+        if align == .End     crossOff = mCross0 + max(0.0, availCross - r.Size[cross]);
+
+        r.Pos[main]  = cursor + mMain0;
+        r.Pos[cross] = crossPos + crossOff;
+        place(ui, it, r);
+        cursor += mMain0 + r.Size[main] + mMain1 + gap + extraGap;
+    }
+}
+
+place :: (ui: *UIContext, n: *Node, rect: Rect) {
     n.Rect = rect;
     main  := cast(s64) n.Spec.Layout;
     cross := 1 - main;
-    pad   := n.Style.Padding;
+    pad   := nodePadEdges(n);
     gap   := n.Style.Gap;
 
     inner: Rect;
     for axis: 0..<2 {
-        inner.Pos[axis]  = rect.Pos[axis] + pad;
-        inner.Size[axis] = max(0.0, rect.Size[axis] - 2 * pad);
+        inner.Pos[axis]  = rect.Pos[axis] + edgeStart(pad, axis);
+        inner.Size[axis] = max(0.0, rect.Size[axis] - edgeTotal(pad, axis));
     }
 
-    if n.Spec.Flags & .Scroll != 0 {
-        for axis: 0..<2  n.Scroll[axis] = clamp(n.Scroll[axis], 0.0, max(0.0, n.Content[axis] - inner.Size[axis]));
-    }
-
-    used:    f32 = 0;
-    weights: f32 = 0;
-    count:   s64 = 0;
-    if n.Spec.Flags & .Text != 0 {          // the label comes first on the main axis
-        used = textSize(n.Label, main);
-        count = 1;
-    }
+    // Place floating children independently of flow.
     for children(n) {
-        if isFloating(it)  continue;
-        s := specSize(it, main);
-        if s.Kind == .Fill  weights += s.Value;
-        else                used += minSize(it, main);
-        count += 1;
-    }
-    if count > 1  used += gap * cast(f32) (count - 1);
-    free := max(0.0, inner.Size[main] - used);
-
-    cursor := inner.Pos[main] - n.Scroll[main];
-    if n.Spec.Flags & .Text != 0  cursor += textSize(n.Label, main) + gap;
-
-    for children(n) {
+        if !isFloating(it)  continue;
         r: Rect;
-        if isFloating(it) {
-            // The position is retained: the owner (a window) moves it.
-            r.Pos = it.Rect.Pos;
-            for axis: 0..<2  r.Size[axis] = minSize(it, axis);
-            place(it, r);
-            continue;
-        }
-
-        s := specSize(it, main);
-        r.Size[main] = ifx s.Kind == .Fill then free * s.Value / weights else minSize(it, main);
-        r.Size[cross] = ifx specSize(it, cross).Kind == .Fill then inner.Size[cross] else minSize(it, cross);
-        r.Pos[main]  = cursor;
-        r.Pos[cross] = inner.Pos[cross] - n.Scroll[cross];
-        place(it, r);
-        cursor += r.Size[main] + gap;
+        r.Pos = it.Rect.Pos;
+        for axis: 0..<2  r.Size[axis] = childBaseSize(it, axis, inner.Size[axis]);
+        place(ui, it, r);
     }
+
+    // Clamp scroll offsets against measured content.
+    for axis: 0..<2 {
+        if isScrollableAxis(n, axis) {
+            n.Scroll[axis] = clamp(n.Scroll[axis], 0.0, max(0.0, n.Content[axis] - inner.Size[axis]));
+        }
+    }
+
+    // Gather in-flow children.
+    pushAllocator(ui.Frame);
+    flow: [..] *Node;
+    for children(n)  if !isFloating(it)  arrayAdd(*flow, it);
+    if flow.Count == 0  return;
+
+    hasText := n.Spec.Flags & .Text != 0;
+    textOffset: f32 = 0;
+    if hasText {
+        ts := measureText(ui, n.Label, n.Style.FontSize);
+        textOffset = ts[main] + gap;
+    }
+
+    if !n.Spec.Wrap {
+        placeLine(ui, n, flow, inner, main, cross, inner.Pos[cross] - n.Scroll[cross], inner.Size[cross], textOffset);
+        return;
+    }
+
+    // Multi-line flex wrap.
+    lineStart: s64 = 0;
+    crossCursor := inner.Pos[cross] - n.Scroll[cross];
+    maxMain := max(0.0, inner.Size[main] - textOffset);
+    totalCross: f32 = 0;
+    maxLineMain: f32 = 0;
+
+    for lineStart < flow.Count {
+        lineMain: f32 = 0;
+        lineCross: f32 = 0;
+        lineEnd := lineStart;
+        for lineEnd < flow.Count {
+            it := flow[lineEnd];
+            w := childBaseSize(it, main, maxMain) + edgeTotal(it.Spec.Margin, main);
+            h := childBaseSize(it, cross, inner.Size[cross]) + edgeTotal(it.Spec.Margin, cross);
+            addGap := ifx lineEnd > lineStart then gap else 0.0;
+            if lineEnd > lineStart && lineMain + addGap + w > maxMain  break;
+            lineMain += addGap + w;
+            lineCross = max(lineCross, h);
+            lineEnd += 1;
+        }
+        lineSlice := flow[lineStart..<lineEnd];
+        placeLine(ui, n, lineSlice, inner, main, cross, crossCursor, lineCross, ifx lineStart == 0 then textOffset else 0.0);
+        if lineStart > 0  totalCross += gap;
+        totalCross += lineCross;
+        maxLineMain = max(maxLineMain, lineMain);
+        crossCursor += lineCross + gap;
+        lineStart = lineEnd;
+    }
+
+    n.Content[main]  = max(n.Content[main], maxLineMain);
+    n.Content[cross] = max(n.Content[cross], totalCross);
 }
 
 mixColor :: (a: Color, b: Color, t: f32) -> Color {
     return .{ a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t, a.A + (b.A - a.A) * t };
 }
 
-// Draw order: the node, its children in the layout, then its floating children on top.
-emit :: (ui: *UIContext, n: *Node) {
+emitPaintOps :: (ui: *UIContext, n: *Node, over: bool, alpha: f32) {
+    op := n.PaintHead;
+    for op != null {
+        if op.Over == over {
+            col := fade(op.Color, alpha);
+            if op.Kind == .Rect {
+                r := Rect.{
+                    .{ n.Rect.Pos[0] + op.Rect.Pos[0], n.Rect.Pos[1] + op.Rect.Pos[1] },
+                    op.Rect.Size
+                };
+                arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = r, Color = col, Rounding = op.Rounding });
+            } else if op.Kind == .Line {
+                r := Rect.{
+                    .{ n.Rect.Pos[0] + op.Rect.Pos[0], n.Rect.Pos[1] + op.Rect.Pos[1] },
+                    .{ n.Rect.Pos[0] + op.Rect.Size[0], n.Rect.Pos[1] + op.Rect.Size[1] }
+                };
+                arrayAdd(*ui.Draw, .{ Kind = .Line, Rect = r, Color = col, BorderWidth = op.Width });
+            } else if op.Kind == .Custom {
+                arrayAdd(*ui.Draw, .{ Kind = .Custom, Rect = n.Rect, Node = n, CustomDraw = op.Draw, UserData = op.UserData });
+            }
+        }
+        op = op.Next;
+    }
+}
+
+emitScrollbars :: (ui: *UIContext, n: *Node, alpha: f32) {
+    if n.Spec.Flags & .NoBars != 0  return;
+    pad := nodePadEdges(n);
+    BAR_W :: 6.0;
+    BAR_INSET :: 2.0;
+
+    if isScrollableAxis(n, 1) {
+        innerH := max(0.0, n.Rect.Size[1] - pad.Top - pad.Bottom);
+        if n.Content[1] > innerH + 0.5 && innerH > 0 {
+            trackH := max(0.0, n.Rect.Size[1] - 2 * BAR_INSET);
+            thumbH := max(16.0, trackH * (innerH / n.Content[1]));
+            maxScroll := max(1.0, n.Content[1] - innerH);
+            t := clamp(n.Scroll[1] / maxScroll, 0.0, 1.0);
+            thumbY := n.Rect.Pos[1] + BAR_INSET + (trackH - thumbH) * t;
+            r := Rect.{ .{ n.Rect.Pos[0] + n.Rect.Size[0] - BAR_W - BAR_INSET, thumbY }, .{ BAR_W, thumbH } };
+            arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = r, Color = fade(ui.Theme.Scrollbar, alpha), Rounding = BAR_W * 0.5 });
+        }
+    }
+    if isScrollableAxis(n, 0) {
+        innerW := max(0.0, n.Rect.Size[0] - pad.Left - pad.Right);
+        if n.Content[0] > innerW + 0.5 && innerW > 0 {
+            trackW := max(0.0, n.Rect.Size[0] - 2 * BAR_INSET);
+            thumbW := max(16.0, trackW * (innerW / n.Content[0]));
+            maxScroll := max(1.0, n.Content[0] - innerW);
+            t := clamp(n.Scroll[0] / maxScroll, 0.0, 1.0);
+            thumbX := n.Rect.Pos[0] + BAR_INSET + (trackW - thumbW) * t;
+            r := Rect.{ .{ thumbX, n.Rect.Pos[1] + n.Rect.Size[1] - BAR_W - BAR_INSET }, .{ thumbW, BAR_W } };
+            arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = r, Color = fade(ui.Theme.Scrollbar, alpha), Rounding = BAR_W * 0.5 });
+        }
+    }
+}
+
+recordPaint :: (ui: *UIContext, n: *Node, clip: Rect, alpha: f32) {
+    pushAllocator(ui.Arena);
+    arrayAdd(*ui.PaintOrder, .{ Node = n, Clip = clip, Alpha = alpha, Z = n.Spec.Z });
+}
+
+// Draw order: the node, its children in the layout, then floating children collected for Z-sorted emit.
+emit :: (ui: *UIContext, n: *Node, clip: Rect, parentAlpha: f32, floats: *[..] FloatEntry) {
     flags := n.Spec.Flags;
     st    := *n.Style;
+    op    := ifx st.Opacity > 0 then st.Opacity else 1.0;
+    alpha := parentAlpha * op;
+    if n.State & .Disabled != 0  alpha *= 0.5;
+
+    recordPaint(ui, n, clip, alpha);
+    pushAllocator(ui.Frame);
 
     if flags & .Background != 0 {
         color := mixColor(mixColor(st.Background, st.Hot, n.HotT), st.Active, n.ActiveT);
-        arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = n.Rect, Color = color, Rounding = st.Rounding });
+        arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = n.Rect, Color = fade(color, alpha), Rounding = st.Rounding });
+    }
+    if n.Spec.Texture != 0 {
+        arrayAdd(*ui.Draw, .{ Kind = .Image, Rect = n.Rect, Color = fade(n.Spec.Tint, alpha), Rounding = st.Rounding, Texture = n.Spec.Texture });
     }
     if flags & .Border != 0 {
-        arrayAdd(*ui.Draw, .{ Kind = .Border, Rect = n.Rect, Color = st.Border, Rounding = st.Rounding });
+        bw := ifx st.BorderWidth > 0 then st.BorderWidth else 1.0;
+        arrayAdd(*ui.Draw, .{ Kind = .Border, Rect = n.Rect, Color = fade(st.Border, alpha), Rounding = st.Rounding, BorderWidth = bw });
     }
+
+    emitPaintOps(ui, n, false, alpha);
+
     if flags & .Text != 0 {
-        r := n.Rect;
-        for axis: 0..<2  r.Pos[axis] += st.Padding;
-        r.Size[0] = textSize(n.Label, 0);
-        r.Size[1] = textSize(n.Label, 1);
-        arrayAdd(*ui.Draw, .{ Kind = .Text, Rect = r, Color = st.Text, Text = n.Label });
+        pad := nodePadEdges(n);
+        ts := measureText(ui, n.Label, st.FontSize);
+        innerW := max(0.0, n.Rect.Size[0] - pad.Left - pad.Right);
+        innerH := max(0.0, n.Rect.Size[1] - pad.Top - pad.Bottom);
+
+        tx := n.Rect.Pos[0] + pad.Left;
+        if n.Spec.TextAlign == .Center  tx += max(0.0, (innerW - ts[0]) * 0.5);
+        if n.Spec.TextAlign == .End     tx += max(0.0, innerW - ts[0]);
+
+        ty := n.Rect.Pos[1] + pad.Top;
+        if n.Spec.TextAlignV == .Center  ty += max(0.0, (innerH - ts[1]) * 0.5);
+        if n.Spec.TextAlignV == .End     ty += max(0.0, innerH - ts[1]);
+
+        r := Rect.{ .{ tx, ty }, ts };
+        fs := ifx st.FontSize > 0 then st.FontSize else LINE_H;
+        arrayAdd(*ui.Draw, .{ Kind = .Text, Rect = r, Color = fade(st.Text, alpha), FontSize = fs, Text = n.Label });
     }
 
-    clip := flags & .Clip != 0;
-    if clip  arrayAdd(*ui.Draw, .{ Kind = .ClipPush, Rect = n.Rect });
-    for children(n)  if !isFloating(it)  emit(ui, it);
-    if clip  arrayAdd(*ui.Draw, .{ Kind = .ClipPop });
+    clipping := flags & (.Clip | .Scroll | .ScrollX) != 0;
+    childClip := clip;
+    if clipping {
+        childClip = rectIntersect(clip, n.Rect);
+        arrayAdd(*ui.Draw, .{ Kind = .ClipPush, Rect = childClip, Rounding = st.Rounding });
+    }
+    for children(n) {
+        if isFloating(it) {
+            arrayAdd(floats, .{ Node = it, Alpha = alpha, Z = it.Spec.Z });
+        } else {
+            emit(ui, it, childClip, alpha, floats);
+        }
+    }
+    if clipping  arrayAdd(*ui.Draw, .{ Kind = .ClipPop });
 
-    for children(n)  if isFloating(it)  emit(ui, it);
+    emitScrollbars(ui, n, alpha);
+    emitPaintOps(ui, n, true, alpha);
+
+    if n.State & .FocusVisible != 0 {
+        arrayAdd(*ui.Draw, .{ Kind = .Border, Rect = n.Rect, Color = fade(st.FocusBorder, alpha), Rounding = st.Rounding, BorderWidth = 2.0 });
+    }
 }
