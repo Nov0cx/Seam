@@ -411,6 +411,28 @@ Peak memory of `resize` in MiB: Windows 5, 11 and 33; Linux 6, 8 and 8 (`platfor
 
 - `resize` of `native` is now faster than `platform` on both systems, below mimalloc on Windows and 3 percent above it on Linux. Before: 432 and 576 ms.
 
+### Checks and stress tests
+
+`tools/bench/heap_stress.sm` runs the stress program of `tests/run/heap_native_stress.sm` (`tools/bench/heap_stress_body.sm`) for a time. Each round starts 16 threads, which take the heaps of the threads of the last round. Each thread does 200,000 operations on 512 slots: replace a block (45 percent), resize it (20 percent), exchange it with a slot of a shared array of 64 blocks (15 percent; the next thread frees it remotely) and free it (20 percent). Sizes: 70 percent to 256 bytes, 20 percent to 4 KiB, 9.5 percent to 64 KiB, 0.5 percent from 128 KiB to 1 MiB; 10 percent of the blocks have an alignment of 32 to 4,096. Each block holds a pattern from its address. The program checks all bytes of the first and the last KiB of a block and every 251st byte between them: a new block and the new bytes of a resize must be zero, and a block must keep its pattern until its free. Same host, 300 seconds for each run (2026-12-22):
+
+| Run | Windows rounds | Windows wrong bytes | Linux rounds | Linux wrong bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `CHECKS = false` | 143 | 0 | 106 | 0 |
+| `CHECKS = true` | 137 | 0 | 111 | 0 |
+
+- The thread sanitizer reports nothing for `tests/run/heap_native_stress.sm` and `heap_native_stress_checks.sm` (3 rounds of 8 threads with 20,000 operations each).
+- A test of the program: without the zero fill of the new bytes of a resize in place, the short test finds 1,571,860 wrong bytes.
+- The rounds of the two builds are near: the checks of a free are a few loads. Other programs used the CPU during the runs.
+
+Run:
+
+```powershell
+.\build\stage1\seam.exe build tools/bench/heap_stress.sm -release -o build/bench/heap_stress.exe
+.\build\bench\heap_stress.exe 300 16
+```
+
+The arguments are the seconds and the threads. Set `CHECKS` in the file to `true` for a run with the checks of the heap.
+
 ## Reproducing
 
 With Thor:
