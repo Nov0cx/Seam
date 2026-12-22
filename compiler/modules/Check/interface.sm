@@ -645,9 +645,13 @@ resolveInterfaceMember :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     } else if val.Kind == .EnumType || val.Kind == .BasicLit || val.Kind == .CompoundLit {
         // shared
     } else {
-        // A type expression that is not a struct/enum/union literal: required constant.
+        // A type expression that is not a struct/enum/union literal: required procedure (if proc type) or required constant.
         op := checkExpr(c, val, null);
         if c.Yielded  return true;
+        if op.Mode == .Type && op.Type != null && op.Type.Kind == .Proc {
+            resolveMemberProcByType(c, e, op.Type);
+            return true;
+        }
         if e.Module.Iface.RequiredConsts == null {
             e.Module.Iface.RequiredConsts = HM.create(string, bool, 8, c.ScratchAlloc);
         }
@@ -853,6 +857,81 @@ isImplOpaque :: (e: *Entity) -> bool {
 markImplOpaque :: (e: *Entity, t: *Types.Type) {
     if t != null && (t.Kind == .Struct || t.Kind == .Union) && isImplOpaque(e) {
         t.OpaqueOwner = cast(*void) e.Module;
+    }
+}
+
+resolveMemberProcByType :: (c: *Checker, e: *Entity, t: *Types.Type) {
+    e.Kind = .Proc;
+    e.Type = t;
+    if t.Kind == .Invalid  return;
+    if e.OverloadSet == null && !waitImplMemberReady(c, e)  return;
+    ie, ok := findImplMember(c, e, acceptStub = false);
+    if !ok  return;
+    byType := e.OverloadSet != null;
+    if ie != null && (ie.Kind == .OverloadSet || byType) {
+        byType = true;
+        ie, ok = pickImplProc(c, ie, t);
+        if !ok  return;
+    }
+    if ie == null {
+        if byType {
+            impl := e.Module.ImplMod;
+            errorIn(c, impl.ImplSchema.EntryFile, impl.ImplSchema.DirectiveSpan, "the impl '%' of the interface '%' does not declare '%' with the type %", impl.ImplSchema.Name, e.Module.Iface.Name, e.Name, typeName(t));
+            noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+            e.Type = Types.tInvalid;
+            return;
+        }
+        reportMissingMember(c, e, "procedure");
+        return;
+    }
+    if ie.Kind != .Proc || ie.ProcLit == null {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a procedure: the interface '%' declares a procedure", e.Name, e.Module.ImplMod.ImplSchema.Name, e.Module.Iface.Name);
+        noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    if ie.Type != t {
+        errorIn(c, ie.File, ie.Span, "'%' in the impl '%' has the type %; the interface '%' declares %", e.Name, e.Module.ImplMod.ImplSchema.Name, typeName(ie.Type), e.Module.Iface.Name, typeName(t));
+        noteIn(c, e.File, e.Span, "the interface declares '%' here", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+    e.ProcLit = ie.ProcLit;
+}
+
+isExpandSmiMod :: (c: *Checker, mod: *Module) -> bool {
+    return mod != null && ((c.Opts.ExpandSmi && mod.IsRoot) || mod.IsExpandStub);
+}
+
+bindExpandSmiParams :: (c: *Checker, d: *Ast.Directive, mod: *Module) {
+    if d.Params.Count == 0  return;
+    ownName := "";
+    if d.Target != null && d.Target.Kind == .Ident  ownName = (cast(*Ast.Ident) d.Target).Name;
+    params: [..] ModuleParam;
+    params.Allocator = TEMP;
+    checkParamFieldsWithIfaces(c, c.File, d.Params, *params, ParamInterfaces.{ Root = c.Out.Root, Own = ownName });
+    for p: params {
+        e := new(Entity, c.OutAlloc);
+        e.State  = .Resolved;
+        e.Name   = p.Name;
+        e.Span   = p.Span;
+        e.File   = p.File;
+        e.Module = mod;
+        if p.Iface != null {
+            stub := newModule(c, p.Iface.Name, canonicalPath(p.Iface.EntryFile.Path, c.OutAlloc), isRoot = false);
+            stub.IsExpandStub = true;
+            emptyVals: [] Types.ConstValue;
+            emptyMods: [] *Module;
+            loadModuleWithMods(c, stub, p.Iface.EntryFile, null, ModuleSchema.{}, emptyVals, emptyMods);
+            e.Kind = .Module;
+            e.Mod  = stub;
+            e.Type = Types.tVoid;
+        } else {
+            e.Kind  = .Const;
+            e.Type  = p.Type;
+            e.Value = p.DefaultVal;
+        }
+        HM.set(mod.ExportScope.Entities, e.Name, e);
     }
 }
 

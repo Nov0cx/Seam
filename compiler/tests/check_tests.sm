@@ -1603,6 +1603,47 @@ checkToolingExpandExplainAndOrigins :: () @test {
         expect(Strings.contains(expanded, "Handle :: struct #opaque;"));
     }
 
+    // 2a. expandToString on parameterized .smi with interface parameter.
+    withAllocator(trackingAllocator(*tracker)) {
+        depSmi := #string DONE
+            #interface Dep;
+            Addr :: struct { Port: u16; }
+        DONE;
+        mainSmi := #string DONE
+            #interface Api(D: #interface "Dep");
+            connect :: (a: D.Addr);
+            #insert "PING :: () -> s32;";
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        expectEq(MemFS.makeDirectory("smi_mods"), .None);
+        expectEq(MemFS.makeDirectory("smi_mods/Dep"), .None);
+        expectEq(MemFS.writeEntireFile("smi_mods/Dep/Dep.smi", cast([] u8) depSmi), .None);
+        defer MemFS.remove("smi_mods/Dep/Dep.smi");
+        defer MemFS.remove("smi_mods/Dep");
+        defer MemFS.remove("smi_mods");
+
+        file := Source.makeFile("Api.smi", mainSmi, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        modPaths := [1] string.{ "smi_mods" };
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true, ExpandSmi = true, ModulePaths = modPaths[0..<1] });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expanded := Check.expandToString(out.Root, out, alloc);
+        expect(Strings.contains(expanded, "PING :: () -> s32;"));
+        expect(Strings.contains(expanded, "connect :: (a: D.Addr);"));
+    }
+
     // 2b. expandToString with #forward in a wrapper impl.
     withAllocator(trackingAllocator(*tracker)) {
         smi := #string DONE

@@ -442,7 +442,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - The owner takes the list of a page when the page has no local free blocks, not at each allocation
     - Target: `producer-consumer` and `cross` at or below mimalloc on both systems
     - Done: `ThreadFree`, `RemotePages` of the heap and `QUEUED`; `FlagOwned` marks a page that is not on `RemotePages`, so only the owner clears the flag and a page is never on the list two times. Both targets are met (`docs/benchmarks.md`, "Remote free for each page"). The thread sanitizer is clean for `tests/run/heap_native_threads.sm` and for `producer-consumer`, `cross`, `larson` and `burst` of the benchmark
-  - [ ] Speed: fast path of allocation and free
+  - [x] Speed: fast path of allocation and free
     - Look at the optimized LLVM IR and assembly of `nativeHeapProc` (`-keep-ll`, `llvm-objdump -d`) before a change. Count the loads, branches and calls of `pairs`
     - A table from `(size + 15) / 16` to the size class for sizes to 1,024 bytes; `highestBit` only above. `countLeadingZeros` and `popCount` intrinsics need a language change: propose them in the design document first (they replace `highestBit` and `sliceCount`)
     - `#force_inline` of the fast path into `nativeHeapProc`; the slow path (`pageWithSpace`, `newPage`, `collectRemoteFrees`) stays `#cold` and out of line
@@ -451,6 +451,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - Windows: measure the cost of the `#thread_local` access (`_tls_index` and the TLS array) in `pairs`. If it is the difference to mimalloc, look at a TLS slot at a fixed offset of the TEB
     - `newPage` commits only the slices that are not committed (`@Speed` in the code); `findSlices` with bit operations instead of a loop over 64 bits
     - Target: `pairs` and `single` at or below mimalloc on both systems
+    - Done: `FAST_CLASS` (`#run`) to 1,024 bytes, inline fast paths with `allocateSlow`, `freeSlow` and `pageEvent` as `#cold`, `HeapSegment.OwnerHeap`, `zeroSmall`, `commitSlices` and a `findSlices` with bit operations. Both targets are met (`docs/benchmarks.md`, "Fast path of allocation and free"). Not done: the `countLeadingZeros` and `popCount` intrinsics (a language change that needs a decision of the user; `highestBit` and `sliceCount` are not on the fast path), and the TLS slot at a fixed offset of the TEB (`pairs` on Windows is below mimalloc with `#thread_local`)
   - [ ] Speed: large blocks and resize
     - A cache of freed large segments for each thread (a few, at most 64 MiB, released after `PURGE_DELAY_MS`), so `large` does not call the OS for each block
     - Resize of a block of a page to a larger class takes the next page block when it is free; resize of a large block that cannot grow in place uses `mremap` on Linux
@@ -483,7 +484,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 ### Phase 6: Advanced interfaces
 
 - [x] Wrapper impls and `#forward` (review D): declaration-level forwarding for undeclared constants, type aliases, required/default procs, and present optional procs; shown by `seam expand`
-- [ ] Generated interfaces (`GameAPI.smi`)
+- [x] Generated interfaces (`GameAPI.smi`)
 - [ ] `#export_instance` and C headers; the generated entry points create a default context on entry
 - [ ] Runtime plugins: `#plugin "gfx_*.dll"`; disallow `#add_context` in `#plugin` impls
 
