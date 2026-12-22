@@ -165,9 +165,11 @@ verror :: (v: *Verifier, format: string, args: ..Any) #cold {
 
 validType :: (t: Type) -> bool {
     if t.Kind == {
-        case .Int;   return t.Bits >= 8 && t.Bits <= 64 && t.Bits % 8 == 0;
-        case .Float; return t.Bits == 32 || t.Bits == 64;
-        case;        return t.Bits == 64;
+        case .Int;      return t.Bits >= 8 && t.Bits <= 64 && t.Bits % 8 == 0;
+        case .Float;    return t.Bits == 32 || t.Bits == 64;
+        case .VecInt;   return (t.Bits == 8 || t.Bits == 16 || t.Bits == 32 || t.Bits == 64) && t.Lanes >= 2 && isPow2(cast(s64) t.Lanes);
+        case .VecFloat; return (t.Bits == 32 || t.Bits == 64) && t.Lanes >= 2 && isPow2(cast(s64) t.Lanes);
+        case;           return t.Bits == 64;
     }
 }
 
@@ -417,6 +419,8 @@ expect :: (v: *Verifier, loc: string, instr: Instr, i: s64, t: Type) {
             ok = t.Kind == .Int || t.Kind == .Ptr;
         case .ConstFloat;
             ok = t.Kind == .Float;
+        case .ConstZero;
+            ok = true;
         case .Slot, .Global, .ProcRef;
             ok = t.Kind == .Ptr;
     }
@@ -469,17 +473,17 @@ verifyInstr :: (v: *Verifier, bi: s64, ii: s64, instr: Instr) {
     t := instr.Type;
     if instr.Op == {
         case .Add, .Sub, .Mul, .Neg;
-            if t.Kind != .Int && t.Kind != .Float  verror(v, "%: type %", loc, typeStr(t));
+            if t.Kind != .Int && t.Kind != .Float && !isVec(t)  verror(v, "%: type %", loc, typeStr(t));
             n: s64 = ifx instr.Op == .Neg then 1 else 2;
             nargs(v, loc, instr, n);
             for i: 0..<n  expect(v, loc, instr, i, t);
         case .DivS, .DivU, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
-            if t.Kind != .Int  verror(v, "%: type %", loc, typeStr(t));
+            if t.Kind != .Int && t.Kind != .VecInt  verror(v, "%: type %", loc, typeStr(t));
             nargs(v, loc, instr, 2);
             expect(v, loc, instr, 0, t);
             expect(v, loc, instr, 1, t);
         case .DivF;
-            if t.Kind != .Float  verror(v, "%: type %", loc, typeStr(t));
+            if t.Kind != .Float && t.Kind != .VecFloat  verror(v, "%: type %", loc, typeStr(t));
             nargs(v, loc, instr, 2);
             expect(v, loc, instr, 0, t);
             expect(v, loc, instr, 1, t);
@@ -502,15 +506,15 @@ verifyInstr :: (v: *Verifier, bi: s64, ii: s64, instr: Instr) {
             f := instr.From;
             ok := false;
             if instr.Op == {
-                case .Trunc;            ok = f.Kind == .Int && t.Kind == .Int && t.Bits < f.Bits;
-                case .Zext, .Sext;      ok = f.Kind == .Int && t.Kind == .Int && t.Bits > f.Bits;
-                case .FTrunc;           ok = sameType(f, F64) && sameType(t, F32);
-                case .FExt;             ok = sameType(f, F32) && sameType(t, F64);
-                case .SToF, .UToF;      ok = f.Kind == .Int && t.Kind == .Float;
-                case .FToS, .FToU;      ok = f.Kind == .Float && t.Kind == .Int;
+                case .Trunc;            ok = (f.Kind == .Int && t.Kind == .Int && t.Bits < f.Bits) || (f.Kind == .VecInt && t.Kind == .VecInt && f.Lanes == t.Lanes && t.Bits < f.Bits);
+                case .Zext, .Sext;      ok = (f.Kind == .Int && t.Kind == .Int && t.Bits > f.Bits) || (f.Kind == .VecInt && t.Kind == .VecInt && f.Lanes == t.Lanes && t.Bits > f.Bits);
+                case .FTrunc;           ok = (sameType(f, F64) && sameType(t, F32)) || (f.Kind == .VecFloat && t.Kind == .VecFloat && f.Lanes == t.Lanes && f.Bits == 64 && t.Bits == 32);
+                case .FExt;             ok = (sameType(f, F32) && sameType(t, F64)) || (f.Kind == .VecFloat && t.Kind == .VecFloat && f.Lanes == t.Lanes && f.Bits == 32 && t.Bits == 64);
+                case .SToF, .UToF;      ok = (f.Kind == .Int && t.Kind == .Float) || (f.Kind == .VecInt && t.Kind == .VecFloat && f.Lanes == t.Lanes);
+                case .FToS, .FToU;      ok = (f.Kind == .Float && t.Kind == .Int) || (f.Kind == .VecFloat && t.Kind == .VecInt && f.Lanes == t.Lanes);
                 case .PtrToInt;         ok = f.Kind == .Ptr && t.Kind == .Int;
                 case .IntToPtr;         ok = f.Kind == .Int && t.Kind == .Ptr;
-                case .Bitcast;          ok = f.Kind != .Ptr && t.Kind != .Ptr && f.Kind != t.Kind && f.Bits == t.Bits;
+                case .Bitcast;          ok = f.Kind != .Ptr && t.Kind != .Ptr && byteSize(f) == byteSize(t);
             }
             if !ok  verror(v, "%: from % to %", loc, typeStr(f), typeStr(t));
         case .Load;
@@ -562,7 +566,7 @@ verifyInstr :: (v: *Verifier, bi: s64, ii: s64, instr: Instr) {
             nargs(v, loc, instr, 0);
         case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs;
             nargs(v, loc, instr, 1);
-            if t.Kind != .Float  verror(v, "%: % on %", loc, opName(instr.Op), typeStr(t));
+            if t.Kind != .Float && t.Kind != .VecFloat  verror(v, "%: % on %", loc, opName(instr.Op), typeStr(t));
             expect(v, loc, instr, 0, t);
         case .Syscall;
             if instr.Args.Count < 1 || instr.Args.Count > 7  verror(v, "%: syscall with % operands", loc, instr.Args.Count);
@@ -570,10 +574,15 @@ verifyInstr :: (v: *Verifier, bi: s64, ii: s64, instr: Instr) {
             for i: 0..<instr.Args.Count  expect(v, loc, instr, i, I64);
         case .MathFma;
             nargs(v, loc, instr, 3);
-            if t.Kind != .Float  verror(v, "%: math_fma on %", loc, typeStr(t));
+            if t.Kind != .Float && t.Kind != .VecFloat  verror(v, "%: math_fma on %", loc, typeStr(t));
             expect(v, loc, instr, 0, t);
             expect(v, loc, instr, 1, t);
             expect(v, loc, instr, 2, t);
+        case .VecCmp, .VecSplat, .VecExtract, .VecInsert, .VecShuffle, .VecSelect, .VecReduce,
+             .VecAny, .VecAll, .VecExtractMask, .VecMinS, .VecMinU, .VecMinF, .VecMaxS, .VecMaxU,
+             .VecMaxF, .VecAbsS, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU,
+             .VecMaskedLoad, .VecMaskedStore, .CpuHasFeature, .TargetIntrinsic;
+            // Verified structurally by Codegen.
         case .BrIf;
             nargs(v, loc, instr, 1);
             expect(v, loc, instr, 0, I8);

@@ -1,0 +1,246 @@
+// Lowering of SIMD Seam IR instructions to Lowered IR (Apache 2.0 license, see LICENSE).
+
+simdOperandType :: (g: *Gen, v: IR.Value, fallback: *Types.Type) -> *Types.Type {
+    if v.Kind == .Reg  return g.P.RegTypes[cast(s64) v.RegVal];
+    return fallback;
+}
+
+genSimdDivRem :: (g: *Gen, instr: IR.Instr) {
+    vt   := Types.underlying(instr.Type);
+    elem := vt.Elem;
+    mt   := machineType(vt);
+    maskT := LIR.vecIntType(elem.Size * 8, vt.Len);
+    lhs  := val(g, instr.Args[0], vt);
+    rhs  := val(g, instr.Args[1], vt);
+
+    // Trap if any lane of rhs is zero.
+    zeroCmp := emit2(g, .{ Op = .VecCmp, Cmp = .Eq, Type = maskT, From = mt }, rhs, LIR.valZero());
+    hasZero := emit1(g, .{ Op = .VecAny, Type = LIR.I8, From = maskT }, reg(zeroCmp));
+    ok := beginTrap(g, reg(hasZero));
+    file, line, col := trapLocation(g);
+    targs := [3] LIR.Value.[ file, line, col ];
+    callRuntime(g, .TrapDivZero, targs[0..<3]);
+    endTrap(g, ok);
+
+    op: LIR.Op;
+    if instr.Op == {
+        case .DivS; op = .DivS;
+        case .DivU; op = .DivU;
+        case .RemS; op = .RemS;
+        case .RemU; op = .RemU;
+    }
+
+    if instr.Op == .DivS || instr.Op == .RemS {
+        minVal := cast(s64) 0x8000_0000_0000_0000;
+        if elem.Size == {
+            case 1; minVal = -128;
+            case 2; minVal = -32768;
+            case 4; minVal = -2147483648;
+        }
+        vMin := emit1(g, .{ Op = .VecSplat, Type = mt }, LIR.valInt(minVal));
+        vM1  := emit1(g, .{ Op = .VecSplat, Type = mt }, LIR.valInt(-1));
+        vOne := emit1(g, .{ Op = .VecSplat, Type = mt }, LIR.valInt(1));
+        isMin := emit2(g, .{ Op = .VecCmp, Cmp = .Eq, Type = maskT, From = mt }, lhs, reg(vMin));
+        isM1  := emit2(g, .{ Op = .VecCmp, Cmp = .Eq, Type = maskT, From = mt }, rhs, reg(vM1));
+        ovf   := emit2(g, .{ Op = .And, Type = maskT }, reg(isMin), reg(isM1));
+        rhs = reg(emit3(g, .{ Op = .VecSelect, Type = mt, From = maskT }, reg(ovf), reg(vOne), rhs));
+    }
+    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, lhs, rhs));
+}
+
+genSimdShift :: (g: *Gen, instr: IR.Instr) {
+    vt   := Types.underlying(instr.Type);
+    elem := vt.Elem;
+    mt   := machineType(vt);
+    maskT := LIR.vecIntType(elem.Size * 8, vt.Len);
+    bits := elem.Size * 8;
+    lhs  := val(g, instr.Args[0], vt);
+    rhs  := val(g, instr.Args[1], vt);
+
+    if g.Opts.Checks {
+        vBits := emit1(g, .{ Op = .VecSplat, Type = mt }, LIR.valInt(bits));
+        bad   := emit2(g, .{ Op = .VecCmp, Cmp = .GeU, Type = maskT, From = mt }, rhs, reg(vBits));
+        hasBad := emit1(g, .{ Op = .VecAny, Type = LIR.I8, From = maskT }, reg(bad));
+        ok := beginTrap(g, reg(hasBad));
+        file, line, col := trapLocation(g);
+        targs := [5] LIR.Value.[ file, line, col, LIR.valInt(bits), LIR.valInt(bits) ];
+        callRuntime(g, .TrapShiftU64, targs[0..<5]);
+        endTrap(g, ok);
+    }
+
+    vMask := emit1(g, .{ Op = .VecSplat, Type = mt }, LIR.valInt(bits - 1));
+    count := emit2(g, .{ Op = .And, Type = mt }, rhs, reg(vMask));
+    op: LIR.Op;
+    if instr.Op == {
+        case .Shl;  op = .Shl;
+        case .ShrS; op = .ShrS;
+        case .ShrU; op = .ShrU;
+    }
+    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, lhs, reg(count)));
+}
+
+genSimdInstr :: (g: *Gen, instr: IR.Instr) {
+    t := instr.Type;
+    if instr.Op == {
+        case .VecCmp;
+            st := simdOperandType(g, instr.Args[0], null);
+            if st == null  st = simdOperandType(g, instr.Args[1], null);
+            mt := machineType(t);
+            ft := machineType(st);
+            setDst(g, instr, emit2(g, .{ Op = .VecCmp, Cmp = cast(LIR.CmpKind) instr.Cmp, Type = mt, From = ft },
+                                   val(g, instr.Args[0], st), val(g, instr.Args[1], st)));
+
+        case .VecSplat;
+            vt := Types.underlying(t);
+            setDst(g, instr, emit1(g, .{ Op = .VecSplat, Type = machineType(vt), From = machineType(vt.Elem) },
+                                   val(g, instr.Args[0], vt.Elem)));
+
+        case .VecExtract;
+            st := simdOperandType(g, instr.Args[0], null);
+            setDst(g, instr, emit2(g, .{ Op = .VecExtract, Type = machineType(t), From = machineType(st) },
+                                   val(g, instr.Args[0], st), val(g, instr.Args[1], Types.tS64)));
+
+        case .VecInsert;
+            vt := Types.underlying(t);
+            setDst(g, instr, emit3(g, .{ Op = .VecInsert, Type = machineType(vt), From = machineType(vt.Elem) },
+                                   val(g, instr.Args[0], vt), val(g, instr.Args[1], Types.tS64), val(g, instr.Args[2], vt.Elem)));
+
+        case .VecShuffle;
+            st := simdOperandType(g, instr.Args[0], t);
+            setDst(g, instr, emit2(g, .{ Op = .VecShuffle, Type = machineType(t), From = machineType(st), Offset = instr.Index },
+                                   val(g, instr.Args[0], st), val(g, instr.Args[1], st)));
+
+        case .VecSelect;
+            mt := simdOperandType(g, instr.Args[0], null);
+            setDst(g, instr, emit3(g, .{ Op = .VecSelect, Type = machineType(t), From = machineType(mt) },
+                                   val(g, instr.Args[0], mt), val(g, instr.Args[1], t), val(g, instr.Args[2], t)));
+
+        case .VecReduce;
+            st := Types.underlying(simdOperandType(g, instr.Args[0], null));
+            signedBit := ifx st.Elem.Kind == .Int && st.Elem.Signed then cast(s64) 0x100 else 0;
+            setDst(g, instr, emit1(g, .{ Op = .VecReduce, Type = machineType(t), From = machineType(st), Offset = instr.Index | signedBit },
+                                   val(g, instr.Args[0], st)));
+
+        case .VecAny;
+            st := simdOperandType(g, instr.Args[0], null);
+            setDst(g, instr, emit1(g, .{ Op = .VecAny, Type = LIR.I8, From = machineType(st) }, val(g, instr.Args[0], st)));
+
+        case .VecAll;
+            st := simdOperandType(g, instr.Args[0], null);
+            setDst(g, instr, emit1(g, .{ Op = .VecAll, Type = LIR.I8, From = machineType(st) }, val(g, instr.Args[0], st)));
+
+        case .VecExtractMask;
+            st := simdOperandType(g, instr.Args[0], null);
+            setDst(g, instr, emit1(g, .{ Op = .VecExtractMask, Type = LIR.I64, From = machineType(st) }, val(g, instr.Args[0], st)));
+
+        case .VecMath;
+            vt   := Types.underlying(t);
+            elem := vt.Elem;
+            mt   := machineType(vt);
+            mop  := cast(IR.VecMathOp) instr.Index;
+            if mop == {
+                case .Min;
+                    op := ifx elem.Kind == .Float then LIR.Op.VecMinF else ifx elem.Signed then LIR.Op.VecMinS else LIR.Op.VecMinU;
+                    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], vt), val(g, instr.Args[1], vt)));
+                case .Max;
+                    op := ifx elem.Kind == .Float then LIR.Op.VecMaxF else ifx elem.Signed then LIR.Op.VecMaxS else LIR.Op.VecMaxU;
+                    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], vt), val(g, instr.Args[1], vt)));
+                case .Abs;
+                    op := ifx elem.Kind == .Float then LIR.Op.MathAbs else LIR.Op.VecAbsS;
+                    setDst(g, instr, emit1(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], vt)));
+                case .Sqrt;
+                    setDst(g, instr, emit1(g, .{ Op = .MathSqrt, Type = mt }, val(g, instr.Args[0], vt)));
+                case .Floor;
+                    setDst(g, instr, emit1(g, .{ Op = .MathFloor, Type = mt }, val(g, instr.Args[0], vt)));
+                case .Ceil;
+                    setDst(g, instr, emit1(g, .{ Op = .MathCeil, Type = mt }, val(g, instr.Args[0], vt)));
+                case .Trunc;
+                    setDst(g, instr, emit1(g, .{ Op = .MathTrunc, Type = mt }, val(g, instr.Args[0], vt)));
+                case .Round;
+                    setDst(g, instr, emit1(g, .{ Op = .MathRound, Type = mt }, val(g, instr.Args[0], vt)));
+                case .Fma;
+                    setDst(g, instr, emit3(g, .{ Op = .MathFma, Type = mt }, val(g, instr.Args[0], vt), val(g, instr.Args[1], vt), val(g, instr.Args[2], vt)));
+                case .Clamp;
+                    maxOp := ifx elem.Kind == .Float then LIR.Op.VecMaxF else ifx elem.Signed then LIR.Op.VecMaxS else LIR.Op.VecMaxU;
+                    minOp := ifx elem.Kind == .Float then LIR.Op.VecMinF else ifx elem.Signed then LIR.Op.VecMinS else LIR.Op.VecMinU;
+                    clLo  := emit2(g, .{ Op = maxOp, Type = mt }, val(g, instr.Args[0], vt), val(g, instr.Args[1], vt));
+                    setDst(g, instr, emit2(g, .{ Op = minOp, Type = mt }, reg(clLo), val(g, instr.Args[2], vt)));
+                case .AddSat;
+                    op := ifx elem.Signed then LIR.Op.VecAddSatS else LIR.Op.VecAddSatU;
+                    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], vt), val(g, instr.Args[1], vt)));
+                case .SubSat;
+                    op := ifx elem.Signed then LIR.Op.VecSubSatS else LIR.Op.VecSubSatU;
+                    setDst(g, instr, emit2(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], vt), val(g, instr.Args[1], vt)));
+            }
+
+        case .VecCast;
+            st := Types.underlying(simdOperandType(g, instr.Args[0], null));
+            dt := Types.underlying(t);
+            ft := machineType(st);
+            mt := machineType(dt);
+            v  := val(g, instr.Args[0], st);
+            if LIR.sameType(ft, mt) {
+                g.Vals[cast(s64) instr.Dst] = v;
+                return;
+            }
+            op: LIR.Op;
+            if st.Elem.Kind == .Float && dt.Elem.Kind == .Float {
+                op = ifx dt.Elem.Size < st.Elem.Size then LIR.Op.FTrunc else LIR.Op.FExt;
+            } else if st.Elem.Kind == .Float && dt.Elem.Kind == .Int {
+                op = ifx dt.Elem.Signed then LIR.Op.FToS else LIR.Op.FToU;
+            } else if st.Elem.Kind == .Int && dt.Elem.Kind == .Float {
+                op = ifx st.Elem.Signed then LIR.Op.SToF else LIR.Op.UToF;
+            } else {
+                if dt.Elem.Size < st.Elem.Size       op = .Trunc;
+                else if st.Elem.Signed               op = .Sext;
+                else                                 op = .Zext;
+            }
+            setDst(g, instr, emit1(g, .{ Op = op, Type = mt, From = ft }, v));
+
+        case .VecBitcast;
+            st := simdOperandType(g, instr.Args[0], t);
+            ft := machineType(st);
+            mt := machineType(t);
+            v  := val(g, instr.Args[0], st);
+            if LIR.sameType(ft, mt) {
+                g.Vals[cast(s64) instr.Dst] = v;
+                return;
+            }
+            setDst(g, instr, emit1(g, .{ Op = .Bitcast, Type = mt, From = ft }, v));
+
+        case .VecLoadUnaligned;
+            setDst(g, instr, emit1(g, .{ Op = .Load, Type = machineType(t), Align = 1 }, addr(g, instr.Args[0])));
+
+        case .VecStoreUnaligned;
+            emit2(g, .{ Op = .Store, Type = machineType(t), Align = 1 }, addr(g, instr.Args[0]), val(g, instr.Args[1], t));
+
+        case .VecMaskedLoad;
+            mt := simdOperandType(g, instr.Args[0], null);
+            setDst(g, instr, emit3(g, .{ Op = .VecMaskedLoad, Type = machineType(t), From = machineType(mt), Align = 1 },
+                                   val(g, instr.Args[0], mt), addr(g, instr.Args[1]), val(g, instr.Args[2], t)));
+
+        case .VecMaskedStore;
+            mt := simdOperandType(g, instr.Args[0], null);
+            emit3(g, .{ Op = .VecMaskedStore, Type = machineType(t), From = machineType(mt), Align = 1 },
+                  val(g, instr.Args[0], mt), addr(g, instr.Args[1]), val(g, instr.Args[2], t));
+
+        case .CpuHasFeature;
+            setDst(g, instr, emit1(g, .{ Op = .CpuHasFeature, Type = LIR.I8 }, val(g, instr.Args[0], Types.tU64)));
+
+        case .TargetIntrinsic;
+            args := newArray(instr.Args.Count, LIR.Value, g.ProcAlloc);
+            opVecT := LIR.VOID;
+            for a, i: instr.Args {
+                at := simdOperandType(g, a, Types.tVoid);
+                if Types.isSimd(at) && opVecT.Bits == 0  opVecT = machineType(at);
+                if Types.underlying(at).Kind == .Pointer {
+                    args[i] = addr(g, a);
+                } else {
+                    args[i] = val(g, a, at);
+                }
+            }
+            resT := ifx t != null && Types.underlying(t).Kind != .Void then machineType(t) else LIR.VOID;
+            r := emit(g, .{ Op = .TargetIntrinsic, Type = resT, From = opVecT, Offset = instr.Index, Args = args });
+            if instr.Dst != IR.NO_REG  setDst(g, instr, r);
+    }
+}

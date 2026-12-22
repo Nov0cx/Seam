@@ -215,6 +215,10 @@ ty :: (e: *Emitter, t: LIR.Type) -> TypeRef {
             return e.TPtr;
         case .F32x2;
             return vectorType(e.TF32, 2);
+        case .VecInt;
+            return vectorType(intTypeInContext(e.Ctx, cast(u32) t.Bits), cast(u32) t.Lanes);
+        case .VecFloat;
+            return vectorType(ifx t.Bits == 32 then e.TF32 else e.TF64, cast(u32) t.Lanes);
     }
     return e.TVoid;
 }
@@ -443,6 +447,12 @@ ensureProc :: (e: *Emitter, i: s64) -> ValueRef {
             key :: "no-builtins";
             addAttributeAtIndex(fn, ATTRIBUTE_FUNCTION_INDEX, createStringAttribute(e.Ctx, key.Data, cast(u32) key.Count, null, 0));
         }
+        if p.TargetFeatures != 0 {
+            combined := Target.expandCpuFeatures(e.Opts.Target.Features | cast(Target.CpuFeature) p.TargetFeatures);
+            feats := Target.llvmFeatureString(combined, TEMP);
+            tfKey :: "target-features";
+            addAttributeAtIndex(fn, ATTRIBUTE_FUNCTION_INDEX, createStringAttribute(e.Ctx, tfKey.Data, cast(u32) tfKey.Count, feats.Data, cast(u32) feats.Count));
+        }
     }
     return fn;
 }
@@ -656,7 +666,7 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
     if instr.NDst == 1  name = rname(e, instr.Dst);
     if instr.Op == {
         case .Add, .Sub, .Mul, .DivS, .DivU, .DivF, .RemS, .RemU, .And, .Or, .Xor, .Shl, .ShrS, .ShrU;
-            float := t.Kind == .Float;
+            float := t.Kind == .Float || t.Kind == .VecFloat;
             op: u32 = 0;
             if instr.Op == {
                 case .Add;   op = ifx float then OP_FADD else OP_ADD;
@@ -681,7 +691,7 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
             }
         case .Neg;
             x := value(e, instr.Args[0], t);
-            if t.Kind == .Float {
+            if t.Kind == .Float || t.Kind == .VecFloat {
                 setReg(e, instr, buildFNeg(e.B, x, name));
             } else {
                 setReg(e, instr, buildBinOp(e.B, OP_SUB, constNull(ty(e, t)), x, name));
@@ -763,9 +773,15 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
             }
             _ := buildCall2(e.B, e.PauseType, e.Pause, null, 0, noName());
         case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs, .MathFma;
-            emitMathIntrinsic(e, instr);
+            if LIR.isVec(instr.Type)  emitVecMathIntrinsic(e, instr);
+            else                      emitMathIntrinsic(e, instr);
         case .Syscall;
             emitSyscall(e, instr);
+        case .VecCmp, .VecSplat, .VecExtract, .VecInsert, .VecShuffle, .VecSelect, .VecReduce,
+             .VecAny, .VecAll, .VecExtractMask, .VecMinS, .VecMinU, .VecMinF, .VecMaxS, .VecMaxU,
+             .VecMaxF, .VecAbsS, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU,
+             .VecMaskedLoad, .VecMaskedStore, .CpuHasFeature, .TargetIntrinsic;
+            emitSimdInstr(e, instr);
         case .Call;
             return emitCall(e, instr);
         case .Br;
@@ -935,6 +951,8 @@ value :: (e: *Emitter, v: LIR.Value, t: LIR.Type) -> ValueRef {
             return constInt(ty(e, t), bits, 0);
         case .ConstFloat;
             return constReal(ty(e, t), v.FloatVal);
+        case .ConstZero;
+            return constNull(ty(e, t));
         case .Slot;
             return e.Slots[cast(s64) v.SlotVal];
         case .Global;

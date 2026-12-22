@@ -292,16 +292,24 @@ genInstr :: (g: *Gen, instr: IR.Instr) {
             t := intBase(instr.Type);
             setDst(g, instr, emit2(g, .{ Op = op, Type = machineType(t) }, val(g, instr.Args[0], t), val(g, instr.Args[1], t)));
         case .DivS, .DivU, .RemS, .RemU;
-            genDivRem(g, instr);
+            if Types.isSimd(instr.Type)  genSimdDivRem(g, instr);
+            else                         genDivRem(g, instr);
         case .Shl, .ShrS, .ShrU;
-            genShift(g, instr);
+            if Types.isSimd(instr.Type)  genSimdShift(g, instr);
+            else                         genShift(g, instr);
         case .Neg;
             t := intBase(instr.Type);
             setDst(g, instr, emit1(g, .{ Op = .Neg, Type = machineType(t) }, val(g, instr.Args[0], t)));
         case .Not;
-            t    := intBase(instr.Type);
-            ones := LIR.valInt(ifx Types.underlying(instr.Type).Kind == .Bool then cast(s64) 1 else cast(s64) -1);
-            setDst(g, instr, emit2(g, .{ Op = .Xor, Type = machineType(t) }, val(g, instr.Args[0], t), ones));
+            if Types.isSimd(instr.Type) {
+                mt := machineType(instr.Type);
+                ones := emit1(g, .{ Op = .VecSplat, Type = mt }, LIR.valInt(-1));
+                setDst(g, instr, emit2(g, .{ Op = .Xor, Type = mt }, val(g, instr.Args[0], instr.Type), reg(ones)));
+            } else {
+                t    := intBase(instr.Type);
+                ones := LIR.valInt(ifx Types.underlying(instr.Type).Kind == .Bool then cast(s64) 1 else cast(s64) -1);
+                setDst(g, instr, emit2(g, .{ Op = .Xor, Type = machineType(t) }, val(g, instr.Args[0], t), ones));
+            }
         case .Cmp;
             genCmp(g, instr);
         case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .PtrCast;
@@ -326,6 +334,11 @@ genInstr :: (g: *Gen, instr: IR.Instr) {
             args := newArray(instr.Args.Count, LIR.Value, g.ProcAlloc);
             for a, i: instr.Args  args[i] = val(g, a, Types.tS64);
             setDst(g, instr, emit(g, .{ Op = .Syscall, Type = LIR.I64, Args = args }));
+        case .VecCmp, .VecSplat, .VecExtract, .VecInsert, .VecShuffle, .VecSelect, .VecReduce,
+             .VecAny, .VecAll, .VecExtractMask, .VecMath, .VecCast, .VecBitcast,
+             .VecLoadUnaligned, .VecStoreUnaligned, .VecMaskedLoad, .VecMaskedStore,
+             .CpuHasFeature, .TargetIntrinsic;
+            genSimdInstr(g, instr);
         case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs, .MathFma;
             mt := machineType(instr.Type);
             op: LIR.Op;

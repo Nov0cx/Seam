@@ -17,32 +17,49 @@ Kind :: enum u8 {
     Float;
     Ptr;
     F32x2;
+    VecInt;
+    VecFloat;
 }
 
 Type :: struct {
-    Kind: Kind;
-    Bits: u8;
+    Kind:  Kind;
+    Bits:  u8;
+    Lanes: u8; // VecInt, VecFloat
 }
 
-I8    :: Type.{ .Int, 8 };
-I16   :: Type.{ .Int, 16 };
-I32   :: Type.{ .Int, 32 };
-I64   :: Type.{ .Int, 64 };
-F32   :: Type.{ .Float, 32 };
-F64   :: Type.{ .Float, 64 };
-PTR   :: Type.{ .Ptr, 64 };
-F32X2 :: Type.{ .F32x2, 64 };
+I8    :: Type.{ .Int, 8, 0 };
+I16   :: Type.{ .Int, 16, 0 };
+I32   :: Type.{ .Int, 32, 0 };
+I64   :: Type.{ .Int, 64, 0 };
+F32   :: Type.{ .Float, 32, 0 };
+F64   :: Type.{ .Float, 64, 0 };
+PTR   :: Type.{ .Ptr, 64, 0 };
+F32X2 :: Type.{ .F32x2, 64, 0 };
+VOID  :: Type.{ .Int, 0, 0 };
 
 intType :: (bits: s64) -> Type {
-    return .{ .Int, cast(u8) bits };
+    return .{ .Int, cast(u8) bits, 0 };
+}
+
+vecIntType :: (bits: s64, lanes: s64) -> Type {
+    return .{ .VecInt, cast(u8) bits, cast(u8) lanes };
+}
+
+vecFloatType :: (bits: s64, lanes: s64) -> Type {
+    return .{ .VecFloat, cast(u8) bits, cast(u8) lanes };
+}
+
+isVec :: (t: Type) -> bool {
+    return t.Kind == .VecInt || t.Kind == .VecFloat;
 }
 
 sameType :: (a: Type, b: Type) -> bool {
-    return a.Kind == b.Kind && a.Bits == b.Bits;
+    return a.Kind == b.Kind && a.Bits == b.Bits && a.Lanes == b.Lanes;
 }
 
 // The size of a value of type t in memory.
 byteSize :: (t: Type) -> s64 {
+    if isVec(t)  return (cast(s64) t.Bits / 8) * cast(s64) t.Lanes;
     return cast(s64) t.Bits / 8;
 }
 
@@ -64,6 +81,7 @@ ValueKind :: enum u8 {
     Reg;
     ConstInt;
     ConstFloat;
+    ConstZero;
     Slot;
     Global;
     ProcRef;
@@ -85,6 +103,7 @@ Value :: struct {
 valReg    :: (r: Reg) -> Value     { return .{ Kind = .Reg, RegVal = r }; }
 valInt    :: (v: s64) -> Value     { return .{ Kind = .ConstInt, IntVal = v }; }
 valFloat  :: (v: f64) -> Value     { return .{ Kind = .ConstFloat, FloatVal = v }; }
+valZero   :: () -> Value           { return .{ Kind = .ConstZero }; }
 valSlot   :: (s: Slot) -> Value    { return .{ Kind = .Slot, SlotVal = s }; }
 valGlobal :: (g: Global) -> Value  { return .{ Kind = .Global, GlobalVal = g }; }
 valProc   :: (p: ProcRef) -> Value { return .{ Kind = .ProcRef, ProcVal = p }; }
@@ -152,6 +171,33 @@ Op :: enum u8 {
     // A system call: Args[0] is the number, Args[1..] are 0 to 6 arguments, all i64. Type is i64. It
     // can read and write all memory.
     Syscall;
+
+    // SIMD vector operations. Arithmetic/bitwise/shift/conversion/math ops above also accept VecInt/VecFloat.
+    VecCmp;          // Args[0], Args[1] of From (vector); Cmp kind; result Type is VecInt mask
+    VecSplat;        // Args[0] scalar; result Type is vector
+    VecExtract;      // Args[0] vector (From), Args[1] i64 index; result Type is scalar
+    VecInsert;       // Args[0] vector, Args[1] i64 index, Args[2] scalar; result Type is vector
+    VecShuffle;      // Args[0], Args[1] vectors (From); Offset into Proc.ShuffleMasks; result Type is vector
+    VecSelect;       // Args[0] mask vector (From), Args[1] a, Args[2] b; result Type is vector
+    VecReduce;       // Args[0] vector (From); Offset is IR.VecReduceOp | (signed << 8); result Type is scalar
+    VecAny;          // Args[0] mask vector (From); result Type is i8
+    VecAll;          // Args[0] mask vector (From); result Type is i8
+    VecExtractMask;  // Args[0] mask vector (From); result Type is i64
+    VecMinS;         // Args[0], Args[1] of Type
+    VecMinU;
+    VecMinF;
+    VecMaxS;
+    VecMaxU;
+    VecMaxF;
+    VecAbsS;         // Args[0] of Type (signed int vector)
+    VecAddSatS;      // Args[0], Args[1] of Type
+    VecAddSatU;
+    VecSubSatS;
+    VecSubSatU;
+    VecMaskedLoad;   // Args[0] mask (From), Args[1] ptr, Args[2] fallback; result Type is vector
+    VecMaskedStore;  // Args[0] mask (From), Args[1] ptr, Args[2] value (Type)
+    CpuHasFeature;   // Args[0] feature (i64); result Type is i8
+    TargetIntrinsic; // Args[0..]; Offset is (kind | (imm << 16)); Type is result (VOID if none); From is operand vec type
 
     // A call of Args[0] (a ProcRef or a pointer) with the signature Sig. Args[1..] are the parts of
     // the parameters, then the C variadic arguments. The results are NDst registers from Dst, one
@@ -338,7 +384,9 @@ Proc :: struct {
     Name:       string; // the symbol
     Sig:        SigRef;
     Linkage:    Linkage;
-    Cold:       bool; // rarely called
+    Cold:           bool; // rarely called
+    TargetFeatures: u64;  // Target.CpuFeature flags from #target_features(...)
+    ShuffleMasks:   [..] [] s32; // indexed by Instr.Offset for VecShuffle
     ColdConv:   bool; // the cold convention: the callee saves more registers
     Noreturn:   bool;
     ParamNames: [] string; // optional names of the parameter registers, for reading
@@ -434,7 +482,8 @@ addProc :: (m: *Module, name: string, sig: SigRef, linkage: Linkage) -> *Proc, P
     p.Scopes.Allocator    = m.Alloc;
     p.DebugVars.Allocator = m.Alloc;
     p.Blocks.Allocator    = m.Alloc;
-    p.RegTypes.Allocator  = m.Alloc;
+    p.RegTypes.Allocator     = m.Alloc;
+    p.ShuffleMasks.Allocator = m.Alloc;
     arrayAdd(*m.Procs, p);
     return p, cast(ProcRef) (m.Procs.Count - 1);
 }
@@ -461,7 +510,8 @@ makeBodyIn :: (m: *Module, p: *Proc, allocator: Allocator) {
     p.Scopes.Allocator    = allocator;
     p.DebugVars.Allocator = allocator;
     p.Blocks.Allocator    = allocator;
-    p.RegTypes.Allocator  = allocator;
+    p.RegTypes.Allocator     = allocator;
+    p.ShuffleMasks.Allocator = allocator;
     makeBody(m, p);
 }
 
@@ -544,6 +594,11 @@ emit :: (m: *Module, p: *Proc, b: BlockId, instr: Instr) -> Reg {
     } else if i.Op == .Cmp {
         arrayAdd(*p.RegTypes, I8);
         i.NDst = 1;
+    } else if i.Op == .TargetIntrinsic {
+        if i.Type.Bits > 0 {
+            arrayAdd(*p.RegTypes, i.Type);
+            i.NDst = 1;
+        }
     } else if hasResult(i.Op) {
         arrayAdd(*p.RegTypes, i.Type);
         i.NDst = 1;
@@ -559,7 +614,7 @@ emit :: (m: *Module, p: *Proc, b: BlockId, instr: Instr) -> Reg {
 // True for the operations that write one register of their type.
 hasResult :: (op: Op) -> bool {
     if op == {
-        case .Store, .Copy, .Fill, .AtomicStore, .Fence, .CpuRelax, .Call, .AtomicCmpxchg, .Br, .BrIf, .Ret, .Unreachable;
+        case .Store, .Copy, .Fill, .AtomicStore, .VecMaskedStore, .Fence, .CpuRelax, .Call, .AtomicCmpxchg, .Br, .BrIf, .Ret, .Unreachable;
             return false;
         case;
             return true;

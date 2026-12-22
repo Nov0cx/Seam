@@ -1,0 +1,548 @@
+// LLVM emission of SIMD vector operations, runtime CPU feature detection and x86 intrinsics
+// (Apache 2.0 license, see LICENSE).
+
+vecTypeMangle :: (t: LIR.Type) -> string {
+    if t.Kind == .VecFloat  return tprint("v%f%", cast(s64) t.Lanes, cast(s64) t.Bits);
+    if t.Kind == .VecInt    return tprint("v%i%", cast(s64) t.Lanes, cast(s64) t.Bits);
+    if t.Kind == .Float     return tprint("f%", cast(s64) t.Bits);
+    return tprint("i%", cast(s64) t.Bits);
+}
+
+getOrDeclareIntrinsic :: (e: *Emitter, name: string, retT: TypeRef, params: [] TypeRef) -> ValueRef, TypeRef {
+    ft := functionType(retT, ifx params.Count > 0 then params.Data else null, cast(u32) params.Count, 0);
+    cname := tempCString(name);
+    fn := getNamedFunction(e.Mod, cname);
+    if fn == null  fn = addFunction(e.Mod, cname, ft);
+    return fn, ft;
+}
+
+maskToI1Vec :: (e: *Emitter, maskVal: ValueRef, maskT: LIR.Type) -> ValueRef {
+    zero := constNull(ty(e, maskT));
+    return buildICmp(e.B, INT_NE, maskVal, zero, noName());
+}
+
+emitVecMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
+    t  := instr.Type;
+    lt := ty(e, t);
+    mangled := vecTypeMangle(t);
+    base := "";
+    if instr.Op == {
+        case .MathSqrt;  base = "llvm.sqrt";
+        case .MathFloor; base = "llvm.floor";
+        case .MathCeil;  base = "llvm.ceil";
+        case .MathTrunc; base = "llvm.trunc";
+        case .MathRound; base = "llvm.round";
+        case .MathAbs;   base = "llvm.fabs";
+        case .MathFma;   base = "llvm.fma";
+    }
+    iname := tprint("%.%", base, mangled);
+    name := rname(e, instr.Dst);
+    if instr.Op == .MathFma {
+        params := [3] TypeRef.[ lt, lt, lt ];
+        fn, ft := getOrDeclareIntrinsic(e, iname, lt, params[0..<3]);
+        args := [3] ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t), value(e, instr.Args[2], t) ];
+        setReg(e, instr, buildCall2(e.B, ft, fn, *args[0], 3, name));
+        return;
+    }
+    params := [1] TypeRef.[ lt ];
+    fn, ft := getOrDeclareIntrinsic(e, iname, lt, params[0..<1]);
+    args := [1] ValueRef.[ value(e, instr.Args[0], t) ];
+    setReg(e, instr, buildCall2(e.B, ft, fn, *args[0], 1, name));
+}
+
+emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
+    t    := instr.Type;
+    name := ifx instr.NDst == 1 then rname(e, instr.Dst) else noName();
+
+    if instr.Op == {
+        case .VecCmp;
+            ft  := instr.From;
+            lhs := value(e, instr.Args[0], ft);
+            rhs := value(e, instr.Args[1], ft);
+            cmp: ValueRef = null;
+            if ft.Kind == .VecFloat {
+                pred: u32 = 0;
+                if instr.Cmp == {
+                    case .Eq;  pred = REAL_OEQ;
+                    case .Ne;  pred = REAL_UNE;
+                    case .LtF; pred = REAL_OLT;
+                    case .LeF; pred = REAL_OLE;
+                    case .GtF; pred = REAL_OGT;
+                    case .GeF; pred = REAL_OGE;
+                }
+                cmp = buildFCmp(e.B, pred, lhs, rhs, noName());
+            } else {
+                pred: u32 = 0;
+                if instr.Cmp == {
+                    case .Eq;  pred = INT_EQ;
+                    case .Ne;  pred = INT_NE;
+                    case .LtS; pred = INT_SLT;
+                    case .LeS; pred = INT_SLE;
+                    case .GtS; pred = INT_SGT;
+                    case .GeS; pred = INT_SGE;
+                    case .LtU; pred = INT_ULT;
+                    case .LeU; pred = INT_ULE;
+                    case .GtU; pred = INT_UGT;
+                    case .GeU; pred = INT_UGE;
+                }
+                cmp = buildICmp(e.B, pred, lhs, rhs, noName());
+            }
+            setReg(e, instr, buildCast(e.B, OP_SEXT, cmp, ty(e, t), name));
+
+        case .VecSplat;
+            elemT := ifx t.Kind == .VecFloat then LIR.Type.{ .Float, t.Bits, 0 } else LIR.Type.{ .Int, t.Bits, 0 };
+            s     := value(e, instr.Args[0], elemT);
+            vTy   := ty(e, t);
+            ins   := buildInsertElement(e.B, getPoison(vTy), s, e.ConstI32Zero, noName());
+            maskT := vectorType(e.TI32, cast(u32) t.Lanes);
+            setReg(e, instr, buildShuffleVector(e.B, ins, getPoison(vTy), constNull(maskT), name));
+
+        case .VecExtract;
+            vec := value(e, instr.Args[0], instr.From);
+            idx := value(e, instr.Args[1], LIR.I64);
+            setReg(e, instr, buildExtractElement(e.B, vec, idx, name));
+
+        case .VecInsert;
+            elemT := ifx t.Kind == .VecFloat then LIR.Type.{ .Float, t.Bits, 0 } else LIR.Type.{ .Int, t.Bits, 0 };
+            vec   := value(e, instr.Args[0], t);
+            idx   := value(e, instr.Args[1], LIR.I64);
+            elem  := value(e, instr.Args[2], elemT);
+            setReg(e, instr, buildInsertElement(e.B, vec, elem, idx, name));
+
+        case .VecShuffle;
+            a    := value(e, instr.Args[0], instr.From);
+            b    := value(e, instr.Args[1], instr.From);
+            mask := e.P.ShuffleMasks[instr.Offset];
+            vals := newArray(mask.Count, ValueRef, TEMP);
+            for m, i: mask  vals[i] = constInt(e.TI32, cast(u64) m, 0);
+            mVec := constVector(vals.Data, cast(u32) vals.Count);
+            setReg(e, instr, buildShuffleVector(e.B, a, b, mVec, name));
+
+        case .VecSelect;
+            cond := maskToI1Vec(e, value(e, instr.Args[0], instr.From), instr.From);
+            a    := value(e, instr.Args[1], t);
+            b    := value(e, instr.Args[2], t);
+            setReg(e, instr, buildSelect(e.B, cond, a, b, name));
+
+        case .VecAny, .VecAll;
+            ft   := instr.From;
+            cond := maskToI1Vec(e, value(e, instr.Args[0], ft), ft);
+            i1v  := vectorType(e.TI1, cast(u32) ft.Lanes);
+            iname := tprint("llvm.vector.reduce.%.v%i1", ifx instr.Op == .VecAny then "or" else "and", cast(s64) ft.Lanes);
+            params := [1] TypeRef.[ i1v ];
+            fn, fnT := getOrDeclareIntrinsic(e, iname, e.TI1, params[0..<1]);
+            args := [1] ValueRef.[ cond ];
+            bit  := buildCall2(e.B, fnT, fn, *args[0], 1, noName());
+            setReg(e, instr, buildCast(e.B, OP_ZEXT, bit, e.TI8, name));
+
+        case .VecExtractMask;
+            ft   := instr.From;
+            cond := maskToI1Vec(e, value(e, instr.Args[0], ft), ft);
+            iN   := intTypeInContext(e.Ctx, cast(u32) ft.Lanes);
+            bits := buildCast(e.B, OP_BITCAST, cond, iN, noName());
+            if ft.Lanes < 64 {
+                setReg(e, instr, buildCast(e.B, OP_ZEXT, bits, e.TI64, name));
+            } else {
+                setReg(e, instr, bits);
+            }
+
+        case .VecReduce;
+            ft     := instr.From;
+            v      := value(e, instr.Args[0], ft);
+            vTy    := ty(e, ft);
+            rTy    := ty(e, t);
+            rop    := instr.Offset & 0xFF;
+            signed := (instr.Offset & 0x100) != 0;
+            mangled := vecTypeMangle(ft);
+            if ft.Kind == .VecFloat && (rop == 0 || rop == 1) {
+                // fadd (0.0) or fmul (1.0)
+                iname := tprint("llvm.vector.reduce.%.%", ifx rop == 0 then "fadd" else "fmul", mangled);
+                params := [2] TypeRef.[ rTy, vTy ];
+                fn, fnT := getOrDeclareIntrinsic(e, iname, rTy, params[0..<2]);
+                initVal := constReal(rTy, ifx rop == 0 then 0.0 else 1.0);
+                args := [2] ValueRef.[ initVal, v ];
+                setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
+            } else {
+                opStr := "add";
+                if rop == {
+                    case 0; opStr = "add";
+                    case 1; opStr = "mul";
+                    case 2; opStr = ifx ft.Kind == .VecFloat then "fmin" else ifx signed then "smin" else "umin";
+                    case 3; opStr = ifx ft.Kind == .VecFloat then "fmax" else ifx signed then "smax" else "umax";
+                    case 4; opStr = "and";
+                    case 5; opStr = "or";
+                    case 6; opStr = "xor";
+                }
+                iname := tprint("llvm.vector.reduce.%.%", opStr, mangled);
+                params := [1] TypeRef.[ vTy ];
+                fn, fnT := getOrDeclareIntrinsic(e, iname, rTy, params[0..<1]);
+                args := [1] ValueRef.[ v ];
+                setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 1, name));
+            }
+
+        case .VecMinS, .VecMinU, .VecMinF, .VecMaxS, .VecMaxU, .VecMaxF, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU;
+            vTy := ty(e, t);
+            opStr := "smin";
+            if instr.Op == {
+                case .VecMinS;    opStr = "smin";
+                case .VecMinU;    opStr = "umin";
+                case .VecMinF;    opStr = "minnum";
+                case .VecMaxS;    opStr = "smax";
+                case .VecMaxU;    opStr = "umax";
+                case .VecMaxF;    opStr = "maxnum";
+                case .VecAddSatS; opStr = "sadd.sat";
+                case .VecAddSatU; opStr = "uadd.sat";
+                case .VecSubSatS; opStr = "ssub.sat";
+                case .VecSubSatU; opStr = "usub.sat";
+            }
+            iname := tprint("llvm.%.%", opStr, vecTypeMangle(t));
+            params := [2] TypeRef.[ vTy, vTy ];
+            fn, fnT := getOrDeclareIntrinsic(e, iname, vTy, params[0..<2]);
+            args := [2] ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t) ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
+
+        case .VecAbsS;
+            vTy := ty(e, t);
+            iname := tprint("llvm.abs.%", vecTypeMangle(t));
+            params := [2] TypeRef.[ vTy, e.TI1 ];
+            fn, fnT := getOrDeclareIntrinsic(e, iname, vTy, params[0..<2]);
+            args := [2] ValueRef.[ value(e, instr.Args[0], t), constInt(e.TI1, 0, 0) ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
+
+        case .VecMaskedLoad;
+            vTy  := ty(e, t);
+            i1v  := vectorType(e.TI1, cast(u32) t.Lanes);
+            cond := maskToI1Vec(e, value(e, instr.Args[0], instr.From), instr.From);
+            ptr  := value(e, instr.Args[1], LIR.PTR);
+            fb   := value(e, instr.Args[2], t);
+            iname := tprint("llvm.masked.load.%.p0", vecTypeMangle(t));
+            params := [3] TypeRef.[ e.TPtr, i1v, vTy ];
+            fn, fnT := getOrDeclareIntrinsic(e, iname, vTy, params[0..<3]);
+            args := [3] ValueRef.[ ptr, cond, fb ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
+
+        case .VecMaskedStore;
+            vTy  := ty(e, t);
+            i1v  := vectorType(e.TI1, cast(u32) t.Lanes);
+            cond := maskToI1Vec(e, value(e, instr.Args[0], instr.From), instr.From);
+            ptr  := value(e, instr.Args[1], LIR.PTR);
+            val  := value(e, instr.Args[2], t);
+            iname := tprint("llvm.masked.store.%.p0", vecTypeMangle(t));
+            params := [3] TypeRef.[ vTy, e.TPtr, i1v ];
+            fn, fnT := getOrDeclareIntrinsic(e, iname, e.TVoid, params[0..<3]);
+            args := [3] ValueRef.[ val, ptr, cond ];
+            _ := buildCall2(e.B, fnT, fn, *args[0], 3, noName());
+
+        case .CpuHasFeature;
+            emitCpuHasFeature(e, instr);
+
+        case .TargetIntrinsic;
+            emitX86Intrinsic(e, instr);
+    }
+}
+
+// Emits runtime x86-64 CPUID + XGETBV feature detection (SSE2, SSE4.1, AVX, AVX2, FMA).
+emitCpuHasFeature :: (e: *Emitter, instr: LIR.Instr) {
+    feat := value(e, instr.Args[0], LIR.I64);
+    name := rname(e, instr.Dst);
+    if e.Opts.Target.Architecture != .X86_64 {
+        base := constInt(e.TI64, cast(u64) Target.expandCpuFeatures(e.Opts.Target.Features), 0);
+        masked := buildBinOp(e.B, OP_AND, base, feat, noName());
+        eq     := buildICmp(e.B, INT_EQ, masked, feat, noName());
+        nz     := buildICmp(e.B, INT_NE, feat, e.ConstI64Zero, noName());
+        ok     := buildBinOp(e.B, OP_AND, eq, nz, noName());
+        setReg(e, instr, buildCast(e.B, OP_ZEXT, ok, e.TI8, name));
+        return;
+    }
+
+    // Build cpuid(leaf, subleaf) -> {eax, ebx, ecx, edx} inline asm.
+    i32x4Elems := [4] TypeRef.[ e.TI32, e.TI32, e.TI32, e.TI32 ];
+    cpuidRetT  := structTypeInContext(e.Ctx, *i32x4Elems[0], 4, 0);
+    cpuidParT  := [2] TypeRef.[ e.TI32, e.TI32 ];
+    cpuidFnT   := functionType(cpuidRetT, *cpuidParT[0], 2, 0);
+    cpuidAsmStr :: "cpuid";
+    cpuidCons   :: "={eax},={ebx},={ecx},={edx},{eax},{ecx}";
+    cpuidAsm    := getInlineAsm(cpuidFnT, cpuidAsmStr.Data, cast(u64) cpuidAsmStr.Count, cpuidCons.Data, cast(u64) cpuidCons.Count, 0, 0, 0, 0);
+
+    // Leaf 1: EDX[26]=SSE2, ECX[19]=SSE4.1, ECX[27]=OSXSAVE, ECX[28]=AVX, ECX[12]=FMA
+    args1 := [2] ValueRef.[ constInt(e.TI32, 1, 0), e.ConstI32Zero ];
+    r1    := buildCall2(e.B, cpuidFnT, cpuidAsm, *args1[0], 2, noName());
+    ecx1  := buildExtractValue(e.B, r1, 2, noName());
+    edx1  := buildExtractValue(e.B, r1, 3, noName());
+
+    // Leaf 7, subleaf 0: EBX[5]=AVX2
+    args7 := [2] ValueRef.[ constInt(e.TI32, 7, 0), e.ConstI32Zero ];
+    r7    := buildCall2(e.B, cpuidFnT, cpuidAsm, *args7[0], 2, noName());
+    ebx7  := buildExtractValue(e.B, r7, 1, noName());
+
+    bitMask64 :: (e: *Emitter, reg32: ValueRef, bit: u64, flagBit: u64) -> ValueRef {
+        t := buildBinOp(e.B, OP_AND, reg32, constInt(e.TI32, (cast(u64) 1) << bit, 0), noName());
+        c := buildICmp(e.B, INT_NE, t, e.ConstI32Zero, noName());
+        return buildSelect(e.B, c, constInt(e.TI64, flagBit, 0), e.ConstI64Zero, noName());
+    }
+
+    hasSse2   := bitMask64(e, edx1, 26, 1);  // CpuFeature.SSE2   = 1
+    hasSse41  := bitMask64(e, ecx1, 19, 2);  // CpuFeature.SSE4_1 = 2
+    hasAvxBit := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ecx1, constInt(e.TI32, (cast(u64) 1) << 28, 0), noName()), e.ConstI32Zero, noName());
+    hasOsx    := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ecx1, constInt(e.TI32, (cast(u64) 1) << 27, 0), noName()), e.ConstI32Zero, noName());
+    canAvx    := buildBinOp(e.B, OP_AND, hasAvxBit, hasOsx, noName());
+
+    hasAvx    := buildSelect(e.B, canAvx, constInt(e.TI64, 4, 0), e.ConstI64Zero, noName()); // CpuFeature.AVX = 4
+    avx2Bit   := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ebx7, constInt(e.TI32, (cast(u64) 1) << 5, 0), noName()), e.ConstI32Zero, noName());
+    hasAvx2   := buildSelect(e.B, buildBinOp(e.B, OP_AND, canAvx, avx2Bit, noName()), constInt(e.TI64, 8, 0), e.ConstI64Zero, noName()); // CpuFeature.AVX2 = 8
+    fmaBit    := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ecx1, constInt(e.TI32, (cast(u64) 1) << 12, 0), noName()), e.ConstI32Zero, noName());
+    hasFma    := buildSelect(e.B, buildBinOp(e.B, OP_AND, canAvx, fmaBit, noName()), constInt(e.TI64, 16, 0), e.ConstI64Zero, noName()); // CpuFeature.FMA = 16
+
+    flags := buildBinOp(e.B, OP_OR, hasSse2, hasSse41, noName());
+    flags  = buildBinOp(e.B, OP_OR, flags, hasAvx, noName());
+    flags  = buildBinOp(e.B, OP_OR, flags, hasAvx2, noName());
+    flags  = buildBinOp(e.B, OP_OR, flags, hasFma, noName());
+
+    masked := buildBinOp(e.B, OP_AND, flags, feat, noName());
+    eq     := buildICmp(e.B, INT_EQ, masked, feat, noName());
+    nz     := buildICmp(e.B, INT_NE, feat, e.ConstI64Zero, noName());
+    ok     := buildBinOp(e.B, OP_AND, eq, nz, noName());
+    setReg(e, instr, buildCast(e.B, OP_ZEXT, ok, e.TI8, name));
+}
+
+// Emits SimdX86 target intrinsics. Offset encodes (Check.SimdIntrinsic | (imm << 16)).
+emitX86Intrinsic :: (e: *Emitter, instr: LIR.Instr) {
+    kind := instr.Offset & 0xFFFF;
+    imm  := (instr.Offset >> 16) & 0xFF;
+    t    := instr.Type;
+    ft   := instr.From;
+    name := ifx instr.NDst == 1 then rname(e, instr.Dst) else noName();
+
+    // Helper for calling an LLVM intrinsic of N identical vector args returning retT.
+    callVec :: (e: *Emitter, iname: string, retT: TypeRef, vT: LIR.Type, args: [] LIR.Value, name: *u8) -> ValueRef {
+        lvT := ty(e, vT);
+        params := newArray(args.Count, TypeRef, TEMP);
+        vals   := newArray(args.Count, ValueRef, TEMP);
+        for a, i: args {
+            params[i] = lvT;
+            vals[i]   = value(e, a, vT);
+        }
+        fn, fnT := getOrDeclareIntrinsic(e, iname, retT, params);
+        return buildCall2(e.B, fnT, fn, vals.Data, cast(u32) vals.Count, name);
+    }
+
+    // Standard arithmetic/bitwise/load/store/fma x86 intrinsics map directly to LLVM ops/intrinsics!
+    // Check.SimdIntrinsic ordinals match Check/simd.sm: X86AddPs is the first target intrinsic.
+    // Rather than hardcoding fragile ordinals, match via Check.SimdIntrinsic? Backend/LLVM does not
+    // import Check, so use the exact stable constants matching Check/simd.sm.
+    // X86AddPs = 36 (None=0, 35 portable intrinsics: Splat=1..CpuHasFeature=35).
+    X86_BASE :: 36;
+    k := kind - X86_BASE;
+
+    // 0: AddPs, 1: SubPs, 2: MulPs, 3: DivPs, 4: SqrtPs, 5: MinPs, 6: MaxPs, 7: RcpPs, 8: RsqrtPs
+    // 9: AddPd, 10: SubPd, 11: MulPd, 12: DivPd, 13: SqrtPd, 14: MinPd, 15: MaxPd
+    // 16: MovemaskPs, 17: MovemaskPd, 18: MovemaskEpi8
+    // 19..22: AddEpi8/16/32/64, 23..26: SubEpi8/16/32/64
+    // 27..30: AddsEpi8/16, AddsEpu8/16, 31..34: SubsEpi8/16, SubsEpu8/16
+    // 35: MulloEpi16, 36: AndSi128, 37: OrSi128, 38: XorSi128, 39: AndnotSi128
+    // 40: SlliEpi32, 41: SrliEpi32, 42: SraiEpi32
+    // 43: CmpeqEpi8, 44: CmpeqEpi32, 45: CmpgtEpi32
+    // 46: UnpackloPs, 47: UnpackhiPs, 48: ShuffleEpi32
+    // 49: LoaduPs, 50: StoreuPs, 51: LoaduSi128, 52: StoreuSi128
+    // 53: MulloEpi32, 54: FloorPs, 55: CeilPs, 56: FloorPd, 57: CeilPd
+    // 58: BlendvPs, 59: BlendvPd, 60: BlendvEpi8, 61: DpPs
+    // 62: MinEpi32, 63: MaxEpi32, 64: MinEpu32, 65: MaxEpu32, 66: TestzSi128
+    // 67..73: Add/Sub/Mul/Div/Sqrt/Min/MaxPs256
+    // 74..80: Add/Sub/Mul/Div/Sqrt/Min/MaxPd256
+    // 81: HaddPs256, 82: HaddPd256, 83: FloorPs256, 84: CeilPs256
+    // 85: BlendvPs256, 86: BlendvPd256, 87: MovemaskPs256, 88: MovemaskPd256
+    // 89: LoaduPs256, 90: StoreuPs256, 91: LoaduPd256, 92: StoreuPd256
+    // 93: BroadcastSs256, 94: BroadcastSd256
+    // 95..98: AddEpi8/16/32/64_256, 99..102: SubEpi8/16/32/64_256
+    // 103: MulloEpi16_256, 104: MulloEpi32_256, 105: MinEpi32_256, 106: MaxEpi32_256
+    // 107: AndSi256, 108: OrSi256, 109: XorSi256, 110: AndnotSi256
+    // 111: CmpeqEpi8_256, 112: CmpeqEpi32_256, 113: CmpgtEpi32_256
+    // 114: MovemaskEpi8_256, 115: LoaduSi256, 116: StoreuSi256
+    // 117: FmaddPs, 118: FmsubPs, 119: FnmaddPs, 120: FmaddPd, 121: FmsubPd
+    // 122: FmaddPs256, 123: FmsubPs256, 124: FnmaddPs256, 125: FmaddPd256, 126: FmsubPd256
+
+    if k == {
+        // Float binary ops
+        case 0, 9, 67, 74;
+            setReg(e, instr, buildBinOp(e.B, OP_FADD, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 1, 10, 68, 75;
+            setReg(e, instr, buildBinOp(e.B, OP_FSUB, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 2, 11, 69, 76;
+            setReg(e, instr, buildBinOp(e.B, OP_FMUL, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 3, 12, 70, 77;
+            setReg(e, instr, buildBinOp(e.B, OP_FDIV, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        // Float sqrt / floor / ceil / min / max
+        case 4, 13, 71, 78;
+            setReg(e, instr, callVec(e, tprint("llvm.sqrt.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 5, 14, 72, 79;
+            setReg(e, instr, callVec(e, tprint("llvm.minnum.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 6, 15, 73, 80;
+            setReg(e, instr, callVec(e, tprint("llvm.maxnum.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 54, 56, 83;
+            setReg(e, instr, callVec(e, tprint("llvm.floor.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 55, 57, 84;
+            setReg(e, instr, callVec(e, tprint("llvm.ceil.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        // rcp / rsqrt
+        case 7;
+            setReg(e, instr, callVec(e, "llvm.x86.sse.rcp.ps", ty(e, t), t, instr.Args, name));
+        case 8;
+            setReg(e, instr, callVec(e, "llvm.x86.sse.rsqrt.ps", ty(e, t), t, instr.Args, name));
+        // movemask
+        case 16;
+            setReg(e, instr, callVec(e, "llvm.x86.sse.movmsk.ps", e.TI32, ft, instr.Args, name));
+        case 17;
+            setReg(e, instr, callVec(e, "llvm.x86.sse2.movmsk.pd", e.TI32, ft, instr.Args, name));
+        case 18;
+            setReg(e, instr, callVec(e, "llvm.x86.sse2.pmovmskb.128", e.TI32, ft, instr.Args, name));
+        case 87;
+            setReg(e, instr, callVec(e, "llvm.x86.avx.movmsk.ps.256", e.TI32, ft, instr.Args, name));
+        case 88;
+            setReg(e, instr, callVec(e, "llvm.x86.avx.movmsk.pd.256", e.TI32, ft, instr.Args, name));
+        case 114;
+            setReg(e, instr, callVec(e, "llvm.x86.avx2.pmovmskb", e.TI32, ft, instr.Args, name));
+        // Int add/sub/mul
+        case 19, 20, 21, 22, 95, 96, 97, 98;
+            setReg(e, instr, buildBinOp(e.B, OP_ADD, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 23, 24, 25, 26, 99, 100, 101, 102;
+            setReg(e, instr, buildBinOp(e.B, OP_SUB, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 35, 53, 103, 104;
+            setReg(e, instr, buildBinOp(e.B, OP_MUL, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        // Saturating int add/sub
+        case 27, 28;
+            setReg(e, instr, callVec(e, tprint("llvm.sadd.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 29, 30;
+            setReg(e, instr, callVec(e, tprint("llvm.uadd.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 31, 32;
+            setReg(e, instr, callVec(e, tprint("llvm.ssub.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 33, 34;
+            setReg(e, instr, callVec(e, tprint("llvm.usub.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        // Bitwise
+        case 36, 107;
+            setReg(e, instr, buildBinOp(e.B, OP_AND, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 37, 108;
+            setReg(e, instr, buildBinOp(e.B, OP_OR, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 38, 109;
+            setReg(e, instr, buildBinOp(e.B, OP_XOR, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
+        case 39, 110;
+            // andnot(a, b) = (~a) & b
+            ones := constAllOnesVec(e, t);
+            na   := buildBinOp(e.B, OP_XOR, value(e, instr.Args[0], t), ones, noName());
+            setReg(e, instr, buildBinOp(e.B, OP_AND, na, value(e, instr.Args[1], t), name));
+        // Shifts by imm8
+        case 40, 41, 42;
+            shVec := constSplatIntVec(e, t, imm & 31);
+            op := ifx k == 40 then OP_SHL else ifx k == 41 then OP_LSHR else OP_ASHR;
+            setReg(e, instr, buildBinOp(e.B, op, value(e, instr.Args[0], t), shVec, name));
+        // Int compares
+        case 43, 44, 111, 112;
+            cmp := buildICmp(e.B, INT_EQ, value(e, instr.Args[0], t), value(e, instr.Args[1], t), noName());
+            setReg(e, instr, buildCast(e.B, OP_SEXT, cmp, ty(e, t), name));
+        case 45, 113;
+            cmp := buildICmp(e.B, INT_SGT, value(e, instr.Args[0], t), value(e, instr.Args[1], t), noName());
+            setReg(e, instr, buildCast(e.B, OP_SEXT, cmp, ty(e, t), name));
+        // UnpackloPs / UnpackhiPs / ShuffleEpi32
+        case 46;
+            m := [4] ValueRef.[ constInt(e.TI32, 0, 0), constInt(e.TI32, 4, 0), constInt(e.TI32, 1, 0), constInt(e.TI32, 5, 0) ];
+            setReg(e, instr, buildShuffleVector(e.B, value(e, instr.Args[0], t), value(e, instr.Args[1], t), constVector(*m[0], 4), name));
+        case 47;
+            m := [4] ValueRef.[ constInt(e.TI32, 2, 0), constInt(e.TI32, 6, 0), constInt(e.TI32, 3, 0), constInt(e.TI32, 7, 0) ];
+            setReg(e, instr, buildShuffleVector(e.B, value(e, instr.Args[0], t), value(e, instr.Args[1], t), constVector(*m[0], 4), name));
+        case 48;
+            m := [4] ValueRef.[
+                constInt(e.TI32, cast(u64) (imm & 3), 0),
+                constInt(e.TI32, cast(u64) ((imm >> 2) & 3), 0),
+                constInt(e.TI32, cast(u64) ((imm >> 4) & 3), 0),
+                constInt(e.TI32, cast(u64) ((imm >> 6) & 3), 0),
+            ];
+            v := value(e, instr.Args[0], t);
+            setReg(e, instr, buildShuffleVector(e.B, v, v, constVector(*m[0], 4), name));
+        // Unaligned loads & stores
+        case 49, 51, 89, 91, 115;
+            ld := buildLoad2(e.B, ty(e, t), value(e, instr.Args[0], LIR.PTR), name);
+            setAlignment(ld, 1);
+            setReg(e, instr, ld);
+        case 50, 52, 90, 92, 116;
+            st := buildStore(e.B, value(e, instr.Args[1], ft), value(e, instr.Args[0], LIR.PTR));
+            setAlignment(st, 1);
+        // BroadcastSs256 / BroadcastSd256
+        case 93, 94;
+            elemT := ifx k == 93 then LIR.F32 else LIR.F64;
+            ld := buildLoad2(e.B, ty(e, elemT), value(e, instr.Args[0], LIR.PTR), noName());
+            setAlignment(ld, 1);
+            vTy := ty(e, t);
+            ins := buildInsertElement(e.B, getPoison(vTy), ld, e.ConstI32Zero, noName());
+            setReg(e, instr, buildShuffleVector(e.B, ins, getPoison(vTy), constNull(vectorType(e.TI32, cast(u32) t.Lanes)), name));
+        // Blendv (high bit of mask selects b, else a)
+        case 58, 59, 60, 85, 86;
+            a := value(e, instr.Args[0], t);
+            b := value(e, instr.Args[1], t);
+            m := value(e, instr.Args[2], t);
+            iT := LIR.vecIntType(cast(s64) t.Bits, cast(s64) t.Lanes);
+            mi := ifx t.Kind == .VecFloat then buildCast(e.B, OP_BITCAST, m, ty(e, iT), noName()) else m;
+            cond := buildICmp(e.B, INT_SLT, mi, constNull(ty(e, iT)), noName());
+            setReg(e, instr, buildSelect(e.B, cond, b, a, name));
+        // DpPs (SSE4.1)
+        case 61;
+            vTy := ty(e, t);
+            params := [3] TypeRef.[ vTy, vTy, e.TI8 ];
+            fn, fnT := getOrDeclareIntrinsic(e, "llvm.x86.sse41.dpps", vTy, params[0..<3]);
+            args := [3] ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t), constInt(e.TI8, cast(u64) imm, 0) ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
+        // Min/Max epi32/epu32
+        case 62, 105;
+            setReg(e, instr, callVec(e, tprint("llvm.smin.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 63, 106;
+            setReg(e, instr, callVec(e, tprint("llvm.smax.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 64;
+            setReg(e, instr, callVec(e, tprint("llvm.umin.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 65;
+            setReg(e, instr, callVec(e, tprint("llvm.umax.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        // TestzSi128
+        case 66;
+            v2i64 := vectorType(e.TI64, 2);
+            a := buildCast(e.B, OP_BITCAST, value(e, instr.Args[0], ft), v2i64, noName());
+            b := buildCast(e.B, OP_BITCAST, value(e, instr.Args[1], ft), v2i64, noName());
+            params := [2] TypeRef.[ v2i64, v2i64 ];
+            fn, fnT := getOrDeclareIntrinsic(e, "llvm.x86.sse41.ptestz", e.TI32, params[0..<2]);
+            args := [2] ValueRef.[ a, b ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
+        // HaddPs256 / HaddPd256
+        case 81;
+            setReg(e, instr, callVec(e, "llvm.x86.avx.hadd.ps.256", ty(e, t), t, instr.Args, name));
+        case 82;
+            setReg(e, instr, callVec(e, "llvm.x86.avx.hadd.pd.256", ty(e, t), t, instr.Args, name));
+        // FMA: fmadd(a, b, c) = a*b + c, fmsub(a, b, c) = a*b - c, fnmadd(a, b, c) = -(a*b) + c
+        case 117, 120, 122, 125;
+            setReg(e, instr, callVec(e, tprint("llvm.fma.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+        case 118, 121, 123, 126;
+            vTy := ty(e, t);
+            nc  := buildFNeg(e.B, value(e, instr.Args[2], t), noName());
+            params := [3] TypeRef.[ vTy, vTy, vTy ];
+            fn, fnT := getOrDeclareIntrinsic(e, tprint("llvm.fma.%", vecTypeMangle(t)), vTy, params[0..<3]);
+            args := [3] ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t), nc ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
+        case 119, 124;
+            vTy := ty(e, t);
+            na  := buildFNeg(e.B, value(e, instr.Args[0], t), noName());
+            params := [3] TypeRef.[ vTy, vTy, vTy ];
+            fn, fnT := getOrDeclareIntrinsic(e, tprint("llvm.fma.%", vecTypeMangle(t)), vTy, params[0..<3]);
+            args := [3] ValueRef.[ na, value(e, instr.Args[1], t), value(e, instr.Args[2], t) ];
+            setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
+    }
+}
+
+constAllOnesVec :: (e: *Emitter, t: LIR.Type) -> ValueRef {
+    eTy := intTypeInContext(e.Ctx, cast(u32) t.Bits);
+    one := constInt(eTy, 0xFFFF_FFFF_FFFF_FFFF, 1);
+    vals := newArray(cast(s64) t.Lanes, ValueRef, TEMP);
+    for i: 0..<cast(s64) t.Lanes  vals[i] = one;
+    return constVector(vals.Data, cast(u32) t.Lanes);
+}
+
+constSplatIntVec :: (e: *Emitter, t: LIR.Type, v: s64) -> ValueRef {
+    eTy := intTypeInContext(e.Ctx, cast(u32) t.Bits);
+    c   := constInt(eTy, cast(u64) v, 0);
+    vals := newArray(cast(s64) t.Lanes, ValueRef, TEMP);
+    for i: 0..<cast(s64) t.Lanes  vals[i] = c;
+    return constVector(vals.Data, cast(u32) t.Lanes);
+}
