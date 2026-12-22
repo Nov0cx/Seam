@@ -1,0 +1,88 @@
+// suite: llvm-only
+// suite: tsan
+// Heap module at the end of a thread: another exit callback of the thread runs after the heap of the
+// thread went to the list of abandoned heaps. Its free goes to that heap, and its allocation takes a
+// heap again, which the next thread then takes.
+
+#import "Core";
+#import "Heap";
+#import "Thread";
+
+Late :: struct {
+    Block:     *u8;   // a block of the thread, freed in the exit callback
+    Kept:      *u8;   // a block of the exit callback, kept
+    Abandoned: bool;  // the thread had no heap when the exit callback started
+    Zero:      bool;
+}
+
+lateState: Late;
+
+lateExit :: (data: *void) #c_call {
+    ctx: Context;
+    push_context ctx {
+        l := cast(*Late) data;
+        l.Abandoned = heapStatistics().Segments == 0;
+        free(l.Block, allocator = HEAP_NATIVE);
+        l.Kept = cast(*u8) alloc(100, allocator = HEAP_NATIVE);
+        l.Zero = l.Kept != null && l.Kept[99] == 0;
+    }
+}
+
+// The first allocation makes the heap and its exit callback, so the callback of the test comes after.
+worker :: (data: *void) #no_warnings("unused_param") {
+    lateState.Block = cast(*u8) alloc(64, allocator = HEAP_NATIVE);
+    lateState.Block.* = 1;
+    registerExit(lateExit, *lateState);
+}
+
+// The heap of the exit callback has Kept in one of its segments.
+SameHeap :: struct {
+    Same: bool;
+}
+
+nextThread :: (data: *void) {
+    s := cast(*SameHeap) data;
+    p := alloc(100, allocator = HEAP_NATIVE);
+    s.Same = (cast(u64) p) >> 22 == (cast(u64) lateState.Kept) >> 22;
+    free(p, allocator = HEAP_NATIVE);
+}
+
+main :: () {
+    t: Thread;
+    threadStart(*t, worker, null);
+    threadJoin(*t);
+    print("late abandoned % zero %\n", lateState.Abandoned, lateState.Zero);
+
+    s: SameHeap;
+    threadStart(*t, nextThread, *s);
+    threadJoin(*t);
+    print("taken again %\n", s.Same);
+    free(lateState.Kept, allocator = HEAP_NATIVE);
+}
+
+ExitCallback :: #type (data: *void) #c_call;
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    FlsAlloc    :: (callback: ExitCallback) -> u32 #foreign KERNEL32;
+    FlsSetValue :: (index: u32, value: *void) -> s32 #foreign KERNEL32;
+
+    registerExit :: (callback: ExitCallback, data: *void) {
+        FlsSetValue(FlsAlloc(callback), data);
+    }
+} else {
+    LIBC :: #system_library "libc";
+    pthread_key_create  :: (key: *u64, destructor: ExitCallback) -> s32 #foreign LIBC;
+    pthread_setspecific :: (key: u64, value: *void) -> s32 #foreign LIBC;
+
+    registerExit :: (callback: ExitCallback, data: *void) {
+        key: u64;
+        pthread_key_create(*key, callback);
+        pthread_setspecific(key, data);
+    }
+}
+
+/* expected
+late abandoned true zero true
+taken again true
+*/

@@ -180,7 +180,11 @@ allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
     need := (ifx size > 0 then size else 1) + padding;
     if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
     heap := currentHeap;
-    if #unlikely heap == null  heap = threadHeapInit();
+    if #unlikely heap == null {
+        if heapExited  return lateAllocate(size, alignment);
+        heap = threadHeapInit();
+        if #unlikely heap == null  return null;
+    }
     if atomicLoad(*heap.RemotePages, .Relaxed) != null  takeRemotePages(heap);
     class := sizeClass(need);
     page := heap.Pages[class];
@@ -308,13 +312,25 @@ PURGE_DELAY :: cast(u64) PURGE_DELAY_MS;
 LARGE_HEADER :: 4096;
 
 currentHeap: *ThreadHeap #thread_local;
+heapExited:  bool #thread_local;  // the heap of this thread was abandoned
 
 abandoned:     *ThreadHeap;  // heaps of threads that ended
 abandonedLock: Mutex;
 exitKeyOnce:   Once;
 exitKey:       u64;          // FLS index on Windows, pthread_key_t on POSIX
 
+// The heap of this thread, with an exit callback. Null when the OS gives no memory.
 threadHeapInit :: () -> *ThreadHeap {
+    heap := takeHeap();
+    if #unlikely heap == null  return null;
+    currentHeap = heap;
+    once(*exitKeyOnce, createExitKey, null);
+    setExitValue(heap);
+    return heap;
+}
+
+// A heap from the list of abandoned heaps, or a new one. Null when the OS gives no memory.
+takeHeap :: () -> *ThreadHeap {
     mutexLock(*abandonedLock);
     heap := abandoned;
     if heap != null  abandoned = heap.NextAbandoned;
@@ -323,19 +339,32 @@ threadHeapInit :: () -> *ThreadHeap {
         size := alignForward(sizeOf(ThreadHeap), OSMem.PAGE_SIZE);
         reserved := alignForward(size, OSMem.RESERVE_GRANULE);
         heap = cast(*ThreadHeap) OSMem.reserve(reserved);
-        if #unlikely heap == null || !OSMem.commit(heap, size)  heapPanic("the OS gave no memory for a thread heap");
+        if #unlikely heap == null  return null;
+        if #unlikely !OSMem.commit(heap, size) {
+            OSMem.release(heap, reserved);
+            return null;
+        }
     }
     heap.NextAbandoned = null;
-    currentHeap = heap;
-    once(*exitKeyOnce, createExitKey, null);
-    setExitValue(heap);
     return heap;
+}
+
+// An allocation in an exit callback that runs after the heap of the thread was abandoned. A new exit
+// callback would not run on Windows, so the heap is only taken for this allocation.
+lateAllocate :: (size: s64, alignment: s64) -> *void #cold {
+    heap := takeHeap();
+    if #unlikely heap == null  return null;
+    currentHeap = heap;
+    p := allocateSlow(size, alignment);
+    heapThreadExit(heap);
+    return p;
 }
 
 // The thread of the heap ends. The OS calls it through the exit key.
 heapThreadExit :: (heap: *ThreadHeap) {
     purge(heap, heapMilliseconds(), true);
     currentHeap = null;
+    heapExited = true;
     mutexLock(*abandonedLock);
     heap.NextAbandoned = abandoned;
     abandoned = heap;
@@ -495,6 +524,13 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
             memoryWriteStderr(": ");
         }
         heapPanic(message);
+    }
+
+    heapPanic :: (message: string) #cold {
+        memoryWriteStderr("heap error: ");
+        memoryWriteStderr(message);
+        memoryWriteStderr("\n");
+        memoryExit(1);
     }
 }
 
@@ -866,11 +902,4 @@ highestBit :: (x: u64) -> s64 {
     if v >= (cast(u64) 1) << 2  { v >>= 2;  n += 2; }
     if v >= (cast(u64) 1) << 1  { n += 1; }
     return n;
-}
-
-heapPanic :: (message: string) #cold {
-    memoryWriteStderr("heap error: ");
-    memoryWriteStderr(message);
-    memoryWriteStderr("\n");
-    memoryExit(1);
 }
