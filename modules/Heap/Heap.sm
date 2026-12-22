@@ -108,15 +108,16 @@ heapCollect :: () {
 }
 
 HeapStats :: struct {
-    Committed: s64;  // committed bytes of the segments, with empty slices that wait for the delay
-    Segments:  s64;
+    Committed:   s64;  // committed bytes of the segments, with empty slices that wait for the delay
+    Segments:    s64;
+    LargeCached: s64;  // committed bytes of freed large segments that wait for the delay
 }
 
 // The memory of the heap of this thread. Large blocks are not in a heap.
 heapStatistics :: () -> HeapStats {
     heap := currentHeap;
     if heap == null  return .{};
-    return .{ heap.Committed, heap.SegmentCount };
+    return .{ heap.Committed, heap.SegmentCount, heap.LargeCached };
 }
 
 HEAP_SEGMENT_SIZE :: 4 * MiB;
@@ -215,7 +216,8 @@ allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
 // A large block, a block in a segment with aligned blocks, or a block of another thread.
 freeSlow :: (segment: *HeapSegment, memory: *void) #cold {
     if #unlikely segment.Kind == .Large {
-        OSMem.release(segment.ReserveBase, segment.ReserveSize);
+        heap := currentHeap;
+        if heap == null || !cacheLarge(heap, segment)  OSMem.release(segment.ReserveBase, segment.ReserveSize);
         return;
     }
     heap := segment.Heap;
@@ -284,10 +286,16 @@ ThreadHeap :: struct {
     Pages:         [HEAP_CLASS_COUNT] *HeapPage;  // the pages of each size class with space first
     Segments:      *HeapSegment;
     NextAbandoned: *ThreadHeap;  // in the list of heaps without a thread
-    PurgeAt:       u64;          // the time of the next purge, 0 when no slices wait
+    PurgeAt:       u64;          // the time of the next purge, 0 when nothing waits
     Committed:     s64;
     SegmentCount:  s64;
+    LargeCache:    [LARGE_CACHE_COUNT] *HeapSegment;  // freed large segments, RetiredAt is the time of the free
+    LargeCached:   s64;          // committed bytes in LargeCache
 }
+
+LARGE_CACHE_COUNT :: 8;
+LARGE_CACHE_MAX   :: 64 * MiB;  // the committed bytes in LargeCache
+LARGE_ZERO_MAX    :: MiB;       // a larger block from LargeCache gets new pages, not a zero fill
 
 PAGE_SLICES :: ~cast(u64) 1;  // the slices of a segment after the header
 
@@ -599,6 +607,17 @@ purge :: (heap: *ThreadHeap, now: u64, force: bool) {
         if segment.Retired != 0  waiting = true;
         link = *segment.Next;
     }
+    for * heap.LargeCache {
+        segment := it.*;
+        if segment == null  continue;
+        if force || now - segment.RetiredAt >= PURGE_DELAY {
+            heap.LargeCached -= cast(s64) segment.Committed;
+            OSMem.release(segment.ReserveBase, segment.ReserveSize);
+            it.* = null;
+        } else {
+            waiting = true;
+        }
+    }
     heap.PurgeAt = ifx waiting then now + PURGE_DELAY else 0;
 }
 
@@ -649,6 +668,11 @@ largeAllocate :: (size: s64, alignment: s64) -> *void {
     if #unlikely alignment >= HEAP_SEGMENT_SIZE  return null;
     offset := ifx alignment > LARGE_HEADER then alignment else LARGE_HEADER;
     used := alignForward(cast(u64) (offset + size), OSMem.PAGE_SIZE);
+    heap := currentHeap;
+    if heap != null && heap.LargeCached > 0 {
+        p := reuseLarge(heap, offset, size, used);
+        if p != null  return p;
+    }
     reserveSize := alignForward(used, OSMem.RESERVE_GRANULE) + HEAP_SEGMENT_SIZE;
     base := OSMem.reserve(reserveSize);
     if #unlikely base == null  return null;
@@ -663,6 +687,86 @@ largeAllocate :: (size: s64, alignment: s64) -> *void {
     segment.ReserveSize = reserveSize;
     segment.Committed = used;
     return cast(*u8) segment + offset;
+}
+
+// A block from the smallest segment of LargeCache that has the space, or null.
+reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64) -> *void {
+    best := -1;
+    bestSize: u64 = 0;
+    for i: 0..<LARGE_CACHE_COUNT {
+        cached := heap.LargeCache[i];
+        if cached == null  continue;
+        space := cast(u64) cached.ReserveBase + cached.ReserveSize - cast(u64) cached;
+        if space >= used && (best < 0 || space < bestSize) {
+            best = i;
+            bestSize = space;
+        }
+    }
+    if best < 0  return null;
+    segment := heap.LargeCache[best];
+    heap.LargeCache[best] = null;
+    heap.LargeCached -= cast(s64) segment.Committed;
+    block := cast(*u8) segment + offset;
+    if size <= LARGE_ZERO_MAX {
+        // The pages are in memory: a zero fill is faster than new pages.
+        if segment.Committed > 2 * used {
+            OSMem.decommit(cast(*u8) segment + used, segment.Committed - used);
+            segment.Committed = used;
+        }
+        if segment.Committed < used {
+            if !OSMem.commit(cast(*u8) segment + segment.Committed, used - segment.Committed) {
+                OSMem.release(segment.ReserveBase, segment.ReserveSize);
+                return null;
+            }
+            segment.Committed = used;
+        }
+        zeroBytes(block, size);
+        return block;
+    }
+    // New pages from the OS are zero. The block starts at a page border.
+    if segment.Committed > cast(u64) offset  OSMem.decommit(block, segment.Committed - cast(u64) offset);
+    if !OSMem.commit(block, used - cast(u64) offset) {
+        OSMem.release(segment.ReserveBase, segment.ReserveSize);
+        return null;
+    }
+    segment.Committed = used;
+    return block;
+}
+
+// Puts a freed large segment in LargeCache. The oldest segments leave the cache for it. False when
+// the segment is too large.
+cacheLarge :: (heap: *ThreadHeap, segment: *HeapSegment) -> bool {
+    if segment.Committed > LARGE_CACHE_MAX / 4  return false;
+    for heap.LargeCached + cast(s64) segment.Committed > LARGE_CACHE_MAX  releaseOldestLarge(heap);
+    slot := emptyLargeSlot(heap);
+    if slot < 0 {
+        releaseOldestLarge(heap);
+        slot = emptyLargeSlot(heap);
+    }
+    now := heapMilliseconds();
+    segment.RetiredAt = now;
+    heap.LargeCache[slot] = segment;
+    heap.LargeCached += cast(s64) segment.Committed;
+    if heap.PurgeAt == 0  heap.PurgeAt = now + PURGE_DELAY;
+    else if now >= heap.PurgeAt  purge(heap, now, false);
+    return true;
+}
+
+emptyLargeSlot :: (heap: *ThreadHeap) -> s64 {
+    for i: 0..<LARGE_CACHE_COUNT  if heap.LargeCache[i] == null  return i;
+    return -1;
+}
+
+releaseOldestLarge :: (heap: *ThreadHeap) {
+    oldest := -1;
+    for i: 0..<LARGE_CACHE_COUNT {
+        cached := heap.LargeCache[i];
+        if cached != null && (oldest < 0 || cached.RetiredAt < heap.LargeCache[oldest].RetiredAt)  oldest = i;
+    }
+    segment := heap.LargeCache[oldest];
+    heap.LargeCache[oldest] = null;
+    heap.LargeCached -= cast(s64) segment.Committed;
+    OSMem.release(segment.ReserveBase, segment.ReserveSize);
 }
 
 // Commits more pages of the reserved range when the block grows. A smaller block keeps its pages.

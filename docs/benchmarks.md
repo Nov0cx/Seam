@@ -397,6 +397,20 @@ Allocation of a block to 1,024 bytes without extra alignment takes the size clas
 - `pairs` and `single` of `native` are below mimalloc on both systems (the target of the step). The peak memory does not change.
 - `resize` stays slower than mimalloc on both systems and slower than `platform` on Linux: the next step ("large blocks and resize").
 
+### Cache of large segments
+
+Each thread heap keeps up to 8 freed large segments (at most 64 MiB committed) for `PURGE_DELAY_MS`. A large block takes the smallest cached segment that has the space. A block to 1 MiB gets a zero fill (its pages are in memory); a larger block gets new pages (decommit and commit), so a block that is only partly written stays fast. Before the cache, `resize` was mostly page faults of new pages (Linux `perf`: 1,949 `mmap` and 1,935 `munmap` calls in one run). Same host, one run for each system (2026-12-22):
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 1,074 (1,052-1,242) | 454 (360-637) | 576 (513-669) | 931 (694-984) | 464 (412-566) | 916 (650-1,028) |
+| `large` | 12,802 (11,575-13,989) | 765 (734-874) | 1,324 (1,206-1,400) | 1,245 (1,186-1,551) | 402 (367-432) | 942 (900-1,191) |
+| `resize` | 689 (665-890) | 219 (192-296) | 235 (189-270) | 436 (400-472) | 281 (205-291) | 274 (238-290) |
+
+Peak memory of `resize` in MiB: Windows 5, 11 and 33; Linux 6, 8 and 8 (`platform`, `native`, `mimalloc`).
+
+- `resize` of `native` is now faster than `platform` on both systems, below mimalloc on Windows and 3 percent above it on Linux. Before: 432 and 576 ms.
+
 ## Reproducing
 
 With Thor:

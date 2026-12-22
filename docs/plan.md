@@ -452,9 +452,10 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - `newPage` commits only the slices that are not committed (`@Speed` in the code); `findSlices` with bit operations instead of a loop over 64 bits
     - Target: `pairs` and `single` at or below mimalloc on both systems
     - Done: `FAST_CLASS` (`#run`) to 1,024 bytes, inline fast paths with `allocateSlow`, `freeSlow` and `pageEvent` as `#cold`, `HeapSegment.OwnerHeap`, `zeroSmall`, `commitSlices` and a `findSlices` with bit operations. Both targets are met (`docs/benchmarks.md`, "Fast path of allocation and free"). Not done: the `countLeadingZeros` and `popCount` intrinsics (a language change that needs a decision of the user; `highestBit` and `sliceCount` are not on the fast path), and the TLS slot at a fixed offset of the TEB (`pairs` on Windows is below mimalloc with `#thread_local`)
-  - [ ] Speed: large blocks and resize
+  - [x] Speed: large blocks and resize
     - A cache of freed large segments for each thread (a few, at most 64 MiB, released after `PURGE_DELAY_MS`), so `large` does not call the OS for each block
     - Resize of a block of a page to a larger class takes the next page block when it is free; resize of a large block that cannot grow in place uses `mremap` on Linux
+    - Done: `ThreadHeap.LargeCache` (`LARGE_CACHE_COUNT`, `LARGE_CACHE_MAX`, `LARGE_ZERO_MAX`), released by `purge`; `HeapStats.LargeCached`; test in `tests/run/heap_native.sm`. `resize` is faster than `platform` on both systems and within 5 percent of mimalloc (`docs/benchmarks.md`, "Cache of large segments"). Not done: the next page block (the blocks of a page have one size, so a larger class is in another page) and `mremap` (no workload grows a large block past its reserved range; the target of `mremap` must keep the segment alignment)
   - [ ] Reliability: hard cases
     - DLL and shared library: a program built with `-build-mode dll` that uses the heap and is unloaded must not leave a thread exit callback that points into the unloaded code (`FlsFree` on `DLL_PROCESS_DETACH`; on Linux a `pthread` key with a destructor in a `dlclose`d library). Test with a `tests/build` program that loads and unloads the library while threads run
     - `fork` on Linux: the mutex of the abandoned heaps and the heap of the child (`pthread_atfork`). Test with the `Process` module
