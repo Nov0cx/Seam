@@ -1153,7 +1153,7 @@ TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseT
 
 **`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*TypeInfo` of the type, so `cast(*TypeInfo) T` has no cost and gives the same pointer as `typeInfo(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*TypeInfo`. `cast(Type)` of a `*TypeInfo` gives the `Type` back. A comparison of two type names is a constant. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pickHandleType();`. A `$T: Type` parameter stays a compile-time type.
 
-**`#caller_location`.** `#caller_location` has the built-in type `SourceCodeLocation`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. Anywhere else, it gives the location of the directive.
+**`#caller_location`.** `#caller_location` has the built-in type `SourceCodeLocation`. As the default value of a parameter, it is evaluated at the call, so it gives the location of the call. In a `#force_inline` procedure, it gives the location of the outermost call that is not inlined. A call that an `#expand` macro makes gives the location of the macro call. A call in `Code` that the caller gives to the macro (a trailing block) is code of the caller, so it gives its own location, also when the macro gives the `Code` to another macro. Anywhere else, it gives the location of the directive.
 
 ```
 SourceCodeLocation :: struct { FullyPathedFilename: string; LineNumber: s64; CharacterNumber: s64; }
@@ -1795,7 +1795,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Note representation | Notes are not declared; `Note { Name; Args: [] NoteArg }`, `NoteArg { Name; Value: Any }`; arguments are constant expressions |
 | `#modify` | Runs at each call after inference; polymorph names are variables; returns `bool` or `bool, string`; assignments rewrite the instance arguments; a rejected overload candidate does not match |
 | `Type` values | `Type` is a value type represented as `*TypeInfo`; `==`, `!=` and casts to and from `*TypeInfo` only; a `#run` with a `Type` result gives a type |
-| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
+| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; a call in `Code` that a macro gets has its own location, not that of the macro call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `tempCString` | In the `Memory` module, because it needs temp storage |

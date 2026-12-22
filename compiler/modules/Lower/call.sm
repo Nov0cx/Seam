@@ -74,7 +74,7 @@ inlineProcCall :: (l: *Lowerer, callNode: *Ast.Call, info: *Check.ProcInfo, argV
     for rt, i: results  resultSlots[i] = tempSlot(l, rt);
     exitB := addBlock(l);
 
-    if l.InlineFrames.Count == 0  l.InlineCallSpan = callSpan;
+    savedSite := enterCallSite(l, callSpan);
 
     byScope, hasCall := HM.get(l.InlineCache, callNode);
     if !hasCall {
@@ -123,6 +123,7 @@ inlineProcCall :: (l: *Lowerer, callNode: *Ast.Call, info: *Check.ProcInfo, argV
         ResultSlots = resultSlots,
         ExitBlock   = exitB,
         DeferBase   = deferBase,
+        Site        = savedSite,
     });
 
     for e, i: info.Params {
@@ -155,6 +156,7 @@ inlineProcCall :: (l: *Lowerer, callNode: *Ast.Call, info: *Check.ProcInfo, argV
     l.Span          = savedSpan;
     l.NoBoundsCheck = savedNbc;
     l.Inserted      = savedInsert;
+    l.Site          = savedSite;
 
     l.Block = exitB;
     return loadResults(l, results, resultSlots, resT);
@@ -166,7 +168,7 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
     resultSlots := newArray(results.Count, IR.Slot, TEMP);
     for rt, i: results  resultSlots[i] = tempSlot(l, rt);
     exitB := addBlock(l);
-    if l.InlineFrames.Count == 0  l.InlineCallSpan = exp.Call.Span;
+    savedSite   := enterCallSite(l, exp.Call.Span);
     savedSpan   := l.Span;
     savedInsert := l.Inserted;
     savedScope  := l.Scope;
@@ -183,6 +185,7 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
         ResultSlots  = resultSlots,
         ExitBlock    = exitB,
         DeferBase    = l.Defers.Count,
+        Site         = savedSite,
         IsMacro      = true,
         Expansion    = exp,
         CallerDefers = callerDefers,
@@ -205,6 +208,7 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
     l.Scope    = savedScope;
     l.Span     = savedSpan;
     l.Inserted = savedInsert;
+    l.Site     = savedSite;
     l.Block    = exitB;
     for d: frame.CallerDefers  arrayAdd(*l.Defers, d);
     return loadResults(l, results, resultSlots, resT);
@@ -215,7 +219,7 @@ lowerBacktick :: (l: *Lowerer, v: *Ast.BacktickStmt) {
     frame := *l.InlineFrames[l.InlineFrames.Count - 1];
     if v.Stmt.Kind == .Defer {
         d := cast(*Ast.Defer) v.Stmt;
-        arrayAdd(*frame.CallerDefers, DeferEntry.{ Stmt = d.Stmt, IsErr = d.IsErr, Ctx = l.Ctx, Scope = l.Scope });
+        arrayAdd(*frame.CallerDefers, DeferEntry.{ Stmt = d.Stmt, IsErr = d.IsErr, Ctx = l.Ctx, Scope = l.Scope, Site = l.Site });
     } else if v.Stmt.Kind == .Return {
         // A return of the caller. The deferred statements run in order: those of the macro, its
         // `defer statements, then those of the caller.
@@ -624,9 +628,46 @@ packAny :: (l: *Lowerer, v: IR.Value, from: *Types.Type, anyT: *Types.Type) -> I
     return load(l, anyT, anySlot);
 }
 
-// The location of the call at span. In an inlined body it is the outermost call that is not inlined.
+// The location of the call at span. In an inlined body or a macro it is the outermost call that is
+// not in one.
 callLocation :: (l: *Lowerer, span: Source.Span) -> IR.Value {
-    return sourceLocation(l, l.P.File, ifx l.InlineFrames.Count > 0 then l.InlineCallSpan else span);
+    return sourceLocation(l, l.P.File, ifx l.Site.IsSet then l.Site.Span else span);
+}
+
+// Sets the call site for an inlined body or a macro that the call at span has. Returns the one before.
+enterCallSite :: (l: *Lowerer, span: Source.Span) -> CallSite {
+    saved := l.Site;
+    if !saved.IsSet  l.Site = .{ IsSet = true, Span = span };
+    return saved;
+}
+
+// Starts the code nodes of the #insert d. Code that a macro got from its caller has the call site of
+// the caller, also in the #insert of another macro. Returns the call site for endInsert.
+beginInsert :: (l: *Lowerer, d: *Ast.Directive, nodes: [] *Ast.Node) -> CallSite {
+    l.Inserted += 1;
+    saved := l.Site;
+    origin, isCode := HM.get(l.Checked.InsertOrigins, d);
+    if !isCode || nodes.Count == 0  return saved;
+    site := saved;
+    i := l.InlineFrames.Count - 1;
+    for i >= 0 && l.InlineFrames[i].Expansion != origin {
+        site = l.InlineFrames[i].Site;
+        i -= 1;
+    }
+    if i < 0 && origin != null  return saved;
+    // A location without a call site is in the file of the procedure. Code from a #compile_time
+    // procedure can be from another file.
+    if !site.IsSet {
+        file, _ := HM.get(l.Checked.NodeFiles, nodes[0]);
+        if file != l.P.File  return saved;
+    }
+    l.Site = site;
+    return saved;
+}
+
+endInsert :: (l: *Lowerer, saved: CallSite) {
+    l.Inserted -= 1;
+    l.Site = saved;
 }
 
 // The absolute path of a file with '/' separators.

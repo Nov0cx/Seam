@@ -408,7 +408,7 @@ Standard allocators in `modules/Prelude/Memory`:
 - Constant results are baked into the binary as constants or relocated global data.
 - `#compile_time` marks procedures that exist only during compilation and cannot be called at runtime.
 - `#assert cond;` evaluates `cond` at compile time and fails compilation if false.
-- `#caller_location` evaluates to the `SourceCodeLocation` of the call site.
+- `#caller_location` evaluates to the `SourceCodeLocation` of the call site. A call in `Code` that a macro gets from its caller has its own location.
 
 ### Reflection
 
