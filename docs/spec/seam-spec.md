@@ -237,6 +237,8 @@ Binary operators are left-associative.
 
 Indexing an array, slice, or string checks `0 <= i && i < count` at runtime in debug builds and the interpreter, trapping on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks on a procedure, block, or statement in all modes.
 
+On a pointer `p: *T`, `p[i]` is `(p + i).*` and `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed.
+
 On a fixed array `[N] T`, `a.Count` is a compile-time constant `N` if `a` has no side effects; otherwise `a` is evaluated and `a.Count` yields `N` as `s64`.
 
 ### Built-in Expression Forms

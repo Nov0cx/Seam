@@ -491,6 +491,8 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 
 **Array `.Count` and bounds checks.** On a fixed array `[N] T`, `a.Count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.Count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
 
+**Pointer index.** On a pointer `p: *T`, `p[i]` is `(p + i).*`: a variable that can be read, written and used with `*`. `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed.
+
 **Strings.** A `string` is immutable. Indexing `s[i]` returns a `u8` value; `s[i] = b` and `*s[i]` are compile errors. The fields `s.Data` and `s.Count` are read-only values; assigning to them or taking their address is a compile error. String literals live in read-only memory, and writing to string literal memory through a pointer traps in the interpreter and in compiled builds. Ordinary code builds strings with `StringBuilder`. At low-level boundaries, `cast(string) bytes` converts `[] u8` or `[..] u8` to `string` without copying (from a pointer and length, slice first: `cast(string) ptr[0..<count]`), and `cast([] u8) s` views the bytes of a `string` as `[] u8`. Slicing `s[lo..<hi]` returns a `string`.
 
 **Integer arithmetic, division and shifts.** Signed and unsigned addition, subtraction, multiplication and negation wrap at the type width. Integer division and remainder by zero trap with a runtime error in both debug and release builds and in the interpreter. Signed `min / -1` wraps to `min` and `min % -1` gives `0` in all builds and in the interpreter. A constant shift count outside `0..<bits` is a compile error. At runtime, a shift count less than `0` or at or above the bit width traps in debug builds and in the interpreter; release builds mask the shift count with `count & (bits - 1)`.
@@ -1755,6 +1757,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
+| Pointer index | `p[i]` on `p: *T` is `(p + i).*`, as in Jai, without a bounds check (decided 2026-12-22) |
 | Zero-size types | A struct without fields has size 0; `sizeOf(void)` is 0 |
 | Zero initialization | Every variable without a value is zero, padding included, then gets its field defaults; no syntax for a variable without initialization |
 | Seam IR form | Basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
