@@ -412,7 +412,7 @@ copyArgs :: (code: *ProcCode, g: *u8, f: *u8, args: *u32, n: s64) {
     count := Math.min(n, code.Params.Count);
     for i: 0..<count {
         dst := code.Params[i];
-        src := (args + i).*;
+        src := args[i];
         if dst == NO_OFFSET || src == NO_OFFSET  continue;
         size := code.ParamSizes[i];
         if size == 8  wr(g, dst, rd(f, src));
@@ -627,11 +627,11 @@ allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bo
     CAPS_FREE :: 1;
     nRes := cast(s64) ops.*;
     args := ops + 2 + nRes;
-    mode    := rd(f, (args + 0).*) & 0xFF;
-    size    := cast(s64) rd(f, (args + 1).*);
-    oldSize := cast(s64) rd(f, (args + 2).*);
-    old     := rd(f, (args + 3).*);
-    align   := cast(s64) rd(f, (args + 4).*);
+    mode    := rd(f, args[0]) & 0xFF;
+    size    := cast(s64) rd(f, args[1]);
+    oldSize := cast(s64) rd(f, args[2]);
+    old     := rd(f, args[3]);
+    align   := cast(s64) rd(f, args[4]);
     result: u64 = 0;
     if mode == ALLOCATE || mode == RESIZE {
         if #unlikely size < 0  return trap(vm, f, ip, "allocation of a negative size %", size);
@@ -646,7 +646,7 @@ allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bo
     } else if mode == CAPS {
         result = CAPS_FREE;
     }
-    if nRes > 0 && (ops + 2).* != NO_OFFSET  wr(f, (ops + 2).*, result);
+    if nRes > 0 && ops[2] != NO_OFFSET  wr(f, ops[2], result);
     return true;
 }
 
@@ -658,21 +658,21 @@ builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
         case .HeapAlloc;   return allocatorCall(vm, f, ip, ops, false);
         case .TempAlloc;   return allocatorCall(vm, f, ip, ops, true);
         case .TempMark;
-            if nRes > 0 && (ops + 2).* != NO_OFFSET  wr(f, (ops + 2).*, cast(u64) vm.TempUsed);
+            if nRes > 0 && ops[2] != NO_OFFSET  wr(f, ops[2], cast(u64) vm.TempUsed);
         case .TempRewind;
-            if (ops + 1).* > 0  vm.TempUsed = cast(s64) rd(f, args.*);
+            if ops[1] > 0  vm.TempUsed = cast(s64) rd(f, args.*);
         case .TempReset;
             vm.TempUsed = 0;
         case .CopyBytes;
             to   := rd(f, args.*);
-            from := rd(f, (args + 1).*);
-            size := cast(s64) rd(f, (args + 2).*);
+            from := rd(f, args[1]);
+            size := cast(s64) rd(f, args[2]);
             if !checkBytes(vm, f, ip, to, size)  return false;
             if #unlikely from == 0 && size > 0   return trap(vm, f, ip, "null pointer dereference");
             copyBytes(cast(*u8) to, cast(*u8) from, size);
         case .ZeroBytes;
             to   := rd(f, args.*);
-            size := cast(s64) rd(f, (args + 1).*);
+            size := cast(s64) rd(f, args[1]);
             if !checkBytes(vm, f, ip, to, size)  return false;
             zeroBytes(cast(*u8) to, size);
     }
@@ -704,7 +704,7 @@ compareStrings :: (a: *u8, b: *u8) -> s64 {
     m := cast(s64) rd(a, 8);
     n := cast(s64) rd(b, 8);
     i := commonBytes(x, y, Math.min(m, n));
-    if i < m && i < n  return cast(s64) (x + i).* - cast(s64) (y + i).*;
+    if i < m && i < n  return cast(s64) x[i] - cast(s64) y[i];
     return m - n;
 }
 
@@ -712,7 +712,7 @@ compareStrings :: (a: *u8, b: *u8) -> s64 {
 commonBytes :: (x: *u8, y: *u8, n: s64) -> s64 {
     i: s64 = 0;
     for i + 8 <= n && (cast(*u64) (x + i)).* == (cast(*u64) (y + i)).*  i += 8;
-    for i < n && (x + i).* == (y + i).*  i += 1;
+    for i < n && x[i] == y[i]  i += 1;
     return i;
 }
 
@@ -729,8 +729,8 @@ enter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
         trap(vm, f, ip, "call depth limit exceeded");
         return null;
     }
-    nRes := cast(s64) (ip + 2).*;
-    copyArgs(code, g, f, ip + 4 + nRes, cast(s64) (ip + 3).*);
+    nRes := cast(s64) ip[2];
+    copyArgs(code, g, f, ip + 4 + nRes, cast(s64) ip[3]);
     return g;
 }
 
@@ -742,7 +742,7 @@ tailEnter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
         stepLimit(vm, f, ip);
         return null;
     }
-    n    := Math.min(cast(s64) (ip + 2).*, code.Params.Count);
+    n    := Math.min(cast(s64) ip[2], code.Params.Count);
     args := ip + 3;
     words: s64 = 0;
     for i: 0..<n  words += (cast(s64) code.ParamSizes[i] + 7) / 8;
@@ -751,7 +751,7 @@ tailEnter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
     pos: s64 = 0;
     for i: 0..<n {
         size := cast(s64) code.ParamSizes[i];
-        src  := (args + i).*;
+        src  := args[i];
         if src != NO_OFFSET && size > 0  copyBytes(buf + pos, f + src, size);
         pos += (size + 7) / 8 * 8;
     }
@@ -777,7 +777,7 @@ tailEnter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
 
 // Goes on after the call instruction ip.
 next :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
-    nx := ip + 4 + cast(s64) (ip + 2).* + cast(s64) (ip + 3).*;
+    nx := ip + 4 + cast(s64) ip[2] + cast(s64) ip[3];
     return #tail handlerAt(nx)(vm, f, nx);
 }
 
@@ -787,10 +787,10 @@ stepLimit :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
 
 // compilerReport: a compile error at the given location. It always stops the run.
 compilerReport :: (vm: *Machine, f: *u8, ip: *u32) -> bool #cold {
-    message := (cast(*string) (f + (ip + 1).*)).*;
-    path    := (cast(*string) (f + (ip + 2).*)).*;
-    line    := cast(s64) rd(f, (ip + 3).*);
-    column  := cast(s64) rd(f, (ip + 4).*);
+    message := (cast(*string) (f + ip[1])).*;
+    path    := (cast(*string) (f + ip[2])).*;
+    line    := cast(s64) rd(f, ip[3]);
+    column  := cast(s64) rd(f, ip[4]);
     files   := vm.Opts.Files;
     if files.Find != null {
         file := files.Find(files.Data, path);
@@ -804,8 +804,8 @@ compilerReport :: (vm: *Machine, f: *u8, ip: *u32) -> bool #cold {
 }
 
 compilerCall :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
-    id := cast(IR.CompilerProc) (ip + 1).*;
-    n  := cast(s64) (ip + 2).*;
+    id := cast(IR.CompilerProc) ip[1];
+    n  := cast(s64) ip[2];
     h  := vm.Opts.Compiler;
     if h.Call == null {
         return trap(vm, f, ip, "'%' needs a build of a program; this compiler command has no workspaces", IR.compilerProcName(id));
@@ -813,27 +813,27 @@ compilerCall :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     // On the host stack: the handler can run a whole compilation, which can free temporary memory.
     addrs: [8] u64;
     assert(n <= 8, "VM: too many arguments of a #compiler call");
-    for i: 0..<n  addrs[i] = rd(f, (ip + 3 + i).*);
+    for i: 0..<n  addrs[i] = rd(f, ip[3 + i]);
     vm.HookFrame = f;
     vm.HookIP    = ip;
     return h.Call(h.Data, vm, id, addrs[0..<n], spanOf(f, ip));
 }
 
 codeQuote :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
-    n := cast(s64) (ip + 2).*;
+    n := cast(s64) ip[2];
     h := vm.Opts.Code;
     if h.Quote == null  return trap(vm, f, ip, "'#code' with '#unquote' needs the compiler");
     addrs := newArray(n, u64, TEMP);
-    for i: 0..<n  addrs[i] = rd(f, (ip + 3 + i).*);
+    for i: 0..<n  addrs[i] = rd(f, ip[3 + i]);
     vm.HookFrame = f;
     vm.HookIP    = ip;
-    return h.Quote(h.Data, vm, cast(s64) (ip + 1).*, addrs, spanOf(f, ip));
+    return h.Quote(h.Data, vm, cast(s64) ip[1], addrs, spanOf(f, ip));
 }
 
 atomicRMW :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
-    a := rd(f, (ip + 2).*);
+    a := rd(f, ip[2]);
     if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
-    info  := (ip + 4).*;
+    info  := ip[4];
     aop   := cast(IR.AtomicOp) (info & 0xFF);
     class := (info >> 8) & 0xFF;
     size  := cast(s64) (info >> 16);
@@ -841,23 +841,23 @@ atomicRMW :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     mask := maskFor(size);
     old: u64 = 0;
     copyBytes(*old, cast(*u8) a, size);
-    res := rmwResult(aop, class, size, old, rd(f, (ip + 3).*)) & mask;
+    res := rmwResult(aop, class, size, old, rd(f, ip[3])) & mask;
     copyBytes(cast(*u8) a, *res, size);
-    wr(f, (ip + 1).*, old);
+    wr(f, ip[1], old);
     return true;
 }
 
 atomicCmpxchg :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
-    a := rd(f, (ip + 3).*);
+    a := rd(f, ip[3]);
     if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
-    size := cast(s64) (ip + 6).*;
+    size := cast(s64) ip[6];
     if #unlikely stringWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only string memory");
     old: u64 = 0;
     copyBytes(*old, cast(*u8) a, size);
-    swapped := old == rd(f, (ip + 4).*) & maskFor(size);
-    if swapped  copyBytes(cast(*u8) a, f + (ip + 5).*, size);
-    wr(f, (ip + 1).*, old);
-    wr(f, (ip + 2).*, ifx swapped then cast(u64) 1 else cast(u64) 0);
+    swapped := old == rd(f, ip[4]) & maskFor(size);
+    if swapped  copyBytes(cast(*u8) a, f + ip[5], size);
+    wr(f, ip[1], old);
+    wr(f, ip[2], ifx swapped then cast(u64) 1 else cast(u64) 0);
     return true;
 }
 
