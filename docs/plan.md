@@ -382,10 +382,10 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 Stage 0 is the latest release. Tag a release that has these features (`v0.3.0` has all of them), then use them in `compiler/` and `modules/`:
 
 - [x] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. `compiler/Build.sm` makes `out=` absolute with `compilerWorkingDirectory()`
-- [ ] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
-- [ ] `#char "x"` instead of a number with a `// 'x'` comment (about 30 places)
-- [ ] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
-- [ ] `[N] T` as a `[] T` argument instead of `a[0..<a.Count]` (about 40 places)
+- [x] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
+- [x] `#char "x"` instead of a number with a `// 'x'` comment (about 30 places)
+- [x] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
+- [x] `[N] T` as a `[] T` argument instead of `a[0..<a.Count]` (about 40 places)
 - [ ] `#simd` types and the `Simd` module in the hot loops of the compiler: lexer (identifier and whitespace scans), `Strings` (byte search, compare), hashing in `HashMap` and `Link`, `zeroBytes` and `copyBytes`. Measure each change with the compile-speed benchmarks; keep the scalar code where SIMD is not faster
 - [ ] Other new features: `Process.arguments()` (in use), `#export_instance`, `#plugin`, wrapper impls and `#forward`, the fixes of `#caller_location` in macro `Code` and `#caller_scope`. Use them where they remove code
 
