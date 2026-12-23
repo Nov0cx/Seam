@@ -391,8 +391,7 @@ Stage 0 is the latest release. Tag a release that has these features (`v0.3.0` h
   - `Strings` byte search and compare: not in the hot paths of the compiler (string `==` is `__seam_str_eq` of the runtime). Scalar
   - `zeroBytes` and `copyBytes` call `RtlZeroMemory` / `memset` and `RtlMoveMemory` / `memmove`, which use vectors. Unchanged
   - Hashing: `wyhash` (`HashMap`) uses 64 x 64 -> 128 bit multiplies, FNV-1a (`Link.hashBytes`) has a dependency from each byte to the next. Neither maps to vector lanes. `Link.hashBytes` hashes the LLVM bitcode of each batch one byte at a time; `wyhash` there is faster, but it changes the cache keys
-  - No count-trailing-zeros intrinsic: the lexer finds the first lane of a mask with a de Bruijn multiply (`firstLane`)
-- [ ] Other new features: `Process.arguments()` (in use), `#export_instance`, `#plugin`, wrapper impls and `#forward`, the fixes of `#caller_location` in macro `Code` and `#caller_scope`. Use them where they remove code
+  - No count-trailing-zeros intrinsic: the lexer finds the first lane of a mask with a de Bruijn multiply (`firstLane`)´
 
 ### Improve `#run` speed
 
