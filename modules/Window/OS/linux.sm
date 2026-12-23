@@ -1,0 +1,205 @@
+// Window of the OS, Linux: Wayland (preferred when WAYLAND_DISPLAY is active) with X11 fallback
+// (zlib license, see LICENSE-ZLIB).
+
+#import "Core";
+#import "Strings";
+
+#load "linux_keys.sm";
+#load "x11.sm";
+#load "wayland.sm";
+
+SUPPORTS_WIN32   :: false;
+SUPPORTS_X11     :: true;
+SUPPORTS_WAYLAND :: true;
+
+QUEUE_CAP :: 256;
+
+LinuxBackend :: enum u8 {
+    None;
+    Wayland;
+    X11;
+}
+
+Window :: struct {
+    Backend:       LinuxBackend;
+    Width:         s32;
+    Height:        s32;
+    Dpi:           f32;
+    Open:          bool;
+    HasMousePos:   bool;
+    LastMouseX:    s32;
+    LastMouseY:    s32;
+    CurrentCursor: Cursor;
+    Queue:         [QUEUE_CAP] Event;
+    QueueHead:     u32;
+    QueueTail:     u32;
+    X11:           X11State;
+    WL:            WaylandState;
+    Allocator:     Allocator;
+}
+
+open :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowError {
+    if desc.Width <= 0 || desc.Height <= 0  return null, .InvalidArgument;
+
+    w := new(Window, allocator);
+    w.Width = desc.Width;
+    w.Height = desc.Height;
+    w.Dpi = 1.0;
+    w.Open = true;
+    w.CurrentCursor = .Default;
+    w.Allocator = allocator;
+
+    // Prefer Wayland when WAYLAND_DISPLAY is set and libwayland-client connects.
+    if getenv("WAYLAND_DISPLAY".Data) != null {
+        if wlOpen(w, desc) {
+            w.Backend = .Wayland;
+            return w, .None;
+        }
+    }
+
+    if x11Open(w, desc) {
+        w.Backend = .X11;
+        return w, .None;
+    }
+
+    free(w, sizeOf(Window), allocator);
+    return null, .DisplayUnavailable;
+}
+
+close :: (w: *Window) {
+    if w == null  return;
+    w.Open = false;
+    if w.Backend == .Wayland  wlClose(w);
+    else if w.Backend == .X11 x11Close(w);
+    free(w, sizeOf(Window), w.Allocator);
+}
+
+pollEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w == null  return empty, false;
+    if w.QueueHead == w.QueueTail {
+        if w.Backend == .Wayland  wlPoll(w);
+        else if w.Backend == .X11 x11Poll(w);
+    }
+    return popEvent(w);
+}
+
+waitEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w == null  return empty, false;
+    for w.QueueHead == w.QueueTail {
+        if !w.Open  return empty, false;
+        ok := false;
+        if w.Backend == .Wayland  ok = wlWait(w);
+        else if w.Backend == .X11 ok = x11Wait(w);
+        if !ok  return empty, false;
+    }
+    return popEvent(w);
+}
+
+size :: (w: *Window) -> width: s32, height: s32 {
+    if w == null  return 0, 0;
+    return w.Width, w.Height;
+}
+
+dpiScale :: (w: *Window) -> f32 {
+    if w == null  return 1.0;
+    return w.Dpi;
+}
+
+isOpen :: (w: *Window) -> bool {
+    if w == null  return false;
+    return w.Open;
+}
+
+requestClose :: (w: *Window) {
+    if w == null  return;
+    w.Open = false;
+}
+
+setTitle :: (w: *Window, title: string) {
+    if w == null  return;
+    if w.Backend == .Wayland  wlSetTitle(w, title);
+    else if w.Backend == .X11 x11SetTitle(w, title);
+}
+
+setSize :: (w: *Window, width: s32, height: s32) {
+    if w == null || width <= 0 || height <= 0  return;
+    if w.Backend == .Wayland  wlSetSize(w, width, height);
+    else if w.Backend == .X11 x11SetSize(w, width, height);
+}
+
+setCursor :: (w: *Window, cursor: Cursor) {
+    if w == null  return;
+    w.CurrentCursor = cursor;
+    if w.Backend == .X11  x11SetCursor(w, cursor);
+}
+
+clipboardText :: (w: *Window, allocator := context.Allocator) -> string, WindowError {
+    _ = w;
+    _ = allocator;
+    return "", .ClipboardUnavailable;
+}
+
+setClipboardText :: (w: *Window, text: string) -> WindowError {
+    _ = w;
+    _ = text;
+    return .ClipboardUnavailable;
+}
+
+scancodeName :: (w: *Window, scancode: Scancode, allocator := context.Allocator) -> string {
+    if w == null  return "";
+    if w.Backend == .Wayland  return wlScancodeName(w, scancode, allocator);
+    if w.Backend == .X11      return x11ScancodeName(w, scancode, allocator);
+    return "";
+}
+
+getX11Handle :: (w: *Window) -> X11Handle {
+    if w == null || w.Backend != .X11  return .{};
+    return .{ Display = w.X11.Display, Window = w.X11.Handle };
+}
+
+getWaylandHandle :: (w: *Window) -> WaylandHandle {
+    if w == null || w.Backend != .Wayland  return .{};
+    return .{ Display = w.WL.Display, Surface = w.WL.Surface };
+}
+
+presentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool {
+    if w == null || width <= 0 || height <= 0  return false;
+    need := cast(s64) width * cast(s64) height;
+    if pixels.Count < need  return false;
+    if w.Backend == .Wayland  return wlPresentPixels(w, pixels, width, height);
+    if w.Backend == .X11      return x11PresentPixels(w, pixels, width, height);
+    return false;
+}
+
+LIBC :: #system_library "c";
+
+RTLD_LAZY  : s32 : 1;
+RTLD_LOCAL : s32 : 0;
+
+dlopen :: (filename: *u8, flags: s32) -> *void #foreign LIBC;
+dlsym  :: (handle: *void, symbol: *u8) -> *void #foreign LIBC;
+getenv :: (name: *u8) -> *u8 #foreign LIBC;
+
+loadSym :: (dst: *$T, handle: *void, name: string) #force_inline {
+    raw := dlsym(handle, name.Data);
+    dst.* = (cast(*T) *raw).*;
+}
+
+enqueue :: (w: *Window, ev: Event) {
+    nextTail := (w.QueueTail + 1) & (QUEUE_CAP - 1);
+    if nextTail == w.QueueHead  return;
+    w.Queue[w.QueueTail] = ev;
+    w.QueueTail = nextTail;
+}
+
+#scope_file
+
+popEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w.QueueHead == w.QueueTail  return empty, false;
+    ev := w.Queue[w.QueueHead];
+    w.QueueHead = (w.QueueHead + 1) & (QUEUE_CAP - 1);
+    return ev, true;
+}

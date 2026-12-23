@@ -1,0 +1,274 @@
+// Window: low-level windowing and input as a capability (zlib license, see LICENSE-ZLIB).
+// Impls: OS (Win32 on Windows, Wayland with X11 fallback on Linux) and Headless (in-memory
+// window for tests and CI, without OS calls).
+//
+// Keyboard input is split into three layers so non-US layouts work without missing keys:
+//   - Scancode: physical key position (independent of OS layout, for games and raw bindings).
+//   - Key + LogicalChar: layout-mapped key for shortcuts (Key for named ASCII/control keys;
+//     LogicalChar for the unshifted Unicode codepoint such as 'ä', 'ö', 'ü', 'ß').
+//   - TextInput: final Unicode codepoints from OS text translation (dead keys, Shift, AltGr, IME).
+//
+// Native surface handles (getWin32Handle, getX11Handle, getWaylandHandle) are optional procs
+// gated by SUPPORTS_* constants so graphics impls can check them with #where #exists(...).
+
+#interface Window;
+
+Window :: struct #opaque;
+
+// Compile-time capability flags of the bound impl.
+SUPPORTS_WIN32   :: bool;
+SUPPORTS_X11     :: bool;
+SUPPORTS_WAYLAND :: bool;
+
+WindowError :: enum u8 {
+    None;
+    DisplayUnavailable;    // no display server or required OS library could be opened
+    CreationFailed;        // OS rejected window or surface creation
+    InvalidArgument;       // invalid size (<= 0) or null window handle
+    ClipboardUnavailable;  // OS clipboard is locked or not supported by this backend
+    Other;
+}
+
+WindowFlags :: enum_flags u32 {
+    Resizable;   // user can resize the window
+    Borderless;  // no OS title bar or frame
+    Hidden;      // create the window without showing it
+    Maximized;   // start maximized
+    HighDPI;     // enable per-monitor DPI awareness where the OS supports it
+    Centered;    // center on the primary monitor when created
+}
+
+// Initial window parameters passed to open. Sizes are in client pixels.
+WindowDesc :: struct {
+    Title:  string      = "Seam";
+    Width:  s32         = 1280;
+    Height: s32         = 720;
+    Flags:  WindowFlags = .Resizable | .HighDPI | .Centered;
+}
+
+// Physical key position, independent of the active OS keyboard layout.
+// NonUsBackslash is the ISO key between Left Shift and Z (e.g. '< > |' on German layouts).
+Scancode :: enum u16 {
+    Unknown;
+    A; B; C; D; E; F; G; H; I; J; K; L; M;
+    N; O; P; Q; R; S; T; U; V; W; X; Y; Z;
+    Num1; Num2; Num3; Num4; Num5; Num6; Num7; Num8; Num9; Num0;
+    Enter; Escape; Backspace; Tab; Space;
+    Minus; Equal; LeftBracket; RightBracket; Backslash;
+    Semicolon; Apostrophe; Grave; Comma; Period; Slash;
+    CapsLock;
+    F1; F2; F3; F4; F5; F6; F7; F8; F9; F10; F11; F12;
+    PrintScreen; ScrollLock; Pause;
+    Insert; Home; PageUp; Delete; End; PageDown;
+    Right; Left; Down; Up;
+    NumLock;
+    NumpadDivide; NumpadMultiply; NumpadMinus; NumpadPlus; NumpadEnter;
+    Numpad1; Numpad2; Numpad3; Numpad4; Numpad5; Numpad6; Numpad7; Numpad8; Numpad9; Numpad0;
+    NumpadDot;
+    NonUsBackslash;
+    Application;
+    LShift; RShift; LCtrl; RCtrl; LAlt; RAlt; LSuper; RSuper;
+}
+
+// Named logical key on the active layout (for shortcuts such as Ctrl+Z).
+// Non-ASCII layout keys (such as 'ä', 'ö', 'ü', 'ß') have Key == .None and report their
+// unshifted Unicode codepoint in KeyEvent.LogicalChar.
+Key :: enum u16 {
+    None;
+    A; B; C; D; E; F; G; H; I; J; K; L; M;
+    N; O; P; Q; R; S; T; U; V; W; X; Y; Z;
+    Num0; Num1; Num2; Num3; Num4; Num5; Num6; Num7; Num8; Num9;
+    F1; F2; F3; F4; F5; F6; F7; F8; F9; F10; F11; F12;
+    Tab; Left; Right; Up; Down;
+    Home; End; PageUp; PageDown;
+    Backspace; Delete; Insert; Enter; Escape; Space;
+    LShift; RShift; LCtrl; RCtrl; LAlt; RAlt; LSuper; RSuper;
+    Minus; Equal; LeftBracket; RightBracket; Backslash;
+    Semicolon; Apostrophe; Grave; Comma; Period; Slash;
+}
+
+// Modifier keys held when an input event occurred.
+ModFlags :: enum_flags u8 {
+    Ctrl;
+    Shift;
+    Alt;
+    Super;
+}
+
+MouseButton :: enum u8 {
+    Left;
+    Right;
+    Middle;
+    X1;
+    X2;
+}
+
+// Standard pointer shapes set with setCursor.
+Cursor :: enum u8 {
+    Default;
+    Pointer;
+    Text;
+    ResizeH;
+    ResizeV;
+    Grab;
+    Grabbing;
+    NotAllowed;
+    Hidden;
+}
+
+EventKind :: enum u8 {
+    None;
+    CloseRequested;  // user clicked close or the window manager requested close
+    Resized;         // client area size changed; payload is Event.Resize
+    FocusChanged;    // keyboard focus gained or lost; payload is Event.Focus
+    DpiChanged;      // display scale factor changed; payload is Event.Dpi
+    KeyDown;         // physical key pressed; payload is Event.Key
+    KeyRepeat;       // OS auto-repeat while held; payload is Event.Key
+    KeyUp;           // physical key released; payload is Event.Key
+    TextInput;       // translated Unicode character; payload is Event.Text
+    MouseMove;       // pointer moved inside client area; payload is Event.MouseMove
+    MouseDown;       // mouse button pressed; payload is Event.MouseButton
+    MouseUp;         // mouse button released; payload is Event.MouseButton
+    MouseWheel;      // scroll wheel step; payload is Event.MouseWheel
+}
+
+KeyEvent :: struct {
+    Scancode:    Scancode;  // physical position on the keyboard
+    Key:         Key;       // named logical key on the active layout, or .None
+    LogicalChar: u32;       // unshifted Unicode codepoint on the active layout, or 0
+    Mods:        ModFlags;
+}
+
+TextEvent :: struct {
+    Codepoint: u32;  // Unicode scalar value (UTF-32)
+}
+
+MouseMoveEvent :: struct {
+    X, Y:   s32;  // client-area coordinates in pixels from top-left
+    DX, DY: s32;  // delta from the previous MouseMove event
+}
+
+MouseButtonEvent :: struct {
+    Button: MouseButton;
+    Mods:   ModFlags;
+    X, Y:   s32;  // client-area coordinates in pixels
+}
+
+MouseWheelEvent :: struct {
+    DeltaX, DeltaY: f32;  // positive DeltaY scrolls up; positive DeltaX scrolls right
+    Mods:           ModFlags;
+}
+
+ResizeEvent :: struct {
+    Width, Height: s32;  // new client-area size in pixels
+}
+
+FocusEvent :: struct {
+    Focused: bool;
+}
+
+DpiEvent :: struct {
+    Scale: f32;  // 1.0 at 96 DPI, 2.0 at 192 DPI
+}
+
+// Tagged event value returned by pollEvent, waitEvent, and `for ev: Win.events(w)`.
+Event :: struct {
+    Kind: EventKind;
+    using Payload: union {
+        Key:         KeyEvent;
+        Text:        TextEvent;
+        MouseMove:   MouseMoveEvent;
+        MouseButton: MouseButtonEvent;
+        MouseWheel:  MouseWheelEvent;
+        Resize:      ResizeEvent;
+        Focus:       FocusEvent;
+        Dpi:         DpiEvent;
+    };
+}
+
+// Native Win32 handles for Vulkan (VK_KHR_win32_surface), DirectX (DXGI), and WGL.
+Win32Handle :: struct {
+    HInstance: *void;
+    HWnd:      *void;
+}
+
+// Native X11 handles for Vulkan (VK_KHR_xlib_surface) and GLX/EGL.
+X11Handle :: struct {
+    Display: *void;
+    Window:  u64;
+}
+
+// Native Wayland handles for Vulkan (VK_KHR_wayland_surface) and EGL.
+WaylandHandle :: struct {
+    Display: *void;
+    Surface: *void;
+}
+
+// Lightweight range returned by events(w) for `for ev: Win.events(w)` iteration.
+EventRange :: struct {
+    Target: *Window;
+}
+
+// Opens a window. The Window struct is allocated with allocator and freed by close.
+open  :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowError;
+// Closes and frees w. close(null) does nothing.
+close :: (w: *Window);
+
+// Pumps pending OS events without blocking and returns the next event, or false when empty.
+pollEvent :: (w: *Window) -> Event, bool;
+// Blocks until an event is available or the window closes.
+waitEvent :: (w: *Window) -> Event, bool;
+
+// Current client-area size in pixels.
+size         :: (w: *Window) -> width: s32, height: s32;
+// Current display scale factor (1.0 at standard 96 DPI).
+dpiScale     :: (w: *Window) -> f32;
+// True until close or requestClose is called.
+isOpen       :: (w: *Window) -> bool;
+// Marks the window for closing so isOpen returns false. Does not free w.
+requestClose :: (w: *Window);
+// Sets the UTF-8 window title.
+setTitle     :: (w: *Window, title: string);
+// Requests a new client-area size in pixels.
+setSize      :: (w: *Window, width: s32, height: s32);
+// Sets the mouse cursor shape over the client area.
+setCursor    :: (w: *Window, cursor: Cursor);
+
+// Reads UTF-8 text from the clipboard into memory allocated with allocator.
+clipboardText    :: (w: *Window, allocator := context.Allocator) -> string, WindowError;
+// Writes UTF-8 text to the clipboard.
+setClipboardText :: (w: *Window, text: string) -> WindowError;
+
+// Returns the keycap label for scancode on the active layout (e.g. "Ä", "Ö", "Space"),
+// encoded as UTF-8 in allocator.
+scancodeName :: (w: *Window, scancode: Scancode, allocator := context.Allocator) -> string;
+
+// Returns an iterable range that drains pollEvent(w) via forExpansion.
+events :: (w: *Window) -> EventRange #default {
+    return .{ Target = w };
+}
+
+forExpansion :: (r: EventRange, body: Code, flags: ForFlags) #expand #default {
+    #assert (flags & .Pointer) == 0, "Window.events cannot be iterated by pointer";
+    #assert (flags & .Reverse) == 0, "Window.events cannot be iterated in reverse";
+    index: s64 = 0;
+    for true {
+        ev, ok := pollEvent(r.Target);
+        if !ok  break;
+        `it := ev;
+        `itIndex := index;
+        #insert body;
+        index += 1;
+    }
+}
+
+// Native handle queries for graphics backends. On Linux OS impls, both X11 and Wayland procs
+// exist; the inactive backend returns a zeroed handle (Display == null).
+getWin32Handle   :: (w: *Window) -> Win32Handle   #optional #required_if SUPPORTS_WIN32;
+getX11Handle     :: (w: *Window) -> X11Handle     #optional #required_if SUPPORTS_X11;
+getWaylandHandle :: (w: *Window) -> WaylandHandle #optional #required_if SUPPORTS_WAYLAND;
+
+// Blits a 32-bit 0x00RRGGBB pixel buffer (top-down, width * height pixels) to the client area.
+presentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool #optional;
+// Injects a synthetic event into the window queue (implemented by Headless for tests).
+pushEvent     :: (w: *Window, event: Event) #optional;

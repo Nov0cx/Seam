@@ -1,0 +1,526 @@
+// X11 backend for Linux, loaded via dlopen("libX11.so.6") (zlib license, see LICENSE-ZLIB).
+
+X11State :: struct {
+    Display:      *void;
+    Handle:       u64;
+    Screen:       s32;
+    Visual:       *void;
+    Depth:        s32;
+    GC:           *void;
+    WmDeleteAtom: u64;
+    XCursor:      u64;
+}
+
+x11Open :: (w: *Window, desc: WindowDesc) -> bool {
+    if !loadX11()  return false;
+
+    dpy := x11.OpenDisplay(null);
+    if dpy == null  return false;
+
+    screen := x11.DefaultScreen(dpy);
+    root := x11.RootWindow(dpy, screen);
+    handle := x11.CreateSimpleWindow(
+        dpy, root,
+        0, 0,
+        cast(u32) desc.Width, cast(u32) desc.Height,
+        0, 0, 0,
+    );
+    if handle == 0 {
+        x11.CloseDisplay(dpy);
+        return false;
+    }
+
+    eventMask: s64 =
+        EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK |
+        KEY_PRESS_MASK | KEY_RELEASE_MASK |
+        BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
+    x11.SelectInput(dpy, handle, eventMask);
+
+    wmDelete := x11.InternAtom(dpy, "WM_DELETE_WINDOW".Data, 0);
+    if wmDelete != 0  x11.SetWMProtocols(dpy, handle, *wmDelete, 1);
+
+    mark := tempMark();
+    x11.StoreName(dpy, handle, tempCString(desc.Title));
+    tempRewind(mark);
+
+    if (desc.Flags & .Hidden) == 0  x11.MapWindow(dpy, handle);
+    x11.Flush(dpy);
+
+    w.X11.Display = dpy;
+    w.X11.Handle = handle;
+    w.X11.Screen = screen;
+    w.X11.Visual = x11.DefaultVisual(dpy, screen);
+    w.X11.Depth = x11.DefaultDepth(dpy, screen);
+    w.X11.GC = x11.DefaultGC(dpy, screen);
+    w.X11.WmDeleteAtom = wmDelete;
+    return true;
+}
+
+x11Close :: (w: *Window) {
+    if w.X11.Display == null  return;
+    if w.X11.XCursor != 0  x11.FreeCursor(w.X11.Display, w.X11.XCursor);
+    if w.X11.Handle != 0   x11.DestroyWindow(w.X11.Display, w.X11.Handle);
+    x11.CloseDisplay(w.X11.Display);
+    w.X11.Display = null;
+    w.X11.Handle = 0;
+}
+
+x11Poll :: (w: *Window) {
+    if w.X11.Display == null  return;
+    for w.QueueHead == w.QueueTail && x11.Pending(w.X11.Display) > 0 {
+        xev: XEventBuf;
+        x11.NextEvent(w.X11.Display, *xev);
+        translateXEvent(w, *xev);
+    }
+}
+
+x11Wait :: (w: *Window) -> bool {
+    if w.X11.Display == null  return false;
+    xev: XEventBuf;
+    x11.NextEvent(w.X11.Display, *xev);
+    translateXEvent(w, *xev);
+    return true;
+}
+
+x11SetTitle :: (w: *Window, title: string) {
+    if w.X11.Display == null  return;
+    mark := tempMark();
+    defer tempRewind(mark);
+    x11.StoreName(w.X11.Display, w.X11.Handle, tempCString(title));
+    x11.Flush(w.X11.Display);
+}
+
+x11SetSize :: (w: *Window, width: s32, height: s32) {
+    if w.X11.Display == null  return;
+    x11.ResizeWindow(w.X11.Display, w.X11.Handle, cast(u32) width, cast(u32) height);
+    x11.Flush(w.X11.Display);
+}
+
+x11SetCursor :: (w: *Window, cursor: Cursor) {
+    if w.X11.Display == null  return;
+    if w.X11.XCursor != 0 {
+        x11.FreeCursor(w.X11.Display, w.X11.XCursor);
+        w.X11.XCursor = 0;
+    }
+    if cursor == .Default {
+        x11.UndefineCursor(w.X11.Display, w.X11.Handle);
+        x11.Flush(w.X11.Display);
+        return;
+    }
+    shape: u32 = XC_LEFT_PTR;
+    if cursor == {
+        case .Pointer;    shape = XC_HAND2;
+        case .Text;       shape = XC_XTERM;
+        case .ResizeH;    shape = XC_SB_H_DOUBLE_ARROW;
+        case .ResizeV;    shape = XC_SB_V_DOUBLE_ARROW;
+        case .Grab;       shape = XC_FLEUR;
+        case .Grabbing;   shape = XC_FLEUR;
+        case .NotAllowed; shape = XC_PIRATE;
+        case;             shape = XC_LEFT_PTR;
+    }
+    w.X11.XCursor = x11.CreateFontCursor(w.X11.Display, shape);
+    if w.X11.XCursor != 0  x11.DefineCursor(w.X11.Display, w.X11.Handle, w.X11.XCursor);
+    x11.Flush(w.X11.Display);
+}
+
+x11ScancodeName :: (w: *Window, scancode: Scancode, allocator: Allocator) -> string {
+    if w.X11.Display == null || x11.KeycodeToKeysym == null  return "";
+    evdev := scancodeToEvdev(scancode);
+    if evdev == 0  return "";
+    ks := x11.KeycodeToKeysym(w.X11.Display, cast(u8) (evdev + 8), 0, 0);
+    if ks == 0  return "";
+
+    cp := keysymToUnicode(ks);
+    if cp >= 0x20 && cp != 0x7F  return encodeCodepointAlloc(cp, allocator);
+
+    if x11.KeysymToString != null {
+        cstr := x11.KeysymToString(ks);
+        if cstr != null {
+            len: s64 = 0;
+            for cstr[len] != 0  len += 1;
+            out := newArray(len, u8, allocator);
+            copyBytes(out.Data, cstr, len);
+            return cast(string) out;
+        }
+    }
+    return "";
+}
+
+x11PresentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool {
+    if w.X11.Display == null || w.X11.Visual == null  return false;
+    if x11.CreateImage == null || x11.PutImage == null  return false;
+
+    img := x11.CreateImage(
+        w.X11.Display,
+        w.X11.Visual,
+        cast(u32) w.X11.Depth,
+        ZPIXMAP,
+        0,
+        cast(*u8) pixels.Data,
+        cast(u32) width,
+        cast(u32) height,
+        32,
+        width * 4,
+    );
+    if img == null  return false;
+    x11.PutImage(w.X11.Display, w.X11.Handle, w.X11.GC, img, 0, 0, 0, 0, cast(u32) width, cast(u32) height);
+    img.Data = null;
+    if x11.XFree != null  x11.XFree(img);
+    x11.Flush(w.X11.Display);
+    return true;
+}
+
+#scope_file
+
+EXPOSURE_MASK         : s64 : 1 << 15;
+STRUCTURE_NOTIFY_MASK : s64 : 1 << 17;
+FOCUS_CHANGE_MASK     : s64 : 1 << 21;
+KEY_PRESS_MASK        : s64 : 1 << 0;
+KEY_RELEASE_MASK      : s64 : 1 << 1;
+BUTTON_PRESS_MASK     : s64 : 1 << 2;
+BUTTON_RELEASE_MASK   : s64 : 1 << 3;
+POINTER_MOTION_MASK   : s64 : 1 << 6;
+
+X_KEY_PRESS        : s32 : 2;
+X_KEY_RELEASE      : s32 : 3;
+X_BUTTON_PRESS     : s32 : 4;
+X_BUTTON_RELEASE   : s32 : 5;
+X_MOTION_NOTIFY    : s32 : 6;
+X_FOCUS_IN         : s32 : 9;
+X_FOCUS_OUT        : s32 : 10;
+X_CONFIGURE_NOTIFY : s32 : 22;
+X_CLIENT_MESSAGE   : s32 : 33;
+
+ZPIXMAP : s32 : 2;
+
+XC_FLEUR             : u32 : 52;
+XC_HAND2             : u32 : 60;
+XC_LEFT_PTR          : u32 : 68;
+XC_PIRATE            : u32 : 88;
+XC_SB_H_DOUBLE_ARROW : u32 : 108;
+XC_SB_V_DOUBLE_ARROW : u32 : 116;
+XC_XTERM             : u32 : 152;
+
+XEventBuf :: struct #c_layout {
+    Type: s32;
+    Pad:  [188] u8;
+}
+
+XKeyEvent :: struct #c_layout {
+    Type:       s32;
+    Serial:     u64;
+    SendEvent:  s32;
+    Display:    *void;
+    Window:     u64;
+    Root:       u64;
+    Subwindow:  u64;
+    Time:       u64;
+    X:          s32;
+    Y:          s32;
+    XRoot:      s32;
+    YRoot:      s32;
+    State:      u32;
+    Keycode:    u32;
+    SameScreen: s32;
+}
+
+XButtonEvent :: struct #c_layout {
+    Type:       s32;
+    Serial:     u64;
+    SendEvent:  s32;
+    Display:    *void;
+    Window:     u64;
+    Root:       u64;
+    Subwindow:  u64;
+    Time:       u64;
+    X:          s32;
+    Y:          s32;
+    XRoot:      s32;
+    YRoot:      s32;
+    State:      u32;
+    Button:     u32;
+    SameScreen: s32;
+}
+
+XMotionEvent :: struct #c_layout {
+    Type:       s32;
+    Serial:     u64;
+    SendEvent:  s32;
+    Display:    *void;
+    Window:     u64;
+    Root:       u64;
+    Subwindow:  u64;
+    Time:       u64;
+    X:          s32;
+    Y:          s32;
+    XRoot:      s32;
+    YRoot:      s32;
+    State:      u32;
+    IsHint:     u8;
+    SameScreen: s32;
+}
+
+XConfigureEvent :: struct #c_layout {
+    Type:             s32;
+    Serial:           u64;
+    SendEvent:        s32;
+    Display:          *void;
+    Event:            u64;
+    Window:           u64;
+    X:                s32;
+    Y:                s32;
+    Width:            s32;
+    Height:           s32;
+    BorderWidth:      s32;
+    Above:            u64;
+    OverrideRedirect: s32;
+}
+
+XClientMessageEvent :: struct #c_layout {
+    Type:        s32;
+    Serial:      u64;
+    SendEvent:   s32;
+    Display:     *void;
+    Window:      u64;
+    MessageType: u64;
+    Format:      s32;
+    Data:        [5] s64;
+}
+
+XImage :: struct #c_layout {
+    Width:          s32;
+    Height:         s32;
+    XOffset:        s32;
+    Format:         s32;
+    Data:           *u8;
+    ByteOrder:      s32;
+    BitmapUnit:     s32;
+    BitmapBitOrder: s32;
+    BitmapPad:      s32;
+    Depth:          s32;
+    BytesPerLine:   s32;
+    BitsPerPixel:   s32;
+    RedMask:        u64;
+    GreenMask:      u64;
+    BlueMask:       u64;
+    ObData:         *void;
+}
+
+X11Procs :: struct {
+    Loaded:             bool;
+    Handle:             *void;
+    OpenDisplay:        #type (name: *u8) -> *void #c_call;
+    CloseDisplay:       #type (dpy: *void) -> s32 #c_call;
+    DefaultScreen:      #type (dpy: *void) -> s32 #c_call;
+    RootWindow:         #type (dpy: *void, screen: s32) -> u64 #c_call;
+    DefaultVisual:      #type (dpy: *void, screen: s32) -> *void #c_call;
+    DefaultDepth:       #type (dpy: *void, screen: s32) -> s32 #c_call;
+    DefaultGC:          #type (dpy: *void, screen: s32) -> *void #c_call;
+    CreateSimpleWindow: #type (dpy: *void, parent: u64, x: s32, y: s32, w: u32, h: u32, bw: u32, border: u64, bg: u64) -> u64 #c_call;
+    DestroyWindow:      #type (dpy: *void, win: u64) -> s32 #c_call;
+    MapWindow:          #type (dpy: *void, win: u64) -> s32 #c_call;
+    StoreName:          #type (dpy: *void, win: u64, name: *u8) -> s32 #c_call;
+    ResizeWindow:       #type (dpy: *void, win: u64, w: u32, h: u32) -> s32 #c_call;
+    SelectInput:        #type (dpy: *void, win: u64, mask: s64) -> s32 #c_call;
+    Flush:              #type (dpy: *void) -> s32 #c_call;
+    InternAtom:         #type (dpy: *void, name: *u8, onlyIfExists: s32) -> u64 #c_call;
+    SetWMProtocols:     #type (dpy: *void, win: u64, protocols: *u64, count: s32) -> s32 #c_call;
+    Pending:            #type (dpy: *void) -> s32 #c_call;
+    NextEvent:          #type (dpy: *void, ev: *XEventBuf) -> s32 #c_call;
+    KeycodeToKeysym:    #type (dpy: *void, keycode: u8, group: s32, level: s32) -> u64 #c_call;
+    KeysymToString:     #type (ks: u64) -> *u8 #c_call;
+    LookupString:       #type (ev: *XKeyEvent, buf: *u8, bytes: s32, ks: *u64, status: *void) -> s32 #c_call;
+    CreateFontCursor:   #type (dpy: *void, shape: u32) -> u64 #c_call;
+    DefineCursor:       #type (dpy: *void, win: u64, cursor: u64) -> s32 #c_call;
+    UndefineCursor:     #type (dpy: *void, win: u64) -> s32 #c_call;
+    FreeCursor:         #type (dpy: *void, cursor: u64) -> s32 #c_call;
+    CreateImage:        #type (dpy: *void, visual: *void, depth: u32, format: s32, offset: s32, data: *u8, w: u32, h: u32, pad: s32, bpl: s32) -> *XImage #c_call;
+    PutImage:           #type (dpy: *void, drawable: u64, gc: *void, img: *XImage, sx: s32, sy: s32, dx: s32, dy: s32, w: u32, h: u32) -> s32 #c_call;
+    XFree:              #type (data: *void) -> s32 #c_call;
+}
+
+x11: X11Procs;
+
+loadX11 :: () -> bool {
+    if x11.Loaded  return x11.Handle != null;
+    x11.Loaded = true;
+    h := dlopen("libX11.so.6".Data, RTLD_LAZY | RTLD_LOCAL);
+    if h == null  h = dlopen("libX11.so".Data, RTLD_LAZY | RTLD_LOCAL);
+    if h == null  return false;
+
+    x11.Handle = h;
+    loadSym(*x11.OpenDisplay,        h, "XOpenDisplay");
+    loadSym(*x11.CloseDisplay,       h, "XCloseDisplay");
+    loadSym(*x11.DefaultScreen,      h, "XDefaultScreen");
+    loadSym(*x11.RootWindow,         h, "XRootWindow");
+    loadSym(*x11.DefaultVisual,      h, "XDefaultVisual");
+    loadSym(*x11.DefaultDepth,       h, "XDefaultDepth");
+    loadSym(*x11.DefaultGC,          h, "XDefaultGC");
+    loadSym(*x11.CreateSimpleWindow, h, "XCreateSimpleWindow");
+    loadSym(*x11.DestroyWindow,      h, "XDestroyWindow");
+    loadSym(*x11.MapWindow,          h, "XMapWindow");
+    loadSym(*x11.StoreName,          h, "XStoreName");
+    loadSym(*x11.ResizeWindow,       h, "XResizeWindow");
+    loadSym(*x11.SelectInput,        h, "XSelectInput");
+    loadSym(*x11.Flush,              h, "XFlush");
+    loadSym(*x11.InternAtom,         h, "XInternAtom");
+    loadSym(*x11.SetWMProtocols,     h, "XSetWMProtocols");
+    loadSym(*x11.Pending,            h, "XPending");
+    loadSym(*x11.NextEvent,          h, "XNextEvent");
+    loadSym(*x11.KeycodeToKeysym,    h, "XkbKeycodeToKeysym");
+    loadSym(*x11.KeysymToString,     h, "XKeysymToString");
+    loadSym(*x11.LookupString,       h, "XLookupString");
+    loadSym(*x11.CreateFontCursor,   h, "XCreateFontCursor");
+    loadSym(*x11.DefineCursor,       h, "XDefineCursor");
+    loadSym(*x11.UndefineCursor,     h, "XUndefineCursor");
+    loadSym(*x11.FreeCursor,         h, "XFreeCursor");
+    loadSym(*x11.CreateImage,        h, "XCreateImage");
+    loadSym(*x11.PutImage,           h, "XPutImage");
+    loadSym(*x11.XFree,              h, "XFree");
+
+    if x11.OpenDisplay == null || x11.CreateSimpleWindow == null || x11.NextEvent == null {
+        x11.Handle = null;
+        return false;
+    }
+    return true;
+}
+
+x11Mods :: (state: u32) -> ModFlags {
+    mods: ModFlags;
+    if (state & (1 << 0)) != 0  mods |= .Shift;
+    if (state & (1 << 2)) != 0  mods |= .Ctrl;
+    if (state & (1 << 3)) != 0  mods |= .Alt;
+    if (state & (1 << 6)) != 0  mods |= .Super;
+    return mods;
+}
+
+translateXEvent :: (w: *Window, xev: *XEventBuf) {
+    if xev.Type == {
+        case X_CLIENT_MESSAGE;
+            cm := cast(*XClientMessageEvent) xev;
+            if cast(u64) cm.Data[0] == w.X11.WmDeleteAtom {
+                ev: Event;
+                ev.Kind = .CloseRequested;
+                enqueue(w, ev);
+            }
+
+        case X_CONFIGURE_NOTIFY;
+            ce := cast(*XConfigureEvent) xev;
+            if ce.Width != w.Width || ce.Height != w.Height {
+                w.Width = ce.Width;
+                w.Height = ce.Height;
+                ev: Event;
+                ev.Kind = .Resized;
+                ev.Resize = .{ Width = ce.Width, Height = ce.Height };
+                enqueue(w, ev);
+            }
+
+        case X_FOCUS_IN;
+            ev: Event;
+            ev.Kind = .FocusChanged;
+            ev.Focus = .{ Focused = true };
+            enqueue(w, ev);
+
+        case X_FOCUS_OUT;
+            ev: Event;
+            ev.Kind = .FocusChanged;
+            ev.Focus = .{ Focused = false };
+            enqueue(w, ev);
+
+        case X_MOTION_NOTIFY;
+            me := cast(*XMotionEvent) xev;
+            dx: s32 = 0;
+            dy: s32 = 0;
+            if w.HasMousePos {
+                dx = me.X - w.LastMouseX;
+                dy = me.Y - w.LastMouseY;
+            }
+            w.LastMouseX = me.X;
+            w.LastMouseY = me.Y;
+            w.HasMousePos = true;
+            ev: Event;
+            ev.Kind = .MouseMove;
+            ev.MouseMove = .{ X = me.X, Y = me.Y, DX = dx, DY = dy };
+            enqueue(w, ev);
+
+        case X_BUTTON_PRESS;
+            be := cast(*XButtonEvent) xev;
+            mods := x11Mods(be.State);
+            if be.Button == 4 || be.Button == 5 {
+                ev: Event;
+                ev.Kind = .MouseWheel;
+                ev.MouseWheel = .{ DeltaX = 0, DeltaY = ifx be.Button == 4 then 1.0 else -1.0, Mods = mods };
+                enqueue(w, ev);
+            } else if be.Button == 6 || be.Button == 7 {
+                ev: Event;
+                ev.Kind = .MouseWheel;
+                ev.MouseWheel = .{ DeltaX = ifx be.Button == 6 then -1.0 else 1.0, DeltaY = 0, Mods = mods };
+                enqueue(w, ev);
+            } else {
+                btn, ok := x11Button(be.Button);
+                if ok {
+                    ev: Event;
+                    ev.Kind = .MouseDown;
+                    ev.MouseButton = .{ Button = btn, Mods = mods, X = be.X, Y = be.Y };
+                    enqueue(w, ev);
+                }
+            }
+
+        case X_BUTTON_RELEASE;
+            be := cast(*XButtonEvent) xev;
+            btn, ok := x11Button(be.Button);
+            if ok {
+                ev: Event;
+                ev.Kind = .MouseUp;
+                ev.MouseButton = .{ Button = btn, Mods = x11Mods(be.State), X = be.X, Y = be.Y };
+                enqueue(w, ev);
+            }
+
+        case X_KEY_PRESS, X_KEY_RELEASE;
+            ke := cast(*XKeyEvent) xev;
+            mods := x11Mods(ke.State);
+            sc := ifx ke.Keycode >= 8 then evdevToScancode(ke.Keycode - 8) else Scancode.Unknown;
+
+            unshiftedKs: u64 = 0;
+            if x11.KeycodeToKeysym != null {
+                unshiftedKs = x11.KeycodeToKeysym(w.X11.Display, cast(u8) ke.Keycode, 0, 0);
+            }
+            logicalChar := keysymToUnicode(unshiftedKs);
+
+            ev: Event;
+            ev.Kind = ifx xev.Type == X_KEY_PRESS then .KeyDown else .KeyUp;
+            ev.Key = .{
+                Scancode = sc,
+                Key = keysymToKey(unshiftedKs),
+                LogicalChar = logicalChar,
+                Mods = mods,
+            };
+            enqueue(w, ev);
+
+            if xev.Type == X_KEY_PRESS && (mods & (.Ctrl | .Alt | .Super)) == 0 && x11.LookupString != null {
+                buf: [16] u8;
+                ks: u64 = 0;
+                _ = x11.LookupString(ke, buf.Data, 16, *ks, null);
+                cp := keysymToUnicode(ks);
+                if cp >= 0x20 && cp != 0x7F {
+                    tev: Event;
+                    tev.Kind = .TextInput;
+                    tev.Text = .{ Codepoint = cp };
+                    enqueue(w, tev);
+                }
+            }
+
+        case;
+    }
+}
+
+x11Button :: (b: u32) -> MouseButton, bool {
+    if b == {
+        case 1; return .Left, true;
+        case 2; return .Middle, true;
+        case 3; return .Right, true;
+        case 8; return .X1, true;
+        case 9; return .X2, true;
+        case;   return .Left, false;
+    }
+}

@@ -544,7 +544,8 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 - [ ] Format parsers (`json`, `ini`, `xml`)
 - [ ] Data-only font format (with a tool to convert `ttf` into this format)
 - [ ] Vulkan, DirectX, Metal bindings
-- [ ] low level windowing lib
+- [x] low level windowing lib
+  - Standard module `modules/Window` (`Window.smi` interface with `OS` impl for Win32, Wayland and X11 via `dlopen`, and `Headless` impl for tests; `Scancode` + `Key` + `LogicalChar` + `TextInput`, `forExpansion` event loop, `#optional` native handle and software blit procs), test `tests/run/window.sm`, example `examples/14_modules/window.sm`
 - [ ] retained mode ui lib with some metaprogramming and macro tricks to make it more imgui
   - [x] Standard module `modules/UI` (retained nodes, container macros, `uiState`, `uiList` keys, `edit` and `inspect` from notes; `Arena` or `VirtualArena`, through `pushAllocator`), test `tests/run/ui.sm`, example `examples/ui.sm`
   - [ ] Font metrics in place of `GLYPH_W` and `LINE_H`; hit tests limited by the clip rectangle and the order of floating nodes; state blocks of removed nodes reused

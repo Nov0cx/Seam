@@ -1,0 +1,99 @@
+// Window module: Headless impl, event iteration, non-US key events, optional procs and generic instances.
+
+#import "Core";
+
+Win :: #import "Window"(impl = "Headless");
+
+checkCapabilities :: ($W: #interface "Window") {
+    print("caps win32=% x11=% wayland=% blit=% push=%\n",
+        #exists(W.getWin32Handle),
+        #exists(W.getX11Handle),
+        #exists(W.getWaylandHandle),
+        #exists(W.presentPixels),
+        #exists(W.pushEvent),
+    );
+}
+
+main :: () {
+    checkCapabilities(Win);
+
+    Win.close(null);
+
+    bad, badErr := Win.open(.{ Width = 0, Height = 100 });
+    print("invalid % %\n", bad == null, badErr);
+
+    w, err := Win.open(.{ Title = "Test", Width = 640, Height = 480, Flags = .Resizable | .HighDPI });
+    assert(err == .None && w != null);
+    defer Win.close(w);
+
+    width, height := Win.size(w);
+    print("open % %x% dpi=%\n", Win.isOpen(w), width, height, Win.dpiScale(w));
+
+    Win.setTitle(w, "Updated");
+    Win.setCursor(w, .Pointer);
+    Win.setSize(w, 800, 600);
+
+    // Non-US layout key (e.g. German 'ä' on physical Apostrophe key) and UTF-8 text input ('ß').
+    keyEv: Win.Event;
+    keyEv.Kind = .KeyDown;
+    keyEv.Key = .{ Scancode = .Apostrophe, Key = .None, LogicalChar = 0xE4, Mods = .Ctrl };
+    Win.pushEvent(w, keyEv);
+
+    textEv: Win.Event;
+    textEv.Kind = .TextInput;
+    textEv.Text = .{ Codepoint = 0xDF };
+    Win.pushEvent(w, textEv);
+
+    closeEv: Win.Event;
+    closeEv.Kind = .CloseRequested;
+    Win.pushEvent(w, closeEv);
+
+    count := 0;
+    for ev: Win.events(w) {
+        count += 1;
+        if ev.Kind == {
+            case .Resized;
+                print("ev resize %x%\n", ev.Resize.Width, ev.Resize.Height);
+            case .KeyDown;
+                print("ev key sc=% key=% char=% ctrl=%\n",
+                    ev.Key.Scancode, ev.Key.Key, ev.Key.LogicalChar, (ev.Key.Mods & .Ctrl) != 0);
+            case .TextInput;
+                print("ev text cp=%\n", ev.Text.Codepoint);
+            case .CloseRequested;
+                Win.requestClose(w);
+                print("ev close open=%\n", Win.isOpen(w));
+            case;
+        }
+    }
+    print("count %\n", count);
+
+    cbErr := Win.setClipboardText(w, "äöüß");
+    cbText, cbGetErr := Win.clipboardText(w);
+    defer free(cbText.Data, cbText.Count);
+    print("clip % % %\n", cbErr, cbGetErr, cbText);
+
+    name := Win.scancodeName(w, .NonUsBackslash);
+    defer free(name.Data, name.Count);
+    print("name %\n", name);
+
+    #if #exists(Win.presentPixels) {
+        pixels: [4] u32;
+        ok := Win.presentPixels(w, pixels, 2, 2);
+        badBlit := Win.presentPixels(w, pixels, 4, 4);
+        print("blit % %\n", ok, badBlit);
+    }
+}
+
+/* expected
+caps win32=false x11=false wayland=false blit=true push=true
+invalid true InvalidArgument
+open true 640x480 dpi=1
+ev resize 800x600
+ev key sc=Apostrophe key=None char=228 ctrl=true
+ev text cp=223
+ev close open=false
+count 4
+clip None None äöüß
+name NonUsBackslash
+blit true false
+*/

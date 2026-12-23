@@ -1,0 +1,190 @@
+// Headless window impl: in-memory window without OS calls, for unit tests and CI
+// (zlib license, see LICENSE-ZLIB).
+
+#implements Window, "Headless";
+
+#import "Core";
+
+SUPPORTS_WIN32   :: false;
+SUPPORTS_X11     :: false;
+SUPPORTS_WAYLAND :: false;
+
+Window :: struct {
+    Title:         [..] u8;
+    Width:         s32;
+    Height:        s32;
+    Flags:         WindowFlags;
+    Dpi:           f32;
+    Open:          bool;
+    CurrentCursor: Cursor;
+    Clipboard:     [..] u8;
+    Queue:         [..] Event;
+    QueueHead:     s64;
+    LastPixels:    s64;
+    Allocator:     Allocator;
+}
+
+open :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowError {
+    if desc.Width <= 0 || desc.Height <= 0  return null, .InvalidArgument;
+
+    w := new(Window, allocator);
+    w.Width = desc.Width;
+    w.Height = desc.Height;
+    w.Flags = desc.Flags;
+    w.Dpi = 1.0;
+    w.Open = true;
+    w.Allocator = allocator;
+    w.Title.Allocator = allocator;
+    w.Clipboard.Allocator = allocator;
+    w.Queue.Allocator = allocator;
+    copyStringToArray(*w.Title, desc.Title);
+    return w, .None;
+}
+
+close :: (w: *Window) {
+    if w == null  return;
+    w.Open = false;
+    arrayFree(*w.Title);
+    arrayFree(*w.Clipboard);
+    arrayFree(*w.Queue);
+    free(w, sizeOf(Window), w.Allocator);
+}
+
+pollEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w == null || w.QueueHead >= w.Queue.Count  return empty, false;
+    ev := w.Queue[w.QueueHead];
+    w.QueueHead += 1;
+    if w.QueueHead >= w.Queue.Count {
+        w.Queue.Count = 0;
+        w.QueueHead = 0;
+    }
+    return ev, true;
+}
+
+waitEvent :: (w: *Window) -> Event, bool {
+    return pollEvent(w);
+}
+
+size :: (w: *Window) -> width: s32, height: s32 {
+    if w == null  return 0, 0;
+    return w.Width, w.Height;
+}
+
+dpiScale :: (w: *Window) -> f32 {
+    if w == null  return 1.0;
+    return w.Dpi;
+}
+
+isOpen :: (w: *Window) -> bool {
+    if w == null  return false;
+    return w.Open;
+}
+
+requestClose :: (w: *Window) {
+    if w == null  return;
+    w.Open = false;
+}
+
+setTitle :: (w: *Window, title: string) {
+    if w == null  return;
+    copyStringToArray(*w.Title, title);
+}
+
+setSize :: (w: *Window, width: s32, height: s32) {
+    if w == null || width <= 0 || height <= 0  return;
+    w.Width = width;
+    w.Height = height;
+    ev: Event;
+    ev.Kind = .Resized;
+    ev.Resize = .{ Width = width, Height = height };
+    pushEvent(w, ev);
+}
+
+setCursor :: (w: *Window, cursor: Cursor) {
+    if w == null  return;
+    w.CurrentCursor = cursor;
+}
+
+clipboardText :: (w: *Window, allocator := context.Allocator) -> string, WindowError {
+    if w == null  return "", .InvalidArgument;
+    if w.Clipboard.Count == 0  return "", .None;
+    buf := newArray(w.Clipboard.Count, u8, allocator);
+    copyBytes(buf.Data, w.Clipboard.Data, w.Clipboard.Count);
+    return cast(string) buf, .None;
+}
+
+setClipboardText :: (w: *Window, text: string) -> WindowError {
+    if w == null  return .InvalidArgument;
+    copyStringToArray(*w.Clipboard, text);
+    return .None;
+}
+
+scancodeName :: (w: *Window, scancode: Scancode, allocator := context.Allocator) -> string {
+    _ = w;
+    name := defaultScancodeName(scancode);
+    if name.Count == 0  return "";
+    buf := newArray(name.Count, u8, allocator);
+    copyBytes(buf.Data, name.Data, name.Count);
+    return cast(string) buf;
+}
+
+presentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool {
+    if w == null || width <= 0 || height <= 0  return false;
+    need := cast(s64) width * cast(s64) height;
+    if pixels.Count < need  return false;
+    w.LastPixels = need;
+    return true;
+}
+
+pushEvent :: (w: *Window, event: Event) {
+    if w == null  return;
+    if event.Kind == .Resized {
+        w.Width = event.Resize.Width;
+        w.Height = event.Resize.Height;
+    } else if event.Kind == .DpiChanged {
+        w.Dpi = event.Dpi.Scale;
+    }
+    arrayAdd(*w.Queue, event);
+}
+
+#scope_file
+
+copyStringToArray :: (dst: *[..] u8, text: string) {
+    dst.*.Count = 0;
+    if text.Count == 0  return;
+    arrayReserve(dst, text.Count);
+    copyBytes(dst.*.Data, text.Data, text.Count);
+    dst.*.Count = text.Count;
+}
+
+defaultScancodeName :: (sc: Scancode) -> string {
+    if sc == {
+        case .A; return "A"; case .B; return "B"; case .C; return "C"; case .D; return "D";
+        case .E; return "E"; case .F; return "F"; case .G; return "G"; case .H; return "H";
+        case .I; return "I"; case .J; return "J"; case .K; return "K"; case .L; return "L";
+        case .M; return "M"; case .N; return "N"; case .O; return "O"; case .P; return "P";
+        case .Q; return "Q"; case .R; return "R"; case .S; return "S"; case .T; return "T";
+        case .U; return "U"; case .V; return "V"; case .W; return "W"; case .X; return "X";
+        case .Y; return "Y"; case .Z; return "Z";
+        case .Num0; return "0"; case .Num1; return "1"; case .Num2; return "2";
+        case .Num3; return "3"; case .Num4; return "4"; case .Num5; return "5";
+        case .Num6; return "6"; case .Num7; return "7"; case .Num8; return "8";
+        case .Num9; return "9";
+        case .Enter; return "Enter";
+        case .Escape; return "Escape";
+        case .Backspace; return "Backspace";
+        case .Tab; return "Tab";
+        case .Space; return "Space";
+        case .NonUsBackslash; return "NonUsBackslash";
+        case .LShift; return "Left Shift";
+        case .RShift; return "Right Shift";
+        case .LCtrl; return "Left Ctrl";
+        case .RCtrl; return "Right Ctrl";
+        case .LAlt; return "Left Alt";
+        case .RAlt; return "Right Alt";
+        case .LSuper; return "Left Super";
+        case .RSuper; return "Right Super";
+        case; return "Unknown";
+    }
+}

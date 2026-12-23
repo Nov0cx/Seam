@@ -1,0 +1,950 @@
+// Window of the OS, Windows: Win32 user32 + gdi32 (zlib license, see LICENSE-ZLIB).
+
+#import "Core";
+
+SUPPORTS_WIN32   :: true;
+SUPPORTS_X11     :: false;
+SUPPORTS_WAYLAND :: false;
+
+QUEUE_CAP :: 256;
+
+Window :: struct {
+    HInstance:      *void;
+    HWnd:           *void;
+    HDC:            *void;
+    Width:          s32;
+    Height:         s32;
+    Dpi:            f32;
+    Open:           bool;
+    HasMousePos:    bool;
+    LastMouseX:     s32;
+    LastMouseY:     s32;
+    HighSurrogate:  u16;
+    CurrentCursor:  Cursor;
+    HCursor:        *void;
+    Queue:          [QUEUE_CAP] Event;
+    QueueHead:      u32;
+    QueueTail:      u32;
+    Allocator:      Allocator;
+}
+
+open :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowError {
+    if desc.Width <= 0 || desc.Height <= 0  return null, .InvalidArgument;
+
+    if (desc.Flags & .HighDPI) != 0  enableHighDpi();
+
+    hInstance := GetModuleHandleW(null);
+    if !registerWindowClass(hInstance)  return null, .CreationFailed;
+
+    style: u32 = WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+    if (desc.Flags & .Borderless) != 0 {
+        style |= WS_POPUP;
+    } else {
+        style |= WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        if (desc.Flags & .Resizable) != 0  style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+    }
+    if (desc.Flags & .Maximized) != 0  style |= WS_MAXIMIZE;
+
+    rect := WinRect.{ Left = 0, Top = 0, Right = desc.Width, Bottom = desc.Height };
+    AdjustWindowRectEx(*rect, style, 0, 0);
+    winW := rect.Right - rect.Left;
+    winH := rect.Bottom - rect.Top;
+
+    posX: s32 = CW_USEDEFAULT;
+    posY: s32 = CW_USEDEFAULT;
+    if (desc.Flags & .Centered) != 0 {
+        screenW := GetSystemMetrics(SM_CXSCREEN);
+        screenH := GetSystemMetrics(SM_CYSCREEN);
+        posX = (screenW - winW) / 2;
+        posY = (screenH - winH) / 2;
+        if posX < 0  posX = 0;
+        if posY < 0  posY = 0;
+    }
+
+    w := new(Window, allocator);
+    w.HInstance = hInstance;
+    w.Width = desc.Width;
+    w.Height = desc.Height;
+    w.Dpi = 1.0;
+    w.Open = true;
+    w.CurrentCursor = .Default;
+    w.HCursor = LoadCursorW(null, cast(*u16) IDC_ARROW);
+    w.Allocator = allocator;
+
+    mark := tempMark();
+    wideTitle := toWide(desc.Title);
+    wideClass := toWide(WINDOW_CLASS_NAME);
+    hwnd := CreateWindowExW(
+        0,
+        wideClass,
+        wideTitle,
+        style,
+        posX, posY,
+        winW, winH,
+        null, null,
+        hInstance,
+        w,
+    );
+    tempRewind(mark);
+
+    if hwnd == null {
+        free(w, sizeOf(Window), allocator);
+        return null, .CreationFailed;
+    }
+
+    w.HWnd = hwnd;
+    w.HDC = GetDC(hwnd);
+    w.Dpi = queryWindowDpi(hwnd);
+
+    clientRect: WinRect;
+    if GetClientRect(hwnd, *clientRect) != 0 {
+        w.Width = clientRect.Right - clientRect.Left;
+        w.Height = clientRect.Bottom - clientRect.Top;
+    }
+
+    if (desc.Flags & .Hidden) == 0 {
+        showCmd: s32 = ifx (desc.Flags & .Maximized) != 0 then SW_SHOWMAXIMIZED else SW_SHOW;
+        ShowWindow(hwnd, showCmd);
+        UpdateWindow(hwnd);
+    }
+
+    return w, .None;
+}
+
+close :: (w: *Window) {
+    if w == null  return;
+    w.Open = false;
+    if w.HWnd != null {
+        SetWindowLongPtrW(w.HWnd, GWLP_USERDATA, 0);
+        if w.HDC != null  ReleaseDC(w.HWnd, w.HDC);
+        DestroyWindow(w.HWnd);
+        w.HWnd = null;
+        w.HDC = null;
+    }
+    free(w, sizeOf(Window), w.Allocator);
+}
+
+pollEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w == null  return empty, false;
+
+    if w.QueueHead == w.QueueTail  pumpMessages(w);
+    return popEvent(w);
+}
+
+waitEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w == null  return empty, false;
+
+    for w.QueueHead == w.QueueTail {
+        if !w.Open  return empty, false;
+        msg: WinMsg;
+        res := GetMessageW(*msg, w.HWnd, 0, 0);
+        if res <= 0 {
+            w.Open = false;
+            return empty, false;
+        }
+        TranslateMessage(*msg);
+        DispatchMessageW(*msg);
+    }
+    return popEvent(w);
+}
+
+size :: (w: *Window) -> width: s32, height: s32 {
+    if w == null  return 0, 0;
+    return w.Width, w.Height;
+}
+
+dpiScale :: (w: *Window) -> f32 {
+    if w == null  return 1.0;
+    return w.Dpi;
+}
+
+isOpen :: (w: *Window) -> bool {
+    if w == null  return false;
+    return w.Open;
+}
+
+requestClose :: (w: *Window) {
+    if w == null  return;
+    w.Open = false;
+}
+
+setTitle :: (w: *Window, title: string) {
+    if w == null || w.HWnd == null  return;
+    mark := tempMark();
+    defer tempRewind(mark);
+    SetWindowTextW(w.HWnd, toWide(title));
+}
+
+setSize :: (w: *Window, width: s32, height: s32) {
+    if w == null || w.HWnd == null || width <= 0 || height <= 0  return;
+    style := cast(u32) GetWindowLongPtrW(w.HWnd, GWL_STYLE);
+    exStyle := cast(u32) GetWindowLongPtrW(w.HWnd, GWL_EXSTYLE);
+    rect := WinRect.{ Left = 0, Top = 0, Right = width, Bottom = height };
+    AdjustWindowRectEx(*rect, style, 0, exStyle);
+    SetWindowPos(
+        w.HWnd,
+        null,
+        0, 0,
+        rect.Right - rect.Left,
+        rect.Bottom - rect.Top,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+setCursor :: (w: *Window, cursor: Cursor) {
+    if w == null  return;
+    w.CurrentCursor = cursor;
+    if cursor == .Hidden {
+        w.HCursor = null;
+        win32SetCursor(null);
+        return;
+    }
+    id: u64 = IDC_ARROW;
+    if cursor == {
+        case .Default;    id = IDC_ARROW;
+        case .Pointer;    id = IDC_HAND;
+        case .Text;       id = IDC_IBEAM;
+        case .ResizeH;    id = IDC_SIZEWE;
+        case .ResizeV;    id = IDC_SIZENS;
+        case .Grab;       id = IDC_SIZEALL;
+        case .Grabbing;   id = IDC_SIZEALL;
+        case .NotAllowed; id = IDC_NO;
+        case;             id = IDC_ARROW;
+    }
+    w.HCursor = LoadCursorW(null, cast(*u16) id);
+    win32SetCursor(w.HCursor);
+}
+
+clipboardText :: (w: *Window, allocator := context.Allocator) -> string, WindowError {
+    if w == null  return "", .InvalidArgument;
+    if OpenClipboard(w.HWnd) == 0  return "", .ClipboardUnavailable;
+    defer CloseClipboard();
+
+    handle := GetClipboardData(CF_UNICODETEXT);
+    if handle == null  return "", .None;
+
+    wide := cast(*u16) GlobalLock(handle);
+    if wide == null  return "", .ClipboardUnavailable;
+    defer GlobalUnlock(handle);
+
+    len: s64 = 0;
+    for wide[len] != 0  len += 1;
+    if len == 0  return "", .None;
+    return fromWide(wide, len, allocator), .None;
+}
+
+setClipboardText :: (w: *Window, text: string) -> WindowError {
+    if w == null  return .InvalidArgument;
+    if OpenClipboard(w.HWnd) == 0  return .ClipboardUnavailable;
+    defer CloseClipboard();
+
+    EmptyClipboard();
+    wideCount := MultiByteToWideChar(CP_UTF8, 0, text.Data, cast(s32) text.Count, null, 0);
+    mem := GlobalAlloc(GMEM_MOVEABLE, cast(u64) (wideCount + 1) * 2);
+    if mem == null  return .ClipboardUnavailable;
+
+    dst := cast(*u16) GlobalLock(mem);
+    if dst == null {
+        GlobalFree(mem);
+        return .ClipboardUnavailable;
+    }
+    if wideCount > 0 {
+        MultiByteToWideChar(CP_UTF8, 0, text.Data, cast(s32) text.Count, dst, wideCount);
+    }
+    dst[wideCount] = 0;
+    GlobalUnlock(mem);
+
+    if SetClipboardData(CF_UNICODETEXT, mem) == null {
+        GlobalFree(mem);
+        return .ClipboardUnavailable;
+    }
+    return .None;
+}
+
+scancodeName :: (w: *Window, scancode: Scancode, allocator := context.Allocator) -> string {
+    _ = w;
+    raw, extended := scancodeToWin32(scancode);
+    if raw == 0  return "";
+    lParam: s32 = cast(s32) ((raw << 16) | (ifx extended then cast(u32) (1 << 24) else 0));
+    buf: [64] u16;
+    n := GetKeyNameTextW(lParam, buf.Data, 64);
+    if n <= 0  return "";
+    return fromWide(buf.Data, cast(s64) n, allocator);
+}
+
+getWin32Handle :: (w: *Window) -> Win32Handle {
+    if w == null  return .{};
+    return .{ HInstance = w.HInstance, HWnd = w.HWnd };
+}
+
+presentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool {
+    if w == null || w.HDC == null || width <= 0 || height <= 0  return false;
+    need := cast(s64) width * cast(s64) height;
+    if pixels.Count < need  return false;
+
+    bmi: BitmapInfo;
+    bmi.Header.Size = cast(u32) sizeOf(BitmapInfoHeader);
+    bmi.Header.Width = width;
+    bmi.Header.Height = -height; // top-down DIB
+    bmi.Header.Planes = 1;
+    bmi.Header.BitCount = 32;
+    bmi.Header.Compression = BI_RGB;
+
+    dstW := ifx w.Width > 0 then w.Width else width;
+    dstH := ifx w.Height > 0 then w.Height else height;
+    lines := StretchDIBits(
+        w.HDC,
+        0, 0, dstW, dstH,
+        0, 0, width, height,
+        pixels.Data,
+        *bmi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+    return lines != 0;
+}
+
+#scope_file
+
+KERNEL32 :: #system_library "kernel32";
+USER32   :: #system_library "user32";
+GDI32    :: #system_library "gdi32";
+
+WINDOW_CLASS_NAME :: "SeamWindowClass";
+
+CP_UTF8 : u32 : 65001;
+
+CS_HREDRAW : u32 : 0x0002;
+CS_VREDRAW : u32 : 0x0001;
+CS_OWNDC   : u32 : 0x0020;
+
+WS_OVERLAPPED   : u32 : 0x0000_0000;
+WS_POPUP        : u32 : 0x8000_0000;
+WS_CLIPSIBLINGS : u32 : 0x0400_0000;
+WS_CLIPCHILDREN : u32 : 0x0200_0000;
+WS_MAXIMIZE     : u32 : 0x0100_0000;
+WS_CAPTION      : u32 : 0x00C0_0000;
+WS_SYSMENU      : u32 : 0x0008_0000;
+WS_THICKFRAME   : u32 : 0x0004_0000;
+WS_MINIMIZEBOX  : u32 : 0x0002_0000;
+WS_MAXIMIZEBOX  : u32 : 0x0001_0000;
+
+CW_USEDEFAULT : s32 : cast(s32) 0x8000_0000;
+
+SW_SHOW          : s32 : 5;
+SW_SHOWMAXIMIZED : s32 : 3;
+
+SM_CXSCREEN : s32 : 0;
+SM_CYSCREEN : s32 : 1;
+
+GWL_STYLE     : s32 : -16;
+GWL_EXSTYLE   : s32 : -20;
+GWLP_USERDATA : s32 : -21;
+
+SWP_NOMOVE     : u32 : 0x0002;
+SWP_NOZORDER   : u32 : 0x0004;
+SWP_NOACTIVATE : u32 : 0x0010;
+
+PM_REMOVE : u32 : 0x0001;
+
+WM_NCCREATE     : u32 : 0x0081;
+WM_SIZE         : u32 : 0x0005;
+WM_SETFOCUS     : u32 : 0x0007;
+WM_KILLFOCUS    : u32 : 0x0008;
+WM_CLOSE        : u32 : 0x0010;
+WM_SETCURSOR    : u32 : 0x0020;
+WM_DPICHANGED   : u32 : 0x02E0;
+WM_KEYDOWN      : u32 : 0x0100;
+WM_KEYUP        : u32 : 0x0101;
+WM_CHAR         : u32 : 0x0102;
+WM_SYSKEYDOWN   : u32 : 0x0104;
+WM_SYSKEYUP     : u32 : 0x0105;
+WM_MOUSEMOVE    : u32 : 0x0200;
+WM_LBUTTONDOWN  : u32 : 0x0201;
+WM_LBUTTONUP    : u32 : 0x0202;
+WM_RBUTTONDOWN  : u32 : 0x0204;
+WM_RBUTTONUP    : u32 : 0x0205;
+WM_MBUTTONDOWN  : u32 : 0x0207;
+WM_MBUTTONUP    : u32 : 0x0208;
+WM_MOUSEWHEEL   : u32 : 0x020A;
+WM_XBUTTONDOWN  : u32 : 0x020B;
+WM_XBUTTONUP    : u32 : 0x020C;
+WM_MOUSEHWHEEL  : u32 : 0x020E;
+
+HTCLIENT : s64 : 1;
+
+IDC_ARROW   : u64 : 32512;
+IDC_IBEAM   : u64 : 32513;
+IDC_SIZEWE  : u64 : 32644;
+IDC_SIZENS  : u64 : 32645;
+IDC_SIZEALL : u64 : 32646;
+IDC_NO      : u64 : 32648;
+IDC_HAND    : u64 : 32649;
+
+CF_UNICODETEXT : u32 : 13;
+GMEM_MOVEABLE  : u32 : 0x0002;
+
+BI_RGB         : u32 : 0;
+DIB_RGB_COLORS : u32 : 0;
+SRCCOPY        : u32 : 0x00CC_0020;
+
+MAPVK_VK_TO_CHAR : u32 : 2;
+
+VK_SHIFT   : s32 : 0x10;
+VK_CONTROL : s32 : 0x11;
+VK_MENU    : s32 : 0x12;
+VK_LWIN    : s32 : 0x5B;
+VK_RWIN    : s32 : 0x5C;
+
+WinPoint :: struct #c_layout {
+    X: s32;
+    Y: s32;
+}
+
+WinRect :: struct #c_layout {
+    Left:   s32;
+    Top:    s32;
+    Right:  s32;
+    Bottom: s32;
+}
+
+WinMsg :: struct #c_layout {
+    HWnd:     *void;
+    Message:  u32;
+    WParam:   u64;
+    LParam:   s64;
+    Time:     u32;
+    Pt:       WinPoint;
+    LPrivate: u32;
+}
+
+CreateStructW :: struct #c_layout {
+    CreateParams: *void;
+    HInstance:    *void;
+    HMenu:        *void;
+    HWndParent:   *void;
+    Cy:           s32;
+    Cx:           s32;
+    Y:            s32;
+    X:            s32;
+    Style:        s32;
+    Name:         *u16;
+    Class:        *u16;
+    ExStyle:      u32;
+}
+
+WndProcType :: #type (hwnd: *void, msg: u32, wParam: u64, lParam: s64) -> s64 #c_call;
+
+WndClassExW :: struct #c_layout {
+    Size:          u32;
+    Style:         u32;
+    WndProc:       WndProcType;
+    ClsExtra:      s32;
+    WndExtra:      s32;
+    HInstance:     *void;
+    HIcon:         *void;
+    HCursor:       *void;
+    HbrBackground: *void;
+    MenuName:      *u16;
+    ClassName:     *u16;
+    HIconSm:       *void;
+}
+
+BitmapInfoHeader :: struct #c_layout {
+    Size:          u32;
+    Width:         s32;
+    Height:        s32;
+    Planes:        u16;
+    BitCount:      u16;
+    Compression:   u32;
+    SizeImage:     u32;
+    XPelsPerMeter: s32;
+    YPelsPerMeter: s32;
+    ClrUsed:       u32;
+    ClrImportant:  u32;
+}
+
+BitmapInfo :: struct #c_layout {
+    Header: BitmapInfoHeader;
+    Colors: [1] u32;
+}
+
+classRegistered: bool;
+dpiInitialized:  bool;
+
+loadProc :: ($T: Type, raw: *void) -> T #force_inline {
+    p := raw;
+    return (cast(*T) *p).*;
+}
+
+enableHighDpi :: () {
+    if dpiInitialized  return;
+    dpiInitialized = true;
+    user32 := GetModuleHandleA("user32.dll".Data);
+    if user32 == null  return;
+    SetDpiCtxProc :: #type (ctx: *void) -> s32 #c_call;
+    proc := loadProc(SetDpiCtxProc, GetProcAddress(user32, "SetProcessDpiAwarenessContext".Data));
+    if proc != null {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+        proc(cast(*void) cast(u64) -4);
+    }
+}
+
+queryWindowDpi :: (hwnd: *void) -> f32 {
+    user32 := GetModuleHandleA("user32.dll".Data);
+    if user32 != null {
+        GetDpiProc :: #type (h: *void) -> u32 #c_call;
+        proc := loadProc(GetDpiProc, GetProcAddress(user32, "GetDpiForWindow".Data));
+        if proc != null {
+            dpi := proc(hwnd);
+            if dpi > 0  return cast(f32) dpi / 96.0;
+        }
+    }
+    return 1.0;
+}
+
+registerWindowClass :: (hInstance: *void) -> bool {
+    if classRegistered  return true;
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    wc: WndClassExW;
+    wc.Size = cast(u32) sizeOf(WndClassExW);
+    wc.Style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
+    wc.WndProc = wndProc;
+    wc.HInstance = hInstance;
+    wc.HCursor = LoadCursorW(null, cast(*u16) IDC_ARROW);
+    wc.ClassName = toWide(WINDOW_CLASS_NAME);
+    if RegisterClassExW(*wc) == 0  return false;
+    classRegistered = true;
+    return true;
+}
+
+enqueue :: (w: *Window, ev: Event) {
+    nextTail := (w.QueueTail + 1) & (QUEUE_CAP - 1);
+    if nextTail == w.QueueHead  return; // drop when full
+    w.Queue[w.QueueTail] = ev;
+    w.QueueTail = nextTail;
+}
+
+popEvent :: (w: *Window) -> Event, bool {
+    empty: Event;
+    if w.QueueHead == w.QueueTail  return empty, false;
+    ev := w.Queue[w.QueueHead];
+    w.QueueHead = (w.QueueHead + 1) & (QUEUE_CAP - 1);
+    return ev, true;
+}
+
+pumpMessages :: (w: *Window) {
+    msg: WinMsg;
+    for PeekMessageW(*msg, w.HWnd, 0, 0, PM_REMOVE) != 0 {
+        TranslateMessage(*msg);
+        DispatchMessageW(*msg);
+    }
+}
+
+currentMods :: () -> ModFlags {
+    mods: ModFlags;
+    if GetKeyState(VK_CONTROL) < 0  mods |= .Ctrl;
+    if GetKeyState(VK_SHIFT) < 0    mods |= .Shift;
+    if GetKeyState(VK_MENU) < 0     mods |= .Alt;
+    if GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0  mods |= .Super;
+    return mods;
+}
+
+loWordS32 :: (v: s64) -> s32 {
+    return cast(s32) cast(s16) (v & 0xFFFF);
+}
+
+hiWordS32 :: (v: s64) -> s32 {
+    return cast(s32) cast(s16) ((v >> 16) & 0xFFFF);
+}
+
+wndProc :: (hwnd: *void, msg: u32, wParam: u64, lParam: s64) -> s64 #c_call {
+    ctx: Context;
+    push_context ctx {
+        return handleWndProc(hwnd, msg, wParam, lParam);
+    }
+}
+
+handleWndProc :: (hwnd: *void, msg: u32, wParam: u64, lParam: s64) -> s64 {
+    if msg == WM_NCCREATE {
+        cs := cast(*CreateStructW) cast(u64) lParam;
+        if cs != null  SetWindowLongPtrW(hwnd, GWLP_USERDATA, cast(s64) cast(u64) cs.CreateParams);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    w := cast(*Window) cast(u64) GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if w == null  return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    if msg == {
+        case WM_CLOSE;
+            ev: Event;
+            ev.Kind = .CloseRequested;
+            enqueue(w, ev);
+            return 0;
+
+        case WM_SIZE;
+            newW := cast(s32) (lParam & 0xFFFF);
+            newH := cast(s32) ((lParam >> 16) & 0xFFFF);
+            if newW != w.Width || newH != w.Height {
+                w.Width = newW;
+                w.Height = newH;
+                ev: Event;
+                ev.Kind = .Resized;
+                ev.Resize = .{ Width = newW, Height = newH };
+                enqueue(w, ev);
+            }
+            return 0;
+
+        case WM_SETFOCUS;
+            ev: Event;
+            ev.Kind = .FocusChanged;
+            ev.Focus = .{ Focused = true };
+            enqueue(w, ev);
+            return 0;
+
+        case WM_KILLFOCUS;
+            ev: Event;
+            ev.Kind = .FocusChanged;
+            ev.Focus = .{ Focused = false };
+            enqueue(w, ev);
+            return 0;
+
+        case WM_DPICHANGED;
+            newDpi := cast(f32) (wParam & 0xFFFF) / 96.0;
+            if newDpi > 0 {
+                w.Dpi = newDpi;
+                ev: Event;
+                ev.Kind = .DpiChanged;
+                ev.Dpi = .{ Scale = newDpi };
+                enqueue(w, ev);
+            }
+            return 0;
+
+        case WM_SETCURSOR;
+            if (lParam & 0xFFFF) == HTCLIENT {
+                win32SetCursor(w.HCursor);
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        case WM_KEYDOWN, WM_SYSKEYDOWN;
+            isRepeat := (lParam & (1 << 30)) != 0;
+            ev := makeKeyEvent(ifx isRepeat then .KeyRepeat else .KeyDown, wParam, lParam);
+            enqueue(w, ev);
+            return 0;
+
+        case WM_KEYUP, WM_SYSKEYUP;
+            ev := makeKeyEvent(.KeyUp, wParam, lParam);
+            enqueue(w, ev);
+            return 0;
+
+        case WM_CHAR;
+            code := cast(u32) (wParam & 0xFFFF);
+            if code >= 0xD800 && code <= 0xDBFF {
+                w.HighSurrogate = cast(u16) code;
+                return 0;
+            }
+            cp := code;
+            if code >= 0xDC00 && code <= 0xDFFF && w.HighSurrogate != 0 {
+                hi := cast(u32) w.HighSurrogate - 0xD800;
+                lo := code - 0xDC00;
+                cp = 0x10000 + ((hi << 10) | lo);
+                w.HighSurrogate = 0;
+            } else {
+                w.HighSurrogate = 0;
+            }
+            if cp >= 0x20 && cp != 0x7F {
+                ev: Event;
+                ev.Kind = .TextInput;
+                ev.Text = .{ Codepoint = cp };
+                enqueue(w, ev);
+            }
+            return 0;
+
+        case WM_MOUSEMOVE;
+            x := loWordS32(lParam);
+            y := hiWordS32(lParam);
+            dx: s32 = 0;
+            dy: s32 = 0;
+            if w.HasMousePos {
+                dx = x - w.LastMouseX;
+                dy = y - w.LastMouseY;
+            }
+            w.LastMouseX = x;
+            w.LastMouseY = y;
+            w.HasMousePos = true;
+            ev: Event;
+            ev.Kind = .MouseMove;
+            ev.MouseMove = .{ X = x, Y = y, DX = dx, DY = dy };
+            enqueue(w, ev);
+            return 0;
+
+        case WM_LBUTTONDOWN; pushMouseButton(w, .MouseDown, .Left, lParam); return 0;
+        case WM_LBUTTONUP;   pushMouseButton(w, .MouseUp,   .Left, lParam); return 0;
+        case WM_RBUTTONDOWN; pushMouseButton(w, .MouseDown, .Right, lParam); return 0;
+        case WM_RBUTTONUP;   pushMouseButton(w, .MouseUp,   .Right, lParam); return 0;
+        case WM_MBUTTONDOWN; pushMouseButton(w, .MouseDown, .Middle, lParam); return 0;
+        case WM_MBUTTONUP;   pushMouseButton(w, .MouseUp,   .Middle, lParam); return 0;
+
+        case WM_XBUTTONDOWN;
+            btn: MouseButton = ifx ((wParam >> 16) & 0xFFFF) == 1 then .X1 else .X2;
+            pushMouseButton(w, .MouseDown, btn, lParam);
+            return 1;
+
+        case WM_XBUTTONUP;
+            btn: MouseButton = ifx ((wParam >> 16) & 0xFFFF) == 1 then .X1 else .X2;
+            pushMouseButton(w, .MouseUp, btn, lParam);
+            return 1;
+
+        case WM_MOUSEWHEEL;
+            delta := cast(f32) hiWordS32(cast(s64) wParam) / 120.0;
+            ev: Event;
+            ev.Kind = .MouseWheel;
+            ev.MouseWheel = .{ DeltaX = 0, DeltaY = delta, Mods = currentMods() };
+            enqueue(w, ev);
+            return 0;
+
+        case WM_MOUSEHWHEEL;
+            delta := cast(f32) hiWordS32(cast(s64) wParam) / 120.0;
+            ev: Event;
+            ev.Kind = .MouseWheel;
+            ev.MouseWheel = .{ DeltaX = delta, DeltaY = 0, Mods = currentMods() };
+            enqueue(w, ev);
+            return 0;
+
+        case;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+pushMouseButton :: (w: *Window, kind: EventKind, button: MouseButton, lParam: s64) {
+    ev: Event;
+    ev.Kind = kind;
+    ev.MouseButton = .{
+        Button = button,
+        Mods = currentMods(),
+        X = loWordS32(lParam),
+        Y = hiWordS32(lParam),
+    };
+    enqueue(w, ev);
+}
+
+makeKeyEvent :: (kind: EventKind, wParam: u64, lParam: s64) -> Event {
+    rawScan := cast(u32) ((lParam >> 16) & 0xFF);
+    extended := (lParam & (1 << 24)) != 0;
+    sc := win32ToScancode(rawScan, extended);
+
+    vk := cast(u32) wParam;
+    logicalChar: u32 = 0;
+    mapped := MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0xFFFF;
+    if mapped >= 0x20 && mapped != 0x7F {
+        lowered := cast(u64) CharLowerW(cast(*u16) cast(u64) mapped);
+        logicalChar = cast(u32) (lowered & 0xFFFF);
+    }
+
+    ev: Event;
+    ev.Kind = kind;
+    ev.Key = .{
+        Scancode = sc,
+        Key = win32VkToKey(vk, sc),
+        LogicalChar = logicalChar,
+        Mods = currentMods(),
+    };
+    return ev;
+}
+
+win32ToScancode :: (scan: u32, extended: bool) -> Scancode {
+    if extended {
+        if scan == {
+            case 0x1C; return .NumpadEnter;
+            case 0x1D; return .RCtrl;
+            case 0x35; return .NumpadDivide;
+            case 0x37; return .PrintScreen;
+            case 0x38; return .RAlt;
+            case 0x45; return .NumLock;
+            case 0x47; return .Home;
+            case 0x48; return .Up;
+            case 0x49; return .PageUp;
+            case 0x4B; return .Left;
+            case 0x4D; return .Right;
+            case 0x4F; return .End;
+            case 0x50; return .Down;
+            case 0x51; return .PageDown;
+            case 0x52; return .Insert;
+            case 0x53; return .Delete;
+            case 0x5B; return .LSuper;
+            case 0x5C; return .RSuper;
+            case 0x5D; return .Application;
+            case; return .Unknown;
+        }
+    }
+    if scan == {
+        case 0x01; return .Escape;
+        case 0x02; return .Num1; case 0x03; return .Num2; case 0x04; return .Num3;
+        case 0x05; return .Num4; case 0x06; return .Num5; case 0x07; return .Num6;
+        case 0x08; return .Num7; case 0x09; return .Num8; case 0x0A; return .Num9;
+        case 0x0B; return .Num0;
+        case 0x0C; return .Minus; case 0x0D; return .Equal;
+        case 0x0E; return .Backspace; case 0x0F; return .Tab;
+        case 0x10; return .Q; case 0x11; return .W; case 0x12; return .E; case 0x13; return .R;
+        case 0x14; return .T; case 0x15; return .Y; case 0x16; return .U; case 0x17; return .I;
+        case 0x18; return .O; case 0x19; return .P;
+        case 0x1A; return .LeftBracket; case 0x1B; return .RightBracket;
+        case 0x1C; return .Enter; case 0x1D; return .LCtrl;
+        case 0x1E; return .A; case 0x1F; return .S; case 0x20; return .D; case 0x21; return .F;
+        case 0x22; return .G; case 0x23; return .H; case 0x24; return .J; case 0x25; return .K;
+        case 0x26; return .L;
+        case 0x27; return .Semicolon; case 0x28; return .Apostrophe; case 0x29; return .Grave;
+        case 0x2A; return .LShift; case 0x2B; return .Backslash;
+        case 0x2C; return .Z; case 0x2D; return .X; case 0x2E; return .C; case 0x2F; return .V;
+        case 0x30; return .B; case 0x31; return .N; case 0x32; return .M;
+        case 0x33; return .Comma; case 0x34; return .Period; case 0x35; return .Slash;
+        case 0x36; return .RShift; case 0x37; return .NumpadMultiply;
+        case 0x38; return .LAlt; case 0x39; return .Space; case 0x3A; return .CapsLock;
+        case 0x3B; return .F1;  case 0x3C; return .F2;  case 0x3D; return .F3;  case 0x3E; return .F4;
+        case 0x3F; return .F5;  case 0x40; return .F6;  case 0x41; return .F7;  case 0x42; return .F8;
+        case 0x43; return .F9;  case 0x44; return .F10;
+        case 0x45; return .Pause; case 0x46; return .ScrollLock;
+        case 0x47; return .Numpad7; case 0x48; return .Numpad8; case 0x49; return .Numpad9;
+        case 0x4A; return .NumpadMinus;
+        case 0x4B; return .Numpad4; case 0x4C; return .Numpad5; case 0x4D; return .Numpad6;
+        case 0x4E; return .NumpadPlus;
+        case 0x4F; return .Numpad1; case 0x50; return .Numpad2; case 0x51; return .Numpad3;
+        case 0x52; return .Numpad0; case 0x53; return .NumpadDot;
+        case 0x56; return .NonUsBackslash;
+        case 0x57; return .F11; case 0x58; return .F12;
+        case; return .Unknown;
+    }
+}
+
+scancodeToWin32 :: (sc: Scancode) -> u32, bool {
+    if sc == {
+        case .Escape; return 0x01, false;
+        case .Num1; return 0x02, false; case .Num2; return 0x03, false; case .Num3; return 0x04, false;
+        case .Num4; return 0x05, false; case .Num5; return 0x06, false; case .Num6; return 0x07, false;
+        case .Num7; return 0x08, false; case .Num8; return 0x09, false; case .Num9; return 0x0A, false;
+        case .Num0; return 0x0B, false;
+        case .Minus; return 0x0C, false; case .Equal; return 0x0D, false;
+        case .Backspace; return 0x0E, false; case .Tab; return 0x0F, false;
+        case .Q; return 0x10, false; case .W; return 0x11, false; case .E; return 0x12, false; case .R; return 0x13, false;
+        case .T; return 0x14, false; case .Y; return 0x15, false; case .U; return 0x16, false; case .I; return 0x17, false;
+        case .O; return 0x18, false; case .P; return 0x19, false;
+        case .LeftBracket; return 0x1A, false; case .RightBracket; return 0x1B, false;
+        case .Enter; return 0x1C, false; case .LCtrl; return 0x1D, false;
+        case .A; return 0x1E, false; case .S; return 0x1F, false; case .D; return 0x20, false; case .F; return 0x21, false;
+        case .G; return 0x22, false; case .H; return 0x23, false; case .J; return 0x24, false; case .K; return 0x25, false;
+        case .L; return 0x26, false;
+        case .Semicolon; return 0x27, false; case .Apostrophe; return 0x28, false; case .Grave; return 0x29, false;
+        case .LShift; return 0x2A, false; case .Backslash; return 0x2B, false;
+        case .Z; return 0x2C, false; case .X; return 0x2D, false; case .C; return 0x2E, false; case .V; return 0x2F, false;
+        case .B; return 0x30, false; case .N; return 0x31, false; case .M; return 0x32, false;
+        case .Comma; return 0x33, false; case .Period; return 0x34, false; case .Slash; return 0x35, false;
+        case .RShift; return 0x36, false; case .LAlt; return 0x38, false; case .Space; return 0x39, false;
+        case .CapsLock; return 0x3A, false;
+        case .F1; return 0x3B, false; case .F2; return 0x3C, false; case .F3; return 0x3D, false; case .F4; return 0x3E, false;
+        case .F5; return 0x3F, false; case .F6; return 0x40, false; case .F7; return 0x41, false; case .F8; return 0x42, false;
+        case .F9; return 0x43, false; case .F10; return 0x44, false; case .F11; return 0x57, false; case .F12; return 0x58, false;
+        case .NonUsBackslash; return 0x56, false;
+        case .RCtrl; return 0x1D, true; case .RAlt; return 0x38, true;
+        case .Home; return 0x47, true; case .Up; return 0x48, true; case .PageUp; return 0x49, true;
+        case .Left; return 0x4B, true; case .Right; return 0x4D, true;
+        case .End; return 0x4F, true; case .Down; return 0x50, true; case .PageDown; return 0x51, true;
+        case .Insert; return 0x52, true; case .Delete; return 0x53, true;
+        case .LSuper; return 0x5B, true; case .RSuper; return 0x5C, true;
+        case; return 0, false;
+    }
+}
+
+win32VkToKey :: (vk: u32, sc: Scancode) -> Key {
+    if vk >= 0x41 && vk <= 0x5A  return cast(Key) (cast(u16) Key.A + cast(u16) (vk - 0x41));
+    if vk >= 0x30 && vk <= 0x39  return cast(Key) (cast(u16) Key.Num0 + cast(u16) (vk - 0x30));
+    if vk >= 0x70 && vk <= 0x7B  return cast(Key) (cast(u16) Key.F1 + cast(u16) (vk - 0x70));
+    if vk == {
+        case 0x08; return .Backspace;
+        case 0x09; return .Tab;
+        case 0x0D; return .Enter;
+        case 0x1B; return .Escape;
+        case 0x20; return .Space;
+        case 0x21; return .PageUp;
+        case 0x22; return .PageDown;
+        case 0x23; return .End;
+        case 0x24; return .Home;
+        case 0x25; return .Left;
+        case 0x26; return .Up;
+        case 0x27; return .Right;
+        case 0x28; return .Down;
+        case 0x2D; return .Insert;
+        case 0x2E; return .Delete;
+        case 0x10; return ifx sc == .RShift then .RShift else .LShift;
+        case 0x11; return ifx sc == .RCtrl then .RCtrl else .LCtrl;
+        case 0x12; return ifx sc == .RAlt then .RAlt else .LAlt;
+        case 0x5B; return .LSuper;
+        case 0x5C; return .RSuper;
+        case 0xBC; return .Comma;
+        case 0xBE; return .Period;
+        case; return .None;
+    }
+}
+
+toWide :: (text: string) -> *u16 {
+    count := MultiByteToWideChar(CP_UTF8, 0, text.Data, cast(s32) text.Count, null, 0);
+    wide := cast(*u16) alloc((cast(s64) count + 1) * 2, 2, TEMP);
+    if count > 0  MultiByteToWideChar(CP_UTF8, 0, text.Data, cast(s32) text.Count, wide, count);
+    wide[count] = 0;
+    return wide;
+}
+
+fromWide :: (wide: *u16, count: s64, allocator: Allocator) -> string {
+    size := WideCharToMultiByte(CP_UTF8, 0, wide, cast(s32) count, null, 0, null, null);
+    if size <= 0  return "";
+    bytes := newArray(cast(s64) size, u8, allocator);
+    WideCharToMultiByte(CP_UTF8, 0, wide, cast(s32) count, bytes.Data, size, null, null);
+    return cast(string) bytes;
+}
+
+GetModuleHandleW :: (name: *u16) -> *void #foreign KERNEL32;
+GetModuleHandleA :: (name: *u8) -> *void #foreign KERNEL32;
+GetProcAddress   :: (module: *void, name: *u8) -> *void #foreign KERNEL32;
+GlobalAlloc      :: (flags: u32, bytes: u64) -> *void #foreign KERNEL32;
+GlobalFree       :: (mem: *void) -> *void #foreign KERNEL32;
+GlobalLock       :: (mem: *void) -> *void #foreign KERNEL32;
+GlobalUnlock     :: (mem: *void) -> s32 #foreign KERNEL32;
+MultiByteToWideChar :: (codePage: u32, flags: u32, text: *u8, count: s32, wide: *u16, wideCount: s32) -> s32 #foreign KERNEL32;
+WideCharToMultiByte :: (codePage: u32, flags: u32, wide: *u16, count: s32, text: *u8, size: s32, defaultChar: *u8, usedDefault: *s32) -> s32 #foreign KERNEL32;
+
+RegisterClassExW  :: (wc: *WndClassExW) -> u16 #foreign USER32;
+CreateWindowExW   :: (exStyle: u32, className: *u16, title: *u16, style: u32, x: s32, y: s32, w: s32, h: s32, parent: *void, menu: *void, inst: *void, param: *void) -> *void #foreign USER32;
+DestroyWindow     :: (hwnd: *void) -> s32 #foreign USER32;
+ShowWindow        :: (hwnd: *void, cmdShow: s32) -> s32 #foreign USER32;
+UpdateWindow      :: (hwnd: *void) -> s32 #foreign USER32;
+AdjustWindowRectEx :: (rect: *WinRect, style: u32, menu: s32, exStyle: u32) -> s32 #foreign USER32;
+GetClientRect     :: (hwnd: *void, rect: *WinRect) -> s32 #foreign USER32;
+GetSystemMetrics  :: (index: s32) -> s32 #foreign USER32;
+SetWindowTextW    :: (hwnd: *void, title: *u16) -> s32 #foreign USER32;
+SetWindowPos      :: (hwnd: *void, insertAfter: *void, x: s32, y: s32, cx: s32, cy: s32, flags: u32) -> s32 #foreign USER32;
+SetWindowLongPtrW :: (hwnd: *void, index: s32, newLong: s64) -> s64 #foreign USER32;
+GetWindowLongPtrW :: (hwnd: *void, index: s32) -> s64 #foreign USER32;
+DefWindowProcW    :: (hwnd: *void, msg: u32, wParam: u64, lParam: s64) -> s64 #foreign USER32;
+PeekMessageW      :: (msg: *WinMsg, hwnd: *void, filterMin: u32, filterMax: u32, remove: u32) -> s32 #foreign USER32;
+GetMessageW       :: (msg: *WinMsg, hwnd: *void, filterMin: u32, filterMax: u32) -> s32 #foreign USER32;
+TranslateMessage  :: (msg: *WinMsg) -> s32 #foreign USER32;
+DispatchMessageW  :: (msg: *WinMsg) -> s64 #foreign USER32;
+GetDC             :: (hwnd: *void) -> *void #foreign USER32;
+ReleaseDC         :: (hwnd: *void, hdc: *void) -> s32 #foreign USER32;
+LoadCursorW       :: (inst: *void, name: *u16) -> *void #foreign USER32;
+win32SetCursor    :: (cursor: *void) -> *void #foreign USER32 "SetCursor";
+GetKeyState       :: (vk: s32) -> s16 #foreign USER32;
+MapVirtualKeyW    :: (code: u32, mapType: u32) -> u32 #foreign USER32;
+GetKeyNameTextW   :: (lParam: s32, buf: *u16, size: s32) -> s32 #foreign USER32;
+CharLowerW        :: (ch: *u16) -> *u16 #foreign USER32;
+OpenClipboard     :: (hwnd: *void) -> s32 #foreign USER32;
+CloseClipboard    :: () -> s32 #foreign USER32;
+EmptyClipboard    :: () -> s32 #foreign USER32;
+GetClipboardData  :: (format: u32) -> *void #foreign USER32;
+SetClipboardData  :: (format: u32, mem: *void) -> *void #foreign USER32;
+
+StretchDIBits :: (hdc: *void, xDest: s32, yDest: s32, destW: s32, destH: s32, xSrc: s32, ySrc: s32, srcW: s32, srcH: s32, bits: *void, bmi: *BitmapInfo, usage: u32, rop: u32) -> s32 #foreign GDI32;

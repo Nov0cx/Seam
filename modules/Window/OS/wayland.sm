@@ -1,0 +1,766 @@
+// Wayland backend for Linux, loaded via dlopen("libwayland-client.so.0") and optional
+// dlopen("libxkbcommon.so.0") for layout-aware keymaps (zlib license, see LICENSE-ZLIB).
+
+WaylandState :: struct {
+    Display:     *void;
+    Registry:    *void;
+    Compositor:  *void;
+    Shm:         *void;
+    XdgWmBase:   *void;
+    Seat:        *void;
+    Keyboard:    *void;
+    Pointer:     *void;
+    Surface:     *void;
+    XdgSurface:  *void;
+    XdgToplevel: *void;
+    Configured:  bool;
+    Mods:        ModFlags;
+    XkbContext:  *void;
+    XkbKeymap:   *void;
+    XkbState:    *void;
+    ShmFd:       s32;
+    ShmData:     *u8;
+    ShmSize:     u64;
+    ShmPool:     *void;
+    ShmBuffer:   *void;
+    ShmWidth:    s32;
+    ShmHeight:   s32;
+}
+
+wlOpen :: (w: *Window, desc: WindowDesc) -> bool {
+    if !loadWayland()  return false;
+
+    dpy := wl.DisplayConnect(null);
+    if dpy == null  return false;
+
+    w.WL.Display = dpy;
+    w.WL.ShmFd = -1;
+
+    if loadXkb() {
+        w.WL.XkbContext = xkb.ContextNew(0);
+    }
+
+    // wl_display_get_registry (opcode 1, returns new_id wl_registry)
+    regArgs := [1] WlArgument.{ .{ O = null } };
+    reg := wl.ProxyMarshalArrayFlags(dpy, 1, wl.RegistryInterface, wl.ProxyGetVersion(dpy), 0, regArgs.Data);
+    if reg == null {
+        wlClose(w);
+        return false;
+    }
+    w.WL.Registry = reg;
+    wl.ProxyAddListener(reg, *registryListener, w);
+    wl.DisplayRoundtrip(dpy);
+
+    if w.WL.Compositor == null || w.WL.XdgWmBase == null {
+        wlClose(w);
+        return false;
+    }
+
+    wl.ProxyAddListener(w.WL.XdgWmBase, *wmBaseListener, w);
+
+    // wl_compositor_create_surface (opcode 0)
+    surfArgs := [1] WlArgument.{ .{ O = null } };
+    surf := wl.ProxyMarshalArrayFlags(w.WL.Compositor, 0, wl.SurfaceInterface, wl.ProxyGetVersion(w.WL.Compositor), 0, surfArgs.Data);
+    if surf == null {
+        wlClose(w);
+        return false;
+    }
+    w.WL.Surface = surf;
+
+    // xdg_wm_base_get_xdg_surface (opcode 2)
+    xdgSurfArgs := [2] WlArgument.{ .{ O = null }, .{ O = surf } };
+    xdgSurf := wl.ProxyMarshalArrayFlags(w.WL.XdgWmBase, 2, *xdgSurfaceInterface, wl.ProxyGetVersion(w.WL.XdgWmBase), 0, xdgSurfArgs.Data);
+    if xdgSurf == null {
+        wlClose(w);
+        return false;
+    }
+    w.WL.XdgSurface = xdgSurf;
+    wl.ProxyAddListener(xdgSurf, *surfaceListener, w);
+
+    // xdg_surface_get_toplevel (opcode 1)
+    topArgs := [1] WlArgument.{ .{ O = null } };
+    toplevel := wl.ProxyMarshalArrayFlags(xdgSurf, 1, *xdgToplevelInterface, wl.ProxyGetVersion(xdgSurf), 0, topArgs.Data);
+    if toplevel == null {
+        wlClose(w);
+        return false;
+    }
+    w.WL.XdgToplevel = toplevel;
+    wl.ProxyAddListener(toplevel, *toplevelListener, w);
+
+    wlSetTitle(w, desc.Title);
+
+    // wl_surface_commit (opcode 6)
+    wl.ProxyMarshalArrayFlags(surf, 6, null, wl.ProxyGetVersion(surf), 0, null);
+    wl.DisplayRoundtrip(dpy);
+    return true;
+}
+
+wlClose :: (w: *Window) {
+    wlReleaseShm(w);
+    if w.WL.XkbState != null && xkb.StateUnref != null      xkb.StateUnref(w.WL.XkbState);
+    if w.WL.XkbKeymap != null && xkb.KeymapUnref != null    xkb.KeymapUnref(w.WL.XkbKeymap);
+    if w.WL.XkbContext != null && xkb.ContextUnref != null  xkb.ContextUnref(w.WL.XkbContext);
+    if w.WL.XdgToplevel != null  wl.ProxyDestroy(w.WL.XdgToplevel);
+    if w.WL.XdgSurface != null   wl.ProxyDestroy(w.WL.XdgSurface);
+    if w.WL.Surface != null      wl.ProxyDestroy(w.WL.Surface);
+    if w.WL.Keyboard != null     wl.ProxyDestroy(w.WL.Keyboard);
+    if w.WL.Pointer != null      wl.ProxyDestroy(w.WL.Pointer);
+    if w.WL.Seat != null         wl.ProxyDestroy(w.WL.Seat);
+    if w.WL.XdgWmBase != null    wl.ProxyDestroy(w.WL.XdgWmBase);
+    if w.WL.Shm != null          wl.ProxyDestroy(w.WL.Shm);
+    if w.WL.Compositor != null   wl.ProxyDestroy(w.WL.Compositor);
+    if w.WL.Registry != null     wl.ProxyDestroy(w.WL.Registry);
+    if w.WL.Display != null      wl.DisplayDisconnect(w.WL.Display);
+    w.WL = WaylandState.{};
+    w.WL.ShmFd = -1;
+}
+
+wlPoll :: (w: *Window) {
+    if w.WL.Display == null  return;
+    wl.DisplayDispatchPending(w.WL.Display);
+    wl.DisplayFlush(w.WL.Display);
+}
+
+wlWait :: (w: *Window) -> bool {
+    if w.WL.Display == null  return false;
+    return wl.DisplayDispatch(w.WL.Display) >= 0;
+}
+
+wlSetTitle :: (w: *Window, title: string) {
+    if w.WL.XdgToplevel == null  return;
+    mark := tempMark();
+    defer tempRewind(mark);
+    // xdg_toplevel_set_title (opcode 2)
+    titleArgs := [1] WlArgument.{ .{ S = tempCString(title) } };
+    wl.ProxyMarshalArrayFlags(w.WL.XdgToplevel, 2, null, wl.ProxyGetVersion(w.WL.XdgToplevel), 0, titleArgs.Data);
+    if w.WL.Display != null  wl.DisplayFlush(w.WL.Display);
+}
+
+wlSetSize :: (w: *Window, width: s32, height: s32) {
+    w.Width = width;
+    w.Height = height;
+}
+
+wlScancodeName :: (w: *Window, scancode: Scancode, allocator: Allocator) -> string {
+    evdev := scancodeToEvdev(scancode);
+    if evdev == 0  return "";
+    if w.WL.XkbState != null && xkb.StateKeyGetOneSym != null {
+        ks := cast(u64) xkb.StateKeyGetOneSym(w.WL.XkbState, evdev + 8);
+        cp := keysymToUnicode(ks);
+        if cp >= 0x20 && cp != 0x7F  return encodeCodepointAlloc(cp, allocator);
+        if xkb.KeysymGetName != null {
+            buf: [64] u8;
+            n := xkb.KeysymGetName(cast(u32) ks, buf.Data, 64);
+            if n > 0 {
+                out := newArray(cast(s64) n, u8, allocator);
+                copyBytes(out.Data, buf.Data, cast(s64) n);
+                return cast(string) out;
+            }
+        }
+    }
+    return "";
+}
+
+wlPresentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool {
+    if w.WL.Shm == null || w.WL.Surface == null  return false;
+
+    stride := width * 4;
+    byteSize := cast(u64) stride * cast(u64) height;
+
+    if w.WL.ShmBuffer == null || w.WL.ShmWidth != width || w.WL.ShmHeight != height {
+        wlReleaseShm(w);
+        fd := memfd_create("seam-wl-shm".Data, MFD_CLOEXEC);
+        if fd < 0  return false;
+        if ftruncate(fd, cast(s64) byteSize) != 0 {
+            cClose(fd);
+            return false;
+        }
+        mem := cMmap(null, byteSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if cast(s64) cast(u64) mem == -1 {
+            cClose(fd);
+            return false;
+        }
+        // wl_shm_create_pool (opcode 0)
+        poolArgs := [3] WlArgument.{ .{ O = null }, .{ H = fd }, .{ I = cast(s32) byteSize } };
+        pool := wl.ProxyMarshalArrayFlags(w.WL.Shm, 0, wl.ShmPoolInterface, wl.ProxyGetVersion(w.WL.Shm), 0, poolArgs.Data);
+        if pool == null {
+            cMunmap(mem, byteSize);
+            cClose(fd);
+            return false;
+        }
+        // wl_shm_pool_create_buffer (opcode 0), format WL_SHM_FORMAT_XRGB8888 = 1
+        bufArgs := [6] WlArgument.{
+            .{ O = null },
+            .{ I = 0 },
+            .{ I = width },
+            .{ I = height },
+            .{ I = stride },
+            .{ U = 1 },
+        };
+        buf := wl.ProxyMarshalArrayFlags(pool, 0, wl.BufferInterface, wl.ProxyGetVersion(pool), 0, bufArgs.Data);
+        if buf == null {
+            wl.ProxyDestroy(pool);
+            cMunmap(mem, byteSize);
+            cClose(fd);
+            return false;
+        }
+        w.WL.ShmFd = fd;
+        w.WL.ShmData = cast(*u8) mem;
+        w.WL.ShmSize = byteSize;
+        w.WL.ShmPool = pool;
+        w.WL.ShmBuffer = buf;
+        w.WL.ShmWidth = width;
+        w.WL.ShmHeight = height;
+    }
+
+    copyBytes(w.WL.ShmData, cast(*u8) pixels.Data, cast(s64) byteSize);
+    // wl_surface_attach (opcode 1)
+    attachArgs := [3] WlArgument.{ .{ O = w.WL.ShmBuffer }, .{ I = 0 }, .{ I = 0 } };
+    wl.ProxyMarshalArrayFlags(w.WL.Surface, 1, null, wl.ProxyGetVersion(w.WL.Surface), 0, attachArgs.Data);
+    // wl_surface_damage (opcode 2)
+    dmgArgs := [4] WlArgument.{ .{ I = 0 }, .{ I = 0 }, .{ I = width }, .{ I = height } };
+    wl.ProxyMarshalArrayFlags(w.WL.Surface, 2, null, wl.ProxyGetVersion(w.WL.Surface), 0, dmgArgs.Data);
+    // wl_surface_commit (opcode 6)
+    wl.ProxyMarshalArrayFlags(w.WL.Surface, 6, null, wl.ProxyGetVersion(w.WL.Surface), 0, null);
+    wl.DisplayFlush(w.WL.Display);
+    return true;
+}
+
+#scope_file
+
+wlReleaseShm :: (w: *Window) {
+    if w.WL.ShmBuffer != null  wl.ProxyDestroy(w.WL.ShmBuffer);
+    if w.WL.ShmPool != null    wl.ProxyDestroy(w.WL.ShmPool);
+    if w.WL.ShmData != null    cMunmap(w.WL.ShmData, w.WL.ShmSize);
+    if w.WL.ShmFd >= 0         cClose(w.WL.ShmFd);
+    w.WL.ShmBuffer = null;
+    w.WL.ShmPool = null;
+    w.WL.ShmData = null;
+    w.WL.ShmSize = 0;
+    w.WL.ShmFd = -1;
+    w.WL.ShmWidth = 0;
+    w.WL.ShmHeight = 0;
+}
+
+// Linux libc helpers for Wayland shm and keymap mmap
+MFD_CLOEXEC : u32 : 1;
+PROT_READ   : s32 : 1;
+PROT_WRITE  : s32 : 2;
+MAP_SHARED  : s32 : 1;
+MAP_PRIVATE : s32 : 2;
+
+memfd_create :: (name: *u8, flags: u32) -> s32 #foreign LIBC;
+ftruncate    :: (fd: s32, length: s64) -> s32 #foreign LIBC;
+cClose       :: (fd: s32) -> s32 #foreign LIBC "close";
+cMmap        :: (addr: *void, len: u64, prot: s32, flags: s32, fd: s32, off: s64) -> *void #foreign LIBC "mmap";
+cMunmap      :: (addr: *void, len: u64) -> s32 #foreign LIBC "munmap";
+
+WlMessage :: struct #c_layout {
+    Name:      *u8;
+    Signature: *u8;
+    Types:     **WlInterface;
+}
+
+WlInterface :: struct #c_layout {
+    Name:        *u8;
+    Version:     s32;
+    MethodCount: s32;
+    Methods:     *WlMessage;
+    EventCount:  s32;
+    Events:      *WlMessage;
+}
+
+WlArray :: struct #c_layout {
+    Size:  u64;
+    Alloc: u64;
+    Data:  *void;
+}
+
+WlArgument :: union {
+    I: s32;
+    U: u32;
+    S: *u8;
+    O: *void;
+    N: u32;
+    H: s32;
+}
+
+// Minimal xdg-shell protocol descriptors (stable xdg_wm_base v1)
+xdgNullTypes: [4] *WlInterface;
+
+xdgWmBaseRequests: [4] WlMessage;
+xdgWmBaseEvents:   [1] WlMessage;
+xdgWmBaseInterface: WlInterface;
+
+xdgSurfaceRequests: [5] WlMessage;
+xdgSurfaceEvents:   [1] WlMessage;
+xdgSurfaceInterface: WlInterface;
+
+xdgToplevelRequests: [14] WlMessage;
+xdgToplevelEvents:   [2] WlMessage;
+xdgToplevelInterface: WlInterface;
+
+xdgSurfaceArgTypes:  [2] *WlInterface;
+xdgToplevelArgTypes: [1] *WlInterface;
+
+initXdgInterfaces :: () {
+    xdgSurfaceArgTypes[0] = *xdgSurfaceInterface;
+    xdgSurfaceArgTypes[1] = wl.SurfaceInterface;
+    xdgToplevelArgTypes[0] = *xdgToplevelInterface;
+
+    xdgWmBaseRequests[0] = .{ Name = "destroy".Data,            Signature = "".Data,   Types = xdgNullTypes.Data };
+    xdgWmBaseRequests[1] = .{ Name = "create_positioner".Data,  Signature = "n".Data,  Types = xdgNullTypes.Data };
+    xdgWmBaseRequests[2] = .{ Name = "get_xdg_surface".Data,    Signature = "no".Data, Types = xdgSurfaceArgTypes.Data };
+    xdgWmBaseRequests[3] = .{ Name = "pong".Data,               Signature = "u".Data,  Types = xdgNullTypes.Data };
+    xdgWmBaseEvents[0]   = .{ Name = "ping".Data,               Signature = "u".Data,  Types = xdgNullTypes.Data };
+    xdgWmBaseInterface   = .{ Name = "xdg_wm_base".Data, Version = 1, MethodCount = 4, Methods = xdgWmBaseRequests.Data, EventCount = 1, Events = xdgWmBaseEvents.Data };
+
+    xdgSurfaceRequests[0] = .{ Name = "destroy".Data,             Signature = "".Data,     Types = xdgNullTypes.Data };
+    xdgSurfaceRequests[1] = .{ Name = "get_toplevel".Data,        Signature = "n".Data,    Types = xdgToplevelArgTypes.Data };
+    xdgSurfaceRequests[2] = .{ Name = "get_popup".Data,           Signature = "n?oo".Data, Types = xdgNullTypes.Data };
+    xdgSurfaceRequests[3] = .{ Name = "set_window_geometry".Data, Signature = "iiii".Data, Types = xdgNullTypes.Data };
+    xdgSurfaceRequests[4] = .{ Name = "ack_configure".Data,       Signature = "u".Data,    Types = xdgNullTypes.Data };
+    xdgSurfaceEvents[0]   = .{ Name = "configure".Data,           Signature = "u".Data,    Types = xdgNullTypes.Data };
+    xdgSurfaceInterface   = .{ Name = "xdg_surface".Data, Version = 1, MethodCount = 5, Methods = xdgSurfaceRequests.Data, EventCount = 1, Events = xdgSurfaceEvents.Data };
+
+    xdgToplevelRequests[0]  = .{ Name = "destroy".Data,         Signature = "".Data,   Types = xdgNullTypes.Data };
+    xdgToplevelRequests[1]  = .{ Name = "set_parent".Data,      Signature = "?o".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[2]  = .{ Name = "set_title".Data,       Signature = "s".Data,  Types = xdgNullTypes.Data };
+    xdgToplevelRequests[3]  = .{ Name = "set_app_id".Data,      Signature = "s".Data,  Types = xdgNullTypes.Data };
+    xdgToplevelRequests[4]  = .{ Name = "show_window_menu".Data, Signature = "ouii".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[5]  = .{ Name = "move".Data,            Signature = "ou".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[6]  = .{ Name = "resize".Data,          Signature = "ouu".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[7]  = .{ Name = "set_max_size".Data,    Signature = "ii".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[8]  = .{ Name = "set_min_size".Data,    Signature = "ii".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[9]  = .{ Name = "set_maximized".Data,   Signature = "".Data,   Types = xdgNullTypes.Data };
+    xdgToplevelRequests[10] = .{ Name = "unset_maximized".Data, Signature = "".Data,   Types = xdgNullTypes.Data };
+    xdgToplevelRequests[11] = .{ Name = "set_fullscreen".Data,  Signature = "?o".Data, Types = xdgNullTypes.Data };
+    xdgToplevelRequests[12] = .{ Name = "unset_fullscreen".Data, Signature = "".Data,  Types = xdgNullTypes.Data };
+    xdgToplevelRequests[13] = .{ Name = "set_minimized".Data,   Signature = "".Data,   Types = xdgNullTypes.Data };
+    xdgToplevelEvents[0]    = .{ Name = "configure".Data,       Signature = "iia".Data, Types = xdgNullTypes.Data };
+    xdgToplevelEvents[1]    = .{ Name = "close".Data,           Signature = "".Data,   Types = xdgNullTypes.Data };
+    xdgToplevelInterface    = .{ Name = "xdg_toplevel".Data, Version = 1, MethodCount = 14, Methods = xdgToplevelRequests.Data, EventCount = 2, Events = xdgToplevelEvents.Data };
+}
+
+// Listener tables
+WlRegistryListener :: struct #c_layout {
+    Global:       #type (data: *void, reg: *void, name: u32, iface: *u8, version: u32) #c_call;
+    GlobalRemove: #type (data: *void, reg: *void, name: u32) #c_call;
+}
+
+XdgWmBaseListener :: struct #c_layout {
+    Ping: #type (data: *void, wmBase: *void, serial: u32) #c_call;
+}
+
+XdgSurfaceListener :: struct #c_layout {
+    Configure: #type (data: *void, xdgSurf: *void, serial: u32) #c_call;
+}
+
+XdgToplevelListener :: struct #c_layout {
+    Configure: #type (data: *void, toplevel: *void, width: s32, height: s32, states: *WlArray) #c_call;
+    Close:     #type (data: *void, toplevel: *void) #c_call;
+}
+
+WlSeatListener :: struct #c_layout {
+    Capabilities: #type (data: *void, seat: *void, caps: u32) #c_call;
+    Name:         #type (data: *void, seat: *void, name: *u8) #c_call;
+}
+
+WlKeyboardListener :: struct #c_layout {
+    Keymap:     #type (data: *void, kbd: *void, format: u32, fd: s32, size: u32) #c_call;
+    Enter:      #type (data: *void, kbd: *void, serial: u32, surf: *void, keys: *WlArray) #c_call;
+    Leave:      #type (data: *void, kbd: *void, serial: u32, surf: *void) #c_call;
+    Key:        #type (data: *void, kbd: *void, serial: u32, time: u32, key: u32, state: u32) #c_call;
+    Modifiers:  #type (data: *void, kbd: *void, serial: u32, depressed: u32, latched: u32, locked: u32, group: u32) #c_call;
+    RepeatInfo: #type (data: *void, kbd: *void, rate: s32, delay: s32) #c_call;
+}
+
+WlPointerListener :: struct #c_layout {
+    Enter:  #type (data: *void, ptr: *void, serial: u32, surf: *void, sx: s32, sy: s32) #c_call;
+    Leave:  #type (data: *void, ptr: *void, serial: u32, surf: *void) #c_call;
+    Motion: #type (data: *void, ptr: *void, time: u32, sx: s32, sy: s32) #c_call;
+    Button: #type (data: *void, ptr: *void, serial: u32, time: u32, button: u32, state: u32) #c_call;
+    Axis:   #type (data: *void, ptr: *void, time: u32, axis: u32, value: s32) #c_call;
+}
+
+registryListener := WlRegistryListener.{ Global = onWlGlobal, GlobalRemove = onWlGlobalRemove };
+wmBaseListener   := XdgWmBaseListener.{ Ping = onXdgPing };
+surfaceListener  := XdgSurfaceListener.{ Configure = onXdgSurfaceConfigure };
+toplevelListener := XdgToplevelListener.{ Configure = onXdgToplevelConfigure, Close = onXdgToplevelClose };
+seatListener     := WlSeatListener.{ Capabilities = onWlSeatCaps, Name = onWlSeatName };
+keyboardListener := WlKeyboardListener.{ Keymap = onWlKeymap, Enter = onWlKbdEnter, Leave = onWlKbdLeave, Key = onWlKey, Modifiers = onWlMods, RepeatInfo = onWlRepeatInfo };
+pointerListener  := WlPointerListener.{ Enter = onWlPtrEnter, Leave = onWlPtrLeave, Motion = onWlPtrMotion, Button = onWlPtrButton, Axis = onWlPtrAxis };
+
+cstrEq :: (a: *u8, b: string) -> bool {
+    if a == null  return false;
+    for i: 0..<b.Count {
+        if a[i] != b[i]  return false;
+    }
+    return a[b.Count] == 0;
+}
+
+wlBindGlobal :: (reg: *void, name: u32, iface: *WlInterface, ver: u32) -> *void {
+    args := [4] WlArgument.{ .{ U = name }, .{ S = iface.Name }, .{ U = ver }, .{ O = null } };
+    return wl.ProxyMarshalArrayFlags(reg, 0, iface, ver, 0, args.Data);
+}
+
+onWlGlobal :: (data: *void, reg: *void, name: u32, iface: *u8, version: u32) #c_call {
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        if cstrEq(iface, "wl_compositor") {
+            ver: u32 = ifx version > 4 then 4 else version;
+            w.WL.Compositor = wlBindGlobal(reg, name, wl.CompositorInterface, ver);
+        } else if cstrEq(iface, "wl_shm") {
+            w.WL.Shm = wlBindGlobal(reg, name, wl.ShmInterface, 1);
+        } else if cstrEq(iface, "xdg_wm_base") {
+            w.WL.XdgWmBase = wlBindGlobal(reg, name, *xdgWmBaseInterface, 1);
+        } else if cstrEq(iface, "wl_seat") {
+            w.WL.Seat = wlBindGlobal(reg, name, wl.SeatInterface, 1);
+            if w.WL.Seat != null  wl.ProxyAddListener(w.WL.Seat, *seatListener, w);
+        }
+    }
+}
+
+onWlGlobalRemove :: (data: *void, reg: *void, name: u32) #c_call {
+    _ = data; _ = reg; _ = name;
+}
+
+onXdgPing :: (data: *void, wmBase: *void, serial: u32) #c_call {
+    _ = data;
+    // xdg_wm_base_pong (opcode 3)
+    args := [1] WlArgument.{ .{ U = serial } };
+    wl.ProxyMarshalArrayFlags(wmBase, 3, null, wl.ProxyGetVersion(wmBase), 0, args.Data);
+}
+
+onXdgSurfaceConfigure :: (data: *void, xdgSurf: *void, serial: u32) #c_call {
+    w := cast(*Window) data;
+    // xdg_surface_ack_configure (opcode 4)
+    args := [1] WlArgument.{ .{ U = serial } };
+    wl.ProxyMarshalArrayFlags(xdgSurf, 4, null, wl.ProxyGetVersion(xdgSurf), 0, args.Data);
+    w.WL.Configured = true;
+}
+
+onXdgToplevelConfigure :: (data: *void, toplevel: *void, width: s32, height: s32, states: *WlArray) #c_call {
+    _ = toplevel; _ = states;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        if width > 0 && height > 0 && (width != w.Width || height != w.Height) {
+            w.Width = width;
+            w.Height = height;
+            ev: Event;
+            ev.Kind = .Resized;
+            ev.Resize = .{ Width = width, Height = height };
+            enqueue(w, ev);
+        }
+    }
+}
+
+onXdgToplevelClose :: (data: *void, toplevel: *void) #c_call {
+    _ = toplevel;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        ev: Event;
+        ev.Kind = .CloseRequested;
+        enqueue(w, ev);
+    }
+}
+
+onWlSeatCaps :: (data: *void, seat: *void, caps: u32) #c_call {
+    w := cast(*Window) data;
+    // WL_SEAT_CAPABILITY_POINTER = 1, WL_SEAT_CAPABILITY_KEYBOARD = 2
+    if (caps & 1) != 0 && w.WL.Pointer == null {
+        args := [1] WlArgument.{ .{ O = null } };
+        w.WL.Pointer = wl.ProxyMarshalArrayFlags(seat, 0, wl.PointerInterface, wl.ProxyGetVersion(seat), 0, args.Data);
+        if w.WL.Pointer != null  wl.ProxyAddListener(w.WL.Pointer, *pointerListener, w);
+    }
+    if (caps & 2) != 0 && w.WL.Keyboard == null {
+        args := [1] WlArgument.{ .{ O = null } };
+        w.WL.Keyboard = wl.ProxyMarshalArrayFlags(seat, 1, wl.KeyboardInterface, wl.ProxyGetVersion(seat), 0, args.Data);
+        if w.WL.Keyboard != null  wl.ProxyAddListener(w.WL.Keyboard, *keyboardListener, w);
+    }
+}
+
+onWlSeatName :: (data: *void, seat: *void, name: *u8) #c_call {
+    _ = data; _ = seat; _ = name;
+}
+
+onWlKeymap :: (data: *void, kbd: *void, format: u32, fd: s32, size: u32) #c_call {
+    _ = kbd;
+    w := cast(*Window) data;
+    // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 = 1
+    if format == 1 && w.WL.XkbContext != null && xkb.KeymapNewFromString != null && size > 0 {
+        mem := cMmap(null, cast(u64) size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if cast(s64) cast(u64) mem != -1 {
+            if w.WL.XkbState != null  xkb.StateUnref(w.WL.XkbState);
+            if w.WL.XkbKeymap != null xkb.KeymapUnref(w.WL.XkbKeymap);
+            w.WL.XkbKeymap = xkb.KeymapNewFromString(w.WL.XkbContext, cast(*u8) mem, 1, 0);
+            if w.WL.XkbKeymap != null  w.WL.XkbState = xkb.StateNew(w.WL.XkbKeymap);
+            cMunmap(mem, cast(u64) size);
+        }
+    }
+    cClose(fd);
+}
+
+onWlKbdEnter :: (data: *void, kbd: *void, serial: u32, surf: *void, keys: *WlArray) #c_call {
+    _ = kbd; _ = serial; _ = surf; _ = keys;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        ev: Event;
+        ev.Kind = .FocusChanged;
+        ev.Focus = .{ Focused = true };
+        enqueue(w, ev);
+    }
+}
+
+onWlKbdLeave :: (data: *void, kbd: *void, serial: u32, surf: *void) #c_call {
+    _ = kbd; _ = serial; _ = surf;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        ev: Event;
+        ev.Kind = .FocusChanged;
+        ev.Focus = .{ Focused = false };
+        enqueue(w, ev);
+    }
+}
+
+onWlKey :: (data: *void, kbd: *void, serial: u32, time: u32, key: u32, state: u32) #c_call {
+    _ = kbd; _ = serial; _ = time;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        sc := evdevToScancode(key);
+        ks: u64 = 0;
+        logicalChar: u32 = 0;
+        textCp: u32 = 0;
+
+        if w.WL.XkbState != null && xkb.StateKeyGetOneSym != null {
+            ks = cast(u64) xkb.StateKeyGetOneSym(w.WL.XkbState, key + 8);
+            logicalChar = keysymToUnicode(ks);
+            if state == 1 && xkb.StateKeyGetUtf32 != null {
+                textCp = xkb.StateKeyGetUtf32(w.WL.XkbState, key + 8);
+            }
+        }
+
+        ev: Event;
+        ev.Kind = ifx state == 1 then .KeyDown else .KeyUp;
+        ev.Key = .{
+            Scancode = sc,
+            Key = keysymToKey(ks),
+            LogicalChar = logicalChar,
+            Mods = w.WL.Mods,
+        };
+        enqueue(w, ev);
+
+        if state == 1 && textCp >= 0x20 && textCp != 0x7F && (w.WL.Mods & (.Ctrl | .Alt | .Super)) == 0 {
+            tev: Event;
+            tev.Kind = .TextInput;
+            tev.Text = .{ Codepoint = textCp };
+            enqueue(w, tev);
+        }
+    }
+}
+
+onWlMods :: (data: *void, kbd: *void, serial: u32, depressed: u32, latched: u32, locked: u32, group: u32) #c_call {
+    _ = kbd; _ = serial;
+    w := cast(*Window) data;
+    if w.WL.XkbState != null && xkb.StateUpdateMask != null {
+        xkb.StateUpdateMask(w.WL.XkbState, depressed, latched, locked, 0, 0, group);
+        mods: ModFlags;
+        if xkb.StateModNameIsActive != null {
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Control".Data, 1) > 0  mods |= .Ctrl;
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Shift".Data, 1) > 0    mods |= .Shift;
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Mod1".Data, 1) > 0     mods |= .Alt;
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Mod4".Data, 1) > 0     mods |= .Super;
+        }
+        w.WL.Mods = mods;
+    }
+}
+
+onWlRepeatInfo :: (data: *void, kbd: *void, rate: s32, delay: s32) #c_call {
+    _ = data; _ = kbd; _ = rate; _ = delay;
+}
+
+onWlPtrEnter :: (data: *void, ptr: *void, serial: u32, surf: *void, sx: s32, sy: s32) #c_call {
+    _ = ptr; _ = serial; _ = surf;
+    w := cast(*Window) data;
+    w.LastMouseX = sx >> 8;
+    w.LastMouseY = sy >> 8;
+    w.HasMousePos = true;
+}
+
+onWlPtrLeave :: (data: *void, ptr: *void, serial: u32, surf: *void) #c_call {
+    _ = data; _ = ptr; _ = serial; _ = surf;
+}
+
+onWlPtrMotion :: (data: *void, ptr: *void, time: u32, sx: s32, sy: s32) #c_call {
+    _ = ptr; _ = time;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        x := sx >> 8;
+        y := sy >> 8;
+        dx: s32 = 0;
+        dy: s32 = 0;
+        if w.HasMousePos {
+            dx = x - w.LastMouseX;
+            dy = y - w.LastMouseY;
+        }
+        w.LastMouseX = x;
+        w.LastMouseY = y;
+        w.HasMousePos = true;
+        ev: Event;
+        ev.Kind = .MouseMove;
+        ev.MouseMove = .{ X = x, Y = y, DX = dx, DY = dy };
+        enqueue(w, ev);
+    }
+}
+
+onWlPtrButton :: (data: *void, ptr: *void, serial: u32, time: u32, button: u32, state: u32) #c_call {
+    _ = ptr; _ = serial; _ = time;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        btn: MouseButton = .Left;
+        ok := true;
+        // Linux input-event-codes.h BTN_LEFT..BTN_EXTRA
+        if button == {
+            case 0x110; btn = .Left;
+            case 0x111; btn = .Right;
+            case 0x112; btn = .Middle;
+            case 0x113; btn = .X1;
+            case 0x114; btn = .X2;
+            case;       ok = false;
+        }
+        if ok {
+            ev: Event;
+            ev.Kind = ifx state == 1 then .MouseDown else .MouseUp;
+            ev.MouseButton = .{ Button = btn, Mods = w.WL.Mods, X = w.LastMouseX, Y = w.LastMouseY };
+            enqueue(w, ev);
+        }
+    }
+}
+
+onWlPtrAxis :: (data: *void, ptr: *void, time: u32, axis: u32, value: s32) #c_call {
+    _ = ptr; _ = time;
+    ctx: Context;
+    push_context ctx {
+        w := cast(*Window) data;
+        delta := -(cast(f32) value / 256.0) / 10.0;
+        ev: Event;
+        ev.Kind = .MouseWheel;
+        if axis == 0 {
+            ev.MouseWheel = .{ DeltaX = 0, DeltaY = delta, Mods = w.WL.Mods };
+        } else {
+            ev.MouseWheel = .{ DeltaX = delta, DeltaY = 0, Mods = w.WL.Mods };
+        }
+        enqueue(w, ev);
+    }
+}
+
+WaylandProcs :: struct {
+    Loaded:                 bool;
+    Handle:                 *void;
+    DisplayConnect:         #type (name: *u8) -> *void #c_call;
+    DisplayDisconnect:      #type (dpy: *void) #c_call;
+    DisplayFlush:           #type (dpy: *void) -> s32 #c_call;
+    DisplayRoundtrip:       #type (dpy: *void) -> s32 #c_call;
+    DisplayDispatch:        #type (dpy: *void) -> s32 #c_call;
+    DisplayDispatchPending: #type (dpy: *void) -> s32 #c_call;
+    ProxyDestroy:           #type (proxy: *void) #c_call;
+    ProxyGetVersion:        #type (proxy: *void) -> u32 #c_call;
+    ProxyAddListener:       #type (proxy: *void, impl: *void, data: *void) -> s32 #c_call;
+    ProxyMarshalArrayFlags: #type (proxy: *void, opcode: u32, iface: *WlInterface, version: u32, flags: u32, args: *WlArgument) -> *void #c_call;
+    RegistryInterface:      *WlInterface;
+    CompositorInterface:    *WlInterface;
+    SurfaceInterface:       *WlInterface;
+    ShmInterface:           *WlInterface;
+    ShmPoolInterface:       *WlInterface;
+    BufferInterface:        *WlInterface;
+    SeatInterface:          *WlInterface;
+    KeyboardInterface:      *WlInterface;
+    PointerInterface:       *WlInterface;
+}
+
+XkbProcs :: struct {
+    Loaded:               bool;
+    Handle:               *void;
+    ContextNew:           #type (flags: u32) -> *void #c_call;
+    ContextUnref:         #type (ctx: *void) #c_call;
+    KeymapNewFromString:  #type (ctx: *void, str: *u8, format: u32, flags: u32) -> *void #c_call;
+    KeymapUnref:          #type (keymap: *void) #c_call;
+    StateNew:             #type (keymap: *void) -> *void #c_call;
+    StateUnref:           #type (state: *void) #c_call;
+    StateUpdateMask:      #type (state: *void, dep: u32, lat: u32, lock: u32, depL: u32, latL: u32, lockL: u32) -> u32 #c_call;
+    StateKeyGetOneSym:    #type (state: *void, key: u32) -> u32 #c_call;
+    StateKeyGetUtf32:     #type (state: *void, key: u32) -> u32 #c_call;
+    StateModNameIsActive: #type (state: *void, name: *u8, type: u32) -> s32 #c_call;
+    KeysymGetName:        #type (ks: u32, buf: *u8, size: u64) -> s32 #c_call;
+}
+
+wl:  WaylandProcs;
+xkb: XkbProcs;
+
+loadWayland :: () -> bool {
+    if wl.Loaded  return wl.Handle != null;
+    wl.Loaded = true;
+    h := dlopen("libwayland-client.so.0".Data, RTLD_LAZY | RTLD_LOCAL);
+    if h == null  h = dlopen("libwayland-client.so".Data, RTLD_LAZY | RTLD_LOCAL);
+    if h == null  return false;
+
+    wl.Handle = h;
+    loadSym(*wl.DisplayConnect,         h, "wl_display_connect");
+    loadSym(*wl.DisplayDisconnect,      h, "wl_display_disconnect");
+    loadSym(*wl.DisplayFlush,           h, "wl_display_flush");
+    loadSym(*wl.DisplayRoundtrip,       h, "wl_display_roundtrip");
+    loadSym(*wl.DisplayDispatch,        h, "wl_display_dispatch");
+    loadSym(*wl.DisplayDispatchPending, h, "wl_display_dispatch_pending");
+    loadSym(*wl.ProxyDestroy,           h, "wl_proxy_destroy");
+    loadSym(*wl.ProxyGetVersion,        h, "wl_proxy_get_version");
+    loadSym(*wl.ProxyAddListener,       h, "wl_proxy_add_listener");
+    loadSym(*wl.ProxyMarshalArrayFlags, h, "wl_proxy_marshal_array_flags");
+
+    wl.RegistryInterface   = cast(*WlInterface) dlsym(h, "wl_registry_interface".Data);
+    wl.CompositorInterface = cast(*WlInterface) dlsym(h, "wl_compositor_interface".Data);
+    wl.SurfaceInterface    = cast(*WlInterface) dlsym(h, "wl_surface_interface".Data);
+    wl.ShmInterface        = cast(*WlInterface) dlsym(h, "wl_shm_interface".Data);
+    wl.ShmPoolInterface    = cast(*WlInterface) dlsym(h, "wl_shm_pool_interface".Data);
+    wl.BufferInterface     = cast(*WlInterface) dlsym(h, "wl_buffer_interface".Data);
+    wl.SeatInterface       = cast(*WlInterface) dlsym(h, "wl_seat_interface".Data);
+    wl.KeyboardInterface   = cast(*WlInterface) dlsym(h, "wl_keyboard_interface".Data);
+    wl.PointerInterface    = cast(*WlInterface) dlsym(h, "wl_pointer_interface".Data);
+
+    if wl.DisplayConnect == null || wl.ProxyMarshalArrayFlags == null || wl.RegistryInterface == null {
+        wl.Handle = null;
+        return false;
+    }
+
+    initXdgInterfaces();
+    return true;
+}
+
+loadXkb :: () -> bool {
+    if xkb.Loaded  return xkb.Handle != null;
+    xkb.Loaded = true;
+    h := dlopen("libxkbcommon.so.0".Data, RTLD_LAZY | RTLD_LOCAL);
+    if h == null  h = dlopen("libxkbcommon.so".Data, RTLD_LAZY | RTLD_LOCAL);
+    if h == null  return false;
+
+    xkb.Handle = h;
+    loadSym(*xkb.ContextNew,           h, "xkb_context_new");
+    loadSym(*xkb.ContextUnref,         h, "xkb_context_unref");
+    loadSym(*xkb.KeymapNewFromString,  h, "xkb_keymap_new_from_string");
+    loadSym(*xkb.KeymapUnref,          h, "xkb_keymap_unref");
+    loadSym(*xkb.StateNew,             h, "xkb_state_new");
+    loadSym(*xkb.StateUnref,           h, "xkb_state_unref");
+    loadSym(*xkb.StateUpdateMask,      h, "xkb_state_update_mask");
+    loadSym(*xkb.StateKeyGetOneSym,    h, "xkb_state_key_get_one_sym");
+    loadSym(*xkb.StateKeyGetUtf32,     h, "xkb_state_key_get_utf32");
+    loadSym(*xkb.StateModNameIsActive, h, "xkb_state_mod_name_is_active");
+    loadSym(*xkb.KeysymGetName,        h, "xkb_keysym_get_name");
+    return xkb.ContextNew != null;
+}
