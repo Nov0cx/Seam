@@ -476,6 +476,20 @@ Changes that did not help (Windows, before the step of 16 KiB was fixed):
 
 The committed memory of `cross` on Windows, for each thread at the end of the workload (a temporary count in the heap; about 4.7 MiB in 47 pages): 1.1 MiB after the bump pointers of the pages (a page on reused slices gets all the committed bytes of the earlier page), 1.1 MiB in local free lists, 0.7 MiB in `ThreadFree` lists, 0.4 MiB retired, 1 MiB live blocks and the segment headers. About 0.9 MiB of the free lists is in pages without live blocks, which stay because each is the last page of its class.
 
+### Arena chunks in the compiler build
+
+With the commit in steps, the compiler build with `native` still used 11 percent (`-jobs 1`) and 10 percent (`-jobs 12`) more peak memory than `platform` on Windows. A count in the heap (temporary, in the build of `tools/bench/heap_compiler.sh`) showed the cause: at the peak, the pages held 605 MiB of blocks in 607 MiB committed, but the program asked for about 120 MiB less. 8,696 blocks of 64 KiB and 32 bytes went into the class of 80 KiB: an arena chunk of 64 KiB took its 32-byte header on top of the chunk size. Now a chunk with its header is `ChunkSize` bytes (`modules/Prelude/Memory/Memory.sm`), so a chunk of a power of two fills a size class. Same host, the median of 5 runs (2026-12-23):
+
+| Build | Windows `platform` | Windows `native` | Linux `platform` | Linux `native` |
+| --- | ---: | ---: | ---: | ---: |
+| `-jobs 1`, time | 3,680 (3,657-3,773) | 3,614 (3,477-3,706) | 5,896 (5,715-6,036) | 5,824 (5,523-6,109) |
+| `-jobs 1`, peak memory | 1,034 | 1,068 | 882 | 862 |
+| `-jobs 12`, time | 1,176 (1,137-1,249) | 1,183 (1,167-1,214) | 2,691 (2,354-3,823) | 2,753 (2,335-3,552) |
+| `-jobs 12`, peak memory | 1,190 | 1,198 | 952 | 922 |
+
+- Windows peak memory of `native` before the change of the arena: 1,153 MiB (`-jobs 1`) and 1,311 MiB (`-jobs 12`); `platform` 1,039 and 1,189.
+- The peak memory of `native` is 3 and 1 percent above `platform` on Windows and below it on Linux. The times are the same.
+
 ## Reproducing
 
 With Thor:
