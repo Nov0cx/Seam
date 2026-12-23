@@ -1,0 +1,131 @@
+// suite: llvm-only
+// Vulkan 1.4 bindings test: types, layouts, bitfields, flags, sType defaults, and dynamic loader.
+
+#import "Core";
+
+vk :: #import "Vulkan";
+
+main :: () {
+    // Version packing and unpacking.
+    v13 := vk.VK_MAKE_API_VERSION(0, 1, 3, 250);
+    assert(vk.VK_API_VERSION_VARIANT(v13) == 0);
+    assert(vk.VK_API_VERSION_MAJOR(v13) == 1);
+    assert(vk.VK_API_VERSION_MINOR(v13) == 3);
+    assert(vk.VK_API_VERSION_PATCH(v13) == 250);
+    assert(vk.VK_API_VERSION_MAJOR(vk.VK_API_VERSION_1_4) == 1);
+    assert(vk.VK_API_VERSION_MINOR(vk.VK_API_VERSION_1_4) == 4);
+    assert(vk.VK_HEADER_VERSION >= 300);
+
+    // Struct sType defaults.
+    appInfo: vk.VkApplicationInfo;
+    instInfo: vk.VkInstanceCreateInfo;
+    devInfo: vk.VkDeviceCreateInfo;
+    bufInfo: vk.VkBufferCreateInfo;
+    renInfo: vk.VkRenderingInfo;
+    winInfo: vk.VkWin32SurfaceCreateInfoKHR;
+    xlibInfo: vk.VkXlibSurfaceCreateInfoKHR;
+    wlInfo: vk.VkWaylandSurfaceCreateInfoKHR;
+
+    assert(appInfo.sType == .VK_STRUCTURE_TYPE_APPLICATION_INFO);
+    assert(instInfo.sType == .VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+    assert(devInfo.sType == .VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+    assert(bufInfo.sType == .VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    assert(renInfo.sType == .VK_STRUCTURE_TYPE_RENDERING_INFO);
+    assert(winInfo.sType == .VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR);
+    assert(xlibInfo.sType == .VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR);
+    assert(wlInfo.sType == .VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR);
+
+    // C ABI struct sizes (matching Vulkan 1.4 C headers on 64-bit).
+    assert(sizeOf(vk.VkClearColorValue) == 16);
+    assert(sizeOf(vk.VkClearValue) == 16);
+    assert(sizeOf(vk.VkAccelerationStructureInstanceKHR) == 64);
+    assert(sizeOf(vk.VkInstanceCreateInfo) == 64);
+    assert(sizeOf(vk.VkBufferCreateInfo) == 56);
+    assert(sizeOf(vk.StdVideoH264SpsFlags) == 4);
+
+    // Bitfield packing in VkAccelerationStructureInstanceKHR.
+    asInst := vk.VkAccelerationStructureInstanceKHR.{
+        instanceCustomIndex = 0x123456,
+        mask = 0xFF,
+        instanceShaderBindingTableRecordOffset = 0x00000A,
+        flags = 0x03,
+        accelerationStructureReference = 0xDEADBEEF,
+    };
+    assert(asInst.instanceCustomIndex == 0x123456);
+    assert(asInst.mask == 0xFF);
+    assert(asInst.instanceShaderBindingTableRecordOffset == 0x00000A);
+    assert(asInst.flags == 0x03);
+    assert(asInst.accelerationStructureReference == 0xDEADBEEF);
+
+    // Union layout in VkClearColorValue.
+    clear := vk.VkClearColorValue.{ float32 = .[1.0, 0.5, 0.25, 1.0] };
+    assert(clear.uint32[0] == 0x3F80_0000);
+
+    // 32-bit and 64-bit enum_flags.
+    qFlags: vk.VkQueueFlags = .VK_QUEUE_GRAPHICS_BIT | .VK_QUEUE_COMPUTE_BIT;
+    assert((qFlags & .VK_QUEUE_GRAPHICS_BIT) != 0);
+    assert((qFlags & .VK_QUEUE_TRANSFER_BIT) == 0);
+
+    aFlags: vk.VkAccessFlags2 = .VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | .VK_ACCESS_2_MEMORY_WRITE_BIT;
+    assert((aFlags & .VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) != 0);
+    assert((cast(u64) aFlags & (cast(u64) 1 << 32)) != 0);
+
+    // Distinct handles and null/zero values.
+    inst: vk.VkInstance = null;
+    buf: vk.VkBuffer = vk.VK_NULL_HANDLE;
+    assert(inst == null);
+    assert(buf == 0);
+
+    // Null-safe loader calls.
+    vk.loadGlobalProcs(null);
+    vk.loadInstanceProcs(null);
+    vk.loadDeviceProcs(null);
+
+    // Exercise the real Vulkan loader if installed on the host.
+    if vk.loadLibrary() {
+        defer vk.unloadLibrary();
+        assert(vk.isLibraryLoaded());
+        assert(vk.vkGetInstanceProcAddr != null);
+        assert(vk.vkCreateInstance != null);
+        assert(vk.vkEnumerateInstanceExtensionProperties != null);
+
+        if vk.vkEnumerateInstanceVersion != null {
+            apiVer: u32 = 0;
+            res := vk.vkEnumerateInstanceVersion(*apiVer);
+            assert(res == .VK_SUCCESS);
+            assert(vk.VK_API_VERSION_MAJOR(apiVer) >= 1);
+        }
+
+        extCount: u32 = 0;
+        extRes := vk.vkEnumerateInstanceExtensionProperties(null, *extCount, null);
+        assert(extRes == .VK_SUCCESS);
+
+        app := vk.VkApplicationInfo.{
+            pApplicationName = "SeamVulkanTest\0".Data,
+            applicationVersion = vk.VK_MAKE_VERSION(1, 0, 0),
+            pEngineName = "Seam\0".Data,
+            engineVersion = vk.VK_MAKE_VERSION(1, 0, 0),
+            apiVersion = vk.VK_API_VERSION_1_0,
+        };
+        ci := vk.VkInstanceCreateInfo.{
+            pApplicationInfo = *app,
+        };
+        instance: vk.VkInstance = null;
+        createRes := vk.vkCreateInstance(*ci, null, *instance);
+        if createRes == .VK_SUCCESS && instance != null {
+            vk.loadInstanceProcs(instance);
+            assert(vk.vkDestroyInstance != null);
+            assert(vk.vkEnumeratePhysicalDevices != null);
+
+            devCount: u32 = 0;
+            _ = vk.vkEnumeratePhysicalDevices(instance, *devCount, null);
+            vk.vkDestroyInstance(instance, null);
+        }
+    }
+
+    print("vulkan ok\n");
+}
+
+/* expected
+vulkan ok
+*/

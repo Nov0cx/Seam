@@ -1,0 +1,143 @@
+// Vulkan 1.4 C API bindings and dynamic loader (zlib license, see LICENSE-ZLIB).
+// Generated from Khronos vk.xml and video.xml via tools/gen_vulkan.py.
+//
+// Usage:
+//   vk :: #import "Vulkan";
+//   if !vk.loadLibrary()  return;
+//   defer vk.unloadLibrary();
+//   ...
+//   vk.vkCreateInstance(*createInfo, null, *instance);
+//   vk.loadInstanceProcs(instance);
+//   ...
+//   vk.vkCreateDevice(physDev, *deviceInfo, null, *device);
+//   vk.loadDeviceProcs(device);
+
+#load "constants.sm";
+#load "handles.sm";
+#load "enums.sm";
+#load "video.sm";
+#load "structs.sm";
+#load "commands.sm";
+
+// Version packing and unpacking helpers (matching Vulkan C macros).
+VK_MAKE_API_VERSION :: (variant: u32, major: u32, minor: u32, patch: u32) -> u32 #force_inline {
+    return (variant << 29) | (major << 22) | (minor << 12) | patch;
+}
+
+VK_API_VERSION_VARIANT :: (version: u32) -> u32 #force_inline {
+    return version >> 29;
+}
+
+VK_API_VERSION_MAJOR :: (version: u32) -> u32 #force_inline {
+    return (version >> 22) & 0x7F;
+}
+
+VK_API_VERSION_MINOR :: (version: u32) -> u32 #force_inline {
+    return (version >> 12) & 0x3FF;
+}
+
+VK_API_VERSION_PATCH :: (version: u32) -> u32 #force_inline {
+    return version & 0xFFF;
+}
+
+VK_MAKE_VERSION :: (major: u32, minor: u32, patch: u32) -> u32 #force_inline {
+    return (major << 22) | (minor << 12) | patch;
+}
+
+VK_VERSION_MAJOR :: (version: u32) -> u32 #force_inline {
+    return version >> 22;
+}
+
+VK_VERSION_MINOR :: (version: u32) -> u32 #force_inline {
+    return (version >> 12) & 0x3FF;
+}
+
+VK_VERSION_PATCH :: (version: u32) -> u32 #force_inline {
+    return version & 0xFFF;
+}
+
+VK_MAKE_VIDEO_STD_VERSION :: (major: u32, minor: u32, patch: u32) -> u32 #force_inline {
+    return (major << 22) | (minor << 12) | patch;
+}
+
+// Load the platform Vulkan loader library at runtime and resolve global commands.
+// Returns false if no Vulkan loader library is installed.
+loadLibrary :: () -> bool {
+    if vkLibraryHandle != null  return true;
+
+    #if OS == .Windows {
+        h := LoadLibraryA("vulkan-1.dll\0".Data);
+        if h == null  return false;
+        raw := GetProcAddress(h, "vkGetInstanceProcAddr\0".Data);
+        if raw == null {
+            FreeLibrary(h);
+            return false;
+        }
+        vkLibraryHandle = h;
+        getProc := (cast(*PFN_vkGetInstanceProcAddr) *raw).*;
+        loadGlobalProcs(getProc);
+        return true;
+    } else #if OS == .Linux {
+        h := dlopen("libvulkan.so.1\0".Data, RTLD_NOW | RTLD_LOCAL);
+        if h == null  h = dlopen("libvulkan.so\0".Data, RTLD_NOW | RTLD_LOCAL);
+        if h == null  return false;
+        raw := dlsym(h, "vkGetInstanceProcAddr\0".Data);
+        if raw == null {
+            dlclose(h);
+            return false;
+        }
+        vkLibraryHandle = h;
+        getProc := (cast(*PFN_vkGetInstanceProcAddr) *raw).*;
+        loadGlobalProcs(getProc);
+        return true;
+    } else #if OS == .MacOS {
+        h := dlopen("libvulkan.1.dylib\0".Data, RTLD_NOW | RTLD_LOCAL);
+        if h == null  h = dlopen("libvulkan.dylib\0".Data, RTLD_NOW | RTLD_LOCAL);
+        if h == null  h = dlopen("libMoltenVK.dylib\0".Data, RTLD_NOW | RTLD_LOCAL);
+        if h == null  return false;
+        raw := dlsym(h, "vkGetInstanceProcAddr\0".Data);
+        if raw == null {
+            dlclose(h);
+            return false;
+        }
+        vkLibraryHandle = h;
+        getProc := (cast(*PFN_vkGetInstanceProcAddr) *raw).*;
+        loadGlobalProcs(getProc);
+        return true;
+    } else {
+        return false;
+    }
+}
+
+unloadLibrary :: () {
+    if vkLibraryHandle == null  return;
+    #if OS == .Windows {
+        FreeLibrary(vkLibraryHandle);
+    } else #if OS == .Linux || OS == .MacOS {
+        dlclose(vkLibraryHandle);
+    }
+    vkLibraryHandle = null;
+    vkGetInstanceProcAddr = null;
+}
+
+isLibraryLoaded :: () -> bool {
+    return vkLibraryHandle != null;
+}
+
+#scope_file
+
+vkLibraryHandle: *void;
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    LoadLibraryA   :: (name: *u8) -> *void #foreign KERNEL32;
+    FreeLibrary    :: (module: *void) -> s32 #foreign KERNEL32;
+    GetProcAddress :: (module: *void, name: *u8) -> *void #foreign KERNEL32;
+} else #if OS == .Linux || OS == .MacOS {
+    LIBC :: #system_library "c";
+    RTLD_NOW   : s32 : 2;
+    RTLD_LOCAL : s32 : 0;
+    dlopen  :: (filename: *u8, flags: s32) -> *void #foreign LIBC;
+    dlsym   :: (handle: *void, symbol: *u8) -> *void #foreign LIBC;
+    dlclose :: (handle: *void) -> s32 #foreign LIBC;
+}

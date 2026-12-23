@@ -153,6 +153,8 @@ seam build examples/10_build/Build.sm - test
 | `files.sm` | The FileSystem module |
 | `time_random_process.sm` | Clock, Random, Process |
 | `network.sm` | TCP with the Net module, on the OS and in memory |
+| `window.sm` | Low-level OS window with event iteration and pixel blit |
+| `vulkan.sm` | Dynamic Vulkan 1.4 bindings, instance creation, and GPU enumeration |
 
 ## 15_programs
 
