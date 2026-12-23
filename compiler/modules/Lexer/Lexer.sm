@@ -4,6 +4,7 @@
 Source :: #import "Source";
 Diag   :: #import "Diag";
 Strings :: #import "Strings";
+Simd    :: #import "Simd";
 
 #load "token.sm";
 
@@ -208,6 +209,16 @@ codepointAt :: (l: *LexerState, pos: s64) -> cp: u32, width: s64 {
     return cp, size;
 }
 
+Bytes16 :: #simd [16] u8;
+
+DE_BRUIJN_32 :: u8.[ 0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8, 31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9 ];
+
+// The index of the lowest set bit of a mask of 16 lanes; the mask is not 0.
+firstLane :: (mask: u64) -> s64 #force_inline {
+    low := cast(u32) (mask & (~mask + 1));
+    return cast(s64) DE_BRUIJN_32[(low * 0x077C_B531) >> 27];
+}
+
 skipIdent :: (l: *LexerState) {
     for l.Pos < l.Text.Count {
         b := l.Text[l.Pos];
@@ -233,9 +244,7 @@ skipTrivia :: (l: *LexerState) {
         } else if c == CH_SLASH {
             n := peek(l, 1);
             if n == CH_SLASH {
-                for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF {
-                    l.Pos += 1;
-                }
+                skipToLineEnd(l);
             } else if n == CH_STAR {
                 skipBlockComment(l);
             } else {
@@ -245,6 +254,19 @@ skipTrivia :: (l: *LexerState) {
             return;
         }
     }
+}
+
+skipToLineEnd :: (l: *LexerState) {
+    lf := Simd.splat(Bytes16, CH_LF);
+    for l.Pos + 16 <= l.Text.Count {
+        mask := Simd.extractMask(Simd.loadUnaligned(Bytes16, l.Text.Data + l.Pos) == lf);
+        if mask != 0 {
+            l.Pos += firstLane(mask);
+            return;
+        }
+        l.Pos += 16;
+    }
+    for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF  l.Pos += 1;
 }
 
 // Block comments nest.
