@@ -1,0 +1,105 @@
+// Generates Seam Vulkan 1.4 bindings in modules/Vulkan/ from Khronos vk.xml and video.xml
+// (Apache 2.0 license, see LICENSE). Generated files in modules/Vulkan/ use the zlib license.
+//
+// Run from the repository root:
+//   seam run tools/gen_vulkan/main.sm
+//   seam run tools/gen_vulkan/main.sm -- --vk-xml <path> --video-xml <path> --out <dir>
+
+#import "Core";
+Strings :: #import "Strings";
+HashMap :: #import "HashMap"(impl = "SwissSWAR");
+OSFS    :: #import "FileSystem"(impl = "OS");
+OSProc  :: #import "Process"(impl = "OS");
+
+#load "xml.sm";
+#load "video.sm";
+#load "vulkan.sm";
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, 4 * 1024 * 1024);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    sdk := getEnvVar("VULKAN_SDK", a);
+    if sdk.Count == 0  sdk = "C:/VulkanSDK/1.4.350.0";
+
+    vkXmlPath    := aprint(a, "%/share/vulkan/registry/vk.xml", sdk);
+    videoXmlPath := aprint(a, "%/share/vulkan/registry/video.xml", sdk);
+    outDir       := "modules/Vulkan";
+
+    args := OSProc.arguments(a);
+    i: s64 = 1;
+    for i < args.Count {
+        arg := args[i];
+        if arg == "--vk-xml" && i + 1 < args.Count {
+            vkXmlPath = args[i + 1];
+            i += 2;
+        } else if arg == "--video-xml" && i + 1 < args.Count {
+            videoXmlPath = args[i + 1];
+            i += 2;
+        } else if arg == "--out" && i + 1 < args.Count {
+            outDir = args[i + 1];
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    vkBytes, vkErr := OSFS.readEntireFile(vkXmlPath, a);
+    if vkErr != .None {
+        print("error: vk.xml not found at '%' (%)\n", vkXmlPath, vkErr);
+        exitProcess(1);
+    }
+    videoBytes, vidErr := OSFS.readEntireFile(videoXmlPath, a);
+    if vidErr != .None {
+        print("error: video.xml not found at '%' (%)\n", videoXmlPath, vidErr);
+        exitProcess(1);
+    }
+
+    _ = OSFS.makeDirectory(outDir);
+
+    if !generateVulkan(cast(string) vkBytes, cast(string) videoBytes, outDir, a) {
+        exitProcess(1);
+    }
+}
+
+writeGeneratedFile :: (path: string, text: string) -> bool {
+    err := OSFS.writeEntireFile(path, cast([] u8) text);
+    if err != .None {
+        print("error: cannot write '%' (%)\n", path, err);
+        return false;
+    }
+    return true;
+}
+
+#scope_file
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    GetEnvironmentVariableA :: (name: *u8, buf: *u8, size: u32) -> u32 #foreign KERNEL32;
+
+    getEnvVar :: (name: string, allocator: Allocator) -> string {
+        cName := tempCString(name);
+        needed := GetEnvironmentVariableA(cName, null, 0);
+        if needed == 0  return "";
+        buf := newArray(cast(s64) needed, u8, allocator);
+        n := GetEnvironmentVariableA(cName, buf.Data, needed);
+        if n == 0  return "";
+        return cast(string) buf[0..<cast(s64) n];
+    }
+} else {
+    LIBC :: #system_library "c";
+    getenv :: (name: *u8) -> *u8 #foreign LIBC;
+
+    getEnvVar :: (name: string, allocator: Allocator) -> string {
+        raw := getenv(tempCString(name));
+        if raw == null  return "";
+        n: s64 = 0;
+        for raw[n] != 0  n += 1;
+        if n == 0  return "";
+        buf := newArray(n, u8, allocator);
+        copyBytes(buf.Data, raw, n);
+        return cast(string) buf;
+    }
+}

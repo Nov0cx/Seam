@@ -1,0 +1,188 @@
+// Vulkan Video codec bindings generator from Khronos video.xml (Apache 2.0 license, see LICENSE).
+
+VideoConst :: struct {
+    Name:  string;
+    Value: string;
+}
+
+VideoEnumMember :: struct {
+    Name:    string;
+    IsAlias: bool;
+    Value:   string;
+}
+
+VideoEnum :: struct {
+    Name:    string;
+    Members: [..] VideoEnumMember;
+}
+
+VideoStruct :: struct {
+    Name:   string;
+    Fields: [..] ParsedMember;
+}
+
+generateVideo :: (videoSrc: string, outPath: string, a: Allocator) -> s64, s64, bool {
+    root, ok := xmlParse(videoSrc, a);
+    if !ok {
+        print("error: failed to parse video.xml\n");
+        return 0, 0, false;
+    }
+
+    consts: [..] VideoConst;
+    consts.Allocator = a;
+    constIdx := HashMap.create(string, s64, 64, a);
+
+    enums: [..] VideoEnum;
+    enums.Allocator = a;
+
+    structs: [..] VideoStruct;
+    structs.Allocator = a;
+
+    // Collect video version defines and structs from <types>.
+    for ch: root.Children {
+        if ch.IsText || ch.Tag != "types"  continue;
+        for t: ch.Children {
+            if t.IsText || t.Tag != "type"  continue;
+            cat := xmlGetAttrOr(t, "category", "");
+            if cat == "define" {
+                txt := xmlIterText(t, true, a);
+                cname, val, found := parseVideoVersionDefine(txt, a);
+                if found  setVideoConst(*consts, constIdx, cname, val);
+            } else if cat == "struct" {
+                sname := xmlGetAttrOr(t, "name", "");
+                if sname.Count == 0  continue;
+                vs := VideoStruct.{ Name = sname };
+                vs.Fields.Allocator = a;
+                for m: t.Children {
+                    if m.IsText || m.Tag != "member"  continue;
+                    pm, pmOk := parseCTypeAndName(m, false, a);
+                    if pmOk  arrayAdd(*vs.Fields, pm);
+                }
+                arrayAdd(*structs, vs);
+            }
+        }
+    }
+
+    // Collect extension constants from <extensions>.
+    for ch: root.Children {
+        if ch.IsText || ch.Tag != "extensions"  continue;
+        for ext: ch.Children {
+            if ext.IsText || ext.Tag != "extension"  continue;
+            for req: ext.Children {
+                if req.IsText || req.Tag != "require"  continue;
+                for e: req.Children {
+                    if e.IsText || e.Tag != "enum"  continue;
+                    ename := xmlGetAttrOr(e, "name", "");
+                    val, hasVal := xmlGetAttr(e, "value");
+                    if ename.Count > 0 && hasVal {
+                        if Strings.startsWith(val, "\"") && Strings.endsWith(val, "\"") {
+                            setVideoConst(*consts, constIdx, ename, val);
+                        } else {
+                            setVideoConst(*consts, constIdx, ename, convertCConstantExpr(val, "", a));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect <enums> blocks.
+    for eb: root.Children {
+        if eb.IsText || eb.Tag != "enums"  continue;
+        ename := xmlGetAttrOr(eb, "name", "");
+        if ename.Count == 0  continue;
+        ve := VideoEnum.{ Name = ename };
+        ve.Members.Allocator = a;
+        for e: eb.Children {
+            if e.IsText || e.Tag != "enum"  continue;
+            mname := xmlGetAttrOr(e, "name", "");
+            if mname.Count == 0  continue;
+            aliasVal, hasAlias := xmlGetAttr(e, "alias");
+            if hasAlias {
+                arrayAdd(*ve.Members, VideoEnumMember.{ Name = mname, IsAlias = true, Value = aliasVal });
+            } else {
+                val, hasVal := xmlGetAttr(e, "value");
+                if hasVal {
+                    arrayAdd(*ve.Members, VideoEnumMember.{ Name = mname, IsAlias = false, Value = val });
+                }
+            }
+        }
+        arrayAdd(*enums, ve);
+    }
+
+    // Emit video.sm.
+    b: StringBuilder;
+    builderInit(*b, 64 * 1024, a);
+    builderAppend(*b, "// Vulkan Video codec standard types, generated from Khronos video.xml (zlib license, see LICENSE-ZLIB).\n\n");
+
+    for c: consts {
+        print(*b, "% :: %;\n", c.Name, c.Value);
+    }
+    builderAppend(*b, "\n");
+
+    for ve: enums {
+        print(*b, "% :: enum s32 {\n", ve.Name);
+        for m: ve.Members {
+            if !m.IsAlias  print(*b, "    % :: %;\n", m.Name, m.Value);
+        }
+        for m: ve.Members {
+            if m.IsAlias   print(*b, "    % :: %;\n", m.Name, m.Value);
+        }
+        builderAppend(*b, "}\n\n");
+    }
+
+    for vs, i: structs {
+        print(*b, "% :: struct #c_layout {\n", vs.Name);
+        for f: vs.Fields {
+            if f.HasBitwidth {
+                print(*b, "    %: % #bits %;\n", f.Name, f.SeamType, f.Bitwidth);
+            } else {
+                print(*b, "    %: %;\n", f.Name, f.SeamType);
+            }
+        }
+        builderAppend(*b, ifx i + 1 < structs.Count then "}\n\n" else "}\n");
+    }
+
+    if !writeGeneratedFile(outPath, builderStringView(*b))  return 0, 0, false;
+    return enums.Count, structs.Count, true;
+}
+
+#scope_file
+
+setVideoConst :: (consts: *[..] VideoConst, idxMap: *HashMap.Map(string, s64), name: string, value: string) {
+    existing, found := HashMap.get(idxMap, name);
+    if found {
+        consts.*[existing].Value = value;
+    } else {
+        HashMap.set(idxMap, name, consts.*.Count);
+        arrayAdd(consts, VideoConst.{ Name = name, Value = value });
+    }
+}
+
+parseVideoVersionDefine :: (txt: string, a: Allocator) -> string, string, bool {
+    defPos := Strings.indexOf(txt, "#define");
+    if defPos < 0  return "", "", false;
+    rest := Strings.trimLeftSpace(txt[defPos + 7..<txt.Count]);
+    if !Strings.startsWith(rest, "VK_STD_VULKAN_VIDEO_CODEC_")  return "", "", false;
+
+    nameEnd: s64 = 0;
+    for nameEnd < rest.Count && (Strings.isAlnum(rest[nameEnd]) || rest[nameEnd] == #char "_")  nameEnd += 1;
+    cname := rest[0..<nameEnd];
+
+    macroPos := Strings.indexOf(rest[nameEnd..<rest.Count], "VK_MAKE_VIDEO_STD_VERSION(");
+    if macroPos < 0  return "", "", false;
+    argsStart := nameEnd + macroPos + 26;
+    argsEnd := Strings.indexOf(rest[argsStart..<rest.Count], #char ")");
+    if argsEnd < 0  return "", "", false;
+    argsStr := rest[argsStart..<argsStart + argsEnd];
+
+    parts := Strings.splitAll(argsStr, ",", a);
+    if parts.Count != 3  return "", "", false;
+    maj, ok1 := Strings.parseU64(Strings.trimSpace(parts[0]), 10);
+    min, ok2 := Strings.parseU64(Strings.trimSpace(parts[1]), 10);
+    pat, ok3 := Strings.parseU64(Strings.trimSpace(parts[2]), 10);
+    if !ok1 || !ok2 || !ok3  return "", "", false;
+
+    val := (maj << 22) | (min << 12) | pat;
+    return cname, aprint(a, "cast(u32) %", val), true;
+}
