@@ -110,9 +110,10 @@ heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *
             return memory;
         }
     }
-    p := heapAllocateBlock(size, alignment);
+    keep := ifx oldSize < size then oldSize else size;
+    p := ifx size <= FAST_MAX then heapAllocateBlock(size, alignment) else allocateSlow(size, alignment, keep);
     if #unlikely p == null  return null;
-    copyBytes(p, memory, ifx oldSize < size then oldSize else size);
+    copyBytes(p, memory, keep);
     heapFreeBlock(memory);
     return p;
 }
@@ -192,11 +193,12 @@ notOwned :: () -> *ThreadHeap #force_inline {
     return cast(*ThreadHeap) cast(u64) 1;
 }
 
-allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
+// The first skip bytes of the block can have any value: the caller writes them.
+allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
     padding := ifx alignment > HEAP_MIN_ALIGN then alignment - HEAP_MIN_ALIGN else 0;
     // An aligned address is inside the block also for size 0.
     need := (ifx size > 0 then size else 1) + padding;
-    if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment);
+    if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment, skip);
     heap := currentHeap;
     if #unlikely heap == null {
         if heapExited  return lateAllocate(size, alignment);
@@ -220,7 +222,7 @@ allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
     } else {
         page = pageWithSpace(heap, class);
         if #unlikely page == null  return null;
-        return allocateSlow(size, alignment);
+        return allocateSlow(size, alignment, skip);
     }
     page.Used += 1;
     #if CHECKS { (cast(*FreeNode) block).Check = 0; }
@@ -232,7 +234,7 @@ allocateSlow :: (size: s64, alignment: s64) -> *void #cold {
             atomicStore(*segmentOf(page).OwnerHeap, notOwned(), .Relaxed);
         }
     }
-    if zero  zeroBytes(p, size);
+    if zero  zeroBytes(p + skip, size - skip);
     return p;
 }
 
@@ -924,14 +926,14 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     return segment;
 }
 
-// A large segment: the block starts at LARGE_HEADER or at alignment.
-largeAllocate :: (size: s64, alignment: s64) -> *void {
+// A large segment: the block starts at LARGE_HEADER or at alignment. skip: see allocateSlow.
+largeAllocate :: (size: s64, alignment: s64, skip: s64) -> *void {
     if #unlikely alignment >= HEAP_SEGMENT_SIZE  return null;
     offset := ifx alignment > LARGE_HEADER then alignment else LARGE_HEADER;
     used := alignForward(cast(u64) (offset + size), OSMem.PAGE_SIZE);
     heap := currentHeap;
     if heap != null && heap.LargeCached > 0 {
-        p := reuseLarge(heap, offset, size, used);
+        p := reuseLarge(heap, offset, size, used, skip);
         if p != null  return p;
     }
     reserveSize := alignForward(used, OSMem.RESERVE_GRANULE) + HEAP_SEGMENT_SIZE;
@@ -952,7 +954,7 @@ largeAllocate :: (size: s64, alignment: s64) -> *void {
 }
 
 // A block from the smallest segment of LargeCache that has the space, or null.
-reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64) -> *void {
+reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64, skip: s64) -> *void {
     best := -1;
     bestSize: u64 = 0;
     for i: 0..<LARGE_CACHE_COUNT {
@@ -984,7 +986,7 @@ reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64) -> *void {
             }
             segment.Committed = used;
         }
-        zeroBytes(block, size);
+        zeroBytes(block + skip, size - skip);
         return block;
     }
     // New pages from the OS are zero. The block starts at a page border.
