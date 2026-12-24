@@ -1,0 +1,293 @@
+// XML 1.0 (Fifth Edition) character classes, UTF-8/UTF-16 decoding, and EOL normalization (zlib license, see LICENSE-ZLIB).
+
+// XML 1.0 §2.3 S (White Space): strictly #x20 | #x9 | #xD | #xA.
+isXMLSpace :: (c: u8) -> bool #force_inline {
+    return c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D;
+}
+
+// XML 1.0 §2.2 Char: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+isXMLChar :: (cp: u32) -> bool #force_inline {
+    if #likely cp >= 0x20 && cp <= 0xD7FF  return true;
+    if cp == 0x09 || cp == 0x0A || cp == 0x0D  return true;
+    if cp >= 0xE000 && cp <= 0xFFFD  return true;
+    if cp >= 0x10000 && cp <= 0x10FFFF  return true;
+    return false;
+}
+
+isASCIINameStart :: (c: u8) -> bool #force_inline {
+    return (c >= #char "a" && c <= #char "z") ||
+           (c >= #char "A" && c <= #char "Z") ||
+           c == #char "_" || c == #char ":";
+}
+
+isASCIINameChar :: (c: u8) -> bool #force_inline {
+    return isASCIINameStart(c) ||
+           (c >= #char "0" && c <= #char "9") ||
+           c == #char "-" || c == #char ".";
+}
+
+// XML 1.0 (Fifth Edition) §2.3 NameStartChar.
+isNameStartChar :: (cp: u32) -> bool {
+    if #likely cp < 0x80  return isASCIINameStart(cast(u8) cp);
+    if cp >= 0xC0 && cp <= 0xD6      return true;
+    if cp >= 0xD8 && cp <= 0xF6      return true;
+    if cp >= 0xF8 && cp <= 0x2FF     return true;
+    if cp >= 0x370 && cp <= 0x37D    return true;
+    if cp >= 0x37F && cp <= 0x1FFF   return true;
+    if cp >= 0x200C && cp <= 0x200D  return true;
+    if cp >= 0x2070 && cp <= 0x218F  return true;
+    if cp >= 0x2C00 && cp <= 0x2FEF  return true;
+    if cp >= 0x3001 && cp <= 0xD7FF  return true;
+    if cp >= 0xF900 && cp <= 0xFDCF  return true;
+    if cp >= 0xFDF0 && cp <= 0xFFFD  return true;
+    if cp >= 0x10000 && cp <= 0xEFFFF  return true;
+    return false;
+}
+
+// XML 1.0 (Fifth Edition) §2.3 NameChar.
+isNameChar :: (cp: u32) -> bool {
+    if #likely cp < 0x80  return isASCIINameChar(cast(u8) cp);
+    if isNameStartChar(cp)  return true;
+    if cp == 0xB7  return true;
+    if cp >= 0x0300 && cp <= 0x036F  return true;
+    if cp >= 0x203F && cp <= 0x2040  return true;
+    return false;
+}
+
+// XML 1.0 §4.3.3 EncName ::= [A-Za-z] ([A-Za-z0-9._] | '-')*
+isEncNameStart :: (c: u8) -> bool #force_inline {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z");
+}
+
+isEncNameChar :: (c: u8) -> bool #force_inline {
+    return isEncNameStart(c) || (c >= #char "0" && c <= #char "9") ||
+           c == #char "." || c == #char "_" || c == #char "-";
+}
+
+// XML 1.0 §2.3 PubidChar ::= #x20 | #xD | #xA | [a-zA-Z0-9] | [-'()+,./:=?;!*#@$_%]
+isPubidChar :: (c: u8) -> bool {
+    if c == 0x20 || c == 0x0A || c == 0x0D  return true;
+    if Str.isAlnum(c)  return true;
+    return Str.contains("-'()+,./:=?;!*#@$_%", c);
+}
+
+// Validates UTF-8 (or decodes UTF-16LE/BE with BOM), strips BOM, checks all codepoints
+// against XML 1.0 Char, and normalizes \r\n and \r to \n (§2.11).
+// Returns a zero-copy slice when the input is already valid UTF-8 without \r.
+prepareInput :: (src: string, allocator: Allocator) -> out: string, err: ParseError {
+    if src.Count == 0  return "", .{};
+
+    // UTF-16LE BOM: FF FE
+    if src.Count >= 2 && src[0] == 0xFF && src[1] == 0xFE {
+        return decodeUTF16(src[2..<src.Count], true, allocator);
+    }
+    // UTF-16BE BOM: FE FF
+    if src.Count >= 2 && src[0] == 0xFE && src[1] == 0xFF {
+        return decodeUTF16(src[2..<src.Count], false, allocator);
+    }
+
+    // UTF-8 BOM: EF BB BF
+    s := src;
+    if s.Count >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+        s = s[3..<s.Count];
+    }
+
+    // Single pass: validate UTF-8 + XML 1.0 Char, and check if \r normalization is needed.
+    hasCR := false;
+    line: s64 = 1;
+    col: s64 = 1;
+    i: s64 = 0;
+    for i < s.Count {
+        b := s[i];
+        if #likely b < 0x80 {
+            if b == 0x0A {
+                line += 1;
+                col = 1;
+                i += 1;
+                continue;
+            }
+            if b == 0x0D {
+                hasCR = true;
+                line += 1;
+                col = 1;
+                if i + 1 < s.Count && s[i + 1] == 0x0A  i += 2;
+                else                                    i += 1;
+                continue;
+            }
+            if #unlikely b < 0x20 && b != 0x09 {
+                return "", .{
+                    Kind = .InvalidChar,
+                    Line = line,
+                    Column = col,
+                    Offset = i,
+                    Message = "disallowed control character in XML 1.0",
+                };
+            }
+            col += 1;
+            i += 1;
+        } else {
+            cp, size, ok := Str.decode(s[i..<s.Count]);
+            if #unlikely !ok {
+                return "", .{
+                    Kind = .InvalidUTF8,
+                    Line = line,
+                    Column = col,
+                    Offset = i,
+                    Message = "invalid UTF-8 byte sequence",
+                };
+            }
+            if #unlikely !isXMLChar(cp) {
+                return "", .{
+                    Kind = .InvalidChar,
+                    Line = line,
+                    Column = col,
+                    Offset = i,
+                    Message = "disallowed Unicode character in XML 1.0",
+                };
+            }
+            col += 1;
+            i += size;
+        }
+    }
+
+    if !hasCR  return s, .{};
+
+    // Normalize \r\n and \r to \n.
+    buf := newArray(s.Count, u8, allocator);
+    n: s64 = 0;
+    i = 0;
+    for i < s.Count {
+        if s[i] == 0x0D {
+            buf[n] = 0x0A;
+            n += 1;
+            if i + 1 < s.Count && s[i + 1] == 0x0A  i += 2;
+            else                                    i += 1;
+        } else {
+            buf[n] = s[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    return cast(string) buf[0..<n], .{};
+}
+
+// Validates that s is a valid XML 1.0 Name (NameStartChar NameChar*).
+isValidName :: (s: string) -> bool {
+    if s.Count == 0  return false;
+    cp, size, ok := Str.decode(s);
+    if !ok || !isNameStartChar(cp)  return false;
+    pos := size;
+    for pos < s.Count {
+        cp, size, ok = Str.decode(s[pos..<s.Count]);
+        if !ok || !isNameChar(cp)  return false;
+        pos += size;
+    }
+    return true;
+}
+
+// Splits a QName into prefix and local name when namespaces are enabled.
+// Returns ok = false if the QName violates Namespaces in XML 1.0 (e.g., ":a", "a:", "a:b:c").
+splitQName :: (name: string) -> prefix: string, local: string, ok: bool {
+    colon := Str.indexOf(name, #char ":");
+    if colon < 0  return "", name, true;
+    if colon == 0 || colon == name.Count - 1  return "", "", false;
+    prefix := name[0..<colon];
+    local := name[colon + 1..<name.Count];
+    // No second colon allowed in a QName.
+    if Str.contains(local, #char ":")  return "", "", false;
+    // LocalPart must start with NCNameStartChar (NameStartChar minus ':').
+    cp, _, ok := Str.decode(local);
+    if !ok || !isNameStartChar(cp)  return "", "", false;
+    return prefix, local, true;
+}
+
+#scope_file
+
+decodeUTF16 :: (data: string, littleEndian: bool, allocator: Allocator) -> out: string, err: ParseError {
+    if (data.Count & 1) != 0 {
+        return "", .{
+            Kind = .InvalidUTF8,
+            Line = 1,
+            Column = 1,
+            Offset = data.Count,
+            Message = "truncated UTF-16 input (odd byte count)",
+        };
+    }
+
+    b: StringBuilder;
+    builderInit(*b, data.Count, allocator);
+    line: s64 = 1;
+    col: s64 = 1;
+    i: s64 = 0;
+    for i < data.Count {
+        u0 := readU16(data, i, littleEndian);
+        i += 2;
+        cp: u32 = cast(u32) u0;
+        if u0 >= 0xD800 && u0 <= 0xDBFF {
+            if i + 2 > data.Count {
+                return "", .{
+                    Kind = .InvalidUTF8,
+                    Line = line,
+                    Column = col,
+                    Offset = i,
+                    Message = "truncated UTF-16 surrogate pair",
+                };
+            }
+            u1 := readU16(data, i, littleEndian);
+            if u1 < 0xDC00 || u1 > 0xDFFF {
+                return "", .{
+                    Kind = .InvalidUTF8,
+                    Line = line,
+                    Column = col,
+                    Offset = i,
+                    Message = "invalid UTF-16 low surrogate",
+                };
+            }
+            i += 2;
+            cp = 0x10000 + ((cast(u32) (u0 - 0xD800) << 10) | cast(u32) (u1 - 0xDC00));
+        } else if u0 >= 0xDC00 && u0 <= 0xDFFF {
+            return "", .{
+                Kind = .InvalidUTF8,
+                Line = line,
+                Column = col,
+                Offset = i - 2,
+                Message = "unexpected UTF-16 low surrogate",
+            };
+        }
+
+        if cp == 0x0D {
+            builderAppendByte(*b, 0x0A);
+            line += 1;
+            col = 1;
+            // Skip following \n in \r\n pair.
+            if i + 2 <= data.Count && readU16(data, i, littleEndian) == 0x0A  i += 2;
+            continue;
+        }
+        if cp == 0x0A {
+            builderAppendByte(*b, 0x0A);
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if #unlikely !isXMLChar(cp) {
+            return "", .{
+                Kind = .InvalidChar,
+                Line = line,
+                Column = col,
+                Offset = i - 2,
+                Message = "disallowed character in XML 1.0",
+            };
+        }
+        bytes, count, _ := Str.encode(cp);
+        for k: 0..<count  builderAppendByte(*b, bytes[k]);
+        col += 1;
+    }
+    return builderStringView(*b), .{};
+}
+
+readU16 :: (s: string, offset: s64, littleEndian: bool) -> u16 #force_inline {
+    b0 := cast(u16) s[offset];
+    b1 := cast(u16) s[offset + 1];
+    if littleEndian  return b0 | (b1 << 8);
+    return (b0 << 8) | b1;
+}

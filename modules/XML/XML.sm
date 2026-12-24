@@ -1,0 +1,624 @@
+// XML module: full XML 1.0 (Fifth Edition) and Namespaces in XML 1.0 parser and writer (zlib license, see LICENSE-ZLIB).
+//
+//     XML :: #import "XML";
+//
+//     doc, err := XML.parse(text);
+//     if err.Kind != .None  return;
+//     defer XML.freeDocument(*doc);
+//
+//     for child: XML.elements(doc.Root, "item") {
+//         id := XML.attrOr(child, "id", "");
+//         print("%: %\n", id, XML.innerText(child, TEMP));
+//     }
+//
+// Streaming pull parser:
+//
+//     for ev: XML.events(text) {
+//         if ev.Kind == .StartElement  print("open %\n", ev.Name);
+//     }
+
+#import "Core";
+Str :: #import "Strings";
+FileSystem :: #interface "FileSystem";
+
+#load "chars.sm";
+#load "dtd.sm";
+#load "parser.sm";
+#load "write.sm";
+
+XML_NS_URI   :: "http://www.w3.org/XML/1998/namespace";
+XMLNS_NS_URI :: "http://www.w3.org/2000/xmlns/";
+
+Error :: enum u8 {
+    None;
+    UnexpectedEOF;
+    InvalidUTF8;
+    InvalidChar;
+    InvalidName;
+    InvalidDeclaration;
+    InvalidComment;
+    InvalidPI;
+    InvalidCDATA;
+    InvalidDocType;
+    InvalidAttribute;
+    DuplicateAttribute;
+    InvalidEntity;
+    UnknownEntity;
+    InvalidCharRef;
+    EntityCycle;
+    EntityExpansionLimit;
+    MismatchedTag;
+    UnclosedTag;
+    UnexpectedCloseTag;
+    MissingRoot;
+    MultipleRoots;
+    InvalidText;
+    InvalidNamespace;
+    UnboundPrefix;
+    MaxDepthExceeded;
+    FileError;
+}
+
+ParseError :: struct {
+    Kind:    Error;
+    Line:    s64;
+    Column:  s64;
+    Offset:  s64;
+    Message: string;
+}
+
+Standalone :: enum u8 {
+    Unspecified;
+    Yes;
+    No;
+}
+
+Declaration :: struct {
+    Present:    bool;
+    Version:    string;
+    Encoding:   string;
+    Standalone: Standalone;
+}
+
+DocType :: struct {
+    Present:   bool;
+    Name:      string;
+    PublicId:  string;
+    SystemId:  string;
+    RawSubset: string;
+}
+
+ParseOptions :: struct {
+    ProcessNamespaces:        bool = true;
+    KeepComments:             bool = true;
+    KeepProcessingInstructions: bool = true;
+    PreserveCDATA:            bool = true;
+    IgnoreWhitespaceText:     bool = false;
+    TrimWhitespace:           bool = false;
+    ApplyDefaultAttributes:   bool = true;
+    MaxDepth:                 s64  = 256;
+    MaxEntityExpansions:      s64  = 4096;
+    MaxExpandedSize:          s64  = 16 * 1024 * 1024;
+}
+
+NodeKind :: enum u8 {
+    Element;
+    Text;
+    CDATA;
+    Comment;
+    ProcessingInstruction;
+}
+
+Attribute :: struct {
+    Name:         string;   // Full QName (e.g. "xlink:href" or "id")
+    Prefix:       string;   // Namespace prefix (e.g. "xlink"), empty if unprefixed
+    LocalName:    string;   // Local part (e.g. "href" or "id")
+    NamespaceURI: string;   // Resolved namespace URI, empty if none
+    Value:        string;   // Normalized and entity-expanded value
+    Specified:    bool = true;  // False if added from DTD <!ATTLIST> default
+}
+
+Node :: struct {
+    Kind:         NodeKind;
+    Name:         string;   // Element QName or PI target
+    Prefix:       string;   // Element namespace prefix
+    LocalName:    string;   // Element local name
+    NamespaceURI: string;   // Resolved element namespace URI
+    Value:        string;   // Text, CDATA, Comment, or PI data
+    Attrs:        [] Attribute;
+    Parent:       *Node;
+    FirstChild:   *Node;
+    LastChild:    *Node;
+    PrevSibling:  *Node;
+    NextSibling:  *Node;
+    Line:         s64;
+    Column:       s64;
+}
+
+Document :: struct {
+    Declaration: Declaration;
+    DocType:     DocType;
+    Root:        *Node;
+    FirstChild:  *Node;     // Top-level nodes (prolog comments/PIs, Root, epilog comments/PIs)
+    LastChild:   *Node;
+    Arena:       *Arena;
+    Backing:     Allocator;
+    Allocator:   Allocator;
+}
+
+EventKind :: enum u8 {
+    Declaration;
+    DocType;
+    StartElement;
+    EndElement;
+    Text;
+    CDATA;
+    Comment;
+    ProcessingInstruction;
+    Error;
+}
+
+Event :: struct {
+    Kind:         EventKind;
+    Name:         string;
+    Prefix:       string;
+    LocalName:    string;
+    NamespaceURI: string;
+    Value:        string;
+    Attrs:        [] Attribute;
+    SelfClosing:  bool;
+    Declaration:  Declaration;
+    DocType:      DocType;
+    Line:         s64;
+    Column:       s64;
+    Error:        ParseError;
+}
+
+// Parses an XML 1.0 document into an arena-backed DOM.
+// Free the returned document with freeDocument(*doc).
+// On error, no memory is leaked and doc is empty.
+parse :: (src: string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError {
+    doc := createDocument(allocator);
+    p: Parser;
+    err := parserInit(*p, src, options, doc.Allocator);
+    if err.Kind != .None {
+        freeDocument(*doc);
+        return .{}, err;
+    }
+
+    nodeStack: [..] *Node;
+    nodeStack.Allocator = doc.Allocator;
+
+    for true {
+        ev, ok := parserNext(*p);
+        if !ok  break;
+        if ev.Kind == .Error {
+            freeDocument(*doc);
+            return .{}, ev.Error;
+        }
+
+        if ev.Kind == {
+            case .Declaration;
+                doc.Declaration = ev.Declaration;
+
+            case .DocType;
+                doc.DocType = ev.DocType;
+
+            case .StartElement;
+                node := new(Node, doc.Allocator);
+                node.Kind = .Element;
+                node.Name = ev.Name;
+                node.Prefix = ev.Prefix;
+                node.LocalName = ev.LocalName;
+                node.NamespaceURI = ev.NamespaceURI;
+                node.Attrs = ev.Attrs;
+                node.Line = ev.Line;
+                node.Column = ev.Column;
+                if nodeStack.Count == 0 {
+                    appendDocChild(*doc, node);
+                    doc.Root = node;
+                } else {
+                    appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+                arrayAdd(*nodeStack, node);
+
+            case .EndElement;
+                if nodeStack.Count > 0  nodeStack.Count -= 1;
+
+            case .Text;
+                if nodeStack.Count > 0 {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = .Text;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+
+            case .CDATA;
+                if nodeStack.Count > 0 {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = ifx options.PreserveCDATA then NodeKind.CDATA else NodeKind.Text;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+
+            case .Comment;
+                if options.KeepComments {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = .Comment;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    if nodeStack.Count == 0  appendDocChild(*doc, node);
+                    else                     appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+
+            case .ProcessingInstruction;
+                if options.KeepProcessingInstructions {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = .ProcessingInstruction;
+                    node.Name = ev.Name;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    if nodeStack.Count == 0  appendDocChild(*doc, node);
+                    else                     appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+
+            case;
+        }
+    }
+
+    return doc, .{};
+}
+
+// Reads and parses an XML file through the FileSystem interface.
+parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError {
+    data, fsErr := FS.readEntireFile(path, allocator);
+    if fsErr != .None {
+        return .{}, .{ Kind = .FileError, Message = "failed to read XML file" };
+    }
+    defer free(data.Data, data.Count, allocator);
+    // Copy into the document arena if zero-copy slices would reference the freed file buffer.
+    doc := createDocument(allocator);
+    copyBuf := newArray(data.Count, u8, doc.Allocator);
+    if data.Count > 0  copyBytes(copyBuf.Data, data.Data, data.Count);
+    src := cast(string) copyBuf;
+
+    p: Parser;
+    err := parserInit(*p, src, options, doc.Allocator);
+    if err.Kind != .None {
+        freeDocument(*doc);
+        return .{}, err;
+    }
+
+    nodeStack: [..] *Node;
+    nodeStack.Allocator = doc.Allocator;
+
+    for true {
+        ev, ok := parserNext(*p);
+        if !ok  break;
+        if ev.Kind == .Error {
+            freeDocument(*doc);
+            return .{}, ev.Error;
+        }
+        if ev.Kind == {
+            case .Declaration;
+                doc.Declaration = ev.Declaration;
+            case .DocType;
+                doc.DocType = ev.DocType;
+            case .StartElement;
+                node := new(Node, doc.Allocator);
+                node.Kind = .Element;
+                node.Name = ev.Name;
+                node.Prefix = ev.Prefix;
+                node.LocalName = ev.LocalName;
+                node.NamespaceURI = ev.NamespaceURI;
+                node.Attrs = ev.Attrs;
+                node.Line = ev.Line;
+                node.Column = ev.Column;
+                if nodeStack.Count == 0 {
+                    appendDocChild(*doc, node);
+                    doc.Root = node;
+                } else {
+                    appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+                arrayAdd(*nodeStack, node);
+            case .EndElement;
+                if nodeStack.Count > 0  nodeStack.Count -= 1;
+            case .Text;
+                if nodeStack.Count > 0 {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = .Text;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+            case .CDATA;
+                if nodeStack.Count > 0 {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = ifx options.PreserveCDATA then NodeKind.CDATA else NodeKind.Text;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+            case .Comment;
+                if options.KeepComments {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = .Comment;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    if nodeStack.Count == 0  appendDocChild(*doc, node);
+                    else                     appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+            case .ProcessingInstruction;
+                if options.KeepProcessingInstructions {
+                    node := new(Node, doc.Allocator);
+                    node.Kind = .ProcessingInstruction;
+                    node.Name = ev.Name;
+                    node.Value = ev.Value;
+                    node.Line = ev.Line;
+                    node.Column = ev.Column;
+                    if nodeStack.Count == 0  appendDocChild(*doc, node);
+                    else                     appendChild(nodeStack[nodeStack.Count - 1], node);
+                }
+            case;
+        }
+    }
+
+    return doc, .{};
+}
+
+// Creates an empty Document backed by its own Arena. Free with freeDocument(*doc).
+createDocument :: (allocator := context.Allocator) -> Document {
+    arena := new(Arena, allocator);
+    arenaInit(arena, 16 * 1024, allocator);
+    return .{
+        Arena = arena,
+        Backing = allocator,
+        Allocator = arenaAllocator(arena),
+    };
+}
+
+// Frees all memory owned by the Document.
+freeDocument :: (doc: *Document) {
+    if doc == null || doc.Arena == null  return;
+    arenaFree(doc.Arena);
+    free(doc.Arena, sizeOf(Arena), doc.Backing);
+    doc.* = .{};
+}
+
+// DOM construction helpers.
+
+createElement :: (doc: *Document, name: string) -> *Node {
+    node := new(Node, doc.Allocator);
+    node.Kind = .Element;
+    node.Name = copyString(name, doc.Allocator);
+    prefix, local, ok := splitQName(node.Name);
+    if ok {
+        node.Prefix = prefix;
+        node.LocalName = local;
+    } else {
+        node.LocalName = node.Name;
+    }
+    return node;
+}
+
+createText :: (doc: *Document, text: string) -> *Node {
+    node := new(Node, doc.Allocator);
+    node.Kind = .Text;
+    node.Value = copyString(text, doc.Allocator);
+    return node;
+}
+
+createCDATA :: (doc: *Document, text: string) -> *Node {
+    node := new(Node, doc.Allocator);
+    node.Kind = .CDATA;
+    node.Value = copyString(text, doc.Allocator);
+    return node;
+}
+
+createComment :: (doc: *Document, text: string) -> *Node {
+    node := new(Node, doc.Allocator);
+    node.Kind = .Comment;
+    node.Value = copyString(text, doc.Allocator);
+    return node;
+}
+
+createPI :: (doc: *Document, target: string, data: string) -> *Node {
+    node := new(Node, doc.Allocator);
+    node.Kind = .ProcessingInstruction;
+    node.Name = copyString(target, doc.Allocator);
+    node.Value = copyString(data, doc.Allocator);
+    return node;
+}
+
+appendDocChild :: (doc: *Document, child: *Node) {
+    if doc == null || child == null  return;
+    child.Parent = null;
+    child.PrevSibling = doc.LastChild;
+    child.NextSibling = null;
+    if doc.LastChild != null  doc.LastChild.NextSibling = child;
+    else                      doc.FirstChild = child;
+    doc.LastChild = child;
+    if child.Kind == .Element && doc.Root == null  doc.Root = child;
+}
+
+appendChild :: (parent: *Node, child: *Node) {
+    if parent == null || child == null  return;
+    child.Parent = parent;
+    child.PrevSibling = parent.LastChild;
+    child.NextSibling = null;
+    if parent.LastChild != null  parent.LastChild.NextSibling = child;
+    else                         parent.FirstChild = child;
+    parent.LastChild = child;
+}
+
+setAttr :: (doc: *Document, elem: *Node, name: string, value: string) {
+    if doc == null || elem == null  return;
+    for i: 0..<elem.Attrs.Count {
+        if elem.Attrs[i].Name == name {
+            elem.Attrs[i].Value = copyString(value, doc.Allocator);
+            elem.Attrs[i].Specified = true;
+            return;
+        }
+    }
+    next := newArray(elem.Attrs.Count + 1, Attribute, doc.Allocator);
+    for i: 0..<elem.Attrs.Count  next[i] = elem.Attrs[i];
+    nameCopy := copyString(name, doc.Allocator);
+    prefix, local, ok := splitQName(nameCopy);
+    next[elem.Attrs.Count] = .{
+        Name = nameCopy,
+        Prefix = ifx ok then prefix else "",
+        LocalName = ifx ok then local else nameCopy,
+        Value = copyString(value, doc.Allocator),
+        Specified = true,
+    };
+    elem.Attrs = next;
+}
+
+// Query and traversal helpers.
+
+attr :: (node: *Node, name: string) -> value: string, ok: bool {
+    if node == null  return "", false;
+    for a: node.Attrs {
+        if a.Name == name  return a.Value, true;
+    }
+    return "", false;
+}
+
+attrOr :: (node: *Node, name: string, fallback: string) -> string {
+    val, ok := attr(node, name);
+    return ifx ok then val else fallback;
+}
+
+attrNS :: (node: *Node, namespaceURI: string, localName: string) -> value: string, ok: bool {
+    if node == null  return "", false;
+    for a: node.Attrs {
+        if a.NamespaceURI == namespaceURI && a.LocalName == localName  return a.Value, true;
+    }
+    return "", false;
+}
+
+// Returns the first child element with the given QName (or any element when name is empty).
+child :: (node: *Node, name := "") -> *Node {
+    if node == null  return null;
+    cur := node.FirstChild;
+    for cur != null {
+        if cur.Kind == .Element && (name.Count == 0 || cur.Name == name)  return cur;
+        cur = cur.NextSibling;
+    }
+    return null;
+}
+
+// Returns the first child element matching namespaceURI and localName.
+childNS :: (node: *Node, namespaceURI: string, localName: string) -> *Node {
+    if node == null  return null;
+    cur := node.FirstChild;
+    for cur != null {
+        if cur.Kind == .Element && cur.NamespaceURI == namespaceURI && cur.LocalName == localName  return cur;
+        cur = cur.NextSibling;
+    }
+    return null;
+}
+
+// Follows a slash-separated path of child element names (e.g. "config/window/title").
+findPath :: (node: *Node, path: string) -> *Node {
+    cur := node;
+    if cur == null || path.Count == 0  return cur;
+    for part: Str.split(path, "/") {
+        if part.Count == 0  continue;
+        cur = child(cur, part);
+        if cur == null  return null;
+    }
+    return cur;
+}
+
+// Concatenates all descendant Text and CDATA nodes into a single string.
+innerText :: (node: *Node, allocator := context.Allocator) -> string {
+    if node == null  return "";
+    if node.Kind == .Text || node.Kind == .CDATA  return copyString(node.Value, allocator);
+    // Fast path: single text/CDATA child.
+    if node.FirstChild != null && node.FirstChild == node.LastChild &&
+       (node.FirstChild.Kind == .Text || node.FirstChild.Kind == .CDATA) {
+        return copyString(node.FirstChild.Value, allocator);
+    }
+    b: StringBuilder;
+    builderInit(*b, 64, allocator);
+    appendInnerText(*b, node);
+    return builderStringView(*b);
+}
+
+ChildIter :: struct {
+    Current: *Node;
+}
+
+children :: (node: *Node) -> ChildIter {
+    return .{ Current = ifx node != null then node.FirstChild else null };
+}
+
+forExpansion :: (list: ChildIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "XML.children supports only forward iteration by value";
+    cur := list.Current;
+    index: s64 = 0;
+    for cur != null {
+        next := cur.NextSibling;
+        `it := cur;
+        `itIndex := index;
+        index += 1;
+        #insert body;
+        cur = next;
+    }
+}
+
+ElementIter :: struct {
+    Current: *Node;
+    Name:    string;
+}
+
+elements :: (node: *Node, name := "") -> ElementIter {
+    return .{ Current = ifx node != null then node.FirstChild else null, Name = name };
+}
+
+forExpansion :: (list: ElementIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "XML.elements supports only forward iteration by value";
+    cur := list.Current;
+    index: s64 = 0;
+    for cur != null {
+        next := cur.NextSibling;
+        if cur.Kind == .Element && (list.Name.Count == 0 || cur.Name == list.Name) {
+            `it := cur;
+            `itIndex := index;
+            index += 1;
+            #insert body;
+        }
+        cur = next;
+    }
+}
+
+#scope_file
+
+appendInnerText :: (b: *StringBuilder, node: *Node) {
+    if node.Kind == .Text || node.Kind == .CDATA {
+        builderAppend(b, node.Value);
+        return;
+    }
+    cur := node.FirstChild;
+    for cur != null {
+        appendInnerText(b, cur);
+        cur = cur.NextSibling;
+    }
+}
+
+copyString :: (s: string, allocator: Allocator) -> string {
+    if s.Count == 0  return "";
+    buf := newArray(s.Count, u8, allocator);
+    copyBytes(buf.Data, s.Data, s.Count);
+    return cast(string) buf;
+}

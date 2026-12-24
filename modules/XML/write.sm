@@ -1,0 +1,365 @@
+// XML serializer for DOM documents/nodes and streaming Writer (zlib license, see LICENSE-ZLIB).
+
+WriteOptions :: struct {
+    Pretty:           bool   = true;
+    Indent:           string = "  ";
+    WriteDeclaration: bool   = true;
+    SelfCloseEmpty:   bool   = true;
+}
+
+// Writes a Document to a StringBuilder.
+writeDocument :: (b: *StringBuilder, doc: *Document, options := WriteOptions.{}) {
+    if b == null || doc == null  return;
+
+    if doc.Declaration.Present {
+        ver := ifx doc.Declaration.Version.Count > 0 then doc.Declaration.Version else "1.0";
+        writeDeclaration(b, ver, doc.Declaration.Encoding, doc.Declaration.Standalone);
+        if options.Pretty  builderAppendByte(b, 0x0A);
+    } else if options.WriteDeclaration {
+        writeDeclaration(b, "1.0", "UTF-8", .Unspecified);
+        if options.Pretty  builderAppendByte(b, 0x0A);
+    }
+
+    if doc.DocType.Present {
+        writeDocType(b, *doc.DocType);
+        if options.Pretty  builderAppendByte(b, 0x0A);
+    }
+
+    if doc.FirstChild != null {
+        cur := doc.FirstChild;
+        for cur != null {
+            writeNodeIndented(b, cur, 0, options);
+            if options.Pretty  builderAppendByte(b, 0x0A);
+            cur = cur.NextSibling;
+        }
+    } else if doc.Root != null {
+        writeNodeIndented(b, doc.Root, 0, options);
+        if options.Pretty  builderAppendByte(b, 0x0A);
+    }
+}
+
+// Writes a single Node subtree to a StringBuilder.
+writeNode :: (b: *StringBuilder, node: *Node, options := WriteOptions.{}) {
+    if b == null || node == null  return;
+    writeNodeIndented(b, node, 0, options);
+}
+
+// Serializes a Document to a newly allocated string.
+toString :: (doc: *Document, options := WriteOptions.{}, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    writeDocument(*b, doc, options);
+    return builderStringView(*b);
+}
+
+// Streaming XML writer.
+Writer :: struct {
+    Builder:     *StringBuilder;
+    Options:     WriteOptions;
+    Stack:       [..] string;
+    HasChild:    [..] bool;
+    InOpenTag:   bool;
+    Allocator:   Allocator;
+}
+
+writerInit :: (w: *Writer, b: *StringBuilder, options := WriteOptions.{}, allocator := context.Allocator) {
+    w.* = .{
+        Builder = b,
+        Options = options,
+        Allocator = allocator,
+    };
+    w.Stack.Allocator = allocator;
+    w.HasChild.Allocator = allocator;
+}
+
+writerFree :: (w: *Writer) {
+    if w == null  return;
+    arrayFree(*w.Stack);
+    arrayFree(*w.HasChild);
+    w.* = .{};
+}
+
+writerDeclaration :: (w: *Writer, version := "1.0", encoding := "UTF-8", standalone := Standalone.Unspecified) {
+    writeDeclaration(w.Builder, version, encoding, standalone);
+    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+}
+
+writerOpen :: (w: *Writer, name: string) {
+    finishOpenTag(w, true);
+    if w.Stack.Count > 0 {
+        w.HasChild[w.HasChild.Count - 1] = true;
+    }
+    if w.Options.Pretty && w.Stack.Count > 0 {
+        writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
+    }
+    builderAppendByte(w.Builder, #char "<");
+    builderAppend(w.Builder, name);
+    arrayAdd(*w.Stack, name);
+    arrayAdd(*w.HasChild, false);
+    w.InOpenTag = true;
+}
+
+writerAttr :: (w: *Writer, name: string, value: string) {
+    if !w.InOpenTag  return;
+    builderAppendByte(w.Builder, #char " ");
+    builderAppend(w.Builder, name);
+    builderAppend(w.Builder, "=\"");
+    writeEscapedAttr(w.Builder, value);
+    builderAppendByte(w.Builder, #char "\"");
+}
+
+writerClose :: (w: *Writer) {
+    if w.Stack.Count == 0  return;
+    name := w.Stack[w.Stack.Count - 1];
+    hadChild := w.HasChild[w.HasChild.Count - 1];
+    w.Stack.Count -= 1;
+    w.HasChild.Count -= 1;
+
+    if w.InOpenTag {
+        w.InOpenTag = false;
+        if w.Options.SelfCloseEmpty {
+            builderAppend(w.Builder, "/>");
+        } else {
+            builderAppend(w.Builder, "></");
+            builderAppend(w.Builder, name);
+            builderAppendByte(w.Builder, #char ">");
+        }
+        if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+        return;
+    }
+
+    if w.Options.Pretty && hadChild {
+        writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
+    }
+    builderAppend(w.Builder, "</");
+    builderAppend(w.Builder, name);
+    builderAppendByte(w.Builder, #char ">");
+    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+}
+
+writerText :: (w: *Writer, text: string) {
+    if w.InOpenTag {
+        builderAppendByte(w.Builder, #char ">");
+        w.InOpenTag = false;
+    }
+    writeEscapedText(w.Builder, text);
+}
+
+writerCDATA :: (w: *Writer, text: string) {
+    if w.InOpenTag {
+        builderAppendByte(w.Builder, #char ">");
+        w.InOpenTag = false;
+    }
+    writeCDATA(w.Builder, text);
+}
+
+writerComment :: (w: *Writer, text: string) {
+    finishOpenTag(w, true);
+    if w.Stack.Count > 0  w.HasChild[w.HasChild.Count - 1] = true;
+    if w.Options.Pretty && w.Stack.Count > 0 {
+        writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
+    }
+    builderAppend(w.Builder, "<!--");
+    builderAppend(w.Builder, text);
+    builderAppend(w.Builder, "-->");
+    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+}
+
+writerPI :: (w: *Writer, target: string, data := "") {
+    finishOpenTag(w, true);
+    if w.Stack.Count > 0  w.HasChild[w.HasChild.Count - 1] = true;
+    if w.Options.Pretty && w.Stack.Count > 0 {
+        writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
+    }
+    builderAppend(w.Builder, "<?");
+    builderAppend(w.Builder, target);
+    if data.Count > 0 {
+        builderAppendByte(w.Builder, #char " ");
+        builderAppend(w.Builder, data);
+    }
+    builderAppend(w.Builder, "?>");
+    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+}
+
+#scope_file
+
+finishOpenTag :: (w: *Writer, newlineIfPretty: bool) {
+    if !w.InOpenTag  return;
+    builderAppendByte(w.Builder, #char ">");
+    if newlineIfPretty && w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+    w.InOpenTag = false;
+}
+
+writeDeclaration :: (b: *StringBuilder, version: string, encoding: string, standalone: Standalone) {
+    builderAppend(b, "<?xml version=\"");
+    builderAppend(b, version);
+    builderAppendByte(b, #char "\"");
+    if encoding.Count > 0 {
+        builderAppend(b, " encoding=\"");
+        builderAppend(b, encoding);
+        builderAppendByte(b, #char "\"");
+    }
+    if standalone == .Yes       builderAppend(b, " standalone=\"yes\"");
+    else if standalone == .No   builderAppend(b, " standalone=\"no\"");
+    builderAppend(b, "?>");
+}
+
+writeDocType :: (b: *StringBuilder, dt: *DocType) {
+    builderAppend(b, "<!DOCTYPE ");
+    builderAppend(b, dt.Name);
+    if dt.PublicId.Count > 0 {
+        builderAppend(b, " PUBLIC \"");
+        builderAppend(b, dt.PublicId);
+        builderAppend(b, "\" \"");
+        builderAppend(b, dt.SystemId);
+        builderAppendByte(b, #char "\"");
+    } else if dt.SystemId.Count > 0 {
+        builderAppend(b, " SYSTEM \"");
+        builderAppend(b, dt.SystemId);
+        builderAppendByte(b, #char "\"");
+    }
+    if dt.RawSubset.Count > 0 {
+        builderAppend(b, " [");
+        builderAppend(b, dt.RawSubset);
+        builderAppendByte(b, #char "]");
+    }
+    builderAppendByte(b, #char ">");
+}
+
+writeIndent :: (b: *StringBuilder, depth: s64, indent: string) {
+    for _: 0..<depth  builderAppend(b, indent);
+}
+
+writeNodeIndented :: (b: *StringBuilder, node: *Node, depth: s64, options: WriteOptions) {
+    if node.Kind == {
+        case .Text;
+            writeEscapedText(b, node.Value);
+
+        case .CDATA;
+            writeCDATA(b, node.Value);
+
+        case .Comment;
+            if options.Pretty  writeIndent(b, depth, options.Indent);
+            builderAppend(b, "<!--");
+            builderAppend(b, node.Value);
+            builderAppend(b, "-->");
+
+        case .ProcessingInstruction;
+            if options.Pretty  writeIndent(b, depth, options.Indent);
+            builderAppend(b, "<?");
+            builderAppend(b, node.Name);
+            if node.Value.Count > 0 {
+                builderAppendByte(b, #char " ");
+                builderAppend(b, node.Value);
+            }
+            builderAppend(b, "?>");
+
+        case .Element;
+            if options.Pretty  writeIndent(b, depth, options.Indent);
+            builderAppendByte(b, #char "<");
+            builderAppend(b, node.Name);
+            for a: node.Attrs {
+                if !a.Specified  continue;
+                builderAppendByte(b, #char " ");
+                builderAppend(b, a.Name);
+                builderAppend(b, "=\"");
+                writeEscapedAttr(b, a.Value);
+                builderAppendByte(b, #char "\"");
+            }
+
+            if node.FirstChild == null {
+                if options.SelfCloseEmpty {
+                    builderAppend(b, "/>");
+                } else {
+                    builderAppend(b, "></");
+                    builderAppend(b, node.Name);
+                    builderAppendByte(b, #char ">");
+                }
+                return;
+            }
+
+            builderAppendByte(b, #char ">");
+
+            // Pretty-print children on separate lines only if there are no non-whitespace Text/CDATA children.
+            hasText := false;
+            hasElemOrMarkup := false;
+            cur := node.FirstChild;
+            for cur != null {
+                if cur.Kind == .Text || cur.Kind == .CDATA {
+                    if !isAllXMLSpace(cur.Value)  hasText = true;
+                } else {
+                    hasElemOrMarkup = true;
+                }
+                cur = cur.NextSibling;
+            }
+
+            prettyChildren := options.Pretty && !hasText && hasElemOrMarkup;
+            if prettyChildren {
+                builderAppendByte(b, 0x0A);
+                cur = node.FirstChild;
+                for cur != null {
+                    if cur.Kind == .Text && isAllXMLSpace(cur.Value) {
+                        cur = cur.NextSibling;
+                        continue;
+                    }
+                    writeNodeIndented(b, cur, depth + 1, options);
+                    builderAppendByte(b, 0x0A);
+                    cur = cur.NextSibling;
+                }
+                writeIndent(b, depth, options.Indent);
+            } else {
+                inlineOpts := options;
+                inlineOpts.Pretty = false;
+                cur = node.FirstChild;
+                for cur != null {
+                    writeNodeIndented(b, cur, 0, inlineOpts);
+                    cur = cur.NextSibling;
+                }
+            }
+
+            builderAppend(b, "</");
+            builderAppend(b, node.Name);
+            builderAppendByte(b, #char ">");
+    }
+}
+
+writeEscapedText :: (b: *StringBuilder, s: string) {
+    for i: 0..<s.Count {
+        c := s[i];
+        if c == #char "&"       builderAppend(b, "&amp;");
+        else if c == #char "<"  builderAppend(b, "&lt;");
+        else if c == #char ">"  builderAppend(b, "&gt;");
+        else                    builderAppendByte(b, c);
+    }
+}
+
+writeEscapedAttr :: (b: *StringBuilder, s: string) {
+    for i: 0..<s.Count {
+        c := s[i];
+        if c == #char "&"       builderAppend(b, "&amp;");
+        else if c == #char "<"  builderAppend(b, "&lt;");
+        else if c == #char ">"  builderAppend(b, "&gt;");
+        else if c == #char "\"" builderAppend(b, "&quot;");
+        else if c == 0x09       builderAppend(b, "&#9;");
+        else if c == 0x0A       builderAppend(b, "&#10;");
+        else if c == 0x0D       builderAppend(b, "&#13;");
+        else                    builderAppendByte(b, c);
+    }
+}
+
+writeCDATA :: (b: *StringBuilder, s: string) {
+    builderAppend(b, "<![CDATA[");
+    // Split any "]]>" sequence so the CDATA stays well-formed.
+    pos: s64 = 0;
+    for pos < s.Count {
+        idx := Str.indexOf(s[pos..<s.Count], "]]>");
+        if idx < 0 {
+            builderAppend(b, s[pos..<s.Count]);
+            break;
+        }
+        builderAppend(b, s[pos..<pos + idx]);
+        builderAppend(b, "]]]]><![CDATA[>");
+        pos += idx + 3;
+    }
+    builderAppend(b, "]]>");
+}

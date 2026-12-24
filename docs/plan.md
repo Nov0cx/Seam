@@ -547,6 +547,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 - [ ] 3D object loader for `obj`, `gltf`, `glb`, `fbx`
 - [ ] Format parsers (`json`, `xml`)
   - [x] `INI` (zlib): `for INI.entries(text)` with sections, comments, quoted texts and an error for each bad line; `find`, `parseBool`, `writeSection` and `writePair`; test `tests/run/ini.sm`, example `examples/14_modules/ini.sm`
+  - [x] `XML` (zlib): XML 1.0 (Fifth Edition) and Namespaces in XML 1.0 parser and writer; UTF-8 and UTF-16 BOM, EOL normalization, internal DTD subset (`ENTITY`, `ATTLIST`, `ELEMENT`, `NOTATION`), entity expansion with cycle and size limits, arena-backed DOM, streaming `for XML.events(text)`, `parseFile` and `Writer`; test `tests/run/xml.sm`, example `examples/14_modules/xml.sm`
 - [ ] Data-only font format (with a tool to convert `ttf` into this format)
 - [ ] Vulkan, DirectX, Metal bindings
   - [x] Standard module `modules/Vulkan` (full Vulkan 1.4.350 C API + Vulkan Video bindings generated from Khronos `vk.xml` and `video.xml` by `tools/gen_vulkan/main.sm`, cross-platform dynamic loader `loadLibrary` / `loadGlobalProcs` / `loadInstanceProcs` / `loadDeviceProcs`, default `sType` values, `#c_layout` bitfields, 32/64-bit `enum_flags`), test `tests/run/vulkan.sm`, example `examples/14_modules/vulkan.sm`

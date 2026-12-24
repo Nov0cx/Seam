@@ -1,0 +1,347 @@
+// XML module: XML 1.0 (Fifth Edition), Namespaces, DTD/entities, UTF-16, streaming events, DOM and writer.
+#import "Core";
+XML :: #import "XML";
+MemFS :: #import "FileSystem"(impl = "Memory");
+
+expectError :: (label: string, src: string, expected: XML.Error, opts := XML.ParseOptions.{}) {
+    doc, err := XML.parse(src, opts);
+    defer XML.freeDocument(*doc);
+    if err.Kind != expected {
+        print("FAIL %: got %, expected % (%)\n", label, err.Kind, expected, err.Message);
+    } else {
+        print("err %: ok\n", label);
+    }
+}
+
+makeUTF16LE :: (s: string, allocator := TEMP) -> string {
+    buf := newArray(2 + s.Count * 2, u8, allocator);
+    buf[0] = 0xFF;
+    buf[1] = 0xFE;
+    for i: 0..<s.Count {
+        buf[2 + i * 2] = s[i];
+        buf[2 + i * 2 + 1] = 0;
+    }
+    return cast(string) buf;
+}
+
+makeUTF16BE :: (s: string, allocator := TEMP) -> string {
+    buf := newArray(2 + s.Count * 2, u8, allocator);
+    buf[0] = 0xFE;
+    buf[1] = 0xFF;
+    for i: 0..<s.Count {
+        buf[2 + i * 2] = 0;
+        buf[2 + i * 2 + 1] = s[i];
+    }
+    return cast(string) buf;
+}
+
+testBasicDOM :: () {
+    SRC :: #string END
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- prolog comment -->
+<?app-pi key="val"?>
+<catalog version="2">
+  <book id="b1" lang='en'>
+    <title>Seam &amp; Systems &lt;101&gt;</title>
+    <price currency="USD">42</price>
+    <note><![CDATA[raw <tag> & "quotes"]]></note>
+    <mixed>Hello <b>bold</b> world!</mixed>
+    <empty/>
+  </book>
+  <book id="b2">
+    <title>Chars: &#65;&#x42;&#x20AC;&#x1F600;</title>
+  </book>
+</catalog>
+<!-- epilog -->
+END;
+
+    doc, err := XML.parse(SRC);
+    assert(err.Kind == .None, err.Message);
+    defer XML.freeDocument(*doc);
+
+    print("decl: % % % %\n", doc.Declaration.Present, doc.Declaration.Version, doc.Declaration.Encoding, doc.Declaration.Standalone);
+    print("root: % ver=%\n", doc.Root.Name, XML.attrOr(doc.Root, "version", ""));
+
+    count: s64 = 0;
+    for b: XML.elements(doc.Root, "book") {
+        count += 1;
+        id, _ := XML.attr(b, "id");
+        t := XML.innerText(XML.child(b, "title"), TEMP);
+        print("book %: %\n", id, t);
+    }
+    print("books: %\n", count);
+
+    b1 := XML.child(doc.Root, "book");
+    print("note: %\n", XML.innerText(XML.child(b1, "note"), TEMP));
+    print("mixed: %\n", XML.innerText(XML.child(b1, "mixed"), TEMP));
+    print("path: %\n", XML.innerText(XML.findPath(doc.Root, "book/price"), TEMP));
+}
+
+testBOMAndEOLAndUnicode :: () {
+    // UTF-8 BOM + CRLF + lone CR + Unicode element/attr names.
+    raw := "\xEF\xBB\xBF<root>\r\n  <données café=\"a\r\nb\tc&#10;&#9;d\">line1\r\nline2\rline3</données>\r\n</root>";
+    doc, err := XML.parse(raw);
+    assert(err.Kind == .None, err.Message);
+    defer XML.freeDocument(*doc);
+
+    el := XML.child(doc.Root, "données");
+    assert(el != null, "unicode element");
+    v, ok := XML.attr(el, "café");
+    assert(ok, "unicode attr");
+    // Raw \r\n and \t become space (0x20), while &#10; and &#9; stay \n and \t.
+    print("attr norm ok: %\n", v == "a b c\n\td");
+    txt := XML.innerText(el, TEMP);
+    print("eol norm ok: %\n", txt == "line1\nline2\nline3");
+
+    // UTF-16LE and UTF-16BE.
+    u16le := makeUTF16LE("<?xml version=\"1.0\" encoding=\"UTF-16\"?><ok>le</ok>");
+    docLE, errLE := XML.parse(u16le);
+    assert(errLE.Kind == .None, errLE.Message);
+    defer XML.freeDocument(*docLE);
+    print("utf16le: %\n", XML.innerText(docLE.Root, TEMP));
+
+    u16be := makeUTF16BE("<ok>be</ok>");
+    docBE, errBE := XML.parse(u16be);
+    assert(errBE.Kind == .None, errBE.Message);
+    defer XML.freeDocument(*docBE);
+    print("utf16be: %\n", XML.innerText(docBE.Root, TEMP));
+}
+
+testNamespaces :: () {
+    SRC :: #string END
+<root xmlns="urn:default" xmlns:a="urn:alpha" a:k="1" plain="2" xml:lang="en">
+  <child xmlns:b="urn:beta">
+    <a:item b:x="9" y="8"/>
+    <unscoped xmlns=""/>
+  </child>
+</root>
+END;
+
+    doc, err := XML.parse(SRC);
+    assert(err.Kind == .None, err.Message);
+    defer XML.freeDocument(*doc);
+
+    print("root ns: % local=%\n", doc.Root.NamespaceURI, doc.Root.LocalName);
+    ak, _ := XML.attrNS(doc.Root, "urn:alpha", "k");
+    pl, _ := XML.attrNS(doc.Root, "", "plain");
+    xl, _ := XML.attrNS(doc.Root, XML.XML_NS_URI, "lang");
+    print("root attrs: a:k=% plain=% xml:lang=%\n", ak, pl, xl);
+
+    ch := XML.childNS(doc.Root, "urn:default", "child");
+    assert(ch != null, "childNS");
+    item := XML.childNS(ch, "urn:alpha", "item");
+    assert(item != null, "itemNS");
+    bx, _ := XML.attrNS(item, "urn:beta", "x");
+    print("item: prefix=% local=% ns=% b:x=%\n", item.Prefix, item.LocalName, item.NamespaceURI, bx);
+
+    un := XML.childNS(ch, "", "unscoped");
+    print("unscoped ns empty: %\n", un != null && un.NamespaceURI == "");
+}
+
+testDTDAndEntities :: () {
+    SRC :: #string END
+<!DOCTYPE doc [
+  <!ENTITY greeting "Hello, &target;!">
+  <!ENTITY target "World">
+  <!ENTITY target "IgnoredSecondDecl">
+  <!ENTITY % extra "<!ENTITY fromPE 'PE_OK'>">
+  %extra;
+  <!ENTITY ext SYSTEM "file:///etc/passwd">
+  <!ATTLIST item
+      role CDATA "member"
+      tags NMTOKENS "  one   two  "
+      kind (a|b) #FIXED "a">
+  <!ELEMENT doc (item*)>
+  <!NOTATION png SYSTEM "image/png">
+]>
+<doc>
+  <item tags="  alpha   beta  ">&greeting; &fromPE;</item>
+</doc>
+END;
+
+    doc, err := XML.parse(SRC);
+    assert(err.Kind == .None, err.Message);
+    defer XML.freeDocument(*doc);
+
+    print("doctype: % %\n", doc.DocType.Present, doc.DocType.Name);
+    item := XML.child(doc.Root, "item");
+    print("entity text: %\n", XML.innerText(item, TEMP));
+    print("default attrs: role=% kind=% tags='%'\n",
+        XML.attrOr(item, "role", ""),
+        XML.attrOr(item, "kind", ""),
+        XML.attrOr(item, "tags", ""));
+
+    // External entity reference must be rejected (XXE protection).
+    expectError("xxe", "<!DOCTYPE d [<!ENTITY x SYSTEM 'http://example.com'>]><d>&x;</d>", .InvalidEntity);
+
+    // Entity cycle detection.
+    expectError("cycle", "<!DOCTYPE d [<!ENTITY a '&b;'><!ENTITY b '&a;'>]><d>&a;</d>", .EntityCycle);
+
+    // Billion Laughs expansion bomb protection.
+    BOMB :: #string END
+<!DOCTYPE d [
+  <!ENTITY a "0123456789">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+  <!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">
+]>
+<d>&d;</d>
+END;
+    smallOpts := XML.ParseOptions.{ MaxEntityExpansions = 50 };
+    expectError("bomb", BOMB, .EntityExpansionLimit, smallOpts);
+}
+
+testEvents :: () {
+    SRC :: "<?xml version=\"1.0\"?><a x=\"1\">hi<b/></a>";
+    for ev: XML.events(SRC) {
+        if ev.Kind == .StartElement       print("ev start % self=%\n", ev.Name, ev.SelfClosing);
+        else if ev.Kind == .EndElement    print("ev end %\n", ev.Name);
+        else if ev.Kind == .Text          print("ev text '%'\n", ev.Value);
+        else if ev.Kind == .Declaration   print("ev decl %\n", ev.Declaration.Version);
+    }
+}
+
+testWriterAndFileRoundTrip :: () {
+    // Programmatic DOM + serialize + re-parse.
+    doc := XML.createDocument();
+    defer XML.freeDocument(*doc);
+    root := XML.createElement(*doc, "scene");
+    XML.setAttr(*doc, root, "name", "level \"1\" & <test>\nline2");
+    XML.appendDocChild(*doc, root);
+
+    c := XML.createComment(*doc, " auto-generated ");
+    XML.appendChild(root, c);
+    cd := XML.createCDATA(*doc, "a]]>b");
+    XML.appendChild(root, cd);
+
+    out := XML.toString(*doc, .{}, TEMP);
+
+    // Save to Memory FileSystem and parse back with parseFile.
+    fsErr := MemFS.writeEntireFile("scene.xml", cast([] u8) out);
+    assert(fsErr == .None, "writeEntireFile");
+
+    doc2, err := XML.parseFile(MemFS, "scene.xml");
+    assert(err.Kind == .None, err.Message);
+    defer XML.freeDocument(*doc2);
+
+    print("roundtrip attr: %\n", XML.attrOr(doc2.Root, "name", "") == "level \"1\" & <test>\nline2");
+    print("roundtrip cdata: %\n", XML.innerText(doc2.Root, TEMP) == "a]]>b");
+
+    // Streaming Writer.
+    b: StringBuilder;
+    defer builderFree(*b);
+    w: XML.Writer;
+    XML.writerInit(*w, *b);
+    defer XML.writerFree(*w);
+    XML.writerDeclaration(*w);
+    XML.writerOpen(*w, "cfg");
+    XML.writerAttr(*w, "v", "1");
+    XML.writerOpen(*w, "msg");
+    XML.writerText(*w, "x < y & z");
+    XML.writerClose(*w);
+    XML.writerOpen(*w, "empty");
+    XML.writerClose(*w);
+    XML.writerClose(*w);
+
+    doc3, err3 := XML.parse(builderStringView(*b));
+    assert(err3.Kind == .None, err3.Message);
+    defer XML.freeDocument(*doc3);
+    print("writer msg: %\n", XML.innerText(XML.child(doc3.Root, "msg"), TEMP));
+}
+
+testErrors :: () {
+    expectError("empty", "", .MissingRoot);
+    expectError("two roots", "<a/><b/>", .MultipleRoots);
+    expectError("mismatch", "<a></b>", .MismatchedTag);
+    expectError("unclosed", "<a><b></b>", .UnclosedTag);
+    expectError("eof tag", "<a", .UnexpectedEOF);
+    expectError("dup attr", "<a x='1' x='2'/>", .DuplicateAttribute);
+    expectError("lt in attr", "<a x='a<b'/>", .InvalidAttribute);
+    expectError("bad comment", "<a/><!-- a -- b -->", .InvalidComment);
+    expectError("comment end", "<!-- bad ---><a/>", .InvalidComment);
+    expectError("reserved pi", "<?XML version='1.0'?><a/>", .InvalidPI);
+    expectError("decl late", " <?xml version='1.0'?><a/>", .InvalidPI);
+    expectError("cdata text", "<a>bad ]]> text</a>", .InvalidText);
+    expectError("text outside", "hi<a/>", .InvalidText);
+    expectError("bad charref", "<a>&#0;</a>", .InvalidCharRef);
+    expectError("surrogate ref", "<a>&#xD800;</a>", .InvalidCharRef);
+    expectError("ctrl char", "<a>\x0B</a>", .InvalidChar);
+    expectError("unbound ns", "<p:a/>", .UnboundPrefix);
+    expectError("dup ns attr", "<a xmlns:x='u' xmlns:y='u' x:k='1' y:k='2'/>", .DuplicateAttribute);
+    expectError("empty ns bind", "<a xmlns:p=''/>", .InvalidNamespace);
+    expectError("depth", "<a><b><c/></b></a>", .MaxDepthExceeded, .{ MaxDepth = 2 });
+}
+
+main :: () {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker, HEAP);
+
+    {
+        push_context .{ Allocator = trackingAllocator(*tracker) } {
+            testBasicDOM();
+            testBOMAndEOLAndUnicode();
+            testNamespaces();
+            testDTDAndEntities();
+            testEvents();
+            testWriterAndFileRoundTrip();
+            testErrors();
+        }
+    }
+
+    print("leaks: %\n", tracker.Total);
+}
+
+/* expected
+decl: true 1.0 UTF-8 Yes
+root: catalog ver=2
+book b1: Seam & Systems <101>
+book b2: Chars: AB€😀
+books: 2
+note: raw <tag> & "quotes"
+mixed: Hello bold world!
+path: 42
+attr norm ok: true
+eol norm ok: true
+utf16le: le
+utf16be: be
+root ns: urn:default local=root
+root attrs: a:k=1 plain=2 xml:lang=en
+item: prefix=a local=item ns=urn:alpha b:x=9
+unscoped ns empty: true
+doctype: true doc
+entity text: Hello, World! PE_OK
+default attrs: role=member kind=a tags='alpha beta'
+err xxe: ok
+err cycle: ok
+err bomb: ok
+ev decl 1.0
+ev start a self=false
+ev text 'hi'
+ev start b self=true
+ev end b
+ev end a
+roundtrip attr: true
+roundtrip cdata: true
+writer msg: x < y & z
+err empty: ok
+err two roots: ok
+err mismatch: ok
+err unclosed: ok
+err eof tag: ok
+err dup attr: ok
+err lt in attr: ok
+err bad comment: ok
+err comment end: ok
+err reserved pi: ok
+err decl late: ok
+err cdata text: ok
+err text outside: ok
+err bad charref: ok
+err surrogate ref: ok
+err ctrl char: ok
+err unbound ns: ok
+err dup ns attr: ok
+err empty ns bind: ok
+err depth: ok
+leaks: 0
+*/

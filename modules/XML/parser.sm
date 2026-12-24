@@ -1,0 +1,792 @@
+// Core streaming XML 1.0 + Namespaces pull parser (zlib license, see LICENSE-ZLIB).
+
+EventIter :: struct {
+    Parser:  Parser;
+    Arena:   *Arena;
+    Backing: Allocator;
+    InitErr: ParseError;
+    HasErr:  bool;
+}
+
+// Creates a streaming pull-parser iterator over an XML document.
+// Free with eventFree(*it) when using eventNext manually.
+// Using `for XML.events(text)` frees the iterator automatically.
+events :: (src: string, options := ParseOptions.{}, allocator := context.Allocator) -> EventIter {
+    arena := new(Arena, allocator);
+    arenaInit(arena, 16 * 1024, allocator);
+    it := EventIter.{
+        Arena = arena,
+        Backing = allocator,
+    };
+    err := parserInit(*it.Parser, src, options, arenaAllocator(arena));
+    if err.Kind != .None {
+        it.InitErr = err;
+        it.HasErr = true;
+    }
+    return it;
+}
+
+eventNext :: (it: *EventIter) -> ev: Event, ok: bool {
+    if it.HasErr {
+        it.HasErr = false;
+        it.Parser.Done = true;
+        return .{
+            Kind = .Error,
+            Line = it.InitErr.Line,
+            Column = it.InitErr.Column,
+            Error = it.InitErr,
+        }, true;
+    }
+    return parserNext(*it.Parser);
+}
+
+eventFree :: (it: *EventIter) {
+    if it == null || it.Arena == null  return;
+    arenaFree(it.Arena);
+    free(it.Arena, sizeOf(Arena), it.Backing);
+    it.Arena = null;
+}
+
+forExpansion :: (list: EventIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "XML.events supports only forward iteration by value";
+    iter := list;
+    defer eventFree(*iter);
+    index: s64 = 0;
+    for true {
+        ev, ok := eventNext(*iter);
+        if !ok  break;
+        `it := ev;
+        `itIndex := index;
+        index += 1;
+        #insert body;
+    }
+}
+
+NSBinding :: struct {
+    Prefix: string;   // Empty string for default namespace (xmlns="...")
+    URI:    string;
+}
+
+OpenElement :: struct {
+    Name:         string;
+    Prefix:       string;
+    LocalName:    string;
+    NamespaceURI: string;
+    NSStart:      s64;
+}
+
+Parser :: struct {
+    Src:             string;
+    Pos:             s64;
+    Line:            s64;
+    Column:          s64;
+    Options:         ParseOptions;
+    Allocator:       Allocator;
+    DTD:             DTD;
+    PEExpansions:    s64;
+    Stack:           [..] OpenElement;
+    NSBindings:      [..] NSBinding;
+    SeenRoot:        bool;
+    RootClosed:      bool;
+    SeenDocType:     bool;
+    AtStart:         bool;
+    Done:            bool;
+    PendingEnd:      bool;
+    PendingEndEvent: Event;
+}
+
+parserInit :: (p: *Parser, src: string, options: ParseOptions, allocator: Allocator) -> ParseError {
+    normalized, err := prepareInput(src, allocator);
+    if err.Kind != .None  return err;
+
+    p.* = .{
+        Src = normalized,
+        Pos = 0,
+        Line = 1,
+        Column = 1,
+        Options = options,
+        Allocator = allocator,
+        AtStart = true,
+    };
+    dtdInit(*p.DTD, allocator);
+    p.Stack.Allocator = allocator;
+    p.NSBindings.Allocator = allocator;
+    return .{};
+}
+
+parserError :: (p: *Parser, kind: Error, msg: string) -> ParseError {
+    return .{
+        Kind = kind,
+        Line = p.Line,
+        Column = p.Column,
+        Offset = p.Pos,
+        Message = msg,
+    };
+}
+
+emitError :: (p: *Parser, err: ParseError) -> Event, bool {
+    p.Done = true;
+    return .{
+        Kind = .Error,
+        Line = err.Line,
+        Column = err.Column,
+        Error = err,
+    }, true;
+}
+
+advance :: (p: *Parser, n: s64) {
+    end := p.Pos + n;
+    if end > p.Src.Count  end = p.Src.Count;
+    for p.Pos < end {
+        if p.Src[p.Pos] == 0x0A {
+            p.Line += 1;
+            p.Column = 1;
+        } else if (p.Src[p.Pos] & 0xC0) != 0x80 {
+            p.Column += 1;
+        }
+        p.Pos += 1;
+    }
+}
+
+startsWithAt :: (p: *Parser, prefix: string) -> bool #force_inline {
+    if p.Pos + prefix.Count > p.Src.Count  return false;
+    return p.Src[p.Pos..<p.Pos + prefix.Count] == prefix;
+}
+
+skipSpace :: (p: *Parser) {
+    for p.Pos < p.Src.Count && isXMLSpace(p.Src[p.Pos])  advance(p, 1);
+}
+
+skipRequiredSpace :: (p: *Parser) -> bool {
+    start := p.Pos;
+    skipSpace(p);
+    return p.Pos > start;
+}
+
+readName :: (p: *Parser) -> name: string, ok: bool {
+    if p.Pos >= p.Src.Count  return "", false;
+    start := p.Pos;
+
+    b := p.Src[p.Pos];
+    if #likely b < 0x80 {
+        if !isASCIINameStart(b)  return "", false;
+        p.Pos += 1;
+        p.Column += 1;
+    } else {
+        cp, size, ok := Str.decode(p.Src[p.Pos..<p.Src.Count]);
+        if !ok || !isNameStartChar(cp)  return "", false;
+        p.Pos += size;
+        p.Column += 1;
+    }
+
+    for p.Pos < p.Src.Count {
+        c := p.Src[p.Pos];
+        if #likely c < 0x80 {
+            if !isASCIINameChar(c)  break;
+            p.Pos += 1;
+            p.Column += 1;
+        } else {
+            cp, size, ok := Str.decode(p.Src[p.Pos..<p.Src.Count]);
+            if !ok || !isNameChar(cp)  break;
+            p.Pos += size;
+            p.Column += 1;
+        }
+    }
+    return p.Src[start..<p.Pos], true;
+}
+
+parserNext :: (p: *Parser) -> ev: Event, ok: bool {
+    if p.PendingEnd {
+        p.PendingEnd = false;
+        return p.PendingEndEvent, true;
+    }
+    if p.Done  return .{}, false;
+
+    for true {
+        if p.Pos >= p.Src.Count {
+            if p.Stack.Count > 0 {
+                return emitError(p, parserError(p, .UnclosedTag, "unclosed XML element at end of input"));
+            }
+            if !p.SeenRoot {
+                return emitError(p, parserError(p, .MissingRoot, "XML document has no root element"));
+            }
+            p.Done = true;
+            return .{}, false;
+        }
+
+        // XML Declaration is only valid at byte offset 0.
+        if p.AtStart {
+            p.AtStart = false;
+            if startsWithAt(p, "<?xml") && p.Pos + 5 < p.Src.Count &&
+               (isXMLSpace(p.Src[p.Pos + 5]) || p.Src[p.Pos + 5] == #char "?") {
+                declLine := p.Line;
+                declCol := p.Column;
+                decl, err := parseXMLDeclaration(p);
+                if err.Kind != .None  return emitError(p, err);
+                return .{
+                    Kind = .Declaration,
+                    Declaration = decl,
+                    Line = declLine,
+                    Column = declCol,
+                }, true;
+            }
+        }
+
+        if p.Src[p.Pos] == #char "<" {
+            evLine := p.Line;
+            evCol := p.Column;
+
+            // Comment: <!-- ... -->
+            if startsWithAt(p, "<!--") {
+                body, err := parseComment(p);
+                if err.Kind != .None  return emitError(p, err);
+                return .{
+                    Kind = .Comment,
+                    Value = body,
+                    Line = evLine,
+                    Column = evCol,
+                }, true;
+            }
+
+            // Processing Instruction: <?target data?>
+            if startsWithAt(p, "<?") {
+                target, data, err := parsePI(p);
+                if err.Kind != .None  return emitError(p, err);
+                return .{
+                    Kind = .ProcessingInstruction,
+                    Name = target,
+                    Value = data,
+                    Line = evLine,
+                    Column = evCol,
+                }, true;
+            }
+
+            // CDATA: <![CDATA[ ... ]]>
+            if startsWithAt(p, "<![CDATA[") {
+                if p.Stack.Count == 0 {
+                    return emitError(p, parserError(p, .InvalidCDATA, "CDATA section is not allowed outside the root element"));
+                }
+                body, err := parseCDATA(p);
+                if err.Kind != .None  return emitError(p, err);
+                return .{
+                    Kind = .CDATA,
+                    Value = body,
+                    Line = evLine,
+                    Column = evCol,
+                }, true;
+            }
+
+            // DOCTYPE: <!DOCTYPE ...>
+            if startsWithAt(p, "<!DOCTYPE") {
+                if p.SeenRoot {
+                    return emitError(p, parserError(p, .InvalidDocType, "<!DOCTYPE> is not allowed after the root element"));
+                }
+                if p.SeenDocType {
+                    return emitError(p, parserError(p, .InvalidDocType, "duplicate <!DOCTYPE> declaration"));
+                }
+                p.SeenDocType = true;
+                advance(p, 9);
+                dt, err := parseDocType(p);
+                if err.Kind != .None  return emitError(p, err);
+                dt.Present = true;
+                return .{
+                    Kind = .DocType,
+                    Name = dt.Name,
+                    DocType = dt,
+                    Line = evLine,
+                    Column = evCol,
+                }, true;
+            }
+
+            // Closing tag: </name>
+            if startsWithAt(p, "</") {
+                ev, err := parseEndTag(p, evLine, evCol);
+                if err.Kind != .None  return emitError(p, err);
+                return ev, true;
+            }
+
+            // Opening or self-closing tag: <name ...>
+            if p.RootClosed {
+                return emitError(p, parserError(p, .MultipleRoots, "XML document cannot have more than one root element"));
+            }
+            ev, err := parseStartTag(p, evLine, evCol);
+            if err.Kind != .None  return emitError(p, err);
+            return ev, true;
+        }
+
+        // Character data (text).
+        evLine := p.Line;
+        evCol := p.Column;
+        evOff := p.Pos;
+        start := p.Pos;
+        for p.Pos < p.Src.Count && p.Src[p.Pos] != #char "<"  advance(p, 1);
+        raw := p.Src[start..<p.Pos];
+
+        // Outside the root element, only XML whitespace is permitted.
+        if p.Stack.Count == 0 {
+            for i: 0..<raw.Count {
+                if !isXMLSpace(raw[i]) {
+                    return emitError(p, .{
+                        Kind = .InvalidText,
+                        Line = evLine,
+                        Column = evCol,
+                        Offset = evOff + i,
+                        Message = "character data is not allowed outside the root element",
+                    });
+                }
+            }
+            continue;
+        }
+
+        // XML 1.0 §2.4: "]]>" must not appear in character data.
+        if Str.contains(raw, "]]>") {
+            return emitError(p, .{
+                Kind = .InvalidText,
+                Line = evLine,
+                Column = evCol,
+                Offset = evOff,
+                Message = "']]>' is not allowed in character data",
+            });
+        }
+
+        text, err := expandEntities(raw, false, false, *p.DTD, *p.Options, evLine, evCol, evOff, p.Allocator);
+        if err.Kind != .None  return emitError(p, err);
+
+        if p.Options.TrimWhitespace {
+            text = trimXMLSpace(text);
+            if text.Count == 0  continue;
+        } else if p.Options.IgnoreWhitespaceText {
+            if isAllXMLSpace(text)  continue;
+        }
+
+        return .{
+            Kind = .Text,
+            Value = text,
+            Line = evLine,
+            Column = evCol,
+        }, true;
+    }
+
+    return .{}, false;
+}
+
+trimXMLSpace :: (s: string) -> string {
+    lo: s64 = 0;
+    for lo < s.Count && isXMLSpace(s[lo])  lo += 1;
+    hi := s.Count;
+    for hi > lo && isXMLSpace(s[hi - 1])  hi -= 1;
+    return s[lo..<hi];
+}
+
+isAllXMLSpace :: (s: string) -> bool {
+    for i: 0..<s.Count {
+        if !isXMLSpace(s[i])  return false;
+    }
+    return true;
+}
+
+// Parses <?xml version="1.0" encoding="..." standalone="yes|no"?>
+parseXMLDeclaration :: (p: *Parser) -> decl: Declaration, err: ParseError {
+    decl: Declaration;
+    decl.Present = true;
+    advance(p, 5); // "<?xml"
+
+    // version is required first.
+    if !skipRequiredSpace(p)  return decl, parserError(p, .InvalidDeclaration, "expected whitespace after '<?xml'");
+    vName, okV := readName(p);
+    if !okV || vName != "version"  return decl, parserError(p, .InvalidDeclaration, "expected 'version' in XML declaration");
+    if !readEq(p)  return decl, parserError(p, .InvalidDeclaration, "expected '=' after 'version'");
+    ver, okVer := readQuotedLiteral(p);
+    if !okVer || !isValidXMLVersion(ver)  return decl, parserError(p, .InvalidDeclaration, "invalid XML version");
+    decl.Version = ver;
+
+    // Optional encoding, then optional standalone.
+    hadSpace := skipRequiredSpace(p);
+    if startsWithAt(p, "encoding") {
+        if !hadSpace  return decl, parserError(p, .InvalidDeclaration, "expected whitespace before 'encoding'");
+        advance(p, 8);
+        if !readEq(p)  return decl, parserError(p, .InvalidDeclaration, "expected '=' after 'encoding'");
+        enc, okEnc := readQuotedLiteral(p);
+        if !okEnc || !isValidEncName(enc)  return decl, parserError(p, .InvalidDeclaration, "invalid encoding name in XML declaration");
+        decl.Encoding = enc;
+        hadSpace = skipRequiredSpace(p);
+    }
+
+    if startsWithAt(p, "standalone") {
+        if !hadSpace  return decl, parserError(p, .InvalidDeclaration, "expected whitespace before 'standalone'");
+        advance(p, 10);
+        if !readEq(p)  return decl, parserError(p, .InvalidDeclaration, "expected '=' after 'standalone'");
+        st, okSt := readQuotedLiteral(p);
+        if !okSt  return decl, parserError(p, .InvalidDeclaration, "expected quoted value for 'standalone'");
+        if st == "yes"       decl.Standalone = .Yes;
+        else if st == "no"   decl.Standalone = .No;
+        else                 return decl, parserError(p, .InvalidDeclaration, "standalone must be 'yes' or 'no'");
+        skipSpace(p);
+    }
+
+    if !startsWithAt(p, "?>") {
+        return decl, parserError(p, .InvalidDeclaration, "expected '?>' to close XML declaration");
+    }
+    advance(p, 2);
+    return decl, .{};
+}
+
+readEq :: (p: *Parser) -> bool {
+    skipSpace(p);
+    if p.Pos >= p.Src.Count || p.Src[p.Pos] != #char "="  return false;
+    advance(p, 1);
+    skipSpace(p);
+    return true;
+}
+
+isValidXMLVersion :: (s: string) -> bool {
+    if s.Count < 3 || s[0] != #char "1" || s[1] != #char "."  return false;
+    for i: 2..<s.Count {
+        if !Str.isDigit(s[i])  return false;
+    }
+    return true;
+}
+
+isValidEncName :: (s: string) -> bool {
+    if s.Count == 0 || !isEncNameStart(s[0])  return false;
+    for i: 1..<s.Count {
+        if !isEncNameChar(s[i])  return false;
+    }
+    return true;
+}
+
+// Parses <!-- ... --> validating XML 1.0 §2.5 (no "--" inside, no "--->").
+parseComment :: (p: *Parser) -> body: string, err: ParseError {
+    advance(p, 4); // "<!--"
+    start := p.Pos;
+    for p.Pos < p.Src.Count {
+        if startsWithAt(p, "--") {
+            if startsWithAt(p, "-->") {
+                body := p.Src[start..<p.Pos];
+                advance(p, 3);
+                return body, .{};
+            }
+            return "", parserError(p, .InvalidComment, "'--' is not allowed inside XML comments");
+        }
+        advance(p, 1);
+    }
+    return "", parserError(p, .UnexpectedEOF, "unterminated XML comment");
+}
+
+// Parses <?target data?> validating XML 1.0 §2.6 (target cannot be "xml" case-insensitively).
+parsePI :: (p: *Parser) -> target: string, data: string, err: ParseError {
+    advance(p, 2); // "<?"
+    target, ok := readName(p);
+    if !ok  return "", "", parserError(p, .InvalidPI, "expected processing instruction target name");
+    if Str.equalsIgnoreCase(target, "xml") {
+        return "", "", parserError(p, .InvalidPI, "processing instruction target 'xml' is reserved");
+    }
+    if p.Options.ProcessNamespaces && Str.contains(target, #char ":") {
+        return "", "", parserError(p, .InvalidNamespace, "processing instruction target cannot contain ':'");
+    }
+
+    if startsWithAt(p, "?>") {
+        advance(p, 2);
+        return target, "", .{};
+    }
+    if !skipRequiredSpace(p) {
+        return "", "", parserError(p, .InvalidPI, "expected whitespace or '?>' after processing instruction target");
+    }
+
+    start := p.Pos;
+    for p.Pos < p.Src.Count {
+        if startsWithAt(p, "?>") {
+            data := p.Src[start..<p.Pos];
+            advance(p, 2);
+            return target, data, .{};
+        }
+        advance(p, 1);
+    }
+    return "", "", parserError(p, .UnexpectedEOF, "unterminated processing instruction");
+}
+
+parseCDATA :: (p: *Parser) -> body: string, err: ParseError {
+    advance(p, 9); // "<![CDATA["
+    start := p.Pos;
+    for p.Pos < p.Src.Count {
+        if startsWithAt(p, "]]>") {
+            body := p.Src[start..<p.Pos];
+            advance(p, 3);
+            return body, .{};
+        }
+        advance(p, 1);
+    }
+    return "", parserError(p, .UnexpectedEOF, "unterminated CDATA section");
+}
+
+parseStartTag :: (p: *Parser, evLine: s64, evCol: s64) -> ev: Event, err: ParseError {
+    advance(p, 1); // '<'
+    name, okName := readName(p);
+    if !okName  return .{}, parserError(p, .InvalidName, "expected element name after '<'");
+
+    if p.Options.MaxDepth > 0 && p.Stack.Count >= p.Options.MaxDepth {
+        return .{}, parserError(p, .MaxDepthExceeded, "maximum XML nesting depth exceeded");
+    }
+
+    elemPrefix := "";
+    elemLocal := name;
+    if p.Options.ProcessNamespaces {
+        pr, lo, okQ := splitQName(name);
+        if !okQ  return .{}, parserError(p, .InvalidNamespace, "invalid qualified element name");
+        if pr == "xmlns"  return .{}, parserError(p, .InvalidNamespace, "element prefix cannot be 'xmlns'");
+        elemPrefix = pr;
+        elemLocal = lo;
+    }
+
+    attrs: [..] Attribute;
+    attrs.Allocator = p.Allocator;
+    selfClosing := false;
+    tagClosed := false;
+
+    for p.Pos < p.Src.Count {
+        hadSpace := skipRequiredSpace(p);
+        if p.Pos >= p.Src.Count  return .{}, parserError(p, .UnexpectedEOF, "unterminated start tag");
+
+        if p.Src[p.Pos] == #char ">" {
+            advance(p, 1);
+            tagClosed = true;
+            break;
+        }
+        if startsWithAt(p, "/>") {
+            selfClosing = true;
+            advance(p, 2);
+            tagClosed = true;
+            break;
+        }
+
+        if !hadSpace {
+            return .{}, parserError(p, .InvalidAttribute, "expected whitespace before attribute");
+        }
+
+        attrLine := p.Line;
+        attrCol := p.Column;
+        attrOff := p.Pos;
+        attrName, okAttr := readName(p);
+        if !okAttr  return .{}, parserError(p, .InvalidName, "expected attribute name");
+
+        // Duplicate exact attribute name check (§3.1 WFC: Unique Att Spec).
+        for existing: attrs {
+            if existing.Name == attrName {
+                return .{}, parserError(p, .DuplicateAttribute, "duplicate attribute name");
+            }
+        }
+
+        if !readEq(p)  return .{}, parserError(p, .InvalidAttribute, "expected '=' after attribute name");
+
+        if p.Pos >= p.Src.Count  return .{}, parserError(p, .UnexpectedEOF, "unterminated attribute value");
+        quote := p.Src[p.Pos];
+        if quote != #char "\"" && quote != #char "'" {
+            return .{}, parserError(p, .InvalidAttribute, "expected quote to start attribute value");
+        }
+        advance(p, 1);
+        valStart := p.Pos;
+        for p.Pos < p.Src.Count && p.Src[p.Pos] != quote {
+            if p.Src[p.Pos] == #char "<" {
+                return .{}, parserError(p, .InvalidAttribute, "'<' is not allowed in attribute values");
+            }
+            advance(p, 1);
+        }
+        if p.Pos >= p.Src.Count  return .{}, parserError(p, .UnexpectedEOF, "unterminated attribute value");
+        rawVal := p.Src[valStart..<p.Pos];
+        advance(p, 1);
+
+        attDef := dtdFindAttDef(*p.DTD, name, attrName);
+        collapseSpace := attDef != null && attDef.Type != .CDATA;
+        val, expErr := expandEntities(rawVal, true, collapseSpace, *p.DTD, *p.Options, attrLine, attrCol, attrOff, p.Allocator);
+        if expErr.Kind != .None  return .{}, expErr;
+
+        arrayAdd(*attrs, Attribute.{
+            Name = attrName,
+            LocalName = attrName,
+            Value = val,
+            Specified = true,
+        });
+    }
+
+    if !tagClosed  return .{}, parserError(p, .UnexpectedEOF, "unterminated start tag");
+
+    // Apply default attributes from DTD <!ATTLIST> if enabled.
+    if p.Options.ApplyDefaultAttributes && p.DTD.AttDefs.Count > 0 {
+        for d: p.DTD.AttDefs {
+            if d.ElementName != name  continue;
+            if d.DefaultKind != .Default && d.DefaultKind != .Fixed  continue;
+            found := false;
+            for existing: attrs {
+                if existing.Name == d.AttrName {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                arrayAdd(*attrs, Attribute.{
+                    Name = d.AttrName,
+                    LocalName = d.AttrName,
+                    Value = d.DefaultValue,
+                    Specified = false,
+                });
+            }
+        }
+    }
+
+    nsStart := p.NSBindings.Count;
+    elemURI := "";
+
+    if p.Options.ProcessNamespaces {
+        // Pass 1: register xmlns and xmlns:* bindings.
+        for i: 0..<attrs.Count {
+            a := *attrs[i];
+            if a.Name == "xmlns" {
+                if a.Value == XML_NS_URI || a.Value == XMLNS_NS_URI {
+                    return .{}, parserError(p, .InvalidNamespace, "reserved namespace URI cannot be bound to default namespace");
+                }
+                a.NamespaceURI = XMLNS_NS_URI;
+                arrayAdd(*p.NSBindings, NSBinding.{ Prefix = "", URI = a.Value });
+            } else if Str.startsWith(a.Name, "xmlns:") {
+                pr, lo, okQ := splitQName(a.Name);
+                if !okQ  return .{}, parserError(p, .InvalidNamespace, "invalid namespace declaration name");
+                a.Prefix = pr;
+                a.LocalName = lo;
+                a.NamespaceURI = XMLNS_NS_URI;
+                if lo == "xmlns" {
+                    return .{}, parserError(p, .InvalidNamespace, "prefix 'xmlns' cannot be bound");
+                }
+                if lo == "xml" && a.Value != XML_NS_URI {
+                    return .{}, parserError(p, .InvalidNamespace, "prefix 'xml' must only be bound to its reserved URI");
+                }
+                if lo != "xml" && (a.Value == XML_NS_URI || a.Value == XMLNS_NS_URI) {
+                    return .{}, parserError(p, .InvalidNamespace, "reserved namespace URI cannot be bound to another prefix");
+                }
+                if a.Value.Count == 0 {
+                    return .{}, parserError(p, .InvalidNamespace, "empty namespace URI is not allowed for prefixed binding in XML 1.0");
+                }
+                arrayAdd(*p.NSBindings, NSBinding.{ Prefix = lo, URI = a.Value });
+            }
+        }
+
+        // Resolve element namespace.
+        if elemPrefix.Count > 0 {
+            uri, okNS := resolvePrefix(p, elemPrefix);
+            if !okNS  return .{}, parserError(p, .UnboundPrefix, "unbound namespace prefix on element");
+            elemURI = uri;
+        } else {
+            uri, okNS := resolvePrefix(p, "");
+            if okNS  elemURI = uri;
+        }
+
+        // Pass 2: resolve non-xmlns attributes and check duplicate expanded names.
+        for i: 0..<attrs.Count {
+            a := *attrs[i];
+            if a.Name == "xmlns" || Str.startsWith(a.Name, "xmlns:")  continue;
+            pr, lo, okQ := splitQName(a.Name);
+            if !okQ  return .{}, parserError(p, .InvalidNamespace, "invalid qualified attribute name");
+            a.Prefix = pr;
+            a.LocalName = lo;
+            if pr.Count > 0 {
+                uri, okNS := resolvePrefix(p, pr);
+                if !okNS  return .{}, parserError(p, .UnboundPrefix, "unbound namespace prefix on attribute");
+                a.NamespaceURI = uri;
+            }
+            // Check duplicate expanded attribute name (same non-empty NamespaceURI and LocalName).
+            if a.NamespaceURI.Count > 0 {
+                for j: 0..<i {
+                    other := attrs[j];
+                    if other.NamespaceURI == a.NamespaceURI && other.LocalName == a.LocalName {
+                        return .{}, parserError(p, .DuplicateAttribute, "duplicate expanded attribute name");
+                    }
+                }
+            }
+        }
+    }
+
+    p.SeenRoot = true;
+
+    attrSlice: [] Attribute;
+    if attrs.Count > 0 {
+        attrSlice = attrs[0..<attrs.Count];
+    }
+
+    ev := Event.{
+        Kind = .StartElement,
+        Name = name,
+        Prefix = elemPrefix,
+        LocalName = elemLocal,
+        NamespaceURI = elemURI,
+        Attrs = attrSlice,
+        SelfClosing = selfClosing,
+        Line = evLine,
+        Column = evCol,
+    };
+
+    if selfClosing {
+        // Pop namespaces immediately and queue matching EndElement.
+        p.NSBindings.Count = nsStart;
+        if p.Stack.Count == 0  p.RootClosed = true;
+        p.PendingEnd = true;
+        p.PendingEndEvent = .{
+            Kind = .EndElement,
+            Name = name,
+            Prefix = elemPrefix,
+            LocalName = elemLocal,
+            NamespaceURI = elemURI,
+            Line = p.Line,
+            Column = p.Column,
+        };
+    } else {
+        arrayAdd(*p.Stack, OpenElement.{
+            Name = name,
+            Prefix = elemPrefix,
+            LocalName = elemLocal,
+            NamespaceURI = elemURI,
+            NSStart = nsStart,
+        });
+    }
+
+    return ev, .{};
+}
+
+parseEndTag :: (p: *Parser, evLine: s64, evCol: s64) -> ev: Event, err: ParseError {
+    advance(p, 2); // "</"
+    name, okName := readName(p);
+    if !okName  return .{}, parserError(p, .InvalidName, "expected element name after '</'");
+    skipSpace(p);
+    if p.Pos >= p.Src.Count || p.Src[p.Pos] != #char ">" {
+        return .{}, parserError(p, .InvalidName, "expected '>' to close end tag");
+    }
+    advance(p, 1);
+
+    if p.Stack.Count == 0 {
+        return .{}, parserError(p, .UnexpectedCloseTag, "unexpected closing tag");
+    }
+    top := p.Stack[p.Stack.Count - 1];
+    if top.Name != name {
+        return .{}, parserError(p, .MismatchedTag, "closing tag does not match opening tag");
+    }
+    p.Stack.Count -= 1;
+    p.NSBindings.Count = top.NSStart;
+    if p.Stack.Count == 0  p.RootClosed = true;
+
+    return .{
+        Kind = .EndElement,
+        Name = top.Name,
+        Prefix = top.Prefix,
+        LocalName = top.LocalName,
+        NamespaceURI = top.NamespaceURI,
+        Line = evLine,
+        Column = evCol,
+    }, .{};
+}
+
+resolvePrefix :: (p: *Parser, prefix: string) -> uri: string, ok: bool {
+    if prefix == "xml"  return XML_NS_URI, true;
+    for < i: 0..<p.NSBindings.Count {
+        if p.NSBindings[i].Prefix == prefix {
+            return p.NSBindings[i].URI, true;
+        }
+    }
+    return "", false;
+}
