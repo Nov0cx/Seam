@@ -477,7 +477,7 @@ modules/Gfx/
 
 **Struct and array constants.** A compound literal whose elements are all constants (constant values, procedure names, `null` and other such literals) is a constant: `HEAP :: Allocator.{ heapProc, null };`. Such a constant can be a parameter default, a field default and an `#add_context` default. Each use is a new value of the type; its address cannot be taken.
 
-**Array literals.** In `T.[a, b, c]`, `T` is the type of the literal when it is an array, `#simd` or slice type: `[4] s32.[1, 2]` (the other elements are zero), `[] string.["a", "b"]`. Any other `T` is the element type, and the count comes from the elements: `string.["a", "b"]` is `[2] string.["a", "b"]`.
+**Array literals.** In `T.[a, b, c]`, `T` is the type of the literal when it is an array, `#simd` or slice type: `[4] s32.[1, 2]` (the other elements are zero), `[] string.["a", "b"]`. Any other `T` is the element type, and the count comes from the elements: `string.["a", "b"]` is `[2] string.["a", "b"]`. The elements of a slice literal are in a hidden local of the enclosing block, as for an array that converts to a slice. In a constant and in a constant initializer of a global they are static data.
 
 **Implicit conversions.** Only these conversions are implicit:
 

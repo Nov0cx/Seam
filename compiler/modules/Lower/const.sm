@@ -31,10 +31,18 @@ defaultStructElems :: (l: *Lowerer, t: *Types.Type) -> [] IR.Value {
 
 // A compile-time constant expression for a global: a scalar, a procedure or a compound literal.
 lowerConstExpr :: (l: *Lowerer, n: *Ast.Node, expectedT: *Types.Type) -> IR.Value {
+    from := typeOf(l, n);
+    if from != null && expectedT != null && expectedT.IsAny && !from.IsAny {
+        g := IR.addGlobal(l.M, .{ Name = "any_data", Type = from, Value = lowerConstExpr(l, n, from) });
+        return aggValue(l, expectedT, IR.valGlobal(emitTypeInfo(l, from)), IR.valGlobal(g));
+    }
     of, isType := HM.get(l.Checked.TypeValues, n);
     if isType  return IR.valGlobal(emitTypeInfo(l, of));
     value, isValue := HM.get(l.Checked.Values, n);
     if isValue  return constValue(l, value, expectedT);
+    if from != null && expectedT != null && isArrayToSlice(from, expectedT) {
+        return constSlice(l, "slice_data", from, lowerConstExpr(l, n, from), expectedT);
+    }
     if n.Kind == {
         case .Paren;
             return lowerConstExpr(l, (cast(*Ast.Paren) n).Expr, expectedT);
@@ -65,6 +73,10 @@ lowerConstExpr :: (l: *Lowerer, n: *Ast.Node, expectedT: *Types.Type) -> IR.Valu
 
 lowerConstCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.Value {
     tu := Types.underlying(t);
+    if tu.Kind == .Slice {
+        arrT := Types.arrayOf(*l.Checked.Table, tu.Elem, v.Elems.Count);
+        return constSlice(l, "slice_data", arrT, lowerConstCompound(l, v, arrT), t);
+    }
     if tu.Kind == .Array {
         elems := newArray(tu.Len, IR.Value, TEMP);
         def   := lowerConstDefault(l, tu.Elem);
@@ -319,9 +331,16 @@ typeInfoSlice :: (l: *Lowerer, name: string, elem: *Types.Type, elems: [] IR.Val
     if elems.Count == 0  return IR.valZero();
     tbl  := *l.Checked.Table;
     arrT := Types.arrayOf(tbl, elem, elems.Count);
-    g    := IR.addGlobal(l.M, .{ Name = name, Type = arrT, Value = IR.valAgg(IR.addAggregate(l.M, arrT, elems)) });
-    arrayAdd(*l.Sh.TypeInfoData, g);
-    return aggValue(l, Types.sliceOf(tbl, elem), IR.valGlobal(g), intConst(elems.Count));
+    return constSlice(l, name, arrT, IR.valAgg(IR.addAggregate(l.M, arrT, elems)), Types.sliceOf(tbl, elem));
+}
+
+// A constant of the slice type t over a new global with the array value of type arrT.
+constSlice :: (l: *Lowerer, name: string, arrT: *Types.Type, value: IR.Value, t: *Types.Type) -> IR.Value {
+    count := Types.underlying(arrT).Len;
+    if count == 0  return IR.valZero();
+    g := IR.addGlobal(l.M, .{ Name = name, Type = arrT, Value = value });
+    arrayAdd(*l.Sh.SliceData, g);
+    return aggValue(l, t, IR.valGlobal(g), intConst(count));
 }
 
 // The TypeInfoInterface global of info.
@@ -368,7 +387,7 @@ emitInterfaceInfo :: (l: *Lowerer, info: *Check.InterfaceInfo) -> IR.Global {
     implsSlice  := typeInfoSlice(l, "__ti_iface_impls", Types.tString, impls);
     value := aggValue(l, tbl.TTiInterface, name, paramsSlice, procsSlice, constsSlice, typesSlice, implsSlice);
     g := IR.addGlobal(l.M, .{ Name = aprint(l.M.Alloc, "__ti_interface.%", info.Name), Type = tbl.TTiInterface, Value = value });
-    arrayAdd(*l.Sh.TypeInfoData, g);
+    arrayAdd(*l.Sh.SliceData, g);
     HM.set(l.IfaceInfos, info, g);
     return g;
 }
@@ -403,7 +422,7 @@ emitInstanceInfo :: (l: *Lowerer, info: *Check.InstanceInfo) -> IR.Global {
     constsSlice := typeInfoSlice(l, "__ti_iface_values", tbl.TTiIfaceValue, consts);
     value := aggValue(l, tbl.TTiIfaceInstance, iface, implName, argsSlice, constsSlice);
     g := IR.addGlobal(l.M, .{ Name = aprint(l.M.Alloc, "__ti_instance.%.%", info.Iface.Name, info.ImplName), Type = tbl.TTiIfaceInstance, Value = value });
-    arrayAdd(*l.Sh.TypeInfoData, g);
+    arrayAdd(*l.Sh.SliceData, g);
     HM.set(l.InstanceInfos, info, g);
     return g;
 }
