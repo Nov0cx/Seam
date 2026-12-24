@@ -164,3 +164,5 @@ seam build examples/10_build/Build.sm - test
 | `word_count.sm` | Word frequencies of the files in a directory |
 | `ascii_raytracer.sm` | A ray tracer with ASCII output |
 | `ui.sm` | The UI module: immediate mode widgets from struct notes |
+| `ui_editor.sm` | The UI module in a window, drawn with Vulkan: docked panels, node graph, timeline, curve editor, profiler |
+| `vulkan.sm` | A triangle with Vulkan 1.3: swapchain, pipeline, vertex buffer and push constants |

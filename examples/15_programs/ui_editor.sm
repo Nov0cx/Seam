@@ -1,0 +1,459 @@
+// The UI module as a tool with docked panels, drawn with Vulkan. modules/VulkanApp makes the device
+// and the swapchain, modules/VulkanUI draws the batches of the UI. The font is a small one in this
+// file: a real program measures and draws the text with a font library.
+//
+// Run: seam run examples/15_programs/ui_editor.sm
+//      seam run examples/15_programs/ui_editor.sm -- picture.bmp   (writes one frame and ends)
+
+#import "Core";
+#import "Math";
+#import "UI";
+#import "VulkanApp";
+#import "VulkanUI";
+Str     :: #import "Strings";
+Win     :: #import "Window"(impl = "OS");
+Clock   :: #import "Clock"(impl = "OS");
+Process :: #import "Process"(impl = "OS");
+
+Vec2 :: [2] f32;        // of the UI module; Math has a struct with this name
+
+LightKind :: enum u8 { Point; Spot; Sun; }
+
+LayerSet :: enum_flags u8 { Opaque; Water; Foliage; Effects; }
+
+Light :: struct {
+    Kind:      LightKind;
+    Tint:      Color;
+    Intensity: f32 @range(0, 20) @tooltip("Kilolumen");
+    Shadows:   bool = true;
+}
+
+Entity :: struct {
+    ID:       u64 @hide;
+    Name:     string;
+    Position: [3] f32 @step(0.05);
+    Rotation: [3] f32 @step(0.5);
+    Layers:   LayerSet;
+    Light:    Light;
+}
+
+MaterialNode :: struct { ID: u64; Name: string; Pos: Vec2; Accent: Color; }
+
+Link :: struct { From, To: u64; }
+
+Shot :: struct { Name: string; Start, Length: f64; }
+
+Editor :: struct {
+    Entities: [..] Entity;
+    Selected: s64;
+    Graph:    GraphView;
+    Nodes:    [..] MaterialNode;
+    Links:    [..] Link;
+    Curve:    [..] CurveKey;
+    Time:     TimelineView;
+    Shots:    [..] Shot;
+    Shot:     s64;
+    View:     ViewportInfo;
+    Frames:   [64] f32;
+    Frame:    s64;
+    Sort:     TableSort;
+    Palette:  bool;
+    About:    bool;
+    Notes:    [..] u8;
+}
+
+COMMANDS :: Command.[.{ "Add entity", "Ctrl+N" }, .{ "Dark theme", "" }, .{ "Light theme", "" }, .{ "Contrast theme", "" }, .{ "Reset layout", "" }, .{ "About", "" }];
+
+setUp :: (e: *Editor) {
+    names := string.["Sun", "Lantern", "Campfire", "Gate", "Watchtower", "Birch 01", "Birch 02", "River"];
+    for name, i: names {
+        arrayAdd(*e.Entities, .{
+            ID = cast(u64) (i + 1), Name = name, Position = .[cast(f32) i * 1.5, 0, -2], Layers = .Opaque,
+            Light = .{ Kind = .Point, Tint = hsvToRGB(.[cast(f32) i / 8, 0.5, 1]), Intensity = 4 }
+        });
+    }
+    e.Selected = 1;
+    arrayAdd(*e.Nodes, .{ 1, "Noise", .{ 30, 40 }, hex(0x3E6D8F) });
+    arrayAdd(*e.Nodes, .{ 2, "Albedo", .{ 30, 170 }, hex(0x8F6A3E) });
+    arrayAdd(*e.Nodes, .{ 3, "Blend", .{ 250, 80 }, hex(0x5C3E8F) });
+    arrayAdd(*e.Nodes, .{ 4, "Surface", .{ 470, 90 }, hex(0x3E8F5C) });
+    arrayAdd(*e.Links, .{ 11, 30 });
+    arrayAdd(*e.Links, .{ 21, 31 });
+    arrayAdd(*e.Links, .{ 33, 40 });
+    arrayAdd(*e.Curve, .{ Time = 0, Value = 0 });
+    arrayAdd(*e.Curve, .{ Time = 0.4, Value = 0.9, In = 1, Out = 1 });
+    arrayAdd(*e.Curve, .{ Time = 1, Value = 0.6 });
+    arrayAdd(*e.Shots, .{ "Wide", 0, 2.5 });
+    arrayAdd(*e.Shots, .{ "Close up", 2.5, 1.5 });
+    arrayAdd(*e.Shots, .{ "Gate opens", 4.5, 3 });
+    e.Time = .{ Time = 1.2 };
+}
+
+runCommand :: (e: *Editor, dock: *Dock, index: s64) {
+    ui := context.UI;
+    if index == {
+        case 0;
+            arrayAdd(*e.Entities, .{ ID = cast(u64) (e.Entities.Count + 1), Name = "New entity" });
+            e.Selected = e.Entities.Count - 1;
+            uiToast("Entity added", .Success);
+        case 1; uiSetThemeName(ui, "Dark");
+        case 2; uiSetThemeName(ui, "Light");
+        case 3; uiSetThemeName(ui, "Contrast");
+        case 4; dockReset(dock);
+        case 5; e.About = true;
+        case;
+    }
+}
+
+layout :: (dock: *Dock) {
+    left, rest := dockSplit(dock, null, .Left, 0.18);
+    main, right := dockSplit(dock, rest, .Right, 0.32);
+    top, bottom := dockSplit(dock, main, .Bottom, 0.38);
+    dockPlace(dock, "Hierarchy", left);
+    dockPlace(dock, "Inspector", right);
+    dockPlace(dock, "Viewport", top);
+    dockPlace(dock, "Material", top);
+    dockPlace(dock, "Timeline", bottom);
+    dockPlace(dock, "Curve", bottom);
+    dockPlace(dock, "Profiler", bottom);
+}
+
+drawEditor :: (e: *Editor) {
+    command: s64 = -1;
+    menuBar {
+        menu("File") {
+            if menuItem("Add entity", shortcutText(.N, .Ctrl))  command = 0;
+            subMenu("Open recent") {
+                menuItem("valley.scene");
+                menuItem("harbor.scene");
+            }
+        }
+        menu("View") {
+            if menuItem("Dark theme", checked = uiTheme().Name == "Dark")          command = 1;
+            if menuItem("Light theme", checked = uiTheme().Name == "Light")        command = 2;
+            if menuItem("Contrast theme", checked = uiTheme().Name == "Contrast")  command = 3;
+            menuDivider();
+            if menuItem("Reset layout")  command = 4;
+        }
+        menu("Help") {
+            if menuItem("Commands", shortcutText(.P, .Ctrl))  e.Palette = true;
+            if menuItem("About")  command = 5;
+        }
+    }
+    if shortcut(.N, .Ctrl)  command = 0;
+    if shortcut(.P, .Ctrl)  e.Palette = true;
+    picked := commandPalette(*e.Palette, COMMANDS);
+    if picked >= 0  command = picked;
+
+    dock := dockSpace("main");
+    if dock.Fresh  layout(dock);
+    if command >= 0  runCommand(e, dock, command);
+
+    dockPanel(dock, "Hierarchy", el = .{ Pad = edgesAll(4) }) {
+        scroll() {
+            for virtualRows(e.Entities.Count, 24) {
+                s := treeRow(e.Entities[it].Name, 0, null, it == e.Selected);
+                if s.Clicked  e.Selected = it;
+            }
+        }
+    }
+    dockPanel(dock, "Inspector", el = .{ Pad = edgesAll(8) }) {
+        scroll(el = .{ Gap = .{ 6, 6 }, Pad = .{ Right = 12 } }) {
+            // The key gives each entity its own text fields and open sections.
+            uiKey(e.Entities[e.Selected].ID) { inspect(*e.Entities[e.Selected]); }
+            treeNode("Notes") { textArea(*e.Notes, 80, placeholder = "Text for the team"); }
+        }
+    }
+    dockPanel(dock, "Viewport") {
+        viewport(imageTexture, *e.View) {
+            box(.{ Position = .Absolute, Inset = .{ Left = 10, Top = 10 }, W = FIT, Pad = edgesXY(8, 4), Radius = cornersAll(4), Bg = rgba(0, 0, 0, 0.5) }) {
+                label(fprint("% x %", e.View.Width, e.View.Height), .{ Color = rgba(1, 1, 1) });
+            }
+        }
+    }
+    dockPanel(dock, "Material") { materialGraph(e); }
+    dockPanel(dock, "Timeline") {
+        timeline(*e.Time) {
+            timelineTrack(*e.Time, "Camera") {
+                for * it, i: e.Shots  if timelineClip(*e.Time, it.Name, *it.Start, *it.Length, i == e.Shot).Pressed  e.Shot = i;
+            }
+            timelineTrack(*e.Time, "Fade") {
+                for * e.Shots  uiKey(it.Name) { timelineKey(*e.Time, *it.Start); }
+            }
+        }
+    }
+    dockPanel(dock, "Curve", el = .{ Pad = edgesAll(8) }) { curveEditor(*e.Curve, el = .{ H = FILL }); }
+    dockPanel(dock, "Profiler", el = .{ Pad = edgesAll(8), Gap = .{ 8, 8 } }) { profiler(e); }
+
+    modal(*e.About, "About") {
+        label("The widgets of the UI module, drawn in software.");
+        row(el = .{ Justify = .End }) {
+            if primaryButton("Close")  e.About = false;
+        }
+    }
+}
+
+materialGraph :: (e: *Editor) {
+    g := *e.Graph;
+    nodeGraph(g) {
+        for * e.Nodes {
+            graphNode(g, it.ID, it.Name, *it.Pos, it.Accent) {
+                if it.ID == {
+                    case 1; graphOutput(g, 11, "Value", hex(0x7FB3D9));
+                    case 2; graphOutput(g, 21, "Color", hex(0xE0B060));
+                    case 3;
+                        graphInput(g, 30, "Factor", hex(0x7FB3D9));
+                        graphInput(g, 31, "Color", hex(0xE0B060));
+                        graphOutput(g, 33, "Color", hex(0xE0B060));
+                    case; graphInput(g, 40, "Base color", hex(0xE0B060));
+                }
+            }
+        }
+        for e.Links  graphLink(g, it.From, it.To);
+    }
+    if g.Linked {
+        // An input has one link.
+        for * e.Links  if it.To == g.LinkIn {
+            it.From = g.LinkOut;
+            return;
+        }
+        arrayAdd(*e.Links, .{ g.LinkOut, g.LinkIn });
+    }
+}
+
+PASSES :: TableColumn.[.{ Title = "Pass", Width = 160 }, .{ Title = "ms", Width = 70, Align = .End }, .{ Title = "Draws", Width = 70, Align = .End }];
+
+profiler :: (e: *Editor) {
+    row(12) {
+        column(6, .{ W = grow(1) }) {
+            budgetBar("Frame", 12.4, 16.6);
+            budgetBar("Shadows", 3.1, 2.5);
+            plotLines(e.Frames, 48, 0, 20);
+        }
+        names := string.["Depth", "Shadows", "Opaque", "Water", "Post"];
+        for tableRows(PASSES, names.Count, *e.Sort, el = .{ W = grow(1), H = px(130) }) {
+            tableRow(false);
+            tableCell(names[it]);
+            tableCell(numberText(1.2 + cast(f64) it * 0.7, 2));
+            tableCell(fprint("%", 120 + it * 85));
+        }
+    }
+    range: *TimeRange = uiState(TimeRange, .{});
+    flameGraph(FlameSpan.[
+        .{ Name = "Frame", Start = 0, End = 12.4 }, .{ Name = "Simulate", Start = 0.2, End = 4, Depth = 1 }, .{ Name = "Render", Start = 4.2, End = 12, Depth = 1 },
+        .{ Name = "Physics", Start = 0.4, End = 2.6, Depth = 2 }, .{ Name = "Shadows", Start = 4.4, End = 7.5, Depth = 2 }, .{ Name = "Opaque", Start = 7.6, End = 11, Depth = 2 }
+    ], range);
+}
+
+main :: () {
+    win, err := Win.open(.{ Title = "Seam UI", Width = 1440, Height = 860 });
+    if err != .None {
+        print("failed to open window: %\n", err);
+        return;
+    }
+    defer Win.close(win);
+
+    app: App;
+    defer appFree(*app);
+    if !appInit(*app, win)  return;
+    renderer: Renderer;
+    rendererInit(*renderer, *app);
+    defer rendererFree(*renderer);
+    makeTextures(*renderer);
+
+    e: Editor;
+    setUp(*e);
+    ui: UIContext;
+    config := Config.{ Root = .{ FontSize = 14 } };
+    uiInit(*ui, config);
+    defer uiShutdown(*ui);
+    ui.Host.MeasureRun = measureRun;
+    ui.Host.FontMetrics = metrics;
+    ui.Host.SetCursor = setWindowCursor;
+    ui.Host.UserData = win;
+    batch: Batch;
+    defer freeBatch(*batch);
+
+    args := Process.arguments();
+    keys: [..] KeyEvent;
+    text: [..] u8;
+    input: Input;
+    last := Clock.now();
+    for Win.isOpen(win) {
+        keys.Count = 0;
+        text.Count = 0;
+        input.Wheel = 0;
+        input.WheelX = 0;
+        for ev: Win.events(win)  takeEvent(win, ev, *input, *keys, *text);
+        cmd, ok := beginFrame(*app, .[0, 0, 0, 1]);
+        if !ok  continue;
+
+        now := Clock.now();
+        input.DeltaTime = cast(f32) (cast(f64) (now - last) / 1e9);
+        last = now;
+        input.KeyEvents = keys;
+        input.Text = cast(string) text[0..<text.Count];
+        input.ViewW = cast(f32) app.Extent.width;
+        input.ViewH = cast(f32) app.Extent.height;
+        ui.Config.Scale = Win.dpiScale(win);
+        e.Frame += 1;
+        e.Frames[e.Frame % e.Frames.Count] = input.DeltaTime * 1000;
+        uiMultiFrame(*ui, input) { drawEditor(*e); }
+
+        buildBatch(*batch, uiDrawList(*ui), addGlyphs);
+        drawBatch(*renderer, cmd, *batch);
+        // The first frames measure the panels.
+        if args.Count > 1 && e.Frame == 4  app.Capture = args[1];
+        endFrame(*app);
+        if args.Count > 1 && e.Frame == 4  break;
+        resetTemporaryStorage();
+    }
+}
+
+takeEvent :: (win: *Win.Window, ev: Win.Event, input: *Input, keys: *[..] KeyEvent, text: *[..] u8) {
+    if ev.Kind == {
+        case .CloseRequested; Win.requestClose(win);
+        case .KeyDown;   addKey(ev.Key, .Press, input, keys);
+        case .KeyRepeat; addKey(ev.Key, .Repeat, input, keys);
+        case .KeyUp;     addKey(ev.Key, .Release, input, keys);
+        case .TextInput;
+            bytes, count, _ := Str.encode(ev.Text.Codepoint);
+            for i: 0..<count  arrayAdd(text, bytes[i]);
+        case .MouseMove;
+            input.MouseX = cast(f32) ev.MouseMove.X;
+            input.MouseY = cast(f32) ev.MouseMove.Y;
+        case .MouseDown;
+            setButton(input, ev.MouseButton.Button, true);
+            input.Mods = cast(ModFlags) ev.MouseButton.Mods;
+        case .MouseUp;   setButton(input, ev.MouseButton.Button, false);
+        case .MouseWheel;
+            input.Wheel  += ev.MouseWheel.DeltaY;
+            input.WheelX += ev.MouseWheel.DeltaX;
+            input.Mods = cast(ModFlags) ev.MouseWheel.Mods;
+        case;
+    }
+}
+
+setButton :: (input: *Input, button: Win.MouseButton, down: bool) {
+    if button == .Left    input.MouseDown = down;
+    if button == .Right   input.MouseRight = down;
+    if button == .Middle  input.MouseMiddle = down;
+}
+
+// The keys and the cursors of the two modules have the same names.
+KEY_MAP    :: #run sameNames(Win.Key, Key);
+CURSOR_MAP :: #run sameNames(Cursor, Win.Cursor);
+
+sameNames :: (Source: Type, Target: Type) -> [] s64 #compile_time {
+    from := cast(*TypeInfoEnum) cast(*TypeInfo) Source;
+    to := cast(*TypeInfoEnum) cast(*TypeInfo) Target;
+    out: [..] s64;
+    for name: from.Names {
+        found: s64 = 0;
+        for other, k: to.Names  if other == name  found = to.Values[k];
+        arrayAdd(*out, found);
+    }
+    return out;
+}
+
+addKey :: (k: Win.KeyEvent, action: KeyAction, input: *Input, keys: *[..] KeyEvent) {
+    input.Mods = cast(ModFlags) k.Mods;
+    arrayAdd(keys, .{ Key = cast(Key) KEY_MAP[cast(s64) k.Key], Mods = input.Mods, Action = action });
+}
+
+setWindowCursor :: (cursor: Cursor, userData: *void) {
+    Win.setCursor(cast(*Win.Window) userData, cast(Win.Cursor) CURSOR_MAP[cast(s64) cursor]);
+}
+
+// The font: 95 glyphs of ASCII with 5 columns of 7 pixels. The low bit of a column is at the top.
+FONT :: #string END
+0000000000 00005F0000 0007000700 147F147F14 242A7F2A12 2313086462 3649552250 0005030000 001C224100 0041221C00
+14083E0814 08083E0808 0050300000 0808080808 0060600000 2010080402 3E5149453E 00427F4000 4261514946 2141454B31
+1814127F10 2745454539 3C4A494930 0171090503 3649494936 064949291E 0036360000 0056360000 0814224100 1414141414
+0041221408 0201510906 324979413E 7E1111117E 7F49494936 3E41414122 7F4141221C 7F49494941 7F09090901 3E4149497A
+7F0808087F 00417F4100 2040413F01 7F08142241 7F40404040 7F020C027F 7F0408107F 3E4141413E 7F09090906 3E4151215E
+7F09192946 4649494931 01017F0101 3F4040403F 1F2040201F 3F4038403F 6314081463 0708700807 6151494543 007F414100
+0204081020 0041417F00 0402010204 4040404040 0001020400 2054545478 7F48444438 3844444420 384444487F 3854545418
+087E090102 0C5252523E 7F08040478 00447D4000 2040443D00 7F10284400 00417F4000 7C04180478 7C08040478 3844444438
+7C14141408 081414187C 7C08040408 4854545420 043F444020 3C4040207C 1C2040201C 3C4030403C 4428102844 0C5050503C
+4464544C44 0008364100 00007F0000 0041360800 0804081008
+END;
+
+FONT_BYTES :: #run fontBytes();
+
+fontBytes :: () -> [] u8 #compile_time {
+    out: [..] u8;
+    value: u8 = 0;
+    half := false;
+    for i: 0..<FONT.Count {
+        c := FONT[i];
+        if c <= 32  continue;
+        digit: u8 = ifx c >= 65 then c - 55 else c - 48;
+        value = value * 16 + digit;
+        if half {
+            arrayAdd(*out, value);
+            value = 0;
+        }
+        half = !half;
+    }
+    return out;
+}
+
+CELL_W        :: 8;     // a cell of the atlas has a border, for the smooth sampling
+CELL_H        :: 10;
+IMAGE_SIZE    :: 256;
+
+fontTexture:  TextureID;
+imageTexture: TextureID;
+
+makeTextures :: (renderer: *Renderer) {
+    atlas := newArray(96 * CELL_W * CELL_H, u8);
+    defer free(atlas.Data, atlas.Count);
+    for i: 0..<FONT_BYTES.Count / 5 {
+        for x: 0..<5  for y: 0..<8 {
+            if (FONT_BYTES[i * 5 + x] >> cast(u8) y) & 1 != 0  atlas[(y + 1) * 96 * CELL_W + i * CELL_W + x + 1] = 255;
+        }
+    }
+    fontTexture = addTexture(renderer, 96 * CELL_W, CELL_H, .VK_FORMAT_R8_UNORM, atlas);
+
+    // Hills in the evening, in place of a rendered scene.
+    pixels := newArray(IMAGE_SIZE * IMAGE_SIZE, u32);
+    defer free(pixels.Data, pixels.Count * sizeOf(u32));
+    for y: 0..<IMAGE_SIZE  for x: 0..<IMAGE_SIZE {
+        fx := cast(f32) x / IMAGE_SIZE;
+        fy := cast(f32) y / IMAGE_SIZE;
+        c := mixColor(hex(0x24304F), hex(0xE8A070), fy * 1.5);
+        for k: 0..<3 {
+            s, _ := sinCos(fx * (6 + cast(f32) k * 5) + cast(f32) k * 2);
+            if fy > 0.5 + cast(f32) k * 0.13 + s * 0.05  c = mixColor(hex(0x4A5A6A), hex(0x16241C), cast(f32) k / 2);
+        }
+        pixels[y * IMAGE_SIZE + x] = packColor(c);
+    }
+    imageTexture = addTexture(renderer, IMAGE_SIZE, IMAGE_SIZE, .VK_FORMAT_R8G8B8A8_UNORM, (cast(*u8) pixels.Data)[0..<pixels.Count * sizeOf(u32)]);
+}
+
+measureRun :: (font: FontID, size: f32, text: string, spacing: f32, userData: *void) -> f32 #no_warnings("unused_param") {
+    return cast(f32) Str.codepointCount(text) * (size * 0.5 + spacing);
+}
+
+metrics :: (font: FontID, size: f32, userData: *void) -> FontMetrics #no_warnings("unused_param") {
+    return .{ Ascent = size * 0.85, Descent = -size * 0.35 };
+}
+
+addGlyphs :: (batch: *Batch, cmd: *DrawCmd, userData: *void) #no_warnings("unused_param") {
+    unit := cmd.FontSize / 12;      // one pixel of the font
+    x := cmd.Rect.Pos[0];
+    at: s64 = 0;
+    for at < cmd.Text.Count {
+        cp, size, _ := Str.decodeAt(cmd.Text, at);
+        at += size;
+        glyph := ifx cp >= 32 && cp < 127 then cast(s64) cp - 32 else cast(s64) 0;
+        if cp == 0x2026  glyph = 14;
+        if glyph > 0 {
+            r := xywh(x - unit, cmd.Baseline - 8 * unit, CELL_W * unit, CELL_H * unit);
+            uv := xywh(cast(f32) glyph / 96, 0, 1.0 / 96, 1);
+            batchGlyph(batch, r, uv, cmd.Color, fontTexture);
+        }
+        x += cmd.FontSize * 0.5 + cmd.Spacing;
+    }
+}

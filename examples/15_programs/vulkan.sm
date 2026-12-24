@@ -1,0 +1,88 @@
+// A triangle that turns, drawn with Vulkan. The module VulkanApp (modules/VulkanApp) makes the
+// device and the swapchain; ui_editor.sm uses the same module.
+//
+// Run: seam run examples/15_programs/vulkan.sm
+//      seam run examples/15_programs/vulkan.sm -- picture.bmp      (writes one frame and ends)
+//
+// The shaders are in shaders/triangle.vert and shaders/triangle.frag. After a change, run
+// `seam run tools/shaders.sm`: the program has their SPIR-V in its data.
+
+#import "Core";
+#import "Compiler";
+#import "VulkanApp";
+vk      :: #import "Vulkan";
+Win     :: #import "Window"(impl = "OS");
+Clock   :: #import "Clock"(impl = "OS");
+Process :: #import "Process"(impl = "OS");
+
+Corner :: struct { Pos: [2] f32; Color: [3] f32; }
+
+Constants :: struct { Angle: f32; Aspect: f32; }
+
+CORNERS :: Corner.[
+    .{ .[0, -0.7], .[1, 0.35, 0.25] },
+    .{ .[0.6, 0.35], .[0.3, 0.9, 0.45] },
+    .{ .[-0.6, 0.35], .[0.3, 0.45, 1] }
+];
+
+// The build reads the files, so the program needs no files when it runs.
+VERTEX_CODE   :: #run shaderCode("shaders/triangle.vert.spv");
+FRAGMENT_CODE :: #run shaderCode("shaders/triangle.frag.spv");
+
+shaderCode :: (path: string) -> string #compile_time {
+    code, ok := compilerReadFile(path);
+    if !ok  compilerReport(tprint("no file %, run tools/shaders.sm", path));
+    return code;
+}
+
+main :: () {
+    win, err := Win.open(.{ Title = "Seam Vulkan", Width = 900, Height = 600 });
+    if err != .None {
+        print("failed to open window: %\n", err);
+        return;
+    }
+    defer Win.close(win);
+
+    app: App;
+    defer appFree(*app);
+    if !appInit(*app, win)  return;
+    print("GPU: %\n", app.Name);
+
+    pipeline := makePipeline(*app, .{
+        Vertex = VERTEX_CODE, Fragment = FRAGMENT_CODE, Stride = sizeOf(Corner), PushSize = sizeOf(Constants),
+        Attributes = vk.VkVertexInputAttributeDescription.[
+            .{ location = 0, format = .VK_FORMAT_R32G32_SFLOAT,    offset = cast(u32) offsetOf(Corner, Pos) },
+            .{ location = 1, format = .VK_FORMAT_R32G32B32_SFLOAT, offset = cast(u32) offsetOf(Corner, Color) }
+        ]
+    });
+    defer freePipeline(*app, *pipeline);
+    corners := CORNERS;
+    vertices := makeBuffer(*app, corners.Count * sizeOf(Corner), .VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    defer freeBuffer(*app, *vertices);
+    copyMemory(vertices.Data, *corners, vertices.Size);
+    defer waitIdle(*app);
+
+    args := Process.arguments(TEMP);
+    picture := ifx args.Count > 1 then args[1] else "";
+    begin := Clock.now();
+    for Win.isOpen(win) {
+        for ev: Win.events(win) {
+            if ev.Kind == .CloseRequested                       Win.requestClose(win);
+            if ev.Kind == .KeyDown && ev.Key.Key == .Escape     Win.requestClose(win);
+        }
+        app.Capture = picture;
+        cmd, ok := beginFrame(*app, .[0.06, 0.07, 0.1, 1]);
+        if !ok  continue;
+        constants := Constants.{
+            Angle  = cast(f32) (cast(f64) (Clock.now() - begin) / 1e9),
+            Aspect = cast(f32) app.Extent.width / cast(f32) app.Extent.height
+        };
+        offset: u64 = 0;
+        vk.vkCmdBindPipeline(cmd, .VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Handle);
+        vk.vkCmdBindVertexBuffers(cmd, 0, 1, *vertices.Handle, *offset);
+        vk.vkCmdPushConstants(cmd, pipeline.Layout, .VK_SHADER_STAGE_VERTEX_BIT | .VK_SHADER_STAGE_FRAGMENT_BIT, 0, cast(u32) sizeOf(Constants), *constants);
+        vk.vkCmdDraw(cmd, 3, 1, 0, 0);
+        endFrame(*app);
+        if picture.Count > 0  break;
+    }
+}

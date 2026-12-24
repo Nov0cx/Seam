@@ -1,0 +1,564 @@
+// A Vulkan 1.3 device with a swapchain for one window (zlib license, see LICENSE-ZLIB).
+//
+//     app: App;
+//     if !appInit(*app, win)  return;
+//     defer appFree(*app);
+//     for Win.isOpen(win) {
+//         cmd, ok := beginFrame(*app, .[0, 0, 0, 1]);
+//         if !ok  continue;                // the window has no area
+//         ... vk.vkCmdDraw(cmd, 3, 1, 0, 0);
+//         endFrame(*app);
+//     }
+//
+// beginFrame starts dynamic rendering to the image of the window, endFrame shows it. The CPU
+// prepares a frame while the GPU draws the last one, so data that changes needs a copy for each of
+// the FRAMES: App.Frame is the index of the current copy.
+
+#import "Core";
+#import "Math";
+vk    :: #import "Vulkan";
+Win   :: #import "Window"(impl = "OS");
+Files :: #import "FileSystem"(impl = "OS");
+
+FRAMES :: 2;
+
+App :: struct {
+    Window:     *Win.Window;
+    Instance:   vk.VkInstance;
+    Surface:    vk.VkSurfaceKHR;
+    GPU:        vk.VkPhysicalDevice;
+    Name:       string;
+    Memory:     vk.VkPhysicalDeviceMemoryProperties;
+    Device:     vk.VkDevice;
+    Queue:      vk.VkQueue;
+    Family:     u32;
+
+    Swapchain:  vk.VkSwapchainKHR;
+    Format:     vk.VkSurfaceFormatKHR;
+    Extent:     vk.VkExtent2D;
+    Images:     [..] SwapImage;
+    Image:      u32;
+    Stale:      bool;               // the swapchain does not fit the window
+
+    Slots:      [FRAMES] FrameSlot;
+    Frame:      s64;
+
+    Capture:    string;             // endFrame writes the image of this frame to a BMP file
+}
+
+SwapImage :: struct {
+    Handle: vk.VkImage;
+    View:   vk.VkImageView;
+    Drawn:  vk.VkSemaphore;
+}
+
+FrameSlot :: struct {
+    Pool:     vk.VkCommandPool;
+    Commands: vk.VkCommandBuffer;
+    Done:     vk.VkFence;
+    Acquired: vk.VkSemaphore;
+}
+
+// Memory that the CPU writes and the GPU reads.
+Buffer :: struct {
+    Handle: vk.VkBuffer;
+    Memory: vk.VkDeviceMemory;
+    Size:   s64;
+    Data:   *u8;
+}
+
+Texture :: struct {
+    Image:  vk.VkImage;
+    Memory: vk.VkDeviceMemory;
+    View:   vk.VkImageView;
+}
+
+PipelineDesc :: struct {
+    Vertex:     string;                                     // SPIR-V
+    Fragment:   string;
+    Stride:     s64;
+    Attributes: [] vk.VkVertexInputAttributeDescription;
+    PushSize:   s64;
+    Sets:       [] vk.VkDescriptorSetLayout;
+}
+
+Pipeline :: struct {
+    Handle: vk.VkPipeline;
+    Layout: vk.VkPipelineLayout;
+}
+
+// A failed call stops the program at the line of the call.
+must :: (result: vk.VkResult, loc := #caller_location) {
+    if result == .VK_SUCCESS  return;
+    print("%:%: Vulkan call failed: %\n", loc.FullyPathedFilename, loc.LineNumber, result);
+    assert(false, "Vulkan call failed");
+}
+
+appInit :: (app: *App, win: *Win.Window) -> bool {
+    app.Window = win;
+    if !vk.loadLibrary() {
+        print("no Vulkan loader on this computer\n");
+        return false;
+    }
+    version: u32 = 0;
+    if vk.vkEnumerateInstanceVersion != null  vk.vkEnumerateInstanceVersion(*version);
+    if version < vk.VK_API_VERSION_1_3 {
+        print("the Vulkan loader is older than 1.3\n");
+        return false;
+    }
+    info := vk.VkApplicationInfo.{ pApplicationName = "Seam\0".Data, apiVersion = vk.VK_API_VERSION_1_3 };
+    extensions := [2] *u8.[cString(vk.VK_KHR_SURFACE_EXTENSION_NAME), cString(surfaceExtension(win))];
+    create := vk.VkInstanceCreateInfo.{ pApplicationInfo = *info, enabledExtensionCount = 2, ppEnabledExtensionNames = extensions.Data };
+    if vk.vkCreateInstance(*create, null, *app.Instance) != .VK_SUCCESS {
+        print("no Vulkan driver for this window system\n");
+        return false;
+    }
+    vk.loadInstanceProcs(app.Instance);
+    makeSurface(app);
+    if !pickGPU(app) {
+        print("no GPU with Vulkan 1.3 can draw in this window\n");
+        return false;
+    }
+    makeDevice(app);
+    for * app.Slots {
+        pool := vk.VkCommandPoolCreateInfo.{ flags = .VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, queueFamilyIndex = app.Family };
+        must(vk.vkCreateCommandPool(app.Device, *pool, null, *it.Pool));
+        commands := vk.VkCommandBufferAllocateInfo.{ commandPool = it.Pool, level = .VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = 1 };
+        must(vk.vkAllocateCommandBuffers(app.Device, *commands, *it.Commands));
+        fence := vk.VkFenceCreateInfo.{ flags = .VK_FENCE_CREATE_SIGNALED_BIT };
+        must(vk.vkCreateFence(app.Device, *fence, null, *it.Done));
+        semaphore: vk.VkSemaphoreCreateInfo;
+        must(vk.vkCreateSemaphore(app.Device, *semaphore, null, *it.Acquired));
+    }
+    app.Stale = true;
+    return true;
+}
+
+// Free the pipelines, buffers and textures first, after `waitIdle`.
+appFree :: (app: *App) {
+    if app.Device != null {
+        waitIdle(app);
+        dropSwapchain(app);
+        arrayFree(*app.Images);
+        for * app.Slots {
+            vk.vkDestroySemaphore(app.Device, it.Acquired, null);
+            vk.vkDestroyFence(app.Device, it.Done, null);
+            vk.vkDestroyCommandPool(app.Device, it.Pool, null);
+        }
+        vk.vkDestroyDevice(app.Device, null);
+    }
+    if app.Surface != 0   vk.vkDestroySurfaceKHR(app.Instance, app.Surface, null);
+    if app.Instance != null  vk.vkDestroyInstance(app.Instance, null);
+    free(app.Name.Data, app.Name.Count);
+    vk.unloadLibrary();
+}
+
+waitIdle :: (app: *App) { vk.vkDeviceWaitIdle(app.Device); }
+
+// False when there is nothing to draw on, for example in a minimized window.
+beginFrame :: (app: *App, clear: [4] f32) -> vk.VkCommandBuffer, bool {
+    w, h := Win.size(app.Window);
+    if w <= 0 || h <= 0  return null, false;
+    if cast(u32) w != app.Extent.width || cast(u32) h != app.Extent.height  app.Stale = true;
+
+    slot := *app.Slots[app.Frame];
+    must(vk.vkWaitForFences(app.Device, 1, *slot.Done, 1, U64_MAX));
+    for true {
+        if app.Stale && !makeSwapchain(app, w, h)  return null, false;
+        result := vk.vkAcquireNextImageKHR(app.Device, app.Swapchain, U64_MAX, slot.Acquired, 0, *app.Image);
+        if result == .VK_SUCCESS || result == .VK_SUBOPTIMAL_KHR  break;
+        if result != .VK_ERROR_OUT_OF_DATE_KHR  must(result);
+        app.Stale = true;
+    }
+    must(vk.vkResetFences(app.Device, 1, *slot.Done));
+    must(vk.vkResetCommandPool(app.Device, slot.Pool, 0));
+
+    cmd := slot.Commands;
+    begin := vk.VkCommandBufferBeginInfo.{ flags = .VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    must(vk.vkBeginCommandBuffer(cmd, *begin));
+    image := *app.Images[app.Image];
+    moveImage(cmd, image.Handle, .VK_IMAGE_LAYOUT_UNDEFINED, .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    target := vk.VkRenderingAttachmentInfo.{
+        imageView = image.View, imageLayout = .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, loadOp = .VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp = .VK_ATTACHMENT_STORE_OP_STORE
+    };
+    target.clearValue.color.float32 = clear;
+    area := vk.VkRect2D.{ extent = app.Extent };
+    rendering := vk.VkRenderingInfo.{ renderArea = area, layerCount = 1, colorAttachmentCount = 1, pColorAttachments = *target };
+    vk.vkCmdBeginRendering(cmd, *rendering);
+    view := vk.VkViewport.{ width = cast(f32) app.Extent.width, height = cast(f32) app.Extent.height, maxDepth = 1 };
+    vk.vkCmdSetViewport(cmd, 0, 1, *view);
+    vk.vkCmdSetScissor(cmd, 0, 1, *area);
+    return cmd, true;
+}
+
+endFrame :: (app: *App) {
+    slot := *app.Slots[app.Frame];
+    cmd := slot.Commands;
+    image := *app.Images[app.Image];
+    vk.vkCmdEndRendering(cmd);
+
+    pixels: Buffer;
+    if app.Capture.Count > 0 {
+        pixels = makeBuffer(app, cast(s64) app.Extent.width * cast(s64) app.Extent.height * 4, .VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        moveImage(cmd, image.Handle, .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        copy := wholeImage(app.Extent.width, app.Extent.height);
+        vk.vkCmdCopyImageToBuffer(cmd, image.Handle, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pixels.Handle, 1, *copy);
+        moveImage(cmd, image.Handle, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    } else {
+        moveImage(cmd, image.Handle, .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+    must(vk.vkEndCommandBuffer(cmd));
+
+    wait   := vk.VkSemaphoreSubmitInfo.{ semaphore = slot.Acquired, stageMask = .VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+    signal := vk.VkSemaphoreSubmitInfo.{ semaphore = image.Drawn, stageMask = .VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+    commands := vk.VkCommandBufferSubmitInfo.{ commandBuffer = cmd };
+    submit := vk.VkSubmitInfo2.{
+        waitSemaphoreInfoCount = 1, pWaitSemaphoreInfos = *wait, commandBufferInfoCount = 1, pCommandBufferInfos = *commands,
+        signalSemaphoreInfoCount = 1, pSignalSemaphoreInfos = *signal
+    };
+    must(vk.vkQueueSubmit2(app.Queue, 1, *submit, slot.Done));
+    present := vk.VkPresentInfoKHR.{ waitSemaphoreCount = 1, pWaitSemaphores = *image.Drawn, swapchainCount = 1, pSwapchains = *app.Swapchain, pImageIndices = *app.Image };
+    result := vk.vkQueuePresentKHR(app.Queue, *present);
+    if result == .VK_ERROR_OUT_OF_DATE_KHR || result == .VK_SUBOPTIMAL_KHR  app.Stale = true;
+    else                                                                    must(result);
+    app.Frame = (app.Frame + 1) % FRAMES;
+
+    if app.Capture.Count > 0 {
+        waitIdle(app);
+        writeImage(app.Capture, pixels.Data[0..<pixels.Size], app.Extent.width, app.Extent.height);
+        freeBuffer(app, *pixels);
+        app.Capture = "";
+    }
+}
+
+makeBuffer :: (app: *App, size: s64, usage: vk.VkBufferUsageFlags) -> Buffer {
+    b := Buffer.{ Size = size };
+    info := vk.VkBufferCreateInfo.{ size = cast(u64) size, usage = usage, sharingMode = .VK_SHARING_MODE_EXCLUSIVE };
+    must(vk.vkCreateBuffer(app.Device, *info, null, *b.Handle));
+    needs: vk.VkMemoryRequirements;
+    vk.vkGetBufferMemoryRequirements(app.Device, b.Handle, *needs);
+    b.Memory = takeMemory(app, *needs, .VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | .VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    must(vk.vkBindBufferMemory(app.Device, b.Handle, b.Memory, 0));
+    data: *void;
+    must(vk.vkMapMemory(app.Device, b.Memory, 0, vk.VK_WHOLE_SIZE, 0, *data));
+    b.Data = cast(*u8) data;
+    return b;
+}
+
+freeBuffer :: (app: *App, b: *Buffer) {
+    vk.vkDestroyBuffer(app.Device, b.Handle, null);
+    vk.vkFreeMemory(app.Device, b.Memory, null);
+    b.* = .{};
+}
+
+// A texture with `pixels` from the top left. `format` is VK_FORMAT_R8_UNORM or VK_FORMAT_R8G8B8A8_UNORM.
+makeTexture :: (app: *App, width: u32, height: u32, format: vk.VkFormat, pixels: [] u8) -> Texture {
+    t: Texture;
+    info := vk.VkImageCreateInfo.{
+        imageType = .VK_IMAGE_TYPE_2D, format = format, extent = .{ width, height, 1 }, mipLevels = 1, arrayLayers = 1, samples = .VK_SAMPLE_COUNT_1_BIT,
+        tiling = .VK_IMAGE_TILING_OPTIMAL, usage = .VK_IMAGE_USAGE_SAMPLED_BIT | .VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    };
+    must(vk.vkCreateImage(app.Device, *info, null, *t.Image));
+    needs: vk.VkMemoryRequirements;
+    vk.vkGetImageMemoryRequirements(app.Device, t.Image, *needs);
+    t.Memory = takeMemory(app, *needs, .VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    must(vk.vkBindImageMemory(app.Device, t.Image, t.Memory, 0));
+    t.View = makeView(app, t.Image, format);
+
+    source := makeBuffer(app, pixels.Count, .VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    copyMemory(source.Data, pixels.Data, pixels.Count);
+    pool: vk.VkCommandPool;
+    poolInfo := vk.VkCommandPoolCreateInfo.{ flags = .VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, queueFamilyIndex = app.Family };
+    must(vk.vkCreateCommandPool(app.Device, *poolInfo, null, *pool));
+    cmd: vk.VkCommandBuffer;
+    commands := vk.VkCommandBufferAllocateInfo.{ commandPool = pool, level = .VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = 1 };
+    must(vk.vkAllocateCommandBuffers(app.Device, *commands, *cmd));
+    begin := vk.VkCommandBufferBeginInfo.{ flags = .VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    must(vk.vkBeginCommandBuffer(cmd, *begin));
+    moveImage(cmd, t.Image, .VK_IMAGE_LAYOUT_UNDEFINED, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    copy := wholeImage(width, height);
+    vk.vkCmdCopyBufferToImage(cmd, source.Handle, t.Image, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, *copy);
+    moveImage(cmd, t.Image, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    must(vk.vkEndCommandBuffer(cmd));
+    submitted := vk.VkCommandBufferSubmitInfo.{ commandBuffer = cmd };
+    submit := vk.VkSubmitInfo2.{ commandBufferInfoCount = 1, pCommandBufferInfos = *submitted };
+    must(vk.vkQueueSubmit2(app.Queue, 1, *submit, 0));
+    must(vk.vkQueueWaitIdle(app.Queue));
+    vk.vkDestroyCommandPool(app.Device, pool, null);
+    freeBuffer(app, *source);
+    return t;
+}
+
+freeTexture :: (app: *App, t: *Texture) {
+    vk.vkDestroyImageView(app.Device, t.View, null);
+    vk.vkDestroyImage(app.Device, t.Image, null);
+    vk.vkFreeMemory(app.Device, t.Memory, null);
+    t.* = .{};
+}
+
+// Triangles from one vertex buffer, blended over the image. The push constants are for both stages.
+makePipeline :: (app: *App, desc: PipelineDesc) -> Pipeline {
+    p: Pipeline;
+    both := vk.VkShaderStageFlags.VK_SHADER_STAGE_VERTEX_BIT | .VK_SHADER_STAGE_FRAGMENT_BIT;
+    push := vk.VkPushConstantRange.{ stageFlags = both, size = cast(u32) desc.PushSize };
+    layout := vk.VkPipelineLayoutCreateInfo.{
+        setLayoutCount = cast(u32) desc.Sets.Count, pSetLayouts = desc.Sets.Data, pushConstantRangeCount = ifx desc.PushSize > 0 then 1 else 0, pPushConstantRanges = *push
+    };
+    must(vk.vkCreatePipelineLayout(app.Device, *layout, null, *p.Layout));
+
+    vertex := makeShader(app, desc.Vertex);
+    fragment := makeShader(app, desc.Fragment);
+    stages := [2] vk.VkPipelineShaderStageCreateInfo.[
+        .{ stage = .VK_SHADER_STAGE_VERTEX_BIT, module = vertex, pName = "main\0".Data },
+        .{ stage = .VK_SHADER_STAGE_FRAGMENT_BIT, module = fragment, pName = "main\0".Data }
+    ];
+    binding := vk.VkVertexInputBindingDescription.{ stride = cast(u32) desc.Stride, inputRate = .VK_VERTEX_INPUT_RATE_VERTEX };
+    input := vk.VkPipelineVertexInputStateCreateInfo.{
+        vertexBindingDescriptionCount = 1, pVertexBindingDescriptions = *binding,
+        vertexAttributeDescriptionCount = cast(u32) desc.Attributes.Count, pVertexAttributeDescriptions = desc.Attributes.Data
+    };
+    assembly := vk.VkPipelineInputAssemblyStateCreateInfo.{ topology = .VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    viewport := vk.VkPipelineViewportStateCreateInfo.{ viewportCount = 1, scissorCount = 1 };
+    raster := vk.VkPipelineRasterizationStateCreateInfo.{ polygonMode = .VK_POLYGON_MODE_FILL, frontFace = .VK_FRONT_FACE_COUNTER_CLOCKWISE, lineWidth = 1 };
+    samples := vk.VkPipelineMultisampleStateCreateInfo.{ rasterizationSamples = .VK_SAMPLE_COUNT_1_BIT };
+    blend := vk.VkPipelineColorBlendAttachmentState.{
+        blendEnable = 1, srcColorBlendFactor = .VK_BLEND_FACTOR_SRC_ALPHA, dstColorBlendFactor = .VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, colorBlendOp = .VK_BLEND_OP_ADD,
+        srcAlphaBlendFactor = .VK_BLEND_FACTOR_ONE, dstAlphaBlendFactor = .VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, alphaBlendOp = .VK_BLEND_OP_ADD,
+        colorWriteMask = .VK_COLOR_COMPONENT_R_BIT | .VK_COLOR_COMPONENT_G_BIT | .VK_COLOR_COMPONENT_B_BIT | .VK_COLOR_COMPONENT_A_BIT
+    };
+    blending := vk.VkPipelineColorBlendStateCreateInfo.{ attachmentCount = 1, pAttachments = *blend };
+    changing := [2] vk.VkDynamicState.[.VK_DYNAMIC_STATE_VIEWPORT, .VK_DYNAMIC_STATE_SCISSOR];
+    dynamic := vk.VkPipelineDynamicStateCreateInfo.{ dynamicStateCount = 2, pDynamicStates = changing.Data };
+    format := app.Format.format;
+    rendering := vk.VkPipelineRenderingCreateInfo.{ colorAttachmentCount = 1, pColorAttachmentFormats = *format };
+    info := vk.VkGraphicsPipelineCreateInfo.{
+        pNext = *rendering, stageCount = 2, pStages = stages.Data, pVertexInputState = *input, pInputAssemblyState = *assembly, pViewportState = *viewport,
+        pRasterizationState = *raster, pMultisampleState = *samples, pColorBlendState = *blending, pDynamicState = *dynamic, layout = p.Layout
+    };
+    must(vk.vkCreateGraphicsPipelines(app.Device, 0, 1, *info, null, *p.Handle));
+    vk.vkDestroyShaderModule(app.Device, vertex, null);
+    vk.vkDestroyShaderModule(app.Device, fragment, null);
+    return p;
+}
+
+freePipeline :: (app: *App, p: *Pipeline) {
+    vk.vkDestroyPipeline(app.Device, p.Handle, null);
+    vk.vkDestroyPipelineLayout(app.Device, p.Layout, null);
+    p.* = .{};
+}
+
+#scope_file
+
+U64_MAX: u64 : 0xFFFF_FFFF_FFFF_FFFF;
+
+cString :: (s: string) -> *u8 { return tprint("%\0", s).Data; }
+
+#if OS == .Windows {
+    surfaceExtension :: (win: *Win.Window) -> string #no_warnings("unused_param") { return vk.VK_KHR_WIN32_SURFACE_EXTENSION_NAME; }
+} else {
+    onWayland :: (win: *Win.Window) -> bool { return Win.getWaylandHandle(win).Display != null; }
+
+    surfaceExtension :: (win: *Win.Window) -> string {
+        return ifx onWayland(win) then vk.VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME else vk.VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+    }
+}
+
+makeSurface :: (app: *App) {
+    #if OS == .Windows {
+        h := Win.getWin32Handle(app.Window);
+        info := vk.VkWin32SurfaceCreateInfoKHR.{ hinstance = h.HInstance, hwnd = h.HWnd };
+        must(vk.vkCreateWin32SurfaceKHR(app.Instance, *info, null, *app.Surface));
+    } else {
+        if onWayland(app.Window) {
+            h := Win.getWaylandHandle(app.Window);
+            info := vk.VkWaylandSurfaceCreateInfoKHR.{ display = h.Display, surface = h.Surface };
+            must(vk.vkCreateWaylandSurfaceKHR(app.Instance, *info, null, *app.Surface));
+        } else {
+            h := Win.getX11Handle(app.Window);
+            info := vk.VkXlibSurfaceCreateInfoKHR.{ dpy = h.Display, window = h.Window };
+            must(vk.vkCreateXlibSurfaceKHR(app.Instance, *info, null, *app.Surface));
+        }
+    }
+}
+
+// The first GPU with a queue for graphics and for the surface; a discrete GPU goes first.
+pickGPU :: (app: *App) -> bool {
+    count: u32 = 0;
+    must(vk.vkEnumeratePhysicalDevices(app.Instance, *count, null));
+    if count == 0  return false;
+    gpus := newArray(cast(s64) count, vk.VkPhysicalDevice, TEMP);
+    must(vk.vkEnumeratePhysicalDevices(app.Instance, *count, gpus.Data));
+    best: s64 = 0;
+    for gpus {
+        props: vk.VkPhysicalDeviceProperties;
+        vk.vkGetPhysicalDeviceProperties(it, *props);
+        if props.apiVersion < vk.VK_API_VERSION_1_3  continue;
+        family := queueFamily(app, it);
+        if family < 0 || !pickFormat(app, it)  continue;
+        score: s64 = ifx props.deviceType == .VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU then 2 else 1;
+        if score <= best  continue;
+        best = score;
+        app.GPU = it;
+        app.Family = cast(u32) family;
+        free(app.Name.Data, app.Name.Count);
+        app.Name = aprint(context.Allocator, "%", textOf(props.deviceName.Data));
+    }
+    if best == 0  return false;
+    pickFormat(app, app.GPU);
+    vk.vkGetPhysicalDeviceMemoryProperties(app.GPU, *app.Memory);
+    return true;
+}
+
+textOf :: (p: *u8) -> string {
+    n: s64 = 0;
+    for p[n] != 0  n += 1;
+    return cast(string) p[0..<n];
+}
+
+queueFamily :: (app: *App, gpu: vk.VkPhysicalDevice) -> s64 {
+    count: u32 = 0;
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(gpu, *count, null);
+    families := newArray(cast(s64) count, vk.VkQueueFamilyProperties, TEMP);
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(gpu, *count, families.Data);
+    for family, i: families {
+        shows: vk.VkBool32 = 0;
+        vk.vkGetPhysicalDeviceSurfaceSupportKHR(gpu, cast(u32) i, app.Surface, *shows);
+        if shows != 0 && (family.queueFlags & .VK_QUEUE_GRAPHICS_BIT) != 0  return i;
+    }
+    return -1;
+}
+
+// Eight bits without a conversion: the colors are sRGB values already.
+pickFormat :: (app: *App, gpu: vk.VkPhysicalDevice) -> bool {
+    count: u32 = 0;
+    if vk.vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, app.Surface, *count, null) != .VK_SUCCESS || count == 0  return false;
+    formats := newArray(cast(s64) count, vk.VkSurfaceFormatKHR, TEMP);
+    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, app.Surface, *count, formats.Data);
+    for formats {
+        if it.format != .VK_FORMAT_B8G8R8A8_UNORM && it.format != .VK_FORMAT_R8G8B8A8_UNORM  continue;
+        app.Format = it;
+        return true;
+    }
+    return false;
+}
+
+makeDevice :: (app: *App) {
+    priority: f32 = 1;
+    queue := vk.VkDeviceQueueCreateInfo.{ queueFamilyIndex = app.Family, queueCount = 1, pQueuePriorities = *priority };
+    features := vk.VkPhysicalDeviceVulkan13Features.{ synchronization2 = 1, dynamicRendering = 1 };
+    extension := cString(vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    info := vk.VkDeviceCreateInfo.{ pNext = *features, queueCreateInfoCount = 1, pQueueCreateInfos = *queue, enabledExtensionCount = 1, ppEnabledExtensionNames = *extension };
+    must(vk.vkCreateDevice(app.GPU, *info, null, *app.Device));
+    vk.loadDeviceProcs(app.Device);
+    vk.vkGetDeviceQueue(app.Device, app.Family, 0, *app.Queue);
+}
+
+makeSwapchain :: (app: *App, w: s32, h: s32) -> bool {
+    waitIdle(app);
+    caps: vk.VkSurfaceCapabilitiesKHR;
+    must(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(app.GPU, app.Surface, *caps));
+    extent := caps.currentExtent;
+    // The window system leaves the size to the swapchain.
+    if extent.width == 0xFFFF_FFFF {
+        extent.width  = clamp(cast(u32) w, caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height = clamp(cast(u32) h, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if extent.width == 0 || extent.height == 0  return false;
+    count := caps.minImageCount + 1;
+    if caps.maxImageCount > 0  count = min(count, caps.maxImageCount);
+    alpha := vk.VkCompositeAlphaFlagBitsKHR.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (caps.supportedCompositeAlpha & alpha) == 0  alpha = .VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    info := vk.VkSwapchainCreateInfoKHR.{
+        surface = app.Surface, minImageCount = count, imageFormat = app.Format.format, imageColorSpace = app.Format.colorSpace, imageExtent = extent, imageArrayLayers = 1,
+        imageUsage = .VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | .VK_IMAGE_USAGE_TRANSFER_SRC_BIT, preTransform = caps.currentTransform, compositeAlpha = alpha,
+        presentMode = .VK_PRESENT_MODE_FIFO_KHR, clipped = 1, oldSwapchain = app.Swapchain
+    };
+    fresh: vk.VkSwapchainKHR;
+    must(vk.vkCreateSwapchainKHR(app.Device, *info, null, *fresh));
+    dropSwapchain(app);
+    app.Swapchain = fresh;
+    app.Extent = extent;
+
+    images: u32 = 0;
+    must(vk.vkGetSwapchainImagesKHR(app.Device, fresh, *images, null));
+    handles := newArray(cast(s64) images, vk.VkImage, TEMP);
+    must(vk.vkGetSwapchainImagesKHR(app.Device, fresh, *images, handles.Data));
+    for handles {
+        image := SwapImage.{ Handle = it, View = makeView(app, it, app.Format.format) };
+        semaphore: vk.VkSemaphoreCreateInfo;
+        must(vk.vkCreateSemaphore(app.Device, *semaphore, null, *image.Drawn));
+        arrayAdd(*app.Images, image);
+    }
+    app.Stale = false;
+    return true;
+}
+
+dropSwapchain :: (app: *App) {
+    for * app.Images {
+        vk.vkDestroySemaphore(app.Device, it.Drawn, null);
+        vk.vkDestroyImageView(app.Device, it.View, null);
+    }
+    app.Images.Count = 0;
+    if app.Swapchain != 0  vk.vkDestroySwapchainKHR(app.Device, app.Swapchain, null);
+    app.Swapchain = 0;
+}
+
+makeView :: (app: *App, image: vk.VkImage, format: vk.VkFormat) -> vk.VkImageView {
+    info := vk.VkImageViewCreateInfo.{ image = image, viewType = .VK_IMAGE_VIEW_TYPE_2D, format = format, subresourceRange = COLOR_RANGE };
+    view: vk.VkImageView;
+    must(vk.vkCreateImageView(app.Device, *info, null, *view));
+    return view;
+}
+
+COLOR_RANGE :: vk.VkImageSubresourceRange.{ aspectMask = .VK_IMAGE_ASPECT_COLOR_BIT, levelCount = 1, layerCount = 1 };
+
+wholeImage :: (width: u32, height: u32) -> vk.VkBufferImageCopy {
+    return .{ imageSubresource = .{ aspectMask = .VK_IMAGE_ASPECT_COLOR_BIT, layerCount = 1 }, imageExtent = .{ width, height, 1 } };
+}
+
+// All earlier work on the image ends before the new layout starts. This is simple, not the fastest way.
+moveImage :: (cmd: vk.VkCommandBuffer, image: vk.VkImage, from: vk.VkImageLayout, to: vk.VkImageLayout) {
+    barrier := vk.VkImageMemoryBarrier2.{
+        srcStageMask = .VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, srcAccessMask = .VK_ACCESS_2_MEMORY_WRITE_BIT,
+        dstStageMask = .VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dstAccessMask = .VK_ACCESS_2_MEMORY_READ_BIT | .VK_ACCESS_2_MEMORY_WRITE_BIT,
+        oldLayout = from, newLayout = to, image = image, subresourceRange = COLOR_RANGE
+    };
+    info := vk.VkDependencyInfo.{ imageMemoryBarrierCount = 1, pImageMemoryBarriers = *barrier };
+    vk.vkCmdPipelineBarrier2(cmd, *info);
+}
+
+takeMemory :: (app: *App, needs: *vk.VkMemoryRequirements, wanted: vk.VkMemoryPropertyFlags) -> vk.VkDeviceMemory {
+    memory: vk.VkDeviceMemory;
+    for i: 0..<cast(s64) app.Memory.memoryTypeCount {
+        if (needs.memoryTypeBits >> cast(u32) i) & 1 == 0 || (app.Memory.memoryTypes[i].propertyFlags & wanted) != wanted  continue;
+        info := vk.VkMemoryAllocateInfo.{ allocationSize = needs.size, memoryTypeIndex = cast(u32) i };
+        must(vk.vkAllocateMemory(app.Device, *info, null, *memory));
+        return memory;
+    }
+    assert(false, "no memory type for this resource");
+    return memory;
+}
+
+makeShader :: (app: *App, code: string) -> vk.VkShaderModule {
+    // The code needs an alignment of four bytes.
+    words := newArray(code.Count / 4, u32, TEMP);
+    copyMemory(words.Data, code.Data, code.Count);
+    info := vk.VkShaderModuleCreateInfo.{ codeSize = cast(u64) code.Count, pCode = words.Data };
+    shader: vk.VkShaderModule;
+    must(vk.vkCreateShaderModule(app.Device, *info, null, *shader));
+    return shader;
+}
+
+// A BMP file with 32 bits for each pixel and the rows from the top. Its pixels are BGRA, as most swapchains.
+writeImage :: (path: string, pixels: [] u8, w: u32, h: u32) {
+    b: StringBuilder;
+    defer builderFree(*b);
+    builderAppend(*b, "BM");
+    for u32.[54 + w * h * 4, 0, 54, 40, w, 0 - h, 1 | (32 << 16), 0, 0, 0, 0, 0, 0] {
+        v := it;
+        builderAppend(*b, cast(string) (cast(*u8) *v)[0..<4]);
+    }
+    builderAppend(*b, cast(string) pixels);
+    if Files.writeEntireFile(path, cast([] u8) builderStringView(*b)) != .None  print("could not write %\n", path);
+}

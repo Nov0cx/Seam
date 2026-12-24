@@ -1,0 +1,184 @@
+// Draws the batches of the UI module with Vulkan (zlib license, see LICENSE-ZLIB).
+//
+//     renderer: Renderer;
+//     rendererInit(*renderer, *app);
+//     font := addTexture(*renderer, width, height, .VK_FORMAT_R8_UNORM, pixels);
+//     ...
+//     buildBatch(*batch, uiDrawList(*ui), addGlyphs);
+//     drawBatch(*renderer, cmd, *batch);       // between beginFrame and endFrame
+//
+// One pipeline draws all of it: BATCH_VERTEX_GLSL and BATCH_FRAGMENT_GLSL of the UI module.
+// `seam run tools/shaders.sm` compiles them to the SPIR-V files in the folder `shaders` of the program.
+
+#import "Core";
+#import "Compiler";
+#import "Math";
+#import "UI";
+#import "VulkanApp";
+vk :: #import "Vulkan";
+
+MAX_TEXTURES :: 256;
+
+Renderer :: struct {
+    App:           *App;
+    Pipeline:      Pipeline;
+    ShapeLayout:   vk.VkDescriptorSetLayout;
+    TextureLayout: vk.VkDescriptorSetLayout;
+    Pool:          vk.VkDescriptorPool;
+    Sampler:       vk.VkSampler;
+    Frames:        [FRAMES] FrameData;
+    Textures:      [..] TextureSlot;        // TextureID is the index; 0 is a white pixel
+}
+
+FrameData :: struct {
+    Vertices: Buffer;
+    Indices:  Buffer;
+    Shapes:   Buffer;
+    Stops:    Buffer;
+    Set:      vk.VkDescriptorSet;
+}
+
+TextureSlot :: struct {
+    Texture: Texture;
+    Set:     vk.VkDescriptorSet;
+}
+
+rendererInit :: (r: *Renderer, app: *App) {
+    r.App = app;
+    storage := vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    image := vk.VkDescriptorType.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    r.ShapeLayout = makeSetLayout(app, vk.VkDescriptorSetLayoutBinding.[
+        .{ binding = 0, descriptorType = storage, descriptorCount = 1, stageFlags = .VK_SHADER_STAGE_FRAGMENT_BIT },
+        .{ binding = 1, descriptorType = storage, descriptorCount = 1, stageFlags = .VK_SHADER_STAGE_FRAGMENT_BIT }
+    ]);
+    r.TextureLayout = makeSetLayout(app, vk.VkDescriptorSetLayoutBinding.[
+        .{ binding = 0, descriptorType = image, descriptorCount = 1, stageFlags = .VK_SHADER_STAGE_FRAGMENT_BIT }
+    ]);
+    sizes := [2] vk.VkDescriptorPoolSize.[.{ storage, FRAMES * 2 }, .{ image, MAX_TEXTURES }];
+    pool := vk.VkDescriptorPoolCreateInfo.{ maxSets = FRAMES + MAX_TEXTURES, poolSizeCount = 2, pPoolSizes = sizes.Data };
+    must(vk.vkCreateDescriptorPool(app.Device, *pool, null, *r.Pool));
+    for * r.Frames  it.Set = makeSet(r, r.ShapeLayout);
+
+    sampler := vk.VkSamplerCreateInfo.{
+        magFilter = .VK_FILTER_LINEAR, minFilter = .VK_FILTER_LINEAR, addressModeU = .VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        addressModeV = .VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, addressModeW = .VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    };
+    must(vk.vkCreateSampler(app.Device, *sampler, null, *r.Sampler));
+
+    r.Pipeline = makePipeline(app, .{
+        Vertex = VERTEX_CODE, Fragment = FRAGMENT_CODE, Stride = sizeOf(Vertex), PushSize = sizeOf(BatchConstants),
+        Attributes = vk.VkVertexInputAttributeDescription.[
+            .{ location = 0, format = .VK_FORMAT_R32G32_SFLOAT,  offset = cast(u32) offsetOf(Vertex, Pos) },
+            .{ location = 1, format = .VK_FORMAT_R32G32_SFLOAT,  offset = cast(u32) offsetOf(Vertex, UV) },
+            .{ location = 2, format = .VK_FORMAT_R8G8B8A8_UNORM, offset = cast(u32) offsetOf(Vertex, Color) },
+            .{ location = 3, format = .VK_FORMAT_R32_UINT,       offset = cast(u32) offsetOf(Vertex, Shape) }
+        ],
+        Sets = vk.VkDescriptorSetLayout.[r.ShapeLayout, r.TextureLayout]
+    });
+    addTexture(r, 1, 1, .VK_FORMAT_R8G8B8A8_UNORM, u8.[255, 255, 255, 255]);
+}
+
+rendererFree :: (r: *Renderer) {
+    app := r.App;
+    waitIdle(app);
+    for * r.Textures  freeTexture(app, *it.Texture);
+    arrayFree(*r.Textures);
+    for * r.Frames {
+        freeBuffer(app, *it.Vertices);
+        freeBuffer(app, *it.Indices);
+        freeBuffer(app, *it.Shapes);
+        freeBuffer(app, *it.Stops);
+    }
+    freePipeline(app, *r.Pipeline);
+    vk.vkDestroySampler(app.Device, r.Sampler, null);
+    vk.vkDestroyDescriptorPool(app.Device, r.Pool, null);
+    vk.vkDestroyDescriptorSetLayout(app.Device, r.ShapeLayout, null);
+    vk.vkDestroyDescriptorSetLayout(app.Device, r.TextureLayout, null);
+}
+
+addTexture :: (r: *Renderer, width: u32, height: u32, format: vk.VkFormat, pixels: [] u8) -> TextureID {
+    assert(r.Textures.Count < MAX_TEXTURES, "VulkanUI: more than MAX_TEXTURES textures");
+    slot := TextureSlot.{ Texture = makeTexture(r.App, width, height, format, pixels), Set = makeSet(r, r.TextureLayout) };
+    image := vk.VkDescriptorImageInfo.{ sampler = r.Sampler, imageView = slot.Texture.View, imageLayout = .VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    write := vk.VkWriteDescriptorSet.{ dstSet = slot.Set, descriptorCount = 1, descriptorType = .VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pImageInfo = *image };
+    vk.vkUpdateDescriptorSets(r.App.Device, 1, *write, 0, null);
+    arrayAdd(*r.Textures, slot);
+    return cast(TextureID) (r.Textures.Count - 1);
+}
+
+// Call it once in a frame: the buffers of the frame have one batch.
+drawBatch :: (r: *Renderer, cmd: vk.VkCommandBuffer, batch: *Batch) {
+    app := r.App;
+    f := *r.Frames[app.Frame];
+    fresh := false;
+    fill(app, *f.Vertices, batch.Vertices, .VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    fill(app, *f.Indices, batch.Indices, .VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    if fill(app, *f.Shapes, batch.Shapes, .VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)  fresh = true;
+    if fill(app, *f.Stops, batch.Stops, .VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)    fresh = true;
+    if fresh {
+        buffers := [2] vk.VkDescriptorBufferInfo.[.{ buffer = f.Shapes.Handle, range = vk.VK_WHOLE_SIZE }, .{ buffer = f.Stops.Handle, range = vk.VK_WHOLE_SIZE }];
+        write := vk.VkWriteDescriptorSet.{ dstSet = f.Set, descriptorCount = 2, descriptorType = .VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo = buffers.Data };
+        vk.vkUpdateDescriptorSets(app.Device, 1, *write, 0, null);
+    }
+
+    layout := r.Pipeline.Layout;
+    offset: u64 = 0;
+    vk.vkCmdBindPipeline(cmd, .VK_PIPELINE_BIND_POINT_GRAPHICS, r.Pipeline.Handle);
+    vk.vkCmdBindVertexBuffers(cmd, 0, 1, *f.Vertices.Handle, *offset);
+    vk.vkCmdBindIndexBuffer(cmd, f.Indices.Handle, 0, .VK_INDEX_TYPE_UINT32);
+    vk.vkCmdBindDescriptorSets(cmd, .VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, *f.Set, 0, null);
+    w := cast(f32) app.Extent.width;
+    h := cast(f32) app.Extent.height;
+    for * batch.Calls {
+        clip := rectIntersect(it.Clip, xywh(0, 0, w, h));
+        if it.IndexCount == 0 || rectEmpty(clip)  continue;
+        scissor := vk.VkRect2D.{
+            offset = .{ cast(s32) clip.Pos[0], cast(s32) clip.Pos[1] }, extent = .{ cast(u32) clip.Size[0], cast(u32) clip.Size[1] }
+        };
+        constants := constantsOf(it.*, w, h);
+        texture := ifx cast(s64) it.Texture < r.Textures.Count then cast(s64) it.Texture else 0;
+        vk.vkCmdSetScissor(cmd, 0, 1, *scissor);
+        vk.vkCmdBindDescriptorSets(cmd, .VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, *r.Textures[texture].Set, 0, null);
+        vk.vkCmdPushConstants(cmd, layout, .VK_SHADER_STAGE_VERTEX_BIT | .VK_SHADER_STAGE_FRAGMENT_BIT, 0, cast(u32) sizeOf(BatchConstants), *constants);
+        vk.vkCmdDrawIndexed(cmd, cast(u32) it.IndexCount, 1, cast(u32) it.FirstIndex, 0, 0);
+    }
+}
+
+#scope_file
+
+VERTEX_CODE   :: #run shaderCode("shaders/ui.vert.spv");
+FRAGMENT_CODE :: #run shaderCode("shaders/ui.frag.spv");
+
+shaderCode :: (path: string) -> string #compile_time {
+    code, ok := compilerReadFile(path);
+    if !ok  compilerReport(tprint("VulkanUI: no file % next to the program, run tools/shaders.sm", path));
+    return code;
+}
+
+makeSetLayout :: (app: *App, bindings: [] vk.VkDescriptorSetLayoutBinding) -> vk.VkDescriptorSetLayout {
+    info := vk.VkDescriptorSetLayoutCreateInfo.{ bindingCount = cast(u32) bindings.Count, pBindings = bindings.Data };
+    layout: vk.VkDescriptorSetLayout;
+    must(vk.vkCreateDescriptorSetLayout(app.Device, *info, null, *layout));
+    return layout;
+}
+
+makeSet :: (r: *Renderer, layout: vk.VkDescriptorSetLayout) -> vk.VkDescriptorSet {
+    kind := layout;
+    info := vk.VkDescriptorSetAllocateInfo.{ descriptorPool = r.Pool, descriptorSetCount = 1, pSetLayouts = *kind };
+    set: vk.VkDescriptorSet;
+    must(vk.vkAllocateDescriptorSets(r.App.Device, *info, *set));
+    return set;
+}
+
+// Copies `data` to the buffer. Returns true when it needed a larger buffer. The GPU does not use
+// the buffers of this frame: beginFrame waited for its last use.
+fill :: (app: *App, b: *Buffer, data: [] $T, usage: vk.VkBufferUsageFlags) -> bool {
+    size := data.Count * sizeOf(T);
+    fresh := b.Size < size || b.Size == 0;
+    if fresh {
+        if b.Size > 0  freeBuffer(app, b);
+        b.* = makeBuffer(app, max(size * 2, cast(s64) 4 * KiB), usage);
+    }
+    copyMemory(b.Data, data.Data, size);
+    return fresh;
+}

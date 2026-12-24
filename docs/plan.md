@@ -549,9 +549,16 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
   - [ ] DirectX and Metal bindings
 - [x] low level windowing lib
   - Standard module `modules/Window` (`Window.smi` interface with `OS` impl for Win32, Wayland and X11 via `dlopen`, and `Headless` impl for tests; `Scancode` + `Key` + `LogicalChar` + `TextInput`, `forExpansion` event loop, `#optional` native handle and software blit procs), test `tests/run/window.sm`, example `examples/14_modules/window.sm`
-- [ ] retained mode ui lib with some metaprogramming and macro tricks to make it more imgui
-  - [x] Standard module `modules/UI` (retained nodes, container macros, `uiState`, `uiList` keys, `edit` and `inspect` from notes; `Arena` or `VirtualArena`, through `pushAllocator`), test `tests/run/ui.sm`, example `examples/ui.sm`
-  - [ ] Font metrics in place of `GLYPH_W` and `LINE_H`; hit tests limited by the clip rectangle and the order of floating nodes; state blocks of removed nodes reused
+- [x] retained mode ui lib with some metaprogramming and macro tricks to make it more imgui
+  - Standard module `modules/UI` (zlib): retained nodes behind an immediate mode API, `uiState`, `uiList` keys, flexbox layout, style states, transitions, themes, floating nodes, focus with keyboard and gamepad, drag-and-drop, text with spans, wrap and an editor with undo and IME
+  - `edit` and `inspect` make the widgets from the fields and their notes, also for arrays, colors and nested structs
+  - Tools: menus, command palette, toasts, docking with detached windows, tables, virtual lists and grids, node graph, curve editor, timeline, plots, flame graph, color picker; settings as `INI` text
+  - Games: `tr` with pseudo-localization, subtitles, key hints, radial menu, world markers, map view
+  - `buildBatch` makes vertices, shapes and draw calls for a GPU; the GLSL of the shaders is in `modules/UI/batch.sm`
+  - Tests `tests/run/ui.sm`, `tests/run/ui_features.sm`, `tests/run/ui_editor.sm`; examples `examples/15_programs/ui.sm` and `examples/15_programs/ui_editor.sm` (a window with the Vulkan renderer)
+  - [x] A Vulkan 1.3 renderer for the batches, as example modules: `examples/15_programs/modules/VulkanApp` (device, swapchain, buffers, textures, pipelines) and `VulkanUI` (draws a batch); `tools/shaders.sm` compiles the shaders
+  - [ ] A font host: glyph atlas, shaping and font fallback behind `UIHost` (needs the data-only font format)
+  - [ ] The full Unicode bidirectional algorithm: now each run has one direction and nested levels are not resolved
 
 ### Shaders in Seam (standard modules)
 
