@@ -435,7 +435,7 @@ The arguments are the seconds and the threads. Set `CHECKS` in the file to `true
 
 ### Commit of pages
 
-On Windows, a page commits its bytes in steps of 16 KiB when its bump pointer reaches them (`COMMIT_STEP`); before, a new page committed all its slices (64 KiB, or 1 MiB for blocks above 8 KiB). Each slice records its committed bytes (`HeapSegment.SliceCommitted`), so a new page on the slices of an earlier page uses their committed bytes. On Linux, a page commits all its slices at once (`COMMIT_PAGE`): untouched pages use no memory there, and commits of 16 KiB made `burst` 3 times slower (806 to 2,580 ms), because each `mprotect` takes the lock of the address space. Same host, Windows, one run before and one after the change (2026-12-22):
+On Windows, a page commits its bytes in steps of 16 KiB when its bump pointer reaches them (`COMMIT_STEP`); before, a new page committed all its slices (64 KiB, or 1 MiB for blocks above 8 KiB). Each slice records its committed bytes (`HeapSegment.SliceCommitted`), so a new page on the slices of an earlier page uses their committed bytes. On Linux, a page did not commit in steps (`COMMIT_PAGE`; now the whole segment is committed, see "Burst: commits and first use of blocks"): untouched pages use no memory there, and commits of 16 KiB made `burst` 3 times slower (806 to 2,580 ms), because each `mprotect` takes the lock of the address space. Same host, Windows, one run before and one after the change (2026-12-22):
 
 | Workload | `platform` | `native` before | `native` after | `mimalloc` |
 | --- | ---: | ---: | ---: | ---: |
@@ -489,6 +489,45 @@ With the commit in steps, the compiler build with `native` still used 11 percent
 
 - Windows peak memory of `native` before the change of the arena: 1,153 MiB (`-jobs 1`) and 1,311 MiB (`-jobs 12`); `platform` 1,039 and 1,189.
 - The peak memory of `native` is 3 and 1 percent above `platform` on Windows and below it on Linux. The times are the same.
+
+### Burst: commits and first use of blocks
+
+`perf` (WSL, `burst`) showed 6.3 s of system time for `native` and 2.8 s for mimalloc: 12 threads waited for the lock of the address space in `mprotect` (commit of each page) and in `madvise` with `mprotect` (decommit). 14 percent of the time was in `allocateSlow`, which gave out each block that was never used before. Changes:
+
+- Linux: a segment is committed as a whole with one `mprotect`, and retired slices go back with `MADV_DONTNEED` only (`COMMIT_SEGMENT`).
+- A block that was never given out comes from the fast path when the free list and `ThreadFree` of the page are empty.
+- Windows: a commit step is at least 1/256 of the committed bytes of the heap (`COMMIT_SHARE`), so a heap above 16 MiB commits pages of 64 KiB with one call.
+- `PURGE_DELAY_MS` is 200 (before: 100). With 100, a part of the memory of the first round went back to the OS and was committed again in the second round.
+
+Same host, 21 runs of each allocator in turn, so that the load of the host is the same for all (2026-12-24). Milliseconds:
+
+| Workload | Windows before | Windows after | Windows `mimalloc` | Linux before | Linux after | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `burst` | 959 (856-1,399) | 823 (721-1,190) | 799 (726-1,136) | 1,193 (910-1,516) | 837 (645-1,150) | 921 (786-1,161) |
+| `resize` | 307 (220-334) | 289 (202-356) | 251 (189-340) | 342 (266-399) | 320 (231-435) | 305 (251-387) |
+| `larson` | 244 (198-275) | 246 (214-276) | 248 (216-290) | 308 (250-496) | 297 (234-402) | 311 (215-392) |
+
+All workloads after the change on Windows, the median of 5 runs, milliseconds and peak memory in MiB:
+
+| Workload | `platform` | `native` | `mimalloc` | Memory `platform` | Memory `native` | Memory `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 1,827 | 796 | 930 | 12 | 14 | 33 |
+| `pairs` | 1,520 | 359 | 466 | 1 | 1 | 33 |
+| `threads` | 3,403 | 2,297 | 2,745 | 93 | 141 | 160 |
+| `producer-consumer` | 2,214 | 654 | 633 | 13 | 21 | 226 |
+| `large` | 12,868 | 836 | 1,030 | 7 | 5 | 33 |
+| `resize` | 737 | 291 | 242 | 5 | 7 | 33 |
+| `burst` | 3,018 | 750 | 735 | 1,993 | 1,801 | 1,925 |
+| `cross` | 1,336 | 636 | 939 | 27 | 55 | 108 |
+| `larson` | 631 | 244 | 271 | 8 | 10 | 204 |
+| `aligned` | 1,129 | 590 | 1,154 | 16 | 25 | 33 |
+
+- `burst` is 3 percent slower than mimalloc on Windows and 9 percent faster on Linux.
+- `resize` is 15 percent slower than mimalloc on Windows and 5 percent on Linux. Its spread is larger than the difference: in another run with 11 runs in turn on Windows, both had 326 ms.
+- The peak memory on Linux does not change more than 4 MiB in any workload. On Windows, the longer delay adds 5 MiB in `threads` (136 to 141).
+- The compiler build with `native`, peak memory against `platform`: Windows 1,084 and 1,033 MiB (`-jobs 1`), 1,199 and 1,192 (`-jobs 12`); Linux 827 and 846, 889 and 910. The times differ by at most 3 percent.
+- `heap_stress` for 300 seconds with 16 threads: 0 wrong bytes without and with `CHECKS` (Windows 94 and 98 rounds, Linux 44 and 47; the two systems ran at the same time).
+- No gain: the release of a segment without pages with no decommit before it (825 and 851 ms in `burst` on Windows).
 
 ## Reproducing
 
