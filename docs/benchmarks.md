@@ -529,6 +529,20 @@ All workloads after the change on Windows, the median of 5 runs, milliseconds an
 - `heap_stress` for 300 seconds with 16 threads: 0 wrong bytes without and with `CHECKS` (Windows 94 and 98 rounds, Linux 44 and 47; the two systems ran at the same time).
 - No gain: the release of a segment without pages with no decommit before it (825 and 851 ms in `burst` on Windows).
 
+### Resize: bytes written two times
+
+A resize that moves a block set the whole new block to zero and then copied the old bytes over it. Now only the bytes after the copied ones become zero (`skip` of `allocateSlow`). `resize`, 21 runs of each allocator in turn, milliseconds (2026-12-24):
+
+| System | `native` before | `native` after | `mimalloc` |
+| --- | ---: | ---: | ---: |
+| Windows | 289 (194-335) | 254 (192-288) | 242 (182-319) |
+| Linux | 314 (227-336) | 284 (209-325) | 271 (240-325) |
+
+- The medians on Windows depend on the run: with 81 runs in turn, the mean is 274 ms before, 267 after and 224 for mimalloc.
+- The rest of the difference on Windows is not in the allocator. With a timer around each call, the calls take 56 to 63 ms with `native` and 63 to 65 ms with mimalloc, and both have about 2,400 page faults. The loop that adds the elements is slower on the blocks of `native`, but only the loop of this workload: with the same allocations, a loop that adds 16 elements in turn to each array takes 310 and 307 ms, and the same loop with a timer in it 297 and 287 ms (`native` and mimalloc, 40 runs in random order on one core).
+- No gain: a different offset for each large block (by pages or by cache lines), no growth in place, and no decommit of a part of a cached segment.
+- `heap_stress` for 300 seconds with 16 threads: 0 wrong bytes without and with `CHECKS` (Windows 105 and 114 rounds, Linux 46 and 49; the two systems ran at the same time).
+
 ## Reproducing
 
 With Thor:
