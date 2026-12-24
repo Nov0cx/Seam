@@ -386,6 +386,7 @@ Stage 0 is the latest release. Tag a release that has these features (`v0.3.0` h
 - [x] `#char "x"` instead of a number with a `// 'x'` comment (about 30 places)
 - [x] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
 - [x] `[N] T` as a `[] T` argument instead of `a[0..<a.Count]` (about 40 places)
+- [ ] Slice literals (`[] T.[...]`, and `.[...]` where a `[] T` is expected) in `compiler/` and in the modules that it imports: only after a release has the fix. The compilers up to that release crash on them
 - [x] `#simd` types and the `Simd` module in the hot loops of the compiler: lexer (identifier and whitespace scans), `Strings` (byte search, compare), hashing in `HashMap` and `Link`, `zeroBytes` and `copyBytes`. Measure each change with the compile-speed benchmarks; keep the scalar code where SIMD is not faster
   - Lexer: the scan to the end of a line comment uses 16-byte vectors: lex time 5 to 7 percent less (typecheck of the compiler and of `single-93k`, median of 25 runs). A vector identifier scan made the lex time of `single-93k` 4 percent more (identifiers are short) and is not used
   - `Strings` byte search and compare: not in the hot paths of the compiler (string `==` is `__seam_str_eq` of the runtime). Scalar
