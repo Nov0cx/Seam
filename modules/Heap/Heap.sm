@@ -4,8 +4,8 @@
 // 64 KiB. Slice 0 holds the segment header. A page is a run of slices with blocks of one size class:
 // 1 slice for blocks up to 8 KiB, 16 slices for blocks up to 128 KiB. A larger block has a segment of
 // its own (a large segment), directly from OSMemory.
-// On Windows, a page commits its bytes in steps of 16 KiB when it gives out blocks that were never
-// given out.
+// On Windows, a page commits its bytes in steps (from 16 KiB) when it gives out blocks that were never
+// given out. On Linux, a segment is committed as a whole.
 //
 // Allocation and free on the own thread take no lock. A free from another thread pushes the block on
 // an atomic list of its page (ThreadFree). The owner takes the list of a page when the page has no
@@ -25,7 +25,7 @@
 
 #module_parameters(
     CHECKS         := false,  // stop the program on a wrong free or resize
-    PURGE_DELAY_MS := 100     // the time that empty slices stay committed
+    PURGE_DELAY_MS := 200     // the time that empty slices stay committed
 );
 
 HEAP_NATIVE :: Allocator.{ nativeHeapProc, null };
@@ -59,6 +59,18 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
             #if CHECKS { block.Check = 0; }
             zeroSmall(block, size);
             return block;
+        }
+        // A block that was never given out, when no other thread freed a block of the page.
+        if page != null && atomicLoad(*page.ThreadFree, .Relaxed) <= QUEUED {
+            block := page.Bump;
+            end := block + page.BlockSize;
+            if end <= page.CommitEnd && end <= page.BumpEnd {
+                page.Bump = end;
+                page.Used += 1;
+                #if CHECKS { (cast(*FreeNode) block).Check = 0; }
+                if !page.BumpZero  zeroSmall(block, size);
+                return block;
+            }
         }
     }
     return allocateSlow(size, alignment);
@@ -312,9 +324,13 @@ CACHE_LINE :: #if ARCH == .ARM64 && OS == .MacOS then 128 else 64;
 
 // The least bytes that a page commits at a time. Windows counts committed bytes. On POSIX, untouched
 // pages use no memory and each commit (mprotect) takes the lock of the address space, so a page
-// commits all its bytes at once.
-COMMIT_STEP :: cast(u64) (#if OS == .Windows then 16 * KiB else HEAP_SLICE_SIZE);
-COMMIT_PAGE :: OS != .Windows;
+// commits all its bytes at once (COMMIT_PAGE). On Linux a segment commits all its slices when the
+// heap makes it, and retired slices go back with MADV_DONTNEED, which keeps them committed and makes
+// them zero (COMMIT_SEGMENT).
+COMMIT_STEP    :: cast(u64) (#if OS == .Windows then 16 * KiB else HEAP_SLICE_SIZE);
+COMMIT_SHARE   :: 256;  // a step is at least 1 / COMMIT_SHARE of the committed bytes of the heap
+COMMIT_PAGE    :: OS != .Windows;
+COMMIT_SEGMENT :: OS == .Linux;
 
 LARGE_CACHE_COUNT :: 8;
 LARGE_CACHE_MAX   :: 64 * MiB;  // the committed bytes in LargeCache
@@ -421,6 +437,9 @@ threadExitCallback :: (data: *void) #c_call {
     pthread_atfork      :: (prepare: ForkCallback, parent: ForkCallback, child: ForkCallback) -> s32 #foreign LIBC;
 
     ForkCallback :: #type () #c_call;
+
+    madvise       :: (address: *void, size: u64, advice: s32) -> s32 #foreign LIBC;
+    MADV_DONTNEED :: 4;
 
     createExitKey :: (data: *void) #no_warnings("unused_param") {
         pthread_key_create(*exitKey, threadExitCallback);
@@ -740,14 +759,16 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     return page;
 }
 
-// Commits the bytes of the page from CommitEnd to at least end, at least COMMIT_STEP (with COMMIT_PAGE,
-// all bytes of the page). The committed
-// bytes of a slice start at the slice; CommitEnd skips the bytes that an earlier page committed.
+// Commits the bytes of the page from CommitEnd to at least end: at least COMMIT_STEP and at least the
+// COMMIT_SHARE part of the heap (with COMMIT_PAGE, all bytes of the page). The committed bytes of a
+// slice start at the slice; CommitEnd skips the bytes that an earlier page committed.
 commitPage :: (heap: *ThreadHeap, page: *HeapPage, end: *u8) -> bool {
     segment := cast(u64) segmentOf(page);
     pageEnd := cast(u64) page.Start + cast(u64) page.Slices * HEAP_SLICE_SIZE;
     p := cast(u64) page.CommitEnd;
-    target := ifx cast(u64) end > p + COMMIT_STEP then cast(u64) end else p + COMMIT_STEP;
+    step := cast(u64) heap.Committed / COMMIT_SHARE;
+    if step < COMMIT_STEP  step = COMMIT_STEP;
+    target := ifx cast(u64) end > p + step then cast(u64) end else p + step;
     target = segment + alignForward(target - segment, COMMIT_STEP);
     if COMMIT_PAGE || target > pageEnd  target = pageEnd;
     s := cast(*HeapSegment) segment;
@@ -770,7 +791,7 @@ commitPage :: (heap: *ThreadHeap, page: *HeapPage, end: *u8) -> bool {
             }
             j += 1;
         }
-        if #unlikely !OSMem.commit(cast(*void) p, upto - p)  return false;
+        if #unlikely !COMMIT_SEGMENT && !OSMem.commit(cast(*void) p, upto - p)  return false;
         heap.Committed += cast(s64) (upto - p);
         for k: i..<j {
             sliceEnd := segment + (k + 1) * HEAP_SLICE_SIZE;
@@ -854,7 +875,7 @@ decommitSlices :: (heap: *ThreadHeap, segment: *HeapSegment, mask: u64) {
         }
         first := i;
         for i < HEAP_SLICE_COUNT && (mask >> cast(u64) i) & 1 != 0  i += 1;
-        OSMem.decommit(cast(*u8) segment + first * HEAP_SLICE_SIZE, cast(u64) ((i - first) * HEAP_SLICE_SIZE));
+        giveBack(cast(*u8) segment + first * HEAP_SLICE_SIZE, cast(u64) ((i - first) * HEAP_SLICE_SIZE));
     }
     heap.Committed -= committedBytes(segment, mask);
     segment.DirtySlices &= ~mask;
@@ -868,6 +889,15 @@ committedBytes :: (segment: *HeapSegment, mask: u64) -> s64 {
     return n * cast(s64) COMMIT_STEP;
 }
 
+// Gives the memory of retired slices back. Committed again, they are zero.
+giveBack :: (base: *void, size: u64) {
+    #if COMMIT_SEGMENT {
+        madvise(base, size, MADV_DONTNEED);
+    } else {
+        OSMem.decommit(base, size);
+    }
+}
+
 segmentHeaderSize :: () -> u64 {
     return alignForward(sizeOf(HeapSegment), OSMem.PAGE_SIZE);
 }
@@ -877,7 +907,7 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     base := OSMem.reserve(reserveSize);
     if #unlikely base == null  return null;
     segment := cast(*HeapSegment) alignForward(cast(u64) base, HEAP_SEGMENT_SIZE);
-    if #unlikely !OSMem.commit(segment, segmentHeaderSize()) || !mapSegment(segment) {
+    if #unlikely !OSMem.commit(segment, ifx COMMIT_SEGMENT then HEAP_SEGMENT_SIZE else segmentHeaderSize()) || !mapSegment(segment) {
         OSMem.release(base, reserveSize);
         return null;
     }
