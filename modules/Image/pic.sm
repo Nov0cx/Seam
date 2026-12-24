@@ -1,0 +1,193 @@
+// Softimage PIC decoder: uncompressed, pure RLE and mixed RLE channel packets.
+
+#scope_file
+
+PICPacket :: struct {
+    Size:     u8;
+    Type:     u8;     // 0 = uncompressed, 1 = pure RLE, 2 = mixed RLE
+    Channels: u8;     // bitmask: 0x80=R, 0x40=G, 0x20=B, 0x10=A
+}
+
+PICHeader :: struct {
+    Width:       s32;
+    Height:      s32;
+    Packets:     [16] PICPacket;
+    PacketCount: s32;
+    HasAlpha:    bool;
+    DataOffset:  s64;
+}
+
+picParseHeader :: (data: [] u8) -> PICHeader, Error {
+    if !picTest(data) || data.Count < 108  return .{}, .InvalidHeader;
+
+    h: PICHeader;
+    h.Width = cast(s32) readU16BE(data, 92);
+    h.Height = cast(s32) readU16BE(data, 94);
+    if h.Width <= 0 || h.Height <= 0  return .{}, .InvalidHeader;
+
+    pos: s64 = 104;
+    for true {
+        if pos + 4 > data.Count  return .{}, .CorruptData;
+        if h.PacketCount >= 16   return .{}, .UnsupportedFeature;
+        chained := data[pos];
+        pkt := PICPacket.{
+            Size = data[pos + 1],
+            Type = data[pos + 2],
+            Channels = data[pos + 3],
+        };
+        pos += 4;
+        if pkt.Size != 8 || pkt.Type > 2  return .{}, .UnsupportedFeature;
+        if (pkt.Channels & 0x10) != 0  h.HasAlpha = true;
+        h.Packets[h.PacketCount] = pkt;
+        h.PacketCount += 1;
+        if chained == 0  break;
+    }
+
+    h.DataOffset = pos;
+    return h, .None;
+}
+
+picReadPixel :: (data: [] u8, pos: *s64, mask: u8, dst: *u8) -> bool {
+    if (mask & 0x80) != 0 {
+        if pos.* >= data.Count  return false;
+        dst[0] = data[pos.*];
+        pos.* += 1;
+    }
+    if (mask & 0x40) != 0 {
+        if pos.* >= data.Count  return false;
+        dst[1] = data[pos.*];
+        pos.* += 1;
+    }
+    if (mask & 0x20) != 0 {
+        if pos.* >= data.Count  return false;
+        dst[2] = data[pos.*];
+        pos.* += 1;
+    }
+    if (mask & 0x10) != 0 {
+        if pos.* >= data.Count  return false;
+        dst[3] = data[pos.*];
+        pos.* += 1;
+    }
+    return true;
+}
+
+picWriteMask :: (dst: *u8, mask: u8, src: *u8) #force_inline {
+    if (mask & 0x80) != 0  dst[0] = src[0];
+    if (mask & 0x40) != 0  dst[1] = src[1];
+    if (mask & 0x20) != 0  dst[2] = src[2];
+    if (mask & 0x10) != 0  dst[3] = src[3];
+}
+
+#scope_export
+
+picTest :: (data: [] u8) -> bool {
+    if data.Count < 96  return false;
+    return data[0] == 0x53 && data[1] == 0x80 && data[2] == 0xF6 && data[3] == 0x34 &&
+           data[88] == #char "P" && data[89] == #char "I" &&
+           data[90] == #char "C" && data[91] == #char "T";
+}
+
+picInfo :: (data: [] u8) -> ImageInfo, Error {
+    h, err := picParseHeader(data);
+    if err != .None  return .{}, err;
+    return .{
+        Width = h.Width,
+        Height = h.Height,
+        Channels = ifx h.HasAlpha then 4 else 3,
+        BitDepth = 8,
+        Format = .PIC,
+    }, .None;
+}
+
+picDecode :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    h, err := picParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    pixels := cast(s64) h.Width * cast(s64) h.Height;
+    rgba := newArray(pixels * 4, u8, HEAP);
+    if rgba.Data == null  return .{}, .OutOfMemory;
+    defer free(rgba.Data, rgba.Count, HEAP);
+
+    for p: 0..<pixels  rgba[p * 4 + 3] = 255;
+
+    pos := h.DataOffset;
+    for y: 0..<cast(s64) h.Height {
+        rowOff := y * cast(s64) h.Width * 4;
+        for pi: 0..<h.PacketCount {
+            pkt := h.Packets[pi];
+            if pkt.Type == 0 {
+                // Uncompressed
+                for x: 0..<cast(s64) h.Width {
+                    if !picReadPixel(data, *pos, pkt.Channels, rgba.Data + rowOff + x * 4) {
+                        return .{}, .CorruptData;
+                    }
+                }
+            } else if pkt.Type == 1 {
+                // Pure RLE
+                x: s64 = 0;
+                for x < cast(s64) h.Width {
+                    if pos >= data.Count  return .{}, .CorruptData;
+                    count := cast(s64) data[pos];
+                    pos += 1;
+                    px: [4] u8;
+                    if !picReadPixel(data, *pos, pkt.Channels, *px[0])  return .{}, .CorruptData;
+                    for 0..<count {
+                        if x >= cast(s64) h.Width  break;
+                        picWriteMask(rgba.Data + rowOff + x * 4, pkt.Channels, *px[0]);
+                        x += 1;
+                    }
+                }
+            } else {
+                // Mixed RLE
+                x: s64 = 0;
+                for x < cast(s64) h.Width {
+                    if pos >= data.Count  return .{}, .CorruptData;
+                    count := cast(s64) data[pos];
+                    pos += 1;
+                    if count >= 128 {
+                        run: s64 = 0;
+                        if count == 128 {
+                            if pos + 2 > data.Count  return .{}, .CorruptData;
+                            run = cast(s64) readU16BE(data, pos);
+                            pos += 2;
+                        } else {
+                            run = count - 127;
+                        }
+                        px: [4] u8;
+                        if !picReadPixel(data, *pos, pkt.Channels, *px[0])  return .{}, .CorruptData;
+                        for 0..<run {
+                            if x >= cast(s64) h.Width  break;
+                            picWriteMask(rgba.Data + rowOff + x * 4, pkt.Channels, *px[0]);
+                            x += 1;
+                        }
+                    } else {
+                        lit := count + 1;
+                        for 0..<lit {
+                            if x >= cast(s64) h.Width  break;
+                            if !picReadPixel(data, *pos, pkt.Channels, rgba.Data + rowOff + x * 4) {
+                                return .{}, .CorruptData;
+                            }
+                            x += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    outCh: s32 = ifx h.HasAlpha then 4 else 3;
+    out := newArray(pixels * cast(s64) outCh, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+    if outCh == 4 {
+        copyBytes(out.Data, rgba.Data, pixels * 4);
+    } else {
+        for p: 0..<pixels {
+            out[p * 3]     = rgba[p * 4];
+            out[p * 3 + 1] = rgba[p * 4 + 1];
+            out[p * 3 + 2] = rgba[p * 4 + 2];
+        }
+    }
+    return .{ Width = h.Width, Height = h.Height, Channels = outCh, Data = out, Allocator = allocator }, .None;
+}

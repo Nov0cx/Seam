@@ -1,4 +1,5 @@
-// PNG decoder (RFC 2083): 1/2/4/8/16-bit, Gray/RGB/Palette/GrayAlpha/RGBA, tRNS, Adam7.
+// PNG decoder (RFC 2083): 1/2/4/8/16-bit, Gray/RGB/Palette/GrayAlpha/RGBA, tRNS, Adam7,
+// chunk CRC-32 validation, Apple CgBI support, and SIMD scanline unfiltering.
 
 #scope_file
 
@@ -12,6 +13,7 @@ PNGHeader :: struct {
     Compression: u8;
     Filter:      u8;
     Interlace:   u8;
+    IsCgBI:      bool;
 }
 
 PNG_IHDR :: (cast(u32) #char "I" << 24) | (cast(u32) #char "H" << 16) | (cast(u32) #char "D" << 8) | cast(u32) #char "R";
@@ -19,26 +21,50 @@ PNG_PLTE :: (cast(u32) #char "P" << 24) | (cast(u32) #char "L" << 16) | (cast(u3
 PNG_IDAT :: (cast(u32) #char "I" << 24) | (cast(u32) #char "D" << 16) | (cast(u32) #char "A" << 8) | cast(u32) #char "T";
 PNG_IEND :: (cast(u32) #char "I" << 24) | (cast(u32) #char "E" << 16) | (cast(u32) #char "N" << 8) | cast(u32) #char "D";
 PNG_TRNS :: (cast(u32) #char "t" << 24) | (cast(u32) #char "R" << 16) | (cast(u32) #char "N" << 8) | cast(u32) #char "S";
+PNG_CGBI :: (cast(u32) #char "C" << 24) | (cast(u32) #char "g" << 16) | (cast(u32) #char "B" << 8) | cast(u32) #char "I";
 
-pngParseIHDR :: (data: [] u8) -> PNGHeader, Error {
-    if data.Count < 33  return .{}, .InvalidHeader;
-    if !pngTest(data)   return .{}, .InvalidHeader;
+pngVerifyChunkCRC :: (data: [] u8, typeOff: s64, chunkLen: s64) -> bool #force_inline {
+    expected := readU32BE(data, typeOff + 4 + chunkLen);
+    actual := crc32(data[typeOff..<typeOff + 4 + chunkLen]);
+    return expected == actual;
+}
 
-    chunkLen := readU32BE(data, 8);
-    chunkType := readU32BE(data, 12);
-    if chunkLen != 13 || chunkType != PNG_IHDR  return .{}, .InvalidHeader;
+pngParseIHDR :: (data: [] u8) -> PNGHeader, s64, Error {
+    if data.Count < 33  return .{}, 0, .InvalidHeader;
+    if !pngTest(data)   return .{}, 0, .InvalidHeader;
 
+    pos: s64 = 8;
+    isCgBI := false;
+
+    // Apple CgBI PNGs place a CgBI chunk immediately before IHDR.
+    firstLen := cast(s64) readU32BE(data, pos);
+    firstType := readU32BE(data, pos + 4);
+    if firstType == PNG_CGBI {
+        if firstLen < 0 || pos + 12 + firstLen > data.Count  return .{}, 0, .InvalidHeader;
+        if !pngVerifyChunkCRC(data, pos + 4, firstLen)       return .{}, 0, .CorruptData;
+        isCgBI = true;
+        pos += 12 + firstLen;
+    }
+
+    if pos + 25 > data.Count  return .{}, 0, .InvalidHeader;
+    chunkLen := cast(s64) readU32BE(data, pos);
+    chunkType := readU32BE(data, pos + 4);
+    if chunkLen != 13 || chunkType != PNG_IHDR       return .{}, 0, .InvalidHeader;
+    if !pngVerifyChunkCRC(data, pos + 4, chunkLen)   return .{}, 0, .CorruptData;
+
+    p := pos + 8;
     h: PNGHeader;
-    h.Width = cast(s32) readU32BE(data, 16);
-    h.Height = cast(s32) readU32BE(data, 20);
-    h.BitDepth = data[24];
-    h.ColorType = data[25];
-    h.Compression = data[26];
-    h.Filter = data[27];
-    h.Interlace = data[28];
+    h.Width = cast(s32) readU32BE(data, p);
+    h.Height = cast(s32) readU32BE(data, p + 4);
+    h.BitDepth = data[p + 8];
+    h.ColorType = data[p + 9];
+    h.Compression = data[p + 10];
+    h.Filter = data[p + 11];
+    h.Interlace = data[p + 12];
+    h.IsCgBI = isCgBI;
 
-    if h.Width <= 0 || h.Height <= 0  return .{}, .InvalidHeader;
-    if h.Compression != 0 || h.Filter != 0 || h.Interlace > 1  return .{}, .UnsupportedFeature;
+    if h.Width <= 0 || h.Height <= 0  return .{}, 0, .InvalidHeader;
+    if h.Compression != 0 || h.Filter != 0 || h.Interlace > 1  return .{}, 0, .UnsupportedFeature;
 
     valid := false;
     if h.ColorType == 0 {
@@ -48,8 +74,8 @@ pngParseIHDR :: (data: [] u8) -> PNGHeader, Error {
     } else if h.ColorType == 3 {
         valid = h.BitDepth == 1 || h.BitDepth == 2 || h.BitDepth == 4 || h.BitDepth == 8;
     }
-    if !valid  return .{}, .InvalidHeader;
-    return h, .None;
+    if !valid  return .{}, 0, .InvalidHeader;
+    return h, pos + 12 + chunkLen, .None;
 }
 
 pngRawChannels :: (colorType: u8) -> s32 {
@@ -71,6 +97,7 @@ paethPredictor :: (a: s32, b: s32, c: s32) -> u8 #force_inline {
     return cast(u8) c;
 }
 
+// SIMD scanline unfiltering: 16-byte vector Up filter, 4-lane SIMD Sub/Average/Paeth for bpp == 4.
 pngUnfilter :: (raw: [] u8, out: [] u8, w: s32, h: s32, bitsPerPixel: s32) -> Error {
     rowBytes := (cast(s64) w * cast(s64) bitsPerPixel + 7) / 8;
     bpp := cast(s64) ((bitsPerPixel + 7) / 8);
@@ -86,33 +113,87 @@ pngUnfilter :: (raw: [] u8, out: [] u8, w: s32, h: s32, bitsPerPixel: s32) -> Er
         if filter == 0 {
             copyBytes(out.Data + dstOff, srcRow.Data, rowBytes);
         } else if filter == 1 {
-            for x: 0..<rowBytes {
-                a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
-                out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + a) & 0xFF);
+            if bpp == 4 && rowBytes >= 4 {
+                a := Simd.loadUnaligned(#simd [4] u8, srcRow.Data);
+                Simd.storeUnaligned(out.Data + dstOff, a);
+                x: s64 = 4;
+                for x < rowBytes {
+                    s := Simd.loadUnaligned(#simd [4] u8, srcRow.Data + x);
+                    a = a + s;
+                    Simd.storeUnaligned(out.Data + dstOff + x, a);
+                    x += 4;
+                }
+            } else {
+                for x: 0..<rowBytes {
+                    a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
+                    out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + a) & 0xFF);
+                }
             }
         } else if filter == 2 {
             if y == 0 {
                 copyBytes(out.Data + dstOff, srcRow.Data, rowBytes);
             } else {
                 prevOff := (y - 1) * rowBytes;
-                for x: 0..<rowBytes {
+                x: s64 = 0;
+                for x + 16 <= rowBytes {
+                    sv := Simd.loadUnaligned(#simd [16] u8, srcRow.Data + x);
+                    pv := Simd.loadUnaligned(#simd [16] u8, out.Data + prevOff + x);
+                    Simd.storeUnaligned(out.Data + dstOff + x, sv + pv);
+                    x += 16;
+                }
+                for x < rowBytes {
                     out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + cast(s32) out[prevOff + x]) & 0xFF);
+                    x += 1;
                 }
             }
         } else if filter == 3 {
             prevOff := (y - 1) * rowBytes;
-            for x: 0..<rowBytes {
-                a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
-                b := ifx y > 0 then cast(s32) out[prevOff + x] else 0;
-                out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + ((a + b) >> 1)) & 0xFF);
+            if bpp == 4 && y > 0 && rowBytes >= 4 {
+                a := #simd [4] s32.{};
+                x: s64 = 0;
+                for x < rowBytes {
+                    s := Simd.castLanes(s32, Simd.loadUnaligned(#simd [4] u8, srcRow.Data + x));
+                    b := Simd.castLanes(s32, Simd.loadUnaligned(#simd [4] u8, out.Data + prevOff + x));
+                    res := (s + ((a + b) >> 1)) & 255;
+                    Simd.storeUnaligned(out.Data + dstOff + x, Simd.castLanes(u8, res));
+                    a = res;
+                    x += 4;
+                }
+            } else {
+                for x: 0..<rowBytes {
+                    a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
+                    b := ifx y > 0 then cast(s32) out[prevOff + x] else 0;
+                    out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + ((a + b) >> 1)) & 0xFF);
+                }
             }
         } else if filter == 4 {
             prevOff := (y - 1) * rowBytes;
-            for x: 0..<rowBytes {
-                a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
-                b := ifx y > 0 then cast(s32) out[prevOff + x] else 0;
-                c := ifx (x >= bpp && y > 0) then cast(s32) out[prevOff + x - bpp] else 0;
-                out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + cast(s32) paethPredictor(a, b, c)) & 0xFF);
+            if bpp == 4 && y > 0 && rowBytes >= 4 {
+                a := #simd [4] s32.{};
+                c := #simd [4] s32.{};
+                x: s64 = 0;
+                for x < rowBytes {
+                    s := Simd.castLanes(s32, Simd.loadUnaligned(#simd [4] u8, srcRow.Data + x));
+                    b := Simd.castLanes(s32, Simd.loadUnaligned(#simd [4] u8, out.Data + prevOff + x));
+                    p := a + b - c;
+                    pa := Simd.abs(p - a);
+                    pb := Simd.abs(p - b);
+                    pc := Simd.abs(p - c);
+                    bc := Simd.select(pb <= pc, b, c);
+                    pred := Simd.select((pa <= pb) & (pa <= pc), a, bc);
+                    res := (s + pred) & 255;
+                    Simd.storeUnaligned(out.Data + dstOff + x, Simd.castLanes(u8, res));
+                    a = res;
+                    c = b;
+                    x += 4;
+                }
+            } else {
+                for x: 0..<rowBytes {
+                    a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
+                    b := ifx y > 0 then cast(s32) out[prevOff + x] else 0;
+                    c := ifx (x >= bpp && y > 0) then cast(s32) out[prevOff + x - bpp] else 0;
+                    out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + cast(s32) paethPredictor(a, b, c)) & 0xFF);
+                }
             }
         } else {
             return .CorruptData;
@@ -139,7 +220,6 @@ pngSampleFromRow :: (row: [] u8, x: s64, bitDepth: u8) -> u16 #force_inline {
         shift := cast(u32) ((3 - (x & 3)) * 2);
         return cast(u16) ((b >> shift) & 0x03);
     }
-    // bitDepth == 1
     b := row[x >> 3];
     shift := cast(u32) (7 - (x & 7));
     return cast(u16) ((b >> shift) & 0x01);
@@ -173,7 +253,7 @@ PNGDecodedChunks :: struct {
 }
 
 pngParseChunks :: (data: [] u8, options: LoadOptions) -> PNGDecodedChunks, Error {
-    hdr, err := pngParseIHDR(data);
+    hdr, startPos, err := pngParseIHDR(data);
     if err != .None  return .{}, err;
 
     dimErr := checkDimensions(hdr.Width, hdr.Height, options);
@@ -184,18 +264,23 @@ pngParseChunks :: (data: [] u8, options: LoadOptions) -> PNGDecodedChunks, Error
     res.IDAT.Allocator = HEAP;
     for i: 0..<256  res.TRNSAlpha[i] = 255;
 
-    pos: s64 = 8;
+    pos := startPos;
     seenIEND := false;
     for pos + 12 <= data.Count {
         chunkLen := cast(s64) readU32BE(data, pos);
         chunkType := readU32BE(data, pos + 4);
+        typeOff := pos + 4;
         pos += 8;
         if chunkLen < 0 || pos + chunkLen + 4 > data.Count {
             arrayFree(*res.IDAT);
             return .{}, .CorruptData;
         }
+        if !pngVerifyChunkCRC(data, typeOff, chunkLen) {
+            arrayFree(*res.IDAT);
+            return .{}, .CorruptData;
+        }
         payload := data[pos..<pos + chunkLen];
-        pos += chunkLen + 4; // skip payload + crc
+        pos += chunkLen + 4;
 
         if chunkType == PNG_PLTE {
             if chunkLen % 3 != 0 || chunkLen > 256 * 3 {
@@ -247,6 +332,42 @@ pngOutChannels :: (c: *PNGDecodedChunks) -> s32 {
     if ct == 3  return ifx c.HasTRNS then 4 else 3;
     if ct == 4  return 2;
     return 4;
+}
+
+pngUnpremultiply8 :: (v: u8, a: u8) -> u8 #force_inline {
+    if a == 0 || a == 255  return v;
+    res := (cast(u32) v * 255 + (cast(u32) a >> 1)) / cast(u32) a;
+    return ifx res > 255 then 255 else cast(u8) res;
+}
+
+pngApplyCgBI8 :: (out: [] u8, width: s32, height: s32, channels: s32) {
+    pixels := cast(s64) width * cast(s64) height;
+    ch := cast(s64) channels;
+    if channels == 3 {
+        for p: 0..<pixels {
+            off := p * 3;
+            tmp := out[off];
+            out[off] = out[off + 2];
+            out[off + 2] = tmp;
+        }
+    } else if channels == 4 {
+        for p: 0..<pixels {
+            off := p * 4;
+            b := out[off];
+            g := out[off + 1];
+            r := out[off + 2];
+            a := out[off + 3];
+            out[off]     = pngUnpremultiply8(r, a);
+            out[off + 1] = pngUnpremultiply8(g, a);
+            out[off + 2] = pngUnpremultiply8(b, a);
+            out[off + 3] = a;
+        }
+    } else if channels == 2 {
+        for p: 0..<pixels {
+            off := p * ch;
+            out[off] = pngUnpremultiply8(out[off], out[off + 1]);
+        }
+    }
 }
 
 pngWritePixel8 :: (c: *PNGDecodedChunks, row: [] u8, x: s64, dst: *u8, outCh: s32) {
@@ -336,12 +457,10 @@ pngTest :: (data: [] u8) -> bool {
 }
 
 pngInfo :: (data: [] u8) -> ImageInfo, Error {
-    hdr, err := pngParseIHDR(data);
+    hdr, pos, err := pngParseIHDR(data);
     if err != .None  return .{}, err;
 
-    // Scan chunks lightly to see if tRNS adds an alpha channel.
     hasTRNS := false;
-    pos: s64 = 8;
     for pos + 12 <= data.Count {
         chunkLen := cast(s64) readU32BE(data, pos);
         chunkType := readU32BE(data, pos + 4);
@@ -381,7 +500,14 @@ pngDecode8 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image
     rowBytes := (cast(s64) hdr.Width * cast(s64) bitsPerPixel + 7) / 8;
     expected := cast(s64) hdr.Height * (rowBytes + 1);
 
-    raw, zerr := zlibDecompress(chunks.IDAT.Data[0..<chunks.IDAT.Count], expected, HEAP);
+    idatSlice := chunks.IDAT.Data[0..<chunks.IDAT.Count];
+    raw: [] u8;
+    zerr: Error;
+    if hdr.IsCgBI {
+        raw, zerr = deflateDecompress(idatSlice, expected, HEAP);
+    } else {
+        raw, zerr = zlibDecompress(idatSlice, expected, HEAP);
+    }
     if zerr != .None  return .{}, zerr;
     defer free(raw.Data, raw.Count, HEAP);
 
@@ -451,7 +577,11 @@ pngDecode8 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image
         }
     }
 
-    return .{ Width = hdr.Width, Height = hdr.Height, Channels = outCh, Data = out }, .None;
+    if hdr.IsCgBI {
+        pngApplyCgBI8(out, hdr.Width, hdr.Height, outCh);
+    }
+
+    return .{ Width = hdr.Width, Height = hdr.Height, Channels = outCh, Data = out, Allocator = allocator }, .None;
 }
 
 pngDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image16, Error {
@@ -464,7 +594,14 @@ pngDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Imag
     rowBytes := (cast(s64) hdr.Width * cast(s64) bitsPerPixel + 7) / 8;
     expected := cast(s64) hdr.Height * (rowBytes + 1);
 
-    raw, zerr := zlibDecompress(chunks.IDAT.Data[0..<chunks.IDAT.Count], expected, HEAP);
+    idatSlice := chunks.IDAT.Data[0..<chunks.IDAT.Count];
+    raw: [] u8;
+    zerr: Error;
+    if hdr.IsCgBI {
+        raw, zerr = deflateDecompress(idatSlice, expected, HEAP);
+    } else {
+        raw, zerr = zlibDecompress(idatSlice, expected, HEAP);
+    }
     if zerr != .None  return .{}, zerr;
     defer free(raw.Data, raw.Count, HEAP);
 
@@ -534,5 +671,5 @@ pngDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Imag
         }
     }
 
-    return .{ Width = hdr.Width, Height = hdr.Height, Channels = outCh, Data = out }, .None;
+    return .{ Width = hdr.Width, Height = hdr.Height, Channels = outCh, Data = out, Allocator = allocator }, .None;
 }

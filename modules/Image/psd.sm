@@ -1,0 +1,218 @@
+// Adobe Photoshop PSD decoder: 8-bit and 16-bit, Grayscale and RGB/RGBA, Raw and PackBits RLE.
+
+#scope_file
+
+PSDHeader :: struct {
+    Width:       s32;
+    Height:      s32;
+    Channels:    s32;
+    BitDepth:    s32;
+    ColorMode:   u16; // 1 = Grayscale, 3 = RGB
+    Compression: u16; // 0 = Raw, 1 = PackBits RLE
+    DataOffset:  s64;
+}
+
+psdParseHeader :: (data: [] u8) -> PSDHeader, Error {
+    if !psdTest(data) || data.Count < 26  return .{}, .InvalidHeader;
+
+    ver := readU16BE(data, 4);
+    if ver != 1  return .{}, .UnsupportedFeature;
+
+    h: PSDHeader;
+    h.Channels = cast(s32) readU16BE(data, 12);
+    h.Height = cast(s32) readU32BE(data, 14);
+    h.Width = cast(s32) readU32BE(data, 18);
+    h.BitDepth = cast(s32) readU16BE(data, 22);
+    h.ColorMode = readU16BE(data, 24);
+
+    if h.Width <= 0 || h.Height <= 0 || h.Channels < 1 || h.Channels > 56  return .{}, .InvalidHeader;
+    if h.BitDepth != 8 && h.BitDepth != 16  return .{}, .UnsupportedFeature;
+    if h.ColorMode != 1 && h.ColorMode != 3  return .{}, .UnsupportedFeature;
+    if h.ColorMode == 3 && h.Channels < 3  return .{}, .InvalidHeader;
+
+    pos: s64 = 26;
+    // Skip Color Mode Data, Image Resources, Layer and Mask Info.
+    for 0..<3 {
+        if pos + 4 > data.Count  return .{}, .CorruptData;
+        secLen := cast(s64) readU32BE(data, pos);
+        pos += 4 + secLen;
+        if pos > data.Count  return .{}, .CorruptData;
+    }
+
+    if pos + 2 > data.Count  return .{}, .CorruptData;
+    h.Compression = readU16BE(data, pos);
+    pos += 2;
+    if h.Compression != 0 && h.Compression != 1  return .{}, .UnsupportedFeature;
+    h.DataOffset = pos;
+    return h, .None;
+}
+
+psdOutChannels :: (h: PSDHeader) -> s32 {
+    if h.ColorMode == 1  return ifx h.Channels >= 2 then 2 else 1;
+    return ifx h.Channels >= 4 then 4 else 3;
+}
+
+psdDecodeRLEPlane :: (data: [] u8, pos: *s64, out: [] u8) -> Error {
+    written: s64 = 0;
+    for written < out.Count {
+        if pos.* >= data.Count  return .CorruptData;
+        n := cast(s32) cast(s8) data[pos.*];
+        pos.* += 1;
+        if n >= 0 {
+            count := cast(s64) (n + 1);
+            if pos.* + count > data.Count || written + count > out.Count  return .CorruptData;
+            copyBytes(out.Data + written, data.Data + pos.*, count);
+            pos.* += count;
+            written += count;
+        } else if n > -128 {
+            count := cast(s64) (1 - n);
+            if pos.* >= data.Count || written + count > out.Count  return .CorruptData;
+            val := data[pos.*];
+            pos.* += 1;
+            for 0..<count {
+                out[written] = val;
+                written += 1;
+            }
+        }
+    }
+    return .None;
+}
+
+#scope_export
+
+psdTest :: (data: [] u8) -> bool {
+    return data.Count >= 26 &&
+           data[0] == #char "8" && data[1] == #char "B" &&
+           data[2] == #char "P" && data[3] == #char "S";
+}
+
+psdInfo :: (data: [] u8) -> ImageInfo, Error {
+    h, err := psdParseHeader(data);
+    if err != .None  return .{}, err;
+    return .{
+        Width = h.Width,
+        Height = h.Height,
+        Channels = psdOutChannels(h),
+        BitDepth = h.BitDepth,
+        Format = .PSD,
+    }, .None;
+}
+
+psdDecode8 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    h, err := psdParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    outCh := psdOutChannels(h);
+    pixels := cast(s64) h.Width * cast(s64) h.Height;
+    out := newArray(pixels * cast(s64) outCh, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    bytesPerSample: s64 = ifx h.BitDepth == 16 then 2 else 1;
+    planeBytes := pixels * bytesPerSample;
+    pos := h.DataOffset;
+
+    if h.Compression == 1 {
+        // Skip per-scanline byte count table (2 bytes per channel * height).
+        tableBytes := cast(s64) h.Channels * cast(s64) h.Height * 2;
+        if pos + tableBytes > data.Count {
+            free(out.Data, out.Count, allocator);
+            return .{}, .CorruptData;
+        }
+        pos += tableBytes;
+    }
+
+    plane := newArray(planeBytes, u8, HEAP);
+    if plane.Data == null {
+        free(out.Data, out.Count, allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(plane.Data, plane.Count, HEAP);
+
+    for ch: 0..<cast(s64) outCh {
+        if h.Compression == 0 {
+            if pos + planeBytes > data.Count {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            copyBytes(plane.Data, data.Data + pos, planeBytes);
+            pos += planeBytes;
+        } else {
+            rerr := psdDecodeRLEPlane(data, *pos, plane);
+            if rerr != .None {
+                free(out.Data, out.Count, allocator);
+                return .{}, rerr;
+            }
+        }
+
+        if h.BitDepth == 8 {
+            for p: 0..<pixels  out[p * cast(s64) outCh + ch] = plane[p];
+        } else {
+            // Big-endian 16-bit: take high byte.
+            for p: 0..<pixels  out[p * cast(s64) outCh + ch] = plane[p * 2];
+        }
+    }
+
+    return .{ Width = h.Width, Height = h.Height, Channels = outCh, Data = out, Allocator = allocator }, .None;
+}
+
+psdDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image16, Error {
+    h, err := psdParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    outCh := psdOutChannels(h);
+    pixels := cast(s64) h.Width * cast(s64) h.Height;
+    out := newArray(pixels * cast(s64) outCh, u16, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    bytesPerSample: s64 = ifx h.BitDepth == 16 then 2 else 1;
+    planeBytes := pixels * bytesPerSample;
+    pos := h.DataOffset;
+
+    if h.Compression == 1 {
+        tableBytes := cast(s64) h.Channels * cast(s64) h.Height * 2;
+        if pos + tableBytes > data.Count {
+            free(out.Data, out.Count * sizeOf(u16), allocator);
+            return .{}, .CorruptData;
+        }
+        pos += tableBytes;
+    }
+
+    plane := newArray(planeBytes, u8, HEAP);
+    if plane.Data == null {
+        free(out.Data, out.Count * sizeOf(u16), allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(plane.Data, plane.Count, HEAP);
+
+    for ch: 0..<cast(s64) outCh {
+        if h.Compression == 0 {
+            if pos + planeBytes > data.Count {
+                free(out.Data, out.Count * sizeOf(u16), allocator);
+                return .{}, .CorruptData;
+            }
+            copyBytes(plane.Data, data.Data + pos, planeBytes);
+            pos += planeBytes;
+        } else {
+            rerr := psdDecodeRLEPlane(data, *pos, plane);
+            if rerr != .None {
+                free(out.Data, out.Count * sizeOf(u16), allocator);
+                return .{}, rerr;
+            }
+        }
+
+        if h.BitDepth == 16 {
+            for p: 0..<pixels  out[p * cast(s64) outCh + ch] = readU16BE(plane, p * 2);
+        } else {
+            for p: 0..<pixels {
+                v := cast(u16) plane[p];
+                out[p * cast(s64) outCh + ch] = (v << 8) | v;
+            }
+        }
+    }
+
+    return .{ Width = h.Width, Height = h.Height, Channels = outCh, Data = out, Allocator = allocator }, .None;
+}

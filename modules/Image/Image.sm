@@ -1,7 +1,7 @@
 // Image module: decodes and encodes common image formats (zlib license, see LICENSE-ZLIB).
 //
-// Supported decoders: PNG, JPEG (baseline and progressive), BMP, TGA, GIF (static and animated),
-// PNM (PBM, PGM, PPM, PAM), QOI and Radiance HDR.
+// Supported decoders: PNG (with CgBI), JPEG (baseline and progressive, DNL), BMP, TGA,
+// GIF (static and animated), PNM (PBM, PGM, PPM, PAM), QOI, Radiance HDR, PSD and Softimage PIC.
 // Supported encoders: PNG, BMP, TGA and QOI.
 //
 //     Image :: #import "Image";
@@ -13,6 +13,7 @@
 
 #import "Core";
 Math :: #import "Math";
+Simd :: #import "Simd";
 FileSystem :: #interface "FileSystem";
 
 #load "deflate.sm";
@@ -24,6 +25,8 @@ FileSystem :: #interface "FileSystem";
 #load "pnm.sm";
 #load "qoi.sm";
 #load "hdr.sm";
+#load "psd.sm";
+#load "pic.sm";
 #load "write.sm";
 
 Format :: enum u8 {
@@ -36,6 +39,8 @@ Format :: enum u8 {
     PNM;
     QOI;
     HDR;
+    PSD;
+    PIC;
 }
 
 Error :: enum u8 {
@@ -112,11 +117,20 @@ GIFAnimation :: struct {
     Allocator: Allocator;
 }
 
+// Streaming I/O callbacks (like stbi_io_callbacks).
+IOCallbacks :: struct {
+    Read: (user: *void, buffer: [] u8) -> s64;
+    Skip: (user: *void, n: s64);
+    EOF:  (user: *void) -> bool;
+}
+
 detectFormat :: (data: [] u8) -> Format {
     if pngTest(data)   return .PNG;
     if jpegTest(data)  return .JPEG;
     if gifTest(data)   return .GIF;
     if bmpTest(data)   return .BMP;
+    if psdTest(data)   return .PSD;
+    if picTest(data)   return .PIC;
     if qoiTest(data)   return .QOI;
     if hdrTest(data)   return .HDR;
     if pnmTest(data)   return .PNM;
@@ -135,8 +149,17 @@ info :: (data: [] u8) -> ImageInfo, Error {
         case .PNM;   return pnmInfo(data);
         case .QOI;   return qoiInfo(data);
         case .HDR;   return hdrInfo(data);
+        case .PSD;   return psdInfo(data);
+        case .PIC;   return picInfo(data);
         case;        return .{}, .UnsupportedFormat;
     }
+}
+
+infoFromCallbacks :: (io: IOCallbacks, user: *void) -> ImageInfo, Error {
+    raw, err := readAllCallbacks(io, user, HEAP);
+    if err != .None  return .{}, err;
+    defer free(raw.Data, raw.Count, HEAP);
+    return info(raw);
 }
 
 infoFile :: ($FS: FileSystem, path: string) -> ImageInfo, Error {
@@ -160,6 +183,8 @@ load :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, alloc
         case .GIF;   img, err = gifDecodeFirst(data, options, allocator);
         case .PNM;   img, err = pnmDecode8(data, options, allocator);
         case .QOI;   img, err = qoiDecode(data, options, allocator);
+        case .PSD;   img, err = psdDecode8(data, options, allocator);
+        case .PIC;   img, err = picDecode(data, options, allocator);
         case .HDR;
             fimg, ferr := hdrDecode(data, options, HEAP);
             if ferr != .None  return .{}, ferr;
@@ -195,6 +220,13 @@ loadFile :: ($FS: FileSystem, path: string, desiredChannels: s32 = 0, options :=
     return load(raw, desiredChannels, options, allocator);
 }
 
+loadFromCallbacks :: (io: IOCallbacks, user: *void, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image, Error {
+    raw, err := readAllCallbacks(io, user, HEAP);
+    if err != .None  return .{}, err;
+    defer free(raw.Data, raw.Count, HEAP);
+    return load(raw, desiredChannels, options, allocator);
+}
+
 load16 :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image16, Error {
     if desiredChannels < 0 || desiredChannels > 4  return .{}, .UnsupportedFeature;
 
@@ -205,6 +237,8 @@ load16 :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, all
         img, err = pngDecode16(data, options, allocator);
     } else if fmt == .PNM {
         img, err = pnmDecode16(data, options, allocator);
+    } else if fmt == .PSD {
+        img, err = psdDecode16(data, options, allocator);
     } else {
         ldr, lerr := load(data, desiredChannels, .{
             FlipVertically = false,
@@ -258,6 +292,13 @@ load16 :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, all
 loadFile16 :: ($FS: FileSystem, path: string, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image16, Error {
     raw, fsErr := FS.readEntireFile(path, HEAP);
     if fsErr != .None  return .{}, .FileError;
+    defer free(raw.Data, raw.Count, HEAP);
+    return load16(raw, desiredChannels, options, allocator);
+}
+
+load16FromCallbacks :: (io: IOCallbacks, user: *void, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image16, Error {
+    raw, err := readAllCallbacks(io, user, HEAP);
+    if err != .None  return .{}, err;
     defer free(raw.Data, raw.Count, HEAP);
     return load16(raw, desiredChannels, options, allocator);
 }
@@ -333,10 +374,24 @@ loadFileF32 :: ($FS: FileSystem, path: string, desiredChannels: s32 = 0, options
     return loadF32(raw, desiredChannels, options, allocator);
 }
 
+loadF32FromCallbacks :: (io: IOCallbacks, user: *void, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> ImageF32, Error {
+    raw, err := readAllCallbacks(io, user, HEAP);
+    if err != .None  return .{}, err;
+    defer free(raw.Data, raw.Count, HEAP);
+    return loadF32(raw, desiredChannels, options, allocator);
+}
+
 loadGIF :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> GIFAnimation, Error {
     if desiredChannels < 0 || desiredChannels > 4  return .{}, .UnsupportedFeature;
     if !gifTest(data)  return .{}, .UnsupportedFormat;
     return gifDecodeAll(data, desiredChannels, options, allocator);
+}
+
+loadGIFFromCallbacks :: (io: IOCallbacks, user: *void, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> GIFAnimation, Error {
+    raw, err := readAllCallbacks(io, user, HEAP);
+    if err != .None  return .{}, err;
+    defer free(raw.Data, raw.Count, HEAP);
+    return loadGIF(raw, desiredChannels, options, allocator);
 }
 
 freeImage :: (img: *Image) {
@@ -467,6 +522,38 @@ convertChannels :: (src: [] u8, width: s32, height: s32, srcChannels: s32, dstCh
 }
 
 #scope_file
+
+readAllCallbacks :: (io: IOCallbacks, user: *void, allocator: Allocator) -> [] u8, Error {
+    if io.Read == null  return .{}, .FileError;
+    buf: [..] u8;
+    buf.Allocator = allocator;
+    chunk: [4096] u8;
+    for true {
+        if io.EOF != null && io.EOF(user)  break;
+        n := io.Read(user, chunk);
+        if n < 0 {
+            arrayFree(*buf);
+            return .{}, .FileError;
+        }
+        if n == 0  break;
+        if n > chunk.Count  n = chunk.Count;
+        old := buf.Count;
+        arrayReserve(*buf, old + n);
+        copyBytes(buf.Data + old, *chunk[0], n);
+        buf.Count = old + n;
+    }
+    if buf.Allocated == buf.Count {
+        return buf.Data[0..<buf.Count], .None;
+    }
+    out := newArray(buf.Count, u8, allocator);
+    if out.Data == null && buf.Count > 0 {
+        arrayFree(*buf);
+        return .{}, .OutOfMemory;
+    }
+    if buf.Count > 0  copyBytes(out.Data, buf.Data, buf.Count);
+    arrayFree(*buf);
+    return out, .None;
+}
 
 // ITU-R BT.601 luma, matching stb_image: (77*R + 150*G + 29*B) >> 8.
 computeLuma8 :: (r: u8, g: u8, b: u8) -> u8 #force_inline {

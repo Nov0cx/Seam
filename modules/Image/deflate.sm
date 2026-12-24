@@ -219,12 +219,30 @@ zlibDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8
     if (cmf & 0x0F) != 8  return .{}, .UnsupportedFeature;
     if (flg & 0x20) != 0  return .{}, .UnsupportedFeature; // preset dictionary
 
-    out, err := deflateDecompress(src[2..<src.Count], expectedSize, allocator);
+    out, endOff, err := deflateDecompressInternal(src[2..<src.Count], expectedSize, allocator);
     if err != .None  return .{}, err;
+
+    // Verify 4-byte Adler-32 trailer immediately following the DEFLATE stream.
+    adlerOff := 2 + endOff;
+    if adlerOff + 4 > src.Count {
+        free(out.Data, out.Count, allocator);
+        return .{}, .CorruptData;
+    }
+    expectedAdler := readU32BE(src, adlerOff);
+    actualAdler := adler32(out);
+    if expectedAdler != actualAdler {
+        free(out.Data, out.Count, allocator);
+        return .{}, .CorruptData;
+    }
     return out, .None;
 }
 
 deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, Error {
+    out, _, err := deflateDecompressInternal(src, expectedSize, allocator);
+    return out, err;
+}
+
+deflateDecompressInternal :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, s64, Error {
     r := ZBitReader.{ Data = src };
 
     out: [..] u8;
@@ -238,7 +256,7 @@ deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> []
     for true {
         bfinal, okF := zReceive(*r, 1);
         btype, okT := zReceive(*r, 2);
-        if !okF || !okT  return .{}, .CorruptData;
+        if !okF || !okT  return .{}, 0, .CorruptData;
 
         if btype == 0 {
             // Uncompressed block: align to byte boundary.
@@ -251,12 +269,12 @@ deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> []
             r.Buffer = 0;
             r.Bits = 0;
 
-            if r.Pos + 4 > r.Data.Count  return .{}, .CorruptData;
+            if r.Pos + 4 > r.Data.Count  return .{}, 0, .CorruptData;
             len := readU16LE(r.Data, r.Pos);
             nlen := readU16LE(r.Data, r.Pos + 2);
             r.Pos += 4;
-            if (len ^ 0xFFFF) != nlen  return .{}, .CorruptData;
-            if r.Pos + cast(s64) len > r.Data.Count  return .{}, .CorruptData;
+            if (len ^ 0xFFFF) != nlen  return .{}, 0, .CorruptData;
+            if r.Pos + cast(s64) len > r.Data.Count  return .{}, 0, .CorruptData;
             if len > 0 {
                 oldCount := out.Count;
                 arrayReserve(*out, oldCount + cast(s64) len);
@@ -266,36 +284,36 @@ deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> []
             }
         } else if btype == 1 || btype == 2 {
             okH := ifx btype == 1 then zBuildFixed(*litLen, *dist) else zBuildDynamic(*r, *litLen, *dist);
-            if !okH  return .{}, .CorruptData;
+            if !okH  return .{}, 0, .CorruptData;
 
             for true {
                 sym, okS := zDecodeSymbol(*r, *litLen);
-                if !okS  return .{}, .CorruptData;
+                if !okS  return .{}, 0, .CorruptData;
                 if sym < 256 {
                     arrayAdd(*out, cast(u8) sym);
                 } else if sym == 256 {
                     break;
                 } else {
                     lenIdx := sym - 257;
-                    if lenIdx < 0 || lenIdx >= 29  return .{}, .CorruptData;
+                    if lenIdx < 0 || lenIdx >= 29  return .{}, 0, .CorruptData;
                     length := ZLENGTH_BASE[lenIdx];
                     extraBits := ZLENGTH_EXTRA[lenIdx];
                     if extraBits > 0 {
                         extra, okE := zReceive(*r, extraBits);
-                        if !okE  return .{}, .CorruptData;
+                        if !okE  return .{}, 0, .CorruptData;
                         length += cast(s32) extra;
                     }
 
                     distSym, okD := zDecodeSymbol(*r, *dist);
-                    if !okD || distSym < 0 || distSym >= 30  return .{}, .CorruptData;
+                    if !okD || distSym < 0 || distSym >= 30  return .{}, 0, .CorruptData;
                     distance := ZDIST_BASE[distSym];
                     distExtra := ZDIST_EXTRA[distSym];
                     if distExtra > 0 {
                         extra, okE := zReceive(*r, distExtra);
-                        if !okE  return .{}, .CorruptData;
+                        if !okE  return .{}, 0, .CorruptData;
                         distance += cast(s32) extra;
                     }
-                    if distance <= 0 || cast(s64) distance > out.Count  return .{}, .CorruptData;
+                    if distance <= 0 || cast(s64) distance > out.Count  return .{}, 0, .CorruptData;
 
                     oldCount := out.Count;
                     arrayReserve(*out, oldCount + cast(s64) length);
@@ -307,24 +325,27 @@ deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> []
                 }
             }
         } else {
-            return .{}, .CorruptData;
+            return .{}, 0, .CorruptData;
         }
 
         if bfinal != 0  break;
     }
 
+    // Compute exact byte offset after the DEFLATE stream (discard remaining sub-byte bits).
+    endPos := r.Pos - cast(s64) (r.Bits / 8);
+
     // Shrink/hand over as exact slice if allocated size differs so free(Data, Count, Allocator) matches.
     if out.Allocated == out.Count {
-        return out.Data[0..<out.Count], .None;
+        return out.Data[0..<out.Count], endPos, .None;
     }
     exact := newArray(out.Count, u8, allocator);
     if exact.Data == null && out.Count > 0 {
         arrayFree(*out);
-        return .{}, .OutOfMemory;
+        return .{}, 0, .OutOfMemory;
     }
     if out.Count > 0  copyBytes(exact.Data, out.Data, out.Count);
     arrayFree(*out);
-    return exact, .None;
+    return exact, endPos, .None;
 }
 
 crc32 :: (data: [] u8) -> u32 {
