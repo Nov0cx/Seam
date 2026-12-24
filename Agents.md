@@ -41,7 +41,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - Seam IR has no LLVM or target machine types.
 - `#run` executes only in the VM. It never depends on a backend.
 - Use LLVM tools as test oracles: `llvm-mc --show-encoding` for encoder bytes, `llvm-objdump` and `llvm-readobj` for objects.
-- One pinned LLVM version. The LLVM backend links the LLVM C API as a shared library: `LLVM-C.dll` / `LLVM-C.lib` on Windows, `libLLVM-23.so` on Linux.
+- One pinned LLVM version. The LLVM backend links the LLVM C API statically from `vendor/llvm/` (Git LFS): `LLVM.lib` on Windows, `libLLVM.a` on Linux and macOS.
 
 ### Memory
 

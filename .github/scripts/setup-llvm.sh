@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Installs the pinned LLVM of the host and adds its bin directory to PATH. The Linux and macOS
-# release archives have no shared libLLVM: Linux takes the major version from apt.llvm.org, macOS
-# from Homebrew. Windows takes the release.
+# Installs the pinned LLVM clang driver of the host and adds its bin directory to PATH.
+# The compiler links LLVM statically from vendor/llvm/.
 set -euo pipefail
 
 version=23.1.4
@@ -14,15 +13,12 @@ if [ "$RUNNER_OS" = Linux ]; then
     echo "deb [signed-by=$key] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$major main" |
         sudo tee "/etc/apt/sources.list.d/llvm-$major.list" > /dev/null
     sudo apt-get update
-    sudo apt-get install -y "clang-$major" "llvm-$major" "llvm-$major-dev" "libclang-rt-$major-dev"
+    sudo apt-get install -y "clang-$major" "libclang-rt-$major-dev"
 
     llvm="/usr/lib/llvm-$major"
     "$llvm/bin/clang" --version
     "$llvm/bin/clang" --version | grep -q "clang version $major\."
     echo "$llvm/bin" >> "$GITHUB_PATH"
-    # The compiler links libLLVM-$major.so.
-    echo "LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
-    echo "LD_LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
     exit 0
 fi
 
@@ -32,8 +28,6 @@ if [ "$RUNNER_OS" = macOS ]; then
     "$llvm/bin/clang" --version
     "$llvm/bin/clang" --version | grep -q "clang version $major\."
     echo "$llvm/bin" >> "$GITHUB_PATH"
-    # The compiler links libLLVM.dylib.
-    echo "LIBRARY_PATH=$llvm/lib" >> "$GITHUB_ENV"
     echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
     exit 0
 fi
@@ -60,7 +54,7 @@ zstd -dc --long=31 "$asset.tar.zst" | tar -xf - -C llvm --strip-components=1 \
     --exclude='*/lib/flang*.lib' --exclude='*/lib/lldb*.lib'
 rm "$asset.tar.zst"
 
-# The compiler links LLVM-C.lib (vendor/llvm) and loads LLVM-C.dll from bin.
+# The compiler links LLVM statically (vendor/llvm); clang and lld-link come from bin.
 bin="$temp/llvm/bin"
 "$bin/clang" --version
 "$bin/clang" --version | grep -q "clang version $major\."

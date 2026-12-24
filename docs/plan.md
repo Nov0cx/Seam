@@ -19,7 +19,7 @@ This plan lists the work to build the Seam compiler, in order, with the work tha
 | Intermediate form | Seam IR: basic blocks, typed virtual registers, locals in stack slots, no phi nodes |
 | `#run` | Runs only in the IR interpreter, never in a backend |
 | Backends | LLVM through the LLVM C API (bootstrap, release, targets not yet in the Seam backend); Seam backend written only in the Seam compiler (x86-64 first, then ARM64 and other targets; long-term goal: become the only backend) |
-| LLVM | Pinned to LLVM 23 (major version 23); the LLVM C API linked as a shared library; LLVM tools are test oracles |
+| LLVM | Pinned to LLVM 23 (major version 23); the LLVM C API statically linked from `vendor/llvm/` (Git LFS); LLVM tools are test oracles |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Array `.count` | Compile-time constant when the base has no side effects; otherwise evaluates the base and returns `s64` |
 | Bounds checks | Checked in debug builds and the interpreter; omitted in release builds; `#no_bounds_check` opt-out |

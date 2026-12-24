@@ -15,10 +15,10 @@ build/stage0/seam build compiler/Build.sm - release   build an optimized compile
 
 ## Runtime requirements
 
-Release archives do not bundle LLVM. Install LLVM 23 (major version 23) and put its `bin/` directory on `PATH`:
+LLVM 23 is statically linked into `seam`. Install `clang` 23 (major version 23) and put its `bin/` directory on `PATH` for linking compiled programs:
 
-- Windows x64: `LLVM-C.dll` and `clang` from the LLVM 23 Windows release on `PATH`.
-- Linux x64: `libLLVM-23.so` and `clang` from LLVM 23 (for example `clang-23` and `llvm-23` from `apt.llvm.org`, with `/usr/lib/llvm-23/bin` on `PATH` and `/usr/lib/llvm-23/lib` on `LD_LIBRARY_PATH` if needed).
+- Windows x64: `clang` from the LLVM 23 Windows release on `PATH`.
+- Linux x64: `clang` from LLVM 23 (for example `clang-23` from `apt.llvm.org`, with `/usr/lib/llvm-23/bin` on `PATH`).
 
 ## Run
 
