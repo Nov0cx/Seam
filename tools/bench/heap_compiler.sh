@@ -15,12 +15,18 @@ bench=$(realpath "$2")
 runs=${3:-5}
 work=$(realpath -m "${4:-build/bench/heap-compiler}")
 exe=""
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) exe=.exe ;; esac
+platform=linux
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) exe=.exe; platform=windows ;; esac
+case "$(uname -m)" in aarch64|arm64) platform+=-arm64 ;; *) platform+=-amd64 ;; esac
 
 rm -rf "$work"
 mkdir -p "$work/src" "$work/native"
-git archive HEAD compiler modules vendor | tar -x -C "$work/src"
-git archive HEAD compiler modules vendor | tar -x -C "$work/native"
+for tree in src native; do
+    git archive HEAD compiler modules | tar -x -C "$work/$tree"
+    # From the working tree: the LLVM libraries are in Git LFS, and git archive needs git-lfs for them.
+    tar -c --exclude='vendor/llvm/*-*' vendor | tar -x -C "$work/$tree"
+    cp -r "vendor/llvm/$platform" "$work/$tree/vendor/llvm/"
+done
 
 # HEAP_NATIVE in each file of the compiler that names HEAP; the module of the file imports Heap.
 cd "$work/native"
