@@ -1,0 +1,350 @@
+// Zlib (RFC 1950) and DEFLATE (RFC 1951) decompression, CRC-32 and Adler-32.
+
+#scope_file
+
+ZFAST_BITS :: 9;
+ZFAST_MASK :: (1 << ZFAST_BITS) - 1;
+
+ZHuffman :: struct {
+    Fast:      [1 << ZFAST_BITS] u16;
+    FirstCode: [16] u16;
+    MaxCode:   [17] s32;
+    FirstSym:  [16] u16;
+    Size:      [288] u8;
+    Value:     [288] u16;
+}
+
+ZBitReader :: struct {
+    Data:   [] u8;
+    Pos:    s64;
+    Buffer: u32;
+    Bits:   s32;
+}
+
+zFillBits :: (r: *ZBitReader) #force_inline {
+    for r.Bits <= 24 && r.Pos < r.Data.Count {
+        r.Buffer |= cast(u32) r.Data[r.Pos] << cast(u32) r.Bits;
+        r.Pos += 1;
+        r.Bits += 8;
+    }
+}
+
+zReceive :: (r: *ZBitReader, n: s32) -> u32, bool #force_inline {
+    if r.Bits < n  zFillBits(r);
+    if r.Bits < n  return 0, false;
+    mask := (cast(u32) 1 << cast(u32) n) - 1;
+    val := r.Buffer & mask;
+    r.Buffer >>= cast(u32) n;
+    r.Bits -= n;
+    return val, true;
+}
+
+bitReverse16 :: (n: u32) -> u32 #force_inline {
+    v := ((n & 0xAAAA) >> 1) | ((n & 0x5555) << 1);
+    v = ((v & 0xCCCC) >> 2) | ((v & 0x3333) << 2);
+    v = ((v & 0xF0F0) >> 4) | ((v & 0x0F0F) << 4);
+    v = ((v & 0xFF00) >> 8) | ((v & 0x00FF) << 8);
+    return v;
+}
+
+bitReverse :: (v: u32, bits: s32) -> u32 #force_inline {
+    return bitReverse16(v) >> cast(u32) (16 - bits);
+}
+
+zBuildHuffman :: (h: *ZHuffman, sizes: [] u8) -> bool {
+    h.* = .{};
+    counts: [16] s32;
+    for i: 0..<sizes.Count {
+        s := sizes[i];
+        if s > 15  return false;
+        counts[s] += 1;
+    }
+    counts[0] = 0;
+
+    nextCode: [16] s32;
+    code: s32 = 0;
+    k: s32 = 0;
+    for i: 1..=15 {
+        nextCode[i] = code;
+        h.FirstCode[i] = cast(u16) code;
+        h.FirstSym[i] = cast(u16) k;
+        code += counts[i];
+        if counts[i] != 0 && code - 1 >= (1 << i)  return false;
+        h.MaxCode[i] = code << (16 - i);
+        code <<= 1;
+        k += counts[i];
+    }
+    h.MaxCode[16] = 0x10000;
+
+    for i: 0..<sizes.Count {
+        s := cast(s32) sizes[i];
+        if s == 0  continue;
+        c := nextCode[s] - cast(s32) h.FirstCode[s] + cast(s32) h.FirstSym[s];
+        fastv := cast(u16) ((s << 9) | cast(s32) i);
+        h.Size[c] = cast(u8) s;
+        h.Value[c] = cast(u16) i;
+        if s <= ZFAST_BITS {
+            j := cast(s32) bitReverse(cast(u32) nextCode[s], s);
+            for j < (1 << ZFAST_BITS) {
+                h.Fast[j] = fastv;
+                j += 1 << s;
+            }
+        }
+        nextCode[s] += 1;
+    }
+    return true;
+}
+
+zDecodeSymbol :: (r: *ZBitReader, h: *ZHuffman) -> s32, bool {
+    if r.Bits < 16  zFillBits(r);
+    b := h.Fast[r.Buffer & ZFAST_MASK];
+    if b != 0 {
+        s := cast(s32) (b >> 9);
+        if r.Bits < s  return -1, false;
+        r.Buffer >>= cast(u32) s;
+        r.Bits -= s;
+        return cast(s32) (b & 511), true;
+    }
+
+    temp := cast(s32) bitReverse16(r.Buffer & 0xFFFF);
+    k: s32 = ZFAST_BITS + 1;
+    for k < 16 {
+        if temp < h.MaxCode[k]  break;
+        k += 1;
+    }
+    if k == 16  return -1, false;
+    if r.Bits < k  return -1, false;
+    c := (temp >> (16 - k)) - cast(s32) h.FirstCode[k] + cast(s32) h.FirstSym[k];
+    if c < 0 || c >= 288 || cast(s32) h.Size[c] != k  return -1, false;
+    r.Buffer >>= cast(u32) k;
+    r.Bits -= k;
+    return cast(s32) h.Value[c], true;
+}
+
+ZLENGTH_BASE  :: [31] s32.[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                           35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0];
+ZLENGTH_EXTRA :: [31] s32.[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                           3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0];
+ZDIST_BASE    :: [32] s32.[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                           257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
+                           12289, 16385, 24577, 0, 0];
+ZDIST_EXTRA   :: [32] s32.[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+                           7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0];
+ZCODELEN_ORDER :: [19] u8.[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+zBuildFixed :: (litLen: *ZHuffman, dist: *ZHuffman) -> bool {
+    llSizes: [288] u8;
+    for i: 0..<144    llSizes[i] = 8;
+    for i: 144..<256  llSizes[i] = 9;
+    for i: 256..<280  llSizes[i] = 7;
+    for i: 280..<288  llSizes[i] = 8;
+    if !zBuildHuffman(litLen, llSizes)  return false;
+
+    dSizes: [32] u8;
+    for i: 0..<32  dSizes[i] = 5;
+    return zBuildHuffman(dist, dSizes);
+}
+
+zBuildDynamic :: (r: *ZBitReader, litLen: *ZHuffman, dist: *ZHuffman) -> bool {
+    hlitRaw, ok1 := zReceive(r, 5);
+    hdistRaw, ok2 := zReceive(r, 5);
+    hclenRaw, ok3 := zReceive(r, 4);
+    if !ok1 || !ok2 || !ok3  return false;
+
+    hlit := cast(s32) hlitRaw + 257;
+    hdist := cast(s32) hdistRaw + 1;
+    hclen := cast(s32) hclenRaw + 4;
+    if hlit > 286 || hdist > 30  return false;
+
+    codeLenSizes: [19] u8;
+    for i: 0..<hclen {
+        v, ok := zReceive(r, 3);
+        if !ok  return false;
+        codeLenSizes[ZCODELEN_ORDER[i]] = cast(u8) v;
+    }
+
+    codeLenHuff: ZHuffman;
+    if !zBuildHuffman(*codeLenHuff, codeLenSizes)  return false;
+
+    lengths: [286 + 32] u8;
+    total := hlit + hdist;
+    n: s32 = 0;
+    for n < total {
+        sym, ok := zDecodeSymbol(r, *codeLenHuff);
+        if !ok  return false;
+        if sym < 16 {
+            lengths[n] = cast(u8) sym;
+            n += 1;
+        } else {
+            fillVal: u8 = 0;
+            rep: s32 = 0;
+            if sym == 16 {
+                if n == 0  return false;
+                extra, okE := zReceive(r, 2);
+                if !okE  return false;
+                fillVal = lengths[n - 1];
+                rep = cast(s32) extra + 3;
+            } else if sym == 17 {
+                extra, okE := zReceive(r, 3);
+                if !okE  return false;
+                rep = cast(s32) extra + 3;
+            } else if sym == 18 {
+                extra, okE := zReceive(r, 7);
+                if !okE  return false;
+                rep = cast(s32) extra + 11;
+            } else {
+                return false;
+            }
+            if n + rep > total  return false;
+            for 0..<rep {
+                lengths[n] = fillVal;
+                n += 1;
+            }
+        }
+    }
+
+    if lengths[256] == 0  return false;
+    if !zBuildHuffman(litLen, lengths[0..<hlit])          return false;
+    if !zBuildHuffman(dist, lengths[hlit..<hlit + hdist]) return false;
+    return true;
+}
+
+#scope_export
+
+zlibDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, Error {
+    if src.Count < 6  return .{}, .CorruptData;
+    cmf := src[0];
+    flg := src[1];
+    if (cast(u32) cmf * 256 + cast(u32) flg) % 31 != 0  return .{}, .CorruptData;
+    if (cmf & 0x0F) != 8  return .{}, .UnsupportedFeature;
+    if (flg & 0x20) != 0  return .{}, .UnsupportedFeature; // preset dictionary
+
+    out, err := deflateDecompress(src[2..<src.Count], expectedSize, allocator);
+    if err != .None  return .{}, err;
+    return out, .None;
+}
+
+deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, Error {
+    r := ZBitReader.{ Data = src };
+
+    out: [..] u8;
+    out.Allocator = allocator;
+    if expectedSize > 0  arrayReserve(*out, expectedSize);
+    errdefer arrayFree(*out);
+
+    litLen: ZHuffman;
+    dist: ZHuffman;
+
+    for true {
+        bfinal, okF := zReceive(*r, 1);
+        btype, okT := zReceive(*r, 2);
+        if !okF || !okT  return .{}, .CorruptData;
+
+        if btype == 0 {
+            // Uncompressed block: align to byte boundary.
+            discard := r.Bits & 7;
+            r.Buffer >>= cast(u32) discard;
+            r.Bits -= discard;
+            // Put back any buffered whole bytes into the byte stream position.
+            bufferedBytes := r.Bits / 8;
+            r.Pos -= cast(s64) bufferedBytes;
+            r.Buffer = 0;
+            r.Bits = 0;
+
+            if r.Pos + 4 > r.Data.Count  return .{}, .CorruptData;
+            len := readU16LE(r.Data, r.Pos);
+            nlen := readU16LE(r.Data, r.Pos + 2);
+            r.Pos += 4;
+            if (len ^ 0xFFFF) != nlen  return .{}, .CorruptData;
+            if r.Pos + cast(s64) len > r.Data.Count  return .{}, .CorruptData;
+            if len > 0 {
+                oldCount := out.Count;
+                arrayReserve(*out, oldCount + cast(s64) len);
+                copyBytes(out.Data + oldCount, r.Data.Data + r.Pos, cast(s64) len);
+                out.Count = oldCount + cast(s64) len;
+                r.Pos += cast(s64) len;
+            }
+        } else if btype == 1 || btype == 2 {
+            okH := ifx btype == 1 then zBuildFixed(*litLen, *dist) else zBuildDynamic(*r, *litLen, *dist);
+            if !okH  return .{}, .CorruptData;
+
+            for true {
+                sym, okS := zDecodeSymbol(*r, *litLen);
+                if !okS  return .{}, .CorruptData;
+                if sym < 256 {
+                    arrayAdd(*out, cast(u8) sym);
+                } else if sym == 256 {
+                    break;
+                } else {
+                    lenIdx := sym - 257;
+                    if lenIdx < 0 || lenIdx >= 29  return .{}, .CorruptData;
+                    length := ZLENGTH_BASE[lenIdx];
+                    extraBits := ZLENGTH_EXTRA[lenIdx];
+                    if extraBits > 0 {
+                        extra, okE := zReceive(*r, extraBits);
+                        if !okE  return .{}, .CorruptData;
+                        length += cast(s32) extra;
+                    }
+
+                    distSym, okD := zDecodeSymbol(*r, *dist);
+                    if !okD || distSym < 0 || distSym >= 30  return .{}, .CorruptData;
+                    distance := ZDIST_BASE[distSym];
+                    distExtra := ZDIST_EXTRA[distSym];
+                    if distExtra > 0 {
+                        extra, okE := zReceive(*r, distExtra);
+                        if !okE  return .{}, .CorruptData;
+                        distance += cast(s32) extra;
+                    }
+                    if distance <= 0 || cast(s64) distance > out.Count  return .{}, .CorruptData;
+
+                    oldCount := out.Count;
+                    arrayReserve(*out, oldCount + cast(s64) length);
+                    srcIdx := oldCount - cast(s64) distance;
+                    for i: 0..<cast(s64) length {
+                        out.Data[oldCount + i] = out.Data[srcIdx + i];
+                    }
+                    out.Count = oldCount + cast(s64) length;
+                }
+            }
+        } else {
+            return .{}, .CorruptData;
+        }
+
+        if bfinal != 0  break;
+    }
+
+    // Shrink/hand over as exact slice if allocated size differs so free(Data, Count, Allocator) matches.
+    if out.Allocated == out.Count {
+        return out.Data[0..<out.Count], .None;
+    }
+    exact := newArray(out.Count, u8, allocator);
+    if exact.Data == null && out.Count > 0 {
+        arrayFree(*out);
+        return .{}, .OutOfMemory;
+    }
+    if out.Count > 0  copyBytes(exact.Data, out.Data, out.Count);
+    arrayFree(*out);
+    return exact, .None;
+}
+
+crc32 :: (data: [] u8) -> u32 {
+    crc: u32 = 0xFFFF_FFFF;
+    for i: 0..<data.Count {
+        crc ^= cast(u32) data[i];
+        for 0..<8 {
+            mask := cast(u32) (-(cast(s32) (crc & 1)));
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    return ~crc;
+}
+
+adler32 :: (data: [] u8) -> u32 {
+    a: u32 = 1;
+    b: u32 = 0;
+    for i: 0..<data.Count {
+        a = (a + cast(u32) data[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}

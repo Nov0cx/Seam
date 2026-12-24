@@ -1,0 +1,116 @@
+// QOI (Quite OK Image) decoder.
+
+#scope_file
+
+QOI_MAGIC :: (cast(u32) #char "q" << 24) | (cast(u32) #char "o" << 16) | (cast(u32) #char "i" << 8) | cast(u32) #char "f";
+
+QOIPixel :: struct {
+    R: u8;
+    G: u8;
+    B: u8;
+    A: u8;
+}
+
+qoiHash :: (p: QOIPixel) -> s32 #force_inline {
+    return (cast(s32) p.R * 3 + cast(s32) p.G * 5 + cast(s32) p.B * 7 + cast(s32) p.A * 11) & 63;
+}
+
+#scope_export
+
+qoiTest :: (data: [] u8) -> bool {
+    return data.Count >= 14 && readU32BE(data, 0) == QOI_MAGIC;
+}
+
+qoiInfo :: (data: [] u8) -> ImageInfo, Error {
+    if !qoiTest(data)  return .{}, .InvalidHeader;
+    w := cast(s32) readU32BE(data, 4);
+    h := cast(s32) readU32BE(data, 8);
+    ch := cast(s32) data[12];
+    cs := data[13];
+    if w <= 0 || h <= 0 || (ch != 3 && ch != 4) || cs > 1  return .{}, .InvalidHeader;
+    return .{ Width = w, Height = h, Channels = ch, BitDepth = 8, Format = .QOI }, .None;
+}
+
+qoiDecode :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    inf, err := qoiInfo(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(inf.Width, inf.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+    if data.Count < 22  return .{}, .CorruptData;
+
+    pixels := cast(s64) inf.Width * cast(s64) inf.Height;
+    ch := cast(s64) inf.Channels;
+    out := newArray(pixels * ch, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    index: [64] QOIPixel;
+    px := QOIPixel.{ R = 0, G = 0, B = 0, A = 255 };
+    run: s32 = 0;
+    pos: s64 = 14;
+    chunksEnd := data.Count - 8;
+
+    for p: 0..<pixels {
+        if run > 0 {
+            run -= 1;
+        } else if pos < chunksEnd {
+            b1 := data[pos];
+            pos += 1;
+            if b1 == 0xFE {
+                if pos + 3 > data.Count {
+                    free(out.Data, out.Count, allocator);
+                    return .{}, .CorruptData;
+                }
+                px.R = data[pos];
+                px.G = data[pos + 1];
+                px.B = data[pos + 2];
+                pos += 3;
+            } else if b1 == 0xFF {
+                if pos + 4 > data.Count {
+                    free(out.Data, out.Count, allocator);
+                    return .{}, .CorruptData;
+                }
+                px.R = data[pos];
+                px.G = data[pos + 1];
+                px.B = data[pos + 2];
+                px.A = data[pos + 3];
+                pos += 4;
+            } else {
+                tag := b1 & 0xC0;
+                if tag == 0x00 {
+                    px = index[b1];
+                } else if tag == 0x40 {
+                    dr := cast(s32) ((b1 >> 4) & 0x03) - 2;
+                    dg := cast(s32) ((b1 >> 2) & 0x03) - 2;
+                    db := cast(s32) (b1 & 0x03) - 2;
+                    px.R = cast(u8) ((cast(s32) px.R + dr) & 0xFF);
+                    px.G = cast(u8) ((cast(s32) px.G + dg) & 0xFF);
+                    px.B = cast(u8) ((cast(s32) px.B + db) & 0xFF);
+                } else if tag == 0x80 {
+                    if pos >= data.Count {
+                        free(out.Data, out.Count, allocator);
+                        return .{}, .CorruptData;
+                    }
+                    b2 := data[pos];
+                    pos += 1;
+                    dg := cast(s32) (b1 & 0x3F) - 32;
+                    dr := dg + cast(s32) ((b2 >> 4) & 0x0F) - 8;
+                    db := dg + cast(s32) (b2 & 0x0F) - 8;
+                    px.R = cast(u8) ((cast(s32) px.R + dr) & 0xFF);
+                    px.G = cast(u8) ((cast(s32) px.G + dg) & 0xFF);
+                    px.B = cast(u8) ((cast(s32) px.B + db) & 0xFF);
+                } else {
+                    run = cast(s32) (b1 & 0x3F);
+                }
+            }
+            index[qoiHash(px)] = px;
+        }
+
+        off := p * ch;
+        out[off] = px.R;
+        out[off + 1] = px.G;
+        out[off + 2] = px.B;
+        if ch == 4  out[off + 3] = px.A;
+    }
+
+    return .{ Width = inf.Width, Height = inf.Height, Channels = inf.Channels, Data = out }, .None;
+}

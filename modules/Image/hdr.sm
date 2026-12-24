@@ -1,0 +1,191 @@
+// Radiance RGBE (.hdr) decoder: uncompressed and new-style adaptive RLE.
+
+#scope_file
+
+HDRHeader :: struct {
+    Width:      s32;
+    Height:     s32;
+    DataOffset: s64;
+}
+
+hdrStartsWith :: (data: [] u8, off: s64, prefix: string) -> bool {
+    if off + prefix.Count > data.Count  return false;
+    for i: 0..<prefix.Count {
+        if data[off + i] != prefix[i]  return false;
+    }
+    return true;
+}
+
+hdrParseInt :: (data: [] u8, pos: *s64, end: s64) -> s32, bool {
+    for pos.* < end && (data[pos.*] == 32 || data[pos.*] == 9)  pos.* += 1;
+    if pos.* >= end  return 0, false;
+    c := data[pos.*];
+    if c < #char "0" || c > #char "9"  return 0, false;
+    v: s64 = 0;
+    for pos.* < end {
+        d := data[pos.*];
+        if d < #char "0" || d > #char "9"  break;
+        v = v * 10 + cast(s64) (d - #char "0");
+        if v > 0x7FFF_FFFF  return 0, false;
+        pos.* += 1;
+    }
+    return cast(s32) v, true;
+}
+
+hdrParseHeader :: (data: [] u8) -> HDRHeader, Error {
+    if !hdrTest(data)  return .{}, .InvalidHeader;
+
+    pos: s64 = 0;
+    hasFormat := false;
+    // Skip header lines until blank line.
+    for pos < data.Count {
+        lineStart := pos;
+        for pos < data.Count && data[pos] != 10  pos += 1;
+        lineEnd := pos;
+        if lineEnd > lineStart && data[lineEnd - 1] == 13  lineEnd -= 1;
+        if pos < data.Count  pos += 1;
+
+        if lineEnd == lineStart  break;
+        if hdrStartsWith(data, lineStart, "FORMAT=32-bit_rle_rgbe")  hasFormat = true;
+    }
+    if !hasFormat || pos >= data.Count  return .{}, .InvalidHeader;
+
+    // Resolution string: "-Y <height> +X <width>"
+    resStart := pos;
+    for pos < data.Count && data[pos] != 10  pos += 1;
+    resEnd := pos;
+    if resEnd > resStart && data[resEnd - 1] == 13  resEnd -= 1;
+    if pos < data.Count  pos += 1;
+
+    if !hdrStartsWith(data, resStart, "-Y ")  return .{}, .UnsupportedFeature;
+    p := resStart + 3;
+    h, okH := hdrParseInt(data, *p, resEnd);
+    if !okH || h <= 0  return .{}, .InvalidHeader;
+    for p < resEnd && (data[p] == 32 || data[p] == 9)  p += 1;
+    if !hdrStartsWith(data, p, "+X ")  return .{}, .UnsupportedFeature;
+    p += 3;
+    w, okW := hdrParseInt(data, *p, resEnd);
+    if !okW || w <= 0  return .{}, .InvalidHeader;
+
+    return .{ Width = w, Height = h, DataOffset = pos }, .None;
+}
+
+hdrRGBEToFloat :: (rgbe: [4] u8, dst: *f32) #force_inline {
+    if rgbe[3] == 0 {
+        dst[0] = 0.0;
+        dst[1] = 0.0;
+        dst[2] = 0.0;
+        return;
+    }
+    exp := cast(s32) rgbe[3] - 128 - 8;
+    scale := Math.pow(2.0, cast(f32) exp);
+    dst[0] = (cast(f32) rgbe[0] + 0.5) * scale;
+    dst[1] = (cast(f32) rgbe[1] + 0.5) * scale;
+    dst[2] = (cast(f32) rgbe[2] + 0.5) * scale;
+}
+
+#scope_export
+
+hdrTest :: (data: [] u8) -> bool {
+    return hdrStartsWith(data, 0, "#?RADIANCE\n") ||
+           hdrStartsWith(data, 0, "#?RADIANCE\r\n") ||
+           hdrStartsWith(data, 0, "#?RGBE\n") ||
+           hdrStartsWith(data, 0, "#?RGBE\r\n");
+}
+
+hdrInfo :: (data: [] u8) -> ImageInfo, Error {
+    h, err := hdrParseHeader(data);
+    if err != .None  return .{}, err;
+    return .{ Width = h.Width, Height = h.Height, Channels = 3, BitDepth = 32, Format = .HDR, IsHDR = true }, .None;
+}
+
+hdrDecode :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> ImageF32, Error {
+    h, err := hdrParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    total := cast(s64) h.Width * cast(s64) h.Height * 3;
+    out := newArray(total, f32, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    scanline := newArray(cast(s64) h.Width * 4, u8, HEAP);
+    if scanline.Data == null {
+        free(out.Data, out.Count * sizeOf(f32), allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(scanline.Data, scanline.Count, HEAP);
+
+    pos := h.DataOffset;
+    for y: 0..<cast(s64) h.Height {
+        if pos + 4 > data.Count {
+            free(out.Data, out.Count * sizeOf(f32), allocator);
+            return .{}, .CorruptData;
+        }
+        b0 := data[pos];
+        b1 := data[pos + 1];
+        b2 := data[pos + 2];
+        b3 := data[pos + 3];
+
+        isNewRLE := h.Width >= 8 && h.Width <= 0x7FFF && b0 == 2 && b1 == 2 && (b2 & 0x80) == 0;
+        if isNewRLE {
+            rleW := (cast(s32) b2 << 8) | cast(s32) b3;
+            if rleW != h.Width {
+                free(out.Data, out.Count * sizeOf(f32), allocator);
+                return .{}, .CorruptData;
+            }
+            pos += 4;
+            for ch: 0..<4 {
+                x: s64 = 0;
+                for x < cast(s64) h.Width {
+                    if pos >= data.Count {
+                        free(out.Data, out.Count * sizeOf(f32), allocator);
+                        return .{}, .CorruptData;
+                    }
+                    count := cast(s64) data[pos];
+                    pos += 1;
+                    if count > 128 {
+                        run := count - 128;
+                        if pos >= data.Count || x + run > cast(s64) h.Width {
+                            free(out.Data, out.Count * sizeOf(f32), allocator);
+                            return .{}, .CorruptData;
+                        }
+                        val := data[pos];
+                        pos += 1;
+                        for 0..<run {
+                            scanline[x * 4 + ch] = val;
+                            x += 1;
+                        }
+                    } else {
+                        if count == 0 || pos + count > data.Count || x + count > cast(s64) h.Width {
+                            free(out.Data, out.Count * sizeOf(f32), allocator);
+                            return .{}, .CorruptData;
+                        }
+                        for 0..<count {
+                            scanline[x * 4 + ch] = data[pos];
+                            pos += 1;
+                            x += 1;
+                        }
+                    }
+                }
+            }
+            for x: 0..<cast(s64) h.Width {
+                rgbe := [4] u8.[scanline[x * 4], scanline[x * 4 + 1], scanline[x * 4 + 2], scanline[x * 4 + 3]];
+                hdrRGBEToFloat(rgbe, out.Data + (y * cast(s64) h.Width + x) * 3);
+            }
+        } else {
+            // Uncompressed RGBE scanline.
+            if pos + cast(s64) h.Width * 4 > data.Count {
+                free(out.Data, out.Count * sizeOf(f32), allocator);
+                return .{}, .CorruptData;
+            }
+            for x: 0..<cast(s64) h.Width {
+                rgbe := [4] u8.[data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
+                pos += 4;
+                hdrRGBEToFloat(rgbe, out.Data + (y * cast(s64) h.Width + x) * 3);
+            }
+        }
+    }
+
+    return .{ Width = h.Width, Height = h.Height, Channels = 3, Data = out, Allocator = allocator }, .None;
+}

@@ -1,0 +1,998 @@
+// JPEG decoder: Baseline (SOF0), Extended Sequential (SOF1), Progressive (SOF2),
+// Grayscale/YCbCr/RGB/CMYK/YCCK, restart intervals, fixed-point 8x8 IDCT.
+
+#scope_file
+
+JPEG_ZIGZAG :: [64] u8.[
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+JFAST_BITS :: 9;
+
+JHuffman :: struct {
+    Fast:   [1 << JFAST_BITS] u8;
+    Code:   [256] u16;
+    Values: [256] u8;
+    Size:   [257] u8;
+    MaxCode:[18] u32;
+    Delta:  [17] s32;
+    Valid:  bool;
+}
+
+JPEGComponent :: struct {
+    ID:       u8;
+    H:        s32;
+    V:        s32;
+    TQ:       s32;
+    HD:       s32;
+    HA:       s32;
+    DCPred:   s32;
+    W2:       s32;   // width in blocks * 8
+    H2:       s32;   // height in blocks * 8
+    Data:     [] u8; // decoded component plane (W2 * H2)
+    Coeff:    [] s16;// progressive DCT coefficients (W2/8 * H2/8 * 64)
+}
+
+JPEGDecoder :: struct {
+    Src:            [] u8;
+    Pos:            s64;
+    Width:          s32;
+    Height:         s32;
+    NumComp:        s32;
+    Progressive:    bool;
+    HuffDC:         [4] JHuffman;
+    HuffAC:         [4] JHuffman;
+    Dequant:        [4][64] u16;
+    DequantValid:   [4] bool;
+    Comp:           [4] JPEGComponent;
+    MaxH:           s32;
+    MaxV:           s32;
+    MCUW:           s32;
+    MCUH:           s32;
+    RestartInterval:s32;
+    Todo:           s32;
+    App14Transform: s32; // -1 = none, 0 = RGB/CMYK, 1 = YCbCr, 2 = YCCK
+    RGBMarked:      bool;
+
+    // Bitstream state
+    CodeBuffer:     u32;
+    CodeBits:       s32;
+    Marker:         u8;
+    NoMore:         bool;
+    EOBRun:         s32;
+
+    // Scan parameters
+    ScanN:          s32;
+    Order:          [4] s32;
+    SpecStart:      s32;
+    SpecEnd:        s32;
+    SuccHigh:       s32;
+    SuccLow:        s32;
+}
+
+jpegFreeState :: (j: *JPEGDecoder) {
+    for i: 0..<4 {
+        if j.Comp[i].Data.Data != null {
+            free(j.Comp[i].Data.Data, j.Comp[i].Data.Count, HEAP);
+            j.Comp[i].Data = .{};
+        }
+        if j.Comp[i].Coeff.Data != null {
+            free(j.Comp[i].Coeff.Data, j.Comp[i].Coeff.Count * sizeOf(s16), HEAP);
+            j.Comp[i].Coeff = .{};
+        }
+    }
+}
+
+jpegGet8 :: (j: *JPEGDecoder) -> u8 #force_inline {
+    if j.Pos >= j.Src.Count  return 0;
+    b := j.Src[j.Pos];
+    j.Pos += 1;
+    return b;
+}
+
+jpegGet16 :: (j: *JPEGDecoder) -> s32 #force_inline {
+    hi := cast(s32) jpegGet8(j);
+    lo := cast(s32) jpegGet8(j);
+    return (hi << 8) | lo;
+}
+
+jpegBuildHuffman :: (h: *JHuffman, counts: [] u8, vals: [] u8) -> bool {
+    h.* = .{};
+    k: s32 = 0;
+    for i: 0..<16 {
+        for 0..<cast(s32) counts[i] {
+            if k >= 256  return false;
+            h.Size[k] = cast(u8) (i + 1);
+            k += 1;
+        }
+    }
+    h.Size[k] = 0;
+    if cast(s64) k > vals.Count  return false;
+    for i: 0..<k  h.Values[i] = vals[i];
+
+    code: u32 = 0;
+    k = 0;
+    for j: 1..=16 {
+        h.Delta[j] = k - cast(s32) code;
+        if cast(s32) h.Size[k] == j {
+            for cast(s32) h.Size[k] == j {
+                h.Code[k] = cast(u16) code;
+                code += 1;
+                k += 1;
+            }
+            if code - 1 >= (cast(u32) 1 << cast(u32) j)  return false;
+        }
+        h.MaxCode[j] = code << cast(u32) (16 - j);
+        code <<= 1;
+    }
+    h.MaxCode[17] = 0xFFFF_FFFF;
+
+    for i: 0..<(1 << JFAST_BITS)  h.Fast[i] = 255;
+    for i: 0..<k {
+        s := cast(s32) h.Size[i];
+        if s <= JFAST_BITS {
+            c := cast(s32) h.Code[i] << (JFAST_BITS - s);
+            m := 1 << (JFAST_BITS - s);
+            for jj: 0..<m  h.Fast[c + jj] = cast(u8) i;
+        }
+    }
+    h.Valid = true;
+    return true;
+}
+
+jpegGrowBits :: (j: *JPEGDecoder) {
+    for j.CodeBits <= 24 {
+        b: u8 = 0;
+        if !j.NoMore {
+            if j.Pos >= j.Src.Count {
+                j.NoMore = true;
+            } else {
+                b = j.Src[j.Pos];
+                j.Pos += 1;
+                if b == 0xFF {
+                    c: u8 = 0xFF;
+                    for c == 0xFF {
+                        if j.Pos >= j.Src.Count {
+                            c = 0;
+                            j.NoMore = true;
+                            break;
+                        }
+                        c = j.Src[j.Pos];
+                        j.Pos += 1;
+                    }
+                    if c != 0 {
+                        j.Marker = c;
+                        j.NoMore = true;
+                        b = 0;
+                    }
+                }
+            }
+        }
+        j.CodeBuffer |= cast(u32) b << cast(u32) (24 - j.CodeBits);
+        j.CodeBits += 8;
+    }
+}
+
+jpegDecodeHuff :: (j: *JPEGDecoder, h: *JHuffman) -> s32, bool {
+    if !h.Valid  return 0, false;
+    if j.CodeBits < 16  jpegGrowBits(j);
+
+    c := (j.CodeBuffer >> (32 - JFAST_BITS)) & ((1 << JFAST_BITS) - 1);
+    k := h.Fast[c];
+    if k < 255 {
+        s := cast(s32) h.Size[k];
+        if s > j.CodeBits  return 0, false;
+        j.CodeBuffer <<= cast(u32) s;
+        j.CodeBits -= s;
+        return cast(s32) h.Values[k], true;
+    }
+
+    temp := j.CodeBuffer >> 16;
+    bits: s32 = JFAST_BITS + 1;
+    for bits <= 16 {
+        if temp < h.MaxCode[bits]  break;
+        bits += 1;
+    }
+    if bits > 16 || bits > j.CodeBits  return 0, false;
+
+    idx := cast(s32) (j.CodeBuffer >> cast(u32) (32 - bits)) + h.Delta[bits];
+    if idx < 0 || idx >= 256  return 0, false;
+    j.CodeBuffer <<= cast(u32) bits;
+    j.CodeBits -= bits;
+    return cast(s32) h.Values[idx], true;
+}
+
+jpegGetBit :: (j: *JPEGDecoder) -> s32 #force_inline {
+    if j.CodeBits < 1  jpegGrowBits(j);
+    bit := cast(s32) (j.CodeBuffer >> 31);
+    j.CodeBuffer <<= 1;
+    j.CodeBits -= 1;
+    return bit;
+}
+
+jpegExtendReceive :: (j: *JPEGDecoder, n: s32) -> s32, bool {
+    if n == 0  return 0, true;
+    if j.CodeBits < n  jpegGrowBits(j);
+    if j.CodeBits < n  return 0, false;
+    raw := cast(s32) (j.CodeBuffer >> cast(u32) (32 - n));
+    j.CodeBuffer <<= cast(u32) n;
+    j.CodeBits -= n;
+    // Sign-extend JPEG magnitude encoding.
+    if raw < (1 << (n - 1)) {
+        raw += (-1 << n) + 1;
+    }
+    return raw, true;
+}
+
+jpegReset :: (j: *JPEGDecoder) {
+    j.CodeBits = 0;
+    j.CodeBuffer = 0;
+    j.NoMore = false;
+    j.Marker = 0;
+    j.EOBRun = 0;
+    for i: 0..<4  j.Comp[i].DCPred = 0;
+    j.Todo = ifx j.RestartInterval > 0 then j.RestartInterval else 0x7FFF_FFFF;
+}
+
+jpegCheckRestart :: (j: *JPEGDecoder) -> bool {
+    if j.RestartInterval == 0  return true;
+    j.Todo -= 1;
+    if j.Todo > 0  return true;
+
+    // Advance to restart marker RST0..RST7 (0xD0..0xD7).
+    m := j.Marker;
+    if m == 0 {
+        for j.Pos < j.Src.Count {
+            b := jpegGet8(j);
+            if b == 0xFF {
+                for j.Pos < j.Src.Count {
+                    c := jpegGet8(j);
+                    if c != 0xFF {
+                        m = c;
+                        break;
+                    }
+                }
+                if m != 0  break;
+            }
+        }
+    }
+    if m < 0xD0 || m > 0xD7  return false;
+    jpegReset(j);
+    return true;
+}
+
+jpegDecodeBlockBaseline :: (j: *JPEGDecoder, data: *[64] s16, hd: *JHuffman, ha: *JHuffman, dq: *[64] u16, compIdx: s32) -> bool {
+    for i: 0..<64  data.*[i] = 0;
+
+    t, ok := jpegDecodeHuff(j, hd);
+    if !ok  return false;
+    diff: s32 = 0;
+    if t > 0 {
+        d, okD := jpegExtendReceive(j, t);
+        if !okD  return false;
+        diff = d;
+    }
+    dc := j.Comp[compIdx].DCPred + diff;
+    j.Comp[compIdx].DCPred = dc;
+    data.*[0] = cast(s16) (dc * cast(s32) dq.*[0]);
+
+    k: s32 = 1;
+    for k < 64 {
+        rs, okA := jpegDecodeHuff(j, ha);
+        if !okA  return false;
+        s := rs & 15;
+        r := rs >> 4;
+        if s == 0 {
+            if r != 15  break; // EOB
+            k += 16;
+        } else {
+            k += r;
+            if k >= 64  return false;
+            v, okV := jpegExtendReceive(j, s);
+            if !okV  return false;
+            zig := JPEG_ZIGZAG[k];
+            data.*[zig] = cast(s16) (v * cast(s32) dq.*[zig]);
+            k += 1;
+        }
+    }
+    return true;
+}
+
+jpegDecodeBlockProgDC :: (j: *JPEGDecoder, data: *s16, hd: *JHuffman, compIdx: s32) -> bool {
+    if j.SuccHigh == 0 {
+        t, ok := jpegDecodeHuff(j, hd);
+        if !ok  return false;
+        diff: s32 = 0;
+        if t > 0 {
+            d, okD := jpegExtendReceive(j, t);
+            if !okD  return false;
+            diff = d;
+        }
+        dc := j.Comp[compIdx].DCPred + diff;
+        j.Comp[compIdx].DCPred = dc;
+        data[0] = cast(s16) (dc << j.SuccLow);
+    } else {
+        if jpegGetBit(j) != 0 {
+            data[0] = cast(s16) (cast(s32) data[0] + (1 << j.SuccLow));
+        }
+    }
+    return true;
+}
+
+jpegDecodeBlockProgAC :: (j: *JPEGDecoder, data: *s16, ha: *JHuffman) -> bool {
+    if j.SuccHigh == 0 {
+        if j.EOBRun > 0 {
+            j.EOBRun -= 1;
+            return true;
+        }
+        k := j.SpecStart;
+        for k <= j.SpecEnd {
+            rs, ok := jpegDecodeHuff(j, ha);
+            if !ok  return false;
+            s := rs & 15;
+            r := rs >> 4;
+            if s == 0 {
+                if r == 15 {
+                    k += 16;
+                } else {
+                    if r > 0 {
+                        if j.CodeBits < r  jpegGrowBits(j);
+                        extra := cast(s32) (j.CodeBuffer >> cast(u32) (32 - r));
+                        j.CodeBuffer <<= cast(u32) r;
+                        j.CodeBits -= r;
+                        j.EOBRun = (1 << r) + extra - 1;
+                    }
+                    break;
+                }
+            } else {
+                k += r;
+                if k > j.SpecEnd  return false;
+                v, okV := jpegExtendReceive(j, s);
+                if !okV  return false;
+                data[JPEG_ZIGZAG[k]] = cast(s16) (v << j.SuccLow);
+                k += 1;
+            }
+        }
+    } else {
+        bit := cast(s16) (1 << j.SuccLow);
+        if j.EOBRun > 0 {
+            j.EOBRun -= 1;
+            for k: j.SpecStart..=j.SpecEnd {
+                p := *data[JPEG_ZIGZAG[k]];
+                if p.* != 0 {
+                    if jpegGetBit(j) != 0 {
+                        if (p.* & bit) == 0 {
+                            if p.* > 0  p.* += bit;
+                            else        p.* -= bit;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        k := j.SpecStart;
+        for k <= j.SpecEnd {
+            rs, ok := jpegDecodeHuff(j, ha);
+            if !ok  return false;
+            s := rs & 15;
+            r := rs >> 4;
+            val: s16 = 0;
+            if s == 0 {
+                if r < 15 {
+                    j.EOBRun = 1 << r;
+                    if r > 0 {
+                        if j.CodeBits < r  jpegGrowBits(j);
+                        extra := cast(s32) (j.CodeBuffer >> cast(u32) (32 - r));
+                        j.CodeBuffer <<= cast(u32) r;
+                        j.CodeBits -= r;
+                        j.EOBRun += extra;
+                    }
+                    j.EOBRun -= 1;
+                    r = 64; // refine remaining non-zero coefficients
+                }
+            } else {
+                if s != 1  return false;
+                val = ifx jpegGetBit(j) != 0 then bit else -bit;
+            }
+
+            for k <= j.SpecEnd {
+                p := *data[JPEG_ZIGZAG[k]];
+                if p.* != 0 {
+                    if jpegGetBit(j) != 0 {
+                        if (p.* & bit) == 0 {
+                            if p.* > 0  p.* += bit;
+                            else        p.* -= bit;
+                        }
+                    }
+                } else {
+                    if r == 0 {
+                        p.* = val;
+                        k += 1;
+                        break;
+                    }
+                    r -= 1;
+                }
+                k += 1;
+            }
+        }
+    }
+    return true;
+}
+
+jpegClampU8 :: (v: s32) -> u8 #force_inline {
+    if v < 0    return 0;
+    if v > 255  return 255;
+    return cast(u8) v;
+}
+
+// Fixed-point 8x8 integer IDCT (Loeffler-Ligtenberg-Moschytz, matching stb_image).
+jpegIDCT :: (out: *u8, outStride: s64, data: *[64] s16) {
+    val: [64] s32;
+
+    // Columns
+    for i: 0..<8 {
+        d0 := cast(s32) data.*[i];
+        d1 := cast(s32) data.*[i + 8];
+        d2 := cast(s32) data.*[i + 16];
+        d3 := cast(s32) data.*[i + 24];
+        d4 := cast(s32) data.*[i + 32];
+        d5 := cast(s32) data.*[i + 40];
+        d6 := cast(s32) data.*[i + 48];
+        d7 := cast(s32) data.*[i + 56];
+
+        if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0 {
+            dc := d0 << 2;
+            val[i]      = dc;
+            val[i + 8]  = dc;
+            val[i + 16] = dc;
+            val[i + 24] = dc;
+            val[i + 32] = dc;
+            val[i + 40] = dc;
+            val[i + 48] = dc;
+            val[i + 56] = dc;
+            continue;
+        }
+
+        p2 := d2;
+        p3 := d6;
+        p1 := (p2 + p3) * 2217;
+        t2 := p1 + p3 * -7567;
+        t3 := p1 + p2 * 3135;
+        p2 = d0;
+        p3 = d4;
+        t0 := (p2 + p3) << 12;
+        t1 := (p2 - p3) << 12;
+        x0 := t0 + t3 + 512;
+        x3 := t0 - t3 + 512;
+        x1 := t1 + t2 + 512;
+        x2 := t1 - t2 + 512;
+
+        t0 = d7;
+        t1 = d5;
+        t2 = d3;
+        t3 = d1;
+        p3 = t0 + t2;
+        p4 := t1 + t3;
+        p1 = t0 + t3;
+        p2 = t1 + t2;
+        p5 := (p3 + p4) * 4816;
+        t0 = t0 * 1223;
+        t1 = t1 * 8410;
+        t2 = t2 * 12586;
+        t3 = t3 * 6149;
+        p1 = p5 + p1 * -3685;
+        p2 = p5 + p2 * -10497;
+        p3 = p3 * -8034;
+        p4 = p4 * -1597;
+        t3 += p1 + p4;
+        t2 += p2 + p3;
+        t1 += p2 + p4;
+        t0 += p1 + p3;
+
+        val[i]      = (x0 + t3) >> 10;
+        val[i + 56] = (x0 - t3) >> 10;
+        val[i + 8]  = (x1 + t2) >> 10;
+        val[i + 48] = (x1 - t2) >> 10;
+        val[i + 16] = (x2 + t1) >> 10;
+        val[i + 40] = (x2 - t1) >> 10;
+        val[i + 24] = (x3 + t0) >> 10;
+        val[i + 32] = (x3 - t0) >> 10;
+    }
+
+    // Rows
+    for i: 0..<8 {
+        r := i * 8;
+        p2 := val[r + 2];
+        p3 := val[r + 6];
+        p1 := (p2 + p3) * 2217;
+        t2 := p1 + p3 * -7567;
+        t3 := p1 + p2 * 3135;
+        t0 := (val[r + 0] + val[r + 4]) << 12;
+        t1 := (val[r + 0] - val[r + 4]) << 12;
+        x0 := t0 + t3 + 65536 + (128 << 17);
+        x3 := t0 - t3 + 65536 + (128 << 17);
+        x1 := t1 + t2 + 65536 + (128 << 17);
+        x2 := t1 - t2 + 65536 + (128 << 17);
+
+        t0 = val[r + 7];
+        t1 = val[r + 5];
+        t2 = val[r + 3];
+        t3 = val[r + 1];
+        p3 = t0 + t2;
+        p4 := t1 + t3;
+        p1 = t0 + t3;
+        p2 = t1 + t2;
+        p5 := (p3 + p4) * 4816;
+        t0 = t0 * 1223;
+        t1 = t1 * 8410;
+        t2 = t2 * 12586;
+        t3 = t3 * 6149;
+        p1 = p5 + p1 * -3685;
+        p2 = p5 + p2 * -10497;
+        p3 = p3 * -8034;
+        p4 = p4 * -1597;
+        t3 += p1 + p4;
+        t2 += p2 + p3;
+        t1 += p2 + p4;
+        t0 += p1 + p3;
+
+        row := out + i * outStride;
+        row[0] = jpegClampU8((x0 + t3) >> 17);
+        row[7] = jpegClampU8((x0 - t3) >> 17);
+        row[1] = jpegClampU8((x1 + t2) >> 17);
+        row[6] = jpegClampU8((x1 - t2) >> 17);
+        row[2] = jpegClampU8((x2 + t1) >> 17);
+        row[5] = jpegClampU8((x2 - t1) >> 17);
+        row[3] = jpegClampU8((x3 + t0) >> 17);
+        row[4] = jpegClampU8((x3 - t0) >> 17);
+    }
+}
+
+jpegParseDQT :: (j: *JPEGDecoder, endPos: s64) -> Error {
+    for j.Pos < endPos {
+        q := jpegGet8(j);
+        prec := q >> 4;
+        id := cast(s32) (q & 15);
+        if id > 3 || prec > 1  return .CorruptData;
+        if prec == 0 {
+            if j.Pos + 64 > endPos  return .CorruptData;
+            for i: 0..<64  j.Dequant[id][JPEG_ZIGZAG[i]] = cast(u16) jpegGet8(j);
+        } else {
+            if j.Pos + 128 > endPos  return .CorruptData;
+            for i: 0..<64  j.Dequant[id][JPEG_ZIGZAG[i]] = cast(u16) jpegGet16(j);
+        }
+        j.DequantValid[id] = true;
+    }
+    return .None;
+}
+
+jpegParseDHT :: (j: *JPEGDecoder, endPos: s64) -> Error {
+    for j.Pos < endPos {
+        if j.Pos + 17 > endPos  return .CorruptData;
+        q := jpegGet8(j);
+        tc := q >> 4;
+        th := cast(s32) (q & 15);
+        if tc > 1 || th > 3  return .CorruptData;
+
+        counts := j.Src[j.Pos..<j.Pos + 16];
+        j.Pos += 16;
+        total: s64 = 0;
+        for i: 0..<16  total += cast(s64) counts[i];
+        if j.Pos + total > endPos  return .CorruptData;
+        vals := j.Src[j.Pos..<j.Pos + total];
+        j.Pos += total;
+
+        h := ifx tc == 0 then *j.HuffDC[th] else *j.HuffAC[th];
+        if !jpegBuildHuffman(h, counts, vals)  return .CorruptData;
+    }
+    return .None;
+}
+
+jpegParseSOF :: (j: *JPEGDecoder, marker: u8, endPos: s64, options: LoadOptions, allocBuffers: bool) -> Error {
+    if j.Pos + 6 > endPos  return .InvalidHeader;
+    j.Progressive = (marker == 0xC2);
+    prec := jpegGet8(j);
+    if prec != 8  return .UnsupportedFeature;
+
+    j.Height = jpegGet16(j);
+    j.Width = jpegGet16(j);
+    j.NumComp = cast(s32) jpegGet8(j);
+    if j.NumComp != 1 && j.NumComp != 3 && j.NumComp != 4  return .UnsupportedFeature;
+    if j.Pos + cast(s64) j.NumComp * 3 > endPos  return .InvalidHeader;
+
+    dimErr := checkDimensions(j.Width, j.Height, options);
+    if dimErr != .None  return dimErr;
+
+    j.MaxH = 1;
+    j.MaxV = 1;
+    for i: 0..<j.NumComp {
+        j.Comp[i].ID = jpegGet8(j);
+        hv := jpegGet8(j);
+        j.Comp[i].H = cast(s32) (hv >> 4);
+        j.Comp[i].V = cast(s32) (hv & 15);
+        j.Comp[i].TQ = cast(s32) jpegGet8(j);
+        if j.Comp[i].H < 1 || j.Comp[i].H > 4 || j.Comp[i].V < 1 || j.Comp[i].V > 4 || j.Comp[i].TQ > 3 {
+            return .InvalidHeader;
+        }
+        if j.Comp[i].H > j.MaxH  j.MaxH = j.Comp[i].H;
+        if j.Comp[i].V > j.MaxV  j.MaxV = j.Comp[i].V;
+    }
+
+    if j.NumComp == 3 && j.Comp[0].ID == #char "R" && j.Comp[1].ID == #char "G" && j.Comp[2].ID == #char "B" {
+        j.RGBMarked = true;
+    }
+
+    if !allocBuffers  return .None;
+
+    mcuSizeX := j.MaxH * 8;
+    mcuSizeY := j.MaxV * 8;
+    j.MCUW = (j.Width + mcuSizeX - 1) / mcuSizeX;
+    j.MCUH = (j.Height + mcuSizeY - 1) / mcuSizeY;
+
+    for i: 0..<j.NumComp {
+        j.Comp[i].W2 = j.MCUW * j.Comp[i].H * 8;
+        j.Comp[i].H2 = j.MCUH * j.Comp[i].V * 8;
+        planeSize := cast(s64) j.Comp[i].W2 * cast(s64) j.Comp[i].H2;
+        j.Comp[i].Data = newArray(planeSize, u8, HEAP);
+        if j.Comp[i].Data.Data == null  return .OutOfMemory;
+        if j.Progressive {
+            blocks := cast(s64) (j.Comp[i].W2 / 8) * cast(s64) (j.Comp[i].H2 / 8);
+            j.Comp[i].Coeff = newArray(blocks * 64, s16, HEAP);
+            if j.Comp[i].Coeff.Data == null  return .OutOfMemory;
+        }
+    }
+    return .None;
+}
+
+jpegParseSOS :: (j: *JPEGDecoder, endPos: s64) -> Error {
+    if j.Pos + 1 > endPos  return .CorruptData;
+    j.ScanN = cast(s32) jpegGet8(j);
+    if j.ScanN < 1 || j.ScanN > j.NumComp || j.Pos + cast(s64) j.ScanN * 2 + 3 > endPos  return .CorruptData;
+
+    for i: 0..<j.ScanN {
+        id := jpegGet8(j);
+        da := jpegGet8(j);
+        which: s32 = -1;
+        for c: 0..<j.NumComp {
+            if j.Comp[c].ID == id {
+                which = c;
+                break;
+            }
+        }
+        if which < 0  return .CorruptData;
+        j.Order[i] = which;
+        j.Comp[which].HD = cast(s32) (da >> 4);
+        j.Comp[which].HA = cast(s32) (da & 15);
+        if j.Comp[which].HD > 3 || j.Comp[which].HA > 3  return .CorruptData;
+    }
+
+    j.SpecStart = cast(s32) jpegGet8(j);
+    j.SpecEnd = cast(s32) jpegGet8(j);
+    ahAl := jpegGet8(j);
+    j.SuccHigh = cast(s32) (ahAl >> 4);
+    j.SuccLow = cast(s32) (ahAl & 15);
+    if j.SpecStart > j.SpecEnd || j.SpecEnd > 63  return .CorruptData;
+    j.Pos = endPos;
+    return .None;
+}
+
+jpegDecodeScan :: (j: *JPEGDecoder) -> Error {
+    jpegReset(j);
+
+    if !j.Progressive {
+        if j.ScanN == 1 {
+            ci := j.Order[0];
+            c := *j.Comp[ci];
+            if !j.DequantValid[c.TQ]  return .CorruptData;
+            bw := (j.Width * c.H + j.MaxH - 1) / j.MaxH;
+            bh := (j.Height * c.V + j.MaxV - 1) / j.MaxV;
+            bxCount := (bw + 7) / 8;
+            byCount := (bh + 7) / 8;
+            block: [64] s16;
+            for by: 0..<byCount {
+                for bx: 0..<bxCount {
+                    if !jpegDecodeBlockBaseline(j, *block, *j.HuffDC[c.HD], *j.HuffAC[c.HA], *j.Dequant[c.TQ], ci) {
+                        return .CorruptData;
+                    }
+                    dst := c.Data.Data + cast(s64) (by * 8) * cast(s64) c.W2 + cast(s64) (bx * 8);
+                    jpegIDCT(dst, cast(s64) c.W2, *block);
+                    if !jpegCheckRestart(j)  return .CorruptData;
+                }
+            }
+        } else {
+            block: [64] s16;
+            for my: 0..<j.MCUH {
+                for mx: 0..<j.MCUW {
+                    for s: 0..<j.ScanN {
+                        ci := j.Order[s];
+                        c := *j.Comp[ci];
+                        if !j.DequantValid[c.TQ]  return .CorruptData;
+                        for v: 0..<c.V {
+                            for h: 0..<c.H {
+                                if !jpegDecodeBlockBaseline(j, *block, *j.HuffDC[c.HD], *j.HuffAC[c.HA], *j.Dequant[c.TQ], ci) {
+                                    return .CorruptData;
+                                }
+                                bx := (mx * c.H + h) * 8;
+                                by := (my * c.V + v) * 8;
+                                dst := c.Data.Data + cast(s64) by * cast(s64) c.W2 + cast(s64) bx;
+                                jpegIDCT(dst, cast(s64) c.W2, *block);
+                            }
+                        }
+                    }
+                    if !jpegCheckRestart(j)  return .CorruptData;
+                }
+            }
+        }
+    } else {
+        if j.ScanN == 1 {
+            ci := j.Order[0];
+            c := *j.Comp[ci];
+            bw := (j.Width * c.H + j.MaxH - 1) / j.MaxH;
+            bh := (j.Height * c.V + j.MaxV - 1) / j.MaxV;
+            bxCount := (bw + 7) / 8;
+            byCount := (bh + 7) / 8;
+            strideBlocks := c.W2 / 8;
+            for by: 0..<byCount {
+                for bx: 0..<bxCount {
+                    coeff := c.Coeff.Data + (cast(s64) by * cast(s64) strideBlocks + cast(s64) bx) * 64;
+                    ok := ifx j.SpecStart == 0
+                          then jpegDecodeBlockProgDC(j, coeff, *j.HuffDC[c.HD], ci)
+                          else jpegDecodeBlockProgAC(j, coeff, *j.HuffAC[c.HA]);
+                    if !ok  return .CorruptData;
+                    if !jpegCheckRestart(j)  return .CorruptData;
+                }
+            }
+        } else {
+            if j.SpecStart != 0 || j.SpecEnd != 0  return .CorruptData;
+            for my: 0..<j.MCUH {
+                for mx: 0..<j.MCUW {
+                    for s: 0..<j.ScanN {
+                        ci := j.Order[s];
+                        c := *j.Comp[ci];
+                        strideBlocks := c.W2 / 8;
+                        for v: 0..<c.V {
+                            for h: 0..<c.H {
+                                bx := mx * c.H + h;
+                                by := my * c.V + v;
+                                coeff := c.Coeff.Data + (cast(s64) by * cast(s64) strideBlocks + cast(s64) bx) * 64;
+                                if !jpegDecodeBlockProgDC(j, coeff, *j.HuffDC[c.HD], ci)  return .CorruptData;
+                            }
+                        }
+                    }
+                    if !jpegCheckRestart(j)  return .CorruptData;
+                }
+            }
+        }
+    }
+
+    // If a marker was consumed during bit-reading, rewind so main loop sees it.
+    if j.Marker != 0 {
+        j.Pos -= 2;
+        if j.Pos < 0  j.Pos = 0;
+        j.Marker = 0;
+    }
+    return .None;
+}
+
+jpegFinishProgressive :: (j: *JPEGDecoder) -> Error {
+    for ci: 0..<j.NumComp {
+        c := *j.Comp[ci];
+        if !j.DequantValid[c.TQ]  return .CorruptData;
+        dq := *j.Dequant[c.TQ];
+        bxCount := c.W2 / 8;
+        byCount := c.H2 / 8;
+        block: [64] s16;
+        for by: 0..<byCount {
+            for bx: 0..<bxCount {
+                coeff := c.Coeff.Data + (cast(s64) by * cast(s64) bxCount + cast(s64) bx) * 64;
+                for i: 0..<64  block[i] = cast(s16) (cast(s32) coeff[i] * cast(s32) dq.*[i]);
+                dst := c.Data.Data + cast(s64) (by * 8) * cast(s64) c.W2 + cast(s64) (bx * 8);
+                jpegIDCT(dst, cast(s64) c.W2, *block);
+            }
+        }
+    }
+    return .None;
+}
+
+jpegYCbCrToRGB :: (y: s32, cb: s32, cr: s32, dst: *u8) #force_inline {
+    cbOff := cb - 128;
+    crOff := cr - 128;
+    r := y + ((91881 * crOff + 32768) >> 16);
+    g := y + ((-22554 * cbOff - 46802 * crOff + 32768) >> 16);
+    b := y + ((116130 * cbOff + 32768) >> 16);
+    dst[0] = jpegClampU8(r);
+    dst[1] = jpegClampU8(g);
+    dst[2] = jpegClampU8(b);
+}
+
+#scope_export
+
+jpegTest :: (data: [] u8) -> bool {
+    return data.Count >= 4 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+}
+
+jpegInfo :: (data: [] u8) -> ImageInfo, Error {
+    if !jpegTest(data)  return .{}, .InvalidHeader;
+
+    j: JPEGDecoder;
+    j.Src = data;
+    j.Pos = 2;
+    j.App14Transform = -1;
+
+    for j.Pos < j.Src.Count {
+        b := jpegGet8(*j);
+        if b != 0xFF  continue;
+        m := jpegGet8(*j);
+        for m == 0xFF && j.Pos < j.Src.Count  m = jpegGet8(*j);
+        if m == 0xD9  break;
+        if m == 0x00 || (m >= 0xD0 && m <= 0xD8)  continue;
+
+        if j.Pos + 2 > j.Src.Count  return .{}, .InvalidHeader;
+        segLen := jpegGet16(*j);
+        if segLen < 2  return .{}, .InvalidHeader;
+        endPos := j.Pos + cast(s64) (segLen - 2);
+        if endPos > j.Src.Count  return .{}, .InvalidHeader;
+
+        if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+            err := jpegParseSOF(*j, m, endPos, .{ MaxWidth = 0, MaxHeight = 0 }, false);
+            if err != .None  return .{}, err;
+            ch: s32 = ifx j.NumComp == 1 then 1 else 3;
+            return .{ Width = j.Width, Height = j.Height, Channels = ch, BitDepth = 8, Format = .JPEG }, .None;
+        }
+        j.Pos = endPos;
+    }
+    return .{}, .InvalidHeader;
+}
+
+jpegDecode :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    if !jpegTest(data)  return .{}, .InvalidHeader;
+
+    j: JPEGDecoder;
+    j.Src = data;
+    j.Pos = 2;
+    j.App14Transform = -1;
+    defer jpegFreeState(*j);
+
+    seenSOF := false;
+    seenSOS := false;
+
+    for j.Pos < j.Src.Count {
+        b := jpegGet8(*j);
+        if b != 0xFF  continue;
+        m := jpegGet8(*j);
+        for m == 0xFF && j.Pos < j.Src.Count  m = jpegGet8(*j);
+
+        if m == 0xD9  break; // EOI
+        if m == 0x00 || (m >= 0xD0 && m <= 0xD8)  continue;
+
+        if j.Pos + 2 > j.Src.Count  return .{}, .CorruptData;
+        segLen := jpegGet16(*j);
+        if segLen < 2  return .{}, .CorruptData;
+        endPos := j.Pos + cast(s64) (segLen - 2);
+        if endPos > j.Src.Count  return .{}, .CorruptData;
+
+        if m == 0xDB {
+            err := jpegParseDQT(*j, endPos);
+            if err != .None  return .{}, err;
+        } else if m == 0xC4 {
+            err := jpegParseDHT(*j, endPos);
+            if err != .None  return .{}, err;
+        } else if m == 0xDD {
+            if endPos - j.Pos < 2  return .{}, .CorruptData;
+            j.RestartInterval = jpegGet16(*j);
+        } else if m == 0xEE {
+            // Adobe APP14
+            if endPos - j.Pos >= 12 &&
+               j.Src[j.Pos] == #char "A" && j.Src[j.Pos + 1] == #char "d" &&
+               j.Src[j.Pos + 2] == #char "o" && j.Src[j.Pos + 3] == #char "b" &&
+               j.Src[j.Pos + 4] == #char "e" {
+                j.App14Transform = cast(s32) j.Src[j.Pos + 11];
+            }
+        } else if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+            if seenSOF  return .{}, .UnsupportedFeature;
+            err := jpegParseSOF(*j, m, endPos, options, true);
+            if err != .None  return .{}, err;
+            seenSOF = true;
+        } else if m >= 0xC3 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+            return .{}, .UnsupportedFeature;
+        } else if m == 0xDA {
+            if !seenSOF  return .{}, .CorruptData;
+            err := jpegParseSOS(*j, endPos);
+            if err != .None  return .{}, err;
+            scanErr := jpegDecodeScan(*j);
+            if scanErr != .None  return .{}, scanErr;
+            seenSOS = true;
+            continue; // jpegDecodeScan already positioned j.Pos at next marker
+        }
+
+        j.Pos = endPos;
+    }
+
+    if !seenSOF || !seenSOS  return .{}, .CorruptData;
+
+    if j.Progressive {
+        ferr := jpegFinishProgressive(*j);
+        if ferr != .None  return .{}, ferr;
+    }
+
+    outCh: s32 = ifx j.NumComp == 1 then 1 else 3;
+    out := newArray(cast(s64) j.Width * cast(s64) j.Height * cast(s64) outCh, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    if j.NumComp == 1 {
+        c0 := *j.Comp[0];
+        for y: 0..<cast(s64) j.Height {
+            copyBytes(out.Data + y * cast(s64) j.Width, c0.Data.Data + y * cast(s64) c0.W2, cast(s64) j.Width);
+        }
+    } else if j.NumComp == 3 {
+        isRGB := j.RGBMarked || j.App14Transform == 0;
+        for y: 0..<j.Height {
+            y0 := y * j.Comp[0].V / j.MaxV;
+            y1 := y * j.Comp[1].V / j.MaxV;
+            y2 := y * j.Comp[2].V / j.MaxV;
+            row0 := cast(s64) y0 * cast(s64) j.Comp[0].W2;
+            row1 := cast(s64) y1 * cast(s64) j.Comp[1].W2;
+            row2 := cast(s64) y2 * cast(s64) j.Comp[2].W2;
+            dstRow := cast(s64) y * cast(s64) j.Width * 3;
+            for x: 0..<j.Width {
+                c0 := cast(s32) j.Comp[0].Data[row0 + cast(s64) (x * j.Comp[0].H / j.MaxH)];
+                c1 := cast(s32) j.Comp[1].Data[row1 + cast(s64) (x * j.Comp[1].H / j.MaxH)];
+                c2 := cast(s32) j.Comp[2].Data[row2 + cast(s64) (x * j.Comp[2].H / j.MaxH)];
+                dst := out.Data + dstRow + cast(s64) x * 3;
+                if isRGB {
+                    dst[0] = cast(u8) c0;
+                    dst[1] = cast(u8) c1;
+                    dst[2] = cast(u8) c2;
+                } else {
+                    jpegYCbCrToRGB(c0, c1, c2, dst);
+                }
+            }
+        }
+    } else {
+        // 4 components: CMYK or YCCK -> RGB
+        isYCCK := j.App14Transform == 2;
+        for y: 0..<j.Height {
+            y0 := y * j.Comp[0].V / j.MaxV;
+            y1 := y * j.Comp[1].V / j.MaxV;
+            y2 := y * j.Comp[2].V / j.MaxV;
+            y3 := y * j.Comp[3].V / j.MaxV;
+            row0 := cast(s64) y0 * cast(s64) j.Comp[0].W2;
+            row1 := cast(s64) y1 * cast(s64) j.Comp[1].W2;
+            row2 := cast(s64) y2 * cast(s64) j.Comp[2].W2;
+            row3 := cast(s64) y3 * cast(s64) j.Comp[3].W2;
+            dstRow := cast(s64) y * cast(s64) j.Width * 3;
+            for x: 0..<j.Width {
+                c0 := cast(s32) j.Comp[0].Data[row0 + cast(s64) (x * j.Comp[0].H / j.MaxH)];
+                c1 := cast(s32) j.Comp[1].Data[row1 + cast(s64) (x * j.Comp[1].H / j.MaxH)];
+                c2 := cast(s32) j.Comp[2].Data[row2 + cast(s64) (x * j.Comp[2].H / j.MaxH)];
+                k  := cast(s32) j.Comp[3].Data[row3 + cast(s64) (x * j.Comp[3].H / j.MaxH)];
+                rgb: [3] u8;
+                if isYCCK {
+                    jpegYCbCrToRGB(c0, c1, c2, *rgb[0]);
+                    // Adobe YCCK stores inverted CMY; rgb is (255 - C, 255 - M, 255 - Y).
+                    rgb[0] = cast(u8) ((cast(s32) rgb[0] * k + 127) / 255);
+                    rgb[1] = cast(u8) ((cast(s32) rgb[1] * k + 127) / 255);
+                    rgb[2] = cast(u8) ((cast(s32) rgb[2] * k + 127) / 255);
+                } else {
+                    rgb[0] = cast(u8) ((c0 * k + 127) / 255);
+                    rgb[1] = cast(u8) ((c1 * k + 127) / 255);
+                    rgb[2] = cast(u8) ((c2 * k + 127) / 255);
+                }
+                dst := out.Data + dstRow + cast(s64) x * 3;
+                dst[0] = rgb[0];
+                dst[1] = rgb[1];
+                dst[2] = rgb[2];
+            }
+        }
+    }
+
+    return .{ Width = j.Width, Height = j.Height, Channels = outCh, Data = out }, .None;
+}

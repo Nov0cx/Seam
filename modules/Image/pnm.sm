@@ -1,0 +1,282 @@
+// Netpbm (PNM) decoder: P1..P6 (PBM, PGM, PPM) and P7 (PAM), 8-bit and 16-bit.
+
+#scope_file
+
+PNMHeader :: struct {
+    Kind:       u8;     // '1'..'7'
+    Width:      s32;
+    Height:     s32;
+    Channels:   s32;
+    MaxVal:     s32;
+    DataOffset: s64;
+}
+
+pnmIsSpace :: (c: u8) -> bool #force_inline {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+pnmSkipWSAndComments :: (data: [] u8, pos: *s64) {
+    for pos.* < data.Count {
+        c := data[pos.*];
+        if pnmIsSpace(c) {
+            pos.* += 1;
+        } else if c == #char "#" {
+            for pos.* < data.Count && data[pos.*] != 10  pos.* += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+pnmReadInt :: (data: [] u8, pos: *s64) -> s32, bool {
+    pnmSkipWSAndComments(data, pos);
+    if pos.* >= data.Count  return 0, false;
+    c := data[pos.*];
+    if c < #char "0" || c > #char "9"  return 0, false;
+    val: s64 = 0;
+    for pos.* < data.Count {
+        d := data[pos.*];
+        if d < #char "0" || d > #char "9"  break;
+        val = val * 10 + cast(s64) (d - #char "0");
+        if val > 0x7FFF_FFFF  return 0, false;
+        pos.* += 1;
+    }
+    return cast(s32) val, true;
+}
+
+pnmLineStartsWith :: (data: [] u8, start: s64, end: s64, prefix: string) -> bool {
+    if end - start < prefix.Count  return false;
+    for i: 0..<prefix.Count {
+        if data[start + i] != prefix[i]  return false;
+    }
+    return true;
+}
+
+pnmParseHeader :: (data: [] u8) -> PNMHeader, Error {
+    if !pnmTest(data)  return .{}, .InvalidHeader;
+
+    h: PNMHeader;
+    h.Kind = data[1];
+    pos: s64 = 2;
+
+    if h.Kind == #char "7" {
+        // PAM header: lines until ENDHDR
+        for pos < data.Count && data[pos] != 10  pos += 1;
+        if pos < data.Count  pos += 1;
+
+        foundEnd := false;
+        for pos < data.Count {
+            lineStart := pos;
+            for pos < data.Count && data[pos] != 10  pos += 1;
+            lineEnd := pos;
+            if lineEnd > lineStart && data[lineEnd - 1] == 13  lineEnd -= 1;
+            if pos < data.Count  pos += 1;
+
+            if lineStart == lineEnd || data[lineStart] == #char "#"  continue;
+            if pnmLineStartsWith(data, lineStart, lineEnd, "ENDHDR") {
+                foundEnd = true;
+                break;
+            }
+            if pnmLineStartsWith(data, lineStart, lineEnd, "WIDTH ") {
+                p := lineStart + 6;
+                v, ok := pnmReadInt(data[0..<lineEnd], *p);
+                if !ok  return .{}, .InvalidHeader;
+                h.Width = v;
+            } else if pnmLineStartsWith(data, lineStart, lineEnd, "HEIGHT ") {
+                p := lineStart + 7;
+                v, ok := pnmReadInt(data[0..<lineEnd], *p);
+                if !ok  return .{}, .InvalidHeader;
+                h.Height = v;
+            } else if pnmLineStartsWith(data, lineStart, lineEnd, "DEPTH ") {
+                p := lineStart + 6;
+                v, ok := pnmReadInt(data[0..<lineEnd], *p);
+                if !ok  return .{}, .InvalidHeader;
+                h.Channels = v;
+            } else if pnmLineStartsWith(data, lineStart, lineEnd, "MAXVAL ") {
+                p := lineStart + 7;
+                v, ok := pnmReadInt(data[0..<lineEnd], *p);
+                if !ok  return .{}, .InvalidHeader;
+                h.MaxVal = v;
+            }
+        }
+        if !foundEnd || h.Width <= 0 || h.Height <= 0 || h.Channels < 1 || h.Channels > 4 || h.MaxVal < 1 || h.MaxVal > 65535 {
+            return .{}, .InvalidHeader;
+        }
+        h.DataOffset = pos;
+        return h, .None;
+    }
+
+    w, okW := pnmReadInt(data, *pos);
+    ht, okH := pnmReadInt(data, *pos);
+    if !okW || !okH || w <= 0 || ht <= 0  return .{}, .InvalidHeader;
+    h.Width = w;
+    h.Height = ht;
+
+    if h.Kind == #char "1" || h.Kind == #char "4" {
+        h.Channels = 1;
+        h.MaxVal = 1;
+    } else {
+        mv, okM := pnmReadInt(data, *pos);
+        if !okM || mv < 1 || mv > 65535  return .{}, .InvalidHeader;
+        h.MaxVal = mv;
+        h.Channels = ifx (h.Kind == #char "3" || h.Kind == #char "6") then 3 else 1;
+    }
+
+    if h.Kind >= #char "4" {
+        // Binary formats have a single whitespace byte before pixel data.
+        if pos >= data.Count || !pnmIsSpace(data[pos])  return .{}, .InvalidHeader;
+        pos += 1;
+    }
+    h.DataOffset = pos;
+    return h, .None;
+}
+
+#scope_export
+
+pnmTest :: (data: [] u8) -> bool {
+    if data.Count < 3 || data[0] != #char "P"  return false;
+    k := data[1];
+    if k < #char "1" || k > #char "7"  return false;
+    return pnmIsSpace(data[2]) || data[2] == #char "#";
+}
+
+pnmInfo :: (data: [] u8) -> ImageInfo, Error {
+    h, err := pnmParseHeader(data);
+    if err != .None  return .{}, err;
+    return .{
+        Width = h.Width,
+        Height = h.Height,
+        Channels = h.Channels,
+        BitDepth = ifx h.MaxVal > 255 then 16 else 8,
+        Format = .PNM,
+    }, .None;
+}
+
+pnmDecode8 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    h, err := pnmParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    total := cast(s64) h.Width * cast(s64) h.Height * cast(s64) h.Channels;
+    out := newArray(total, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    pos := h.DataOffset;
+    if h.Kind == #char "1" {
+        for i: 0..<total {
+            pnmSkipWSAndComments(data, *pos);
+            if pos >= data.Count {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            c := data[pos];
+            pos += 1;
+            if c != #char "0" && c != #char "1" {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            out[i] = ifx c == #char "1" then 0 else 255; // PBM: 1 is black, 0 is white
+        }
+    } else if h.Kind == #char "2" || h.Kind == #char "3" {
+        for i: 0..<total {
+            v, ok := pnmReadInt(data, *pos);
+            if !ok || v < 0 || v > h.MaxVal {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            out[i] = cast(u8) ((v * 255 + h.MaxVal / 2) / h.MaxVal);
+        }
+    } else if h.Kind == #char "4" {
+        rowBytes := (cast(s64) h.Width + 7) / 8;
+        if pos + rowBytes * cast(s64) h.Height > data.Count {
+            free(out.Data, out.Count, allocator);
+            return .{}, .CorruptData;
+        }
+        for y: 0..<cast(s64) h.Height {
+            for x: 0..<cast(s64) h.Width {
+                b := data[pos + y * rowBytes + (x >> 3)];
+                bit := (b >> cast(u32) (7 - (x & 7))) & 1;
+                out[y * cast(s64) h.Width + x] = ifx bit != 0 then 0 else 255;
+            }
+        }
+    } else {
+        // Binary P5, P6, P7
+        if h.MaxVal <= 255 {
+            if pos + total > data.Count {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            if h.MaxVal == 255 {
+                copyBytes(out.Data, data.Data + pos, total);
+            } else {
+                for i: 0..<total {
+                    v := cast(s32) data[pos + i];
+                    out[i] = cast(u8) ((v * 255 + h.MaxVal / 2) / h.MaxVal);
+                }
+            }
+        } else {
+            if pos + total * 2 > data.Count {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            for i: 0..<total {
+                v := cast(s32) readU16BE(data, pos + i * 2);
+                out[i] = cast(u8) ((v * 255 + h.MaxVal / 2) / h.MaxVal);
+            }
+        }
+    }
+
+    return .{ Width = h.Width, Height = h.Height, Channels = h.Channels, Data = out }, .None;
+}
+
+pnmDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image16, Error {
+    h, err := pnmParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    total := cast(s64) h.Width * cast(s64) h.Height * cast(s64) h.Channels;
+    out := newArray(total, u16, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    pos := h.DataOffset;
+    if h.Kind == #char "2" || h.Kind == #char "3" {
+        for i: 0..<total {
+            v, ok := pnmReadInt(data, *pos);
+            if !ok || v < 0 || v > h.MaxVal {
+                free(out.Data, out.Count * sizeOf(u16), allocator);
+                return .{}, .CorruptData;
+            }
+            out[i] = cast(u16) ((cast(s64) v * 65535 + cast(s64) (h.MaxVal / 2)) / cast(s64) h.MaxVal);
+        }
+    } else if (h.Kind == #char "5" || h.Kind == #char "6" || h.Kind == #char "7") && h.MaxVal > 255 {
+        if pos + total * 2 > data.Count {
+            free(out.Data, out.Count * sizeOf(u16), allocator);
+            return .{}, .CorruptData;
+        }
+        for i: 0..<total {
+            v := cast(s64) readU16BE(data, pos + i * 2);
+            if h.MaxVal == 65535 {
+                out[i] = cast(u16) v;
+            } else {
+                out[i] = cast(u16) ((v * 65535 + cast(s64) (h.MaxVal / 2)) / cast(s64) h.MaxVal);
+            }
+        }
+    } else {
+        free(out.Data, out.Count * sizeOf(u16), allocator);
+        ldr, lerr := pnmDecode8(data, options, HEAP);
+        if lerr != .None  return .{}, lerr;
+        defer free(ldr.Data.Data, ldr.Data.Count, HEAP);
+
+        out2 := newArray(total, u16, allocator);
+        if out2.Data == null  return .{}, .OutOfMemory;
+        for i: 0..<total {
+            v := cast(u16) ldr.Data[i];
+            out2[i] = (v << 8) | v;
+        }
+        return .{ Width = h.Width, Height = h.Height, Channels = h.Channels, Data = out2 }, .None;
+    }
+
+    return .{ Width = h.Width, Height = h.Height, Channels = h.Channels, Data = out }, .None;
+}

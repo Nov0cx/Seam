@@ -1,0 +1,433 @@
+// GIF87a / GIF89a decoder: LZW, global/local color tables, interlacing, transparency, animation.
+
+#scope_file
+
+GIFHeader :: struct {
+    Width:       s32;
+    Height:      s32;
+    HasGCT:      bool;
+    GCTCount:    s32;
+    BgIndex:     u8;
+    GCT:         [256 * 3] u8;
+    StartOffset: s64;
+}
+
+gifParseHeader :: (data: [] u8) -> GIFHeader, Error {
+    if !gifTest(data) || data.Count < 13  return .{}, .InvalidHeader;
+
+    h: GIFHeader;
+    h.Width = cast(s32) readU16LE(data, 6);
+    h.Height = cast(s32) readU16LE(data, 8);
+    packed := data[10];
+    h.BgIndex = data[11];
+    if h.Width <= 0 || h.Height <= 0  return .{}, .InvalidHeader;
+
+    pos: s64 = 13;
+    if (packed & 0x80) != 0 {
+        h.HasGCT = true;
+        h.GCTCount = 1 << cast(u32) ((packed & 7) + 1);
+        gctBytes := cast(s64) h.GCTCount * 3;
+        if pos + gctBytes > data.Count  return .{}, .CorruptData;
+        copyBytes(*h.GCT[0], data.Data + pos, gctBytes);
+        pos += gctBytes;
+    }
+    h.StartOffset = pos;
+    return h, .None;
+}
+
+gifSkipSubBlocks :: (data: [] u8, pos: *s64) -> bool {
+    for pos.* < data.Count {
+        sz := cast(s64) data[pos.*];
+        pos.* += 1;
+        if sz == 0  return true;
+        if pos.* + sz > data.Count  return false;
+        pos.* += sz;
+    }
+    return false;
+}
+
+gifLZWDecode :: (data: [] u8, pos: *s64, minCodeSize: s32, out: [] u8) -> Error {
+    if minCodeSize < 2 || minCodeSize > 11  return .CorruptData;
+
+    clearCode := 1 << cast(u32) minCodeSize;
+    eoiCode := clearCode + 1;
+    codeSize := minCodeSize + 1;
+    codeMask := (1 << cast(u32) codeSize) - 1;
+    nextCode := eoiCode + 1;
+
+    prefix: [4096] s16;
+    suffix: [4096] u8;
+    stack:  [4096] u8;
+
+    for i: 0..<clearCode {
+        prefix[i] = -1;
+        suffix[i] = cast(u8) i;
+    }
+
+    bitBuf: u32 = 0;
+    bits: s32 = 0;
+    blockRem: s64 = 0;
+    outPos: s64 = 0;
+    oldCode: s32 = -1;
+    firstChar: u8 = 0;
+    doneBlocks := false;
+
+    for true {
+        // Fill bit buffer from sub-blocks.
+        for bits < codeSize {
+            if blockRem == 0 {
+                if pos.* >= data.Count  return .CorruptData;
+                blockRem = cast(s64) data[pos.*];
+                pos.* += 1;
+                if blockRem == 0 {
+                    doneBlocks = true;
+                    break;
+                }
+                if pos.* + blockRem > data.Count  return .CorruptData;
+            }
+            bitBuf |= cast(u32) data[pos.*] << cast(u32) bits;
+            pos.* += 1;
+            blockRem -= 1;
+            bits += 8;
+        }
+        if bits < codeSize  break;
+
+        code := cast(s32) (bitBuf & cast(u32) codeMask);
+        bitBuf >>= cast(u32) codeSize;
+        bits -= codeSize;
+
+        if code == clearCode {
+            codeSize = minCodeSize + 1;
+            codeMask = (1 << cast(u32) codeSize) - 1;
+            nextCode = eoiCode + 1;
+            oldCode = -1;
+            continue;
+        }
+        if code == eoiCode  break;
+
+        if oldCode == -1 {
+            if code >= clearCode  return .CorruptData;
+            if outPos < out.Count {
+                out[outPos] = cast(u8) code;
+                outPos += 1;
+            }
+            oldCode = code;
+            firstChar = cast(u8) code;
+            continue;
+        }
+
+        inCode := code;
+        sp: s32 = 0;
+        if code >= nextCode {
+            if code > nextCode  return .CorruptData;
+            stack[sp] = firstChar;
+            sp += 1;
+            code = oldCode;
+        }
+        for code >= clearCode {
+            if sp >= 4096  return .CorruptData;
+            stack[sp] = suffix[code];
+            sp += 1;
+            code = cast(s32) prefix[code];
+            if code < 0  return .CorruptData;
+        }
+        firstChar = suffix[code];
+        if sp < 4096 {
+            stack[sp] = firstChar;
+            sp += 1;
+        }
+
+        for sp > 0 {
+            sp -= 1;
+            if outPos < out.Count {
+                out[outPos] = stack[sp];
+                outPos += 1;
+            }
+        }
+
+        if nextCode < 4096 {
+            prefix[nextCode] = cast(s16) oldCode;
+            suffix[nextCode] = firstChar;
+            nextCode += 1;
+            if nextCode > codeMask && codeSize < 12 {
+                codeSize += 1;
+                codeMask = (1 << cast(u32) codeSize) - 1;
+            }
+        }
+        oldCode = inCode;
+    }
+
+    // Consume remaining bytes of current sub-block and any trailing sub-blocks.
+    if !doneBlocks {
+        pos.* += blockRem;
+        gifSkipSubBlocks(data, pos);
+    }
+    return .None;
+}
+
+GIF_INTERLACE_START :: [4] s32.[0, 4, 2, 1];
+GIF_INTERLACE_STEP  :: [4] s32.[8, 8, 4, 2];
+
+gifDecodeInternal :: (data: [] u8, desiredChannels: s32, options: LoadOptions, firstOnly: bool, allocator: Allocator) -> GIFAnimation, Error {
+    h, err := gifParseHeader(data);
+    if err != .None  return .{}, err;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    canvasSize := cast(s64) h.Width * cast(s64) h.Height * 4;
+    canvas := newArray(canvasSize, u8, HEAP);
+    if canvas.Data == null  return .{}, .OutOfMemory;
+    defer free(canvas.Data, canvas.Count, HEAP);
+
+    prevCanvas := newArray(canvasSize, u8, HEAP);
+    if prevCanvas.Data == null  return .{}, .OutOfMemory;
+    defer free(prevCanvas.Data, prevCanvas.Count, HEAP);
+
+    frames: [..] GIFFrame;
+    frames.Allocator = HEAP;
+
+    loopCount: s32 = 0;
+    disposal: u8 = 0;
+    hasTrans := false;
+    transIdx: u8 = 0;
+    delayMs: s32 = 0;
+    outCh := ifx desiredChannels != 0 then desiredChannels else 4;
+
+    pos := h.StartOffset;
+    for pos < data.Count {
+        intro := data[pos];
+        pos += 1;
+        if intro == 0x3B  break; // Trailer
+
+        if intro == 0x21 {
+            // Extension
+            if pos >= data.Count  break;
+            label := data[pos];
+            pos += 1;
+            if label == 0xF9 {
+                // Graphic Control Extension
+                if pos + 5 <= data.Count && data[pos] == 4 {
+                    gcePacked := data[pos + 1];
+                    disposal = (gcePacked >> 2) & 7;
+                    hasTrans = (gcePacked & 1) != 0;
+                    delayMs = cast(s32) readU16LE(data, pos + 2) * 10;
+                    transIdx = data[pos + 4];
+                }
+                gifSkipSubBlocks(data, *pos);
+            } else if label == 0xFF {
+                // Application Extension (check NETSCAPE2.0)
+                if pos + 12 <= data.Count && data[pos] == 11 &&
+                   data[pos + 1] == #char "N" && data[pos + 2] == #char "E" &&
+                   data[pos + 3] == #char "T" && data[pos + 4] == #char "S" &&
+                   data[pos + 5] == #char "C" && data[pos + 6] == #char "A" &&
+                   data[pos + 7] == #char "P" && data[pos + 8] == #char "E" {
+                    pos += 12;
+                    if pos + 4 <= data.Count && data[pos] == 3 && data[pos + 1] == 1 {
+                        loopCount = cast(s32) readU16LE(data, pos + 2);
+                    }
+                    gifSkipSubBlocks(data, *pos);
+                } else {
+                    gifSkipSubBlocks(data, *pos);
+                }
+            } else {
+                gifSkipSubBlocks(data, *pos);
+            }
+        } else if intro == 0x2C {
+            // Image Descriptor
+            if pos + 9 > data.Count  break;
+            left := cast(s32) readU16LE(data, pos);
+            top := cast(s32) readU16LE(data, pos + 2);
+            fw := cast(s32) readU16LE(data, pos + 4);
+            fh := cast(s32) readU16LE(data, pos + 6);
+            packed := data[pos + 8];
+            pos += 9;
+
+            hasLCT := (packed & 0x80) != 0;
+            interlaced := (packed & 0x40) != 0;
+
+            lct: [256 * 3] u8;
+            pal := *h.GCT[0];
+            palCount := h.GCTCount;
+            if hasLCT {
+                palCount = 1 << cast(u32) ((packed & 7) + 1);
+                lctBytes := cast(s64) palCount * 3;
+                if pos + lctBytes > data.Count  break;
+                copyBytes(*lct[0], data.Data + pos, lctBytes);
+                pos += lctBytes;
+                pal = *lct[0];
+            }
+
+            if pos >= data.Count  break;
+            minCode := cast(s32) data[pos];
+            pos += 1;
+
+            indices := newArray(cast(s64) fw * cast(s64) fh, u8, HEAP);
+            if indices.Data == null {
+                for i: 0..<frames.Count  free(frames[i].Data.Data, frames[i].Data.Count, allocator);
+                arrayFree(*frames);
+                return .{}, .OutOfMemory;
+            }
+            lzwErr := gifLZWDecode(data, *pos, minCode, indices);
+            if lzwErr != .None {
+                free(indices.Data, indices.Count, HEAP);
+                for i: 0..<frames.Count  free(frames[i].Data.Data, frames[i].Data.Count, allocator);
+                arrayFree(*frames);
+                return .{}, lzwErr;
+            }
+
+            if disposal == 3 {
+                copyBytes(prevCanvas.Data, canvas.Data, canvasSize);
+            }
+
+            // Composite frame onto canvas.
+            srcRow: s32 = 0;
+            if !interlaced {
+                for fy: 0..<fh {
+                    dy := top + fy;
+                    if dy >= 0 && dy < h.Height {
+                        for fx: 0..<fw {
+                            dx := left + fx;
+                            if dx >= 0 && dx < h.Width {
+                                idx := indices[cast(s64) fy * cast(s64) fw + cast(s64) fx];
+                                if !hasTrans || idx != transIdx {
+                                    pIdx := ifx cast(s32) idx < palCount then cast(s32) idx else 0;
+                                    dOff := (cast(s64) dy * cast(s64) h.Width + cast(s64) dx) * 4;
+                                    canvas[dOff]     = pal[pIdx * 3];
+                                    canvas[dOff + 1] = pal[pIdx * 3 + 1];
+                                    canvas[dOff + 2] = pal[pIdx * 3 + 2];
+                                    canvas[dOff + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for pass: 0..<4 {
+                    fy := GIF_INTERLACE_START[pass];
+                    for fy < fh {
+                        dy := top + fy;
+                        if dy >= 0 && dy < h.Height {
+                            for fx: 0..<fw {
+                                dx := left + fx;
+                                if dx >= 0 && dx < h.Width {
+                                    idx := indices[cast(s64) srcRow * cast(s64) fw + cast(s64) fx];
+                                    if !hasTrans || idx != transIdx {
+                                        pIdx := ifx cast(s32) idx < palCount then cast(s32) idx else 0;
+                                        dOff := (cast(s64) dy * cast(s64) h.Width + cast(s64) dx) * 4;
+                                        canvas[dOff]     = pal[pIdx * 3];
+                                        canvas[dOff + 1] = pal[pIdx * 3 + 1];
+                                        canvas[dOff + 2] = pal[pIdx * 3 + 2];
+                                        canvas[dOff + 3] = 255;
+                                    }
+                                }
+                            }
+                        }
+                        srcRow += 1;
+                        fy += GIF_INTERLACE_STEP[pass];
+                    }
+                }
+            }
+            free(indices.Data, indices.Count, HEAP);
+
+            // Snapshot frame.
+            frameData: [] u8;
+            if outCh == 4 {
+                frameData = newArray(canvasSize, u8, allocator);
+                if frameData.Data == null {
+                    for i: 0..<frames.Count  free(frames[i].Data.Data, frames[i].Data.Count, allocator);
+                    arrayFree(*frames);
+                    return .{}, .OutOfMemory;
+                }
+                copyBytes(frameData.Data, canvas.Data, canvasSize);
+            } else {
+                conv, convErr := convertChannels(canvas, h.Width, h.Height, 4, outCh, allocator);
+                if convErr != .None {
+                    for i: 0..<frames.Count  free(frames[i].Data.Data, frames[i].Data.Count, allocator);
+                    arrayFree(*frames);
+                    return .{}, convErr;
+                }
+                frameData = conv;
+            }
+            if options.FlipVertically && !firstOnly {
+                flipVertically(frameData, h.Width, h.Height, outCh);
+            }
+            arrayAdd(*frames, GIFFrame.{ Data = frameData, DelayMs = delayMs });
+
+            if firstOnly  break;
+
+            // Apply disposal method for next frame.
+            if disposal == 2 {
+                for fy: 0..<fh {
+                    dy := top + fy;
+                    if dy >= 0 && dy < h.Height {
+                        for fx: 0..<fw {
+                            dx := left + fx;
+                            if dx >= 0 && dx < h.Width {
+                                dOff := (cast(s64) dy * cast(s64) h.Width + cast(s64) dx) * 4;
+                                canvas[dOff] = 0; canvas[dOff + 1] = 0; canvas[dOff + 2] = 0; canvas[dOff + 3] = 0;
+                            }
+                        }
+                    }
+                }
+            } else if disposal == 3 {
+                copyBytes(canvas.Data, prevCanvas.Data, canvasSize);
+            }
+
+            // Reset GCE state for next frame.
+            disposal = 0;
+            hasTrans = false;
+            transIdx = 0;
+            delayMs = 0;
+        }
+    }
+
+    if frames.Count == 0 {
+        arrayFree(*frames);
+        return .{}, .CorruptData;
+    }
+
+    outFrames := newArray(frames.Count, GIFFrame, allocator);
+    if outFrames.Data == null {
+        for i: 0..<frames.Count  free(frames[i].Data.Data, frames[i].Data.Count, allocator);
+        arrayFree(*frames);
+        return .{}, .OutOfMemory;
+    }
+    for i: 0..<frames.Count  outFrames[i] = frames[i];
+    arrayFree(*frames);
+
+    return .{
+        Width = h.Width,
+        Height = h.Height,
+        Channels = outCh,
+        LoopCount = loopCount,
+        Frames = outFrames,
+        Allocator = allocator,
+    }, .None;
+}
+
+#scope_export
+
+gifTest :: (data: [] u8) -> bool {
+    if data.Count < 6  return false;
+    return data[0] == #char "G" && data[1] == #char "I" && data[2] == #char "F" &&
+           data[3] == #char "8" && (data[4] == #char "7" || data[4] == #char "9") &&
+           data[5] == #char "a";
+}
+
+gifInfo :: (data: [] u8) -> ImageInfo, Error {
+    h, err := gifParseHeader(data);
+    if err != .None  return .{}, err;
+    return .{ Width = h.Width, Height = h.Height, Channels = 4, BitDepth = 8, Format = .GIF }, .None;
+}
+
+gifDecodeFirst :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    anim, err := gifDecodeInternal(data, 4, options, true, allocator);
+    if err != .None  return .{}, err;
+    frameData := anim.Frames[0].Data;
+    free(anim.Frames.Data, anim.Frames.Count * sizeOf(GIFFrame), allocator);
+    return .{ Width = anim.Width, Height = anim.Height, Channels = 4, Data = frameData }, .None;
+}
+
+gifDecodeAll :: (data: [] u8, desiredChannels: s32, options: LoadOptions, allocator: Allocator) -> GIFAnimation, Error {
+    return gifDecodeInternal(data, desiredChannels, options, false, allocator);
+}

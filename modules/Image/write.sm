@@ -1,0 +1,318 @@
+// Image encoders: PNG, BMP, TGA and QOI.
+
+#scope_file
+
+writeU32BE :: (buf: *[..] u8, v: u32) {
+    arrayAdd(buf, cast(u8) ((v >> 24) & 0xFF));
+    arrayAdd(buf, cast(u8) ((v >> 16) & 0xFF));
+    arrayAdd(buf, cast(u8) ((v >> 8) & 0xFF));
+    arrayAdd(buf, cast(u8) (v & 0xFF));
+}
+
+writeU16LE :: (buf: *[..] u8, v: u16) {
+    arrayAdd(buf, cast(u8) (v & 0xFF));
+    arrayAdd(buf, cast(u8) (v >> 8));
+}
+
+writeU32LE :: (buf: *[..] u8, v: u32) {
+    arrayAdd(buf, cast(u8) (v & 0xFF));
+    arrayAdd(buf, cast(u8) ((v >> 8) & 0xFF));
+    arrayAdd(buf, cast(u8) ((v >> 16) & 0xFF));
+    arrayAdd(buf, cast(u8) ((v >> 24) & 0xFF));
+}
+
+writePNGChunk :: (buf: *[..] u8, tag: string, payload: [] u8) {
+    writeU32BE(buf, cast(u32) payload.Count);
+    typeStart := buf.*.Count;
+    for i: 0..<4  arrayAdd(buf, tag[i]);
+    if payload.Count > 0 {
+        old := buf.*.Count;
+        arrayReserve(buf, old + payload.Count);
+        copyBytes(buf.*.Data + old, payload.Data, payload.Count);
+        buf.*.Count = old + payload.Count;
+    }
+    c := crc32(buf.*.Data[typeStart..<buf.*.Count]);
+    writeU32BE(buf, c);
+}
+
+finishExact :: (buf: *[..] u8, allocator: Allocator) -> [] u8, Error {
+    if buf.*.Allocated == buf.*.Count {
+        res := buf.*.Data[0..<buf.*.Count];
+        empty: [..] u8;
+        buf.* = empty;
+        return res, .None;
+    }
+    out := newArray(buf.*.Count, u8, allocator);
+    if out.Data == null && buf.*.Count > 0 {
+        arrayFree(buf);
+        return .{}, .OutOfMemory;
+    }
+    if buf.*.Count > 0  copyBytes(out.Data, buf.*.Data, buf.*.Count);
+    arrayFree(buf);
+    return out, .None;
+}
+
+#scope_export
+
+encodePNG :: (width: s32, height: s32, channels: s32, data: [] u8, allocator := context.Allocator) -> [] u8, Error {
+    if width <= 0 || height <= 0 || channels < 1 || channels > 4  return .{}, .InvalidHeader;
+    rowBytes := cast(s64) width * cast(s64) channels;
+    if data.Count < rowBytes * cast(s64) height  return .{}, .CorruptData;
+
+    colorType: u8 = 6;
+    if channels == 1       colorType = 0;
+    else if channels == 2  colorType = 4;
+    else if channels == 3  colorType = 2;
+
+    // Build unfiltered scanlines (filter byte 0 per row).
+    rawSize := cast(s64) height * (rowBytes + 1);
+    raw := newArray(rawSize, u8, HEAP);
+    if raw.Data == null  return .{}, .OutOfMemory;
+    defer free(raw.Data, raw.Count, HEAP);
+
+    for y: 0..<cast(s64) height {
+        dstOff := y * (rowBytes + 1);
+        raw[dstOff] = 0;
+        copyBytes(raw.Data + dstOff + 1, data.Data + y * rowBytes, rowBytes);
+    }
+
+    // Wrap raw scanlines in zlib stored blocks (max 65535 bytes per block).
+    zbuf: [..] u8;
+    zbuf.Allocator = HEAP;
+    defer arrayFree(*zbuf);
+    arrayAdd(*zbuf, 0x78); // CMF: deflate, 32K window
+    arrayAdd(*zbuf, 0x01); // FLG: no dict, check bits
+
+    pos: s64 = 0;
+    for pos < rawSize {
+        rem := rawSize - pos;
+        blk := ifx rem > 65535 then 65535 else rem;
+        isFinal: u8 = ifx pos + blk >= rawSize then 1 else 0;
+        arrayAdd(*zbuf, isFinal); // BTYPE=00 (stored)
+        len16 := cast(u16) blk;
+        writeU16LE(*zbuf, len16);
+        writeU16LE(*zbuf, len16 ^ 0xFFFF);
+        old := zbuf.Count;
+        arrayReserve(*zbuf, old + blk);
+        copyBytes(zbuf.Data + old, raw.Data + pos, blk);
+        zbuf.Count = old + blk;
+        pos += blk;
+    }
+    writeU32BE(*zbuf, adler32(raw));
+
+    out: [..] u8;
+    out.Allocator = allocator;
+    // PNG signature
+    sig := [8] u8.[137, 80, 78, 71, 13, 10, 26, 10];
+    for i: 0..<8  arrayAdd(*out, sig[i]);
+
+    // IHDR
+    ihdr: [13] u8;
+    w := cast(u32) width;
+    h := cast(u32) height;
+    ihdr[0] = cast(u8) ((w >> 24) & 0xFF);
+    ihdr[1] = cast(u8) ((w >> 16) & 0xFF);
+    ihdr[2] = cast(u8) ((w >> 8) & 0xFF);
+    ihdr[3] = cast(u8) (w & 0xFF);
+    ihdr[4] = cast(u8) ((h >> 24) & 0xFF);
+    ihdr[5] = cast(u8) ((h >> 16) & 0xFF);
+    ihdr[6] = cast(u8) ((h >> 8) & 0xFF);
+    ihdr[7] = cast(u8) (h & 0xFF);
+    ihdr[8] = 8;
+    ihdr[9] = colorType;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    writePNGChunk(*out, "IHDR", ihdr);
+    writePNGChunk(*out, "IDAT", zbuf.Data[0..<zbuf.Count]);
+    empty: [] u8;
+    writePNGChunk(*out, "IEND", empty);
+
+    return finishExact(*out, allocator);
+}
+
+encodeBMP :: (width: s32, height: s32, channels: s32, data: [] u8, allocator := context.Allocator) -> [] u8, Error {
+    if width <= 0 || height <= 0 || channels < 1 || channels > 4  return .{}, .InvalidHeader;
+    if data.Count < cast(s64) width * cast(s64) height * cast(s64) channels  return .{}, .CorruptData;
+
+    outCh: s32 = ifx (channels == 4 || channels == 2) then 4 else 3;
+    rowStride := ((cast(s64) width * cast(s64) outCh + 3) / 4) * 4;
+    pixelBytes := rowStride * cast(s64) height;
+    fileSize := 54 + pixelBytes;
+
+    out: [..] u8;
+    out.Allocator = allocator;
+    arrayReserve(*out, fileSize);
+
+    // BITMAPFILEHEADER (14 bytes)
+    arrayAdd(*out, #char "B");
+    arrayAdd(*out, #char "M");
+    writeU32LE(*out, cast(u32) fileSize);
+    writeU32LE(*out, 0);
+    writeU32LE(*out, 54);
+
+    // BITMAPINFOHEADER (40 bytes)
+    writeU32LE(*out, 40);
+    writeU32LE(*out, cast(u32) width);
+    writeU32LE(*out, cast(u32) height);
+    writeU16LE(*out, 1);
+    writeU16LE(*out, cast(u16) (outCh * 8));
+    writeU32LE(*out, 0); // BI_RGB
+    writeU32LE(*out, cast(u32) pixelBytes);
+    writeU32LE(*out, 2835);
+    writeU32LE(*out, 2835);
+    writeU32LE(*out, 0);
+    writeU32LE(*out, 0);
+
+    pad := rowStride - cast(s64) width * cast(s64) outCh;
+    for y: 0..<cast(s64) height {
+        sy := cast(s64) height - 1 - y; // bottom-up
+        for x: 0..<cast(s64) width {
+            sOff := (sy * cast(s64) width + x) * cast(s64) channels;
+            r: u8; g: u8; b: u8; a: u8 = 255;
+            if channels == 1 {
+                r = data[sOff]; g = r; b = r;
+            } else if channels == 2 {
+                r = data[sOff]; g = r; b = r; a = data[sOff + 1];
+            } else if channels == 3 {
+                r = data[sOff]; g = data[sOff + 1]; b = data[sOff + 2];
+            } else {
+                r = data[sOff]; g = data[sOff + 1]; b = data[sOff + 2]; a = data[sOff + 3];
+            }
+            arrayAdd(*out, b);
+            arrayAdd(*out, g);
+            arrayAdd(*out, r);
+            if outCh == 4  arrayAdd(*out, a);
+        }
+        for 0..<pad  arrayAdd(*out, 0);
+    }
+
+    return finishExact(*out, allocator);
+}
+
+encodeTGA :: (width: s32, height: s32, channels: s32, data: [] u8, allocator := context.Allocator) -> [] u8, Error {
+    if width <= 0 || height <= 0 || channels < 1 || channels > 4  return .{}, .InvalidHeader;
+    if data.Count < cast(s64) width * cast(s64) height * cast(s64) channels  return .{}, .CorruptData;
+
+    out: [..] u8;
+    out.Allocator = allocator;
+
+    imgType: u8 = ifx (channels == 1 || channels == 2) then 3 else 2;
+    bpp: u8 = cast(u8) (channels * 8);
+    desc: u8 = 0x20 | (ifx (channels == 4 || channels == 2) then cast(u8) 8 else cast(u8) 0); // top-left origin
+
+    arrayAdd(*out, 0); // ID len
+    arrayAdd(*out, 0); // color map type
+    arrayAdd(*out, imgType);
+    for 0..<5  arrayAdd(*out, 0); // color map spec
+    writeU16LE(*out, 0); // x origin
+    writeU16LE(*out, 0); // y origin
+    writeU16LE(*out, cast(u16) width);
+    writeU16LE(*out, cast(u16) height);
+    arrayAdd(*out, bpp);
+    arrayAdd(*out, desc);
+
+    pixels := cast(s64) width * cast(s64) height;
+    for p: 0..<pixels {
+        off := p * cast(s64) channels;
+        if channels == 1 {
+            arrayAdd(*out, data[off]);
+        } else if channels == 2 {
+            arrayAdd(*out, data[off]);
+            arrayAdd(*out, data[off + 1]);
+        } else if channels == 3 {
+            arrayAdd(*out, data[off + 2]);
+            arrayAdd(*out, data[off + 1]);
+            arrayAdd(*out, data[off]);
+        } else {
+            arrayAdd(*out, data[off + 2]);
+            arrayAdd(*out, data[off + 1]);
+            arrayAdd(*out, data[off]);
+            arrayAdd(*out, data[off + 3]);
+        }
+    }
+
+    return finishExact(*out, allocator);
+}
+
+encodeQOI :: (width: s32, height: s32, channels: s32, data: [] u8, allocator := context.Allocator) -> [] u8, Error {
+    if width <= 0 || height <= 0 || (channels != 3 && channels != 4)  return .{}, .InvalidHeader;
+    pixels := cast(s64) width * cast(s64) height;
+    if data.Count < pixels * cast(s64) channels  return .{}, .CorruptData;
+
+    out: [..] u8;
+    out.Allocator = allocator;
+    arrayAdd(*out, #char "q");
+    arrayAdd(*out, #char "o");
+    arrayAdd(*out, #char "i");
+    arrayAdd(*out, #char "f");
+    writeU32BE(*out, cast(u32) width);
+    writeU32BE(*out, cast(u32) height);
+    arrayAdd(*out, cast(u8) channels);
+    arrayAdd(*out, 0); // sRGB with linear alpha
+
+    index: [64][4] u8;
+    prev := [4] u8.[0, 0, 0, 255];
+    run: s32 = 0;
+
+    for p: 0..<pixels {
+        off := p * cast(s64) channels;
+        px: [4] u8;
+        px[0] = data[off];
+        px[1] = data[off + 1];
+        px[2] = data[off + 2];
+        px[3] = ifx channels == 4 then data[off + 3] else 255;
+
+        if px[0] == prev[0] && px[1] == prev[1] && px[2] == prev[2] && px[3] == prev[3] {
+            run += 1;
+            if run == 62 || p == pixels - 1 {
+                arrayAdd(*out, cast(u8) (0xC0 | (run - 1)));
+                run = 0;
+            }
+        } else {
+            if run > 0 {
+                arrayAdd(*out, cast(u8) (0xC0 | (run - 1)));
+                run = 0;
+            }
+            hash := (cast(s32) px[0] * 3 + cast(s32) px[1] * 5 + cast(s32) px[2] * 7 + cast(s32) px[3] * 11) & 63;
+            if index[hash][0] == px[0] && index[hash][1] == px[1] && index[hash][2] == px[2] && index[hash][3] == px[3] {
+                arrayAdd(*out, cast(u8) hash);
+            } else {
+                index[hash] = px;
+                if px[3] == prev[3] {
+                    vr := cast(s8) (cast(s32) px[0] - cast(s32) prev[0]);
+                    vg := cast(s8) (cast(s32) px[1] - cast(s32) prev[1]);
+                    vb := cast(s8) (cast(s32) px[2] - cast(s32) prev[2]);
+                    vgR := cast(s8) (cast(s32) vr - cast(s32) vg);
+                    vgB := cast(s8) (cast(s32) vb - cast(s32) vg);
+
+                    if vr > -3 && vr < 2 && vg > -3 && vg < 2 && vb > -3 && vb < 2 {
+                        b := cast(u8) (0x40 | ((cast(s32) vr + 2) << 4) | ((cast(s32) vg + 2) << 2) | (cast(s32) vb + 2));
+                        arrayAdd(*out, b);
+                    } else if vgR > -9 && vgR < 8 && vg > -33 && vg < 32 && vgB > -9 && vgB < 8 {
+                        arrayAdd(*out, cast(u8) (0x80 | (cast(s32) vg + 32)));
+                        arrayAdd(*out, cast(u8) (((cast(s32) vgR + 8) << 4) | (cast(s32) vgB + 8)));
+                    } else {
+                        arrayAdd(*out, 0xFE);
+                        arrayAdd(*out, px[0]);
+                        arrayAdd(*out, px[1]);
+                        arrayAdd(*out, px[2]);
+                    }
+                } else {
+                    arrayAdd(*out, 0xFF);
+                    arrayAdd(*out, px[0]);
+                    arrayAdd(*out, px[1]);
+                    arrayAdd(*out, px[2]);
+                    arrayAdd(*out, px[3]);
+                }
+            }
+            prev = px;
+        }
+    }
+
+    // QOI end marker: 7 zero bytes + 0x01.
+    for 0..<7  arrayAdd(*out, 0);
+    arrayAdd(*out, 1);
+
+    return finishExact(*out, allocator);
+}

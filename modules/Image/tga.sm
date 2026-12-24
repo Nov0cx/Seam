@@ -1,0 +1,220 @@
+// TGA decoder: uncompressed and RLE, color-mapped/truecolor/grayscale, 8/15/16/24/32-bit.
+
+#scope_file
+
+TGAHeader :: struct {
+    IDLen:        u8;
+    ColorMapType: u8;
+    ImageType:    u8;
+    CMFirst:      u16;
+    CMLen:        u16;
+    CMDepth:      u8;
+    Width:        s32;
+    Height:       s32;
+    BPP:          u8;
+    Descriptor:   u8;
+}
+
+tgaParseHeader :: (data: [] u8) -> TGAHeader, bool {
+    if data.Count < 18  return .{}, false;
+    h: TGAHeader;
+    h.IDLen = data[0];
+    h.ColorMapType = data[1];
+    h.ImageType = data[2];
+    h.CMFirst = readU16LE(data, 3);
+    h.CMLen = readU16LE(data, 5);
+    h.CMDepth = data[7];
+    h.Width = cast(s32) readU16LE(data, 12);
+    h.Height = cast(s32) readU16LE(data, 14);
+    h.BPP = data[16];
+    h.Descriptor = data[17];
+
+    if h.ColorMapType > 1  return .{}, false;
+    if h.ImageType != 1 && h.ImageType != 2 && h.ImageType != 3 &&
+       h.ImageType != 9 && h.ImageType != 10 && h.ImageType != 11 {
+        return .{}, false;
+    }
+    if h.Width <= 0 || h.Height <= 0  return .{}, false;
+    if h.BPP != 8 && h.BPP != 15 && h.BPP != 16 && h.BPP != 24 && h.BPP != 32  return .{}, false;
+    if (h.ImageType == 1 || h.ImageType == 9) && (h.ColorMapType != 1 || h.BPP != 8)  return .{}, false;
+    if h.ColorMapType == 1 && (h.CMDepth != 15 && h.CMDepth != 16 && h.CMDepth != 24 && h.CMDepth != 32) {
+        return .{}, false;
+    }
+    return h, true;
+}
+
+tgaChannels :: (h: TGAHeader) -> s32 {
+    baseType := h.ImageType & 7;
+    if baseType == 3 {
+        if h.BPP == 16  return 2;
+        return 1;
+    }
+    depth := ifx baseType == 1 then h.CMDepth else h.BPP;
+    if depth == 32  return 4;
+    if depth == 16 && (h.Descriptor & 0x0F) == 1  return 4;
+    return 3;
+}
+
+tgaReadPixel :: (data: [] u8, off: s64, depth: u8, outCh: s32, dst: *u8) {
+    if outCh == 1 {
+        dst[0] = data[off];
+    } else if outCh == 2 {
+        dst[0] = data[off];
+        dst[1] = data[off + 1];
+    } else if depth == 15 || depth == 16 {
+        v := readU16LE(data, off);
+        r := (v >> 10) & 31;
+        g := (v >> 5) & 31;
+        b := v & 31;
+        dst[0] = cast(u8) ((r << 3) | (r >> 2));
+        dst[1] = cast(u8) ((g << 3) | (g >> 2));
+        dst[2] = cast(u8) ((b << 3) | (b >> 2));
+        if outCh == 4  dst[3] = ifx (v & 0x8000) != 0 then 255 else 0;
+    } else if depth == 24 {
+        dst[0] = data[off + 2];
+        dst[1] = data[off + 1];
+        dst[2] = data[off];
+    } else {
+        dst[0] = data[off + 2];
+        dst[1] = data[off + 1];
+        dst[2] = data[off];
+        if outCh == 4  dst[3] = data[off + 3];
+    }
+}
+
+#scope_export
+
+tgaTest :: (data: [] u8) -> bool {
+    _, ok := tgaParseHeader(data);
+    return ok;
+}
+
+tgaInfo :: (data: [] u8) -> ImageInfo, Error {
+    h, ok := tgaParseHeader(data);
+    if !ok  return .{}, .InvalidHeader;
+    return .{
+        Width = h.Width,
+        Height = h.Height,
+        Channels = tgaChannels(h),
+        BitDepth = 8,
+        Format = .TGA,
+    }, .None;
+}
+
+tgaDecode :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    h, ok := tgaParseHeader(data);
+    if !ok  return .{}, .InvalidHeader;
+    dimErr := checkDimensions(h.Width, h.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    pos: s64 = 18 + cast(s64) h.IDLen;
+    if pos > data.Count  return .{}, .CorruptData;
+
+    cmBytesPerEntry := cast(s64) ((cast(s32) h.CMDepth + 7) / 8);
+    cmOff := pos;
+    if h.ColorMapType == 1 {
+        cmSize := cast(s64) h.CMLen * cmBytesPerEntry;
+        if pos + cmSize > data.Count  return .{}, .CorruptData;
+        pos += cmSize;
+    }
+
+    outCh := tgaChannels(h);
+    pixels := cast(s64) h.Width * cast(s64) h.Height;
+    out := newArray(pixels * cast(s64) outCh, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    isRLE := (h.ImageType & 8) != 0;
+    isIndexed := (h.ImageType & 7) == 1;
+    bytesPerPixel := cast(s64) ((cast(s32) h.BPP + 7) / 8);
+
+    p: s64 = 0;
+    if !isRLE {
+        if pos + pixels * bytesPerPixel > data.Count {
+            free(out.Data, out.Count, allocator);
+            return .{}, .CorruptData;
+        }
+        for i: 0..<pixels {
+            dst := out.Data + i * cast(s64) outCh;
+            if isIndexed {
+                idx := cast(s32) data[pos] - cast(s32) h.CMFirst;
+                if idx < 0 || idx >= cast(s32) h.CMLen  idx = 0;
+                tgaReadPixel(data, cmOff + cast(s64) idx * cmBytesPerEntry, h.CMDepth, outCh, dst);
+            } else {
+                tgaReadPixel(data, pos, h.BPP, outCh, dst);
+            }
+            pos += bytesPerPixel;
+        }
+    } else {
+        for p < pixels {
+            if pos >= data.Count {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+            hdr := data[pos];
+            pos += 1;
+            count := cast(s64) (hdr & 0x7F) + 1;
+            if p + count > pixels  count = pixels - p;
+
+            if (hdr & 0x80) != 0 {
+                if pos + bytesPerPixel > data.Count {
+                    free(out.Data, out.Count, allocator);
+                    return .{}, .CorruptData;
+                }
+                px: [4] u8;
+                if isIndexed {
+                    idx := cast(s32) data[pos] - cast(s32) h.CMFirst;
+                    if idx < 0 || idx >= cast(s32) h.CMLen  idx = 0;
+                    tgaReadPixel(data, cmOff + cast(s64) idx * cmBytesPerEntry, h.CMDepth, outCh, *px[0]);
+                } else {
+                    tgaReadPixel(data, pos, h.BPP, outCh, *px[0]);
+                }
+                pos += bytesPerPixel;
+                for 0..<count {
+                    copyBytes(out.Data + p * cast(s64) outCh, *px[0], cast(s64) outCh);
+                    p += 1;
+                }
+            } else {
+                if pos + count * bytesPerPixel > data.Count {
+                    free(out.Data, out.Count, allocator);
+                    return .{}, .CorruptData;
+                }
+                for 0..<count {
+                    dst := out.Data + p * cast(s64) outCh;
+                    if isIndexed {
+                        idx := cast(s32) data[pos] - cast(s32) h.CMFirst;
+                        if idx < 0 || idx >= cast(s32) h.CMLen  idx = 0;
+                        tgaReadPixel(data, cmOff + cast(s64) idx * cmBytesPerEntry, h.CMDepth, outCh, dst);
+                    } else {
+                        tgaReadPixel(data, pos, h.BPP, outCh, dst);
+                    }
+                    pos += bytesPerPixel;
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    // Bit 5 of descriptor: 0 = bottom-left origin, 1 = top-left origin.
+    if (h.Descriptor & 0x20) == 0 {
+        flipVertically(out, h.Width, h.Height, outCh);
+    }
+    // Bit 4 of descriptor: 1 = right-to-left horizontal flip.
+    if (h.Descriptor & 0x10) != 0 {
+        ch := cast(s64) outCh;
+        w := cast(s64) h.Width;
+        for y: 0..<cast(s64) h.Height {
+            rowOff := y * w * ch;
+            for x: 0..<(w / 2) {
+                a := rowOff + x * ch;
+                b := rowOff + (w - 1 - x) * ch;
+                for c: 0..<ch {
+                    tmp := out[a + c];
+                    out[a + c] = out[b + c];
+                    out[b + c] = tmp;
+                }
+            }
+        }
+    }
+
+    return .{ Width = h.Width, Height = h.Height, Channels = outCh, Data = out }, .None;
+}

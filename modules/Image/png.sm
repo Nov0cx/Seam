@@ -1,0 +1,538 @@
+// PNG decoder (RFC 2083): 1/2/4/8/16-bit, Gray/RGB/Palette/GrayAlpha/RGBA, tRNS, Adam7.
+
+#scope_file
+
+PNG_SIG :: [8] u8.[137, 80, 78, 71, 13, 10, 26, 10];
+
+PNGHeader :: struct {
+    Width:       s32;
+    Height:      s32;
+    BitDepth:    u8;
+    ColorType:   u8;
+    Compression: u8;
+    Filter:      u8;
+    Interlace:   u8;
+}
+
+PNG_IHDR :: (cast(u32) #char "I" << 24) | (cast(u32) #char "H" << 16) | (cast(u32) #char "D" << 8) | cast(u32) #char "R";
+PNG_PLTE :: (cast(u32) #char "P" << 24) | (cast(u32) #char "L" << 16) | (cast(u32) #char "T" << 8) | cast(u32) #char "E";
+PNG_IDAT :: (cast(u32) #char "I" << 24) | (cast(u32) #char "D" << 16) | (cast(u32) #char "A" << 8) | cast(u32) #char "T";
+PNG_IEND :: (cast(u32) #char "I" << 24) | (cast(u32) #char "E" << 16) | (cast(u32) #char "N" << 8) | cast(u32) #char "D";
+PNG_TRNS :: (cast(u32) #char "t" << 24) | (cast(u32) #char "R" << 16) | (cast(u32) #char "N" << 8) | cast(u32) #char "S";
+
+pngParseIHDR :: (data: [] u8) -> PNGHeader, Error {
+    if data.Count < 33  return .{}, .InvalidHeader;
+    if !pngTest(data)   return .{}, .InvalidHeader;
+
+    chunkLen := readU32BE(data, 8);
+    chunkType := readU32BE(data, 12);
+    if chunkLen != 13 || chunkType != PNG_IHDR  return .{}, .InvalidHeader;
+
+    h: PNGHeader;
+    h.Width = cast(s32) readU32BE(data, 16);
+    h.Height = cast(s32) readU32BE(data, 20);
+    h.BitDepth = data[24];
+    h.ColorType = data[25];
+    h.Compression = data[26];
+    h.Filter = data[27];
+    h.Interlace = data[28];
+
+    if h.Width <= 0 || h.Height <= 0  return .{}, .InvalidHeader;
+    if h.Compression != 0 || h.Filter != 0 || h.Interlace > 1  return .{}, .UnsupportedFeature;
+
+    valid := false;
+    if h.ColorType == 0 {
+        valid = h.BitDepth == 1 || h.BitDepth == 2 || h.BitDepth == 4 || h.BitDepth == 8 || h.BitDepth == 16;
+    } else if h.ColorType == 2 || h.ColorType == 4 || h.ColorType == 6 {
+        valid = h.BitDepth == 8 || h.BitDepth == 16;
+    } else if h.ColorType == 3 {
+        valid = h.BitDepth == 1 || h.BitDepth == 2 || h.BitDepth == 4 || h.BitDepth == 8;
+    }
+    if !valid  return .{}, .InvalidHeader;
+    return h, .None;
+}
+
+pngRawChannels :: (colorType: u8) -> s32 {
+    if colorType == 0  return 1;
+    if colorType == 2  return 3;
+    if colorType == 3  return 1;
+    if colorType == 4  return 2;
+    if colorType == 6  return 4;
+    return 0;
+}
+
+paethPredictor :: (a: s32, b: s32, c: s32) -> u8 #force_inline {
+    p := a + b - c;
+    pa := p - a;  if pa < 0  pa = -pa;
+    pb := p - b;  if pb < 0  pb = -pb;
+    pc := p - c;  if pc < 0  pc = -pc;
+    if pa <= pb && pa <= pc  return cast(u8) a;
+    if pb <= pc              return cast(u8) b;
+    return cast(u8) c;
+}
+
+pngUnfilter :: (raw: [] u8, out: [] u8, w: s32, h: s32, bitsPerPixel: s32) -> Error {
+    rowBytes := (cast(s64) w * cast(s64) bitsPerPixel + 7) / 8;
+    bpp := cast(s64) ((bitsPerPixel + 7) / 8);
+    if bpp < 1  bpp = 1;
+    if raw.Count < cast(s64) h * (rowBytes + 1)  return .CorruptData;
+
+    for y: 0..<cast(s64) h {
+        srcOff := y * (rowBytes + 1);
+        filter := raw[srcOff];
+        srcRow := raw[srcOff + 1..<srcOff + 1 + rowBytes];
+        dstOff := y * rowBytes;
+
+        if filter == 0 {
+            copyBytes(out.Data + dstOff, srcRow.Data, rowBytes);
+        } else if filter == 1 {
+            for x: 0..<rowBytes {
+                a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
+                out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + a) & 0xFF);
+            }
+        } else if filter == 2 {
+            if y == 0 {
+                copyBytes(out.Data + dstOff, srcRow.Data, rowBytes);
+            } else {
+                prevOff := (y - 1) * rowBytes;
+                for x: 0..<rowBytes {
+                    out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + cast(s32) out[prevOff + x]) & 0xFF);
+                }
+            }
+        } else if filter == 3 {
+            prevOff := (y - 1) * rowBytes;
+            for x: 0..<rowBytes {
+                a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
+                b := ifx y > 0 then cast(s32) out[prevOff + x] else 0;
+                out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + ((a + b) >> 1)) & 0xFF);
+            }
+        } else if filter == 4 {
+            prevOff := (y - 1) * rowBytes;
+            for x: 0..<rowBytes {
+                a := ifx x >= bpp then cast(s32) out[dstOff + x - bpp] else 0;
+                b := ifx y > 0 then cast(s32) out[prevOff + x] else 0;
+                c := ifx (x >= bpp && y > 0) then cast(s32) out[prevOff + x - bpp] else 0;
+                out[dstOff + x] = cast(u8) ((cast(s32) srcRow[x] + cast(s32) paethPredictor(a, b, c)) & 0xFF);
+            }
+        } else {
+            return .CorruptData;
+        }
+    }
+    return .None;
+}
+
+ADAM7_X_ORIGIN :: [7] s32.[0, 4, 0, 2, 0, 1, 0];
+ADAM7_Y_ORIGIN :: [7] s32.[0, 0, 4, 0, 2, 0, 1];
+ADAM7_X_STEP   :: [7] s32.[8, 8, 4, 4, 2, 2, 1];
+ADAM7_Y_STEP   :: [7] s32.[8, 8, 8, 4, 4, 2, 2];
+
+pngSampleFromRow :: (row: [] u8, x: s64, bitDepth: u8) -> u16 #force_inline {
+    if bitDepth == 8   return cast(u16) row[x];
+    if bitDepth == 16  return readU16BE(row, x * 2);
+    if bitDepth == 4 {
+        b := row[x >> 1];
+        shift := cast(u32) ((1 - (x & 1)) * 4);
+        return cast(u16) ((b >> shift) & 0x0F);
+    }
+    if bitDepth == 2 {
+        b := row[x >> 2];
+        shift := cast(u32) ((3 - (x & 3)) * 2);
+        return cast(u16) ((b >> shift) & 0x03);
+    }
+    // bitDepth == 1
+    b := row[x >> 3];
+    shift := cast(u32) (7 - (x & 7));
+    return cast(u16) ((b >> shift) & 0x01);
+}
+
+pngScaleTo8 :: (v: u16, bitDepth: u8) -> u8 #force_inline {
+    if bitDepth == 8   return cast(u8) v;
+    if bitDepth == 16  return cast(u8) (v >> 8);
+    if bitDepth == 4   return cast(u8) (v * 17);
+    if bitDepth == 2   return cast(u8) (v * 85);
+    return cast(u8) (v * 255);
+}
+
+pngScaleTo16 :: (v: u16, bitDepth: u8) -> u16 #force_inline {
+    if bitDepth == 16  return v;
+    b8 := cast(u16) pngScaleTo8(v, bitDepth);
+    return (b8 << 8) | b8;
+}
+
+PNGDecodedChunks :: struct {
+    Header:    PNGHeader;
+    Palette:   [256 * 3] u8;
+    PalCount:  s32;
+    HasTRNS:   bool;
+    TRNSAlpha: [256] u8;
+    TRNSGray:  u16;
+    TRNSR:     u16;
+    TRNSG:     u16;
+    TRNSB:     u16;
+    IDAT:      [..] u8;
+}
+
+pngParseChunks :: (data: [] u8, options: LoadOptions) -> PNGDecodedChunks, Error {
+    hdr, err := pngParseIHDR(data);
+    if err != .None  return .{}, err;
+
+    dimErr := checkDimensions(hdr.Width, hdr.Height, options);
+    if dimErr != .None  return .{}, dimErr;
+
+    res: PNGDecodedChunks;
+    res.Header = hdr;
+    res.IDAT.Allocator = HEAP;
+    for i: 0..<256  res.TRNSAlpha[i] = 255;
+
+    pos: s64 = 8;
+    seenIEND := false;
+    for pos + 12 <= data.Count {
+        chunkLen := cast(s64) readU32BE(data, pos);
+        chunkType := readU32BE(data, pos + 4);
+        pos += 8;
+        if chunkLen < 0 || pos + chunkLen + 4 > data.Count {
+            arrayFree(*res.IDAT);
+            return .{}, .CorruptData;
+        }
+        payload := data[pos..<pos + chunkLen];
+        pos += chunkLen + 4; // skip payload + crc
+
+        if chunkType == PNG_PLTE {
+            if chunkLen % 3 != 0 || chunkLen > 256 * 3 {
+                arrayFree(*res.IDAT);
+                return .{}, .CorruptData;
+            }
+            copyBytes(*res.Palette[0], payload.Data, chunkLen);
+            res.PalCount = cast(s32) (chunkLen / 3);
+        } else if chunkType == PNG_TRNS {
+            res.HasTRNS = true;
+            if hdr.ColorType == 3 {
+                n := ifx chunkLen > 256 then 256 else chunkLen;
+                copyBytes(*res.TRNSAlpha[0], payload.Data, n);
+            } else if hdr.ColorType == 0 && chunkLen >= 2 {
+                res.TRNSGray = readU16BE(payload, 0);
+            } else if hdr.ColorType == 2 && chunkLen >= 6 {
+                res.TRNSR = readU16BE(payload, 0);
+                res.TRNSG = readU16BE(payload, 2);
+                res.TRNSB = readU16BE(payload, 4);
+            }
+        } else if chunkType == PNG_IDAT {
+            if chunkLen > 0 {
+                old := res.IDAT.Count;
+                arrayReserve(*res.IDAT, old + chunkLen);
+                copyBytes(res.IDAT.Data + old, payload.Data, chunkLen);
+                res.IDAT.Count = old + chunkLen;
+            }
+        } else if chunkType == PNG_IEND {
+            seenIEND = true;
+            break;
+        }
+    }
+
+    if !seenIEND || res.IDAT.Count == 0 {
+        arrayFree(*res.IDAT);
+        return .{}, .CorruptData;
+    }
+    if hdr.ColorType == 3 && res.PalCount == 0 {
+        arrayFree(*res.IDAT);
+        return .{}, .CorruptData;
+    }
+    return res, .None;
+}
+
+pngOutChannels :: (c: *PNGDecodedChunks) -> s32 {
+    ct := c.Header.ColorType;
+    if ct == 0  return ifx c.HasTRNS then 2 else 1;
+    if ct == 2  return ifx c.HasTRNS then 4 else 3;
+    if ct == 3  return ifx c.HasTRNS then 4 else 3;
+    if ct == 4  return 2;
+    return 4;
+}
+
+pngWritePixel8 :: (c: *PNGDecodedChunks, row: [] u8, x: s64, dst: *u8, outCh: s32) {
+    ct := c.Header.ColorType;
+    bd := c.Header.BitDepth;
+    if ct == 3 {
+        idx := cast(s32) pngSampleFromRow(row, x, bd);
+        if idx >= c.PalCount  idx = 0;
+        dst[0] = c.Palette[idx * 3];
+        dst[1] = c.Palette[idx * 3 + 1];
+        dst[2] = c.Palette[idx * 3 + 2];
+        if outCh == 4  dst[3] = c.TRNSAlpha[idx];
+    } else if ct == 0 {
+        rawV := pngSampleFromRow(row, x, bd);
+        dst[0] = pngScaleTo8(rawV, bd);
+        if outCh == 2  dst[1] = ifx rawV == c.TRNSGray then 0 else 255;
+    } else if ct == 2 {
+        r := pngSampleFromRow(row, x * 3, bd);
+        g := pngSampleFromRow(row, x * 3 + 1, bd);
+        b := pngSampleFromRow(row, x * 3 + 2, bd);
+        dst[0] = pngScaleTo8(r, bd);
+        dst[1] = pngScaleTo8(g, bd);
+        dst[2] = pngScaleTo8(b, bd);
+        if outCh == 4 {
+            dst[3] = ifx (r == c.TRNSR && g == c.TRNSG && b == c.TRNSB) then 0 else 255;
+        }
+    } else if ct == 4 {
+        dst[0] = pngScaleTo8(pngSampleFromRow(row, x * 2, bd), bd);
+        dst[1] = pngScaleTo8(pngSampleFromRow(row, x * 2 + 1, bd), bd);
+    } else {
+        dst[0] = pngScaleTo8(pngSampleFromRow(row, x * 4, bd), bd);
+        dst[1] = pngScaleTo8(pngSampleFromRow(row, x * 4 + 1, bd), bd);
+        dst[2] = pngScaleTo8(pngSampleFromRow(row, x * 4 + 2, bd), bd);
+        dst[3] = pngScaleTo8(pngSampleFromRow(row, x * 4 + 3, bd), bd);
+    }
+}
+
+pngWritePixel16 :: (c: *PNGDecodedChunks, row: [] u8, x: s64, dst: *u16, outCh: s32) {
+    ct := c.Header.ColorType;
+    bd := c.Header.BitDepth;
+    if ct == 3 {
+        idx := cast(s32) pngSampleFromRow(row, x, bd);
+        if idx >= c.PalCount  idx = 0;
+        r := cast(u16) c.Palette[idx * 3];
+        g := cast(u16) c.Palette[idx * 3 + 1];
+        b := cast(u16) c.Palette[idx * 3 + 2];
+        dst[0] = (r << 8) | r;
+        dst[1] = (g << 8) | g;
+        dst[2] = (b << 8) | b;
+        if outCh == 4 {
+            a := cast(u16) c.TRNSAlpha[idx];
+            dst[3] = (a << 8) | a;
+        }
+    } else if ct == 0 {
+        rawV := pngSampleFromRow(row, x, bd);
+        dst[0] = pngScaleTo16(rawV, bd);
+        if outCh == 2  dst[1] = ifx rawV == c.TRNSGray then 0 else 65535;
+    } else if ct == 2 {
+        r := pngSampleFromRow(row, x * 3, bd);
+        g := pngSampleFromRow(row, x * 3 + 1, bd);
+        b := pngSampleFromRow(row, x * 3 + 2, bd);
+        dst[0] = pngScaleTo16(r, bd);
+        dst[1] = pngScaleTo16(g, bd);
+        dst[2] = pngScaleTo16(b, bd);
+        if outCh == 4 {
+            dst[3] = ifx (r == c.TRNSR && g == c.TRNSG && b == c.TRNSB) then 0 else 65535;
+        }
+    } else if ct == 4 {
+        dst[0] = pngScaleTo16(pngSampleFromRow(row, x * 2, bd), bd);
+        dst[1] = pngScaleTo16(pngSampleFromRow(row, x * 2 + 1, bd), bd);
+    } else {
+        dst[0] = pngScaleTo16(pngSampleFromRow(row, x * 4, bd), bd);
+        dst[1] = pngScaleTo16(pngSampleFromRow(row, x * 4 + 1, bd), bd);
+        dst[2] = pngScaleTo16(pngSampleFromRow(row, x * 4 + 2, bd), bd);
+        dst[3] = pngScaleTo16(pngSampleFromRow(row, x * 4 + 3, bd), bd);
+    }
+}
+
+#scope_export
+
+pngTest :: (data: [] u8) -> bool {
+    if data.Count < 8  return false;
+    for i: 0..<8 {
+        if data[i] != PNG_SIG[i]  return false;
+    }
+    return true;
+}
+
+pngInfo :: (data: [] u8) -> ImageInfo, Error {
+    hdr, err := pngParseIHDR(data);
+    if err != .None  return .{}, err;
+
+    // Scan chunks lightly to see if tRNS adds an alpha channel.
+    hasTRNS := false;
+    pos: s64 = 8;
+    for pos + 12 <= data.Count {
+        chunkLen := cast(s64) readU32BE(data, pos);
+        chunkType := readU32BE(data, pos + 4);
+        pos += 8;
+        if chunkLen < 0 || pos + chunkLen + 4 > data.Count  break;
+        if chunkType == PNG_TRNS {
+            hasTRNS = true;
+            break;
+        }
+        if chunkType == PNG_IDAT || chunkType == PNG_IEND  break;
+        pos += chunkLen + 4;
+    }
+
+    ch: s32 = 4;
+    if hdr.ColorType == 0       ch = ifx hasTRNS then 2 else 1;
+    else if hdr.ColorType == 2  ch = ifx hasTRNS then 4 else 3;
+    else if hdr.ColorType == 3  ch = ifx hasTRNS then 4 else 3;
+    else if hdr.ColorType == 4  ch = 2;
+
+    return .{
+        Width = hdr.Width,
+        Height = hdr.Height,
+        Channels = ch,
+        BitDepth = ifx hdr.BitDepth == 16 then 16 else 8,
+        Format = .PNG,
+        IsHDR = false,
+    }, .None;
+}
+
+pngDecode8 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    chunks, err := pngParseChunks(data, options);
+    if err != .None  return .{}, err;
+    defer arrayFree(*chunks.IDAT);
+
+    hdr := chunks.Header;
+    bitsPerPixel := pngRawChannels(hdr.ColorType) * cast(s32) hdr.BitDepth;
+    rowBytes := (cast(s64) hdr.Width * cast(s64) bitsPerPixel + 7) / 8;
+    expected := cast(s64) hdr.Height * (rowBytes + 1);
+
+    raw, zerr := zlibDecompress(chunks.IDAT.Data[0..<chunks.IDAT.Count], expected, HEAP);
+    if zerr != .None  return .{}, zerr;
+    defer free(raw.Data, raw.Count, HEAP);
+
+    outCh := pngOutChannels(*chunks);
+    outSize := cast(s64) hdr.Width * cast(s64) hdr.Height * cast(s64) outCh;
+    out := newArray(outSize, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    if hdr.Interlace == 0 {
+        unfiltered := newArray(cast(s64) hdr.Height * rowBytes, u8, HEAP);
+        if unfiltered.Data == null {
+            free(out.Data, out.Count, allocator);
+            return .{}, .OutOfMemory;
+        }
+        defer free(unfiltered.Data, unfiltered.Count, HEAP);
+
+        uerr := pngUnfilter(raw, unfiltered, hdr.Width, hdr.Height, bitsPerPixel);
+        if uerr != .None {
+            free(out.Data, out.Count, allocator);
+            return .{}, uerr;
+        }
+
+        for y: 0..<cast(s64) hdr.Height {
+            row := unfiltered[y * rowBytes..<(y + 1) * rowBytes];
+            for x: 0..<cast(s64) hdr.Width {
+                dstOff := (y * cast(s64) hdr.Width + x) * cast(s64) outCh;
+                pngWritePixel8(*chunks, row, x, out.Data + dstOff, outCh);
+            }
+        }
+    } else {
+        rawPos: s64 = 0;
+        for pass: 0..<7 {
+            pw := (hdr.Width - ADAM7_X_ORIGIN[pass] + ADAM7_X_STEP[pass] - 1) / ADAM7_X_STEP[pass];
+            ph := (hdr.Height - ADAM7_Y_ORIGIN[pass] + ADAM7_Y_STEP[pass] - 1) / ADAM7_Y_STEP[pass];
+            if pw <= 0 || ph <= 0  continue;
+
+            pRowBytes := (cast(s64) pw * cast(s64) bitsPerPixel + 7) / 8;
+            pRawBytes := cast(s64) ph * (pRowBytes + 1);
+            if rawPos + pRawBytes > raw.Count {
+                free(out.Data, out.Count, allocator);
+                return .{}, .CorruptData;
+            }
+
+            pUnf := newArray(cast(s64) ph * pRowBytes, u8, HEAP);
+            if pUnf.Data == null {
+                free(out.Data, out.Count, allocator);
+                return .{}, .OutOfMemory;
+            }
+            uerr := pngUnfilter(raw[rawPos..<rawPos + pRawBytes], pUnf, pw, ph, bitsPerPixel);
+            rawPos += pRawBytes;
+            if uerr != .None {
+                free(pUnf.Data, pUnf.Count, HEAP);
+                free(out.Data, out.Count, allocator);
+                return .{}, uerr;
+            }
+
+            for py: 0..<cast(s64) ph {
+                row := pUnf[py * pRowBytes..<(py + 1) * pRowBytes];
+                dy := cast(s64) ADAM7_Y_ORIGIN[pass] + py * cast(s64) ADAM7_Y_STEP[pass];
+                for px: 0..<cast(s64) pw {
+                    dx := cast(s64) ADAM7_X_ORIGIN[pass] + px * cast(s64) ADAM7_X_STEP[pass];
+                    dstOff := (dy * cast(s64) hdr.Width + dx) * cast(s64) outCh;
+                    pngWritePixel8(*chunks, row, px, out.Data + dstOff, outCh);
+                }
+            }
+            free(pUnf.Data, pUnf.Count, HEAP);
+        }
+    }
+
+    return .{ Width = hdr.Width, Height = hdr.Height, Channels = outCh, Data = out }, .None;
+}
+
+pngDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image16, Error {
+    chunks, err := pngParseChunks(data, options);
+    if err != .None  return .{}, err;
+    defer arrayFree(*chunks.IDAT);
+
+    hdr := chunks.Header;
+    bitsPerPixel := pngRawChannels(hdr.ColorType) * cast(s32) hdr.BitDepth;
+    rowBytes := (cast(s64) hdr.Width * cast(s64) bitsPerPixel + 7) / 8;
+    expected := cast(s64) hdr.Height * (rowBytes + 1);
+
+    raw, zerr := zlibDecompress(chunks.IDAT.Data[0..<chunks.IDAT.Count], expected, HEAP);
+    if zerr != .None  return .{}, zerr;
+    defer free(raw.Data, raw.Count, HEAP);
+
+    outCh := pngOutChannels(*chunks);
+    outElems := cast(s64) hdr.Width * cast(s64) hdr.Height * cast(s64) outCh;
+    out := newArray(outElems, u16, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    if hdr.Interlace == 0 {
+        unfiltered := newArray(cast(s64) hdr.Height * rowBytes, u8, HEAP);
+        if unfiltered.Data == null {
+            free(out.Data, out.Count * sizeOf(u16), allocator);
+            return .{}, .OutOfMemory;
+        }
+        defer free(unfiltered.Data, unfiltered.Count, HEAP);
+
+        uerr := pngUnfilter(raw, unfiltered, hdr.Width, hdr.Height, bitsPerPixel);
+        if uerr != .None {
+            free(out.Data, out.Count * sizeOf(u16), allocator);
+            return .{}, uerr;
+        }
+
+        for y: 0..<cast(s64) hdr.Height {
+            row := unfiltered[y * rowBytes..<(y + 1) * rowBytes];
+            for x: 0..<cast(s64) hdr.Width {
+                dstOff := (y * cast(s64) hdr.Width + x) * cast(s64) outCh;
+                pngWritePixel16(*chunks, row, x, out.Data + dstOff, outCh);
+            }
+        }
+    } else {
+        rawPos: s64 = 0;
+        for pass: 0..<7 {
+            pw := (hdr.Width - ADAM7_X_ORIGIN[pass] + ADAM7_X_STEP[pass] - 1) / ADAM7_X_STEP[pass];
+            ph := (hdr.Height - ADAM7_Y_ORIGIN[pass] + ADAM7_Y_STEP[pass] - 1) / ADAM7_Y_STEP[pass];
+            if pw <= 0 || ph <= 0  continue;
+
+            pRowBytes := (cast(s64) pw * cast(s64) bitsPerPixel + 7) / 8;
+            pRawBytes := cast(s64) ph * (pRowBytes + 1);
+            if rawPos + pRawBytes > raw.Count {
+                free(out.Data, out.Count * sizeOf(u16), allocator);
+                return .{}, .CorruptData;
+            }
+
+            pUnf := newArray(cast(s64) ph * pRowBytes, u8, HEAP);
+            if pUnf.Data == null {
+                free(out.Data, out.Count * sizeOf(u16), allocator);
+                return .{}, .OutOfMemory;
+            }
+            uerr := pngUnfilter(raw[rawPos..<rawPos + pRawBytes], pUnf, pw, ph, bitsPerPixel);
+            rawPos += pRawBytes;
+            if uerr != .None {
+                free(pUnf.Data, pUnf.Count, HEAP);
+                free(out.Data, out.Count * sizeOf(u16), allocator);
+                return .{}, uerr;
+            }
+
+            for py: 0..<cast(s64) ph {
+                row := pUnf[py * pRowBytes..<(py + 1) * pRowBytes];
+                dy := cast(s64) ADAM7_Y_ORIGIN[pass] + py * cast(s64) ADAM7_Y_STEP[pass];
+                for px: 0..<cast(s64) pw {
+                    dx := cast(s64) ADAM7_X_ORIGIN[pass] + px * cast(s64) ADAM7_X_STEP[pass];
+                    dstOff := (dy * cast(s64) hdr.Width + dx) * cast(s64) outCh;
+                    pngWritePixel16(*chunks, row, px, out.Data + dstOff, outCh);
+                }
+            }
+            free(pUnf.Data, pUnf.Count, HEAP);
+        }
+    }
+
+    return .{ Width = hdr.Width, Height = hdr.Height, Channels = outCh, Data = out }, .None;
+}

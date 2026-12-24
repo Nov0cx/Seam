@@ -1,0 +1,636 @@
+// Image module: decodes and encodes common image formats (zlib license, see LICENSE-ZLIB).
+//
+// Supported decoders: PNG, JPEG (baseline and progressive), BMP, TGA, GIF (static and animated),
+// PNM (PBM, PGM, PPM, PAM), QOI and Radiance HDR.
+// Supported encoders: PNG, BMP, TGA and QOI.
+//
+//     Image :: #import "Image";
+//     FS    :: #import "FileSystem"(impl = "OS");
+//
+//     img, err := Image.loadFile(FS, "texture.png", 4);
+//     if err != .None  return;
+//     defer Image.freeImage(*img);
+
+#import "Core";
+Math :: #import "Math";
+FileSystem :: #interface "FileSystem";
+
+#load "deflate.sm";
+#load "png.sm";
+#load "jpeg.sm";
+#load "bmp.sm";
+#load "tga.sm";
+#load "gif.sm";
+#load "pnm.sm";
+#load "qoi.sm";
+#load "hdr.sm";
+#load "write.sm";
+
+Format :: enum u8 {
+    Unknown;
+    PNG;
+    JPEG;
+    BMP;
+    TGA;
+    GIF;
+    PNM;
+    QOI;
+    HDR;
+}
+
+Error :: enum u8 {
+    None;
+    UnsupportedFormat;
+    InvalidHeader;
+    CorruptData;
+    UnsupportedFeature;
+    TooLarge;
+    OutOfMemory;
+    FileError;
+}
+
+ImageInfo :: struct {
+    Width:    s32;
+    Height:   s32;
+    Channels: s32;      // 1 = Gray, 2 = GrayAlpha, 3 = RGB, 4 = RGBA
+    BitDepth: s32;      // 8, 16, or 32 (HDR)
+    Format:   Format;
+    IsHDR:    bool;
+}
+
+LoadOptions :: struct {
+    FlipVertically: bool;
+    MaxWidth:       s32 = 16384;
+    MaxHeight:      s32 = 16384;
+    LDRToHDRGamma:  f32 = 2.2;
+    LDRToHDRScale:  f32 = 1.0;
+    HDRToLDRGamma:  f32 = 2.2;
+    HDRToLDRScale:  f32 = 1.0;
+}
+
+Image :: struct {
+    Width:          s32;
+    Height:         s32;
+    Channels:       s32;
+    SourceChannels: s32;
+    Format:         Format;
+    Data:           [] u8;
+    Allocator:      Allocator;
+}
+
+Image16 :: struct {
+    Width:          s32;
+    Height:         s32;
+    Channels:       s32;
+    SourceChannels: s32;
+    Format:         Format;
+    Data:           [] u16;
+    Allocator:      Allocator;
+}
+
+ImageF32 :: struct {
+    Width:          s32;
+    Height:         s32;
+    Channels:       s32;
+    SourceChannels: s32;
+    Format:         Format;
+    Data:           [] f32;
+    Allocator:      Allocator;
+}
+
+GIFFrame :: struct {
+    Data:    [] u8;
+    DelayMs: s32;
+}
+
+GIFAnimation :: struct {
+    Width:     s32;
+    Height:    s32;
+    Channels:  s32;
+    LoopCount: s32;
+    Frames:    [] GIFFrame;
+    Allocator: Allocator;
+}
+
+detectFormat :: (data: [] u8) -> Format {
+    if pngTest(data)   return .PNG;
+    if jpegTest(data)  return .JPEG;
+    if gifTest(data)   return .GIF;
+    if bmpTest(data)   return .BMP;
+    if qoiTest(data)   return .QOI;
+    if hdrTest(data)   return .HDR;
+    if pnmTest(data)   return .PNM;
+    if tgaTest(data)   return .TGA;
+    return .Unknown;
+}
+
+info :: (data: [] u8) -> ImageInfo, Error {
+    fmt := detectFormat(data);
+    if fmt == {
+        case .PNG;   return pngInfo(data);
+        case .JPEG;  return jpegInfo(data);
+        case .BMP;   return bmpInfo(data);
+        case .TGA;   return tgaInfo(data);
+        case .GIF;   return gifInfo(data);
+        case .PNM;   return pnmInfo(data);
+        case .QOI;   return qoiInfo(data);
+        case .HDR;   return hdrInfo(data);
+        case;        return .{}, .UnsupportedFormat;
+    }
+}
+
+infoFile :: ($FS: FileSystem, path: string) -> ImageInfo, Error {
+    raw, fsErr := FS.readEntireFile(path, HEAP);
+    if fsErr != .None  return .{}, .FileError;
+    defer free(raw.Data, raw.Count, HEAP);
+    return info(raw);
+}
+
+load :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image, Error {
+    if desiredChannels < 0 || desiredChannels > 4  return .{}, .UnsupportedFeature;
+
+    fmt := detectFormat(data);
+    img: Image;
+    err: Error;
+    if fmt == {
+        case .PNG;   img, err = pngDecode8(data, options, allocator);
+        case .JPEG;  img, err = jpegDecode(data, options, allocator);
+        case .BMP;   img, err = bmpDecode(data, options, allocator);
+        case .TGA;   img, err = tgaDecode(data, options, allocator);
+        case .GIF;   img, err = gifDecodeFirst(data, options, allocator);
+        case .PNM;   img, err = pnmDecode8(data, options, allocator);
+        case .QOI;   img, err = qoiDecode(data, options, allocator);
+        case .HDR;
+            fimg, ferr := hdrDecode(data, options, HEAP);
+            if ferr != .None  return .{}, ferr;
+            defer freeImage(*fimg);
+            img, err = hdrToLDR(fimg, options, allocator);
+        case;
+            return .{}, .UnsupportedFormat;
+    }
+    if err != .None  return .{}, err;
+
+    img.Format = fmt;
+    img.SourceChannels = img.Channels;
+    img.Allocator = allocator;
+
+    if desiredChannels != 0 && desiredChannels != img.Channels {
+        converted, convErr := convertChannels(img.Data, img.Width, img.Height, img.Channels, desiredChannels, allocator);
+        free(img.Data.Data, img.Data.Count, allocator);
+        if convErr != .None  return .{}, convErr;
+        img.Data = converted;
+        img.Channels = desiredChannels;
+    }
+
+    if options.FlipVertically {
+        flipVertically(img.Data, img.Width, img.Height, img.Channels);
+    }
+    return img, .None;
+}
+
+loadFile :: ($FS: FileSystem, path: string, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image, Error {
+    raw, fsErr := FS.readEntireFile(path, HEAP);
+    if fsErr != .None  return .{}, .FileError;
+    defer free(raw.Data, raw.Count, HEAP);
+    return load(raw, desiredChannels, options, allocator);
+}
+
+load16 :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image16, Error {
+    if desiredChannels < 0 || desiredChannels > 4  return .{}, .UnsupportedFeature;
+
+    fmt := detectFormat(data);
+    img: Image16;
+    err: Error;
+    if fmt == .PNG {
+        img, err = pngDecode16(data, options, allocator);
+    } else if fmt == .PNM {
+        img, err = pnmDecode16(data, options, allocator);
+    } else {
+        ldr, lerr := load(data, desiredChannels, .{
+            FlipVertically = false,
+            MaxWidth = options.MaxWidth,
+            MaxHeight = options.MaxHeight,
+            HDRToLDRGamma = options.HDRToLDRGamma,
+            HDRToLDRScale = options.HDRToLDRScale,
+        }, HEAP);
+        if lerr != .None  return .{}, lerr;
+        defer freeImage(*ldr);
+
+        count := ldr.Data.Count;
+        out := newArray(count, u16, allocator);
+        if out.Data == null && count > 0  return .{}, .OutOfMemory;
+        for i: 0..<count {
+            v := cast(u16) ldr.Data[i];
+            out[i] = (v << 8) | v;
+        }
+        img = .{
+            Width = ldr.Width,
+            Height = ldr.Height,
+            Channels = ldr.Channels,
+            SourceChannels = ldr.SourceChannels,
+            Format = ldr.Format,
+            Data = out,
+            Allocator = allocator,
+        };
+        if options.FlipVertically  flipVertically(img.Data, img.Width, img.Height, img.Channels);
+        return img, .None;
+    }
+    if err != .None  return .{}, err;
+
+    img.Format = fmt;
+    img.SourceChannels = img.Channels;
+    img.Allocator = allocator;
+
+    if desiredChannels != 0 && desiredChannels != img.Channels {
+        converted, convErr := convertChannels16(img.Data, img.Width, img.Height, img.Channels, desiredChannels, allocator);
+        free(img.Data.Data, img.Data.Count * sizeOf(u16), allocator);
+        if convErr != .None  return .{}, convErr;
+        img.Data = converted;
+        img.Channels = desiredChannels;
+    }
+
+    if options.FlipVertically {
+        flipVertically(img.Data, img.Width, img.Height, img.Channels);
+    }
+    return img, .None;
+}
+
+loadFile16 :: ($FS: FileSystem, path: string, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> Image16, Error {
+    raw, fsErr := FS.readEntireFile(path, HEAP);
+    if fsErr != .None  return .{}, .FileError;
+    defer free(raw.Data, raw.Count, HEAP);
+    return load16(raw, desiredChannels, options, allocator);
+}
+
+loadF32 :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> ImageF32, Error {
+    if desiredChannels < 0 || desiredChannels > 4  return .{}, .UnsupportedFeature;
+
+    fmt := detectFormat(data);
+    img: ImageF32;
+    err: Error;
+    if fmt == .HDR {
+        img, err = hdrDecode(data, options, allocator);
+        if err != .None  return .{}, err;
+        img.Format = .HDR;
+        img.SourceChannels = img.Channels;
+        img.Allocator = allocator;
+        if desiredChannels != 0 && desiredChannels != img.Channels {
+            converted, convErr := convertChannelsF32(img.Data, img.Width, img.Height, img.Channels, desiredChannels, allocator);
+            free(img.Data.Data, img.Data.Count * sizeOf(f32), allocator);
+            if convErr != .None  return .{}, convErr;
+            img.Data = converted;
+            img.Channels = desiredChannels;
+        }
+        if options.FlipVertically  flipVertically(img.Data, img.Width, img.Height, img.Channels);
+        return img, .None;
+    }
+
+    ldr, lerr := load(data, desiredChannels, .{
+        FlipVertically = false,
+        MaxWidth = options.MaxWidth,
+        MaxHeight = options.MaxHeight,
+    }, HEAP);
+    if lerr != .None  return .{}, lerr;
+    defer freeImage(*ldr);
+
+    pixels := cast(s64) ldr.Width * cast(s64) ldr.Height;
+    ch := cast(s64) ldr.Channels;
+    out := newArray(pixels * ch, f32, allocator);
+    if out.Data == null && pixels * ch > 0  return .{}, .OutOfMemory;
+
+    hasAlpha := ch == 2 || ch == 4;
+    colorCh := ifx hasAlpha then ch - 1 else ch;
+    gamma := options.LDRToHDRGamma;
+    scale := options.LDRToHDRScale;
+    for p: 0..<pixels {
+        base := p * ch;
+        for c: 0..<colorCh {
+            v := cast(f32) ldr.Data[base + c] / 255.0;
+            out[base + c] = Math.pow(v, gamma) * scale;
+        }
+        if hasAlpha {
+            out[base + colorCh] = cast(f32) ldr.Data[base + colorCh] / 255.0;
+        }
+    }
+
+    img = .{
+        Width = ldr.Width,
+        Height = ldr.Height,
+        Channels = ldr.Channels,
+        SourceChannels = ldr.SourceChannels,
+        Format = ldr.Format,
+        Data = out,
+        Allocator = allocator,
+    };
+    if options.FlipVertically  flipVertically(img.Data, img.Width, img.Height, img.Channels);
+    return img, .None;
+}
+
+loadFileF32 :: ($FS: FileSystem, path: string, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> ImageF32, Error {
+    raw, fsErr := FS.readEntireFile(path, HEAP);
+    if fsErr != .None  return .{}, .FileError;
+    defer free(raw.Data, raw.Count, HEAP);
+    return loadF32(raw, desiredChannels, options, allocator);
+}
+
+loadGIF :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, allocator := context.Allocator) -> GIFAnimation, Error {
+    if desiredChannels < 0 || desiredChannels > 4  return .{}, .UnsupportedFeature;
+    if !gifTest(data)  return .{}, .UnsupportedFormat;
+    return gifDecodeAll(data, desiredChannels, options, allocator);
+}
+
+freeImage :: (img: *Image) {
+    if img == null  return;
+    if img.Data.Data != null {
+        free(img.Data.Data, img.Data.Count, img.Allocator);
+    }
+    img.* = .{};
+}
+
+freeImage :: (img: *Image16) {
+    if img == null  return;
+    if img.Data.Data != null {
+        free(img.Data.Data, img.Data.Count * sizeOf(u16), img.Allocator);
+    }
+    img.* = .{};
+}
+
+freeImage :: (img: *ImageF32) {
+    if img == null  return;
+    if img.Data.Data != null {
+        free(img.Data.Data, img.Data.Count * sizeOf(f32), img.Allocator);
+    }
+    img.* = .{};
+}
+
+freeGIF :: (anim: *GIFAnimation) {
+    if anim == null  return;
+    for i: 0..<anim.Frames.Count {
+        f := anim.Frames[i];
+        if f.Data.Data != null  free(f.Data.Data, f.Data.Count, anim.Allocator);
+    }
+    if anim.Frames.Data != null {
+        free(anim.Frames.Data, anim.Frames.Count * sizeOf(GIFFrame), anim.Allocator);
+    }
+    anim.* = .{};
+}
+
+flipVertically :: (data: [] u8, width: s32, height: s32, channels: s32) {
+    if width <= 0 || height <= 1 || channels <= 0  return;
+    rowBytes := cast(s64) width * cast(s64) channels;
+    half := cast(s64) height / 2;
+    for y: 0..<half {
+        top := y * rowBytes;
+        bot := (cast(s64) height - 1 - y) * rowBytes;
+        for x: 0..<rowBytes {
+            tmp := data[top + x];
+            data[top + x] = data[bot + x];
+            data[bot + x] = tmp;
+        }
+    }
+}
+
+flipVertically :: (data: [] u16, width: s32, height: s32, channels: s32) {
+    if width <= 0 || height <= 1 || channels <= 0  return;
+    rowElems := cast(s64) width * cast(s64) channels;
+    half := cast(s64) height / 2;
+    for y: 0..<half {
+        top := y * rowElems;
+        bot := (cast(s64) height - 1 - y) * rowElems;
+        for x: 0..<rowElems {
+            tmp := data[top + x];
+            data[top + x] = data[bot + x];
+            data[bot + x] = tmp;
+        }
+    }
+}
+
+flipVertically :: (data: [] f32, width: s32, height: s32, channels: s32) {
+    if width <= 0 || height <= 1 || channels <= 0  return;
+    rowElems := cast(s64) width * cast(s64) channels;
+    half := cast(s64) height / 2;
+    for y: 0..<half {
+        top := y * rowElems;
+        bot := (cast(s64) height - 1 - y) * rowElems;
+        for x: 0..<rowElems {
+            tmp := data[top + x];
+            data[top + x] = data[bot + x];
+            data[bot + x] = tmp;
+        }
+    }
+}
+
+convertChannels :: (src: [] u8, width: s32, height: s32, srcChannels: s32, dstChannels: s32, allocator := context.Allocator) -> [] u8, Error {
+    if width <= 0 || height <= 0 || srcChannels < 1 || srcChannels > 4 || dstChannels < 1 || dstChannels > 4 {
+        return .{}, .InvalidHeader;
+    }
+    pixels := cast(s64) width * cast(s64) height;
+    out := newArray(pixels * cast(s64) dstChannels, u8, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    if srcChannels == dstChannels {
+        copyBytes(out.Data, src.Data, out.Count);
+        return out, .None;
+    }
+
+    sc := cast(s64) srcChannels;
+    dc := cast(s64) dstChannels;
+    for p: 0..<pixels {
+        si := p * sc;
+        di := p * dc;
+        r: u8;
+        g: u8;
+        b: u8;
+        a: u8 = 255;
+        if srcChannels == 1 {
+            r = src[si]; g = r; b = r;
+        } else if srcChannels == 2 {
+            r = src[si]; g = r; b = r; a = src[si + 1];
+        } else if srcChannels == 3 {
+            r = src[si]; g = src[si + 1]; b = src[si + 2];
+        } else {
+            r = src[si]; g = src[si + 1]; b = src[si + 2]; a = src[si + 3];
+        }
+
+        if dstChannels == 1 {
+            out[di] = computeLuma8(r, g, b);
+        } else if dstChannels == 2 {
+            out[di] = computeLuma8(r, g, b);
+            out[di + 1] = a;
+        } else if dstChannels == 3 {
+            out[di] = r; out[di + 1] = g; out[di + 2] = b;
+        } else {
+            out[di] = r; out[di + 1] = g; out[di + 2] = b; out[di + 3] = a;
+        }
+    }
+    return out, .None;
+}
+
+#scope_file
+
+// ITU-R BT.601 luma, matching stb_image: (77*R + 150*G + 29*B) >> 8.
+computeLuma8 :: (r: u8, g: u8, b: u8) -> u8 #force_inline {
+    return cast(u8) ((cast(u32) r * 77 + cast(u32) g * 150 + cast(u32) b * 29) >> 8);
+}
+
+computeLuma16 :: (r: u16, g: u16, b: u16) -> u16 #force_inline {
+    return cast(u16) ((cast(u32) r * 77 + cast(u32) g * 150 + cast(u32) b * 29) >> 8);
+}
+
+computeLumaF32 :: (r: f32, g: f32, b: f32) -> f32 #force_inline {
+    return r * 0.299 + g * 0.587 + b * 0.114;
+}
+
+convertChannels16 :: (src: [] u16, width: s32, height: s32, srcChannels: s32, dstChannels: s32, allocator: Allocator) -> [] u16, Error {
+    pixels := cast(s64) width * cast(s64) height;
+    out := newArray(pixels * cast(s64) dstChannels, u16, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    sc := cast(s64) srcChannels;
+    dc := cast(s64) dstChannels;
+    for p: 0..<pixels {
+        si := p * sc;
+        di := p * dc;
+        r: u16;
+        g: u16;
+        b: u16;
+        a: u16 = 65535;
+        if srcChannels == 1 {
+            r = src[si]; g = r; b = r;
+        } else if srcChannels == 2 {
+            r = src[si]; g = r; b = r; a = src[si + 1];
+        } else if srcChannels == 3 {
+            r = src[si]; g = src[si + 1]; b = src[si + 2];
+        } else {
+            r = src[si]; g = src[si + 1]; b = src[si + 2]; a = src[si + 3];
+        }
+
+        if dstChannels == 1 {
+            out[di] = computeLuma16(r, g, b);
+        } else if dstChannels == 2 {
+            out[di] = computeLuma16(r, g, b);
+            out[di + 1] = a;
+        } else if dstChannels == 3 {
+            out[di] = r; out[di + 1] = g; out[di + 2] = b;
+        } else {
+            out[di] = r; out[di + 1] = g; out[di + 2] = b; out[di + 3] = a;
+        }
+    }
+    return out, .None;
+}
+
+convertChannelsF32 :: (src: [] f32, width: s32, height: s32, srcChannels: s32, dstChannels: s32, allocator: Allocator) -> [] f32, Error {
+    pixels := cast(s64) width * cast(s64) height;
+    out := newArray(pixels * cast(s64) dstChannels, f32, allocator);
+    if out.Data == null  return .{}, .OutOfMemory;
+
+    sc := cast(s64) srcChannels;
+    dc := cast(s64) dstChannels;
+    for p: 0..<pixels {
+        si := p * sc;
+        di := p * dc;
+        r: f32;
+        g: f32;
+        b: f32;
+        a: f32 = 1.0;
+        if srcChannels == 1 {
+            r = src[si]; g = r; b = r;
+        } else if srcChannels == 2 {
+            r = src[si]; g = r; b = r; a = src[si + 1];
+        } else if srcChannels == 3 {
+            r = src[si]; g = src[si + 1]; b = src[si + 2];
+        } else {
+            r = src[si]; g = src[si + 1]; b = src[si + 2]; a = src[si + 3];
+        }
+
+        if dstChannels == 1 {
+            out[di] = computeLumaF32(r, g, b);
+        } else if dstChannels == 2 {
+            out[di] = computeLumaF32(r, g, b);
+            out[di + 1] = a;
+        } else if dstChannels == 3 {
+            out[di] = r; out[di + 1] = g; out[di + 2] = b;
+        } else {
+            out[di] = r; out[di + 1] = g; out[di + 2] = b; out[di + 3] = a;
+        }
+    }
+    return out, .None;
+}
+
+hdrToLDR :: (fimg: ImageF32, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    count := fimg.Data.Count;
+    out := newArray(count, u8, allocator);
+    if out.Data == null && count > 0  return .{}, .OutOfMemory;
+
+    invGamma := 1.0 / options.HDRToLDRGamma;
+    scale := options.HDRToLDRScale;
+    pixels := cast(s64) fimg.Width * cast(s64) fimg.Height;
+    ch := cast(s64) fimg.Channels;
+    hasAlpha := ch == 2 || ch == 4;
+    colorCh := ifx hasAlpha then ch - 1 else ch;
+
+    for p: 0..<pixels {
+        base := p * ch;
+        for c: 0..<colorCh {
+            v := fimg.Data[base + c] * scale;
+            if v < 0.0  v = 0.0;
+            mapped := Math.pow(v, invGamma) * 255.0 + 0.5;
+            if mapped < 0.0    mapped = 0.0;
+            if mapped > 255.0  mapped = 255.0;
+            out[base + c] = cast(u8) mapped;
+        }
+        if hasAlpha {
+            a := fimg.Data[base + colorCh] * 255.0 + 0.5;
+            if a < 0.0    a = 0.0;
+            if a > 255.0  a = 255.0;
+            out[base + colorCh] = cast(u8) a;
+        }
+    }
+    return .{
+        Width = fimg.Width,
+        Height = fimg.Height,
+        Channels = fimg.Channels,
+        Data = out,
+    }, .None;
+}
+
+// Shared byte-reading helpers for all decoders.
+#scope_export
+
+checkDimensions :: (w: s32, h: s32, options: LoadOptions) -> Error {
+    if w <= 0 || h <= 0  return .InvalidHeader;
+    if options.MaxWidth > 0 && w > options.MaxWidth    return .TooLarge;
+    if options.MaxHeight > 0 && h > options.MaxHeight  return .TooLarge;
+    if cast(s64) w * cast(s64) h > 268_435_456  return .TooLarge;
+    return .None;
+}
+
+readU16BE :: (data: [] u8, off: s64) -> u16 #force_inline {
+    return (cast(u16) data[off] << 8) | cast(u16) data[off + 1];
+}
+
+readU32BE :: (data: [] u8, off: s64) -> u32 #force_inline {
+    return (cast(u32) data[off] << 24) |
+           (cast(u32) data[off + 1] << 16) |
+           (cast(u32) data[off + 2] << 8) |
+           cast(u32) data[off + 3];
+}
+
+readU16LE :: (data: [] u8, off: s64) -> u16 #force_inline {
+    return cast(u16) data[off] | (cast(u16) data[off + 1] << 8);
+}
+
+readS16LE :: (data: [] u8, off: s64) -> s16 #force_inline {
+    return cast(s16) readU16LE(data, off);
+}
+
+readU32LE :: (data: [] u8, off: s64) -> u32 #force_inline {
+    return cast(u32) data[off] |
+           (cast(u32) data[off + 1] << 8) |
+           (cast(u32) data[off + 2] << 16) |
+           (cast(u32) data[off + 3] << 24);
+}
+
+readS32LE :: (data: [] u8, off: s64) -> s32 #force_inline {
+    return cast(s32) readU32LE(data, off);
+}
