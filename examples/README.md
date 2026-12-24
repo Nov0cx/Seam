@@ -151,6 +151,7 @@ seam build examples/10_build/Build.sm - test
 | `math.sm` | Vectors, matrices, quaternions |
 | `command_line.sm` | The arguments of the process, command-line parsing from a struct |
 | `files.sm` | The FileSystem module |
+| `ini.sm` | The INI module: read and write configuration text |
 | `time_random_process.sm` | Clock, Random, Process |
 | `network.sm` | TCP with the Net module, on the OS and in memory |
 | `window.sm` | Low-level OS window with event iteration and pixel blit |

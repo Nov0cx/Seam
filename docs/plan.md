@@ -541,7 +541,8 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
 - [x] `Strings` (zlib): search, compare, trim, `cut`, `split` and `splitLines` iteration, `join`, `repeat`, `replaceAll`, ASCII case, integer parsing; `Utf8` moved into `Strings`; the compiler uses it instead of its own string helpers
 - [ ] Image loading library (like `stb_image`)
 - [ ] 3D object loader for `obj`, `gltf`, `glb`, `fbx`
-- [ ] Format parsers (`json`, `ini`, `xml`)
+- [ ] Format parsers (`json`, `xml`)
+  - [x] `INI` (zlib): `for INI.entries(text)` with sections, comments, quoted texts and an error for each bad line; `find`, `parseBool`, `writeSection` and `writePair`; test `tests/run/ini.sm`, example `examples/14_modules/ini.sm`
 - [ ] Data-only font format (with a tool to convert `ttf` into this format)
 - [ ] Vulkan, DirectX, Metal bindings
   - [x] Standard module `modules/Vulkan` (full Vulkan 1.4.350 C API + Vulkan Video bindings generated from Khronos `vk.xml` and `video.xml` by `tools/gen_vulkan/main.sm`, cross-platform dynamic loader `loadLibrary` / `loadGlobalProcs` / `loadInstanceProcs` / `loadDeviceProcs`, default `sType` values, `#c_layout` bitfields, 32/64-bit `enum_flags`), test `tests/run/vulkan.sm`, example `examples/14_modules/vulkan.sm`

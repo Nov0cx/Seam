@@ -1,0 +1,218 @@
+// INI module: reads and writes INI text (zlib license, see LICENSE-ZLIB).
+//
+//     INI :: #import "INI";
+//
+//     for INI.entries(text)  print("% % %\n", it.Section, it.Key, it.Value);
+//
+// Format:
+//   [section]              the entries before the first section have the section ""
+//   key = value            spaces around the key and the value are not part of them
+//   ; or #                 a comment, at the start of a line
+//   "  text;\n"            quotes keep spaces; in quotes, \n \r \t \\ \" are escapes
+//
+// A text without quotes has no escapes and no comments after it, so a path such as C:\new is safe.
+// A section, a key and a value can each have quotes. The writer adds them when they are necessary.
+
+#import "Core";
+Str :: #import "Strings";
+
+Error :: enum u8 {
+    None;
+    NoEquals;       // the line is not a section, an entry or a comment
+    BadSection;     // no ']' at the end
+    BadQuote;       // no '"' at the end, or an unknown escape
+}
+
+Entry :: struct {
+    Section: string;
+    Key:     string;
+    Value:   string;
+    Line:    s64;       // from 1
+    Error:   Error;     // then Value is the text of the line, and Key is empty
+}
+
+EntryIter :: struct {
+    Lines:     Str.LineIter;
+    Section:   string;
+    Line:      s64;
+    Allocator: Allocator;
+}
+
+// The entries of `text` in sequence, and one entry for each line with an error. The strings are
+// slices of `text`. Only a quoted text with an escape is allocated.
+entries :: (text: string, allocator := context.Allocator) -> EntryIter {
+    return .{ Lines = Str.splitLines(Str.trimPrefix(text, "\xEF\xBB\xBF")), Allocator = allocator };
+}
+
+entryNext :: (it: *EntryIter) -> entry: Entry, ok: bool {
+    for true {
+        raw, more := Str.lineNext(*it.Lines);
+        if !more  break;
+        it.Line += 1;
+        line := Str.trimSpace(raw);
+        if line.Count == 0 || line[0] == #char ";" || line[0] == #char "#"  continue;
+
+        bad := Entry.{ Section = it.Section, Value = line, Line = it.Line };
+        if line[0] == #char "[" {
+            if line[line.Count - 1] != #char "]" {
+                bad.Error = .BadSection;
+                return bad, true;
+            }
+            name, ok := unquote(line[1..<line.Count - 1], it.Allocator);
+            if !ok {
+                bad.Error = .BadQuote;
+                return bad, true;
+            }
+            it.Section = name;
+            continue;
+        }
+
+        at := equalsAt(line);
+        if at < 0 {
+            bad.Error = .NoEquals;
+            return bad, true;
+        }
+        key, okKey := unquote(line[0..<at], it.Allocator);
+        value, okValue := unquote(line[at + 1..<line.Count], it.Allocator);
+        if !okKey || !okValue {
+            bad.Error = .BadQuote;
+            return bad, true;
+        }
+        return .{ Section = it.Section, Key = key, Value = value, Line = it.Line }, true;
+    }
+    none: Entry;
+    return none, false;
+}
+
+forExpansion :: (list: EntryIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "INI.entries supports only forward iteration by value";
+    iter := list;
+    index: s64 = 0;
+    for true {
+        entry, ok := entryNext(*iter);
+        if !ok  break;
+        `it := entry;
+        `itIndex := index;
+        index += 1;
+        #insert body;
+    }
+}
+
+// The last value of a key, so a later line overrides an earlier one.
+find :: (text: string, section: string, key: string, allocator := context.Allocator) -> value: string, ok: bool {
+    value := "";
+    found := false;
+    for entries(text, allocator) {
+        if it.Error != .None || it.Section != section || it.Key != key  continue;
+        value = it.Value;
+        found = true;
+    }
+    return value, found;
+}
+
+// "true", "yes", "on" and "1", or "false", "no", "off" and "0".
+parseBool :: (text: string) -> value: bool, ok: bool {
+    if text == "true" || text == "yes" || text == "on" || text == "1"    return true, true;
+    if text == "false" || text == "no" || text == "off" || text == "0"  return false, true;
+    return false, false;
+}
+
+// Starts a section. Write the entries without a section first.
+//
+//     INI.writeSection(*b, "window");
+//     INI.writePair(*b, "title", "Seam");
+writeSection :: (b: *StringBuilder, name: string) {
+    if builderLength(b) > 0  builderAppend(b, "\n");
+    builderAppend(b, "[");
+    writeText(b, name, "");
+    builderAppend(b, "]\n");
+}
+
+// Adds one entry to the last section.
+writePair :: (b: *StringBuilder, key: string, value: string) {
+    writeText(b, key, "=;#[");
+    builderAppend(b, " = ");
+    writeText(b, value, "");
+    builderAppend(b, "\n");
+}
+
+#scope_file
+
+QUOTE     :: cast(u8) #char "\"";
+BACKSLASH :: cast(u8) #char "\\";
+
+// The first '=' that is not in quotes.
+equalsAt :: (line: string) -> s64 {
+    i: s64 = 0;
+    if line[0] == QUOTE {
+        i = 1;
+        for i < line.Count && line[i] != QUOTE  i += ifx line[i] == BACKSLASH then 2 else 1;
+    }
+    for i < line.Count {
+        if line[i] == #char "="  return i;
+        i += 1;
+    }
+    return -1;
+}
+
+unquote :: (text: string, allocator: Allocator) -> string, bool {
+    s := Str.trimSpace(text);
+    if s.Count == 0 || s[0] != QUOTE  return s, true;
+
+    // The end quote is the last byte, and the only one without a '\'.
+    escapes: s64 = 0;
+    i: s64 = 1;
+    for i < s.Count && s[i] != QUOTE {
+        if s[i] == BACKSLASH {
+            escapes += 1;
+            i += 1;
+        }
+        i += 1;
+    }
+    if i != s.Count - 1  return "", false;
+    inner := s[1..<i];
+    if escapes == 0  return inner, true;
+
+    out := newArray(inner.Count - escapes, u8, allocator);
+    n: s64 = 0;
+    i = 0;
+    for i < inner.Count {
+        c := inner[i];
+        i += 1;
+        if c == BACKSLASH {
+            c = inner[i];
+            i += 1;
+            if c == #char "n"       c = 10;
+            else if c == #char "r"  c = 13;
+            else if c == #char "t"  c = 9;
+            else if c != QUOTE && c != BACKSLASH {
+                free(out.Data, out.Count, allocator);
+                return "", false;
+            }
+        }
+        out[n] = c;
+        n += 1;
+    }
+    return cast(string) out, true;
+}
+
+// `special` has the bytes that also need quotes.
+writeText :: (b: *StringBuilder, s: string, special: string) {
+    plain := Str.trimSpace(s).Count == s.Count && (s.Count == 0 || s[0] != QUOTE);
+    for i: 0..<s.Count  if s[i] == 10 || s[i] == 13 || Str.contains(special, s[i])  plain = false;
+    if plain {
+        builderAppend(b, s);
+        return;
+    }
+    builderAppend(b, "\"");
+    for i: 0..<s.Count {
+        c := s[i];
+        if c == 10              builderAppend(b, "\\n");
+        else if c == 13         builderAppend(b, "\\r");
+        else if c == 9          builderAppend(b, "\\t");
+        else if c == QUOTE      builderAppend(b, "\\\"");
+        else if c == BACKSLASH  builderAppend(b, "\\\\");
+        else                    builderAppendByte(b, c);
+    }
+    builderAppend(b, "\"");
+}
