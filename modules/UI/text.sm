@@ -1,0 +1,480 @@
+// UI: text.sm (zlib license, see LICENSE-ZLIB).
+//
+// Line breaks, runs and caret positions. The host measures runs (and shapes them in its renderer);
+// a cache keeps the lines of each text for Config.TextCacheFrames frames. All sizes are pixels.
+//
+// A line becomes runs in visual order: a run ends at a tab stop, at the edge of a span and where
+// the direction of the script changes.
+
+// A part of a text with its own color or font.
+TextSpan :: struct {
+    Start, End: s64;        // bytes
+    Color:      Color;      // zero keeps the color of the node
+    Font:       FontID;     // 0 keeps the font of the node
+}
+
+TextStyle :: struct {
+    Font:       FontID;
+    Size:       f32;
+    Spacing:    f32;
+    LineHeight: f32;        // factor on Size, 0 takes the metrics
+    Tab:        f32;
+    TabOrigin:  f32;
+    Wrap:       TextWrap;
+}
+
+TextLine :: struct {
+    Start, End: s64;
+    Width:      f32;
+    Last:       bool;       // the last line of a paragraph: not justified
+    Cut:        bool;       // the text goes on: an ellipsis follows
+}
+
+TextEntry :: struct {
+    LastFrame: u64;
+    Lines:     [..] TextLine;
+    Width:     f32;
+    Height:    f32;
+    LineH:     f32;
+    Baseline:  f32;         // from the top of a line
+}
+
+TextRun :: struct {
+    Start, End:  s64;
+    X:           f32;       // from the left of the line
+    Width:       f32;
+    Color:       Color;
+    Font:        FontID;
+    RightToLeft: bool;
+}
+
+ELLIPSIS :: "…";
+
+runWidth :: (font: FontID, size: f32, text: string, spacing: f32 = 0) -> f32 {
+    if text.Count == 0  return 0;
+    ui := context.UI;
+    ui.TextMeasures += 1;
+    if ui.Host.MeasureRun != null  return ui.Host.MeasureRun(font, size, text, spacing, ui.Host.UserData);
+    return cast(f32) Str.codepointCount(text) * (GLYPH_W * size / LINE_H + spacing);
+}
+
+metricsOf :: (font: FontID, size: f32) -> FontMetrics {
+    ui := context.UI;
+    if ui.Host.FontMetrics != null  return ui.Host.FontMetrics(font, size, ui.Host.UserData);
+    return .{ Ascent = 0.78 * size, Descent = -0.22 * size };
+}
+
+// The size of a text in units, with the font of the current node.
+measureText :: (text: string, size: f32 = 0, font: FontID = 0) -> Vec2 {
+    e := textLayout(text, .{ Font = font, Size = ifx size > 0 then size else LINE_H, Wrap = .None }, 0);
+    return .{ e.Width, e.Height };
+}
+
+nodeTextStyle :: (n: *Node) -> TextStyle {
+    c := *n.Computed;
+    size := c.FontSize * n.Zoom;
+    if context.UI.Config.TextScale > 0  size *= context.UI.Config.TextScale;
+    return .{
+        Font = c.Font, Size = size, Spacing = c.LetterSpacing * n.Zoom, LineHeight = c.LineHeight,
+        Tab = c.TabSize * n.Zoom, TabOrigin = c.TabOrigin * n.Zoom, Wrap = c.TextWrap
+    };
+}
+
+// The lines of `text` in `maxWidth` pixels, 0 for no limit.
+textLayout :: (text: string, style: TextStyle, maxWidth: f32) -> *TextEntry {
+    ui := context.UI;
+    key := hashString(FNV_OFFSET, text);
+    key = hashU64(key, cast(u64) style.Font << 32 | cast(u64) floatBits(style.Size));
+    key = hashU64(key, cast(u64) floatBits(style.Spacing) << 32 | cast(u64) floatBits(style.LineHeight));
+    key = hashU64(key, cast(u64) floatBits(style.Tab) << 32 | cast(u64) floatBits(style.TabOrigin));
+    key = hashU64(key, cast(u64) floatBits(maxWidth) << 32 | cast(u64) style.Wrap);
+
+    slot := Table.getPtr(ui.TextCache, key);
+    if slot != null {
+        slot.*.LastFrame = ui.FrameIndex;
+        ui.TextHits += 1;
+        return slot.*;
+    }
+    ui.TextMisses += 1;
+    e := heapNew(TextEntry);
+    e.LastFrame = ui.FrameIndex;
+    e.Lines.Allocator = ui.Heap;
+    m := metricsOf(style.Font, style.Size);
+    ink := m.Ascent - m.Descent;
+    e.LineH = ifx style.LineHeight > 0 then style.Size * style.LineHeight else ink + m.LineGap;
+    e.Baseline = (e.LineH - ink) * 0.5 + m.Ascent;
+
+    start: s64 = 0;
+    for start <= text.Count {
+        rest := text[start..<text.Count];
+        nl := Str.indexOf(rest, cast(u8) 10);
+        end := ifx nl >= 0 then start + nl else text.Count;
+        breakParagraph(e, text, start, end, style, maxWidth);
+        start = end + 1;
+        if nl < 0  break;
+    }
+    for e.Lines  e.Width = max(e.Width, it.Width);
+    e.Height = cast(f32) e.Lines.Count * e.LineH;
+    Table.set(ui.TextCache, key, e);
+    return e;
+}
+
+// Forgets all measurements: call it when the fonts change.
+uiClearTextCache :: (ui: *UIContext) { evictAll(ui, true); }
+
+evictText :: (ui: *UIContext) {
+    if ui.FrameIndex % 16 == 0  evictAll(ui, false);
+}
+
+// The runs of a line in visual order, in the frame arena. `extra` is the space that justified text
+// adds at each gap between words.
+lineRuns :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextLine, extra: f32 = 0) -> [] TextRun {
+    ui := context.UI;
+    out: [..] TextRun;
+    out.Allocator = ui.Frame;
+    part := text[line.Start..<line.End];
+    bidi := hasRightToLeft(part);
+    plain := spans.Count == 0 && !bidi && extra == 0 && (style.Tab <= 0 || Str.indexOf(part, cast(u8) 9) < 0);
+    if plain {
+        if part.Count > 0  arrayAdd(*out, .{ Start = line.Start, End = line.End, Width = line.Width, Font = style.Font });
+        return out;
+    }
+
+    base: u8 = ifx bidi then baseLevel(text, line.Start) else cast(u8) 0;
+    levels: [] u8;
+    if bidi  levels = bidiLevels(part, base);
+
+    // Split in logical order.
+    lv: [..] u8;
+    lv.Allocator = ui.Frame;
+    i := line.Start;
+    for i < line.End {
+        level := ifx bidi then levels[i - line.Start] else cast(u8) 0;
+        j := i;
+        if text[i] == 9 && style.Tab > 0 {
+            j = i + 1;
+        } else {
+            for j < line.End {
+                if text[j] == 9 && style.Tab > 0  break;
+                if bidi && levels[j - line.Start] != level  break;
+                if j > i && spanAt(spans, j) != spanAt(spans, i)  break;
+                j += 1;
+                if extra > 0 && text[j - 1] == 32 && (j >= line.End || text[j] != 32)  break;
+            }
+        }
+        r := TextRun.{ Start = i, End = j, Font = style.Font, RightToLeft = level % 2 == 1 };
+        s := spanAt(spans, i);
+        if s >= 0 {
+            r.Color = spans[s].Color;
+            if spans[s].Font != 0  r.Font = spans[s].Font;
+        }
+        if text[i] != 9 || style.Tab <= 0  r.Width = runWidth(r.Font, style.Size, text[i..<j], style.Spacing);
+        if extra > 0 && text[j - 1] == 32 && j < line.End  r.Width += extra;
+        arrayAdd(*out, r);
+        arrayAdd(*lv, level);
+        i = j;
+    }
+    if bidi  reorderRuns(out, lv);
+
+    x: f32 = 0;
+    for * out {
+        it.X = x;
+        if text[it.Start] == 9 && style.Tab > 0  it.Width = tabStop(x, style) - x;
+        x += it.Width;
+    }
+    return out;
+}
+
+// The x of the caret before byte `at` of the line.
+caretInLine :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextLine, at: s64) -> f32 {
+    x: f32 = 0;
+    for lineRuns(text, spans, style, line) {
+        if at >= it.Start && at <= it.End {
+            if at == it.End && !it.RightToLeft {
+                x = it.X + it.Width;
+                continue;
+            }
+            before := offsetInRun(it, style, text, at);
+            return ifx it.RightToLeft then it.X + it.Width - before else it.X + before;
+        }
+        if at > it.End  x = max(x, it.X + it.Width);
+    }
+    return x;
+}
+
+// The byte whose caret is nearest to `x` in the line.
+offsetInLine :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextLine, x: f32) -> s64 {
+    runs := lineRuns(text, spans, style, line);
+    if runs.Count == 0  return line.Start;
+    hit := runs[0];
+    for runs  if x >= it.X  hit = it;
+    local := clamp(x - hit.X, 0.0, hit.Width);
+    if hit.RightToLeft  local = hit.Width - local;
+    ui := context.UI;
+    part := text[hit.Start..<hit.End];
+    if ui.Host.IndexAt != null  return hit.Start + ui.Host.IndexAt(hit.Font, style.Size, part, style.Spacing, local, ui.Host.UserData);
+    // Search the codepoint on whose left or right half the position is.
+    lo: s64 = 0;
+    prev: f32 = 0;
+    for lo < part.Count {
+        next := lo + max(cast(s64) 1, Str.sequenceLength(part[lo]));
+        w := ifx part[lo] == 9 && style.Tab > 0 then hit.Width else runWidth(hit.Font, style.Size, part[0..<min(next, part.Count)], style.Spacing);
+        if local < (prev + w) * 0.5  break;
+        prev = w;
+        lo = next;
+    }
+    return hit.Start + min(lo, part.Count);
+}
+
+// Right-to-left scripts: Hebrew, Arabic, Syriac, Thaana, NKo and their presentation forms.
+isRightToLeft :: (cp: u32) -> bool {
+    return (cp >= 0x0590 && cp <= 0x08FF) || (cp >= 0xFB1D && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) || (cp >= 0x10800 && cp <= 0x10FFF);
+}
+
+#scope_file
+
+evictAll :: (ui: *UIContext, all: bool) {
+    dead: [..] u64;
+    dead.Allocator = ui.Frame;
+    slot: s64 = 0;
+    for true {
+        key, e, found := Table.nextEntry(ui.TextCache, *slot);
+        if !found  break;
+        if all || e.*.LastFrame + ui.Config.TextCacheFrames < ui.FrameIndex {
+            arrayAdd(*dead, key);
+            arrayFree(*e.*.Lines);
+            free(e.*, sizeOf(TextEntry), ui.Heap);
+        }
+    }
+    for dead  Table.remove(ui.TextCache, it);
+}
+
+tabStop :: (x: f32, style: TextStyle) -> f32 {
+    return (floor((x + style.TabOrigin) / style.Tab + 0.001) + 1) * style.Tab - style.TabOrigin;
+}
+
+// Width of text with tab stops, from the start of a line.
+partWidth :: (text: string, style: TextStyle) -> f32 {
+    if style.Tab <= 0  return runWidth(style.Font, style.Size, text, style.Spacing);
+    x: f32 = 0;
+    start: s64 = 0;
+    for i: 0..<text.Count {
+        if text[i] != 9  continue;
+        x = tabStop(x + runWidth(style.Font, style.Size, text[start..<i], style.Spacing), style);
+        start = i + 1;
+    }
+    return x + runWidth(style.Font, style.Size, text[start..<text.Count], style.Spacing);
+}
+
+// The bytes of `text` that fit in `width`.
+fitBytes :: (text: string, style: TextStyle, width: f32) -> s64 {
+    lo: s64 = 0;
+    hi := text.Count;
+    for lo < hi {
+        mid := (lo + hi + 1) / 2;
+        for mid < hi && (text[mid] & 0xC0) == 0x80  mid += 1;
+        if partWidth(text[0..<mid], style) <= width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+            for hi > lo && (text[hi] & 0xC0) == 0x80  hi -= 1;
+        }
+    }
+    return lo;
+}
+
+// Chinese, Japanese and Korean text breaks between any two characters.
+breaksAnywhere :: (cp: u32) -> bool {
+    return (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x3FFFF);
+}
+
+// The end of the word at `at`, without the spaces after it.
+wordEnd :: (text: string, at: s64, end: s64) -> s64 {
+    i := at;
+    for i < end {
+        c := text[i];
+        if c == 32 || c == 9  break;
+        if c < 0x80 {
+            i += 1;
+            if c == #char "-" && i > at + 1  break;
+            continue;
+        }
+        cp, size, _ := Str.decodeAt(text, i);
+        if breaksAnywhere(cp)  return ifx i == at then i + size else i;
+        i += max(size, cast(s64) 1);
+    }
+    return i;
+}
+
+breakParagraph :: (e: *TextEntry, text: string, start: s64, end: s64, style: TextStyle, maxWidth: f32) {
+    limit := maxWidth + 0.02;
+    if maxWidth <= 0 || style.Wrap == .None {
+        arrayAdd(*e.Lines, .{ start, end, partWidth(text[start..<end], style), true, false });
+        return;
+    }
+    if style.Wrap == .Ellipsis {
+        w := partWidth(text[start..<end], style);
+        if w <= limit {
+            arrayAdd(*e.Lines, .{ start, end, w, true, false });
+            return;
+        }
+        dots := runWidth(style.Font, style.Size, ELLIPSIS, style.Spacing);
+        cut := start + fitBytes(text[start..<end], style, max(0.0, maxWidth - dots));
+        for cut > start && text[cut - 1] == 32  cut -= 1;
+        arrayAdd(*e.Lines, .{ start, cut, partWidth(text[start..<cut], style) + dots, true, true });
+        return;
+    }
+
+    line := start;
+    pen: f32 = 0;           // width of the words on the line with the spaces after them
+    lastEnd := start;       // end of the last word on the line
+    i := start;
+    for i < end {
+        stop := ifx style.Wrap == .Chars then end else wordEnd(text, i, end);
+        w := partWidth(text[i..<stop], style);
+        if pen + w > limit && i > line {
+            arrayAdd(*e.Lines, .{ line, lastEnd, partWidth(text[line..<lastEnd], style), false, false });
+            line = i;
+            pen = 0;
+        }
+        if w > limit {
+            // The word is longer than a line: break it between characters.
+            count := fitBytes(text[i..<stop], style, maxWidth);
+            if count == 0  count = min(stop - i, max(cast(s64) 1, Str.sequenceLength(text[i])));
+            if i + count < stop {
+                arrayAdd(*e.Lines, .{ line, i + count, partWidth(text[line..<i + count], style), false, false });
+                i += count;
+                line = i;
+                lastEnd = i;
+                pen = 0;
+                continue;
+            }
+        }
+        lastEnd = stop;
+        j := stop;
+        for j < end && (text[j] == 32 || text[j] == 9)  j += 1;
+        if style.Tab > 0  pen = partWidth(text[line..<j], style);
+        else              pen += w + runWidth(style.Font, style.Size, text[stop..<j], style.Spacing);
+        i = j;
+    }
+    // Spaces at the end of the paragraph stay on the last line, for the caret.
+    arrayAdd(*e.Lines, .{ line, end, partWidth(text[line..<end], style), true, false });
+}
+
+spanAt :: (spans: [] TextSpan, at: s64) -> s64 {
+    for s, i: spans  if at >= s.Start && at < s.End  return i;
+    return -1;
+}
+
+offsetInRun :: (r: TextRun, style: TextStyle, text: string, at: s64) -> f32 {
+    if at <= r.Start  return 0;
+    if at >= r.End    return r.Width;
+    ui := context.UI;
+    part := text[r.Start..<r.End];
+    if ui.Host.OffsetX != null  return ui.Host.OffsetX(r.Font, style.Size, part, style.Spacing, at - r.Start, ui.Host.UserData);
+    return runWidth(r.Font, style.Size, text[r.Start..<at], style.Spacing);
+}
+
+hasRightToLeft :: (s: string) -> bool {
+    i: s64 = 0;
+    for i < s.Count {
+        if s[i] < 0xD6 {
+            i += 1;
+            continue;
+        }
+        cp, size, _ := Str.decodeAt(s, i);
+        if isRightToLeft(cp)  return true;
+        i += max(size, cast(s64) 1);
+    }
+    return false;
+}
+
+isLetter :: (cp: u32) -> bool {
+    if cp < 0x80  return Str.isAlpha(cast(u8) cp);
+    return cp >= 0xC0;
+}
+
+// The direction of the first letter of the paragraph.
+baseLevel :: (text: string, at: s64) -> u8 {
+    i := at;
+    for i > 0 && text[i - 1] != 10  i -= 1;
+    for i < text.Count && text[i] != 10 {
+        cp, size, _ := Str.decodeAt(text, i);
+        if isRightToLeft(cp)  return 1;
+        if isLetter(cp)       return 0;
+        i += max(size, cast(s64) 1);
+    }
+    return ifx context.UI.Config.RightToLeft then cast(u8) 1 else cast(u8) 0;
+}
+
+// The embedding level of each byte: letters by their script, numbers after right-to-left text on
+// level 2, spaces and signs with their neighbours when both agree, else on the base level.
+// This is the part of the Unicode bidirectional algorithm without explicit direction characters.
+bidiLevels :: (s: string, base: u8) -> [] u8 {
+    NEUTRAL :: cast(u8) 255;
+    out := newArray(s.Count, u8, context.UI.Frame);
+    strong := base;
+    i: s64 = 0;
+    for i < s.Count {
+        cp, size, _ := Str.decodeAt(s, i);
+        count := min(max(size, cast(s64) 1), s.Count - i);
+        level := NEUTRAL;
+        if isRightToLeft(cp) {
+            strong = 1;
+            level = 1;
+        } else if cp >= 48 && cp <= 57 {
+            level = ifx strong == 1 || base == 1 then cast(u8) 2 else base;
+        } else if isLetter(cp) {
+            strong = ifx base == 1 then cast(u8) 2 else cast(u8) 0;
+            level = strong;
+        }
+        for k: 0..<count  out[i + k] = level;
+        i += count;
+    }
+    i = 0;
+    for i < s.Count {
+        if out[i] != NEUTRAL {
+            i += 1;
+            continue;
+        }
+        j := i;
+        for j < s.Count && out[j] == NEUTRAL  j += 1;
+        before := ifx i > 0 then out[i - 1] else base;
+        after  := ifx j < s.Count then out[j] else base;
+        level  := ifx before == after then before else base;
+        for k: i..<j  out[k] = level;
+        i = j;
+    }
+    return out;
+}
+
+reorderRuns :: (runs: [] TextRun, levels: [] u8) {
+    top: u8 = 0;
+    for levels  top = max(top, it);
+    level := cast(s64) top;
+    for level >= 1 {
+        i: s64 = 0;
+        for i < runs.Count {
+            if cast(s64) levels[i] < level {
+                i += 1;
+                continue;
+            }
+            j := i;
+            for j < runs.Count && cast(s64) levels[j] >= level  j += 1;
+            lo := i;
+            hi := j - 1;
+            for lo < hi {
+                r := runs[lo];
+                runs[lo] = runs[hi];
+                runs[hi] = r;
+                v := levels[lo];
+                levels[lo] = levels[hi];
+                levels[hi] = v;
+                lo += 1;
+                hi -= 1;
+            }
+            i = j;
+        }
+        level -= 1;
+    }
+}

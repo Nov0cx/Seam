@@ -1,0 +1,417 @@
+// UI: batch.sm (zlib license, see LICENSE-ZLIB).
+//
+// Turns a draw list into vertices, indices, shapes and draw calls for a GPU. One pipeline draws all
+// of it: each vertex has the index of a shape, and the fragment shader computes the distance to the
+// rounded rectangle of the shape. BATCH_VERTEX_GLSL and BATCH_FRAGMENT_GLSL are that pipeline for Vulkan.
+//
+//     batch: Batch;
+//     buildBatch(*batch, uiDrawList(*ui), drawGlyphs, *fonts);
+//     // copy Vertices, Indices, Shapes and Stops to buffers, then for each of batch.Calls:
+//     // bind Call.Texture, set the scissor to Call.Clip, push the constants, draw the indices.
+//
+// `GlyphProc` adds the quads of one text run with `batchGlyph`: the host owns the font atlas.
+// Colors are not premultiplied, in the space of the theme (sRGB).
+
+Vertex :: struct {
+    Pos:   Vec2;        // pixels
+    UV:    Vec2;
+    Color: u32;         // R in the low byte
+    Shape: u32;
+}
+
+ShapeKind :: enum u32 {
+    Solid;          // the color of the vertex
+    Rect;           // rounded rectangle
+    Border;
+    Shadow;
+    InsetShadow;
+    Image;          // rounded rectangle with a texture
+    Glyph;          // coverage in the red channel of the texture
+    GlyphSDF;       // distance in the red channel, 0.5 is the edge
+    GlyphColor;     // color texture, such as emoji
+}
+
+Shape :: struct {
+    Rect:      [4] f32;     // x, y, width, height
+    Radius:    [4] f32;     // top left, top right, bottom right, bottom left
+    Width:     [4] f32;     // border: left, top, right, bottom
+    Kind:      ShapeKind;
+    Gradient:  u32;         // GradientKind
+    FirstStop: u32;
+    StopCount: u32;
+    Angle:     f32;         // radians
+    Blur:      f32;
+    Unused:    [2] f32;
+}
+
+ShapeStop :: struct { Color: [4] f32; At: f32; Unused: [3] f32; }
+
+// Push constants of the pipeline.
+BatchConstants :: struct {
+    ClipRect:   [4] f32;
+    ClipRadius: [4] f32;
+    View:       [2] f32;    // pixels of the window
+}
+
+DrawCall :: struct {
+    Texture:    TextureID;
+    Clip:       Rect;       // whole pixels
+    ClipRect:   Rect;       // exact, with ClipRadius for rounded corners
+    ClipRadius: Corners;
+    FirstIndex: s64;
+    IndexCount: s64;
+    Custom:     *DrawCmd;   // the renderer calls Custom.Draw and draws no indices
+}
+
+GlyphProc :: #type (batch: *Batch, cmd: *DrawCmd, userData: *void);
+
+Batch :: struct {
+    Vertices: [..] Vertex;
+    Indices:  [..] u32;
+    Shapes:   [..] Shape;
+    Stops:    [..] ShapeStop;
+    Calls:    [..] DrawCall;
+    Clips:    [..] ClipEntry;
+}
+
+ClipEntry :: struct { Rect: Rect; Radius: Corners; }
+
+#assert sizeOf(Shape) == 80 && sizeOf(ShapeStop) == 32 && sizeOf(Vertex) == 24, "UI: the layout of the batch differs from the shaders";
+
+// Fills `batch` again. It keeps its memory between frames.
+buildBatch :: (batch: *Batch, list: [] DrawCmd, glyphs: GlyphProc = null, userData: *void = null) {
+    batch.Vertices.Count = 0;
+    batch.Indices.Count = 0;
+    batch.Shapes.Count = 0;
+    batch.Stops.Count = 0;
+    batch.Calls.Count = 0;
+    batch.Clips.Count = 0;
+    // Shape 0 is for lines and polygons.
+    arrayAdd(*batch.Shapes, .{ Kind = .Solid });
+    for * list {
+        if it.Kind == {
+            case .ClipPush; arrayAdd(*batch.Clips, .{ it.Rect, it.Radius });
+            case .ClipPop;  batch.Clips.Count -= 1;
+            case .Rect;     addBox(batch, it, .Rect, 1);
+            case .Border;   addBox(batch, it, .Border, 1);
+            case .Shadow;   addBox(batch, it, ifx it.Inset then ShapeKind.InsetShadow else ShapeKind.Shadow, ifx it.Inset then 1.0 else it.Blur + 1);
+            case .Image;    addBox(batch, it, .Image, 0);
+            case .Line;     addLine(batch, it);
+            case .Poly;     addPoly(batch, it.Points, packColor(it.Color));
+            case .Text;     if glyphs != null  glyphs(batch, it, userData);
+            case .Custom;
+                c := callFor(batch, 0);
+                if c.IndexCount > 0  c = newCall(batch, 0);
+                c.Custom = it;
+        }
+    }
+}
+
+freeBatch :: (batch: *Batch) {
+    arrayFree(*batch.Vertices);
+    arrayFree(*batch.Indices);
+    arrayFree(*batch.Shapes);
+    arrayFree(*batch.Stops);
+    arrayFree(*batch.Calls);
+    arrayFree(*batch.Clips);
+}
+
+// One glyph: its quad in pixels and in the atlas (0..1).
+batchGlyph :: (batch: *Batch, rect: Rect, uv: Rect, color: Color, texture: TextureID, kind: ShapeKind = .Glyph) {
+    last := batch.Shapes[batch.Shapes.Count - 1];
+    if last.Kind != kind  arrayAdd(*batch.Shapes, .{ Kind = kind });
+    addQuad(batch, rect, uv, packColor(color), batch.Shapes.Count - 1, texture);
+}
+
+packColor :: (c: Color) -> u32 {
+    r := cast(u32) round(clamp(c.R, 0.0, 1.0) * 255);
+    g := cast(u32) round(clamp(c.G, 0.0, 1.0) * 255);
+    b := cast(u32) round(clamp(c.B, 0.0, 1.0) * 255);
+    a := cast(u32) round(clamp(c.A, 0.0, 1.0) * 255);
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+constantsOf :: (call: DrawCall, viewW: f32, viewH: f32) -> BatchConstants {
+    r := call.ClipRect;
+    c := call.ClipRadius;
+    return .{
+        ClipRect = .[r.Pos[0], r.Pos[1], r.Size[0], r.Size[1]], ClipRadius = .[c.TopLeft, c.TopRight, c.BottomRight, c.BottomLeft], View = .[viewW, viewH]
+    };
+}
+
+BATCH_VERTEX_GLSL :: #string END
+#version 450
+layout(location = 0) in vec2 inPos;
+layout(location = 1) in vec2 inUV;
+layout(location = 2) in vec4 inColor;
+layout(location = 3) in uint inShape;
+layout(location = 0) out vec2 outPos;
+layout(location = 1) out vec2 outUV;
+layout(location = 2) out vec4 outColor;
+layout(location = 3) flat out uint outShape;
+layout(push_constant) uniform Constants { vec4 clipRect; vec4 clipRadius; vec2 view; } pc;
+
+void main() {
+    outPos = inPos;
+    outUV = inUV;
+    outColor = inColor;
+    outShape = inShape;
+    gl_Position = vec4(inPos / pc.view * 2.0 - 1.0, 0.0, 1.0);
+}
+END;
+
+BATCH_FRAGMENT_GLSL :: #string END
+#version 450
+struct Shape {
+    vec4 rect;
+    vec4 radius;
+    vec4 width;
+    uint kind, gradient, firstStop, stopCount;
+    float angle, blur, unused0, unused1;
+};
+struct Stop { vec4 color; float at, unused0, unused1, unused2; };
+
+layout(location = 0) in vec2 inPos;
+layout(location = 1) in vec2 inUV;
+layout(location = 2) in vec4 inColor;
+layout(location = 3) flat in uint inShape;
+layout(location = 0) out vec4 outColor;
+layout(std430, set = 0, binding = 0) readonly buffer Shapes { Shape shapes[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Stops { Stop stops[]; };
+layout(set = 1, binding = 0) uniform sampler2D image;
+layout(push_constant) uniform Constants { vec4 clipRect; vec4 clipRadius; vec2 view; } pc;
+
+float roundedBox(vec2 p, vec4 rect, vec4 radius) {
+    vec2 h = rect.zw * 0.5;
+    vec2 q = p - rect.xy - h;
+    float r = q.x < 0.0 ? (q.y < 0.0 ? radius.x : radius.w) : (q.y < 0.0 ? radius.y : radius.z);
+    r = min(r, min(h.x, h.y));
+    vec2 d = abs(q) - h + r;
+    return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - r;
+}
+
+vec4 gradientColor(Shape s, vec2 p) {
+    vec2 k = (p - s.rect.xy) / max(s.rect.zw, vec2(0.001));
+    if (s.gradient == 3u) {
+        vec4 top = mix(stops[s.firstStop].color, stops[s.firstStop + 1u].color, k.x);
+        vec4 bottom = mix(stops[s.firstStop + 3u].color, stops[s.firstStop + 2u].color, k.x);
+        return mix(top, bottom, k.y);
+    }
+    vec2 h = s.rect.zw * 0.5;
+    vec2 q = p - s.rect.xy - h;
+    vec2 dir = vec2(cos(s.angle), sin(s.angle));
+    float t = s.gradient == 1u ? dot(q, dir) / max(2.0 * dot(h, abs(dir)), 0.001) + 0.5 : length(q / max(h, vec2(0.001)));
+    vec4 c = stops[s.firstStop].color;
+    for (uint i = 1u; i < s.stopCount; i++) {
+        Stop a = stops[s.firstStop + i - 1u];
+        Stop b = stops[s.firstStop + i];
+        if (t >= a.at) c = mix(a.color, b.color, clamp((t - a.at) / max(b.at - a.at, 0.0001), 0.0, 1.0));
+    }
+    return c;
+}
+
+void main() {
+    Shape s = shapes[inShape];
+    vec4 color = inColor;
+    if (s.gradient != 0u) color *= gradientColor(s, inPos);
+    if (s.kind >= 1u && s.kind <= 5u) {
+        float d = roundedBox(inPos, s.rect, s.radius);
+        float cover = clamp(0.5 - d, 0.0, 1.0);
+        if (s.kind == 2u) {
+            vec4 inner = vec4(s.rect.xy + s.width.xy, max(s.rect.zw - s.width.xy - s.width.zw, vec2(0.0)));
+            vec4 r = max(s.radius - vec4(max(s.width.x, s.width.y), max(s.width.z, s.width.y), max(s.width.z, s.width.w), max(s.width.x, s.width.w)), vec4(0.0));
+            float hole = inner.z > 0.0 && inner.w > 0.0 ? clamp(0.5 - roundedBox(inPos, inner, r), 0.0, 1.0) : 0.0;
+            cover = max(cover - hole, 0.0);
+        } else if (s.kind == 3u) {
+            cover = 1.0 - smoothstep(-s.blur, s.blur + 0.001, d);
+        } else if (s.kind == 4u) {
+            cover *= smoothstep(-s.blur - 0.001, 0.0, d);
+        } else if (s.kind == 5u) {
+            color *= texture(image, inUV);
+        }
+        color.a *= cover;
+    } else if (s.kind == 6u) {
+        color.a *= texture(image, inUV).r;
+    } else if (s.kind == 7u) {
+        float v = texture(image, inUV).r;
+        float w = max(fwidth(v), 0.0001);
+        color.a *= clamp((v - 0.5) / w + 0.5, 0.0, 1.0);
+    } else if (s.kind == 8u) {
+        color = texture(image, inUV) * vec4(1.0, 1.0, 1.0, color.a);
+    }
+    if (pc.clipRadius != vec4(0.0)) color.a *= clamp(0.5 - roundedBox(inPos, pc.clipRect, pc.clipRadius), 0.0, 1.0);
+    outColor = color;
+}
+END;
+
+#scope_file
+
+currentClip :: (batch: *Batch) -> ClipEntry {
+    if batch.Clips.Count == 0  return .{ Rect = xywh(-1e5, -1e5, 2e5, 2e5) };
+    return batch.Clips[batch.Clips.Count - 1];
+}
+
+sameClip :: (c: *DrawCall, e: *ClipEntry) -> bool {
+    r := *e.Rect;
+    if c.ClipRect.Pos[0] != r.Pos[0] || c.ClipRect.Pos[1] != r.Pos[1] || c.ClipRect.Size[0] != r.Size[0] || c.ClipRect.Size[1] != r.Size[1]  return false;
+    a := *c.ClipRadius;
+    b := *e.Radius;
+    return a.TopLeft == b.TopLeft && a.TopRight == b.TopRight && a.BottomRight == b.BottomRight && a.BottomLeft == b.BottomLeft;
+}
+
+newCall :: (batch: *Batch, texture: TextureID) -> *DrawCall {
+    e := currentClip(batch);
+    r := e.Rect;
+    x0 := floor(r.Pos[0]);
+    y0 := floor(r.Pos[1]);
+    arrayAdd(*batch.Calls, .{
+        Texture = texture, ClipRect = r, ClipRadius = e.Radius, FirstIndex = batch.Indices.Count,
+        Clip = xywh(x0, y0, ceil(r.Pos[0] + r.Size[0]) - x0, ceil(r.Pos[1] + r.Size[1]) - y0)
+    });
+    return *batch.Calls[batch.Calls.Count - 1];
+}
+
+// A call without a texture takes the texture of the next shape, and shapes without one go into any call.
+callFor :: (batch: *Batch, texture: TextureID) -> *DrawCall {
+    if batch.Calls.Count > 0 {
+        c := *batch.Calls[batch.Calls.Count - 1];
+        e := currentClip(batch);
+        if c.Custom == null && sameClip(c, *e) && (texture == 0 || c.Texture == 0 || c.Texture == texture) {
+            if texture != 0  c.Texture = texture;
+            return c;
+        }
+    }
+    return newCall(batch, texture);
+}
+
+addVertex :: (batch: *Batch, x: f32, y: f32, color: u32) -> u32 {
+    arrayAdd(*batch.Vertices, .{ Pos = .{ x, y }, Color = color });
+    return cast(u32) (batch.Vertices.Count - 1);
+}
+
+addTriangle :: (batch: *Batch, call: *DrawCall, a: u32, b: u32, c: u32) {
+    arrayAdd(*batch.Indices, a);
+    arrayAdd(*batch.Indices, b);
+    arrayAdd(*batch.Indices, c);
+    call.IndexCount += 3;
+}
+
+addQuad :: (batch: *Batch, r: Rect, uv: Rect, color: u32, shape: s64, texture: TextureID) {
+    c := callFor(batch, texture);
+    first := cast(u32) batch.Vertices.Count;
+    for i: 0..<4 {
+        kx := cast(f32) (i & 1);
+        ky := cast(f32) (i >> 1);
+        arrayAdd(*batch.Vertices, .{
+            Pos = .{ r.Pos[0] + r.Size[0] * kx, r.Pos[1] + r.Size[1] * ky }, UV = .{ uv.Pos[0] + uv.Size[0] * kx, uv.Pos[1] + uv.Size[1] * ky },
+            Color = color, Shape = cast(u32) shape
+        });
+    }
+    addTriangle(batch, c, first, first + 1, first + 2);
+    addTriangle(batch, c, first + 1, first + 3, first + 2);
+}
+
+// `reach` is how far the quad is larger than the rectangle, for the smooth edge and the blur.
+addBox :: (batch: *Batch, cmd: *DrawCmd, kind: ShapeKind, reach: f32) {
+    if rectEmpty(cmd.Rect)  return;
+    r := cmd.Rect;
+    s := Shape.{
+        Kind = kind, Rect = .[r.Pos[0], r.Pos[1], r.Size[0], r.Size[1]],
+        Radius = .[cmd.Radius.TopLeft, cmd.Radius.TopRight, cmd.Radius.BottomRight, cmd.Radius.BottomLeft],
+        Width = .[cmd.Width.Left, cmd.Width.Top, cmd.Width.Right, cmd.Width.Bottom], Blur = cmd.Blur
+    };
+    g := *cmd.Gradient;
+    least: s64 = ifx g.Kind == .Corners then 4 else 1;
+    if kind == .Rect && g.Kind != .None && g.Stops.Count >= least {
+        s.Gradient = cast(u32) g.Kind;
+        s.FirstStop = cast(u32) batch.Stops.Count;
+        s.StopCount = cast(u32) g.Stops.Count;
+        s.Angle = g.Angle * PI / 180;
+        for g.Stops  arrayAdd(*batch.Stops, .{ Color = .[it.Color.R, it.Color.G, it.Color.B, it.Color.A], At = it.At });
+    }
+    arrayAdd(*batch.Shapes, s);
+    addQuad(batch, rectGrow(r, reach), cmd.UV, packColor(cmd.Color), batch.Shapes.Count - 1, ifx kind == .Image then cmd.Texture else 0);
+}
+
+direction :: (a: Vec2, b: Vec2) -> Vec2 {
+    d := Vec2.{ b[0] - a[0], b[1] - a[1] };
+    l := max(1e-6, hypot(d[0], d[1]));
+    return .{ d[0] / l, d[1] / l };
+}
+
+// A strip with four vertices for each point: the two outer ones have no coverage, for a smooth edge.
+addLine :: (batch: *Batch, cmd: *DrawCmd) {
+    p := cmd.Points;
+    count := p.Count;
+    if count < 2  return;
+    c := callFor(batch, 0);
+    half := max(0.5, cmd.Thickness * 0.5);
+    color := cmd.Color;
+    if cmd.Thickness < 1  color.A *= max(0.0, cmd.Thickness);
+    core := packColor(color);
+    edge := packColor(fade(color, 0));
+    first := cast(u32) batch.Vertices.Count;
+    inner := half - 0.5;
+    outer := half + 0.5;
+    for i: 0..<count {
+        prev := ifx i > 0 then i - 1 else (ifx cmd.Closed then count - 1 else 0);
+        next := ifx i < count - 1 then i + 1 else (ifx cmd.Closed then cast(s64) 0 else count - 1);
+        d0 := ifx prev != i then direction(p[prev], p[i]) else direction(p[i], p[next]);
+        d1 := ifx next != i then direction(p[i], p[next]) else d0;
+        // The normal of a joint, longer at a corner, at most four times.
+        n := Vec2.{ -(d0[1] + d1[1]), d0[0] + d1[0] };
+        l := hypot(n[0], n[1]);
+        if l < 1e-3 {
+            n = .{ -d1[1], d1[0] };
+        } else {
+            k := 1 / max(0.25, l * 0.5);
+            n = .{ n[0] / l * k, n[1] / l * k };
+        }
+        x := p[i][0];
+        y := p[i][1];
+        addVertex(batch, x + n[0] * outer, y + n[1] * outer, edge);
+        addVertex(batch, x + n[0] * inner, y + n[1] * inner, core);
+        addVertex(batch, x - n[0] * inner, y - n[1] * inner, core);
+        addVertex(batch, x - n[0] * outer, y - n[1] * outer, edge);
+    }
+    parts := ifx cmd.Closed then count else count - 1;
+    for i: 0..<parts {
+        a := first + cast(u32) (i * 4);
+        b := first + cast(u32) ((i + 1) % count * 4);
+        for k: cast(u32) 0..<3 {
+            addTriangle(batch, c, a + k, b + k, a + k + 1);
+            addTriangle(batch, c, a + k + 1, b + k, b + k + 1);
+        }
+    }
+}
+
+addPoly :: (batch: *Batch, p: [] Vec2, color: u32) {
+    if p.Count < 3  return;
+    c := callFor(batch, 0);
+    first := cast(u32) batch.Vertices.Count;
+    for p  addVertex(batch, it[0], it[1], color);
+    for i: 1..<p.Count - 1  addTriangle(batch, c, first, first + cast(u32) i, first + cast(u32) (i + 1));
+
+    // A border of one pixel that fades out.
+    turn: f32 = 0;
+    for i: 0..<p.Count {
+        a := p[i];
+        b := p[(i + 1) % p.Count];
+        turn += a[0] * b[1] - b[0] * a[1];
+    }
+    side: f32 = ifx turn > 0 then 1.0 else -1.0;
+    ring := cast(u32) batch.Vertices.Count;
+    for i: 0..<p.Count {
+        d0 := direction(p[(i + p.Count - 1) % p.Count], p[i]);
+        d1 := direction(p[i], p[(i + 1) % p.Count]);
+        n := Vec2.{ d0[1] + d1[1], -(d0[0] + d1[0]) };
+        l := max(0.5, hypot(n[0], n[1]));
+        addVertex(batch, p[i][0] + n[0] / l * side, p[i][1] + n[1] / l * side, color & 0xFFFFFF);
+    }
+    for i: 0..<p.Count {
+        j := cast(u32) ((i + 1) % p.Count);
+        k := cast(u32) i;
+        addTriangle(batch, c, first + k, ring + k, first + j);
+        addTriangle(batch, c, first + j, ring + k, ring + j);
+    }
+}

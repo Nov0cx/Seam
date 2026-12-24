@@ -1,0 +1,434 @@
+// UI: tree.sm (zlib license, see LICENSE-ZLIB).
+//
+// Elements, nodes, IDs and retained state. An Element is what the user code gives in a frame. A
+// Node is what the module keeps between frames.
+
+NodeFlags :: enum_flags u32 {
+    Clickable;
+    Draggable;
+    Focusable;
+    Hoverable;    // takes the pointer, but no clicks
+    Wheel;        // gets the wheel in its Signal, in place of a scroll area around it
+    Floating;     // out of the flow, over all nodes that do not float, sorted by Z
+    PassThrough;  // the node and the nodes inside never take the pointer
+    Disabled;     // blocks input of the node and the nodes inside
+    FocusScope;   // Tab stays inside
+    Group;        // gives GroupHover to the nodes inside when hovered
+    NoBars;       // no scrollbars
+    NoScroll;     // Absolute: does not move with the scroll offset of the parent
+    NoAnim;       // no transitions
+    KeepFocus;    // a press does not take the focus from another node
+    TextEditor;   // the node takes typed text
+    Persist;      // the settings keep the scroll offset
+}
+
+// One node of the user code. `using` gives the base properties: .{ W = px(80), Hover = .{ Bg = red } }.
+Element :: struct {
+    Key:          string;           // the ID in place of the text and the call location
+    Flags:        NodeFlags;
+    using Props:  Props;
+    GroupHover:   Props;            // merged over the base in this order while the state is on
+    Hover:        Props;
+    Focus:        Props;
+    FocusVisible: Props;
+    Active:       Props;
+    Checked:      Props;
+    Disabled:     Props;
+    Rules:        [] Rule;          // merged after the states
+    Transition:   Transition;
+    Enter:        Props;            // the start of the transitions of a new node
+    State:        StateFlags;       // states that the user code gives: Checked, Open
+    Text:         string;
+    Spans:        [] TextSpan;
+    Texture:      TextureID;
+    UV:           Rect;             // part of the texture in 0..1, zero means all
+    Tint:         Color;            // factor on the texture, zero means white
+    HitPad:       f32;              // units that the pointer area is larger on each side
+}
+
+StateBlock :: struct {
+    Next: *StateBlock;
+    Key:  u64;
+    Type: u64;                      // hash of the type name: valid after a hot reload
+    Size: s64;
+    Data: *void;
+    Free: StateFreeProc;
+}
+
+StateFreeProc :: #type (data: *void);
+
+Node :: struct {
+    ID:         u64;
+
+    // Tree of the current pass. Set again each time the node is touched.
+    Parent, First, Last, Next: *Node;
+    Flags:      NodeFlags;
+    Base:       Props;
+    Rules:      [] Rule;            // frame arena, as all slices and strings here
+    Transition: Transition;
+    Enter:      *Props;
+    Text:       string;
+    Spans:      [] TextSpan;
+    Texture:    TextureID;
+    UV:         Rect;
+    Tint:       Color;
+    HitPad:     f32;
+    PaintHead:  *PaintOp;
+    PaintTail:  *PaintOp;
+    View:       *View;              // the detached window, or null
+
+    // Kept between frames.
+    Computed:   Props;              // result of the cascade
+    State:      StateFlags;
+    Rect:       Rect;               // pixels, result of the last layout
+    ClipRect:   Rect;               // the visible part of the parents
+    Zoom:       f32;                // pixels for one unit in the node
+    OuterZoom:  f32;                // the same in the parent
+    Scroll:     Vec2;               // pixels
+    ScrollVel:  Vec2;
+    ScrollFrom: Vec2;               // of scrollTo
+    ScrollTo:   Vec2;
+    ScrollTime: f32;                // seconds of scrollTo that are left
+    States:     *StateBlock;
+    LastFrame:  u64;
+    LastPass:   u64;
+    FirstPass:  bool;               // made in this pass
+    DupCount:   s64;                // touches with the same base ID in this pass
+    NextFree:   *Node;
+    Location:   SourceCodeLocation;
+
+    // Layout.
+    Edge:       Edges;              // padding and border, pixels
+    Out:        Edges;              // margin, pixels
+    Want:       Vec2;               // size of the content with the edges
+    Content:    Vec2;               // extent of the children
+    Reflows:    bool;               // the height depends on the width
+    Shrinks:    bool;               // can be smaller than the content in a row
+    FitWidth:   f32;                // key and result of the last heightFor
+    FitHeight:  f32;
+    FitPass:    u64;
+}
+
+FNV_OFFSET :: 0xcbf29ce484222325;
+FNV_PRIME  :: 0x100000001b3;
+
+hashBytes :: (seed: u64, data: *u8, count: s64) -> u64 #no_bounds_check {
+    h := seed;
+    for i: 0..<count  h = (h ^ cast(u64) data[i]) * FNV_PRIME;
+    return h;
+}
+
+hashString :: (seed: u64, s: string) -> u64 { return hashBytes(seed, s.Data, s.Count); }
+
+hashU64 :: (h: u64, v: u64) -> u64 {
+    x := (h ^ v) * 0x9E3779B97F4A7C15;
+    x ^= x >> 32;
+    return x * 0xD6E8FEB86659FD93 ^ (x >> 29);
+}
+
+// A hash of the type name at compile time.
+typeKey :: ($T: Type) -> u64 {
+    KEY :: #run hashString(FNV_OFFSET, typeToString(T));
+    return KEY;
+}
+
+makeID :: (label: string, loc: SourceCodeLocation) -> u64 {
+    h := scopeHash();
+    h = hashString(h, label);
+    h = hashU64(h, cast(u64) (loc.LineNumber << 16 ^ loc.CharacterNumber));
+    return hashU64(h, cast(u64) loc.FullyPathedFilename.Count);
+}
+
+// The ID of `key` in the current node: it does not depend on the call location.
+makeKeyID :: (key: string) -> u64 { return hashString(scopeHash(), key); }
+
+keySeed :: (key: $K) -> u64 {
+    k := key;
+    #if K == string  return hashString(FNV_OFFSET, k);
+    else             return hashBytes(FNV_OFFSET, cast(*u8) *k, sizeOf(K));
+}
+
+pushSeed :: (seed: u64) {
+    ui := context.UI;
+    assert(ui.SeedDepth < MAX_DEPTH, "UI: key scopes nested deeper than MAX_DEPTH");
+    parent: u64 = ifx ui.SeedDepth > 0 then ui.Seeds[ui.SeedDepth - 1] else FNV_OFFSET;
+    ui.Seeds[ui.SeedDepth] = hashU64(parent, seed);
+    ui.SeedDepth += 1;
+}
+
+popSeed :: () { context.UI.SeedDepth -= 1; }
+
+// Finds or makes the node for `id` and appends it to the current node.
+touchNode :: (baseID: u64, el: Element, loc := #caller_location) -> *Node {
+    ui := context.UI;
+    id := baseID;
+    n := lookup(ui, id);
+    if n != null && n.LastPass == ui.PassSerial {
+        n.DupCount += 1;
+        id = hashU64(baseID, cast(u64) n.DupCount);
+        n = lookup(ui, id);
+    }
+    if n == null {
+        n = ui.FreeNodes;
+        if n != null {
+            ui.FreeNodes = n.NextFree;
+            n.* = .{};
+        } else {
+            n = heapNew(Node);
+        }
+        n.ID = id;
+        n.FirstPass = true;
+        Table.set(ui.Nodes, id, n);
+        ui.Created += 1;
+    } else {
+        n.FirstPass = false;
+    }
+
+    n.LastFrame = ui.FrameIndex;
+    n.LastPass  = ui.PassSerial;
+    n.DupCount  = 0;
+    n.Location  = loc;
+    n.First     = null;
+    n.Last      = null;
+    n.Next      = null;
+    n.PaintHead = null;
+    n.PaintTail = null;
+    n.View      = null;
+    n.Flags     = el.Flags;
+    if ui.DisabledDepth > 0  n.Flags |= .Disabled;
+    n.Base       = el.Props;
+    n.Transition = el.Transition;
+    n.Text       = frameString(el.Text);
+    n.Spans      = frameSlice(el.Spans);
+    n.Texture    = el.Texture;
+    n.UV         = el.UV;
+    n.Tint       = el.Tint;
+    n.HitPad     = el.HitPad;
+    if n.Base.BgGradient.Kind != .None  n.Base.BgGradient.Stops = frameSlice(n.Base.BgGradient.Stops);
+    copyRules(ui, n, *el);
+    n.Enter = null;
+    if n.FirstPass && !propsEmpty(*el.Enter) {
+        n.Enter = new(Props, ui.Frame);
+        n.Enter.* = el.Enter;
+    }
+
+    n.State = el.State;
+    if ui.HotID == id    n.State |= .Hover;
+    if ui.PressID[0] == id  n.State |= .Active;
+    if ui.FocusID == id {
+        n.State |= .Focus;
+        if ui.FocusVisible  n.State |= .FocusVisible;
+    }
+
+    n.Parent = ui.Current;
+    if n.Parent != null {
+        n.View = n.Parent.View;
+        if n.Parent.Last != null  n.Parent.Last.Next = n;
+        else                      n.Parent.First = n;
+        n.Parent.Last = n;
+    }
+    return n;
+}
+
+elementID :: (el: *Element, loc: SourceCodeLocation) -> u64 {
+    return ifx el.Key.Count > 0 then makeKeyID(el.Key) else makeID(el.Text, loc);
+}
+
+// A node without children.
+leaf :: (el: Element, loc := #caller_location) -> *Node {
+    e := el;
+    return touchNode(elementID(*e, loc), e, loc);
+}
+
+// Makes the node the current one until popNode.
+pushNode :: (el: Element, loc := #caller_location) -> *Node {
+    n := leaf(el, loc);
+    context.UI.Current = n;
+    return n;
+}
+
+popNode :: () {
+    ui := context.UI;
+    n := ui.Current;
+    assert(n != ui.Root, "UI: popNode without pushNode");
+    if n.Flags & .NoBars == 0 && (n.Base.OverflowX == .Scroll || n.Base.OverflowY == .Scroll)  scrollBars(n);
+    ui.Current = n.Parent;
+}
+
+// Writes each part of `src` that is set over `dst`: the override of a widget over its defaults.
+mergeElement :: (dst: *Element, src: *Element) {
+    if src.Key.Count > 0  dst.Key = src.Key;
+    dst.Flags |= src.Flags;
+    dst.State |= src.State;
+    mergeProps(*dst.Props, *src.Props);
+    if src.Clear != 0  dst.Clear |= src.Clear;
+    mergeProps(*dst.GroupHover, *src.GroupHover);
+    mergeProps(*dst.Hover, *src.Hover);
+    mergeProps(*dst.Focus, *src.Focus);
+    mergeProps(*dst.FocusVisible, *src.FocusVisible);
+    mergeProps(*dst.Active, *src.Active);
+    mergeProps(*dst.Checked, *src.Checked);
+    mergeProps(*dst.Disabled, *src.Disabled);
+    mergeProps(*dst.Enter, *src.Enter);
+    if src.Rules.Count > 0        dst.Rules = src.Rules;
+    if src.Transition.Props != 0  dst.Transition = src.Transition;
+    if src.Text.Count > 0         dst.Text = src.Text;
+    if src.Spans.Count > 0        dst.Spans = src.Spans;
+    if src.Texture != 0           dst.Texture = src.Texture;
+    if !rectEmpty(src.UV)         dst.UV = src.UV;
+    if src.Tint.A > 0             dst.Tint = src.Tint;
+    if src.HitPad != 0            dst.HitPad = src.HitPad;
+}
+
+findNode :: (id: u64) -> *Node {
+    if id == 0  return null;
+    return lookup(context.UI, id);
+}
+
+// True when `n` is the node `rootID` or inside it.
+isInSubtree :: (rootID: u64, n: *Node) -> bool {
+    p := n;
+    for p != null {
+        if p.ID == rootID  return true;
+        p = p.Parent;
+    }
+    return false;
+}
+
+NodeChildren :: struct { First: *Node; }
+
+children :: (n: *Node) -> NodeChildren #force_inline { return .{ n.First }; }
+
+forExpansion :: (c: NodeChildren, body: Code, flags: ForFlags) #expand #no_warnings("unused_param") {
+    __p := c.First;
+    __i: s64 = 0;
+    for __p != null {
+        `it := __p;
+        `itIndex := __i;
+        __p = __p.Next;
+        __i += 1;
+        #insert body;
+    }
+}
+
+// Retained state of the current node, made with `init` on the first call from `loc`. `free` runs
+// when the node is removed: give it when T owns memory.
+//
+//     open := uiState(bool, true);
+//     if button("Toggle")  open.* = !open.*;
+uiState :: ($T: Type, init: T, free: StateFreeProc = null, loc := #caller_location) -> *T {
+    key := hashU64(cast(u64) loc.LineNumber, cast(u64) loc.CharacterNumber);
+    data, fresh := stateOf(context.UI.Current, key, typeKey(T), sizeOf(T), free);
+    p := cast(*T) data;
+    if fresh  p.* = init;
+    return p;
+}
+
+// Retained state of `n` with one value for each type.
+nodeState :: (n: *Node, $T: Type, free: StateFreeProc = null) -> *T {
+    data, fresh := stateOf(n, 1, typeKey(T), sizeOf(T), free);
+    p := cast(*T) data;
+    if fresh {
+        value: T;
+        p.* = value;
+    }
+    return p;
+}
+
+pruneNodes :: (ui: *UIContext) {
+    dead: [..] u64;
+    dead.Allocator = ui.Frame;
+    slot: s64 = 0;
+    for true {
+        id, n, found := Table.nextEntry(ui.Nodes, *slot);
+        if !found  break;
+        if n.*.LastFrame + ui.Config.PruneAfter < ui.FrameIndex  arrayAdd(*dead, id);
+    }
+    for dead {
+        n := lookup(ui, it);
+        Table.remove(ui.Nodes, it);
+        forgetID(ui, it);
+        freeStates(ui, n);
+        n.NextFree = ui.FreeNodes;
+        ui.FreeNodes = n;
+    }
+}
+
+freeAllStates :: (ui: *UIContext) {
+    old := context.UI;
+    context.UI = ui;
+    defer context.UI = old;
+    slot: s64 = 0;
+    for true {
+        _, n, found := Table.nextEntry(ui.Nodes, *slot);
+        if !found  break;
+        freeStates(ui, n.*);
+    }
+}
+
+#scope_file
+
+lookup :: (ui: *UIContext, id: u64) -> *Node {
+    p := Table.getPtr(ui.Nodes, id);
+    return ifx p != null then p.* else null;
+}
+
+scopeHash :: () -> u64 {
+    ui := context.UI;
+    h: u64 = FNV_OFFSET;
+    if ui.Current != null  h = hashU64(h, ui.Current.ID);
+    if ui.SeedDepth > 0    h = hashU64(h, ui.Seeds[ui.SeedDepth - 1]);
+    return h;
+}
+
+copyRules :: (ui: *UIContext, n: *Node, el: *Element) {
+    found: [7] *Props;
+    on: [7] StateFlags;
+    count: s64 = 0;
+    parts  := (*Props).[*el.GroupHover, *el.Hover, *el.Focus, *el.FocusVisible, *el.Active, *el.Checked, *el.Disabled];
+    states := StateFlags.[.GroupHover, .Hover, .Focus, .FocusVisible, .Active, .Checked, .Disabled];
+    for p, i: parts {
+        if propsEmpty(p)  continue;
+        found[count] = p;
+        on[count] = states[i];
+        count += 1;
+    }
+    none: [] Rule;
+    n.Rules = none;
+    if count + el.Rules.Count == 0  return;
+    out := newArray(count + el.Rules.Count, Rule, ui.Frame);
+    for i: 0..<count  out[i] = .{ On = on[i], Props = found[i].* };
+    for r, i: el.Rules  out[count + i] = r;
+    n.Rules = out;
+}
+
+stateOf :: (n: *Node, key: u64, type: u64, size: s64, free: StateFreeProc) -> *void, bool {
+    s := n.States;
+    for s != null {
+        if s.Key == key && s.Type == type {
+            s.Free = free;
+            return s.Data, false;
+        }
+        s = s.Next;
+    }
+    heap := context.UI.Heap;
+    s = heapNew(StateBlock);
+    s.* = .{ Next = n.States, Key = key, Type = type, Size = max(size, 1), Free = free };
+    s.Data = alloc(s.Size, 16, heap);
+    n.States = s;
+    context.UI.StateCount += 1;
+    return s.Data, true;
+}
+
+freeStates :: (ui: *UIContext, n: *Node) {
+    s := n.States;
+    for s != null {
+        next := s.Next;
+        if s.Free != null  s.Free(s.Data);
+        free(s.Data, s.Size, ui.Heap);
+        heapFree(s);
+        ui.StateCount -= 1;
+        s = next;
+    }
+    n.States = null;
+}

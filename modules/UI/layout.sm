@@ -1,444 +1,491 @@
 // UI: layout.sm (zlib license, see LICENSE-ZLIB).
 //
-// Flexbox layout (measure bottom-up, place top-down) and paint-order draw emission.
-// Axis index 0 is X, 1 is Y. The result stays in Node.Rect and UIContext.PaintOrder
-// for the hit tests of the next frame.
+// Flexbox in pixels. `measureNode` gives the size of the content from the leaves to the root.
+// `placeNode` gives the rectangles from the root to the leaves: it shares the free space of each
+// line, then makes the text fit the width and takes the new height.
 
-ChildIter :: struct { First: *Node; }
-
-children :: (n: *Node) -> ChildIter #force_inline { return .{ n.First }; }
-
-// for children(n) { ... }: `it` is the child, `itIndex` its position.
-forExpansion :: (c: ChildIter, body: Code, flags: ForFlags) #expand {
-    __n := c.First;
-    __i: s64 = 0;
-    for __n != null {
-        `it      := __n;
-        `itIndex := __i;
-        __n = __n.Next;
-        __i += 1;
-        #insert body;
-    }
+layoutTree :: (ui: *UIContext) {
+    root := ui.Root;
+    view := xywh(0, 0, ui.Input.ViewW, ui.Input.ViewH);
+    measureNode(ui, root);
+    placeNode(ui, root, view, root);
 }
 
-nodePadEdges :: (n: *Node) -> Edges #force_inline {
-    e := n.Style.PadEdges;
-    if e.Left != 0 || e.Top != 0 || e.Right != 0 || e.Bottom != 0  return e;
-    p := n.Style.Padding;
-    return .{ p, p, p, p };
+isRow :: (n: *Node) -> bool #force_inline { return n.Computed.Dir == .Row || n.Computed.Dir == .RowReverse; }
+
+isFixed :: (n: *Node) -> bool #force_inline { return n.Computed.Position == .Fixed || n.Flags & .Floating != 0; }
+
+// The window of the node in pixels: the main window or a detached one.
+viewRect :: (ui: *UIContext, n: *Node) -> Rect {
+    if n.View != null  return .{ .{ 0, 0 }, n.View.Rect.Size };
+    return xywh(0, 0, ui.Input.ViewW, ui.Input.ViewH);
 }
 
-measureText :: (ui: *UIContext, text: string, fontSize: f32) -> [2] f32 {
-    fs := ifx fontSize > 0 then fontSize else LINE_H;
-    if ui.MeasureText != null  return ui.MeasureText(text, fs, ui.UserData);
-    scale := fs / LINE_H;
-    return .{ cast(f32) text.Count * GLYPH_W * scale, fs };
-}
-
-layoutRoot :: (ui: *UIContext, root: *Node) {
-    measure(ui, root);
-    r: Rect;
-    r.Size[0] = root.Spec.Width.Value;
-    r.Size[1] = root.Spec.Height.Value;
-    place(ui, root, r);
-}
-
-buildDrawList :: (ui: *UIContext) {
-    ui.PaintOrder.Count = 0;
-    pushAllocator(ui.Frame);
-    floats: [..] FloatEntry;
-    emit(ui, ui.Root, ui.Root.Rect, 1.0, *floats);
-
-    // Stable insertion sort by Z so higher-Z floating windows/popups paint on top.
-    for i: 1..<floats.Count {
-        key := floats[i];
-        j := i - 1;
-        for j >= 0 && floats[j].Z > key.Z {
-            floats[j + 1] = floats[j];
-            j -= 1;
-        }
-        floats[j + 1] = key;
-    }
-    for floats {
-        nested: [..] FloatEntry;
-        emit(ui, it.Node, ui.Root.Rect, it.Alpha, *nested);
-        // Emit any floating popups/tooltips spawned inside this floating window.
-        for n: nested  emit(ui, n.Node, ui.Root.Rect, n.Alpha, *nested);
-    }
+// The rectangle inside the padding and the border.
+contentRect :: (n: *Node) -> Rect {
+    return .{ .{ n.Rect.Pos[0] + n.Edge.Left, n.Rect.Pos[1] + n.Edge.Top }, innerSize(n) };
 }
 
 #scope_file
 
-FloatEntry :: struct {
-    Node:  *Node;
-    Alpha: f32;
-    Z:     s16;
+inFlow :: (n: *Node) -> bool #force_inline {
+    return n.Computed.Position != .Absolute && !isFixed(n);
 }
 
-specSize :: (n: *Node, axis: s64) -> Size #force_inline {
-    return ifx axis == 0 then n.Spec.Width else n.Spec.Height;
+scaled :: (e: Edges, z: f32) -> Edges #force_inline { return .{ e.Left * z, e.Top * z, e.Right * z, e.Bottom * z }; }
+
+sizeOn :: (n: *Node, a: s64) -> Size #force_inline { return ifx a == 0 then n.Computed.W else n.Computed.H; }
+
+edgeOn :: (n: *Node, a: s64) -> f32 #force_inline {
+    return ifx a == 0 then n.Edge.Left + n.Edge.Right else n.Edge.Top + n.Edge.Bottom;
 }
 
-edgeStart :: (e: Edges, axis: s64) -> f32 #force_inline {
-    return ifx axis == 0 then e.Left else e.Top;
+outOn :: (n: *Node, a: s64) -> f32 #force_inline {
+    return ifx a == 0 then n.Out.Left + n.Out.Right else n.Out.Top + n.Out.Bottom;
 }
 
-edgeEnd :: (e: Edges, axis: s64) -> f32 #force_inline {
-    return ifx axis == 0 then e.Right else e.Bottom;
+outStart :: (n: *Node, a: s64) -> f32 #force_inline { return ifx a == 0 then n.Out.Left else n.Out.Top; }
+
+minOn :: (n: *Node, a: s64) -> f32 {
+    v := ifx a == 0 then n.Computed.MinW else n.Computed.MinH;
+    return max(v * n.Zoom, edgeOn(n, a));
 }
 
-edgeTotal :: (e: Edges, axis: s64) -> f32 #force_inline {
-    return ifx axis == 0 then e.Left + e.Right else e.Top + e.Bottom;
+limitOn :: (n: *Node, a: s64, v: f32) -> f32 {
+    hi := ifx a == 0 then n.Computed.MaxW else n.Computed.MaxH;
+    out := v;
+    if hi > 0  out = min(out, hi * n.Zoom);
+    return max(out, minOn(n, a));
 }
 
-isFloating :: (n: *Node) -> bool #force_inline { return n.Spec.Flags & .Floating != 0; }
+measureNode :: (ui: *UIContext, n: *Node) {
+    c := *n.Computed;
+    z := n.Zoom;
+    pad := scaled(c.Pad, z);
+    border := scaled(c.BorderWidth, z);
+    n.Edge = .{ pad.Left + border.Left, pad.Top + border.Top, pad.Right + border.Right, pad.Bottom + border.Bottom };
+    n.Out = scaled(c.Margin, z);
+    n.Reflows = false;
+    n.Shrinks = c.OverflowX != .Visible;
 
-clampAxis :: (v: f32, n: *Node, axis: s64) -> f32 #force_inline {
-    res := v;
-    if n.Spec.MinSize[axis] > 0  res = max(res, n.Spec.MinSize[axis]);
-    if n.Spec.MaxSize[axis] > 0  res = min(res, n.Spec.MaxSize[axis]);
-    return max(0.0, res);
-}
+    content: Vec2;
+    if n.Text.Count > 0 {
+        limit: f32 = 0;
+        if c.W.Kind == .Fixed  limit = c.W.Value * z;
+        else if c.MaxW > 0     limit = c.MaxW * z;
+        if limit > 0  limit = max(1.0, limit - n.Edge.Left - n.Edge.Right);
+        e := textLayout(n.Text, nodeTextStyle(n), limit);
+        content = .{ e.Width, e.Height };
+        if c.TextWrap != .None {
+            n.Shrinks = true;
+            n.Reflows = c.TextWrap != .Ellipsis;
+        }
+    }
 
-// Natural size before placement. Scrolled axes do not push content size to their parent.
-minSize :: (n: *Node, axis: s64) -> f32 {
-    s := specSize(n, axis);
-    if s.Kind == .Fixed  return clampAxis(s.Value, n, axis);
-    pad := edgeTotal(nodePadEdges(n), axis);
-    content := ifx isScrollableAxis(n, axis) then 0.0 else n.Content[axis];
-    return clampAxis(content + pad, n, axis);
-}
-
-measure :: (ui: *UIContext, n: *Node) {
-    main := cast(s64) n.Spec.Layout;
-    content: [2] f32;
+    row := isRow(n);
+    m: s64 = ifx row then 0 else 1;
+    main: f32 = 0;
+    cross: f32 = 0;
     count: s64 = 0;
-
-    if n.Spec.Flags & .Text != 0 {
-        ts := measureText(ui, n.Label, n.Style.FontSize);
-        content[0] = ts[0];
-        content[1] = ts[1];
-        count = 1;
-    }
-
     for children(n) {
-        measure(ui, it);
-        if isFloating(it)  continue;
-        for axis: 0..<2 {
-            size := minSize(it, axis) + edgeTotal(it.Spec.Margin, axis);
-            if axis == main  content[axis] += size;
-            else             content[axis] = max(content[axis], size);
-        }
+        measureNode(ui, it);
+        if !inFlow(it)  continue;
+        main += it.Want[m] + outOn(it, m);
+        cross = max(cross, it.Want[1 - m] + outOn(it, 1 - m));
         count += 1;
+        if it.Reflows  n.Reflows = true;
+        if it.Shrinks && it.Computed.W.Kind != .Fixed  n.Shrinks = true;
     }
+    if count > 1  main += cast(f32) (count - 1) * c.Gap[m] * z;
+    if c.Wrap != .None {
+        n.Reflows = true;
+        n.Shrinks = true;
+    }
+    content[m] = max(content[m], main);
+    content[1 - m] = max(content[1 - m], cross);
 
-    if count > 1  content[main] += n.Style.Gap * cast(f32) (count - 1);
-    n.Content = content;
+    for a: 0..<2 {
+        s := sizeOn(n, a);
+        scrolls := ifx a == 0 then c.OverflowX == .Scroll && c.MaxW <= 0 else c.OverflowY == .Scroll && c.MaxH <= 0;
+        if s.Kind == .Fixed   n.Want[a] = s.Value * z;
+        else if scrolls       n.Want[a] = edgeOn(n, a);
+        else                  n.Want[a] = content[a] + edgeOn(n, a);
+    }
+    if c.Aspect > 0 {
+        if c.W.Kind != .Fixed && c.H.Kind == .Fixed  n.Want[0] = n.Want[1] * c.Aspect;
+        else if c.H.Kind != .Fixed                   n.Want[1] = n.Want[0] / c.Aspect;
+    }
+    n.Want = .{ limitOn(n, 0, n.Want[0]), limitOn(n, 1, n.Want[1]) };
 }
 
-resolveAlign :: (child: *Node, parent: *Node) -> Align #force_inline {
-    if child.Spec.AlignSelf != .Auto  return child.Spec.AlignSelf;
-    return parent.Spec.Align;
+// The height of the node when it is `width` pixels wide.
+heightFor :: (ui: *UIContext, n: *Node, width: f32) -> f32 {
+    c := *n.Computed;
+    if c.H.Kind == .Fixed  return n.Want[1];
+    if c.Aspect > 0        return limitOn(n, 1, width / c.Aspect);
+    if !n.Reflows || (c.OverflowY == .Scroll && c.MaxH <= 0) || abs(width - n.Want[0]) < 0.01 && n.First == null  return n.Want[1];
+    if n.FitPass == ui.PassSerial && n.FitWidth == width  return n.FitHeight;
+
+    inner := max(0.0, width - edgeOn(n, 0));
+    h: f32 = 0;
+    if n.Text.Count > 0  h = textLayout(n.Text, nodeTextStyle(n), max(1.0, inner)).Height;
+    if n.First != null {
+        _, size := flow(ui, n, .{ inner, 0 }, false);
+        h = max(h, size[1]);
+    }
+    n.FitPass = ui.PassSerial;
+    n.FitWidth = width;
+    n.FitHeight = limitOn(n, 1, h + edgeOn(n, 1));
+    return n.FitHeight;
 }
 
-childBaseSize :: (child: *Node, axis: s64, innerSize: f32) -> f32 {
-    s := specSize(child, axis);
-    if s.Kind == .Pct  return clampAxis(innerSize * s.Value * 0.01, child, axis);
-    return minSize(child, axis);
+Item :: struct {
+    Node:  *Node;
+    Size:  Vec2;
+    Pos:   Vec2;        // from the top left of the content
+    Grow:  f32;
+    Fixed: bool;        // frozen in the current round
 }
 
-placeLine :: (
-    ui: *UIContext,
-    n: *Node,
-    items: [] *Node,
-    inner: Rect,
-    main: s64,
-    cross: s64,
-    crossPos: f32,
-    lineCross: f32,
-    textOffset: f32
-) {
-    gap := n.Style.Gap;
-    availMain := max(0.0, inner.Size[main] - textOffset);
-
-    used:    f32 = 0;
-    weights: f32 = 0;
-    for items {
-        m := edgeTotal(it.Spec.Margin, main);
-        s := specSize(it, main);
-        if s.Kind == .Fill  weights += max(0.0, s.Value);
-        else                used += childBaseSize(it, main, availMain);
-        used += m;
-    }
-    if items.Count > 1  used += gap * cast(f32) (items.Count - 1);
-    free := max(0.0, availMain - used);
-
-    // Justify only shifts when no Fill item consumed the leftover space.
-    leadOffset: f32 = 0;
-    extraGap:   f32 = 0;
-    if weights <= 0 && free > 0 && items.Count > 0 {
-        if n.Spec.Justify == .Center {
-            leadOffset = free * 0.5;
-        } else if n.Spec.Justify == .End {
-            leadOffset = free;
-        } else if n.Spec.Justify == .SpaceBetween {
-            if items.Count > 1  extraGap = free / cast(f32) (items.Count - 1);
-        } else if n.Spec.Justify == .SpaceAround {
-            step := free / cast(f32) items.Count;
-            leadOffset = step * 0.5;
-            extraGap = step;
-        } else if n.Spec.Justify == .SpaceEvenly {
-            step := free / cast(f32) (items.Count + 1);
-            leadOffset = step;
-            extraGap = step;
-        }
-    }
-
-    cursor := inner.Pos[main] - n.Scroll[main] + textOffset + leadOffset;
-    for items {
-        r: Rect;
-        sMain  := specSize(it, main);
-        sCross := specSize(it, cross);
-        mMain0  := edgeStart(it.Spec.Margin, main);
-        mMain1  := edgeEnd(it.Spec.Margin, main);
-        mCross0 := edgeStart(it.Spec.Margin, cross);
-        mCross1 := edgeEnd(it.Spec.Margin, cross);
-
-        if sMain.Kind == .Fill && weights > 0 {
-            r.Size[main] = clampAxis(free * sMain.Value / weights, it, main);
-        } else {
-            r.Size[main] = childBaseSize(it, main, availMain);
-        }
-
-        align := resolveAlign(it, n);
-        availCross := max(0.0, lineCross - mCross0 - mCross1);
-        if sCross.Kind == .Fill || (align == .Stretch && sCross.Kind == .Fit) {
-            r.Size[cross] = clampAxis(availCross, it, cross);
-        } else {
-            r.Size[cross] = childBaseSize(it, cross, availCross);
-        }
-
-        crossOff: f32 = mCross0;
-        if align == .Center  crossOff = mCross0 + max(0.0, (availCross - r.Size[cross]) * 0.5);
-        if align == .End     crossOff = mCross0 + max(0.0, availCross - r.Size[cross]);
-
-        r.Pos[main]  = cursor + mMain0;
-        r.Pos[cross] = crossPos + crossOff;
-        place(ui, it, r);
-        cursor += mMain0 + r.Size[main] + mMain1 + gap + extraGap;
-    }
-}
-
-place :: (ui: *UIContext, n: *Node, rect: Rect) {
-    n.Rect = rect;
-    main  := cast(s64) n.Spec.Layout;
-    cross := 1 - main;
-    pad   := nodePadEdges(n);
-    gap   := n.Style.Gap;
-
-    inner: Rect;
-    for axis: 0..<2 {
-        inner.Pos[axis]  = rect.Pos[axis] + edgeStart(pad, axis);
-        inner.Size[axis] = max(0.0, rect.Size[axis] - edgeTotal(pad, axis));
-    }
-
-    // Place floating children independently of flow.
+flowItems :: (ui: *UIContext, n: *Node) -> [] Item {
+    count: s64 = 0;
+    ordered := false;
     for children(n) {
-        if !isFloating(it)  continue;
-        r: Rect;
-        r.Pos = it.Rect.Pos;
-        for axis: 0..<2  r.Size[axis] = childBaseSize(it, axis, inner.Size[axis]);
-        place(ui, it, r);
+        if !inFlow(it)  continue;
+        count += 1;
+        if it.Computed.Order != 0  ordered = true;
     }
-
-    // Clamp scroll offsets against measured content.
-    for axis: 0..<2 {
-        if isScrollableAxis(n, axis) {
-            n.Scroll[axis] = clamp(n.Scroll[axis], 0.0, max(0.0, n.Content[axis] - inner.Size[axis]));
-        }
-    }
-
-    // Gather in-flow children.
-    pushAllocator(ui.Frame);
-    flow: [..] *Node;
-    for children(n)  if !isFloating(it)  arrayAdd(*flow, it);
-    if flow.Count == 0  return;
-
-    hasText := n.Spec.Flags & .Text != 0;
-    textOffset: f32 = 0;
-    if hasText {
-        ts := measureText(ui, n.Label, n.Style.FontSize);
-        textOffset = ts[main] + gap;
-    }
-
-    if !n.Spec.Wrap {
-        placeLine(ui, n, flow, inner, main, cross, inner.Pos[cross] - n.Scroll[cross], inner.Size[cross], textOffset);
-        return;
-    }
-
-    // Multi-line flex wrap.
-    lineStart: s64 = 0;
-    crossCursor := inner.Pos[cross] - n.Scroll[cross];
-    maxMain := max(0.0, inner.Size[main] - textOffset);
-    totalCross: f32 = 0;
-    maxLineMain: f32 = 0;
-
-    for lineStart < flow.Count {
-        lineMain: f32 = 0;
-        lineCross: f32 = 0;
-        lineEnd := lineStart;
-        for lineEnd < flow.Count {
-            it := flow[lineEnd];
-            w := childBaseSize(it, main, maxMain) + edgeTotal(it.Spec.Margin, main);
-            h := childBaseSize(it, cross, inner.Size[cross]) + edgeTotal(it.Spec.Margin, cross);
-            addGap := ifx lineEnd > lineStart then gap else 0.0;
-            if lineEnd > lineStart && lineMain + addGap + w > maxMain  break;
-            lineMain += addGap + w;
-            lineCross = max(lineCross, h);
-            lineEnd += 1;
-        }
-        lineSlice := flow[lineStart..<lineEnd];
-        placeLine(ui, n, lineSlice, inner, main, cross, crossCursor, lineCross, ifx lineStart == 0 then textOffset else 0.0);
-        if lineStart > 0  totalCross += gap;
-        totalCross += lineCross;
-        maxLineMain = max(maxLineMain, lineMain);
-        crossCursor += lineCross + gap;
-        lineStart = lineEnd;
-    }
-
-    n.Content[main]  = max(n.Content[main], maxLineMain);
-    n.Content[cross] = max(n.Content[cross], totalCross);
-}
-
-mixColor :: (a: Color, b: Color, t: f32) -> Color {
-    return .{ a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t, a.A + (b.A - a.A) * t };
-}
-
-emitPaintOps :: (ui: *UIContext, n: *Node, over: bool, alpha: f32) {
-    op := n.PaintHead;
-    for op != null {
-        if op.Over == over {
-            col := fade(op.Color, alpha);
-            if op.Kind == .Rect {
-                r := Rect.{
-                    .{ n.Rect.Pos[0] + op.Rect.Pos[0], n.Rect.Pos[1] + op.Rect.Pos[1] },
-                    op.Rect.Size
-                };
-                arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = r, Color = col, Rounding = op.Rounding });
-            } else if op.Kind == .Line {
-                r := Rect.{
-                    .{ n.Rect.Pos[0] + op.Rect.Pos[0], n.Rect.Pos[1] + op.Rect.Pos[1] },
-                    .{ n.Rect.Pos[0] + op.Rect.Size[0], n.Rect.Pos[1] + op.Rect.Size[1] }
-                };
-                arrayAdd(*ui.Draw, .{ Kind = .Line, Rect = r, Color = col, BorderWidth = op.Width });
-            } else if op.Kind == .Custom {
-                arrayAdd(*ui.Draw, .{ Kind = .Custom, Rect = n.Rect, Node = n, CustomDraw = op.Draw, UserData = op.UserData });
+    out := newArray(count, Item, ui.Frame);
+    i: s64 = 0;
+    for children(n) {
+        if !inFlow(it)  continue;
+        item := Item.{ Node = it };
+        j := i;
+        if ordered {
+            for j > 0 && out[j - 1].Node.Computed.Order > it.Computed.Order {
+                out[j] = out[j - 1];
+                j -= 1;
             }
         }
-        op = op.Next;
+        out[j] = item;
+        i += 1;
     }
+    return out;
 }
 
-emitScrollbars :: (ui: *UIContext, n: *Node, alpha: f32) {
-    if n.Spec.Flags & .NoBars != 0  return;
-    pad := nodePadEdges(n);
-    BAR_W :: 6.0;
-    BAR_INSET :: 2.0;
+crossAlign :: (n: *Node, child: *Node) -> Align {
+    a := child.Computed.AlignSelf;
+    if a == .Auto  a = n.Computed.Align;
+    return ifx a == .Auto then Align.Stretch else a;
+}
 
-    if isScrollableAxis(n, 1) {
-        innerH := max(0.0, n.Rect.Size[1] - pad.Top - pad.Bottom);
-        if n.Content[1] > innerH + 0.5 && innerH > 0 {
-            trackH := max(0.0, n.Rect.Size[1] - 2 * BAR_INSET);
-            thumbH := max(16.0, trackH * (innerH / n.Content[1]));
-            maxScroll := max(1.0, n.Content[1] - innerH);
-            t := clamp(n.Scroll[1] / maxScroll, 0.0, 1.0);
-            thumbY := n.Rect.Pos[1] + BAR_INSET + (trackH - thumbH) * t;
-            r := Rect.{ .{ n.Rect.Pos[0] + n.Rect.Size[0] - BAR_W - BAR_INSET, thumbY }, .{ BAR_W, thumbH } };
-            arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = r, Color = fade(ui.Theme.Scrollbar, alpha), Rounding = BAR_W * 0.5 });
+// The size of a child across the main axis. `have` tells whether `space` is known.
+crossSize :: (n: *Node, child: *Node, a: s64, space: f32, have: bool, natural: f32) -> f32 {
+    s := sizeOn(child, a);
+    room := max(0.0, space - outOn(child, a));
+    out := natural;
+    if have {
+        if s.Kind == {
+            case .Grow;    out = room;
+            case .Stretch; out = room;
+            case .Pct;     out = space * s.Value / 100;
+            case .Auto;
+                fixedByAspect := child.Computed.Aspect > 0;
+                if crossAlign(n, child) == .Stretch && !fixedByAspect  out = room;
+                else if a == 0 && child.Shrinks                        out = min(natural, room);
+            case .Fit;
+                if a == 0 && child.Shrinks  out = min(natural, room);
+            case;
         }
     }
-    if isScrollableAxis(n, 0) {
-        innerW := max(0.0, n.Rect.Size[0] - pad.Left - pad.Right);
-        if n.Content[0] > innerW + 0.5 && innerW > 0 {
-            trackW := max(0.0, n.Rect.Size[0] - 2 * BAR_INSET);
-            thumbW := max(16.0, trackW * (innerW / n.Content[0]));
-            maxScroll := max(1.0, n.Content[0] - innerW);
-            t := clamp(n.Scroll[0] / maxScroll, 0.0, 1.0);
-            thumbX := n.Rect.Pos[0] + BAR_INSET + (trackW - thumbW) * t;
-            r := Rect.{ .{ thumbX, n.Rect.Pos[1] + n.Rect.Size[1] - BAR_W - BAR_INSET }, .{ thumbW, BAR_W } };
-            arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = r, Color = fade(ui.Theme.Scrollbar, alpha), Rounding = BAR_W * 0.5 });
+    return limitOn(child, a, out);
+}
+
+baselineOf :: (n: *Node) -> f32 {
+    if n.Text.Count > 0 {
+        style := nodeTextStyle(n);
+        return n.Edge.Top + textLayout(n.Text, style, 0).Baseline;
+    }
+    for children(n)  if inFlow(it)  return n.Edge.Top + it.Out.Top + baselineOf(it);
+    return n.Want[1];
+}
+
+// Sizes and positions of the children in `inner`. Without `haveH` the height is the result.
+flow :: (ui: *UIContext, n: *Node, inner: Vec2, haveH: bool) -> [] Item, Vec2 {
+    c := *n.Computed;
+    items := flowItems(ui, n);
+    extent: Vec2;
+    if items.Count == 0  return items, extent;
+
+    row  := isRow(n);
+    m: s64 = ifx row then 0 else 1;
+    x    := 1 - m;
+    have := [2] bool.[true, haveH];
+    gapM := c.Gap[m] * n.Zoom;
+    gapX := c.Gap[x] * n.Zoom;
+    scrolls := canScroll(n, m);
+
+    // The size on the main axis before the free space is shared.
+    for * items {
+        k := it.Node;
+        s := sizeOn(k, m);
+        natural := k.Want[m];
+        if !row {
+            it.Size[0] = crossSize(n, k, 0, inner[0], true, k.Want[0]);
+            natural = heightFor(ui, k, it.Size[0]);
+        }
+        if s.Kind == .Pct && have[m] {
+            natural = inner[m] * s.Value / 100;
+        } else if s.Kind == .Grow && have[m] && !scrolls {
+            it.Grow = max(s.Value, 0.0001);
+            natural = 0;
+        }
+        it.Size[m] = limitOn(k, m, natural);
+    }
+
+    lineStart: s64 = 0;
+    crossPos: f32 = 0;
+    for lineStart < items.Count {
+        // One line: all items, or as many as fit.
+        lineEnd := items.Count;
+        if c.Wrap != .None && have[m] {
+            used: f32 = 0;
+            for i: lineStart..<items.Count {
+                k := items[i].Node;
+                w := max(items[i].Size[m], ifx items[i].Grow > 0 then min(k.Want[m], inner[m]) else 0.0) + outOn(k, m);
+                if i > lineStart && used + gapM + w > inner[m] + 0.02 {
+                    lineEnd = i;
+                    break;
+                }
+                used += w + ifx i > lineStart then gapM else 0.0;
+            }
+        }
+        line := items[lineStart..<lineEnd];
+        gaps := cast(f32) (line.Count - 1) * gapM;
+        if have[m]  shareSpace(line, m, inner[m] - gaps, scrolls);
+
+        // Across the line.
+        single := c.Wrap == .None;
+        lineX: f32 = 0;
+        base: f32 = 0;
+        for * line {
+            k := it.Node;
+            if row {
+                it.Size[1] = heightFor(ui, k, it.Size[0]);
+                if crossAlign(n, k) == .Baseline  base = max(base, baselineOf(k) + k.Out.Top);
+            }
+            lineX = max(lineX, it.Size[x] + outOn(k, x));
+        }
+        if single && have[x]  lineX = inner[x];
+        if row {
+            for * line  it.Size[1] = crossSize(n, it.Node, 1, lineX, single && haveH || !single || lineX > 0, it.Size[1]);
+        }
+
+        used := gaps;
+        for line  used += it.Size[m] + outOn(it.Node, m);
+        free := ifx have[m] then max(0.0, inner[m] - used) else 0.0;
+        lead: f32 = 0;
+        between := gapM;
+        count := cast(f32) line.Count;
+        if c.Justify == {
+            case .Center;       lead = free * 0.5;
+            case .End;          lead = free;
+            case .SpaceBetween; if line.Count > 1  between += free / (count - 1);
+            case .SpaceAround;  lead = free / count * 0.5;  between += free / count;
+            case .SpaceEvenly;  lead = free / (count + 1);  between += lead;
+            case;
+        }
+
+        pen := lead;
+        for * line {
+            k := it.Node;
+            it.Pos[m] = pen + outStart(k, m);
+            pen += it.Size[m] + outOn(k, m) + between;
+            slack := lineX - it.Size[x] - outOn(k, x);
+            off: f32 = 0;
+            if crossAlign(n, k) == {
+                case .Center;   off = slack * 0.5;
+                case .End;      off = slack;
+                case .Baseline; if row  off = base - baselineOf(k) - k.Out.Top;
+                case;
+            }
+            it.Pos[x] = crossPos + off + outStart(k, x);
+        }
+        extent[m] = max(extent[m], used);
+        crossPos += lineX + gapX;
+        lineStart = lineEnd;
+    }
+    extent[x] = crossPos - gapX;
+
+    // Reversed directions mirror the positions in the box.
+    box := Vec2.[max(inner[0], extent[0]), max(ifx haveH then inner[1] else 0.0, extent[1])];
+    flip: [2] bool;
+    if c.Dir == .RowReverse || c.Dir == .ColumnReverse  flip[m] = true;
+    if c.Wrap == .WrapReverse                           flip[x] = !flip[x];
+    if ui.Config.RightToLeft                            flip[0] = !flip[0];
+    for a: 0..<2 {
+        if !flip[a]  continue;
+        for * items {
+            k := it.Node;
+            it.Pos[a] = box[a] - it.Size[a] - (it.Pos[a] - outStart(k, a)) - (outOn(k, a) - outStart(k, a));
         }
     }
+    return items, extent;
 }
 
-recordPaint :: (ui: *UIContext, n: *Node, clip: Rect, alpha: f32) {
-    pushAllocator(ui.Arena);
-    arrayAdd(*ui.PaintOrder, .{ Node = n, Clip = clip, Alpha = alpha, Z = n.Spec.Z });
+// Grow and shrink. An item that hits its minimum or maximum is frozen and the others share the rest.
+shareSpace :: (line: [] Item, m: s64, space: f32, scrolls: bool) {
+    for * line  it.Fixed = false;
+    for 0..=line.Count {
+        used: f32 = 0;
+        weights: f32 = 0;
+        for line {
+            used += outOn(it.Node, m);
+            if it.Grow > 0 && !it.Fixed  weights += it.Grow;
+            else                         used += it.Size[m];
+        }
+        free := space - used;
+        if weights > 0 {
+            frozen := false;
+            room := max(0.0, free);
+            for * line {
+                if it.Grow <= 0 || it.Fixed  continue;
+                want := room * it.Grow / weights;
+                got := limitOn(it.Node, m, want);
+                it.Size[m] = got;
+                if abs(got - want) > 0.01 {
+                    it.Fixed = true;
+                    frozen = true;
+                    break;
+                }
+            }
+            if frozen  continue;
+        }
+        break;
+    }
+
+    if scrolls  return;
+    for 0..=line.Count {
+        over := -space;
+        total: f32 = 0;
+        for line {
+            over += it.Size[m] + outOn(it.Node, m);
+            if !it.Fixed && canShrink(it.Node, m)  total += it.Size[m];
+        }
+        if over <= 0.02 || total <= 0  return;
+        left := over;
+        for * line {
+            if it.Fixed || !canShrink(it.Node, m)  continue;
+            want := it.Size[m] - over * it.Size[m] / total;
+            got := limitOn(it.Node, m, want);
+            left -= it.Size[m] - got;
+            it.Size[m] = got;
+            if got > want + 0.01  it.Fixed = true;
+        }
+        if left <= 0.02  return;
+    }
 }
 
-// Draw order: the node, its children in the layout, then floating children collected for Z-sorted emit.
-emit :: (ui: *UIContext, n: *Node, clip: Rect, parentAlpha: f32, floats: *[..] FloatEntry) {
-    flags := n.Spec.Flags;
-    st    := *n.Style;
-    op    := ifx st.Opacity > 0 then st.Opacity else 1.0;
-    alpha := parentAlpha * op;
-    if n.State & .Disabled != 0  alpha *= 0.5;
+canShrink :: (n: *Node, m: s64) -> bool {
+    kind := sizeOn(n, m).Kind;
+    if kind == .Fixed || kind == .Pct  return false;
+    return ifx m == 0 then n.Shrinks else n.Computed.OverflowY != .Visible;
+}
 
-    recordPaint(ui, n, clip, alpha);
-    pushAllocator(ui.Frame);
-
-    if flags & .Background != 0 {
-        color := mixColor(mixColor(st.Background, st.Hot, n.HotT), st.Active, n.ActiveT);
-        arrayAdd(*ui.Draw, .{ Kind = .Rect, Rect = n.Rect, Color = fade(color, alpha), Rounding = st.Rounding });
+// `block` is the nearest parent that is not Flow: the containing block of Absolute nodes.
+placeNode :: (ui: *UIContext, n: *Node, r: Rect, block: *Node) {
+    n.Rect = r;
+    inner := innerSize(n);
+    items, extent := flow(ui, n, inner, true);
+    if n.Text.Count > 0 {
+        e := textLayout(n.Text, nodeTextStyle(n), ifx inner[0] > 0 then inner[0] else 1.0);
+        extent = .{ max(extent[0], e.Width), max(extent[1], e.Height) };
     }
-    if n.Spec.Texture != 0 {
-        arrayAdd(*ui.Draw, .{ Kind = .Image, Rect = n.Rect, Color = fade(n.Spec.Tint, alpha), Rounding = st.Rounding, Texture = n.Spec.Texture });
+    n.Content = extent;
+    if canScroll(n, 0) || canScroll(n, 1)  stepScroll(ui, n);
+    else                                   n.Scroll = .{ 0, 0 };
+
+    own := ifx n.Computed.Position != .Flow || isFixed(n) || n.Parent == null then n else block;
+    origin := Vec2.[r.Pos[0] + n.Edge.Left - n.Scroll[0], r.Pos[1] + n.Edge.Top - n.Scroll[1]];
+    for items {
+        placeNode(ui, it.Node, .{ .{ origin[0] + it.Pos[0], origin[1] + it.Pos[1] }, it.Size }, own);
     }
-    if flags & .Border != 0 {
-        bw := ifx st.BorderWidth > 0 then st.BorderWidth else 1.0;
-        arrayAdd(*ui.Draw, .{ Kind = .Border, Rect = n.Rect, Color = fade(st.Border, alpha), Rounding = st.Rounding, BorderWidth = bw });
-    }
+    for children(n)  if !inFlow(it)  placeOut(ui, it, own);
+}
 
-    emitPaintOps(ui, n, false, alpha);
-
-    if flags & .Text != 0 {
-        pad := nodePadEdges(n);
-        ts := measureText(ui, n.Label, st.FontSize);
-        innerW := max(0.0, n.Rect.Size[0] - pad.Left - pad.Right);
-        innerH := max(0.0, n.Rect.Size[1] - pad.Top - pad.Bottom);
-
-        tx := n.Rect.Pos[0] + pad.Left;
-        if n.Spec.TextAlign == .Center  tx += max(0.0, (innerW - ts[0]) * 0.5);
-        if n.Spec.TextAlign == .End     tx += max(0.0, innerW - ts[0]);
-
-        ty := n.Rect.Pos[1] + pad.Top;
-        if n.Spec.TextAlignV == .Center  ty += max(0.0, (innerH - ts[1]) * 0.5);
-        if n.Spec.TextAlignV == .End     ty += max(0.0, innerH - ts[1]);
-
-        r := Rect.{ .{ tx, ty }, ts };
-        fs := ifx st.FontSize > 0 then st.FontSize else LINE_H;
-        arrayAdd(*ui.Draw, .{ Kind = .Text, Rect = r, Color = fade(st.Text, alpha), FontSize = fs, Text = n.Label });
-    }
-
-    clipping := flags & (.Clip | .Scroll | .ScrollX) != 0;
-    childClip := clip;
-    if clipping {
-        childClip = rectIntersect(clip, n.Rect);
-        arrayAdd(*ui.Draw, .{ Kind = .ClipPush, Rect = childClip, Rounding = st.Rounding });
-    }
-    for children(n) {
-        if isFloating(it) {
-            arrayAdd(floats, .{ Node = it, Alpha = alpha, Z = it.Spec.Z });
+placeOut :: (ui: *UIContext, n: *Node, block: *Node) {
+    c := *n.Computed;
+    area: Rect;
+    if isFixed(n) {
+        area = viewRect(ui, n);
+    } else {
+        area = contentRect(block);
+        if n.Flags & .NoScroll != 0 {
+            b := scaled(block.Computed.BorderWidth, block.Zoom);
+            area = xywh(block.Rect.Pos[0] + b.Left, block.Rect.Pos[1] + b.Top,
+                        max(0.0, block.Rect.Size[0] - b.Left - b.Right), max(0.0, block.Rect.Size[1] - b.Top - b.Bottom));
         } else {
-            emit(ui, it, childClip, alpha, floats);
+            area.Pos = .{ area.Pos[0] - block.Scroll[0], area.Pos[1] - block.Scroll[1] };
         }
     }
-    if clipping  arrayAdd(*ui.Draw, .{ Kind = .ClipPop });
+    z := n.OuterZoom;
+    lo := Vec2.[c.Inset.Left * z, c.Inset.Top * z];
+    hi := Vec2.[c.Inset.Right * z, c.Inset.Bottom * z];
+    size: Vec2;
+    for a: 0..<2 {
+        s := sizeOn(n, a);
+        room := max(0.0, area.Size[a] - lo[a] - hi[a] - outOn(n, a));
+        natural := n.Want[a];
+        if a == 1  natural = heightFor(ui, n, size[0]);
+        v := natural;
+        if s.Kind == {
+            case .Grow;    v = room;
+            case .Stretch; v = room;
+            case .Pct;     v = area.Size[a] * s.Value / 100;
+            case .Auto;    if lo[a] != 0 && hi[a] != 0  v = room;
+            case;
+        }
+        size[a] = limitOn(n, a, v);
+    }
+    if c.Aspect > 0 && c.H.Kind != .Auto && c.W.Kind == .Auto  size[0] = limitOn(n, 0, size[1] * c.Aspect);
 
-    emitScrollbars(ui, n, alpha);
-    emitPaintOps(ui, n, true, alpha);
+    pos: Vec2;
+    for a: 0..<2 {
+        k := c.Anchor[a];
+        // Only the far side is set: the node hangs on it.
+        if k == 0 && lo[a] == 0 && hi[a] != 0  k = 1;
+        pos[a] = area.Pos[a] + (area.Size[a] - size[a]) * k + lo[a] * (ifx k == 1 then 0.0 else 1.0) - hi[a] * (ifx k == 0 then 0.0 else 1.0) + outStart(n, a);
+    }
+    placeNode(ui, n, .{ pos, size }, block);
 
-    if n.State & .FocusVisible != 0 {
-        arrayAdd(*ui.Draw, .{ Kind = .Border, Rect = n.Rect, Color = fade(st.FocusBorder, alpha), Rounding = st.Rounding, BorderWidth = 2.0 });
+    if !isFixed(n) && n.Flags & .NoScroll == 0 && (canScroll(block, 0) || canScroll(block, 1)) {
+        at := contentRect(block);
+        for a: 0..<2 {
+            end := pos[a] + size[a] - at.Pos[a] + block.Scroll[a];
+            if canScroll(block, a)  block.Content[a] = max(block.Content[a], end);
+        }
+    }
+}
+
+stepScroll :: (ui: *UIContext, n: *Node) {
+    dt := ui.Input.DeltaTime;
+    if n.ScrollTime > 0 && dt > 0 {
+        n.ScrollTime = max(0.0, n.ScrollTime - dt);
+        k := easeAt(.OutCubic, 1 - n.ScrollTime / max(0.001, ui.Config.ScrollToTime));
+        for a: 0..<2  n.Scroll[a] = lerp(n.ScrollFrom[a], n.ScrollTo[a], k);
+        ui.Animating = true;
+    }
+    lim := scrollLimit(n);
+    decay: f32 = 0;
+    if dt > 0 && (n.ScrollVel[0] != 0 || n.ScrollVel[1] != 0) && ui.Config.ScrollDamping > 0  decay = pow(ui.Config.ScrollDamping, dt);
+    for a: 0..<2 {
+        if n.ScrollVel[a] != 0 && dt > 0 && ui.PanID != n.ID {
+            // The exact integral of a speed that decays, so the distance does not depend on dt.
+            if decay > 0  n.Scroll[a] += n.ScrollVel[a] * (decay - 1) / ln(ui.Config.ScrollDamping);
+            n.ScrollVel[a] *= decay;
+            if abs(n.ScrollVel[a]) < 4 || n.Scroll[a] < 0 || n.Scroll[a] > lim[a]  n.ScrollVel[a] = 0;
+            else ui.Animating = true;
+        }
+        n.Scroll[a] = clamp(n.Scroll[a], 0.0, lim[a]);
     }
 }

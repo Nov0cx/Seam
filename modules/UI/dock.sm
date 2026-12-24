@@ -1,0 +1,948 @@
+// UI: dock.sm (zlib license, see LICENSE-ZLIB).
+//
+// Panels that the user can move, split, stack as tabs, close and drag out into their own OS window.
+//
+//     dock := dockSpace("main");
+//     if dock.Fresh {                                  // no saved layout
+//         left, rest := dockSplit(dock, null, .Left, 0.2);
+//         dockPlace(dock, "Hierarchy", left);
+//         dockPlace(dock, "Viewport", rest);
+//     }
+//     dockPanel(dock, "Hierarchy") { ... }
+//     dockPanel(dock, "Viewport", *showViewport) { ... }
+//
+// The title of a panel is its key. The settings keep the layout.
+
+DOCK_EDGE_PART  :: 0.22;        // part of a panel that takes a drop as a split
+DOCK_OUTER_BAND :: 24.0;        // units at the border of the space that split the whole space
+
+DockSide :: enum u8 { Left; Right; Top; Bottom; }
+
+DockZone :: enum u8 { None; Center; Left; Right; Top; Bottom; }
+
+DockPanelFlags :: enum_flags u8 {
+    NoTab;      // no tab in the bar: a node without another tab has no bar
+    Fixed;      // cannot be dragged, and takes no panel into its tabs
+}
+
+DockConfig :: struct {
+    Detachable: bool = true;    // a panel can leave the window when the host has Windows.Create
+    TabHeight:  f32  = 28;
+    Splitter:   f32  = 4;
+    MinPanel:   f32  = 60;
+}
+
+DockTab :: struct {
+    Title: string;              // heap
+    Open:  *bool;
+    Flags: DockPanelFlags;
+    Seen:  u64;                 // last pass with a dockPanel call
+}
+
+DockNode :: struct {
+    ID:       u64;
+    Space:    *Dock;
+    Parent:   *DockNode;
+    Children: [2] *DockNode;    // null for a node with tabs
+    Axis:     Axis;             // of the split
+    Ratio:    f32;              // part of the first child
+    Tabs:     [..] DockTab;
+    Active:   s64;
+    Rect:     Rect;             // pixels in its window
+    View:     *View;            // of a detached node
+}
+
+// The place of a closed panel: a position beside a tab of the old neighbour.
+DockHome :: struct {
+    Title:     string;
+    Neighbour: string;
+    Side:      DockSide;
+    Ratio:     f32;
+    Depth:     s64;             // levels from the node of the neighbour up to the old sibling
+    Node:      u64;             // the old node, when other tabs keep it
+    Index:     s64;
+}
+
+Dock :: struct {
+    ID:       string;
+    Config:   DockConfig;
+    Root:     *DockNode;
+    Detached: [..] *DockNode;
+    Homes:    [..] DockHome;
+    Fresh:    bool;             // made in this call without a saved layout
+    Rect:     Rect;
+}
+
+DockAction :: struct { Space: *Dock; Title: string; }
+
+DockDrag :: struct {
+    Active: bool;
+    Origin: *Dock;
+    From:   *DockNode;
+    Title:  string;             // heap
+    Space:  *Dock;         // the drop of this pass
+    Target: *DockNode;
+    Zone:   DockZone;
+    Rect:   Rect;               // desktop pixels
+}
+
+// A detached OS window. The host draws `Draw` in it, updates `Rect` when the window moves or changes
+// its size, and sets `Close` when the user closes it.
+View :: struct {
+    ID:    u64;                 // from WindowOps.Create
+    Rect:  Rect;                // desktop pixels
+    Close: bool;
+    Draw:  [] DrawCmd;
+    Dock:  *DockNode;
+}
+
+WindowOps :: struct {
+    Create:  #type (title: string, rect: Rect, userData: *void) -> u64;     // 0 when it failed
+    Destroy: #type (id: u64, userData: *void);
+}
+
+// The detached windows. Input.PointerView has the ID of the one with the pointer.
+uiViews :: (ui: *UIContext) -> [] *View { return ui.Views; }
+
+findView :: (ui: *UIContext, id: u64) -> *View {
+    if id == 0  return null;
+    for ui.Views  if it.ID == id  return it;
+    return null;
+}
+
+closeViews :: (ui: *UIContext) {
+    for ui.Views  if ui.Host.Windows.Destroy != null  ui.Host.Windows.Destroy(it.ID, ui.Host.UserData);
+    ui.Views.Count = 0;
+}
+
+dockSpace :: (id: string, config: DockConfig = .{}, el: Element = .{}, loc := #caller_location) -> *Dock {
+    ui := context.UI;
+    sp: *Dock;
+    for ui.Docks  if it.ID == id  sp = it;
+    if sp == null {
+        sp = heapNew(Dock);
+        sp.ID = heapString(id);
+        sp.Detached.Allocator = ui.Heap;
+        sp.Homes.Allocator = ui.Heap;
+        arrayAdd(*ui.Docks, sp);
+        sp.Config = config;
+        sp.Fresh = !readDock(ui, sp);
+    } else {
+        sp.Fresh = false;
+    }
+    sp.Config = config;
+    if sp.Root == null  sp.Root = newDockNode(sp);
+
+    n := pushMerged(.{ Key = id, W = FILL, H = FILL, Position = .Relative, Bg = ui.Theme.Bg, OverflowX = .Hidden, OverflowY = .Hidden }, el, loc);
+    closed: [..] *DockNode;
+    closed.Allocator = ui.Frame;
+    for sp.Detached  if it.View != null && it.View.Close  arrayAdd(*closed, it);
+    for closed  reattach(ui, it);
+
+    sp.Rect = contentRect(n);
+    placeDock(sp.Root, sp.Rect);
+    for sp.Detached  if it.View != null  placeDock(it, .{ .{ 0, 0 }, it.View.Rect.Size });
+    fixActive(sp.Root);
+    for sp.Detached  fixActive(it);
+    drawDock(sp.Root);
+    for sp.Detached  drawDock(it);
+    scanZones(sp);
+    drawDockDrag(sp);
+    popNode();
+    return sp;
+}
+
+dockPanel :: (dock: *Dock, title: string, open: *bool = null, flags: DockPanelFlags = 0, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    if openDockPanel(dock, title, open, flags, el, loc) {
+        defer popNode();
+        #insert body;
+    }
+}
+
+openDockPanel :: (dock: *Dock, title: string, open: *bool, flags: DockPanelFlags, el: Element, loc: SourceCodeLocation) -> bool {
+    ui := context.UI;
+    n, at := findTab(dock, title);
+    // The user can have moved the panel to another space.
+    for ui.Docks  if n == null  n, at = findTab(it, title);
+    if open != null && !open.* {
+        if n != null  queueClose(n.Space, title);
+        return false;
+    }
+    if n == null  n, at = restoreHome(dock, title);
+    if n == null {
+        n = largestTabs(dock.Root, true);
+        if n == null  n = largestTabs(dock.Root, false);
+        at = addTab(n, newTab(title), false);
+    }
+    tab := *n.Tabs[at];
+    if tab.Seen == 0  uiRequestPass();
+    tab.Open = open;
+    tab.Seen = ui.FrameIndex;
+    tab.Flags = flags;
+    if at != n.Active  return false;
+
+    r := n.Rect;
+    bar := barHeight(n);
+    r.Pos[1] += bar;
+    r.Size[1] -= bar;
+    if rectEmpty(r)  return false;
+    e := fixedAt(title, r);
+    e.Bg = ui.Theme.Surface;
+    e.OverflowX = .Hidden;
+    e.OverflowY = .Hidden;
+    o := el;
+    mergeElement(*e, *o);
+    p := pushNode(e, loc);
+    p.View = n.View;
+    return true;
+}
+
+// Splits a node, or the whole space for null. The new node is on `side` and has `ratio` of the
+// size. Gives the first and the second node.
+dockSplit :: (dock: *Dock, target: *DockNode, side: DockSide, ratio: f32) -> *DockNode, *DockNode {
+    context.UI.SettingsDirty = true;
+    uiRequestPass();
+    return splitNode(dock, ifx target != null then target else dock.Root, side, ratio);
+}
+
+// Moves a panel into the tabs of `into`. The panel does not have to exist yet.
+dockPlace :: (dock: *Dock, title: string, into: *DockNode) {
+    assert(into.Children[0] == null, "UI: dockPlace into a node that is split");
+    n, at := findTab(dock, title);
+    if n == into  return;
+    tab := ifx n != null then takeTab(n, at) else newTab(title);
+    addTab(into, tab, false);
+    if n != null  collapse(n);
+    context.UI.SettingsDirty = true;
+    uiRequestPass();
+}
+
+// Shows the tab of a panel. False when the space does not have it.
+dockFocus :: (dock: *Dock, title: string) -> bool {
+    n, at := findTab(dock, title);
+    if n == null  return false;
+    n.Active = at;
+    context.UI.SettingsDirty = true;
+    uiRequestPass();
+    return true;
+}
+
+// The node with the tab of a panel, or null.
+dockNodeOf :: (dock: *Dock, title: string) -> *DockNode {
+    n, _ := findTab(dock, title);
+    return n;
+}
+
+// Removes the layout. The panels come back at their next dockPanel call.
+dockReset :: (dock: *Dock) {
+    clearDock(dock);
+    dock.Root = newDockNode(dock);
+    context.UI.SettingsDirty = true;
+    uiRequestPass();
+}
+
+resetDockDrag :: (ui: *UIContext) {
+    d := *ui.DockDrag;
+    d.Space = null;
+    d.Target = null;
+    d.Zone = .None;
+    if d.Active && (ui.MouseDown | ui.MouseReleased) & .Left == 0  endDrag(d);
+    if d.Active && uiTakeKey(.Escape)  endDrag(d);
+}
+
+// Closes panels and does the drop, after the user code of a pass.
+settleDocks :: (ui: *UIContext) {
+    for ui.DockActions {
+        n, at := findTab(it.Space, it.Title);
+        if n != null {
+            recordHome(n, at);
+            if n.Tabs[at].Open != null  n.Tabs[at].Open.* = false;
+            tab := takeTab(n, at);
+            heapFreeString(tab.Title);
+            collapse(n);
+            changedDock(ui);
+        }
+    }
+    ui.DockActions.Count = 0;
+
+    d := *ui.DockDrag;
+    if !d.Active || ui.MouseDown & .Left != 0  return;
+    defer endDrag(d);
+    if d.From == null  return;
+    from := d.From;
+    at := tabIndex(from, d.Title);
+    if at < 0  return;
+    target := d.Target;
+    alone := from.Tabs.Count == 1;
+    if d.Zone == .None {
+        if d.Origin.Config.Detachable && !(from.View != null && alone)  detach(ui, from, at);
+        return;
+    }
+    if from == target && (alone || d.Zone == .Center)  return;
+    tab := takeTab(from, at);
+    if d.Zone == .Center {
+        addTab(target, tab, true);
+    } else {
+        side := DockSide.Bottom;
+        if d.Zone == .Left   side = .Left;
+        if d.Zone == .Right  side = .Right;
+        if d.Zone == .Top    side = .Top;
+        first, second := splitNode(d.Space, target, side, ifx target == d.Space.Root && target.Children[0] != null then 0.25 else 0.5);
+        addTab(ifx side == .Left || side == .Top then first else second, tab, true);
+    }
+    collapse(from);
+    changedDock(ui);
+}
+
+writeDocks :: (ui: *UIContext) {
+    for ui.Docks {
+        section := fprint("dock.%", it.ID);
+        clearSetting(section);
+        serial: s64 = 0;
+        setSetting(section, "root", writeDockNode(section, it.Root, *serial));
+        list := "";
+        for d: it.Detached  list = fprint("% %", list, writeDockNode(section, d, *serial));
+        if list.Count > 0  setSetting(section, "detached", list);
+        for h: it.Homes {
+            setSetting(section, fprint("home.%", h.Title), fprint("% % % %", cast(s64) h.Side, numberText(cast(f64) h.Ratio, 4), h.Depth, h.Neighbour));
+        }
+    }
+}
+
+readDocks :: (ui: *UIContext) {
+    for ui.Docks  readDock(ui, it);
+}
+
+#scope_file
+
+changedDock :: (ui: *UIContext) {
+    ui.SettingsDirty = true;
+    ui.PassWanted = true;
+}
+
+newDockNode :: (sp: *Dock) -> *DockNode {
+    ui := context.UI;
+    n := heapNew(DockNode);
+    ui.DockSerial += 1;
+    n.* = .{ ID = ui.DockSerial, Space = sp, Ratio = 0.5 };
+    n.Tabs.Allocator = ui.Heap;
+    return n;
+}
+
+// Frees a node without its children.
+freeDockNode :: (n: *DockNode) {
+    ui := context.UI;
+    if ui.DockDrag.From == n    ui.DockDrag.From = null;
+    if ui.DockDrag.Target == n { ui.DockDrag.Target = null; ui.DockDrag.Zone = .None; }
+    for n.Tabs  heapFreeString(it.Title);
+    arrayFree(*n.Tabs);
+    if n.View != null  dropView(ui, n.View);
+    heapFree(n);
+}
+
+freeDockTree :: (n: *DockNode) {
+    if n == null  return;
+    for n.Children  freeDockTree(it);
+    freeDockNode(n);
+}
+
+clearDock :: (sp: *Dock) {
+    freeDockTree(sp.Root);
+    sp.Root = null;
+    for sp.Detached  freeDockTree(it);
+    sp.Detached.Count = 0;
+    for sp.Homes {
+        heapFreeString(it.Title);
+        heapFreeString(it.Neighbour);
+    }
+    sp.Homes.Count = 0;
+}
+
+dropView :: (ui: *UIContext, v: *View) {
+    for i: 0..<ui.Views.Count {
+        if ui.Views[i] != v  continue;
+        removeAt(*ui.Views, i);
+        break;
+    }
+    if ui.PointerView == v  ui.PointerView = null;
+    if ui.Host.Windows.Destroy != null  ui.Host.Windows.Destroy(v.ID, ui.Host.UserData);
+    heapFree(v);
+}
+
+newTab :: (title: string) -> DockTab { return .{ Title = heapString(title) }; }
+
+addTab :: (n: *DockNode, tab: DockTab, show: bool) -> s64 {
+    arrayAdd(*n.Tabs, tab);
+    if show  n.Active = n.Tabs.Count - 1;
+    return n.Tabs.Count - 1;
+}
+
+takeTab :: (n: *DockNode, at: s64) -> DockTab {
+    tab := n.Tabs[at];
+    removeAt(*n.Tabs, at);
+    if n.Active > at || n.Active == n.Tabs.Count  n.Active = max(cast(s64) 0, n.Active - 1);
+    return tab;
+}
+
+tabIndex :: (n: *DockNode, title: string) -> s64 {
+    for tab, i: n.Tabs  if tab.Title == title  return i;
+    return -1;
+}
+
+findIn :: (n: *DockNode, title: string) -> *DockNode, s64 {
+    if n == null  return null, -1;
+    at := tabIndex(n, title);
+    if at >= 0  return n, at;
+    for n.Children {
+        found, i := findIn(it, title);
+        if found != null  return found, i;
+    }
+    return null, -1;
+}
+
+findTab :: (sp: *Dock, title: string) -> *DockNode, s64 {
+    n, at := findIn(sp.Root, title);
+    for sp.Detached  if n == null  n, at = findIn(it, title);
+    return n, at;
+}
+
+queueClose :: (sp: *Dock, title: string) {
+    ui := context.UI;
+    for ui.DockActions  if it.Space == sp && it.Title == title  return;
+    arrayAdd(*ui.DockActions, .{ sp, frameString(title) });
+}
+
+isFixedNode :: (n: *DockNode) -> bool {
+    for n.Tabs  if it.Flags & .Fixed != 0  return true;
+    return false;
+}
+
+area :: (n: *DockNode) -> f32 { return n.Rect.Size[0] * n.Rect.Size[1]; }
+
+largestTabs :: (n: *DockNode, skipFixed: bool) -> *DockNode {
+    if n.Children[0] == null  return ifx skipFixed && isFixedNode(n) then null else n;
+    a := largestTabs(n.Children[0], skipFixed);
+    b := largestTabs(n.Children[1], skipFixed);
+    if a == null || (b != null && area(b) > area(a))  return b;
+    return a;
+}
+
+// Puts `fresh` at the place of `old` in the tree.
+replaceNode :: (sp: *Dock, old: *DockNode, fresh: *DockNode) {
+    p := old.Parent;
+    fresh.Parent = p;
+    if p == null  sp.Root = fresh;
+    else          p.Children[ifx p.Children[0] == old then 0 else 1] = fresh;
+}
+
+splitNode :: (sp: *Dock, target: *DockNode, side: DockSide, ratio: f32) -> *DockNode, *DockNode {
+    split := newDockNode(sp);
+    fresh := newDockNode(sp);
+    split.Axis = ifx side == .Left || side == .Right then Axis.X else Axis.Y;
+    r := clamp(ratio, 0.05, 0.95);
+    // A detached window has one node with tabs: its split goes to the space.
+    at := ifx target.View != null then sp.Root else target;
+    replaceNode(sp, at, split);
+    at.Parent = split;
+    fresh.Parent = split;
+    if side == .Left || side == .Top {
+        split.Children = .[fresh, at];
+        split.Ratio = r;
+    } else {
+        split.Children = .[at, fresh];
+        split.Ratio = 1 - r;
+    }
+    placeDock(split, at.Rect);
+    return split.Children[0], split.Children[1];
+}
+
+// Removes a node without tabs. Its sibling takes the space.
+collapse :: (n: *DockNode) {
+    if n.Tabs.Count > 0 || n.Children[0] != null  return;
+    sp := n.Space;
+    if n.View != null {
+        forgetDetached(sp, n);
+        freeDockNode(n);
+        return;
+    }
+    p := n.Parent;
+    if p == null  return;
+    sibling := p.Children[ifx p.Children[0] == n then 1 else 0];
+    replaceNode(sp, p, sibling);
+    freeDockNode(n);
+    freeDockNode(p);
+}
+
+forgetDetached :: (sp: *Dock, n: *DockNode) {
+    for i: 0..<sp.Detached.Count {
+        if sp.Detached[i] != n  continue;
+        removeAt(*sp.Detached, i);
+        return;
+    }
+}
+
+makeView :: (ui: *UIContext, n: *DockNode, r: Rect) -> bool {
+    if ui.Host.Windows.Create == null  return false;
+    title := ifx n.Tabs.Count > 0 then n.Tabs[0].Title else n.Space.ID;
+    id := ui.Host.Windows.Create(title, r, ui.Host.UserData);
+    if id == 0  return false;
+    n.View = heapNew(View);
+    n.View.* = .{ ID = id, Rect = r, Dock = n };
+    arrayAdd(*ui.Views, n.View);
+    arrayAdd(*n.Space.Detached, n);
+    return true;
+}
+
+detach :: (ui: *UIContext, from: *DockNode, at: s64) {
+    if ui.Host.Windows.Create == null  return;
+    n := newDockNode(from.Space);
+    size := ifx rectEmpty(from.Rect) then Vec2.{ 420, 300 } else from.Rect.Size;
+    p := desktopMouse(ui);
+    addTab(n, takeTab(from, at), true);
+    if !makeView(ui, n, .{ p, size }) {
+        // The host could not make the window: the panel stays where it was.
+        addTab(from, n.Tabs[0], true);
+        n.Tabs.Count = 0;
+        freeDockNode(n);
+        return;
+    }
+    collapse(from);
+    changedDock(ui);
+}
+
+// The panels of a closed window go back into the space.
+reattach :: (ui: *UIContext, n: *DockNode) {
+    dest := largestTabs(n.Space.Root, true);
+    if dest == null  dest = largestTabs(n.Space.Root, false);
+    for n.Tabs  addTab(dest, it, true);
+    n.Tabs.Count = 0;
+    forgetDetached(n.Space, n);
+    freeDockNode(n);
+    changedDock(ui);
+}
+
+firstTitle :: (n: *DockNode) -> string, s64 {
+    if n.Children[0] == null  return ifx n.Tabs.Count > 0 then n.Tabs[0].Title else "", 0;
+    for n.Children {
+        title, depth := firstTitle(it);
+        if title.Count > 0  return title, depth + 1;
+    }
+    return "", 0;
+}
+
+dropHome :: (sp: *Dock, title: string) {
+    for i: 0..<sp.Homes.Count {
+        if sp.Homes[i].Title != title  continue;
+        heapFreeString(sp.Homes[i].Title);
+        heapFreeString(sp.Homes[i].Neighbour);
+        removeAt(*sp.Homes, i);
+        return;
+    }
+}
+
+recordHome :: (n: *DockNode, at: s64) {
+    sp := n.Space;
+    title := n.Tabs[at].Title;
+    dropHome(sp, title);
+    h := DockHome.{ Title = heapString(title), Node = n.ID, Index = at, Ratio = 0.5 };
+    p := n.Parent;
+    if p != null {
+        first := p.Children[0] == n;
+        if p.Axis == .X  h.Side = ifx first then DockSide.Left else DockSide.Right;
+        else             h.Side = ifx first then DockSide.Top else DockSide.Bottom;
+        h.Ratio = ifx first then p.Ratio else 1 - p.Ratio;
+        neighbour, depth := firstTitle(p.Children[ifx first then 1 else 0]);
+        h.Neighbour = heapString(neighbour);
+        h.Depth = depth;
+    }
+    arrayAdd(*sp.Homes, h);
+}
+
+nodeByID :: (n: *DockNode, id: u64) -> *DockNode {
+    if n == null || n.ID == id  return n;
+    a := nodeByID(n.Children[0], id);
+    return ifx a != null then a else nodeByID(n.Children[1], id);
+}
+
+restoreHome :: (sp: *Dock, title: string) -> *DockNode, s64 {
+    for h: sp.Homes {
+        if h.Title != title  continue;
+        dest := ifx h.Node != 0 then nodeByID(sp.Root, h.Node) else null;
+        if dest == null && h.Neighbour.Count > 0 {
+            beside, _ := findIn(sp.Root, h.Neighbour);
+            if beside != null {
+                for 0..<h.Depth  if beside.Parent != null  beside = beside.Parent;
+                first, second := splitNode(sp, beside, h.Side, h.Ratio);
+                dest = ifx h.Side == .Left || h.Side == .Top then first else second;
+            }
+        }
+        if dest == null || dest.Children[0] != null  return null, -1;
+        at := clamp(h.Index, cast(s64) 0, dest.Tabs.Count);
+        addTab(dest, newTab(title), false);
+        i := dest.Tabs.Count - 1;
+        for i > at {
+            other := dest.Tabs[i - 1];
+            dest.Tabs[i - 1] = dest.Tabs[i];
+            dest.Tabs[i] = other;
+            i -= 1;
+        }
+        dest.Active = at;
+        dropHome(sp, title);
+        changedDock(context.UI);
+        return dest, at;
+    }
+    return null, -1;
+}
+
+placeDock :: (n: *DockNode, r: Rect) {
+    n.Rect = r;
+    if n.Children[0] == null  return;
+    a := cast(s64) n.Axis;
+    bar := n.Space.Config.Splitter * uiScale(context.UI);
+    room := max(0.0, r.Size[a] - bar);
+    first := r;
+    first.Size[a] = floor(room * n.Ratio);
+    second := r;
+    second.Pos[a] = r.Pos[a] + first.Size[a] + bar;
+    second.Size[a] = room - first.Size[a];
+    placeDock(n.Children[0], first);
+    placeDock(n.Children[1], second);
+}
+
+isShown :: (tab: *DockTab) -> bool { return tab.Seen != 0 && tab.Seen + 1 >= context.UI.FrameIndex; }
+
+isListed :: (tab: *DockTab) -> bool { return isShown(tab) && tab.Flags & .NoTab == 0; }
+
+fixActive :: (n: *DockNode) {
+    if n.Children[0] != null {
+        for n.Children  fixActive(it);
+        return;
+    }
+    if n.Tabs.Count == 0  return;
+    n.Active = clamp(n.Active, cast(s64) 0, n.Tabs.Count - 1);
+    if isShown(*n.Tabs[n.Active])  return;
+    for * tab, i: n.Tabs {
+        if isShown(tab) {
+            n.Active = i;
+            return;
+        }
+    }
+}
+
+barHeight :: (n: *DockNode) -> f32 {
+    for * n.Tabs  if isListed(it)  return min(n.Space.Config.TabHeight * uiScale(context.UI), n.Rect.Size[1]);
+    return 0;
+}
+
+// An element at a rectangle of the window, in pixels.
+fixedAt :: (key: string, r: Rect) -> Element {
+    s := uiScale(context.UI);
+    return .{ Key = key, Position = .Fixed, Inset = .{ Left = r.Pos[0] / s, Top = r.Pos[1] / s }, W = px(r.Size[0] / s), H = px(r.Size[1] / s) };
+}
+
+drawDock :: (n: *DockNode) {
+    if n.Children[0] == null {
+        drawTabs(n);
+        return;
+    }
+    drawSplitter(n);
+    for n.Children  drawDock(it);
+}
+
+drawTabs :: (n: *DockNode) {
+    ui := context.UI;
+    t := *ui.Theme;
+    h := barHeight(n);
+    if h <= 0 || n.Rect.Size[0] <= 0  return;
+    pushSeed(n.ID);
+    defer popSeed();
+    e := fixedAt("ui.dockBar", .{ n.Rect.Pos, .{ n.Rect.Size[0], h } });
+    e.Flags = .NoBars;
+    e.Dir = .Row;
+    e.Gap = .{ 2, 0 };
+    e.Bg = t.Bg;
+    e.OverflowX = .Scroll;
+    e.OverflowY = .Hidden;
+    pushNode(e).View = n.View;
+    for i: 0..<n.Tabs.Count  if isListed(*n.Tabs[i])  drawTab(n, i);
+    popNode();
+}
+
+drawTab :: (n: *DockNode, at: s64) {
+    ui := context.UI;
+    t := *ui.Theme;
+    tab := *n.Tabs[at];
+    flags := NodeFlags.Clickable;
+    if tab.Flags & .Fixed == 0  flags |= .Draggable;
+    pushNode(.{
+        Key = tab.Title, Flags = flags, H = STRETCH, Dir = .Row, Align = .Center, Gap = .{ 6, 0 }, Pad = edgesXY(10, 2), Color = t.TextMuted, Cursor = .Pointer,
+        BorderWidth = .{ Top = 2 }, State = ifx at == n.Active then StateFlags.Checked else 0,
+        Hover = .{ Bg = t.Raised }, Checked = .{ Bg = t.Surface, Color = t.Text, BorderColor = t.Accent }
+    });
+    s := interact(ui.Current);
+    leaf(.{ Key = "text", Text = tab.Title, TextWrap = .None });
+    if tab.Open != null && (iconButton("x", .{ Key = "close" }) || s.MiddleClicked)  queueClose(n.Space, tab.Title);
+    popNode();
+    if s.DragStarted {
+        d := *ui.DockDrag;
+        endDrag(d);
+        d.Active = true;
+        d.Origin = n.Space;
+        d.From = n;
+        d.Title = heapString(tab.Title);
+    }
+    if s.Pressed && n.Active != at {
+        n.Active = at;
+        changedDock(ui);
+    }
+}
+
+endDrag :: (d: *DockDrag) {
+    heapFreeString(d.Title);
+    d.* = .{};
+}
+
+DockGrab :: struct { Ratio: f32; }
+
+drawSplitter :: (n: *DockNode) {
+    ui := context.UI;
+    t := *ui.Theme;
+    a := cast(s64) n.Axis;
+    first := n.Children[0].Rect;
+    r := n.Rect;
+    r.Pos[a] = first.Pos[a] + first.Size[a];
+    r.Size[a] = n.Space.Config.Splitter * uiScale(ui);
+    if rectEmpty(r)  return;
+    pushSeed(n.ID);
+    e := fixedAt("ui.dockSplit", r);
+    e.Flags = .Draggable;
+    e.HitPad = 2;
+    e.Z = 2;
+    e.Bg = t.Divider;
+    e.Hover = .{ Bg = t.Accent };
+    e.Active = .{ Bg = t.Accent };
+    e.Cursor = ifx n.Axis == .X then Cursor.ResizeH else Cursor.ResizeV;
+    bar := leaf(e);
+    popSeed();
+    bar.View = n.View;
+    s := interact(bar);
+    grab := nodeState(bar, DockGrab);
+    if s.Pressed  grab.Ratio = n.Ratio;
+    if !s.Dragging  return;
+    room := n.Rect.Size[a] - r.Size[a];
+    if room <= 0  return;
+    least := min(0.5, n.Space.Config.MinPanel * uiScale(ui) / room);
+    next := clamp(grab.Ratio + (ui.Mouse[a] - ui.PressPos[a]) / room, least, 1 - least);
+    if next != n.Ratio {
+        n.Ratio = next;
+        changedDock(ui);
+    }
+}
+
+windowOrigin :: (ui: *UIContext, v: *View) -> Vec2 { return ifx v != null then v.Rect.Pos else ui.Input.WindowPos; }
+
+desktopMouse :: (ui: *UIContext) -> Vec2 {
+    o := windowOrigin(ui, ui.PointerView);
+    return .{ ui.Mouse[0] + o[0], ui.Mouse[1] + o[1] };
+}
+
+desktopRect :: (ui: *UIContext, n: *DockNode) -> Rect {
+    o := windowOrigin(ui, n.View);
+    return .{ .{ n.Rect.Pos[0] + o[0], n.Rect.Pos[1] + o[1] }, n.Rect.Size };
+}
+
+// The side whose border is nearest to `p`, when it is nearer than `band` pixels on each axis.
+zoneAt :: (r: Rect, p: Vec2, band: Vec2) -> DockZone {
+    if !rectContains(r, p)  return .None;
+    l := (p[0] - r.Pos[0]) / band[0];
+    t := (p[1] - r.Pos[1]) / band[1];
+    rr := (r.Pos[0] + r.Size[0] - p[0]) / band[0];
+    b := (r.Pos[1] + r.Size[1] - p[1]) / band[1];
+    m := min(min(l, rr), min(t, b));
+    if m > 1    return .Center;
+    if m == l   return .Left;
+    if m == rr  return .Right;
+    if m == t   return .Top;
+    return .Bottom;
+}
+
+zoneRect :: (r: Rect, zone: DockZone, part: f32) -> Rect {
+    out := r;
+    if zone == {
+        case .Left;   out.Size[0] *= part;
+        case .Right;  out.Size[0] *= part; out.Pos[0] += r.Size[0] * (1 - part);
+        case .Top;    out.Size[1] *= part;
+        case .Bottom; out.Size[1] *= part; out.Pos[1] += r.Size[1] * (1 - part);
+        case;
+    }
+    return out;
+}
+
+hitTabs :: (ui: *UIContext, n: *DockNode, p: Vec2) -> *DockNode {
+    if n.Children[0] == null  return ifx rectContains(desktopRect(ui, n), p) then n else null;
+    a := hitTabs(ui, n.Children[0], p);
+    return ifx a != null then a else hitTabs(ui, n.Children[1], p);
+}
+
+scanZones :: (sp: *Dock) {
+    ui := context.UI;
+    d := *ui.DockDrag;
+    if !d.Active  return;
+    p := desktopMouse(ui);
+    hit: *DockNode;
+    // A detached window is over the main window.
+    for sp.Detached  if hit == null  hit = hitTabs(ui, it, p);
+    if hit == null {
+        whole := sp.Rect;
+        o := ui.Input.WindowPos;
+        whole.Pos = .{ whole.Pos[0] + o[0], whole.Pos[1] + o[1] };
+        band := min(DOCK_OUTER_BAND * uiScale(ui), min(whole.Size[0], whole.Size[1]) * 0.25);
+        zone := zoneAt(whole, p, .{ band, band });
+        if zone != .None && zone != .Center && sp.Root.Children[0] != null {
+            d.Space = sp;
+            d.Target = sp.Root;
+            d.Zone = zone;
+            d.Rect = zoneRect(whole, zone, 0.25);
+            return;
+        }
+        hit = hitTabs(ui, sp.Root, p);
+    }
+    if hit == null  return;
+    r := desktopRect(ui, hit);
+    zone := zoneAt(r, p, .{ r.Size[0] * DOCK_EDGE_PART, r.Size[1] * DOCK_EDGE_PART });
+    if hit.View != null && zone != .None  zone = .Center;
+    if zone == .Center && isFixedNode(hit)  return;
+    d.Space = sp;
+    d.Target = hit;
+    d.Zone = zone;
+    d.Rect = ifx zone == .Center then r else zoneRect(r, zone, 0.5);
+}
+
+drawDockDrag :: (sp: *Dock) {
+    ui := context.UI;
+    t := *ui.Theme;
+    d := *ui.DockDrag;
+    if !d.Active  return;
+    if d.Space == sp && d.Zone != .None {
+        r := d.Rect;
+        o := windowOrigin(ui, d.Target.View);
+        r.Pos = .{ r.Pos[0] - o[0], r.Pos[1] - o[1] };
+        e := fixedAt("ui.dockDrop", r);
+        e.Flags = .Floating | .PassThrough;
+        e.Z = 20000;
+        e.Bg = fade(t.Accent, 0.3);
+        e.BorderColor = t.Accent;
+        e.BorderWidth = edgesAll(2);
+        e.Radius = cornersAll(4);
+        leaf(e).View = d.Target.View;
+    }
+    if d.Origin == sp {
+        s := uiScale(ui);
+        ghost := leaf(.{
+            Key = "ui.dockGhost", Text = d.Title, Flags = .Floating | .PassThrough, Position = .Fixed, Z = 20001, TextWrap = .None,
+            Inset = .{ Left = ui.Mouse[0] / s + 10, Top = ui.Mouse[1] / s + 10 }, Pad = edgesXY(10, 4), Bg = t.Overlay,
+            BorderColor = t.Accent, BorderWidth = edgesAll(1), Radius = cornersAll(4)
+        });
+        ghost.View = ui.PointerView;
+    }
+}
+
+writeDockNode :: (section: string, n: *DockNode, serial: *s64) -> string {
+    name := fprint("n%", serial.*);
+    serial.* += 1;
+    if n.Children[0] != null {
+        a := writeDockNode(section, n.Children[0], serial);
+        b := writeDockNode(section, n.Children[1], serial);
+        setSetting(section, fprint("%.split", name), fprint("% % % %", ifx n.Axis == .X then "row" else "column", numberText(cast(f64) n.Ratio, 4), a, b));
+        return name;
+    }
+    titles: [..] string;
+    titles.Allocator = context.UI.Frame;
+    for n.Tabs  arrayAdd(*titles, it.Title);
+    setSetting(section, fprint("%.tabs", name), Str.join(titles, "\n", context.UI.Frame));
+    setSettingNumber(section, fprint("%.active", name), cast(f64) n.Active);
+    if n.View != null {
+        r := n.View.Rect;
+        setSettingVec(section, fprint("%.pos", name), r.Pos);
+        setSettingVec(section, fprint("%.size", name), r.Size);
+    }
+    return name;
+}
+
+readDock :: (ui: *UIContext, sp: *Dock) -> bool {
+    section := fprint("dock.%", sp.ID);
+    root, ok := setting(section, "root");
+    if !ok  return false;
+    fresh := readDockNode(section, sp, root, null, 0);
+    if fresh == null  return false;
+    clearDock(sp);
+    sp.Root = fresh;
+
+    list, _ := setting(section, "detached");
+    for Str.splitAll(Str.trimSpace(list), " ", ui.Frame) {
+        if it.Count == 0  continue;
+        n := readDockNode(section, sp, it, null, 0);
+        if n == null  continue;
+        pos, okPos := settingVec(section, fprint("%.pos", it));
+        size, okSize := settingVec(section, fprint("%.size", it));
+        if okPos && okSize && makeView(ui, n, .{ pos, size })  continue;
+        dest := largestTabs(sp.Root, false);
+        for tab: n.Tabs  addTab(dest, tab, false);
+        n.Tabs.Count = 0;
+        freeDockTree(n);
+    }
+
+    prefix := fprint("%\nhome.", section);
+    slot: s64 = 0;
+    for true {
+        k, v, found := Table.nextEntry(ui.Persist, *slot);
+        if !found  break;
+        if !Str.startsWith(k, prefix)  continue;
+        side, rest, _ := Str.cut(v.*, " ");
+        ratio, rest2, _ := Str.cut(rest, " ");
+        depth, neighbour, _ := Str.cut(rest2, " ");
+        s, okSide := parseNumber(side);
+        r, okRatio := parseNumber(ratio);
+        d, okDepth := parseNumber(depth);
+        if !okSide || !okRatio || !okDepth || s < 0 || s > 3 || d < 0 || d > 32  continue;
+        arrayAdd(*sp.Homes, .{
+            Title = heapString(k[prefix.Count..<k.Count]), Neighbour = heapString(neighbour), Side = cast(DockSide) cast(s64) s,
+            Ratio = cast(f32) r, Depth = cast(s64) d
+        });
+    }
+    return true;
+}
+
+MAX_DOCK_DEPTH :: 32;
+
+readDockNode :: (section: string, sp: *Dock, name: string, parent: *DockNode, depth: s64) -> *DockNode {
+    ui := context.UI;
+    split, isSplit := setting(section, fprint("%.split", name));
+    if isSplit && depth < MAX_DOCK_DEPTH {
+        parts := Str.splitAll(split, " ", ui.Frame);
+        if parts.Count != 4  return null;
+        ratio, ok := parseNumber(parts[1]);
+        n := newDockNode(sp);
+        n.Parent = parent;
+        n.Axis = ifx parts[0] == "row" then Axis.X else Axis.Y;
+        n.Ratio = ifx ok then cast(f32) clamp(ratio, 0.05, 0.95) else 0.5;
+        a := readDockNode(section, sp, parts[2], n, depth + 1);
+        b := readDockNode(section, sp, parts[3], n, depth + 1);
+        if a == null || b == null {
+            freeDockTree(a);
+            freeDockTree(b);
+            freeDockNode(n);
+            return null;
+        }
+        n.Children = .[a, b];
+        return n;
+    }
+    titles, ok := setting(section, fprint("%.tabs", name));
+    if !ok  return null;
+    n := newDockNode(sp);
+    n.Parent = parent;
+    for Str.splitAll(titles, "\n", ui.Frame)  if it.Count > 0  addTab(n, newTab(it), false);
+    active, okActive := settingNumber(section, fprint("%.active", name));
+    if okActive  n.Active = clamp(cast(s64) active, cast(s64) 0, max(cast(s64) 0, n.Tabs.Count - 1));
+    return n;
+}

@@ -1,759 +1,512 @@
 // UI: widgets.sm (zlib license, see LICENSE-ZLIB).
 //
-// Widgets are procedures that return their result at once: `if button("Save")  save();`.
-// Containers are `#expand` macros with a trailing block, so the end call cannot be forgotten.
-// Each widget takes `loc := #caller_location` for its ID. No widget allocates outside the
-// UI arenas (except textInput mutating the caller's `[..] u8` buffer).
+// Widgets are procedures that return their result at once: `if button("Save")  save();`. Each one
+// takes `el`, an Element that is merged over its defaults, and `loc` for its ID. A widget with a
+// value and a label puts the label in a column on the left, so the widgets of a form line up.
 
-// Scopes
+LABEL_WIDTH :: 42.0;        // percent of the row
 
-// within(n) { ... }: adds widgets to `n` instead of the current container.
-within :: (n: *Node, body: Code) #expand {
-    __old := context.UI.Current;
-    context.UI.Current = n;
-    defer context.UI.Current = __old;
-    #insert body;
+// The look of a control: background, border and the colors of the states.
+controlElement :: () -> Element {
+    t := uiTheme();
+    return .{
+        Flags = .Clickable | .Focusable, Pad = edgesXY(10, 4), Bg = t.Raised, BorderColor = t.Border, BorderWidth = edgesAll(1),
+        Radius = cornersAll(5), Cursor = .Pointer, TextAlign = .Center, TextAlignV = .Center, TextWrap = .None,
+        Hover        = .{ Bg = t.Overlay },
+        FocusVisible = .{ BorderColor = t.AccentHover },
+        Active       = .{ Bg = t.Selection },
+        Disabled     = .{ Opacity = alpha(0.45), Cursor = .NotAllowed },
+        Transition   = .{ Props = .Bg | .BorderColor, Duration = 0.08 }
+    };
 }
 
-// uiKey(entity.ID) { ... }: IDs in the block depend on `key`, not on the order of calls.
-uiKey :: (key: $K, body: Code) #expand {
-    pushSeed(keySeed(key));
-    defer popSeed();
-    #insert body;
+label :: (text: string, el: Element = .{}, loc := #caller_location) -> *Node {
+    n := leafMerged(.{ Text = text }, el, loc);
+    context.UI.Last = n;
+    return n;
 }
 
-pushStyle :: (style: Style) {
-    ui := context.UI;
-    assert(ui.StyleDepth < MAX_DEPTH, "UI: styles nested deeper than MAX_DEPTH");
-    ui.Styles[ui.StyleDepth] = style;
-    ui.StyleDepth += 1;
+// A label in a weaker color.
+hint :: (text: string, el: Element = .{}, loc := #caller_location) {
+    context.UI.Last = leafMerged(.{ Text = text, Color = uiTheme().TextMuted }, el, loc);
 }
 
-popStyle :: () {
-    ui := context.UI;
-    assert(ui.StyleDepth > 1, "UI: popStyle without pushStyle");
-    ui.StyleDepth -= 1;
+heading :: (text: string, el: Element = .{}, loc := #caller_location) {
+    context.UI.Last = leafMerged(.{ Text = text, FontSize = context.UI.Root.Base.FontSize * 1.2, TextWrap = .Ellipsis }, el, loc);
 }
 
-currentStyle :: () -> Style { ui := context.UI; return ui.Styles[ui.StyleDepth - 1]; }
+// Takes the free space of the container.
+spacer :: (loc := #caller_location) { leaf(.{ Key = "", W = FILL, H = FILL }, loc); }
 
-// withStyle(s) { ... }: nodes made in the block copy `s`.
-withStyle :: (style: Style, body: Code) #expand {
-    pushStyle(style);
-    defer popStyle();
-    #insert body;
-}
-
-// disabled(cond) { ... }: disables all nodes created in the block when `cond` is true.
-disabled :: (cond: bool, body: Code) #expand {
-    if cond  context.UI.DisabledDepth += 1;
-    defer if cond  context.UI.DisabledDepth -= 1;
-    #insert body;
-}
-
-// focusScope() { ... }: traps Tab focus cycling inside this subtree (e.g. modals).
-focusScope :: (loc := #caller_location, body: Code) #expand {
-    pushNode("", .{ Flags = .FocusScope, Width = FILL, Height = FIT }, loc);
-    defer popNode();
-    #insert body;
-}
-
-// Keyed lists
-//
-// for uiList(entities) { label(it.Name); }
-//
-// Each element gets a key scope. The key is the field with `@uiKey`, else the index.
-// With a `@uiKey` field the widgets keep their state when the list is sorted or changed.
-
-KeyedList :: struct ($T: Type) { Items: [] T; }
-
-uiList :: (items: [] $T) -> KeyedList(T) { return .{ items }; }
-
-forExpansion :: (list: KeyedList($T), body: Code, flags: ForFlags) #expand {
-    BY_POINTER :: cast(bool) (flags & .Pointer);
-    for __index: 0..<list.Items.Count {
-        __item := *list.Items[__index];
-        pushSeed(listKey(__item, __index));
-        defer popSeed();
-        #if BY_POINTER  `it := __item;
-        else            `it := __item.*;
-        `itIndex := __index;
-        #insert body;
-    }
-}
-
-listKey :: (item: *$T, index: s64) -> u64 #no_warnings("unused_param") {
-    #insert #run listKeyCode(T);
-}
-
-listKeyCode :: (T: Type) -> string #compile_time {
-    info := cast(*TypeInfo) T;
-    if info.Type == .Struct {
-        for (cast(*TypeInfoStruct) info).Members {
-            if hasNote(it.Notes, "uiKey")  return tprint("return keySeed(item.%);", it.Name);
-        }
-    }
-    return "return cast(u64) index;";
-}
-
-// Containers
-
-box :: (spec: NodeSpec, loc := #caller_location, body: Code) #expand {
-    pushNode("", spec, loc);
-    defer popNode();
-    #insert body;
-}
-
-row :: (gap: f32 = -1, loc := #caller_location, body: Code) #expand {
-    __n := pushNode("", .{ Layout = .X }, loc);
-    if gap >= 0  __n.Style.Gap = gap;
-    defer popNode();
-    #insert body;
-}
-
-column :: (gap: f32 = -1, loc := #caller_location, body: Code) #expand {
-    __n := pushNode("", .{ Layout = .Y }, loc);
-    if gap >= 0  __n.Style.Gap = gap;
-    defer popNode();
-    #insert body;
-}
-
-panel :: (title: string = "", loc := #caller_location, body: Code) #expand {
-    __flags: NodeFlags = .Background | .Border;
-    if title.Count > 0  __flags |= .Text;
-    pushNode(title, .{ Flags = __flags, Width = FILL }, loc);
-    defer popNode();
-    #insert body;
-}
-
-// A clipped region with a fixed height that scrolls with the mouse wheel.
-scroll :: (height: f32, loc := #caller_location, body: Code) #expand {
-    pushNode("", .{ Flags = .Clip | .Scroll, Width = FILL, Height = px(height) }, loc);
-    defer popNode();
-    #insert body;
-}
-
-scrollArea :: (width: Size = FILL, height: Size = FILL, scrollX: bool = false, scrollY: bool = true, loc := #caller_location, body: Code) #expand {
-    __flags: NodeFlags = .Clip;
-    if scrollX  __flags |= .ScrollX;
-    if scrollY  __flags |= .Scroll;
-    pushNode("", .{ Flags = __flags, Width = width, Height = height }, loc);
-    defer popNode();
-    #insert body;
-}
-
-// Virtualized list: computes the visible [first, last) window from the nearest scrolling ancestor.
-virtualRange :: (count: s64, rowH: f32, overscan: s64 = 2) -> s64, s64 {
-    if count <= 0 || rowH <= 0  return 0, 0;
-    ui := context.UI;
-    viewH := ui.Input.ViewH;
-    off: f32 = 0;
-
-    p := ui.Current;
-    for p != null {
-        if p.Spec.Flags & .Scroll != 0 {
-            off = p.Scroll[1];
-            pad := nodePadEdges(p);
-            innerH := p.Rect.Size[1] - pad.Top - pad.Bottom;
-            if innerH > 0  viewH = innerH;
-            break;
-        }
-        p = p.Parent;
-    }
-
-    first := clamp(cast(s64) (off / rowH) - overscan, cast(s64) 0, count);
-    last  := clamp(cast(s64) ((off + viewH) / rowH) + 1 + overscan, first, count);
-    return first, last;
-}
-
-VirtualState :: struct { Tail: f32; }
-
-virtualBegin :: (count: s64, rowH: f32, overscan: s64 = 2, loc := #caller_location) -> s64, s64 {
-    first, last := virtualRange(count, rowH, overscan);
-    totalH := cast(f32) max(cast(s64) 0, count) * max(0.0, rowH);
-    n := pushNode("", .{ Layout = .Y, Width = FILL, Height = px(totalH) }, loc);
-    n.Style.Padding = 0;
-    n.Style.Gap = 0;
-
-    st := uiState(VirtualState, .{});
-    st.Tail = cast(f32) (count - last) * rowH;
-
-    headH := cast(f32) first * rowH;
-    if headH > 0 {
-        h := touchNode(makeID("vhead", loc), "", .{ Width = FILL, Height = px(headH) });
-        h.Style.Padding = 0;
-    }
-    return first, last;
-}
-
-virtualEnd :: (loc := #caller_location) {
-    st := uiState(VirtualState, .{});
-    if st.Tail > 0 {
-        t := touchNode(makeID("vtail", loc), "", .{ Width = FILL, Height = px(st.Tail) });
-        t.Style.Padding = 0;
-    }
-    popNode();
-}
-
-WindowState :: struct {
-    Open: bool = true;
-    X:    f32  = 20;
-    Y:    f32  = 20;
-    Z:    s16  = 10;
-}
-
-// window("Settings") { ... }: a floating panel. Drag the title bar to move it; clicking
-// anywhere inside raises it above other windows.
-window :: (title: string, width: f32 = 280, loc := #caller_location, body: Code) #expand {
-    __w := pushNode(title, .{ Flags = .Floating | .Background | .Border | .Clip, Width = px(width) }, loc);
-    defer popNode();
-    if windowChrome(__w) {
-        #insert body;
-    }
-}
-
-windowChrome :: (w: *Node) -> bool {
-    ui := context.UI;
-    initZ := ui.NextWindowZ;
-    ui.NextWindowZ += 1;
-    st := uiState(WindowState, .{ X = 20 + 300 * cast(f32) ui.WindowCount, Z = initZ });
-    ui.WindowCount += 1;
-
-    // Raise window to front when pressed anywhere in its subtree.
-    if ui.PressedID != 0 && isInSubtree(w.ID, findNode(ui.PressedID)) {
-        ui.NextWindowZ += 1;
-        st.Z = ui.NextWindowZ;
-    }
-    w.Spec.Z = st.Z;
-
-    bar := touchNode(makeID("", #caller_location), w.Label, .{ Flags = .Clickable | .Draggable | .Background | .Text, Layout = .X, Width = FILL });
-    bar.Style.Background = bar.Style.Border;
-
-    sig := interact(bar);
-    if sig.Dragging {
-        st.X += sig.DragX;
-        st.Y += sig.DragY;
-    }
-    within(bar) {
-        spacer();
-        if button(ifx st.Open then "-" else "+")  st.Open = !st.Open;
-    }
-
-    w.Rect.Pos[0] = st.X;
-    w.Rect.Pos[1] = st.Y;
-    return st.Open;
-}
-
-// popup(*open, x, y) { ... }: floating overlay that closes on Escape or outside click.
-popup :: (open: *bool, x: f32, y: f32, width: f32 = 200, loc := #caller_location, body: Code) #expand {
-    if open.* {
-        __p := pushNode("", .{
-            Flags = .Floating | .Background | .Border | .Clip | .FocusScope,
-            Width = px(width),
-            Z     = 500
-        }, loc);
-        __p.Rect.Pos = .{ x, y };
-        defer popNode();
-        if popupCloseCheck(__p) {
-            open.* = false;
-        } else {
-            #insert body;
-        }
-    }
-}
-
-popupCloseCheck :: (p: *Node) -> bool {
-    ui := context.UI;
-    if uiTakeKey(.Escape)  return true;
-    if ui.PressedID != 0 && !isInSubtree(p.ID, findNode(ui.PressedID))  return true;
-    if ui.Input.MouseDown && !ui.MouseWasDown && ui.PressedID == 0  return true;
-    return false;
-}
-
-// treeNode("Physics") { ... }: a section that opens and closes. The flag is retained.
-treeNode :: (title: string, loc := #caller_location, body: Code) #expand {
-    __t := pushNode(title, .{ Width = FILL }, loc);
-    defer popNode();
-    if sectionHeader(__t) {
-        #insert body;
-    }
-}
-
-sectionHeader :: (n: *Node) -> bool {
-    open := uiState(bool, false);
-    text := tprint("% %", ifx open.* then "v" else ">", n.Label);
-    head := touchNode(makeID("", #caller_location), text, .{ Flags = .Clickable | .Focusable | .Background | .Text, Width = FILL });
-    if interact(head).Clicked  open.* = !open.*;
-    return open.*;
-}
-
-// Widgets
-
-label :: (text: string, loc := #caller_location) {
-    touchNode(makeID(text, loc), text, .{ Flags = .Text });
-}
-
-spacer :: (loc := #caller_location) {
-    touchNode(makeID("", loc), "", .{ Width = FILL, Height = FILL });
-}
-
-// Auto-oriented separator: horizontal in a column, vertical in a row.
+// A line across the container.
 divider :: (loc := #caller_location) {
     ui := context.UI;
-    isRow := ui.Current != null && ui.Current.Spec.Layout == .X;
-    spec := ifx isRow
-        then NodeSpec.{ Flags = .Background, Width = px(1), Height = FILL }
-        else NodeSpec.{ Flags = .Background, Width = FILL, Height = px(1) };
-    n := touchNode(makeID("divider", loc), "", spec);
-    n.Style.Background = ui.Theme.Divider;
-    n.Style.Padding = 0;
-    n.Style.Rounding = 0;
+    dir := ui.Current.Base.Dir;
+    row := dir == .Row || dir == .RowReverse;
+    leaf(.{ W = ifx row then px(1) else STRETCH, H = ifx row then STRETCH else px(1), Bg = ui.Theme.Divider }, loc);
 }
 
-button :: (text: string, loc := #caller_location) -> bool {
-    n := touchNode(makeID(text, loc), text, .{ Flags = .Clickable | .Focusable | .Background | .Text });
-    return interact(n).Clicked;
+button :: (text: string, el: Element = .{}, loc := #caller_location) -> bool {
+    e := controlElement();
+    e.Text = text;
+    return interact(leafMerged(e, el, loc)).Clicked;
 }
 
-checkbox :: (text: string, value: *bool, loc := #caller_location) -> bool {
-    n := pushNode(text, .{ Flags = .Clickable | .Focusable | .Text, Layout = .X }, loc);
-    defer popNode();
+// The main action of a form.
+primaryButton :: (text: string, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    e := controlElement();
+    e.Text = text;
+    e.Bg = t.Accent;
+    e.Color = t.AccentText;
+    e.BorderColor = t.Accent;
+    e.Hover = .{ Bg = t.AccentHover, BorderColor = t.AccentHover };
+    e.Active = .{ Bg = mixColor(t.Accent, t.Bg, 0.25) };
+    e.FocusVisible = .{ BorderColor = t.Text };
+    return interact(leafMerged(e, el, loc)).Clicked;
+}
 
+// A small button without a background, for one character or a short text.
+iconButton :: (text: string, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    return interact(leafMerged(.{
+        Text = text, Flags = .Clickable | .Focusable | .KeepFocus, MinW = 20, Pad = edgesXY(4, 0), Radius = cornersAll(4), Color = t.TextMuted, Cursor = .Pointer,
+        TextAlign = .Center, TextAlignV = .Center, TextWrap = .None,
+        Hover = .{ Bg = t.Overlay, Color = t.Text }, FocusVisible = .{ Bg = t.Overlay, Color = t.Text }, Disabled = .{ Opacity = alpha(0.45) }
+    }, el, loc)).Clicked;
+}
+
+// A button that shows whether `value` is on.
+toggleButton :: (text: string, value: *bool, el: Element = .{}, loc := #caller_location) -> bool {
+    changed := optionButton(text, value.*, el, loc);
+    if changed  value.* = !value.*;
+    return changed;
+}
+
+optionButton :: (text: string, on: bool, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    e := controlElement();
+    e.Text = text;
+    e.Checked = .{ Bg = t.Selection, BorderColor = t.Accent, Color = t.Text };
+    if on  e.State = .Checked;
+    return interact(leafMerged(e, el, loc)).Clicked;
+}
+
+// A row of the whole width that can be selected: lists and trees.
+selectable :: (text: string, selected: bool, el: Element = .{}, loc := #caller_location) -> Signal {
+    t := uiTheme();
+    return interact(leafMerged(.{
+        Text = text, Flags = .Clickable | .Focusable, W = FILL, Pad = edgesXY(6, 3), Radius = cornersAll(4), Cursor = .Pointer, TextWrap = .Ellipsis,
+        State = ifx selected then StateFlags.Checked else 0,
+        Hover = .{ Bg = t.Raised }, Checked = .{ Bg = t.Selection }, FocusVisible = .{ Bg = t.Overlay }
+    }, el, loc));
+}
+
+checkbox :: (text: string, value: *bool, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    n := openChoice(text, value.*, el, loc);
+    changed := interact(n).Clicked;
+    if changed {
+        value.* = !value.*;
+        n.State ^= .Checked;
+    }
+    on := value.*;
+    b := leaf(.{ Key = "box", W = px(16), H = px(16), Radius = cornersAll(4), BorderWidth = edgesAll(1), BorderColor = ifx on then t.Accent else t.Border, Bg = ifx on then t.Accent else t.Raised });
+    if on  paintPath([3] Vec2.[.{ 4, 8 }, .{ 7, 11 }, .{ 12, 5 }], 2, t.AccentText, n = b);
+    closeChoice(text, n);
+    return changed;
+}
+
+// One of the values of an option.
+radio :: (text: string, value: *$T, option: T, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    n := openChoice(text, value.* == option, el, loc);
+    changed := interact(n).Clicked && value.* != option;
+    if changed  value.* = option;
+    on := value.* == option;
+    b := leaf(.{ Key = "dot", W = px(16), H = px(16), Radius = cornersAll(8), BorderWidth = edgesAll(1), BorderColor = ifx on then t.Accent else t.Border, Bg = t.Raised });
+    if on  paintCircle(8, 8, 4, t.Accent, n = b);
+    closeChoice(text, n);
+    return changed;
+}
+
+// A checkbox as a switch.
+toggle :: (text: string, value: *bool, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    n := openChoice(text, value.*, el, loc);
     changed := interact(n).Clicked;
     if changed  value.* = !value.*;
-    if value.*  n.State |= .Checked;
-
-    box := touchNode(makeID("", loc), "", .{ Flags = .Background | .Border, Width = px(LINE_H), Height = px(LINE_H) });
-    if value.*  box.Style.Background = box.Style.Active;
+    on := value.*;
+    pushNode(.{ Key = "track", W = px(32), H = px(18), Radius = cornersAll(9), Bg = ifx on then t.Accent else t.Overlay, Position = .Relative, Transition = .{ Props = .Bg, Duration = 0.12 } });
+    leaf(.{ Key = "knob", Position = .Absolute, W = px(14), H = px(14), Radius = cornersAll(7), Bg = t.AccentText,
+            Inset = .{ Left = ifx on then 16.0 else 2.0, Top = 2 }, Transition = .{ Props = .Inset, Duration = 0.12, Ease = .OutCubic } });
+    popNode();
+    closeChoice(text, n);
     return changed;
 }
 
-toggle :: (text: string, value: *bool, loc := #caller_location) -> bool {
-    n := pushNode(text, .{ Flags = .Clickable | .Focusable | .Text, Layout = .X, Align = .Center }, loc);
-    defer popNode();
+openChoice :: (text: string, on: bool, el: Element, loc: SourceCodeLocation) -> *Node {
+    t := uiTheme();
+    return pushMerged(.{
+        Key = ifx text.Count > 0 then fprint("%@%", text, loc.LineNumber) else "", Flags = .Clickable | .Focusable, Dir = .Row, W = FIT, Align = .Center, Gap = .{ 8, 0 }, Pad = edgesXY(2, 2),
+        Radius = cornersAll(5), Cursor = .Pointer, State = ifx on then StateFlags.Checked else 0,
+        BorderWidth = edgesAll(1), FocusVisible = .{ BorderColor = t.AccentHover }, Disabled = .{ Opacity = alpha(0.45), Cursor = .NotAllowed }
+    }, el, loc);
+}
 
-    changed := interact(n).Clicked;
-    if changed  value.* = !value.*;
-    if value.*  n.State |= .Checked;
+closeChoice :: (text: string, n: *Node) {
+    if text.Count > 0  leaf(.{ Key = "text", Text = text });
+    popNode();
+    context.UI.Last = n;
+}
 
-    trackW := LINE_H * 1.9;
-    track := touchNode(makeID("track", loc), "", .{ Flags = .Background | .Border, Width = px(trackW), Height = px(LINE_H) });
-    track.Style.Rounding = LINE_H * 0.5;
-    track.Style.Padding = 2;
-    if value.*  track.Style.Background = track.Style.Active;
+// Opens a row with the label of a widget. The widget is the next node. The caller closes it with popNode.
+openField :: (text: string, loc: SourceCodeLocation) {
+    pushNode(.{ Key = fprint("field%@%", text, loc.LineNumber), Dir = .Row, Align = .Center, Gap = .{ 8, 0 } }, loc);
+    if text.Count > 0  leaf(.{ Key = "label", Text = text, W = pct(LABEL_WIDTH), Color = uiTheme().TextMuted, TextWrap = .Ellipsis });
+}
 
-    knobSize := LINE_H - 4;
-    knobX := ifx value.* then trackW - knobSize - 2 else 2.0;
-    within(track) {
-        paintRect(.{ .{ knobX, 2 }, .{ knobSize, knobSize } }, context.UI.Theme.AccentText, knobSize * 0.5, true);
+// A number between two limits. The arrow keys change it by a step, Page Up and Page Down by ten,
+// Shift makes the step ten times finer, Home and End go to the limits.
+slider :: (text: string, value: *$T, lo: T, hi: T, step: T = 0, el: Element = .{}, loc := #caller_location) -> bool
+#modify { return isNumber(T), "slider: T must be an integer or a float type"; }
+{
+    IS_INT :: #run isInteger(T);
+    openField(text, loc);
+    v := cast(f64) value.*;
+    s := cast(f64) step;
+    #if IS_INT { if s <= 0  s = 1; }
+    changed := sliderTrack(*v, cast(f64) lo, cast(f64) hi, s, el);
+    #if IS_INT  value.* = cast(T) round(v);
+    else        value.* = cast(T) v;
+    last := context.UI.Last;
+    leaf(.{ Key = "value", Text = numberText(v, ifx IS_INT then 0 else 3), MinW = 44, TextAlign = .End, TextWrap = .None, Color = uiTheme().TextMuted });
+    context.UI.Last = last;
+    popNode();
+    return changed;
+}
+
+sliderTrack :: (value: *f64, lo: f64, hi: f64, step: f64, el: Element) -> bool {
+    t := uiTheme();
+    n := pushMerged(.{
+        Key = "track", Flags = .Clickable | .Focusable | .Draggable, W = FILL, MinW = 40, H = px(18), Position = .Relative, Cursor = .Pointer,
+        Disabled = .{ Opacity = alpha(0.45), Cursor = .NotAllowed }
+    }, el, #caller_location);
+    s := interact(n);
+    v := value.*;
+    span := hi - lo;
+    if s.Held && !n.FirstPass {
+        w := n.Rect.Size[0] / n.Zoom - 14;
+        k := clamp((s.Mouse[0] - 7) / max(1.0, w), 0.0, 1.0);
+        if context.UI.Config.RightToLeft  k = 1 - k;
+        v = lo + span * cast(f64) k;
     }
-    return changed;
-}
-
-radio :: (text: string, value: *$T, option: T, loc := #caller_location) -> bool {
-    n := pushNode(text, .{ Flags = .Clickable | .Focusable | .Text, Layout = .X, Align = .Center }, loc);
-    defer popNode();
-
-    selected := value.* == option;
-    changed := false;
-    if interact(n).Clicked && !selected {
-        value.* = option;
-        selected = true;
-        changed = true;
+    if s.Focused {
+        unit := ifx step > 0 then step else span * 0.02;
+        fine := ifx step > 0 then step else span * 0.002;
+        if uiTakeDirection(.Left)           v -= unit;
+        if uiTakeDirection(.Right)          v += unit;
+        if uiTakeDirection(.Left, .Shift)   v -= fine;
+        if uiTakeDirection(.Right, .Shift)  v += fine;
+        if uiTakeKey(.PageDown)             v -= unit * 10;
+        if uiTakeKey(.PageUp)               v += unit * 10;
+        if uiTakeKey(.Home)                 v = lo;
+        if uiTakeKey(.End)                  v = hi;
     }
-    if selected  n.State |= .Checked;
-
-    dot := touchNode(makeID("dot", loc), "", .{ Flags = .Background | .Border, Width = px(LINE_H), Height = px(LINE_H) });
-    dot.Style.Rounding = LINE_H * 0.5;
-    if selected  dot.Style.Background = dot.Style.Active;
-    return changed;
-}
-
-slider :: (text: string, value: *f32, lo: f32, hi: f32, loc := #caller_location) -> bool {
-    ui := context.UI;
-    pushNode(text, .{ Flags = .Text, Layout = .X, Width = FILL }, loc);
-    defer popNode();
-
-    track := touchNode(makeID("", loc), "", .{ Flags = .Clickable | .Focusable | .Background, Width = FILL, Height = px(LINE_H) });
-    track.Style.Padding = 0;
-
+    if step > 0 && v != value.*  v = lo + round((v - lo) / step) * step;
     changed := false;
-    sig := interact(track);
-    if sig.Pressed || sig.Dragging {
-        t := clamp((ui.Input.MouseX - track.Rect.Pos[0]) / max(1.0, track.Rect.Size[0]), 0.0, 1.0);
-        v := lo + (hi - lo) * t;
+    if v != value.* {
+        v = clamp(v, min(lo, hi), max(lo, hi));
         changed = v != value.*;
         value.* = v;
     }
-    if sig.Focused {
-        step := (hi - lo) * 0.02;
-        if uiTakeKey(.Left)  { value.* = clamp(value.* - step, lo, hi); changed = true; }
-        if uiTakeKey(.Right) { value.* = clamp(value.* + step, lo, hi); changed = true; }
-    }
-
-    span := hi - lo;
-    t := ifx span != 0 then clamp((value.* - lo) / span, 0.0, 1.0) else 0.0;
-    within(track) {
-        thumb := touchNode(makeID("", loc), "", .{ Flags = .Background, Width = px(t * track.Rect.Size[0]), Height = FILL });
-        thumb.Style.Background = thumb.Style.Active;
-    }
-    label(tprint("%", value.*), loc);
+    k := ifx span != 0 then cast(f32) clamp((value.* - lo) / span, 0.0, 1.0) else 0.0;
+    pushNode(.{ Key = "rail", Position = .Absolute, W = FILL, H = px(4), Anchor = .{ 0, 0.5 }, Inset = .{ Left = 7, Right = 7, Top = 0 }, Radius = cornersAll(2), Bg = t.Overlay });
+    leaf(.{ Key = "fill", W = pct(k * 100), H = px(4), Radius = cornersAll(2), Bg = t.Accent });
+    popNode();
+    pushNode(.{ Key = "way", Position = .Absolute, W = FILL, H = px(14), Anchor = .{ 0, 0.5 }, Inset = .{ Left = 0, Right = 0 } });
+    knob := leaf(.{ Key = "knob", Position = .Absolute, W = px(14), H = px(14), Anchor = .{ k, 0.5 }, Radius = cornersAll(7), Bg = t.AccentText, BorderWidth = edgesAll(1), BorderColor = t.Border });
+    if s.Hovered || s.Held || (s.Focused && s.State & .FocusVisible != 0)  knob.Base.BorderColor = t.Accent;
+    popNode();
+    popNode();
+    context.UI.Last = n;
     return changed;
 }
 
-slider64 :: (text: string, value: *f64, lo: f64, hi: f64, loc := #caller_location) -> bool {
-    v := cast(f32) value.*;
-    if slider(text, *v, cast(f32) lo, cast(f32) hi, loc) {
-        value.* = cast(f64) v;
-        return true;
-    }
-    return false;
-}
-
-stepper :: (text: string, value: *$T, step: T = 1, loc := #caller_location) -> bool
-#modify { return (cast(*TypeInfo) T).Type == .Integer, "stepper: T must be an integer type"; }
+// A number with buttons for one step down and up.
+stepper :: (text: string, value: *$T, step: T = 1, el: Element = .{}, loc := #caller_location) -> bool
+#modify { return isNumber(T), "stepper: T must be an integer or a float type"; }
 {
-    pushNode(text, .{ Flags = .Text, Layout = .X }, loc);
-    defer popNode();
+    openField(text, loc);
     changed := false;
-    if button("-") { value.* -= step; changed = true; }
-    label(tprint("%", value.*));
-    if button("+") { value.* += step; changed = true; }
+    if button("-", .{ Key = "less", W = px(26), Pad = edgesXY(0, 2) }) { value.* -= step; changed = true; }
+    n := leafMerged(.{ Key = "value", Text = numberText(cast(f64) value.*, ifx #run isInteger(T) then 0 else 3), MinW = 40, TextAlign = .Center, TextWrap = .None }, el, loc);
+    if button("+", .{ Key = "more", W = px(26), Pad = edgesXY(0, 2) }) { value.* += step; changed = true; }
+    popNode();
+    context.UI.Last = n;
     return changed;
 }
 
-// One button per member. For enum_flags each button toggles its bit; for enum it selects the value.
-enumPicker :: (text: string, value: *$T, loc := #caller_location) -> bool
+// A choice of one member, or a button for each bit of an enum_flags type. An enum with more than
+// four members is a combo box.
+enumPicker :: (text: string, value: *$T, el: Element = .{}, loc := #caller_location) -> bool
 #modify { return (cast(*TypeInfo) T).Type == .Enum, "enumPicker: T must be an enum"; }
 {
-    info := cast(*TypeInfoEnum) cast(*TypeInfo) T;
-    pushNode(text, .{ Flags = .Text, Layout = .X }, loc);
-    defer popNode();
+    info := cast(*TypeInfoEnum) typeInfo(T);
+    bits := cast(s64) value.*;
+    changed := enumButtons(text, *bits, info, el, loc);
+    if changed  value.* = cast(T) bits;
+    return changed;
+}
 
+enumButtons :: (text: string, value: *s64, info: *TypeInfoEnum, el: Element, loc: SourceCodeLocation) -> bool {
+    if !info.IsFlags && info.Names.Count > 4 {
+        at: s64 = -1;
+        for v, i: info.Values  if v == value.*  at = i;
+        if !comboBox(text, info.Names, *at, el, loc)  return false;
+        value.* = info.Values[at];
+        return true;
+    }
+    openField(text, loc);
+    n := pushMerged(.{ Key = "options", W = FILL, Dir = .Row, Wrap = .Wrap, Gap = .{ 3, 3 } }, el, loc);
     changed := false;
     for name, i: info.Names {
-        if info.IsFlags {
-            bit := info.Values[i];
-            on := (cast(s64) value.* & bit) != 0;
-            n := touchNode(makeID(name, loc), name, .{ Flags = .Clickable | .Focusable | .Background | .Text });
-            if on  n.Style.Background = n.Style.Active;
-            if interact(n).Clicked {
-                value.* = cast(T) (cast(s64) value.* ^ bit);
-                changed = true;
-            }
-        } else {
-            selected := cast(s64) value.* == info.Values[i];
-            n := touchNode(makeID(name, loc), name, .{ Flags = .Clickable | .Focusable | .Background | .Text });
-            if selected  n.Style.Background = n.Style.Active;
-            if interact(n).Clicked && !selected {
-                value.* = cast(T) info.Values[i];
-                changed = true;
-            }
-        }
+        bit := info.Values[i];
+        on := ifx info.IsFlags then bit != 0 && (value.* & bit) == bit else value.* == bit;
+        if !optionButton(name, on, .{ Key = name, Pad = edgesXY(8, 2) })  continue;
+        if info.IsFlags      value.* ^= bit;
+        else if on           continue;
+        else                 value.* = bit;
+        changed = true;
     }
+    popNode();
+    popNode();
+    context.UI.Last = n;
     return changed;
 }
 
-progressBar :: (fraction: f32, text: string = "", loc := #caller_location) {
-    t := clamp(fraction, 0.0, 1.0);
-    bar := touchNode(makeID(text, loc), text, .{
-        Flags      = ifx text.Count > 0 then .Background | .Border | .Text else .Background | .Border,
-        Width      = FILL,
-        Height     = px(LINE_H + 6),
-        TextAlign  = .Center,
-        TextAlignV = .Center
-    });
-    bar.Style.Padding = 0;
-    within(bar) {
-        fillW := t * bar.Rect.Size[0];
-        if fillW > 0 {
-            paintRect(.{ .{ 0, 0 }, .{ fillW, bar.Rect.Size[1] } }, bar.Style.Active, bar.Style.Rounding, false);
+// A list of texts in a popup. A long list has a field that filters it.
+comboBox :: (text: string, items: [] string, index: *s64, el: Element = .{}, loc := #caller_location) -> bool {
+    ui := context.UI;
+    openField(text, loc);
+    e := controlElement();
+    e.Key = "combo";
+    e.W = FILL;
+    e.Dir = .Row;
+    e.Align = .Center;
+    e.Gap = .{ 6, 0 };
+    n := pushMerged(e, el, loc);
+    st := nodeState(n, ComboState, freeCombo);
+    s := interact(n);
+    if s.Clicked {
+        st.Open = !st.Open;
+        st.Cursor = index.*;
+        arrayFree(*st.Filter);
+    }
+    has := index.* >= 0 && index.* < items.Count;
+    leaf(.{ Key = "text", Text = ifx has then items[index.*] else "-", W = FILL, TextAlign = .Start, TextWrap = .Ellipsis });
+    arrow(true);
+    popNode();
+
+    changed := false;
+    popup(*st.Open, n, .{ Key = "list" }) {
+        if items.Count > 12 {
+            st.Filter.Allocator = ui.Heap;
+            textInput("", *st.Filter, placeholder = tr("Filter"), el = .{ Key = "filter" });
+            if ui.Current.FirstPass  uiFocus(ui.Last);
+        }
+        changed = comboList(st, items, index);
+    }
+    popNode();
+    ui.Last = n;
+    return changed;
+}
+
+ComboState :: struct { Open: bool; Cursor: s64; Filter: [..] u8; }
+
+freeCombo :: (data: *void) { arrayFree(*(cast(*ComboState) data).Filter); }
+
+comboList :: (st: *ComboState, items: [] string, index: *s64) -> bool {
+    ui := context.UI;
+    shown: [..] s64;
+    shown.Allocator = ui.Frame;
+    filter := cast(string) st.Filter[0..<st.Filter.Count];
+    for name, i: items  if fuzzyScore(name, filter) > 0  arrayAdd(*shown, i);
+    at: s64 = -1;
+    for i, k: shown  if i == st.Cursor  at = k;
+    step: s64 = 0;
+    if uiTakeDirection(.Down)  step = 1;
+    if uiTakeDirection(.Up)    step = -1;
+    if shown.Count > 0 && (step != 0 || at < 0) {
+        at = clamp(at + step, cast(s64) 0, shown.Count - 1);
+        st.Cursor = shown[at];
+    }
+    picked: s64 = -1;
+    if at >= 0 && uiTakeAccept()  picked = st.Cursor;
+    ROW :: 24.0;
+    pushNode(.{ Key = "scroll", OverflowY = .Scroll, H = px(min(10.0, cast(f32) shown.Count) * ROW), Position = .Relative, W = STRETCH, MinW = 120 });
+    if step != 0  scrollRowIntoView(ui.Current, at, ROW);
+    for virtualRows(shown.Count, ROW) {
+        i := shown[it];
+        s := selectable(items[i], i == st.Cursor, .{ Key = "item", H = STRETCH, TextAlignV = .Center });
+        if s.Clicked  picked = i;
+    }
+    popNode();
+    if picked < 0  return false;
+    st.Open = false;
+    changed := index.* != picked;
+    index.* = picked;
+    return changed;
+}
+
+scrollRowIntoView :: (n: *Node, index: s64, rowH: f32) {
+    if n.FirstPass || n.Zoom <= 0  return;
+    size := innerSize(n)[1];
+    top := cast(f32) index * rowH * n.Zoom;
+    if top < n.Scroll[1]                                 setScroll(n, .Y, top);
+    else if top + rowH * n.Zoom > n.Scroll[1] + size     setScroll(n, .Y, top + rowH * n.Zoom - size);
+}
+
+// How well `text` matches the letters of `pattern` in order. 0 for no match, 1 for an empty pattern.
+// Letters in a sequence and at the start of a word count more.
+fuzzyScore :: (text: string, pattern: string) -> s64 {
+    if pattern.Count == 0  return 1;
+    score: s64 = 1;
+    p: s64 = 0;
+    streak: s64 = 0;
+    for i: 0..<text.Count {
+        if p == pattern.Count  break;
+        if pattern[p] == 32 && text[i] != 32  p += 1;
+        if p < pattern.Count && Str.toLower(text[i]) == Str.toLower(pattern[p]) {
+            streak += 1;
+            score += streak * 2;
+            if i == 0 || !Str.isAlnum(text[i - 1]) || (Str.isUpper(text[i]) && Str.isLower(text[i - 1]))  score += 6;
+            p += 1;
+        } else {
+            streak = 0;
         }
     }
+    return ifx p == pattern.Count then score else 0;
 }
 
-image :: (tex: TextureID, width: f32, height: f32, loc := #caller_location) -> Signal {
-    n := touchNode(makeID("img", loc), "", .{ Width = px(width), Height = px(height), Texture = tex });
-    n.Style.Padding = 0;
-    return interact(n);
+progressBar :: (fraction: f32, text: string = "", el: Element = .{}, loc := #caller_location) {
+    t := uiTheme();
+    n := pushMerged(.{ W = FILL, H = px(ifx text.Count > 0 then 20.0 else 8.0), Radius = cornersAll(4), Bg = t.Overlay, OverflowX = .Hidden, OverflowY = .Hidden, Position = .Relative }, el, loc);
+    leaf(.{ Key = "fill", W = pct(clamp(fraction, 0.0, 1.0) * 100), H = FILL, Bg = t.Accent, Transition = .{ Props = .W, Duration = 0.15 } });
+    if text.Count > 0  leaf(.{ Key = "text", Text = text, Position = .Absolute, W = FILL, H = FILL, TextAlign = .Center, TextAlignV = .Center, TextWrap = .Ellipsis });
+    popNode();
+    context.UI.Last = n;
 }
 
-// Horizontal tab bar. Updates `active` when a tab is clicked and returns true if changed.
-tabs :: (labels: [] string, active: *s64, loc := #caller_location) -> bool {
-    pushNode("tabs", .{ Layout = .X, Width = FILL }, loc);
-    defer popNode();
+image :: (texture: TextureID, width: f32, height: f32, el: Element = .{}, loc := #caller_location) -> Signal {
+    return interact(leafMerged(.{ Texture = texture, W = px(width), H = px(height) }, el, loc));
+}
+
+// A row of tabs. True when `active` changed.
+tabs :: (labels: [] string, active: *s64, el: Element = .{}, loc := #caller_location) -> bool {
+    t := uiTheme();
+    n := pushMerged(.{ Dir = .Row, Gap = .{ 2, 0 }, BorderWidth = .{ Bottom = 1 }, BorderColor = t.Divider }, el, loc);
     changed := false;
     for name, i: labels {
-        selected := active.* == i;
-        n := touchNode(makeID(name, loc), name, .{ Flags = .Clickable | .Focusable | .Background | .Text });
-        if selected {
-            n.Style.Background = n.Style.Active;
-            n.State |= .Checked;
+        on := active.* == i;
+        tab := leaf(.{
+            Key = fprint("%", i), Text = name, Flags = .Clickable | .Focusable, Pad = edgesXY(12, 6), TextWrap = .None, Cursor = .Pointer, Color = t.TextMuted, Radius = .{ 5, 5, 0, 0 },
+            State = ifx on then StateFlags.Checked else 0, BorderWidth = .{ Bottom = 2 },
+            Hover = .{ Bg = t.Raised }, FocusVisible = .{ Bg = t.Raised }, Checked = .{ Color = t.Text, BorderColor = t.Accent }
+        });
+        s := interact(tab);
+        go := s.Clicked && !on;
+        if s.Focused {
+            if i > 0 && uiTakeDirection(.Left)                     { active.* = i - 1; changed = true; }
+            if i < labels.Count - 1 && uiTakeDirection(.Right)     { active.* = i + 1; changed = true; }
         }
-        if interact(n).Clicked && !selected {
-            active.* = i;
-            changed = true;
-        }
+        if s.State & .Focus != 0 && changed  uiFocusID(makeKeyID(fprint("%", active.*)), true);
+        if go { active.* = i; changed = true; }
     }
+    popNode();
+    context.UI.Last = n;
     return changed;
 }
 
-// Draggable splitter between two panes. Adjusts `ratio` in [minRatio, maxRatio].
+// A bar between two panes that changes `ratio`, the part of the first pane.
 splitter :: (axis: Axis, ratio: *f32, minRatio: f32 = 0.1, maxRatio: f32 = 0.9, loc := #caller_location) -> bool {
     ui := context.UI;
-    parent := ui.Current;
-    isH := axis == .X;
-    spec := NodeSpec.{
-        Flags  = .Clickable | .Draggable | .Background,
-        Width  = ifx isH then px(4) else FILL,
-        Height = ifx isH then FILL else px(4),
-        HitPad = 4.0,
-        Cursor = ifx isH then .ResizeH else .ResizeV
-    };
-    n := touchNode(makeID("splitter", loc), "", spec);
-    n.Style.Background = ui.Theme.Border;
-    n.Style.Padding = 0;
-    n.Style.Rounding = 0;
-
-    sig := interact(n);
-    if sig.Dragging && parent != null {
-        dim := ifx isH then parent.Rect.Size[0] else parent.Rect.Size[1];
-        if dim > 1.0 {
-            delta := ifx isH then sig.DragX else sig.DragY;
-            next := clamp(ratio.* + delta / dim, minRatio, maxRatio);
-            if next != ratio.* {
-                ratio.* = next;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// Shows a floating tooltip near the pointer when the preceding sibling node is hovered.
-tooltip :: (text: string, loc := #caller_location) {
-    ui := context.UI;
-    if text.Count == 0 || ui.Current == null  return;
-    target := ui.Current.Last;
-    if target == null || ui.Hot != target.ID  return;
-
-    tip := touchNode(makeID(text, loc), text, .{
-        Flags = .Floating | .PassThrough | .Background | .Border | .Text,
-        Z     = 1000
-    });
-    tip.Style.Background = ui.Theme.Raised;
-    tip.Rect.Pos = .{ ui.Input.MouseX + 12, ui.Input.MouseY + 16 };
-}
-
-// Single-line UTF-8 text input with caret, selection, and keyboard editing.
-TextInputState :: struct {
-    Caret:  s64;
-    Anchor: s64;
-    Blink:  f64;
-}
-
-#scope_file
-
-utf8Prev :: (data: *u8, pos: s64) -> s64 {
-    i := pos;
-    if i <= 0  return 0;
-    i -= 1;
-    for i > 0 && (data[i] & 0xC0) == 0x80  i -= 1;
-    return i;
-}
-
-utf8Next :: (data: *u8, count: s64, pos: s64) -> s64 {
-    i := pos;
-    if i >= count  return count;
-    i += 1;
-    for i < count && (data[i] & 0xC0) == 0x80  i += 1;
-    return i;
-}
-
-bufDeleteRange :: (buf: *[..] u8, lo: s64, hi: s64) {
-    if hi <= lo || lo < 0 || hi > buf.*.Count  return;
-    tail := buf.*.Count - hi;
-    if tail > 0  copyMemory(buf.*.Data + lo, buf.*.Data + hi, tail);
-    buf.*.Count -= (hi - lo);
-}
-
-bufInsertBytes :: (buf: *[..] u8, at: s64, s: string, maxLen: s64) -> s64 {
-    if s.Count <= 0  return 0;
-    add := s.Count;
-    if maxLen > 0 && buf.*.Count + add > maxLen  add = max(cast(s64) 0, maxLen - buf.*.Count);
-    if add <= 0  return 0;
-
-    oldCount := buf.*.Count;
-    for 0..<add  arrayAdd(buf, 0);
-    tail := oldCount - at;
-    // Move tail backwards to avoid overlap.
-    i := tail - 1;
-    for i >= 0 {
-        (buf.*.Data + at + add + i).* = (buf.*.Data + at + i).*;
-        i -= 1;
-    }
-    copyMemory(buf.*.Data + at, s.Data, add);
-    return add;
-}
-
-bufAsString :: (buf: *[..] u8, count: s64) -> string #force_inline {
-    if count <= 0  return "";
-    return cast(string) buf.*[0..<count];
-}
-
-#scope_export
-
-textInput :: (labelText: string, buf: *[..] u8, maxLen: s64 = 0, placeholder: string = "", loc := #caller_location) -> bool {
-    ui := context.UI;
-    if labelText.Count > 0 {
-        pushNode(labelText, .{ Flags = .Text, Layout = .X, Width = FILL, Align = .Center }, loc);
-    }
-    defer if labelText.Count > 0  popNode();
-
-    display := ifx buf.*.Count > 0 then bufAsString(buf, buf.*.Count) else placeholder;
-    field := touchNode(makeID("field", loc), display, .{
-        Flags   = .Clickable | .Focusable | .Background | .Border | .Text | .Clip,
-        Width   = FILL,
-        MinSize = .{ 80, LINE_H + 12 },
-        Cursor  = .Text
-    });
-    if buf.*.Count == 0 && placeholder.Count > 0  field.Style.Text = ui.Theme.TextMuted;
-
-    changed := false;
-    sig := interact(field);
-
-    within(field) {
-        st := uiState(TextInputState, .{});
-        st.Caret  = clamp(st.Caret, cast(s64) 0, buf.*.Count);
-        st.Anchor = clamp(st.Anchor, cast(s64) 0, buf.*.Count);
-
-        pad := nodePadEdges(field);
-        if sig.Pressed {
-            // Place caret approximately where the user clicked.
-            localX := max(0.0, ui.Input.MouseX - (field.Rect.Pos[0] + pad.Left));
-            pos := clamp(cast(s64) ((localX + GLYPH_W * 0.5) / max(1.0, GLYPH_W)), cast(s64) 0, buf.*.Count);
-            st.Caret = pos;
-            if ui.Input.Mods & .Shift == 0  st.Anchor = pos;
-            st.Blink = ui.Time;
-        }
-
-        if sig.Focused {
-            hasSel := st.Caret != st.Anchor;
-            selLo  := min(st.Caret, st.Anchor);
-            selHi  := max(st.Caret, st.Anchor);
-
-            if uiTakeKey(.A, .Ctrl) {
-                st.Anchor = 0;
-                st.Caret  = buf.*.Count;
-                st.Blink  = ui.Time;
-            }
-            if uiTakeKey(.Left) {
-                st.Caret = ifx hasSel then selLo else utf8Prev(buf.*.Data, st.Caret);
-                st.Anchor = st.Caret;
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Left, .Shift) {
-                st.Caret = utf8Prev(buf.*.Data, st.Caret);
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Right) {
-                st.Caret = ifx hasSel then selHi else utf8Next(buf.*.Data, buf.*.Count, st.Caret);
-                st.Anchor = st.Caret;
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Right, .Shift) {
-                st.Caret = utf8Next(buf.*.Data, buf.*.Count, st.Caret);
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Home) {
-                st.Caret = 0;
-                st.Anchor = 0;
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Home, .Shift) {
-                st.Caret = 0;
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.End) {
-                st.Caret = buf.*.Count;
-                st.Anchor = buf.*.Count;
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.End, .Shift) {
-                st.Caret = buf.*.Count;
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Backspace) {
-                if st.Caret != st.Anchor {
-                    lo := min(st.Caret, st.Anchor);
-                    hi := max(st.Caret, st.Anchor);
-                    bufDeleteRange(buf, lo, hi);
-                    st.Caret = lo;
-                    st.Anchor = lo;
-                    changed = true;
-                } else if st.Caret > 0 {
-                    prev := utf8Prev(buf.*.Data, st.Caret);
-                    bufDeleteRange(buf, prev, st.Caret);
-                    st.Caret = prev;
-                    st.Anchor = prev;
-                    changed = true;
-                }
-                st.Blink = ui.Time;
-            }
-            if uiTakeKey(.Delete) {
-                if st.Caret != st.Anchor {
-                    lo := min(st.Caret, st.Anchor);
-                    hi := max(st.Caret, st.Anchor);
-                    bufDeleteRange(buf, lo, hi);
-                    st.Caret = lo;
-                    st.Anchor = lo;
-                    changed = true;
-                } else if st.Caret < buf.*.Count {
-                    next := utf8Next(buf.*.Data, buf.*.Count, st.Caret);
-                    bufDeleteRange(buf, st.Caret, next);
-                    changed = true;
-                }
-                st.Blink = ui.Time;
-            }
-
-            if ui.Input.Text.Count > 0 {
-                if st.Caret != st.Anchor {
-                    lo := min(st.Caret, st.Anchor);
-                    hi := max(st.Caret, st.Anchor);
-                    bufDeleteRange(buf, lo, hi);
-                    st.Caret = lo;
-                    st.Anchor = lo;
-                }
-                added := bufInsertBytes(buf, st.Caret, ui.Input.Text, maxLen);
-                if added > 0 {
-                    st.Caret += added;
-                    st.Anchor = st.Caret;
-                    changed = true;
-                    st.Blink = ui.Time;
-                }
-            }
-
-            // Update displayed label if buffer changed this frame.
-            if changed {
-                field.Label = frameString(bufAsString(buf, buf.*.Count));
-                field.Style.Text = ui.Styles[ui.StyleDepth - 1].Text;
-            }
-
-            // Paint selection and caret in node-local coordinates.
-            if st.Caret != st.Anchor {
-                lo := min(st.Caret, st.Anchor);
-                hi := max(st.Caret, st.Anchor);
-                x0 := pad.Left + measureText(ui, bufAsString(buf, lo), field.Style.FontSize)[0];
-                x1 := pad.Left + measureText(ui, bufAsString(buf, hi), field.Style.FontSize)[0];
-                paintRect(.{ .{ x0, pad.Top }, .{ max(1.0, x1 - x0), LINE_H } }, ui.Theme.Selection, 2, false);
-            }
-            caretX := pad.Left + measureText(ui, bufAsString(buf, st.Caret), field.Style.FontSize)[0];
-            phase := ui.Time - st.Blink;
-            blinkOn := (cast(s64) (phase * 2.0)) % 2 == 0;
-            if blinkOn {
-                paintRect(.{ .{ caretX, pad.Top }, .{ 1.5, LINE_H } }, ui.Theme.Text, 0, true);
-            }
-        }
-    }
+    t := *ui.Theme;
+    row := axis == .X;
+    n := leaf(.{
+        Flags = .Draggable, W = ifx row then px(4) else STRETCH, H = ifx row then STRETCH else px(4), HitPad = 3, Bg = t.Divider,
+        Cursor = ifx row then Cursor.ResizeH else Cursor.ResizeV, Hover = .{ Bg = t.Accent }, Active = .{ Bg = t.Accent }
+    }, loc);
+    s := interact(n);
+    st := nodeState(n, SplitState);
+    if s.Pressed  st.Ratio = ratio.*;
+    if !s.Dragging  return false;
+    size := innerSize(ui.Current)[cast(s64) axis] / ui.Current.Zoom;
+    next := clamp(st.Ratio + (ifx row then s.TotalX else s.TotalY) / max(1.0, size), minRatio, maxRatio);
+    changed := next != ratio.*;
+    ratio.* = next;
     return changed;
 }
+
+SplitState :: struct { Ratio: f32; }
+
+// Fixed digits after the point without zeros at the end, in the frame arena.
+numberText :: (value: f64, digits: s64) -> string {
+    if value != value  return "nan";
+    if abs(value) > 1e15  return fprint("%", value);
+    scale: s64 = 1;
+    for 0..<digits  scale *= 10;
+    n := cast(s64) round(abs(value) * cast(f64) scale);
+    b: StringBuilder;
+    builderInit(*b, 24, context.UI.Frame);
+    if value < 0 && n != 0  builderAppend(*b, "-");
+    formatToBuilder(*b, "%", n / scale);
+    rest := n % scale;
+    if rest == 0  return builderStringView(*b);
+    builderAppend(*b, ".");
+    part := scale / 10;
+    for rest > 0 {
+        builderAppendByte(*b, cast(u8) (48 + rest / part));
+        rest %= part;
+        part /= 10;
+        if part == 0  break;
+    }
+    return builderStringView(*b);
+}
+
+// The number at the start of a text: sign, digits, point and exponent.
+parseNumber :: (text: string) -> f64, bool {
+    s := Str.trimSpace(text);
+    i: s64 = 0;
+    neg := false;
+    if i < s.Count && (s[i] == #char "-" || s[i] == #char "+") {
+        neg = s[i] == #char "-";
+        i += 1;
+    }
+    v: f64 = 0;
+    digits := 0;
+    for i < s.Count && Str.isDigit(s[i]) {
+        v = v * 10 + cast(f64) (s[i] - 48);
+        i += 1;
+        digits += 1;
+    }
+    if i < s.Count && s[i] == #char "." {
+        i += 1;
+        unit: f64 = 1;
+        for i < s.Count && Str.isDigit(s[i]) {
+            unit *= 10;
+            v += cast(f64) (s[i] - 48) / unit;
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0  return 0, false;
+    if i < s.Count && (s[i] == #char "e" || s[i] == #char "E") {
+        e, ok := parseNumber(s[i + 1..<s.Count]);
+        if ok  v *= pow(10.0, e);
+    }
+    return ifx neg then -v else v, true;
+}
+
+isNumber  :: (T: Type) -> bool #compile_time { k := (cast(*TypeInfo) T).Type; return k == .Integer || k == .Float; }
+isInteger :: (T: Type) -> bool #compile_time { return (cast(*TypeInfo) T).Type == .Integer; }

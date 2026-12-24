@@ -1,0 +1,1364 @@
+// UI: editor.sm (zlib license, see LICENSE-ZLIB).
+//
+// Widgets for tools: numbers to drag, colors, tables, trees, plots, a canvas with a node graph, a
+// curve editor, a timeline and a viewport for a rendered image.
+
+DragState :: struct { Start: f64; Editing: bool; Buffer: [..] u8; }
+
+freeDragState :: (data: *void) { arrayFree(*(cast(*DragState) data).Buffer); }
+
+// A number that a horizontal drag changes by `step` for each unit. Shift makes it ten times finer,
+// Ctrl ten times faster. A double click or Enter opens a text field. No limits when lo == hi.
+dragValue :: (text: string, value: *$T, step: f64 = 0.01, lo: f64 = 0, hi: f64 = 0, el: Element = .{}, loc := #caller_location) -> bool
+#modify { return isNumber(T), "dragValue: T must be an integer or a float type"; }
+{
+    IS_INT :: #run isInteger(T);
+    openField(text, loc);
+    v := cast(f64) value.*;
+    e := el;
+    if e.Key.Count == 0  e.Key = "value";
+    changed := dragNumber(*v, "", step, lo, hi, ifx IS_INT then 0 else 3, e);
+    #if IS_INT  value.* = cast(T) round(v);
+    else        value.* = cast(T) v;
+    last := context.UI.Last;
+    popNode();
+    context.UI.Last = last;
+    return changed;
+}
+
+// The numbers of a vector in one row, marked X, Y, Z and W.
+dragVector :: (text: string, values: [] f32, step: f64 = 0.01, lo: f64 = 0, hi: f64 = 0, loc := #caller_location) -> bool {
+    NAMES :: string.["X", "Y", "Z", "W"];
+    COLORS :: u32.[0xE5636B, 0x4FBF8B, 0x4F8FE5, 0xB0B6C6];
+    openField(text, loc);
+    changed := false;
+    for * it, i: values {
+        v := cast(f64) it.*;
+        name := ifx values.Count <= 4 then NAMES[i] else fprint("%", i);
+        if dragNumber(*v, name, step, lo, hi, 3, .{ Key = name, BorderWidth = .{ 2, 1, 1, 1 } }) {
+            it.* = cast(f32) v;
+            changed = true;
+        }
+        n := context.UI.Last;
+        paintRect(xywh(0, 0, 3, n.Rect.Size[1] / max(0.001, n.Zoom)), hex(COLORS[min(i, 3)]), 1, true, n);
+    }
+    popNode();
+    return changed;
+}
+
+dragNumber :: (value: *f64, name: string, step: f64, lo: f64, hi: f64, digits: s64, el: Element) -> bool {
+    ui := context.UI;
+    e := el;
+    // The state is on a parent that stays when the text field takes the place of the number.
+    box := pushNode(.{ Key = fprint("drag%", e.Key), W = FILL, MinW = 40 });
+    st := nodeState(box, DragState, freeDragState);
+    changed := false;
+    next := value.*;
+    if st.Editing {
+        done := false;
+        textEditor(*st.Buffer, 32, "", false, *done, .{ Key = "field" }, #caller_location);
+        n := ui.Last;
+        if n.FirstPass {
+            uiFocus(n);
+            selectAll(n);
+        } else if done || ui.FocusID != n.ID {
+            v, ok := parseNumber(cast(string) st.Buffer[0..<st.Buffer.Count]);
+            if ok  next = v;
+            st.Editing = false;
+            uiRequestPass();
+        }
+    } else {
+        c := controlElement();
+        c.Text = ifx name.Count > 0 then fprint("% %", name, numberText(value.*, digits)) else numberText(value.*, digits);
+        c.Flags |= .Draggable;
+        c.Pad = edgesXY(6, 4);
+        c.Cursor = .ResizeH;
+        c.TextWrap = .Ellipsis;
+        n := leafMerged(c, e, #caller_location);
+        s := interact(n);
+        speed := step;
+        if ui.Input.Mods & .Shift != 0  speed *= 0.1;
+        if ui.Input.Mods & .Ctrl != 0   speed *= 10;
+        if s.DragStarted  st.Start = value.*;
+        if s.Dragging {
+            // The start moves with the pointer, so a change of the speed does not jump.
+            st.Start += cast(f64) s.DragX * speed;
+            next = ifx step > 0 then round(st.Start / speed) * speed else st.Start;
+        }
+        if s.Focused {
+            if uiTakeDirection(.Left)   next -= step;
+            if uiTakeDirection(.Right)  next += step;
+        }
+        if s.DoubleClicked || (s.Clicked && s.State & .FocusVisible != 0) {
+            st.Editing = true;
+            st.Buffer.Allocator = ui.Heap;
+            st.Buffer.Count = 0;
+            for i: 0..<numberText(value.*, 6).Count  arrayAdd(*st.Buffer, numberText(value.*, 6)[i]);
+            uiRequestPass();
+        }
+        ui.Last = n;
+    }
+    popNode();
+    if next == value.*  return changed;
+    if lo != hi  next = clamp(next, lo, hi);
+    changed = next != value.*;
+    value.* = next;
+    return changed;
+}
+
+rgbToHSV :: (c: Color) -> [3] f32 {
+    hi := max(c.R, max(c.G, c.B));
+    d := hi - min(c.R, min(c.G, c.B));
+    h: f32 = 0;
+    if d > 0 {
+        if hi == c.R       h = (c.G - c.B) / d;
+        else if hi == c.G  h = (c.B - c.R) / d + 2;
+        else               h = (c.R - c.G) / d + 4;
+        h /= 6;
+        if h < 0  h += 1;
+    }
+    return .[h, ifx hi > 0 then d / hi else 0.0, hi];
+}
+
+hsvToRGB :: (hsv: [3] f32, a: f32 = 1) -> Color {
+    h := (hsv[0] - floor(hsv[0])) * 6;
+    k := hsv[2] * hsv[1];
+    rgb: [3] f32;
+    offsets := f32.[5, 3, 1];
+    for o, i: offsets {
+        m := h + o;
+        if m >= 6  m -= 6;
+        rgb[i] = hsv[2] - k * clamp(min(m, 4 - m), 0.0, 1.0);
+    }
+    return .{ rgb[0], rgb[1], rgb[2], a };
+}
+
+ColorState :: struct { Open: bool; HSV: [3] f32; Last: Color; Hex: string; }
+
+freeColorState :: (data: *void) { heapFreeString((cast(*ColorState) data).Hex); }
+
+// A color with a button that opens the picker.
+colorEdit :: (text: string, color: *Color, loc := #caller_location) -> bool {
+    ui := context.UI;
+    openField(text, loc);
+    e := controlElement();
+    e.Key = "swatch";
+    e.W = FILL;
+    e.H = px(24);
+    n := leaf(e);
+    st := nodeState(n, ColorState, freeColorState);
+    if interact(n).Clicked  st.Open = !st.Open;
+    w := n.Rect.Size[0] / max(0.001, n.Zoom);
+    // The left half without the alpha, the right half over a checkerboard.
+    half := floor(w * 0.5);
+    if color.A < 1  paintChecks(xywh(half, 3, w - half - 3, 18), 6, n);
+    paintRect(xywh(3, 3, half - 3, 18), fade(color.*, 1 / max(0.001, color.A)), 0, n = n);
+    paintRect(xywh(half, 3, w - half - 3, 18), color.*, 0, n = n);
+    changed := false;
+    popup(*st.Open, n, .{ Key = "picker", Pad = edgesAll(10), W = px(236) }) {
+        changed = colorPicker(color);
+    }
+    popNode();
+    ui.Last = n;
+    return changed;
+}
+
+colorEdit :: (text: string, values: [] f32, loc := #caller_location) -> bool {
+    assert(values.Count == 3 || values.Count == 4, "UI: colorEdit takes 3 or 4 values");
+    c := Color.{ values[0], values[1], values[2], ifx values.Count == 4 then values[3] else 1.0 };
+    if !colorEdit(text, *c, loc)  return false;
+    values[0] = c.R;
+    values[1] = c.G;
+    values[2] = c.B;
+    if values.Count == 4  values[3] = c.A;
+    return true;
+}
+
+// Saturation and value in a square, hue and alpha in strips, and a field for the hex code.
+colorPicker :: (color: *Color, loc := #caller_location) -> bool {
+    box := pushNode(.{ Gap = .{ 8, 8 } }, loc);
+    st := nodeState(box, ColorState, freeColorState);
+    // The hue of a gray stays while the color did not change outside of the picker.
+    if box.FirstPass || !sameColor(st.Last, color.*)  st.HSV = rgbToHSV(color.*);
+    hsv := *st.HSV;
+    a := color.A;
+    changed := false;
+
+    square := leaf(.{ Key = "square", Flags = .Draggable, H = px(150), Radius = cornersAll(4), Cursor = .Crosshair, OverflowX = .Hidden, OverflowY = .Hidden });
+    s := interact(square);
+    w := max(1.0, square.Rect.Size[0] / max(0.001, square.Zoom));
+    if s.Held && !square.FirstPass {
+        hsv.*[1] = clamp(s.Mouse[0] / w, 0.0, 1.0);
+        hsv.*[2] = 1 - clamp(s.Mouse[1] / 150, 0.0, 1.0);
+        changed = true;
+    }
+    white := rgba(1, 1, 1);
+    black := rgba(0, 0, 0);
+    pure := hsvToRGB(.[hsv.*[0], 1, 1]);
+    paintGradient(xywh(0, 0, w, 150), .{ .Linear, 0, GradientStop.[.{ 0, white }, .{ 1, pure }] }, n = square);
+    paintGradient(xywh(0, 0, w, 150), .{ .Linear, 90, GradientStop.[.{ 0, fade(black, 0) }, .{ 1, black }] }, n = square);
+    knob := xywh(hsv.*[1] * w - 6, (1 - hsv.*[2]) * 150 - 6, 12, 12);
+    paintBorder(rectGrow(knob, 1), black, 1, 7, n = square);
+    paintBorder(knob, white, 2, 6, n = square);
+
+    hue := leaf(.{ Key = "hue", Flags = .Draggable, H = px(14), Radius = cornersAll(4), Cursor = .ResizeH });
+    if colorStrip(hue, *hsv.*[0])  changed = true;
+    stops: [7] GradientStop;
+    for * it, i: stops  it.* = .{ cast(f32) i / 6, hsvToRGB(.[cast(f32) i / 6, 1, 1]) };
+    paintGradient(xywh(0, 0, w, 14), .{ .Linear, 0, stops }, 4, n = hue);
+    paintKnob(hue, hsv.*[0], w);
+
+    strip := leaf(.{ Key = "alpha", Flags = .Draggable, H = px(14), Radius = cornersAll(4), Cursor = .ResizeH });
+    if colorStrip(strip, *a)  changed = true;
+    paintChecks(xywh(0, 0, w, 14), 7, strip);
+    solid := hsvToRGB(hsv.*);
+    paintGradient(xywh(0, 0, w, 14), .{ .Linear, 0, GradientStop.[.{ 0, fade(solid, 0) }, .{ 1, solid }] }, 0, n = strip);
+    paintKnob(strip, a, w);
+
+    if changed  color.* = hsvToRGB(hsv.*, a);
+    code := hexText(color.*);
+    if textInput("Hex", *code, el = .{ Key = "hex" }) {
+        parsed, ok := parseHex(code);
+        if ok {
+            color.* = parsed;
+            hsv.* = rgbToHSV(parsed);
+            changed = true;
+        }
+        heapFreeString(code);
+    }
+    st.Last = color.*;
+    popNode();
+    return changed;
+}
+
+// "#RRGGBB", or "#RRGGBBAA" for a color that is not opaque.
+hexText :: (c: Color) -> string {
+    DIGITS :: "0123456789ABCDEF";
+    v := packColor(c);
+    count: s64 = ifx c.A < 1 then 4 else 3;
+    b: StringBuilder;
+    builderInit(*b, 10, context.UI.Frame);
+    builderAppend(*b, "#");
+    for i: 0..<count {
+        byte := (v >> cast(u32) (i * 8)) & 255;
+        builderAppendByte(*b, DIGITS[byte >> 4]);
+        builderAppendByte(*b, DIGITS[byte & 15]);
+    }
+    return builderStringView(*b);
+}
+
+parseHex :: (text: string) -> Color, bool {
+    s := Str.trim(Str.trimSpace(text), "#");
+    if s.Count != 6 && s.Count != 8  return .{}, false;
+    v: [4] f32 = .[0, 0, 0, 1];
+    for i: 0..<s.Count / 2 {
+        byte := 0;
+        for k: 0..<2 {
+            c := Str.toLower(s[i * 2 + k]);
+            digit := ifx Str.isDigit(c) then cast(s64) c - 48 else cast(s64) c - 87;
+            if digit < 0 || digit > 15  return .{}, false;
+            byte = byte * 16 + digit;
+        }
+        v[i] = cast(f32) byte / 255;
+    }
+    return .{ v[0], v[1], v[2], v[3] }, true;
+}
+
+// A row of a tree that the user code keeps flat: hierarchies with many nodes in `virtualRows`.
+// `open` is null for a node without children. The Signal is of the row.
+treeRow :: (text: string, depth: s64, open: *bool, selected: bool, el: Element = .{}, loc := #caller_location) -> Signal {
+    t := uiTheme();
+    n := pushMerged(.{
+        Key = "tree", Flags = .Clickable | .Focusable, Dir = .Row, Align = .Center, W = FILL, H = px(22), Gap = .{ 4, 0 }, Pad = .{ Left = 4 + cast(f32) depth * 14, Right = 4 }, Radius = cornersAll(4),
+        State = ifx selected then StateFlags.Checked else 0, Hover = .{ Bg = t.Raised }, Checked = .{ Bg = t.Selection }, FocusVisible = .{ Bg = t.Overlay }
+    }, el, loc);
+    s := interact(n);
+    if open != null {
+        head := pushNode(.{ Key = "open", Flags = .Clickable | .KeepFocus, W = px(14), H = px(16), Align = .Center, Justify = .Center });
+        if interact(head).Clicked  open.* = !open.*;
+        arrow(open.*);
+        popNode();
+        if s.DoubleClicked                                      open.* = !open.*;
+        if s.Focused && open.* && uiTakeDirection(.Left)        open.* = false;
+        if s.Focused && !open.* && uiTakeDirection(.Right)      open.* = true;
+    } else {
+        leaf(.{ Key = "open", W = px(14), H = px(16) });
+    }
+    leaf(.{ Key = "text", Text = text, W = FILL, TextWrap = .Ellipsis });
+    popNode();
+    context.UI.Last = n;
+    return s;
+}
+
+// A picture with a name, for asset browsers in `virtualGrid`.
+assetTile :: (name: string, texture: TextureID, selected: bool, el: Element = .{}, loc := #caller_location) -> Signal {
+    t := uiTheme();
+    n := pushMerged(.{
+        Key = "tile", Flags = .Clickable | .Focusable | .Draggable, W = STRETCH, H = FILL, Pad = edgesAll(4), Gap = .{ 0, 4 }, Radius = cornersAll(6), State = ifx selected then StateFlags.Checked else 0,
+        Hover = .{ Bg = t.Raised }, Checked = .{ Bg = t.Selection }, FocusVisible = .{ Bg = t.Overlay }
+    }, el, loc);
+    s := interact(n);
+    leaf(.{ Key = "image", W = STRETCH, H = FILL, MinH = 48, Texture = texture, Bg = ifx texture == 0 then t.Overlay else Color.{}, Radius = cornersAll(4) });
+    leaf(.{ Key = "name", Text = name, TextAlign = .Center, TextWrap = .Ellipsis });
+    popNode();
+    context.UI.Last = n;
+    return s;
+}
+
+MAX_COLUMNS :: 32;
+
+TableColumn :: struct {
+    Title: string;
+    Width: f32 = 100;       // units, until the user changes it
+    Align: TextAlign;
+}
+
+// The sort order that the user chose. The user code sorts its rows when `Changed` is true.
+TableSort :: struct { Column: s64 = -1; Descending: bool; Changed: bool; }
+
+TableState :: struct { Widths: [MAX_COLUMNS] f32; Start: f32; }
+
+TableCursor :: struct { State: *TableState; Columns: [] TableColumn; At: s64; }
+
+// Rows with columns that the user can sort and resize. Only the visible rows run.
+//
+//     for tableRows(COLUMNS, assets.Count, *sort) {
+//         a := *assets[it];
+//         if tableRow(a == selected).Clicked  selected = a;
+//         tableCell(a.Name);
+//         tableCell(a.Size);
+//     }
+tableRows :: (columns: [] TableColumn, count: s64, sort: *TableSort = null, rowH: f32 = 24, el: Element = .{}, loc := #caller_location) -> TableRange {
+    return .{ columns, count, sort, rowH, el, loc };
+}
+
+TableRange :: struct { Columns: [] TableColumn; Count: s64; Sort: *TableSort; RowH: f32; Element: Element; Location: SourceCodeLocation; }
+
+forExpansion :: (v: TableRange, body: Code, flags: ForFlags) #expand #no_warnings("unused_param") {
+    __old := context.UI.Table;
+    __first, __last := openTable(*v);
+    defer closeTable(__old);
+    for __i: __first..<__last {
+        pushSeed(cast(u64) __i);
+        defer popSeed();
+        openTableRow(__i, v.RowH);
+        defer popNode();
+        `it := __i;
+        `itIndex := __i - __first;
+        #insert body;
+    }
+}
+
+// Makes the current row selectable. Call it before the cells.
+tableRow :: (selected: bool) -> Signal {
+    ui := context.UI;
+    t := *ui.Theme;
+    if selected                                  ui.Current.Base.Bg = t.Selection;
+    else if ui.HotID == ui.Current.ID            ui.Current.Base.Bg = t.Raised;
+    n := ui.Current;
+    n.Flags |= .Clickable;
+    return interact(n);
+}
+
+tableCell :: (text: string, el: Element = .{}) {
+    c := *context.UI.Table;
+    if c.At >= c.Columns.Count  return;
+    e := Element.{ Key = fprint("%", c.At), Text = text, W = px(c.State.Widths[c.At]), Pad = edgesXY(6, 0), TextWrap = .Ellipsis, TextAlign = c.Columns[c.At].Align };
+    c.At += 1;
+    leafMerged(e, el, #caller_location);
+}
+
+// A cell with widgets.
+tableCellBox :: (el: Element = .{}, body: Code) #expand {
+    pushMerged(tableCellElement(), el, #caller_location);
+    defer popNode();
+    #insert body;
+}
+
+tableCellElement :: () -> Element {
+    c := *context.UI.Table;
+    at := min(c.At, c.Columns.Count - 1);
+    c.At += 1;
+    return .{ Key = fprint("%", at), W = px(c.State.Widths[at]), Pad = edgesXY(6, 0), Dir = .Row, Align = .Center, Gap = .{ 4, 0 }, OverflowX = .Hidden };
+}
+
+openTable :: (v: *TableRange) -> s64, s64 {
+    ui := context.UI;
+    t := *ui.Theme;
+    assert(v.Columns.Count <= MAX_COLUMNS, "UI: a table has at most MAX_COLUMNS columns");
+    n := pushMerged(.{ W = FILL, H = FILL, OverflowX = .Scroll, OverflowY = .Hidden, Position = .Relative }, v.Element, v.Location);
+    st := nodeState(n, TableState);
+    if n.FirstPass  for c, i: v.Columns  st.Widths[i] = c.Width;
+    ui.Table = .{ State = st, Columns = v.Columns };
+    total: f32 = 0;
+    for i: 0..<v.Columns.Count  total += st.Widths[i];
+    if v.Sort != null  v.Sort.Changed = false;
+
+    pushNode(.{ Key = "head", Dir = .Row, H = px(26), MinW = total, Bg = t.Raised, BorderWidth = .{ Bottom = 1 }, BorderColor = t.Divider });
+    for c, i: v.Columns {
+        on := v.Sort != null && v.Sort.Column == i;
+        flags := ifx v.Sort != null then NodeFlags.Clickable else NodeFlags.Hoverable;
+        cell := pushNode(.{
+            Key = fprint("%", i), Flags = flags, W = px(st.Widths[i]), H = STRETCH, Dir = .Row, Align = .Center, Pad = edgesXY(6, 0), Position = .Relative, Color = ifx on then t.Text else t.TextMuted,
+            Hover = .{ Bg = t.Overlay }
+        });
+        s := interact(cell);
+        leaf(.{ Key = "text", Text = c.Title, W = FILL, TextWrap = .Ellipsis, TextAlign = c.Align });
+        if on {
+            mark := leaf(.{ Key = "mark", W = px(10), H = px(10) });
+            if v.Sort.Descending  paintPoly([3] Vec2.[.{ 1, 3 }, .{ 9, 3 }, .{ 5, 8 }], t.Accent, n = mark);
+            else                  paintPoly([3] Vec2.[.{ 1, 7 }, .{ 9, 7 }, .{ 5, 2 }], t.Accent, n = mark);
+        }
+        grip := leaf(.{ Key = "grip", Flags = .Draggable, Position = .Absolute, Anchor = .{ 1, 0 }, W = px(5), H = FILL, Cursor = .ResizeH, Hover = .{ Bg = t.Accent } });
+        g := interact(grip);
+        if g.Pressed   st.Start = st.Widths[i];
+        if g.Dragging  st.Widths[i] = max(24.0, st.Start + g.TotalX);
+        popNode();
+        if v.Sort != null && s.Clicked {
+            v.Sort.Descending = on && !v.Sort.Descending;
+            v.Sort.Column = i;
+            v.Sort.Changed = true;
+        }
+    }
+    popNode();
+    pushNode(.{ Key = "rows", H = FILL, MinW = total, OverflowY = .Scroll, OverflowX = .Hidden, Position = .Relative });
+    first, last := virtualBegin(v.Count, v.RowH);
+    return first, last;
+}
+
+openTableRow :: (index: s64, rowH: f32) {
+    context.UI.Table.At = 0;
+    t := uiTheme();
+    pushNode(.{ Key = "row", Dir = .Row, Align = .Center, H = px(rowH), Bg = ifx index % 2 == 1 then fade(t.Raised, 0.35) else Color.{} });
+}
+
+closeTable :: (old: TableCursor) {
+    virtualEnd();
+    popNode();
+    popNode();
+    context.UI.Table = old;
+}
+
+// A line for the values, oldest first. The range comes from the values when lo == hi.
+plotLines :: (values: [] f32, height: f32 = 60, lo: f32 = 0, hi: f32 = 0, el: Element = .{}, loc := #caller_location) {
+    t := uiTheme();
+    n := openPlot(height, el, loc);
+    a, b := plotRange(values, lo, hi);
+    w := n.Rect.Size[0] / max(0.001, n.Zoom);
+    if values.Count >= 2 && w > 0 {
+        points := newArray(values.Count, Vec2, context.UI.Frame);
+        for v, i: values  points[i] = .{ w * cast(f32) i / cast(f32) (values.Count - 1), plotY(v, a, b, height) };
+        paintPath(points, 1.5, t.Accent, n = n);
+    }
+    plotHint(n, values, w);
+}
+
+plotBars :: (values: [] f32, height: f32 = 60, lo: f32 = 0, hi: f32 = 0, el: Element = .{}, loc := #caller_location) {
+    t := uiTheme();
+    n := openPlot(height, el, loc);
+    a, b := plotRange(values, min(0.0, lo), hi);
+    if lo == hi  a = min(0.0, a);
+    w := n.Rect.Size[0] / max(0.001, n.Zoom);
+    if values.Count > 0 {
+        step := w / cast(f32) values.Count;
+        zero := plotY(max(0.0, a), a, b, height);
+        for v, i: values {
+            y := plotY(v, a, b, height);
+            paintRect(xywh(cast(f32) i * step + 0.5, min(y, zero), max(1.0, step - 1), abs(zero - y)), t.Accent, 0, n = n);
+        }
+    }
+    plotHint(n, values, w);
+}
+
+// A measured value against its budget: green, then yellow over 80 percent, then red over the budget.
+budgetBar :: (text: string, value: f32, budget: f32, unit: string = "ms", loc := #caller_location) {
+    t := uiTheme();
+    part := ifx budget > 0 then value / budget else 0.0;
+    color := t.Success;
+    if part > 0.8  color = t.Warning;
+    if part > 1    color = t.Danger;
+    openField(text, loc);
+    pushNode(.{ Key = "bar", W = FILL, H = px(16), Radius = cornersAll(3), Bg = t.Overlay, OverflowX = .Hidden, OverflowY = .Hidden });
+    leaf(.{ Key = "fill", W = pct(clamp(part, 0.0, 1.0) * 100), H = FILL, Bg = color });
+    popNode();
+    leaf(.{ Key = "value", Text = fprint("% / % %", numberText(cast(f64) value, 2), numberText(cast(f64) budget, 2), unit), MinW = 110, TextAlign = .End, TextWrap = .None, Color = ifx part > 1 then t.Danger else t.TextMuted });
+    popNode();
+}
+
+FlameSpan :: struct {
+    Name:       string;
+    Start, End: f64;        // in any unit, such as milliseconds
+    Depth:      s64;
+    Color:      Color;      // zero takes a color from the name
+}
+
+// The visible part of a time axis. Zero shows all.
+TimeRange :: struct { Start, End: f64; }
+
+// Spans of a profile as rows of boxes. The wheel changes the zoom, a drag moves the range. Gives
+// the index of the clicked span, or -1.
+flameGraph :: (spans: [] FlameSpan, range: *TimeRange, el: Element = .{}, loc := #caller_location) -> s64 {
+    ROW :: 20.0;
+    ui := context.UI;
+    t := *ui.Theme;
+    lo: f64 = 1e300;
+    hi: f64 = -1e300;
+    deep: s64 = 0;
+    for * spans {
+        lo = min(lo, it.Start);
+        hi = max(hi, it.End);
+        deep = max(deep, it.Depth + 1);
+    }
+    n := leafMerged(.{ Flags = .Clickable | .Draggable | .Wheel | .KeepFocus, W = FILL, H = px(cast(f32) deep * ROW + 18), Bg = t.Bg, OverflowX = .Hidden, OverflowY = .Hidden }, el, loc);
+    if spans.Count == 0  return -1;
+    if range.End <= range.Start  range.* = .{ lo, hi };
+    s := interact(n);
+    w := n.Rect.Size[0] / max(0.001, n.Zoom);
+    if w <= 0  return -1;
+    moveRange(range, s, w);
+    range.Start = max(range.Start, lo - (hi - lo) * 0.1);
+    range.End = min(range.End, hi + (hi - lo) * 0.1);
+    scale := cast(f64) w / (range.End - range.Start);
+    paintRuler(n, range.Start, scale, w, 18);
+
+    picked: s64 = -1;
+    for * it, i: spans {
+        x0 := cast(f32) max(-2.0, (it.Start - range.Start) * scale);
+        x1 := cast(f32) min(cast(f64) w + 2, (it.End - range.Start) * scale);
+        if x1 < 0 || x0 > w || x1 < x0  continue;
+        r := xywh(x0, 18 + cast(f32) it.Depth * ROW, max(1.0, x1 - x0 - 1), ROW - 1);
+        color := ifx it.Color.A > 0 then it.Color else nameColor(it.Name);
+        over := s.Hovered && rectContains(r, s.Mouse);
+        paintRect(r, ifx over then mixColor(color, rgba(1, 1, 1), 0.3) else color, 2, n = n);
+        if r.Size[0] > 24  paintText(r.Pos[0] + 4, r.Pos[1] + 2, fitText(it.Name, r.Size[0] - 8, 12), rgba(0, 0, 0, 0.85), 12, over = false, n = n);
+        if !over  continue;
+        if s.Clicked  picked = i;
+        tooltipBox(n) {
+            label(it.Name);
+            hint(numberText(it.End - it.Start, 4));
+        }
+    }
+    ui.Last = n;
+    return picked;
+}
+
+// The start of a text that is not wider than `width` units.
+fitText :: (text: string, width: f32, size: f32 = 0) -> string {
+    if measureText(text, size)[0] <= width  return text;
+    end := text.Count;
+    for end > 0 {
+        end -= 1;
+        for end > 0 && (text[end] & 0xC0) == 0x80  end -= 1;
+        if measureText(text[0..<end], size)[0] <= width  break;
+    }
+    return text[0..<end];
+}
+
+// Pan is the point of the canvas at the top left corner, Zoom the size of a canvas unit in units.
+CanvasView :: struct { Pan: Vec2; Zoom: f32 = 1; }
+
+// canvas(*view) { ... }: a plane that the wheel zooms and the middle button moves. Nodes inside with
+// Position .Absolute have their Inset in canvas units. With `dragMoves`, the left button moves it too.
+canvas :: (view: *CanvasView, dragMoves: bool = false, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openCanvas(view, dragMoves, el, loc);
+    defer closeCanvas();
+    #insert body;
+}
+
+// Gives the outer node. The current node is then the plane.
+openCanvas :: (view: *CanvasView, dragMoves: bool, el: Element, loc: SourceCodeLocation) -> *Node {
+    ui := context.UI;
+    if view.Zoom <= 0  view.Zoom = 1;
+    n := pushMerged(.{
+        Flags = .Clickable | .Draggable | .Focusable | .Wheel, W = FILL, H = FILL, Bg = ui.Theme.Bg, OverflowX = .Hidden, OverflowY = .Hidden, Position = .Relative
+    }, el, loc);
+    s := interact(n);
+    z := max(0.001, n.Zoom);
+    middle := ui.PressID[2] != 0 && isInSubtree(n.ID, findNode(ui.PressID[2]));
+    if middle || (dragMoves && s.Dragging) {
+        view.Pan[0] -= (ui.Mouse[0] - ui.LastMouse[0]) / z / view.Zoom;
+        view.Pan[1] -= (ui.Mouse[1] - ui.LastMouse[1]) / z / view.Zoom;
+        setCursor(.Grabbing);
+    }
+    if s.WheelY != 0 {
+        at := Vec2.{ s.Mouse[0] / view.Zoom + view.Pan[0], s.Mouse[1] / view.Zoom + view.Pan[1] };
+        view.Zoom = clamp(view.Zoom * pow(1.15, s.WheelY), 0.05, 20.0);
+        view.Pan = .{ at[0] - s.Mouse[0] / view.Zoom, at[1] - s.Mouse[1] / view.Zoom };
+    }
+    plane := pushNode(.{ Key = "plane", Position = .Absolute, W = px(0), H = px(0) });
+    // The containing block of the nodes inside.
+    plane.Flags |= .NoAnim;
+    placeCanvas(view);
+    return n;
+}
+
+// Puts the plane of the current canvas at the view, after a change of the view.
+placeCanvas :: (view: *CanvasView) {
+    p := context.UI.Current;
+    p.Base.Inset = .{ Left = -view.Pan[0] * view.Zoom, Top = -view.Pan[1] * view.Zoom };
+    p.Base.Zoom = view.Zoom;
+}
+
+closeCanvas :: () { popNode(); popNode(); }
+
+canvasZoom :: () -> f32 { return context.UI.Current.Base.Zoom; }
+
+// The pointer in units of the current canvas.
+canvasMouse :: () -> Vec2 { return mouseIn(context.UI.Current); }
+
+// Lines at each `step` canvas units, thicker at each fifth.
+canvasGrid :: (view: *CanvasView, step: f32 = 24) {
+    p := context.UI.Current;
+    n := p.Parent;
+    t := uiTheme();
+    z := max(0.001, n.Zoom);
+    size := Vec2.{ n.Rect.Size[0] / z, n.Rect.Size[1] / z };
+    s := step;
+    for s * view.Zoom < 10  s *= 5;
+    for a: 0..<2 {
+        i := cast(s64) floor(view.Pan[a] / s);
+        for true {
+            x := (cast(f32) i * s - view.Pan[a]) * view.Zoom;
+            if x > size[a]  break;
+            color := fade(t.Border, ifx i % 5 == 0 then 0.8 else 0.35);
+            if a == 0  paintRect(xywh(x, 0, 1, size[1]), color, n = n);
+            else       paintRect(xywh(0, x, size[0], 1), color, n = n);
+            i += 1;
+        }
+    }
+}
+
+GraphPort :: struct { ID: u64; Node: u64; Out: bool; Pos: Vec2; Color: Color; }
+
+// The state of a node graph. The user code keeps it and frees it with freeGraph.
+GraphView :: struct {
+    using View: CanvasView;
+    Selected:   [..] u64;       // IDs of nodes
+    Snap:       f32;            // grid for moved nodes, 0 for none
+
+    // Results of the last frame, set at the end of the block.
+    Linked:     bool;           // the user made a link from LinkOut to LinkIn
+    LinkOut:    u64;
+    LinkIn:     u64;
+    Dropped:    bool;           // a link from DropPort ended on the empty canvas at DropPos
+    DropPort:   u64;
+    DropPos:    Vec2;
+    Delete:     bool;           // the user wants to delete the selected nodes
+    Moved:      bool;           // the user moved nodes: the position is final
+
+    Ports:      [] GraphPort;   // frame arena, positions in canvas units
+    PortList:   [..] GraphPort;
+    DragPort:   u64;
+    DragNode:   u64;
+    MovingID:   u64;
+    BoxFrom:    Vec2;
+    Boxing:     bool;
+}
+
+freeGraph :: (g: *GraphView) { arrayFree(*g.Selected); }
+
+graphSelected :: (g: *GraphView, id: u64) -> bool {
+    for g.Selected  if it == id  return true;
+    return false;
+}
+
+// nodeGraph(*graph) { ... }: nodes with ports that the user connects.
+//
+//     nodeGraph(*graph) {
+//         for * nodes {
+//             graphNode(*graph, it.ID, it.Name, *it.Pos) {
+//                 graphInput(*graph, it.In, "Color");
+//                 graphOutput(*graph, it.Out, "Result");
+//             }
+//         }
+//         for links  graphLink(*graph, it.From, it.To);
+//     }
+//     if graph.Linked  connect(graph.LinkOut, graph.LinkIn);
+nodeGraph :: (graph: *GraphView, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openGraph(graph, el, loc);
+    #insert body;
+    closeGraph(graph);
+}
+
+openGraph :: (g: *GraphView, el: Element, loc: SourceCodeLocation) {
+    ui := context.UI;
+    openCanvas(*g.View, false, el, loc);
+    canvasGrid(*g.View);
+    if ui.Pass == 1 {
+        g.Linked = false;
+        g.Dropped = false;
+        g.Delete = false;
+        g.Moved = false;
+    }
+    none: [..] GraphPort;
+    none.Allocator = ui.Frame;
+    g.PortList = none;
+}
+
+closeGraph :: (g: *GraphView) {
+    ui := context.UI;
+    t := *ui.Theme;
+    plane := ui.Current;
+    outer := plane.Parent;
+    s := interact(outer);
+    mouse := canvasMouse();
+    g.Ports = g.PortList;
+
+    // A link that the user drags.
+    from := findPort(g, g.DragPort);
+    if from != null {
+        near := nearestPort(g, from, mouse, 16 / g.View.Zoom);
+        end := ifx near != null then near.Pos else mouse;
+        if from.Out  paintWire(from.Pos, end, from.Color, 2, plane);
+        else         paintWire(end, from.Pos, from.Color, 2, plane);
+        if ui.MouseReleased & .Left != 0 {
+            if near != null {
+                g.Linked = true;
+                g.LinkOut = ifx from.Out then from.ID else near.ID;
+                g.LinkIn = ifx from.Out then near.ID else from.ID;
+            } else {
+                g.Dropped = true;
+                g.DropPort = from.ID;
+                g.DropPos = mouse;
+            }
+            uiRequestPass();
+        }
+    }
+    if ui.MouseDown & .Left == 0  g.DragPort = 0;
+
+    // A box over the empty canvas selects the nodes in it.
+    if s.Pressed {
+        g.BoxFrom = mouse;
+        if ui.Input.Mods & .Shift == 0  g.Selected.Count = 0;
+    }
+    if s.Dragging  g.Boxing = true;
+    if g.Boxing {
+        r := xywh(min(mouse[0], g.BoxFrom[0]), min(mouse[1], g.BoxFrom[1]), abs(mouse[0] - g.BoxFrom[0]), abs(mouse[1] - g.BoxFrom[1]));
+        z := max(0.001, plane.Zoom);
+        for children(plane) {
+            id := nodeState(it, GraphNodeState).ID;
+            if id == 0  continue;
+            box := xywh((it.Rect.Pos[0] - plane.Rect.Pos[0]) / z, (it.Rect.Pos[1] - plane.Rect.Pos[1]) / z, it.Rect.Size[0] / z, it.Rect.Size[1] / z);
+            if !rectEmpty(rectIntersect(r, box))  selectNode(g, id, true);
+        }
+        paintRect(r, fade(t.Accent, 0.2), 0, true, plane);
+        paintBorder(r, t.Accent, 1 / g.View.Zoom, 0, n = plane);
+        if ui.MouseDown & .Left == 0  g.Boxing = false;
+    }
+    focus := findNode(ui.FocusID);
+    typing := focus != null && focus.Flags & .TextEditor != 0;
+    if isInSubtree(outer.ID, focus) && !typing && g.Selected.Count > 0 && (uiTakeKey(.Delete) || uiTakeKey(.Backspace))  g.Delete = true;
+    closeCanvas();
+    ui.Last = outer;
+}
+
+GraphNodeState :: struct { ID: u64; }
+
+// A node of a graph. `pos` is its top left corner in canvas units.
+graphNode :: (graph: *GraphView, id: u64, title: string, pos: *Vec2, accent: Color = .{}, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openGraphNode(graph, id, title, pos, accent, el, loc);
+    defer { popNode(); popNode(); }
+    #insert body;
+}
+
+openGraphNode :: (g: *GraphView, id: u64, title: string, pos: *Vec2, accent: Color, el: Element, loc: SourceCodeLocation) {
+    ui := context.UI;
+    t := *ui.Theme;
+    on := graphSelected(g, id);
+    n := pushMerged(.{
+        Key = fprint("node%", id), Flags = .Clickable | .Draggable | .Focusable, Position = .Absolute, W = FIT, H = FIT, MinW = 140, Bg = t.Surface, Radius = cornersAll(6),
+        BorderWidth = edgesAll(1), BorderColor = ifx on then t.Accent else t.Border, Z = ifx on then 1 else 0, Shadow = .{ Offset = .{ 0, 3 }, Blur = 10, Color = t.Shadow }
+    }, el, loc);
+    nodeState(n, GraphNodeState).ID = id;
+    s := interact(n);
+    if s.Pressed && !on {
+        if ui.Input.Mods & .Shift == 0  g.Selected.Count = 0;
+        selectNode(g, id, true);
+    }
+    if s.DragStarted  g.MovingID = n.ID;
+    // All selected nodes move with the one under the pointer.
+    if graphSelected(g, id) && g.MovingID != 0 && g.MovingID == ifx ui.DragID != 0 then ui.DragID else ui.DragEndedID {
+        z := max(0.001, n.OuterZoom);
+        pos.*[0] += ui.DragDelta[0] / z;
+        pos.*[1] += ui.DragDelta[1] / z;
+        if ui.DragEndedID == g.MovingID {
+            if g.Snap > 0  pos.* = .{ round(pos.*[0] / g.Snap) * g.Snap, round(pos.*[1] / g.Snap) * g.Snap };
+            g.Moved = true;
+        }
+    }
+    n.Base.Inset = .{ Left = pos.*[0], Top = pos.*[1] };
+    leaf(.{
+        Key = "title", Text = title, Pad = edgesXY(8, 4), Bg = ifx accent.A > 0 then accent else t.Raised, Radius = .{ 5, 5, 0, 0 }, TextWrap = .None
+    });
+    pushNode(.{ Key = "body", Pad = edgesXY(0, 6), Gap = .{ 4, 4 } });
+}
+
+graphInput :: (graph: *GraphView, id: u64, text: string, color: Color = .{}) { addPort(graph, id, text, false, color); }
+
+graphOutput :: (graph: *GraphView, id: u64, text: string, color: Color = .{}) { addPort(graph, id, text, true, color); }
+
+// Draws the link between two ports, below the nodes. Call it after the nodes.
+graphLink :: (graph: *GraphView, out: u64, in: u64, width: f32 = 2) {
+    a := findPort(graph, out);
+    b := findPort(graph, in);
+    if a != null && b != null  paintWire(a.Pos, b.Pos, a.Color, width, context.UI.Current);
+}
+
+addPort :: (g: *GraphView, id: u64, text: string, out: bool, color: Color) {
+    ui := context.UI;
+    t := *ui.Theme;
+    c := ifx color.A > 0 then color else t.TextMuted;
+    pushNode(.{ Key = fprint("port%", id), Dir = ifx out then Direction.RowReverse else Direction.Row, Align = .Center, Gap = .{ 6, 0 } });
+    dot := leaf(.{ Key = "dot", Flags = .Draggable, HitPad = 5, W = px(10), H = px(10), Radius = cornersAll(5), Bg = c, Margin = ifx out then Edges.{ Right = -5 } else Edges.{ Left = -5 },
+                   Hover = .{ Bg = t.Text }, Cursor = .Crosshair });
+    if interact(dot).Pressed  g.DragPort = id;
+    leaf(.{ Key = "text", Text = text, W = FILL, TextWrap = .None, TextAlign = ifx out then TextAlign.End else TextAlign.Start });
+    popNode();
+
+    plane := ui.Current;
+    for plane.Parent != null && plane.Base.Position != .Absolute  plane = plane.Parent;
+    owner := nodeState(plane, GraphNodeState).ID;
+    plane = plane.Parent;
+    z := max(0.001, plane.Zoom);
+    if dot.FirstPass  return;
+    at := Vec2.{ (dot.Rect.Pos[0] + dot.Rect.Size[0] * 0.5 - plane.Rect.Pos[0]) / z, (dot.Rect.Pos[1] + dot.Rect.Size[1] * 0.5 - plane.Rect.Pos[1]) / z };
+    arrayAdd(*g.PortList, .{ id, owner, out, at, c });
+}
+
+CurveMode :: enum u8 { Smooth; Linear; Step; }
+
+CurveKey :: struct {
+    Time, Value: f32;
+    In, Out:     f32;           // slopes before and after the key, for Smooth
+    Mode:        CurveMode;     // of the part after the key
+}
+
+// The value of a curve. The keys are sorted by time.
+curveAt :: (keys: [] CurveKey, time: f32) -> f32 {
+    if keys.Count == 0  return 0;
+    if time <= keys[0].Time  return keys[0].Value;
+    for i: 1..<keys.Count {
+        b := *keys[i];
+        if time >= b.Time  continue;
+        a := *keys[i - 1];
+        d := b.Time - a.Time;
+        t := ifx d > 0 then (time - a.Time) / d else 1.0;
+        if a.Mode == .Step    return a.Value;
+        if a.Mode == .Linear  return lerp(a.Value, b.Value, t);
+        t2 := t * t;
+        t3 := t2 * t;
+        return (2 * t3 - 3 * t2 + 1) * a.Value + (t3 - 2 * t2 + t) * a.Out * d + (3 * t2 - 2 * t3) * b.Value + (t3 - t2) * b.In * d;
+    }
+    return keys[keys.Count - 1].Value;
+}
+
+CurveState :: struct {
+    Lo, Hi:   Vec2;             // the visible range: time and value
+    Selected: s64;
+    Handle:   s64;              // 0 the key, 1 the slope before, 2 the slope after
+    Ready:    bool;
+}
+
+// Keys in time and value. A double click adds a key, a drag moves it, Delete removes it. The wheel
+// zooms, F shows all keys.
+curveEditor :: (keys: *[..] CurveKey, height: f32 = 180, el: Element = .{}, loc := #caller_location) -> bool {
+    ui := context.UI;
+    t := *ui.Theme;
+    changed := false;
+    n := pushMerged(.{
+        Flags = .Clickable | .Draggable | .Focusable | .Wheel, W = FILL, H = px(height), Bg = t.Bg, BorderWidth = edgesAll(1), BorderColor = t.Border, Radius = cornersAll(4),
+        FocusVisible = .{ BorderColor = t.Accent }, OverflowX = .Hidden, OverflowY = .Hidden, Position = .Relative
+    }, el, loc);
+    st := nodeState(n, CurveState);
+    s := interact(n);
+    if !st.Ready || (s.Focused && uiTakeKey(.F)) {
+        fitCurve(st, keys.*);
+        if !st.Ready  st.Selected = -1;
+        st.Ready = true;
+    }
+    st.Selected = min(st.Selected, keys.*.Count - 1);
+    size := Vec2.{ max(1.0, n.Rect.Size[0] / max(0.001, n.Zoom)), max(1.0, n.Rect.Size[1] / max(0.001, n.Zoom)) };
+    if s.WheelY != 0 {
+        k := pow(1.15, -s.WheelY);
+        at := curveValueAt(st, size, s.Mouse);
+        for a: 0..<2 {
+            st.Lo[a] = at[a] + (st.Lo[a] - at[a]) * k;
+            st.Hi[a] = at[a] + (st.Hi[a] - at[a]) * k;
+        }
+    }
+    if ui.PressID[2] != 0 && isInSubtree(n.ID, findNode(ui.PressID[2])) {
+        z := max(0.001, n.Zoom);
+        dx := (ui.Mouse[0] - ui.LastMouse[0]) / z / size[0] * (st.Hi[0] - st.Lo[0]);
+        dy := (ui.Mouse[1] - ui.LastMouse[1]) / z / size[1] * (st.Hi[1] - st.Lo[1]);
+        st.Lo = .{ st.Lo[0] - dx, st.Lo[1] + dy };
+        st.Hi = .{ st.Hi[0] - dx, st.Hi[1] + dy };
+    }
+    if s.Pressed  st.Selected = -1;
+    if s.DoubleClicked {
+        p := curveValueAt(st, size, s.Mouse);
+        arrayAdd(keys, .{ Time = p[0], Value = p[1] });
+        st.Selected = keys.*.Count - 1;
+        st.Handle = 0;
+        changed = true;
+    }
+
+    // Grid.
+    for a: 0..<2 {
+        step := cast(f32) niceStep(cast(f64) (st.Hi[a] - st.Lo[a]) / cast(f64) max(1.0, size[a] / ifx a == 0 then 70.0 else 36.0));
+        v := ceil(st.Lo[a] / step) * step;
+        for v <= st.Hi[a] {
+            p := curvePoint(st, size, ifx a == 0 then v else st.Lo[0], ifx a == 0 then st.Lo[1] else v);
+            if a == 0  paintRect(xywh(p[0], 0, 1, size[1]), fade(t.Border, 0.5), n = n);
+            else       paintRect(xywh(0, p[1], size[0], 1), fade(t.Border, 0.5), n = n);
+            text := numberText(cast(f64) v, 3);
+            if a == 0  paintText(p[0] + 3, size[1] - 14, text, t.TextFaint, 11, over = false, n = n);
+            else       paintText(3, p[1] - 13, text, t.TextFaint, 11, over = false, n = n);
+            v += step;
+        }
+    }
+
+    // Keys and the handles of the selected one.
+    for i: 0..<keys.*.Count {
+        k := *keys.*.Data[i];
+        p := curvePoint(st, size, k.Time, k.Value);
+        on := i == st.Selected;
+        if on {
+            for h: 1..=2 {
+                if h == 1 && i == 0                                            continue;
+                if h == 2 && (i == keys.*.Count - 1 || k.Mode != .Smooth)        continue;
+                dir: f32 = ifx h == 1 then -1.0 else 1.0;
+                slope := ifx h == 1 then k.In else k.Out;
+                dx := size[0] / (st.Hi[0] - st.Lo[0]);
+                dy := -slope * size[1] / (st.Hi[1] - st.Lo[1]);
+                l := max(1e-6, hypot(dx, dy));
+                q := Vec2.{ p[0] + dir * dx / l * 40, p[1] + dir * dy / l * 40 };
+                paintLine(p[0], p[1], q[0], q[1], 1, t.TextMuted, n = n);
+                hn := leaf(.{ Key = fprint("h%", h), Flags = .Draggable, Position = .Absolute, HitPad = 4, W = px(8), H = px(8), Radius = cornersAll(4), Bg = t.TextMuted, Hover = .{ Bg = t.Text }, Inset = .{ Left = q[0] - 5, Top = q[1] - 5 }, Z = 2 });
+                if interact(hn).Dragging {
+                    m := mouseIn(n);
+                    a := curveValueAt(st, size, m);
+                    d := a[0] - k.Time;
+                    if d * dir > 1e-6 {
+                        fresh := (a[1] - k.Value) / d;
+                        // Both slopes move together, Alt splits them.
+                        if h == 1 || ui.Input.Mods & .Alt == 0  k.In = fresh;
+                        if h == 2 || ui.Input.Mods & .Alt == 0  k.Out = fresh;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        dot := leaf(.{ Key = fprint("k%", i), Flags = .Draggable | .Focusable, Position = .Absolute, HitPad = 4, W = px(10), H = px(10), Radius = cornersAll(2), Bg = ifx on then t.Accent else t.Text, Hover = .{ Bg = t.AccentHover },
+                       Inset = .{ Left = p[0] - 6, Top = p[1] - 6 }, Z = 1 });
+        d := interact(dot);
+        if d.Pressed  st.Selected = i;
+        if d.Dragging {
+            v := curveValueAt(st, size, mouseIn(n));
+            // A key stays between its neighbours.
+            if i > 0               v[0] = max(v[0], keys.*.Data[i - 1].Time + 1e-4);
+            if i < keys.*.Count - 1  v[0] = min(v[0], keys.*.Data[i + 1].Time - 1e-4);
+            k.Time = v[0];
+            k.Value = v[1];
+            changed = true;
+        }
+        if on && d.RightClicked {
+            k.Mode = cast(CurveMode) ((cast(s64) k.Mode + 1) % 3);
+            changed = true;
+        }
+    }
+    if st.Selected >= 0 && isInSubtree(n.ID, findNode(ui.FocusID)) && uiTakeKey(.Delete) {
+        removeAt(keys, st.Selected);
+        st.Selected = -1;
+        changed = true;
+    }
+    sortKeys(keys, *st.Selected);
+
+    if keys.*.Count > 0 {
+        COUNT :: 128;
+        points: [COUNT + 1] Vec2;
+        for i: 0..=COUNT {
+            time := lerp(st.Lo[0], st.Hi[0], cast(f32) i / COUNT);
+            points[i] = curvePoint(st, size, time, curveAt(keys.*, time));
+        }
+        paintPath(points, 2, t.Accent, over = false, n = n);
+    }
+    popNode();
+    ui.Last = n;
+    return changed;
+}
+
+TimelineView :: struct {
+    Start:  f64;            // seconds at the left edge
+    Scale:  f64 = 80;       // units for a second
+    Header: f32 = 140;      // width of the track names
+    Snap:   f64 = 0.1;      // seconds, 0 for none; Alt turns it off
+    Time:   f64;            // of the playhead
+}
+
+// Tracks with clips and keys over a time axis, for cinematics and animation.
+//
+//     timeline(*view) {
+//         timelineTrack(*view, "Camera") {
+//             for * shots  timelineClip(*view, it.Name, *it.Start, *it.Length, it == selected);
+//         }
+//         timelineTrack(*view, "Events") {
+//             for * events  timelineKey(*view, *it.Time);
+//         }
+//     }
+//
+// The ruler moves the playhead. The wheel over the ruler, or Ctrl and the wheel, changes the zoom.
+timeline :: (view: *TimelineView, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openTimeline(view, el, loc);
+    #insert body;
+    closeTimeline(view);
+}
+
+openTimeline :: (view: *TimelineView, el: Element, loc: SourceCodeLocation) {
+    ui := context.UI;
+    t := *ui.Theme;
+    n := pushMerged(.{ W = FILL, H = FILL, Bg = t.Bg, Position = .Relative, OverflowX = .Hidden, OverflowY = .Hidden }, el, loc);
+    pushNode(.{ Key = "top", Dir = .Row, H = px(24), Bg = t.Surface });
+    leaf(.{ Key = "time", W = px(view.Header), H = STRETCH, Text = timeText(view.Time), Pad = edgesXY(8, 0), TextAlignV = .Center });
+    ruler := leaf(.{ Key = "ruler", Flags = .Draggable | .Wheel | .KeepFocus, W = FILL, H = STRETCH, OverflowX = .Hidden, Cursor = .ResizeH });
+    popNode();
+    r := interact(ruler);
+    w := ruler.Rect.Size[0] / max(0.001, ruler.Zoom);
+    if r.Held && !ruler.FirstPass  view.Time = max(0.0, snapTime(view, view.Start + cast(f64) r.Mouse[0] / view.Scale));
+    zoom := r.WheelY;
+    mouse := r.Mouse[0];
+    if zoom == 0 && ui.Input.Mods & .Ctrl != 0 && isPointerOver(n) {
+        zoom = ui.Input.Wheel;
+        mouse = mouseIn(ruler)[0];
+    }
+    if zoom != 0 {
+        at := view.Start + cast(f64) mouse / view.Scale;
+        view.Scale = clamp(view.Scale * pow(1.2, cast(f64) zoom), 1.0, 10000.0);
+        view.Start = at - cast(f64) mouse / view.Scale;
+    }
+    if ui.PressID[2] != 0 && isInSubtree(n.ID, findNode(ui.PressID[2])) {
+        view.Start -= cast(f64) ((ui.Mouse[0] - ui.LastMouse[0]) / max(0.001, n.Zoom)) / view.Scale;
+    }
+    if ui.Input.WheelX != 0 && isPointerOver(n)  view.Start -= cast(f64) (ui.Input.WheelX * 40) / view.Scale;
+    view.Start = max(0.0, view.Start);
+    paintRuler(ruler, view.Start, view.Scale, w, 24);
+    pushNode(.{ Key = "tracks", W = STRETCH, H = FILL, OverflowY = .Scroll, OverflowX = .Hidden, Position = .Relative });
+}
+
+closeTimeline :: (view: *TimelineView) {
+    popNode();
+    t := uiTheme();
+    x := view.Header + cast(f32) ((view.Time - view.Start) * view.Scale);
+    if x >= view.Header {
+        leaf(.{ Key = "playhead", Flags = .PassThrough, Position = .Absolute, Inset = .{ Left = x }, W = px(1), H = FILL, Bg = t.Danger, Z = 900 });
+        paintPoly([3] Vec2.[.{ x - 5, 0 }, .{ x + 6, 0 }, .{ x + 0.5, 9 }], t.Danger, true);
+    }
+    popNode();
+}
+
+timelineTrack :: (view: *TimelineView, title: string, height: f32 = 28, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openTrack(view, title, height, el, loc);
+    defer { popNode(); popNode(); }
+    #insert body;
+}
+
+openTrack :: (view: *TimelineView, title: string, height: f32, el: Element, loc: SourceCodeLocation) {
+    t := uiTheme();
+    pushMerged(.{ Key = fprint("track%", title), Dir = .Row, H = px(height), BorderWidth = .{ Bottom = 1 }, BorderColor = t.Divider }, el, loc);
+    leaf(.{ Key = "name", Text = title, W = px(view.Header), H = STRETCH, Pad = edgesXY(8, 0), TextAlignV = .Center, TextWrap = .Ellipsis, Bg = t.Surface });
+    pushNode(.{ Key = "lane", W = FILL, H = STRETCH, Position = .Relative, OverflowX = .Hidden, OverflowY = .Hidden });
+}
+
+ClipState :: struct { Start, Length: f64; Part: s64; }
+
+// A clip of the current track. A drag moves it, its edges change the length. `Changed` is true
+// while the user moves it.
+timelineClip :: (view: *TimelineView, text: string, start: *f64, length: *f64, selected: bool = false, color: Color = .{}, loc := #caller_location) -> Signal {
+    EDGE :: 6.0;
+    ui := context.UI;
+    t := *ui.Theme;
+    base := ifx color.A > 0 then color else nameColor(text);
+    x := cast(f32) ((start.* - view.Start) * view.Scale);
+    w := max(3.0, cast(f32) (length.* * view.Scale));
+    // The text stays visible when the start of the clip is not.
+    cut := clamp(-x, 0.0, max(0.0, w - 20));
+    n := leaf(.{
+        Flags = .Clickable | .Draggable | .Focusable, Position = .Absolute, Inset = .{ Left = x, Top = 2 }, Margin = .{ Left = 0 }, W = px(w), H = pct(86), Radius = cornersAll(4), Bg = base,
+        BorderWidth = edgesAll(ifx selected then 2.0 else 1.0), BorderColor = ifx selected then t.Text else fade(rgba(0, 0, 0), 0.4), Color = rgba(0, 0, 0, 0.85), Pad = .{ Left = 6 + cut }, Text = text,
+        TextAlignV = .Center, TextWrap = .Ellipsis, OverflowX = .Hidden, Key = fprint("%@%", text, loc.LineNumber)
+    }, loc);
+    s := interact(n);
+    st := nodeState(n, ClipState);
+    part: s64 = 0;
+    if w > EDGE * 3 {
+        if s.Mouse[0] < EDGE           part = 1;
+        else if s.Mouse[0] > w - EDGE  part = 2;
+    }
+    if s.Pressed  st.* = .{ start.*, length.*, part };
+    if (ifx s.Held then st.Part else part) != 0 && (s.Hovered || s.Held)  setCursor(.ResizeH);
+    if s.Dragging {
+        d := cast(f64) s.TotalX / view.Scale;
+        if st.Part == {
+            case 0;
+                // The start snaps, or the end.
+                a := snapTime(view, st.Start + d);
+                b := snapTime(view, st.Start + st.Length + d) - st.Length;
+                start.* = max(0.0, ifx abs(a - st.Start - d) <= abs(b - st.Start - d) then a else b);
+            case 1;
+                end := st.Start + st.Length;
+                start.* = clamp(snapTime(view, st.Start + d), 0.0, end - 0.01);
+                length.* = end - start.*;
+            case;
+                length.* = max(0.01, snapTime(view, st.Start + st.Length + d) - st.Start);
+        }
+        s.Changed = true;
+    }
+    return s;
+}
+
+// A key of the current track, for events and keyframes.
+timelineKey :: (view: *TimelineView, time: *f64, selected: bool = false, color: Color = .{}, loc := #caller_location) -> Signal {
+    t := uiTheme();
+    x := cast(f32) ((time.* - view.Start) * view.Scale);
+    n := leaf(.{ Flags = .Clickable | .Draggable | .Focusable, Position = .Absolute, Anchor = .{ 0, 0.5 }, Inset = .{ Left = x - 6 }, W = px(12), H = px(12), HitPad = 2 }, loc);
+    s := interact(n);
+    c := ifx color.A > 0 then color else t.Accent;
+    if selected || s.Hovered  c = mixColor(c, rgba(1, 1, 1), 0.5);
+    paintPoly([4] Vec2.[.{ 6, 0 }, .{ 12, 6 }, .{ 6, 12 }, .{ 0, 6 }], c, n = n);
+    st := nodeState(n, ClipState);
+    if s.Pressed  st.Start = time.*;
+    if s.Dragging {
+        time.* = max(0.0, snapTime(view, st.Start + cast(f64) s.TotalX / view.Scale));
+        s.Changed = true;
+    }
+    return s;
+}
+
+// "01:23.45"
+timeText :: (seconds: f64) -> string {
+    c := cast(s64) floor(max(0.0, seconds) * 100 + 0.5);
+    two :: (v: s64) -> string { return ifx v < 10 then fprint("0%", v) else fprint("%", v); }
+    return fprint("%:%.%", two(c / 6000), two(c / 100 % 60), two(c % 100));
+}
+
+ViewportInfo :: struct {
+    Signal:        Signal;
+    Width, Height: s64;         // pixels: the size of the image that the host renders for the next frame
+    Resized:       bool;
+}
+
+// viewport(texture, *info) { ... }: a live image of the renderer that fills the space, with widgets over it.
+viewport :: (texture: TextureID, info: *ViewportInfo, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openViewport(texture, info, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+openViewport :: (texture: TextureID, info: *ViewportInfo, el: Element, loc: SourceCodeLocation) {
+    n := pushMerged(.{ Flags = .Clickable | .Draggable | .Focusable | .Wheel, W = FILL, H = FILL, Texture = texture, Bg = rgba(0, 0, 0), Position = .Relative, OverflowX = .Hidden, OverflowY = .Hidden }, el, loc);
+    info.Signal = interact(n);
+    size := innerSize(n);
+    w := cast(s64) round(size[0]);
+    h := cast(s64) round(size[1]);
+    info.Resized = w != info.Width || h != info.Height;
+    info.Width = w;
+    info.Height = h;
+}
+
+// Two images in the same place with a bar that shows the first on its left and the second on its right.
+compareImages :: (first: TextureID, second: TextureID, split: *f32, el: Element = .{}, loc := #caller_location) {
+    t := uiTheme();
+    n := pushMerged(.{ Flags = .Draggable, W = FILL, H = FILL, Position = .Relative, OverflowX = .Hidden, OverflowY = .Hidden, Cursor = .ResizeH }, el, loc);
+    s := interact(n);
+    size := Vec2.{ n.Rect.Size[0] / max(0.001, n.Zoom), n.Rect.Size[1] / max(0.001, n.Zoom) };
+    if s.Held && size[0] > 0  split.* = clamp(s.Mouse[0] / size[0], 0.0, 1.0);
+    x := size[0] * split.*;
+    paintImage(xywh(0, 0, x, size[1]), first, xywh(0, 0, split.*, 1), n = n);
+    paintImage(xywh(x, 0, size[0] - x, size[1]), second, xywh(split.*, 0, 1 - split.*, 1), n = n);
+    paintRect(xywh(x - 1, 0, 2, size[1]), t.Accent, 0, true, n);
+    popNode();
+    context.UI.Last = n;
+}
+
+#scope_file
+
+sameColor :: (a: Color, b: Color) -> bool { return a.R == b.R && a.G == b.G && a.B == b.B && a.A == b.A; }
+
+paintChecks :: (r: Rect, step: f32, n: *Node) {
+    paintRect(r, rgba(0.75, 0.75, 0.75), n = n);
+    y: f32 = 0;
+    row: s64 = 0;
+    for y < r.Size[1] {
+        x := step * cast(f32) (row % 2);
+        for x < r.Size[0] {
+            paintRect(xywh(r.Pos[0] + x, r.Pos[1] + y, min(step, r.Size[0] - x), min(step, r.Size[1] - y)), rgba(0.45, 0.45, 0.45), n = n);
+            x += step * 2;
+        }
+        y += step;
+        row += 1;
+    }
+}
+
+colorStrip :: (n: *Node, value: *f32) -> bool {
+    s := interact(n);
+    w := n.Rect.Size[0] / max(0.001, n.Zoom);
+    if !s.Held || w <= 0  return false;
+    value.* = clamp(s.Mouse[0] / w, 0.0, 1.0);
+    return true;
+}
+
+paintKnob :: (n: *Node, k: f32, w: f32) {
+    x := clamp(k * w, 3.0, w - 3);
+    paintRect(xywh(x - 3, -1, 6, 16), rgba(0, 0, 0, 0.6), 3, true, n);
+    paintRect(xywh(x - 2, 0, 4, 14), rgba(1, 1, 1), 2, true, n);
+}
+
+openPlot :: (height: f32, el: Element, loc: SourceCodeLocation) -> *Node {
+    t := uiTheme();
+    n := leafMerged(.{ Flags = .Hoverable, W = FILL, H = px(height), Bg = t.Bg, Radius = cornersAll(4), OverflowX = .Hidden, OverflowY = .Hidden }, el, loc);
+    context.UI.Last = n;
+    return n;
+}
+
+plotRange :: (values: [] f32, lo: f32, hi: f32) -> f32, f32 {
+    if lo != hi  return lo, hi;
+    a: f32 = 1e30;
+    b: f32 = -1e30;
+    for values {
+        a = min(a, it);
+        b = max(b, it);
+    }
+    if values.Count == 0  return 0, 1;
+    if a == b  return a - 0.5, b + 0.5;
+    return a, b;
+}
+
+plotY :: (v: f32, lo: f32, hi: f32, height: f32) -> f32 {
+    return 2 + (height - 4) * (1 - clamp((v - lo) / (hi - lo), 0.0, 1.0));
+}
+
+plotHint :: (n: *Node, values: [] f32, w: f32) {
+    if values.Count == 0 || w <= 0 || !isPointerOver(n)  return;
+    i := clamp(cast(s64) (mouseIn(n)[0] / w * cast(f32) values.Count), cast(s64) 0, values.Count - 1);
+    tooltip(fprint("%: %", i, numberText(cast(f64) values[i], 4)), n);
+}
+
+// 1, 2 or 5 times a power of ten, not less than `v`.
+niceStep :: (v: f64) -> f64 {
+    if v <= 0  return 1;
+    unit: f64 = 1;
+    for unit > v        unit /= 10;
+    for unit * 10 <= v  unit *= 10;
+    if v <= unit      return unit;
+    if v <= unit * 2  return unit * 2;
+    if v <= unit * 5  return unit * 5;
+    return unit * 10;
+}
+
+paintRuler :: (n: *Node, start: f64, scale: f64, w: f32, h: f32) {
+    t := uiTheme();
+    step := niceStep(80 / scale);
+    i := cast(s64) floor(start / step);
+    for true {
+        x := cast(f32) ((cast(f64) i * step - start) * scale);
+        if x > w  break;
+        paintRect(xywh(x, h * 0.4, 1, h * 0.6), t.Border, n = n);
+        paintText(x + 4, 2, numberText(cast(f64) i * step, 4), t.TextMuted, 11, over = false, n = n);
+        for k: 1..<5  paintRect(xywh(x + cast(f32) (step * scale) * cast(f32) k / 5, h * 0.75, 1, h * 0.25), fade(t.Border, 0.7), n = n);
+        i += 1;
+    }
+}
+
+// The wheel zooms around the pointer, a drag moves.
+moveRange :: (r: *TimeRange, s: Signal, w: f32) {
+    span := r.End - r.Start;
+    if s.WheelY != 0 {
+        at := r.Start + span * cast(f64) (s.Mouse[0] / w);
+        k := pow(1.2, cast(f64) -s.WheelY);
+        r.Start = at + (r.Start - at) * k;
+        r.End = at + (r.End - at) * k;
+    }
+    if s.Dragging {
+        d := span * cast(f64) (s.DragX / w);
+        r.Start -= d;
+        r.End -= d;
+    }
+}
+
+nameColor :: (name: string) -> Color {
+    h := hashU64(hashString(FNV_OFFSET, name), 0);
+    return hsvToRGB(.[cast(f32) (h % 360) / 360, 0.45, 0.85]);
+}
+
+snapTime :: (view: *TimelineView, time: f64) -> f64 {
+    if context.UI.Input.Mods & .Alt != 0  return time;
+    if abs(time - view.Time) * view.Scale < 6  return view.Time;
+    if view.Snap <= 0  return time;
+    return round(time / view.Snap) * view.Snap;
+}
+
+selectNode :: (g: *GraphView, id: u64, on: bool) {
+    if on && !graphSelected(g, id)  arrayAdd(*g.Selected, id);
+}
+
+findPort :: (g: *GraphView, id: u64) -> *GraphPort {
+    if id == 0  return null;
+    for * g.PortList  if it.ID == id  return it;
+    return null;
+}
+
+nearestPort :: (g: *GraphView, from: *GraphPort, p: Vec2, reach: f32) -> *GraphPort {
+    best: *GraphPort;
+    least := reach;
+    for * g.PortList {
+        if it.Out == from.Out || it.Node == from.Node  continue;
+        d := hypot(it.Pos[0] - p[0], it.Pos[1] - p[1]);
+        if d > least  continue;
+        least = d;
+        best = it;
+    }
+    return best;
+}
+
+paintWire :: (a: Vec2, b: Vec2, color: Color, width: f32, n: *Node) {
+    d := max(30.0, abs(b[0] - a[0]) * 0.5);
+    paintCurve(a, .{ a[0] + d, a[1] }, .{ b[0] - d, b[1] }, b, width, color, false, n);
+}
+
+curvePoint :: (st: *CurveState, size: Vec2, time: f32, value: f32) -> Vec2 {
+    return .{ (time - st.Lo[0]) / (st.Hi[0] - st.Lo[0]) * size[0], (1 - (value - st.Lo[1]) / (st.Hi[1] - st.Lo[1])) * size[1] };
+}
+
+curveValueAt :: (st: *CurveState, size: Vec2, p: Vec2) -> Vec2 {
+    return .{ st.Lo[0] + p[0] / size[0] * (st.Hi[0] - st.Lo[0]), st.Lo[1] + (1 - p[1] / size[1]) * (st.Hi[1] - st.Lo[1]) };
+}
+
+fitCurve :: (st: *CurveState, keys: [] CurveKey) {
+    lo := Vec2.{ 0, 0 };
+    hi := Vec2.{ 1, 1 };
+    for * k, i: keys {
+        p := Vec2.{ k.Time, k.Value };
+        for a: 0..<2 {
+            lo[a] = ifx i == 0 then p[a] else min(lo[a], p[a]);
+            hi[a] = ifx i == 0 then p[a] else max(hi[a], p[a]);
+        }
+    }
+    for a: 0..<2 {
+        pad := ifx hi[a] - lo[a] > 1e-6 then (hi[a] - lo[a]) * 0.12 else 0.5;
+        st.Lo[a] = lo[a] - pad;
+        st.Hi[a] = hi[a] + pad;
+    }
+}
+
+sortKeys :: (keys: *[..] CurveKey, selected: *s64) {
+    for i: 1..<keys.*.Count {
+        j := i;
+        for j > 0 && keys.*.Data[j - 1].Time > keys.*.Data[j].Time {
+            other := keys.*.Data[j];
+            keys.*.Data[j] = keys.*.Data[j - 1];
+            keys.*.Data[j - 1] = other;
+            if selected.* == j           selected.* = j - 1;
+            else if selected.* == j - 1  selected.* = j;
+            j -= 1;
+        }
+    }
+}

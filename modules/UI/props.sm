@@ -1,0 +1,494 @@
+// UI: props.sm (zlib license, see LICENSE-ZLIB).
+//
+// Properties of a node, their cascade and their transitions. A property is set when it is not
+// zero. `Clear` sets properties back to zero, for a rule that removes something.
+//
+// PROP_TABLE comes from the notes of Props at compile time: @anim (a transition can move it),
+// @inherit (a node without a value takes it from its parent) and @tag (the member after the
+// numbers that gives the kind of the value; a transition needs equal kinds).
+
+Vec2 :: [2] f32;
+
+Axis :: enum u8 { X; Y; }
+
+Direction :: enum u8 { Auto; Row; Column; RowReverse; ColumnReverse; }     // Auto is Column
+
+SizeKind :: enum u8 {
+    Auto;       // the content on the main axis, Stretch on the cross axis
+    Fit;        // the content
+    Stretch;    // the full extent of the line
+    Fixed;      // Value units
+    Grow;       // a share of the free space, weighted by Value; fills the cross axis
+    Pct;        // Value percent of the inner size of the parent
+}
+
+Size :: struct { Kind: SizeKind; Value: f32; }
+
+FIT     :: Size.{ .Fit, 0 };
+STRETCH :: Size.{ .Stretch, 0 };
+FILL    :: Size.{ .Grow, 1 };
+px   :: (v: f32) -> Size #force_inline { return .{ .Fixed, v }; }
+grow :: (weight: f32 = 1) -> Size #force_inline { return .{ .Grow, weight }; }
+pct  :: (percent: f32) -> Size #force_inline { return .{ .Pct, percent }; }
+
+Edges :: struct { Left, Top, Right, Bottom: f32; }
+
+edgesAll  :: (v: f32) -> Edges #force_inline { return .{ v, v, v, v }; }
+edgesXY   :: (x: f32, y: f32) -> Edges #force_inline { return .{ x, y, x, y }; }
+edgesLTRB :: (l: f32, t: f32, r: f32, b: f32) -> Edges #force_inline { return .{ l, t, r, b }; }
+
+Corners :: struct { TopLeft, TopRight, BottomRight, BottomLeft: f32; }
+
+cornersAll :: (v: f32) -> Corners #force_inline { return .{ v, v, v, v }; }
+
+Rect :: struct { Pos: Vec2; Size: Vec2; }
+
+xywh :: (x: f32, y: f32, w: f32, h: f32) -> Rect #force_inline { return .{ .{ x, y }, .{ w, h } }; }
+
+rectContains :: (r: Rect, p: Vec2) -> bool #force_inline {
+    return p[0] >= r.Pos[0] && p[1] >= r.Pos[1] && p[0] < r.Pos[0] + r.Size[0] && p[1] < r.Pos[1] + r.Size[1];
+}
+
+rectIntersect :: (a: Rect, b: Rect) -> Rect {
+    x0 := max(a.Pos[0], b.Pos[0]);
+    y0 := max(a.Pos[1], b.Pos[1]);
+    x1 := min(a.Pos[0] + a.Size[0], b.Pos[0] + b.Size[0]);
+    y1 := min(a.Pos[1] + a.Size[1], b.Pos[1] + b.Size[1]);
+    return xywh(x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0));
+}
+
+rectEmpty :: (r: Rect) -> bool #force_inline { return r.Size[0] <= 0 || r.Size[1] <= 0; }
+
+rectGrow :: (r: Rect, by: f32) -> Rect #force_inline {
+    return xywh(r.Pos[0] - by, r.Pos[1] - by, r.Size[0] + 2 * by, r.Size[1] + 2 * by);
+}
+
+Color :: struct { R, G, B, A: f32; }
+
+rgba :: (r: f32, g: f32, b: f32, a: f32 = 1.0) -> Color #force_inline { return .{ r, g, b, a }; }
+
+// hex(0x6E72F0): 8 bits for each of red, green and blue.
+hex :: (v: u32, a: f32 = 1.0) -> Color {
+    return .{ cast(f32) ((v >> 16) & 255) / 255.0, cast(f32) ((v >> 8) & 255) / 255.0, cast(f32) (v & 255) / 255.0, a };
+}
+
+fade :: (c: Color, amount: f32) -> Color #force_inline { return .{ c.R, c.G, c.B, c.A * clamp(amount, 0.0, 1.0) }; }
+
+mixColor :: (a: Color, b: Color, t: f32) -> Color {
+    return .{ lerp(a.R, b.R, t), lerp(a.G, b.G, t), lerp(a.B, b.B, t), lerp(a.A, b.A, t) };
+}
+
+GradientKind :: enum u8 { None; Linear; Radial; Corners; }     // Corners: four stops, clockwise from the top left
+
+GradientStop :: struct { At: f32; Color: Color; }
+
+Gradient :: struct {
+    Kind:  GradientKind;
+    Angle: f32;                 // degrees; 0 goes to the right, 90 goes down
+    Stops: [] GradientStop;     // copied into the frame arena
+}
+
+Shadow :: struct {
+    Offset: Vec2;
+    Blur:   f32;
+    Spread: f32;
+    Color:  Color;
+    Inset:  bool @tag;
+}
+
+Opacity :: struct { Value: f32; Set: bool @tag; }
+
+alpha :: (v: f32) -> Opacity #force_inline { return .{ v, true }; }
+
+FontID    :: u32;
+TextureID :: u64;
+
+Wrap       :: enum u8 { None; Wrap; WrapReverse; }
+Justify    :: enum u8 { Start; Center; End; SpaceBetween; SpaceAround; SpaceEvenly; }
+Align      :: enum u8 { Auto; Stretch; Start; Center; End; Baseline; }     // Auto is Stretch
+Position   :: enum u8 {
+    Flow;
+    Relative;       // in the flow, and the containing block of Absolute nodes inside
+    Absolute;       // placed with Inset and Anchor in the nearest parent that is not Flow
+    Fixed;          // placed with Inset and Anchor in the window
+}
+Overflow   :: enum u8 { Visible; Hidden; Scroll; }
+TextAlign  :: enum u8 { Auto; Start; Center; End; Justify; }        // Auto is Start
+TextAlignV :: enum u8 { Auto; Start; Center; End; }                 // Auto is Start
+TextWrap   :: enum u8 { Auto; Words; None; Chars; Ellipsis; }       // Auto is Words
+
+Cursor :: enum u8 {
+    Auto;           // Default
+    Default;
+    Pointer;
+    Text;
+    ResizeH;
+    ResizeV;
+    ResizeNWSE;
+    ResizeNESW;
+    Grab;
+    Grabbing;
+    NotAllowed;
+    Crosshair;
+}
+
+Props :: struct {
+    W, H:             Size    @anim;
+    MinW, MinH:       f32     @anim;
+    MaxW, MaxH:       f32     @anim;        // 0 means no limit
+    Pad:              Edges   @anim;
+    Margin:           Edges   @anim;
+    Gap:              Vec2    @anim;        // between children, by axis
+    Inset:            Edges   @anim;        // Absolute and Fixed: distance from the sides
+    Anchor:           Vec2    @anim;        // Absolute and Fixed: 0 is left or top, 0.5 the center, 1 right or bottom
+    Bg:               Color   @anim;
+    BorderColor:      Color   @anim;
+    BorderWidth:      Edges   @anim;
+    Radius:           Corners @anim;
+    Shadow:           Shadow  @anim;
+    Opacity:          Opacity @anim;        // of the node and its children
+    Zoom:             f32     @anim;        // scale of the node and its children, 0 means 1
+    Color:            Color   @anim @inherit;    // of the text
+    FontSize:         f32     @anim @inherit;
+    LineHeight:       f32     @anim @inherit;    // factor on FontSize, 0 takes the font metrics
+    LetterSpacing:    f32     @anim @inherit;
+    TabSize:          f32     @inherit;     // grid of the tab stops, 0 draws tabs as glyphs
+    TabOrigin:        f32;                  // x on the tab grid at which the text starts
+    BgGradient:       Gradient;             // in place of Bg
+    Dir:              Direction;
+    Wrap:             Wrap;
+    Justify:          Justify;              // children on the main axis
+    Align:            Align;                // children on the cross axis
+    AlignSelf:        Align;
+    Order:            s16;                  // position among the siblings
+    Aspect:           f32;                  // width / height, when one of them is not set
+    Position:         Position;
+    Z:                s16;                  // paint order among siblings, or among Floating nodes
+    OverflowX, OverflowY: Overflow;
+    Font:             FontID     @inherit;
+    TextAlign:        TextAlign  @inherit;
+    TextAlignV:       TextAlignV @inherit;
+    TextWrap:         TextWrap   @inherit;
+    Cursor:           Cursor     @inherit;
+    Clear:            PropSet    @control;
+}
+
+// One bit for each member of Props, with the same name.
+PropSet :: enum_flags u64 {
+    W; H; MinW; MinH; MaxW; MaxH; Pad; Margin; Gap; Inset; Anchor; Bg; BorderColor; BorderWidth; Radius;
+    Shadow; Opacity; Zoom; Color; FontSize; LineHeight; LetterSpacing; TabSize; TabOrigin; BgGradient;
+    Dir; Wrap; Justify; Align; AlignSelf; Order; Aspect; Position; Z; OverflowX; OverflowY; Font;
+    TextAlign; TextAlignV; TextWrap; Cursor;
+}
+
+StateFlags :: enum_flags u16 {
+    Hover;
+    Active;         // pressed
+    Focus;
+    FocusVisible;   // the focus came from the keyboard or the gamepad
+    FocusWithin;    // a node inside has the focus
+    Disabled;
+    Checked;
+    Open;
+    GroupHover;     // a parent with .Group is hovered
+    DropTarget;     // a drag payload that the node takes is over it
+}
+
+// Props that apply while the node has all states of `On`.
+Rule :: struct {
+    On:    StateFlags;
+    Props: Props;
+}
+
+Ease :: enum u8 { Linear; OutQuad; InOutQuad; OutCubic; OutBack; Spring; }
+
+Transition :: struct {
+    Props:    PropSet;
+    Duration: f32;          // seconds; Spring does not use it
+    Delay:    f32;
+    Ease:     Ease;
+    Snap:     StateFlags;   // a node in one of these states takes its props at once: instant in, slow out
+    Leave:    StateFlags;   // only the exit from one of these states animates; 0 animates each change
+}
+
+PropInfo :: struct {
+    Bit:     PropSet;
+    Offset:  s64;
+    Size:    s64;
+    Inherit: bool;
+    IsColor: bool;
+    Floats:  s64;           // numbers that a transition moves, 0 for none
+    FloatAt: s64;           // offset of the first number
+    TagAt:   s64;           // offset of the kind byte, -1 for none
+}
+
+PROP_TABLE :: #run makePropTable();
+
+// Writes each property that is set in src over dst.
+mergeProps :: (dst: *Props, src: *Props) {
+    if src.Clear != 0 {
+        for * PROP_TABLE  if src.Clear & it.Bit != 0  zeroMemory(cast(*u8) dst + it.Offset, it.Size);
+    }
+    if src.Bg.A > 0 && src.BgGradient.Kind == .None {
+        none: Gradient;
+        dst.BgGradient = none;
+    }
+    for * PROP_TABLE {
+        from := cast(*u8) src + it.Offset;
+        if !isZeroMemory(from, it.Size)  copyProp(cast(*u8) dst + it.Offset, from, it.Size);
+    }
+}
+
+inheritProps :: (dst: *Props, parent: *Props) {
+    for * PROP_TABLE {
+        if !it.Inherit  continue;
+        to := cast(*u8) dst + it.Offset;
+        if isZeroMemory(to, it.Size)  copyProp(to, cast(*u8) parent + it.Offset, it.Size);
+    }
+}
+
+propsEmpty :: (p: *Props) -> bool { return isZeroMemory(p, sizeOf(Props)); }
+
+easeAt :: (e: Ease, x: f32) -> f32 {
+    t := clamp(x, 0.0, 1.0);
+    u := 1 - t;
+    if e == {
+        case .OutQuad;   return 1 - u * u;
+        case .InOutQuad; return ifx t < 0.5 then 2 * t * t else 1 - 2 * u * u;
+        case .OutCubic;  return 1 - u * u * u;
+        case .OutBack;   return 1 - 2.70158 * u * u * u + 1.70158 * u * u;
+        case;
+    }
+    return t;
+}
+
+cascadeTree :: (ui: *UIContext) {
+    resolveStates(ui.Root, false, false);
+    cascadeNode(ui, ui.Root, null);
+}
+
+#scope_file
+
+isZeroMemory :: (p: *void, size: s64) -> bool #no_bounds_check {
+    if size % 4 == 0 {
+        words := cast(*u32) p;
+        for i: 0..<size / 4  if words[i] != 0  return false;
+        return true;
+    }
+    bytes := cast(*u8) p;
+    for i: 0..<size  if bytes[i] != 0  return false;
+    return true;
+}
+
+// The properties are small: a loop is faster than a call of copyMemory.
+copyProp :: (to: *void, from: *void, size: s64) #no_bounds_check {
+    if size % 4 == 0 {
+        a := cast(*u32) to;
+        b := cast(*u32) from;
+        for i: 0..<size / 4  a[i] = b[i];
+        return;
+    }
+    x := cast(*u8) to;
+    y := cast(*u8) from;
+    for i: 0..<size  x[i] = y[i];
+}
+
+makePropTable :: () -> [] PropInfo #compile_time {
+    out: [..] PropInfo;
+    set := cast(*TypeInfoEnum) typeInfo(PropSet);
+    for m: (cast(*TypeInfoStruct) typeInfo(Props)).Members {
+        if hasNote(m.Notes, "control")  continue;
+        p := PropInfo.{ Offset = m.Offset, Size = m.Type.RuntimeSize, Inherit = hasNote(m.Notes, "inherit"), TagAt = -1 };
+        p.IsColor = cast(Type) m.Type == Color;
+        for name, i: set.Names  if name == m.Name  p.Bit = cast(PropSet) set.Values[i];
+        if p.Bit == 0  compilerReport(tprint("UI: PropSet has no member '%'", m.Name));
+        if hasNote(m.Notes, "anim") {
+            p.FloatAt = m.Offset;
+            p.Floats = m.Type.RuntimeSize / 4;
+            if m.Type.Type == .Struct {
+                for f: (cast(*TypeInfoStruct) m.Type).Members {
+                    if f.Name == "Kind" {
+                        p.TagAt = m.Offset + f.Offset;
+                        p.FloatAt += 4;
+                        p.Floats -= 1;
+                    } else if hasNote(f.Notes, "tag") {
+                        p.TagAt = m.Offset + f.Offset;
+                        p.Floats -= 1;
+                    }
+                }
+            }
+        }
+        arrayAdd(*out, p);
+    }
+    return out;
+}
+
+// Gives the states that depend on the tree. True when the node or a node inside has the focus.
+resolveStates :: (n: *Node, off: bool, groupHover: bool) -> bool {
+    n.State &= ~(StateFlags.Disabled | StateFlags.GroupHover | StateFlags.FocusWithin);
+    if off || n.Flags & .Disabled != 0 {
+        n.State &= ~(StateFlags.Hover | StateFlags.Active | StateFlags.Focus | StateFlags.FocusVisible);
+        n.State |= .Disabled;
+    }
+    if groupHover  n.State |= .GroupHover;
+
+    group := groupHover;
+    if n.Flags & .Group != 0  group = n.State & .Hover != 0 || isInSubtree(n.ID, findNode(context.UI.HotID));
+
+    found := n.State & .Focus != 0;
+    for children(n)  if resolveStates(it, n.State & .Disabled != 0, group)  found = true;
+    if found && n.State & .Focus == 0  n.State |= .FocusWithin;
+    return found;
+}
+
+cascadeNode :: (ui: *UIContext, n: *Node, parent: *Node) {
+    target := n.Base;
+    for * n.Rules  if (n.State & it.On) == it.On  mergeProps(*target, *it.Props);
+    if parent != null  inheritProps(*target, *parent.Computed);
+    target.Clear = 0;
+    animateNode(ui, n, *target);
+
+    n.OuterZoom = ifx parent == null || isFixed(n) then uiScale(ui) else parent.Zoom;
+    n.Zoom = n.OuterZoom * ifx n.Computed.Zoom > 0 then n.Computed.Zoom else 1.0;
+    for children(n)  cascadeNode(ui, it, n);
+}
+
+MAX_FLOATS       :: 8;
+SPRING_STIFFNESS :: 170.0;
+SPRING_DAMPING   :: 26.0;
+SPRING_STEP      :: 1.0 / 240.0;
+
+AnimSlot :: struct {
+    Bit:     PropSet;
+    From:    [MAX_FLOATS] f32;      // the speeds of a spring
+    To:      [MAX_FLOATS] f32;
+    Elapsed: f32;
+    Tag:     u8;
+    Active:  bool;
+}
+
+Anim :: struct {
+    State: StateFlags;
+    Slots: [..] AnimSlot;
+}
+
+freeAnim :: (data: *void) { arrayFree(*(cast(*Anim) data).Slots); }
+
+slotOf :: (a: *Anim, bit: PropSet) -> *AnimSlot {
+    for * a.Slots  if it.Bit == bit  return it;
+    a.Slots.Allocator = context.UI.Heap;
+    arrayAdd(*a.Slots, .{ Bit = bit });
+    return *a.Slots[a.Slots.Count - 1];
+}
+
+tagOf :: (p: *Props, info: *PropInfo) -> u8 #force_inline {
+    return ifx info.TagAt < 0 then cast(u8) 0 else (cast(*u8) p + info.TagAt).*;
+}
+
+animateNode :: (ui: *UIContext, n: *Node, target: *Props) {
+    tr := *n.Transition;
+    on := tr.Props != 0 && n.Flags & .NoAnim == 0 && !ui.Config.NoAnim;
+    if !on || n.FirstPass || (tr.Duration <= 0 && tr.Ease != .Spring) {
+        n.Computed = target.*;
+        if on && n.FirstPass && n.Enter != null {
+            mergeProps(*n.Computed, n.Enter);
+            ui.Animating = true;
+        }
+        return;
+    }
+
+    a := nodeState(n, Anim, freeAnim);
+    leaving := tr.Leave == 0 || ((a.State & tr.Leave) != 0 && (n.State & tr.Leave) == 0);
+    a.State = n.State;
+    if n.State & tr.Snap != 0 {
+        for * a.Slots  it.Active = false;
+        n.Computed = target.*;
+        return;
+    }
+
+    for * info: PROP_TABLE {
+        if tr.Props & info.Bit == 0 || info.Floats == 0  continue;
+
+        // Opacity that is not set counts as opaque.
+        if info.Bit == .Opacity {
+            if !target.Opacity.Set      target.Opacity = alpha(1);
+            if !n.Computed.Opacity.Set  n.Computed.Opacity = alpha(1);
+        }
+
+        s    := slotOf(a, info.Bit);
+        to   := cast(*f32) (cast(*u8) target + info.FloatAt);
+        cur  := cast(*f32) (cast(*u8) *n.Computed + info.FloatAt);
+        tag  := tagOf(target, info);
+        size := info.Floats * 4;
+
+        same := true;
+        for i: 0..<info.Floats  if cur[i] != to[i]  same = false;
+        changed := s.Tag != tag;
+        for i: 0..<info.Floats  if s.To[i] != to[i]  changed = true;
+        copyMemory(*s.To, to, size);
+        s.Tag = tag;
+        if same || tagOf(*n.Computed, info) != tag {
+            s.Active = false;
+            continue;
+        }
+
+        if changed || !s.Active {
+            if !leaving {
+                s.Active = false;
+                continue;
+            }
+            if tr.Ease != .Spring  copyMemory(*s.From, cur, size);
+            else if !s.Active      zeroMemory(*s.From, size);
+            s.Elapsed = -tr.Delay;
+            s.Active = true;
+        }
+
+        // A color that starts or ends without a value keeps the hue of the other side.
+        if info.IsColor && tr.Ease != .Spring {
+            if s.From[3] == 0  copyMemory(*s.From, to, 12);
+            if to[3] == 0      copyMemory(*s.To, *s.From, 12);
+        }
+
+        s.Elapsed += ui.Input.DeltaTime;
+        done := false;
+        value: [MAX_FLOATS] f32;
+        copyMemory(*value, cur, size);
+        if s.Elapsed >= 0 {
+            if tr.Ease == .Spring {
+                done = springStep(s, *value[0], info.Floats, ui.Input.DeltaTime);
+            } else if s.Elapsed >= tr.Duration {
+                done = true;
+            } else {
+                k := easeAt(tr.Ease, s.Elapsed / tr.Duration);
+                for i: 0..<info.Floats  value[i] = s.From[i] + (s.To[i] - s.From[i]) * k;
+            }
+        }
+        copyMemory(*s.To, to, size);
+        if done {
+            s.Active = false;
+            continue;
+        }
+        copyMemory(to, *value, size);
+        ui.Animating = true;
+    }
+    n.Computed = target.*;
+}
+
+springStep :: (s: *AnimSlot, value: *f32, count: s64, dt: f32) -> bool {
+    steps := max(cast(s64) 1, cast(s64) ceil(dt / SPRING_STEP));
+    h := dt / cast(f32) steps;
+    settled := true;
+    for i: 0..<count {
+        x := value[i];
+        v := s.From[i];
+        for 0..<steps {
+            v += (SPRING_STIFFNESS * (s.To[i] - x) - SPRING_DAMPING * v) * h;
+            x += v * h;
+        }
+        s.From[i] = v;
+        value[i] = x;
+        scale := max(1.0, abs(s.To[i]));
+        if abs(s.To[i] - x) > 0.001 * scale || abs(v) > 0.01 * scale  settled = false;
+    }
+    return settled;
+}

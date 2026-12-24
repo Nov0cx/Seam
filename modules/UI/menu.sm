@@ -1,0 +1,258 @@
+// UI: menu.sm (zlib license, see LICENSE-ZLIB).
+//
+// Menu bars, context menus, toasts and the command palette.
+//
+//     menuBar {
+//         menu("File") {
+//             if menuItem("Save", shortcutText(.S, .Ctrl)) || shortcut(.S, .Ctrl)  save();
+//             subMenu("Recent") { for uiList(recent)  if menuItem(it.Path)  open(it.Path); }
+//         }
+//     }
+//
+// The items of a closed menu do not run: call `shortcut` outside of the menu.
+
+menuBar :: (el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{ Dir = .Row, Align = .Center, Pad = edgesXY(4, 2), Bg = uiTheme().Surface, BorderWidth = .{ Bottom = 1 }, BorderColor = uiTheme().Divider }, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+menu :: (title: string, loc := #caller_location, body: Code) #expand {
+    __open := openMenu(title, loc);
+    if openPopup(*__open, uiLast(), .{ 0, 0 }, .Below, .{ Key = fprint("menu%", title), MinW = 180 }, loc) {
+        #insert body;
+        __open = endMenu(false);
+        popNode();
+    }
+    if !__open  closeMenu(title);
+}
+
+subMenu :: (title: string, enabled: bool = true, loc := #caller_location, body: Code) #expand {
+    __open := openSubMenu(title, enabled, loc);
+    if openPopup(__open, uiLast(), .{ 0, 0 }, .Right, .{ Key = fprint("sub%", title), MinW = 160 }, loc) {
+        #insert body;
+        if !endMenu(true)  __open.* = false;
+        popNode();
+    }
+}
+
+// The menu of a right click on `target`, the last widget by default. A long press opens it on a
+// touch screen, and the menu key when the node has the focus.
+contextMenu :: (target: *Node = null, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    __st := contextOf(ifx target != null then target else uiLast());
+    if openPopup(*__st.Open, null, __st.At, .Below, el, loc) {
+        #insert body;
+        if !endMenu(false)  __st.Open = false;
+        popNode();
+    }
+}
+
+menuItem :: (text: string, keys: string = "", checked: bool = false, enabled: bool = true, loc := #caller_location) -> bool {
+    n := menuRow(text, enabled, loc);
+    s := interact(n);
+    leaf(.{ Key = "mark", W = px(14), H = px(14) });
+    if checked  paintPath([3] Vec2.[.{ 3, 7 }, .{ 6, 10 }, .{ 11, 4 }], 1.5, uiTheme().Accent, n = n.First);
+    leaf(.{ Key = "text", Text = text, W = FILL, TextWrap = .None });
+    if keys.Count > 0  leaf(.{ Key = "keys", Text = keys, TextWrap = .None, Color = uiTheme().TextFaint, Margin = .{ Left = 20 } });
+    popNode();
+    context.UI.Last = n;
+    if s.Clicked  context.UI.MenuDone = context.UI.PassSerial;
+    return s.Clicked;
+}
+
+menuDivider :: (loc := #caller_location) {
+    leaf(.{ H = px(1), Margin = edgesXY(0, 4), Bg = uiTheme().Divider }, loc);
+}
+
+ToastKind :: enum u8 { Info; Success; Warning; Error; }
+
+Toast :: struct {
+    Text:   string;     // heap
+    Kind:   ToastKind;
+    Left:   f32;        // seconds
+    Serial: u64;
+}
+
+// A message in the corner that goes away.
+uiToast :: (text: string, kind: ToastKind = .Info, seconds: f32 = 4) {
+    ui := context.UI;
+    ui.ToastSerial += 1;
+    arrayAdd(*ui.Toasts, .{ heapString(text), kind, seconds, ui.ToastSerial });
+}
+
+drawToasts :: () {
+    ui := context.UI;
+    if ui.Toasts.Count == 0  return;
+    t := *ui.Theme;
+    i: s64 = 0;
+    for i < ui.Toasts.Count {
+        it := *ui.Toasts[i];
+        it.Left -= ui.Input.DeltaTime;
+        if it.Left > 0 {
+            i += 1;
+            continue;
+        }
+        heapFreeString(it.Text);
+        removeAt(*ui.Toasts, i);
+    }
+    pushNode(.{ Key = "ui.toasts", Flags = .Floating | .PassThrough, Position = .Fixed, Anchor = .{ 1, 1 }, Inset = .{ Right = 16, Bottom = 16 }, W = px(300), H = FIT, Gap = .{ 8, 8 }, Z = 31000 });
+    for ui.Toasts {
+        color := t.Info;
+        if it.Kind == .Success  color = t.Success;
+        if it.Kind == .Warning  color = t.Warning;
+        if it.Kind == .Error    color = t.Danger;
+        pushNode(.{
+            Key = fprint("%", it.Serial), Bg = t.Overlay, Pad = edgesXY(12, 8), Radius = cornersAll(6), BorderWidth = .{ Left = 3 }, BorderColor = color,
+            Shadow = .{ Offset = .{ 0, 4 }, Blur = 16, Color = t.Shadow }, Opacity = alpha(min(1.0, it.Left * 4)), Enter = .{ Opacity = alpha(0) },
+            Transition = .{ Props = .Opacity, Duration = 0.15 }
+        });
+        leaf(.{ Text = it.Text });
+        popNode();
+    }
+    popNode();
+}
+
+Command :: struct { Name: string; Keys: string; }
+
+PaletteState :: struct { Filter: [..] u8; Cursor: s64; }
+
+// A field that searches `commands`. Gives the index of the chosen one, or -1.
+commandPalette :: (open: *bool, commands: [] Command, loc := #caller_location) -> s64 {
+    ui := context.UI;
+    picked: s64 = -1;
+    if !openModal(open, "", .{ Pad = edgesAll(8), W = px(480), Margin = .{ Top = 80 } }, loc, .Start)  return -1;
+    if interact(ui.Current.Parent).Clicked  open.* = false;
+    st := nodeState(ui.Current, PaletteState, freePalette);
+    st.Filter.Allocator = ui.Heap;
+    if textInput("", *st.Filter, placeholder = tr("Search commands"), el = .{ Key = "filter" })  st.Cursor = 0;
+    if ui.Last.FirstPass  uiFocus(ui.Last);
+
+    filter := cast(string) st.Filter[0..<st.Filter.Count];
+    shown: [..] s64;
+    scores: [..] s64;
+    shown.Allocator = ui.Frame;
+    scores.Allocator = ui.Frame;
+    for c, i: commands {
+        score := fuzzyScore(c.Name, filter);
+        if score <= 0  continue;
+        arrayAdd(*shown, i);
+        arrayAdd(*scores, score);
+        k := shown.Count - 1;
+        for k > 0 && scores[k - 1] < score {
+            scores[k] = scores[k - 1];
+            shown[k] = shown[k - 1];
+            k -= 1;
+        }
+        scores[k] = score;
+        shown[k] = i;
+    }
+    step: s64 = 0;
+    if uiTakeDirection(.Down)  step = 1;
+    if uiTakeDirection(.Up)    step = -1;
+    st.Cursor = clamp(st.Cursor + step, cast(s64) 0, max(cast(s64) 0, shown.Count - 1));
+    if shown.Count > 0 && uiTakeAccept()  picked = shown[st.Cursor];
+
+    ROW :: 28.0;
+    pushNode(.{ Key = "list", OverflowY = .Scroll, H = px(min(12.0, cast(f32) shown.Count) * ROW), Position = .Relative });
+    if step != 0  scrollRowIntoView(ui.Current, st.Cursor, ROW);
+    for virtualRows(shown.Count, ROW) {
+        c := commands[shown[it]];
+        s := selectable(c.Name, it == st.Cursor, .{ Key = "item", H = STRETCH, TextAlignV = .Center });
+        if c.Keys.Count > 0  leaf(.{ Key = "keys", Text = c.Keys, Color = uiTheme().TextFaint, TextWrap = .None });
+        if s.Clicked  picked = shown[it];
+    }
+    popNode();
+    popNode();
+    popNode();
+    if picked >= 0  open.* = false;
+    return picked;
+}
+
+freePalette :: (data: *void) { arrayFree(*(cast(*PaletteState) data).Filter); }
+
+openMenu :: (title: string, loc: SourceCodeLocation) -> bool {
+    ui := context.UI;
+    t := *ui.Theme;
+    n := leaf(.{
+        Key = title, Text = title, Flags = .Clickable | .Focusable | .KeepFocus, Pad = edgesXY(8, 3), Radius = cornersAll(4), TextWrap = .None,
+        Hover = .{ Bg = t.Raised }, FocusVisible = .{ Bg = t.Raised }, Checked = .{ Bg = t.Overlay }
+    }, loc);
+    s := interact(n);
+    if s.Clicked                                     ui.MenuOpen = ifx ui.MenuOpen == n.ID then 0 else n.ID;
+    else if s.HoverEntered && isMenuSibling(ui, n)   ui.MenuOpen = n.ID;
+    if ui.MenuOpen == n.ID  n.State |= .Checked;
+    return ui.MenuOpen == n.ID;
+}
+
+closeMenu :: (title: string) {
+    ui := context.UI;
+    if ui.MenuOpen == makeKeyID(title)  ui.MenuOpen = 0;
+}
+
+SubMenuState :: struct { Open: bool; }
+
+openSubMenu :: (title: string, enabled: bool, loc: SourceCodeLocation) -> *bool {
+    ui := context.UI;
+    n := menuRow(title, enabled, loc);
+    leaf(.{ Key = "mark", W = px(14), H = px(14) });
+    leaf(.{ Key = "text", Text = title, W = FILL, TextWrap = .None });
+    arrow(false);
+    popNode();
+    s := interact(n);
+    st := nodeState(n, SubMenuState);
+    if s.HoverEntered || s.Clicked  st.Open = true;
+    if s.Focused && uiTakeDirection(.Right)  st.Open = true;
+    // Another row of the same menu closes it.
+    hot := findNode(ui.HotID);
+    if hot != null && hot != n && hot.Parent == n.Parent  st.Open = false;
+    return *st.Open;
+}
+
+ContextState :: struct { Open: bool; At: Vec2; }
+
+contextOf :: (target: *Node) -> *ContextState {
+    ui := context.UI;
+    st := nodeState(target, ContextState);
+    long := ui.Input.Touch && ui.PressID[0] == target.ID && !ui.DragActive && ui.Time - ui.LastPressTime > 0.5;
+    if (ui.MouseReleased & .Right != 0 && isPointerOver(target)) || (long && !st.Open) {
+        st.Open = true;
+        st.At = ui.Mouse;
+        ui.PressID[0] = 0;
+    }
+    if ui.FocusID == target.ID && uiTakeKey(.Menu) {
+        st.Open = true;
+        st.At = .{ target.Rect.Pos[0], target.Rect.Pos[1] + target.Rect.Size[1] };
+    }
+    return st;
+}
+
+// The keys of the current menu. False when an item was chosen.
+endMenu :: (sub: bool) -> bool {
+    ui := context.UI;
+    if ui.MenuDone == ui.PassSerial  return false;
+    inner := findNode(ui.FocusID);
+    for inner != null && (inner.Flags & .FocusScope == 0)  inner = inner.Parent;
+    if inner == null || inner == ui.Current || !isInSubtree(ui.Current.ID, inner) {
+        if uiTakeDirection(.Down)  focusStep(ui.Current, 1);
+        if uiTakeDirection(.Up)    focusStep(ui.Current, -1);
+        if sub && inner == ui.Current && uiTakeDirection(.Left)  return false;
+    }
+    return true;
+}
+
+#scope_file
+
+menuRow :: (text: string, enabled: bool, loc: SourceCodeLocation) -> *Node {
+    t := uiTheme();
+    e := Element.{
+        Key = fprint("%@%", text, loc.LineNumber), Flags = .Clickable | .Focusable | .KeepFocus, Dir = .Row, Align = .Center, Gap = .{ 6, 0 }, Pad = edgesXY(6, 4), Radius = cornersAll(4),
+        Hover = .{ Bg = t.Selection }, FocusVisible = .{ Bg = t.Selection }, Disabled = .{ Opacity = alpha(0.45) }
+    };
+    if !enabled  e.Flags |= .Disabled;
+    return pushNode(e, loc);
+}
+
+isMenuSibling :: (ui: *UIContext, n: *Node) -> bool {
+    open := findNode(ui.MenuOpen);
+    return open != null && open.Parent == n.Parent;
+}

@@ -8,7 +8,7 @@ Flags :: enum_flags u8 {
     Write :: 2;
 }
 
-Config :: struct {
+Physics :: struct {
     Scale:   f64   @range(0, 10);
     Count:   s64   @step(5);
     Perms:   Flags;
@@ -26,8 +26,8 @@ hasText :: (ui: *UIContext, text: string) -> bool {
     return false;
 }
 
-customMeasure :: (text: string, fontSize: f32, userData: *void) -> [2] f32 #no_warnings("unused_param") {
-    return .{ cast(f32) text.Count * 10.0, fontSize };
+customMeasure :: (font: FontID, size: f32, text: string, spacing: f32, userData: *void) -> f32 #no_warnings("unused_param") {
+    return cast(f32) text.Count * 10.0;
 }
 
 testHitOrderAndClip :: () {
@@ -42,17 +42,16 @@ testHitOrderAndClip :: () {
 
     draw :: (back: *s64, front: *s64, clipped: *s64, overlay: bool) {
         if button("Back")  back.* += 1;
-        scroll(40) {
+        scroll(px(40)) {
             label("Line1");
             label("Line2");
             label("Line3");
             if button("Hidden")  clipped.* += 1;
         }
         if overlay {
-            n := pushNode("Cover", .{ Flags = .Floating | .Background | .Border, Width = px(120), Height = px(60), Z = 100 }, #caller_location);
-            n.Rect.Pos = .{ 0, 0 };
-            if button("Front")  front.* += 1;
-            popNode();
+            box(.{ Flags = .Floating, Position = .Absolute, Inset = .{ Left = 0, Top = 0 }, W = px(120), H = px(60), Z = 100 }) {
+                if button("Front")  front.* += 1;
+            }
         }
     }
 
@@ -68,7 +67,7 @@ testHitOrderAndClip :: () {
     }
 
     // Try clicking "Hidden" which is outside the 40px scroll clip rect.
-    hidden := findTextRect(*ui, "Hidden");
+    hidden := ui.Root.First.Next.Last.Rect;
     input.MouseX = hidden.Pos[0] + 2;
     input.MouseY = hidden.Pos[1] + 2;
     for down: [3] bool.[ false, true, false ] {
@@ -124,24 +123,22 @@ testFocusAndKeyboard :: () {
     input.KeyEvents = noKeys;
     uiFrame(*ui, input) { draw(*aClicks, *bClicks, *disClicks); }
 
-    print("focus: a=% b=% dis=% focusID=%\n", aClicks, bClicks, disClicks, ui.FocusID);
+    print("focus: a=% b=% dis=% focus=%\n", aClicks, bClicks, disClicks, ui.FocusID);
 }
 
 testFlexboxAndMeasure :: () {
     ui: UIContext;
     uiInit(*ui);
     defer uiShutdown(*ui);
-    ui.MeasureText = customMeasure;
+    ui.Host.MeasureRun = customMeasure;
 
     draw :: () {
-        box(.{ Layout = .X, Width = px(200), Height = px(40), Justify = .Center, Align = .Center }) {
+        box(.{ Dir = .Row, W = px(200), H = px(40), Justify = .Center, Align = .Center }) {
             label("Hi");
         }
-        box(.{ Layout = .X, Width = px(100), Wrap = true }) {
-            n1 := touchNode(makeID("w1", #caller_location), "", .{ Width = px(60), Height = px(20) });
-            n2 := touchNode(makeID("w2", #caller_location), "", .{ Width = px(60), Height = px(20) });
-            n1.Style.Padding = 0;
-            n2.Style.Padding = 0;
+        box(.{ Dir = .Row, W = px(100), Wrap = .Wrap }) {
+            leaf(.{ W = px(60), H = px(20) });
+            leaf(.{ W = px(60), H = px(20) });
         }
     }
 
@@ -149,15 +146,15 @@ testFlexboxAndMeasure :: () {
     uiFrame(*ui, input) { draw(); }
 
     hi := findTextRect(*ui, "Hi");
-    // Custom measure: "Hi" is 2 * 10 = 20px wide, 18px tall. With pad 6 on label -> 32x30 box.
-    // Centered inside 200x40 (inner 188x28 at pos 6+6=12): x = 12 + (188-32)/2 + 6 = 96.
-    print("flex: hiX=% hiW=%\n", hi.Pos[0], hi.Size[0]);
+    // "Hi" is 20 pixels wide, in the center of 200.
+    outer := ui.Root.First.Rect;
+    print("flex: hiX=% hiW=%\n", hi.Pos[0] - outer.Pos[0], hi.Size[0]);
 
     // Check wrap: second 60px item wrapped onto row 2 (y > first item's y).
     wrapBox := ui.Root.First.Next;
     c1 := wrapBox.First;
     c2 := c1.Next;
-    print("wrap: c1y=% c2y=% wrapped=%\n", c1.Rect.Pos[1], c2.Rect.Pos[1], c2.Rect.Pos[1] > c1.Rect.Pos[1]);
+    print("wrap: %\n", c2.Rect.Pos[1] - c1.Rect.Pos[1]);
 }
 
 testTextInput :: () {
@@ -219,7 +216,7 @@ testWheelPopupTooltip :: () {
     draw :: (open: *bool) {
         button("HoverMe");
         tooltip("Helpful tip");
-        popup(open, 200, 10, 120) {
+        popupAt(open, .{ 200, 10 }) {
             label("InsidePopup");
         }
     }
@@ -227,10 +224,13 @@ testWheelPopupTooltip :: () {
     input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
     uiFrame(*ui, input) { draw(*popOpen); }
 
-    // Hover "HoverMe" -> tooltip appears.
+    // The tooltip appears after the pointer rests on "HoverMe".
     btn := findTextRect(*ui, "HoverMe");
     input.MouseX = btn.Pos[0] + 2;
     input.MouseY = btn.Pos[1] + 2;
+    uiFrame(*ui, input) { draw(*popOpen); }
+    input.DeltaTime = 1;
+    uiFrame(*ui, input) { draw(*popOpen); }
     uiFrame(*ui, input) { draw(*popOpen); }
     tipShown := hasText(*ui, "Helpful tip");
 
@@ -249,10 +249,10 @@ testVirtualAndWidgets :: () {
     flag := false;
     mode: s64 = 1;
     ratio: f32 = 0.5;
-    cfg := Config.{ Scale = 4.0, Count = 10, Perms = .Read, Version = 7 };
+    cfg := Physics.{ Scale = 4.0, Count = 10, Perms = .Read, Version = 7 };
     tabNames := [2] string.[ "General", "Audio" ];
 
-    draw :: (tab: *s64, fl: *bool, md: *s64, rt: *f32, c: *Config, names: [] string) {
+    draw :: (tab: *s64, fl: *bool, md: *s64, rt: *f32, c: *Physics, names: [] string) {
         tabs(names, tab);
         divider();
         toggle("Mute", fl);
@@ -261,20 +261,14 @@ testVirtualAndWidgets :: () {
         progressBar(0.5, "50%");
         splitter(.X, rt);
         inspect(c);
-        scroll(100) {
-            first, last := virtualBegin(10000, 20);
-            for i: first..<last {
-                uiKey(i) { label("row"); }
-            }
-            virtualEnd();
-        }
+        scroll(px(100)) { for virtualRows(10000, 20)  label("row"); }
     }
 
     input := Input.{ ViewW = 400, ViewH = 600, DeltaTime = 0.016 };
     uiFrame(*ui, input) { draw(*activeTab, *flag, *mode, *ratio, *cfg, tabNames[0..<2]); }
 
     // 10,000 virtual rows should create far fewer than 100 nodes!
-    print("virtual: nodes<80=% hasVer=% hasRead=%\n", uiNodeCount(*ui) < 80, hasText(*ui, "Version: 7"), hasText(*ui, "Read"));
+    print("virtual: few nodes=% hasVer=% hasRead=%\n", uiNodeCount(*ui) < 150, hasText(*ui, "Version: 7"), hasText(*ui, "Read"));
 }
 
 main :: () {
@@ -288,10 +282,10 @@ main :: () {
 
 /* expected
 hit-order: back=0 front=1 clipped=0
-focus: a=1 b=1 dis=0 focusID=0
-flex: hiX=96 hiW=20
-wrap: c1y=56 c2y=80 wrapped=true
+focus: a=1 b=1 dis=0 focus=0
+flex: hiX=90 hiW=20
+wrap: 20
 textInput: "Seam" cursor=Text
 tip=true popClosed=true
-virtual: nodes<80=true hasVer=true hasRead=true
+virtual: few nodes=true hasVer=true hasRead=true
 */

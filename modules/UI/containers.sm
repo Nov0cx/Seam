@@ -1,0 +1,570 @@
+// UI: containers.sm (zlib license, see LICENSE-ZLIB).
+//
+// Containers are `#expand` macros with a trailing block, so the end call cannot be forgotten. Each
+// one takes `el`, an Element that is merged over its defaults.
+//
+//     row { label("Name"); button("OK"); }
+//     box(.{ W = px(200), Pad = edgesAll(8), Bg = uiTheme().Raised }) { ... }
+
+BAR_SIZE        :: 10.0;
+BAR_MIN_THUMB   :: 24.0;
+POPUP_GAP       :: 4.0;
+TOOLTIP_DELAY   :: 0.5;
+TOOLTIP_WIDTH   :: 320.0;
+
+// within(n) { ... }: adds widgets to `n` in place of the current container.
+within :: (n: *Node, body: Code) #expand {
+    __old := context.UI.Current;
+    context.UI.Current = n;
+    defer context.UI.Current = __old;
+    #insert body;
+}
+
+// uiKey(entity.ID) { ... }: IDs in the block depend on `key`, not on the order of the calls.
+uiKey :: (key: $K, body: Code) #expand {
+    pushSeed(keySeed(key));
+    defer popSeed();
+    #insert body;
+}
+
+// disabled(cond) { ... }: disables the nodes of the block when `cond` is true.
+disabled :: (cond: bool, body: Code) #expand {
+    __off := cond;
+    if __off  context.UI.DisabledDepth += 1;
+    defer if __off  context.UI.DisabledDepth -= 1;
+    #insert body;
+}
+
+// for uiList(entities) { label(it.Name); }
+//
+// Each element gets a key scope. The key is the field with `@uiKey`, else the index. With a
+// `@uiKey` field the widgets keep their state when the list is sorted or changed.
+uiList :: (items: [] $T) -> KeyedList(T) { return .{ items }; }
+
+KeyedList :: struct ($T: Type) { Items: [] T; }
+
+forExpansion :: (list: KeyedList($T), body: Code, flags: ForFlags) #expand {
+    BY_POINTER :: cast(bool) (flags & .Pointer);
+    for __index: 0..<list.Items.Count {
+        __item := *list.Items[__index];
+        pushSeed(listKey(__item, __index));
+        defer popSeed();
+        #if BY_POINTER  `it := __item;
+        else            `it := __item.*;
+        `itIndex := __index;
+        #insert body;
+    }
+}
+
+listKey :: (item: *$T, index: s64) -> u64 #no_warnings("unused_param") {
+    #insert #run listKeyCode(T);
+}
+
+listKeyCode :: (T: Type) -> string #compile_time {
+    info := cast(*TypeInfo) T;
+    if info.Type == .Struct {
+        for (cast(*TypeInfoStruct) info).Members {
+            if hasNote(it.Notes, "uiKey")  return tprint("return keySeed(item.%);", it.Name);
+        }
+    }
+    return "return cast(u64) index;";
+}
+
+// Makes a node from `defaults` with `el` merged over it.
+pushMerged :: (defaults: Element, el: Element, loc: SourceCodeLocation) -> *Node {
+    d := defaults;
+    e := el;
+    mergeElement(*d, *e);
+    return pushNode(d, loc);
+}
+
+leafMerged :: (defaults: Element, el: Element, loc: SourceCodeLocation) -> *Node {
+    d := defaults;
+    e := el;
+    mergeElement(*d, *e);
+    return leaf(d, loc);
+}
+
+box :: (el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushNode(el, loc);
+    defer popNode();
+    #insert body;
+}
+
+row :: (gap: f32 = 6, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{ Dir = .Row, Gap = .{ gap, gap }, Align = .Center }, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+column :: (gap: f32 = 6, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{ Dir = .Column, Gap = .{ gap, gap } }, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+// A surface with a border and an optional title.
+panel :: (title: string = "", el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openPanel(title, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+openPanel :: (title: string, el: Element, loc: SourceCodeLocation) {
+    t := uiTheme();
+    pushMerged(.{
+        Pad = edgesAll(8), Gap = .{ 6, 6 }, Bg = t.Surface, BorderColor = t.Border, BorderWidth = edgesAll(1), Radius = cornersAll(6)
+    }, el, loc);
+    if title.Count > 0  heading(title);
+}
+
+// A column that scrolls when its content is higher than `height`.
+scroll :: (height: Size = FILL, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{ OverflowX = .Hidden, OverflowY = .Scroll, H = height, Position = .Relative }, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+// A region that scrolls on both axes.
+scrollArea :: (el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{ OverflowX = .Scroll, OverflowY = .Scroll, W = FILL, H = FILL, Position = .Relative }, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+// Keeps Tab and the gamepad inside.
+focusScope :: (el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{ Flags = .FocusScope }, el, loc);
+    defer popNode();
+    #insert body;
+}
+
+BarState :: struct { Grab: f32; }
+
+// The scrollbars of `n`, made at popNode from the last layout.
+scrollBars :: (n: *Node) {
+    lim := scrollLimit(n);
+    if lim[0] <= 0 && lim[1] <= 0  return;
+    for a: 0..<2  if lim[a] > 0  scrollBar(n, a, lim[a], lim[1 - a] > 0);
+}
+
+scrollBar :: (n: *Node, a: s64, limit: f32, both: bool) {
+    ui := context.UI;
+    t := *ui.Theme;
+    z := n.Zoom;
+    size := innerSize(n)[a] / z;
+    full := n.Rect.Size[a] / z - ifx both then BAR_SIZE else 0.0;
+    part := clamp(size * z / (size * z + limit), 0.0, 1.0);
+    thumb := clamp(full * part, min(BAR_MIN_THUMB, full), full);
+    room := max(0.001, full - thumb);
+
+    bar := Element.{
+        Key = ifx a == 0 then "ui.barX" else "ui.barY", Flags = .Clickable | .NoScroll | .KeepFocus, Position = .Absolute, Z = 1000,
+        Bg = fade(t.Scrollbar, 0.15)
+    };
+    grip := Element.{
+        Key = "thumb", Flags = .Draggable | .KeepFocus, Position = .Absolute, Bg = t.Scrollbar, Radius = cornersAll(3),
+        Margin = edgesAll(2), Hover = .{ Bg = t.ScrollbarHover }, Active = .{ Bg = t.ScrollbarHover }
+    };
+    at := room * clamp(n.Scroll[a] / limit, 0.0, 1.0);
+    if a == 0 {
+        bar.H = px(BAR_SIZE);  bar.W = px(full);  bar.Anchor = .{ 0, 1 };
+        grip.W = px(max(1.0, thumb - 4));  grip.H = px(BAR_SIZE - 4);  grip.Inset = .{ Left = at };
+    } else {
+        bar.W = px(BAR_SIZE);  bar.H = px(full);  bar.Anchor = .{ 1, 0 };
+        grip.H = px(max(1.0, thumb - 4));  grip.W = px(BAR_SIZE - 4);  grip.Inset = .{ Top = at };
+    }
+    axis := cast(Axis) a;
+    b := leaf(bar);
+    page := interact(b);
+    within(b) {
+        g := leaf(grip);
+        s := interact(g);
+        st := nodeState(g, BarState);
+        if s.Pressed   st.Grab = n.Scroll[a];
+        if s.Dragging  setScroll(n, axis, st.Grab + (ifx a == 0 then s.TotalX else s.TotalY) / room * limit);
+        else if page.Clicked && page.Hovered {
+            back := page.Mouse[a] < at;
+            to := n.Scroll;
+            to[a] += (ifx back then -size else size) * z;
+            scrollTo(n, to[0], to[1]);
+        }
+    }
+}
+
+// The rows of a long list: only the visible ones run. `it` is the index. Each row is a node with the
+// height `rowH`.
+//
+//     scroll(px(300)) {
+//         for virtualRows(items.Count, 20)  label(items[it].Name);
+//     }
+virtualRows :: (count: s64, rowH: f32, overscan: s64 = 2, loc := #caller_location) -> VirtualRowRange { return .{ count, rowH, overscan, loc }; }
+
+VirtualRowRange :: struct { Count: s64; RowH: f32; Overscan: s64; Location: SourceCodeLocation; }
+
+forExpansion :: (v: VirtualRowRange, body: Code, flags: ForFlags) #expand #no_warnings("unused_param") {
+    __first, __last := virtualBegin(v.Count, v.RowH, v.Overscan, v.Location);
+    defer virtualEnd();
+    for __i: __first..<__last {
+        pushSeed(cast(u64) __i);
+        defer popSeed();
+        pushNode(.{ Key = "row", H = px(v.RowH), Dir = .Row, Align = .Center, Gap = .{ 6, 0 } });
+        defer popNode();
+        `it := __i;
+        `itIndex := __i - __first;
+        #insert body;
+    }
+}
+
+// Cells of `cellW` x `cellH` units in as many columns as fit: asset browsers, inventories.
+virtualGrid :: (count: s64, cellW: f32, cellH: f32, gap: f32 = 6, loc := #caller_location) -> VirtualGridRange { return .{ count, cellW, cellH, gap, loc }; }
+
+VirtualGridRange :: struct { Count: s64; CellW, CellH, Gap: f32; Location: SourceCodeLocation; }
+
+forExpansion :: (v: VirtualGridRange, body: Code, flags: ForFlags) #expand #no_warnings("unused_param") {
+    __columns := gridColumns(v.CellW, v.Gap);
+    __first, __last := virtualBegin((v.Count + __columns - 1) / __columns, v.CellH + v.Gap, 1, v.Location);
+    defer virtualEnd();
+    for __i: __first * __columns..<min(__last * __columns, v.Count) {
+        if __i % __columns == 0  pushNode(.{ Key = fprint("row%", __i / __columns), Dir = .Row, H = px(v.CellH + v.Gap), Gap = .{ v.Gap, 0 } });
+        defer if __i % __columns == __columns - 1 || __i == v.Count - 1  popNode();
+        pushSeed(cast(u64) __i);
+        defer popSeed();
+        pushNode(.{ Key = "cell", W = px(v.CellW), H = px(v.CellH) });
+        defer popNode();
+        `it := __i;
+        `itIndex := __i;
+        #insert body;
+    }
+}
+
+gridColumns :: (cellW: f32, gap: f32) -> s64 {
+    n := context.UI.Current;
+    w := innerSize(n)[0] / max(0.001, n.Zoom);
+    return max(cast(s64) 1, cast(s64) ((w + gap) / (cellW + gap)));
+}
+
+// Opens a node with the height of all rows. Gives the range of the visible rows.
+virtualBegin :: (count: s64, rowH: f32, overscan: s64 = 2, loc := #caller_location) -> s64, s64 {
+    ui := context.UI;
+    n := pushNode(.{ H = px(cast(f32) max(cast(s64) 0, count) * rowH) }, loc);
+    if count <= 0 || rowH <= 0  return 0, 0;
+
+    top: f32 = 0;
+    height := ui.Input.ViewH;
+    p := n.Parent;
+    for p != null && p.Base.OverflowY != .Scroll  p = p.Parent;
+    if p != null && !p.FirstPass  height = innerSize(p)[1];
+    if p != null && !n.FirstPass  top = contentRect(p).Pos[1] - n.Rect.Pos[1];
+    step := rowH * ifx n.Zoom > 0 then n.Zoom else uiScale(ui);
+    first := clamp(cast(s64) floor(top / step) - overscan, cast(s64) 0, count);
+    last  := clamp(cast(s64) ceil((top + height) / step) + overscan, first, count);
+    if first > 0  leaf(.{ Key = "head", H = px(cast(f32) first * rowH) });
+    return first, last;
+}
+
+virtualEnd :: () { popNode(); }
+
+WindowState :: struct {
+    Pos:    Vec2;
+    Size:   Vec2;       // 0 takes the content
+    Closed: bool;
+    Z:      s16;
+}
+
+// window("Settings") { ... }: a floating panel. The title bar moves it, the corner changes its size,
+// a press raises it. With `open`, it has a close button.
+window :: (title: string, open: *bool = null, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    __made, __shown := openWindow(title, open, el, loc);
+    if __made {
+        defer popNode();
+        if __shown {
+            defer popNode();
+            #insert body;
+        }
+    }
+}
+
+// Gives whether the window and its body are open.
+openWindow :: (title: string, open: *bool, el: Element, loc: SourceCodeLocation) -> bool, bool {
+    ui := context.UI;
+    if open != null && !open.*  return false, false;
+    t := *ui.Theme;
+    w := pushMerged(.{
+        Key = title, Flags = .Floating, W = px(280), Bg = t.Surface, BorderColor = t.Border, BorderWidth = edgesAll(1), Radius = cornersAll(8),
+        Shadow = .{ Offset = .{ 0, 6 }, Blur = 24, Color = t.Shadow }, OverflowX = .Hidden, OverflowY = .Hidden, Position = .Fixed
+    }, el, loc);
+
+    st := nodeState(w, WindowState);
+    if w.FirstPass {
+        st.Pos = .{ 20 + 300 * cast(f32) ui.WindowCount, 20 };
+        if el.Inset.Left != 0 || el.Inset.Top != 0  st.Pos = .{ el.Inset.Left, el.Inset.Top };
+        st.Z = ui.NextWindowZ;
+        ui.NextWindowZ += 1;
+        saved, ok := settingVec("window", title);
+        if ok  st.Pos = saved;
+    }
+    ui.WindowCount += 1;
+    if ui.PressedID[0] != 0 && isInSubtree(w.ID, findNode(ui.PressedID[0])) && st.Z != ui.NextWindowZ - 1 {
+        st.Z = ui.NextWindowZ;
+        ui.NextWindowZ += 1;
+    }
+    w.Base.Z = st.Z;
+
+    bar := pushNode(.{
+        Key = "bar", Flags = .Clickable | .Draggable | .KeepFocus, Dir = .Row, Align = .Center, Gap = .{ 6, 0 }, Pad = edgesXY(8, 4), Bg = t.Raised
+    });
+    s := interact(bar);
+    if s.Dragging {
+        lim := Vec2.[ui.Input.ViewW / uiScale(ui) - 40, ui.Input.ViewH / uiScale(ui) - 24];
+        st.Pos[0] = clamp(st.Pos[0] + s.DragX, 40 - w.Rect.Size[0] / max(0.001, w.Zoom), max(0.0, lim[0]));
+        st.Pos[1] = clamp(st.Pos[1] + s.DragY, 0.0, max(0.0, lim[1]));
+    }
+    if s.DragEnded  setSettingVec("window", title, st.Pos);
+    if iconButton(ifx st.Closed then "+" else "-")  st.Closed = !st.Closed;
+    if s.DoubleClicked  st.Closed = !st.Closed;
+    leaf(.{ Text = title, W = FILL, TextWrap = .Ellipsis });
+    if open != null && iconButton("x")  open.* = false;
+    popNode();
+
+    w.Base.Inset = .{ Left = st.Pos[0], Top = st.Pos[1] };
+    if st.Size[0] > 0  w.Base.W = px(st.Size[0]);
+    if st.Closed  return true, false;
+
+    if st.Size[1] > 0  w.Base.H = px(st.Size[1]);
+    grip := leaf(.{ Key = "grip", Flags = .Draggable | .NoScroll | .KeepFocus, Position = .Absolute, Anchor = .{ 1, 1 }, W = px(14), H = px(14), Cursor = .ResizeNWSE, Z = 100 });
+    g := interact(grip);
+    paintLine(12, 4, 4, 12, 1, t.TextFaint, n = grip);
+    paintLine(12, 8, 8, 12, 1, t.TextFaint, n = grip);
+    if g.Dragging {
+        if st.Size[0] <= 0  st.Size = .{ w.Rect.Size[0] / w.Zoom, w.Rect.Size[1] / w.Zoom };
+        st.Size = .{ max(120.0, st.Size[0] + g.DragX), max(60.0, st.Size[1] + g.DragY) };
+    }
+
+    b := Element.{ Key = "body", Pad = edgesAll(8), Gap = .{ 6, 6 }, Position = .Relative };
+    if st.Size[1] > 0 {
+        b.H = FILL;
+        b.OverflowY = .Scroll;
+    }
+    pushNode(b);
+    return true, true;
+}
+
+// popup(*open, uiLast()) { ... }: a floating panel below `anchor`. Escape and a press outside close
+// it. It moves to the other side when it does not fit in the window.
+popup :: (open: *bool, anchor: *Node, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    if openPopup(open, anchor, .{ 0, 0 }, .Below, el, loc) {
+        defer popNode();
+        #insert body;
+    }
+}
+
+// The same at a pixel of the window, for example at the pointer.
+popupAt :: (open: *bool, pos: Vec2, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    if openPopup(open, null, pos, .Below, el, loc) {
+        defer popNode();
+        #insert body;
+    }
+}
+
+Side :: enum u8 { Below; Right; }
+
+openPopup :: (open: *bool, anchor: *Node, pos: Vec2, side: Side, el: Element, loc: SourceCodeLocation) -> bool {
+    ui := context.UI;
+    if !open.*  return false;
+    t := *ui.Theme;
+    e := Element.{
+        Key = "", Flags = .Floating | .FocusScope | .KeepFocus, Position = .Fixed, W = FIT, H = FIT, Z = 500, Pad = edgesAll(4),
+        Bg = t.Raised, BorderColor = t.Border, BorderWidth = edgesAll(1), Radius = cornersAll(8),
+        Shadow = .{ Offset = .{ 0, 4 }, Blur = 16, Color = t.Shadow },
+        Transition = .{ Props = .Opacity, Duration = 0.1 }, State = .Open
+    };
+    o := el;
+    mergeElement(*e, *o);
+    id := elementID(*e, loc);
+    prev := findNode(id);
+
+    outside := false;
+    if ui.MousePressed != 0 {
+        hit := findNode(ui.UnderID);
+        outside = !isInSubtree(id, hit) && (anchor == null || !isInSubtree(anchor.ID, hit));
+    }
+    if outside || (prev != null && !hasInnerPopup(prev) && uiTakeCancel()) {
+        open.* = false;
+        uiRequestPass();
+        return false;
+    }
+
+    at := ifx anchor != null then anchor.Rect else Rect.{ pos, .{ 0, 0 } };
+    size := ifx prev != null then prev.Rect.Size else Vec2.{ 0, 0 };
+    view := ifx anchor != null then viewRect(ui, anchor) else viewRect(ui, ui.Current);
+    p := placeBeside(at, size, view.Size, side, ifx anchor != null then POPUP_GAP * uiScale(ui) else 0.0);
+    e.Inset = .{ Left = p[0] / uiScale(ui), Top = p[1] / uiScale(ui) };
+    // The size of a new popup is not known yet: hide it for one pass.
+    if prev == null {
+        e.Opacity = alpha(0);
+        uiRequestPass();
+        uiRequestFrame();
+    }
+    n := pushNode(e, loc);
+    if anchor != null && n.Base.MinW <= 0 && side == .Below  n.Base.MinW = min(400.0, anchor.Rect.Size[0] / uiScale(ui));
+    return true;
+}
+
+// A position beside `at` in a window of `view` pixels.
+placeBeside :: (at: Rect, size: Vec2, view: Vec2, side: Side, gap: f32) -> Vec2 {
+    p := ifx side == .Below then Vec2.{ at.Pos[0], at.Pos[1] + at.Size[1] + gap } else Vec2.{ at.Pos[0] + at.Size[0] + gap, at.Pos[1] };
+    m: s64 = ifx side == .Below then 1 else 0;
+    if p[m] + size[m] > view[m] && at.Pos[m] - size[m] - gap >= 0  p[m] = at.Pos[m] - size[m] - gap;
+    for a: 0..<2  p[a] = max(0.0, min(p[a], view[a] - size[a]));
+    return p;
+}
+
+// modal(*open, "Delete file?") { ... }: a panel in the center over a dimmed window that takes all input.
+modal :: (open: *bool, title: string = "", el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    if openModal(open, title, el, loc) {
+        defer { popNode(); popNode(); }
+        #insert body;
+    }
+}
+
+openModal :: (open: *bool, title: string, el: Element, loc: SourceCodeLocation, justify: Justify = .Center) -> bool {
+    if !open.*  return false;
+    t := uiTheme();
+    e := Element.{
+        Flags = .Floating | .FocusScope | .Clickable, Position = .Fixed, W = FILL, H = FILL, Z = 400, Justify = justify, Align = .Center,
+        Bg = rgba(0, 0, 0, 0.5), Enter = .{ Opacity = alpha(0) }, Transition = .{ Props = .Opacity, Duration = 0.12 }, Key = title
+    };
+    id := elementID(*e, loc);
+    prev := findNode(id);
+    if prev != null && !hasInnerPopup(prev) && uiTakeCancel() {
+        open.* = false;
+        uiRequestPass();
+        return false;
+    }
+    pushNode(e, loc);
+    pushMerged(.{
+        Key = "modal", Flags = .Hoverable, MinW = 260, MaxW = 720, Pad = edgesAll(16), Gap = .{ 10, 10 }, Bg = t.Surface, BorderColor = t.Border,
+        BorderWidth = edgesAll(1), Radius = cornersAll(10), Shadow = .{ Offset = .{ 0, 10 }, Blur = 40, Color = t.Shadow }
+    }, el, loc);
+    if title.Count > 0  heading(title);
+    return true;
+}
+
+TooltipState :: struct { Time: f32; }
+
+// A hint for `n`, the last widget by default. It shows after the pointer rests on the node, or at
+// once while the gamepad or the keyboard has the focus on it.
+tooltip :: (text: string, n: *Node = null, side: Side = .Below, el: Element = .{}, loc := #caller_location) {
+    ui := context.UI;
+    target := ifx n != null then n else ui.Last;
+    if text.Count == 0 || target == null || ui.Config.NoTooltips  return;
+    st := nodeState(target, TooltipState);
+    over := isPointerOver(target) && ui.MouseDown == 0;
+    if ui.FocusID == target.ID && ui.FocusVisible  over = true;
+    if !over {
+        st.Time = 0;
+        return;
+    }
+    st.Time += ui.Input.DeltaTime;
+    if st.Time < TOOLTIP_DELAY {
+        uiRequestFrame();
+        return;
+    }
+    openTooltip(target, side, el, loc);
+    leaf(.{ Text = text });
+    popNode();
+}
+
+openTooltip :: (target: *Node, side: Side, el: Element, loc: SourceCodeLocation) {
+    ui := context.UI;
+    t := *ui.Theme;
+    pushSeed(target.ID);
+    e := Element.{
+        Flags = .Floating | .PassThrough, Position = .Fixed, W = FIT, H = FIT, MaxW = TOOLTIP_WIDTH, Z = 32000, Pad = edgesXY(8, 5), Bg = t.Overlay,
+        Color = t.Text, BorderColor = t.Border, BorderWidth = edgesAll(1), Radius = cornersAll(6), Shadow = .{ Offset = .{ 0, 2 }, Blur = 12, Color = t.Shadow }
+    };
+    o := el;
+    mergeElement(*e, *o);
+    prev := findNode(elementID(*e, loc));
+    at := target.Rect;
+    size := ifx prev != null then prev.Rect.Size else Vec2.{ 0, 0 };
+    // A wide node keeps the hint near the pointer.
+    if side == .Below && ui.Device == .Mouse  at.Pos[0] = clamp(ui.Mouse[0], at.Pos[0], max(at.Pos[0], at.Pos[0] + at.Size[0] - size[0]));
+    p := placeBeside(at, size, viewRect(ui, target).Size, side, 6 * uiScale(ui));
+    e.Inset = .{ Left = p[0] / uiScale(ui), Top = p[1] / uiScale(ui) };
+    if prev == null {
+        e.Opacity = alpha(0);
+        uiRequestPass();
+        uiRequestFrame();
+    }
+    pushNode(e, loc);
+    popSeed();
+}
+
+// tooltipBox { ... }: a tooltip with any content.
+tooltipBox :: (n: *Node = null, side: Side = .Below, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    __target := ifx n != null then n else context.UI.Last;
+    if __target != null && isPointerOver(__target) && context.UI.MouseDown == 0 && !context.UI.Config.NoTooltips {
+        openTooltip(__target, side, el, loc);
+        defer popNode();
+        #insert body;
+    }
+}
+
+// treeNode("Physics") { ... }: a section that opens and closes. With .Persist in `el`, the settings
+// keep the state.
+treeNode :: (title: string, open: bool = false, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    if openSection(title, open, el, loc) {
+        pushNode(.{ Key = "body", Pad = .{ Left = 14 }, Gap = .{ 4, 4 } });
+        defer popNode();
+        #insert body;
+    }
+    popNode();
+}
+
+openSection :: (title: string, open: bool, el: Element, loc: SourceCodeLocation) -> bool {
+    t := uiTheme();
+    n := pushMerged(.{ Gap = .{ 4, 4 } }, el, loc);
+    isOpen := uiState(bool, open);
+    if n.FirstPass && n.Flags & .Persist != 0 {
+        saved, ok := settingBool("open", nodeName(n));
+        if ok  isOpen.* = saved;
+    }
+    head := pushNode(.{
+        Key = fprint("head%", title), Flags = .Clickable | .Focusable | .KeepFocus, Dir = .Row, Align = .Center, Gap = .{ 6, 0 }, Pad = edgesXY(4, 3), Radius = cornersAll(4),
+        Hover = .{ Bg = t.Raised }, FocusVisible = .{ Bg = t.Raised }, Cursor = .Pointer
+    });
+    s := interact(head);
+    arrow(isOpen.*);
+    leaf(.{ Text = title, TextWrap = .Ellipsis });
+    popNode();
+    change := s.Clicked;
+    if s.Focused {
+        if !isOpen.* && uiTakeDirection(.Right)      change = true;
+        else if isOpen.* && uiTakeDirection(.Left)   change = true;
+    }
+    if change {
+        isOpen.* = !isOpen.*;
+        if n.Flags & .Persist != 0  setSettingBool("open", nodeName(n), isOpen.*);
+    }
+    return isOpen.*;
+}
+
+// A triangle that points down when `open`.
+arrow :: (open: bool) {
+    n := leaf(.{ Key = "arrow", W = px(10), H = px(10) });
+    c := uiTheme().TextMuted;
+    if open  paintPoly([3] Vec2.[.{ 1, 3 }, .{ 9, 3 }, .{ 5, 8 }], c, n = n);
+    else     paintPoly([3] Vec2.[.{ 3, 1 }, .{ 8, 5 }, .{ 3, 9 }], c, n = n);
+}
+
+#scope_file
+
+hasInnerPopup :: (n: *Node) -> bool {
+    for children(n) {
+        if it.Flags & .Floating != 0 && it.Flags & .FocusScope != 0  return true;
+        if hasInnerPopup(it)  return true;
+    }
+    return false;
+}

@@ -1,0 +1,505 @@
+// UI: text_input.sm (zlib license, see LICENSE-ZLIB).
+//
+// Text fields: selection, clipboard, undo, words, several lines and IME text. The user code owns
+// the text in a `[..] u8`; a field for a `string` keeps the text in the UI until the user accepts it.
+
+UNDO_MAX  :: 128;
+UNDO_JOIN :: 1.0;       // edits within this time are one undo step
+BLINK     :: 0.53;
+
+TextInputState :: struct {
+    Caret:    s64;
+    Anchor:   s64;          // the other end of the selection
+    BlinkAt:  f64;
+    WantX:    f32;          // x that Up and Down keep
+    WantSet:  bool;
+    WordDrag: bool;
+    WordLo, WordHi: s64;
+    Undo:     [..] UndoStep;
+    Redo:     [..] UndoStep;
+    EditTime: f64;
+    EditKind: EditKind;
+    Buffer:   [..] u8;      // of a field for a value
+    Editing:  bool;
+}
+
+UndoStep :: struct { Text: string; Caret: s64; Anchor: s64; }
+
+EditKind :: enum u8 { None; Insert; Remove; }
+
+// One line of text. True when the text changed. Enter sets `accepted`.
+textInput :: (text: string, buf: *[..] u8, maxLen: s64 = 0, placeholder: string = "", accepted: *bool = null, el: Element = .{}, loc := #caller_location) -> bool {
+    openField(text, loc);
+    changed := textEditor(buf, maxLen, placeholder, false, accepted, el, loc);
+    last := context.UI.Last;
+    popNode();
+    context.UI.Last = last;
+    return changed;
+}
+
+// Several lines. Enter starts a new line.
+textArea :: (buf: *[..] u8, height: f32 = 100, maxLen: s64 = 0, placeholder: string = "", el: Element = .{}, loc := #caller_location) -> bool {
+    e := el;
+    if e.H.Kind == .Auto  e.H = px(height);
+    return textEditor(buf, maxLen, placeholder, true, null, e, loc);
+}
+
+// A field for a string value. The value changes when the user presses Enter or leaves the field. The
+// new text stays valid until uiShutdown.
+textInput :: (text: string, value: *string, placeholder: string = "", el: Element = .{}, loc := #caller_location) -> bool {
+    openField(text, loc);
+    e := el;
+    if e.Key.Count == 0  e.Key = "field";
+    n := findNode(makeKeyID(e.Key));
+    local: [..] u8;
+    local.Allocator = context.UI.Frame;
+    buf := *local;
+    st: *TextInputState;
+    if n != null  st = nodeState(n, TextInputState, freeTextInput);
+    if st != null && st.Editing {
+        buf = *st.Buffer;
+    } else {
+        insertBytes(buf, 0, value.*);
+    }
+
+    done := false;
+    textEditor(buf, 0, placeholder, false, *done, e, loc);
+    n = context.UI.Last;
+    st = nodeState(n, TextInputState, freeTextInput);
+    focused := context.UI.FocusID == n.ID;
+    changed := false;
+    if focused && !st.Editing {
+        st.Editing = true;
+        st.Buffer.Allocator = context.UI.Heap;
+        st.Buffer.Count = 0;
+        insertBytes(*st.Buffer, 0, cast(string) buf.*[0..<buf.*.Count]);
+    }
+    if st.Editing && (done || !focused) {
+        next := cast(string) st.Buffer[0..<st.Buffer.Count];
+        if next != value.* {
+            value.* = heapString(next);
+            changed = true;
+        }
+        st.Editing = false;
+        if done  uiClearFocus();
+    }
+    popNode();
+    context.UI.Last = n;
+    return changed;
+}
+
+// Selects the whole text of a field, for example after uiFocus.
+selectAll :: (n: *Node) {
+    st := nodeState(n, TextInputState, freeTextInput);
+    st.Anchor = 0;
+    st.Caret = 1 << 40;
+}
+
+freeTextInput :: (data: *void) {
+    st := cast(*TextInputState) data;
+    clearSteps(*st.Undo);
+    clearSteps(*st.Redo);
+    arrayFree(*st.Undo);
+    arrayFree(*st.Redo);
+    arrayFree(*st.Buffer);
+}
+
+textEditor :: (buf: *[..] u8, maxLen: s64, placeholder: string, multi: bool, accepted: *bool, el: Element, loc: SourceCodeLocation) -> bool {
+    ui := context.UI;
+    t := *ui.Theme;
+    e := Element.{
+        Flags = .Clickable | .Focusable | .TextEditor, W = FILL, MinW = 60, Pad = edgesXY(8, 5), Bg = t.Bg, BorderColor = t.Border, BorderWidth = edgesAll(1),
+        Radius = cornersAll(5), Cursor = .Text, Hover = .{ BorderColor = t.Scrollbar }, Focus = .{ BorderColor = t.Accent },
+        Disabled = .{ Opacity = alpha(0.45), Cursor = .NotAllowed }, Position = .Relative
+    };
+    if multi {
+        e.OverflowX = .Hidden;
+        e.OverflowY = .Scroll;
+        e.TextWrap = .Words;
+    } else {
+        e.OverflowX = .Scroll;
+        e.OverflowY = .Hidden;
+        e.TextWrap = .None;
+        e.Flags |= .NoBars;
+    }
+    n := pushMerged(e, el, loc);
+    st := nodeState(n, TextInputState, freeTextInput);
+    s := interact(n);
+    st.Caret  = clamp(st.Caret, cast(s64) 0, buf.*.Count);
+    st.Anchor = clamp(st.Anchor, cast(s64) 0, buf.*.Count);
+    oldCaret := st.Caret;
+    changed := false;
+
+    if !n.FirstPass  pointerSelect(n, st, s, buf);
+    if s.Focused  changed = editKeys(n, st, buf, maxLen, multi, accepted);
+    if changed || st.Caret != oldCaret  st.BlinkAt = ui.Time;
+
+    // The text of the IME shows at the caret before it is part of the text.
+    shown := cast(string) buf.*[0..<buf.*.Count];
+    typing := s.Focused && ui.Input.Composition.Count > 0;
+    if typing  shown = fprint("%%%", shown[0..<st.Caret], ui.Input.Composition, shown[st.Caret..<shown.Count]);
+    n.Text = frameString(shown);
+    if shown.Count == 0 {
+        n.Text = "";
+        if placeholder.Count > 0  leaf(.{ Key = "hint", Text = placeholder, Color = t.TextFaint, TextWrap = .Ellipsis, Flags = .PassThrough });
+        else                      n.Text = " ";
+    }
+
+    if s.Focused && !n.FirstPass {
+        ui.TextFocus = true;
+        caret := st.Caret + ifx typing then ui.Input.Composition.Count else 0;
+        paintEdit(n, st, shown, caret, typing, changed || st.Caret != oldCaret || s.Pressed);
+    }
+    popNode();
+    ui.Last = n;
+    return changed;
+}
+
+#scope_file
+
+clearSteps :: (steps: *[..] UndoStep) {
+    for steps.*  heapFreeString(it.Text);
+    steps.*.Count = 0;
+}
+
+pushStep :: (steps: *[..] UndoStep, st: *TextInputState, buf: *[..] u8) {
+    steps.*.Allocator = context.UI.Heap;
+    if steps.*.Count == UNDO_MAX {
+        heapFreeString(steps.*[0].Text);
+        for i: 1..<steps.*.Count  steps.*[i - 1] = steps.*[i];
+        steps.*.Count -= 1;
+    }
+    arrayAdd(steps, .{ heapString(cast(string) buf.*[0..<buf.*.Count]), st.Caret, st.Anchor });
+}
+
+// Keeps the text before an edit. Edits of the same kind in a short time are one step.
+beforeEdit :: (st: *TextInputState, buf: *[..] u8, kind: EditKind) {
+    now := context.UI.Time;
+    join := kind == st.EditKind && kind != .None && now - st.EditTime < UNDO_JOIN && st.Undo.Count > 0 && st.Caret == st.Anchor;
+    st.EditKind = kind;
+    st.EditTime = now;
+    clearSteps(*st.Redo);
+    if !join  pushStep(*st.Undo, st, buf);
+}
+
+stepHistory :: (from: *[..] UndoStep, to: *[..] UndoStep, st: *TextInputState, buf: *[..] u8) -> bool {
+    if from.*.Count == 0  return false;
+    pushStep(to, st, buf);
+    from.*.Count -= 1;
+    step := from.*.Data[from.*.Count];
+    buf.*.Count = 0;
+    insertBytes(buf, 0, step.Text);
+    st.Caret = step.Caret;
+    st.Anchor = step.Anchor;
+    st.EditKind = .None;
+    heapFreeString(step.Text);
+    return true;
+}
+
+prevChar :: (s: string, at: s64) -> s64 {
+    i := at - 1;
+    for i > 0 && (s[i] & 0xC0) == 0x80  i -= 1;
+    return max(cast(s64) 0, i);
+}
+
+nextChar :: (s: string, at: s64) -> s64 {
+    i := at + 1;
+    for i < s.Count && (s[i] & 0xC0) == 0x80  i += 1;
+    return min(s.Count, i);
+}
+
+isWord :: (c: u8) -> bool { return Str.isAlnum(c) || c == #char "_" || c >= 0x80; }
+
+prevWord :: (s: string, at: s64) -> s64 {
+    i := at;
+    for i > 0 && !isWord(s[i - 1])  i -= 1;
+    for i > 0 && isWord(s[i - 1])   i -= 1;
+    return i;
+}
+
+nextWord :: (s: string, at: s64) -> s64 {
+    i := at;
+    for i < s.Count && isWord(s[i])   i += 1;
+    for i < s.Count && !isWord(s[i])  i += 1;
+    return i;
+}
+
+wordAt :: (s: string, at: s64) -> s64, s64 {
+    lo := at;
+    hi := at;
+    word := (at < s.Count && isWord(s[at])) || (at > 0 && isWord(s[at - 1]));
+    for lo > 0 && isWord(s[lo - 1]) == word && s[lo - 1] != 10         lo -= 1;
+    for hi < s.Count && isWord(s[hi]) == word && s[hi] != 10           hi += 1;
+    return lo, hi;
+}
+
+removeBytes :: (buf: *[..] u8, lo: s64, hi: s64) {
+    if hi <= lo  return;
+    for i: hi..<buf.*.Count  buf.*.Data[lo + i - hi] = buf.*.Data[i];
+    buf.*.Count -= hi - lo;
+}
+
+insertBytes :: (buf: *[..] u8, at: s64, s: string) {
+    if s.Count == 0  return;
+    old := buf.*.Count;
+    if old + s.Count > buf.*.Allocated  arrayReserve(buf, max(old + s.Count, buf.*.Allocated * 2));
+    buf.*.Count = old + s.Count;
+    i := old - 1;
+    for i >= at {
+        buf.*.Data[i + s.Count] = buf.*.Data[i];
+        i -= 1;
+    }
+    copyMemory(buf.*.Data + at, s.Data, s.Count);
+}
+
+removeSelection :: (st: *TextInputState, buf: *[..] u8) {
+    lo := min(st.Caret, st.Anchor);
+    removeBytes(buf, lo, max(st.Caret, st.Anchor));
+    st.Caret = lo;
+    st.Anchor = lo;
+}
+
+// Inserts typed or pasted text without control characters, up to maxLen bytes.
+typeText :: (st: *TextInputState, buf: *[..] u8, text: string, maxLen: s64, multi: bool) -> bool {
+    clean: [..] u8;
+    clean.Allocator = context.UI.Frame;
+    for i: 0..<text.Count {
+        c := text[i];
+        if c == 10 || c == 13 || c == 9 {
+            if multi && c != 13       arrayAdd(*clean, c);
+            else if !multi && c != 13 arrayAdd(*clean, 32);
+        } else if c >= 32 && c != 127 {
+            arrayAdd(*clean, c);
+        }
+    }
+    count := clean.Count;
+    if maxLen > 0 {
+        count = min(count, maxLen - (buf.*.Count - abs(st.Caret - st.Anchor)));
+        // Cut before a whole character.
+        for count > 0 && count < clean.Count && (clean[count] & 0xC0) == 0x80  count -= 1;
+    }
+    if count <= 0  return false;
+    beforeEdit(st, buf, .Insert);
+    removeSelection(st, buf);
+    insertBytes(buf, st.Caret, cast(string) clean[0..<count]);
+    st.Caret += count;
+    st.Anchor = st.Caret;
+    return true;
+}
+
+editorLayout :: (n: *Node, text: string) -> *TextEntry, TextStyle {
+    style := nodeTextStyle(n);
+    return textLayout(text, style, max(1.0, innerSize(n)[0])), style;
+}
+
+lineOf :: (e: *TextEntry, at: s64) -> s64 {
+    row: s64 = 0;
+    for line, i: e.Lines  if at >= line.Start  row = i;
+    return row;
+}
+
+// The byte at a pixel relative to the top left of the content.
+offsetAt :: (n: *Node, text: string, p: Vec2) -> s64 {
+    noSpans: [] TextSpan;
+    e, style := editorLayout(n, text);
+    row := clamp(cast(s64) floor(p[1] / e.LineH), cast(s64) 0, e.Lines.Count - 1);
+    return offsetInLine(text, noSpans, style, e.Lines[row], p[0]);
+}
+
+pointerSelect :: (n: *Node, st: *TextInputState, s: Signal, buf: *[..] u8) {
+    ui := context.UI;
+    if !s.Held && !s.Pressed  return;
+    text := cast(string) buf.*[0..<buf.*.Count];
+    p := contentRect(n).Pos;
+    at := offsetAt(n, text, .{ ui.Mouse[0] - p[0] + n.Scroll[0], ui.Mouse[1] - p[1] + n.Scroll[1] });
+    st.WantSet = false;
+    if s.Pressed {
+        st.EditKind = .None;
+        st.WordDrag = s.PressCount == 2;
+        if s.PressCount == 2 {
+            st.WordLo, st.WordHi = wordAt(text, at);
+            st.Anchor = st.WordLo;
+            st.Caret = st.WordHi;
+        } else if s.PressCount >= 3 {
+            st.Anchor = 0;
+            st.Caret = buf.*.Count;
+        } else {
+            st.Caret = at;
+            if ui.Input.Mods & .Shift == 0  st.Anchor = at;
+        }
+        return;
+    }
+    if !s.Dragging || s.PressCount >= 3  return;
+    st.Caret = at;
+    if st.WordDrag {
+        lo, hi := wordAt(text, at);
+        if at < st.WordLo { st.Anchor = st.WordHi; st.Caret = lo; }
+        else              { st.Anchor = st.WordLo; st.Caret = max(hi, st.WordHi); }
+    }
+}
+
+moveCaret :: (st: *TextInputState, to: s64, select: bool) {
+    st.Caret = to;
+    if !select  st.Anchor = to;
+    st.EditKind = .None;
+    st.WantSet = false;
+}
+
+moveLine :: (n: *Node, st: *TextInputState, text: string, dir: s64, select: bool) {
+    noSpans: [] TextSpan;
+    e, style := editorLayout(n, text);
+    row := lineOf(e, st.Caret);
+    if !st.WantSet  st.WantX = caretInLine(text, noSpans, style, e.Lines[row], st.Caret);
+    want := st.WantX;
+    next := row + dir;
+    if next < 0                    moveCaret(st, 0, select);
+    else if next >= e.Lines.Count  moveCaret(st, text.Count, select);
+    else                           moveCaret(st, offsetInLine(text, noSpans, style, e.Lines[next], want), select);
+    st.WantX = want;
+    st.WantSet = true;
+}
+
+editKeys :: (n: *Node, st: *TextInputState, buf: *[..] u8, maxLen: s64, multi: bool, accepted: *bool) -> bool {
+    ui := context.UI;
+    changed := false;
+    if accepted != null && !multi && (uiTakeKey(.Enter) || uiTakeKey(.KeypadEnter))  accepted.* = true;
+
+    for * ui.KeyEvents {
+        if it.Consumed || it.Action == .Release  continue;
+        text := cast(string) buf.*[0..<buf.*.Count];
+        shift := it.Mods & .Shift != 0;
+        ctrl  := it.Mods & .Ctrl != 0;
+        if it.Mods & (ModFlags.Alt | ModFlags.Super) != 0  continue;
+        some := st.Caret != st.Anchor;
+        lo := min(st.Caret, st.Anchor);
+        hi := max(st.Caret, st.Anchor);
+        used := true;
+        if it.Key == {
+            case .Left;
+                if some && !shift && !ctrl  moveCaret(st, lo, false);
+                else                        moveCaret(st, ifx ctrl then prevWord(text, st.Caret) else prevChar(text, st.Caret), shift);
+            case .Right;
+                if some && !shift && !ctrl  moveCaret(st, hi, false);
+                else                        moveCaret(st, ifx ctrl then nextWord(text, st.Caret) else nextChar(text, st.Caret), shift);
+            case .Up;
+                if multi  moveLine(n, st, text, -1, shift);
+                else      used = false;
+            case .Down;
+                if multi  moveLine(n, st, text, 1, shift);
+                else      used = false;
+            case .Home;
+                to: s64 = 0;
+                if multi && !ctrl { e, _ := editorLayout(n, text); to = e.Lines[lineOf(e, st.Caret)].Start; }
+                moveCaret(st, to, shift);
+            case .End;
+                to := text.Count;
+                if multi && !ctrl { e, _ := editorLayout(n, text); to = e.Lines[lineOf(e, st.Caret)].End; }
+                moveCaret(st, to, shift);
+            case .Backspace;
+                if !some  lo = ifx ctrl then prevWord(text, st.Caret) else prevChar(text, st.Caret);
+                if lo < hi {
+                    beforeEdit(st, buf, .Remove);
+                    removeBytes(buf, lo, hi);
+                    st.Caret = lo;
+                    st.Anchor = lo;
+                    changed = true;
+                }
+            case .Delete;
+                if !some  hi = ifx ctrl then nextWord(text, st.Caret) else nextChar(text, st.Caret);
+                if lo < hi {
+                    beforeEdit(st, buf, .Remove);
+                    removeBytes(buf, lo, hi);
+                    st.Caret = lo;
+                    st.Anchor = lo;
+                    changed = true;
+                }
+            case .Enter;
+                if multi { if typeText(st, buf, "\n", maxLen, true)  changed = true; }
+                else       used = false;
+            case .A;
+                if ctrl { st.Anchor = 0; st.Caret = text.Count; }
+                else      used = false;
+            case .C;
+                if ctrl { if some  setClipboardText(text[lo..<hi]); }
+                else      used = false;
+            case .X;
+                if ctrl {
+                    if some {
+                        setClipboardText(text[lo..<hi]);
+                        beforeEdit(st, buf, .None);
+                        removeSelection(st, buf);
+                        changed = true;
+                    }
+                } else used = false;
+            case .V;
+                if ctrl { st.EditKind = .None; if typeText(st, buf, clipboardText(), maxLen, multi)  changed = true; st.EditKind = .None; }
+                else      used = false;
+            case .Z;
+                if ctrl { if stepHistory(ifx shift then *st.Redo else *st.Undo, ifx shift then *st.Undo else *st.Redo, st, buf)  changed = true; }
+                else      used = false;
+            case .Y;
+                if ctrl { if stepHistory(*st.Redo, *st.Undo, st, buf)  changed = true; }
+                else      used = false;
+            case;
+                used = false;
+        }
+        if used  it.Consumed = true;
+    }
+    if ui.Input.Text.Count > 0 && ui.Input.Mods & (ModFlags.Super) == 0 {
+        if typeText(st, buf, ui.Input.Text, maxLen, multi)  changed = true;
+    }
+    return changed;
+}
+
+// The selection, the underline of IME text and the caret. Scrolls so that the caret is visible.
+paintEdit :: (n: *Node, st: *TextInputState, text: string, caret: s64, typing: bool, follow: bool) {
+    ui := context.UI;
+    t := *ui.Theme;
+    noSpans: [] TextSpan;
+    e, style := editorLayout(n, text);
+    z := n.Zoom;
+    row := lineOf(e, caret);
+    x := caretInLine(text, noSpans, style, e.Lines[row], caret);
+    y := cast(f32) row * e.LineH;
+
+    if follow {
+        inner := innerSize(n);
+        n.ScrollVel = .{ 0, 0 };
+        if canScroll(n, 0)  n.Scroll[0] = max(0.0, clamp(n.Scroll[0], x + 2 * z - inner[0], x));
+        if canScroll(n, 1)  n.Scroll[1] = max(0.0, clamp(n.Scroll[1], y + e.LineH - inner[1], y));
+        n.Content = .{ max(n.Content[0], x + 2 * z), max(n.Content[1], y + e.LineH) };
+    }
+    ox := (n.Edge.Left - n.Scroll[0]) / z;
+    oy := (n.Edge.Top - n.Scroll[1]) / z;
+    h := e.LineH / z;
+
+    lo := min(st.Caret, st.Anchor);
+    hi := max(st.Caret, st.Anchor);
+    if typing {
+        lo = st.Caret;
+        hi = caret;
+    }
+    if lo < hi {
+        for line, i: e.Lines {
+            if hi < line.Start || lo > line.End  continue;
+            for r: lineRuns(text, noSpans, style, line) {
+                a := max(lo, r.Start);
+                b := min(hi, r.End);
+                if a >= b  continue;
+                x0 := caretInLine(text, noSpans, style, line, a) / z;
+                x1 := ifx b == r.End then (ifx r.RightToLeft then r.X else r.X + r.Width) / z else caretInLine(text, noSpans, style, line, b) / z;
+                top := oy + cast(f32) i * h;
+                if typing  paintLine(ox + min(x0, x1), top + h - 1, ox + max(x0, x1), top + h - 1, 1, t.Text, n = n);
+                else       paintRect(xywh(ox + min(x0, x1), top, abs(x1 - x0), h), t.Selection, 2, n = n);
+            }
+        }
+    }
+
+    ui.TextCaret = xywh(n.Rect.Pos[0] + (ox + x / z) * z, n.Rect.Pos[1] + (oy + y / z) * z, 1, e.LineH);
+    on := true;
+    if !ui.Config.NoAnim {
+        on = cast(s64) floor((ui.Time - st.BlinkAt) / BLINK) % 2 == 0;
+        uiRequestFrame();
+    }
+    if on  paintRect(xywh(ox + x / z, oy + y / z, 1.5, h), t.Text, 0, true, n);
+}

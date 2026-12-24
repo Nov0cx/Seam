@@ -1,0 +1,108 @@
+// UI: debug.sm (zlib license, see LICENSE-ZLIB).
+//
+// `ui.Debug` shows the node under the pointer with its box and the statistics. `ui.DebugRects`
+// outlines each node. `dumpTree` and `dumpDrawList` give texts for tests and logs.
+
+UICounters :: struct {
+    Nodes, FreeNodes, StateBlocks, Commands, Passes: s64;
+    TextEntries, TextHits, TextMisses, TextMeasures: s64;
+    Frame: u64;
+}
+
+uiStats :: (ui: *UIContext) -> UICounters {
+    s := UICounters.{
+        Nodes = uiNodeCount(ui), StateBlocks = ui.StateCount, Commands = ui.DrawCount, Passes = ui.PassesLast, TextEntries = Table.count(ui.TextCache),
+        TextHits = ui.TextHits, TextMisses = ui.TextMisses, TextMeasures = ui.TextMeasures, Frame = ui.FrameIndex
+    };
+    n := ui.FreeNodes;
+    for n != null {
+        s.FreeNodes += 1;
+        n = n.NextFree;
+    }
+    return s;
+}
+
+// One line for each node: position, size, states and text.
+dumpTree :: (ui: *UIContext, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 1024, allocator);
+    dumpNode(*b, ui.Root, 0);
+    return builderStringView(*b);
+}
+
+// One line for each command.
+dumpDrawList :: (list: [] DrawCmd, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 1024, allocator);
+    for * list {
+        formatToBuilder(*b, "% % % % %", it.Kind, whole(it.Rect.Pos[0]), whole(it.Rect.Pos[1]), whole(it.Rect.Size[0]), whole(it.Rect.Size[1]));
+        if it.Text.Count > 0  formatToBuilder(*b, " \"%\"", it.Text);
+        builderAppend(*b, "\n");
+    }
+    return builderStringView(*b);
+}
+
+drawDebug :: (ui: *UIContext) {
+    if ui.DebugRects  for ui.Order  outline(ui, it.Node.Rect, rgba(0, 0.8, 1, 0.3));
+    if !ui.Debug  return;
+    n := findNode(ui.UnderID);
+    if n == null {
+        for ui.Order  if it.Node != ui.Root && rectContains(it.Node.Rect, ui.Mouse) && rectContains(it.Node.ClipRect, ui.Mouse)  n = it.Node;
+    }
+    lines: [..] string;
+    lines.Allocator = ui.Frame;
+    if n != null {
+        o := n.Out;
+        outline(ui, xywh(n.Rect.Pos[0] - o.Left, n.Rect.Pos[1] - o.Top, n.Rect.Size[0] + o.Left + o.Right, n.Rect.Size[1] + o.Top + o.Bottom), rgba(0.96, 0.7, 0.42, 0.7));
+        outline(ui, n.Rect, rgba(1, 0.9, 0.6, 0.8));
+        outline(ui, contentRect(n), rgba(0.44, 0.66, 0.86, 0.8));
+        _, file, found := Str.cutLast(n.Location.FullyPathedFilename, "/");
+        arrayAdd(*lines, fprint("%:%", ifx found then file else n.Location.FullyPathedFilename, n.Location.LineNumber));
+        arrayAdd(*lines, fprint("rect % % % %", whole(n.Rect.Pos[0]), whole(n.Rect.Pos[1]), whole(n.Rect.Size[0]), whole(n.Rect.Size[1])));
+        arrayAdd(*lines, fprint("w % h % zoom %", sizeText(n.Computed.W), sizeText(n.Computed.H), numberText(cast(f64) n.Zoom, 2)));
+        arrayAdd(*lines, fprint("scroll % % content % %", whole(n.Scroll[0]), whole(n.Scroll[1]), whole(n.Content[0]), whole(n.Content[1])));
+        arrayAdd(*lines, fprint("state %", n.State));
+    }
+    s := uiStats(ui);
+    arrayAdd(*lines, fprint("nodes % free % states % commands %", s.Nodes, s.FreeNodes, s.StateBlocks, s.Commands));
+    arrayAdd(*lines, fprint("text % hit % miss % measure %", s.TextEntries, s.TextHits, s.TextMisses, s.TextMeasures));
+    arrayAdd(*lines, fprint("frame % passes % animating %", s.Frame, s.Passes, ui.Animating));
+
+    size := 12 * uiScale(ui);
+    m := metricsOf(0, size);
+    lineH := max(size, m.Ascent - m.Descent) + 2;
+    w: f32 = 0;
+    for lines  w = max(w, runWidth(0, size, it));
+    area := xywh(ui.Input.ViewW - w - 28, 12, w + 16, lineH * cast(f32) lines.Count + 16);
+    if rectContains(rectGrow(area, 12), ui.Mouse)  area.Pos[0] = 12;
+    pushDraw(*ui.Draw, .{ Kind = .Rect, Rect = area, Color = fade(ui.Theme.Overlay, 0.94), Radius = cornersAll(6), Node = ui.Root });
+    for it, i: lines {
+        y := area.Pos[1] + 8 + cast(f32) i * lineH;
+        pushDraw(*ui.Draw, .{
+            Kind = .Text, Rect = xywh(area.Pos[0] + 8, y, w, lineH), Text = it, Color = ui.Theme.Text, FontSize = size, Baseline = y + m.Ascent, Node = ui.Root
+        });
+    }
+}
+
+#scope_file
+
+whole :: (v: f32) -> s64 { return cast(s64) round(v); }
+
+sizeText :: (s: Size) -> string {
+    if s.Kind == .Fixed || s.Kind == .Pct || s.Kind == .Grow  return fprint("%(%)", s.Kind, numberText(cast(f64) s.Value, 2));
+    return fprint("%", s.Kind);
+}
+
+dumpNode :: (b: *StringBuilder, n: *Node, depth: s64) {
+    for 0..<depth  builderAppend(b, "  ");
+    formatToBuilder(b, "% % % %", whole(n.Rect.Pos[0]), whole(n.Rect.Pos[1]), whole(n.Rect.Size[0]), whole(n.Rect.Size[1]));
+    if n.State != 0       formatToBuilder(b, " [%]", n.State);
+    if n.Text.Count > 0   formatToBuilder(b, " \"%\"", n.Text);
+    builderAppend(b, "\n");
+    for children(n)  dumpNode(b, it, depth + 1);
+}
+
+outline :: (ui: *UIContext, r: Rect, color: Color) {
+    if rectEmpty(r)  return;
+    pushDraw(*ui.Draw, .{ Kind = .Border, Rect = r, Color = color, Width = edgesAll(1), Node = ui.Root });
+}

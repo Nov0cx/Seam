@@ -1,0 +1,261 @@
+// UI: game.sm (zlib license, see LICENSE-ZLIB).
+//
+// Parts of a game UI: translated texts, subtitles, button hints, a radial menu, markers over the
+// 3D world and a paper map.
+
+// The text of a string ID from Host.Translate. Without one it gives the ID, so a missing text shows.
+// Config.PseudoLocale makes each text longer and accented, to find layout problems and texts that
+// do not go through `tr`.
+tr :: (id: string) -> string {
+    ui := context.UI;
+    text := id;
+    if ui.Host.Translate != null {
+        found := ui.Host.Translate(id, ui.Host.UserData);
+        if found.Count > 0  text = found;
+    }
+    if ui.Config.PseudoLocale  return pseudoText(text);
+    return text;
+}
+
+// tr with values: "{0}" is the first one. A translation can change the order.
+trf :: (id: string, args: ..Any) -> string {
+    text := tr(id);
+    b: StringBuilder;
+    builderInit(*b, text.Count + 32, context.UI.Frame);
+    i: s64 = 0;
+    for i < text.Count {
+        if text[i] == #char "{" && i + 2 < text.Count && text[i + 2] == #char "}" && Str.isDigit(text[i + 1]) {
+            at := cast(s64) text[i + 1] - 48;
+            if at < args.Count  formatToBuilder(*b, "%", args[at]);
+            i += 3;
+            continue;
+        }
+        builderAppendByte(*b, text[i]);
+        i += 1;
+    }
+    return builderStringView(*b);
+}
+
+// "Start" gives "[Šťářť~~]". A text in braces is a value of trf and stays.
+pseudoText :: (text: string) -> string {
+    FROM :: "aceinorstuyzACEINORSTUYZ";
+    TO   :: "áçéíñóřšťúýžÁÇÉÍÑÓŘŠŤÚÝŽ";
+    b: StringBuilder;
+    builderInit(*b, text.Count * 2 + 8, context.UI.Frame);
+    builderAppend(*b, "[");
+    inside := false;
+    for i: 0..<text.Count {
+        c := text[i];
+        if c == #char "{"  inside = true;
+        if c == #char "}"  inside = false;
+        at := ifx inside then cast(s64) -1 else Str.indexOf(FROM, c);
+        // Each letter of TO has two bytes.
+        if at >= 0  builderAppend(*b, TO[at * 2..<at * 2 + 2]);
+        else        builderAppendByte(*b, c);
+    }
+    for 0..<(text.Count + 2) / 3  builderAppend(*b, "~");
+    builderAppend(*b, "]");
+    return builderStringView(*b);
+}
+
+SubtitleStyle :: struct {
+    Size:       f32  = 24;
+    Background: f32  = 0.6;         // opacity of the box behind the text
+    Speakers:   bool = true;
+    MaxWidth:   f32  = 900;
+    Bottom:     f32  = 48;          // distance from the edge of the window
+}
+
+// subtitles(style) { subtitle("Mara", "The gate is closed."); }: centered lines at the bottom of the window.
+subtitles :: (style: SubtitleStyle = .{}, loc := #caller_location, body: Code) #expand {
+    pushNode(.{
+        Flags = .Floating | .PassThrough, Position = .Fixed, Anchor = .{ 0.5, 1 }, Inset = .{ Bottom = style.Bottom }, W = FIT, H = FIT, MaxW = style.MaxWidth, Align = .Center,
+        Gap = .{ 0, 4 }, Z = 300, FontSize = style.Size
+    }, loc);
+    nodeState(context.UI.Current, SubtitleStyle).* = style;
+    defer popNode();
+    #insert body;
+}
+
+// One line inside `subtitles`. `color` marks the speaker.
+subtitle :: (speaker: string, text: string, color: Color = .{}, loc := #caller_location) {
+    st := nodeState(context.UI.Current, SubtitleStyle);
+    line := text;
+    spans: [1] TextSpan;
+    count: s64 = 0;
+    if st.Speakers && speaker.Count > 0 {
+        line = fprint("%: %", speaker, text);
+        spans[0] = .{ Start = 0, End = speaker.Count + 1, Color = ifx color.A > 0 then color else hex(0xF2D37A) };
+        count = 1;
+    }
+    leaf(.{
+        Text = line, Spans = spans[0..<count], Bg = rgba(0, 0, 0, st.Background), Color = rgba(1, 1, 1), Pad = edgesXY(12, 4), Radius = cornersAll(4), TextAlign = .Center
+    }, loc);
+}
+
+// The button for an action, for the device that the player uses: "[E] Open" or "(A) Open".
+keyHint :: (text: string, key: Key, pad: Key, el: Element = .{}, loc := #caller_location) {
+    t := uiTheme();
+    isPad := uiInputDevice() == .Gamepad;
+    pushMerged(.{ Dir = .Row, Align = .Center, Gap = .{ 6, 0 }, W = FIT }, el, loc);
+    leaf(.{
+        Key = "key", Text = keyName(ifx isPad then pad else key), MinW = 24, Pad = edgesXY(6, 2), TextAlign = .Center, TextWrap = .None, Bg = t.Overlay, BorderColor = t.TextMuted, BorderWidth = edgesAll(1),
+        Radius = cornersAll(ifx isPad then 12.0 else 4.0)
+    });
+    leaf(.{ Key = "text", Text = text, TextWrap = .None });
+    popNode();
+}
+
+// A ring of choices in the middle of the window. The pointer or a stick points at one, a click or
+// the accept button takes it. True when the player took `index`.
+radialMenu :: (open: *bool, items: [] string, index: *s64, radius: f32 = 160, loc := #caller_location) -> bool {
+    ui := context.UI;
+    if !open.* || items.Count == 0  return false;
+    t := *ui.Theme;
+    size := radius * 2;
+    n := pushNode(.{
+        Flags = .Floating | .FocusScope | .Clickable, Position = .Fixed, Anchor = .{ 0.5, 0.5 }, W = px(size), H = px(size), Z = 350,
+        Enter = .{ Opacity = alpha(0) }, Transition = .{ Props = .Opacity, Duration = 0.1 }
+    }, loc);
+    s := interact(n);
+    dx := s.Mouse[0] - radius;
+    dy := s.Mouse[1] - radius;
+    pointing := hypot(dx, dy) > radius * 0.35 && ui.Device != .Gamepad;
+    stick := ifx hypot(ui.Input.PadLeft[0], ui.Input.PadLeft[1]) > 0.5 then ui.Input.PadLeft else ui.Input.PadRight;
+    if hypot(stick[0], stick[1]) > 0.5 {
+        dx = stick[0];
+        dy = stick[1];
+        pointing = true;
+    }
+    part := TAU / cast(f32) items.Count;
+    if pointing && !n.FirstPass {
+        // The first item is at the top, the others go clockwise.
+        turn := atan2(dx, -dy) + part * 0.5;
+        if turn < 0  turn += TAU;
+        index.* = cast(s64) (turn / part) % items.Count;
+    }
+    for text, i: items {
+        middle := part * cast(f32) i - TAU * 0.25;
+        on := i == index.*;
+        paintArc(radius, radius, radius * 0.4, radius * ifx on then 1.0 else 0.96, middle - part * 0.5 + 0.015, middle + part * 0.5 - 0.015, ifx on then t.Accent else fade(t.Raised, 0.92), n = n);
+        sy, cx := sinCos(middle);
+        w := measureText(text)[0];
+        leaf(.{
+            Key = fprint("%", i), Text = text, Flags = .PassThrough, Position = .Absolute, Inset = .{ Left = radius + cx * radius * 0.7 - radius * 0.27, Top = radius + sy * radius * 0.7 - 10 },
+            W = px(radius * 0.54), TextAlign = .Center, TextWrap = ifx w > radius * 0.54 then TextWrap.Ellipsis else TextWrap.None, Color = ifx on then t.AccentText else t.Text
+        });
+    }
+    popNode();
+    ui.Last = n;
+    if uiTakeCancel() {
+        open.* = false;
+        return false;
+    }
+    took := (s.Clicked && pointing) || uiTakeAccept();
+    if took  open.* = false;
+    return took;
+}
+
+// The pixel of a point in the world. `viewProjection` has its columns in sequence and gives Vulkan
+// clip space (y down, depth 0..1). `inFront` is false for a point behind the camera.
+projectPoint :: (viewProjection: [16] f32, p: [3] f32, view: Vec2) -> pos: Vec2, inFront: bool {
+    m := viewProjection;
+    x := m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+    y := m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+    w := m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    if abs(w) < 1e-6  return .{ 0, 0 }, false;
+    // A point behind the camera is on the other side of the screen.
+    k := 1 / abs(w);
+    return .{ (x * k * 0.5 + 0.5) * view[0], (y * k * 0.5 + 0.5) * view[1] }, w > 0;
+}
+
+// worldMarker(m, door.Position) { label("Door"); }: widgets that are centered over a point in the
+// world. With `keepInView`, a marker outside of the window stays at its edge with an arrow.
+worldMarker :: (viewProjection: [16] f32, p: [3] f32, keepInView: bool = false, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    if openMarker(viewProjection, p, keepInView, el, loc) {
+        defer popNode();
+        #insert body;
+    }
+}
+
+openMarker :: (viewProjection: [16] f32, p: [3] f32, keepInView: bool, el: Element, loc: SourceCodeLocation) -> bool {
+    ui := context.UI;
+    view := viewRect(ui, ui.Current).Size;
+    at, inFront := projectPoint(viewProjection, p, view);
+    inside := inFront && at[0] >= 0 && at[1] >= 0 && at[0] <= view[0] && at[1] <= view[1];
+    if !inside && !keepInView  return false;
+    s := uiScale(ui);
+    turn: f32 = 0;
+    if !inside {
+        // To the edge, on the line from the middle.
+        margin := 32 * s;
+        cx := view[0] * 0.5;
+        cy := view[1] * 0.5;
+        dx := at[0] - cx;
+        dy := at[1] - cy;
+        if abs(dx) < 0.001 && abs(dy) < 0.001  dy = 1;
+        k := min((cx - margin) / max(0.001, abs(dx)), (cy - margin) / max(0.001, abs(dy)));
+        at = .{ cx + dx * k, cy + dy * k };
+        turn = atan2(dy, dx);
+    }
+    // A box without a size at the point: Anchor centers the node on it.
+    e := Element.{ Flags = .Floating | .PassThrough, Position = .Fixed, W = FIT, H = FIT, Align = .Center, Z = 5 };
+    o := el;
+    mergeElement(*e, *o);
+    prev := findNode(elementID(*e, loc));
+    size := ifx prev != null then prev.Rect.Size else Vec2.{ 0, 0 };
+    e.Inset = .{ Left = (at[0] - size[0] * 0.5) / s, Top = (at[1] - size[1] * 0.5) / s };
+    if prev == null {
+        e.Opacity = alpha(0);
+        uiRequestPass();
+    }
+    n := pushNode(e, loc);
+    if !inside {
+        half := Vec2.{ size[0] * 0.5 / s, size[1] * 0.5 / s };
+        sy, cx := sinCos(turn);
+        reach := hypot(half[0], half[1]) + 8;
+        x := half[0] + cx * reach;
+        y := half[1] + sy * reach;
+        paintPoly([3] Vec2.[.{ x + cx * 8, y + sy * 8 }, .{ x - sy * 6, y + cx * 6 }, .{ x + sy * 6, y - cx * 6 }], uiTheme().Accent, n = n);
+    }
+    return true;
+}
+
+// mapView(*view, paper, 2048, 2048) { mapMarker(player) { ... } }: a texture that the user moves with
+// a drag, the wheel or the right stick. Positions are in units of the map.
+mapView :: (view: *CanvasView, texture: TextureID, width: f32, height: f32, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    openMap(view, texture, width, height, el, loc);
+    defer closeCanvas();
+    #insert body;
+}
+
+openMap :: (view: *CanvasView, texture: TextureID, width: f32, height: f32, el: Element, loc: SourceCodeLocation) {
+    ui := context.UI;
+    n := openCanvas(view, true, el, loc);
+    size := innerSize(n);
+    if !n.FirstPass && size[0] > 0 {
+        z := n.Zoom;
+        // The map always fills the view.
+        least := max(size[0] / z / width, size[1] / z / height);
+        if view.Zoom < least  view.Zoom = least;
+        stick := ui.Input.PadRight;
+        if hypot(stick[0], stick[1]) > 0.2 {
+            view.Pan[0] += stick[0] * 600 * ui.Input.DeltaTime / view.Zoom;
+            view.Pan[1] += stick[1] * 600 * ui.Input.DeltaTime / view.Zoom;
+            ui.Animating = true;
+        }
+        view.Pan[0] = clamp(view.Pan[0], 0.0, max(0.0, width - size[0] / z / view.Zoom));
+        view.Pan[1] = clamp(view.Pan[1], 0.0, max(0.0, height - size[1] / z / view.Zoom));
+        placeCanvas(view);
+    }
+    leaf(.{ Key = "map", Texture = texture, Position = .Absolute, W = px(width), H = px(height) });
+}
+
+// Widgets centered on a point of the map or the canvas. Their size does not change with the zoom.
+mapMarker :: (x: f32, y: f32, el: Element = .{}, loc := #caller_location, body: Code) #expand {
+    pushMerged(.{
+        Position = .Absolute, W = FIT, H = FIT, Align = .Center, Anchor = .{ 0.5, 0.5 }, Inset = .{ Left = x, Top = y }, Zoom = 1 / max(0.001, canvasZoom())
+    }, el, loc);
+    defer popNode();
+    #insert body;
+}

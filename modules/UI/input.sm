@@ -1,0 +1,289 @@
+// UI: input.sm (zlib license, see LICENSE-ZLIB).
+//
+// The input of one frame. The host fills `Input` from its window events. Gamepad buttons are keys.
+
+Key :: enum u8 {
+    None;
+    A; B; C; D; E; F; G; H; I; J; K; L; M;
+    N; O; P; Q; R; S; T; U; V; W; X; Y; Z;
+    Num0; Num1; Num2; Num3; Num4; Num5; Num6; Num7; Num8; Num9;
+    F1; F2; F3; F4; F5; F6; F7; F8; F9; F10; F11; F12;
+    Tab; Left; Right; Up; Down; Home; End; PageUp; PageDown; Insert;
+    Backspace; Delete; Enter; Escape; Space;
+    Apostrophe; Comma; Minus; Period; Slash; Semicolon; Equal; LeftBracket; Backslash; RightBracket; Grave;
+    CapsLock; ScrollLock; NumLock; PrintScreen; Pause; Menu;
+    Keypad0; Keypad1; Keypad2; Keypad3; Keypad4; Keypad5; Keypad6; Keypad7; Keypad8; Keypad9;
+    KeypadDecimal; KeypadDivide; KeypadMultiply; KeypadSubtract; KeypadAdd; KeypadEnter; KeypadEqual;
+    LeftShift; LeftCtrl; LeftAlt; LeftSuper; RightShift; RightCtrl; RightAlt; RightSuper;
+    PadSouth; PadEast; PadWest; PadNorth;
+    PadLeft; PadRight; PadUp; PadDown;
+    PadL1; PadR1; PadL2; PadR2; PadL3; PadR3;
+    PadStart; PadSelect;
+}
+
+KEY_COUNT :: #run (cast(*TypeInfoEnum) typeInfo(Key)).Names.Count;
+
+ModFlags :: enum_flags u8 { Ctrl; Shift; Alt; Super; }
+
+KeyAction :: enum u8 { Press; Repeat; Release; }
+
+KeyEvent :: struct {
+    Key:      Key;
+    Mods:     ModFlags;
+    Action:   KeyAction;
+    Consumed: bool;
+}
+
+MouseButtons :: enum_flags u8 { Left; Right; Middle; }
+
+InputDevice :: enum u8 { Mouse; Keyboard; Gamepad; Touch; }
+
+NavFlags :: enum_flags u8 { Left; Right; Up; Down; }
+
+Input :: struct {
+    MouseX, MouseY: f32;            // pixels in the window with the pointer
+    MouseDown:      bool;
+    MouseRight:     bool;
+    MouseMiddle:    bool;
+    MouseTapped:    MouseButtons;   // went down and up again since the last frame
+    MouseAway:      bool;           // the pointer is not over a window of the UI
+    Touch:          bool;           // the pointer is a finger: a drag scrolls
+    Wheel:          f32;            // steps, up is positive
+    WheelX:         f32;
+    DeltaTime:      f32;
+    Time:           f64;            // optional: without it the module adds DeltaTime
+    ViewW, ViewH:   f32;            // pixels of the main window
+    WindowPos:      Vec2;           // desktop position of the main window, for detached panels
+    PointerView:    u64;            // View.ID of the detached window with the pointer, or 0
+    Mods:           ModFlags;
+    KeyEvents:      [] KeyEvent;
+    Text:           string;         // UTF-8 text typed in this frame
+    Composition:    string;         // text that the IME did not commit yet
+    PadLeft:        Vec2;           // sticks, -1..1, down is positive
+    PadRight:       Vec2;
+}
+
+KeySet :: struct { Bits: [4] u64; }
+
+keySetHas :: (s: *KeySet, k: Key) -> bool #force_inline { i := cast(s64) k; return s.Bits[i / 64] & (cast(u64) 1 << cast(u64) (i % 64)) != 0; }
+
+keySetPut :: (s: *KeySet, k: Key, on: bool) {
+    i := cast(s64) k;
+    bit := cast(u64) 1 << cast(u64) (i % 64);
+    if on  s.Bits[i / 64] |= bit;
+    else   s.Bits[i / 64] &= ~bit;
+}
+
+uiKeyDown    :: (key: Key) -> bool { return keySetHas(*context.UI.KeysDown, key); }
+uiKeyPressed :: (key: Key) -> bool { return keySetHas(*context.UI.KeysPressed, key); }
+
+// Takes a press or a repeat of the key with exactly these modifiers. The first widget that asks gets it.
+uiTakeKey :: (key: Key, mods: ModFlags = 0) -> bool {
+    for * context.UI.KeyEvents {
+        if it.Key != key || it.Consumed || it.Action == .Release || it.Mods != mods  continue;
+        it.Consumed = true;
+        return true;
+    }
+    return false;
+}
+
+// Takes a direction of the arrow keys, the gamepad cross or the left stick.
+uiTakeDirection :: (dir: NavFlags, mods: ModFlags = 0) -> bool {
+    if dir == {
+        case .Left;  return uiTakeKey(.Left, mods)  || uiTakeKey(.PadLeft, mods);
+        case .Right; return uiTakeKey(.Right, mods) || uiTakeKey(.PadRight, mods);
+        case .Up;    return uiTakeKey(.Up, mods)    || uiTakeKey(.PadUp, mods);
+        case .Down;  return uiTakeKey(.Down, mods)  || uiTakeKey(.PadDown, mods);
+        case;
+    }
+    return false;
+}
+
+uiTakeCancel :: () -> bool { return uiTakeKey(.Escape) || uiTakeKey(.PadEast); }
+uiTakeAccept :: () -> bool { return uiTakeKey(.Enter) || uiTakeKey(.KeypadEnter) || uiTakeKey(.PadSouth); }
+
+// if shortcut(.S, .Ctrl)  save();
+// While a text field has the focus, the keys that edit text go to the field.
+shortcut :: (key: Key, mods: ModFlags = 0) -> bool {
+    f := findNode(context.UI.FocusID);
+    if f != null && f.Flags & .TextEditor != 0 {
+        if mods == 0 || mods == .Shift {
+            if key < .F1 || key > .F12  return false;
+        }
+        if mods == .Ctrl && (key == .A || key == .C || key == .V || key == .X || key == .Z || key == .Y)  return false;
+    }
+    return uiTakeKey(key, mods);
+}
+
+// "Ctrl+Shift+S", in the frame arena.
+shortcutText :: (key: Key, mods: ModFlags = 0) -> string {
+    b: StringBuilder;
+    builderInit(*b, 32, context.UI.Frame);
+    if mods & .Ctrl != 0   builderAppend(*b, "Ctrl+");
+    if mods & .Shift != 0  builderAppend(*b, "Shift+");
+    if mods & .Alt != 0    builderAppend(*b, "Alt+");
+    if mods & .Super != 0  builderAppend(*b, "Super+");
+    builderAppend(*b, keyName(key));
+    return builderStringView(*b);
+}
+
+keyName :: (key: Key) -> string {
+    if key >= .Num0 && key <= .Num9 {
+        return (cast(*TypeInfoEnum) typeInfo(Key)).Names[cast(s64) key][3..<4];
+    }
+    if key == {
+        case .Escape;       return "Esc";
+        case .Comma;        return ",";
+        case .Minus;        return "-";
+        case .Period;       return ".";
+        case .Slash;        return "/";
+        case .Semicolon;    return ";";
+        case .Equal;        return "=";
+        case .LeftBracket;  return "[";
+        case .RightBracket; return "]";
+        case .PadSouth;     return "A";
+        case .PadEast;      return "B";
+        case .PadWest;      return "X";
+        case .PadNorth;     return "Y";
+        case;
+    }
+    return (cast(*TypeInfoEnum) typeInfo(Key)).Names[cast(s64) key];
+}
+
+// The device of the last input: for button hints and for a host that hides the cursor.
+uiInputDevice :: () -> InputDevice { return context.UI.Device; }
+
+// True when the host must not use the pointer or the keys for the game below the UI.
+uiWantsMouse    :: (ui: *UIContext) -> bool { return ui.HotID != 0 || ui.CaptureID != 0; }
+uiWantsKeyboard :: (ui: *UIContext) -> bool { return ui.FocusID != 0; }
+
+// The pointer in units of `n`, from its top left corner.
+mouseIn :: (n: *Node) -> Vec2 {
+    ui := context.UI;
+    z := ifx n.Zoom > 0 then n.Zoom else 1.0;
+    return .{ (ui.Mouse[0] - n.Rect.Pos[0]) / z, (ui.Mouse[1] - n.Rect.Pos[1]) / z };
+}
+
+uiScale :: (ui: *UIContext) -> f32 #force_inline { return ifx ui.Config.Scale > 0 then ui.Config.Scale else 1.0; }
+
+// Clipboard of the host, else a clipboard inside the UI.
+clipboardText :: () -> string {
+    ui := context.UI;
+    if ui.Host.ClipboardGet != null  return ui.Host.ClipboardGet(ui.Host.UserData);
+    return ui.LocalClip;
+}
+
+setClipboardText :: (text: string) {
+    ui := context.UI;
+    if ui.Host.ClipboardSet != null {
+        ui.Host.ClipboardSet(text, ui.Host.UserData);
+        return;
+    }
+    heapFreeString(ui.LocalClip);
+    ui.LocalClip = heapString(text);
+}
+
+ingestInput :: (ui: *UIContext, input: Input) {
+    old := ui.MouseDown;
+    ui.Input = input;
+    ui.LastMouse = ui.Mouse;
+    ui.Mouse = .{ input.MouseX, input.MouseY };
+    if !ui.HaveInput  ui.LastMouse = ui.Mouse;
+
+    view := findView(ui, input.PointerView);
+    if view != ui.PointerView {
+        ui.PointerView = view;
+        ui.LastMouse = ui.Mouse;
+    }
+
+    down: MouseButtons = 0;
+    if input.MouseDown    down |= .Left;
+    if input.MouseRight   down |= .Right;
+    if input.MouseMiddle  down |= .Middle;
+    ui.MouseDown     = down;
+    ui.MousePressed  = (down & ~old) | input.MouseTapped;
+    ui.MouseReleased = (old & ~down) | input.MouseTapped;
+
+    // The copy has room for the presses that the held directions make.
+    events: [..] KeyEvent;
+    events.Allocator = ui.Frame;
+    if input.KeyEvents.Count > 0 {
+        arrayReserve(*events, input.KeyEvents.Count + 4);
+        for input.KeyEvents  arrayAdd(*events, it);
+    }
+    none: KeySet;
+    ui.KeysPressed = none;
+    for * events {
+        keySetPut(*ui.KeysDown, it.Key, it.Action != .Release);
+        if it.Action == .Press  keySetPut(*ui.KeysPressed, it.Key, true);
+        if it.Action != .Release {
+            ui.Device = ifx it.Key >= .PadSouth then InputDevice.Gamepad else InputDevice.Keyboard;
+        }
+    }
+    repeatDirections(ui, *events);
+    ui.KeyEvents = events;
+
+    moved := ui.Mouse[0] != ui.LastMouse[0] || ui.Mouse[1] != ui.LastMouse[1];
+    if moved || ui.MousePressed != 0 || input.Wheel != 0 {
+        ui.Device = ifx input.Touch then InputDevice.Touch else InputDevice.Mouse;
+    }
+    ui.FrameEdges = ui.MousePressed != 0 || ui.MouseReleased != 0 || events.Count > 0 || input.Text.Count > 0
+                 || input.Wheel != 0 || input.WheelX != 0;
+    ui.HaveInput = true;
+}
+
+// The input of the second and later passes: nothing new happens.
+quietInput :: (ui: *UIContext) {
+    none: [] KeyEvent;
+    noKeys: KeySet;
+    ui.KeyEvents = none;
+    ui.KeysPressed = noKeys;
+    ui.LastMouse = ui.Mouse;
+    ui.MousePressed = 0;
+    ui.MouseReleased = 0;
+    ui.Input.DeltaTime = 0;
+    ui.Input.Wheel = 0;
+    ui.Input.WheelX = 0;
+    ui.Input.Text = "";
+}
+
+#scope_file
+
+STICK_ON :: 0.5;
+
+repeatDirections :: (ui: *UIContext, events: *[..] KeyEvent) {
+    stick: NavFlags = 0;
+    x := ui.Input.PadLeft[0];
+    y := ui.Input.PadLeft[1];
+    if max(abs(x), abs(y)) > STICK_ON {
+        if abs(x) > abs(y)  stick = ifx x < 0 then NavFlags.Left else NavFlags.Right;
+        else                stick = ifx y < 0 then NavFlags.Up else NavFlags.Down;
+        ui.Device = .Gamepad;
+    }
+    held := stick;
+    if keySetHas(*ui.KeysDown, .PadLeft)   held |= .Left;
+    if keySetHas(*ui.KeysDown, .PadRight)  held |= .Right;
+    if keySetHas(*ui.KeysDown, .PadUp)     held |= .Up;
+    if keySetHas(*ui.KeysDown, .PadDown)   held |= .Down;
+
+    if held != ui.NavHeld {
+        fresh := stick & ~ui.NavHeld;
+        ui.NavHeld = held;
+        ui.NavTimer = ui.Config.NavRepeatDelay;
+        addDirections(events, fresh, .Press);
+    } else if held != 0 {
+        ui.NavTimer -= ui.Input.DeltaTime;
+        ui.Animating = true;
+        if ui.NavTimer <= 0 {
+            ui.NavTimer = ui.Config.NavRepeatRate;
+            addDirections(events, held, .Repeat);
+        }
+    }
+}
+
+addDirections :: (events: *[..] KeyEvent, dirs: NavFlags, action: KeyAction) {
+    if dirs & .Left != 0   arrayAdd(events, .{ Key = .PadLeft, Action = action });
+    if dirs & .Right != 0  arrayAdd(events, .{ Key = .PadRight, Action = action });
+    if dirs & .Up != 0     arrayAdd(events, .{ Key = .PadUp, Action = action });
+    if dirs & .Down != 0   arrayAdd(events, .{ Key = .PadDown, Action = action });
+}

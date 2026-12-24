@@ -7,7 +7,11 @@
 //         Fov:      f32  @range(60, 120) @label("Field of view") @tooltip("Camera FOV");
 //         VSync:    bool;
 //         Quality:  Quality;              // enum / enum_flags: one button per member
-//         Seed:     s64  @step(10);       // integer: stepper
+//         Seed:     s64  @step(10);       // integer: stepper, a slider with @range
+//         Name:     string;               // text field
+//         Position: Vec3 @step(0.1);      // [N] f32: numbers to drag
+//         Tint:     Color;                // color picker, also for [3] f32 and [4] f32 with @color
+//         Tags:     [..] string;          // list with buttons to add and to remove
 //         Physics:  PhysicsSettings;      // struct: tree node with its own fields
 //         Version:  s64  @readonly;
 //         Cache:    *void @hide;
@@ -17,25 +21,85 @@
 //     edit(settings.Volume);         // one field: label "Volume", range 0..1 from the note
 //     edit(gain);                    // a variable: label "gain", range 0..1
 //
-// Notes: @range(lo, hi), @step(n), @label("text"), @tooltip("text"), @readonly, @hide.
-// An unsupported type is a compile error at the user code.
+// Notes: @range(lo, hi), @step(n), @label("text"), @tooltip("text"), @section("title"), @drag,
+// @color, @multiline, @readonly, @hide. An unsupported type is a compile error at the user code.
 
-// The fields of *value as widgets. One instance per T.
-inspect :: (value: *$T)
+// The fields of *value as widgets. One instance per T. True when a field changed.
+inspect :: (value: *$T) -> bool
 #modify { return (cast(*TypeInfo) T).Type == .Struct, "inspect: T must be a struct"; }
 {
+    __before := context.UI.Changes;
     #insert #run inspectCode(T);
+    return context.UI.Changes != __before;
 }
 
 // The widget for one variable or field. The argument is type checked in the caller first,
 // so the macro knows its type and, for a field, the notes of the field.
-edit :: (value: TypedCode) #expand {
+edit :: (value: TypedCode) -> bool #expand {
+    __before := context.UI.Changes;
     #insert #run editCode(value);
+    return context.UI.Changes != __before;
+}
+
+// The elements of an array. A dynamic array has buttons to add and to remove elements.
+inspectList :: (text: string, list: *[..] $T) -> bool {
+    __before := context.UI.Changes;
+    treeNode(fprint("% (%)", text, list.*.Count)) {
+        gone: s64 = -1;
+        for i: 0..<list.*.Count {
+            uiKey(i) {
+                row(6, .{ Align = .Start }) {
+                    column(4, .{ W = FILL }) {
+                        inspectElement(*list.*.Data[i]);
+                    }
+                    if iconButton("x")  gone = i;
+                }
+            }
+        }
+        if button("+") {
+            fresh: T;
+            arrayAdd(list, fresh);
+            context.UI.Changes += 1;
+        }
+        if gone >= 0 {
+            removeAt(list, gone);
+            context.UI.Changes += 1;
+        }
+    }
+    return context.UI.Changes != __before;
+}
+
+inspectSlice :: (text: string, list: [] $T) -> bool {
+    __before := context.UI.Changes;
+    treeNode(text) {
+        for i: 0..<list.Count {
+            uiKey(i) {
+                inspectElement(*list.Data[i]);
+            }
+        }
+    }
+    return context.UI.Changes != __before;
+}
+
+inspectElement :: (value: *$T) -> bool {
+    __before := context.UI.Changes;
+    #insert #run elementCode(T, #code `value.*);
+    return context.UI.Changes != __before;
+}
+
+elementCode :: (T: Type, target: Code) -> Code #compile_time {
+    none: [] Note;
+    if (cast(*TypeInfo) T).Type == .Struct && T != Color {
+        return #code { inspect(*(#unquote(target))); };
+    }
+    return widgetFor("", T, none, target);
 }
 
 inspectCode :: (T: Type) -> Code #compile_time {
     calls: [..] Code;
     for (cast(*TypeInfoStruct) cast(*TypeInfo) T).Members {
+        title := noteString(it.Notes, "section");
+        if title.Count > 0  arrayAdd(*calls, #code heading(#unquote(title)));
         target := #code `value.#unquote(makeIdent(it.Name));
         arrayAdd(*calls, widgetFor(it.Name, cast(Type) it.Type, it.Notes, target));
     }
@@ -56,6 +120,12 @@ editCode :: (value: TypedCode) -> Code #compile_time {
     }
     compilerReport("edit: give a variable or a field, for example edit(settings.Volume)", root.Location);
     return #code {};
+}
+
+// Counts a change of a value, for `inspect` and `edit`.
+fieldDone :: (changed: bool, tip: string) {
+    if changed        context.UI.Changes += 1;
+    if tip.Count > 0  tooltip(tip);
 }
 
 #scope_file
@@ -93,13 +163,7 @@ noteNumber :: (arg: NoteArg) -> f64 #compile_time {
     return 0;
 }
 
-wrapTooltip :: (widget: Code, tip: string) -> Code #compile_time {
-    if tip.Count == 0  return widget;
-    return #code {
-        #unquote(widget);
-        tooltip(#unquote(tip));
-    };
-}
+wrapWidget :: (widget: Code, tip: string) -> Code #compile_time { return #code fieldDone(#unquote(widget), #unquote(tip)); }
 
 widgetFor :: (name: string, type: Type, notes: [] Note, target: Code, loc := #caller_location) -> Code #compile_time {
     if hasNote(notes, "hide")  return #code {};
@@ -107,40 +171,71 @@ widgetFor :: (name: string, type: Type, notes: [] Note, target: Code, loc := #ca
     text := noteString(notes, "label");
     if text.Count == 0  text = name;
     tip := noteString(notes, "tooltip");
-
-    if hasNote(notes, "readonly") {
-        return wrapTooltip(#code label(tprint("%: %", #unquote(text), #unquote(target))), tip);
-    }
-
     info := cast(*TypeInfo) type;
 
-    if type == bool  return wrapTooltip(#code checkbox(#unquote(text), *(#unquote(target))), tip);
+    if hasNote(notes, "readonly") {
+        return #code {
+            label(fprint("%: %", #unquote(text), #unquote(target)));
+            tooltip(#unquote(tip));
+        };
+    }
 
-    if type == f32 || type == f64 {
-        lo: f64 = 0;
-        hi: f64 = 1;
-        range := findNote(notes, "range");
-        if range != null {
-            if range.Args.Count != 2  compilerReport(tprint("UI: @range on % takes two numbers", name), loc);
-            lo = noteNumber(range.Args[0]);
-            hi = noteNumber(range.Args[1]);
+    if type == bool   return wrapWidget(#code checkbox(#unquote(text), *(#unquote(target))), tip);
+    if type == Color  return wrapWidget(#code colorEdit(#unquote(text), *(#unquote(target))), tip);
+
+    lo: f64 = 0;
+    hi: f64 = 1;
+    range := findNote(notes, "range");
+    if range != null {
+        if range.Args.Count != 2  compilerReport(tprint("UI: @range on % takes two numbers", name), loc);
+        lo = noteNumber(range.Args[0]);
+        hi = noteNumber(range.Args[1]);
+    }
+    step: f64 = 0;
+    stepNote := findNote(notes, "step");
+    if stepNote != null {
+        if stepNote.Args.Count != 1  compilerReport(tprint("UI: @step on % takes one number", name), loc);
+        step = noteNumber(stepNote.Args[0]);
+    }
+
+    if info.Type == .Float {
+        if hasNote(notes, "drag") {
+            if range == null  hi = 0;
+            if step == 0      step = 0.01;
+            return wrapWidget(#code dragValue(#unquote(text), *(#unquote(target)), #unquote(step), #unquote(lo), #unquote(hi)), tip);
         }
-        if type == f32  return wrapTooltip(#code slider(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi)), tip);
-        return wrapTooltip(#code slider64(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi)), tip);
+        return wrapWidget(#code slider(#unquote(text), *(#unquote(target)), #unquote(lo), #unquote(hi), #unquote(step)), tip);
     }
 
     if info.Type == .Integer {
-        stepNote := findNote(notes, "step");
-        if stepNote != null {
-            if stepNote.Args.Count != 1  compilerReport(tprint("UI: @step on % takes one number", name), loc);
-            st := cast(s64) noteNumber(stepNote.Args[0]);
-            return wrapTooltip(#code stepper(#unquote(text), *(#unquote(target)), cast(#unquote(type)) #unquote(st)), tip);
+        lo64 := cast(s64) lo;
+        hi64 := cast(s64) hi;
+        st   := max(cast(s64) 1, cast(s64) step);
+        if range != null {
+            return wrapWidget(#code slider(#unquote(text), *(#unquote(target)), cast(#unquote(type)) #unquote(lo64), cast(#unquote(type)) #unquote(hi64), cast(#unquote(type)) #unquote(st)), tip);
         }
-        return wrapTooltip(#code stepper(#unquote(text), *(#unquote(target))), tip);
+        return wrapWidget(#code stepper(#unquote(text), *(#unquote(target)), cast(#unquote(type)) #unquote(st)), tip);
     }
 
-    if info.Type == .Enum    return wrapTooltip(#code enumPicker(#unquote(text), *(#unquote(target))), tip);
-    if info.Type == .String  return wrapTooltip(#code label(tprint("%: %", #unquote(text), #unquote(target))), tip);
+    if info.Type == .Enum    return wrapWidget(#code enumPicker(#unquote(text), *(#unquote(target))), tip);
+    if info.Type == .String  return wrapWidget(#code textInput(#unquote(text), *(#unquote(target))), tip);
+    if info.Type == .Array {
+        array := cast(*TypeInfoArray) info;
+        if !array.IsDynamic && array.ArrayCount >= 0 && cast(Type) array.ElementType == f32 {
+            if hasNote(notes, "color")  return wrapWidget(#code colorEdit(#unquote(text), (#unquote(target))), tip);
+            if range == null  hi = 0;
+            if step == 0      step = 0.01;
+            return wrapWidget(#code dragVector(#unquote(text), (#unquote(target)), #unquote(step), #unquote(lo), #unquote(hi)), tip);
+        }
+        if array.IsDynamic {
+            if cast(Type) array.ElementType == u8 {
+                if hasNote(notes, "multiline")  return wrapWidget(#code textArea(*(#unquote(target))), tip);
+                return wrapWidget(#code textInput(#unquote(text), *(#unquote(target))), tip);
+            }
+            return wrapWidget(#code inspectList(#unquote(text), *(#unquote(target))), tip);
+        }
+        return wrapWidget(#code inspectSlice(#unquote(text), (#unquote(target))), tip);
+    }
     if info.Type == .Struct {
         return #code treeNode(#unquote(text)) { inspect(*(#unquote(target))); };
     }

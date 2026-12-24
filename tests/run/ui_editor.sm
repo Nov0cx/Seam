@@ -1,0 +1,465 @@
+// UI module: menus, tables, node graphs, docking with settings, undo, clipboard, drag-and-drop,
+// timelines, curves, colors, gamepad navigation, localization, inspect and batches.
+#import "Core";
+#import "UI";
+Str   :: #import "Strings";
+Files :: #import "FileSystem"(impl = "Memory");
+
+Driver :: struct {
+    UI:    UIContext;
+    In:    Input;
+    Build: (d: *Driver);
+    Log:   StringBuilder;
+
+    Text:   [..] u8;
+    Graph:  GraphView;
+    From:   u64;
+    To:     u64;
+    Pos:    [2] Vec2;
+    Sort:   TableSort;
+    Keys:   [..] CurveKey;
+    Time:   TimelineView;
+    Start:  f64;
+    Length: f64;
+    Value:  f32;
+    Open:   bool;
+    Tint:   Color;
+    Data:   Data;
+}
+
+Point :: struct { X: s64; Y: s64; }
+
+Data :: struct {
+    Name:   string;
+    Points: [..] Point;
+    Tags:   [..] string;
+    Mode:   s64 @range(0, 4);
+}
+
+start :: (d: *Driver, build: (d: *Driver)) {
+    uiInit(*d.UI);
+    d.UI.Config.NoAnim = true;
+    d.Build = build;
+    d.In = .{ ViewW = 800, ViewH = 600, DeltaTime = 0.016, MouseX = -10, MouseY = -10 };
+    step(d);
+    step(d);
+}
+
+stop :: (d: *Driver) { uiShutdown(*d.UI); }
+
+step :: (d: *Driver) {
+    uiMultiFrame(*d.UI, d.In) { d.Build(d); }
+}
+
+press :: (d: *Driver, key: Key, mods: ModFlags = 0) {
+    d.In.KeyEvents = KeyEvent.[.{ Key = key, Mods = mods }];
+    step(d);
+    none: [] KeyEvent;
+    d.In.KeyEvents = none;
+}
+
+typeText :: (d: *Driver, text: string) {
+    d.In.Text = text;
+    step(d);
+    d.In.Text = "";
+}
+
+moveTo :: (d: *Driver, p: Vec2) {
+    d.In.MouseX = p[0];
+    d.In.MouseY = p[1];
+    step(d);
+}
+
+clickAt :: (d: *Driver, p: Vec2) {
+    moveTo(d, p);
+    d.In.MouseDown = true;
+    step(d);
+    d.In.MouseDown = false;
+    step(d);
+}
+
+drag :: (d: *Driver, from: Vec2, to: Vec2) {
+    moveTo(d, from);
+    d.In.MouseDown = true;
+    step(d);
+    for i: 1..=4  moveTo(d, .{ from[0] + (to[0] - from[0]) * cast(f32) i / 4, from[1] + (to[1] - from[1]) * cast(f32) i / 4 });
+    d.In.MouseDown = false;
+    step(d);
+    step(d);
+}
+
+find :: (d: *Driver, text: string) -> Vec2 {
+    for uiDrawList(*d.UI)  if it.Kind == .Text && it.Text == text  return .{ it.Rect.Pos[0] + it.Rect.Size[0] * 0.5, it.Rect.Pos[1] + it.Rect.Size[1] * 0.5 };
+    print("(no text '%')\n", text);
+    return .{ -10, -10 };
+}
+
+shows :: (d: *Driver, text: string) -> bool {
+    for uiDrawList(*d.UI)  if it.Kind == .Text && it.Text == text  return true;
+    return false;
+}
+
+near :: (a: f64, b: f64) -> bool { return a - b < 0.02 && b - a < 0.02; }
+
+saved := 0;
+
+menus :: () {
+    d: Driver;
+    start(*d, (d: *Driver) {
+        menuBar {
+            menu("File") {
+                if menuItem("Save", "Ctrl+S")  saved += 1;
+                menuItem("Close", enabled = false);
+                subMenu("Recent") { if menuItem("a.txt")  saved += 10; }
+            }
+            menu("Edit") { menuItem("Undo"); }
+        }
+        target := pushNode(.{ W = px(200), H = px(100), Flags = .Clickable });
+        label("Target");
+        popNode();
+        contextMenu(target) { if menuItem("Copy")  saved += 100; }
+    });
+    clickAt(*d, find(*d, "File"));
+    print("menu open % ", shows(*d, "Save"));
+    clickAt(*d, find(*d, "Close"));
+    print("disabled keeps it open % ", shows(*d, "Save"));
+    moveTo(*d, find(*d, "Edit"));
+    step(*d);
+    print("other menu on hover % %\n", shows(*d, "Undo"), shows(*d, "Save"));
+    press(*d, .Escape);
+    step(*d);
+
+    clickAt(*d, find(*d, "File"));
+    clickAt(*d, find(*d, "Save"));
+    step(*d);
+    print("saved % closed %\n", saved, !shows(*d, "Save"));
+    clickAt(*d, find(*d, "File"));
+    clickAt(*d, find(*d, "Recent"));
+    clickAt(*d, find(*d, "a.txt"));
+    print("submenu %\n", saved);
+
+    moveTo(*d, find(*d, "Target"));
+    d.In.MouseRight = true;
+    step(*d);
+    d.In.MouseRight = false;
+    step(*d);
+    clickAt(*d, find(*d, "Copy"));
+    print("context menu %\n", saved);
+    stop(*d);
+}
+
+text :: () {
+    d: Driver;
+    start(*d, (d: *Driver) { textInput("", *d.Text, placeholder = "Type"); });
+    clickAt(*d, find(*d, "Type"));
+    typeText(*d, "one tw\xC3\xB6");
+    press(*d, .Backspace);
+    print("'%' ", cast(string) d.Text[0..<d.Text.Count]);
+    press(*d, .Backspace, .Ctrl);
+    print("'%' ", cast(string) d.Text[0..<d.Text.Count]);
+    press(*d, .Z, .Ctrl);
+    print("undo '%' ", cast(string) d.Text[0..<d.Text.Count]);
+    press(*d, .Y, .Ctrl);
+    print("redo '%'\n", cast(string) d.Text[0..<d.Text.Count]);
+    press(*d, .A, .Ctrl);
+    press(*d, .C, .Ctrl);
+    press(*d, .End);
+    press(*d, .V, .Ctrl);
+    print("paste '%'\n", cast(string) d.Text[0..<d.Text.Count]);
+    stop(*d);
+    arrayFree(*d.Text);
+}
+
+graph :: () {
+    d: Driver;
+    d.Pos[0] = .{ 20, 20 };
+    d.Pos[1] = .{ 300, 40 };
+    start(*d, (d: *Driver) {
+        nodeGraph(*d.Graph, .{ H = px(500) }) {
+            graphNode(*d.Graph, 1, "Noise", *d.Pos[0]) { graphOutput(*d.Graph, 10, "Out"); }
+            graphNode(*d.Graph, 2, "Blend", *d.Pos[1]) { graphInput(*d.Graph, 20, "In"); }
+        }
+        if d.Graph.Linked {
+            d.From = d.Graph.LinkOut;
+            d.To = d.Graph.LinkIn;
+        }
+    });
+    drag(*d, find(*d, "Noise"), .{ find(*d, "Noise")[0] + 40, find(*d, "Noise")[1] + 30 });
+    print("node moved % %\n", d.Pos[0][0], d.Pos[0][1]);
+
+    from, to: Vec2;
+    for d.Graph.Ports {
+        if it.ID == 10  from = it.Pos;
+        if it.ID == 20  to = it.Pos;
+    }
+    drag(*d, from, to);
+    print("linked % to %\n", d.From, d.To);
+
+    // The wheel zooms at the pointer: the point below it stays.
+    noise := find(*d, "Noise");
+    moveTo(*d, noise);
+    d.In.Wheel = 1;
+    step(*d);
+    d.In.Wheel = 0;
+    step(*d);
+    after := find(*d, "Noise");
+    print("zoom % same point %\n", d.Graph.Zoom > 1, near(cast(f64) after[0] / 100, cast(f64) noise[0] / 100));
+    freeGraph(*d.Graph);
+    stop(*d);
+}
+
+COLUMNS :: TableColumn.[.{ Title = "Name", Width = 120 }, .{ Title = "Size", Width = 60 }];
+
+editors :: () {
+    d: Driver;
+    arrayAdd(*d.Keys, .{ Time = 0, Mode = .Linear });
+    arrayAdd(*d.Keys, .{ Time = 2, Value = 1, Mode = .Step });
+    arrayAdd(*d.Keys, .{ Time = 4, Value = 3 });
+    d.Length = 2;
+    d.Start = 1;
+    d.Tint = rgba(1, 0.5, 0);
+    start(*d, (d: *Driver) {
+        for tableRows(COLUMNS, 1000, *d.Sort, el = .{ H = px(120) }) {
+            tableRow(false);
+            tableCell(fprint("name %", it));
+            tableCell("4");
+        }
+        dragValue("Drag", *d.Value, step = 0.5, lo = 0, hi = 100);
+        timeline(*d.Time, .{ H = px(100) }) {
+            timelineTrack(*d.Time, "Camera") { timelineClip(*d.Time, "Shot", *d.Start, *d.Length); }
+        }
+        colorEdit("Tint", *d.Tint);
+    });
+    print("rows %, nodes < 150 %\n", shows(*d, "name 3") && !shows(*d, "name 30"), uiNodeCount(*d.UI) < 150);
+    clickAt(*d, find(*d, "Size"));
+    clickAt(*d, find(*d, "Size"));
+    print("sort column % descending %\n", d.Sort.Column, d.Sort.Descending);
+
+    p := find(*d, "0");
+    drag(*d, p, .{ p[0] + 20, p[1] });
+    print("dragged %\n", d.Value > 5);
+
+    shot := find(*d, "Shot");
+    drag(*d, shot, .{ shot[0] + 80, shot[1] });
+    print("clip moved % same length %\n", d.Start > 1.1, near(d.Length, 2));
+
+    print("curve % % % %\n", near(cast(f64) curveAt(d.Keys, 1), 0.5), curveAt(d.Keys, 3), curveAt(d.Keys, -5), curveAt(d.Keys, 9));
+    color, ok := parseHex("#ff8000");
+    print("hex % % %\n", hexText(color), ok, hexText(hsvToRGB(rgbToHSV(color))));
+    arrayFree(*d.Keys);
+    stop(*d);
+}
+
+dockScreen :: (d: *Driver) {
+    dock := dockSpace("main");
+    if dock.Fresh {
+        left, rest := dockSplit(dock, null, .Left, 0.25);
+        dockPlace(dock, "Tree", left);
+        dockPlace(dock, "Scene", rest);
+        dockPlace(dock, "Game", rest);
+    }
+    dockPanel(dock, "Tree") { label("tree body"); }
+    dockPanel(dock, "Scene") { label("scene body"); }
+    dockPanel(dock, "Game") { label("game body"); }
+}
+
+docks :: () {
+    d: Driver;
+    start(*d, dockScreen);
+    print("tabs % % %\n", shows(*d, "tree body"), shows(*d, "scene body"), shows(*d, "game body"));
+    clickAt(*d, find(*d, "Game"));
+    print("after a click % %\n", shows(*d, "scene body"), shows(*d, "game body"));
+
+    // The tab goes to the lower part of the tree panel: a split.
+    drag(*d, find(*d, "Game"), .{ 100, 570 });
+    print("split % % %\n", shows(*d, "tree body"), shows(*d, "scene body"), shows(*d, "game body"));
+    game := find(*d, "game body");
+    print("below the tree %\n", game[0] < 200 && game[1] > 250);
+
+    uiSaveSettings(Files, *d.UI, "ui.ini");
+    stop(*d);
+
+    again: Driver;
+    uiInit(*again.UI);
+    uiLoadSettings(Files, *again.UI, "ui.ini");
+    again.UI.Config.NoAnim = true;
+    again.Build = dockScreen;
+    again.In = .{ ViewW = 800, ViewH = 600, DeltaTime = 0.016, MouseX = -10, MouseY = -10 };
+    step(*again);
+    step(*again);
+    same := find(*again, "game body");
+    print("loaded % %\n", same[0] == game[0], same[1] == game[1]);
+    stop(*again);
+}
+
+windows := 0;
+
+makeWindow :: (title: string, rect: Rect, userData: *void) -> u64 #no_warnings("unused_param") {
+    windows += 1;
+    return 7;
+}
+
+closeWindow :: (id: u64, userData: *void) #no_warnings("unused_param") { windows -= 1; }
+
+viewShows :: (v: *View, text: string) -> bool {
+    for v.Draw  if it.Kind == .Text && it.Text == text  return true;
+    return false;
+}
+
+detached :: () {
+    d: Driver;
+    start(*d, dockScreen);
+    d.UI.Host.Windows = .{ makeWindow, closeWindow };
+    drag(*d, find(*d, "Scene"), .{ 900, 300 });
+    views := uiViews(*d.UI);
+    print("windows % views % own draw list % main without it %\n", windows, views.Count, viewShows(views[0], "scene body"), !shows(*d, "scene body"));
+
+    // The user closes the OS window: the panel goes back.
+    views[0].Close = true;
+    step(*d);
+    step(*d);
+    print("windows % back %\n", windows, shows(*d, "scene body"));
+    stop(*d);
+}
+
+dropped := "";
+
+dragDrop :: () {
+    d: Driver;
+    start(*d, (d: *Driver) {
+        n := label("asset");
+        dragSource(n, "asset", cast(s64) 42);
+        slot := pushNode(.{ W = px(200), H = px(60) });
+        label("slot");
+        popNode();
+        other := pushNode(.{ W = px(200), H = px(60) });
+        label("other");
+        popNode();
+        id, ok := dropTarget(slot, s64);
+        if ok  dropped = aprint(TEMP, "s64 %", id);
+        _, wrong := dropTarget(other, f32);
+        if wrong  dropped = "wrong type";
+    });
+    drag(*d, find(*d, "asset"), find(*d, "slot"));
+    print("dropped %\n", dropped);
+    dropped = "nothing";
+    drag(*d, find(*d, "asset"), find(*d, "other"));
+    print("dropped %\n", dropped);
+    stop(*d);
+}
+
+pressed := "";
+
+gamepad :: () {
+    d: Driver;
+    start(*d, (d: *Driver) {
+        row { if button("A")  pressed = "A"; if button("B")  pressed = "B"; }
+        row { if button("C")  pressed = "C"; if button("D")  pressed = "D"; }
+    });
+    press(*d, .PadDown);
+    press(*d, .PadRight);
+    press(*d, .PadDown);
+    press(*d, .PadSouth);
+    print("gamepad %\n", pressed);
+    stop(*d);
+}
+
+translate :: (id: string, userData: *void) -> string #no_warnings("unused_param") { return ifx id == "Items" then "{1} hat {0} Dinge" else ""; }
+
+inspected :: () {
+    d: Driver;
+    d.Data.Name = "Gate";
+    arrayAdd(*d.Data.Points, .{ 1, 2 });
+    start(*d, (d: *Driver) {
+        uiKey("a") { if inspect(*d.Data)  d.Open = true; }
+        label(trf("Items", 3, "Mara"));
+    });
+    print("inspect % % changed %\n", shows(*d, "Points (1)"), shows(*d, "Tags (0)"), d.Open);
+    clickAt(*d, find(*d, "Gate"));
+    press(*d, .End);
+    typeText(*d, "s");
+    press(*d, .Enter);
+    step(*d);
+    print("name % changed %\n", d.Data.Name, d.Open);
+    print("text without a translation: % %\n", shows(*d, "Items"), tr2(*d));
+    d.UI.Host.Translate = translate;
+    step(*d);
+    print("translated: %\n", shows(*d, "Mara hat 3 Dinge"));
+    stop(*d);
+}
+
+tr2 :: (d: *Driver) -> string {
+    d.UI.Config.PseudoLocale = true;
+    defer d.UI.Config.PseudoLocale = false;
+    uiAttach(*d.UI);
+    return ifx tr("Save").Count > 4 then "longer" else "same";
+}
+
+batches :: () {
+    d: Driver;
+    start(*d, (d: *Driver) {
+        button("Text");
+        scroll(px(50)) { for i: 0..<10  uiKey(i) { button("Row"); } }
+    });
+    batch: Batch;
+    buildBatch(*batch, uiDrawList(*d.UI), (batch: *Batch, cmd: *DrawCmd, userData: *void) #no_warnings("unused_param") {
+        batchGlyph(batch, cmd.Rect, .{ .{ 0, 0 }, .{ 1, 1 } }, cmd.Color, 5);
+    });
+    last: s64 = 0;
+    inRange := true;
+    for batch.Indices   if cast(s64) it >= batch.Vertices.Count  inRange = false;
+    ordered := true;
+    for * batch.Calls {
+        if it.FirstIndex != last  ordered = false;
+        last = it.FirstIndex + it.IndexCount;
+    }
+    print("batch % % % calls < 6 %\n", inRange, ordered, last == batch.Indices.Count, batch.Calls.Count < 6);
+    freeBatch(*batch);
+    stop(*d);
+}
+
+main :: () {
+    menus();
+    text();
+    graph();
+    editors();
+    docks();
+    detached();
+    dragDrop();
+    gamepad();
+    inspected();
+    batches();
+}
+
+/* expected
+menu open true disabled keeps it open true other menu on hover true false
+saved 1 closed true
+submenu 11
+context menu 111
+'one tw' 'one ' undo 'one twö' redo 'one '
+paste 'one one '
+node moved 60 50
+linked 10 to 20
+zoom true same point true
+rows true, nodes < 150 true
+sort column 1 descending true
+dragged true
+clip moved true same length true
+curve true 1 0 3
+hex #FF8000 true #FF8000
+tabs true true false
+after a click false true
+split true true true
+below the tree true
+loaded true true
+windows 1 views 1 own draw list true main without it true
+windows 0 back true
+dropped s64 42
+dropped nothing
+gamepad D
+inspect true true changed false
+name Gates changed true
+text without a translation: true longer
+translated: true
+batch true true true calls < 6 true
+*/

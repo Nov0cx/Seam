@@ -1,0 +1,245 @@
+// UI: settings.sm (zlib license, see LICENSE-ZLIB).
+//
+// Settings that stay between runs, as an INI text: the theme, dock layouts, window positions, open
+// sections and values of the application. The host saves the text when `uiSettingsDue` is true.
+//
+//     Files :: #import "FileSystem"(impl = "OS");
+//
+//     uiLoadSettings(Files, *ui, "ui.ini");          // before the first frame
+//     if uiSettingsDue(*ui)  uiSaveSettings(Files, *ui, "ui.ini");
+
+SETTINGS_END :: "; end";        // the last line: without it the file is not complete
+
+setting :: (section: string, key: string) -> string, bool {
+    return Table.get(context.UI.Persist, settingKey(section, key));
+}
+
+setSetting :: (section: string, key: string, value: string) {
+    ui := context.UI;
+    name := settingKey(section, key);
+    p := Table.getPtr(ui.Persist, name);
+    if p != null {
+        if p.* == value  return;
+        heapFreeString(p.*);
+        p.* = heapString(value);
+    } else {
+        Table.set(ui.Persist, heapString(name), heapString(value));
+    }
+    ui.SettingsDirty = true;
+}
+
+settingBool :: (section: string, key: string) -> bool, bool {
+    v, ok := setting(section, key);
+    return v == "true", ok;
+}
+
+setSettingBool :: (section: string, key: string, value: bool) { setSetting(section, key, ifx value then "true" else "false"); }
+
+settingNumber :: (section: string, key: string) -> f64, bool {
+    v, ok := setting(section, key);
+    if !ok  return 0, false;
+    n, good := parseNumber(v);
+    return n, good;
+}
+
+setSettingNumber :: (section: string, key: string, value: f64) { setSetting(section, key, numberText(value, 4)); }
+
+settingVec :: (section: string, key: string) -> Vec2, bool {
+    v, ok := setting(section, key);
+    out: Vec2;
+    if !ok  return out, false;
+    a, b, _ := Str.cut(v, " ");
+    x, okX := parseNumber(a);
+    y, okY := parseNumber(b);
+    out = .{ cast(f32) x, cast(f32) y };
+    return out, okX && okY;
+}
+
+setSettingVec :: (section: string, key: string, value: Vec2) {
+    setSetting(section, key, fprint("% %", numberText(cast(f64) value[0], 4), numberText(cast(f64) value[1], 4)));
+}
+
+// Removes a value, or with an empty key all values of the section.
+clearSetting :: (section: string, key: string = "") {
+    ui := context.UI;
+    name := settingKey(section, key);
+    dead: [..] string;
+    dead.Allocator = ui.Frame;
+    slot: s64 = 0;
+    for true {
+        k, v, found := Table.nextEntry(ui.Persist, *slot);
+        if !found  break;
+        if k == name || (key.Count == 0 && Str.startsWith(k, name)) {
+            heapFreeString(v.*);
+            arrayAdd(*dead, k);
+        }
+    }
+    for dead {
+        Table.remove(ui.Persist, it);
+        heapFreeString(it);
+        ui.SettingsDirty = true;
+    }
+}
+
+// True when something changed and Config.SettingsRate seconds are over since the last save.
+uiSettingsDue :: (ui: *UIContext) -> bool { return ui.SettingsDirty && ui.SettingsTimer >= ui.Config.SettingsRate; }
+
+// All settings as text.
+uiSettingsText :: (ui: *UIContext, allocator := context.Allocator) -> string {
+    old := context.UI;
+    context.UI = ui;
+    defer context.UI = old;
+    writeThemes(ui);
+    writeDocks(ui);
+
+    lines: [..] string;
+    lines.Allocator = ui.Frame;
+    slot: s64 = 0;
+    for true {
+        k, _, found := Table.nextEntry(ui.Persist, *slot);
+        if !found  break;
+        arrayAdd(*lines, k);
+        i := lines.Count - 1;
+        for i > 0 && Str.compare(lines[i - 1], k) > 0 {
+            lines[i] = lines[i - 1];
+            i -= 1;
+        }
+        lines[i] = k;
+    }
+    b: StringBuilder;
+    builderInit(*b, 1024, ui.Frame);
+    section := "";
+    for lines {
+        head, key, _ := Str.cut(it, "\n");
+        if head != section {
+            INI.writeSection(*b, head);
+            section = head;
+        }
+        value, _ := Table.get(ui.Persist, it);
+        INI.writePair(*b, key, value);
+    }
+    builderAppend(*b, SETTINGS_END);
+    builderAppend(*b, "\n");
+    ui.SettingsDirty = false;
+    ui.SettingsTimer = 0;
+    return builderToString(*b, allocator);
+}
+
+// Merges a text of uiSettingsText into the settings. False when the end is missing.
+uiReadSettings :: (ui: *UIContext, text: string) -> bool {
+    old := context.UI;
+    context.UI = ui;
+    defer context.UI = old;
+    for INI.entries(text, ui.Frame)  if it.Error == .None  setSetting(it.Section, it.Key, it.Value);
+    readThemes(ui);
+    readDocks(ui);
+    ui.SettingsDirty = false;
+    return Str.endsWith(Str.trimSpace(text), SETTINGS_END);
+}
+
+// Writes the text next to the file first, so one complete file is there at any time.
+uiSaveSettings :: ($FS: #interface "FileSystem", ui: *UIContext, path: string) -> bool {
+    text := uiSettingsText(ui, ui.Frame);
+    copy := aprint(ui.Frame, "%.tmp", path);
+    if FS.writeEntireFile(copy, cast([] u8) text) != .None  return false;
+    if FS.writeEntireFile(path, cast([] u8) text) != .None  return false;
+    FS.remove(copy);
+    return true;
+}
+
+uiLoadSettings :: ($FS: #interface "FileSystem", ui: *UIContext, path: string) -> bool {
+    data, err := FS.readEntireFile(path, ui.Frame);
+    text := cast(string) data;
+    if err != .None || !Str.contains(text, SETTINGS_END) {
+        // The last save stopped in the middle.
+        spare, spareErr := FS.readEntireFile(aprint(ui.Frame, "%.tmp", path), ui.Frame);
+        if spareErr == .None && Str.contains(cast(string) spare, SETTINGS_END)  text = cast(string) spare;
+        else if err != .None  return false;
+    }
+    uiReadSettings(ui, text);
+    return true;
+}
+
+stepSettings :: (ui: *UIContext) {
+    syncScroll(ui.Root);
+    if ui.SettingsDirty  ui.SettingsTimer += max(0.0, ui.FrameTime);
+}
+
+// The name of a node in the settings. It is stable when the node and its parents have a Key.
+nodeName :: (n: *Node) -> string { return fprint("n%", n.ID); }
+
+// "r g b a" with 0..1 values.
+colorText :: (c: Color) -> string {
+    return fprint("% % % %", numberText(cast(f64) c.R, 4), numberText(cast(f64) c.G, 4), numberText(cast(f64) c.B, 4), numberText(cast(f64) c.A, 4));
+}
+
+parseColor :: (text: string) -> Color, bool {
+    v := [4] f32.[0, 0, 0, 1];
+    count := 0;
+    for Str.split(Str.trimSpace(text), " ") {
+        n, ok := parseNumber(it);
+        if !ok || count == 4  return .{}, false;
+        v[count] = cast(f32) n;
+        count += 1;
+    }
+    return .{ v[0], v[1], v[2], v[3] }, count >= 3;
+}
+
+#scope_file
+
+settingKey :: (section: string, key: string) -> string { return fprint("%\n%", section, key); }
+
+// The scroll offsets of the nodes with .Persist.
+syncScroll :: (n: *Node) {
+    if n.Flags & .Persist != 0 && (canScroll(n, 0) || canScroll(n, 1)) {
+        name := nodeName(n);
+        st := nodeState(n, ScrollRestore);
+        if !st.Done {
+            saved, ok := settingVec("scroll", name);
+            if ok  n.Scroll = saved;
+            st.Done = true;
+        } else if n.Scroll[0] != st.Last[0] || n.Scroll[1] != st.Last[1] {
+            setSettingVec("scroll", name, n.Scroll);
+        }
+        st.Last = n.Scroll;
+    }
+    for children(n)  syncScroll(it);
+}
+
+ScrollRestore :: struct { Done: bool; Last: Vec2; }
+
+writeThemes :: (ui: *UIContext) {
+    if ui.Theme.Name.Count > 0  setSetting("ui", "theme", ui.Theme.Name);
+    for * theme: ui.Themes {
+        if theme.Name == "Dark" || theme.Name == "Light" || theme.Name == "Contrast"  continue;
+        section := fprint("theme.%", theme.Name);
+        setSettingBool(section, "Dark", theme.Dark);
+        for THEME_COLORS  setSetting(section, it.Name, colorText(themeColor(theme, it.Name).*));
+    }
+}
+
+readThemes :: (ui: *UIContext) {
+    names: [..] string;
+    names.Allocator = ui.Frame;
+    slot: s64 = 0;
+    for true {
+        k, _, found := Table.nextEntry(ui.Persist, *slot);
+        if !found  break;
+        head, key, _ := Str.cut(k, "\n");
+        if Str.startsWith(head, "theme.") && key == "Dark"  arrayAdd(*names, head);
+    }
+    for names {
+        theme := DARK_THEME;
+        theme.Name = it[6..<it.Count];
+        dark, _ := settingBool(it, "Dark");
+        theme.Dark = dark;
+        for c: THEME_COLORS {
+            text, _ := setting(it, c.Name);
+            color, ok := parseColor(text);
+            if ok  themeColor(*theme, c.Name).* = color;
+        }
+        uiRegisterTheme(ui, theme);
+    }
+    name, ok := setting("ui", "theme");
+    if ok  uiSetThemeName(ui, name);
+}

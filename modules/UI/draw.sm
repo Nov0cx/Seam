@@ -1,0 +1,423 @@
+// UI: draw.sm (zlib license, see LICENSE-ZLIB).
+//
+// The draw list: flat commands in paint order, in pixels. A node paints its shadow, background,
+// texture, the paint ops under its text, the text, its children, the paint ops over them and its
+// border. `Batch` (batch.sm) turns the list into vertices for a GPU.
+
+DrawKind :: enum u8 {
+    Rect;           // Color or Gradient, Radius
+    Border;         // Width, Color, Radius
+    Shadow;         // Rect of the caster with the spread, Blur, Inset
+    Text;           // one run: Font, FontSize, Spacing, Baseline
+    Image;          // Texture, UV, Color as tint, Radius
+    Line;           // Points, Thickness: a polyline
+    Poly;           // Points: a convex polygon
+    ClipPush;       // Rect is already cut by the clips around it
+    ClipPop;
+    Custom;         // Draw
+}
+
+CustomDrawProc :: #type (cmd: *DrawCmd, userData: *void);
+
+DrawCmd :: struct {
+    Kind:        DrawKind;
+    Inset:       bool;
+    Closed:      bool;          // Line: the last point goes to the first
+    RightToLeft: bool;          // Text: the shaper takes the run as right-to-left
+    Rect:        Rect;
+    Color:       Color;
+    Gradient:    Gradient;
+    Radius:      Corners;
+    Width:       Edges;
+    Blur:        f32;
+    Thickness:   f32;
+    FontSize:    f32;
+    Spacing:     f32;
+    Baseline:    f32;           // y
+    Font:        FontID;
+    Text:        string;        // in the frame arena: valid until the next uiBegin
+    Texture:     TextureID;
+    UV:          Rect;
+    Points:      [] Vec2;
+    Node:        *Node;
+    Draw:        CustomDrawProc;
+    UserData:    *void;
+}
+
+// A shape that the user code adds to a node, in units from the top left corner of the node.
+PaintOp :: struct {
+    Next: *PaintOp;
+    Over: bool;                 // over the children, else under the text
+    Cmd:  DrawCmd;
+}
+
+PaintEntry :: struct { Node: *Node; }
+
+// The root of a subtree with its own place in the paint order.
+FloatEntry :: struct { Node: *Node; Z: s16; Alpha: f32; }
+
+// The paint procedures add to the current node, or to `n`.
+paintRect :: (r: Rect, color: Color, radius: f32 = 0, over: bool = false, n: *Node = null) {
+    addPaintOp(.{ Kind = .Rect, Rect = r, Color = color, Radius = cornersAll(radius) }, over, n);
+}
+
+paintGradient :: (r: Rect, gradient: Gradient, radius: f32 = 0, over: bool = false, n: *Node = null) {
+    g := gradient;
+    g.Stops = frameSlice(g.Stops);
+    addPaintOp(.{ Kind = .Rect, Rect = r, Gradient = g, Color = rgba(1, 1, 1), Radius = cornersAll(radius) }, over, n);
+}
+
+paintBorder :: (r: Rect, color: Color, width: f32 = 1, radius: f32 = 0, over: bool = true, n: *Node = null) {
+    addPaintOp(.{ Kind = .Border, Rect = r, Color = color, Width = edgesAll(width), Radius = cornersAll(radius) }, over, n);
+}
+
+paintLine :: (x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color, over: bool = true, n: *Node = null) {
+    paintPath([2] Vec2.[.{ x0, y0 }, .{ x1, y1 }], width, color, false, over, n);
+}
+
+paintPath :: (points: [] Vec2, width: f32, color: Color, closed: bool = false, over: bool = true, n: *Node = null) {
+    if points.Count < 2  return;
+    addPaintOp(.{ Kind = .Line, Points = frameSlice(points), Thickness = width, Color = color, Closed = closed }, over, n);
+}
+
+// A cubic Bezier curve.
+paintCurve :: (a: Vec2, b: Vec2, c: Vec2, d: Vec2, width: f32, color: Color, over: bool = true, n: *Node = null) {
+    COUNT :: 24;
+    points: [COUNT + 1] Vec2;
+    for i: 0..=COUNT  points[i] = bezierAt(a, b, c, d, cast(f32) i / COUNT);
+    paintPath(points, width, color, false, over, n);
+}
+
+bezierAt :: (a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: f32) -> Vec2 {
+    u := 1 - t;
+    k := [4] f32.[u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+    return .{ a[0] * k[0] + b[0] * k[1] + c[0] * k[2] + d[0] * k[3], a[1] * k[0] + b[1] * k[1] + c[1] * k[2] + d[1] * k[3] };
+}
+
+// A convex polygon.
+paintPoly :: (points: [] Vec2, color: Color, over: bool = false, n: *Node = null) {
+    if points.Count < 3  return;
+    addPaintOp(.{ Kind = .Poly, Points = frameSlice(points), Color = color }, over, n);
+}
+
+paintCircle :: (x: f32, y: f32, radius: f32, color: Color, over: bool = false, n: *Node = null) {
+    paintRect(xywh(x - radius, y - radius, 2 * radius, 2 * radius), color, radius, over, n);
+}
+
+// A part of a ring from angle `a0` to `a1` in radians.
+paintArc :: (x: f32, y: f32, inner: f32, outer: f32, a0: f32, a1: f32, color: Color, over: bool = false, n: *Node = null) {
+    steps := max(cast(s64) 1, cast(s64) ceil(abs(a1 - a0) / 0.2));
+    for i: 0..<steps {
+        p := a0 + (a1 - a0) * cast(f32) i / cast(f32) steps;
+        q := a0 + (a1 - a0) * cast(f32) (i + 1) / cast(f32) steps;
+        ps, pc := sinCos(p);
+        qs, qc := sinCos(q);
+        paintPoly([4] Vec2.[.{ x + pc * inner, y + ps * inner }, .{ x + pc * outer, y + ps * outer },
+                        .{ x + qc * outer, y + qs * outer }, .{ x + qc * inner, y + qs * inner }], color, over, n);
+    }
+}
+
+// One line of text with its top left corner at x, y. The size and the font come from the node when
+// they are 0.
+paintText :: (x: f32, y: f32, text: string, color: Color, size: f32 = 0, font: FontID = 0, over: bool = true, n: *Node = null) {
+    if text.Count == 0  return;
+    addPaintOp(.{ Kind = .Text, Rect = xywh(x, y, 0, 0), Text = frameString(text), Color = color, FontSize = size, Font = font }, over, n);
+}
+
+paintImage :: (r: Rect, texture: TextureID, uv: Rect = .{}, tint: Color = .{}, over: bool = false, n: *Node = null) {
+    addPaintOp(.{ Kind = .Image, Rect = r, Texture = texture, UV = uv, Color = ifx tint.A > 0 then tint else rgba(1, 1, 1) }, over, n);
+}
+
+// `draw` runs while the renderer goes through the list. cmd.Rect is the node in pixels.
+paintCustom :: (draw: CustomDrawProc, userData: *void = null, over: bool = false, n: *Node = null) {
+    addPaintOp(.{ Kind = .Custom, Draw = draw, UserData = userData }, over, n);
+}
+
+// Paint order
+
+buildPaintOrder :: (ui: *UIContext) {
+    ui.Order.Count = 0;
+    ui.Floats.Count = 0;
+    gatherFloats(ui, ui.Root, 0);
+    sortFloats(ui);
+    walkPaint(ui, ui.Root, viewRect(ui, ui.Root), 1, null);
+    for * ui.Floats  walkPaint(ui, it.Node, viewRect(ui, it.Node), it.Alpha, null);
+}
+
+// The commands of the last pass, for the main window and for each detached window.
+emitFrame :: (ui: *UIContext) {
+    emitView(ui, null, *ui.Draw);
+    for ui.Views {
+        list: [..] DrawCmd;
+        list.Allocator = ui.Frame;
+        emitView(ui, it, *list);
+        it.Draw = list;
+    }
+    ui.DrawCount = ui.Draw.Count;
+    if ui.Debug  drawDebug(ui);
+}
+
+pushDraw :: (list: *[..] DrawCmd, cmd: DrawCmd) {
+    if list.*.Count == list.*.Allocated  arrayReserve(list, max(cast(s64) 128, list.*.Count * 2));
+    arrayAdd(list, cmd);
+}
+
+#scope_file
+
+addPaintOp :: (cmd: DrawCmd, over: bool, node: *Node) {
+    ui := context.UI;
+    n := ifx node != null then node else ui.Current;
+    p := cast(*PaintOp) alloc(sizeOf(PaintOp), alignOf(PaintOp), ui.Frame);
+    p.Cmd = cmd;
+    p.Over = over;
+    if n.PaintTail != null  n.PaintTail.Next = p;
+    else                    n.PaintHead = p;
+    n.PaintTail = p;
+}
+
+// Nodes that leave the paint order of their parent: floating nodes, and the roots of other windows.
+leavesOrder :: (n: *Node) -> bool #force_inline {
+    return n.Flags & .Floating != 0 || (n.Parent != null && n.View != n.Parent.View);
+}
+
+gatherFloats :: (ui: *UIContext, n: *Node, z: s16) {
+    for children(n) {
+        inner := z;
+        if leavesOrder(it) {
+            inner = max(z, it.Computed.Z);
+            shown: f32 = 1;
+            p := it.Parent;
+            for p != null {
+                if p.Computed.Opacity.Set  shown *= p.Computed.Opacity.Value;
+                p = p.Parent;
+            }
+            arrayAdd(*ui.Floats, .{ it, inner, shown });
+        }
+        gatherFloats(ui, it, inner);
+    }
+}
+
+sortFloats :: (ui: *UIContext) {
+    f := ui.Floats;
+    for i: 1..<f.Count {
+        x := f[i];
+        j := i;
+        for j > 0 && f[j - 1].Z > x.Z {
+            f[j] = f[j - 1];
+            j -= 1;
+        }
+        f[j] = x;
+    }
+}
+
+// The children in paint order: by Z, then by position in the tree.
+paintChildren :: (ui: *UIContext, n: *Node) -> [] *Node {
+    out: [..] *Node;
+    out.Allocator = ui.Frame;
+    for children(n) {
+        if leavesOrder(it)  continue;
+        arrayAdd(*out, it);
+        j := out.Count - 1;
+        for j > 0 && out[j - 1].Computed.Z > it.Computed.Z {
+            out[j] = out[j - 1];
+            j -= 1;
+        }
+        out[j] = it;
+    }
+    return out;
+}
+
+// Without `out` it fills ui.Order for the hit tests, else it writes the commands.
+walkPaint :: (ui: *UIContext, n: *Node, clip: Rect, shown: f32, out: *[..] DrawCmd) {
+    a := shown;
+    if n.Computed.Opacity.Set  a *= clamp(n.Computed.Opacity.Value, 0.0, 1.0);
+    if out == null {
+        n.ClipRect = clip;
+        if n.Flags & .PassThrough != 0  return;
+        arrayAdd(*ui.Order, .{ n });
+    } else if a <= 0 {
+        return;
+    }
+
+    c := *n.Computed;
+    inner := clip;
+    clips := c.OverflowX != .Visible || c.OverflowY != .Visible;
+    if clips {
+        w := c.BorderWidth;
+        z := n.Zoom;
+        r := xywh(n.Rect.Pos[0] + w.Left * z, n.Rect.Pos[1] + w.Top * z, n.Rect.Size[0] - (w.Left + w.Right) * z, n.Rect.Size[1] - (w.Top + w.Bottom) * z);
+        if c.OverflowX == .Visible { r.Pos[0] = clip.Pos[0]; r.Size[0] = clip.Size[0]; }
+        if c.OverflowY == .Visible { r.Pos[1] = clip.Pos[1]; r.Size[1] = clip.Size[1]; }
+        inner = rectIntersect(clip, r);
+    }
+    seen := out != null && !rectEmpty(rectIntersect(rectGrow(n.Rect, paintReach(n)), clip));
+    if seen  emitBack(n, a, out);
+    if clips && rectEmpty(inner)  return;
+
+    pushed := clips && out != null && (n.First != null || n.PaintHead != null || n.Text.Count > 0);
+    if pushed  pushDraw(out, .{ Kind = .ClipPush, Rect = inner, Radius = scaleCorners(c.Radius, n.Zoom), Node = n });
+    if seen {
+        emitOps(ui, n, a, false, out);
+        if n.Text.Count > 0  emitText(ui, n, a, out);
+    }
+    for paintChildren(ui, n)  walkPaint(ui, it, inner, a, out);
+    if seen    emitOps(ui, n, a, true, out);
+    if pushed  pushDraw(out, .{ Kind = .ClipPop, Node = n });
+    if seen {
+        w := c.BorderWidth;
+        if c.BorderColor.A > 0 && (w.Left > 0 || w.Top > 0 || w.Right > 0 || w.Bottom > 0) {
+            z := n.Zoom;
+            pushDraw(out, .{
+                Kind = .Border, Rect = n.Rect, Color = fade(c.BorderColor, a), Radius = scaleCorners(c.Radius, z),
+                Width = .{ w.Left * z, w.Top * z, w.Right * z, w.Bottom * z }, Node = n
+            });
+        }
+    }
+}
+
+emitView :: (ui: *UIContext, view: *View, out: *[..] DrawCmd) {
+    if view == null  walkPaint(ui, ui.Root, viewRect(ui, ui.Root), 1, out);
+    for * ui.Floats  if it.Node.View == view  walkPaint(ui, it.Node, viewRect(ui, it.Node), it.Alpha, out);
+}
+
+// How far a node can paint outside its rectangle.
+paintReach :: (n: *Node) -> f32 {
+    if n.PaintHead != null  return 1e6;
+    s := *n.Computed.Shadow;
+    if s.Color.A <= 0  return 0;
+    return (s.Blur + s.Spread + max(abs(s.Offset[0]), abs(s.Offset[1]))) * n.Zoom;
+}
+
+scaleCorners :: (c: Corners, z: f32) -> Corners #force_inline {
+    return .{ c.TopLeft * z, c.TopRight * z, c.BottomRight * z, c.BottomLeft * z };
+}
+
+emitBack :: (n: *Node, a: f32, out: *[..] DrawCmd) {
+    c := *n.Computed;
+    z := n.Zoom;
+    radius := scaleCorners(c.Radius, z);
+    s := c.Shadow;
+    if s.Color.A > 0 && !s.Inset  emitShadow(n, radius, a, out);
+    if c.BgGradient.Kind != .None {
+        g := c.BgGradient;
+        g.Stops = fadeStops(g.Stops, a);
+        pushDraw(out, .{ Kind = .Rect, Rect = n.Rect, Color = rgba(1, 1, 1, a), Gradient = g, Radius = radius, Node = n });
+    } else if c.Bg.A > 0 {
+        pushDraw(out, .{ Kind = .Rect, Rect = n.Rect, Color = fade(c.Bg, a), Radius = radius, Node = n });
+    }
+    if n.Texture != 0 {
+        tint := ifx n.Tint.A > 0 then n.Tint else rgba(1, 1, 1);
+        pushDraw(out, .{ Kind = .Image, Rect = contentRect(n), Texture = n.Texture, UV = fullUV(n.UV), Color = fade(tint, a), Radius = radius, Node = n });
+    }
+    if s.Color.A > 0 && s.Inset  emitShadow(n, radius, a, out);
+}
+
+emitShadow :: (n: *Node, radius: Corners, a: f32, out: *[..] DrawCmd) {
+    s := n.Computed.Shadow;
+    z := n.Zoom;
+    spread := ifx s.Inset then 0.0 else s.Spread * z;
+    r := rectGrow(n.Rect, spread);
+    if !s.Inset  r.Pos = .{ r.Pos[0] + s.Offset[0] * z, r.Pos[1] + s.Offset[1] * z };
+    pushDraw(out, .{ Kind = .Shadow, Rect = r, Color = fade(s.Color, a), Radius = radius, Blur = s.Blur * z, Inset = s.Inset, Node = n });
+}
+
+fadeStops :: (stops: [] GradientStop, a: f32) -> [] GradientStop {
+    if a >= 1  return stops;
+    out := frameSlice(stops);
+    for * out  it.Color = fade(it.Color, a);
+    return out;
+}
+
+fullUV :: (uv: Rect) -> Rect { return ifx rectEmpty(uv) then xywh(0, 0, 1, 1) else uv; }
+
+emitOps :: (ui: *UIContext, n: *Node, a: f32, over: bool, out: *[..] DrawCmd) {
+    z := n.Zoom;
+    ox := n.Rect.Pos[0];
+    oy := n.Rect.Pos[1];
+    p := n.PaintHead;
+    for p != null {
+        op := p;
+        p = p.Next;
+        if op.Over != over  continue;
+        cmd := op.Cmd;
+        cmd.Node = n;
+        cmd.Rect = xywh(ox + cmd.Rect.Pos[0] * z, oy + cmd.Rect.Pos[1] * z, cmd.Rect.Size[0] * z, cmd.Rect.Size[1] * z);
+        cmd.Color = fade(cmd.Color, a);
+        cmd.Radius = scaleCorners(cmd.Radius, z);
+        cmd.Width = .{ cmd.Width.Left * z, cmd.Width.Top * z, cmd.Width.Right * z, cmd.Width.Bottom * z };
+        cmd.Thickness *= z;
+        if cmd.Kind == {
+            case .Rect;
+                if cmd.Gradient.Kind != .None  cmd.Gradient.Stops = fadeStops(cmd.Gradient.Stops, a);
+                else if cmd.Color.A <= 0       continue;
+            case .Image;
+                cmd.UV = fullUV(cmd.UV);
+            case .Custom;
+                cmd.Rect = n.Rect;
+            case .Text;
+                size := ifx cmd.FontSize > 0 then cmd.FontSize else n.Computed.FontSize;
+                if ui.Config.TextScale > 0  size *= ui.Config.TextScale;
+                font := ifx cmd.Font != 0 then cmd.Font else n.Computed.Font;
+                style := TextStyle.{ Font = font, Size = size * z, Wrap = .None };
+                e := textLayout(cmd.Text, style, 0);
+                noSpans: [] TextSpan;
+                for line, i: e.Lines  emitLine(cmd.Text, noSpans, style, e, line, cmd.Rect.Pos[0], cmd.Rect.Pos[1] + cast(f32) i * e.LineH, 0, cmd.Color, n, out);
+                continue;
+            case;
+        }
+        if cmd.Points.Count > 0 {
+            points := newArray(cmd.Points.Count, Vec2, ui.Frame);
+            for q, i: cmd.Points  points[i] = .{ ox + q[0] * z, oy + q[1] * z };
+            cmd.Points = points;
+        }
+        pushDraw(out, cmd);
+    }
+}
+
+emitText :: (ui: *UIContext, n: *Node, a: f32, out: *[..] DrawCmd) {
+    c := *n.Computed;
+    style := nodeTextStyle(n);
+    area := contentRect(n);
+    e := textLayout(n.Text, style, ifx area.Size[0] > 0 then area.Size[0] else 1.0);
+    y := area.Pos[1] - n.Scroll[1];
+    if c.TextAlignV == .Center    y += (area.Size[1] - e.Height) * 0.5;
+    else if c.TextAlignV == .End  y += area.Size[1] - e.Height;
+    align := c.TextAlign;
+    if ui.Config.RightToLeft {
+        if align == .End                          align = .Start;
+        else if align == .Auto || align == .Start align = .End;
+    }
+    color := fade(c.Color, a);
+    for line, i: e.Lines {
+        x := area.Pos[0] - n.Scroll[0];
+        extra: f32 = 0;
+        slack := area.Size[0] - line.Width;
+        if align == .Center     x += slack * 0.5;
+        else if align == .End   x += slack;
+        else if align == .Justify && !line.Last && slack > 0 {
+            gaps := Str.countOf(n.Text[line.Start..<line.End], " ");
+            if gaps > 0  extra = slack / cast(f32) gaps;
+        }
+        emitLine(n.Text, n.Spans, style, e, line, x, y + cast(f32) i * e.LineH, extra, color, n, out);
+    }
+}
+
+emitLine :: (text: string, spans: [] TextSpan, style: TextStyle, e: *TextEntry, line: TextLine, x: f32, y: f32, extra: f32, color: Color, n: *Node, out: *[..] DrawCmd) {
+    baseline := round(y + e.Baseline);
+    for lineRuns(text, spans, style, line, extra) {
+        part := text[it.Start..<it.End];
+        if part.Count == 1 && (part[0] == 9 || part[0] == 32)  continue;
+        shade := ifx it.Color.A > 0 then fade(it.Color, color.A) else color;
+        pushDraw(out, .{
+            Kind = .Text, Rect = xywh(x + it.X, y, it.Width, e.LineH), Color = shade, Text = part, Font = it.Font,
+            FontSize = style.Size, Spacing = style.Spacing, Baseline = baseline, RightToLeft = it.RightToLeft, Node = n
+        });
+    }
+    if line.Cut {
+        w := runWidth(style.Font, style.Size, ELLIPSIS, style.Spacing);
+        pushDraw(out, .{
+            Kind = .Text, Rect = xywh(x + line.Width - w, y, w, e.LineH), Color = color, Text = ELLIPSIS, Font = style.Font,
+            FontSize = style.Size, Spacing = style.Spacing, Baseline = baseline, Node = n
+        });
+    }
+}
