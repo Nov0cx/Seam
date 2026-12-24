@@ -609,6 +609,29 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 - [ ] Agent reference (`md` / `llms.txt`): compact single-file guide with syntax tables, type and interface rules, standard library signatures, and differences from Jai, Odin and C, with checked snippets
 - [ ] Build ecosystem
 
+### Linux binary compatibility
+
+Linux binaries that link against the host `glibc` fail on distributions with an older `glibc`. Static linking of `glibc` or `musl` breaks `dlopen` of system libraries (Vulkan, Wayland, X11, audio, `#plugin`). Seam separates standalone binaries from system-integrated binaries and links `glibc` against an old baseline ABI (relaxation approach, without runtime containers).
+
+- [ ] Linker defaults in `compiler/platforms/linux/linux.sm` and `compiler/modules/Link/`:
+  - [ ] Pass `-static-libgcc` and `-Wl,--as-needed` so executables do not depend on `libgcc_s.so.1` or unused shared libraries
+  - [ ] Move baseline math helpers (`floor`, `ceil`, `trunc`, `round`) into `Runtime` on Linux as on Windows so programs without math calls do not link `libm.so.6` (`GLIBC_2.29` symbols)
+  - [ ] Check `readelf -V` on `seam` and example executables in CI to catch unintended `GLIBC_2.3x` symbol requirements
+- [ ] Two Linux linking modes:
+  - [ ] Standalone (`NoCRuntime`): direct syscalls (`Syscall`) and the native heap (`modules/Heap`) with no `libc` and no dynamic linker, for programs with no `#foreign` C libraries and no `#plugin` / `dlopen` (depends on the Linux `libc`-free mode in Stage F)
+  - [ ] System-integrated: dynamically link `libc.so.6` against an old baseline `glibc` ABI for programs that use `dlopen`, `Window`, `Vulkan`, `#plugin` or `#foreign` C libraries; statically link non-system `#library` archives and load system libraries via `dlopen`
+- [ ] Target `glibc` baseline without a host chroot:
+  - [ ] Add `Sysroot` and baseline `GlibcVersion` options to `Target` / `BuildOptions` and pass `--sysroot` in `Link`
+  - [ ] Ship minimal ELF ABI stub libraries (or version scripts) for a baseline `glibc` (for example `2.17` or `2.28`) so `seam build` on any Linux host binds symbols such as `dlopen`, `dlsym` and `pthread_create` to pre-2.34 versions instead of host `GLIBC_2.34+`
+  - [ ] In Stage E's own ELF linker, embed the baseline `glibc` symbol-version table directly so cross-distro Linux builds need no external sysroot or `clang`
+- [ ] Minimize `glibc` symbol exposure in standard modules:
+  - [ ] Use `Syscall` in Linux `OSMemory`, `FileSystem`, `Clock`, `Random`, `Net` and `Process` instead of newer `glibc` wrappers (`getrandom`, `statx`, `close_range`, versioned `fstat`)
+  - [ ] Restrict `glibc` calls in standard modules to operations that coordinate with the dynamic linker or C libraries (`dlopen` / `dlsym`, `pthread` TLS/threads for C interop, `HEAP_PLATFORM`)
+  - [ ] Keep the rule that all hardware and desktop APIs (`Vulkan`, `Window`, audio, GPU drivers) load through `dlopen` rather than direct linking
+- [ ] Linux release packages (`.github/workflows/ci.yml`):
+  - [ ] Build `seam-linux-x64.tar.gz` in an older Linux base container (for example Debian 11/12 or Ubuntu 22.04 with LLVM 23) or with the baseline `glibc` sysroot/stubs instead of directly on `ubuntu-24.04` (`glibc 2.39`), with `libffi` and `libgcc` statically linked
+  - [ ] After Stage E replaces LLVM and `libffi`, ship the Linux `seam` compiler as a standalone `libc`-free binary
+
 ## Ports: ARM64 and macOS
 
 Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. The LLVM backend covers all of them first. The Seam backend starts with x86-64 in stage E and adds ARM64 and other targets later.
