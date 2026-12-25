@@ -173,6 +173,19 @@ hashBytes :: (h: u64, data: [] u8) -> u64 {
     return h;
 }
 
+FILE_HASH_BLOCK :: 256 * KiB;
+
+// A hash of the contents of the file at path, for large files: four lanes of 8 bytes with the rounds
+// of xxHash64. False when the file cannot be read.
+hashFile :: (path: string) -> u64, bool {
+    result: u64;
+    ok := false;
+    withTempMark {
+        result, ok = hashFileTemp(path);
+    }
+    return result, ok;
+}
+
 hex :: (v: u64, allocator: Allocator) -> string {
     digits := "0123456789abcdef";
     buf := newArray(16, u8, allocator);
@@ -194,6 +207,53 @@ moveFile :: (from: string, to: string) -> bool {
 }
 
 #scope_file
+
+hashRound :: (state: u64, v: u64) -> u64 #force_inline {
+    x := state + v * 0xC2B2_AE3D_27D4_EB4F;
+    x = (x << 31) | (x >> 33);
+    return x * 0x9E37_79B1_85EB_CA87;
+}
+
+hashFileTemp :: (path: string) -> u64, bool {
+    f, err := OSFS.open(path, .Read, TEMP);
+    if err != .None  return 0, false;
+    defer OSFS.close(f);
+    block := newArray(FILE_HASH_BLOCK, u8, TEMP);
+    a: u64 = 1;
+    b: u64 = 2;
+    c: u64 = 3;
+    d: u64 = 4;
+    size: s64 = 0;
+    for true {
+        // Only the last block is not full.
+        count: s64 = 0;
+        for count < block.Count {
+            n, readErr := OSFS.read(f, block[count..<block.Count]);
+            if readErr != .None  return 0, false;
+            if n == 0  break;
+            count += n;
+        }
+        size += count;
+        // The last lanes end with zeros; the size is part of the hash.
+        padded := (count + 31) & ~31;
+        for i: count..<padded  block[i] = 0;
+        p   := cast(*u64) block.Data;
+        end := p + padded / 8;
+        for p < end {
+            a = hashRound(a, p[0]);
+            b = hashRound(b, p[1]);
+            c = hashRound(c, p[2]);
+            d = hashRound(d, p[3]);
+            p += 4;
+        }
+        if count < block.Count  break;
+    }
+    h := hashRound(cast(u64) size, a);
+    h = hashRound(h, b);
+    h = hashRound(h, c);
+    h = hashRound(h, d);
+    return h ^ (h >> 32), true;
+}
 
 OPT_O0 :: "-O0";
 OPT_O2 :: "-O2";
