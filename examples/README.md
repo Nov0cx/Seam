@@ -122,7 +122,8 @@ seam build examples/10_build/Build.sm - test
 | `calling_c.sm` | `#foreign`, `#system_library`, C strings, `#c_variadic` |
 | `callbacks.sm` | `#c_call`, `qsort`, `push_context` in a callback |
 | `c_structs.sm` | C layout, `#c_layout`, `#bits` |
-| `c_bindings.sm` | `CBindings`: parse C headers, transforms, `#insert #run`, platform dispatcher |
+| `c_bindings.sm`, `audio_api.h` | `CBindings`: load a C header at compile time with `#insert #run` |
+| `c_bindings_build.sm` | `CBindings` in `Build.sm`: CLI toggles (`regen`, `clang-pp`, `no-verify`), per-OS files, `#if OS` dispatcher, `clang` layout asserts |
 | `export_library.sm`, `stats_caller.c` | `#export` and `-build-mode dll` |
 
 ## 12_concurrency

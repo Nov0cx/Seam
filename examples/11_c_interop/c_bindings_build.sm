@@ -1,0 +1,96 @@
+// Build.sm workflow for CBindings: load audio_api.h and toggle generation
+// from the command line.
+//
+// Run from the repository root (arguments after "-" go to this metaprogram):
+//     seam build examples/11_c_interop/c_bindings_build.sm
+//         Generates bindings only when missing, then builds build/examples/c_bindings_app.
+//     seam build examples/11_c_interop/c_bindings_build.sm - regen
+//         Forces regeneration of per-OS binding files and the #if OS dispatcher.
+//     seam build examples/11_c_interop/c_bindings_build.sm - regen clang-pp
+//         Preprocesses audio_api.h with `clang -E` (PreprocessWithClang = true).
+//     seam build examples/11_c_interop/c_bindings_build.sm - regen no-verify
+//         Skips the clang sizeof/offsetof layout oracle (VerifyLayouts = false).
+//
+// Then run build/examples/c_bindings_app.
+
+#import "Core";
+#import "Compiler";
+CB :: #import "CBindings";
+
+#run build();
+
+build :: () #compile_time {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    args     := getBuildOptions().CompileTimeCommandLine;
+    regen    := hasArgument(args, "regen");
+    clangPP  := hasArgument(args, "clang-pp");
+    noVerify := hasArgument(args, "no-verify");
+
+    outDir := "build/examples/bindings";
+    spec := CB.BindingSpec.{
+        Header        = "examples/11_c_interop/audio_api.h",
+        OutDir        = outDir,
+        BaseName      = "audio",
+        Platforms     = CB.TargetOS.[.Windows, .Linux],
+        Parse         = .{
+            PreprocessWithClang = clangPP,
+            FromHeaders         = string.["audio_api.h"],
+        },
+        Include       = string.["audio_*", "AUDIO_*"],
+        Exclude       = string.["audio_internal_*"],
+        StripPrefixes = string.["audio_", "AUDIO_"],
+        EnumFlags     = string.["audio_flags"],
+        SeamNaming    = true,
+        Emit          = .{
+            DynamicLoader = true,
+            VerifyLayouts = !noVerify,
+        },
+    };
+
+    if regen || !CB.bindingsUpToDate(spec) {
+        print("generating bindings into % (clang-pp=%, verify=%)...\n",
+              outDir, clangPP, !noVerify);
+        ok := CB.generateBindings(spec);
+        assert(ok, "CBindings.generateBindings failed");
+    } else {
+        print("bindings in % are up to date (pass '- regen' to regenerate)\n", outDir);
+    }
+
+    // Build a consumer executable that loads the generated #if OS dispatcher.
+    w := compilerCreateWorkspace("c_bindings_app");
+    opts := getBuildOptions(w);
+    opts.OutputExecutableName = "c_bindings_app";
+    opts.OutputPath = "../../build/examples";  // relative to this file
+    setBuildOptions(opts, w);
+
+    compilerBeginIntercept(w);
+    addBuildString(#string END
+#import "Core";
+#load "../../build/examples/bindings/audio.sm";
+
+main :: () {
+    pkt := Packet.{ Tag = 7, Flags = 3, Channel = 2, Timestamp = 48000, SampleCount = 256 };
+    flags := Flags.FlagLoop | Flags.FlagStream;
+    print("c_bindings_app: packet size=%, offsetOf(Timestamp)=%, flags=%\n",
+          sizeOf(Packet), offsetOf(Packet, Timestamp), cast(u32) flags);
+    _ = pkt;
+}
+END, w);
+
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete {
+            failed := (cast(*MessageComplete) msg).Failed;
+            print("c_bindings_app %\n", ifx failed then "failed" else "written to build/examples");
+            break;
+        }
+    }
+    compilerEndIntercept(w);
+}
+
+hasArgument :: (args: [] string, name: string) -> bool #compile_time {
+    for args  if it == name  return true;
+    return false;
+}
