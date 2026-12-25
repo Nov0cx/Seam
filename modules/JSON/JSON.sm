@@ -1,0 +1,407 @@
+// JSON module: parser, writer, document tree, JSON Pointer, JSON Patch and struct mapping
+// (zlib license, see LICENSE-ZLIB).
+//
+// Standards: RFC 8259 (JSON), JSON5 and JSON with comments (ParseOptions.Syntax), RFC 6901 (JSON Pointer),
+// RFC 6902 (JSON Patch), RFC 7396 (JSON Merge Patch), RFC 8785 (canonical form).
+//
+//     JSON :: #import "JSON";
+//
+//     doc, err := JSON.parse(text);
+//     if err.Kind != .None  return;
+//     defer JSON.freeDocument(*doc);
+//
+//     name := JSON.getString(*doc.Root, "name", "none");
+//     for * JSON.elements(JSON.get(*doc.Root, "items"))  print("%\n", JSON.getF64(it, "price"));
+//
+// Structs, with the notes of reflect.sm:
+//
+//     config: Config;
+//     err := JSON.decode(text, *config, allocator = arenaAllocator(*arena));
+//     JSON.encode(*builder, config);
+//
+// Events without a tree:
+//
+//     for ev: JSON.events(text)  if ev.Kind == .Key  print("%\n", ev.Text);
+
+#import "Core";
+Str :: #import "Strings";
+HashMap :: #import "HashMap"(impl = "SwissSWAR");
+FileSystem :: #interface "FileSystem";
+
+#load "parser.sm";
+#load "write.sm";
+#load "patch.sm";
+#load "reflect.sm";
+
+Error :: enum u8 {
+    None;
+    UnexpectedEnd;
+    UnexpectedChar;
+    TrailingText;       // text after the value
+    InvalidNumber;
+    InvalidLiteral;
+    InvalidEscape;
+    InvalidUnicode;     // bad UTF-8 or half of a surrogate pair
+    ControlChar;        // a control character in a string
+    UnclosedComment;
+    DuplicateKey;
+    MaxDepthExceeded;
+    FileError;
+    TypeMismatch;       // decode: the value does not fit the type of the field
+    OutOfRange;         // decode: the number does not fit the type of the field
+    UnknownField;       // decode: the struct has no such field
+    MissingField;       // decode: a field with @jsonRequired is not in the object
+    UnsupportedType;    // decode and encode: a union, a procedure, ...
+}
+
+ParseError :: struct {
+    Kind:    Error;
+    Line:    s64;       // from 1
+    Column:  s64;       // in bytes, from 1
+    Offset:  s64;
+    Message: string;
+}
+
+// Additions to the JSON grammar.
+Syntax :: enum_flags u16 {
+    Comments;            // // and /* */
+    TrailingCommas;      // [1, 2,]
+    SingleQuotes;        // 'text'
+    UnquotedKeys;        // {name: 1}
+    ExtendedNumbers;     // 0xFF, +1, .5, 5., Infinity, NaN
+    ExtendedStrings;     // \x41, \v, \0, \ before a line end, and control characters except line ends
+    ExtendedWhitespace;  // vertical tab, form feed and Unicode spaces
+    JSONC :: Comments | TrailingCommas;
+    JSON5 :: Comments | TrailingCommas | SingleQuotes | UnquotedKeys | ExtendedNumbers | ExtendedStrings | ExtendedWhitespace;
+}
+
+ParseOptions :: struct {
+    Syntax:                Syntax;
+    MaxDepth:              s64 = 512;
+    RejectDuplicateKeys:   bool;  // default: keep all members; get returns the last one
+    ReplaceInvalidUnicode: bool;  // U+FFFD in place of an InvalidUnicode error
+}
+
+Kind :: enum u8 {
+    Null;
+    Bool;
+    Integer;  // a number without fraction and exponent that fits in s64
+    Float;    // each other number
+    String;
+    Array;
+    Object;
+}
+
+Number :: struct {
+    Integer: s64;     // for Kind.Integer
+    Float:   f64;     // for both kinds
+    Text:    string;  // the number in the source, so large numbers lose nothing. Empty when made by a program
+}
+
+Value :: struct {
+    Kind:   Kind;
+    Offset: s64;  // position in the source text
+    using Data: union {
+        Bool:    bool;
+        Number:  Number;
+        String:  string;
+        Items:   [..] Value;   // Array
+        Members: [..] Member;  // Object, in the order of the source
+    };
+}
+
+Member :: struct {
+    Key:   string;
+    Value: Value;
+}
+
+// Owns the memory of a tree.
+Document :: struct {
+    Root:      Value;
+    Arena:     *Arena;
+    Backing:   Allocator;
+    Allocator: Allocator;
+}
+
+// Parses one JSON value. Strings without escapes and numbers are slices of src, so src must stay valid
+// as long as the document. Free the document with freeDocument. On an error the document is empty.
+parse :: (src: string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError {
+    doc := createDocument(allocator);
+    err := parseInto(*doc, src, options);
+    return doc, err;
+}
+
+// Reads and parses a file. The document owns the text.
+parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError {
+    doc := createDocument(allocator);
+    data, fsErr := FS.readEntireFile(path, doc.Allocator);
+    if fsErr != .None {
+        freeDocument(*doc);
+        return .{}, .{ Kind = .FileError, Message = "cannot read the file" };
+    }
+    err := parseInto(*doc, cast(string) data, options);
+    return doc, err;
+}
+
+// Parses the first value of text and removes it from text. For JSON Lines and values one after the other:
+//
+//     rest := text;
+//     for true {
+//         doc, err, found := JSON.parseNext(*rest);
+//         if !found  break;                       // the end of the text, or an error
+//         defer JSON.freeDocument(*doc);
+//     }
+//
+// The position of an error is relative to text.
+parseNext :: (text: *string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError, found: bool {
+    p: Parser;
+    parserInit(*p, text.*, options);
+    if !skipSpace(*p) || p.Pos >= p.Text.Count  return .{}, p.Error, false;
+
+    doc := createDocument(allocator);
+    p.Allocator = doc.Allocator;
+    p.Stack.Allocator = doc.Allocator;
+    p.Multiple = true;
+    root, err := buildTree(*p, allocator);
+    if err.Kind != .None {
+        freeDocument(*doc);
+        return .{}, err, false;
+    }
+    doc.Root = root;
+    text.* = p.Text[p.Pos..<p.Text.Count];
+    return doc, .{}, true;
+}
+
+parseInto :: (doc: *Document, src: string, options: ParseOptions) -> ParseError {
+    p: Parser;
+    parserInit(*p, src, options, doc.Allocator);
+    root, err := buildTree(*p, doc.Backing);
+    if err.Kind != .None {
+        freeDocument(doc);
+        return err;
+    }
+    doc.Root = root;
+    return .{};
+}
+
+// An empty document (Root is null) for a tree that the program builds.
+createDocument :: (allocator := context.Allocator) -> Document {
+    arena := new(Arena, allocator);
+    arenaInit(arena, 16 * KiB, allocator);
+    return .{ Arena = arena, Backing = allocator, Allocator = arenaAllocator(arena) };
+}
+
+freeDocument :: (doc: *Document) {
+    if doc.Arena == null  return;
+    arenaFree(doc.Arena);
+    free(doc.Arena, sizeOf(Arena), doc.Backing);
+    doc.* = .{};
+}
+
+// Reading. A null pointer or a value of another kind gives the fallback, so calls can be nested:
+//     getF64(get(get(root, "camera"), "perspective"), "yfov", 1.0)
+
+// The member with this key, or null. When the key is there more than once, the last member.
+get :: (v: *Value, key: string) -> *Value {
+    if v == null || v.Kind != .Object  return null;
+    for < i: 0..<v.Members.Count {
+        if v.Members[i].Key == key  return *v.Members[i].Value;
+    }
+    return null;
+}
+
+// The element at index, or null.
+at :: (v: *Value, index: s64) -> *Value {
+    if v == null || v.Kind != .Array || index < 0 || index >= v.Items.Count  return null;
+    return *v.Items[index];
+}
+
+// The elements of an array; empty for each other kind.
+elements :: (v: *Value) -> [] Value {
+    if v == null || v.Kind != .Array  return .{};
+    return v.Items;
+}
+
+// The members of an object; empty for each other kind.
+members :: (v: *Value) -> [] Member {
+    if v == null || v.Kind != .Object  return .{};
+    return v.Members;
+}
+
+isNull :: (v: *Value) -> bool { return v == null || v.Kind == .Null; }
+
+asBool :: (v: *Value) -> value: bool, ok: bool {
+    if v == null || v.Kind != .Bool  return false, false;
+    return v.Bool, true;
+}
+
+// The value as an integer. A float such as 3.0 or 1e3 is an integer too when the conversion is exact.
+asS64 :: (v: *Value) -> value: s64, ok: bool {
+    if v == null  return 0, false;
+    if v.Kind == .Integer  return v.Number.Integer, true;
+    if v.Kind != .Float    return 0, false;
+    f := v.Number.Float;
+    if !(f >= -9223372036854775808.0 && f < 9223372036854775808.0)  return 0, false;
+    i := cast(s64) f;
+    return i, cast(f64) i == f;
+}
+
+asU64 :: (v: *Value) -> value: u64, ok: bool {
+    if v == null  return 0, false;
+    if v.Kind == .Integer  return cast(u64) v.Number.Integer, v.Number.Integer >= 0;
+    if v.Kind != .Float    return 0, false;
+    u, ok := Str.parseU64(v.Number.Text);
+    if ok  return u, true;
+    f := v.Number.Float;
+    if !(f >= 0.0 && f < 18446744073709551616.0)  return 0, false;
+    u = cast(u64) f;
+    return u, cast(f64) u == f;
+}
+
+asF64 :: (v: *Value) -> value: f64, ok: bool {
+    if v == null || (v.Kind != .Integer && v.Kind != .Float)  return 0.0, false;
+    return v.Number.Float, true;
+}
+
+asString :: (v: *Value) -> value: string, ok: bool {
+    if v == null || v.Kind != .String  return "", false;
+    return v.String, true;
+}
+
+getBool :: (v: *Value, key: string, fallback := false) -> bool {
+    r, ok := asBool(get(v, key));
+    return ifx ok then r else fallback;
+}
+
+getS64 :: (v: *Value, key: string, fallback: s64 = 0) -> s64 {
+    r, ok := asS64(get(v, key));
+    return ifx ok then r else fallback;
+}
+
+getF64 :: (v: *Value, key: string, fallback: f64 = 0) -> f64 {
+    r, ok := asF64(get(v, key));
+    return ifx ok then r else fallback;
+}
+
+getString :: (v: *Value, key: string, fallback := "") -> string {
+    r, ok := asString(get(v, key));
+    return ifx ok then r else fallback;
+}
+
+// Building. The tree refers to the strings that it is given: use a constant, or a copy in doc.Allocator.
+//
+//     doc := JSON.createDocument();
+//     doc.Root = JSON.makeObject();
+//     JSON.set(*doc, *doc.Root, "name", JSON.makeValue("seam"));
+//     list := JSON.set(*doc, *doc.Root, "sizes", JSON.makeArray());
+//     JSON.append(*doc, list, JSON.makeValue(64));
+
+makeObject :: () -> Value { return .{ Kind = .Object }; }
+makeArray  :: () -> Value { return .{ Kind = .Array }; }
+
+makeValue :: (b: bool) -> Value { return .{ Kind = .Bool, Bool = b }; }
+makeValue :: (i: s64) -> Value { return .{ Kind = .Integer, Number = .{ Integer = i, Float = cast(f64) i } }; }
+makeValue :: (f: f64) -> Value { return .{ Kind = .Float, Number = .{ Float = f } }; }
+makeValue :: (s: string) -> Value { return .{ Kind = .String, String = s }; }
+
+// Sets the member with this key, or adds it. Returns the value in the object, valid until a member is added or removed.
+set :: (doc: *Document, object: *Value, key: string, value: Value) -> *Value {
+    assert(object.Kind == .Object, "JSON.set: the value is not an object");
+    old := get(object, key);
+    if old != null {
+        old.* = value;
+        return old;
+    }
+    if object.Members.Allocated == 0  object.Members.Allocator = doc.Allocator;
+    arrayAdd(*object.Members, .{ Key = key, Value = value });
+    return *object.Members[object.Members.Count - 1].Value;
+}
+
+// Adds an element at the end. Returns the value in the array, valid until an element is added or removed.
+append :: (doc: *Document, array: *Value, value: Value) -> *Value {
+    return insert(doc, array, array.Items.Count, value);
+}
+
+// Adds an element before index.
+insert :: (doc: *Document, array: *Value, index: s64, value: Value) -> *Value {
+    assert(array.Kind == .Array, "JSON.insert: the value is not an array");
+    assert(index >= 0 && index <= array.Items.Count, "JSON.insert: index % is not in the array", index);
+    if array.Items.Allocated == 0  array.Items.Allocator = doc.Allocator;
+    added := value;
+    arrayAdd(*array.Items, added);
+    for < i: index + 1..<array.Items.Count  array.Items[i] = array.Items[i - 1];
+    array.Items[index] = added;
+    return *array.Items[index];
+}
+
+// Removes each member with this key. Returns false when there is none.
+remove :: (object: *Value, key: string) -> bool {
+    if object == null || object.Kind != .Object  return false;
+    n: s64 = 0;
+    for i: 0..<object.Members.Count {
+        if object.Members[i].Key == key  continue;
+        if n != i  object.Members[n] = object.Members[i];
+        n += 1;
+    }
+    found := n != object.Members.Count;
+    object.Members.Count = n;
+    return found;
+}
+
+// Removes the element at index. Returns false when there is none.
+removeAt :: (array: *Value, index: s64) -> bool {
+    if at(array, index) == null  return false;
+    for i: index..<array.Items.Count - 1  array.Items[i] = array.Items[i + 1];
+    array.Items.Count -= 1;
+    return true;
+}
+
+// A deep copy, with its strings, in allocator (usually the Allocator of a document).
+clone :: (v: *Value, allocator: Allocator) -> Value {
+    r := v.*;
+    if v.Kind == .String {
+        r.String = Str.clone(v.String, allocator);
+    } else if v.Kind == .Integer || v.Kind == .Float {
+        r.Number.Text = Str.clone(v.Number.Text, allocator);
+    } else if v.Kind == .Array {
+        items: [..] Value;
+        items.Allocator = allocator;
+        arrayReserve(*items, v.Items.Count);
+        for * v.Items  arrayAdd(*items, clone(it, allocator));
+        r.Items = items;
+    } else if v.Kind == .Object {
+        list: [..] Member;
+        list.Allocator = allocator;
+        arrayReserve(*list, v.Members.Count);
+        for * v.Members  arrayAdd(*list, .{ Key = Str.clone(it.Key, allocator), Value = clone(*it.Value, allocator) });
+        r.Members = list;
+    }
+    return r;
+}
+
+// Compares two trees. The order of members has no effect, and 1 equals 1.0.
+equal :: (a: *Value, b: *Value) -> bool {
+    if (a.Kind == .Integer || a.Kind == .Float) && (b.Kind == .Integer || b.Kind == .Float) {
+        if a.Kind == .Integer && b.Kind == .Integer  return a.Number.Integer == b.Number.Integer;
+        x, okX := asU64(a);
+        y, okY := asU64(b);
+        if okX && okY  return x == y;
+        return a.Number.Float == b.Number.Float;
+    }
+    if a.Kind != b.Kind      return false;
+    if a.Kind == .Bool       return a.Bool == b.Bool;
+    if a.Kind == .String     return a.String == b.String;
+    if a.Kind == .Array {
+        if a.Items.Count != b.Items.Count  return false;
+        for i: 0..<a.Items.Count  if !equal(*a.Items[i], *b.Items[i])  return false;
+    } else if a.Kind == .Object {
+        if a.Members.Count != b.Members.Count  return false;
+        for i: 0..<a.Members.Count {
+            m := *a.Members[i];
+            // Objects with the same order need no search.
+            other := ifx b.Members[i].Key == m.Key then *b.Members[i].Value else get(b, m.Key);
+            if other == null || !equal(*m.Value, other)  return false;
+        }
+    }
+    return true;
+}

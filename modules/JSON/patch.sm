@@ -1,0 +1,207 @@
+// JSON: patch.sm (zlib license, see LICENSE-ZLIB).
+//
+// JSON Pointer (RFC 6901), JSON Patch (RFC 6902) and JSON Merge Patch (RFC 7396).
+
+// The value at a JSON Pointer such as "/items/0/name", or null. An empty pointer gives v.
+pointer :: (v: *Value, path: string) -> *Value {
+    current := v;
+    rest := path;
+    for current != null && rest.Count > 0 {
+        if rest[0] != #char "/"  return null;
+        end := Str.indexOf(rest[1..<rest.Count], cast(u8) #char "/");
+        next := ifx end < 0 then rest.Count else end + 1;
+        current = step(current, rest[1..<next]);
+        rest = rest[next..<rest.Count];
+    }
+    return current;
+}
+
+// Appends one level to a JSON Pointer, with the escapes ~0 and ~1.
+pointerAppend :: (b: *StringBuilder, key: string) {
+    builderAppendByte(b, #char "/");
+    for i: 0..<key.Count {
+        if key[i] == #char "~"       builderAppend(b, "~0");
+        else if key[i] == #char "/"  builderAppend(b, "~1");
+        else                         builderAppendByte(b, key[i]);
+    }
+}
+
+PatchError :: enum u8 {
+    None;
+    InvalidPatch;   // not an array of operations, or an operation without a necessary member
+    PathNotFound;
+    TestFailed;
+    MoveIntoSelf;
+}
+
+// Applies a JSON Patch to the document. On an error the document has no change and index is the number of
+// the operation. The document keeps no reference to patch.
+applyPatch :: (doc: *Document, patch: *Value) -> err: PatchError, index: s64 {
+    if patch == null || patch.Kind != .Array  return .InvalidPatch, 0;
+    work := clone(*doc.Root, doc.Allocator);
+    for * patch.Items {
+        err := applyOperation(doc, *work, it);
+        if err != .None  return err, itIndex;
+    }
+    doc.Root = work;
+    return .None, 0;
+}
+
+// Applies a JSON Merge Patch to a value of the document: null removes a member, each other value replaces it.
+mergePatch :: (doc: *Document, target: *Value, patch: *Value) {
+    if patch.Kind != .Object {
+        target.* = clone(patch, doc.Allocator);
+        return;
+    }
+    if target.Kind != .Object  target.* = makeObject();
+    for * patch.Members {
+        if it.Value.Kind == .Null {
+            remove(target, it.Key);
+            continue;
+        }
+        old := get(target, it.Key);
+        if old == null  old = set(doc, target, Str.clone(it.Key, doc.Allocator), .{});
+        mergePatch(doc, old, *it.Value);
+    }
+}
+
+// The JSON Merge Patch that changes from into to, in the document doc. A merge patch cannot set a member
+// to null, so a null in to becomes a removal.
+makeMergePatch :: (doc: *Document, from: *Value, to: *Value) -> Value {
+    if from.Kind != .Object || to.Kind != .Object  return clone(to, doc.Allocator);
+    result := makeObject();
+    for * from.Members {
+        if get(to, it.Key) == null  set(doc, *result, Str.clone(it.Key, doc.Allocator), .{});
+    }
+    for * to.Members {
+        old := get(from, it.Key);
+        if old != null && equal(old, *it.Value)  continue;
+        none: Value;
+        set(doc, *result, Str.clone(it.Key, doc.Allocator), makeMergePatch(doc, ifx old != null then old else *none, *it.Value));
+    }
+    return result;
+}
+
+#scope_file
+
+// Compares a level of a pointer, with its escapes, to a key.
+tokenEquals :: (token: string, key: string) -> bool {
+    n: s64 = 0;
+    i: s64 = 0;
+    for i < token.Count {
+        c := token[i];
+        i += 1;
+        if c == #char "~" {
+            if i >= token.Count  return false;
+            if token[i] == 48       c = #char "~";
+            else if token[i] == 49  c = #char "/";
+            else                    return false;
+            i += 1;
+        }
+        if n >= key.Count || key[n] != c  return false;
+        n += 1;
+    }
+    return n == key.Count;
+}
+
+arrayIndex :: (token: string) -> s64, bool {
+    if token.Count == 0 || (token.Count > 1 && token[0] == 48)  return 0, false;
+    index, ok := Str.parseU64(token);
+    return cast(s64) index, ok && index <= 0x7FFF_FFFF_FFFF_FFFF;
+}
+
+step :: (v: *Value, token: string) -> *Value {
+    if v.Kind == .Object {
+        for < i: 0..<v.Members.Count  if tokenEquals(token, v.Members[i].Key)  return *v.Members[i].Value;
+        return null;
+    }
+    index, ok := arrayIndex(token);
+    return ifx ok then at(v, index) else null;
+}
+
+// Splits a pointer into the value that contains the target and the last level.
+parentOf :: (root: *Value, path: string) -> parent: *Value, token: string {
+    slash := Str.lastIndexOf(path, cast(u8) #char "/");
+    if slash < 0  return null, "";
+    return pointer(root, path[0..<slash]), path[slash + 1..<path.Count];
+}
+
+addAt :: (doc: *Document, root: *Value, path: string, value: Value) -> PatchError {
+    if path.Count == 0 {
+        root.* = value;
+        return .None;
+    }
+    parent, token := parentOf(root, path);
+    if parent == null  return .PathNotFound;
+    if parent.Kind == .Object {
+        old := step(parent, token);
+        if old != null {
+            old.* = value;
+            return .None;
+        }
+        key := Str.replaceAll(token, "~1", "/", doc.Allocator);
+        set(doc, parent, Str.replaceAll(key, "~0", "~", doc.Allocator), value);
+        return .None;
+    }
+    if parent.Kind != .Array  return .PathNotFound;
+    index, ok := arrayIndex(token);
+    if token == "-" {
+        index = parent.Items.Count;
+    } else if !ok || index > parent.Items.Count {
+        return .PathNotFound;
+    }
+    insert(doc, parent, index, value);
+    return .None;
+}
+
+removeFrom :: (root: *Value, path: string) -> PatchError {
+    if path.Count == 0 {
+        root.* = .{};
+        return .None;
+    }
+    parent, token := parentOf(root, path);
+    if parent == null || step(parent, token) == null  return .PathNotFound;
+    if parent.Kind == .Object {
+        for i: 0..<parent.Members.Count {
+            if tokenEquals(token, parent.Members[i].Key) {
+                remove(parent, parent.Members[i].Key);
+                break;
+            }
+        }
+    } else {
+        index, _ := arrayIndex(token);
+        removeAt(parent, index);
+    }
+    return .None;
+}
+
+applyOperation :: (doc: *Document, root: *Value, operation: *Value) -> PatchError {
+    op, okOp := asString(get(operation, "op"));
+    path, okPath := asString(get(operation, "path"));
+    if !okOp || !okPath || (path.Count > 0 && path[0] != #char "/")  return .InvalidPatch;
+
+    if op == "add" || op == "replace" || op == "test" {
+        value := get(operation, "value");
+        if value == null  return .InvalidPatch;
+        if op == "add"    return addAt(doc, root, path, clone(value, doc.Allocator));
+        target := pointer(root, path);
+        if target == null  return .PathNotFound;
+        if op == "test"    return ifx equal(target, value) then PatchError.None else PatchError.TestFailed;
+        target.* = clone(value, doc.Allocator);
+        return .None;
+    }
+    if op == "remove"  return removeFrom(root, path);
+    if op != "move" && op != "copy"  return .InvalidPatch;
+
+    from, okFrom := asString(get(operation, "from"));
+    if !okFrom  return .InvalidPatch;
+    source := pointer(root, from);
+    if source == null  return .PathNotFound;
+    if op == "copy"  return addAt(doc, root, path, clone(source, doc.Allocator));
+    if from == path  return .None;
+    if Str.startsWith(path, from) && path[from.Count] == #char "/"  return .MoveIntoSelf;
+    moved := source.*;
+    err := removeFrom(root, from);
+    if err != .None  return err;
+    return addAt(doc, root, path, moved);
+}

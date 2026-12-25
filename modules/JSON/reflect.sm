@@ -1,0 +1,443 @@
+// JSON: reflect.sm (zlib license, see LICENSE-ZLIB).
+//
+// Seam values to JSON and back, with type information.
+//
+//     Window :: struct {
+//         Title:  string  @json("title") @jsonRequired;
+//         Size:   [2] s32;
+//         Mode:   Mode;            // an enum: the name of the member
+//         Parent: *Window;         // null, or the value
+//         Cache:  *void  @jsonSkip;
+//         Extra:  JSON.Value;      // any JSON
+//     }
+//
+// | Seam                                | JSON                                                 |
+// | bool, integers, floats, string      | true or false, number, number, string                |
+// | enum                                | the name of the member, or a number without a name   |
+// | enum_flags                          | an array of names                                    |
+// | struct                              | an object; the fields of a `using` struct are inline |
+// | [N] T, [] T, [..] T                 | an array                                             |
+// | *T                                  | null or the value                                    |
+//
+// A union, a procedure, a Type, an Any and a relative pointer are not supported in decode. encode writes an
+// Any as its value. A cycle of pointers ends with an error at MaxDepth.
+
+KeyStyle :: enum u8 {
+    Same;       // MaxHealth
+    CamelCase;  // maxHealth
+    SnakeCase;  // max_health
+}
+
+EncodeOptions :: struct {
+    Write:    WriteOptions;
+    Keys:     KeyStyle;      // for fields without @json
+    MaxDepth: s64 = 512;
+}
+
+DecodeOptions :: struct {
+    Parse:               ParseOptions;
+    Keys:                KeyStyle;  // for fields without @json
+    RejectUnknownFields: bool;
+}
+
+// Appends value as JSON. On an error b has the text to the bad value.
+encode :: (b: *StringBuilder, value: Any, options := EncodeOptions.{}) -> Error {
+    w: Writer;
+    writerInit(*w, b, options.Write);
+    return encodeValue(*w, value, options, 0);
+}
+
+// Writes value into an open Writer.
+encodeInto :: (w: *Writer, value: Any, options := EncodeOptions.{}) -> Error {
+    return encodeValue(w, value, options, 0);
+}
+
+// Parses text into *out. A field that is not in the text, or is null there, keeps its value, so out can have
+// defaults; the elements of new arrays start as zero. Strings, arrays and pointers are allocated with
+// allocator and are not freed on an error: use an arena.
+decode :: (text: string, out: *$T, options := DecodeOptions.{}, allocator := context.Allocator) -> ParseError {
+    return decodeText(text, typeInfo(T), out, options, allocator);
+}
+
+// As decode, from a tree. text is the source of the tree, for the position of an error; it can be empty.
+decodeTree :: (v: *Value, out: *$T, options := DecodeOptions.{}, allocator := context.Allocator, text := "") -> ParseError {
+    d := Decoder.{ Options = options, Allocator = allocator, Text = text };
+    decodeValue(*d, v, typeInfo(T), cast(*u8) out);
+    return d.Error;
+}
+
+decodeText :: (text: string, type: *TypeInfo, out: *void, options: DecodeOptions, allocator: Allocator) -> ParseError {
+    doc, err := parse(text, options.Parse, allocator);
+    if err.Kind != .None  return err;
+    defer freeDocument(*doc);
+    d := Decoder.{ Options = options, Allocator = allocator, Text = text };
+    decodeValue(*d, *doc.Root, type, cast(*u8) out);
+    return d.Error;
+}
+
+#scope_file
+
+Decoder :: struct {
+    Options:   DecodeOptions;
+    Allocator: Allocator;
+    Text:      string;
+    Error:     ParseError;
+}
+
+RawItems :: struct {
+    Data:  *u8;
+    Count: s64;
+}
+
+findNote :: (notes: [] Note, name: string) -> *Note {
+    for * notes  if it.Name == name  return it;
+    return null;
+}
+
+KEY_MAX :: 256;
+
+// The key of a field: @json("key"), or its name in the style.
+fieldKey :: (m: *TypeInfoStructMember, style: KeyStyle, buffer: *[KEY_MAX] u8) -> string {
+    note := findNote(m.Notes, "json");
+    if note != null && note.Args.Count > 0 && note.Args[0].Value.Type.Type == .String {
+        return (cast(*string) note.Args[0].Value.ValuePointer).*;
+    }
+    name := m.Name;
+    if style == .Same || name.Count * 2 > KEY_MAX  return name;
+    n: s64 = 0;
+    for i: 0..<name.Count {
+        c := name[i];
+        if Str.isUpper(c) {
+            // A word starts after a letter in lower case, and at the last capital of an acronym: GPUBuffer.
+            before := i > 0 && !Str.isUpper(name[i - 1]);
+            after := i > 0 && i + 1 < name.Count && Str.isLower(name[i + 1]);
+            start := i > 0 && name[i - 1] != #char "_" && (before || after);
+            if style == .SnakeCase {
+                if start {
+                    buffer.*[n] = #char "_";
+                    n += 1;
+                }
+                c = Str.toLower(c);
+            } else if !start {
+                c = Str.toLower(c);
+            }
+        }
+        buffer.*[n] = c;
+        n += 1;
+    }
+    return cast(string) buffer.*[0..<n];
+}
+
+readInteger :: (p: *u8, info: *TypeInfoInteger) -> s64 {
+    size := info.RuntimeSize;
+    if info.Signed {
+        if size == 1  return cast(s64) (cast(*s8) p).*;
+        if size == 2  return cast(s64) (cast(*s16) p).*;
+        if size == 4  return cast(s64) (cast(*s32) p).*;
+    } else {
+        if size == 1  return cast(s64) p.*;
+        if size == 2  return cast(s64) (cast(*u16) p).*;
+        if size == 4  return cast(s64) (cast(*u32) p).*;
+    }
+    return (cast(*s64) p).*;
+}
+
+writeInteger :: (p: *u8, size: s64, value: s64) {
+    v := value;
+    copyMemory(p, *v, size);  // little endian
+}
+
+// The value of a #bits field.
+readBits :: (p: *u8, m: *TypeInfoStructMember) -> s64 {
+    unit: u64 = 0;
+    copyMemory(*unit, p, m.Type.RuntimeSize);
+    left := cast(u64) (64 - m.BitSize);
+    v := (unit >> cast(u64) m.BitOffset) << left;
+    signed := m.Type.Type == .Integer && (cast(*TypeInfoInteger) m.Type).Signed;
+    return ifx signed then cast(s64) v >> cast(s64) left else cast(s64) (v >> left);
+}
+
+encodeValue :: (w: *Writer, value: Any, options: EncodeOptions, depth: s64) -> Error {
+    if depth > options.MaxDepth  return .MaxDepthExceeded;
+    info := value.Type;
+    p := cast(*u8) value.ValuePointer;
+    if info == typeInfo(Value) {
+        writeValue(w, cast(*Value) p);
+        return .None;
+    }
+    if info.Type == {
+        case .Bool;     writeBool(w, (cast(*bool) p).*);
+        case .String;   writeString(w, (cast(*string) p).*);
+        case .Integer;
+            integer := cast(*TypeInfoInteger) info;
+            v := readInteger(p, integer);
+            if integer.Signed  writeS64(w, v);
+            else               writeU64(w, cast(u64) v);
+        case .Float;
+            if info.RuntimeSize == 4  writeF32(w, (cast(*f32) p).*);
+            else                      writeF64(w, (cast(*f64) p).*);
+        case .Enum;
+            encodeEnum(w, cast(*TypeInfoEnum) info, p);
+        case .Distinct;
+            return encodeValue(w, .{ (cast(*TypeInfoDistinct) info).BaseType, p }, options, depth);
+        case .Any;
+            inner := (cast(*Any) p).*;
+            if inner.Type == null  writeNull(w);
+            else                   return encodeValue(w, inner, options, depth + 1);
+        case .Pointer;
+            target := (cast(**u8) p).*;
+            to := (cast(*TypeInfoPointer) info).PointerTo;
+            if target == null                       writeNull(w);
+            else if to == null || to.Type == .Void  return .UnsupportedType;
+            else                                    return encodeValue(w, .{ to, target }, options, depth + 1);
+        case .Array;
+            array := cast(*TypeInfoArray) info;
+            items := RawItems.{ p, array.ArrayCount };
+            if array.ArrayCount < 0  items = (cast(*RawItems) p).*;
+            writeArrayStart(w);
+            for i: 0..<items.Count {
+                err := encodeValue(w, .{ array.ElementType, items.Data + i * array.ElementType.RuntimeSize }, options, depth + 1);
+                if err != .None  return err;
+            }
+            writeArrayEnd(w);
+        case .Struct;
+            writeObjectStart(w);
+            err := encodeFields(w, cast(*TypeInfoStruct) info, p, options, depth);
+            if err != .None  return err;
+            writeObjectEnd(w);
+        case;
+            return .UnsupportedType;
+    }
+    return .None;
+}
+
+encodeFields :: (w: *Writer, info: *TypeInfoStruct, base: *u8, options: EncodeOptions, depth: s64) -> Error {
+    for * m: info.Members {
+        if findNote(m.Notes, "jsonSkip") != null  continue;
+        p := base + m.Offset;
+        if m.IsUsing && m.Type.Type == .Struct {
+            err := encodeFields(w, cast(*TypeInfoStruct) m.Type, p, options, depth);
+            if err != .None  return err;
+            continue;
+        }
+        buffer: [KEY_MAX] u8;
+        writeKey(w, fieldKey(m, options.Keys, *buffer));
+        field := Any.{ m.Type, p };
+        bits: s64;
+        if m.BitSize > 0 {
+            bits = readBits(p, m);
+            field.ValuePointer = *bits;
+        }
+        err := encodeValue(w, field, options, depth + 1);
+        if err != .None  return err;
+    }
+    return .None;
+}
+
+encodeEnum :: (w: *Writer, info: *TypeInfoEnum, p: *u8) {
+    value := readInteger(p, info.InternalType);
+    if !info.IsFlags {
+        for info.Values {
+            if it == value {
+                writeString(w, info.Names[itIndex]);
+                return;
+            }
+        }
+        writeS64(w, value);
+        return;
+    }
+    writeArrayStart(w);
+    rest := cast(u64) value;
+    for info.Values {
+        flag := cast(u64) it;
+        if flag == 0 || (flag & (flag - 1)) != 0 || (rest & flag) == 0  continue;
+        writeString(w, info.Names[itIndex]);
+        rest &= ~flag;
+    }
+    if rest != 0  writeU64(w, rest);
+    writeArrayEnd(w);
+}
+
+reject :: (d: *Decoder, v: *Value, kind: Error, message: string) -> bool #cold {
+    d.Error = errorAt(d.Text, kind, v.Offset, message);
+    return false;
+}
+
+// Stores an integer when it fits in a type of this size.
+storeInteger :: (d: *Decoder, v: *Value, info: *TypeInfoInteger, out: *u8) -> bool {
+    bits := cast(u64) (info.RuntimeSize * 8);
+    if info.Signed {
+        value, ok := asS64(v);
+        if !ok  return reject(d, v, ifx v.Kind == .Float then Error.OutOfRange else Error.TypeMismatch, "expected an integer that fits the field");
+        limit := cast(s64) ((cast(u64) 1 << (bits - 1)) - 1);
+        if value > limit || value < -limit - 1  return reject(d, v, .OutOfRange, "the number is too large for the field");
+        writeInteger(out, info.RuntimeSize, value);
+        return true;
+    }
+    value, ok := asU64(v);
+    if !ok {
+        number := v.Kind == .Float || v.Kind == .Integer;
+        return reject(d, v, ifx number then Error.OutOfRange else Error.TypeMismatch, "expected an integer without a sign that fits the field");
+    }
+    if bits < 64 && (value >> bits) != 0  return reject(d, v, .OutOfRange, "the number is too large for the field");
+    writeInteger(out, info.RuntimeSize, cast(s64) value);
+    return true;
+}
+
+decodeValue :: (d: *Decoder, v: *Value, info: *TypeInfo, out: *u8) -> bool {
+    if info == typeInfo(Value) {
+        (cast(*Value) out).* = clone(v, d.Allocator);
+        return true;
+    }
+    if info.Type == .Distinct  return decodeValue(d, v, (cast(*TypeInfoDistinct) info).BaseType, out);
+    if v.Kind == .Null {
+        if info.Type == .Pointer {
+            (cast(**u8) out).* = null;
+        }
+        return true;
+    }
+
+    if info.Type == {
+        case .Bool;
+            if v.Kind != .Bool  return reject(d, v, .TypeMismatch, "expected true or false");
+            (cast(*bool) out).* = v.Bool;
+        case .Integer;
+            return storeInteger(d, v, cast(*TypeInfoInteger) info, out);
+        case .Float;
+            f, ok := asF64(v);
+            if !ok  return reject(d, v, .TypeMismatch, "expected a number");
+            if info.RuntimeSize == 4 {
+                (cast(*f32) out).* = cast(f32) f;
+            } else {
+                (cast(*f64) out).* = f;
+            }
+        case .String;
+            if v.Kind != .String  return reject(d, v, .TypeMismatch, "expected a string");
+            (cast(*string) out).* = Str.clone(v.String, d.Allocator);
+        case .Enum;
+            return decodeEnum(d, v, cast(*TypeInfoEnum) info, out);
+        case .Struct;
+            if v.Kind != .Object  return reject(d, v, .TypeMismatch, "expected an object");
+            return decodeStruct(d, v, cast(*TypeInfoStruct) info, out);
+        case .Array;
+            return decodeArray(d, v, cast(*TypeInfoArray) info, out);
+        case .Pointer;
+            to := (cast(*TypeInfoPointer) info).PointerTo;
+            if to == null || to.Type == .Void  return reject(d, v, .UnsupportedType, "a *void has no JSON form");
+            target := cast(*u8) alloc(to.RuntimeSize, allocator = d.Allocator);
+            (cast(**u8) out).* = target;
+            return decodeValue(d, v, to, target);
+        case;
+            return reject(d, v, .UnsupportedType, "the type of the field has no JSON form");
+    }
+    return true;
+}
+
+decodeArray :: (d: *Decoder, v: *Value, info: *TypeInfoArray, out: *u8) -> bool {
+    if v.Kind != .Array  return reject(d, v, .TypeMismatch, "expected an array");
+    count := v.Items.Count;
+    size := info.ElementType.RuntimeSize;
+    data := out;
+    if info.ArrayCount >= 0 {
+        if count != info.ArrayCount  return reject(d, v, .TypeMismatch, "the array does not have the count of the field");
+    } else {
+        data = ifx count > 0 then cast(*u8) alloc(count * size, allocator = d.Allocator) else null;
+        if info.IsDynamic {
+            (cast(*RawArray) out).* = .{ data, count, count, d.Allocator };
+        } else {
+            (cast(*RawItems) out).* = .{ data, count };
+        }
+    }
+    for i: 0..<count {
+        if !decodeValue(d, *v.Items[i], info.ElementType, data + i * size)  return false;
+    }
+    return true;
+}
+
+decodeEnum :: (d: *Decoder, v: *Value, info: *TypeInfoEnum, out: *u8) -> bool {
+    if v.Kind == .Integer || v.Kind == .Float  return storeInteger(d, v, info.InternalType, out);
+    if v.Kind == .String {
+        value, ok := enumValue(info, v.String);
+        if !ok  return reject(d, v, .TypeMismatch, "the enum has no member with this name");
+        writeInteger(out, info.RuntimeSize, value);
+        return true;
+    }
+    if v.Kind != .Array || !info.IsFlags  return reject(d, v, .TypeMismatch, "expected the name of an enum member");
+    flags: s64 = 0;
+    for * v.Items {
+        if it.Kind == .Integer {
+            flags |= it.Number.Integer;
+            continue;
+        }
+        value, ok := enumValue(info, ifx it.Kind == .String then it.String else "");
+        if !ok  return reject(d, it, .TypeMismatch, "the enum has no member with this name");
+        flags |= value;
+    }
+    writeInteger(out, info.RuntimeSize, flags);
+    return true;
+}
+
+enumValue :: (info: *TypeInfoEnum, name: string) -> s64, bool {
+    for info.Names  if it == name  return info.Values[itIndex], true;
+    return 0, false;
+}
+
+decodeStruct :: (d: *Decoder, v: *Value, info: *TypeInfoStruct, out: *u8) -> bool {
+    for * member: v.Members {
+        field, base := findField(info, out, member.Key, d.Options.Keys);
+        if field == null {
+            if d.Options.RejectUnknownFields  return reject(d, *member.Value, .UnknownField, "the struct has no field for the key of this value");
+            continue;
+        }
+        p := base + field.Offset;
+        if field.BitSize == 0 {
+            if !decodeValue(d, *member.Value, field.Type, p)  return false;
+            continue;
+        }
+        value: s64 = readBits(p, field);
+        if !decodeValue(d, *member.Value, field.Type, cast(*u8) *value)  return false;
+        unit: u64 = 0;
+        copyMemory(*unit, p, field.Type.RuntimeSize);
+        mask := (cast(u64) 0xFFFF_FFFF_FFFF_FFFF >> cast(u64) (64 - field.BitSize)) << cast(u64) field.BitOffset;
+        unit = (unit & ~mask) | ((cast(u64) value << cast(u64) field.BitOffset) & mask);
+        copyMemory(p, *unit, field.Type.RuntimeSize);
+        stored := readBits(p, field);
+        if !compareBytes(*stored, *value, field.Type.RuntimeSize)  return reject(d, *member.Value, .OutOfRange, "the number is too large for the field");
+    }
+    return checkRequired(d, v, info);
+}
+
+compareBytes :: (a: *void, b: *void, size: s64) -> bool {
+    x := cast(*u8) a;
+    y := cast(*u8) b;
+    for i: 0..<size  if x[i] != y[i]  return false;
+    return true;
+}
+
+checkRequired :: (d: *Decoder, v: *Value, info: *TypeInfoStruct) -> bool {
+    for * m: info.Members {
+        if m.IsUsing && m.Type.Type == .Struct {
+            if !checkRequired(d, v, cast(*TypeInfoStruct) m.Type)  return false;
+            continue;
+        }
+        if findNote(m.Notes, "jsonRequired") == null  continue;
+        buffer: [KEY_MAX] u8;
+        if get(v, fieldKey(m, d.Options.Keys, *buffer)) == null  return reject(d, v, .MissingField, "the object has no value for a @jsonRequired field");
+    }
+    return true;
+}
+
+// The field with this key, and the address of the struct that has it.
+findField :: (info: *TypeInfoStruct, base: *u8, key: string, style: KeyStyle) -> *TypeInfoStructMember, *u8 {
+    for * m: info.Members {
+        if findNote(m.Notes, "jsonSkip") != null  continue;
+        if m.IsUsing && m.Type.Type == .Struct {
+            field, owner := findField(cast(*TypeInfoStruct) m.Type, base + m.Offset, key, style);
+            if field != null  return field, owner;
+            continue;
+        }
+        buffer: [KEY_MAX] u8;
+        if fieldKey(m, style, *buffer) == key  return m, base;
+    }
+    return null, null;
+}

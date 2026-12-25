@@ -1,0 +1,343 @@
+// JSON module: RFC 8259 grammar, JSON5, tree, events, writer, pointer, patches, canonical form and structs.
+#import "Core";
+JSON :: #import "JSON";
+MemFS :: #import "FileSystem"(impl = "Memory");
+
+text :: (v: *JSON.Value) -> string { return JSON.toString(v, allocator = TEMP); }
+
+roundTrip :: (src: string, options := JSON.ParseOptions.{}) {
+    doc, err := JSON.parse(src, options);
+    defer JSON.freeDocument(*doc);
+    if err.Kind != .None  print("% at %:%\n", err.Kind, err.Line, err.Column);
+    else                  print("%\n", text(*doc.Root));
+}
+
+testGrammar :: () {
+    print("-- grammar\n");
+    roundTrip(" {\"a\" : [1, -2, 3.50, 1e3, -0, 0], \"b\":{}, \"c\":[], \"d\":[true,false,null]}\r\n\t");
+    roundTrip("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20AC\\uD83D\\uDE00\"");
+    roundTrip("123456789012345678901234567890");
+    roundTrip("[9223372036854775807,-9223372036854775808,18446744073709551615]");
+    BAD :: string.[
+        "", "  ", "[1,]", "[1 2]", "{\"a\":1,}", "{\"a\" 1}", "{a:1}", "{\"a\":}", "[1", "{\"a\":1", "]", "[1}", "1 2",
+        "01", "1.", ".5", "-", "1e", "1e+", "+1", "0x1", "1.2.3", "12a", "tru", "truex", "nul", "NaN", "\"abc", "\"a\nb\"", "\"\\x41\"",
+        "\"\\u12G4\"", "\"\\uD800\"", "\"\\uDC00x\"", "\"\\", "\"\xFF\"", "\"\xC0\x80\"", "// c\n1", "'a'", "[1,\n  2,\n  x]", "[,1]",
+    ];
+    for BAD {
+        doc, err := JSON.parse(it);
+        assert(doc.Arena == null);
+        print("%:%:% ", err.Kind, err.Line, err.Column);
+    }
+    print("\n");
+
+    deep: [2000] u8;
+    for i: 0..<2000  deep[i] = #char "[";
+    _, err := JSON.parse(cast(string) deep[0..<2000]);
+    print("% at %\n", err.Kind, err.Offset);
+    roundTrip("{\"a\":1,\"b\":2,\"a\":3}");
+    roundTrip("{\"a\":1,\"b\":2,\"a\":3}", .{ RejectDuplicateKeys = true });
+    b: StringBuilder;
+    defer builderFree(*b);
+    builderAppend(*b, "{");
+    for i: 0..<40  print(*b, "\"k%\":0,", i);
+    builderAppend(*b, "\"k7\":0}");
+    roundTrip(builderStringView(*b), .{ RejectDuplicateKeys = true });
+    roundTrip("\"a\xFFb\\uD800c\"", .{ ReplaceInvalidUnicode = true });
+    roundTrip("\xEF\xBB\xBF[1]");
+}
+
+testJSON5 :: () {
+    print("-- json5\n");
+    SRC :: #string END
+// comment
+{
+  unquoted: 'single "quoted"', $id_1: .5, 'a\
+b': +5., /* block * / */
+  hex: 0xDECAF, neg: -0x10, big: 0xFFFFFFFFFFFFFFFF, "esc": '\x41\v\0\'\q\é', inf: -Infinity, nan: NaN,
+  \u0061é: [1, 2, 3,],
+}
+END;
+    roundTrip(SRC, .{ Syntax = .JSON5 });
+    roundTrip("[1, /* x */ 2,] // end", .{ Syntax = .JSONC });
+    roundTrip("\xC2\xA0[1,\xE2\x80\xA82]\x0B", .{ Syntax = .JSON5 });
+    BAD :: string.["{1a:1}", "[,]", "/* x", "'\\1'", "'\\01'", "0x", ".", "Infinit", "/", "{a:1,,}", "'a\nb'"];
+    for BAD {
+        _, err := JSON.parse(it, .{ Syntax = .JSON5 });
+        print("%:% ", err.Kind, err.Offset);
+    }
+    print("\n");
+}
+
+testTree :: () {
+    print("-- tree\n");
+    doc := JSON.createDocument();
+    defer JSON.freeDocument(*doc);
+    doc.Root = JSON.makeObject();
+    JSON.set(*doc, *doc.Root, "name", JSON.makeValue("seam"));
+    list := JSON.set(*doc, *doc.Root, "sizes", JSON.makeArray());
+    for i: 0..<5  JSON.append(*doc, list, JSON.makeValue(i * i));
+    JSON.insert(*doc, list, 1, JSON.makeValue(0.1));
+    JSON.removeAt(list, 0);
+    JSON.set(*doc, *doc.Root, "name", JSON.makeValue(true));
+    print("%\n", text(*doc.Root));
+    print("removed % %\n", JSON.remove(*doc.Root, "name"), JSON.remove(*doc.Root, "name"));
+    print("%\n", JSON.toString(*doc.Root, .{ Indent = "  " }, TEMP));
+
+    d, _ := JSON.parse("{\"i\":3,\"f\":2.5,\"e\":1e3,\"s\":\"x\",\"u\":18446744073709551615,\"n\":null}");
+    defer JSON.freeDocument(*d);
+    r := *d.Root;
+    u, okU := JSON.asU64(JSON.get(r, "u"));
+    _, okS := JSON.asS64(JSON.get(r, "u"));
+    print("% % % % % % % % %\n", JSON.getS64(r, "i"), JSON.getS64(r, "f", -1), JSON.getS64(r, "e"), JSON.getF64(r, "i"),
+          JSON.getString(r, "s"), JSON.getString(r, "zz", "none"), u, okU, okS);
+    print("% %\n", JSON.isNull(JSON.get(r, "n")), JSON.get(JSON.get(JSON.at(r, 3), "a"), "b") == null);
+
+    a, _ := JSON.parse("{\"x\":[1,2.0],\"y\":\"q\"}");
+    b, _ := JSON.parse("{\"y\":\"q\",\"x\":[1.0,2]}");
+    defer JSON.freeDocument(*a);
+    defer JSON.freeDocument(*b);
+    print("equal %", JSON.equal(*a.Root, *b.Root));
+    JSON.append(*b, JSON.get(*b.Root, "x"), .{});
+    print(" %\n", JSON.equal(*a.Root, *b.Root));
+}
+
+testEvents :: () {
+    print("-- events\n");
+    for ev: JSON.events("{\"a\\n\":[1,\"\\u0041b\"],\"c\":null} x") {
+        if ev.Kind == .Key || ev.Kind == .String  print("%(%,%) ", ev.Kind, ev.Depth, ev.Text.Count);
+        else if ev.Kind == .Error                 print("%@%", ev.Error.Kind, ev.Offset);
+        else                                      print("% ", ev.Kind);
+    }
+    print("\n");
+    rest := "{\"a\":1}\n[2] 3\n\n";
+    for true {
+        doc, err, found := JSON.parseNext(*rest);
+        defer JSON.freeDocument(*doc);
+        if !found {
+            print("end %\n", err.Kind);
+            break;
+        }
+        print("% | ", text(*doc.Root));
+    }
+}
+
+testWriter :: () {
+    print("-- writer\n");
+    b: StringBuilder;
+    defer builderFree(*b);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b, .{ Indent = " ", ASCII = true, HTMLSafe = true });
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "é😀<\x01");
+    JSON.writeArrayStart(*w);
+    JSON.writeF32(*w, 0.1);
+    JSON.writeF64(*w, 1e300 * 1e300);
+    JSON.writeU64(*w, 0xFFFF_FFFF_FFFF_FFFF);
+    JSON.writeArrayEnd(*w);
+    JSON.writeKey(*w, "empty");
+    JSON.writeObjectStart(*w);
+    JSON.writeObjectEnd(*w);
+    JSON.writeObjectEnd(*w);
+    print("%\n", builderStringView(*b));
+
+    // The number and key examples of RFC 8785.
+    doc, err := JSON.parse("{\"numbers\":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001,-0],\"\\u20ac\":1,\"\\r\":2,\"\\ufb33\":3,\"1\":4,\"\\ud83d\\ude00\":5,\"\\u0080\":6,\"\\u00f6\":7}");
+    assert(err.Kind == .None, err.Message);
+    defer JSON.freeDocument(*doc);
+    builderReset(*b);
+    print("% ", JSON.writeCanonical(*b, *doc.Root));
+    print("%\n", builderStringView(*b));
+}
+
+testPatch :: () {
+    print("-- patch\n");
+    doc, _ := JSON.parse("{\"foo\":[\"bar\",\"baz\"],\"\":0,\"a/b\":1,\"m~n\":8,\"o\":{\"p\":[1]}}");
+    defer JSON.freeDocument(*doc);
+    PATHS :: string.["", "/foo/1", "/", "/a~1b", "/m~0n", "/foo/01", "/foo/2", "/nope", "foo", "/o/p/0"];
+    for PATHS {
+        v := JSON.pointer(*doc.Root, it);
+        print("[%] ", ifx v != null then text(v) else "-");
+    }
+    print("\n");
+    PATCHES :: string.[
+        "[{\"op\":\"add\",\"path\":\"/foo/1\",\"value\":\"qux\"},{\"op\":\"add\",\"path\":\"/foo/-\",\"value\":[1]},{\"op\":\"remove\",\"path\":\"/\"}]",
+        "[{\"op\":\"replace\",\"path\":\"/a~1b\",\"value\":2},{\"op\":\"test\",\"path\":\"/a~1b\",\"value\":2.0},{\"op\":\"move\",\"from\":\"/m~0n\",\"path\":\"/x~1y\"}]",
+        "[{\"op\":\"copy\",\"from\":\"/o\",\"path\":\"/o/q\"},{\"op\":\"move\",\"from\":\"/foo/0\",\"path\":\"/foo/2\"}]",
+        "[{\"op\":\"remove\",\"path\":\"/foo\"},{\"op\":\"test\",\"path\":\"/o/p/0\",\"value\":5}]",
+        "[{\"op\":\"move\",\"from\":\"/o\",\"path\":\"/o/p\"}]", "[{\"op\":\"add\",\"path\":\"/foo/9\",\"value\":1}]", "[{\"op\":\"zap\",\"path\":\"\"}]",
+    ];
+    for PATCHES {
+        patch, perr := JSON.parse(it);
+        assert(perr.Kind == .None);
+        err, index := JSON.applyPatch(*doc, *patch.Root);
+        JSON.freeDocument(*patch);
+        print("% % %\n", err, index, text(*doc.Root));
+    }
+
+    from, _ := JSON.parse("{\"title\":\"Goodbye!\",\"author\":{\"given\":\"John\",\"family\":\"Doe\"},\"tags\":[\"x\"]}");
+    to, _ := JSON.parse("{\"title\":\"Hello!\",\"author\":{\"given\":\"John\"},\"tags\":[\"x\"],\"n\":{\"z\":1}}");
+    defer JSON.freeDocument(*from);
+    defer JSON.freeDocument(*to);
+    merge := JSON.makeMergePatch(*from, *from.Root, *to.Root);
+    print("%\n", text(*merge));
+    JSON.mergePatch(*from, *from.Root, *merge);
+    print("% %\n", text(*from.Root), JSON.equal(*from.Root, *to.Root));
+}
+
+Mode :: enum u8 { Window; Borderless; Full :: 7; }
+Caps :: enum_flags u16 { Read; Write; Exec; }
+Meters :: #type,distinct f32;
+
+Base :: struct { Id: s32; }
+Item :: struct { Name: string; Price: f64; }
+Bits :: struct #c_layout {
+    Small: s32 #bits 4;
+    Flag:  u32 #bits 1;
+}
+Config :: struct {
+    using Base: Base;
+    using Bits: Bits;
+    Title:      string  @json("window-title") @jsonRequired;
+    GPUBuffer:  bool;
+    MaxHealth:  u8 = 100;
+    Size:       [2] s32;
+    Mode:       Mode;
+    Caps:       Caps;
+    Depth:      Meters;
+    Items:      [] Item;
+    Names:      [..] string;
+    Next:       *Item;
+    Cache:      *void @jsonSkip;
+    Extra:      JSON.Value;
+}
+Loop :: struct { Next: *Loop; }
+
+testStructs :: () {
+    print("-- structs\n");
+    arena: Arena;
+    arenaInit(*arena);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+    SRC :: #string END
+{"id": 7, "window-title": "Hi\n", "gpuBuffer": true, "size": [3, 4], "mode": "Full", "caps": ["Read", "Exec"], "depth": 1.5,
+ "items": [{"name": "a", "price": 1}, {"name": "b"}], "names": ["x", "y"], "next": {"name": "n"}, "extra": {"k": [1.10]},
+ "small": -5, "flag": 1, "unknown": 1, "maxHealth": null}
+END;
+    c: Config;
+    options := JSON.DecodeOptions.{ Keys = .CamelCase };
+    err := JSON.decode(SRC, *c, options, a);
+    assert(err.Kind == .None, err.Message);
+    b: StringBuilder;
+    defer builderFree(*b);
+    print("% ", JSON.encode(*b, c, .{ Keys = .SnakeCase }));
+    print("%\n", builderStringView(*b));
+
+    BAD :: string.["{}", "{\"window-title\":1}", "{\"window-title\":\"\",\n \"maxHealth\":256}", "{\"window-title\":\"\",\"mode\":\"Tiny\"}",
+                   "{\"window-title\":\"\",\"size\":[1]}", "{\"window-title\":\"\",\"small\":8}", "{\"window-title\":\"\",\"id\":1.5}", "[]", "{"];
+    for BAD {
+        t: Config;
+        e := JSON.decode(it, *t, options, a);
+        print("%:%:% ", e.Kind, e.Line, e.Column);
+    }
+    options.RejectUnknownFields = true;
+    e := JSON.decode(SRC, *c, options, a);
+    print("%:%\n", e.Kind, e.Line);
+    cycle: Loop;
+    cycle.Next = *cycle;
+    builderReset(*b);
+    print("% %\n", JSON.encode(*b, cycle), JSON.encode(*b, testStructs));
+}
+
+testFiles :: () {
+    doc, _ := JSON.parse("{\"a\":[1,2]}");
+    defer JSON.freeDocument(*doc);
+    assert(JSON.writeFile(MemFS, "a.json", *doc.Root));
+    back, err := JSON.parseFile(MemFS, "a.json");
+    defer JSON.freeDocument(*back);
+    _, missing := JSON.parseFile(MemFS, "b.json");
+    print("file % % %\n", err.Kind, text(*back.Root), missing.Kind);
+}
+
+main :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    ctx := context;
+    ctx.Allocator = trackingAllocator(*track);
+    push_context ctx {
+        testGrammar();
+        testJSON5();
+        testTree();
+        testEvents();
+        testWriter();
+        testPatch();
+        testStructs();
+        testFiles();
+        MemFS.remove("a.json");
+    }
+    print("leaks %\n", track.Count);
+}
+
+/* expected
+-- grammar
+{"a":[1,-2,3.50,1e3,-0,0],"b":{},"c":[],"d":[true,false,null]}
+"\"\\/\b\f\n\r\tAé€😀"
+123456789012345678901234567890
+[9223372036854775807,-9223372036854775808,18446744073709551615]
+UnexpectedEnd:1:1 UnexpectedEnd:1:3 UnexpectedChar:1:4 UnexpectedChar:1:4 UnexpectedChar:1:8 UnexpectedChar:1:6 UnexpectedChar:1:2 UnexpectedChar:1:6 UnexpectedEnd:1:3 UnexpectedEnd:1:7 UnexpectedChar:1:1 UnexpectedChar:1:3 TrailingText:1:3 InvalidNumber:1:1 InvalidNumber:1:1 UnexpectedChar:1:1 InvalidNumber:1:1 InvalidNumber:1:1 InvalidNumber:1:1 UnexpectedChar:1:1 InvalidNumber:1:1 InvalidNumber:1:1 InvalidNumber:1:1 InvalidLiteral:1:1 InvalidLiteral:1:1 InvalidLiteral:1:1 UnexpectedChar:1:1 UnexpectedEnd:1:1 ControlChar:1:3 InvalidEscape:1:2 InvalidEscape:1:2 InvalidUnicode:1:2 InvalidUnicode:1:2 UnexpectedEnd:1:1 InvalidUnicode:1:2 InvalidUnicode:1:2 UnexpectedChar:1:1 UnexpectedChar:1:1 UnexpectedChar:3:3 UnexpectedChar:1:2 
+MaxDepthExceeded at 512
+{"a":1,"b":2,"a":3}
+DuplicateKey at 1:18
+DuplicateKey at 1:317
+"a�b�c"
+[1]
+-- json5
+{"unquoted":"single \"quoted\"","$id_1":0.5,"ab":5,"hex":912559,"neg":-16,"big":18446744073709552000,"esc":"A\u000b\u0000'qé","inf":null,"nan":null,"aé":[1,2,3]}
+[1,2]
+[1,2]
+UnexpectedChar:1 UnexpectedChar:1 UnclosedComment:0 InvalidEscape:1 InvalidEscape:1 InvalidNumber:0 InvalidNumber:0 InvalidNumber:0 UnexpectedChar:0 UnexpectedChar:5 ControlChar:2 
+-- tree
+{"name":true,"sizes":[0.1,1,4,9,16]}
+removed true false
+{
+  "sizes": [
+    0.1,
+    1,
+    4,
+    9,
+    16
+  ]
+}
+3 -1 1000 3 x none 18446744073709551615 true false
+true true
+equal true false
+-- events
+ObjectStart Key(1,2) ArrayStart Integer String(2,2) ArrayEnd Key(1,1) Null ObjectEnd TrailingText@31
+{"a":1} | [2] | 3 | end None
+-- writer
+{
+ "\u00e9\ud83d\ude00\u003c\u0001": [
+  0.1,
+  null,
+  18446744073709551615
+ ],
+ "empty": {}
+}
+true {"\r":2,"1":4,"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27,0],"":6,"ö":7,"€":1,"😀":5,"דּ":3}
+-- patch
+[{"foo":["bar","baz"],"":0,"a/b":1,"m~n":8,"o":{"p":[1]}}] ["baz"] [0] [1] [8] [-] [-] [-] [-] [1] 
+None 0 {"foo":["bar","qux","baz",[1]],"a/b":1,"m~n":8,"o":{"p":[1]}}
+None 0 {"foo":["bar","qux","baz",[1]],"a/b":2,"o":{"p":[1]},"x/y":8}
+None 0 {"foo":["qux","baz","bar",[1]],"a/b":2,"o":{"p":[1],"q":{"p":[1]}},"x/y":8}
+TestFailed 1 {"foo":["qux","baz","bar",[1]],"a/b":2,"o":{"p":[1],"q":{"p":[1]}},"x/y":8}
+MoveIntoSelf 0 {"foo":["qux","baz","bar",[1]],"a/b":2,"o":{"p":[1],"q":{"p":[1]}},"x/y":8}
+PathNotFound 0 {"foo":["qux","baz","bar",[1]],"a/b":2,"o":{"p":[1],"q":{"p":[1]}},"x/y":8}
+InvalidPatch 0 {"foo":["qux","baz","bar",[1]],"a/b":2,"o":{"p":[1],"q":{"p":[1]}},"x/y":8}
+{"title":"Hello!","author":{"family":null},"n":{"z":1}}
+{"title":"Hello!","author":{"given":"John"},"tags":["x"],"n":{"z":1}} true
+-- structs
+None {"id":7,"small":-5,"flag":1,"window-title":"Hi\n","gpu_buffer":true,"max_health":100,"size":[3,4],"mode":"Full","caps":["Read","Exec"],"depth":1.5,"items":[{"name":"a","price":1},{"name":"b","price":0}],"names":["x","y"],"next":{"name":"n","price":0},"extra":{"k":[1.10]}}
+MissingField:1:1 TypeMismatch:1:17 OutOfRange:2:14 TypeMismatch:1:27 TypeMismatch:1:27 OutOfRange:1:28 OutOfRange:1:25 TypeMismatch:1:1 UnexpectedEnd:1:2 UnknownField:3
+MaxDepthExceeded UnsupportedType
+file None {"a":[1,2]} FileError
+leaks 0
+*/

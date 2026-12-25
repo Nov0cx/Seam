@@ -1,0 +1,321 @@
+// JSON: write.sm (zlib license, see LICENSE-ZLIB).
+//
+// A streaming writer into a StringBuilder, and procedures that write a whole tree with it:
+//
+//     w: JSON.Writer;
+//     JSON.writerInit(*w, *builder, .{ Indent = "  " });
+//     JSON.writeObjectStart(*w);
+//     JSON.writeKey(*w, "size");
+//     JSON.writeS64(*w, 42);
+//     JSON.writeObjectEnd(*w);
+//
+// More than one value at the top level gives JSON Lines, when Indent is empty.
+
+WriteOptions :: struct {
+    Indent:         string;  // for each level. Empty: no spaces and no line ends
+    ASCII:          bool;    // \uXXXX for each code point above 127
+    HTMLSafe:       bool;    // \uXXXX for <, >, &, U+2028 and U+2029
+    SortKeys:       bool;    // in the order of RFC 8785 (UTF-16 code units). Only for trees
+    NonFiniteWords: bool;    // Infinity and NaN of JSON5. Default: null, as in JavaScript
+}
+
+Writer :: struct {
+    Builder:  *StringBuilder;
+    Options:  WriteOptions;
+    Depth:    s64;
+    First:    bool = true;  // no value yet in the open container
+    AfterKey: bool;
+}
+
+writerInit :: (w: *Writer, b: *StringBuilder, options := WriteOptions.{}) {
+    w.* = .{ Builder = b, Options = options };
+}
+
+writeObjectStart :: (w: *Writer) { startContainer(w, #char "{"); }
+writeObjectEnd   :: (w: *Writer) { endContainer(w, #char "}"); }
+writeArrayStart  :: (w: *Writer) { startContainer(w, #char "["); }
+writeArrayEnd    :: (w: *Writer) { endContainer(w, #char "]"); }
+
+writeKey :: (w: *Writer, key: string) {
+    assert(!w.AfterKey, "JSON.writeKey: the key before '%' has no value", key);
+    startValue(w);
+    writeQuoted(w.Builder, key, w.Options);
+    builderAppend(w.Builder, ifx w.Options.Indent.Count > 0 then ": " else ":");
+    w.AfterKey = true;
+}
+
+writeString :: (w: *Writer, s: string) {
+    startValue(w);
+    writeQuoted(w.Builder, s, w.Options);
+}
+
+writeBool :: (w: *Writer, b: bool) { writeRaw(w, ifx b then "true" else "false"); }
+writeNull :: (w: *Writer)          { writeRaw(w, "null"); }
+
+writeS64 :: (w: *Writer, value: s64) {
+    startValue(w);
+    print(w.Builder, "%", value);
+}
+
+writeU64 :: (w: *Writer, value: u64) {
+    startValue(w);
+    print(w.Builder, "%", value);
+}
+
+// The shortest text that parses back to the same value.
+writeF64 :: (w: *Writer, value: f64) {
+    buffer: [Str.FLOAT_TEXT_MAX] u8;
+    writeRaw(w, ifx isFinite(value) || w.Options.NonFiniteWords then Str.formatF64(value, buffer) else "null");
+}
+
+writeF32 :: (w: *Writer, value: f32) {
+    buffer: [Str.FLOAT_TEXT_MAX] u8;
+    writeRaw(w, ifx isFinite(cast(f64) value) || w.Options.NonFiniteWords then Str.formatF32(value, buffer) else "null");
+}
+
+// Writes text, which must be one JSON value, without a change.
+writeRaw :: (w: *Writer, text: string) {
+    startValue(w);
+    builderAppend(w.Builder, text);
+}
+
+writeValue :: (w: *Writer, v: *Value) {
+    if v.Kind == {
+        case .Null;    writeNull(w);
+        case .Bool;    writeBool(w, v.Bool);
+        case .String;  writeString(w, v.String);
+        case .Integer;
+            if v.Number.Text.Count > 0  writeRaw(w, v.Number.Text);
+            else                        writeS64(w, v.Number.Integer);
+        case .Float;
+            if v.Number.Text.Count > 0  writeRaw(w, v.Number.Text);
+            else                        writeF64(w, v.Number.Float);
+        case .Array;
+            writeArrayStart(w);
+            for * v.Items  writeValue(w, it);
+            writeArrayEnd(w);
+        case .Object;
+            writeObjectStart(w);
+            if w.Options.SortKeys {
+                order := sortedMembers(v);
+                defer free(order.Data, order.Count * sizeOf(*Member));
+                for order {
+                    writeKey(w, it.Key);
+                    writeValue(w, *it.Value);
+                }
+            } else {
+                for * v.Members {
+                    writeKey(w, it.Key);
+                    writeValue(w, *it.Value);
+                }
+            }
+            writeObjectEnd(w);
+    }
+}
+
+// Appends the text of a tree to b.
+write :: (b: *StringBuilder, v: *Value, options := WriteOptions.{}) {
+    w: Writer;
+    writerInit(*w, b, options);
+    writeValue(*w, v);
+}
+
+toString :: (v: *Value, options := WriteOptions.{}, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 256, allocator);
+    defer builderFree(*b);
+    write(*b, v, options);
+    return builderToString(*b, allocator);
+}
+
+writeFile :: ($FS: FileSystem, path: string, v: *Value, options := WriteOptions.{}) -> bool {
+    b: StringBuilder;
+    defer builderFree(*b);
+    write(*b, v, options);
+    builderAppendByte(*b, 10);
+    return FS.writeEntireFile(path, b.Buffer) == .None;
+}
+
+// Appends the canonical form (RFC 8785): sorted keys, no spaces, each number as the shortest text of its f64.
+// Two equal trees give the same bytes, for hashes and signatures. Returns false when a number is not finite;
+// b is then not correct. The keys of each object must be different.
+writeCanonical :: (b: *StringBuilder, v: *Value) -> bool {
+    if v.Kind == .Integer || v.Kind == .Float {
+        f := v.Number.Float;
+        if !isFinite(f)  return false;
+        buffer: [Str.FLOAT_TEXT_MAX] u8;
+        builderAppend(b, ifx f == 0.0 then "0" else Str.formatF64(f, buffer));
+    } else if v.Kind == .Array {
+        builderAppendByte(b, #char "[");
+        for * v.Items {
+            if itIndex > 0  builderAppendByte(b, #char ",");
+            if !writeCanonical(b, it)  return false;
+        }
+        builderAppendByte(b, #char "]");
+    } else if v.Kind == .Object {
+        order := sortedMembers(v);
+        defer free(order.Data, order.Count * sizeOf(*Member));
+        builderAppendByte(b, #char "{");
+        for order {
+            if itIndex > 0  builderAppendByte(b, #char ",");
+            writeQuoted(b, it.Key, .{});
+            builderAppendByte(b, #char ":");
+            if !writeCanonical(b, *it.Value)  return false;
+        }
+        builderAppendByte(b, #char "}");
+    } else {
+        write(b, v);
+    }
+    return true;
+}
+
+// Appends s as a JSON string. A byte that is not UTF-8 becomes U+FFFD.
+writeQuoted :: (b: *StringBuilder, s: string, options: WriteOptions) {
+    HEX :: "0123456789abcdef";
+    builderAppendByte(b, #char "\"");
+    start: s64 = 0;  // the bytes from here to i need no escape
+    i: s64 = 0;
+    for i < s.Count {
+        c := s[i];
+        if c >= 32 && c < 128 && c != #char "\"" && c != #char "\\" {
+            if !options.HTMLSafe || (c != #char "<" && c != #char ">" && c != #char "&") {
+                i += 1;
+                continue;
+            }
+        }
+        cp := cast(u32) c;
+        size: s64 = 1;
+        ok := true;
+        if c >= 128 {
+            cp, size, ok = Str.decode(s[i..<s.Count]);
+            if ok && !options.ASCII && !(options.HTMLSafe && (cp == 0x2028 || cp == 0x2029)) {
+                i += size;
+                continue;
+            }
+        }
+        builderAppend(b, s[start..<i]);
+        i += size;
+        start = i;
+        if !ok && !options.ASCII {
+            builderAppend(b, "\xEF\xBF\xBD");
+            continue;
+        }
+
+        short: u8 = 0;
+        if cp == {
+            case 34;  short = 34;
+            case 92;  short = 92;
+            case 8;   short = #char "b";
+            case 9;   short = #char "t";
+            case 10;  short = #char "n";
+            case 12;  short = #char "f";
+            case 13;  short = #char "r";
+            case;
+        }
+        builderAppendByte(b, #char "\\");
+        if short != 0 {
+            builderAppendByte(b, short);
+            continue;
+        }
+        unit := cp;
+        if cp >= 0x10000 {
+            high := 0xD800 + ((cp - 0x10000) >> 10);
+            builderAppendByte(b, #char "u");
+            for < k: 0..<4  builderAppendByte(b, HEX[(high >> cast(u32) (k * 4)) & 15]);
+            builderAppendByte(b, #char "\\");
+            unit = 0xDC00 + ((cp - 0x10000) & 0x3FF);
+        }
+        builderAppendByte(b, #char "u");
+        for < k: 0..<4  builderAppendByte(b, HEX[(unit >> cast(u32) (k * 4)) & 15]);
+    }
+    builderAppend(b, s[start..<s.Count]);
+    builderAppendByte(b, #char "\"");
+}
+
+#scope_file
+
+isFinite :: (f: f64) -> bool { return f >= -1.7976931348623157e308 && f <= 1.7976931348623157e308; }
+
+startValue :: (w: *Writer) {
+    if w.AfterKey {
+        w.AfterKey = false;
+        return;
+    }
+    if w.Depth > 0 {
+        if !w.First  builderAppendByte(w.Builder, #char ",");
+        newLine(w);
+    } else if !w.First {
+        builderAppendByte(w.Builder, 10);
+    }
+    w.First = false;
+}
+
+newLine :: (w: *Writer) {
+    if w.Options.Indent.Count == 0  return;
+    builderAppendByte(w.Builder, 10);
+    for 0..<w.Depth  builderAppend(w.Builder, w.Options.Indent);
+}
+
+startContainer :: (w: *Writer, c: u8) {
+    startValue(w);
+    builderAppendByte(w.Builder, c);
+    w.Depth += 1;
+    w.First = true;
+}
+
+endContainer :: (w: *Writer, c: u8) {
+    assert(w.Depth > 0 && !w.AfterKey, "JSON: an end without a start, or a key without a value");
+    w.Depth -= 1;
+    if !w.First  newLine(w);
+    builderAppendByte(w.Builder, c);
+    w.First = false;
+}
+
+// Compares in the order of UTF-16 code units.
+keyLess :: (a: string, b: string) -> bool {
+    n := ifx a.Count < b.Count then a.Count else b.Count;
+    i: s64 = 0;
+    for i < n && a[i] == b[i]  i += 1;
+    if i == n  return a.Count < b.Count;
+    // UTF-8 has the order of the code points. In UTF-16, a code point above 0xFFFF (lead byte 0xF0 and
+    // above) comes before 0xE000 to 0xFFFF (lead byte 0xEE and 0xEF).
+    x := a[i];
+    y := b[i];
+    if x >= 0xF0 && (y == 0xEE || y == 0xEF)  return true;
+    if y >= 0xF0 && (x == 0xEE || x == 0xEF)  return false;
+    return x < y;
+}
+
+// The members of an object in the order of their keys, in context.Allocator.
+sortedMembers :: (v: *Value) -> [] *Member {
+    n := v.Members.Count;
+    from := newArray(n, *Member);
+    to := newArray(n, *Member);
+    for * v.Members  from[itIndex] = it;
+    width: s64 = 1;
+    for width < n {
+        start: s64 = 0;
+        for start < n {
+            middle := ifx start + width < n then start + width else n;
+            end := ifx start + 2 * width < n then start + 2 * width else n;
+            i := start;
+            k := middle;
+            for out: start..<end {
+                if i < middle && (k >= end || !keyLess(from[k].Key, from[i].Key)) {
+                    to[out] = from[i];
+                    i += 1;
+                } else {
+                    to[out] = from[k];
+                    k += 1;
+                }
+            }
+            start = end;
+        }
+        swap := from;
+        from = to;
+        to = swap;
+        width *= 2;
+    }
+    free(to.Data, n * sizeOf(*Member));
+    return from;
+}
