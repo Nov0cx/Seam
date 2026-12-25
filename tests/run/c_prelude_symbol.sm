@@ -1,0 +1,67 @@
+// suite: llvm-only
+// The program declares C symbols that the prelude also declares, with other types. Each caller uses
+// the type of its own declaration.
+
+#import "Core";
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+
+    Handle :: struct { Value: s64; }
+
+    GetProcessHeap :: () -> Handle #foreign KERNEL32;
+    HeapAlloc      :: (heap: Handle, flags: s32, bytes: s64) -> *s64 #foreign KERNEL32;
+    HeapFree       :: (heap: Handle, flags: s32, memory: *s64) #foreign KERNEL32;
+    GetTickCount64 :: () -> s64 #foreign KERNEL32;
+
+    useBlock :: () -> s64 {
+        p := HeapAlloc(GetProcessHeap(), 8, 16);
+        p.* += 7;
+        value := p.*;
+        HeapFree(GetProcessHeap(), 0, p);
+        return value;
+    }
+
+    clockRuns :: () -> bool { return GetTickCount64() > 0; }
+} else {
+    LIBC :: #system_library "libc";
+
+    Timespec :: struct { Seconds: s64; Nanoseconds: s64; }
+
+    clock_gettime :: (clock: s32, time: *Timespec) -> s32 #foreign LIBC;
+    malloc        :: (size: s64) -> *s64 #foreign LIBC;
+    cFree         :: (memory: *s64) -> s64 #foreign LIBC "free";
+    sched_yield   :: () #foreign LIBC;
+
+    useBlock :: () -> s64 {
+        p := malloc(16);
+        p.* = 7;
+        value := p.*;
+        cFree(p);
+        sched_yield();
+        return value;
+    }
+
+    clockRuns :: () -> bool {
+        time: Timespec;
+        return clock_gettime(1, *time) == 0 && time.Seconds + time.Nanoseconds > 0;
+    }
+}
+
+RUNS :: #run clockRuns();
+
+main :: () {
+    print("block %\n", useBlock());
+    print("clock % %\n", clockRuns(), RUNS);
+    p := cast(*u8) alloc(100_000);
+    q := cast(*u8) alloc(100, 64, HEAP_PLATFORM);
+    print("heap % %\n", p[99_999], q[99]);
+    free(p);
+    free(q, allocator = HEAP_PLATFORM);
+}
+
+/* expected
+block 7
+clock true true
+heap 0 0
+*/
