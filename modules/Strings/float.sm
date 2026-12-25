@@ -1,0 +1,425 @@
+// Decimal text and floats: correctly rounded parsing (Eisel-Lemire, with an exact comparison for the rare
+// ambiguous texts) and the shortest text that parses back to the same value (Schubfach)
+// (zlib license, see LICENSE-ZLIB).
+
+FLOAT_TEXT_MAX :: 32;  // bytes that formatF64 and formatF32 need at most
+
+// Parses an optional sign, decimal digits with an optional '.', and an optional exponent. At least one
+// digit is necessary. The result is the nearest f64; a value that is too large gives infinity.
+// Returns (0, false) when s is not such a number.
+parseF64 :: (s: string) -> value: f64, ok: bool {
+    v, n := parseF64Prefix(s);
+    if n == 0 || n != s.Count  return 0.0, false;
+    return v, true;
+}
+
+// Parses the longest number at the start of s as parseF64 does. count is its length in bytes, or 0.
+parseF64Prefix :: (s: string) -> value: f64, count: s64 {
+    i: s64 = 0;
+    neg := false;
+    if s.Count > 0 && (s[0] == #char "-" || s[0] == #char "+") {
+        neg = s[0] == #char "-";
+        i = 1;
+    }
+
+    // The first 19 significant digits fit in a u64.
+    mant: u64 = 0;
+    significant: s64 = 0;
+    dropped: s64 = 0;      // integer digits after the first 19
+    fraction: s64 = 0;     // fraction digits in mant
+    start := i;
+    truncated := false;
+    for i < s.Count {
+        d := s[i] - 48;
+        if d > 9  break;
+        if significant < 19 {
+            mant = mant * 10 + cast(u64) d;
+            if mant != 0  significant += 1;
+        } else {
+            dropped += 1;
+            if d != 0  truncated = true;
+        }
+        i += 1;
+    }
+    digits := i - start;
+    if i < s.Count && s[i] == #char "." {
+        i += 1;
+        first := i;
+        for i < s.Count {
+            d := s[i] - 48;
+            if d > 9  break;
+            if significant < 19 {
+                mant = mant * 10 + cast(u64) d;
+                if mant != 0  significant += 1;
+                fraction += 1;
+            } else if d != 0 {
+                truncated = true;
+            }
+            i += 1;
+        }
+        digits += i - first;
+    }
+    if digits == 0  return 0.0, 0;
+    end := i;
+
+    exponent: s64 = 0;
+    if i < s.Count && (s[i] | 32) == #char "e" {
+        i += 1;
+        expNeg := false;
+        if i < s.Count && (s[i] == #char "-" || s[i] == #char "+") {
+            expNeg = s[i] == #char "-";
+            i += 1;
+        }
+        expStart := i;
+        for i < s.Count {
+            d := s[i] - 48;
+            if d > 9  break;
+            if exponent < 1_000_000_000_000  exponent = exponent * 10 + cast(s64) d;
+            i += 1;
+        }
+        if i == expStart {
+            i = end;       // "1e" is the number 1 and a letter
+            exponent = 0;
+        } else if expNeg {
+            exponent = -exponent;
+        }
+    }
+
+    q := exponent + dropped - fraction;
+    value: f64;
+    if !truncated && mant <= (1 << 53) && q >= -22 && q <= 22 {
+        // Both numbers are exact, so one operation rounds correctly.
+        value = cast(f64) mant;
+        if q < 0  value /= EXACT_POW10[-q];
+        else      value *= EXACT_POW10[q];
+    } else {
+        bits, exact := decimalToBits(mant, q);
+        if truncated && exact {
+            next, nextExact := decimalToBits(mant + 1, q);
+            exact = nextExact && next == bits;
+        }
+        if #unlikely !exact  bits = roundExactly(s[start..<end], exponent, bits);
+        value = (cast(*f64) *bits).*;
+    }
+    return ifx neg then -value else value, i;
+}
+
+// Writes the shortest decimal text that parses back to v into buffer (at least FLOAT_TEXT_MAX bytes) and
+// returns it. The layout is that of JavaScript: 100, 0.25, 1e+21, 1.5e-7, NaN, -Infinity. -0 gives "-0".
+formatF64 :: (v: f64, buffer: [] u8) -> string {
+    x := v;
+    bits := (cast(*u64) *x).*;
+    return formatFloatBits((bits >> 63) != 0, cast(s64) (bits >> 52) & 0x7FF, bits & 0xF_FFFF_FFFF_FFFF, 52, 0x7FF, buffer);
+}
+
+// As formatF64, with the shortest text that parses back to the f32.
+formatF32 :: (v: f32, buffer: [] u8) -> string {
+    x := v;
+    bits := (cast(*u32) *x).*;
+    return formatFloatBits((bits >> 31) != 0, cast(s64) (bits >> 23) & 0xFF, cast(u64) (bits & 0x7F_FFFF), 23, 0xFF, buffer);
+}
+
+#scope_file
+
+#load "float_table.sm";
+
+EXACT_POW10 :: [23] f64.[1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                         1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+F64_INFINITY_BITS :: cast(u64) 0x7FF0_0000_0000_0000;
+
+mulWide :: (a: u64, b: u64) -> high: u64, low: u64 #force_inline {
+    aLo := a & 0xFFFF_FFFF;
+    aHi := a >> 32;
+    bLo := b & 0xFFFF_FFFF;
+    bHi := b >> 32;
+    ll := aLo * bLo;
+    lh := aLo * bHi;
+    hl := aHi * bLo;
+    mid := (ll >> 32) + (lh & 0xFFFF_FFFF) + (hl & 0xFFFF_FFFF);
+    return aHi * bHi + (lh >> 32) + (hl >> 32) + (mid >> 32), (mid << 32) | (ll & 0xFFFF_FFFF);
+}
+
+leadingZeros :: (x: u64) -> s64 {
+    n: s64 = 0;
+    v := x;
+    if (v >> 32) == 0 { n += 32; v <<= 32; }
+    if (v >> 48) == 0 { n += 16; v <<= 16; }
+    if (v >> 56) == 0 { n += 8;  v <<= 8; }
+    if (v >> 60) == 0 { n += 4;  v <<= 4; }
+    if (v >> 62) == 0 { n += 2;  v <<= 2; }
+    if (v >> 63) == 0  n += 1;
+    return n;
+}
+
+// The bits of the f64 nearest to mant * 10^q (Lemire, "Number Parsing at a Gigabyte per Second").
+// exact is false when the 128-bit product cannot decide the rounding; bits is then at most a few
+// units in the last place away.
+decimalToBits :: (mant: u64, q: s64) -> bits: u64, exact: bool {
+    if mant == 0 || q < POW10_MIN  return 0, true;
+    if q > 308  return F64_INFINITY_BITS, true;
+
+    lz := leadingZeros(mant);
+    w := mant << cast(u64) lz;
+    index := (q - POW10_MIN) * 2;
+    high, low := mulWide(w, POW10[index]);
+    if (high & 0x1FF) == 0x1FF {
+        second, _ := mulWide(w, POW10[index + 1]);
+        low += second;
+        if low < second  high += 1;
+    }
+    exact := low != 0xFFFF_FFFF_FFFF_FFFF || (q >= -27 && q <= 55);
+
+    top := cast(s64) (high >> 63);
+    shift := cast(u64) (top + 9);
+    m := high >> shift;
+    e := ((217706 * q) >> 16) + 63 + top - lz + 1023;
+    if e <= 0 {
+        if e <= -63  return 0, exact;
+        m >>= cast(u64) (1 - e);
+        m = (m + (m & 1)) >> 1;
+        return m, exact;               // a round up to 2^52 gives the smallest normal number
+    }
+    // A tie between two floats: round to even.
+    if low <= 1 && q >= -4 && q <= 23 && (m & 3) == 1 && (m << shift) == high  m &= ~cast(u64) 1;
+    m = (m + (m & 1)) >> 1;
+    if m >= (cast(u64) 2 << 52) {
+        m = cast(u64) 1 << 52;
+        e += 1;
+    }
+    if e >= 0x7FF  return F64_INFINITY_BITS, exact;
+    return (cast(u64) e << 52) | (m & 0xF_FFFF_FFFF_FFFF), exact;
+}
+
+// A natural number for the exact comparison, least significant limb first.
+BigNat :: struct {
+    Limbs: [160] u32;
+    Count: s64;
+}
+
+bigMulAdd :: (n: *BigNat, factor: u32, add: u32) {
+    carry := cast(u64) add;
+    for i: 0..<n.Count {
+        x := cast(u64) n.Limbs[i] * cast(u64) factor + carry;
+        n.Limbs[i] = cast(u32) (x & 0xFFFF_FFFF);
+        carry = x >> 32;
+    }
+    if carry != 0 {
+        n.Limbs[n.Count] = cast(u32) carry;
+        n.Count += 1;
+    }
+}
+
+bigMulPow5 :: (n: *BigNat, power: s64) {
+    p := power;
+    for p >= 13 {
+        bigMulAdd(n, 1_220_703_125, 0);  // 5^13
+        p -= 13;
+    }
+    for 0..<p  bigMulAdd(n, 5, 0);
+}
+
+bigShiftLeft :: (n: *BigNat, bits: s64) {
+    if n.Count == 0  return;
+    limbs := bits / 32;
+    if limbs > 0 {
+        for < i: 0..<n.Count  n.Limbs[i + limbs] = n.Limbs[i];
+        for i: 0..<limbs      n.Limbs[i] = 0;
+        n.Count += limbs;
+    }
+    rest := bits % 32;
+    if rest > 0  bigMulAdd(n, cast(u32) 1 << cast(u32) rest, 0);
+}
+
+bigCompare :: (a: *BigNat, b: *BigNat) -> s64 {
+    if a.Count != b.Count  return ifx a.Count < b.Count then -1 else 1;
+    for < i: 0..<a.Count {
+        if a.Limbs[i] != b.Limbs[i]  return ifx a.Limbs[i] < b.Limbs[i] then -1 else 1;
+    }
+    return 0;
+}
+
+// Compares digits * 10^q with the middle between the float with these bits and the next one.
+compareWithMiddle :: (digits: *BigNat, q: s64, bits: u64) -> s64 {
+    e := cast(s64) (bits >> 52);
+    m := bits & 0xF_FFFF_FFFF_FFFF;
+    if e == 0  e = 1;
+    else       m |= cast(u64) 1 << 52;
+    m = m * 2 + 1;                       // the middle is m * 2^(e - 1076)
+
+    a := digits.*;
+    b: BigNat;
+    b.Limbs[0] = cast(u32) (m & 0xFFFF_FFFF);
+    b.Limbs[1] = cast(u32) (m >> 32);
+    b.Count = ifx b.Limbs[1] != 0 then 2 else 1;
+    if q >= 0  bigMulPow5(*a, q);
+    else       bigMulPow5(*b, -q);
+    shift := q - (e - 1076);
+    if shift >= 0  bigShiftLeft(*a, shift);
+    else           bigShiftLeft(*b, -shift);
+    return bigCompare(*a, *b);
+}
+
+// Corrects guess to the float nearest to text (digits with an optional '.') * 10^exponent.
+roundExactly :: (text: string, exponent: s64, guess: u64) -> u64 #cold {
+    MAX_DIGITS :: 800;  // a middle between two floats has at most 768 significant digits
+    n: BigNat;
+    q := exponent;
+    count: s64 = 0;
+    rest := false;
+    point := false;
+    for i: 0..<text.Count {
+        if text[i] == #char "." { point = true; continue; }
+        d := cast(u32) (text[i] - 48);
+        if count == 0 && d == 0 {
+            if point  q -= 1;
+            continue;
+        }
+        if count < MAX_DIGITS {
+            bigMulAdd(*n, 10, d);
+            count += 1;
+            if point  q -= 1;
+        } else {
+            if d != 0  rest = true;
+            if !point  q += 1;
+        }
+    }
+    if rest {
+        bigMulAdd(*n, 10, 1);
+        q -= 1;
+    }
+
+    bits := guess;
+    for true {
+        if bits < F64_INFINITY_BITS {
+            c := compareWithMiddle(*n, q, bits);
+            if c > 0 || (c == 0 && (bits & 1) == 1) { bits += 1; continue; }
+        }
+        if bits > 0 {
+            c := compareWithMiddle(*n, q, bits - 1);
+            if c < 0 || (c == 0 && (bits & 1) == 1) { bits -= 1; continue; }
+        }
+        break;
+    }
+    return bits;
+}
+
+// The high 64 bits of g * x / 2^64 with the lost bits in bit 0.
+roundToOdd :: (gHigh: u64, gLow: u64, x: u64) -> u64 #force_inline {
+    carry, _ := mulWide(gLow, x);
+    high, low := mulWide(gHigh, x);
+    low += carry;
+    if low < carry  high += 1;
+    return ifx low > 1 then high | 1 else high;
+}
+
+// The shortest decimal digits * 10^exp10 in the rounding interval of c * 2^q
+// (Giulietti, "The Schubfach way to render doubles"). narrow: the lower neighbor is at half the distance.
+shortestDecimal :: (c: u64, q: s64, narrow: bool) -> digits: u64, exp10: s64 {
+    even := c & 1;
+    k := (q * 1262611 - (ifx narrow then 524031 else 0)) >> 22;
+    h := cast(u64) (q + ((-k * 1741647) >> 19) + 1);
+    index := (-k - POW10_MIN) * 2;
+    gHigh := POW10[index];
+    gLow := POW10[index + 1];
+    if -k > 55  gLow += 1;               // Schubfach rounds up; the entries above 10^55 are rounded down
+
+    lower := roundToOdd(gHigh, gLow, (4 * c - (ifx narrow then 1 else 2)) << h) + even;
+    value := roundToOdd(gHigh, gLow, (4 * c) << h);
+    upper := roundToOdd(gHigh, gLow, (4 * c + 2) << h) - even;
+
+    s := value / 4;
+    if s >= 10 {
+        t := s / 10;
+        down := lower <= 40 * t;
+        up := 40 * t + 40 <= upper;
+        if down != up  return ifx up then t + 1 else t, k + 1;
+    }
+    down := lower <= 4 * s;
+    up := 4 * s + 4 <= upper;
+    if down != up  return ifx up then s + 1 else s, k;
+    middle := 4 * s + 2;
+    return ifx value > middle || (value == middle && (s & 1) != 0) then s + 1 else s, k;
+}
+
+formatFloatBits :: (neg: bool, exponent: s64, mantissa: u64, mantissaBits: s64, special: s64, buffer: [] u8) -> string {
+    n: s64 = 0;
+    if neg && !(exponent == special && mantissa != 0) {
+        buffer[0] = #char "-";
+        n = 1;
+    }
+    if exponent == special  return putText(buffer, n, ifx mantissa != 0 then "NaN" else "Infinity");
+    if exponent == 0 && mantissa == 0  return putText(buffer, n, "0");
+
+    bias := (special >> 1) + mantissaBits;
+    c := mantissa;
+    q := 1 - bias;
+    if exponent != 0 {
+        c |= cast(u64) 1 << cast(u64) mantissaBits;
+        q = exponent - bias;
+    }
+    value, exp10 := shortestDecimal(c, q, mantissa == 0 && exponent > 1);
+    for value % 10 == 0 {
+        value /= 10;
+        exp10 += 1;
+    }
+
+    digits: [20] u8;
+    first: s64 = 20;
+    for value > 0 {
+        first -= 1;
+        digits[first] = cast(u8) (48 + value % 10);
+        value /= 10;
+    }
+    count := 20 - first;
+    point := count + exp10;              // the value is 0.digits * 10^point
+
+    if point > 21 || point < -5 {
+        buffer[n] = digits[first];
+        n += 1;
+        if count > 1 {
+            buffer[n] = #char ".";
+            n += 1;
+            n = putDigits(buffer, n, digits[first + 1..<20]);
+        }
+        buffer[n] = #char "e";
+        e := point - 1;
+        buffer[n + 1] = ifx e < 0 then cast(u8) #char "-" else cast(u8) #char "+";
+        n += 2;
+        if e < 0  e = -e;
+        if e >= 100 { buffer[n] = cast(u8) (48 + e / 100);     n += 1; }
+        if e >= 10  { buffer[n] = cast(u8) (48 + e / 10 % 10); n += 1; }
+        buffer[n] = cast(u8) (48 + e % 10);
+        return cast(string) buffer[0..<n + 1];
+    }
+    if point <= 0 {
+        buffer[n] = 48;
+        buffer[n + 1] = #char ".";
+        n += 2;
+        for 0..<-point {
+            buffer[n] = 48;
+            n += 1;
+        }
+        n = putDigits(buffer, n, digits[first..<20]);
+    } else if point >= count {
+        n = putDigits(buffer, n, digits[first..<20]);
+        for 0..<point - count {
+            buffer[n] = 48;
+            n += 1;
+        }
+    } else {
+        n = putDigits(buffer, n, digits[first..<first + point]);
+        buffer[n] = #char ".";
+        n = putDigits(buffer, n + 1, digits[first + point..<20]);
+    }
+    return cast(string) buffer[0..<n];
+}
+
+putDigits :: (buffer: [] u8, at: s64, digits: [] u8) -> s64 {
+    for i: 0..<digits.Count  buffer[at + i] = digits[i];
+    return at + digits.Count;
+}
+
+putText :: (buffer: [] u8, at: s64, text: string) -> string {
+    return cast(string) buffer[0..<putDigits(buffer, at, cast([] u8) text)];
+}
