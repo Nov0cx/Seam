@@ -1,0 +1,952 @@
+// Model: gltf.sm (zlib license, see LICENSE-ZLIB).
+//
+// glTF 2.0: .gltf with files, with data URIs or both, and .glb. Line strips, triangle strips and fans become
+// lists. The extensions are in SUPPORTED_EXTENSIONS.
+
+SUPPORTED_EXTENSIONS :: string.[
+    "KHR_lights_punctual", "KHR_mesh_quantization", "KHR_texture_transform", "KHR_node_visibility",
+    "KHR_materials_anisotropy", "KHR_materials_clearcoat", "KHR_materials_dispersion", "KHR_materials_emissive_strength",
+    "KHR_materials_ior", "KHR_materials_iridescence", "KHR_materials_pbrSpecularGlossiness", "KHR_materials_sheen",
+    "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_unlit", "KHR_materials_variants",
+    "KHR_materials_volume", "EXT_mesh_gpu_instancing",
+    "EXT_meshopt_compression", "KHR_meshopt_compression",
+    // The file of the image is loaded, but the Image module cannot decode it.
+    "KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif",
+];
+
+loadGLB :: (l: *Loader, data: [] u8) -> bool {
+    if data.Count < 20  return fail(l, .InvalidData, "the GLB header is too short");
+    if littleU32(data, 4) != 2  return fail(l, .UnsupportedVersion, "only version 2 of GLB is supported");
+    end := Math.min(cast(s64) littleU32(data, 8), data.Count);
+    text: string;
+    binary: [] u8;
+    pos: s64 = 12;
+    for pos + 8 <= end {
+        size := cast(s64) littleU32(data, pos);
+        kind := littleU32(data, pos + 4);
+        pos += 8;
+        if size > end - pos  return fail(l, .InvalidData, "a GLB chunk is larger than the file");
+        chunk := data[pos..<pos + size];
+        if kind == 0x4E4F_534A && text.Count == 0         text = cast(string) chunk;  // "JSON"
+        else if kind == 0x004E_4942 && binary.Count == 0  binary = chunk;             // "BIN"
+        pos += (size + 3) & ~3;
+    }
+    return loadGLTF(l, text, binary);
+}
+
+// binary is the BIN chunk of a GLB file.
+loadGLTF :: (l: *Loader, text: string, binary: [] u8) -> bool {
+    doc, err := JSON.parse(text, .{}, l.Scratch);
+    if err.Kind != .None  return fail(l, .InvalidData, err.Message, err.Line);
+    g := GLTF.{ L = l, Root = *doc.Root };
+    asset := JSON.get(g.Root, "asset");
+    version := JSON.getString(asset, "minVersion", JSON.getString(asset, "version"));
+    if version != "2.0"  return fail(l, .UnsupportedVersion, "only version 2.0 of glTF is supported");
+    for * JSON.elements(JSON.get(g.Root, "extensionsRequired")) {
+        name, _ := JSON.asString(it);
+        known := false;
+        for SUPPORTED_EXTENSIONS  if it == name  known = true;
+        if !known {
+            warn(l, "the extension % is not supported", name);
+            return fail(l, .UnsupportedExtension, unsupportedMessage(name));
+        }
+    }
+    s := *l.Scene;
+    s.Generator = textOf(*g, asset, "generator");
+    s.Copyright = textOf(*g, asset, "copyright");
+    s.Extras = extrasOf(*g, g.Root);
+
+    if !loadBuffers(*g, binary)  return false;
+    loadTextures(*g);
+    loadMaterials(*g);
+    ok := loadMeshes(*g) && loadNodes(*g) && loadSkins(*g) && loadAnimations(*g);
+    if !ok  return ifx l.Error.Kind == .None then fail(l, .InvalidData, "the glTF data is not correct") else false;
+    if g.Bad  return fail(l, .InvalidData, "an index in the glTF text is not correct");
+    return true;
+}
+
+// Also for base64 with line ends, and with the letters '-' and '_'.
+decodeBase64 :: (s: string, allocator: Allocator) -> [] u8, bool {
+    out := newArray(s.Count / 4 * 3 + 3, u8, allocator);
+    n: s64 = 0;
+    bits: u32 = 0;
+    have: u32 = 0;
+    for i: 0..<s.Count {
+        c := s[i];
+        value: u8;
+        if Str.isUpper(c)                          value = c - 65;
+        else if Str.isLower(c)                     value = c - 71;
+        else if Str.isDigit(c)                     value = c + 4;
+        else if c == #char "+" || c == #char "-"   value = 62;
+        else if c == #char "/" || c == #char "_"   value = 63;
+        else if c == #char "="                     break;
+        else if Str.isSpace(c)                     continue;
+        else                                       return .{}, false;
+        bits = (bits << 6) | cast(u32) value;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out[n] = cast(u8) ((bits >> have) & 0xFF);
+            n += 1;
+        }
+    }
+    return out[0..<n], true;
+}
+
+#scope_file
+
+GLTF :: struct {
+    L:       *Loader;
+    Root:    *JSON.Value;
+    Buffers: [] [] u8;
+    Views:   [] [] u8;  // the decoded data of compressed buffer views
+    Bad:     bool;     // an index is outside its array
+}
+
+// Error messages are constants, so only the common compressions have their own text.
+unsupportedMessage :: (name: string) -> string {
+    if name == "KHR_draco_mesh_compression"  return "KHR_draco_mesh_compression is not supported";
+    return "a required glTF extension is not supported";
+}
+
+littleU32 :: (d: [] u8, at: s64) -> u32 {
+    return cast(u32) d[at] | (cast(u32) d[at + 1] << 8) | (cast(u32) d[at + 2] << 16) | (cast(u32) d[at + 3] << 24);
+}
+
+list :: (g: *GLTF, key: string) -> [] JSON.Value { return JSON.elements(JSON.get(g.Root, key)); }
+
+textOf :: (g: *GLTF, v: *JSON.Value, key: string) -> string {
+    return Str.clone(JSON.getString(v, key), g.L.A);
+}
+
+extrasOf :: (g: *GLTF, v: *JSON.Value) -> string {
+    extras := JSON.get(v, "extras");
+    return ifx extras != null then JSON.toString(extras, .{}, g.L.A) else "";
+}
+
+extension :: (v: *JSON.Value, name: string) -> *JSON.Value {
+    return JSON.get(JSON.get(v, "extensions"), name);
+}
+
+// The index at key, or -1 when it is not there. An index that is not below count marks the file as bad.
+reference :: (g: *GLTF, v: *JSON.Value, key: string, count: s64) -> s32 {
+    r := JSON.get(v, key);
+    if r == null  return -1;
+    index, ok := checkIndex(g, r, count);
+    return ifx ok then index else -1;
+}
+
+checkIndex :: (g: *GLTF, v: *JSON.Value, count: s64) -> s32, bool {
+    index, ok := JSON.asS64(v);
+    if ok && index >= 0 && index < count  return cast(s32) index, true;
+    g.Bad = true;
+    return -1, false;
+}
+
+number :: (v: *JSON.Value, key: string, fallback: f32) -> f32 {
+    return cast(f32) JSON.getF64(v, key, cast(f64) fallback);
+}
+
+numbers :: (v: *JSON.Value, key: string, out: [] f32) -> bool {
+    items := JSON.elements(JSON.get(v, key));
+    if items.Count < out.Count  return false;
+    for i: 0..<out.Count {
+        f, _ := JSON.asF64(*items[i]);
+        out[i] = cast(f32) f;
+    }
+    return true;
+}
+
+vector2 :: (v: *JSON.Value, key: string, fallback: Vec2) -> Vec2 {
+    f: [2] f32;
+    return ifx numbers(v, key, f) then Vec2.{f[0], f[1]} else fallback;
+}
+
+vector3 :: (v: *JSON.Value, key: string, fallback: Vec3) -> Vec3 {
+    f: [3] f32;
+    return ifx numbers(v, key, f) then Vec3.{f[0], f[1], f[2]} else fallback;
+}
+
+vector4 :: (v: *JSON.Value, key: string, fallback: Vec4) -> Vec4 {
+    f: [4] f32;
+    return ifx numbers(v, key, f) then Vec4.{f[0], f[1], f[2], f[3]} else fallback;
+}
+
+// Buffers.
+
+decodePercent :: (s: string, allocator: Allocator) -> string {
+    out := newArray(s.Count, u8, allocator);
+    n: s64 = 0;
+    i: s64 = 0;
+    for i < s.Count {
+        out[n] = s[i];
+        if s[i] == #char "%" && i + 2 < s.Count {
+            value, ok := Str.parseU64(s[i + 1..<i + 3], 16);
+            if ok {
+                out[n] = cast(u8) value;
+                i += 2;
+            }
+        }
+        n += 1;
+        i += 1;
+    }
+    return cast(string) out[0..<n];
+}
+
+// Splits "data:mime;base64,text". ok is false when uri is not a data URI, or its data is bad.
+decodeDataURI :: (uri: string, allocator: Allocator) -> data: [] u8, mime: string, ok: bool {
+    if !Str.startsWith(uri, "data:")  return .{}, "", false;
+    head, body, found := Str.cut(uri[5..<uri.Count], ",");
+    if !found  return .{}, "", false;
+    mime, _, _ := Str.cut(head, ";");
+    if Str.endsWith(head, ";base64") {
+        data, ok := decodeBase64(body, allocator);
+        return data, mime, ok;
+    }
+    return cast([] u8) decodePercent(body, allocator), mime, true;
+}
+
+loadBuffers :: (g: *GLTF, binary: [] u8) -> bool {
+    l := g.L;
+    items := list(g, "buffers");
+    g.Buffers = newArray(items.Count, [] u8, l.Scratch);
+    for * items {
+        size := JSON.getS64(it, "byteLength");
+        uri := JSON.getString(it, "uri");
+        data: [] u8;
+        ok := true;
+        if uri.Count == 0 {
+            // The first buffer of a GLB file. A buffer without data is the fallback of a compression.
+            if itIndex == 0  data = binary;
+        } else if Str.startsWith(uri, "data:") {
+            data, _, ok = decodeDataURI(uri, l.Scratch);
+            if !ok  return fail(l, .InvalidData, "a data URI of a buffer is not correct");
+        } else {
+            data, ok = readExternal(l, decodePercent(uri, l.Scratch), l.Scratch);
+            if !ok && isFallback(it) {
+                data = .{};
+                size = 0;
+            } else if !ok  return fail(l, .FileError, "a buffer file of the glTF model cannot be read");
+        }
+        if size < 0 || (uri.Count > 0 && size > data.Count)  return fail(l, .InvalidData, "a buffer is shorter than its byteLength");
+        g.Buffers[itIndex] = data[0..<Math.min(size, data.Count)];
+    }
+    return true;
+}
+
+// A buffer for loaders without the decompression.
+isFallback :: (buffer: *JSON.Value) -> bool {
+    return JSON.getBool(extension(buffer, "KHR_meshopt_compression"), "fallback") || JSON.getBool(extension(buffer, "EXT_meshopt_compression"), "fallback");
+}
+
+// The decoded data of a compressed buffer view.
+decodedView :: (g: *GLTF, index: s64, compression: *JSON.Value) -> data: [] u8, stride: s64, ok: bool {
+    l := g.L;
+    stride := JSON.getS64(compression, "byteStride");
+    if g.Views.Count == 0  g.Views = newArray(list(g, "bufferViews").Count, [] u8, l.Scratch);
+    if g.Views[index].Count > 0  return g.Views[index], stride, true;
+    buffer := reference(g, compression, "buffer", g.Buffers.Count);
+    if buffer < 0  return .{}, 0, false;
+    data := g.Buffers[buffer];
+    offset := JSON.getS64(compression, "byteOffset");
+    length := JSON.getS64(compression, "byteLength");
+    if offset < 0 || length < 0 || offset > data.Count || length > data.Count - offset  return .{}, 0, false;
+    out, ok := decodeMeshopt(data[offset..<offset + length], JSON.getS64(compression, "count"), stride, JSON.getString(compression, "mode"), JSON.getString(compression, "filter"), l.Scratch);
+    if !ok {
+        fail(l, .InvalidData, "a buffer view with meshopt compression is not correct");
+        return .{}, 0, false;
+    }
+    g.Views[index] = out;
+    return out, stride, true;
+}
+
+// The bytes of a buffer view, and its stride (0: none).
+bufferView :: (g: *GLTF, index: s64) -> data: [] u8, stride: s64, ok: bool {
+    views := list(g, "bufferViews");
+    if index < 0 || index >= views.Count  return .{}, 0, false;
+    view := *views[index];
+    compression := extension(view, "KHR_meshopt_compression");
+    if compression == null  compression = extension(view, "EXT_meshopt_compression");
+    if compression != null {
+        out, elementStride, ok := decodedView(g, index, compression);
+        return out, elementStride, ok;
+    }
+    buffer := reference(g, view, "buffer", g.Buffers.Count);
+    if buffer < 0  return .{}, 0, false;
+    data := g.Buffers[buffer];
+    offset := JSON.getS64(view, "byteOffset");
+    length := JSON.getS64(view, "byteLength");
+    if offset < 0 || length < 0 || offset > data.Count || length > data.Count - offset  return .{}, 0, false;
+    return data[offset..<offset + length], JSON.getS64(view, "byteStride"), true;
+}
+
+// The elements of an accessor. A sparse accessor is a copy with its changes.
+Elements :: struct {
+    Data:       *u8;
+    Count:      s64;
+    Stride:     s64;
+    Type:       s64;   // 5120 BYTE, 5121 UNSIGNED_BYTE, 5122 SHORT, 5123 UNSIGNED_SHORT, 5125 UNSIGNED_INT, 5126 FLOAT
+    Components: s64;
+    Normalized: bool;
+}
+
+componentSize :: (type: s64) -> s64 {
+    if type == {
+        case 5120, 5121;  return 1;
+        case 5122, 5123;  return 2;
+        case 5125, 5126;  return 4;
+    }
+    return 0;
+}
+
+elementsOf :: (g: *GLTF, accessor: s32) -> Elements, bool {
+    accessors := list(g, "accessors");
+    if accessor < 0 || accessor >= accessors.Count  return .{}, false;
+    a := *accessors[accessor];
+    e := Elements.{
+        Count = JSON.getS64(a, "count"),
+        Type = JSON.getS64(a, "componentType"),
+        Normalized = JSON.getBool(a, "normalized"),
+    };
+    type := JSON.getString(a, "type");
+    if type == {
+        case "SCALAR";  e.Components = 1;
+        case "VEC2";    e.Components = 2;
+        case "VEC3";    e.Components = 3;
+        case "VEC4";    e.Components = 4;
+        case "MAT4";    e.Components = 16;
+        case;           return .{}, false;
+    }
+    size := componentSize(e.Type) * e.Components;
+    if size == 0 || e.Count < 0 || e.Count > 0x7FFF_FFFF  return .{}, false;
+    e.Stride = size;
+
+    if JSON.get(a, "bufferView") != null {
+        data, stride, ok := bufferView(g, JSON.getS64(a, "bufferView", -1));
+        offset := JSON.getS64(a, "byteOffset");
+        if stride != 0  e.Stride = stride;
+        if !ok || e.Stride < size || e.Stride > 4096 || offset < 0 || offset > data.Count  return .{}, false;
+        if e.Count > 0 && (e.Count - 1) * e.Stride + size > data.Count - offset  return .{}, false;
+        e.Data = data.Data + offset;
+    } else {
+        // Without a buffer view all elements are zero. The limit stops small files that need all the memory.
+        if e.Count > 1 << 26  return .{}, false;
+        e.Data = newArray(e.Count * size, u8, g.L.Scratch).Data;
+    }
+
+    sparse := JSON.get(a, "sparse");
+    if sparse == null  return e, true;
+    count := JSON.getS64(sparse, "count");
+    indices := JSON.get(sparse, "indices");
+    values := JSON.get(sparse, "values");
+    indexData, _, okIndices := bufferView(g, JSON.getS64(indices, "bufferView", -1));
+    valueData, _, okValues := bufferView(g, JSON.getS64(values, "bufferView", -1));
+    indexType := JSON.getS64(indices, "componentType");
+    indexSize := componentSize(indexType);
+    indexOffset := JSON.getS64(indices, "byteOffset");
+    valueOffset := JSON.getS64(values, "byteOffset");
+    if !okIndices || !okValues || indexSize == 0 || count < 0 || count > e.Count || indexOffset < 0 || valueOffset < 0 ||
+       indexOffset > indexData.Count || valueOffset > valueData.Count ||
+       count * indexSize > indexData.Count - indexOffset || count * size > valueData.Count - valueOffset  return .{}, false;
+    copy := newArray(e.Count * size, u8, g.L.Scratch);
+    for i: 0..<e.Count  copyMemory(copy.Data + i * size, e.Data + i * e.Stride, size);
+    e.Data = copy.Data;
+    e.Stride = size;
+    for i: 0..<count {
+        target := cast(s64) readUnsigned(indexData.Data + indexOffset + i * indexSize, indexType);
+        if target >= e.Count  return .{}, false;
+        copyMemory(copy.Data + target * size, valueData.Data + valueOffset + i * size, size);
+    }
+    return e, true;
+}
+
+readUnsigned :: (p: *u8, type: s64) -> u32 {
+    if type == 5121  return cast(u32) p.*;
+    if type == 5123  return cast(u32) p[0] | (cast(u32) p[1] << 8);
+    return cast(u32) p[0] | (cast(u32) p[1] << 8) | (cast(u32) p[2] << 16) | (cast(u32) p[3] << 24);
+}
+
+readComponent :: (p: *u8, type: s64, normalized: bool) -> f32 {
+    if type == 5126 {
+        f: f32;
+        copyMemory(*f, p, 4);
+        return f;
+    }
+    v: f32;
+    limit: f32 = 1;
+    if type == {
+        case 5120;  v = cast(f32) cast(s8) p.*; limit = 127;
+        case 5122;  v = cast(f32) cast(s16) readUnsigned(p, 5123); limit = 32767;
+        case 5121;  v = cast(f32) p.*; limit = 255;
+        case 5123;  v = cast(f32) readUnsigned(p, type); limit = 65535;
+        case;       v = cast(f32) readUnsigned(p, type);
+    }
+    return ifx normalized then Math.max(v / limit, cast(f32) -1.0) else v;
+}
+
+// Reads an accessor as T, a struct of f32. The accessor must have `components` components, or one less
+// when lastOne is true; the last component is then 1.
+readVectors :: (g: *GLTF, accessor: s32, $T: Type, allocator: Allocator, lastOne := false) -> [] T, bool {
+    WIDTH :: sizeOf(T) / 4;
+    e, ok := elementsOf(g, accessor);
+    if !ok || (e.Components != WIDTH && !(lastOne && e.Components == WIDTH - 1))  return .{}, false;
+    r := newArray(e.Count, T, allocator);
+    out := cast(*f32) r.Data;
+    size := componentSize(e.Type);
+    for i: 0..<e.Count {
+        p := e.Data + i * e.Stride;
+        for c: 0..<e.Components  out[c] = readComponent(p + c * size, e.Type, e.Normalized);
+        if e.Components < WIDTH  out[WIDTH - 1] = 1;
+        out += WIDTH;
+    }
+    return r, true;
+}
+
+// Images, textures and materials.
+
+loadTextures :: (g: *GLTF) {
+    l := g.L;
+    images := list(g, "images");
+    l.Scene.Images = newArray(images.Count, ImageFile, l.A);
+    for * images {
+        image := *l.Scene.Images[itIndex];
+        image.Name = textOf(g, it, "name");
+        image.MIMEType = textOf(g, it, "mimeType");
+        uri := JSON.getString(it, "uri");
+        if Str.startsWith(uri, "data:") {
+            data, mime, ok := decodeDataURI(uri, l.A);
+            if !ok  warn(l, "the data URI of image % is not correct", itIndex);
+            image.Data = data;
+            if image.MIMEType.Count == 0  image.MIMEType = Str.clone(mime, l.A);
+        } else if uri.Count > 0 {
+            image.Path = decodePercent(uri, l.A);
+            if !l.Options.SkipImageFiles  image.Data, _ = readExternal(l, image.Path, l.A);
+        } else {
+            data, _, ok := bufferView(g, JSON.getS64(it, "bufferView", -1));
+            if ok  image.Data = copyItems(data, l.A);
+            else   warn(l, "image % has no data", itIndex);
+        }
+    }
+
+    samplers := list(g, "samplers");
+    textures := list(g, "textures");
+    l.Scene.Textures = newDefaults(textures.Count, Texture, l.A);
+    for * textures {
+        t := *l.Scene.Textures[itIndex];
+        t.Name = textOf(g, it, "name");
+        t.Image = reference(g, it, "source", images.Count);
+        // An image of an extension replaces the source only when there is no other image.
+        EXTENSIONS :: string.["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"];
+        for name: EXTENSIONS  if t.Image < 0  t.Image = reference(g, extension(it, name), "source", images.Count);
+        sampler := reference(g, it, "sampler", samplers.Count);
+        if sampler < 0  continue;
+        s := *samplers[sampler];
+        t.WrapU = wrapOf(JSON.getS64(s, "wrapS"));
+        t.WrapV = wrapOf(JSON.getS64(s, "wrapT"));
+        if JSON.getS64(s, "magFilter") == {
+            case 9728;  t.MagFilter = .Nearest;
+            case 9729;  t.MagFilter = .Linear;
+        }
+        if JSON.getS64(s, "minFilter") == {
+            case 9728;  t.MinFilter = .Nearest;
+            case 9729;  t.MinFilter = .Linear;
+            case 9984;  t.MinFilter = .Nearest; t.MipFilter = .Nearest;
+            case 9985;  t.MinFilter = .Linear;  t.MipFilter = .Nearest;
+            case 9986;  t.MinFilter = .Nearest; t.MipFilter = .Linear;
+            case 9987;  t.MinFilter = .Linear;  t.MipFilter = .Linear;
+        }
+    }
+}
+
+wrapOf :: (value: s64) -> Wrap {
+    if value == 33071  return .Clamp;
+    if value == 33648  return .Mirror;
+    return .Repeat;
+}
+
+textureInfo :: (g: *GLTF, v: *JSON.Value, key: string) -> TextureUse {
+    info := JSON.get(v, key);
+    use: TextureUse;
+    if info == null  return use;
+    use.Texture = reference(g, info, "index", g.L.Scene.Textures.Count);
+    use.UVSet = cast(s32) JSON.getS64(info, "texCoord");
+    use.Strength = number(info, "scale", number(info, "strength", 1));
+    transform := extension(info, "KHR_texture_transform");
+    if transform != null {
+        use.Offset = vector2(transform, "offset", .{0, 0});
+        use.UVScale = vector2(transform, "scale", .{1, 1});
+        use.Rotation = number(transform, "rotation", 0);
+        use.UVSet = cast(s32) JSON.getS64(transform, "texCoord", cast(s64) use.UVSet);
+    }
+    return use;
+}
+
+loadMaterials :: (g: *GLTF) {
+    l := g.L;
+    variants := JSON.elements(JSON.get(extension(g.Root, "KHR_materials_variants"), "variants"));
+    l.Scene.Variants = newArray(variants.Count, string, l.A);
+    for * variants  l.Scene.Variants[itIndex] = textOf(g, it, "name");
+
+    ONE :: Vec3.{1, 1, 1};
+    items := list(g, "materials");
+    l.Scene.Materials = newDefaults(items.Count, Material, l.A);
+    for * v: items {
+        m := *l.Scene.Materials[itIndex];
+        m.Name = textOf(g, v, "name");
+        m.Extras = extrasOf(g, v);
+        m.DoubleSided = JSON.getBool(v, "doubleSided");
+        m.AlphaCutoff = number(v, "alphaCutoff", 0.5);
+        mode := JSON.getString(v, "alphaMode");
+        if mode == "MASK"        m.AlphaMode = .Mask;
+        else if mode == "BLEND"  m.AlphaMode = .Blend;
+
+        pbr := JSON.get(v, "pbrMetallicRoughness");
+        m.BaseColor = vector4(pbr, "baseColorFactor", .{1, 1, 1, 1});
+        m.BaseColorMap = textureInfo(g, pbr, "baseColorTexture");
+        m.Metallic = number(pbr, "metallicFactor", 1);
+        m.Roughness = number(pbr, "roughnessFactor", 1);
+        m.MetallicMap = textureInfo(g, pbr, "metallicRoughnessTexture");
+        m.RoughnessMap = m.MetallicMap;
+        m.NormalMap = textureInfo(g, v, "normalTexture");
+        m.OcclusionMap = textureInfo(g, v, "occlusionTexture");
+        m.EmissiveMap = textureInfo(g, v, "emissiveTexture");
+        m.Emissive = vector3(v, "emissiveFactor", .{}) * number(extension(v, "KHR_materials_emissive_strength"), "emissiveStrength", 1);
+
+        if extension(v, "KHR_materials_unlit") != null  m.Shading = .Unlit;
+        m.IOR = number(extension(v, "KHR_materials_ior"), "ior", 1.5);
+        m.Dispersion = number(extension(v, "KHR_materials_dispersion"), "dispersion", 0);
+
+        e := extension(v, "KHR_materials_pbrSpecularGlossiness");
+        if e != null {
+            m.Shading = .Phong;
+            m.BaseColor = vector4(e, "diffuseFactor", .{1, 1, 1, 1});
+            m.BaseColorMap = textureInfo(g, e, "diffuseTexture");
+            m.Specular = vector3(e, "specularFactor", ONE);
+            m.SpecularMap = textureInfo(g, e, "specularGlossinessTexture");
+            m.ShininessMap = m.SpecularMap;
+            m.Metallic = 0;
+            m.Roughness = 1 - number(e, "glossinessFactor", 1);
+            m.Shininess = 2 / Math.max(m.Roughness * m.Roughness, cast(f32) 1.0e-4) - 2;
+        }
+        e = extension(v, "KHR_materials_specular");
+        m.SpecularFactor = number(e, "specularFactor", 1);
+        m.SpecularTint = vector3(e, "specularColorFactor", ONE);
+        m.SpecularFactorMap = textureInfo(g, e, "specularTexture");
+        m.SpecularTintMap = textureInfo(g, e, "specularColorTexture");
+        e = extension(v, "KHR_materials_clearcoat");
+        m.Clearcoat = number(e, "clearcoatFactor", 0);
+        m.ClearcoatRoughness = number(e, "clearcoatRoughnessFactor", 0);
+        m.ClearcoatMap = textureInfo(g, e, "clearcoatTexture");
+        m.ClearcoatRoughnessMap = textureInfo(g, e, "clearcoatRoughnessTexture");
+        m.ClearcoatNormalMap = textureInfo(g, e, "clearcoatNormalTexture");
+        e = extension(v, "KHR_materials_sheen");
+        m.Sheen = vector3(e, "sheenColorFactor", .{});
+        m.SheenRoughness = number(e, "sheenRoughnessFactor", 0);
+        m.SheenMap = textureInfo(g, e, "sheenColorTexture");
+        m.SheenRoughnessMap = textureInfo(g, e, "sheenRoughnessTexture");
+        e = extension(v, "KHR_materials_transmission");
+        m.Transmission = number(e, "transmissionFactor", 0);
+        m.TransmissionMap = textureInfo(g, e, "transmissionTexture");
+        e = extension(v, "KHR_materials_volume");
+        m.Thickness = number(e, "thicknessFactor", 0);
+        m.ThicknessMap = textureInfo(g, e, "thicknessTexture");
+        m.Attenuation = vector3(e, "attenuationColor", ONE);
+        m.AttenuationDistance = number(e, "attenuationDistance", 0);
+        e = extension(v, "KHR_materials_anisotropy");
+        m.Anisotropy = number(e, "anisotropyStrength", 0);
+        m.AnisotropyRotation = number(e, "anisotropyRotation", 0);
+        m.AnisotropyMap = textureInfo(g, e, "anisotropyTexture");
+        e = extension(v, "KHR_materials_iridescence");
+        m.Iridescence = number(e, "iridescenceFactor", 0);
+        m.IridescenceIOR = number(e, "iridescenceIor", 1.3);
+        m.IridescenceThicknessMin = number(e, "iridescenceThicknessMinimum", 100);
+        m.IridescenceThicknessMax = number(e, "iridescenceThicknessMaximum", 400);
+        m.IridescenceMap = textureInfo(g, e, "iridescenceTexture");
+        m.IridescenceThicknessMap = textureInfo(g, e, "iridescenceThicknessTexture");
+    }
+}
+
+// Meshes.
+
+loadMeshes :: (g: *GLTF) -> bool {
+    l := g.L;
+    items := list(g, "meshes");
+    l.Scene.Meshes = newArray(items.Count, Mesh, l.A);
+    for * v: items {
+        mesh := *l.Scene.Meshes[itIndex];
+        mesh.Name = textOf(g, v, "name");
+        mesh.Extras = extrasOf(g, v);
+        mesh.Weights = floatList(g, JSON.get(v, "weights"));
+        names := JSON.elements(JSON.get(JSON.get(v, "extras"), "targetNames"));
+        primitives := JSON.elements(JSON.get(v, "primitives"));
+        mesh.Primitives = newDefaults(primitives.Count, Primitive, l.A);
+        for * primitives  if !loadPrimitive(g, it, *mesh.Primitives[itIndex], names)  return false;
+    }
+    return true;
+}
+
+floatList :: (g: *GLTF, v: *JSON.Value) -> [] f32 {
+    items := JSON.elements(v);
+    r := newArray(items.Count, f32, g.L.A);
+    for * items {
+        f, _ := JSON.asF64(it);
+        r[itIndex] = cast(f32) f;
+    }
+    return r;
+}
+
+// Reads a vertex attribute when it is there. False when it is bad or has the wrong count.
+attribute :: (g: *GLTF, attributes: *JSON.Value, name: string, count: s64, out: *[] $T, lastOne := false) -> bool {
+    v := JSON.get(attributes, name);
+    if v == null  return true;
+    index, _ := JSON.asS64(v);
+    if index < 0 || index > 0x7FFF_FFFF  return false;
+    data, ok := readVectors(g, cast(s32) index, T, g.L.A, lastOne);
+    out.* = data;
+    return ok && data.Count == count;
+}
+
+// Reads the sets PREFIX_0, PREFIX_1, ...
+attributeSets :: (g: *GLTF, attributes: *JSON.Value, prefix: string, count: s64, out: *[] [] $T, lastOne := false) -> bool {
+    sets: s64 = 0;
+    for JSON.get(attributes, tprint("%_%", prefix, sets)) != null  sets += 1;
+    if sets == 0  return true;
+    out.* = newArray(sets, [] T, g.L.A);
+    for i: 0..<sets {
+        if !attribute(g, attributes, tprint("%_%", prefix, i), count, *out.*[i], lastOne)  return false;
+    }
+    return true;
+}
+
+loadPrimitive :: (g: *GLTF, v: *JSON.Value, p: *Primitive, targetNames: [] JSON.Value) -> bool {
+    l := g.L;
+    mark := tempMark();
+    defer tempRewind(mark);
+    materials := l.Scene.Materials.Count;
+    p.Material = reference(g, v, "material", materials);
+    if extension(v, "KHR_draco_mesh_compression") != null  warn(l, "a primitive has Draco data; its data without compression is loaded");
+    attributes := JSON.get(v, "attributes");
+    if JSON.get(attributes, "POSITION") == null  return true;  // nothing to draw
+    accessor := reference(g, attributes, "POSITION", list(g, "accessors").Count);
+    positions, ok := readVectors(g, accessor, Vec3, l.A);
+    if !ok  return fail(l, .InvalidData, "the positions of a primitive are not correct");
+    p.Positions = positions;
+    count := positions.Count;
+    ok = attribute(g, attributes, "NORMAL", count, *p.Normals) &&
+         attribute(g, attributes, "TANGENT", count, *p.Tangents) &&
+         attributeSets(g, attributes, "TEXCOORD", count, *p.UVs) &&
+         attributeSets(g, attributes, "COLOR", count, *p.Colors, true) &&
+         attributeSets(g, attributes, "WEIGHTS", count, *p.Weights);
+    if !ok  return fail(l, .InvalidData, "a vertex attribute is not correct");
+
+    if p.Weights.Count > 0 {
+        p.Joints = newArray(p.Weights.Count, [] [4] u16, l.A);
+        for set: 0..<p.Weights.Count {
+            e, okJoints := elementsOf(g, reference(g, attributes, tprint("JOINTS_%", set), list(g, "accessors").Count));
+            if !okJoints || e.Components != 4 || e.Count != count || (e.Type != 5121 && e.Type != 5123) {
+                return fail(l, .InvalidData, "the joints of a primitive are not correct");
+            }
+            joints := newArray(count, [4] u16, l.A);
+            size := componentSize(e.Type);
+            for i: 0..<count  for c: 0..<4  joints[i][c] = cast(u16) readUnsigned(e.Data + i * e.Stride + c * size, e.Type);
+            p.Joints[set] = joints;
+        }
+    }
+
+    targets := JSON.elements(JSON.get(v, "targets"));
+    p.Targets = newArray(targets.Count, MorphTarget, l.A);
+    for * targets {
+        t := *p.Targets[itIndex];
+        if itIndex < targetNames.Count {
+            name, _ := JSON.asString(*targetNames[itIndex]);
+            t.Name = Str.clone(name, l.A);
+        }
+        ok = attribute(g, it, "POSITION", count, *t.Positions) && attribute(g, it, "NORMAL", count, *t.Normals) &&
+             attribute(g, it, "TANGENT", count, *t.Tangents);
+        if !ok  return fail(l, .InvalidData, "a morph target is not correct");
+    }
+
+    mappings := JSON.elements(JSON.get(extension(v, "KHR_materials_variants"), "mappings"));
+    variants: [..] MaterialVariant;
+    variants.Allocator = l.Scratch;
+    for * m: mappings {
+        material := reference(g, m, "material", materials);
+        for * JSON.elements(JSON.get(m, "variants")) {
+            index, okVariant := checkIndex(g, it, l.Scene.Variants.Count);
+            if okVariant  arrayAdd(*variants, .{ Variant = index, Material = material });
+        }
+    }
+    p.Variants = copyItems(variants, l.A);
+
+    // The indices as a list of points, lines or triangles.
+    source: [] u32;
+    if JSON.get(v, "indices") != null {
+        e, okIndices := elementsOf(g, reference(g, v, "indices", list(g, "accessors").Count));
+        if !okIndices || e.Components != 1 || (e.Type != 5121 && e.Type != 5123 && e.Type != 5125) {
+            return fail(l, .InvalidData, "the indices of a primitive are not correct");
+        }
+        source = newArray(e.Count, u32, l.A);
+        for i: 0..<e.Count {
+            source[i] = readUnsigned(e.Data + i * e.Stride, e.Type);
+            if cast(s64) source[i] >= count  return fail(l, .InvalidData, "an index is larger than the number of vertices");
+        }
+    } else {
+        source = newArray(count, u32, l.A);
+        for i: 0..<count  source[i] = cast(u32) i;
+    }
+    mode := JSON.getS64(v, "mode", 4);
+    n := source.Count;
+    p.Indices = source;
+    if mode == {
+        case 0;  p.Topology = .Points;
+        case 1;  p.Topology = .Lines; p.Indices = source[0..<n - n % 2];
+        case 2, 3;
+            p.Topology = .Lines;
+            lines := ifx n < 2 then 0 else ifx mode == 2 then n else n - 1;
+            p.Indices = newArray(lines * 2, u32, l.A);
+            for i: 0..<lines {
+                p.Indices[i * 2] = source[i];
+                p.Indices[i * 2 + 1] = source[(i + 1) % n];
+            }
+        case 4;  p.Indices = source[0..<n - n % 3];
+        case 5, 6;
+            triangles := Math.max(n - 2, 0);
+            p.Indices = newArray(triangles * 3, u32, l.A);
+            for i: 0..<triangles {
+                // Each second triangle of a strip has the other winding.
+                odd := i % 2;
+                p.Indices[i * 3] = ifx mode == 5 then source[i] else source[i + 1];
+                p.Indices[i * 3 + 1] = ifx mode == 5 then source[i + 1 + odd] else source[i + 2];
+                p.Indices[i * 3 + 2] = ifx mode == 5 then source[i + 2 - odd] else source[0];
+            }
+        case;  return fail(l, .InvalidData, "the mode of a primitive is not correct");
+    }
+    return true;
+}
+
+// Nodes, cameras and lights.
+
+loadNodes :: (g: *GLTF) -> bool {
+    l := g.L;
+    s := *l.Scene;
+    cameras := list(g, "cameras");
+    s.Cameras = newArray(cameras.Count, Camera, l.A);
+    for * cameras {
+        c := *s.Cameras[itIndex];
+        c.Name = textOf(g, it, "name");
+        c.Kind = ifx JSON.getString(it, "type") == "orthographic" then CameraKind.Orthographic else CameraKind.Perspective;
+        v := JSON.get(it, ifx c.Kind == .Orthographic then "orthographic" else "perspective");
+        c.YFov = number(v, "yfov", 0);
+        c.AspectRatio = number(v, "aspectRatio", 0);
+        c.XMag = number(v, "xmag", 0);
+        c.YMag = number(v, "ymag", 0);
+        c.ZNear = number(v, "znear", 0);
+        c.ZFar = number(v, "zfar", 0);
+    }
+
+    lights := JSON.elements(JSON.get(extension(g.Root, "KHR_lights_punctual"), "lights"));
+    s.Lights = newDefaults(lights.Count, Light, l.A);
+    for * lights {
+        light := *s.Lights[itIndex];
+        light.Name = textOf(g, it, "name");
+        light.Color = vector3(it, "color", .{1, 1, 1});
+        light.Intensity = number(it, "intensity", 1);
+        light.Range = number(it, "range", 0);
+        type := JSON.getString(it, "type");
+        light.Kind = ifx type == "spot" then LightKind.Spot else ifx type == "point" then LightKind.Point else LightKind.Directional;
+        if light.Kind == .Spot {
+            spot := JSON.get(it, "spot");
+            light.InnerCone = number(spot, "innerConeAngle", 0);
+            light.OuterCone = number(spot, "outerConeAngle", cast(f32) (Math.PI / 4.0));
+        }
+    }
+
+    items := list(g, "nodes");
+    s.Nodes = newDefaults(items.Count, Node, l.A);
+    skins := list(g, "skins").Count;
+    for * v, nodeIndex: items {
+        node := *s.Nodes[nodeIndex];
+        node.Name = textOf(g, v, "name");
+        node.Extras = extrasOf(g, v);
+        node.Mesh = reference(g, v, "mesh", s.Meshes.Count);
+        node.Skin = reference(g, v, "skin", skins);
+        node.Camera = reference(g, v, "camera", cameras.Count);
+        node.Light = reference(g, extension(v, "KHR_lights_punctual"), "light", lights.Count);
+        node.Hidden = !JSON.getBool(extension(v, "KHR_node_visibility"), "visible", true);
+        node.Weights = floatList(g, JSON.get(v, "weights"));
+        m: [16] f32;
+        if numbers(v, "matrix", m) {
+            node.Matrix = (cast(*Mat4) *m).*;
+            t, exact := decompose(node.Matrix);
+            node.HasMatrix = !exact;
+            node.Translation = t.Translation;
+            node.Rotation = t.Rotation;
+            node.Scale = t.Scale;
+        } else {
+            node.Translation = vector3(v, "translation", .{});
+            r := vector4(v, "rotation", .{0, 0, 0, 1});
+            node.Rotation = .{r.X, r.Y, r.Z, r.W};
+            node.Scale = vector3(v, "scale", .{1, 1, 1});
+        }
+        for * JSON.elements(JSON.get(v, "children")) {
+            child, ok := checkIndex(g, it, items.Count);
+            if !ok  continue;
+            if s.Nodes[child].Parent >= 0  return fail(l, .InvalidData, "a node has more than one parent");
+            s.Nodes[child].Parent = cast(s32) nodeIndex;
+        }
+        if !loadInstances(g, v, node)  return fail(l, .InvalidData, "the instances of a node are not correct");
+    }
+    for i: 0..<items.Count {
+        steps: s64 = 0;
+        at := s.Nodes[i].Parent;
+        for at >= 0 {
+            at = s.Nodes[at].Parent;
+            steps += 1;
+            if steps > items.Count  return fail(l, .InvalidData, "a node is its own parent");
+        }
+    }
+    linkNodes(l, true);
+
+    scenes := list(g, "scenes");
+    s.Scenes = newArray(scenes.Count, SubScene, l.A);
+    for * scenes {
+        sub := *s.Scenes[itIndex];
+        sub.Name = textOf(g, it, "name");
+        roots: [..] s32;
+        roots.Allocator = l.Scratch;
+        for * JSON.elements(JSON.get(it, "nodes")) {
+            index, ok := checkIndex(g, it, items.Count);
+            if ok  arrayAdd(*roots, index);
+        }
+        sub.Roots = copyItems(roots, l.A);
+    }
+    if scenes.Count > 0 {
+        first := reference(g, g.Root, "scene", scenes.Count);
+        s.Roots = s.Scenes[Math.max(first, 0)].Roots;
+        s.Name = s.Scenes[Math.max(first, 0)].Name;
+    }
+    return true;
+}
+
+loadInstances :: (g: *GLTF, v: *JSON.Value, node: *Node) -> bool {
+    attributes := JSON.get(extension(v, "EXT_mesh_gpu_instancing"), "attributes");
+    if attributes == null  return true;
+    accessors := list(g, "accessors").Count;
+    count: s64 = -1;
+    translations: [] Vec3;
+    rotations: [] Quat;
+    scales: [] Vec3;
+    ok := true;
+    index := reference(g, attributes, "TRANSLATION", accessors);
+    if index >= 0 {
+        translations, ok = readVectors(g, index, Vec3, g.L.Scratch);
+        if !ok  return false;
+        count = translations.Count;
+    }
+    index = reference(g, attributes, "ROTATION", accessors);
+    if index >= 0 {
+        rotations, ok = readVectors(g, index, Quat, g.L.Scratch);
+        if !ok || (count >= 0 && rotations.Count != count)  return false;
+        count = rotations.Count;
+    }
+    index = reference(g, attributes, "SCALE", accessors);
+    if index >= 0 {
+        scales, ok = readVectors(g, index, Vec3, g.L.Scratch);
+        if !ok || (count >= 0 && scales.Count != count)  return false;
+        count = scales.Count;
+    }
+    node.Instances = newDefaults(Math.max(count, 0), Transform, g.L.A);
+    for * node.Instances {
+        if translations.Count > 0  it.Translation = translations[itIndex];
+        if rotations.Count > 0     it.Rotation = Math.normalize(rotations[itIndex]);
+        if scales.Count > 0        it.Scale = scales[itIndex];
+    }
+    return true;
+}
+
+loadSkins :: (g: *GLTF) -> bool {
+    l := g.L;
+    items := list(g, "skins");
+    accessors := list(g, "accessors").Count;
+    l.Scene.Skins = newDefaults(items.Count, Skin, l.A);
+    for * v: items {
+        skin := *l.Scene.Skins[itIndex];
+        skin.Name = textOf(g, v, "name");
+        skin.Root = reference(g, v, "skeleton", l.Scene.Nodes.Count);
+        joints := JSON.elements(JSON.get(v, "joints"));
+        skin.Joints = newArray(joints.Count, s32, l.A);
+        for * joints {
+            index, ok := checkIndex(g, it, l.Scene.Nodes.Count);
+            if !ok  return false;
+            skin.Joints[itIndex] = index;
+        }
+        binds := reference(g, v, "inverseBindMatrices", accessors);
+        if binds >= 0 {
+            matrices, ok := readVectors(g, binds, Mat4, l.A);
+            if !ok || matrices.Count < joints.Count  return fail(l, .InvalidData, "the matrices of a skin are not correct");
+            skin.InverseBinds = matrices[0..<joints.Count];
+        } else {
+            skin.InverseBinds = newArray(joints.Count, Mat4, l.A);
+            for i: 0..<joints.Count  skin.InverseBinds[i] = Math.MAT4_IDENTITY;
+        }
+    }
+    return true;
+}
+
+loadAnimations :: (g: *GLTF) -> bool {
+    l := g.L;
+    if l.Options.SkipAnimations  return true;
+    items := list(g, "animations");
+    accessors := list(g, "accessors").Count;
+    l.Scene.Animations = newArray(items.Count, Animation, l.A);
+    for * v: items {
+        animation := *l.Scene.Animations[itIndex];
+        animation.Name = textOf(g, v, "name");
+        samplers := JSON.elements(JSON.get(v, "samplers"));
+        channels: [..] Channel;
+        channels.Allocator = l.Scratch;
+        pointers := 0;
+        for * JSON.elements(JSON.get(v, "channels")) {
+            target := JSON.get(it, "target");
+            sampler := reference(g, it, "sampler", samplers.Count);
+            node := reference(g, target, "node", l.Scene.Nodes.Count);
+            path := JSON.getString(target, "path");
+            if node < 0 || sampler < 0 {
+                if path == "pointer"  pointers += 1;
+                continue;
+            }
+            c := Channel.{ Node = node, Components = 3 };
+            if path == {
+                case "translation";  c.Path = .Translation;
+                case "rotation";     c.Path = .Rotation; c.Components = 4;
+                case "scale";        c.Path = .Scale;
+                case "weights";      c.Path = .Weights; c.Components = 1;
+                case;                continue;
+            }
+            mode := JSON.getString(*samplers[sampler], "interpolation");
+            if mode == "STEP"              c.Interpolation = .Step;
+            else if mode == "CUBICSPLINE"  c.Interpolation = .CubicSpline;
+
+            times, okTimes := readVectors(g, reference(g, *samplers[sampler], "input", accessors), f32, l.A);
+            e, okValues := elementsOf(g, reference(g, *samplers[sampler], "output", accessors));
+            if !okTimes || !okValues || e.Components != cast(s64) c.Components  return fail(l, .InvalidData, "an animation sampler is not correct");
+            total := e.Count * e.Components;
+            size := componentSize(e.Type);
+            c.Times = times;
+            c.Values = newArray(total, f32, l.A);
+            for i: 0..<total {
+                p := e.Data + i / e.Components * e.Stride + i % e.Components * size;
+                c.Values[i] = readComponent(p, e.Type, e.Normalized);
+            }
+            keys := times.Count * (ifx c.Interpolation == .CubicSpline then 3 else 1);
+            if keys == 0  continue;
+            if c.Path == .Weights  c.Components = cast(s32) (total / keys);
+            if c.Components == 0 || total != keys * cast(s64) c.Components  return fail(l, .InvalidData, "an animation sampler has the wrong number of values");
+            animation.Duration = Math.max(animation.Duration, times[times.Count - 1]);
+            arrayAdd(*channels, c);
+        }
+        if pointers > 0  warn(l, "% channels of KHR_animation_pointer are not loaded", pointers);
+        animation.Channels = copyItems(channels, l.A);
+    }
+    return true;
+}

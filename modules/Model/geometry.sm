@@ -1,0 +1,285 @@
+// Model: geometry.sm (zlib license, see LICENSE-ZLIB).
+//
+// Triangulation, vertex welding, normals, tangents and bounds.
+
+// Smooth normals: each triangle adds its normal, weighted with its angle at the vertex. Vertices at the same
+// position with different attributes are not joined.
+computeNormals :: (p: *Primitive, allocator: Allocator) {
+    normals := newArray(p.Positions.Count, Vec3, allocator);
+    for t: 0..<p.Indices.Count / 3 {
+        corner := u32.[p.Indices[t * 3], p.Indices[t * 3 + 1], p.Indices[t * 3 + 2]];
+        a := p.Positions[corner[0]];
+        b := p.Positions[corner[1]];
+        c := p.Positions[corner[2]];
+        n := safeNormalize(Math.cross(b - a, c - a));
+        points := Vec3.[a, b, c];
+        for k: 0..<3 {
+            u := safeNormalize(points[(k + 1) % 3] - points[k]);
+            v := safeNormalize(points[(k + 2) % 3] - points[k]);
+            normals[corner[k]] += n * Math.acos(Math.clamp(Math.dot(u, v), cast(f32) -1.0, cast(f32) 1.0));
+        }
+    }
+    for * normals {
+        n := safeNormalize(it.*);
+        it.* = ifx n == Math.VEC3_ZERO then Vec3.{0, 1, 0} else n;
+    }
+    p.Normals = normals;
+}
+
+// Normals for polygon corners. corners has the position index of each corner, sizes the number of corners of
+// each polygon, and groups its smoothing group: polygons of one group share normals, 0 is flat. Without groups
+// everything is smooth. Returns the different normals and the index of the normal of each corner.
+cornerNormals :: (positions: [] Vec3, corners: [] u32, sizes: [] u32, groups: [] u32, scratch: Allocator) -> normals: [] Vec3, indices: [] u32 {
+    indices := newArray(corners.Count, u32, scratch);
+    normals: [..] Vec3;
+    normals.Allocator = scratch;
+    w: Welder;  // position and smoothing group
+    welderInit(*w, 2, positions.Count, scratch);
+    first: s64 = 0;
+    for size, polygon: sizes {
+        count := cast(s64) size;
+        points := corners[first..<first + count];
+        n := safeNormalize(polygonNormal(positions, points));
+        group := ifx groups.Count > 0 then groups[polygon] else 1;
+        if group == 0  group = cast(u32) polygon | 0x8000_0000;
+        for i: 0..<count {
+            key := u32.[points[i], group];
+            index := weld(*w, key.Data);
+            if cast(s64) index == normals.Count  arrayAdd(*normals, .{});
+            p := positions[points[i]];
+            u := safeNormalize(positions[points[(i + 1) % count]] - p);
+            v := safeNormalize(positions[points[(i + count - 1) % count]] - p);
+            normals[index] += n * Math.acos(Math.clamp(Math.dot(u, v), cast(f32) -1.0, cast(f32) 1.0));
+            indices[first + i] = index;
+        }
+        first += count;
+    }
+    for * normals {
+        n := safeNormalize(it.*);
+        it.* = ifx n == Math.VEC3_ZERO then Vec3.{0, 1, 0} else n;
+    }
+    return normals, indices;
+}
+
+// Newell's method, which also works for polygons that are not flat. The length is twice the area.
+polygonNormal :: (positions: [] Vec3, corners: [] u32) -> Vec3 {
+    n: Vec3;
+    for i: 0..<corners.Count {
+        a := positions[corners[i]];
+        b := positions[corners[(i + 1) % corners.Count]];
+        n += Vec3.{(a.Y - b.Y) * (a.Z + b.Z), (a.Z - b.Z) * (a.X + b.X), (a.X - b.X) * (a.Y + b.Y)};
+    }
+    return n;
+}
+
+// Tangents along U of UV set 0, at right angles to the normals. W is -1 where the UVs are mirrored.
+// A vertex with mirrored and other triangles gets the sum of both; MikkTSpace splits such vertices.
+computeTangents :: (p: *Primitive, allocator: Allocator, uvSet: s64 = 0) {
+    count := p.Positions.Count;
+    if p.Normals.Count != count || uvSet >= p.UVs.Count  return;
+    uvs := p.UVs[uvSet];
+    tangents := newArray(count, Vec4, allocator);
+    bitangents := newArray(count, Vec3, context.Allocator);
+    defer free(bitangents.Data, count * sizeOf(Vec3), context.Allocator);
+    for t: 0..<p.Indices.Count / 3 {
+        a := p.Indices[t * 3];
+        b := p.Indices[t * 3 + 1];
+        c := p.Indices[t * 3 + 2];
+        e1 := p.Positions[b] - p.Positions[a];
+        e2 := p.Positions[c] - p.Positions[a];
+        d1 := uvs[b] - uvs[a];
+        d2 := uvs[c] - uvs[a];
+        det := Math.cross(d1, d2);
+        if det == 0.0  continue;
+        sign: f32 = ifx det < 0.0 then -1.0 else 1.0;
+        // The length of the edges gives the weight.
+        u := (e1 * d2.Y - e2 * d1.Y) * sign;
+        v := (e2 * d1.X - e1 * d2.X) * sign;
+        corner := u32.[a, b, c];
+        for k: 0..<3 {
+            i := corner[k];
+            tangents[i] += Vec4.{u.X, u.Y, u.Z, 0};
+            bitangents[i] += v;
+        }
+    }
+    for i: 0..<count {
+        n := p.Normals[i];
+        t := Vec3.{tangents[i].X, tangents[i].Y, tangents[i].Z};
+        t = safeNormalize(t - n * Math.dot(n, t));
+        if t == Math.VEC3_ZERO {
+            axis := ifx Math.abs(n.X) < 0.9 then Vec3.{1, 0, 0} else Vec3.{0, 1, 0};
+            t = safeNormalize(axis - n * Math.dot(n, axis));
+        }
+        w: f32 = ifx Math.dot(Math.cross(n, t), bitangents[i]) > 0.0 then -1.0 else 1.0;  // the bitangent points to smaller V
+        tangents[i] = .{t.X, t.Y, t.Z, w};
+    }
+    p.Tangents = tangents;
+}
+
+// The smallest box around the positions, in the space of the mesh. ok is false without vertices.
+bounds :: (p: *Primitive) -> low: Vec3, high: Vec3, ok: bool {
+    if p.Positions.Count == 0  return .{}, .{}, false;
+    low := p.Positions[0];
+    high := low;
+    for p.Positions {
+        low = .{Math.min(low.X, it.X), Math.min(low.Y, it.Y), Math.min(low.Z, it.Z)};
+        high = .{Math.max(high.X, it.X), Math.max(high.Y, it.Y), Math.max(high.Z, it.Z)};
+    }
+    return low, high, true;
+}
+
+safeNormalize :: (v: Vec3) -> Vec3 {
+    length := Math.length(v);
+    return ifx length > 0.0 then v / length else Vec3.{};
+}
+
+// Splits the polygon with these points into Count - 2 triangles and appends their corners (indices into
+// points) to out. Handles concave polygons; the triangles keep the winding of the polygon.
+triangulate :: (points: [] Vec3, out: *[..] u32, scratch: Allocator) {
+    n := points.Count;
+    if n < 3  return;
+    if n == 3 {
+        addTriangle(out, 0, 1, 2);
+        return;
+    }
+
+    // Newell's method also works for polygons that are not flat.
+    normal: Vec3;
+    for i: 0..<n {
+        a := points[i];
+        b := points[(i + 1) % n];
+        normal += Vec3.{(a.Y - b.Y) * (a.Z + b.Z), (a.Z - b.Z) * (a.X + b.X), (a.X - b.X) * (a.Y + b.Y)};
+    }
+    if n == 4 {
+        // The diagonal between corners 0 and 2, when both triangles have the direction of the polygon.
+        n1 := Math.dot(Math.cross(points[1] - points[0], points[2] - points[0]), normal);
+        n2 := Math.dot(Math.cross(points[2] - points[0], points[3] - points[0]), normal);
+        if n1 >= 0.0 && n2 >= 0.0 {
+            addTriangle(out, 0, 1, 2);
+            addTriangle(out, 0, 2, 3);
+        } else {
+            addTriangle(out, 1, 2, 3);
+            addTriangle(out, 1, 3, 0);
+        }
+        return;
+    }
+
+    // Drop the largest axis of the normal, then cut ears.
+    flat := newArray(n, Vec2, scratch);
+    x := Math.abs(normal.X);
+    y := Math.abs(normal.Y);
+    z := Math.abs(normal.Z);
+    for i: 0..<n {
+        p := points[i];
+        if x >= y && x >= z  flat[i] = ifx normal.X >= 0.0 then Vec2.{p.Y, p.Z} else Vec2.{p.Z, p.Y};
+        else if y >= z       flat[i] = ifx normal.Y >= 0.0 then Vec2.{p.Z, p.X} else Vec2.{p.X, p.Z};
+        else                 flat[i] = ifx normal.Z >= 0.0 then Vec2.{p.X, p.Y} else Vec2.{p.Y, p.X};
+    }
+    rest := newArray(n, u32, scratch);
+    for i: 0..<n  rest[i] = cast(u32) i;
+    count := n;
+    at: s64 = 0;
+    misses: s64 = 0;
+    for count > 3 {
+        at %= count;
+        before := rest[(at + count - 1) % count];
+        ear := rest[at];
+        after := rest[(at + 1) % count];
+        // Without an ear (a polygon that crosses itself), cut the next corner.
+        if misses < count && !isEar(flat, rest[0..<count], before, ear, after) {
+            at += 1;
+            misses += 1;
+            continue;
+        }
+        addTriangle(out, before, ear, after);
+        for i: at..<count - 1  rest[i] = rest[i + 1];
+        count -= 1;
+        misses = 0;
+        // Go on with the corner after the next one, so the triangles do not all share one corner.
+        at += 1;
+    }
+    addTriangle(out, rest[0], rest[1], rest[2]);
+}
+
+// Joins equal vertices. A vertex is Stride 32-bit words; the bytes must be equal.
+Welder :: struct {
+    Stride:  s64;
+    Words:   [..] u32;  // the different vertices
+    Count:   s64;
+    Slots:   [] u32;    // open addressing: the index of a vertex + 1, or 0
+    Scratch: Allocator;
+}
+
+welderInit :: (w: *Welder, stride: s64, expected: s64, scratch: Allocator) {
+    w.* = .{ Stride = stride, Scratch = scratch };
+    w.Words.Allocator = scratch;
+    size: s64 = 64;
+    for size < expected * 2  size *= 2;
+    w.Slots = newArray(size, u32, scratch);
+}
+
+// The index of the vertex, which is added when it is new.
+weld :: (w: *Welder, vertex: *u32) -> u32 {
+    if (w.Count + 1) * 2 > w.Slots.Count {
+        w.Slots = newArray(w.Slots.Count * 2, u32, w.Scratch);
+        for i: 0..<w.Count  w.Slots[findSlot(w, w.Words.Data + i * w.Stride)] = cast(u32) i + 1;
+    }
+    slot := findSlot(w, vertex);
+    if w.Slots[slot] != 0  return w.Slots[slot] - 1;
+    for i: 0..<w.Stride  arrayAdd(*w.Words, vertex[i]);
+    w.Count += 1;
+    w.Slots[slot] = cast(u32) w.Count;
+    return cast(u32) (w.Count - 1);
+}
+
+// Copies items of T at the word offset of each vertex.
+weldedColumn :: (w: *Welder, offset: s64, $T: Type, allocator: Allocator) -> [] T {
+    r := newArray(w.Count, T, allocator);
+    for i: 0..<w.Count  copyMemory(*r[i], w.Words.Data + i * w.Stride + offset, sizeOf(T));
+    return r;
+}
+
+#scope_file
+
+addTriangle :: (out: *[..] u32, a: u32, b: u32, c: u32) {
+    arrayAdd(out, a);
+    arrayAdd(out, b);
+    arrayAdd(out, c);
+}
+
+isEar :: (points: [] Vec2, rest: [] u32, before: u32, ear: u32, after: u32) -> bool {
+    a := points[before];
+    b := points[ear];
+    c := points[after];
+    if Math.cross(b - a, c - a) <= 0.0  return false;
+    for rest {
+        if it == before || it == ear || it == after  continue;
+        p := points[it];
+        if p == a || p == b || p == c  continue;
+        if Math.cross(b - a, p - a) >= 0.0 && Math.cross(c - b, p - b) >= 0.0 && Math.cross(a - c, p - c) >= 0.0  return false;
+    }
+    return true;
+}
+
+findSlot :: (w: *Welder, vertex: *u32) -> s64 {
+    h: u64 = 0x9E37_79B9_7F4A_7C15;
+    for i: 0..<w.Stride {
+        h = (h ^ cast(u64) vertex[i]) * 0xBF58_476D_1CE4_E5B9;
+        h ^= h >> 29;
+    }
+    mask := w.Slots.Count - 1;
+    slot := cast(s64) (h >> 1) & mask;
+    for w.Slots[slot] != 0 {
+        other := w.Words.Data + cast(s64) (w.Slots[slot] - 1) * w.Stride;
+        same := true;
+        for i: 0..<w.Stride {
+            if other[i] != vertex[i] {
+                same = false;
+                break;
+            }
+        }
+        if same  return slot;
+        slot = (slot + 1) & mask;
+    }
+    return slot;
+}

@@ -1,0 +1,536 @@
+// Model: obj.sm (zlib license, see LICENSE-ZLIB).
+//
+// Wavefront OBJ and MTL. Each object (`o`, or `g` in a file without `o`) becomes a node with a mesh, with one
+// primitive for each material. Faces without normals get them from the smoothing groups (`s`); a file without
+// `s` is smooth. Free-form curves and surfaces are not loaded.
+
+loadOBJ :: (l: *Loader, text: string) -> bool {
+    r := OBJ.{ L = l };
+    r.Positions.Allocator = l.Scratch;
+    r.Colors.Allocator = l.Scratch;
+    r.UVs.Allocator = l.Scratch;
+    r.Normals.Allocator = l.Scratch;
+    r.Corners.Allocator = l.Scratch;
+    r.Faces.Allocator = l.Scratch;
+    r.Objects.Allocator = l.Scratch;
+    r.Groups.Allocator = l.Scratch;
+    r.Materials.Allocator = l.Scratch;
+    r.Images.Allocator = l.Scratch;
+    r.Textures.Allocator = l.Scratch;
+    r.ObjectIndex = HashMap.create(string, s32, 16, l.Scratch);
+    r.GroupIndex = HashMap.create(string, s32, 16, l.Scratch);
+    r.MaterialIndex = HashMap.create(string, s32, 16, l.Scratch);
+
+    line: s64 = 0;
+    rest := ifx Str.startsWith(text, "\xEF\xBB\xBF") then text[3..<text.Count] else text;
+    for rest.Count > 0 {
+        s := nextLine(*rest, *line, l.Scratch);
+        r.Line = line;
+        if !objLine(*r, s)  return false;
+    }
+    return buildOBJ(*r);
+}
+
+// The next word of a line, without the spaces around it. Empty at the end.
+nextWord :: (s: *string) -> string {
+    t := s.*;
+    start: s64 = 0;
+    for start < t.Count && (t[start] == 32 || t[start] == 9)  start += 1;
+    end := start;
+    for end < t.Count && t[end] != 32 && t[end] != 9  end += 1;
+    s.* = t[end..<t.Count];
+    return t[start..<end];
+}
+
+#scope_file
+
+Corner :: struct {
+    Position: s32;
+    UV:       s32 = -1;
+    Normal:   s32 = -1;
+}
+
+Face :: struct {
+    First:     s64;  // into Corners
+    Count:     s64;
+    Line:      s64;
+    Topology:  Topology;
+    Object:    s32;
+    Group:     s32;
+    Material:  s32;
+    Smoothing: u32;
+}
+
+OBJ :: struct {
+    L:             *Loader;
+    Line:          s64;
+    Positions:     [..] Vec3;
+    Colors:        [..] Vec3;    // empty, or one for each position
+    UVs:           [..] Vec2;
+    Normals:       [..] Vec3;
+    Corners:       [..] Corner;
+    Faces:         [..] Face;
+    Objects:       [..] string;
+    Groups:        [..] string;
+    ObjectIndex:   *HashMap.Map(string, s32);
+    GroupIndex:    *HashMap.Map(string, s32);
+    Materials:     [..] Material;
+    MaterialIndex: *HashMap.Map(string, s32);
+    Images:        [..] ImageFile;
+    Textures:      [..] Texture;
+    Object:        s32 = -1;
+    Group:         s32 = -1;
+    Material:      s32 = -1;
+    Smoothing:     u32;
+    HasSmoothing:  bool;
+    WarnedCurves:  bool;
+}
+
+// The next line without its comment. A '\' at the end joins the next line.
+nextLine :: (rest: *string, line: *s64, scratch: Allocator) -> string {
+    joined := "";
+    for true {
+        t := rest.*;
+        end := Str.indexOf(t, cast(u8) 10);
+        s := ifx end < 0 then t else t[0..<end];
+        rest.* = ifx end < 0 then "" else t[end + 1..<t.Count];
+        line.* += 1;
+        s = Str.trimSuffix(s, "\r");
+        more := Str.endsWith(s, "\\") && rest.*.Count > 0;
+        if more  s = s[0..<s.Count - 1];
+        if joined.Count > 0 {
+            parts := string.[joined, " ", s];
+            joined = Str.join(parts, "", scratch);
+        } else {
+            joined = s;
+        }
+        if !more  break;
+    }
+    comment := Str.indexOf(joined, cast(u8) #char "#");
+    // '#' starts a comment only at the start of a word, so names can have it.
+    if comment == 0 || (comment > 0 && Str.isSpace(joined[comment - 1]))  joined = joined[0..<comment];
+    return Str.trimSpace(joined);
+}
+
+// Reads up to out.Count numbers and returns how many there are.
+readFloats :: (s: *string, out: [] f32) -> s64 {
+    n: s64 = 0;
+    for n < out.Count {
+        before := s.*;
+        word := nextWord(s);
+        v, used := Str.parseF64Prefix(word);
+        if used == 0 {
+            s.* = before;
+            break;
+        }
+        out[n] = cast(f32) v;
+        n += 1;
+    }
+    return n;
+}
+
+objLine :: (r: *OBJ, line: string) -> bool {
+    rest := line;
+    word := nextWord(*rest);
+    if word.Count == 0  return true;
+    v: [7] f32;
+    if word == {
+        case "v";
+            n := readFloats(*rest, v);
+            if n < 3  return fail(r.L, .InvalidData, "a vertex needs 3 numbers", r.Line);
+            // x y z r g b, or x y z w r g b. A single w has no meaning for polygons.
+            if n >= 6 {
+                for r.Colors.Count < r.Positions.Count  arrayAdd(*r.Colors, .{1, 1, 1});
+                c := ifx n == 6 then v[3..<6] else v[4..<7];
+                arrayAdd(*r.Colors, .{c[0], c[1], c[2]});
+            } else if r.Colors.Count > 0 {
+                arrayAdd(*r.Colors, .{1, 1, 1});
+            }
+            arrayAdd(*r.Positions, .{v[0], v[1], v[2]});
+        case "vt";
+            if readFloats(*rest, v[0..<3]) < 1  return fail(r.L, .InvalidData, "a texture coordinate needs a number", r.Line);
+            arrayAdd(*r.UVs, .{v[0], 1 - v[1]});
+        case "vn";
+            if readFloats(*rest, v[0..<3]) < 3  return fail(r.L, .InvalidData, "a normal needs 3 numbers", r.Line);
+            arrayAdd(*r.Normals, safeNormalize(.{v[0], v[1], v[2]}));
+        case "f";  return objFace(r, rest, .Polygons, 3);
+        case "l";  return objFace(r, rest, .Lines, 2);
+        case "p";  return objFace(r, rest, .Points, 1);
+        case "o";
+            r.Object = nameIndex(r.ObjectIndex, *r.Objects, Str.trimSpace(rest));
+        case "g";
+            r.Group = nameIndex(r.GroupIndex, *r.Groups, Str.trimSpace(rest));
+        case "s";
+            group := nextWord(*rest);
+            value, _ := Str.parseU64(group);  // "off" gives 0
+            r.Smoothing = cast(u32) (value & 0x7FFF_FFFF);
+            r.HasSmoothing = true;
+        case "usemtl";
+            r.Material = materialIndex(r, Str.trimSpace(rest));
+        case "mtllib";
+            loadMTL(r, Str.trimSpace(rest));
+        case "curv", "curv2", "surf", "cstype";
+            if !r.WarnedCurves  warn(r.L, "line %: curves and surfaces are not loaded", r.Line);
+            r.WarnedCurves = true;
+        case;  // vp, deg, parm, end, lod, ... have no effect on polygons
+    }
+    return true;
+}
+
+nameIndex :: (map: *HashMap.Map(string, s32), names: *[..] string, name: string) -> s32 {
+    index, found := HashMap.get(map, name);
+    if found  return index;
+    index = cast(s32) names.*.Count;
+    arrayAdd(names, name);
+    HashMap.set(map, name, index);
+    return index;
+}
+
+materialIndex :: (r: *OBJ, name: string) -> s32 {
+    index, found := HashMap.get(r.MaterialIndex, name);
+    if found  return index;
+    index = cast(s32) r.Materials.Count;
+    m := Material.{ Name = Str.clone(name, r.L.A), Shading = .Phong, Metallic = 0 };
+    arrayAdd(*r.Materials, m);
+    HashMap.set(r.MaterialIndex, name, index);
+    return index;
+}
+
+// A 1-based index, or a negative index from the end of the list, to a 0-based index.
+resolveIndex :: (value: s64, count: s64) -> s32 {
+    if value > 0 && value <= 0x7FFF_FFFF  return cast(s32) (value - 1);
+    if value < 0 && count + value >= 0    return cast(s32) (count + value);
+    return -2;
+}
+
+objFace :: (r: *OBJ, line: string, topology: Topology, least: s64) -> bool {
+    rest := line;
+    first := r.Corners.Count;
+    for true {
+        word := nextWord(*rest);
+        if word.Count == 0  break;
+        a, tail, hasUV := Str.cut(word, "/");
+        b, c, hasNormal := Str.cut(tail, "/");
+        corner: Corner;
+        value, ok := Str.parseS64(a);
+        corner.Position = resolveIndex(value, r.Positions.Count);
+        if hasUV && b.Count > 0 {
+            uv, okUV := Str.parseS64(b);
+            corner.UV = resolveIndex(uv, r.UVs.Count);
+            ok = ok && okUV && corner.UV != -2;
+        }
+        if hasNormal && c.Count > 0 {
+            normal, okNormal := Str.parseS64(c);
+            corner.Normal = resolveIndex(normal, r.Normals.Count);
+            ok = ok && okNormal && corner.Normal != -2;
+        }
+        if !ok || corner.Position < 0  return fail(r.L, .InvalidData, "an index is not correct", r.Line);
+        arrayAdd(*r.Corners, corner);
+    }
+    count := r.Corners.Count - first;
+    if count < least {
+        r.Corners.Count = first;  // some programs write faces with 1 or 2 corners
+        return true;
+    }
+    arrayAdd(*r.Faces, .{
+        First = first, Count = count, Line = r.Line, Topology = topology,
+        Object = r.Object, Group = r.Group, Material = r.Material, Smoothing = r.Smoothing,
+    });
+    return true;
+}
+
+// Gives each face corner without a normal one from its smoothing group.
+addNormals :: (r: *OBJ) {
+    l := r.L;
+    missing := false;
+    positions := newArray(r.Corners.Count, u32, l.Scratch);
+    for * r.Corners {
+        positions[itIndex] = cast(u32) it.Position;
+        if it.Normal < 0  missing = true;
+    }
+    if !missing  return;
+    sizes := newArray(r.Faces.Count, u32, l.Scratch);
+    groups := newArray(ifx r.HasSmoothing then r.Faces.Count else 0, u32, l.Scratch);
+    for * r.Faces {
+        sizes[itIndex] = cast(u32) it.Count;
+        if r.HasSmoothing  groups[itIndex] = it.Smoothing;
+    }
+    normals, indices := cornerNormals(r.Positions, positions, sizes, groups, l.Scratch);
+    base := cast(s32) r.Normals.Count;
+    for normals  arrayAdd(*r.Normals, it);
+    for * r.Corners  if it.Normal < 0  it.Normal = base + cast(s32) indices[itIndex];
+}
+
+buildOBJ :: (r: *OBJ) -> bool {
+    l := r.L;
+    for * face: r.Faces {
+        for * r.Corners[face.First..<face.First + face.Count] {
+            if it.Position >= r.Positions.Count || it.UV >= r.UVs.Count || it.Normal >= r.Normals.Count {
+                return fail(l, .InvalidData, "an index is larger than the number of vertices", face.Line);
+            }
+        }
+    }
+    if l.Options.ComputeNormals  addNormals(r);
+
+    // Without `o`, the groups are the objects. Object 0 is for faces before the first name.
+    byGroup := r.Objects.Count == 0;
+    names := ifx byGroup then r.Groups else r.Objects;
+    PrimitiveFaces :: struct {
+        Object:   s32;
+        Material: s32;
+        Topology: Topology;
+        Faces:    [..] s32;
+    }
+    buckets: [..] PrimitiveFaces;
+    buckets.Allocator = l.Scratch;
+    index := HashMap.create(u64, s32, 64, l.Scratch);
+    for * face, faceIndex: r.Faces {
+        object := (ifx byGroup then face.Group else face.Object) + 1;
+        key := (cast(u64) object << 33) | (cast(u64) (face.Material + 1) << 2) | cast(u64) cast(u8) face.Topology;
+        at, found := HashMap.get(index, key);
+        if !found {
+            at = cast(s32) buckets.Count;
+            HashMap.set(index, key, at);
+            fresh := PrimitiveFaces.{ Object = object, Material = face.Material, Topology = face.Topology };
+            fresh.Faces.Allocator = l.Scratch;
+            arrayAdd(*buckets, fresh);
+        }
+        arrayAdd(*buckets[at].Faces, cast(s32) faceIndex);
+    }
+
+    counts := newArray(names.Count + 1, s64, l.Scratch);
+    for * buckets  counts[it.Object] += 1;
+    meshCount: s64 = 0;
+    for counts  if it > 0  meshCount += 1;
+    l.Scene.Meshes = newArray(meshCount, Mesh, l.A);
+    l.Scene.Nodes = newDefaults(meshCount, Node, l.A);
+    meshIndex: s64 = 0;
+    for count, object: counts {
+        if count == 0  continue;
+        mesh := *l.Scene.Meshes[meshIndex];
+        mesh.Name = ifx object > 0 then Str.clone(names[object - 1], l.A) else "";
+        mesh.Primitives = newDefaults(count, Primitive, l.A);
+        n: s64 = 0;
+        for * buckets {
+            if it.Object != object  continue;
+            buildPrimitive(r, *mesh.Primitives[n], it.Topology, it.Faces);
+            mesh.Primitives[n].Material = it.Material;
+            n += 1;
+        }
+        l.Scene.Nodes[meshIndex].Name = mesh.Name;
+        l.Scene.Nodes[meshIndex].Mesh = cast(s32) meshIndex;
+        meshIndex += 1;
+    }
+    linkNodes(l, true);
+    l.Scene.Materials = copyItems(r.Materials, l.A);
+    l.Scene.Textures = copyItems(r.Textures, l.A);
+    l.Scene.Images = copyItems(r.Images, l.A);
+    return true;
+}
+
+buildPrimitive :: (r: *OBJ, p: *Primitive, topology: Topology, faces: [] s32) {
+    l := r.L;
+    w: Welder;
+    welderInit(*w, 3, faces.Count * 2, l.Scratch);
+    indices: [..] u32;
+    indices.Allocator = l.Scratch;
+    sizes: [..] u32;
+    sizes.Allocator = l.Scratch;
+    corners: [..] u32;    // the vertices of one face
+    corners.Allocator = l.Scratch;
+    triangles: [..] u32;
+    triangles.Allocator = l.Scratch;
+    points: [..] Vec3;
+    points.Allocator = l.Scratch;
+    hasUV := false;
+    hasNormal := false;
+    keep := topology == .Polygons && l.Options.KeepPolygons;
+
+    for f: faces {
+        face := *r.Faces[f];
+        corners.Count = 0;
+        points.Count = 0;
+        for * c: r.Corners[face.First..<face.First + face.Count] {
+            arrayAdd(*corners, weld(*w, cast(*u32) c));
+            arrayAdd(*points, r.Positions[c.Position]);
+            if c.UV >= 0      hasUV = true;
+            if c.Normal >= 0  hasNormal = true;
+        }
+        if topology == .Lines {
+            for i: 0..<corners.Count - 1 {
+                arrayAdd(*indices, corners[i]);
+                arrayAdd(*indices, corners[i + 1]);
+            }
+        } else if topology == .Points || keep {
+            for corners  arrayAdd(*indices, it);
+            if keep  arrayAdd(*sizes, cast(u32) corners.Count);
+        } else {
+            triangles.Count = 0;
+            triangulate(points, *triangles, l.Scratch);
+            for triangles  arrayAdd(*indices, corners[it]);
+        }
+    }
+
+    p.Topology = ifx topology == .Polygons && !keep then Topology.Triangles else topology;
+    p.Indices = copyItems(indices, l.A);
+    p.FaceSizes = copyItems(sizes, l.A);
+    n := w.Count;
+    p.Positions = newArray(n, Vec3, l.A);
+    if hasNormal  p.Normals = newArray(n, Vec3, l.A);
+    if hasUV {
+        p.UVs = newArray(1, [] Vec2, l.A);
+        p.UVs[0] = newArray(n, Vec2, l.A);
+    }
+    if r.Colors.Count > 0 {
+        p.Colors = newArray(1, [] Vec4, l.A);
+        p.Colors[0] = newArray(n, Vec4, l.A);
+    }
+    for i: 0..<n {
+        c := cast(*Corner) (w.Words.Data + i * 3);
+        p.Positions[i] = r.Positions[c.Position];
+        if hasUV && c.UV >= 0          p.UVs[0][i] = r.UVs[c.UV];
+        if hasNormal && c.Normal >= 0  p.Normals[i] = r.Normals[c.Normal];
+        if r.Colors.Count > 0 {
+            color := r.Colors[c.Position];
+            p.Colors[0][i] = .{color.X, color.Y, color.Z, 1};
+        }
+    }
+}
+
+loadMTL :: (r: *OBJ, names: string) {
+    l := r.L;
+    // A name can have spaces, or the line can have more than one name.
+    if l.Options.Reader != null {
+        data, ok := l.Options.Reader(normalizePath(names, l.Scratch), l.Scratch, l.Options.ReaderUser);
+        if ok {
+            parseMTL(r, cast(string) data);
+            return;
+        }
+    }
+    rest := names;
+    for true {
+        name := nextWord(*rest);
+        if name.Count == 0  break;
+        data, ok := readExternal(l, normalizePath(name, l.Scratch), l.Scratch);
+        if ok  parseMTL(r, cast(string) data);
+    }
+}
+
+parseMTL :: (r: *OBJ, text: string) {
+    l := r.L;
+    rest := text;
+    line: s64 = 0;
+    current: s64 = -1;
+    roughness := false;  // Pr is in the file
+    for rest.Count > 0 {
+        s := nextLine(*rest, *line, l.Scratch);
+        word := nextWord(*s);
+        if word.Count == 0  continue;
+        if word == "newmtl" {
+            current = materialIndex(r, Str.trimSpace(s));
+            r.Materials[current] = .{ Name = r.Materials[current].Name, Shading = .Phong, Metallic = 0 };
+            roughness = false;
+            continue;
+        }
+        if current < 0  continue;
+        m := *r.Materials[current];
+        v: [3] f32;
+        args := s;
+        n := readFloats(*args, v);
+        color := ifx n >= 3 then Vec3.{v[0], v[1], v[2]} else Vec3.{v[0], v[0], v[0]};
+        if word == {
+            case "Kd";    if n > 0  m.BaseColor = .{color.X, color.Y, color.Z, m.BaseColor.W};
+            case "Ka";    if n > 0  m.Ambient = color;
+            case "Ks";    if n > 0  m.Specular = color;
+            case "Ke";    if n > 0  m.Emissive = color;
+            case "Ns";
+                m.Shininess = v[0];
+                if !roughness  m.Roughness = Math.sqrt(2.0 / (Math.max(v[0], cast(f32) 0.0) + 2.0));
+            case "Ni";    m.IOR = v[0];
+            case "d";
+                // "d -halo factor" has its number after the option.
+                if n == 0 {
+                    nextWord(*args);
+                    n = readFloats(*args, v);
+                }
+                if n > 0  m.BaseColor.W = v[0];
+            case "Tr";    if n > 0  m.BaseColor.W = 1 - v[0];
+            case "illum"; if n > 0 && v[0] == 0.0  m.Shading = .Unlit;
+            case "Pr";    m.Roughness = v[0]; roughness = true; m.Shading = .Metallic;
+            case "Pm";    m.Metallic = v[0]; m.Shading = .Metallic;
+            case "Ps";    m.Sheen = color;
+            case "Pc";    m.Clearcoat = v[0];
+            case "Pcr";   m.ClearcoatRoughness = v[0];
+            case "aniso"; m.Anisotropy = v[0];
+            case "anisor"; m.AnisotropyRotation = v[0] * cast(f32) Math.TAU;
+            case "map_Kd";    m.BaseColorMap = textureUse(r, s);
+            case "map_Ka";    m.AmbientMap = textureUse(r, s);
+            case "map_Ks";    m.SpecularMap = textureUse(r, s);
+            case "map_Ke";    m.EmissiveMap = textureUse(r, s);
+            case "map_Ns";    m.ShininessMap = textureUse(r, s);
+            case "map_d", "map_Tr";  m.OpacityMap = textureUse(r, s);
+            case "map_Pr";    m.RoughnessMap = textureUse(r, s); m.Shading = .Metallic;
+            case "map_Pm";    m.MetallicMap = textureUse(r, s); m.Shading = .Metallic;
+            case "map_Ps";    m.SheenMap = textureUse(r, s);
+            case "map_ao", "map_AO";  m.OcclusionMap = textureUse(r, s);
+            case "bump", "map_bump", "map_Bump";  m.BumpMap = textureUse(r, s);
+            case "norm", "map_Kn", "map_norm";    m.NormalMap = textureUse(r, s);
+            case "disp", "map_disp", "map_Disp";  m.DisplacementMap = textureUse(r, s);
+            case "refl", "map_refl";  m.ReflectionMap = textureUse(r, s);
+            case;  // Tf, decal, sharpness, ...
+        }
+        // A map without a color is used as it is.
+        if m.EmissiveMap.Texture >= 0 && m.Emissive == Math.VEC3_ZERO && word == "map_Ke"  m.Emissive = .{1, 1, 1};
+        m.AlphaMode = ifx m.BaseColor.W < 1.0 || m.OpacityMap.Texture >= 0 then AlphaMode.Blend else AlphaMode.Opaque;
+    }
+}
+
+// The options and the file name of a map.
+textureUse :: (r: *OBJ, line: string) -> TextureUse {
+    use: TextureUse;
+    clamp := false;
+    rest := line;
+    v: [3] f32;
+    for true {
+        before := rest;
+        word := nextWord(*rest);
+        if word.Count < 2 || word[0] != #char "-" {
+            rest = before;
+            break;
+        }
+        if word == {
+            case "-o";      readFloats(*rest, v); use.Offset = .{v[0], -v[1]};  // V points down in the scene
+            case "-s";
+                n := readFloats(*rest, v);
+                use.UVScale = .{ifx n > 0 then v[0] else 1, ifx n > 1 then v[1] else 1};
+            case "-t", "-mm", "-texres", "-boost";  readFloats(*rest, v);
+            case "-bm";     if readFloats(*rest, v[0..<1]) == 1  use.Strength = v[0];
+            case "-clamp";  clamp = nextWord(*rest) == "on";
+            case;           nextWord(*rest);  // -blendu, -blendv, -cc, -imfchan, -type
+        }
+    }
+    // The scale of OBJ starts at the bottom of the texture: v' = 1 - (1 - v) * scale + offset.
+    use.Offset.Y += 1 - use.UVScale.Y;
+    path := Str.trimSpace(rest);
+    if path.Count == 0  return use;
+
+    path = normalizePath(path, r.L.A);
+    image: s32 = -1;
+    for * r.Images  if it.Path == path  image = cast(s32) itIndex;
+    if image < 0 {
+        image = cast(s32) r.Images.Count;
+        file := ImageFile.{ Path = path };
+        if !r.L.Options.SkipImageFiles  file.Data, _ = readExternal(r.L, path, r.L.A);
+        arrayAdd(*r.Images, file);
+    }
+    wrap := ifx clamp then Wrap.Clamp else Wrap.Repeat;
+    for * r.Textures {
+        if it.Image == image && it.WrapU == wrap {
+            use.Texture = cast(s32) itIndex;
+            return use;
+        }
+    }
+    use.Texture = cast(s32) r.Textures.Count;
+    arrayAdd(*r.Textures, .{ Name = path, Image = image, WrapU = wrap, WrapV = wrap });
+    return use;
+}

@@ -1,0 +1,575 @@
+// Model: fbx.sm (zlib license, see LICENSE-ZLIB).
+//
+// FBX 6.0 to 7.7: objects, properties, connections, nodes, cameras and lights. The geometry is in fbx_mesh.sm,
+// the materials are in fbx_material.sm and the animations in fbx_animation.sm.
+//
+// The transform of an FBX node is
+//     T * RotationOffset * RotationPivot * PreRotation * R * PostRotation^-1 * RotationPivot^-1
+//       * ScalingOffset * ScalingPivot * S * ScalingPivot^-1
+// which is always a translation, a rotation and a scale. The geometric transform moves only the geometry of a
+// node and not its children, so it becomes a child node.
+
+FBX :: struct {
+    L:        *Loader;
+    Root:     *FBXNode;
+    Version:  s64;
+    Ticks:    f64;             // for each second
+    Unit:     f64;             // meters for each unit of the file
+    Objects:  [..] FBXObject;
+    Links:    [..] FBXLink;
+    Settings: FBXObject;       // GlobalSettings
+    Models:   [..] FBXModel;
+    Nodes:    [..] Node;
+    Cameras:  [..] Camera;
+    Lights:   [..] Light;
+    Meshes:   [..] Mesh;
+    MeshData: [..] FBXMeshData;  // one for each mesh
+    MeshNodes: [..] FBXMeshNode;
+    RootNode: s32;             // the node that converts the axes and units, or -1
+    Skins:    [..] Skin;
+    Images:   [..] ImageFile;
+    Textures: [..] Texture;
+    UVNames:  [..] FBXUVName;
+}
+
+FBXObject :: struct {
+    Number:      s32;        // the index of the object
+    Kind:        string;     // Model, Geometry, Material, ...
+    Sub:         string;     // Mesh, LimbNode, Skin, ...
+    Name:        string;
+    Node:        *FBXNode;
+    Props:       *FBXNode;   // Properties70 or Properties60
+    Template:    *FBXNode;   // the default properties
+    FirstSource: s32 = -1;   // the links that end here, in the order of the file
+    LastSource:  s32 = -1;
+    FirstTarget: s32 = -1;   // the links that start here
+    LastTarget:  s32 = -1;
+    Index:       s32 = -1;   // into Models, Materials or Textures
+}
+
+// "OO": Source is a child of Target. "OP": Source gives the value of a property of Target.
+FBXLink :: struct {
+    Source:     s32;
+    Target:     s32;
+    Property:   string;
+    NextSource: s32 = -1;   // the next link with the same target
+    NextTarget: s32 = -1;   // the next link with the same source
+}
+
+FBXModel :: struct {
+    Object:      s32;
+    Node:        s32 = -1;
+    Parent:      s32 = -1;       // object
+    T:           Vec3d;
+    R:           Vec3d;          // degrees
+    S:           Vec3d;
+    Order:       s64;
+    Space:       bool;           // the rotation has an order, a pre-rotation and a post-rotation
+    Pre:         Quatd;
+    PostInverse: Quatd;
+    Offset:      Vec3d;          // RotationOffset + RotationPivot
+    Pivot:       Vec3d;          // ScalingOffset + ScalingPivot - RotationPivot
+    ScalePivot:  Vec3d;
+    Coupled:     bool;           // the rotation and the scale change the translation
+}
+
+loadFBX :: (l: *Loader, data: [] u8) -> bool {
+    root, version, ok := parseFBX(l, data);
+    if !ok             return false;
+    if version < 6000  return fail(l, .UnsupportedVersion, "FBX versions before 6.0 are not supported");
+    f := FBX.{ L = l, Root = root, Version = version, Ticks = 46186158000.0, Unit = 0.01 };
+    f.Objects.Allocator = l.Scratch;
+    f.Links.Allocator = l.Scratch;
+    f.Models.Allocator = l.Scratch;
+    f.Nodes.Allocator = l.Scratch;
+    f.Cameras.Allocator = l.Scratch;
+    f.Lights.Allocator = l.Scratch;
+    f.Meshes.Allocator = l.Scratch;
+    f.MeshData.Allocator = l.Scratch;
+    f.MeshNodes.Allocator = l.Scratch;
+    f.Skins.Allocator = l.Scratch;
+    f.Images.Allocator = l.Scratch;
+    f.Textures.Allocator = l.Scratch;
+    f.UVNames.Allocator = l.Scratch;
+
+    header := child(root, "FBXHeaderExtension");
+    l.Scene.Generator = Str.clone(childText(root, "Creator"), l.A);
+    if l.Scene.Generator.Count == 0  l.Scene.Generator = Str.clone(childText(header, "Creator"), l.A);
+    // The new time unit, which a file selects explicitly.
+    definition := child(child(header, "OtherFlags"), "TCDefinition");
+    if definition != null && propInt(child(header, "FBXHeaderVersion"), 0) >= 1004 && propInt(definition, 0) != 127  f.Ticks = 141120000.0;
+
+    if !readObjects(*f)  return false;
+    f.RootNode = makeRoot(*f);
+    loadFBXMaterials(*f);
+    if !makeNodes(*f, f.RootNode)  return false;
+    loadFBXGeometry(*f);
+    s := *l.Scene;
+    s.Nodes = f.Nodes;
+    if !l.Options.SkipAnimations  loadFBXAnimations(*f);
+    simplifyScaleModes(*f);
+    s.Nodes = copyItems(f.Nodes, l.A);
+    s.Cameras = copyItems(f.Cameras, l.A);
+    s.Lights = copyItems(f.Lights, l.A);
+    s.Meshes = copyItems(f.Meshes, l.A);
+    s.Skins = copyItems(f.Skins, l.A);
+    s.Images = copyItems(f.Images, l.A);
+    s.Textures = copyItems(f.Textures, l.A);
+    linkNodes(l, true);
+    return true;
+}
+
+// Properties.
+
+// The property and the index of its first value. The defaults of the file are in the template of the object.
+fbxProperty :: (o: *FBXObject, name: string) -> *FBXNode, s64 {
+    for list: 0..<2 {
+        properties := ifx list == 0 then o.Props else o.Template;
+        p := ifx properties != null then properties.First else null;
+        for p != null {
+            if p.Props.Count > 0 && p.Props[0].Text == name && p.Props[0].Kind == .String  return p, firstValue(p);
+            p = p.Next;
+        }
+    }
+    return null, 0;
+}
+
+// P: name, type, label, flags, values. Property: name, type, flags, values.
+firstValue :: (p: *FBXNode) -> s64 { return ifx p.Name == "P" then 4 else 3; }
+
+fbxReal :: (o: *FBXObject, name: string, fallback: f64) -> f64 {
+    p, first := fbxProperty(o, name);
+    return propReal(p, first, fallback);
+}
+
+fbxInt :: (o: *FBXObject, name: string, fallback: s64) -> s64 {
+    p, first := fbxProperty(o, name);
+    return ifx p != null && first < p.Props.Count then propInt(p, first) else fallback;
+}
+
+fbxVector :: (o: *FBXObject, name: string, fallback: Vec3d) -> Vec3d {
+    p, first := fbxProperty(o, name);
+    if p == null || first + 2 >= p.Props.Count  return fallback;
+    return .{propReal(p, first), propReal(p, first + 1), propReal(p, first + 2)};
+}
+
+fbxText :: (o: *FBXObject, name: string) -> string {
+    p, first := fbxProperty(o, name);
+    return propText(p, first);
+}
+
+// The next object that is connected to o, with this kind (and sub-kind). *at starts with o.FirstSource.
+nextSource :: (f: *FBX, at: *s32, kind: string, sub := "") -> *FBXObject {
+    for at.* >= 0 {
+        link := *f.Links[at.*];
+        at.* = link.NextSource;
+        o := *f.Objects[link.Source];
+        if o.Kind == kind && (sub.Count == 0 || o.Sub == sub)  return o;
+    }
+    return null;
+}
+
+firstSource :: (f: *FBX, o: *FBXObject, kind: string, sub := "") -> *FBXObject {
+    at := o.FirstSource;
+    return nextSource(f, *at, kind, sub);
+}
+
+toVec3 :: (v: Vec3d) -> Vec3 { return .{cast(f32) v.X, cast(f32) v.Y, cast(f32) v.Z}; }
+
+// Transforms.
+
+// The rotation with the angles in degrees. In the order 0 (XYZ) the X rotation comes first.
+eulerQuat :: (degrees: Vec3d, order: s64 = 0) -> Quatd {
+    angles := f64.[degrees.X, degrees.Y, degrees.Z];
+    AXES :: s64.[0, 1, 2,  0, 2, 1,  1, 2, 0,  1, 0, 2,  2, 0, 1,  2, 1, 0];
+    first := ifx order >= 0 && order < 6 then order * 3 else 0;  // 6 is "spheric XYZ"
+    q := Math.QUATD_IDENTITY;
+    for i: 0..<3 {
+        axis := AXES[first + i];
+        half := angles[axis] * Math.DEG_TO_RAD * 0.5;
+        s := Math.sin(half);
+        turn := Quatd.{ifx axis == 0 then s else 0.0, ifx axis == 1 then s else 0.0, ifx axis == 2 then s else 0.0, Math.cos(half)};
+        q = turn * q;
+    }
+    return q;
+}
+
+// The inverse of eulerQuat in the order XYZ.
+quatEuler :: (q: Quatd) -> Vec3d {
+    x := Math.rotateVec(q, .{1, 0, 0});
+    y := Math.rotateVec(q, .{0, 1, 0});
+    z := Math.rotateVec(q, .{0, 0, 1});
+    r: Vec3d;
+    r.Y = Math.asin(Math.clamp(-x.Z, -1.0, 1.0));
+    if Math.abs(x.Z) < 0.9999999 {
+        r.X = Math.atan2(y.Z, z.Z);
+        r.Z = Math.atan2(x.Y, x.X);
+    } else {
+        r.X = Math.atan2(-z.Y, y.Y);
+    }
+    return r * Math.RAD_TO_DEG;
+}
+
+modelRotation :: (m: *FBXModel, degrees: Vec3d) -> Quatd {
+    return ifx m.Space then m.Pre * eulerQuat(degrees, m.Order) * m.PostInverse else eulerQuat(degrees);
+}
+
+modelTranslation :: (m: *FBXModel, t: Vec3d, rotation: Quatd, s: Vec3d) -> Vec3d {
+    return ifx m.Coupled then t + m.Offset + Math.rotateVec(rotation, m.Pivot - s * m.ScalePivot) else t;
+}
+
+toTransform :: (t: Vec3d, r: Quatd, s: Vec3d) -> Transform {
+    return .{ Translation = toVec3(t), Rotation = .{cast(f32) r.X, cast(f32) r.Y, cast(f32) r.Z, cast(f32) r.W}, Scale = toVec3(s) };
+}
+
+setTransform :: (n: *Node, t: Transform) {
+    n.Translation = t.Translation;
+    n.Rotation = t.Rotation;
+    n.Scale = t.Scale;
+}
+
+fbxFail :: (f: *FBX, message: string) -> bool { return fail(f.L, .InvalidData, message); }
+
+// "Class::Name" in text files, "Name", 0, 1, "Class" in binary files.
+cleanName :: (s: string) -> string {
+    zero := Str.indexOf(s, cast(u8) 0);
+    if zero >= 0  return s[0..<zero];
+    _, name, found := Str.cut(s, "::");
+    return ifx found then name else s;
+}
+
+#scope_file
+
+// Objects and links.
+
+makeObject :: (node: *FBXNode, first: s64) -> FBXObject {
+    o := FBXObject.{ Kind = node.Name, Name = cleanName(propText(node, first)), Sub = propText(node, first + 1), Node = node };
+    o.Props = child(node, "Properties70");
+    if o.Props == null  o.Props = child(node, "Properties60");
+    return o;
+}
+
+readObjects :: (f: *FBX) -> bool {
+    l := f.L;
+    templates := HashMap.create(string, *FBXNode, 64, l.Scratch);
+    definitions := child(f.Root, "Definitions");
+    type := ifx definitions != null then definitions.First else null;
+    for type != null {
+        if type.Name == "ObjectType"  HashMap.set(templates, propText(type, 0), child(child(type, "PropertyTemplate"), "Properties70"));
+        type = type.Next;
+    }
+
+    byID := HashMap.create(s64, s32, 256, l.Scratch);
+    byName := HashMap.create(string, s32, 256, l.Scratch);
+    objects := child(f.Root, "Objects");
+    node := ifx objects != null then objects.First else null;
+    for node != null {
+        if node.Name == "GlobalSettings" {
+            f.Settings = makeObject(node, 0);
+        } else if node.Props.Count > 0 {
+            index := cast(s32) f.Objects.Count;
+            hasID := node.Props[0].Kind == .Int;
+            o := makeObject(node, ifx hasID then 1 else 0);
+            o.Number = index;
+            o.Template, _ = HashMap.get(templates, o.Kind);
+            if hasID  HashMap.set(byID, node.Props[0].Int, index);
+            else      HashMap.set(byName, node.Props[0].Text, index);
+            arrayAdd(*f.Objects, o);
+        }
+        node = node.Next;
+    }
+    settings := child(f.Root, "GlobalSettings");
+    if settings != null  f.Settings = makeObject(settings, 0);
+
+    connections := child(f.Root, "Connections");
+    c := ifx connections != null then connections.First else null;
+    for c != null {
+        if c.Props.Count >= 3 {
+            source, okSource := findObject(byID, byName, *c.Props[1]);
+            target, okTarget := findObject(byID, byName, *c.Props[2]);
+            if okSource && okTarget  addLink(f, source, target, propText(c, 3));
+        }
+        c = c.Next;
+    }
+    return true;
+}
+
+findObject :: (byID: *HashMap.Map(s64, s32), byName: *HashMap.Map(string, s32), p: *FBXProp) -> s32, bool {
+    if p.Kind == .Int {
+        index, ok := HashMap.get(byID, p.Int);
+        return index, ok;
+    }
+    index, ok := HashMap.get(byName, p.Text);
+    return index, ok;
+}
+
+addLink :: (f: *FBX, source: s32, target: s32, property: string) {
+    index := cast(s32) f.Links.Count;
+    arrayAdd(*f.Links, .{ Source = source, Target = target, Property = property });
+    s := *f.Objects[source];
+    if s.LastTarget >= 0  f.Links[s.LastTarget].NextTarget = index;
+    else                  s.FirstTarget = index;
+    s.LastTarget = index;
+    t := *f.Objects[target];
+    if t.LastSource >= 0  f.Links[t.LastSource].NextSource = index;
+    else                  t.FirstSource = index;
+    t.LastSource = index;
+}
+
+// Nodes.
+
+// Adds the node that converts the axes and units. Returns -1 when the file does not need it.
+makeRoot :: (f: *FBX) -> s32 {
+    if f.L.Options.KeepAxesAndUnits {
+        f.Unit = 1;
+        return -1;
+    }
+    s := *f.Settings;
+    f.Unit = fbxReal(s, "UnitScaleFactor", 1) * 0.01;
+    if !(f.Unit > 0.0)  f.Unit = 0.01;
+    right := fbxInt(s, "CoordAxis", 0);
+    up := fbxInt(s, "UpAxis", 1);
+    front := fbxInt(s, "FrontAxis", 2);
+    // Each axis one time.
+    if right < 0 || up < 0 || front < 0 || right > 2 || up > 2 || front > 2 || right == up || up == front || right == front {
+        right = 0;
+        up = 1;
+        front = 2;
+    }
+    scale := cast(f32) f.Unit;
+    m := Math.MAT4_IDENTITY;
+    columns := Vec4.[.{}, .{}, .{}];
+    columns[right].X = ifx fbxInt(s, "CoordAxisSign", 1) < 0 then -scale else scale;
+    columns[up].Y = ifx fbxInt(s, "UpAxisSign", 1) < 0 then -scale else scale;
+    columns[front].Z = ifx fbxInt(s, "FrontAxisSign", 1) < 0 then -scale else scale;
+    for i: 0..<3  m.Cols[i] = columns[i];
+    if m == Math.MAT4_IDENTITY  return -1;
+    n := Node.{ Name = "RootNode" };
+    t, _ := decompose(m);
+    setTransform(*n, t);
+    arrayAdd(*f.Nodes, n);
+    return 0;
+}
+
+makeNodes :: (f: *FBX, root: s32) -> bool {
+    l := f.L;
+    for * o, index: f.Objects {
+        if o.Kind != "Model"  continue;
+        // The cameras of the views of the editor.
+        if o.Sub == "CameraSwitcher" || (o.Sub == "Camera" && Str.startsWith(o.Name, "Producer "))  continue;
+        o.Index = cast(s32) f.Models.Count;
+        m := FBXModel.{ Object = cast(s32) index };
+        at := o.FirstTarget;
+        for at >= 0 && m.Parent < 0 {
+            link := *f.Links[at];
+            if link.Property.Count == 0 && f.Objects[link.Target].Kind == "Model"  m.Parent = link.Target;
+            at = link.NextTarget;
+        }
+        readTransform(o, *m);
+        arrayAdd(*f.Models, m);
+    }
+
+    // Parents come before their children.
+    order: [..] s32;  // models
+    order.Allocator = l.Scratch;
+    for * f.Models  if it.Parent < 0 || f.Objects[it.Parent].Index < 0  arrayAdd(*order, cast(s32) itIndex);
+    i: s64 = 0;
+    for i < order.Count {
+        m := *f.Models[order[i]];
+        o := *f.Objects[m.Object];
+        parent := ifx m.Parent >= 0 then f.Objects[m.Parent].Index else -1;
+        makeNode(f, m, ifx parent >= 0 then f.Models[parent].Node else root, parent >= 0);
+        at := o.FirstSource;
+        for at >= 0 {
+            link := *f.Links[at];
+            at = link.NextSource;
+            other := *f.Objects[link.Source];
+            if other.Index < 0 || other.Kind != "Model" || f.Models[other.Index].Parent != m.Object || f.Models[other.Index].Node >= 0  continue;
+            f.Models[other.Index].Node = 0;  // in the list
+            arrayAdd(*order, other.Index);
+        }
+        i += 1;
+    }
+    if order.Count < f.Models.Count  return fbxFail(f, "an FBX node is its own parent");
+    return true;
+}
+
+readTransform :: (o: *FBXObject, m: *FBXModel) {
+    ONE :: Vec3d.{1, 1, 1};
+    m.T = fbxVector(o, "Lcl Translation", .{});
+    m.R = fbxVector(o, "Lcl Rotation", .{});
+    m.S = fbxVector(o, "Lcl Scaling", ONE);
+    m.Order = fbxInt(o, "RotationOrder", 0);
+    m.Space = fbxInt(o, "RotationActive", 1) != 0 && fbxInt(o, "RotationSpaceForLimitOnly", 0) == 0;
+    m.Pre = eulerQuat(fbxVector(o, "PreRotation", .{}));
+    m.PostInverse = Math.conjugate(eulerQuat(fbxVector(o, "PostRotation", .{})));
+    pivot := fbxVector(o, "RotationPivot", .{});
+    m.ScalePivot = fbxVector(o, "ScalingPivot", .{});
+    m.Offset = fbxVector(o, "RotationOffset", .{}) + pivot;
+    m.Pivot = fbxVector(o, "ScalingOffset", .{}) + m.ScalePivot - pivot;
+    ZERO :: Vec3d.{};
+    m.Coupled = m.Offset != ZERO || m.Pivot != ZERO || m.ScalePivot != ZERO;
+}
+
+makeNode :: (f: *FBX, m: *FBXModel, parent: s32, hasParent: bool) {
+    o := *f.Objects[m.Object];
+    n := Node.{ Name = Str.clone(o.Name, f.L.A), Parent = parent };
+    rotation := modelRotation(m, m.R);
+    setTransform(*n, toTransform(modelTranslation(m, m.T, rotation, m.S), rotation, m.S));
+    n.Hidden = fbxInt(o, "Visibility", 1) == 0;
+    n.Extras = userProperties(f, o);
+    if hasParent {
+        mode := fbxInt(o, "InheritType", 1);
+        if mode == 0       n.ScaleMode = .Componentwise;
+        else if mode == 2  n.ScaleMode = .IgnoreParent;
+    }
+    m.Node = cast(s32) f.Nodes.Count;
+    arrayAdd(*f.Nodes, n);
+
+    // Version 6 has the attributes in the node.
+    attribute := ifx o.Sub == "Camera" || o.Sub == "Light" then o else null;
+    source := firstSource(f, o, "NodeAttribute", "Camera");
+    if source == null  source = firstSource(f, o, "NodeAttribute", "Light");
+    if source != null  attribute = source;
+    if attribute == null  return;
+    // An FBX camera looks along +X, and a light shines along -Y.
+    QUARTER :: 0.70710678118654752;
+    if attribute.Sub == "Camera" {
+        camera := makeCamera(f, attribute, o.Name);
+        arrayAdd(*f.Nodes, .{ Name = n.Name, Parent = m.Node, Rotation = .{0, -QUARTER, 0, QUARTER}, Camera = cast(s32) f.Cameras.Count });
+        arrayAdd(*f.Cameras, camera);
+    } else {
+        light := makeLight(f, attribute, o.Name);
+        arrayAdd(*f.Nodes, .{ Name = n.Name, Parent = m.Node, Rotation = .{-QUARTER, 0, 0, QUARTER}, Light = cast(s32) f.Lights.Count });
+        arrayAdd(*f.Lights, light);
+    }
+}
+
+// The properties that the user made, as a JSON object.
+userProperties :: (f: *FBX, o: *FBXObject) -> string {
+    p := ifx o.Props != null then o.Props.First else null;
+    b: StringBuilder;
+    w: JSON.Writer;
+    any := false;
+    for p != null {
+        first := firstValue(p);
+        if p.Props.Count > first && Str.contains(propText(p, first - 1), cast(u8) #char "U") {
+            if !any {
+                builderInit(*b, 256, f.L.A);
+                JSON.writerInit(*w, *b);
+                JSON.writeObjectStart(*w);
+                any = true;
+            }
+            JSON.writeKey(*w, propText(p, 0));
+            many := p.Props.Count > first + 1;
+            if many  JSON.writeArrayStart(*w);
+            for i: first..<p.Props.Count {
+                value := *p.Props[i];
+                if value.Kind == {
+                    case .Int;     JSON.writeS64(*w, value.Int);
+                    case .Real;    JSON.writeF64(*w, value.Real);
+                    case .String;  JSON.writeString(*w, value.Text);
+                    case;          JSON.writeNull(*w);
+                }
+            }
+            if many  JSON.writeArrayEnd(*w);
+        }
+        p = p.Next;
+    }
+    if !any  return "";
+    JSON.writeObjectEnd(*w);
+    return builderStringView(*b);
+}
+
+makeCamera :: (f: *FBX, a: *FBXObject, name: string) -> Camera {
+    c := Camera.{ Name = Str.clone(name, f.L.A) };
+    c.ZNear = cast(f32) (fbxReal(a, "NearPlane", 10) * f.Unit);
+    c.ZFar = cast(f32) (fbxReal(a, "FarPlane", 0) * f.Unit);
+
+    // The film in inches, and the aspect ratio of the picture.
+    film := Vec2d.{fbxReal(a, "FilmWidth", 0.816), fbxReal(a, "FilmHeight", 0.612)};
+    if !(film.X > 0.0)  film.X = 0.816;
+    if !(film.Y > 0.0)  film.Y = 0.612;
+    width := fbxReal(a, "AspectWidth", fbxReal(a, "AspectW", 0));
+    height := fbxReal(a, "AspectHeight", fbxReal(a, "AspectH", 0));
+    if !(width > 0.0)   width = ifx height > 0.0 then height * film.X / film.Y else film.X;
+    if !(height > 0.0)  height = width * film.Y / film.X;
+    aspect := width / height;
+    if fbxInt(a, "AspectRatioMode", 0) >= 3  aspect = ifx fbxInt(a, "AspectRatioMode", 0) == 3 then 1.0 / height else width;
+    c.AspectRatio = cast(f32) aspect;
+    film.Y *= fbxReal(a, "FilmSqueezeRatio", 1);
+
+    // The part of the film that is in the picture: 1 the full height, 2 the full width, 3 no border, 4 all.
+    fit := fbxInt(a, "GateFit", 0);
+    wide := aspect > film.X / film.Y;
+    if fit == 3  fit = ifx wide then 2 else 1;
+    if fit == 4  fit = ifx wide then 1 else 2;
+    gate := ifx fit == 2 then film.X / aspect else film.Y;
+
+    if fbxInt(a, "CameraProjectionType", 0) == 1 {
+        c.Kind = .Orthographic;
+        // Maya and others write the zoom for a view of 30 units.
+        extent := 30.0 * fbxReal(a, "OrthoZoom", 1) * f.Unit * 0.5;
+        c.XMag = cast(f32) (ifx fit == 2 then extent else extent * aspect);
+        c.YMag = cast(f32) (ifx fit == 2 then extent / aspect else extent);
+        return c;
+    }
+    angle := fbxReal(a, "FieldOfView", 25.115) * Math.DEG_TO_RAD;
+    if fbxInt(a, "ApertureMode", 2) == {
+        case 0;  angle = fbxReal(a, "FieldOfViewY", 25.115) * Math.DEG_TO_RAD;
+        case 1;  angle = 2.0 * Math.atan(Math.tan(angle * 0.5) / aspect);
+        case 3;
+            length := fbxReal(a, "FocalLength", 34.89);
+            if length > 0.0  angle = 2.0 * Math.atan(gate * 25.4 / (2.0 * length));
+        case;
+    }
+    c.YFov = cast(f32) angle;
+    return c;
+}
+
+makeLight :: (f: *FBX, a: *FBXObject, name: string) -> Light {
+    light := Light.{ Name = Str.clone(name, f.L.A) };
+    if fbxInt(a, "LightType", 0) == {
+        case 1;     light.Kind = .Directional;
+        case 2;     light.Kind = .Spot;
+        case 3, 4;  light.Kind = .Area;
+        case;       light.Kind = .Point;
+    }
+    light.Color = toVec3(fbxVector(a, "Color", .{1, 1, 1}));
+    light.Intensity = cast(f32) (fbxReal(a, "Intensity", 100) * 0.01);
+    if fbxInt(a, "EnableFarAttenuation", 0) != 0  light.Range = cast(f32) (fbxReal(a, "FarAttenuationEnd", 0) * f.Unit);
+    if light.Kind == .Spot {
+        // The angles of the file go from side to side.
+        inner := fbxReal(a, "InnerAngle", fbxReal(a, "HotSpot", 0));
+        outer := fbxReal(a, "OuterAngle", fbxReal(a, "ConeAngle", fbxReal(a, "Cone angle", 45)));
+        light.InnerCone = cast(f32) (inner * Math.DEG_TO_RAD * 0.5);
+        light.OuterCone = cast(f32) (outer * Math.DEG_TO_RAD * 0.5);
+    }
+    return light;
+}
+
+// Most nodes have parents without a scale, or with one scale for all axes. Such nodes get ScaleMode.Matrix,
+// which gives the same matrices.
+simplifyScaleModes :: (f: *FBX) {
+    scaled := newArray(f.Nodes.Count, bool, f.L.Scratch);  // the scale is not 1 at some time
+    uneven := newArray(f.Nodes.Count, bool, f.L.Scratch);  // the axes have different scales at some time
+    for * f.Nodes  checkScale(it.Scale, *scaled[itIndex], *uneven[itIndex]);
+    for * animation: f.L.Scene.Animations {
+        for * c: animation.Channels {
+            if c.Path != .Scale  continue;
+            for i: 0..<c.Times.Count  checkScale(.{c.Values[i * 3], c.Values[i * 3 + 1], c.Values[i * 3 + 2]}, *scaled[c.Node], *uneven[c.Node]);
+        }
+    }
+    for * f.Nodes {
+        if it.ScaleMode == .Matrix || f.Nodes[it.Parent].ScaleMode != .Matrix  continue;
+        blocked := ifx it.ScaleMode == .IgnoreParent then scaled[it.Parent] else uneven[it.Parent];
+        if !blocked  it.ScaleMode = .Matrix;
+    }
+}
+
+checkScale :: (s: Vec3, scaled: *bool, uneven: *bool) {
+    SMALL :: 1.0e-5;
+    limit := Math.abs(s.X) * cast(f32) SMALL;
+    if Math.abs(s.X - s.Y) > limit || Math.abs(s.X - s.Z) > limit  uneven.* = true;
+    if uneven.* || Math.abs(s.X - 1) > SMALL                       scaled.* = true;
+}

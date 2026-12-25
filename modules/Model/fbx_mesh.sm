@@ -1,0 +1,778 @@
+// Model: fbx_mesh.sm (zlib license, see LICENSE-ZLIB).
+//
+// FBX geometry: polygons with layer elements, line geometry, blend shapes and skins. A geometry that has more
+// than one node becomes one mesh for each different list of materials.
+
+FBXMeshData :: struct {
+    Geometry:  *FBXObject;
+    Materials: [] s32;         // the material for each slot
+    UVSets:    [] string;
+    Channels:  [] FBXChannel;
+    Joints:    [] *FBXObject;  // the clusters of the skin
+    Loose:     bool;           // some vertices have no weight: the last joint is the node of the mesh
+}
+
+// A node with a mesh. Helper: the node has the geometric transform of its parent.
+FBXMeshNode :: struct {
+    Node:   s32;
+    Helper: bool;
+}
+
+// A weight of the file. Its shapes are for the weights in Full: more than one gives in-between shapes.
+FBXChannel :: struct {
+    Name:      string;
+    Object:    *FBXObject;  // null in version 6, where the weight is a property of the node
+    Percent:   f64;
+    First:     s64;         // the first morph target
+    Shapes:    [] *FBXNode;
+    Full:      [] f64;      // the percent of each shape
+    PointFull: [] f64;      // the percent of each vertex of the shape, for vertex groups of Blender
+}
+
+loadFBXGeometry :: (f: *FBX) {
+    l := f.L;
+    for * model: f.Models {
+        o := *f.Objects[model.Object];
+        geometry := ifx child(o.Node, "Vertices") != null then o else null;
+        if geometry == null {
+            at := o.FirstSource;
+            for geometry == null {
+                geometry = nextSource(f, *at, "Geometry");
+                if geometry == null         break;
+                if geometry.Sub == "Shape"  geometry = null;
+            }
+        }
+        if geometry == null  continue;
+
+        materials: [..] s32;
+        materials.Allocator = l.Scratch;
+        at := o.FirstSource;
+        for true {
+            material := nextSource(f, *at, "Material");
+            if material == null  break;
+            arrayAdd(*materials, material.Index);
+        }
+        mesh: s32 = -1;
+        for * f.MeshData  if it.Geometry == geometry && sameItems(it.Materials, materials)  mesh = cast(s32) itIndex;
+        if mesh < 0  mesh = buildMesh(f, geometry, o, materials);
+        if mesh < 0  continue;
+
+        // The geometric transform is only for the mesh.
+        t := toTransform(fbxVector(o, "GeometricTranslation", .{}), eulerQuat(fbxVector(o, "GeometricRotation", .{})), fbxVector(o, "GeometricScaling", .{1, 1, 1}));
+        node := model.Node;
+        moved := t.Translation != Math.VEC3_ZERO || t.Rotation != Math.QUAT_IDENTITY || t.Scale != Vec3.{1, 1, 1};
+        if moved {
+            helper := Node.{ Name = f.Nodes[node].Name, Parent = node, Hidden = f.Nodes[node].Hidden };
+            setTransform(*helper, t);
+            node = cast(s32) f.Nodes.Count;
+            arrayAdd(*f.Nodes, helper);
+        }
+        f.Nodes[node].Mesh = mesh;
+        arrayAdd(*f.MeshNodes, .{ Node = node, Helper = moved });
+    }
+    makeSkins(f);
+
+    // The index of the UV set of each texture, from the first mesh with the material.
+    for * use: f.UVNames {
+        for * data: f.MeshData {
+            found := false;
+            for data.Materials  if it == use.Material  found = true;
+            if !found  continue;
+            for data.UVSets  if it == use.Name  use.Use.UVSet = cast(s32) itIndex;
+            break;
+        }
+    }
+}
+
+// Writes the weights of the morph targets of a channel for a weight in percent.
+channelWeights :: (c: *FBXChannel, percent: f64, out: [] f32) {
+    count := c.Shapes.Count;
+    for i: 0..<count  out[c.First + i] = 0;
+    // The shapes next to percent. The mesh without a shape is at 0, index -1.
+    // After the last shape of a side the last two continue.
+    first: s64 = 0;  // the first shape above 0
+    for first < count && c.Full[first] < 0.0  first += 1;
+    a: s64 = -1;
+    b: s64 = -1;
+    if percent > 0.0 {
+        if first == count  a = first - 1;
+        for i: first..<count {
+            a = b;
+            b = i;
+            if c.Full[i] > percent  break;
+        }
+    } else {
+        if first == 0 && count > 0  a = 0;
+        for i: 0..<first {
+            a = b;
+            b = first - 1 - i;
+            if c.Full[b] < percent  break;
+        }
+    }
+    low := ifx a >= 0 then c.Full[a] else 0.0;
+    high := ifx b >= 0 then c.Full[b] else 0.0;
+    if high == low  return;
+    t := (percent - low) / (high - low);
+    if a >= 0  out[c.First + a] = cast(f32) (1.0 - t);
+    if b >= 0  out[c.First + b] = cast(f32) t;
+}
+
+#scope_file
+
+sameItems :: (a: [] s32, b: [] s32) -> bool {
+    if a.Count != b.Count  return false;
+    for a  if it != b[itIndex]  return false;
+    return true;
+}
+
+Mapping :: enum u8 { Corner; Point; Polygon; Same; }
+
+Layer :: struct {
+    Width:   s64;       // numbers for each element
+    Data:    [] f64;
+    Indices: [] s64;
+    Mapped:  bool;      // Indices is in use
+    Mapping: Mapping;
+    Name:    string;
+}
+
+// A corner of a polygon.
+Corner :: struct {
+    Corner:  s64;
+    Point:   s64;
+    Polygon: s64;
+}
+
+readLayer :: (f: *FBX, node: *FBXNode, data: string, indices: string, width: s64) -> Layer, bool {
+    r := Layer.{ Width = width, Data = realArray(f.L, child(node, data)), Name = childText(node, "Name") };
+    if childText(node, "ReferenceInformationType") != "Direct" {
+        list := child(node, indices);
+        if list != null {
+            r.Indices = intArray(f.L, list);
+            r.Mapped = true;
+        }
+    }
+    mapping := childText(node, "MappingInformationType");
+    if mapping == {
+        case "ByPolygonVertex", "";                      r.Mapping = .Corner;
+        case "ByVertice", "ByVertex", "ByControlPoint";  r.Mapping = .Point;
+        case "ByPolygon";                                r.Mapping = .Polygon;
+        case "AllSame";                                  r.Mapping = .Same;
+        case;
+            warn(f.L, "FBX: the mapping % of % is not supported", mapping, node.Name);
+            return r, false;
+    }
+    return r, r.Data.Count >= width;
+}
+
+// The first number of the element for a corner, or -1.
+layerAt :: (r: *Layer, c: Corner) -> s64 {
+    at: s64 = 0;
+    if r.Mapping == {
+        case .Corner;   at = c.Corner;
+        case .Point;    at = c.Point;
+        case .Polygon;  at = c.Polygon;
+        case .Same;     at = 0;
+    }
+    if r.Mapped {
+        if at >= r.Indices.Count  return -1;
+        at = r.Indices[at];
+    }
+    return ifx at >= 0 && at < r.Data.Count / r.Width then at * r.Width else -1;
+}
+
+// Finite, and without the sign of zero, so equal vertices have equal bytes.
+floatWord :: (v: f64) -> u32 {
+    f := cast(f32) v;
+    if !Math.isFinite(f)  f = 0;
+    return ifx f == 0.0 then cast(u32) 0 else Math.floatBits(f);
+}
+
+Polygons :: struct {
+    Points:  [] Vec3;
+    Corners: [] u32;     // the point of each corner
+    Sizes:   [..] u32;
+    Firsts:  [..] s64;   // the first corner of each polygon
+    Numbers: [..] s64;   // the number of the polygon in the file
+}
+
+// Returns -1 when the geometry has no data that can be loaded.
+buildMesh :: (f: *FBX, geometry: *FBXObject, model: *FBXObject, materials: [] s32) -> s32 {
+    l := f.L;
+    node := geometry.Node;
+    line := child(node, "Vertices") == null;
+    if line && geometry.Sub != "Mesh" && geometry.Sub != "Line" {
+        warn(l, "FBX: the geometry % of the type % is not loaded", ifx geometry.Name.Count > 0 then geometry.Name else model.Name, geometry.Sub);
+        return -1;
+    }
+    data := FBXMeshData.{ Geometry = geometry, Materials = copyItems(materials, l.Scratch) };
+    mesh := Mesh.{ Name = Str.clone(ifx geometry.Name.Count > 0 then geometry.Name else model.Name, l.A) };
+    index := cast(s32) f.Meshes.Count;
+
+    numbers := realArray(l, child(node, ifx line then "Points" else "Vertices"));
+    polygons: Polygons;
+    polygons.Points = newArray(numbers.Count / 3, Vec3, l.Scratch);
+    for * polygons.Points {
+        n := numbers.Data + itIndex * 3;
+        it.* = .{Math.floatFromBits(floatWord(n[0])), Math.floatFromBits(floatWord(n[1])), Math.floatFromBits(floatWord(n[2]))};
+    }
+    readPolygons(f, *polygons, intArray(l, child(node, ifx line then "PointsIndex" else "PolygonVertexIndex")), node);
+    data.Channels = readChannels(f, geometry, model);
+    data.Joints = readClusters(f, geometry);
+    buildPrimitives(f, node, *polygons, *data, *mesh, line, model);
+
+    targets: s64 = 0;
+    for * data.Channels  targets += it.Shapes.Count;
+    mesh.Weights = newArray(targets, f32, l.A);
+    for * data.Channels  channelWeights(it, it.Percent, mesh.Weights);
+    arrayAdd(*f.Meshes, mesh);
+    arrayAdd(*f.MeshData, data);
+    return index;
+}
+
+// The last index of a polygon is negative: -1 - index. Polygons with a wrong index and holes are left out.
+readPolygons :: (f: *FBX, p: *Polygons, indices: [] s64, node: *FBXNode) {
+    scratch := f.L.Scratch;
+    p.Corners = newArray(indices.Count, u32, scratch);
+    p.Sizes.Allocator = scratch;
+    p.Firsts.Allocator = scratch;
+    p.Numbers.Allocator = scratch;
+    holes := intArray(f.L, child(child(node, "LayerElementHole"), "Hole"));
+    number: s64 = 0;
+    first: s64 = 0;
+    good := true;
+    wrong: s64 = 0;
+    for indices {
+        point := ifx it < 0 then -1 - it else it;
+        if point >= p.Points.Count  good = false;
+        else                        p.Corners[itIndex] = cast(u32) point;
+        if it >= 0 && itIndex + 1 < indices.Count  continue;
+        hole := number < holes.Count && holes[number] != 0;
+        if good && !hole {
+            arrayAdd(*p.Sizes, cast(u32) (itIndex + 1 - first));
+            arrayAdd(*p.Firsts, first);
+            arrayAdd(*p.Numbers, number);
+        }
+        if !good  wrong += 1;
+        good = true;
+        number += 1;
+        first = itIndex + 1;
+    }
+    if wrong > 0  warn(f.L, "FBX: % polygons have a wrong index", wrong);
+}
+
+// Normals for a geometry without them, from the smoothing groups or the smoothing of the edges.
+makeNormals :: (f: *FBX, node: *FBXNode, p: *Polygons) -> Layer {
+    l := f.L;
+    scratch := l.Scratch;
+    groups: [] u32;
+    smoothing := child(node, "LayerElementSmoothing");
+    if smoothing != null {
+        values := intArray(l, child(smoothing, "Smoothing"));
+        if childText(smoothing, "MappingInformationType") == "ByPolygon" {
+            groups = newArray(p.Sizes.Count, u32, scratch);
+            for p.Numbers  if it < values.Count  groups[itIndex] = cast(u32) (values[it] & 0x7FFF_FFFF);
+        } else {
+            hard := values.Count > 0;
+            for values  if it != 0  hard = false;
+            if hard  groups = newArray(p.Sizes.Count, u32, scratch);
+        }
+    }
+    // The corners of the good polygons, one after the other.
+    total: s64 = 0;
+    for p.Sizes  total += cast(s64) it;
+    corners := newArray(total, u32, scratch);
+    n: s64 = 0;
+    for size, polygon: p.Sizes {
+        for i: 0..<cast(s64) size  corners[n + i] = p.Corners[p.Firsts[polygon] + i];
+        n += cast(s64) size;
+    }
+    normals, indices := cornerNormals(p.Points, corners, p.Sizes, groups, scratch);
+    r := Layer.{ Width = 3, Mapped = true, Data = newArray(normals.Count * 3, f64, scratch), Indices = newArray(p.Corners.Count, s64, scratch) };
+    for normals {
+        r.Data[itIndex * 3] = cast(f64) it.X;
+        r.Data[itIndex * 3 + 1] = cast(f64) it.Y;
+        r.Data[itIndex * 3 + 2] = cast(f64) it.Z;
+    }
+    n = 0;
+    for size, polygon: p.Sizes {
+        for i: 0..<cast(s64) size  r.Indices[p.Firsts[polygon] + i] = cast(s64) indices[n + i];
+        n += cast(s64) size;
+    }
+    return r;
+}
+
+Bucket :: struct {
+    Slot:     s64;
+    Topology: Topology;
+    Polygons: [..] s64;
+}
+
+buildPrimitives :: (f: *FBX, node: *FBXNode, p: *Polygons, data: *FBXMeshData, mesh: *Mesh, line: bool, model: *FBXObject) {
+    l := f.L;
+    scratch := l.Scratch;
+
+    normals: Layer;
+    tangents: Layer;
+    binormals: Layer;
+    hasNormals := false;
+    hasTangents := false;
+    hasBinormals := false;
+    uvs: [..] Layer;
+    uvs.Allocator = scratch;
+    colors: [..] Layer;
+    colors.Allocator = scratch;
+    slots: [] s64;
+    slotForAll: s64 = 0;
+    names: [..] string;
+    names.Allocator = scratch;
+    e := node.First;
+    for e != null {
+        if e.Name == {
+            case "LayerElementNormal";
+                if !hasNormals  normals, hasNormals = readLayer(f, e, "Normals", "NormalsIndex", 3);
+            case "LayerElementTangent";
+                if !hasTangents  tangents, hasTangents = readLayer(f, e, "Tangents", "TangentsIndex", 3);
+            case "LayerElementBinormal";
+                if !hasBinormals  binormals, hasBinormals = readLayer(f, e, "Binormals", "BinormalsIndex", 3);
+            case "LayerElementUV";
+                layer, ok := readLayer(f, e, "UV", "UVIndex", 2);
+                if ok {
+                    arrayAdd(*uvs, layer);
+                    arrayAdd(*names, layer.Name);
+                }
+            case "LayerElementColor";
+                layer, ok := readLayer(f, e, "Colors", "ColorIndex", 4);
+                if ok  arrayAdd(*colors, layer);
+            case "LayerElementMaterial";
+                if slots.Count == 0 {
+                    values := intArray(l, child(e, "Materials"));
+                    if childText(e, "MappingInformationType") == "ByPolygon"  slots = values;
+                    else if values.Count > 0                                  slotForAll = values[0];
+                }
+            case;
+        }
+        e = e.Next;
+    }
+    data.UVSets = names;
+    loadLegacyTextures(f, model, data.Materials, slots);
+    if !hasNormals && !line && l.Options.ComputeNormals && p.Sizes.Count > 0 {
+        normals = makeNormals(f, node, p);
+        hasNormals = true;
+    }
+
+    // The polygons of each primitive.
+    buckets: [..] Bucket;
+    buckets.Allocator = scratch;
+    last: s64 = -1;
+    for size, i: p.Sizes {
+        topology := ifx line || size == 2 then Topology.Lines else ifx size == 1 then Topology.Points else Topology.Polygons;
+        number := p.Numbers[i];
+        slot := ifx number < slots.Count then slots[number] else slotForAll;
+        if last < 0 || buckets[last].Slot != slot || buckets[last].Topology != topology {
+            last = -1;
+            for * buckets  if it.Slot == slot && it.Topology == topology  last = itIndex;
+            if last < 0 {
+                last = buckets.Count;
+                fresh := Bucket.{ Slot = slot, Topology = topology };
+                fresh.Polygons.Allocator = scratch;
+                arrayAdd(*buckets, fresh);
+            }
+        }
+        arrayAdd(*buckets[last].Polygons, i);
+    }
+
+    influences := collectWeights(f, data, p.Points.Count);
+    shapes := collectShapes(f, data, p.Points.Count);
+
+    // A vertex: the point, then the normal, the tangent, the UVs and the colors.
+    normalAt: s64 = 1;
+    tangentAt := normalAt + (ifx hasNormals then 3 else 0);
+    uvAt := tangentAt + (ifx hasTangents then 4 else 0);
+    colorAt := uvAt + uvs.Count * 2;
+    stride := colorAt + colors.Count * 4;
+    vertex := newArray(stride, u32, scratch);
+    corners: [..] u32;
+    corners.Allocator = scratch;
+    points: [..] Vec3;
+    points.Allocator = scratch;
+    triangles: [..] u32;
+    triangles.Allocator = scratch;
+
+    mesh.Primitives = newDefaults(buckets.Count, Primitive, l.A);
+    for * bucket, bucketIndex: buckets {
+        out := *mesh.Primitives[bucketIndex];
+        if bucket.Slot >= 0 && bucket.Slot < data.Materials.Count  out.Material = data.Materials[bucket.Slot];
+        w: Welder;
+        welderInit(*w, stride, bucket.Polygons.Count * 2, scratch);
+        indices: [..] u32;
+        indices.Allocator = scratch;
+        sizes: [..] u32;
+        sizes.Allocator = scratch;
+        keep := bucket.Topology == .Polygons && l.Options.KeepPolygons;
+        for polygon: bucket.Polygons {
+            corners.Count = 0;
+            points.Count = 0;
+            size := cast(s64) p.Sizes[polygon];
+            for i: 0..<size {
+                c := Corner.{ Corner = p.Firsts[polygon] + i, Polygon = p.Numbers[polygon] };
+                point := p.Corners[c.Corner];
+                c.Point = cast(s64) point;
+                vertex[0] = point;
+                if hasNormals  copyElement(*normals, c, vertex, normalAt, 3);
+                if hasTangents {
+                    copyElement(*tangents, c, vertex, tangentAt, 3);
+                    t := layerAt(*tangents, c);
+                    b := ifx hasBinormals then layerAt(*binormals, c) else -1;
+                    n := ifx hasNormals then layerAt(*normals, c) else -1;
+                    sign: f32 = 1;
+                    if t >= 0 && b >= 0 && n >= 0 {
+                        side := Math.cross(vectorAt(*normals, n), vectorAt(*tangents, t));
+                        if Math.dot(side, vectorAt(*binormals, b)) < 0.0  sign = -1;
+                    }
+                    vertex[tangentAt + 3] = Math.floatBits(sign);
+                }
+                for * uvs {
+                    at := layerAt(it, c);
+                    vertex[uvAt + itIndex * 2] = ifx at >= 0 then floatWord(it.Data[at]) else 0;
+                    vertex[uvAt + itIndex * 2 + 1] = ifx at >= 0 then floatWord(1.0 - it.Data[at + 1]) else 0;
+                }
+                for * colors {
+                    first := colorAt + itIndex * 4;
+                    if layerAt(it, c) >= 0 {
+                        copyElement(it, c, vertex, first, 4);
+                    } else {
+                        for k: 0..<4  vertex[first + k] = 0x3F80_0000;  // 1.0
+                    }
+                }
+                arrayAdd(*corners, weld(*w, vertex.Data));
+                arrayAdd(*points, p.Points[point]);
+            }
+            if bucket.Topology == .Lines {
+                for i: 0..<size - 1 {
+                    arrayAdd(*indices, corners[i]);
+                    arrayAdd(*indices, corners[i + 1]);
+                }
+            } else if bucket.Topology == .Points || keep {
+                for corners  arrayAdd(*indices, it);
+                if keep      arrayAdd(*sizes, cast(u32) size);
+            } else {
+                triangles.Count = 0;
+                triangulate(points, *triangles, scratch);
+                for triangles  arrayAdd(*indices, corners[it]);
+            }
+        }
+
+        out.Topology = ifx bucket.Topology == .Polygons && !keep then Topology.Triangles else bucket.Topology;
+        out.Indices = copyItems(indices, l.A);
+        out.FaceSizes = copyItems(sizes, l.A);
+        pointOf := weldedColumn(*w, 0, u32, scratch);
+        out.Positions = newArray(w.Count, Vec3, l.A);
+        for pointOf  out.Positions[itIndex] = p.Points[it];
+        if hasNormals {
+            out.Normals = weldedColumn(*w, normalAt, Vec3, l.A);
+            for * out.Normals  it.* = safeNormalize(it.*);
+        }
+        if hasTangents  out.Tangents = weldedColumn(*w, tangentAt, Vec4, l.A);
+        out.UVs = newArray(uvs.Count, [] Vec2, l.A);
+        for * out.UVs  it.* = weldedColumn(*w, uvAt + itIndex * 2, Vec2, l.A);
+        out.Colors = newArray(colors.Count, [] Vec4, l.A);
+        for * out.Colors  it.* = weldedColumn(*w, colorAt + itIndex * 4, Vec4, l.A);
+        writeWeights(*influences, out, pointOf, l.A);
+        writeTargets(shapes, out, pointOf, l.A);
+    }
+}
+
+// Writes the numbers of the element for a corner, or zeros.
+copyElement :: (r: *Layer, c: Corner, vertex: [] u32, first: s64, count: s64) {
+    at := layerAt(r, c);
+    for k: 0..<count  vertex[first + k] = ifx at >= 0 then floatWord(r.Data[at + k]) else 0;
+}
+
+vectorAt :: (r: *Layer, at: s64) -> Vec3d { return .{r.Data[at], r.Data[at + 1], r.Data[at + 2]}; }
+
+// Blend shapes.
+
+readChannels :: (f: *FBX, geometry: *FBXObject, model: *FBXObject) -> [] FBXChannel {
+    l := f.L;
+    channels: [..] FBXChannel;
+    channels.Allocator = l.Scratch;
+    first: s64 = 0;
+
+    // Up to version 7.1 the shapes can be in the geometry. Their weights are properties of the node or geometry.
+    s := geometry.Node.First;
+    for s != null {
+        if s.Name == "Shape" {
+            c := FBXChannel.{ Name = cleanName(propText(s, 0)), First = first };
+            c.Percent = fbxReal(geometry, c.Name, fbxReal(model, c.Name, 0));
+            c.Shapes = newArray(1, *FBXNode, l.Scratch);
+            c.Shapes[0] = s;
+            c.Full = newArray(1, f64, l.Scratch);
+            c.Full[0] = 100;
+            arrayAdd(*channels, c);
+            first += 1;
+        }
+        s = s.Next;
+    }
+
+    atBlend := geometry.FirstSource;
+    for true {
+        blend := nextSource(f, *atBlend, "Deformer", "BlendShape");
+        if blend == null  break;
+        atChannel := blend.FirstSource;
+        for true {
+            o := nextSource(f, *atChannel, "Deformer", "BlendShapeChannel");
+            if o == null  break;
+            shapes: [..] *FBXNode;
+            shapes.Allocator = l.Scratch;
+            atShape := o.FirstSource;
+            for true {
+                shape := nextSource(f, *atShape, "Geometry", "Shape");
+                if shape == null  break;
+                arrayAdd(*shapes, shape.Node);
+            }
+            c := FBXChannel.{ Name = o.Name, Object = o, First = first, Shapes = shapes };
+            c.Percent = fbxReal(o, "DeformPercent", propReal(child(o.Node, "DeformPercent"), 0));
+            full := realArray(l, child(o.Node, "FullWeights"));
+            // Blender writes a weight for each vertex of the shape.
+            if shapes.Count == 1 && Str.contains(l.Scene.Generator, "Blender") {
+                if full.Count == realArray(l, child(shapes[0], "Vertices")).Count / 3  c.PointFull = full;
+                full = .{};
+            }
+            c.Full = newArray(shapes.Count, f64, l.Scratch);
+            for * c.Full  it.* = ifx full.Count == shapes.Count && full[itIndex] != 0.0 then full[itIndex] else 100.0;
+            sortShapes(*c);
+            arrayAdd(*channels, c);
+            first += shapes.Count;
+        }
+    }
+    return channels;
+}
+
+// In the order of the weights.
+sortShapes :: (c: *FBXChannel) {
+    for i: 1..<c.Shapes.Count {
+        j := i;
+        for j > 0 && c.Full[j - 1] > c.Full[j] {
+            full := c.Full[j];
+            c.Full[j] = c.Full[j - 1];
+            c.Full[j - 1] = full;
+            shape := c.Shapes[j];
+            c.Shapes[j] = c.Shapes[j - 1];
+            c.Shapes[j - 1] = shape;
+            j -= 1;
+        }
+    }
+}
+
+Shape :: struct {
+    Name:      string;
+    Positions: [] Vec3;  // for each point
+    Normals:   [] Vec3;
+}
+
+collectShapes :: (f: *FBX, data: *FBXMeshData, pointCount: s64) -> [] Shape {
+    l := f.L;
+    r: [..] Shape;
+    r.Allocator = l.Scratch;
+    for * c: data.Channels {
+        for node: c.Shapes {
+            s := Shape.{ Name = Str.clone(c.Name, l.A), Positions = newArray(pointCount, Vec3, l.Scratch) };
+            points := intArray(l, child(node, "Indexes"));
+            positions := realArray(l, child(node, "Vertices"));
+            normals := realArray(l, child(node, "Normals"));
+            if points.Count > 0 && normals.Count >= points.Count * 3  s.Normals = newArray(pointCount, Vec3, l.Scratch);
+            for point, k: points {
+                if point < 0 || point >= pointCount || k * 3 + 2 >= positions.Count  continue;
+                weight: f64 = 1;
+                if k < c.PointFull.Count  weight = c.PointFull[k] * 0.01;
+                s.Positions[point] = .{cast(f32) (positions[k * 3] * weight), cast(f32) (positions[k * 3 + 1] * weight), cast(f32) (positions[k * 3 + 2] * weight)};
+                if s.Normals.Count > 0  s.Normals[point] = .{cast(f32) normals[k * 3], cast(f32) normals[k * 3 + 1], cast(f32) normals[k * 3 + 2]};
+            }
+            arrayAdd(*r, s);
+        }
+    }
+    return r;
+}
+
+writeTargets :: (shapes: [] Shape, out: *Primitive, pointOf: [] u32, allocator: Allocator) {
+    out.Targets = newArray(shapes.Count, MorphTarget, allocator);
+    for * s: shapes {
+        t := *out.Targets[itIndex];
+        t.Name = s.Name;
+        t.Positions = newArray(pointOf.Count, Vec3, allocator);
+        for point, i: pointOf  t.Positions[i] = s.Positions[point];
+        if s.Normals.Count == 0  continue;
+        t.Normals = newArray(pointOf.Count, Vec3, allocator);
+        for point, i: pointOf  t.Normals[i] = s.Normals[point];
+    }
+}
+
+// Skins.
+
+readClusters :: (f: *FBX, geometry: *FBXObject) -> [] *FBXObject {
+    clusters: [..] *FBXObject;
+    clusters.Allocator = f.L.Scratch;
+    atSkin := geometry.FirstSource;
+    for true {
+        skin := nextSource(f, *atSkin, "Deformer", "Skin");
+        if skin == null  break;
+        at := skin.FirstSource;
+        for true {
+            cluster := nextSource(f, *at, "Deformer", "Cluster");
+            if cluster == null  break;
+            joint := firstSource(f, cluster, "Model");
+            if joint == null || joint.Index < 0 {
+                warn(f.L, "FBX: the cluster % has no node", cluster.Name);
+                continue;
+            }
+            arrayAdd(*clusters, cluster);
+        }
+    }
+    if clusters.Count >= 0xFFFF {
+        warn(f.L, "FBX: a skin has too many joints");
+        return .{};
+    }
+    return clusters;
+}
+
+// The largest weights of each point, in falling order.
+Influences :: struct {
+    Width:   s64;
+    Joints:  [] u16;
+    Weights: [] f32;
+}
+
+collectWeights :: (f: *FBX, data: *FBXMeshData, pointCount: s64) -> Influences {
+    l := f.L;
+    r: Influences;
+    if data.Joints.Count == 0  return r;
+    limit := cast(s64) Math.clamp(l.Options.MaxInfluences, 1, 16);
+    width := (limit + 3) / 4 * 4;
+    r = .{ Width = width, Joints = newArray(pointCount * width, u16, l.Scratch), Weights = newArray(pointCount * width, f32, l.Scratch) };
+    for cluster, joint: data.Joints {
+        points := intArray(l, child(cluster.Node, "Indexes"));
+        weights := realArray(l, child(cluster.Node, "Weights"));
+        for point, k: points {
+            if point < 0 || point >= pointCount || k >= weights.Count  continue;
+            weight := cast(f32) weights[k];
+            if !(weight > 0.0) || !Math.isFinite(weight)  continue;
+            base := point * width;
+            at := limit;
+            for at > 0 && r.Weights[base + at - 1] < weight {
+                at -= 1;
+                if at + 1 < limit {
+                    r.Weights[base + at + 1] = r.Weights[base + at];
+                    r.Joints[base + at + 1] = r.Joints[base + at];
+                }
+            }
+            if at == limit  continue;
+            r.Weights[base + at] = weight;
+            r.Joints[base + at] = cast(u16) joint;
+        }
+    }
+    for point: 0..<pointCount {
+        weights := r.Weights[point * width..<(point + 1) * width];
+        sum: f32 = 0;
+        for weights  sum += it;
+        if sum > 0.0 {
+            for * weights  it.* /= sum;
+        } else {
+            data.Loose = true;
+            weights[0] = 1;
+            r.Joints[point * width] = cast(u16) data.Joints.Count;
+        }
+    }
+    return r;
+}
+
+writeWeights :: (r: *Influences, out: *Primitive, pointOf: [] u32, allocator: Allocator) {
+    sets := r.Width / 4;
+    if sets == 0  return;
+    out.Joints = newArray(sets, [] [4] u16, allocator);
+    out.Weights = newArray(sets, [] Vec4, allocator);
+    for set: 0..<sets {
+        joints := newArray(pointOf.Count, [4] u16, allocator);
+        weights := newArray(pointOf.Count, Vec4, allocator);
+        for point, i: pointOf {
+            at := cast(s64) point * r.Width + set * 4;
+            for k: 0..<4  joints[i][k] = r.Joints[at + k];
+            weights[i] = .{r.Weights[at], r.Weights[at + 1], r.Weights[at + 2], r.Weights[at + 3]};
+        }
+        out.Joints[set] = joints;
+        out.Weights[set] = weights;
+    }
+}
+
+// A skin for each node with a skinned mesh, because the bind matrices have the geometric transform of the node.
+makeSkins :: (f: *FBX) {
+    l := f.L;
+    world: [] Mat4;
+    for f.MeshNodes {
+        node := *f.Nodes[it.Node];
+        data := *f.MeshData[node.Mesh];
+        if data.Joints.Count == 0  continue;
+        count := data.Joints.Count + (ifx data.Loose then 1 else 0);
+        skin := Skin.{ Joints = newArray(count, s32, l.A), InverseBinds = newArray(count, Mat4, l.A) };
+        geometric := ifx it.Helper then localMatrix(node) else Math.MAT4_IDENTITY;
+        for cluster, i: data.Joints {
+            joint := firstSource(f, cluster, "Model");
+            skin.Joints[i] = f.Models[joint.Index].Node;
+            bind, ok := readMatrix(l, child(cluster.Node, "Transform"));
+            if ok {
+                skin.InverseBinds[i] = bind * geometric;
+                continue;
+            }
+            // Without it, the bind matrix of the joint and the rest pose of the mesh give the same.
+            if world.Count == 0 {
+                l.Scene.Nodes = f.Nodes;
+                world = worldMatrices(*l.Scene, .{}, l.Scratch);
+            }
+            link, okLink := readMatrix(l, child(cluster.Node, "TransformLink"));
+            root := ifx f.RootNode >= 0 then localMatrix(*f.Nodes[f.RootNode]) else Math.MAT4_IDENTITY;
+            jointWorld := ifx okLink then root * link else world[skin.Joints[i]];
+            skin.InverseBinds[i] = affineInverse(jointWorld) * world[it.Node];
+        }
+        if data.Loose {
+            skin.Joints[count - 1] = it.Node;
+            skin.InverseBinds[count - 1] = Math.MAT4_IDENTITY;
+        }
+        node.Skin = cast(s32) f.Skins.Count;
+        arrayAdd(*f.Skins, skin);
+    }
+}
+
+// 16 numbers, one column after the other. False when they are not there or all 0.
+readMatrix :: (l: *Loader, node: *FBXNode) -> Mat4, bool {
+    v := realArray(l, node);
+    m := Math.MAT4_IDENTITY;
+    if v.Count < 16  return m, false;
+    any := false;
+    for i: 0..<4 {
+        for k: 0..<4  if v[i * 4 + k] != 0.0  any = true;
+        m.Cols[i] = .{cast(f32) v[i * 4], cast(f32) v[i * 4 + 1], cast(f32) v[i * 4 + 2], cast(f32) v[i * 4 + 3]};
+    }
+    return m, any;
+}
+
+// Math.inverse does not invert matrices with a small scale. The last row is (0, 0, 0, 1).
+affineInverse :: (m: Mat4) -> Mat4 {
+    columns: [4] Vec3d;
+    for i: 0..<4  columns[i] = .{cast(f64) m.Cols[i].X, cast(f64) m.Cols[i].Y, cast(f64) m.Cols[i].Z};
+    det := Math.dot(Math.cross(columns[0], columns[1]), columns[2]);
+    if det == 0.0  return Math.MAT4_IDENTITY;
+    // The rows of the inverse.
+    a := Math.cross(columns[1], columns[2]) / det;
+    b := Math.cross(columns[2], columns[0]) / det;
+    c := Math.cross(columns[0], columns[1]) / det;
+    p := toVec3(.{-Math.dot(a, columns[3]), -Math.dot(b, columns[3]), -Math.dot(c, columns[3])});
+    x := toVec3(a);
+    y := toVec3(b);
+    z := toVec3(c);
+    return .{ Cols = .[
+        .{x.X, y.X, z.X, 0},
+        .{x.Y, y.Y, z.Y, 0},
+        .{x.Z, y.Z, z.Z, 0},
+        .{p.X, p.Y, p.Z, 1},
+    ] };
+}

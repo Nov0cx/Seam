@@ -1,0 +1,560 @@
+// Model module: loads 3D scenes (zlib license, see LICENSE-ZLIB).
+//
+// Formats: Wavefront OBJ with MTL, glTF 2.0 (.gltf and .glb) and FBX (binary and text, versions 6.0 to 7.7).
+// All formats give the same Scene: nodes, meshes, materials, textures, skins, morph targets, animations,
+// cameras and lights.
+//
+//     Model :: #import "Model";
+//     FS    :: #import "FileSystem"(impl = "OS");
+//
+//     scene, err := Model.loadFile(FS, "robot.glb");
+//     if err.Kind != .None  return;
+//     defer Model.freeScene(*scene);
+//
+//     world := Model.worldMatrices(*scene);
+//     defer free(world.Data, world.Count * sizeOf(Math.Mat4));
+//     for * node, i: scene.Nodes {
+//         if node.Mesh < 0  continue;
+//         for * scene.Meshes[node.Mesh].Primitives  draw(world[i], it.Positions, it.Indices, it.Material);
+//     }
+//
+// The space of a scene is that of glTF: right-handed, +Y up, meters, counter-clockwise front faces, texture
+// coordinates from the top left corner. FBX scenes with other axes or units get a root node that converts them;
+// OBJ files have no units and are not converted.
+
+#import "Core";
+#import "Math";  // the operators
+Math :: #import "Math";
+Str :: #import "Strings";
+JSON :: #import "JSON";
+Image :: #import "Image";
+HashMap :: #import "HashMap"(impl = "SwissSWAR");
+FileSystem :: #interface "FileSystem";
+
+#load "geometry.sm";
+#load "pose.sm";
+#load "obj.sm";
+#load "gltf.sm";
+#load "meshopt.sm";
+#load "fbx_parse.sm";
+#load "fbx.sm";
+#load "fbx_material.sm";
+#load "fbx_mesh.sm";
+#load "fbx_animation.sm";
+
+Vec2 :: Math.Vec2;
+Vec3 :: Math.Vec3;
+Vec4 :: Math.Vec4;
+Quat :: Math.Quat;
+Mat4 :: Math.Mat4;
+Vec2d :: Math.Vec2d;
+Vec3d :: Math.Vec3d;
+Quatd :: Math.Quatd;
+
+Format :: enum u8 {
+    Unknown;
+    OBJ;
+    GLTF;
+    GLB;
+    FBX;
+}
+
+ErrorKind :: enum u8 {
+    None;
+    UnknownFormat;
+    InvalidData;
+    UnsupportedVersion;
+    UnsupportedExtension;  // glTF: extensionsRequired has an extension that the loader does not have
+    FileError;             // the model, or a buffer that it needs, cannot be read
+}
+
+Error :: struct {
+    Kind:    ErrorKind;
+    Line:    s64;     // for text formats, else 0
+    Message: string;  // a constant
+}
+
+// Reads a file next to the model. path is relative to the directory of the model, or absolute.
+Reader :: #type (path: string, allocator: Allocator, user: *void) -> data: [] u8, ok: bool;
+
+LoadOptions :: struct {
+    Reader:            Reader;       // for load; loadFile sets it. Without it, external files are not loaded
+    ReaderUser:        *void;
+    KeepPolygons:      bool;         // OBJ and FBX: do not split polygons into triangles (Topology.Polygons)
+    ComputeNormals:    bool = true;  // for triangles without normals
+    ComputeTangents:   bool;         // for triangles with UVs and without tangents
+    SkipImageFiles:    bool;         // do not read image files; Image.Path has their names
+    SkipAnimations:    bool;
+    KeepAxesAndUnits:  bool;         // FBX: no root node for the conversion
+    MaxInfluences:     s32 = 4;      // FBX: the most joints for each vertex, 1 to 16
+    AnimationRate:     f32 = 30;     // FBX: samples for each second between the keys of curved animations
+}
+
+Topology :: enum u8 {
+    Points;
+    Lines;      // 2 indices for each line
+    Triangles;  // 3 indices for each triangle
+    Polygons;   // FaceSizes has the number of indices of each polygon
+}
+
+// The difference to the vertices of the primitive. An array is empty when the target does not change it.
+MorphTarget :: struct {
+    Name:      string;
+    Positions: [] Vec3;
+    Normals:   [] Vec3;
+    Tangents:  [] Vec3;
+}
+
+// Geometry with one material. Each vertex array is empty or has one element for each vertex.
+Primitive :: struct {
+    Topology:  Topology = .Triangles;
+    Material:  s32 = -1;
+    Indices:   [] u32;
+    FaceSizes: [] u32;             // for Topology.Polygons
+    Positions: [] Vec3;
+    Normals:   [] Vec3;
+    Tangents:  [] Vec4;            // cross(normal, tangent) * W is the bitangent, to smaller V (up in the image)
+    UVs:       [] [] Vec2;         // UVs[set][vertex]
+    Colors:    [] [] Vec4;         // Colors[set][vertex]
+    Joints:    [] [] [4] u16;      // Joints[set][vertex]: indices into Skin.Joints, 4 for each set
+    Weights:   [] [] Vec4;
+    Targets:   [] MorphTarget;
+    Variants:  [] MaterialVariant; // KHR_materials_variants
+}
+
+MaterialVariant :: struct {
+    Variant:  s32;  // index into Scene.Variants
+    Material: s32;
+}
+
+Mesh :: struct {
+    Name:       string;
+    Primitives: [] Primitive;
+    Weights:    [] f32;   // the default weights of the morph targets
+    Extras:     string;   // JSON text (glTF)
+}
+
+Node :: struct {
+    Name:        string;
+    Parent:      s32 = -1;
+    Children:    [] s32;
+    Translation: Vec3;
+    Rotation:    Quat = .{0, 0, 0, 1};
+    Scale:       Vec3 = .{1, 1, 1};
+    Matrix:      Mat4;    // for HasMatrix: a matrix that translation, rotation and scale cannot give
+    HasMatrix:   bool;
+    Hidden:      bool;
+    ScaleMode:   ScaleMode;
+    Mesh:        s32 = -1;
+    Skin:        s32 = -1;
+    Camera:      s32 = -1;
+    Light:       s32 = -1;
+    Weights:     [] f32;  // the weights of the morph targets. Empty: those of the mesh
+    Instances:   [] Transform;  // EXT_mesh_gpu_instancing: draw the mesh one time for each, in the node
+    Extras:      string;  // JSON text (glTF), or the user properties as JSON (FBX)
+}
+
+// How the scale of the parent changes a node. Other modes than Matrix come only from FBX files.
+ScaleMode :: enum u8 {
+    Matrix;       // the matrix of the parent times the matrix of the node, as in glTF
+    Componentwise; // the scales are multiplied for each axis, so a scale of the parent gives no shear
+    IgnoreParent; // the scale of the parent changes only the translation (joints of Maya)
+}
+
+Transform :: struct {
+    Translation: Vec3;
+    Rotation:    Quat = .{0, 0, 0, 1};
+    Scale:       Vec3 = .{1, 1, 1};
+}
+
+Shading :: enum u8 {
+    Metallic;  // metallic-roughness: BaseColor, Metallic, Roughness
+    Phong;     // BaseColor (diffuse), Specular, Shininess. Metallic and Roughness are an approximation
+    Unlit;     // BaseColor
+}
+
+AlphaMode :: enum u8 { Opaque; Mask; Blend; }
+
+// A use of a texture in a material.
+TextureUse :: struct {
+    Texture:  s32 = -1;       // index into Scene.Textures, -1: none
+    UVSet:    s32;
+    Strength: f32 = 1;        // the scale of a normal or bump map, the strength of an occlusion map
+    Offset:   Vec2;           // uv' = Offset + rotate(Rotation) * (UVScale * uv), as in KHR_texture_transform
+    Rotation: f32;
+    UVScale:  Vec2 = .{1, 1};
+}
+
+Material :: struct {
+    Name:             string;
+    Shading:          Shading;
+    AlphaMode:        AlphaMode;
+    AlphaCutoff:      f32 = 0.5;
+    DoubleSided:      bool;
+
+    // Each texture is multiplied with its factor. Colors are linear for glTF; OBJ and FBX do not define it.
+    BaseColor:        Vec4 = .{1, 1, 1, 1};
+    BaseColorMap:     TextureUse;
+    Metallic:         f32 = 1;
+    Roughness:        f32 = 1;
+    MetallicMap:      TextureUse;  // glTF: the B channel
+    RoughnessMap:     TextureUse;  // glTF: the G channel of the same texture
+    NormalMap:        TextureUse;
+    OcclusionMap:     TextureUse;  // glTF: the R channel
+    Emissive:         Vec3;        // with the emissive strength. Can be above 1
+    EmissiveMap:      TextureUse;
+
+    // OBJ and FBX.
+    Ambient:          Vec3;
+    AmbientMap:       TextureUse;
+    Specular:         Vec3;
+    Shininess:        f32;
+    SpecularMap:      TextureUse;
+    ShininessMap:     TextureUse;
+    OpacityMap:       TextureUse;
+    BumpMap:          TextureUse;
+    DisplacementMap:  TextureUse;
+    ReflectionMap:    TextureUse;
+
+    // glTF extensions KHR_materials_*, and the same factors of other formats.
+    IOR:              f32 = 1.5;
+    Dispersion:       f32;
+    SpecularFactor:   f32 = 1;     // KHR_materials_specular
+    SpecularTint:     Vec3 = .{1, 1, 1};
+    SpecularFactorMap: TextureUse;
+    SpecularTintMap:  TextureUse;
+    Clearcoat:        f32;
+    ClearcoatRoughness: f32;
+    ClearcoatMap:     TextureUse;
+    ClearcoatRoughnessMap: TextureUse;
+    ClearcoatNormalMap: TextureUse;
+    Sheen:            Vec3;
+    SheenRoughness:   f32;
+    SheenMap:         TextureUse;
+    SheenRoughnessMap: TextureUse;
+    Transmission:     f32;
+    TransmissionMap:  TextureUse;
+    Thickness:        f32;
+    ThicknessMap:     TextureUse;
+    Attenuation:      Vec3 = .{1, 1, 1};
+    AttenuationDistance: f32;      // 0: no attenuation
+    Anisotropy:       f32;
+    AnisotropyRotation: f32;
+    AnisotropyMap:    TextureUse;
+    Iridescence:      f32;
+    IridescenceIOR:   f32 = 1.3;
+    IridescenceThicknessMin: f32 = 100;
+    IridescenceThicknessMax: f32 = 400;
+    IridescenceMap:   TextureUse;
+    IridescenceThicknessMap: TextureUse;
+    Extras:           string;      // JSON text (glTF)
+}
+
+Wrap   :: enum u8 { Repeat; Mirror; Clamp; }
+Filter :: enum u8 { Unknown; Nearest; Linear; }
+
+Texture :: struct {
+    Name:      string;
+    Image:     s32 = -1;  // index into Scene.Images
+    WrapU:     Wrap;
+    WrapV:     Wrap;
+    MinFilter: Filter;
+    MagFilter: Filter;
+    MipFilter: Filter;    // Unknown with a known MinFilter: no mip levels
+}
+
+// An image file. decodeImage gives its pixels.
+ImageFile :: struct {
+    Name:     string;
+    Path:     string;   // as in the model; empty for an embedded image
+    MIMEType: string;   // empty when the model does not have it
+    Data:     [] u8;    // the bytes of the file. Empty: not loaded, or the file was not found
+}
+
+Skin :: struct {
+    Name:         string;
+    Joints:       [] s32;    // nodes
+    InverseBinds: [] Mat4;   // from the space of the mesh to the space of the joint
+    Root:         s32 = -1;  // the common root node, when the model has it
+}
+
+CameraKind :: enum u8 { Perspective; Orthographic; }
+
+// Looks along -Z of its node, with +Y up.
+Camera :: struct {
+    Name:        string;
+    Kind:        CameraKind;
+    YFov:        f32;  // radians
+    AspectRatio: f32;  // 0: that of the window
+    XMag:        f32;  // Orthographic: half of the width and height
+    YMag:        f32;
+    ZNear:       f32;
+    ZFar:        f32;  // 0: infinite
+}
+
+LightKind :: enum u8 { Directional; Point; Spot; Area; Ambient; }
+
+// Shines along -Z of its node.
+Light :: struct {
+    Name:      string;
+    Kind:      LightKind;
+    Color:     Vec3 = .{1, 1, 1};
+    Intensity: f32 = 1;  // glTF: candela, or lux for Directional. FBX: 1 is 100 percent
+    Range:     f32;      // 0: infinite
+    InnerCone: f32;      // radians, from the axis
+    OuterCone: f32;
+}
+
+ChannelPath   :: enum u8 { Translation; Rotation; Scale; Weights; }
+Interpolation :: enum u8 { Linear; Step; CubicSpline; }
+
+// The keys of one property of a node.
+Channel :: struct {
+    Node:          s32;
+    Path:          ChannelPath;
+    Interpolation: Interpolation;
+    Times:         [] f32;  // seconds
+    // Components floats for each key: 3, 4 for a rotation (X, Y, Z, W), or the number of morph targets.
+    // CubicSpline: 3 * Components for each key: the in-tangent, the value and the out-tangent.
+    Values:        [] f32;
+    Components:    s32;
+}
+
+Animation :: struct {
+    Name:     string;
+    Duration: f32;  // the time of the last key
+    Start:    f32;  // FBX: the time of the file at time 0
+    Channels: [] Channel;
+}
+
+Scene :: struct {
+    Format:     Format;
+    Name:       string;
+    Generator:  string;       // the program that made the file
+    Copyright:  string;
+    Nodes:      [] Node;      // a parent can come after its children
+    Roots:      [] s32;       // the nodes of the default scene
+    Scenes:     [] SubScene;  // all scenes of a glTF file
+    Meshes:     [] Mesh;
+    Materials:  [] Material;
+    Textures:   [] Texture;
+    Images:     [] ImageFile;
+    Skins:      [] Skin;
+    Animations: [] Animation;
+    Cameras:    [] Camera;
+    Lights:     [] Light;
+    Variants:   [] string;
+    Warnings:   [] string;    // files that were not found and data that was not loaded
+    Extras:     string;       // JSON text (glTF)
+    Arena:      *Arena;
+    Backing:    Allocator;
+}
+
+SubScene :: struct {
+    Name:  string;
+    Roots: [] s32;
+}
+
+// The format of data, from its first bytes.
+detectFormat :: (data: [] u8) -> Format {
+    s := cast(string) data;
+    if s.Count >= 4 && s[0..<4] == "glTF"  return .GLB;
+    if Str.startsWith(s, FBX_MAGIC)        return .FBX;
+    head := s[0..<Math.min(s.Count, 4096)];
+    if Str.startsWith(head, "\xEF\xBB\xBF")  head = head[3..<head.Count];
+    head = Str.trimLeftSpace(head);
+    if Str.startsWith(head, "{")  return .GLTF;
+    if Str.contains(head, "FBXHeaderExtension") || Str.startsWith(head, "; FBX")  return .FBX;
+    for line: Str.splitLines(head) {
+        t := Str.trimSpace(line);
+        if t.Count == 0 || t[0] == #char "#"  continue;
+        WORDS :: string.["v ", "vn ", "vt ", "vp ", "f ", "l ", "p ", "o ", "g ", "s ", "mtllib ", "usemtl "];
+        for WORDS  if Str.startsWith(t, it)  return .OBJ;
+        break;
+    }
+    return .Unknown;
+}
+
+// Loads a model from memory. The scene does not refer to data. Free it with freeScene. On an error the
+// scene is empty.
+load :: (data: [] u8, options := LoadOptions.{}, format := Format.Unknown, allocator := context.Allocator) -> scene: Scene, err: Error {
+    scratch: Arena;
+    arenaInit(*scratch, 1 * MiB, allocator);
+    defer arenaFree(*scratch);
+    arena := new(Arena, allocator);
+    arenaInit(arena, 256 * KiB, allocator);
+
+    l := Loader.{
+        Scene = .{ Arena = arena, Backing = allocator },
+        Options = options,
+        A = arenaAllocator(arena),
+        Scratch = arenaAllocator(*scratch),
+    };
+    l.Warnings.Allocator = l.Scratch;
+    kind := ifx format != .Unknown then format else detectFormat(data);
+    l.Scene.Format = kind;
+    ok := false;
+    if kind == {
+        case .OBJ;   ok = loadOBJ(*l, cast(string) data);
+        case .GLTF;  ok = loadGLTF(*l, cast(string) data, .{});
+        case .GLB;   ok = loadGLB(*l, data);
+        case .FBX;   ok = loadFBX(*l, data);
+        case;        fail(*l, .UnknownFormat, "the data is not a known model format");
+    }
+    if !ok {
+        freeScene(*l.Scene);
+        return .{}, l.Error;
+    }
+
+    for * mesh: l.Scene.Meshes {
+        for * mesh.Primitives {
+            if it.Topology != .Triangles  continue;
+            if options.ComputeNormals && it.Normals.Count == 0  computeNormals(it, l.A);
+            if options.ComputeTangents && it.Tangents.Count == 0 && it.UVs.Count > 0  computeTangents(it, l.A);
+        }
+    }
+    l.Scene.Warnings = copyItems(l.Warnings, l.A);
+    return l.Scene, .{};
+}
+
+// Loads a model and the files that it refers to.
+loadFile :: ($FS: FileSystem, path: string, options := LoadOptions.{}, allocator := context.Allocator) -> scene: Scene, err: Error {
+    data, fsErr := FS.readEntireFile(path, allocator);
+    if fsErr != .None  return .{}, .{ Kind = .FileError, Message = "cannot read the model file" };
+    defer free(data.Data, data.Count, allocator);
+
+    opts := options;
+    base := directoryOf(path);
+    if opts.Reader == null {
+        opts.Reader = readBeside(FS);
+        opts.ReaderUser = *base;
+    }
+    format := detectFormat(data);
+    if format == .Unknown && Str.endsWith(path, ".obj")  format = .OBJ;
+    scene, err := load(data, opts, format, allocator);
+    return scene, err;
+}
+
+freeScene :: (scene: *Scene) {
+    if scene.Arena == null  return;
+    arenaFree(scene.Arena);
+    free(scene.Arena, sizeOf(Arena), scene.Backing);
+    scene.* = .{};
+}
+
+// Decodes an image of the scene to 8 bits for each channel. channels 0 keeps the channels of the file.
+decodeImage :: (scene: *Scene, index: s32, channels: s32 = 4, allocator := context.Allocator) -> Image.Image, Image.Error {
+    if index < 0 || index >= scene.Images.Count || scene.Images[index].Data.Count == 0  return .{}, .FileError;
+    img, err := Image.load(scene.Images[index].Data, channels, .{}, allocator);
+    return img, err;
+}
+
+// The state of one load. The procedures of the formats return false after fail.
+Loader :: struct {
+    Scene:    Scene;
+    Options:  LoadOptions;
+    A:        Allocator;  // the arena of the scene
+    Scratch:  Allocator;  // freed at the end of the load
+    Error:    Error;
+    Warnings: [..] string;
+}
+
+fail :: (l: *Loader, kind: ErrorKind, message: string, line: s64 = 0) -> bool #cold {
+    l.Error = .{ Kind = kind, Message = message, Line = line };
+    return false;
+}
+
+warn :: (l: *Loader, format: string, args: ..Any) {
+    b: StringBuilder;
+    builderInit(*b, 64, l.A);
+    formatToBuilder(*b, format, ..args);
+    arrayAdd(*l.Warnings, builderStringView(*b));
+}
+
+// Reads a file next to the model, or adds a warning.
+readExternal :: (l: *Loader, path: string, allocator: Allocator) -> [] u8, bool {
+    if l.Options.Reader == null {
+        warn(l, "not loaded: %", path);
+        return .{}, false;
+    }
+    data, ok := l.Options.Reader(path, allocator, l.Options.ReaderUser);
+    if !ok  warn(l, "cannot read %", path);
+    return data, ok;
+}
+
+// A copy of the items with their exact size.
+copyItems :: (items: [] $T, allocator: Allocator) -> [] T {
+    if items.Count == 0  return .{};
+    r := newArray(items.Count, T, allocator);
+    copyMemory(r.Data, items.Data, items.Count * sizeOf(T));
+    return r;
+}
+
+// A new array with the field defaults of T.
+newDefaults :: (count: s64, $T: Type, allocator: Allocator) -> [] T {
+    r := newArray(count, T, allocator);
+    value: T;
+    for i: 0..<count  r[i] = value;
+    return r;
+}
+
+// Fills Node.Children and, when roots is true, Scene.Roots from Node.Parent.
+linkNodes :: (l: *Loader, roots: bool) {
+    nodes := l.Scene.Nodes;
+    counts := newArray(nodes.Count, s64, l.Scratch);
+    rootCount: s64 = 0;
+    for * nodes {
+        if it.Parent >= 0  counts[it.Parent] += 1;
+        else               rootCount += 1;
+    }
+    for * nodes {
+        it.Children = newArray(counts[itIndex], s32, l.A);
+        counts[itIndex] = 0;
+    }
+    list := newArray(ifx roots then rootCount else 0, s32, l.A);
+    n: s64 = 0;
+    for * nodes {
+        if it.Parent >= 0 {
+            nodes[it.Parent].Children[counts[it.Parent]] = cast(s32) itIndex;
+            counts[it.Parent] += 1;
+        } else if roots {
+            list[n] = cast(s32) itIndex;
+            n += 1;
+        }
+    }
+    if roots  l.Scene.Roots = list;
+}
+
+// The path with '/' separators.
+normalizePath :: (path: string, allocator: Allocator) -> string {
+    r := Str.clone(path, allocator);
+    for i: 0..<r.Count  if r.Data[i] == #char "\\"  r.Data[i] = #char "/";
+    return r;
+}
+
+#scope_file
+#no_warnings("unused_private");  // only loadFile uses these
+
+directoryOf :: (path: string) -> string {
+    slash := Math.max(Str.lastIndexOf(path, cast(u8) #char "/"), Str.lastIndexOf(path, cast(u8) #char "\\"));
+    return path[0..<slash + 1];
+}
+
+isAbsolute :: (path: string) -> bool {
+    return (path.Count > 0 && path[0] == #char "/") || (path.Count > 1 && path[1] == #char ":");
+}
+
+// A Reader for the files next to the model. user is a *string: the directory with its '/'.
+readBeside :: ($FS: FileSystem) -> Reader {
+    read :: (path: string, allocator: Allocator, user: *void) -> data: [] u8, ok: bool {
+        if isAbsolute(path) {
+            data, err := FS.readEntireFile(path, allocator);
+            return data, err == .None;
+        }
+        mark := tempMark();
+        defer tempRewind(mark);
+        data, err := FS.readEntireFile(tprint("%%", (cast(*string) user).*, path), allocator);
+        return data, err == .None;
+    }
+    return read;
+}

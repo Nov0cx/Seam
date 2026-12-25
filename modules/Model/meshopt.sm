@@ -1,0 +1,370 @@
+// Model: meshopt.sm (zlib license, see LICENSE-ZLIB).
+//
+// The decoders of EXT_meshopt_compression and KHR_meshopt_compression for glTF buffer
+// views.
+
+// Decodes count elements of stride bytes. The result is empty when the data is not correct.
+decodeMeshopt :: (data: [] u8, count: s64, stride: s64, mode: string, filter: string, allocator: Allocator) -> [] u8, bool {
+    if count < 0 || stride <= 0 || stride > 256 || count > 0x7FFF_FFFF  return .{}, false;
+    if mode == "ATTRIBUTES" {
+        // 8 KiB of zeros need at least one header byte for 64 elements.
+        if stride % 4 != 0 || count > data.Count * 256  return .{}, false;
+        out := newArray(count * stride, u8, allocator);
+        if !decodeAttributes(data, count, stride, out)  return .{}, false;
+        return out, applyFilter(out, count, stride, filter);
+    }
+    if stride != 2 && stride != 4        return .{}, false;
+    if filter != "" && filter != "NONE"  return .{}, false;
+    if mode == "TRIANGLES" {
+        if count % 3 != 0 || count / 3 > data.Count  return .{}, false;
+        out := newArray(count * stride, u8, allocator);
+        return out, decodeTriangles(data, count, stride, out);
+    }
+    if mode == "INDICES" {
+        if count > data.Count  return .{}, false;
+        out := newArray(count * stride, u8, allocator);
+        return out, decodeIndices(data, count, stride, out);
+    }
+    return .{}, false;
+}
+
+#scope_file
+
+// Attributes: the deltas of each byte of the elements, in blocks of up to 256 elements and groups of 16.
+
+decodeAttributes :: (data: [] u8, count: s64, stride: s64, out: [] u8) -> bool {
+    if data.Count < 1 || (data[0] != 0xA0 && data[0] != 0xA1)  return false;
+    isV1 := data[0] == 0xA1;
+    tail := stride + (ifx isV1 then stride / 4 else 0);
+    tailSpace := Math.max(tail, ifx isV1 then 24 else 32);
+    if data.Count < 1 + tailSpace  return false;
+    body := data[1..<data.Count - tailSpace];
+    last := data.Data + (data.Count - tail);  // the element before the first
+    channels := last + stride;
+    if isV1 {
+        for i: 0..<stride / 4 {
+            mode := channels[i];
+            if (mode & 15) > 2 || ((mode & 15) != 2 && mode > 15)  return false;
+        }
+    }
+
+    blockMax := Math.min((8192 / stride) & ~15, 256);
+    deltas: [4 * 256] u8;
+    pos: s64 = 0;
+    done: s64 = 0;
+    for done < count {
+        n := Math.min(count - done, blockMax);
+        control := pos;
+        if isV1  pos += stride / 4;
+        if pos > body.Count  return false;
+        for channel: 0..<stride / 4 {
+            for k: 0..<4 {
+                mode: s64 = -1;
+                if isV1  mode = cast(s64) (body[control + channel] >> cast(u8) (k * 2)) & 3;
+                if !decodeBytes(body, *pos, n, mode, deltas[k * 256..<(k + 1) * 256])  return false;
+            }
+            kind: u8 = ifx isV1 then channels[channel] else cast(u8) 0;
+            at := out.Data + done * stride + channel * 4;
+            before := ifx done == 0 then last + channel * 4 else at - stride;
+            p := littleWord(before);
+            for i: 0..<n {
+                d := cast(u32) deltas[i] | (cast(u32) deltas[256 + i] << 8) | (cast(u32) deltas[512 + i] << 16) | (cast(u32) deltas[768 + i] << 24);
+                if (kind & 15) == {
+                    case 0;
+                        // Each byte: (d >> 1) ^ -(d & 1), then the sum without carry to the next byte.
+                        v := ((d >> 1) & 0x7F7F_7F7F) ^ ((d & 0x0101_0101) * 255);
+                        p = ((p & 0x7F7F_7F7F) + (v & 0x7F7F_7F7F)) ^ ((p ^ v) & 0x8080_8080);
+                    case 1;
+                        v := ((d >> 1) & 0x7FFF_7FFF) ^ ((d & 0x0001_0001) * 0xFFFF);
+                        p = ((p & 0x7FFF_7FFF) + (v & 0x7FFF_7FFF)) ^ ((p ^ v) & 0x8000_8000);
+                    case;
+                        turn := cast(u32) (kind >> 4);
+                        p ^= (d >> turn) | (d << ((32 - turn) & 31));  // the encoder turned it to the left
+                }
+                at[0] = cast(u8) (p & 255);
+                at[1] = cast(u8) ((p >> 8) & 255);
+                at[2] = cast(u8) ((p >> 16) & 255);
+                at[3] = cast(u8) (p >> 24);
+                at += stride;
+            }
+        }
+        done += n;
+    }
+    return pos == body.Count;
+}
+
+littleWord :: (p: *u8) -> u32 {
+    return cast(u32) p[0] | (cast(u32) p[1] << 8) | (cast(u32) p[2] << 16) | (cast(u32) p[3] << 24);
+}
+
+// The deltas of one byte of n elements. mode is the control mode of version 1, or -1 in version 0.
+decodeBytes :: (body: [] u8, pos: *s64, n: s64, mode: s64, out: [] u8) -> bool {
+    groups := (n + 15) / 16;
+    if mode == 2 {
+        for i: 0..<n  out[i] = 0;
+        return true;
+    }
+    if mode == 3 {
+        if n > body.Count - pos.*  return false;
+        copyMemory(out.Data, body.Data + pos.*, n);
+        pos.* += n;
+        return true;
+    }
+    BITS :: s64.[0, 1, 2, 4,  1, 2, 4, 8,  0, 2, 4, 8];
+    first := ifx mode < 0 then 8 else mode * 4;
+    header := pos.*;
+    pos.* += (groups + 3) / 4;
+    if pos.* > body.Count  return false;
+    for group: 0..<groups {
+        shift := cast(u8) ((group & 3) * 2);
+        bits := BITS[first + cast(s64) ((body[header + group / 4] >> shift) & 3)];
+        to := out.Data + group * 16;
+        if bits * 2 > body.Count - pos.*  return false;
+        from := body.Data + pos.*;
+        pos.* += bits * 2;
+        if bits == 0 {
+            for i: 0..<16  to[i] = 0;
+            continue;
+        }
+        if bits == 8 {
+            copyMemory(to, from, 16);
+            continue;
+        }
+        // A value with all bits set has its byte after the group.
+        full: u8 = (1 << bits) - 1;
+        for i: 0..<16 {
+            bit := i * bits;
+            // Single bits start at the low end of a byte, the others at the high end.
+            right := ifx bits == 1 then bit & 7 else 8 - bits - (bit & 7);
+            v := (from[bit >> 3] >> cast(u8) right) & full;
+            if v == full {
+                if pos.* >= body.Count  return false;
+                v = body[pos.*];
+                pos.* += 1;
+            }
+            to[i] = v;
+        }
+    }
+    return true;
+}
+
+// Indices.
+
+ByteReader :: struct {
+    Data: [] u8;
+    Pos:  s64;
+    Bad:  bool;
+}
+
+nextByte :: (r: *ByteReader) -> u32 {
+    if r.Pos >= r.Data.Count {
+        r.Bad = true;
+        return 0;
+    }
+    r.Pos += 1;
+    return cast(u32) r.Data[r.Pos - 1];
+}
+
+// An LEB128 number of up to 5 bytes.
+nextNumber :: (r: *ByteReader) -> u32 {
+    v: u32 = 0;
+    for i: 0..<5 {
+        b := nextByte(r);
+        v |= (b & 127) << cast(u32) (i * 7);
+        if b < 128  return v;
+    }
+    r.Bad = true;
+    return v;
+}
+
+unzigzag :: (v: u32) -> u32 { return ifx (v & 1) != 0 then ~(v >> 1) else v >> 1; }
+
+putIndex :: (out: [] u8, at: s64, stride: s64, v: u32) {
+    for k: 0..<stride  out[at * stride + k] = cast(u8) ((v >> cast(u32) (k * 8)) & 255);
+}
+
+decodeIndices :: (data: [] u8, count: s64, stride: s64, out: [] u8) -> bool {
+    if data.Count < 5 || data[0] != 0xD1  return false;
+    r := ByteReader.{ Data = data[1..<data.Count - 4] };
+    last: [2] u32;
+    for i: 0..<count {
+        v := nextNumber(*r);
+        base := cast(s64) (v & 1);
+        last[base] = last[base] + unzigzag(v >> 1);
+        putIndex(out, i, stride, last[base]);
+    }
+    return !r.Bad && r.Pos == r.Data.Count;
+}
+
+Triangles :: struct {
+    Reader:   ByteReader;
+    Edges:    [16] [2] u32;
+    Vertices: [16] u32;
+    EdgeAt:   s64;   // the count of all edges
+    VertexAt: s64;
+    Next:     u32;   // the next new vertex
+    Last:     u32;
+}
+
+pushEdge :: (t: *Triangles, a: u32, b: u32) {
+    t.Edges[t.EdgeAt & 15] = .[a, b];
+    t.EdgeAt += 1;
+}
+
+pushVertex :: (t: *Triangles, v: u32) {
+    t.Vertices[t.VertexAt & 15] = v;
+    t.VertexAt += 1;
+}
+
+newVertex :: (t: *Triangles) -> u32 {
+    t.Next = t.Next + 1;
+    return t.Next - 1;
+}
+
+oldVertex :: (t: *Triangles, back: s64) -> u32 {
+    if back >= t.VertexAt  t.Reader.Bad = true;
+    return t.Vertices[(t.VertexAt - 1 - back) & 15];
+}
+
+farVertex :: (t: *Triangles) -> u32 {
+    t.Last = t.Last + unzigzag(nextNumber(*t.Reader));
+    return t.Last;
+}
+
+decodeTriangles :: (data: [] u8, count: s64, stride: s64, out: [] u8) -> bool {
+    triangles := count / 3;
+    if data.Count < 1 + triangles + 16 || data[0] != 0xE1  return false;
+    codes := data[1..<1 + triangles];
+    table := data[data.Count - 16..<data.Count];
+    t: Triangles;
+    t.Reader.Data = data[1 + triangles..<data.Count - 16];
+    for code, i: codes {
+        high := cast(s64) (code >> 4);
+        low := cast(s64) (code & 15);
+        a: u32;
+        b: u32;
+        c: u32;
+        if high < 15 {
+            if high >= t.EdgeAt  return false;
+            edge := t.Edges[(t.EdgeAt - 1 - high) & 15];
+            a = edge[0];
+            b = edge[1];
+            if low == {
+                case 0;       c = newVertex(*t);
+                case 13, 14;
+                    c = ifx low == 13 then t.Last - 1 else t.Last + 1;
+                    t.Last = c;
+                case 15;      c = farVertex(*t);
+                case;         c = oldVertex(*t, low);
+            }
+            pushEdge(*t, c, b);
+            pushEdge(*t, a, c);
+            if low == 0 || low >= 13  pushVertex(*t, c);
+        } else {
+            pair := ifx low < 14 then cast(u32) table[low] else nextByte(*t.Reader);
+            if low >= 14 && pair == 0  t.Next = 0;
+            z := cast(s64) (pair >> 4);
+            w := cast(s64) (pair & 15);
+            a = ifx low < 15 then newVertex(*t) else farVertex(*t);
+            b = ifx z == 0 then newVertex(*t) else ifx z < 15 then oldVertex(*t, z - 1) else farVertex(*t);
+            c = ifx w == 0 then newVertex(*t) else ifx w < 15 then oldVertex(*t, w - 1) else farVertex(*t);
+            pushEdge(*t, b, a);
+            pushEdge(*t, c, b);
+            pushEdge(*t, a, c);
+            pushVertex(*t, a);
+            if z == 0 || z == 15  pushVertex(*t, b);
+            if w == 0 || w == 15  pushVertex(*t, c);
+        }
+        putIndex(out, i * 3, stride, a);
+        putIndex(out, i * 3 + 1, stride, b);
+        putIndex(out, i * 3 + 2, stride, c);
+    }
+    return !t.Reader.Bad && t.Reader.Pos == t.Reader.Data.Count;
+}
+
+// Filters. They change the elements in place.
+
+applyFilter :: (out: [] u8, count: s64, stride: s64, filter: string) -> bool {
+    if filter == {
+        case "", "NONE";
+            return true;
+        case "EXPONENTIAL";
+            for i: 0..<out.Count / 4 {
+                p := out.Data + i * 4;
+                v := littleWord(p);
+                exponent := cast(s32) (v >> 24);
+                if exponent >= 128  exponent -= 256;
+                mantissa := cast(s32) (v & 0xFF_FFFF);
+                if mantissa >= 0x80_0000  mantissa -= 0x100_0000;
+                (cast(*f32) p).* = cast(f32) (Math.pow(cast(f64) 2.0, cast(f64) exponent) * cast(f64) mantissa);
+            }
+            return true;
+        case "QUATERNION";
+            if stride != 8  return false;
+            for i: 0..<count  quaternionFilter(cast(*s16) (out.Data + i * 8));
+            return true;
+        case "OCTAHEDRAL";
+            if stride == 4       { for i: 0..<count  octahedralFilter(cast(*s8) (out.Data + i * 4), 127); }
+            else if stride == 8  { for i: 0..<count  octahedralFilter(cast(*s16) (out.Data + i * 8), 32767); }
+            else                 { return false; }
+            return true;
+        case "COLOR";
+            if stride == 4       { for i: 0..<count  colorFilter(out.Data + i * 4, s8, 255); }
+            else if stride == 8  { for i: 0..<count  colorFilter(cast(*u16) (out.Data + i * 8), s16, 65535); }
+            else                 { return false; }
+            return true;
+    }
+    return false;
+}
+
+// To the nearest integer, halves away from zero.
+roundAway :: (v: f32) -> s32 { return cast(s32) (ifx v < 0.0 then v - 0.5 else v + 0.5); }
+
+quaternionFilter :: (p: *s16) {
+    code := cast(s32) p[3];
+    scale := cast(f32) 0.70710678 / cast(f32) (code | 3);
+    x := cast(f32) p[0] * scale;
+    y := cast(f32) p[1] * scale;
+    z := cast(f32) p[2] * scale;
+    w := Math.sqrt(Math.max(cast(f32) 1.0 - x * x - y * y - z * z, cast(f32) 0.0));
+    parts := f32.[w, x, y, z];
+    for v, i: parts {
+        c := Math.clamp(roundAway(v * 32767.0), -32767, 32767);
+        p[(cast(s64) (code & 3) + i) & 3] = cast(s16) c;
+    }
+}
+
+octahedralFilter :: (p: *$T, most: s32) {
+    one := cast(f32) p[2];
+    if one == 0.0  return;
+    x := cast(f32) p[0] / one;
+    y := cast(f32) p[1] / one;
+    z := cast(f32) 1.0 - Math.abs(x) - Math.abs(y);
+    fold := Math.min(z, cast(f32) 0.0);
+    x += ifx x < 0.0 then -fold else fold;
+    y += ifx y < 0.0 then -fold else fold;
+    length := Math.sqrt(x * x + y * y + z * z);
+    scale := cast(f32) most / Math.max(length, cast(f32) 1.0e-20);
+    p[0] = cast(T) Math.clamp(roundAway(x * scale), -most, most);
+    p[1] = cast(T) Math.clamp(roundAway(y * scale), -most, most);
+    p[2] = cast(T) Math.clamp(roundAway(z * scale), -most, most);
+}
+
+// YCoCg with the scale in the highest bit of the alpha value.
+colorFilter :: (p: *$T, $Signed: Type, most: s32) {
+    code := cast(s32) p[3];
+    range: s32 = 1;
+    for range <= code  range <<= 1;
+    range -= 1;  // all bits up to the highest bit of code
+    if range == 0  return;
+    y := cast(s32) p[0];
+    co := cast(s32) (cast(*Signed) p)[1];
+    cg := cast(s32) (cast(*Signed) p)[2];
+    a := code & (range >> 1);
+    a = (a << 1) | (a & 1);
+    scale := cast(f32) most / cast(f32) range;
+    p[0] = cast(T) Math.clamp(roundAway(cast(f32) (y + co - cg) * scale), 0, most);
+    p[1] = cast(T) Math.clamp(roundAway(cast(f32) (y + cg) * scale), 0, most);
+    p[2] = cast(T) Math.clamp(roundAway(cast(f32) (y - co - cg) * scale), 0, most);
+    p[3] = cast(T) Math.clamp(roundAway(cast(f32) a * scale), 0, most);
+}

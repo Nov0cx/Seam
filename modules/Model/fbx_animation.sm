@@ -1,0 +1,905 @@
+// Model: fbx_animation.sm (zlib license, see LICENSE-ZLIB).
+//
+// FBX animations. The curves of FBX are for the Euler angles and the pivots of FBX nodes, so they are sampled:
+// at each key, and LoadOptions.AnimationRate times a second where the curve is not a line. Each stack (or take)
+// becomes an Animation that starts at time 0.
+
+loadFBXAnimations :: (f: *FBX) {
+    l := f.L;
+    animations: [..] Animation;
+    animations.Allocator = l.Scratch;
+    s := Stack.{ F = f };
+    s.Tracks.Allocator = l.Scratch;
+    s.Layers.Allocator = l.Scratch;
+    s.First = newArray(f.Objects.Count, s32, l.Scratch);
+
+    for * f.Objects {
+        if it.Kind != "AnimationStack"  continue;
+        resetStack(*s);
+        readStack(*s, it);
+        finishStack(*s, it.Name, *animations);
+    }
+    // Version 6.
+    take := child(f.Root, "Takes");
+    if take != null  take = take.First;
+    for take != null {
+        if take.Name == "Take" {
+            resetStack(*s);
+            readTake(*s, take);
+            finishStack(*s, propText(take, 0), *animations);
+        }
+        take = take.Next;
+    }
+    l.Scene.Animations = copyItems(animations, l.A);
+}
+
+#scope_file
+
+KeyMode :: enum u8 {
+    Step;      // the value of this key up to the next key
+    StepNext;  // the value of the next key, directly after this key
+    Linear;
+    Cubic;     // a Bezier curve
+}
+
+Key :: struct {
+    Time:  f64;  // seconds
+    Value: f64;
+    Mode:  KeyMode;
+    OutX:  f64;  // the control point after the key, from the key
+    OutY:  f64;
+    InX:   f64;  // the control point before the key
+    InY:   f64;
+}
+
+OutsideMode :: enum u8 { Constant; Repeat; RepeatRelative; Mirror; Slope; }
+
+Outside :: struct {
+    Mode:  OutsideMode;
+    Count: s64;  // -1: no limit
+}
+
+Curve :: struct {
+    Keys:   [] Key;
+    Before: Outside;
+    After:  Outside;
+}
+
+// Curves for the components of one property of an object.
+Track :: struct {
+    Property: string;
+    Layer:    s32;
+    Next:     s32;       // the next track of the object + 1
+    Curves:   [3] *Curve;
+    Defaults: [3] f64;   // for components without a curve
+}
+
+LayerInfo :: struct {
+    Weight:       f64 = 1;
+    Object:       s64;   // the object with the curves of Weight
+    Override:     bool;  // replaces the lower layers; else it is added to them
+    AddAngles:    bool;  // adds the Euler angles; else the rotations are multiplied
+    AddScales:    bool;
+    Muted:        bool;
+}
+
+Stack :: struct {
+    F:      *FBX;
+    Tracks: [..] Track;
+    Layers: [..] LayerInfo;
+    First:  [] s32;      // the first track of each object + 1
+    Start:  f64;
+    Stop:   f64;
+}
+
+// Reading.
+
+resetStack :: (s: *Stack) {
+    s.Tracks.Count = 0;
+    s.Layers.Count = 0;
+    for * s.First  it.* = 0;
+}
+
+addTrack :: (s: *Stack, object: *FBXObject, t: Track) {
+    arrayAdd(*s.Tracks, t);
+    added := cast(s32) s.Tracks.Count;
+    // At the end of the list, so the layers stay in order.
+    at := s.First[object.Number];
+    if at == 0 {
+        s.First[object.Number] = added;
+        return;
+    }
+    for s.Tracks[at - 1].Next != 0  at = s.Tracks[at - 1].Next;
+    s.Tracks[at - 1].Next = added;
+}
+
+readStack :: (s: *Stack, stack: *FBXObject) {
+    f := s.F;
+    s.Start = cast(f64) fbxInt(stack, "LocalStart", 0) / f.Ticks;
+    s.Stop = cast(f64) fbxInt(stack, "LocalStop", 0) / f.Ticks;
+    atLayer := stack.FirstSource;
+    for true {
+        layer := nextSource(f, *atLayer, "AnimationLayer");
+        if layer == null  break;
+        info: LayerInfo;
+        // BlendMode: 0 adds, 1 replaces without the weight, 2 replaces with the weight.
+        mode := fbxInt(layer, "BlendMode", 0);
+        info.Object = ifx mode == 0 || mode == 2 then layer.Number else -1;
+        info.Weight = ifx info.Object >= 0 then Math.clamp(fbxReal(layer, "Weight", 100) * 0.01, 0.0, 1.0) else 1.0;
+        info.Override = mode != 0;
+        info.AddAngles = fbxInt(layer, "RotationAccumulationMode", 0) == 1;
+        info.AddScales = fbxInt(layer, "ScaleAccumulationMode", 0) == 1;
+        info.Muted = fbxInt(layer, "Mute", 0) != 0;
+        layerIndex := cast(s32) s.Layers.Count;
+        arrayAdd(*s.Layers, info);
+
+        atNode := layer.FirstSource;
+        for true {
+            node := nextSource(f, *atNode, "AnimationCurveNode");
+            if node == null  break;
+            t := Track.{ Layer = layerIndex };
+            NAMES :: string.["d|X", "d|Y", "d|Z"];
+            for NAMES  t.Defaults[itIndex] = fbxReal(node, it, 0);
+            t.Defaults[0] = fbxReal(node, "d|DeformPercent", t.Defaults[0]);
+            at := node.FirstSource;
+            for at >= 0 {
+                link := *f.Links[at];
+                at = link.NextSource;
+                o := *f.Objects[link.Source];
+                if o.Kind != "AnimationCurve"  continue;
+                index := 0;
+                if link.Property == "d|Y"  index = 1;
+                if link.Property == "d|Z"  index = 2;
+                t.Curves[index] = readCurve(f, o.Node);
+            }
+            target := node.FirstTarget;
+            for target >= 0 {
+                link := *f.Links[target];
+                target = link.NextTarget;
+                if link.Property.Count == 0  continue;
+                t.Property = link.Property;
+                addTrack(s, *f.Objects[link.Target], t);
+            }
+        }
+    }
+}
+
+newCurve :: (f: *FBX, node: *FBXNode, count: s64) -> *Curve {
+    c := new(Curve, f.L.Scratch);
+    c.Keys = newArray(count, Key, f.L.Scratch);
+    c.Before = readOutside(child(node, "Pre-Extrapolation"));
+    c.After = readOutside(child(node, "Post-Extrapolation"));
+    return c;
+}
+
+readOutside :: (node: *FBXNode) -> Outside {
+    r := Outside.{ Count = -1 };
+    if node == null  return r;
+    if letter(child(node, "Type"), 0) == {
+        case #char "R";  r.Mode = .Repeat;
+        case #char "A";  r.Mode = .RepeatRelative;
+        case #char "M";  r.Mode = .Mirror;
+        case #char "K";  r.Mode = .Slope;
+        case;
+    }
+    count := child(node, "Repetition");
+    if count != null  r.Count = Math.max(propInt(count, 0), cast(s64) -1);
+    return r;
+}
+
+// A letter is a number in binary files and a word in text files.
+letter :: (node: *FBXNode, index: s64) -> u8 {
+    if node == null || index >= node.Props.Count  return 0;
+    p := *node.Props[index];
+    if p.Kind == .String  return ifx p.Text.Count > 0 then p.Text[0] else 0;
+    return cast(u8) (p.Int & 0xFF);
+}
+
+KEY_STEP          :: 0x2;
+KEY_CUBIC         :: 0x8;
+KEY_NEXT          :: 0x100;   // with KEY_STEP
+KEY_TCB           :: 0x200;
+KEY_USER          :: 0x400;
+KEY_CLAMP         :: 0x1000;
+KEY_INDEPENDENT   :: 0x2000;
+KEY_PROGRESSIVE   :: 0x4000;
+KEY_WEIGHT_RIGHT  :: 0x100_0000;
+KEY_WEIGHT_LEFT   :: 0x200_0000;
+
+THIRD :: cast(f64) 0.333333;
+
+// The curves of version 7: KeyAttrRefCount says how many keys have the same attributes.
+readCurve :: (f: *FBX, node: *FBXNode) -> *Curve {
+    l := f.L;
+    times := intArray(l, child(node, "KeyTime"));
+    values := realArray(l, child(node, "KeyValueFloat"));
+    flags := intArray(l, child(node, "KeyAttrFlags"));
+    data := realArray(l, child(node, "KeyAttrDataFloat"));
+    repeats := intArray(l, child(node, "KeyAttrRefCount"));
+    // Text files have the bits of each float as an integer.
+    source := child(node, "KeyAttrDataFloat");
+    text := source != null && source.Props.Count > 0 && source.Props[0].Kind == .List;
+    if text  for * data  if Math.abs(it.*) >= 65536.0  it.* = cast(f64) Math.floatFromBits(cast(u32) (cast(s64) it.* & 0xFFFF_FFFF));
+    count := Math.min(times.Count, values.Count);
+    c := newCurve(f, node, count);
+    for * c.Keys {
+        it.Time = cast(f64) times[itIndex] / f.Ticks;
+        it.Value = values[itIndex];
+        it.Mode = .Linear;
+    }
+
+    attribute: s64 = 0;
+    left: s64 = ifx repeats.Count > 0 then repeats[0] else 0;
+    slopeLeft: f64 = 0;   // of the key, from the attributes of the key before it
+    weightLeft := THIRD;
+    for i: 0..<count {
+        for left <= 0 && attribute + 1 < repeats.Count {
+            attribute += 1;
+            left = repeats[attribute];
+        }
+        left -= 1;
+        k := *c.Keys[i];
+        flag := ifx attribute < flags.Count then flags[attribute] else 0;
+        v: [4] f64;
+        if attribute * 4 + 3 < data.Count  for n: 0..<4  v[n] = data[attribute * 4 + n];
+        slopeRight := v[0];
+        nextSlope := v[1];
+        weightRight := THIRD;
+        nextWeight := THIRD;
+        if flag & (KEY_WEIGHT_RIGHT | KEY_WEIGHT_LEFT) != 0 && flag & KEY_TCB == 0 {
+            // Two numbers of 16 bits, in units of 1/10000.
+            packed := Math.floatBits(cast(f32) v[2]);
+            if flag & KEY_WEIGHT_RIGHT != 0  weightRight = cast(f64) (packed & 0xFFFF) * 0.0001;
+            if flag & KEY_WEIGHT_LEFT != 0   nextWeight = cast(f64) (packed >> 16) * 0.0001;
+        }
+        if flag & KEY_STEP != 0 {
+            k.Mode = ifx flag & KEY_NEXT != 0 then KeyMode.StepNext else KeyMode.Step;
+            slopeRight = 0;
+            nextSlope = 0;
+            weightRight = THIRD;
+            nextWeight = THIRD;
+        } else if flag & KEY_CUBIC != 0 {
+            k.Mode = .Cubic;
+            if flag & KEY_TCB != 0 {
+                slopeLeft, slopeRight = tcbSlopes(c.Keys, i, v[0], v[1], v[2]);
+                nextSlope = 0;
+            } else if flag & KEY_USER == 0 {
+                // The slopes of the file are the bias of the automatic slopes.
+                biasLeft := -slopeLeft;
+                biasRight := slopeRight;
+                slopeLeft = autoSlope(c.Keys, i, weightLeft, weightRight, biasLeft, flag);
+                slopeRight = autoSlope(c.Keys, i, weightLeft, weightRight, biasRight, flag);
+            }
+        } else {
+            slope := slopeBetween(c.Keys, i, i + 1);
+            slopeRight = slope;
+            nextSlope = slope;
+            weightRight = THIRD;
+            nextWeight = THIRD;
+        }
+        setSlopes(c.Keys, i, slopeLeft, weightLeft, slopeRight, weightRight);
+        slopeLeft = nextSlope;
+        weightLeft = nextWeight;
+    }
+    return c;
+}
+
+setSlopes :: (keys: [] Key, i: s64, slopeLeft: f64, weightLeft: f64, slopeRight: f64, weightRight: f64) {
+    k := *keys[i];
+    if i > 0 && k.Time > keys[i - 1].Time {
+        k.InX = weightLeft * (k.Time - keys[i - 1].Time);
+        k.InY = k.InX * slopeLeft;
+    }
+    if i + 1 < keys.Count && keys[i + 1].Time > k.Time {
+        k.OutX = weightRight * (keys[i + 1].Time - k.Time);
+        k.OutY = k.OutX * slopeRight;
+    }
+}
+
+// 0 without the keys or without time between them.
+slopeBetween :: (keys: [] Key, a: s64, b: s64) -> f64 {
+    if a < 0 || b >= keys.Count || !(keys[b].Time > keys[a].Time)  return 0;
+    return (keys[b].Value - keys[a].Value) / (keys[b].Time - keys[a].Time);
+}
+
+// Tension, continuity and bias (Kochanek-Bartels).
+tcbSlopes :: (keys: [] Key, i: s64, tension: f64, continuity: f64, bias: f64) -> left: f64, right: f64 {
+    before := slopeBetween(keys, i - 1, i);
+    after := slopeBetween(keys, i, i + 1);
+    half := ifx i > 0 && i + 1 < keys.Count then 0.5 * (1.0 - tension) else 1.0 - tension;
+    left := half * ((1.0 + bias) * (1.0 - continuity) * before + (1.0 - bias) * (1.0 + continuity) * after);
+    right := half * ((1.0 + bias) * (1.0 + continuity) * before + (1.0 - bias) * (1.0 - continuity) * after);
+    return left, right;
+}
+
+// The slope of a key with automatic tangents. bias is in percent: positive values pull to the slope after the key.
+autoSlope :: (keys: [] Key, i: s64, weightLeft: f64, weightRight: f64, bias: f64, flag: s64) -> f64 {
+    hasBefore := i > 0 && keys[i].Time > keys[i - 1].Time;
+    hasAfter := i + 1 < keys.Count && keys[i + 1].Time > keys[i].Time;
+    if !hasBefore && !hasAfter  return 0;
+    before := slopeBetween(keys, i - 1, i);
+    after := slopeBetween(keys, i, i + 1);
+    FLAT :: 0.001;  // KEY_CLAMP: a key with this difference to the next key is flat
+    clamp := flag & KEY_CLAMP != 0;
+    strong := Math.max(Math.abs(bias) * 0.01 - 5.0, 0.0);  // a bias above 500 percent adds to the slope
+    extra := strong * strong * 40.0;
+
+    if !hasBefore || !hasAfter {
+        if flag & KEY_PROGRESSIVE != 0  return 0;
+        other := ifx hasBefore then i - 1 else i + 1;
+        if clamp && Math.abs(keys[other].Value - keys[i].Value) <= FLAT  return 0;
+        slope := ifx hasBefore then before else after;
+        if flag & KEY_INDEPENDENT == 0  slope += ifx bias > 0.0 then extra else -extra;
+        return slope;
+    }
+
+    if clamp && Math.min(Math.abs(keys[i - 1].Value - keys[i].Value), Math.abs(keys[i + 1].Value - keys[i].Value)) <= FLAT  return 0;
+    slope := slopeBetween(keys, i - 1, i + 1);
+    if flag & KEY_INDEPENDENT == 0 {
+        t := (keys[i].Time - keys[i - 1].Time) / (keys[i + 1].Time - keys[i - 1].Time);
+        slope = slope * 0.5 + (before * (1.0 - t) + after * t) * 0.5;
+        amount := Math.abs(bias) * 0.01;
+        if amount > 0.0001 {
+            target := ifx bias > 0.0 then after else before;
+            difference := target - slope;
+            slope += difference * amount;
+            direction := ifx Math.abs(difference) > 0.00001 then difference else bias;
+            slope += ifx direction > 0.0 then extra else -extra;
+        }
+    }
+    if flag & KEY_PROGRESSIVE != 0 {
+        // The control points stay between the values of the keys.
+        sign := ifx slope >= 0.0 then 1.0 else -1.0;
+        size := slope * sign;
+        size = Math.min(size, ifx weightLeft > 0.0 then Math.max(sign * before / weightLeft, 0.0) else 0.0);
+        size = Math.min(size, ifx weightRight > 0.0 then Math.max(sign * after / weightRight, 0.0) else 0.0);
+        slope = sign * size;
+    }
+    return slope;
+}
+
+// Version 6.
+
+readTake :: (s: *Stack, take: *FBXNode) {
+    f := s.F;
+    s.Start = cast(f64) propInt(child(take, "LocalTime"), 0) / f.Ticks;
+    s.Stop = cast(f64) propInt(child(take, "LocalTime"), 1) / f.Ticks;
+    arrayAdd(*s.Layers, .{});
+    names := HashMap.create(string, s64, f.Objects.Count, f.L.Scratch);
+    for * f.Objects  HashMap.set(names, propText(it.Node, 0), itIndex);
+    node := take.First;
+    for node != null {
+        index, found := HashMap.get(names, propText(node, 0));
+        if found  readTakeChannels(s, *f.Objects[index], node);
+        node = node.Next;
+    }
+}
+
+readTakeChannels :: (s: *Stack, object: *FBXObject, node: *FBXNode) {
+    c := node.First;
+    for c != null {
+        defer c = c.Next;
+        if c.Name != "Channel"  continue;
+        name := propText(c, 0);
+        if name == "Transform" {
+            readTakeChannels(s, object, c);
+            continue;
+        }
+        t := Track.{ Property = name };
+        if name == "T"       t.Property = "Lcl Translation";
+        else if name == "R"  t.Property = "Lcl Rotation";
+        else if name == "S"  t.Property = "Lcl Scaling";
+        if child(c, "Channel") == null {
+            t.Defaults[0] = propReal(child(c, "Default"), 0);
+            t.Curves[0] = readTakeCurve(s.F, c);
+        } else {
+            part := c.First;
+            for part != null {
+                index := ifx part.Name == "Channel" then Str.indexOf("XYZ", propText(part, 0)) else -1;
+                if index >= 0 && propText(part, 0).Count == 1 {
+                    t.Defaults[index] = propReal(child(part, "Default"), 0);
+                    t.Curves[index] = readTakeCurve(s.F, part);
+                }
+                part = part.Next;
+            }
+        }
+        addTrack(s, object, t);
+    }
+}
+
+// Each key is a time, a value, a letter for the mode and the arguments of the mode.
+readTakeCurve :: (f: *FBX, node: *FBXNode) -> *Curve {
+    data := child(node, "Key");
+    count := propInt(child(node, "KeyCount"), 0);
+    if data == null || count <= 0  return null;
+    c := newCurve(f, node, Math.min(count, data.Props.Count / 3));
+    version := propInt(child(node, "KeyVer"), 0);
+    if version <= 0  version = 4005;
+
+    // The slopes need the next key, so all keys are read first.
+    autoKeys := newArray(c.Keys.Count, bool, f.L.Scratch);
+    slopes := newArray(c.Keys.Count * 2, f64, f.L.Scratch);   // right, left of the next key
+    weights := newArray(c.Keys.Count * 2, f64, f.L.Scratch);
+    for * weights  it.* = THIRD;
+    at: s64 = 0;
+    read: s64 = 0;
+    for read < c.Keys.Count && at + 2 < data.Props.Count {
+        k := *c.Keys[read];
+        k.Time = data.Props[at].Real / f.Ticks;
+        k.Value = data.Props[at + 1].Real;
+        mode := letter(data, at + 2);
+        at += 3;
+        if mode == {
+            case #char "L";  k.Mode = .Linear;
+            case #char "C";
+                k.Mode = .Step;
+                if version >= 4004 {
+                    if letter(data, at) == #char "n"  k.Mode = .StepNext;
+                    at += 1;
+                }
+            case;
+                k.Mode = .Cubic;
+                kind := letter(data, at);
+                at += 1;
+                lists: s64 = 1;
+                if kind == {
+                    case #char "s", #char "b";
+                        slopes[read * 2] = propReal(data, at);
+                        slopes[read * 2 + 1] = propReal(data, at + 1);
+                        at += 2;
+                        if version == 4003  lists = 0;
+                    case #char "a";
+                        autoKeys[read] = true;
+                        if version <= 4004  lists = 0;
+                    case #char "p", #char "q";
+                        autoKeys[read] = true;
+                        at += 2;
+                        if version > 4004  lists = 2;
+                    case #char "t";
+                        autoKeys[read] = true;
+                        at += 3;
+                        lists = 0;
+                    case;
+                        autoKeys[read] = true;
+                        at += 1;
+                }
+                for 0..<lists {
+                    weight := letter(data, at);
+                    at += 1;
+                    if weight == {
+                        case #char "a";
+                            weights[read * 2] = propReal(data, at);
+                            weights[read * 2 + 1] = propReal(data, at + 1);
+                            at += 2;
+                        case #char "r";  weights[read * 2] = propReal(data, at); at += 1;
+                        case #char "l";  weights[read * 2 + 1] = propReal(data, at); at += 1;
+                        case;
+                    }
+                }
+        }
+        read += 1;
+    }
+    c.Keys = c.Keys[0..<read];
+    for i: 0..<read {
+        left := ifx i > 0 then slopes[i * 2 - 1] else 0.0;
+        weightLeft := ifx i > 0 then weights[i * 2 - 1] else THIRD;
+        right := slopes[i * 2];
+        if autoKeys[i] {
+            left = autoSlope(c.Keys, i, weightLeft, weights[i * 2], 0, KEY_PROGRESSIVE | KEY_INDEPENDENT);
+            right = left;
+        }
+        setSlopes(c.Keys, i, left, weightLeft, right, weights[i * 2]);
+    }
+    return c;
+}
+
+// Evaluation.
+
+evaluate :: (c: *Curve, time: f64) -> f64 {
+    n := c.Keys.Count;
+    first := *c.Keys[0];
+    last := *c.Keys[n - 1];
+    before := time < first.Time;
+    if !before && time <= last.Time  return evaluateInside(c.Keys, time);
+
+    edge := ifx before then first else last;
+    out := ifx before then c.Before else c.After;
+    length := last.Time - first.Time;
+    if out.Mode == .Constant || !(length > 0.0)  return edge.Value;
+    if out.Mode == .Slope {
+        dx := ifx before then first.OutX else last.InX;
+        dy := ifx before then first.OutY else last.InY;
+        return ifx dx > 0.0 then edge.Value + dy / dx * (time - edge.Time) else edge.Value;
+    }
+    if out.Count == 0  return edge.Value;
+    distance := ifx before then first.Time - time else time - last.Time;
+    // Key times are whole ticks. The small value gives the start of a repetition when the time is near it.
+    turns := Math.floor(distance / length + 1.0e-9);
+    rest := Math.max(distance - turns * length, 0.0);
+    if out.Count > 0 && turns >= cast(f64) out.Count {
+        turns = cast(f64) (out.Count - 1);
+        rest = length;
+    }
+    if out.Mode == .Mirror && Math.mod(turns, 2.0) < 0.5  rest = length - rest;
+    if before  rest = length - rest;
+    value := evaluateInside(c.Keys, first.Time + rest);
+    if out.Mode == .RepeatRelative {
+        step := (last.Value - first.Value) * (turns + 1.0);
+        value += ifx before then -step else step;
+    }
+    return value;
+}
+
+evaluateInside :: (keys: [] Key, time: f64) -> f64 {
+    // The first key after time.
+    low: s64 = 0;
+    high := keys.Count;
+    for low < high {
+        middle := (low + high) / 2;
+        if keys[middle].Time <= time  low = middle + 1;
+        else                          high = middle;
+    }
+    if low == 0           return keys[0].Value;
+    a := *keys[low - 1];
+    if low == keys.Count || a.Time == time  return a.Value;
+    b := *keys[low];
+    length := b.Time - a.Time;
+    t := (time - a.Time) / length;
+    if a.Mode == {
+        case .Step;      return a.Value;
+        case .StepNext;  return b.Value;
+        case .Linear;    return a.Value + (b.Value - a.Value) * t;
+        case .Cubic;
+    }
+    // Find the parameter u with x(u) == t. x rises, because both control points are between the keys.
+    x1 := Math.clamp(a.OutX / length, 0.0, 1.0);
+    x2 := Math.clamp(1.0 - b.InX / length, 0.0, 1.0);
+    u := t;
+    if Math.abs(x1 - 1.0 / 3.0) > 1.0e-5 || Math.abs(x2 - 2.0 / 3.0) > 1.0e-5 {
+        lowU: f64 = 0;
+        highU: f64 = 1;
+        for 0..<40 {
+            v := 1.0 - u;
+            x := 3.0 * v * v * u * x1 + 3.0 * v * u * u * x2 + u * u * u;
+            if x < t  lowU = u;
+            else      highU = u;
+            u = (lowU + highU) * 0.5;
+        }
+    }
+    v := 1.0 - u;
+    y1 := a.Value + a.OutY;
+    y2 := b.Value - b.InY;
+    return v * v * v * a.Value + 3.0 * v * v * u * y1 + 3.0 * v * u * u * y2 + u * u * u * b.Value;
+}
+
+component :: (t: *Track, index: s64, time: f64) -> f64 {
+    c := t.Curves[index];
+    return ifx c != null && c.Keys.Count > 0 then evaluate(c, time) else t.Defaults[index];
+}
+
+vector :: (t: *Track, time: f64) -> Vec3d { return .{component(t, 0, time), component(t, 1, time), component(t, 2, time)}; }
+
+// The next track of a property. *at starts with s.First[object].
+nextTrack :: (s: *Stack, at: *s32, property: string) -> *Track {
+    for at.* != 0 {
+        t := *s.Tracks[at.* - 1];
+        at.* = t.Next;
+        if t.Property == property && !s.Layers[t.Layer].Muted  return t;
+    }
+    return null;
+}
+
+// The weight of the layer of a track.
+layerWeight :: (s: *Stack, t: *Track, time: f64) -> f64 {
+    layer := *s.Layers[t.Layer];
+    if layer.Object >= 0 {
+        at := s.First[layer.Object];
+        w := nextTrack(s, *at, "Weight");
+        if w != null  return Math.clamp(component(w, 0, time) * 0.01, 0.0, 1.0);
+    }
+    return layer.Weight;
+}
+
+// The power of the magnitude, with the sign of v.
+powerOf :: (v: f64, e: f64) -> f64 {
+    if e <= 0.0  return 1;
+    if e >= 1.0  return v;
+    return ifx v < 0.0 then -Math.pow(-v, e) else Math.pow(v, e);
+}
+
+powersOf :: (v: Vec3d, e: f64) -> Vec3d { return .{powerOf(v.X, e), powerOf(v.Y, e), powerOf(v.Z, e)}; }
+
+sampleVector :: (s: *Stack, object: s64, property: string, time: f64, rest: Vec3d) -> Vec3d {
+    r := rest;
+    isScale := property == "Lcl Scaling";
+    at := s.First[object];
+    for true {
+        t := nextTrack(s, *at, property);
+        if t == null  break;
+        v := vector(t, time);
+        layer := *s.Layers[t.Layer];
+        w := layerWeight(s, t, time);
+        if t.Layer == 0                      r = v;
+        else if isScale && !layer.AddScales  r = (ifx layer.Override then powersOf(r, 1.0 - w) else r) * powersOf(v, w);
+        else if layer.Override               r = r + (v - r) * w;
+        else                                 r = r + v * w;
+    }
+    return r;
+}
+
+sampleRotation :: (s: *Stack, m: *FBXModel, time: f64) -> Quatd {
+    angles := m.R;
+    at := s.First[m.Object];
+    for true {
+        t := nextTrack(s, *at, "Lcl Rotation");
+        if t == null  break;
+        v := vector(t, time);
+        layer := *s.Layers[t.Layer];
+        w := layerWeight(s, t, time);
+        if t.Layer == 0 {
+            angles = v;
+        } else if layer.AddAngles {
+            angles = ifx layer.Override then angles + (v - angles) * w else angles + v * w;
+        } else {
+            // The layers combine as XYZ angles, also when the node has another order.
+            q := eulerQuat(angles);
+            other := eulerQuat(v);
+            q = ifx layer.Override then Math.slerp(q, other, w) else q * Math.slerp(Math.QUATD_IDENTITY, other, w);
+            angles = quatEuler(q);
+        }
+    }
+    return modelRotation(m, angles);
+}
+
+// Sampling.
+
+// What the times of a channel must have.
+Sampling :: struct {
+    Times: [..] f64;
+    Dense: bool;    // needs samples between the keys
+    Steps: bool = true;  // each curve has only steps
+    Any:   bool;
+}
+
+addTimes :: (s: *Stack, r: *Sampling, object: s64, property: string) {
+    STEP :: 0.0001;  // a jump of a curve takes this time
+    at := s.First[object];
+    for true {
+        t := nextTrack(s, *at, property);
+        if t == null  break;
+        r.Any = true;
+        if s.Layers.Count > 1  r.Steps = false;
+        if t.Layer > 0 && property != "Weight" && s.Layers[t.Layer].Object >= 0  addTimes(s, r, s.Layers[t.Layer].Object, "Weight");
+        for c: t.Curves {
+            if c == null || c.Keys.Count == 0  continue;
+            keys := c.Keys;
+            if c.Before.Mode != .Constant && keys[0].Time > s.Start              { r.Dense = true; r.Steps = false; }
+            if c.After.Mode != .Constant && keys[keys.Count - 1].Time < s.Stop   { r.Dense = true; r.Steps = false; }
+            for * k, i: keys {
+                addTime(s, r, k.Time);
+                if i + 1 == keys.Count  break;
+                if k.Mode == {
+                    case .Step;      addTime(s, r, Math.max(keys[i + 1].Time - STEP, (k.Time + keys[i + 1].Time) * 0.5));
+                    case .StepNext;  addTime(s, r, Math.min(k.Time + STEP, (k.Time + keys[i + 1].Time) * 0.5)); r.Steps = false;
+                    case .Linear;    if k.Value != keys[i + 1].Value  r.Steps = false;
+                    case .Cubic;
+                        flat := k.Value == keys[i + 1].Value && k.OutY == 0.0 && keys[i + 1].InY == 0.0;
+                        if !flat { r.Dense = true; r.Steps = false; }
+                }
+            }
+        }
+    }
+}
+
+addTime :: (s: *Stack, r: *Sampling, time: f64) {
+    if time > s.Start && time < s.Stop  arrayAdd(*r.Times, time);
+}
+
+samplingFor :: (s: *Stack) -> Sampling {
+    r: Sampling;
+    r.Times.Allocator = s.F.L.Scratch;
+    return r;
+}
+
+// The times in rising order, from Start to Stop, with more samples where the curves are not lines.
+finishTimes :: (s: *Stack, r: *Sampling) -> [] f64 {
+    arrayAdd(*r.Times, s.Start);
+    arrayAdd(*r.Times, s.Stop);
+    sortTimes(r.Times);
+    rate := cast(f64) s.F.L.Options.AnimationRate;
+    MOST :: 1_000_000.0;
+    dense := r.Dense && rate > 0.0 && (s.Stop - s.Start) * rate < MOST;
+    out: [..] f64;
+    out.Allocator = s.F.L.Scratch;
+    for time: r.Times {
+        if out.Count > 0 {
+            last := out[out.Count - 1];
+            if time - last < 1.0e-6  continue;
+            if dense {
+                parts := cast(s64) Math.ceil((time - last) * rate - 0.01);
+                for i: 1..<parts  arrayAdd(*out, last + (time - last) * cast(f64) i / cast(f64) parts);
+            }
+        }
+        arrayAdd(*out, time);
+    }
+    return out;
+}
+
+// Heap sort.
+sortTimes :: (v: [] f64) {
+    n := v.Count;
+    start := n / 2;
+    for n > 1 {
+        if start > 0 {
+            start -= 1;
+        } else {
+            n -= 1;
+            last := v[n];
+            v[n] = v[0];
+            v[0] = last;
+        }
+        // Move the item down to its place.
+        at := start;
+        item := v[at];
+        for at * 2 + 1 < n {
+            larger := at * 2 + 1;
+            if larger + 1 < n && v[larger + 1] > v[larger]  larger += 1;
+            if v[larger] <= item  break;
+            v[at] = v[larger];
+            at = larger;
+        }
+        v[at] = item;
+    }
+}
+
+// The range of the keys, for a stack without a range.
+findRange :: (s: *Stack) {
+    if s.Stop > s.Start  return;
+    any := false;
+    for * s.Tracks {
+        for c: it.Curves {
+            if c == null || c.Keys.Count == 0  continue;
+            first := c.Keys[0].Time;
+            last := c.Keys[c.Keys.Count - 1].Time;
+            s.Start = ifx any then Math.min(s.Start, first) else first;
+            s.Stop = ifx any then Math.max(s.Stop, last) else last;
+            any = true;
+        }
+    }
+}
+
+finishStack :: (s: *Stack, name: string, animations: *[..] Animation) {
+    f := s.F;
+    l := f.L;
+    if s.Tracks.Count == 0  return;
+    findRange(s);
+    a := Animation.{ Name = Str.clone(cleanName(name), l.A), Start = cast(f32) s.Start };
+    channels: [..] Channel;
+    channels.Allocator = l.Scratch;
+
+    for * m: f.Models {
+        if s.First[m.Object] == 0 || m.Node < 0  continue;
+        rest := transformOf(*f.Nodes[m.Node]);
+        PATHS :: ChannelPath.[.Translation, .Rotation, .Scale];
+        PROPERTIES :: string.["Lcl Translation", "Lcl Rotation", "Lcl Scaling"];
+        for path, i: PATHS {
+            r := samplingFor(s);
+            for property, k: PROPERTIES  if k == i || (i == 0 && m.Coupled)  addTimes(s, *r, m.Object, property);
+            if !r.Any  continue;
+            // The curves of angles are not lines for the rotation, and pivots turn with the rotation.
+            if !r.Steps && (path == .Rotation || (path == .Translation && m.Coupled))  r.Dense = true;
+            sampleModel(s, m, path, *r, rest, *channels);
+        }
+    }
+
+    for * f.MeshData  sampleWeights(s, it, cast(s32) itIndex, *channels);
+    for * channels  if it.Times.Count > 0  a.Duration = Math.max(a.Duration, it.Times[it.Times.Count - 1]);
+    a.Channels = copyItems(channels, l.A);
+    arrayAdd(animations, a);
+}
+
+sampleModel :: (s: *Stack, m: *FBXModel, path: ChannelPath, r: *Sampling, rest: Transform, channels: *[..] Channel) {
+    l := s.F.L;
+    times := finishTimes(s, r);
+    width := ifx path == .Rotation then 4 else 3;
+    values := newArray(times.Count * width, f32, l.Scratch);
+    before := Math.QUATD_IDENTITY;
+    for time, i: times {
+        v := values.Data + i * width;
+        if path == .Rotation {
+            q := sampleRotation(s, m, time);
+            if i > 0 && Math.dot(q, before) < 0.0  q = Quatd.{-q.X, -q.Y, -q.Z, -q.W};
+            before = q;
+            v[0] = cast(f32) q.X;
+            v[1] = cast(f32) q.Y;
+            v[2] = cast(f32) q.Z;
+            v[3] = cast(f32) q.W;
+            continue;
+        }
+        value: Vec3d;
+        if path == .Scale {
+            value = sampleVector(s, m.Object, "Lcl Scaling", time, m.S);
+        } else {
+            value = sampleVector(s, m.Object, "Lcl Translation", time, m.T);
+            if m.Coupled  value = modelTranslation(m, value, sampleRotation(s, m, time), sampleVector(s, m.Object, "Lcl Scaling", time, m.S));
+        }
+        v[0] = cast(f32) value.X;
+        v[1] = cast(f32) value.Y;
+        v[2] = cast(f32) value.Z;
+    }
+    restValues := f32.[rest.Translation.X, rest.Translation.Y, rest.Translation.Z, 0];
+    if path == .Rotation    restValues = .[rest.Rotation.X, rest.Rotation.Y, rest.Rotation.Z, rest.Rotation.W];
+    else if path == .Scale  restValues = .[rest.Scale.X, rest.Scale.Y, rest.Scale.Z, 0];
+    addChannel(s, .{ Node = m.Node, Path = path, Components = cast(s32) width }, times, values, restValues[0..<width], r.Steps, channels);
+}
+
+// The weights of all morph targets of a mesh are one channel, for each node with the mesh.
+sampleWeights :: (s: *Stack, data: *FBXMeshData, mesh: s32, channels: *[..] Channel) {
+    f := s.F;
+    l := f.L;
+    width: s64 = 0;
+    r := samplingFor(s);
+    for * c: data.Channels {
+        width += c.Shapes.Count;
+        object, property := weightSource(data, c);
+        addTimes(s, *r, object, property);
+        if c.Shapes.Count > 1  r.Dense = true;  // the weights are not lines at an in-between shape
+    }
+    if !r.Any || width == 0  return;
+    times := finishTimes(s, *r);
+    values := newArray(times.Count * width, f32, l.Scratch);
+    rest := newArray(width, f32, l.Scratch);
+    for * c: data.Channels {
+        channelWeights(c, c.Percent, rest);
+        object, property := weightSource(data, c);
+        for time, i: times {
+            percent := sampleVector(s, object, property, time, .{c.Percent, 0, 0}).X;
+            channelWeights(c, percent, values[i * width..<(i + 1) * width]);
+        }
+    }
+    for f.MeshNodes {
+        if f.Nodes[it.Node].Mesh != mesh  continue;
+        addChannel(s, .{ Node = it.Node, Path = .Weights, Components = cast(s32) width }, times, values, rest, r.Steps, channels);
+    }
+}
+
+// The object and the property with the weight of a channel.
+weightSource :: (data: *FBXMeshData, c: *FBXChannel) -> object: s64, property: string {
+    if c.Object != null  return c.Object.Number, "DeformPercent";
+    return data.Geometry.Number, c.Name;
+}
+
+// Adds a channel without the keys that are equal to both keys next to them. A channel that always has the
+// value of the rest pose is not added.
+addChannel :: (s: *Stack, c: Channel, times: [] f64, values: [] f32, rest: [] f32, steps: bool, channels: *[..] Channel) {
+    l := s.F.L;
+    width := cast(s64) c.Components;
+    keep := newArray(times.Count, s64, l.Scratch);
+    count: s64 = 0;
+    for i: 0..<times.Count {
+        same := i > 0 && sameValues(values, i - 1, i, width);
+        if same && (steps || i + 1 == times.Count || sameValues(values, i, i + 1, width))  continue;
+        keep[count] = i;
+        count += 1;
+    }
+    if count == 1 {
+        still := true;
+        for rest  if Math.abs(it - values[itIndex]) > 1.0e-6 * Math.max(Math.abs(it), cast(f32) 1.0)  still = false;
+        if still  return;
+    }
+    r := c;
+    if steps  r.Interpolation = .Step;
+    r.Times = newArray(count, f32, l.A);
+    r.Values = newArray(count * width, f32, l.A);
+    for i: 0..<count {
+        from := keep[i];
+        r.Times[i] = cast(f32) (times[from] - s.Start);
+        for k: 0..<width  r.Values[i * width + k] = values[from * width + k];
+    }
+    arrayAdd(channels, r);
+}
+
+sameValues :: (values: [] f32, a: s64, b: s64, width: s64) -> bool {
+    for k: 0..<width  if values[a * width + k] != values[b * width + k]  return false;
+    return true;
+}

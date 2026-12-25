@@ -1,0 +1,410 @@
+// Model: fbx_material.sm (zlib license, see LICENSE-ZLIB).
+//
+// FBX materials, textures and images. The standard properties give Lambert and Phong materials. The physical
+// materials of 3ds Max, Maya, Arnold and glTF exporters have their own properties ("Maya|baseColor",
+// "3dsMax|Parameters|base_color"), and give Shading.Metallic.
+
+// A texture use with the name of its UV set. The set gets its index from the meshes with the material.
+FBXUVName :: struct {
+    Use:      *TextureUse;
+    Material: s32;
+    Name:     string;
+}
+
+loadFBXMaterials :: (f: *FBX) {
+    l := f.L;
+    count: s64 = 0;
+    for * f.Objects {
+        if it.Kind == "Material" {
+            it.Index = cast(s32) count;
+            count += 1;
+        } else if it.Kind == "Texture" {
+            it.Index = addTexture(f, it);
+        }
+    }
+    l.Scene.Materials = newDefaults(count, Material, l.A);
+    for * f.Objects  if it.Kind == "Material"  loadMaterial(f, it, *l.Scene.Materials[it.Index]);
+}
+
+// Version 6 connects the textures to the node, and the geometry has the index of the texture for each polygon.
+loadLegacyTextures :: (f: *FBX, model: *FBXObject, materials: [] s32, polygonMaterials: [] s64) {
+    textures: [..] *FBXObject;
+    textures.Allocator = f.L.Scratch;
+    at := model.FirstSource;
+    for true {
+        texture := nextSource(f, *at, "Texture");
+        if texture == null  break;
+        arrayAdd(*textures, texture);
+    }
+    if textures.Count == 0  return;
+    layer := model.Node.First;
+    for layer != null {
+        defer layer = layer.Next;
+        name := layer.Name;
+        if name == "LayerElementTexture"  name = "Diffuse";
+        else if Str.startsWith(name, "LayerElement") && Str.endsWith(name, "Textures")  name = Str.trimSuffix(name[12..<name.Count - 8], "_");
+        else  continue;
+        slot := slotOf(name);
+        indices := intArray(f.L, child(layer, "TextureId"));
+        if slot == .None || indices.Count == 0  continue;
+        byPolygon := childText(layer, "MappingInformationType") == "ByPolygon";
+        for material, materialSlot: materials {
+            index := indices[0];
+            if byPolygon {
+                index = -1;
+                for polygonMaterials {
+                    if it == materialSlot && itIndex < indices.Count {
+                        index = indices[itIndex];
+                        break;
+                    }
+                }
+            }
+            if index < 0 || index >= textures.Count  continue;
+            m := *f.L.Scene.Materials[material];
+            use := slotMap(m, slot);
+            if use != null && use.Texture < 0  connectTexture(f, m, material, slot, textures[index]);
+        }
+    }
+}
+
+#scope_file
+
+Slot :: enum u8 {
+    None;
+    BaseColor; BaseWeight; Metallic; Roughness; RoughnessInverted; Glossiness;
+    Normal; Bump; Displacement; Occlusion;
+    Emissive; EmissiveWeight; Opacity; Transparency; TransparentColor;
+    Ambient; AmbientWeight; Specular; SpecularWeight; Shininess; Reflection;
+    SpecularFactor; SpecularTint; IOR; Dispersion;
+    Clearcoat; ClearcoatRoughness; ClearcoatNormal;
+    Sheen; SheenWeight; SheenRoughness;
+    Transmission; Thickness; Attenuation; AttenuationDistance;
+    Anisotropy; Iridescence; IridescenceIOR;
+    AlphaMode; AlphaCutoff; DoubleSided; Unlit;
+}
+
+SlotName :: struct {
+    Name: string;
+    Slot: Slot;
+}
+
+// Names in small letters, without '_', "TEX" at the start and "map" at the end.
+STANDARD_NAMES :: SlotName.[
+    .{"diffusecolor", .BaseColor}, .{"diffuse", .BaseColor}, .{"diffusefactor", .BaseWeight},
+    .{"emissivecolor", .Emissive}, .{"emissive", .Emissive}, .{"emissivefactor", .EmissiveWeight},
+    .{"ambientcolor", .Ambient}, .{"ambient", .Ambient}, .{"ambientfactor", .AmbientWeight},
+    .{"specularcolor", .Specular}, .{"specular", .Specular}, .{"specularfactor", .SpecularWeight},
+    .{"shininessexponent", .Shininess}, .{"shininess", .Shininess},
+    .{"transparentcolor", .TransparentColor}, .{"transparencyfactor", .Transparency}, .{"opacity", .Opacity},
+    .{"normal", .Normal}, .{"bump", .Bump}, .{"displacementcolor", .Displacement},
+    .{"reflectioncolor", .Reflection}, .{"reflection", .Reflection},
+];
+
+PHYSICAL_NAMES :: SlotName.[
+    .{"basecolor", .BaseColor}, .{"color", .BaseColor}, .{"base", .BaseWeight}, .{"baseweight", .BaseWeight},
+    .{"metalness", .Metallic}, .{"metallic", .Metallic}, .{"basemetalness", .Metallic},
+    .{"roughness", .Roughness}, .{"specularroughness", .Roughness}, .{"roughnessinv", .RoughnessInverted}, .{"glossiness", .Glossiness},
+    .{"normal", .Normal}, .{"norm", .Normal}, .{"normalcamera", .Normal}, .{"geometrynormal", .Normal}, .{"bump", .Bump},
+    .{"displacement", .Displacement}, .{"ao", .Occlusion}, .{"ambientocclusion", .Occlusion},
+    .{"emissioncolor", .Emissive}, .{"emitcolor", .Emissive}, .{"emissive", .Emissive},
+    .{"emission", .EmissiveWeight}, .{"emissiveintensity", .EmissiveWeight},
+    .{"opacity", .Opacity}, .{"cutout", .Opacity}, .{"alpha", .Opacity}, .{"geometryopacity", .Opacity},
+    .{"specularcolor", .SpecularTint}, .{"specularcolor", .SpecularTint}, .{"reflcolor", .SpecularTint},
+    .{"specular", .SpecularFactor}, .{"specularweight", .SpecularFactor}, .{"reflectivity", .SpecularFactor},
+    .{"specularior", .IOR}, .{"transior", .IOR}, .{"indexofrefraction", .IOR}, .{"dispersion", .Dispersion},
+    .{"coat", .Clearcoat}, .{"coatweight", .Clearcoat}, .{"coating", .Clearcoat}, .{"clearcoat", .Clearcoat},
+    .{"coatroughness", .ClearcoatRoughness}, .{"coatrough", .ClearcoatRoughness}, .{"clearcoatroughness", .ClearcoatRoughness},
+    .{"coatnormal", .ClearcoatNormal}, .{"coatbump", .ClearcoatNormal}, .{"clearcoatnormal", .ClearcoatNormal}, .{"geometrycoatnormal", .ClearcoatNormal},
+    .{"sheencolor", .Sheen}, .{"fuzzcolor", .Sheen}, .{"sheen", .SheenWeight}, .{"fuzzweight", .SheenWeight},
+    .{"sheenroughness", .SheenRoughness}, .{"sheenrough", .SheenRoughness}, .{"fuzzroughness", .SheenRoughness},
+    .{"transmission", .Transmission}, .{"transmissionweight", .Transmission}, .{"transparency", .Transmission},
+    .{"volumethickness", .Thickness}, .{"volumecolor", .Attenuation}, .{"volumedistance", .AttenuationDistance},
+    .{"specularanisotropy", .Anisotropy}, .{"specularroughnessanisotropy", .Anisotropy},
+    .{"thinfilm", .Iridescence}, .{"thinfilmweight", .Iridescence}, .{"thinfilmior", .IridescenceIOR},
+    .{"alphamode", .AlphaMode}, .{"alphacutoff", .AlphaCutoff}, .{"doublesided", .DoubleSided}, .{"unlit", .Unlit},
+];
+
+// Physical properties have a '|' in the name. The last word selects the slot.
+slotOf :: (name: string) -> Slot {
+    bar := Str.lastIndexOf(name, cast(u8) #char "|");
+    buffer: [48] u8;
+    n: s64 = 0;
+    for cast([] u8) name[bar + 1..<name.Count] {
+        if it == #char "_" || it == 32  continue;
+        if n == buffer.Count            return .None;
+        buffer[n] = ifx Str.isUpper(it) then it + 32 else it;
+        n += 1;
+    }
+    key := cast(string) buffer[0..<n];
+    if bar < 0 {
+        if key == "normalmap"  return .Normal;
+        for STANDARD_NAMES  if it.Name == key  return it.Slot;
+        return .None;
+    }
+    if Str.startsWith(key, "tex")  key = key[3..<key.Count];
+    key = Str.trimSuffix(key, "map");
+    for PHYSICAL_NAMES  if it.Name == key  return it.Slot;
+    return .None;
+}
+
+// The values that are more than one property in FBX.
+Values :: struct {
+    Base:           Vec3 = .{1, 1, 1};
+    BaseWeight:     f32 = 1;
+    Emissive:       Vec3;
+    EmissiveWeight: f32 = 1;
+    Ambient:        Vec3;
+    AmbientWeight:  f32 = 1;
+    Specular:       Vec3;
+    SpecularWeight: f32 = 1;
+    Sheen:          Vec3 = .{1, 1, 1};
+    SheenWeight:    f32;
+    Transparent:    Vec3;
+    Transparency:   f32 = 1;
+    Opacity:        f32 = 1;
+    HasOpacity:     bool;
+    Physical:       bool;
+    Inverted:       bool;
+}
+
+loadMaterial :: (f: *FBX, o: *FBXObject, m: *Material) {
+    m.Name = Str.clone(o.Name, f.L.A);
+    m.Shading = .Phong;
+    m.Metallic = 0;
+    v: Values;
+    readValues(o.Template, m, *v, false);
+    readValues(o.Props, m, *v, false);
+    // Three meanings are in use: the color with its factor 1, the factor with a white color, and Opacity.
+    transparency := (v.Transparent.X + v.Transparent.Y + v.Transparent.Z) / 3 * v.Transparency;
+    alpha := 1 - transparency;
+    if v.HasOpacity && (alpha <= 0.0 || alpha >= 1.0)  alpha = v.Opacity;
+    if m.Shininess > 0.0  m.Roughness = Math.sqrt(2.0 / (m.Shininess + 2.0));
+
+    p: Values;
+    readValues(o.Props, m, *p, true);
+    if p.Physical {
+        m.Shading = .Metallic;
+        if p.Inverted  m.Roughness = 1 - m.Roughness;
+        v.Base = p.Base;
+        v.BaseWeight = p.BaseWeight;
+        v.Emissive = p.Emissive;
+        v.EmissiveWeight = p.EmissiveWeight;
+        alpha = p.Opacity;
+        m.Sheen = p.Sheen * p.SheenWeight;
+    }
+    base := v.Base * v.BaseWeight;
+    m.BaseColor = .{base.X, base.Y, base.Z, Math.clamp(alpha, cast(f32) 0.0, cast(f32) 1.0)};
+    m.Emissive = v.Emissive * v.EmissiveWeight;
+    m.Ambient = v.Ambient * v.AmbientWeight;
+    m.Specular = v.Specular * v.SpecularWeight;
+
+    at := o.FirstSource;
+    for at >= 0 {
+        link := *f.Links[at];
+        at = link.NextSource;
+        source := *f.Objects[link.Source];
+        if source.Kind == "LayeredTexture" {
+            // The lowest layer.
+            warn(f.L, "FBX: only the first layer of the texture % is loaded", source.Name);
+            source = firstSource(f, source, "Texture");
+        }
+        if source == null || source.Kind != "Texture" || link.Property.Count == 0  continue;
+        slot := slotOf(link.Property);
+        if slot != .None  connectTexture(f, m, o.Index, slot, source);
+    }
+    if m.AlphaMode == .Opaque && (m.BaseColor.W < 1.0 || m.OpacityMap.Texture >= 0)  m.AlphaMode = .Blend;
+}
+
+readValues :: (props: *FBXNode, m: *Material, v: *Values, physical: bool) {
+    p := ifx props != null then props.First else null;
+    for p != null {
+        first := ifx p.Name == "P" then 4 else 3;
+        name := propText(p, 0);
+        if p.Props.Count > first && (Str.lastIndexOf(name, cast(u8) #char "|") >= 0) == physical {
+            slot := slotOf(name);
+            if slot != .None  readValue(p, first, m, v, slot);
+        }
+        p = p.Next;
+    }
+}
+
+readValue :: (p: *FBXNode, first: s64, m: *Material, v: *Values, slot: Slot) {
+    x := cast(f32) propReal(p, first);
+    many := p.Props.Count >= first + 3;
+    color := ifx many then Vec3.{x, cast(f32) propReal(p, first + 1), cast(f32) propReal(p, first + 2)} else Vec3.{x, x, x};
+    if slot == {
+        case .BaseColor;           if many { v.Base = color; v.Physical = true; }
+        case .BaseWeight;          v.BaseWeight = x;
+        case .Metallic;            m.Metallic = x; v.Physical = true;
+        case .Roughness;           m.Roughness = x; v.Physical = true;
+        case .Glossiness;          m.Roughness = 1 - x; v.Physical = true;
+        case .RoughnessInverted;   v.Inverted = x != 0.0;
+        case .Emissive;            if many  v.Emissive = color;
+        case .EmissiveWeight;      v.EmissiveWeight = x;
+        case .Ambient;             if many  v.Ambient = color;
+        case .AmbientWeight;       v.AmbientWeight = x;
+        case .Specular;            if many  v.Specular = color;
+        case .SpecularWeight;      v.SpecularWeight = x;
+        case .Shininess;           m.Shininess = x;
+        case .Opacity;             v.Opacity = (color.X + color.Y + color.Z) / 3; v.HasOpacity = true;
+        case .Transparency;        v.Transparency = x;
+        case .TransparentColor;    if many  v.Transparent = color;
+        case .SpecularFactor;      m.SpecularFactor = x;
+        case .SpecularTint;        if many  m.SpecularTint = color;
+        case .IOR;                 m.IOR = x;
+        case .Dispersion;          m.Dispersion = x;
+        case .Clearcoat;           m.Clearcoat = x;
+        case .ClearcoatRoughness;  m.ClearcoatRoughness = x;
+        case .Sheen;               if many  v.Sheen = color;
+        case .SheenWeight;         v.SheenWeight = x;
+        case .SheenRoughness;      m.SheenRoughness = x;
+        case .Transmission;        m.Transmission = x;
+        case .Thickness;           m.Thickness = x;
+        case .Attenuation;         if many  m.Attenuation = color;
+        case .AttenuationDistance; m.AttenuationDistance = x;
+        case .Anisotropy;          m.Anisotropy = x;
+        case .Iridescence;         m.Iridescence = x;
+        case .IridescenceIOR;      m.IridescenceIOR = x;
+        case .AlphaMode;           // 1 opaque, 2 mask, 3 blend
+            if x == 2.0       m.AlphaMode = .Mask;
+            else if x == 3.0  m.AlphaMode = .Blend;
+        case .AlphaCutoff;         m.AlphaCutoff = x;
+        case .DoubleSided;         m.DoubleSided = x != 0.0;
+        case .Unlit;               if x != 0.0  m.Shading = .Unlit;
+        case;
+    }
+}
+
+slotMap :: (m: *Material, slot: Slot) -> *TextureUse {
+    if slot == {
+        case .BaseColor, .BaseWeight;               return *m.BaseColorMap;
+        case .Metallic;                             return *m.MetallicMap;
+        case .Roughness, .Glossiness;               return *m.RoughnessMap;
+        case .Normal;                               return *m.NormalMap;
+        case .Bump;                                 return *m.BumpMap;
+        case .Displacement;                         return *m.DisplacementMap;
+        case .Occlusion;                            return *m.OcclusionMap;
+        case .Emissive, .EmissiveWeight;            return *m.EmissiveMap;
+        case .Opacity, .Transparency, .TransparentColor;  return *m.OpacityMap;
+        case .Ambient, .AmbientWeight;              return *m.AmbientMap;
+        case .Specular, .SpecularWeight;            return *m.SpecularMap;
+        case .Shininess;                            return *m.ShininessMap;
+        case .Reflection;                           return *m.ReflectionMap;
+        case .SpecularFactor;                       return *m.SpecularFactorMap;
+        case .SpecularTint;                         return *m.SpecularTintMap;
+        case .Clearcoat;                            return *m.ClearcoatMap;
+        case .ClearcoatRoughness;                   return *m.ClearcoatRoughnessMap;
+        case .ClearcoatNormal;                      return *m.ClearcoatNormalMap;
+        case .Sheen, .SheenWeight;                  return *m.SheenMap;
+        case .SheenRoughness;                       return *m.SheenRoughnessMap;
+        case .Transmission;                         return *m.TransmissionMap;
+        case .Thickness;                            return *m.ThicknessMap;
+        case .Anisotropy;                           return *m.AnisotropyMap;
+        case .Iridescence;                          return *m.IridescenceMap;
+        case;
+    }
+    return null;
+}
+
+// In FBX a texture replaces the value of its property, so the value becomes 1.
+connectTexture :: (f: *FBX, m: *Material, material: s32, slot: Slot, texture: *FBXObject) {
+    use := slotMap(m, slot);
+    // The color has priority over its factor.
+    if use == null || (use.Texture >= 0 && (slot == .BaseWeight || slot == .EmissiveWeight || slot == .AmbientWeight || slot == .SpecularWeight))  return;
+    use.* = .{ Texture = texture.Index };
+    ONE :: Vec3.{1, 1, 1};
+    if slot == {
+        case .BaseColor;           m.BaseColor = .{1, 1, 1, m.BaseColor.W};
+        case .Metallic;            m.Metallic = 1;
+        case .Roughness;           m.Roughness = 1;
+        case .Emissive;            m.Emissive = ONE;
+        case .Specular;            m.Specular = ONE;
+        case .Ambient;             m.Ambient = ONE;
+        case .SpecularTint;        m.SpecularTint = ONE;
+        case .Clearcoat;           m.Clearcoat = 1;
+        case .ClearcoatRoughness;  m.ClearcoatRoughness = 1;
+        case .Sheen;               m.Sheen = ONE;
+        case .SheenRoughness;      m.SheenRoughness = 1;
+        case .Transmission;        m.Transmission = 1;
+        case .Opacity, .Transparency, .TransparentColor;  m.BaseColor.W = 1;
+        case;
+    }
+
+    // The transform of the file goes from the texture to the UVs, with V up. The scene has its inverse with V down.
+    t := fbxVector(texture, "Translation", .{});
+    r := fbxVector(texture, "Rotation", .{}).Z * Math.DEG_TO_RAD;
+    s := fbxVector(texture, "Scaling", .{1, 1, 1});
+    if s.X == 0.0  s.X = 1;
+    if s.Y == 0.0  s.Y = 1;
+    if t.X != 0.0 || t.Y != 0.0 || r != 0.0 || s.X != 1.0 || s.Y != 1.0 {
+        rotationPivot := fbxVector(texture, "TextureRotationPivot", .{});
+        scalePivot := fbxVector(texture, "TextureScalingPivot", .{});
+        c := Math.cos(r);
+        n := Math.sin(r);
+        // The inverse at a point: scalePivot + (R^-1 * (p - t - rotationPivot) + rotationPivot - scalePivot) / s.
+        // For p = (0, 1), the top left corner.
+        x := -t.X - rotationPivot.X;
+        y := 1.0 - t.Y - rotationPivot.Y;
+        u := scalePivot.X + (c * x + n * y + rotationPivot.X - scalePivot.X) / s.X;
+        w := scalePivot.Y + (c * y - n * x + rotationPivot.Y - scalePivot.Y) / s.Y;
+        use.Offset = .{cast(f32) u, cast(f32) (1.0 - w)};
+        use.Rotation = cast(f32) -r;
+        use.UVScale = .{cast(f32) (1.0 / s.X), cast(f32) (1.0 / s.Y)};
+    }
+    name := fbxText(texture, "UVSet");
+    if name.Count > 0  arrayAdd(*f.UVNames, .{ Use = use, Material = material, Name = name });
+}
+
+addTexture :: (f: *FBX, o: *FBXObject) -> s32 {
+    l := f.L;
+    t := Texture.{ Name = Str.clone(o.Name, l.A) };
+    t.WrapU = ifx fbxInt(o, "WrapModeU", 0) == 1 then Wrap.Clamp else Wrap.Repeat;
+    t.WrapV = ifx fbxInt(o, "WrapModeV", 0) == 1 then Wrap.Clamp else Wrap.Repeat;
+
+    video := firstSource(f, o, "Video");
+    relative := childText(o.Node, "RelativeFilename");
+    full := childText(o.Node, "FileName");
+    content: [] u8;
+    if video != null {
+        if relative.Count == 0  relative = childText(video.Node, "RelativeFilename");
+        if full.Count == 0      full = childText(video.Node, "FileName");
+        if full.Count == 0      full = childText(video.Node, "Filename");
+        content = videoContent(l, child(video.Node, "Content"));
+    }
+    path := normalizePath(ifx relative.Count > 0 then relative else full, l.A);
+    if path.Count > 0 || content.Count > 0  t.Image = addImage(f, path, normalizePath(full, l.Scratch), content, o.Name);
+    arrayAdd(*f.Textures, t);
+    return cast(s32) (f.Textures.Count - 1);
+}
+
+addImage :: (f: *FBX, path: string, full: string, content: [] u8, name: string) -> s32 {
+    l := f.L;
+    for * f.Images  if path.Count > 0 && it.Path == path  return cast(s32) itIndex;
+    image := ImageFile.{ Name = Str.clone(name, l.A), Path = path };
+    if content.Count > 0 {
+        image.Data = copyItems(content, l.A);
+    } else if !l.Options.SkipImageFiles {
+        // The file can have moved with the model: also try the full path, and the name next to the model.
+        paths := string.[path, full, path[Str.lastIndexOf(path, cast(u8) #char "/") + 1..<path.Count]];
+        ok := false;
+        for paths {
+            if ok || it.Count == 0 || l.Options.Reader == null  continue;
+            image.Data, ok = l.Options.Reader(it, l.A, l.Options.ReaderUser);
+        }
+        if !ok  warn(l, ifx l.Options.Reader == null then "not loaded: %" else "cannot read %", path);
+    }
+    arrayAdd(*f.Images, image);
+    return cast(s32) (f.Images.Count - 1);
+}
+
+// The bytes of an embedded file. Text files have base64 in one or more strings.
+videoContent :: (l: *Loader, node: *FBXNode) -> [] u8 {
+    if node == null || node.Props.Count == 0  return .{};
+    if node.Props[0].Kind == .Array           return cast([] u8) node.Props[0].Text;
+    if node.Props[0].Kind != .String          return .{};
+    if node.Props[0].ElementType == #char "R" || node.Props[0].ElementType == #char "S"  return cast([] u8) node.Props[0].Text;
+    parts := newArray(node.Props.Count, string, l.Scratch);
+    for * node.Props  parts[itIndex] = it.Text;
+    data, ok := decodeBase64(Str.join(parts, "", l.Scratch), l.Scratch);
+    return ifx ok then data else .{};
+}

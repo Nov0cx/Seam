@@ -1,0 +1,188 @@
+// Model: pose.sm (zlib license, see LICENSE-ZLIB).
+//
+// Node matrices, animation sampling and skinning matrices.
+//
+//     pose := Model.restPose(*scene);
+//     Model.sampleAnimation(*scene, *scene.Animations[0], time, pose);
+//     world := Model.worldMatrices(*scene, pose);
+//     joints := Model.skinMatrices(*scene.Skins[0], world);     // position = sum(weight * joints[joint] * p)
+
+matrixOf :: (t: Transform) -> Mat4 {
+    q := t.Rotation;
+    x2 := q.X + q.X;
+    y2 := q.Y + q.Y;
+    z2 := q.Z + q.Z;
+    qXX := q.X * x2;
+    qYY := q.Y * y2;
+    qZZ := q.Z * z2;
+    qXY := q.X * y2;
+    qXZ := q.X * z2;
+    qYZ := q.Y * z2;
+    qWX := q.W * x2;
+    qWY := q.W * y2;
+    qWZ := q.W * z2;
+    s := t.Scale;
+    p := t.Translation;
+    return .{ Cols = .[
+        .{(1 - qYY - qZZ) * s.X, (qXY + qWZ) * s.X, (qXZ - qWY) * s.X, 0},
+        .{(qXY - qWZ) * s.Y, (1 - qXX - qZZ) * s.Y, (qYZ + qWX) * s.Y, 0},
+        .{(qXZ + qWY) * s.Z, (qYZ - qWX) * s.Z, (1 - qXX - qYY) * s.Z, 0},
+        .{p.X, p.Y, p.Z, 1},
+    ] };
+}
+
+transformOf :: (node: *Node) -> Transform {
+    return .{ Translation = node.Translation, Rotation = node.Rotation, Scale = node.Scale };
+}
+
+localMatrix :: (node: *Node) -> Mat4 {
+    return ifx node.HasMatrix then node.Matrix else matrixOf(transformOf(node));
+}
+
+// The transforms of all nodes without an animation.
+restPose :: (scene: *Scene, allocator := context.Allocator) -> [] Transform {
+    pose := newArray(scene.Nodes.Count, Transform, allocator);
+    for * scene.Nodes  pose[itIndex] = transformOf(it);
+    return pose;
+}
+
+// The matrix from each node to the scene. pose has a transform for each node; empty: the rest pose.
+worldMatrices :: (scene: *Scene, pose: [] Transform = .{}, allocator := context.Allocator) -> [] Mat4 {
+    world := newArray(scene.Nodes.Count, Mat4, allocator);
+    states := newArray(scene.Nodes.Count, WorldState, allocator);
+    defer free(states.Data, states.Count * sizeOf(WorldState), allocator);
+    for i: 0..<scene.Nodes.Count  worldMatrix(scene, pose, world, states, i);
+    return world;
+}
+
+// The matrix for each joint of a skin: from the space of the mesh to the scene.
+skinMatrices :: (skin: *Skin, world: [] Mat4, allocator := context.Allocator) -> [] Mat4 {
+    r := newArray(skin.Joints.Count, Mat4, allocator);
+    for skin.Joints  r[itIndex] = world[it] * skin.InverseBinds[itIndex];
+    return r;
+}
+
+// Writes the transforms of the animated nodes at time (seconds) to pose. Times before the first and after
+// the last key give those keys. Weights of morph targets are not in a pose: use sampleChannel.
+sampleAnimation :: (scene: *Scene, animation: *Animation, time: f32, pose: [] Transform) {
+    assert(pose.Count == scene.Nodes.Count, "Model.sampleAnimation: the pose needs a transform for each node");
+    for * animation.Channels {
+        if it.Path == .Weights  continue;
+        v: [4] f32;
+        sampleChannel(it, time, v[0..<it.Components]);
+        t := *pose[it.Node];
+        if it.Path == .Translation    t.Translation = .{v[0], v[1], v[2]};
+        else if it.Path == .Rotation  t.Rotation = .{v[0], v[1], v[2], v[3]};
+        else                          t.Scale = .{v[0], v[1], v[2]};
+    }
+}
+
+// Writes Components floats: the value of the channel at time.
+sampleChannel :: (c: *Channel, time: f32, out: [] f32) {
+    n := cast(s64) c.Components;
+    count := c.Times.Count;
+    if count == 0  return;
+    cubic := c.Interpolation == .CubicSpline;
+    stride := ifx cubic then n * 3 else n;
+    first := ifx cubic then n else 0;  // the value comes after the in-tangent
+
+    // The last key that is not after time.
+    low: s64 = 0;
+    high := count;
+    for low < high {
+        middle := (low + high) / 2;
+        if c.Times[middle] <= time  low = middle + 1;
+        else                        high = middle;
+    }
+    key := Math.max(low - 1, 0);
+    a := c.Values.Data + key * stride + first;
+    if low == 0 || low == count || c.Interpolation == .Step {
+        for i: 0..<n  out[i] = a[i];
+        return;
+    }
+    b := c.Values.Data + (key + 1) * stride + first;
+    length := c.Times[key + 1] - c.Times[key];
+    t := (time - c.Times[key]) / length;
+
+    if cubic {
+        t2 := t * t;
+        t3 := t2 * t;
+        for i: 0..<n {
+            outTangent := a[i + n] * length;
+            inTangent := b[i - n] * length;
+            out[i] = (2 * t3 - 3 * t2 + 1) * a[i] + (t3 - 2 * t2 + t) * outTangent + (3 * t2 - 2 * t3) * b[i] + (t3 - t2) * inTangent;
+        }
+        if c.Path == .Rotation  storeQuat(out, Math.normalize(Quat.{out[0], out[1], out[2], out[3]}));
+        return;
+    }
+    if c.Path == .Rotation {
+        storeQuat(out, Math.slerp(Quat.{a[0], a[1], a[2], a[3]}, Quat.{b[0], b[1], b[2], b[3]}, t));
+        return;
+    }
+    for i: 0..<n  out[i] = a[i] + (b[i] - a[i]) * t;
+}
+
+// Splits a matrix into a transform. exact is false when the matrix has a shear or a perspective.
+decompose :: (m: Mat4) -> transform: Transform, exact: bool {
+    x := Vec3.{m.Cols[0].X, m.Cols[0].Y, m.Cols[0].Z};
+    y := Vec3.{m.Cols[1].X, m.Cols[1].Y, m.Cols[1].Z};
+    z := Vec3.{m.Cols[2].X, m.Cols[2].Y, m.Cols[2].Z};
+    scale := Vec3.{Math.length(x), Math.length(y), Math.length(z)};
+    if Math.dot(Math.cross(x, y), z) < 0.0  scale.X = -scale.X;
+    if scale.X != 0.0  x /= scale.X;
+    if scale.Y != 0.0  y /= scale.Y;
+    if scale.Z != 0.0  z /= scale.Z;
+    // An axis with a scale of 0 has no direction in the matrix.
+    if scale.X == 0.0 && scale.Y != 0.0 && scale.Z != 0.0  x = Math.cross(y, z);
+    if scale.Y == 0.0 && scale.X != 0.0 && scale.Z != 0.0  y = Math.cross(z, x);
+    if scale.Z == 0.0 && scale.X != 0.0 && scale.Y != 0.0  z = Math.cross(x, y);
+    LIMIT :: 1.0e-4;
+    exact := Math.abs(Math.dot(x, y)) < LIMIT && Math.abs(Math.dot(y, z)) < LIMIT && Math.abs(Math.dot(x, z)) < LIMIT &&
+             m.Cols[0].W == 0.0 && m.Cols[1].W == 0.0 && m.Cols[2].W == 0.0 && m.Cols[3].W == 1.0;
+    p := Vec3.{m.Cols[3].X, m.Cols[3].Y, m.Cols[3].Z};
+    return .{ Translation = p, Rotation = Math.normalize(Math.quatFromMat3(.{ Cols = .[x, y, z] })), Scale = scale }, exact;
+}
+
+#scope_file
+
+storeQuat :: (out: [] f32, q: Quat) {
+    out[0] = q.X;
+    out[1] = q.Y;
+    out[2] = q.Z;
+    out[3] = q.W;
+}
+
+// What the children of a node need for the scale modes.
+WorldState :: struct {
+    Done:        bool;
+    Unscaled:    Mat4;  // the world matrix without the scale of the node
+    Scale:       Vec3;  // the scale of the node, with the parent scales that it takes
+    ParentScale: Vec3;
+}
+
+multiply :: (a: Vec3, b: Vec3) -> Vec3 { return .{a.X * b.X, a.Y * b.Y, a.Z * b.Z}; }
+
+worldMatrix :: (scene: *Scene, pose: [] Transform, world: [] Mat4, states: [] WorldState, index: s64) {
+    state := *states[index];
+    if state.Done  return;
+    state.Done = true;
+    node := *scene.Nodes[index];
+    t := ifx pose.Count > 0 then pose[index] else transformOf(node);
+    parentMatrix := Math.MAT4_IDENTITY;
+    state.ParentScale = .{1, 1, 1};
+    if node.Parent >= 0 {
+        worldMatrix(scene, pose, world, states, node.Parent);
+        parentMatrix = world[node.Parent];
+        parent := *states[node.Parent];
+        if node.ScaleMode != .Matrix {
+            state.ParentScale = ifx node.ScaleMode == .Componentwise then parent.Scale else parent.ParentScale;
+            t.Scale = multiply(t.Scale, state.ParentScale);
+            t.Translation = multiply(t.Translation, parent.Scale);
+            parentMatrix = parent.Unscaled;
+        }
+    }
+    state.Scale = t.Scale;
+    world[index] = parentMatrix * (ifx node.HasMatrix then node.Matrix else matrixOf(t));
+    t.Scale = .{1, 1, 1};
+    state.Unscaled = parentMatrix * matrixOf(t);
+}
