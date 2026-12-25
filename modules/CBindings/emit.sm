@@ -1,11 +1,12 @@
 // CBindings emitter: generates Seam source and platform dispatchers (zlib license, see LICENSE-ZLIB).
 
 EmitContext :: struct {
-    Unit:      *Unit;
-    Opts:      EmitOptions;
-    NameMap:   *HMap.Map(string, string); // CName -> current Seam Name for types
-    LibConst:  string;
-    B:         *StringBuilder;
+    Unit:            *Unit;
+    Opts:            EmitOptions;
+    NameMap:         *HMap.Map(string, string); // CName -> current Seam Name for types
+    SkippedTypedefs: *HMap.Map(string, *CType); // CName -> underlying CType for skipped typedefs
+    LibConst:        string;
+    B:               *StringBuilder;
 }
 
 emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> string {
@@ -13,8 +14,14 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     builderInit(*b, 8192, allocator);
 
     nameMap := HMap.create(string, string, 128, TEMP);
+    skippedTypedefs := HMap.create(string, *CType, 128, TEMP);
     for decl: u.Decls {
-        if decl.Skip  continue;
+        if decl.Skip {
+            if decl.Kind == .Typedef && decl.CName.Count > 0 && decl.Type != null {
+                _ = HMap.set(skippedTypedefs, decl.CName, decl.Type);
+            }
+            continue;
+        }
         if decl.Kind == .Struct || decl.Kind == .Union || decl.Kind == .Enum || decl.Kind == .Typedef {
             if decl.CName.Count > 0  _ = HMap.set(nameMap, decl.CName, decl.Name);
         }
@@ -28,11 +35,12 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     }
 
     ctx := EmitContext.{
-        Unit     = u,
-        Opts     = opts,
-        NameMap  = nameMap,
-        LibConst = libConst,
-        B        = *b,
+        Unit            = u,
+        Opts            = opts,
+        NameMap         = nameMap,
+        SkippedTypedefs = skippedTypedefs,
+        LibConst        = libConst,
+        B               = *b,
     };
 
     if opts.HeaderComment.Count > 0 {
@@ -280,8 +288,13 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
             builderAppend(ctx.B, " #c_call");
         case .Named;
             mapped, ok := HMap.get(ctx.NameMap, t.Name);
-            if ok  builderAppend(ctx.B, sanitizeIdent(mapped));
-            else   builderAppend(ctx.B, sanitizeIdent(t.Name));
+            if ok {
+                builderAppend(ctx.B, sanitizeIdent(mapped));
+            } else {
+                resolved := resolveSkippedTypedef(ctx, t.Name);
+                if resolved != null  emitType(ctx, resolved, indent);
+                else                 builderAppend(ctx.B, sanitizeIdent(t.Name));
+            }
         case .InlineStruct;
             builderAppend(ctx.B, "struct #c_layout {\n");
             emitFields(ctx, t.Fields, tprint("%    ", indent));
@@ -293,6 +306,18 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
         case .InlineEnum;
             builderAppend(ctx.B, "s32");
     }
+}
+
+resolveSkippedTypedef :: (ctx: *EmitContext, name: string) -> *CType {
+    curName := name;
+    for _: 0..<16 {
+        t, ok := HMap.get(ctx.SkippedTypedefs, curName);
+        if !ok || t == null  return null;
+        if t.Kind != .Named  return t;
+        if HMap.contains(ctx.NameMap, t.Name)  return t;
+        curName = t.Name;
+    }
+    return null;
 }
 
 // Emits a single dispatcher `.sm` file that loads per-OS generated binding files via `#if OS`.

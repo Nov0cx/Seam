@@ -31,6 +31,29 @@ typedef struct demo_record {
 } demo_record;
 END;
 
+// Real SDK header test: includes real OS/C standard headers (<stdint.h>, <stddef.h>, <time.h>)
+// and is preprocessed with `clang -E` (`PreprocessWithClang = true`), filtered with `FromHeaders`,
+// and layout-verified by `clang`.
+SDK_HEADER :: #string END
+#include <stdint.h>
+#include <stddef.h>
+#include <time.h>
+
+struct sdk_event {
+    size_t   id;
+    time_t   when;
+    long     code;
+    uint16_t flags;
+    uint8_t  priority;
+};
+
+typedef struct sdk_packet {
+    uint32_t         magic;
+    struct sdk_event event;
+    int32_t          status;
+} sdk_packet;
+END;
+
 toSlash :: (s: string) -> string #compile_time {
     b: StringBuilder;
     builderInit(*b, s.Count, TEMP);
@@ -127,11 +150,73 @@ END, genDir), w);
     compilerEndIntercept(w);
     print("consumer failed: %\n", failed);
 
+    // 2. Test PreprocessWithClang = true on a real header that includes OS/C SDK headers (<time.h>, <stddef.h>, <stdint.h>).
+    sdkHdrPath := tprint("%/sdk_test.h", genDir);
+    sdkWErr := OSFS.writeEntireFile(sdkHdrPath, cast([] u8) SDK_HEADER);
+    assert(sdkWErr == .None, "failed to write sdk_test.h");
+
+    sdkSpec := CB.BindingSpec.{
+        Header          = sdkHdrPath,
+        OutDir          = genDir,
+        BaseName        = "sdk",
+        Parse           = .{
+            PreprocessWithClang = true,
+            FromHeaders         = string.["sdk_test.h"],
+        },
+        StripPrefixes   = string.["sdk_"],
+        SeamNaming      = true,
+        Emit            = .{ VerifyLayouts = true },
+        WriteDispatcher = false,
+    };
+
+    sdkOk := CB.generateBindings(sdkSpec);
+    print("clang -E generated: %\n", sdkOk);
+    assert(sdkOk, "CB.generateBindings with PreprocessWithClang failed");
+
+    sdkOutFile := tprint("%/%", genDir, CB.platformFileName("sdk", CB.HOST_TARGET.OS, TEMP));
+    sdkBytes, sdkRErr := OSFS.readEntireFile(sdkOutFile, TEMP);
+    assert(sdkRErr == .None, "could not read generated sdk binding");
+    sdkText := cast(string) sdkBytes;
+    print("sdk has Event assert: %\n", Str.contains(sdkText, "#assert sizeOf(Event) == "));
+    print("sdk has Packet assert: %\n", Str.contains(sdkText, "#assert sizeOf(Packet) == "));
+
+    // Compile a child workspace that loads the clang -E + layout-verified SDK bindings.
+    w2 := compilerCreateWorkspace("cb_sdk_consumer");
+    w2Opts := getBuildOptions(w2);
+    w2Opts.OutputType = .NoOutput;
+    setBuildOptions(w2Opts, w2);
+
+    compilerBeginIntercept(w2);
+    addBuildString(tprint(#string END
+#import "Core";
+#load "%";
+
+main :: () {
+    ev := Event.{ Id = 1, When = 12345, Code = 7, Flags = 2, Priority = 1 };
+    pkt := Packet.{ Magic = 0xCAFE, Event = ev, Status = 0 };
+    _ = pkt;
+}
+END, sdkOutFile), w2);
+
+    sdkFailed := false;
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete {
+            sdkFailed = (cast(*MessageComplete) msg).Failed;
+            break;
+        }
+    }
+    compilerEndIntercept(w2);
+    print("sdk consumer failed: %\n", sdkFailed);
+
     // Cleanup.
     _ = OSFS.remove(hdrPath);
     _ = OSFS.remove(tprint("%/demo.sm", genDir));
     _ = OSFS.remove(tprint("%/demo_windows.sm", genDir));
     _ = OSFS.remove(tprint("%/demo_linux.sm", genDir));
+    _ = OSFS.remove(sdkHdrPath);
+    _ = OSFS.remove(sdkOutFile);
     _ = OSFS.remove(genDir);
 }
 
@@ -143,4 +228,8 @@ has sizeOf assert: true
 has offsetOf Timestamp: true
 has offsetOf Value: true
 consumer failed: false
+clang -E generated: true
+sdk has Event assert: true
+sdk has Packet assert: true
+sdk consumer failed: false
 */

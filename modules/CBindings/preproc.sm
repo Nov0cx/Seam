@@ -195,9 +195,14 @@ preprocProcess :: (pp: *Preprocessor, source: string, file: string) {
         active := isCondActive(conds);
 
         if lineToks[0].Kind == .Hash {
-            // Handle `# <line> "<file>"` line markers from `clang -E`.
+            // Handle `# <line> "<file>"` and `#line <line> "<file>"` markers from `clang -E`.
             if lineToks.Count >= 3 && lineToks[1].Kind == .IntLit && lineToks[2].Kind == .StringLit && lineToks[2].Text.Count >= 2 {
-                file = lineToks[2].Text[1..<lineToks[2].Text.Count - 1];
+                file = normalizeLineMarkerPath(lineToks[2].Text[1..<lineToks[2].Text.Count - 1], pp.Alloc);
+                continue;
+            }
+            if lineToks.Count >= 4 && lineToks[1].Kind == .Ident && lineToks[1].Text == "line" &&
+               lineToks[2].Kind == .IntLit && lineToks[3].Kind == .StringLit && lineToks[3].Text.Count >= 2 {
+                file = normalizeLineMarkerPath(lineToks[3].Text[1..<lineToks[3].Text.Count - 1], pp.Alloc);
                 continue;
             }
             handleDirective(pp, lineToks, file, *conds, active);
@@ -220,6 +225,25 @@ isCondActive :: (conds: [..] CondFrame) -> bool {
     if conds.Count == 0  return true;
     top := conds[conds.Count - 1];
     return top.ParentActive && top.BranchActive;
+}
+
+normalizeLineMarkerPath :: (raw: string, allocator: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, raw.Count, allocator);
+    i: s64 = 0;
+    for i < raw.Count {
+        if raw[i] == #char "\\" && i + 1 < raw.Count && raw[i + 1] == #char "\\" {
+            builderAppendByte(*b, #char "/");
+            i += 2;
+        } else if raw[i] == #char "\\" {
+            builderAppendByte(*b, #char "/");
+            i += 1;
+        } else {
+            builderAppendByte(*b, raw[i]);
+            i += 1;
+        }
+    }
+    return builderStringView(*b);
 }
 
 handleDirective :: (pp: *Preprocessor, line: [] Token, file: string, conds: *[..] CondFrame, active: bool) {

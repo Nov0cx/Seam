@@ -613,7 +613,7 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 
 ## Stage F (phase 7): Ecosystem
 
-- [ ] C header parser: `CBindings` standard module (`modules/CBindings/`, zlib) with layout asserts
+- [x] C header parser: `CBindings` standard module (`modules/CBindings/`, zlib) with layout asserts
   - [x] Core IR (`ir.sm`): `Unit`, `Decl` (struct, union, enum, typedef, proc, constant, var), `CType`, `Field`, `EnumItem`, `Param`, `Target`, `ParseOptions`, `EmitOptions`
   - [x] C11 lexer and preprocessor (`lexer.sm`, `preproc.sm`): comments, line splicing, `#define` (object and function-like macros), `#undef`, `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`, `#include` with built-in standard C header stubs (`stdint.h`, `stddef.h`, `stdbool.h`, `stdarg.h`), `#pragma pack`, macro constant capture
   - [x] C declaration parser (`parser.sm`): primitives, qualifiers, pointers, arrays, `#c_layout` structs and unions, anonymous aggregates, `#bits N` bitfields, enums with constant expressions, typedefs, function prototypes, `#c_variadic`, `#c_call` function pointers, `__declspec` and `__attribute__`
@@ -623,7 +623,7 @@ Long term (after stage E, toward replacing LLVM as the only backend):
   - [x] Optional `PreprocessWithClang` backend in `Build.sm` / generator mode (`verify.sm`: runs `clang -E` for headers that include heavy OS SDK headers)
   - [x] C compiler layout oracle (`verify.sm`): emits a C probe (`sizeof`/`offsetof` for every non-bitfield field), runs the target C compiler (`clang`), and attaches ground-truth `StructLayout` data to `Unit` before emission
   - [x] `Build.sm` integration (`build.sm`, like `Testing`): `BindingSpec`, `generateBindings`, `bindingsUpToDate`, writing per-OS files and one `#if OS` dispatcher file when the build script chooses
-  - [ ] Tests (`tests/run/c_bindings.sm` and `tests/build/c_bindings_build.sm` done; real-header integration tests on Windows and Linux remain open)
+  - [x] Tests (`tests/run/c_bindings.sm` and `tests/build/c_bindings_build.sm`, including `PreprocessWithClang` + layout-verified real C SDK headers on Windows and Linux)
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support (RAD plugin as well)
