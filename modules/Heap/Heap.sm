@@ -3,7 +3,8 @@
 // Each thread has its own heap. A heap gets 4 MiB segments from the OS; a segment has 64 slices of
 // 64 KiB. Slice 0 holds the segment header. A page is a run of slices with blocks of one size class:
 // 1 slice for blocks up to 8 KiB, 16 slices for blocks up to 128 KiB. A larger block has a segment of
-// its own (a large segment), directly from OSMemory.
+// its own (a large segment), directly from OSMemory. An aligned block has its size rounded up to the
+// alignment: the block size of its class is then a multiple of the alignment, and pages start at 64 KiB.
 // On Windows, a page commits its bytes in steps (from 16 KiB) when it gives out blocks that were never
 // given out. On Linux, a segment is committed as a whole.
 //
@@ -81,11 +82,11 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
 heapFreeBlock :: (memory: *void) {
     #if CHECKS { checkPointer(memory); }
     segment := segmentOf(memory);
-    heap := atomicLoad(*segment.OwnerHeap, .Relaxed);
+    heap := segment.Heap;
     if #likely heap == currentHeap {
         page := pageOf(segment, memory);
         block := cast(*FreeNode) memory;
-        #if CHECKS { checkFree(page, block, memory, true); }
+        #if CHECKS { checkFree(page, block, true); }
         freeLocal(heap, page, block);
         return;
     }
@@ -97,18 +98,16 @@ heapFreeBlock :: (memory: *void) {
 heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
     #if CHECKS { checkResize(memory); }
     segment := segmentOf(memory);
+    isAligned := cast(u64) memory & cast(u64) (alignment - 1) == 0;
+    fits: bool;
     if segment.Kind == .Large {
-        if largeResizeInPlace(segment, memory, size)  {
-            if size > oldSize  zeroBytes(cast(*u8) memory + oldSize, size - oldSize);
-            return memory;
-        }
+        fits = isAligned && largeResizeInPlace(segment, memory, size);
     } else {
-        page := pageOf(segment, memory);
-        offset := cast(s64) (cast(u64) memory - cast(u64) blockStart(page, memory));
-        if offset + size <= page.BlockSize && (cast(u64) memory & cast(u64) (alignment - 1)) == 0 {
-            if size > oldSize  zeroBytes(cast(*u8) memory + oldSize, size - oldSize);
-            return memory;
-        }
+        fits = isAligned && size <= pageOf(segment, memory).BlockSize;
+    }
+    if fits {
+        if size > oldSize  zeroBytes(cast(*u8) memory + oldSize, size - oldSize);
+        return memory;
     }
     keep := ifx oldSize < size then oldSize else size;
     p := ifx size <= FAST_MAX then heapAllocateBlock(size, alignment) else allocateSlow(size, alignment, keep);
@@ -188,17 +187,16 @@ zeroSmall :: (p: *void, size: s64) #force_inline {
     }
 }
 
-// The value of HeapSegment.OwnerHeap that no heap has.
+// The value of HeapSegment.Heap for a large segment: no heap has it.
 notOwned :: () -> *ThreadHeap #force_inline {
     return cast(*ThreadHeap) cast(u64) 1;
 }
 
 // The first skip bytes of the block can have any value: the caller writes them.
 allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
-    padding := ifx alignment > HEAP_MIN_ALIGN then alignment - HEAP_MIN_ALIGN else 0;
-    // An aligned address is inside the block also for size 0.
-    need := (ifx size > 0 then size else 1) + padding;
-    if #unlikely need > HEAP_MEDIUM_MAX  return largeAllocate(size, alignment, skip);
+    need := ifx size > 0 then size else 1;
+    if alignment > HEAP_MIN_ALIGN  need = cast(s64) alignForward(cast(u64) need, cast(u64) alignment);
+    if #unlikely need > HEAP_MEDIUM_MAX || alignment > HEAP_SLICE_SIZE  return largeAllocate(size, alignment, skip);
     heap := currentHeap;
     if #unlikely heap == null {
         if heapExited  return lateAllocate(size, alignment);
@@ -226,34 +224,21 @@ allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
     }
     page.Used += 1;
     #if CHECKS { (cast(*FreeNode) block).Check = 0; }
-    p := block;
-    if padding > 0 {
-        p = cast(*u8) alignForward(cast(u64) block, cast(u64) alignment);
-        if !page.HasAligned {
-            atomicStore(*page.HasAligned, true, .Relaxed);
-            atomicStore(*segmentOf(page).OwnerHeap, notOwned(), .Relaxed);
-        }
-    }
-    if zero  zeroBytes(p + skip, size - skip);
-    return p;
+    if zero  zeroBytes(block + skip, size - skip);
+    return block;
 }
 
-// A large block, a block in a segment with aligned blocks, or a block of another thread.
+// A large block or a block of another thread.
 freeSlow :: (segment: *HeapSegment, memory: *void) #cold {
     if #unlikely segment.Kind == .Large {
         heap := currentHeap;
         if heap == null || !cacheLarge(heap, segment)  releaseLarge(segment);
         return;
     }
-    heap := segment.Heap;
     page := pageOf(segment, memory);
-    block := cast(*FreeNode) blockStart(page, memory);
-    #if CHECKS { checkFree(page, block, memory, heap == currentHeap); }
-    if #likely heap == currentHeap {
-        freeLocal(heap, page, block);
-        return;
-    }
-    remoteFree(heap, page, block);
+    block := cast(*FreeNode) memory;
+    #if CHECKS { checkFree(page, block, false); }
+    remoteFree(segment.Heap, page, block);
 }
 
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
@@ -282,7 +267,6 @@ HeapPage :: struct {
     Slices:     s32;            // 0 when the page is not in use
     InList:     bool;           // in the page list of its size class
     BumpZero:   bool;           // the bytes from Bump to BumpEnd are zero
-    HasAligned: bool;           // a block can start before the address that was given out
     FlagOwned:  bool;           // QUEUED of ThreadFree is set and the page is not on RemotePages
     ThreadFree: u64;            // blocks that other threads freed, with QUEUED in bit 0
     NextRemote: *HeapPage;      // in RemotePages of the heap
@@ -292,8 +276,7 @@ HeapPage :: struct {
 HeapSegment :: struct {
     Kind:        SegmentKind;
     BlockOffset: u32;           // large segment: the offset of the block
-    Heap:        *ThreadHeap;
-    OwnerHeap:   *ThreadHeap;   // Heap, or notOwned for a large segment or one with aligned blocks
+    Heap:        *ThreadHeap;   // notOwned for a large segment
     ReserveBase: *void;         // the range from OSMemory.reserve
     ReserveSize: u64;
     Committed:   u64;           // large segment: committed bytes from the segment start
@@ -578,12 +561,12 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
         }
     }
 
-    // memory is in block, a block of page. Only the owner of the page reads Used; the other fields
+    // block is in the slices of page. Only the owner of the page reads Used; the other fields
     // do not change while a block of the page is in use.
-    checkFree :: (page: *HeapPage, block: *FreeNode, memory: *void, local: bool) {
+    checkFree :: (page: *HeapPage, block: *FreeNode, local: bool) {
         if page.Slices == 0  heapCheckFailed("free of a block that is not in use");
-        offset := cast(s64) (cast(u64) memory - cast(u64) page.Start);
-        if cast(*u8) memory >= page.BumpEnd || (!atomicLoad(*page.HasAligned, .Relaxed) && offset % page.BlockSize != 0) {
+        offset := cast(s64) (cast(u64) block - cast(u64) page.Start);
+        if cast(*u8) block >= page.BumpEnd || offset % page.BlockSize != 0 {
             heapCheckFailed(NOT_GIVEN_OUT);
         }
         if block.Check == freeCheck(block)  heapCheckFailed("double free");
@@ -596,7 +579,7 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
         segment := segmentOf(memory);
         if segment.Kind != .Pages  return;
         page := pageOf(segment, memory);
-        block := cast(*FreeNode) blockStart(page, memory);
+        block := cast(*FreeNode) memory;
         if page.Slices == 0 || block.Check == freeCheck(block)  heapCheckFailed("resize of a block that is not in use");
     }
 
@@ -915,7 +898,6 @@ newSegment :: (heap: *ThreadHeap) -> *HeapSegment {
     }
     segment.Kind = .Pages;
     segment.Heap = heap;
-    segment.OwnerHeap = heap;
     segment.ReserveBase = base;
     segment.ReserveSize = reserveSize;
     segment.FreeSlices = PAGE_SLICES;
@@ -946,7 +928,7 @@ largeAllocate :: (size: s64, alignment: s64, skip: s64) -> *void {
     }
     segment.Kind = .Large;
     segment.BlockOffset = cast(u32) offset;
-    segment.OwnerHeap = notOwned();
+    segment.Heap = notOwned();
     segment.ReserveBase = base;
     segment.ReserveSize = reserveSize;
     segment.Committed = used;
@@ -1074,13 +1056,6 @@ segmentOf :: (memory: *void) -> *HeapSegment {
 pageOf :: (segment: *HeapSegment, memory: *void) -> *HeapPage {
     slice := (cast(u64) memory - cast(u64) segment) / HEAP_SLICE_SIZE;
     return *segment.Pages[segment.SliceStart[slice]];
-}
-
-// The start of the block that holds memory. Other threads call it for a free.
-blockStart :: (page: *HeapPage, memory: *void) -> *u8 {
-    if #likely !atomicLoad(*page.HasAligned, .Relaxed)  return cast(*u8) memory;
-    offset := cast(s64) (cast(u64) memory - cast(u64) page.Start);
-    return page.Start + (offset / page.BlockSize) * page.BlockSize;
 }
 
 listPush :: (heap: *ThreadHeap, page: *HeapPage) {
