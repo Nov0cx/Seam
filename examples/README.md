@@ -122,6 +122,7 @@ seam build examples/10_build/Build.sm - test
 | `calling_c.sm` | `#foreign`, `#system_library`, C strings, `#c_variadic` |
 | `callbacks.sm` | `#c_call`, `qsort`, `push_context` in a callback |
 | `c_structs.sm` | C layout, `#c_layout`, `#bits` |
+| `c_bindings.sm` | `CBindings`: parse C headers, transforms, `#insert #run`, platform dispatcher |
 | `export_library.sm`, `stats_caller.c` | `#export` and `-build-mode dll` |
 
 ## 12_concurrency
