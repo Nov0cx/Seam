@@ -1,0 +1,782 @@
+// Pure Seam C11 preprocessor (zlib license, see LICENSE-ZLIB).
+
+MacroDef :: struct {
+    Name:       string;
+    IsFunc:     bool;
+    IsVariadic: bool;
+    Params:     [] string;
+    Body:       [] Token;
+    File:       string;
+    Line:       s64;
+}
+
+MacroConst :: struct {
+    Name:   string;
+    File:   string;
+    Line:   s64;
+    Tokens: [] Token;
+}
+
+CondFrame :: struct {
+    ParentActive: bool;
+    BranchActive: bool;
+    BranchTaken:  bool;
+}
+
+Preprocessor :: struct {
+    Unit:         *Unit;
+    Opts:         ParseOptions;
+    Alloc:        Allocator;
+    Macros:       *HMap.Map(string, MacroDef);
+    PragmaOnce:   *HMap.Map(string, bool);
+    Output:       [..] Token;
+    MacroConsts:  [..] MacroConst;
+    PackStack:    [..] s64;
+    CurrentPack:  s64;
+    IncludeDepth: s64;
+}
+
+preprocInit :: (pp: *Preprocessor, u: *Unit, opts: ParseOptions) {
+    a := unitAlloc(u);
+    pp.Unit = u;
+    pp.Opts = opts;
+    pp.Alloc = a;
+    pp.Macros = HMap.create(string, MacroDef, 128, a);
+    pp.PragmaOnce = HMap.create(string, bool, 32, a);
+    pp.Output.Allocator = a;
+    pp.MacroConsts.Allocator = a;
+    pp.PackStack.Allocator = a;
+    pp.CurrentPack = 0;
+    pp.IncludeDepth = 0;
+
+    // Built-in target macros.
+    defineSimple(pp, "__STDC__", "1");
+    defineSimple(pp, "__STDC_VERSION__", "201112L");
+    if opts.Target.OS == .Windows {
+        defineSimple(pp, "_WIN32", "1");
+        defineSimple(pp, "_WIN64", "1");
+        defineSimple(pp, "_M_X64", "100");
+        defineSimple(pp, "_MSC_VER", "1930");
+    } else if opts.Target.OS == .Linux {
+        defineSimple(pp, "__linux__", "1");
+        defineSimple(pp, "__unix__", "1");
+        defineSimple(pp, "__x86_64__", "1");
+        defineSimple(pp, "__LP64__", "1");
+    } else {
+        defineSimple(pp, "__APPLE__", "1");
+        defineSimple(pp, "__MACH__", "1");
+        defineSimple(pp, "__x86_64__", "1");
+        defineSimple(pp, "__LP64__", "1");
+    }
+
+    // User-supplied defines ("NAME" or "NAME=VALUE").
+    for opts.Defines {
+        eq := Str.indexOf(it, #char "=");
+        if eq >= 0 {
+            defineSimple(pp, it[0..<eq], it[eq + 1..<it.Count]);
+        } else {
+            defineSimple(pp, it, "1");
+        }
+    }
+}
+
+defineSimple :: (pp: *Preprocessor, name: string, value: string) {
+    toks := lexC(value, "<builtin>", pp.Alloc);
+    body: [..] Token;
+    body.Allocator = pp.Alloc;
+    for toks {
+        if it.Kind != .Newline && it.Kind != .Eof  arrayAdd(*body, it);
+    }
+    _ = HMap.set(pp.Macros, cloneString(name, pp.Alloc), MacroDef.{
+        Name = cloneString(name, pp.Alloc),
+        Body = cast([] Token) body,
+        File = "<builtin>",
+    });
+}
+
+stdHeaderStub :: (name: string) -> string, bool {
+    if name == "stdint.h" || name == "cstdint" {
+        return #string END
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef int8_t int_least8_t;
+typedef uint8_t uint_least8_t;
+typedef int16_t int_least16_t;
+typedef uint16_t uint_least16_t;
+typedef int32_t int_least32_t;
+typedef uint32_t uint_least32_t;
+typedef int64_t int_least64_t;
+typedef uint64_t uint_least64_t;
+typedef int8_t int_fast8_t;
+typedef uint8_t uint_fast8_t;
+typedef int16_t int_fast16_t;
+typedef uint16_t uint_fast16_t;
+typedef int32_t int_fast32_t;
+typedef uint32_t uint_fast32_t;
+typedef int64_t int_fast64_t;
+typedef uint64_t uint_fast64_t;
+typedef long long intptr_t;
+typedef unsigned long long uintptr_t;
+typedef long long intmax_t;
+typedef unsigned long long uintmax_t;
+END, true;
+    }
+    if name == "stddef.h" || name == "cstddef" {
+        return #string END
+typedef unsigned long long size_t;
+typedef long long ptrdiff_t;
+typedef unsigned short wchar_t;
+#define NULL ((void*)0)
+END, true;
+    }
+    if name == "stdbool.h" || name == "cstdbool" {
+        return #string END
+#define bool _Bool
+#define true 1
+#define false 0
+END, true;
+    }
+    if name == "stdarg.h" || name == "cstdarg" {
+        return "typedef void* va_list;\n", true;
+    }
+    if name == "inttypes.h" || name == "cinttypes" {
+        return "#include <stdint.h>\n", true;
+    }
+    if name == "limits.h" || name == "climits" {
+        return #string END
+#define CHAR_BIT 8
+#define SCHAR_MIN (-128)
+#define SCHAR_MAX 127
+#define UCHAR_MAX 255
+#define SHRT_MIN (-32768)
+#define SHRT_MAX 32767
+#define USHRT_MAX 65535
+#define INT_MIN (-2147483647 - 1)
+#define INT_MAX 2147483647
+#define UINT_MAX 4294967295U
+END, true;
+    }
+    if name == "sys/types.h" {
+        return "typedef long long ssize_t;\ntypedef unsigned long long size_t;\n", true;
+    }
+    return "", false;
+}
+
+preprocProcess :: (pp: *Preprocessor, source: string, file: string) {
+    if pp.IncludeDepth > 64 {
+        unitAddDiag(pp.Unit, file, 1, "include depth limit exceeded", true);
+        return;
+    }
+    if HMap.contains(pp.PragmaOnce, file)  return;
+    pp.IncludeDepth += 1;
+    defer pp.IncludeDepth -= 1;
+
+    raw := lexC(source, file, pp.Alloc);
+    conds: [..] CondFrame;
+    conds.Allocator = pp.Alloc;
+
+    i: s64 = 0;
+    for i < raw.Count {
+        // Collect one logical line up to Newline.
+        lineStart := i;
+        for i < raw.Count && raw[i].Kind != .Newline  i += 1;
+        lineEnd := i;
+        if i < raw.Count && raw[i].Kind == .Newline  i += 1;
+
+        if lineStart == lineEnd  continue;
+
+        lineToks := raw[lineStart..<lineEnd];
+        active := isCondActive(conds);
+
+        if lineToks[0].Kind == .Hash {
+            handleDirective(pp, lineToks, file, *conds, active);
+            continue;
+        }
+
+        if !active  continue;
+
+        // Expand macros on this line and emit to Output.
+        expanded := expandTokens(pp, lineToks, .[]);
+        for expanded  arrayAdd(*pp.Output, it);
+    }
+}
+
+isCondActive :: (conds: [..] CondFrame) -> bool {
+    if conds.Count == 0  return true;
+    top := conds[conds.Count - 1];
+    return top.ParentActive && top.BranchActive;
+}
+
+handleDirective :: (pp: *Preprocessor, line: [] Token, file: string, conds: *[..] CondFrame, active: bool) {
+    if line.Count < 2 || line[1].Kind != .Ident  return;
+    dir := line[1].Text;
+    rest := line[2..<line.Count];
+
+    if dir == "ifdef" || dir == "ifndef" {
+        defined := rest.Count >= 1 && rest[0].Kind == .Ident && HMap.contains(pp.Macros, rest[0].Text);
+        cond := ifx dir == "ifdef" then defined else !defined;
+        arrayAdd(conds, CondFrame.{
+            ParentActive = active,
+            BranchActive = cond,
+            BranchTaken  = cond,
+        });
+        return;
+    }
+    if dir == "if" {
+        cond := false;
+        if active  cond = evalPreprocExpr(pp, rest) != 0;
+        arrayAdd(conds, CondFrame.{
+            ParentActive = active,
+            BranchActive = cond,
+            BranchTaken  = cond,
+        });
+        return;
+    }
+    if dir == "elif" {
+        if conds.*.Count == 0  return;
+        top := *conds.*[conds.*.Count - 1];
+        if !top.ParentActive || top.BranchTaken {
+            top.BranchActive = false;
+        } else {
+            cond := evalPreprocExpr(pp, rest) != 0;
+            top.BranchActive = cond;
+            if cond  top.BranchTaken = true;
+        }
+        return;
+    }
+    if dir == "else" {
+        if conds.*.Count == 0  return;
+        top := *conds.*[conds.*.Count - 1];
+        top.BranchActive = top.ParentActive && !top.BranchTaken;
+        top.BranchTaken = true;
+        return;
+    }
+    if dir == "endif" {
+        if conds.*.Count > 0  conds.*.Count -= 1;
+        return;
+    }
+
+    if !active  return;
+
+    if dir == "define" {
+        handleDefine(pp, rest, file, line[0].Line);
+    } else if dir == "undef" {
+        if rest.Count >= 1 && rest[0].Kind == .Ident {
+            _ = HMap.remove(pp.Macros, rest[0].Text);
+        }
+    } else if dir == "include" {
+        handleInclude(pp, rest, file, line[0].Line);
+    } else if dir == "pragma" {
+        handlePragma(pp, rest, file, line[0].Line);
+    }
+}
+
+handleDefine :: (pp: *Preprocessor, rest: [] Token, file: string, line: s64) {
+    if rest.Count == 0 || rest[0].Kind != .Ident  return;
+    name := rest[0].Text;
+    idx: s64 = 1;
+    isFunc := false;
+    isVariadic := false;
+    params: [..] string;
+    params.Allocator = pp.Alloc;
+
+    // Function-like macro only when '(' immediately follows the name with no space.
+    if idx < rest.Count && rest[idx].Kind == .LParen && !rest[idx].HasSpaceBefore {
+        isFunc = true;
+        idx += 1;
+        for idx < rest.Count && rest[idx].Kind != .RParen {
+            if rest[idx].Kind == .Ellipsis {
+                isVariadic = true;
+                idx += 1;
+            } else if rest[idx].Kind == .Ident {
+                arrayAdd(*params, rest[idx].Text);
+                idx += 1;
+            } else if rest[idx].Kind == .Comma {
+                idx += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        if idx < rest.Count && rest[idx].Kind == .RParen  idx += 1;
+    }
+
+    body := rest[idx..<rest.Count];
+    _ = HMap.set(pp.Macros, name, MacroDef.{
+        Name       = name,
+        IsFunc     = isFunc,
+        IsVariadic = isVariadic,
+        Params     = cast([] string) params,
+        Body       = body,
+        File       = file,
+        Line       = line,
+    });
+
+    // Record simple object-like macro constants from user headers.
+    if pp.Opts.CaptureMacroConsts && !isFunc && body.Count > 0 && file != "<builtin>" && !Str.startsWith(file, "<std:") {
+        arrayAdd(*pp.MacroConsts, MacroConst.{
+            Name   = name,
+            File   = file,
+            Line   = line,
+            Tokens = body,
+        });
+    }
+}
+
+handlePragma :: (pp: *Preprocessor, rest: [] Token, file: string, line: s64) {
+    if rest.Count == 0 || rest[0].Kind != .Ident  return;
+    if rest[0].Text == "once" {
+        _ = HMap.set(pp.PragmaOnce, file, true);
+        return;
+    }
+    if rest[0].Text == "pack" && rest.Count >= 3 && rest[1].Kind == .LParen {
+        // #pragma pack(push, N) | pack(push) | pack(pop) | pack(N) | pack()
+        p := rest[2];
+        if p.Kind == .RParen {
+            pp.CurrentPack = 0;
+        } else if p.Kind == .IntLit {
+            v, _, ok := parseCIntLiteral(p.Text);
+            if ok  pp.CurrentPack = v;
+        } else if p.Kind == .Ident && p.Text == "push" {
+            arrayAdd(*pp.PackStack, pp.CurrentPack);
+            if rest.Count >= 5 && rest[3].Kind == .Comma && rest[4].Kind == .IntLit {
+                v, _, ok := parseCIntLiteral(rest[4].Text);
+                if ok  pp.CurrentPack = v;
+            }
+        } else if p.Kind == .Ident && p.Text == "pop" {
+            if pp.PackStack.Count > 0 {
+                pp.CurrentPack = pp.PackStack[pp.PackStack.Count - 1];
+                pp.PackStack.Count -= 1;
+            } else {
+                pp.CurrentPack = 0;
+            }
+        }
+        arrayAdd(*pp.Output, Token.{
+            Kind = .PragmaPack, File = file, Line = line, PackValue = pp.CurrentPack,
+        });
+    }
+}
+
+handleInclude :: (pp: *Preprocessor, rest: [] Token, curFile: string, line: s64) {
+    if rest.Count == 0  return;
+    isAngle := false;
+    incName := "";
+
+    if rest[0].Kind == .StringLit && rest[0].Text.Count >= 2 {
+        incName = rest[0].Text[1..<rest[0].Text.Count - 1];
+    } else if rest[0].Kind == .Lt {
+        isAngle = true;
+        b: StringBuilder;
+        builderInit(*b, 32, pp.Alloc);
+        for k: 1..<rest.Count {
+            if rest[k].Kind == .Gt  break;
+            builderAppend(*b, rest[k].Text);
+        }
+        incName = builderStringView(*b);
+    } else {
+        // Macro-expanded include.
+        exp := expandTokens(pp, rest, .[]);
+        if exp.Count > 0 && exp[0].Kind == .StringLit && exp[0].Text.Count >= 2 {
+            incName = exp[0].Text[1..<exp[0].Text.Count - 1];
+        } else {
+            return;
+        }
+    }
+
+    // Try built-in standard C header stub first for <...>.
+    if isAngle {
+        stub, hasStub := stdHeaderStub(incName);
+        if hasStub {
+            stubFile := aprint(pp.Alloc, "<std:%>", incName);
+            preprocProcess(pp, stub, stubFile);
+            return;
+        }
+    }
+
+    // Try FileReader if provided.
+    if pp.Opts.FileReader != null {
+        // 1. Relative to current file (for "..." includes).
+        if !isAngle {
+            relPath := joinDirFile(dirOf(curFile), incName, pp.Alloc);
+            content, ok := pp.Opts.FileReader(relPath, pp.Opts.FileReaderData, pp.Alloc);
+            if ok {
+                preprocProcess(pp, content, relPath);
+                return;
+            }
+        }
+        // 2. Search IncludeDirs.
+        for dir: pp.Opts.IncludeDirs {
+            full := joinDirFile(dir, incName, pp.Alloc);
+            content, ok := pp.Opts.FileReader(full, pp.Opts.FileReaderData, pp.Alloc);
+            if ok {
+                preprocProcess(pp, content, full);
+                return;
+            }
+        }
+        // 3. Direct path.
+        content, ok := pp.Opts.FileReader(incName, pp.Opts.FileReaderData, pp.Alloc);
+        if ok {
+            preprocProcess(pp, content, incName);
+            return;
+        }
+    }
+
+    // Fallback to built-in std header stub even for "..." includes.
+    stub, hasStub := stdHeaderStub(incName);
+    if hasStub {
+        stubFile := aprint(pp.Alloc, "<std:%>", incName);
+        preprocProcess(pp, stub, stubFile);
+        return;
+    }
+
+    unitAddDiag(pp.Unit, curFile, line, aprint(pp.Alloc, "include file not found: '%'", incName), false);
+}
+
+dirOf :: (path: string) -> string {
+    slash := Str.lastIndexOf(path, #char "/");
+    bslash := Str.lastIndexOf(path, #char "\\");
+    pos := ifx slash > bslash then slash else bslash;
+    if pos < 0  return "";
+    return path[0..<pos];
+}
+
+joinDirFile :: (dir: string, file: string, allocator: Allocator) -> string {
+    if dir.Count == 0  return cloneString(file, allocator);
+    return aprint(allocator, "%/%", dir, file);
+}
+
+nameInList :: (name: string, list: [] string) -> bool {
+    for list  if it == name  return true;
+    return false;
+}
+
+expandTokens :: (pp: *Preprocessor, toks: [] Token, hideSet: [] string) -> [..] Token {
+    out: [..] Token;
+    out.Allocator = pp.Alloc;
+    if hideSet.Count > 32 {
+        for toks  arrayAdd(*out, it);
+        return out;
+    }
+
+    i: s64 = 0;
+    for i < toks.Count {
+        t := toks[i];
+        if t.Kind != .Ident || nameInList(t.Text, hideSet) {
+            arrayAdd(*out, t);
+            i += 1;
+            continue;
+        }
+
+        m, found := HMap.get(pp.Macros, t.Text);
+        if !found {
+            arrayAdd(*out, t);
+            i += 1;
+            continue;
+        }
+
+        if !m.IsFunc {
+            nextHide := newArray(hideSet.Count + 1, string, pp.Alloc);
+            for k: 0..<hideSet.Count  nextHide[k] = hideSet[k];
+            nextHide[hideSet.Count] = m.Name;
+            exp := expandTokens(pp, m.Body, nextHide);
+            for exp  arrayAdd(*out, it);
+            i += 1;
+            continue;
+        }
+
+        // Function-like macro: only expand if followed by '('.
+        if i + 1 >= toks.Count || toks[i + 1].Kind != .LParen {
+            arrayAdd(*out, t);
+            i += 1;
+            continue;
+        }
+
+        // Parse macro arguments.
+        args: [..] [] Token;
+        args.Allocator = pp.Alloc;
+        j := i + 2;
+        depth: s64 = 0;
+        argStart := j;
+        for j < toks.Count {
+            if toks[j].Kind == .LParen {
+                depth += 1;
+            } else if toks[j].Kind == .RParen {
+                if depth == 0 {
+                    if j > argStart || args.Count > 0  arrayAdd(*args, toks[argStart..<j]);
+                    j += 1;
+                    break;
+                }
+                depth -= 1;
+            } else if toks[j].Kind == .Comma && depth == 0 {
+                arrayAdd(*args, toks[argStart..<j]);
+                argStart = j + 1;
+            }
+            j += 1;
+        }
+
+        // Substitute parameters into macro body.
+        sub: [..] Token;
+        sub.Allocator = pp.Alloc;
+        bi: s64 = 0;
+        for bi < m.Body.Count {
+            bt := m.Body[bi];
+            // Stringize '#'
+            if bt.Kind == .Hash && bi + 1 < m.Body.Count && m.Body[bi + 1].Kind == .Ident {
+                pIdx := paramIndex(m.Params, m.Body[bi + 1].Text);
+                if pIdx >= 0 && pIdx < args.Count {
+                    sb: StringBuilder;
+                    builderInit(*sb, 32, pp.Alloc);
+                    builderAppendByte(*sb, #char "\"");
+                    for aTok: args[pIdx]  builderAppend(*sb, aTok.Text);
+                    builderAppendByte(*sb, #char "\"");
+                    arrayAdd(*sub, Token.{ Kind = .StringLit, Text = builderStringView(*sb), File = t.File, Line = t.Line });
+                    bi += 2;
+                    continue;
+                }
+            }
+            // Token paste '##'
+            if bi + 2 < m.Body.Count && m.Body[bi + 1].Kind == .HashHash {
+                lhs := pasteText(bt, m.Params, args);
+                rhs := pasteText(m.Body[bi + 2], m.Params, args);
+                pasted := aprint(pp.Alloc, "%%", lhs, rhs);
+                pToks := lexC(pasted, t.File, pp.Alloc);
+                for pt: pToks  if pt.Kind != .Newline  arrayAdd(*sub, pt);
+                bi += 3;
+                continue;
+            }
+            if bt.Kind == .Ident {
+                pIdx := paramIndex(m.Params, bt.Text);
+                if pIdx >= 0 {
+                    if pIdx < args.Count {
+                        expArg := expandTokens(pp, args[pIdx], hideSet);
+                        for ea: expArg  arrayAdd(*sub, ea);
+                    }
+                    bi += 1;
+                    continue;
+                }
+            }
+            arrayAdd(*sub, bt);
+            bi += 1;
+        }
+
+        nextHide := newArray(hideSet.Count + 1, string, pp.Alloc);
+        for k: 0..<hideSet.Count  nextHide[k] = hideSet[k];
+        nextHide[hideSet.Count] = m.Name;
+        exp := expandTokens(pp, cast([] Token) sub, nextHide);
+        for exp  arrayAdd(*out, it);
+        i = j;
+    }
+
+    return out;
+}
+
+paramIndex :: (params: [] string, name: string) -> s64 {
+    for params  if it == name  return itIndex;
+    return -1;
+}
+
+pasteText :: (tok: Token, params: [] string, args: [..] [] Token) -> string {
+    if tok.Kind == .Ident {
+        pIdx := paramIndex(params, tok.Text);
+        if pIdx >= 0 && pIdx < args.Count && args[pIdx].Count > 0  return args[pIdx][0].Text;
+    }
+    return tok.Text;
+}
+
+// Preprocessor #if constant expression evaluator.
+PPExpr :: struct {
+    Toks: [] Token;
+    Pos:  s64;
+}
+
+evalPreprocExpr :: (pp: *Preprocessor, raw: [] Token) -> s64 {
+    // First resolve `defined(X)` and `defined X`, then expand macros.
+    pre: [..] Token;
+    pre.Allocator = pp.Alloc;
+    i: s64 = 0;
+    for i < raw.Count {
+        if raw[i].Kind == .Ident && raw[i].Text == "defined" {
+            defName := "";
+            if i + 3 < raw.Count && raw[i + 1].Kind == .LParen && raw[i + 2].Kind == .Ident && raw[i + 3].Kind == .RParen {
+                defName = raw[i + 2].Text;
+                i += 4;
+            } else if i + 1 < raw.Count && raw[i + 1].Kind == .Ident {
+                defName = raw[i + 1].Text;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            valText := ifx HMap.contains(pp.Macros, defName) then "1" else "0";
+            arrayAdd(*pre, Token.{ Kind = .IntLit, Text = valText });
+            continue;
+        }
+        arrayAdd(*pre, raw[i]);
+        i += 1;
+    }
+
+    expanded := expandTokens(pp, cast([] Token) pre, .[]);
+    e := PPExpr.{ Toks = cast([] Token) expanded, Pos = 0 };
+    return ppParseTernary(*e);
+}
+
+ppPeek :: (e: *PPExpr) -> Token {
+    if e.Pos >= e.Toks.Count  return .{ Kind = .Eof };
+    return e.Toks[e.Pos];
+}
+
+ppParseTernary :: (e: *PPExpr) -> s64 {
+    cond := ppParseLogOr(e);
+    if ppPeek(e).Kind == .Question {
+        e.Pos += 1;
+        a := ppParseTernary(e);
+        if ppPeek(e).Kind == .Colon  e.Pos += 1;
+        b := ppParseTernary(e);
+        return ifx cond != 0 then a else b;
+    }
+    return cond;
+}
+
+ppParseLogOr :: (e: *PPExpr) -> s64 {
+    v := ppParseLogAnd(e);
+    for ppPeek(e).Kind == .LogOr {
+        e.Pos += 1;
+        r := ppParseLogAnd(e);
+        v = ifx (v != 0 || r != 0) then 1 else 0;
+    }
+    return v;
+}
+
+ppParseLogAnd :: (e: *PPExpr) -> s64 {
+    v := ppParseBitOr(e);
+    for ppPeek(e).Kind == .LogAnd {
+        e.Pos += 1;
+        r := ppParseBitOr(e);
+        v = ifx (v != 0 && r != 0) then 1 else 0;
+    }
+    return v;
+}
+
+ppParseBitOr :: (e: *PPExpr) -> s64 {
+    v := ppParseBitXor(e);
+    for ppPeek(e).Kind == .Pipe {
+        e.Pos += 1;
+        v |= ppParseBitXor(e);
+    }
+    return v;
+}
+
+ppParseBitXor :: (e: *PPExpr) -> s64 {
+    v := ppParseBitAnd(e);
+    for ppPeek(e).Kind == .Caret {
+        e.Pos += 1;
+        v ^= ppParseBitAnd(e);
+    }
+    return v;
+}
+
+ppParseBitAnd :: (e: *PPExpr) -> s64 {
+    v := ppParseEq(e);
+    for ppPeek(e).Kind == .Amp {
+        e.Pos += 1;
+        v &= ppParseEq(e);
+    }
+    return v;
+}
+
+ppParseEq :: (e: *PPExpr) -> s64 {
+    v := ppParseRel(e);
+    for ppPeek(e).Kind == .Eq || ppPeek(e).Kind == .Ne {
+        op := ppPeek(e).Kind;
+        e.Pos += 1;
+        r := ppParseRel(e);
+        if op == .Eq  v = ifx v == r then 1 else 0;
+        else          v = ifx v != r then 1 else 0;
+    }
+    return v;
+}
+
+ppParseRel :: (e: *PPExpr) -> s64 {
+    v := ppParseShift(e);
+    for true {
+        op := ppPeek(e).Kind;
+        if op != .Lt && op != .Le && op != .Gt && op != .Ge  break;
+        e.Pos += 1;
+        r := ppParseShift(e);
+        if op == .Lt       v = ifx v < r then 1 else 0;
+        else if op == .Le  v = ifx v <= r then 1 else 0;
+        else if op == .Gt  v = ifx v > r then 1 else 0;
+        else               v = ifx v >= r then 1 else 0;
+    }
+    return v;
+}
+
+ppParseShift :: (e: *PPExpr) -> s64 {
+    v := ppParseAdd(e);
+    for ppPeek(e).Kind == .LShift || ppPeek(e).Kind == .RShift {
+        op := ppPeek(e).Kind;
+        e.Pos += 1;
+        r := ppParseAdd(e);
+        if op == .LShift  v = v << r;
+        else              v = v >> r;
+    }
+    return v;
+}
+
+ppParseAdd :: (e: *PPExpr) -> s64 {
+    v := ppParseMul(e);
+    for ppPeek(e).Kind == .Plus || ppPeek(e).Kind == .Minus {
+        op := ppPeek(e).Kind;
+        e.Pos += 1;
+        r := ppParseMul(e);
+        if op == .Plus  v += r;
+        else            v -= r;
+    }
+    return v;
+}
+
+ppParseMul :: (e: *PPExpr) -> s64 {
+    v := ppParseUnary(e);
+    for ppPeek(e).Kind == .Star || ppPeek(e).Kind == .Slash || ppPeek(e).Kind == .Percent {
+        op := ppPeek(e).Kind;
+        e.Pos += 1;
+        r := ppParseUnary(e);
+        if op == .Star         v *= r;
+        else if op == .Slash   v = ifx r != 0 then v / r else 0;
+        else                   v = ifx r != 0 then v % r else 0;
+    }
+    return v;
+}
+
+ppParseUnary :: (e: *PPExpr) -> s64 {
+    t := ppPeek(e);
+    if t.Kind == .Plus  { e.Pos += 1; return ppParseUnary(e); }
+    if t.Kind == .Minus { e.Pos += 1; return -ppParseUnary(e); }
+    if t.Kind == .Tilde { e.Pos += 1; return ~ppParseUnary(e); }
+    if t.Kind == .Bang  { e.Pos += 1; return ifx ppParseUnary(e) == 0 then 1 else 0; }
+    if t.Kind == .LParen {
+        e.Pos += 1;
+        v := ppParseTernary(e);
+        if ppPeek(e).Kind == .RParen  e.Pos += 1;
+        return v;
+    }
+    if t.Kind == .IntLit {
+        e.Pos += 1;
+        v, _, _ := parseCIntLiteral(t.Text);
+        return v;
+    }
+    if t.Kind == .CharLit {
+        e.Pos += 1;
+        v, _ := parseCCharLiteral(t.Text);
+        return v;
+    }
+    if t.Kind == .Ident {
+        e.Pos += 1;
+        return 0; // Unexpanded identifier evaluates to 0 in #if.
+    }
+    return 0;
+}

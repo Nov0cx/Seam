@@ -1,0 +1,182 @@
+// CBindings transforms: glob filtering, prefix stripping, Seam naming, visitor (zlib license, see LICENSE-ZLIB).
+
+// Simple glob matching supporting '*' (any sequence) and '?' (single byte).
+globMatch :: (pattern: string, text: string) -> bool {
+    pi: s64 = 0;
+    ti: s64 = 0;
+    starP: s64 = -1;
+    starT: s64 = 0;
+
+    for ti < text.Count {
+        if pi < pattern.Count && (pattern[pi] == #char "?" || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.Count && pattern[pi] == #char "*" {
+            starP = pi;
+            starT = ti;
+            pi += 1;
+        } else if starP >= 0 {
+            pi = starP + 1;
+            starT += 1;
+            ti = starT;
+        } else {
+            return false;
+        }
+    }
+    for pi < pattern.Count && pattern[pi] == #char "*"  pi += 1;
+    return pi == pattern.Count;
+}
+
+matchesAny :: (patterns: [] string, text: string) -> bool {
+    for patterns  if globMatch(it, text)  return true;
+    return false;
+}
+
+// Marks decls as Skip unless their CName matches `include` (if non-empty) and does not match `exclude`.
+filter :: (u: *Unit, include: [] string, exclude: [] string = .[]) {
+    for *decl: u.Decls {
+        if decl.Skip  continue;
+        if include.Count > 0 && !matchesAny(include, decl.CName) {
+            decl.Skip = true;
+            continue;
+        }
+        if exclude.Count > 0 && matchesAny(exclude, decl.CName) {
+            decl.Skip = true;
+        }
+    }
+}
+
+// Marks decls as Skip unless their SourceFile matches one of `headers` (glob or suffix match).
+filterHeaders :: (u: *Unit, headers: [] string) {
+    if headers.Count == 0  return;
+    for *decl: u.Decls {
+        if decl.Skip  continue;
+        matched := false;
+        for h: headers {
+            if globMatch(h, decl.SourceFile) || Str.endsWith(decl.SourceFile, h) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched  decl.Skip = true;
+    }
+}
+
+// Strips matching prefixes from declaration Seam names (CName is preserved for #foreign).
+stripPrefix :: (u: *Unit, prefixes: ..string) {
+    stripPrefixSlice(u, prefixes);
+}
+
+stripPrefixSlice :: (u: *Unit, prefixes: [] string) {
+    if prefixes.Count == 0  return;
+    for *decl: u.Decls {
+        if decl.Skip  continue;
+        for pre: prefixes {
+            if Str.startsWith(decl.Name, pre) && decl.Name.Count > pre.Count {
+                decl.Name = decl.Name[pre.Count..<decl.Name.Count];
+                break;
+            }
+        }
+        if decl.Kind == .Enum {
+            for *item: decl.EnumItems {
+                for pre: prefixes {
+                    if Str.startsWith(item.Name, pre) && item.Name.Count > pre.Count {
+                        item.Name = item.Name[pre.Count..<item.Name.Count];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Marks matching enum declarations as Seam `enum_flags`.
+markEnumFlags :: (u: *Unit, patterns: ..string) {
+    for *decl: u.Decls {
+        if decl.Kind == .Enum && matchesAny(patterns, decl.CName) {
+            decl.IsFlags = true;
+        }
+    }
+}
+
+// Marks matching struct/union declarations as opaque.
+markOpaque :: (u: *Unit, patterns: ..string) {
+    for *decl: u.Decls {
+        if (decl.Kind == .Struct || decl.Kind == .Union) && matchesAny(patterns, decl.CName) {
+            decl.Opaque = true;
+        }
+    }
+}
+
+// Runs a user visitor callback over all non-skipped declarations.
+visit :: (u: *Unit, visitor: VisitorProc) {
+    if visitor == null  return;
+    for *decl: u.Decls {
+        if decl.Skip  continue;
+        if visitor(decl) == .Skip  decl.Skip = true;
+    }
+}
+
+// Applies Seam naming conventions (CamelCase types/fields/enum items, camelCase procs, UPPER_SNAKE_CASE constants)
+// while keeping CName intact so #foreign binds to the exact C symbol.
+applySeamNaming :: (u: *Unit) {
+    a := unitAlloc(u);
+    for *decl: u.Decls {
+        if decl.Skip  continue;
+        if decl.Kind == .Struct || decl.Kind == .Union || decl.Kind == .Enum || decl.Kind == .Typedef {
+            decl.Name = toCamelCase(decl.Name, true, a);
+        } else if decl.Kind == .Proc || decl.Kind == .Var {
+            decl.Name = toCamelCase(decl.Name, false, a);
+        }
+        for *f: decl.Fields {
+            if f.Name.Count > 0  f.Name = toCamelCase(f.Name, true, a);
+        }
+        for *item: decl.EnumItems {
+            item.Name = toCamelCase(item.Name, true, a);
+        }
+        for *param: decl.Params {
+            if param.Name.Count > 0  param.Name = toCamelCase(param.Name, false, a);
+        }
+    }
+}
+
+toCamelCase :: (name: string, upperFirst: bool, allocator: Allocator) -> string {
+    if name.Count == 0  return "";
+    b: StringBuilder;
+    builderInit(*b, name.Count, allocator);
+    capNext := upperFirst;
+    firstEmitted := false;
+
+    for i: 0..<name.Count {
+        c := name[i];
+        if c == #char "_" {
+            if firstEmitted  capNext = true;
+            continue;
+        }
+        if !firstEmitted {
+            builderAppendByte(*b, ifx upperFirst then Str.toUpper(c) else Str.toLower(c));
+            firstEmitted = true;
+            capNext = false;
+        } else if capNext {
+            builderAppendByte(*b, Str.toUpper(c));
+            capNext = false;
+        } else {
+            // Preserve existing inner uppercase in already-camelCase names, lowercase ALL_CAPS words.
+            isAllUpper := isUpperOrDigitOrUnderscore(name);
+            builderAppendByte(*b, ifx isAllUpper then Str.toLower(c) else c);
+        }
+    }
+    res := builderStringView(*b);
+    if res.Count == 0  return cloneString(name, allocator);
+    return res;
+}
+
+isUpperOrDigitOrUnderscore :: (s: string) -> bool {
+    hasLetter := false;
+    for i: 0..<s.Count {
+        c := s[i];
+        if Str.isLower(c)  return false;
+        if Str.isUpper(c)  hasLetter = true;
+    }
+    return hasLetter;
+}

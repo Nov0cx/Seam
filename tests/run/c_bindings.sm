@@ -1,0 +1,179 @@
+// CBindings module: C11 preprocessor, parser, transforms, emitter, platform dispatcher and #insert #run.
+
+#import "Core";
+Str :: #import "Strings";
+CB  :: #import "CBindings";
+
+SAMPLE_HEADER :: #string END
+#ifndef AUDIO_H
+#define AUDIO_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#define AUDIO_VERSION "2.1"
+#define AUDIO_MAX_CHANNELS 8
+#define AUDIO_BIT(n) (1 << (n))
+#define AUDIO_DEFAULT_MASK (AUDIO_BIT(0) | AUDIO_BIT(2))
+#define AUDIO_API __declspec(dllimport)
+
+#ifdef _WIN32
+#define AUDIO_PLATFORM_ID 1
+#else
+#define AUDIO_PLATFORM_ID 2
+#endif
+
+typedef struct audio_handle audio_handle;
+struct audio_forward;
+
+typedef enum audio_flags {
+    AUDIO_FLAG_NONE   = 0,
+    AUDIO_FLAG_LOOP   = AUDIO_BIT(0),
+    AUDIO_FLAG_STREAM = AUDIO_BIT(1),
+} audio_flags;
+
+typedef int (*audio_callback)(void* user, uint32_t frames);
+
+#pragma pack(push, 1)
+typedef struct audio_packet {
+    uint16_t tag;
+    uint32_t flags : 4;
+    uint32_t channel : 4;
+    union {
+        int32_t  iVal;
+        float    fVal;
+    };
+} audio_packet;
+#pragma pack(pop)
+
+struct audio_forward {
+    int32_t sample_rate;
+    bool    active;
+};
+
+static inline int audio_helper(int x) {
+    return x + 1;
+}
+
+AUDIO_API audio_handle* audio_create(int sample_rate, audio_callback cb);
+AUDIO_API void audio_destroy(audio_handle* h);
+AUDIO_API int audio_log(audio_handle* h, const char* fmt, ...);
+AUDIO_API int internal_debug(void);
+
+#endif
+END;
+
+// Generate real Seam types at compile time using #insert #run!
+#insert #run () -> string {
+    HEADER :: #string END
+        #include <stdint.h>
+        #define DEMO_MAGIC 0x1234
+        typedef enum demo_mode {
+            DEMO_MODE_OFF = 0,
+            DEMO_MODE_ON  = 1,
+            DEMO_MODE_MAX = 2,
+        } demo_mode;
+        typedef struct demo_point {
+            int32_t  x;
+            int32_t  y;
+            uint32_t flags : 4;
+            uint32_t layer : 4;
+        } demo_point;
+    END;
+
+    u := CB.parseSource(HEADER, "demo.h");
+    defer CB.freeUnit(*u);
+    CB.stripPrefix(*u, "demo_", "DEMO_");
+    CB.applySeamNaming(*u);
+
+    // Attach verified layout data (as the C layout oracle does) to test #assert emission.
+    for *d: u.Decls {
+        if d.CName == "demo_point" {
+            d.Layout = .{ Size = 12, Align = 4, Verified = true };
+            for *f: d.Fields {
+                if f.CName == "x" { f.Offset = 0; f.HasOffset = true; }
+                if f.CName == "y" { f.Offset = 4; f.HasOffset = true; }
+            }
+        }
+    }
+
+    return CB.emit(*u, .{ VerifyLayouts = true }, TEMP);
+}();
+
+main :: () {
+    // 1. Verify #insert #run generated declarations compiled and work at runtime.
+    pt := Point.{ X = 10, Y = 20, Flags = 3, Layer = 5 };
+    mode := Mode.ModeOn;
+    print("inserted: magic=% pt=(%,%,%,%) mode=% size=%\n",
+        MAGIC, pt.X, pt.Y, pt.Flags, pt.Layer, cast(s32) mode, sizeOf(Point));
+
+    // 2. Test full parse -> transform -> emit pipeline for Windows target.
+    winOpts := CB.ParseOptions.{
+        Target = .{ OS = .Windows, PointerSize = 8, LongSize = 4 },
+    };
+    u := CB.parseSource(SAMPLE_HEADER, "audio.h", winOpts);
+    defer CB.freeUnit(*u);
+
+    CB.filter(*u, .["audio_*", "AUDIO_*"], .["internal_*"]);
+    CB.markEnumFlags(*u, "audio_flags");
+    CB.stripPrefix(*u, "audio_", "AUDIO_");
+    CB.applySeamNaming(*u);
+
+    code := CB.emit(*u, .{
+        Library = "vendor/audio",
+        VerifyLayouts = false,
+    }, TEMP);
+
+    print("has lib: %\n", Str.contains(code, "AUDIO :: #library \"vendor/audio\";"));
+    print("has ver: %\n", Str.contains(code, "VERSION :: \"2.1\";"));
+    print("has mask: %\n", Str.contains(code, "DEFAULT_MASK :: 5;"));
+    print("has win plat: %\n", Str.contains(code, "PLATFORM_ID :: 1;"));
+    print("has flags: %\n", Str.contains(code, "Flags :: enum_flags u32"));
+    print("has bitfield: %\n", Str.contains(code, "Flags: u32 #bits 4;"));
+    print("has opaque: %\n", Str.contains(code, "Handle :: struct {}"));
+    print("has upgraded forward: %\n", Str.contains(code, "SampleRate: s32;"));
+    print("has cb: %\n", Str.contains(code, "Callback :: #type (user: *void, frames: u32) -> s32 #c_call;"));
+    print("has foreign rename: %\n", Str.contains(code, "create :: (sampleRate: s32, cb: Callback) -> *Handle #foreign AUDIO \"audio_create\";"));
+    print("has variadic: %\n", Str.contains(code, "log :: (h: *Handle, fmt: *u8, args: ..) -> s32 #foreign AUDIO \"audio_log\" #c_variadic;"));
+    print("skipped inline: %\n", !Str.contains(code, "helper"));
+    print("skipped excluded: %\n", !Str.contains(code, "internal"));
+
+    // 3. Test Linux target macro branching.
+    linOpts := CB.ParseOptions.{
+        Target = .{ OS = .Linux, PointerSize = 8, LongSize = 8 },
+    };
+    uLin := CB.parseSource(SAMPLE_HEADER, "audio.h", linOpts);
+    defer CB.freeUnit(*uLin);
+    codeLin := CB.emit(*uLin, .{}, TEMP);
+    print("has linux plat: %\n", Str.contains(codeLin, "AUDIO_PLATFORM_ID :: 2;"));
+
+    // 4. Test platform dispatcher emission.
+    disp := CB.emitPlatformDispatcher(CB.PlatformBinding.[
+        .{ OS = .Windows, FileName = "audio_windows.sm" },
+        .{ OS = .Linux,   FileName = "audio_linux.sm" },
+    ], "// Generated dispatcher", TEMP);
+    print("dispatcher ok: %\n",
+        Str.contains(disp, "#if OS == .Windows") &&
+        Str.contains(disp, "#load \"audio_windows.sm\";") &&
+        Str.contains(disp, "} else #if OS == .Linux") &&
+        Str.contains(disp, "#load \"audio_linux.sm\";"));
+}
+
+/* expected
+inserted: magic=4660 pt=(10,20,3,5) mode=1 size=12
+has lib: true
+has ver: true
+has mask: true
+has win plat: true
+has flags: true
+has bitfield: true
+has opaque: true
+has upgraded forward: true
+has cb: true
+has foreign rename: true
+has variadic: true
+skipped inline: true
+skipped excluded: true
+has linux plat: true
+dispatcher ok: true
+*/

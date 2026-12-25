@@ -613,7 +613,17 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 
 ## Stage F (phase 7): Ecosystem
 
-- [ ] C header parser: `cBindings` with layout asserts
+- [ ] C header parser: `CBindings` standard module (`modules/CBindings/`, zlib) with layout asserts
+  - [x] Core IR (`ir.sm`): `Unit`, `Decl` (struct, union, enum, typedef, proc, constant, var), `CType`, `Field`, `EnumItem`, `Param`, `Target`, `ParseOptions`, `EmitOptions`
+  - [x] C11 lexer and preprocessor (`lexer.sm`, `preproc.sm`): comments, line splicing, `#define` (object and function-like macros), `#undef`, `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`, `#include` with built-in standard C header stubs (`stdint.h`, `stddef.h`, `stdbool.h`, `stdarg.h`), `#pragma pack`, macro constant capture
+  - [x] C declaration parser (`parser.sm`): primitives, qualifiers, pointers, arrays, `#c_layout` structs and unions, anonymous aggregates, `#bits N` bitfields, enums with constant expressions, typedefs, function prototypes, `#c_variadic`, `#c_call` function pointers, `__declspec` and `__attribute__`
+  - [x] Transform passes (`transform.sm`): glob `filter` (by symbol name and source header), `stripPrefix`, `applySeamNaming` (preserves `CName`), `markEnumFlags`, `markOpaque`, visitor callback
+  - [x] Seam emitter (`emit.sm`): `#library`/`#system_library`, dynamic loader table mode, `#c_layout`, `#bits N`, `#foreign`, `#c_variadic`, `#c_call`, `enum`/`enum_flags`, constants, layout `#assert sizeOf`/`offsetOf`, and `emitPlatformDispatcher` (`#if OS` loader for per-OS files)
+  - [x] Inline `#insert #run CBindings.cBindings(...)` entry point using `compilerReadFile`
+  - [ ] Optional `PreprocessWithClang` backend in generator mode (runs `clang -E` for headers that include heavy OS SDK headers)
+  - [ ] C compiler layout oracle (`verify.sm`): emits a C probe (`sizeof`/`offsetof` for every non-bitfield field), runs the target C compiler (`clang` / `cl`), and attaches ground-truth `StructLayout` data to `Unit` before emission
+  - [ ] CLI generator tool (`tools/bindgen/main.sm`) and multi-platform generation helper (one file per OS + `#if OS` dispatcher)
+  - [ ] Tests (`tests/run/c_bindings.sm` done; real-header integration tests on Windows and Linux remain open)
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support (RAD plugin as well)

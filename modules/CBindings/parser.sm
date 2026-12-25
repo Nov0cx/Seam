@@ -1,0 +1,992 @@
+// C11 declaration parser (zlib license, see LICENSE-ZLIB).
+
+Parser :: struct {
+    Unit:       *Unit;
+    Alloc:      Allocator;
+    Toks:       [] Token;
+    Pos:        s64;
+    Pack:       s64;
+    EnumValues: *HMap.Map(string, s64);
+    DeclIndex:  *HMap.Map(string, s64); // CName -> index in Unit.Decls (for upgrading forward decls)
+}
+
+parserInit :: (p: *Parser, u: *Unit, toks: [] Token) {
+    a := unitAlloc(u);
+    p.Unit = u;
+    p.Alloc = a;
+    p.Toks = toks;
+    p.Pos = 0;
+    p.Pack = 0;
+    p.EnumValues = HMap.create(string, s64, 128, a);
+    p.DeclIndex = HMap.create(string, s64, 128, a);
+}
+
+pPeek :: (p: *Parser, offset: s64 = 0) -> Token {
+    idx := p.Pos + offset;
+    if idx < 0 || idx >= p.Toks.Count  return .{ Kind = .Eof };
+    return p.Toks[idx];
+}
+
+pAdvance :: (p: *Parser) -> Token {
+    t := pPeek(p);
+    if p.Pos < p.Toks.Count  p.Pos += 1;
+    return t;
+}
+
+pMatch :: (p: *Parser, kind: TokenKind) -> bool {
+    if pPeek(p).Kind == kind {
+        p.Pos += 1;
+        return true;
+    }
+    return false;
+}
+
+pMatchIdent :: (p: *Parser, name: string) -> bool {
+    t := pPeek(p);
+    if t.Kind == .Ident && t.Text == name {
+        p.Pos += 1;
+        return true;
+    }
+    return false;
+}
+
+skipBalanced :: (p: *Parser, open: TokenKind, close: TokenKind) {
+    if pPeek(p).Kind != open  return;
+    depth: s64 = 0;
+    for pPeek(p).Kind != .Eof {
+        k := pPeek(p).Kind;
+        p.Pos += 1;
+        if k == open       depth += 1;
+        else if k == close {
+            depth -= 1;
+            if depth <= 0  break;
+        }
+    }
+}
+
+skipIgnorable :: (p: *Parser) {
+    for pPeek(p).Kind != .Eof {
+        t := pPeek(p);
+        if t.Kind == .PragmaPack {
+            p.Pack = t.PackValue;
+            p.Pos += 1;
+            continue;
+        }
+        if t.Kind == .Ident {
+            if t.Text == "__attribute__" || t.Text == "__declspec" || t.Text == "__alignof__" {
+                p.Pos += 1;
+                if pPeek(p).Kind == .LParen  skipBalanced(p, .LParen, .RParen);
+                continue;
+            }
+            if t.Text == "__extension__" || t.Text == "__cdecl" || t.Text == "__stdcall" ||
+               t.Text == "__fastcall" || t.Text == "__vectorcall" || t.Text == "__forceinline" ||
+               t.Text == "__inline" || t.Text == "__inline__" || t.Text == "_Noreturn" ||
+               t.Text == "WINAPI" || t.Text == "APIENTRY" || t.Text == "CALLBACK" {
+                p.Pos += 1;
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+parseTokens :: (p: *Parser) {
+    for pPeek(p).Kind != .Eof {
+        before := p.Pos;
+        skipIgnorable(p);
+        t := pPeek(p);
+        if t.Kind == .Eof  break;
+
+        if t.Kind == .Semi {
+            p.Pos += 1;
+            continue;
+        }
+        if t.Kind == .RBrace {
+            // Closing brace of `extern "C" { ... }`.
+            p.Pos += 1;
+            continue;
+        }
+
+        // `extern "C" { ... }` or `extern "C" <decl>`
+        if t.Kind == .Ident && t.Text == "extern" && pPeek(p, 1).Kind == .StringLit {
+            p.Pos += 2;
+            if pPeek(p).Kind == .LBrace  p.Pos += 1;
+            continue;
+        }
+
+        if t.Kind == .Ident && t.Text == "typedef" {
+            parseTypedef(p);
+        } else {
+            parseTopLevelDecl(p);
+        }
+
+        // Safety net against infinite loops on malformed C.
+        if p.Pos == before  p.Pos += 1;
+    }
+}
+
+addOrUpdateDecl :: (p: *Parser, decl: Decl) {
+    if decl.CName.Count > 0 && (decl.Kind == .Struct || decl.Kind == .Union || decl.Kind == .Enum) {
+        idxPtr := HMap.getPtr(p.DeclIndex, decl.CName);
+        if idxPtr != null {
+            existing := *p.Unit.Decls[idxPtr.*];
+            if existing.Kind == decl.Kind && existing.Opaque && !decl.Opaque {
+                existing.Opaque = false;
+                existing.Fields = decl.Fields;
+                existing.EnumItems = decl.EnumItems;
+                existing.Pack = decl.Pack;
+                existing.SourceFile = decl.SourceFile;
+                existing.Line = decl.Line;
+                return;
+            }
+            if existing.Kind == decl.Kind && decl.Opaque {
+                // Redundant forward declaration; keep the existing definition.
+                return;
+            }
+        }
+        _ = HMap.set(p.DeclIndex, decl.CName, p.Unit.Decls.Count);
+    }
+    arrayAdd(*p.Unit.Decls, decl);
+}
+
+DeclSpec :: struct {
+    BaseType:   *CType;
+    IsStatic:   bool;
+    IsExtern:   bool;
+    IsInline:   bool;
+    TagName:    string;
+    TagDeclAdded: bool;
+}
+
+parseDeclSpec :: (p: *Parser) -> DeclSpec {
+    spec: DeclSpec;
+    isSigned := false;
+    isUnsigned := false;
+    isShort := false;
+    longCount: s64 = 0;
+    isConst := false;
+    hasBuiltin := false;
+    builtinKind := CTypeKind.Int;
+
+    for pPeek(p).Kind != .Eof {
+        skipIgnorable(p);
+        t := pPeek(p);
+        if t.Kind != .Ident  break;
+        w := t.Text;
+
+        if w == "static"   { spec.IsStatic = true; p.Pos += 1; continue; }
+        if w == "extern"   { spec.IsExtern = true; p.Pos += 1; continue; }
+        if w == "inline"   { spec.IsInline = true; p.Pos += 1; continue; }
+        if w == "register" || w == "auto" || w == "volatile" || w == "restrict" ||
+           w == "__restrict" || w == "__restrict__" || w == "_Atomic" {
+            p.Pos += 1;
+            continue;
+        }
+        if w == "const" {
+            isConst = true;
+            p.Pos += 1;
+            continue;
+        }
+        if w == "signed"   { isSigned = true; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "unsigned" { isUnsigned = true; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "short"    { isShort = true; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "long"     { longCount += 1; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "int"      { hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "void"     { builtinKind = .Void; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "char"     { builtinKind = .Char; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "float"    { builtinKind = .Float; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "double"   { builtinKind = .Double; hasBuiltin = true; p.Pos += 1; continue; }
+        if w == "_Bool" || w == "bool" { builtinKind = .Bool; hasBuiltin = true; p.Pos += 1; continue; }
+
+        if w == "struct" || w == "union" {
+            spec.BaseType = parseStructOrUnionSpec(p, w == "union", *spec);
+            spec.BaseType.IsConst = isConst;
+            return spec;
+        }
+        if w == "enum" {
+            spec.BaseType = parseEnumSpec(p, *spec);
+            spec.BaseType.IsConst = isConst;
+            return spec;
+        }
+
+        // Fixed-width stdint / stddef types or typedef name, only if no base type yet.
+        if !hasBuiltin && spec.BaseType == null {
+            fixedKind, isFixed := mapFixedCType(w);
+            if isFixed {
+                spec.BaseType = newCType(p.Unit, fixedKind);
+                spec.BaseType.IsConst = isConst;
+                p.Pos += 1;
+                continue;
+            }
+            // Treat identifier as a named type only if it is not followed by '(' (which would be a function name).
+            // Or if there is another declarator token after it.
+            spec.BaseType = newCType(p.Unit, .Named);
+            spec.BaseType.Name = w;
+            spec.BaseType.IsConst = isConst;
+            p.Pos += 1;
+            continue;
+        }
+
+        break;
+    }
+
+    if spec.BaseType == null && hasBuiltin {
+        kind := builtinKind;
+        if builtinKind == .Double && longCount > 0 {
+            kind = .LongDouble;
+        } else if builtinKind == .Char {
+            if isUnsigned     kind = .UChar;
+            else if isSigned  kind = .SChar;
+            else              kind = .Char;
+        } else if builtinKind == .Int {
+            if isShort {
+                kind = ifx isUnsigned then CTypeKind.UShort else CTypeKind.Short;
+            } else if longCount >= 2 {
+                kind = ifx isUnsigned then CTypeKind.ULongLong else CTypeKind.LongLong;
+            } else if longCount == 1 {
+                kind = ifx isUnsigned then CTypeKind.ULong else CTypeKind.Long;
+            } else {
+                kind = ifx isUnsigned then CTypeKind.UInt else CTypeKind.Int;
+            }
+        }
+        spec.BaseType = newCType(p.Unit, kind);
+        spec.BaseType.IsConst = isConst;
+    }
+
+    return spec;
+}
+
+mapFixedCType :: (name: string) -> CTypeKind, bool {
+    if name == "int8_t"    return .Int8, true;
+    if name == "uint8_t"   return .UInt8, true;
+    if name == "int16_t"   return .Int16, true;
+    if name == "uint16_t"  return .UInt16, true;
+    if name == "int32_t"   return .Int32, true;
+    if name == "uint32_t"  return .UInt32, true;
+    if name == "int64_t"   return .Int64, true;
+    if name == "uint64_t"  return .UInt64, true;
+    if name == "size_t"    return .SizeT, true;
+    if name == "ssize_t"   return .SSizeT, true;
+    if name == "ptrdiff_t" return .PtrDiffT, true;
+    if name == "intptr_t"  return .IntPtr, true;
+    if name == "uintptr_t" return .UIntPtr, true;
+    return .Void, false;
+}
+
+parseStructOrUnionSpec :: (p: *Parser, isUnion: bool, spec: *DeclSpec) -> *CType {
+    startTok := pAdvance(p); // consume 'struct' or 'union'
+    skipIgnorable(p);
+
+    tag := "";
+    if pPeek(p).Kind == .Ident {
+        tag = pAdvance(p).Text;
+        skipIgnorable(p);
+    }
+
+    if pPeek(p).Kind != .LBrace {
+        // Forward reference or struct type usage: `struct Foo`
+        t := newCType(p.Unit, .Named);
+        t.Name = tag;
+        spec.TagName = tag;
+        return t;
+    }
+
+    // Parse body `{ ... }`.
+    fields := parseStructBody(p);
+
+    if tag.Count > 0 {
+        declKind := ifx isUnion then DeclKind.Union else DeclKind.Struct;
+        addOrUpdateDecl(p, Decl.{
+            Kind       = declKind,
+            Name       = tag,
+            CName      = tag,
+            SourceFile = startTok.File,
+            Line       = startTok.Line,
+            Pack       = p.Pack,
+            Fields     = fields,
+        });
+        spec.TagName = tag;
+        spec.TagDeclAdded = true;
+        t := newCType(p.Unit, .Named);
+        t.Name = tag;
+        return t;
+    }
+
+    // Anonymous struct/union.
+    t := newCType(p.Unit, ifx isUnion then CTypeKind.InlineUnion else CTypeKind.InlineStruct);
+    t.Fields = cast([] Field) fields;
+    t.Pack = p.Pack;
+    return t;
+}
+
+parseStructBody :: (p: *Parser) -> [..] Field {
+    fields: [..] Field;
+    fields.Allocator = p.Alloc;
+    if !pMatch(p, .LBrace)  return fields;
+
+    for pPeek(p).Kind != .Eof && pPeek(p).Kind != .RBrace {
+        before := p.Pos;
+        skipIgnorable(p);
+        if pPeek(p).Kind == .RBrace  break;
+        if pPeek(p).Kind == .Semi {
+            p.Pos += 1;
+            continue;
+        }
+
+        fSpec := parseDeclSpec(p);
+        if fSpec.BaseType == null {
+            skipToSemiOrRBrace(p);
+            if p.Pos == before  p.Pos += 1;
+            continue;
+        }
+
+        // Anonymous nested struct/union: `struct { int a; };`
+        if pPeek(p).Kind == .Semi {
+            p.Pos += 1;
+            if fSpec.BaseType.Kind == .InlineStruct || fSpec.BaseType.Kind == .InlineUnion {
+                arrayAdd(*fields, Field.{
+                    Name  = "",
+                    CName = "",
+                    Type  = fSpec.BaseType,
+                    Offset = -1,
+                });
+            }
+            continue;
+        }
+
+        // One or more declarators separated by ','.
+        for pPeek(p).Kind != .Eof {
+            skipIgnorable(p);
+            // Unnamed bitfield: `unsigned : 4;`
+            if pPeek(p).Kind == .Colon {
+                p.Pos += 1;
+                bw := parseConstExpr(p);
+                arrayAdd(*fields, Field.{
+                    Name     = "",
+                    CName    = "",
+                    Type     = fSpec.BaseType,
+                    BitWidth = bw,
+                    Offset   = -1,
+                });
+            } else {
+                dName, dType := parseDeclarator(p, fSpec.BaseType);
+                bw: s64 = 0;
+                if pMatch(p, .Colon)  bw = parseConstExpr(p);
+                arrayAdd(*fields, Field.{
+                    Name     = dName,
+                    CName    = dName,
+                    Type     = dType,
+                    BitWidth = bw,
+                    Offset   = -1,
+                });
+            }
+            skipIgnorable(p);
+            if pMatch(p, .Comma)  continue;
+            break;
+        }
+        _ = pMatch(p, .Semi);
+        if p.Pos == before  p.Pos += 1;
+    }
+    _ = pMatch(p, .RBrace);
+    return fields;
+}
+
+parseEnumSpec :: (p: *Parser, spec: *DeclSpec) -> *CType {
+    startTok := pAdvance(p); // consume 'enum'
+    skipIgnorable(p);
+
+    tag := "";
+    if pPeek(p).Kind == .Ident {
+        tag = pAdvance(p).Text;
+        skipIgnorable(p);
+    }
+
+    if pPeek(p).Kind != .LBrace {
+        t := newCType(p.Unit, .Named);
+        t.Name = tag;
+        spec.TagName = tag;
+        return t;
+    }
+
+    items := parseEnumBody(p);
+    if tag.Count > 0 {
+        addOrUpdateDecl(p, Decl.{
+            Kind       = .Enum,
+            Name       = tag,
+            CName      = tag,
+            SourceFile = startTok.File,
+            Line       = startTok.Line,
+            EnumItems  = items,
+        });
+        spec.TagName = tag;
+        spec.TagDeclAdded = true;
+        t := newCType(p.Unit, .Named);
+        t.Name = tag;
+        return t;
+    }
+
+    t := newCType(p.Unit, .InlineEnum);
+    t.EnumItems = cast([] EnumItem) items;
+    return t;
+}
+
+parseEnumBody :: (p: *Parser) -> [..] EnumItem {
+    items: [..] EnumItem;
+    items.Allocator = p.Alloc;
+    if !pMatch(p, .LBrace)  return items;
+
+    nextVal: s64 = 0;
+    for pPeek(p).Kind != .Eof && pPeek(p).Kind != .RBrace {
+        skipIgnorable(p);
+        if pPeek(p).Kind == .RBrace  break;
+        if pPeek(p).Kind != .Ident {
+            p.Pos += 1;
+            continue;
+        }
+        name := pAdvance(p).Text;
+        hasVal := false;
+        val := nextVal;
+        if pMatch(p, .Assign) {
+            val = parseConstExpr(p);
+            hasVal = true;
+        }
+        nextVal = val + 1;
+        _ = HMap.set(p.EnumValues, name, val);
+        arrayAdd(*items, EnumItem.{
+            Name     = name,
+            CName    = name,
+            Value    = val,
+            HasValue = hasVal,
+        });
+        skipIgnorable(p);
+        _ = pMatch(p, .Comma);
+    }
+    _ = pMatch(p, .RBrace);
+    return items;
+}
+
+// Parses a C declarator (pointers, function pointers, arrays, function params).
+parseDeclarator :: (p: *Parser, baseType: *CType) -> name: string, type: *CType {
+    cur := baseType;
+    // Leading pointer stars.
+    for true {
+        skipIgnorable(p);
+        if pMatch(p, .Star) {
+            ptr := newCType(p.Unit, .Pointer);
+            ptr.Elem = cur;
+            cur = ptr;
+            // Consume pointer qualifiers: const, volatile, restrict.
+            for pPeek(p).Kind == .Ident {
+                w := pPeek(p).Text;
+                if w == "const" {
+                    ptr.IsConst = true;
+                    p.Pos += 1;
+                } else if w == "volatile" || w == "restrict" || w == "__restrict" || w == "__restrict__" {
+                    p.Pos += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+
+    skipIgnorable(p);
+    name := "";
+
+    // Function pointer or grouped declarator: `(*name)(params)`
+    if pPeek(p).Kind == .LParen {
+        saved := p.Pos;
+        p.Pos += 1;
+        skipIgnorable(p);
+        // Check if this is `(*name)` or `(*)` vs parameter list `(...)`
+        if pPeek(p).Kind == .Star || (pPeek(p).Kind == .Ident && pPeek(p, 1).Kind == .RParen) {
+            innerStars: s64 = 0;
+            for true {
+                skipIgnorable(p);
+                if pMatch(p, .Star) {
+                    innerStars += 1;
+                    for pPeek(p).Kind == .Ident && (pPeek(p).Text == "const" || pPeek(p).Text == "volatile" || pPeek(p).Text == "restrict")  p.Pos += 1;
+                    continue;
+                }
+                break;
+            }
+            skipIgnorable(p);
+            if pPeek(p).Kind == .Ident  name = pAdvance(p).Text;
+            skipIgnorable(p);
+            // Optional array brackets inside grouping.
+            for pPeek(p).Kind == .LBracket  skipBalanced(p, .LBracket, .RBracket);
+            _ = pMatch(p, .RParen);
+
+            // Parse outer suffixes (usually function parameter list).
+            outerType := parseDeclaratorSuffixes(p, cur);
+            for k: 0..<innerStars {
+                if outerType.Kind == .Proc {
+                    // In Seam, proc types are already function pointers, so keep Proc as-is for 1 star.
+                    if k > 0 {
+                        ptr := newCType(p.Unit, .Pointer);
+                        ptr.Elem = outerType;
+                        outerType = ptr;
+                    }
+                } else {
+                    ptr := newCType(p.Unit, .Pointer);
+                    ptr.Elem = outerType;
+                    outerType = ptr;
+                }
+            }
+            return name, outerType;
+        }
+        p.Pos = saved;
+    }
+
+    if pPeek(p).Kind == .Ident {
+        name = pAdvance(p).Text;
+    }
+
+    cur = parseDeclaratorSuffixes(p, cur);
+    return name, cur;
+}
+
+parseDeclaratorSuffixes :: (p: *Parser, baseType: *CType) -> *CType {
+    cur := baseType;
+    for true {
+        skipIgnorable(p);
+        if pPeek(p).Kind == .LBracket {
+            p.Pos += 1;
+            count: s64 = -1;
+            if pPeek(p).Kind != .RBracket {
+                count = parseConstExpr(p);
+            }
+            _ = pMatch(p, .RBracket);
+            arr := newCType(p.Unit, .Array);
+            arr.Elem = cur;
+            arr.ArrayCount = count;
+            cur = arr;
+            continue;
+        }
+        if pPeek(p).Kind == .LParen {
+            params, variadic := parseParamList(p);
+            fn := newCType(p.Unit, .Proc);
+            fn.ReturnType = cur;
+            fn.Params = params;
+            fn.Variadic = variadic;
+            cur = fn;
+            continue;
+        }
+        break;
+    }
+    return cur;
+}
+
+parseParamList :: (p: *Parser) -> params: [] Param, variadic: bool {
+    list: [..] Param;
+    list.Allocator = p.Alloc;
+    variadic := false;
+    if !pMatch(p, .LParen)  return cast([] Param) list, false;
+
+    for pPeek(p).Kind != .Eof && pPeek(p).Kind != .RParen {
+        before := p.Pos;
+        skipIgnorable(p);
+        if pPeek(p).Kind == .RParen  break;
+        if pMatch(p, .Ellipsis) {
+            variadic = true;
+            _ = pMatch(p, .Comma);
+            break;
+        }
+
+        pSpec := parseDeclSpec(p);
+        if pSpec.BaseType == null {
+            for pPeek(p).Kind != .Eof && pPeek(p).Kind != .Comma && pPeek(p).Kind != .RParen  p.Pos += 1;
+            _ = pMatch(p, .Comma);
+            if p.Pos == before  p.Pos += 1;
+            continue;
+        }
+
+        pName, pType := parseDeclarator(p, pSpec.BaseType);
+
+        // Single `(void)` parameter means zero parameters.
+        if pType.Kind == .Void && pName.Count == 0 && list.Count == 0 && pPeek(p).Kind == .RParen {
+            break;
+        }
+
+        // Array parameter decays to pointer in C ABI.
+        if pType.Kind == .Array {
+            ptr := newCType(p.Unit, .Pointer);
+            ptr.Elem = pType.Elem;
+            pType = ptr;
+        }
+
+        arrayAdd(*list, Param.{ Name = pName, CName = pName, Type = pType });
+        skipIgnorable(p);
+        if !pMatch(p, .Comma)  break;
+    }
+    _ = pMatch(p, .RParen);
+    return cast([] Param) list, variadic;
+}
+
+parseTypedef :: (p: *Parser) {
+    startTok := pAdvance(p); // consume 'typedef'
+    spec := parseDeclSpec(p);
+    if spec.BaseType == null {
+        skipToSemiOrRBrace(p);
+        _ = pMatch(p, .Semi);
+        return;
+    }
+
+    for pPeek(p).Kind != .Eof {
+        skipIgnorable(p);
+        if pPeek(p).Kind == .Semi  break;
+        name, type := parseDeclarator(p, spec.BaseType);
+        if name.Count > 0 {
+            if type.Kind == .InlineStruct || type.Kind == .InlineUnion {
+                fields: [..] Field;
+                fields.Allocator = p.Alloc;
+                for type.Fields  arrayAdd(*fields, it);
+                addOrUpdateDecl(p, Decl.{
+                    Kind       = ifx type.Kind == .InlineUnion then DeclKind.Union else DeclKind.Struct,
+                    Name       = name,
+                    CName      = name,
+                    SourceFile = startTok.File,
+                    Line       = startTok.Line,
+                    Pack       = type.Pack,
+                    Fields     = fields,
+                });
+            } else if type.Kind == .InlineEnum {
+                items: [..] EnumItem;
+                items.Allocator = p.Alloc;
+                for type.EnumItems  arrayAdd(*items, it);
+                addOrUpdateDecl(p, Decl.{
+                    Kind       = .Enum,
+                    Name       = name,
+                    CName      = name,
+                    SourceFile = startTok.File,
+                    Line       = startTok.Line,
+                    EnumItems  = items,
+                });
+            } else if type.Kind == .Named && type.Name == name {
+                // `typedef struct Foo Foo;` -> if Foo wasn't defined yet, emit an opaque struct.
+                if !spec.TagDeclAdded && !HMap.contains(p.DeclIndex, name) {
+                    addOrUpdateDecl(p, Decl.{
+                        Kind       = .Struct,
+                        Name       = name,
+                        CName      = name,
+                        SourceFile = startTok.File,
+                        Line       = startTok.Line,
+                        Opaque     = true,
+                    });
+                }
+            } else {
+                arrayAdd(*p.Unit.Decls, Decl.{
+                    Kind       = .Typedef,
+                    Name       = name,
+                    CName      = name,
+                    SourceFile = startTok.File,
+                    Line       = startTok.Line,
+                    Type       = type,
+                });
+            }
+        }
+        skipIgnorable(p);
+        if !pMatch(p, .Comma)  break;
+    }
+    _ = pMatch(p, .Semi);
+}
+
+parseTopLevelDecl :: (p: *Parser) {
+    startTok := pPeek(p);
+    spec := parseDeclSpec(p);
+    if spec.BaseType == null {
+        skipToSemiOrRBrace(p);
+        _ = pMatch(p, .Semi);
+        return;
+    }
+
+    // Standalone `struct Foo { ... };` or forward `struct Foo;` or anonymous `enum { A, B };`
+    if pMatch(p, .Semi) {
+        if spec.BaseType.Kind == .InlineEnum {
+            // Anonymous enum: promote items to top-level constants.
+            for item: spec.BaseType.EnumItems {
+                arrayAdd(*p.Unit.Decls, Decl.{
+                    Kind       = .Constant,
+                    Name       = item.Name,
+                    CName      = item.CName,
+                    SourceFile = startTok.File,
+                    Line       = startTok.Line,
+                    ConstKind  = .Int,
+                    IntValue   = item.Value,
+                });
+            }
+        } else if spec.TagName.Count > 0 && !spec.TagDeclAdded {
+            addOrUpdateDecl(p, Decl.{
+                Kind       = .Struct,
+                Name       = spec.TagName,
+                CName      = spec.TagName,
+                SourceFile = startTok.File,
+                Line       = startTok.Line,
+                Opaque     = true,
+            });
+        }
+        return;
+    }
+
+    for pPeek(p).Kind != .Eof {
+        skipIgnorable(p);
+        if pPeek(p).Kind == .Semi  break;
+        name, type := parseDeclarator(p, spec.BaseType);
+        skipIgnorable(p);
+
+        // Function definition (e.g. `static inline int foo() { ... }`): skip body.
+        if pPeek(p).Kind == .LBrace {
+            skipBalanced(p, .LBrace, .RBrace);
+            return;
+        }
+
+        // Variable initializer: skip `= ...`.
+        if pMatch(p, .Assign) {
+            depth: s64 = 0;
+            for pPeek(p).Kind != .Eof {
+                k := pPeek(p).Kind;
+                if depth == 0 && (k == .Semi || k == .Comma)  break;
+                if k == .LParen || k == .LBrace || k == .LBracket  depth += 1;
+                else if k == .RParen || k == .RBrace || k == .RBracket  depth -= 1;
+                p.Pos += 1;
+            }
+        }
+
+        if name.Count > 0 && !spec.IsStatic && !spec.IsInline {
+            if type.Kind == .Proc {
+                params: [..] Param;
+                params.Allocator = p.Alloc;
+                for type.Params  arrayAdd(*params, it);
+                arrayAdd(*p.Unit.Decls, Decl.{
+                    Kind       = .Proc,
+                    Name       = name,
+                    CName      = name,
+                    SourceFile = startTok.File,
+                    Line       = startTok.Line,
+                    Type       = type.ReturnType,
+                    Params     = params,
+                    Variadic   = type.Variadic,
+                });
+            } else if spec.IsExtern {
+                arrayAdd(*p.Unit.Decls, Decl.{
+                    Kind       = .Var,
+                    Name       = name,
+                    CName      = name,
+                    SourceFile = startTok.File,
+                    Line       = startTok.Line,
+                    Type       = type,
+                });
+            }
+        }
+
+        if !pMatch(p, .Comma)  break;
+    }
+    _ = pMatch(p, .Semi);
+}
+
+skipToSemiOrRBrace :: (p: *Parser) {
+    depth: s64 = 0;
+    for pPeek(p).Kind != .Eof {
+        k := pPeek(p).Kind;
+        if depth == 0 && (k == .Semi || k == .RBrace)  break;
+        if k == .LBrace || k == .LParen || k == .LBracket  depth += 1;
+        else if k == .RBrace || k == .RParen || k == .RBracket  depth -= 1;
+        p.Pos += 1;
+    }
+}
+
+// Evaluates C constant integer expressions (enum values, array sizes, bitfield widths).
+parseConstExpr :: (p: *Parser) -> s64 {
+    return parseConstOr(p);
+}
+
+parseConstOr :: (p: *Parser) -> s64 {
+    v := parseConstXor(p);
+    for pMatch(p, .Pipe)  v |= parseConstXor(p);
+    return v;
+}
+
+parseConstXor :: (p: *Parser) -> s64 {
+    v := parseConstAnd(p);
+    for pMatch(p, .Caret)  v ^= parseConstAnd(p);
+    return v;
+}
+
+parseConstAnd :: (p: *Parser) -> s64 {
+    v := parseConstShift(p);
+    for pMatch(p, .Amp)  v &= parseConstShift(p);
+    return v;
+}
+
+parseConstShift :: (p: *Parser) -> s64 {
+    v := parseConstAdd(p);
+    for pPeek(p).Kind == .LShift || pPeek(p).Kind == .RShift {
+        op := pAdvance(p).Kind;
+        r := parseConstAdd(p);
+        if op == .LShift  v = v << r;
+        else              v = v >> r;
+    }
+    return v;
+}
+
+parseConstAdd :: (p: *Parser) -> s64 {
+    v := parseConstMul(p);
+    for pPeek(p).Kind == .Plus || pPeek(p).Kind == .Minus {
+        op := pAdvance(p).Kind;
+        r := parseConstMul(p);
+        if op == .Plus  v += r;
+        else            v -= r;
+    }
+    return v;
+}
+
+parseConstMul :: (p: *Parser) -> s64 {
+    v := parseConstUnary(p);
+    for pPeek(p).Kind == .Star || pPeek(p).Kind == .Slash || pPeek(p).Kind == .Percent {
+        op := pAdvance(p).Kind;
+        r := parseConstUnary(p);
+        if op == .Star         v *= r;
+        else if op == .Slash   v = ifx r != 0 then v / r else 0;
+        else                   v = ifx r != 0 then v % r else 0;
+    }
+    return v;
+}
+
+parseConstUnary :: (p: *Parser) -> s64 {
+    t := pPeek(p);
+    if t.Kind == .Plus  { p.Pos += 1; return parseConstUnary(p); }
+    if t.Kind == .Minus { p.Pos += 1; return -parseConstUnary(p); }
+    if t.Kind == .Tilde { p.Pos += 1; return ~parseConstUnary(p); }
+    if t.Kind == .Bang  { p.Pos += 1; return ifx parseConstUnary(p) == 0 then 1 else 0; }
+    if t.Kind == .LParen {
+        p.Pos += 1;
+        v := parseConstExpr(p);
+        _ = pMatch(p, .RParen);
+        return v;
+    }
+    if t.Kind == .IntLit {
+        p.Pos += 1;
+        v, _, _ := parseCIntLiteral(t.Text);
+        return v;
+    }
+    if t.Kind == .CharLit {
+        p.Pos += 1;
+        v, _ := parseCCharLiteral(t.Text);
+        return v;
+    }
+    if t.Kind == .Ident {
+        p.Pos += 1;
+        v, ok := HMap.get(p.EnumValues, t.Text);
+        if ok  return v;
+        return 0;
+    }
+    return 0;
+}
+
+// Converts captured object-like macro definitions into DeclKind.Constant when they evaluate cleanly.
+collectMacroConstants :: (pp: *Preprocessor, u: *Unit) {
+    a := unitAlloc(u);
+    for mc: pp.MacroConsts {
+        exp := expandTokens(pp, mc.Tokens, .[mc.Name]);
+        if exp.Count == 0  continue;
+
+        // Single string literal.
+        if exp.Count == 1 && exp[0].Kind == .StringLit {
+            arrayAdd(*u.Decls, Decl.{
+                Kind       = .Constant,
+                Name       = mc.Name,
+                CName      = mc.Name,
+                SourceFile = mc.File,
+                Line       = mc.Line,
+                ConstKind  = .String,
+                RawValue   = exp[0].Text,
+            });
+            continue;
+        }
+
+        // Single float literal (or unary '-' float).
+        if exp.Count == 1 && exp[0].Kind == .FloatLit {
+            arrayAdd(*u.Decls, Decl.{
+                Kind       = .Constant,
+                Name       = mc.Name,
+                CName      = mc.Name,
+                SourceFile = mc.File,
+                Line       = mc.Line,
+                ConstKind  = .Float,
+                RawValue   = stripCFloatSuffix(exp[0].Text),
+            });
+            continue;
+        }
+        if exp.Count == 2 && exp[0].Kind == .Minus && exp[1].Kind == .FloatLit {
+            arrayAdd(*u.Decls, Decl.{
+                Kind       = .Constant,
+                Name       = mc.Name,
+                CName      = mc.Name,
+                SourceFile = mc.File,
+                Line       = mc.Line,
+                ConstKind  = .Float,
+                RawValue   = aprint(a, "-%", stripCFloatSuffix(exp[1].Text)),
+            });
+            continue;
+        }
+
+        // Pure integer constant expression (no unexpanded identifiers or C keywords).
+        if isPureIntTokens(cast([] Token) exp) {
+            e := PPExpr.{ Toks = cast([] Token) exp, Pos = 0 };
+            val := ppParseTernary(*e);
+            if e.Pos == e.Toks.Count {
+                isUnsigned := exp.Count == 1 && exp[0].Kind == .IntLit && isUnsignedLit(exp[0].Text);
+                arrayAdd(*u.Decls, Decl.{
+                    Kind       = .Constant,
+                    Name       = mc.Name,
+                    CName      = mc.Name,
+                    SourceFile = mc.File,
+                    Line       = mc.Line,
+                    ConstKind  = ifx isUnsigned then ConstKind.UInt else ConstKind.Int,
+                    IntValue   = val,
+                    UIntValue  = cast(u64) val,
+                });
+            }
+        }
+    }
+}
+
+isUnsignedLit :: (text: string) -> bool {
+    for i: 0..<text.Count {
+        if text[i] == #char "u" || text[i] == #char "U"  return true;
+    }
+    return false;
+}
+
+stripCFloatSuffix :: (text: string) -> string {
+    end := text.Count;
+    for end > 0 {
+        c := text[end - 1];
+        if c == #char "f" || c == #char "F" || c == #char "l" || c == #char "L"  end -= 1;
+        else  break;
+    }
+    return text[0..<end];
+}
+
+isPureIntTokens :: (toks: [] Token) -> bool {
+    if toks.Count == 0  return false;
+    hasLit := false;
+    for toks {
+        k := it.Kind;
+        if k == .IntLit || k == .CharLit {
+            hasLit = true;
+            continue;
+        }
+        if k == .LParen || k == .RParen || k == .Plus || k == .Minus || k == .Star ||
+           k == .Slash || k == .Percent || k == .Amp || k == .Pipe || k == .Caret ||
+           k == .Tilde || k == .Bang || k == .LShift || k == .RShift || k == .Eq ||
+           k == .Ne || k == .Lt || k == .Le || k == .Gt || k == .Ge || k == .LogAnd ||
+           k == .LogOr || k == .Question || k == .Colon {
+            continue;
+        }
+        return false;
+    }
+    return hasLit;
+}

@@ -1,0 +1,397 @@
+// C11 lexer with line splicing and comment stripping (zlib license, see LICENSE-ZLIB).
+
+TokenKind :: enum u8 {
+    Eof;
+    Newline;
+    Ident;
+    IntLit;
+    FloatLit;
+    StringLit;
+    CharLit;
+    Hash;       // #
+    HashHash;   // ##
+    LParen;     // (
+    RParen;     // )
+    LBrace;     // {
+    RBrace;     // }
+    LBracket;   // [
+    RBracket;   // ]
+    Semi;       // ;
+    Comma;      // ,
+    Dot;        // .
+    Ellipsis;   // ...
+    Arrow;      // ->
+    Question;   // ?
+    Colon;      // :
+    Star;       // *
+    Plus;       // +
+    Minus;      // -
+    Slash;      // /
+    Percent;    // %
+    Amp;        // &
+    Pipe;       // |
+    Caret;      // ^
+    Tilde;      // ~
+    Bang;       // !
+    Assign;     // =
+    Eq;         // ==
+    Ne;         // !=
+    Lt;         // <
+    Le;         // <=
+    Gt;         // >
+    Ge;         // >=
+    LShift;     // <<
+    RShift;     // >>
+    LogAnd;     // &&
+    LogOr;      // ||
+    PlusPlus;   // ++
+    MinusMinus; // --
+    Other;
+    PragmaPack; // synthetic token emitted by preprocessor: IntValue holds pack (0 = default)
+}
+
+Token :: struct {
+    Kind:           TokenKind;
+    Text:           string;
+    File:           string;
+    Line:           s64;
+    AtLineStart:    bool;
+    HasSpaceBefore: bool;
+    PackValue:      s64;
+}
+
+isIdentStart :: (c: u8) -> bool {
+    return Str.isAlpha(c) || c == #char "_" || c == #char "$";
+}
+
+isIdentCont :: (c: u8) -> bool {
+    return Str.isAlnum(c) || c == #char "_" || c == #char "$";
+}
+
+// Removes backslash-newline splices and normalizes CRLF to LF into a newly allocated string.
+normalizeSource :: (src: string, allocator: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, src.Count, allocator);
+    i: s64 = 0;
+    for i < src.Count {
+        c := src[i];
+        if c == #char "\\" {
+            if i + 1 < src.Count && src[i + 1] == #char "\n" {
+                i += 2;
+                continue;
+            }
+            if i + 2 < src.Count && src[i + 1] == #char "\r" && src[i + 2] == #char "\n" {
+                i += 3;
+                continue;
+            }
+        }
+        if c == #char "\r" {
+            if i + 1 < src.Count && src[i + 1] == #char "\n" {
+                builderAppendByte(*b, #char "\n");
+                i += 2;
+                continue;
+            }
+            builderAppendByte(*b, #char "\n");
+            i += 1;
+            continue;
+        }
+        builderAppendByte(*b, c);
+        i += 1;
+    }
+    return builderStringView(*b);
+}
+
+// Lexes normalized C source into tokens, preserving Newline tokens for the preprocessor.
+lexC :: (rawSource: string, file: string, allocator: Allocator) -> [..] Token {
+    src := normalizeSource(rawSource, allocator);
+    tokens: [..] Token;
+    tokens.Allocator = allocator;
+
+    i: s64 = 0;
+    line: s64 = 1;
+    atLineStart := true;
+    hadSpace := false;
+
+    for i < src.Count {
+        c := src[i];
+
+        // Horizontal whitespace.
+        if c == #char " " || c == #char "\t" || c == 11 || c == 12 {
+            hadSpace = true;
+            i += 1;
+            continue;
+        }
+
+        // Newline.
+        if c == #char "\n" {
+            arrayAdd(*tokens, Token.{
+                Kind = .Newline,
+                Text = "\n",
+                File = file,
+                Line = line,
+                AtLineStart = atLineStart,
+                HasSpaceBefore = hadSpace,
+            });
+            line += 1;
+            atLineStart = true;
+            hadSpace = false;
+            i += 1;
+            continue;
+        }
+
+        // Line comment.
+        if c == #char "/" && i + 1 < src.Count && src[i + 1] == #char "/" {
+            i += 2;
+            for i < src.Count && src[i] != #char "\n"  i += 1;
+            hadSpace = true;
+            continue;
+        }
+
+        // Block comment.
+        if c == #char "/" && i + 1 < src.Count && src[i + 1] == #char "*" {
+            i += 2;
+            for i < src.Count {
+                if src[i] == #char "\n"  line += 1;
+                if src[i] == #char "*" && i + 1 < src.Count && src[i + 1] == #char "/" {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            hadSpace = true;
+            continue;
+        }
+
+        start := i;
+        tokLine := line;
+        tokLineStart := atLineStart;
+        tokSpace := hadSpace;
+        atLineStart = false;
+        hadSpace = false;
+
+        // Wide/UTF string or char literal prefixes (L"...", u8"...", u"...", U"...").
+        if (c == #char "L" || c == #char "u" || c == #char "U") {
+            p := i + 1;
+            if c == #char "u" && p < src.Count && src[p] == #char "8"  p += 1;
+            if p < src.Count && (src[p] == #char "\"" || src[p] == #char "'") {
+                quote := src[p];
+                i = p + 1;
+                for i < src.Count && src[i] != quote && src[i] != #char "\n" {
+                    if src[i] == #char "\\" && i + 1 < src.Count  i += 2;
+                    else  i += 1;
+                }
+                if i < src.Count && src[i] == quote  i += 1;
+                kind := ifx quote == #char "\"" then TokenKind.StringLit else TokenKind.CharLit;
+                arrayAdd(*tokens, Token.{
+                    Kind = kind, Text = src[start..<i], File = file, Line = tokLine,
+                    AtLineStart = tokLineStart, HasSpaceBefore = tokSpace,
+                });
+                continue;
+            }
+        }
+
+        // Identifier.
+        if isIdentStart(c) {
+            i += 1;
+            for i < src.Count && isIdentCont(src[i])  i += 1;
+            arrayAdd(*tokens, Token.{
+                Kind = .Ident, Text = src[start..<i], File = file, Line = tokLine,
+                AtLineStart = tokLineStart, HasSpaceBefore = tokSpace,
+            });
+            continue;
+        }
+
+        // Number literal.
+        if Str.isDigit(c) || (c == #char "." && i + 1 < src.Count && Str.isDigit(src[i + 1])) {
+            isFloat := c == #char ".";
+            i += 1;
+            for i < src.Count {
+                ch := src[i];
+                if ch == #char "." {
+                    isFloat = true;
+                    i += 1;
+                } else if (ch == #char "e" || ch == #char "E" || ch == #char "p" || ch == #char "P") {
+                    // Hex float exponent 'p'/'P' or decimal exponent 'e'/'E' (not hex digit 'e' in 0x...).
+                    isHex := (i - start >= 2) && src[start] == #char "0" && (src[start + 1] == #char "x" || src[start + 1] == #char "X");
+                    if !isHex || ch == #char "p" || ch == #char "P" {
+                        isFloat = true;
+                        i += 1;
+                        if i < src.Count && (src[i] == #char "+" || src[i] == #char "-")  i += 1;
+                    } else {
+                        i += 1;
+                    }
+                } else if Str.isAlnum(ch) || ch == #char "_" || ch == #char "'" {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            kind := ifx isFloat then TokenKind.FloatLit else TokenKind.IntLit;
+            arrayAdd(*tokens, Token.{
+                Kind = kind, Text = src[start..<i], File = file, Line = tokLine,
+                AtLineStart = tokLineStart, HasSpaceBefore = tokSpace,
+            });
+            continue;
+        }
+
+        // String literal.
+        if c == #char "\"" {
+            i += 1;
+            for i < src.Count && src[i] != #char "\"" && src[i] != #char "\n" {
+                if src[i] == #char "\\" && i + 1 < src.Count  i += 2;
+                else  i += 1;
+            }
+            if i < src.Count && src[i] == #char "\""  i += 1;
+            arrayAdd(*tokens, Token.{
+                Kind = .StringLit, Text = src[start..<i], File = file, Line = tokLine,
+                AtLineStart = tokLineStart, HasSpaceBefore = tokSpace,
+            });
+            continue;
+        }
+
+        // Char literal.
+        if c == #char "'" {
+            i += 1;
+            for i < src.Count && src[i] != #char "'" && src[i] != #char "\n" {
+                if src[i] == #char "\\" && i + 1 < src.Count  i += 2;
+                else  i += 1;
+            }
+            if i < src.Count && src[i] == #char "'"  i += 1;
+            arrayAdd(*tokens, Token.{
+                Kind = .CharLit, Text = src[start..<i], File = file, Line = tokLine,
+                AtLineStart = tokLineStart, HasSpaceBefore = tokSpace,
+            });
+            continue;
+        }
+
+        // Operators and punctuation.
+        kind := TokenKind.Other;
+        next: u8 = ifx i + 1 < src.Count then src[i + 1] else 0;
+        next2: u8 = ifx i + 2 < src.Count then src[i + 2] else 0;
+        i += 1;
+
+        if c == #char "#" {
+            if next == #char "#" { kind = .HashHash; i += 1; } else { kind = .Hash; }
+        } else if c == #char "(" { kind = .LParen; }
+        else if c == #char ")" { kind = .RParen; }
+        else if c == #char "{" { kind = .LBrace; }
+        else if c == #char "}" { kind = .RBrace; }
+        else if c == #char "[" { kind = .LBracket; }
+        else if c == #char "]" { kind = .RBracket; }
+        else if c == #char ";" { kind = .Semi; }
+        else if c == #char "," { kind = .Comma; }
+        else if c == #char "?" { kind = .Question; }
+        else if c == #char ":" { kind = .Colon; }
+        else if c == #char "~" { kind = .Tilde; }
+        else if c == #char "*" { kind = .Star; }
+        else if c == #char "/" { kind = .Slash; }
+        else if c == #char "%" { kind = .Percent; }
+        else if c == #char "^" { kind = .Caret; }
+        else if c == #char "." {
+            if next == #char "." && next2 == #char "." { kind = .Ellipsis; i += 2; }
+            else { kind = .Dot; }
+        } else if c == #char "-" {
+            if next == #char ">" { kind = .Arrow; i += 1; }
+            else if next == #char "-" { kind = .MinusMinus; i += 1; }
+            else { kind = .Minus; }
+        } else if c == #char "+" {
+            if next == #char "+" { kind = .PlusPlus; i += 1; }
+            else { kind = .Plus; }
+        } else if c == #char "&" {
+            if next == #char "&" { kind = .LogAnd; i += 1; }
+            else { kind = .Amp; }
+        } else if c == #char "|" {
+            if next == #char "|" { kind = .LogOr; i += 1; }
+            else { kind = .Pipe; }
+        } else if c == #char "=" {
+            if next == #char "=" { kind = .Eq; i += 1; }
+            else { kind = .Assign; }
+        } else if c == #char "!" {
+            if next == #char "=" { kind = .Ne; i += 1; }
+            else { kind = .Bang; }
+        } else if c == #char "<" {
+            if next == #char "<" { kind = .LShift; i += 1; }
+            else if next == #char "=" { kind = .Le; i += 1; }
+            else { kind = .Lt; }
+        } else if c == #char ">" {
+            if next == #char ">" { kind = .RShift; i += 1; }
+            else if next == #char "=" { kind = .Ge; i += 1; }
+            else { kind = .Gt; }
+        }
+
+        arrayAdd(*tokens, Token.{
+            Kind = kind, Text = src[start..<i], File = file, Line = tokLine,
+            AtLineStart = tokLineStart, HasSpaceBefore = tokSpace,
+        });
+    }
+
+    return tokens;
+}
+
+// Parses a C integer literal (decimal, 0x hex, 0b binary, 0 octal) with optional U/L suffixes.
+parseCIntLiteral :: (text: string) -> val: s64, isUnsigned: bool, ok: bool {
+    if text.Count == 0  return 0, false, false;
+    isUnsigned := false;
+    end := text.Count;
+    for end > 0 {
+        c := text[end - 1];
+        if c == #char "u" || c == #char "U" {
+            isUnsigned = true;
+            end -= 1;
+        } else if c == #char "l" || c == #char "L" {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0  return 0, false, false;
+    digits := text[0..<end];
+
+    base: u64 = 10;
+    start: s64 = 0;
+    if digits.Count >= 2 && digits[0] == #char "0" {
+        if digits[1] == #char "x" || digits[1] == #char "X" {
+            base = 16;
+            start = 2;
+        } else if digits[1] == #char "b" || digits[1] == #char "B" {
+            base = 2;
+            start = 2;
+        } else {
+            base = 8;
+            start = 1;
+        }
+    }
+    if start >= digits.Count  return 0, isUnsigned, true;
+
+    acc: u64 = 0;
+    for i: start..<digits.Count {
+        c := digits[i];
+        if c == #char "'"  continue;
+        d: u64 = 0;
+        if c >= #char "0" && c <= #char "9"  d = cast(u64) (c - #char "0");
+        else if c >= #char "a" && c <= #char "f"  d = cast(u64) (c - #char "a" + 10);
+        else if c >= #char "A" && c <= #char "F"  d = cast(u64) (c - #char "A" + 10);
+        else  return 0, false, false;
+        if d >= base  return 0, false, false;
+        acc = acc * base + d;
+    }
+    return cast(s64) acc, isUnsigned, true;
+}
+
+parseCCharLiteral :: (text: string) -> val: s64, ok: bool {
+    // Find first quote.
+    q := Str.indexOf(text, #char "'");
+    if q < 0 || q + 2 >= text.Count  return 0, false;
+    c := text[q + 1];
+    if c == #char "\\" && q + 2 < text.Count {
+        esc := text[q + 2];
+        if esc == #char "n"   return 10, true;
+        if esc == #char "r"   return 13, true;
+        if esc == #char "t"   return 9, true;
+        if esc == #char "0"   return 0, true;
+        if esc == #char "\\"  return 92, true;
+        if esc == #char "'"   return 39, true;
+        return cast(s64) esc, true;
+    }
+    return cast(s64) c, true;
+}

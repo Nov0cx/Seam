@@ -1,0 +1,364 @@
+// CBindings emitter: generates Seam source and platform dispatchers (zlib license, see LICENSE-ZLIB).
+
+EmitContext :: struct {
+    Unit:      *Unit;
+    Opts:      EmitOptions;
+    NameMap:   *HMap.Map(string, string); // CName -> current Seam Name for types
+    LibConst:  string;
+    B:         *StringBuilder;
+}
+
+emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 8192, allocator);
+
+    nameMap := HMap.create(string, string, 128, TEMP);
+    for decl: u.Decls {
+        if decl.Skip  continue;
+        if decl.Kind == .Struct || decl.Kind == .Union || decl.Kind == .Enum || decl.Kind == .Typedef {
+            if decl.CName.Count > 0  _ = HMap.set(nameMap, decl.CName, decl.Name);
+        }
+    }
+
+    libConst := opts.LibraryConstName;
+    if libConst.Count == 0 {
+        srcName := ifx opts.Library.Count > 0 then opts.Library else opts.SystemLibrary;
+        if srcName.Count > 0  libConst = defaultLibConstName(srcName, TEMP);
+        else                  libConst = "C_LIB";
+    }
+
+    ctx := EmitContext.{
+        Unit     = u,
+        Opts     = opts,
+        NameMap  = nameMap,
+        LibConst = libConst,
+        B        = *b,
+    };
+
+    if opts.HeaderComment.Count > 0 {
+        builderAppend(*b, opts.HeaderComment);
+        if !Str.endsWith(opts.HeaderComment, "\n")  builderAppendByte(*b, #char "\n");
+        builderAppendByte(*b, #char "\n");
+    }
+
+    // Library directive.
+    if !opts.DynamicLoader {
+        if opts.Library.Count > 0 {
+            builderAppend(*b, tprint("% :: #library \"%\";\n\n", libConst, opts.Library));
+        } else if opts.SystemLibrary.Count > 0 {
+            builderAppend(*b, tprint("% :: #system_library \"%\";\n\n", libConst, opts.SystemLibrary));
+        }
+    }
+
+    // 1. Constants.
+    for decl: u.Decls {
+        if decl.Skip || decl.Kind != .Constant  continue;
+        emitConstant(*ctx, decl);
+    }
+
+    // 2. Types (enums, structs, unions, typedefs).
+    for decl: u.Decls {
+        if decl.Skip  continue;
+        if decl.Kind == .Enum     emitEnum(*ctx, decl);
+        else if decl.Kind == .Struct || decl.Kind == .Union  emitStructOrUnion(*ctx, decl);
+        else if decl.Kind == .Typedef  emitTypedef(*ctx, decl);
+    }
+
+    // 3. Procedures.
+    if opts.DynamicLoader {
+        emitDynamicProcTable(*ctx);
+    } else {
+        for decl: u.Decls {
+            if decl.Skip || decl.Kind != .Proc  continue;
+            emitForeignProc(*ctx, decl);
+        }
+    }
+
+    // 4. Layout asserts (for structs with verified layout data).
+    if opts.VerifyLayouts {
+        for decl: u.Decls {
+            if decl.Skip || (decl.Kind != .Struct && decl.Kind != .Union) || decl.Opaque  continue;
+            if !decl.Layout.Verified  continue;
+            emitLayoutAsserts(*ctx, decl);
+        }
+    }
+
+    res := builderToString(*b, allocator);
+    builderFree(*b);
+    return res;
+}
+
+emitConstant :: (ctx: *EmitContext, decl: Decl) {
+    name := sanitizeIdent(decl.Name);
+    if decl.ConstKind == .Int {
+        builderAppend(ctx.B, tprint("% :: %;\n", name, decl.IntValue));
+    } else if decl.ConstKind == .UInt {
+        builderAppend(ctx.B, tprint("% :: %;\n", name, decl.UIntValue));
+    } else if decl.ConstKind == .Float || decl.ConstKind == .String || decl.ConstKind == .Expr {
+        builderAppend(ctx.B, tprint("% :: %;\n", name, decl.RawValue));
+    }
+}
+
+emitEnum :: (ctx: *EmitContext, decl: Decl) {
+    name := sanitizeIdent(decl.Name);
+    kw := ifx decl.IsFlags then "enum_flags" else "enum";
+    backing := decl.EnumBacking;
+    if backing.Count == 0  backing = ifx decl.IsFlags then "u32" else "s32";
+
+    builderAppend(ctx.B, tprint("\n% :: % % {\n", name, kw, backing));
+    for item: decl.EnumItems {
+        mName := sanitizeEnumMember(item.Name);
+        builderAppend(ctx.B, tprint("    % :: %;\n", mName, item.Value));
+    }
+    builderAppend(ctx.B, "}\n");
+}
+
+emitStructOrUnion :: (ctx: *EmitContext, decl: Decl) {
+    name := sanitizeIdent(decl.Name);
+    kw := ifx decl.Kind == .Union then "union" else "struct";
+    if decl.Opaque || decl.Fields.Count == 0 {
+        builderAppend(ctx.B, tprint("\n% :: % {}\n", name, kw));
+        return;
+    }
+    tag := ifx decl.Kind == .Struct then " #c_layout" else "";
+    builderAppend(ctx.B, tprint("\n% :: %% {\n", name, kw, tag));
+    emitFields(ctx, cast([] Field) decl.Fields, "    ");
+    builderAppend(ctx.B, "}\n");
+}
+
+emitFields :: (ctx: *EmitContext, fields: [] Field, indent: string) {
+    padIdx: s64 = 0;
+    for f: fields {
+        if f.Name.Count == 0 && (f.Type.Kind == .InlineStruct || f.Type.Kind == .InlineUnion) {
+            kw := ifx f.Type.Kind == .InlineUnion then "union" else "struct";
+            tag := ifx f.Type.Kind == .InlineStruct then " #c_layout" else "";
+            builderAppend(ctx.B, tprint("%using _anon%: %% {\n", indent, padIdx, kw, tag));
+            padIdx += 1;
+            emitFields(ctx, f.Type.Fields, tprint("%    ", indent));
+            builderAppend(ctx.B, tprint("%};\n", indent));
+            continue;
+        }
+        fName := f.Name;
+        if fName.Count == 0 {
+            fName = tprint("_pad%", padIdx);
+            padIdx += 1;
+        } else {
+            fName = sanitizeIdent(fName);
+        }
+        builderAppend(ctx.B, tprint("%%: ", indent, fName));
+        emitType(ctx, f.Type, indent);
+        if f.BitWidth > 0 {
+            builderAppend(ctx.B, tprint(" #bits %", f.BitWidth));
+        }
+        builderAppend(ctx.B, ";\n");
+    }
+}
+
+emitTypedef :: (ctx: *EmitContext, decl: Decl) {
+    name := sanitizeIdent(decl.Name);
+    builderAppend(ctx.B, tprint("\n% :: ", name));
+    emitType(ctx, decl.Type, "");
+    builderAppend(ctx.B, ";\n");
+}
+
+emitForeignProc :: (ctx: *EmitContext, decl: Decl) {
+    name := sanitizeIdent(decl.Name);
+    builderAppend(ctx.B, tprint("% :: (", name));
+    emitParamList(ctx, cast([] Param) decl.Params, decl.Variadic);
+    builderAppendByte(ctx.B, #char ")");
+    if decl.Type != null && decl.Type.Kind != .Void {
+        builderAppend(ctx.B, " -> ");
+        emitType(ctx, decl.Type, "");
+    }
+    builderAppend(ctx.B, tprint(" #foreign %", ctx.LibConst));
+    if decl.CName.Count > 0 && decl.CName != name {
+        builderAppend(ctx.B, tprint(" \"%\"", decl.CName));
+    }
+    if decl.Variadic  builderAppend(ctx.B, " #c_variadic");
+    builderAppend(ctx.B, ";\n");
+}
+
+emitDynamicProcTable :: (ctx: *EmitContext) {
+    builderAppend(ctx.B, "\nProcs :: struct {\n");
+    for decl: ctx.Unit.Decls {
+        if decl.Skip || decl.Kind != .Proc  continue;
+        name := sanitizeIdent(decl.Name);
+        builderAppend(ctx.B, tprint("    %: (", name));
+        emitParamList(ctx, cast([] Param) decl.Params, decl.Variadic);
+        builderAppendByte(ctx.B, #char ")");
+        if decl.Type != null && decl.Type.Kind != .Void {
+            builderAppend(ctx.B, " -> ");
+            emitType(ctx, decl.Type, "");
+        }
+        builderAppend(ctx.B, " #c_call");
+        if decl.Variadic  builderAppend(ctx.B, " #c_variadic");
+        builderAppend(ctx.B, ";\n");
+    }
+    builderAppend(ctx.B, "}\n");
+}
+
+emitParamList :: (ctx: *EmitContext, params: [] Param, variadic: bool) {
+    for p: params {
+        if itIndex > 0  builderAppend(ctx.B, ", ");
+        pName := ifx p.Name.Count > 0 then sanitizeIdent(p.Name) else tprint("p%", itIndex);
+        builderAppend(ctx.B, tprint("%: ", pName));
+        emitType(ctx, p.Type, "");
+    }
+    if variadic {
+        if params.Count > 0  builderAppend(ctx.B, ", ");
+        builderAppend(ctx.B, "args: ..");
+    }
+}
+
+emitLayoutAsserts :: (ctx: *EmitContext, decl: Decl) {
+    name := sanitizeIdent(decl.Name);
+    builderAppend(ctx.B, tprint("#assert sizeOf(%) == %;\n", name, decl.Layout.Size));
+    for f: decl.Fields {
+        if f.BitWidth > 0 || !f.HasOffset || f.Name.Count == 0  continue;
+        fName := sanitizeIdent(f.Name);
+        builderAppend(ctx.B, tprint("#assert offsetOf(%, %) == %;\n", name, fName, f.Offset));
+    }
+}
+
+emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
+    if t == null {
+        builderAppend(ctx.B, "*void");
+        return;
+    }
+    longBits := ctx.Unit.Target.LongSize * 8;
+    ptrBits := ctx.Unit.Target.PointerSize * 8;
+
+    if t.Kind == {
+        case .Void;       builderAppend(ctx.B, "void");
+        case .Bool;       builderAppend(ctx.B, "bool");
+        case .Char;       builderAppend(ctx.B, "u8");
+        case .SChar;      builderAppend(ctx.B, "s8");
+        case .UChar;      builderAppend(ctx.B, "u8");
+        case .Short;      builderAppend(ctx.B, "s16");
+        case .UShort;     builderAppend(ctx.B, "u16");
+        case .Int;        builderAppend(ctx.B, "s32");
+        case .UInt;       builderAppend(ctx.B, "u32");
+        case .Long;       builderAppend(ctx.B, ifx longBits == 64 then "s64" else "s32");
+        case .ULong;      builderAppend(ctx.B, ifx longBits == 64 then "u64" else "u32");
+        case .LongLong;   builderAppend(ctx.B, "s64");
+        case .ULongLong;  builderAppend(ctx.B, "u64");
+        case .Float;      builderAppend(ctx.B, "f32");
+        case .Double;     builderAppend(ctx.B, "f64");
+        case .LongDouble; builderAppend(ctx.B, "f64");
+        case .Int8;       builderAppend(ctx.B, "s8");
+        case .UInt8;      builderAppend(ctx.B, "u8");
+        case .Int16;      builderAppend(ctx.B, "s16");
+        case .UInt16;     builderAppend(ctx.B, "u16");
+        case .Int32;      builderAppend(ctx.B, "s32");
+        case .UInt32;     builderAppend(ctx.B, "u32");
+        case .Int64;      builderAppend(ctx.B, "s64");
+        case .UInt64;     builderAppend(ctx.B, "u64");
+        case .SizeT;      builderAppend(ctx.B, ifx ptrBits == 64 then "u64" else "u32");
+        case .SSizeT;     builderAppend(ctx.B, ifx ptrBits == 64 then "s64" else "s32");
+        case .PtrDiffT;   builderAppend(ctx.B, ifx ptrBits == 64 then "s64" else "s32");
+        case .IntPtr;     builderAppend(ctx.B, ifx ptrBits == 64 then "s64" else "s32");
+        case .UIntPtr;    builderAppend(ctx.B, ifx ptrBits == 64 then "u64" else "u32");
+        case .Pointer;
+            builderAppendByte(ctx.B, #char "*");
+            emitType(ctx, t.Elem, indent);
+        case .Array;
+            if t.ArrayCount >= 0 {
+                builderAppend(ctx.B, tprint("[%] ", t.ArrayCount));
+                emitType(ctx, t.Elem, indent);
+            } else {
+                builderAppendByte(ctx.B, #char "*");
+                emitType(ctx, t.Elem, indent);
+            }
+        case .Proc;
+            builderAppend(ctx.B, "#type (");
+            emitParamList(ctx, t.Params, t.Variadic);
+            builderAppendByte(ctx.B, #char ")");
+            if t.ReturnType != null && t.ReturnType.Kind != .Void {
+                builderAppend(ctx.B, " -> ");
+                emitType(ctx, t.ReturnType, indent);
+            }
+            builderAppend(ctx.B, " #c_call");
+        case .Named;
+            mapped, ok := HMap.get(ctx.NameMap, t.Name);
+            if ok  builderAppend(ctx.B, sanitizeIdent(mapped));
+            else   builderAppend(ctx.B, sanitizeIdent(t.Name));
+        case .InlineStruct;
+            builderAppend(ctx.B, "struct #c_layout {\n");
+            emitFields(ctx, t.Fields, tprint("%    ", indent));
+            builderAppend(ctx.B, tprint("%}", indent));
+        case .InlineUnion;
+            builderAppend(ctx.B, "union {\n");
+            emitFields(ctx, t.Fields, tprint("%    ", indent));
+            builderAppend(ctx.B, tprint("%}", indent));
+        case .InlineEnum;
+            builderAppend(ctx.B, "s32");
+    }
+}
+
+// Emits a single dispatcher `.sm` file that loads per-OS generated binding files via `#if OS`.
+emitPlatformDispatcher :: (platforms: [] PlatformBinding, headerComment := "", allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 512, allocator);
+    if headerComment.Count > 0 {
+        builderAppend(*b, headerComment);
+        if !Str.endsWith(headerComment, "\n")  builderAppendByte(*b, #char "\n");
+        builderAppendByte(*b, #char "\n");
+    }
+    for p: platforms {
+        osName := "Windows";
+        if p.OS == .Linux       osName = "Linux";
+        else if p.OS == .MacOS  osName = "MacOS";
+
+        if itIndex == 0 {
+            builderAppend(*b, tprint("#if OS == .% {\n", osName));
+        } else {
+            builderAppend(*b, tprint("} else #if OS == .% {\n", osName));
+        }
+        builderAppend(*b, tprint("    #load \"%\";\n", p.FileName));
+    }
+    if platforms.Count > 0  builderAppend(*b, "}\n");
+    res := builderToString(*b, allocator);
+    builderFree(*b);
+    return res;
+}
+
+defaultLibConstName :: (path: string, allocator: Allocator) -> string {
+    // Take basename without extension and convert to UPPER_SNAKE_CASE.
+    slash := Str.lastIndexOf(path, #char "/");
+    bslash := Str.lastIndexOf(path, #char "\\");
+    start := (ifx slash > bslash then slash else bslash) + 1;
+    base := path[start..<path.Count];
+    dot := Str.lastIndexOf(base, #char ".");
+    if dot > 0  base = base[0..<dot];
+
+    b: StringBuilder;
+    builderInit(*b, base.Count, allocator);
+    for i: 0..<base.Count {
+        c := base[i];
+        if Str.isAlnum(c)  builderAppendByte(*b, Str.toUpper(c));
+        else               builderAppendByte(*b, #char "_");
+    }
+    res := builderToString(*b, allocator);
+    builderFree(*b);
+    return ifx res.Count > 0 then res else "C_LIB";
+}
+
+sanitizeEnumMember :: (name: string) -> string {
+    if name.Count > 0 && Str.isDigit(name[0])  return tprint("_%", name);
+    return sanitizeIdent(name);
+}
+
+sanitizeIdent :: (name: string) -> string {
+    if isSeamKeyword(name)  return tprint("%_", name);
+    return name;
+}
+
+isSeamKeyword :: (s: string) -> bool {
+    return s == "if" || s == "else" || s == "ifx" || s == "then" || s == "for" ||
+           s == "switch" || s == "case" || s == "return" || s == "break" || s == "continue" ||
+           s == "defer" || s == "errdefer" || s == "using" || s == "cast" || s == "xx" ||
+           s == "struct" || s == "union" || s == "enum" || s == "enum_flags" ||
+           s == "true" || s == "false" || s == "null" || s == "context" || s == "push_context" ||
+           s == "or_return" || s == "or_else" || s == "or_break" || s == "sizeOf" ||
+           s == "alignOf" || s == "offsetOf" || s == "typeOf" || s == "typeInfo";
+}

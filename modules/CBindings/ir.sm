@@ -1,0 +1,264 @@
+// CBindings IR: mutable C declaration model (zlib license, see LICENSE-ZLIB).
+
+TargetOS :: enum u8 {
+    Windows;
+    Linux;
+    MacOS;
+}
+
+Target :: struct {
+    OS:          TargetOS = TargetOS.Windows;
+    PointerSize: s64 = 8;
+    LongSize:    s64 = 4; // 4 on Windows x64 (LLP64), 8 on Linux/macOS x64 (LP64)
+}
+
+#if OS == .Windows {
+    HOST_TARGET :: Target.{ OS = .Windows, PointerSize = 8, LongSize = 4 };
+} else #if OS == .Linux {
+    HOST_TARGET :: Target.{ OS = .Linux, PointerSize = 8, LongSize = 8 };
+} else {
+    HOST_TARGET :: Target.{ OS = .MacOS, PointerSize = 8, LongSize = 8 };
+}
+
+hostTarget :: () -> Target {
+    return HOST_TARGET;
+}
+
+CTypeKind :: enum u8 {
+    Void;
+    Bool;
+    Char;
+    SChar;
+    UChar;
+    Short;
+    UShort;
+    Int;
+    UInt;
+    Long;
+    ULong;
+    LongLong;
+    ULongLong;
+    Float;
+    Double;
+    LongDouble;
+    Int8;
+    UInt8;
+    Int16;
+    UInt16;
+    Int32;
+    UInt32;
+    Int64;
+    UInt64;
+    SizeT;
+    SSizeT;
+    PtrDiffT;
+    IntPtr;
+    UIntPtr;
+    Pointer;
+    Array;
+    Proc;
+    Named;
+    InlineStruct;
+    InlineUnion;
+    InlineEnum;
+}
+
+CType :: struct {
+    Kind:       CTypeKind;
+    IsConst:    bool;
+    Name:       string;       // C name for Named
+    Elem:       *CType;       // Pointer target or Array element
+    ArrayCount: s64;          // >= 0 for fixed array, -1 for unsized/flexible
+    ReturnType: *CType;       // Proc return type
+    Params:     [] Param;     // Proc parameters
+    Variadic:   bool;         // Proc varargs
+    Fields:     [] Field;     // InlineStruct / InlineUnion
+    EnumItems:  [] EnumItem;  // InlineEnum
+    Pack:       s64;
+}
+
+Field :: struct {
+    Name:      string; // Seam field name (empty for anonymous struct/union or padding bitfield)
+    CName:     string; // original C field name
+    Type:      *CType;
+    BitWidth:  s64;    // 0 if not a bitfield
+    Offset:    s64;    // byte offset from C layout oracle, -1 if unknown
+    HasOffset: bool;
+}
+
+EnumItem :: struct {
+    Name:     string;
+    CName:    string;
+    Value:    s64;
+    HasValue: bool;
+    RawExpr:  string;
+}
+
+Param :: struct {
+    Name:  string;
+    CName: string;
+    Type:  *CType;
+}
+
+StructLayout :: struct {
+    Size:     s64;
+    Align:    s64;
+    Verified: bool;
+}
+
+DeclKind :: enum u8 {
+    Struct;
+    Union;
+    Enum;
+    Typedef;
+    Proc;
+    Constant;
+    Var;
+}
+
+ConstKind :: enum u8 {
+    Int;
+    UInt;
+    Float;
+    String;
+    Expr;
+}
+
+Decl :: struct {
+    Kind:        DeclKind;
+    Name:        string;       // Seam name (mutable by transforms)
+    CName:       string;       // original C identifier
+    SourceFile:  string;
+    Line:        s64;
+    Skip:        bool;
+    Opaque:      bool;
+    IsFlags:     bool;
+    EnumBacking: string;       // e.g. "s32", "u32"; empty uses default
+    Pack:        s64;
+    Layout:      StructLayout;
+    Fields:      [..] Field;
+    EnumItems:   [..] EnumItem;
+    Type:        *CType;       // Typedef target, Var type, or Proc return type
+    Params:      [..] Param;   // Proc parameters
+    Variadic:    bool;         // Proc varargs
+    ConstKind:   ConstKind;
+    IntValue:    s64;
+    UIntValue:   u64;
+    RawValue:    string;
+}
+
+Diagnostic :: struct {
+    File:    string;
+    Line:    s64;
+    Message: string;
+    IsError: bool;
+}
+
+Unit :: struct #no_copy {
+    Arena:       Arena;
+    Target:      Target;
+    HeaderPath:  string;
+    Decls:       [..] Decl;
+    Diagnostics: [..] Diagnostic;
+    HasErrors:   bool;
+}
+
+FileReaderProc :: #type (path: string, userData: *void, allocator: Allocator) -> content: string, ok: bool;
+
+ParseOptions :: struct {
+    Target:               Target = HOST_TARGET;
+    IncludeDirs:          [] string;
+    Defines:              [] string; // "NAME" or "NAME=VALUE"
+    FromHeaders:          [] string; // if non-empty, only keep decls from matching header paths
+    CaptureMacroConsts:   bool = true;
+    PreprocessWithClang:  bool = false;
+    ClangPath:            string = "clang";
+    FileReader:           FileReaderProc;
+    FileReaderData:       *void;
+}
+
+EmitOptions :: struct {
+    Library:          string;       // "#library \"...\"" path
+    SystemLibrary:    string;       // "#system_library \"...\"" name
+    LibraryConstName: string;       // defaults to upper-cased library name
+    DynamicLoader:    bool = false; // emit proc pointer table instead of #foreign
+    VerifyLayouts:    bool = true;  // emit #assert sizeOf/offsetOf for verified structs
+    HeaderComment:    string;
+}
+
+VisitAction :: enum u8 {
+    Keep;
+    Skip;
+}
+
+VisitorProc :: #type (decl: *Decl) -> VisitAction;
+
+CBindingsOptions :: struct {
+    Target:             Target = HOST_TARGET;
+    IncludeDirs:        [] string;
+    Defines:            [] string;
+    FromHeaders:        [] string;
+    Include:            [] string;
+    Exclude:            [] string;
+    StripPrefixes:      [] string;
+    SeamNaming:         bool = false;
+    Library:            string;
+    SystemLibrary:      string;
+    LibraryConstName:   string;
+    DynamicLoader:      bool = false;
+    VerifyLayouts:      bool = true;
+    CaptureMacroConsts: bool = true;
+}
+
+PlatformBinding :: struct {
+    OS:       TargetOS;
+    FileName: string;
+}
+
+unitInit :: (u: *Unit, target: Target, headerPath: string) {
+    arenaInit(*u.Arena, 64 * 1024);
+    a := arenaAllocator(*u.Arena);
+    u.Target = target;
+    u.HeaderPath = cloneString(headerPath, a);
+    u.Decls.Allocator = a;
+    u.Diagnostics.Allocator = a;
+    u.HasErrors = false;
+}
+
+freeUnit :: (u: *Unit) {
+    arenaFree(*u.Arena);
+    emptyDecls: [..] Decl;
+    emptyDiags: [..] Diagnostic;
+    u.Decls = emptyDecls;
+    u.Diagnostics = emptyDiags;
+    u.HasErrors = false;
+}
+
+unitAlloc :: (u: *Unit) -> Allocator {
+    return arenaAllocator(*u.Arena);
+}
+
+unitAddDiag :: (u: *Unit, file: string, line: s64, msg: string, isError: bool) {
+    a := unitAlloc(u);
+    arrayAdd(*u.Diagnostics, Diagnostic.{
+        File    = cloneString(file, a),
+        Line    = line,
+        Message = cloneString(msg, a),
+        IsError = isError,
+    });
+    if isError  u.HasErrors = true;
+}
+
+newCType :: (u: *Unit, kind: CTypeKind) -> *CType {
+    t := new(CType, unitAlloc(u));
+    t.Kind = kind;
+    t.ArrayCount = -1;
+    return t;
+}
+
+cloneString :: (s: string, allocator: Allocator) -> string {
+    if s.Count <= 0  return "";
+    buf := newArray(s.Count, u8, allocator);
+    copyBytes(buf.Data, s.Data, s.Count);
+    return cast(string) buf;
+}

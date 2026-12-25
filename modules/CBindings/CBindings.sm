@@ -1,0 +1,108 @@
+// CBindings module: C header parser and Seam binding generator (zlib license, see LICENSE-ZLIB).
+//
+// 3-stage pipeline: parse -> transform -> emit.
+// Works both in generator scripts (writing per-OS .sm files with C-verified layout asserts)
+// and inline via `#insert #run CBindings.cBindings(...)`.
+
+#import "Core";
+Str      :: #import "Strings";
+HMap     :: #import "HashMap"(impl = "SwissSWAR");
+Compiler :: #import "Compiler";
+FileSystem :: #interface "FileSystem";
+
+#load "ir.sm";
+#load "lexer.sm";
+#load "preproc.sm";
+#load "parser.sm";
+#load "transform.sm";
+#load "emit.sm";
+
+// Parses C header source text directly into a mutable Unit.
+parseSource :: (source: string, filename := "input.h", opts := ParseOptions.{}) -> Unit {
+    u: Unit;
+    unitInit(*u, opts.Target, filename);
+
+    pp: Preprocessor;
+    preprocInit(*pp, *u, opts);
+    preprocProcess(*pp, source, filename);
+
+    parser: Parser;
+    parserInit(*parser, *u, cast([] Token) pp.Output);
+    parseTokens(*parser);
+
+    if opts.CaptureMacroConsts  collectMacroConstants(*pp, *u);
+    if opts.FromHeaders.Count > 0  filterHeaders(*u, opts.FromHeaders);
+
+    return move(u);
+}
+
+// Parses a C header file on disk using any FileSystem implementation.
+parseFile :: ($FS: FileSystem, path: string, opts := ParseOptions.{}) -> Unit {
+    fsReader :: (p: string, userData: *void, allocator: Allocator) -> string, bool {
+        _ = userData;
+        bytes, err := FS.readEntireFile(p, allocator);
+        if err != .None  return "", false;
+        return cast(string) bytes, true;
+    }
+
+    effectiveOpts := opts;
+    if effectiveOpts.FileReader == null {
+        effectiveOpts.FileReader = fsReader;
+    }
+
+    bytes, err := FS.readEntireFile(path, TEMP);
+    if err != .None {
+        u: Unit;
+        unitInit(*u, effectiveOpts.Target, path);
+        unitAddDiag(*u, path, 1, tprint("could not read header '%'", path), true);
+        return move(u);
+    }
+
+    return parseSource(cast(string) bytes, path, effectiveOpts);
+}
+
+// Inline compile-time entry point for `#insert #run CBindings.cBindings(...)`.
+// Reads headers through `Compiler.compilerReadFile` so `#run` caching tracks header inputs.
+cBindings :: (path: string, opts := CBindingsOptions.{}, visitor: VisitorProc = null) -> string #compile_time {
+    comptimeReader :: (p: string, userData: *void, allocator: Allocator) -> string, bool #compile_time {
+        _ = userData;
+        text, ok := Compiler.compilerReadFile(p);
+        if !ok  return "", false;
+        return cloneString(text, allocator), true;
+    }
+
+    source, ok := Compiler.compilerReadFile(path);
+    if !ok {
+        assert(false, "CBindings: could not read header '%'", path);
+        return "";
+    }
+
+    pOpts := ParseOptions.{
+        Target             = opts.Target,
+        IncludeDirs        = opts.IncludeDirs,
+        Defines            = opts.Defines,
+        FromHeaders        = opts.FromHeaders,
+        CaptureMacroConsts = opts.CaptureMacroConsts,
+        FileReader         = comptimeReader,
+    };
+
+    unit := parseSource(source, path, pOpts);
+    defer freeUnit(*unit);
+
+    if opts.Include.Count > 0 || opts.Exclude.Count > 0 {
+        filter(*unit, opts.Include, opts.Exclude);
+    }
+    if opts.StripPrefixes.Count > 0  stripPrefixSlice(*unit, opts.StripPrefixes);
+    if opts.SeamNaming               applySeamNaming(*unit);
+    if visitor != null               visit(*unit, visitor);
+
+    eOpts := EmitOptions.{
+        Library          = opts.Library,
+        SystemLibrary    = opts.SystemLibrary,
+        LibraryConstName = opts.LibraryConstName,
+        DynamicLoader    = opts.DynamicLoader,
+        VerifyLayouts    = opts.VerifyLayouts,
+    };
+
+    return emit(*unit, eOpts, TEMP);
+}

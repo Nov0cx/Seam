@@ -1681,13 +1681,15 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
 - A `#c_call` proc with more than one result returns them as one C struct of the results, in order, with C alignment. The C rules of the target pass that struct. `#foreign` and `#export` procs have at most one result, so only Seam code calls such a proc.
 - `seam build` writes an executable. `-build-mode dll` writes a shared library (`.dll` on Windows, `.so` on Linux, `.dylib` on macOS) and `-build-mode lib` writes a static library (`.lib` on Windows, `.a` elsewhere). A library needs no `main` and exports only the `#export` procs. A static library holds the program and the Seam runtime, but not the libraries of `#library` and `#system_library`: the C program links them.
 
-**Generated bindings.** A built-in C front end parses headers at compile time and returns `Code`, so each declaration can be filtered or renamed, and every struct gets `sizeOf` / `offsetOf` asserts:
+**Generated bindings.** The `CBindings` standard module parses C headers into a mutable declaration IR (`parse -> transform -> emit`). It works in generator scripts that write `.sm` files and inline through `#insert #run`:
 
 ```
-#insert #run cBindings("vendor/miniaudio.h", .{
-    Library = "miniaudio", Include = .["ma_*", "MA_*"], VerifyLayouts = true,
+#insert #run CBindings.cBindings("vendor/miniaudio.h", .{
+    Library = "miniaudio", Include = .["ma_*", "MA_*"],
 });
 ```
+
+A pure Seam C11 preprocessor and parser is the default so `#insert #run` needs no external tool and stays cacheable. Generator scripts can set `PreprocessWithClang = true` for headers that pull in large OS SDK headers, and can run the target C compiler as a layout oracle (`VerifyLayouts = true`) to emit exact `#assert sizeOf(...)` and `#assert offsetOf(...)` checks. Multi-platform libraries emit one file per target OS and one dispatcher file that loads them with `#if OS`.
 
 **C and interfaces**
 
@@ -1906,6 +1908,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `forExpansion` lookup | A `for` statement finds `forExpansion` in the scope of the loop and in the exported declarations of the module that declares the type of the loop value (after one `*`); both form one overload set, so iteration works with a named import (decided 2026-12-11) |
 | `#export_instance` | `#export_instance Inst, prefix = "...", header = "...";` generates `#c_call` entry points that create a default `Context` on entry, exports required constants as read-only globals, skips polymorphic, `#compile_time` and missing `#optional` procedures, supports C types, opaque pointers, `string` and `[] T`, and rejects multi-return procedures, `Any` and non-`#c_call` procedure parameters; writes a C header when `header` is given (decided 2026-12-22) |
 | `#plugin` impls | `#import "Iface"(impl = #plugin "pattern", prefix = "...")` binds an interface to a runtime shared library; auto-loads the first match on first use and exposes `loadPlugin(path: string) -> bool` and `unloadPlugin()`; required constants are runtime values; `#optional` procedures use nullable function pointers and `#exists(Inst.opt)` is a runtime `bool`; `#add_context` is disallowed in impls exported by `#export_instance` and in `#implements Iface, "Name" #plugin;` impls (decided 2026-12-22) |
+| `CBindings` (C header parser) | Standard module `modules/CBindings/` with a 3-stage `parse -> transform -> emit` pipeline over a mutable declaration IR; usable in generator scripts and inline `#insert #run`. Pure Seam C11 preprocessor and parser by default, with optional `PreprocessWithClang` for heavy SDK headers; `VerifyLayouts` runs a target C compiler probe in generator mode to emit ground-truth `#assert sizeOf` / `offsetOf` checks; multi-platform bindings emit one file per OS with one `#if OS` dispatcher file (decided 2026-12-25) |
 
 **Open**
 
