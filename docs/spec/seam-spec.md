@@ -386,7 +386,8 @@ All allocators implement `Allocator :: struct { Proc: AllocatorProc; Data: *void
 
 Standard allocators in `modules/Prelude/Memory`:
 
-- `HEAP`: default `context.Allocator`, backed by C `malloc` / `realloc` / `free`.
+- `HEAP`: default `context.Allocator`, the native heap of the `Heap` module: thread safe, one heap per thread, backed by `OSMemory`.
+- `HEAP_PLATFORM`: the heap of the OS (`HeapAlloc` on Windows, C `malloc` / `realloc` / `free` on Linux and macOS), for blocks that C code frees with `free`.
 - `Arena`: chunked bump allocator with `arenaInit`, `arenaMark`, `arenaRewind`, `arenaReset`, `arenaFree`.
 - `VirtualArena`: virtual-memory arena backed by `OSMemory`, supporting stable addresses and in-place growth.
 - `TEMP`: per-thread temporary storage (`tempMark`, `tempRewind`, `resetTemporaryStorage`, `withTempMark`, `tempCString`).
@@ -494,6 +495,7 @@ An implementation file starts with `#implements Interface, "ImplName";` (or `#im
 
 - `#library "name"` links a project static or dynamic library; `#system_library "name"` links a system library (`libc`, `kernel32`, `ws2_32`, etc.).
 - `#foreign LIB` or `#foreign LIB "c_symbol"` declares a C function.
+- Two `#foreign` declarations of one C symbol in a program must have identical types. A program can declare a symbol that a prelude module also declares with another type; each caller uses the type of its own declaration.
 - `#c_variadic` marks variadic C functions (applying C default argument promotions).
 - `#c_call` declares a Seam procedure with the target C calling convention and no implicit `context`. Callbacks from C restore a saved context using `push_context`.
 - `#export "c_name"` exports a Seam procedure symbol for shared (`-build-mode dll`) or static (`-build-mode lib`) libraries.

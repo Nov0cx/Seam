@@ -278,8 +278,8 @@ Notes:
 
 `tools/bench/heap_bench.sm` compares three allocators through the `Allocator` interface. Each one gives zeroed blocks:
 
-- `platform`: `HEAP` of the `Memory` module. Windows: `HeapAlloc` of the process heap and a zero fill. Linux: glibc `malloc` and `memset`.
-- `native`: `HEAP_NATIVE` of the `Heap` module.
+- `platform`: `HEAP_PLATFORM` of the `Memory` module (`HEAP` before the switch of 2026-12-25). Windows: `HeapAlloc` of the process heap and a zero fill. Linux: glibc `malloc` and `memset`.
+- `native`: `HEAP_NATIVE` of the `Heap` module. `HEAP` uses the same code.
 - `mimalloc`: mimalloc 2.2.4 (`mi_zalloc_aligned`, `mi_realloc_aligned`, `mi_free`), built from upstream `src/static.c` with clang 23 (`-O3 -DNDEBUG -DMI_SHARED_LIB -DMI_SHARED_LIB_EXPORT`, and `-DMI_WIN_NOREDIRECT` on Windows) as a shared library and loaded at run time.
 
 Each run of a workload is a child process of the benchmark. The time is the wall time of the workload in the child. The peak memory is that of the child process: `PeakPagefileUsage` of `GetProcessMemoryInfo` (committed bytes) on Windows, `VmHWM` of `/proc/self/status` (resident bytes) on Linux. It includes the start of the process (about 1 MiB) and, for `mimalloc`, the memory that mimalloc takes at its start (Windows: about 32 MiB committed).
@@ -327,7 +327,7 @@ Peak memory in MiB, the median of the 5 runs:
 | `larson` | 8 | 16 | 49 | 9 | 10 | 11 |
 | `aligned` | 16 | 34 | 33 | 13 | 24 | 22 |
 
-A real workload: `tools/bench/heap_compiler.sh` builds two optimized compilers from the committed source. In one of them, a script changes each `HEAP` of `compiler/` to `HEAP_NATIVE` and sets `HEAP_NATIVE` as `context.Allocator` around the driver. Each compiler builds `compiler/Build.sm` without the cache (a debug build of the compiler). Milliseconds and peak memory in MiB, the median of 5 runs, with the fastest and the slowest run:
+A real workload: `tools/bench/heap_compiler.sh` builds two optimized compilers from the committed source. In one of them, a script sets `HEAP` of the `Memory` module to the heap of the OS (before the switch: `HEAP` of `compiler/` to `HEAP_NATIVE`). Each compiler builds `compiler/Build.sm` without the cache (a debug build of the compiler). Milliseconds and peak memory in MiB, the median of 5 runs, with the fastest and the slowest run:
 
 | Build | Windows `platform` | Windows `native` | Linux `platform` | Linux `native` |
 | --- | ---: | ---: | ---: | ---: |
@@ -583,6 +583,22 @@ Linux before: `threads` 130, `producer-consumer` 21, `cross` 53. Milliseconds:
 - The compiler build with `native` against `platform`: Windows peak memory 1,070 and 1,037 MiB (`-jobs 1`), 1,200 and 1,192 (`-jobs 12`); Linux 850 and 846, 894 and 909. The times on Windows differ by at most 2 percent. Linux `-jobs 1`: 6,676 and 6,686 ms (15 runs in turn).
 - `heap_stress` for 300 seconds with 16 threads, now with alignments to 64 KiB: 0 wrong bytes without and with `CHECKS` (Windows 114 and 117 rounds, Linux 55 and 55; the two systems ran at the same time).
 - No gain: pages of 4 or 8 slices for the blocks above 8 KiB (before the span pages; `cross` 70 and 57 MiB against 53), commit steps of 4 or 8 KiB, and a new page on committed slices first (`threads` 151 MiB against 138).
+
+### The native heap as `HEAP`
+
+`HEAP` is the native heap and `HEAP_PLATFORM` the heap of the OS. The `Memory` module loads `Heap` in every program, with only the atomics of `Thread` and no `Clock`. Windows, same host, release compilers (2026-12-25). Compile of `examples/01_basics/hello.sm` without the cache, the median of 21 runs in turn:
+
+| Build | Before | After |
+| --- | ---: | ---: |
+| Debug, time | 129 ms | 150 ms |
+| Debug, executable | 65,024 bytes | 88,576 bytes |
+| `-release`, time | 352 ms | 509 ms |
+| `-release`, executable | 43,008 bytes | 53,760 bytes |
+
+- The time is LLVM work for the procedures of the heap, the same for each program.
+- 50,000,000 pairs of an allocation of 64 bytes and its free: `HEAP` 635 to 794 ms, `HEAP_PLATFORM` 3,276 to 3,588. Without `#force_inline` of `nativeHeapProc`, `HEAP` had one more call and was 20 percent slower than `HEAP_NATIVE`.
+- The compiler builds `compiler/Build.sm` with `-jobs 12` in 2,282 ms with the native heap and 2,319 ms with the platform heap (median of 31 runs in turn), and has 1 percent more peak memory (1,221 and 1,212 MiB). With `-jobs 1`: the same time and 3 percent more peak memory (1,093 and 1,060 MiB).
+- `heap_stress` for 300 seconds with 16 threads: 0 wrong bytes without and with `CHECKS` (Windows 106 and 101 rounds, Linux 51 and 54; the two systems ran at the same time).
 
 ## Reproducing
 

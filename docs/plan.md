@@ -458,7 +458,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
   - `CHECKS = true` marks a free block with a value made from its address and stops the program on a second free, or on a free into a page that is not in use (not for large blocks)
 - [x] Benchmarks against the platform `malloc` and `mimalloc` on Windows and Linux: single thread, many threads, producer and consumer threads (`tools/bench/heap_bench.sm`, `docs/benchmarks.md`, "Heap allocators")
   - `HEAP_NATIVE` is faster than the platform heap in each workload on both systems. mimalloc is faster in `producer-consumer` on both systems and in `pairs` on Windows
-- [ ] It becomes the default `context.Allocator` only when the benchmarks show it is faster on both platforms. The steps below lead to the switch; do them in this order. The exit criteria are in the last step
+- [ ] It is the default `context.Allocator` since 2026-12-25 ("The switch"). The open targets are in "Native heap: open targets"
   - [x] Measure: extend `tools/bench/heap_bench.sm` before a change to the allocator
     - Report the median and the spread of 5 runs, not only the fastest run
     - Report the peak committed memory of each workload (`GetProcessMemoryInfo` `PeakPagefileUsage` on Windows, `VmHWM` of `/proc/self/status` on Linux), next to the time
@@ -493,6 +493,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - No memory: each path returns null and leaves the heap usable (test with a job object memory limit on Windows and `ulimit -v` on Linux)
     - Alignment up to `HEAP_SEGMENT_SIZE / 2`, size 0, sizes at each class border, `resize` to 0 and from null
     - Done: tests `tests/run/heap_native.sm` (class borders, size 0, `resize` to 0 and from null, alignment `HEAP_SEGMENT_SIZE / 2`), `heap_native_late.sm` (exit callbacks after the abandon; `heapExited` and `lateAllocate`, because Windows does not run an FLS callback that is set during the exit), `heap_native_oom.sm` (job object limit and `RLIMIT_AS`; `threadHeapInit` returns null), `heap_native_exit.sm` and `heap_native_fork.sm` (`pthread_atfork`). Open: the DLL and shared library unload. Seam has no procedure that runs at `DLL_PROCESS_DETACH` or from `.fini_array`; that is a language change and needs a decision of the user. In the child of a fork, the heaps of the other threads of the parent are not given to new threads (their blocks stay valid)
+    - Done for the DLL and shared library unload, without a language change: a library stays loaded after its first allocation from its own heap (`pinLibrary`: `GetModuleHandleEx` with the pin flag, `RTLD_NODELETE`). Without it, the end of a thread after the unload stopped the program on both systems. Open: a real unload needs the procedure at `DLL_PROCESS_DETACH`
   - [x] Reliability: checks and stress tests
     - `CHECKS` also finds a free of a pointer that the heap did not give out (a map of the segments of the heap) and a double free of a large block (the segment header stays reserved for a time under `CHECKS`)
     - A stress program in `tests/run` with random allocation, resize and free on many threads against a model of the live blocks (each block holds a pattern from its address; a wrong byte is a failure). Run it under `// suite: tsan` and with `CHECKS = true`
@@ -504,7 +505,7 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - ARM64: review each memory order of the remote free and the abandoned heaps for a weak memory model; the cache line of Apple CPUs is 128 bytes (`ThreadHeap.Padding`)
     - Linux without `libc` (item below): `OSMemory` with the `Syscall` module and a thread exit hook in the `Thread` module instead of the `pthread` key
     - Done: `ThreadHeap.Padding` is `CACHE_LINE - 8` bytes (`CACHE_LINE` 128 on macOS ARM64). Review of the memory orders: a remote free publishes `FreeNode.Next` and the block with the release of its `ThreadFree` compare-exchange, and the owner takes the list with an acquire `atomicAnd`; `NextRemote` is written before the release push on `RemotePages` and read after the acquire exchange; the clear of `QUEUED` in `leaveList` is a release, so the read of `NextRemote` by the owner comes before the next write by a remote free; `retirePage` reads `QUEUED` with acquire; the abandoned heaps are under a mutex; `HasAligned` and `OwnerHeap` are relaxed because the block itself goes from the owner to the other thread through a synchronization of the program. No order changes. Open: a test on ARM64 and macOS needs a target for them in the compiler ("Ports: ARM64 and macOS"); Linux without `libc` needs the `libc`-free `Thread` module of the item below
-  - [ ] Gaps against the exit criteria of the switch. Measure before and after each change; each change keeps the other workloads at most 5 percent slower than mimalloc and faster than `platform`. Run `tools/bench/heap_stress.sm` for 300 s on both systems after each change to the allocator
+  - [x] Gaps against the exit criteria of the switch (the rest is in "Native heap: open targets"). Measure before and after each change; each change keeps the other workloads at most 5 percent slower than mimalloc and faster than `platform`. Run `tools/bench/heap_stress.sm` for 300 s on both systems after each change to the allocator
     - Peak memory of `cross` (Windows 200 MiB against 25 MiB of `platform`) and `producer-consumer` (87 to 101 MiB against 12 to 14 MiB): the commit size of new pages, the remote frees that wait in `ThreadFree` until the owner allocates in their class, and the retired slices that stay committed for `PURGE_DELAY_MS`
     - Peak memory of the compiler build on Windows (15 to 17 percent above `platform`, `tools/bench/heap_compiler.sh`)
     - `burst`: 11 to 27 percent slower than mimalloc. Profile with `perf` in WSL first
@@ -512,9 +513,12 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - Done for the compiler build: an arena chunk with its header is `ChunkSize` bytes, so a chunk of 64 KiB fills a size class (before: 64 KiB and 32 bytes in the class of 80 KiB, 120 MiB of the peak). Peak memory of `native` against `platform`: Windows +3 and +1 percent, Linux -2 and -3 percent; same time (`docs/benchmarks.md`, "Arena chunks in the compiler build")
     - Done for `burst`: whole segments committed on Linux (`COMMIT_SEGMENT`), commit steps in proportion to the heap on Windows (`COMMIT_SHARE`), blocks that were never given out in the fast path, `PURGE_DELAY_MS` 200. `burst` against mimalloc: Windows +3 percent, Linux -9 percent (`docs/benchmarks.md`, "Burst: commits and first use of blocks"). Stress tests and the thread sanitizer pass
     - Done for the pages of each thread and class: aligned blocks without padding, span pages for blocks above 4 KiB, small pages from the end of a segment, older span pages first. Windows peak memory: `threads` 141 to 109 MiB, `cross` 55 to 28, `producer-consumer` 21 to 13, `aligned` 25 to 15; Linux: `threads` 130 to 102, `cross` 53 to 25. `cross` and `aligned` are 36 to 44 percent faster on Windows (`docs/benchmarks.md`, "Span pages and aligned blocks"). Stress tests and the thread sanitizer pass
-    - Open against the exit criteria: peak memory more than 10 percent above `platform` in `threads` (+17 percent), `resize` and `larson` (1 to 2 MiB) on Windows, and in `single`, `resize`, `cross`, `larson` and `aligned` on Linux (1 to 5 MiB); time more than 5 percent above mimalloc in `resize` (both systems) and `larson` (Linux)
+    - Open against the exit criteria: see "Native heap: open targets"
     - Done for `resize`: a resize does not zero the bytes that it copies. `resize` against mimalloc: Windows and Linux +5 percent (medians of 21 runs); in 81 runs on Windows +19 percent (mean). The difference on Windows is in the loop of the benchmark, not in the calls of the allocator (`docs/benchmarks.md`, "Resize: bytes written two times")
-  - [ ] The switch (needs a decision of the user in the "Decided" table of the design document before the work starts)
+  - [x] The switch (decided by the user on 2026-12-25, with the open gaps above against the exit criteria)
+    - Done: `Memory.heapProc` calls `nativeHeapProc`, so the VM of an older compiler also maps `HEAP` to machine memory; `HEAP_PLATFORM` is the heap of the OS; debug builds of the compiler use `CHECKS = true`. Tests `tests/run/heap_default.sm` and `tests/build/heap_unload.sm`. Compile time of a hello world on Windows: 129 to 150 ms, `-release` 352 to 509 ms (`docs/benchmarks.md`, "The native heap as `HEAP`")
+    - Done: the declarations of a prelude module are checked in every program, so the heap uses only the atomics (`#import "Thread"(ATOMICS_ONLY = true)`), a spin lock and its own clock call. A program can declare a C symbol of the heap with another type ("C interop: declarations of one C symbol")
+    - Done in the compiler, for programs with two instances of one module: `MemoryOrder` belongs to its `Thread` instance, and the debug info of inlined procedures has one subprogram for each instance
     - Debug builds of the compiler run with `CHECKS = true` (from "Reliability: checks and stress tests")
     - Exit criteria: on Windows and Linux, `native` is faster than `platform` in each workload and not more than 5 percent slower than mimalloc in any workload; peak memory is not more than 10 percent above `platform`; the compiler build with `HEAP_NATIVE` is not slower; the test suite, the stress tests and the thread sanitizer pass
     - `Memory.HEAP` uses the native heap. The `Memory` module of the prelude then loads `Heap`, `Thread`, `Clock` and `OSMemory` in every program: measure the compile time of a hello world before and after (`docs/benchmarks.md`), and keep the prelude small (the heap can move into `Memory` without the `Thread` procedures that it does not use)
@@ -524,6 +528,27 @@ The module is `modules/Heap/` (`HEAP_NATIVE`, `nativeHeapProc`, `heapCollect`, `
     - Update the design document ("Built-in allocators": Heap backing) and the specification text in `tools/spec/content/`
 - [ ] Linux: optional `libc`-free mode using direct syscalls (`mmap`, `read`/`write`, `clone`/`futex`, `clock_gettime`, `getrandom`, sockets, `exit_group`) for standalone Seam programs; keep `libc` when linking `#foreign` C libraries or `#plugin` (`dlopen`) (needs the native heap allocator: without `libc` there is no `malloc`)
   - [x] `syscall` intrinsic of the `Syscall` module (design document, "System calls"): Linux x86-64 inline `syscall` with `memory`, `rcx` and `r11` clobbers in both compilers; a compile error on other targets and an error in `#run`. Tests `tests/run/syscall_linux.sm` (`// suite: linux`) and `tests/error/syscall.sm`
+
+### Native heap: open targets
+
+The switch came before these targets were met (decided 2026-12-25). Measure before and after each change (`docs/benchmarks.md`), and run `tools/bench/heap_stress.sm` for 300 s on both systems after a change to the allocator.
+
+- [ ] Peak memory not more than 10 percent above `platform` in each workload
+  - Windows: `threads` (+17 percent), `resize` and `larson` (1 to 2 MiB)
+  - Linux: `single`, `resize`, `cross`, `larson` and `aligned` (1 to 5 MiB)
+- [ ] Time not more than 5 percent above mimalloc in each workload: `resize` (both systems) and `larson` (Linux)
+- [ ] Compile time of small programs: the heap adds 21 ms to a debug build and 157 ms to a `-release` build of a hello world on Windows. The time is LLVM work for the same procedures in each program
+- [ ] Run `heap_bench` and `heap_compiler.sh` again on both systems with the native heap as `HEAP`; the numbers above are from before the switch
+- [ ] A real unload of a library that used its own heap: now the library stays loaded, so a new build of it at the same path is not loaded. Needs a procedure that runs at the unload (`DLL_PROCESS_DETACH`, `.fini_array`), which needs a decision of the user
+
+### C interop: declarations of one C symbol
+
+- [x] The program can declare a C symbol of the prelude with another type; each caller uses the type of its own declaration (design document, "C symbols of the prelude"). Tests `tests/run/c_prelude_symbol.sm` and `tests/error/c_interop.sm`
+- [ ] The same rule for the other modules: two modules of one program (for example `Clock` or `Thread` and a generated binding) cannot declare one symbol with different struct types for the same C struct. Needs a decision of the user: a separate type for each module, or an error only when the C calling convention of the two types is different
+- [ ] A warning when the parameters or the result of two declarations of one symbol are passed in different ways, because one of them is then wrong
+- [ ] `CBindings`: a test that uses generated bindings of `time.h`, `pthread.h` and `windows.h` with the standard modules in one program
+- [ ] An `#export` procedure of the program with the name of a C symbol that the prelude declares is an error; decide if the program can replace it
+- [ ] After the next release: the prelude heap and `Clock` do not need `*void` in place of a struct (`clock_gettime`), because the released compiler then has the rule
 
 ### Phase 6: Advanced interfaces
 

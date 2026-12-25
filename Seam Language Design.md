@@ -883,11 +883,14 @@ arrayAdd(*w.Entities, e);                                    // grows in the vir
 
 | Allocator | Backing | Free one | Free all | Addresses stable | Use |
 | --- | --- | --- | --- | --- | --- |
-| Heap | OS / malloc | Yes | No | Yes | Default `context.Allocator` |
+| Heap (`HEAP`) | Native heap (`Heap` module) on `OSMemory` | Yes | No | Yes | Default `context.Allocator` |
+| Platform heap (`HEAP_PLATFORM`) | OS heap / malloc | Yes | No | Yes | Blocks that C code frees with `free` (Linux and macOS) |
 | Arena | Fixed buffer or growing chunks | No | Yes, plus mark / rewind | Yes | Per-level, per-request, per-phase data |
 | Virtual arena | One reserved address range, pages committed on demand | No | Yes, plus mark / rewind | Yes, never moves | Big or unbounded data with one lifetime |
 | Temp | Per-thread virtual arena | No | Yes, `resetTemporaryStorage()` | Until reset | Scratch data for one frame or one call |
 | Tracking | Wraps another allocator | As the wrapped one | As the wrapped one | As the wrapped one | Debug: leaks and double frees with call sites |
+
+**Heap.** `HEAP` is the native heap of the `Heap` module (`modules/Heap/Heap.sm`): thread safe, with one heap for each thread, so an allocation and a free on the own thread take no lock. A block of `HEAP` can be freed on any thread. C code cannot free it: a block that goes to C `free` comes from `HEAP_PLATFORM`. The heap of `HEAP` is an instance of the module that belongs to the prelude; `#import "Heap"` gives a separate instance. A shared library has a heap of its own and stays loaded after its first allocation from it, because its threads call an exit callback in the library. In `#run`, the VM gives the memory.
 
 **Arena**
 
@@ -1669,7 +1672,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
 
 - `#foreign` implies `#c_call`. `#export` without `#c_call` is an error, because a C caller cannot pass a `Context`.
 - A `#foreign` proc has no body. `#foreign` and `#export` procs have no polymorphic parameters and at most one result.
-- `#foreign lib` uses the declared name as the C symbol; `#foreign lib "symbol"` renames it. Two `#foreign` declarations of one C symbol must have identical types.
+- `#foreign lib` uses the declared name as the C symbol; `#foreign lib "symbol"` renames it. Two `#foreign` declarations of one C symbol in a program must have identical types. The declarations of the prelude do not limit the program: the program can declare the same symbol with another type, and each caller uses the type of its own declaration.
 - `args: ..` (no type) is allowed only as the last parameter of a `#foreign #c_variadic` proc. Extra arguments get the C default promotions: `f32` to `f64`; integers and enums smaller than 32 bits to `s32`; untyped integer constants to `s32` when they fit, else `s64`; untyped floats to `f64`. Pointers, enums (as their backing type) and `#c_call` proc values are allowed. `bool` (use `cast(s32)`), strings, slices, structs and `Any` are errors.
 - `#library "path"` is relative to the declaring file, then to each `-library-path <dir>` of the compiler command. Windows links `path.lib`; Linux links `path.a`, else `path.so`. A missing file is a compile error at the directive.
 - `#system_library "X"`: Linux links `-l` with `X` without a `lib` prefix; Windows links `X.lib`. `libc` and `libm` are the C runtime on Windows.
@@ -1909,6 +1912,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#export_instance` | `#export_instance Inst, prefix = "...", header = "...";` generates `#c_call` entry points that create a default `Context` on entry, exports required constants as read-only globals, skips polymorphic, `#compile_time` and missing `#optional` procedures, supports C types, opaque pointers, `string` and `[] T`, and rejects multi-return procedures, `Any` and non-`#c_call` procedure parameters; writes a C header when `header` is given (decided 2026-12-22) |
 | `#plugin` impls | `#import "Iface"(impl = #plugin "pattern", prefix = "...")` binds an interface to a runtime shared library; auto-loads the first match on first use and exposes `loadPlugin(path: string) -> bool` and `unloadPlugin()`; required constants are runtime values; `#optional` procedures use nullable function pointers and `#exists(Inst.opt)` is a runtime `bool`; `#add_context` is disallowed in impls exported by `#export_instance` and in `#implements Iface, "Name" #plugin;` impls (decided 2026-12-22) |
 | `CBindings` (C header parser) | Standard module `modules/CBindings/` with a 3-stage `parse -> transform -> emit` pipeline over a mutable declaration IR; driven from `Build.sm` (like `Testing`, so the build script decides when to regenerate) or inline `#insert #run`. Pure Seam C11 preprocessor and parser by default, with optional `PreprocessWithClang` for heavy SDK headers; `VerifyLayouts` runs a target C compiler probe to emit ground-truth `#assert sizeOf` / `offsetOf` checks; multi-platform bindings emit one file per OS with one `#if OS` dispatcher file (decided 2026-12-25) |
+| Default heap | `HEAP` is the native heap (`Heap` module) and `HEAP_PLATFORM` the heap of the OS; debug builds of the compiler use the native heap with `CHECKS` (decided 2026-12-25) |
+| C symbols of the prelude | A `#foreign` declaration of the program can have another type than the one of a prelude module for the same C symbol; each caller uses the type of its own declaration, and the one of the program is the declaration in the object file. Two declarations of the program (with its imported modules) must still agree (decided 2026-12-26) |
 
 **Open**
 
