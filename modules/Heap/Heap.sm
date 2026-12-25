@@ -1,8 +1,9 @@
 // Heap module: a thread-safe heap allocator on OSMemory (zlib license, see LICENSE-ZLIB).
 //
 // Each thread has its own heap. A heap gets 4 MiB segments from the OS; a segment has 64 slices of
-// 64 KiB. Slice 0 holds the segment header. A page is a run of slices with blocks of one size class:
-// 1 slice for blocks up to 8 KiB, 16 slices for blocks up to 128 KiB. A larger block has a segment of
+// 64 KiB. Slice 0 holds the segment header. A page is a run of slices: 1 slice with blocks of one size
+// class for blocks up to 4 KiB, or 16 slices for blocks up to 128 KiB. A page of 16 slices (a span
+// page) holds blocks of all these sizes, each a run of units of 4 KiB. A larger block has a segment of
 // its own (a large segment), directly from OSMemory. An aligned block has its size rounded up to the
 // alignment: the block size of its class is then a multiple of the alignment, and pages start at 64 KiB.
 // On Windows, a page commits its bytes in steps (from 16 KiB) when it gives out blocks that were never
@@ -12,6 +13,9 @@
 // an atomic list of its page (ThreadFree). The owner takes the list of a page when the page has no
 // local free blocks. A page that the owner does not look at (a full page) goes on an atomic list of
 // the heap at its first remote free; the owner puts it back in its size class at the next allocation.
+//
+// A block of a span page goes on the free list of the page as each other block. The next search of the
+// page for a block makes free runs of the blocks on the list and joins the runs next to each other.
 //
 // An empty page gives its slices back to its segment. The slices stay committed for PURGE_DELAY_MS,
 // then a page event of the heap (a new page or an empty page) decommits them. A segment with no pages
@@ -103,7 +107,7 @@ heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *
     if segment.Kind == .Large {
         fits = isAligned && largeResizeInPlace(segment, memory, size);
     } else {
-        fits = isAligned && size <= pageOf(segment, memory).BlockSize;
+        fits = isAligned && size <= blockSpace(segment, pageOf(segment, memory), memory);
     }
     if fits {
         if size > oldSize  zeroBytes(cast(*u8) memory + oldSize, size - oldSize);
@@ -142,10 +146,10 @@ HEAP_SEGMENT_SIZE :: 4 * MiB;
 HEAP_SLICE_SIZE   :: 64 * KiB;
 HEAP_SLICE_COUNT  :: 64;
 HEAP_MIN_ALIGN    :: 16;
-HEAP_SMALL_MAX    :: 8 * KiB;    // the largest block in a page of one slice
+HEAP_SMALL_MAX    :: 4 * KiB;    // the largest block in a page of one slice
 HEAP_MEDIUM_MAX   :: 128 * KiB;  // the largest block in a page; larger blocks get a large segment
 HEAP_MEDIUM_SLICES :: 16;
-HEAP_CLASS_COUNT  :: 48;
+HEAP_CLASS_COUNT  :: 28;         // the classes of the blocks up to HEAP_SMALL_MAX
 
 // The block size of a size class.
 heapClassSize :: (class: s64) -> s64 {
@@ -155,7 +159,7 @@ heapClassSize :: (class: s64) -> s64 {
     return (5 + step) << (group + 5);
 }
 
-// The smallest size class with blocks of at least size bytes. size is at most HEAP_MEDIUM_MAX.
+// The smallest size class with blocks of at least size bytes. size is at most HEAP_SMALL_MAX.
 sizeClass :: (size: s64) -> s64 {
     if size <= 128  return ifx size <= 16 then 0 else (size + 15) / 16 - 1;
     w := cast(u64) (size - 1);
@@ -204,6 +208,7 @@ allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
         if #unlikely heap == null  return null;
     }
     if atomicLoad(*heap.RemotePages, .Relaxed) != null  takeRemotePages(heap);
+    if need > HEAP_SMALL_MAX  return spanAllocate(heap, need, alignment, size, skip);
     class := sizeClass(need);
     page := heap.Pages[class];
     block: *u8;
@@ -261,10 +266,11 @@ HeapPage :: struct {
     Bump:       *u8;            // the first block that was never given out
     BumpEnd:    *u8;
     CommitEnd:  *u8;            // the end of the committed bytes from Start
-    BlockSize:  s64;
+    BlockSize:  s64;            // UNIT for a span page
     Used:       s64;            // blocks given out and not freed
     Class:      s32;
     Slices:     s32;            // 0 when the page is not in use
+    MaxFree:    s32;            // span page: no free run has more units
     InList:     bool;           // in the page list of its size class
     BumpZero:   bool;           // the bytes from Bump to BumpEnd are zero
     FlagOwned:  bool;           // QUEUED of ThreadFree is set and the page is not on RemotePages
@@ -288,13 +294,14 @@ HeapSegment :: struct {
     SliceStart:  [HEAP_SLICE_COUNT] u8;  // the first slice of the page of each slice
     SliceCommitted: [HEAP_SLICE_COUNT] u8;  // the committed COMMIT_STEP units from the start of each slice
     Pages:       [HEAP_SLICE_COUNT] HeapPage;  // at the first slice of each page
+    Units:       [HEAP_SLICE_COUNT * SLICE_UNITS] u16;  // span pages: the units of each run at its first unit, with UNIT_FREE
 }
 
 // The heap of one thread. Only its thread reads and writes it, except RemotePages.
 ThreadHeap :: struct {
     RemotePages:   *HeapPage;  // pages that got a remote free while QUEUED was clear
     Padding:       [CACHE_LINE - 8] u8;  // RemotePages has its own cache line
-    Pages:         [HEAP_CLASS_COUNT] *HeapPage;  // the pages of each size class with space first
+    Pages:         [HEAP_CLASS_COUNT + 1] *HeapPage;  // the pages of each size class with space first, and of SPAN_CLASS
     Segments:      *HeapSegment;
     NextAbandoned: *ThreadHeap;  // in the list of heaps without a thread
     PurgeAt:       u64;          // the time of the next purge, 0 when nothing waits
@@ -322,6 +329,14 @@ LARGE_CACHE_MAX   :: 64 * MiB;  // the committed bytes in LargeCache
 LARGE_ZERO_MAX    :: MiB;       // a larger block from LargeCache gets new pages, not a zero fill
 
 PAGE_SLICES :: ~cast(u64) 1;  // the slices of a segment after the header
+
+UNIT        :: 4096;  // the blocks of a span page are runs of units
+SLICE_UNITS :: HEAP_SLICE_SIZE / UNIT;
+SPAN_UNITS  :: HEAP_MEDIUM_SLICES * SLICE_UNITS;
+SPAN_MIN    :: HEAP_SMALL_MAX / UNIT + 1;  // the units of the smallest block of a span page
+SPAN_SEARCH :: 16;                // an allocation looks at this number of span pages before it makes a new one
+SPAN_CLASS  :: HEAP_CLASS_COUNT;  // the list of the span pages in ThreadHeap.Pages
+UNIT_FREE   :: 0x8000;            // the flag of a free run in HeapSegment.Units
 
 // Bit 0 of HeapPage.ThreadFree. A remote free that sets it puts the page on RemotePages of the heap.
 // Only the owner clears it, and only when the page is not on RemotePages (FlagOwned).
@@ -570,8 +585,15 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
             heapCheckFailed(NOT_GIVEN_OUT);
         }
         if block.Check == freeCheck(block)  heapCheckFailed("double free");
+        if page.Class == SPAN_CLASS && !isUsedRun(block)  heapCheckFailed(NOT_GIVEN_OUT);
         if local && page.Used <= 0  heapCheckFailed("free of a block that is not in use");
         block.Check = freeCheck(block);
+    }
+
+    // A block of a span page starts at memory. The units in a block have the value 0.
+    isUsedRun :: (memory: *void) -> bool {
+        units := unitsAt(segmentOf(memory), memory).*;
+        return units != 0 && units & UNIT_FREE == 0;
     }
 
     checkResize :: (memory: *void) {
@@ -700,24 +722,124 @@ pageWithSpace :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     return newPage(heap, class);
 }
 
+// A block of need bytes, rounded up to units, from a span page. The first skip bytes can have any value.
+spanAllocate :: (heap: *ThreadHeap, need: s64, alignment: s64, size: s64, skip: s64) -> *void {
+    units := (need + UNIT - 1) / UNIT;
+    step  := ifx alignment > UNIT then alignment / UNIT else 1;
+    page  := heap.Pages[SPAN_CLASS];
+    for 0..<SPAN_SEARCH {
+        if page == null  break;
+        next := page.Next;
+        collectThreadFree(page);
+        if page.Free != null  spanTakeFree(page);
+        if page.MaxFree >= units {
+            block := spanFind(heap, page, units, step, size, skip);
+            if block != null  return block;
+        }
+        if page.MaxFree < SPAN_MIN  leaveList(heap, page);
+        page = next;
+    }
+    page = newPage(heap, SPAN_CLASS);
+    if #unlikely page == null  return null;
+    // The older pages stay first, so the newest pages become empty. A page after more than SPAN_SEARCH
+    // others would get no search.
+    last := page;
+    for 0..<SPAN_SEARCH - 1  if last.Next != null  last = last.Next;
+    if last != page && last.Next == null {
+        listRemove(heap, page);
+        page.Previous = last;
+        last.Next = page;
+        page.InList = true;
+    }
+    return spanFind(heap, page, units, step, size, skip);
+}
+
+// Makes free runs of the blocks on the free list of a span page.
+spanTakeFree :: (page: *HeapPage) {
+    segment := segmentOf(page);
+    block := page.Free;
+    for block != null {
+        unitsAt(segment, block).* |= UNIT_FREE;
+        block = block.Next;
+    }
+    page.Free = null;
+    page.MaxFree = SPAN_UNITS;
+}
+
+// The first free run of the page with space for units at a multiple of step. Joins the free runs next to
+// each other. Null when no run has the space (MaxFree is then the largest run) or the commit fails.
+spanFind :: (heap: *ThreadHeap, page: *HeapPage, units: s64, step: s64, size: s64, skip: s64) -> *void {
+    runs := unitsAt(segmentOf(page), page.Start);
+    largest := 0;
+    i := 0;
+    for i < SPAN_UNITS {
+        count := cast(s64) (runs[i] & ~cast(u16) UNIT_FREE);
+        if runs[i] & UNIT_FREE == 0 {
+            i += count;
+            continue;
+        }
+        end := i + count;
+        for end < SPAN_UNITS && runs[end] & UNIT_FREE != 0  end += cast(s64) (runs[end] & ~cast(u16) UNIT_FREE);
+        runs[i] = cast(u16) (end - i) | UNIT_FREE;
+        first := (i + step - 1) / step * step;
+        last := first + units;
+        if last > end {
+            if end - i > largest  largest = end - i;
+            i = end;
+            continue;
+        }
+        block := page.Start + first * UNIT;
+        blockEnd := page.Start + last * UNIT;
+        if #unlikely blockEnd > page.CommitEnd && !commitPage(heap, page, blockEnd)  return null;
+        if first > i   runs[i] = cast(u16) (first - i) | UNIT_FREE;
+        if last < end  runs[last] = cast(u16) (end - last) | UNIT_FREE;
+        #if CHECKS {
+            for k: first + 1..<last  runs[k] = 0;
+            (cast(*FreeNode) block).Check = 0;
+        }
+        runs[first] = cast(u16) units;
+        page.Used += 1;
+        // The bytes from Bump are zero with BumpZero.
+        dirty := size;
+        if page.BumpZero && block + size > page.Bump  dirty = cast(s64) cast(u64) page.Bump - cast(s64) cast(u64) block;
+        if dirty > skip  zeroBytes(block + skip, dirty - skip);
+        if blockEnd > page.Bump  page.Bump = blockEnd;
+        return block;
+    }
+    page.MaxFree = cast(s32) largest;
+    return null;
+}
+
+// The entry of HeapSegment.Units for the unit at memory.
+unitsAt :: (segment: *HeapSegment, memory: *void) -> *u16 {
+    return *segment.Units[(cast(u64) memory - cast(u64) segment) / UNIT];
+}
+
+// The bytes of the block at memory.
+blockSpace :: (segment: *HeapSegment, page: *HeapPage, memory: *void) -> s64 {
+    if page.Class != SPAN_CLASS  return page.BlockSize;
+    return cast(s64) unitsAt(segment, memory).* * UNIT;
+}
+
 newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     if heap.PurgeAt != 0 {
         now := heapMilliseconds();
         if now >= heap.PurgeAt  purge(heap, now, false);
     }
-    blockSize := heapClassSize(class);
-    slices := ifx blockSize <= HEAP_SMALL_MAX then 1 else HEAP_MEDIUM_SLICES;
+    isSpan := class == SPAN_CLASS;
+    blockSize := ifx isSpan then UNIT else heapClassSize(class);
+    slices := ifx isSpan then HEAP_MEDIUM_SLICES else 1;
     segment := heap.Segments;
     first := -1;
     for segment != null {
-        first = findSlices(segment.FreeSlices, slices);
+        first = placeSlices(segment.FreeSlices, isSpan);
         if first >= 0  break;
         segment = segment.Next;
     }
     if segment == null {
         segment = newSegment(heap);
         if #unlikely segment == null  return null;
-        first = findSlices(segment.FreeSlices, slices);
+        first = placeSlices(segment.FreeSlices, isSpan);
     }
     mask := (((cast(u64) 1) << cast(u64) slices) - 1) << cast(u64) first;
     start := cast(*u8) segment + first * HEAP_SLICE_SIZE;
@@ -738,6 +860,10 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     segment.FreeSlices &= ~mask;
     segment.Retired &= ~mask;
     for i: first..<first + slices  segment.SliceStart[i] = cast(u8) first;
+    if isSpan {
+        unitsAt(segment, start).* = SPAN_UNITS | UNIT_FREE;
+        page.MaxFree = SPAN_UNITS;
+    }
     page.ThreadFree = QUEUED;
     page.FlagOwned = true;
     listPush(heap, page);
@@ -808,8 +934,8 @@ retirePage :: (heap: *ThreadHeap, page: *HeapPage, now: u64) {
 // delay (all with force) and releases the segments without pages.
 purge :: (heap: *ThreadHeap, now: u64, force: bool) {
     takeRemotePages(heap);
-    for class: 0..<HEAP_CLASS_COUNT {
-        page := heap.Pages[class];
+    for heap.Pages {
+        page := it;
         for page != null {
             next := page.Next;
             collectThreadFree(page);
@@ -1076,12 +1202,14 @@ listRemove :: (heap: *ThreadHeap, page: *HeapPage) {
     page.InList = false;
 }
 
-// The first of count free slices in a row, or -1. count is a power of two.
-findSlices :: (free: u64, count: s64) -> s64 {
-    // Bit i stays set when the bits i to i + count - 1 are set.
+// The place of a new page in the free slices, or -1. A span page takes the first run of
+// HEAP_MEDIUM_SLICES slices and a small page the last slice, so small pages leave the runs free.
+placeSlices :: (free: u64, isSpan: bool) -> s64 {
+    if !isSpan  return ifx free == 0 then -1 else highestBit(free);
+    // Bit i stays set when the bits i to i + HEAP_MEDIUM_SLICES - 1 are set.
     runs := free;
     shift := 1;
-    for shift < count {
+    for shift < HEAP_MEDIUM_SLICES {
         runs &= runs >> cast(u64) shift;
         shift *= 2;
     }

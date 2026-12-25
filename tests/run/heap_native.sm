@@ -17,20 +17,20 @@ allZero :: (p: *void, size: s64) -> bool {
 }
 
 main :: () {
-    // The classes cover each size up to the largest page block, and a block holds its size.
+    // The classes cover each size up to HEAP_SMALL_MAX, and a block holds its size.
     ok := true;
     last := -1;
-    for size: 1..=HEAP_MEDIUM_MAX {
+    for size: 1..=HEAP_SMALL_MAX {
         class := sizeClass(size);
         if heapClassSize(class) < size || class < last  ok = false;
         if class > 0 && heapClassSize(class - 1) >= size  ok = false;
         last = class;
     }
-    print("classes % %\n", ok, sizeClass(HEAP_MEDIUM_MAX) == HEAP_CLASS_COUNT - 1);
+    print("classes % %\n", ok, sizeClass(HEAP_SMALL_MAX) == HEAP_CLASS_COUNT - 1);
 
     // A freed block is dirty; the next block of its class is zero again.
     pushAllocator(HEAP_NATIVE);
-    sizes :: [13] s64.[1, 16, 17, 100, 129, 1000, 4096, 8192, 8193, 70000, 131072, 131073, 5 * MiB];
+    sizes :: [13] s64.[1, 16, 17, 100, 129, 1000, 4096, 4097, 8193, 70000, 131072, 131073, 5 * MiB];
     for sizes {
         p := alloc(it);
         fill(p, it, 0xAB);
@@ -120,6 +120,32 @@ main :: () {
     arrayFree(*borders);
     arrayFree(*borderSizes);
 
+    // Blocks above HEAP_SMALL_MAX share their pages: freed blocks next to each other make one free run,
+    // so larger blocks take the memory of smaller ones. An aligned block splits a free run.
+    heapCollect();
+    ok = true;
+    medium: [60] *void;
+    for * medium { it.* = alloc(16 * KiB); fill(it.*, 16 * KiB, 9); }
+    mediumFull := heapStatistics().Committed;
+    for medium  free(it);
+    wide: [7] *void;
+    for * wide {
+        it.* = alloc(128 * KiB);
+        if !allZero(it.*, 128 * KiB)  ok = false;
+        fill(it.*, 128 * KiB, 1);
+    }
+    if heapStatistics().Committed > mediumFull  ok = false;
+    for wide  free(it);
+    odd := alloc(9000);
+    even := alloc(9000, 65536);
+    between := alloc(40000);
+    if (cast(u64) even) & 65535 != 0 || !allZero(even, 9000) || !allZero(between, 40000)  ok = false;
+    if cast(u64) between < cast(u64) odd || cast(u64) between > cast(u64) even  ok = false;
+    free(odd);
+    free(even);
+    free(between);
+    print("medium %\n", ok);
+
     // Size 0 gives distinct blocks, also with the largest alignment. resize to 0 keeps a block that
     // free takes; resize from null allocates.
     empty1 := alloc(0);
@@ -190,6 +216,7 @@ aligned true
 in place true true 3 true
 moved true true
 caps true
+medium true
 borders true
 tracked 1 0
 leaks 0
