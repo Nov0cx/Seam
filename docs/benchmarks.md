@@ -543,6 +543,47 @@ A resize that moves a block set the whole new block to zero and then copied the 
 - No gain: a different offset for each large block (by pages or by cache lines), no growth in place, and no decommit of a part of a cached segment.
 - `heap_stress` for 300 seconds with 16 threads: 0 wrong bytes without and with `CHECKS` (Windows 105 and 114 rounds, Linux 46 and 49; the two systems ran at the same time).
 
+### Span pages and aligned blocks
+
+A count in the heap and a simulation of `threads` showed the causes of the peak memory: each size class from 8 to 64 KiB kept the memory of its own largest number of blocks (about 7 MiB for each thread, with 2.7 MiB of live blocks), and small pages in the middle of 16 free slices made the next page of 16 slices take a new segment. Changes:
+
+- A block with an alignment above 16 has its size rounded up to the alignment. The block size of its class is then a multiple of the alignment, so the block needs no padding, and a free does not search for the block start.
+- Blocks above 4 KiB (to 128 KiB) are runs of 4 KiB units in pages of 1 MiB that all sizes share (span pages). Free runs next to each other join.
+- A small page takes the last free slice of a segment and a span page the first free run of 16 slices.
+- A new span page goes to the end of the list, so the older pages fill first and the newest become empty.
+
+Same host, one run of all workloads for each system, the median of 5 runs (2026-12-25). "Before" is the run in "Burst: commits and first use of blocks" for Windows and the notes of "Commit of pages" for Linux. Peak memory in MiB:
+
+| Workload | Windows before | Windows after | Windows `platform` | Linux after | Linux `platform` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `single` | 14 | 12 | 12 | 13 | 10 |
+| `threads` | 141 | 109 | 93 | 102 | 96 |
+| `producer-consumer` | 21 | 13 | 13 | 14 | 13 |
+| `resize` | 7 | 7 | 5 | 8 | 6 |
+| `burst` | 1,801 | 1,802 | 2,041 | 1,798 | 1,880 |
+| `cross` | 55 | 28 | 27 | 25 | 20 |
+| `larson` | 10 | 9 | 8 | 10 | 9 |
+| `aligned` | 25 | 15 | 16 | 17 | 13 |
+
+Linux before: `threads` 130, `producer-consumer` 21, `cross` 53. Milliseconds:
+
+| Workload | Windows `platform` | Windows `native` | Windows `mimalloc` | Linux `platform` | Linux `native` | Linux `mimalloc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single` | 1,036 (985-1,079) | 357 (346-373) | 527 (518-528) | 682 (637-734) | 417 (403-473) | 541 (528-584) |
+| `threads` | 2,887 (2,849-3,003) | 2,124 (2,103-2,137) | 2,561 (2,532-2,599) | 2,648 (2,634-2,738) | 2,442 (2,423-2,453) | 2,927 (2,867-2,935) |
+| `producer-consumer` | 1,717 (1,710-1,795) | 425 (350-475) | 568 (380-639) | 2,810 (2,391-2,939) | 504 (367-580) | 630 (520-772) |
+| `resize` | 607 (592-650) | 277 (260-286) | 236 (214-254) | 372 (360-405) | 280 (210-300) | 255 (248-293) |
+| `burst` | 2,368 (2,358-2,402) | 715 (681-726) | 683 (671-693) | 3,150 (3,016-3,421) | 661 (647-705) | 733 (704-814) |
+| `cross` | 1,158 (1,142-1,201) | 389 (378-395) | 848 (846-849) | 1,540 (1,510-1,584) | 511 (473-517) | 1,015 (994-1,061) |
+| `larson` | 564 (530-577) | 154 (145-185) | 164 (152-208) | 368 (356-373) | 234 (215-241) | 215 (211-235) |
+| `aligned` | 890 (888-925) | 379 (369-386) | 793 (781-827) | 1,043 (1,021-1,057) | 476 (469-487) | 974 (948-1,030) |
+
+- On Windows, before and after on the same day: `cross` 699 and 389 ms, `aligned` 638 and 379, `single` 450 and 357.
+- `pairs` and `large` do not change.
+- The compiler build with `native` against `platform`: Windows peak memory 1,070 and 1,037 MiB (`-jobs 1`), 1,200 and 1,192 (`-jobs 12`); Linux 850 and 846, 894 and 909. The times on Windows differ by at most 2 percent. Linux `-jobs 1`: 6,676 and 6,686 ms (15 runs in turn).
+- `heap_stress` for 300 seconds with 16 threads, now with alignments to 64 KiB: 0 wrong bytes without and with `CHECKS` (Windows 114 and 117 rounds, Linux 55 and 55; the two systems ran at the same time).
+- No gain: pages of 4 or 8 slices for the blocks above 8 KiB (before the span pages; `cross` 70 and 57 MiB against 53), commit steps of 4 or 8 KiB, and a new page on committed slices first (`threads` 151 MiB against 138).
+
 ## Reproducing
 
 With Thor:
