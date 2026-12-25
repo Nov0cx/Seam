@@ -1,0 +1,172 @@
+// C compiler preprocessor and layout oracle (zlib license, see LICENSE-ZLIB).
+
+// Preprocesses a C header with `clang -E`, preserving `# <line> "<file>"` markers.
+preprocessWithClang :: ($Proc: Process, headerPath: string, opts := ParseOptions.{}, allocator := context.Allocator) -> text: string, ok: bool {
+    args: [..] string;
+    args.Allocator = TEMP;
+    clang := ifx opts.ClangPath.Count > 0 then opts.ClangPath else "clang";
+    arrayAdd(*args, clang);
+    arrayAdd(*args, "-E");
+    arrayAdd(*args, "-x");
+    arrayAdd(*args, "c");
+
+    for dir: opts.IncludeDirs {
+        arrayAdd(*args, tprint("-I%", dir));
+    }
+    for def: opts.Defines {
+        arrayAdd(*args, tprint("-D%", def));
+    }
+    arrayAdd(*args, headerPath);
+
+    res := Proc.run(cast([] string) args, allocator);
+    if !res.Started || res.ExitCode != 0  return res.Output, false;
+    return res.Output, true;
+}
+
+// Runs the target C compiler as a ground-truth layout oracle for all non-opaque structs/unions in `u`.
+// Populates `decl.Layout` (Size, Align, Verified) and `field.Offset` / `field.HasOffset` for non-bitfields.
+verifyLayoutsWith :: ($FS: FileSystem, $Proc: Process, u: *Unit, headerPath: string, opts := ParseOptions.{}, tempDir := "") -> bool {
+    // Check if there are any non-opaque structs/unions to verify.
+    hasWork := false;
+    for d: u.Decls {
+        if !d.Skip && (d.Kind == .Struct || d.Kind == .Union) && !d.Opaque && d.Fields.Count > 0 && d.CName.Count > 0 {
+            hasWork = true;
+            break;
+        }
+    }
+    if !hasWork  return true;
+
+    // Build a small C probe program that prints sizeof, _Alignof and offsetof for each decl/field.
+    b: StringBuilder;
+    builderInit(*b, 4096, TEMP);
+    defer builderFree(*b);
+
+    builderAppend(*b, "#include <stdio.h>\n");
+    builderAppend(*b, "#include <stddef.h>\n");
+    builderAppend(*b, tprint("#include \"%\"\n\n", headerPath));
+    builderAppend(*b, "int main(void) {\n");
+
+    for d: u.Decls {
+        if d.Skip || (d.Kind != .Struct && d.Kind != .Union) || d.Opaque || d.Fields.Count == 0 || d.CName.Count == 0  continue;
+        cType := d.CName;
+        if d.NeedsTagKeyword {
+            kw := ifx d.Kind == .Union then "union" else "struct";
+            cType = tprint("% %", kw, d.CName);
+        }
+        builderAppend(*b, tprint("    printf(\"S % \%zu \%zu\\n\", sizeof(%), _Alignof(%));\n", d.CName, cType, cType));
+        for f: d.Fields {
+            if f.BitWidth > 0 || f.CName.Count == 0  continue;
+            builderAppend(*b, tprint("    printf(\"F % % \%zu\\n\", offsetof(%, %));\n", d.CName, f.CName, cType, f.CName));
+        }
+    }
+    builderAppend(*b, "    return 0;\n");
+    builderAppend(*b, "}\n");
+
+    dir := tempDir;
+    if dir.Count == 0  dir = dirOf(headerPath);
+    if dir.Count == 0  dir = ".";
+
+    probeC   := joinDirFile(dir, "_seam_layout_probe.c", TEMP);
+    #if OS == .Windows {
+        probeExe := joinDirFile(dir, "_seam_layout_probe.exe", TEMP);
+    } else {
+        probeExe := joinDirFile(dir, "_seam_layout_probe", TEMP);
+    }
+
+    wErr := FS.writeEntireFile(probeC, cast([] u8) builderStringView(*b));
+    if wErr != .None {
+        unitAddDiag(u, probeC, 1, "failed to write C layout probe", true);
+        return false;
+    }
+    defer _ = FS.remove(probeC);
+    defer _ = FS.remove(probeExe);
+
+    // Compile the C probe with clang.
+    cArgs: [..] string;
+    cArgs.Allocator = TEMP;
+    clang := ifx opts.ClangPath.Count > 0 then opts.ClangPath else "clang";
+    arrayAdd(*cArgs, clang);
+    hdrDir := dirOf(headerPath);
+    if hdrDir.Count > 0  arrayAdd(*cArgs, tprint("-I%", hdrDir));
+    for incDir: opts.IncludeDirs  arrayAdd(*cArgs, tprint("-I%", incDir));
+    for def: opts.Defines         arrayAdd(*cArgs, tprint("-D%", def));
+    arrayAdd(*cArgs, probeC);
+    arrayAdd(*cArgs, "-o");
+    arrayAdd(*cArgs, probeExe);
+
+    compRes := Proc.run(cast([] string) cArgs, TEMP);
+    if !compRes.Started || compRes.ExitCode != 0 {
+        unitAddDiag(u, headerPath, 1, tprint("C layout probe compile failed: %", compRes.Output), true);
+        return false;
+    }
+
+    // Run the probe executable.
+    runArgs := string.[probeExe];
+    runRes := Proc.run(runArgs, TEMP);
+    if !runRes.Started || runRes.ExitCode != 0 {
+        unitAddDiag(u, headerPath, 1, tprint("C layout probe run failed: %", runRes.Output), true);
+        return false;
+    }
+
+    // Index decls by CName for fast lookup.
+    byName := HMap.create(string, s64, 64, TEMP);
+    for d: u.Decls {
+        if !d.Skip && (d.Kind == .Struct || d.Kind == .Union) && d.CName.Count > 0 {
+            _ = HMap.set(byName, d.CName, itIndex);
+        }
+    }
+
+    // Parse lines:
+    //   S <cname> <size> <align>
+    //   F <cname> <fname> <offset>
+    lines := Str.splitLines(runRes.Output);
+    for true {
+        rawLine, more := Str.lineNext(*lines);
+        if !more  break;
+        line := Str.trimSpace(rawLine);
+        if line.Count < 3  continue;
+
+        if line[0] == #char "S" && line[1] == #char " " {
+            rest := line[2..<line.Count];
+            sp1 := Str.indexOf(rest, #char " ");
+            if sp1 < 0  continue;
+            cname := rest[0..<sp1];
+            rest2 := rest[sp1 + 1..<rest.Count];
+            sp2 := Str.indexOf(rest2, #char " ");
+            if sp2 < 0  continue;
+            sz, _, ok1 := parseCIntLiteral(rest2[0..<sp2]);
+            al, _, ok2 := parseCIntLiteral(rest2[sp2 + 1..<rest2.Count]);
+            if !ok1 || !ok2  continue;
+
+            idxPtr := HMap.getPtr(byName, cname);
+            if idxPtr != null {
+                u.Decls[idxPtr.*].Layout = .{ Size = sz, Align = al, Verified = true };
+            }
+        } else if line[0] == #char "F" && line[1] == #char " " {
+            rest := line[2..<line.Count];
+            sp1 := Str.indexOf(rest, #char " ");
+            if sp1 < 0  continue;
+            cname := rest[0..<sp1];
+            rest2 := rest[sp1 + 1..<rest.Count];
+            sp2 := Str.indexOf(rest2, #char " ");
+            if sp2 < 0  continue;
+            fname := rest2[0..<sp2];
+            off, _, ok := parseCIntLiteral(rest2[sp2 + 1..<rest2.Count]);
+            if !ok  continue;
+
+            idxPtr := HMap.getPtr(byName, cname);
+            if idxPtr != null {
+                decl := *u.Decls[idxPtr.*];
+                for *f: decl.Fields {
+                    if f.CName == fname {
+                        f.Offset = off;
+                        f.HasOffset = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}

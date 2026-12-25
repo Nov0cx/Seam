@@ -1,0 +1,146 @@
+// Build.sm workflow for CBindings: decide in the build script when to generate per-OS bindings,
+// run the real C compiler layout oracle (VerifyLayouts = true), write the #if OS dispatcher,
+// and compile a workspace that loads the generated bindings and passes all #assert checks.
+#import "Core";
+#import "Compiler";
+Str  :: #import "Strings";
+OSFS :: #import "FileSystem"(impl = "OS");
+CB   :: #import "CBindings";
+
+DEMO_HEADER :: #string END
+#include <stdint.h>
+
+#define DEMO_API_VER 3
+#ifdef _WIN32
+#define DEMO_OS_TAG 1
+#else
+#define DEMO_OS_TAG 2
+#endif
+
+typedef enum demo_flags {
+    DEMO_FLAG_A = 1,
+    DEMO_FLAG_B = 2,
+} demo_flags;
+
+typedef struct demo_record {
+    uint8_t  tag;
+    uint32_t flags : 4;
+    uint32_t kind  : 4;
+    uint64_t timestamp;
+    int32_t  value;
+} demo_record;
+END;
+
+toSlash :: (s: string) -> string #compile_time {
+    b: StringBuilder;
+    builderInit(*b, s.Count, TEMP);
+    for i: 0..<s.Count {
+        ch := s[i];
+        builderAppendByte(*b, ifx ch == #char "\\" then cast(u8) #char "/" else ch);
+    }
+    return builderStringView(*b);
+}
+
+#run build();
+
+build :: () #compile_time {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    curOpts := getBuildOptions();
+    outDir  := toSlash(curOpts.OutputPath);
+    if outDir.Count == 0  outDir = toSlash(compilerWorkingDirectory());
+    genDir  := tprint("%/cb_gen", outDir);
+    _ = OSFS.makeDirectory(genDir);
+
+    hdrPath := tprint("%/demo_lib.h", genDir);
+    wErr := OSFS.writeEntireFile(hdrPath, cast([] u8) DEMO_HEADER);
+    assert(wErr == .None, "failed to write demo_lib.h");
+
+    spec := CB.BindingSpec.{
+        Header        = hdrPath,
+        OutDir        = genDir,
+        BaseName      = "demo",
+        Platforms     = CB.TargetOS.[.Windows, .Linux],
+        Include       = string.["demo_*", "DEMO_*"],
+        StripPrefixes = string.["demo_", "DEMO_"],
+        EnumFlags     = string.["demo_flags"],
+        SeamNaming    = true,
+        Emit          = .{ VerifyLayouts = true },
+    };
+
+    // Clean any leftover files from earlier runs.
+    _ = OSFS.remove(tprint("%/demo.sm", genDir));
+    _ = OSFS.remove(tprint("%/demo_windows.sm", genDir));
+    _ = OSFS.remove(tprint("%/demo_linux.sm", genDir));
+
+    before := CB.bindingsUpToDate(spec);
+    print("before: %\n", before);
+
+    // Just like Testing, Build.sm decides when to regenerate bindings.
+    if !CB.bindingsUpToDate(spec) {
+        ok := CB.generateBindings(spec);
+        print("generated: %\n", ok);
+        assert(ok, "CB.generateBindings failed");
+    }
+
+    after := CB.bindingsUpToDate(spec);
+    print("after: %\n", after);
+
+    // Inspect the generated host file to confirm ground-truth clang #asserts were emitted.
+    hostFile := tprint("%/%", genDir, CB.platformFileName("demo", CB.HOST_TARGET.OS, TEMP));
+    hostBytes, rErr := OSFS.readEntireFile(hostFile, TEMP);
+    assert(rErr == .None, "could not read generated host file");
+    hostText := cast(string) hostBytes;
+    print("has sizeOf assert: %\n", Str.contains(hostText, "#assert sizeOf(Record) == 24;"));
+    print("has offsetOf Timestamp: %\n", Str.contains(hostText, "#assert offsetOf(Record, Timestamp) == 8;"));
+    print("has offsetOf Value: %\n", Str.contains(hostText, "#assert offsetOf(Record, Value) == 16;"));
+
+    // Compile a child workspace that loads the #if OS dispatcher and uses the generated bindings.
+    w := compilerCreateWorkspace("cb_consumer");
+    wOpts := getBuildOptions(w);
+    wOpts.OutputType = .NoOutput;
+    setBuildOptions(wOpts, w);
+
+    compilerBeginIntercept(w);
+    addBuildString(tprint(#string END
+#import "Core";
+#load "%/demo.sm";
+
+main :: () {
+    r := Record.{ Tag = 7, Flags = 3, Kind = 2, Timestamp = 42, Value = -1 };
+    f := Flags.FlagA | Flags.FlagB;
+    _ = r;
+    _ = f;
+    _ = API_VER;
+}
+END, genDir), w);
+
+    failed := false;
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete {
+            failed = (cast(*MessageComplete) msg).Failed;
+            break;
+        }
+    }
+    compilerEndIntercept(w);
+    print("consumer failed: %\n", failed);
+
+    // Cleanup.
+    _ = OSFS.remove(hdrPath);
+    _ = OSFS.remove(tprint("%/demo.sm", genDir));
+    _ = OSFS.remove(tprint("%/demo_windows.sm", genDir));
+    _ = OSFS.remove(tprint("%/demo_linux.sm", genDir));
+    _ = OSFS.remove(genDir);
+}
+
+/* expected
+before: false
+generated: true
+after: true
+has sizeOf assert: true
+has offsetOf Timestamp: true
+has offsetOf Value: true
+consumer failed: false
+*/

@@ -620,10 +620,10 @@ Long term (after stage E, toward replacing LLVM as the only backend):
   - [x] Transform passes (`transform.sm`): glob `filter` (by symbol name and source header), `stripPrefix`, `applySeamNaming` (preserves `CName`), `markEnumFlags`, `markOpaque`, visitor callback
   - [x] Seam emitter (`emit.sm`): `#library`/`#system_library`, dynamic loader table mode, `#c_layout`, `#bits N`, `#foreign`, `#c_variadic`, `#c_call`, `enum`/`enum_flags`, constants, layout `#assert sizeOf`/`offsetOf`, and `emitPlatformDispatcher` (`#if OS` loader for per-OS files)
   - [x] Inline `#insert #run CBindings.cBindings(...)` entry point using `compilerReadFile`
-  - [ ] Optional `PreprocessWithClang` backend in generator mode (runs `clang -E` for headers that include heavy OS SDK headers)
-  - [ ] C compiler layout oracle (`verify.sm`): emits a C probe (`sizeof`/`offsetof` for every non-bitfield field), runs the target C compiler (`clang` / `cl`), and attaches ground-truth `StructLayout` data to `Unit` before emission
-  - [ ] CLI generator tool (`tools/bindgen/main.sm`) and multi-platform generation helper (one file per OS + `#if OS` dispatcher)
-  - [ ] Tests (`tests/run/c_bindings.sm` done; real-header integration tests on Windows and Linux remain open)
+  - [x] Optional `PreprocessWithClang` backend in `Build.sm` / generator mode (`verify.sm`: runs `clang -E` for headers that include heavy OS SDK headers)
+  - [x] C compiler layout oracle (`verify.sm`): emits a C probe (`sizeof`/`offsetof` for every non-bitfield field), runs the target C compiler (`clang`), and attaches ground-truth `StructLayout` data to `Unit` before emission
+  - [x] `Build.sm` integration (`build.sm`, like `Testing`): `BindingSpec`, `generateBindings`, `bindingsUpToDate`, writing per-OS files and one `#if OS` dispatcher file when the build script chooses
+  - [ ] Tests (`tests/run/c_bindings.sm` and `tests/build/c_bindings_build.sm` done; real-header integration tests on Windows and Linux remain open)
 - [ ] Formatter (`seam fmt`, `--expand-signatures`)
 - [ ] LSP server: diagnostics, hover, go-to-definition, completions, interface/impl navigation
 - [ ] Debugger support (RAD plugin as well)
