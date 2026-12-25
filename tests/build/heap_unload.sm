@@ -1,0 +1,98 @@
+// A shared library with its own heap is unloaded while a thread that allocated in it runs. The thread
+// then ends and calls the exit callback of the heap, so the library must stay loaded.
+#import "Core";
+#import "Compiler";
+
+#run {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    outDir := getBuildOptions().OutputPath;
+    #if OS == .Windows { name := "heap_lib.dll"; } else { name := "libheap_lib.so"; }
+
+    lib := compilerCreateWorkspace("heap_lib");
+    o := getBuildOptions(lib);
+    o.OutputType = .DynamicLibrary;
+    o.OutputExecutableName = "heap_lib";
+    o.OutputPath = outDir;
+    setBuildOptions(o, lib);
+    compilerBeginIntercept(lib);
+    addBuildString(#string DONE
+heapLibUse :: () -> s32 #c_call #export "heapLibUse" {
+    ctx: Context;
+    push_context ctx {
+        p := cast(*u8) alloc(100);
+        p[99] = 3;
+        free(p);
+    }
+    return 42;
+}
+DONE, lib);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null || msg.Kind == .Complete  break;
+    }
+    compilerEndIntercept(lib);
+
+    path: StringBuilder;
+    builderInit(*path, 256);
+    for i: 0..<outDir.Count  builderAppendByte(*path, ifx outDir[i] == 92 then cast(u8) 47 else outDir[i]);
+    if outDir.Count > 0  builderAppend(*path, "/");
+    else                 builderAppend(*path, "./");
+    builderAppend(*path, name);
+
+    host := compilerCreateWorkspace("heap_host");
+    h := getBuildOptions(host);
+    h.OutputType = .Executable;
+    h.OutputExecutableName = "heap_host";
+    h.OutputPath = outDir;
+    setBuildOptions(h, host);
+    addBuildString(tprint("LIB_PATH :: \"%\";\n", builderToString(*path)), host);
+    addBuildString(#string DONE
+#import "Core";
+#import "Thread";
+
+UseProc :: #type () -> s32 #c_call;
+
+used:     Semaphore;
+unloaded: Semaphore;
+result:   s32;
+use:      UseProc;
+
+worker :: (data: *void) #no_warnings("unused_param") {
+    result = use();
+    semaphorePost(*used);
+    semaphoreWait(*unloaded);
+}
+
+main :: () {
+    lib := openLibrary(tempCString(LIB_PATH));
+    address := symbol(lib, "heapLibUse\x00".Data);
+    use = (cast(*UseProc) *address).*;
+    t: Thread;
+    threadStart(*t, worker, null);
+    semaphoreWait(*used);
+    closeLibrary(lib);
+    semaphorePost(*unloaded);
+    threadJoin(*t);
+    print("result %\n", result);
+}
+
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    openLibrary  :: (path: *u8) -> *void #foreign KERNEL32 "LoadLibraryA";
+    symbol       :: (lib: *void, name: *u8) -> *void #foreign KERNEL32 "GetProcAddress";
+    closeLibrary :: (lib: *void) -> s32 #foreign KERNEL32 "FreeLibrary";
+} else {
+    LIBC :: #system_library "libc";
+    dlopen       :: (path: *u8, flags: s32) -> *void #foreign LIBC;
+    symbol       :: (lib: *void, name: *u8) -> *void #foreign LIBC "dlsym";
+    closeLibrary :: (lib: *void) -> s32 #foreign LIBC "dlclose";
+    openLibrary  :: (path: *u8) -> *void { return dlopen(path, 1); }
+}
+DONE, host);
+}
+
+/* expected
+== heap_host
+result 42
+*/

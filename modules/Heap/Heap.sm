@@ -27,6 +27,9 @@
 // CHECKS = true finds a double free, a free of a block that is not in use and a free or resize of a
 // pointer that the heap did not give out. A map of all segments tells which addresses belong to the
 // heap. A freed large segment keeps its header page for a time, so a second free finds it.
+//
+// HEAP of the Memory module is an instance of this module that belongs to the prelude. An import gives
+// a separate instance: HEAP_NATIVE, heapCollect and heapStatistics do not use the pages of HEAP.
 
 #module_parameters(
     CHECKS         := false,  // stop the program on a wrong free or resize
@@ -35,7 +38,7 @@
 
 HEAP_NATIVE :: Allocator.{ nativeHeapProc, null };
 
-nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void #no_warnings("unused_param") {
+nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void #force_inline #no_warnings("unused_param") {
     if mode == {
         case .Allocate;
             return heapAllocateBlock(size, alignment);
@@ -55,7 +58,7 @@ nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *voi
 // memory or the alignment is too large.
 heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
     heap := currentHeap;
-    if #likely size <= FAST_MAX && alignment <= HEAP_MIN_ALIGN && heap != null && atomicLoad(*heap.RemotePages, .Relaxed) == null {
+    if #likely cast(u64) size <= FAST_MAX && alignment <= HEAP_MIN_ALIGN && heap != null && atomicLoad(*heap.RemotePages, .Relaxed) == null {
         page := heap.Pages[FAST_CLASS[(size + 15) >> 4]];
         if #likely page != null && page.Free != null {
             block := page.Free;
@@ -101,6 +104,7 @@ heapFreeBlock :: (memory: *void) {
 // space. The new bytes are zero.
 heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
     #if CHECKS { checkResize(memory); }
+    if #unlikely size < 0  return null;
     segment := segmentOf(memory);
     isAligned := cast(u64) memory & cast(u64) (alignment - 1) == 0;
     fits: bool;
@@ -172,11 +176,13 @@ sizeClass :: (size: s64) -> s64 {
 // Blocks to this size get their size class from FAST_CLASS.
 FAST_MAX :: 1024;
 
-FAST_CLASS :: #run -> [FAST_MAX / 16 + 1] u8 {
-    table: [FAST_MAX / 16 + 1] u8;
-    for i: 0..<table.Count  table[i] = cast(u8) sizeClass(ifx i > 0 then i * 16 else 1);
-    return table;
-}
+// sizeClass of i * 16. A literal, because each program would run a #run of this module.
+FAST_CLASS :: [FAST_MAX / 16 + 1] u8.[
+    0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+    12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+    16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17,
+    18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19,
+];
 
 // Zeroes size bytes, rounded up to 16. The block has the space.
 zeroSmall :: (p: *void, size: s64) #force_inline {
@@ -196,8 +202,9 @@ notOwned :: () -> *ThreadHeap #force_inline {
     return cast(*ThreadHeap) cast(u64) 1;
 }
 
-// The first skip bytes of the block can have any value: the caller writes them.
+// The first skip bytes of the block can have any value: the caller writes them. Null for a negative size.
 allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
+    if #unlikely size < 0  return null;
     need := ifx size > 0 then size else 1;
     if alignment > HEAP_MIN_ALIGN  need = cast(s64) alignForward(cast(u64) need, cast(u64) alignment);
     if #unlikely need > HEAP_MEDIUM_MAX || alignment > HEAP_SLICE_SIZE  return largeAllocate(size, alignment, skip);
@@ -247,8 +254,9 @@ freeSlow :: (segment: *HeapSegment, memory: *void) #cold {
 }
 
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
-OSClock :: #import "Clock"(impl = "OS");
-#import "Thread";
+// Only the atomics: the declarations of a prelude module are checked in every program, so the heap
+// has no threads and no Clock, and few C symbols that a program can declare with other types.
+#import "Thread"(ATOMICS_ONLY = true);
 
 SegmentKind :: enum u8 { Pages; Large; FreedLarge; }  // FreedLarge: in LargeCache or the quarantine of CHECKS
 
@@ -350,8 +358,8 @@ currentHeap: *ThreadHeap #thread_local;
 heapExited:  bool #thread_local;  // the heap of this thread was abandoned
 
 abandoned:     *ThreadHeap;  // heaps of threads that ended
-abandonedLock: Mutex;
-exitKeyOnce:   Once;
+abandonedLock: u32;
+exitKeyDone:   bool;
 exitKey:       u64;          // FLS index on Windows, pthread_key_t on POSIX
 
 // The heap of this thread, with an exit callback. Null when the OS gives no memory.
@@ -359,17 +367,27 @@ threadHeapInit :: () -> *ThreadHeap {
     heap := takeHeap();
     if #unlikely heap == null  return null;
     currentHeap = heap;
-    once(*exitKeyOnce, createExitKey, null);
+    if !atomicLoad(*exitKeyDone, .Acquire) {
+        // Not under the lock: it takes the loader lock of the OS, and a thread that loads a library can
+        // hold that lock and allocate.
+        pinLibrary();
+        lockHeaps(*abandonedLock);
+        if !exitKeyDone {
+            createExitKey();
+            atomicStore(*exitKeyDone, true, .Release);
+        }
+        unlockHeaps(*abandonedLock);
+    }
     setExitValue(heap);
     return heap;
 }
 
 // A heap from the list of abandoned heaps, or a new one. Null when the OS gives no memory.
 takeHeap :: () -> *ThreadHeap {
-    mutexLock(*abandonedLock);
+    lockHeaps(*abandonedLock);
     heap := abandoned;
     if heap != null  abandoned = heap.NextAbandoned;
-    mutexUnlock(*abandonedLock);
+    unlockHeaps(*abandonedLock);
     if heap == null {
         size := alignForward(sizeOf(ThreadHeap), OSMem.PAGE_SIZE);
         reserved := alignForward(size, OSMem.RESERVE_GRANULE);
@@ -400,10 +418,10 @@ heapThreadExit :: (heap: *ThreadHeap) {
     purge(heap, heapMilliseconds(), true);
     currentHeap = null;
     heapExited = true;
-    mutexLock(*abandonedLock);
+    lockHeaps(*abandonedLock);
     heap.NextAbandoned = abandoned;
     abandoned = heap;
-    mutexUnlock(*abandonedLock);
+    unlockHeaps(*abandonedLock);
 }
 
 ExitCallback :: #type (data: *void) #c_call;
@@ -418,15 +436,38 @@ threadExitCallback :: (data: *void) #c_call {
 #if OS == .Windows {
     KERNEL32 :: #system_library "kernel32";
 
+    GetTickCount64 :: () -> u64 #foreign KERNEL32;
+    Sleep          :: (ms: u32) #foreign KERNEL32;
     FlsAlloc       :: (callback: ExitCallback) -> u32 #foreign KERNEL32;
     FlsSetValue    :: (index: u32, value: *void) -> s32 #foreign KERNEL32;
 
-    createExitKey :: (data: *void) #no_warnings("unused_param") {
+    PIN_MODULE   :: cast(u32) 1;  // GET_MODULE_HANDLE_EX_FLAG_PIN
+    FROM_ADDRESS :: cast(u32) 4;  // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+
+    GetModuleHandleExW :: (flags: u32, address: *void, module: **void) -> s32 #foreign KERNEL32;
+
+    // A DLL with this heap stays loaded after FreeLibrary: threads still call the exit callback.
+    pinLibrary :: () {
+        module: *void;
+        GetModuleHandleExW(PIN_MODULE | FROM_ADDRESS, *exitKey, *module);
+    }
+
+    createExitKey :: () {
         exitKey = FlsAlloc(threadExitCallback);
     }
 
     setExitValue :: (heap: *ThreadHeap) {
         FlsSetValue(cast(u32) exitKey, heap);
+    }
+
+    // Monotonic, in steps of about 16 ms.
+    heapMilliseconds :: () -> u64 {
+        return GetTickCount64();
+    }
+
+    // Sleep(0) does not give the processor to a thread with a lower priority.
+    yieldThread :: () {
+        Sleep(1);
     }
 } else {
     LIBC :: #system_library "libc";
@@ -441,7 +482,29 @@ threadExitCallback :: (data: *void) #c_call {
     madvise       :: (address: *void, size: u64, advice: s32) -> s32 #foreign LIBC;
     MADV_DONTNEED :: 4;
 
-    createExitKey :: (data: *void) #no_warnings("unused_param") {
+    // Dl_info
+    SymbolInfo :: struct #c_layout {
+        FileName:      *u8;
+        FileBase:      *void;
+        SymbolName:    *u8;
+        SymbolAddress: *void;
+    }
+
+    RTLD_LAZY     :: cast(s32) 1;
+    RTLD_NOLOAD   :: cast(s32) (#if OS == .MacOS then 0x10 else 0x4);
+    RTLD_NODELETE :: cast(s32) (#if OS == .MacOS then 0x80 else 0x1000);
+
+    dladdr :: (address: *void, info: *void) -> s32 #foreign LIBC;
+    dlopen :: (path: *u8, flags: s32) -> *void #foreign LIBC;
+
+    // A shared library with this heap stays loaded after dlclose: threads still call the exit callback.
+    // For an executable, dlopen does nothing.
+    pinLibrary :: () {
+        info: SymbolInfo;
+        if dladdr(*exitKey, *info) != 0  dlopen(info.FileName, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+
+    createExitKey :: () {
         pthread_key_create(*exitKey, threadExitCallback);
         pthread_atfork(lockForFork, unlockAfterFork, unlockAfterFork);
     }
@@ -451,26 +514,51 @@ threadExitCallback :: (data: *void) #c_call {
     lockForFork :: () #c_call {
         ctx: Context;
         push_context ctx {
-            mutexLock(*abandonedLock);
-            #if CHECKS { mutexLock(*quarantineLock); }
+            lockHeaps(*abandonedLock);
+            #if CHECKS { lockHeaps(*quarantineLock); }
         }
     }
 
     unlockAfterFork :: () #c_call {
         ctx: Context;
         push_context ctx {
-            #if CHECKS { mutexUnlock(*quarantineLock); }
-            mutexUnlock(*abandonedLock);
+            #if CHECKS { unlockHeaps(*quarantineLock); }
+            unlockHeaps(*abandonedLock);
         }
     }
 
     setExitValue :: (heap: *ThreadHeap) {
         pthread_setspecific(exitKey, heap);
     }
+
+    CLOCK_MONOTONIC :: cast(s32) (#if OS == .MacOS then 6 else 1);
+
+    clock_gettime :: (clock: s32, t: *void) -> s32 #foreign LIBC;
+    sched_yield   :: () -> s32 #foreign LIBC;
+
+    heapMilliseconds :: () -> u64 {
+        time: [2] s64;  // struct timespec
+        clock_gettime(CLOCK_MONOTONIC, *time);
+        return cast(u64) (time[0] * 1000 + time[1] / 1_000_000);
+    }
+
+    yieldThread :: () {
+        sched_yield();
+    }
 }
 
-heapMilliseconds :: () -> u64 {
-    return cast(u64) (OSClock.now() / 1_000_000);
+// A lock for a few instructions. Zero is free.
+lockHeaps :: (lock: *u32) {
+    spins := 0;
+    for atomicExchange(lock, 1, .Acquire) != 0 {
+        spins += 1;
+        if spins < 64  cpuRelax();
+        else           yieldThread();
+    }
+}
+
+unlockHeaps :: (lock: *u32) {
+    atomicStore(lock, 0, .Release);
 }
 
 // Pushes the block on ThreadFree of its page. The first remote free after QUEUED was cleared puts the
@@ -613,10 +701,18 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
 
     segmentMap:      *u64;
     segmentMapPages: [MAP_PAGES / 64] u64;  // bit i: page i of segmentMap is committed
-    segmentMapOnce:  Once;
+    segmentMapDone:  bool;
+    segmentMapLock:  u32;
 
-    reserveSegmentMap :: (data: *void) #no_warnings("unused_param") {
-        segmentMap = cast(*u64) OSMem.reserve(MAP_BYTES);
+    // The first call reserves segmentMap.
+    reserveSegmentMap :: () {
+        if atomicLoad(*segmentMapDone, .Acquire)  return;
+        lockHeaps(*segmentMapLock);
+        if !segmentMapDone {
+            segmentMap = cast(*u64) OSMem.reserve(MAP_BYTES);
+            atomicStore(*segmentMapDone, true, .Release);
+        }
+        unlockHeaps(*segmentMapLock);
     }
 
     // The word of segmentMap for segment, with its bit, and the page of the word.
@@ -628,7 +724,7 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
 
     // False when the OS gives no memory for the map.
     segmentMapSet :: (segment: *HeapSegment, value: bool) -> bool {
-        once(*segmentMapOnce, reserveSegmentMap, null);
+        reserveSegmentMap();
         if #unlikely segmentMap == null  return false;
         word, bit, page := mapPosition(segment);
         pageBit := (cast(u64) 1) << cast(u64) (page % 64);
@@ -644,7 +740,7 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
 
     segmentMapContains :: (memory: *void) -> bool {
         if cast(u64) memory >> MAP_ADDRESS_BITS != 0  return false;
-        once(*segmentMapOnce, reserveSegmentMap, null);
+        reserveSegmentMap();
         if segmentMap == null  return false;
         word, bit, page := mapPosition(segmentOf(memory));
         if atomicLoad(*segmentMapPages[page / 64], .Acquire) & ((cast(u64) 1) << cast(u64) (page % 64)) == 0  return false;
@@ -657,7 +753,7 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
 
     quarantine:     [QUARANTINE_COUNT] *HeapSegment;
     quarantineNext: s64;
-    quarantineLock: Mutex;
+    quarantineLock: u32;
 
     quarantineLarge :: (segment: *HeapSegment) {
         segment.Kind = .FreedLarge;
@@ -665,11 +761,11 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
             OSMem.decommit(cast(*u8) segment + OSMem.PAGE_SIZE, segment.Committed - OSMem.PAGE_SIZE);
             segment.Committed = OSMem.PAGE_SIZE;
         }
-        mutexLock(*quarantineLock);
+        lockHeaps(*quarantineLock);
         old := quarantine[quarantineNext];
         quarantine[quarantineNext] = segment;
         quarantineNext = (quarantineNext + 1) % QUARANTINE_COUNT;
-        mutexUnlock(*quarantineLock);
+        unlockHeaps(*quarantineLock);
         if old != null {
             segmentMapSet(old, false);
             OSMem.release(old.ReserveBase, old.ReserveSize);

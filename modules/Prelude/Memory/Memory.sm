@@ -128,9 +128,20 @@ freeArray :: (array: *RawArray, elementSize: s64, loc := #caller_location) {
     array.Allocated = 0;
 }
 
+// The native heap (Heap module): thread safe, and each thread allocates without a lock. This instance of
+// the module is separate from the one that #import "Heap" gives a program.
 HEAP :: Allocator.{ heapProc, null };
 
+// The heap of the OS: the process heap on Windows, malloc on Linux and macOS. For blocks that C code
+// frees with free or resizes with realloc (Linux and macOS).
+HEAP_PLATFORM :: Allocator.{ platformHeapProc, null };
+
+// #run code does not run this procedure: the VM gives memory of its own.
 heapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    return NativeHeap.nativeHeapProc(mode, size, oldSize, oldMemory, alignment, data);
+}
+
+platformHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
     align := ifx alignment > 16 then alignment else 16;
     if mode == {
         case .Allocate;
@@ -138,7 +149,7 @@ heapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, ali
             if p != null  zeroBytes(p, size);
             return p;
         case .Resize;
-            if oldMemory == null  return heapProc(.Allocate, size, 0, null, alignment, data);
+            if oldMemory == null  return platformHeapProc(.Allocate, size, 0, null, alignment, data);
             p := heapResize(oldMemory, oldSize, size, align);
             if p != null && size > oldSize  zeroBytes(cast(*u8) p + oldSize, size - oldSize);
             return p;
@@ -605,6 +616,7 @@ trackedBlock :: (memory: *void) -> *TrackedBlock {
 #scope_file
 
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
+NativeHeap :: #import "Heap";
 
 memoryPanic :: (loc: SourceCodeLocation, message: string) #cold {
     if loc.FullyPathedFilename.Count > 0 {
