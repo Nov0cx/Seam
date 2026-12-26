@@ -94,8 +94,28 @@ CmdDef :: struct {
     Params:  [..] CmdParam;
 }
 
-isVulkanApi :: (node: *XmlNode) -> bool {
-    api, ok := xmlGetAttr(node, "api");
+xmlTextWithoutComments :: (node: *XML.Node, a: Allocator) -> string {
+    if node == null  return "";
+    b: StringBuilder;
+    builderInit(*b, 64, a);
+    appendXmlTextWithoutComments(*b, node);
+    return builderStringView(*b);
+}
+
+appendXmlTextWithoutComments :: (b: *StringBuilder, node: *XML.Node) {
+    if node == null  return;
+    if node.Kind == .Text || node.Kind == .CDATA {
+        builderAppend(b, node.Value);
+        return;
+    }
+    if node.Kind != .Element || node.Name == "comment"  return;
+    for ch: XML.children(node) {
+        appendXmlTextWithoutComments(b, ch);
+    }
+}
+
+isVulkanApi :: (node: *XML.Node) -> bool {
+    api, ok := XML.attr(node, "api");
     if !ok || api.Count == 0  return true;
     for part: Strings.split(api, ",") {
         if part == "vulkan"  return true;
@@ -149,15 +169,15 @@ mapCBaseType :: (cType: string) -> string {
     return cType;
 }
 
-parseCTypeAndName :: (elem: *XmlNode, isParam: bool, a: Allocator) -> ParsedMember, bool {
+parseCTypeAndName :: (elem: *XML.Node, isParam: bool, a: Allocator) -> ParsedMember, bool {
     zero: ParsedMember;
-    nameEl := xmlFind(elem, "name");
-    typeEl := xmlFind(elem, "type");
+    nameEl := XML.child(elem, "name");
+    typeEl := XML.child(elem, "type");
     if nameEl == null || typeEl == null  return zero, false;
 
-    rawName := Strings.trimSpace(xmlIterText(nameEl, false, a));
+    rawName := Strings.trimSpace(XML.innerText(nameEl, a));
     name := escapeIdent(rawName, a);
-    baseCType := Strings.trimSpace(xmlIterText(typeEl, false, a));
+    baseCType := Strings.trimSpace(XML.innerText(typeEl, a));
     seamBase := mapCBaseType(baseCType);
 
     // Count pointer stars before <name>, ignoring <comment> and <type> text.
@@ -166,22 +186,24 @@ parseCTypeAndName :: (elem: *XmlNode, isParam: bool, a: Allocator) -> ParsedMemb
     afterBuf: StringBuilder;
     builderInit(*afterBuf, 32, a);
 
-    for ch: elem.Children {
+    for ch: XML.children(elem) {
         if ch == nameEl {
             seenName = true;
             continue;
         }
         if !seenName {
             if ch == typeEl  continue;
-            if !ch.IsText && ch.Tag == "comment"  continue;
-            txt := ifx ch.IsText then ch.Text else xmlIterText(ch, true, a);
+            if ch.Kind == .Comment || ch.Kind == .ProcessingInstruction  continue;
+            if ch.Kind == .Element && ch.Name == "comment"  continue;
+            txt := ifx ch.Kind == .Text || ch.Kind == .CDATA then ch.Value else xmlTextWithoutComments(ch, a);
             for idx: 0..<txt.Count {
                 if txt[idx] == #char "*"  ptrCount += 1;
             }
         } else {
-            if !ch.IsText && ch.Tag == "comment"  continue;
-            if ch.IsText  builderAppend(*afterBuf, ch.Text);
-            else          xmlAppendIterText(*afterBuf, ch, true);
+            if ch.Kind == .Comment || ch.Kind == .ProcessingInstruction  continue;
+            if ch.Kind == .Element && ch.Name == "comment"  continue;
+            if ch.Kind == .Text || ch.Kind == .CDATA  builderAppend(*afterBuf, ch.Value);
+            else                                      appendXmlTextWithoutComments(*afterBuf, ch);
         }
     }
 
@@ -271,22 +293,24 @@ generateVulkan :: (vkSrc: string, videoSrc: string, outDir: string, a: Allocator
     vidEnumsCount, vidStructsCount, vidOk := generateVideo(videoSrc, aprint(a, "%/video.sm", outDir), a);
     if !vidOk  return false;
 
-    root, ok := xmlParse(vkSrc, a);
-    if !ok {
-        print("error: failed to parse vk.xml\n");
+    opts := XML.ParseOptions.{ KeepComments = false, KeepProcessingInstructions = false };
+    doc, parseErr := XML.parse(vkSrc, opts, a);
+    if parseErr.Kind != .None || doc.Root == null {
+        print("error: failed to parse vk.xml at %:%: %\n", parseErr.Line, parseErr.Column, parseErr.Message);
         return false;
     }
+    defer XML.freeDocument(*doc);
+    root := doc.Root;
 
     // Extract VK_HEADER_VERSION.
     headerVersion: s64 = 0;
-    for ch: root.Children {
-        if ch.IsText || ch.Tag != "types"  continue;
-        for t: ch.Children {
-            if t.IsText || t.Tag != "type" || !isVulkanApi(t)  continue;
-            if xmlGetAttrOr(t, "category", "") != "define"  continue;
-            nameEl := xmlFind(t, "name");
-            if nameEl != null && Strings.trimSpace(xmlIterText(nameEl, false, a)) == "VK_HEADER_VERSION" {
-                txt := xmlIterText(t, true, a);
+    for ch: XML.elements(root, "types") {
+        for t: XML.elements(ch, "type") {
+            if !isVulkanApi(t)  continue;
+            if XML.attrOr(t, "category", "") != "define"  continue;
+            nameEl := XML.child(t, "name");
+            if nameEl != null && Strings.trimSpace(XML.innerText(nameEl, a)) == "VK_HEADER_VERSION" {
+                txt := xmlTextWithoutComments(t, a);
                 pos := Strings.indexOf(txt, "VK_HEADER_VERSION");
                 if pos >= 0 {
                     rest := Strings.trimLeftSpace(txt[pos + 17..<txt.Count]);
@@ -312,30 +336,29 @@ generateVulkan :: (vkSrc: string, videoSrc: string, outDir: string, a: Allocator
     enumBlocks.Allocator = a;
     enumBlockMap := HashMap.create(string, *EnumBlock, 512, a);
 
-    for eb: root.Children {
-        if eb.IsText || eb.Tag != "enums"  continue;
-        ename := xmlGetAttrOr(eb, "name", "");
+    for eb: XML.elements(root, "enums") {
+        ename := XML.attrOr(eb, "name", "");
         if ename == "API Constants" {
-            for e: eb.Children {
-                if e.IsText || e.Tag != "enum" || !isVulkanApi(e)  continue;
-                cname := xmlGetAttrOr(e, "name", "");
-                aliasVal, hasAlias := xmlGetAttr(e, "alias");
+            for e: XML.elements(eb, "enum") {
+                if !isVulkanApi(e)  continue;
+                cname := XML.attrOr(e, "name", "");
+                aliasVal, hasAlias := XML.attr(e, "alias");
                 if hasAlias {
                     omapSet(*apiConstAliases, cname, aliasVal);
                 } else {
-                    val, hasVal := xmlGetAttr(e, "value");
+                    val, hasVal := XML.attr(e, "value");
                     if hasVal {
-                        omapSet(*apiConstants, cname, convertCConstantExpr(val, xmlGetAttrOr(e, "type", ""), a));
+                        omapSet(*apiConstants, cname, convertCConstantExpr(val, XML.attrOr(e, "type", ""), a));
                     }
                 }
             }
             continue;
         }
 
-        etype := xmlGetAttrOr(eb, "type", "");
+        etype := XML.attrOr(eb, "type", "");
         if etype != "enum" && etype != "bitmask"  continue;
         bw: s64 = 32;
-        bwStr, hasBw := xmlGetAttr(eb, "bitwidth");
+        bwStr, hasBw := XML.attr(eb, "bitwidth");
         if hasBw {
             parsedBw, bwOk := Strings.parseS64(bwStr, 10);
             if bwOk  bw = parsedBw;
@@ -348,20 +371,20 @@ generateVulkan :: (vkSrc: string, videoSrc: string, outDir: string, a: Allocator
         blk.Members.Allocator = a;
         blk.MemberSet = HashMap.create(string, bool, 32, a);
 
-        for e: eb.Children {
-            if e.IsText || e.Tag != "enum" || !isVulkanApi(e)  continue;
-            mname := xmlGetAttrOr(e, "name", "");
+        for e: XML.elements(eb, "enum") {
+            if !isVulkanApi(e)  continue;
+            mname := XML.attrOr(e, "name", "");
             if mname.Count == 0  continue;
-            aliasVal, hasAlias := xmlGetAttr(e, "alias");
+            aliasVal, hasAlias := XML.attr(e, "alias");
             if hasAlias {
                 addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Alias, Value = aliasVal });
             } else {
-                bpStr, hasBp := xmlGetAttr(e, "bitpos");
+                bpStr, hasBp := XML.attr(e, "bitpos");
                 if hasBp {
                     bp, _ := Strings.parseS64(bpStr, 10);
                     addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Bitpos, Bitpos = bp });
                 } else {
-                    val, hasVal := xmlGetAttr(e, "value");
+                    val, hasVal := XML.attr(e, "value");
                     if hasVal {
                         addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Value, Value = val });
                     }
@@ -380,21 +403,19 @@ generateVulkan :: (vkSrc: string, videoSrc: string, outDir: string, a: Allocator
 
     activeCommands := HashMap.create(string, bool, 1024, a);
 
-    for ch: root.Children {
-        if ch.IsText  continue;
-        if ch.Tag == "feature" {
+    for ch: XML.elements(root) {
+        if ch.Name == "feature" {
             if !isVulkanApi(ch)  continue;
-            for req: ch.Children {
-                if req.IsText || req.Tag != "require" || !isVulkanApi(req)  continue;
+            for req: XML.elements(ch, "require") {
+                if !isVulkanApi(req)  continue;
                 processRequire(req, -1, enumBlockMap, *apiConstants, *apiConstAliases, *extConstants, *extConstAliases, activeCommands, a);
             }
-        } else if ch.Tag == "extensions" {
-            for ext: ch.Children {
-                if ext.IsText || ext.Tag != "extension"  continue;
+        } else if ch.Name == "extensions" {
+            for ext: XML.elements(ch, "extension") {
                 if !isExtensionVulkanSupported(ext)  continue;
-                extNum, _ := Strings.parseS64(xmlGetAttrOr(ext, "number", "0"), 10);
-                for req: ext.Children {
-                    if req.IsText || req.Tag != "require" || !isVulkanApi(req)  continue;
+                extNum, _ := Strings.parseS64(XML.attrOr(ext, "number", "0"), 10);
+                for req: XML.elements(ext, "require") {
+                    if !isVulkanApi(req)  continue;
                     processRequire(req, extNum, enumBlockMap, *apiConstants, *apiConstAliases, *extConstants, *extConstAliases, activeCommands, a);
                 }
             }
@@ -422,66 +443,65 @@ generateVulkan :: (vkSrc: string, videoSrc: string, outDir: string, a: Allocator
 
     sTypeBlk, _ := HashMap.get(enumBlockMap, "VkStructureType");
 
-    for ch: root.Children {
-        if ch.IsText || ch.Tag != "types"  continue;
-        for t: ch.Children {
-            if t.IsText || t.Tag != "type" || !isVulkanApi(t)  continue;
-            cat := xmlGetAttrOr(t, "category", "");
+    for ch: XML.elements(root, "types") {
+        for t: XML.elements(ch, "type") {
+            if !isVulkanApi(t)  continue;
+            cat := XML.attrOr(t, "category", "");
 
             if cat == "handle" {
-                aliasVal, hasAlias := xmlGetAttr(t, "alias");
+                aliasVal, hasAlias := XML.attr(t, "alias");
                 if hasAlias {
-                    hname := xmlGetAttrOr(t, "name", "");
+                    hname := XML.attrOr(t, "name", "");
                     setHandle(*handles, handleIdx, HandleDef.{ Name = hname, Kind = 2, Target = aliasVal });
                 } else {
-                    nameEl := xmlFind(t, "name");
-                    typeEl := xmlFind(t, "type");
+                    nameEl := XML.child(t, "name");
+                    typeEl := XML.child(t, "type");
                     if nameEl != null && typeEl != null {
-                        hname := Strings.trimSpace(xmlIterText(nameEl, false, a));
-                        htype := Strings.trimSpace(xmlIterText(typeEl, false, a));
+                        hname := Strings.trimSpace(XML.innerText(nameEl, a));
+                        htype := Strings.trimSpace(XML.innerText(typeEl, a));
                         kind: u8 = ifx htype == "VK_DEFINE_HANDLE" then 0 else 1;
                         setHandle(*handles, handleIdx, HandleDef.{ Name = hname, Kind = kind });
                     }
                 }
             } else if cat == "bitmask" {
-                aliasVal, hasAlias := xmlGetAttr(t, "alias");
+                aliasVal, hasAlias := XML.attr(t, "alias");
                 if hasAlias {
-                    bname := xmlGetAttrOr(t, "name", "");
+                    bname := XML.attrOr(t, "name", "");
                     setBitmask(*bitmasks, bitmaskIdx, BitmaskDef.{ Name = bname, IsAlias = true, Target = aliasVal });
                 } else {
-                    nameEl := xmlFind(t, "name");
-                    typeEl := xmlFind(t, "type");
+                    nameEl := XML.child(t, "name");
+                    typeEl := XML.child(t, "type");
                     if nameEl != null && typeEl != null {
-                        bname := Strings.trimSpace(xmlIterText(nameEl, false, a));
-                        btype := Strings.trimSpace(xmlIterText(typeEl, false, a));
-                        fb := xmlGetAttrOr(t, "requires", "");
-                        if fb.Count == 0  fb = xmlGetAttrOr(t, "bitvalues", "");
+                        bname := Strings.trimSpace(XML.innerText(nameEl, a));
+                        btype := Strings.trimSpace(XML.innerText(typeEl, a));
+                        fb := XML.attrOr(t, "requires", "");
+                        if fb.Count == 0  fb = XML.attrOr(t, "bitvalues", "");
                         setBitmask(*bitmasks, bitmaskIdx, BitmaskDef.{ Name = bname, IsAlias = false, BaseType = btype, FlagBits = fb });
                     }
                 }
             } else if cat == "enum" {
-                aliasVal, hasAlias := xmlGetAttr(t, "alias");
+                aliasVal, hasAlias := XML.attr(t, "alias");
                 if hasAlias {
-                    omapSet(*enumAliases, xmlGetAttrOr(t, "name", ""), aliasVal);
+                    omapSet(*enumAliases, XML.attrOr(t, "name", ""), aliasVal);
                 }
             } else if cat == "funcpointer" {
                 fname, ftype := parseFuncpointer(t, a);
                 if fname.Count > 0  omapSet(*funcpointers, fname, ftype);
             } else if cat == "struct" || cat == "union" {
-                sname := xmlGetAttrOr(t, "name", "");
+                sname := XML.attrOr(t, "name", "");
                 if sname.Count == 0  continue;
-                aliasVal, hasAlias := xmlGetAttr(t, "alias");
+                aliasVal, hasAlias := XML.attr(t, "alias");
                 if hasAlias {
                     setStruct(*structs, structIdx, StructDef.{ Name = sname, Kind = 2, Target = aliasVal });
                 } else {
                     sd := StructDef.{ Name = sname, Kind = ifx cat == "union" then 1 else 0 };
                     sd.Fields.Allocator = a;
-                    for m: t.Children {
-                        if m.IsText || m.Tag != "member" || !isVulkanApi(m)  continue;
+                    for m: XML.elements(t, "member") {
+                        if !isVulkanApi(m)  continue;
                         pm, pmOk := parseCTypeAndName(m, false, a);
                         if !pmOk  continue;
                         if pm.Name == "sType" {
-                            vals, hasVals := xmlGetAttr(m, "values");
+                            vals, hasVals := XML.attr(m, "values");
                             if hasVals && !Strings.contains(vals, #char ",") && sTypeBlk != null && HashMap.contains(sTypeBlk.MemberSet, vals) {
                                 pm.STypeValue = vals;
                             }
@@ -519,33 +539,32 @@ generateVulkan :: (vkSrc: string, videoSrc: string, outDir: string, a: Allocator
     commands.Allocator = a;
     cmdIdx := HashMap.create(string, s64, 1024, a);
 
-    for ch: root.Children {
-        if ch.IsText || ch.Tag != "commands"  continue;
-        for c: ch.Children {
-            if c.IsText || c.Tag != "command" || !isVulkanApi(c)  continue;
-            aliasVal, hasAlias := xmlGetAttr(c, "alias");
+    for ch: XML.elements(root, "commands") {
+        for c: XML.elements(ch, "command") {
+            if !isVulkanApi(c)  continue;
+            aliasVal, hasAlias := XML.attr(c, "alias");
             if hasAlias {
-                cname := xmlGetAttrOr(c, "name", "");
+                cname := XML.attrOr(c, "name", "");
                 if !HashMap.contains(activeCommands, cname)  continue;
                 setCmd(*commands, cmdIdx, CmdDef.{ Name = cname, IsAlias = true, Target = aliasVal });
                 continue;
             }
-            proto := xmlFind(c, "proto");
+            proto := XML.child(c, "proto");
             if proto == null  continue;
-            nameEl := xmlFind(proto, "name");
-            typeEl := xmlFind(proto, "type");
+            nameEl := XML.child(proto, "name");
+            typeEl := XML.child(proto, "type");
             if nameEl == null || typeEl == null  continue;
-            cname := Strings.trimSpace(xmlIterText(nameEl, false, a));
+            cname := Strings.trimSpace(XML.innerText(nameEl, a));
             if !HashMap.contains(activeCommands, cname)  continue;
 
-            retBase := mapCBaseType(Strings.trimSpace(xmlIterText(typeEl, false, a)));
+            retBase := mapCBaseType(Strings.trimSpace(XML.innerText(typeEl, a)));
             retPtrs := countProtoPtrs(proto, nameEl, typeEl, a);
             retSeam := makePtrType(retPtrs, retBase, a);
 
             cd := CmdDef.{ Name = cname, IsAlias = false, RetSeam = retSeam };
             cd.Params.Allocator = a;
-            for p: c.Children {
-                if p.IsText || p.Tag != "param" || !isVulkanApi(p)  continue;
+            for p: XML.elements(c, "param") {
+                if !isVulkanApi(p)  continue;
                 pm, pmOk := parseCTypeAndName(p, true, a);
                 if pmOk  arrayAdd(*cd.Params, CmdParam.{ Name = pm.Name, SeamType = pm.SeamType, BaseCType = pm.BaseCType });
             }
@@ -843,8 +862,8 @@ addEnumMember :: (blk: *EnumBlock, m: EnumMember) {
     arrayAdd(*blk.Members, m);
 }
 
-isExtensionVulkanSupported :: (ext: *XmlNode) -> bool {
-    sup := xmlGetAttrOr(ext, "supported", "");
+isExtensionVulkanSupported :: (ext: *XML.Node) -> bool {
+    sup := XML.attrOr(ext, "supported", "");
     for part: Strings.split(sup, ",") {
         if part == "vulkan"  return true;
     }
@@ -852,7 +871,7 @@ isExtensionVulkanSupported :: (ext: *XmlNode) -> bool {
 }
 
 processRequire :: (
-    req: *XmlNode,
+    req: *XML.Node,
     defaultExtNum: s64,
     enumBlockMap: *HashMap.Map(string, *EnumBlock),
     apiConstants: *OrderedMap,
@@ -862,51 +881,50 @@ processRequire :: (
     activeCommands: *HashMap.Map(string, bool),
     a: Allocator,
 ) {
-    for ch: req.Children {
-        if ch.IsText  continue;
-        if ch.Tag == "command" {
-            cname := xmlGetAttrOr(ch, "name", "");
+    for ch: XML.elements(req) {
+        if ch.Name == "command" {
+            cname := XML.attrOr(ch, "name", "");
             if cname.Count > 0  HashMap.set(activeCommands, cname, true);
-        } else if ch.Tag == "enum" {
+        } else if ch.Name == "enum" {
             if !isVulkanApi(ch)  continue;
-            mname := xmlGetAttrOr(ch, "name", "");
+            mname := XML.attrOr(ch, "name", "");
             if mname.Count == 0  continue;
-            extends, hasExtends := xmlGetAttr(ch, "extends");
+            extends, hasExtends := XML.attr(ch, "extends");
             if hasExtends {
                 blk, found := HashMap.get(enumBlockMap, extends);
                 if !found  continue;
                 if HashMap.contains(blk.MemberSet, mname)  continue;
-                aliasVal, hasAlias := xmlGetAttr(ch, "alias");
+                aliasVal, hasAlias := XML.attr(ch, "alias");
                 if hasAlias {
                     addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Alias, Value = aliasVal });
                 } else {
-                    bpStr, hasBp := xmlGetAttr(ch, "bitpos");
+                    bpStr, hasBp := XML.attr(ch, "bitpos");
                     if hasBp {
                         bp, _ := Strings.parseS64(bpStr, 10);
                         addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Bitpos, Bitpos = bp });
                     } else {
-                        offStr, hasOff := xmlGetAttr(ch, "offset");
+                        offStr, hasOff := XML.attr(ch, "offset");
                         if hasOff {
                             extNum := defaultExtNum;
-                            enStr, hasEn := xmlGetAttr(ch, "extnumber");
+                            enStr, hasEn := XML.attr(ch, "extnumber");
                             if hasEn  extNum, _ = Strings.parseS64(enStr, 10);
                             off, _ := Strings.parseS64(offStr, 10);
                             val := 1000000000 + (extNum - 1) * 1000 + off;
-                            if xmlGetAttrOr(ch, "dir", "") == "-"  val = -val;
+                            if XML.attrOr(ch, "dir", "") == "-"  val = -val;
                             addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Value, Value = aprint(a, "%", val) });
                         } else {
-                            val, hasVal := xmlGetAttr(ch, "value");
+                            val, hasVal := XML.attr(ch, "value");
                             if hasVal  addEnumMember(blk, EnumMember.{ Name = mname, Kind = .Value, Value = val });
                         }
                     }
                 }
             } else {
                 if omapContains(apiConstants, mname) || omapContains(apiConstAliases, mname)  continue;
-                aliasVal, hasAlias := xmlGetAttr(ch, "alias");
+                aliasVal, hasAlias := XML.attr(ch, "alias");
                 if hasAlias {
                     omapSet(extConstAliases, mname, aliasVal);
                 } else {
-                    rawVal, hasVal := xmlGetAttr(ch, "value");
+                    rawVal, hasVal := XML.attr(ch, "value");
                     if hasVal {
                         raw := Strings.trimSpace(rawVal);
                         if Strings.startsWith(raw, "\"") && Strings.endsWith(raw, "\"") {
@@ -961,12 +979,13 @@ setCmd :: (arr: *[..] CmdDef, idxMap: *HashMap.Map(string, s64), d: CmdDef) {
     }
 }
 
-countProtoPtrs :: (proto: *XmlNode, nameEl: *XmlNode, typeEl: *XmlNode, a: Allocator) -> s64 {
+countProtoPtrs :: (proto: *XML.Node, nameEl: *XML.Node, typeEl: *XML.Node, a: Allocator) -> s64 {
     ptrs: s64 = 0;
-    for ch: proto.Children {
+    for ch: XML.children(proto) {
         if ch == nameEl  break;
         if ch == typeEl  continue;
-        txt := ifx ch.IsText then ch.Text else xmlIterText(ch, true, a);
+        if ch.Kind == .Comment || ch.Kind == .ProcessingInstruction  continue;
+        txt := ifx ch.Kind == .Text || ch.Kind == .CDATA then ch.Value else xmlTextWithoutComments(ch, a);
         for idx: 0..<txt.Count {
             if txt[idx] == #char "*"  ptrs += 1;
         }
@@ -983,14 +1002,14 @@ makePtrType :: (ptrs: s64, base: string, a: Allocator) -> string {
     return builderStringView(*b);
 }
 
-parseFuncpointer :: (t: *XmlNode, a: Allocator) -> string, string {
-    proto := xmlFind(t, "proto");
+parseFuncpointer :: (t: *XML.Node, a: Allocator) -> string, string {
+    proto := XML.child(t, "proto");
     if proto != null {
-        nameEl := xmlFind(proto, "name");
-        typeEl := xmlFind(proto, "type");
+        nameEl := XML.child(proto, "name");
+        typeEl := XML.child(proto, "type");
         if nameEl == null || typeEl == null  return "", "";
-        fname := Strings.trimSpace(xmlIterText(nameEl, false, a));
-        retBase := mapCBaseType(Strings.trimSpace(xmlIterText(typeEl, false, a)));
+        fname := Strings.trimSpace(XML.innerText(nameEl, a));
+        retBase := mapCBaseType(Strings.trimSpace(XML.innerText(typeEl, a)));
         retPtrs := countProtoPtrs(proto, nameEl, typeEl, a);
         retSeam := makePtrType(retPtrs, retBase, a);
 
@@ -998,8 +1017,7 @@ parseFuncpointer :: (t: *XmlNode, a: Allocator) -> string, string {
         builderInit(*b, 128, a);
         builderAppend(*b, "#type (");
         pi: s64 = 0;
-        for ch: t.Children {
-            if ch.IsText || ch.Tag != "param"  continue;
+        for ch: XML.elements(t, "param") {
             pm, pmOk := parseCTypeAndName(ch, true, a);
             if !pmOk  continue;
             if pi > 0  builderAppend(*b, ", ");
@@ -1011,9 +1029,9 @@ parseFuncpointer :: (t: *XmlNode, a: Allocator) -> string, string {
         return fname, builderStringView(*b);
     }
 
-    nameEl := xmlFind(t, "name");
+    nameEl := XML.child(t, "name");
     if nameEl == null  return "", "";
-    return Strings.trimSpace(xmlIterText(nameEl, false, a)), "#type () #c_call";
+    return Strings.trimSpace(XML.innerText(nameEl, a)), "#type () #c_call";
 }
 
 resolveCmd :: (name: string, commands: [..] CmdDef, cmdIdx: *HashMap.Map(string, s64)) -> *CmdDef {

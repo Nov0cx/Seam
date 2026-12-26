@@ -22,11 +22,14 @@ VideoStruct :: struct {
 }
 
 generateVideo :: (videoSrc: string, outPath: string, a: Allocator) -> s64, s64, bool {
-    root, ok := xmlParse(videoSrc, a);
-    if !ok {
-        print("error: failed to parse video.xml\n");
+    opts := XML.ParseOptions.{ KeepComments = false, KeepProcessingInstructions = false };
+    doc, parseErr := XML.parse(videoSrc, opts, a);
+    if parseErr.Kind != .None || doc.Root == null {
+        print("error: failed to parse video.xml at %:%: %\n", parseErr.Line, parseErr.Column, parseErr.Message);
         return 0, 0, false;
     }
+    defer XML.freeDocument(*doc);
+    root := doc.Root;
 
     consts: [..] VideoConst;
     consts.Allocator = a;
@@ -39,22 +42,19 @@ generateVideo :: (videoSrc: string, outPath: string, a: Allocator) -> s64, s64, 
     structs.Allocator = a;
 
     // Collect video version defines and structs from <types>.
-    for ch: root.Children {
-        if ch.IsText || ch.Tag != "types"  continue;
-        for t: ch.Children {
-            if t.IsText || t.Tag != "type"  continue;
-            cat := xmlGetAttrOr(t, "category", "");
+    for ch: XML.elements(root, "types") {
+        for t: XML.elements(ch, "type") {
+            cat := XML.attrOr(t, "category", "");
             if cat == "define" {
-                txt := xmlIterText(t, true, a);
+                txt := xmlTextWithoutComments(t, a);
                 cname, val, found := parseVideoVersionDefine(txt, a);
                 if found  setVideoConst(*consts, constIdx, cname, val);
             } else if cat == "struct" {
-                sname := xmlGetAttrOr(t, "name", "");
+                sname := XML.attrOr(t, "name", "");
                 if sname.Count == 0  continue;
                 vs := VideoStruct.{ Name = sname };
                 vs.Fields.Allocator = a;
-                for m: t.Children {
-                    if m.IsText || m.Tag != "member"  continue;
+                for m: XML.elements(t, "member") {
                     pm, pmOk := parseCTypeAndName(m, false, a);
                     if pmOk  arrayAdd(*vs.Fields, pm);
                 }
@@ -64,16 +64,12 @@ generateVideo :: (videoSrc: string, outPath: string, a: Allocator) -> s64, s64, 
     }
 
     // Collect extension constants from <extensions>.
-    for ch: root.Children {
-        if ch.IsText || ch.Tag != "extensions"  continue;
-        for ext: ch.Children {
-            if ext.IsText || ext.Tag != "extension"  continue;
-            for req: ext.Children {
-                if req.IsText || req.Tag != "require"  continue;
-                for e: req.Children {
-                    if e.IsText || e.Tag != "enum"  continue;
-                    ename := xmlGetAttrOr(e, "name", "");
-                    val, hasVal := xmlGetAttr(e, "value");
+    for ch: XML.elements(root, "extensions") {
+        for ext: XML.elements(ch, "extension") {
+            for req: XML.elements(ext, "require") {
+                for e: XML.elements(req, "enum") {
+                    ename := XML.attrOr(e, "name", "");
+                    val, hasVal := XML.attr(e, "value");
                     if ename.Count > 0 && hasVal {
                         if Strings.startsWith(val, "\"") && Strings.endsWith(val, "\"") {
                             setVideoConst(*consts, constIdx, ename, val);
@@ -87,21 +83,19 @@ generateVideo :: (videoSrc: string, outPath: string, a: Allocator) -> s64, s64, 
     }
 
     // Collect <enums> blocks.
-    for eb: root.Children {
-        if eb.IsText || eb.Tag != "enums"  continue;
-        ename := xmlGetAttrOr(eb, "name", "");
+    for eb: XML.elements(root, "enums") {
+        ename := XML.attrOr(eb, "name", "");
         if ename.Count == 0  continue;
         ve := VideoEnum.{ Name = ename };
         ve.Members.Allocator = a;
-        for e: eb.Children {
-            if e.IsText || e.Tag != "enum"  continue;
-            mname := xmlGetAttrOr(e, "name", "");
+        for e: XML.elements(eb, "enum") {
+            mname := XML.attrOr(e, "name", "");
             if mname.Count == 0  continue;
-            aliasVal, hasAlias := xmlGetAttr(e, "alias");
+            aliasVal, hasAlias := XML.attr(e, "alias");
             if hasAlias {
                 arrayAdd(*ve.Members, VideoEnumMember.{ Name = mname, IsAlias = true, Value = aliasVal });
             } else {
-                val, hasVal := xmlGetAttr(e, "value");
+                val, hasVal := XML.attr(e, "value");
                 if hasVal {
                     arrayAdd(*ve.Members, VideoEnumMember.{ Name = mname, IsAlias = false, Value = val });
                 }
