@@ -1,0 +1,179 @@
+// The exits of code in a macro: return, or_return, break, continue and or_break of a Code block leave
+// the procedure and the loop that the block is written in; those of the macro body leave the macro. The
+// deferred statements on the way out run.
+
+#import "Core";
+
+Err :: enum { None; Bad; Worse; }
+get  :: (i: s64) -> s64, Err { return i, ifx i == 1 then Err.Bad else Err.None; }
+test :: (i: s64) -> Err      { return ifx i == 1 then Err.Bad else Err.None; }
+
+twice :: (body: Code) #expand { defer print("twice end\n"); for 0..<2 { #insert body; } }
+wrap  :: (body: Code) #expand { twice { #insert body; } }
+each  :: (e: Code) #expand { for 0..<2 { #insert e; } }
+value :: (e: Code) -> s64 #expand { defer print("value end\n"); return (#insert e) + 1; }
+
+allocate :: (i: s64) -> s64, Err {
+    withAllocator(TEMP) {
+        r := get(i) or_return;
+        print("r=%\n", r);
+    }
+    return 5, .None;
+}
+
+// or_return in an argument, with other result types than the macro.
+argument :: (i: s64) -> string, Err {
+    errdefer print("errdefer\n");
+    v := value(get(i) or_return);
+    print("v=%\n", v);
+    return "ok", .None;
+}
+
+// or_return in the macro body leaves the macro.
+plusTen :: (n: s64) -> s64, Err #expand {
+    defer print("plusTen end\n");
+    a := get(n) or_return;
+    return a + 10, .None;
+}
+ofMacro :: (i: s64) -> string, Err {
+    v: s64;
+    e: Err;
+    v, e = plusTen(i);
+    print("v=% e=%\n", v, e);
+    w := plusTen(i) or_return;
+    print("w=%\n", w);
+    return "ok", .None;
+}
+
+// A block of a macro body leaves that macro.
+blockOfMacro :: (n: s64) -> s64, Err #expand {
+    twice {
+        r := get(n) or_return;
+        if r == 2  return 22, .None;
+    }
+    return 33, .None;
+}
+
+// `return of a macro leaves the procedure that has the block with the call.
+bail :: (ok: bool) #expand { defer print("bail end\n"); if !ok `return "bailed", .Worse; }
+inBlock :: (i: s64) -> string, Err {
+    wrap { bail(i != 1); }
+    return "end", .None;
+}
+
+// The code of a replacement is code of the macro.
+replace :: (body: Code) -> s64 #expand {
+    for i: 0..<3 {
+        for 0..<1 { #insert(stop = { if i == 1 return i; }) body; }
+        print("step %\n", i);
+    }
+    return -1;
+}
+
+loops :: () {
+    for i: 0..<3 {
+        wrap { r := get(i) or_break; print("r=%\n", r); }
+        print("after %\n", i);
+    }
+    for i: 0..<3 { each(test(i) or_break); print("each %\n", i); }
+    for i: 0..<2 {
+        twice {
+            for k: 0..<2 { test(k) or_break; print("k=%\n", k); }
+            if i == 0  continue;
+            print("i=%\n", i);
+        }
+    }
+}
+
+main :: () {
+    proc := context.Allocator.Proc;
+    for i: 0..<3 {
+        print("-- %\n", i);
+        n: s64;
+        s: string;
+        e: Err;
+        n, e = allocate(i);
+        print("% %\n", n, e);
+        s, e = argument(i);
+        print("'%' %\n", s, e);
+        s, e = ofMacro(i);
+        print("'%' %\n", s, e);
+        n, e = blockOfMacro(i);
+        print("% %\n", n, e);
+        s, e = inBlock(i);
+        print("'%' %\n", s, e);
+    }
+    assert(context.Allocator.Proc == proc);
+    print("-- loops\n");
+    loops();
+    print("-- replace\n");
+    print("%\n", replace { for 0..<1 { stop; } });
+}
+
+/* expected
+-- 0
+r=0
+5 None
+value end
+v=1
+'ok' None
+plusTen end
+v=10 e=None
+plusTen end
+w=10
+'ok' None
+twice end
+33 None
+bail end
+bail end
+twice end
+'end' None
+-- 1
+0 Bad
+value end
+errdefer
+'' Bad
+plusTen end
+v=0 e=Bad
+plusTen end
+'' Bad
+twice end
+0 Bad
+bail end
+twice end
+'bailed' Worse
+-- 2
+r=2
+5 None
+value end
+v=3
+'ok' None
+plusTen end
+v=12 e=None
+plusTen end
+w=12
+'ok' None
+twice end
+22 None
+bail end
+bail end
+twice end
+'end' None
+-- loops
+r=0
+r=0
+twice end
+after 0
+twice end
+each 0
+k=0
+twice end
+k=0
+i=1
+k=0
+i=1
+twice end
+-- replace
+step 0
+1
+*/

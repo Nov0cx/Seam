@@ -37,10 +37,9 @@ CodeValue :: struct {
     IsTree:        bool;
     File:          *Source.SourceFile;
     Home:          *Scope;     // where names without backtick resolve
-    ReturnExp:     *Expansion; // return_expansion where #code was evaluated, when HasReturnExp
-    HasReturnExp:  bool;
-    LoopTarget:    *Ast.For;   // enclosing loop where #code was evaluated, when HasLoopTarget
-    HasLoopTarget: bool;
+    Exits:         ExitTargets; // of the place where #code was evaluated, when HasExits
+    HasExits:      bool;
+    Proc:          *ProcInfo;   // the procedure of Exits
     Unquotes:      [] *Ast.Directive; // a template: its #unquote directives in order
     UnquoteTypes:  [] *Types.Type;    // a template: the type of each #unquote value
     Splices:       [] Splice;         // a quote: one for each #unquote of its template
@@ -252,13 +251,10 @@ checkCode :: (c: *Checker, d: *Ast.Directive) -> Operand {
     cvPtr := *c.Out.Codes[cast(s64) handle - 1];
     cvPtr.Home = c.Scope;
     if c.ProcInfo != null {
-        cvPtr.ReturnExp    = c.ReturnExpansion;
-        cvPtr.HasReturnExp = true;
         isForBody, _ := HM.get(c.ForBodyQuotes, d);
-        if !isForBody {
-            cvPtr.LoopTarget    = c.CurrentLoop;
-            cvPtr.HasLoopTarget = true;
-        }
+        cvPtr.Exits    = .{ Return = c.ReturnExpansion, Loop = currentLoop(c), KeepLoop = isForBody };
+        cvPtr.HasExits = true;
+        cvPtr.Proc     = c.ProcInfo;
     }
 
     unquotes := cvPtr.Unquotes;
@@ -713,8 +709,6 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
 
     errors := c.Diags.ErrorCount;
     nodes: [] *Ast.Node;
-    hasLoopTarget := false;
-    loopTarget: *Ast.For;
 
     if x.Mode == .Const && Types.isCode(x.Type) {
         h := cast(CodeHandle) Types.s128ToS64(x.Value.IntVal);
@@ -724,13 +718,12 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
         if idx > 0 && idx <= c.Out.Codes.Count {
             q := c.Out.Codes[idx - 1];
             t := ifx cast(s64) q.Template != 0 then c.Out.Codes[cast(s64) q.Template - 1] else q;
-            if t.HasReturnExp {
-                HM.set(c.InsertReturnExps, d, t.ReturnExp);
-                HM.set(c.Out.InsertOrigins, d, t.ReturnExp);
-            }
-            if t.HasLoopTarget {
-                hasLoopTarget = true;
-                loopTarget    = t.LoopTarget;
+            if t.HasExits {
+                exits := t.Exits;
+                // Code from a #compile_time procedure cannot leave a loop of that procedure.
+                if t.Proc != c.ProcInfo  exits.Loop = null;
+                HM.set(c.InsertExits, *d.Base, exits);
+                HM.set(c.Out.InsertOrigins, d, exits.Return);
             }
         }
         if expr && (isBlock || nodes.Count != 1) {
@@ -756,14 +749,19 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
 
     if c.Diags.ErrorCount != errors  return empty, false;
 
-    if !expr && (replacements != null || hasLoopTarget) {
-        rewriteInsertStmts(c, nodes, replacements, hasLoopTarget, loopTarget, 0);
-    }
+    if !expr && replacements != null  rewriteInsertStmts(c, nodes, replacements, 0);
     HM.set(c.Out.Inserts, d, nodes);
     return nodes, true;
 }
 
+// A copy of the replacement rep. It is code of the macro, also in the inserted code of a caller.
 cloneInsertReplacement :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile) -> *Ast.Node {
+    st := cloneReplacementStmt(c, rep, file);
+    HM.set(c.InsertExits, st, ExitTargets.{ Return = c.ReturnExpansion, Loop = currentLoop(c) });
+    return st;
+}
+
+cloneReplacementStmt :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile) -> *Ast.Node {
     hook := hygieneHook(c);
     if rep.Kind == .Block || rep.Kind == .Branch {
         cl := Ast.cloneNode(rep, c.OutAlloc, hook);
@@ -789,67 +787,62 @@ cloneInsertReplacement :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile
     return cast(*Ast.Node) st;
 }
 
-rewriteInsertStmts :: (c: *Checker, stmts: [] *Ast.Node, replacements: *HM.Map(string, *Ast.Node), hasLoopTarget: bool, loopTarget: *Ast.For, innerLoop: s64) {
+rewriteInsertStmts :: (c: *Checker, stmts: [] *Ast.Node, replacements: *HM.Map(string, *Ast.Node), innerLoop: s64) {
     for stmt, i: stmts {
-        stmts[i] = rewriteInsertStmt(c, stmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+        stmts[i] = rewriteInsertStmt(c, stmt, replacements, innerLoop);
     }
 }
 
-rewriteInsertStmt :: (c: *Checker, n: *Ast.Node, replacements: *HM.Map(string, *Ast.Node), hasLoopTarget: bool, loopTarget: *Ast.For, innerLoop: s64) -> *Ast.Node {
+rewriteInsertStmt :: (c: *Checker, n: *Ast.Node, replacements: *HM.Map(string, *Ast.Node), innerLoop: s64) -> *Ast.Node {
     if n == null  return null;
     if n.Kind == .Branch {
         v := cast(*Ast.Branch) n;
         if innerLoop == 0 {
             name := ifx v.BranchKind == .Break then "break" else "continue";
-            if replacements != null {
-                rep, ok := HM.get(replacements, name);
-                if ok  return cloneInsertReplacement(c, rep, c.File);
-            }
-            if hasLoopTarget {
-                HM.set(c.InsertBranchTargets, v, loopTarget);
-            }
+            rep, ok := HM.get(replacements, name);
+            if ok  return cloneInsertReplacement(c, rep, c.File);
         }
     } else if n.Kind == .ExprStmt {
         v := cast(*Ast.ExprStmt) n;
-        if replacements != null && v.Expr != null && v.Expr.Kind == .Ident {
+        if v.Expr != null && v.Expr.Kind == .Ident {
             id := cast(*Ast.Ident) v.Expr;
             rep, ok := HM.get(replacements, id.Name);
             if ok  return cloneInsertReplacement(c, rep, c.File);
         }
     } else if n.Kind == .Block {
         v := cast(*Ast.Block) n;
-        rewriteInsertStmts(c, v.Stmts, replacements, hasLoopTarget, loopTarget, innerLoop);
+        rewriteInsertStmts(c, v.Stmts, replacements, innerLoop);
     } else if n.Kind == .If {
         v := cast(*Ast.If) n;
         if v.Cond != null && v.Cond.Kind == .Switch {
             sw := cast(*Ast.Switch) v.Cond;
             for cc: sw.Cases {
-                rewriteInsertStmts(c, cc.Body, replacements, hasLoopTarget, loopTarget, innerLoop);
+                rewriteInsertStmts(c, cc.Body, replacements, innerLoop);
             }
         } else {
-            v.Body     = rewriteInsertStmt(c, v.Body, replacements, hasLoopTarget, loopTarget, innerLoop);
-            v.ElseStmt = rewriteInsertStmt(c, v.ElseStmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+            v.Body     = rewriteInsertStmt(c, v.Body, replacements, innerLoop);
+            v.ElseStmt = rewriteInsertStmt(c, v.ElseStmt, replacements, innerLoop);
         }
     } else if n.Kind == .For {
         v := cast(*Ast.For) n;
-        v.Body = rewriteInsertStmt(c, v.Body, replacements, hasLoopTarget, loopTarget, innerLoop + 1);
+        v.Body = rewriteInsertStmt(c, v.Body, replacements, innerLoop + 1);
     } else if n.Kind == .Defer {
         v := cast(*Ast.Defer) n;
-        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, hasLoopTarget, loopTarget, innerLoop + 1);
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, innerLoop + 1);
     } else if n.Kind == .PushContext {
         v := cast(*Ast.PushContext) n;
-        if v.Body != null  rewriteInsertStmts(c, v.Body.Stmts, replacements, hasLoopTarget, loopTarget, innerLoop);
+        if v.Body != null  rewriteInsertStmts(c, v.Body.Stmts, replacements, innerLoop);
     } else if n.Kind == .Directive {
         v := cast(*Ast.Directive) n;
         if v.Operand != null && (v.Name == "no_bounds_check" || v.Name == "no_warnings") {
-            v.Operand = rewriteInsertStmt(c, v.Operand, replacements, hasLoopTarget, loopTarget, innerLoop);
+            v.Operand = rewriteInsertStmt(c, v.Operand, replacements, innerLoop);
         }
     } else if n.Kind == .BacktickStmt {
         v := cast(*Ast.BacktickStmt) n;
-        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, innerLoop);
     } else if n.Kind == .Using {
         v := cast(*Ast.Using) n;
-        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, hasLoopTarget, loopTarget, innerLoop);
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, innerLoop);
     }
     return n;
 }

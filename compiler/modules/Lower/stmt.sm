@@ -190,19 +190,8 @@ lowerStmt :: (l: *Lowerer, n: *Ast.Node) {
             lowerPushContext(l, cast(*Ast.PushContext) n);
         case .Branch;
             b := cast(*Ast.Branch) n;
-            loop := l.Loops[l.Loops.Count - 1];
-            target, hasTarget := HM.get(l.Checked.BranchTargets, b);
-            if hasTarget {
-                i := l.Loops.Count - 1;
-                for i >= 0 {
-                    if l.Loops[i].Node == target {
-                        loop = l.Loops[i];
-                        break;
-                    }
-                    i -= 1;
-                }
-            }
-            runDefers(l, loop.DeferCount);
+            loop := targetLoop(l, n);
+            leaveLoopBody(l, loop);
             branchTo(l, ifx b.BranchKind == .Break then loop.BreakTo else loop.ContinueTo);
         case .Directive;
             d := cast(*Ast.Directive) n;
@@ -736,58 +725,49 @@ setIt :: (l: *Lowerer, f: *Ast.For, data: IR.Value, i: IR.Value, elem: *Types.Ty
     }
 }
 
+// The loop that the break, continue or or_break n leaves.
+targetLoop :: (l: *Lowerer, n: *Ast.Node) -> Loop {
+    target, _ := HM.get(l.Checked.BranchTargets, n);
+    i := l.Loops.Count - 1;
+    for l.Loops[i].Node != target  i -= 1;
+    return l.Loops[i];
+}
+
+// Lowers the deferred statements of an exit from the body of loop.
+leaveLoopBody :: (l: *Lowerer, loop: Loop) {
+    runDefers(l, loop.DeferCount);
+}
+
+// The deferred statements of an exit that leaves the inline frames above depth. The `defer statements
+// of a macro that it leaves are below those of the macro and above those of its caller.
+exitDefers :: (l: *Lowerer, depth: s64) -> [..] DeferEntry {
+    all := l.Defers;
+    i := l.InlineFrames.Count - 1;
+    for i >= depth {
+        frame := l.InlineFrames[i];
+        i -= 1;
+        if frame.CallerDefers.Count == 0  continue;
+        next: [..] DeferEntry;
+        next.Allocator = TEMP;
+        for k: 0..<frame.DeferBase  arrayAdd(*next, all[k]);
+        for d: frame.CallerDefers  arrayAdd(*next, d);
+        for k: frame.DeferBase..<all.Count  arrayAdd(*next, all[k]);
+        all = next;
+    }
+    return all;
+}
+
 // The results are computed before the deferred statements run.
 lowerReturn :: (l: *Lowerer, r: *Ast.Return) {
-    target, hasTarget := HM.get(l.Checked.ReturnTargets, r);
-    if hasTarget {
-        lowerReturnTo(l, r, target);
-        return;
-    }
-    lowerReturnDirect(l, r);
-}
-
-// Unwinds inline frames down to target (null for the enclosing procedure), splicing each popped
-// macro's `defer statements at its defer base, and lowers r into that target.
-lowerReturnTo :: (l: *Lowerer, r: *Ast.Return, target: *Check.Expansion) {
-    popped: [..] InlineFrame;
-    popped.Allocator = TEMP;
-    saved := l.Defers;
-    all: [..] DeferEntry;
-    all.Allocator = TEMP;
-    for d: saved  arrayAdd(*all, d);
-    for l.InlineFrames.Count > 0 {
-        top := l.InlineFrames[l.InlineFrames.Count - 1];
-        if top.Expansion == target  break;
-        frame := arrayPop(*l.InlineFrames);
-        arrayAdd(*popped, frame);
-        if frame.IsMacro && frame.CallerDefers.Count > 0 {
-            next: [..] DeferEntry;
-            next.Allocator = TEMP;
-            for i: 0..<frame.DeferBase  arrayAdd(*next, all[i]);
-            for d: frame.CallerDefers  arrayAdd(*next, d);
-            for i: frame.DeferBase..<all.Count  arrayAdd(*next, all[i]);
-            all = next;
-        }
-    }
-    l.Defers = all;
-    lowerReturnDirect(l, r);
-    l.Defers = saved;
-    i := popped.Count - 1;
-    for i >= 0 {
-        arrayAdd(*l.InlineFrames, popped[i]);
-        i -= 1;
-    }
-}
-
-lowerReturnDirect :: (l: *Lowerer, r: *Ast.Return) {
+    depth := returnDepth(l, *r.Base);
     // An inlined body makes a #tail call as a normal call.
-    if r.Results.Count == 1 && l.InlineFrames.Count == 0 && isDirective(r.Results[0], "tail") {
+    if r.Results.Count == 1 && depth == 0 && isDirective(r.Results[0], "tail") {
         d := cast(*Ast.Directive) r.Results[0];
         lowerCall(l, cast(*Ast.Call) d.Operand, typeOf(l, d.Operand), tail = true);
         return;
     }
-    results   := currentResults(l);
-    deferBase := currentDeferBase(l);
+    results   := frameResults(l, depth);
+    deferBase := frameDeferBase(l, depth);
     values    := newArray(results.Count, IR.Value, TEMP);
     if r.Results.Count == 1 && results.Count > 1 {
         tuple := lowerExpr(l, r.Results[0]);
@@ -797,7 +777,7 @@ lowerReturnDirect :: (l: *Lowerer, r: *Ast.Return) {
             values[i] = convertValue(l, x, tt.Results[i], t);
         }
     } else {
-        byRef := l.InlineFrames.Count == 0;
+        byRef := depth == 0;
         for x, i: r.Results {
             if byRef && IR.resultByRef(l.P.Type, i) {
                 // Written to the destination of the caller; values[i] stays None.
@@ -807,6 +787,8 @@ lowerReturnDirect :: (l: *Lowerer, r: *Ast.Return) {
             values[i] = lowerExpr(l, x);
         }
     }
+    savedDefers := l.Defers;
+    l.Defers = exitDefers(l, depth);
     isErr: IR.Value;
     if results.Count > 0 && hasErrdefer(l, deferBase) {
         last := results.Count - 1;
@@ -815,7 +797,8 @@ lowerReturnDirect :: (l: *Lowerer, r: *Ast.Return) {
         isErr = lowerIsError(l, err, results[last]);
     }
     runDefers(l, deferBase, isErr);
-    if !terminated(l)  emitReturn(l, values);
+    l.Defers = savedDefers;
+    if !terminated(l)  emitReturn(l, values, depth);
 }
 
 // Records 'context' as a debug variable in the current scope when ctx is a Slot, Reg or Global.

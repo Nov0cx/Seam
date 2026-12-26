@@ -2161,20 +2161,27 @@ checkOrBranch :: (c: *Checker, ob: *Ast.OrBranch) -> Operand {
     x := checkExpr(c, ob.Expr, null);
     if c.Yielded || isBad(x)  return invalidOp();
 
+    targetErr: *Types.Type; // or_return: the last result of the code that it leaves
     if ob.BranchKind == .OrBreak {
-        if c.LoopDepth == 0 {
+        target := branchTarget(c);
+        if target == null {
             checkError(c, ob.Span, "'or_break' is outside of a loop");
             return invalidOp();
         }
+        HM.set(c.Out.BranchTargets, *ob.Base, target);
     } else if ob.BranchKind == .OrReturn {
-        if c.DeferDepth > 0 {
+        if returnLeavesDefer(c) {
             checkError(c, ob.Span, "'or_return' is not allowed in a defer");
             return invalidOp();
         }
-        if c.ProcInfo == null || c.ProcInfo.Type.Results.Count == 0 || !isErrorType(c.ProcInfo.Type.Results[c.ProcInfo.Type.Results.Count - 1]) {
+        results: [] *Types.Type;
+        if c.ProcInfo != null  results = currentResults(c);
+        if results.Count == 0 || !isErrorType(results[results.Count - 1]) {
             checkError(c, ob.Span, "'or_return' requires a procedure whose last return value is a bool or error type");
             return invalidOp();
         }
+        targetErr = results[results.Count - 1];
+        recordReturnTarget(c, *ob.Base);
     }
 
     if x.Type.Kind == .Tuple {
@@ -2185,11 +2192,8 @@ checkOrBranch :: (c: *Checker, ob: *Ast.OrBranch) -> Operand {
                        ifx ob.BranchKind == .OrBreak then "or_break" else "or_return", typeName(last));
             return invalidOp();
         }
-        if ob.BranchKind == .OrReturn && c.ProcInfo != null && c.ProcInfo.Type.Results.Count > 0 {
-            procErr := c.ProcInfo.Type.Results[c.ProcInfo.Type.Results.Count - 1];
-            if !Types.canConvertImplicit(last, procErr) {
-                mismatch(c, ob.Span, last, procErr);
-            }
+        if targetErr != null && !Types.canConvertImplicit(last, targetErr) {
+            mismatch(c, ob.Span, last, targetErr);
         }
         if n == 2  return .{ Mode = .Value, Type = x.Type.Results[0] };
         return .{ Mode = .Value, Type = Types.tuple(*c.Base.Table, x.Type.Results[0..<(n - 1)]) };
@@ -2200,11 +2204,8 @@ checkOrBranch :: (c: *Checker, ob: *Ast.OrBranch) -> Operand {
                    ifx ob.BranchKind == .OrBreak then "or_break" else "or_return", typeName(x.Type));
         return invalidOp();
     }
-    if ob.BranchKind == .OrReturn && c.ProcInfo != null && c.ProcInfo.Type.Results.Count > 0 {
-        procErr := c.ProcInfo.Type.Results[c.ProcInfo.Type.Results.Count - 1];
-        if !Types.canConvertImplicit(x.Type, procErr) {
-            mismatch(c, ob.Span, x.Type, procErr);
-        }
+    if targetErr != null && !Types.canConvertImplicit(x.Type, targetErr) {
+        mismatch(c, ob.Span, x.Type, targetErr);
     }
     return .{ Mode = .NoValue, Type = Types.tVoid };
 }
@@ -2277,7 +2278,9 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
         nodes, ok := insertCode(c, d, expr = true);
         if !ok || nodes.Count != 1  return invalidOp();
         savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
+        savedExits  := enterExits(c, *d.Base);
         res := checkExpr(c, nodes[0], expected);
+        restoreExits(c, savedExits);
         c.Origin = savedOrigin;
         return res;
     }

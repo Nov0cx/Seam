@@ -99,6 +99,9 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
     }
     defer c.File = savedFile;
 
+    savedExits := enterExits(c, n);
+    defer restoreExits(c, savedExits);
+
     if n.Kind == {
         case .Block;
             openScope(c);
@@ -125,13 +128,8 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
                     nodes, ok := insertCode(c, d, expr = false);
                     if ok {
                         savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
-                        savedRet := c.ReturnExpansion;
-                        retExp, hasRet := HM.get(c.InsertReturnExps, d);
-                        if hasRet && isAncestorExpansion(c.Expansion, retExp) {
-                            c.ReturnExpansion = retExp;
-                        }
+                        _ = enterExits(c, *d.Base);
                         checkStmtList(c, nodes);
-                        c.ReturnExpansion = savedRet;
                         c.Origin = savedOrigin;
                     }
                     return;
@@ -168,17 +166,11 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
             c.CurrentLoop = savedLoop;
         case .Branch;
             br := cast(*Ast.Branch) n;
-            target, hasTarget := HM.get(c.InsertBranchTargets, br);
-            if hasTarget {
-                if target == null || c.DeferDepth > 0 {
-                    checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
-                } else {
-                    HM.set(c.Out.BranchTargets, br, target);
-                }
-            } else if c.LoopDepth == 0 {
+            target := branchTarget(c);
+            if target == null {
                 checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
             } else {
-                outRemove(c, c.Out.BranchTargets, c.Base.BranchTargets, br);
+                HM.set(c.Out.BranchTargets, n, target);
             }
         case .PushContext;
             checkPushContext(c, cast(*Ast.PushContext) n);
@@ -627,7 +619,7 @@ checkFor :: (c: *Checker, f: *Ast.For) {
     openScope(c);
     defer closeScope(c);
 
-    info := ForInfo.{ Reverse = f.Reverse };
+    info := ForInfo.{ Reverse = f.Reverse, DeferDepth = c.DeferDepth };
     if f.ReverseIf != null {
         revOp := checkExpr(c, f.ReverseIf, Types.tBool);
         if c.Yielded  return;
@@ -857,16 +849,12 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
         checkError(c, ret.Span, "'return' outside of a procedure");
         return;
     }
-    if c.DeferDepth > 0 {
+    if returnLeavesDefer(c) {
         checkError(c, ret.Span, "'return' is not allowed in a defer");
         return;
     }
 
-    if c.ReturnExpansion != c.Expansion {
-        HM.set(c.Out.ReturnTargets, ret, c.ReturnExpansion);
-    } else {
-        outRemove(c, c.Out.ReturnTargets, c.Base.ReturnTargets, ret);
-    }
+    recordReturnTarget(c, *ret.Base);
     expected := currentResults(c);
 
     // Handle `#tail call(...)`.
@@ -1049,17 +1037,13 @@ terminatesListFor :: (c: *Checker, stmts: [] *Ast.Node, current: *Expansion, tar
 terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expansion) -> bool {
     if n == null  return false;
     if n.Kind == .Return {
-        ret := cast(*Ast.Return) n;
-        retTarget, has := outGet(c.Out.ReturnTargets, c.Base.ReturnTargets, ret);
+        retTarget, has := outGet(c.Out.ReturnTargets, c.Base.ReturnTargets, n);
         if has  return isAncestorExpansion(target, retTarget);
         return isAncestorExpansion(target, current);
     }
     if n.Kind == .BacktickStmt {
         bt := cast(*Ast.BacktickStmt) n;
-        if bt.Stmt != null && bt.Stmt.Kind == .Return && current != null {
-            return isAncestorExpansion(target, current.Parent);
-        }
-        return false;
+        return bt.Stmt != null && bt.Stmt.Kind == .Return && terminatesFor(c, bt.Stmt, current, target);
     }
     if n.Kind == .ExprStmt {
         es := cast(*Ast.ExprStmt) n;

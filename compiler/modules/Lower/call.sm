@@ -216,14 +216,12 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
 
 // `defer and `return in a macro body.
 lowerBacktick :: (l: *Lowerer, v: *Ast.BacktickStmt) {
-    frame := *l.InlineFrames[l.InlineFrames.Count - 1];
     if v.Stmt.Kind == .Defer {
-        d := cast(*Ast.Defer) v.Stmt;
+        frame := *l.InlineFrames[l.InlineFrames.Count - 1];
+        d     := cast(*Ast.Defer) v.Stmt;
         arrayAdd(*frame.CallerDefers, deferEntry(l, d));
     } else if v.Stmt.Kind == .Return {
-        // A return of the caller. The deferred statements run in order: those of the macro, its
-        // `defer statements, then those of the caller.
-        lowerReturnTo(l, cast(*Ast.Return) v.Stmt, frame.Expansion.Parent);
+        lowerReturn(l, cast(*Ast.Return) v.Stmt);
     }
 }
 
@@ -551,20 +549,23 @@ lowerOrBranch :: (l: *Lowerer, v: *Ast.OrBranch, resT: *Types.Type) -> IR.Value 
 
     l.Block = errB;
     if v.BranchKind == .OrReturn {
-        results   := currentResults(l);
-        deferBase := currentDeferBase(l);
-        procErrT  := results[results.Count - 1];
-        convErr   := convertValue(l, errVal, errT, procErrT);
-        runDefers(l, deferBase, intConst(1));
+        depth    := returnDepth(l, *v.Base);
+        results  := frameResults(l, depth);
+        procErrT := results[results.Count - 1];
+        convErr  := convertValue(l, errVal, errT, procErrT);
+        savedDefers := l.Defers;
+        l.Defers = exitDefers(l, depth);
+        runDefers(l, frameDeferBase(l, depth), intConst(1));
+        l.Defers = savedDefers;
         if !terminated(l) {
             retVals := newArray(results.Count, IR.Value, TEMP);
             for i: 0..<results.Count - 1  retVals[i] = IR.valZero();
             retVals[results.Count - 1] = convErr;
-            emitReturn(l, retVals);
+            emitReturn(l, retVals, depth);
         }
     } else {
-        loop := l.Loops[l.Loops.Count - 1];
-        runDefers(l, loop.DeferCount);
+        loop := targetLoop(l, *v.Base);
+        leaveLoopBody(l, loop);
         branchTo(l, loop.BreakTo);
     }
 

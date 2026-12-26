@@ -21,6 +21,8 @@ Expansion :: struct {
     Results:      [] *Types.Type;
     Caller:       *Scope;     // scope of the call
     Parent:       *Expansion; // enclosing expansion, or null
+    CallerReturn: *Expansion; // the expansion that a return in the code of the call leaves; null: the procedure
+    DeferDepth:   s64;        // of the call
     Depth:        s64;
     Name:         string;     // name of the macro at the call
     CallerScopes: *HM.Map(*Entity, CallerScope);
@@ -196,6 +198,62 @@ currentResults :: (c: *Checker) -> [] *Types.Type {
     return c.ProcInfo.Type.Results;
 }
 
+// The statements that the exits of a piece of code leave.
+ExitTargets :: struct {
+    Return:   *Expansion; // null: the enclosing procedure
+    Loop:     *Ast.For;   // null: outside of a loop
+    KeepLoop: bool;       // the loop around the #insert, not Loop
+}
+
+// Gives a return and a break in the inserted code of n the targets of the place where the code is written.
+// Returns the targets before, for restoreExits.
+enterExits :: (c: *Checker, n: *Ast.Node) -> ExitTargets {
+    saved := ExitTargets.{ Return = c.ReturnExpansion, Loop = currentLoop(c) };
+    if HM.count(c.InsertExits) == 0  return saved;
+    exits, ok := HM.get(c.InsertExits, n);
+    if !ok  return saved;
+    if isAncestorExpansion(c.Expansion, exits.Return)  c.ReturnExpansion = exits.Return;
+    if !exits.KeepLoop  setCurrentLoop(c, exits.Loop);
+    return saved;
+}
+
+restoreExits :: (c: *Checker, saved: ExitTargets) {
+    c.ReturnExpansion = saved.Return;
+    setCurrentLoop(c, saved.Loop);
+}
+
+currentLoop :: (c: *Checker) -> *Ast.For {
+    return ifx c.LoopDepth > 0 then c.CurrentLoop else null;
+}
+
+setCurrentLoop :: (c: *Checker, loop: *Ast.For) {
+    c.CurrentLoop = loop;
+    c.LoopDepth   = ifx loop != null then 1 else 0;
+}
+
+// The loop that a break leaves, or null outside of a loop and in a defer of the loop body.
+branchTarget :: (c: *Checker) -> *Ast.For {
+    loop := currentLoop(c);
+    if loop == null  return null;
+    info, _ := outGet(c.Out.Fors, c.Base.Fors, loop);
+    return ifx info.DeferDepth == c.DeferDepth then loop else null;
+}
+
+// True when a return leaves a deferred statement.
+returnLeavesDefer :: (c: *Checker) -> bool {
+    base := ifx c.ReturnExpansion != null then c.ReturnExpansion.DeferDepth else 0;
+    return c.DeferDepth > base;
+}
+
+// Records the expansion that the return or or_return n leaves.
+recordReturnTarget :: (c: *Checker, n: *Ast.Node) {
+    if c.ReturnExpansion != c.Expansion {
+        HM.set(c.Out.ReturnTargets, n, c.ReturnExpansion);
+    } else {
+        outRemove(c, c.Out.ReturnTargets, c.Base.ReturnTargets, n);
+    }
+}
+
 // True when target is cur or an enclosing expansion of cur (null is the enclosing procedure).
 isAncestorExpansion :: (cur: *Expansion, target: *Expansion) -> bool {
     if target == null  return true;
@@ -278,6 +336,8 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     exp.Caller  = c.Scope;
     exp.Parent  = c.Expansion;
     exp.Depth   = depth;
+    exp.CallerReturn = c.ReturnExpansion;
+    exp.DeferDepth   = c.DeferDepth;
 
     // Parameters: hygienic names of the expansion in the scope of the call.
     exp.Params = newArray(info.Lit.Type.Params.Count, *Entity, c.OutAlloc);
@@ -356,14 +416,12 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     savedRetExp    := c.ReturnExpansion;
     savedLoops     := c.LoopDepth;
     savedLoop      := c.CurrentLoop;
-    savedDefers    := c.DeferDepth;
     savedOrigin    := pushOrigin(c, .Macro, c.File, v.Span, exp.Name);
     expOrigin      := c.Origin;
     c.Expansion       = exp;
     c.ReturnExpansion = exp;
     c.LoopDepth       = 0;
     c.CurrentLoop     = null;
-    c.DeferDepth      = 0;
 
     errors := c.Diags.ErrorCount;
     checkStmtList(c, exp.Body);
@@ -372,7 +430,6 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     c.ReturnExpansion = savedRetExp;
     c.LoopDepth       = savedLoops;
     c.CurrentLoop     = savedLoop;
-    c.DeferDepth      = savedDefers;
     c.Origin          = savedOrigin;
 
     if c.Yielded  return invalidOp();
@@ -464,11 +521,11 @@ checkBacktickStmt :: (c: *Checker, v: *Ast.BacktickStmt) {
         }
         checkStmt(c, v.Stmt);
     } else if v.Stmt.Kind == .Return {
+        // The macro that the statement is written in: exp, or in a Code argument an outer one.
         savedRet := c.ReturnExpansion;
-        c.Expansion       = exp.Parent;
-        c.ReturnExpansion = exp.Parent;
+        author   := ifx savedRet != null then savedRet else exp;
+        c.ReturnExpansion = author.CallerReturn;
         checkReturn(c, cast(*Ast.Return) v.Stmt);
-        c.Expansion       = exp;
         c.ReturnExpansion = savedRet;
     } else {
         checkError(c, v.Span, "only 'defer' and 'return' can have a backtick");
