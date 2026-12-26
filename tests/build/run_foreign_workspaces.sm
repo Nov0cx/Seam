@@ -1,0 +1,73 @@
+// #run code of a workspace: a #foreign procedure is in the libraries of its own workspace, also when
+// another workspace has the symbol; a module with the name of a standard module keeps its procedures.
+#import "Core";
+#import "Compiler";
+
+toSlash :: (s: string) -> string #compile_time {
+    b: StringBuilder;
+    builderInit(*b, s.Count);
+    for i: 0..<s.Count {
+        ch := s[i];
+        builderAppendByte(*b, ifx ch == 92 then cast(u8) 47 else ch);
+    }
+    return builderToString(*b);
+}
+
+// Builds a shared library whose procedure foreignAnswer returns answer. Returns its #library name.
+buildLibrary :: (name: string, answer: s64, outDir: string) -> string #compile_time {
+    w := compilerCreateWorkspace(name);
+    o := getBuildOptions(w);
+    o.OutputType = .DynamicLibrary;
+    o.OutputExecutableName = name;
+    o.OutputPath = outDir;
+    setBuildOptions(o, w);
+    compilerBeginIntercept(w);
+    addBuildString(tprint("foreignAnswer :: () -> s64 #export #c_call { return %; }\n", answer), w);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null || msg.Kind == .Complete  break;
+    }
+    compilerEndIntercept(w);
+    file := ifx OS == .Windows then name else tprint("lib%", name);
+    return ifx outDir.Count > 0 then tprint("%/%", outDir, file) else file;
+}
+
+// Checks a program that calls foreignAnswer of the library at path in #run code.
+callInRun :: (name: string, path: string) #compile_time {
+    w := compilerCreateWorkspace(name);
+    o := getBuildOptions(w);
+    o.OutputType = .NoOutput;
+    setBuildOptions(o, w);
+    compilerBeginIntercept(w);
+    addBuildString(tprint(#string DONE
+#import "Core";
+LIB :: #library "%";
+foreignAnswer :: () -> s64 #foreign LIB;
+#run print("% %\n", foreignAnswer());
+main :: () {}
+DONE, path, name, "%"), w);
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null || msg.Kind == .Complete  break;
+    }
+    compilerEndIntercept(w);
+}
+
+#run {
+    setBuildOptionsDc(.{ DoOutput = false });
+    outDir := toSlash(getBuildOptions().OutputPath);
+    one := buildLibrary("answer_one", 1, outDir);
+    two := buildLibrary("answer_two", 2, outDir);
+    callInRun("first", one);
+    callInRun("second", two);
+
+    w := compilerCreateWorkspace("own_heap");
+    addBuildFile("files/own_heap.sm", w);
+}
+
+/* expected
+first 1
+second 2
+== own_heap
+42 42
+*/
