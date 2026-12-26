@@ -1580,7 +1580,7 @@ readOrReturn :: (path: string) #expand {
 | Backtick | `` `name `` resolves in the caller's scope. `` `name := v `` declares `name` in the caller's scope. A backtick outside an `#expand` body is an error |
 | Results | A macro with results is an expression. `return x` leaves the macro with the value `x` |
 | `` `return `` | Returns from the caller, with the result types of the caller. When the caller is a macro, it leaves that macro. The deferred statements of the macro and of the caller run |
-| `` `defer `` | Runs when the caller's scope ends, not when the macro ends. It must be a statement of the macro body, not inside a block or a branch |
+| `` `defer `` | Runs when the caller's scope ends, not when the macro ends. It must be a statement of the macro body, not inside a block or a branch. It runs only when the macro reached it: not after a `return` of the macro before it, and not when the macro call is in an operand that did not run, as in `c && m()`, `ifx c then m() else x` or `f() or_else m()` |
 | Nesting | A macro can call macros. More than 64 nested expansions is an error at the call, with the chain of calls |
 | Restrictions | An `#expand` procedure is not a procedure value. It cannot have `#c_call`, `#foreign`, `#export` or `#compile_time` |
 | Errors | An error in an expansion points at the macro code, with a note at the call |
@@ -1921,6 +1921,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `CBindings` (C header parser) | Standard module `modules/CBindings/` with a 3-stage `parse -> transform -> emit` pipeline over a mutable declaration IR; driven from `Build.sm` (like `Testing`, so the build script decides when to regenerate) or inline `#insert #run`. Pure Seam C11 preprocessor and parser by default, with optional `PreprocessWithClang` for heavy SDK headers; `VerifyLayouts` runs a target C compiler probe to emit ground-truth `#assert sizeOf` / `offsetOf` checks; multi-platform bindings emit one file per OS with one `#if OS` dispatcher file (decided 2026-12-25) |
 | Default heap | `HEAP` is the native heap (`Heap` module) and `HEAP_PLATFORM` the heap of the OS; debug builds of the compiler use the native heap with `CHECKS` (decided 2026-12-25) |
 | C symbols of the prelude | A `#foreign` declaration of the program can have another type than the one of a prelude module for the same C symbol; each caller uses the type of its own declaration, and the one of the program is the declaration in the object file. Two declarations of the program (with its imported modules) must still agree (decided 2026-12-26) |
+| `` `defer `` in a conditional operand | A `` `defer `` of a macro that is called in an operand of `&&`, `||`, `ifx` or `or_else` runs only when the operand ran (decided 2026-12-26) |
 
 **Open**
 
