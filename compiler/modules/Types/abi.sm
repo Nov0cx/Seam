@@ -6,6 +6,7 @@ PartClass :: enum u8 {
     None;
     Integer;
     SSE;
+    SSEUp; // cPartsOf: the second part of a 16-byte vector, in the register of the first
 }
 
 // The 8-byte parts of a value of 1 to 16 bytes. A part that holds only f32 and f64 data is SSE;
@@ -19,9 +20,34 @@ Parts :: struct {
 
 // The parts of a value of type t; Count is 0 for a value of size 0 or larger than 16 bytes.
 partsOf :: (t: *Type) -> Parts {
+    return makeParts(t, false);
+}
+
+// The parts of a value of type t in the System V C convention. A vector of 8 bytes is SSE, one of 16
+// bytes is SSE and SSEUp, and a smaller one is Integer, as clang classifies them.
+cPartsOf :: (t: *Type) -> Parts {
+    p := makeParts(t, true);
+    if p.Class[1] == .SSEUp && p.Class[0] != .SSE  p.Class[1] = .SSE;
+    return p;
+}
+
+// The number of Integer and SSE registers.
+partCounts :: (p: Parts) -> s64, s64 {
+    nInt: s64 = 0;
+    nSSE: s64 = 0;
+    for i: 0..<p.Count {
+        if p.Class[i] == .SSE           nSSE += 1;
+        else if p.Class[i] == .Integer  nInt += 1;
+    }
+    return nInt, nSSE;
+}
+
+#scope_file
+
+makeParts :: (t: *Type, cVectors: bool) -> Parts {
     p: Parts;
     if t.Size == 0 || t.Size > 16  return p;
-    classifyParts(*p, t, 0);
+    classifyParts(*p, t, 0, cVectors);
     p.Count = (t.Size + 7) / 8;
     for i: 0..<p.Count {
         if p.Class[i] == .None {
@@ -33,28 +59,31 @@ partsOf :: (t: *Type) -> Parts {
     return p;
 }
 
-// The number of Integer and SSE parts.
-partCounts :: (p: Parts) -> s64, s64 {
-    nInt: s64 = 0;
-    nSSE: s64 = 0;
-    for i: 0..<p.Count {
-        if p.Class[i] == .SSE  nSSE += 1;
-        else                   nInt += 1;
-    }
-    return nInt, nSSE;
-}
-
-#scope_file
-
 mergeClass :: (a: PartClass, b: PartClass) -> PartClass {
     if a == b || b == .None  return a;
     if a == .None            return b;
-    return .Integer;
+    if a == .Integer || b == .Integer  return .Integer;
+    return .SSE;
 }
 
-classifyParts :: (p: *Parts, t: *Type, offset: s64) {
+classifyParts :: (p: *Parts, t: *Type, offset: s64, cVectors: bool) {
     u := underlying(t);
     if u == null  return;
+    if u.Kind == .Simd && cVectors {
+        i := offset / 8;
+        if u.Size < 8 {
+            p.Class[i] = mergeClass(p.Class[i], .Integer);
+            end := offset - i * 8 + u.Size;
+            if end > p.DataEnd[i]  p.DataEnd[i] = end;
+            return;
+        }
+        for k: 0..<(u.Size / 8) {
+            p.Class[i + k] = mergeClass(p.Class[i + k], ifx k == 0 then PartClass.SSE else PartClass.SSEUp);
+            p.DataEnd[i + k] = 8;
+            p.HasDouble[i + k] = true;
+        }
+        return;
+    }
     if u.Kind == {
         case .Bool, .Int, .Enum, .RelativePtr, .Pointer, .Proc;
             i := offset / 8;
@@ -69,19 +98,19 @@ classifyParts :: (p: *Parts, t: *Type, offset: s64) {
             if u.Size == 8  p.HasDouble[i] = true;
         case .String, .Slice, .DynamicArray;
             for k: 0..<(u.Size / 8) {
-                classifyParts(p, tU64, offset + k * 8);
+                classifyParts(p, tU64, offset + k * 8, cVectors);
             }
         case .Array, .Simd;
             for k: 0..<u.Len {
-                classifyParts(p, u.Elem, offset + k * u.Elem.Size);
+                classifyParts(p, u.Elem, offset + k * u.Elem.Size, cVectors);
             }
         case .Struct;
             for f: u.Fields {
-                classifyParts(p, f.Type, offset + f.Offset);
+                classifyParts(p, f.Type, offset + f.Offset, cVectors);
             }
         case .Union;
             for f: u.Fields {
-                classifyParts(p, f.Type, offset);
+                classifyParts(p, f.Type, offset, cVectors);
             }
         case;
     }

@@ -97,7 +97,7 @@ procCAbi :: (g: *Gen, t: *Types.Type) -> *CAbi {
         one = c;
     }
     abi := new(CAbi, g.ScratchAlloc);
-    abi.* = classifyCAbi(g.Win64, one, g.ScratchAlloc);
+    abi.* = classifyCAbi(g.Win64, g.MaxVector, one, g.ScratchAlloc);
     HM.set(g.CAbis, pt, abi);
     HM.set(g.LCAbis, pt, abi);
     return abi;
@@ -217,9 +217,9 @@ bindCParams :: (g: *Gen) {
                     arrayAdd(*names, name(g, "abi.p%.%", i, part));
                     k += 1;
                 }
-                g.Vals[i] = tmp;
+                g.Vals[i] = cValue(g, tmp, t);
             case .Indirect;
-                g.Vals[i] = reg(LIR.paramReg(k));
+                g.Vals[i] = cValue(g, reg(LIR.paramReg(k)), t);
                 arrayAdd(*names, name(g, "abi.p%", i));
                 k += 1;
             case .Ignore;
@@ -271,7 +271,7 @@ genRet :: (g: *Gen, instr: IR.Instr) {
             }
             emit(g, .{ Op = .Ret, Args = parts[0..<abi.Ret.Count] });
         case .Indirect;
-            if mem.Kind == .None  copyValue(g, g.Sret, src, rt);
+            if mem.Kind == .None  storeValue(g, g.Sret, src, rt);
             emit(g, .{ Op = .Ret });
         case .Ignore;
             emit(g, .{ Op = .Ret });
@@ -279,6 +279,13 @@ genRet :: (g: *Gen, instr: IR.Instr) {
 }
 
 #scope_file
+
+// The value of Seam IR for a value of type t that crosses a C call in the memory at ptr: a small or
+// wide vector is loaded, an aggregate stays in memory.
+cValue :: (g: *Gen, ptr: LIR.Value, t: *Types.Type) -> LIR.Value {
+    if isMemType(t)  return ptr;
+    return reg(emit1(g, .{ Op = .Load, Type = machineType(t), Align = cast(u32) maxS64(t.Align, 1) }, ptr));
+}
 
 extAttrs :: (ext: Ext) -> LIR.ParamAttrs {
     if ext == .Sign  return .Signext;
@@ -395,7 +402,11 @@ loadParts :: (g: *Gen, v: IR.Value, t: *Types.Type, a: AbiArg) -> [2] LIR.Value 
         return parts;
     }
     if v.Kind == .Zero && a.Parts[0].Kind != .F32x2 && (a.Count == 1 || a.Parts[1].Kind != .F32x2) {
-        for k: 0..<a.Count  parts[k] = ifx a.Parts[k].Kind == .Float then LIR.valFloat(0) else LIR.valInt(0);
+        for k: 0..<a.Count {
+            parts[k] = LIR.valInt(0);
+            if LIR.isVec(a.Parts[k])               parts[k] = LIR.valZero();
+            else if a.Parts[k].Kind == .Float  parts[k] = LIR.valFloat(0);
+        }
         return parts;
     }
     base  := valueAddr(g, v, t);
@@ -511,7 +522,7 @@ genCCall :: (g: *Gen, instr: IR.Instr, pt: *Types.Type) {
                 for k: 0..<a.Count  arrayAdd(*out, parts[k]);
             case .Indirect;
                 tmp := LIR.valSlot(LIR.addSlot(g.LP, t.Size, maxS64(t.Align, 8), "abi"));
-                copyValue(g, tmp, arg, t);
+                storeValue(g, tmp, arg, t);
                 arrayAdd(*out, tmp);
         }
     }
@@ -521,9 +532,15 @@ genCCall :: (g: *Gen, instr: IR.Instr, pt: *Types.Type) {
         case .Direct;
             g.Vals[cast(s64) instr.Dst] = reg(r);
         case .Coerce;
-            storeParts(g, g.Vals[cast(s64) instr.Dst], r, abi.Ret, rt);
+            if isMemType(rt) {
+                storeParts(g, g.Vals[cast(s64) instr.Dst], r, abi.Ret, rt);
+            } else {
+                tmp := memSlot(g, rt, "abi");
+                storeParts(g, tmp, r, abi.Ret, rt);
+                loadToReg(g, instr.Dst, tmp, rt);
+            }
         case .Indirect;
-            copyMem(g, g.Vals[cast(s64) instr.Dst], sret, rt);
+            loadToReg(g, instr.Dst, sret, rt);
     }
 }
 

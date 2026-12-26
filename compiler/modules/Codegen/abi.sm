@@ -19,7 +19,7 @@ Ext :: enum u8 {
 
 AbiArg :: struct {
     Kind:  AbiKind;
-    Parts: [2] LIR.Type; // Coerce: the 8-byte parts, at offsets 0 and 8
+    Parts: [2] LIR.Type; // Coerce: the 8-byte parts, at offsets 0 and 8, or one vector
     Count: s64;          // Coerce: the number of parts
     Ext:   Ext;          // Direct: small integers on System V
     Byval: bool;         // Indirect parameter on System V
@@ -32,22 +32,22 @@ CAbi :: struct {
 }
 
 // Classifies the parameters and the result of a #c_call procedure type for Windows x64 (win64) or
-// System V. A result with more than one value has no C equivalent and stays Direct.
-classifyCAbi :: (win64: bool, pt: *Types.Type, allocator := context.Allocator) -> CAbi {
+// System V. maxVector is the size of the widest vector register. A result with more than one value has no C equivalent and stays Direct.
+classifyCAbi :: (win64: bool, maxVector: s64, pt: *Types.Type, allocator := context.Allocator) -> CAbi {
     abi: CAbi;
     abi.Params = newArray(pt.Params.Count, AbiArg, allocator);
     if win64 {
-        if pt.Results.Count == 1  abi.Ret = win64Arg(pt.Results[0]);
+        if pt.Results.Count == 1  abi.Ret = win64Result(pt.Results[0]);
         for t, i: pt.Params  abi.Params[i] = win64Arg(t);
         return abi;
     }
     freeInt: s64 = 6;
     freeSse: s64 = 8;
     if pt.Results.Count == 1 {
-        abi.Ret = sysVResult(pt.Results[0]);
+        abi.Ret = sysVResult(pt.Results[0], maxVector);
         if abi.Ret.Kind == .Indirect  freeInt -= 1; // the sret pointer
     }
-    for t, i: pt.Params  abi.Params[i] = sysVParam(t, *freeInt, *freeSse);
+    for t, i: pt.Params  abi.Params[i] = sysVParam(t, maxVector, *freeInt, *freeSse);
     return abi;
 }
 
@@ -136,8 +136,19 @@ win64Arg :: (t: *Types.Type) -> AbiArg {
     return .{ Kind = .Indirect, Align = maxS64(t.Align, 1) };
 }
 
+// A vector result is in vector registers, also when a parameter of the type is by reference.
+win64Result :: (t: *Types.Type) -> AbiArg {
+    if Types.underlying(t).Kind == .Simd  return .{ Kind = .Direct };
+    return win64Arg(t);
+}
+
 // The parts in registers, as clang writes them. An integer part covers its data up to the last data byte.
 sysVCoerce :: (eb: Types.Parts) -> AbiArg {
+    if eb.Class[1] == .SSEUp {
+        v := AbiArg.{ Kind = .Coerce, Count = 1 };
+        v.Parts[0] = LIR.vecFloatType(32, 4);
+        return v;
+    }
     a := AbiArg.{ Kind = .Coerce, Count = eb.Count };
     for i: 0..<eb.Count {
         bytes := eb.DataEnd[i];
@@ -162,36 +173,68 @@ sysVExt :: (t: *Types.Type) -> Ext {
     return .None;
 }
 
-sysVResult :: (t: *Types.Type) -> AbiArg {
-    if !isAggregate(t)  return .{ Kind = .Direct, Ext = sysVExt(t) };
-    if t.Size == 0  return .{ Kind = .Ignore };
-    eb := Types.partsOf(t);
-    if eb.Count == 0  return .{ Kind = .Indirect, Align = maxS64(t.Align, 8) };
-    return sysVCoerce(eb);
+// The vector that is the whole value of t, or null: t or its only field, element or union member.
+wholeVector :: (t: *Types.Type) -> *Types.Type {
+    u := Types.underlying(t);
+    if u.Kind == {
+        case .Simd;   return u;
+        case .Array;  return ifx u.Len == 1 then wholeVector(u.Elem) else null;
+        case .Struct, .Union;
+            only: *Types.Type;
+            for f: u.Fields {
+                if f.Type.Size == 0  continue;
+                if only != null      return null;
+                only = f.Type;
+            }
+            if only == null || only.Size != u.Size  return null;
+            return wholeVector(only);
+    }
+    return null;
+}
+
+// The convention of a value of type t while registers are free, and the integer and SSE registers
+// that it uses. Indirect: in memory.
+sysVArg :: (t: *Types.Type, maxVector: s64) -> AbiArg, s64, s64 {
+    u := Types.underlying(t);
+    memory := AbiArg.{ Kind = .Indirect, Align = maxS64(t.Align, 8) };
+    if u.Kind == .Simd && t.Size > 8 {
+        if t.Size > maxVector  return memory, 0, 0;
+        return .{ Kind = .Direct }, 0, 1;
+    }
+    if u.Kind != .Simd && !isAggregate(t) {
+        if u.Kind == .Float  return .{ Kind = .Direct }, 0, 1;
+        return .{ Kind = .Direct, Ext = sysVExt(t) }, 1, 0;
+    }
+    if t.Size == 0  return .{ Kind = .Ignore }, 0, 0;
+    if t.Size > 16 {
+        v := ifx t.Size <= maxVector then wholeVector(t) else null;
+        if v == null  return memory, 0, 0;
+        a := AbiArg.{ Kind = .Coerce, Count = 1 };
+        a.Parts[0] = machineType(v);
+        return a, 0, 1;
+    }
+    eb := Types.cPartsOf(t);
+    nInt, nSse := Types.partCounts(eb);
+    return sysVCoerce(eb), nInt, nSse;
+}
+
+sysVResult :: (t: *Types.Type, maxVector: s64) -> AbiArg {
+    a, _, _ := sysVArg(t, maxVector);
+    // clang returns a vector that is wider than the vector registers in more than one of them.
+    if a.Kind == .Indirect && !isAggregate(t)  return .{ Kind = .Direct };
+    return a;
 }
 
 // A parameter takes registers while they are free. An aggregate that does not fit in the free
-// registers goes to memory as a whole.
-sysVParam :: (t: *Types.Type, freeInt: *s64, freeSse: *s64) -> AbiArg {
-    if !isAggregate(t) {
-        if Types.underlying(t).Kind == .Float {
-            freeSse.* = maxS64(freeSse.* - 1, 0);
-        } else {
-            freeInt.* = maxS64(freeInt.* - 1, 0);
-        }
-        return .{ Kind = .Direct, Ext = sysVExt(t) };
+// registers goes to memory as a whole; LLVM puts a scalar or vector on the stack.
+sysVParam :: (t: *Types.Type, maxVector: s64, freeInt: *s64, freeSse: *s64) -> AbiArg {
+    a, nInt, nSse := sysVArg(t, maxVector);
+    if a.Kind == .Indirect || isAggregate(t) && (nInt > freeInt.* || nSse > freeSse.*) {
+        return .{ Kind = .Indirect, Byval = true, Align = maxS64(t.Align, 8) };
     }
-    if t.Size == 0  return .{ Kind = .Ignore };
-    eb := Types.partsOf(t);
-    if eb.Count > 0 {
-        needInt, needSse := Types.partCounts(eb);
-        if needInt <= freeInt.* && needSse <= freeSse.* {
-            freeInt.* -= needInt;
-            freeSse.* -= needSse;
-            return sysVCoerce(eb);
-        }
-    }
-    return .{ Kind = .Indirect, Byval = true, Align = maxS64(t.Align, 8) };
+    freeInt.* = maxS64(freeInt.* - nInt, 0);
+    freeSse.* = maxS64(freeSse.* - nSse, 0);
+    return a;
 }
 
 // A value of size 0 is Ignore and a scalar is Direct. Another value of at most 16 bytes passes as its parts.

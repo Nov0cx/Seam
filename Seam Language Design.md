@@ -1688,6 +1688,7 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
 - A `#c_call` proc with more than one result returns them as one C struct of the results, in order, with C alignment. The C rules of the target pass that struct. `#foreign` and `#export` procs have at most one result, so only Seam code calls such a proc.
 - `seam build` writes an executable. `-build-mode dll` writes a shared library (`.dll` on Windows, `.so` on Linux, `.dylib` on macOS) and `-build-mode lib` writes a static library (`.lib` on Windows, `.a` elsewhere). A library needs no `main` and exports only the `#export` procs. A static library holds the program and the Seam runtime, but not the libraries of `#library` and `#system_library`: the C program links them.
 
+- A `#simd` value is a vector of the C compiler (`__m128`, `vector_size`). System V: a vector of 16 bytes, also as the only field of a struct, is in one vector register, one of 32 bytes only with AVX (else a parameter is in memory); a vector of 8 bytes is in a vector register, a smaller one in an integer register. Windows x64: a parameter larger than 8 bytes is by reference, a result is in vector registers.
 **Generated bindings.** The `CBindings` standard module parses C headers into a mutable declaration IR (`parse -> transform -> emit`). Build metaprograms (`Build.sm`) decide when to generate bindings, in the same way they drive `Testing` (for example `seam build Build.sm - bindings` or when generated files are missing). Inline `#insert #run` is also supported:
 
 ```
