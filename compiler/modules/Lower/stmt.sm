@@ -51,6 +51,23 @@ lowerBody :: (l: *Lowerer, n: *Ast.Node) {
     }
 }
 
+deferEntry :: (l: *Lowerer, d: *Ast.Defer) -> DeferEntry {
+    frames: [..] InlineFrame;
+    frames.Allocator = TEMP;
+    for f: l.InlineFrames  arrayAdd(*frames, f);
+    return .{
+        Stmt          = d.Stmt,
+        IsErr         = d.IsErr,
+        NoBoundsCheck = l.NoBoundsCheck,
+        Ctx           = l.Ctx,
+        Scope         = l.Scope,
+        Site          = l.Site,
+        Span          = l.Span,
+        Inserted      = l.Inserted,
+        Frames        = frames,
+    };
+}
+
 // Lowers the deferred statements above base, the last one first.
 // isErr None: a normal scope exit (errdefer is skipped).
 // isErr a constant 1: errdefer runs; a runtime bool guards each errdefer.
@@ -62,21 +79,33 @@ runDefers :: (l: *Lowerer, base: s64, isErr := IR.Value.{}) {
     } else if isErr.Kind != .None {
         hasDyn = true;
     }
-    savedCtx   := l.Ctx;
-    savedScope := l.Scope;
-    savedSite  := l.Site;
+    savedCtx      := l.Ctx;
+    savedScope    := l.Scope;
+    savedSite     := l.Site;
+    savedSpan     := l.Span;
+    savedNbc      := l.NoBoundsCheck;
+    savedInserted := l.Inserted;
+    savedFrames   := l.InlineFrames;
     defer {
-        l.Ctx   = savedCtx;
-        l.Scope = savedScope;
-        l.Site  = savedSite;
+        l.Ctx           = savedCtx;
+        l.Scope         = savedScope;
+        l.Site          = savedSite;
+        l.Span          = savedSpan;
+        l.NoBoundsCheck = savedNbc;
+        l.Inserted      = savedInserted;
+        l.InlineFrames  = savedFrames;
     }
     i := l.Defers.Count - 1;
     for i >= base && !terminated(l) {
         entry := l.Defers[i];
         i -= 1;
-        l.Ctx   = entry.Ctx;
-        l.Scope = entry.Scope;
-        l.Site  = entry.Site;
+        l.Ctx           = entry.Ctx;
+        l.Scope         = entry.Scope;
+        l.Site          = entry.Site;
+        l.Span          = entry.Span;
+        l.NoBoundsCheck = entry.NoBoundsCheck;
+        l.Inserted      = entry.Inserted;
+        l.InlineFrames  = entry.Frames;
         if !entry.IsErr || staticErr {
             lowerBody(l, entry.Stmt);
         } else if hasDyn {
@@ -156,7 +185,7 @@ lowerStmt :: (l: *Lowerer, n: *Ast.Node) {
             lowerBacktick(l, cast(*Ast.BacktickStmt) n);
         case .Defer;
             d := cast(*Ast.Defer) n;
-            arrayAdd(*l.Defers, DeferEntry.{ Stmt = d.Stmt, IsErr = d.IsErr, Ctx = l.Ctx, Scope = l.Scope, Site = l.Site });
+            arrayAdd(*l.Defers, deferEntry(l, d));
         case .PushContext;
             lowerPushContext(l, cast(*Ast.PushContext) n);
         case .Branch;
