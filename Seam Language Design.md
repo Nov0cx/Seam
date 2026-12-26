@@ -340,7 +340,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 - the caller or `f` is `#cold`: LLVM does not make a correct `musttail` call with `coldcc`, which restores the argument registers after the arguments are set. A `#cold` procedure as a value has the default convention, so a call through a procedure value is allowed;
 - a `defer` of the caller is pending, or the call is inside `push_context`;
 - the results of `f` do not have the result types of the caller;
-- an argument points into the frame of the caller without a `*` in the code: a by-reference argument (a value larger than 16 bytes) that is not a global variable, a value through a pointer, or a by-reference parameter of the caller that the caller does not assign and of which it does not take the address; the default value of a by-reference parameter; a value converted to `Any`; a fixed array converted to a slice; variadic arguments that are not a spread slice.
+- an argument points into the frame of the caller without a `*` in the code: a by-reference argument (a value larger than 16 bytes) that is not a global variable, a value through a pointer, or a by-reference parameter of the caller that the caller does not assign and of which it does not take the address; the default value of a by-reference parameter; a value converted to `Any`; a fixed array converted to a slice; a slice literal; a slice or `.Data` of a fixed array that is not a global variable or a value through a pointer; variadic arguments that are not a spread slice. The same rules are for the elements of a spread array, for the default value of a parameter, and for the parts of an `ifx` or a compound literal.
 
 A pointer to a local variable of the caller is not valid in `f`, as in C.
 

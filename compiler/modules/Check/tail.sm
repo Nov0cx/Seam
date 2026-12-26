@@ -108,19 +108,13 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
     if lit != null  fields = lit.Type.Params;
 
     for ev: plan.Evals {
-        if ev.Kind != .Expr  continue;
-        target, hasConv := outGet(c.Out.Converts, c.Base.Converts, ev.Expr);
-        if hasConv && target != null {
-            et, hasEt := nodeType(c, ev.Expr);
-            from := ifx hasEt && et != null then Types.underlying(et) else null;
-            to := Types.underlying(target);
-            if to.IsAny || (to.Kind == .Slice && from != null && from.Kind == .Array) {
-                checkError(c, ev.Expr.Span, "the argument converts to %, which points into the frame of the caller", typeName(target));
-                continue;
-            }
+        if ev.Kind != .Expr {
+            checkTailSpread(c, ev, pt);
+            continue;
         }
-        if isSliceLit(c, ev.Expr) {
-            checkError(c, ev.Expr.Span, "the elements of a slice literal are in the frame of the caller");
+        at, reason := framePointer(c, ev.Expr);
+        if at != null {
+            checkError(c, at.Span, reason);
             continue;
         }
         if IR.paramByRef(pt, ev.ParamIndex) {
@@ -128,7 +122,9 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
         }
     }
     for pi: plan.Defaults {
-        if IR.paramByRef(pt, pi) {
+        def := ifx pi < fields.Count then fields[pi].DefaultValue else null;
+        at, _ := framePointer(c, def);
+        if at != null || IR.paramByRef(pt, pi) {
             pName := ifx pi < fields.Count && fields[pi].Name != null then fields[pi].Name.Name else "?";
             checkError(c, call.Span, "the default value of parameter '%' is in the frame of the caller; give the argument", pName);
         }
@@ -141,49 +137,162 @@ checkTailCall :: (c: *Checker, d: *Ast.Directive, call: *Ast.Call, x: Operand) {
             st, ok := nodeType(c, spread);
             if ok && st != null && Types.underlying(st).Kind == .Array {
                 checkError(c, spread.Span, "a spread array is in the frame of the caller; spread a slice");
-            } else if isSliceLit(c, spread) {
-                checkError(c, spread.Span, "the elements of a slice literal are in the frame of the caller");
+            } else {
+                at, reason := framePointer(c, spread);
+                if at != null  checkError(c, at.Span, reason);
             }
         }
     }
 }
 
-isSliceLit :: (c: *Checker, n: *Ast.Node) -> bool {
-    lit := unwrapParens(n);
-    if lit == null || lit.Kind != .CompoundLit  return false;
-    t, ok := nodeType(c, lit);
-    return ok && t != null && Types.underlying(t).Kind == .Slice;
+// True when a value of type to that is made from a value of type from points to a copy of that value.
+pointsToSource :: (from: *Types.Type, to: *Types.Type) -> bool {
+    if from == null || to == null  return false;
+    if to.IsAny  return !from.IsAny;
+    return Types.underlying(to).Kind == .Slice && Types.underlying(from).Kind == .Array;
+}
+
+// The part of the value n that points into the frame of the procedure without a '*' in the code, with
+// the reason. Null when there is no such part.
+framePointer :: (c: *Checker, n: *Ast.Node) -> *Ast.Node, string {
+    if n == null  return null, "";
+    t, hasType := nodeType(c, n);
+    if !hasType  return null, "";
+    target, hasConv := outGet(c.Out.Converts, c.Base.Converts, n);
+    if hasConv && pointsToSource(t, target) {
+        return n, tprint("the argument converts to %, which points into the frame of the caller", typeName(target));
+    }
+    if outContains(c.Out.Values, c.Base.Values, n)  return null, "";
+    if n.Kind == {
+        case .Paren;
+            return framePointer(c, (cast(*Ast.Paren) n).Expr);
+        case .Cast;
+            v := cast(*Ast.Cast) n;
+            return conversionFramePointer(c, n, v.Expr, t);
+        case .Unary;
+            v := cast(*Ast.Unary) n;
+            if v.Op == .Xx  return conversionFramePointer(c, n, v.Expr, t);
+        case .Ifx;
+            v := cast(*Ast.Ifx) n;
+            if v.Cond != null && v.Cond.Kind == .Switch {
+                for clause: (cast(*Ast.Switch) v.Cond).Cases {
+                    if clause.Body.Count == 0  continue;
+                    last := clause.Body[clause.Body.Count - 1];
+                    if last.Kind != .ExprStmt  continue;
+                    at, reason := framePointer(c, (cast(*Ast.ExprStmt) last).Expr);
+                    if at != null  return at, reason;
+                }
+                return null, "";
+            }
+            at, reason := framePointer(c, ifx v.ThenExpr != null then v.ThenExpr else v.Cond);
+            if at != null  return at, reason;
+            return framePointer(c, v.ElseExpr);
+        case .OrElse;
+            return framePointer(c, (cast(*Ast.OrElse) n).Fallback);
+        case .CompoundLit;
+            if Types.underlying(t).Kind == .Slice {
+                return n, "the elements of a slice literal are in the frame of the caller";
+            }
+            for elem: (cast(*Ast.CompoundLit) n).Elems {
+                at, reason := framePointer(c, ifx elem.Kind == .FieldValue then (cast(*Ast.FieldValue) elem).Value else elem);
+                if at != null  return at, reason;
+            }
+        case .Index;
+            // a[lo..<hi]
+            v := cast(*Ast.Index) n;
+            if v.Index == null || v.Index.Kind != .Binary  return null, "";
+            op := (cast(*Ast.Binary) v.Index).Op;
+            if op == .DotDotLt || op == .DotDotEq || op == .DotDot  return elementsFramePointer(c, n, v.Expr);
+        case .Selector;
+            v := cast(*Ast.Selector) n;
+            if v.Field != null && v.Field.Kind == .Ident && (cast(*Ast.Ident) v.Field).Name == "Data" {
+                return elementsFramePointer(c, n, v.Expr);
+            }
+    }
+    return null, "";
+}
+
+// framePointer of the conversion n of x to the type to.
+conversionFramePointer :: (c: *Checker, n: *Ast.Node, x: *Ast.Node, to: *Types.Type) -> *Ast.Node, string {
+    from, ok := nodeType(c, x);
+    if ok && pointsToSource(from, to) {
+        return n, tprint("the argument converts to %, which points into the frame of the caller", typeName(to));
+    }
+    return framePointer(c, x);
+}
+
+// framePointer of n, which points to the elements of x: a slice of x or x.Data.
+elementsFramePointer :: (c: *Checker, n: *Ast.Node, x: *Ast.Node) -> *Ast.Node, string {
+    t, ok := nodeType(c, x);
+    if !ok  return null, "";
+    if Types.underlying(t).Kind != .Array  return framePointer(c, x);
+    place, _ := tailPlace(c, x);
+    if place == .Outlives  return null, "";
+    return n, "the elements of the array are in the frame of the caller";
+}
+
+// f(..a): each element of the fixed array a is an argument.
+checkTailSpread :: (c: *Checker, ev: CallEval, pt: *Types.Type) {
+    t, ok := nodeType(c, ev.Expr);
+    if !ok  return;
+    elem := Types.underlying(t).Elem;
+    for k: 0..<ev.SpreadLen {
+        to := pt.Params[ev.ParamIndex + k];
+        if pointsToSource(elem, to) {
+            checkError(c, ev.Expr.Span, "the argument converts to %, which points into the frame of the caller", typeName(to));
+            return;
+        }
+        if IR.paramByRef(pt, ev.ParamIndex + k) {
+            checkTailPlace(c, ev.Expr, elem, to);
+            return;
+        }
+    }
 }
 
 checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
     argT, hasT := nodeType(c, arg);
-    if !hasT || argT == null || Types.underlying(argT) != Types.underlying(paramType) {
+    checkTailPlace(c, arg, ifx hasT then argT else null, paramType);
+}
+
+// arg, or the elements of the spread array arg, are by-reference arguments of type argType.
+checkTailPlace :: (c: *Checker, arg: *Ast.Node, argType: *Types.Type, paramType: *Types.Type) {
+    if argType == null || Types.underlying(argType) != Types.underlying(paramType) {
         checkError(c, arg.Span, "a by-reference argument of a '#tail' call must have the type of the parameter");
         return;
     }
-    if outContains(c.Out.Values, c.Base.Values, arg) {
+    place, param := tailPlace(c, arg);
+    if place == .Param {
+        arrayAdd(*c.ProcInfo.TailParams, TailParam.{ Param = param, Span = arg.Span });
+    } else if place == .Frame {
         tailArgError(c, arg);
-        return;
     }
-    x := arg;
+}
+
+TailPlace :: enum u8 {
+    Frame;    // in the frame of the procedure, or not a variable
+    Outlives; // a global variable or a value through a pointer
+    Param;    // in a by-reference parameter of the procedure
+}
+
+// Where the value of n is, with the by-reference parameter that holds it.
+tailPlace :: (c: *Checker, n: *Ast.Node) -> TailPlace, *Entity {
+    if outContains(c.Out.Values, c.Base.Values, n)  return .Frame, null;
+    x := n;
     for true {
         if x == null  break;
         if x.Kind == .Paren {
             x = (cast(*Ast.Paren) x).Expr;
             continue;
         }
-        if x.Kind == .Deref  return;
+        if x.Kind == .Deref  return throughPointer(c, (cast(*Ast.Deref) x).Expr);
         if x.Kind == .Selector {
             sel := cast(*Ast.Selector) x;
             me, isMod := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, sel);
-            if isMod && me != null {
-                if me.Kind != .Var  tailArgError(c, arg);
-                return;
-            }
+            if isMod && me != null  return ifx me.Kind == .Var then TailPlace.Outlives else TailPlace.Frame, null;
             bt, ok := nodeType(c, sel.Expr);
             if ok && bt != null {
                 bu := Types.underlying(bt);
-                if bu.Kind == .Pointer  return;
+                if bu.Kind == .Pointer  return throughPointer(c, sel.Expr);
                 if bu.Kind == .Struct || bu.Kind == .Union {
                     x = sel.Expr;
                     continue;
@@ -194,13 +303,15 @@ checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
             idx := cast(*Ast.Index) x;
             oc, isOp := outGet(c.Out.OperatorCalls, c.Base.OperatorCalls, *idx.Base);
             if isOp {
-                if !oc.Deref  tailArgError(c, arg);
-                return;
+                if !oc.Deref  break;
+                // 'operator *[]' gets the address of the container.
+                x = idx.Expr;
+                continue;
             }
             bt, ok := nodeType(c, idx.Expr);
             if ok && bt != null {
                 bu := Types.underlying(bt);
-                if bu.Kind == .Slice || bu.Kind == .DynamicArray || bu.Kind == .Pointer  return;
+                if bu.Kind == .Slice || bu.Kind == .DynamicArray || bu.Kind == .Pointer  return throughPointer(c, idx.Expr);
                 if bu.Kind == .Array {
                     x = idx.Expr;
                     continue;
@@ -209,27 +320,29 @@ checkTailByRefArg :: (c: *Checker, arg: *Ast.Node, paramType: *Types.Type) {
         }
         if x.Kind == .Ident {
             e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) x);
-            if !ok || e == null  return;
+            if !ok || e == null  return .Outlives, null;
             if e.Kind == .FieldAlias {
-                if e.UsingBaseDeref  return;
+                if e.UsingBaseDeref  return .Outlives, null;
                 e = e.UsingBase;
             }
-            if e == null  return;
-            if e.Kind == .Context  return;
+            if e == null || e.Kind == .Context  return .Outlives, null;
             if e.Kind == .Var {
-                if e.Owner == null || e.Run != null  return;
+                if e.Owner == null || e.Run != null  return .Outlives, null;
                 info := c.ProcInfo;
                 for p, i: info.Params {
-                    if p == e && IR.paramByRef(info.Type, i) {
-                        arrayAdd(*info.TailParams, TailParam.{ Param = e, Span = arg.Span });
-                        return;
-                    }
+                    if p == e && IR.paramByRef(info.Type, i)  return .Param, e;
                 }
             }
         }
-        tailArgError(c, arg);
-        return;
+        break;
     }
+    return .Frame, null;
+}
+
+// The place of a value through the pointer, slice or dynamic array p.
+throughPointer :: (c: *Checker, p: *Ast.Node) -> TailPlace, *Entity {
+    at, _ := framePointer(c, p);
+    return ifx at != null then TailPlace.Frame else TailPlace.Outlives, null;
 }
 
 tailArgError :: (c: *Checker, arg: *Ast.Node) {
@@ -263,7 +376,9 @@ noteChange :: (c: *Checker, n: *Ast.Node) {
         if x.Kind == .Index {
             idx := cast(*Ast.Index) x;
             bt, ok := nodeType(c, idx.Expr);
-            if !ok || bt == null || Types.underlying(bt).Kind != .Array  return;
+            if !ok || bt == null  return;
+            kind := Types.underlying(bt).Kind;
+            if kind != .Array && kind != .Simd  return;
             x = idx.Expr;
             continue;
         }
