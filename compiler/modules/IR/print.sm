@@ -15,16 +15,20 @@ PrintMap :: struct {
     Globals: [] s64;
     Strings: [] s64;
     Aggs:    [] s64;
+    // The number of each type that the text names, in the order of the first use.
+    Types:     *HM.Map(*Types.Type, s64);
+    TypeOrder: [..] *Types.Type;
 }
 
 // Writes what the walk of a procedure reached, in the order of the walk and with its numbers, so
-// that the text does not depend on what else the module holds. The orders hold the old numbers.
+// that the text does not depend on what else the module holds. The orders hold the old numbers. Each
+// type is a number, and the text ends with the definitions of the types: two types can have one name.
 writeClosure :: (b: *StringBuilder, m: *Module, rm: *PrintMap, procs: [] s64, globals: [] s64, strings: [] s64, aggs: [] s64) {
     for old, i: globals {
         g := m.Globals[old];
         if g.ThreadLocal  builderAppend(b, "thread_local ");
         formatToBuilder(b, "global g% %: ", i, g.Name);
-        Types.write(b, g.Type);
+        writeType(b, g.Type, rm);
         if g.Value.Kind != .None {
             builderAppend(b, " = ");
             writeValue(b, m, g.Value, rm);
@@ -54,19 +58,79 @@ writeClosure :: (b: *StringBuilder, m: *Module, rm: *PrintMap, procs: [] s64, gl
     for old, i: aggs {
         a := m.Aggregates[old];
         formatToBuilder(b, "agg agg%: ", i);
-        Types.write(b, a.Type);
+        writeType(b, a.Type, rm);
         builderAppend(b, " = {");
         for elem, j: a.Elems {
             if j > 0  builderAppend(b, ", ");
             writeValue(b, m, elem, rm);
         }
-        builderAppend(b, "}\n");
+        builderAppendByte(b, #char "}");
+        if a.Elems.Count == 1 && Types.underlying(a.Type).Kind == .Union  formatToBuilder(b, " field %", a.UnionField);
+        builderAppendByte(b, 10);
     }
     for old, i: procs {
         builderAppendByte(b, 10);
         formatToBuilder(b, "; @%\n", i);
         writeProc(b, m, m.Procs[old], rm);
     }
+    // A definition can add types.
+    k := 0;
+    for k < rm.TypeOrder.Count {
+        writeTypeDefinition(b, rm.TypeOrder[k], k, rm);
+        k += 1;
+    }
+}
+
+// The name of t, or its number in rm.
+writeType :: (b: *StringBuilder, t: *Types.Type, rm: *PrintMap) {
+    if rm == null {
+        Types.write(b, t);
+        return;
+    }
+    n, found := HM.get(rm.Types, t);
+    if !found {
+        n = rm.TypeOrder.Count;
+        HM.set(rm.Types, t, n);
+        arrayAdd(*rm.TypeOrder, t);
+    }
+    formatToBuilder(b, "t%", n);
+}
+
+// The layout of t and the numbers of the types that it names.
+writeTypeDefinition :: (b: *StringBuilder, t: *Types.Type, n: s64, rm: *PrintMap) {
+    formatToBuilder(b, "type t% = % \"%\" size % align % len %", n, t.Kind, t.Name, t.Size, t.Align, t.Len);
+    if t.Signed      builderAppend(b, " signed");
+    if t.IsFlags     builderAppend(b, " flags");
+    if t.IsAny       builderAppend(b, " any");
+    if t.CCall       builderAppend(b, " c_call");
+    if t.CVariadic   builderAppend(b, " c_variadic");
+    if t.IsVariadic  builderAppend(b, " variadic");
+    if t.Elem != null {
+        builderAppend(b, " elem ");
+        writeType(b, t.Elem, rm);
+    }
+    if t.OffsetType != null {
+        builderAppend(b, " offset ");
+        writeType(b, t.OffsetType, rm);
+    }
+    for p: t.Params {
+        builderAppend(b, " param ");
+        writeType(b, p, rm);
+    }
+    for r: t.Results {
+        builderAppend(b, " result ");
+        writeType(b, r, rm);
+    }
+    for f: t.Fields {
+        formatToBuilder(b, " field % ", f.Name);
+        writeType(b, f.Type, rm);
+        formatToBuilder(b, " at % bits % %", f.Offset, f.BitOffset, f.BitSize);
+    }
+    for m: t.Members {
+        formatToBuilder(b, " member % ", m.Name);
+        Types.s128Write(b, m.Value);
+    }
+    builderAppendByte(b, 10);
 }
 
 writeModule :: (b: *StringBuilder, m: *Module) {
@@ -108,7 +172,9 @@ writeModule :: (b: *StringBuilder, m: *Module) {
             if j > 0  builderAppend(b, ", ");
             writeValue(b, m, elem);
         }
-        builderAppend(b, "}\n");
+        builderAppendByte(b, #char "}");
+        if a.Elems.Count == 1 && Types.underlying(a.Type).Kind == .Union  formatToBuilder(b, " field %", a.UnionField);
+        builderAppendByte(b, 10);
     }
     for p, i: m.Procs {
         if i > 0 || m.Globals.Count > 0 || m.Strings.Count > 0 || m.Aggregates.Count > 0 {
@@ -133,19 +199,19 @@ writeProc :: (b: *StringBuilder, m: *Module, p: *Proc, rm: *PrintMap = null) {
         if i > 0  builderAppend(b, ", ");
         formatToBuilder(b, "r%: ", i);
         if paramByRef(p.Type, i)  builderAppend(b, "ref ");
-        Types.write(b, t);
+        writeType(b, t, rm);
     }
     if hasContextParam(m, p.Type) {
         if p.Type.Params.Count > 0  builderAppend(b, ", ");
         formatToBuilder(b, "r%: context ", cast(u32) contextParam(p));
-        Types.write(b, m.ContextPtr);
+        writeType(b, m.ContextPtr, rm);
     }
     for t, i: p.Type.Results {
         if resultByRef(p.Type, i) {
             rp := resultParam(m, p, i);
             if cast(u32) rp > 0  builderAppend(b, ", ");
             formatToBuilder(b, "r%: result ", cast(u32) rp);
-            Types.write(b, t);
+            writeType(b, t, rm);
         }
     }
     builderAppendByte(b, #char ")");
@@ -154,7 +220,7 @@ writeProc :: (b: *StringBuilder, m: *Module, p: *Proc, rm: *PrintMap = null) {
         builderAppend(b, " -> ");
         for t, i: p.Type.Results {
             if i > 0  builderAppend(b, ", ");
-            Types.write(b, t);
+            writeType(b, t, rm);
         }
     }
     if p.Cold    builderAppend(b, " #cold");
@@ -166,7 +232,7 @@ writeProc :: (b: *StringBuilder, m: *Module, p: *Proc, rm: *PrintMap = null) {
     builderAppendByte(b, 10);
     for s, i: p.Slots {
         formatToBuilder(b, "    slot s%: ", i);
-        Types.write(b, s.Type);
+        writeType(b, s.Type, rm);
         if s.Name.Count > 0  formatToBuilder(b, " ; %", s.Name);
         builderAppendByte(b, 10);
     }
@@ -174,22 +240,28 @@ writeProc :: (b: *StringBuilder, m: *Module, p: *Proc, rm: *PrintMap = null) {
         formatToBuilder(b, "b%:\n", i);
         for instr: block.Instrs {
             builderAppend(b, "    ");
-            writeInstr(b, m, instr, rm);
+            writeInstr(b, m, p, instr, rm);
             builderAppendByte(b, 10);
         }
     }
 }
 
-writeInstr :: (b: *StringBuilder, m: *Module, i: Instr, rm: *PrintMap = null) {
+writeInstr :: (b: *StringBuilder, m: *Module, p: *Proc, i: Instr, rm: *PrintMap = null) {
     if i.Dst != NO_REG  formatToBuilder(b, "r% = ", cast(u32) i.Dst);
     builderAppend(b, opName(i.Op));
     if i.Tail  builderAppend(b, " tail");
-    if i.Op == .Cmp  formatToBuilder(b, " %", cmpName(i.Cmp));
+    if i.Op == .Cmp || i.Op == .VecCmp  formatToBuilder(b, " %", cmpName(i.Cmp));
 
     if i.Op == .AtomicRMW {
         formatToBuilder(b, " %", atomicOpName(cast(AtomicOp) i.Index));
     } else if i.Op == .AtomicCmpxchg {
         if (i.Index & CMPXCHG_WEAK) != 0  builderAppend(b, " weak");
+    } else if i.Op == .VecReduce {
+        formatToBuilder(b, " %", vecReduceName(cast(VecReduceOp) i.Index));
+    } else if i.Op == .VecMath {
+        formatToBuilder(b, " %", vecMathName(cast(VecMathOp) i.Index));
+    } else if i.Op == .TargetIntrinsic {
+        formatToBuilder(b, " % %", i.Index & 0xFFFF, i.Index >> 16);
     }
 
     if i.Op == .AtomicLoad || i.Op == .AtomicStore || i.Op == .AtomicRMW {
@@ -224,7 +296,7 @@ writeInstr :: (b: *StringBuilder, m: *Module, i: Instr, rm: *PrintMap = null) {
         formatToBuilder(b, " code%", i.Index);
     } else if i.Type != null {
         builderAppendByte(b, 32);
-        Types.write(b, i.Type);
+        writeType(b, i.Type, rm);
     }
 
     for a, n: i.Args {
@@ -233,6 +305,14 @@ writeInstr :: (b: *StringBuilder, m: *Module, i: Instr, rm: *PrintMap = null) {
     }
     if i.Op == .FieldAddr || i.Op == .Extract || i.Op == .ShiftCheck || i.Op == .SliceBoundsCheck {
         formatToBuilder(b, ", %", i.Index);
+    }
+    if i.Op == .VecShuffle {
+        builderAppend(b, ", [");
+        for lane, n: p.ShuffleMasks[i.Index] {
+            if n > 0  builderAppend(b, ", ");
+            formatToBuilder(b, "%", lane);
+        }
+        builderAppendByte(b, #char "]");
     }
 }
 
@@ -352,6 +432,37 @@ atomicOpName :: (op: AtomicOp) -> string {
         case .IncWrap; return "inc_wrap";
         case .DecWrap; return "dec_wrap";
         case;          return "?";
+    }
+}
+
+vecReduceName :: (op: VecReduceOp) -> string {
+    if op == {
+        case .Add; return "add";
+        case .Mul; return "mul";
+        case .Min; return "min";
+        case .Max; return "max";
+        case .And; return "and";
+        case .Or;  return "or";
+        case .Xor; return "xor";
+        case;     return "?";
+    }
+}
+
+vecMathName :: (op: VecMathOp) -> string {
+    if op == {
+        case .Min;    return "min";
+        case .Max;    return "max";
+        case .Abs;    return "abs";
+        case .Sqrt;   return "sqrt";
+        case .Floor;  return "floor";
+        case .Ceil;   return "ceil";
+        case .Trunc;  return "trunc";
+        case .Round;  return "round";
+        case .Fma;    return "fma";
+        case .Clamp;  return "clamp";
+        case .AddSat; return "add_sat";
+        case .SubSat; return "sub_sat";
+        case;        return "?";
     }
 }
 
