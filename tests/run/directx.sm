@@ -1,0 +1,172 @@
+// suite: llvm-only
+// DirectX (DXGI 1.6, D3D12, D3D11, D3DCompiler) bindings test: C ABI layouts, GUIDs,
+// bitfields, COM vtable calls, shader compilation, and dynamic DLL loaders.
+
+#import "Core";
+
+dx :: #import "DirectX";
+
+main :: () {
+    // Ground-truth C ABI struct and COM vtable sizes (verified against clang + Windows SDK 10.0.26100.0).
+    assert(sizeOf(dx.GUID) == 16);
+    assert(sizeOf(dx.DXGI_ADAPTER_DESC1) == 312);
+    assert(sizeOf(dx.DXGI_SWAP_CHAIN_DESC) == 72);
+    assert(sizeOf(dx.DXGI_SWAP_CHAIN_DESC1) == 48);
+    assert(sizeOf(dx.D3D12_COMMAND_QUEUE_DESC) == 16);
+    assert(sizeOf(dx.D3D12_HEAP_PROPERTIES) == 20);
+    assert(sizeOf(dx.D3D12_RESOURCE_DESC) == 56);
+    assert(sizeOf(dx.D3D12_RESOURCE_BARRIER) == 32);
+    assert(sizeOf(dx.D3D12_ROOT_SIGNATURE_DESC) == 40);
+    assert(sizeOf(dx.D3D12_GRAPHICS_PIPELINE_STATE_DESC) == 656);
+    assert(sizeOf(dx.D3D12_RAYTRACING_OPACITY_MICROMAP_DESC) == 8);
+    assert(sizeOf(dx.D3D11_BUFFER_DESC) == 24);
+    assert(sizeOf(dx.D3D11_TEXTURE2D_DESC) == 44);
+    assert(sizeOf(dx.IDXGIFactory4Vtbl) == 224);
+    assert(sizeOf(dx.ID3D12DeviceVtbl) == 352);
+    assert(sizeOf(dx.ID3D11DeviceVtbl) == 344);
+
+    // HRESULT helpers.
+    assert(dx.SUCCEEDED(dx.S_OK));
+    assert(dx.SUCCEEDED(dx.S_FALSE));
+    assert(!dx.FAILED(dx.S_OK));
+    assert(dx.FAILED(dx.E_FAIL));
+    assert(dx.FAILED(dx.E_INVALIDARG));
+    assert(dx.FAILED(dx.DXGI_ERROR_NOT_FOUND));
+
+    // Bitfield packing in D3D12_RAYTRACING_OPACITY_MICROMAP_DESC.
+    omm := dx.D3D12_RAYTRACING_OPACITY_MICROMAP_DESC.{
+        ByteOffset       = 0x12345678,
+        SubdivisionLevel = 7,
+        Format           = cast(u32) dx.D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT.D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT_OC1_4_STATE,
+    };
+    assert(omm.ByteOffset == 0x12345678);
+    assert(omm.SubdivisionLevel == 7);
+    assert(omm.Format == 2);
+
+    // Extracted COM interface GUIDs.
+    assert(dx.IID_ID3D12Device.Data1 == 0x189819f1);
+    assert(dx.IID_IDXGIFactory4.Data1 == 0x1bc6ea02);
+    assert(dx.IID_ID3D11Device.Data1 == 0xdb6f6ddb);
+    assert(dx.IID_ID3DBlob.Data1 == 0x8ba5fb08);
+
+    // Null-safe COM helpers.
+    nullUnk: *dx.IUnknown = null;
+    assert(dx.comAddRef(nullUnk) == 0);
+    assert(dx.comRelease(nullUnk) == 0);
+    dx.comSafeRelease(*nullUnk);
+
+    #if OS == .Windows {
+        // 1. DXGI: load dxgi.dll, create factory, enumerate first adapter and read desc.
+        if dx.loadDXGI() {
+            defer dx.unloadDXGI();
+            assert(dx.isDXGILoaded());
+            assert(dx.CreateDXGIFactory1 != null);
+
+            factory: *dx.IDXGIFactory4 = null;
+            iidFactory := dx.IID_IDXGIFactory4;
+            hr := dx.CreateDXGIFactory1(*iidFactory, cast(**void) *factory);
+            if dx.SUCCEEDED(hr) && factory != null {
+                defer dx.comSafeRelease(*factory);
+                adapter: *dx.IDXGIAdapter1 = null;
+                if dx.SUCCEEDED(factory.lpVtbl.EnumAdapters1(factory, 0, *adapter)) && adapter != null {
+                    defer dx.comSafeRelease(*adapter);
+                    desc: dx.DXGI_ADAPTER_DESC1;
+                    hrDesc := adapter.lpVtbl.GetDesc1(adapter, *desc);
+                    assert(dx.SUCCEEDED(hrDesc));
+                    assert(desc.Description[0] != 0);
+                }
+            }
+        }
+        assert(!dx.isDXGILoaded());
+
+        // 2. D3D12: load d3d12.dll, serialize an empty root signature, and test device/heap COM ABI.
+        if dx.loadD3D12() {
+            defer dx.unloadD3D12();
+            assert(dx.isD3D12Loaded());
+            assert(dx.D3D12CreateDevice != null);
+            assert(dx.D3D12SerializeRootSignature != null);
+
+            rsDesc := dx.D3D12_ROOT_SIGNATURE_DESC.{
+                Flags = .D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            };
+            sigBlob: *dx.ID3DBlob = null;
+            errBlob: *dx.ID3DBlob = null;
+            hrSig := dx.D3D12SerializeRootSignature(*rsDesc, .D3D_ROOT_SIGNATURE_VERSION_1_0, *sigBlob, *errBlob);
+            defer dx.comSafeRelease(*sigBlob);
+            defer dx.comSafeRelease(*errBlob);
+            assert(dx.SUCCEEDED(hrSig));
+            assert(sigBlob != null);
+            assert(sigBlob.lpVtbl.GetBufferSize(sigBlob) > 0);
+
+            device: *dx.ID3D12Device = null;
+            iidDev := dx.IID_ID3D12Device;
+            hrDev := dx.D3D12CreateDevice(null, .D3D_FEATURE_LEVEL_11_0, *iidDev, cast(**void) *device);
+            if dx.SUCCEEDED(hrDev) && device != null {
+                defer dx.comSafeRelease(*device);
+                heapDesc := dx.D3D12_DESCRIPTOR_HEAP_DESC.{
+                    Type           = .D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors = 4,
+                    Flags          = .D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                };
+                heap: *dx.ID3D12DescriptorHeap = null;
+                iidHeap := dx.IID_ID3D12DescriptorHeap;
+                if dx.SUCCEEDED(device.lpVtbl.CreateDescriptorHeap(device, *heapDesc, *iidHeap, cast(**void) *heap)) && heap != null {
+                    defer dx.comSafeRelease(*heap);
+                    // Exercises the Windows CINTERFACE RetVal* struct-return COM ABI.
+                    cpuHandle: dx.D3D12_CPU_DESCRIPTOR_HANDLE;
+                    _ = heap.lpVtbl.GetCPUDescriptorHandleForHeapStart(heap, *cpuHandle);
+                    assert(cpuHandle.ptr != 0);
+                }
+            }
+        }
+        assert(!dx.isD3D12Loaded());
+
+        // 3. D3D11: load d3d11.dll and create a device.
+        if dx.loadD3D11() {
+            defer dx.unloadD3D11();
+            assert(dx.isD3D11Loaded());
+            assert(dx.D3D11CreateDevice != null);
+
+            dev11: *dx.ID3D11Device = null;
+            ctx11: *dx.ID3D11DeviceContext = null;
+            fl: dx.D3D_FEATURE_LEVEL;
+            hr11 := dx.D3D11CreateDevice(null, .D3D_DRIVER_TYPE_HARDWARE, null, 0, null, 0, dx.D3D11_SDK_VERSION, *dev11, *fl, *ctx11);
+            if dx.SUCCEEDED(hr11) {
+                defer dx.comSafeRelease(*dev11);
+                defer dx.comSafeRelease(*ctx11);
+                assert(dev11 != null);
+                assert(ctx11 != null);
+            }
+        }
+        assert(!dx.isD3D11Loaded());
+
+        // 4. D3DCompiler: load d3dcompiler_47.dll and compile a minimal HLSL vertex shader.
+        if dx.loadD3DCompiler() {
+            defer dx.unloadD3DCompiler();
+            assert(dx.isD3DCompilerLoaded());
+            assert(dx.D3DCompile != null);
+
+            hlsl := "float4 main(float3 p : POSITION) : SV_POSITION { return float4(p, 1.0); }\n";
+            codeBlob: *dx.ID3DBlob = null;
+            errBlob: *dx.ID3DBlob = null;
+            hrComp := dx.D3DCompile(
+                hlsl.Data, cast(u64) hlsl.Count,
+                "test.hlsl\0".Data, null, null,
+                "main\0".Data, "vs_5_0\0".Data,
+                0, 0, *codeBlob, *errBlob
+            );
+            defer dx.comSafeRelease(*codeBlob);
+            defer dx.comSafeRelease(*errBlob);
+            assert(dx.SUCCEEDED(hrComp));
+            assert(codeBlob != null);
+            assert(codeBlob.lpVtbl.GetBufferSize(codeBlob) > 0);
+        }
+        assert(!dx.isD3DCompilerLoaded());
+    } else {
+        // Non-Windows platforms: loaders return false cleanly.
+        assert(!dx.loadDXGI());
+        assert(!dx.loadD3D12());
+        assert(!dx.loadD3D11());
+        assert(!dx.loadD3DCompiler());
+    }
+}

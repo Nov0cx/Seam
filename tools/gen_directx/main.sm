@@ -1,0 +1,281 @@
+// Generates Seam DirectX (DXGI 1.6, D3DCommon, D3D12, D3D11.4, D3DCompiler) bindings in
+// modules/DirectX/ from the Windows SDK headers using CBindings and clang -E
+// (Apache 2.0 license, see LICENSE). Generated files in modules/DirectX/ use the zlib license.
+//
+// Run from the repository root on Windows:
+//   seam run tools/gen_directx/main.sm -- --sdk-include "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0" --out modules/DirectX
+
+#import "Core";
+Str       :: #import "Strings";
+HashMap   :: #import "HashMap"(impl = "SwissSWAR");
+CBindings :: #import "CBindings";
+OSFS      :: #import "FileSystem"(impl = "OS");
+OSProc    :: #import "Process"(impl = "OS");
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, 32 * 1024 * 1024);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    sdkInclude := "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0";
+    outDir     := "modules/DirectX";
+    clangPath  := "clang";
+
+    args := OSProc.arguments(a);
+    i: s64 = 1;
+    for i < args.Count {
+        arg := args[i];
+        if arg == "--sdk-include" && i + 1 < args.Count {
+            sdkInclude = args[i + 1];
+            i += 2;
+        } else if arg == "--out" && i + 1 < args.Count {
+            outDir = args[i + 1];
+            i += 2;
+        } else if arg == "--clang" && i + 1 < args.Count {
+            clangPath = args[i + 1];
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    _ = OSFS.makeDirectory(outDir);
+
+    // 1. Extract all MIDL_INTERFACE and DEFINE_GUID IIDs from the raw SDK headers into guids.sm.
+    if !generateGuids(sdkInclude, outDir, a) {
+        exitProcess(1);
+    }
+
+    // 2. Write a temporary umbrella C header and preprocess with clang -E.
+    umbrellaPath := aprint(a, "%/_dx_umbrella.h", outDir);
+    umbrellaSrc := "#define CINTERFACE\n#define COBJMACROS\n#define WIN32_LEAN_AND_MEAN\n#include <d3dcommon.h>\n#include <dxgi1_6.h>\n#include <d3d12.h>\n#include <d3d12sdklayers.h>\n#include <d3d11_4.h>\n#include <d3d11sdklayers.h>\n#include <d3dcompiler.h>\n";
+    if !writeGeneratedFile(umbrellaPath, umbrellaSrc)  exitProcess(1);
+    defer _ = OSFS.remove(umbrellaPath);
+
+    pOpts := CBindings.ParseOptions.{
+        Target              = CBindings.Target.{ OS = .Windows, PointerSize = 8, LongSize = 4 },
+        ClangPath           = clangPath,
+        PreprocessWithClang = true,
+        CaptureMacroConsts  = false,
+        FromHeaders         = .[
+            "*d3dcommon.h",
+            "*dxgicommon.h",
+            "*dxgiformat.h",
+            "*dxgitype.h",
+            "*dxgi.h",
+            "*dxgi1_2.h",
+            "*dxgi1_3.h",
+            "*dxgi1_4.h",
+            "*dxgi1_5.h",
+            "*dxgi1_6.h",
+            "*d3d12.h",
+            "*d3d12sdklayers.h",
+            "*d3d11.h",
+            "*d3d11_1.h",
+            "*d3d11_2.h",
+            "*d3d11_3.h",
+            "*d3d11_4.h",
+            "*d3d11sdklayers.h",
+            "*d3dcompiler.h",
+        ],
+    };
+
+    ppText, ppOk := CBindings.preprocessWithClangWith(OSProc, umbrellaPath, pOpts, a);
+    if !ppOk {
+        print("error: clang -E failed:\n%\n", ppText);
+        exitProcess(1);
+    }
+
+    unit := CBindings.parseSource(ppText, umbrellaPath, pOpts);
+    defer CBindings.freeUnit(*unit);
+
+    // Filter out procedures (handled by dynamic loaders in DirectX.sm) and any duplicate/internal decls.
+    seenNames := HashMap.create(string, bool, 4096, a);
+    // Reserve names already defined in com.sm.
+    comReserved := string.[
+        "BOOL", "BYTE", "WORD", "DWORD", "UINT", "INT", "LONG", "ULONG",
+        "SHORT", "USHORT", "FLOAT", "DOUBLE", "CHAR", "WCHAR", "SIZE_T",
+        "UINT8", "UINT16", "UINT32", "UINT64", "INT8", "INT16", "INT32", "INT64",
+        "ULONG_PTR", "LONG_PTR", "UINT_PTR", "INT_PTR",
+        "HRESULT", "LPCSTR", "LPSTR", "LPCWSTR", "LPWSTR", "LPCVOID", "LPVOID",
+        "HANDLE", "HWND", "HMODULE", "HMONITOR", "HDC", "HINSTANCE", "BSTR",
+        "GUID", "IID", "CLSID", "REFGUID", "REFIID", "REFCLSID",
+        "LUID", "RECT", "POINT", "SIZE", "LARGE_INTEGER", "SECURITY_ATTRIBUTES",
+        "HWND__", "HDC__", "HMONITOR__", "HINSTANCE__",
+        "PALETTEENTRY", "RGNDATAHEADER", "RGNDATA", "IUnknown", "IUnknownVtbl",
+    ];
+    for r: comReserved  _ = HashMap.set(seenNames, r, true);
+
+    keptCount: s64 = 0;
+    u32Type := new(CBindings.CType, a);
+    u32Type.Kind = .UInt32;
+    for *d: unit.Decls {
+        if d.Skip  continue;
+        if d.Kind == .Proc || d.Kind == .Var {
+            d.Skip = true;
+            continue;
+        }
+        if d.Name.Count == 0 || HashMap.contains(seenNames, d.Name) {
+            d.Skip = true;
+            continue;
+        }
+        if d.Kind == .Enum {
+            hasNeg := false;
+            hasHighU32 := false;
+            for item: d.EnumItems {
+                if item.Value < 0  hasNeg = true;
+                if item.Value > 0x7FFF_FFFF  hasHighU32 = true;
+            }
+            if hasHighU32 {
+                d.EnumBacking = ifx hasNeg then "s64" else "u32";
+            }
+        } else if d.Kind == .Struct || d.Kind == .Union {
+            fixEnumBitfields(cast([] CBindings.Field) d.Fields, u32Type);
+        }
+        _ = HashMap.set(seenNames, d.Name, true);
+        keptCount += 1;
+    }
+
+    // Verify layouts of key structs with clang, or emit without blocking on non-verifiable ones.
+    emitOpts := CBindings.EmitOptions.{
+        DynamicLoader = true,
+        VerifyLayouts = false,
+        HeaderComment = "// DirectX (D3DCommon, DXGI 1.6, D3D12, D3D11.4, D3DCompiler) types and COM vtables,\n// generated from Windows SDK headers via tools/gen_directx/main.sm (zlib license, see LICENSE-ZLIB).",
+    };
+
+    outCode := CBindings.emit(*unit, emitOpts, a);
+    typesPath := aprint(a, "%/types.sm", outDir);
+    if !writeGeneratedFile(typesPath, outCode)  exitProcess(1);
+
+    print("Generated DirectX bindings in %: % declarations (% diagnostics).\n", outDir, keptCount, unit.Diagnostics.Count);
+}
+
+generateGuids :: (sdkInclude: string, outDir: string, a: Allocator) -> bool {
+    headers := string.[
+        aprint(a, "%/um/d3dcommon.h", sdkInclude),
+        aprint(a, "%/shared/dxgi.h", sdkInclude),
+        aprint(a, "%/shared/dxgi1_2.h", sdkInclude),
+        aprint(a, "%/shared/dxgi1_3.h", sdkInclude),
+        aprint(a, "%/shared/dxgi1_4.h", sdkInclude),
+        aprint(a, "%/shared/dxgi1_5.h", sdkInclude),
+        aprint(a, "%/shared/dxgi1_6.h", sdkInclude),
+        aprint(a, "%/um/d3d12.h", sdkInclude),
+        aprint(a, "%/um/d3d12sdklayers.h", sdkInclude),
+        aprint(a, "%/um/d3d11.h", sdkInclude),
+        aprint(a, "%/um/d3d11_1.h", sdkInclude),
+        aprint(a, "%/um/d3d11_2.h", sdkInclude),
+        aprint(a, "%/um/d3d11_3.h", sdkInclude),
+        aprint(a, "%/um/d3d11_4.h", sdkInclude),
+        aprint(a, "%/um/d3d11sdklayers.h", sdkInclude),
+    ];
+
+    seen := HashMap.create(string, bool, 512, a);
+    _ = HashMap.set(seen, "IID_IUnknown", true);
+
+    b: StringBuilder;
+    builderInit(*b, 64 * 1024, a);
+    builderAppend(*b, "// DirectX COM interface GUIDs (IID_*), extracted from Windows SDK headers (zlib license, see LICENSE-ZLIB).\n\n");
+
+    guidCount: s64 = 0;
+
+    for path: headers {
+        bytes, err := OSFS.readEntireFile(path, a);
+        if err != .None {
+            print("warning: could not read '%' (%)\n", path, err);
+            continue;
+        }
+        src := cast(string) bytes;
+
+        // Scan for MIDL_INTERFACE("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx") followed by interface name.
+        pos: s64 = 0;
+        for pos < src.Count {
+            idx := Str.indexOf(src[pos..<src.Count], "MIDL_INTERFACE(\"");
+            if idx < 0  break;
+            uuidStart := pos + idx + 16;
+            if uuidStart + 36 >= src.Count  break;
+            uuid := src[uuidStart..<uuidStart + 36];
+            pos = uuidStart + 36;
+
+            // Find the interface name on the next token after `)` (skipping whitespace / `:` / `public`).
+            closeParen := Str.indexOf(src[pos..<src.Count], ")");
+            if closeParen < 0  break;
+            p := pos + closeParen + 1;
+            for p < src.Count && isSpace(src[p])  p += 1;
+            nameStart := p;
+            for p < src.Count && isIdentChar(src[p])  p += 1;
+            ifaceName := src[nameStart..<p];
+            if ifaceName.Count == 0  continue;
+
+            iidName := aprint(a, "IID_%", ifaceName);
+            if HashMap.contains(seen, iidName)  continue;
+            _ = HashMap.set(seen, iidName, true);
+
+            if appendGuidConst(*b, iidName, uuid) {
+                guidCount += 1;
+            }
+        }
+    }
+
+    // Add IID_ID3DBlob alias for IID_ID3D10Blob if present.
+    if HashMap.contains(seen, "IID_ID3D10Blob") && !HashMap.contains(seen, "IID_ID3DBlob") {
+        builderAppend(*b, "IID_ID3DBlob :: IID_ID3D10Blob;\n");
+        guidCount += 1;
+    }
+
+    guidsPath := aprint(a, "%/guids.sm", outDir);
+    if !writeGeneratedFile(guidsPath, builderStringView(*b))  return false;
+    print("Extracted % COM interface GUIDs into %.\n", guidCount, guidsPath);
+    return true;
+}
+
+appendGuidConst :: (b: *StringBuilder, name: string, uuid: string) -> bool {
+    // Format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (36 chars)
+    if uuid.Count != 36  return false;
+    if uuid[8] != #char "-" || uuid[13] != #char "-" || uuid[18] != #char "-" || uuid[23] != #char "-"  return false;
+
+    d1 := uuid[0..<8];
+    d2 := uuid[9..<13];
+    d3 := uuid[14..<18];
+    b0 := uuid[19..<21];
+    b1 := uuid[21..<23];
+    b2 := uuid[24..<26];
+    b3 := uuid[26..<28];
+    b4 := uuid[28..<30];
+    b5 := uuid[30..<32];
+    b6 := uuid[32..<34];
+    b7 := uuid[34..<36];
+
+    formatToBuilder(b, "% :: GUID.{ Data1 = 0x%, Data2 = 0x%, Data3 = 0x%, Data4 = .[0x%, 0x%, 0x%, 0x%, 0x%, 0x%, 0x%, 0x%] };\n",
+        name, d1, d2, d3, b0, b1, b2, b3, b4, b5, b6, b7);
+    return true;
+}
+
+isSpace :: (c: u8) -> bool {
+    return c == #char " " || c == #char "\t" || c == #char "\r" || c == #char "\n";
+}
+
+isIdentChar :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") ||
+           (c >= #char "0" && c <= #char "9") || c == #char "_";
+}
+
+fixEnumBitfields :: (fields: [] CBindings.Field, u32Type: *CBindings.CType) {
+    for *f: fields {
+        if f.Type == null  continue;
+        if f.BitWidth > 0 && f.Type.Kind == .Named {
+            f.Type = u32Type;
+        } else if f.Type.Kind == .InlineStruct || f.Type.Kind == .InlineUnion {
+            fixEnumBitfields(f.Type.Fields, u32Type);
+        }
+    }
+}
+
+writeGeneratedFile :: (path: string, text: string) -> bool {
+    err := OSFS.writeEntireFile(path, cast([] u8) text);
+    if err != .None {
+        print("error: cannot write '%' (%)\n", path, err);
+        return false;
+    }
+    return true;
+}

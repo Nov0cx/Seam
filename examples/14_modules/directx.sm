@@ -1,0 +1,86 @@
+// DirectX: DXGI adapter enumeration, D3D12 device creation, and HLSL shader compilation.
+//
+// Run: seam run examples/14_modules/directx.sm
+
+#import "Core";
+
+dx :: #import "DirectX";
+
+printWideASCII :: (wstr: *u16, maxLen: s64) {
+    buf: [256] u8;
+    n: s64 = 0;
+    for i: 0..<maxLen {
+        ch := wstr[i];
+        if ch == 0  break;
+        if n < buf.Count {
+            buf[n] = ifx ch < 128 then cast(u8) ch else #char "?";
+            n += 1;
+        }
+    }
+    print("%", cast(string) buf[0..<n]);
+}
+
+main :: () {
+    if !dx.loadDXGI() {
+        print("DXGI is not available on this platform.\n");
+        return;
+    }
+    defer dx.unloadDXGI();
+
+    factory: *dx.IDXGIFactory4 = null;
+    iidFactory := dx.IID_IDXGIFactory4;
+    hr := dx.CreateDXGIFactory1(*iidFactory, cast(**void) *factory);
+    if dx.FAILED(hr) || factory == null {
+        print("CreateDXGIFactory1 failed (HRESULT = %)\n", hr);
+        return;
+    }
+    defer dx.comSafeRelease(*factory);
+
+    print("DXGI Adapters:\n");
+    idx: u32 = 0;
+    for true {
+        adapter: *dx.IDXGIAdapter1 = null;
+        if dx.FAILED(factory.lpVtbl.EnumAdapters1(factory, idx, *adapter)) || adapter == null  break;
+        defer dx.comSafeRelease(*adapter);
+
+        desc: dx.DXGI_ADAPTER_DESC1;
+        if dx.SUCCEEDED(adapter.lpVtbl.GetDesc1(adapter, *desc)) {
+            print("  [%] ", idx);
+            printWideASCII(desc.Description.Data, 128);
+            vramMiB := desc.DedicatedVideoMemory / (1024 * 1024);
+            print(" (% MiB VRAM, vendor %, device %)\n", vramMiB, desc.VendorId, desc.DeviceId);
+        }
+        idx += 1;
+    }
+
+    if dx.loadD3D12() {
+        defer dx.unloadD3D12();
+        device: *dx.ID3D12Device = null;
+        iidDev := dx.IID_ID3D12Device;
+        hrDev := dx.D3D12CreateDevice(null, .D3D_FEATURE_LEVEL_11_0, *iidDev, cast(**void) *device);
+        if dx.SUCCEEDED(hrDev) && device != null {
+            defer dx.comSafeRelease(*device);
+            incSize := device.lpVtbl.GetDescriptorHandleIncrementSize(device, .D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            print("D3D12 device created (CBV/SRV/UAV descriptor increment = % bytes).\n", incSize);
+        }
+    }
+
+    if dx.loadD3DCompiler() {
+        defer dx.unloadD3DCompiler();
+        hlsl := "float4 vsMain(float3 pos : POSITION) : SV_POSITION { return float4(pos, 1.0); }\n";
+        code: *dx.ID3DBlob = null;
+        errs: *dx.ID3DBlob = null;
+        hrComp := dx.D3DCompile(
+            hlsl.Data, cast(u64) hlsl.Count,
+            "triangle.hlsl\0".Data, null, null,
+            "vsMain\0".Data, "vs_5_0\0".Data,
+            dx.D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+            *code, *errs
+        );
+        defer dx.comSafeRelease(*code);
+        defer dx.comSafeRelease(*errs);
+        if dx.SUCCEEDED(hrComp) && code != null {
+            print("Compiled HLSL vertex shader (% bytes DXBC).\n", code.lpVtbl.GetBufferSize(code));
+        }
+    }
+}

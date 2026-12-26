@@ -162,6 +162,8 @@ seam build examples/10_build/Build.sm - test
 | `network.sm` | TCP with the Net module, on the OS and in memory |
 | `window.sm` | Low-level OS window with event iteration and pixel blit |
 | `vulkan.sm` | Dynamic Vulkan 1.4 bindings, instance creation, and GPU enumeration |
+| `opengl.sm` | Dynamic OpenGL 4.6 bindings, procedure loading, and WGL context query |
+| `directx.sm` | Dynamic DirectX (DXGI, D3D12, D3DCompiler) bindings, adapter enumeration, and HLSL compilation |
 
 ## 15_programs
 

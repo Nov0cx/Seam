@@ -1,0 +1,422 @@
+// Generates Seam OpenGL 4.6 + ARB/KHR/EXT bindings in modules/OpenGL/ from Khronos gl.xml
+// (Apache 2.0 license, see LICENSE). Generated files in modules/OpenGL/ use the zlib license.
+//
+// Run from the repository root:
+//   seam run tools/gen_opengl/main.sm -- --gl-xml <path/to/gl.xml> --out modules/OpenGL
+
+#import "Core";
+Str     :: #import "Strings";
+XML     :: #import "XML";
+HashMap :: #import "HashMap"(impl = "SwissSWAR");
+OSFS    :: #import "FileSystem"(impl = "OS");
+OSProc  :: #import "Process"(impl = "OS");
+
+EnumDef :: struct {
+    Name:  string;
+    Value: string;
+}
+
+ParamDef :: struct {
+    Name:     string;
+    SeamType: string;
+}
+
+CmdDef :: struct {
+    Name:       string;
+    ReturnType: string;
+    Params:     [..] ParamDef;
+}
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, 8 * 1024 * 1024);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    glXmlPath := "gl.xml";
+    outDir    := "modules/OpenGL";
+
+    args := OSProc.arguments(a);
+    i: s64 = 1;
+    for i < args.Count {
+        arg := args[i];
+        if arg == "--gl-xml" && i + 1 < args.Count {
+            glXmlPath = args[i + 1];
+            i += 2;
+        } else if arg == "--out" && i + 1 < args.Count {
+            outDir = args[i + 1];
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    xmlBytes, fsErr := OSFS.readEntireFile(glXmlPath, a);
+    if fsErr != .None {
+        print("error: gl.xml not found at '%' (%)\n", glXmlPath, fsErr);
+        exitProcess(1);
+    }
+
+    doc, parseErr := XML.parse(cast(string) xmlBytes, allocator = a);
+    if parseErr.Kind != .None {
+        print("error: XML parse failed at %:%: %\n", parseErr.Line, parseErr.Column, parseErr.Message);
+        exitProcess(1);
+    }
+
+    _ = OSFS.makeDirectory(outDir);
+
+    if !generateOpenGL(doc.Root, outDir, a) {
+        exitProcess(1);
+    }
+}
+
+generateOpenGL :: (root: *XML.Node, outDir: string, a: Allocator) -> bool {
+    if root == null {
+        print("error: empty XML root\n");
+        return false;
+    }
+
+    // 1. Collect all enum definitions from <enums> blocks (namespace="GL" or empty).
+    enumMap := HashMap.create(string, string, 8192, a);
+
+    for enumsNode: XML.elements(root, "enums") {
+        ns := XML.attrOr(enumsNode, "namespace", "GL");
+        if ns != "GL"  continue;
+        for en: XML.elements(enumsNode, "enum") {
+            api := XML.attrOr(en, "api", "");
+            if api.Count > 0 && api != "gl"  continue;
+            name, hasName := XML.attr(en, "name");
+            val, hasVal := XML.attr(en, "value");
+            if !hasName || !hasVal  continue;
+            if !HashMap.contains(enumMap, name) {
+                HashMap.set(enumMap, name, val);
+            }
+        }
+    }
+
+    // 2. Collect all command definitions from <commands>.
+    cmdMap := HashMap.create(string, *CmdDef, 4096, a);
+
+    for cmdsNode: XML.elements(root, "commands") {
+        ns := XML.attrOr(cmdsNode, "namespace", "GL");
+        if ns != "GL"  continue;
+        for cmdNode: XML.elements(cmdsNode, "command") {
+            proto := XML.child(cmdNode, "proto");
+            if proto == null  continue;
+            cmdNameNode := XML.child(proto, "name");
+            if cmdNameNode == null  continue;
+            cmdName := Str.trimSpace(XML.innerText(cmdNameNode, a));
+            if cmdName.Count == 0  continue;
+
+            cmd := new(CmdDef, a);
+            cmd.Name = cmdName;
+            cmd.ReturnType = parseCDeclType(proto, a);
+            cmd.Params.Allocator = a;
+
+            paramIndex: s64 = 0;
+            for pNode: XML.elements(cmdNode, "param") {
+                pNameNode := XML.child(pNode, "name");
+                rawName := ifx pNameNode != null then Str.trimSpace(XML.innerText(pNameNode, a)) else aprint(a, "p%", paramIndex);
+                pName := sanitizeParamName(rawName, a);
+                pType := parseCDeclType(pNode, a);
+                arrayAdd(*cmd.Params, ParamDef.{ Name = pName, SeamType = pType });
+                paramIndex += 1;
+            }
+
+            if !HashMap.contains(cmdMap, cmdName) {
+                HashMap.set(cmdMap, cmdName, cmd);
+            }
+        }
+    }
+
+    // 3. Select required enums and commands from GL 1.0..4.6 features + ARB/KHR + key EXT extensions.
+    wantedEnums := HashMap.create(string, bool, 8192, a);
+    enumOrder: [..] string;
+    enumOrder.Allocator = a;
+
+    wantedCmds := HashMap.create(string, bool, 4096, a);
+    cmdOrder: [..] string;
+    cmdOrder.Allocator = a;
+
+    // Collect <feature api="gl"> (GL 1.0 through 4.6).
+    for feat: XML.elements(root, "feature") {
+        api := XML.attrOr(feat, "api", "");
+        if api != "gl"  continue;
+        collectRequireBlocks(feat, wantedEnums, *enumOrder, wantedCmds, *cmdOrder);
+    }
+
+    // Collect ARB, KHR, and widely-used EXT desktop GL extensions.
+    extsNode := XML.child(root, "extensions");
+    if extsNode != null {
+        for ext: XML.elements(extsNode, "extension") {
+            extName := XML.attrOr(ext, "name", "");
+            supported := XML.attrOr(ext, "supported", "");
+            if !supportsDesktopGL(supported)  continue;
+            if !wantExtension(extName)  continue;
+            collectRequireBlocks(ext, wantedEnums, *enumOrder, wantedCmds, *cmdOrder);
+        }
+    }
+
+    // 4. Emit constants.sm.
+    constBuf: StringBuilder;
+    builderInit(*constBuf, 256 * 1024, a);
+    builderAppend(*constBuf, "// OpenGL 4.6 + ARB/KHR/EXT constants, generated from Khronos gl.xml (zlib license, see LICENSE-ZLIB).\n\n");
+
+    constCount: s64 = 0;
+    for name: enumOrder {
+        val, ok := HashMap.get(enumMap, name);
+        if !ok  continue;
+        formatToBuilder(*constBuf, "% :: %;\n", name, formatGLConstValue(val, a));
+        constCount += 1;
+    }
+
+    constPath := aprint(a, "%/constants.sm", outDir);
+    if !writeGeneratedFile(constPath, builderStringView(*constBuf))  return false;
+
+    // 5. Emit commands.sm.
+    cmdBuf: StringBuilder;
+    builderInit(*cmdBuf, 512 * 1024, a);
+    builderAppend(*cmdBuf, "// OpenGL 4.6 + ARB/KHR/EXT command function pointers and loader, generated from Khronos gl.xml (zlib license, see LICENSE-ZLIB).\n\n");
+
+    validCmds: [..] *CmdDef;
+    validCmds.Allocator = a;
+
+    for name: cmdOrder {
+        cmd, ok := HashMap.get(cmdMap, name);
+        if !ok  continue;
+        arrayAdd(*validCmds, cmd);
+    }
+
+    // Function pointer typedefs.
+    for cmd: validCmds {
+        pfnName := makePfnName(cmd.Name, a);
+        formatToBuilder(*cmdBuf, "% :: #type (", pfnName);
+        for p, idx: cmd.Params {
+            if idx > 0  builderAppend(*cmdBuf, ", ");
+            formatToBuilder(*cmdBuf, "%: %", p.Name, p.SeamType);
+        }
+        builderAppend(*cmdBuf, ")");
+        if cmd.ReturnType.Count > 0 && cmd.ReturnType != "void" {
+            formatToBuilder(*cmdBuf, " -> %", cmd.ReturnType);
+        }
+        builderAppend(*cmdBuf, " #c_call;\n");
+    }
+
+    builderAppend(*cmdBuf, "\n// Global command function pointers populated by loadProcs.\n");
+    for cmd: validCmds {
+        pfnName := makePfnName(cmd.Name, a);
+        formatToBuilder(*cmdBuf, "%: %;\n", cmd.Name, pfnName);
+    }
+
+    // Loader taking a Seam proc callback.
+    builderAppend(*cmdBuf, "\n// Resolve all OpenGL command function pointers using a Seam loader callback.\n");
+    builderAppend(*cmdBuf, "loadProcs :: (getProc: (name: *u8) -> *void) {\n");
+    builderAppend(*cmdBuf, "    if getProc == null  return;\n");
+    for cmd: validCmds {
+        formatToBuilder(*cmdBuf, "    assignProc(*%, getProc(\"%\\0\".Data));\n", cmd.Name, cmd.Name);
+    }
+    builderAppend(*cmdBuf, "}\n");
+
+    // Loader taking a C calling convention callback (e.g. wglGetProcAddress, glXGetProcAddress, eglGetProcAddress).
+    builderAppend(*cmdBuf, "\n// Resolve all OpenGL command function pointers using a C loader callback.\n");
+    builderAppend(*cmdBuf, "loadProcsC :: (getProc: (name: *u8) -> *void #c_call) {\n");
+    builderAppend(*cmdBuf, "    if getProc == null  return;\n");
+    for cmd: validCmds {
+        formatToBuilder(*cmdBuf, "    assignProc(*%, getProc(\"%\\0\".Data));\n", cmd.Name, cmd.Name);
+    }
+    builderAppend(*cmdBuf, "}\n");
+
+    builderAppend(*cmdBuf, "\n#scope_file\nassignProc :: (dst: *$P, raw: *void) #force_inline {\n    dst.* = (cast(*P) *raw).*;\n}\n");
+
+    cmdPath := aprint(a, "%/commands.sm", outDir);
+    if !writeGeneratedFile(cmdPath, builderStringView(*cmdBuf))  return false;
+
+    print("Generated OpenGL bindings in %: % constants, % commands.\n", outDir, constCount, validCmds.Count);
+    return true;
+}
+
+collectRequireBlocks :: (parent: *XML.Node, wantedEnums: *HashMap.Map(string, bool), enumOrder: *[..] string, wantedCmds: *HashMap.Map(string, bool), cmdOrder: *[..] string) {
+    for req: XML.elements(parent, "require") {
+        api := XML.attrOr(req, "api", "");
+        if api.Count > 0 && api != "gl"  continue;
+        for ch: XML.elements(req) {
+            if ch.Name == "enum" {
+                name, ok := XML.attr(ch, "name");
+                if ok {
+                    _, seen := HashMap.get(wantedEnums, name);
+                    if !seen {
+                        HashMap.set(wantedEnums, name, true);
+                        arrayAdd(enumOrder, name);
+                    }
+                }
+            } else if ch.Name == "command" {
+                name, ok := XML.attr(ch, "name");
+                if ok {
+                    _, seen := HashMap.get(wantedCmds, name);
+                    if !seen {
+                        HashMap.set(wantedCmds, name, true);
+                        arrayAdd(cmdOrder, name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+supportsDesktopGL :: (supported: string) -> bool {
+    if supported.Count == 0  return false;
+    for part: Str.split(supported, "|") {
+        if part == "gl" || part == "glcore"  return true;
+    }
+    return false;
+}
+
+wantExtension :: (name: string) -> bool {
+    if Str.startsWith(name, "GL_ARB_")  return true;
+    if Str.startsWith(name, "GL_KHR_")  return true;
+    if name == "GL_EXT_texture_filter_anisotropic"  return true;
+    if name == "GL_EXT_texture_compression_s3tc"    return true;
+    if name == "GL_EXT_texture_sRGB"                return true;
+    if name == "GL_EXT_texture_sRGB_decode"         return true;
+    if name == "GL_EXT_debug_label"                 return true;
+    if name == "GL_EXT_debug_marker"                return true;
+    if name == "GL_EXT_memory_object"               return true;
+    if name == "GL_EXT_memory_object_fd"            return true;
+    if name == "GL_EXT_memory_object_win32"         return true;
+    if name == "GL_EXT_semaphore"                   return true;
+    if name == "GL_EXT_semaphore_fd"                return true;
+    if name == "GL_EXT_semaphore_win32"             return true;
+    return false;
+}
+
+// Parse the C type of a <proto> or <param> element into a Seam type string.
+parseCDeclType :: (node: *XML.Node, a: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 64, a);
+    for ch: XML.children(node) {
+        if ch.Kind == .Element && ch.Name == "name"  break;
+        if ch.Kind == .Text || ch.Kind == .CDATA {
+            builderAppend(*b, ch.Value);
+        } else if ch.Kind == .Element && ch.Name == "ptype" {
+            builderAppend(*b, XML.innerText(ch, a));
+        }
+    }
+    raw := Str.trimSpace(builderStringView(*b));
+
+    // Count pointer stars and strip C qualifiers (const, struct, unsigned, etc.).
+    stars: s64 = 0;
+    baseBuf: StringBuilder;
+    builderInit(*baseBuf, 64, a);
+
+    i: s64 = 0;
+    for i < raw.Count {
+        c := raw[i];
+        if c == #char "*" {
+            stars += 1;
+            i += 1;
+            continue;
+        }
+        if isIdentStart(c) {
+            start := i;
+            for i < raw.Count && isIdentChar(raw[i])  i += 1;
+            tok := raw[start..<i];
+            if tok == "const" || tok == "struct" || tok == "volatile" || tok == "restrict" {
+                continue;
+            }
+            if baseBuf.Buffer.Count > 0  builderAppend(*baseBuf, " ");
+            builderAppend(*baseBuf, tok);
+            continue;
+        }
+        i += 1;
+    }
+
+    base := mapCBaseType(builderStringView(*baseBuf));
+
+    out: StringBuilder;
+    builderInit(*out, 32, a);
+    for _: 0..<stars {
+        builderAppend(*out, "*");
+    }
+    builderAppend(*out, base);
+    return builderStringView(*out);
+}
+
+mapCBaseType :: (cType: string) -> string {
+    if cType == "void" || cType == "GLvoid"  return "void";
+    if cType == "char"                       return "u8";
+    if cType == "signed char"                return "s8";
+    if cType == "unsigned char"              return "u8";
+    if cType == "short"                      return "s16";
+    if cType == "unsigned short"             return "u16";
+    if cType == "int"                        return "s32";
+    if cType == "unsigned int"               return "u32";
+    if cType == "float"                      return "f32";
+    if cType == "double"                     return "f64";
+    if cType == "_cl_context"                return "cl_context";
+    if cType == "_cl_event"                  return "cl_event";
+    return cType;
+}
+
+formatGLConstValue :: (val: string, a: Allocator) -> string {
+    // Strip trailing C suffixes like u, ul, ull if any.
+    s := Str.trimSpace(val);
+    for s.Count > 1 {
+        last := s[s.Count - 1];
+        if last == #char "u" || last == #char "U" || last == #char "l" || last == #char "L" {
+            s = s[0..<s.Count - 1];
+        } else {
+            break;
+        }
+    }
+    // Values > 32-bit unsigned hex (e.g. 0xFFFFFFFFFFFFFFFF) stay valid untyped/u64 literals in Seam.
+    return Str.clone(s, a);
+}
+
+makePfnName :: (cmdName: string, a: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, cmdName.Count + 8, a);
+    builderAppend(*b, "PFN");
+    for i: 0..<cmdName.Count {
+        c := cmdName[i];
+        if c >= #char "a" && c <= #char "z"  c -= 32;
+        builderAppendByte(*b, c);
+    }
+    builderAppend(*b, "PROC");
+    return builderStringView(*b);
+}
+
+sanitizeParamName :: (name: string, a: Allocator) -> string {
+    if name == "type" || name == "in" || name == "out" || name == "string" ||
+       name == "context" || name == "cast" || name == "struct" || name == "enum" ||
+       name == "union" || name == "for" || name == "if" || name == "else" ||
+       name == "return" || name == "defer" || name == "switch" || name == "case" ||
+       name == "break" || name == "continue" || name == "null" || name == "true" ||
+       name == "false" || name == "using" || name == "operator" || name == "move" ||
+       name == "sizeOf" || name == "alignOf" || name == "offsetOf" || name == "typeOf" ||
+       name == "typeInfo" || name == "or_return" || name == "or_else" || name == "or_break" ||
+       name == "errdefer" || name == "push_context" || name == "ifx" || name == "then" ||
+       name == "distinct" || name == "enum_flags" || name == "asm" || name == "it" ||
+       name == "itIndex" || name == "void" || name == "bool" || name == "s8" ||
+       name == "s16" || name == "s32" || name == "s64" || name == "u8" ||
+       name == "u16" || name == "u32" || name == "u64" || name == "f32" || name == "f64" {
+        return aprint(a, "%_", name);
+    }
+    return name;
+}
+
+isIdentStart :: (c: u8) -> bool {
+    return (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || c == #char "_";
+}
+
+isIdentChar :: (c: u8) -> bool {
+    return isIdentStart(c) || (c >= #char "0" && c <= #char "9");
+}
+
+writeGeneratedFile :: (path: string, text: string) -> bool {
+    err := OSFS.writeEntireFile(path, cast([] u8) text);
+    if err != .None {
+        print("error: cannot write '%' (%)\n", path, err);
+        return false;
+    }
+    return true;
+}
