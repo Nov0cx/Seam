@@ -83,7 +83,7 @@ HEADER_SIZE :: 32;
 // a stack frame.
 SlowPath :: enum u8 {
     Null;
-    StringWrite;
+    ReadOnlyWrite;
     DivZero;
     Copy;     // Copy, LoadAgg and StoreAgg of a size other than 16
     LoadAgg;
@@ -101,8 +101,8 @@ ProcKind :: enum u8 {
 Machine :: struct #no_copy {
     // The fields that the handlers use come first, so they are in few cache lines.
     Budget:       s64; // the safepoints left before the step limit
-    StringsStart: u64; // the bytes of Strings, which the program cannot write
-    StringsEnd:   u64;
+    ReadOnlyStart: u64; // Strings and Constants, which the program cannot write
+    ReadOnlyEnd:   u64;
     Top:          s64; // the stack top: an offset in Stack
     Depth:        s64;
     MaxDepth:     s64;
@@ -118,10 +118,13 @@ Machine :: struct #no_copy {
     // depend on the OS.
     Memory:       VirtualArena;
     Strings:      VirtualArena; // the string constants in the order of Prog.StringAddrs
-    Globals:      VirtualArena; // the globals in the order of Prog.GlobalAddrs
+    Constants:    VirtualArena; // the read-only globals, in index order
+    Globals:      VirtualArena; // the other globals, in index order
     Data:         VirtualArena; // the allocations of the run
     Initial:      VirtualArena; // the initial bytes of Globals
-    StringOrder:  [..] s64;     // the string constants that have bytes, in address order
+    StringOrder:   [..] s64;    // the string constants that have bytes, in address order
+    ConstantOrder: [..] s64;    // the globals in Constants, in address order
+    GlobalOrder:   [..] s64;    // the globals in Globals, in address order
     TempUsed:     s64; // the simulated mark of Memory.tempProc, tempMark and tempRewind
     Kinds:        [..] u8;     // by IR.ProcRef: ProcKind
     ForeignFns:   [..] *void;  // by IR.ProcRef: the resolved C function
@@ -145,14 +148,17 @@ init :: (vm: *Machine, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuil
     vm.ForeignNames.Allocator = a;
     vm.TailArgs.Allocator     = a;
     vm.StringOrder.Allocator  = a;
+    vm.ConstantOrder.Allocator = a;
+    vm.GlobalOrder.Allocator  = a;
     initHandlers(vm);
     vm.Prog.Handlers = *vm.Handlers[0];
-    if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Memory, STRINGS_RESERVE + 2 * GLOBALS_RESERVE + DATA_RESERVE) {
+    if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Memory, STRINGS_RESERVE + 3 * GLOBALS_RESERVE + DATA_RESERVE) {
         Diag.error(diags, m.File, .{}, "out of memory");
         return false;
     }
     at: s64 = 0;
     vm.Strings = part(*vm.Memory, *at, STRINGS_RESERVE);
+    vm.Constants = part(*vm.Memory, *at, GLOBALS_RESERVE);
     vm.Globals = part(*vm.Memory, *at, GLOBALS_RESERVE);
     vm.Data    = part(*vm.Memory, *at, DATA_RESERVE);
     vm.Initial = part(*vm.Memory, *at, GLOBALS_RESERVE);
@@ -194,13 +200,13 @@ destroy :: (vm: *Machine) {
     if vm == null  return;
     virtualArenaRelease(*vm.Stack);
     virtualArenaRelease(*vm.Memory);
-    zeroBytes(cast(*u8) *vm.Strings, 4 * sizeOf(VirtualArena));
+    zeroBytes(cast(*u8) *vm.Strings, 5 * sizeOf(VirtualArena));
     destroy(*vm.Prog);
 }
 
 // The bytes of globals, strings and allocations.
 memoryUsed :: (vm: *Machine) -> s64 {
-    return vm.Data.Used + vm.Globals.Used + vm.Strings.Used;
+    return vm.Data.Used + vm.Globals.Used + vm.Constants.Used + vm.Strings.Used;
 }
 
 // The most bytes of memory and stack that the run used.
@@ -292,18 +298,19 @@ regionOf :: (vm: *Machine, addr: u64, size: s64) -> Region {
         if end <= cast(u64) vm.Data.Base + cast(u64) vm.Data.Used  return .{ Kind = .Data };
         return .{};
     }
-    if inArena(*vm.Globals, addr, addr + 1) {
-        // The globals are in index order: the last one at or before addr.
-        addrs := vm.Prog.GlobalAddrs;
+    isConstant := inArena(*vm.Constants, addr, addr + 1);
+    if isConstant || inArena(*vm.Globals, addr, addr + 1) {
+        // The last global at or before addr.
+        order := ifx isConstant then vm.ConstantOrder else vm.GlobalOrder;
         lo: s64 = 0;
-        hi := addrs.Count;
+        hi := order.Count;
         for lo < hi {
             mid := (lo + hi) / 2;
-            if addrs[mid] <= addr  lo = mid + 1;
-            else                   hi = mid;
+            if vm.Prog.GlobalAddrs[order[mid]] <= addr  lo = mid + 1;
+            else                                        hi = mid;
         }
-        i := lo - 1;
-        g := addrs[i];
+        i := order[lo - 1];
+        g := vm.Prog.GlobalAddrs[i];
         gEnd := g + cast(u64) Math.max(vm.M.Globals[i].Type.Size, cast(s64) 1);
         if addr < gEnd && end <= gEnd  return .{ Kind = .Global, Index = i, Base = g };
         return .{};
@@ -481,9 +488,9 @@ inArena :: (va: *VirtualArena, addr: u64, end: u64) -> bool {
     return va.Base != null && addr >= base && end <= base + cast(u64) va.Used;
 }
 
-// Write a value to read-only string memory: an error.
-stringWrite :: (vm: *Machine, addr: u64, size: s64) -> bool #force_inline {
-    return addr < vm.StringsEnd && addr + cast(u64) size > vm.StringsStart;
+// A write to Strings or Constants: an error.
+readOnlyWrite :: (vm: *Machine, addr: u64, size: s64) -> bool #force_inline {
+    return addr < vm.ReadOnlyEnd && addr + cast(u64) size > vm.ReadOnlyStart;
 }
 
 // Gives memory to the strings and globals of the module that have none, and records the initial
@@ -505,20 +512,20 @@ addModuleItems :: (vm: *Machine) -> bool {
         arrayAdd(*prog.StringAddrs, cast(u64) p);
         arrayAdd(*vm.StringOrder, i);
     }
-    if vm.Strings.Used > 0 {
-        vm.StringsStart = cast(u64) vm.Strings.Base;
-        vm.StringsEnd   = cast(u64) vm.Strings.Base + cast(u64) vm.Strings.Used;
-    }
 
     // All new globals first, so an initializer can point to a later global.
     first := prog.GlobalAddrs.Count;
     start := vm.Globals.Used;
     for i: first..<m.Globals.Count {
         g := m.Globals[i];
-        p := virtualArenaPush(*vm.Globals, Math.max(g.Type.Size, cast(s64) 1), Math.max(g.Type.Align, cast(s64) 1));
+        arena := ifx g.ReadOnly then *vm.Constants else *vm.Globals;
+        p := virtualArenaPush(arena, Math.max(g.Type.Size, cast(s64) 1), Math.max(g.Type.Align, cast(s64) 1));
         if p == null  return outOfMemory(vm);
         arrayAdd(*prog.GlobalAddrs, cast(u64) p);
+        arrayAdd(ifx g.ReadOnly then *vm.ConstantOrder else *vm.GlobalOrder, i);
     }
+    vm.ReadOnlyStart = cast(u64) vm.Strings.Base;
+    vm.ReadOnlyEnd   = ifx vm.Constants.Used > 0 then cast(u64) vm.Constants.Base + cast(u64) vm.Constants.Used else cast(u64) vm.Strings.Base + cast(u64) vm.Strings.Used;
     for i: first..<m.Globals.Count {
         g := m.Globals[i];
         addr := cast(*u8) prog.GlobalAddrs[i];
@@ -684,7 +691,7 @@ checkBytes :: (vm: *Machine, f: *u8, ip: *u32, to: u64, size: s64) -> bool {
     if #unlikely size < 0   return trap(vm, f, ip, "copy or zero of a negative size %", size);
     if #unlikely size == 0  return true;
     if #unlikely to == 0    return trap(vm, f, ip, "null pointer dereference");
-    if #unlikely stringWrite(vm, to, size)  return trap(vm, f, ip, "write to read-only string memory");
+    if #unlikely readOnlyWrite(vm, to, size)  return trap(vm, f, ip, "write to read-only memory");
     return true;
 }
 
@@ -837,7 +844,7 @@ atomicRMW :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     aop   := cast(IR.AtomicOp) (info & 0xFF);
     class := (info >> 8) & 0xFF;
     size  := cast(s64) (info >> 16);
-    if #unlikely stringWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only string memory");
+    if #unlikely readOnlyWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only memory");
     mask := maskFor(size);
     old: u64 = 0;
     copyBytes(*old, cast(*u8) a, size);
@@ -851,7 +858,7 @@ atomicCmpxchg :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     a := rd(f, ip[3]);
     if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
     size := cast(s64) ip[6];
-    if #unlikely stringWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only string memory");
+    if #unlikely readOnlyWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only memory");
     old: u64 = 0;
     copyBytes(*old, cast(*u8) a, size);
     swapped := old == rd(f, ip[4]) & maskFor(size);

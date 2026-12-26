@@ -421,6 +421,7 @@ Lowerer :: struct {
     Defers:          [..] DeferEntry; // the deferred statements of all open scopes, in order
     Loops:           [..] Loop;
     NoBoundsCheck:   bool;
+    InConstant:      bool;  // lowers the value of a constant: its data is read-only
     Inserted:        s64; // > 0 in the code of an #insert: instructions keep the span of the #insert
     InlineStack:     [..] *Ast.ProcLit;
     InlineFrames:    [..] InlineFrame;
@@ -587,13 +588,13 @@ twoArgs :: (a: IR.Value, b: IR.Value) -> [] IR.Value {
     return args;
 }
 
-// The global of a constant whose value is #run data.
+// The global of a constant whose value is #run data. The memory that it points to can be written.
 runDataGlobal :: (l: *Lowerer, data: *Check.RunData) -> IR.Global {
     lockShared(l);
     defer unlockShared(l);
     g, ok := HM.get(l.RunRoots, data);
     if ok  return g;
-    g = IR.addGlobal(l.M, .{ Name = "run_data", Type = data.Blocks[0].Type });
+    g = IR.addGlobal(l.M, .{ Name = "run_data", ReadOnly = true, Type = data.Blocks[0].Type });
     HM.set(l.RunRoots, data, g);
     setRunRoot(l, data, g);
     return g;
@@ -731,7 +732,7 @@ globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
         gname = aprint(l.M.Alloc, "%.%", sanitizeSymbol(e.Module.Name), e.Name);
     }
     // Registered before the initializer, which can use the address of the global.
-    g := IR.addGlobal(l.M, .{ Name = gname, Type = e.Type, ThreadLocal = e.ThreadLocal, File = e.File, Span = e.Span });
+    g := IR.addGlobal(l.M, .{ Name = gname, ReadOnly = e.Aggregate, Type = e.Type, ThreadLocal = e.ThreadLocal, File = e.File, Span = e.Span });
     HM.set(l.Globals, e, g);
 
     if e.Run != null {
@@ -742,11 +743,14 @@ globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
     }
     value: IR.Value;
     d := e.Decl;
+    savedInConstant := l.InConstant;
+    l.InConstant = e.Aggregate;
     if e.Index < d.Values.Count {
         value = lowerConstExpr(l, d.Values[e.Index], e.Type);
     } else if Types.hasDefaultInit(e.Type) {
         value = lowerConstDefault(l, e.Type);
     }
+    l.InConstant = savedInConstant;
     l.M.Globals[cast(s64) g].Value = value;
     unlockShared(l);
     if l.LGlobals != null  HM.set(l.LGlobals, e, g);

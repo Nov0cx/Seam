@@ -982,7 +982,7 @@ checkIndexInner :: (c: *Checker, idx: *Ast.Index, wantAddr: bool) -> Operand {
         return .{ Mode = resMode, Type = u.Elem };
     }
     if u.Kind == .Slice || u.Kind == .DynamicArray {
-        return .{ Mode = .Var, Type = u.Elem };
+        return .{ Mode = ifx isConstantView(c, idx.Expr) then .Value else .Var, Type = u.Elem };
     }
     if u.Kind == .String || u.Kind == .UntypedString {
         return .{ Mode = .Value, Type = Types.tU8 };
@@ -2335,6 +2335,55 @@ checkChar :: (c: *Checker, d: *Ast.Directive) -> Operand {
         return invalidOp();
     }
     return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constInt(Types.s128FromU64(cp)) };
+}
+
+// The expression n is an array constant, or a part of a constant.
+isConstantStorage :: (c: *Checker, n: *Ast.Node) -> bool {
+    u := unwrapParens(n);
+    if u == null  return false;
+    if u.Kind == .Ident {
+        e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) u);
+        return ok && isConstantEntity(e);
+    }
+    if u.Kind == .Selector {
+        sel := cast(*Ast.Selector) u;
+        e, ok := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, sel);
+        if ok  return isConstantEntity(e);
+        kind := underlyingKind(c, sel.Expr);
+        return (kind == .Struct || kind == .Union) && isConstantStorage(c, sel.Expr);
+    }
+    if u.Kind == .Index {
+        idx := cast(*Ast.Index) u;
+        if underlyingKind(c, u) == .Slice  return false;
+        return ifx underlyingKind(c, idx.Expr) == .Array then isConstantStorage(c, idx.Expr) else isConstantView(c, idx.Expr);
+    }
+    return false;
+}
+
+isConstantEntity :: (e: *Entity) -> bool {
+    return e != null && (e.Kind == .Const || e.PluginModule != null) && e.Type != null && Types.underlying(e.Type).Kind != .Slice;
+}
+
+// The expression n is a slice of an array constant: 'ARR[lo..<hi]' or 'cast([] T) ARR'.
+isConstantView :: (c: *Checker, n: *Ast.Node) -> bool {
+    u := unwrapParens(n);
+    if u == null || (u.Kind != .Index && u.Kind != .Cast) || underlyingKind(c, u) != .Slice  return false;
+    base: *Ast.Node;
+    if u.Kind == .Cast {
+        base = (cast(*Ast.Cast) u).Expr;
+    } else {
+        idx := cast(*Ast.Index) u;
+        if idx.Index == null || idx.Index.Kind != .Binary  return false;
+        op := (cast(*Ast.Binary) idx.Index).Op;
+        if op != .DotDotLt && op != .DotDotEq && op != .DotDot  return false;
+        base = idx.Expr;
+    }
+    return ifx underlyingKind(c, base) == .Array then isConstantStorage(c, base) else isConstantView(c, base);
+}
+
+underlyingKind :: (c: *Checker, n: *Ast.Node) -> Types.Kind {
+    t, ok := nodeType(c, n);
+    return ifx ok && t != null then Types.underlying(t).Kind else Types.Kind.Invalid;
 }
 
 immutableStringReason :: (c: *Checker, n: *Ast.Node) -> string, bool {
