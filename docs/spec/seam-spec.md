@@ -162,7 +162,7 @@ Modules inside `modules/Prelude/` (`Memory`, `Rand`) are loaded automatically in
 ### Composite Types
 
 - **Structs:** `Point :: struct { X: f32 = 0.0; Y: f32 = 0.0; }`. Standard C field alignment and padding. Structs are nominal.
-- **`#no_copy` structs:** `Handle :: struct #no_copy { Fd: s32; }`. Implicit copies (assignment, pass-by-value, return) are compile errors. Moving requires `move(x)`, which transfers the value and zeroes `x`. Passing by pointer (`*Handle`) is unrestricted.
+- **`#no_copy` structs:** `Handle :: struct #no_copy { Fd: s32; }`. Implicit copies (assignment, pass-by-value, return) are compile errors. Moving requires `move(x)`, which transfers the value and zeroes `x`. Passing by pointer (`*Handle`) is unrestricted. An array converts to a slice without `move`, because the slice is a view.
 - **Unions:** `Value :: union { I: s64; F: f64; }`. All members start at offset 0; size is the largest member rounded to maximum alignment.
 - **Enums:** `Color :: enum u8 { Red; Green; Blue; }`. Backing type defaults to `s64`. Values increment from 0 unless explicitly assigned (`Red :: 1;`).
 - **`enum_flags`:** `Flags :: enum_flags u8 { Read; Write; Exec; }`. Values are powers of two (`1 << 0`, `1 << 1`, ...). Supports bitwise `|`, `&`, `^`, `~`.
@@ -179,7 +179,7 @@ Every variable without an explicit initializer is zero-initialized (including pa
 
 ### Strings
 
-`string` is immutable. Indexing `s[i]` returns a `u8` value. Assigning to `s[i]`, `s.Data`, or `s.Count`, or taking their address, is a compile error. String literals reside in read-only memory. Slicing `s[lo..<hi]` returns a `string`. At low-level boundaries, `cast(string) bytes` converts `[] u8` or `[..] u8` to `string` without copying, and `cast([] u8) s` views the bytes of `s`.
+`string` is immutable. Indexing `s[i]` returns a `u8` value. Assigning to `s[i]`, `s.Data`, or `s.Count`, or taking their address, is a compile error, and so is `for * s`. String literals reside in read-only memory. Slicing `s[lo..<hi]` returns a `string`. At low-level boundaries, `cast(string) bytes` converts `[] u8` or `[..] u8` to `string` without copying, and `cast([] u8) s` views the bytes of `s`.
 
 ### C Layout and Bitfields
 
@@ -240,7 +240,7 @@ Binary operators are left-associative.
 
 Indexing an array, slice, or string checks `0 <= i && i < count` at runtime in debug builds and the interpreter, trapping on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks on a procedure, block, or statement in all modes.
 
-On a pointer `p: *T`, `p[i]` is `(p + i).*` and `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed.
+On a pointer `p: *T`, `p[i]` is `(p + i).*` and `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed. A pointer can point outside its array, before the first or after the last element; only a load or store through it must be inside.
 
 On a fixed array `[N] T`, `a.Count` is a compile-time constant `N` if `a` has no side effects; otherwise `a` is evaluated and `a.Count` yields `N` as `s64`.
 
@@ -904,6 +904,7 @@ Let `nocopy(τ)` hold if `τ` is a `#no_copy` struct or a struct/array/union tra
 - `e` may be used as a value only if `e` is a fresh rvalue (compound literal, call result, or `move(x)` where `x` is an addressable lvalue).
 - Copying an lvalue `x` (assignment, parameter passing by value, `return x`) without `move(x)` is a compile error.
 - Taking `*x` or reading/writing fields through `*τ` does not copy `τ` and is always permitted.
+- Converting `x: [N] τ` to `[] τ` does not copy `τ` and is always permitted.
 
 #### `#scope_file` Export Rule
 
