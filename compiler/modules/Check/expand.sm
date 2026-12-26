@@ -205,6 +205,7 @@ ExitTargets :: struct {
     Loop:     *Ast.For;   // null: outside of a loop
     KeepLoop: bool;       // the loop around the #insert, not Loop
     Break:    *BreakReplacement;
+    InProc:   bool;       // the code is written in a procedure, not in a macro
 }
 
 // The code of 'break = code' in an #insert.
@@ -224,17 +225,19 @@ enterExits :: (c: *Checker, n: *Ast.Node) -> ExitTargets {
     if isAncestorExpansion(c.Expansion, exits.Return)  c.ReturnExpansion = exits.Return;
     if !exits.KeepLoop  setCurrentLoop(c, exits.Loop);
     c.BreakReplacement = exits.Break;
+    c.InProcCode       = exits.InProc;
     return saved;
 }
 
 currentExits :: (c: *Checker) -> ExitTargets {
-    return .{ Return = c.ReturnExpansion, Loop = currentLoop(c), Break = c.BreakReplacement };
+    return .{ Return = c.ReturnExpansion, Loop = currentLoop(c), Break = c.BreakReplacement, InProc = c.InProcCode };
 }
 
 restoreExits :: (c: *Checker, saved: ExitTargets) {
     c.ReturnExpansion = saved.Return;
     setCurrentLoop(c, saved.Loop);
     c.BreakReplacement = saved.Break;
+    c.InProcCode       = saved.InProc;
 }
 
 currentLoop :: (c: *Checker) -> *Ast.For {
@@ -434,6 +437,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     savedLoops     := c.LoopDepth;
     savedLoop      := c.CurrentLoop;
     savedBreak     := c.BreakReplacement;
+    savedInProc    := c.InProcCode;
     savedOrigin    := pushOrigin(c, .Macro, c.File, v.Span, exp.Name);
     expOrigin      := c.Origin;
     c.Expansion       = exp;
@@ -441,6 +445,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     c.LoopDepth       = 0;
     c.CurrentLoop     = null;
     c.BreakReplacement = null;
+    c.InProcCode       = false;
 
     errors := c.Diags.ErrorCount;
     checkStmtList(c, exp.Body);
@@ -450,6 +455,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     c.LoopDepth       = savedLoops;
     c.CurrentLoop     = savedLoop;
     c.BreakReplacement = savedBreak;
+    c.InProcCode       = savedInProc;
     c.Origin          = savedOrigin;
 
     if c.Yielded  return invalidOp();
@@ -529,7 +535,7 @@ calleeName :: (n: *Ast.Node) -> string {
 // `defer and `return in the body of a macro.
 checkBacktickStmt :: (c: *Checker, v: *Ast.BacktickStmt) {
     exp := c.Expansion;
-    if exp == null {
+    if exp == null || c.InProcCode {
         checkError(c, v.Span, "a backtick statement is only allowed in the body of an #expand procedure");
         return;
     }

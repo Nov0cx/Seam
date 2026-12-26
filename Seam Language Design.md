@@ -1577,7 +1577,7 @@ readOrReturn :: (path: string) #expand {
 | Expansion | Each call of an `#expand` procedure puts a copy of its body at the call. The copy is type checked there, so polymorphic and instance parameters are bound for each call |
 | Parameters | A parameter that is not `Code` or `TypedCode` is evaluated once, in order, at the call, as for a procedure. A `Code` parameter gets the argument as code, not evaluated: its names resolve at the call. In the body it is a constant, so `#insert body` and `#run f(body)` can use it |
 | Hygiene | A name without backtick in the body resolves in the scope of the macro declaration. A declaration without backtick is local to the expansion |
-| Backtick | `` `name `` resolves in the caller's scope. `` `name := v `` declares `name` in the caller's scope. A backtick outside an `#expand` body is an error |
+| Backtick | `` `name `` resolves in the caller's scope. `` `name := v `` declares `name` in the caller's scope. A backtick outside an `#expand` body is an error. This includes a backtick statement in a `Code` block that is written in a procedure |
 | Results | A macro with results is an expression. `return x` leaves the macro with the value `x` |
 | `` `return `` | Returns from the caller, with the result types of the caller. When the caller is a macro, it leaves that macro. The deferred statements of the macro and of the caller run |
 | `` `defer `` | Runs when the caller's scope ends, not when the macro ends. It must be a statement of the macro body, not inside a block or a branch. It runs only when the macro reached it: not after a `return` of the macro before it, and not when the macro call is in an operand that did not run, as in `c && m()`, `ifx c then m() else x` or `f() or_else m()` |
