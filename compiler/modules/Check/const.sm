@@ -2,6 +2,7 @@
 // (Apache 2.0 license, see LICENSE).
 
 // Parses an integer literal token (decimal, 0x hex, 0b binary, 0o octal, with '_' separators).
+// false when the value does not fit in 128 bits.
 parseIntLit :: (text: string) -> Types.S128, bool {
     if text.Count == 0  return .{}, false;
     base: u64 = 10;
@@ -21,6 +22,7 @@ parseIntLit :: (text: string) -> Types.S128, bool {
     }
     val: Types.S128;
     base128 := Types.s128FromU64(base);
+    maxHi := 0x7FFF_FFFF_FFFF_FFFF / cast(s64) base;
     hasDigit := false;
     for i < text.Count {
         ch := text[i];
@@ -38,8 +40,9 @@ parseIntLit :: (text: string) -> Types.S128, bool {
         }
         if digit >= base  return .{}, false;
         hasDigit = true;
+        // Up to maxHi the next value is below 2^128, so an overflow sets the sign.
+        if val.Hi > maxHi  return .{}, false;
         next := Types.s128Add(Types.s128Mul(val, base128), Types.s128FromU64(digit));
-        // Overflow past positive 128-bit signed range.
         if Types.s128IsNeg(next)  return .{}, false;
         val = next;
     }
@@ -121,6 +124,28 @@ intText :: (v: Types.S128) -> string {
     return builderStringView(*b);
 }
 
+// Rounds the constant float x at node n to the precision of t. Reports a finite value that does not fit.
+roundConstFloat :: (c: *Checker, x: *Operand, t: *Types.Type, n: *Ast.Node) -> bool {
+    if x.Mode != .Const || x.Value.Kind != .Float  return true;
+    v := Types.roundToType(x.Value.FloatVal, t);
+    if Types.isFinite(x.Value.FloatVal) && !Types.isFinite(v) {
+        checkError(c, n.Span, "the constant % does not fit in %", floatText(x.Value.FloatVal), typeName(t));
+        return false;
+    }
+    x.Value.FloatVal = v;
+    // An overload trial can have recorded the value in another precision.
+    HM.set(c.Out.Values, n, x.Value);
+    return true;
+}
+
+// The shortest text that parses back to v in the precision of t. An untyped float has the precision of f64.
+floatText :: (v: f64, t: *Types.Type = Types.tF64, allocator: Allocator = TEMP) -> string {
+    buffer: [Strings.FLOAT_TEXT_MAX] u8;
+    isF32 := Types.underlying(t).Kind == .Float && Types.underlying(t).Size == 4;
+    text  := ifx isF32 then Strings.formatF32(cast(f32) v, buffer) else Strings.formatF64(v, buffer);
+    return Strings.clone(text, allocator);
+}
+
 // Gives an untyped constant its default concrete type (s64, f32, bool, string).
 finalize :: (c: *Checker, x: *Operand, n: *Ast.Node) {
     if isBad(x.*) || !Types.isUntyped(x.Type)  return;
@@ -135,6 +160,10 @@ finalize :: (c: *Checker, x: *Operand, n: *Ast.Node) {
             x.* = invalidOp();
             return;
         }
+    }
+    if def.Kind == .Float && !roundConstFloat(c, x, def, n) {
+        x.* = invalidOp();
+        return;
     }
     x.Type = def;
     setNodeType(c, n, def);
@@ -176,7 +205,7 @@ convert :: (c: *Checker, x: *Operand, target: *Types.Type, n: *Ast.Node) -> bool
                 }
                 if u.Kind == .Float {
                     if x.Mode == .Const && x.Value.Kind == .Int {
-                        x.Value = Types.constFloat(Types.s128ToF64(x.Value.IntVal));
+                        x.Value = Types.constFloat(Types.s128ToFloat(x.Value.IntVal, u));
                         HM.set(c.Out.Values, n, x.Value);
                     }
                     x.Type = target;
@@ -197,6 +226,7 @@ convert :: (c: *Checker, x: *Operand, target: *Types.Type, n: *Ast.Node) -> bool
                 }
             case .UntypedFloat;
                 if u.Kind == .Float {
+                    if !roundConstFloat(c, x, target, n)  return false;
                     x.Type = target;
                     setNodeType(c, n, target);
                     return true;
@@ -282,6 +312,7 @@ foldUnary :: (c: *Checker, op: Lexer.TokenKind, x: Operand, span: Source.Span) -
     if op == .Minus {
         if x.Value.Kind == .Int {
             v := Types.s128Neg(x.Value.IntVal);
+            if Types.s128IsNeg(v) && Types.s128IsNeg(x.Value.IntVal)  return constTooLarge(c, span);
             if !Types.isUntyped(x.Type) && Types.underlying(x.Type).Kind == .Int {
                 if !checkIntRange(c, v, x.Type, span)  return .{}, false;
             }
@@ -303,6 +334,11 @@ foldUnary :: (c: *Checker, op: Lexer.TokenKind, x: Operand, span: Source.Span) -
             return Types.constInt(v), true;
         }
     }
+    return .{}, false;
+}
+
+constTooLarge :: (c: *Checker, span: Source.Span) -> Types.ConstValue, bool {
+    checkError(c, span, "the constant does not fit in 128 bits");
     return .{}, false;
 }
 
@@ -376,9 +412,15 @@ foldBinary :: (c: *Checker, op: Lexer.TokenKind, l: Operand, r: Operand, resType
         b := r.Value.IntVal;
         res: Types.S128;
         if op == {
-            case .Plus;    res = Types.s128Add(a, b);
-            case .Minus;   res = Types.s128Sub(a, b);
-            case .Star;    res = Types.s128Mul(a, b);
+            case .Plus;
+                if Types.s128AddOverflows(a, b)  return constTooLarge(c, span);
+                res = Types.s128Add(a, b);
+            case .Minus;
+                if Types.s128SubOverflows(a, b)  return constTooLarge(c, span);
+                res = Types.s128Sub(a, b);
+            case .Star;
+                if Types.s128MulOverflows(a, b)  return constTooLarge(c, span);
+                res = Types.s128Mul(a, b);
             case .Slash;
                 if Types.s128IsZero(b) {
                     checkError(c, span, "division by zero");
@@ -411,6 +453,7 @@ foldBinary :: (c: *Checker, op: Lexer.TokenKind, l: Operand, r: Operand, resType
                 if op == .Shl {
                     res = Types.s128Shl(a, sh);
                     if u.Kind == .Int  res = maskToIntType(res, u);
+                    else if !Types.s128Eq(Types.s128Shr(res, sh), a)  return constTooLarge(c, span);
                 } else {
                     if u.Kind == .Int && !u.Signed {
                         res = Types.s128ShrU(a, sh);
@@ -433,10 +476,11 @@ foldBinary :: (c: *Checker, op: Lexer.TokenKind, l: Operand, r: Operand, resType
     if l.Value.Kind == .Float && r.Value.Kind == .Float {
         a := l.Value.FloatVal;
         b := r.Value.FloatVal;
-        if op == .Plus  return Types.constFloat(a + b), true;
-        if op == .Minus return Types.constFloat(a - b), true;
-        if op == .Star  return Types.constFloat(a * b), true;
-        if op == .Slash return Types.constFloat(a / b), true;
+        // Rounding the f64 result to f32 gives the result of the f32 operation.
+        if op == .Plus  return Types.constFloat(Types.roundToType(a + b, resType)), true;
+        if op == .Minus return Types.constFloat(Types.roundToType(a - b, resType)), true;
+        if op == .Star  return Types.constFloat(Types.roundToType(a * b, resType)), true;
+        if op == .Slash return Types.constFloat(Types.roundToType(a / b, resType)), true;
     }
     return .{}, false;
 }

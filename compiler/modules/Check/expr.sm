@@ -144,7 +144,7 @@ checkBasicLit :: (c: *Checker, lit: *Ast.BasicLit) -> Operand {
         case .Int;
             v, ok := parseIntLit(lit.Text);
             if !ok {
-                checkError(c, lit.Span, "invalid integer literal '%'", lit.Text);
+                checkError(c, lit.Span, "the integer literal '%' does not fit in 128 bits", lit.Text);
                 return invalidOp();
             }
             return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constInt(v) };
@@ -152,6 +152,10 @@ checkBasicLit :: (c: *Checker, lit: *Ast.BasicLit) -> Operand {
             v, ok := Types.parseF64(lit.Text);
             if !ok {
                 checkError(c, lit.Span, "invalid float literal '%'", lit.Text);
+                return invalidOp();
+            }
+            if !Types.isFinite(v) {
+                checkError(c, lit.Span, "the float literal '%' does not fit in f64", lit.Text);
                 return invalidOp();
             }
             return .{ Mode = .Const, Type = Types.tUntypedFloat, Value = Types.constFloat(v) };
@@ -1751,8 +1755,6 @@ canExplicitCast :: (c: *Checker, from: *Types.Type, to: *Types.Type) -> bool {
 }
 
 applyCast :: (c: *Checker, x: Operand, target: *Types.Type, span: Source.Span) -> Operand {
-    _ = c;
-    _ = span;
     if x.Mode == .Const {
         ut := Types.underlying(target);
         if x.Value.Kind == .Int {
@@ -1760,7 +1762,7 @@ applyCast :: (c: *Checker, x: Operand, target: *Types.Type, span: Source.Span) -
                 return .{ Mode = .Const, Type = target, Value = Types.constInt(maskToIntType(x.Value.IntVal, ut)) };
             }
             if ut.Kind == .Float {
-                return .{ Mode = .Const, Type = target, Value = Types.constFloat(Types.s128ToF64(x.Value.IntVal)) };
+                return .{ Mode = .Const, Type = target, Value = Types.constFloat(Types.s128ToFloat(x.Value.IntVal, ut)) };
             }
             if ut.Kind == .Bool {
                 return .{ Mode = .Const, Type = target, Value = Types.constBool(!Types.s128IsZero(x.Value.IntVal)) };
@@ -1771,11 +1773,17 @@ applyCast :: (c: *Checker, x: Operand, target: *Types.Type, span: Source.Span) -
         }
         if x.Value.Kind == .Float {
             if ut.Kind == .Int {
-                return .{ Mode = .Const, Type = target, Value = Types.constInt(Types.s128FromS64(cast(s64) x.Value.FloatVal)) };
+                // The result of the instruction is not defined when the value does not fit.
+                v, ok := Types.s128FromF64(x.Value.FloatVal);
+                lo, hi := Types.intRange(ut);
+                if !ok || !Types.s128InRange(v, lo, hi) {
+                    checkError(c, span, "the constant % does not fit in %", floatText(x.Value.FloatVal), typeName(target));
+                    return invalidOp();
+                }
+                return .{ Mode = .Const, Type = target, Value = Types.constInt(v) };
             }
             if ut.Kind == .Float {
-                if ut.Size == 4  return .{ Mode = .Const, Type = target, Value = Types.constFloat(cast(f64) cast(f32) x.Value.FloatVal) };
-                return .{ Mode = .Const, Type = target, Value = x.Value };
+                return .{ Mode = .Const, Type = target, Value = Types.constFloat(Types.roundToType(x.Value.FloatVal, ut)) };
             }
         }
         if x.Value.Kind == .Bool && ut.Kind == .Int {

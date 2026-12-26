@@ -206,13 +206,63 @@ s128Mod :: (a: S128, b: S128) -> S128 {
     return r;
 }
 
+// The f64 nearest to v.
 s128ToF64 :: (v: S128) -> f64 {
-    if v.Hi == 0  return cast(f64) v.Lo;
-    if v.Hi == -1 && cast(s64) v.Lo < 0  return cast(f64) cast(s64) v.Lo;
-    neg := v.Hi < 0;
-    u := ifx neg then s128Neg(v) else v;
-    f := cast(f64) cast(u64) u.Hi * 18446744073709551616.0 + cast(f64) u.Lo;
-    return ifx neg then -f else f;
+    m, scale := s128Significand(v);
+    f := cast(f64) m * scale;
+    return ifx s128IsNeg(v) then -f else f;
+}
+
+// The f32 nearest to v.
+s128ToF32 :: (v: S128) -> f32 {
+    m, scale := s128Significand(v);
+    f := cast(f32) m * cast(f32) scale;
+    return ifx s128IsNeg(v) then -f else f;
+}
+
+// The magnitude of v as m * scale, where scale is a power of two. Bit 0 of m is set when bits below
+// m are lost, so m rounds as v.
+s128Significand :: (v: S128) -> u64, f64 {
+    u  := ifx s128IsNeg(v) then s128Neg(v) else v;
+    hi := cast(u64) u.Hi;
+    if hi == 0  return u.Lo, 1.0;
+    shift: u32 = 1;
+    for shift < 64 && (hi >> shift) != 0  shift += 1;
+    scale := cast(f64) (cast(u64) 1 << (shift - 1)) * 2.0;
+    if shift == 64  return hi | (ifx u.Lo != 0 then cast(u64) 1 else cast(u64) 0), scale;
+    m := (hi << (64 - shift)) | (u.Lo >> shift);
+    if (u.Lo & ((cast(u64) 1 << shift) - 1)) != 0  m |= 1;
+    return m, scale;
+}
+
+// v without its fraction. false when v is NaN or outside of the range of s64 and u64.
+s128FromF64 :: (v: f64) -> S128, bool {
+    if v >= -9223372036854775808.0 && v < 9223372036854775808.0  return s128FromS64(cast(s64) v), true;
+    if v >= 0.0 && v < 18446744073709551616.0  return s128FromU64(cast(u64) v), true;
+    return .{}, false;
+}
+
+s128FitsS64 :: (v: S128) -> bool {
+    return v.Hi == (cast(s64) v.Lo) >> 63;
+}
+
+// True when a + b does not fit in 128 bits.
+s128AddOverflows :: (a: S128, b: S128) -> bool {
+    return s128IsNeg(a) == s128IsNeg(b) && s128IsNeg(s128Add(a, b)) != s128IsNeg(a);
+}
+
+// True when a - b does not fit in 128 bits.
+s128SubOverflows :: (a: S128, b: S128) -> bool {
+    return s128IsNeg(a) != s128IsNeg(b) && s128IsNeg(s128Sub(a, b)) != s128IsNeg(a);
+}
+
+// True when a * b does not fit in 128 bits.
+s128MulOverflows :: (a: S128, b: S128) -> bool {
+    if s128IsZero(a) || s128IsZero(b)  return false;
+    res := s128Mul(a, b);
+    if s128IsNeg(res) != (s128IsNeg(a) != s128IsNeg(b))  return true;
+    if s128FitsS64(a) && s128FitsS64(b)  return false;
+    return !s128Eq(s128Div(res, b), a);
 }
 
 s128Write :: (b: *StringBuilder, v: S128) {
