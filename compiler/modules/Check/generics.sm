@@ -24,6 +24,7 @@ PolyStructInstance :: struct {
     Args:    [] PolyArg;
     Type:    *Types.Type;
     Members: [] *Ast.Node;
+    Errors:  [] Diag.Diagnostic; // the errors of the members
 }
 
 PolyStructTemplate :: struct {
@@ -611,7 +612,10 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
         }
     }
     if existing != null {
-        if existing.Complete || isActiveType(c, existing)  return existing;
+        if existing.Complete || isActiveType(c, existing) {
+            addInstanceErrors(c, tmpl.Instances[instIdx].Errors);
+            return existing;
+        }
     }
     if leaveDraft(c)  return Types.tInvalid;
 
@@ -656,7 +660,13 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
         c.InPolySig = savedPolySig;
     }
 
+    // The type stays after a trial, so its errors need their messages.
+    savedTrials := c.Trials;
+    c.Trials = 0;
+    defer c.Trials = savedTrials;
+
     errBefore     := c.Diags.ErrorCount;
+    firstDiag     := c.Diags.List.Count;
     clonedMembers := tmpl.Instances[instIdx].Members;
     if clonedMembers.Count == 0 && tmpl.Node.Members.Count > 0 {
         clonedMembers = Ast.cloneNodes(tmpl.Node.Members, c.OutAlloc, hygieneHook(c));
@@ -689,8 +699,32 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     for def: defaults {
         setFieldDefault(c, t, def.Index, def.Expr);
     }
+    if c.Diags.ErrorCount > errBefore  tmpl.Instances[instIdx].Errors = keepInstanceErrors(c, firstDiag);
     wakeTypeWaiters(c, t);
     return t;
+}
+
+// Copies the diagnostics from index first, the errors of a new polymorphic instance. A task that
+// waits drops its diagnostics, but the instance stays: the next use of the instance adds them again.
+keepInstanceErrors :: (c: *Checker, first: s64) -> [] Diag.Diagnostic {
+    kept := newArray(c.Diags.List.Count - first, Diag.Diagnostic, c.OutAlloc);
+    for *k, i: kept {
+        d := *c.Diags.List[first + i];
+        d.Shared = true;
+        k.* = d.*;
+        k.Message = Strings.clone(d.Message, c.OutAlloc);
+    }
+    return kept;
+}
+
+addInstanceErrors :: (c: *Checker, errors: [] Diag.Diagnostic) {
+    for d: errors {
+        x := d;
+        x.Message = Strings.clone(d.Message, c.Diags.Allocator);
+        arrayAdd(*c.Diags.List, x);
+        if d.Severity == .Error         c.Diags.ErrorCount += 1;
+        else if d.Severity == .Warning  c.Diags.WarningCount += 1;
+    }
 }
 
 // The interface names of the instance parameters '$G: X' of lit, for the Typechecked event. Errors
@@ -1725,7 +1759,10 @@ checkInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyAr
 
 polyInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> *Types.Type {
     known := findPolyInstance(c, tmpl, args);
-    if known != null  return known.Type;
+    if known != null {
+        addInstanceErrors(c, known.InstErrors);
+        return known.Type;
+    }
     pt := cast(*Ast.ProcType) Ast.cloneNode(*tmpl.Lit.Type.Base, c.ScratchAlloc, hygieneHook(c));
     t, _ := checkInstanceSignature(c, tmpl, args, pt);
     return t;
@@ -1748,7 +1785,10 @@ findPolyInstance :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> 
 instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, callFile: *Source.SourceFile, callSpan: Source.Span) -> *ProcInfo {
     if !checkOpaqueArgs(c, args, callSpan)  return null;
     known := findPolyInstance(c, tmpl, args);
-    if known != null  return known;
+    if known != null {
+        addInstanceErrors(c, known.InstErrors);
+        return known;
+    }
 
     nextDepth := ifx c.ProcInfo != null then c.ProcInfo.PolyDepth + 1 else 1;
     if nextDepth > MAX_POLY_INST_DEPTH {
@@ -1762,6 +1802,7 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         symName, _ = formatInstanceNames(tmpl.Module, tmpl.SymbolBase, args, c.OutAlloc);
     }
     errBefore := c.Diags.ErrorCount;
+    firstDiag := c.Diags.List.Count;
     ptype, instScope := checkInstanceSignature(c, tmpl, args, instLit.Type);
     if c.Yielded  return null;
 
@@ -1800,6 +1841,8 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         if leaveDraft(c)  return null;
         checkMacroDirectives(c, instLit.Type);
     }
+
+    if c.Diags.ErrorCount > errBefore  info.InstErrors = keepInstanceErrors(c, firstDiag);
 
     params := newArray(instLit.Type.Params.Count, *Entity, c.OutAlloc);
     for f, i: instLit.Type.Params {
