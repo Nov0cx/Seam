@@ -1,0 +1,351 @@
+// Font: format.sm — binary .smf reader and writer (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+
+CMAP_RANGE_BYTES :: 12;
+GLYPH_BYTES      :: 28;
+CONTOUR_BYTES    :: 8;
+EDGE_BYTES       :: 28;
+KERN_PAIR_BYTES  :: 8;
+
+readU16LE :: (b: [] u8, off: s64) -> u16 #force_inline {
+    return cast(u16) b[off] | (cast(u16) b[off + 1] << 8);
+}
+
+readS16LE :: (b: [] u8, off: s64) -> s16 #force_inline {
+    return cast(s16) readU16LE(b, off);
+}
+
+readU32LE :: (b: [] u8, off: s64) -> u32 #force_inline {
+    return cast(u32) b[off]
+         | (cast(u32) b[off + 1] << 8)
+         | (cast(u32) b[off + 2] << 16)
+         | (cast(u32) b[off + 3] << 24);
+}
+
+readF32LE :: (b: [] u8, off: s64) -> f32 #force_inline {
+    return Math.floatFromBits(readU32LE(b, off));
+}
+
+writeU16LE :: (b: [] u8, off: s64, v: u16) #force_inline {
+    b[off]     = cast(u8) (v & 0xFF);
+    b[off + 1] = cast(u8) ((v >> 8) & 0xFF);
+}
+
+writeS16LE :: (b: [] u8, off: s64, v: s16) #force_inline {
+    writeU16LE(b, off, cast(u16) v);
+}
+
+writeU32LE :: (b: [] u8, off: s64, v: u32) #force_inline {
+    b[off]     = cast(u8) (v & 0xFF);
+    b[off + 1] = cast(u8) ((v >> 8) & 0xFF);
+    b[off + 2] = cast(u8) ((v >> 16) & 0xFF);
+    b[off + 3] = cast(u8) ((v >> 24) & 0xFF);
+}
+
+writeF32LE :: (b: [] u8, off: s64, v: f32) #force_inline {
+    writeU32LE(b, off, Math.floatBits(v));
+}
+
+align4 :: (n: s64) -> s64 #force_inline {
+    return (n + 3) & ~cast(s64) 3;
+}
+
+#scope_export
+
+// Loads a .smf font from memory and validates all tables and indices.
+load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
+    if data.Count < HEADER_SIZE  return .{}, .InvalidHeader;
+
+    if data[0] != FORMAT_MAGIC[0] || data[1] != FORMAT_MAGIC[1] ||
+       data[2] != FORMAT_MAGIC[2] || data[3] != FORMAT_MAGIC[3] {
+        return .{}, .InvalidHeader;
+    }
+
+    version := readU32LE(data, 4);
+    if version != FORMAT_VERSION  return .{}, .UnsupportedVersion;
+
+    flags := cast(FontFlags) readU32LE(data, 8);
+    metrics: Metrics;
+    metrics.UnitsPerEm         = readU16LE(data, 12);
+    metrics.Weight             = readU16LE(data, 14);
+    metrics.Ascent             = readS16LE(data, 16);
+    metrics.Descent            = readS16LE(data, 18);
+    metrics.LineGap            = readS16LE(data, 20);
+    metrics.CapHeight          = readS16LE(data, 22);
+    metrics.XHeight            = readS16LE(data, 24);
+    metrics.UnderlinePosition  = readS16LE(data, 26);
+    metrics.UnderlineThickness = readS16LE(data, 28);
+    // bytes 30..31 reserved
+    metrics.BoundsMinX         = readS16LE(data, 32);
+    metrics.BoundsMinY         = readS16LE(data, 34);
+    metrics.BoundsMaxX         = readS16LE(data, 36);
+    metrics.BoundsMaxY         = readS16LE(data, 38);
+
+    if metrics.UnitsPerEm == 0  return .{}, .CorruptData;
+
+    familyOff  := cast(s64) readU32LE(data, 40);
+    familyLen  := cast(s64) readU32LE(data, 44);
+    styleOff   := cast(s64) readU32LE(data, 48);
+    styleLen   := cast(s64) readU32LE(data, 52);
+    stringSize := cast(s64) readU32LE(data, 56);
+    cmapCount  := cast(s64) readU32LE(data, 60);
+    glyphCount := cast(s64) readU32LE(data, 64);
+    contCount  := cast(s64) readU32LE(data, 68);
+    edgeCount  := cast(s64) readU32LE(data, 72);
+    kernCount  := cast(s64) readU32LE(data, 76);
+
+    if glyphCount <= 0  return .{}, .CorruptData;
+    if familyOff + familyLen > stringSize || styleOff + styleLen > stringSize  return .{}, .CorruptData;
+
+    stringSectionSize := align4(stringSize);
+    offStrings  := cast(s64) HEADER_SIZE;
+    offCmap     := offStrings + stringSectionSize;
+    offGlyphs   := offCmap + cmapCount * CMAP_RANGE_BYTES;
+    offContours := offGlyphs + glyphCount * GLYPH_BYTES;
+    offEdges    := offContours + contCount * CONTOUR_BYTES;
+    offKerning  := offEdges + edgeCount * EDGE_BYTES;
+    totalBytes  := offKerning + kernCount * KERN_PAIR_BYTES;
+
+    if totalBytes < HEADER_SIZE || totalBytes > data.Count  return .{}, .CorruptData;
+
+    font: Font;
+    font.Flags     = flags;
+    font.Metrics   = metrics;
+    font.Allocator = allocator;
+
+    // String pool
+    if stringSize > 0 {
+        font.StringPool = newArray(stringSize, u8, allocator);
+        if font.StringPool.Data == null  return .{}, .OutOfMemory;
+        copyMemory(font.StringPool.Data, *data[offStrings], stringSize);
+        if familyLen > 0  font.Family = cast(string) font.StringPool[familyOff..<familyOff + familyLen];
+        if styleLen > 0   font.Style  = cast(string) font.StringPool[styleOff..<styleOff + styleLen];
+    }
+
+    // Cmap ranges
+    if cmapCount > 0 {
+        font.Cmap = newArray(cmapCount, CmapRange, allocator);
+        if font.Cmap.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevEnd: u64 = 0;
+        for i: 0..<cmapCount {
+            o := offCmap + i * CMAP_RANGE_BYTES;
+            startCP    := readU32LE(data, o);
+            count      := readU32LE(data, o + 4);
+            startGlyph := readU32LE(data, o + 8);
+            if count == 0 { freeFont(*font); return .{}, .CorruptData; }
+            if i > 0 && cast(u64) startCP < prevEnd { freeFont(*font); return .{}, .CorruptData; }
+            if cast(u64) startGlyph + cast(u64) count > cast(u64) glyphCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            prevEnd = cast(u64) startCP + cast(u64) count;
+            font.Cmap[i] = .{ StartCodepoint = startCP, Count = count, StartGlyph = startGlyph };
+        }
+    }
+
+    // Glyphs
+    {
+        font.Glyphs = newArray(glyphCount, Glyph, allocator);
+        if font.Glyphs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<glyphCount {
+            o := offGlyphs + i * GLYPH_BYTES;
+            g: Glyph;
+            g.AdvanceWidth    = readS16LE(data, o);
+            g.LeftSideBearing = readS16LE(data, o + 2);
+            g.XMin            = readS16LE(data, o + 4);
+            g.YMin            = readS16LE(data, o + 6);
+            g.XMax            = readS16LE(data, o + 8);
+            g.YMax            = readS16LE(data, o + 10);
+            g.FirstContour    = readU32LE(data, o + 12);
+            g.ContourCount    = readU32LE(data, o + 16);
+            g.FirstEdge       = readU32LE(data, o + 20);
+            g.EdgeCount       = readU32LE(data, o + 24);
+            if cast(u64) g.FirstContour + cast(u64) g.ContourCount > cast(u64) contCount ||
+               cast(u64) g.FirstEdge + cast(u64) g.EdgeCount > cast(u64) edgeCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            font.Glyphs[i] = g;
+        }
+    }
+
+    // Contours
+    if contCount > 0 {
+        font.Contours = newArray(contCount, Contour, allocator);
+        if font.Contours.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<contCount {
+            o := offContours + i * CONTOUR_BYTES;
+            first := readU32LE(data, o);
+            count := readU32LE(data, o + 4);
+            if cast(u64) first + cast(u64) count > cast(u64) edgeCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            font.Contours[i] = .{ FirstEdge = first, EdgeCount = count };
+        }
+    }
+
+    // Edges
+    if edgeCount > 0 {
+        font.Edges = newArray(edgeCount, Edge, allocator);
+        if font.Edges.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<edgeCount {
+            o := offEdges + i * EDGE_BYTES;
+            kindRaw := data[o];
+            if kindRaw > 1 { freeFont(*font); return .{}, .CorruptData; }
+            e: Edge;
+            e.Kind = cast(EdgeKind) kindRaw;
+            e.X0   = readF32LE(data, o + 4);
+            e.Y0   = readF32LE(data, o + 8);
+            e.CX   = readF32LE(data, o + 12);
+            e.CY   = readF32LE(data, o + 16);
+            e.X1   = readF32LE(data, o + 20);
+            e.Y1   = readF32LE(data, o + 24);
+            font.Edges[i] = e;
+        }
+    }
+
+    // Kerning pairs
+    if kernCount > 0 {
+        font.Kerning = newArray(kernCount, KernPair, allocator);
+        if font.Kerning.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u32 = 0;
+        for i: 0..<kernCount {
+            o := offKerning + i * KERN_PAIR_BYTES;
+            left  := readU16LE(data, o);
+            right := readU16LE(data, o + 2);
+            adv   := readS16LE(data, o + 4);
+            key := (cast(u32) left << 16) | cast(u32) right;
+            if (i > 0 && key <= prevKey) ||
+               cast(s64) left >= glyphCount || cast(s64) right >= glyphCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            prevKey = key;
+            font.Kerning[i] = .{ Left = left, Right = right, Advance = adv };
+        }
+    }
+
+    return font, .None;
+}
+
+// Encodes a Font into the binary .smf format.
+encode :: (font: *Font, allocator := context.Allocator) -> [] u8, Error {
+    if font == null || font.Metrics.UnitsPerEm == 0 || font.Glyphs.Count <= 0 {
+        return .[], .CorruptData;
+    }
+
+    familyLen  := font.Family.Count;
+    styleLen   := font.Style.Count;
+    stringSize := familyLen + styleLen;
+    stringSec  := align4(stringSize);
+
+    offStrings  := cast(s64) HEADER_SIZE;
+    offCmap     := offStrings + stringSec;
+    offGlyphs   := offCmap + font.Cmap.Count * CMAP_RANGE_BYTES;
+    offContours := offGlyphs + font.Glyphs.Count * GLYPH_BYTES;
+    offEdges    := offContours + font.Contours.Count * CONTOUR_BYTES;
+    offKerning  := offEdges + font.Edges.Count * EDGE_BYTES;
+    totalBytes  := offKerning + font.Kerning.Count * KERN_PAIR_BYTES;
+
+    out := newArray(totalBytes, u8, allocator);
+    if out.Data == null  return .[], .OutOfMemory;
+
+    // Header
+    out[0] = FORMAT_MAGIC[0];
+    out[1] = FORMAT_MAGIC[1];
+    out[2] = FORMAT_MAGIC[2];
+    out[3] = FORMAT_MAGIC[3];
+    writeU32LE(out, 4, FORMAT_VERSION);
+    flags := font.Flags;
+    if font.Kerning.Count > 0  flags |= .HasKerning;
+    writeU32LE(out, 8, cast(u32) flags);
+
+    m := font.Metrics;
+    writeU16LE(out, 12, m.UnitsPerEm);
+    writeU16LE(out, 14, m.Weight);
+    writeS16LE(out, 16, m.Ascent);
+    writeS16LE(out, 18, m.Descent);
+    writeS16LE(out, 20, m.LineGap);
+    writeS16LE(out, 22, m.CapHeight);
+    writeS16LE(out, 24, m.XHeight);
+    writeS16LE(out, 26, m.UnderlinePosition);
+    writeS16LE(out, 28, m.UnderlineThickness);
+    writeS16LE(out, 32, m.BoundsMinX);
+    writeS16LE(out, 34, m.BoundsMinY);
+    writeS16LE(out, 36, m.BoundsMaxX);
+    writeS16LE(out, 38, m.BoundsMaxY);
+
+    writeU32LE(out, 40, 0);
+    writeU32LE(out, 44, cast(u32) familyLen);
+    writeU32LE(out, 48, cast(u32) familyLen);
+    writeU32LE(out, 52, cast(u32) styleLen);
+    writeU32LE(out, 56, cast(u32) stringSize);
+    writeU32LE(out, 60, cast(u32) font.Cmap.Count);
+    writeU32LE(out, 64, cast(u32) font.Glyphs.Count);
+    writeU32LE(out, 68, cast(u32) font.Contours.Count);
+    writeU32LE(out, 72, cast(u32) font.Edges.Count);
+    writeU32LE(out, 76, cast(u32) font.Kerning.Count);
+
+    // Strings
+    if familyLen > 0  copyMemory(*out[offStrings], font.Family.Data, familyLen);
+    if styleLen > 0   copyMemory(*out[offStrings + familyLen], font.Style.Data, styleLen);
+
+    // Cmap
+    for i: 0..<font.Cmap.Count {
+        o := offCmap + i * CMAP_RANGE_BYTES;
+        r := font.Cmap[i];
+        writeU32LE(out, o,     r.StartCodepoint);
+        writeU32LE(out, o + 4, r.Count);
+        writeU32LE(out, o + 8, r.StartGlyph);
+    }
+
+    // Glyphs
+    for i: 0..<font.Glyphs.Count {
+        o := offGlyphs + i * GLYPH_BYTES;
+        g := font.Glyphs[i];
+        writeS16LE(out, o,      g.AdvanceWidth);
+        writeS16LE(out, o + 2,  g.LeftSideBearing);
+        writeS16LE(out, o + 4,  g.XMin);
+        writeS16LE(out, o + 6,  g.YMin);
+        writeS16LE(out, o + 8,  g.XMax);
+        writeS16LE(out, o + 10, g.YMax);
+        writeU32LE(out, o + 12, g.FirstContour);
+        writeU32LE(out, o + 16, g.ContourCount);
+        writeU32LE(out, o + 20, g.FirstEdge);
+        writeU32LE(out, o + 24, g.EdgeCount);
+    }
+
+    // Contours
+    for i: 0..<font.Contours.Count {
+        o := offContours + i * CONTOUR_BYTES;
+        c := font.Contours[i];
+        writeU32LE(out, o,     c.FirstEdge);
+        writeU32LE(out, o + 4, c.EdgeCount);
+    }
+
+    // Edges
+    for i: 0..<font.Edges.Count {
+        o := offEdges + i * EDGE_BYTES;
+        e := font.Edges[i];
+        out[o] = cast(u8) e.Kind;
+        writeF32LE(out, o + 4,  e.X0);
+        writeF32LE(out, o + 8,  e.Y0);
+        writeF32LE(out, o + 12, e.CX);
+        writeF32LE(out, o + 16, e.CY);
+        writeF32LE(out, o + 20, e.X1);
+        writeF32LE(out, o + 24, e.Y1);
+    }
+
+    // Kerning
+    for i: 0..<font.Kerning.Count {
+        o := offKerning + i * KERN_PAIR_BYTES;
+        p := font.Kerning[i];
+        writeU16LE(out, o,     p.Left);
+        writeU16LE(out, o + 2, p.Right);
+        writeS16LE(out, o + 4, p.Advance);
+    }
+
+    return out, .None;
+}

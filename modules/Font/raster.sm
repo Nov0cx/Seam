@@ -1,0 +1,479 @@
+// Font: raster.sm — analytic antialiased rasterizer, SDF generator and atlas packer (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+
+FLATTEN_TOLERANCE :: 0.25;
+MAX_SUBDIV_DEPTH  :: 8;
+
+RasterGrid :: struct {
+    Width:  s32;
+    Height: s32;
+    Stride: s32;        // Width + 1
+    Area:   [] f32;     // signed pixel-local coverage
+    Delta:  [] f32;     // signed winding delta carried to the right
+}
+
+rasterizeLine :: (grid: *RasterGrid, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by  return;
+
+    dir: f32 = 1.0;
+    x0 := ax;
+    y0 := ay;
+    x1 := bx;
+    y1 := by;
+    if y0 > y1 {
+        dir = -1.0;
+        x0 = bx;
+        y0 = by;
+        x1 = ax;
+        y1 = ay;
+    }
+
+    if y1 <= 0.0 || y0 >= cast(f32) grid.Height  return;
+
+    dxdy := (x1 - x0) / (y1 - y0);
+    yStart := cast(s32) Math.floor(Math.max(y0, 0.0));
+    yEnd   := cast(s32) Math.ceil(Math.min(y1, cast(f32) grid.Height));
+    if yStart < 0  yStart = 0;
+    if yEnd > grid.Height  yEnd = grid.Height;
+
+    for row: yStart..<yEnd {
+        sy0 := Math.max(y0, cast(f32) row);
+        sy1 := Math.min(y1, cast(f32) (row + 1));
+        dy  := sy1 - sy0;
+        if dy <= 0.0  continue;
+
+        xs := x0 + (sy0 - y0) * dxdy;
+        xe := x0 + (sy1 - y0) * dxdy;
+
+        rowOff := cast(s64) row * cast(s64) grid.Stride;
+        xLo := Math.min(xs, xe);
+        xHi := Math.max(xs, xe);
+
+        ixLo := cast(s32) Math.floor(xLo);
+        ixHi := cast(s32) Math.floor(xHi);
+
+        if ixLo == ixHi {
+            // Segment stays inside a single pixel column.
+            if ixLo < 0 {
+                grid.Delta[rowOff] += dir * dy;
+            } else if ixLo < grid.Width {
+                xMid := 0.5 * (xs + xe);
+                area := dir * dy * (cast(f32) (ixLo + 1) - xMid);
+                grid.Area[rowOff + cast(s64) ixLo] += area;
+                grid.Delta[rowOff + cast(s64) (ixLo + 1)] += dir * dy;
+            }
+            continue;
+        }
+
+        // Segment crosses multiple pixel columns. Walk left-to-right along X.
+        invDx := 1.0 / (xHi - xLo);
+        // Orientation of y along increasing x:
+        // dy_total = dy, split proportionally by x span inside each column.
+        colStart := ixLo;
+        colEnd   := ixHi;
+        if colStart < 0 {
+            // Part of the segment to the left of x = 0 contributes full winding at column 0.
+            leftSpan := Math.min(xHi, 0.0) - xLo;
+            if leftSpan > 0.0 {
+                subDy := dy * (leftSpan * invDx);
+                grid.Delta[rowOff] += dir * subDy;
+            }
+            colStart = 0;
+        }
+        if colEnd >= grid.Width  colEnd = grid.Width - 1;
+
+        for ix: colStart..=colEnd {
+            cx0 := Math.max(xLo, cast(f32) ix);
+            cx1 := Math.min(xHi, cast(f32) (ix + 1));
+            span := cx1 - cx0;
+            if span <= 0.0  continue;
+
+            subDy := dy * (span * invDx);
+            xMid  := 0.5 * (cx0 + cx1);
+            area  := dir * subDy * (cast(f32) (ix + 1) - xMid);
+            grid.Area[rowOff + cast(s64) ix] += area;
+            grid.Delta[rowOff + cast(s64) (ix + 1)] += dir * subDy;
+        }
+    }
+}
+
+rasterizeQuad :: (grid: *RasterGrid, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, depth: s32) {
+    dx := x0 - 2.0 * cx + x1;
+    dy := y0 - 2.0 * cy + y1;
+    if depth >= MAX_SUBDIV_DEPTH || (Math.abs(dx) + Math.abs(dy)) <= FLATTEN_TOLERANCE {
+        rasterizeLine(grid, x0, y0, x1, y1);
+        return;
+    }
+    mx0 := 0.5 * (x0 + cx);
+    my0 := 0.5 * (y0 + cy);
+    mx1 := 0.5 * (cx + x1);
+    my1 := 0.5 * (cy + y1);
+    mx  := 0.5 * (mx0 + mx1);
+    my  := 0.5 * (my0 + my1);
+    rasterizeQuad(grid, x0, y0, mx0, my0, mx, my, depth + 1);
+    rasterizeQuad(grid, mx, my, mx1, my1, x1, y1, depth + 1);
+}
+
+// Point-to-line-segment squared distance.
+distSqLine :: (px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    vx := x1 - x0;
+    vy := y1 - y0;
+    wx := px - x0;
+    wy := py - y0;
+    lenSq := vx * vx + vy * vy;
+    t: f32 = 0.0;
+    if lenSq > 1e-12  t = Math.clamp((wx * vx + wy * vy) / lenSq, 0.0, 1.0);
+    dx := (x0 + t * vx) - px;
+    dy := (y0 + t * vy) - py;
+    return dx * dx + dy * dy;
+}
+
+cbrtSigned :: (x: f32) -> f32 {
+    if x > 0.0  return Math.pow(x, cast(f32) (1.0 / 3.0));
+    if x < 0.0  return -Math.pow(-x, cast(f32) (1.0 / 3.0));
+    return 0.0;
+}
+
+// Point-to-quadratic-Bezier squared distance via exact cubic root solver.
+distSqQuad :: (px: f32, py: f32, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) -> f32 {
+    // B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P1 = P0 + 2*A*t + B*t^2
+    // where A = C - P0, B = P1 - 2*C + P0, M = P0 - P
+    ax := cx - x0;
+    ay := cy - y0;
+    bx := x1 - 2.0 * cx + x0;
+    by := y1 - 2.0 * cy + y0;
+    mx := x0 - px;
+    my := y0 - py;
+
+    // d/dt |B(t) - P|^2 = 0  =>  c3*t^3 + c2*t^2 + c1*t + c0 = 0
+    c3 := bx * bx + by * by;
+    c2 := 3.0 * (ax * bx + ay * by);
+    c1 := 2.0 * (ax * ax + ay * ay) + (mx * bx + my * by);
+    c0 := mx * ax + my * ay;
+
+    // Always test endpoints t = 0 and t = 1.
+    best := mx * mx + my * my;
+    ex := x1 - px;
+    ey := y1 - py;
+    d1 := ex * ex + ey * ey;
+    if d1 < best  best = d1;
+
+    if c3 < 1e-10 {
+        // Degenerate quadratic (collinear/linear).
+        if Math.abs(c1) > 1e-10 {
+            t := -c0 / c1;
+            if t > 0.0 && t < 1.0 {
+                qx := x0 + t * (2.0 * ax + t * bx) - px;
+                qy := y0 + t * (2.0 * ay + t * by) - py;
+                d := qx * qx + qy * qy;
+                if d < best  best = d;
+            }
+        }
+        return best;
+    }
+
+    // Normalize: t^3 + a*t^2 + b*t + c = 0
+    invC3 := 1.0 / c3;
+    a := c2 * invC3;
+    b := c1 * invC3;
+    c := c0 * invC3;
+
+    // Depressed cubic: u^3 + p*u + q = 0 where t = u - a/3
+    a3 := a / 3.0;
+    p  := b - a * a3;
+    q  := 2.0 * a3 * a3 * a3 - a3 * b + c;
+
+    disc := 0.25 * q * q + (p * p * p) / 27.0;
+    roots: [3] f32;
+    rootCount: s32 = 0;
+
+    if disc >= 0.0 {
+        s := Math.sqrt(disc);
+        roots[0] = cbrtSigned(-0.5 * q + s) + cbrtSigned(-0.5 * q - s) - a3;
+        rootCount = 1;
+    } else {
+        r := Math.sqrt(-p / 3.0);
+        arg := Math.clamp(-0.5 * q / (r * r * r), -1.0, 1.0);
+        phi := Math.acos(arg) / 3.0;
+        twoPi3: f32 = 2.0943951023931953; // 2*pi/3
+        roots[0] = 2.0 * r * Math.cos(phi) - a3;
+        roots[1] = 2.0 * r * Math.cos(phi + twoPi3) - a3;
+        roots[2] = 2.0 * r * Math.cos(phi - twoPi3) - a3;
+        rootCount = 3;
+    }
+
+    for k: 0..<rootCount {
+        t := roots[k];
+        if t > 0.0 && t < 1.0 {
+            qx := x0 + t * (2.0 * ax + t * bx) - px;
+            qy := y0 + t * (2.0 * ay + t * by) - py;
+            d := qx * qx + qy * qy;
+            if d < best  best = d;
+        }
+    }
+    return best;
+}
+
+// Horizontal ray (+X) winding contribution of a line segment.
+windingLine :: (px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> s32 {
+    if y0 <= py {
+        if y1 > py {
+            // Upward crossing
+            cross := (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0);
+            if cross > 0.0  return 1;
+        }
+    } else {
+        if y1 <= py {
+            // Downward crossing
+            cross := (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0);
+            if cross < 0.0  return -1;
+        }
+    }
+    return 0;
+}
+
+// Horizontal ray (+X) winding contribution of a quadratic Bezier edge.
+windingQuad :: (px: f32, py: f32, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) -> s32 {
+    // Shift relative to py: a*t^2 + 2*b*t + c = 0
+    y0r := y0 - py;
+    cyr := cy - py;
+    y1r := y1 - py;
+
+    // Quick vertical reject
+    if (y0r > 0.0 && cyr > 0.0 && y1r > 0.0) || (y0r <= 0.0 && cyr <= 0.0 && y1r <= 0.0) {
+        return 0;
+    }
+
+    // Classify crossing roots using Lengyel's exact quadratic root code.
+    code: u32 = 0;
+    if y0r > 0.0  code |= 1;
+    if cyr > 0.0  code |= 2;
+    if y1r > 0.0  code |= 4;
+    if code == 0 || code == 7  return 0;
+
+    a := y0r - 2.0 * cyr + y1r;
+    b := y0r - cyr;
+    c := y0r;
+
+    t0: f32 = 0.0;
+    t1: f32 = 0.0;
+    if Math.abs(a) < 1e-7 {
+        if Math.abs(b) < 1e-7  return 0;
+        t0 = 0.5 * c / b;
+        t1 = t0;
+    } else {
+        disc := Math.max(b * b - a * c, 0.0);
+        sq := Math.sqrt(disc);
+        invA := 1.0 / a;
+        t0 = (b - sq) * invA;
+        t1 = (b + sq) * invA;
+    }
+
+    // At t0 = (b - sqrt(disc)) / a, f'(t0) = -2*sqrt(disc) <= 0 (always downward: -1).
+    // At t1 = (b + sqrt(disc)) / a, f'(t1) = +2*sqrt(disc) >= 0 (always upward: +1).
+    // code bits: bit0=(y0>0), bit1=(cy>0), bit2=(y1>0)
+    //   1 (001): downward at t0       4 (100): upward at t1
+    //   2 (010): down at t0, up at t1 5 (101): down at t0, up at t1
+    //   3 (011): downward at t0       6 (110): upward at t1
+    w: s32 = 0;
+    if code == 1 || code == 2 || code == 3 || code == 5 {
+        u := 1.0 - t0;
+        xAt := u * u * x0 + 2.0 * u * t0 * cx + t0 * t0 * x1;
+        if xAt > px  w -= 1;
+    }
+    if code == 2 || code == 4 || code == 5 || code == 6 {
+        u := 1.0 - t1;
+        xAt := u * u * x0 + 2.0 * u * t1 * cx + t1 * t1 * x1;
+        if xAt > px  w += 1;
+    }
+    return w;
+}
+
+#scope_export
+
+// Rasterizes a glyph into an 8-bit antialiased alpha bitmap using analytic area coverage.
+rasterizeGlyph :: (font: *Font, id: GlyphID, scale: f32, shiftX: f32 = 0, shiftY: f32 = 0, allocator := context.Allocator) -> Bitmap {
+    box := getGlyphBox(font, id, scale, shiftX, shiftY);
+    if box.Width <= 0 || box.Height <= 0  return .{};
+
+    edges := glyphEdges(font, id);
+    if edges.Count == 0  return .{};
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    stride := box.Width + 1;
+    gridCells := cast(s64) box.Height * cast(s64) stride;
+    area  := newArray(gridCells, f32, TEMP);
+    delta := newArray(gridCells, f32, TEMP);
+    if area.Data == null || delta.Data == null  return .{};
+
+    grid: RasterGrid = .{
+        Width  = box.Width,
+        Height = box.Height,
+        Stride = stride,
+        Area   = area,
+        Delta  = delta
+    };
+
+    ox := shiftX - cast(f32) box.X0;
+    oy := shiftY - cast(f32) box.Y0;
+
+    for e: edges {
+        x0 := e.X0 * scale + ox;
+        y0 := -e.Y0 * scale + oy;
+        x1 := e.X1 * scale + ox;
+        y1 := -e.Y1 * scale + oy;
+        if e.Kind == .Line {
+            rasterizeLine(*grid, x0, y0, x1, y1);
+        } else {
+            cx := e.CX * scale + ox;
+            cy := -e.CY * scale + oy;
+            rasterizeQuad(*grid, x0, y0, cx, cy, x1, y1, 0);
+        }
+    }
+
+    pixelCount := cast(s64) box.Width * cast(s64) box.Height;
+    pixels := newArray(pixelCount, u8, allocator);
+    if pixels.Data == null  return .{};
+
+    for row: 0..<box.Height {
+        rowOff := cast(s64) row * cast(s64) stride;
+        outOff := cast(s64) row * cast(s64) box.Width;
+        acc: f32 = 0.0;
+        for col: 0..<box.Width {
+            acc += grid.Delta[rowOff + cast(s64) col];
+            cov := Math.abs(acc + grid.Area[rowOff + cast(s64) col]);
+            if cov > 1.0  cov = 1.0;
+            v := cast(s32) Math.round(cov * 255.0);
+            pixels[outOff + cast(s64) col] = cast(u8) Math.clamp(v, 0, 255);
+        }
+    }
+
+    return .{
+        Width     = box.Width,
+        Height    = box.Height,
+        OffsetX   = box.X0,
+        OffsetY   = box.Y0,
+        Pixels    = pixels,
+        Allocator = allocator
+    };
+}
+
+// Rasterizes a glyph into an 8-bit Signed Distance Field bitmap.
+// Inside pixels have values > onEdgeValue, outside pixels < onEdgeValue.
+rasterizeGlyphSDF :: (font: *Font, id: GlyphID, scale: f32, padding: s32 = 4, onEdgeValue: u8 = 128, pixelDistScale: f32 = 32.0, allocator := context.Allocator) -> Bitmap {
+    box := getGlyphBox(font, id, scale);
+    if box.Width <= 0 || box.Height <= 0  return .{};
+
+    edges := glyphEdges(font, id);
+    if edges.Count == 0  return .{};
+
+    pad := ifx padding < 0 then cast(s32) 0 else padding;
+    w := box.Width + pad * 2;
+    h := box.Height + pad * 2;
+    offX := box.X0 - pad;
+    offY := box.Y0 - pad;
+
+    pixelCount := cast(s64) w * cast(s64) h;
+    pixels := newArray(pixelCount, u8, allocator);
+    if pixels.Data == null  return .{};
+
+    invScale := 1.0 / scale;
+    for row: 0..<h {
+        // Pixel center in font space (Y-up)
+        fy := -(cast(f32) (offY + row) + 0.5) * invScale;
+        outOff := cast(s64) row * cast(s64) w;
+        for col: 0..<w {
+            fx := (cast(f32) (offX + col) + 0.5) * invScale;
+            minDistSq: f32 = 1e30;
+            winding: s32 = 0;
+
+            for e: edges {
+                if e.Kind == .Line {
+                    d := distSqLine(fx, fy, e.X0, e.Y0, e.X1, e.Y1);
+                    if d < minDistSq  minDistSq = d;
+                    winding += windingLine(fx, fy, e.X0, e.Y0, e.X1, e.Y1);
+                } else {
+                    d := distSqQuad(fx, fy, e.X0, e.Y0, e.CX, e.CY, e.X1, e.Y1);
+                    if d < minDistSq  minDistSq = d;
+                    winding += windingQuad(fx, fy, e.X0, e.Y0, e.CX, e.CY, e.X1, e.Y1);
+                }
+            }
+
+            distPx := Math.sqrt(minDistSq) * scale;
+            signedDist := ifx winding != 0 then distPx else -distPx;
+            val := cast(s32) Math.round(cast(f32) onEdgeValue + signedDist * pixelDistScale);
+            pixels[outOff + cast(s64) col] = cast(u8) Math.clamp(val, 0, 255);
+        }
+    }
+
+    return .{
+        Width     = w,
+        Height    = h,
+        OffsetX   = offX,
+        OffsetY   = offY,
+        Pixels    = pixels,
+        Allocator = allocator
+    };
+}
+
+// Simple shelf rectangle packer for building glyph atlases with zero allocations.
+AtlasPacker :: struct {
+    Width:     s32;
+    Height:    s32;
+    Padding:   s32;
+    CursorX:   s32;
+    CursorY:   s32;
+    RowHeight: s32;
+}
+
+AtlasRect :: struct {
+    X:      s32;
+    Y:      s32;
+    Width:  s32;
+    Height: s32;
+}
+
+atlasInit :: (packer: *AtlasPacker, width: s32, height: s32, padding: s32 = 1) {
+    packer.* = .{
+        Width   = width,
+        Height  = height,
+        Padding = ifx padding < 0 then cast(s32) 0 else padding,
+        CursorX = ifx padding < 0 then cast(s32) 0 else padding,
+        CursorY = ifx padding < 0 then cast(s32) 0 else padding
+    };
+}
+
+atlasReset :: (packer: *AtlasPacker) {
+    packer.CursorX   = packer.Padding;
+    packer.CursorY   = packer.Padding;
+    packer.RowHeight = 0;
+}
+
+atlasPack :: (packer: *AtlasPacker, width: s32, height: s32) -> AtlasRect, bool {
+    if width <= 0 || height <= 0  return .{}, true;
+    pad := packer.Padding;
+
+    if packer.CursorX + width + pad > packer.Width {
+        packer.CursorX = pad;
+        packer.CursorY += packer.RowHeight + pad;
+        packer.RowHeight = 0;
+    }
+
+    if packer.CursorX + width + pad > packer.Width ||
+       packer.CursorY + height + pad > packer.Height {
+        return .{}, false;
+    }
+
+    rect: AtlasRect = .{
+        X      = packer.CursorX,
+        Y      = packer.CursorY,
+        Width  = width,
+        Height = height
+    };
+    packer.CursorX += width + pad;
+    if height > packer.RowHeight  packer.RowHeight = height;
+    return rect, true;
+}

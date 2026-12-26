@@ -1,0 +1,87 @@
+// The Font module: encode and load .smf data-only fonts, measure text with kerning,
+// rasterize antialiased bitmaps and SDFs, and pack glyphs into an atlas.
+//
+// Run: seam run examples/14_modules/font.sm
+// Convert a TrueType font: seam run tools/ttf2smf/main.sm -- path/to/font.ttf -o font.smf --info
+
+#import "Core";
+Font  :: #import "Font";
+MemFS :: #import "FileSystem"(impl = "Memory");
+
+main :: () {
+    // Construct a minimal data-only font with a space and two outlined glyphs ('A' and 'V').
+    edges := Font.Edge.[
+        // 'A' outer block
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 900, Y1 = 0 },
+        .{ Kind = .Line, X0 = 900, Y0 = 0,   X1 = 900, Y1 = 800 },
+        .{ Kind = .Line, X0 = 900, Y0 = 800, X1 = 100, Y1 = 800 },
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 100, Y1 = 0 },
+        // 'V' triangle
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 900, Y1 = 800 },
+        .{ Kind = .Line, X0 = 900, Y0 = 800, X1 = 500, Y1 = 0 },
+        .{ Kind = .Line, X0 = 500, Y0 = 0,   X1 = 100, Y1 = 800 }
+    ];
+    contours := Font.Contour.[
+        .{ FirstEdge = 0, EdgeCount = 4 },
+        .{ FirstEdge = 4, EdgeCount = 3 }
+    ];
+    glyphs := Font.Glyph.[
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 300 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 0, ContourCount = 1, FirstEdge = 0, EdgeCount = 4 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 1, ContourCount = 1, FirstEdge = 4, EdgeCount = 3 }
+    ];
+    cmap := Font.CmapRange.[
+        .{ StartCodepoint = 32, Count = 1, StartGlyph = 1 },
+        .{ StartCodepoint = 65, Count = 1, StartGlyph = 2 },
+        .{ StartCodepoint = 86, Count = 1, StartGlyph = 3 }
+    ];
+    kern := Font.KernPair.[
+        .{ Left = 2, Right = 3, Advance = -120 }
+    ];
+
+    src: Font.Font = .{
+        Family   = "DemoSans",
+        Style    = "Regular",
+        Flags    = .HasKerning,
+        Metrics  = .{ UnitsPerEm = 1000, Weight = 400, Ascent = 800, Descent = -200, LineGap = 100 },
+        Cmap     = cmap,
+        Glyphs   = glyphs,
+        Contours = contours,
+        Edges    = edges,
+        Kerning  = kern
+    };
+
+    // Encode to .smf binary and store in the in-memory FileSystem.
+    smfBytes, encErr := Font.encode(*src);
+    assert(encErr == .None, "encode failed");
+    defer free(smfBytes.Data, smfBytes.Count);
+    assert(MemFS.writeEntireFile("demo.smf", smfBytes) == .None, "writeEntireFile failed");
+
+    // Load from the FileSystem.
+    font, loadErr := Font.loadFile(MemFS, "demo.smf");
+    assert(loadErr == .None, "loadFile failed");
+    defer Font.freeFont(*font);
+
+    scale := Font.scaleForPixelHeight(*font, 20.0);
+    m := Font.getScaledMetrics(*font, scale);
+    print("font: % % (lineHeight=%)\n", font.Family, font.Style, m.LineHeight);
+    print("width(\"AV\"): kern=% noKern=%\n",
+          Font.measureText(*font, "AV", scale, 0, true),
+          Font.measureText(*font, "AV", scale, 0, false));
+
+    // Rasterize 'V' as antialiased alpha and as an SDF, and pack into a 128x128 atlas.
+    gidV := Font.glyphForCodepoint(*font, cast(u32) 86);
+    bmp := Font.rasterizeGlyph(*font, gidV, scale);
+    defer Font.freeBitmap(*bmp);
+    sdf := Font.rasterizeGlyphSDF(*font, gidV, scale, 4, 128, 32.0);
+    defer Font.freeBitmap(*sdf);
+
+    packer: Font.AtlasPacker;
+    Font.atlasInit(*packer, 128, 128, 1);
+    r1, ok1 := Font.atlasPack(*packer, bmp.Width, bmp.Height);
+    r2, ok2 := Font.atlasPack(*packer, sdf.Width, sdf.Height);
+    assert(ok1 && ok2, "atlasPack failed");
+    print("atlas: alpha at (%, %) %x%, sdf at (%, %) %x%\n",
+          r1.X, r1.Y, r1.Width, r1.Height, r2.X, r2.Y, r2.Width, r2.Height);
+}

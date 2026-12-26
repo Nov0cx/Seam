@@ -1,0 +1,299 @@
+// Font module tests: .smf encode/load round-trip, FileSystem loading, cmap and kerning lookups,
+// text measurement, analytic antialiased rasterization, SDF generation, atlas packing, malformed
+// input rejection, and zero-leak verification under TrackingAllocator.
+
+#import "Core";
+Math  :: #import "Math";
+Font  :: #import "Font";
+MemFS :: #import "FileSystem"(impl = "Memory");
+
+buildSampleFontBytes :: () -> [] u8 {
+    // 5 glyphs:
+    //   0: .notdef (empty)
+    //   1: ' ' (space, advance 300, no outline)
+    //   2: 'A' (square 100..900 x 0..800, advance 1000)
+    //   3: 'V' (triangle (100,800)-(900,800)-(500,0), advance 1000)
+    //   4: 'O' (lens made of 4 quadratic curves centered at (500,400), advance 1000)
+    //   5: U+1F600 (supplementary plane square 200..800 x 100..700, advance 1000)
+    edges := Font.Edge.[
+        // Glyph 2: square (4 lines, CCW)
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 900, Y1 = 0 },
+        .{ Kind = .Line, X0 = 900, Y0 = 0,   X1 = 900, Y1 = 800 },
+        .{ Kind = .Line, X0 = 900, Y0 = 800, X1 = 100, Y1 = 800 },
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 100, Y1 = 0 },
+        // Glyph 3: triangle (3 lines)
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 900, Y1 = 800 },
+        .{ Kind = .Line, X0 = 900, Y0 = 800, X1 = 500, Y1 = 0 },
+        .{ Kind = .Line, X0 = 500, Y0 = 0,   X1 = 100, Y1 = 800 },
+        // Glyph 4: curved diamond/oval (4 quadratic edges)
+        .{ Kind = .Quad, X0 = 500, Y0 = 0,   CX = 900, CY = 0,   X1 = 900, Y1 = 400 },
+        .{ Kind = .Quad, X0 = 900, Y0 = 400, CX = 900, CY = 800, X1 = 500, Y1 = 800 },
+        .{ Kind = .Quad, X0 = 500, Y0 = 800, CX = 100, CY = 800, X1 = 100, Y1 = 400 },
+        .{ Kind = .Quad, X0 = 100, Y0 = 400, CX = 100, CY = 0,   X1 = 500, Y1 = 0 },
+        // Glyph 5: supplementary plane square
+        .{ Kind = .Line, X0 = 200, Y0 = 100, X1 = 800, Y1 = 100 },
+        .{ Kind = .Line, X0 = 800, Y0 = 100, X1 = 800, Y1 = 700 },
+        .{ Kind = .Line, X0 = 800, Y0 = 700, X1 = 200, Y1 = 700 },
+        .{ Kind = .Line, X0 = 200, Y0 = 700, X1 = 200, Y1 = 100 }
+    ];
+
+    contours := Font.Contour.[
+        .{ FirstEdge = 0,  EdgeCount = 4 },
+        .{ FirstEdge = 4,  EdgeCount = 3 },
+        .{ FirstEdge = 7,  EdgeCount = 4 },
+        .{ FirstEdge = 11, EdgeCount = 4 }
+    ];
+
+    glyphs := Font.Glyph.[
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 300 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 0, ContourCount = 1, FirstEdge = 0, EdgeCount = 4 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 1, ContourCount = 1, FirstEdge = 4, EdgeCount = 3 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 2, ContourCount = 1, FirstEdge = 7, EdgeCount = 4 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 200, XMin = 200, YMin = 100, XMax = 800, YMax = 700, FirstContour = 3, ContourCount = 1, FirstEdge = 11, EdgeCount = 4 }
+    ];
+
+    cmap := Font.CmapRange.[
+        .{ StartCodepoint = 32,      Count = 1, StartGlyph = 1 }, // ' '
+        .{ StartCodepoint = 65,      Count = 1, StartGlyph = 2 }, // 'A'
+        .{ StartCodepoint = 79,      Count = 1, StartGlyph = 4 }, // 'O'
+        .{ StartCodepoint = 86,      Count = 1, StartGlyph = 3 }, // 'V'
+        .{ StartCodepoint = 0x1F600, Count = 1, StartGlyph = 5 }  // supplementary plane
+    ];
+
+    kern := Font.KernPair.[
+        .{ Left = 2, Right = 3, Advance = -120 }, // AV
+        .{ Left = 3, Right = 2, Advance = -100 }  // VA
+    ];
+
+    f: Font.Font;
+    f.Family = "TestSans";
+    f.Style  = "Regular";
+    f.Flags  = .HasKerning;
+    f.Metrics = .{
+        UnitsPerEm         = 1000,
+        Weight             = 400,
+        Ascent             = 800,
+        Descent            = -200,
+        LineGap            = 100,
+        CapHeight          = 700,
+        XHeight            = 500,
+        UnderlinePosition  = -100,
+        UnderlineThickness = 50,
+        BoundsMinX         = 100,
+        BoundsMinY         = 0,
+        BoundsMaxX         = 900,
+        BoundsMaxY         = 800
+    };
+    f.Cmap     = cmap;
+    f.Glyphs   = glyphs;
+    f.Contours = contours;
+    f.Edges    = edges;
+    f.Kerning  = kern;
+    bytes, err := Font.encode(*f);
+    assert(err == .None && bytes.Count > Font.HEADER_SIZE);
+    return bytes;
+}
+
+testRoundTripAndQueries :: () {
+    bytes := buildSampleFontBytes();
+    defer free(bytes.Data, bytes.Count);
+
+    assert(MemFS.writeEntireFile("test.smf", bytes) == .None);
+
+    font, loadErr := Font.loadFile(MemFS, "test.smf");
+    assert(loadErr == .None);
+    defer Font.freeFont(*font);
+
+    assert(font.Family == "TestSans");
+    assert(font.Style == "Regular");
+    assert((font.Flags & .HasKerning) != 0);
+    assert(font.Metrics.UnitsPerEm == 1000);
+    assert(font.Metrics.Ascent == 800);
+    assert(font.Metrics.Descent == -200);
+    assert(font.Metrics.LineGap == 100);
+    assert(font.Glyphs.Count == 6);
+    assert(font.Contours.Count == 4);
+    assert(font.Edges.Count == 15);
+    assert(font.Kerning.Count == 2);
+
+    // Codepoint lookups
+    assert(Font.hasCodepoint(*font, 65));
+    assert(Font.glyphForCodepoint(*font, 32) == 1);
+    assert(Font.glyphForCodepoint(*font, 65) == 2);
+    assert(Font.glyphForCodepoint(*font, 86) == 3);
+    assert(Font.glyphForCodepoint(*font, 79) == 4);
+    assert(Font.glyphForCodepoint(*font, 0x1F600) == 5);
+    assert(!Font.hasCodepoint(*font, 90));
+    assert(Font.glyphForCodepoint(*font, 90) == 0);
+
+    // Kerning lookups
+    assert(Font.kerning(*font, 2, 3) == -120);
+    assert(Font.kerning(*font, 3, 2) == -100);
+    assert(Font.kerning(*font, 2, 4) == 0);
+    assert(Font.kerning(*font, 999, 2) == 0);
+
+    // Scaling and text measurement
+    scale := Font.scaleForPixelHeight(*font, 20.0);
+    assert(Math.abs(scale - 0.02) < 1e-5);
+    assert(Math.abs(Font.scaleForEmHeight(*font, 20.0) - 0.02) < 1e-5);
+
+    sm := Font.getScaledMetrics(*font, scale);
+    assert(Math.abs(sm.Ascent - 16.0) < 1e-4);
+    assert(Math.abs(sm.Descent - (-4.0)) < 1e-4);
+    assert(Math.abs(sm.LineHeight - 22.0) < 1e-4);
+
+    // "AV" with kerning = (1000 - 120 + 1000) * 0.02 = 37.6
+    // "AV" without kerning = 2000 * 0.02 = 40.0
+    wKern   := Font.measureText(*font, "AV", scale, 0.0, true);
+    wNoKern := Font.measureText(*font, "AV", scale, 0.0, false);
+    wSpace  := Font.measureText(*font, "AV", scale, 2.0, true);
+    assert(Math.abs(wKern - 37.6) < 1e-3);
+    assert(Math.abs(wNoKern - 40.0) < 1e-3);
+    assert(Math.abs(wSpace - 39.6) < 1e-3);
+
+    // Contours and edges accessors
+    cA := Font.glyphContours(*font, 2);
+    assert(cA.Count == 1);
+    eA := Font.contourEdges(*font, cA[0]);
+    assert(eA.Count == 4);
+}
+
+testRasterizationAndSDF :: () {
+    bytes := buildSampleFontBytes();
+    defer free(bytes.Data, bytes.Count);
+
+    font, loadErr := Font.load(bytes);
+    assert(loadErr == .None);
+    defer Font.freeFont(*font);
+
+    scale: f32 = 0.02; // 1000 font units -> 20 pixels
+
+    // Space glyph produces empty bitmap.
+    bmpSpace := Font.rasterizeGlyph(*font, 1, scale);
+    assert(bmpSpace.Width == 0 && bmpSpace.Height == 0 && bmpSpace.Pixels.Count == 0);
+
+    // Square glyph 'A': 100..900 x 0..800 -> 16x16 solid pixels.
+    bmpA := Font.rasterizeGlyph(*font, 2, scale);
+    defer Font.freeBitmap(*bmpA);
+    assert(bmpA.Width == 16 && bmpA.Height == 16);
+    assert(bmpA.OffsetX == 2 && bmpA.OffsetY == -16);
+    for p: bmpA.Pixels  assert(p == 255);
+
+    // Triangle glyph 'V': interior pixel near top-center is 255, bottom corners are 0, diagonal has AA pixels.
+    bmpV := Font.rasterizeGlyph(*font, 3, scale);
+    defer Font.freeBitmap(*bmpV);
+    assert(bmpV.Width == 16 && bmpV.Height == 16);
+    assert(bmpV.Pixels[1 * 16 + 8] == 255);  // inside top center
+    assert(bmpV.Pixels[15 * 16 + 0] == 0);   // outside bottom-left
+    assert(bmpV.Pixels[15 * 16 + 15] == 0);  // outside bottom-right
+    hasAA := false;
+    for p: bmpV.Pixels  if p > 0 && p < 255  hasAA = true;
+    assert(hasAA);
+
+    // Curved oval glyph 'O' (4 quadratic Bezier edges): center is 255, outer corners are 0.
+    bmpO := Font.rasterizeGlyph(*font, 4, scale);
+    defer Font.freeBitmap(*bmpO);
+    assert(bmpO.Width == 16 && bmpO.Height == 16);
+    assert(bmpO.Pixels[8 * 16 + 8] == 255);
+    assert(bmpO.Pixels[0] == 0);
+    assert(bmpO.Pixels[15] == 0);
+    assert(bmpO.Pixels[15 * 16 + 0] == 0);
+    assert(bmpO.Pixels[15 * 16 + 15] == 0);
+
+    // SDF of curved glyph 'O': center > 128, outer corner < 128, monotonic from center to corner.
+    sdfO := Font.rasterizeGlyphSDF(*font, 4, scale, 4, 128, 32.0);
+    defer Font.freeBitmap(*sdfO);
+    assert(sdfO.Width == 24 && sdfO.Height == 24);
+    assert(sdfO.OffsetX == -2 && sdfO.OffsetY == -20);
+    centerVal := sdfO.Pixels[12 * 24 + 12];
+    cornerVal := sdfO.Pixels[0];
+    assert(centerVal > 180);
+    assert(cornerVal < 80);
+    assert(centerVal > cornerVal);
+}
+
+testAtlasPacker :: () {
+    packer: Font.AtlasPacker;
+    Font.atlasInit(*packer, 64, 64, 2);
+
+    r1, ok1 := Font.atlasPack(*packer, 28, 20);
+    assert(ok1 && r1.X == 2 && r1.Y == 2 && r1.Width == 28 && r1.Height == 20);
+
+    r2, ok2 := Font.atlasPack(*packer, 28, 16);
+    assert(ok2 && r2.X == 32 && r2.Y == 2);
+
+    // Third 28-wide rect wraps to next row (Y = 2 + 20 + 2 = 24).
+    r3, ok3 := Font.atlasPack(*packer, 28, 30);
+    assert(ok3 && r3.X == 2 && r3.Y == 24);
+
+    // Does not fit vertically anymore.
+    _, ok4 := Font.atlasPack(*packer, 40, 20);
+    assert(!ok4);
+
+    Font.atlasReset(*packer);
+    r5, ok5 := Font.atlasPack(*packer, 28, 20);
+    assert(ok5 && r5.X == 2 && r5.Y == 2);
+}
+
+testMalformedInputs :: () {
+    // Too short
+    shortBuf := u8.[1, 2, 3, 4];
+    _, errShort := Font.load(shortBuf);
+    assert(errShort == .InvalidHeader);
+
+    // Build a valid buffer then mutate it to test error paths.
+    valid := buildSampleFontBytes();
+    defer free(valid.Data, valid.Count);
+
+    // Bad magic
+    bad := newArray(valid.Count, u8);
+    defer free(bad.Data, bad.Count);
+    copyMemory(bad.Data, valid.Data, valid.Count);
+    bad[0] = 0;
+    _, errMagic := Font.load(bad);
+    assert(errMagic == .InvalidHeader);
+
+    // Unsupported version
+    copyMemory(bad.Data, valid.Data, valid.Count);
+    bad[4] = 99;
+    _, errVer := Font.load(bad);
+    assert(errVer == .UnsupportedVersion);
+
+    // Truncated payload
+    _, errTrunc := Font.load(valid[0..<valid.Count - 4]);
+    assert(errTrunc == .CorruptData);
+
+    // Zero UnitsPerEm
+    copyMemory(bad.Data, valid.Data, valid.Count);
+    bad[12] = 0;
+    bad[13] = 0;
+    _, errUpem := Font.load(bad);
+    assert(errUpem == .CorruptData);
+
+    // Zero glyphs
+    copyMemory(bad.Data, valid.Data, valid.Count);
+    bad[64] = 0;
+    bad[65] = 0;
+    bad[66] = 0;
+    bad[67] = 0;
+    _, errGlyphs := Font.load(bad);
+    assert(errGlyphs == .CorruptData);
+}
+
+main :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    withAllocator(trackingAllocator(*track)) {
+        testRoundTripAndQueries();
+        testRasterizationAndSDF();
+        testAtlasPacker();
+        testMalformedInputs();
+    }
+    assert(track.Total == 0 && track.Count == 0, "Font module leaked % bytes (% blocks)", track.Total, track.Count);
+    print("font ok\n");
+}
+
+/* expected
+font ok
+*/

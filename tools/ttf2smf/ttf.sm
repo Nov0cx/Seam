@@ -1,0 +1,1325 @@
+// ttf2smf: TrueType (.ttf / .ttc) parser and converter to Font (.smf) (Apache License 2.0, see LICENSE).
+
+#scope_file
+
+beU16 :: (b: [] u8, off: s64) -> u16 #force_inline {
+    return (cast(u16) b[off] << 8) | cast(u16) b[off + 1];
+}
+
+beS16 :: (b: [] u8, off: s64) -> s16 #force_inline {
+    return cast(s16) beU16(b, off);
+}
+
+beU32 :: (b: [] u8, off: s64) -> u32 #force_inline {
+    return (cast(u32) b[off] << 24)
+         | (cast(u32) b[off + 1] << 16)
+         | (cast(u32) b[off + 2] << 8)
+         | cast(u32) b[off + 3];
+}
+
+TAG_HEAD :: (cast(u32) 104 << 24) | (cast(u32) 101 << 16) | (cast(u32) 97 << 8)  | 100; // "head"
+TAG_MAXP :: (cast(u32) 109 << 24) | (cast(u32) 97 << 16)  | (cast(u32) 120 << 8) | 112; // "maxp"
+TAG_HHEA :: (cast(u32) 104 << 24) | (cast(u32) 104 << 16) | (cast(u32) 101 << 8) | 97;  // "hhea"
+TAG_HMTX :: (cast(u32) 104 << 24) | (cast(u32) 109 << 16) | (cast(u32) 116 << 8) | 120; // "hmtx"
+TAG_LOCA :: (cast(u32) 108 << 24) | (cast(u32) 111 << 16) | (cast(u32) 99 << 8)  | 97;  // "loca"
+TAG_GLYF :: (cast(u32) 103 << 24) | (cast(u32) 108 << 16) | (cast(u32) 121 << 8) | 102; // "glyf"
+TAG_CMAP :: (cast(u32) 99 << 24)  | (cast(u32) 109 << 16) | (cast(u32) 97 << 8)  | 112; // "cmap"
+TAG_OS2  :: (cast(u32) 79 << 24)  | (cast(u32) 83 << 16)  | (cast(u32) 47 << 8)  | 50;  // "OS/2"
+TAG_POST :: (cast(u32) 112 << 24) | (cast(u32) 111 << 16) | (cast(u32) 115 << 8) | 116; // "post"
+TAG_NAME :: (cast(u32) 110 << 24) | (cast(u32) 97 << 16)  | (cast(u32) 109 << 8) | 101; // "name"
+TAG_KERN :: (cast(u32) 107 << 24) | (cast(u32) 101 << 16) | (cast(u32) 114 << 8) | 110; // "kern"
+TAG_GPOS :: (cast(u32) 71 << 24)  | (cast(u32) 80 << 16)  | (cast(u32) 79 << 8)  | 83;  // "GPOS"
+TAG_TTCF :: (cast(u32) 116 << 24) | (cast(u32) 116 << 16) | (cast(u32) 99 << 8)  | 102; // "ttcf"
+TAG_OTTO :: (cast(u32) 79 << 24)  | (cast(u32) 84 << 16)  | (cast(u32) 84 << 8)  | 79;  // "OTTO"
+TAG_TRUE :: (cast(u32) 116 << 24) | (cast(u32) 114 << 16) | (cast(u32) 117 << 8) | 101; // "true"
+
+TableSlice :: struct {
+    Data: [] u8;
+    Found: bool;
+}
+
+TTFPoint :: struct {
+    X:       f32;
+    Y:       f32;
+    OnCurve: bool;
+}
+
+CPMapping :: struct {
+    Codepoint: u32;
+    Glyph:     u32;
+}
+
+findTable :: (data: [] u8, sfntOffset: s64, tag: u32) -> TableSlice {
+    if sfntOffset < 0 || sfntOffset + 12 > data.Count  return .{};
+    numTables := cast(s64) beU16(data, sfntOffset + 4);
+    dirStart := sfntOffset + 12;
+    if dirStart + numTables * 16 > data.Count  return .{};
+    for i: 0..<numTables {
+        rec := dirStart + i * 16;
+        if beU32(data, rec) == tag {
+            off := cast(s64) beU32(data, rec + 8);
+            len := cast(s64) beU32(data, rec + 12);
+            if off < 0 || len < 0 || off + len > data.Count  return .{};
+            return .{ Data = data[off..<off + len], Found = true };
+        }
+    }
+    return .{};
+}
+
+decodeNameString :: (raw: [] u8, isUTF16BE: bool, allocator := context.Allocator) -> string {
+    out: [..] u8;
+    out.Allocator = allocator;
+    if isUTF16BE {
+        i: s64 = 0;
+        for i + 1 < raw.Count {
+            u := cast(u32) beU16(raw, i);
+            i += 2;
+            cp := u;
+            if u >= 0xD800 && u <= 0xDBFF && i + 1 < raw.Count {
+                lo := cast(u32) beU16(raw, i);
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 2;
+                    cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                }
+            }
+            buf, n, _ := Str.encode(cp);
+            for k: 0..<n  arrayAdd(*out, buf[k]);
+        }
+    } else {
+        for b: raw {
+            if b < 0x80 {
+                arrayAdd(*out, b);
+            } else {
+                buf, n, _ := Str.encode(cast(u32) b);
+                for k: 0..<n  arrayAdd(*out, buf[k]);
+            }
+        }
+    }
+    return cast(string) out;
+}
+
+extractName :: (nameTbl: [] u8, targetID: u16, allocator := context.Allocator) -> string, bool {
+    if nameTbl.Count < 6  return "", false;
+    count := cast(s64) beU16(nameTbl, 2);
+    strOff := cast(s64) beU16(nameTbl, 4);
+    if 6 + count * 12 > nameTbl.Count || strOff > nameTbl.Count  return "", false;
+
+    bestScore: s32 = -1;
+    bestOff: s64 = 0;
+    bestLen: s64 = 0;
+    bestUTF16 := false;
+
+    for i: 0..<count {
+        rec := 6 + i * 12;
+        platID := beU16(nameTbl, rec);
+        encID  := beU16(nameTbl, rec + 2);
+        langID := beU16(nameTbl, rec + 4);
+        nameID := beU16(nameTbl, rec + 6);
+        length := cast(s64) beU16(nameTbl, rec + 8);
+        offset := cast(s64) beU16(nameTbl, rec + 10);
+
+        if nameID != targetID || length <= 0  continue;
+        absOff := strOff + offset;
+        if absOff < 0 || absOff + length > nameTbl.Count  continue;
+
+        score: s32 = -1;
+        utf16 := false;
+        if platID == 3 && (encID == 1 || encID == 10) {
+            score = ifx langID == 0x0409 then cast(s32) 100 else cast(s32) 80;
+            utf16 = true;
+        } else if platID == 0 {
+            score = 70;
+            utf16 = true;
+        } else if platID == 1 && encID == 0 {
+            score = ifx langID == 0 then cast(s32) 50 else cast(s32) 30;
+            utf16 = false;
+        }
+
+        if score > bestScore {
+            bestScore = score;
+            bestOff   = absOff;
+            bestLen   = length;
+            bestUTF16 = utf16;
+        }
+    }
+
+    if bestScore < 0  return "", false;
+    return decodeNameString(nameTbl[bestOff..<bestOff + bestLen], bestUTF16, allocator), true;
+}
+
+// Quicksort for CPMapping by Codepoint.
+sortMappings :: (arr: [] CPMapping) {
+    if arr.Count <= 1  return;
+    stack: [64] s64;
+    sp: s64 = 0;
+    stack[sp] = 0; sp += 1;
+    stack[sp] = arr.Count - 1; sp += 1;
+
+    for sp > 0 {
+        sp -= 1; hi := stack[sp];
+        sp -= 1; lo := stack[sp];
+        for lo < hi {
+            pivot := arr[lo + (hi - lo) / 2].Codepoint;
+            i := lo;
+            j := hi;
+            for i <= j {
+                for arr[i].Codepoint < pivot  i += 1;
+                for arr[j].Codepoint > pivot  j -= 1;
+                if i <= j {
+                    tmp := arr[i];
+                    arr[i] = arr[j];
+                    arr[j] = tmp;
+                    i += 1;
+                    j -= 1;
+                }
+            }
+            if j - lo < hi - i {
+                if i < hi { stack[sp] = i; sp += 1; stack[sp] = hi; sp += 1; }
+                hi = j;
+            } else {
+                if lo < j { stack[sp] = lo; sp += 1; stack[sp] = j; sp += 1; }
+                lo = i;
+            }
+        }
+    }
+}
+
+kernKey :: (p: Font.KernPair) -> u32 #force_inline {
+    return (cast(u32) p.Left << 16) | cast(u32) p.Right;
+}
+
+sortKernPairs :: (arr: [] Font.KernPair) {
+    if arr.Count <= 1  return;
+    stack: [64] s64;
+    sp: s64 = 0;
+    stack[sp] = 0; sp += 1;
+    stack[sp] = arr.Count - 1; sp += 1;
+
+    for sp > 0 {
+        sp -= 1; hi := stack[sp];
+        sp -= 1; lo := stack[sp];
+        for lo < hi {
+            pivot := kernKey(arr[lo + (hi - lo) / 2]);
+            i := lo;
+            j := hi;
+            for i <= j {
+                for kernKey(arr[i]) < pivot  i += 1;
+                for kernKey(arr[j]) > pivot  j -= 1;
+                if i <= j {
+                    tmp := arr[i];
+                    arr[i] = arr[j];
+                    arr[j] = tmp;
+                    i += 1;
+                    j -= 1;
+                }
+            }
+            if j - lo < hi - i {
+                if i < hi { stack[sp] = i; sp += 1; stack[sp] = hi; sp += 1; }
+                hi = j;
+            } else {
+                if lo < j { stack[sp] = lo; sp += 1; stack[sp] = j; sp += 1; }
+                lo = i;
+            }
+        }
+    }
+}
+
+parseCmap :: (cmapTbl: [] u8, numGlyphs: u32, out: *[..] CPMapping) -> bool {
+    if cmapTbl.Count < 4  return false;
+    numSubtables := cast(s64) beU16(cmapTbl, 2);
+    if 4 + numSubtables * 8 > cmapTbl.Count  return false;
+
+    bestOff: s64 = -1;
+    bestPriority: s32 = -1;
+    bestFormat: u16 = 0;
+
+    for i: 0..<numSubtables {
+        rec := 4 + i * 8;
+        platID := beU16(cmapTbl, rec);
+        encID  := beU16(cmapTbl, rec + 2);
+        off    := cast(s64) beU32(cmapTbl, rec + 4);
+        if off < 0 || off + 2 > cmapTbl.Count  continue;
+        fmt := beU16(cmapTbl, off);
+
+        prio: s32 = -1;
+        if fmt == 12 {
+            if platID == 3 && encID == 10       prio = 100;
+            else if platID == 0                 prio = 95;
+            else                                prio = 80;
+        } else if fmt == 4 {
+            if platID == 3 && encID == 1        prio = 70;
+            else if platID == 0                 prio = 65;
+            else                                prio = 50;
+        } else if fmt == 6 {
+            prio = 30;
+        } else if fmt == 0 {
+            prio = 10;
+        }
+
+        if prio > bestPriority {
+            bestPriority = prio;
+            bestOff = off;
+            bestFormat = fmt;
+        }
+    }
+
+    if bestOff < 0  return false;
+
+    if bestFormat == 12 {
+        if bestOff + 16 > cmapTbl.Count  return false;
+        numGroups := cast(s64) beU32(cmapTbl, bestOff + 12);
+        if bestOff + 16 + numGroups * 12 > cmapTbl.Count  return false;
+        for g: 0..<numGroups {
+            goff := bestOff + 16 + g * 12;
+            startChar := beU32(cmapTbl, goff);
+            endChar   := beU32(cmapTbl, goff + 4);
+            startGID  := beU32(cmapTbl, goff + 8);
+            if endChar < startChar  continue;
+            cp := startChar;
+            for cp <= endChar {
+                gid := startGID + (cp - startChar);
+                if gid > 0 && gid < numGlyphs {
+                    arrayAdd(out, .{ Codepoint = cp, Glyph = gid });
+                }
+                if cp == 0xFFFF_FFFF  break;
+                cp += 1;
+            }
+        }
+        return true;
+    }
+
+    if bestFormat == 4 {
+        if bestOff + 14 > cmapTbl.Count  return false;
+        segCountX2 := cast(s64) beU16(cmapTbl, bestOff + 6);
+        segCount := segCountX2 / 2;
+        endCodeOff   := bestOff + 14;
+        startCodeOff := endCodeOff + segCountX2 + 2;
+        idDeltaOff   := startCodeOff + segCountX2;
+        idRangeOff   := idDeltaOff + segCountX2;
+        if idRangeOff + segCountX2 > cmapTbl.Count  return false;
+
+        for s: 0..<segCount {
+            endCode   := cast(u32) beU16(cmapTbl, endCodeOff + s * 2);
+            startCode := cast(u32) beU16(cmapTbl, startCodeOff + s * 2);
+            idDelta   := cast(s32) beS16(cmapTbl, idDeltaOff + s * 2);
+            roAddr    := idRangeOff + s * 2;
+            rangeOff  := cast(s64) beU16(cmapTbl, roAddr);
+
+            if startCode == 0xFFFF && endCode == 0xFFFF  break;
+            if endCode < startCode  continue;
+
+            cp := startCode;
+            for cp <= endCode {
+                gid: u32 = 0;
+                if rangeOff == 0 {
+                    gid = cast(u32) ((cast(s32) cp + idDelta) & 0xFFFF);
+                } else {
+                    idxOff := roAddr + rangeOff + cast(s64) (cp - startCode) * 2;
+                    if idxOff + 2 <= cmapTbl.Count {
+                        rawGID := cast(u32) beU16(cmapTbl, idxOff);
+                        if rawGID != 0 {
+                            gid = cast(u32) ((cast(s32) rawGID + idDelta) & 0xFFFF);
+                        }
+                    }
+                }
+                if gid > 0 && gid < numGlyphs {
+                    arrayAdd(out, .{ Codepoint = cp, Glyph = gid });
+                }
+                if cp == 0xFFFF  break;
+                cp += 1;
+            }
+        }
+        return true;
+    }
+
+    if bestFormat == 6 {
+        if bestOff + 10 > cmapTbl.Count  return false;
+        firstCode  := cast(u32) beU16(cmapTbl, bestOff + 6);
+        entryCount := cast(s64) beU16(cmapTbl, bestOff + 8);
+        if bestOff + 10 + entryCount * 2 > cmapTbl.Count  return false;
+        for i: 0..<entryCount {
+            gid := cast(u32) beU16(cmapTbl, bestOff + 10 + i * 2);
+            if gid > 0 && gid < numGlyphs {
+                arrayAdd(out, .{ Codepoint = firstCode + cast(u32) i, Glyph = gid });
+            }
+        }
+        return true;
+    }
+
+    if bestFormat == 0 {
+        if bestOff + 6 + 256 > cmapTbl.Count  return false;
+        for i: 0..<256 {
+            gid := cast(u32) cmapTbl[bestOff + 6 + i];
+            if gid > 0 && gid < numGlyphs {
+                arrayAdd(out, .{ Codepoint = cast(u32) i, Glyph = gid });
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
+getGlyphData :: (loca: [] u8, glyf: [] u8, indexToLocFormat: s16, gid: u32) -> [] u8, bool {
+    idx := cast(s64) gid;
+    start: s64 = 0;
+    end: s64 = 0;
+    if indexToLocFormat == 0 {
+        if (idx + 2) * 2 > loca.Count  return .[], false;
+        start = cast(s64) beU16(loca, idx * 2) * 2;
+        end   = cast(s64) beU16(loca, (idx + 1) * 2) * 2;
+    } else {
+        if (idx + 2) * 4 > loca.Count  return .[], false;
+        start = cast(s64) beU32(loca, idx * 4);
+        end   = cast(s64) beU32(loca, (idx + 1) * 4);
+    }
+    if start < 0 || end < start || end > glyf.Count  return .[], false;
+    return glyf[start..<end], true;
+}
+
+// Converts a closed list of TrueType points (on-curve / off-curve) into explicit Line/Quad edges.
+contourPointsToEdges :: (pts: [] TTFPoint, edgesOut: *[..] Font.Edge) {
+    n := pts.Count;
+    if n < 2  return;
+
+    // Determine starting on-curve point and starting index.
+    startX: f32 = 0;
+    startY: f32 = 0;
+    firstIdx: s64 = 0;
+    if pts[0].OnCurve {
+        startX = pts[0].X;
+        startY = pts[0].Y;
+        firstIdx = 1;
+    } else if pts[n - 1].OnCurve {
+        startX = pts[n - 1].X;
+        startY = pts[n - 1].Y;
+        firstIdx = 0;
+        n -= 1; // last point is already the start point
+    } else {
+        // Both first and last points are off-curve: start at their midpoint.
+        startX = 0.5 * (pts[n - 1].X + pts[0].X);
+        startY = 0.5 * (pts[n - 1].Y + pts[0].Y);
+        firstIdx = 0;
+    }
+
+    curX := startX;
+    curY := startY;
+    hasCtrl := false;
+    ctrlX: f32 = 0;
+    ctrlY: f32 = 0;
+
+    for i: firstIdx..<n {
+        p := pts[i];
+        if p.OnCurve {
+            if hasCtrl {
+                arrayAdd(edgesOut, .{ Kind = .Quad, X0 = curX, Y0 = curY, CX = ctrlX, CY = ctrlY, X1 = p.X, Y1 = p.Y });
+                hasCtrl = false;
+            } else {
+                if curX != p.X || curY != p.Y {
+                    arrayAdd(edgesOut, .{ Kind = .Line, X0 = curX, Y0 = curY, X1 = p.X, Y1 = p.Y });
+                }
+            }
+            curX = p.X;
+            curY = p.Y;
+        } else {
+            if hasCtrl {
+                midX := 0.5 * (ctrlX + p.X);
+                midY := 0.5 * (ctrlY + p.Y);
+                arrayAdd(edgesOut, .{ Kind = .Quad, X0 = curX, Y0 = curY, CX = ctrlX, CY = ctrlY, X1 = midX, Y1 = midY });
+                curX = midX;
+                curY = midY;
+            }
+            ctrlX = p.X;
+            ctrlY = p.Y;
+            hasCtrl = true;
+        }
+    }
+
+    // Close contour back to (startX, startY).
+    if hasCtrl {
+        arrayAdd(edgesOut, .{ Kind = .Quad, X0 = curX, Y0 = curY, CX = ctrlX, CY = ctrlY, X1 = startX, Y1 = startY });
+    } else if curX != startX || curY != startY {
+        arrayAdd(edgesOut, .{ Kind = .Line, X0 = curX, Y0 = curY, X1 = startX, Y1 = startY });
+    }
+}
+
+Transform2D :: struct {
+    A:  f32 = 1.0;
+    B:  f32 = 0.0;
+    C:  f32 = 0.0;
+    D:  f32 = 1.0;
+    TX: f32 = 0.0;
+    TY: f32 = 0.0;
+}
+
+applyTransform :: (m: Transform2D, x: f32, y: f32) -> f32, f32 #force_inline {
+    return m.A * x + m.C * y + m.TX, m.B * x + m.D * y + m.TY;
+}
+
+composeTransform :: (outer: Transform2D, inner: Transform2D) -> Transform2D {
+    return .{
+        A  = outer.A * inner.A + outer.C * inner.B,
+        B  = outer.B * inner.A + outer.D * inner.B,
+        C  = outer.A * inner.C + outer.C * inner.D,
+        D  = outer.B * inner.C + outer.D * inner.D,
+        TX = outer.A * inner.TX + outer.C * inner.TY + outer.TX,
+        TY = outer.B * inner.TX + outer.D * inner.TY + outer.TY
+    };
+}
+
+// Decodes a simple or compound glyph recursively, appending contours and edges (and optionally raw points for compound point-matching).
+decodeGlyph :: (
+    loca: [] u8, glyf: [] u8, indexToLocFormat: s16, numGlyphs: u32,
+    gid: u32, xform: Transform2D, depth: s32,
+    contoursOut: *[..] Font.Contour, edgesOut: *[..] Font.Edge,
+    allPointsOut: *[..] TTFPoint, metricsGlyphOut: *s32
+) -> bool {
+    if depth > 16 || gid >= numGlyphs  return false;
+    gdata, ok := getGlyphData(loca, glyf, indexToLocFormat, gid);
+    if !ok  return false;
+    if gdata.Count == 0  return true;
+    if gdata.Count < 10  return false;
+
+    numContours := beS16(gdata, 0);
+
+    if numContours >= 0 {
+        // Simple glyph
+        nc := cast(s64) numContours;
+        if nc == 0  return true;
+        if 10 + nc * 2 + 2 > gdata.Count  return false;
+
+        endPts: [..] s64;
+        endPts.Allocator = TEMP;
+        for i: 0..<nc  arrayAdd(*endPts, cast(s64) beU16(gdata, 10 + i * 2));
+        numPoints := endPts[nc - 1] + 1;
+        if numPoints <= 0  return true;
+
+        instLenOff := 10 + nc * 2;
+        instLen := cast(s64) beU16(gdata, instLenOff);
+        pos := instLenOff + 2 + instLen;
+        if pos > gdata.Count  return false;
+
+        // Decode flags
+        flags := newArray(numPoints, u8, TEMP);
+        fi: s64 = 0;
+        for fi < numPoints {
+            if pos >= gdata.Count  return false;
+            f := gdata[pos];
+            pos += 1;
+            flags[fi] = f;
+            fi += 1;
+            if (f & 0x08) != 0 {
+                if pos >= gdata.Count  return false;
+                rep := cast(s64) gdata[pos];
+                pos += 1;
+                for 0..<rep {
+                    if fi >= numPoints  return false;
+                    flags[fi] = f;
+                    fi += 1;
+                }
+            }
+        }
+
+        // Decode X coordinates
+        xs := newArray(numPoints, s32, TEMP);
+        curX: s32 = 0;
+        for i: 0..<numPoints {
+            f := flags[i];
+            if (f & 0x02) != 0 {
+                if pos >= gdata.Count  return false;
+                dx := cast(s32) gdata[pos];
+                pos += 1;
+                if (f & 0x10) != 0  curX += dx;
+                else                curX -= dx;
+            } else if (f & 0x10) == 0 {
+                if pos + 2 > gdata.Count  return false;
+                curX += cast(s32) beS16(gdata, pos);
+                pos += 2;
+            }
+            xs[i] = curX;
+        }
+
+        // Decode Y coordinates
+        ys := newArray(numPoints, s32, TEMP);
+        curY: s32 = 0;
+        for i: 0..<numPoints {
+            f := flags[i];
+            if (f & 0x04) != 0 {
+                if pos >= gdata.Count  return false;
+                dy := cast(s32) gdata[pos];
+                pos += 1;
+                if (f & 0x20) != 0  curY += dy;
+                else                curY -= dy;
+            } else if (f & 0x20) == 0 {
+                if pos + 2 > gdata.Count  return false;
+                curY += cast(s32) beS16(gdata, pos);
+                pos += 2;
+            }
+            ys[i] = curY;
+        }
+
+        // Build transformed points and emit contours/edges.
+        pts := newArray(numPoints, TTFPoint, TEMP);
+        for i: 0..<numPoints {
+            tx, ty := applyTransform(xform, cast(f32) xs[i], cast(f32) ys[i]);
+            pts[i] = .{ X = tx, Y = ty, OnCurve = (flags[i] & 0x01) != 0 };
+            if allPointsOut != null  arrayAdd(allPointsOut, pts[i]);
+        }
+
+        startPt: s64 = 0;
+        for c: 0..<nc {
+            endPt := endPts[c];
+            if endPt < startPt || endPt >= numPoints  return false;
+            edgeStart := cast(u32) edgesOut.*.Count;
+            contourPointsToEdges(pts[startPt..=endPt], edgesOut);
+            edgeCount := cast(u32) edgesOut.*.Count - edgeStart;
+            if edgeCount > 0 {
+                arrayAdd(contoursOut, .{ FirstEdge = edgeStart, EdgeCount = edgeCount });
+            }
+            startPt = endPt + 1;
+        }
+        return true;
+    }
+
+    // Compound glyph (numContours < 0)
+    pos: s64 = 10;
+    compPoints: [..] TTFPoint;
+    compPoints.Allocator = TEMP;
+
+    for true {
+        if pos + 4 > gdata.Count  return false;
+        cflags := beU16(gdata, pos);
+        subGID := cast(u32) beU16(gdata, pos + 2);
+        pos += 4;
+
+        arg1: s32 = 0;
+        arg2: s32 = 0;
+        if (cflags & 0x0001) != 0 { // ARG_1_AND_2_ARE_WORDS
+            if pos + 4 > gdata.Count  return false;
+            if (cflags & 0x0002) != 0 { // ARGS_ARE_XY_VALUES (signed)
+                arg1 = cast(s32) beS16(gdata, pos);
+                arg2 = cast(s32) beS16(gdata, pos + 2);
+            } else {
+                arg1 = cast(s32) beU16(gdata, pos);
+                arg2 = cast(s32) beU16(gdata, pos + 2);
+            }
+            pos += 4;
+        } else {
+            if pos + 2 > gdata.Count  return false;
+            if (cflags & 0x0002) != 0 {
+                arg1 = cast(s32) cast(s8) gdata[pos];
+                arg2 = cast(s32) cast(s8) gdata[pos + 1];
+            } else {
+                arg1 = cast(s32) gdata[pos];
+                arg2 = cast(s32) gdata[pos + 1];
+            }
+            pos += 2;
+        }
+
+        subXform: Transform2D;
+        if (cflags & 0x0002) != 0 {
+            subXform.TX = cast(f32) arg1;
+            subXform.TY = cast(f32) arg2;
+        }
+
+        if (cflags & 0x0008) != 0 { // WE_HAVE_A_SCALE
+            if pos + 2 > gdata.Count  return false;
+            s := cast(f32) beS16(gdata, pos) / 16384.0;
+            pos += 2;
+            subXform.A = s;
+            subXform.D = s;
+        } else if (cflags & 0x0040) != 0 { // WE_HAVE_AN_X_AND_Y_SCALE
+            if pos + 4 > gdata.Count  return false;
+            subXform.A = cast(f32) beS16(gdata, pos) / 16384.0;
+            subXform.D = cast(f32) beS16(gdata, pos + 2) / 16384.0;
+            pos += 4;
+        } else if (cflags & 0x0080) != 0 { // WE_HAVE_A_TWO_BY_TWO
+            if pos + 8 > gdata.Count  return false;
+            subXform.A = cast(f32) beS16(gdata, pos) / 16384.0;
+            subXform.B = cast(f32) beS16(gdata, pos + 2) / 16384.0;
+            subXform.C = cast(f32) beS16(gdata, pos + 4) / 16384.0;
+            subXform.D = cast(f32) beS16(gdata, pos + 6) / 16384.0;
+            pos += 8;
+        }
+
+        if (cflags & 0x0200) != 0 && metricsGlyphOut != null && metricsGlyphOut.* < 0 {
+            // USE_MY_METRICS
+            metricsGlyphOut.* = cast(s32) subGID;
+        }
+
+        combined := composeTransform(xform, subXform);
+
+        if (cflags & 0x0002) == 0 {
+            // Matched point attachment: decode sub-glyph to inspect its point arg2, then shift.
+            subPts: [..] TTFPoint;
+            subPts.Allocator = TEMP;
+            prevEdgeCount := edgesOut.*.Count;
+            if !decodeGlyph(loca, glyf, indexToLocFormat, numGlyphs, subGID, combined, depth + 1, contoursOut, edgesOut, *subPts, null) {
+                return false;
+            }
+            if arg1 >= 0 && cast(s64) arg1 < compPoints.Count && arg2 >= 0 && cast(s64) arg2 < subPts.Count {
+                dx := compPoints[cast(s64) arg1].X - subPts[cast(s64) arg2].X;
+                dy := compPoints[cast(s64) arg1].Y - subPts[cast(s64) arg2].Y;
+                for ei: prevEdgeCount..<edgesOut.*.Count {
+                    e := *edgesOut.*[ei];
+                    e.X0 += dx; e.Y0 += dy;
+                    e.CX += dx; e.CY += dy;
+                    e.X1 += dx; e.Y1 += dy;
+                }
+                for *p: subPts {
+                    p.X += dx;
+                    p.Y += dy;
+                }
+            }
+            for p: subPts {
+                arrayAdd(*compPoints, p);
+                if allPointsOut != null  arrayAdd(allPointsOut, p);
+            }
+        } else {
+            subPts: [..] TTFPoint;
+            subPts.Allocator = TEMP;
+            if !decodeGlyph(loca, glyf, indexToLocFormat, numGlyphs, subGID, combined, depth + 1, contoursOut, edgesOut, *subPts, null) {
+                return false;
+            }
+            for p: subPts {
+                arrayAdd(*compPoints, p);
+                if allPointsOut != null  arrayAdd(allPointsOut, p);
+            }
+        }
+
+        if (cflags & 0x0020) == 0  break; // MORE_COMPONENTS
+    }
+
+    return true;
+}
+
+parseKernTable :: (kernTbl: [] u8, numGlyphs: u32, out: *[..] Font.KernPair) {
+    if kernTbl.Count < 4  return;
+    version := beU16(kernTbl, 0);
+    if version != 0  return;
+    nTables := cast(s64) beU16(kernTbl, 2);
+    pos: s64 = 4;
+
+    for 0..<nTables {
+        if pos + 6 > kernTbl.Count  break;
+        subLen := cast(s64) beU16(kernTbl, pos + 2);
+        cov    := beU16(kernTbl, pos + 4);
+        if subLen < 6 || pos + subLen > kernTbl.Count  break;
+
+        fmt := cov >> 8;
+        horizontal := (cov & 0x0001) != 0;
+        minimum    := (cov & 0x0002) != 0;
+        cross      := (cov & 0x0004) != 0;
+        if fmt == 0 && horizontal && !minimum && !cross && pos + 14 <= kernTbl.Count {
+            nPairs := cast(s64) beU16(kernTbl, pos + 6);
+            pOff := pos + 14;
+            for 0..<nPairs {
+                if pOff + 6 > pos + subLen  break;
+                left  := beU16(kernTbl, pOff);
+                right := beU16(kernTbl, pOff + 2);
+                val   := beS16(kernTbl, pOff + 4);
+                pOff += 6;
+                if val != 0 && cast(u32) left < numGlyphs && cast(u32) right < numGlyphs {
+                    arrayAdd(out, .{ Left = left, Right = right, Advance = val });
+                }
+            }
+        }
+        pos += subLen;
+    }
+}
+
+gposValueRecordSize :: (fmt: u16) -> s64 {
+    bits := fmt & 0x00FF;
+    n: s64 = 0;
+    for b: 0..<8 {
+        if (bits & (cast(u16) 1 << cast(u16) b)) != 0  n += 2;
+    }
+    return n;
+}
+
+gposReadXAdvance :: (tbl: [] u8, off: s64, fmt: u16) -> s16 {
+    if (fmt & 0x0004) == 0  return 0;
+    cur := off;
+    if (fmt & 0x0001) != 0  cur += 2; // XPlacement
+    if (fmt & 0x0002) != 0  cur += 2; // YPlacement
+    if cur + 2 > tbl.Count  return 0;
+    return beS16(tbl, cur);
+}
+
+gposCoverageGlyphs :: (tbl: [] u8, covOff: s64, out: *[..] u16) -> bool {
+    if covOff < 0 || covOff + 4 > tbl.Count  return false;
+    fmt := beU16(tbl, covOff);
+    if fmt == 1 {
+        count := cast(s64) beU16(tbl, covOff + 2);
+        if covOff + 4 + count * 2 > tbl.Count  return false;
+        for i: 0..<count  arrayAdd(out, beU16(tbl, covOff + 4 + i * 2));
+        return true;
+    } else if fmt == 2 {
+        rangeCount := cast(s64) beU16(tbl, covOff + 2);
+        if covOff + 4 + rangeCount * 6 > tbl.Count  return false;
+        for i: 0..<rangeCount {
+            r := covOff + 4 + i * 6;
+            startG := cast(u32) beU16(tbl, r);
+            endG   := cast(u32) beU16(tbl, r + 2);
+            if endG < startG  continue;
+            g := startG;
+            for g <= endG {
+                arrayAdd(out, cast(u16) g);
+                g += 1;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+gposClassDefGlyphs :: (tbl: [] u8, cdOff: s64, classCount: s64, numGlyphs: u32) -> [..][..] u16 {
+    classes: [..][..] u16;
+    classes.Allocator = TEMP;
+    for 0..<classCount {
+        list: [..] u16;
+        list.Allocator = TEMP;
+        arrayAdd(*classes, list);
+    }
+    if cdOff < 0 || cdOff + 4 > tbl.Count  return classes;
+    fmt := beU16(tbl, cdOff);
+    if fmt == 1 {
+        if cdOff + 6 > tbl.Count  return classes;
+        startG := cast(u32) beU16(tbl, cdOff + 2);
+        count  := cast(s64) beU16(tbl, cdOff + 4);
+        if cdOff + 6 + count * 2 > tbl.Count  return classes;
+        for i: 0..<count {
+            cls := cast(s64) beU16(tbl, cdOff + 6 + i * 2);
+            gid := startG + cast(u32) i;
+            if cls > 0 && cls < classCount && gid < numGlyphs {
+                arrayAdd(*classes[cls], cast(u16) gid);
+            }
+        }
+    } else if fmt == 2 {
+        rangeCount := cast(s64) beU16(tbl, cdOff + 2);
+        if cdOff + 4 + rangeCount * 6 > tbl.Count  return classes;
+        for i: 0..<rangeCount {
+            r := cdOff + 4 + i * 6;
+            startG := cast(u32) beU16(tbl, r);
+            endG   := cast(u32) beU16(tbl, r + 2);
+            cls    := cast(s64) beU16(tbl, r + 4);
+            if cls > 0 && cls < classCount && endG >= startG {
+                g := startG;
+                for g <= endG && g < numGlyphs {
+                    arrayAdd(*classes[cls], cast(u16) g);
+                    g += 1;
+                }
+            }
+        }
+    }
+    return classes;
+}
+
+parseGPOSPairPos :: (gpos: [] u8, subOff: s64, numGlyphs: u32, out: *[..] Font.KernPair) {
+    if subOff < 0 || subOff + 10 > gpos.Count  return;
+    fmt := beU16(gpos, subOff);
+    covOff := subOff + cast(s64) beU16(gpos, subOff + 2);
+    vf1 := beU16(gpos, subOff + 4);
+    vf2 := beU16(gpos, subOff + 6);
+    if (vf1 & 0x0004) == 0  return; // No XAdvance on first glyph
+    sz1 := gposValueRecordSize(vf1);
+    sz2 := gposValueRecordSize(vf2);
+
+    if fmt == 1 {
+        pairSetCount := cast(s64) beU16(gpos, subOff + 8);
+        if subOff + 10 + pairSetCount * 2 > gpos.Count  return;
+        covGlyphs: [..] u16;
+        covGlyphs.Allocator = TEMP;
+        if !gposCoverageGlyphs(gpos, covOff, *covGlyphs)  return;
+        n := ifx pairSetCount < covGlyphs.Count then pairSetCount else covGlyphs.Count;
+        recSize := 2 + sz1 + sz2;
+        for i: 0..<n {
+            psOff := subOff + cast(s64) beU16(gpos, subOff + 10 + i * 2);
+            if psOff + 2 > gpos.Count  continue;
+            pvCount := cast(s64) beU16(gpos, psOff);
+            if psOff + 2 + pvCount * recSize > gpos.Count  continue;
+            left := covGlyphs[i];
+            if cast(u32) left >= numGlyphs  continue;
+            for j: 0..<pvCount {
+                pvOff := psOff + 2 + j * recSize;
+                right := beU16(gpos, pvOff);
+                adv   := gposReadXAdvance(gpos, pvOff + 2, vf1);
+                if adv != 0 && cast(u32) right < numGlyphs {
+                    arrayAdd(out, .{ Left = left, Right = right, Advance = adv });
+                }
+            }
+        }
+    } else if fmt == 2 {
+        if subOff + 16 > gpos.Count  return;
+        cd1Off := subOff + cast(s64) beU16(gpos, subOff + 8);
+        cd2Off := subOff + cast(s64) beU16(gpos, subOff + 10);
+        c1Count := cast(s64) beU16(gpos, subOff + 12);
+        c2Count := cast(s64) beU16(gpos, subOff + 14);
+        pairSize := sz1 + sz2;
+        tableStart := subOff + 16;
+        if c1Count <= 0 || c2Count <= 0 || tableStart + c1Count * c2Count * pairSize > gpos.Count  return;
+
+        c1Glyphs := gposClassDefGlyphs(gpos, cd1Off, c1Count, numGlyphs);
+        c2Glyphs := gposClassDefGlyphs(gpos, cd2Off, c2Count, numGlyphs);
+
+        // Class 0 in ClassDef1 consists of covered glyphs not explicitly assigned to a class > 0.
+        covGlyphs: [..] u16;
+        covGlyphs.Allocator = TEMP;
+        if gposCoverageGlyphs(gpos, covOff, *covGlyphs) {
+            assigned := newArray(cast(s64) numGlyphs, bool, TEMP);
+            for c1: 1..<c1Count {
+                for g: c1Glyphs[c1]  assigned[cast(s64) g] = true;
+            }
+            for g: covGlyphs {
+                if cast(u32) g < numGlyphs && !assigned[cast(s64) g] {
+                    arrayAdd(*c1Glyphs[0], g);
+                }
+            }
+        }
+
+        for c1: 0..<c1Count {
+            if c1Glyphs[c1].Count == 0  continue;
+            for c2: 1..<c2Count { // skip c2 == 0 (unassigned second glyphs)
+                if c2Glyphs[c2].Count == 0  continue;
+                cellOff := tableStart + (c1 * c2Count + c2) * pairSize;
+                adv := gposReadXAdvance(gpos, cellOff, vf1);
+                if adv == 0  continue;
+                for left: c1Glyphs[c1] {
+                    for right: c2Glyphs[c2] {
+                        arrayAdd(out, .{ Left = left, Right = right, Advance = adv });
+                    }
+                }
+            }
+        }
+    }
+}
+
+parseGPOSKerning :: (gpos: [] u8, numGlyphs: u32, out: *[..] Font.KernPair) {
+    if gpos.Count < 10  return;
+    featListOff   := cast(s64) beU16(gpos, 6);
+    lookupListOff := cast(s64) beU16(gpos, 8);
+    if featListOff + 2 > gpos.Count || lookupListOff + 2 > gpos.Count  return;
+
+    lookupCount := cast(s64) beU16(gpos, lookupListOff);
+    if lookupListOff + 2 + lookupCount * 2 > gpos.Count  return;
+
+    // Collect lookup indices referenced by `kern` features.
+    kernLookups := newArray(lookupCount, bool, TEMP);
+    featCount := cast(s64) beU16(gpos, featListOff);
+    if featListOff + 2 + featCount * 6 > gpos.Count  return;
+
+    for i: 0..<featCount {
+        rec := featListOff + 2 + i * 6;
+        tag := beU32(gpos, rec);
+        if tag != TAG_KERN  continue;
+        fOff := featListOff + cast(s64) beU16(gpos, rec + 4);
+        if fOff + 4 > gpos.Count  continue;
+        liCount := cast(s64) beU16(gpos, fOff + 2);
+        if fOff + 4 + liCount * 2 > gpos.Count  continue;
+        for j: 0..<liCount {
+            idx := cast(s64) beU16(gpos, fOff + 4 + j * 2);
+            if idx >= 0 && idx < lookupCount  kernLookups[idx] = true;
+        }
+    }
+
+    for li: 0..<lookupCount {
+        if !kernLookups[li]  continue;
+        lOff := lookupListOff + cast(s64) beU16(gpos, lookupListOff + 2 + li * 2);
+        if lOff + 6 > gpos.Count  continue;
+        lType := beU16(gpos, lOff);
+        subCount := cast(s64) beU16(gpos, lOff + 4);
+        if lOff + 6 + subCount * 2 > gpos.Count  continue;
+
+        for s: 0..<subCount {
+            subOff := lOff + cast(s64) beU16(gpos, lOff + 6 + s * 2);
+            if lType == 2 {
+                parseGPOSPairPos(gpos, subOff, numGlyphs, out);
+            } else if lType == 9 {
+                // Extension Positioning
+                if subOff + 8 <= gpos.Count {
+                    extType := beU16(gpos, subOff + 2);
+                    extOff  := subOff + cast(s64) beU32(gpos, subOff + 4);
+                    if extType == 2  parseGPOSPairPos(gpos, extOff, numGlyphs, out);
+                }
+            }
+        }
+    }
+}
+
+codepointInRanges :: (cp: u32, ranges: [] CodepointRange) -> bool {
+    if ranges.Count == 0  return true;
+    for r: ranges {
+        if cp >= r.Start && cp <= r.End  return true;
+    }
+    return false;
+}
+
+#scope_export
+
+CodepointRange :: struct {
+    Start: u32;
+    End:   u32;     // inclusive
+}
+
+ConvertOptions :: struct {
+    FaceIndex:      s32 = 0;
+    IncludeKerning: bool = true;
+    Ranges:         [] CodepointRange;
+}
+
+ConvertError :: enum u8 {
+    None;
+    InvalidFile;
+    UnsupportedFormat;
+    FaceIndexOutOfRange;
+    MissingTable;
+    CorruptTable;
+    OutOfMemory;
+}
+
+// Converts a TrueType (.ttf or .ttc) file in memory into a Font.Font structure.
+// Free the returned Font with Font.freeFont(*font).
+convertTTF :: (data: [] u8, options := ConvertOptions.{}, allocator := context.Allocator) -> Font.Font, ConvertError {
+    if data.Count < 12  return .{}, .InvalidFile;
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    // Determine SFNT header offset (single TTF vs TTC collection).
+    sfntOffset: s64 = 0;
+    sfntTag := beU32(data, 0);
+    if sfntTag == TAG_TTCF {
+        if data.Count < 12  return .{}, .InvalidFile;
+        numFaces := cast(s32) beU32(data, 8);
+        if options.FaceIndex < 0 || options.FaceIndex >= numFaces  return .{}, .FaceIndexOutOfRange;
+        offPos := 12 + cast(s64) options.FaceIndex * 4;
+        if offPos + 4 > data.Count  return .{}, .InvalidFile;
+        sfntOffset = cast(s64) beU32(data, offPos);
+        if sfntOffset + 12 > data.Count  return .{}, .InvalidFile;
+        sfntTag = beU32(data, sfntOffset);
+    }
+
+    if sfntTag == TAG_OTTO  return .{}, .UnsupportedFormat; // CFF/OpenType outlines not supported
+    if sfntTag != 0x00010000 && sfntTag != TAG_TRUE  return .{}, .InvalidFile;
+
+    headTbl := findTable(data, sfntOffset, TAG_HEAD);
+    maxpTbl := findTable(data, sfntOffset, TAG_MAXP);
+    hheaTbl := findTable(data, sfntOffset, TAG_HHEA);
+    hmtxTbl := findTable(data, sfntOffset, TAG_HMTX);
+    locaTbl := findTable(data, sfntOffset, TAG_LOCA);
+    glyfTbl := findTable(data, sfntOffset, TAG_GLYF);
+    cmapTbl := findTable(data, sfntOffset, TAG_CMAP);
+
+    if !headTbl.Found || !maxpTbl.Found || !hheaTbl.Found || !hmtxTbl.Found ||
+       !locaTbl.Found || !glyfTbl.Found || !cmapTbl.Found {
+        return .{}, .MissingTable;
+    }
+
+    if headTbl.Data.Count < 54 || maxpTbl.Data.Count < 6 || hheaTbl.Data.Count < 36 {
+        return .{}, .CorruptTable;
+    }
+
+    // Parse head
+    unitsPerEm       := beU16(headTbl.Data, 18);
+    boundsMinX       := beS16(headTbl.Data, 36);
+    boundsMinY       := beS16(headTbl.Data, 38);
+    boundsMaxX       := beS16(headTbl.Data, 40);
+    boundsMaxY       := beS16(headTbl.Data, 42);
+    macStyle         := beU16(headTbl.Data, 44);
+    indexToLocFormat := beS16(headTbl.Data, 50);
+    if unitsPerEm == 0 || (indexToLocFormat != 0 && indexToLocFormat != 1)  return .{}, .CorruptTable;
+
+    // Parse maxp
+    numGlyphs := cast(u32) beU16(maxpTbl.Data, 4);
+    if numGlyphs == 0  return .{}, .CorruptTable;
+
+    // Parse hhea
+    ascent          := beS16(hheaTbl.Data, 4);
+    descent         := beS16(hheaTbl.Data, 6);
+    lineGap         := beS16(hheaTbl.Data, 8);
+    numHMetrics     := cast(s64) beU16(hheaTbl.Data, 34);
+    if numHMetrics <= 0 || cast(u32) numHMetrics > numGlyphs  return .{}, .CorruptTable;
+
+    // Optional OS/2 table
+    weight: u16 = 400;
+    capHeight: s16 = 0;
+    xHeight: s16 = 0;
+    flags: Font.FontFlags;
+    if (macStyle & 0x0001) != 0  flags |= .Bold;
+    if (macStyle & 0x0002) != 0  flags |= .Italic;
+
+    os2Tbl := findTable(data, sfntOffset, TAG_OS2);
+    if os2Tbl.Found && os2Tbl.Data.Count >= 78 {
+        os2Ver := beU16(os2Tbl.Data, 0);
+        weight = beU16(os2Tbl.Data, 4);
+        fsSelection := beU16(os2Tbl.Data, 62);
+        if (fsSelection & 0x0001) != 0  flags |= .Italic;
+        if (fsSelection & 0x0020) != 0  flags |= .Bold;
+        if (fsSelection & 0x0080) != 0 {
+            // USE_TYPO_METRICS
+            ascent  = beS16(os2Tbl.Data, 68);
+            descent = beS16(os2Tbl.Data, 70);
+            lineGap = beS16(os2Tbl.Data, 72);
+        }
+        if os2Ver >= 2 && os2Tbl.Data.Count >= 90 {
+            xHeight   = beS16(os2Tbl.Data, 86);
+            capHeight = beS16(os2Tbl.Data, 88);
+        }
+    }
+
+    // Optional post table
+    underlinePos: s16 = 0;
+    underlineThick: s16 = 0;
+    postTbl := findTable(data, sfntOffset, TAG_POST);
+    if postTbl.Found && postTbl.Data.Count >= 16 {
+        underlinePos   = beS16(postTbl.Data, 8);
+        underlineThick = beS16(postTbl.Data, 10);
+        if beU32(postTbl.Data, 12) != 0  flags |= .Monospace;
+    }
+
+    // Optional name table
+    familyTmp := "";
+    styleTmp  := "";
+    nameTbl := findTable(data, sfntOffset, TAG_NAME);
+    if nameTbl.Found {
+        f16, ok16 := extractName(nameTbl.Data, 16, TEMP);
+        if ok16 {
+            familyTmp = f16;
+        } else {
+            f1, ok1 := extractName(nameTbl.Data, 1, TEMP);
+            if ok1  familyTmp = f1;
+        }
+        s17, ok17 := extractName(nameTbl.Data, 17, TEMP);
+        if ok17 {
+            styleTmp = s17;
+        } else {
+            s2, ok2 := extractName(nameTbl.Data, 2, TEMP);
+            if ok2  styleTmp = s2;
+        }
+    }
+
+    // Parse hmtx
+    advances := newArray(cast(s64) numGlyphs, s16, TEMP);
+    lsbs     := newArray(cast(s64) numGlyphs, s16, TEMP);
+    if numHMetrics * 4 > hmtxTbl.Data.Count  return .{}, .CorruptTable;
+    lastAdv: s16 = 0;
+    for i: 0..<numHMetrics {
+        lastAdv     = cast(s16) beU16(hmtxTbl.Data, i * 4);
+        advances[i] = lastAdv;
+        lsbs[i]     = beS16(hmtxTbl.Data, i * 4 + 2);
+    }
+    extraStart := numHMetrics * 4;
+    for i: numHMetrics..<cast(s64) numGlyphs {
+        advances[i] = lastAdv;
+        off := extraStart + (i - numHMetrics) * 2;
+        if off + 2 <= hmtxTbl.Data.Count  lsbs[i] = beS16(hmtxTbl.Data, off);
+    }
+
+    // Parse cmap
+    mappings: [..] CPMapping;
+    mappings.Allocator = TEMP;
+    if !parseCmap(cmapTbl.Data, numGlyphs, *mappings)  return .{}, .CorruptTable;
+    sortMappings(mappings);
+
+    // Filter mappings by requested ranges and deduplicate codepoints.
+    filtered: [..] CPMapping;
+    filtered.Allocator = TEMP;
+    for i: 0..<mappings.Count {
+        m := mappings[i];
+        if i > 0 && m.Codepoint == mappings[i - 1].Codepoint  continue;
+        if !codepointInRanges(m.Codepoint, options.Ranges)  continue;
+        arrayAdd(*filtered, m);
+    }
+
+    // Determine glyph remapping (identity when no ranges are specified, dense subset otherwise).
+    oldToNew := newArray(cast(s64) numGlyphs, s32, TEMP);
+    newToOld: [..] u32;
+    newToOld.Allocator = TEMP;
+
+    if options.Ranges.Count == 0 {
+        for i: 0..<cast(s64) numGlyphs {
+            oldToNew[i] = cast(s32) i;
+            arrayAdd(*newToOld, cast(u32) i);
+        }
+    } else {
+        for i: 0..<cast(s64) numGlyphs  oldToNew[i] = -1;
+        // Always retain glyph 0 (.notdef)
+        oldToNew[0] = 0;
+        arrayAdd(*newToOld, 0);
+        for m: filtered {
+            g := cast(s64) m.Glyph;
+            if oldToNew[g] < 0 {
+                oldToNew[g] = cast(s32) newToOld.Count;
+                arrayAdd(*newToOld, m.Glyph);
+            }
+        }
+    }
+
+    // Compact filtered mappings into contiguous CmapRanges.
+    cmapRanges: [..] Font.CmapRange;
+    cmapRanges.Allocator = TEMP;
+    for m: filtered {
+        newGID := cast(u32) oldToNew[cast(s64) m.Glyph];
+        if cmapRanges.Count > 0 {
+            last := *cmapRanges[cmapRanges.Count - 1];
+            if m.Codepoint == last.StartCodepoint + last.Count &&
+               newGID == last.StartGlyph + last.Count {
+                last.Count += 1;
+                continue;
+            }
+        }
+        arrayAdd(*cmapRanges, .{ StartCodepoint = m.Codepoint, Count = 1, StartGlyph = newGID });
+    }
+
+    // Decode all retained glyphs.
+    outGlyphs: [..] Font.Glyph;
+    outGlyphs.Allocator = TEMP;
+    outContours: [..] Font.Contour;
+    outContours.Allocator = TEMP;
+    outEdges: [..] Font.Edge;
+    outEdges.Allocator = TEMP;
+
+    for newIdx: 0..<newToOld.Count {
+        oldGID := newToOld[newIdx];
+        firstContour := cast(u32) outContours.Count;
+        firstEdge    := cast(u32) outEdges.Count;
+        metricsGID: s32 = -1;
+
+        if !decodeGlyph(locaTbl.Data, glyfTbl.Data, indexToLocFormat, numGlyphs, oldGID, .{}, 0, *outContours, *outEdges, null, *metricsGID) {
+            return .{}, .CorruptTable;
+        }
+
+        contourCount := cast(u32) outContours.Count - firstContour;
+        edgeCount    := cast(u32) outEdges.Count - firstEdge;
+
+        mGID := ifx metricsGID >= 0 && cast(u32) metricsGID < numGlyphs then cast(s64) metricsGID else cast(s64) oldGID;
+        g: Font.Glyph;
+        g.AdvanceWidth    = advances[mGID];
+        g.LeftSideBearing = lsbs[mGID];
+        g.FirstContour    = firstContour;
+        g.ContourCount    = contourCount;
+        g.FirstEdge       = firstEdge;
+        g.EdgeCount       = edgeCount;
+
+        if edgeCount > 0 {
+            minX: f32 = 1e30;
+            minY: f32 = 1e30;
+            maxX: f32 = -1e30;
+            maxY: f32 = -1e30;
+            for ei: cast(s64) firstEdge..<cast(s64) (firstEdge + edgeCount) {
+                e := outEdges[ei];
+                minX = Math.min(minX, Math.min(e.X0, e.X1));
+                minY = Math.min(minY, Math.min(e.Y0, e.Y1));
+                maxX = Math.max(maxX, Math.max(e.X0, e.X1));
+                maxY = Math.max(maxY, Math.max(e.Y0, e.Y1));
+                if e.Kind == .Quad {
+                    minX = Math.min(minX, e.CX);
+                    minY = Math.min(minY, e.CY);
+                    maxX = Math.max(maxX, e.CX);
+                    maxY = Math.max(maxY, e.CY);
+                }
+            }
+            g.XMin = cast(s16) Math.clamp(cast(s32) Math.floor(minX), -32768, 32767);
+            g.YMin = cast(s16) Math.clamp(cast(s32) Math.floor(minY), -32768, 32767);
+            g.XMax = cast(s16) Math.clamp(cast(s32) Math.ceil(maxX), -32768, 32767);
+            g.YMax = cast(s16) Math.clamp(cast(s32) Math.ceil(maxY), -32768, 32767);
+        }
+
+        arrayAdd(*outGlyphs, g);
+    }
+
+    // Parse kerning (kern + GPOS)
+    rawKern: [..] Font.KernPair;
+    rawKern.Allocator = TEMP;
+    if options.IncludeKerning {
+        kernTbl := findTable(data, sfntOffset, TAG_KERN);
+        if kernTbl.Found  parseKernTable(kernTbl.Data, numGlyphs, *rawKern);
+        gposTbl := findTable(data, sfntOffset, TAG_GPOS);
+        if gposTbl.Found  parseGPOSKerning(gposTbl.Data, numGlyphs, *rawKern);
+    }
+
+    remappedKern: [..] Font.KernPair;
+    remappedKern.Allocator = TEMP;
+    for p: rawKern {
+        nl := oldToNew[cast(s64) p.Left];
+        nr := oldToNew[cast(s64) p.Right];
+        if nl >= 0 && nr >= 0 && nl <= 0xFFFF && nr <= 0xFFFF {
+            arrayAdd(*remappedKern, .{ Left = cast(u16) nl, Right = cast(u16) nr, Advance = p.Advance });
+        }
+    }
+    sortKernPairs(remappedKern);
+
+    finalKern: [..] Font.KernPair;
+    finalKern.Allocator = TEMP;
+    for i: 0..<remappedKern.Count {
+        p := remappedKern[i];
+        if i > 0 && kernKey(p) == kernKey(remappedKern[i - 1])  continue;
+        arrayAdd(*finalKern, p);
+    }
+
+    if finalKern.Count > 0  flags |= .HasKerning;
+
+    // Assemble final Font using the caller's allocator.
+    font: Font.Font;
+    font.Flags = flags;
+    font.Allocator = allocator;
+    font.Metrics = .{
+        UnitsPerEm         = unitsPerEm,
+        Weight             = weight,
+        Ascent             = ascent,
+        Descent            = descent,
+        LineGap            = lineGap,
+        CapHeight          = capHeight,
+        XHeight            = xHeight,
+        UnderlinePosition  = underlinePos,
+        UnderlineThickness = underlineThick,
+        BoundsMinX         = boundsMinX,
+        BoundsMinY         = boundsMinY,
+        BoundsMaxX         = boundsMaxX,
+        BoundsMaxY         = boundsMaxY
+    };
+
+    strSize := familyTmp.Count + styleTmp.Count;
+    if strSize > 0 {
+        font.StringPool = newArray(strSize, u8, allocator);
+        if font.StringPool.Data == null  return .{}, .OutOfMemory;
+        if familyTmp.Count > 0 {
+            copyMemory(font.StringPool.Data, familyTmp.Data, familyTmp.Count);
+            font.Family = cast(string) font.StringPool[0..<familyTmp.Count];
+        }
+        if styleTmp.Count > 0 {
+            copyMemory(*font.StringPool[familyTmp.Count], styleTmp.Data, styleTmp.Count);
+            font.Style = cast(string) font.StringPool[familyTmp.Count..<strSize];
+        }
+    }
+
+    if cmapRanges.Count > 0 {
+        font.Cmap = newArray(cmapRanges.Count, Font.CmapRange, allocator);
+        if font.Cmap.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.Cmap.Data, cmapRanges.Data, cmapRanges.Count * sizeOf(Font.CmapRange));
+    }
+
+    font.Glyphs = newArray(outGlyphs.Count, Font.Glyph, allocator);
+    if font.Glyphs.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+    copyMemory(font.Glyphs.Data, outGlyphs.Data, outGlyphs.Count * sizeOf(Font.Glyph));
+
+    if outContours.Count > 0 {
+        font.Contours = newArray(outContours.Count, Font.Contour, allocator);
+        if font.Contours.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.Contours.Data, outContours.Data, outContours.Count * sizeOf(Font.Contour));
+    }
+
+    if outEdges.Count > 0 {
+        font.Edges = newArray(outEdges.Count, Font.Edge, allocator);
+        if font.Edges.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.Edges.Data, outEdges.Data, outEdges.Count * sizeOf(Font.Edge));
+    }
+
+    if finalKern.Count > 0 {
+        font.Kerning = newArray(finalKern.Count, Font.KernPair, allocator);
+        if font.Kerning.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.Kerning.Data, finalKern.Data, finalKern.Count * sizeOf(Font.KernPair));
+    }
+
+    return font, .None;
+}

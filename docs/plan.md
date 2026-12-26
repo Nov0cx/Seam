@@ -380,14 +380,14 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 ### New features in the compiler
 
-Stage 0 is the latest release. Tag a release that has these features (`v0.3.0` has all of them), then use them in `compiler/` and `modules/`:
+Stage 0 is the latest release. Tag a release that has these features (`v0.4.0` has all of them), then use them in `compiler/` and `modules/`:
 
 - [x] `OutputPath` and `ImportPath` of `BuildOptions` start at the build directory. `compiler/Build.sm` makes `out=` absolute with `compilerWorkingDirectory()`
 - [x] `p[i]` on a pointer instead of `(p + i).*` (about 50 places in `compiler/` and `modules/`)
 - [x] `#char "x"` instead of a number with a `// 'x'` comment (about 30 places)
 - [x] `T.[...]` without a count instead of `[N] T.[...]` (about 260 places)
 - [x] `[N] T` as a `[] T` argument instead of `a[0..<a.Count]` (about 40 places)
-- [ ] Slice literals (`[] T.[...]`, and `.[...]` where a `[] T` is expected) in `compiler/` and in the modules that it imports: only after a release has the fix. The compilers up to that release crash on them
+- [x] Slice literals (`[] T.[...]`, and `.[...]` where a `[] T` is expected) instead of a local array and `a[0..<N]` (about 210 places in `compiler/`). They need `v0.4.0` or later as stage 0
 - [x] `#simd` types and the `Simd` module in the hot loops of the compiler: lexer (identifier and whitespace scans), `Strings` (byte search, compare), hashing in `HashMap` and `Link`, `zeroBytes` and `copyBytes`. Measure each change with the compile-speed benchmarks; keep the scalar code where SIMD is not faster
   - Lexer: the scan to the end of a line comment uses 16-byte vectors: lex time 5 to 7 percent less (typecheck of the compiler and of `single-93k`, median of 25 runs). A vector identifier scan made the lex time of `single-93k` 4 percent more (identifiers are short) and is not used
   - `Strings` byte search and compare: not in the hot paths of the compiler (string `==` is `__seam_str_eq` of the runtime). Scalar
@@ -588,10 +588,14 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [ ] `JSON`: JSONPath (RFC 9535), JSON Schema, creation of a JSON Patch from two trees, `HashMap` fields in `encode` and `decode`, default values of the fields for new array elements in `decode`, UTF-16 input
   - [x] `INI` (zlib): `for INI.entries(text)` with sections, comments, quoted texts and an error for each bad line; `find`, `parseBool`, `writeSection` and `writePair`; test `tests/run/ini.sm`, example `examples/14_modules/ini.sm`
   - [x] `XML` (zlib): XML 1.0 (Fifth Edition) and Namespaces in XML 1.0 parser and writer; UTF-8 and UTF-16 BOM, EOL normalization, internal DTD subset (`ENTITY`, `ATTLIST`, `ELEMENT`, `NOTATION`), entity expansion with cycle and size limits, arena-backed DOM, streaming `for XML.events(text)`, `parseFile` and `Writer`; test `tests/run/xml.sm`, example `examples/14_modules/xml.sm`
-- [ ] Data-only font format (with a tool to convert `ttf` into this format)
-- [ ] Vulkan, DirectX, Metal bindings
+- [x] Data-only font format (with a tool to convert `ttf` into this format)
+  - Standard module `modules/Font` (zlib): flat little-endian `.smf` binary format (metrics, sorted range-compressed `CmapRange` table, `Glyph` metrics, `Contour` and explicit `Line`/`Quad` `Edge` outlines with no hinting bytecode or compound indirections, sorted `KernPair` table); `load`, `loadFile` (`FileSystem`), `encode`, `glyphForCodepoint`, `hasCodepoint`, `kerning`, `measureText`, analytic antialiased rasterizer (`rasterizeGlyph`), exact cubic-root SDF generator (`rasterizeGlyphSDF`), and `AtlasPacker`; test `tests/run/font.sm`, example `examples/14_modules/font.sm`
+  - Converter tool `tools/ttf2smf/main.sm` (Apache 2.0): pure Seam TrueType (`.ttf` and `.ttc`) parser for `head`, `maxp`, `hhea`, `hmtx`, `loca`, `glyf` (simple and recursive compound glyphs with 2x2 transforms and matched-point attachment), `cmap` (formats 0, 4, 6, 12), `OS/2`, `post`, `name`, `kern` (format 0) and `GPOS` (PairPos formats 1 and 2); supports codepoint subsetting (`--range`, `--ascii`, `--latin`), collection face selection (`--index`) and `--info`
+- [ ] Vulkan, DirectX, OpenGL, Metal bindings
   - [x] Standard module `modules/Vulkan` (full Vulkan 1.4.350 C API + Vulkan Video bindings generated from Khronos `vk.xml` and `video.xml` by `tools/gen_vulkan/main.sm`, cross-platform dynamic loader `loadLibrary` / `loadGlobalProcs` / `loadInstanceProcs` / `loadDeviceProcs`, default `sType` values, `#c_layout` bitfields, 32/64-bit `enum_flags`), test `tests/run/vulkan.sm`, example `examples/14_modules/vulkan.sm`
-  - [ ] DirectX and Metal bindings
+  - [x] Standard module `modules/OpenGL` (OpenGL 1.0 to 4.6 + ARB/KHR/EXT bindings generated from Khronos `gl.xml` by `tools/gen_opengl/main.sm`: 2,523 constants, 1,434 commands, cross-platform dynamic loader `loadLibrary` / `getProcAddress` / `loadProcs` / `loadProcsC`), test `tests/run/opengl.sm`, example `examples/14_modules/opengl.sm`
+  - [x] Standard module `modules/DirectX` (DXGI 1.6, D3DCommon, D3D12 + Debug Layer, D3D11.4 + Debug Layer, and D3DCompiler bindings generated from Windows SDK `CINTERFACE` headers by `tools/gen_directx/main.sm` with `CBindings`: 1,315 declarations, 221 COM interface GUIDs, COM reference-counting helpers, runtime DLL loaders `loadDXGI` / `loadD3D12` / `loadD3D11` / `loadD3DCompiler`), test `tests/run/directx.sm`, example `examples/14_modules/directx.sm`
+  - [ ] Metal bindings
 - [x] low level windowing lib
   - Standard module `modules/Window` (`Window.smi` interface with `OS` impl for Win32, Wayland and X11 via `dlopen`, and `Headless` impl for tests; `Scancode` + `Key` + `LogicalChar` + `TextInput`, `forExpansion` event loop, `#optional` native handle and software blit procs), test `tests/run/window.sm`, example `examples/14_modules/window.sm`
 - [x] retained mode ui lib with some metaprogramming and macro tricks to make it more imgui

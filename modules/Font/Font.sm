@@ -1,0 +1,335 @@
+// Font module: data-only font format (.smf) loader, writer, metrics and rasterizer (zlib license, see LICENSE-ZLIB).
+//
+// The .smf format stores pure font data in flat little-endian tables with no hinting bytecode,
+// no compound glyph indirections and no implicit curve midpoints. Convert TrueType (.ttf/.ttc)
+// files offline with `tools/ttf2smf/main.sm`.
+//
+//     Font :: #import "Font";
+//     FS   :: #import "FileSystem"(impl = "OS");
+//
+//     font, err := Font.loadFile(FS, "ui.smf");
+//     if err != .None  return;
+//     defer Font.freeFont(*font);
+//
+//     scale := Font.scaleForPixelHeight(*font, 24.0);
+//     gid   := Font.glyphForCodepoint(*font, cast(u32) 'A');
+//     bmp   := Font.rasterizeGlyph(*font, gid, scale);
+//     defer Font.freeBitmap(*bmp);
+
+#import "Core";
+Math       :: #import "Math";
+Str        :: #import "Strings";
+FileSystem :: #interface "FileSystem";
+
+#load "format.sm";
+#load "raster.sm";
+
+FORMAT_MAGIC   :: [4] u8.[83, 77, 70, 0]; // "SMF\0"
+FORMAT_VERSION :: cast(u32) 1;
+HEADER_SIZE    :: 80;
+
+Error :: enum u8 {
+    None;
+    InvalidHeader;
+    UnsupportedVersion;
+    CorruptData;
+    OutOfMemory;
+    FileError;
+}
+
+FontFlags :: enum_flags u32 {
+    Italic;
+    Bold;
+    Monospace;
+    HasKerning;
+}
+
+GlyphID :: u32;
+
+Metrics :: struct {
+    UnitsPerEm:         u16;
+    Weight:             u16;
+    Ascent:             s16;    // positive above the baseline
+    Descent:            s16;    // negative below the baseline
+    LineGap:            s16;
+    CapHeight:          s16;
+    XHeight:            s16;
+    UnderlinePosition:  s16;
+    UnderlineThickness: s16;
+    BoundsMinX:         s16;
+    BoundsMinY:         s16;
+    BoundsMaxX:         s16;
+    BoundsMaxY:         s16;
+}
+
+ScaledMetrics :: struct {
+    Scale:              f32;
+    Ascent:             f32;
+    Descent:            f32;    // negative below the baseline
+    LineGap:            f32;
+    LineHeight:         f32;
+    CapHeight:          f32;
+    XHeight:            f32;
+    UnderlinePosition:  f32;
+    UnderlineThickness: f32;
+}
+
+// Maps contiguous codepoints [StartCodepoint ..< StartCodepoint + Count]
+// to glyph IDs [StartGlyph ..< StartGlyph + Count].
+CmapRange :: struct {
+    StartCodepoint: u32;
+    Count:          u32;
+    StartGlyph:     u32;
+}
+
+Glyph :: struct {
+    AdvanceWidth:    s16;
+    LeftSideBearing: s16;
+    XMin:            s16;
+    YMin:            s16;
+    XMax:            s16;
+    YMax:            s16;
+    FirstContour:    u32;
+    ContourCount:    u32;
+    FirstEdge:       u32;
+    EdgeCount:       u32;
+}
+
+Contour :: struct {
+    FirstEdge: u32;
+    EdgeCount: u32;
+}
+
+EdgeKind :: enum u8 {
+    Line = 0;
+    Quad = 1;
+}
+
+// Explicit outline edge in font units (Y-up).
+Edge :: struct {
+    Kind: EdgeKind;
+    X0:   f32;
+    Y0:   f32;
+    CX:   f32;  // control point for Quad; 0 for Line
+    CY:   f32;
+    X1:   f32;
+    Y1:   f32;
+}
+
+KernPair :: struct {
+    Left:    u16;
+    Right:   u16;
+    Advance: s16;
+}
+
+Font :: struct {
+    Family:     string;
+    Style:      string;
+    Flags:      FontFlags;
+    Metrics:    Metrics;
+    Cmap:       [] CmapRange;
+    Glyphs:     [] Glyph;
+    Contours:   [] Contour;
+    Edges:      [] Edge;
+    Kerning:    [] KernPair;
+    StringPool: [] u8;
+    Allocator:  Allocator;
+}
+
+// Pixel bounding box of a glyph in Y-down coordinates relative to the baseline (Y = 0).
+GlyphBox :: struct {
+    X0:     s32;
+    Y0:     s32;
+    X1:     s32;
+    Y1:     s32;
+    Width:  s32;
+    Height: s32;
+}
+
+Bitmap :: struct {
+    Width:     s32;
+    Height:    s32;
+    OffsetX:   s32;     // horizontal pixel offset from pen X to bitmap left
+    OffsetY:   s32;     // vertical pixel offset from baseline Y to bitmap top (negative = above baseline)
+    Pixels:    [] u8;
+    Allocator: Allocator;
+}
+
+freeFont :: (font: *Font) {
+    if font == null  return;
+    a := font.Allocator;
+    if font.StringPool.Data != null  free(font.StringPool.Data, font.StringPool.Count, a);
+    if font.Cmap.Data != null        free(font.Cmap.Data, font.Cmap.Count * sizeOf(CmapRange), a);
+    if font.Glyphs.Data != null      free(font.Glyphs.Data, font.Glyphs.Count * sizeOf(Glyph), a);
+    if font.Contours.Data != null    free(font.Contours.Data, font.Contours.Count * sizeOf(Contour), a);
+    if font.Edges.Data != null       free(font.Edges.Data, font.Edges.Count * sizeOf(Edge), a);
+    if font.Kerning.Data != null     free(font.Kerning.Data, font.Kerning.Count * sizeOf(KernPair), a);
+    font.* = .{};
+}
+
+freeBitmap :: (bmp: *Bitmap) {
+    if bmp == null  return;
+    if bmp.Pixels.Data != null  free(bmp.Pixels.Data, bmp.Pixels.Count, bmp.Allocator);
+    bmp.* = .{};
+}
+
+loadFile :: ($FS: FileSystem, path: string, allocator := context.Allocator) -> Font, Error {
+    mark := tempMark();
+    defer tempRewind(mark);
+    bytes, err := FS.readEntireFile(path, TEMP);
+    if err != .None  return .{}, .FileError;
+    return load(bytes, allocator);
+}
+
+// Looks up the glyph ID for a Unicode codepoint. Returns 0 (.notdef) if unmapped.
+glyphForCodepoint :: (font: *Font, cp: u32) -> GlyphID {
+    lo: s64 = 0;
+    hi := font.Cmap.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        r := font.Cmap[mid];
+        if cp < r.StartCodepoint {
+            hi = mid;
+        } else if cp - r.StartCodepoint >= r.Count {
+            lo = mid + 1;
+        } else {
+            return r.StartGlyph + (cp - r.StartCodepoint);
+        }
+    }
+    return 0;
+}
+
+hasCodepoint :: (font: *Font, cp: u32) -> bool {
+    lo: s64 = 0;
+    hi := font.Cmap.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        r := font.Cmap[mid];
+        if cp < r.StartCodepoint {
+            hi = mid;
+        } else if cp - r.StartCodepoint >= r.Count {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+getGlyph :: (font: *Font, id: GlyphID) -> Glyph {
+    idx := cast(s64) id;
+    if idx >= 0 && idx < font.Glyphs.Count  return font.Glyphs[idx];
+    if font.Glyphs.Count > 0  return font.Glyphs[0];
+    return .{};
+}
+
+glyphEdges :: (font: *Font, id: GlyphID) -> [] Edge {
+    g := getGlyph(font, id);
+    if g.EdgeCount == 0  return .[];
+    start := cast(s64) g.FirstEdge;
+    end   := start + cast(s64) g.EdgeCount;
+    return font.Edges[start..<end];
+}
+
+glyphContours :: (font: *Font, id: GlyphID) -> [] Contour {
+    g := getGlyph(font, id);
+    if g.ContourCount == 0  return .[];
+    start := cast(s64) g.FirstContour;
+    end   := start + cast(s64) g.ContourCount;
+    return font.Contours[start..<end];
+}
+
+contourEdges :: (font: *Font, contour: Contour) -> [] Edge {
+    if contour.EdgeCount == 0  return .[];
+    start := cast(s64) contour.FirstEdge;
+    end   := start + cast(s64) contour.EdgeCount;
+    return font.Edges[start..<end];
+}
+
+// Looks up the kerning adjustment in font units for (left, right).
+kerning :: (font: *Font, left: GlyphID, right: GlyphID) -> s16 {
+    if font.Kerning.Count == 0 || left > 0xFFFF || right > 0xFFFF  return 0;
+    key := (left << 16) | right;
+    lo: s64 = 0;
+    hi := font.Kerning.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        p := font.Kerning[mid];
+        pkey := (cast(u32) p.Left << 16) | cast(u32) p.Right;
+        if key < pkey {
+            hi = mid;
+        } else if key > pkey {
+            lo = mid + 1;
+        } else {
+            return p.Advance;
+        }
+    }
+    return 0;
+}
+
+// Scale factor mapping font units to pixels where (Ascent - Descent) equals pixelHeight.
+scaleForPixelHeight :: (font: *Font, pixelHeight: f32) -> f32 {
+    span := cast(s32) font.Metrics.Ascent - cast(s32) font.Metrics.Descent;
+    if span <= 0  return scaleForEmHeight(font, pixelHeight);
+    return pixelHeight / cast(f32) span;
+}
+
+// Scale factor mapping font units to pixels where UnitsPerEm equals emHeight.
+scaleForEmHeight :: (font: *Font, emHeight: f32) -> f32 {
+    if font.Metrics.UnitsPerEm == 0  return 0;
+    return emHeight / cast(f32) font.Metrics.UnitsPerEm;
+}
+
+getScaledMetrics :: (font: *Font, scale: f32) -> ScaledMetrics {
+    m := font.Metrics;
+    ascent  := cast(f32) m.Ascent * scale;
+    descent := cast(f32) m.Descent * scale;
+    lineGap := cast(f32) m.LineGap * scale;
+    return .{
+        Scale              = scale,
+        Ascent             = ascent,
+        Descent            = descent,
+        LineGap            = lineGap,
+        LineHeight         = ascent - descent + lineGap,
+        CapHeight          = cast(f32) m.CapHeight * scale,
+        XHeight            = cast(f32) m.XHeight * scale,
+        UnderlinePosition  = cast(f32) m.UnderlinePosition * scale,
+        UnderlineThickness = cast(f32) m.UnderlineThickness * scale
+    };
+}
+
+// Computes the pixel bounding box of a glyph in Y-down coordinates relative to the baseline.
+getGlyphBox :: (font: *Font, id: GlyphID, scale: f32, shiftX: f32 = 0, shiftY: f32 = 0) -> GlyphBox {
+    g := getGlyph(font, id);
+    if g.EdgeCount == 0 || scale <= 0  return .{};
+    x0 := cast(s32) Math.floor(cast(f32) g.XMin * scale + shiftX);
+    y0 := cast(s32) Math.floor(cast(f32) -g.YMax * scale + shiftY);
+    x1 := cast(s32) Math.ceil(cast(f32) g.XMax * scale + shiftX);
+    y1 := cast(s32) Math.ceil(cast(f32) -g.YMin * scale + shiftY);
+    if x1 <= x0 || y1 <= y0  return .{};
+    return .{ X0 = x0, Y0 = y0, X1 = x1, Y1 = y1, Width = x1 - x0, Height = y1 - y0 };
+}
+
+// Measures the horizontal advance of a UTF-8 string in pixels.
+measureText :: (font: *Font, text: string, scale: f32, letterSpacing: f32 = 0, useKerning: bool = true) -> f32 {
+    if text.Count == 0 || scale <= 0  return 0;
+    x: f32 = 0;
+    prev: GlyphID = 0;
+    hasPrev := false;
+    i: s64 = 0;
+    for i < text.Count {
+        cp, sz, _ := Str.decode(text[i..<text.Count]);
+        if sz <= 0  break;
+        i += sz;
+        gid := glyphForCodepoint(font, cp);
+        if hasPrev {
+            if useKerning  x += cast(f32) kerning(font, prev, gid) * scale;
+            x += letterSpacing;
+        }
+        g := getGlyph(font, gid);
+        x += cast(f32) g.AdvanceWidth * scale;
+        prev = gid;
+        hasPrev = true;
+    }
+    return x;
+}

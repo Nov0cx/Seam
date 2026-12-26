@@ -157,6 +157,7 @@ seam build examples/10_build/Build.sm - test
 | `xml.sm` | The XML module: parse, query, stream and write XML 1.0 documents |
 | `json.sm` | The JSON module: parse, query, change and write JSON, and map it to structs |
 | `image.sm` | The Image module: probe, encode and decode images |
+| `font.sm` | The Font module: encode and load `.smf` fonts, measure text, rasterize bitmaps and SDFs |
 | `model.sm` | The Model module: load a 3D scene and sample its animation |
 | `time_random_process.sm` | Clock, Random, Process |
 | `network.sm` | TCP with the Net module, on the OS and in memory |
