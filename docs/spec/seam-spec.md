@@ -150,7 +150,7 @@ Modules inside `modules/Prelude/` (`Memory`, `Rand`) are loaded automatically in
 | `string` | `{ Data: *u8; Count: s64; }` (16 bytes) | Immutable UTF-8 byte slice, not NUL-terminated |
 | `void` | 0 bytes | Empty type |
 | `*T` | 8 bytes (64-bit targets) | Pointer to `T`; zero value is `null` |
-| `~T`, `~s16 T` | 4 bytes (`s32` default) or explicit signed int | Relative pointer: signed byte offset from its own address (`0` is null) |
+| `~T`, `~s16 T` | 4 bytes (`s32` default) or explicit signed int | Relative pointer: signed byte offset from its own address (`0` is null). A copy to another address encodes the offset again and keeps the target. An offset that does not fit traps in debug builds and `#run` |
 | `[N] T` | `N * sizeOf(T)` | Fixed-size array stored inline |
 | `[] T` | `{ Data: *T; Count: s64; }` (16 bytes) | Slice view |
 | `[..] T` | `{ Data: *T; Count: s64; Allocated: s64; Allocator: Allocator; }` (40 bytes) | Dynamic array |
@@ -509,7 +509,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 
 - Values of size 0 have no parts.
 - Values of 1 to 16 bytes are split into one or two 8-byte parts. A part containing only `f32`/`f64` bytes is class `SSE`; every other part is class `INTEGER`.
-- Values larger than 16 bytes are passed by read-only pointer (callee copies only on write or address-of) and returned via a hidden destination pointer passed before declared parameters.
+- Values larger than 16 bytes, and structs and arrays that contain a relative pointer, are passed by read-only pointer (callee copies only on write or address-of) and returned via a hidden destination pointer passed before declared parameters.
 
 ### Registers (x86-64)
 
