@@ -247,8 +247,8 @@ lowerRunCode :: (l: *Lowerer, run: *Check.RunInfo, alloc: Allocator) -> RunModul
     body, bodyRef := IR.makeProc(m, "__run_body", run.Info.Type);
     arrayAdd(*l.Sh.Worklist, Work.{ P = body, Info = run.Info });
     ref := bodyRef;
-    if run.Modify != null {
-        ref = addModifyWrapper(l, run, bodyRef);
+    if run.Modify != null || run.Results.Count > 0 {
+        ref = addResultsWrapper(l, run, bodyRef);
     } else if run.Result != Types.tVoid {
         // __run(out: *T) { out.* = __run_body(); }
         empty: [] *Types.Type;
@@ -516,8 +516,9 @@ isImplicit :: (m: *Check.Module) -> bool {
     return m != null && (m.Implicit || m.CheckOnly != null);
 }
 
-// __run(out: *ModifyResult) { out.Names = args; out.Ok, out.Message = __run_body(*out.Names); }
-addModifyWrapper :: (l: *Lowerer, run: *Check.RunInfo, bodyRef: IR.ProcRef) -> IR.ProcRef {
+// #modify: __run(out: *ModifyResult) { out.Names = args; out.Ok, out.Message = __run_body(*out.Names); }
+// a, b := f(): __run(out: *GlobalResults) { out.a, out.b = __run_body(); }
+addResultsWrapper :: (l: *Lowerer, run: *Check.RunInfo, bodyRef: IR.ProcRef) -> IR.ProcRef {
     table  := *l.Checked.Table;
     empty: [] *Types.Type;
     wt     := Types.procType(table, .[ Types.pointerTo(table, run.Result) ], empty);
@@ -529,7 +530,9 @@ addModifyWrapper :: (l: *Lowerer, run: *Check.RunInfo, bodyRef: IR.ProcRef) -> I
     args: [..] IR.Value;
     args.Allocator = TEMP;
     arrayAdd(*args, IR.valProc(bodyRef));
-    for arg, i: run.Modify.Args {
+    modifyArgs: [] Check.PolyArg;
+    if run.Modify != null  modifyArgs = run.Modify.Args;
+    for arg, i: modifyArgs {
         fi := run.Modify.Fields[i];
         if fi < 0  continue;
         t    := fields[fi].Type;
@@ -608,6 +611,7 @@ setRunRoot :: (l: *Lowerer, data: *Check.RunData, g: IR.Global) {
 
 // The globals of blocks 1.. of data. Index 0 is not used.
 runBlockGlobals :: (l: *Lowerer, data: *Check.RunData) -> [] IR.Global {
+    if data.Source != null  return runBlockGlobals(l, data.Source);
     existing, ok := HM.get(l.RunBlocks, data);
     if ok  return existing;
     globals := newArray(data.Blocks.Count, IR.Global, l.Sh.Alloc);

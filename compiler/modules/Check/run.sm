@@ -42,6 +42,7 @@ RunBlock :: struct {
 // Block 0 is the result. Pointers between blocks, to globals and to procedures are relocations.
 RunData :: struct {
     Blocks: [] RunBlock;
+    Source: *RunData; // the data that has blocks 1.. when this is one field of its block 0
 }
 
 RunInfo :: struct {
@@ -55,6 +56,7 @@ RunInfo :: struct {
     State:     RunState;
     Reason:    RunReason;
     Modify:    *ModifyCall;
+    Results:   [] *Types.Type; // a, b := f(): the types of the globals; Result is a struct with these fields
 }
 
 RunOutcome :: struct {
@@ -154,17 +156,19 @@ checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
             stmts[0] = cast(*Ast.Node) stmt;
             info.Lit.Body.Stmts = stmts;
         } else if op.Mode == .Const || op.Mode == .Value || op.Mode == .Var {
-            if op.Type.Kind == .Tuple {
-                checkError(c, d.Operand.Span, "#run of a call with more than one result is not supported");
-                return false;
-            }
-            t := Types.defaultType(op.Type);
-            convert(c, *op, t, d.Operand);
-            run.Result = t;
-            if op.Mode == .Const && Types.underlying(t).Kind != .Proc {
-                run.Value = op.Value;
-                run.State = .Done;
-                return true;
+            if run.Results.Count == 0 {
+                if op.Type.Kind == .Tuple {
+                    checkError(c, d.Operand.Span, "#run of a call with more than one result is not supported");
+                    return false;
+                }
+                t := Types.defaultType(op.Type);
+                convert(c, *op, t, d.Operand);
+                run.Result = t;
+                if op.Mode == .Const && Types.underlying(t).Kind != .Proc {
+                    run.Value = op.Value;
+                    run.State = .Done;
+                    return true;
+                }
             }
             ret := Ast.newNode(Ast.Return, .Return, d.Operand.Span, c.OutAlloc);
             results := newArray(1, *Ast.Node, c.OutAlloc);
@@ -182,6 +186,8 @@ checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
         if run.Result == Types.tVoid {
             emptyResults: [] *Types.Type;
             info.Type = Types.procType(*c.Base.Table, emptyParams, emptyResults);
+        } else if run.Results.Count > 0 {
+            info.Type = Types.procType(*c.Base.Table, emptyParams, run.Results);
         } else {
             info.Type = Types.procType(*c.Base.Table, emptyParams, .[ run.Result ]);
         }
@@ -342,14 +348,8 @@ runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bo
     if op.Mode == .NoValue || op.Mode == .Type || op.Mode == .Overloaded {
         return true;
     }
-    d, hasD := HM.get(c.ImplicitRuns, value);
-    if !hasD || d == null {
-        d = Ast.newNode(Ast.Directive, .Directive, value.Span, c.OutAlloc);
-        d.Name    = "run";
-        d.Operand = value;
-        if leaveDraft(c)  return false;
-        HM.set(c.ImplicitRuns, value, d);
-    }
+    if leaveDraft(c)  return false;
+    d := implicitRun(c, value);
     savedReason := c.RunReason;
     c.RunReason = .GlobalInit;
     res := checkRun(c, d);
@@ -374,4 +374,61 @@ runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bo
     }
     e.Run = run;
     return true;
+}
+
+// The global e of 'a, b := f();', where value is the call and results has its result types. The call
+// runs one time for all names. e gets its field of the result. Returns false on an error or a yield.
+runGlobalsInit :: (c: *Checker, e: *Entity, value: *Ast.Node, results: [] *Types.Type, explicitType: *Types.Type) -> bool {
+    if leaveDraft(c)  return false;
+    d := implicitRun(c, value);
+    run, found := outGet(c.Out.Runs, c.Base.Runs, d);
+    if !found || run == null {
+        fields := newArray(results.Count, Types.Field, c.OutAlloc);
+        types  := newArray(results.Count, *Types.Type, c.OutAlloc);
+        for t, i: results {
+            types[i] = ifx explicitType != null then explicitType else t;
+            if !ensureTypeComplete(c, types[i], value.Span)  return false;
+            fields[i] = .{ Name = (cast(*Ast.Ident) e.Decl.Names[i]).Name, Type = types[i] };
+        }
+        savedReason := c.RunReason;
+        c.RunReason = .GlobalInit;
+        run = newRun(c, d);
+        c.RunReason = savedReason;
+        run.Results = types;
+        run.Result  = Types.newStruct(*c.Base.Table, "GlobalResults");
+        Types.setFields(run.Result, fields);
+    }
+    res := checkRun(c, d);
+    if c.Yielded || res.Mode == .Invalid  return false;
+
+    f    := run.Result.Fields[e.Index];
+    root := run.Data.Blocks[0];
+    relocs: [..] RunReloc;
+    relocs.Allocator = c.OutAlloc;
+    for r: root.Relocs {
+        if r.Offset < f.Offset || r.Offset >= f.Offset + f.Type.Size  continue;
+        moved := r;
+        moved.Offset -= f.Offset;
+        arrayAdd(*relocs, moved);
+    }
+    data := new(RunData, c.OutAlloc);
+    data.Source = run.Data;
+    data.Blocks = newArray(1, RunBlock, c.OutAlloc);
+    data.Blocks[0] = .{ Type = f.Type, Bytes = root.Bytes[f.Offset..<f.Offset + f.Type.Size], Relocs = relocs };
+    e.Run  = new(RunInfo, c.OutAlloc);
+    e.Run.* = run.*;
+    e.Run.Result = f.Type;
+    e.Run.Data   = data;
+    return true;
+}
+
+// The #run directive that runs value, the initializer of a global.
+implicitRun :: (c: *Checker, value: *Ast.Node) -> *Ast.Directive {
+    d, found := HM.get(c.ImplicitRuns, value);
+    if found && d != null  return d;
+    d = Ast.newNode(Ast.Directive, .Directive, value.Span, c.OutAlloc);
+    d.Name    = "run";
+    d.Operand = value;
+    HM.set(c.ImplicitRuns, value, d);
+    return d;
 }
