@@ -1,0 +1,109 @@
+// #run and compiled code give the same bits for SIMD float operations: rounding of reductions and
+// conversions, NaN and signed zeros. Also #cold procedures with vector results.
+
+#import "Core";
+Simd :: #import "Simd";
+
+V4 :: #simd [4] f32;
+V8 :: #simd [8] f32;
+
+Bits :: struct { Values: [64] u64; Count: s64; }
+
+put :: (b: *Bits, x: f32) {
+    y := x;
+    b.Values[b.Count] = cast(u64) (cast(*u32) *y).*;
+    b.Count += 1;
+}
+
+putAll :: (b: *Bits, v: V4) {
+    for i: 0..<4  put(b, v[i]);
+}
+
+// A NaN payload can be different, so a NaN lane counts as one value.
+canonical :: (v: V4) -> V4 {
+    return Simd.select(v == v, v, cast(V4) 7777.0);
+}
+
+Input :: struct {
+    Sum:   V8;
+    Prod:  V4;
+    Ints:  #simd [2] s64;
+    UInts: #simd [2] u64;
+    A:     V4;
+    B:     V4;
+    Lo:    V4;
+    Hi:    V4;
+}
+
+makeInput :: (zero: f32) -> Input {
+    nan := zero / zero;
+    in: Input;
+    in.Sum   = V8.{ 16777216.0, 1.0, 1.0, 1.0, 0.1, 0.2, 0.3, -16777216.0 };
+    in.Prod  = V4.{ 1.1, 1.3, 1.7, 1.9 };
+    in.Ints  = #simd [2] s64.{ 9007199791611905, -9007199791611905 };
+    in.UInts = #simd [2] u64.{ 9007199791611905, 0xFFFF_FF80_0000_0001 };
+    in.A     = V4.{ nan, 1.0, -zero, zero };
+    in.B     = V4.{ 2.0, nan, zero, -zero };
+    in.Lo    = V4.{ -1.0, nan, zero, -1.0 };
+    in.Hi    = V4.{ 1.0, 0.5, 1.0, nan };
+    return in;
+}
+
+compute :: (in: Input) -> Bits {
+    b: Bits;
+    put(*b, Simd.reduceAdd(in.Sum));
+    put(*b, Simd.reduceMul(in.Prod));
+    put(*b, Simd.reduceAdd(cast(V4) -0.0));
+    put(*b, Simd.reduceMin(in.A));
+    put(*b, Simd.reduceMax(in.A));
+    put(*b, Simd.reduceMin(in.B));
+    put(*b, Simd.reduceMax(in.B));
+    s := Simd.castLanes(f32, in.Ints);
+    u := Simd.castLanes(f32, in.UInts);
+    put(*b, s[0]);
+    put(*b, s[1]);
+    put(*b, u[0]);
+    put(*b, u[1]);
+    putAll(*b, canonical(Simd.min(in.A, in.B)));
+    putAll(*b, canonical(Simd.max(in.A, in.B)));
+    putAll(*b, canonical(Simd.clamp(in.A, in.Lo, in.Hi)));
+    putAll(*b, canonical(Simd.abs(in.B)));
+    putAll(*b, canonical(Simd.abs(-in.A)));
+    return b;
+}
+
+COMPTIME :: #run compute(makeInput(0.0));
+
+coldVec :: (v: V4, x: f32) -> V4 #cold { return v * cast(V4) x; }
+coldInts :: (v: #simd [4] s32) -> #simd [4] s32 #cold { return v + 1; }
+
+zero: f32 = 0.0;
+
+main :: () {
+    r := compute(makeInput(zero));
+    c := COMPTIME;
+    same := r.Count == c.Count;
+    for i: 0..<r.Count {
+        if r.Values[i] == c.Values[i]  continue;
+        same = false;
+        print("value %: compiled %, #run %\n", i, r.Values[i], c.Values[i]);
+    }
+    print("same: % %\n", same, r.Count);
+
+    in := makeInput(zero);
+    m := Simd.min(in.A, in.B);
+    x := Simd.max(in.A, in.B);
+    print("nan: % % % %\n", m[0], m[1], x[0], x[1]);
+    print("reduce: % %\n", Simd.reduceMin(in.B), Simd.reduceMax(in.A));
+
+    v := coldVec(V4.{ 1.0, 2.0, 3.0, 4.0 }, 2.0);
+    n := coldInts(#simd [4] s32.{ 1, 2, 3, 4 });
+    print("cold: % % % % % %\n", v[0], v[1], v[2], v[3], n[0], n[3]);
+}
+
+/* expected
+same: true 31
+nan: 2 1 2 1
+reduce: -0 1
+cold: 2 4 6 8 2 5
+*/

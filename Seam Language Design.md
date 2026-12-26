@@ -1127,6 +1127,7 @@ The `Simd` standard module (`modules/Simd/`) declares portable `#intrinsic` oper
 - Rearrangement: `shuffle(a, b, $indices)` (constant lane indices), `swizzle(a, $indices)`, `select(mask, a, b)`.
 - Reductions and masks: `reduceAdd`, `reduceMul`, `reduceMin`, `reduceMax`, `reduceAnd`, `reduceOr`, `reduceXor`, `any(mask) -> bool`, `all(mask) -> bool`, `extractMask(mask) -> u64`.
 - Elementwise math and conversions: `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `trunc`, `round`, `fma`, `clamp`, `addSat`, `subSat`, `castLanes($T, v)`, `bitcast($T, v)`.
+- Float rules, the same in `#run` and compiled code: `reduceAdd` and `reduceMul` go from lane 0 up in the lane type. In `min`, `max`, `clamp`, `reduceMin` and `reduceMax`, a NaN operand gives the other operand. `min(a, b)` and `max(a, b)` give `b` when the operands are equal (`0.0` and `-0.0`). `reduceMin` and `reduceMax` combine the low half of the lanes with the high half until one lane is left.
 - Runtime feature query: `cpuHasFeature(feature: CpuFeature) -> bool` (checks hardware support via `cpuid`/`xgetbv` on x86-64, cached once; returns `(CPU_FEATURES & feature) != 0` in `#run`).
 
 ### Target intrinsics and CPU feature gating

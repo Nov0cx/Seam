@@ -21,6 +21,38 @@ maskToI1Vec :: (e: *Emitter, maskVal: ValueRef, maskT: LIR.Type) -> ValueRef {
     return buildICmp(e.B, INT_NE, maskVal, zero, noName());
 }
 
+// a < b ? a : b, or a > b ? a : b for a maximum: b when a lane is NaN or the lanes are equal, as the
+// x86 instructions minps and maxps.
+buildSelectMinMax :: (e: *Emitter, a: ValueRef, b: ValueRef, isMin: bool, name: *u8) -> ValueRef {
+    cmp := buildFCmp(e.B, ifx isMin then REAL_OLT else REAL_OGT, a, b, noName());
+    return buildSelect(e.B, cmp, a, b, name);
+}
+
+// The float minimum or maximum of Simd.min and Simd.max: a NaN operand gives the other operand. The
+// result is the same as in the VM (floatMin, floatMax), also for 0.0 and -0.0.
+buildVecMinMax :: (e: *Emitter, a: ValueRef, b: ValueRef, isMin: bool, name: *u8) -> ValueRef {
+    sel  := buildSelectMinMax(e, a, b, isMin, noName());
+    bNaN := buildFCmp(e.B, REAL_UNO, b, b, noName());
+    return buildSelect(e.B, bNaN, a, sel, name);
+}
+
+// The minimum or maximum lane of the float vector v: the low half of the lanes with the high half,
+// until one lane is left.
+buildReduceMinMax :: (e: *Emitter, v: ValueRef, t: LIR.Type, isMin: bool, name: *u8) -> ValueRef {
+    n := cast(s64) t.Lanes / 2;
+    for n > 1 {
+        idx := newArray(2 * n, ValueRef, TEMP);
+        for i: 0..<2 * n  idx[i] = constInt(e.TI32, cast(u64) i, 0);
+        lo := buildShuffleVector(e.B, v, v, constVector(*idx[0], cast(u32) n), noName());
+        hi := buildShuffleVector(e.B, v, v, constVector(*idx[n], cast(u32) n), noName());
+        v = buildVecMinMax(e, lo, hi, isMin, noName());
+        n /= 2;
+    }
+    a := buildExtractElement(e.B, v, constInt(e.TI64, 0, 0), noName());
+    b := buildExtractElement(e.B, v, constInt(e.TI64, 1, 0), noName());
+    return buildVecMinMax(e, a, b, isMin, name);
+}
+
 emitVecMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
     t  := instr.Type;
     lt := ty(e, t);
@@ -152,19 +184,21 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
             signed := (instr.Offset & 0x100) != 0;
             mangled := vecTypeMangle(ft);
             if ft.Kind == .VecFloat && (rop == 0 || rop == 1) {
-                // fadd (0.0) or fmul (1.0)
+                // The start value that changes no result: -0.0 or 1.0.
                 iname := tprint("llvm.vector.reduce.%.%", ifx rop == 0 then "fadd" else "fmul", mangled);
                 fn, fnT := getOrDeclareIntrinsic(e, iname, rTy, .[ rTy, vTy ]);
-                initVal := constReal(rTy, ifx rop == 0 then 0.0 else 1.0);
+                initVal := constReal(rTy, ifx rop == 0 then -0.0 else 1.0);
                 args := ValueRef.[ initVal, v ];
                 setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
+            } else if ft.Kind == .VecFloat {
+                setReg(e, instr, buildReduceMinMax(e, v, ft, rop == 2, name));
             } else {
                 opStr := "add";
                 if rop == {
                     case 0; opStr = "add";
                     case 1; opStr = "mul";
-                    case 2; opStr = ifx ft.Kind == .VecFloat then "fmin" else ifx signed then "smin" else "umin";
-                    case 3; opStr = ifx ft.Kind == .VecFloat then "fmax" else ifx signed then "smax" else "umax";
+                    case 2; opStr = ifx signed then "smin" else "umin";
+                    case 3; opStr = ifx signed then "smax" else "umax";
                     case 4; opStr = "and";
                     case 5; opStr = "or";
                     case 6; opStr = "xor";
@@ -175,16 +209,17 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
                 setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 1, name));
             }
 
-        case .VecMinS, .VecMinU, .VecMinF, .VecMaxS, .VecMaxU, .VecMaxF, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU;
+        case .VecMinF, .VecMaxF;
+            setReg(e, instr, buildVecMinMax(e, value(e, instr.Args[0], t), value(e, instr.Args[1], t), instr.Op == .VecMinF, name));
+
+        case .VecMinS, .VecMinU, .VecMaxS, .VecMaxU, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU;
             vTy := ty(e, t);
             opStr := "smin";
             if instr.Op == {
                 case .VecMinS;    opStr = "smin";
                 case .VecMinU;    opStr = "umin";
-                case .VecMinF;    opStr = "minnum";
                 case .VecMaxS;    opStr = "smax";
                 case .VecMaxU;    opStr = "umax";
-                case .VecMaxF;    opStr = "maxnum";
                 case .VecAddSatS; opStr = "sadd.sat";
                 case .VecAddSatU; opStr = "uadd.sat";
                 case .VecSubSatS; opStr = "ssub.sat";
