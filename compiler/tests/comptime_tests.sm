@@ -7,7 +7,7 @@ HM       :: #import "HashMap"(impl = "SwissSWAR");
 // Checks code with #run through Comptime. Inputs of the #run code come from MemFS. Returns the
 // diagnostics. Records and the output of the #run code go to state. The records point to the source,
 // which lives only in this procedure: trace gets the -trace-run report when it is not null.
-checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile), trace: *StringBuilder = null) -> string {
+checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile), trace: *StringBuilder = null, rule := Types.HOST_BITFIELD_RULE) -> string {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -19,6 +19,7 @@ checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.Chec
     tokens := Lexer.tokenize(file, *diags, alloc);
     root := Parser.parseTokens(file, tokens, *diags, alloc);
     opts: Check.Options;
+    opts.BitfieldRule = rule;
     Comptime.install(MemFS, *opts, state);
     out := Check.checkFile(OSFS, file, root, *diags, alloc, opts);
     defer Check.destroy(out);
@@ -43,6 +44,29 @@ expectRuns :: (code: string, expected: string, check := (out: *Check.CheckedFile
         expectEq(text, expected);
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// A polymorphic #c_layout struct has the bitfield layout of the target, as a struct without parameters.
+bitfieldRuleOfTarget :: () @test {
+    rules := Target.BitfieldRule.[ .MSVC, .SystemV ];
+    sizes := string.[ "8", "4" ];
+    for rule, i: rules {
+        code := tprint(#string END
+Plain :: struct #c_layout { X: u8 #bits 4; Y: u32 #bits 4; }
+Poly :: struct ($T: Type) #c_layout { X: u8 #bits 4; Y: T #bits 4; }
+#assert(sizeOf(Plain) == %);
+#assert(sizeOf(Poly(u32)) == %);
+main :: () {}
+END, sizes[i], sizes[i]);
+        output: StringBuilder;
+        builderInit(*output, 64);
+        defer builderFree(*output);
+        state := Comptime.State.{ Out = *output };
+        defer Comptime.destroy(*state);
+        text := checkWithRuns(code, *state, (out: *Check.CheckedFile) {}, rule = rule);
+        defer free(text.Data, text.Count);
+        expectEq(text, "");
+    }
 }
 
 // Scalar results become constants. A result with pointers becomes blocks: the struct, then the
