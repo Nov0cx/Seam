@@ -1157,6 +1157,7 @@ dot :: (a: *f32, b: *f32, count: s64) -> f32 {
 | Compile-time gating | `#if ARCH == .X86_64` and `#if (CPU_FEATURES & .AVX2) != 0` select target code from the build flags (`-cpu`, `-features`) |
 | Per-procedure features | `#target_features("avx2", "fma")` enables those target features for code generation and intrinsics inside that procedure while keeping the baseline Seam ABI of the build for runtime dispatch |
 | Feature check | Calling an intrinsic whose required feature is neither in `CPU_FEATURES` nor in the enclosing `#target_features` is a compile error |
+| Disabled features | `-features -avx` switches off AVX and the features that need it (AVX2, FMA), also when `-cpu` has them. The list is read from left to right. SSE2 cannot be switched off |
 | `#run` | Calling a target-specific intrinsic in `#run` code is an error when it runs |
 
 ## Metaprogramming

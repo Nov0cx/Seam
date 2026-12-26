@@ -143,6 +143,7 @@ Target :: struct {
     CallingConvention: CallingConvention;
     CPU:               string;     // override for SDK.CPU when non-empty
     Features:          CpuFeature; // baseline CPU features enabled for codegen
+    DisabledFeatures:  CpuFeature; // features that -features switches off, also when the CPU has them
     SDK:               *TargetSDK;
 }
 
@@ -200,6 +201,14 @@ expandCpuFeatures :: (f: CpuFeature) -> CpuFeature {
     return r;
 }
 
+// f and the x86-64 features that need one of f.
+dependentCpuFeatures :: (f: CpuFeature) -> CpuFeature {
+    r := f;
+    if (r & .SSE4_1) != 0  r |= .AVX;
+    if (r & .AVX) != 0     r |= .AVX2 | .FMA;
+    return r;
+}
+
 parseCpuFeature :: (name: string) -> CpuFeature, bool {
     if name == "sse2" || name == "SSE2"                            return .SSE2, true;
     if name == "sse4.1" || name == "sse4_1" || name == "SSE4_1"    return .SSE4_1, true;
@@ -226,10 +235,13 @@ cpuBaselineFeatures :: (arch: Architecture, cpu: string) -> CpuFeature {
     return .SSE2;
 }
 
-// Parses a comma-separated feature list such as "+avx2,+fma" or "avx2,fma,-avx".
-parseFeatureList :: (spec: string, base: CpuFeature, allocator := context.Allocator) -> CpuFeature, string {
-    out := base;
-    if spec.Count == 0  return out, "";
+// Parses a comma-separated feature list such as "+avx2,+fma" or "avx2,fma,-avx", from left to right.
+// A feature switches on the features that it needs; a "-" feature switches off the ones that need it.
+// Returns the enabled features, the disabled features and an error message.
+parseFeatureList :: (spec: string, base: CpuFeature, allocator := context.Allocator) -> CpuFeature, CpuFeature, string {
+    out := expandCpuFeatures(base);
+    off: CpuFeature;
+    if spec.Count == 0  return out, off, "";
     start: s64 = 0;
     for i: 0..=spec.Count {
         if i < spec.Count && spec[i] != #char ","  continue;
@@ -245,34 +257,41 @@ parseFeatureList :: (spec: string, base: CpuFeature, allocator := context.Alloca
         }
         feat, ok := parseCpuFeature(part);
         if !ok {
-            return out, aprint(allocator, "unknown CPU feature '%'", part);
+            return out, off, aprint(allocator, "unknown CPU feature '%'", part);
         }
         if disable {
+            if feat == .SSE2  return out, off, aprint(allocator, "cannot switch off the CPU feature '%': x86-64 code needs it", part);
+            feat = dependentCpuFeatures(feat);
             out &= ~feat;
+            off |= feat;
         } else {
+            feat = expandCpuFeatures(feat);
             out |= feat;
+            off &= ~feat;
         }
     }
-    return expandCpuFeatures(out), "";
+    return out, off, "";
 }
 
-// Formats CpuFeature flags as an LLVM target-features string (e.g. "+sse2,+sse4.1,+avx,+avx2,+fma").
-llvmFeatureString :: (features: CpuFeature, allocator := context.Allocator) -> string {
+// Formats CpuFeature flags as an LLVM target-features string (e.g. "+sse2,+sse4.1,-avx,-avx2,-fma").
+// A feature in features is not disabled.
+llvmFeatureString :: (features: CpuFeature, disabled: CpuFeature, allocator := context.Allocator) -> string {
     f := expandCpuFeatures(features);
     b: StringBuilder;
     builderInit(*b, 32, allocator);
     defer builderFree(*b);
-    appendFeat :: (b: *StringBuilder, name: string) {
+    appendFeat :: (b: *StringBuilder, on: CpuFeature, off: CpuFeature, feat: CpuFeature, name: string) {
+        if ((on | off) & feat) == 0  return;
         if b.Buffer.Count > 0  builderAppend(b, ",");
-        builderAppend(b, "+");
+        builderAppend(b, ifx (on & feat) != 0 then "+" else "-");
         builderAppend(b, name);
     }
-    if (f & .SSE2) != 0    appendFeat(*b, "sse2");
-    if (f & .SSE4_1) != 0  appendFeat(*b, "sse4.1");
-    if (f & .AVX) != 0     appendFeat(*b, "avx");
-    if (f & .AVX2) != 0    appendFeat(*b, "avx2");
-    if (f & .FMA) != 0     appendFeat(*b, "fma");
-    if (f & .NEON) != 0    appendFeat(*b, "neon");
+    appendFeat(*b, f, disabled, .SSE2, "sse2");
+    appendFeat(*b, f, disabled, .SSE4_1, "sse4.1");
+    appendFeat(*b, f, disabled, .AVX, "avx");
+    appendFeat(*b, f, disabled, .AVX2, "avx2");
+    appendFeat(*b, f, disabled, .FMA, "fma");
+    appendFeat(*b, f, disabled, .NEON, "neon");
     return builderToString(*b, allocator);
 }
 
