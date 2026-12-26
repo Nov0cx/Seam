@@ -32,7 +32,8 @@ Range :: struct {
     Align: s64;
 }
 
-// A pointer at Addr in copied memory. A procedure value has Lit set.
+// A pointer at Addr in copied memory. A procedure value has Lit set. The pointer of an empty slice has
+// neither Lit nor Target.
 Slot :: struct {
     Addr:   u64;
     Target: u64;
@@ -110,8 +111,8 @@ walk :: (s: *Serializer, addr: u64, t: *Types.Type) {
         case .String, .Slice;
             raw := (cast(*[] u8) addr).*;
             if raw.Count == 0 || raw.Data == null {
-                // An empty slice keeps no pointer.
-                (cast(*u64) addr).* = 0;
+                // An empty slice keeps no pointer, but a view of another type can need the one at addr.
+                if raw.Data != null  arrayAdd(*s.Slots, Slot.{ Addr = addr });
                 return;
             }
             elem := ifx u.Kind == .String then Types.tU8 else u.Elem;
@@ -231,9 +232,16 @@ makeData :: (s: *Serializer, alloc: Allocator) -> *Check.RunData {
         copyBytes(blk.Bytes.Data, cast(*u8) b.Lo, cast(s64) (b.Hi - b.Lo));
     }
 
-    for sl: s.Slots {
+    // A slot that views of more than one type reach is in the list more than once.
+    slots := s.Slots[0..<s.Slots.Count];
+    sortBy(slots, (a: Slot, b: Slot) -> bool { return a.Addr < b.Addr; });
+    for sl: slots {
         bi, off := findBlock(s, sl.Addr);
         assert(bi >= 0, "Comptime: a pointer slot outside of the copied memory");
+        zeroBytes(data.Blocks[bi].Bytes.Data + off, 8);
+        if sl.Lit == null && sl.Target == 0  continue;
+        done := relocs[bi];
+        if done.Count > 0 && done[done.Count - 1].Offset == off  continue;
         rel := Check.RunReloc.{ Offset = off };
         if sl.Lit != null {
             rel.Kind = .Proc;
@@ -255,12 +263,10 @@ makeData :: (s: *Serializer, alloc: Allocator) -> *Check.RunData {
                 rel.Addend = toff;
             }
         }
-        zeroBytes(data.Blocks[bi].Bytes.Data + off, 8);
         arrayAdd(*relocs[bi], rel);
     }
     for i: 0..<data.Blocks.Count {
         list := relocs[i][0..<relocs[i].Count];
-        sortBy(list, (a: Check.RunReloc, b: Check.RunReloc) -> bool { return a.Offset < b.Offset; });
         copied := newArray(list.Count, Check.RunReloc, alloc);
         for r, j: list  copied[j] = r;
         data.Blocks[i].Relocs = copied;
